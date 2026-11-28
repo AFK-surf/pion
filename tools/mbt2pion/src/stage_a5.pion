@@ -2320,6 +2320,15 @@ fn is_simple_ident_expr(expr : String) -> Bool {
 ///| Recursively build a `mbt_compat::MbtDebugRepr` tree expression for `expr : ty` so containers
 ///| (`Option`, `Array`, tuple) share MoonBit `core/debug`'s exact 70-col wrapping & depth pruning.
 fn gen_debug_repr_expr(expr : String, ty : String, depth : Int) -> Option[String] {
+  gen_debug_repr_expr_with_types(expr, ty, depth, Map())
+}
+
+fn gen_debug_repr_expr_with_types(
+  expr : String,
+  ty : String,
+  depth : Int,
+  debug_repr_types : Map[String, Bool],
+) -> Option[String] {
   let t = ty.trim()
   if t == "String" {
     return Some("mbt_compat::mbt_debug_leaf(mbt_compat::debug_string(" + expr + "))")
@@ -2346,7 +2355,7 @@ fn gen_debug_repr_expr(expr : String, ty : String, depth : Int) -> Option[String
   if t.starts_with("Option[") && t.ends_with("]") {
     let inner = t.slice(7, t.length() - 1).trim()
     let ov = "__mbt_dbg_o_" + depth.to_string()
-    match gen_debug_repr_expr(ov, inner, depth + 1) {
+    match gen_debug_repr_expr_with_types(ov, inner, depth + 1, debug_repr_types) {
       Some(irepr) =>
       return Some("match (" + expr + ") { Some(" + ov + ") => mbt_compat::mbt_debug_some(" + irepr + "), None => mbt_compat::mbt_debug_none() }")
       None => return None
@@ -2357,7 +2366,7 @@ fn gen_debug_repr_expr(expr : String, ty : String, depth : Int) -> Option[String
     let av = "__mbt_dbg_a_" + depth.to_string()
     let iv = "__mbt_dbg_i_" + depth.to_string()
     let rv = "__mbt_dbg_r_" + depth.to_string()
-    match gen_debug_repr_expr(av + "[" + iv + "]", inner, depth + 1) {
+    match gen_debug_repr_expr_with_types(av + "[" + iv + "]", inner, depth + 1, debug_repr_types) {
       Some(erepr) =>
       return Some(
         "{ let " + av + " = " + expr + "; let " + rv + " : Array[mbt_compat::MbtDebugRepr] = []; let mut " + iv + " = 0; while " + iv + " < " + av + ".length() { " + rv + ".push(" + erepr + "); " + iv + " = " + iv + " + 1 }; mbt_compat::mbt_debug_array(" + rv + ") }",
@@ -2373,7 +2382,7 @@ fn gen_debug_repr_expr(expr : String, ty : String, depth : Int) -> Option[String
       sb.write_string("{ let " + tv + " = " + expr + "; mbt_compat::mbt_debug_tuple([")
       let mut k = 0
       while k < elems.length() {
-        match gen_debug_repr_expr(tv + "." + k.to_string(), elems[k], depth * 10 + k + 1) {
+        match gen_debug_repr_expr_with_types(tv + "." + k.to_string(), elems[k], depth * 10 + k + 1, debug_repr_types) {
           Some(erepr) => {
             if k > 0 { sb.write_string(", ") }
             sb.write_string(erepr)
@@ -2386,16 +2395,29 @@ fn gen_debug_repr_expr(expr : String, ty : String, depth : Int) -> Option[String
       return Some(sb.to_string())
     }
   }
+  if debug_repr_types.contains(t_clean) {
+    return Some("((" + expr + ").__mbt_debug_repr())")
+  }
   None
 }
 
 ///| Recursively synthesize MoonBit `Debug`-compatible formatting expression for `expr : ty`.
 ///| Returns `None` for unsupported user structs/enums/unknown types (caller fails closed).
 fn gen_debug_fmt_expr(expr : String, ty : String, depth : Int) -> Option[String] {
-  gen_debug_fmt_expr_ex(expr, ty, depth, false)
+  gen_debug_fmt_expr_with_types(expr, ty, depth, false, Map())
 }
 
 fn gen_debug_fmt_expr_ex(expr : String, ty : String, depth : Int, unpruned : Bool) -> Option[String] {
+  gen_debug_fmt_expr_with_types(expr, ty, depth, unpruned, Map())
+}
+
+fn gen_debug_fmt_expr_with_types(
+  expr : String,
+  ty : String,
+  depth : Int,
+  unpruned : Bool,
+  debug_repr_types : Map[String, Bool],
+) -> Option[String] {
   let t = ty.trim()
   if t == "String" {
     return Some("mbt_compat::debug_string(" + expr + ")")
@@ -2422,20 +2444,15 @@ fn gen_debug_fmt_expr_ex(expr : String, ty : String, depth : Int, unpruned : Boo
   if t == "Unit" {
     return Some("({ let _ = " + expr + "; \"()\" })")
   }
-  if (t.starts_with("Option[") && t.ends_with("]")) ||
-  (t.starts_with("Array[") && t.ends_with("]")) ||
-  (t.starts_with("(") && t.ends_with(")")) {
-    match gen_debug_repr_expr(expr, t, depth) {
-      Some(repr_expr) => {
-        if unpruned {
-          return Some("mbt_compat::mbt_debug_render_unpruned(" + repr_expr + ")")
-        }
-        return Some("mbt_compat::mbt_debug_render(" + repr_expr + ")")
+  match gen_debug_repr_expr_with_types(expr, t, depth, debug_repr_types) {
+    Some(repr_expr) => {
+      if unpruned {
+        return Some("mbt_compat::mbt_debug_render_unpruned(" + repr_expr + ")")
       }
-      None => return None
+      return Some("mbt_compat::mbt_debug_render(" + repr_expr + ")")
     }
+    None => None
   }
-  None
 }
 
 ///| Compute the rewritten expression for a single `(ProbeSite, resolved_type)` pair.
@@ -2488,7 +2505,7 @@ pub fn rewrite_for_probe_with_fields(
   diags : Array[Diag],
   drift_ledger : Array[DriftEntry],
 ) -> Option[String] {
-  rewrite_for_probe_hygienic(site, resolved_type, recipes, struct_val_fields, Map(), diags, drift_ledger)
+  rewrite_for_probe_hygienic(site, resolved_type, recipes, struct_val_fields, Map(), Map(), diags, drift_ledger)
 }
 
 ///| Strict freshness for borrowed-slice views: `[s, e)` is exactly an array literal `[...]` or a call of an
@@ -2625,6 +2642,7 @@ fn rewrite_for_probe_hygienic(
   resolved_type : String,
   recipes : Recipes,
   struct_val_fields : Map[String, String],
+  debug_repr_types : Map[String, Bool],
   used_idents : Map[String, Bool],
   diags : Array[Diag],
   drift_ledger : Array[DriftEntry],
@@ -2876,7 +2894,7 @@ fn rewrite_for_probe_hygienic(
   }
 
   if site.probe_kind == "mbt_repr_probe" {
-    match gen_debug_fmt_expr_ex(site.lhs_expr, resolved_type, 0, false) {
+    match gen_debug_fmt_expr_with_types(site.lhs_expr, resolved_type, 0, false, debug_repr_types) {
       Some(fmt_expr) => {
         drift_ledger.push(DriftEntry::{
           category: "repr",
@@ -2915,7 +2933,7 @@ fn rewrite_for_probe_hygienic(
 
   if site.probe_kind == "mbt_debug_probe" || site.probe_kind == "mbt_debug_inspect_probe" {
     let is_inspect = site.probe_kind == "mbt_debug_inspect_probe"
-    match gen_debug_fmt_expr_ex(site.lhs_expr, resolved_type, 0, is_inspect) {
+    match gen_debug_fmt_expr_with_types(site.lhs_expr, resolved_type, 0, is_inspect, debug_repr_types) {
       Some(fmt_expr) => {
         drift_ledger.push(DriftEntry::{
           category: "debug_inspect",
@@ -4426,6 +4444,7 @@ pub fn run_stage_a5_with_val_sites(
     recipes,
     api_map,
     struct_val_fields,
+    Map(),
     val_probe_sites,
     Map(),
     check_fn,
@@ -4455,6 +4474,38 @@ pub fn run_stage_a5_with_val_sites_and_origins(
     recipes,
     api_map,
     struct_val_fields,
+    Map(),
+    val_probe_sites,
+    init_origins_in,
+    check_fn,
+    diags,
+    drift_ledger,
+    probe_dispositions,
+    max_rounds,
+    false,
+  )
+}
+
+pub fn run_stage_a5_with_debug_types(
+  files : Array[GeneratedFile],
+  recipes : Recipes,
+  api_map : ApiMap,
+  struct_val_fields : Map[String, String],
+  debug_repr_types : Map[String, Bool],
+  val_probe_sites : Array[ValProbeSite],
+  init_origins_in : Map[String, Array[InitOriginRecord]],
+  check_fn : (Array[(String, String)]) -> String,
+  diags : Array[Diag],
+  drift_ledger : Array[DriftEntry],
+  probe_dispositions : Array[ProbeDisposition],
+  max_rounds : Int,
+) -> (Array[GeneratedFile], Int, Int, Int) {
+  run_stage_a5_core(
+    files,
+    recipes,
+    api_map,
+    struct_val_fields,
+    debug_repr_types,
     val_probe_sites,
     init_origins_in,
     check_fn,
@@ -4471,6 +4522,7 @@ fn run_stage_a5_core(
   recipes : Recipes,
   api_map : ApiMap,
   struct_val_fields : Map[String, String],
+  debug_repr_types : Map[String, Bool],
   val_probe_sites : Array[ValProbeSite],
   init_origins_in : Map[String, Array[InitOriginRecord]],
   check_fn : (Array[(String, String)]) -> String,
@@ -4901,7 +4953,7 @@ fn run_stage_a5_core(
             base.copy()
           }
         }
-        match rewrite_for_probe_hygienic(site, matched_ty, recipes, struct_val_fields, file_used_idents, diags, drift_ledger) {
+        match rewrite_for_probe_hygienic(site, matched_ty, recipes, struct_val_fields, debug_repr_types, file_used_idents, diags, drift_ledger) {
           Some(repl) => {
             edits.push((site.start_byte, site.end_byte, repl))
             remap_edits.push((site.start_byte, site.end_byte, repl, site.lhs_expr, site.rhs_expr))
