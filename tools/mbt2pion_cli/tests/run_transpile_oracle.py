@@ -110,6 +110,7 @@ CASES = {
     "method_args_ctor_compat": ("ok", 17),
     "str_repeat_neg_abort": ("panic:abort", 0),
     "cfor_let_mut_shadowing": ("ok", 4),
+    "local_fn_escape_block_end": ("ok", 4),
 }
 
 MOON_TRAPS = {
@@ -2395,6 +2396,47 @@ pub fn cfor_shadow_boxed_capture() -> (Int, Int) {
   }
   (x, acc)
 }
+
+pub fn lfe_repro(seed : Int) -> (Int, Int) {
+  fn go(k : Int) -> Int {
+    if k <= 0 {
+      seed
+    } else {
+      go(k - 1)
+    }
+  }
+  let cb : (Int) -> Int = go
+  (cb(1), 0)
+}
+
+pub fn lfe_survives_is(seed : Int, opt : Int?, seen : Array[Bool]) -> (Int) -> Int {
+  fn go(k : Int) -> Int {
+    if k <= 0 {
+      seed
+    } else {
+      go(k - 1)
+    }
+  }
+  seen[0] = opt is Some(_)
+  go
+}
+
+pub fn lfe_defer_is_chain_val_guard(opt : Int?, log : Array[Int]) -> Unit {
+  defer log.push(1)
+  guard opt is Some(n as bound) && bound > 0 else {
+    ()
+  }
+  defer log.push(2)
+  fn go(k : Int) -> Unit {
+    if k <= 0 {
+      log.push(n)
+    } else {
+      go(k - 1)
+    }
+  }
+  let cb : (Int) -> Unit = go
+  cb(1)
+}
 '''
 
 MOON_DRIVER_MBT = r'''
@@ -3091,6 +3133,20 @@ fn main {
     check("cfor.shadow_outer_mut", mx == 11 && ms == 111213)
     check("cfor.shadow_outer_immut", ii == 99 && isum == 3)
     check("cfor.shadow_boxed_capture", bx == 31 && ba == 234)
+  } else if kase == "local_fn_escape_block_end" {
+    let (r1, r2) = @m12.lfe_repro(99)
+    let seen = [false]
+    let cb = @m12.lfe_survives_is(7, Some(1), seen)
+    let sv = cb(2)
+    let log_some : Array[Int] = []
+    @m12.lfe_defer_is_chain_val_guard(Some(3), log_some)
+    let log_none : Array[Int] = []
+    @m12.lfe_defer_is_chain_val_guard(None, log_none)
+    trace("lfe", "\{r1}:\{r2},\{seen[0]}:\{sv},\{log_some.length()}:\{log_some[0]}:\{log_some[1]}:\{log_some[2]},\{log_none.length()}:\{log_none[0]}")
+    check("lfe.newline_tuple", r1 == 99 && r2 == 0)
+    check("lfe.survives_is", seen[0] && sv == 7)
+    check("lfe.defer_val_guard_some", log_some.length() == 3 && log_some[0] == 3 && log_some[1] == 2 && log_some[2] == 1)
+    check("lfe.defer_val_guard_none", log_none.length() == 1 && log_none[0] == 1)
   } else {
     abort("unknown case: \{kase}")
   }
@@ -3800,6 +3856,20 @@ pub fn main(w : World) -> Int {
     check(w, "cfor.shadow_outer_mut", mx == 11 && ms == 111213)
     check(w, "cfor.shadow_outer_immut", ii == 99 && isum == 3)
     check(w, "cfor.shadow_boxed_capture", bx == 31 && ba == 234)
+  } else if kase == "local_fn_escape_block_end" {
+    let (r1, r2) = m12::lfe_repro(99)
+    let seen = [false]
+    let cb = m12::lfe_survives_is(7, Some(1), seen)
+    let sv = cb(2)
+    let log_some : Array[Int] = []
+    m12::lfe_defer_is_chain_val_guard(Some(3), log_some)
+    let log_none : Array[Int] = []
+    m12::lfe_defer_is_chain_val_guard(None, log_none)
+    trace(w, "lfe", r1.to_string() + ":" + r2.to_string() + "," + seen[0].to_string() + ":" + sv.to_string() + "," + log_some.length().to_string() + ":" + log_some[0].to_string() + ":" + log_some[1].to_string() + ":" + log_some[2].to_string() + "," + log_none.length().to_string() + ":" + log_none[0].to_string())
+    check(w, "lfe.newline_tuple", r1 == 99 && r2 == 0)
+    check(w, "lfe.survives_is", seen[0] && sv == 7)
+    check(w, "lfe.defer_val_guard_some", log_some.length() == 3 && log_some[0] == 3 && log_some[1] == 2 && log_some[2] == 1)
+    check(w, "lfe.defer_val_guard_none", log_none.length() == 1 && log_none[0] == 1)
   } else {
     panic("abort: unknown case " + kase)
   }

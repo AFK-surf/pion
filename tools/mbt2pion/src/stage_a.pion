@@ -5811,31 +5811,12 @@ fn local_fn_group_is_recursive(tokens : Array[Token], group : Array[LocalFnDecl]
 }
 
 ///| Check whether `raw_fn_name` (exact MoonBit raw identifier) is used as a first-class escaping value
-///| (i.e. NOT immediately followed by `(`) anywhere in `[start, end)`.
+///| (i.e. NOT immediately followed by a same-line `(` and NOT lexically shadowed) anywhere in `[start, end)`.
 fn is_local_fn_used_as_value(tokens : Array[Token], start : Int, end : Int, raw_fn_name : String) -> Bool {
-  let mut i = start
-  while i < end && i < tokens.length() {
-    let t = tokens[i]
-    if (t.kind == TokenKind::InterpString || t.kind == TokenKind::InterpMultiline || t.kind == TokenKind::StringLit) &&
-    str_has(t.raw, "\\{") {
-      for h in extract_interp_holes_with_pos(t.raw, 1, 1) {
-        let ht = lex_moonbit(h.0)
-        if ht.length() > 1 && is_local_fn_used_as_value(ht, 0, ht.length() - 1, raw_fn_name) {
-          return true
-        }
-      }
-    } else if f3d2_is_value_ident_tok(t) && t.raw == raw_fn_name {
-      let prev_dot_cc = i > start && (tokens[i - 1].kind == TokenKind::Dot || tokens[i - 1].kind == TokenKind::ColonColon)
-      if !prev_dot_cc {
-        let next_is_call = i + 1 < end && tokens[i + 1].kind == TokenKind::LParen
-        if !next_is_call {
-          return true
-        }
-      }
-    }
-    i = i + 1
-  }
-  false
+  let free : Map[String, Bool] = Map()
+  let bound : Map[String, Bool] = Map()
+  collect_free_body_idents_walk_ex(tokens, start, end, bound, free, false, true)
+  free.contains(raw_fn_name)
 }
 
 ///| Pre-scan a top-level `fn` body for `let mut` variables referenced inside any recursive local `fn`.
@@ -6924,13 +6905,15 @@ pub fn lower_block_range(
 ///| Lower a statement sequence `[start, end)` that contains one or more top-level `defer` statements.
 ///| Preserves LIFO execution order on normal exit (evaluating any non-Unit tail expression into a
 ///| fresh temp before running defers), early `return`, and loop `break`/`continue`.
-fn lower_stmts_range_with_defer(
+fn lower_stmts_range_with_defer_ex(
   ctx : StageAContext,
   tokens : Array[Token],
   start : Int,
   end : Int,
+  block_end : Int,
   file : String,
 ) -> String {
+  let eff_block_end = if block_end > end { block_end } else { end }
   let items : Array[(Int, Int, String)] = []
   let mut cur = start
   while cur < end {
@@ -7087,7 +7070,7 @@ fn lower_stmts_range_with_defer(
     }
     if kind == "val_guard" {
       let lifo = current_frame_defers_lifo(ctx)
-      let lowered_vg = lower_stmts_range_body(ctx, tokens, s, e, file)
+      let lowered_vg = lower_stmts_range_body_ex(ctx, tokens, s, e, eff_block_end, file)
       if lifo.length() > 0 {
         let res_tmp = fresh_temp(ctx, "defer_res")
         sb.write_string(tokens[s].leading_trivia + "let " + res_tmp + " = " + lowered_vg.trim() + "\n" + render_defer_stmts(lifo) + "\n" + res_tmp)
@@ -7100,7 +7083,7 @@ fn lower_stmts_range_with_defer(
     }
     if !is_last {
       push_expected_type(ctx, "")
-      sb.write_string(lower_stmts_range_body(ctx, tokens, s, e, file))
+      sb.write_string(lower_stmts_range_body_ex(ctx, tokens, s, e, eff_block_end, file))
       pop_expected_type(ctx)
       emitted_any = true
       idx = idx + 1
@@ -7109,10 +7092,10 @@ fn lower_stmts_range_with_defer(
     // Last item in the block
     let lifo = current_frame_defers_lifo(ctx)
     if kind == "jump" {
-      sb.write_string(lower_stmts_range_body(ctx, tokens, s, e, file))
+      sb.write_string(lower_stmts_range_body_ex(ctx, tokens, s, e, eff_block_end, file))
     } else if kind == "let" || kind == "loop" || kind == "void_stmt" || kind == "div_guard" || kind == "local_fn" {
       push_expected_type(ctx, "")
-      sb.write_string(lower_stmts_range_body(ctx, tokens, s, e, file))
+      sb.write_string(lower_stmts_range_body_ex(ctx, tokens, s, e, eff_block_end, file))
       pop_expected_type(ctx)
       if lifo.length() > 0 {
         sb.write_string("\n" + render_defer_stmts(lifo) + "\n()")
@@ -7143,6 +7126,21 @@ fn lower_stmts_range_with_defer(
   sb.to_string()
 }
 
+fn lower_stmts_range_ex(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  start : Int,
+  end : Int,
+  block_end : Int,
+  file : String,
+) -> String {
+  let eff_block_end = if block_end > end { block_end } else { end }
+  if start < end && block_has_top_level_defer(tokens, start, end) {
+    return lower_stmts_range_with_defer_ex(ctx, tokens, start, end, eff_block_end, file)
+  }
+  lower_stmts_range_body_ex(ctx, tokens, start, end, eff_block_end, file)
+}
+
 ///| Lower a sequence of statements inside a block `[start, end)`.
 ///| Rewrites value-returning `guard` with its remainder; preserves diverging `guard` untouched!
 fn lower_stmts_range(
@@ -7152,19 +7150,18 @@ fn lower_stmts_range(
   end : Int,
   file : String,
 ) -> String {
-  if start < end && block_has_top_level_defer(tokens, start, end) {
-    return lower_stmts_range_with_defer(ctx, tokens, start, end, file)
-  }
-  lower_stmts_range_body(ctx, tokens, start, end, file)
+  lower_stmts_range_ex(ctx, tokens, start, end, end, file)
 }
 
-fn lower_stmts_range_body(
+fn lower_stmts_range_body_ex(
   ctx : StageAContext,
   tokens : Array[Token],
   start : Int,
   end : Int,
+  block_end : Int,
   file : String,
 ) -> String {
+  let esc_end = if block_end > end { block_end } else { end }
   if current_expected_type(ctx).trim().length() > 0 && start < end {
     // Isolate preceding statements from the outer expected type and apply it strictly to
     // the final value expression (including `maybe_wrap_mbt_json_expr` when `MbtJson` is expected).
@@ -7293,7 +7290,7 @@ fn lower_stmts_range_body(
       let sb_tail = StringBuilder()
       if last_s > start {
         push_expected_type(ctx, "")
-        sb_tail.write_string(lower_stmts_range(ctx, tokens, start, last_s, file))
+        sb_tail.write_string(lower_stmts_range_ex(ctx, tokens, start, last_s, esc_end, file))
         pop_expected_type(ctx)
       }
       let tail_raw = lower_expr_range(ctx, tokens, last_s, last_e, file, false)
@@ -7369,7 +7366,7 @@ fn lower_stmts_range_body(
             ci = ci + 1
           }
           sb.write_string(t.leading_trivia)
-          match try_lower_value_guard_is_chain(ctx, tokens, i, else_idx, else_body, after_else, end, file) {
+          match try_lower_value_guard_is_chain(ctx, tokens, i, else_idx, else_body, after_else, end, esc_end, file) {
             Some(vg_code) => {
               sb.write_string(vg_code)
               return sb.to_string()
@@ -7381,7 +7378,7 @@ fn lower_stmts_range_body(
           let saved_g_lf = save_lifted_local_fns(ctx)
           let cond_str = lower_cond_with_is_binders(ctx, tokens, i + 1, else_idx, file).trim()
           ctx.defer_frames.push(DeferFrame::{ kind: "block", defers: [] })
-          let rest_body = lower_stmts_range(ctx, tokens, after_else, end, file)
+          let rest_body = lower_stmts_range_ex(ctx, tokens, after_else, end, esc_end, file)
           let _ = ctx.defer_frames.pop()
           restore_scope_vars(ctx, saved_g_sc)
           restore_ident_renames(ctx, saved_g_rn)
@@ -7733,7 +7730,7 @@ fn lower_stmts_range_body(
           p_str
         }
         ctx.lifted_fns.push("fn " + lname + "(" + full_params + ")" + ret_str + " " + body + "\n")
-        let escapes_outer = is_local_fn_used_as_value(tokens, next_after, end, raw_g_name)
+        let escapes_outer = is_local_fn_used_as_value(tokens, next_after, esc_end, raw_g_name)
         sb.write_string(tokens[g.start_tok].leading_trivia)
         let cap_decls_s = cap_decls.to_string()
         if cap_decls_s.length() > 0 {
