@@ -1219,6 +1219,7 @@ fn abi_payload_to_json_opts(
   include_values : Bool,
   include_raising_fns : Bool,
   include_fn_mutation_summaries : Bool,
+  include_debug_repr_types : Bool,
   include_empty_target_pkg : Bool,
   include_empty_target : Bool,
 ) -> json::JsonValue {
@@ -1365,6 +1366,17 @@ fn abi_payload_to_json_opts(
     }
     fields.push(json_field("fn_mutation_summaries", json_arr(fms_arr)))
   }
+  if schema_ver >= 2 && (include_debug_repr_types || abi.debug_repr_types.length() > 0) {
+    let drt_arr : Array[json::JsonValue] = []
+    let mut prev_drt = ""
+    for dt in sort_strings(abi.debug_repr_types) {
+      if dt.length() > 0 && dt != prev_drt {
+        drt_arr.push(json_str(dt))
+        prev_drt = dt
+      }
+    }
+    fields.push(json_field("debug_repr_types", json_arr(drt_arr)))
+  }
   if schema_ver >= 2 && abi.ffi_shim_prefix.length() > 0 {
     fields.push(json_field("ffi_shim_prefix", json_str(abi.ffi_shim_prefix)))
   }
@@ -1381,7 +1393,7 @@ fn abi_payload_to_json_opts(
 }
 
 fn abi_payload_to_json_versioned(abi : PackageAbi, schema_ver : Int) -> json::JsonValue {
-  abi_payload_to_json_opts(abi, schema_ver, schema_ver >= 2, abi.reexports.length() > 0, abi.values.length() > 0, abi.raising_fns.length() > 0, abi.fn_mutation_summaries.length() > 0, abi.empty_target_pkg, abi.empty_target.length() > 0)
+  abi_payload_to_json_opts(abi, schema_ver, schema_ver >= 2, abi.reexports.length() > 0, abi.values.length() > 0, abi.raising_fns.length() > 0, abi.fn_mutation_summaries.length() > 0, abi.debug_repr_types.length() > 0, abi.empty_target_pkg, abi.empty_target.length() > 0)
 }
 
 fn abi_payload_to_json(abi : PackageAbi) -> json::JsonValue {
@@ -2258,6 +2270,41 @@ pub fn verify_and_parse_dep_abi_for_target(
     }
   }
 
+  let debug_repr_types : Array[String] = []
+  let seen_drt : Map[String, Bool] = Map()
+  let mut has_debug_repr_types_field = false
+  if sv >= 2 {
+    match json::obj_get(payload_v, "debug_repr_types") {
+      Some(drtv) => {
+        has_debug_repr_types_field = true
+        let drt_items = match json::as_arr(drtv) {
+          Some(a) => a
+          None => {
+            diags.push(diag_error("MBT2PION_DEP_ABI_ERROR", dep_path + "/mbt2pion_abi.json", 1, 1, "invalid `debug_repr_types` field in dep `" + dep_name + "`"))
+            return None
+          }
+        }
+        for dit in drt_items {
+          match json::as_str(dit) {
+            Some(ds) =>
+            if ds.length() == 0 || seen_drt.contains(ds) {
+              diags.push(diag_error("MBT2PION_DEP_ABI_ERROR", dep_path + "/mbt2pion_abi.json", 1, 1, "invalid or duplicate `debug_repr_types` entry `" + ds + "` in dep `" + dep_name + "`"))
+              return None
+            } else {
+              seen_drt[ds] = true
+              debug_repr_types.push(ds)
+            }
+            None => {
+              diags.push(diag_error("MBT2PION_DEP_ABI_ERROR", dep_path + "/mbt2pion_abi.json", 1, 1, "non-string `debug_repr_types` entry in dep `" + dep_name + "`"))
+              return None
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+
   let mut parsed_ffi_shim_prefix = ""
   if sv >= 2 {
     match json::obj_get(payload_v, "ffi_shim_prefix") {
@@ -2334,13 +2381,14 @@ pub fn verify_and_parse_dep_abi_for_target(
     values: values,
     raising_fns: raising_fns,
     fn_mutation_summaries: fn_mutation_summaries,
+    debug_repr_types: debug_repr_types,
     ffi_shim_prefix: parsed_ffi_shim_prefix,
     publishable: is_publishable,
     empty_target_pkg: is_empty_target_pkg,
     empty_target: parsed_empty_target,
   }
   // Direction 1: canonical payload SHA-256 MUST equal `abi_sha256`!
-  let actual_abi_sha = content_sha256(json::stringify(abi_payload_to_json_opts(parsed, sv, has_pub_field, has_reexports_field, has_values_field, has_raising_fns_field, has_fms_field, has_empty_target_pkg_field, has_empty_target_field)))
+  let actual_abi_sha = content_sha256(json::stringify(abi_payload_to_json_opts(parsed, sv, has_pub_field, has_reexports_field, has_values_field, has_raising_fns_field, has_fms_field, has_debug_repr_types_field, has_empty_target_pkg_field, has_empty_target_field)))
   if actual_abi_sha != decl_abi_sha {
     diags.push(diag_error(
       "MBT2PION_DEP_ABI_ERROR",

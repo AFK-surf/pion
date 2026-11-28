@@ -899,6 +899,7 @@ pub struct StageAContext {
   val_probe_sites : Array[ValProbeSite]
   exported_abi_enums : Array[AbiEnumSchema]
   exported_abi_struct_vals : Array[AbiStructValRename]
+  exported_abi_debug_repr_types : Array[String]
   scope_vars : Array[ScopeVar]
   local_closure_params : Array[(Int, String, Array[String])]
   mut last_closure_param_types : Array[String]
@@ -1010,6 +1011,7 @@ pub fn stage_a_context_new(
     val_probe_sites: [],
     exported_abi_enums: [],
     exported_abi_struct_vals: [],
+    exported_abi_debug_repr_types: [],
     scope_vars: [],
     local_closure_params: [],
     last_closure_param_types: [],
@@ -22396,6 +22398,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
     }
   }
   prescan_recursive_derive_eq_types(ctx, files)
+  prescan_derive_debug_types(ctx, files)
   build_struct_defaults_index(ctx)
 }
 
@@ -22941,9 +22944,11 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
         let mut all_fields_primitive = true
         let field_names : Array[String] = []
 
-        // Parse struct fields or enum variants (preserving types for recursive structural equality)
+        // Parse struct fields or enum variants (preserving types for recursive structural equality and Debug)
         let field_types : Array[(String, String)] = []
+        let field_raw_names : Array[String] = []
         let enum_variants : Array[(String, Array[String])] = []
+        let enum_variant_labels : Array[Array[String]] = []
         let body_sb = StringBuilder()
         if kind_kw == "struct" {
           let mut fi = lb + 1
@@ -22998,6 +23003,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
               all_fields_primitive = false
             }
             field_names.push(fname)
+            field_raw_names.push(fname_raw)
             field_types.push((fname, fty))
             body_sb.write_string("  ")
             if f_pub {
@@ -23018,6 +23024,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
             if tokens[ei].kind == TokenKind::UpperIdent {
               let vname = tokens[ei].raw
               let varg_tys : Array[String] = []
+              let varg_labels : Array[String] = []
               body_sb.write_string("  " + vname)
               if ei + 1 < rb && tokens[ei + 1].kind == TokenKind::LParen {
                 let vp = find_matching_delim(tokens, ei + 1)
@@ -23043,13 +23050,16 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
                   }
                   // Strip optional MoonBit labeled enum payload prefix: `[mut] name[~] : Type` -> `Type`
                   let mut ty_start = ai
+                  let mut v_lbl = ""
                   if ty_start < ae && tokens[ty_start].kind == TokenKind::Keyword && tokens[ty_start].raw == "mut" {
                     ty_start = ty_start + 1
                   }
                   if ty_start + 1 < ae && tokens[ty_start].kind == TokenKind::Ident {
                     if tokens[ty_start + 1].kind == TokenKind::Tilde && ty_start + 2 < ae && tokens[ty_start + 2].kind == TokenKind::Colon {
+                      v_lbl = tokens[ty_start].raw
                       ty_start = ty_start + 3
                     } else if tokens[ty_start + 1].kind == TokenKind::Colon {
+                      v_lbl = tokens[ty_start].raw
                       ty_start = ty_start + 2
                     }
                   }
@@ -23058,6 +23068,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
                     all_fields_primitive = false
                   }
                   varg_tys.push(aty)
+                  varg_labels.push(v_lbl)
                   arg_strs.push(aty)
                   ai = ae + 1
                 }
@@ -23067,6 +23078,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
                 ei = ei + 1
               }
               enum_variants.push((vname, varg_tys))
+              enum_variant_labels.push(varg_labels)
               body_sb.write_string("\n")
             } else {
               ei = ei + 1
@@ -23108,8 +23120,32 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
         } else {
           should_use_native_derive_eq_enum(tname, enum_variants, ctx.symtab.recursive_derive_eq_types)
         }
+        let mut emitted_debug_repr = false
         for d in pending_derives {
           if d == "Debug" {
+            let mut debug_ignored = false
+            for ider in ctx.recipes.ignored_derives {
+              if ider == "Debug" {
+                debug_ignored = true
+              }
+            }
+            if !debug_ignored && !emitted_debug_repr && type_added_generics.length() == 0 &&
+            ctx.symtab.debug_repr_types.contains(tname) {
+              let dbg_body_opt = if kind_kw == "struct" {
+                gen_struct_debug_repr_body(tname, field_types, field_raw_names, ctx.symtab)
+              } else {
+                gen_enum_debug_repr_body(tname, enum_variants, enum_variant_labels, ctx.symtab)
+              }
+              match dbg_body_opt {
+                Some(dbg_body) => {
+                  emitted_debug_repr = true
+                  recipe_impls_sb.write_string(
+                    "\n" + type_vis + "fn " + tname + "::__mbt_debug_repr(self : " + tname + ") -> mbt_compat::MbtDebugRepr {\n  " + dbg_body + "\n}\n",
+                  )
+                }
+                None => ()
+              }
+            }
             continue
           }
           let mut allowed = d == "Hash"
@@ -23334,8 +23370,27 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
         let mut pion_derives : Array[String] = []
         let mut recipe_impls_sb = StringBuilder()
         let use_native_derive_eq = should_use_native_derive_eq_struct(tname, field_types, ctx.symtab.recursive_derive_eq_types)
+        let mut emitted_debug_repr = false
         for d in pending_derives {
           if d == "Debug" {
+            let mut debug_ignored = false
+            for ider in ctx.recipes.ignored_derives {
+              if ider == "Debug" {
+                debug_ignored = true
+              }
+            }
+            if !debug_ignored && !emitted_debug_repr && type_added_generics.length() == 0 &&
+            ctx.symtab.debug_repr_types.contains(tname) {
+              match gen_tuple_struct_debug_repr_body(tname, field_types, ctx.symtab) {
+                Some(dbg_body) => {
+                  emitted_debug_repr = true
+                  recipe_impls_sb.write_string(
+                    "\n" + type_vis + "fn " + tname + "::__mbt_debug_repr(self : " + tname + ") -> mbt_compat::MbtDebugRepr {\n  " + dbg_body + "\n}\n",
+                  )
+                }
+                None => ()
+              }
+            }
             continue
           }
           let mut allowed = d == "Hash"
@@ -24752,6 +24807,525 @@ fn gen_enum_eq_body(lhs : String, rhs : String, variants : Array[(String, Array[
   }
   sb.write_string("      _ => false\n    }")
   sb.to_string()
+}
+
+struct DeriveDebugCandidate {
+  name : String
+  is_pub : Bool
+  is_test : Bool
+  field_tys : Array[String]
+}
+
+fn attr_contains_derive_name(raw : String, target : String) -> Bool {
+  if !raw.starts_with("#derive") {
+    return false
+  }
+  let lp = raw.index_of("(")
+  if lp < 0 {
+    return false
+  }
+  let toks = lex_moonbit(raw.slice(lp, raw.length()))
+  let n = toks.length() - 1
+  let mut i = 0
+  while i < n {
+    if (toks[i].kind == TokenKind::UpperIdent || toks[i].kind == TokenKind::Ident) && toks[i].raw == target {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn has_explicit_priv_before(tokens : Array[Token], idx : Int) -> Bool {
+  let mut back = idx - 1
+  while back >= 0 {
+    let bt = tokens[back]
+    if bt.kind == TokenKind::Keyword && bt.raw == "priv" {
+      return true
+    }
+    if bt.kind == TokenKind::Keyword && bt.raw == "pub" {
+      return false
+    }
+    if bt.kind == TokenKind::RParen {
+      let mut d = 1
+      back = back - 1
+      while back >= 0 && d > 0 {
+        if tokens[back].kind == TokenKind::RParen { d = d + 1 }
+        else if tokens[back].kind == TokenKind::LParen { d = d - 1 }
+        back = back - 1
+      }
+      continue
+    }
+    break
+  }
+  false
+}
+
+fn has_derive_debug_on_decl(tokens : Array[Token], kw_idx : Int, close_idx : Int, n : Int) -> Bool {
+  if close_idx + 2 < n && (tokens[close_idx + 1].kind == TokenKind::Keyword || tokens[close_idx + 1].kind == TokenKind::Ident) &&
+  tokens[close_idx + 1].raw == "derive" && tokens[close_idx + 2].kind == TokenKind::LParen {
+    let dp = find_matching_delim(tokens, close_idx + 2)
+    let mut di = close_idx + 3
+    while di < dp {
+      if (tokens[di].kind == TokenKind::UpperIdent || tokens[di].kind == TokenKind::Ident) && tokens[di].raw == "Debug" {
+        return true
+      }
+      di = di + 1
+    }
+  }
+  let mut back_i = kw_idx - 1
+  while back_i >= 0 && (tokens[back_i].kind == TokenKind::Keyword || tokens[back_i].kind == TokenKind::LParen ||
+    tokens[back_i].kind == TokenKind::RParen || tokens[back_i].kind == TokenKind::Ident || tokens[back_i].kind == TokenKind::Attr) {
+    if tokens[back_i].kind == TokenKind::Attr && attr_contains_derive_name(tokens[back_i].raw, "Debug") {
+      return true
+    }
+    if tokens[back_i].kind == TokenKind::Keyword && !(tokens[back_i].raw == "pub" || tokens[back_i].raw == "priv") {
+      break
+    }
+    back_i = back_i - 1
+  }
+  false
+}
+
+fn resolve_debug_type_alias(ty : String, symtab : SymbolTable) -> String {
+  let mut cur = ty.trim()
+  let mut steps = 0
+  while steps < 4 {
+    match symtab.type_aliases.get(cur) {
+      Some(rhs) => {
+        let trimmed = rhs.trim()
+        if trimmed.length() == 0 || trimmed == cur {
+          break
+        }
+        cur = trimmed
+        steps = steps + 1
+      }
+      None => break
+    }
+  }
+  cur
+}
+
+fn is_debug_repr_supported_type(ty : String, known : Map[String, Bool], symtab : SymbolTable) -> Bool {
+  let t = resolve_debug_type_alias(ty, symtab)
+  if t.length() == 0 || str_has(t, "->") {
+    return false
+  }
+  if t == "Int" || t == "Int64" || t == "UInt" || t == "UInt64" ||
+  t == "Double" || t == "Float" || t == "Bool" || t == "Byte" ||
+  t == "Char" || t == "String" || t == "Unit" ||
+  t == "MbtJson" || t == "mbt_compat::MbtJson" {
+    return true
+  }
+  if t.starts_with("Option[") && t.ends_with("]") {
+    return is_debug_repr_supported_type(t.slice(7, t.length() - 1), known, symtab)
+  }
+  if t.starts_with("Array[") && t.ends_with("]") {
+    return is_debug_repr_supported_type(t.slice(6, t.length() - 1), known, symtab)
+  }
+  if t.starts_with("(") && t.ends_with(")") {
+    let elems = split_tuple_types(t.slice(1, t.length() - 1))
+    if elems.length() >= 2 {
+      for el in elems {
+        if !is_debug_repr_supported_type(el, known, symtab) {
+          return false
+        }
+      }
+      return true
+    }
+  }
+  if known.contains(t) {
+    return true
+  }
+  match symtab.using_types.get(t) {
+    Some(qual) => known.contains(qual)
+    None => false
+  }
+}
+
+fn prescan_derive_debug_types(ctx : StageAContext, files : Array[SourceFile]) -> Unit {
+  for ider in ctx.recipes.ignored_derives {
+    if ider == "Debug" {
+      return
+    }
+  }
+  let cands : Array[DeriveDebugCandidate] = []
+  let seen_cand : Map[String, Bool] = Map()
+  for sf in files {
+    let tokens = lex_moonbit(sf.content)
+    let n = tokens.length() - 1
+    let mut i = 0
+    while i < n {
+      let t = tokens[i]
+      if t.kind == TokenKind::Keyword && (t.raw == "struct" || t.raw == "enum") && i + 2 < n && tokens[i + 1].kind == TokenKind::UpperIdent {
+        let kind_kw = t.raw
+        let tname = rename_priv_type(ctx.symtab, tokens[i + 1].raw)
+        let lb = i + 2
+        if tokens[lb].kind == TokenKind::LBracket {
+          // Generic type: skip Debug synthesis gracefully.
+          let close_gb = find_matching_delim(tokens, lb)
+          let after_gb = close_gb + 1
+          if after_gb < n && (tokens[after_gb].kind == TokenKind::LBrace || tokens[after_gb].kind == TokenKind::LParen) {
+            i = find_matching_delim(tokens, after_gb) + 1
+          } else {
+            i = after_gb
+          }
+          continue
+        }
+        if kind_kw == "struct" && tokens[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(tokens, lb)
+          if has_derive_debug_on_decl(tokens, i, rb, n) && !seen_cand.contains(tname) {
+            seen_cand[tname] = true
+            let field_tys : Array[String] = []
+            let mut fi = lb + 1
+            while fi < rb {
+              if tokens[fi].kind == TokenKind::Semi || tokens[fi].kind == TokenKind::Comma {
+                fi = fi + 1
+                continue
+              }
+              if tokens[fi].kind == TokenKind::Keyword && (tokens[fi].raw == "pub" || tokens[fi].raw == "priv") {
+                fi = fi + 1
+              }
+              if fi < rb && tokens[fi].kind == TokenKind::Keyword && tokens[fi].raw == "mut" {
+                fi = fi + 1
+              }
+              if fi >= rb {
+                break
+              }
+              let mut fc = fi + 1
+              while fc < rb && tokens[fc].kind != TokenKind::Colon {
+                fc = fc + 1
+              }
+              let mut f_end = fc + 1
+              let mut fd = 0
+              while f_end < rb {
+                let fk = tokens[f_end].kind
+                if fk == TokenKind::LParen || fk == TokenKind::LBracket || fk == TokenKind::LBrace { fd = fd + 1 }
+                else if fk == TokenKind::RParen || fk == TokenKind::RBracket || fk == TokenKind::RBrace { fd = fd - 1 }
+                else if fd == 0 && (fk == TokenKind::Semi || fk == TokenKind::Comma || tokens[f_end].newline_before) { break }
+                f_end = f_end + 1
+              }
+              if fc < rb {
+                field_tys.push(lower_type_tokens(tokens, fc + 1, f_end, ctx.symtab, ctx.recipes).trim())
+              }
+              fi = f_end
+            }
+            let is_pub = !has_explicit_priv_before(tokens, i)
+            cands.push(DeriveDebugCandidate::{ name: tname, is_pub: is_pub, is_test: sf.is_test, field_tys: field_tys })
+          }
+          i = rb + 1
+          continue
+        }
+        if kind_kw == "struct" && tokens[lb].kind == TokenKind::LParen {
+          let rp = find_matching_delim(tokens, lb)
+          if has_derive_debug_on_decl(tokens, i, rp, n) && !seen_cand.contains(tname) {
+            seen_cand[tname] = true
+            let field_tys : Array[String] = []
+            let mut fi = lb + 1
+            while fi < rp {
+              if tokens[fi].kind == TokenKind::Comma { fi = fi + 1; continue }
+              if tokens[fi].kind == TokenKind::Keyword && (tokens[fi].raw == "pub" || tokens[fi].raw == "priv") { fi = fi + 1 }
+              if fi < rp && tokens[fi].kind == TokenKind::Keyword && tokens[fi].raw == "mut" { fi = fi + 1 }
+              let mut f_end = fi
+              let mut fd = 0
+              while f_end < rp {
+                let fk = tokens[f_end].kind
+                if fk == TokenKind::LParen || fk == TokenKind::LBracket || fk == TokenKind::LBrace { fd = fd + 1 }
+                else if fk == TokenKind::RParen || fk == TokenKind::RBracket || fk == TokenKind::RBrace { fd = fd - 1 }
+                else if fd == 0 && fk == TokenKind::Comma { break }
+                f_end = f_end + 1
+              }
+              if f_end > fi {
+                field_tys.push(lower_type_tokens(tokens, fi, f_end, ctx.symtab, ctx.recipes).trim())
+              }
+              fi = f_end + 1
+            }
+            let is_pub = !has_explicit_priv_before(tokens, i)
+            cands.push(DeriveDebugCandidate::{ name: tname, is_pub: is_pub, is_test: sf.is_test, field_tys: field_tys })
+          }
+          i = rp + 1
+          continue
+        }
+        if kind_kw == "enum" && tokens[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(tokens, lb)
+          if has_derive_debug_on_decl(tokens, i, rb, n) && !seen_cand.contains(tname) {
+            let field_tys : Array[String] = []
+            let mut var_count = 0
+            let mut ei = lb + 1
+            while ei < rb {
+              if tokens[ei].kind == TokenKind::UpperIdent {
+                var_count = var_count + 1
+                if ei + 1 < rb && tokens[ei + 1].kind == TokenKind::LParen {
+                  let vp = find_matching_delim(tokens, ei + 1)
+                  let mut ai = ei + 2
+                  while ai < vp {
+                    if tokens[ai].kind == TokenKind::Comma { ai = ai + 1; continue }
+                    let mut ae = ai
+                    let mut ad = 0
+                    while ae < vp {
+                      let ak = tokens[ae].kind
+                      if ak == TokenKind::LParen || ak == TokenKind::LBracket || ak == TokenKind::LBrace { ad = ad + 1 }
+                      else if ak == TokenKind::RParen || ak == TokenKind::RBracket || ak == TokenKind::RBrace { ad = ad - 1 }
+                      else if ad == 0 && ak == TokenKind::Comma { break }
+                      ae = ae + 1
+                    }
+                    let mut ty_start = ai
+                    if ty_start < ae && tokens[ty_start].kind == TokenKind::Keyword && tokens[ty_start].raw == "mut" {
+                      ty_start = ty_start + 1
+                    }
+                    if ty_start + 1 < ae && tokens[ty_start].kind == TokenKind::Ident {
+                      if tokens[ty_start + 1].kind == TokenKind::Tilde && ty_start + 2 < ae && tokens[ty_start + 2].kind == TokenKind::Colon {
+                        ty_start = ty_start + 3
+                      } else if tokens[ty_start + 1].kind == TokenKind::Colon {
+                        ty_start = ty_start + 2
+                      }
+                    }
+                    if ae > ty_start {
+                      field_tys.push(lower_type_tokens(tokens, ty_start, ae, ctx.symtab, ctx.recipes).trim())
+                    }
+                    ai = ae + 1
+                  }
+                  ei = vp + 1
+                  continue
+                }
+              }
+              ei = ei + 1
+            }
+            if var_count > 0 {
+              seen_cand[tname] = true
+              let is_pub = is_decl_pub(tokens, i)
+              cands.push(DeriveDebugCandidate::{ name: tname, is_pub: is_pub, is_test: sf.is_test, field_tys: field_tys })
+            }
+          }
+          i = rb + 1
+          continue
+        }
+      }
+      if t.kind == TokenKind::LBrace {
+        i = find_matching_delim(tokens, i) + 1
+        continue
+      }
+      i = i + 1
+    }
+  }
+  if cands.length() == 0 {
+    return
+  }
+  // Greatest fixed point: supports forward references and direct/mutual recursion while
+  // rejecting any type whose fields transitively reference an unsupported type.
+  let known : Map[String, Bool] = Map()
+  for dk in ctx.symtab.dep_debug_repr_types.keys() {
+    known[dk] = true
+  }
+  for c in cands {
+    known[c.name] = true
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for c in cands {
+      if !known.contains(c.name) {
+        continue
+      }
+      let mut all_ok = true
+      for fty in c.field_tys {
+        if !is_debug_repr_supported_type(fty, known, ctx.symtab) {
+          all_ok = false
+          break
+        }
+      }
+      if !all_ok {
+        known.remove(c.name)
+        changed = true
+      }
+    }
+  }
+  let exported_seen : Map[String, Bool] = Map()
+  for c in cands {
+    if known.contains(c.name) {
+      ctx.symtab.debug_repr_types[c.name] = true
+      if c.is_pub && !c.is_test && !exported_seen.contains(c.name) {
+        exported_seen[c.name] = true
+        ctx.exported_abi_debug_repr_types.push(c.name)
+      }
+    }
+  }
+}
+
+fn gen_debug_repr_field_expr(expr : String, ty : String, depth : Int, symtab : SymbolTable) -> Option[String] {
+  let t = resolve_debug_type_alias(ty, symtab)
+  if t == "String" {
+    return Some("mbt_compat::mbt_debug_string(" + expr + ")")
+  }
+  if t == "Double" {
+    return Some("mbt_compat::mbt_debug_double(" + expr + ")")
+  }
+  if t == "Char" {
+    return Some("mbt_compat::mbt_debug_char(" + expr + ")")
+  }
+  if t == "Byte" {
+    return Some("mbt_compat::mbt_debug_byte(" + expr + ")")
+  }
+  if t == "Int" {
+    return Some("mbt_compat::mbt_debug_int(" + expr + ")")
+  }
+  if t == "Int64" {
+    return Some("mbt_compat::mbt_debug_int64(" + expr + ")")
+  }
+  if t == "UInt" {
+    return Some("mbt_compat::mbt_debug_uint(" + expr + ")")
+  }
+  if t == "UInt64" {
+    return Some("mbt_compat::mbt_debug_uint64(" + expr + ")")
+  }
+  if t == "Bool" {
+    return Some("mbt_compat::mbt_debug_bool(" + expr + ")")
+  }
+  if t == "Float" {
+    return Some("mbt_compat::mbt_debug_float(" + expr + ")")
+  }
+  if t == "Unit" {
+    return Some("({ let _ = " + expr + "; mbt_compat::mbt_debug_unit() })")
+  }
+  if t == "MbtJson" || t == "mbt_compat::MbtJson" {
+    return Some("mbt_compat::mbt_debug_repr_from_json(" + expr + ")")
+  }
+  if t.starts_with("Option[") && t.ends_with("]") {
+    let inner = t.slice(7, t.length() - 1).trim()
+    let ov = "__mbt_dr_o_" + depth.to_string()
+    match gen_debug_repr_field_expr(ov, inner, depth + 1, symtab) {
+      Some(irepr) =>
+      return Some("match (" + expr + ") { Some(" + ov + ") => mbt_compat::mbt_debug_some(" + irepr + "), None => mbt_compat::mbt_debug_none() }")
+      None => return None
+    }
+  }
+  if t.starts_with("Array[") && t.ends_with("]") {
+    let inner = t.slice(6, t.length() - 1).trim()
+    let av = "__mbt_dr_a_" + depth.to_string()
+    let iv = "__mbt_dr_i_" + depth.to_string()
+    let rv = "__mbt_dr_r_" + depth.to_string()
+    match gen_debug_repr_field_expr(av + "[" + iv + "]", inner, depth + 1, symtab) {
+      Some(erepr) =>
+      return Some(
+        "{ let " + av + " = " + expr + "; let " + rv + " : Array[mbt_compat::MbtDebugRepr] = []; let mut " + iv + " = 0; while " + iv + " < " + av + ".length() { " + rv + ".push(" + erepr + "); " + iv + " = " + iv + " + 1 }; mbt_compat::mbt_debug_array(" + rv + ") }",
+      )
+      None => return None
+    }
+  }
+  if t.starts_with("(") && t.ends_with(")") {
+    let elems = split_tuple_types(t.slice(1, t.length() - 1))
+    if elems.length() >= 2 {
+      let tv = "__mbt_dr_t_" + depth.to_string()
+      let sb = StringBuilder()
+      sb.write_string("{ let " + tv + " = " + expr + "; mbt_compat::mbt_debug_tuple([")
+      let mut k = 0
+      while k < elems.length() {
+        match gen_debug_repr_field_expr(tv + "." + k.to_string(), elems[k], depth * 10 + k + 1, symtab) {
+          Some(erepr) => {
+            if k > 0 { sb.write_string(", ") }
+            sb.write_string(erepr)
+          }
+          None => return None
+        }
+        k = k + 1
+      }
+      sb.write_string("]) }")
+      return Some(sb.to_string())
+    }
+  }
+  if symtab.debug_repr_types.contains(t) || symtab.dep_debug_repr_types.contains(t) {
+    return Some("((" + expr + ").__mbt_debug_repr())")
+  }
+  match symtab.using_types.get(t) {
+    Some(qual) =>
+    if symtab.dep_debug_repr_types.contains(qual) {
+      return Some("((" + expr + ").__mbt_debug_repr())")
+    }
+    None => ()
+  }
+  None
+}
+
+fn gen_struct_debug_repr_body(
+  tname : String,
+  field_types : Array[(String, String)],
+  field_raw_names : Array[String],
+  symtab : SymbolTable,
+) -> Option[String] {
+  let parts : Array[String] = []
+  let mut i = 0
+  while i < field_types.length() {
+    let ft = field_types[i]
+    let disp_name = if i < field_raw_names.length() { field_raw_names[i] } else { ft.0 }
+    match gen_debug_repr_field_expr("self." + ft.0, ft.1, 0, symtab) {
+      Some(fe) => parts.push("(\"" + disp_name + "\", " + fe + ")")
+      None => return None
+    }
+    i = i + 1
+  }
+  Some("mbt_compat::mbt_debug_struct(\"" + tname + "\", [" + join_comma(parts) + "])")
+}
+
+fn gen_tuple_struct_debug_repr_body(
+  tname : String,
+  field_types : Array[(String, String)],
+  symtab : SymbolTable,
+) -> Option[String] {
+  let parts : Array[String] = []
+  for ft in field_types {
+    match gen_debug_repr_field_expr("self." + ft.0, ft.1, 0, symtab) {
+      Some(fe) => parts.push(fe)
+      None => return None
+    }
+  }
+  Some("mbt_compat::mbt_debug_enum(\"" + tname + "\", [" + join_comma(parts) + "])")
+}
+
+fn gen_enum_debug_repr_body(
+  tname : String,
+  enum_variants : Array[(String, Array[String])],
+  enum_variant_labels : Array[Array[String]],
+  symtab : SymbolTable,
+) -> Option[String] {
+  if enum_variants.length() == 0 {
+    return None
+  }
+  let sb = StringBuilder()
+  sb.write_string("match self {\n")
+  let mut vi = 0
+  while vi < enum_variants.length() {
+    let ev = enum_variants[vi]
+    let vname = ev.0
+    let vargs = ev.1
+    let vlabels = if vi < enum_variant_labels.length() { enum_variant_labels[vi] } else { [] }
+    if vargs.length() == 0 {
+      sb.write_string("    " + tname + "::" + vname + " => mbt_compat::mbt_debug_enum(\"" + vname + "\", [])\n")
+    } else {
+      let pat_vars : Array[String] = []
+      let arg_exprs : Array[String] = []
+      let mut ai = 0
+      while ai < vargs.length() {
+        let pv = "__mbt_df" + ai.to_string()
+        pat_vars.push(pv)
+        match gen_debug_repr_field_expr(pv, vargs[ai], 0, symtab) {
+          Some(ae) => {
+            let lbl = if ai < vlabels.length() { vlabels[ai] } else { "" }
+            if lbl.length() > 0 {
+              arg_exprs.push("mbt_compat::mbt_debug_labeled(\"" + lbl + "\", " + ae + ")")
+            } else {
+              arg_exprs.push(ae)
+            }
+          }
+          None => return None
+        }
+        ai = ai + 1
+      }
+      sb.write_string("    " + tname + "::" + vname + "(" + join_comma(pat_vars) + ") => mbt_compat::mbt_debug_enum(\"" + vname + "\", [" + join_comma(arg_exprs) + "])\n")
+    }
+    vi = vi + 1
+  }
+  sb.write_string("  }")
+  Some(sb.to_string())
 }
 
 ///| Check whether `ty` is statically hashable for `#derive(Hash)` synthesis (fail-closed on unknown/non-hashable types).
