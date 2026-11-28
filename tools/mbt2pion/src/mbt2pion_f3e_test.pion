@@ -19,8 +19,10 @@ fn f3e_mock_recv_type(line : String, dot : Int) -> String {
     "FixedArray[Double]"
   } else if name == "s" {
     "String"
-  } else if name == "b" {
+  } else if name == "b" || name == "data" {
     "Bytes"
+  } else if name == "bv" {
+    "BytesView"
   } else if name == "p" {
     ""
   } else {
@@ -109,15 +111,15 @@ test "F3e-1: Array/FixedArray unsafe_get/unsafe_set lower to native indexing in 
   assert_true(!str_has(out, "unsafe_"), "no unsafe_* call or mbt_compat helper left: " + out)
 }
 
-test "F3e-2: String / Bytes / custom struct receivers keep their existing paths" {
+test "F3e-2: String / custom struct receivers keep their existing paths" {
   let src = "pub fn g(s : String, p : P, b : Bytes) -> Int {\n" +
   "  s.unsafe_get(0) + p.unsafe_get(0) + b.unsafe_get(0).to_int()\n" +
   "}\n"
   let out = f3e_run(src)
   assert_true(str_has(out, "mbt_compat::utf16_code_unit_at(s, 0)"), "String::unsafe_get stays a UTF-16 code unit read: " + out)
   assert_true(str_has(out, "p.unsafe_get(0)"), "custom struct method untouched")
-  assert_true(str_has(out, "b.unsafe_get(0).to_int()"), "Bytes untouched")
-  assert_true(!str_has(out, "s[0]") && !str_has(out, "p[0]") && !str_has(out, "b[0]"), "no indexing for non-array receivers")
+  assert_true(str_has(out, "b[0].to_int()"), "Bytes::unsafe_get lowers to native indexing")
+  assert_true(!str_has(out, "s[0]") && !str_has(out, "p[0]"), "no indexing for String / custom receivers")
 }
 
 test "F3e-3: unprovable shapes fall back to the mbt_compat helpers" {
@@ -199,4 +201,40 @@ test "F3e-5: string interpolations and lone colons never cut the call or the rec
   let src = "pub fn sfn(s : String) -> Int {\n  s.unsafe_get(\"\\{f(\")\")}\".length())\n}\n"
   let out = f3e_run(src)
   assert_true(str_has(out, "mbt_compat::utf16_code_unit_at(s, \"\\{f(\")\")}\".length())"), "fallback call kept whole: " + out)
+}
+
+test "F3e-6: Bytes / BytesView unsafe_get lower to native indexing, unsafe_set is never routed" {
+  let src = "pub fn dec(self : Dec, b : Bytes, bv : BytesView, q : Int) -> Int {\n" +
+  "  let x = self.data.unsafe_get(q).to_int() + b.unsafe_get(q + 1).to_int()\n" +
+  "  let y = if q > 0 { bv.unsafe_get(q - 1) } else { b.unsafe_get(0) }\n" +
+  "  b.unsafe_set(0, y)\n" +
+  "  x + bv.unsafe_get(b.unsafe_get(0).to_int()).to_int()\n" +
+  "}\n"
+  let out = f3e_run(src)
+  assert_true(str_has(out, "let x = self.data[q].to_int() + b[q + 1].to_int()"), "struct-field and plain Bytes receivers: " + out)
+  assert_true(str_has(out, "let y = if q > 0 { bv[q - 1] } else { b[0] }"), "BytesView and Bytes in if branches")
+  assert_true(str_has(out, "x + bv[b[0].to_int()].to_int()"), "nested Bytes get inside a BytesView index")
+  assert_true(str_has(out, "  b.unsafe_set(0, y)\n"), "Bytes::unsafe_set is left untouched (immutable in MoonBit)")
+  assert_true(!str_has(out, "b[0] = "), "no index store on Bytes")
+  assert_true(!str_has(out, "bytes_unsafe_get") && !str_has(out, "bytes_view_unsafe_get"), "no helper on the fast path")
+}
+
+test "F3e-7: unprovable Bytes / BytesView unsafe_get shapes fall back to the mbt_compat helpers" {
+  let src = "pub fn fb(b : Bytes, bv : BytesView) -> Int {\n" +
+  "  let u = b.unsafe_get(/* first */ 0).to_int()\n" +
+  "  let v = bv.unsafe_get(i=1).to_int()\n" +
+  "  u + v\n" +
+  "}\n"
+  let out = f3e_run(src)
+  assert_true(str_has(out, "let u = mbt_compat::bytes_unsafe_get(b, 0).to_int()"), "block comment falls back: " + out)
+  assert_true(str_has(out, "mbt_compat::bytes_view_unsafe_get(bv, i=1).to_int()"), "labelled BytesView argument falls back")
+  assert_true(lookup_missing_method_helper("Bytes", "unsafe_get") == Some("mbt_compat::bytes_unsafe_get"), "Bytes helper")
+  assert_true(
+    lookup_missing_method_helper("BytesView", "unsafe_get") == Some("mbt_compat::bytes_view_unsafe_get"),
+    "BytesView helper",
+  )
+  assert_true(lookup_missing_method_helper("Bytes", "unsafe_set").is_none(), "no Bytes::unsafe_set helper")
+  assert_true(lookup_missing_method_helper("BytesView", "unsafe_set").is_none(), "no BytesView::unsafe_set helper")
+  let chain = ["  let v = self.data", "    .unsafe_get(0)"]
+  assert_eq(rewrite_unsafe_index_at(chain, 1, 6, "unsafe_get"), -1)
 }

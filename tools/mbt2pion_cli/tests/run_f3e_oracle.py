@@ -8,6 +8,9 @@ r"""Wave M2-F3e 3-Engine Differential Oracle: Moon wasm-gc == Pion native == Pio
   2. Non-lvalue receivers (`get_arr().unsafe_set(0, 7)`), 2-D chains (`grid.unsafe_get(1).unsafe_set(0, 5)`)
   3. Expression positions: `if` / `match` arms, `let _ =`, multi-line calls with trailing commas
   4. Untouched receivers: custom struct `P::unsafe_get` / `P::unsafe_set`, `String::unsafe_get`
+  5. `Bytes` / `BytesView` `.unsafe_get(i)` (decoder-style `self.data.unsafe_get(q)` hot loop, `b[a:b]` views,
+     interpolation holes) lowered to native `recv[i]`, and newline-leading `.unsafe_get(` chains the direct
+     rewrite cannot see whole falling back to `mbt_compat::bytes_unsafe_get`
 and asserts the generated `.pion` holds no `arr_unsafe_*` / `fixed_array_unsafe_*` helper call.
 """
 import argparse, os, re, shutil, subprocess, tempfile
@@ -115,8 +118,57 @@ pub fn run_f3e_4() -> String {
   ps + "|" + su
 }
 
+priv struct Dec {
+  data : Bytes
+  mut pos : Int
+}
+
+fn Dec::sum(self : Dec, n : Int) -> Int {
+  let mut acc = 0
+  let mut q = self.pos
+  while q < self.pos + n {
+    acc = acc * 31 + self.data.unsafe_get(q).to_int()
+    q = q + 1
+  }
+  self.pos = q
+  acc
+}
+
+fn pick_bytes(b : Bytes, _k : Int) -> Bytes {
+  b
+}
+
+fn view_sum(bv : BytesView) -> Int {
+  let mut acc = 0
+  for i = 0; i < bv.length(); i = i + 1 {
+    acc = acc + bv.unsafe_get(i).to_int() * (i + 1)
+  }
+  acc
+}
+
+pub fn run_f3e_5() -> String {
+  let b : Bytes = b"\x00\x7f\x80\xff\x10\x20"
+  let d : Dec = { data: b, pos: 1 }
+  let s1 = d.sum(3)
+  let first = b.unsafe_get(0).to_int()
+  let last = b.unsafe_get(b.length() - 1).to_int()
+  let fb = b
+    .unsafe_get(3)
+    .to_int() + pick_bytes(
+    b,
+    0).unsafe_get(5).to_int()
+  let hole = "\{b.unsafe_get(2)}"
+  let bv = b[1:5]
+  let v1 = bv.unsafe_get(0).to_int()
+  let v2 = bv
+    .unsafe_get(bv.length() - 1)
+    .to_int()
+  s1.to_string() + "," + d.pos.to_string() + "|" + first.to_string() + "," + last.to_string() + "," + fb.to_string() + "," + hole + "|" + v1.to_string() + "," + v2.to_string() + "," + view_sum(bv).to_string()
+}
+
 pub fn run_all() -> String {
-  "F3e-1:" + run_f3e_1() + "\nF3e-2:" + run_f3e_2() + "\nF3e-3:" + run_f3e_3() + "\nF3e-4:" + run_f3e_4()
+  "F3e-1:" + run_f3e_1() + "\nF3e-2:" + run_f3e_2() + "\nF3e-3:" + run_f3e_3() + "\nF3e-4:" + run_f3e_4() +
+  "\nF3e-5:" + run_f3e_5()
 }
 '''
 
@@ -163,6 +215,13 @@ def main():
         assert not hits, f"generated .pion still calls generic unsafe helpers: {hits}\n{gen}"
         assert "mbt_compat::utf16_code_unit_at(s, " in gen, f"String::unsafe_get must keep its UTF-16 helper\n{gen}"
         assert "p.unsafe_get(2)" in gen and "p.unsafe_set(1, 2)" in gen, f"custom struct methods must stay untouched\n{gen}"
+        for frag in ("self.data[q].to_int()", "bv[i].to_int()", "b[0].to_int()", "pick_bytes(b, 0)[5]", "bv[0].to_int()"):
+            assert frag in gen, f"Bytes / BytesView unsafe_get must lower to native indexing: {frag!r}\n{gen}"
+        assert "mbt_compat::bytes_unsafe_get(b, 3)" in gen and "mbt_compat::bytes_unsafe_get(bv, " in gen, (
+            f"newline-leading Bytes unsafe_get chains must fall back to mbt_compat::bytes_unsafe_get\n{gen}"
+        )
+        left = [m for m in re.findall(r"(\w+)\s*\.unsafe_get\(", gen) if m != "p"]
+        assert not left, f"unresolved .unsafe_get( calls left: {left}\n{gen}"
         open(os.path.join(pl, "pion.toml"), "w").write(f'[package]\nname = "f3elib"\nversion = "0.1.0"\n[dependencies]\nmbt_compat = {{ path = "{COMPAT_DIR}" }}\n')
         open(os.path.join(pl, "src", "main.pion"), "w").write('pub fn main(w : World) -> Int { io_println(w, run_all()); 0 }\n')
         pion_native = run_cmd([args.pionc, "run", pl])
@@ -172,7 +231,8 @@ def main():
             "F3e-1:1|1,99,3,|100,200,300,|100,200,300,|i;v\n"
             "F3e-2:7|7,0,|5,8,|52|recv;recv;frecv\n"
             "F3e-3:1,4,|10,5,9,|6\n"
-            "F3e-4:302,6|233,55357,122"
+            "F3e-4:302,6|233,55357,122\n"
+            "F3e-5:126270,4|0,32,287,128|127,16,1212"
         )
         assert moon_out == expected and pion_native == moon_out and pion_wasm == moon_out, (
             f"MISMATCH:\nEXPECTED:\n{expected}\nMOON:\n{moon_out}\nNATIVE:\n{pion_native}\nWASM32:\n{pion_wasm}"
