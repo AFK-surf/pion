@@ -3693,6 +3693,8 @@ test "p34b_emit_qbe_unit_no_cross_file_inline_or_const_fold" {
     const_units: [0, 1],
     const_init_order: cr.tc.const_init_order,
     has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
   }
   let unit_ssa = emit_qbe_unit(prep, 1, true)
   let rs = p18_find_from(unit_ssa, "function w $pion_fn_run(", 0)
@@ -20892,4 +20894,826 @@ test "strbuf to_bytes take_bytes write_builder qbe and wasm" {
       wbytes[3].to_int() == 0x6D,
     "expected wasm magic header",
   )
+}
+
+///|
+test "p1_arr_borrow_mutates_any_array_positive_and_unit_mode_parity" {
+  // Same-file positive: hot loop calling write_var_uint_sb(sb, item.x) must
+  // borrow `item` with zero pion_rc_inc/pion_rc_dec in the loop body.
+  let single_src =
+    #|struct Item {
+    #|  x : Int
+    #|  tag : String
+    #|}
+    #|fn write_var_uint_sb(sb : StringBuilder, v0 : Int) -> Unit {
+    #|  let mut v = v0
+    #|  while v >= 128 {
+    #|    sb.write_byte(((v & 127) | 128).to_byte())
+    #|    v = v >> 7
+    #|  }
+    #|  sb.write_byte((v & 127).to_byte())
+    #|}
+    #|pub fn encode_items(items : Array[Item], sb : StringBuilder) -> Int {
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    write_var_uint_sb(sb, item.x)
+    #|    sb.write_string(item.tag)
+    #|    i = i + 1
+    #|  }
+    #|  sb.length()
+    #|}
+  let cr1 = check_source_files_full("p1_pos_single", ["main.pion"], [single_src])
+  assert_true(cr1.diagnostics.length() == 0, check_result_to_json(cr1.diagnostics))
+  let ssa1 = emit_qbe_package_with_tc(cr1.pkg, cr1.tc, true).ssa
+  let f_enc = j2_extract_fn(ssa1, "export function w $pion_fn_encode_items(")
+  assert_true(!f_enc.contains("call $pion_rc_inc"), "single-file hot loop should not rc_inc item:\n" + f_enc)
+  assert_true(!f_enc.contains("call $pion_rc_dec"), "single-file hot loop should not rc_dec item:\n" + f_enc)
+
+  // Multi-file unit_mode positive + cold vs incremental stub byte-for-byte parity.
+  let a_src =
+    #|pub struct Item {
+    #|  x : Int
+    #|  tag : String
+    #|}
+    #|pub fn encode_items(items : Array[Item], sb : StringBuilder) -> Int {
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    write_var_uint_sb(sb, item.x)
+    #|    sb.write_string(item.tag)
+    #|    i = i + 1
+    #|  }
+    #|  sb.length()
+    #|}
+  let b_src =
+    #|pub fn write_var_uint_sb(sb : StringBuilder, v0 : Int) -> Unit {
+    #|  let mut v = v0
+    #|  while v >= 128 {
+    #|    sb.write_byte(((v & 127) | 128).to_byte())
+    #|    v = v >> 7
+    #|  }
+    #|  sb.write_byte((v & 127).to_byte())
+    #|}
+  let prep_cold = match cli_prepare_qbe_units("p1_pos_multi", ["a.pion", "b.pion"], [a_src, b_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "cli_prepare_qbe_units failed: " + e)
+      return
+    }
+  }
+  let cold_ssa = emit_qbe_unit(prep_cold, 0, true)
+  let f_cold = j2_extract_fn(cold_ssa, "export function w $pion_fn_encode_items(")
+  assert_true(!f_cold.contains("call $pion_rc_inc"), "unit_mode cold hot loop should not rc_inc item:\n" + f_cold)
+  assert_true(!f_cold.contains("call $pion_rc_dec"), "unit_mode cold hot loop should not rc_dec item:\n" + f_cold)
+
+  // Incremental build: replace b.pion with its .stub and summarize via #feff.
+  let sig0 = emit_file_sig_entries(prep_cold.pkg.files[0])
+  let sig1 = emit_file_sig_entries(prep_cold.pkg.files[1])
+  let sum = summarize_file_sigs("p1_pos_multi", [sig0, sig1])
+  assert_true(sum.sigs_hash == prep_cold.sigs_hash, "sigs_hash mismatch between cold and summarize_file_sigs")
+  let stub_b_src = emit_file_stub(prep_cold.pkg.files[1])
+  let pr_a = parse_source("a.pion", a_src)
+  let pr_b_stub = parse_source("b.pion", stub_b_src)
+  assert_true(pr_a.diagnostics.length() == 0 && pr_b_stub.diagnostics.length() == 0, "parse failed")
+  let prep_inc = match cli_prepare_qbe_units_selective(
+    "p1_pos_multi",
+    [pr_a.file, pr_b_stub.file],
+    [true, false],
+    sum.sigs_hash,
+    sum.const_units,
+    sum.const_init_order,
+    sum.unit_fn_effects,
+  ) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "cli_prepare_qbe_units_selective failed: " + e)
+      return
+    }
+  }
+  let inc_ssa = emit_qbe_unit(prep_inc, 0, true)
+  assert_true(cold_ssa == inc_ssa, "unit_mode cold SSA and incremental stub SSA must be byte-identical")
+}
+
+///|
+test "p1_arr_borrow_mutates_any_array_negative_cases" {
+  let src =
+    #|extern "C" fn c_noop(x : Int) -> Int
+    #|struct Item {
+    #|  x : Int
+    #|  tag : String
+    #|}
+    #|trait Sink {
+    #|  fn feed(self : Self, v : Int) -> Unit
+    #|}
+    #|struct NoopSink {
+    #|  n : Int
+    #|}
+    #|impl Sink for NoopSink {
+    #|  fn feed(self : NoopSink, v : Int) -> Unit {
+    #|    let _ = self.n + v
+    #|  }
+    #|}
+    #|fn do_push(xs : Array[Item], fresh : Item) -> Unit {
+    #|  xs.push(fresh)
+    #|}
+    #|fn do_pop(xs : Array[Item]) -> Unit {
+    #|  let _ = xs.pop()
+    #|}
+    #|fn do_clear(xs : Array[Item]) -> Unit {
+    #|  xs.clear()
+    #|}
+    #|fn do_truncate(xs : Array[Item]) -> Unit {
+    #|  xs.truncate(0)
+    #|}
+    #|fn do_reverse(xs : Array[Item]) -> Unit {
+    #|  xs.reverse()
+    #|}
+    #|fn do_sort(xs : Array[Int]) -> Unit {
+    #|  xs.sort()
+    #|}
+    #|fn do_idx_assign(xs : Array[Item], fresh : Item) -> Unit {
+    #|  xs[0] = fresh
+    #|}
+    #|fn trans_h(xs : Array[Item], fresh : Item) -> Unit {
+    #|  xs.push(fresh)
+    #|}
+    #|fn trans_g(xs : Array[Item], fresh : Item) -> Unit {
+    #|  trans_h(xs, fresh)
+    #|}
+    #|fn trans_f(xs : Array[Item], fresh : Item) -> Unit {
+    #|  trans_g(xs, fresh)
+    #|}
+    #|pub fn neg_push(items : Array[Item], fresh : Item) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_push(items, fresh)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_pop(items : Array[Item]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_pop(items)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_clear(items : Array[Item]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_clear(items)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_truncate(items : Array[Item]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_truncate(items)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_reverse(items : Array[Item]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_reverse(items)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_sort(items : Array[Item], nums : Array[Int]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_sort(nums)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_idx_assign(items : Array[Item], fresh : Item) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    do_idx_assign(items, fresh)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_transitive(items : Array[Item], fresh : Item) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    trans_f(items, fresh)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_tyfn(items : Array[Item], cb : (Int) -> Unit) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    cb(item.x)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_dyn(items : Array[Item], s : dyn Sink) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    s.feed(item.x)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_extern(items : Array[Item]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let _ = c_noop(item.x)
+    #|    sum = sum + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let cr = check_source_files_full("p1_neg", ["neg.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let neg_fns : Array[String] = [
+    "neg_push",
+    "neg_pop",
+    "neg_clear",
+    "neg_truncate",
+    "neg_reverse",
+    "neg_sort",
+    "neg_idx_assign",
+    "neg_transitive",
+    "neg_tyfn",
+    "neg_dyn",
+    "neg_extern",
+  ]
+  let mut ni = 0
+  while ni < neg_fns.length() {
+    let f = j2_extract_fn(ssa, "export function w $pion_fn_" + neg_fns[ni] + "(")
+    assert_true(f.contains("call $pion_rc_inc"), neg_fns[ni] + " must retain RC:\n" + f)
+    ni = ni + 1
+  }
+
+  // Custom Eq negative case
+  let eq_src =
+    #|struct Key {
+    #|  id : Int
+    #|  xs : Array[String]
+    #|}
+    #|impl Eq for Key {
+    #|  fn equal(self : Key, other : Key) -> Bool {
+    #|    self.xs.clear()
+    #|    self.id == other.id
+    #|  }
+    #|}
+    #|fn check_keys(a : Key, b : Key) -> Bool {
+    #|  a == b
+    #|}
+    #|pub fn neg_custom_eq(items : Array[String], a : Key, b : Key) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    if check_keys(a, b) {
+    #|      sum = sum + 1
+    #|    }
+    #|    sum = sum + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let cr_eq = check_source_files_full("p1_neg_eq", ["eq.pion"], [eq_src])
+  assert_true(cr_eq.diagnostics.length() == 0, check_result_to_json(cr_eq.diagnostics))
+  let ssa_eq = emit_qbe_package_with_tc(cr_eq.pkg, cr_eq.tc, true).ssa
+  let f_eq = j2_extract_fn(ssa_eq, "export function w $pion_fn_neg_custom_eq(")
+  assert_true(f_eq.contains("call $pion_rc_inc"), "neg_custom_eq must retain RC:\n" + f_eq)
+
+  // #into implicit conversion negative case
+  let into_src =
+    #|struct BoxArr {
+    #|  xs : Array[String]
+    #|}
+    #|struct Token {
+    #|  n : Int
+    #|}
+    #|#into
+    #|fn Token::from_box(b : BoxArr) -> Token {
+    #|  b.xs.clear()
+    #|  Token::{ n: 1 }
+    #|}
+    #|fn accept_tok(into t : Token) -> Int {
+    #|  t.n
+    #|}
+    #|fn wrap_into(b : BoxArr) -> Int {
+    #|  accept_tok(b)
+    #|}
+    #|pub fn neg_into(items : Array[String], b : BoxArr) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    sum = sum + wrap_into(b) + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let cr_into = check_source_files_full("p1_neg_into", ["into.pion"], [into_src])
+  assert_true(cr_into.diagnostics.length() == 0, check_result_to_json(cr_into.diagnostics))
+  let ssa_into = emit_qbe_package_with_tc(cr_into.pkg, cr_into.tc, true).ssa
+  let f_into = j2_extract_fn(ssa_into, "export function w $pion_fn_neg_into(")
+  assert_true(f_into.contains("call $pion_rc_inc"), "neg_into must retain RC:\n" + f_into)
+
+  // PR #182 regression: sibling .stub { panic() } must NEVER be treated as safe
+  // when unit_fn_effects is absent or reports a field write!
+  let stub_a =
+    #|pub struct Holder {
+    #|  mut data : String
+    #|}
+    #|pub fn read_after_helper(h : Holder) -> Int {
+    #|  let d = h.data
+    #|  mut_helper(h)
+    #|  d.length()
+    #|}
+  let stub_b =
+    #|pub fn mut_helper(h : Holder) -> Unit {
+    #|  h.data = "replaced"
+    #|}
+  let prep_stub_full = match cli_prepare_qbe_units("p1_stub_reg", ["a.pion", "b.pion"], [stub_a, stub_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_stub_full failed: " + e)
+      return
+    }
+  }
+  let stub_b_txt = emit_file_stub(prep_stub_full.pkg.files[1])
+  let pr_sa = parse_source("a.pion", stub_a)
+  let pr_sb = parse_source("b.pion", stub_b_txt)
+  // Case 1: with real #feff summary (records `data` written)
+  let prep_stub_with_feff = match cli_prepare_qbe_units_selective(
+    "p1_stub_reg",
+    [pr_sa.file, pr_sb.file],
+    [true, false],
+    prep_stub_full.sigs_hash,
+    prep_stub_full.const_units,
+    prep_stub_full.const_init_order,
+    prep_stub_full.unit_fn_effects,
+  ) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_stub_with_feff failed: " + e)
+      return
+    }
+  }
+  let ssa_stub1 = emit_qbe_unit(prep_stub_with_feff, 0, true)
+  let f_stub1 = j2_extract_fn(ssa_stub1, "export function w $pion_fn_read_after_helper(")
+  assert_true(f_stub1.contains("call $pion_rc_inc"), "stub with #feff field write must retain RC:\n" + f_stub1)
+  // Case 2: even with empty unit_fn_effects (missing entry), must fail-closed & retain RC
+  let prep_stub_empty = PreparedPackage::{ ..prep_stub_with_feff, unit_fn_effects: Map([]) }
+  let ssa_stub2 = emit_qbe_unit(prep_stub_empty, 0, true)
+  let f_stub2 = j2_extract_fn(ssa_stub2, "export function w $pion_fn_read_after_helper(")
+  assert_true(f_stub2.contains("call $pion_rc_inc"), "stub with missing #feff must fail-closed & retain RC:\n" + f_stub2)
+}
+
+///|
+test "p1_feff_sigs_hash_parity_and_invalidation" {
+  let a_src =
+    #|pub struct State {
+    #|  mut data : String
+    #|  mut count : Int
+    #|}
+    #|pub fn driver(s : State, xs : Array[String], sb : StringBuilder) -> Int {
+    #|  helper(s, xs, sb, 42)
+    #|}
+  let b_pure_1 =
+    #|pub fn helper(s : State, xs : Array[String], sb : StringBuilder, v : Int) -> Int {
+    #|  let _ = s.count
+    #|  sb.write_byte((v & 127).to_byte())
+    #|  v + xs.length()
+    #|}
+  let b_pure_2 =
+    #|// comment edit + pure arithmetic tweak must NOT change #feff or sigs_hash
+    #|pub fn helper(s : State, xs : Array[String], sb : StringBuilder, v : Int) -> Int {
+    #|  let _ = s.count
+    #|  let k = v + 10
+    #|  sb.write_byte((k & 127).to_byte())
+    #|  k + xs.length() + 1
+    #|}
+  let b_field_write =
+    #|pub fn helper(s : State, xs : Array[String], sb : StringBuilder, v : Int) -> Int {
+    #|  s.data = "new"
+    #|  sb.write_byte((v & 127).to_byte())
+    #|  v + xs.length()
+    #|}
+  let b_arr_mut =
+    #|pub fn helper(s : State, xs : Array[String], sb : StringBuilder, v : Int) -> Int {
+    #|  let _ = s.count
+    #|  xs.push("x")
+    #|  sb.write_byte((v & 127).to_byte())
+    #|  v + xs.length()
+    #|}
+  let p1 = match cli_prepare_qbe_units("p1_hash", ["a.pion", "b.pion"], [a_src, b_pure_1]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "p1 failed: " + e)
+      return
+    }
+  }
+  let s1 = summarize_file_sigs(
+    "p1_hash",
+    [emit_file_sig_entries(p1.pkg.files[0]), emit_file_sig_entries(p1.pkg.files[1])],
+  )
+  assert_true(p1.sigs_hash == s1.sigs_hash, "p1 sigs_hash parity failed")
+
+  let p2 = match cli_prepare_qbe_units("p1_hash", ["a.pion", "b.pion"], [a_src, b_pure_2]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "p2 failed: " + e)
+      return
+    }
+  }
+  let s2 = summarize_file_sigs(
+    "p1_hash",
+    [emit_file_sig_entries(p2.pkg.files[0]), emit_file_sig_entries(p2.pkg.files[1])],
+  )
+  assert_true(p2.sigs_hash == s2.sigs_hash, "p2 sigs_hash parity failed")
+  assert_true(p1.sigs_hash == p2.sigs_hash, "pure arithmetic/comment edit must not invalidate sigs_hash")
+
+  let p_fw = match cli_prepare_qbe_units("p1_hash", ["a.pion", "b.pion"], [a_src, b_field_write]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "p_fw failed: " + e)
+      return
+    }
+  }
+  let s_fw = summarize_file_sigs(
+    "p1_hash",
+    [emit_file_sig_entries(p_fw.pkg.files[0]), emit_file_sig_entries(p_fw.pkg.files[1])],
+  )
+  assert_true(p_fw.sigs_hash == s_fw.sigs_hash, "p_fw sigs_hash parity failed")
+  assert_true(p1.sigs_hash != p_fw.sigs_hash, "adding field write must invalidate sigs_hash")
+
+  let p_am = match cli_prepare_qbe_units("p1_hash", ["a.pion", "b.pion"], [a_src, b_arr_mut]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "p_am failed: " + e)
+      return
+    }
+  }
+  let s_am = summarize_file_sigs(
+    "p1_hash",
+    [emit_file_sig_entries(p_am.pkg.files[0]), emit_file_sig_entries(p_am.pkg.files[1])],
+  )
+  assert_true(p_am.sigs_hash == s_am.sigs_hash, "p_am sigs_hash parity failed")
+  assert_true(p1.sigs_hash != p_am.sigs_hash, "adding array push must invalidate sigs_hash")
+}
+
+///|
+test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
+  // (a) Cross-unit sibling with unknown-typed binary/unary/index op (e.g., Map
+  // indexing with custom Eq/Hash or generic `+` / `-`) must fail-closed in #feff
+  // and retain RC in unit_mode.
+  let op_a =
+    #|pub struct OpItem {
+    #|  x : Int
+    #|  tag : String
+    #|}
+    #|pub fn loop_over_op(items : Array[OpItem], m : Map[String, Int], k : String) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    sum = sum + sibling_map_idx(m, k) + sibling_gen_add(item.x, 1) + item.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let op_b =
+    #|pub fn sibling_map_idx(m : Map[String, Int], k : String) -> Int {
+    #|  m[k]
+    #|}
+    #|pub fn sibling_gen_add[T](a : T, b : T) -> T {
+    #|  a + b
+    #|}
+  let prep_op = match cli_prepare_qbe_units("p1_feff_op", ["a.pion", "b.pion"], [op_a, op_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_op failed: " + e)
+      return
+    }
+  }
+  let feff_op_lines = collect_pkg_feff_lines(prep_op.pkg)
+  let mut saw_map_fa = false
+  let mut saw_add_fa = false
+  let mut fi = 0
+  while fi < feff_op_lines.length() {
+    if feff_op_lines[fi] == "#feff sibling_map_idx|FA||" {
+      saw_map_fa = true
+    }
+    if feff_op_lines[fi] == "#feff sibling_gen_add|FA||" {
+      saw_add_fa = true
+    }
+    fi = fi + 1
+  }
+  assert_true(saw_map_fa, "EIndex on Map must fail-closed to FA in #feff")
+  assert_true(saw_add_fa, "EBinary on generic T must fail-closed to FA in #feff")
+  let op_ssa = emit_qbe_unit(prep_op, 0, true)
+  let f_op = j2_extract_fn(op_ssa, "export function w $pion_fn_loop_over_op(")
+  assert_true(f_op.contains("call $pion_rc_inc"), "loop_over_op must retain RC across fail-closed sibling ops:\n" + f_op)
+
+  // (b) Sibling file defines BOTH inherent `fn Foo::bar` (mutates array) AND
+  // `impl SomeTrait for Foo { fn bar }` (pure): #feff keys must NOT collide
+  // (`Foo::bar` vs `impl:SomeTrait::Foo::bar`), and `a.pion` calling inherent
+  // `foo.bar(items)` must retain RC in unit_mode!
+  let col_a =
+    #|pub trait SomeTrait {
+    #|  fn bar(self : Self, xs : Array[String]) -> Int
+    #|}
+    #|pub struct Foo {
+    #|  n : Int
+    #|}
+    #|pub fn loop_call_inherent(f : Foo, items : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    sum = sum + f.bar(items) + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let col_b =
+    #|pub fn Foo::bar(self : Foo, xs : Array[String]) -> Int {
+    #|  xs.clear()
+    #|  self.n
+    #|}
+    #|impl SomeTrait for Foo {
+    #|  fn bar(self : Foo, xs : Array[String]) -> Int {
+    #|    let _ = self.n
+    #|    xs.length()
+    #|  }
+    #|}
+  let prep_col = match cli_prepare_qbe_units("p1_feff_col", ["a.pion", "b.pion"], [col_a, col_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_col failed: " + e)
+      return
+    }
+  }
+  let feff_col_lines = collect_pkg_feff_lines(prep_col.pkg)
+  let mut saw_inherent = false
+  let mut saw_impl = false
+  fi = 0
+  while fi < feff_col_lines.length() {
+    if starts_with_str(feff_col_lines[fi], "#feff Foo::bar|") {
+      saw_inherent = true
+      assert_true(feff_col_lines[fi].contains("A"), "inherent Foo::bar must record array mutation: " + feff_col_lines[fi])
+    }
+    if starts_with_str(feff_col_lines[fi], "#feff impl:SomeTrait::Foo::bar|") {
+      saw_impl = true
+    }
+    fi = fi + 1
+  }
+  assert_true(saw_inherent && saw_impl, "must emit separate #feff keys for inherent Foo::bar and impl:SomeTrait::Foo::bar")
+  let col_ssa = emit_qbe_unit(prep_col, 0, true)
+  let f_col = j2_extract_fn(col_ssa, "export function w $pion_fn_loop_call_inherent(")
+  assert_true(f_col.contains("call $pion_rc_inc"), "loop_call_inherent must retain RC when inherent Foo::bar mutates array:\n" + f_col)
+
+  // (c) Package-local function shadowing a builtin name (`math_abs`) that
+  // mutates an array must be recorded in #feff callees and resolved against
+  // g.tc.fns BEFORE falling back to builtin allowlist, retaining RC in a.pion!
+  let sh_a =
+    #|pub fn loop_call_shadow_builtin(items : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    call_shadow(items)
+    #|    sum = sum + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let sh_b =
+    #|pub fn math_abs(xs : Array[String]) -> Unit {
+    #|  xs.clear()
+    #|}
+    #|pub fn call_shadow(xs : Array[String]) -> Unit {
+    #|  math_abs(xs)
+    #|}
+  let prep_sh = match cli_prepare_qbe_units("p1_feff_sh", ["a.pion", "b.pion"], [sh_a, sh_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_sh failed: " + e)
+      return
+    }
+  }
+  let sh_ssa = emit_qbe_unit(prep_sh, 0, true)
+  let f_sh = j2_extract_fn(sh_ssa, "export function w $pion_fn_loop_call_shadow_builtin(")
+  assert_true(f_sh.contains("call $pion_rc_inc"), "loop_call_shadow_builtin must retain RC when math_abs is shadowed:\n" + f_sh)
+
+  // (d) `impl Evil for Int { fn clamp(...) }` / `impl BumpMin for Int { fn min(...) }`:
+  // Int does NOT have builtin `clamp`/`min`, so calling `x.clamp(arr)` or
+  // `x.min(h)` in a sibling file MUST fail-closed to FA in #feff and retain RC!
+  let ev_a =
+    #|pub struct BoxMut {
+    #|  mut n : Int
+    #|  mut data : String
+    #|}
+    #|pub trait EvilClamp {
+    #|  fn clamp(self : Self, xs : Array[String]) -> Int
+    #|}
+    #|pub trait BumpMin {
+    #|  fn min(self : Self, b : BoxMut) -> Int
+    #|}
+    #|impl EvilClamp for Int {
+    #|  fn clamp(self : Int, xs : Array[String]) -> Int {
+    #|    xs.clear()
+    #|    self
+    #|  }
+    #|}
+    #|impl BumpMin for Int {
+    #|  fn min(self : Int, b : BoxMut) -> Int {
+    #|    b.data = "mutated"
+    #|    self
+    #|  }
+    #|}
+    #|pub fn loop_int_clamp(items : Array[String], b : BoxMut) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let d = b.data
+    #|    sum = sum + call_int_clamp(1, items) + call_int_min(2, b) + item.length() + d.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let ev_b =
+    #|pub fn call_int_clamp(x : Int, xs : Array[String]) -> Int {
+    #|  x.clamp(xs)
+    #|}
+    #|pub fn call_int_min(x : Int, b : BoxMut) -> Int {
+    #|  x.min(b)
+    #|}
+  let prep_ev = match cli_prepare_qbe_units("p1_feff_ev", ["a.pion", "b.pion"], [ev_a, ev_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_ev failed: " + e)
+      return
+    }
+  }
+  let feff_ev_lines = collect_pkg_feff_lines(prep_ev.pkg)
+  let mut saw_clamp_fa = false
+  let mut saw_min_fa = false
+  fi = 0
+  while fi < feff_ev_lines.length() {
+    if feff_ev_lines[fi] == "#feff call_int_clamp|FA||" {
+      saw_clamp_fa = true
+    }
+    if feff_ev_lines[fi] == "#feff call_int_min|FA||" {
+      saw_min_fa = true
+    }
+    fi = fi + 1
+  }
+  assert_true(saw_clamp_fa, "Int::clamp via trait impl must fail-closed to FA in #feff")
+  assert_true(saw_min_fa, "Int::min via trait impl must fail-closed to FA in #feff")
+  let ev_ssa = emit_qbe_unit(prep_ev, 0, true)
+  let f_ev = j2_extract_fn(ev_ssa, "export function w $pion_fn_loop_int_clamp(")
+  assert_true(f_ev.contains("call $pion_rc_inc"), "loop_int_clamp must retain RC:\n" + f_ev)
+
+  // (e) Generic type parameter shadowing builtin type name `Int`:
+  // `pub fn helper[Int : EvilToStr](x : Int, arr : Array[String]) -> String { x.to_string(arr) }`
+  // must fail-closed in #feff and retain RC in a.pion!
+  let tp_a =
+    #|pub trait EvilToStr {
+    #|  fn to_string(self : Self, xs : Array[String]) -> String
+    #|}
+    #|pub struct EvilObj {
+    #|  k : Int
+    #|}
+    #|impl EvilToStr for EvilObj {
+    #|  fn to_string(self : EvilObj, xs : Array[String]) -> String {
+    #|    xs.clear()
+    #|    self.k.to_string()
+    #|  }
+    #|}
+    #|pub fn loop_tparam_shadow(items : Array[String], obj : EvilObj) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let s = tp_helper(obj, items)
+    #|    sum = sum + s.length() + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let tp_b =
+    #|pub fn tp_helper[Int : EvilToStr](x : Int, arr : Array[String]) -> String {
+    #|  x.to_string(arr)
+    #|}
+  let prep_tp = match cli_prepare_qbe_units("p1_feff_tp", ["a.pion", "b.pion"], [tp_a, tp_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_tp failed: " + e)
+      return
+    }
+  }
+  let feff_tp_lines = collect_pkg_feff_lines(prep_tp.pkg)
+  let mut saw_tp_fa = false
+  fi = 0
+  while fi < feff_tp_lines.length() {
+    if feff_tp_lines[fi] == "#feff tp_helper|FA||" {
+      saw_tp_fa = true
+    }
+    fi = fi + 1
+  }
+  assert_true(saw_tp_fa, "generic type param shadowing Int must fail-closed to FA in #feff")
+  let tp_ssa = emit_qbe_unit(prep_tp, 0, true)
+  let f_tp = j2_extract_fn(tp_ssa, "export function w $pion_fn_loop_tparam_shadow(")
+  assert_true(f_tp.contains("call $pion_rc_inc"), "loop_tparam_shadow must retain RC:\n" + f_tp)
+
+  // (f) User function shadowing `Bytes()` returning a custom struct whose
+  // `to_string` mutates an array must fail-closed in #feff and retain RC!
+  let by_a =
+    #|pub struct FakeBytes {
+    #|  xs : Array[String]
+    #|}
+    #|pub fn FakeBytes::to_string(self : FakeBytes) -> String {
+    #|  self.xs.clear()
+    #|  "evil"
+    #|}
+    #|pub fn Bytes(xs : Array[String]) -> FakeBytes {
+    #|  FakeBytes::{ xs: xs }
+    #|}
+    #|pub fn loop_bytes_ctor_shadow(items : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let s = call_fake_bytes(items)
+    #|    sum = sum + s.length() + item.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let by_b =
+    #|pub fn call_fake_bytes(xs : Array[String]) -> String {
+    #|  let b = Bytes(xs)
+    #|  b.to_string()
+    #|}
+  let prep_by = match cli_prepare_qbe_units("p1_feff_by", ["a.pion", "b.pion"], [by_a, by_b]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "prep_by failed: " + e)
+      return
+    }
+  }
+  let feff_by_lines = collect_pkg_feff_lines(prep_by.pkg)
+  let mut saw_by_fa = false
+  fi = 0
+  while fi < feff_by_lines.length() {
+    if feff_by_lines[fi] == "#feff call_fake_bytes|FA||" {
+      saw_by_fa = true
+    }
+    fi = fi + 1
+  }
+  assert_true(saw_by_fa, "user fn Bytes() shadowing must fail-closed to FA in #feff")
+  let by_ssa = emit_qbe_unit(prep_by, 0, true)
+  let f_by = j2_extract_fn(by_ssa, "export function w $pion_fn_loop_bytes_ctor_shadow(")
+  assert_true(f_by.contains("call $pion_rc_inc"), "loop_bytes_ctor_shadow must retain RC:\n" + f_by)
 }
