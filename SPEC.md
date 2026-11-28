@@ -481,8 +481,11 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_strbuf_push_byte(void *sb, int32_t b);`
 - `void  pion_strbuf_push_char(void *sb, int32_t cp);`
 - `void  pion_strbuf_push_int(void *sb, int64_t v);`
+- `void  pion_strbuf_push_buf(void *sb, void *other);` (`StringBuilder::write_builder(self, other : StringBuilder) -> Unit`; appends `other`'s bytes to `sb`, safely handling `sb == other` self-concatenation including reallocation)
 - `void  pion_strbuf_reset(void *sb);`
 - `void* pion_strbuf_to_str(void *sb);`
+- `void* pion_strbuf_to_bytes(void *sb);` (`StringBuilder::to_bytes(self) -> Bytes`; non-destructive copy directly into a fresh `Bytes` without an intermediate `String`)
+- `void* pion_strbuf_take_bytes(void *sb);` (`StringBuilder::take_bytes(self) -> Bytes`; deterministically resets `self.length() == 0` on all builders — including shared, frozen, or module-level immortal builders — matching `reset()`, independent of RC or target. On native when `sb` is uniquely owned (`rc == 1`, not `FROZEN`/`IMMORTAL`, `len > 0`), transfers `sb`'s backing buffer and `cap` in O(1) without copying (`sb.data = NULL`, `sb.len = 0`, `sb.cap = 0`, safe for all subsequent operations); otherwise performs a single copy and clears `sb`)
 - `StringBuilder::length() -> Int` (reads `PionStrBuf.len` at offset 0)
 
 **Array (`PionArray`: `{ int64_t len; int64_t cap; int32_t elem_is_obj; int32_t elem_stride; int64_t *data; }` — `elem_stride` at `+20`: `0`/`8` = 8-byte slots, `1` = compact 1-byte `Bool`/`Byte`/`Int8` slots with `elem_is_obj = 0`, `4` = compact 4-byte `Float`/`Float32` slots with `elem_is_obj = 0`, `16..=128` = flat inline 2..=16-field immutable structs with `elem_is_obj` storing the RC object field bitmask where bit `k` is 1 iff slot `k` is an RC object pointer):**

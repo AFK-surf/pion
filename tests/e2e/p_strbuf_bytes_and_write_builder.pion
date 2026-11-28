@@ -1,0 +1,165 @@
+let g_sb : StringBuilder = StringBuilder()
+
+fn check_bytes_eq(got : Bytes, expected : String, label : String) -> Unit {
+  if got.length() != expected.length() {
+    panic(label + ": len mismatch")
+  }
+  let mut i = 0
+  while i < got.length() {
+    if got[i].to_int() != expected[i].to_int() {
+      panic(label + ": byte mismatch")
+    }
+    i = i + 1
+  }
+}
+
+fn make_alias_and_take(sb : StringBuilder, alias_ref : StringBuilder) -> Bytes {
+  let out = sb.take_bytes()
+  if alias_ref.length() != 0 {
+    panic("shared take_bytes did not clear alias_ref")
+  }
+  out
+}
+
+pub fn main(world : World) -> Int {
+  // 1. Empty builder
+  let empty = StringBuilder()
+  let eb1 = empty.to_bytes()
+  let eb2 = empty.take_bytes()
+  if eb1.length() != 0 || eb2.length() != 0 || empty.length() != 0 {
+    panic("empty builder failed")
+  }
+
+  // 2. Binary bytes (embedded NUL & high bytes) + non-destructive to_bytes
+  let sb = StringBuilder()
+  sb.write_byte(b'\x00')
+  sb.write_byte(b'A')
+  sb.write_byte(b'\xFF')
+  sb.write_string("hi")
+  let cp = sb.to_bytes()
+  if sb.length() != 5 || cp.length() != 5 {
+    panic("to_bytes length mismatch")
+  }
+  if cp[0].to_int() != 0 || cp[1].to_int() != 65 || cp[2].to_int() != 255 || cp[3].to_int() != 104 || cp[4].to_int() != 105 {
+    panic("to_bytes binary content mismatch")
+  }
+  // Mutating returned Bytes must not affect sb
+  cp[1] = b'Z'
+  let cp2 = sb.to_bytes()
+  if cp2[1].to_int() != 65 {
+    panic("to_bytes aliased sb buffer")
+  }
+
+  // 3. Unique take_bytes (O(1) zero-copy on native) + full post-take_bytes reuse
+  let tk = sb.take_bytes()
+  if sb.length() != 0 || tk.length() != 5 {
+    panic("unique take_bytes failed")
+  }
+  if tk[0].to_int() != 0 || tk[1].to_int() != 65 || tk[2].to_int() != 255 {
+    panic("unique take_bytes content mismatch")
+  }
+  // Post-take_bytes: every StringBuilder method must be safe on data==NULL, cap==0
+  if sb.to_string() != "" || sb.to_bytes().length() != 0 || sb.take_bytes().length() != 0 {
+    panic("post-take_bytes empty reads failed")
+  }
+  sb.reset()
+  sb.write_builder(sb)
+  if sb.length() != 0 {
+    panic("post-take_bytes empty self write_builder failed")
+  }
+  sb.write_byte(b'!')
+  sb.write_char('é')
+  sb.write_string("abc")
+  sb.write_substring("012345", 2, 5)
+  sb.write_bytes("XY".to_bytes())
+  let extra = StringBuilder()
+  extra.write_string("99")
+  sb.write_builder(extra)
+  check_bytes_eq(sb.to_bytes(), "!éabc234XY99", "post-take_bytes full reuse")
+  let tk2 = sb.take_bytes()
+  if sb.length() != 0 {
+    panic("second take_bytes did not clear")
+  }
+  check_bytes_eq(tk2, "!éabc234XY99", "second take_bytes content")
+
+  // 4. Shared rc > 1 take_bytes: deterministic clear + safe copy
+  let shared = StringBuilder()
+  shared.write_string("shared-payload")
+  let shared_tk = make_alias_and_take(shared, shared)
+  if shared.length() != 0 {
+    panic("shared take_bytes did not clear")
+  }
+  check_bytes_eq(shared_tk, "shared-payload", "shared take_bytes content")
+  shared.write_string("reused")
+  check_bytes_eq(shared.to_bytes(), "reused", "shared reuse after take_bytes")
+
+  // 5. Large (>64 KB, exceeding slab/med threshold) to_bytes + take_bytes
+  let big = StringBuilder()
+  let chunk = "0123456789abcdef"
+  let mut i = 0
+  while i < 5000 {
+    big.write_string(chunk)
+    i = i + 1
+  }
+  let big_len = 5000 * 16
+  let big_cp = big.to_bytes()
+  if big_cp.length() != big_len || big.length() != big_len {
+    panic("big to_bytes len mismatch")
+  }
+  let big_tk = big.take_bytes()
+  if big_tk.length() != big_len || big.length() != 0 {
+    panic("big take_bytes len mismatch")
+  }
+  if big_tk[0].to_int() != 48 || big_tk[big_len - 1].to_int() != 102 {
+    panic("big take_bytes content mismatch")
+  }
+
+  // 6. write_builder: cross-builder + self-concatenation across multiple growths
+  let w1 = StringBuilder()
+  let w2 = StringBuilder()
+  w1.write_string("ab")
+  w2.write_string("cd")
+  w1.write_builder(w2)
+  check_bytes_eq(w1.to_bytes(), "abcd", "cross write_builder")
+  let mut k = 0
+  while k < 14 {
+    w1.write_builder(w1)
+    k = k + 1
+  }
+  let expected_self_len = 4 * 16384
+  if w1.length() != expected_self_len {
+    panic("self write_builder len mismatch")
+  }
+  let self_bs = w1.take_bytes()
+  if self_bs.length() != expected_self_len || w1.length() != 0 {
+    panic("self write_builder take_bytes len mismatch")
+  }
+  if self_bs[0].to_int() != 97 || self_bs[expected_self_len - 1].to_int() != 100 {
+    panic("self write_builder content mismatch")
+  }
+  // Post-take_bytes write_builder from non-empty builder
+  w1.write_builder(w2)
+  check_bytes_eq(w1.to_bytes(), "cd", "post-take_bytes write_builder")
+
+  // 7. Module-level immortal StringBuilder: take_bytes deterministically clears to 0
+  g_sb.write_string("abc")
+  let g_tk = g_sb.take_bytes()
+  if g_tk.length() != 3 || g_sb.length() != 0 {
+    panic("module-level immortal take_bytes failed")
+  }
+  check_bytes_eq(g_tk, "abc", "module-level immortal take_bytes content")
+  let g_src = StringBuilder()
+  g_src.write_string("xyz")
+  g_sb.write_builder(g_src)
+  if g_sb.length() != 3 {
+    panic("module-level immortal write_builder failed")
+  }
+  check_bytes_eq(g_sb.to_bytes(), "xyz", "module-level immortal write_builder content")
+  g_sb.reset()
+  if g_sb.length() != 0 {
+    panic("module-level immortal reset failed")
+  }
+
+  io_println(world, "p_strbuf_bytes_and_write_builder ok")
+  0
+}

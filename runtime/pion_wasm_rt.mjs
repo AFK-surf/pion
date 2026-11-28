@@ -1870,6 +1870,51 @@ export function createPionRuntime(options = {}) {
     return obj;
   }
 
+  function pion_strbuf_to_bytes(sb) {
+    const p = pNum(sb);
+    if (!p) return pion_bytes_new(0n);
+    syncViews();
+    const len = Number(dv.getBigInt64(p, true));
+    const dp = Number(dv.getBigInt64(p + 16, true));
+    const out = pion_bytes_new(BigInt(len));
+    syncViews();
+    if (len > 0 && dp) {
+      const dst = Number(dv.getBigInt64(pNum(out) + 16, true));
+      u8.copyWithin(dst, dp, dp + len);
+    }
+    return out;
+  }
+
+  function pion_strbuf_take_bytes(sb) {
+    const p = pNum(sb);
+    if (!p) return pion_bytes_new(0n);
+    syncViews();
+    const len = Number(dv.getBigInt64(p, true));
+    if (len <= 0) {
+      dv.setBigInt64(p, 0n, true);
+      return pion_bytes_new(0n);
+    }
+    const out = pion_strbuf_to_bytes(sb);
+    syncViews();
+    dv.setBigInt64(p, 0n, true);
+    return out;
+  }
+
+  function pion_strbuf_push_buf(sb, other) {
+    const p = pNum(sb), po = pNum(other);
+    if (!p || !po) return;
+    syncViews();
+    const n = Number(dv.getBigInt64(po, true));
+    if (n <= 0) return;
+    const oldLen = Number(dv.getBigInt64(p, true));
+    strbufEnsure(p, n);
+    syncViews();
+    const dstDp = Number(dv.getBigInt64(p + 16, true));
+    const srcDp = Number(dv.getBigInt64(po + 16, true));
+    if (srcDp) u8.copyWithin(dstDp + oldLen, srcDp, srcDp + n);
+    dv.setBigInt64(p, BigInt(oldLen + n), true);
+  }
+
   // --- Array ---
   function arrStride(p) {
     const s = dv.getInt32(p + 20, true);
@@ -2883,6 +2928,7 @@ export function createPionRuntime(options = {}) {
       // StringBuilder
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte,
       pion_strbuf_push_char, pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str,
+      pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
 
       // Array
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow,
