@@ -472,7 +472,15 @@ fn expand_is_chain_as_obls(
       lower_is_chain_segs_with_block(ctx, orig_tokens, segs, next_seg_idx, file, then_lb, then_rb, wrap_some, fail_expr, bound_out, bound_seen)
     }
   }
-  let (tokens, scrut_var, raw_ps, raw_pe, scrut_ty) = as_obls[idx]
+  let (tokens, scrut_var, raw_ps, raw_pe, raw_scrut_ty) = as_obls[idx]
+  let scrut_ty = if raw_scrut_ty.length() > 0 {
+    raw_scrut_ty
+  } else {
+    match lookup_scope_var(ctx, scrut_var) {
+      Some(sv) => sv.ty
+      None => ""
+    }
+  }
   let mut ps = raw_ps
   let mut pe = raw_pe
   while ps + 1 < pe && tokens[ps].kind == TokenKind::LParen &&
@@ -627,13 +635,7 @@ fn expand_is_chain_as_obls(
     } else {
       lower_expr_range(ctx, p_toks, p_s, p_e, file, true).trim()
     }
-    let raw_bs = collect_pattern_binders(p_toks, p_s, p_e)
-    for rb in raw_bs {
-      let bname = resolve_ident_in_scope(ctx, rb)
-      if !ctx.synth_sp_temps.contains(bname) {
-        record_is_chain_binder(ctx, bname, "", bound_out, bound_seen)
-      }
-    }
+    register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, scrut_ty, bound_out, bound_seen)
     let next_s = expand_is_chain_as_obls(
       ctx,
       orig_tokens,
@@ -1145,6 +1147,14 @@ fn register_simple_is_pat_binders(
   bound_seen : Map[String, Bool],
 ) -> Unit {
   let st = scrut_ty.trim()
+  // Simple identifier pattern `x` inherits `scrut_ty` directly.
+  if start + 1 == end && tokens[start].kind == TokenKind::Ident && tokens[start].raw != "_" && st.length() > 0 {
+    let bname = resolve_ident_in_scope(ctx, tokens[start].raw)
+    if !ctx.synth_sp_temps.contains(bname) {
+      record_is_chain_binder(ctx, bname, st, bound_out, bound_seen)
+    }
+    return
+  }
   // Special case: `Some(x)` on `Option[T]`
   if start + 3 < end && tokens[start].kind == TokenKind::UpperIdent && tokens[start].raw == "Some" &&
   tokens[start + 1].kind == TokenKind::LParen && find_matching_delim(tokens, start + 1) == end - 1 &&
@@ -1152,13 +1162,17 @@ fn register_simple_is_pat_binders(
   st.starts_with("Option[") && st.ends_with("]") {
     let inner_ty = st.slice(7, st.length() - 1).trim()
     let bname = resolve_ident_in_scope(ctx, tokens[start + 2].raw)
-    record_is_chain_binder(ctx, bname, inner_ty, bound_out, bound_seen)
+    if !ctx.synth_sp_temps.contains(bname) {
+      record_is_chain_binder(ctx, bname, inner_ty, bound_out, bound_seen)
+    }
     return
   }
   let raw_bs = collect_pattern_binders(tokens, start, end)
   for rb in raw_bs {
     let bname = resolve_ident_in_scope(ctx, rb)
-    record_is_chain_binder(ctx, bname, "", bound_out, bound_seen)
+    if !ctx.synth_sp_temps.contains(bname) {
+      record_is_chain_binder(ctx, bname, "", bound_out, bound_seen)
+    }
   }
 }
 
@@ -1568,17 +1582,7 @@ fn lower_is_chain_segs(
     if lhs_ty.length() > 0 {
       pop_expected_type(ctx)
     }
-    if !use_peeled_as {
-      register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, lhs_ty, bound_out, bound_seen)
-    } else {
-      let raw_bs = collect_pattern_binders(p_toks, p_s, p_e)
-      for rb in raw_bs {
-        let bname = resolve_ident_in_scope(ctx, rb)
-        if !ctx.synth_sp_temps.contains(bname) {
-          record_is_chain_binder(ctx, bname, "", bound_out, bound_seen)
-        }
-      }
-    }
+    register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, lhs_ty, bound_out, bound_seen)
     let next_s = expand_is_chain_as_obls(
       ctx,
       tokens,
@@ -2013,17 +2017,7 @@ fn lower_is_chain_segs_with_block(
     if lhs_ty.length() > 0 {
       pop_expected_type(ctx)
     }
-    if !use_peeled_as {
-      register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, lhs_ty, bound_out, bound_seen)
-    } else {
-      let raw_bs = collect_pattern_binders(p_toks, p_s, p_e)
-      for rb in raw_bs {
-        let bname = resolve_ident_in_scope(ctx, rb)
-        if !ctx.synth_sp_temps.contains(bname) {
-          record_is_chain_binder(ctx, bname, "", bound_out, bound_seen)
-        }
-      }
-    }
+    register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, lhs_ty, bound_out, bound_seen)
     let next_s = expand_is_chain_as_obls(
       ctx,
       tokens,
@@ -2382,6 +2376,7 @@ fn try_lower_value_guard_is_chain(
   else_body : String,
   after_else : Int,
   end : Int,
+  esc_end : Int,
   file : String,
 ) -> Option[String] {
   if check_unsupported_pipe_as_in_cond(ctx, tokens, guard_i + 1, else_idx, file) {
@@ -2411,7 +2406,9 @@ fn try_lower_value_guard_is_chain(
     bound_out,
     bound_seen,
   )
-  let rest_body = lower_stmts_range(ctx, tokens, after_else, end, file)
+  ctx.defer_frames.push(DeferFrame::{ kind: "block", defers: [] })
+  let rest_body = lower_stmts_range_ex(ctx, tokens, after_else, end, esc_end, file)
+  let _ = ctx.defer_frames.pop()
   restore_scope_vars(ctx, saved_sc)
   restore_ident_renames(ctx, saved_rn)
   restore_lifted_local_fns(ctx, saved_lf)
