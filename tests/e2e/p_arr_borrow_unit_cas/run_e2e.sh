@@ -1,0 +1,462 @@
+#!/bin/sh
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+TMP_DIR="$(mktemp -d)"
+CAS_DIR="$TMP_DIR/cas"
+mkdir -p "$CAS_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Part 1: Single-file runtime E2E covering hot-loop array borrow across
+# write_var_uint_sb / StringBuilder::write_builder / take_bytes and all
+# adversarial UAF traps (realloc push, index overwrite, transitive mut,
+# TyFn, dyn Trait, custom Eq, #into).
+cat > "$TMP_DIR/arr_borrow_e2e.pion" <<'EOF'
+struct Item {
+  x : Int
+  tag : String
+}
+
+trait Sink {
+  fn feed(self : Self, v : Int) -> Unit
+}
+
+struct MutSink {
+  xs : Array[Item]
+}
+
+impl Sink for MutSink {
+  fn feed(self : MutSink, v : Int) -> Unit {
+    let mut k = 0
+    while k < 32 {
+      self.xs.push(Item::{ x: v + k, tag: "dyn_" + k.to_string() })
+      k = k + 1
+    }
+    self.xs[0] = Item::{ x: 999, tag: "overwritten_by_dyn" }
+  }
+}
+
+struct EqKey {
+  id : Int
+  xs : Array[String]
+}
+
+impl Eq for EqKey {
+  fn equal(self : EqKey, other : EqKey) -> Bool {
+    self.xs.clear()
+    self.id == other.id
+  }
+}
+
+struct IntoBox {
+  xs : Array[String]
+}
+
+struct IntoTok {
+  v : Int
+}
+
+#into
+fn IntoTok::from_box(b : IntoBox) -> IntoTok {
+  b.xs.clear()
+  IntoTok::{ v: 7 }
+}
+
+fn accept_into_tok(into t : IntoTok) -> Int {
+  t.v
+}
+
+fn wrap_into(b : IntoBox) -> Int {
+  accept_into_tok(b)
+}
+
+fn write_var_uint_sb(sb : StringBuilder, v0 : Int) -> Unit {
+  let mut v = v0
+  while v >= 128 {
+    sb.write_byte(((v & 127) | 128).to_byte())
+    v = v >> 7
+  }
+  sb.write_byte((v & 127).to_byte())
+}
+
+fn hot_encode(items : Array[Item]) -> Int {
+  let sb = StringBuilder()
+  let sub = StringBuilder()
+  let mut i = 0
+  while i < items.length() {
+    let item = items[i]
+    write_var_uint_sb(sb, item.x)
+    sub.write_string(item.tag)
+    sb.write_builder(sub)
+    let _ = sub.take_bytes()
+    i = i + 1
+  }
+  sb.take_bytes().length()
+}
+
+fn trap_push_realloc(xs : Array[Item], seed : Int) -> Unit {
+  let mut k = 0
+  while k < 64 {
+    xs.push(Item::{ x: seed + k, tag: "grow_" + k.to_string() })
+    k = k + 1
+  }
+}
+
+fn trap_overwrite(xs : Array[Item]) -> Unit {
+  xs[0] = Item::{ x: -1, tag: "fresh_replacement_string_0123456789" }
+}
+
+fn trans_h(xs : Array[Item]) -> Unit {
+  trap_overwrite(xs)
+  trap_push_realloc(xs, 100)
+}
+
+fn trans_g(xs : Array[Item]) -> Unit {
+  trans_h(xs)
+}
+
+fn trans_f(xs : Array[Item]) -> Unit {
+  trans_g(xs)
+}
+
+fn run_adv_realloc() -> Int {
+  let xs : Array[Item] = [
+    Item::{ x: 1, tag: "alpha_" + (10 + 1).to_string() },
+    Item::{ x: 2, tag: "beta_" + (10 + 2).to_string() },
+  ]
+  let mut sum = 0
+  let mut i = 0
+  while i < 2 {
+    let item = xs[i]
+    if i == 0 {
+      trap_overwrite(xs)
+      trap_push_realloc(xs, 50)
+    }
+    sum = sum + item.tag.length()
+    i = i + 1
+  }
+  sum
+}
+
+fn run_adv_transitive() -> Int {
+  let xs : Array[Item] = [
+    Item::{ x: 3, tag: "gamma_" + (20 + 3).to_string() },
+  ]
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    trans_f(xs)
+    sum = sum + item.tag.length()
+    i = i + 1
+  }
+  sum
+}
+
+fn run_adv_tyfn(xs : Array[Item], cb : (Int) -> Unit) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    cb(item.x)
+    sum = sum + item.tag.length()
+    i = i + 1
+  }
+  sum
+}
+
+fn run_adv_dyn() -> Int {
+  let xs : Array[Item] = [
+    Item::{ x: 5, tag: "delta_" + (30 + 5).to_string() },
+  ]
+  let sink : dyn Sink = MutSink::{ xs: xs }
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    sink.feed(item.x)
+    sum = sum + item.tag.length()
+    i = i + 1
+  }
+  sum
+}
+
+fn check_eq_keys(a : EqKey, b : EqKey) -> Bool {
+  a == b
+}
+
+fn run_adv_custom_eq() -> Int {
+  let xs : Array[String] = ["epsilon_" + (40 + 1).to_string()]
+  let k1 = EqKey::{ id: 1, xs: xs }
+  let k2 = EqKey::{ id: 1, xs: xs }
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    if check_eq_keys(k1, k2) {
+      sum = sum + 1
+    }
+    sum = sum + item.length()
+    i = i + 1
+  }
+  sum
+}
+
+fn run_adv_into() -> Int {
+  let xs : Array[String] = ["zeta_" + (50 + 2).to_string()]
+  let b = IntoBox::{ xs: xs }
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    sum = sum + wrap_into(b) + item.length()
+    i = i + 1
+  }
+  sum
+}
+
+pub fn main(world : World) -> Int {
+  let items : Array[Item] = [
+    Item::{ x: 5, tag: "a" },
+    Item::{ x: 300, tag: "bc" },
+    Item::{ x: 20000, tag: "def" },
+  ]
+  let r1 = hot_encode(items)
+  let r2 = run_adv_realloc()
+  let r3 = run_adv_transitive()
+  let xs_cb : Array[Item] = [Item::{ x: 9, tag: "closure_" + (60 + 9).to_string() }]
+  let r4 = run_adv_tyfn(xs_cb, fn(v) {
+    let _ = v
+    xs_cb.clear()
+  })
+  let r5 = run_adv_dyn()
+  let r6 = run_adv_custom_eq()
+  let r7 = run_adv_into()
+  io_println(
+    world,
+    "arr_borrow_ok r1=" + r1.to_string() +
+      " r2=" + r2.to_string() +
+      " r3=" + r3.to_string() +
+      " r4=" + r4.to_string() +
+      " r5=" + r5.to_string() +
+      " r6=" + r6.to_string() +
+      " r7=" + r7.to_string(),
+  )
+  0
+}
+EOF
+
+EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14"
+
+DEV_OUT="$(PION_CACHE_DIR="$CAS_DIR/dev" "$PIONC" run "$TMP_DIR/arr_borrow_e2e.pion")"
+echo "p_arr_borrow_unit_cas dev -> $DEV_OUT"
+[ "$DEV_OUT" = "$EXPECTED" ] || { echo "FAIL: dev mismatch (expected '$EXPECTED')" >&2; exit 1; }
+
+PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/arr_borrow_rel" "$TMP_DIR/arr_borrow_e2e.pion"
+REL_OUT="$("$TMP_DIR/arr_borrow_rel")"
+echo "p_arr_borrow_unit_cas rel -> $REL_OUT"
+[ "$REL_OUT" = "$EXPECTED" ] || { echo "FAIL: rel mismatch (expected '$EXPECTED')" >&2; exit 1; }
+
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/arr_borrow.wasm" "$TMP_DIR/arr_borrow_e2e.pion"
+  WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/arr_borrow.wasm")"
+  echo "p_arr_borrow_unit_cas wasm32 -> $WASM_OUT"
+  [ "$WASM_OUT" = "$EXPECTED" ] || { echo "FAIL: wasm32 mismatch (expected '$EXPECTED')" >&2; exit 1; }
+fi
+
+# ASan (+ UBSan if supported) on Part 1 and Part 2
+CC_BIN="${CC:-cc}"
+UNAME_S="$(uname -s)"
+if [ "$UNAME_S" = "Darwin" ]; then
+  ASAN_OPTS="detect_leaks=0:halt_on_error=1"
+else
+  ASAN_OPTS="detect_leaks=1:halt_on_error=1:${PION_ASAN_FAST_OPTS:-}"
+fi
+
+if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"; then
+  PION_CACHE_DIR="$CAS_DIR/asan1" "$PIONC" build --release --emit-obj "$TMP_DIR/arr_borrow_e2e.o" "$TMP_DIR/arr_borrow_e2e.pion"
+  "$CC_BIN" -fsanitize=address "$TMP_DIR/arr_borrow_e2e.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/arr_borrow_asan"
+  ASAN_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/arr_borrow_asan")"
+  echo "p_arr_borrow_unit_cas ASan ($UNAME_S) -> $ASAN_OUT"
+  [ "$ASAN_OUT" = "$EXPECTED" ] || { echo "FAIL: ASan mismatch or leak (expected '$EXPECTED')" >&2; exit 1; }
+
+  # Part 2: Multi-file unit_mode incremental CAS + ASan adversarial regression
+  # (PR #182 mut-field write invalidation + P1 array-mutation invalidation).
+  # IMPORTANT: pass explicit source files (`a.pion b.pion`) instead of a
+  # pion.toml directory so `pionc build` takes the real per-unit `unit_mode`
+  # CAS path (`INC_CAS/usig/*.sig`, `*.stub`, `INC_CAS/obj/*.o`).
+  PKG_DIR="$TMP_DIR/inc_pkg"
+  INC_CAS="$TMP_DIR/inc_cas"
+  mkdir -p "$PKG_DIR/src" "$INC_CAS"
+
+  cat > "$PKG_DIR/src/a.pion" <<'EOF'
+pub struct Holder {
+  mut data : String
+}
+
+pub struct Entry {
+  x : Int
+  tag : String
+}
+
+fn test_field_borrow(h : Holder) -> Int {
+  let d = h.data
+  helper_field(h)
+  d.length()
+}
+
+fn test_arr_borrow(xs : Array[Entry], sb : StringBuilder) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < 1 {
+    let item = xs[i]
+    helper_arr(xs, sb, item.x)
+    sum = sum + item.tag.length()
+    i = i + 1
+  }
+  sum + sb.length()
+}
+
+pub fn main(world : World) -> Int {
+  let h = Holder::{ data: "orig_" + (100 + 23).to_string() }
+  let f_len = test_field_borrow(h)
+  let xs : Array[Entry] = [Entry::{ x: 300, tag: "entry_" + (200 + 45).to_string() }]
+  let sb = StringBuilder()
+  let a_len = test_arr_borrow(xs, sb)
+  io_println(
+    world,
+    "inc_ok f=" + f_len.to_string() +
+      " a=" + a_len.to_string() +
+      " h=" + h.data +
+      " n=" + xs.length().to_string(),
+  )
+  0
+}
+EOF
+
+  # Phase 1: Pure helpers in b.pion (warms CAS with .sig/.stub and fast-path a.o)
+  cat > "$PKG_DIR/src/b.pion" <<'EOF'
+pub fn helper_field(h : Holder) -> Unit {
+  let _ = h.data
+}
+
+pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
+  let _ = xs.length()
+  let mut v = v0
+  while v >= 128 {
+    sb.write_byte(((v & 127) | 128).to_byte())
+    v = v >> 7
+  }
+  sb.write_byte((v & 127).to_byte())
+}
+EOF
+
+  count_glob() {
+    find "$1" -maxdepth 1 -name "$2" 2>/dev/null | wc -l | tr -d ' '
+  }
+
+  cat > "$TMP_DIR/cc_asan.sh" <<EOF
+#!/bin/sh
+exec "$CC_BIN" -fsanitize=address "\$@"
+EOF
+  chmod +x "$TMP_DIR/cc_asan.sh"
+
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/inc_p1" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
+  P1_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p1")"
+  P1_SIGS="$(count_glob "$INC_CAS/usig" "*.sig")"
+  P1_STUBS="$(count_glob "$INC_CAS/usig" "*.stub")"
+  P1_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
+  echo "inc_cas_reg phase1 (pure) -> $P1_OUT (usig=$P1_SIGS/$P1_STUBS obj=$P1_OBJS)"
+  [ "$P1_OUT" = "inc_ok f=8 a=11 h=orig_123 n=1" ] || { echo "FAIL: phase1 mismatch ($P1_OUT)" >&2; exit 1; }
+  [ "$P1_SIGS" = "2" ] && [ "$P1_STUBS" = "2" ] && [ "$P1_OBJS" = "2" ] || {
+    echo "FAIL: phase1 expected usig=2/2 obj=2, got usig=$P1_SIGS/$P1_STUBS obj=$P1_OBJS" >&2
+    exit 1
+  }
+
+  # Phase 1b: Comment / pure-arithmetic edit in b.pion (#feff unchanged) MUST NOT
+  # invalidate a.o: obj count grows from 2 -> 3 (only b.o recompiled).
+  cat > "$PKG_DIR/src/b.pion" <<'EOF'
+// comment edit + pure arithmetic tweak (no #feff change)
+pub fn helper_field(h : Holder) -> Unit {
+  let _ = h.data
+  let _ = 1 + 2
+}
+
+pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
+  let _ = xs.length() + 1
+  let mut v = v0
+  while v >= 128 {
+    sb.write_byte(((v & 127) | 128).to_byte())
+    v = v >> 7
+  }
+  sb.write_byte((v & 127).to_byte())
+}
+EOF
+
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/inc_p1b" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
+  P1B_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p1b")"
+  P1B_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
+  echo "inc_cas_reg phase1b (pure edit, a.o cache hit) -> $P1B_OUT (obj=$P1B_OBJS)"
+  [ "$P1B_OUT" = "inc_ok f=8 a=11 h=orig_123 n=1" ] || { echo "FAIL: phase1b mismatch ($P1B_OUT)" >&2; exit 1; }
+  [ "$P1B_OBJS" = "3" ] || { echo "FAIL: phase1b expected obj=3 (a.o hit), got $P1B_OBJS" >&2; exit 1; }
+
+  # Phase 2 (PR #182 regression): Modify ONLY b.pion to overwrite h.data (frees old string).
+  # Same INC_CAS MUST invalidate a.o via #feff -> sigs_hash: obj count grows from 3 -> 5!
+  cat > "$PKG_DIR/src/b.pion" <<'EOF'
+pub fn helper_field(h : Holder) -> Unit {
+  h.data = "replaced_" + (300 + 1).to_string()
+}
+
+pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
+  let _ = xs.length()
+  let mut v = v0
+  while v >= 128 {
+    sb.write_byte(((v & 127) | 128).to_byte())
+    v = v >> 7
+  }
+  sb.write_byte((v & 127).to_byte())
+}
+EOF
+
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/inc_p2" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
+  P2_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p2")"
+  P2_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
+  echo "inc_cas_reg phase2 (PR#182 field-write invalidation) -> $P2_OUT (obj=$P2_OBJS)"
+  [ "$P2_OUT" = "inc_ok f=8 a=11 h=replaced_301 n=1" ] || { echo "FAIL: phase2 mismatch ($P2_OUT)" >&2; exit 1; }
+  [ "$P2_OBJS" = "5" ] || { echo "FAIL: phase2 expected obj=5 (a.o+b.o invalidated), got $P2_OBJS" >&2; exit 1; }
+
+  # Phase 3 (P1 regression): Modify ONLY b.pion to overwrite xs[0] and push (realloc + drop old elem).
+  # Same INC_CAS MUST invalidate a.o via #feff -> sigs_hash: obj count grows from 5 -> 7!
+  cat > "$PKG_DIR/src/b.pion" <<'EOF'
+pub fn helper_field(h : Holder) -> Unit {
+  h.data = "replaced_" + (300 + 1).to_string()
+}
+
+pub fn helper_arr(xs : Array[Entry], sb : StringBuilder, v0 : Int) -> Unit {
+  xs[0] = Entry::{ x: 999, tag: "overwritten_entry_payload" }
+  let mut k = 0
+  while k < 64 {
+    xs.push(Entry::{ x: k, tag: "grow_" + k.to_string() })
+    k = k + 1
+  }
+  sb.write_byte((v0 & 127).to_byte())
+}
+EOF
+
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/inc_p3" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
+  P3_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p3")"
+  P3_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
+  echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS)"
+  [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
+  [ "$P3_OBJS" = "7" ] || { echo "FAIL: phase3 expected obj=7 (a.o+b.o invalidated), got $P3_OBJS" >&2; exit 1; }
+else
+  echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
+  exit 1
+fi
+
+echo "p_arr_borrow_unit_cas: ALL PASSED"

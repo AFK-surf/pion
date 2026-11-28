@@ -250,7 +250,11 @@ pub struct QbeGen {
   generic_rev_edges : Map[String, Array[String]]
   direct_field_writes : Map[String, QbeDirectFieldWrites]
   field_write_memo : Map[String, Bool]
+  arr_mut_memo : Map[String, Bool]
   mut has_any_custom_eq : Int
+  mut has_any_into_fn : Int
+  mut unit_fn_effects : Map[String, SigFnEffect]
+  mut pkg_fn_file : Map[String, Int]
   mut inline_fns : Map[String, FnDecl]
   mut inline_fn_costs : Map[String, Int]
   mut inline_fn_file : Map[String, Int]
@@ -9736,7 +9740,30 @@ fn qbe_no_aliasing_calls_expr(
           Some(_) => true
           None => false
         }))
-      if is_pure_ctor || qbe_callee_cannot_mutate_arrays(g, fname) {
+      let mut callee_ok = is_pure_ctor || qbe_callee_cannot_mutate_arrays(g, fname)
+      if !callee_ok && !g.inline_closures.contains(fname) {
+        let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+        let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+        let sk = span_key(call_sp)
+        if !qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) &&
+          !cur_tc.consts.contains(fname) &&
+          !cur_tc.extern_fns.contains(fname) {
+          match cur_tc.fns.get(fname) {
+            Some(fi) => {
+              let dc = QbeDirectCallee::{
+                key: qbe_generic_decl_key(g, fi, norm_pkg),
+                pkg: norm_pkg,
+                finfo: fi,
+              }
+              if !qbe_callee_may_mutate_array(g, dc) {
+                callee_ok = true
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      if callee_ok {
         let mut i = 0
         while i < args.length() {
           if !qbe_no_aliasing_calls_expr(g, args[i], aname, hints) {
@@ -9749,7 +9776,7 @@ fn qbe_no_aliasing_calls_expr(
         false
       }
     }
-    ECall(EPath(qual, mem, _), args, _) => {
+    ECall(EPath(qual, mem, _), args, call_sp) => {
       let is_pure_path = (qual == "Array" &&
           (mem == "with_capacity" || mem == "make" || mem == "new")) ||
         (qual == "FixedArray" && (mem == "make" || mem == "new")) ||
@@ -9757,7 +9784,48 @@ fn qbe_no_aliasing_calls_expr(
         (qual == "StringBuilder" && (mem == "new" || mem == "with_capacity")) ||
         (qual == "Map" && (mem == "new" || mem == "with_capacity")) ||
         qbe_path_is_enum_variant(g, qual, mem)
-      if is_pure_path {
+      let mut path_ok = is_pure_path
+      if !path_ok {
+        let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+        let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+        let sk = span_key(call_sp)
+        if !qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+          match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
+            Some(ipkg) =>
+              if !ipkg.tc.consts.contains(mem) && !ipkg.tc.extern_fns.contains(mem) {
+                match ipkg.tc.fns.get(mem) {
+                  Some(fi) => {
+                    let cpkg = qbe_norm_mono_pkg(g, ipkg.name)
+                    let dc = QbeDirectCallee::{
+                      key: qbe_generic_decl_key(g, fi, cpkg),
+                      pkg: cpkg,
+                      finfo: fi,
+                    }
+                    if !qbe_callee_may_mutate_array(g, dc) {
+                      path_ok = true
+                    }
+                  }
+                  None => ()
+                }
+              }
+            None =>
+              match cur_tc.methods.get(qual + "::" + mem) {
+                Some(mi) => {
+                  let dc = QbeDirectCallee::{
+                    key: qbe_generic_decl_key(g, mi, norm_pkg),
+                    pkg: norm_pkg,
+                    finfo: mi,
+                  }
+                  if !qbe_callee_may_mutate_array(g, dc) {
+                    path_ok = true
+                  }
+                }
+                None => ()
+              }
+          }
+        }
+      }
+      if path_ok {
         let mut i = 0
         while i < args.length() {
           if !qbe_no_aliasing_calls_expr(g, args[i], aname, hints) {
@@ -9803,13 +9871,46 @@ fn qbe_no_aliasing_calls_expr(
       if mname == "contains" && qbe_contains_may_call_custom(g, obj, hints) {
         return false
       }
-      match qbe_probe_expr_ty_with(g, obj, hints) {
+      let builtin_ok = match qbe_probe_expr_ty_with(g, obj, hints) {
         Some(raw_ty) =>
           qbe_is_pure_builtin_method(
             subst_ty(raw_ty, g.cur_type_subst),
             mname,
             args.length(),
           )
+        None => false
+      }
+      if builtin_ok {
+        return true
+      }
+      let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+      let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+      let sk = span_key(msp)
+      if cur_tc.resolved_trait_methods.contains(sk) ||
+        qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+        return false
+      }
+      let mut_recv_ok = if cur_tc.mut_recv_calls.contains(sk) {
+        match obj {
+          EIdent(oname, _) => oname != aname
+          _ => !qbe_place_has_index(obj)
+        }
+      } else {
+        true
+      }
+      if !mut_recv_ok {
+        return false
+      }
+      match cur_tc.resolved_method_calls.get(sk) {
+        Some(mk) =>
+          if starts_with_str(mk, "__builtin__::") || starts_with_str(mk, "@field::") {
+            false
+          } else {
+            match qbe_fw_resolve_method_key(g, norm_pkg, cur_tc, mk) {
+              Some(dc) => !qbe_callee_may_mutate_array(g, dc)
+              None => false
+            }
+          }
         None => false
       }
     }
@@ -9927,8 +10028,18 @@ fn qbe_no_aliasing_calls_expr(
     | EAs(inner, _, _)
     | ENamedArg(_, _, inner, _)
     | EField(inner, _, _)
-    | EIs(inner, _, _)
-    | ETry(inner, _) => qbe_no_aliasing_calls_expr(g, inner, aname, hints)
+    | EIs(inner, _, _) => qbe_no_aliasing_calls_expr(g, inner, aname, hints)
+    EMutArg(inner, _) =>
+      match inner {
+        EIdent(vname, _) => vname != aname
+        _ => !qbe_place_has_index(inner) && qbe_no_aliasing_calls_expr(g, inner, aname, hints)
+      }
+    ETry(inner, sp) => {
+      let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+      let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+      !cur_tc.try_into_convs.contains(span_key(sp)) &&
+      qbe_no_aliasing_calls_expr(g, inner, aname, hints)
+    }
     EBinary(op, l, r, _) => {
       if (op == "==" || op == "!=") && qbe_eq_op_may_call_custom(g, l, r, hints) {
         return false
@@ -12423,9 +12534,133 @@ struct QbeDirectCallee {
 ///|
 struct QbeDirectFieldWrites {
   mut writes_any : Bool
+  mut mutates_any_array : Bool
   fields : Map[String, Bool]
   callees : Array[QbeDirectCallee]
   callee_seen : Map[String, Bool]
+}
+
+///|
+fn qbe_place_has_index(e : Expr) -> Bool {
+  match e {
+    EIndex(_, _, _) => true
+    EField(inner, _, _) => qbe_place_has_index(inner)
+    _ => false
+  }
+}
+
+///|
+fn qbe_tc_has_into_fn(tc : TypeChecker) -> Bool {
+  let fks = tc.fns.keys()
+  let mut i = 0
+  while i < fks.length() {
+    match tc.fns.get(fks[i]) {
+      Some(fi) => if fi.decl.is_into { return true }
+      None => ()
+    }
+    i = i + 1
+  }
+  let mks = tc.methods.keys()
+  i = 0
+  while i < mks.length() {
+    match tc.methods.get(mks[i]) {
+      Some(mi) => if mi.decl.is_into { return true }
+      None => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_has_any_into_fn(g : QbeGen) -> Bool {
+  if g.has_any_into_fn >= 0 {
+    return g.has_any_into_fn != 0
+  }
+  let mut found = qbe_tc_has_into_fn(g.tc)
+  if !found {
+    let mut ii = 0
+    while ii < g.tc.all_imported_pkg_names.length() {
+      match g.tc.all_imported_pkgs.get(g.tc.all_imported_pkg_names[ii]) {
+        Some(ip) =>
+          if qbe_tc_has_into_fn(ip.tc) {
+            found = true
+            break
+          }
+        None => ()
+      }
+      ii = ii + 1
+    }
+  }
+  g.has_any_into_fn = if found { 1 } else { 0 }
+  found
+}
+
+///|
+/// Builtin methods strictly proven NOT to mutate any array header or element
+/// and NOT to invoke user code. NEVER reuse `qbe_is_no_field_write_builtin_method`
+/// (which includes `push`/`pop`/`clear`/`truncate`/`reverse`/`swap`/`fill`).
+/// Note: `get` is handled separately at the call site (safe only when
+/// `!qbe_has_any_custom_eq(g)` because `Map::get` invokes `Eq`/`Hash`).
+fn qbe_is_no_array_mut_builtin_method(mname : String) -> Bool {
+  mname == "write_byte" ||
+  mname == "write_bytes" ||
+  mname == "write_string" ||
+  mname == "write_substring" ||
+  mname == "write_char" ||
+  mname == "write_int" ||
+  mname == "write_builder" ||
+  mname == "reset" ||
+  mname == "length" ||
+  mname == "is_empty" ||
+  mname == "code_unit_at" ||
+  mname == "slice" ||
+  mname == "view" ||
+  mname == "subview" ||
+  mname == "starts_with" ||
+  mname == "ends_with" ||
+  mname == "index_of_byte" ||
+  mname == "trim" ||
+  mname == "to_string" ||
+  mname == "to_bytes" ||
+  mname == "take_bytes" ||
+  mname == "as_view" ||
+  mname == "eq_str" ||
+  mname == "concat" ||
+  mname == "copy" ||
+  mname == "to_imm" ||
+  is_bytes_read_method(mname) ||
+  mname == "to_int" ||
+  mname == "to_int64" ||
+  mname == "to_uint" ||
+  mname == "to_uint64" ||
+  mname == "to_double" ||
+  mname == "to_float" ||
+  mname == "to_byte" ||
+  mname == "to_int8" ||
+  mname == "unsafe_to_char" ||
+  mname == "reinterpret_as_uint" ||
+  mname == "reinterpret_as_int" ||
+  mname == "reinterpret_as_uint64" ||
+  mname == "reinterpret_as_int64" ||
+  mname == "to_bits" ||
+  mname == "abs" ||
+  mname == "min" ||
+  mname == "max" ||
+  mname == "clamp" ||
+  mname == "floor" ||
+  mname == "ceil" ||
+  mname == "round" ||
+  mname == "trunc" ||
+  mname == "sqrt" ||
+  mname == "is_nan" ||
+  mname == "is_inf" ||
+  mname == "is_finite" ||
+  mname == "is_some" ||
+  mname == "is_none" ||
+  mname == "is_ok" ||
+  mname == "is_err" ||
+  mname == "unwrap_or"
 }
 
 ///|
@@ -12779,7 +13014,7 @@ fn qbe_scan_fw_expr(
   is_cur_fn : Bool,
   acc : QbeDirectFieldWrites,
 ) -> Unit {
-  if acc.writes_any {
+  if acc.writes_any && acc.mutates_any_array {
     return
   }
   match e {
@@ -12798,12 +13033,14 @@ fn qbe_scan_fw_expr(
     | EUnit(_) => ()
     EMutArg(inner, _) => {
       qbe_mut_place_fields(inner, acc.fields)
+      acc.mutates_any_array = true
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
     }
     EUnary(_, inner, sp) => {
       let sk = span_key(sp)
       if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
@@ -12813,6 +13050,7 @@ fn qbe_scan_fw_expr(
     ETry(inner, sp) => {
       if cur_tc.try_into_convs.contains(span_key(sp)) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
@@ -12821,6 +13059,7 @@ fn qbe_scan_fw_expr(
       let sk = span_key(sp)
       if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       if (op == "==" || op == "!=") &&
@@ -12836,11 +13075,12 @@ fn qbe_scan_fw_expr(
         }
         if eq_may_custom {
           acc.writes_any = true
+          acc.mutates_any_array = true
           return
         }
       }
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, l, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let r_bounds = if op == "&&" {
@@ -12866,6 +13106,7 @@ fn qbe_scan_fw_expr(
       let sk = span_key(sp)
       if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       if qbe_has_any_custom_eq(g) {
@@ -12892,6 +13133,7 @@ fn qbe_scan_fw_expr(
         }
         if !index_safe {
           acc.writes_any = true
+          acc.mutates_any_array = true
           return
         }
       }
@@ -12902,7 +13144,7 @@ fn qbe_scan_fw_expr(
       let mut i = 0
       while i < args.length() {
         qbe_scan_fw_expr(g, norm_pkg, cur_tc, args[i], bound_names, is_cur_fn, acc)
-        if acc.writes_any {
+        if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
@@ -12910,6 +13152,7 @@ fn qbe_scan_fw_expr(
       let sk = span_key(sp)
       if qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       if cur_tc.resolved_method_calls.contains("ctor:" + sk) {
@@ -12925,6 +13168,7 @@ fn qbe_scan_fw_expr(
               })
           if is_local_fn || cur_tc.consts.contains(cname) || cur_tc.extern_fns.contains(cname) {
             acc.writes_any = true
+            acc.mutates_any_array = true
           } else {
             match cur_tc.fns.get(cname) {
               Some(fi) => qbe_fw_add_callee(g, norm_pkg, fi, acc)
@@ -12932,6 +13176,7 @@ fn qbe_scan_fw_expr(
                 if !cur_tc.variant_to_enum.contains(cname) &&
                   !qbe_is_pure_no_field_write_builtin_fn(cname) {
                   acc.writes_any = true
+                  acc.mutates_any_array = true
                 }
             }
           }
@@ -12941,12 +13186,14 @@ fn qbe_scan_fw_expr(
             Some(ipkg) =>
               if ipkg.tc.consts.contains(mem) || ipkg.tc.extern_fns.contains(mem) {
                 acc.writes_any = true
+                acc.mutates_any_array = true
               } else {
                 match ipkg.tc.fns.get(mem) {
                   Some(fi) => qbe_fw_add_callee(g, qbe_norm_mono_pkg(g, ipkg.name), fi, acc)
                   None =>
                     if !ipkg.tc.variant_to_enum.contains(mem) {
                       acc.writes_any = true
+                      acc.mutates_any_array = true
                     }
                 }
               }
@@ -12960,6 +13207,7 @@ fn qbe_scan_fw_expr(
                   }
                   if !is_enum_var && !qbe_is_pure_no_field_write_static_ctor(qual, mem) {
                     acc.writes_any = true
+                    acc.mutates_any_array = true
                   }
                 }
               }
@@ -12967,6 +13215,7 @@ fn qbe_scan_fw_expr(
         _ => {
           qbe_scan_fw_expr(g, norm_pkg, cur_tc, callee, bound_names, is_cur_fn, acc)
           acc.writes_any = true
+          acc.mutates_any_array = true
         }
       }
     }
@@ -12974,15 +13223,18 @@ fn qbe_scan_fw_expr(
       let sk = span_key(sp)
       if cur_tc.mut_recv_calls.contains(sk) {
         qbe_mut_place_fields(obj, acc.fields)
+        if qbe_place_has_index(obj) {
+          acc.mutates_any_array = true
+        }
       }
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, obj, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let mut i = 0
       while i < args.length() {
         qbe_scan_fw_expr(g, norm_pkg, cur_tc, args[i], bound_names, is_cur_fn, acc)
-        if acc.writes_any {
+        if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
@@ -12990,6 +13242,7 @@ fn qbe_scan_fw_expr(
       if cur_tc.resolved_trait_methods.contains(sk) ||
         qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
         acc.writes_any = true
+        acc.mutates_any_array = true
         return
       }
       match cur_tc.resolved_method_calls.get(sk) {
@@ -12998,22 +13251,33 @@ fn qbe_scan_fw_expr(
             if !qbe_is_no_field_write_builtin_method(mname) {
               acc.writes_any = true
             }
+            if !(qbe_is_no_array_mut_builtin_method(mname) ||
+              (mname == "get" && !qbe_has_any_custom_eq(g))) {
+              acc.mutates_any_array = true
+            }
           } else if starts_with_str(mk, "@field::") {
             acc.writes_any = true
+            acc.mutates_any_array = true
           } else {
             match qbe_fw_resolve_method_key(g, norm_pkg, cur_tc, mk) {
               Some(dc) => qbe_fw_add_callee(g, dc.pkg, dc.finfo, acc)
-              None => acc.writes_any = true
+              None => {
+                acc.writes_any = true
+                acc.mutates_any_array = true
+              }
             }
           }
-        None => acc.writes_any = true
+        None => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+        }
       }
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) => {
       let mut i = 0
       while i < elems.length() {
         qbe_scan_fw_expr(g, norm_pkg, cur_tc, elems[i], bound_names, is_cur_fn, acc)
-        if acc.writes_any {
+        if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
@@ -13027,7 +13291,7 @@ fn qbe_scan_fw_expr(
       let mut i = 0
       while i < fields.length() {
         qbe_scan_fw_expr(g, norm_pkg, cur_tc, fields[i].value, bound_names, is_cur_fn, acc)
-        if acc.writes_any {
+        if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
@@ -13039,7 +13303,7 @@ fn qbe_scan_fw_expr(
     }
     EIf(cond, then_stmts, else_opt, _) => {
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, cond, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let then_bounds = qbe_copy_str_bool_map(bound_names)
@@ -13051,7 +13315,7 @@ fn qbe_scan_fw_expr(
         bi = bi + 1
       }
       qbe_scan_fw_stmts(g, norm_pkg, cur_tc, then_stmts, 0, then_bounds, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       match else_opt {
@@ -13065,7 +13329,7 @@ fn qbe_scan_fw_expr(
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, scrut, bound_names, is_cur_fn, acc)
       let mut i = 0
       while i < arms.length() {
-        if acc.writes_any {
+        if acc.writes_any && acc.mutates_any_array {
           return
         }
         let arm_bounds = qbe_copy_str_bool_map(bound_names)
@@ -13079,7 +13343,7 @@ fn qbe_scan_fw_expr(
         match arms[i].guard_expr {
           Some(ge) => {
             qbe_scan_fw_expr(g, norm_pkg, cur_tc, ge, arm_bounds, is_cur_fn, acc)
-            if acc.writes_any {
+            if acc.writes_any && acc.mutates_any_array {
               return
             }
             let gbinds : Array[String] = []
@@ -13097,7 +13361,10 @@ fn qbe_scan_fw_expr(
       }
     }
     EClosure(_, _, _, _) => ()
-    EScope(_, _, _) | ESpawn(_, _, _) | EInterp(_, _) => acc.writes_any = true
+    EScope(_, _, _) | ESpawn(_, _, _) | EInterp(_, _) => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+    }
   }
 }
 
@@ -13111,7 +13378,7 @@ fn qbe_scan_fw_stmt(
   is_cur_fn : Bool,
   acc : QbeDirectFieldWrites,
 ) -> Unit {
-  if acc.writes_any {
+  if acc.writes_any && acc.mutates_any_array {
     return
   }
   match s {
@@ -13131,17 +13398,37 @@ fn qbe_scan_fw_stmt(
         i = i + 1
       }
     }
-    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+    SAssign(lhs, rhs, _) => {
       match lhs {
         EField(_, fname, _) => acc.fields.set(fname, true)
         _ => ()
+      }
+      if qbe_place_has_index(lhs) {
+        acc.mutates_any_array = true
+      }
+      qbe_scan_fw_expr(g, norm_pkg, cur_tc, lhs, bound_names, is_cur_fn, acc)
+      qbe_scan_fw_expr(g, norm_pkg, cur_tc, rhs, bound_names, is_cur_fn, acc)
+    }
+    SCompoundAssign(_, lhs, rhs, sp) => {
+      let sk = span_key(sp)
+      if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+        return
+      }
+      match lhs {
+        EField(_, fname, _) => acc.fields.set(fname, true)
+        _ => ()
+      }
+      if qbe_place_has_index(lhs) {
+        acc.mutates_any_array = true
       }
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, lhs, bound_names, is_cur_fn, acc)
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, rhs, bound_names, is_cur_fn, acc)
     }
     SGuard(cond, else_body, _) => {
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, cond, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let eb_bounds = qbe_copy_str_bool_map(bound_names)
@@ -13156,7 +13443,7 @@ fn qbe_scan_fw_stmt(
     }
     SWhile(cond, body, _) => {
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, cond, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let body_bounds = qbe_copy_str_bool_map(bound_names)
@@ -13183,7 +13470,7 @@ fn qbe_scan_fw_stmt(
     SForRange(vname, start_e, end_e, _, body, _) => {
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, start_e, bound_names, is_cur_fn, acc)
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, end_e, bound_names, is_cur_fn, acc)
-      if acc.writes_any {
+      if acc.writes_any && acc.mutates_any_array {
         return
       }
       let loop_bounds = qbe_copy_str_bool_map(bound_names)
@@ -13192,7 +13479,10 @@ fn qbe_scan_fw_stmt(
       }
       qbe_scan_fw_stmts(g, norm_pkg, cur_tc, body, 0, loop_bounds, is_cur_fn, acc)
     }
-    SForIn(_, _, _, _, _) => acc.writes_any = true
+    SForIn(_, _, _, _, _) => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+    }
     SReturn(opt, _) =>
       match opt {
         Some(e) => qbe_scan_fw_expr(g, norm_pkg, cur_tc, e, bound_names, is_cur_fn, acc)
@@ -13220,11 +13510,60 @@ fn qbe_scan_fw_stmts(
 ) -> Unit {
   let mut i = start_idx
   while i < stmts.length() {
-    if acc.writes_any {
+    if acc.writes_any && acc.mutates_any_array {
       return
     }
     qbe_scan_fw_stmt(g, norm_pkg, cur_tc, stmts[i], bound_names, is_cur_fn, acc)
     i = i + 1
+  }
+}
+
+///|
+fn qbe_fw_add_feff_callee(
+  g : QbeGen,
+  ck : String,
+  acc : QbeDirectFieldWrites,
+) -> Bool {
+  if has_qual_sep(ck) {
+    let qp = split_qual_name(ck)
+    match qbe_generic_resolve_pkg_in_tc(g, "", g.tc, qp.prefix) {
+      Some(ipkg) =>
+        if ipkg.tc.consts.contains(qp.name) || ipkg.tc.extern_fns.contains(qp.name) {
+          false
+        } else {
+          match ipkg.tc.fns.get(qp.name) {
+            Some(fi) => {
+              qbe_fw_add_callee(g, qbe_norm_mono_pkg(g, ipkg.name), fi, acc)
+              true
+            }
+            None => ipkg.tc.variant_to_enum.contains(qp.name)
+          }
+        }
+      None =>
+        match g.tc.methods.get(ck) {
+          Some(mi) => {
+            qbe_fw_add_callee(g, "", mi, acc)
+            true
+          }
+          None => {
+            let is_enum_var = match g.tc.enums.get(qp.prefix) {
+              Some(ei) => enum_info_has_variant(ei, qp.name) && !g.tc.structs.contains(qp.prefix)
+              None => false
+            }
+            is_enum_var || qbe_is_pure_no_field_write_static_ctor(qp.prefix, qp.name)
+          }
+        }
+    }
+  } else if g.tc.consts.contains(ck) || g.tc.extern_fns.contains(ck) {
+    false
+  } else {
+    match g.tc.fns.get(ck) {
+      Some(fi) => {
+        qbe_fw_add_callee(g, "", fi, acc)
+        true
+      }
+      None => g.tc.variant_to_enum.contains(ck) || qbe_is_pure_no_field_write_builtin_fn(ck)
+    }
   }
 }
 
@@ -13239,13 +13578,71 @@ fn qbe_get_direct_field_writes(
     Some(cached) => return cached
     None => ()
   }
-  let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let acc = QbeDirectFieldWrites::{
     writes_any: false,
+    mutates_any_array: false,
     fields: Map([]),
     callees: [],
     callee_seen: Map([]),
   }
+  if g.unit_mode && norm_pkg == "" {
+    let fkey = if finfo.decl.receiver_type != "" {
+      finfo.decl.receiver_type + "::" + finfo.decl.name
+    } else {
+      finfo.decl.name
+    }
+    let is_same_file = match g.pkg_fn_file.get(fkey) {
+      Some(fidx) => fidx == g.cur_file_idx
+      None => false
+    }
+    if !is_same_file {
+      match g.unit_fn_effects.get(fkey) {
+        Some(eff) => {
+          acc.writes_any = eff.writes_any
+          acc.mutates_any_array = eff.mutates_any_array
+          if eff.has_custom_eq_risk && qbe_has_any_custom_eq(g) {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+          }
+          if eff.has_arg_call && qbe_has_any_into_fn(g) {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+          }
+          if !acc.writes_any {
+            let mut fi = 0
+            while fi < eff.written_fields.length() {
+              acc.fields.set(eff.written_fields[fi], true)
+              fi = fi + 1
+            }
+          }
+          if !(acc.writes_any && acc.mutates_any_array) {
+            let mut ci = 0
+            while ci < eff.callees.length() {
+              if !qbe_fw_add_feff_callee(g, eff.callees[ci], acc) {
+                acc.writes_any = true
+                acc.mutates_any_array = true
+                break
+              }
+              ci = ci + 1
+            }
+          }
+        }
+        None => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+        }
+      }
+      g.direct_field_writes.set(key, acc)
+      return acc
+    }
+  }
+  if qbe_fn_is_stub_body(finfo.decl.body) {
+    acc.writes_any = true
+    acc.mutates_any_array = true
+    g.direct_field_writes.set(key, acc)
+    return acc
+  }
+  let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let bound_names : Map[String, Bool] = Map([])
   let mut pi = 0
   while pi < finfo.decl.params.length() {
@@ -13262,6 +13659,47 @@ fn qbe_get_direct_field_writes(
   qbe_scan_fw_stmts(g, norm_pkg, cur_tc, finfo.decl.body, 0, bound_names, false, acc)
   g.direct_field_writes.set(key, acc)
   acc
+}
+
+///|
+fn qbe_callee_may_mutate_array(
+  g : QbeGen,
+  callee : QbeDirectCallee,
+) -> Bool {
+  let mkey = callee.key
+  match g.arr_mut_memo.get(mkey) {
+    Some(res) => return res
+    None => ()
+  }
+  let queue : Array[QbeDirectCallee] = [callee]
+  let visited : Map[String, Bool] = Map([])
+  visited.set(callee.key, true)
+  let mut qi = 0
+  let mut may_mut = false
+  while qi < queue.length() {
+    if qi >= 128 {
+      may_mut = true
+      break
+    }
+    let cur = queue[qi]
+    qi = qi + 1
+    let summary = qbe_get_direct_field_writes(g, cur.pkg, cur.finfo)
+    if summary.mutates_any_array {
+      may_mut = true
+      break
+    }
+    let mut ci = 0
+    while ci < summary.callees.length() {
+      let sub = summary.callees[ci]
+      if !visited.contains(sub.key) {
+        visited.set(sub.key, true)
+        queue.push(sub)
+      }
+      ci = ci + 1
+    }
+  }
+  g.arr_mut_memo.set(mkey, may_mut)
+  may_mut
 }
 
 ///|
@@ -13327,6 +13765,7 @@ fn qbe_expr_may_write_field(g : QbeGen, e : Expr, fname : String) -> Bool {
   let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let acc = QbeDirectFieldWrites::{
     writes_any: false,
+    mutates_any_array: false,
     fields: Map([]),
     callees: [],
     callee_seen: Map([]),
@@ -13347,6 +13786,7 @@ fn qbe_stmts_may_write_field_with_bound(
   let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let acc = QbeDirectFieldWrites::{
     writes_any: false,
+    mutates_any_array: false,
     fields: Map([]),
     callees: [],
     callee_seen: Map([]),
@@ -13375,6 +13815,7 @@ fn qbe_args_may_write_field(g : QbeGen, args : Array[Expr], fname : String) -> B
   let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
   let acc = QbeDirectFieldWrites::{
     writes_any: false,
+    mutates_any_array: false,
     fields: Map([]),
     callees: [],
     callee_seen: Map([]),
@@ -25641,7 +26082,11 @@ fn qbe_new_for_target_name(
     generic_rev_edges: Map([]),
     direct_field_writes: Map([]),
     field_write_memo: Map([]),
+    arr_mut_memo: Map([]),
     has_any_custom_eq: -1,
+    has_any_into_fn: -1,
+    unit_fn_effects: Map([]),
+    pkg_fn_file: Map([]),
     inline_fns: Map([]),
     inline_fn_costs: Map([]),
     inline_fn_file: Map([]),
@@ -65845,6 +66290,34 @@ pub struct PreparedPackage {
   const_units : Array[Int]
   const_init_order : Array[String]
   has_main : Bool
+  unit_fn_effects : Map[String, SigFnEffect]
+  pkg_fn_file : Map[String, Int]
+}
+
+///|
+fn qbe_build_pkg_fn_files(pkg : Package) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          let key = if fd.receiver_type != "" {
+            fd.receiver_type + "::" + fd.name
+          } else {
+            fd.name
+          }
+          out.set(key, fi)
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  out
 }
 
 ///|
@@ -65917,6 +66390,8 @@ pub fn cli_prepare_qbe_units(
     sig_sb.write_string(plan.plan_hash)
     sig_sb.write_string("\n")
   }
+  let feff_lines = collect_pkg_feff_lines(pkg)
+  append_feffs_to_sig_sb(sig_sb, feff_lines)
   let sigs_hash = cas_sha256_hex(sig_sb.to_string())
   let has_main = tc.fns.contains("main")
   Ok(PreparedPackage::{
@@ -65927,6 +66402,8 @@ pub fn cli_prepare_qbe_units(
     const_units: const_units,
     const_init_order: plan.order,
     has_main: has_main,
+    unit_fn_effects: parse_feff_lines(feff_lines),
+    pkg_fn_file: qbe_build_pkg_fn_files(pkg),
   })
 }
 
@@ -65941,6 +66418,7 @@ pub fn cli_prepare_qbe_units_selective(
   sigs_hash : String,
   const_units : Array[Int],
   const_init_order : Array[String],
+  unit_fn_effects : Map[String, SigFnEffect],
 ) -> Result[PreparedPackage, String] {
   let pkg = Package::{ name: pkg_name, files: files }
   let checked = check_package_selective(pkg, check_file)
@@ -65957,6 +66435,8 @@ pub fn cli_prepare_qbe_units_selective(
     const_units: const_units,
     const_init_order: const_init_order,
     has_main: has_main,
+    unit_fn_effects: unit_fn_effects,
+    pkg_fn_file: qbe_build_pkg_fn_files(pkg),
   })
 }
 
@@ -66037,6 +66517,9 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   let g = qbe_new_for_target_name(tc, release, true, target_name == "wasm32", target_name)
   g.collect_syms = emit_syms_sidecar
   g.j2_disable_mask = j2_disable_mask
+  g.unit_fn_effects = prep.unit_fn_effects
+  g.cur_file_idx = unit_idx
+  g.pkg_fn_file = prep.pkg_fn_file
   let f = prep.pkg.files[unit_idx]
   let const_decls : Array[ConstDecl] = []
   let mut unit_has_main = false

@@ -7181,6 +7181,1069 @@ fn sig_emit_const_decl_entries(
   sig_emit_field_summaries(sb, cctx)
 }
 
+///|
+/// Pure syntactic per-function effect summary emitted as `#feff` lines in unit
+/// `.sig` files for sound, deterministic cross-file unit-mode codegen and CAS
+/// invalidation.
+pub struct SigFnEffect {
+  writes_any : Bool
+  mutates_any_array : Bool
+  has_custom_eq_risk : Bool
+  has_arg_call : Bool
+  written_fields : Array[String]
+  callees : Array[String]
+}
+
+///|
+struct SigFeffAcc {
+  mut writes_any : Bool
+  mut mutates_any_array : Bool
+  mut has_custom_eq_risk : Bool
+  mut has_arg_call : Bool
+  written_fields : Map[String, Bool]
+  callees : Map[String, Bool]
+}
+
+///|
+///|
+fn sig_sort_strs_range(arr : Array[String], left : Array[String], lo : Int, hi : Int) -> Unit {
+  if hi - lo < 2 { return }
+  let mid = lo + (hi - lo) / 2
+  sig_sort_strs_range(arr, left, lo, mid)
+  sig_sort_strs_range(arr, left, mid, hi)
+  if !(arr[mid] < arr[mid - 1]) { return }
+  let mut i = 0
+  while i < mid - lo {
+    left[i] = arr[lo + i]
+    i = i + 1
+  }
+  i = 0
+  let mut j = mid
+  let mut out = lo
+  while i < mid - lo {
+    if j < hi && arr[j] < left[i] {
+      arr[out] = arr[j]
+      j = j + 1
+    } else {
+      arr[out] = left[i]
+      i = i + 1
+    }
+    out = out + 1
+  }
+}
+
+///|
+fn sig_sort_strs_fast(arr : Array[String]) -> Unit {
+  let n = arr.length()
+  if n < 2 { return }
+  let left = Array::make(n - n / 2, arr[0])
+  sig_sort_strs_range(arr, left, 0, n)
+}
+
+///|
+fn sig_feff_ty_name(te : TypeExpr, tparams : Array[String]) -> String {
+  match te {
+    TyName(n, _, _) =>
+      if str_arr_contains(tparams, n) {
+        ""
+      } else if n == "Float32" {
+        "Float"
+      } else {
+        n
+      }
+    _ => ""
+  }
+}
+
+///|
+fn sig_feff_is_prim_or_str_lit(e : Expr) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EUnit(_) => true
+    _ => false
+  }
+}
+
+///|
+fn sig_feff_is_known_prim_ty(ty : String) -> Bool {
+  ty == "Int" ||
+  ty == "Int64" ||
+  ty == "UInt" ||
+  ty == "UInt64" ||
+  ty == "Byte" ||
+  ty == "Int8" ||
+  ty == "Bool" ||
+  ty == "Char" ||
+  ty == "Double" ||
+  ty == "Float" ||
+  ty == "Float32" ||
+  ty == "String" ||
+  ty == "StrView" ||
+  ty == "Bytes" ||
+  ty == "BytesView"
+}
+
+///|
+fn sig_feff_bytes_read_ret_ty(mname : String) -> String {
+  if mname == "read_i8" {
+    "Int8"
+  } else if mname == "read_u8" ||
+    mname == "read_i16_le" ||
+    mname == "read_u16_le" ||
+    mname == "read_i16_be" ||
+    mname == "read_u16_be" ||
+    mname == "read_i32_le" ||
+    mname == "read_i32_be" {
+    "Int"
+  } else if mname == "read_u32_le" || mname == "read_u32_be" {
+    "UInt"
+  } else if mname == "read_i64_le" || mname == "read_i64_be" {
+    "Int64"
+  } else if mname == "read_u64_le" || mname == "read_u64_be" {
+    "UInt64"
+  } else if mname == "read_f32_le" || mname == "read_f32_be" {
+    "Float"
+  } else if mname == "read_f64_le" || mname == "read_f64_be" {
+    "Double"
+  } else {
+    ""
+  }
+}
+
+///|
+fn sig_feff_int_bitop_ret_ty(ty : String, mname : String) -> String {
+  if mname == "rotate_left" || mname == "rotate_right" || mname == "lnot" {
+    ty
+  } else if mname == "leading_zeros" || mname == "trailing_zeros" || mname == "count_ones" {
+    "Int"
+  } else {
+    ""
+  }
+}
+
+///|
+/// Single source of truth for pure/no-array-mut builtin methods on each exact
+/// builtin type, aligned 1:1 with `types.pion:check_method_call` (19932-21450).
+/// Returns:
+/// - `""` if NOT a proven-safe builtin method on `ty` (fail-closed)
+/// - `"*"` if safe but return type is generic/unknown (e.g. `Option::unwrap_or`)
+/// - exact Pion type name otherwise.
+fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
+  let ty = if raw_ty == "Float32" { "Float" } else { raw_ty }
+  if ty == "StringBuilder" {
+    if mname == "write_string" ||
+      mname == "write_substring" ||
+      mname == "write_char" ||
+      mname == "write_byte" ||
+      mname == "write_bytes" ||
+      mname == "write_builder" ||
+      mname == "reset" {
+      return "Unit"
+    }
+    if mname == "to_string" { return "String" }
+    if mname == "to_bytes" || mname == "take_bytes" { return "Bytes" }
+    if mname == "length" { return "Int" }
+    return ""
+  }
+  if ty == "Int" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_int" || mname == "abs" { return "Int" }
+    if mname == "to_int64" { return "Int64" }
+    if mname == "to_uint" || mname == "reinterpret_as_uint" { return "UInt" }
+    if mname == "to_double" { return "Double" }
+    if mname == "to_float" { return "Float" }
+    if mname == "unsafe_to_char" { return "Char" }
+    if mname == "to_byte" { return "Byte" }
+    if mname == "to_int8" { return "Int8" }
+    return sig_feff_int_bitop_ret_ty("Int", mname)
+  }
+  if ty == "Int64" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_int" { return "Int" }
+    if mname == "to_int64" || mname == "abs" { return "Int64" }
+    if mname == "to_uint64" || mname == "reinterpret_as_uint64" { return "UInt64" }
+    if mname == "to_double" { return "Double" }
+    if mname == "to_int8" { return "Int8" }
+    return sig_feff_int_bitop_ret_ty("Int64", mname)
+  }
+  if ty == "UInt" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_int" || mname == "reinterpret_as_int" { return "Int" }
+    if mname == "to_uint" { return "UInt" }
+    if mname == "to_int64" { return "Int64" }
+    if mname == "to_uint64" { return "UInt64" }
+    if mname == "to_double" { return "Double" }
+    if mname == "to_float" || mname == "reinterpret_as_float" { return "Float" }
+    if mname == "to_int8" { return "Int8" }
+    return sig_feff_int_bitop_ret_ty("UInt", mname)
+  }
+  if ty == "UInt64" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_int" { return "Int" }
+    if mname == "to_uint" { return "UInt" }
+    if mname == "to_int64" || mname == "reinterpret_as_int64" { return "Int64" }
+    if mname == "to_uint64" { return "UInt64" }
+    if mname == "to_double" || mname == "reinterpret_as_double" { return "Double" }
+    if mname == "to_int8" { return "Int8" }
+    return sig_feff_int_bitop_ret_ty("UInt64", mname)
+  }
+  if ty == "Double" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_int" || mname == "compare" { return "Int" }
+    if mname == "to_int64" || mname == "to_bits" || mname == "reinterpret_as_int64" { return "Int64" }
+    if mname == "reinterpret_as_uint64" { return "UInt64" }
+    if mname == "to_float" { return "Float" }
+    if mname == "to_int8" { return "Int8" }
+    if mname == "is_nan" || mname == "is_inf" || mname == "is_finite" { return "Bool" }
+    if mname == "abs" ||
+      mname == "floor" ||
+      mname == "ceil" ||
+      mname == "round" ||
+      mname == "trunc" ||
+      mname == "sqrt" ||
+      mname == "cbrt" ||
+      mname == "exp" ||
+      mname == "ln" ||
+      mname == "sin" ||
+      mname == "cos" ||
+      mname == "tan" ||
+      mname == "asin" ||
+      mname == "acos" ||
+      mname == "atan" ||
+      mname == "pow" ||
+      mname == "atan2" {
+      return "Double"
+    }
+    return ""
+  }
+  if ty == "Float" {
+    if mname == "to_string" { return "String" }
+    if mname == "to_double" { return "Double" }
+    if mname == "to_int" || mname == "to_bits" || mname == "reinterpret_as_int" { return "Int" }
+    if mname == "to_int64" { return "Int64" }
+    if mname == "to_int8" { return "Int8" }
+    if mname == "reinterpret_as_uint" { return "UInt" }
+    if mname == "is_nan" || mname == "is_inf" || mname == "is_finite" { return "Bool" }
+    if mname == "abs" ||
+      mname == "floor" ||
+      mname == "ceil" ||
+      mname == "round" ||
+      mname == "trunc" ||
+      mname == "sqrt" ||
+      mname == "cbrt" ||
+      mname == "exp" ||
+      mname == "ln" ||
+      mname == "sin" ||
+      mname == "cos" ||
+      mname == "tan" ||
+      mname == "asin" ||
+      mname == "acos" ||
+      mname == "atan" ||
+      mname == "pow" ||
+      mname == "atan2" {
+      return "Float"
+    }
+    return ""
+  }
+  if ty == "Bool" {
+    if mname == "to_string" { return "String" }
+    return ""
+  }
+  if ty == "Char" {
+    if mname == "to_int" { return "Int" }
+    if mname == "to_string" { return "String" }
+    return ""
+  }
+  if ty == "Byte" {
+    if mname == "to_int" { return "Int" }
+    if mname == "to_int8" { return "Int8" }
+    return ""
+  }
+  if ty == "Int8" {
+    if mname == "to_int" { return "Int" }
+    if mname == "to_int64" { return "Int64" }
+    if mname == "to_uint" { return "UInt" }
+    if mname == "to_uint64" { return "UInt64" }
+    if mname == "to_byte" { return "Byte" }
+    if mname == "to_float" { return "Float" }
+    if mname == "to_double" { return "Double" }
+    if mname == "to_string" { return "String" }
+    if mname == "to_int8" || mname == "abs" || mname == "min" || mname == "max" || mname == "clamp" {
+      return "Int8"
+    }
+    return ""
+  }
+  if ty == "String" {
+    if mname == "length" || mname == "code_unit_at" || mname == "index_of" { return "Int" }
+    if mname == "to_string" || mname == "slice" || mname == "trim" || mname == "replace" { return "String" }
+    if mname == "to_int" || mname == "to_int64" || mname == "to_double" { return "Option" }
+    if mname == "starts_with" || mname == "ends_with" || mname == "contains" { return "Bool" }
+    if mname == "split" { return "Array" }
+    if mname == "to_bytes" { return "Bytes" }
+    if mname == "as_view" || mname == "view" { return "StrView" }
+    return ""
+  }
+  if ty == "StrView" {
+    if mname == "length" || mname == "code_unit_at" || mname == "index_of_byte" { return "Int" }
+    if mname == "is_empty" || mname == "starts_with" || mname == "ends_with" || mname == "eq_str" { return "Bool" }
+    if mname == "subview" || mname == "trim" { return "StrView" }
+    if mname == "to_string" { return "String" }
+    return ""
+  }
+  if ty == "Bytes" {
+    if mname == "length" { return "Int" }
+    if mname == "slice" || mname == "concat" { return "Bytes" }
+    if mname == "to_string" { return "String" }
+    if mname == "as_view" || mname == "view" { return "BytesView" }
+    return sig_feff_bytes_read_ret_ty(mname)
+  }
+  if ty == "BytesView" {
+    if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
+    if mname == "subview" { return "BytesView" }
+    if mname == "to_bytes" { return "Bytes" }
+    if mname == "to_string" { return "String" }
+    return sig_feff_bytes_read_ret_ty(mname)
+  }
+  if ty == "Array" {
+    if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
+    if mname == "copy" { return "Array" }
+    if mname == "to_imm" { return "ImmArray" }
+    return ""
+  }
+  if ty == "FixedArray" {
+    if mname == "length" { return "Int" }
+    if mname == "copy" { return "FixedArray" }
+    return ""
+  }
+  if ty == "ImmArray" {
+    if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
+    if mname == "copy" { return "ImmArray" }
+    if mname == "to_array" { return "Array" }
+    return ""
+  }
+  if ty == "Option" {
+    if mname == "is_some" || mname == "is_none" { return "Bool" }
+    if mname == "unwrap_or" { return "*" }
+    return ""
+  }
+  if ty == "Result" {
+    if mname == "is_ok" || mname == "is_err" { return "Bool" }
+    if mname == "unwrap_or" { return "*" }
+    return ""
+  }
+  ""
+}
+
+///|
+fn sig_feff_infer_expr_ty(
+  e : Expr,
+  local_tys : Map[String, String],
+  tparams : Array[String],
+) -> String {
+  match e {
+    EInt(_, _) => "Int"
+    EInt64(_, _) => "Int64"
+    EUInt(_, _) => "UInt"
+    EUInt64(_, _) => "UInt64"
+    EDouble(_, _) => "Double"
+    EFloat(_, _) => "Float"
+    EBool(_, _) => "Bool"
+    EByte(_, _) => "Byte"
+    EChar(_, _) => "Char"
+    EString(_, _) => "String"
+    EIdent(n, _) =>
+      match local_tys.get(n) {
+        Some(t) => t
+        None => ""
+      }
+    EAs(_, te, _) => sig_feff_ty_name(te, tparams)
+    EUnary(op, inner, _) =>
+      if op == "!" {
+        "Bool"
+      } else {
+        sig_feff_infer_expr_ty(inner, local_tys, tparams)
+      }
+    EBinary(op, l, r, _) =>
+      if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
+        "Bool"
+      } else {
+        let lt = sig_feff_infer_expr_ty(l, local_tys, tparams)
+        if lt.length() > 0 { lt } else { sig_feff_infer_expr_ty(r, local_tys, tparams) }
+      }
+    ECall(EIdent(cname, _), _, _) =>
+      if cname == "StringBuilder" {
+        "StringBuilder"
+      } else {
+        ""
+      }
+    ECall(EPath(qual, mem, _), _, _) =>
+      if qual == "StringBuilder" && (mem == "new" || mem == "with_capacity") {
+        "StringBuilder"
+      } else if qual == "Bytes" && mem == "new" {
+        "Bytes"
+      } else if qual == "Array" && (mem == "new" || mem == "with_capacity" || mem == "make") {
+        "Array"
+      } else if qual == "FixedArray" && (mem == "make" || mem == "makei" || mem == "from_array") {
+        "FixedArray"
+      } else if qual == "ImmArray" && (mem == "new" || mem == "make" || mem == "from_array") {
+        "ImmArray"
+      } else {
+        ""
+      }
+    EMethodCall(obj, mname, _, _) => {
+      let rt = sig_feff_builtin_method_ret_ty(
+        sig_feff_infer_expr_ty(obj, local_tys, tparams),
+        mname,
+      )
+      if rt == "*" { "" } else { rt }
+    }
+    _ => ""
+  }
+}
+
+///|
+fn sig_feff_place_has_index(e : Expr) -> Bool {
+  match e {
+    EIndex(_, _, _) => true
+    EField(inner, _, _) => sig_feff_place_has_index(inner)
+    _ => false
+  }
+}
+
+///|
+fn sig_feff_scan_expr(
+  e : Expr,
+  local_tys : Map[String, String],
+  tparams : Array[String],
+  acc : SigFeffAcc,
+) -> Unit {
+  if acc.writes_any && acc.mutates_any_array {
+    return
+  }
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => ()
+    EMutArg(_, _) => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+    }
+    EUnary(_, inner, _) => {
+      let ut = sig_feff_infer_expr_ty(inner, local_tys, tparams)
+      if ut != "Int" &&
+        ut != "Int64" &&
+        ut != "UInt" &&
+        ut != "UInt64" &&
+        ut != "Byte" &&
+        ut != "Int8" &&
+        ut != "Double" &&
+        ut != "Float" &&
+        ut != "Float32" &&
+        ut != "Bool" {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+        return
+      }
+      sig_feff_scan_expr(inner, local_tys, tparams, acc)
+    }
+    EMove(inner, _)
+    | EAs(inner, _, _)
+    | EField(inner, _, _)
+    | ENamedArg(_, _, inner, _)
+    | EIs(inner, _, _) => sig_feff_scan_expr(inner, local_tys, tparams, acc)
+    EBinary(op, l, r, _) => {
+      if op == "==" || op == "!=" {
+        if !sig_feff_is_prim_or_str_lit(l) &&
+          !sig_feff_is_prim_or_str_lit(r) &&
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) &&
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, local_tys, tparams)) {
+          acc.has_custom_eq_risk = true
+        }
+      } else if op != "&&" && op != "||" {
+        if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) ||
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, local_tys, tparams)) {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+          return
+        }
+      }
+      sig_feff_scan_expr(l, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let r_tys = if op == "&&" {
+        let is_binds : Array[String] = []
+        sig_collect_cond_pat_binds(l, is_binds)
+        if is_binds.length() > 0 {
+          let nt = local_tys.copy()
+          let mut bi = 0
+          while bi < is_binds.length() {
+            nt.set(is_binds[bi], "")
+            bi = bi + 1
+          }
+          nt
+        } else {
+          local_tys
+        }
+      } else {
+        local_tys
+      }
+      sig_feff_scan_expr(r, r_tys, tparams, acc)
+    }
+    EIndex(l, r, _) => {
+      let lt = sig_feff_infer_expr_ty(l, local_tys, tparams)
+      if lt != "Array" &&
+        lt != "FixedArray" &&
+        lt != "ImmArray" &&
+        lt != "String" &&
+        lt != "StrView" &&
+        lt != "Bytes" &&
+        lt != "BytesView" {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+        return
+      }
+      sig_feff_scan_expr(l, local_tys, tparams, acc)
+      sig_feff_scan_expr(r, local_tys, tparams, acc)
+    }
+    ECall(callee, args, _) => {
+      if args.length() > 0 {
+        acc.has_arg_call = true
+      }
+      let mut i = 0
+      while i < args.length() {
+        sig_feff_scan_expr(args[i], local_tys, tparams, acc)
+        if acc.writes_any && acc.mutates_any_array {
+          return
+        }
+        i = i + 1
+      }
+      match callee {
+        EIdent(cname, _) =>
+          if local_tys.contains(cname) {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+          } else {
+            acc.callees.set(cname, true)
+          }
+        EPath(qual, mem, _) => acc.callees.set(qual + "::" + mem, true)
+        _ => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+        }
+      }
+    }
+    EMethodCall(obj, mname, args, _) => {
+      if args.length() > 0 {
+        acc.has_arg_call = true
+      }
+      sig_feff_scan_expr(obj, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let mut i = 0
+      while i < args.length() {
+        sig_feff_scan_expr(args[i], local_tys, tparams, acc)
+        if acc.writes_any && acc.mutates_any_array {
+          return
+        }
+        i = i + 1
+      }
+      let ot = sig_feff_infer_expr_ty(obj, local_tys, tparams)
+      if sig_feff_builtin_method_ret_ty(ot, mname).length() == 0 {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+      }
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        sig_feff_scan_expr(elems[i], local_tys, tparams, acc)
+        if acc.writes_any && acc.mutates_any_array {
+          return
+        }
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(b) => sig_feff_scan_expr(b, local_tys, tparams, acc)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        sig_feff_scan_expr(fields[i].value, local_tys, tparams, acc)
+        if acc.writes_any && acc.mutates_any_array {
+          return
+        }
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => {
+      let sub_tys = local_tys.copy()
+      sig_feff_scan_stmts(stmts, sub_tys, tparams, acc)
+    }
+    EIf(cond, then_stmts, else_opt, _) => {
+      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let then_tys = local_tys.copy()
+      let is_binds : Array[String] = []
+      sig_collect_cond_pat_binds(cond, is_binds)
+      let mut bi = 0
+      while bi < is_binds.length() {
+        then_tys.set(is_binds[bi], "")
+        bi = bi + 1
+      }
+      sig_feff_scan_stmts(then_stmts, then_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      match else_opt {
+        Some(el) => sig_feff_scan_expr(el, local_tys, tparams, acc)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      sig_feff_scan_expr(scrut, local_tys, tparams, acc)
+      let mut i = 0
+      while i < arms.length() {
+        if acc.writes_any && acc.mutates_any_array {
+          return
+        }
+        let arm_tys = local_tys.copy()
+        let pbinds : Array[String] = []
+        sig_collect_pat_binds(arms[i].pat, pbinds)
+        let mut pi = 0
+        while pi < pbinds.length() {
+          arm_tys.set(pbinds[pi], "")
+          pi = pi + 1
+        }
+        match arms[i].guard_expr {
+          Some(ge) => {
+            sig_feff_scan_expr(ge, arm_tys, tparams, acc)
+            if acc.writes_any && acc.mutates_any_array {
+              return
+            }
+            let gbinds : Array[String] = []
+            sig_collect_cond_pat_binds(ge, gbinds)
+            let mut gi = 0
+            while gi < gbinds.length() {
+              arm_tys.set(gbinds[gi], "")
+              gi = gi + 1
+            }
+          }
+          None => ()
+        }
+        sig_feff_scan_expr(arms[i].body, arm_tys, tparams, acc)
+        i = i + 1
+      }
+    }
+    EClosure(_, _, _, _) => ()
+    ETry(_, _) | EScope(_, _, _) | ESpawn(_, _, _) | EInterp(_, _) => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+    }
+  }
+}
+
+///|
+fn sig_feff_scan_stmt(
+  s : Stmt,
+  local_tys : Map[String, String],
+  tparams : Array[String],
+  acc : SigFeffAcc,
+) -> Unit {
+  if acc.writes_any && acc.mutates_any_array {
+    return
+  }
+  match s {
+    SLet(lname, _, te, init, _) => {
+      sig_feff_scan_expr(init, local_tys, tparams, acc)
+      if lname != "_" {
+        let t0 = sig_feff_ty_name(te, tparams)
+        let ty = if t0.length() > 0 { t0 } else { sig_feff_infer_expr_ty(init, local_tys, tparams) }
+        local_tys.set(lname, ty)
+      }
+    }
+    SLetTuple(lnames, _, init, _) => {
+      sig_feff_scan_expr(init, local_tys, tparams, acc)
+      let mut i = 0
+      while i < lnames.length() {
+        if lnames[i] != "_" {
+          local_tys.set(lnames[i], "")
+        }
+        i = i + 1
+      }
+    }
+    SAssign(lhs, rhs, _) => {
+      match lhs {
+        EIdent(_, _) => ()
+        EField(_, fname, _) => {
+          acc.written_fields.set(fname, true)
+          if sig_feff_place_has_index(lhs) {
+            acc.mutates_any_array = true
+          }
+        }
+        EIndex(_, _, _) => acc.mutates_any_array = true
+        _ => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+        }
+      }
+      sig_feff_scan_expr(lhs, local_tys, tparams, acc)
+      sig_feff_scan_expr(rhs, local_tys, tparams, acc)
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(lhs, local_tys, tparams)) ||
+        !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(rhs, local_tys, tparams)) {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+        return
+      }
+      match lhs {
+        EIdent(_, _) => ()
+        EField(_, fname, _) => {
+          acc.written_fields.set(fname, true)
+          if sig_feff_place_has_index(lhs) {
+            acc.mutates_any_array = true
+          }
+        }
+        EIndex(_, _, _) => acc.mutates_any_array = true
+        _ => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+        }
+      }
+      sig_feff_scan_expr(lhs, local_tys, tparams, acc)
+      sig_feff_scan_expr(rhs, local_tys, tparams, acc)
+    }
+    SGuard(cond, else_body, _) => {
+      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let eb_tys = local_tys.copy()
+      sig_feff_scan_stmts(else_body, eb_tys, tparams, acc)
+      let is_binds : Array[String] = []
+      sig_collect_cond_pat_binds(cond, is_binds)
+      let mut bi = 0
+      while bi < is_binds.length() {
+        local_tys.set(is_binds[bi], "")
+        bi = bi + 1
+      }
+    }
+    SWhile(cond, body, _) => {
+      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let body_tys = local_tys.copy()
+      let is_binds : Array[String] = []
+      sig_collect_cond_pat_binds(cond, is_binds)
+      let mut bi = 0
+      while bi < is_binds.length() {
+        body_tys.set(is_binds[bi], "")
+        bi = bi + 1
+      }
+      sig_feff_scan_stmts(body, body_tys, tparams, acc)
+    }
+    SBenchLoop(body, _) => {
+      let body_tys = local_tys.copy()
+      sig_feff_scan_stmts(body, body_tys, tparams, acc)
+    }
+    SFor(init_s, cond, step_s, body, _) => {
+      let loop_tys = local_tys.copy()
+      sig_feff_scan_stmt(init_s, loop_tys, tparams, acc)
+      sig_feff_scan_expr(cond, loop_tys, tparams, acc)
+      sig_feff_scan_stmt(step_s, loop_tys, tparams, acc)
+      sig_feff_scan_stmts(body, loop_tys, tparams, acc)
+    }
+    SForRange(vname, start_e, end_e, _, body, _) => {
+      sig_feff_scan_expr(start_e, local_tys, tparams, acc)
+      sig_feff_scan_expr(end_e, local_tys, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let loop_tys = local_tys.copy()
+      if vname != "_" {
+        loop_tys.set(vname, "Int")
+      }
+      sig_feff_scan_stmts(body, loop_tys, tparams, acc)
+    }
+    SForIn(_, _, _, _, _) => {
+      acc.writes_any = true
+      acc.mutates_any_array = true
+    }
+    SReturn(opt, _) =>
+      match opt {
+        Some(e) => sig_feff_scan_expr(e, local_tys, tparams, acc)
+        None => ()
+      }
+    SBreak(_) | SContinue(_) => ()
+    SDebugAssert(c, m, _) => {
+      sig_feff_scan_expr(c, local_tys, tparams, acc)
+      sig_feff_scan_expr(m, local_tys, tparams, acc)
+    }
+    SExpr(e, _) => sig_feff_scan_expr(e, local_tys, tparams, acc)
+  }
+}
+
+///|
+fn sig_feff_scan_stmts(
+  stmts : Array[Stmt],
+  local_tys : Map[String, String],
+  tparams : Array[String],
+  acc : SigFeffAcc,
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    if acc.writes_any && acc.mutates_any_array {
+      return
+    }
+    sig_feff_scan_stmt(stmts[i], local_tys, tparams, acc)
+    i = i + 1
+  }
+}
+
+///|
+fn sig_format_fn_effect_line(
+  fn_key : String,
+  fd : FnDecl,
+  self_ty : String,
+  extra_tparams : Array[String],
+) -> String {
+  let tparams : Array[String] = []
+  let mut ti = 0
+  while ti < extra_tparams.length() {
+    tparams.push(extra_tparams[ti])
+    ti = ti + 1
+  }
+  ti = 0
+  while ti < fd.type_params.length() {
+    tparams.push(fd.type_params[ti])
+    ti = ti + 1
+  }
+  let acc = SigFeffAcc::{
+    writes_any: false,
+    mutates_any_array: false,
+    has_custom_eq_risk: false,
+    has_arg_call: false,
+    written_fields: Map([]),
+    callees: Map([]),
+  }
+  let local_tys : Map[String, String] = Map([])
+  let mut pi = 0
+  while pi < fd.params.length() {
+    match fd.params[pi].default_expr {
+      Some(de) => sig_feff_scan_expr(de, local_tys, tparams, acc)
+      None => ()
+    }
+    let pname = fd.params[pi].name
+    if pname != "_" {
+      let mut pty = sig_feff_ty_name(fd.params[pi].ty, tparams)
+      if pty.length() == 0 && pname == "self" && self_ty.length() > 0 && !str_arr_contains(tparams, self_ty) {
+        pty = if self_ty == "Float32" { "Float" } else { self_ty }
+      }
+      local_tys.set(pname, pty)
+    }
+    pi = pi + 1
+  }
+  sig_feff_scan_stmts(fd.body, local_tys, tparams, acc)
+  let sb = StringBuilder()
+  sb.write_string("#feff ")
+  sb.write_string(fn_key)
+  sb.write_string("|")
+  if acc.writes_any {
+    sb.write_string("F")
+  }
+  if acc.mutates_any_array {
+    sb.write_string("A")
+  }
+  if !(acc.writes_any && acc.mutates_any_array) {
+    if acc.has_custom_eq_risk {
+      sb.write_string("E")
+    }
+    if acc.has_arg_call {
+      sb.write_string("C")
+    }
+  }
+  sb.write_string("|")
+  if !acc.writes_any {
+    let fks = acc.written_fields.keys()
+    sig_sort_strs_fast(fks)
+    let mut fi = 0
+    while fi < fks.length() {
+      if fi > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(fks[fi])
+      fi = fi + 1
+    }
+  }
+  sb.write_string("|")
+  if !(acc.writes_any && acc.mutates_any_array) {
+    let cks = acc.callees.keys()
+    sig_sort_strs_fast(cks)
+    let mut ci = 0
+    while ci < cks.length() {
+      if ci > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(cks[ci])
+      ci = ci + 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+pub fn collect_pkg_feff_lines(pkg : Package) -> Array[String] {
+  let out : Array[String] = []
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          let fkey = if fd.receiver_type.length() > 0 {
+            fd.receiver_type + "::" + fd.name
+          } else {
+            fd.name
+          }
+          out.push(sig_format_fn_effect_line(fkey, fd, fd.receiver_type, []))
+        }
+        DImpl(id) => {
+          let mut mi = 0
+          while mi < id.methods.length() {
+            let md = id.methods[mi]
+            out.push(
+              sig_format_fn_effect_line(
+                "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
+                md,
+                id.target_type,
+                id.type_params,
+              ),
+            )
+            mi = mi + 1
+          }
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  sig_sort_strs_fast(out)
+  out
+}
+
+///|
+pub fn append_feffs_to_sig_sb(sig_sb : StringBuilder, feff_lines : Array[String]) -> Unit {
+  if feff_lines.length() > 0 {
+    sig_sb.write_string("feffs:\n")
+    let mut i = 0
+    while i < feff_lines.length() {
+      sig_sb.write_string(feff_lines[i])
+      sig_sb.write_string("\n")
+      i = i + 1
+    }
+  }
+}
+
+///|
+pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
+  let out : Map[String, SigFnEffect] = Map([])
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if starts_with_str(line, "#feff ") {
+      let rest = slice_str(line, 6, line.length())
+      let n = rest.length()
+      let mut p1 = -1
+      let mut p2 = -1
+      let mut p3 = -1
+      let mut j = 0
+      while j < n {
+        if str_code_at(rest, j) == 124 {
+          if p1 < 0 {
+            p1 = j
+          } else if p2 < 0 {
+            p2 = j
+          } else if p3 < 0 {
+            p3 = j
+            break
+          }
+        }
+        j = j + 1
+      }
+      if p1 > 0 && p2 > p1 && p3 > p2 {
+        let fkey = slice_str(rest, 0, p1)
+        let flags = slice_str(rest, p1 + 1, p2)
+        let fields_s = slice_str(rest, p2 + 1, p3)
+        let callees_s = slice_str(rest, p3 + 1, n)
+        let mut writes_any = false
+        let mut mutates_any_array = false
+        let mut has_custom_eq_risk = false
+        let mut has_arg_call = false
+        let mut fk = 0
+        while fk < flags.length() {
+          let c = str_code_at(flags, fk)
+          if c == 70 {
+            writes_any = true
+          } else if c == 65 {
+            mutates_any_array = true
+          } else if c == 69 {
+            has_custom_eq_risk = true
+          } else if c == 67 {
+            has_arg_call = true
+          }
+          fk = fk + 1
+        }
+        let written_fields = if fields_s.length() > 0 { sig_split_csv(fields_s) } else { [] }
+        let callees = if callees_s.length() > 0 { sig_split_csv(callees_s) } else { [] }
+        out.set(
+          fkey,
+          SigFnEffect::{
+            writes_any: writes_any,
+            mutates_any_array: mutates_any_array,
+            has_custom_eq_risk: has_custom_eq_risk,
+            has_arg_call: has_arg_call,
+            written_fields: written_fields,
+            callees: callees,
+          },
+        )
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
 fn emit_file_sig_entries_impl(
   f : SourceFile,
   resolved_methods : Map[String, String],
@@ -7207,6 +8270,8 @@ fn emit_file_sig_entries_impl(
           fd.name
         }
         sig_emit_fn_dep_line(sb, fkey, fd, resolved_methods, has_tc)
+        sb.write_string(sig_format_fn_effect_line(fkey, fd, fd.receiver_type, []))
+        sb.write_string("\n")
       }
       DExternFn(ed) => {
         sb.write_string(format_extern_fn_sig(ed))
@@ -7222,7 +8287,17 @@ fn emit_file_sig_entries_impl(
         let mut mi = 0
         while mi < id.methods.length() {
           let md = id.methods[mi]
-          sig_emit_fn_dep_line(sb, id.target_type + "::" + md.name, md, resolved_methods, has_tc)
+          let mkey = id.target_type + "::" + md.name
+          sig_emit_fn_dep_line(sb, mkey, md, resolved_methods, has_tc)
+          sb.write_string(
+            sig_format_fn_effect_line(
+              "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
+              md,
+              id.target_type,
+              id.type_params,
+            ),
+          )
+          sb.write_string("\n")
           mi = mi + 1
         }
       }
@@ -17012,6 +18087,7 @@ pub struct FileSigsSummary {
   const_has_cycle : Bool
   const_has_ambiguous_method : Bool
   has_main : Bool
+  unit_fn_effects : Map[String, SigFnEffect]
 }
 
 ///|
@@ -17023,6 +18099,7 @@ pub fn summarize_file_sigs(
 ) -> FileSigsSummary {
   let entries : Array[SigEntry] = []
   let const_units : Array[Int] = []
+  let feff_lines : Array[String] = []
   let mut has_main = false
   let mut fi = 0
   while fi < file_sigs.length() {
@@ -17035,7 +18112,9 @@ pub fn summarize_file_sigs(
         i = i + 1
         continue
       }
-      if starts_with_str(line, "val struct ") {
+      if starts_with_str(line, "#feff ") {
+        feff_lines.push(line)
+      } else if starts_with_str(line, "val struct ") {
         entries.push(SigEntry::{
           kind: "struct",
           name: extract_sig_name(line, 11),
@@ -17116,6 +18195,8 @@ pub fn summarize_file_sigs(
     sig_sb.write_string(plan.plan_hash)
     sig_sb.write_string("\n")
   }
+  sig_sort_strs_fast(feff_lines)
+  append_feffs_to_sig_sb(sig_sb, feff_lines)
   FileSigsSummary::{
     sigs_hash: cas_sha256_hex(sig_sb.to_string()),
     const_units: const_units,
@@ -17123,6 +18204,7 @@ pub fn summarize_file_sigs(
     const_has_cycle: plan.has_cycle,
     const_has_ambiguous_method: plan.has_ambiguous_method,
     has_main: has_main,
+    unit_fn_effects: parse_feff_lines(feff_lines),
   }
 }
 
