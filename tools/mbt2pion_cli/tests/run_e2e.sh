@@ -625,6 +625,165 @@ EOF
 "$PIONC" run "$XPKG_APP"
 echo "[e2e] PASS: cross-package BUG-1..BUG-7 live pionc check + run (auto-imports, .Middle, nested T?, Ref(expr), closure init, derive ignore, Ctor(..))"
 
+# -----------------------------------------------------------------------------
+# Test 6b: local enum variants shadowing same-named variants of a dependency enum, at call sites whose
+#   expected type only `pionc` knows (receivers and operands of an inferred generic type)
+# -----------------------------------------------------------------------------
+SHC_DEP="$WORK/shadow_ctor_dep"
+SHC_SRC="$WORK/shadow_ctor_src"
+SHC_APP="$WORK/shadow_ctor_app"
+mkdir -p "$SHC_DEP/src" "$SHC_SRC" "$SHC_APP/src"
+cat > "$SHC_DEP/pion.toml" << 'EOF'
+[package]
+name = "dep_align"
+version = "0.1.0"
+EOF
+cat > "$SHC_DEP/src/lib.pion" << 'EOF'
+pub enum Align {
+  Start
+  Middle
+  End
+}
+pub enum Given[T] {
+  Unset
+  Is(T)
+}
+pub enum Remote {
+  Tag(Int)
+}
+pub struct Node {
+  pub log : String
+}
+pub fn node() -> Node {
+  Node::{ log: "" }
+}
+pub fn align_name(a : Align) -> String {
+  match a {
+    Start => "S"
+    Middle => "M"
+    End => "E"
+  }
+}
+pub fn pair(a : Align, b : Align) -> String {
+  align_name(a) + align_name(b)
+}
+pub fn Node::lines_up(self : Node, a : Given[Option[Align]]) -> Node {
+  let s = match a {
+    Is(Some(x)) => align_name(x)
+    Is(None) => "none"
+    Unset => "unset"
+  }
+  Node::{ log: self.log + " lines=" + s }
+}
+pub fn Node::lies_along(self : Node, a : Given[Align]) -> Node {
+  let s = match a {
+    Is(x) => align_name(x)
+    Unset => "unset"
+  }
+  Node::{ log: self.log + " along=" + s }
+}
+pub fn Node::tagged(self : Node, r : Remote) -> Node {
+  let s = match r {
+    Tag(n) => n.to_string()
+  }
+  Node::{ log: self.log + " tag=" + s }
+}
+EOF
+cat > "$SHC_SRC/app_lib.mbt" << 'EOF'
+using @dep_align { type Align }
+
+pub(all) enum LocalGroup {
+  Single
+  Middle
+  End
+}
+
+pub(all) enum LocalWrap {
+  Tag(Double)
+}
+
+fn[T] build(f : () -> T) -> T {
+  f()
+}
+
+pub fn group_name(g : LocalGroup) -> String {
+  match g {
+    Single => "single"
+    Middle => "middle"
+    End => "end"
+  }
+}
+
+pub fn aligned(text : String, align? : Align = Middle) -> String {
+  text + @dep_align.align_name(align)
+}
+
+pub fn chained() -> String {
+  let n = build(() => @dep_align.node())
+  let a = n.lines_up(Is(Some(Middle))).lies_along(Is(Middle)).lines_up(Is(None))
+  let b = n
+    .lines_up(Is(Some(End)))
+    .lies_along(Is(End))
+    .tagged(Tag(42))
+    .tagged(Tag(
+      7,
+    ))
+  a.log + b.log
+}
+
+pub fn typed_chain() -> String {
+  @dep_align.node().lines_up(Is(Some(Middle))).lies_along(Is(Middle)).log
+}
+
+pub fn compared(typed : Align) -> String {
+  let a = build(() => @dep_align.Align::Middle)
+  let hits = [a == Middle, Middle == a, a != End && a == Middle, a == End, typed == Middle]
+  let mut s = ""
+  for h in hits {
+    s = s + (if h { "1" } else { "0" })
+  }
+  s
+}
+
+pub fn smoke() -> String {
+  let f = (a : Align, b : Align) => @dep_align.pair(a, b)
+  let g : LocalGroup = Middle
+  let w = match Tag(1.5) {
+    Tag(d) => d > 1.0
+  }
+  chained() + "|" + typed_chain() + "|" + compared(End) + "|" + f(Middle, Middle) + f(Middle, End) + "|" +
+  aligned("x") + aligned("y", align=End) + "|" + group_name(g) + group_name(End) + (if w { "+" } else { "-" })
+}
+EOF
+"$BIN" --src "$SHC_SRC" --out "$SHC_APP/src" --target native --mode publish \
+  --mbt-compat "$COMPAT_DIR" --dep "dep_align=$SHC_DEP" --pionc "$PIONC"
+grep -q 'Is(Some(dep_align::Align::Middle))).lies_along(' "$SHC_APP/src/app_lib.pion"
+grep -q 'tagged(dep_align::Remote::Tag(42))' "$SHC_APP/src/app_lib.pion"
+grep -q 'a == dep_align::Align::Middle, dep_align::Align::Middle == a' "$SHC_APP/src/app_lib.pion"
+cat > "$SHC_APP/pion.toml" << EOF
+[package]
+name = "shadow_ctor_app"
+version = "0.1.0"
+
+[dependencies]
+dep_align = { path = "$SHC_DEP" }
+mbt_compat = { path = "$COMPAT_DIR" }
+EOF
+cat > "$SHC_APP/src/main.pion" << 'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, smoke())
+  0
+}
+EOF
+"$PIONC" check --json "$SHC_APP" | grep -q '"ok":true'
+SHC_GOT="$("$PIONC" run "$SHC_APP")"
+SHC_WANT=" lines=M along=M lines=none lines=E along=E tag=42 tag=7| lines=M along=M|11100|MMME|xMyE|middleend+"
+if [ "$SHC_GOT" != "$SHC_WANT" ]; then
+  echo "[e2e] FAIL: shadowed enum constructors: got '$SHC_GOT', want '$SHC_WANT'" >&2
+  exit 1
+fi
+echo "[e2e] PASS: local enum variants shadowing dependency enum variants (nested, chained, payload, ==/!=) live pionc check + run"
+
 fi
 if shard_has 1; then
 python3 - "$BIN" "$PIONC" "$COMPAT_DIR" "$WORK/r3_tests" << 'PY'

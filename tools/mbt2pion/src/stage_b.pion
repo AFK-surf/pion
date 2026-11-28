@@ -2654,6 +2654,11 @@ fn rewrite_unsafe_index_at(lines : Array[String], lidx : Int, col : Int, method_
   if dot_idx < 0 {
     return -1
   }
+  // `recv.unsafe_get (i)`: the argument scan below assumes `(` right after the method name.
+  let open_idx = dot_idx + method_name.length() + 1
+  if open_idx >= line_text.length() || line_text.code_unit_at(open_idx) != 40 {
+    return -1
+  }
   // 1. Argument list up to the matching `)` (may span lines), split at depth-0 commas.
   let pieces : Array[String] = []
   let commented : Array[Bool] = []
@@ -3673,6 +3678,271 @@ fn rewrite_custom_binop_at(
   true
 }
 
+///| True iff generated source declares `enum <enum_base>` with a top-level variant `ctor_name` whose payload
+///| shape (`Ctor` vs `Ctor(...)`) matches `has_parens`. Token-precise; never matches payload types or strings.
+fn stage_b_tokens_declare_ctor(toks : Array[Token], enum_base : String, ctor_name : String, has_parens : Bool) -> Bool {
+  let n = toks.length()
+  let mut i = 0
+  while i + 2 < n {
+    if toks[i].raw == "enum" && (i == 0 || toks[i - 1].kind != TokenKind::Dot) &&
+    toks[i + 1].kind == TokenKind::UpperIdent && toks[i + 1].raw == enum_base {
+      let mut j = i + 2
+      if toks[j].kind == TokenKind::LBracket {
+        let jr = find_matching_delim(toks, j)
+        if jr >= n || toks[jr].kind != TokenKind::RBracket {
+          return false
+        }
+        j = jr + 1
+      }
+      if j < n && toks[j].kind == TokenKind::LBrace {
+        let jc = find_matching_delim(toks, j)
+        if jc >= n || toks[jc].kind != TokenKind::RBrace {
+          return false
+        }
+        let mut d = 0
+        let mut q = j + 1
+        while q < jc {
+          let qk = toks[q].kind
+          if qk == TokenKind::LParen || qk == TokenKind::LBrace || qk == TokenKind::LBracket {
+            d = d + 1
+          } else if qk == TokenKind::RParen || qk == TokenKind::RBrace || qk == TokenKind::RBracket {
+            d = d - 1
+            if d < 0 {
+              return false
+            }
+          } else if d == 0 && qk == TokenKind::UpperIdent && toks[q].raw == ctor_name {
+            let prev = toks[q - 1].kind
+            let starts = q == j + 1 || toks[q].newline_before || prev == TokenKind::Comma || prev == TokenKind::Semi
+            if starts {
+              return (toks[q + 1].kind == TokenKind::LParen) == has_parens
+            }
+          }
+          q = q + 1
+        }
+        return false
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| True iff enum `enum_base` (as `pionc` prints it, type arguments stripped) provably owns a variant
+///| `ctor_name` of the written shape (`has_parens`: `Ctor(...)` vs bare `Ctor`). Unknown enums answer `false`.
+fn stage_b_enum_owns_ctor(
+  enum_base : String,
+  ctor_name : String,
+  has_parens : Bool,
+  dep_methods : Map[String, Bool],
+  api_map : ApiMap,
+  all_tokens : () -> Array[Array[Token]],
+) -> Bool {
+  if enum_base.length() == 0 || ctor_name.length() == 0 {
+    return false
+  }
+  if enum_base == "Option" {
+    return if has_parens { ctor_name == "Some" } else { ctor_name == "None" }
+  }
+  if enum_base == "Result" {
+    return has_parens && (ctor_name == "Ok" || ctor_name == "Err")
+  }
+  if enum_base == "mbt_compat::MbtJson" {
+    return if has_parens {
+      ctor_name == "Number" || ctor_name == "String" || ctor_name == "Array" || ctor_name == "Object"
+    } else {
+      ctor_name == "Null" || ctor_name == "True" || ctor_name == "False"
+    }
+  }
+  let key = enum_base + "::" + ctor_name
+  if dep_methods.contains(" enum_ctor:" + key) {
+    if has_parens {
+      return !dep_methods.contains(" enum_ctor_zero:" + key)
+    }
+    return !dep_methods.contains(" enum_ctor_args:" + key)
+  }
+  for sym in api_map.symbols {
+    if sym.kind == "ctor" && sym.target_name == ctor_name {
+      let full_e = if sym.target_pkg.length() > 0 { sym.target_pkg + "::" + sym.target_enum } else { sym.target_enum }
+      if full_e == enum_base {
+        return sym.arity < 0 || (sym.arity > 0) == has_parens
+      }
+    }
+  }
+  if !str_has(enum_base, "::") {
+    for toks in all_tokens() {
+      if stage_b_tokens_declare_ctor(toks, enum_base, ctor_name, has_parens) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| One `Ctor` -> `Enum::Ctor` token edit. `[span_s, span_e]` are the token indices of the whole
+///| constructor expression (through its closing `)` when it carries a payload).
+struct ShadowedCtorEdit {
+  span_s : Int
+  span_e : Int
+  repl : String
+}
+
+///| True iff `t`, right after a constructor expression, makes it part of a larger operand.
+fn shadowed_ctor_continues(t : Token) -> Bool {
+  let k = t.kind
+  if k == TokenKind::LParen || k == TokenKind::LBracket {
+    return !t.newline_before
+  }
+  if k == TokenKind::Keyword {
+    return t.raw == "as" || t.raw == "is"
+  }
+  k == TokenKind::ColonColon || k == TokenKind::Dot || k == TokenKind::DotDot || k == TokenKind::DotDotLt ||
+  k == TokenKind::DotDotLtEq || k == TokenKind::DotDotEq || k == TokenKind::PipeGt || k == TokenKind::Question ||
+  k == TokenKind::AssignOp || k == TokenKind::Plus || k == TokenKind::Minus || k == TokenKind::Star ||
+  k == TokenKind::Slash || k == TokenKind::Percent || k == TokenKind::Amp || k == TokenKind::Pipe ||
+  k == TokenKind::Caret || k == TokenKind::Shl || k == TokenKind::Shr || k == TokenKind::Lt ||
+  k == TokenKind::LtEq || k == TokenKind::Gt || k == TokenKind::GtEq
+}
+
+///| True iff an operand following `t` starts right after it: an opening or looser-binding token, never a unary
+///| or tighter binary operator.
+fn shadowed_ctor_opens_operand(t : Token) -> Bool {
+  let k = t.kind
+  if k == TokenKind::Keyword {
+    return t.raw == "return" || t.raw == "if" || t.raw == "else" || t.raw == "while" || t.raw == "let" || t.raw == "match"
+  }
+  k == TokenKind::LParen || k == TokenKind::LBracket || k == TokenKind::LBrace || k == TokenKind::Comma ||
+  k == TokenKind::Semi || k == TokenKind::Eq || k == TokenKind::AssignOp || k == TokenKind::FatArrow ||
+  k == TokenKind::Colon || k == TokenKind::AmpAmp || k == TokenKind::PipePipe
+}
+
+///| Edit for the constructor expression starting at `toks[ti]`, whose type must be `expected` but which
+///| `pionc` resolved to `found`. Both enums must own a same-shape variant of that name. When both types share
+///| the same `Option` / `Result` head, descends through `Some(<ctor>)` / `Ok(<ctor>)` / `Err(<ctor>)` into the
+///| type argument the payload instantiates, so `Some(Middle)` qualifies only `Middle`.
+fn shadowed_ctor_edit(
+  toks : Array[Token],
+  ti : Int,
+  expected : String,
+  found : String,
+  owns : (String, String, Bool) -> Bool,
+) -> Option[ShadowedCtorEdit] {
+  let n = toks.length() - 1
+  if ti < 0 || ti >= n || toks[ti].kind != TokenKind::UpperIdent {
+    return None
+  }
+  let qualified = ti > 0 && (toks[ti - 1].kind == TokenKind::Dot || toks[ti - 1].kind == TokenKind::ColonColon)
+  let has_parens = ti + 1 < n && toks[ti + 1].kind == TokenKind::LParen && !toks[ti + 1].newline_before
+  let end_ti = if has_parens { find_matching_delim(toks, ti + 1) } else { ti }
+  if end_ti >= n {
+    return None
+  }
+  // The whole operand must be this constructor expression, not the receiver / callee / operand of a larger one
+  // (`==` / `!=` bind looser, so a left comparison operand may end right before them).
+  if end_ti + 1 < n && shadowed_ctor_continues(toks[end_ti + 1]) {
+    return None
+  }
+  let exp_base = strip_type_args_sym(expected)
+  let found_base = strip_type_args_sym(found)
+  if exp_base.length() == 0 || found_base.length() == 0 {
+    return None
+  }
+  if exp_base != found_base {
+    if !qualified && owns(found_base, toks[ti].raw, has_parens) && owns(exp_base, toks[ti].raw, has_parens) {
+      return Some(ShadowedCtorEdit::{ span_s: ti, span_e: end_ti, repl: exp_base + "::" + toks[ti].raw })
+    }
+    return None
+  }
+  if !has_parens {
+    return None
+  }
+  let arg_i = if exp_base == "Option" && toks[ti].raw == "Some" {
+    0
+  } else if exp_base == "Result" && toks[ti].raw == "Ok" {
+    0
+  } else if exp_base == "Result" && toks[ti].raw == "Err" {
+    1
+  } else {
+    -1
+  }
+  let exp_args = extract_type_args_list(expected)
+  let found_args = extract_type_args_list(found)
+  if arg_i < 0 || arg_i >= exp_args.length() || exp_args.length() != found_args.length() {
+    return None
+  }
+  let mut inner = ti + 2
+  if inner + 2 < end_ti && (toks[inner].raw == "Option" || toks[inner].raw == "Result") &&
+  toks[inner + 1].kind == TokenKind::ColonColon {
+    inner = inner + 2
+  }
+  match shadowed_ctor_edit(toks, inner, exp_args[arg_i], found_args[arg_i], owns) {
+    Some(ed) => {
+      // The payload must be exactly one argument that is itself that constructor expression.
+      let inner_end = if inner + 1 < end_ti && toks[inner + 1].kind == TokenKind::LParen && !toks[inner + 1].newline_before { find_matching_delim(toks, inner + 1) } else { inner }
+      let mut close = inner_end + 1
+      if close < end_ti && toks[close].kind == TokenKind::Comma {
+        close = close + 1
+      }
+      if close == end_ti { Some(ed) } else { None }
+    }
+    None => None
+  }
+}
+
+///| Edit for a bare enum constructor that a same-named variant of another enum shadows: a type-mismatch
+///| diagnostic on the constructor itself (column on its name, or on the `(` of its payload), or on an
+///| `==` / `!=` one of whose operands it is (column on the operator; `expected` / `found` are the left / right
+///| operand types). Fails closed unless exactly one operand qualifies.
+fn rewrite_shadowed_enum_ctor_at(
+  toks : Array[Token],
+  d : PioncDiag,
+  owns : (String, String, Bool) -> Bool,
+) -> Option[ShadowedCtorEdit] {
+  let expected = d.expected.trim()
+  let found = d.found.trim()
+  if d.code != "E_TYPE_MISMATCH" || expected.length() == 0 || found.length() == 0 || expected == found {
+    return None
+  }
+  // First token of the diagnostic line (token lines are non-decreasing).
+  let n = toks.length() - 1
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if toks[mid].line < d.line { lo = mid + 1 } else { hi = mid }
+  }
+  let is_cmp = d.message == "comparison `==` operand type mismatch" || d.message == "comparison `!=` operand type mismatch"
+  let mut ti = lo
+  while ti < n && toks[ti].line == d.line {
+    let t = toks[ti]
+    if is_cmp {
+      if t.col == d.col && (t.kind == TokenKind::EqEq || t.kind == TokenKind::BangEq) {
+        let rhs = shadowed_ctor_edit(toks, ti + 1, expected, found, owns)
+        // A left operand ends right before the operator: only a nullary constructor opening its own operand.
+        let lhs = if ti > 0 && toks[ti - 1].kind == TokenKind::UpperIdent &&
+        (ti == 1 || shadowed_ctor_opens_operand(toks[ti - 2])) {
+          shadowed_ctor_edit(toks, ti - 1, found, expected, owns)
+        } else {
+          None
+        }
+        return match (lhs, rhs) {
+          (Some(l), None) => Some(l)
+          (None, Some(r)) => Some(r)
+          _ => None
+        }
+      }
+    } else if t.kind == TokenKind::UpperIdent {
+      let end_col = t.col + (t.end_byte - t.start_byte)
+      let on_paren = ti + 1 < n && toks[ti + 1].kind == TokenKind::LParen && !toks[ti + 1].newline_before &&
+      toks[ti + 1].line == d.line && toks[ti + 1].col == d.col
+      if (d.col >= t.col && d.col < end_col) || on_paren {
+        return shadowed_ctor_edit(toks, ti, expected, found, owns)
+      }
+    }
+    ti = ti + 1
+  }
+  None
+}
+
 ///| Run Stage B type-directed fixpoint loop using `pionc check --json` callback.
 ///| Returns `(updated_files, iterations, final_diagnostic_histogram)`.
 pub fn run_stage_b(
@@ -3958,6 +4228,9 @@ pub fn run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
       }
       out
     }
+    let owns_ctor = fn(enum_base : String, ctor_name : String, has_parens : Bool) -> Bool {
+      stage_b_enum_owns_ctor(enum_base, ctor_name, has_parens, dep_methods, api_map, get_all_round_tokens)
+    }
     let get_mut_summary = fn() -> PkgMutationSummary {
       match round_mut_summary {
         Some(ms) => ms
@@ -4114,6 +4387,72 @@ pub fn run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
           drift_ledger,
         ) {
           file_changed = true
+        }
+      }
+      // Pre-pass: qualify bare constructors shadowed by a same-named variant of another enum. Must run before
+      // the rewrites below: `take(Tag(42))` with a local `Tag(Double)` shadowing the expected `Tag(Int)` also
+      // reports `expected Double, found Int` on `42`, which only holds for the wrong constructor. Every line
+      // of a rewritten constructor expression is left alone for the rest of the round.
+      let ctor_edits : Array[ShadowedCtorEdit] = []
+      for d in pdiags {
+        if d.code == "E_TYPE_MISMATCH" && d.expected.length() > 0 && d.found.length() > 0 &&
+        (d.file == f.rel_path || d.file.ends_with("/" + f.rel_path)) {
+          let ftoks_c = stage_b_get_file_tokens(round_file_tokens, token_cache, file_vers, f.rel_path, f.content)
+          match rewrite_shadowed_enum_ctor_at(ftoks_c, d, owns_ctor) {
+            Some(ed) => ctor_edits.push(ed)
+            None => ()
+          }
+        }
+      }
+      if ctor_edits.length() > 0 {
+        let ftoks_c = stage_b_get_file_tokens(round_file_tokens, token_cache, file_vers, f.rel_path, f.content)
+        // Outermost first: a payload diagnostic is only meaningful once its constructor is the right one.
+        let outer : Array[ShadowedCtorEdit] = []
+        for ed in ctor_edits {
+          let mut keep = true
+          for o in ctor_edits {
+            if o.span_s < ed.span_s && ed.span_s <= o.span_e {
+              keep = false
+            }
+          }
+          for o in outer {
+            if o.span_s == ed.span_s {
+              keep = false
+            }
+          }
+          let mut li = ftoks_c[ed.span_s].line - 1
+          while keep && li <= ftoks_c[ed.span_e].line - 1 {
+            if li >= lines.length() || mutated_lines.contains(li) {
+              keep = false
+            }
+            li = li + 1
+          }
+          if keep {
+            outer.push(ed)
+          }
+        }
+        // Right to left, so columns of earlier same-line edits stay valid.
+        let mut si = 1
+        while si < outer.length() {
+          let cur = outer[si]
+          let mut sj = si - 1
+          while sj >= 0 && outer[sj].span_s < cur.span_s {
+            outer[sj + 1] = outer[sj]
+            sj = sj - 1
+          }
+          outer[sj + 1] = cur
+          si = si + 1
+        }
+        for ed in outer {
+          let t = ftoks_c[ed.span_s]
+          let li = t.line - 1
+          let s0 = t.col - 1
+          let e0 = s0 + (t.end_byte - t.start_byte)
+          lines[li] = lines[li].slice(0, s0) + ed.repl + lines[li].slice(e0, lines[li].length())
+          file_changed = true
+        }
+        for ed in outer {
+          mark_mutated_span(mutated_lines, ftoks_c[ed.span_s].line - 1, ftoks_c[ed.span_e].line - 1)
         }
       }
       for d in pdiags {

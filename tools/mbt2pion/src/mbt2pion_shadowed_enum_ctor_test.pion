@@ -1,0 +1,388 @@
+///| Stage B qualifies bare enum constructors that a same-named variant of another enum shadows, only when both
+///| enums provably own a same-shape variant of that name; anything else keeps its `pionc` diagnostic.
+
+///| One mock diagnostic per occurrence of `needle`, at 0-based `offset` into the match.
+struct ScRule {
+  needle : String
+  offset : Int
+  message : String
+  expected : String
+  found : String
+}
+
+fn sc_rule(needle : String, offset : Int, expected : String, found : String) -> ScRule {
+  ScRule::{ needle: needle, offset: offset, message: "argument type mismatch", expected: expected, found: found }
+}
+
+fn sc_cmp_rule(needle : String, offset : Int, op : String, expected : String, found : String) -> ScRule {
+  ScRule::{
+    needle: needle,
+    offset: offset,
+    message: "comparison `" + op + "` operand type mismatch",
+    expected: expected,
+    found: found,
+  }
+}
+
+///| Mock `pionc check --json`: rules in order, so an inner diagnostic can precede its outer one.
+fn sc_mock_check(rules : Array[ScRule], batch : Array[(String, String)]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":false,\"diagnostics\":[")
+  let mut first = true
+  for f in batch {
+    let lines = f.1.split("\n")
+    for r in rules {
+      let mut li = 0
+      while li < lines.length() {
+        let ln = lines[li]
+        let mut pos = 0
+        while pos + r.needle.length() <= ln.length() {
+          if ln.slice(pos, pos + r.needle.length()) == r.needle {
+            if !first {
+              sb.write_string(",")
+            }
+            first = false
+            sb.write_string(
+              "{\"file\":\"" + f.0 + "\",\"line\":" + (li + 1).to_string() + ",\"col\":" + (pos + r.offset + 1).to_string() +
+              ",\"code\":\"E_TYPE_MISMATCH\",\"message\":\"" + r.message + "\",\"expected\":\"" + r.expected +
+              "\",\"found\":\"" + r.found + "\"}",
+            )
+          }
+          pos = pos + 1
+        }
+        li = li + 1
+      }
+    }
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn sc_dep_methods() -> Map[String, Bool] {
+  let st = empty_symbol_table()
+  let add = fn(pkg : String, en : String, ctor : String, arity : Int) -> Unit {
+    symtab_add_ctor(st, ctor, CtorTarget::{
+      pkg: pkg,
+      enum_name: en,
+      ctor_name: ctor,
+      is_local: pkg.length() == 0,
+      arity: arity,
+    })
+  }
+  add("dep_align", "Align", "Start", 0)
+  add("dep_align", "Align", "Middle", 0)
+  add("dep_align", "Align", "End", 0)
+  add("dep_wrap", "Remote", "Tag", 1)
+  add("dep_wrap", "Remote", "Nest", 1)
+  add("dep_wrap", "Remote", "Flat", 0)
+  add("", "LocalGroup", "Single", 0)
+  add("", "LocalGroup", "Middle", 0)
+  add("", "LocalGroup", "End", 0)
+  add("", "LocalWrap", "Tag", 1)
+  add("", "LocalWrap", "Nest", 1)
+  add("", "LocalWrap", "Flat", 1)
+  add("", "LocalOpt", "None", 0)
+  add("", "LocalOpt", "Some", 1)
+  st.dep_method_names
+}
+
+fn sc_run_with(
+  src : String,
+  rules : Array[ScRule],
+  dep_methods : Map[String, Bool],
+  api_map : ApiMap,
+) -> (String, Int, Int) {
+  let diags : Array[Diag] = []
+  let ledger : Array[DriftEntry] = []
+  let (out, iters, hist) = run_stage_b_with_ops_and_deps(
+    [GeneratedFile::{ rel_path: "sc.pion", content: src, source_file: "sc.mbt", anchors: [] }],
+    api_map,
+    Map(),
+    dep_methods,
+    fn(batch : Array[(String, String)]) -> String { sc_mock_check(rules, batch) },
+    diags,
+    ledger,
+  )
+  let mut left = 0
+  for h in hist {
+    left = left + h.1
+  }
+  (out[0].content, iters, left)
+}
+
+fn sc_run(src : String, rules : Array[ScRule]) -> String {
+  let (out, _, _) = sc_run_with(src, rules, sc_dep_methods(), empty_api_map())
+  out
+}
+
+test "shadowed ctor: symtab records qualified ownership and payload shape" {
+  let m = sc_dep_methods()
+  assert_true(m.contains(" enum_ctor:dep_align::Align::Middle"), "dep ownership")
+  assert_true(m.contains(" enum_ctor_zero:dep_align::Align::Middle"), "dep nullary shape")
+  assert_true(m.contains(" enum_ctor_args:dep_wrap::Remote::Tag"), "dep payload shape")
+  assert_true(m.contains(" enum_ctor:LocalGroup::Middle"), "local ownership")
+  assert_true(!m.contains(" enum_ctor:LocalGroup::Start"), "no invented ownership")
+}
+
+test "shadowed ctor: nested, direct and same-line repeated nullary arguments" {
+  let rules = [
+    // `pionc` reports the mismatch of `Some(Middle)` on the `(` of `Some`.
+    sc_rule("Is(Some(Middle))", 7, "Option[dep_align::Align]", "Option[LocalGroup]"),
+    sc_rule("Is(Option::Some(Middle))", 15, "Option[dep_align::Align]", "Option[LocalGroup]"),
+    sc_rule("Is(Ok(Middle))", 5, "Result[dep_align::Align, String]", "Result[LocalGroup, String]"),
+    sc_rule("Is(Err(Middle))", 6, "Result[Int, dep_align::Align]", "Result[Int, LocalGroup]"),
+    sc_rule("Is(Middle)", 3, "dep_align::Align", "LocalGroup"),
+    sc_rule("take_align(Middle)", 11, "dep_align::Align", "LocalGroup"),
+    sc_rule("pair(Middle", 5, "dep_align::Align", "LocalGroup"),
+    sc_rule(", Middle)", 2, "dep_align::Align", "LocalGroup"),
+  ]
+  let src = "pub fn f(n : dep_align::Node) -> Int {\n" +
+  "  let a = n.lines_up(dep_align::Given::Is(Some(Middle))).lies_along(dep_align::Given::Is(Middle))\n" +
+  "  let o = n.lines_up(dep_align::Given::Is(Option::Some(Middle)))\n" +
+  "  let r = g(Is(Ok(Middle)), Is(Err(Middle)))\n" +
+  "  let s = \"Is(Middle)\"\n" +
+  "  take_align(Middle) + pair(Middle, Middle)\n" +
+  "}\n"
+  let (out, iters, left) = sc_run_with(src, rules, sc_dep_methods(), empty_api_map())
+  assert_true(str_has(out, "Is(Some(dep_align::Align::Middle))).lies_along(dep_align::Given::Is(dep_align::Align::Middle))"), out)
+  assert_true(str_has(out, "Is(Option::Some(dep_align::Align::Middle))"), out)
+  assert_true(str_has(out, "g(Is(Ok(dep_align::Align::Middle)), Is(Err(dep_align::Align::Middle)))"), out)
+  assert_true(str_has(out, "take_align(dep_align::Align::Middle) + pair(dep_align::Align::Middle, dep_align::Align::Middle)"), out)
+  assert_true(str_has(out, "let s = \"Is(Middle)\""), "string literals are never constructors")
+  assert_true(iters <= 2, "converges in two rounds, got " + iters.to_string())
+  assert_eq(left, 1)
+}
+
+test "shadowed ctor: payload variant is qualified before its argument is coerced" {
+  let rules = [
+    sc_rule("(Tag(42))", 5, "Double", "Int"),
+    sc_rule("take_remote(Tag(42))", 15, "dep_wrap::Remote", "LocalWrap"),
+  ]
+  let out = sc_run("fn f() -> Int {\n  take_remote(Tag(42))\n}\n", rules)
+  assert_true(str_has(out, "take_remote(dep_wrap::Remote::Tag(42))"), out)
+  assert_true(!str_has(out, "to_double"), "payload untouched: " + out)
+
+  // The payload is on another line of the same constructor expression.
+  let ml_rules = [
+    sc_rule("    42 // n", 4, "Double", "Int"),
+    sc_rule("take_remote(Tag(", 15, "dep_wrap::Remote", "LocalWrap"),
+  ]
+  let (ml, _, _) = sc_run_with(
+    "fn f() -> Int {\n  take_remote(Tag(\n    42 // n\n  ))\n}\n",
+    [ml_rules[1]],
+    sc_dep_methods(),
+    empty_api_map(),
+  )
+  assert_true(str_has(ml, "take_remote(dep_wrap::Remote::Tag(\n    42 // n\n  ))"), ml)
+  let round1 = sc_first_round("fn f() -> Int {\n  take_remote(Tag(\n    42 // n\n  ))\n}\n", ml_rules)
+  assert_true(str_has(round1, "dep_wrap::Remote::Tag(\n    42 // n\n"), "multi-line payload untouched: " + round1)
+
+  // A payload constructor judged against the wrong outer variant is not rewritten with it.
+  let nest_rules = [
+    sc_rule("Nest(Middle)", 5, "LocalGroup", "dep_align::Align"),
+    sc_rule("take_remote(Nest(", 16, "dep_wrap::Remote", "LocalWrap"),
+  ]
+  let nest = sc_first_round("fn f() -> Int {\n  take_remote(Nest(Middle))\n}\n", nest_rules)
+  assert_true(str_has(nest, "take_remote(dep_wrap::Remote::Nest(Middle))"), nest)
+}
+
+///| Content after exactly one diagnostic round (the mock is silent afterwards).
+fn sc_first_round(src : String, rules : Array[ScRule]) -> String {
+  let calls : Array[Int] = []
+  let diags : Array[Diag] = []
+  let ledger : Array[DriftEntry] = []
+  let (out, _, _) = run_stage_b_with_ops_and_deps(
+    [GeneratedFile::{ rel_path: "sc.pion", content: src, source_file: "sc.mbt", anchors: [] }],
+    empty_api_map(),
+    Map(),
+    sc_dep_methods(),
+    fn(batch : Array[(String, String)]) -> String {
+      calls.push(1)
+      if calls.length() == 1 { sc_mock_check(rules, batch) } else { "{\"ok\":true,\"diagnostics\":[]}" }
+    },
+    diags,
+    ledger,
+  )
+  out[0].content
+}
+
+test "shadowed ctor: either operand of == and !=" {
+  let rules = [
+    sc_cmp_rule("a == Middle", 2, "==", "dep_align::Align", "LocalGroup"),
+    sc_cmp_rule("Middle == a", 7, "==", "LocalGroup", "dep_align::Align"),
+    sc_cmp_rule("a != End", 2, "!=", "dep_align::Align", "LocalGroup"),
+    sc_cmp_rule("r == Tag(1)", 2, "==", "dep_wrap::Remote", "LocalWrap"),
+    sc_cmp_rule("o == Some(Middle)", 2, "==", "Option[dep_align::Align]", "Option[LocalGroup]"),
+    // Not provable: compound operands, both operands bare, a qualified operand.
+    sc_cmp_rule("Middle == End", 7, "==", "LocalGroup", "dep_align::Align"),
+    sc_cmp_rule("a == Single", 2, "==", "dep_align::Align", "LocalGroup"),
+    sc_cmp_rule("a == Middle.next()", 2, "==", "dep_align::Align", "LocalGroup"),
+    sc_cmp_rule("LocalGroup::Middle == b", 19, "==", "LocalGroup", "dep_align::Align"),
+    sc_cmp_rule("b == LocalGroup::Middle", 2, "==", "dep_align::Align", "LocalGroup"),
+  ]
+  let out = sc_run(
+    "fn f() -> Unit {\n  h(a == Middle, Middle == a)\n  g(a != End && a == Middle)\n  k(r == Tag(1), o == Some(Middle))\n" +
+    "  u(Middle == End)\n  u(a == Single)\n  u(a == Middle.next())\n  u(LocalGroup::Middle == b)\n  u(b == LocalGroup::Middle)\n}\n",
+    rules,
+  )
+  assert_true(str_has(out, "h(a == dep_align::Align::Middle, dep_align::Align::Middle == a)"), out)
+  assert_true(str_has(out, "g(a != dep_align::Align::End && a == dep_align::Align::Middle)"), out)
+  assert_true(str_has(out, "k(r == dep_wrap::Remote::Tag(1), o == Some(dep_align::Align::Middle))"), out)
+  assert_true(str_has(out, "u(Middle == End)\n  u(a == Single)\n  u(a == Middle.next())\n"), out)
+  assert_true(str_has(out, "u(LocalGroup::Middle == b)\n  u(b == LocalGroup::Middle)\n"), out)
+}
+
+test "shadowed ctor: builtin Option/Result and another local enum (declaration scan)" {
+  let rules = [
+    sc_rule("opts(None)", 5, "Option[Int]", "LocalOpt"),
+    sc_rule("opts(Some(3))", 9, "Option[Int]", "LocalOpt"),
+    sc_rule("other(Middle)", 6, "OtherLocal", "LocalGroup"),
+    sc_rule("boxed(Full(1))", 10, "OtherBox", "LocalBox[Int]"),
+    // `Ghost` only appears inside a payload type / string / comment of `OtherLocal`'s neighbours.
+    sc_rule("other(Ghost)", 6, "OtherLocal", "LocalGroup"),
+  ]
+  let src = "pub enum LocalGroup {\n  Single\n  Middle\n  Ghost\n}\n" +
+  "enum OtherLocal {\n  First(Ghost) // Ghost\n  Middle\n}\n" +
+  "enum LocalBox[T] {\n  Full(T)\n}\n" +
+  "enum OtherBox { Full(Int), Empty }\n" +
+  "fn f() -> Unit {\n  opts(None)\n  opts(Some(3))\n  other(Middle)\n  boxed(Full(1))\n  other(Ghost)\n}\n"
+  // Local enums resolve from generated declarations alone (no symbol table).
+  let dm : Map[String, Bool] = Map()
+  dm[" enum_ctor:LocalOpt::None"] = true
+  dm[" enum_ctor:LocalOpt::Some"] = true
+  let (out, _, _) = sc_run_with(src, rules, dm, empty_api_map())
+  assert_true(str_has(out, "opts(Option::None)\n  opts(Option::Some(3))\n"), out)
+  assert_true(str_has(out, "other(OtherLocal::Middle)"), out)
+  assert_true(str_has(out, "boxed(OtherBox::Full(1))"), out)
+  assert_true(str_has(out, "other(Ghost)"), "payload types and comments are not variants: " + out)
+  let no_toks = fn() -> Array[Array[Token]] { [] }
+  let am = empty_api_map()
+  assert_true(stage_b_enum_owns_ctor("Result", "Err", true, dm, am, no_toks), "Result::Err")
+  assert_true(!stage_b_enum_owns_ctor("Result", "Err", false, dm, am, no_toks), "Result::Err takes a payload")
+  assert_true(stage_b_enum_owns_ctor("mbt_compat::MbtJson", "Null", false, dm, am, no_toks), "MbtJson::Null")
+  assert_true(!stage_b_enum_owns_ctor("mbt_compat::MbtJson", "Object", false, dm, am, no_toks), "MbtJson::Object takes a payload")
+}
+
+test "shadowed ctor: api_map constructors prove ownership without a symbol table" {
+  let mk = fn(pkg : String, en : String, name : String, arity : Int) -> ApiSymbol {
+    ApiSymbol::{
+      src_pkg: pkg,
+      src_name: name,
+      kind: "ctor",
+      target_pkg: pkg,
+      target_name: name,
+      target_enum: en,
+      arity: arity,
+      params: [],
+      ret_ty: "",
+      ret_unit: "",
+      ret_map_boundary: "",
+      autofill_loc: false,
+      external_tilde_default: false,
+    }
+  }
+  let am = ApiMap::{ symbols: [mk("dep_align", "Align", "Middle", 0), mk("dep_wrap", "Remote", "Tag", 1)], pkg_aliases: Map() }
+  let rules = [
+    sc_rule("take(Middle)", 5, "dep_align::Align", "LocalGroup"),
+    sc_rule("take(Tag)", 5, "dep_wrap::Remote", "LocalGroup"),
+  ]
+  let src = "enum LocalGroup {\n  Middle\n  Tag\n}\nfn f() -> Unit {\n  take(Middle)\n  take(Tag)\n}\n"
+  let (out, _, _) = sc_run_with(src, rules, Map(), am)
+  assert_true(str_has(out, "take(dep_align::Align::Middle)\n  take(Tag)\n"), out)
+}
+
+test "shadowed ctor: fails closed on unowned, qualified, wrong-arity and non-enum names" {
+  let rules = [
+    sc_rule("t1(Single)", 3, "dep_align::Align", "LocalGroup"),
+    sc_rule("t2(LocalGroup::Middle)", 15, "dep_align::Align", "LocalGroup"),
+    sc_rule("t3(.Middle)", 4, "dep_align::Align", "LocalGroup"),
+    // `Remote::Flat` is nullary while `LocalWrap::Flat` carries a payload.
+    sc_rule("t4(Flat(1))", 7, "dep_wrap::Remote", "LocalWrap"),
+    // A constant, not a constructor of the reported type.
+    sc_rule("t5(Middle)", 3, "dep_align::Align", "Int"),
+    sc_rule("t6(Middle)", 3, "dep_unknown::Thing", "LocalGroup"),
+    sc_rule("t7(Middle.next())", 3, "dep_align::Align", "LocalGroup"),
+    sc_rule("t8(Some(Middle, x))", 7, "Option[dep_align::Align]", "Option[LocalGroup]"),
+    sc_rule("t9(Some(wrap(Middle)))", 7, "Option[dep_align::Align]", "Option[LocalGroup]"),
+    sc_rule("u1(Is(Middle))", 5, "dep::Given[dep_align::Align]", "dep::Given[LocalGroup]"),
+  ]
+  let body = "  t1(Single)\n  t2(LocalGroup::Middle)\n  t3(.Middle)\n  t4(Flat(1))\n  t5(Middle)\n  t6(Middle)\n" +
+  "  t7(Middle.next())\n  t8(Some(Middle, x))\n  t9(Some(wrap(Middle)))\n  u1(Is(Middle))\n"
+  let src = "fn f() -> Unit {\n" + body + "}\n"
+  let (out, iters, left) = sc_run_with(src, rules, sc_dep_methods(), empty_api_map())
+  assert_true(out == src, out)
+  assert_eq(iters, 1)
+  assert_eq(left, rules.length())
+}
+
+test "shadowed ctor: operands of larger expressions are never qualified" {
+  let l = "LocalGroup"
+  let a = "dep_align::Align"
+  let opt_l = "Option[LocalGroup]"
+  let opt_a = "Option[dep_align::Align]"
+  // Left operands that do not start at the constructor, right operands that do not end with it.
+  let rules = [
+    sc_cmp_rule("c1(a + Middle == b)", 14, "==", l, a),
+    sc_cmp_rule("c2(-Middle == b)", 11, "==", l, a),
+    sc_cmp_rule("c3(a |> Middle == b)", 15, "==", l, a),
+    sc_cmp_rule("c4(!Middle == b)", 11, "==", l, a),
+    sc_cmp_rule("    Middle != b)", 11, "!=", l, a),
+    sc_cmp_rule("d1(a == Middle + b)", 5, "==", a, l),
+    sc_cmp_rule("d2(a == Some(Middle) + b)", 5, "==", opt_a, opt_l),
+    sc_cmp_rule("d3(a == Middle * b)", 5, "==", a, l),
+    sc_cmp_rule("d4(a == Middle as T)", 5, "==", a, l),
+    sc_cmp_rule("d5(a == Middle < b)", 5, "==", a, l),
+    sc_cmp_rule("d6(a == Middle[0])", 5, "==", a, l),
+    sc_rule("e1(Middle+b)", 9, a, l),
+    sc_rule("e2(Middle+b)", 3, a, l),
+    sc_rule("e3(Some(Middle + b))", 7, opt_a, opt_l),
+    sc_rule("e4(Some(", 7, opt_a, opt_l),
+    // Column just past the name, not on its `(`.
+    sc_rule("e5(Middle, x)", 9, a, l),
+  ]
+  let body = "  c1(a + Middle == b)\n  c2(-Middle == b)\n  c3(a |> Middle == b)\n  c4(!Middle == b)\n  c5(a +\n    Middle != b)\n" +
+  "  d1(a == Middle + b)\n  d2(a == Some(Middle) + b)\n  d3(a == Middle * b)\n  d4(a == Middle as T)\n  d5(a == Middle < b)\n" +
+  "  d6(a == Middle[0])\n  e1(Middle+b)\n  e2(Middle+b)\n  e3(Some(Middle + b))\n  e4(Some(\n    Middle\n    (x)\n  ))\n  e5(Middle, x)\n"
+  let src = "fn f() -> Unit {\n" + body + "}\n"
+  let (out, iters, left) = sc_run_with(src, rules, sc_dep_methods(), empty_api_map())
+  assert_true(out == src, out)
+  assert_eq(iters, 1)
+  assert_eq(left, rules.length())
+
+  // Every accepted left-operand opener, and a multi-line payload that is exactly the constructor.
+  let ok = [
+    sc_cmp_rule("(Middle == b", 8, "==", l, a),
+    sc_cmp_rule("&& Middle == b", 10, "==", l, a),
+    sc_cmp_rule("return Middle == b", 14, "==", l, a),
+    sc_rule("g2(Some(", 7, opt_a, opt_l),
+  ]
+  let out2 = sc_run("fn f() -> Bool {\n  g1(Middle == b && Middle == b)\n  g2(Some(\n    Middle,\n  ))\n  return Middle == b\n}\n", ok)
+  assert_true(str_has(out2, "g1(dep_align::Align::Middle == b && dep_align::Align::Middle == b)"), out2)
+  assert_true(str_has(out2, "g2(Some(\n    dep_align::Align::Middle,\n  ))\n  return dep_align::Align::Middle == b"), out2)
+}
+
+test "shadowed ctor: malformed enum declarations and unnamed enums prove nothing" {
+  let declares = fn(src : String) -> Bool { stage_b_tokens_declare_ctor(lex_moonbit(src), "E", "A", false) }
+  assert_true(declares("enum E[T] {\n  A\n}\n"), "well-formed")
+  assert_true(!declares("enum E[T {\n  A\n}\n"), "unclosed type parameters")
+  assert_true(!declares("enum E {\n  A\n"), "unclosed body")
+  assert_true(!declares("enum E {\n  B)\n  A\n}\n"), "unbalanced body")
+  let st = empty_symbol_table()
+  symtab_add_ctor(st, "A", CtorTarget::{ pkg: "dep", enum_name: "", ctor_name: "A", is_local: false, arity: 0 })
+  assert_eq(st.dep_method_names.length(), 0)
+}
+
+test "shadowed ctor: `recv.unsafe_get (i)` falls back to the mbt_compat helper" {
+  let spaced = ["  let x = b.unsafe_get (0)"]
+  assert_eq(rewrite_unsafe_index_at(spaced, 0, 12, "unsafe_get"), -1)
+  assert_true(spaced[0] == "  let x = b.unsafe_get (0)", "left untouched")
+  let rule = ScRule::{
+    needle: ".unsafe_get (",
+    offset: 1,
+    message: "unknown method `unsafe_get` on type `Bytes`",
+    expected: "defined method",
+    found: "unsafe_get",
+  }
+  let out = sc_run("fn f(b : Bytes) -> Int {\n  b.unsafe_get (0).to_int()\n}\n", [rule])
+  assert_true(str_has(out, "mbt_compat::bytes_unsafe_get(b, 0).to_int()"), out)
+}
