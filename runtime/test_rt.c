@@ -283,6 +283,167 @@ static void test_string_and_strbuf(void) {
     assert(pion_str_byte_at(utf8_s, 3) == 0xE4);
     assert(pion_str_byte_at(utf8_s, 6) == 0xF0);
 
+    /* StringBuilder::to_bytes, take_bytes, write_builder */
+    {
+        /* 1. Empty sb */
+        void *sb_empty = pion_strbuf_new(0);
+        void *b0 = pion_strbuf_to_bytes(sb_empty);
+        assert(pion_bytes_len(b0) == 0);
+        void *b1 = pion_strbuf_take_bytes(sb_empty);
+        assert(pion_bytes_len(b1) == 0);
+        assert(((PionStrBuf *)sb_empty)->len == 0);
+        pion_rc_dec(b0);
+        pion_rc_dec(b1);
+        pion_rc_dec(sb_empty);
+
+        /* 2. Non-destructive to_bytes + unique take_bytes O(1) zero-copy (small & >64KB large) */
+        const int64_t sizes[2] = { 48, 80000 };
+        for (int si = 0; si < 2; si++) {
+            int64_t n = sizes[si];
+            void *sbu = pion_strbuf_new(32);
+            for (int64_t i = 0; i < n; i++) {
+                pion_strbuf_push_byte(sbu, (int32_t)((i * 31 + 7) & 0xFF));
+            }
+            void *cp = pion_strbuf_to_bytes(sbu);
+            assert(pion_bytes_len(cp) == n);
+            assert(((PionStrBuf *)sbu)->len == n);
+            assert(((PionBytes *)cp)->data != (uint8_t *)((PionStrBuf *)sbu)->data);
+            for (int64_t i = 0; i < n; i++) {
+                assert(pion_bytes_get(cp, i) == (int32_t)((i * 31 + 7) & 0xFF));
+            }
+            pion_rc_dec(cp);
+
+            /* Unique rc == 1 -> zero-copy buffer steal */
+            char *orig_ptr = ((PionStrBuf *)sbu)->data;
+            int64_t orig_cap = ((PionStrBuf *)sbu)->cap;
+            void *tk = pion_strbuf_take_bytes(sbu);
+            assert(pion_bytes_len(tk) == n);
+            assert(((PionBytes *)tk)->data == (uint8_t *)orig_ptr);
+            assert(((PionBytes *)tk)->cap == orig_cap);
+            assert(((PionStrBuf *)sbu)->len == 0);
+            assert(((PionStrBuf *)sbu)->cap == 0);
+            assert(((PionStrBuf *)sbu)->data == NULL);
+            for (int64_t i = 0; i < n; i++) {
+                assert(pion_bytes_get(tk, i) == (int32_t)((i * 31 + 7) & 0xFF));
+            }
+            pion_rc_dec(tk);
+
+            /* Post-take_bytes (data == NULL, cap == 0, len == 0): all ops must be safe */
+            assert(((PionStrBuf *)sbu)->len == 0);
+            pion_strbuf_reset(sbu);
+            void *empty_s = pion_strbuf_to_str(sbu);
+            assert(pion_str_len(empty_s) == 0);
+            pion_rc_dec(empty_s);
+            void *empty_b = pion_strbuf_to_bytes(sbu);
+            assert(pion_bytes_len(empty_b) == 0);
+            pion_rc_dec(empty_b);
+            void *empty_tk = pion_strbuf_take_bytes(sbu);
+            assert(pion_bytes_len(empty_tk) == 0);
+            pion_rc_dec(empty_tk);
+            pion_strbuf_push_buf(sbu, sbu);
+            assert(((PionStrBuf *)sbu)->len == 0);
+
+            pion_strbuf_push_byte(sbu, 'X');
+            pion_strbuf_push_char(sbu, 0x00E9);
+            pion_strbuf_push_str(sbu, a);
+            pion_strbuf_push_slice(sbu, a, 1, 4);
+            pion_strbuf_push_int(sbu, 99);
+            void *rebuilt = pion_strbuf_take_bytes(sbu);
+            assert(pion_bytes_len(rebuilt) == 1 + 2 + 5 + 3 + 2);
+            assert(((PionStrBuf *)sbu)->len == 0);
+            assert(pion_bytes_get(rebuilt, 0) == 'X');
+            assert(pion_bytes_get(rebuilt, 1) == 0xC3);
+            assert(pion_bytes_get(rebuilt, 2) == 0xA9);
+            assert(pion_bytes_get(rebuilt, 3) == 'h');
+            assert(pion_bytes_get(rebuilt, 12) == '9');
+            pion_rc_dec(rebuilt);
+            pion_rc_dec(sbu);
+        }
+
+        /* 3. Shared rc == 2: copy fallback + deterministic clear */
+        void *sbs = pion_strbuf_new(32);
+        pion_strbuf_push_str(sbs, a);
+        pion_rc_inc(sbs); /* rc == 2 */
+        char *shared_ptr = ((PionStrBuf *)sbs)->data;
+        void *tk_shared = pion_strbuf_take_bytes(sbs);
+        assert(pion_bytes_len(tk_shared) == 5);
+        assert(((PionBytes *)tk_shared)->data != (uint8_t *)shared_ptr);
+        assert(((PionStrBuf *)sbs)->len == 0);
+        assert(pion_bytes_get(tk_shared, 0) == 'h');
+        assert(pion_bytes_get(tk_shared, 4) == 'o');
+        pion_rc_dec(tk_shared);
+        pion_rc_dec(sbs);
+        pion_rc_dec(sbs);
+
+        /* 4. FROZEN & IMMORTAL: no pointer steal (cross-thread slab safety) + deterministic clear */
+        void *sbf = pion_strbuf_new(32);
+        pion_strbuf_push_str(sbf, a);
+        pion_rc_freeze(sbf);
+        char *frozen_ptr = ((PionStrBuf *)sbf)->data;
+        void *tk_frozen = pion_strbuf_take_bytes(sbf);
+        assert(pion_bytes_len(tk_frozen) == 5);
+        assert(((PionBytes *)tk_frozen)->data != (uint8_t *)frozen_ptr);
+        assert(((PionStrBuf *)sbf)->len == 0);
+        assert(pion_bytes_get(tk_frozen, 0) == 'h');
+        void *sbf_src = pion_strbuf_new(32);
+        pion_strbuf_push_str(sbf_src, a);
+        pion_strbuf_push_buf(sbf, sbf_src);
+        assert(((PionStrBuf *)sbf)->len == 5);
+        pion_strbuf_reset(sbf);
+        assert(((PionStrBuf *)sbf)->len == 0);
+        pion_rc_dec(tk_frozen);
+        pion_rc_dec(sbf);
+
+        void *sbi = pion_strbuf_new(32);
+        pion_strbuf_push_str(sbi, a);
+        pion_rc_immortalize(sbi);
+        char *imm_ptr = ((PionStrBuf *)sbi)->data;
+        void *tk_imm = pion_strbuf_take_bytes(sbi);
+        assert(pion_bytes_len(tk_imm) == 5);
+        assert(((PionBytes *)tk_imm)->data != (uint8_t *)imm_ptr);
+        assert(((PionStrBuf *)sbi)->len == 0);
+        assert(pion_bytes_get(tk_imm, 0) == 'h');
+        pion_strbuf_push_buf(sbi, sbf_src);
+        assert(((PionStrBuf *)sbi)->len == 5);
+        pion_strbuf_reset(sbi);
+        assert(((PionStrBuf *)sbi)->len == 0);
+        pion_rc_dec(tk_imm);
+        pion_rc_dec(sbf_src);
+        /* Free immortal test object explicitly so LeakSanitizer stays clean */
+        pion_destroy_obj(sbi);
+
+        /* 5. write_builder: cross-builder + self-concatenation across realloc */
+        void *sb1 = pion_strbuf_new(32);
+        void *sb2 = pion_strbuf_new(32);
+        pion_strbuf_push_str(sb1, a); /* "hello" */
+        pion_strbuf_push_str(sb2, b); /* ", pion!" */
+        pion_strbuf_push_buf(sb1, sb2);
+        void *joined = pion_strbuf_to_str(sb1);
+        assert(pion_str_eq(joined, expected) == 1);
+        pion_rc_dec(joined);
+
+        /* Self-concatenation triggering multiple growths (12 -> 24 -> 48 -> 96 -> ... -> 98304) */
+        for (int k = 0; k < 13; k++) {
+            pion_strbuf_push_buf(sb1, sb1);
+        }
+        int64_t expected_len = 12LL << 13;
+        assert(((PionStrBuf *)sb1)->len == expected_len);
+        void *self_b = pion_strbuf_take_bytes(sb1);
+        assert(pion_bytes_len(self_b) == expected_len);
+        assert(((PionStrBuf *)sb1)->len == 0);
+        for (int64_t off = 0; off < expected_len; off += 12) {
+            assert(pion_bytes_get(self_b, off) == 'h');
+            assert(pion_bytes_get(self_b, off + 7) == 'p');
+            assert(pion_bytes_get(self_b, off + 11) == '!');
+        }
+        /* Post-take_bytes write_builder from another builder */
+        pion_strbuf_push_buf(sb1, sb2);
+        assert(((PionStrBuf *)sb1)->len == 7);
+        pion_rc_dec(self_b);
+        pion_rc_dec(sb1);
+        pion_rc_dec(sb2);
+    }
+
     pion_rc_dec(a);
     pion_rc_dec(b);
     pion_rc_dec(c);

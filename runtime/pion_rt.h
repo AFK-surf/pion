@@ -182,6 +182,9 @@ void     pion_strbuf_push_char(void *sb, int32_t cp);
 void     pion_strbuf_push_int(void *sb, int64_t v);
 void     pion_strbuf_reset(void *sb);
 void*    pion_strbuf_to_str(void *sb);
+void*    pion_strbuf_to_bytes(void *sb);
+void*    pion_strbuf_take_bytes(void *sb);
+void     pion_strbuf_push_buf(void *sb, void *other);
 
 /* Array (flags: 0 = 8B scalar, 1 = 8B RC obj, 2 = 1B compact Bool/Byte, >2 = flat stride) */
 void*    pion_arr_new(int64_t cap, int32_t elem_flags);

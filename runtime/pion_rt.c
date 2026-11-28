@@ -1934,6 +1934,52 @@ PION_MINSIZE void *pion_strbuf_to_str(void *sb_ptr) {
     return out;
 }
 
+PION_MINSIZE void *pion_strbuf_to_bytes(void *sb_ptr) {
+    PionStrBuf *sb = (PionStrBuf *)sb_ptr;
+    return pion_bytes_from_ptr(sb ? sb->data : NULL, sb ? sb->len : 0);
+}
+
+PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
+    PionStrBuf *sb = (PionStrBuf *)sb_ptr;
+    if (!sb) return pion_bytes_alloc_uninit(0);
+    if (sb->len <= 0) {
+        sb->len = 0;
+        if (sb->data) sb->data[0] = '\0';
+        return pion_bytes_alloc_uninit(0);
+    }
+    PionHeader *hdr = pion_hdr(sb);
+    if (!(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
+        sb->data && sb->cap > 0 &&
+        hdr->owner_tid != 0 && hdr->local_rc == 1u &&
+        atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+        PionBytes *out = (PionBytes *)pion_alloc_uninit(
+            (uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
+        out->len = sb->len;
+        out->cap = sb->cap;
+        out->data = (uint8_t *)sb->data;
+        sb->data = NULL;
+        sb->len = 0;
+        sb->cap = 0;
+        return out;
+    }
+    void *out = pion_bytes_from_ptr(sb->data, sb->len);
+    sb->len = 0;
+    if (sb->data) sb->data[0] = '\0';
+    return out;
+}
+
+PION_MINSIZE void pion_strbuf_push_buf(void *sb_ptr, void *other_ptr) {
+    PionStrBuf *sb = (PionStrBuf *)sb_ptr;
+    PionStrBuf *other = (PionStrBuf *)other_ptr;
+    if (__builtin_expect(!sb || !other || other->len <= 0 || !other->data, 0)) return;
+    int64_t n = other->len;
+    int64_t old_len = sb->len;
+    pion_strbuf_reserve(sb, n);
+    memmove(sb->data + old_len, other->data, (size_t)n);
+    sb->len = old_len + n;
+    sb->data[sb->len] = '\0';
+}
+
 /* ============================================================================
  * 4. Array
  * ============================================================================ */

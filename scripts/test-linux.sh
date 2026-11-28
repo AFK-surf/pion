@@ -105,6 +105,18 @@ if [ "${1:-}" = "--group" ]; then
         echo "p_clbg_p2_divrem_licm_strbuf -> wasm32=$P2_WASM_OUT"
         [ "$P2_WASM_OUT" = "p_clbg_p2_divrem_licm_strbuf ok" ] || { echo "FAIL: p_clbg_p2 wasm32 output ($P2_WASM_OUT)" >&2; exit 1; }
       fi
+      SB_DEV_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p_strbuf_bytes_and_write_builder.pion")"
+      "$PIONC" build --release -o "$G_TMP/p_strbuf_rel" "$ROOT_DIR/tests/e2e/p_strbuf_bytes_and_write_builder.pion"
+      SB_REL_OUT="$("$G_TMP/p_strbuf_rel")"
+      echo "p_strbuf_bytes_and_write_builder -> dev=$SB_DEV_OUT release=$SB_REL_OUT"
+      [ "$SB_DEV_OUT" = "p_strbuf_bytes_and_write_builder ok" ] || { echo "FAIL: p_strbuf dev output ($SB_DEV_OUT)" >&2; exit 1; }
+      [ "$SB_REL_OUT" = "p_strbuf_bytes_and_write_builder ok" ] || { echo "FAIL: p_strbuf rel output ($SB_REL_OUT)" >&2; exit 1; }
+      if command -v node >/dev/null 2>&1; then
+        "$PIONC" build --release --target wasm32 -o "$G_TMP/p_strbuf.wasm" "$ROOT_DIR/tests/e2e/p_strbuf_bytes_and_write_builder.pion"
+        SB_WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$G_TMP/p_strbuf.wasm")"
+        echo "p_strbuf_bytes_and_write_builder -> wasm32=$SB_WASM_OUT"
+        [ "$SB_WASM_OUT" = "p_strbuf_bytes_and_write_builder ok" ] || { echo "FAIL: p_strbuf wasm32 output ($SB_WASM_OUT)" >&2; exit 1; }
+      fi
       # CLBG P1: 2-variant null-niche enum 4-mode E2E (Native dev/release + Wasm32 dev/release)
       P1_DEV_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p_clbg_p1_null_niche_enum.pion")"
       "$PIONC" build --release -o "$G_TMP/p1_niche_rel" "$ROOT_DIR/tests/e2e/p_clbg_p1_null_niche_enum.pion"

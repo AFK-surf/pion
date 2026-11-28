@@ -592,6 +592,23 @@ export function createPionRuntime(opts = {}) {
     const o = pion_alloc_uninit(9 + l, TAG_STRING, 0n), d = pNum(o); sync();
     s64(d, l); if (l && dp) u8.copyWithin(d + 8, dp, dp + l); u8[d + 8 + l] = 0; return o;
   }
+  function pion_strbuf_to_bytes(sb) {
+    const p = pNum(sb); if (!p) return pion_bytes_new(0n); sync();
+    const l = Number(g64(p)), dp = Number(g64(p + 16)), o = pion_bytes_new(BigInt(l)); sync();
+    if (l > 0 && dp) u8.copyWithin(Number(g64(pNum(o) + 16)), dp, dp + l); return o;
+  }
+  function pion_strbuf_take_bytes(sb) {
+    const p = pNum(sb); if (!p) return pion_bytes_new(0n); sync();
+    const l = Number(g64(p));
+    if (l <= 0) { s64(p, 0); return pion_bytes_new(0n); }
+    const o = pion_strbuf_to_bytes(sb); sync(); s64(p, 0); return o;
+  }
+  function pion_strbuf_push_buf(sb, other) {
+    const p = pNum(sb), po = pNum(other); if (!p || !po) return; sync();
+    const n = Number(g64(po)); if (n <= 0) return; const old = Number(g64(p));
+    sbEnsure(p, n); sync(); const src = Number(g64(po + 16));
+    if (src) u8.copyWithin(Number(g64(p + 16)) + old, src, src + n); s64(p, old + n);
+  }
 
   const arrStride = (p) => { const s = g32(p + 20); return s > 0 ? s : 8; };
   function arrRcAll(dp, len, isObj, st, isInc) {
@@ -960,7 +977,7 @@ export function createPionRuntime(opts = {}) {
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
       pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_copy_to_ptr, pion_bytes_blit,
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte, pion_strbuf_push_char,
-      pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str,
+      pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str, pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow, pion_arr_get,
       pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_clear, pion_arr_truncate, pion_arr_reverse,
       pion_arr_join, pion_arr_sort_int, pion_arr_sort_str,
