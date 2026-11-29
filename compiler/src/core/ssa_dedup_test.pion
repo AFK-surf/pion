@@ -1,0 +1,410 @@
+///| Unit and regression tests for `dedup_native_ssa` (intra-module native QBE SSA
+///| identical-function deduplication).
+
+test "ssa_dedup: folds alpha-equivalent local fns and cascades multi-round" {
+  let ssa =
+  "function l $leaf_a(l %x, w %n) {\n" +
+  "@entry\n" +
+  "    %t0 =w csgw %n, 0\n" +
+  "    jnz %t0, @pos, @neg\n" +
+  "@pos\n" +
+  "    %r1 =l add %x, 8\n" +
+  "    ret %r1\n" +
+  "@neg\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "function l $leaf_b(l %p0, w %p1) {\n" +
+  "@start\n" +
+  "    %c =w csgw %p1, 0\n" +
+  "    jnz %c, @L1, @L2\n" +
+  "@L1\n" +
+  "    %out =l add %p0, 8\n" +
+  "    ret %out\n" +
+  "@L2\n" +
+  "    ret %p0\n" +
+  "}\n\n" +
+  "function l $mid_a(l %a) {\n" +
+  "@start\n" +
+  "    %r =l call $leaf_a(l %a, w 1)\n" +
+  "    ret %r\n" +
+  "}\n\n" +
+  "function l $mid_b(l %b) {\n" +
+  "@start\n" +
+  "    %v =l call $leaf_b(l %b, w 1)\n" +
+  "    ret %v\n" +
+  "}\n\n" +
+  "export function l $main_entry(l %k) {\n" +
+  "@start\n" +
+  "    %x =l call $mid_a(l %k)\n" +
+  "    %y =l call $mid_b(l %x)\n" +
+  "    ret %y\n" +
+  "}\n"
+  let out = dedup_native_ssa(ssa)
+  assert_true(out.contains("function l $leaf_a("), "canonical leaf_a kept")
+  assert_true(!out.contains("function l $leaf_b("), "duplicate leaf_b dropped")
+  assert_true(out.contains("function l $mid_a("), "canonical mid_a kept")
+  assert_true(!out.contains("function l $mid_b("), "cascaded duplicate mid_b dropped in round 1")
+  assert_true(out.contains("export function l $main_entry("), "export preserved")
+  assert_true(!out.contains("$leaf_b"), "all refs to leaf_b rewritten")
+  assert_true(!out.contains("$mid_b"), "all refs to mid_b rewritten")
+  assert_true(out.contains("%y =l call $mid_a(l %x)"), "main_entry calls canonical mid_a")
+}
+
+test "ssa_dedup: folds self-recursive fns and rewrites closure data envs without merging envs" {
+  let ssa =
+  "data $__pion_clo_env_1_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_1 }\n" +
+  "data $__pion_clo_env_2_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_2 }\n" +
+  "data $pion_str_0_hdr = align 8 { w 0, w 0, l 0, l 12, b \"$pion_clo_2\\000\" }\n\n" +
+  "function l $pion_clo_1(l %env, l %n) {\n" +
+  "@start\n" +
+  "    %z =w ceql %n, 0\n" +
+  "    jnz %z, @done, @rec\n" +
+  "@rec\n" +
+  "    %n1 =l sub %n, 1\n" +
+  "    %r =l call $pion_clo_1(l %env, l %n1)\n" +
+  "    ret %r\n" +
+  "@done\n" +
+  "    ret 0\n" +
+  "}\n\n" +
+  "function l $pion_clo_2(l %e, l %k) {\n" +
+  "@s\n" +
+  "    %is0 =w ceql %k, 0\n" +
+  "    jnz %is0, @end, @loop\n" +
+  "@loop\n" +
+  "    %k1 =l sub %k, 1\n" +
+  "    %res =l call $pion_clo_2(l %e, l %k1)\n" +
+  "    ret %res\n" +
+  "@end\n" +
+  "    ret 0\n" +
+  "}\n\n" +
+  "function l $pion_clo_2_extra(l %e) {\n" +
+  "@start\n" +
+  "    ret 99\n" +
+  "}\n\n" +
+  "export function l $use_both() {\n" +
+  "@start\n" +
+  "    # keep comment $pion_clo_2 intact\n" +
+  "    %a =l add $__pion_clo_env_1_hdr, 24\n" +
+  "    %b =l add $__pion_clo_env_2_hdr, 24\n" +
+  "    %c =l call $pion_clo_2_extra(l %b)\n" +
+  "    ret %c\n" +
+  "}\n"
+  let out = dedup_pion_native_ssa(ssa)
+  assert_true(out.contains("function l $pion_clo_1("), "canonical closure kept")
+  assert_true(!out.contains("function l $pion_clo_2("), "self-recursive duplicate closure dropped")
+  // Under strict general-QBE `dedup_native_ssa`, address-taken closures in `data` are NOT folded.
+  let strict_out = dedup_native_ssa(ssa)
+  assert_true(
+    strict_out.contains("function l $pion_clo_1(") && strict_out.contains("function l $pion_clo_2("),
+    "strict general-QBE dedup_native_ssa preserves all address-taken functions",
+  )
+  assert_true(
+    out.contains("data $__pion_clo_env_1_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_1 }"),
+    "env 1 preserved",
+  )
+  assert_true(
+    out.contains("data $__pion_clo_env_2_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_1 }"),
+    "env 2 kept distinct and rewritten to canonical closure",
+  )
+  assert_true(
+    out.contains("b \"$pion_clo_2\\000\""),
+    "string literal containing folded symbol name must NOT be rewritten",
+  )
+  assert_true(
+    out.contains("# keep comment $pion_clo_2 intact"),
+    "comment containing folded symbol name must NOT be rewritten",
+  )
+  assert_true(
+    out.contains("function l $pion_clo_2_extra(") && out.contains("call $pion_clo_2_extra("),
+    "prefix-matching symbol $pion_clo_2_extra must NOT be corrupted",
+  )
+}
+
+test "ssa_dedup: preserves exports, drops, vmap_drops, black_box, and negative semantic boundaries" {
+  let ssa =
+  "export function l $exp_a(l %x) {\n" +
+  "@start\n" +
+  "    %r =l add %x, 1\n" +
+  "    ret %r\n" +
+  "}\n\n" +
+  "export function l $exp_b(l %x) {\n" +
+  "@start\n" +
+  "    %r =l add %x, 1\n" +
+  "    ret %r\n" +
+  "}\n\n" +
+  "function l $local_same_as_exp(l %y) {\n" +
+  "@start\n" +
+  "    %z =l add %y, 1\n" +
+  "    ret %z\n" +
+  "}\n\n" +
+  "function l $local_dup_a(l %y) {\n" +
+  "@start\n" +
+  "    %z =l add %y, 9\n" +
+  "    ret %z\n" +
+  "}\n\n" +
+  "function l $local_dup_b(l %y) {\n" +
+  "@start\n" +
+  "    %z =l add %y, 9\n" +
+  "    ret %z\n" +
+  "}\n\n" +
+  "function $pion_drop_struct_A(l %p) {\n" +
+  "@start\n" +
+  "    call $pion_rc_dec(l %p)\n" +
+  "    ret\n" +
+  "}\n\n" +
+  "function $pion_drop_struct_B(l %p) {\n" +
+  "@start\n" +
+  "    call $pion_rc_dec(l %p)\n" +
+  "    ret\n" +
+  "}\n\n" +
+  "function $pion_vmap_drop_A(l %m) {\n" +
+  "@start\n" +
+  "    call $pion_ptr_free(l %m)\n" +
+  "    ret\n" +
+  "}\n\n" +
+  "function $pion_vmap_drop_B(l %m) {\n" +
+  "@start\n" +
+  "    call $pion_ptr_free(l %m)\n" +
+  "    ret\n" +
+  "}\n\n" +
+  "function l $__pion_bb_l(l %x) {\n" +
+  "@start\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "function l $user_id(l %x) {\n" +
+  "@start\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "function d $pos_zero() {\n" +
+  "@start\n" +
+  "    ret d_0.0\n" +
+  "}\n\n" +
+  "function d $neg_zero() {\n" +
+  "@start\n" +
+  "    ret d_-0.0\n" +
+  "}\n\n" +
+  "function l $alloc_a() {\n" +
+  "@start\n" +
+  "    %p =l alloc4 8\n" +
+  "    ret %p\n" +
+  "}\n\n" +
+  "function l $alloc_b() {\n" +
+  "@start\n" +
+  "    %p =l alloc8 8\n" +
+  "    ret %p\n" +
+  "}\n\n" +
+  "function w $ret_w(w %x) {\n" +
+  "@start\n" +
+  "    %r =w add %x, 42\n" +
+  "    ret %r\n" +
+  "}\n\n" +
+  "function l $ret_l(l %x) {\n" +
+  "@start\n" +
+  "    %r =l add %x, 42\n" +
+  "    ret %r\n" +
+  "}\n\n" +
+  "function l $freeze_a(l %x) {\n" +
+  "@start\n" +
+  "    call $pion_freeze_A(l %x)\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "function l $freeze_b(l %x) {\n" +
+  "@start\n" +
+  "    call $pion_freeze_B(l %x)\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "function l $varargs_a(l %x, ...) {\n" +
+  "@start\n" +
+  "    %v =l call $local_dup_b(l %x)\n" +
+  "    ret %v\n" +
+  "}\n\n" +
+  "function l $varargs_b(l %x, ...) {\n" +
+  "@start\n" +
+  "    ret %x\n" +
+  "}\n\n" +
+  "export function l $driver(l %x) {\n" +
+  "@start\n" +
+  "    %a =l call $local_same_as_exp(l %x)\n" +
+  "    %b =l call $local_dup_b(l %a)\n" +
+  "    ret %b\n" +
+  "}\n"
+  let out = dedup_native_ssa(ssa)
+  assert_true(out.contains("export function l $exp_a("), "exp_a kept")
+  assert_true(out.contains("export function l $exp_b("), "exp_b kept (exports never dropped)")
+  assert_true(out.contains("function l $local_same_as_exp("), "local fn must NOT fold into export (ELF interposition)")
+  assert_true(out.contains("call $local_same_as_exp(l %x)"), "call to local_same_as_exp preserved")
+  assert_true(out.contains("function l $local_dup_a(") && !out.contains("function l $local_dup_b("), "local duplicate folds into local target")
+  assert_true(out.contains("call $local_dup_a(l %a)"), "driver call rewritten to local_dup_a")
+  assert_true(
+    out.contains("function l $varargs_a(l %x, ...) {\n@start\n    %v =l call $local_dup_a(l %x)"),
+    "unparsed raw variadic fn rewrites calls to folded symbols",
+  )
+  assert_true(out.contains("function $pion_drop_struct_A(") && out.contains("function $pion_drop_struct_B("), "drop fns protected")
+  assert_true(out.contains("function $pion_vmap_drop_A(") && out.contains("function $pion_vmap_drop_B("), "vmap drop fns protected")
+  assert_true(out.contains("function l $__pion_bb_l(") && out.contains("function l $user_id("), "black_box protected")
+  assert_true(out.contains("function d $pos_zero(") && out.contains("function d $neg_zero("), "d_0.0 vs d_-0.0 must not fold")
+  assert_true(out.contains("function l $alloc_a(") && out.contains("function l $alloc_b("), "alloc4 vs alloc8 must not fold")
+  assert_true(out.contains("function w $ret_w(") && out.contains("function l $ret_l("), "w vs l ABI must not fold")
+  assert_true(out.contains("function l $freeze_a(") && out.contains("function l $freeze_b("), "different freeze helpers must not fold")
+  assert_true(out.contains("function l $varargs_a(") && out.contains("function l $varargs_b("), "variadic fns never folded")
+
+  let no_dedup = inline_native_rc_ssa_opts(ssa, 64)
+  assert_true(no_dedup.contains("function l $local_dup_b("), "disable_mask 64 skips ssa dedup")
+}
+
+test "ssa_dedup: adversarial QBE lexer, linkage, address-taken, quoted globals, and alias chains" {
+  // 1. Compact `ret%x` spelling (Astra P0-1) must distinguish parameter order.
+  let compact_ssa =
+  "function w $pick_first(w %x, w %y) {\n@start\n    ret%x\n}\n\n" +
+  "function w $pick_second(w %y, w %x) {\n@start\n    ret%x\n}\n"
+  let compact_out = dedup_native_ssa(compact_ssa)
+  assert_true(
+    compact_out.contains("function w $pick_first(") && compact_out.contains("function w $pick_second("),
+    "ret%x with swapped params must not fold",
+  )
+
+  // 2. Multi-line `export`, `common export`, and `section` linkage (Astra P0-2 / v4 P0-1).
+  let ml_ssa =
+  "function w $local_seven() {\n@start\n    ret 7\n}\n\n" +
+  "export\n" +
+  "function w $api_seven() {\n@start\n    ret 7\n}\n\n" +
+  "common export\n" +
+  "function w $common_seven() {\n@start\n    ret 7\n}\n\n" +
+  "section \".custom\"\n" +
+  "function w $sec_seven() {\n@start\n    ret 7\n}\n"
+  let ml_out = dedup_native_ssa(ml_ssa)
+  assert_true(ml_out.contains("export\nfunction w $api_seven("), "multi-line export preserved")
+  assert_true(ml_out.contains("common export\nfunction w $common_seven("), "multi-line common export preserved")
+  assert_true(ml_out.contains("section \".custom\"\nfunction w $sec_seven("), "multi-line section preserved")
+
+  // 3. Observable function pointer comparison `ceql $a, $b` (Astra P0-3) and quoted `$"b"` (Astra P0-4).
+  let addr_ssa =
+  "export data $slot_quoted = align 8 { l $\"q_b\" }\n" +
+  "export data $slot_plain = align 8 { l $p_b }\n\n" +
+  "function w $cmp_a() {\n@start\n    ret 11\n}\n\n" +
+  "function w $cmp_b() {\n@start\n    ret 11\n}\n\n" +
+  "function w $q_a() {\n@start\n    ret 12\n}\n\n" +
+  "function w $q_b() {\n@start\n    ret 12\n}\n\n" +
+  "function w $p_a() {\n@start\n    ret 13\n}\n\n" +
+  "function w $p_b() {\n@start\n    ret 13\n}\n\n" +
+  "export function w $check_addr() {\n@start\n    %eq =w ceql $cmp_a, $cmp_b\n    ret %eq\n}\n"
+  let addr_out = dedup_native_ssa(addr_ssa)
+  assert_true(addr_out.contains("function w $cmp_a(") && addr_out.contains("function w $cmp_b("), "ceql address-taken fns must not fold")
+  assert_true(addr_out.contains("function w $q_a(") && addr_out.contains("function w $q_b("), "quoted $\"q_b\" target must not fold")
+  assert_true(addr_out.contains("function w $p_a(") && addr_out.contains("function w $p_b("), "exported data ref target must not fold")
+
+  // 3b. Astra v2 P0s: arbitrary-dest storel, multi-line export data, `l 0$b`, and
+  //     multiline string followed by `# "` comment before `$"b"`.
+  let v2_ssa =
+  "function w $pion_clo_sa() {\n@start\n    ret 21\n}\n\n" +
+  "function w $pion_clo_sb() {\n@start\n    ret 21\n}\n\n" +
+  "export function $put_pair(l %p, l %q) {\n@start\n    storel $pion_clo_sa, %p\n    storel $pion_clo_sb, %q\n    ret\n}\n\n" +
+  "function w $pion_clo_va() {\n@start\n    ret 22\n}\n\n" +
+  "function w $pion_clo_vb() {\n@start\n    ret 22\n}\n\n" +
+  "export\n" +
+  "data $pion_vtable_pair = align 8 { l $pion_clo_va, l $pion_clo_vb }\n\n" +
+  "function w $num_a() {\n@start\n    ret 23\n}\n\n" +
+  "function w $num_b() {\n@start\n    ret 23\n}\n\n" +
+  "export data $slot_num = align 8 { l 0$num_b }\n\n" +
+  "function w $mlq_a() {\n@start\n    ret 24\n}\n\n" +
+  "function w $mlq_b() {\n@start\n    ret 24\n}\n\n" +
+  "data $txt = { b \"x\ny\" } # \"\n" +
+  "export data $slot_mlq = align 8 { l $\"mlq_b\" }\n"
+  let v2_out = dedup_pion_native_ssa(v2_ssa)
+  assert_true(v2_out.contains("function w $pion_clo_sa(") && v2_out.contains("function w $pion_clo_sb("), "storel to arbitrary param must not fold")
+  assert_true(v2_out.contains("function w $pion_clo_va(") && v2_out.contains("function w $pion_clo_vb("), "multi-line export data vtable must not fold")
+  assert_true(v2_out.contains("function w $num_a(") && v2_out.contains("function w $num_b("), "0$num_b ref must protect $num_b")
+  assert_true(v2_out.contains("function w $mlq_a(") && v2_out.contains("function w $mlq_b("), "multiline string + comment quote must not swallow $\"mlq_b\"")
+
+  // 3c. Astra v3 P0s: float literal `d_0.0$b` adjacent to global sym, plus strict general-QBE
+  //     protection for `pion_alloc(..., w 6) + storel + loadl + ceql` and local `data $pion_vtable_*`
+  //     returned from an export function.
+  let v3_ssa =
+  "function w $flt_a() {\n@start\n    ret 31\n}\n\n" +
+  "function w $flt_b() {\n@start\n    ret 31\n}\n\n" +
+  "export data $slot_flt = align 8 { l d_0.0$flt_b }\n\n" +
+  "function w $pion_clo_obs_a() {\n@start\n    ret 32\n}\n\n" +
+  "function w $pion_clo_obs_b() {\n@start\n    ret 32\n}\n\n" +
+  "export function w $cmp_alloc_clo() {\n@start\n" +
+  "    %p =l call $pion_alloc(w 8, w 6, l 0)\n" +
+  "    storel $pion_clo_obs_a, %p\n" +
+  "    %q =l call $pion_alloc(w 8, w 6, l 0)\n" +
+  "    storel $pion_clo_obs_b, %q\n" +
+  "    %pa =l loadl %p\n" +
+  "    %pb =l loadl %q\n" +
+  "    %eq =w ceql %pa, %pb\n" +
+  "    ret %eq\n}\n\n" +
+  "function w $pion_clo_vt_a() {\n@start\n    ret 33\n}\n\n" +
+  "function w $pion_clo_vt_b() {\n@start\n    ret 33\n}\n\n" +
+  "data $pion_vtable_ret_pair = align 8 { l $pion_clo_vt_a, l $pion_clo_vt_b }\n\n" +
+  "export function l $get_vt_pair() {\n@start\n    ret $pion_vtable_ret_pair\n}\n"
+  let v3_strict = dedup_native_ssa(v3_ssa)
+  assert_true(v3_strict.contains("function w $flt_a(") && v3_strict.contains("function w $flt_b("), "d_0.0$flt_b must protect $flt_b")
+  assert_true(v3_strict.contains("function w $pion_clo_obs_a(") && v3_strict.contains("function w $pion_clo_obs_b("), "strict dedup must not fold storel closure ptrs")
+  assert_true(v3_strict.contains("function w $pion_clo_vt_a(") && v3_strict.contains("function w $pion_clo_vt_b("), "strict dedup must not fold local data table ptrs")
+  let v3_pion = dedup_pion_native_ssa(v3_ssa)
+  assert_true(v3_pion.contains("function w $flt_a(") && v3_pion.contains("function w $flt_b("), "d_0.0$flt_b also protects $flt_b under Pion emitter mode")
+
+  // 4. Multi-round alias chain where Round 0's canonical `$pion_clo_x` folds into `$pion_clo_w` in Round 1,
+  //    plus non-ASCII UTF-8 comment and phi with forward-ref temp/label (Fable P1-2).
+  let chain_ssa =
+  "data $__pion_clo_env_9_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_y }\n" +
+  "# 中文注释 $pion_clo_y 保持原样\n\n" +
+  "function l $pion_clo_w(l %env) {\n@start\n    %r =l call $leaf_c()\n    ret %r\n}\n\n" +
+  "function l $pion_clo_x(l %env) {\n@start\n    # 注释非ASCII\n    %r =l call $leaf_d()\n    ret %r\n}\n\n" +
+  "function l $pion_clo_y(l %env) {\n@start\n    %r =l call $leaf_d()\n    ret %r\n}\n\n" +
+  "function l $leaf_c() {\n@start\n    jmp @head\n@head\n    %acc =l phi @start 1, @step %nxt\n    %done =w ceql %acc, 1\n    jnz %done, @exit, @step\n@step\n    %nxt =l add %acc, 1\n    jmp @head\n@exit\n    ret %acc\n}\n\n" +
+  "function l $leaf_d() {\n@s0\n    jmp @h0\n@h0\n    %v0 =l phi @s0 1, @st0 %v1\n    %ok =w ceql %v0, 1\n    jnz %ok, @ex0, @st0\n@st0\n    %v1 =l add %v0, 1\n    jmp @h0\n@ex0\n    ret %v0\n}\n"
+  let chain_out = dedup_pion_native_ssa(chain_ssa)
+  assert_true(
+    chain_out.contains("data $__pion_clo_env_9_hdr = align 8 { w 0, w 0, l 0, l 0, l $pion_clo_w }"),
+    "alias chain Y -> X -> W must resolve completely in data section",
+  )
+  assert_true(!chain_out.contains("function l $pion_clo_x("), "X folded into W in round 1")
+  assert_true(!chain_out.contains("function l $pion_clo_y("), "Y folded into X in round 0")
+  assert_true(!chain_out.contains("function l $leaf_d("), "phi/forward-ref leaf_d folded into leaf_c")
+  assert_true(chain_out.contains("# 中文注释 $pion_clo_y 保持原样"), "non-ASCII comment preserved verbatim")
+}
+
+test "ssa_dedup: end-to-end compiled Pion closures and generic container writes fold safely" {
+  let src =
+  "struct Alpha { x : Int, tag : String }\n" +
+  "struct Beta { y : Int, name : String }\n" +
+  "fn put_elem[T](xs : Array[T], v : T) -> Int {\n" +
+  "  xs.push(v)\n" +
+  "  xs.length()\n" +
+  "}\n" +
+  "pub fn main() -> Int {\n" +
+  "  let a : Array[Alpha] = []\n" +
+  "  let b : Array[Beta] = []\n" +
+  "  let n1 = put_elem(a, Alpha::{ x: 1, tag: \"a\" })\n" +
+  "  let n2 = put_elem(b, Beta::{ y: 2, name: \"b\" })\n" +
+  "  let f1 = fn(k : Int) -> Int { k + 7 }\n" +
+  "  let f2 = fn(m : Int) -> Int { m + 7 }\n" +
+  "  let same = if physical_equal(f1, f2) { 100 } else { 0 }\n" +
+  "  n1 + n2 + f1(1) + f2(2) + same\n" +
+  "}\n"
+  let cr = check_source_files_full("sd_e2e", ["sd_e2e.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let raw = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let opt = inline_pion_native_rc_ssa_opts(raw, 0)
+  // Both closures share 1 folded `$pion_clo_` code body while keeping 2 distinct
+  // static closure env headers so `physical_equal(f1, f2)` remains false.
+  let mut clo_defs = 0
+  let mut env_defs = 0
+  let lines = irc_split_lines(opt)
+  let mut i = 0
+  while i < lines.length() {
+    if irc_starts_with(lines[i], "function l $pion_clo_") {
+      clo_defs = clo_defs + 1
+    }
+    if irc_starts_with(lines[i], "data $__pion_clo_env_") {
+      env_defs = env_defs + 1
+    }
+    i = i + 1
+  }
+  assert_eq(clo_defs, 1)
+  assert_eq(env_defs, 2)
+  assert_true(opt.contains("add $__pion_clo_env_0_hdr, 24") || opt.contains("add $__pion_clo_env_1_hdr, 24"), "distinct env refs in main")
+  assert_true(opt.contains("add $__pion_clo_env_1_hdr, 24") && opt.contains("add $__pion_clo_env_2_hdr, 24") || (opt.contains("add $__pion_clo_env_0_hdr, 24") && opt.contains("add $__pion_clo_env_1_hdr, 24")), "main must reference two distinct closure env headers")
+}

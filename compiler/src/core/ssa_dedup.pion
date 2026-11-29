@@ -1,0 +1,1666 @@
+///| Intra-module QBE SSA identical-function deduplication for native release builds.
+///| Folds non-exported functions whose normalized QBE SSA (signature + alpha-renamed
+///| temps/labels + self-recursion) is byte-for-byte identical, rewriting all call sites
+///| and safe compiler-internal references (closure envs, vtables) across up to 6
+///| bottom-up rounds. Exported functions, multi-line linkage items, address-observable
+///| functions, `$pion_drop_*`, `$pion_vmap_drop_*`, `$__pion_bb_*`, test/bench
+///| harnesses, variadic/env/custom-section functions, and `data` definitions are never
+///| removed. Pure Pion, deterministic across hosts, Stage-0 bootstrap safe.
+
+struct SdFunc {
+  seg_idx : Int
+  name : String
+  ret_abi : String
+  param_tys : Array[String]
+  param_names : Array[String]
+  hdr_line : String
+  mut body : String
+  mut body_ascii : Bool
+  mut has_dollar : Bool
+  close_line : String
+  is_export : Bool
+  mut eligible_drop : Bool
+  mut eligible_target : Bool
+  bkey : Int64
+  mut cached_fp : String
+  mut dropped : Bool
+  mut dirty : Bool
+}
+
+struct SdSeg {
+  is_fn : Bool
+  fn_idx : Int
+  raw : String
+  raw_ascii : Bool
+}
+
+///|
+fn sd_is_ident_char(c : Int) -> Bool {
+  (c >= 97 && c <= 122) ||
+  (c >= 65 && c <= 90) ||
+  (c >= 48 && c <= 57) ||
+  c == 95 ||
+  c == 46 ||
+  c == 36
+}
+
+///|
+/// QBE identifier start characters (`vendor/qbe/parse.c:349`): `[A-Za-z._]`.
+fn sd_is_alpha_start(c : Int) -> Bool {
+  (c >= 97 && c <= 122) ||
+  (c >= 65 && c <= 90) ||
+  c == 95 ||
+  c == 46
+}
+
+///|
+/// Advance past a QBE float literal `s_<float>` / `d_<float>` (`vendor/qbe/parse.c:285-299`).
+/// `fscanf("%f"/"%lf")` never consumes `$`, `%`, `@`, `:`, so a following `$sym` (e.g. `d_0.0$b`)
+/// starts a separate global symbol token.
+fn sd_skip_float_tok(text : String, start : Int, lim : Int) -> Int {
+  let mut k = start + 2
+  if k < lim && (text.code_unit_at(k) == 43 || text.code_unit_at(k) == 45) {
+    k = k + 1
+  }
+  while k < lim {
+    let ch = text.code_unit_at(k)
+    if (ch >= 48 && ch <= 57) ||
+    (ch >= 97 && ch <= 122) ||
+    (ch >= 65 && ch <= 90) ||
+    ch == 46 {
+      k = k + 1
+      if (ch == 101 || ch == 69 || ch == 112 || ch == 80) &&
+      k < lim &&
+      (text.code_unit_at(k) == 43 || text.code_unit_at(k) == 45) {
+        k = k + 1
+      }
+    } else {
+      break
+    }
+  }
+  k
+}
+
+///|
+fn sd_slice(s : String, start : Int, end : Int, ascii : Bool) -> String {
+  if end <= start {
+    return ""
+  }
+  if ascii {
+    if start == 0 && end == s.length() {
+      s
+    } else {
+      s.slice(start, end)
+    }
+  } else {
+    irc_slice(s, start, end)
+  }
+}
+
+///|
+fn sd_check_ascii(s : String, start : Int, end : Int) -> Bool {
+  let mut i = start
+  while i < end {
+    if s.code_unit_at(i) >= 128 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn sd_fnv_mix_byte(h : Int64, b : Int) -> Int64 {
+  (h ^ b.to_int64()) * 1099511628211L
+}
+
+///|
+fn sd_fnv_mix_str(h0 : Int64, s : String) -> Int64 {
+  let mut h = h0
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  (h ^ 255L) * 1099511628211L
+}
+
+///|
+fn sd_fnv_sym(s : String) -> Int64 {
+  let mut h : Int64 = 1469598103934665603L
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  h
+}
+
+///|
+fn sd_bloom_new() -> Array[Int] {
+  Array::make(128, 0)
+}
+
+///|
+fn sd_bloom_add(bloom : Array[Int], sym : String) -> Unit {
+  let h = sd_fnv_sym(sym)
+  let b1 = h.to_int() & 4095
+  let b2 = (h >> 12).to_int() & 4095
+  let w1 = b1 >> 5
+  let w2 = b2 >> 5
+  bloom[w1] = bloom[w1] | (1 << (b1 & 31))
+  bloom[w2] = bloom[w2] | (1 << (b2 & 31))
+}
+
+///|
+fn sd_bloom_may_contain(bloom : Array[Int], h : Int64) -> Bool {
+  let b1 = h.to_int() & 4095
+  if (bloom[b1 >> 5] & (1 << (b1 & 31))) == 0 {
+    return false
+  }
+  let b2 = (h >> 12).to_int() & 4095
+  (bloom[b2 >> 5] & (1 << (b2 & 31))) != 0
+}
+
+///|
+fn sd_strip_comment_end(s : String, start : Int, end : Int) -> Int {
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      return i
+    }
+    i = i + 1
+  }
+  end
+}
+
+///|
+fn sd_is_protected_sym(name : String) -> Bool {
+  name == "$main" ||
+  name == "$_start" ||
+  irc_starts_with(name, "$pion_drop_") ||
+  irc_starts_with(name, "$pion_vmap_drop_") ||
+  irc_starts_with(name, "$__pion_bb_") ||
+  irc_starts_with(name, "$pion_test_fn_") ||
+  irc_starts_with(name, "$pion_bench_fn_") ||
+  irc_starts_with(name, "$pion_init_consts") ||
+  irc_starts_with(name, "$pion_init_const_")
+}
+
+///|
+/// Compiler-internal code-body symbols whose raw addresses are only stored in
+/// closure env slot 0, vtables, or spawn calls (never compared directly).
+fn sd_is_internal_code_sym(name : String) -> Bool {
+  irc_starts_with(name, "$pion_clo_") ||
+  irc_starts_with(name, "$pion_dyn_wrap_") ||
+  irc_starts_with(name, "$pion_freeze_") ||
+  irc_starts_with(name, "$pion_wrap_") ||
+  (irc_starts_with(name, "$pion_") &&
+    (name.contains("_wrap_fn_") || name.contains("_wrap_m_") || name.contains("_wrap_ext_")))
+}
+
+///|
+fn sd_is_valid_abi_tok(tok : String) -> Bool {
+  let n = tok.length()
+  if n == 0 {
+    return false
+  }
+  if tok == "w" || tok == "l" || tok == "s" || tok == "d" ||
+  tok == "sb" || tok == "ub" || tok == "sh" || tok == "uh" {
+    return true
+  }
+  if tok.code_unit_at(0) == 58 && n > 1 {
+    let mut i = 1
+    while i < n {
+      if !sd_is_ident_char(tok.code_unit_at(i)) {
+        return false
+      }
+      i = i + 1
+    }
+    return true
+  }
+  false
+}
+
+///|
+fn sd_is_valid_param_name(tok : String) -> Bool {
+  let n = tok.length()
+  if n < 2 || tok.code_unit_at(0) != 37 {
+    return false
+  }
+  let mut i = 1
+  while i < n {
+    if !sd_is_ident_char(tok.code_unit_at(i)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn sd_is_standalone_linkage_line(s : String, line_start : Int, line_end : Int) -> Bool {
+  let cend = sd_strip_comment_end(s, line_start, line_end)
+  let mut ts = line_start
+  while ts < cend && irc_is_ws(s.code_unit_at(ts)) {
+    ts = ts + 1
+  }
+  let mut te = cend
+  while te > ts && irc_is_ws(s.code_unit_at(te - 1)) {
+    te = te - 1
+  }
+  if te <= ts {
+    return false
+  }
+  let kw_match =
+  (irc_slice_starts_with(s, ts, te, "export") &&
+    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
+  (irc_slice_starts_with(s, ts, te, "thread") &&
+    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
+  (irc_slice_starts_with(s, ts, te, "common") &&
+    (te == ts + 6 || !sd_is_ident_char(s.code_unit_at(ts + 6)))) ||
+  (irc_slice_starts_with(s, ts, te, "section") &&
+    (te == ts + 7 || !sd_is_ident_char(s.code_unit_at(ts + 7))))
+  if !kw_match {
+    return false
+  }
+  // If the same line already begins a `data` / `type` / `function` definition,
+  // linkage does not carry over to the following line.
+  let mut i = ts
+  let mut in_quote = false
+  let mut escaped = false
+  while i < te {
+    let c = s.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+      i = i + 1
+    } else if c == 34 {
+      in_quote = true
+      i = i + 1
+    } else if sd_is_ident_char(c) {
+      let s0 = i
+      i = i + 1
+      while i < te && sd_is_ident_char(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      let tlen = i - s0
+      if tlen == 4 || tlen == 8 {
+        if irc_slice_starts_with(s, s0, i, "data") ||
+        irc_slice_starts_with(s, s0, i, "type") ||
+        irc_slice_starts_with(s, s0, i, "function") {
+          return false
+        }
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  true
+}
+
+///|
+fn sd_line_is_blank_or_comment(s : String, line_start : Int, line_end : Int) -> Bool {
+  let mut i = line_start
+  while i < line_end && irc_is_ws(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  i >= line_end || s.code_unit_at(i) == 35
+}
+
+///|
+fn sd_body_has_forbidden_op(body : String, ascii : Bool) -> Bool {
+  if !body.contains("va") && !body.contains("dbg") {
+    return false
+  }
+  let n = body.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    let mut has_qh = false
+    while eol < n {
+      let b = body.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 34 || b == 35 {
+        has_qh = true
+      }
+      eol = eol + 1
+    }
+    let cend = if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
+    let mut i = pos
+    let mut in_quote = false
+    let mut escaped = false
+    while i < cend {
+      let c = body.code_unit_at(i)
+      if in_quote {
+        if escaped {
+          escaped = false
+        } else if c == 92 {
+          escaped = true
+        } else if c == 34 {
+          in_quote = false
+        }
+        i = i + 1
+      } else if c == 34 {
+        in_quote = true
+        i = i + 1
+      } else if sd_is_ident_char(c) {
+        let s0 = i
+        i = i + 1
+        while i < cend && sd_is_ident_char(body.code_unit_at(i)) {
+          i = i + 1
+        }
+        let tlen = i - s0
+        if tlen == 5 || tlen == 6 || tlen == 7 {
+          let tok = sd_slice(body, s0, i, ascii)
+          if tok == "vastart" || tok == "vaarg" || tok == "dbgloc" || tok == "dbgfile" {
+            return true
+          }
+        }
+      } else {
+        i = i + 1
+      }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  false
+}
+
+///|
+fn sd_parse_fn_header(
+  hdr_line : String,
+) -> (Bool, Bool, String, String, Array[String], Array[String]) {
+  let empty_tys : Array[String] = []
+  let empty_names : Array[String] = []
+  let cend = sd_strip_comment_end(hdr_line, 0, hdr_line.length())
+  let mut s = 0
+  while s < cend && irc_is_ws(hdr_line.code_unit_at(s)) {
+    s = s + 1
+  }
+  let mut e = cend
+  while e > s && irc_is_ws(hdr_line.code_unit_at(e - 1)) {
+    e = e - 1
+  }
+  if e <= s || hdr_line.code_unit_at(e - 1) != 123 {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+  e = e - 1
+  while e > s && irc_is_ws(hdr_line.code_unit_at(e - 1)) {
+    e = e - 1
+  }
+  let mut is_export = false
+  if irc_slice_starts_with(hdr_line, s, e, "export") &&
+  e > s + 6 &&
+  irc_is_ws(hdr_line.code_unit_at(s + 6)) {
+    is_export = true
+    s = s + 6
+    while s < e && irc_is_ws(hdr_line.code_unit_at(s)) {
+      s = s + 1
+    }
+  }
+  if !irc_slice_starts_with(hdr_line, s, e, "function") ||
+  e <= s + 8 ||
+  !irc_is_ws(hdr_line.code_unit_at(s + 8)) {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+  s = s + 8
+  while s < e && irc_is_ws(hdr_line.code_unit_at(s)) {
+    s = s + 1
+  }
+  if e <= s || hdr_line.code_unit_at(e - 1) != 41 {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+  let mut lp = -1
+  let mut i = s
+  while i < e {
+    if hdr_line.code_unit_at(i) == 40 {
+      lp = i
+      break
+    }
+    i = i + 1
+  }
+  if lp <= s {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+  let mut nm_end = lp
+  while nm_end > s && irc_is_ws(hdr_line.code_unit_at(nm_end - 1)) {
+    nm_end = nm_end - 1
+  }
+  let mut dollar = -1
+  let mut k = s
+  while k < nm_end {
+    if hdr_line.code_unit_at(k) == 36 &&
+    (k == s || !sd_is_ident_char(hdr_line.code_unit_at(k - 1))) {
+      dollar = k
+    }
+    k = k + 1
+  }
+  if dollar < s || nm_end <= dollar + 1 {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+  let mut vi = dollar + 1
+  while vi < nm_end {
+    if !sd_is_ident_char(hdr_line.code_unit_at(vi)) {
+      return (false, false, "", "", empty_tys, empty_names)
+    }
+    vi = vi + 1
+  }
+  let name = irc_slice(hdr_line, dollar, nm_end)
+  let ret_abi = irc_trim_slice(hdr_line, s, dollar)
+  if ret_abi.length() > 0 && !sd_is_valid_abi_tok(ret_abi) {
+    return (false, false, "", "", empty_tys, empty_names)
+  }
+
+  let param_tys : Array[String] = []
+  let param_names : Array[String] = []
+  let seen_params : Map[String, Bool] = Map::new()
+  let ps = lp + 1
+  let pe = e - 1
+  let mut cur = ps
+  while cur < pe && irc_is_ws(hdr_line.code_unit_at(cur)) {
+    cur = cur + 1
+  }
+  if cur < pe {
+    let mut p0 = ps
+    while p0 <= pe {
+      let mut comma = p0
+      while comma < pe && hdr_line.code_unit_at(comma) != 44 {
+        comma = comma + 1
+      }
+      let seg = irc_trim_slice(hdr_line, p0, comma)
+      if seg.length() == 0 || seg == "..." {
+        return (false, false, "", "", empty_tys, empty_names)
+      }
+      let slen = seg.length()
+      let mut sp = 0
+      while sp < slen && !irc_is_ws(seg.code_unit_at(sp)) {
+        sp = sp + 1
+      }
+      let ty_tok = irc_slice(seg, 0, sp)
+      let mut nm_s = sp
+      while nm_s < slen && irc_is_ws(seg.code_unit_at(nm_s)) {
+        nm_s = nm_s + 1
+      }
+      let nm_tok = irc_slice(seg, nm_s, slen)
+      if !sd_is_valid_abi_tok(ty_tok) || !sd_is_valid_param_name(nm_tok) {
+        return (false, false, "", "", empty_tys, empty_names)
+      }
+      if seen_params.contains(nm_tok) {
+        return (false, false, "", "", empty_tys, empty_names)
+      }
+      seen_params.set(nm_tok, true)
+      param_tys.push(ty_tok)
+      param_names.push(nm_tok)
+      if comma >= pe {
+        break
+      }
+      p0 = comma + 1
+    }
+  }
+  (true, is_export, ret_abi, name, param_tys, param_names)
+}
+
+///|
+/// Structural bucket hash invariant under `%temp` renaming, `@label` renaming,
+/// and `$sym` operand rewriting. Guaranteed: `fp(A) == fp(B) => bkey(A) == bkey(B)`.
+fn sd_bucket_key(
+  ret_abi : String,
+  param_tys : Array[String],
+  body : String,
+) -> Int64 {
+  let mut h : Int64 = 1469598103934665603L
+  h = sd_fnv_mix_str(h, ret_abi)
+  h = sd_fnv_mix_byte(h, param_tys.length())
+  let mut pi = 0
+  while pi < param_tys.length() {
+    h = sd_fnv_mix_str(h, param_tys[pi])
+    pi = pi + 1
+  }
+  let n = body.length()
+  let mut pos = 0
+  let mut blk_cnt = 0
+  let mut inst_cnt = 0
+  while pos < n {
+    let mut eol = pos
+    let mut has_qh = false
+    while eol < n {
+      let b = body.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 34 || b == 35 {
+        has_qh = true
+      }
+      eol = eol + 1
+    }
+    let cend = if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
+    let mut s = pos
+    while s < cend && irc_is_ws(body.code_unit_at(s)) {
+      s = s + 1
+    }
+    let mut e = cend
+    while e > s && irc_is_ws(body.code_unit_at(e - 1)) {
+      e = e - 1
+    }
+    if e > s {
+      let c0 = body.code_unit_at(s)
+      if c0 == 64 {
+        blk_cnt = blk_cnt + 1
+        h = sd_fnv_mix_byte(h, 1)
+      } else {
+        inst_cnt = inst_cnt + 1
+        h = sd_fnv_mix_byte(h, 2)
+        let mut op_s = s
+        if c0 == 37 {
+          let mut eq = s + 1
+          while eq < e && body.code_unit_at(eq) != 61 {
+            eq = eq + 1
+          }
+          if eq < e {
+            h = sd_fnv_mix_byte(h, 61)
+            let mut ts = eq + 1
+            while ts < e && irc_is_ws(body.code_unit_at(ts)) {
+              ts = ts + 1
+            }
+            let mut te = ts
+            while te < e && !irc_is_ws(body.code_unit_at(te)) {
+              h = sd_fnv_mix_byte(h, body.code_unit_at(te))
+              te = te + 1
+            }
+            h = sd_fnv_mix_byte(h, 32)
+            op_s = te
+            while op_s < e && irc_is_ws(body.code_unit_at(op_s)) {
+              op_s = op_s + 1
+            }
+          }
+        }
+        let mut op_e = op_s
+        while op_e < e && sd_is_ident_char(body.code_unit_at(op_e)) {
+          h = sd_fnv_mix_byte(h, body.code_unit_at(op_e))
+          op_e = op_e + 1
+        }
+        h = sd_fnv_mix_byte(h, 10)
+      }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  h = (h ^ blk_cnt.to_int64()) * 1099511628211L
+  (h ^ inst_cnt.to_int64()) * 1099511628211L
+}
+
+///|
+fn sd_sb_write_uint(sb : StringBuilder, v : Int) -> Unit {
+  if v < 10 {
+    sb.write_char((48 + v).unsafe_to_char())
+    return
+  }
+  if v < 100 {
+    sb.write_char((48 + v / 10).unsafe_to_char())
+    sb.write_char((48 + v % 10).unsafe_to_char())
+    return
+  }
+  sb.write_string(v.to_string())
+}
+
+///|
+fn sd_fingerprint(f : SdFunc) -> String {
+  if !f.dirty && f.cached_fp.length() > 0 {
+    return f.cached_fp
+  }
+  let sb = StringBuilder()
+  sb.write_string(f.ret_abi)
+  sb.write_char('(')
+  let reg_map : Map[String, Int] = Map::new()
+  let mut next_reg = 0
+  let mut pi = 0
+  while pi < f.param_tys.length() {
+    if pi > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(f.param_tys[pi])
+    reg_map.set(f.param_names[pi], next_reg)
+    next_reg = next_reg + 1
+    pi = pi + 1
+  }
+  sb.write_string(")\n")
+
+  let body = f.body
+  let ascii = f.body_ascii
+  let n = body.length()
+
+  // Pass 1: assign block label IDs in definition order.
+  let lbl_map : Map[String, Int] = Map::new()
+  let mut next_lbl = 0
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    let mut has_qh = false
+    while eol < n {
+      let b = body.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 34 || b == 35 {
+        has_qh = true
+      }
+      eol = eol + 1
+    }
+    let cend = if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
+    let mut s = pos
+    while s < cend && irc_is_ws(body.code_unit_at(s)) {
+      s = s + 1
+    }
+    if s < cend && body.code_unit_at(s) == 64 {
+      let mut le = s + 1
+      while le < cend && sd_is_ident_char(body.code_unit_at(le)) {
+        le = le + 1
+      }
+      let lbl = sd_slice(body, s, le, ascii)
+      if !lbl_map.contains(lbl) {
+        lbl_map.set(lbl, next_lbl)
+        next_lbl = next_lbl + 1
+      }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+
+  // Pass 2: emit normalized instructions.
+  // In QBE (`vendor/qbe/parse.c:300-355`), `%` and `@` always start a new token
+  // even when immediately adjacent to a preceding keyword (e.g. `ret%x`).
+  pos = 0
+  while pos < n {
+    let mut eol = pos
+    let mut has_qh = false
+    while eol < n {
+      let b = body.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 34 || b == 35 {
+        has_qh = true
+      }
+      eol = eol + 1
+    }
+    let cend = if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
+    let mut s = pos
+    while s < cend && irc_is_ws(body.code_unit_at(s)) {
+      s = s + 1
+    }
+    let mut e = cend
+    while e > s && irc_is_ws(body.code_unit_at(e - 1)) {
+      e = e - 1
+    }
+    if e > s {
+      let mut i = s
+      let mut prev_ws = false
+      while i < e {
+        let c = body.code_unit_at(i)
+        if c == 34 {
+          prev_ws = false
+          let q0 = i
+          i = i + 1
+          let mut esc = false
+          while i < e {
+            let qc = body.code_unit_at(i)
+            i = i + 1
+            if esc {
+              esc = false
+            } else if qc == 92 {
+              esc = true
+            } else if qc == 34 {
+              break
+            }
+          }
+          sb.write_string(sd_slice(body, q0, i, ascii))
+        } else if irc_is_ws(c) {
+          if !prev_ws {
+            sb.write_char(' ')
+            prev_ws = true
+          }
+          i = i + 1
+        } else if c == 37 {
+          prev_ws = false
+          let t0 = i
+          i = i + 1
+          while i < e && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+          let tok = sd_slice(body, t0, i, ascii)
+          let rid = match reg_map.get(tok) {
+            Some(r) => r
+            None => {
+              let r = next_reg
+              next_reg = next_reg + 1
+              reg_map.set(tok, r)
+              r
+            }
+          }
+          sb.write_string("%#")
+          sd_sb_write_uint(sb, rid)
+        } else if c == 64 {
+          prev_ws = false
+          let t0 = i
+          i = i + 1
+          while i < e && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+          let tok = sd_slice(body, t0, i, ascii)
+          match lbl_map.get(tok) {
+            Some(lid) => {
+              sb.write_string("@#")
+              sd_sb_write_uint(sb, lid)
+            }
+            None => sb.write_string(tok)
+          }
+        } else if c == 36 {
+          prev_ws = false
+          let t0 = i
+          i = i + 1
+          while i < e && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+          let tok = sd_slice(body, t0, i, ascii)
+          if tok == f.name {
+            sb.write_string("$@SELF")
+          } else {
+            sb.write_string(tok)
+          }
+        } else if (c == 100 || c == 115) && i + 1 < e && body.code_unit_at(i + 1) == 95 {
+          prev_ws = false
+          let r0 = i
+          i = sd_skip_float_tok(body, i, e)
+          sb.write_string(sd_slice(body, r0, i, ascii))
+        } else if sd_is_alpha_start(c) {
+          prev_ws = false
+          let r0 = i
+          i = i + 1
+          while i < e && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+          sb.write_string(sd_slice(body, r0, i, ascii))
+        } else {
+          prev_ws = false
+          let r0 = i
+          i = i + 1
+          while i < e {
+            let nc = body.code_unit_at(i)
+            if nc == 34 || nc == 37 || nc == 64 || nc == 36 || irc_is_ws(nc) || sd_is_alpha_start(nc) {
+              break
+            }
+            i = i + 1
+          }
+          sb.write_string(sd_slice(body, r0, i, ascii))
+        }
+      }
+      sb.write_char('\n')
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  let res = sb.to_string()
+  f.cached_fp = res
+  res
+}
+
+///|
+/// True if `$sym` at `s0..s1` within line `s..e` is the direct callee of `call $sym(`.
+fn sd_is_direct_call_sym(text : String, s : Int, e : Int, s0 : Int, s1 : Int) -> Bool {
+  let mut k = s1
+  while k < e && irc_is_ws(text.code_unit_at(k)) {
+    k = k + 1
+  }
+  if k >= e || text.code_unit_at(k) != 40 {
+    return false
+  }
+  let mut p = s0
+  while p > s && irc_is_ws(text.code_unit_at(p - 1)) {
+    p = p - 1
+  }
+  if p < s + 4 {
+    return false
+  }
+  if !irc_slice_starts_with(text, p - 4, p, "call") {
+    return false
+  }
+  p - 4 == s || !sd_is_ident_char(text.code_unit_at(p - 5))
+}
+
+///|
+/// If trimmed line `s..e` is `%dst =l call $pion_alloc[_uninit](w <sz>, w 6, ...)`,
+/// returns `%dst`; otherwise returns `""`.
+fn sd_extract_clo_alloc_dst(text : String, s : Int, e : Int, ascii : Bool) -> String {
+  if e <= s || text.code_unit_at(s) != 37 {
+    return ""
+  }
+  let mut i = s + 1
+  while i < e && sd_is_ident_char(text.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i <= s + 1 {
+    return ""
+  }
+  let dst_end = i
+  while i < e && irc_is_ws(text.code_unit_at(i)) {
+    i = i + 1
+  }
+  if !irc_slice_starts_with(text, i, e, "=l") {
+    return ""
+  }
+  i = i + 2
+  while i < e && irc_is_ws(text.code_unit_at(i)) {
+    i = i + 1
+  }
+  if !irc_slice_starts_with(text, i, e, "call") ||
+  e <= i + 4 ||
+  !irc_is_ws(text.code_unit_at(i + 4)) {
+    return ""
+  }
+  i = i + 4
+  while i < e && irc_is_ws(text.code_unit_at(i)) {
+    i = i + 1
+  }
+  let mut arg_s = -1
+  if irc_slice_starts_with(text, i, e, "$pion_alloc(") {
+    arg_s = i + 12
+  } else if irc_slice_starts_with(text, i, e, "$pion_alloc_uninit(") {
+    arg_s = i + 19
+  } else {
+    return ""
+  }
+  // Check second argument is closure tag `w 6`.
+  let mut c1 = arg_s
+  while c1 < e && text.code_unit_at(c1) != 44 {
+    c1 = c1 + 1
+  }
+  if c1 >= e {
+    return ""
+  }
+  let mut a2 = c1 + 1
+  while a2 < e && irc_is_ws(text.code_unit_at(a2)) {
+    a2 = a2 + 1
+  }
+  if !irc_slice_starts_with(text, a2, e, "w") ||
+  e <= a2 + 1 ||
+  !irc_is_ws(text.code_unit_at(a2 + 1)) {
+    return ""
+  }
+  a2 = a2 + 1
+  while a2 < e && irc_is_ws(text.code_unit_at(a2)) {
+    a2 = a2 + 1
+  }
+  if a2 >= e || text.code_unit_at(a2) != 54 {
+    return ""
+  }
+  let mut after6 = a2 + 1
+  while after6 < e && irc_is_ws(text.code_unit_at(after6)) {
+    after6 = after6 + 1
+  }
+  if after6 >= e || text.code_unit_at(after6) != 44 {
+    return ""
+  }
+  sd_slice(text, s, dst_end, ascii)
+}
+
+///|
+/// True if `$sym` at `s0..s1` within trimmed line `s..e` is a safe Pion internal
+/// code-pointer store into the freshly allocated closure env (`last_clo_alloc_dst`)
+/// or a `call $pion_scope_spawn(...)` arg.
+fn sd_is_safe_internal_fn_use(
+  text : String,
+  ascii : Bool,
+  s : Int,
+  e : Int,
+  s0 : Int,
+  s1 : Int,
+  sym : String,
+  last_clo_alloc_dst : String,
+) -> Bool {
+  if !sd_is_internal_code_sym(sym) {
+    return false
+  }
+  if last_clo_alloc_dst.length() > 0 &&
+  irc_slice_starts_with(text, s, e, "storel") &&
+  e > s + 6 &&
+  irc_is_ws(text.code_unit_at(s + 6)) {
+    let mut k = s + 6
+    while k < e && irc_is_ws(text.code_unit_at(k)) {
+      k = k + 1
+    }
+    if k == s0 {
+      let mut p = s1
+      while p < e && irc_is_ws(text.code_unit_at(p)) {
+        p = p + 1
+      }
+      if p < e && text.code_unit_at(p) == 44 {
+        p = p + 1
+        while p < e && irc_is_ws(text.code_unit_at(p)) {
+          p = p + 1
+        }
+        let dst = sd_slice(text, p, e, ascii)
+        if dst == last_clo_alloc_dst {
+          return true
+        }
+      }
+    }
+  }
+  if irc_slice_starts_with(text, s, e, "call") {
+    let mut k = s + 4
+    while k < e && irc_is_ws(text.code_unit_at(k)) {
+      k = k + 1
+    }
+    if irc_slice_starts_with(text, k, e, "$pion_scope_spawn(") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Scan a function body or raw segment for address-observable function symbol
+/// references (`ceql $a, $b`, `export data $slot = { l $b }`, quoted `$"b"`,
+/// `l 0$b`, `l d_0.0$b`, etc.). When `allow_pion_internal_addrs` is `false`
+/// (general QBE contract), EVERY non-direct-call reference marks the symbol
+/// unsafe. When `true` (Pion-emitted SSA contract), opaque closure env / vtable /
+/// spawn uses of Pion internal code symbols are permitted.
+/// Returns `true` if the module must bail out conservatively.
+fn sd_scan_unsafe_addrs(
+  text : String,
+  ascii : Bool,
+  is_raw_seg : Bool,
+  allow_pion_internal_addrs : Bool,
+  fn_names : Map[String, Int],
+  unsafe_addrs : Map[String, Bool],
+) -> Bool {
+  let n = text.length()
+  let mut pos = 0
+  let mut in_quote = false
+  let mut escaped = false
+  let mut brace_depth = 0
+  let mut in_safe_data = false
+  let mut raw_pending_linkage = false
+  let mut last_clo_alloc_dst = ""
+
+  while pos < n {
+    let line_start = pos
+    let mut eol = pos
+    let mut has_special = false
+    while eol < n {
+      let b = text.code_unit_at(eol)
+      if b == 10 {
+        break
+      }
+      if b == 36 || b == 34 || b == 35 || b == 123 || b == 125 {
+        has_special = true
+      }
+      eol = eol + 1
+    }
+    let next_pos = if eol < n { eol + 1 } else { n }
+    if !has_special && !in_quote {
+      if is_raw_seg && brace_depth == 0 && !sd_line_is_blank_or_comment(text, line_start, eol) {
+        if sd_is_standalone_linkage_line(text, line_start, eol) {
+          raw_pending_linkage = true
+        } else {
+          raw_pending_linkage = false
+        }
+      }
+      if !is_raw_seg && !sd_line_is_blank_or_comment(text, line_start, eol) {
+        last_clo_alloc_dst = ""
+      }
+      pos = next_pos
+      continue
+    }
+
+    let cend = if in_quote { eol } else { sd_strip_comment_end(text, line_start, eol) }
+    let mut ts = line_start
+    if !in_quote {
+      while ts < cend && irc_is_ws(text.code_unit_at(ts)) {
+        ts = ts + 1
+      }
+    }
+    let mut te = cend
+    if !in_quote {
+      while te > ts && irc_is_ws(text.code_unit_at(te - 1)) {
+        te = te - 1
+      }
+    }
+
+    if is_raw_seg && !in_quote && brace_depth == 0 && te > ts {
+      if sd_is_standalone_linkage_line(text, line_start, eol) {
+        raw_pending_linkage = true
+        in_safe_data = false
+      } else {
+        if allow_pion_internal_addrs &&
+        !raw_pending_linkage &&
+        irc_slice_starts_with(text, ts, te, "data") &&
+        te > ts + 4 &&
+        irc_is_ws(text.code_unit_at(ts + 4)) {
+          let mut k = ts + 4
+          while k < te && irc_is_ws(text.code_unit_at(k)) {
+            k = k + 1
+          }
+          in_safe_data =
+          irc_slice_starts_with(text, k, te, "$__pion_clo_env_") ||
+          irc_slice_starts_with(text, k, te, "$pion_vtable_")
+        } else {
+          in_safe_data = false
+        }
+        raw_pending_linkage = false
+      }
+    }
+
+    let mut i = if in_quote { line_start } else { ts }
+    let lim = if in_quote { eol } else { te }
+    while i < lim {
+      let c = text.code_unit_at(i)
+      if in_quote {
+        if escaped {
+          escaped = false
+        } else if c == 92 {
+          escaped = true
+        } else if c == 34 {
+          in_quote = false
+        }
+        i = i + 1
+      } else if c == 34 {
+        in_quote = true
+        i = i + 1
+      } else if c == 35 {
+        break
+      } else if c == 123 {
+        brace_depth = brace_depth + 1
+        i = i + 1
+      } else if c == 125 {
+        if brace_depth > 0 {
+          brace_depth = brace_depth - 1
+        }
+        if brace_depth == 0 {
+          in_safe_data = false
+        }
+        i = i + 1
+      } else if c == 37 || c == 64 || c == 58 {
+        i = i + 1
+        while i < lim && sd_is_ident_char(text.code_unit_at(i)) {
+          i = i + 1
+        }
+      } else if (c == 100 || c == 115) && i + 1 < lim && text.code_unit_at(i + 1) == 95 {
+        i = sd_skip_float_tok(text, i, lim)
+      } else if sd_is_alpha_start(c) {
+        i = i + 1
+        while i < lim && sd_is_ident_char(text.code_unit_at(i)) {
+          i = i + 1
+        }
+      } else if c == 36 {
+        if i + 1 < lim && text.code_unit_at(i + 1) == 34 {
+          let q0 = i + 2
+          let mut qi = q0
+          let mut q_esc = false
+          let mut has_bs = false
+          while qi < lim {
+            let qc = text.code_unit_at(qi)
+            if q_esc {
+              q_esc = false
+            } else if qc == 92 {
+              q_esc = true
+              has_bs = true
+            } else if qc == 34 {
+              break
+            }
+            qi = qi + 1
+          }
+          if has_bs || qi >= lim {
+            return true
+          }
+          let qname = "$" + sd_slice(text, q0, qi, ascii)
+          unsafe_addrs.set(qname, true)
+          i = qi + 1
+        } else {
+          let s0 = i
+          i = i + 1
+          while i < lim && sd_is_ident_char(text.code_unit_at(i)) {
+            i = i + 1
+          }
+          if i > s0 + 1 {
+            let sym = sd_slice(text, s0, i, ascii)
+            if fn_names.contains(sym) && !unsafe_addrs.contains(sym) {
+              let safe_use = if sd_is_direct_call_sym(text, ts, te, s0, i) {
+                true
+              } else if !allow_pion_internal_addrs {
+                false
+              } else if is_raw_seg {
+                in_safe_data && sd_is_internal_code_sym(sym)
+              } else {
+                sd_is_safe_internal_fn_use(text, ascii, ts, te, s0, i, sym, last_clo_alloc_dst)
+              }
+              if !safe_use {
+                unsafe_addrs.set(sym, true)
+              }
+            }
+          }
+        }
+      } else {
+        i = i + 1
+      }
+    }
+    if brace_depth == 0 {
+      in_safe_data = false
+    }
+    if allow_pion_internal_addrs && !is_raw_seg && !in_quote && te > ts {
+      last_clo_alloc_dst = sd_extract_clo_alloc_dst(text, ts, te, ascii)
+    } else if !is_raw_seg {
+      last_clo_alloc_dst = ""
+    }
+    pos = next_pos
+  }
+  false
+}
+
+///|
+/// Lexer-aware global `$sym` rewriter with L1 Bloom pre-filter: skips `"..."`
+/// strings and `#...` comments, matches QBE token boundaries (`vendor/qbe/parse.c`),
+/// avoids allocating slices for non-aliased symbols, and stays zero-copy when unchanged.
+fn sd_rewrite_syms(
+  text : String,
+  ascii : Bool,
+  aliases : Map[String, String],
+  bloom : Array[Int],
+) -> (String, Bool) {
+  let n = text.length()
+  if n == 0 || aliases.length() == 0 {
+    return (text, false)
+  }
+  let mut in_quote = false
+  let mut escaped = false
+  let mut in_comment = false
+  let mut changed = false
+  let mut last_emit = 0
+  let out = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if in_comment {
+      if c == 10 {
+        in_comment = false
+      }
+      i = i + 1
+    } else if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+      i = i + 1
+    } else if c == 34 {
+      in_quote = true
+      i = i + 1
+    } else if c == 35 {
+      in_comment = true
+      i = i + 1
+    } else if c == 37 || c == 64 || c == 58 {
+      i = i + 1
+      while i < n && sd_is_ident_char(text.code_unit_at(i)) {
+        i = i + 1
+      }
+    } else if (c == 100 || c == 115) && i + 1 < n && text.code_unit_at(i + 1) == 95 {
+      i = sd_skip_float_tok(text, i, n)
+    } else if sd_is_alpha_start(c) {
+      i = i + 1
+      while i < n && sd_is_ident_char(text.code_unit_at(i)) {
+        i = i + 1
+      }
+    } else if c == 36 {
+      let s0 = i
+      let mut h : Int64 = (1469598103934665603L ^ 36L) * 1099511628211L
+      i = i + 1
+      while i < n {
+        let nc = text.code_unit_at(i)
+        if !sd_is_ident_char(nc) {
+          break
+        }
+        h = (h ^ nc.to_int64()) * 1099511628211L
+        i = i + 1
+      }
+      if i > s0 + 1 && sd_bloom_may_contain(bloom, h) {
+        let sym = sd_slice(text, s0, i, ascii)
+        match aliases.get(sym) {
+          Some(canon) => {
+            if s0 > last_emit {
+              out.write_string(sd_slice(text, last_emit, s0, ascii))
+            }
+            out.write_string(canon)
+            last_emit = i
+            changed = true
+          }
+          None => ()
+        }
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  if !changed {
+    return (text, false)
+  }
+  if last_emit < n {
+    out.write_string(sd_slice(text, last_emit, n, ascii))
+  }
+  (out.to_string(), true)
+}
+
+///|
+fn sd_resolve_alias(aliases : Map[String, String], sym : String) -> String {
+  let mut cur = sym
+  let mut steps = 0
+  while steps < 16 {
+    match aliases.get(cur) {
+      Some(next) => {
+        if next == cur {
+          return cur
+        }
+        cur = next
+        steps = steps + 1
+      }
+      None => return cur
+    }
+  }
+  cur
+}
+
+///|
+/// General QBE-sound intra-module identical-function deduplication: never folds
+/// any function whose address is taken outside direct `call $fn(` sites.
+pub fn dedup_native_ssa(ssa : String) -> String {
+  dedup_native_ssa_impl(ssa, false)
+}
+
+///|
+/// Pion-emitter intra-module identical-function deduplication: additionally
+/// folds Pion's opaque closure, fn-wrapper, dyn-wrapper, and freeze bodies
+/// whose code pointers live only in closure envs, vtables, or `pion_scope_spawn`
+/// and are never compared directly by Pion semantics.
+pub fn dedup_pion_native_ssa(ssa : String) -> String {
+  dedup_native_ssa_impl(ssa, true)
+}
+
+///|
+fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> String {
+  let n = ssa.length()
+  if n == 0 {
+    return ssa
+  }
+
+  let segs : Array[SdSeg] = []
+  let funcs : Array[SdFunc] = []
+  let fn_name_count : Map[String, Int] = Map::new()
+  let mut raw_start = 0
+  let mut pos = 0
+  let mut in_quote = false
+  let mut escaped = false
+  let mut brace_depth = 0
+  let mut pending_linkage = false
+
+  while pos < n {
+    let line_start = pos
+    let mut line_end = pos
+    while line_end < n && ssa.code_unit_at(line_end) != 10 {
+      line_end = line_end + 1
+    }
+    let next_pos = if line_end < n { line_end + 1 } else { n }
+    let was_top = !in_quote && brace_depth == 0
+    let is_hdr = was_top && irc_is_fn_hdr_range(ssa, line_start, line_end)
+    let (nq, ne, nd, n_braces) = irc_scan_line_lex(
+      ssa,
+      line_start,
+      next_pos,
+      in_quote,
+      escaped,
+      brace_depth,
+    )
+    in_quote = nq
+    escaped = ne
+    brace_depth = nd
+
+    if is_hdr {
+      let had_pending = pending_linkage
+      pending_linkage = false
+      if brace_depth == 0 {
+        pos = next_pos
+        continue
+      }
+      let body_start = next_pos
+      let mut cur = body_start
+      let mut body_end = n
+      let mut close_end = n
+      let mut fn_end = n
+      let mut body_ascii = true
+      let mut has_dollar = false
+      let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
+      while cur < n {
+        let ls = cur
+        let mut le = cur
+        let mut plain = !in_quote
+        while le < n {
+          let b = ssa.code_unit_at(le)
+          if b == 10 {
+            break
+          }
+          if b >= 128 {
+            body_ascii = false
+          }
+          if b == 36 {
+            has_dollar = true
+          }
+          if b == 34 || b == 35 || b == 123 || b == 125 {
+            plain = false
+          }
+          le = le + 1
+        }
+        let np = if le < n { le + 1 } else { n }
+        if !in_quote && !plain && brace_depth == 1 && irc_is_close_brace_range(ssa, ls, le) {
+          brace_depth = 0
+          body_end = ls
+          close_end = le
+          fn_end = np
+          break
+        }
+        if !plain {
+          let (bq, be, bd, b_braces) = irc_scan_line_lex(
+            ssa,
+            ls,
+            np,
+            in_quote,
+            escaped,
+            brace_depth,
+          )
+          in_quote = bq
+          escaped = be
+          brace_depth = bd
+          if in_quote || b_braces > 0 {
+            has_unclean = true
+          }
+        }
+        if !in_quote && brace_depth == 0 {
+          fn_end = np
+          break
+        }
+        cur = np
+      }
+      if !had_pending && !has_unclean && brace_depth == 0 && body_end <= close_end && close_end <= fn_end {
+        let hdr_line = irc_slice(ssa, line_start, line_end)
+        let (ok, is_export, ret_abi, fname, param_tys, param_names) = sd_parse_fn_header(hdr_line)
+        if ok {
+          if line_start > raw_start {
+            let r_ascii = sd_check_ascii(ssa, raw_start, line_start)
+            segs.push(SdSeg::{
+              is_fn: false,
+              fn_idx: -1,
+              raw: sd_slice(ssa, raw_start, line_start, r_ascii),
+              raw_ascii: r_ascii,
+            })
+          }
+          let body = sd_slice(ssa, body_start, body_end, body_ascii)
+          let close_line = irc_slice(ssa, body_end, fn_end)
+          let prot = sd_is_protected_sym(fname) || sd_body_has_forbidden_op(body, body_ascii)
+          // Never fold local functions into `export` symbols (protects ELF shared-lib interposition).
+          let eligible_target = !prot && !is_export
+          let eligible_drop = !prot && !is_export
+          let bkey = if eligible_target {
+            sd_bucket_key(ret_abi, param_tys, body)
+          } else {
+            0L
+          }
+          let prev_cnt = match fn_name_count.get(fname) {
+            Some(c) => c
+            None => 0
+          }
+          fn_name_count.set(fname, prev_cnt + 1)
+          let fi = funcs.length()
+          let si = segs.length()
+          funcs.push(SdFunc::{
+            seg_idx: si,
+            name: fname,
+            ret_abi: ret_abi,
+            param_tys: param_tys,
+            param_names: param_names,
+            hdr_line: hdr_line,
+            body: body,
+            body_ascii: body_ascii,
+            has_dollar: has_dollar,
+            close_line: close_line,
+            is_export: is_export,
+            eligible_drop: eligible_drop,
+            eligible_target: eligible_target,
+            bkey: bkey,
+            cached_fp: "",
+            dropped: false,
+            dirty: true,
+          })
+          segs.push(SdSeg::{ is_fn: true, fn_idx: fi, raw: "", raw_ascii: true })
+          raw_start = fn_end
+          pos = fn_end
+          continue
+        }
+      }
+      pos = fn_end
+    } else {
+      if was_top && !sd_line_is_blank_or_comment(ssa, line_start, line_end) {
+        if sd_is_standalone_linkage_line(ssa, line_start, line_end) {
+          pending_linkage = true
+        } else {
+          pending_linkage = false
+        }
+      }
+      pos = next_pos
+    }
+  }
+  if raw_start < n {
+    let r_ascii = sd_check_ascii(ssa, raw_start, n)
+    segs.push(SdSeg::{
+      is_fn: false,
+      fn_idx: -1,
+      raw: sd_slice(ssa, raw_start, n, r_ascii),
+      raw_ascii: r_ascii,
+    })
+  }
+  if funcs.length() < 2 {
+    return ssa
+  }
+
+  // Protect any function whose address is observably taken or referenced via `$"..."`.
+  let unsafe_addrs : Map[String, Bool] = Map::new()
+  let mut si_scan = 0
+  while si_scan < segs.length() {
+    let seg = segs[si_scan]
+    if seg.is_fn {
+      let f = funcs[seg.fn_idx]
+      if f.has_dollar {
+        if sd_scan_unsafe_addrs(
+          f.body,
+          f.body_ascii,
+          false,
+          allow_pion_internal_addrs,
+          fn_name_count,
+          unsafe_addrs,
+        ) {
+          return ssa
+        }
+      }
+    } else if seg.raw.contains("$") {
+      if sd_scan_unsafe_addrs(
+        seg.raw,
+        seg.raw_ascii,
+        true,
+        allow_pion_internal_addrs,
+        fn_name_count,
+        unsafe_addrs,
+      ) {
+        return ssa
+      }
+    }
+    si_scan = si_scan + 1
+  }
+  let mut fi = 0
+  while fi < funcs.length() {
+    let f = funcs[fi]
+    if unsafe_addrs.contains(f.name) {
+      f.eligible_drop = false
+      f.eligible_target = false
+    }
+    fi = fi + 1
+  }
+
+  let bucket_cnt : Map[Int64, Int] = Map::new()
+  fi = 0
+  while fi < funcs.length() {
+    let f = funcs[fi]
+    let dup_name = match fn_name_count.get(f.name) {
+      Some(c) => c > 1
+      None => false
+    }
+    if f.eligible_target && !dup_name {
+      let prev = match bucket_cnt.get(f.bkey) {
+        Some(c) => c
+        None => 0
+      }
+      bucket_cnt.set(f.bkey, prev + 1)
+    }
+    fi = fi + 1
+  }
+
+  let all_aliases : Map[String, String] = Map::new()
+  let mut total_merged = 0
+  let mut round = 0
+  while round < 6 {
+    let bucket_dirty : Map[Int64, Bool] = Map::new()
+    fi = 0
+    while fi < funcs.length() {
+      let f = funcs[fi]
+      if !f.dropped && f.eligible_target && (round == 0 || f.dirty) {
+        let bcnt = match bucket_cnt.get(f.bkey) {
+          Some(c) => c
+          None => 0
+        }
+        if bcnt > 1 {
+          bucket_dirty.set(f.bkey, true)
+        }
+      }
+      fi = fi + 1
+    }
+    if bucket_dirty.length() == 0 {
+      break
+    }
+
+    let seen_fp : Map[String, String] = Map::new()
+    let round_aliases : Map[String, String] = Map::new()
+    let round_bloom = sd_bloom_new()
+    let mut merged = 0
+
+    fi = 0
+    while fi < funcs.length() {
+      let f = funcs[fi]
+      if !f.dropped && f.eligible_drop && bucket_dirty.contains(f.bkey) {
+        let dup_name = match fn_name_count.get(f.name) {
+          Some(c) => c > 1
+          None => false
+        }
+        if !dup_name {
+          let fp = sd_fingerprint(f)
+          f.dirty = false
+          match seen_fp.get(fp) {
+            Some(canon) => {
+              round_aliases.set(f.name, canon)
+              sd_bloom_add(round_bloom, f.name)
+              all_aliases.set(f.name, canon)
+              f.dropped = true
+              merged = merged + 1
+            }
+            None => seen_fp.set(fp, f.name)
+          }
+        }
+      }
+      fi = fi + 1
+    }
+
+    if merged == 0 {
+      break
+    }
+    total_merged = total_merged + merged
+
+    fi = 0
+    while fi < funcs.length() {
+      let f = funcs[fi]
+      if !f.dropped {
+        if f.has_dollar {
+          let (nb, chg) = sd_rewrite_syms(f.body, f.body_ascii, round_aliases, round_bloom)
+          if chg {
+            f.body = nb
+            f.cached_fp = ""
+          }
+          f.dirty = chg
+        } else {
+          f.dirty = false
+        }
+      }
+      fi = fi + 1
+    }
+    round = round + 1
+  }
+
+  if total_merged == 0 {
+    return ssa
+  }
+
+  let final_aliases : Map[String, String] = Map::new()
+  let final_bloom = sd_bloom_new()
+  fi = 0
+  while fi < funcs.length() {
+    let f = funcs[fi]
+    if f.dropped {
+      final_aliases.set(f.name, sd_resolve_alias(all_aliases, f.name))
+      sd_bloom_add(final_bloom, f.name)
+    }
+    fi = fi + 1
+  }
+
+  let out = StringBuilder()
+  let mut si = 0
+  while si < segs.length() {
+    let seg = segs[si]
+    if seg.is_fn {
+      let f = funcs[seg.fn_idx]
+      if !f.dropped {
+        out.write_string(f.hdr_line)
+        out.write_char('\n')
+        out.write_string(f.body)
+        out.write_string(f.close_line)
+      }
+    } else {
+      let (nr, _) = sd_rewrite_syms(seg.raw, seg.raw_ascii, final_aliases, final_bloom)
+      out.write_string(nr)
+    }
+    si = si + 1
+  }
+  out.to_string()
+}
