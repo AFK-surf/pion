@@ -229,6 +229,7 @@ pub struct QbeGen {
   slot_drop_seen : Map[String, String]
   fn_wrappers : Array[QbeFnWrapper]
   fn_wrapper_seen : Map[String, Bool]
+  fn_val_hdr_seen : Map[String, Bool]
   dyn_vtable_seen : Map[String, Bool]
   i32_literal_tables : Array[String]
   mut i32_literal_next_id : Int
@@ -27653,6 +27654,7 @@ fn qbe_new_for_target_name(
     slot_drop_seen: Map([]),
     fn_wrappers: [],
     fn_wrapper_seen: Map([]),
+    fn_val_hdr_seen: Map([]),
     dyn_vtable_seen: Map([]),
     i32_literal_tables: [],
     i32_literal_next_id: 0,
@@ -28445,16 +28447,17 @@ fn qbe_emit_extern_fn_value(
   wrap_name : String,
 ) -> QbeVal {
   let wrap_sym = "$pion_" + g.pkg_prefix + "wrap_" + wrap_kind + "_" + wrap_name
+  let target_sym = "$" + einfo.decl.c_symbol
   let wrap = qbe_register_fn_wrapper(
     g,
     wrap_sym,
-    "$" + einfo.decl.c_symbol,
+    target_sym,
     einfo.param_tys,
     einfo.ret_ty,
     [],
     true,
   )
-  qbe_alloc_fn_value(g, wrap, [], TFn(einfo.param_tys, einfo.ret_ty))
+  qbe_alloc_fn_value(g, wrap, target_sym, [], TFn(einfo.param_tys, einfo.ret_ty))
 }
 
 ///|
@@ -28536,7 +28539,7 @@ fn qbe_emit_fn_value(
       [],
       false,
     )
-    return qbe_alloc_fn_value(g, wrap, env_regs, TFn(mptys, mret))
+    return qbe_alloc_fn_value(g, wrap, mono.sym, env_regs, TFn(mptys, mret))
   }
   let flags : Array[String] = []
   let key = StringBuilder()
@@ -28580,17 +28583,47 @@ fn qbe_emit_fn_value(
     vptys.push(subst_ty(finfo.param_tys[i], subst))
     i = i + 1
   }
-  qbe_alloc_fn_value(g, wrap, env_regs, TFn(vptys, subst_ty(finfo.ret_ty, subst)))
+  qbe_alloc_fn_value(g, wrap, base_sym, env_regs, TFn(vptys, subst_ty(finfo.ret_ty, subst)))
 }
 
 ///|
 /// Boxes `wrap` (plus the captured `%tp_*` flags in `env_regs`) as a closure.
+/// When `env_regs` is empty, reuses a single deduplicated static immortal
+/// closure header (`$__pion_clo_env_fn_<wrap>_hdr`) carrying `PION_FLAG_NAMED_FN`
+/// (`0x8000` -> flags `h 32771`) and the canonical target symbol `canon_target`
+/// at payload offset +8 so repeated references avoid heap allocation/RC and
+/// `physical_equal` holds both within and across packages/units.
 fn qbe_alloc_fn_value(
   g : QbeGen,
   wrap : String,
+  canon_target : String,
   env_regs : Array[String],
   ty : Ty,
 ) -> QbeVal {
+  if env_regs.length() == 0 {
+    let wstem = if wrap.length() > 0 && str_code_at(wrap, 0) == 36 {
+      slice_str(wrap, 1, wrap.length())
+    } else {
+      wrap
+    }
+    let hdr_sym = "$__pion_clo_env_fn_" + wstem + "_hdr"
+    if !g.verify_mono_in_progress && !g.fn_val_hdr_seen.contains(hdr_sym) {
+      g.fn_val_hdr_seen.set(hdr_sym, true)
+      g.clo_env_consts.push(
+        "data " +
+        hdr_sym +
+        " = align 8 { w 0, w 0, w 1, h 6, h 32771, l 0, l " +
+        wrap +
+        ", l " +
+        canon_target +
+        " }\n",
+      )
+    }
+    let clo = qbe_tmp(g)
+    qbe_emit(g, clo + " =l add " + hdr_sym + ", 24")
+    g.immortal_regs.set(clo, true)
+    return qval(clo, ty)
+  }
   let clo = qbe_tmp(g)
   qbe_emit(
     g,
@@ -50536,7 +50569,77 @@ fn qbe_emit_expr_inner(
             } else {
               let ll = qbe_as_l(g, lv)
               let rl = qbe_as_l(g, rv)
-              qbe_emit(g, cw + " =w ceql " + ll + ", " + rl)
+              let fn_peq_flag = match rty {
+                TFn(_, _) => "1"
+                TParam(_) => qbe_is_obj_flag(g, rty)
+                _ => "0"
+              }
+              if fn_peq_flag == "0" {
+                qbe_emit(g, cw + " =w ceql " + ll + ", " + rl)
+              } else {
+                // Pointer-equality fast path (identical pointers return 1 before
+                // any header loads; non-TFn/non-TParam types emit a single ceql
+                // above). Slow path: when pointers differ and both are non-null
+                // objects carrying PION_FLAG_NAMED_FN (0x8000 at header offset
+                // -10), compare their canonical target function symbols at +8.
+                let slot = qbe_alloc_slot4(g)
+                let eq0 = qbe_tmp(g)
+                let l_chk = qbe_lbl(g, "peq_fn_chk")
+                let l_nn_r = qbe_lbl(g, "peq_fn_nnr")
+                let l_fl_l = qbe_lbl(g, "peq_fn_fll")
+                let l_fl_r = qbe_lbl(g, "peq_fn_flr")
+                let l_cmp = qbe_lbl(g, "peq_fn_cmp")
+                let l_done = qbe_lbl(g, "peq_fn_done")
+                qbe_emit(g, eq0 + " =w ceql " + ll + ", " + rl)
+                qbe_emit(g, "storew " + eq0 + ", " + slot)
+                qbe_emit_term(g, "jnz " + eq0 + ", " + l_done + ", " + l_chk)
+                qbe_emit_lbl(g, l_chk)
+                if fn_peq_flag != "1" {
+                  let l_obj = qbe_lbl(g, "peq_fn_obj")
+                  let is_obj = qbe_tmp(g)
+                  qbe_emit(g, is_obj + " =w cnel " + fn_peq_flag + ", 0")
+                  qbe_emit_term(g, "jnz " + is_obj + ", " + l_obj + ", " + l_done)
+                  qbe_emit_lbl(g, l_obj)
+                }
+                let l_nz = qbe_tmp(g)
+                qbe_emit(g, l_nz + " =w cnel " + ll + ", 0")
+                qbe_emit_term(g, "jnz " + l_nz + ", " + l_nn_r + ", " + l_done)
+                qbe_emit_lbl(g, l_nn_r)
+                let r_nz = qbe_tmp(g)
+                qbe_emit(g, r_nz + " =w cnel " + rl + ", 0")
+                qbe_emit_term(g, "jnz " + r_nz + ", " + l_fl_l + ", " + l_done)
+                qbe_emit_lbl(g, l_fl_l)
+                let fa_p = qbe_tmp(g)
+                let fa = qbe_tmp(g)
+                let fa_m = qbe_tmp(g)
+                qbe_emit(g, fa_p + " =l sub " + ll + ", 10")
+                qbe_emit(g, fa + " =w loaduh " + fa_p)
+                qbe_emit(g, fa_m + " =w and " + fa + ", 32768")
+                qbe_emit_term(g, "jnz " + fa_m + ", " + l_fl_r + ", " + l_done)
+                qbe_emit_lbl(g, l_fl_r)
+                let fb_p = qbe_tmp(g)
+                let fb = qbe_tmp(g)
+                let fb_m = qbe_tmp(g)
+                qbe_emit(g, fb_p + " =l sub " + rl + ", 10")
+                qbe_emit(g, fb + " =w loaduh " + fb_p)
+                qbe_emit(g, fb_m + " =w and " + fb + ", 32768")
+                qbe_emit_term(g, "jnz " + fb_m + ", " + l_cmp + ", " + l_done)
+                qbe_emit_lbl(g, l_cmp)
+                let ta_p = qbe_tmp(g)
+                let ta = qbe_tmp(g)
+                let tb_p = qbe_tmp(g)
+                let tb = qbe_tmp(g)
+                let ct = qbe_tmp(g)
+                qbe_emit(g, ta_p + " =l add " + ll + ", 8")
+                qbe_emit(g, ta + " =l loadl " + ta_p)
+                qbe_emit(g, tb_p + " =l add " + rl + ", 8")
+                qbe_emit(g, tb + " =l loadl " + tb_p)
+                qbe_emit(g, ct + " =w ceql " + ta + ", " + tb)
+                qbe_emit(g, "storew " + ct + ", " + slot)
+                qbe_emit_term(g, "jmp " + l_done)
+                qbe_emit_lbl(g, l_done)
+                qbe_emit(g, cw + " =w loaduw " + slot)
+              }
             }
             if !la.borrowed {
               qbe_rc_dec(g, lv.reg, lv.ty)
@@ -66828,7 +66931,8 @@ fn qbe_canon_norm_ssa(ssa : String) -> String {
             out.write_string(r)
           }
         }
-      } else if starts_with_str(tok, "$__pion_clo_env_") {
+      } else if starts_with_str(tok, "$__pion_clo_env_") &&
+        !starts_with_str(tok, "$__pion_clo_env_fn_") {
         match emap.get(tok) {
           Some(r) => out.write_string(r)
           None => {

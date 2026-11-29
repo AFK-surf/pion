@@ -22596,3 +22596,304 @@ test "deferred_gcall_cross_pkg_array_if_match_ssa_and_wasm" {
     pass = pass + 1
   }
 }
+
+///|
+fn fnval_noop_a() -> Unit {
+  ()
+}
+
+///|
+fn fnval_noop_b() -> Unit {
+  ()
+}
+
+///|
+fn fnval_fill(a : String, b : Array[(String, String)]) -> String {
+  if b.length() > 0 { b[0].0 } else { a }
+}
+
+///|
+fn fnval_fill_other(a : String, b : Array[(String, String)]) -> String {
+  if b.length() > 0 { b[0].0 } else { a }
+}
+
+///|
+struct FnValBox {
+  v : Int
+}
+
+///|
+enum FnValUnitMode {
+  FvA
+  FvB
+}
+
+///|
+enum FnValNiche {
+  FvEmpty
+  FvHold(String)
+}
+
+///|
+fn FnValBox::mk(x : Int) -> FnValBox {
+  FnValBox::{ v: x }
+}
+
+///|
+fn FnValBox::mk2(x : Int) -> FnValBox {
+  FnValBox::{ v: x }
+}
+
+///|
+fn fnval_id[T](x : T) -> T {
+  x
+}
+
+///|
+fn fnval_wrap_peq(
+  f : (String, Array[(String, String)]) -> String,
+  g : (String, Array[(String, String)]) -> String,
+) -> Bool {
+  physical_equal(f, g)
+}
+
+///|
+fn fnval_poly_peq[T](a : T, b : T) -> Bool {
+  physical_equal(a, b)
+}
+
+///|
+test "fn_value_physical_equal_runtime_exec" {
+  // 1. Direct & stored references to top-level named functions share identity.
+  assert_true(fnval_wrap_peq(fnval_fill, fnval_fill), "direct fnval_fill == fnval_fill")
+  assert_true(!fnval_wrap_peq(fnval_fill, fnval_fill_other), "distinct fns with identical body != ")
+  let mut r = fnval_fill
+  assert_true(physical_equal(fnval_fill, r), "stored fnval_fill == fnval_fill")
+  assert_eq(r("ok", []), "ok")
+  r = fnval_fill_other
+  assert_true(!physical_equal(fnval_fill, r), "reassigned fnval_fill != fnval_fill_other")
+  assert_true(physical_equal(fnval_fill_other, r), "reassigned fnval_fill_other == r")
+
+  // 2. Unit-returning named functions & polymorphic `physical_equal[T]`
+  //    (also exercises scalar Int & null-niche Option[String] through poly T).
+  let u1 : () -> Unit = fnval_noop_a
+  let u2 : () -> Unit = fnval_noop_a
+  let u3 : () -> Unit = fnval_noop_b
+  assert_true(physical_equal(u1, u2), "noop_a == noop_a")
+  assert_true(fnval_poly_peq(u1, u2), "poly physical_equal(noop_a, noop_a)")
+  assert_true(!physical_equal(u1, u3), "noop_a != noop_b")
+  assert_true(!fnval_poly_peq(u1, u3), "poly physical_equal(noop_a, noop_b) == false")
+  assert_true(fnval_poly_peq(42, 42), "poly physical_equal(42, 42)")
+  assert_true(!fnval_poly_peq(42, 43), "poly physical_equal(42, 43) == false")
+  let opt_none : Option[String] = None
+  let opt_some : Option[String] = Some("hi")
+  assert_true(fnval_poly_peq(opt_none, opt_none), "poly physical_equal(None, None)")
+  assert_true(!fnval_poly_peq(opt_none, opt_some), "poly physical_equal(None, Some) == false")
+  assert_true(!fnval_poly_peq(opt_some, opt_none), "poly physical_equal(Some, None) == false")
+  let ue_none : Option[FnValUnitMode] = None
+  let ue_a : Option[FnValUnitMode] = Some(FvA)
+  let ue_b : Option[FnValUnitMode] = Some(FvB)
+  assert_true(fnval_poly_peq(ue_a, ue_a), "poly Option[UnitEnum] Some(A) == Some(A)")
+  assert_true(!fnval_poly_peq(ue_a, ue_b), "poly Option[UnitEnum] Some(A) != Some(B)")
+  assert_true(!fnval_poly_peq(ue_none, ue_a), "poly Option[UnitEnum] None != Some(A)")
+  let ne_empty : FnValNiche = FvEmpty
+  let ne_h1 : FnValNiche = FvHold("a")
+  let ne_h2 : FnValNiche = FvHold("a")
+  assert_true(fnval_poly_peq(ne_empty, ne_empty), "poly NicheEnum Empty == Empty")
+  assert_true(!fnval_poly_peq(ne_empty, ne_h1), "poly NicheEnum Empty != Hold")
+  assert_true(fnval_poly_peq(ne_h1, ne_h1), "poly NicheEnum Hold == self")
+  assert_true(!fnval_poly_peq(ne_h1, ne_h2), "poly NicheEnum distinct Hold != Hold")
+  let sb1 = FnValBox::{ v: 9 }
+  let sb2 = FnValBox::{ v: 9 }
+  assert_true(fnval_poly_peq(sb1, sb1), "poly struct self == self")
+  assert_true(!fnval_poly_peq(sb1, sb2), "poly distinct structs != ")
+  u1()
+
+  // 3. Static inherent methods preserve identity.
+  let m1 : (Int) -> FnValBox = FnValBox::mk
+  let m2 : (Int) -> FnValBox = FnValBox::mk
+  let m3 : (Int) -> FnValBox = FnValBox::mk2
+  assert_true(physical_equal(m1, m2), "FnValBox::mk == FnValBox::mk")
+  assert_true(!physical_equal(m1, m3), "FnValBox::mk != FnValBox::mk2")
+  assert_eq(m1(42).v, 42)
+
+  // 4. Generic top-level fn values instantiated at the same type share static header.
+  let g1 : (String) -> String = fnval_id
+  let g2 : (String) -> String = fnval_id
+  assert_true(physical_equal(g1, g2), "fnval_id[String] == fnval_id[String]")
+  assert_eq(g1("hi"), "hi")
+
+  // 5. Distinct anonymous & capturing closures stay distinct from each other and named fns.
+  let c1 = fn(x : Int) -> Int { x + 1 }
+  let c2 = fn(x : Int) -> Int { x + 1 }
+  assert_true(physical_equal(c1, c1), "c1 == c1")
+  assert_true(!physical_equal(c1, c2), "distinct anonymous closures must not be physical_equal")
+  let k = 10
+  let cap = fn(x : Int) -> Int { x + k }
+  assert_true(physical_equal(cap, cap), "capturing closure == itself")
+  assert_true(!physical_equal(cap, c1), "capturing closure != anon closure")
+  assert_eq(c1(5) + c2(6) + cap(1), 24)
+}
+
+///|
+test "fn_value_canonical_hdr_multi_pkg_unit_and_wasm" {
+  // 1. Single-package SSA: zero heap allocation for zero-capture named fn values,
+  //    deduplicated static immortal header with PION_FLAG_NAMED_FN (32771) and
+  //    canonical target at slot +8, zero RC ops after inline_rc, and ssa_dedup
+  //    pins distinct named fns with identical bodies.
+  let single_src =
+    #|fn noop_a() -> Unit { () }
+    #|fn noop_b() -> Unit { () }
+    #|fn my_wrap_fn_a() -> Unit { () }
+    #|fn my_wrap_fn_b() -> Unit { () }
+    #|fn check_pair(a : () -> Unit, b : () -> Unit) -> Bool {
+    #|  physical_equal(a, b)
+    #|}
+    #|pub fn run() -> Bool {
+    #|  check_pair(noop_a, noop_a) &&
+    #|  !check_pair(noop_a, noop_b) &&
+    #|  !check_pair(my_wrap_fn_a, my_wrap_fn_b)
+    #|}
+  let scr = check_source_files_full("fnval_single", ["main.pion"], [single_src])
+  assert_true(scr.diagnostics.length() == 0, check_result_to_json(scr.diagnostics))
+  let single_ssa = emit_qbe_package_with_tc(scr.pkg, scr.tc, true).ssa
+  let run_s = p18_find_from(single_ssa, "function l $pion_fn_run(", 0)
+  let run_e = p18_find_from(single_ssa, "\n}", run_s)
+  assert_true(run_s >= 0 && run_e > run_s, single_ssa)
+  let alloc_pos = p18_find_from(single_ssa, "$pion_alloc(", run_s)
+  assert_true(alloc_pos < 0 || alloc_pos > run_e, single_ssa)
+  assert_true(
+    single_ssa.contains("data $__pion_clo_env_fn_pion_wrap_lf_noop_a_hdr = align 8 { w 0, w 0, w 1, h 6, h 32771, l 0, l $pion_wrap_lf_noop_a, l $pion_fn_noop_a }"),
+    single_ssa,
+  )
+  let opt_single = inline_pion_native_rc_ssa_opts(single_ssa, 0)
+  let opt_s = p18_find_from(opt_single, "function l $pion_fn_run(", 0)
+  let opt_e = p18_find_from(opt_single, "\n}", opt_s)
+  let opt_rc = p18_find_from(opt_single, "$pion_rc_", opt_s)
+  assert_true(opt_s >= 0 && (opt_rc < 0 || opt_rc > opt_e), opt_single)
+  // ssa_dedup must NOT fold $pion_fn_noop_b into $pion_fn_noop_a or
+  // $pion_fn_my_wrap_fn_b into $pion_fn_my_wrap_fn_a because both appear in
+  // static named-fn closure headers.
+  assert_true(opt_single.contains("l $pion_fn_noop_a }"), opt_single)
+  assert_true(opt_single.contains("l $pion_fn_noop_b }"), opt_single)
+  assert_true(opt_single.contains("l $pion_fn_my_wrap_fn_a }"), opt_single)
+  assert_true(opt_single.contains("l $pion_fn_my_wrap_fn_b }"), opt_single)
+
+  // qbe_canon_norm_ssa must preserve deterministic `$__pion_clo_env_fn_*` symbols
+  // (so PION_VERIFY_MONO_CANON detects differing fn-value targets) while still
+  // normalizing anonymous closure `$__pion_clo_env_0_hdr` counters.
+  let norm_a = qbe_canon_norm_ssa(
+    " %t0 =l add $__pion_clo_env_fn_pion_wrap_m_lf_h__mono_Int_hdr, 24\n %t1 =l add $__pion_clo_env_0_hdr, 24\n",
+  )
+  let norm_b = qbe_canon_norm_ssa(
+    " %t0 =l add $__pion_clo_env_fn_pion_wrap_m_lf_h__mono_String_hdr, 24\n %t1 =l add $__pion_clo_env_7_hdr, 24\n",
+  )
+  assert_true(norm_a != norm_b, "qbe_canon_norm_ssa must keep distinct $__pion_clo_env_fn_* headers distinct")
+  assert_true(norm_a.contains("$__clo_env_0") && norm_b.contains("$__clo_env_0"), norm_a + "\n" + norm_b)
+
+  // 2. Multi-package: both defining and consumer packages store the exact same
+  //    canonical target symbol at slot +8 with zero eager wrappers emitted for
+  //    unused pub fns (source & .pionstub + Wasm32).
+  let lib_src =
+    #|pub fn noop_leave() -> Unit { () }
+    #|pub fn other_leave() -> Unit { () }
+    #|pub fn unused_pub(x : Int) -> Int { x + 1 }
+    #|fn priv_helper(x : Int) -> Int { x + 1 }
+    #|pub struct S { pub v : Int }
+    #|pub fn S::mk(x : Int) -> S { S::{ v: x } }
+    #|pub fn lib_get_noop() -> () -> Unit { noop_leave }
+    #|pub fn lib_get_priv_generic[T](x : T) -> (Int) -> Int {
+    #|  if x == x { priv_helper } else { priv_helper }
+    #|}
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+  let app_src =
+    #|import "fvlib" as fvlib
+    #|pub fn same_noop() -> Bool {
+    #|  physical_equal(fvlib::noop_leave, fvlib::lib_get_noop()) &&
+    #|  !physical_equal(fvlib::noop_leave, fvlib::other_leave)
+    #|}
+    #|pub fn same_method() -> Bool {
+    #|  let a : (Int) -> fvlib::S = fvlib::S::mk
+    #|  let b : (Int) -> fvlib::S = fvlib::S::mk
+    #|  physical_equal(a, b)
+    #|}
+    #|pub fn same_priv() -> Bool {
+    #|  physical_equal(fvlib::lib_get_priv_generic(1), fvlib::lib_get_priv_generic("a"))
+    #|}
+    #|pub fn main() -> Int {
+    #|  if same_noop() && same_method() && same_priv() { 1 } else { 0 }
+    #|}
+  let lib_cr = check_source_files_with_imports("fvlib", ["fvlib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let lib_ssa = emit_qbe_package_multi(lib_cr.pkg, lib_cr.tc, false, false, []).ssa
+  let noop_sym = "$pion_" + qbe_pkg_prefix_for("fvlib", true) + "fn_noop_leave"
+  let priv_sym = "$pion_" + qbe_pkg_prefix_for("fvlib", true) + "fn_priv_helper"
+  let mk_sym = "$pion_" + qbe_pkg_prefix_for("fvlib", true) + "m_" + qbe_mangle_pair("S", "mk")
+  // Unused pub fn must NOT emit any wrapper or closure header.
+  assert_true(!lib_ssa.contains("unused_pub_hdr"), lib_ssa)
+  assert_true(lib_ssa.contains("h 32771, l 0, l ") && lib_ssa.contains(", l " + noop_sym + " }"), lib_ssa)
+  let stub_txt = emit_pion_stub(lib_cr.pkg)
+  assert_true(stub_txt.length() > 0, "emit_pion_stub must emit non-empty stub for fvlib")
+  let stub_cr = check_source_files_with_imports("fvlib", ["fvlib.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let tcs = [lib_cr.tc, stub_cr.tc]
+  let mut ti = 0
+  while ti < tcs.length() {
+    let app_cr = check_source_files_with_imports(
+      "fvapp",
+      ["fvapp.pion"],
+      [app_src],
+      [imported_pkg_new("fvlib", tcs[ti])],
+      true,
+    )
+    assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+    let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, true, ["fvlib"]).ssa
+    assert_true(app_ssa.contains(", l " + noop_sym + " }"), app_ssa)
+    assert_true(app_ssa.contains(", l " + priv_sym + " }"), app_ssa)
+    assert_true(app_ssa.contains(", l " + mk_sym + " }"), app_ssa)
+    let wasm_parsed = wasm_dedup_module(
+      wasm_parse_ssa_live_units([lib_ssa, app_ssa], fn(_s : String) -> Unit { () }),
+    )
+    let mut saw_noop_wasm = false
+    let mut saw_other_wasm = false
+    let mut wfi = 0
+    while wfi < wasm_parsed.funcs.length() {
+      let wfn = wasm_parsed.funcs[wfi].name
+      if wfn.ends_with("fn_noop_leave") {
+        saw_noop_wasm = true
+      }
+      if wfn.ends_with("fn_other_leave") {
+        saw_other_wasm = true
+      }
+      wfi = wfi + 1
+    }
+    assert_true(
+      saw_noop_wasm && saw_other_wasm,
+      "wasm dedup must pin distinct identical-body named fn values",
+    )
+    let wasm = emit_wasm_from_ssa_units([lib_ssa, app_ssa])
+    assert_true(wasm.length() > 8, "multi-package wasm32 emission must succeed")
+    ti = ti + 1
+  }
+
+  // 3. Per-unit compilation (2 files in one package): both units record the
+  //    exact same canonical target `$pion_fn_shared_fill` at slot +8.
+  let u0_src =
+    #|fn shared_fill(s : String) -> String { s }
+    #|pub fn from_u0() -> (String) -> String { shared_fill }
+  let u1_src =
+    #|pub fn same_across_units() -> Bool {
+    #|  physical_equal(shared_fill, from_u0())
+    #|}
+  let prep = match cli_prepare_qbe_units("fvunit", ["u0.pion", "u1.pion"], [u0_src, u1_src]) {
+    Ok(p) => p
+    Err(e) => abort("cli_prepare_qbe_units failed: " + e)
+  }
+  let ssa_u0 = emit_qbe_unit(prep, 0, false)
+  let ssa_u1 = emit_qbe_unit(prep, 1, false)
+  assert_true(ssa_u0.contains(", l $pion_fn_shared_fill }"), ssa_u0)
+  assert_true(ssa_u1.contains(", l $pion_fn_shared_fill }"), ssa_u1)
+}

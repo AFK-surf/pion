@@ -1513,6 +1513,41 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
     }
     fi = fi + 1
   }
+  // Pin canonical identity targets stored in static named-fn closure headers
+  // (`__pion_clo_env_fn_*_hdr`, slot +8) so identical-body named functions keep
+  // distinct Wasm table indices under `physical_equal`.
+  let pinned_fn_ids : Map[String, Bool] = Map([])
+  di = 0
+  while di < nd {
+    if live_datas[di] && raw_d_name[di].contains("__pion_clo_env_fn_") {
+      let dssa = units[raw_d_unit[di]]
+      let lb = wasm_find_char_outside_str_range(dssa, 123, raw_d_a[di], raw_d_b[di])
+      if lb >= 0 {
+        let mut p = lb + 1
+        let end_p = raw_d_b[di]
+        let mut last_sym = ""
+        while p < end_p {
+          if dssa.code_unit_at(p) == 36 {
+            let s0 = p + 1
+            let mut s1 = s0
+            while s1 < end_p && wasm_is_sym_char(dssa.code_unit_at(s1)) {
+              s1 = s1 + 1
+            }
+            if s1 > s0 {
+              last_sym = slice_str(dssa, s0, s1)
+            }
+            p = s1
+          } else {
+            p = p + 1
+          }
+        }
+        if last_sym.length() > 0 {
+          pinned_fn_ids.set(last_sym, true)
+        }
+      }
+    }
+    di = di + 1
+  }
   let raw_fn_aliases : Map[String, String] = Map([])
   let raw_seen_fn : Map[String, String] = Map([])
   fi = 0
@@ -1526,6 +1561,7 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
       if lcnt > 1 {
         let fname = raw_f_name[fi]
         let is_root = fname == "main" || fname == "_start" ||
+        pinned_fn_ids.contains(fname) ||
         (raw_f_exp[fi] && (!has_explicit_roots || !wasm_is_internal_mangled_export(fname)))
         if !is_root {
           let ssa = units[raw_f_unit[fi]]
@@ -6987,6 +7023,18 @@ fn wasm_dedup_module(parsed : WasmModuleParsed) -> WasmModuleParsed {
   let has_explicit_roots = wasm_has_explicit_roots(cur_funcs)
   let mut fi = 0
 
+  let pinned_fn_ids : Map[String, Bool] = Map([])
+  di = 0
+  while di < dedup_datas.length() {
+    let dd = dedup_datas[di]
+    if dd.name.contains("__pion_clo_env_fn_") && dd.items.length() >= 8 {
+      let tgt = wasm_extract_sym_name(dd.items[7].raw)
+      if tgt.length() > 0 {
+        pinned_fn_ids.set(tgt, true)
+      }
+    }
+    di = di + 1
+  }
   // Rewrite data aliases into funcs first, then run up to 6 rounds of identical-function dedup
   let mut dirty_funcs : Array[Bool] = []
   let mut round = 0
@@ -7048,7 +7096,8 @@ fn wasm_dedup_module(parsed : WasmModuleParsed) -> WasmModuleParsed {
     fi = 0
     while fi < cur_funcs.length() {
       let f = cur_funcs[fi]
-      let is_root = wasm_is_export_root(f, has_explicit_roots)
+      let is_root = wasm_is_export_root(f, has_explicit_roots) ||
+      pinned_fn_ids.contains(f.name)
       f_is_root.push(is_root)
       if is_root {
         f_bkeys.push(0)
