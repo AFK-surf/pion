@@ -161,9 +161,226 @@ fn rewrite_float_lits_in_is_pat(
   (finish_peeled_tokens(rw_toks), flt_conds)
 }
 
+///| Strip balanced outer grouping parentheses `(pat)` when non-empty and not enclosing a top-level tuple comma.
+fn strip_single_group_parens(tokens : Array[Token], start : Int, end : Int) -> (Int, Int) {
+  let mut ps = start
+  let mut pe = end
+  while ps + 2 < pe && tokens[ps].kind == TokenKind::LParen &&
+  find_matching_delim(tokens, ps) == pe - 1 &&
+  !range_has_top_comma(tokens, ps + 1, pe - 1) {
+    ps = ps + 1
+    pe = pe - 1
+  }
+  (ps, pe)
+}
+
+///| Return true if pattern token range `[start, end)` is a top-level array/slice pattern
+///| (after stripping outer parens and optional trailing `as <ident>`).
+fn pattern_is_top_array_pat(tokens : Array[Token], start : Int, end : Int) -> Bool {
+  let (ps0, pe0) = strip_single_group_parens(tokens, start, end)
+  let mut ps = ps0
+  let mut pe = pe0
+  let top_as = find_top_level_as_kw(tokens, ps, pe)
+  if top_as > ps {
+    let (ps1, pe1) = strip_single_group_parens(tokens, ps, top_as)
+    ps = ps1
+    pe = pe1
+  }
+  ps + 1 < pe && tokens[ps].kind == TokenKind::LBracket && find_matching_delim(tokens, ps) == pe - 1
+}
+
+///| Lower a top-level array/slice pattern `[p0, .. [as rest], s0]` inside an `is`-chain
+///| segment (`guard`/`if`), reusing `expand_is_chain_as_obls` for all element sub-patterns.
+fn lower_is_chain_array_pat(
+  ctx : StageAContext,
+  p_toks : Array[Token],
+  p_s : Int,
+  p_e : Int,
+  orig_tokens : Array[Token],
+  scrut_expr : String,
+  scrut_ty : String,
+  tail_as_obls : Array[(Array[Token], String, Int, Int, String)],
+  segs : Array[(Int, Int)],
+  next_seg_idx : Int,
+  file : String,
+  cont : IsChainCont,
+  fail_expr : String,
+  bound_out : Array[String],
+  bound_seen : Map[String, Bool],
+) -> String {
+  let clean_ty = strip_type_args_sym(scrut_ty.trim())
+  if clean_ty == "String" || clean_ty == "StringView" || clean_ty == "Bytes" || clean_ty == "BytesView" {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      p_toks[p_s].line,
+      p_toks[p_s].col,
+      "array pattern matching on `" + clean_ty + "` in `is`-chain is not supported (only Array/FixedArray/ArrayView)",
+    ))
+  }
+  let is_proven_arr = clean_ty == "Array" || clean_ty == "FixedArray" ||
+  clean_ty == "ArrayView" || clean_ty == "mbt_compat::ArrayView" ||
+  clean_ty == "ArrayBuf" || clean_ty == "mbt_compat::ArrayBuf"
+  let elem_ty = if scrut_ty.length() > 0 { extract_container_value_type(scrut_ty) } else { "" }
+  let cbr = p_e - 1
+  let prefix_ranges : Array[(Int, Int)] = []
+  let suffix_ranges : Array[(Int, Int)] = []
+  let mut has_rest = false
+  let mut seen_rest = false
+  let mut invalid_rest = false
+  let mut rest_as_var = ""
+  let mut ei = p_s + 1
+  while ei < cbr {
+    if p_toks[ei].kind == TokenKind::Comma { ei = ei + 1; continue }
+    let mut ee = ei
+    let mut ed = 0
+    while ee < cbr {
+      let ek = p_toks[ee].kind
+      if ek == TokenKind::LParen || ek == TokenKind::LBracket || ek == TokenKind::LBrace { ed = ed + 1 }
+      else if ek == TokenKind::RParen || ek == TokenKind::RBracket || ek == TokenKind::RBrace { ed = ed - 1 }
+      else if ed == 0 && ek == TokenKind::Comma { break }
+      ee = ee + 1
+    }
+    if ee == ei + 1 && p_toks[ei].kind == TokenKind::DotDot {
+      if seen_rest { invalid_rest = true } else { seen_rest = true; has_rest = true }
+    } else if ee == ei + 2 && p_toks[ei].kind == TokenKind::DotDot &&
+    (p_toks[ei + 1].kind == TokenKind::Ident || p_toks[ei + 1].kind == TokenKind::Underscore) {
+      if seen_rest {
+        invalid_rest = true
+      } else {
+        seen_rest = true
+        has_rest = true
+        if p_toks[ei + 1].kind == TokenKind::Ident && p_toks[ei + 1].raw != "_" {
+          rest_as_var = resolve_ident_in_scope(ctx, p_toks[ei + 1].raw)
+        }
+      }
+    } else if ee == ei + 3 && p_toks[ei].kind == TokenKind::DotDot &&
+    p_toks[ei + 1].kind == TokenKind::Keyword && p_toks[ei + 1].raw == "as" &&
+    (p_toks[ei + 2].kind == TokenKind::Ident || p_toks[ei + 2].kind == TokenKind::Underscore) {
+      if seen_rest {
+        invalid_rest = true
+      } else {
+        seen_rest = true
+        has_rest = true
+        if p_toks[ei + 2].kind == TokenKind::Ident && p_toks[ei + 2].raw != "_" {
+          rest_as_var = resolve_ident_in_scope(ctx, p_toks[ei + 2].raw)
+        }
+      }
+    } else if ee > ei {
+      if seen_rest { suffix_ranges.push((ei, ee)) } else { prefix_ranges.push((ei, ee)) }
+    }
+    ei = ee + 1
+  }
+  if invalid_rest {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      p_toks[p_s].line,
+      p_toks[p_s].col,
+      "array pattern cannot contain more than one `..` rest pattern",
+    ))
+  }
+  let arr_var = fresh_temp(ctx, "ap")
+  ctx.synth_sp_temps[arr_var] = true
+  let min_len = prefix_ranges.length() + suffix_ranges.length()
+  let len_op = if has_rest { " >= " } else { " == " }
+  let bind_sb = StringBuilder()
+  let elem_obls : Array[(Array[Token], String, Int, Int, String)] = []
+  let mut pi = 0
+  while pi < prefix_ranges.length() {
+    let (es, ee) = prefix_ranges[pi]
+    if ee == es + 1 && (p_toks[es].kind == TokenKind::Underscore || p_toks[es].raw == "_") {
+      pi = pi + 1
+      continue
+    }
+    if ee == es + 1 && p_toks[es].kind == TokenKind::Ident && p_toks[es].raw != "_" {
+      let bname = resolve_ident_in_scope(ctx, p_toks[es].raw)
+      bind_sb.write_string("let " + bname + " = " + arr_var + "[" + pi.to_string() + "]; ")
+      if !ctx.synth_sp_temps.contains(bname) {
+        record_is_chain_binder(ctx, bname, elem_ty, bound_out, bound_seen)
+      }
+    } else {
+      let el_v = fresh_temp(ctx, "el")
+      ctx.synth_sp_temps[el_v] = true
+      bind_sb.write_string("let " + el_v + " = " + arr_var + "[" + pi.to_string() + "]; ")
+      elem_obls.push((p_toks, el_v, es, ee, elem_ty))
+    }
+    pi = pi + 1
+  }
+  let need_len_var = suffix_ranges.length() > 0 || rest_as_var.length() > 0
+  let ln_var = if need_len_var {
+    let lv = fresh_temp(ctx, "ln")
+    ctx.synth_sp_temps[lv] = true
+    lv
+  } else {
+    ""
+  }
+  if rest_as_var.length() > 0 {
+    let rest_end_expr = if suffix_ranges.length() == 0 {
+      ln_var
+    } else {
+      ln_var + " - " + suffix_ranges.length().to_string()
+    }
+    bind_sb.write_string("let " + rest_as_var + " = mbt_compat::__mbt_slice_borrow(" + arr_var + ", " + prefix_ranges.length().to_string() + ", " + rest_end_expr + "); ")
+    if !ctx.synth_sp_temps.contains(rest_as_var) {
+      let rest_ty = if elem_ty.length() > 0 { "mbt_compat::ArrayView[" + elem_ty + "]" } else { "" }
+      record_is_chain_binder(ctx, rest_as_var, rest_ty, bound_out, bound_seen)
+    }
+  }
+  let mut si = 0
+  while si < suffix_ranges.length() {
+    let (es, ee) = suffix_ranges[si]
+    let dist = suffix_ranges.length() - si
+    if ee == es + 1 && (p_toks[es].kind == TokenKind::Underscore || p_toks[es].raw == "_") {
+      si = si + 1
+      continue
+    }
+    if ee == es + 1 && p_toks[es].kind == TokenKind::Ident && p_toks[es].raw != "_" {
+      let bname = resolve_ident_in_scope(ctx, p_toks[es].raw)
+      bind_sb.write_string("let " + bname + " = " + arr_var + "[" + ln_var + " - " + dist.to_string() + "]; ")
+      if !ctx.synth_sp_temps.contains(bname) {
+        record_is_chain_binder(ctx, bname, elem_ty, bound_out, bound_seen)
+      }
+    } else {
+      let el_v = fresh_temp(ctx, "el")
+      ctx.synth_sp_temps[el_v] = true
+      bind_sb.write_string("let " + el_v + " = " + arr_var + "[" + ln_var + " - " + dist.to_string() + "]; ")
+      elem_obls.push((p_toks, el_v, es, ee, elem_ty))
+    }
+    si = si + 1
+  }
+  let combined_obls : Array[(Array[Token], String, Int, Int, String)] = []
+  for eo in elem_obls { combined_obls.push(eo) }
+  for to in tail_as_obls { combined_obls.push(to) }
+  let inner_s = expand_is_chain_as_obls(
+    ctx,
+    orig_tokens,
+    combined_obls,
+    0,
+    segs,
+    next_seg_idx,
+    file,
+    cont,
+    fail_expr,
+    bound_out,
+    bound_seen,
+  )
+  let live_len_expr = if is_proven_arr {
+    arr_var + ".length()"
+  } else {
+    "mbt_compat::__mbt_arrpat_len(" + arr_var + ")"
+  }
+  if need_len_var {
+    "{ let " + arr_var + " = " + scrut_expr + "; let " + ln_var + " = " + live_len_expr + "; if " + ln_var + len_op + min_len.to_string() + " { " + bind_sb.to_string() + inner_s + " } else { " + fail_expr + " } }"
+  } else {
+    "{ let " + arr_var + " = " + scrut_expr + "; if " + live_len_expr + len_op + min_len.to_string() + " { " + bind_sb.to_string() + inner_s + " } else { " + fail_expr + " } }"
+  }
+}
+
 ///| Check whether a condition `[start, end)` in `if` or `guard` contains an `is` segment
 ///| whose pattern uses struct destructuring `{ ... }` (without top-level `|` or-pattern),
-///| `as` aliasing, or float literal patterns and therefore requires nested `match` lowering.
+///| `as` aliasing, float literal patterns, or array/slice patterns and therefore requires
+///| nested `match` lowering.
 fn cond_needs_is_chain_lowering(tokens : Array[Token], start : Int, end : Int) -> Bool {
   let segs = split_cond_ampamp_segs(tokens, start, end)
   if segs.length() == 0 {
@@ -181,6 +398,9 @@ fn cond_needs_is_chain_lowering(tokens : Array[Token], start : Int, end : Int) -
           return true
         }
         if pattern_has_float_lit(tokens, is_i + 1, se) {
+          return true
+        }
+        if pattern_is_top_array_pat(tokens, is_i + 1, se) {
           return true
         }
       }
@@ -546,7 +766,27 @@ fn expand_is_chain_as_obls(
   let p_toks = if use_peeled { peeled_toks } else { tokens }
   let p_s = if use_peeled { 0 } else { ps }
   let p_e = if use_peeled { peeled_toks.length() - 1 } else { inner_pe }
-  let inner_body = if pattern_contains_struct_pat(p_toks, p_s, p_e) {
+  let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
+  let inner_body = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
+  find_matching_delim(p_toks, arr_s) == arr_e - 1 {
+    lower_is_chain_array_pat(
+      ctx,
+      p_toks,
+      arr_s,
+      arr_e,
+      orig_tokens,
+      eff_scrut,
+      scrut_ty,
+      next_as_obls,
+      segs,
+      next_seg_idx,
+      file,
+      cont,
+      fail_expr,
+      bound_out,
+      bound_seen,
+    )
+  } else if pattern_contains_struct_pat(p_toks, p_s, p_e) {
     if pattern_has_float_lit(p_toks, p_s, p_e) {
       ctx.diags.push(diag_error(
         "MBT2PION_UNSUPPORTED_SYNTAX",
@@ -1488,7 +1728,27 @@ fn lower_is_chain_segs(
   let p_toks = if use_peeled_as { peeled_as_toks } else { tokens }
   let p_s = if use_peeled_as { 0 } else { pat_s }
   let p_e = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
-  let body_expr = if pattern_contains_struct_pat(p_toks, p_s, p_e) {
+  let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
+  let body_expr = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
+  find_matching_delim(p_toks, arr_s) == arr_e - 1 {
+    lower_is_chain_array_pat(
+      ctx,
+      p_toks,
+      arr_s,
+      arr_e,
+      tokens,
+      scrut_expr,
+      lhs_ty,
+      seg_as_obls,
+      segs,
+      idx + 1,
+      file,
+      IsChainCont::ExprCont(then_expr),
+      fail_expr,
+      bound_out,
+      bound_seen,
+    )
+  } else if pattern_contains_struct_pat(p_toks, p_s, p_e) {
     if pattern_has_float_lit(p_toks, p_s, p_e) {
       ctx.diags.push(diag_error(
         "MBT2PION_UNSUPPORTED_SYNTAX",
@@ -1925,7 +2185,27 @@ fn lower_is_chain_segs_with_block(
   let p_toks = if use_peeled_as { peeled_as_toks } else { tokens }
   let p_s = if use_peeled_as { 0 } else { pat_s }
   let p_e = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
-  let body_expr = if pattern_contains_struct_pat(p_toks, p_s, p_e) {
+  let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
+  let body_expr = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
+  find_matching_delim(p_toks, arr_s) == arr_e - 1 {
+    lower_is_chain_array_pat(
+      ctx,
+      p_toks,
+      arr_s,
+      arr_e,
+      tokens,
+      scrut_expr,
+      lhs_ty,
+      seg_as_obls,
+      segs,
+      idx + 1,
+      file,
+      IsChainCont::BlockCont(then_lb, then_rb, wrap_some),
+      fail_expr,
+      bound_out,
+      bound_seen,
+    )
+  } else if pattern_contains_struct_pat(p_toks, p_s, p_e) {
     if pattern_has_float_lit(p_toks, p_s, p_e) {
       ctx.diags.push(diag_error(
         "MBT2PION_UNSUPPORTED_SYNTAX",
