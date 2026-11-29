@@ -1948,12 +1948,39 @@ test "p19b: soundness fixes (arr_field UAF, loop unfrozen_local_arrs escape, lea
   let le_e = p18_find_from(ssa, "\n}", le_s)
   let le_adopt = p18_find_from(ssa, "adopt_fz", le_s)
   assert_true(le_s >= 0 && le_adopt > le_s && le_adopt < le_e, ssa)
-  // 4. leading_none_arr must normalize element 0 via opt_zn to null niche 0
+  // 4. leading_none_arr must emit element 0 directly as null-niche 0 (via #arr_elem) without boxed $pion_none_hdr
   let ln_s = p18_find_from(ssa, "$pion_fn_leading_none_arr(", 0)
   let ln_e = p18_find_from(ssa, "\n}", ln_s)
-  let ln_zn = p18_find_from(ssa, "@opt_zn", ln_s)
-  let ln_store0 = p18_find_from(ssa, "storel ", ln_zn)
-  assert_true(ln_s >= 0 && ln_zn > ln_s && ln_store0 > ln_zn && ln_store0 < ln_e, ssa)
+  let ln_arr = p18_find_from(ssa, "$pion_arr_new(", ln_s)
+  let ln_data_off = if ln_arr > ln_s && ln_arr < ln_e {
+    p18_find_from(ssa, ", 24\n", ln_arr)
+  } else {
+    -1
+  }
+  let ln_store0 = if ln_data_off > ln_arr && ln_data_off < ln_e {
+    p18_find_from(ssa, "storel 0,", ln_data_off)
+  } else {
+    -1
+  }
+  let ln_boxed_none = p18_find_from(ssa, "$pion_none_hdr", ln_s)
+  assert_true(
+    ln_s >= 0 &&
+    ln_store0 > ln_data_off &&
+    ln_store0 < ln_e &&
+    !(ln_boxed_none > ln_s && ln_boxed_none < ln_e),
+    ssa,
+  )
+  // 4b. Without #arr_elem hints (e.g. cleared let_infer), leading_none_arr still falls back to @opt_zn normalization
+  cr.tc.let_infer.clear()
+  let ssa_no_hint = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let nh_s = p18_find_from(ssa_no_hint, "$pion_fn_leading_none_arr(", 0)
+  let nh_e = p18_find_from(ssa_no_hint, "\n}", nh_s)
+  let nh_zn = p18_find_from(ssa_no_hint, "@opt_zn", nh_s)
+  let nh_store0 = p18_find_from(ssa_no_hint, "storel ", nh_zn)
+  assert_true(
+    nh_s >= 0 && nh_zn > nh_s && nh_store0 > nh_zn && nh_store0 < nh_e,
+    ssa_no_hint,
+  )
   // 5. is_set[T](b : OptBox[T]) must be monomorphized for String
   assert_true(ssa.contains("$pion_fn_is_set__mono_"), ssa)
   // 6. eq_borrowed_obj must NOT rc_dec borrowed operands in fallback ==
@@ -22156,4 +22183,237 @@ test "summarize_file_sigs_unknown_decl_fail_closed" {
     s1.sigs_hash != s2.sigs_hash,
     "unknown declaration lines must fold into sigs_hash fail-closed",
   )
+}
+
+///|
+trait DgKey {
+  fn dg_hash(self : Self) -> Int
+}
+
+///|
+impl DgKey for String {
+  fn dg_hash(self : String) -> Int {
+    self.length() * 31 + 7
+  }
+}
+
+///|
+impl DgKey for Int {
+  fn dg_hash(self : Int) -> Int {
+    self * 17 + 3
+  }
+}
+
+///|
+struct DgOMap[K, V] {
+  hash_fn : (K) -> Int
+  keys : Array[K]
+  vals : Array[V]
+}
+
+///|
+fn dg_omap_new[K : DgKey, V]() -> DgOMap[K, V] {
+  DgOMap::{
+    hash_fn: fn(k : K) -> Int { k.dg_hash() },
+    keys: [],
+    vals: [],
+  }
+}
+
+///|
+fn dg_omap_from_array[K : DgKey, V](ps : Array[(K, V)]) -> DgOMap[K, V] {
+  let m : DgOMap[K, V] = dg_omap_new()
+  for p in ps {
+    m.keys.push(p.0)
+    m.vals.push(p.1)
+  }
+  m
+}
+
+///|
+fn dg_wrap[A : DgKey, B](k : A, known : DgOMap[A, B]) -> Int {
+  let ms = [dg_omap_new(), known]
+  let h0 = ms[0].hash_fn
+  let h1 = ms[1].hash_fn
+  h0(k) + h1(k)
+}
+
+///|
+test "deferred_gcall_and_array_if_match_runtime_exec" {
+  let known : DgOMap[String, Int] = dg_omap_from_array([("k", 99)])
+  // 1. Array literal where element 0 contains unannotated trait-bounded generic calls
+  //    (mirrors `for q in [("prefs", ordered_map_new(), ordered_map_new()), ("chat", ...)]`).
+  let mut acc = 0
+  for q in [
+    ("prefs", dg_omap_new(), dg_omap_from_array([])),
+    ("chat", known, known),
+  ] {
+    let h1 = q.1.hash_fn
+    let h2 = q.2.hash_fn
+    acc = acc + h1(q.0) + h2(q.0) + q.1.keys.length()
+  }
+  // "prefs" len 5 -> 5*31+7=162 (x2=324, keys=0); "chat" len 4 -> 4*31+7=131 (x2=262, keys=1)
+  assert_eq(acc, 587)
+
+  // 2. Array literal where element 0 has under-specified `None` (null-niche Option[String])
+  //    and `[]` (4-byte Array[Int]) refined by element 1.
+  let rows = [("a", None, []), ("b", Some("hi"), [10, 20])]
+  rows[0].2.push(30)
+  assert_true(rows[0].1 is None, "null-niche None must stay None")
+  assert_eq(rows[0].2.length(), 1)
+  assert_eq(rows[0].2[0], 30)
+  assert_eq(rows[1].2[0] + rows[1].2[1], 30)
+
+  // 3. Partial multi-element merge across 3 elements.
+  let partial = [
+    (None, dg_omap_new()),
+    (Some("x"), dg_omap_new()),
+    (None, known),
+  ]
+  let hp0 = partial[0].1.hash_fn
+  let hp1 = partial[1].1.hash_fn
+  assert_eq(hp0("ab"), 69)
+  assert_eq(hp1("abc"), 100)
+  assert_true(partial[0].0 is None, "partial[0].0 must be None")
+  assert_true(partial[1].0 is Some("x"), "partial[1].0 must be Some(x)")
+
+  // 4. `if` / `match` deferred branch refinement with unannotated trait-bounded calls.
+  let flag = true
+  let m_if = if flag { dg_omap_new() } else { known }
+  let h_if = m_if.hash_fn
+  assert_eq(h_if("hi"), 69)
+
+  let pair_if = if flag { (None, known) } else { (Some("y"), dg_omap_new()) }
+  assert_true(pair_if.0 is None, "pair_if.0 must be None")
+  let pair_if2 = if !flag { (None, known) } else { (Some("y"), dg_omap_new()) }
+  let h_if2 = pair_if2.1.hash_fn
+  assert_eq(h_if2("y"), 38)
+
+  let tag = 0
+  let m_match = match tag {
+    0 => dg_omap_new()
+    _ => known
+  }
+  let h_match = m_match.hash_fn
+  assert_eq(h_match("ok"), 69)
+
+  // 5. Outer deferred `let` refinement flowing into nested `EArrayLit` (`[]` + `None`).
+  let xs = [([], None)]
+  xs.push(([42], Some("z")))
+  xs[0].0.push(7)
+  assert_eq(xs[0].0[0], 7)
+  assert_true(xs[0].1 is None, "xs[0].1 must be None")
+  assert_eq(xs[1].0[0], 42)
+
+  // 6. Nested monomorphized generic caller whose inner `#gcall` holds outer TParams.
+  assert_eq(dg_wrap("ab", known), 138)
+  let iknown : DgOMap[Int, String] = dg_omap_from_array([(5, "v")])
+  assert_eq(dg_wrap(4, iknown), 142)
+}
+
+///|
+test "deferred_gcall_cross_pkg_array_if_match_ssa_and_wasm" {
+  let lib_src =
+    #|pub trait HashKey {
+    #|  fn key_hash(self : Self) -> Int
+    #|}
+    #|impl HashKey for String {
+    #|  fn key_hash(self : String) -> Int { self.length() * 31 + 7 }
+    #|}
+    #|impl HashKey for Int {
+    #|  fn key_hash(self : Int) -> Int { self * 13 + 1 }
+    #|}
+    #|pub struct OMap[K, V] {
+    #|  pub hash_fn : (K) -> Int
+    #|  pub keys : Array[K]
+    #|  pub vals : Array[V]
+    #|}
+    #|pub fn omap_new[K : HashKey, V]() -> OMap[K, V] {
+    #|  OMap::{ hash_fn: fn(k : K) -> Int { k.key_hash() }, keys: [], vals: [] }
+    #|}
+    #|pub fn omap_from_array[K : HashKey, V](ps : Array[(K, V)]) -> OMap[K, V] {
+    #|  let m : OMap[K, V] = omap_new()
+    #|  for p in ps {
+    #|    m.keys.push(p.0)
+    #|    m.vals.push(p.1)
+    #|  }
+    #|  m
+    #|}
+    #|pub struct Maker { pub bias : Int }
+    #|pub fn Maker::mk_map[K : HashKey, V](self : Maker) -> OMap[K, V] {
+    #|  let _ = self.bias
+    #|  omap_new()
+    #|}
+    #|pub fn lib_deferred[K : HashKey, V](flag : Bool, k : K, known : OMap[K, V]) -> Int {
+    #|  let rows = [("a", omap_new()), ("b", known)]
+    #|  let picked = if flag { omap_new() } else { known }
+    #|  let h1 = rows[0].1.hash_fn
+    #|  let h2 = picked.hash_fn
+    #|  h1(k) + h2(k)
+    #|}
+    #|pub fn stub_pad1() -> Int { 1 }
+    #|pub fn stub_pad2() -> Int { 2 }
+    #|pub fn stub_pad3() -> Int { 3 }
+    #|pub fn stub_pad4() -> Int { 4 }
+  let app_src =
+    #|import "omlib" as omlib
+    #|
+    #|fn wrap_generic[A : omlib::HashKey, B](k : A, known : omlib::OMap[A, B]) -> Int {
+    #|  let ms = [omlib::omap_new(), known]
+    #|  let h = ms[0].hash_fn
+    #|  h(k)
+    #|}
+    #|pub fn run(flag : Bool, n : Int) -> Int {
+    #|  let known : omlib::OMap[String, Int] = omlib::omap_from_array([("a", 1)])
+    #|  let mk = omlib::Maker::{ bias: 1 }
+    #|  let mut s = 0
+    #|  for q in [
+    #|    ("prefs", omlib::omap_new(), omlib::omap_from_array([])),
+    #|    ("chat", known, known),
+    #|  ] {
+    #|    let h1 = q.1.hash_fn
+    #|    let h2 = q.2.hash_fn
+    #|    s = s + h1(q.0) + h2(q.0)
+    #|  }
+    #|  let m_if = if flag { omlib::omap_new() } else { known }
+    #|  let m_match = match n {
+    #|    0 => omlib::omap_new()
+    #|    _ => known
+    #|  }
+    #|  let m_arr = [mk.mk_map(), known]
+    #|  let h3 = m_if.hash_fn
+    #|  let h4 = m_match.hash_fn
+    #|  let h5 = m_arr[0].hash_fn
+    #|  s +
+    #|  h3("x") +
+    #|  h4("y") +
+    #|  h5("z") +
+    #|  wrap_generic("w", known) +
+    #|  omlib::lib_deferred(flag, "d", known)
+    #|}
+  let lib_cr = check_source_files_with_imports("omlib", ["omlib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let stub_txt = emit_pion_stub(lib_cr.pkg)
+  assert_true(stub_txt.length() > 0, "emit_pion_stub must emit non-empty stub for omlib")
+  let stub_cr = check_source_files_with_imports("omlib", ["omlib.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  // Verify both direct source import and `.pionstub` import (including cross-pkg
+  // deferred array/if inside `omlib::lib_deferred`).
+  let lib_tcs = [lib_cr.tc, stub_cr.tc]
+  let mut pass = 0
+  while pass < lib_tcs.length() {
+    let lib_ipkg = imported_pkg_new("omlib", lib_tcs[pass])
+    let app_cr = check_source_files_with_imports("omapp", ["omapp.pion"], [app_src], [lib_ipkg], true)
+    assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+    let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["omlib"]).ssa
+    assert_true(app_ssa.contains("omap_new__mono_String_Int("), app_ssa)
+    assert_true(app_ssa.contains("omap_from_array__mono_String_Int("), app_ssa)
+    assert_true(app_ssa.contains("Maker__mk_map__mono_String_Int("), app_ssa)
+    assert_true(app_ssa.contains("lib_deferred__mono_String_Int("), app_ssa)
+    assert_true(!app_ssa.contains("__mono_K"), app_ssa)
+    assert_true(!app_ssa.contains("__mono__ZE"), app_ssa)
+    let wasm = emit_wasm_from_ssa(app_ssa)
+    assert_true(wasm.length() > 0, "wasm32 emission must succeed")
+    pass = pass + 1
+  }
 }

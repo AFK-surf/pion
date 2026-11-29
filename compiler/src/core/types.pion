@@ -16137,9 +16137,12 @@ fn tc_refine_fn_values(
         }
         _ => ()
       }
-    EArrayLit(es, _) =>
+    EArrayLit(es, asp) =>
       match exp {
         TArray(et) | TFixedArray(et) | TImmArray(et) => {
+          if !ty_has_unresolved(et) && !ty_contains_never(et) {
+            tc.let_infer.set(span_key(asp) + "#arr_elem", et)
+          }
           let mut i = 0
           while i < es.length() {
             tc_refine_fn_values(tc, env, es[i], et, label)
@@ -16238,14 +16241,22 @@ fn tc_refine_fn_values(
         _ => ()
       }
     EBlock(stmts, _) => tc_refine_stmts_tail(tc, env, stmts, exp, label)
-    EIf(_, then_stmts, else_opt, _) => {
+    EIf(_, then_stmts, else_opt, isp) => {
       tc_refine_stmts_tail(tc, env, then_stmts, exp, label)
       match else_opt {
-        Some(el) => tc_refine_fn_values(tc, env, el, exp, label)
+        Some(el) => {
+          if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
+            tc.let_infer.set(span_key(isp) + "#if_ty", exp)
+          }
+          tc_refine_fn_values(tc, env, el, exp, label)
+        }
         None => ()
       }
     }
-    EMatch(_, arms, _) => {
+    EMatch(_, arms, msp) => {
+      if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
+        tc.let_infer.set(span_key(msp) + "#match_ty", exp)
+      }
       let mut i = 0
       while i < arms.length() {
         tc_refine_fn_values(tc, env, arms[i].body, exp, label)
@@ -26364,14 +26375,16 @@ fn check_expr_inner(
             ty_to_string(ety),
             "ensure all array elements have type `" + ty_to_string(target_elem) + "`",
           )
-        } else if ty_has_unresolved(target_elem) &&
-          !ty_has_unresolved(ety) &&
-          !ty_contains_never(ety) {
-          target_elem = ety
-          let mut k = 0
-          while k < i {
-            tc_refine_fn_values(tc, env, elems[k], target_elem, "in array literal")
-            k = k + 1
+        } else if ty_has_unresolved(target_elem) && !ty_contains_never(ety) {
+          let merged = ty_prefer_concrete(target_elem, ety)
+          target_elem = merged
+          if !ty_has_unresolved(merged) {
+            let mut k = 0
+            while k <= i {
+              tc_refine_fn_values(tc, env, elems[k], target_elem, "in array literal")
+              k = k + 1
+            }
+            tc.let_infer.set(span_key(sp) + "#arr_elem", target_elem)
           }
         }
         i = i + 1
@@ -26806,7 +26819,22 @@ fn check_expr_inner(
               "make both branches return `" + ty_to_string(then_ty) + "`",
             )
           }
-          ty_prefer_concrete(then_ty, else_ty)
+          let res_if = ty_prefer_concrete(then_ty, else_ty)
+          if branch_ok && !ty_has_unresolved(res_if) && !ty_contains_never(res_if) {
+            let mut refined = false
+            if ty_has_unresolved(then_ty) {
+              tc_refine_stmts_tail(tc, env, then_stmts, res_if, "in `if` branch")
+              refined = true
+            }
+            if ty_has_unresolved(else_ty) {
+              tc_refine_fn_values(tc, env, el, res_if, "in `else` branch")
+              refined = true
+            }
+            if refined {
+              tc.let_infer.set(span_key(sp) + "#if_ty", res_if)
+            }
+          }
+          res_if
         }
       }
     }
@@ -26900,10 +26928,17 @@ fn check_expr_inner(
                 ty_to_string(bty),
                 "return `" + ty_to_string(rt) + "` from every arm",
               )
-            } else if ty_has_unresolved(rt) &&
-              !ty_has_unresolved(bty) &&
-              !ty_contains_never(bty) {
-              res_ty = Some(bty)
+            } else if ty_has_unresolved(rt) && !ty_contains_never(bty) {
+              let merged = ty_prefer_concrete(rt, bty)
+              res_ty = Some(merged)
+              if !ty_has_unresolved(merged) {
+                let mut rk = 0
+                while rk <= i {
+                  tc_refine_fn_values(tc, env, arms[rk].body, merged, "in `match` arm")
+                  rk = rk + 1
+                }
+                tc.let_infer.set(span_key(sp) + "#match_ty", merged)
+              }
             } else {
               match bty {
                 TNever => ()
