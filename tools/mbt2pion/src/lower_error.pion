@@ -345,6 +345,8 @@ struct LeState {
   lex_raise_closures : Array[Map[String, String]]
   lex_err_vars : Array[Map[String, String]]
   diags : Array[Diag]
+  mut in_pub_fn : Bool
+  mut allow_test_stdlib_abort : Bool
   mut need_failure : Bool
   mut need_outcome : Bool
   mut tmp_seq : Int
@@ -792,6 +794,10 @@ fn le_active_raise_stmt(st : LeState, err_expr : String, line : Int, col : Int) 
 fn le_propagate_call(st : LeState, call_expr : String, call_err_ty : String, line : Int, col : Int) -> String {
   match le_active_err_ty(st) {
     None => {
+      if st.allow_test_stdlib_abort && call_err_ty == "__stdlib_err__" {
+        let ok_v = le_fresh_ident(st, "__mbt_ok_")
+        return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(_) => " + le_emit_abort_call(st, "test raising call failed", line, col) + " })"
+      }
       le_unsup(st, line, col, "uncaught raising call outside raising function or `try`/`catch`")
       return call_expr
     }
@@ -3762,6 +3768,12 @@ pub fn lower_checked_errors_with_env(
       }
       if le_is_kw(t, "suberror") || le_is_kw(t, "raise") || le_is_kw(t, "try") || le_is_kw(t, "catch") || le_is_kw(t, "is") {
         any_err_kw = true
+      } else if t.kind == TokenKind::PkgRef && i + 3 < toks.length() - 1 &&
+      toks[i + 1].kind == TokenKind::Dot && toks[i + 3].kind == TokenKind::LParen {
+        let raw_pkg = t.raw.slice(1, t.raw.length())
+        if le_resolve_external_call_raw(cfg, env, raw_pkg, toks[i + 2].raw) is Some(_) {
+          any_err_kw = true
+        }
       } else if t.kind == TokenKind::InterpString || t.kind == TokenKind::InterpMultiline {
         if le_interp_has_err_kw(t) {
           any_err_kw = true
@@ -3998,6 +4010,7 @@ pub fn lower_checked_errors_with_env(
   }
 
   // Pass 1: lower every file
+  let (catch_reachable_nodes, _) = cat_a_compute_catch_reachability(sources, all_toks)
   let out_sources : Array[SourceFile] = []
   let mut any_fail = false
   let mut any_out = false
@@ -4032,6 +4045,8 @@ pub fn lower_checked_errors_with_env(
       lex_raise_closures: [Map()],
       lex_err_vars: [Map()],
       diags: diags,
+      in_pub_fn: false,
+      allow_test_stdlib_abort: false,
       need_failure: false,
       need_outcome: false,
       tmp_seq: 0,
@@ -4094,6 +4109,9 @@ pub fn lower_checked_errors_with_env(
 
       // 2. Top-level `fn` declarations
       if depth == 0 && t.kind == TokenKind::Keyword && t.raw == "fn" {
+        let fn_is_pub = (i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "pub") ||
+        (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
+          toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
         match le_parse_fn_header(src, toks, i, n) {
           Some((fname, op, cp, rty, has_r, ety, _, lb)) => {
             let rb = find_matching_delim(toks, lb)
@@ -4110,6 +4128,11 @@ pub fn lower_checked_errors_with_env(
               i = rb + 1
               continue
             }
+            let prev_in_pub = st.in_pub_fn
+            let prev_allow_abort = st.allow_test_stdlib_abort
+            let fn_nid = "fn:" + fi.to_string() + ":" + i.to_string()
+            st.in_pub_fn = fn_is_pub
+            st.allow_test_stdlib_abort = sf.is_test && !fn_is_pub && !catch_reachable_nodes.contains(fn_nid)
             // Lower any default parameter expressions `= <default_expr>` inside `(op..cp)`.
             // Walk parameter segments left-to-right so each default expression sees all
             // preceding parameters in lexical scope (shadowing package-level raising fns
@@ -4237,6 +4260,8 @@ pub fn lower_checked_errors_with_env(
                 edits.push((toks[lb].end_byte, toks[rb].start_byte, nb))
               }
             }
+            st.in_pub_fn = prev_in_pub
+            st.allow_test_stdlib_abort = prev_allow_abort
             let _ = st.lex_err_vars.pop()
             let _ = st.lex_raise_closures.pop()
             let _ = st.lex_var_types.pop()
@@ -4253,6 +4278,9 @@ pub fn lower_checked_errors_with_env(
         while lb < n && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
         if lb < n && toks[lb].kind == TokenKind::LBrace {
           let rb = find_matching_delim(toks, lb)
+          let prev_allow_abort = st.allow_test_stdlib_abort
+          let test_nid = "test:" + fi.to_string() + ":" + i.to_string()
+          st.allow_test_stdlib_abort = sf.is_test && !catch_reachable_nodes.contains(test_nid)
           st.lex_var_types.push(Map())
           st.lex_raise_closures.push(Map())
           st.lex_err_vars.push(Map())
@@ -4262,6 +4290,7 @@ pub fn lower_checked_errors_with_env(
           let _ = st.lex_err_vars.pop()
           let _ = st.lex_raise_closures.pop()
           let _ = st.lex_var_types.pop()
+          st.allow_test_stdlib_abort = prev_allow_abort
           if nb != src.slice(toks[lb].end_byte, toks[rb].start_byte) {
             edits.push((toks[lb].end_byte, toks[rb].start_byte, nb))
           }

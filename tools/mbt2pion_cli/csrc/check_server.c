@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,7 +44,8 @@ void mbt_check_server_stop(int handle) {
 #include <unistd.h>
 
 #define MBT_MAX_SERVERS 4
-#define MBT_SERVER_MAX_LINE (64u * 1024u * 1024u)
+/* Must remain strictly < INT_MAX because mbt_check_server_rpc returns signed int byte length. */
+#define MBT_SERVER_MAX_LINE (1024u * 1024u * 1024u)
 
 typedef struct {
     int in_use;
@@ -238,7 +240,8 @@ int mbt_check_server_rpc(int handle, const char *req, int req_len) {
         }
         char *nl = (char *)memchr(s->rbuf + s->rbuf_pos, '\n', s->rbuf_len - s->rbuf_pos);
         size_t chunk = nl ? (size_t)(nl - (s->rbuf + s->rbuf_pos)) : (s->rbuf_len - s->rbuf_pos);
-        if (out_len + chunk > MBT_SERVER_MAX_LINE) {
+        if (chunk > MBT_SERVER_MAX_LINE - out_len) {
+            fprintf(stderr, "[mbt2pion] check_server: response line exceeded %u bytes\n", MBT_SERVER_MAX_LINE);
             return -1;
         }
         if (out_len + chunk + 1 > s->resp_cap) {

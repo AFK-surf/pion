@@ -403,6 +403,9 @@ fn cond_needs_is_chain_lowering(tokens : Array[Token], start : Int, end : Int) -
         if pattern_is_top_array_pat(tokens, is_i + 1, se) {
           return true
         }
+        if pattern_contains_nested_array_pat(tokens, is_i + 1, se) {
+          return true
+        }
       }
     }
   }
@@ -664,6 +667,87 @@ fn finish_peeled_tokens(toks : Array[Token]) -> Array[Token] {
   res
 }
 
+///| True iff pattern `[ps, pe)` contains a nested `[...]` array sub-pattern
+///| inside a constructor/tuple pattern (outside `{ ... }` struct/map patterns, which peel separately).
+fn pattern_contains_nested_array_pat(tokens : Array[Token], ps : Int, pe : Int) -> Bool {
+  let (s, e) = strip_single_group_parens(tokens, ps, pe)
+  if s + 1 < e && tokens[s].kind == TokenKind::LBracket && find_matching_delim(tokens, s) == e - 1 {
+    return false
+  }
+  let mut k = s
+  while k < e {
+    let tk = tokens[k].kind
+    if tk == TokenKind::LBrace {
+      k = find_matching_delim(tokens, k) + 1
+      continue
+    }
+    if tk == TokenKind::LBracket {
+      let rb = find_matching_delim(tokens, k)
+      if rb < e {
+        return true
+      }
+    }
+    k = k + 1
+  }
+  false
+}
+
+///| Peel outermost nested `[...]` array sub-patterns inside a constructor/tuple pattern
+///| `[ps, pe)` into fresh synthetic temps, recording `(temp_name, lb, rb + 1, inferred_arr_ty)`.
+fn peel_nested_array_pats_in_pat(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  ps : Int,
+  pe : Int,
+  arr_obls : Array[(String, Int, Int, String)],
+) -> Array[Token] {
+  let out : Array[Token] = []
+  let mut k = ps
+  while k < pe {
+    let tk = tokens[k].kind
+    if tk == TokenKind::LBrace {
+      let cb = find_matching_delim(tokens, k)
+      let mut m = k
+      while m <= cb && m < pe {
+        out.push(tokens[m])
+        m = m + 1
+      }
+      k = cb + 1
+      continue
+    }
+    if tk == TokenKind::LBracket {
+      let rb = find_matching_delim(tokens, k)
+      if rb < pe {
+        let tmp = fresh_temp(ctx, "arr")
+        ctx.synth_sp_temps[tmp] = true
+        let mut arr_ty = ""
+        if k >= ps + 2 && tokens[k - 1].kind == TokenKind::LParen &&
+        tokens[k - 2].kind == TokenKind::UpperIdent &&
+        tokens[k - 2].raw == "Array" && !ctx.symtab.local_types.contains("Json") &&
+        !ctx.active_generics.contains("Json") {
+          arr_ty = "Array[mbt_compat::MbtJson]"
+        }
+        out.push(Token::{
+          kind: TokenKind::Ident,
+          raw: tmp,
+          leading_trivia: tokens[k].leading_trivia,
+          newline_before: tokens[k].newline_before,
+          line: tokens[k].line,
+          col: tokens[k].col,
+          start_byte: tokens[k].start_byte,
+          end_byte: tokens[rb].end_byte,
+        })
+        arr_obls.push((tmp, k, rb + 1, arr_ty))
+        k = rb + 1
+        continue
+      }
+    }
+    out.push(tokens[k])
+    k = k + 1
+  }
+  out
+}
+
 ///| Lower a single `(scrut_expr, pat_s..pat_e)` match obligation (supporting nested `as` and `{ ... }`)
 ///| and then continue with remaining `as_obls[as_idx..]` -> `segs[next_seg_idx..]`.
 enum IsChainCont {
@@ -716,13 +800,14 @@ fn expand_is_chain_as_obls(
     oi = oi + 1
   }
   if pattern_has_top_pipe(tokens, ps, pe) &&
-  (pattern_contains_as_kw(tokens, ps, pe) || pattern_contains_struct_pat(tokens, ps, pe)) {
+  (pattern_contains_as_kw(tokens, ps, pe) || pattern_contains_struct_pat(tokens, ps, pe) ||
+    pattern_contains_nested_array_pat(tokens, ps, pe)) {
     ctx.diags.push(diag_error(
       "MBT2PION_UNSUPPORTED_SYNTAX",
       file,
       tokens[ps].line,
       tokens[ps].col,
-      "or-pattern `|` with `as` or struct pattern inside `is`-chain is not supported (fail-closed)",
+      "or-pattern `|` with `as`, struct, or nested array pattern inside `is`-chain is not supported (fail-closed)",
     ))
   }
   // Handle chained top-level `as` on this sub-pattern (e.g. `((Some(x) as b) as a)`)
@@ -763,9 +848,27 @@ fn expand_is_chain_as_obls(
   for cab in child_as_raw { next_as_obls.push((tokens, cab.0, cab.1, cab.2, "")) }
   for tab in tail_as_obls { next_as_obls.push(tab) }
   let use_peeled = child_as_raw.length() > 0
-  let p_toks = if use_peeled { peeled_toks } else { tokens }
-  let p_s = if use_peeled { 0 } else { ps }
-  let p_e = if use_peeled { peeled_toks.length() - 1 } else { inner_pe }
+  let p_toks0 = if use_peeled { peeled_toks } else { tokens }
+  let p_s0 = if use_peeled { 0 } else { ps }
+  let p_e0 = if use_peeled { peeled_toks.length() - 1 } else { inner_pe }
+  let child_arr_raw : Array[(String, Int, Int, String)] = []
+  let peeled_arr_toks = if pattern_contains_nested_array_pat(p_toks0, p_s0, p_e0) {
+    finish_peeled_tokens(peel_nested_array_pats_in_pat(ctx, p_toks0, p_s0, p_e0, child_arr_raw))
+  } else {
+    []
+  }
+  let all_next_obls : Array[(Array[Token], String, Int, Int, String)] = []
+  for carr in child_arr_raw {
+    all_next_obls.push((p_toks0, carr.0, carr.1, carr.2, carr.3))
+  }
+  for nob in next_as_obls {
+    all_next_obls.push(nob)
+  }
+  let next_as_obls = all_next_obls
+  let use_arr_peeled = child_arr_raw.length() > 0
+  let p_toks = if use_arr_peeled { peeled_arr_toks } else { p_toks0 }
+  let p_s = if use_arr_peeled { 0 } else { p_s0 }
+  let p_e = if use_arr_peeled { peeled_arr_toks.length() - 1 } else { p_e0 }
   let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
   let inner_body = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
   find_matching_delim(p_toks, arr_s) == arr_e - 1 {
@@ -873,7 +976,10 @@ fn expand_is_chain_as_obls(
         ps_s
       }
     } else {
-      lower_expr_range(ctx, p_toks, p_s, p_e, file, true).trim()
+      if scrut_ty.length() > 0 { push_expected_type(ctx, scrut_ty) }
+      let ps_s = lower_expr_range(ctx, p_toks, p_s, p_e, file, true).trim()
+      if scrut_ty.length() > 0 { pop_expected_type(ctx) }
+      ps_s
     }
     register_simple_is_pat_binders(ctx, p_toks, p_s, p_e, scrut_ty, bound_out, bound_seen)
     let next_s = expand_is_chain_as_obls(
@@ -1725,9 +1831,27 @@ fn lower_is_chain_segs(
     seg_as_obls.push((tokens, aob.0, aob.1, aob.2, ""))
   }
   let use_peeled_as = raw_as_obls.length() > 0
-  let p_toks = if use_peeled_as { peeled_as_toks } else { tokens }
-  let p_s = if use_peeled_as { 0 } else { pat_s }
-  let p_e = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
+  let p_toks0 = if use_peeled_as { peeled_as_toks } else { tokens }
+  let p_s0 = if use_peeled_as { 0 } else { pat_s }
+  let p_e0 = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
+  let child_arr_raw : Array[(String, Int, Int, String)] = []
+  let peeled_arr_toks = if pattern_contains_nested_array_pat(p_toks0, p_s0, p_e0) {
+    finish_peeled_tokens(peel_nested_array_pats_in_pat(ctx, p_toks0, p_s0, p_e0, child_arr_raw))
+  } else {
+    []
+  }
+  let all_seg_obls : Array[(Array[Token], String, Int, Int, String)] = []
+  for carr in child_arr_raw {
+    all_seg_obls.push((p_toks0, carr.0, carr.1, carr.2, carr.3))
+  }
+  for sob in seg_as_obls {
+    all_seg_obls.push(sob)
+  }
+  let seg_as_obls = all_seg_obls
+  let use_arr_peeled = child_arr_raw.length() > 0
+  let p_toks = if use_arr_peeled { peeled_arr_toks } else { p_toks0 }
+  let p_s = if use_arr_peeled { 0 } else { p_s0 }
+  let p_e = if use_arr_peeled { peeled_arr_toks.length() - 1 } else { p_e0 }
   let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
   let body_expr = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
   find_matching_delim(p_toks, arr_s) == arr_e - 1 {
@@ -2182,9 +2306,27 @@ fn lower_is_chain_segs_with_block(
     seg_as_obls.push((tokens, aob.0, aob.1, aob.2, ""))
   }
   let use_peeled_as = raw_as_obls.length() > 0
-  let p_toks = if use_peeled_as { peeled_as_toks } else { tokens }
-  let p_s = if use_peeled_as { 0 } else { pat_s }
-  let p_e = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
+  let p_toks0 = if use_peeled_as { peeled_as_toks } else { tokens }
+  let p_s0 = if use_peeled_as { 0 } else { pat_s }
+  let p_e0 = if use_peeled_as { peeled_as_toks.length() - 1 } else { inner_pat_e }
+  let child_arr_raw : Array[(String, Int, Int, String)] = []
+  let peeled_arr_toks = if pattern_contains_nested_array_pat(p_toks0, p_s0, p_e0) {
+    finish_peeled_tokens(peel_nested_array_pats_in_pat(ctx, p_toks0, p_s0, p_e0, child_arr_raw))
+  } else {
+    []
+  }
+  let all_seg_obls : Array[(Array[Token], String, Int, Int, String)] = []
+  for carr in child_arr_raw {
+    all_seg_obls.push((p_toks0, carr.0, carr.1, carr.2, carr.3))
+  }
+  for sob in seg_as_obls {
+    all_seg_obls.push(sob)
+  }
+  let seg_as_obls = all_seg_obls
+  let use_arr_peeled = child_arr_raw.length() > 0
+  let p_toks = if use_arr_peeled { peeled_arr_toks } else { p_toks0 }
+  let p_s = if use_arr_peeled { 0 } else { p_s0 }
+  let p_e = if use_arr_peeled { peeled_arr_toks.length() - 1 } else { p_e0 }
   let (arr_s, arr_e) = strip_single_group_parens(p_toks, p_s, p_e)
   let body_expr = if arr_s + 1 < arr_e && p_toks[arr_s].kind == TokenKind::LBracket &&
   find_matching_delim(p_toks, arr_s) == arr_e - 1 {

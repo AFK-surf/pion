@@ -3227,6 +3227,13 @@ fn is_kw_or_id(t : Token, s : String) -> Bool {
 }
 
 fn cat_a_try_body_end(toks : Array[Token], ti : Int, lim : Int) -> Int {
+  if ti + 1 < lim && (toks[ti + 1].kind == TokenKind::Question || toks[ti + 1].kind == TokenKind::Bang) {
+    let expr_s = ti + 2
+    if expr_s < lim && toks[expr_s].kind == TokenKind::LBrace {
+      return find_matching_delim(toks, expr_s)
+    }
+    return le_find_try_expr_end(toks, expr_s, lim)
+  }
   if ti + 1 < lim && toks[ti + 1].kind == TokenKind::LBrace {
     return find_matching_delim(toks, ti + 1)
   }
@@ -3242,10 +3249,910 @@ fn cat_a_try_body_end(toks : Array[Token], ti : Int, lim : Int) -> Int {
   -1
 }
 
-///| Phase 1 of checked-error lowering: strip bare `raise` from private top-level test helper functions
-///| (`is_test: true`, non-method, no `raise`/`try`/`catch`/`fail(...)`/external raising calls/raising
-///| methods in body, no indirect call or value escape, never called directly or transitively inside
-///| `try` or with postfix `catch`, and never calling raising functions).
+fn cat_a_try_body_start(toks : Array[Token], ti : Int, tb : Int) -> Int {
+  let mut ks = ti + 1
+  if ks < tb && (toks[ks].kind == TokenKind::Question || toks[ks].kind == TokenKind::Bang) {
+    ks = ks + 1
+  }
+  if ks < tb && toks[ks].kind == TokenKind::LBrace {
+    ks = ks + 1
+  }
+  ks
+}
+
+///| Collect lexical parameter / local binding names inside a top-level `fn` or `test` block
+///| so `cat_a_val` and `fn_callees` do not confuse shadowed locals (e.g. `let helper_fn = ...`,
+///| parameter `opening : Double`, callback param `press : () -> Unit raise`) with top-level helpers.
+fn cat_a_collect_local_bindings(
+  toks : Array[Token],
+  op : Int,
+  cp : Int,
+  lb : Int,
+  rb : Int,
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map()
+  // Parameters in `(op..cp)`
+  if op >= 0 && cp > op {
+    let mut seg_s = op + 1
+    while seg_s < cp {
+      let mut seg_e = seg_s
+      let mut d = 0
+      while seg_e < cp && !(d == 0 && toks[seg_e].kind == TokenKind::Comma) {
+        d = le_step_depth(toks[seg_e].kind, d)
+        seg_e = seg_e + 1
+      }
+      let mut pk = seg_s
+      if pk < seg_e && (toks[pk].kind == TokenKind::Tilde || toks[pk].kind == TokenKind::Question) {
+        pk = pk + 1
+      }
+      if pk < seg_e && toks[pk].kind == TokenKind::Keyword && toks[pk].raw == "mut" {
+        pk = pk + 1
+      }
+      if pk < seg_e && toks[pk].kind == TokenKind::Ident {
+        out[toks[pk].raw] = true
+      }
+      seg_s = if seg_e < cp { seg_e + 1 } else { cp }
+    }
+  }
+  // Local `let [mut] <pat> =`, `for <ident> in`, local `fn <ident>(...)`, and closure params `fn(<ident>...)`
+  let mut k = lb + 1
+  while k < rb {
+    let kt = toks[k]
+    if kt.kind == TokenKind::Keyword && kt.raw == "let" {
+      let mut j = k + 1
+      if j < rb && toks[j].kind == TokenKind::Keyword && toks[j].raw == "mut" {
+        j = j + 1
+      }
+      let mut ld = 0
+      while j < rb && !(ld == 0 && (toks[j].kind == TokenKind::Eq || toks[j].kind == TokenKind::Colon || toks[j].kind == TokenKind::Semi)) {
+        if toks[j].kind == TokenKind::Ident &&
+        !(j > k && (toks[j - 1].kind == TokenKind::Dot || toks[j - 1].kind == TokenKind::ColonColon)) &&
+        !(j + 1 < rb && toks[j + 1].kind == TokenKind::Colon) {
+          out[toks[j].raw] = true
+        }
+        ld = le_step_depth(toks[j].kind, ld)
+        j = j + 1
+      }
+    } else if kt.kind == TokenKind::Keyword && kt.raw == "for" {
+      let mut j = k + 1
+      let mut fd = 0
+      while j < rb && !(fd == 0 && ((toks[j].kind == TokenKind::Keyword && toks[j].raw == "in") || toks[j].kind == TokenKind::Semi || toks[j].kind == TokenKind::LBrace)) {
+        if toks[j].kind == TokenKind::Ident && !(j + 1 < rb && toks[j + 1].kind == TokenKind::LParen) {
+          out[toks[j].raw] = true
+        }
+        fd = le_step_depth(toks[j].kind, fd)
+        j = j + 1
+      }
+    } else if kt.kind == TokenKind::Keyword && kt.raw == "fn" {
+      let mut pi = k + 1
+      if pi < rb && toks[pi].kind == TokenKind::Ident {
+        out[toks[pi].raw] = true
+        pi = pi + 1
+      }
+      if pi < rb && toks[pi].kind == TokenKind::LParen {
+        let pcp = find_matching_delim(toks, pi)
+        if pcp < rb && pcp > pi {
+          let mut ps = pi + 1
+          while ps < pcp {
+            let mut pe = ps
+            let mut pd = 0
+            while pe < pcp && !(pd == 0 && toks[pe].kind == TokenKind::Comma) {
+              pd = le_step_depth(toks[pe].kind, pd)
+              pe = pe + 1
+            }
+            if ps < pe && toks[ps].kind == TokenKind::Ident {
+              out[toks[ps].raw] = true
+            }
+            ps = if pe < pcp { pe + 1 } else { pcp }
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  out
+}
+
+///| Match an anonymous closure or local named function with strictly bare `raise`:
+///| `fn [name](params) [-> Ret] raise { body }`.
+///| Returns `Some((raise_tok_idx, lbrace_idx, rbrace_idx))`. Rejects `raise E` / `raise Error`.
+fn cat_a_parse_anon_bare_raise_closure(toks : Array[Token], fn_i : Int, lim : Int) -> Option[(Int, Int, Int)] {
+  if fn_i + 3 >= lim || !(toks[fn_i].kind == TokenKind::Keyword && toks[fn_i].raw == "fn") {
+    return None
+  }
+  let mut op = fn_i + 1
+  if op < lim && toks[op].kind == TokenKind::Ident {
+    op = op + 1
+  }
+  if op >= lim || toks[op].kind != TokenKind::LParen {
+    return None
+  }
+  let cp = find_matching_delim(toks, op)
+  if cp >= lim || cp <= op {
+    return None
+  }
+  let mut cur = cp + 1
+  if cur < lim && toks[cur].kind == TokenKind::Arrow {
+    cur = cur + 1
+    let mut rd = 0
+    while cur < lim {
+      if rd == 0 && (toks[cur].kind == TokenKind::LBrace || is_kw_or_id(toks[cur], "raise")) {
+        break
+      }
+      if rd == 0 && (toks[cur].kind == TokenKind::Semi || toks[cur].kind == TokenKind::RBrace || toks[cur].kind == TokenKind::RParen) {
+        return None
+      }
+      rd = le_step_depth(toks[cur].kind, rd)
+      cur = cur + 1
+    }
+  }
+  if cur + 1 < lim && is_kw_or_id(toks[cur], "raise") && toks[cur + 1].kind == TokenKind::LBrace {
+    let lb = cur + 1
+    let rb = find_matching_delim(toks, lb)
+    if rb < lim && rb > lb {
+      return Some((cur, lb, rb))
+    }
+  }
+  None
+}
+
+///| True iff `toks[rk]` is a strictly bare `raise` terminating a function type `(...) -> Ret raise`
+///| inside `[start, lim)` (never `raise E` or `raise Error`).
+fn cat_a_is_bare_fn_type_raise(toks : Array[Token], rk : Int, start : Int, lim : Int) -> Bool {
+  if rk <= start || rk >= lim || !is_kw_or_id(toks[rk], "raise") {
+    return false
+  }
+  let bare_after = if rk + 1 >= lim {
+    true
+  } else {
+    let nk = toks[rk + 1].kind
+    nk == TokenKind::Comma || nk == TokenKind::RParen || nk == TokenKind::RBracket ||
+    nk == TokenKind::Eq || nk == TokenKind::Semi || nk == TokenKind::LBrace
+  }
+  if !bare_after {
+    return false
+  }
+  let mut k = rk - 1
+  let mut d = 0
+  while k >= start {
+    let tk = toks[k].kind
+    if tk == TokenKind::RParen || tk == TokenKind::RBracket || tk == TokenKind::RBrace {
+      d = d + 1
+    } else if tk == TokenKind::LParen || tk == TokenKind::LBracket || tk == TokenKind::LBrace {
+      if d == 0 {
+        return false
+      }
+      d = d - 1
+    } else if d == 0 {
+      if tk == TokenKind::Arrow {
+        return true
+      }
+      if tk == TokenKind::Semi || tk == TokenKind::Eq || tk == TokenKind::Comma ||
+      (tk == TokenKind::Keyword && toks[k].raw == "fn") {
+        return false
+      }
+    }
+    k = k - 1
+  }
+  false
+}
+
+///| Validate all `raise` tokens inside a private test helper's parameter list `(op..cp)`.
+///| Every `raise` in params MUST be a strictly bare function-type `raise`, and none of the
+///| owning callback parameters may be invoked inside `try`/`try?`/`try!`/postfix `catch` in `[lb+1, rb)`.
+fn cat_a_collect_bare_raise_params(
+  toks : Array[Token],
+  op : Int,
+  cp : Int,
+  lb : Int,
+  rb : Int,
+) -> Option[Array[Int]] {
+  let raise_idxs : Array[Int] = []
+  let cb_pnames : Map[String, Bool] = Map()
+  let mut seg_s = op + 1
+  while seg_s < cp {
+    let mut seg_e = seg_s
+    let mut d = 0
+    let mut colon_i = -1
+    let mut eq_i = -1
+    while seg_e < cp {
+      if d == 0 && toks[seg_e].kind == TokenKind::Comma {
+        break
+      }
+      if d == 0 && colon_i < 0 && toks[seg_e].kind == TokenKind::Colon {
+        colon_i = seg_e
+      }
+      if d == 0 && eq_i < 0 && toks[seg_e].kind == TokenKind::Eq {
+        eq_i = seg_e
+      }
+      d = le_step_depth(toks[seg_e].kind, d)
+      seg_e = seg_e + 1
+    }
+    let ty_e = if eq_i >= 0 { eq_i } else { seg_e }
+    let mut pname = ""
+    let mut pk = seg_s
+    if pk < seg_e && (toks[pk].kind == TokenKind::Tilde || toks[pk].kind == TokenKind::Question) {
+      pk = pk + 1
+    }
+    if pk < seg_e && toks[pk].kind == TokenKind::Keyword && toks[pk].raw == "mut" {
+      pk = pk + 1
+    }
+    if pk < seg_e && (toks[pk].kind == TokenKind::Ident || toks[pk].kind == TokenKind::Keyword) {
+      pname = toks[pk].raw
+    }
+    let mut k = seg_s
+    let mut seg_has_raise = false
+    while k < seg_e {
+      if is_kw_or_id(toks[k], "raise") {
+        if colon_i < 0 || k <= colon_i || k >= ty_e || !cat_a_is_bare_fn_type_raise(toks, k, colon_i + 1, ty_e) {
+          return None
+        }
+        raise_idxs.push(k)
+        seg_has_raise = true
+      }
+      k = k + 1
+    }
+    if seg_has_raise && pname.length() > 0 {
+      cb_pnames[pname] = true
+    }
+    seg_s = if seg_e < cp { seg_e + 1 } else { cp }
+  }
+  if cb_pnames.length() > 0 {
+    let mut k = lb + 1
+    let mut td = 0
+    let t_ends : Array[Int] = []
+    while k < rb {
+      while t_ends.length() > 0 && k >= t_ends[t_ends.length() - 1] {
+        let _ = t_ends.pop()
+        if td > 0 { td = td - 1 }
+      }
+      let kt = toks[k]
+      if is_kw_or_id(kt, "try") {
+        let te = cat_a_try_body_end(toks, k, rb)
+        if te > k {
+          td = td + 1
+          t_ends.push(te)
+        }
+      }
+      if kt.kind == TokenKind::Ident && cb_pnames.contains(kt.raw) && k + 1 < rb && toks[k + 1].kind == TokenKind::LParen &&
+      !(k > lb + 1 && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
+        let rp = find_matching_delim(toks, k + 1)
+        let has_pc = match le_match_postfix_catch(toks, rp, rb) { Some(_) => true, None => false }
+        if td > 0 || has_pc {
+          return None
+        }
+      }
+      k = k + 1
+    }
+  }
+  Some(raise_idxs)
+}
+
+///| Validate an anonymous bare-`raise` test closure body `[body_s, body_e)`:
+///| allows only `assert_*`, `fail(...)`, approved Category A helpers, canonical stdlib `"__stdlib_err__"`
+///| calls, and nested valid bare-`raise` test closures / bare-`raise` fn types.
+fn cat_a_body_allows_test_panic(
+  toks : Array[Token],
+  body_s : Int,
+  body_e : Int,
+  cfg : ErrorLowerConfig,
+  env : ExternalErrorEnv,
+  pkg_raise_fns : Map[String, Bool],
+  cat_a_rejected : Map[String, Bool],
+  pkg_raise_method_names : Map[String, Bool],
+) -> Bool {
+  let mut k = body_s
+  while k < body_e {
+    let kt = toks[k]
+    if is_kw_or_id(kt, "try") || is_kw_or_id(kt, "catch") {
+      return false
+    }
+    if kt.kind == TokenKind::Keyword && kt.raw == "fn" {
+      match cat_a_parse_anon_bare_raise_closure(toks, k, body_e) {
+        Some((_, nlb, nrb)) => {
+          if !cat_a_body_allows_test_panic(toks, nlb + 1, nrb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names) {
+            return false
+          }
+          k = nrb + 1
+          continue
+        }
+        None => ()
+      }
+    }
+    if is_kw_or_id(kt, "raise") {
+      if !cat_a_is_bare_fn_type_raise(toks, k, body_s, body_e) {
+        return false
+      }
+    }
+    if kt.kind == TokenKind::PkgRef && k + 3 < body_e && toks[k + 1].kind == TokenKind::Dot && toks[k + 3].kind == TokenKind::LParen {
+      let raw_pkg = kt.raw.slice(1, kt.raw.length())
+      match le_resolve_external_call_raw(cfg, env, raw_pkg, toks[k + 2].raw) {
+        Some((_, et)) => if et != "__stdlib_err__" { return false }
+        None => ()
+      }
+    }
+    if kt.kind == TokenKind::Dot && k + 2 < body_e && toks[k + 1].kind == TokenKind::Ident && toks[k + 2].kind == TokenKind::LParen {
+      if pkg_raise_method_names.contains(toks[k + 1].raw) {
+        return false
+      }
+    } else if kt.kind == TokenKind::UpperIdent && k + 3 < body_e && toks[k + 1].kind == TokenKind::ColonColon &&
+    toks[k + 2].kind == TokenKind::Ident && toks[k + 3].kind == TokenKind::LParen {
+      if pkg_raise_method_names.contains(toks[k + 2].raw) {
+        return false
+      }
+    }
+    if kt.kind == TokenKind::Ident && k + 1 < body_e && toks[k + 1].kind == TokenKind::LParen &&
+    !(k > body_s && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
+      if pkg_raise_fns.contains(kt.raw) || cat_a_rejected.contains(kt.raw) {
+        return false
+      }
+    }
+    k = k + 1
+  }
+  true
+}
+
+///| Scan `[s, e)` recursively into all string-interpolation holes, returning true iff ANY
+///| `try` / `try?` / `try!` / `catch` token appears, and recording every identifier mentioned
+///| (ignoring shadowing and call syntax — strictly conservative).
+fn cat_a_scan_catch_and_mentions(
+  toks : Array[Token],
+  s : Int,
+  e : Int,
+  mentions : Map[String, Bool],
+) -> Bool {
+  let mut has_catch = false
+  let mut k = s
+  while k < e {
+    let tk = toks[k]
+    if is_kw_or_id(tk, "try") || is_kw_or_id(tk, "catch") {
+      has_catch = true
+    }
+    if tk.kind == TokenKind::Ident {
+      mentions[tk.raw] = true
+    } else if tk.kind == TokenKind::UpperIdent {
+      mentions[tk.raw] = true
+      if k + 2 < e && toks[k + 1].kind == TokenKind::ColonColon && toks[k + 2].kind == TokenKind::Ident {
+        mentions[tk.raw + "::" + toks[k + 2].raw] = true
+        mentions[toks[k + 2].raw] = true
+      }
+    } else if tk.kind == TokenKind::InterpString || tk.kind == TokenKind::InterpMultiline || tk.kind == TokenKind::StringLit {
+      for sub in interp_holes(tk.raw) {
+        if sub.length() > 1 {
+          if cat_a_scan_catch_and_mentions(sub, 0, sub.length() - 1, mentions) {
+            has_catch = true
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  has_catch
+}
+
+///| Helper: true iff token range `[s, e)` can carry a raising callback or higher-order error boundary
+///| (`raise`, legacy `!`, trait object `&`, a local `raise_bearing_types` type, or — when
+///| `check_generic_params` is true — a generic parameter list `[T]` appearing before `(`).
+fn cat_a_header_can_carry_raise(
+  toks : Array[Token],
+  s : Int,
+  e : Int,
+  raise_bearing_types : Map[String, Bool],
+  check_generic_params : Bool,
+) -> Bool {
+  let mut seen_lparen = false
+  let mut k = s
+  while k < e {
+    let tk = toks[k]
+    if tk.kind == TokenKind::LParen {
+      seen_lparen = true
+    }
+    if check_generic_params && !seen_lparen && tk.kind == TokenKind::LBracket {
+      return true
+    }
+    if is_kw_or_id(tk, "raise") || tk.kind == TokenKind::Bang || tk.kind == TokenKind::Amp {
+      return true
+    }
+    if tk.kind == TokenKind::UpperIdent && raise_bearing_types.contains(tk.raw) {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+///| Package-wide mention-reachability analysis for F6-2a Guard 2:
+///| Every top-level `fn`, `impl`, `test`, `init`, `let`/`const`, and `fnalias` is a graph node.
+///| A node is `has_catch` iff `try` or `catch` appears anywhere inside it (including default
+///| parameter expressions, nested closures, and string-interpolation holes).
+///| Forward propagation from `catch_reachable_nodes` follows all identifier mentions unconditionally.
+///| Backward propagation (`can_catch_nodes`) flows ONLY through nodes whose interface can actually
+///| carry/hold a raising callback (headers with `raise`/`!`/`&`/generic `[T]`/`raise_bearing_types`,
+///| or top-level `let` bindings that are unannotated or reference raising types), avoiding false
+///| backward taint through plain zero-arg/scalar catching helpers while closing higher-order
+///| catchers, transitive global state smuggling, `#alias(...)`, and `fnalias`.
+///| Returns `(catch_reachable_nodes, catch_reachable_names)`.
+fn cat_a_compute_catch_reachability(
+  sources : Array[SourceFile],
+  all_toks : Array[Array[Token]],
+) -> (Map[String, Bool], Map[String, Bool]) {
+  // Step 0: compute transitive `raise_bearing_types` over local struct/enum/type/typealias/trait decls.
+  let raise_bearing_types : Map[String, Bool] = Map()
+  let type_decl_refs : Map[String, Array[String]] = Map()
+  let mut fi0 = 0
+  while fi0 < sources.length() {
+    let toks = all_toks[fi0]
+    let n = toks.length() - 1
+    let mut i = 0
+    let mut depth = 0
+    while i < n {
+      let t = toks[i]
+      if t.kind == TokenKind::LBrace { depth = depth + 1; i = i + 1; continue }
+      if t.kind == TokenKind::RBrace { if depth > 0 { depth = depth - 1 }; i = i + 1; continue }
+      if depth == 0 &&
+      (is_kw_or_id(t, "struct") || is_kw_or_id(t, "enum") || is_kw_or_id(t, "type") ||
+        is_kw_or_id(t, "typealias") || is_kw_or_id(t, "trait")) {
+        let mut tname = ""
+        let mut scan_s = i + 1
+        while scan_s < n && scan_s < i + 6 {
+          if toks[scan_s].kind == TokenKind::UpperIdent {
+            tname = toks[scan_s].raw
+            break
+          }
+          if toks[scan_s].kind == TokenKind::LBrace || toks[scan_s].kind == TokenKind::Eq {
+            break
+          }
+          scan_s = scan_s + 1
+        }
+        // Find end of type declaration (either `{ ... }` or statement end after `=`)
+        let mut end_i = i + 1
+        let mut bd = 0
+        while end_i < n {
+          let et = toks[end_i]
+          if bd == 0 && et.kind == TokenKind::LBrace {
+            end_i = find_matching_delim(toks, end_i) + 1
+            break
+          }
+          if bd == 0 && et.kind == TokenKind::Eq {
+            end_i = le_find_stmt_expr_end(toks, end_i + 1, n)
+            break
+          }
+          if bd == 0 && (et.kind == TokenKind::Semi || (end_i > i + 1 && et.newline_before)) {
+            break
+          }
+          bd = le_step_depth(et.kind, bd)
+          end_i = end_i + 1
+        }
+        if tname.length() > 0 {
+          let refs : Array[String] = []
+          let mut k = scan_s + 1
+          while k < end_i {
+            let tk = toks[k]
+            if is_kw_or_id(tk, "raise") || tk.kind == TokenKind::Bang || tk.kind == TokenKind::Amp {
+              raise_bearing_types[tname] = true
+            } else if tk.kind == TokenKind::UpperIdent && tk.raw != tname {
+              refs.push(tk.raw)
+            }
+            k = k + 1
+          }
+          match type_decl_refs.get(tname) {
+            Some(existing) => {
+              for r in refs { existing.push(r) }
+            }
+            None => type_decl_refs[tname] = refs
+          }
+        }
+        i = if end_i > i { end_i } else { i + 1 }
+        continue
+      }
+      i = i + 1
+    }
+    fi0 = fi0 + 1
+  }
+  let mut rbt_changed = true
+  while rbt_changed {
+    rbt_changed = false
+    for tname in type_decl_refs.keys() {
+      if raise_bearing_types.contains(tname) {
+        continue
+      }
+      match type_decl_refs.get(tname) {
+        Some(refs) => {
+          for r in refs {
+            if raise_bearing_types.contains(r) {
+              raise_bearing_types[tname] = true
+              rbt_changed = true
+              break
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+
+  let can_catch_nodes : Map[String, Bool] = Map()
+  let catch_reachable_nodes : Map[String, Bool] = Map()
+  let catch_reachable_names : Map[String, Bool] = Map()
+  let all_nodes : Array[String] = []
+  let can_bridge_backward : Map[String, Bool] = Map()
+  let raise_let_nodes : Map[String, Bool] = Map()
+  let node_mentions : Map[String, Map[String, Bool]] = Map()
+  let node_decl_names : Map[String, Array[String]] = Map()
+  let name_to_nodes : Map[String, Array[String]] = Map()
+
+  let reg_node_name = fn(nm : String, nid : String) -> Unit {
+    if nm.length() == 0 {
+      return
+    }
+    match name_to_nodes.get(nm) {
+      Some(arr) => arr.push(nid)
+      None => name_to_nodes[nm] = [nid]
+    }
+    match node_decl_names.get(nid) {
+      Some(arr) => arr.push(nm)
+      None => node_decl_names[nid] = [nm]
+    }
+  }
+
+  let mut fi = 0
+  while fi < sources.length() {
+    let sf = sources[fi]
+    let toks = all_toks[fi]
+    let n = toks.length() - 1
+    let mut i = 0
+    let mut depth = 0
+    while i < n {
+      let t = toks[i]
+      if t.kind == TokenKind::LBrace { depth = depth + 1; i = i + 1; continue }
+      if t.kind == TokenKind::RBrace { if depth > 0 { depth = depth - 1 }; i = i + 1; continue }
+      if depth == 0 && t.kind == TokenKind::Keyword && t.raw == "fn" {
+        match le_parse_fn_header(sf.content, toks, i, n) {
+          Some((fname, _, _, _, _, _, _, lb)) => {
+            let rb = find_matching_delim(toks, lb)
+            let nid = "fn:" + fi.to_string() + ":" + i.to_string()
+            all_nodes.push(nid)
+            reg_node_name(fname, nid)
+            let cc = fname.index_of("::")
+            if cc > 0 {
+              reg_node_name(fname.slice(cc + 2, fname.length()), nid)
+            }
+            // Register any `#alias(...)` names attached immediately before this `fn`.
+            let mut ai = i - 1
+            while ai >= 0 {
+              let at = toks[ai]
+              if at.kind == TokenKind::Attr {
+                if at.raw.starts_with("#alias") {
+                  let atoks = lex_moonbit(at.raw.slice(6, at.raw.length()))
+                  let mut ak = 0
+                  while ak < atoks.length() - 1 {
+                    let atk = atoks[ak]
+                    if atk.kind == TokenKind::Ident && atk.raw != "deprecated" && atk.raw != "visibility" {
+                      reg_node_name(atk.raw, nid)
+                    } else if atk.kind == TokenKind::UpperIdent && ak + 2 < atoks.length() - 1 &&
+                    atoks[ak + 1].kind == TokenKind::ColonColon && atoks[ak + 2].kind == TokenKind::Ident {
+                      reg_node_name(atk.raw + "::" + atoks[ak + 2].raw, nid)
+                      reg_node_name(atoks[ak + 2].raw, nid)
+                    }
+                    ak = ak + 1
+                  }
+                }
+                ai = ai - 1
+                continue
+              }
+              if (at.kind == TokenKind::Keyword && (at.raw == "pub" || at.raw == "priv")) ||
+              is_kw_or_id(at, "async") || at.kind == TokenKind::RParen || at.kind == TokenKind::LParen ||
+              (at.kind == TokenKind::Ident && (at.raw == "all" || at.raw == "open" || at.raw == "readonly")) {
+                ai = ai - 1
+                continue
+              }
+              break
+            }
+            if cat_a_header_can_carry_raise(toks, i, lb, raise_bearing_types, true) {
+              can_bridge_backward[nid] = true
+            }
+            let mentions : Map[String, Bool] = Map()
+            let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+            node_mentions[nid] = mentions
+            if has_c {
+              can_catch_nodes[nid] = true
+              catch_reachable_nodes[nid] = true
+            }
+            i = rb + 1
+            continue
+          }
+          None => ()
+        }
+      }
+      if depth == 0 && is_kw_or_id(t, "fnalias") {
+        let end_i = le_find_stmt_expr_end(toks, i + 1, n)
+        let nid = "fnalias:" + fi.to_string() + ":" + i.to_string()
+        all_nodes.push(nid)
+        can_bridge_backward[nid] = true
+        let mentions : Map[String, Bool] = Map()
+        let _ = cat_a_scan_catch_and_mentions(toks, i + 1, end_i, mentions)
+        node_mentions[nid] = mentions
+        let mut ak = i + 1
+        while ak < end_i {
+          if toks[ak].kind == TokenKind::Ident {
+            reg_node_name(toks[ak].raw, nid)
+          }
+          ak = ak + 1
+        }
+        i = if end_i > i { end_i } else { i + 1 }
+        continue
+      }
+      if depth == 0 && is_kw_or_id(t, "impl") {
+        let mut lb = i + 1
+        while lb < n && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
+        if lb < n && toks[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(toks, lb)
+          let nid = "impl:" + fi.to_string() + ":" + i.to_string()
+          all_nodes.push(nid)
+          let mut hi = i + 1
+          let mut seen_with = false
+          while hi < lb {
+            let ht = toks[hi]
+            if ht.kind == TokenKind::UpperIdent {
+              reg_node_name(ht.raw, nid)
+            } else if is_kw_or_id(ht, "with") {
+              seen_with = true
+            } else if seen_with && ht.kind == TokenKind::Ident {
+              reg_node_name(ht.raw, nid)
+              seen_with = false
+            }
+            hi = hi + 1
+          }
+          if cat_a_header_can_carry_raise(toks, i, lb, raise_bearing_types, true) {
+            can_bridge_backward[nid] = true
+          }
+          let mentions : Map[String, Bool] = Map()
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+          node_mentions[nid] = mentions
+          if has_c {
+            can_catch_nodes[nid] = true
+            catch_reachable_nodes[nid] = true
+          }
+          i = rb + 1
+          continue
+        }
+      }
+      if depth == 0 && (is_kw_or_id(t, "test") || is_kw_or_id(t, "init")) {
+        let mut lb = i + 1
+        while lb < n && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
+        if lb < n && toks[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(toks, lb)
+          let pfx = if is_kw_or_id(t, "test") { "test:" } else { "init:" }
+          let nid = pfx + fi.to_string() + ":" + i.to_string()
+          all_nodes.push(nid)
+          let mentions : Map[String, Bool] = Map()
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+          node_mentions[nid] = mentions
+          if has_c {
+            can_catch_nodes[nid] = true
+            catch_reachable_nodes[nid] = true
+          }
+          i = rb + 1
+          continue
+        }
+      }
+      if depth == 0 && t.kind == TokenKind::Keyword && (t.raw == "let" || t.raw == "const") {
+        let mut eq_i = i + 1
+        let mut td = 0
+        while eq_i < n && !(td == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi)) {
+          td = le_step_depth(toks[eq_i].kind, td)
+          eq_i = eq_i + 1
+        }
+        if eq_i < n && toks[eq_i].kind == TokenKind::Eq {
+          let rhs_end = le_find_stmt_expr_end(toks, eq_i + 1, n)
+          let pfx = if t.raw == "let" { "let:" } else { "const:" }
+          let nid = pfx + fi.to_string() + ":" + i.to_string()
+          all_nodes.push(nid)
+          // Bind any top-level identifiers before `:` or `=` on this `let`/`const`
+          let mut bi = i + 1
+          let mut bd = 0
+          let mut colon_i = -1
+          while bi < eq_i {
+            let bt = toks[bi]
+            if bd == 0 && bt.kind == TokenKind::Colon {
+              colon_i = bi
+              break
+            }
+            bd = le_step_depth(bt.kind, bd)
+            if bt.kind == TokenKind::Ident && bt.raw != "mut" {
+              reg_node_name(bt.raw, nid)
+            }
+            bi = bi + 1
+          }
+          if t.raw == "let" {
+            let may_hold_raise = colon_i < 0 ||
+            cat_a_header_can_carry_raise(toks, colon_i + 1, eq_i, raise_bearing_types, false) ||
+            cat_a_header_can_carry_raise(toks, eq_i + 1, rhs_end, raise_bearing_types, false)
+            if may_hold_raise {
+              raise_let_nodes[nid] = true
+              can_bridge_backward[nid] = true
+            }
+          }
+          let mentions : Map[String, Bool] = Map()
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rhs_end, mentions)
+          node_mentions[nid] = mentions
+          if has_c {
+            can_catch_nodes[nid] = true
+            catch_reachable_nodes[nid] = true
+          }
+          i = rhs_end
+          continue
+        }
+      }
+      i = i + 1
+    }
+    fi = fi + 1
+  }
+
+  for nid in catch_reachable_nodes.keys() {
+    match node_decl_names.get(nid) {
+      Some(ns) => {
+        for nm in ns {
+          catch_reachable_names[nm] = true
+        }
+      }
+      None => ()
+    }
+  }
+
+  // Combined monotonic fixpoint:
+  // 1) Forward propagation from `catch_reachable_nodes` along all mentions; any transitively
+  //    reached `raise_let_nodes` enters `can_catch_nodes` (closing indirect setter/getter smuggling).
+  // 2) Backward propagation to `can_catch_nodes` (and `catch_reachable_nodes`) along mentions
+  //    targeting any `can_catch` node in `can_bridge_backward`.
+  let mut changed = true
+  while changed {
+    changed = false
+    for u in catch_reachable_nodes.keys() {
+      match node_mentions.get(u) {
+        Some(ms) => {
+          for nm in ms.keys() {
+            if !catch_reachable_names.contains(nm) {
+              catch_reachable_names[nm] = true
+              changed = true
+            }
+            match name_to_nodes.get(nm) {
+              Some(targets) => {
+                for v in targets {
+                  if !catch_reachable_nodes.contains(v) {
+                    catch_reachable_nodes[v] = true
+                    match node_decl_names.get(v) {
+                      Some(vns) => {
+                        for vnm in vns {
+                          catch_reachable_names[vnm] = true
+                        }
+                      }
+                      None => ()
+                    }
+                    changed = true
+                  }
+                  if raise_let_nodes.contains(v) && !can_catch_nodes.contains(v) {
+                    can_catch_nodes[v] = true
+                    changed = true
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    for u in all_nodes {
+      if can_catch_nodes.contains(u) {
+        continue
+      }
+      match node_mentions.get(u) {
+        Some(ms) => {
+          let mut hits_cc = false
+          for nm in ms.keys() {
+            match name_to_nodes.get(nm) {
+              Some(targets) => {
+                for v in targets {
+                  if can_catch_nodes.contains(v) && can_bridge_backward.contains(v) {
+                    hits_cc = true
+                    break
+                  }
+                }
+              }
+              None => ()
+            }
+            if hits_cc { break }
+          }
+          if hits_cc {
+            can_catch_nodes[u] = true
+            if !catch_reachable_nodes.contains(u) {
+              catch_reachable_nodes[u] = true
+              match node_decl_names.get(u) {
+                Some(uns) => {
+                  for unm in uns {
+                    catch_reachable_names[unm] = true
+                  }
+                }
+                None => ()
+              }
+            }
+            changed = true
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  (catch_reachable_nodes, catch_reachable_names)
+}
+
+///| Scan a catch-unreachable non-`pub` test body `[body_s, body_e)` in `sf.is_test` and collect byte
+///| edits stripping approved bare-`raise` anonymous closures and bare-`raise` local function types.
+///| Caller guarantees the enclosing top-level `fn`/`test` node has NO `try`/`catch` anywhere and is
+///| NOT reachable from any `has_catch` node in the package.
+fn cat_a_collect_test_body_bare_raise_edits(
+  toks : Array[Token],
+  body_s : Int,
+  body_e : Int,
+  cfg : ErrorLowerConfig,
+  env : ExternalErrorEnv,
+  pkg_raise_fns : Map[String, Bool],
+  cat_a_rejected : Map[String, Bool],
+  pkg_raise_method_names : Map[String, Bool],
+  edits : Array[(Int, Int, String)],
+) -> Unit {
+  let mut k = body_s
+  while k < body_e {
+    let kt = toks[k]
+    // Local `let [mut] <name> : <Type> = ...` — strip strictly bare `raise` in function types.
+    if kt.kind == TokenKind::Keyword && kt.raw == "let" {
+      let mut ni = k + 1
+      if ni < body_e && toks[ni].kind == TokenKind::Keyword && toks[ni].raw == "mut" {
+        ni = ni + 1
+      }
+      if ni + 2 < body_e && (toks[ni].kind == TokenKind::Ident || toks[ni].kind == TokenKind::Underscore) &&
+      toks[ni + 1].kind == TokenKind::Colon {
+        let mut eq_i = ni + 2
+        let mut ld = 0
+        while eq_i < body_e && !(ld == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi)) {
+          ld = le_step_depth(toks[eq_i].kind, ld)
+          eq_i = eq_i + 1
+        }
+        if eq_i < body_e && toks[eq_i].kind == TokenKind::Eq {
+          let mut tk = ni + 2
+          while tk < eq_i {
+            if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, ni + 2, eq_i) {
+              edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+            }
+            tk = tk + 1
+          }
+        }
+      }
+    }
+    // Bare-`raise` closure `fn(...) [-> R] raise { ... }` inside a catch-unreachable test node.
+    if kt.kind == TokenKind::Keyword && kt.raw == "fn" {
+      match cat_a_parse_anon_bare_raise_closure(toks, k, body_e) {
+        Some((rk, clb, crb)) => {
+          if cat_a_body_allows_test_panic(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names) {
+            edits.push((toks[rk - 1].end_byte, toks[rk].end_byte, ""))
+            cat_a_collect_test_body_bare_raise_edits(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
+          }
+          k = crb + 1
+          continue
+        }
+        None => ()
+      }
+    }
+    k = k + 1
+  }
+}
+
+///| Phase 1 of checked-error lowering: strip bare `raise` from private top-level test helper functions,
+///| bare-`raise` test callback types, and bare-`raise` test closures (`is_test: true`, non-`pub`,
+///| never caught by `try`/`try?`/`try!`/postfix `catch`, never calling concrete raising fns/methods).
+///| Production files (`is_test: false`) and `pub fn` declarations are NEVER touched.
 ///| Returns `(rewritten_sources, rewritten_fn_keys)` keyed by `rel_path + "::" + fn_name`.
 pub fn preprocess_test_helper_raises_with_env(
   sources : Array[SourceFile],
@@ -3272,13 +4179,15 @@ pub fn preprocess_test_helper_raises_with_env(
     return (sources, Map())
   }
 
+  let (catch_reachable_nodes, catch_reachable_names) = cat_a_compute_catch_reachability(sources, all_toks)
+
   let pkg_raise_fns : Map[String, Bool] = Map()
   let pkg_raise_method_names : Map[String, Bool] = Map()
   let cat_a_cands : Map[String, Bool] = Map()
   let cat_a_rejected : Map[String, Bool] = Map()
+  let helper_param_raise_toks : Map[String, Array[Int]] = Map()
   let fn_callees : Map[String, Array[String]] = Map()
   let fn_method_callees : Map[String, Array[String]] = Map()
-  let called_in_try : Map[String, Bool] = Map()
 
   let mut fi = 0
   while fi < sources.length() {
@@ -3296,44 +4205,54 @@ pub fn preprocess_test_helper_raises_with_env(
         (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
           toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
         match le_parse_fn_header(sf.content, toks, i, n) {
-          Some((fname, _, _, _, has_r, ety, has_rp, lb)) => {
+          Some((fname, op, cp, _, has_r, ety, has_rp, lb)) => {
             let rb = find_matching_delim(toks, lb)
+            let fn_nid = "fn:" + fi.to_string() + ":" + i.to_string()
+            let fn_locals = cat_a_collect_local_bindings(toks, op, cp, lb, rb)
             let callees : Array[String] = []
             let mcallees : Array[String] = []
             let mut k = lb + 1
-            let mut td = 0
-            let t_ends : Array[Int] = []
-            let mut body_err = false
-            while k < rb {
-              while t_ends.length() > 0 && k >= t_ends[t_ends.length() - 1] {
-                let _ = t_ends.pop()
-                if td > 0 { td = td - 1 }
+            let mut body_err = catch_reachable_nodes.contains(fn_nid)
+            // Collect positions of bare-`raise` tokens inside nested valid bare-`raise` closures/let-types
+            // so they do not falsely trigger `body_err` for catch-unreachable private test helpers.
+            let allowed_inner_raise : Map[Int, Bool] = Map()
+            if sf.is_test && !is_pub && !body_err {
+              let mut sk = lb + 1
+              while sk < rb {
+                if toks[sk].kind == TokenKind::Keyword && toks[sk].raw == "fn" {
+                  match cat_a_parse_anon_bare_raise_closure(toks, sk, rb) {
+                    Some((rk, _, _)) => allowed_inner_raise[rk] = true
+                    None => ()
+                  }
+                } else if is_kw_or_id(toks[sk], "raise") && cat_a_is_bare_fn_type_raise(toks, sk, lb + 1, rb) {
+                  allowed_inner_raise[sk] = true
+                }
+                sk = sk + 1
               }
+            }
+            while k < rb {
               let kt = toks[k]
-              if is_kw_or_id(kt, "raise") || is_kw_or_id(kt, "try") || is_kw_or_id(kt, "catch") {
+              if is_kw_or_id(kt, "try") || is_kw_or_id(kt, "catch") {
+                body_err = true
+              } else if is_kw_or_id(kt, "raise") && !allowed_inner_raise.contains(k) {
                 body_err = true
               }
-              // Builtin `fail(...)` disqualifies Category A
               if kt.kind == TokenKind::Ident && kt.raw == "fail" && k + 1 < rb && toks[k + 1].kind == TokenKind::LParen &&
               !(k > lb + 1 && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
-                body_err = true
+                if !sf.is_test || is_pub {
+                  body_err = true
+                }
               }
-              // External raising call `@pkg.fn(...)` disqualifies Category A
               if kt.kind == TokenKind::PkgRef && k + 3 < rb && toks[k + 1].kind == TokenKind::Dot && toks[k + 3].kind == TokenKind::LParen {
                 let raw_pkg = kt.raw.slice(1, kt.raw.length())
                 match le_resolve_external_call_raw(cfg, env, raw_pkg, toks[k + 2].raw) {
-                  Some(_) => body_err = true
+                  Some((_, ext_et)) =>
+                  if !sf.is_test || is_pub || ext_et != "__stdlib_err__" {
+                    body_err = true
+                  }
                   None => ()
                 }
               }
-              if is_kw_or_id(kt, "try") {
-                let te = cat_a_try_body_end(toks, k, rb)
-                if te > k {
-                  td = td + 1
-                  t_ends.push(te)
-                }
-              }
-              // Track `.method(` and `Type::method(` calls
               if kt.kind == TokenKind::Dot && k + 2 < rb && toks[k + 1].kind == TokenKind::Ident && toks[k + 2].kind == TokenKind::LParen {
                 mcallees.push(toks[k + 1].raw)
               } else if kt.kind == TokenKind::UpperIdent && k + 3 < rb && toks[k + 1].kind == TokenKind::ColonColon &&
@@ -3342,14 +4261,8 @@ pub fn preprocess_test_helper_raises_with_env(
               }
               if kt.kind == TokenKind::Ident && k + 1 < rb && toks[k + 1].kind == TokenKind::LParen &&
               !(k > lb + 1 && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
-                callees.push(kt.raw)
-                let rp = find_matching_delim(toks, k + 1)
-                let has_postfix_catch = match le_match_postfix_catch(toks, rp, rb) {
-                  Some(_) => true
-                  None => false
-                }
-                if td > 0 || has_postfix_catch {
-                  called_in_try[kt.raw] = true
+                if !fn_locals.contains(kt.raw) {
+                  callees.push(kt.raw)
                 }
               }
               k = k + 1
@@ -3358,12 +4271,24 @@ pub fn preprocess_test_helper_raises_with_env(
               fn_callees[fname] = callees
               fn_method_callees[fname] = mcallees
             }
+            let mut param_raises_ok = true
+            let fn_key = sf.rel_path + "::" + fname
+            if has_rp {
+              if !is_pub && sf.is_test && op >= 0 && cp > op {
+                match cat_a_collect_bare_raise_params(toks, op, cp, lb, rb) {
+                  Some(ridxs) => helper_param_raise_toks[fn_key] = ridxs
+                  None => param_raises_ok = false
+                }
+              } else {
+                param_raises_ok = false
+              }
+            }
             if has_r || has_rp {
               let cc = fname.index_of("::")
               if cc > 0 {
                 pkg_raise_method_names[fname.slice(cc + 2, fname.length())] = true
                 cat_a_rejected[fname] = true
-              } else if !is_pub && sf.is_test && !has_rp && ety.length() == 0 && !body_err && fname.length() > 0 {
+              } else if !is_pub && sf.is_test && param_raises_ok && (!has_r || ety.length() == 0) && !body_err && fname.length() > 0 {
                 cat_a_cands[fname] = true
               } else if fname.length() > 0 {
                 if has_r && ety.length() > 0 && ety != "Error" {
@@ -3379,134 +4304,119 @@ pub fn preprocess_test_helper_raises_with_env(
           None => ()
         }
       }
-      if is_kw_or_id(t, "try") {
-        let tb = cat_a_try_body_end(toks, i, n)
-        if tb > i {
-          let ks = if i + 1 < tb && toks[i + 1].kind == TokenKind::LBrace { i + 2 } else { i + 1 }
-          let mut k = ks
-          while k < tb {
-            if toks[k].kind == TokenKind::Ident && k + 1 < tb && toks[k + 1].kind == TokenKind::LParen &&
-            !(k > ks && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
-              called_in_try[toks[k].raw] = true
-            }
-            k = k + 1
-          }
-        }
-      }
-      // Postfix `helper(...) catch[!] { ... }` inside top-level `test { ... }` blocks
-      if t.kind == TokenKind::Ident && i + 1 < n && toks[i + 1].kind == TokenKind::LParen &&
-      !(i > 0 && (toks[i - 1].kind == TokenKind::Dot || toks[i - 1].kind == TokenKind::ColonColon)) {
-        let rp = find_matching_delim(toks, i + 1)
-        match le_match_postfix_catch(toks, rp, n) {
-          Some(_) => called_in_try[t.raw] = true
-          None => ()
-        }
-      }
-      i = i + 1
-    }
-    fi = fi + 1
-  }
-
-  if cat_a_cands.length() == 0 {
-    return (sources, Map())
-  }
-
-  let mut ch_try = true
-  while ch_try {
-    ch_try = false
-    for caller in called_in_try.keys() {
-      match fn_callees.get(caller) {
-        Some(cs) => {
-          for c in cs {
-            if !called_in_try.contains(c) {
-              called_in_try[c] = true
-              ch_try = true
-            }
-          }
-        }
-        None => ()
-      }
-    }
-  }
-
-  let cat_a_val : Map[String, Bool] = Map()
-  fi = 0
-  while fi < sources.length() {
-    let toks = all_toks[fi]
-    let n = toks.length() - 1
-    let mut i = 0
-    while i < n {
-      let t = toks[i]
-      if t.kind == TokenKind::Ident && cat_a_cands.contains(t.raw) &&
-      !(i > 0 && ((toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "fn") ||
-        toks[i - 1].kind == TokenKind::Dot || toks[i - 1].kind == TokenKind::ColonColon)) &&
-      !(i + 1 < n && (toks[i + 1].kind == TokenKind::LParen || toks[i + 1].kind == TokenKind::Colon || toks[i + 1].kind == TokenKind::Eq)) {
-        cat_a_val[t.raw] = true
-      }
-      if t.kind == TokenKind::UpperIdent && i + 2 < n && toks[i + 1].kind == TokenKind::ColonColon && toks[i + 2].kind == TokenKind::Ident {
-        let qk = t.raw + "::" + toks[i + 2].raw
-        if cat_a_cands.contains(qk) && !(i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "fn") &&
-        !(i + 3 < n && toks[i + 3].kind == TokenKind::LParen) {
-          cat_a_val[qk] = true
-        }
-      }
       i = i + 1
     }
     fi = fi + 1
   }
 
   let cat_a_approved : Map[String, Bool] = Map()
-  for cname in cat_a_cands.keys() {
-    let mut ok = !called_in_try.contains(cname) && !cat_a_val.contains(cname)
-    if ok {
-      match fn_callees.get(cname) {
-        Some(cs) => {
-          for c in cs {
-            if pkg_raise_fns.contains(c) || cat_a_rejected.contains(c) {
-              ok = false
-              break
+  if cat_a_cands.length() > 0 {
+    let cat_a_val : Map[String, Bool] = Map()
+    fi = 0
+    while fi < sources.length() {
+      let sf_v = sources[fi]
+      let toks = all_toks[fi]
+      let n = toks.length() - 1
+      let mut i = 0
+      let mut depth = 0
+      let mut cur_block_end = -1
+      let mut cur_locals : Map[String, Bool] = Map()
+      while i < n {
+        if cur_block_end >= 0 && i > cur_block_end {
+          cur_block_end = -1
+          cur_locals = Map()
+        }
+        let t = toks[i]
+        if depth == 0 && t.kind == TokenKind::Keyword && t.raw == "fn" {
+          match le_parse_fn_header(sf_v.content, toks, i, n) {
+            Some((_, op_v, cp_v, _, _, _, _, lb_v)) => {
+              let rb_v = find_matching_delim(toks, lb_v)
+              cur_locals = cat_a_collect_local_bindings(toks, op_v, cp_v, lb_v, rb_v)
+              cur_block_end = rb_v
             }
+            None => ()
+          }
+        } else if depth == 0 && is_kw_or_id(t, "test") {
+          let mut lb_v = i + 1
+          while lb_v < n && toks[lb_v].kind != TokenKind::LBrace { lb_v = lb_v + 1 }
+          if lb_v < n && toks[lb_v].kind == TokenKind::LBrace {
+            let rb_v = find_matching_delim(toks, lb_v)
+            cur_locals = cat_a_collect_local_bindings(toks, -1, -1, lb_v, rb_v)
+            cur_block_end = rb_v
           }
         }
-        None => ()
+        if t.kind == TokenKind::LBrace { depth = depth + 1 }
+        else if t.kind == TokenKind::RBrace { if depth > 0 { depth = depth - 1 } }
+        if t.kind == TokenKind::Ident && cat_a_cands.contains(t.raw) && !cur_locals.contains(t.raw) &&
+        !(i > 0 && ((toks[i - 1].kind == TokenKind::Keyword && (toks[i - 1].raw == "fn" || toks[i - 1].raw == "let" || toks[i - 1].raw == "mut" || toks[i - 1].raw == "for")) ||
+          toks[i - 1].kind == TokenKind::Dot || toks[i - 1].kind == TokenKind::ColonColon)) &&
+        !(i + 1 < n && (toks[i + 1].kind == TokenKind::LParen || toks[i + 1].kind == TokenKind::Colon || toks[i + 1].kind == TokenKind::Eq || toks[i + 1].kind == TokenKind::Dot)) {
+          cat_a_val[t.raw] = true
+        }
+        if t.kind == TokenKind::UpperIdent && i + 2 < n && toks[i + 1].kind == TokenKind::ColonColon && toks[i + 2].kind == TokenKind::Ident {
+          let qk = t.raw + "::" + toks[i + 2].raw
+          if cat_a_cands.contains(qk) && !(i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "fn") &&
+          !(i + 3 < n && toks[i + 3].kind == TokenKind::LParen) {
+            cat_a_val[qk] = true
+          }
+        }
+        i = i + 1
+      }
+      fi = fi + 1
+    }
+
+    for cname in cat_a_cands.keys() {
+      let mut ok = !catch_reachable_names.contains(cname) && !cat_a_val.contains(cname)
+      if ok {
+        match fn_callees.get(cname) {
+          Some(cs) => {
+            for c in cs {
+              if pkg_raise_fns.contains(c) || cat_a_rejected.contains(c) {
+                ok = false
+                break
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      if ok {
+        match fn_method_callees.get(cname) {
+          Some(ms) => {
+            for m in ms {
+              if pkg_raise_method_names.contains(m) {
+                ok = false
+                break
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      if ok {
+        cat_a_approved[cname] = true
+      } else {
+        cat_a_rejected[cname] = true
       }
     }
-    if ok {
-      match fn_method_callees.get(cname) {
-        Some(ms) => {
-          for m in ms {
-            if pkg_raise_method_names.contains(m) {
-              ok = false
-              break
+    // Fixpoint: reject any approved helper that calls a newly rejected helper
+    let mut ch_rej = true
+    while ch_rej {
+      ch_rej = false
+      for cname in cat_a_approved.keys() {
+        if cat_a_rejected.contains(cname) { continue }
+        match fn_callees.get(cname) {
+          Some(cs) => {
+            for c in cs {
+              if cat_a_rejected.contains(c) {
+                cat_a_rejected[cname] = true
+                ch_rej = true
+                break
+              }
             }
           }
+          None => ()
         }
-        None => ()
-      }
-    }
-    if ok {
-      cat_a_approved[cname] = true
-    } else {
-      cat_a_rejected[cname] = true
-    }
-  }
-  // Fixpoint: reject any approved helper that calls a newly rejected helper
-  let mut ch_rej = true
-  while ch_rej {
-    ch_rej = false
-    for cname in cat_a_approved.keys() {
-      if cat_a_rejected.contains(cname) { continue }
-      match fn_callees.get(cname) {
-        Some(cs) => {
-          for c in cs {
-            if cat_a_rejected.contains(c) {
-              cat_a_rejected[cname] = true
-              ch_rej = true
-              break
-            }
-          }
-        }
-        None => ()
       }
     }
   }
@@ -3516,6 +4426,11 @@ pub fn preprocess_test_helper_raises_with_env(
   fi = 0
   while fi < sources.length() {
     let sf = sources[fi]
+    if !sf.is_test {
+      out_sources.push(sf)
+      fi = fi + 1
+      continue
+    }
     let src = sf.content
     let toks = all_toks[fi]
     let n = toks.length() - 1
@@ -3527,16 +4442,34 @@ pub fn preprocess_test_helper_raises_with_env(
       if t.kind == TokenKind::LBrace { depth = depth + 1; i = i + 1; continue }
       if t.kind == TokenKind::RBrace { if depth > 0 { depth = depth - 1 }; i = i + 1; continue }
       if depth == 0 && t.kind == TokenKind::Keyword && t.raw == "fn" {
+        let is_pub = (i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "pub") ||
+        (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
+          toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
         match le_parse_fn_header(src, toks, i, n) {
-          Some((fname, _, cp, rty, has_r, ety, _, lb)) => {
+          Some((fname, _, cp, rty, has_r, ety, has_rp, lb)) => {
             let rb = find_matching_delim(toks, lb)
-            if has_r && ety.length() == 0 && cat_a_approved.contains(fname) && !cat_a_rejected.contains(fname) {
-              let eff_rty = if rty.length() > 0 { rty } else { "Unit" }
-              let new_hdr = src.slice(t.start_byte, toks[cp].end_byte) + " -> " + eff_rty + " "
-              if !str_has(new_hdr, "raise") {
-                edits.push((t.start_byte, toks[lb].start_byte, new_hdr))
-                rewritten[sf.rel_path + "::" + fname] = true
+            let fn_key = sf.rel_path + "::" + fname
+            let is_approved_helper = !is_pub && cat_a_approved.contains(fname) && !cat_a_rejected.contains(fname)
+            if is_approved_helper && (has_r || has_rp) {
+              if has_rp {
+                match helper_param_raise_toks.get(fn_key) {
+                  Some(ridxs) => {
+                    for rk in ridxs {
+                      edits.push((toks[rk - 1].end_byte, toks[rk].end_byte, ""))
+                    }
+                  }
+                  None => ()
+                }
               }
+              if has_r && ety.length() == 0 {
+                let eff_rty = if rty.length() > 0 { rty } else { "Unit" }
+                edits.push((toks[cp].end_byte, toks[lb].start_byte, " -> " + eff_rty + " "))
+                rewritten[fn_key] = true
+              }
+            }
+            let fn_nid = "fn:" + fi.to_string() + ":" + i.to_string()
+            if !is_pub && !cat_a_rejected.contains(fname) && !catch_reachable_nodes.contains(fn_nid) {
+              cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
             }
             i = rb + 1
             continue
@@ -3544,10 +4477,46 @@ pub fn preprocess_test_helper_raises_with_env(
           None => ()
         }
       }
+      if depth == 0 && is_kw_or_id(t, "test") {
+        let mut lb = i + 1
+        while lb < n && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
+        if lb < n && toks[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(toks, lb)
+          let test_nid = "test:" + fi.to_string() + ":" + i.to_string()
+          if !catch_reachable_nodes.contains(test_nid) {
+            cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
+          }
+          i = rb + 1
+          continue
+        }
+      }
       i = i + 1
     }
-    out_sources.push(if edits.length() > 0 {
-      SourceFile::{ rel_path: sf.rel_path, content: apply_byte_edits(src, edits), is_test: sf.is_test }
+    // Sort edits by start_byte and drop duplicates before applying
+    let dedup_edits : Array[(Int, Int, String)] = []
+    if edits.length() > 0 {
+      // Insertion sort (edit count per file is small)
+      let mut a = 1
+      while a < edits.length() {
+        let cur = edits[a]
+        let mut b = a - 1
+        while b >= 0 && edits[b].0 > cur.0 {
+          edits[b + 1] = edits[b]
+          b = b - 1
+        }
+        edits[b + 1] = cur
+        a = a + 1
+      }
+      let mut last_end = -1
+      for ed in edits {
+        if ed.0 >= last_end {
+          dedup_edits.push(ed)
+          last_end = ed.1
+        }
+      }
+    }
+    out_sources.push(if dedup_edits.length() > 0 {
+      SourceFile::{ rel_path: sf.rel_path, content: apply_byte_edits(src, dedup_edits), is_test: sf.is_test }
     } else {
       sf
     })

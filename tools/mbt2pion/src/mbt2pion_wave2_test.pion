@@ -1,0 +1,615 @@
+///| Wave 2 soundness and regression tests:
+///| - `returns_fresh_array` (direct, lifted capture alias, nested non-escaping local closures,
+///|   tuple slot 0, `if`/`match` branches, local fresh-array closure, negative escape cases)
+///| - bottom-type unconditionally-diverging functions (`abort`/`panic` vs early `return` / shadowed)
+///| - Gate C unnamed fresh-array `.iter()` chains (including `.drop()`, `.filter()`, `for`,
+///|   and inside string interpolation holes) + negative non-fresh receivers
+///| - `for_in_iter_body_allow_with_summary` positive & negative
+///| - `arr_dedup` mutating + non-fresh classification
+///| - `stage_b_stub_slice_placeholders` byte-length preservation
+
+fn w2_find_iter_dot(tokens : Array[Token]) -> Int {
+  let mut i = 1
+  while i + 2 < tokens.length() {
+    if tokens[i].kind == TokenKind::Dot &&
+    (tokens[i + 1].raw == "iter" || tokens[i + 1].raw == "iter2" || tokens[i + 1].raw == "rev_iter") &&
+    tokens[i + 2].kind == TokenKind::LParen {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+test "wave2: returns_fresh_array positive (alias, nested closures, tuple0, branches) and negative (param, escape, arr_dedup)" {
+  let src =
+  "fn fill_out(dst : Array[Int], x : Int) -> Unit {\n" +
+  "  dst.push(x)\n" +
+  "}\n" +
+  "fn rec_walk_ok(dst : Array[Int], n : Int) -> Unit {\n" +
+  "  dst.push(n)\n" +
+  "  if n > 0 { rec_walk_ok(dst, n - 1) }\n" +
+  "}\n" +
+  "fn rec_walk_escape(dst : Array[Int], n : Int) -> Unit {\n" +
+  "  if n <= 0 { saved.push(dst); return }\n" +
+  "  rec_walk_escape(dst, n - 1)\n" +
+  "}\n" +
+  "fn fresh_via_lifted_cap(n : Int) -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  let __mbt_cap_1_out = out; ()\n" +
+  "  fill_out(__mbt_cap_1_out, n)\n" +
+  "  out\n" +
+  "}\n" +
+  "fn fresh_via_recursive_lifted_cap(n : Int) -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  let __mbt_cap_2_out = out; ()\n" +
+  "  rec_walk_ok(__mbt_cap_2_out, n)\n" +
+  "  out\n" +
+  "}\n" +
+  "fn not_fresh_recursive_escape(n : Int) -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  let __mbt_cap_3_out = out; ()\n" +
+  "  rec_walk_escape(__mbt_cap_3_out, n)\n" +
+  "  out\n" +
+  "}\n" +
+  "fn fresh_via_nested_closures(n : Int) -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  let put = fn(v : Int) { out.push(v) }\n" +
+  "  let put2 = fn(v : Int) { put(v); put(v + 1) }\n" +
+  "  put2(n)\n" +
+  "  out\n" +
+  "}\n" +
+  "fn fresh_pair() -> (Array[Int], Int) {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  out.push(1)\n" +
+  "  (out, 1)\n" +
+  "}\n" +
+  "fn fresh_from_tuple0(flag : Bool) -> Array[Int] {\n" +
+  "  if flag { fresh_pair().0 } else { [2, 3] }\n" +
+  "}\n" +
+  "fn not_fresh_param(xs : Array[Int]) -> Array[Int] {\n" +
+  "  xs\n" +
+  "}\n" +
+  "let saved : Array[Array[Int]] = []\n" +
+  "fn not_fresh_escapes() -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  saved.push(out)\n" +
+  "  out\n" +
+  "}\n" +
+  "fn not_fresh_closure_escapes(sink : (() -> Unit) -> Unit) -> Array[Int] {\n" +
+  "  let out : Array[Int] = []\n" +
+  "  sink(fn() { out.push(1) })\n" +
+  "  out\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary([toks], ["w2_fresh.pion"], [src], empty_pkg_query_types(), Map(), Map())
+  assert_true(ms.fresh_array_ret_fns.contains("fresh_via_lifted_cap"), "lifted capture alias to non-escaping param must prove returns_fresh_array")
+  assert_true(ms.fresh_array_ret_fns.contains("fresh_via_recursive_lifted_cap"), "recursive lifted capture helper pushing to out must prove returns_fresh_array")
+  assert_true(!ms.fresh_array_ret_fns.contains("not_fresh_recursive_escape"), "recursive lifted helper escaping out in base case MUST fail closed")
+  assert_true(ms.fresh_array_ret_fns.contains("fresh_via_nested_closures"), "nested direct-call-only local closures must prove returns_fresh_array")
+  assert_true(ms.fresh_array_tuple0_ret_fns.contains("fresh_pair"), "fresh_pair must be proven fresh_array_tuple0_ret_fns")
+  assert_true(ms.fresh_array_ret_fns.contains("fresh_from_tuple0"), "if branches of fresh_pair().0 and literal must prove returns_fresh_array")
+  assert_true(!ms.fresh_array_ret_fns.contains("not_fresh_param"), "returning param must NOT be fresh")
+  assert_true(!ms.fresh_array_ret_fns.contains("not_fresh_escapes"), "escaped local pushed into global must NOT be fresh")
+  assert_true(!ms.fresh_array_ret_fns.contains("not_fresh_closure_escapes"), "local captured by escaping closure must NOT be fresh")
+
+  // `mbt_compat::arr_dedup` mutates in place and returns Unit: MUST NOT be classified as fresh array RHS.
+  let dedup_toks = lex_moonbit("mbt_compat::arr_dedup(xs)")
+  assert_true(!is_fresh_array_rhs(dedup_toks, 0, dedup_toks.length() - 1), "arr_dedup is in-place Unit, never a fresh array RHS")
+  let drop_toks = lex_moonbit("mbt_compat::arr_drop(xs, 1)")
+  assert_true(is_fresh_array_rhs(drop_toks, 0, drop_toks.length() - 1), "arr_drop allocates a fresh array")
+}
+
+test "wave2: unconditionally diverging bottom-type rule (positive and negative)" {
+  let src =
+  "fn opaque_log(msg : String) -> Unit {\n" +
+  "  let f : () -> Unit = fn() { () }\n" +
+  "  f()\n" +
+  "  ignore(msg)\n" +
+  "}\n" +
+  "fn halt_always(msg : String) -> Unit {\n" +
+  "  opaque_log(msg)\n" +
+  "  abort(msg)\n" +
+  "}\n" +
+  "fn halt_with_early_return(flag : Bool, msg : String) -> Unit {\n" +
+  "  if flag { return }\n" +
+  "  opaque_log(msg)\n" +
+  "  abort(msg)\n" +
+  "}\n" +
+  "fn halt_shadowed_abort(msg : String) -> Unit {\n" +
+  "  let abort = fn(_s : String) { () }\n" +
+  "  opaque_log(msg)\n" +
+  "  abort(msg)\n" +
+  "}\n" +
+  "fn caller_clean(flag : Bool) -> Int {\n" +
+  "  if flag { halt_always(\"bad\") }\n" +
+  "  42\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary([toks], ["w2_div.pion"], [src], empty_pkg_query_types(), Map(), Map())
+  match ms.summaries.get("halt_always") {
+    Some(s_always) => assert_true(!s_always.unknown && !s_always.mutates_any_array, "unconditionally diverging fn must be bottom (unknown=false)")
+    None => assert_true(false, "halt_always summary missing")
+  }
+  match ms.summaries.get("caller_clean") {
+    Some(s_caller) => assert_true(!s_caller.unknown, "caller of unconditionally diverging fn must stay unknown=false")
+    None => assert_true(false, "caller_clean summary missing")
+  }
+  match ms.summaries.get("halt_with_early_return") {
+    Some(s_early) => assert_true(s_early.unknown, "fn with early return before abort must NOT get bottom exemption")
+    None => assert_true(false, "halt_with_early_return summary missing")
+  }
+  match ms.summaries.get("halt_shadowed_abort") {
+    Some(s_shadow) => assert_true(s_shadow.unknown, "fn shadowing abort must NOT get bottom exemption")
+    None => assert_true(false, "halt_shadowed_abort summary missing")
+  }
+}
+
+test "wave2: Gate C unnamed fresh-array .iter() chains, local fresh closure, interp hole, and negative checks" {
+  let src =
+  "fn mk_fresh() -> Array[Int] { [1, 2, 3] }\n" +
+  "let shared : Array[Int] = [1, 2, 3]\n" +
+  "fn get_shared() -> Array[Int] { shared }\n" +
+  "fn ok_unnamed_chain(cb : (Int) -> Bool) -> Array[Int] {\n" +
+  "  mk_fresh().iter().filter(cb).collect()\n" +
+  "}\n" +
+  "fn ok_qual_fresh(xs : Array[Int], cb : (Int) -> Bool) -> Array[Int] {\n" +
+  "  mbt_compat::arr_filter(xs, cb).iter().drop(1).collect()\n" +
+  "}\n" +
+  "fn ok_local_closure(xs : Array[Int], cb : (Int) -> Bool) -> Option[Int] {\n" +
+  "  let read = fn() { mbt_compat::arr_filter(xs, fn(x) { x > 0 }) }\n" +
+  "  read().iter().find_first(cb)\n" +
+  "}\n" +
+  "fn bad_shared_chain(cb : (Int) -> Bool) -> Array[Int] {\n" +
+  "  get_shared().iter().filter(cb).collect()\n" +
+  "}\n" +
+  "fn bad_local_closure_shared(cb : (Int) -> Bool) -> Option[Int] {\n" +
+  "  let read = fn() { get_shared() }\n" +
+  "  read().iter().find_first(cb)\n" +
+  "}\n" +
+  "fn ok_second_iter_after_rewritten_first(xs : Array[Int], cb : (Int) -> Bool) -> Bool {\n" +
+  "  let inside = mbt_compat::arr_filter(xs, fn(x) { x > 0 })\n" +
+  "  let a = mbt_compat::arr_iter(inside).any(fn(x) { x == 1 })\n" +
+  "  let b = inside.iter().any(cb)\n" +
+  "  a && b\n" +
+  "}\n" +
+  "fn bad_escaped_arr_iter(xs : Array[Int], cb : (Int) -> Bool) -> Bool {\n" +
+  "  let inside = mbt_compat::arr_filter(xs, fn(x) { x > 0 })\n" +
+  "  let _kept = mbt_compat::arr_iter(inside)\n" +
+  "  inside.iter().any(cb)\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary([toks], ["w2_gatec.pion"], [src], empty_pkg_query_types(), Map(), Map())
+
+  let find_iter_in_fn = fn(fname : String) -> Int {
+    let mut i = 0
+    while i + 1 < toks.length() {
+      if toks[i].raw == "fn" && toks[i + 1].raw == fname {
+        let mut k = i + 2
+        while k < toks.length() && toks[k].kind != TokenKind::LBrace { k = k + 1 }
+        let rb = find_matching_delim(toks, k)
+        let mut j = k + 1
+        while j + 2 < rb {
+          if toks[j].kind == TokenKind::Dot && toks[j + 1].raw == "iter" && toks[j + 2].kind == TokenKind::LParen {
+            return j
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    -1
+  }
+
+  assert_true(ms_is_fresh_unnamed_receiver_for_iter(ms, toks, find_iter_in_fn("ok_unnamed_chain"), src, None), "unnamed fresh fn().iter().filter() must be allowed")
+  assert_true(ms_is_fresh_unnamed_receiver_for_iter(ms, toks, find_iter_in_fn("ok_qual_fresh"), src, None), "mbt_compat::arr_filter(...).iter().drop(1) must be allowed via :: receiver path")
+  assert_true(ms_is_fresh_unnamed_receiver_for_iter(ms, toks, find_iter_in_fn("ok_local_closure"), src, None), "single-binding local fresh closure read().iter() must be allowed")
+  assert_true(!ms_is_fresh_unnamed_receiver_for_iter(ms, toks, find_iter_in_fn("bad_shared_chain"), src, None), "non-fresh get_shared().iter() MUST fail closed")
+  assert_true(!ms_is_fresh_unnamed_receiver_for_iter(ms, toks, find_iter_in_fn("bad_local_closure_shared"), src, None), "local closure returning non-fresh array MUST fail closed")
+  assert_true(ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("ok_second_iter_after_rewritten_first"), src, None), "second .iter().any() after already-rewritten mbt_compat::arr_iter(v).any() must be allowed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("bad_escaped_arr_iter"), src, None), "stored mbt_compat::arr_iter(v) escapes v and MUST fail closed")
+
+  // String interpolation hole with unnamed fresh array receiver `.iter().take(2)`
+  let interp_src = "fn fmt_diff(xs : Array[String]) -> String {\n  \"gone \\{mbt_compat::arr_filter(xs, fn(w) { w != \"\" }).iter().take(2).collect().join(\",\")}\"\n}\n"
+  let itoks = lex_moonbit(interp_src)
+  let ims = collect_pkg_mutation_summary([itoks], ["w2_interp.pion"], [interp_src], empty_pkg_query_types(), Map(), Map())
+  let ft : Map[String, Array[Token]] = Map()
+  ft["w2_interp.pion"] = itoks
+  let idiags : Array[Diag] = []
+  let idrift : Array[DriftEntry] = []
+  let col_iter = interp_src.slice(interp_src.index_of("\n") + 1, interp_src.length()).index_of(".iter(") + 2
+  assert_true(
+    stage_b_check_kept_iter_with_summary(ft, ims, "w2_interp.pion", interp_src, None, Map(), "String", 2, col_iter, idiags, idrift),
+    "unnamed fresh mbt_compat::arr_filter(...).iter().take(2) inside InterpString must be allowed",
+  )
+}
+
+test "wave2: for_in_iter_body_allow_with_summary positive and negative" {
+  let src_ok =
+  "fn read_only(x : Int) -> Int { x + 1 }\n" +
+  "fn f_ok(xs : Array[Int]) -> Int {\n" +
+  "  let mut acc = 0\n" +
+  "  for x in xs.iter().drop(1) {\n" +
+  "    acc = acc + read_only(x)\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n"
+  let toks_ok = lex_moonbit(src_ok)
+  let ms_ok = collect_pkg_mutation_summary([toks_ok], ["for_ok.pion"], [src_ok], empty_pkg_query_types(), Map(), Map())
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_ok, w2_find_iter_dot(toks_ok), ms_ok, src_ok, None, "Int") != None,
+    "for-in over xs.iter().drop(1) with pure read body must be allowed",
+  )
+
+  let src_bad =
+  "fn f_bad(xs : Array[Int]) -> Unit {\n" +
+  "  for x in xs.iter().drop(1) {\n" +
+  "    xs.push(x)\n" +
+  "  }\n" +
+  "}\n"
+  let toks_bad = lex_moonbit(src_bad)
+  let ms_bad = collect_pkg_mutation_summary([toks_bad], ["for_bad.pion"], [src_bad], empty_pkg_query_types(), Map(), Map())
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_bad, w2_find_iter_dot(toks_bad), ms_bad, src_bad, None, "Int") == None,
+    "for-in over xs.iter().drop(1) mutating xs MUST fail closed",
+  )
+}
+
+test "wave2: stage_b_stub_slice_placeholders preserves exact byte offsets" {
+  let line3 = "  let x = mbt_compat::__mbt_slice_owned(xs.map(f), 0, 1)\n"
+  let (s3, ch3) = stage_b_stub_slice_placeholders(line3)
+  assert_true(ch3 && s3.length() == line3.length(), "3-arg __mbt_slice_owned stub must preserve exact byte length")
+  assert_true(str_has(s3, "__mbt_b_slice_owned3_ignore_s(xs.map(f), 0, 1)"), "3-arg __mbt_slice_owned stub name")
+
+  let line4 = "  let ws = mbt_compat::__mbt_slice_owned(xs, 0, 2, \"__ITER__\").collect()\n"
+  let (s4, ch4) = stage_b_stub_slice_placeholders(line4)
+  assert_true(!ch4 && s4 == line4, "4-arg tagged __mbt_slice_owned (e.g. __ITER__) must NOT be stubbed as T")
+
+  let lineb = "  let v = mbt_compat::__mbt_slice_borrow(xs.map(f), 0, 1)\n"
+  let (sb, chb) = stage_b_stub_slice_placeholders(lineb)
+  assert_true(chb && sb.length() == lineb.length(), "3-arg __mbt_slice_borrow stub must preserve exact byte length")
+  assert_true(str_has(sb, "__mbt_b_slice_borrow3_ignore_s(xs.map(f), 0, 1)"), "3-arg __mbt_slice_borrow stub name")
+}
+
+test "wave2: stage_b_find_for_in_body_lbrace skips closure and struct braces" {
+  let ln1 = "  for w in mbt_compat::arr_filter(want, fn(w) { !now.contains(w) }).iter().take(8) {"
+  let in1 = ln1.index_of(" in ")
+  let b1 = stage_b_find_for_in_body_lbrace(ln1, in1 + 4)
+  assert_true(b1 == ln1.length() - 1, "must find trailing loop brace, not closure brace inside arr_filter")
+
+  let ln2 = "  for x in { let a = f(); a }.iter() { g(x) }; if ok { h() }"
+  let in2 = ln2.index_of(" in ")
+  let b2 = stage_b_find_for_in_body_lbrace(ln2, in2 + 4)
+  assert_true(ln2.slice(in2 + 4, b2).trim() == "{ let a = f(); a }.iter()", "must skip leading block expr and stop at loop body brace")
+
+  let ln3 = "  for x in MyStruct { a: 1 }.items() {"
+  let in3 = ln3.index_of(" in ")
+  let b3 = stage_b_find_for_in_body_lbrace(ln3, in3 + 4)
+  assert_true(b3 == ln3.length() - 1, "must skip struct literal brace before .items()")
+}
+
+test "wave2: interp string debug render preserves non-escaping fresh local" {
+  let src =
+  "let g_stash : Array[Array[Int]] = []\n" +
+  "fn escape_arr(xs : Array[Int]) -> String {\n" +
+  "  g_stash.push(xs)\n" +
+  "  \"\"\n" +
+  "}\n" +
+  "fn ok_dbg_alias() -> Bool {\n" +
+  "  let renew = [1, 2, 3]\n" +
+  "  let ok = renew.iter().any(fn(c) { c > 1 })\n" +
+  "  let msg = \"dbg: \\{mbt_compat::mbt_debug_render({ let __mbt_dbg_a_0 = renew; __mbt_dbg_a_0.length() })}\"\n" +
+  "  ok && msg.length() > 0\n" +
+  "}\n" +
+  "fn ok_dbg_arr_map() -> Bool {\n" +
+  "  let runs = [1, 2, 3]\n" +
+  "  let ok = runs.iter().all(fn(c) { c > 0 })\n" +
+  "  let msg = \"dbg: \\{mbt_compat::mbt_debug_render({ let __mbt_dbg_a_0 = mbt_compat::arr_map(runs, fn(x) { x }); __mbt_dbg_a_0.length() })}\"\n" +
+  "  ok && msg.length() > 0\n" +
+  "}\n" +
+  "fn bad_interp_direct() -> Bool {\n" +
+  "  let v = [1, 2]\n" +
+  "  let ok = v.iter().any(fn(c) { c > 1 })\n" +
+  "  let msg = \"raw: \\{v}\"\n" +
+  "  ok && msg.length() > 0\n" +
+  "}\n" +
+  "fn bad_interp_escape() -> Bool {\n" +
+  "  let v = [1, 2]\n" +
+  "  let ok = v.iter().any(fn(c) { c > 1 })\n" +
+  "  let msg = \"esc: \\{escape_arr(v)}\"\n" +
+  "  ok && msg.length() > 0\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary([toks], ["w2_interp_dbg.pion"], [src], empty_pkg_query_types(), Map(), Map())
+  let find_iter = fn(fname : String) -> Int {
+    let mut i = 0
+    while i + 1 < toks.length() {
+      if toks[i].raw == "fn" && toks[i + 1].raw == fname {
+        let mut k = i + 2
+        while k < toks.length() && toks[k].kind != TokenKind::LBrace { k = k + 1 }
+        let rb = find_matching_delim(toks, k)
+        let mut j = k + 1
+        while j + 2 < rb {
+          if toks[j].kind == TokenKind::Dot && toks[j + 1].raw == "iter" && toks[j + 2].kind == TokenKind::LParen {
+            return j
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    -1
+  }
+  assert_true(ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter("ok_dbg_alias"), src, None), "mbt_debug_render local alias in InterpString must be non-escaping")
+  assert_true(ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter("ok_dbg_arr_map"), src, None), "mbt_compat::arr_map(runs, ...) in InterpString must be non-escaping")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter("bad_interp_direct"), src, None), "direct \\{v} in InterpString MUST fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter("bad_interp_escape"), src, None), "escape_arr(v) in InterpString MUST fail closed")
+}
+
+test "wave2: Opus R1 soundness regressions (P0-2a..f, P0-3, P0-5, P1-6, P1-7)" {
+  // P0-2a..f: all subtle escape & shadowing paths MUST fail closed (`returns_fresh_array == false`)
+  let src_p02 =
+  "struct Holder { mut items : Array[Int] }\n" +
+  "struct Bag { mut st : Array[Array[Int]] }\n" +
+  "let g_cbs : Array[() -> Unit] = []\n" +
+  "let g_arrs : Array[Array[Int]] = []\n" +
+  "fn stash_arr(xs : Array[Int]) -> Int { g_arrs.push(xs); 0 }\n" +
+  "fn stash_cb(f : () -> Unit) -> Unit { g_cbs.push(f) }\n" +
+  "fn stash_s(f : () -> Unit) -> String { g_cbs.push(f); \"\" }\n" +
+  "fn ro_fn(xs : Array[Int]) -> Int { xs.length() }\n" +
+  "fn two(esc : Array[Int], ro : Array[Int], k~ : Int = 0) -> Int { g_arrs.push(esc); ro.length() + k }\n" +
+  "fn Bag::put(b : Bag, ro : Array[Int], esc : Array[Int]) -> Int { b.st.push(esc); ro.length() }\n" +
+  "fn with_cb_interp(f : () -> Unit) -> String { \"\\{stash_s(f)}\" }\n" +
+  "fn mk_real_fresh() -> Array[Int] { [1, 2] }\n" +
+  "fn bad_newline_bracket(h : Holder) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  h.items = xs\n" +
+  "  [1, 2]\n" +
+  "}\n" +
+  "fn bad_newline_pipe() -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let _a = xs\n" +
+  "  |> stash_arr\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_interp_local_cb() -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let c = fn() { xs.push(9) }\n" +
+  "  let _s = \"\\{stash_s(c)}\"\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_interp_param_cb() -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let _s = with_cb_interp(fn() { xs.push(9) })\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_nested_local_cb(ys : Array[Int]) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let reg = fn(y : Int) { stash_cb(fn() { xs.push(y) }) }\n" +
+  "  reg(ys[0])\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_nested_hof_cb(ys : Array[Int]) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  mbt_compat::arr_each(ys, fn(y) { stash_cb(fn() { xs.push(y) }) })\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_fold_init_cb(ys : Array[Int]) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let f = mbt_compat::arr_fold(ys, fn() { xs.push(9) }, fn(acc, _y) { acc })\n" +
+  "  stash_cb(f)\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_labeled_reorder(zz : Array[Int]) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let _ = two(k=1, xs, zz)\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_non_self_method(b : Bag, zz : Array[Int]) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let _ = b.put(zz, xs)\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_tuple_shadow(o : ((Array[Int]) -> Int, Int)) -> Array[Int] {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  let (ro_fn, _) = o\n" +
+  "  let _ = ro_fn(xs)\n" +
+  "  xs\n" +
+  "}\n" +
+  "fn bad_match_shadow_fresh(o : Option[() -> Array[Int]]) -> Array[Int] {\n" +
+  "  match o {\n" +
+  "    Some(mk_real_fresh) => mk_real_fresh()\n" +
+  "    None => []\n" +
+  "  }\n" +
+  "}\n"
+  let toks_p02 = lex_moonbit(src_p02)
+  let ms_p02 = collect_pkg_mutation_summary([toks_p02], ["w2_p02.pion"], [src_p02], empty_pkg_query_types(), Map(), Map())
+  let bad_fresh_fns : Array[String] = [
+    "bad_newline_pipe",
+    "bad_interp_local_cb",
+    "bad_interp_param_cb",
+    "bad_nested_local_cb",
+    "bad_nested_hof_cb",
+    "bad_fold_init_cb",
+    "bad_labeled_reorder",
+    "bad_non_self_method",
+    "bad_tuple_shadow",
+    "bad_match_shadow_fresh",
+  ]
+  for bf in bad_fresh_fns {
+    let rf = match ms_p02.summaries.get(bf) { Some(s) => s.returns_fresh_array, None => false }
+    assert_true(!rf, "P0-2 `" + bf + "` MUST NOT be proven returns_fresh_array")
+  }
+  // Also verify `bad_newline_bracket`: `xs` escaped into `h.items`, so `h.items = xs\n[1, 2]` must NOT think `xs` is unescaped.
+  let src_p02a =
+  "struct Holder { mut items : Array[Int] }\n" +
+  "fn bad_nl_idx(h : Holder) -> Bool {\n" +
+  "  let xs = [1, 2, 3]\n" +
+  "  h.items = xs\n" +
+  "  [1, 2]\n" +
+  "  xs.iter().any(fn(x) { x > 0 })\n" +
+  "}\n"
+  let toks_p02a = lex_moonbit(src_p02a)
+  let ms_p02a = collect_pkg_mutation_summary([toks_p02a], ["w2_p02a.pion"], [src_p02a], empty_pkg_query_types(), Map(), Map())
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms_p02a, toks_p02a, w2_find_iter_dot(toks_p02a), src_p02a, None), "P0-2a newline `[` after `h.items = xs` MUST NOT be treated as indexing")
+
+  // P0-3: short-circuit `||` / `&&` / `else` newline before `abort`, `?`, and shadowed `abort` MUST NOT diverge!
+  let src_p03 =
+  "let g_arr : Array[Int] = []\n" +
+  "fn bad_oror(c : Bool) -> Bool {\n" +
+  "  g_arr.push(1)\n" +
+  "  c ||\n" +
+  "  abort(\"x\")\n" +
+  "}\n" +
+  "fn bad_ampamp(c : Bool) -> Bool {\n" +
+  "  g_arr.push(1)\n" +
+  "  c &&\n" +
+  "  abort(\"x\")\n" +
+  "}\n" +
+  "fn bad_else_nl(c : Bool) -> Int {\n" +
+  "  g_arr.push(1)\n" +
+  "  if c { 1 } else\n" +
+  "  abort(\"x\")\n" +
+  "}\n" +
+  "fn bad_try_q(o : Option[Int]) -> Option[Int] {\n" +
+  "  g_arr.push(1)\n" +
+  "  let _v = o?\n" +
+  "  abort(\"x\")\n" +
+  "}\n"
+  let toks_p03 = lex_moonbit(src_p03)
+  let ms_p03 = collect_pkg_mutation_summary([toks_p03], ["w2_p03.pion"], [src_p03], empty_pkg_query_types(), Map(), Map())
+  for dn in ["bad_oror", "bad_ampamp", "bad_else_nl", "bad_try_q"] {
+    let mut_hit = match ms_p03.summaries.get(dn) {
+      Some(s) => s.mutated_elem_types.contains("Int") || s.mutates_any_array || s.unknown
+      None => false
+    }
+    assert_true(mut_hit, "P0-3 `" + dn + "` MUST NOT clear mutation summary as diverging")
+  }
+
+  // P0-5 + P1-7: external enum/struct WITHOUT `derive_eq_types` entry MUST NOT be pure-Eq; `arr_dedup` sets unknown!
+  let dep_impure_abi = PackageAbi::{
+    package_name: "dep",
+    enums: [AbiEnumSchema::{ pkg: "dep", name: "Kind", can_match: true, can_construct: true, variants: [AbiEnumVariant::{ name: "A", fields: [] }] }],
+    struct_val_fields: [],
+    structs: Some([AbiStructSchema::{ pkg: "dep", name: "Nid", type_params: [], fields: [AbiStructField::{ src_name: "id", emit_name: "id", is_mut: false, visibility: "pub", ty: "Int" }], can_construct: true, can_update: true, complete: true }]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let dep_pure_abi = PackageAbi::{
+    package_name: "dep2",
+    enums: [AbiEnumSchema::{ pkg: "dep2", name: "Kind", can_match: true, can_construct: true, variants: [AbiEnumVariant::{ name: "A", fields: [] }] }],
+    struct_val_fields: [],
+    structs: Some([AbiStructSchema::{ pkg: "dep2", name: "Nid", type_params: [], fields: [AbiStructField::{ src_name: "id", emit_name: "id", is_mut: false, visibility: "pub", ty: "Int" }], can_construct: true, can_update: true, complete: true }]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: ["Kind", "Nid"],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let cp_ctx = CrossPkgMutationContext::{
+    dep_abis: [("dep", dep_impure_abi), ("dep2", dep_pure_abi)],
+    using_values: Map(),
+    using_types: Map(),
+    pkg_aliases: Map(),
+  }
+  let src_p05 =
+  "fn dedup_ext(xs : Array[dep::Nid]) -> Unit {\n" +
+  "  mbt_compat::arr_dedup(xs)\n" +
+  "}\n" +
+  "fn dedup_pure(xs : Array[dep2::Nid]) -> Unit {\n" +
+  "  mbt_compat::arr_dedup(xs)\n" +
+  "}\n"
+  let toks_p05 = lex_moonbit(src_p05)
+  let ms_p05 = collect_pkg_mutation_summary_with_cross_pkg([toks_p05], ["w2_p05.pion"], [src_p05], empty_pkg_query_types(), Map(), Map(), cp_ctx)
+  assert_true(!ms_p05.pure_eq_types.contains("dep::Kind"), "P0-5 external enum without derive_eq_types MUST NOT be pure-Eq")
+  assert_true(!ms_p05.pure_eq_types.contains("dep::Nid"), "P0-5 external struct without derive_eq_types MUST NOT be pure-Eq")
+  assert_true(ms_p05.pure_eq_types.contains("dep2::Kind") && ms_p05.pure_eq_types.contains("dep2::Nid"), "P0-5 external types explicitly in derive_eq_types must be pure-Eq")
+  assert_true(!ms_p05.pure_eq_types.contains("Kind") && !ms_p05.pure_eq_types.contains("Nid"), "P0-5 colliding bare external type names MUST fail closed")
+  let ext_unk = match ms_p05.summaries.get("dedup_ext") { Some(s) => s.unknown, None => false }
+  let pure_unk = match ms_p05.summaries.get("dedup_pure") { Some(s) => s.unknown, None => true }
+  assert_true(ext_unk, "P1-7 arr_dedup on non-pure external type MUST set unknown even without local impl Eq")
+  assert_true(!pure_unk, "P1-7 arr_dedup on explicit derive-Eq external type is non-unknown")
+
+  // P1-6: call expressions `fns[0](1)` / `mk()(1)` MUST NOT be misinferred as parenthesized `Int`
+  let src_p16 = "fn f_call(fns : Array[(Int) -> String]) -> String {\n  fns[0](1)\n}\n"
+  let toks_p16 = lex_moonbit(src_p16)
+  let ms_p16 = collect_pkg_mutation_summary([toks_p16], ["w2_p16.pion"], [src_p16], empty_pkg_query_types(), Map(), Map())
+  let mut rp_idx = -1
+  let mut ti = 0
+  while ti < toks_p16.length() - 1 {
+    if toks_p16[ti].kind == TokenKind::RParen && ti > 2 && toks_p16[ti - 1].raw == "1" {
+      rp_idx = ti
+      break
+    }
+    ti = ti + 1
+  }
+  assert_true(ms_infer_expr_ty(ms_p16, toks_p16, rp_idx, src_p16, None, Map()) != "Int", "P1-6 fns[0](1) MUST NOT be misinferred as parenthesized Int")
+}
+
+test "wave2: Opus R1 Stage A regressions (P1-2/P1-3 UInt range loop, P1-4 jump guard binders)" {
+  let noop_check = fn(_fs : Array[(String, String)]) -> String { "{\"ok\":true,\"diagnostics\":[]}" }
+  // P1-2 & P1-3: UInt range loop evaluates `lo` before `hi` and binds immutable per-iteration loop var
+  let u_src =
+  "fn lo() -> UInt { 0U }\n" +
+  "fn hi() -> UInt { 3U }\n" +
+  "fn f_uint() -> Unit {\n" +
+  "  for i in lo()..<hi() {\n" +
+  "    let _ = fn() { i }\n" +
+  "  }\n" +
+  "}\n"
+  let u_res = transpile_package(
+    [SourceFile::{ rel_path: "u.mbt", content: u_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  let u_out = u_res.files[0].content
+  let f_body = u_out.slice(u_out.index_of("fn f_uint"), u_out.length())
+  assert_true(f_body.index_of("lo()") < f_body.index_of("hi()"), "P1-2 UInt loop must evaluate lo() before hi()")
+  assert_true(str_has(f_body, "let i : UInt = __mbt_ucur_"), "P1-3 UInt ..< loop must bind immutable per-iteration variable")
+
+  // P1-4: array pattern arm with `return` jump body and `if o is Some(y)` guard must forward `y`
+  let g_src =
+  "fn f_guard(a : Array[Int], o : Option[Int]) -> Int {\n" +
+  "  let y = 100\n" +
+  "  match a {\n" +
+  "    [x, ..] if o is Some(y) => return x + y\n" +
+  "    _ => y\n" +
+  "  }\n" +
+  "}\n"
+  let g_res = transpile_package(
+    [SourceFile::{ rel_path: "g.mbt", content: g_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  let g_out = g_res.files[0].content
+  assert_true(str_has(g_out, "Option::Some((x, y))"), "P1-4 jump-body array match arm must forward guard binder `y` in Option::Some((x, y))")
+}

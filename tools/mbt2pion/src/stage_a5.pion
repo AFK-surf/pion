@@ -919,6 +919,53 @@ fn has_nested_ufcs_dispatch(tokens : Array[Token], start : Int, end : Int) -> Bo
   false
 }
 
+///| True iff `tokens[tok_i]` is an `InterpString`/`InterpMultiline` containing at least one
+///| unresolved (not in `safe_offsets`) `__mbt_slice_{owned,borrow,ro_join,ro_show}` placeholder.
+fn has_unresolved_slice_in_interp(
+  tokens : Array[Token],
+  tok_i : Int,
+  safe_offsets : Map[Int, Bool],
+  base_offset : Int,
+) -> Bool {
+  let tk = tokens[tok_i]
+  if !(tk.kind == TokenKind::InterpString || tk.kind == TokenKind::InterpMultiline) {
+    return false
+  }
+  if !(str_has(tk.raw, "__mbt_slice_owned") || str_has(tk.raw, "__mbt_slice_borrow") ||
+    str_has(tk.raw, "__mbt_slice_ro_join") || str_has(tk.raw, "__mbt_slice_ro_show")) {
+    return false
+  }
+  let is_ml = tk.kind == TokenKind::InterpMultiline
+  let parts = split_interp_string(tk.raw, is_ml)
+  let mut part_off = tk.start_byte + (if is_ml { 2 } else { 1 })
+  for p in parts {
+    if !p.is_expr {
+      part_off = part_off + p.text.length()
+    } else {
+      let expr_start_byte = part_off + 2
+      if str_has(p.text, "__mbt_slice_owned") || str_has(p.text, "__mbt_slice_borrow") ||
+      str_has(p.text, "__mbt_slice_ro_join") || str_has(p.text, "__mbt_slice_ro_show") {
+        let itoks = lex_moonbit(p.text)
+        let in_n = itoks.length() - 1
+        let mut k = 0
+        while k + 3 < in_n {
+          if itoks[k].kind == TokenKind::Ident && itoks[k].raw == "mbt_compat" &&
+          itoks[k + 1].kind == TokenKind::ColonColon &&
+          (itoks[k + 2].raw == "__mbt_slice_owned" || itoks[k + 2].raw == "__mbt_slice_borrow" ||
+            itoks[k + 2].raw == "__mbt_slice_ro_join" || itoks[k + 2].raw == "__mbt_slice_ro_show") &&
+          itoks[k + 3].kind == TokenKind::LParen &&
+          !safe_offsets.contains(base_offset + expr_start_byte + itoks[k + 2].start_byte) {
+            return true
+          }
+          k = k + 1
+        }
+      }
+      part_off = part_off + 2 + p.text.length() + 1
+    }
+  }
+  false
+}
+
 ///| Instrument a single Pion file with `mbt_*_probe` calls for one pass.
 ///| Supports chained/complex receivers (`self.text.length()`, `f().length()`, `arr[i].length()`,
 ///| `(a + b) / n`, `self.r.val`, `"{d}"`, and slice placeholders) while skipping already-proven safe offsets.
@@ -1386,7 +1433,7 @@ fn instrument_probes_for_file_with_safe(
     let mut si = 0
     while si < n {
       if (tokens[si].kind == TokenKind::InterpString || tokens[si].kind == TokenKind::InterpMultiline) &&
-      has_nested_ufcs_dispatch(tokens, si, si + 1) {
+      (has_nested_ufcs_dispatch(tokens, si, si + 1) || has_unresolved_slice_in_interp(tokens, si, safe_offsets, base_offset)) {
         slice_only_pass = true
         break
       }
@@ -1819,7 +1866,8 @@ fn instrument_probes_for_file_with_safe(
       }
     }
 
-    if slice_only_pass && !((t.kind == TokenKind::InterpString || t.kind == TokenKind::InterpMultiline) && has_nested_ufcs_dispatch(tokens, i, i + 1)) {
+    if slice_only_pass && !((t.kind == TokenKind::InterpString || t.kind == TokenKind::InterpMultiline) &&
+      (has_nested_ufcs_dispatch(tokens, i, i + 1) || has_unresolved_slice_in_interp(tokens, i, safe_offsets, base_offset))) {
       i = i + 1
       continue
     }
@@ -4517,6 +4565,43 @@ pub fn run_stage_a5_with_debug_types(
   )
 }
 
+///| Stub deferred debug/arrpat placeholders in a temporary Stage A.5 check batch so `pionc check`
+///| still typechecks and reports inner slice probes during slice-only passes (never written to output).
+fn stub_a5_deferred_placeholders(batch : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut any_stub = false
+  for bf in batch {
+    let mut bc = bf.1
+    if str_has(bc, "mbt_compat::__mbt_debug_fmt(") {
+      bc = str_replace_all(bc, "mbt_compat::__mbt_debug_fmt(", "__mbt_a5_dbg_fmt_stub______(")
+      any_stub = true
+    }
+    if str_has(bc, "mbt_compat::__mbt_debug_inspect_fmt(") {
+      bc = str_replace_all(bc, "mbt_compat::__mbt_debug_inspect_fmt(", "__mbt_a5_dbg_inspect_stub__________(")
+      any_stub = true
+    }
+    if str_has(bc, "mbt_compat::__mbt_repr_fmt(") {
+      bc = str_replace_all(bc, "mbt_compat::__mbt_repr_fmt(", "__mbt_a5_repr_stub________(")
+      any_stub = true
+    }
+    if str_has(bc, "mbt_compat::__mbt_arrpat_len(") {
+      bc = str_replace_all(bc, "mbt_compat::__mbt_arrpat_len(", "__mbt_a5_arrpat_stub________(")
+      any_stub = true
+    }
+    out.push((bf.0, bc))
+  }
+  if any_stub {
+    out.push((
+      "__mbt_stage_a5_dbg_stubs.pion",
+      "fn __mbt_a5_dbg_fmt_stub______[T](_x : T) -> String { \"\" }\n" +
+      "fn __mbt_a5_dbg_inspect_stub__________[T](_x : T) -> String { \"\" }\n" +
+      "fn __mbt_a5_repr_stub________[T](_x : T) -> String { \"\" }\n" +
+      "fn __mbt_a5_arrpat_stub________[T](_x : T) -> Int { 0 }\n",
+    ))
+  }
+  out
+}
+
 fn run_stage_a5_core(
   files : Array[GeneratedFile],
   recipes : Recipes,
@@ -4643,7 +4728,7 @@ fn run_stage_a5_core(
     total_rounds = total_rounds + 1
     total_instrumented = total_instrumented + round_probes
 
-    let raw_json = check_fn(instrumented_batch)
+    let raw_json = check_fn(stub_a5_deferred_placeholders(instrumented_batch))
     let pionc_diags = parse_pionc_diagnostics(raw_json)
 
     let raw_results : Array[ProbeResult] = []
