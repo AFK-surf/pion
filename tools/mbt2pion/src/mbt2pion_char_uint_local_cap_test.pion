@@ -152,14 +152,15 @@ test "local_fn_capture: generic call return-type instantiation captures unannota
     "local generic call instantiates Array[Int] for recursive capture:\n" + local_res.files[0].content,
   )
 
-  // Positive 3: optional shorthand `T?` + `label?=expr` unification, and local variable shadowing top-level generic fn.
+  // Positive 3: optional shorthand `T?` + `label?=expr` unification, local param shadowing top-level generic fn,
+  // and nested re-binding shadow (renamed in scope via `resolve_ident_in_scope`).
   let opt_shadow_src =
   "fn[T] unwrap_opt(v? : T) -> T { v.unwrap() }\n" +
   "fn[T] id_fn(x : T) -> T { x }\n" +
   "pub fn opt_demo(maybe : Int?) -> Int {\n" +
-  "  let val = unwrap_opt(v?=maybe)\n" +
+  "  let picked = unwrap_opt(v?=maybe)\n" +
   "  fn rec(n : Int) -> Int {\n" +
-  "    if n <= 0 { val } else { rec(n - 1) }\n" +
+  "    if n <= 0 { picked } else { rec(n - 1) }\n" +
   "  }\n" +
   "  rec(1)\n" +
   "}\n" +
@@ -169,6 +170,19 @@ test "local_fn_capture: generic call return-type instantiation captures unannota
   "    if n <= 0 { s.length() } else { rec(n - 1) }\n" +
   "  }\n" +
   "  rec(1)\n" +
+  "}\n" +
+  "pub fn nested_shadow_demo(flag : Bool) -> Int {\n" +
+  "  let id_fn = fn(_n : Int) -> Int { 1 }\n" +
+  "  let _ = id_fn(0)\n" +
+  "  if flag {\n" +
+  "    let id_fn = fn(_n : Int) -> String { \"ok\" }\n" +
+  "    let inner_s = id_fn(42)\n" +
+  "    fn rec(n : Int) -> Int {\n" +
+  "      if n <= 0 { inner_s.length() } else { rec(n - 1) }\n" +
+  "    }\n" +
+  "    return rec(1)\n" +
+  "  }\n" +
+  "  0\n" +
   "}\n"
   let opt_res = transpile_package(
     [SourceFile::{ rel_path: "opt_shadow.mbt", content: opt_shadow_src, is_test: false }],
@@ -182,13 +196,18 @@ test "local_fn_capture: generic call return-type instantiation captures unannota
     noop_check,
   )
   assert_eq(opt_res.diagnostics.length(), 0)
+  let opt_out = opt_res.files[0].content
   assert_true(
-    str_has(opt_res.files[0].content, "__mbt_cap_") && str_has(opt_res.files[0].content, ": String"),
-    "optional label?= unifies Int and local param shadows top-level generic id_fn with String:\n" + opt_res.files[0].content,
+    str_has(opt_out, "_picked : Int"),
+    "optional label?= unifies T = Int for captured picked:\n" + opt_out,
   )
   assert_true(
-    !str_has(opt_res.files[0].content, "fn __mbt_local_shadow_demo_rec_0(n : Int, __mbt_cap_s : Int)"),
-    "shadowed generic id_fn must not leak Int over local (Int) -> String:\n" + opt_res.files[0].content,
+    str_has(opt_out, "_s : String") && !str_has(opt_out, "_s : Int"),
+    "local param shadows top-level generic id_fn with String (never Int):\n" + opt_out,
+  )
+  assert_true(
+    str_has(opt_out, "_inner_s : String") && !str_has(opt_out, "_inner_s : Int"),
+    "nested renamed local shadow of id_fn resolves String (never Int):\n" + opt_out,
   )
 
   // Negative: conflicting generic bindings `same(1, "a")`, unbound return type param `make_b(1)`,
