@@ -3410,8 +3410,9 @@ fn cat_a_is_bare_fn_type_raise(toks : Array[Token], rk : Int, start : Int, lim :
     true
   } else {
     let nk = toks[rk + 1].kind
+    toks[rk + 1].newline_before ||
     nk == TokenKind::Comma || nk == TokenKind::RParen || nk == TokenKind::RBracket ||
-    nk == TokenKind::Eq || nk == TokenKind::Semi || nk == TokenKind::LBrace
+    nk == TokenKind::RBrace || nk == TokenKind::Eq || nk == TokenKind::Semi || nk == TokenKind::LBrace
   }
   if !bare_after {
     return false
@@ -4902,28 +4903,29 @@ fn cat_a_collect_test_body_bare_raise_edits(
   let mut k = body_s
   while k < body_e {
     let kt = toks[k]
-    // Local `let [mut] <name> : <Type> = ...` — strip strictly bare `raise` in function types.
+    // Local `let [mut] <pat> : <Type> = ...` — strip strictly bare `raise` in nested function types.
     if kt.kind == TokenKind::Keyword && kt.raw == "let" {
       let mut ni = k + 1
       if ni < body_e && toks[ni].kind == TokenKind::Keyword && toks[ni].raw == "mut" {
         ni = ni + 1
       }
-      if ni + 2 < body_e && (toks[ni].kind == TokenKind::Ident || toks[ni].kind == TokenKind::Underscore) &&
-      toks[ni + 1].kind == TokenKind::Colon {
-        let mut eq_i = ni + 2
-        let mut ld = 0
-        while eq_i < body_e && !(ld == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi)) {
-          ld = le_step_depth(toks[eq_i].kind, ld)
-          eq_i = eq_i + 1
+      let mut col_i = -1
+      let mut eq_i = ni
+      let mut ld = 0
+      while eq_i < body_e && !(ld == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi)) {
+        if ld == 0 && toks[eq_i].kind == TokenKind::Colon && col_i < 0 {
+          col_i = eq_i
         }
-        if eq_i < body_e && toks[eq_i].kind == TokenKind::Eq {
-          let mut tk = ni + 2
-          while tk < eq_i {
-            if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, ni + 2, eq_i) {
-              edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
-            }
-            tk = tk + 1
+        ld = le_step_depth(toks[eq_i].kind, ld)
+        eq_i = eq_i + 1
+      }
+      if col_i >= ni && eq_i < body_e && toks[eq_i].kind == TokenKind::Eq {
+        let mut tk = col_i + 1
+        while tk < eq_i {
+          if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, col_i + 1, eq_i) {
+            edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
           }
+          tk = tk + 1
         }
       }
     }
@@ -5319,6 +5321,81 @@ pub fn preprocess_test_helper_raises_with_env(
             continue
           }
           None => ()
+        }
+      }
+      if depth == 0 && t.kind == TokenKind::Keyword && (t.raw == "let" || t.raw == "const") {
+        let is_pub = (i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "pub") ||
+        (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
+          toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
+        if !is_pub {
+          let mut col_i = -1
+          let mut eq_i = i + 1
+          let mut td = 0
+          while eq_i < n && !(td == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi)) {
+            if td == 0 && toks[eq_i].kind == TokenKind::Colon && col_i < 0 {
+              col_i = eq_i
+            }
+            td = le_step_depth(toks[eq_i].kind, td)
+            eq_i = eq_i + 1
+          }
+          if col_i > i && eq_i < n && toks[eq_i].kind == TokenKind::Eq {
+            let mut tk = col_i + 1
+            while tk < eq_i {
+              if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, col_i + 1, eq_i) {
+                edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+              }
+              tk = tk + 1
+            }
+          }
+        }
+      }
+      if depth == 0 && (is_kw_or_id(t, "struct") || is_kw_or_id(t, "enum") || is_kw_or_id(t, "type")) {
+        let is_pub = (i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "pub") ||
+        (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
+          toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
+        if !is_pub {
+          if is_kw_or_id(t, "type") {
+            let mut eq_i = i + 1
+            let mut td = 0
+            while eq_i < n && !(td == 0 && (toks[eq_i].kind == TokenKind::Eq || toks[eq_i].kind == TokenKind::Semi || (eq_i > i + 1 && toks[eq_i].newline_before))) {
+              td = le_step_depth(toks[eq_i].kind, td)
+              eq_i = eq_i + 1
+            }
+            if eq_i < n && toks[eq_i].kind == TokenKind::Eq {
+              let mut te = eq_i + 1
+              let mut td2 = 0
+              while te < n && !(td2 == 0 && (toks[te].kind == TokenKind::Semi || (te > eq_i + 1 && toks[te].newline_before))) {
+                td2 = le_step_depth(toks[te].kind, td2)
+                te = te + 1
+              }
+              let mut tk = eq_i + 1
+              while tk < te {
+                if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, eq_i + 1, te) {
+                  edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+                }
+                tk = tk + 1
+              }
+              i = te
+              continue
+            }
+          } else {
+            let mut lb = i + 1
+            while lb < n && toks[lb].kind != TokenKind::LBrace && toks[lb].kind != TokenKind::Semi && !toks[lb].newline_before {
+              lb = lb + 1
+            }
+            if lb < n && toks[lb].kind == TokenKind::LBrace {
+              let rb = find_matching_delim(toks, lb)
+              let mut tk = lb + 1
+              while tk < rb {
+                if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, lb + 1, rb) {
+                  edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+                }
+                tk = tk + 1
+              }
+              i = rb + 1
+              continue
+            }
+          }
         }
       }
       if depth == 0 && is_kw_or_id(t, "test") {

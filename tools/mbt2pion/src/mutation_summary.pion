@@ -454,7 +454,7 @@ fn ms_is_builtin_container_head(h : String) -> Bool {
 
 fn ms_is_pure_builtin_method(m : String) -> Bool {
   m == "length" || m == "size" || m == "is_empty" || m == "get" || m == "copy" || m == "to_imm" ||
-  m == "last" || m == "first" || m == "rev" || m == "unsafe_get" || m == "to_array" ||
+  m == "last" || m == "first" || m == "rev" || m == "unsafe_get" || m == "to_array" || m == "collect" ||
   m == "to_int" || m == "to_int64" || m == "to_uint" || m == "to_uint64" ||
   m == "to_double" || m == "to_float" || m == "to_byte" || m == "to_char" ||
   m == "unsafe_to_char" || m == "abs" || m == "min" || m == "max" || m == "neg" ||
@@ -1591,6 +1591,21 @@ fn ms_infer_expr_ty(
     return ""
   }
   let tk = tokens[end_i]
+  // Postfix `?` unwraps `Result[T, E]` / `Option[T]` -> `T`.
+  if tk.kind == TokenKind::Question && end_i >= 1 && !tk.newline_before {
+    let inner_ty = ms_infer_expr_ty(pkg, tokens, end_i - 1, content, qfi_opt, local_var_types).trim()
+    let ic = qt_strip_pkg_hash(inner_ty)
+    if ic.starts_with("Option[") && ic.ends_with("]") {
+      return ic.slice(7, ic.length() - 1).trim()
+    }
+    if ic.starts_with("Result[") && ic.ends_with("]") {
+      let rargs = qt_split_top_level_type_args(ic.slice(7, ic.length() - 1))
+      if rargs.length() >= 1 {
+        return rargs[0].trim()
+      }
+    }
+    return ""
+  }
   // Tuple element access `base.0` / `base.1` MUST be checked before bare `IntLit`!
   if tk.kind == TokenKind::IntLit && end_i >= 2 && tokens[end_i - 1].kind == TokenKind::Dot {
     let base_ty = ms_infer_expr_ty(pkg, tokens, end_i - 2, content, qfi_opt, local_var_types)
@@ -1973,6 +1988,21 @@ fn ms_infer_expr_ty(
             if is_str_recv { return "Array[String]" }
             return ""
           }
+          if m == "collect" || m == "to_array" {
+            if is_arr_recv {
+              let elem = ms_extract_array_elem_ty(recv_ty)
+              return if elem.length() > 0 { "Array[" + elem + "]" } else { "" }
+            }
+            if rh == "MbtIter" || rh == "Iter" {
+              let tc = ms_strip_pkg_prefix(recv_ty)
+              let lb_i = tc.index_of("[")
+              if lb_i > 0 && tc.ends_with("]") {
+                let elem = tc.slice(lb_i + 1, tc.length() - 1).trim()
+                if elem.length() > 0 { return "Array[" + elem + "]" }
+              }
+            }
+            return ""
+          }
           if m == "trim" || m == "trim_start" || m == "trim_end" ||
           m == "substring" || m == "join" || m == "to_owned" ||
           m == "to_lower" || m == "to_upper" || m == "to_ascii_lowercase" || m == "to_ascii_uppercase" ||
@@ -2274,6 +2304,36 @@ fn ms_infer_expr_ty(
       }
       if !has_comma && arith_ok && arith_ty.length() > 0 && (has_arith || end_i > lp + 1) {
         return arith_ty
+      }
+      if has_comma {
+        let tparts = ms_split_call_args(tokens, lp, end_i)
+        if tparts.length() >= 2 {
+          let tsb = StringBuilder()
+          tsb.write_string("(")
+          let mut all_ok = true
+          let mut ti2 = 0
+          while ti2 < tparts.length() {
+            let (ts_i, te_i) = tparts[ti2]
+            if te_i <= ts_i {
+              all_ok = false
+              break
+            }
+            // Only infer simple/postfix/parenthesized tuple elements cleanly
+            let elem_ty = ms_infer_expr_ty(pkg, tokens, te_i - 1, content, qfi_opt, local_var_types)
+            let rs_e = receiver_path_start_token(tokens, te_i - 1)
+            if elem_ty.length() == 0 || (rs_e != ts_i && !(te_i == ts_i + 1)) {
+              all_ok = false
+              break
+            }
+            if ti2 > 0 { tsb.write_string(", ") }
+            tsb.write_string(elem_ty)
+            ti2 = ti2 + 1
+          }
+          if all_ok {
+            tsb.write_string(")")
+            return tsb.to_string()
+          }
+        }
       }
     }
   }
@@ -3404,7 +3464,14 @@ fn ms_scan_span(
         let rhs_pure = ms_ty_is_pure_eq(eff_rhs_ty, pkg.pure_eq_types, active_generics)
         lhs_pure && rhs_pure
       } else {
-        ms_is_builtin_scalar_ty(lhs_ty) && ms_is_builtin_scalar_ty(rhs_ty)
+        if eff_lhs_ty.length() == 0 && i > s && ms_is_builtin_scalar_ty(eff_rhs_ty) &&
+        ms_is_pure_field_chain_expr(tokens, i - 1, s, local_var_types) {
+          eff_lhs_ty = eff_rhs_ty
+        } else if eff_rhs_ty.length() == 0 && rhs_end >= i + 1 && ms_is_builtin_scalar_ty(eff_lhs_ty) &&
+        ms_is_pure_field_chain_expr(tokens, rhs_end, i + 1, local_var_types) {
+          eff_rhs_ty = eff_lhs_ty
+        }
+        ms_is_builtin_scalar_ty(eff_lhs_ty) && ms_is_builtin_scalar_ty(eff_rhs_ty)
       }
       // Guard `==`/`!=` operands adjacent to arithmetic, bitwise, shift, or pipe operators
       // (`+ - * / % & | ^ << >> |>`), preserving pure scalar ops when both operands are built-in scalars.

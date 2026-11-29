@@ -1528,6 +1528,42 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
   let probe_dispositions : Array[ProbeDisposition] = []
   let mut diag_hist : Array[(String, Int)] = []
   if run_probes {
+    // Pre-Stage-B pure MapKey lookup lowering when `.iter()` co-occurs with `.get()`/`.contains()`
+    // so `mutation_summary` sees `ordered_map_get_mapkey` before `pre_b` gates `.iter().any(...)` callbacks.
+    let mut pre_b_seed_qt = empty_pkg_query_types()
+    let mut need_pre_b_mapkey = false
+    for gf in gen_files {
+      if (str_has(gf.content, ".iter(") || str_has(gf.content, ".iter2(") || str_has(gf.content, ".rev_iter(")) &&
+      (str_has(gf.content, ".get(") || str_has(gf.content, ".contains(")) {
+        need_pre_b_mapkey = true
+        break
+      }
+    }
+    if need_pre_b_mapkey {
+      let pre_qt_batch : Array[(String, String)] = []
+      for gf in gen_files {
+        pre_qt_batch.push((gf.rel_path, gf.content))
+      }
+      let pre_qt_raw = query_types_cb(pre_qt_batch)
+      if pre_qt_raw.length() > 0 {
+        let parsed_pre_qt = parse_pkg_query_types_json(pre_qt_raw)
+        if parsed_pre_qt.ok {
+          let (lk_pre_files, lk_pre_ch) = stage_b_lower_pure_mapkey_lookups_with_rets(
+            gen_files,
+            parsed_pre_qt,
+            symtab.dep_method_names,
+            op_lookup,
+            cross_pkg_mut_ctx,
+            dep_fn_ret_types,
+          )
+          if lk_pre_ch {
+            gen_files = lk_pre_files
+          } else {
+            pre_b_seed_qt = parsed_pre_qt
+          }
+        }
+      }
+    }
     let (pre_files, pre_it, _, pre_qt) = run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
       gen_files,
       api_map,
@@ -1535,7 +1571,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
       symtab.dep_method_names,
       check_fn,
       Some(query_types_cb),
-      empty_pkg_query_types(),
+      pre_b_seed_qt,
       cross_pkg_mut_ctx,
       dep_fn_ret_types,
       ctx.diags,
@@ -1694,6 +1730,46 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
         }
       }
 
+      // Pre-Stage-B pure MapKey lookup lowering when `.iter()` co-occurs with `.get()`/`.contains()`
+      // so `mutation_summary` sees `ordered_map_get_mapkey` before gating `.iter().any(...)` callbacks.
+      let mut need_pre_mapkey = false
+      for mf in mid_files {
+        if (str_has(mf.content, ".iter(") || str_has(mf.content, ".iter2(") || str_has(mf.content, ".rev_iter(")) &&
+        (str_has(mf.content, ".get(") || str_has(mf.content, ".contains(")) {
+          need_pre_mapkey = true
+          break
+        }
+      }
+      if need_pre_mapkey {
+        if !post_a5_qt.ok {
+          let pre_qt_batch : Array[(String, String)] = []
+          for mf in mid_files {
+            pre_qt_batch.push((mf.rel_path, mf.content))
+          }
+          let pre_qt_raw = query_types_cb(pre_qt_batch)
+          if pre_qt_raw.length() > 0 {
+            let parsed_pre_qt = parse_pkg_query_types_json(pre_qt_raw)
+            if parsed_pre_qt.ok {
+              post_a5_qt = parsed_pre_qt
+            }
+          }
+        }
+        if post_a5_qt.ok {
+          let (lk_pre_files, lk_pre_ch) = stage_b_lower_pure_mapkey_lookups_with_rets(
+            mid_files,
+            post_a5_qt,
+            symtab.dep_method_names,
+            op_lookup,
+            cross_pkg_mut_ctx,
+            dep_fn_ret_types,
+          )
+          if lk_pre_ch {
+            mid_files = lk_pre_files
+            post_a5_qt = empty_pkg_query_types()
+          }
+        }
+      }
+
       // Stage B: Type-Directed Fixpoint Pass (`pionc check --json`)
       let round_b_diags : Array[Diag] = []
       let round_b_drift : Array[DriftEntry] = []
@@ -1729,6 +1805,17 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
         if bf.content != prev_c {
           post_b_modified_files[bf.rel_path] = true
           post_b_changed = true
+        }
+        if str_has(bf.content, "mbt_compat::__mbt_debug_fmt(") ||
+        str_has(bf.content, "mbt_compat::__mbt_debug_inspect_fmt(") ||
+        str_has(bf.content, "mbt_compat::__mbt_repr_fmt(") ||
+        str_has(bf.content, "mbt_compat::__mbt_arrpat_len(") ||
+        str_has(bf.content, "mbt_compat::__mbt_slice_owned(") ||
+        str_has(bf.content, "mbt_compat::__mbt_slice_borrow(") ||
+        str_has(bf.content, "mbt_compat::__mbt_ufcs_dispatch(") ||
+        str_has(bf.content, "mbt_compat::__mbt_show_trait(") ||
+        str_has(bf.content, "mbt_compat::__mbt_match_scrut(") {
+          unresolved_files[bf.rel_path] = true
         }
       }
 
