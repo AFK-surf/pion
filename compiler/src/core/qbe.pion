@@ -2818,7 +2818,8 @@ fn qbe_eq_op_hint(g : QbeGen, sp : Span, rhs : Expr) -> Option[Ty] {
 ///|
 /// Type the checker recorded for the call at `sp` under `tag` (`#map`: type of a
 /// `Map(...)` construction, `#targs:<fn>`: type arguments of a generic call with
-/// named / default arguments).
+/// named / default arguments, `#gcall`: final instantiated type arguments of a
+/// generic call, `#arr_elem` / `#if_ty` / `#match_ty`: deferred expression type).
 fn qbe_call_infer(g : QbeGen, sp : Span, tag : String) -> Option[Ty] {
   if g.mono_pkg == "" && g.tc.let_infer.length() == 0 {
     return None
@@ -2843,6 +2844,78 @@ fn qbe_call_infer(g : QbeGen, sp : Span, tag : String) -> Option[Ty] {
   match raw {
     Some(t) => Some(subst_ty(t, g.lexical_type_subst))
     None => None
+  }
+}
+
+///|
+/// Seeds `subst` with any concrete type arguments recorded by the type checker
+/// at `sp + "#gcall"` (covering deferred refinement from array literals, `if`,
+/// `match`, `let`, `?`, and relay calls). Never overrides already-bound concrete
+/// entries in `subst`.
+fn qbe_seed_gcall_targs(
+  g : QbeGen,
+  finfo : FnInfo,
+  sp : Span,
+  subst : Map[String, Ty],
+) -> Unit {
+  let tps = finfo.decl.type_params
+  if tps.length() == 0 {
+    return
+  }
+  match qbe_call_infer(g, sp, "#gcall") {
+    Some(TTuple(targs)) =>
+      if targs.length() == tps.length() {
+        let mut k = 0
+        while k < targs.length() {
+          let rt0 = targs[k]
+          let rt = if qbe_ty_has_param(rt0) {
+            subst_ty(rt0, g.cur_type_subst)
+          } else {
+            rt0
+          }
+          if !ty_has_unresolved(rt) && !qbe_ty_has_error(rt) && !qbe_ty_has_param(rt) {
+            qbe_unify_tparams(g, TParam(tps[k]), rt, subst)
+          }
+          k = k + 1
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Fills an absent or unresolved `expected` type from a checker-recorded
+/// expression hint (`#arr_elem`, `#if_ty`, `#match_ty`) via `qbe_call_infer`.
+fn qbe_resolve_expected_hint(
+  g : QbeGen,
+  expected : Option[Ty],
+  sp : Span,
+  tag : String,
+) -> Option[Ty] {
+  match expected {
+    Some(et) =>
+      if !ty_has_unresolved(et) && !qbe_ty_has_error(et) {
+        return expected
+      }
+    None => ()
+  }
+  match qbe_call_infer(g, sp, tag) {
+    Some(ht0) => {
+      let ht = if qbe_ty_has_param(ht0) {
+        subst_ty(ht0, g.cur_type_subst)
+      } else {
+        ht0
+      }
+      if !ty_has_unresolved(ht) && !qbe_ty_has_error(ht) && !qbe_ty_has_param(ht) {
+        match expected {
+          Some(et) => Some(ty_prefer_concrete(et, ht))
+          None => Some(ht)
+        }
+      } else {
+        expected
+      }
+    }
+    None => expected
   }
 }
 
@@ -42434,6 +42507,7 @@ fn qbe_emit_method_call_dispatch(
             Some(et) => qbe_unify_tparams(g, minfo.ret_ty, et, subst)
             None => ()
           }
+          qbe_seed_gcall_targs(g, minfo, sp, subst)
           let arg_vals : Array[String] = [obj_val]
           let arg_tys : Array[Ty] = [recv_ty]
           let arg_borrowed : Array[Bool] = [obj_borrowed]
@@ -46875,6 +46949,7 @@ fn qbe_emit_resolved_finfo_call(
     Some(et) => qbe_unify_tparams(g, minfo.ret_ty, et, subst)
     None => ()
   }
+  qbe_seed_gcall_targs(g, minfo, sp, subst)
   let can_borrow = !qbe_args_may_mutate_locals(g, norm_args)
   if target_pkg == "" &&
     g.mono_pkg == "" &&
@@ -50752,6 +50827,7 @@ fn qbe_emit_expr_inner(
                 Some(et) => qbe_unify_tparams(g, finfo.ret_ty, et, subst)
                 None => ()
               }
+              qbe_seed_gcall_targs(g, finfo, sp, subst)
               let can_borrow = !qbe_args_may_mutate_locals(g, norm_args)
               let arg_vals : Array[String] = []
               let arg_tys : Array[Ty] = []
@@ -51699,7 +51775,7 @@ fn qbe_emit_expr_inner(
       let mut projected = false
       qbe_emit_index(g, obj, idx, "", mut projected)
     }
-    EArrayLit(elems, _) => {
+    EArrayLit(elems, sp) => {
       if elems.length() >= 1024 {
         match expected {
           Some(t) =>
@@ -51722,14 +51798,19 @@ fn qbe_emit_expr_inner(
         Some(TImmArray(_)) => true
         _ => false
       }
-      let exp_elem : Option[Ty] = match expected {
-        Some(TArray(e)) | Some(TFixedArray(e)) | Some(TImmArray(e)) =>
-          match e {
-            TError => None
-            _ => Some(e)
-          }
-        _ => None
-      }
+      let exp_elem : Option[Ty] = qbe_resolve_expected_hint(
+        g,
+        match expected {
+          Some(TArray(e)) | Some(TFixedArray(e)) | Some(TImmArray(e)) =>
+            match e {
+              TError => None
+              _ => Some(e)
+            }
+          _ => None
+        },
+        sp,
+        "#arr_elem",
+      )
       let elem_vals : Array[String] = []
       let elem_tys : Array[Ty] = []
       let mut elem_ty = match exp_elem {
@@ -52280,6 +52361,7 @@ fn qbe_emit_expr_inner(
       r
     }
     EIf(cond, then_stmts, else_opt, sp) => {
+      let if_exp = qbe_resolve_expected_hint(g, expected, sp, "#if_ty")
       match qbe_contains_plan(g, cond, then_stmts, else_opt) {
         Some(p) => return qbe_emit_whole_entry(g, p, EIdent(p.key_name, sp))
         None => ()
@@ -52297,7 +52379,7 @@ fn qbe_emit_expr_inner(
                 "",
                 false,
                 sp,
-                expected,
+                if_exp,
                 false,
               )
             }
@@ -52392,7 +52474,7 @@ fn qbe_emit_expr_inner(
           qval("0", TUnit)
         }
         Some(el) => {
-          let mut branch_exp : Option[Ty] = expected
+          let mut branch_exp : Option[Ty] = if_exp
           let need_probe = match branch_exp {
             Some(et) => ty_has_unresolved(et)
             None => true
@@ -52608,11 +52690,12 @@ fn qbe_emit_expr_inner(
       qval(r, TBool)
     }
     EMatch(scrut, arms, sp) => {
-      match qbe_try_emit_map_get_match(g, scrut, arms, expected) {
+      let match_exp = qbe_resolve_expected_hint(g, expected, sp, "#match_ty")
+      match qbe_try_emit_map_get_match(g, scrut, arms, match_exp) {
         Some(qv) => return qv
         None => ()
       }
-      match qbe_try_emit_scalar_opt_res_match(g, scrut, arms, expected) {
+      match qbe_try_emit_scalar_opt_res_match(g, scrut, arms, match_exp) {
         Some(qv) => return qv
         None => ()
       }
@@ -52798,7 +52881,7 @@ fn qbe_emit_expr_inner(
               g,
               arms,
               Some(tup_scrut_ty),
-              expected,
+              match_exp,
             )
             let mut saw_untyped_none = false
             let mut i = 0
@@ -53048,7 +53131,7 @@ fn qbe_emit_expr_inner(
                   def_bind,
                   is_no_def,
                   sp,
-                  expected,
+                  match_exp,
                   false,
                 )
               }
@@ -53460,7 +53543,7 @@ fn qbe_emit_expr_inner(
                     g,
                     arms,
                     Some(sv.ty),
-                    expected,
+                    match_exp,
                   )
                   let mut saw_untyped_none = false
                   let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
@@ -53639,7 +53722,7 @@ fn qbe_emit_expr_inner(
         g,
         arms,
         Some(sv.ty),
-        expected,
+        match_exp,
       )
       let mut saw_untyped_none = false
       let mut exhaustive = false
