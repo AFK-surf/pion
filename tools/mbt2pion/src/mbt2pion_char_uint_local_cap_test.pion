@@ -1,0 +1,233 @@
+///| Regression tests for:
+///| 1. `Char::to_uint()` Stage B lowering -> `mbt_compat::char_to_uint` + `mutation_summary` purity & `UInt` type.
+///| 2. Generic call return-type instantiation (`@pkg.untracked(online_targets)`, local/using generic calls) so
+///|    unannotated `let targets = if ... { all_targets.filter(...) } else { all_targets }` captures cleanly when
+///|    lifting recursive local `fn run_step(...)`, while conflicting/unbound generics stay fail-closed.
+
+test "char_to_uint: Stage B lowers Char::to_uint and mutation_summary treats char_to_uint as pure UInt" {
+  let f = GeneratedFile::{
+    rel_path: "hash.pion",
+    content: "pub fn fnv(seed : String) -> UInt {\n  let mut h : UInt = 2166136261U\n  for ch in seed {\n    h = (h ^ ch.to_uint()) * 16777619U\n  }\n  h\n}\n",
+    source_file: "hash.mbt",
+    anchors: [],
+  }
+  let check_fn = fn(batch : Array[(String, String)]) -> String {
+    let src = batch[0].1
+    if str_has(src, "ch.to_uint()") {
+      "{\"diagnostics\":[{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"hash.pion\",\"line\":4,\"col\":17,\"message\":\"unknown method `to_uint` on type `Char`\"}]}"
+    } else {
+      "{\"diagnostics\":[]}"
+    }
+  }
+  let (out_files, _, _) = run_stage_b([f], empty_api_map(), check_fn, [], [])
+  assert_true(
+    str_has(out_files[0].content, "mbt_compat::char_to_uint(ch)"),
+    "ch.to_uint() must lower to mbt_compat::char_to_uint(ch):\n" + out_files[0].content,
+  )
+
+  // mutation_summary treats `mbt_compat::char_to_uint(ch)` as pure read-only `UInt`.
+  let ms_src =
+  "pub fn has_high_char(cs : Array[Char]) -> Bool {\n" +
+  "  cs.iter().any(fn(c) { mbt_compat::char_to_uint(c) > 127U })\n" +
+  "}\n"
+  let ms_toks = lex_moonbit(ms_src)
+  let ms_pkg = collect_pkg_mutation_summary([ms_toks], ["c.pion"], [ms_src], empty_pkg_query_types(), Map(), Map())
+  let mut dot_i = -1
+  let mut i = 1
+  while i + 2 < ms_toks.length() - 1 {
+    if ms_toks[i].kind == TokenKind::Dot && ms_toks[i + 1].raw == "iter" {
+      dot_i = i
+      break
+    }
+    i = i + 1
+  }
+  assert_true(dot_i > 0, "found .iter() site")
+  assert_true(
+    immediate_iter_consumer_allow_with_summary(ms_toks, dot_i, ms_pkg, ms_src, None, "Char") is Some(_),
+    "mbt_compat::char_to_uint(c) > 127U inside .iter().any(...) must be proven pure",
+  )
+}
+
+test "local_fn_capture: generic call return-type instantiation captures unannotated if/filter let and fails closed on conflicts" {
+  // Positive 1: cross-package `@rt.untracked(online_targets)` -> `Array[(String, String, String, Json?)]`
+  // + unannotated `let targets = if only_one { all_targets.filter(...) } else { all_targets }`
+  // captured by self-recursive local `fn run_step(idx : Int) -> Unit`.
+  let dep_api = ApiMap::{
+    symbols: [
+      ApiSymbol::{
+        src_pkg: "rt",
+        src_name: "untracked",
+        kind: "fn",
+        target_pkg: "rt",
+        target_name: "untracked",
+        target_enum: "",
+        arity: 1,
+        params: [
+          ApiParam::{
+            name: "f",
+            ty: "() -> T",
+            is_optional: false,
+            has_default: false,
+            unit: "",
+            str_param: "",
+            map_boundary: "",
+          },
+        ],
+        ret_ty: "T",
+        ret_unit: "",
+        ret_map_boundary: "",
+        autofill_loc: false,
+        external_tilde_default: false,
+      },
+    ],
+    pkg_aliases: Map(),
+  }
+  let src =
+  "pub fn run_backup(only_one : Bool) -> Int {\n" +
+  "  let online_targets = fn() -> Array[(String, String, String, Json?)] { [] }\n" +
+  "  let all_targets = @rt.untracked(online_targets)\n" +
+  "  let targets = if only_one { all_targets.filter(fn(t) { t.0.length() > 0 }) } else { all_targets }\n" +
+  "  let mut acc = 0\n" +
+  "  fn run_step(idx : Int) -> Unit {\n" +
+  "    if idx >= targets.length() {\n" +
+  "      return\n" +
+  "    }\n" +
+  "    let cur = targets[idx]\n" +
+  "    acc = acc + cur.0.length()\n" +
+  "    run_step(idx + 1)\n" +
+  "  }\n" +
+  "  run_step(0)\n" +
+  "  acc\n" +
+  "}\n"
+  let noop_check = fn(_ : Array[(String, String)]) -> String { "{\"diagnostics\":[]}" }
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "backup.mbt", content: src, is_test: false }],
+    dep_api,
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  let out = res.files[0].content
+  assert_eq(res.diagnostics.length(), 0)
+  assert_true(str_has(out, "__mbt_cap_"), "targets must be captured into lifted local fn:\n" + out)
+  assert_true(
+    str_has(out, "Array[(String, String, String, Option[mbt_compat::MbtJson])]"),
+    "lifted env param must have instantiated tuple-array type:\n" + out,
+  )
+  assert_true(
+    str_has(out, "fn __mbt_local_run_backup_run_step_"),
+    "recursive local fn lifted cleanly:\n" + out,
+  )
+
+  // Positive 2: same-package generic `fn[T] run_untracked(f : () -> T) -> T` also instantiates cleanly.
+  let local_gen_src =
+  "fn[T] run_untracked(f : () -> T) -> T { f() }\n" +
+  "pub fn local_demo(flag : Bool) -> Int {\n" +
+  "  let mk = fn() -> Array[Int] { [1, 2] }\n" +
+  "  let xs = run_untracked(mk)\n" +
+  "  let ys = if flag { xs.filter(fn(v) { v > 0 }) } else { xs }\n" +
+  "  fn walk(i : Int) -> Int {\n" +
+  "    if i >= ys.length() { 0 } else { ys[i] + walk(i + 1) }\n" +
+  "  }\n" +
+  "  walk(0)\n" +
+  "}\n"
+  let local_res = transpile_package(
+    [SourceFile::{ rel_path: "local_gen.mbt", content: local_gen_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(local_res.diagnostics.length(), 0)
+  assert_true(
+    str_has(local_res.files[0].content, "Array[Int]") && str_has(local_res.files[0].content, "__mbt_cap_"),
+    "local generic call instantiates Array[Int] for recursive capture:\n" + local_res.files[0].content,
+  )
+
+  // Positive 3: optional shorthand `T?` + `label?=expr` unification, and local variable shadowing top-level generic fn.
+  let opt_shadow_src =
+  "fn[T] unwrap_opt(v? : T) -> T { v.unwrap() }\n" +
+  "fn[T] id_fn(x : T) -> T { x }\n" +
+  "pub fn opt_demo(maybe : Int?) -> Int {\n" +
+  "  let val = unwrap_opt(v?=maybe)\n" +
+  "  fn rec(n : Int) -> Int {\n" +
+  "    if n <= 0 { val } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n" +
+  "pub fn shadow_demo(id_fn : (Int) -> String) -> Int {\n" +
+  "  let s = id_fn(42)\n" +
+  "  fn rec(n : Int) -> Int {\n" +
+  "    if n <= 0 { s.length() } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n"
+  let opt_res = transpile_package(
+    [SourceFile::{ rel_path: "opt_shadow.mbt", content: opt_shadow_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(opt_res.diagnostics.length(), 0)
+  assert_true(
+    str_has(opt_res.files[0].content, "__mbt_cap_") && str_has(opt_res.files[0].content, ": String"),
+    "optional label?= unifies Int and local param shadows top-level generic id_fn with String:\n" + opt_res.files[0].content,
+  )
+  assert_true(
+    !str_has(opt_res.files[0].content, "fn __mbt_local_shadow_demo_rec_0(n : Int, __mbt_cap_s : Int)"),
+    "shadowed generic id_fn must not leak Int over local (Int) -> String:\n" + opt_res.files[0].content,
+  )
+
+  // Negative: conflicting generic bindings `same(1, "a")`, unbound return type param `make_b(1)`,
+  // and cross-package same-short-name head mismatch (`pkg1::Wrap[T]` vs `pkg2::Wrap[Int]`) MUST fail closed.
+  let neg_src =
+  "fn[T] same(a : T, _b : T) -> T { a }\n" +
+  "fn[A, B] make_b(_a : A) -> B { abort(\"x\") }\n" +
+  "pub fn neg_conflict() -> Unit {\n" +
+  "  let bad = same(1, \"a\")\n" +
+  "  fn rec(i : Int) -> Unit {\n" +
+  "    if i > 0 { let _ = bad; rec(i - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n" +
+  "pub fn neg_unbound() -> Unit {\n" +
+  "  let bad2 = make_b(1)\n" +
+  "  fn rec2(i : Int) -> Unit {\n" +
+  "    if i > 0 { let _ = bad2; rec2(i - 1) }\n" +
+  "  }\n" +
+  "  rec2(1)\n" +
+  "}\n"
+  let neg_res = transpile_package(
+    [SourceFile::{ rel_path: "neg.mbt", content: neg_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  assert_true(neg_res.diagnostics.length() >= 2, "conflicting & unbound generic captures must fail closed")
+  assert_true(!str_has(neg_res.files[0].content, ": B"), "unbound generic B must never leak into lifted signature:\n" + neg_res.files[0].content)
+
+  // Direct unit check on unify_formal_type_params_f3d2: pkg1::Wrap[T] must NOT unify with pkg2::Wrap[Int].
+  let tp_set : Map[String, Bool] = Map()
+  tp_set["T"] = true
+  let subst_mismatch : Map[String, String] = Map()
+  let _ = unify_formal_type_params_f3d2("pkg1::Wrap[T]", "pkg2::Wrap[Int]", tp_set, subst_mismatch, 0)
+  assert_true(!subst_mismatch.contains("T"), "distinct package heads pkg1::Wrap vs pkg2::Wrap must not unify")
+}

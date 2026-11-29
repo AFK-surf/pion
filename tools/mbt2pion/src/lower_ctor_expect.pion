@@ -792,6 +792,286 @@ fn instantiate_method_ret_ty_f3d2(
   }
 }
 
+///| Strip a single redundant outer grouping paren `(X)` (never strips tuples `(A, B)` or `(A) -> B`).
+fn unwrap_single_grouping_paren_f3d2(ty0 : String) -> String {
+  let mut t = ty0.trim()
+  while t.starts_with("(") && t.ends_with(")") && extract_fn_ret_type_str(t).trim().length() == 0 {
+    let mut d = 0
+    let mut first_close = -1
+    let mut i = 0
+    while i < t.length() {
+      let ch = t.code_unit_at(i)
+      if ch == 40 { d = d + 1 }
+      else if ch == 41 {
+        d = d - 1
+        if d == 0 {
+          first_close = i
+          break
+        }
+      }
+      i = i + 1
+    }
+    if first_close != t.length() - 1 {
+      break
+    }
+    let inner = t.slice(1, t.length() - 1).trim()
+    if split_top_level_type_list(inner).length() != 1 {
+      break
+    }
+    t = inner
+  }
+  t
+}
+
+///| Normalize trailing MoonBit optional shorthand `X?` (for non-fn types) to `Option[X]`.
+fn normalize_opt_suffix_f3d2(ty0 : String) -> String {
+  let t = unwrap_single_grouping_paren_f3d2(ty0)
+  if t.ends_with("?") && extract_fn_ret_type_str(t).trim().length() == 0 {
+    let inner = unwrap_single_grouping_paren_f3d2(t.slice(0, t.length() - 1))
+    if inner.length() > 0 {
+      return "Option[" + inner + "]"
+    }
+  }
+  t
+}
+
+///| Structurally match a callee's formal parameter type `formal0` against an argument's inferred
+///| static type `actual0`, binding formal generic parameters in `tp_set` into `subst`.
+///| Returns `false` (fail-closed) on conflicting bindings or mismatched arity.
+fn unify_formal_type_params_f3d2(
+  formal0 : String,
+  actual0 : String,
+  tp_set : Map[String, Bool],
+  subst : Map[String, String],
+  depth : Int,
+) -> Bool {
+  if depth > 8 {
+    return true
+  }
+  if str_has(actual0, "__mbt_gen_hole__") {
+    return true
+  }
+  let formal = normalize_opt_suffix_f3d2(formal0)
+  let actual = normalize_opt_suffix_f3d2(actual0)
+  if formal.length() == 0 || actual.length() == 0 {
+    return true
+  }
+  if tp_set.contains(formal) {
+    if !is_liftable_static_type(actual) {
+      return true
+    }
+    match subst.get(formal) {
+      Some(prev) => return prev == actual
+      None => {
+        subst[formal] = actual
+        return true
+      }
+    }
+  }
+  let f_ret = extract_fn_ret_type_str(formal).trim()
+  let a_ret = extract_fn_ret_type_str(actual).trim()
+  if f_ret.length() > 0 && a_ret.length() > 0 {
+    let f_ps = extract_expected_fn_param_types(formal)
+    let a_ps = extract_expected_fn_param_types(actual)
+    if f_ps.length() != a_ps.length() {
+      return false
+    }
+    let mut i = 0
+    while i < f_ps.length() {
+      if !unify_formal_type_params_f3d2(f_ps[i], a_ps[i], tp_set, subst, depth + 1) {
+        return false
+      }
+      i = i + 1
+    }
+    return unify_formal_type_params_f3d2(f_ret, a_ret, tp_set, subst, depth + 1)
+  }
+  if f_ret.length() == 0 && a_ret.length() == 0 &&
+  formal.starts_with("(") && formal.ends_with(")") &&
+  actual.starts_with("(") && actual.ends_with(")") {
+    let fp = split_top_level_type_list(formal.slice(1, formal.length() - 1))
+    let ap = split_top_level_type_list(actual.slice(1, actual.length() - 1))
+    if fp.length() >= 2 && fp.length() == ap.length() {
+      let mut i = 0
+      while i < fp.length() {
+        if !unify_formal_type_params_f3d2(fp[i], ap[i], tp_set, subst, depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      return true
+    }
+  }
+  let f_args = extract_type_args_list(formal)
+  let a_args = extract_type_args_list(actual)
+  if f_args.length() > 0 && f_args.length() == a_args.length() {
+    let f_head = strip_type_args_sym(formal)
+    let a_head = strip_type_args_sym(actual)
+    let same_base = f_head == a_head ||
+    (str_has(a_head, "::") && a_head.ends_with("::" + f_head)) ||
+    (str_has(f_head, "::") && f_head.ends_with("::" + a_head))
+    if same_base {
+      let mut i = 0
+      while i < f_args.length() {
+        if !unify_formal_type_params_f3d2(f_args[i], a_args[i], tp_set, subst, depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      return true
+    }
+  }
+  true
+}
+
+///| Instantiate a generic function call's declared return type `rty` by unifying formal parameter
+///| types against inferred argument types at `(lp, rp)`. Fails closed (`""`) on conflicting type
+///| parameter bindings or if any formal generic type parameter remains unbound in the result.
+fn instantiate_call_ret_ty_f3d2(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  lp : Int,
+  rp : Int,
+  rty : String,
+  fn_key : String,
+  tparams_map : Map[String, Array[String]],
+  raw_param_types_map : Map[String, Array[(String, String)]],
+  fallback_param_types_map : Map[String, Array[(String, String)]],
+) -> String {
+  if rty.length() == 0 {
+    return ""
+  }
+  let explicit_tps : Array[String] = match tparams_map.get(fn_key) {
+    Some(xs) => xs
+    None => []
+  }
+  let is_legacy = explicit_tps.length() == 0
+  if is_legacy {
+    // Legacy api_map entries without explicit `fn_type_params` may still use bare `T` / `[T]`.
+    if !str_has(rty, "[T]") && rty.trim() != "T" {
+      return rty
+    }
+  }
+  let tps : Array[String] = if is_legacy { ["T"] } else { explicit_tps }
+  if !is_legacy && !static_ret_mentions_generic(rty, tps) {
+    return rty
+  }
+  let tp_set : Map[String, Bool] = Map()
+  for tp in tps { tp_set[tp] = true }
+  let raw_pts : Array[(String, String)] = match raw_param_types_map.get(fn_key) {
+    Some(pts) => pts
+    None =>
+    match fallback_param_types_map.get(fn_key) {
+      Some(pts) => pts
+      None => []
+    }
+  }
+  let lmap : Map[String, Bool] = match ctx.symtab.fn_labeled_params.get(fn_key) {
+    Some(m) => m
+    None => Map()
+  }
+  let wrapped_opt_map : Map[String, Bool] = match ctx.symtab.fn_wrapped_opt_params.get(fn_key) {
+    Some(m) => m
+    None => Map()
+  }
+  let pos_formals : Array[String] = []
+  let lbl_formals : Map[String, String] = Map()
+  for p in raw_pts {
+    if lmap.contains(p.0) {
+      lbl_formals[p.0] = p.1
+    } else {
+      pos_formals.push(p.1)
+    }
+  }
+  let subst : Map[String, String] = Map()
+  let mut pos_i = 0
+  let mut saw_spread = false
+  let mut ai = lp + 1
+  while ai < rp {
+    if tokens[ai].kind == TokenKind::Comma { ai = ai + 1; continue }
+    let mut ae = ai
+    let mut ad = 0
+    while ae < rp {
+      let ak = tokens[ae].kind
+      if ak == TokenKind::LParen || ak == TokenKind::LBracket || ak == TokenKind::LBrace { ad = ad + 1 }
+      else if ak == TokenKind::RParen || ak == TokenKind::RBracket || ak == TokenKind::RBrace { if ad > 0 { ad = ad - 1 } }
+      else if ad == 0 && ak == TokenKind::Comma { break }
+      ae = ae + 1
+    }
+    if ae > ai {
+      let mut fty = ""
+      let mut vs = ai
+      let mut ve = ae
+      if tokens[ai].kind == TokenKind::DotDot {
+        saw_spread = true
+        ve = vs
+      } else if ae - ai >= 3 && f3d2_is_value_ident_tok(tokens[ai]) &&
+      (tokens[ai + 1].kind == TokenKind::Eq || tokens[ai + 1].kind == TokenKind::QuestionEq) {
+        let lbl = tokens[ai].raw
+        match lbl_formals.get(lbl) {
+          Some(t) => fty = t
+          None => ()
+        }
+        if tokens[ai + 1].kind == TokenKind::Eq && wrapped_opt_map.contains(lbl) {
+          let unwrapped = unwrap_option_type_str(fty)
+          if unwrapped.length() > 0 {
+            fty = unwrapped
+          }
+        } else if tokens[ai + 1].kind == TokenKind::QuestionEq && fty.length() > 0 &&
+        !wrapped_opt_map.contains(lbl) && !fty.starts_with("Option[") && !fty.ends_with("?") {
+          fty = "Option[" + fty + "]"
+        }
+        vs = ai + 2
+      } else if ae - ai == 2 && f3d2_is_value_ident_tok(tokens[ai]) &&
+      (tokens[ai + 1].kind == TokenKind::Tilde || tokens[ai + 1].kind == TokenKind::Question) {
+        let lbl = tokens[ai].raw
+        match lbl_formals.get(lbl) {
+          Some(t) => fty = t
+          None => ()
+        }
+        if tokens[ai + 1].kind == TokenKind::Tilde && wrapped_opt_map.contains(lbl) {
+          let unwrapped = unwrap_option_type_str(fty)
+          if unwrapped.length() > 0 {
+            fty = unwrapped
+          }
+        } else if tokens[ai + 1].kind == TokenKind::Question && fty.length() > 0 &&
+        !wrapped_opt_map.contains(lbl) && !fty.starts_with("Option[") && !fty.ends_with("?") {
+          fty = "Option[" + fty + "]"
+        }
+        ve = ai + 1
+      } else if !saw_spread {
+        if pos_i < pos_formals.length() {
+          fty = pos_formals[pos_i]
+        }
+        pos_i = pos_i + 1
+      }
+      if fty.length() > 0 && vs < ve {
+        let aty = infer_simple_expr_type(ctx, tokens, vs, ve).trim()
+        if aty.length() > 0 && !unify_formal_type_params_f3d2(fty, aty, tp_set, subst, 0) {
+          return ""
+        }
+      }
+    }
+    ai = ae + 1
+  }
+  if is_legacy && raw_pts.length() == 0 && subst.length() == 0 && str_has(rty, "[T]") && rp > lp + 1 {
+    let arg_ty = infer_simple_expr_type(ctx, tokens, lp + 1, rp).trim()
+    if arg_ty.length() > 0 && is_liftable_static_type(arg_ty) {
+      subst["T"] = arg_ty
+    }
+  }
+  let unbound : Array[String] = []
+  for tp in tps {
+    if !subst.contains(tp) {
+      unbound.push(tp)
+    }
+  }
+  let resolved = if subst.length() > 0 { subst_type_params_str(rty, subst) } else { rty }
+  if unbound.length() > 0 && static_ret_mentions_generic(resolved, unbound) {
+    return ""
+  }
+  resolved
+}
+
 ///| Resolve a method return type `recv_ty.method(...)`.
 fn lookup_method_ret_ty_f3d2(ctx : StageAContext, recv_ty : String, method : String) -> String {
   let base = strip_type_args_sym(recv_ty)
