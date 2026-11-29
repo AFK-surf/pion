@@ -995,53 +995,53 @@ fn Err(p : dep_ev::Pod2) -> Int {
   p.a + p.b
 }
 
-fn check_ext_peek_p(k : Int) -> Int {
+pub fn check_ext_peek_p(k : Int) -> Int {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   dep_ev::Ev::peek_p(p)
 }
 
-fn make_local_v(s : String) -> LocalEv {
+pub fn make_local_v(s : String) -> LocalEv {
   let v = s.as_view()
   LocalEv::WrapV(v)
 }
 
-fn make_local_p(k : Int) -> LocalEv {
+pub fn make_local_p(k : Int) -> LocalEv {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   LocalEv::WrapP(p)
 }
 
-fn make_ext_v(s : String) -> dep_ev::Ev {
+pub fn make_ext_v(s : String) -> dep_ev::Ev {
   let _ = dep_ev::Ev::peek_v(s.as_view())
   let v = s.as_view()
   dep_ev::Ev::WrapV(v)
 }
 
-fn make_ext_p(k : Int) -> dep_ev::Ev {
+pub fn make_ext_p(k : Int) -> dep_ev::Ev {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   dep_ev::Ev::WrapP(p)
 }
 
-fn make_opt_v(s : String) -> Option[StrView] {
+pub fn make_opt_v(s : String) -> Option[StrView] {
   let v = s.as_view()
   Option::Some(v)
 }
 
-fn make_res_p(k : Int) -> Result[dep_ev::Pod2, Int] {
+pub fn make_res_p(k : Int) -> Result[dep_ev::Pod2, Int] {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   Result::Ok(p)
 }
 
-fn make_unqual_some_v(s : String) -> Option[StrView] {
+pub fn make_unqual_some_v(s : String) -> Option[StrView] {
   let v = s.as_view()
   Some(v)
 }
 
-fn make_unqual_ok_p(k : Int) -> Result[dep_ev::Pod2, dep_ev::Pod2] {
+pub fn make_unqual_ok_p(k : Int) -> Result[dep_ev::Pod2, dep_ev::Pod2] {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   Ok(p)
 }
 
-fn make_unqual_err_p(k : Int) -> Result[Int, dep_ev::Pod2] {
+pub fn make_unqual_err_p(k : Int) -> Result[Int, dep_ev::Pod2] {
   let p = dep_ev::Pod2::{ a: k, b: k * 10 }
   Err(p)
 }
