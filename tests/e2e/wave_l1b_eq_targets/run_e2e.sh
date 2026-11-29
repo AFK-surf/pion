@@ -119,6 +119,65 @@ val struct FlatPod {
 }
 
 #derive(Eq)
+val struct FlatRc {
+  label : String
+  nums : ImmArray[Int]
+}
+
+struct Handle {
+  id : Int
+}
+
+struct Box {
+  tag : Int
+}
+
+struct Entry[T] {
+  a : Handle
+  b : Array[T]
+  c : Box
+  d : String
+}
+
+struct Pair {
+  a : Int
+  b : Int
+}
+
+fn search_by[T](xs : Array[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn search_by_fixed[T](xs : FixedArray[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn search_by_imm[T](xs : ImmArray[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+#derive(Eq)
 struct BoxD {
   v : Double
 }
@@ -324,7 +383,7 @@ pub fn main(w : World) -> Int {
   must(physical_equal(om_none, None), "niche Option[UnitEnum] None true")
   must(physical_equal(Mode::A, Mode::A) && !physical_equal(Mode::A, Mode::B), "unit enum")
 
-  // Flat POD array materialization
+  // Flat inline val struct (pure scalar & Send RC) materialization
   let pods : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
   let x = pods[0]
   must(physical_equal(x, x), "flat pod let x = a[0]; physical_equal(x, x) true")
@@ -333,6 +392,81 @@ pub fn main(w : World) -> Int {
   must(!id_phys(pods[0], pods[0]), "flat pod mono id_phys(a[0], a[0]) false")
   must(dep_builtin::fwd_phys(x, x), "flat pod xpkg fwd_phys(x, x) true")
   must(!dep_builtin::fwd_phys(pods[0], pods[0]), "flat pod xpkg fwd_phys(a[0], a[0]) false")
+  let fpods_id : FixedArray[FlatPod] = FixedArray::from_array(pods)
+  let fx_pod = fpods_id[0]
+  must(physical_equal(fx_pod, fx_pod) && !physical_equal(fpods_id[0], fpods_id[0]), "FixedArray[FlatPod] mat")
+  let ipods_id : ImmArray[FlatPod] = pods.to_imm()
+  let ix_pod = ipods_id[0]
+  must(physical_equal(ix_pod, ix_pod) && !physical_equal(ipods_id[0], ipods_id[0]), "ImmArray[FlatPod] mat")
+
+  let flat_rcs : Array[FlatRc] = [FlatRc::{ label: "al" + "pha", nums: [1, 2] }]
+  let frc_x = flat_rcs[0]
+  must(physical_equal(frc_x, frc_x), "Array[FlatRc] x==x true")
+  must(!physical_equal(flat_rcs[0], flat_rcs[0]), "Array[FlatRc] a[0]==a[0] false")
+  must(dep_builtin::fwd_phys(frc_x, frc_x), "xpkg fwd_phys FlatRc x==x true")
+  must(!dep_builtin::fwd_phys(flat_rcs[0], flat_rcs[0]), "xpkg fwd_phys FlatRc a[0]!=a[0] false")
+  let f_flat_rcs : FixedArray[FlatRc] = FixedArray::from_array(flat_rcs)
+  let f_frc_x = f_flat_rcs[0]
+  must(physical_equal(f_frc_x, f_frc_x) && !physical_equal(f_flat_rcs[0], f_flat_rcs[0]), "FixedArray[FlatRc] mat")
+  let i_flat_rcs : ImmArray[FlatRc] = flat_rcs.to_imm()
+  let i_frc_x = i_flat_rcs[0]
+  must(physical_equal(i_frc_x, i_frc_x) && !physical_equal(i_flat_rcs[0], i_flat_rcs[0]), "ImmArray[FlatRc] mat")
+
+  // Plain structs (generic RC Entry[T], pure-scalar Pair, cross-pkg CrossPt) always preserve pointer identity in Array/FixedArray/ImmArray
+  let e0 = Entry::{ a: Handle::{ id: 1 }, b: [10, 20], c: Box::{ tag: 7 }, d: "one" }
+  let e1 = Entry::{ a: Handle::{ id: 2 }, b: [30], c: Box::{ tag: 8 }, d: "two" }
+  let e0_dup = Entry::{ a: e0.a, b: e0.b, c: e0.c, d: e0.d }
+  must(!physical_equal(e0, e0_dup), "distinct Entry instances false")
+  let es : Array[Entry[Int]] = [e0, e1]
+  let ex = es[0]
+  must(physical_equal(es[0], es[0]), "Array[Entry] es[0]==es[0] true")
+  must(physical_equal(es[0], ex), "Array[Entry] es[0]==x true")
+  must(id_phys(es[0], es[0]) && id_phys(es[0], ex), "mono id_phys Array[Entry] true")
+  must(dep_builtin::fwd_phys(es[0], es[0]) && dep_builtin::fwd_phys(es[0], ex), "xpkg fwd_phys Array[Entry] true")
+  must(!physical_equal(es[0], e0_dup), "Array[Entry] distinct false")
+  must(search_by(es, fn(it : Entry[Int]) -> Bool { physical_equal(it, ex) }) == 0, "Array[Entry] search_by 0")
+  let mut found_for = -1
+  for idx, it in es {
+    if physical_equal(it, ex) {
+      found_for = idx
+    }
+  }
+  must(found_for == 0, "for-in Array[Entry] physical_equal 0")
+
+  let fes : FixedArray[Entry[Int]] = FixedArray::from_array(es)
+  let fex = fes[0]
+  must(physical_equal(fes[0], fes[0]) && physical_equal(fes[0], fex), "FixedArray[Entry] identity true")
+  must(dep_builtin::fwd_phys(fes[0], fex), "xpkg fwd_phys FixedArray[Entry] true")
+  must(search_by_fixed(fes, fn(it : Entry[Int]) -> Bool { physical_equal(it, fex) }) == 0, "FixedArray[Entry] search_by 0")
+
+  let ies : ImmArray[Entry[Int]] = es.to_imm()
+  let iex = ies[0]
+  must(physical_equal(ies[0], ies[0]) && physical_equal(ies[0], iex), "ImmArray[Entry] identity true")
+  must(dep_builtin::fwd_phys(ies[0], iex), "xpkg fwd_phys ImmArray[Entry] true")
+  must(search_by_imm(ies, fn(it : Entry[Int]) -> Bool { physical_equal(it, iex) }) == 0, "ImmArray[Entry] search_by 0")
+
+  let p0 = Pair::{ a: 1, b: 2 }
+  let p1 = Pair::{ a: 3, b: 4 }
+  let p0_dup = Pair::{ a: 1, b: 2 }
+  must(!physical_equal(p0, p0_dup), "distinct Pair instances false")
+  let ps : Array[Pair] = [p0, p1]
+  let px = ps[0]
+  must(physical_equal(ps[0], ps[0]) && physical_equal(ps[0], px), "Array[Pair] identity true")
+  must(id_phys(ps[0], ps[0]) && dep_builtin::fwd_phys(ps[0], px), "mono/xpkg Array[Pair] identity true")
+  must(search_by(ps, fn(it : Pair) -> Bool { physical_equal(it, px) }) == 0, "Array[Pair] search_by 0")
+  let fps : FixedArray[Pair] = FixedArray::from_array(ps)
+  let fpx = fps[0]
+  must(physical_equal(fps[0], fps[0]) && physical_equal(fps[0], fpx), "FixedArray[Pair] identity true")
+  must(search_by_fixed(fps, fn(it : Pair) -> Bool { physical_equal(it, fpx) }) == 0, "FixedArray[Pair] search_by 0")
+  let ips : ImmArray[Pair] = ps.to_imm()
+  let ipx = ips[0]
+  must(physical_equal(ips[0], ips[0]) && physical_equal(ips[0], ipx), "ImmArray[Pair] identity true")
+  must(search_by_imm(ips, fn(it : Pair) -> Bool { physical_equal(it, ipx) }) == 0, "ImmArray[Pair] search_by 0")
+
+  let cpts : Array[dep_builtin::CrossPt] = [dep_builtin::CrossPt::{ x: 5, y: 6 }]
+  let cpx = cpts[0]
+  must(physical_equal(cpts[0], cpts[0]) && physical_equal(cpts[0], cpx), "Array[CrossPt] plain struct identity true")
+  must(dep_builtin::fwd_phys(cpts[0], cpx), "xpkg fwd_phys Array[CrossPt] true")
 
   // Generic method Cmp::same_phys[T] (direct and forwarded) on Double +0.0/-0.0 and FlatPod
   let cmp = Cmp::{ id: 7 }
@@ -541,11 +675,14 @@ DEV_OUT="$("$PIONC" run "$TMP_DIR/ws/app")"
 REL_OUT="$("$TMP_DIR/app_rel")"
 [ "$REL_OUT" = "WAVE_L1B_CORE_OK" ] || { echo "FAIL: native release output: $REL_OUT" >&2; exit 1; }
 
-# Wasm32 parity
+# Wasm32 parity (dev & release)
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --target wasm32 -o "$TMP_DIR/app.wasm" "$TMP_DIR/ws/app"
   WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/app.wasm")"
-  [ "$WASM_OUT" = "WAVE_L1B_CORE_OK" ] || { echo "FAIL: wasm32 output: $WASM_OUT" >&2; exit 1; }
+  [ "$WASM_OUT" = "WAVE_L1B_CORE_OK" ] || { echo "FAIL: wasm32 dev output: $WASM_OUT" >&2; exit 1; }
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/app_rel.wasm" "$TMP_DIR/ws/app"
+  WASM_REL_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/app_rel.wasm")"
+  [ "$WASM_REL_OUT" = "WAVE_L1B_CORE_OK" ] || { echo "FAIL: wasm32 release output: $WASM_REL_OUT" >&2; exit 1; }
 fi
 
 # ASan/LSan 0-leak check on B1/B3 (standalone single-file version for direct --emit-obj + ASan link)
@@ -1047,5 +1184,158 @@ WTY_RC=$?
 set -e
 [ "$WTY_RC" -ne 0 ] || { echo "FAIL: wasm32 workspace type error must fail" >&2; exit 1; }
 printf '%s' "$WTY_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is False and len(d.get("diagnostics",[])) > 0'
+
+# Item 11: unit_mode incremental CAS invalidation when toggling struct <-> val struct across 2 files
+mkdir -p "$TMP_DIR/val_cas/src"
+cat > "$TMP_DIR/val_cas/src/main.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  let rs = make_records()
+  let same = physical_equal(rs[0], rs[0])
+  let total = rs[0].a + rs[0].b + rs[1].a + rs[1].b
+  io_println(w, (if same { "ptr:" } else { "flat:" }) + total.to_string())
+  0
+}
+EOF
+VAL_CAS_DIR="$TMP_DIR/val_cas_cache"
+mkdir -p "$VAL_CAS_DIR"
+cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
+pub struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_1" "$TMP_DIR/val_cas/src"
+VAL_USIG_1="$(find "$VAL_CAS_DIR/usig" -maxdepth 1 -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$VAL_USIG_1" -gt 0 ] || { echo "FAIL: val_cas step 1 did not use unit_mode (usig/*.sig count=$VAL_USIG_1)" >&2; exit 1; }
+OUT_1="$("$TMP_DIR/val_cas_1")"
+[ "$OUT_1" = "ptr:100" ] || { echo "FAIL: val_cas step 1 expected ptr:100, got $OUT_1" >&2; exit 1; }
+cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
+pub val struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_2" "$TMP_DIR/val_cas/src"
+OUT_2="$("$TMP_DIR/val_cas_2")"
+[ "$OUT_2" = "flat:100" ] || { echo "FAIL: val_cas step 2 expected flat:100, got $OUT_2" >&2; exit 1; }
+cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
+pub struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_3" "$TMP_DIR/val_cas/src"
+OUT_3="$("$TMP_DIR/val_cas_3")"
+[ "$OUT_3" = "ptr:100" ] || { echo "FAIL: val_cas step 3 expected ptr:100, got $OUT_3" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_w1.wasm" "$TMP_DIR/val_cas/src"
+  WOUT_1="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/val_cas_w1.wasm")"
+  [ "$WOUT_1" = "ptr:100" ] || { echo "FAIL: val_cas wasm step 1 expected ptr:100, got $WOUT_1" >&2; exit 1; }
+  cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
+pub val struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+  PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_w2.wasm" "$TMP_DIR/val_cas/src"
+  WOUT_2="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/val_cas_w2.wasm")"
+  [ "$WOUT_2" = "flat:100" ] || { echo "FAIL: val_cas wasm step 2 expected flat:100, got $WOUT_2" >&2; exit 1; }
+fi
+
+# Item 11b: #derive(Eq) struct <-> val struct unit_mode hot-CAS incremental toggle across 2 files
+mkdir -p "$TMP_DIR/val_cas_derive/src"
+cat > "$TMP_DIR/val_cas_derive/src/main.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  let rs = make_records()
+  let same = physical_equal(rs[0], rs[0])
+  let eq_ok = rs[0] == Record::{ a: 10, b: 20 } && rs[0] != rs[1]
+  let total = rs[0].a + rs[0].b + rs[1].a + rs[1].b
+  let tag = if same { "ptr:" } else { "flat:" }
+  let eq_s = if eq_ok { ":eq" } else { ":neq" }
+  io_println(w, tag + total.to_string() + eq_s)
+  0
+}
+EOF
+VAL_CAS_DERIVE_DIR="$TMP_DIR/val_cas_derive_cache"
+mkdir -p "$VAL_CAS_DERIVE_DIR"
+cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'
+#derive(Eq)
+pub struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_d1" "$TMP_DIR/val_cas_derive/src"
+VAL_DUSIG_1="$(find "$VAL_CAS_DERIVE_DIR/usig" -maxdepth 1 -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$VAL_DUSIG_1" -gt 0 ] || { echo "FAIL: val_cas_derive step 1 did not use unit_mode (usig/*.sig count=$VAL_DUSIG_1)" >&2; exit 1; }
+DOUT_1="$("$TMP_DIR/val_cas_d1")"
+[ "$DOUT_1" = "ptr:100:eq" ] || { echo "FAIL: val_cas_derive step 1 expected ptr:100:eq, got $DOUT_1" >&2; exit 1; }
+cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'
+#derive(Eq)
+pub val struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_d2" "$TMP_DIR/val_cas_derive/src"
+DOUT_2="$("$TMP_DIR/val_cas_d2")"
+[ "$DOUT_2" = "flat:100:eq" ] || { echo "FAIL: val_cas_derive step 2 expected flat:100:eq, got $DOUT_2" >&2; exit 1; }
+cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'
+#derive(Eq)
+pub struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_d3" "$TMP_DIR/val_cas_derive/src"
+DOUT_3="$("$TMP_DIR/val_cas_d3")"
+[ "$DOUT_3" = "ptr:100:eq" ] || { echo "FAIL: val_cas_derive step 3 expected ptr:100:eq, got $DOUT_3" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_dw1.wasm" "$TMP_DIR/val_cas_derive/src"
+  DWOUT_1="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/val_cas_dw1.wasm")"
+  [ "$DWOUT_1" = "ptr:100:eq" ] || { echo "FAIL: val_cas_derive wasm step 1 expected ptr:100:eq, got $DWOUT_1" >&2; exit 1; }
+  cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'
+#derive(Eq)
+pub val struct Record {
+  a : Int
+  b : Int
+}
+
+pub fn make_records() -> Array[Record] {
+  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+}
+EOF
+  PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_dw2.wasm" "$TMP_DIR/val_cas_derive/src"
+  DWOUT_2="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/val_cas_dw2.wasm")"
+  [ "$DWOUT_2" = "flat:100:eq" ] || { echo "FAIL: val_cas_derive wasm step 2 expected flat:100:eq, got $DWOUT_2" >&2; exit 1; }
+fi
 
 echo "PASS: wave_l1b_eq_targets (B1 physical_equal, B2 Float/Double predicates, B3 @builtin:Eq + structural ==/!=, B4 [targets])"

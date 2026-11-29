@@ -78,7 +78,7 @@ struct OptHolder {
   n : Int
 }
 
-struct FlatTok {
+val struct FlatTok {
   kind : Color
   opt : Option[Color]
   n : Int

@@ -256,13 +256,13 @@ def rows(name, fields, data):
     return '\n'.join(out)
 
 
-src = '''// Tables of all-String records are stored straight into the array slots.
-struct Entity {
+src = '''// Tables of all-String val records are stored straight into the array slots.
+val struct Entity {
   name : String
   chars : String
 }
 
-struct Triple {
+val struct Triple {
   a : String
   b : String
   c : String

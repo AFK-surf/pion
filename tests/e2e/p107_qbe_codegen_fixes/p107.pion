@@ -7,8 +7,9 @@
 // 2b. Transitive generic `Map(xs.copy())` monomorphization (`wrap[J] -> mk[K]`).
 // 3a/3b. Early `return` / `?` RC cleanup (0 leaks / 0 UAF / 0 double-free).
 // 4. Trait & dyn Trait methods with labelled params (`w~`/`h~`) called positionally.
-// 5. Generic flat struct arrays (`Array[Pair[Int, Int]]`) keep flat 16B layout while
-//    polymorphic functions (`get_first`/`push_pair`/`set_pair`) monomorphize cleanly.
+// 5. Plain generic struct arrays (`Array[Pair[Int, Int]]`, pointer-stored) and
+//    explicit `val struct` flat arrays (`Array[ValIntPair]`, `Array[ValNamedPair]`)
+//    with polymorphic functions (`get_first`/`push_and_set_pair`/`get_at`/`push_and_set_at`).
 
 // --- 1 & 2a: Default parameter scoping, early-exit mut writeback, TCO, stack-view, generic T ---
 
@@ -112,7 +113,7 @@ fn wrap_map_len[J](xs : Array[(J, Int)]) -> Int {
 
 // --- 3a & 3b: Early return / ? RC cleanup ---
 
-struct Item {
+val struct Item {
   id : Int
   name : String
 }
@@ -151,7 +152,7 @@ fn test_3a_nonflat_idx(fail : Bool) -> Result[String, String] {
   Ok(s)
 }
 
-struct PairRec {
+val struct PairRec {
   s : String
   n : Int
 }
@@ -239,11 +240,21 @@ fn call_generic_boxed[T: Boxed](x : T, a : Int, b : Int) -> Int {
   x.area(a, b)
 }
 
-// --- 5: Generic flat struct arrays + polymorphic functions (monomorphized) ---
+// --- 5: Plain generic struct arrays (pointer-stored) + val struct flat arrays ---
 
 struct Pair[A, B] {
   first : A
   second : B
+}
+
+val struct ValIntPair {
+  first : Int
+  second : Int
+}
+
+val struct ValNamedPair {
+  first : String
+  second : Int
 }
 
 fn make_flat_int_pairs() -> Array[Pair[Int, Int]] {
@@ -251,6 +262,30 @@ fn make_flat_int_pairs() -> Array[Pair[Int, Int]] {
   xs.push(Pair::{ first: 10, second: 20 })
   xs.push(Pair::{ first: 30, second: 40 })
   xs
+}
+
+pub fn make_flat_val_pairs() -> Array[ValIntPair] {
+  let xs : Array[ValIntPair] = []
+  xs.push(ValIntPair::{ first: 10, second: 20 })
+  xs.push(ValIntPair::{ first: 30, second: 40 })
+  xs
+}
+
+pub fn make_flat_val_named_pairs() -> Array[ValNamedPair] {
+  let xs : Array[ValNamedPair] = []
+  xs.push(ValNamedPair::{ first: "v_" + 1.to_string(), second: 100 })
+  xs.push(ValNamedPair::{ first: "v_" + 2.to_string(), second: 200 })
+  xs
+}
+
+fn get_at[T](xs : Array[T], i : Int) -> T {
+  xs[i]
+}
+
+fn push_and_set_at[T](xs : Array[T], p : T, q : T) -> Int {
+  xs.push(p)
+  xs[0] = q
+  xs.length()
 }
 
 fn get_first[A, B](xs : Array[Pair[A, B]], i : Int) -> A {
@@ -437,8 +472,24 @@ fn main(w : World) -> Unit {
     dcalls.to_string(),
   )
 
-  // 5. Generic flat struct arrays + polymorphic functions (get/push/set)
+  // 5. Plain generic struct arrays (pointer-stored) + flat val struct arrays via generic get/push/set
   let fp = make_flat_int_pairs()
+  let vp = make_flat_val_pairs()
+  let vn = make_flat_val_named_pairs()
+  let vp_len = push_and_set_at(
+    vp,
+    ValIntPair::{ first: 50, second: 60 },
+    ValIntPair::{ first: 70, second: 80 },
+  )
+  let vn_len = push_and_set_at(
+    vn,
+    ValNamedPair::{ first: "v_" + 3.to_string(), second: 300 },
+    ValNamedPair::{ first: "v_" + 0.to_string(), second: 50 },
+  )
+  let vp0 = get_at(vp, 0)
+  let vp2 = get_at(vp, 2)
+  let vn0 = get_at(vn, 0)
+  let vn2 = get_at(vn, 2)
   let ps : Array[Pair[String, Array[Int]]] = [
     Pair::{ first: "hello", second: [1, 2] },
     Pair::{ first: "world", second: [3, 4, 5] },
@@ -473,7 +524,21 @@ fn main(w : World) -> Unit {
     ",fp=" +
     get_first(fp, 1).to_string() +
     ":" +
-    get_second(fp, 0).to_string(),
+    get_second(fp, 0).to_string() +
+    ",vp=" +
+    vp_len.to_string() +
+    ":" +
+    vp0.first.to_string() +
+    ":" +
+    vp2.second.to_string() +
+    ",vn=" +
+    vn_len.to_string() +
+    ":" +
+    vn0.first +
+    ":" +
+    vn2.first +
+    ":" +
+    vn2.second.to_string(),
   )
 
   // 6. Live %tp_* tracking across monomorphized/polymorphic generic closures & default-arg closures

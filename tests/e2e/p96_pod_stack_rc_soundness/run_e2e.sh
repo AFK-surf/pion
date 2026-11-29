@@ -3,9 +3,10 @@
 # 1. Stack-promoted POD structs and StrView/BytesView buffers carry a valid 24B immortal
 #    PionHeader (owner_tid=0, local_rc=0, shared_rc=1, type_tag=PION_TAG_STRUCT(4),
 #    flags=FROZEN|IMMORTAL|DEEP_FROZEN(11), drop_fn=NULL) across multi-hop borrowed RC calls.
-# 2. Single-field POD structs (`struct One { n : Int }`) are pointer-stored in arrays (flat-POD
-#    requires 2..=6 fields) and MUST heap-allocate on `push` / index-assign, while 2-field flat-POD
-#    (`struct Two`) remains stack-promoted with 0 heap allocs.
+# 2. Single-field structs (`struct One`) and 2-field plain structs (`struct PlainTwo`) are
+#    pointer-stored in arrays (flat-POD requires a 2..=16-field `val struct`) and MUST
+#    heap-allocate on `push` / index-assign, while 2-field `val struct Two` remains
+#    stack-promoted with 0 heap allocs.
 # 3. Subsequent local bindings (`let save = fn(...)`, `if opt is Some(save)`) shadowing a read-only
 #    top-level function `fn save` MUST prevent stack promotion so heap holders never store a
 #    dangling stack address.
@@ -182,13 +183,19 @@ fn view_outer(s : String, data : Bytes, rounds : Int) -> Int {
   sum
 }
 
-// Case 3: Single-field POD (`One`) is pointer-stored in arrays -> MUST heap-allocate on push & assign.
-// Positive 2-field POD (`Two`) is flat-stored inline in arrays -> stays stack-promoted with 24B header.
+// Case 3: Single-field (`One`) and 2-field plain (`PlainTwo`) structs are pointer-stored in
+// arrays -> MUST heap-allocate on push & assign.
+// Positive 2-field `val struct Two` is flat-stored inline in arrays -> stays stack-promoted with 24B header.
 pub struct One {
   pub n : Int
 }
 
-pub struct Two {
+pub struct PlainTwo {
+  pub a : Int
+  pub b : Int
+}
+
+pub val struct Two {
   pub a : Int
   pub b : Int
 }
@@ -213,6 +220,44 @@ pub fn collect_one_assign() -> Array[One] {
     i += 1
   }
   ys
+}
+
+pub fn collect_plain_two_push() -> Array[PlainTwo] {
+  let xs : Array[PlainTwo] = []
+  let mut i = 0
+  while i < 4 {
+    let p = PlainTwo::{ a: i, b: i * 10 }
+    xs.push(p)
+    i += 1
+  }
+  xs
+}
+
+pub fn collect_plain_two_assign() -> Array[PlainTwo] {
+  let ys : Array[PlainTwo] = [
+    PlainTwo::{ a: -1, b: -1 },
+    PlainTwo::{ a: -1, b: -1 },
+    PlainTwo::{ a: -1, b: -1 },
+    PlainTwo::{ a: -1, b: -1 },
+  ]
+  let mut i = 0
+  while i < 4 {
+    let q = PlainTwo::{ a: 100 + i, b: 200 + i }
+    ys[i] = q
+    i += 1
+  }
+  ys
+}
+
+pub fn collect_plain_two_fixed_assign() -> FixedArray[PlainTwo] {
+  let f : FixedArray[PlainTwo] = FixedArray::make(2, PlainTwo::{ a: -1, b: -1 })
+  let mut i = 0
+  while i < 2 {
+    let q = PlainTwo::{ a: 300 + i, b: 400 + i }
+    f[i] = q
+    i += 1
+  }
+  f
 }
 
 pub fn collect_two_flat() -> Int {
@@ -263,12 +308,24 @@ pub fn main(world : World) -> Int {
 
   let ones_p = collect_one_push()
   let ones_a = collect_one_assign()
+  let ptwo_p = collect_plain_two_push()
+  let ptwo_a = collect_plain_two_assign()
+  let ptwo_f = collect_plain_two_fixed_assign()
   let _ = clobber_stack(99)
   if ones_p[0].n != 0 || ones_p[1].n != 1 || ones_p[2].n != 2 || ones_p[3].n != 3 {
     panic("One push corrupted/aliased stack slot")
   }
   if ones_a[0].n != 100 || ones_a[1].n != 101 || ones_a[2].n != 102 || ones_a[3].n != 103 {
     panic("One assign corrupted/aliased stack slot")
+  }
+  if ptwo_p[0].a != 0 || ptwo_p[1].b != 10 || ptwo_p[3].b != 30 || !physical_equal(ptwo_p[0], ptwo_p[0]) {
+    panic("PlainTwo push corrupted/aliased stack slot")
+  }
+  if ptwo_a[0].a != 100 || ptwo_a[3].b != 203 || !physical_equal(ptwo_a[0], ptwo_a[0]) {
+    panic("PlainTwo assign corrupted/aliased stack slot")
+  }
+  if ptwo_f[0].a != 300 || ptwo_f[1].b != 401 || !physical_equal(ptwo_f[0], ptwo_f[0]) {
+    panic("PlainTwo fixed assign corrupted/aliased stack slot")
   }
   let r3 = collect_two_flat()
 
@@ -404,6 +461,11 @@ for name in ("collect_one_push", "collect_one_assign"):
     assert "call $pion_alloc_uninit(w 8," in b, f"{name} must heap-allocate 1-field One"
     assert "alloc8 32" not in b, f"{name} must NOT stack-promote 1-field One"
 
+for name in ("collect_plain_two_push", "collect_plain_two_assign", "collect_plain_two_fixed_assign"):
+    b = fn_body(name)
+    assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate 2-field plain PlainTwo"
+    assert "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
+
 two_b = fn_body("collect_two_flat")
 assert "alloc8 40" in two_b and "storeh 11, " in two_b, "collect_two_flat must stack-promote 2-field Two with 24B header"
 assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not heap-allocate Two"
@@ -413,7 +475,7 @@ for name in ("shadow_save_into", "shadow_save_is_into"):
     assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate Two when local `save` shadows top-level fn"
     assert "alloc8 40" not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
 
-print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, Two=flat-stack, shadow_save=heap)")
+print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=flat-stack, shadow_save=heap)")
 PYEOF
 
 # 2. Native dev + Native --release

@@ -1723,11 +1723,11 @@ done
 echo "[18/18] P38-C Flat POD Struct Arrays & HOF Fusion Regression (release+dev x Node+Web)"
 cat > "$TMP_DIR/flat_pod_arr.pion" <<'EOF'
 #derive(Eq)
-struct Pt2 { x : Int64, y : Int64 }
-struct Vec3 { x : Double, y : Double, z : Double }
-struct Rect4 { x : Int, y : Int, w : Int, h : Int }
+val struct Pt2 { x : Int64, y : Int64 }
+val struct Vec3 { x : Double, y : Double, z : Double }
+val struct Rect4 { x : Int, y : Int, w : Int, h : Int }
 struct MutBody { mut x : Int, mut y : Int }
-struct Named { id : Int, label : String }
+val struct Named { id : Int, label : String }
 
 fn must(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -1947,17 +1947,17 @@ done
 
 echo "[20/20] P41-A flat RC struct arrays (release + dev x Node + Web, leaked=0)"
 cat > "$TMP_DIR/flat_rc_arr.pion" <<'EOF'
-struct Pair {
+val struct Pair {
   key : String
-  nums : Array[Int]
+  nums : ImmArray[Int]
 }
 
-struct Rec {
+val struct Rec {
   id : Int64
   name : String
   active : Bool
   score : Int64
-  tags : Array[String]
+  tags : ImmArray[String]
 }
 
 pub fn main(world : World) -> Int {
@@ -3037,7 +3037,7 @@ done
 
 echo "=== P49-A Flat-Array, Cap0-Push, Short-Slice, StrBuf-Slice & 64-bit Seeded Hash Consistency ==="
 cat > "$TMP_DIR/p49a_fast_paths.pion" <<'EOF'
-struct FlatPair {
+val struct FlatPair {
   label : String
   a : Int
   b : Int
@@ -3942,7 +3942,7 @@ struct P56Hetero {
   child : Option[P56Tree]
 }
 
-struct P56Flat {
+val struct P56Flat {
   a : Int64
   b : Int64
   c : String
@@ -4146,12 +4146,12 @@ struct P57Hetero {
   sub : Option[P57Node]
 }
 
-struct P57Sparse {
+val struct P57Sparse {
   id : Int64
   name : String
   score : Int64
   flags : Int64
-  tags : Array[String]
+  tags : ImmArray[String]
 }
 
 fn make_p57_tree(d : Int) -> P57Node {
@@ -4215,7 +4215,7 @@ pub fn main(world : World) -> Int {
   let recs : Array[P57Sparse] = []
   let mut i = 0
   while i < 500 {
-    let ts : Array[String] = ["t" + (i % 7).to_string(), "g" + (i % 5).to_string()]
+    let ts : ImmArray[String] = ["t" + (i % 7).to_string(), "g" + (i % 5).to_string()]
     recs.push(P57Sparse::{ id: i.to_int64(), name: "u" + i.to_string(), score: (i * 3).to_int64(), flags: 7L, tags: ts })
     i = i + 1
   }
@@ -6039,5 +6039,194 @@ WASM_SO_REL=$(node "$PION_WASM_RT" "$WOPT_DIR/size_opts_rel.wasm")
   exit 1
 }
 echo "  Wave 2 PR-E execution regression (cast bits/CFG/phi/jtbl/frame ret, native==wasm dev==rel): $NAT_SO OK"
+
+echo "=== Plain struct pointer identity vs val struct flat inline arrays (Wasm32 dev+release x Node+Web) ==="
+cat > "$WOPT_DIR/val_struct_array_identity.pion" <<'EOF'
+struct Handle {
+  id : Int
+}
+
+struct Box {
+  tag : Int
+}
+
+struct Entry[T] {
+  a : Handle
+  b : Array[T]
+  c : Box
+  d : String
+}
+
+struct Pair {
+  a : Int
+  b : Int
+}
+
+val struct FlatPod {
+  a : Int
+  b : Int
+}
+
+val struct FlatRc {
+  label : String
+  nums : ImmArray[Int]
+}
+
+fn search_by[T](xs : Array[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn search_by_fixed[T](xs : FixedArray[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn search_by_imm[T](xs : ImmArray[T], pred : (T) -> Bool) -> Int {
+  let mut i = 0
+  while i < xs.length() {
+    if pred(xs[i]) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+pub fn main(world : World) -> Int {
+  // 1. Plain generic RC struct Entry[Int] in Array / FixedArray / ImmArray
+  let e0 = Entry::{ a: Handle::{ id: 1 }, b: [10, 20], c: Box::{ tag: 7 }, d: "one" }
+  let e1 = Entry::{ a: Handle::{ id: 2 }, b: [30], c: Box::{ tag: 8 }, d: "two" }
+  let e0_dup = Entry::{ a: e0.a, b: e0.b, c: e0.c, d: e0.d }
+  must(!physical_equal(e0, e0_dup), "distinct Entry instances false")
+
+  let es : Array[Entry[Int]] = [e0, e1]
+  let ex = es[0]
+  must(physical_equal(es[0], es[0]), "Array[Entry] es[0]==es[0]")
+  must(physical_equal(es[0], ex), "Array[Entry] es[0]==x")
+  must(!physical_equal(es[0], e0_dup), "Array[Entry] distinct false")
+  must(search_by(es, fn(it : Entry[Int]) -> Bool { physical_equal(it, ex) }) == 0, "Array[Entry] search_by")
+
+  let fes : FixedArray[Entry[Int]] = FixedArray::from_array(es)
+  let fex = fes[0]
+  must(physical_equal(fes[0], fes[0]), "FixedArray[Entry] fes[0]==fes[0]")
+  must(physical_equal(fes[0], fex), "FixedArray[Entry] fes[0]==x")
+  must(search_by_fixed(fes, fn(it : Entry[Int]) -> Bool { physical_equal(it, fex) }) == 0, "FixedArray[Entry] search_by")
+
+  let ies : ImmArray[Entry[Int]] = es.to_imm()
+  let iex = ies[0]
+  must(physical_equal(ies[0], ies[0]), "ImmArray[Entry] ies[0]==ies[0]")
+  must(physical_equal(ies[0], iex), "ImmArray[Entry] ies[0]==x")
+  must(search_by_imm(ies, fn(it : Entry[Int]) -> Bool { physical_equal(it, iex) }) == 0, "ImmArray[Entry] search_by")
+
+  // 2. Plain 2-field pure-scalar struct Pair in Array / FixedArray / ImmArray
+  let p0 = Pair::{ a: 1, b: 2 }
+  let p1 = Pair::{ a: 3, b: 4 }
+  let p0_dup = Pair::{ a: 1, b: 2 }
+  must(!physical_equal(p0, p0_dup), "distinct Pair instances false")
+
+  let ps : Array[Pair] = [p0, p1]
+  let px = ps[0]
+  must(physical_equal(ps[0], ps[0]), "Array[Pair] ps[0]==ps[0]")
+  must(physical_equal(ps[0], px), "Array[Pair] ps[0]==x")
+  must(search_by(ps, fn(it : Pair) -> Bool { physical_equal(it, px) }) == 0, "Array[Pair] search_by")
+
+  let fps : FixedArray[Pair] = FixedArray::from_array(ps)
+  let fpx = fps[0]
+  must(physical_equal(fps[0], fps[0]), "FixedArray[Pair] fps[0]==fps[0]")
+  must(physical_equal(fps[0], fpx), "FixedArray[Pair] fps[0]==x")
+  must(search_by_fixed(fps, fn(it : Pair) -> Bool { physical_equal(it, fpx) }) == 0, "FixedArray[Pair] search_by")
+
+  let ips : ImmArray[Pair] = ps.to_imm()
+  let ipx = ips[0]
+  must(physical_equal(ips[0], ips[0]), "ImmArray[Pair] ips[0]==ips[0]")
+  must(physical_equal(ips[0], ipx), "ImmArray[Pair] ips[0]==x")
+  must(search_by_imm(ips, fn(it : Pair) -> Bool { physical_equal(it, ipx) }) == 0, "ImmArray[Pair] search_by")
+
+  // 3. Explicit val struct (pure scalar & Send RC) keeps flat inline materialization semantics
+  let pods : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
+  let pod0 = pods[0]
+  must(physical_equal(pod0, pod0), "Array[FlatPod] x==x true")
+  must(!physical_equal(pods[0], pods[0]), "Array[FlatPod] a[0]==a[0] false")
+  let fpods : FixedArray[FlatPod] = FixedArray::from_array(pods)
+  let fpod0 = fpods[0]
+  must(physical_equal(fpod0, fpod0) && !physical_equal(fpods[0], fpods[0]), "FixedArray[FlatPod] mat")
+  let ipods : ImmArray[FlatPod] = pods.to_imm()
+  let ipod0 = ipods[0]
+  must(physical_equal(ipod0, ipod0) && !physical_equal(ipods[0], ipods[0]), "ImmArray[FlatPod] mat")
+
+  let rcs : Array[FlatRc] = [FlatRc::{ label: "al" + "pha", nums: [1, 2] }]
+  let rc0 = rcs[0]
+  must(physical_equal(rc0, rc0), "Array[FlatRc] x==x true")
+  must(!physical_equal(rcs[0], rcs[0]), "Array[FlatRc] a[0]==a[0] false")
+  let frcs : FixedArray[FlatRc] = FixedArray::from_array(rcs)
+  let frc0 = frcs[0]
+  must(physical_equal(frc0, frc0) && !physical_equal(frcs[0], frcs[0]), "FixedArray[FlatRc] mat")
+  let ircs : ImmArray[FlatRc] = rcs.to_imm()
+  let irc0 = ircs[0]
+  must(physical_equal(irc0, irc0) && !physical_equal(ircs[0], ircs[0]), "ImmArray[FlatRc] mat")
+  must(irc0.label == "alpha" && irc0.nums[1] == 2, "FlatRc payload intact")
+
+  io_println(world, "val_struct_array_identity ok")
+  0
+}
+EOF
+VS_DEV_WASM="$WOPT_DIR/val_struct_id_dev.wasm"
+VS_REL_WASM="$WOPT_DIR/val_struct_id_rel.wasm"
+"$PIONC" build --target wasm32 -o "$VS_DEV_WASM" "$WOPT_DIR/val_struct_array_identity.pion"
+"$PIONC" build --release --target wasm32 -o "$VS_REL_WASM" "$WOPT_DIR/val_struct_array_identity.pion"
+for mode_wasm in "dev:$VS_DEV_WASM" "release:$VS_REL_WASM"; do
+mode="${mode_wasm%%:*}"
+wasm_f="${mode_wasm#*:}"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const wasmPath = process.argv[1];
+const rtPath = process.argv[2];
+const mode = process.argv[3];
+const rtLabel = path.basename(rtPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const bytes = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(bytes)) {
+  console.error("FAIL (" + mode + "/" + rtLabel + "): val_struct_array_identity.wasm failed WebAssembly.validate()");
+  process.exit(1);
+}
+const lines = [];
+const rt = createPionRuntime({
+  print: (s) => lines.push(s),
+  println: (s) => lines.push(s + "\n"),
+});
+const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+rt.bindExports(instance.exports);
+const rc = instance.exports.main(0, 0n);
+const out = lines.join("").trim();
+if ((rc | 0) !== 0 || out !== "val_struct_array_identity ok") {
+  console.error("FAIL (" + mode + "/" + rtLabel + "): val_struct_array_identity mismatch: rc=" + rc + " out=" + JSON.stringify(out));
+  process.exit(1);
+}
+console.log("  val_struct_array_identity (" + mode + "/" + rtLabel + "): " + out);
+' "$wasm_f" "$rt_path" "$mode"
+done
+done
 
 echo "p29c_wasm32 E2E: OK"

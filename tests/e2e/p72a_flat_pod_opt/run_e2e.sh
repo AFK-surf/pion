@@ -18,7 +18,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 # --- 1. M5 Lattice + SSA zero-boxing ---
 cat <<'EOF' > "$TMP_DIR/m5_check.pion"
-struct Edge {
+val struct Edge {
   start : Int
   end : Int
   sid : Int
@@ -26,7 +26,7 @@ struct Edge {
   kind : Int
 }
 
-struct Path {
+val struct Path {
   score : Int
   last_sid : Int
   len : Int
@@ -168,13 +168,13 @@ PYEOF
 
 # --- 2. Aliasing, reallocation, self-assign, and flat-POD with String RC ---
 cat <<'EOF' > "$TMP_DIR/safety_check.pion"
-struct Edge {
+val struct Edge {
   start : Int
   end : Int
   score : Int
 }
 
-struct NamedItem {
+val struct NamedItem {
   name : String
   tag : String
   num : Int
