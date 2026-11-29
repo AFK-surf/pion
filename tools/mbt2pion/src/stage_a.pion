@@ -4810,18 +4810,57 @@ fn push_is_seg_binders(
       ctx.ident_renames.push(is_rn)
     }
     let lhs_ty = infer_simple_expr_type(ctx, tokens, cs, is_idx).trim()
+    let mut bound_typed = false
+    let try_bind_json_ctor = fn(j_start : Int, j_end : Int) -> Bool {
+      if ctx.symtab.local_types.contains("Json") || ctx.active_generics.contains("Json") {
+        return false
+      }
+      let mut ji = j_start
+      if ji < j_end && tokens[ji].kind == TokenKind::Dot { ji = ji + 1 }
+      if ji + 3 == j_end && tokens[ji].kind == TokenKind::UpperIdent &&
+      tokens[ji + 1].kind == TokenKind::LParen && tokens[ji + 3].kind == TokenKind::RParen &&
+      f3d2_is_value_ident_tok(tokens[ji + 2]) && tokens[ji + 2].raw != "_" {
+        let jctor = tokens[ji].raw
+        let jty = if jctor == "Object" {
+          "mbt_compat::OrderedMap[String, mbt_compat::MbtJson]"
+        } else if jctor == "Array" {
+          "Array[mbt_compat::MbtJson]"
+        } else if jctor == "String" {
+          "String"
+        } else {
+          ""
+        }
+        if jty.length() > 0 {
+          ctx.scope_vars.push(ScopeVar::{
+            name: resolve_ident_in_scope(ctx, tokens[ji + 2].raw),
+            ty: jty,
+            is_mut: false,
+            is_boxed: false,
+          })
+          return true
+        }
+      }
+      false
+    }
     if lhs_ty.starts_with("Option[") && lhs_ty.ends_with("]") &&
     is_idx + 4 < ce && tokens[is_idx + 1].kind == TokenKind::UpperIdent && tokens[is_idx + 1].raw == "Some" &&
-    tokens[is_idx + 2].kind == TokenKind::LParen && find_matching_delim(tokens, is_idx + 2) == ce - 1 &&
-    is_idx + 4 == ce - 1 && f3d2_is_value_ident_tok(tokens[is_idx + 3]) && tokens[is_idx + 3].raw != "_" {
+    tokens[is_idx + 2].kind == TokenKind::LParen && find_matching_delim(tokens, is_idx + 2) == ce - 1 {
       let inner_t = lhs_ty.slice(7, lhs_ty.length() - 1).trim()
-      ctx.scope_vars.push(ScopeVar::{
-        name: resolve_ident_in_scope(ctx, tokens[is_idx + 3].raw),
-        ty: inner_t,
-        is_mut: false,
-        is_boxed: false,
-      })
-    } else {
+      if is_idx + 4 == ce - 1 && f3d2_is_value_ident_tok(tokens[is_idx + 3]) && tokens[is_idx + 3].raw != "_" {
+        ctx.scope_vars.push(ScopeVar::{
+          name: resolve_ident_in_scope(ctx, tokens[is_idx + 3].raw),
+          ty: inner_t,
+          is_mut: false,
+          is_boxed: false,
+        })
+        bound_typed = true
+      } else if inner_t == "mbt_compat::MbtJson" {
+        bound_typed = try_bind_json_ctor(is_idx + 3, ce - 2)
+      }
+    } else if lhs_ty == "mbt_compat::MbtJson" {
+      bound_typed = try_bind_json_ctor(is_idx + 1, ce - 1)
+    }
+    if !bound_typed {
       for rb in raw_is_b {
         if rb != "_" {
           ctx.scope_vars.push(ScopeVar::{
@@ -5127,6 +5166,28 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
     let tup_tys : Array[String] = []
     let mut ti = start + 1
     let mut has_comma = false
+    let mut top_colon = -1
+    let mut c_scan = start + 1
+    let mut c_depth = 0
+    while c_scan < cp {
+      let ck = tokens[c_scan].kind
+      if ck == TokenKind::LParen || ck == TokenKind::LBracket || ck == TokenKind::LBrace { c_depth = c_depth + 1 }
+      else if ck == TokenKind::RParen || ck == TokenKind::RBracket || ck == TokenKind::RBrace { c_depth = c_depth - 1 }
+      else if c_depth == 0 && ck == TokenKind::Comma { has_comma = true }
+      else if c_depth == 0 && ck == TokenKind::Colon && top_colon < 0 { top_colon = c_scan }
+      c_scan = c_scan + 1
+    }
+    if !has_comma {
+      if top_colon > start + 1 && top_colon + 1 < cp {
+        let asc_ty = lower_type_tokens(tokens, top_colon + 1, cp, ctx.symtab, ctx.recipes).trim()
+        if asc_ty.length() > 0 {
+          return asc_ty
+        }
+      }
+      if start + 1 < cp {
+        return infer_simple_expr_type(ctx, tokens, start + 1, cp)
+      }
+    }
     while ti < cp {
       if tokens[ti].kind == TokenKind::Comma { has_comma = true; ti = ti + 1; continue }
       let mut te = ti
@@ -5145,6 +5206,35 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
     }
     if has_comma && tup_tys.length() >= 2 {
       return "(" + join_comma(tup_tys) + ")"
+    }
+  }
+  // Checked-error lowering output: `match mbt_compat::mbt_json_parse(...) { Ok(v) => v, ... }`
+  if t.kind == TokenKind::Keyword && t.raw == "match" && start + 5 < end &&
+  tokens[start + 1].kind == TokenKind::Ident && tokens[start + 1].raw == "mbt_compat" &&
+  tokens[start + 2].kind == TokenKind::ColonColon && tokens[start + 3].kind == TokenKind::Ident &&
+  tokens[start + 4].kind == TokenKind::LParen {
+    let call_rp = find_matching_delim(tokens, start + 4)
+    if call_rp + 1 < end && tokens[call_rp + 1].kind == TokenKind::LBrace &&
+    find_matching_delim(tokens, call_rp + 1) == end - 1 {
+      let fn_raw = tokens[start + 3].raw
+      let lb = call_rp + 1
+      if lb + 6 < end - 1 && tokens[lb + 1].kind == TokenKind::UpperIdent && tokens[lb + 1].raw == "Ok" &&
+      tokens[lb + 2].kind == TokenKind::LParen && tokens[lb + 3].kind == TokenKind::Ident &&
+      tokens[lb + 4].kind == TokenKind::RParen && tokens[lb + 5].kind == TokenKind::FatArrow &&
+      tokens[lb + 6].kind == TokenKind::Ident && tokens[lb + 6].raw == tokens[lb + 3].raw {
+        if fn_raw == "mbt_json_parse" && !ctx.symtab.local_types.contains("Json") && !ctx.active_generics.contains("Json") {
+          return "mbt_compat::MbtJson"
+        }
+        if fn_raw == "utf8_decode_strict" {
+          return "String"
+        }
+        if fn_raw == "str_try_parse_int" {
+          return "Int"
+        }
+        if fn_raw == "str_try_parse_double" {
+          return "Double"
+        }
+      }
     }
   }
   // `match recv.field.get(...) { Some(h) => h, ... }` -> infer from arms first; only fall back to
@@ -5194,6 +5284,40 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
       let vty = extract_container_value_type(base_ty)
       if vty.length() > 0 {
         return "Option[" + vty + "]"
+      }
+    }
+  }
+  // Local signal/cell `.get()` / `.untracked()` -> inner type `T` (e.g. `flag.get()` on `Signal[Bool]` -> `Bool`):
+  // consult prescanned method return type first (instantiating generics) so custom `Box[T]::get() -> Option[T]`
+  // is never mis-inferred as `T`; fall back to single-arg unwrap only for known reactive/cell wrapper names.
+  if t.kind == TokenKind::Ident && start + 5 == end &&
+  tokens[start + 1].kind == TokenKind::Dot &&
+  (tokens[start + 2].raw == "get" || tokens[start + 2].raw == "untracked") &&
+  tokens[start + 3].kind == TokenKind::LParen && tokens[start + 4].kind == TokenKind::RParen {
+    let base_ty = lookup_ident_static_type(ctx, t.raw)
+    if base_ty.length() > 0 {
+      let base_clean = strip_type_args_sym(base_ty)
+      let m_ret = lookup_method_ret_ty_f3d2(ctx, base_ty, tokens[start + 2].raw)
+      if m_ret.length() > 0 {
+        return m_ret
+      }
+      let mut last_cc = -1
+      let mut ci = 0
+      while ci + 1 < base_clean.length() {
+        if base_clean.code_unit_at(ci) == 58 && base_clean.code_unit_at(ci + 1) == 58 {
+          last_cc = ci
+        }
+        ci = ci + 1
+      }
+      let short_base = if last_cc >= 0 { base_clean.slice(last_cc + 2, base_clean.length()) } else { base_clean }
+      let is_known_cell = short_base == "Signal" || short_base == "Memo" ||
+      short_base == "Ref" || short_base == "Cell" || short_base == "MbtCell" ||
+      short_base == "ReadSignal" || short_base == "Computed"
+      if is_known_cell {
+        let targs = extract_type_args_list(base_ty)
+        if targs.length() == 1 && targs[0].trim().length() > 0 {
+          return targs[0].trim()
+        }
       }
     }
   }
@@ -14179,6 +14303,41 @@ fn lower_one_token_or_form(
       let mut msg_temp = ""
       let mut content_temp = ""
       let mut has_unsupported_arg = false
+      // Pre-collect positional argument token spans so `assert_eq`/`assert_not_eq` can propagate
+      // bidirectional expected types between the two compared operands (e.g. `assert_eq(json_val, { "k": 1 })`).
+      let raw_pos_spans : Array[(Int, Int)] = []
+      let mut scan_ai = next_i + 1
+      while scan_ai < close_p {
+        if tokens[scan_ai].kind == TokenKind::Comma { scan_ai = scan_ai + 1; continue }
+        let mut scan_ae = scan_ai
+        let mut scan_ad = 0
+        while scan_ae < close_p {
+          let ak = tokens[scan_ae].kind
+          if ak == TokenKind::LParen || ak == TokenKind::LBracket || ak == TokenKind::LBrace { scan_ad = scan_ad + 1 }
+          else if ak == TokenKind::RParen || ak == TokenKind::RBracket || ak == TokenKind::RBrace { scan_ad = scan_ad - 1 }
+          else if scan_ad == 0 && ak == TokenKind::Comma { break }
+          scan_ae = scan_ae + 1
+        }
+        let is_named = (scan_ae > scan_ai + 2 && tokens[scan_ai].kind == TokenKind::Ident && tokens[scan_ai + 1].kind == TokenKind::Eq) ||
+        (scan_ae == scan_ai + 2 && tokens[scan_ai].kind == TokenKind::Ident && tokens[scan_ai + 1].kind == TokenKind::Tilde)
+        if !is_named && scan_ae > scan_ai {
+          raw_pos_spans.push((scan_ai, scan_ae))
+        }
+        scan_ai = scan_ae + 1
+      }
+      let mut eq_exp_0 = ""
+      let mut eq_exp_1 = ""
+      if (t.raw == "assert_eq" || t.raw == "assert_not_eq") && raw_pos_spans.length() == 2 {
+        let t0 = infer_simple_expr_type(ctx, tokens, raw_pos_spans[0].0, raw_pos_spans[0].1).trim()
+        let t1 = infer_simple_expr_type(ctx, tokens, raw_pos_spans[1].0, raw_pos_spans[1].1).trim()
+        let inc0 = t0.length() == 0 || str_has(t0, "(,") || str_has(t0, ", )") || str_has(t0, ",)") || str_has(t0, ", ,") || str_has(t0, "[]")
+        let inc1 = t1.length() == 0 || str_has(t1, "(,") || str_has(t1, ", )") || str_has(t1, ",)") || str_has(t1, ", ,") || str_has(t1, "[]")
+        let is_json0 = t0 == "mbt_compat::MbtJson" || t0 == "Option[mbt_compat::MbtJson]"
+        let is_json1 = t1 == "mbt_compat::MbtJson" || t1 == "Option[mbt_compat::MbtJson]"
+        if (inc0 && !inc1) || (is_json1 && !is_json0) { eq_exp_0 = t1 }
+        if (inc1 && !inc0) || (is_json0 && !is_json1) { eq_exp_1 = t0 }
+      }
+      let mut pos_idx = 0
       let mut ai = next_i + 1
       while ai < close_p {
         if tokens[ai].kind == TokenKind::Comma { ai = ai + 1; continue }
@@ -14227,8 +14386,43 @@ fn lower_one_token_or_form(
             other_binds.push(stmt)
           }
         } else if ae > ai {
-          let rhs = lower_expr_range(ctx, tokens, ai, ae, file, false).trim()
-          if (t.raw == "assert_eq" || t.raw == "assert_not_eq") && (rhs == "None" || rhs == "[]") {
+          let arg_exp = if pos_idx == 0 { eq_exp_0 } else if pos_idx == 1 { eq_exp_1 } else { "" }
+          pos_idx = pos_idx + 1
+          if arg_exp.length() > 0 { push_expected_type(ctx, arg_exp) }
+          let rhs_raw = lower_expr_range(ctx, tokens, ai, ae, file, false).trim()
+          if arg_exp.length() > 0 { pop_expected_type(ctx) }
+          let rhs = if arg_exp == "mbt_compat::MbtJson" {
+            maybe_wrap_mbt_json_expr(ctx, tokens, ai, ae, rhs_raw)
+          } else {
+            rhs_raw
+          }
+          let mut is_pure_poly = rhs == "None" || rhs == "[]" || rhs == "mbt_compat::ordered_map_new()"
+          if !is_pure_poly && (t.raw == "assert_eq" || t.raw == "assert_not_eq") &&
+          (str_has(rhs, "[]") || str_has(rhs, "None") || str_has(rhs, "ordered_map_new()")) {
+            let mut all_pure = true
+            let mut pk_i = ai
+            while pk_i < ae {
+              let pk = tokens[pk_i].kind
+              let pr = tokens[pk_i].raw
+              let ok_tok = pk == TokenKind::LParen || pk == TokenKind::RParen ||
+              pk == TokenKind::LBracket || pk == TokenKind::RBracket ||
+              pk == TokenKind::LBrace || pk == TokenKind::RBrace ||
+              pk == TokenKind::Comma || pk == TokenKind::ColonColon || pk == TokenKind::Minus ||
+              pk == TokenKind::IntLit || pk == TokenKind::FloatLit || pk == TokenKind::StringLit ||
+              pk == TokenKind::CharLit ||
+              (pk == TokenKind::Keyword && (pr == "true" || pr == "false")) ||
+              (pk == TokenKind::UpperIdent && (pr == "Some" || pr == "None" || pr == "Ok" || pr == "Err" || pr == "Option" || pr == "Result" || (pr == "Map" && !ctx.symtab.local_types.contains("Map"))))
+              if !ok_tok {
+                all_pure = false
+                break
+              }
+              pk_i = pk_i + 1
+            }
+            if all_pure {
+              is_pure_poly = true
+            }
+          }
+          if (t.raw == "assert_eq" || t.raw == "assert_not_eq") && is_pure_poly {
             // Pure polymorphic literals stay inline so Pion bidirectional inference sees the other operand's type!
             pos_temps.push(rhs)
           } else {
@@ -21443,6 +21637,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
     }
   }
   for sf in files {
+    ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = if sf.is_test { ctx.self_pkg_name } else { "" }
     ctx.all_source_texts.push(sf.content)
     let is_blackbox = sf.rel_path.ends_with("_test.mbt") && !sf.rel_path.ends_with("_wbtest.mbt")
     let bb_decls : Map[String, Bool] = if is_blackbox { ctx.symtab.blackbox_decls } else { Map() }
@@ -22164,9 +22359,14 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
             if cp + 1 < n && tokens[cp + 1].kind == TokenKind::Arrow {
               let mut re = cp + 2
               let mut rd = 0
+              let mut saw_inner_arrow = false
               while re < n {
                 let rk = tokens[re].kind
-                if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::Eq) { break }
+                if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::Eq ||
+                  (!saw_inner_arrow && (rk == TokenKind::Keyword || rk == TokenKind::Ident) && (tokens[re].raw == "raise" || tokens[re].raw == "noraise"))) {
+                  break
+                }
+                if rd == 0 && rk == TokenKind::Arrow { saw_inner_arrow = true }
                 if rk == TokenKind::LParen || rk == TokenKind::LBracket || rk == TokenKind::LBrace { rd = rd + 1 }
                 else if rk == TokenKind::RParen || rk == TokenKind::RBracket || rk == TokenKind::RBrace { if rd > 0 { rd = rd - 1 } }
                 re = re + 1
@@ -22243,9 +22443,14 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
               if cp + 1 < n && tokens[cp + 1].kind == TokenKind::Arrow {
                 let mut re = cp + 2
                 let mut rd = 0
+                let mut saw_inner_arrow = false
                 while re < n {
                   let rk = tokens[re].kind
-                  if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::Eq) { break }
+                  if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::Eq ||
+                    (!saw_inner_arrow && (rk == TokenKind::Keyword || rk == TokenKind::Ident) && (tokens[re].raw == "raise" || tokens[re].raw == "noraise"))) {
+                    break
+                  }
+                  if rd == 0 && rk == TokenKind::Arrow { saw_inner_arrow = true }
                   if rk == TokenKind::LParen || rk == TokenKind::LBracket || rk == TokenKind::LBrace { rd = rd + 1 }
                   else if rk == TokenKind::RParen || rk == TokenKind::RBracket || rk == TokenKind::RBrace { if rd > 0 { rd = rd - 1 } }
                   re = re + 1
@@ -22371,6 +22576,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       i = i + 1
     }
   }
+  ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = ""
   // Compute black-box `*_test.mbt` private top-level collisions against production declarations (P0-1: avoid ALL local idents!)
   for nm in bb_priv_decls {
     if prod_all_decls.contains(nm) && !ctx.symtab.blackbox_colliding_privs.contains(nm) {
