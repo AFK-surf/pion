@@ -533,6 +533,7 @@ struct LeState {
   suberror_variants : Map[String, Array[String]]
   suberror_variant_fields : Map[String, Array[String]]
   pkg_raise_fns : Map[String, String]
+  pkg_raise_ho_params : Map[String, Array[(Int, String, String)]]
   pkg_raise_methods : Map[String, String]
   pkg_non_raise_methods : Map[String, Bool]
   pkg_raise_method_names : Map[String, Bool]
@@ -541,7 +542,9 @@ struct LeState {
   pkg_top_bindings : Map[String, Bool]
   pkg_concrete_types : Map[String, Bool]
   failure_enum : String
+  failure_stderr_ctor : String
   outcome_enum : String
+  has_bare_raise_test_fns : Bool
   used_idents : Map[String, Bool]
   frames : Array[LeFrame]
   lex_var_types : Array[Map[String, String]]
@@ -549,8 +552,10 @@ struct LeState {
   lex_err_vars : Array[Map[String, String]]
   diags : Array[Diag]
   mut in_pub_fn : Bool
+  mut in_test_block : Bool
   mut allow_test_stdlib_abort : Bool
   mut need_failure : Bool
+  mut need_failure_stderr : Bool
   mut need_outcome : Bool
   mut tmp_seq : Int
 }
@@ -922,14 +927,202 @@ fn le_infer_raise_expr_err_ty(st : LeState, tokens : Array[Token], expr_s : Int,
   ""
 }
 
-fn le_emit_abort_call(st : LeState, msg : String, line : Int, col : Int) -> String {
+fn le_emit_abort_expr(st : LeState, msg_expr : String, line : Int, col : Int) -> String {
   if le_is_lex_bound(st, "mbt_compat") || st.pkg_all_fns.contains("mbt_compat") ||
   st.pkg_concrete_types.contains("mbt_compat") || st.pkg_top_bindings.contains("mbt_compat") ||
   st.env.dep_pkg_names.contains("mbt_compat") || st.env.pkg_aliases.contains("mbt_compat") ||
   st.env.moon_import_paths.contains("mbt_compat") {
     le_unsup(st, line, col, "cannot lower `try!`/outcome abort because `mbt_compat` is shadowed in this package or scope")
   }
-  "mbt_compat::mbt_abort(\"" + msg + "\")"
+  "mbt_compat::mbt_abort(" + msg_expr + ")"
+}
+
+fn le_emit_abort_call(st : LeState, msg : String, line : Int, col : Int) -> String {
+  le_emit_abort_expr(st, "\"" + msg + "\"", line, col)
+}
+
+///| True iff `fn` at token index `fn_idx` is immediately preceded by an `#alias(...)` attribute.
+fn le_has_alias_attr(tokens : Array[Token], fn_idx : Int) -> Bool {
+  let mut k = fn_idx - 1
+  while k >= 0 {
+    let tk = tokens[k]
+    if tk.kind == TokenKind::Attr {
+      if tk.raw.starts_with("#alias") {
+        return true
+      }
+      k = k - 1
+      continue
+    }
+    if (tk.kind == TokenKind::Keyword && (tk.raw == "pub" || tk.raw == "priv")) ||
+    le_is_kw(tk, "async") || tk.kind == TokenKind::RParen || tk.kind == TokenKind::LParen ||
+    (tk.kind == TokenKind::Ident && (tk.raw == "all" || tk.raw == "open" || tk.raw == "readonly")) {
+      k = k - 1
+      continue
+    }
+    break
+  }
+  false
+}
+
+///| Rewrite standalone `Error` type tokens to `st.failure_enum` inside a private test type span.
+fn le_rewrite_test_error_type(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  s : Int,
+  e : Int,
+) -> String {
+  if s >= e {
+    return ""
+  }
+  if !st.is_test || st.in_pub_fn || st.suberror_names.contains("Error") || st.pkg_concrete_types.contains("Error") {
+    return src.slice(tokens[s].start_byte, tokens[e - 1].end_byte)
+  }
+  let edits : Array[(Int, Int, String)] = []
+  let base_b = tokens[s].start_byte
+  let mut k = s
+  while k < e {
+    let tk = tokens[k]
+    if tk.kind == TokenKind::UpperIdent && tk.raw == "Error" {
+      let prev_qual = k > s && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)
+      let next_qual = k + 1 < e && tokens[k + 1].kind == TokenKind::ColonColon
+      if !prev_qual && !next_qual {
+        st.need_failure = true
+        edits.push((tk.start_byte - base_b, tk.end_byte - base_b, st.failure_enum))
+      }
+    }
+    k = k + 1
+  }
+  let raw = src.slice(tokens[s].start_byte, tokens[e - 1].end_byte)
+  if edits.length() > 0 { apply_byte_edits(raw, edits) } else { raw }
+}
+
+///| Collect top-level bare-`raise` function-type parameters inside `(op..cp)` of a private test helper.
+///| Each entry is `(param_idx, param_name, ret_ty_str, ret_ty_start_byte, raise_end_byte)`.
+///| Returns `None` if any `raise` inside `(op..cp)` is not a top-level bare `(...) -> R raise` param type.
+///| Shared eligibility predicate for private test bare-`raise` helpers lowered to `Result[_, MbtFailure]`.
+///| Production files, `pub fn`, methods (`T::f`), and `#alias`-annotated helpers remain fail-closed.
+fn le_is_eligible_test_bare_raise_fn(
+  is_test : Bool,
+  is_pub : Bool,
+  has_raise : Bool,
+  err_ty : String,
+  has_alias : Bool,
+  fname : String,
+) -> Bool {
+  is_test && !is_pub && has_raise && err_ty.length() == 0 &&
+  !str_has(fname, "::") && !has_alias && fname.length() > 0
+}
+
+fn le_collect_bare_raise_fn_params(
+  src : String,
+  tokens : Array[Token],
+  op : Int,
+  cp : Int,
+) -> Option[Array[(Int, String, String, Int, Int)]] {
+  let out : Array[(Int, String, String, Int, Int)] = []
+  let mut seg_s = op + 1
+  let mut pos_p_idx = 0
+  while seg_s < cp {
+    let mut seg_e = seg_s
+    let mut pd = 0
+    while seg_e < cp {
+      if pd == 0 && tokens[seg_e].kind == TokenKind::Comma { break }
+      pd = le_step_depth(tokens[seg_e].kind, pd)
+      seg_e = seg_e + 1
+    }
+    if seg_e > seg_s {
+      // Distinguish labeled/optional parameters (`~a`, `?a`, `a~`, `a?`) from positional parameters:
+      // labeled parameters carry positional index `-1` and match strictly by label at call sites.
+      let mut pk0 = seg_s
+      let mut is_labeled = false
+      if pk0 < seg_e && (tokens[pk0].kind == TokenKind::Tilde || tokens[pk0].kind == TokenKind::Question) {
+        is_labeled = true
+        pk0 = pk0 + 1
+      }
+      if pk0 < seg_e && tokens[pk0].kind == TokenKind::Keyword && tokens[pk0].raw == "mut" {
+        pk0 = pk0 + 1
+      }
+      if pk0 + 1 < seg_e && (tokens[pk0].kind == TokenKind::Ident || tokens[pk0].kind == TokenKind::Keyword) &&
+      (tokens[pk0 + 1].kind == TokenKind::Tilde || tokens[pk0 + 1].kind == TokenKind::Question) {
+        is_labeled = true
+      }
+      let cur_pos_idx = if is_labeled { -1 } else { pos_p_idx }
+      let mut has_any_raise = false
+      let mut k = seg_s
+      while k < seg_e {
+        if le_is_kw(tokens[k], "raise") { has_any_raise = true; break }
+        k = k + 1
+      }
+      if has_any_raise {
+        // Parse `[(~|?)] [mut] <name> [(~|?)] : <type> [= <default>]`
+        let mut pk = seg_s
+        if pk < seg_e && (tokens[pk].kind == TokenKind::Tilde || tokens[pk].kind == TokenKind::Question) {
+          pk = pk + 1
+        }
+        if pk < seg_e && tokens[pk].kind == TokenKind::Keyword && tokens[pk].raw == "mut" {
+          pk = pk + 1
+        }
+        if pk >= seg_e || !(tokens[pk].kind == TokenKind::Ident || tokens[pk].kind == TokenKind::Keyword) {
+          return None
+        }
+        let pname = tokens[pk].raw
+        let mut col_i = pk + 1
+        if col_i < seg_e && (tokens[col_i].kind == TokenKind::Tilde || tokens[col_i].kind == TokenKind::Question) {
+          col_i = col_i + 1
+        }
+        if col_i >= seg_e || tokens[col_i].kind != TokenKind::Colon {
+          return None
+        }
+        // Find top-level `=` (default arg), top-level `->` (fn type arrow), and `raise`
+        let mut eq_i = seg_e
+        let mut td = 0
+        let mut ti = col_i + 1
+        while ti < seg_e {
+          if td == 0 && tokens[ti].kind == TokenKind::Eq { eq_i = ti; break }
+          td = le_step_depth(tokens[ti].kind, td)
+          ti = ti + 1
+        }
+        // Reject any `raise` inside default expression
+        let mut dk = eq_i
+        while dk < seg_e {
+          if le_is_kw(tokens[dk], "raise") { return None }
+          dk = dk + 1
+        }
+        let ty_s = col_i + 1
+        let ty_e = eq_i
+        if ty_e <= ty_s + 2 || tokens[ty_s].kind != TokenKind::LParen {
+          return None
+        }
+        let fn_rp = find_matching_delim(tokens, ty_s)
+        if fn_rp >= ty_e - 2 || tokens[fn_rp + 1].kind != TokenKind::Arrow {
+          return None
+        }
+        let raise_i = ty_e - 1
+        if !le_is_kw(tokens[raise_i], "raise") || raise_i <= fn_rp + 2 {
+          return None
+        }
+        // Ensure no other `raise` appears inside the parameter list or return type
+        let mut rk = ty_s
+        while rk < raise_i {
+          if le_is_kw(tokens[rk], "raise") { return None }
+          rk = rk + 1
+        }
+        let rty_s = fn_rp + 2
+        let rty_e = raise_i
+        let rty_str = src.slice(tokens[rty_s].start_byte, tokens[rty_e - 1].end_byte).trim()
+        if rty_str.length() == 0 {
+          return None
+        }
+        out.push((cur_pos_idx, pname, rty_str, tokens[rty_s].start_byte, tokens[raise_i].end_byte))
+      }
+      if !is_labeled {
+        pos_p_idx = pos_p_idx + 1
+      }
+    }
+    seg_s = if seg_e < cp { seg_e + 1 } else { cp }
+  }
+  if out.length() > 0 { Some(out) } else { None }
 }
 
 fn le_is_builtin_fail(st : LeState, tokens : Array[Token], i : Int, start : Int, end : Int) -> Bool {
@@ -1001,10 +1194,28 @@ fn le_propagate_call(st : LeState, call_expr : String, call_err_ty : String, lin
         let ok_v = le_fresh_ident(st, "__mbt_ok_")
         return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(_) => " + le_emit_abort_call(st, "test raising call failed", line, col) + " })"
       }
+      if st.is_test && !st.in_pub_fn && st.in_test_block && st.frames.length() == 1 && call_err_ty == st.failure_enum {
+        let ok_v = le_fresh_ident(st, "__mbt_ok_")
+        let err_v = le_fresh_ident(st, "__mbt_err_")
+        st.need_failure = true
+        return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => " + le_emit_abort_expr(st, "(" + err_v + ").to_string()", line, col) + " })"
+      }
       le_unsup(st, line, col, "uncaught raising call outside raising function or `try`/`catch`")
       return call_expr
     }
     Some(outer_et) => {
+      if outer_et == st.failure_enum && call_err_ty == "__stdlib_err__" {
+        st.need_failure = true
+        st.need_failure_stderr = true
+        let ok_v = le_fresh_ident(st, "__mbt_ok_")
+        let err_v = le_fresh_ident(st, "__mbt_err_")
+        return match st.frames[st.frames.length() - 1] {
+          LeFrame::TryBlk(_, true) =>
+          "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => return MbtTryErr(" + st.failure_stderr_ctor + "((" + err_v + ").to_string())) })"
+          _ =>
+          "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => return Err(" + st.failure_stderr_ctor + "((" + err_v + ").to_string())) })"
+        }
+      }
       if call_err_ty.length() > 0 && call_err_ty != "__stdlib_err__" && outer_et.length() > 0 &&
       outer_et != "__stdlib_err__" && call_err_ty != outer_et {
         le_unsup(st, line, col, "cannot propagate error type `" + call_err_ty + "` into boundary expecting `" + outer_et + "`")
@@ -2281,16 +2492,16 @@ fn le_check_single_pat(tokens : Array[Token], ps0 : Int, pe0 : Int) -> (Bool, St
   (false, "", "", "")
 }
 
-///| Validate `Failure` catch arms (forbid binding `Failure(m)` payload or bare variable)
-///| and check MoonBit exhaustiveness of `catch { ... }` for error type `canon_et`.
-///| Returns `true` iff the `catch` arms are provably exhaustive.
+///| Validate `Failure` catch arms (forbid binding `Failure(m)` payload or bare variable
+///| outside private test code) and check MoonBit exhaustiveness of `catch { ... }` for
+///| error type `canon_et`. Returns `(is_exhaustive, covers_all_wildcard)`.
 fn le_validate_and_check_catch(
   st : LeState,
   tokens : Array[Token],
   lb : Int,
   rb : Int,
   canon_et : String,
-) -> Bool {
+) -> (Bool, Bool) {
   let is_failure = canon_et == st.failure_enum || canon_et == "Failure"
   let mut covers_all = false
   let covered_ctors : Map[String, Bool] = Map()
@@ -2347,7 +2558,7 @@ fn le_validate_and_check_catch(
             if s_p < pat_e { s_d = le_step_depth(tokens[s_p].kind, s_d) }
             s_p = s_p + 1
           }
-        } else if is_failure {
+        } else if is_failure && (!st.is_test || st.in_pub_fn) {
           let mut fp = arm_s
           while fp < pat_e {
             let pt = tokens[fp]
@@ -2389,14 +2600,19 @@ fn le_validate_and_check_catch(
     k = k + 1
   }
   if covers_all {
-    return true
+    return (true, true)
   }
   if is_failure {
-    return covered_ctors.contains("Failure")
+    // Private test bare-raise helpers have open `Error` semantics (and may wrap stdlib errors
+    // into `MbtStdErr`), so catching only `Failure(_)` without a catch-all arm is non-exhaustive.
+    if st.is_test && !st.in_pub_fn && st.has_bare_raise_test_fns {
+      return (false, false)
+    }
+    return (covered_ctors.contains("Failure"), false)
   }
   match st.suberror_variants.get(canon_et) {
     Some(variants) => {
-      if variants.length() == 0 { return false }
+      if variants.length() == 0 { return (false, false) }
       for v in variants {
         if covered_ctors.contains(v) {
           continue
@@ -2407,15 +2623,15 @@ fn le_validate_and_check_catch(
             None => ()
           }
         }
-        return false
+        return (false, false)
       }
-      return true
+      return (true, false)
     }
     None => ()
   }
   match le_lookup_dep_error_ctors(st.env, canon_et) {
     Some(dep_vars) => {
-      if dep_vars.length() == 0 { return false }
+      if dep_vars.length() == 0 { return (false, false) }
       for dv in dep_vars {
         if covered_ctors.contains(dv.0) {
           continue
@@ -2426,13 +2642,13 @@ fn le_validate_and_check_catch(
             None => ()
           }
         }
-        return false
+        return (false, false)
       }
-      return true
+      return (true, false)
     }
     None => ()
   }
-  false
+  (false, false)
 }
 
 ///| Check if `{ ... }` arms represent a single wildcard arm `_ => <body>`.
@@ -2590,7 +2806,7 @@ fn le_render_catch_body(
   catch_line : Int,
   catch_col : Int,
 ) -> (String, String) {
-  let is_exh = le_validate_and_check_catch(st, tokens, catch_lb, catch_rb, canon_et)
+  let (is_exh, covers_all) = le_validate_and_check_catch(st, tokens, catch_lb, catch_rb, canon_et)
   let mut rethrow_arm = ""
   if !is_exh {
     if !is_catch_bang {
@@ -2607,6 +2823,10 @@ fn le_render_catch_body(
         None => le_unsup(st, catch_line, catch_col, "`catch!` rethrow outside a raising boundary is unsupported")
       }
     }
+  } else if !covers_all && st.has_bare_raise_test_fns && (canon_et == st.failure_enum || canon_et == "Failure") {
+    // When a sibling test file may add `MbtStdErr(String)` to `enum MbtFailure`, keep explicit
+    // `raise Failure` matches exhaustive in Pion without altering MoonBit semantics.
+    rethrow_arm = ", _ => " + le_emit_abort_call(st, "unreachable", catch_line, catch_col)
   }
   if rethrow_arm.length() == 0 {
     match le_match_single_wildcard_arm(tokens, catch_lb, catch_rb) {
@@ -2769,14 +2989,159 @@ fn le_try_lower_direct_result_call(
         Some(err_ty) => {
           let (arg_k, arg_u) = le_analyze_try_body(st, tokens, s + 2, rp)
           if arg_k || arg_u { return None }
-          let args = le_lower_range(st, src, tokens, s + 2, rp)
+          let args = le_lower_call_args_for_fn(st, src, tokens, tokens[s].raw, s + 2, rp)
           return Some((wrap_ctor, tokens[s].raw + "(" + args + ")", err_ty))
         }
         None => ()
       }
     }
   }
+  // 5. Builtin test assertions (`assert_true`/`assert_false`/`assert_eq`/`assert_not_eq`) with `catch`/`try`
+  if st.is_test && !st.in_pub_fn && s + 1 < e && tokens[s].kind == TokenKind::Ident &&
+  (tokens[s].raw == "assert_true" || tokens[s].raw == "assert_false" ||
+    tokens[s].raw == "assert_eq" || tokens[s].raw == "assert_not_eq") &&
+  tokens[s + 1].kind == TokenKind::LParen &&
+  !st.pkg_all_fns.contains(tokens[s].raw) && !le_is_lex_bound(st, tokens[s].raw) {
+    let rp = find_matching_delim(tokens, s + 1)
+    if rp + 1 == e {
+      let (arg_k, arg_u) = le_analyze_try_body(st, tokens, s + 2, rp)
+      if arg_k || arg_u { return None }
+      let args = le_lower_range(st, src, tokens, s + 2, rp)
+      st.need_failure = true
+      return Some((wrap_ctor, "(fn() -> Result[Unit, " + st.failure_enum + "] { " + tokens[s].raw + "(" + args + "); Ok(()) })()", st.failure_enum))
+    }
+  }
   None
+}
+
+///| Lower call arguments `[arg_s, rp)` for `fn_name`, adapting inline closure arguments passed to
+///| bare-`raise` higher-order test parameters (`pkg_raise_ho_params`) into `Result[_, MbtFailure]` closures.
+fn le_lower_call_args_for_fn(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  fn_name : String,
+  arg_s : Int,
+  rp : Int,
+) -> String {
+  let ho_opt = if !le_is_lex_bound(st, fn_name) {
+    st.pkg_raise_ho_params.get(fn_name)
+  } else {
+    None
+  }
+  let ho_params = match ho_opt {
+    Some(ps) => ps
+    None => return le_lower_range(st, src, tokens, arg_s, rp)
+  }
+  let sb = StringBuilder()
+  let mut seg_s = arg_s
+  let mut pos_idx = 0
+  while seg_s < rp {
+    let mut seg_e = seg_s
+    let mut d = 0
+    while seg_e < rp {
+      if d == 0 && tokens[seg_e].kind == TokenKind::Comma { break }
+      d = le_step_depth(tokens[seg_e].kind, d)
+      seg_e = seg_e + 1
+    }
+    if seg_e > seg_s {
+      let mut label = ""
+      let mut val_s = seg_s
+      if seg_s + 2 < seg_e && tokens[seg_s].kind == TokenKind::Ident &&
+      (tokens[seg_s + 1].kind == TokenKind::Question || tokens[seg_s + 1].kind == TokenKind::Tilde) &&
+      tokens[seg_s + 2].kind == TokenKind::Eq {
+        label = tokens[seg_s].raw
+        val_s = seg_s + 3
+      } else if seg_s + 1 < seg_e && tokens[seg_s].kind == TokenKind::Ident && tokens[seg_s + 1].kind == TokenKind::Eq {
+        label = tokens[seg_s].raw
+        val_s = seg_s + 2
+      } else if seg_s + 1 < seg_e && tokens[seg_s].kind == TokenKind::Ident &&
+      (tokens[seg_s + 1].kind == TokenKind::Tilde || tokens[seg_s + 1].kind == TokenKind::Question) {
+        label = tokens[seg_s].raw
+      } else if seg_s + 1 < seg_e &&
+      (tokens[seg_s].kind == TokenKind::Tilde || tokens[seg_s].kind == TokenKind::Question) &&
+      tokens[seg_s + 1].kind == TokenKind::Ident {
+        label = tokens[seg_s + 1].raw
+        if seg_s + 2 < seg_e && tokens[seg_s + 2].kind == TokenKind::Eq {
+          val_s = seg_s + 3
+        }
+      }
+      let mut matched_rty = ""
+      let mut is_ho_slot = false
+      for hp in ho_params {
+        if (label.length() > 0 && hp.0 < 0 && hp.1 == label) ||
+        (label.length() == 0 && hp.0 >= 0 && hp.0 == pos_idx) {
+          is_ho_slot = true
+          matched_rty = hp.2
+          break
+        }
+      }
+      if is_ho_slot && val_s < seg_e && tokens[val_s].kind == TokenKind::Keyword && tokens[val_s].raw == "fn" {
+        match le_parse_fn_header(src, tokens, val_s, seg_e) {
+          Some((_, op, cp, rty, has_r, ety, has_rp, clb)) => {
+            let crb = find_matching_delim(tokens, clb)
+            if crb + 1 == seg_e && !has_rp && (ety.length() == 0 || ety == "Failure") {
+              st.need_failure = true
+              let eff_rty = if rty.length() > 0 { rty } else if matched_rty.length() > 0 { matched_rty } else { "Unit" }
+              let emit_ret_ann = if rty.length() > 0 {
+                " -> Result[" + rty + ", " + st.failure_enum + "]"
+              } else if matched_rty == "Unit" {
+                " -> Result[Unit, " + st.failure_enum + "]"
+              } else {
+                ""
+              }
+              let pm : Map[String, String] = Map()
+              let cm : Map[String, String] = Map()
+              le_seed_params(tokens, op, cp, "", pm, cm)
+              st.lex_var_types.push(pm)
+              st.lex_raise_closures.push(cm)
+              st.lex_err_vars.push(Map())
+              let def_i = le_find_defer_in_span(tokens, clb + 1, crb)
+              if def_i >= 0 {
+                le_unsup(st, tokens[def_i].line, tokens[def_i].col, "`defer` inside raising closure is not supported")
+              }
+              st.frames.push(LeFrame::RaisingFn(eff_rty, st.failure_enum))
+              let bt = le_lower_range(st, src, tokens, clb + 1, crb)
+              let _ = st.frames.pop()
+              let _ = st.lex_err_vars.pop()
+              let _ = st.lex_raise_closures.pop()
+              let _ = st.lex_var_types.pop()
+              let tail_triv = tokens[crb].leading_trivia
+              let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
+              let wrapped = if le_body_always_exits(tokens, clb, crb) {
+                "{" + bt + tail_triv + "}"
+              } else if eff_rty == "Unit" {
+                "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
+              } else {
+                "{ Ok({" + bt + tail_triv + tail_nl + "}) }"
+              }
+              let label_pfx = if val_s > seg_s {
+                tokens[seg_s].leading_trivia + src.slice(tokens[seg_s].start_byte, tokens[val_s - 1].end_byte) + tokens[val_s].leading_trivia
+              } else {
+                tokens[seg_s].leading_trivia
+              }
+              let params_txt = src.slice(tokens[op].start_byte, tokens[cp].end_byte)
+              sb.write_string(label_pfx + "fn" + params_txt + emit_ret_ann + " " + wrapped)
+              if seg_e < rp && tokens[seg_e].kind == TokenKind::Comma {
+                sb.write_string(tokens[seg_e].leading_trivia + ",")
+              }
+              if label.length() == 0 { pos_idx = pos_idx + 1 }
+              seg_s = if seg_e < rp { seg_e + 1 } else { rp }
+              continue
+            }
+          }
+          None => ()
+        }
+      }
+      sb.write_string(le_lower_range(st, src, tokens, seg_s, seg_e))
+      if label.length() == 0 { pos_idx = pos_idx + 1 }
+    }
+    if seg_e < rp && tokens[seg_e].kind == TokenKind::Comma {
+      sb.write_string(tokens[seg_e].leading_trivia + ",")
+    }
+    seg_s = if seg_e < rp { seg_e + 1 } else { rp }
+  }
+  sb.to_string()
 }
 
 ///| Lower a compound `try` body into either a Result IIFE (no nonlocal `return`)
@@ -2969,7 +3334,7 @@ fn le_emit_postfix_catch(
       None => return src.slice(tokens[call_s].start_byte, tokens[catch_rb].end_byte)
     }
   }
-  let args = le_lower_range(st, src, tokens, arg_s, rp)
+  let args = le_lower_call_args_for_fn(st, src, tokens, callee_prefix, arg_s, rp)
   let call_s_str = callee_prefix + "(" + args + ")"
   let ok_arm = le_render_ok_arm(st, src, tokens, "", -1, -1)
   let err_arm = le_render_catch_err_arm(st, src, tokens, catch_lb, catch_rb, canon_et, is_catch_bang, line, col)
@@ -3153,8 +3518,10 @@ fn le_lower_range(
               Some((_, op, cp, rty, has_r, ety, has_rp, clb)) =>
               if has_r || has_rp {
                 let crb = find_matching_delim(tokens, clb)
-                let valid_et = ety.length() > 0 && ety != "Error" &&
-                (ety == "Failure" || st.suberror_names.contains(ety) || ety.starts_with("@") || str_has(ety, "::"))
+                let is_test_bare_raise_clo = st.is_test && !st.in_pub_fn && has_r && !has_rp &&
+                ety.length() == 0 && rty.length() > 0
+                let valid_et = is_test_bare_raise_clo || (ety.length() > 0 && ety != "Error" &&
+                  (ety == "Failure" || st.suberror_names.contains(ety) || ety.starts_with("@") || str_has(ety, "::")))
                 if is_mut || has_type_ann || has_rp || !valid_et {
                   le_unsup(st, tokens[eq_i + 1].line, tokens[eq_i + 1].col, "unsupported `raise` in local closure `" + vname + "`")
                   sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[crb].end_byte))
@@ -3162,8 +3529,18 @@ fn le_lower_range(
                   continue
                 }
                 let eff_rty = if rty.length() > 0 { rty } else { "Unit" }
-                let canon_et = le_canon_err_ty(st, ety)
-                let emit_et = if ety == "Failure" { st.failure_enum } else { ety }
+                let canon_et = if is_test_bare_raise_clo {
+                  st.need_failure = true
+                  st.failure_enum
+                } else {
+                  le_canon_err_ty(st, ety)
+                }
+                let emit_et = if is_test_bare_raise_clo || ety == "Failure" {
+                  st.need_failure = true
+                  st.failure_enum
+                } else {
+                  ety
+                }
                 st.lex_raise_closures[st.lex_raise_closures.length() - 1][vname] = canon_et
                 st.lex_var_types[st.lex_var_types.length() - 1][vname] = ""
                 st.lex_err_vars[st.lex_err_vars.length() - 1][vname] = ""
@@ -3200,7 +3577,12 @@ fn le_lower_range(
             }
           }
           let rhs_end = le_find_stmt_expr_end(tokens, eq_i + 1, end)
-          sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[eq_i].end_byte) + le_lower_range(st, src, tokens, eq_i + 1, rhs_end))
+          let lhs_decl_str = if has_type_ann {
+            le_rewrite_test_error_type(st, src, tokens, i, eq_i + 1)
+          } else {
+            src.slice(t.start_byte, tokens[eq_i].end_byte)
+          }
+          sb.write_string(t.leading_trivia + lhs_decl_str + le_lower_range(st, src, tokens, eq_i + 1, rhs_end))
           let mut rhs_ce = rhs_end
           while rhs_ce > eq_i + 1 && tokens[rhs_ce - 1].kind == TokenKind::Semi { rhs_ce = rhs_ce - 1 }
           if ann_ty.length() == 0 && eq_i + 1 < rhs_ce {
@@ -3234,7 +3616,8 @@ fn le_lower_range(
         }
         if eq_i + 1 < end && tokens[eq_i].kind == TokenKind::Eq {
           let rhs_end = le_find_stmt_expr_end(tokens, eq_i + 1, end)
-          sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[eq_i].end_byte) + le_lower_range(st, src, tokens, eq_i + 1, rhs_end))
+          let pat_lhs_str = le_rewrite_test_error_type(st, src, tokens, i, eq_i + 1)
+          sb.write_string(t.leading_trivia + pat_lhs_str + le_lower_range(st, src, tokens, eq_i + 1, rhs_end))
           le_shadow_pat_idents(tokens, ni, eq_i, st.lex_var_types[st.lex_var_types.length() - 1], st.lex_raise_closures[st.lex_raise_closures.length() - 1])
           i = rhs_end
           continue
@@ -3879,7 +4262,7 @@ fn le_lower_range(
               }
               None => ()
             }
-            let args = le_lower_range(st, src, tokens, i + 2, rp)
+            let args = le_lower_call_args_for_fn(st, src, tokens, t.raw, i + 2, rp)
             let call_s = t.raw + "(" + args + ")"
             sb.write_string(t.leading_trivia + le_propagate_call(st, call_s, err_ty, t.line, t.col))
             i = rp + 1
@@ -3991,12 +4374,16 @@ pub fn lower_checked_errors_with_env(
   }
 
   let failure_enum = le_alloc_unique(used_idents, "MbtFailure")
+  let failure_stderr_ctor = le_alloc_unique(used_idents, "MbtStdErr")
   let outcome_enum = le_alloc_unique(used_idents, "MbtTryOutcome")
+  let mut has_bare_raise_test_fns = false
   let suberror_names : Map[String, Bool] = Map()
   let suberror_ctors : Map[String, String] = Map()
   let suberror_variants : Map[String, Array[String]] = Map()
   let suberror_variant_fields : Map[String, Array[String]] = Map()
   let pkg_raise_fns : Map[String, String] = Map()
+  let pkg_raise_ho_params : Map[String, Array[(Int, String, String)]] = Map()
+  let pkg_raise_ho_edits : Map[String, Array[(Int, Int, String)]] = Map()
   let pkg_raise_methods : Map[String, String] = Map()
   let pkg_non_raise_methods : Map[String, Bool] = Map()
   let pkg_raise_method_names : Map[String, Bool] = Map()
@@ -4117,7 +4504,7 @@ pub fn lower_checked_errors_with_env(
         (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
           toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
         match le_parse_fn_header(sf.content, toks, i, n) {
-          Some((fname, _, _, rty, has_r, ety, has_rp, lb)) => {
+          Some((fname, op, cp, rty, has_r, ety, has_rp, lb)) => {
             let rb = find_matching_delim(toks, lb)
             let eff_rty = if rty.length() > 0 { rty } else { "Unit" }
             if fname.length() > 0 {
@@ -4136,19 +4523,46 @@ pub fn lower_checked_errors_with_env(
                 pkg_fn_ret_types[fname] = rt
               }
             }
+            let has_alias = le_has_alias_attr(toks, i)
+            let eligible_test_bare = le_is_eligible_test_bare_raise_fn(sf.is_test, is_pub, has_r, ety, has_alias, fname)
             if has_rp {
-              diags.push(diag_error(
-                "MBT2PION_UNSUPPORTED_SYNTAX",
-                sf.rel_path,
-                t.line,
-                t.col,
-                "higher-order `raise` function parameter in `" + fname + "` is unsupported",
-              ))
-              rejected_fns[fname] = true
+              let mut ho_ok = false
+              if eligible_test_bare && op >= 0 && cp > op {
+                match le_collect_bare_raise_fn_params(sf.content, toks, op, cp) {
+                  Some(ho_raw) => {
+                    let ho_ps : Array[(Int, String, String)] = []
+                    let ho_eds : Array[(Int, Int, String)] = []
+                    for h in ho_raw {
+                      ho_ps.push((h.0, h.1, h.2))
+                      ho_eds.push((h.3, h.4, "Result[" + h.2 + ", " + failure_enum + "]"))
+                    }
+                    pkg_raise_fns[fname] = failure_enum
+                    pkg_raise_ho_params[fname] = ho_ps
+                    pkg_raise_ho_edits[sf.rel_path + "::" + fname] = ho_eds
+                    has_bare_raise_test_fns = true
+                    ho_ok = true
+                  }
+                  None => ()
+                }
+              }
+              if !ho_ok {
+                diags.push(diag_error(
+                  "MBT2PION_UNSUPPORTED_SYNTAX",
+                  sf.rel_path,
+                  t.line,
+                  t.col,
+                  "higher-order `raise` function parameter in `" + fname + "` is unsupported",
+                ))
+                rejected_fns[fname] = true
+              }
             } else if has_r {
-              // Bare `raise` (outside already-rewritten Category A test helpers), `raise Error`,
-              // `pub fn ... raise Failure`, and `pub fn Type::method ... raise E` MUST fail closed!
-              if ety.length() == 0 || ety == "Error" {
+              // Bare `raise` on private non-method non-aliased test helpers lowers to `Result[_, MbtFailure]`
+              // so catchable test helpers work with exact MoonBit semantics; production files, `pub fn`,
+              // methods, `#alias`ed helpers, and explicit `raise Error` remain strictly fail-closed.
+              if eligible_test_bare {
+                pkg_raise_fns[fname] = failure_enum
+                has_bare_raise_test_fns = true
+              } else if ety.length() == 0 || ety == "Error" {
                 diags.push(diag_error(
                   "MBT2PION_UNSUPPORTED_SYNTAX",
                   sf.rel_path,
@@ -4215,8 +4629,11 @@ pub fn lower_checked_errors_with_env(
   // Pass 1: lower every file
   let (catch_reachable_nodes, _) = cat_a_compute_catch_reachability(sources, all_toks, cfg, env)
   let out_sources : Array[SourceFile] = []
-  let mut any_fail = false
-  let mut any_out = false
+  let mut any_fail_prod = false
+  let mut any_fail_test = false
+  let mut any_fail_stderr = false
+  let mut any_out_prod = false
+  let mut any_out_test = false
   fi = 0
   while fi < sources.length() {
     let sf = sources[fi]
@@ -4233,6 +4650,7 @@ pub fn lower_checked_errors_with_env(
       suberror_variants: suberror_variants,
       suberror_variant_fields: suberror_variant_fields,
       pkg_raise_fns: pkg_raise_fns,
+      pkg_raise_ho_params: pkg_raise_ho_params,
       pkg_raise_methods: pkg_raise_methods,
       pkg_non_raise_methods: pkg_non_raise_methods,
       pkg_raise_method_names: pkg_raise_method_names,
@@ -4241,7 +4659,9 @@ pub fn lower_checked_errors_with_env(
       pkg_top_bindings: pkg_top_bindings,
       pkg_concrete_types: pkg_concrete_types,
       failure_enum: failure_enum,
+      failure_stderr_ctor: failure_stderr_ctor,
       outcome_enum: outcome_enum,
+      has_bare_raise_test_fns: has_bare_raise_test_fns,
       used_idents: used_idents,
       frames: [],
       lex_var_types: [Map()],
@@ -4249,8 +4669,10 @@ pub fn lower_checked_errors_with_env(
       lex_err_vars: [Map()],
       diags: diags,
       in_pub_fn: false,
+      in_test_block: false,
       allow_test_stdlib_abort: false,
       need_failure: false,
+      need_failure_stderr: false,
       need_outcome: false,
       tmp_seq: 0,
     }
@@ -4340,11 +4762,32 @@ pub fn lower_checked_errors_with_env(
             // Walk parameter segments left-to-right so each default expression sees all
             // preceding parameters in lexical scope (shadowing package-level raising fns
             // and preserving type annotations) and inherits the enclosing fn's frame.
-            let canon_et = if has_r { le_canon_err_ty(st, ety) } else { "" }
-            let emit_et = if has_r {
-              if ety == "Failure" { st.failure_enum } else { ety }
-            } else { "" }
+            let fn_has_alias = le_has_alias_attr(toks, i)
+            let is_test_bare_raise_fn = le_is_eligible_test_bare_raise_fn(sf.is_test, fn_is_pub, has_r, ety, fn_has_alias, fname)
+            let canon_et = if is_test_bare_raise_fn {
+              st.need_failure = true
+              st.failure_enum
+            } else if has_r {
+              le_canon_err_ty(st, ety)
+            } else {
+              ""
+            }
+            let emit_et = if is_test_bare_raise_fn || (has_r && ety == "Failure") {
+              st.need_failure = true
+              st.failure_enum
+            } else if has_r {
+              ety
+            } else {
+              ""
+            }
             let param_edits : Array[(Int, Int, String)] = []
+            match pkg_raise_ho_edits.get(sf.rel_path + "::" + fname) {
+              Some(ho_eds) => {
+                st.need_failure = true
+                for he in ho_eds { param_edits.push(he) }
+              }
+              None => ()
+            }
             let prior_pm : Map[String, String] = Map()
             let prior_cm : Map[String, String] = Map()
             let cc_fn = fname.index_of("::")
@@ -4420,6 +4863,15 @@ pub fn lower_checked_errors_with_env(
             if op >= 0 && cp > op {
               le_seed_params(toks, op, cp, fname, pm, cm)
             }
+            match pkg_raise_ho_params.get(fname) {
+              Some(ho_ps) => {
+                for hp in ho_ps {
+                  cm[hp.1] = st.failure_enum
+                  pm[hp.1] = ""
+                }
+              }
+              None => ()
+            }
             st.lex_var_types.push(pm)
             st.lex_raise_closures.push(cm)
             st.lex_err_vars.push(Map())
@@ -4482,8 +4934,10 @@ pub fn lower_checked_errors_with_env(
         if lb < n && toks[lb].kind == TokenKind::LBrace {
           let rb = find_matching_delim(toks, lb)
           let prev_allow_abort = st.allow_test_stdlib_abort
+          let prev_in_test = st.in_test_block
           let test_nid = "test:" + fi.to_string() + ":" + i.to_string()
           st.allow_test_stdlib_abort = sf.is_test && !catch_reachable_nodes.contains(test_nid)
+          st.in_test_block = sf.is_test
           st.lex_var_types.push(Map())
           st.lex_raise_closures.push(Map())
           st.lex_err_vars.push(Map())
@@ -4493,6 +4947,7 @@ pub fn lower_checked_errors_with_env(
           let _ = st.lex_err_vars.pop()
           let _ = st.lex_raise_closures.pop()
           let _ = st.lex_var_types.pop()
+          st.in_test_block = prev_in_test
           st.allow_test_stdlib_abort = prev_allow_abort
           if nb != src.slice(toks[lb].end_byte, toks[rb].start_byte) {
             edits.push((toks[lb].end_byte, toks[rb].start_byte, nb))
@@ -4592,8 +5047,15 @@ pub fn lower_checked_errors_with_env(
 
       i = i + 1
     }
-    if st.need_failure { any_fail = true }
-    if st.need_outcome { any_out = true }
+    if st.need_failure {
+      if sf.is_test { any_fail_test = true } else { any_fail_prod = true }
+    }
+    if st.need_failure_stderr {
+      any_fail_stderr = true
+    }
+    if st.need_outcome {
+      if sf.is_test { any_out_test = true } else { any_out_prod = true }
+    }
     out_sources.push(if edits.length() > 0 {
       SourceFile::{ rel_path: sf.rel_path, content: apply_byte_edits(src, edits), is_test: sf.is_test }
     } else {
@@ -4601,16 +5063,76 @@ pub fn lower_checked_errors_with_env(
     })
     fi = fi + 1
   }
+  let any_fail = any_fail_prod || any_fail_test
+  let any_out = any_out_prod || any_out_test
   if (any_fail || any_out) && out_sources.length() > 0 {
-    let h = (if any_fail { "enum " + failure_enum + " {\n  Failure(String)\n}\n\n" } else { "" }) +
-    (if any_out { "enum " + outcome_enum + "[R, E] {\n  MbtTryOk\n  MbtTryRet(R)\n  MbtTryErr(E)\n}\n\n" } else { "" })
-    let mut ti = 0
+    let fail_enum_decl = if any_fail_stderr {
+      "enum " + failure_enum + " {\n  Failure(String)\n  " + failure_stderr_ctor + "(String)\n}\n\n"
+    } else {
+      "enum " + failure_enum + " {\n  Failure(String)\n}\n\n"
+    }
+    let fail_to_str_decl = if any_fail_stderr {
+      "fn " + failure_enum + "::to_string(self : " + failure_enum + ") -> String {\n" +
+      "  match self {\n" +
+      "    Failure(msg) => \"Failure(\\\"\" + msg + \"\\\")\"\n" +
+      "    " + failure_stderr_ctor + "(msg) => msg\n" +
+      "  }\n" +
+      "}\n\n"
+    } else {
+      "fn " + failure_enum + "::to_string(self : " + failure_enum + ") -> String {\n" +
+      "  match self {\n" +
+      "    Failure(msg) => \"Failure(\\\"\" + msg + \"\\\")\"\n" +
+      "  }\n" +
+      "}\n\n"
+    }
+    let out_decl = "enum " + outcome_enum + "[R, E] {\n  MbtTryOk\n  MbtTryRet(R)\n  MbtTryErr(E)\n}\n\n"
+    let mut prod_idx = -1
+    let mut test_idx = -1
     let mut k = 0
     while k < out_sources.length() {
-      if !out_sources[k].is_test { ti = k; break }
+      if !out_sources[k].is_test && prod_idx < 0 { prod_idx = k }
+      if out_sources[k].is_test && test_idx < 0 { test_idx = k }
       k = k + 1
     }
-    out_sources[ti] = SourceFile::{ rel_path: out_sources[ti].rel_path, content: h + out_sources[ti].content, is_test: out_sources[ti].is_test }
+    let fail_ti = if any_fail_prod {
+      if prod_idx >= 0 { prod_idx } else { 0 }
+    } else {
+      if test_idx >= 0 { test_idx } else { 0 }
+    }
+    let out_ti = if any_out_prod {
+      if prod_idx >= 0 { prod_idx } else { 0 }
+    } else {
+      if test_idx >= 0 { test_idx } else { 0 }
+    }
+    let prepends : Map[Int, String] = Map()
+    if any_fail {
+      prepends[fail_ti] = fail_enum_decl
+    }
+    // Never inject `MbtFailure::to_string` into production files: only test code uses it.
+    if any_fail_test && test_idx >= 0 {
+      let prev = match prepends.get(test_idx) { Some(s) => s; None => "" }
+      prepends[test_idx] = prev + fail_to_str_decl
+    }
+    if any_out {
+      let prev = match prepends.get(out_ti) { Some(s) => s; None => "" }
+      prepends[out_ti] = prev + out_decl
+    }
+    let mut pi = 0
+    while pi < out_sources.length() {
+      match prepends.get(pi) {
+        Some(pfx) => {
+          if pfx.length() > 0 {
+            out_sources[pi] = SourceFile::{
+              rel_path: out_sources[pi].rel_path,
+              content: pfx + out_sources[pi].content,
+              is_test: out_sources[pi].is_test,
+            }
+          }
+        }
+        None => ()
+      }
+      pi = pi + 1
+    }
   }
   out_sources
 }

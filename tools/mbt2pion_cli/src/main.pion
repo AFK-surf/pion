@@ -1530,12 +1530,50 @@ fn is_valid_check_server_resp(raw : String, expected_id : Int) -> Bool {
   pos[0] == n && !saw_proto_err && id_ok && ok_is_bool && diags_is_arr
 }
 
-///| Build collision-free fixed-length top-level temporary probe filenames for `*_test.pion` and
-///| subdirectory `.pion` files in `batch` (`pionc check <dir>` only scans top-level non-test `src/*.pion`).
+///| Format one `pionc check --server` JSON-RPC request payload.
+fn build_check_server_request_json(
+  req_id : Int,
+  rel_order : Array[String],
+  rel_src : Map[String, String],
+  with_tests : Bool,
+  include_types : Bool,
+) -> String {
+  let req_sb = StringBuilder()
+  req_sb.write_string("{\"id\":")
+  req_sb.write_string(req_id.to_string())
+  req_sb.write_string(",\"files\":{")
+  let mut first_f = true
+  for rk in rel_order {
+    match rel_src.get(rk) {
+      Some(src_txt) => {
+        if !first_f { req_sb.write_string(",") }
+        first_f = false
+        req_sb.write_string(json_quote_str(rk))
+        req_sb.write_string(":")
+        req_sb.write_string(json_quote_str(src_txt))
+      }
+      None => ()
+    }
+  }
+  req_sb.write_string("},\"full_replace\":true")
+  if with_tests {
+    req_sb.write_string(",\"include_tests\":true")
+  }
+  if include_types {
+    req_sb.write_string(",\"include_types\":true")
+  }
+  req_sb.write_string("}")
+  req_sb.to_string()
+}
+
+///| Build collision-free fixed-length top-level temporary probe filenames for files in `batch`
+///| not natively discovered by the target check mode (`*_test.pion` when `include_tests` is false,
+///| and subdirectory/leading-dot `.pion` files in all modes).
 ///| Real top-level files whose names happen to contain `__mbt_probe` are never renamed, and only
 ///| aliases recorded in `temp_to_orig` are restored on output.
-fn build_check_batch_aliases(
+fn build_check_batch_aliases_ex(
   batch : Array[(String, String)],
+  include_tests : Bool,
 ) -> (Array[(String, String)], Array[(String, String)]) {
   let existing : Map[String, Bool] = Map()
   for pair in batch {
@@ -1548,7 +1586,9 @@ fn build_check_batch_aliases(
   let temp_to_orig : Array[(String, String)] = []
   let mut seq = 1
   for pair in batch {
-    if pair.0.ends_with(".pion") && !is_pionc_discoverable_source_file(pair.0) {
+    let discoverable = is_pionc_discoverable_source_file(pair.0) ||
+    (include_tests && is_pionc_discoverable_test_file(pair.0))
+    if pair.0.ends_with(".pion") && !discoverable {
       let mut cand = "__mbt_probe_" + seq.to_string() + ".pion"
       while existing.contains(cand) || used_aliases.contains(cand) {
         seq = seq + 1
@@ -1563,6 +1603,12 @@ fn build_check_batch_aliases(
     }
   }
   (aliased, temp_to_orig)
+}
+
+fn build_check_batch_aliases(
+  batch : Array[(String, String)],
+) -> (Array[(String, String)], Array[(String, String)]) {
+  build_check_batch_aliases_ex(batch, false)
 }
 
 ///| Walk JSON structure and record exact byte-range edits only for `"file"` string property values
@@ -2604,7 +2650,7 @@ pub fn main(world : World) -> Int {
         rel_order.push(imp_key)
         rel_src[imp_key] = server_imp_src[0]
       }
-      let (aliased_batch, temp_to_orig) = build_check_batch_aliases(eff_batch)
+      let (aliased_batch, temp_to_orig) = build_check_batch_aliases_ex(eff_batch, with_tests)
       for pair in aliased_batch {
         let full_key = "src/" + pair.0
         if !rel_src.contains(full_key) {
@@ -2613,30 +2659,8 @@ pub fn main(world : World) -> Int {
         rel_src[full_key] = pair.1
       }
       server_req_id[0] = server_req_id[0] + 1
-      let req_sb = StringBuilder()
-      req_sb.write_string("{\"id\":")
-      req_sb.write_string(server_req_id[0].to_string())
-      req_sb.write_string(",\"files\":{")
-      let mut first_f = true
-      for rk in rel_order {
-        match rel_src.get(rk) {
-          Some(src_txt) => {
-            if !first_f { req_sb.write_string(",") }
-            first_f = false
-            req_sb.write_string(json_quote_str(rk))
-            req_sb.write_string(":")
-            req_sb.write_string(json_quote_str(src_txt))
-          }
-          None => ()
-        }
-      }
-      req_sb.write_string("},\"full_replace\":true")
-      if include_types {
-        req_sb.write_string(",\"include_types\":true")
-      }
-      req_sb.write_string("}")
-      let req_str = req_sb.to_string()
       let req_id = server_req_id[0]
+      let req_str = build_check_server_request_json(req_id, rel_order, rel_src, with_tests, include_types)
       let rc = c_check_server_rpc(server_handle[0], req_str.as_cstr(), req_str.length())
       if rc >= 0 {
         let resp = cstr_to_str(c_check_server_last_resp(server_handle[0]))
