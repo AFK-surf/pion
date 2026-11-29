@@ -81,18 +81,18 @@ cmp "$TMP_DIR/frames.txt" "$TMP_DIR/frames_seh.txt" || fail "--seh changed a fra
 python3 -E - "$TMP_DIR/winseh.s" "$TMP_DIR/win.s" <<'PYEOF' \
   || fail "--seh text minus its .seh_* lines and COMDAT key differs from the default text"
 import re, sys
-# Normalize `--seh`'s inline COFF COMDAT (`.section .text$sym,"xr",one_only,sym`)
+# Normalize `--seh`'s inline COFF COMDAT (`.section .text,"xr",one_only,sym`)
 # to the default MinGW form (`.section .text$sym,"xr"` + `.linkonce one_only`)
 # and drop `.seh_*` directives: every instruction in every function must match.
-comdat_re = re.compile(rb'^(\.section \.(?:text|data|bss)\$([^,]+),"[a-z]+"),one_only,\2(\r?\n)$')
+comdat_re = re.compile(rb'^(\.section \.(?:text|rdata|data|bss)),("[a-z]+"),one_only,([^,\r\n]+)(\r?\n)$')
 seh = []
 for ln in open(sys.argv[1], 'rb'):
     if ln.lstrip().startswith(b'.seh_'):
         continue
     m = comdat_re.match(ln)
     if m:
-        nl = m.group(3)
-        seh.append(m.group(1) + nl)
+        nl = m.group(4)
+        seh.append(m.group(1) + b'$' + m.group(3) + b',' + m.group(2) + nl)
         seh.append(b'.linkonce one_only' + nl)
     else:
         seh.append(ln)

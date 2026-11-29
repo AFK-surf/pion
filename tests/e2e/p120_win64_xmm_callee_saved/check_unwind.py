@@ -245,14 +245,20 @@ def check_coff(win_s, obj_path):
     xdata_by_text = {}
     for s in secs:
         nm = s['name']
-        if nm.startswith('.text$'):
-            fn = nm[len('.text$'):]
-            text_by_fn[fn] = s
+        if nm == '.text' or nm.startswith('.text$'):
+            if (s['chars'] & IMAGE_SCN_LNK_COMDAT) and s['comdat_sym']:
+                fn = s['comdat_sym']
+            elif nm.startswith('.text$'):
+                fn = nm[len('.text$'):]
+            else:
+                fn = None
+            if fn:
+                text_by_fn[fn] = s
         elif nm == '.pdata' or nm.startswith('.pdata$'):
             if not (s['chars'] & IMAGE_SCN_LNK_COMDAT) or s['selection'] != IMAGE_COMDAT_SELECT_ASSOCIATIVE:
                 fail(f'{obj_path}: {nm} (sec {s["num"]}) is not IMAGE_COMDAT_SELECT_ASSOCIATIVE (sel={s["selection"]})')
             leader = sec_by_num.get(s['assoc'])
-            if leader is None or not leader['name'].startswith('.text$'):
+            if leader is None or not (leader['name'] == '.text' or leader['name'].startswith('.text$')):
                 fail(f'{obj_path}: {nm} (sec {s["num"]}) associates with non-text sec {s["assoc"]}')
             if leader['num'] in pdata_by_text:
                 fail(f'{obj_path}: duplicate .pdata for {leader["name"]}')
@@ -261,7 +267,7 @@ def check_coff(win_s, obj_path):
             if not (s['chars'] & IMAGE_SCN_LNK_COMDAT) or s['selection'] != IMAGE_COMDAT_SELECT_ASSOCIATIVE:
                 fail(f'{obj_path}: {nm} (sec {s["num"]}) is not IMAGE_COMDAT_SELECT_ASSOCIATIVE (sel={s["selection"]})')
             leader = sec_by_num.get(s['assoc'])
-            if leader is None or not leader['name'].startswith('.text$'):
+            if leader is None or not (leader['name'] == '.text' or leader['name'].startswith('.text$')):
                 fail(f'{obj_path}: {nm} (sec {s["num"]}) associates with non-text sec {s["assoc"]}')
             if leader['num'] in xdata_by_text:
                 fail(f'{obj_path}: duplicate .xdata for {leader["name"]}')
@@ -271,15 +277,15 @@ def check_coff(win_s, obj_path):
     for fn, codes in exp.items():
         ts = text_by_fn.get(fn)
         if ts is None:
-            fail(f'{fn}: missing .text${fn} section in {obj_path}')
+            fail(f'{fn}: missing .text COMDAT section in {obj_path}')
         if not (ts['chars'] & IMAGE_SCN_LNK_COMDAT) or ts['selection'] != IMAGE_COMDAT_SELECT_NODUPLICATES:
-            fail(f'{fn}: .text${fn} is not COMDAT one_only (sel={ts["selection"]})')
+            fail(f'{fn}: .text section is not COMDAT one_only (sel={ts["selection"]})')
         if ts['comdat_sym'] != fn:
-            fail(f'{fn}: .text${fn} COMDAT key symbol is {ts["comdat_sym"]!r}, want {fn!r}')
+            fail(f'{fn}: .text COMDAT key symbol is {ts["comdat_sym"]!r}, want {fn!r}')
         ps = pdata_by_text.get(ts['num'])
         xs = xdata_by_text.get(ts['num'])
         if ps is None or xs is None:
-            fail(f'{fn}: missing associative .pdata/.xdata for .text${fn}')
+            fail(f'{fn}: missing associative .pdata/.xdata for {fn}')
         if ps['rsz'] != 12:
             fail(f'{fn}: .pdata size {ps["rsz"]}, want 12')
         beg, end, uadd = struct.unpack_from('<III', b, ps['rptr'])
