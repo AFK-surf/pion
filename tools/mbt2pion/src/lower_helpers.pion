@@ -3446,6 +3446,7 @@ fn cat_a_collect_bare_raise_params(
   cp : Int,
   lb : Int,
   rb : Int,
+  refail_shadowed : Bool,
 ) -> Option[Array[Int]] {
   let raise_idxs : Array[Int] = []
   let cb_pnames : Map[String, Bool] = Map()
@@ -3508,6 +3509,13 @@ fn cat_a_collect_bare_raise_params(
       }
       let kt = toks[k]
       if is_kw_or_id(kt, "try") {
+        match cat_a_match_refail_only_try_catch(toks, k, rb, refail_shadowed) {
+          Some((_, catch_rb)) => {
+            k = catch_rb + 1
+            continue
+          }
+          None => ()
+        }
         let te = cat_a_try_body_end(toks, k, rb)
         if te > k {
           td = td + 1
@@ -3540,17 +3548,42 @@ fn cat_a_body_allows_test_panic(
   pkg_raise_fns : Map[String, Bool],
   cat_a_rejected : Map[String, Bool],
   pkg_raise_method_names : Map[String, Bool],
+  forbidden_json_methods : Map[String, Bool],
+  known_arrays : Map[String, Bool],
+  refail_shadowed : Bool,
 ) -> Bool {
+  let eff_refail_shadowed = refail_shadowed || cat_a_body_shadows_refail(toks, body_s, body_e)
   let mut k = body_s
   while k < body_e {
     let kt = toks[k]
+    if kt.kind == TokenKind::PkgRef || is_kw_or_id(kt, "try") {
+      match cat_a_match_pure_json_parse_catch(toks, k, body_s, body_e, cfg, env, forbidden_json_methods, known_arrays) {
+        Some(catch_lb) => {
+          k = catch_lb
+          continue
+        }
+        None => ()
+      }
+      if is_kw_or_id(kt, "try") {
+        match cat_a_match_refail_only_try_catch(toks, k, body_e, eff_refail_shadowed) {
+          Some((catch_i, catch_rb)) => {
+            if !cat_a_body_allows_test_panic(toks, k + 1, catch_i, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, known_arrays, eff_refail_shadowed) {
+              return false
+            }
+            k = catch_rb + 1
+            continue
+          }
+          None => ()
+        }
+      }
+    }
     if is_kw_or_id(kt, "try") || is_kw_or_id(kt, "catch") {
       return false
     }
     if kt.kind == TokenKind::Keyword && kt.raw == "fn" {
       match cat_a_parse_anon_bare_raise_closure(toks, k, body_e) {
         Some((_, nlb, nrb)) => {
-          if !cat_a_body_allows_test_panic(toks, nlb + 1, nrb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names) {
+          if !cat_a_body_allows_test_panic(toks, nlb + 1, nrb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, Map(), eff_refail_shadowed) {
             return false
           }
           k = nrb + 1
@@ -3592,19 +3625,607 @@ fn cat_a_body_allows_test_panic(
   true
 }
 
+///| Collect package-wide method names (all local `fn T::m` / `impl ... with m` / `#alias(...)`
+///| plus all external raising method names from `env`) and whether any top-level declaration
+///| shadows `fail`, `abort`, or `panic`.
+fn cat_a_collect_pkg_method_and_refail_info(
+  sources : Array[SourceFile],
+  all_toks : Array[Array[Token]],
+  env : ExternalErrorEnv,
+) -> (Map[String, Bool], Bool) {
+  let forbidden_methods : Map[String, Bool] = Map()
+  let mut pkg_shadows_refail = false
+  let add_ext_raise_methods = fn(m : Map[String, String]) -> Unit {
+    for rk in m.keys() {
+      let c1 = rk.index_of("::")
+      if c1 > 0 {
+        let rest = rk.slice(c1 + 2, rk.length())
+        let c2 = rest.index_of("::")
+        if c2 > 0 {
+          forbidden_methods[rest.slice(c2 + 2, rest.length())] = true
+        }
+      }
+    }
+  }
+  add_ext_raise_methods(env.dep_raising_fns_by_alias)
+  add_ext_raise_methods(env.dep_raising_fns_by_canon)
+  let mut fi = 0
+  while fi < sources.length() {
+    let sf = sources[fi]
+    let toks = all_toks[fi]
+    let n = toks.length() - 1
+    let mut i = 0
+    let mut depth = 0
+    while i < n {
+      let t = toks[i]
+      if t.kind == TokenKind::LBrace { depth = depth + 1; i = i + 1; continue }
+      if t.kind == TokenKind::RBrace { if depth > 0 { depth = depth - 1 }; i = i + 1; continue }
+      if depth == 0 && t.kind == TokenKind::Keyword && t.raw == "fn" {
+        match le_parse_fn_header(sf.content, toks, i, n) {
+          Some((fname, op, cp, _, _, _, _, lb)) => {
+            let rb = find_matching_delim(toks, lb)
+            if fname == "fail" || fname == "abort" || fname == "panic" {
+              pkg_shadows_refail = true
+            }
+            let cc = fname.index_of("::")
+            let has_self_param = op >= 0 && cp > op + 1 && (
+              (toks[op + 1].kind == TokenKind::Ident && toks[op + 1].raw == "self") ||
+              (toks[op + 1].kind == TokenKind::Keyword && toks[op + 1].raw == "mut" &&
+                op + 2 < cp && toks[op + 2].kind == TokenKind::Ident && toks[op + 2].raw == "self")
+            )
+            if cc > 0 {
+              forbidden_methods[fname.slice(cc + 2, fname.length())] = true
+            } else if has_self_param && fname.length() > 0 {
+              forbidden_methods[fname] = true
+            }
+            // Check preceding `#alias(...)` attributes (including `_[_]` / `op_get`)
+            let mut ai = i - 1
+            while ai >= 0 {
+              let at = toks[ai]
+              if at.kind == TokenKind::Attr {
+                if at.raw.starts_with("#alias") {
+                  if str_has(at.raw, "\"_[_]\"") || str_has(at.raw, "op_get") {
+                    forbidden_methods["op_get"] = true
+                    forbidden_methods["_[_]"] = true
+                  }
+                  let atoks = lex_moonbit(at.raw.slice(6, at.raw.length()))
+                  let mut ak = 0
+                  while ak < atoks.length() - 1 {
+                    let atk = atoks[ak]
+                    if atk.kind == TokenKind::Ident && atk.raw != "deprecated" && atk.raw != "visibility" {
+                      if atk.raw == "fail" || atk.raw == "abort" || atk.raw == "panic" {
+                        pkg_shadows_refail = true
+                      }
+                      if cc > 0 {
+                        forbidden_methods[atk.raw] = true
+                      }
+                    } else if atk.kind == TokenKind::UpperIdent && ak + 2 < atoks.length() - 1 &&
+                    atoks[ak + 1].kind == TokenKind::ColonColon && atoks[ak + 2].kind == TokenKind::Ident {
+                      forbidden_methods[atoks[ak + 2].raw] = true
+                    }
+                    ak = ak + 1
+                  }
+                }
+                ai = ai - 1
+                continue
+              }
+              if (at.kind == TokenKind::Keyword && (at.raw == "pub" || at.raw == "priv")) ||
+              is_kw_or_id(at, "async") || at.kind == TokenKind::RParen || at.kind == TokenKind::LParen ||
+              (at.kind == TokenKind::Ident && (at.raw == "all" || at.raw == "open" || at.raw == "readonly")) {
+                ai = ai - 1
+                continue
+              }
+              break
+            }
+            i = rb + 1
+            continue
+          }
+          None => ()
+        }
+      } else if depth == 0 && is_kw_or_id(t, "impl") {
+        let mut lb = i + 1
+        while lb < n && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
+        if lb < n && toks[lb].kind == TokenKind::LBrace {
+          let rb = find_matching_delim(toks, lb)
+          let mut hi = i + 1
+          let mut seen_with = false
+          while hi < lb {
+            if is_kw_or_id(toks[hi], "with") {
+              seen_with = true
+            } else if seen_with && toks[hi].kind == TokenKind::Ident {
+              forbidden_methods[toks[hi].raw] = true
+              seen_with = false
+            }
+            hi = hi + 1
+          }
+          i = rb + 1
+          continue
+        }
+      } else if depth == 0 && t.kind == TokenKind::Keyword && (t.raw == "let" || t.raw == "const") && i + 1 < n {
+        let ni = if toks[i + 1].kind == TokenKind::Keyword && toks[i + 1].raw == "mut" { i + 2 } else { i + 1 }
+        if ni < n && toks[ni].kind == TokenKind::Ident &&
+        (toks[ni].raw == "fail" || toks[ni].raw == "abort" || toks[ni].raw == "panic") {
+          pkg_shadows_refail = true
+        }
+      } else if depth == 0 && is_kw_or_id(t, "fnalias") {
+        let end_i = le_find_stmt_expr_end(toks, i + 1, n)
+        let mut ak = i + 1
+        while ak < end_i {
+          if toks[ak].kind == TokenKind::Ident &&
+          (toks[ak].raw == "fail" || toks[ak].raw == "abort" || toks[ak].raw == "panic") {
+            pkg_shadows_refail = true
+          }
+          ak = ak + 1
+        }
+        i = if end_i > i { end_i } else { i + 1 }
+        continue
+      }
+      i = i + 1
+    }
+    fi = fi + 1
+  }
+  (forbidden_methods, pkg_shadows_refail)
+}
+
+///| True iff `[scope_s, scope_e)` declares a local binding or parameter shadowing `fail`, `abort`, or `panic`.
+fn cat_a_body_shadows_refail(toks : Array[Token], scope_s : Int, scope_e : Int) -> Bool {
+  let mut k = scope_s
+  while k < scope_e {
+    let tk = toks[k]
+    if tk.kind == TokenKind::Ident && (tk.raw == "fail" || tk.raw == "abort" || tk.raw == "panic") &&
+    !(k > scope_s && (toks[k - 1].kind == TokenKind::Dot || toks[k - 1].kind == TokenKind::ColonColon)) {
+      if k > scope_s &&
+      (toks[k - 1].raw == "let" || toks[k - 1].raw == "mut" || toks[k - 1].raw == "fn" || toks[k - 1].raw == "for" || toks[k - 1].raw == "as") {
+        return true
+      }
+      if k + 1 < scope_e && toks[k + 1].kind == TokenKind::Colon &&
+      (k == scope_s || toks[k - 1].kind == TokenKind::LParen || toks[k - 1].kind == TokenKind::Comma || toks[k - 1].kind == TokenKind::Tilde) {
+        return true
+      }
+    }
+    k = k + 1
+  }
+  false
+}
+
+///| Collect local identifiers in `[scope_s, scope_e)` that are uniquely bound (no shadowing) and
+///| visibly typed/initialized as a builtin `Array` / `FixedArray` / `ArrayView` (e.g. `let sent : Array[String] = []`
+///| or `let words = ...to_array()`), so `sent[0]` inside `@json.parse(...)` is proven builtin array indexing.
+fn cat_a_collect_known_local_arrays(toks : Array[Token], scope_s : Int, scope_e : Int) -> Map[String, Bool] {
+  let bind_cnt : Map[String, Int] = Map()
+  let arr_cands : Map[String, Bool] = Map()
+  let bump = fn(nm : String) -> Unit {
+    match bind_cnt.get(nm) {
+      Some(c) => bind_cnt[nm] = c + 1
+      None => bind_cnt[nm] = 1
+    }
+  }
+  let mut k = scope_s
+  while k < scope_e {
+    let tk = toks[k]
+    if tk.kind == TokenKind::Keyword && tk.raw == "let" && k + 1 < scope_e {
+      let ni = if toks[k + 1].kind == TokenKind::Keyword && toks[k + 1].raw == "mut" { k + 2 } else { k + 1 }
+      if ni < scope_e && toks[ni].kind == TokenKind::Ident {
+        let nm = toks[ni].raw
+        bump(nm)
+        if ni + 2 < scope_e && toks[ni + 1].kind == TokenKind::Colon {
+          let ty_tok = toks[ni + 2]
+          if ty_tok.kind == TokenKind::UpperIdent &&
+          (ty_tok.raw == "Array" || ty_tok.raw == "FixedArray" || ty_tok.raw == "ArrayView") {
+            arr_cands[nm] = true
+          }
+        } else if ni + 2 < scope_e && toks[ni + 1].kind == TokenKind::Eq {
+          let rhs_e = le_find_stmt_expr_end(toks, ni + 2, scope_e)
+          if toks[ni + 2].kind == TokenKind::LBracket && find_matching_delim(toks, ni + 2) == rhs_e - 1 {
+            arr_cands[nm] = true
+          } else if rhs_e >= ni + 6 &&
+          toks[rhs_e - 1].kind == TokenKind::RParen && toks[rhs_e - 2].kind == TokenKind::LParen &&
+          toks[rhs_e - 3].kind == TokenKind::Ident && toks[rhs_e - 3].raw == "to_array" &&
+          toks[rhs_e - 4].kind == TokenKind::Dot {
+            arr_cands[nm] = true
+          }
+        }
+      }
+    } else if tk.kind == TokenKind::Ident && k + 2 < scope_e && toks[k + 1].kind == TokenKind::Colon &&
+    (k == scope_s || toks[k - 1].kind == TokenKind::LParen || toks[k - 1].kind == TokenKind::Comma || toks[k - 1].kind == TokenKind::Tilde) {
+      bump(tk.raw)
+      let ty_tok = toks[k + 2]
+      if ty_tok.kind == TokenKind::UpperIdent &&
+      (ty_tok.raw == "Array" || ty_tok.raw == "FixedArray" || ty_tok.raw == "ArrayView") {
+        arr_cands[tk.raw] = true
+      }
+    } else if tk.kind == TokenKind::Ident && k > scope_s &&
+    (toks[k - 1].raw == "for" || toks[k - 1].raw == "fn" || toks[k - 1].raw == "as") {
+      bump(tk.raw)
+    }
+    k = k + 1
+  }
+  let res : Map[String, Bool] = Map()
+  for nm in arr_cands.keys() {
+    match bind_cnt.get(nm) {
+      Some(c) => if c == 1 { res[nm] = true }
+      None => ()
+    }
+  }
+  res
+}
+
+///| True iff `toks[i]` starts an expression cleanly (so a postfix `catch` after `@json.parse(...)`
+///| cannot also catch errors from a preceding expression like `helper() + @json.parse(s) catch { ... }`).
+fn cat_a_is_expr_start_before(toks : Array[Token], i : Int, range_start : Int) -> Bool {
+  if i <= range_start {
+    return true
+  }
+  let prev = toks[i - 1]
+  let pk = prev.kind
+  if pk == TokenKind::Eq || pk == TokenKind::LParen || pk == TokenKind::LBracket ||
+  pk == TokenKind::Comma || pk == TokenKind::LBrace || pk == TokenKind::Semi ||
+  pk == TokenKind::FatArrow || pk == TokenKind::Colon {
+    return true
+  }
+  if pk == TokenKind::Keyword && (prev.raw == "return" || prev.raw == "else") {
+    return true
+  }
+  if toks[i].newline_before {
+    if pk == TokenKind::RBrace || pk == TokenKind::RParen || pk == TokenKind::RBracket ||
+    pk == TokenKind::Ident || pk == TokenKind::UpperIdent ||
+    pk == TokenKind::IntLit || pk == TokenKind::FloatLit || pk == TokenKind::StringLit ||
+    pk == TokenKind::CharLit || pk == TokenKind::ByteCharLit || pk == TokenKind::ByteStringLit ||
+    pk == TokenKind::InterpString || pk == TokenKind::InterpMultiline ||
+    (pk == TokenKind::Keyword && (prev.raw == "true" || prev.raw == "false" || prev.raw == "break" || prev.raw == "continue")) {
+      return true
+    }
+  }
+  false
+}
+
+///| True iff `[s, e)` is a pure, non-raising expression suitable as the argument of a controlled
+///| `@json.parse(...) catch { _ => ... }`: NO free function calls, NO closure calls, NO `PkgRef`/`::`,
+///| NO `try`/`catch`/`raise`, NO custom indexing `op_get` (only proven local `Array` indexing when
+///| `op_get` is not shadowed), and only allowlisted pure methods NOT present in `forbidden_methods`.
+fn cat_a_is_pure_json_parse_arg(
+  toks : Array[Token],
+  s : Int,
+  e : Int,
+  forbidden_methods : Map[String, Bool],
+  known_arrays : Map[String, Bool],
+) -> Bool {
+  let mut k = s
+  while k < e {
+    let tk = toks[k]
+    if is_kw_or_id(tk, "try") || is_kw_or_id(tk, "catch") || is_kw_or_id(tk, "raise") ||
+    (tk.kind == TokenKind::Keyword && tk.raw == "fn") || tk.kind == TokenKind::LBrace ||
+    tk.kind == TokenKind::PkgRef || tk.kind == TokenKind::ColonColon ||
+    tk.kind == TokenKind::Question || tk.kind == TokenKind::Bang {
+      return false
+    }
+    if tk.kind == TokenKind::LBracket {
+      if forbidden_methods.contains("op_get") || forbidden_methods.contains("_[_]") {
+        return false
+      }
+      if k <= s || toks[k - 1].kind != TokenKind::Ident || !known_arrays.contains(toks[k - 1].raw) || tk.newline_before {
+        return false
+      }
+      let rb = find_matching_delim(toks, k)
+      if rb <= k + 1 || rb >= e {
+        return false
+      }
+      let mut ik = k + 1
+      let mut id = 0
+      while ik < rb {
+        let ikk = toks[ik].kind
+        if ikk == TokenKind::LParen || ikk == TokenKind::LBracket || ikk == TokenKind::LBrace { id = id + 1 }
+        else if ikk == TokenKind::RParen || ikk == TokenKind::RBracket || ikk == TokenKind::RBrace { if id > 0 { id = id - 1 } }
+        else if id == 0 && ikk == TokenKind::Colon { return false }
+        ik = ik + 1
+      }
+      if !cat_a_is_pure_json_parse_arg(toks, k + 1, rb, forbidden_methods, known_arrays) {
+        return false
+      }
+      k = rb + 1
+      continue
+    }
+    if tk.kind == TokenKind::LParen && k > s {
+      let prev = toks[k - 1]
+      if prev.kind == TokenKind::RParen {
+        // Indirect call `(...)()`
+        return false
+      }
+      if prev.kind == TokenKind::Ident {
+        if k >= s + 2 && toks[k - 2].kind == TokenKind::Dot {
+          let m = prev.raw
+          if forbidden_methods.contains(m) {
+            return false
+          }
+          // Allow `.map(fn(p) { <pure_json_parse_arg> })` (single-param pure non-raising closure)
+          if m == "map" {
+            let rp = find_matching_delim(toks, k)
+            if rp > k + 6 && rp < e &&
+            toks[k + 1].kind == TokenKind::Keyword && toks[k + 1].raw == "fn" &&
+            toks[k + 2].kind == TokenKind::LParen &&
+            (toks[k + 3].kind == TokenKind::Ident || toks[k + 3].kind == TokenKind::Underscore) &&
+            toks[k + 4].kind == TokenKind::RParen &&
+            toks[k + 5].kind == TokenKind::LBrace {
+              let cb_rb = find_matching_delim(toks, k + 5)
+              if cb_rb == rp - 1 && cat_a_is_pure_json_parse_arg(toks, k + 6, cb_rb, forbidden_methods, Map()) {
+                k = rp + 1
+                continue
+              }
+            }
+            return false
+          }
+          if !(m == "exact_view" || m == "to_owned" || m == "unsafe_substring" || m == "stringify" ||
+            m == "replace" || m == "get" || m == "unwrap_or" || m == "split" || m == "to_array" ||
+            m == "join" || m == "length" || m == "trim" || m == "to_string") {
+            return false
+          }
+        } else {
+          // Free function or closure call
+          return false
+        }
+      }
+    }
+    k = k + 1
+  }
+  true
+}
+
+///| Check whether `toks[catch_i]` begins a single wildcard catch block `catch { _ => ... }`.
+///| Returns `Some(catch_lb)` (the `{` token index) so the caller can skip `catch` while still scanning the body.
+fn cat_a_match_wildcard_catch_lb(toks : Array[Token], catch_i : Int, e : Int) -> Option[Int] {
+  if catch_i + 4 >= e || !is_kw_or_id(toks[catch_i], "catch") || toks[catch_i + 1].kind != TokenKind::LBrace {
+    return None
+  }
+  let lb = catch_i + 1
+  let rb = find_matching_delim(toks, lb)
+  if rb <= lb || rb >= e {
+    return None
+  }
+  let mut p = lb + 1
+  while p < rb && toks[p].kind == TokenKind::Semi { p = p + 1 }
+  if p + 1 >= rb || !(toks[p].kind == TokenKind::Underscore || (toks[p].kind == TokenKind::Ident && toks[p].raw == "_")) ||
+  toks[p + 1].kind != TokenKind::FatArrow {
+    return None
+  }
+  // Ensure there is NO second arm at depth 0 inside `{ ... }`
+  let mut k = p + 2
+  let mut d = 0
+  while k < rb {
+    let kk = toks[k].kind
+    if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace { d = d + 1 }
+    else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace { if d > 0 { d = d - 1 } }
+    else if d == 0 && kk == TokenKind::FatArrow {
+      return None
+    }
+    k = k + 1
+  }
+  Some(lb)
+}
+
+///| Match a controlled canonical `@json.parse(pure_arg) catch { _ => ... }` (or `try [Some(]@json.parse(pure_arg)[)] catch { _ => ... }`)
+///| starting at `toks[i]`. Returns `Some(catch_lb)` if matched, so `cat_a_scan_catch_and_mentions` can skip
+///| marking this controlled JSON parse catch as a general `has_catch` while still scanning its body mentions.
+fn cat_a_match_pure_json_parse_catch(
+  toks : Array[Token],
+  i : Int,
+  range_start : Int,
+  e : Int,
+  cfg : ErrorLowerConfig,
+  env : ExternalErrorEnv,
+  forbidden_methods : Map[String, Bool],
+  known_arrays : Map[String, Bool],
+) -> Option[Int] {
+  let mut pkg_i = -1
+  let mut arg_lp = -1
+  let mut after_call = -1
+  if toks[i].kind == TokenKind::PkgRef && i + 4 < e &&
+  toks[i + 1].kind == TokenKind::Dot && toks[i + 2].raw == "parse" && toks[i + 3].kind == TokenKind::LParen {
+    if !cat_a_is_expr_start_before(toks, i, range_start) {
+      return None
+    }
+    pkg_i = i
+    arg_lp = i + 3
+    after_call = find_matching_delim(toks, arg_lp) + 1
+  } else if is_kw_or_id(toks[i], "try") && i + 5 < e &&
+  toks[i + 1].kind == TokenKind::PkgRef && toks[i + 2].kind == TokenKind::Dot &&
+  toks[i + 3].raw == "parse" && toks[i + 4].kind == TokenKind::LParen {
+    pkg_i = i + 1
+    arg_lp = i + 4
+    after_call = find_matching_delim(toks, arg_lp) + 1
+  } else if is_kw_or_id(toks[i], "try") && i + 7 < e &&
+  toks[i + 1].kind == TokenKind::UpperIdent && toks[i + 1].raw == "Some" &&
+  toks[i + 2].kind == TokenKind::LParen &&
+  toks[i + 3].kind == TokenKind::PkgRef && toks[i + 4].kind == TokenKind::Dot &&
+  toks[i + 5].raw == "parse" && toks[i + 6].kind == TokenKind::LParen {
+    let outer_rp = find_matching_delim(toks, i + 2)
+    let inner_rp = find_matching_delim(toks, i + 6)
+    if inner_rp + 1 == outer_rp && outer_rp < e {
+      pkg_i = i + 3
+      arg_lp = i + 6
+      after_call = outer_rp + 1
+    }
+  }
+  if pkg_i < 0 || arg_lp < 0 || after_call <= arg_lp || after_call >= e {
+    return None
+  }
+  let arg_rp = find_matching_delim(toks, arg_lp)
+  if arg_rp <= arg_lp || arg_rp >= e {
+    return None
+  }
+  let raw_pkg = toks[pkg_i].raw.slice(1, toks[pkg_i].raw.length())
+  let is_canon_json = match le_resolve_external_call_raw(cfg, env, raw_pkg, "parse") {
+    Some((_, et)) => et == "__stdlib_err__"
+    None => false
+  }
+  if !is_canon_json || !cat_a_is_pure_json_parse_arg(toks, arg_lp + 1, arg_rp, forbidden_methods, known_arrays) {
+    return None
+  }
+  cat_a_match_wildcard_catch_lb(toks, after_call, e)
+}
+
+///| Match a re-fail-only test wrapper `try <expr> catch { <arm1>; <arm2>; ... }` starting at `toks[i]`
+///| where `<expr>` has no nested `try`/`catch`, no `noraise`/`else` clause follows `catch { ... }`,
+///| `fail`/`abort`/`panic` are not shadowed, and EVERY catch arm body is strictly a single
+///| `fail(...)` / `abort(...)` / `panic(...)` call (unconditionally panicking — zero recovery paths).
+///| Returns `Some((catch_i, catch_rb))`.
+fn cat_a_match_refail_only_try_catch(
+  toks : Array[Token],
+  i : Int,
+  e : Int,
+  refail_shadowed : Bool,
+) -> Option[(Int, Int)] {
+  if refail_shadowed || !is_kw_or_id(toks[i], "try") || i + 5 >= e {
+    return None
+  }
+  // Never match `try?` or `try!`
+  if toks[i + 1].kind == TokenKind::Question || toks[i + 1].kind == TokenKind::Bang {
+    return None
+  }
+  // Find matching `catch` at depth 0 after `try <expr>`
+  let mut catch_i = -1
+  let mut k = i + 1
+  let mut d = 0
+  while k < e {
+    let tk = toks[k]
+    if d == 0 && is_kw_or_id(tk, "catch") {
+      catch_i = k
+      break
+    }
+    if is_kw_or_id(tk, "try") || is_kw_or_id(tk, "catch") {
+      return None
+    }
+    let kk = tk.kind
+    if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace { d = d + 1 }
+    else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace {
+      if d == 0 { return None }
+      d = d - 1
+    } else if d == 0 && (kk == TokenKind::Semi || (k > i + 1 && tk.newline_before)) {
+      return None
+    }
+    k = k + 1
+  }
+  if catch_i <= i + 1 || catch_i + 1 >= e || toks[catch_i + 1].kind != TokenKind::LBrace {
+    return None
+  }
+  let lb = catch_i + 1
+  let rb = find_matching_delim(toks, lb)
+  if rb <= lb + 1 || rb >= e {
+    return None
+  }
+  // Reject `try ... catch { ... } noraise { ... }` or legacy `else { ... }`
+  if rb + 1 < e && (is_kw_or_id(toks[rb + 1], "noraise") || is_kw_or_id(toks[rb + 1], "else")) {
+    return None
+  }
+  // Verify EVERY arm inside `{ ... }` is `<pat> => fail/abort/panic(...)` with no recovery or nested try/catch.
+  let mut p = lb + 1
+  let mut arm_cnt = 0
+  while p < rb {
+    if toks[p].kind == TokenKind::Semi { p = p + 1; continue }
+    let mut fa = p
+    let mut pd = 0
+    while fa < rb {
+      let fk = toks[fa].kind
+      if pd == 0 && fk == TokenKind::FatArrow { break }
+      if is_kw_or_id(toks[fa], "try") || is_kw_or_id(toks[fa], "catch") { return None }
+      if fk == TokenKind::LParen || fk == TokenKind::LBracket || fk == TokenKind::LBrace { pd = pd + 1 }
+      else if fk == TokenKind::RParen || fk == TokenKind::RBracket || fk == TokenKind::RBrace { if pd > 0 { pd = pd - 1 } }
+      fa = fa + 1
+    }
+    if fa >= rb || toks[fa].kind != TokenKind::FatArrow {
+      return None
+    }
+    let bs = fa + 1
+    if bs + 2 >= rb || toks[bs].kind != TokenKind::Ident ||
+    !(toks[bs].raw == "fail" || toks[bs].raw == "abort" || toks[bs].raw == "panic") ||
+    toks[bs + 1].kind != TokenKind::LParen {
+      return None
+    }
+    let brp = find_matching_delim(toks, bs + 1)
+    if brp <= bs + 1 || brp >= rb {
+      return None
+    }
+    let mut ak = bs + 2
+    while ak < brp {
+      if is_kw_or_id(toks[ak], "try") || is_kw_or_id(toks[ak], "catch") || is_kw_or_id(toks[ak], "raise") { return None }
+      ak = ak + 1
+    }
+    if brp + 1 < rb && toks[brp + 1].kind != TokenKind::Semi && !toks[brp + 1].newline_before {
+      return None
+    }
+    arm_cnt = arm_cnt + 1
+    p = brp + 1
+    if p < rb && toks[p].kind == TokenKind::Semi {
+      p = p + 1
+    }
+  }
+  if arm_cnt == 0 {
+    return None
+  }
+  Some((catch_i, rb))
+}
+
 ///| Scan `[s, e)` recursively into all string-interpolation holes, returning true iff ANY
-///| `try` / `try?` / `try!` / `catch` token appears, and recording every identifier mentioned
+///| non-controlled `try` / `try?` / `try!` / `catch` token appears, and recording every identifier mentioned
 ///| (ignoring shadowing and call syntax — strictly conservative).
+///| Controlled canonical `@json.parse(pure_arg) catch { _ => ... }` (and, when `allow_refail_only` is true
+///| in private `is_test` functions, re-fail-only `try <expr> catch { <all arms fail/abort/panic> }`) do not
+///| themselves set `has_catch`, while all identifiers inside their arguments/bodies are still recorded.
 fn cat_a_scan_catch_and_mentions(
   toks : Array[Token],
   s : Int,
   e : Int,
   mentions : Map[String, Bool],
+  cfg : ErrorLowerConfig,
+  env : ExternalErrorEnv,
+  allow_refail_only : Bool,
+  forbidden_methods : Map[String, Bool],
+  known_arrays : Map[String, Bool],
+  refail_shadowed : Bool,
 ) -> Bool {
+  let eff_refail_shadowed = refail_shadowed || cat_a_body_shadows_refail(toks, s, e)
   let mut has_catch = false
   let mut k = s
   while k < e {
     let tk = toks[k]
+    if tk.kind == TokenKind::PkgRef || is_kw_or_id(tk, "try") {
+      match cat_a_match_pure_json_parse_catch(toks, k, s, e, cfg, env, forbidden_methods, known_arrays) {
+        Some(catch_lb) => {
+          // Record mentions inside the `@json.parse(...)` arg/prefix without flagging its `try`/`catch`.
+          let mut mk = k
+          while mk < catch_lb {
+            let mtk = toks[mk]
+            if mtk.kind == TokenKind::Ident {
+              mentions[mtk.raw] = true
+            } else if mtk.kind == TokenKind::UpperIdent {
+              mentions[mtk.raw] = true
+              if mk + 2 < catch_lb && toks[mk + 1].kind == TokenKind::ColonColon && toks[mk + 2].kind == TokenKind::Ident {
+                mentions[mtk.raw + "::" + toks[mk + 2].raw] = true
+                mentions[toks[mk + 2].raw] = true
+              }
+            }
+            mk = mk + 1
+          }
+          k = catch_lb
+          continue
+        }
+        None => ()
+      }
+      if allow_refail_only && is_kw_or_id(tk, "try") {
+        match cat_a_match_refail_only_try_catch(toks, k, e, eff_refail_shadowed) {
+          Some((catch_i, catch_rb)) => {
+            if cat_a_scan_catch_and_mentions(toks, k + 1, catch_i, mentions, cfg, env, false, forbidden_methods, known_arrays, true) {
+              has_catch = true
+            }
+            if cat_a_scan_catch_and_mentions(toks, catch_i + 1, catch_rb + 1, mentions, cfg, env, false, forbidden_methods, known_arrays, true) {
+              has_catch = true
+            }
+            k = catch_rb + 1
+            continue
+          }
+          None => ()
+        }
+      }
+    }
     if is_kw_or_id(tk, "try") || is_kw_or_id(tk, "catch") {
       has_catch = true
     }
@@ -3619,7 +4240,7 @@ fn cat_a_scan_catch_and_mentions(
     } else if tk.kind == TokenKind::InterpString || tk.kind == TokenKind::InterpMultiline || tk.kind == TokenKind::StringLit {
       for sub in interp_holes(tk.raw) {
         if sub.length() > 1 {
-          if cat_a_scan_catch_and_mentions(sub, 0, sub.length() - 1, mentions) {
+          if cat_a_scan_catch_and_mentions(sub, 0, sub.length() - 1, mentions, cfg, env, false, forbidden_methods, Map(), true) {
             has_catch = true
           }
         }
@@ -3661,6 +4282,128 @@ fn cat_a_header_can_carry_raise(
   false
 }
 
+fn cat_a_type_has_wildcard(toks : Array[Token], s : Int, e : Int) -> Bool {
+  let mut k = s
+  while k < e {
+    if toks[k].kind == TokenKind::Underscore || (toks[k].kind == TokenKind::Ident && toks[k].raw == "_") {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+fn cat_a_range_has_raise_kw(toks : Array[Token], s : Int, e : Int) -> Bool {
+  let mut k = s
+  while k < e {
+    if is_kw_or_id(toks[k], "raise") {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+///| True iff `@<raw_pkg>.<tname>` is proven non-raise by `env.dep_non_raise_types`
+///| using canonical `le_resolve_dep_pkg` + `dep_alias_to_canon_pkg` resolution so swapped aliases
+///| can never match the wrong package.
+fn cat_a_is_proven_non_raise_ext_type(env : ExternalErrorEnv, raw_pkg : String, tname : String) -> Bool {
+  if raw_pkg.length() == 0 || tname.length() == 0 {
+    return false
+  }
+  let resolved = le_resolve_dep_pkg(env, raw_pkg)
+  let canon = match env.dep_alias_to_canon_pkg.get(resolved) {
+    Some(c) => if c.length() > 0 { c } else { resolved }
+    None => resolved
+  }
+  env.dep_non_raise_types.contains(canon + "::" + tname)
+}
+
+fn cat_a_range_has_unproven_pkg_ref(toks : Array[Token], s : Int, e : Int, env : ExternalErrorEnv) -> Bool {
+  let mut k = s
+  while k < e {
+    if toks[k].kind == TokenKind::PkgRef {
+      if k + 2 < e && toks[k + 1].kind == TokenKind::Dot && toks[k + 2].kind == TokenKind::UpperIdent {
+        let raw_pkg = toks[k].raw.slice(1, toks[k].raw.length())
+        if cat_a_is_proven_non_raise_ext_type(env, raw_pkg, toks[k + 2].raw) {
+          k = k + 3
+          continue
+        }
+      }
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+fn cat_a_range_has_type_in(toks : Array[Token], s : Int, e : Int, tset : Map[String, Bool]) -> Bool {
+  let mut k = s
+  while k < e {
+    if toks[k].kind == TokenKind::UpperIdent && tset.contains(toks[k].raw) {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+fn cat_a_is_builtin_non_raise_type(name : String) -> Bool {
+  name == "Int" || name == "Int64" || name == "UInt" || name == "UInt64" ||
+  name == "Int16" || name == "UInt16" || name == "Float" || name == "Double" ||
+  name == "Bool" || name == "Char" || name == "Byte" || name == "String" ||
+  name == "StringView" || name == "Bytes" || name == "BytesView" || name == "Unit" ||
+  name == "Array" || name == "ArrayView" || name == "FixedArray" || name == "Option" ||
+  name == "Result" || name == "Map" || name == "Set" || name == "Ref" ||
+  name == "Json" || name == "MbtJson" || name == "SourceLoc" || name == "BigInt" ||
+  name == "StringBuilder"
+}
+
+///| True iff the type annotation `[s, e)` is closed and provably non-raise-bearing:
+///| no unproven `@pkg` ref, no wildcard `_`, no function arrow `->`, no `raise`/`!`/`&`, and every
+///| uppercase type name is either a known builtin non-raise type, a proven non-raise dep type,
+///| or a local closed non-raise type.
+fn cat_a_type_is_closed_non_raise(
+  toks : Array[Token],
+  s : Int,
+  e : Int,
+  local_declared_types : Map[String, Bool],
+  non_closed_types : Map[String, Bool],
+  env : ExternalErrorEnv,
+) -> Bool {
+  if s >= e {
+    return false
+  }
+  let mut k = s
+  while k < e {
+    let tk = toks[k]
+    if tk.kind == TokenKind::PkgRef {
+      if k + 2 < e && toks[k + 1].kind == TokenKind::Dot && toks[k + 2].kind == TokenKind::UpperIdent {
+        let raw_pkg = tk.raw.slice(1, tk.raw.length())
+        if cat_a_is_proven_non_raise_ext_type(env, raw_pkg, toks[k + 2].raw) {
+          k = k + 3
+          continue
+        }
+      }
+      return false
+    }
+    if tk.kind == TokenKind::Underscore ||
+    (tk.kind == TokenKind::Ident && tk.raw == "_") ||
+    tk.kind == TokenKind::Arrow || is_kw_or_id(tk, "raise") ||
+    tk.kind == TokenKind::Bang || tk.kind == TokenKind::Amp {
+      return false
+    }
+    if tk.kind == TokenKind::UpperIdent {
+      if !cat_a_is_builtin_non_raise_type(tk.raw) &&
+      !(local_declared_types.contains(tk.raw) && !non_closed_types.contains(tk.raw)) {
+        return false
+      }
+    }
+    k = k + 1
+  }
+  true
+}
+
 ///| Package-wide mention-reachability analysis for F6-2a Guard 2:
 ///| Every top-level `fn`, `impl`, `test`, `init`, `let`/`const`, and `fnalias` is a graph node.
 ///| A node is `has_catch` iff `try` or `catch` appears anywhere inside it (including default
@@ -3675,9 +4418,15 @@ fn cat_a_header_can_carry_raise(
 fn cat_a_compute_catch_reachability(
   sources : Array[SourceFile],
   all_toks : Array[Array[Token]],
+  cfg : ErrorLowerConfig,
+  env : ExternalErrorEnv,
 ) -> (Map[String, Bool], Map[String, Bool]) {
-  // Step 0: compute transitive `raise_bearing_types` over local struct/enum/type/typealias/trait decls.
+  let (forbidden_json_methods, pkg_shadows_refail) = cat_a_collect_pkg_method_and_refail_info(sources, all_toks, env)
+  // Step 0: compute transitive `raise_bearing_types` (for `fn`/`impl` headers), `let_non_closed_types`
+  // (also flagging any local type mentioning `@pkg` or `->`, for top-level `let` closedness), and `local_declared_types`.
   let raise_bearing_types : Map[String, Bool] = Map()
+  let let_non_closed_types : Map[String, Bool] = Map()
+  let local_declared_types : Map[String, Bool] = Map()
   let type_decl_refs : Map[String, Array[String]] = Map()
   let mut fi0 = 0
   while fi0 < sources.length() {
@@ -3724,12 +4473,25 @@ fn cat_a_compute_catch_reachability(
           end_i = end_i + 1
         }
         if tname.length() > 0 {
+          local_declared_types[tname] = true
           let refs : Array[String] = []
           let mut k = scan_s + 1
           while k < end_i {
             let tk = toks[k]
             if is_kw_or_id(tk, "raise") || tk.kind == TokenKind::Bang || tk.kind == TokenKind::Amp {
               raise_bearing_types[tname] = true
+              let_non_closed_types[tname] = true
+            } else if tk.kind == TokenKind::PkgRef {
+              if k + 2 < end_i && toks[k + 1].kind == TokenKind::Dot && toks[k + 2].kind == TokenKind::UpperIdent {
+                let raw_pkg = tk.raw.slice(1, tk.raw.length())
+                if cat_a_is_proven_non_raise_ext_type(env, raw_pkg, toks[k + 2].raw) {
+                  k = k + 3
+                  continue
+                }
+              }
+              let_non_closed_types[tname] = true
+            } else if tk.kind == TokenKind::Arrow {
+              let_non_closed_types[tname] = true
             } else if tk.kind == TokenKind::UpperIdent && tk.raw != tname {
               refs.push(tk.raw)
             }
@@ -3753,16 +4515,17 @@ fn cat_a_compute_catch_reachability(
   while rbt_changed {
     rbt_changed = false
     for tname in type_decl_refs.keys() {
-      if raise_bearing_types.contains(tname) {
-        continue
-      }
       match type_decl_refs.get(tname) {
         Some(refs) => {
           for r in refs {
-            if raise_bearing_types.contains(r) {
+            if !raise_bearing_types.contains(tname) && raise_bearing_types.contains(r) {
               raise_bearing_types[tname] = true
+              let_non_closed_types[tname] = true
               rbt_changed = true
-              break
+            }
+            if !let_non_closed_types.contains(tname) && let_non_closed_types.contains(r) {
+              let_non_closed_types[tname] = true
+              rbt_changed = true
             }
           }
         }
@@ -3851,8 +4614,12 @@ fn cat_a_compute_catch_reachability(
             if cat_a_header_can_carry_raise(toks, i, lb, raise_bearing_types, true) {
               can_bridge_backward[nid] = true
             }
+            let is_pub_fn = (i > 0 && toks[i - 1].kind == TokenKind::Keyword && toks[i - 1].raw == "pub") ||
+            (i >= 4 && toks[i - 1].kind == TokenKind::RParen && toks[i - 3].kind == TokenKind::LParen &&
+              toks[i - 4].kind == TokenKind::Keyword && toks[i - 4].raw == "pub")
             let mentions : Map[String, Bool] = Map()
-            let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+            let known_arrs = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+            let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions, cfg, env, sf.is_test && !is_pub_fn, forbidden_json_methods, known_arrs, pkg_shadows_refail)
             node_mentions[nid] = mentions
             if has_c {
               can_catch_nodes[nid] = true
@@ -3870,7 +4637,7 @@ fn cat_a_compute_catch_reachability(
         all_nodes.push(nid)
         can_bridge_backward[nid] = true
         let mentions : Map[String, Bool] = Map()
-        let _ = cat_a_scan_catch_and_mentions(toks, i + 1, end_i, mentions)
+        let _ = cat_a_scan_catch_and_mentions(toks, i + 1, end_i, mentions, cfg, env, false, forbidden_json_methods, Map(), true)
         node_mentions[nid] = mentions
         let mut ak = i + 1
         while ak < end_i {
@@ -3907,7 +4674,8 @@ fn cat_a_compute_catch_reachability(
             can_bridge_backward[nid] = true
           }
           let mentions : Map[String, Bool] = Map()
-          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+          let known_arrs = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions, cfg, env, false, forbidden_json_methods, known_arrs, true)
           node_mentions[nid] = mentions
           if has_c {
             can_catch_nodes[nid] = true
@@ -3926,7 +4694,8 @@ fn cat_a_compute_catch_reachability(
           let nid = pfx + fi.to_string() + ":" + i.to_string()
           all_nodes.push(nid)
           let mentions : Map[String, Bool] = Map()
-          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions)
+          let known_arrs = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rb + 1, mentions, cfg, env, sf.is_test && is_kw_or_id(t, "test"), forbidden_json_methods, known_arrs, pkg_shadows_refail)
           node_mentions[nid] = mentions
           if has_c {
             can_catch_nodes[nid] = true
@@ -3965,16 +4734,30 @@ fn cat_a_compute_catch_reachability(
             bi = bi + 1
           }
           if t.raw == "let" {
-            let may_hold_raise = colon_i < 0 ||
-            cat_a_header_can_carry_raise(toks, colon_i + 1, eq_i, raise_bearing_types, false) ||
-            cat_a_header_can_carry_raise(toks, eq_i + 1, rhs_end, raise_bearing_types, false)
+            // Only relax RHS `!`/`&`/local-type scanning when an explicit type annotation is closed
+            // and provably non-raise-bearing (no `@pkg` ref, `_`, `->`, or raise-bearing type).
+            // For non-closed annotations (incl. any `@pkg` ref such as `Ref[@lib.Handler]` or
+            // `@lib.Registry`), conservatively mark `may_hold_raise = true` so mutable external
+            // containers can never smuggle raising helpers across catch boundaries.
+            let is_closed_ty = colon_i >= 0 &&
+            cat_a_type_is_closed_non_raise(toks, colon_i + 1, eq_i, local_declared_types, let_non_closed_types, env)
+            let may_hold_raise = if is_closed_ty {
+              cat_a_range_has_raise_kw(toks, eq_i + 1, rhs_end)
+            } else {
+              colon_i < 0 ||
+              cat_a_range_has_unproven_pkg_ref(toks, colon_i + 1, eq_i, env) ||
+              cat_a_range_has_type_in(toks, colon_i + 1, eq_i, let_non_closed_types) ||
+              cat_a_header_can_carry_raise(toks, colon_i + 1, eq_i, raise_bearing_types, false) ||
+              cat_a_type_has_wildcard(toks, colon_i + 1, eq_i) ||
+              cat_a_header_can_carry_raise(toks, eq_i + 1, rhs_end, raise_bearing_types, false)
+            }
             if may_hold_raise {
               raise_let_nodes[nid] = true
               can_bridge_backward[nid] = true
             }
           }
           let mentions : Map[String, Bool] = Map()
-          let has_c = cat_a_scan_catch_and_mentions(toks, i, rhs_end, mentions)
+          let has_c = cat_a_scan_catch_and_mentions(toks, i, rhs_end, mentions, cfg, env, false, forbidden_json_methods, Map(), true)
           node_mentions[nid] = mentions
           if has_c {
             can_catch_nodes[nid] = true
@@ -4101,8 +4884,12 @@ fn cat_a_collect_test_body_bare_raise_edits(
   pkg_raise_fns : Map[String, Bool],
   cat_a_rejected : Map[String, Bool],
   pkg_raise_method_names : Map[String, Bool],
+  forbidden_json_methods : Map[String, Bool],
+  known_arrays : Map[String, Bool],
+  refail_shadowed : Bool,
   edits : Array[(Int, Int, String)],
 ) -> Unit {
+  let eff_refail_shadowed = refail_shadowed || cat_a_body_shadows_refail(toks, body_s, body_e)
   let mut k = body_s
   while k < body_e {
     let kt = toks[k]
@@ -4131,13 +4918,27 @@ fn cat_a_collect_test_body_bare_raise_edits(
         }
       }
     }
+    // Re-fail-only test wrapper `try <expr> catch { <all arms fail/abort/panic> }` inside a
+    // catch-unreachable private test node: unwrap to `<expr>`.
+    if is_kw_or_id(kt, "try") {
+      match cat_a_match_refail_only_try_catch(toks, k, body_e, eff_refail_shadowed) {
+        Some((catch_i, catch_rb)) => {
+          edits.push((toks[k].start_byte, toks[k + 1].start_byte, ""))
+          edits.push((toks[catch_i - 1].end_byte, toks[catch_rb].end_byte, ""))
+          cat_a_collect_test_body_bare_raise_edits(toks, k + 1, catch_i, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, known_arrays, eff_refail_shadowed, edits)
+          k = catch_rb + 1
+          continue
+        }
+        None => ()
+      }
+    }
     // Bare-`raise` closure `fn(...) [-> R] raise { ... }` inside a catch-unreachable test node.
     if kt.kind == TokenKind::Keyword && kt.raw == "fn" {
       match cat_a_parse_anon_bare_raise_closure(toks, k, body_e) {
         Some((rk, clb, crb)) => {
-          if cat_a_body_allows_test_panic(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names) {
+          if cat_a_body_allows_test_panic(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, Map(), eff_refail_shadowed) {
             edits.push((toks[rk - 1].end_byte, toks[rk].end_byte, ""))
-            cat_a_collect_test_body_bare_raise_edits(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
+            cat_a_collect_test_body_bare_raise_edits(toks, clb + 1, crb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, Map(), eff_refail_shadowed, edits)
           }
           k = crb + 1
           continue
@@ -4179,7 +4980,8 @@ pub fn preprocess_test_helper_raises_with_env(
     return (sources, Map())
   }
 
-  let (catch_reachable_nodes, catch_reachable_names) = cat_a_compute_catch_reachability(sources, all_toks)
+  let (forbidden_json_methods, pkg_shadows_refail) = cat_a_collect_pkg_method_and_refail_info(sources, all_toks, env)
+  let (catch_reachable_nodes, catch_reachable_names) = cat_a_compute_catch_reachability(sources, all_toks, cfg, env)
 
   let pkg_raise_fns : Map[String, Bool] = Map()
   let pkg_raise_method_names : Map[String, Bool] = Map()
@@ -4209,6 +5011,8 @@ pub fn preprocess_test_helper_raises_with_env(
             let rb = find_matching_delim(toks, lb)
             let fn_nid = "fn:" + fi.to_string() + ":" + i.to_string()
             let fn_locals = cat_a_collect_local_bindings(toks, op, cp, lb, rb)
+            let fn_known_arrays = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+            let fn_refail_shadowed = pkg_shadows_refail || cat_a_body_shadows_refail(toks, i, rb + 1)
             let callees : Array[String] = []
             let mcallees : Array[String] = []
             let mut k = lb + 1
@@ -4230,8 +5034,37 @@ pub fn preprocess_test_helper_raises_with_env(
                 sk = sk + 1
               }
             }
+            let skip_refail_catch : Map[Int, Int] = Map()
             while k < rb {
+              match skip_refail_catch.get(k) {
+                Some(jump_to) => {
+                  k = jump_to
+                  continue
+                }
+                None => ()
+              }
               let kt = toks[k]
+              if kt.kind == TokenKind::PkgRef || is_kw_or_id(kt, "try") {
+                match cat_a_match_pure_json_parse_catch(toks, k, lb + 1, rb, cfg, env, forbidden_json_methods, fn_known_arrays) {
+                  Some(catch_lb) => {
+                    k = catch_lb
+                    continue
+                  }
+                  None => ()
+                }
+                if sf.is_test && !is_pub && !catch_reachable_nodes.contains(fn_nid) && is_kw_or_id(kt, "try") {
+                  match cat_a_match_refail_only_try_catch(toks, k, rb, fn_refail_shadowed) {
+                    Some((catch_i, catch_rb)) => {
+                      // Skip only the `try` keyword and `catch { ... }` suffix; keep scanning
+                      // all tokens inside `(k + 1, catch_i)` for callees, methods, and raises.
+                      skip_refail_catch[catch_i] = catch_rb + 1
+                      k = k + 1
+                      continue
+                    }
+                    None => ()
+                  }
+                }
+              }
               if is_kw_or_id(kt, "try") || is_kw_or_id(kt, "catch") {
                 body_err = true
               } else if is_kw_or_id(kt, "raise") && !allowed_inner_raise.contains(k) {
@@ -4275,7 +5108,7 @@ pub fn preprocess_test_helper_raises_with_env(
             let fn_key = sf.rel_path + "::" + fname
             if has_rp {
               if !is_pub && sf.is_test && op >= 0 && cp > op {
-                match cat_a_collect_bare_raise_params(toks, op, cp, lb, rb) {
+                match cat_a_collect_bare_raise_params(toks, op, cp, lb, rb, fn_refail_shadowed) {
                   Some(ridxs) => helper_param_raise_toks[fn_key] = ridxs
                   None => param_raises_ok = false
                 }
@@ -4469,7 +5302,9 @@ pub fn preprocess_test_helper_raises_with_env(
             }
             let fn_nid = "fn:" + fi.to_string() + ":" + i.to_string()
             if !is_pub && !cat_a_rejected.contains(fname) && !catch_reachable_nodes.contains(fn_nid) {
-              cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
+              let fn_ka = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+              let fn_rs = pkg_shadows_refail || cat_a_body_shadows_refail(toks, i, rb + 1)
+              cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, fn_ka, fn_rs, edits)
             }
             i = rb + 1
             continue
@@ -4484,7 +5319,9 @@ pub fn preprocess_test_helper_raises_with_env(
           let rb = find_matching_delim(toks, lb)
           let test_nid = "test:" + fi.to_string() + ":" + i.to_string()
           if !catch_reachable_nodes.contains(test_nid) {
-            cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, edits)
+            let t_ka = cat_a_collect_known_local_arrays(toks, i, rb + 1)
+            let t_rs = pkg_shadows_refail || cat_a_body_shadows_refail(toks, i, rb + 1)
+            cat_a_collect_test_body_bare_raise_edits(toks, lb + 1, rb, cfg, env, pkg_raise_fns, cat_a_rejected, pkg_raise_method_names, forbidden_json_methods, t_ka, t_rs, edits)
           }
           i = rb + 1
           continue
