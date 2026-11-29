@@ -157,6 +157,55 @@ fn loop_iterable_private_copy(
   if uses > 0 { -1 } else { status }
 }
 
+///| Classify the header immediately preceding block `{` at `o` (inside `body_open`):
+///| returns `(kind, kw_idx, in_idx)` where `kind` is `"for"`, `"fn"`, or `""`.
+///| Handles multiline balanced parentheses/brackets/braces and inline block expressions in `for` headers.
+fn find_block_header_kind(tokens : Array[Token], o : Int, body_open : Int) -> (String, Int, Int) {
+  let mut h = o - 1
+  let mut d = 0
+  let mut saw_in = false
+  let mut in_i = -1
+  let mut kind = ""
+  while h > body_open {
+    let hk = tokens[h].kind
+    if hk == TokenKind::RBrace && d == 0 {
+      if tokens[h].newline_before {
+        break
+      }
+      let ob = find_open_before(tokens, h, body_open)
+      if ob <= body_open {
+        break
+      }
+      h = ob - 1
+      continue
+    }
+    if hk == TokenKind::RParen || hk == TokenKind::RBracket || hk == TokenKind::RBrace {
+      d = d + 1
+    } else if hk == TokenKind::LParen || hk == TokenKind::LBracket || hk == TokenKind::LBrace {
+      if d == 0 {
+        break
+      }
+      d = d - 1
+    } else if d == 0 && tokens[h].raw == "in" {
+      saw_in = true
+      in_i = h
+    } else if d == 0 && tokens[h].raw == "for" {
+      if saw_in {
+        kind = "for"
+      }
+      break
+    } else if d == 0 && tokens[h].raw == "fn" {
+      kind = "fn"
+      break
+    } else if d == 0 && tokens[h].newline_before && (tokens[h].raw == "let" || tokens[h].raw == "if" ||
+      tokens[h].raw == "while" || tokens[h].raw == "match" || tokens[h].raw == "else") {
+      break
+    }
+    h = h - 1
+  }
+  (kind, h, in_i)
+}
+
 ///| Why the block structure around token `idx` (inside the function body `(body_open, body_close)`) iterates a
 ///| buffer snapshot -- a `for .. in` body (unless over a private copy) or a closure handed to an iteration helper --
 ///| or "".
@@ -174,50 +223,7 @@ fn iteration_scope_reason(
     if o < 0 || o <= body_open {
       break
     }
-    // Header of this block: walk back over its statement to find `for .. in` or `fn(..)`; a block expression in
-    // the header (`for x in if c { xs } else { ys } {`) is stepped over as a unit.
-    let mut h = o - 1
-    let mut d = 0
-    let mut saw_in = false
-    let mut in_i = -1
-    let mut kind = ""
-    while h > body_open {
-      let hk = tokens[h].kind
-      if hk == TokenKind::RBrace && d == 0 {
-        if tokens[h].newline_before {
-          break
-        }
-        let ob = find_open_before(tokens, h, body_open)
-        if ob <= body_open {
-          break
-        }
-        h = ob - 1
-        continue
-      }
-      if hk == TokenKind::RParen || hk == TokenKind::RBracket || hk == TokenKind::RBrace {
-        d = d + 1
-      } else if hk == TokenKind::LParen || hk == TokenKind::LBracket || hk == TokenKind::LBrace {
-        if d == 0 {
-          break
-        }
-        d = d - 1
-      } else if d == 0 && tokens[h].raw == "in" {
-        saw_in = true
-        in_i = h
-      } else if d == 0 && tokens[h].raw == "for" {
-        if saw_in {
-          kind = "for"
-        }
-        break
-      } else if d == 0 && tokens[h].raw == "fn" {
-        kind = "fn"
-        break
-      } else if d == 0 && tokens[h].newline_before && (tokens[h].raw == "let" || tokens[h].raw == "if" ||
-        tokens[h].raw == "while" || tokens[h].raw == "match" || tokens[h].raw == "else") {
-        break
-      }
-      h = h - 1
-    }
+    let (kind, h, in_i) = find_block_header_kind(tokens, o, body_open)
     // A loop over something that cannot be the private array (`private_names`: its names) reads another buffer.
     let other = private_names.length() > 0 && kind == "for" && !span_mentions(tokens, in_i + 1, o, private_names)
     if kind == "for" && !other {
@@ -1758,10 +1764,11 @@ fn iter_flat_map_consumed_outer_end(
     return -1
   }
   let fm_rp = crb + 1
-  if !iter_chain_is_consumed(tokens, fm_rp) && !iter_is_consumed_argument(tokens, fm_lp - 2, fm_rp) {
+  if !iter_chain_is_consumed(tokens, fm_rp) {
     return -1
   }
   let mut oc = fm_rp
+  let mut saw_terminal = false
   while oc + 3 < body_close && tokens[oc + 1].kind == TokenKind::Dot && tokens[oc + 2].kind == TokenKind::Ident &&
   tokens[oc + 3].kind == TokenKind::LParen {
     let om = tokens[oc + 2].raw
@@ -1770,8 +1777,12 @@ fn iter_flat_map_consumed_outer_end(
       return -1
     }
     if is_terminal_iter_consumer(om) {
+      saw_terminal = true
       break
     }
+  }
+  if !saw_terminal {
+    return -1
   }
   oc
 }
@@ -3408,38 +3419,33 @@ fn shrink_record_call_in_iter_scopes(
   let fn_name = ts[call_t].raw
   let reason = "it is called inside an iteration (line " + ts[call_t].line.to_string() + ")"
   let active_gen = enclosing_fn_generic_params(ts, bo)
+  // Mirror `iteration_scope_reason` scope-for-scope: EVERY enclosing `for .. in` or `fn(...)`
+  // iteration callback must be accounted for individually (proven safe, recorded with a ground
+  // array type, or marked `iter_fn_unknown` fail-closed).
   let mut b = call_t
-  let mut saw_for_scope = false
   while true {
     let o = enclosing_open(ts, b, bo, TokenKind::LBrace)
     if o < 0 || o <= bo {
       break
     }
     let close = find_matching_delim(ts, o)
-    // Check if `{` opens a `for .. in <iterable> {` loop
-    let mut h = o - 1
-    let mut in_i = -1
-    while h > bo && !ts[h].newline_before {
-      if ts[h].raw == "in" { in_i = h }
-      if ts[h].raw == "for" { break }
-      h = h - 1
-    }
-    if h > bo && ts[h].raw == "for" && in_i > h {
-      saw_for_scope = true
+    let (kind, kw_i, in_i) = find_block_header_kind(ts, o, bo)
+    if kind == "for" {
       let mut tail_i = o - 1
       if tail_i >= 3 && ts[tail_i].kind == TokenKind::RParen && ts[tail_i - 1].kind == TokenKind::LParen &&
       (ts[tail_i - 2].raw == "iter" || ts[tail_i - 2].raw == "iter2" || ts[tail_i - 2].raw == "rev_iter") &&
       ts[tail_i - 3].kind == TokenKind::Dot {
         tail_i = tail_i - 4
       }
-      let is_private_or_lit = is_array_literal_end(ts, tail_i) ||
-      loop_iterable_private_copy(ts, bo, bc, in_i, o, pkg.array_fields) == 1
+      let is_private_or_lit = in_i > kw_i && in_i < o &&
+      (is_array_literal_end(ts, tail_i) ||
+        loop_iterable_private_copy(ts, bo, bc, in_i, o, pkg.array_fields) == 1)
       if !is_private_or_lit {
         let bsum = summarize_expr_span(mut_summary, ts, o + 1, close, bo, fcontent, qfi_opt, Map(), active_gen)
         if bsum.unknown || bsum.reaches_shrink {
           let ty_opt = match qfi_opt {
             Some(qfi) =>
-            if in_i + 1 <= tail_i {
+            if in_i > kw_i && in_i + 1 <= tail_i {
               qt_lookup_expr_span_ty(qfi, fcontent, ts[in_i + 1].start_byte, ts[tail_i].end_byte, true)
             } else {
               None
@@ -3449,58 +3455,54 @@ fn shrink_record_call_in_iter_scopes(
           shrink_record_iter_fn(pkg, fn_name, reason, ty_opt, pkg.declared_types, active_gen)
         }
       }
+    } else if kind == "fn" {
+      let op = enclosing_open(ts, kw_i, bo, TokenKind::LParen)
+      if op > 0 {
+        let callee_i = op - 1
+        let callee = ts[callee_i].raw
+        let via_compat = callee_i >= 2 && ts[callee_i - 1].kind == TokenKind::ColonColon &&
+        ts[callee_i - 2].raw == "mbt_compat"
+        if via_compat || is_iteration_callee(callee) {
+          let mut ty_opt : Option[String] = None
+          if !via_compat && callee_i >= 1 && ts[callee_i].kind == TokenKind::Ident &&
+          ts[callee_i - 1].kind == TokenKind::Dot && is_iteration_callee(callee) {
+            let mut chain_dot = callee_i - 1
+            if chain_dot >= 4 && ts[chain_dot - 1].kind == TokenKind::RParen && ts[chain_dot - 2].kind == TokenKind::LParen &&
+            (ts[chain_dot - 3].raw == "iter" || ts[chain_dot - 3].raw == "iter2" || ts[chain_dot - 3].raw == "rev_iter") &&
+            ts[chain_dot - 4].kind == TokenKind::Dot {
+              chain_dot = chain_dot - 4
+            }
+            let rs = receiver_path_start_token(ts, chain_dot - 1)
+            let rsb = if rs >= 0 { ts[rs].start_byte } else { -1 }
+            ty_opt = match qfi_opt {
+              Some(qfi) => qt_lookup_receiver_ty_at_op(qfi, fcontent, ts[chain_dot + 1].start_byte, rsb, -1, true)
+              None => None
+            }
+          } else if via_compat &&
+          (callee == "arr_each" || callee == "arr_eachi" || callee == "arr_rev_each" ||
+            callee == "arr_map" || callee == "arr_mapi" || callee == "arr_filter" ||
+            callee == "arr_filter_map" || callee == "arr_fold" || callee == "arr_any" ||
+            callee == "arr_all" || callee == "arr_find_first" || callee == "arr_search_by" ||
+            callee == "arr_retain" || callee == "arr_sort_by" || callee == "arr_sort_by_key" ||
+            callee == "arr_dedup") {
+            let cp = find_matching_delim(ts, op)
+            let a0_e = first_arg_end_token(ts, op + 1, cp)
+            ty_opt = match qfi_opt {
+              Some(qfi) =>
+              if a0_e >= op + 1 && a0_e < cp {
+                qt_lookup_expr_span_ty(qfi, fcontent, ts[op + 1].start_byte, ts[a0_e].end_byte, true)
+              } else {
+                None
+              }
+              None => None
+            }
+          }
+          // Any other `mbt_compat::*` or iteration callee keeps `ty_opt = None` -> `iter_fn_unknown` (fail-closed).
+          shrink_record_iter_fn(pkg, fn_name, reason, ty_opt, pkg.declared_types, active_gen)
+        }
+      }
     }
     b = o
-  }
-  // Check for non-`for` enclosing iteration scopes (e.g. `.each(fn(...) { ... })`, `.map(...)`, `.iter().any(...)`).
-  // Check whether any enclosing closure is passed to an iteration callee; if so, record conservatively.
-  let mut p = call_t
-  while true {
-    let op = enclosing_open(ts, p, bo, TokenKind::LParen)
-    if op < 0 || op <= bo {
-      break
-    }
-    if op >= 2 && ts[op - 1].kind == TokenKind::Ident && ts[op - 2].kind == TokenKind::Dot &&
-    is_iteration_callee(ts[op - 1].raw) {
-      let mut chain_dot = op - 2
-      // Walk back across `.iter().map(...)` to find the underlying receiver before `.iter()` if any.
-      if chain_dot >= 4 && ts[chain_dot - 1].kind == TokenKind::RParen && ts[chain_dot - 2].kind == TokenKind::LParen &&
-      (ts[chain_dot - 3].raw == "iter" || ts[chain_dot - 3].raw == "iter2" || ts[chain_dot - 3].raw == "rev_iter") &&
-      ts[chain_dot - 4].kind == TokenKind::Dot {
-        chain_dot = chain_dot - 4
-      }
-      let rs = receiver_path_start_token(ts, chain_dot - 1)
-      let rsb = if rs >= 0 { ts[rs].start_byte } else { -1 }
-      let ty_opt = match qfi_opt {
-        Some(qfi) => qt_lookup_receiver_ty_at_op(qfi, fcontent, ts[chain_dot + 1].start_byte, rsb, -1, true)
-        None => None
-      }
-      shrink_record_iter_fn(pkg, fn_name, reason, ty_opt, pkg.declared_types, active_gen)
-    } else if op >= 1 && ts[op - 1].kind == TokenKind::Ident &&
-    (ts[op - 1].raw == "arr_each" || ts[op - 1].raw == "arr_eachi" || ts[op - 1].raw == "arr_rev_each" ||
-      ts[op - 1].raw == "arr_map" || ts[op - 1].raw == "arr_mapi" || ts[op - 1].raw == "arr_filter" ||
-      ts[op - 1].raw == "arr_filter_map" || ts[op - 1].raw == "arr_fold" || ts[op - 1].raw == "arr_any" ||
-      ts[op - 1].raw == "arr_all" || ts[op - 1].raw == "arr_find_first" || ts[op - 1].raw == "arr_search_by" ||
-      ts[op - 1].raw == "arr_retain") {
-      let cp = find_matching_delim(ts, op)
-      let a0_e = first_arg_end_token(ts, op + 1, cp)
-      let ty_opt = match qfi_opt {
-        Some(qfi) =>
-        if a0_e >= op + 1 && a0_e < cp {
-          qt_lookup_expr_span_ty(qfi, fcontent, ts[op + 1].start_byte, ts[a0_e].end_byte, true)
-        } else {
-          None
-        }
-        None => None
-      }
-      shrink_record_iter_fn(pkg, fn_name, reason, ty_opt, pkg.declared_types, active_gen)
-    }
-    p = op
-  }
-  // Fallback safety net: if `iteration_scope_reason` flagged it but neither loop above matched, fail-closed.
-  if !saw_for_scope && !pkg.iter_fns.contains(fn_name) &&
-  iteration_scope_reason(ts, call_t, bo, bc, pkg.array_fields, Map()).length() > 0 {
-    shrink_record_iter_fn(pkg, fn_name, reason, None, pkg.declared_types, active_gen)
   }
 }
 
@@ -3589,8 +3591,20 @@ pub fn collect_shrink_pkg_tokens_with_summary(
       if tk.raw == "for" && (tk.kind == TokenKind::Keyword || tk.kind == TokenKind::Ident) {
         let mut j = t + 1
         let mut in_i = -1
-        while j < n && ts[j].kind != TokenKind::LBrace && !ts[j].newline_before {
-          if ts[j].raw == "in" {
+        let mut fd = 0
+        while j < n {
+          let jk = ts[j].kind
+          if fd == 0 && jk == TokenKind::LBrace {
+            break
+          }
+          if fd == 0 && ts[j].newline_before {
+            break
+          }
+          if jk == TokenKind::LParen || jk == TokenKind::LBracket || jk == TokenKind::LBrace {
+            fd = fd + 1
+          } else if jk == TokenKind::RParen || jk == TokenKind::RBracket || jk == TokenKind::RBrace {
+            if fd > 0 { fd = fd - 1 }
+          } else if fd == 0 && ts[j].raw == "in" {
             in_i = j
           }
           j = j + 1

@@ -54,7 +54,10 @@ test "tail7-1: nested bare-raise fn type stripped in private test annotations; p
     SourceFile::{ rel_path: "lib.mbt", content: prod_src, is_test: false },
   ]
   let prod_res = transpile_package(prod_files, empty_api_map(), default_recipes(), [], [], default_options(), [], false, noop_check)
-  assert_true(prod_res.diagnostics.length() > 0 || str_has(prod_res.files[0].content, "raise"), "production bare fn-type raise must remain fail-closed")
+  assert_true(
+    str_has(prod_res.files[0].content, "Array[(Int) -> Unit raise]"),
+    "production nested bare fn-type raise must remain verbatim fail-closed:\n" + prod_res.files[0].content,
+  )
 }
 
 test "tail7-2: postfix ? receiver, flat_map inner iter, mutation_summary collect & tuple eq, and disjoint iter_fns shrink_to_fit" {
@@ -358,4 +361,138 @@ test "tail7-4b: pattern-shadowed fail in raising helper stays wrapped in Ok" {
   let res = transpile_package([SourceFile::{ rel_path: "f_wbtest.mbt", content: src, is_test: true }], empty_api_map(), default_recipes(), [], [], opts, [], false, noop_check)
   let out = res.files[0].content
   assert_true(str_has(out, "{ Ok({"), "pattern-shadowed fail must stay wrapped in Ok:\n" + out)
+}
+
+test "tail7-r2: flat_map zip/filter mutation, multiline for & compat sort_by shrink_to_fit, closure param guards, multiline hetero JSON" {
+  // 1. P0-3 negative: `.zip(xs.iter().flat_map(fn(p) { p.iter() })).each(fn(_) { a.clear() })` MUST fail closed.
+  let zip_fm_src =
+  "fn bad_zip(ys : Array[Int], xs : Array[Array[Int]], a : Array[Int]) -> Unit {\n" +
+  "  ys.iter().zip(xs.iter().flat_map(fn(p) { p.iter() })).each(fn(_) { a.clear() })\n" +
+  "}\n"
+  let zip_toks = lex_moonbit(zip_fm_src)
+  let mut zip_inner_dot = -1
+  let mut zi = 1
+  while zi + 2 < zip_toks.length() - 1 {
+    if zip_toks[zi].kind == TokenKind::Dot && zip_toks[zi + 1].raw == "iter" && zip_toks[zi - 1].raw == "p" {
+      zip_inner_dot = zi
+      break
+    }
+    zi = zi + 1
+  }
+  assert_true(
+    zip_inner_dot > 0 && kept_iter_hazard(zip_toks, zip_inner_dot).length() > 0,
+    "zip(xs.iter().flat_map(fn(p) { p.iter() })).each(mut) must fail closed",
+  )
+
+  // 1b. P0-3 negative: `parts.iter().flat_map(fn(p) { p.iter() }).filter(fn(_x) { a.clear(); true }).collect()` MUST fail closed.
+  let flt_fm_src =
+  "fn bad_filter(parts : Array[Array[Int]], a : Array[Int]) -> Array[Int] {\n" +
+  "  parts.iter().flat_map(fn(p) { p.iter() }).filter(fn(_x) { a.clear(); true }).collect()\n" +
+  "}\n"
+  let flt_toks = lex_moonbit(flt_fm_src)
+  let mut flt_inner_dot = -1
+  let mut fi = 1
+  while fi + 2 < flt_toks.length() - 1 {
+    if flt_toks[fi].kind == TokenKind::Dot && flt_toks[fi + 1].raw == "iter" && flt_toks[fi - 1].raw == "p" {
+      flt_inner_dot = fi
+      break
+    }
+    fi = fi + 1
+  }
+  assert_true(
+    flt_inner_dot > 0 && kept_iter_hazard(flt_toks, flt_inner_dot).length() > 0,
+    "flat_map(fn(p) { p.iter() }).filter(mut).collect() must fail closed",
+  )
+
+  // 2. P1 negative: (a) multiline `for f in pick(\n view,\n ) { self.g1() }` nested inside `for _x in [1, 2]`
+  //    AND (b) `mbt_compat::arr_sort_by` callback calling `self.g2()` must EACH record `iter_fn_unknown` independently.
+  let ml_shrink_src =
+  "struct Foo { x : Int }\n" +
+  "struct S { ints : Array[Int], foos : Array[Foo] }\n" +
+  "fn pick(xs : Array[Foo]) -> Array[Foo] { xs }\n" +
+  "fn S::g1(self : S) -> Unit { self.foos.shrink_to_fit() }\n" +
+  "fn S::g2(self : S) -> Unit { self.foos.shrink_to_fit() }\n" +
+  "fn S::b(self : S, view : Array[Foo]) -> Unit {\n" +
+  "  for _x in [1, 2] {\n" +
+  "    for f in pick(\n" +
+  "      view,\n" +
+  "    ) { self.g1() }\n" +
+  "  }\n" +
+  "}\n" +
+  "fn S::c(self : S, view : Array[Foo]) -> Unit {\n" +
+  "  mbt_compat::arr_sort_by(view, fn(_a, _b) { self.g2(); 0 })\n" +
+  "}\n"
+  let ml_toks = lex_moonbit(ml_shrink_src)
+  let ml_ms = collect_pkg_mutation_summary([ml_toks], ["s.pion"], [ml_shrink_src], empty_pkg_query_types(), Map(), Map())
+  let ml_spkg = collect_shrink_pkg_tokens_with_summary([ml_toks], ["s.pion"], [ml_shrink_src], empty_pkg_query_types(), ml_ms)
+  assert_true(ml_spkg.iter_fns.contains("g1") && ml_spkg.iter_fn_unknown.contains("g1"), "multiline for inside literal for must mark g1 iter_fn_unknown")
+  assert_true(ml_spkg.iter_fns.contains("g2") && ml_spkg.iter_fn_unknown.contains("g2"), "mbt_compat::arr_sort_by callback must mark g2 iter_fn_unknown")
+
+  // 3. P0-2 guards for `stage_b_infer_closure_param_from_qfi`:
+  //    positive Strategy 1 (unique unshadowed concrete callee), negative generic callee, negative shadowed callee, negative direct call.
+  let cp_src =
+  "fn apply_int(cb : (Int) -> Int) -> Int { cb(1) }\n" +
+  "fn apply_gen[T](cb : (T) -> Unit) -> Unit { let _ = cb }\n" +
+  "fn ok_case() -> Int {\n" +
+  "  let f = fn(k) { k + 1 }\n" +
+  "  apply_int(f)\n" +
+  "}\n" +
+  "fn gen_case() -> Unit {\n" +
+  "  let f = fn(k) { let _ = k }\n" +
+  "  apply_gen(f)\n" +
+  "}\n" +
+  "fn shadow_callee_case() -> Unit {\n" +
+  "  let apply_int = fn(_x : (String) -> Int) -> Int { 0 }\n" +
+  "  let f = fn(k) { let _ = k; 0 }\n" +
+  "  let _ = apply_int(f)\n" +
+  "}\n" +
+  "fn direct_call_case() -> Int {\n" +
+  "  let g = fn(k) { k + 1 }\n" +
+  "  g(2147483647)\n" +
+  "}\n"
+  let cp_lines = cp_src.split("\n")
+  let cp_toks = lex_moonbit(cp_src)
+  let cp_files = [GeneratedFile::{ rel_path: "cp.pion", content: cp_src, source_file: "cp.mbt", anchors: [] }]
+  let cp_tok_map : Map[String, Array[Token]] = Map()
+  cp_tok_map["cp.pion"] = cp_toks
+  let empty_qfi = QtFileIndex::{
+    rel_path: "cp.pion",
+    exprs: [],
+    calls: [],
+    by_op_byte: Map(),
+    by_span: Map(),
+    calls_by_op: Map(),
+    interp_holes: [],
+    for_iters: [],
+  }
+  let k_col_ok = cp_lines[3].index_of("(k)") + 2
+  let (ok_li, ok_ln) = stage_b_infer_closure_param_from_qfi(cp_lines, 3, k_col_ok, "cannot infer type for closure parameter `k`", cp_src, cp_toks, empty_qfi, cp_files, cp_tok_map)
+  assert_true(ok_li == 3 && str_has(ok_ln, "let f = fn(k : Int)"), "concrete unique callee infers k : Int: " + ok_ln)
+  let k_col_gen = cp_lines[7].index_of("(k)") + 2
+  let (gen_li, _) = stage_b_infer_closure_param_from_qfi(cp_lines, 7, k_col_gen, "cannot infer type for closure parameter `k`", cp_src, cp_toks, empty_qfi, cp_files, cp_tok_map)
+  assert_true(gen_li == -1, "generic callee [T] must NOT leak T onto closure param")
+  let k_col_sh = cp_lines[12].index_of("(k)") + 2
+  let (sh_li, _) = stage_b_infer_closure_param_from_qfi(cp_lines, 12, k_col_sh, "cannot infer type for closure parameter `k`", cp_src, cp_toks, empty_qfi, cp_files, cp_tok_map)
+  assert_true(sh_li == -1, "locally shadowed callee must NOT infer closure param from top-level fn")
+  let k_col_dir = cp_lines[16].index_of("(k)") + 2
+  let (dir_li, _) = stage_b_infer_closure_param_from_qfi(cp_lines, 16, k_col_dir, "cannot infer type for closure parameter `k`", cp_src, cp_toks, empty_qfi, cp_files, cp_tok_map)
+  assert_true(dir_li == -1, "direct g(2147483647) call must NOT annotate k")
+
+  // 4. P2 regressions: multiline hetero JSON preserves line count; typed `__mbt_pairs_*` skips annotation `[`.
+  let ml_json = "  let arr = [\n    \"a\",\n    true,\n  ]"
+  let ml_jtoks = lex_moonbit(ml_json)
+  let ml_jcol = ml_json.index_of("[") + 1
+  match stage_b_rewrite_hetero_json_array(ml_json, ml_jcol, "String", "Bool", ml_json, ml_jtoks, 1, None) {
+    Some(rw) => {
+      assert_eq(rw.split("\n").length(), ml_json.split("\n").length())
+      assert_true(str_has(rw, "mbt_compat::MbtJson::string(\"a\")") && str_has(rw, "mbt_compat::MbtJson::boolean(true)"), "multiline hetero JSON wrapped: " + rw)
+    }
+    None => assert_true(false, "expected multiline hetero JSON rewrite")
+  }
+  let typed_pairs = "({ let __mbt_pairs_0 : Array[(String, Bool)] = [(\"ok\", true)]; mbt_compat::ordered_map_from_array(__mbt_pairs_0) })"
+  let tp_toks = lex_moonbit(typed_pairs)
+  match stage_b_wrap_json_elem_recursive(typed_pairs, tp_toks, 0, tp_toks.length() - 1, typed_pairs, 0, None) {
+    Some(rw) => assert_true(str_has(rw, "MbtJson::Object(mbt_compat::ordered_map_from_array([(\"ok\", mbt_compat::MbtJson::boolean(true))]))"), "typed __mbt_pairs_ wrapped cleanly: " + rw)
+    None => assert_true(false, "expected typed __mbt_pairs_ wrap")
+  }
 }
