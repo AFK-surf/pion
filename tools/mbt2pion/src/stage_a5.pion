@@ -348,6 +348,10 @@ fn find_receiver_start(tokens : Array[Token], end_idx : Int) -> Int {
   let mut cur = end_idx
   while cur >= 0 {
     let k = tokens[cur].kind
+    if k == TokenKind::Question && cur > 0 && !tokens[cur].newline_before {
+      cur = cur - 1
+      continue
+    }
     if k == TokenKind::RParen || k == TokenKind::RBracket {
       let close_k = k
       let open_k = if k == TokenKind::RParen { TokenKind::LParen } else { TokenKind::LBracket }
@@ -919,6 +923,46 @@ fn has_nested_ufcs_dispatch(tokens : Array[Token], start : Int, end : Int) -> Bo
   false
 }
 
+fn has_unresolved_ufcs_in_interp(
+  tokens : Array[Token],
+  tok_i : Int,
+  safe_offsets : Map[Int, Bool],
+  base_offset : Int,
+) -> Bool {
+  let tk = tokens[tok_i]
+  if !str_has(tk.raw, "__mbt_ufcs_dispatch") {
+    return false
+  }
+  let is_ml = tk.kind == TokenKind::InterpMultiline
+  let parts = split_interp_string(tk.raw, is_ml)
+  let mut part_off = tk.start_byte + (if is_ml { 2 } else { 1 })
+  for p in parts {
+    if !p.is_expr {
+      part_off = part_off + p.text.length()
+    } else {
+      let expr_start = part_off + 2
+      if str_has(p.text, "__mbt_ufcs_dispatch") {
+        let itoks = lex_moonbit(p.text)
+        let in_n = itoks.length() - 1
+        let mut ii = 0
+        while ii < in_n {
+          if itoks[ii].kind == TokenKind::Ident && itoks[ii].raw == "__mbt_ufcs_dispatch" &&
+          !safe_offsets.contains(base_offset + expr_start + itoks[ii].start_byte) {
+            return true
+          }
+          if (itoks[ii].kind == TokenKind::InterpString || itoks[ii].kind == TokenKind::InterpMultiline) &&
+          has_unresolved_ufcs_in_interp(itoks, ii, safe_offsets, base_offset + expr_start) {
+            return true
+          }
+          ii = ii + 1
+        }
+      }
+      part_off = part_off + 2 + p.text.length() + 1
+    }
+  }
+  false
+}
+
 ///| True iff `tokens[tok_i]` is an `InterpString`/`InterpMultiline` containing at least one
 ///| unresolved (not in `safe_offsets`) `__mbt_slice_{owned,borrow,ro_join,ro_show}` placeholder.
 fn has_unresolved_slice_in_interp(
@@ -1433,7 +1477,7 @@ fn instrument_probes_for_file_with_safe(
     let mut si = 0
     while si < n {
       if (tokens[si].kind == TokenKind::InterpString || tokens[si].kind == TokenKind::InterpMultiline) &&
-      (has_nested_ufcs_dispatch(tokens, si, si + 1) || has_unresolved_slice_in_interp(tokens, si, safe_offsets, base_offset)) {
+      (has_unresolved_ufcs_in_interp(tokens, si, safe_offsets, base_offset) || has_unresolved_slice_in_interp(tokens, si, safe_offsets, base_offset)) {
         slice_only_pass = true
         break
       }

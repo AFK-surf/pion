@@ -964,7 +964,8 @@ fn le_has_alias_attr(tokens : Array[Token], fn_idx : Int) -> Bool {
   false
 }
 
-///| Rewrite standalone `Error` type tokens to `st.failure_enum` inside a private test type span.
+///| Rewrite standalone `Error` type tokens to `st.failure_enum` and strip strictly bare
+///| function-type `raise` (`(...) -> Ret raise`) inside a private test type annotation span.
 fn le_rewrite_test_error_type(
   st : LeState,
   src : String,
@@ -975,21 +976,24 @@ fn le_rewrite_test_error_type(
   if s >= e {
     return ""
   }
-  if !st.is_test || st.in_pub_fn || st.suberror_names.contains("Error") || st.pkg_concrete_types.contains("Error") {
+  if !st.is_test || st.in_pub_fn {
     return src.slice(tokens[s].start_byte, tokens[e - 1].end_byte)
   }
+  let rewrite_err = !st.suberror_names.contains("Error") && !st.pkg_concrete_types.contains("Error")
   let edits : Array[(Int, Int, String)] = []
   let base_b = tokens[s].start_byte
   let mut k = s
   while k < e {
     let tk = tokens[k]
-    if tk.kind == TokenKind::UpperIdent && tk.raw == "Error" {
+    if rewrite_err && tk.kind == TokenKind::UpperIdent && tk.raw == "Error" {
       let prev_qual = k > s && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)
       let next_qual = k + 1 < e && tokens[k + 1].kind == TokenKind::ColonColon
       if !prev_qual && !next_qual {
         st.need_failure = true
         edits.push((tk.start_byte - base_b, tk.end_byte - base_b, st.failure_enum))
       }
+    } else if le_is_kw(tk, "raise") && k > s && cat_a_is_bare_fn_type_raise(tokens, k, s, e) {
+      edits.push((tokens[k - 1].end_byte - base_b, tk.end_byte - base_b, ""))
     }
     k = k + 1
   }
@@ -1194,11 +1198,30 @@ fn le_propagate_call(st : LeState, call_expr : String, call_err_ty : String, lin
         let ok_v = le_fresh_ident(st, "__mbt_ok_")
         return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(_) => " + le_emit_abort_call(st, "test raising call failed", line, col) + " })"
       }
-      if st.is_test && !st.in_pub_fn && st.in_test_block && st.frames.length() == 1 && call_err_ty == st.failure_enum {
-        let ok_v = le_fresh_ident(st, "__mbt_ok_")
-        let err_v = le_fresh_ident(st, "__mbt_err_")
-        st.need_failure = true
-        return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => " + le_emit_abort_expr(st, "(" + err_v + ").to_string()", line, col) + " })"
+      let mut has_try_ancestor = false
+      for fr in st.frames {
+        match fr {
+          LeFrame::TryBlk(_, _) => {
+            has_try_ancestor = true
+            break
+          }
+          _ => ()
+        }
+      }
+      let can_test_unwrap = st.is_test && !st.in_pub_fn && st.in_test_block && !has_try_ancestor &&
+      (st.frames.length() == 1 || st.allow_test_stdlib_abort)
+      if can_test_unwrap {
+        if call_err_ty == st.failure_enum {
+          let ok_v = le_fresh_ident(st, "__mbt_ok_")
+          let err_v = le_fresh_ident(st, "__mbt_err_")
+          st.need_failure = true
+          return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => " + le_emit_abort_expr(st, "(" + err_v + ").to_string()", line, col) + " })"
+        }
+        if call_err_ty == "__stdlib_err__" {
+          let ok_v = le_fresh_ident(st, "__mbt_ok_")
+          let err_v = le_fresh_ident(st, "__mbt_err_")
+          return "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => " + le_emit_abort_expr(st, "(" + err_v + ").to_string()", line, col) + " })"
+        }
       }
       le_unsup(st, line, col, "uncaught raising call outside raising function or `try`/`catch`")
       return call_expr
@@ -1637,23 +1660,73 @@ fn le_shadow_pat_idents(
   }
 }
 
-///| True iff the body `{ ... }` consists solely of a single top-level `raise ...` or `return ...`.
-fn le_body_always_exits(tokens : Array[Token], lb : Int, rb : Int) -> Bool {
-  let mut s = lb + 1
-  while s < rb && tokens[s].kind == TokenKind::Semi {
-    s = s + 1
+///| True iff the last top-level statement in `{ ... }` unconditionally exits via `raise ...`,
+///| `return ...`, or an unshadowed `fail(...)` call (which lowers to `return Err(...)`).
+fn le_body_always_exits(st : LeState, tokens : Array[Token], lb : Int, rb : Int) -> Bool {
+  let mut cur = lb + 1
+  let mut last_s = -1
+  let mut last_e = -1
+  let mut local_fail_shadowed = false
+  while cur < rb {
+    while cur < rb && tokens[cur].kind == TokenKind::Semi {
+      cur = cur + 1
+    }
+    if cur >= rb {
+      break
+    }
+    let stmt_s = cur
+    // Check for local top-level `let [mut] fail` / pattern `let (..., fail) = ...` or `fn fail` shadowing builtin `fail(...)`.
+    if tokens[stmt_s].kind == TokenKind::Keyword && tokens[stmt_s].raw == "let" {
+      let mut pi = stmt_s + 1
+      let mut pd = 0
+      while pi < rb {
+        let pk = tokens[pi].kind
+        if pd == 0 && (pk == TokenKind::Eq || pk == TokenKind::Colon || pk == TokenKind::Semi) {
+          break
+        }
+        if pk == TokenKind::Ident && tokens[pi].raw == "fail" &&
+        !(pi > stmt_s && (tokens[pi - 1].kind == TokenKind::Dot || tokens[pi - 1].kind == TokenKind::ColonColon)) {
+          local_fail_shadowed = true
+          break
+        }
+        pd = le_step_depth(pk, pd)
+        pi = pi + 1
+      }
+    } else if tokens[stmt_s].kind == TokenKind::Keyword && tokens[stmt_s].raw == "fn" &&
+    stmt_s + 1 < rb && tokens[stmt_s + 1].kind == TokenKind::Ident && tokens[stmt_s + 1].raw == "fail" {
+      local_fail_shadowed = true
+    }
+    let mut stmt_e = le_find_stmt_expr_end(tokens, stmt_s, rb)
+    if stmt_e <= stmt_s {
+      stmt_e = stmt_s + 1
+    }
+    last_s = stmt_s
+    last_e = stmt_e
+    cur = stmt_e
   }
-  if s >= rb {
+  if last_s < 0 {
     return false
   }
-  if !(le_is_kw(tokens[s], "raise") || (tokens[s].kind == TokenKind::Keyword && tokens[s].raw == "return")) {
-    return false
+  if le_is_kw(tokens[last_s], "raise") || (tokens[last_s].kind == TokenKind::Keyword && tokens[last_s].raw == "return") {
+    let mut k = last_e
+    while k < rb && tokens[k].kind == TokenKind::Semi {
+      k = k + 1
+    }
+    return k >= rb
   }
-  let mut k = le_find_stmt_expr_end(tokens, s + 1, rb)
-  while k < rb && tokens[k].kind == TokenKind::Semi {
-    k = k + 1
+  if !local_fail_shadowed && le_is_builtin_fail(st, tokens, last_s, lb + 1, rb) {
+    let cp = find_matching_delim(tokens, last_s + 1)
+    if cp > last_s + 1 && cp < rb {
+      let mut k = cp + 1
+      while k < rb && tokens[k].kind == TokenKind::Semi {
+        k = k + 1
+      }
+      if k >= rb {
+        return true
+      }
+    }
   }
-  k >= rb
+  false
 }
 
 ///| Check whether `t` can legally end a MoonBit expression (LL(1) predecessor grammar).
@@ -3102,13 +3175,14 @@ fn le_lower_call_args_for_fn(
               }
               st.frames.push(LeFrame::RaisingFn(eff_rty, st.failure_enum))
               let bt = le_lower_range(st, src, tokens, clb + 1, crb)
+              let always_exits = le_body_always_exits(st, tokens, clb, crb)
               let _ = st.frames.pop()
               let _ = st.lex_err_vars.pop()
               let _ = st.lex_raise_closures.pop()
               let _ = st.lex_var_types.pop()
               let tail_triv = tokens[crb].leading_trivia
               let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
-              let wrapped = if le_body_always_exits(tokens, clb, crb) {
+              let wrapped = if always_exits {
                 "{" + bt + tail_triv + "}"
               } else if eff_rty == "Unit" {
                 "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
@@ -3556,13 +3630,14 @@ fn le_lower_range(
                 }
                 st.frames.push(LeFrame::RaisingFn(eff_rty, canon_et))
                 let bt = le_lower_range(st, src, tokens, clb + 1, crb)
+                let always_exits = le_body_always_exits(st, tokens, clb, crb)
                 let _ = st.frames.pop()
                 let _ = st.lex_err_vars.pop()
                 let _ = st.lex_raise_closures.pop()
                 let _ = st.lex_var_types.pop()
                 let tail_triv = tokens[crb].leading_trivia
                 let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
-                let wrapped = if le_body_always_exits(tokens, clb, crb) {
+                let wrapped = if always_exits {
                   "{" + bt + tail_triv + "}"
                 } else if eff_rty == "Unit" {
                   "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
@@ -4885,7 +4960,7 @@ pub fn lower_checked_errors_with_env(
               let _ = st.frames.pop()
               let tail_triv = toks[rb].leading_trivia
               let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
-              let wrapped = if le_body_always_exits(toks, lb, rb) {
+              let wrapped = if le_body_always_exits(st, toks, lb, rb) {
                 "{" + bt + tail_triv + "}"
               } else if eff_rty == "Unit" {
                 "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
