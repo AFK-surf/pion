@@ -5643,6 +5643,33 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
       }
     }
   }
+  // Trailing 1-arg `.join(sep)` on a known array/iter receiver produces `String`
+  // (e.g. `Array::makei(...).join("\n")`, `nums.join(",")`; never 0-arg `handle.join()`).
+  if end - start >= 6 && tokens[end - 1].kind == TokenKind::RParen {
+    let lp_j = find_matching_open_delim(tokens, end - 1)
+    if lp_j >= start + 3 && lp_j + 1 < end - 1 &&
+    tokens[lp_j - 1].kind == TokenKind::Ident && tokens[lp_j - 1].raw == "join" &&
+    tokens[lp_j - 2].kind == TokenKind::Dot {
+      let recv_e = lp_j - 2
+      let recv_is_arr_or_iter = (recv_e > start && tokens[start].kind == TokenKind::LBracket && find_matching_delim(tokens, start) == recv_e - 1) ||
+      (recv_e >= start + 4 && tokens[start].kind == TokenKind::UpperIdent && tokens[start].raw == "Array" &&
+        tokens[start + 1].kind == TokenKind::ColonColon) ||
+      (recv_e >= start + 4 && tokens[recv_e - 1].kind == TokenKind::RParen && {
+        let rlp = find_matching_open_delim(tokens, recv_e - 1)
+        rlp >= start + 2 && tokens[rlp - 2].kind == TokenKind::Dot && tokens[rlp - 1].kind == TokenKind::Ident &&
+        (tokens[rlp - 1].raw == "split" || tokens[rlp - 1].raw == "map" || tokens[rlp - 1].raw == "filter" ||
+          tokens[rlp - 1].raw == "filter_map" || tokens[rlp - 1].raw == "iter" || tokens[rlp - 1].raw == "to_array")
+      })
+      if recv_is_arr_or_iter {
+        return "String"
+      }
+      let recv_ty = infer_simple_expr_type(ctx, tokens, start, recv_e).trim()
+      if recv_ty.starts_with("Array[") || recv_ty.starts_with("ArrayView[") ||
+      recv_ty.starts_with("FixedArray[") || recv_ty.starts_with("Iter[") {
+        return "String"
+      }
+    }
+  }
   // Bare local call `foo(...)`: lexical local variable/closure shadows any package-level `fn foo`
   if t.kind == TokenKind::Ident && start + 1 < end &&
   tokens[start + 1].kind == TokenKind::LParen && find_matching_delim(tokens, start + 1) == end - 1 {
@@ -6598,6 +6625,12 @@ fn infer_closure_param_type_from_body(
           if lpts.length() > 0 {
             pts = lpts
           }
+        } else if ctx.cur_is_blackbox && ctx.symtab.blackbox_fn_param_types.contains(callee) {
+          callee_lookup = callee
+          match ctx.symtab.blackbox_fn_param_types.get(callee) {
+            Some(p) => pts = p
+            None => ()
+          }
         } else if ctx.symtab.local_fn_names.contains(callee) {
           callee_lookup = callee
           match ctx.symtab.fn_param_types.get(callee) {
@@ -6638,7 +6671,12 @@ fn infer_closure_param_type_from_body(
       }
       // Reject if `ty` references any generic type parameter of the callee.
       let ty = pts[arg_idx + off].1.trim()
-      match ctx.symtab.fn_type_params.get(callee_lookup) {
+      let callee_tps_opt = if ctx.cur_is_blackbox && ctx.symtab.blackbox_fn_type_params.contains(callee_lookup) {
+        ctx.symtab.blackbox_fn_type_params.get(callee_lookup)
+      } else {
+        ctx.symtab.fn_type_params.get(callee_lookup)
+      }
+      match callee_tps_opt {
         Some(ctps) =>
         if ctps.length() > 0 {
           let cset : Map[String, Bool] = Map()
@@ -6659,6 +6697,41 @@ fn infer_closure_param_type_from_body(
         return ""
       }
       found = ty
+    } else if tk.kind == TokenKind::Ident && tk.raw == pname &&
+    !(j > body_s && (tokens[j - 1].kind == TokenKind::Dot || tokens[j - 1].kind == TokenKind::ColonColon)) &&
+    !(j + 1 < body_e && (tokens[j + 1].kind == TokenKind::Dot || tokens[j + 1].kind == TokenKind::LParen || tokens[j + 1].kind == TokenKind::LBracket)) {
+      // Infer `pname` from direct `pname == other` / `other == pname` / `!=` where `other` is a
+      // plain known-typed outer variable or primitive literal (e.g. `fn(h) { if h == old { ... } }`).
+      let mut eq_other_i = -1
+      if j + 2 < body_e && (tokens[j + 1].kind == TokenKind::EqEq || tokens[j + 1].kind == TokenKind::BangEq) &&
+      !(j + 3 < body_e && (tokens[j + 3].kind == TokenKind::Dot || tokens[j + 3].kind == TokenKind::LParen || tokens[j + 3].kind == TokenKind::LBracket)) {
+        eq_other_i = j + 2
+      } else if j >= body_s + 2 && (tokens[j - 1].kind == TokenKind::EqEq || tokens[j - 1].kind == TokenKind::BangEq) &&
+      !(j >= body_s + 3 && (tokens[j - 3].kind == TokenKind::Dot || tokens[j - 3].kind == TokenKind::ColonColon)) {
+        eq_other_i = j - 2
+      }
+      if eq_other_i > body_s && eq_other_i < body_e {
+        let ot = tokens[eq_other_i]
+        // Only infer from non-polymorphic `Bool` literals or known-typed outer variables
+        // (MoonBit numeric/string literals are target-typed, e.g. `Int64`/`Byte`/`StringView`).
+        let oty = if ot.kind == TokenKind::Keyword && (ot.raw == "true" || ot.raw == "false") {
+          "Bool"
+        } else if ot.kind == TokenKind::Ident && ot.raw != pname && !own_names.contains(ot.raw) &&
+        !closure_body_binds_name(tokens, body_s, body_e, ot.raw) {
+          match lookup_scope_var(ctx, rename_keyword_ident(ot.raw)) {
+            Some(sv) => sv.ty.trim()
+            None => ""
+          }
+        } else {
+          ""
+        }
+        if oty.length() > 0 && is_simple_closure_param_type(ctx, oty) {
+          if found.length() > 0 && found != oty {
+            return ""
+          }
+          found = oty
+        }
+      }
     }
     j = j + 1
   }
@@ -6828,13 +6901,17 @@ fn annotate_untyped_closure_params(
   p_str : String,
   p_tys : Array[String],
 ) -> (String, Array[String]) {
-  // Only a closure bound by an unannotated `let name = fn(...)` has nothing Pion could infer it from; a closure in
-  // argument/field/return position gets its parameter types from the expected function type.
+  // Only a closure bound by an unannotated `let name = fn(...)` or wrapped in `Some(fn(...))` / `Ok(fn(...))` /
+  // `Err(fn(...))` without an expected function type has nothing Pion could infer it from; a closure in direct
+  // call-argument/field/return position gets its parameter types from the expected function type.
   let fn_i = open_p - 1
   let is_let_init = fn_i >= 3 && tokens[fn_i - 1].kind == TokenKind::Eq && tokens[fn_i - 2].kind == TokenKind::Ident &&
   tokens[fn_i - 3].kind == TokenKind::Keyword &&
   (tokens[fn_i - 3].raw == "let" || (tokens[fn_i - 3].raw == "mut" && fn_i >= 4 && tokens[fn_i - 4].raw == "let"))
-  if !is_let_init || str_has(current_expected_type(ctx), "->") {
+  let is_opt_res_wrap = fn_i >= 2 && tokens[fn_i - 1].kind == TokenKind::LParen &&
+  tokens[fn_i - 2].kind == TokenKind::UpperIdent &&
+  (tokens[fn_i - 2].raw == "Some" || tokens[fn_i - 2].raw == "Ok" || tokens[fn_i - 2].raw == "Err")
+  if !(is_let_init || is_opt_res_wrap) || str_has(current_expected_type(ctx), "->") {
     return (p_str, p_tys)
   }
   // Locate the body `{ ... }` after an optional `-> Ret`.
@@ -8429,12 +8506,14 @@ fn lower_call_args(
   }
 
   if needs_loc && !has_explicit_loc {
-    let rel = if ctx.opts.src_prefix.length() > 0 {
-      ctx.opts.src_prefix + "/" + file
+    let (sp_path, mod_sfx) = split_src_prefix_module(ctx.opts.src_prefix)
+    let sp_clean = if sp_path.ends_with("/") { sp_path.slice(0, sp_path.length() - 1) } else { sp_path }
+    let rel = if sp_clean.length() > 0 {
+      sp_clean + "/" + file
     } else {
       file
     }
-    let loc_lit = "\"" + rel + ":" + call_line.to_string() + ":" + call_col.to_string() + "\""
+    let loc_lit = "\"" + rel + ":" + call_line.to_string() + ":" + call_col.to_string() + mod_sfx + "\""
     lowered_args.push("loc=" + loc_lit)
     arg_labels.push("loc")
     arg_vals.push(loc_lit)
@@ -11953,7 +12032,8 @@ fn lower_one_token_or_form(
       let mut rd = 0
       while r_end < end {
         let rk = tokens[r_end].kind
-        if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::RBrace || rk == TokenKind::RParen || rk == TokenKind::Semi) {
+        if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::RBrace || rk == TokenKind::RParen || rk == TokenKind::Semi ||
+          is_kw_or_id(tokens[r_end], "raise") || is_kw_or_id(tokens[r_end], "noraise")) {
           break
         }
         if rk == TokenKind::LParen || rk == TokenKind::LBracket || rk == TokenKind::LBrace { rd = rd + 1 }
@@ -11962,6 +12042,32 @@ fn lower_one_token_or_form(
       }
       ret_str = " -> " + lower_type_tokens_checked(ctx, tokens, cur + 1, r_end, file)
       cur = r_end
+    }
+    if cur < end && is_kw_or_id(tokens[cur], "noraise") {
+      cur = cur + 1
+    } else if cur < end && is_kw_or_id(tokens[cur], "raise") {
+      let raise_tok = tokens[cur]
+      let mut after_r = cur + 1
+      let mut rd = 0
+      while after_r < end {
+        let rk = tokens[after_r].kind
+        if rd == 0 && (rk == TokenKind::LBrace || rk == TokenKind::RBrace || rk == TokenKind::RParen || rk == TokenKind::Semi) {
+          break
+        }
+        if rk == TokenKind::LParen || rk == TokenKind::LBracket { rd = rd + 1 }
+        else if rk == TokenKind::RParen || rk == TokenKind::RBracket { if rd > 0 { rd = rd - 1 } }
+        after_r = after_r + 1
+      }
+      if after_r < end && tokens[after_r].kind == TokenKind::LBrace {
+        ctx.diags.push(diag_error(
+          "MBT2PION_UNSUPPORTED_SYNTAX",
+          file,
+          raise_tok.line,
+          raise_tok.col,
+          "unsupported `raise` in anonymous closure (fail-closed)",
+        ))
+        cur = after_r
+      }
     }
     if cur < end && tokens[cur].kind == TokenKind::LBrace {
       let close_b = find_matching_delim(tokens, cur)
@@ -14857,15 +14963,25 @@ fn lower_one_token_or_form(
               let is_pure_dot = rhs_has_dot_variant && pk == TokenKind::Dot && pk_i + 1 < ae &&
               tokens[pk_i + 1].kind == TokenKind::UpperIdent &&
               (pk_i == ai || tokens[pk_i - 1].kind == TokenKind::LParen ||
-                tokens[pk_i - 1].kind == TokenKind::LBracket || tokens[pk_i - 1].kind == TokenKind::Comma)
+                tokens[pk_i - 1].kind == TokenKind::LBracket || tokens[pk_i - 1].kind == TokenKind::LBrace ||
+                tokens[pk_i - 1].kind == TokenKind::Comma)
+              let is_pure_if_local = rhs_has_dot_variant && pk == TokenKind::Ident &&
+              !(pk_i > ai && (tokens[pk_i - 1].kind == TokenKind::Dot || tokens[pk_i - 1].kind == TokenKind::ColonColon)) &&
+              !(pk_i + 1 < ae && (tokens[pk_i + 1].kind == TokenKind::LParen || tokens[pk_i + 1].kind == TokenKind::Dot ||
+                tokens[pk_i + 1].kind == TokenKind::LBracket || tokens[pk_i + 1].kind == TokenKind::Eq)) &&
+              match lookup_scope_var(ctx, resolve_ident_in_scope(ctx, pr)) {
+                Some(sv) => !sv.is_mut
+                None => false
+              }
               let ok_tok = pk == TokenKind::LParen || pk == TokenKind::RParen ||
               pk == TokenKind::LBracket || pk == TokenKind::RBracket ||
               pk == TokenKind::LBrace || pk == TokenKind::RBrace ||
               pk == TokenKind::Comma || pk == TokenKind::ColonColon || pk == TokenKind::Minus ||
+              pk == TokenKind::Bang ||
               pk == TokenKind::IntLit || pk == TokenKind::FloatLit || pk == TokenKind::StringLit ||
               pk == TokenKind::CharLit ||
-              (pk == TokenKind::Keyword && (pr == "true" || pr == "false")) ||
-              is_pure_upper || is_pure_dot
+              (pk == TokenKind::Keyword && (pr == "true" || pr == "false" || (rhs_has_dot_variant && (pr == "if" || pr == "else")))) ||
+              is_pure_upper || is_pure_dot || is_pure_if_local
               if !ok_tok {
                 all_pure = false
                 break
@@ -20397,28 +20513,132 @@ fn lower_match_arms_with_ty(
         fi + 2 < fe && tokens[fi + 1].kind == TokenKind::Colon {
           valid_field_count = valid_field_count + 1
           let vs = fi + 2
-          let mut has_binder = false
-          let mut bi = vs
-          while bi < fe {
-            if tokens[bi].kind == TokenKind::Ident &&
-            !(bi > vs && (tokens[bi - 1].kind == TokenKind::Dot || tokens[bi - 1].kind == TokenKind::ColonColon)) &&
-            !(bi + 1 < fe && tokens[bi + 1].kind == TokenKind::Colon) {
-              has_binder = true
+          if vs + 1 < fe && tokens[vs].kind == TokenKind::LBracket && find_matching_delim(tokens, vs) == fe - 1 {
+            // Nested array pattern inside struct pattern field, e.g. `{ of: [key], text, .. }`
+            // Fail closed immediately if the field's declared type is known and NOT an Array/FixedArray/ArrayView
+            // (unknown field types remain compiler-type-gated by `mbt_compat::__mbt_arrpat_len` in Stage A.5).
+            let bare_field_ty = lookup_struct_field_ty_f3d2(ctx, resolved_sname, raw_f).trim()
+            let known_non_arr = bare_field_ty.length() > 0 &&
+            !(bare_field_ty.starts_with("Array[") || bare_field_ty.starts_with("FixedArray[") ||
+              bare_field_ty.starts_with("ArrayView[") || bare_field_ty.starts_with("mbt_compat::ArrayView[") ||
+              bare_field_ty.starts_with("ArrayBuf[") || bare_field_ty.starts_with("mbt_compat::ArrayBuf["))
+            let cbr = fe - 1
+            let pre_es : Array[(Int, Int)] = []
+            let suf_es : Array[(Int, Int)] = []
+            let mut has_rest = false
+            let mut seen_rest = false
+            let mut rest_var = ""
+            let mut bad_arr = known_non_arr
+            let mut aei = vs + 1
+            while aei < cbr {
+              if tokens[aei].kind == TokenKind::Comma { aei = aei + 1; continue }
+              let mut aee = aei
+              let mut aed = 0
+              while aee < cbr {
+                let aek = tokens[aee].kind
+                if aek == TokenKind::LParen || aek == TokenKind::LBracket || aek == TokenKind::LBrace { aed = aed + 1 }
+                else if aek == TokenKind::RParen || aek == TokenKind::RBracket || aek == TokenKind::RBrace { aed = aed - 1 }
+                else if aed == 0 && aek == TokenKind::Comma { break }
+                aee = aee + 1
+              }
+              if aee == aei + 1 && tokens[aei].kind == TokenKind::DotDot {
+                if seen_rest { bad_arr = true } else { seen_rest = true; has_rest = true }
+              } else if aee == aei + 2 && tokens[aei].kind == TokenKind::DotDot &&
+              (tokens[aei + 1].kind == TokenKind::Ident || tokens[aei + 1].kind == TokenKind::Underscore) {
+                if seen_rest {
+                  bad_arr = true
+                } else {
+                  seen_rest = true
+                  has_rest = true
+                  if tokens[aei + 1].kind == TokenKind::Ident && tokens[aei + 1].raw != "_" {
+                    rest_var = resolve_ident_in_scope(ctx, tokens[aei + 1].raw)
+                  }
+                }
+              } else if aee == aei + 3 && tokens[aei].kind == TokenKind::DotDot &&
+              tokens[aei + 1].kind == TokenKind::Keyword && tokens[aei + 1].raw == "as" &&
+              (tokens[aei + 2].kind == TokenKind::Ident || tokens[aei + 2].kind == TokenKind::Underscore) {
+                if seen_rest {
+                  bad_arr = true
+                } else {
+                  seen_rest = true
+                  has_rest = true
+                  if tokens[aei + 2].kind == TokenKind::Ident && tokens[aei + 2].raw != "_" {
+                    rest_var = resolve_ident_in_scope(ctx, tokens[aei + 2].raw)
+                  }
+                }
+              } else if aee > aei {
+                if tokens[aei].kind == TokenKind::LBracket || tokens[aei].kind == TokenKind::LBrace {
+                  bad_arr = true
+                }
+                if seen_rest { suf_es.push((aei, aee)) } else { pre_es.push((aei, aee)) }
+              }
+              aei = aee + 1
             }
-            bi = bi + 1
-          }
-          if has_binder {
-            let pat_s = lower_expr_range(ctx, tokens, vs, fe, file, true).trim()
-            bind_fields.push((fexpr, pat_s))
-          } else if vs < fe {
-            let vt = tokens[vs]
-            if vs + 1 == fe && (vt.kind == TokenKind::Keyword && (vt.raw == "true" || vt.raw == "false") ||
-              vt.kind == TokenKind::IntLit || vt.kind == TokenKind::FloatLit || vt.kind == TokenKind::StringLit || vt.kind == TokenKind::CharLit) {
-              non_bind_guards.push(fexpr + " == " + vt.raw)
+            if bad_arr {
+              ctx.diags.push(diag_error(
+                "MBT2PION_UNSUPPORTED_SYNTAX",
+                file,
+                tokens[vs].line,
+                tokens[vs].col,
+                "unsupported nested array pattern inside struct pattern",
+              ))
+              has_invalid_field = true
             } else {
-              let ps = lower_expr_range(ctx, tokens, vs, fe, file, true).trim()
-              if !is_irrefutable_simple_pat(ps) {
-                non_bind_guards.push("(" + fexpr + " is " + ps + ")")
+              let min_len = pre_es.length() + suf_es.length()
+              let len_op = if has_rest { " >= " } else { " == " }
+              non_bind_guards.push("mbt_compat::__mbt_arrpat_len(" + fexpr + ")" + len_op + min_len.to_string())
+              let mut api = 0
+              while api < pre_es.length() {
+                let (pes, pee) = pre_es[api]
+                let ps = lower_expr_range(ctx, tokens, pes, pee, file, true).trim()
+                if ps != "_" {
+                  bind_fields.push((fexpr + "[" + api.to_string() + "]", ps))
+                }
+                api = api + 1
+              }
+              if rest_var.length() > 0 {
+                let end_s = if suf_es.length() == 0 {
+                  fexpr + ".length()"
+                } else {
+                  fexpr + ".length() - " + suf_es.length().to_string()
+                }
+                bind_fields.push(("mbt_compat::__mbt_slice_borrow(" + fexpr + ", " + pre_es.length().to_string() + ", " + end_s + ")", rest_var))
+              }
+              let mut asi = 0
+              while asi < suf_es.length() {
+                let (ses, see) = suf_es[asi]
+                let ps = lower_expr_range(ctx, tokens, ses, see, file, true).trim()
+                if ps != "_" {
+                  let dist = suf_es.length() - asi
+                  bind_fields.push((fexpr + "[" + fexpr + ".length() - " + dist.to_string() + "]", ps))
+                }
+                asi = asi + 1
+              }
+            }
+          } else {
+            let mut has_binder = false
+            let mut bi = vs
+            while bi < fe {
+              if tokens[bi].kind == TokenKind::Ident &&
+              !(bi > vs && (tokens[bi - 1].kind == TokenKind::Dot || tokens[bi - 1].kind == TokenKind::ColonColon)) &&
+              !(bi + 1 < fe && tokens[bi + 1].kind == TokenKind::Colon) {
+                has_binder = true
+              }
+              bi = bi + 1
+            }
+            if has_binder {
+              let pat_s = lower_expr_range(ctx, tokens, vs, fe, file, true).trim()
+              bind_fields.push((fexpr, pat_s))
+            } else if vs < fe {
+              let vt = tokens[vs]
+              if vs + 1 == fe && (vt.kind == TokenKind::Keyword && (vt.raw == "true" || vt.raw == "false") ||
+                vt.kind == TokenKind::IntLit || vt.kind == TokenKind::FloatLit || vt.kind == TokenKind::StringLit || vt.kind == TokenKind::CharLit) {
+                non_bind_guards.push(fexpr + " == " + vt.raw)
+              } else {
+                let ps = lower_expr_range(ctx, tokens, vs, fe, file, true).trim()
+                if !is_irrefutable_simple_pat(ps) {
+                  non_bind_guards.push("(" + fexpr + " is " + ps + ")")
+                }
               }
             }
           }
@@ -27164,7 +27384,109 @@ fn expand_struct_pat_obligations(
       if sp_field_exp.length() > 0 {
         push_expected_type(ctx, sp_field_exp)
       }
-      if pattern_contains_struct_pat(tokens, vs, fe) {
+      if vs + 1 < fe && tokens[vs].kind == TokenKind::LBracket && find_matching_delim(tokens, vs) == fe - 1 {
+        // Nested array pattern inside constructor-wrapped struct pattern field, e.g. `Some({ of: [key], text, .. })`
+        // Fail closed immediately if the field's declared type is known and NOT an Array/FixedArray/ArrayView
+        // (unknown field types remain compiler-type-gated by `mbt_compat::__mbt_arrpat_len` in Stage A.5).
+        let sp_fty = sp_field_exp.trim()
+        let known_non_arr = sp_fty.length() > 0 &&
+        !(sp_fty.starts_with("Array[") || sp_fty.starts_with("FixedArray[") ||
+          sp_fty.starts_with("ArrayView[") || sp_fty.starts_with("mbt_compat::ArrayView[") ||
+          sp_fty.starts_with("ArrayBuf[") || sp_fty.starts_with("mbt_compat::ArrayBuf["))
+        let cbr = fe - 1
+        let pre_es : Array[(Int, Int)] = []
+        let suf_es : Array[(Int, Int)] = []
+        let mut has_rest = false
+        let mut seen_rest = false
+        let mut rest_var = ""
+        let mut bad_arr = known_non_arr
+        let mut aei = vs + 1
+        while aei < cbr {
+          if tokens[aei].kind == TokenKind::Comma { aei = aei + 1; continue }
+          let mut aee = aei
+          let mut aed = 0
+          while aee < cbr {
+            let aek = tokens[aee].kind
+            if aek == TokenKind::LParen || aek == TokenKind::LBracket || aek == TokenKind::LBrace { aed = aed + 1 }
+            else if aek == TokenKind::RParen || aek == TokenKind::RBracket || aek == TokenKind::RBrace { aed = aed - 1 }
+            else if aed == 0 && aek == TokenKind::Comma { break }
+            aee = aee + 1
+          }
+          if aee == aei + 1 && tokens[aei].kind == TokenKind::DotDot {
+            if seen_rest { bad_arr = true } else { seen_rest = true; has_rest = true }
+          } else if aee == aei + 2 && tokens[aei].kind == TokenKind::DotDot &&
+          (tokens[aei + 1].kind == TokenKind::Ident || tokens[aei + 1].kind == TokenKind::Underscore) {
+            if seen_rest {
+              bad_arr = true
+            } else {
+              seen_rest = true
+              has_rest = true
+              if tokens[aei + 1].kind == TokenKind::Ident && tokens[aei + 1].raw != "_" {
+                rest_var = resolve_ident_in_scope(ctx, tokens[aei + 1].raw)
+              }
+            }
+          } else if aee == aei + 3 && tokens[aei].kind == TokenKind::DotDot &&
+          tokens[aei + 1].kind == TokenKind::Keyword && tokens[aei + 1].raw == "as" &&
+          (tokens[aei + 2].kind == TokenKind::Ident || tokens[aei + 2].kind == TokenKind::Underscore) {
+            if seen_rest {
+              bad_arr = true
+            } else {
+              seen_rest = true
+              has_rest = true
+              if tokens[aei + 2].kind == TokenKind::Ident && tokens[aei + 2].raw != "_" {
+                rest_var = resolve_ident_in_scope(ctx, tokens[aei + 2].raw)
+              }
+            }
+          } else if aee > aei {
+            if tokens[aei].kind == TokenKind::LBracket || tokens[aei].kind == TokenKind::LBrace {
+              bad_arr = true
+            }
+            if seen_rest { suf_es.push((aei, aee)) } else { pre_es.push((aei, aee)) }
+          }
+          aei = aee + 1
+        }
+        if bad_arr {
+          ctx.diags.push(diag_error(
+            "MBT2PION_UNSUPPORTED_SYNTAX",
+            file,
+            tokens[vs].line,
+            tokens[vs].col,
+            "unsupported nested array pattern inside struct pattern",
+          ))
+          has_invalid_field = true
+        } else {
+          let min_len = pre_es.length() + suf_es.length()
+          let len_op = if has_rest { " >= " } else { " == " }
+          non_bind_guards.push("mbt_compat::__mbt_arrpat_len(" + fexpr + ")" + len_op + min_len.to_string())
+          let mut api = 0
+          while api < pre_es.length() {
+            let (pes, pee) = pre_es[api]
+            let ps = lower_expr_range(ctx, tokens, pes, pee, file, true).trim()
+            if ps != "_" {
+              bind_fields.push((fexpr + "[" + api.to_string() + "]", ps))
+            }
+            api = api + 1
+          }
+          if rest_var.length() > 0 {
+            let end_s = if suf_es.length() == 0 {
+              fexpr + ".length()"
+            } else {
+              fexpr + ".length() - " + suf_es.length().to_string()
+            }
+            bind_fields.push(("mbt_compat::__mbt_slice_borrow(" + fexpr + ", " + pre_es.length().to_string() + ", " + end_s + ")", rest_var))
+          }
+          let mut asi = 0
+          while asi < suf_es.length() {
+            let (ses, see) = suf_es[asi]
+            let ps = lower_expr_range(ctx, tokens, ses, see, file, true).trim()
+            if ps != "_" {
+              let dist = suf_es.length() - asi
+              bind_fields.push((fexpr + "[" + fexpr + ".length() - " + dist.to_string() + "]", ps))
+            }
+            asi = asi + 1
+          }
+        }
+      } else if pattern_contains_struct_pat(tokens, vs, fe) {
         let (peeled_pat, child_obls) = peel_struct_patterns_in_pat(ctx, tokens, vs, fe, file)
         bind_fields.push((fexpr, peeled_pat.trim()))
         for cob in child_obls {

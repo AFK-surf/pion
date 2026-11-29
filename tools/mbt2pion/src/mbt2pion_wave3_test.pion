@@ -1,0 +1,741 @@
+///| Wave 3 soundness and regression tests:
+///| - Error lowering (`cat_a_compute_catch_reachability`, `cat_a_match_pure_json_parse_catch`,
+///|   `cat_a_match_refail_only_try_catch`): positive & adversarial negative tests
+///| - Mutation summary: callback-free pure iter chains, sequential shadowing lifetime,
+///|   tail-return imm iter, `<Array>.copy()`/`.contains()`/`.sort()`, and private non-escaping
+///|   immutable top-level array literals (`unescaped_const_arrays`) + adversarial negatives
+///| - `lower_capacity`: `fn_start_of` top-level `test`/`init`/`struct` boundary stop
+///| - Stage A: `src_prefix` `@<module>` SourceLoc emission + `self_pkg_name`, struct-pattern
+///|   nested array patterns (bare & constructor-wrapped), blackbox closure `==` inference,
+///|   `Some(fn(...))`, `.join()`, `noraise` closure, `assert_eq` leading-dot `if`
+///| - Stage B: recursive JSON literal/ctor/tuple/multi-line/Option::Some/`==` wrapping and
+///|   `E_MISSING_TYPE` empty-array/`ref_new([])` inference
+
+fn w3_has(haystack : String, needle : String) -> Bool {
+  haystack.index_of(needle) >= 0
+}
+
+fn w3_find_iter_dot(tokens : Array[Token]) -> Int {
+  let mut i = 1
+  while i + 2 < tokens.length() {
+    if tokens[i].kind == TokenKind::Dot &&
+    (tokens[i + 1].raw == "iter" || tokens[i + 1].raw == "iter2" || tokens[i + 1].raw == "rev_iter") &&
+    tokens[i + 2].kind == TokenKind::LParen {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+test "wave3: cat_a explicit-type let boolean !, pure @json.parse catch (.map/.join), and refail-only try/catch (positive & negative)" {
+  let cfg = default_error_lower_config()
+  let env = build_external_error_env(empty_symbol_table(), [], Map())
+
+  // 1. Positive: explicit-type top-level `let` with boolean `!`, controlled `@json.parse(...map(fn(p){p.to_owned()})...)`,
+  //    and re-fail-only `try f() catch { Failure(e) => fail(...); e => fail(...) }` do NOT falsely taint catch-unreachable helpers.
+  let pos_src =
+  "let flags : Array[Bool] = [!true, !false]\n" +
+  "fn parse_helper(v : String, nums : Array[String]) -> Option[Json] {\n" +
+  "  let a = @json.parse(\"[\" + nums.join(\",\") + \"]\") catch { _ => Json::null() }\n" +
+  "  let b = try Some(@json.parse(v.split(\" \").to_array().get(2).map(fn(p) { p.to_owned() }).unwrap_or(\"\"))) catch { _ => None }\n" +
+  "  let _ = a\n" +
+  "  b\n" +
+  "}\n" +
+  "fn both_wrap(f : () -> Unit raise) -> Unit raise {\n" +
+  "  try f() catch {\n" +
+  "    Failure(e) => fail(\"wrapped: \\{e}\")\n" +
+  "    e => fail(\"wrapped: \\{e}\")\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"clean caller\" {\n" +
+  "  let _ = flags\n" +
+  "  let _ = parse_helper(\"a b 1\", [\"1\"])\n" +
+  "  both_wrap(fn() raise { assert_true(true) })\n" +
+  "}\n"
+  let pos_diags : Array[Diag] = []
+  let (pos_out, pos_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "pos_wbtest.mbt", content: pos_src, is_test: true }],
+    cfg,
+    env,
+    pos_diags,
+  )
+  assert_true(pos_rw.contains("pos_wbtest.mbt::both_wrap"), "catch-unreachable refail-only wrapper must be approved")
+  let ptxt = pos_out[0].content
+  assert_true(!w3_has(ptxt, "raise"), "all bare raise tokens in catch-unreachable pos_wbtest must be stripped")
+  assert_true(!w3_has(ptxt, "try f() catch"), "refail-only try/catch wrapper must be unwrapped to f()")
+
+  // 2. Negative: recovering catch arm in `try f() catch { _ => () }` must NOT be unwrapped.
+  let neg_recover_src =
+  "fn recover_wrap(f : () -> Unit raise) -> Unit raise {\n" +
+  "  try f() catch {\n" +
+  "    Failure(e) => fail(\"x: \\{e}\")\n" +
+  "    _ => ()\n" +
+  "  }\n" +
+  "}\n"
+  let (nr_out, nr_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "nr_wbtest.mbt", content: neg_recover_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!nr_rw.contains("nr_wbtest.mbt::recover_wrap"), "recovering catch arm must fail closed")
+  assert_true(w3_has(nr_out[0].content, "try f() catch"), "recovering catch wrapper must remain intact")
+
+  // 3. Negative: `pub fn` and production (`is_test: false`) refail-only wrappers must NEVER be stripped.
+  let pub_src =
+  "pub fn pub_wrap(f : () -> Unit raise) -> Unit raise {\n" +
+  "  try f() catch {\n" +
+  "    _ => fail(\"boom\")\n" +
+  "  }\n" +
+  "}\n"
+  let (_, pub_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "pub_wbtest.mbt", content: pub_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!pub_rw.contains("pub_wbtest.mbt::pub_wrap"), "pub fn must never be stripped")
+  let (_, prod_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "prod.mbt", content: pos_src, is_test: false }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(prod_rw.length() == 0, "production file must never be stripped")
+
+  // 4. Negative: `@json.parse` with free function call in arg OR non-pure closure in `.map(...)` OR non-wildcard catch must mark has_catch.
+  let neg_json_src =
+  "fn evil_arg() -> String raise { fail(\"boom\") }\n" +
+  "fn helper_tainted() -> Unit raise { fail(\"x\") }\n" +
+  "test \"tainted by call in json arg\" {\n" +
+  "  let _ = @json.parse(evil_arg()) catch { _ => Json::null() }\n" +
+  "  helper_tainted()\n" +
+  "}\n"
+  let (_, nj_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "nj_wbtest.mbt", content: neg_json_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!nj_rw.contains("nj_wbtest.mbt::evil_arg"), "call inside @json.parse arg must mark has_catch and fail closed")
+  assert_true(!nj_rw.contains("nj_wbtest.mbt::helper_tainted"), "helper reachable from non-pure @json.parse catch must fail closed")
+
+  let neg_map_src =
+  "fn side_call(s : String) -> String raise { fail(s) }\n" +
+  "test \"tainted by call inside map closure\" {\n" +
+  "  let _ = try Some(@json.parse(v.split(\" \").to_array().get(0).map(fn(p) { side_call(p) }).unwrap_or(\"\"))) catch { _ => None }\n" +
+  "}\n"
+  let (_, nm_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "nm_wbtest.mbt", content: neg_map_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!nm_rw.contains("nm_wbtest.mbt::side_call"), "call inside .map closure of @json.parse arg must fail closed")
+
+  // 5. Negative: wildcard `_` or explicit `raise` in top-level `let` still bridges backward to callers.
+  let neg_let_src =
+  "let smuggle : Array[_] = [fn() raise { fail(\"x\") }]\n" +
+  "fn victim() -> Unit raise { let _ = smuggle; fail(\"y\") }\n" +
+  "test \"catcher\" {\n" +
+  "  let _ = try { (smuggle[0])() } catch { _ => () }\n" +
+  "}\n"
+  let (_, nl_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "nl_wbtest.mbt", content: neg_let_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!nl_rw.contains("nl_wbtest.mbt::victim"), "wildcard top-level let must still bridge backward and protect victim")
+
+  // 6. Negative: shadowed non-stdlib `@json` alias MUST still mark has_catch and fail closed!
+  let custom_json_sym = empty_symbol_table()
+  custom_json_sym.moon_import_paths["json"] = "acme/custom_json"
+  let custom_json_env = build_external_error_env(custom_json_sym, [], Map())
+  let cj_src =
+  "fn both_wrap(f : () -> Unit raise) -> Unit raise {\n" +
+  "  try f() catch {\n" +
+  "    Failure(e) => fail(\"wrapped: \\{e}\")\n" +
+  "    e => fail(\"wrapped: \\{e}\")\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"shadowed json caller\" {\n" +
+  "  let _ = @json.parse(\"[1]\") catch { _ => Json::null() }\n" +
+  "  both_wrap(fn() raise { assert_true(true) })\n" +
+  "}\n"
+  let (_, cj_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "cj_wbtest.mbt", content: cj_src, is_test: true }],
+    cfg,
+    custom_json_env,
+    [],
+  )
+  assert_true(!cj_rw.contains("cj_wbtest.mbt::both_wrap"), "shadowed @json alias must NOT be treated as pure stdlib @json.parse")
+}
+
+test "wave3: pure callback-free iter chains, sequential shadowing, tail return, copy/contains, and unescaped const arrays (positive & negative)" {
+  let src =
+  "let const_words : Array[String] = [\"a\", \"b\", \"c\"]\n" +
+  "let shadow_words : Array[String] = [\"a\", \"b\"]\n" +
+  "pub let pub_words : Array[String] = [\"a\", \"b\"]\n" +
+  "let mut mut_words : Array[String] = [\"a\", \"b\"]\n" +
+  "let escaped_words : Array[String] = [\"a\", \"b\"]\n" +
+  "let written_words : Array[String] = [\"a\", \"b\"]\n" +
+  "let interp_words : Array[String] = [\"a\", \"b\"]\n" +
+  "fn sink(xs : Array[String]) -> Unit { xs.push(\"z\") }\n" +
+  "fn use_escaped() -> Unit { sink(escaped_words) }\n" +
+  "fn use_written() -> Unit { written_words[0] = \"z\" }\n" +
+  "fn use_interp() -> String { \"\\{interp_words}\" }\n" +
+  "fn pure_no_cb_ok(xs : Array[Int]) -> Array[Int] {\n" +
+  "  xs.iter().drop(1).take(3).rev().collect()\n" +
+  "}\n" +
+  "fn pure_no_cb_count(xs : Array[Int]) -> Int {\n" +
+  "  xs.iter().count()\n" +
+  "}\n" +
+  "fn pure_no_cb_bad_arg(xs : Array[Int], f : () -> Int) -> Array[Int] {\n" +
+  "  xs.iter().take(f()).collect()\n" +
+  "}\n" +
+  "fn seq_shadow_ok() -> Bool {\n" +
+  "  let xs : Array[Int] = [1, 2]\n" +
+  "  let _ = xs.length()\n" +
+  "  let xs : Array[Int] = [3, 4]\n" +
+  "  xs.iter().any(fn(v) { ext_check(v) })\n" +
+  "}\n" +
+  "fn tail_ret_ok() -> Array[Int] {\n" +
+  "  let out : Array[Int] = [1, 2]\n" +
+  "  let _ = out.iter().any(fn(v) { ext_check(v) })\n" +
+  "  out\n" +
+  "}\n" +
+  "fn copy_contains_ok(src : Array[String]) -> Option[String] {\n" +
+  "  let places = src.copy()\n" +
+  "  if !places.contains(\"x\") { places.push(\"x\") }\n" +
+  "  places.iter().find_first(fn(p) { ext_str_check(p) })\n" +
+  "}\n" +
+  "fn const_arr_ok() -> Bool {\n" +
+  "  for w in const_words { let _ = w }\n" +
+  "  const_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn pub_arr_bad() -> Bool {\n" +
+  "  pub_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn mut_arr_bad() -> Bool {\n" +
+  "  mut_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn escaped_arr_bad() -> Bool {\n" +
+  "  escaped_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn written_arr_bad() -> Bool {\n" +
+  "  written_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn interp_arr_bad() -> Bool {\n" +
+  "  interp_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n" +
+  "fn shadowed_const_bad(shadow_words : Array[String]) -> Bool {\n" +
+  "  shadow_words.iter().any(fn(w) { ext_str_check(w) })\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary([toks], ["w3_ms.pion"], [src], empty_pkg_query_types(), Map(), Map())
+  assert_true(ms.unescaped_const_arrays.contains("const_words"), "private read-only literal array must be in unescaped_const_arrays")
+  assert_true(!ms.unescaped_const_arrays.contains("pub_words"), "pub let array must NOT be in unescaped_const_arrays")
+  assert_true(!ms.unescaped_const_arrays.contains("mut_words"), "let mut array must NOT be in unescaped_const_arrays")
+  assert_true(!ms.unescaped_const_arrays.contains("escaped_words"), "escaped array passed to sink must fail closed")
+  assert_true(!ms.unescaped_const_arrays.contains("written_words"), "index-assigned array must fail closed")
+  assert_true(!ms.unescaped_const_arrays.contains("interp_words"), "string-interpolated array must fail closed")
+
+  // Helper: locate `.iter()` inside named function `fname`
+  let find_iter_in_fn = fn(fname : String) -> Int {
+    let mut i = 0
+    while i + 2 < toks.length() {
+      if toks[i].kind == TokenKind::Keyword && toks[i].raw == "fn" && toks[i + 1].raw == fname {
+        let mut lb = i + 2
+        while lb < toks.length() && toks[lb].kind != TokenKind::LBrace { lb = lb + 1 }
+        let rb = find_matching_delim(toks, lb)
+        let mut j = lb + 1
+        while j + 2 < rb {
+          if toks[j].kind == TokenKind::Dot && toks[j + 1].raw == "iter" && toks[j + 2].kind == TokenKind::LParen {
+            return j
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    -1
+  }
+
+  let d_nocb = find_iter_in_fn("pure_no_cb_ok")
+  assert_true(d_nocb > 0 && ms_is_pure_no_cb_iter_chain(toks, d_nocb), "pure drop/take/rev/collect chain must be allowed")
+  let d_cnt = find_iter_in_fn("pure_no_cb_count")
+  assert_true(d_cnt > 0 && ms_is_pure_no_cb_iter_chain(toks, d_cnt), "pure .iter().count() must be allowed")
+  let d_bad_arg = find_iter_in_fn("pure_no_cb_bad_arg")
+  assert_true(d_bad_arg > 0 && !ms_is_pure_no_cb_iter_chain(toks, d_bad_arg), ".take(f()) must fail closed")
+
+  let d_sh = find_iter_in_fn("seq_shadow_ok")
+  assert_true(d_sh > 0 && ms_is_fresh_receiver_for_imm_iter(ms, toks, d_sh, src, None), "sequential shadow fresh local must be allowed")
+  let d_tr = find_iter_in_fn("tail_ret_ok")
+  assert_true(d_tr > 0 && ms_is_fresh_receiver_for_imm_iter(ms, toks, d_tr, src, None), "tail-returned fresh local after cb_close must be allowed")
+  let d_cc = find_iter_in_fn("copy_contains_ok")
+  assert_true(d_cc > 0 && ms_is_fresh_receiver_for_imm_iter(ms, toks, d_cc, src, None), "src.copy() + contains() fresh local must be allowed")
+  let d_ca = find_iter_in_fn("const_arr_ok")
+  assert_true(d_ca > 0 && ms_is_fresh_receiver_for_imm_iter(ms, toks, d_ca, src, None), "unescaped const array must be allowed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("pub_arr_bad"), src, None), "pub const array must fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("mut_arr_bad"), src, None), "mut const array must fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("escaped_arr_bad"), src, None), "escaped const array must fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("written_arr_bad"), src, None), "written const array must fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("interp_arr_bad"), src, None), "interp const array must fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter_in_fn("shadowed_const_bad"), src, None), "locally shadowed const array param must fail closed")
+}
+
+test "wave3: fn_start_of stops at test/init boundaries" {
+  let src =
+  "fn earlier(a : Int) -> Int { a }\n" +
+  "test \"isolated\" {\n" +
+  "  let x = 1\n" +
+  "}\n"
+  let toks = lex_moonbit(src)
+  let mut test_lb = -1
+  let mut i = 0
+  while i < toks.length() {
+    if is_kw_or_id(toks[i], "test") {
+      let mut j = i + 1
+      while j < toks.length() && toks[j].kind != TokenKind::LBrace { j = j + 1 }
+      test_lb = j
+      break
+    }
+    i = i + 1
+  }
+  assert_true(test_lb > 0, "found test lbrace")
+  assert_true(fn_start_of(toks, test_lb) == -1, "fn_start_of must NOT scan backwards across test block into earlier fn")
+}
+
+test "wave3: src_prefix @module SourceLoc format and self_pkg_name derivation" {
+  let src =
+  "#callsite(autofill(loc))\n" +
+  "fn record_loc(x : Int, loc~ : SourceLoc) -> String { let _ = x; loc.to_string() }\n" +
+  "fn main_call() -> String { record_loc(42) }\n"
+  let base_opts = default_options()
+  let opts_mod = TranspileOptions::{
+    ..base_opts,
+    src_prefix: "src/subpkg@my_mod",
+  }
+  let res_mod = transpile_package(
+    [SourceFile::{ rel_path: "demo.mbt", content: src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts_mod,
+    [],
+    false,
+    noop_check,
+  )
+  assert_true(res_mod.blockers == 0, "transpile with @module src_prefix should succeed")
+  assert_true(
+    w3_has(res_mod.files[0].content, "loc=\"src/subpkg/demo.mbt:3:28@my_mod\""),
+    "autofill loc must emit `<rel>:<line>:<col>@<module>` format",
+  )
+
+  let opts_plain = TranspileOptions::{
+    ..base_opts,
+    src_prefix: "src/subpkg",
+  }
+  let res_plain = transpile_package(
+    [SourceFile::{ rel_path: "demo.mbt", content: src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts_plain,
+    [],
+    false,
+    noop_check,
+  )
+  assert_true(res_plain.blockers == 0, "transpile with plain src_prefix should succeed")
+  assert_true(
+    w3_has(res_plain.files[0].content, "loc=\"src/subpkg/demo.mbt:3:28\""),
+    "plain src_prefix without @ must preserve existing format",
+  )
+}
+
+test "wave3: struct pattern nested array patterns (bare & constructor-wrapped) and noraise closure" {
+  let src =
+  "struct Entry {\n" +
+  "  of : Array[String]\n" +
+  "  text : String\n" +
+  "}\n" +
+  "fn check_bare(e : Entry) -> String {\n" +
+  "  match e {\n" +
+  "    { of: [k], text } => k + text\n" +
+  "    _ => \"\"\n" +
+  "  }\n" +
+  "}\n" +
+  "fn check_opt(opt : Entry?) -> String {\n" +
+  "  match opt {\n" +
+  "    Some({ of: [k, ..rest], text }) => k + text + rest.length().to_string()\n" +
+  "    _ => \"\"\n" +
+  "  }\n" +
+  "}\n" +
+  "fn check_nr_fn() -> (String) -> Int {\n" +
+  "  fn(s : String) -> Int noraise { s.length() }\n" +
+  "}\n"
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "pat.mbt", content: src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  let mut non_probe_err = 0
+  for d in res.diagnostics {
+    if d.severity == "error" && d.code != "MBT2PION_PROBE_RESIDUAL" {
+      non_probe_err = non_probe_err + 1
+    }
+  }
+  assert_true(non_probe_err == 0, "struct-pattern nested array patterns and noraise closure must have 0 non-probe errors")
+  let out = res.files[0].content
+  assert_true(
+    w3_has(out, "__mbt_arrpat_len(") || w3_has(out, ".mbt_arrpat_len_probe()"),
+    "nested array pattern inside struct must route through __mbt_arrpat_len / mbt_arrpat_len_probe",
+  )
+  assert_true(w3_has(out, "__mbt_slice_borrow("), "rest array pattern inside Some({...}) must use __mbt_slice_borrow")
+  assert_true(!w3_has(out, "noraise"), "noraise annotation on closure must be stripped cleanly")
+
+  // Negative: nested array pattern on a String field must fail closed with MBT2PION_UNSUPPORTED_SYNTAX
+  let str_pat_src =
+  "struct TextEntry {\n" +
+  "  text : String\n" +
+  "}\n" +
+  "fn bad_str_pat(e : TextEntry) -> Bool {\n" +
+  "  match e {\n" +
+  "    TextEntry::{ text: ['a', ..] } => true\n" +
+  "    _ => false\n" +
+  "  }\n" +
+  "}\n"
+  let str_res = transpile_package(
+    [SourceFile::{ rel_path: "str_pat.mbt", content: str_pat_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  let mut has_unsupported = false
+  for d in str_res.diagnostics {
+    if d.code == "MBT2PION_UNSUPPORTED_SYNTAX" {
+      has_unsupported = true
+    }
+  }
+  assert_true(has_unsupported, "nested array pattern on non-Array String struct field must fail closed")
+}
+
+test "wave3: adversarial review regressions (P1-1..4 and P2-1/3/4)" {
+  let cfg = default_error_lower_config()
+  let env = build_external_error_env(empty_symbol_table(), [], Map())
+
+  // P1-1a: local `fn Src::get` raising method inside `@json.parse(s.get()) catch { _ => ... }` MUST stay catch-reachable.
+  let p1_1a_src =
+  "struct Src { f : () -> String raise }\n" +
+  "fn Src::get(self : Src) -> String raise { (self.f)() }\n" +
+  "fn helper_a() -> String raise { fail(\"boom\") }\n" +
+  "fn load_a(s : Src) -> Json { @json.parse(s.get()) catch { _ => Json::null() } }\n" +
+  "test \"p1_1a\" {\n" +
+  "  let _ = load_a(Src::{ f: helper_a })\n" +
+  "}\n"
+  let (_, p1_1a_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_1a_wbtest.mbt", content: p1_1a_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_1a_rw.contains("p1_1a_wbtest.mbt::helper_a"), "P1-1a: local Src::get method in @json.parse arg must fail closed")
+
+  // P1-1b: custom indexing `s[0]` on unknown/non-Array param MUST fail closed, while known local Array `sent[0]` passes.
+  let p1_1b_bad =
+  "struct EvilIdx { f : () -> String raise }\n" +
+  "fn helper_idx() -> String raise { fail(\"boom\") }\n" +
+  "fn load_idx(e : EvilIdx) -> Json { @json.parse(e[0]) catch { _ => Json::null() } }\n" +
+  "test \"p1_1b_bad\" {\n" +
+  "  let _ = load_idx(EvilIdx::{ f: helper_idx })\n" +
+  "}\n"
+  let (_, p1_1b_bad_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_1b_bad_wbtest.mbt", content: p1_1b_bad, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_1b_bad_rw.contains("p1_1b_bad_wbtest.mbt::helper_idx"), "P1-1b: unproven e[0] in @json.parse arg must fail closed")
+
+  let p1_1b_ok =
+  "fn helper_sent() -> Unit raise {\n" +
+  "  let sent : Array[String] = [\"{}\"]\n" +
+  "  let _ = try Some(@json.parse(sent[0])) catch { _ => None }\n" +
+  "  assert_true(true)\n" +
+  "}\n"
+  let (_, p1_1b_ok_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_1b_ok_wbtest.mbt", content: p1_1b_ok, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(p1_1b_ok_rw.contains("p1_1b_ok_wbtest.mbt::helper_sent"), "P1-1b: proven local Array sent[0] in @json.parse arg must pass")
+
+  // P1-2: postfix `catch` without `try` preceded by binary operator (`helper() + @json.parse(s) catch { ... }`) MUST fail closed.
+  let p1_2_src =
+  "fn helper_lhs() -> Int raise { fail(\"boom\") }\n" +
+  "test \"p1_2\" {\n" +
+  "  let s = \"1\"\n" +
+  "  let _ = helper_lhs() + @json.parse(s) catch { _ => 0 }\n" +
+  "}\n"
+  let (_, p1_2_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_2_wbtest.mbt", content: p1_2_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_2_rw.contains("p1_2_wbtest.mbt::helper_lhs"), "P1-2: postfix catch after `+` must fail closed")
+
+  // P1-3: slice view `grid[0:]` on private top-level const array MUST exclude it from `unescaped_const_arrays`.
+  let p1_3_src =
+  "let grid : Array[Int] = [1, 2, 3]\n" +
+  "fn use_slice() -> Bool {\n" +
+  "  let v = grid[0:]\n" +
+  "  grid.iter().any(fn(x) { v[0] = 9; x > 0 })\n" +
+  "}\n"
+  let p1_3_toks = lex_moonbit(p1_3_src)
+  let p1_3_pkg = collect_pkg_mutation_summary([p1_3_toks], ["p1_3.pion"], [p1_3_src], empty_pkg_query_types(), Map(), Map())
+  assert_true(!p1_3_pkg.unescaped_const_arrays.contains("grid"), "P1-3: sliced const array grid[0:] must NOT enter unescaped_const_arrays")
+
+  // P1-4: top-level `let` with `@lib.AnyBox` holding local `raise_bearing_types` OR `@lib.Handler = fn() { helper() }` MUST fail closed.
+  let p1_4a_src =
+  "struct Holder { cb : () -> Unit raise }\n" +
+  "fn helper_box() -> Unit raise { fail(\"boom\") }\n" +
+  "let b : @lib.AnyBox = @lib.AnyBox::new(Holder::{ cb: helper_box })\n" +
+  "test \"p1_4a\" {\n" +
+  "  try @lib.run_box(b) catch { _ => () }\n" +
+  "}\n"
+  let (_, p1_4a_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_4a_wbtest.mbt", content: p1_4a_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_4a_rw.contains("p1_4a_wbtest.mbt::helper_box"), "P1-4a: @lib.AnyBox holding local Holder must fail closed")
+
+  let p1_4b_src =
+  "fn helper_hdl() -> Unit raise { fail(\"boom\") }\n" +
+  "let h : @lib.Handler = fn() { helper_hdl() }\n" +
+  "test \"p1_4b\" {\n" +
+  "  try @lib.run_hdl(h) catch { _ => () }\n" +
+  "}\n"
+  let (_, p1_4b_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_4b_wbtest.mbt", content: p1_4b_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_4b_rw.contains("p1_4b_wbtest.mbt::helper_hdl"), "P1-4b: @lib.Handler initialized with closure must fail closed")
+
+  // P1-4c: mutable external container `Ref[@lib.Handler]` / `@lib.Registry::new()` with no `fn` in RHS MUST fail closed.
+  let p1_4c_src =
+  "fn helper_cell() -> Unit raise { fail(\"boom\") }\n" +
+  "let cell : Ref[@lib.Handler] = Ref::new(noop)\n" +
+  "test \"p1_4c\" {\n" +
+  "  cell.val = helper_cell\n" +
+  "}\n" +
+  "fn run_cell() -> Unit {\n" +
+  "  (cell.val)() catch { _ => () }\n" +
+  "}\n"
+  let (_, p1_4c_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_4c_wbtest.mbt", content: p1_4c_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_4c_rw.contains("p1_4c_wbtest.mbt::helper_cell"), "P1-4c: Ref[@lib.Handler] container must fail closed")
+
+  let p1_4d_src =
+  "fn helper_reg() -> Unit raise { fail(\"boom\") }\n" +
+  "let reg : @lib.Registry = @lib.Registry::new()\n" +
+  "test \"p1_4d\" {\n" +
+  "  reg.register(helper_reg)\n" +
+  "}\n" +
+  "fn run_reg() -> Unit {\n" +
+  "  reg.fire() catch { _ => () }\n" +
+  "}\n"
+  let (_, p1_4d_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_4d_wbtest.mbt", content: p1_4d_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_4d_rw.contains("p1_4d_wbtest.mbt::helper_reg"), "P1-4d: @lib.Registry container must fail closed")
+
+  // P1-4e: local struct with `@lib.Handler` field MUST enter `raise_bearing_types` so global `slot` fails closed.
+  let p1_4e_src =
+  "struct Slot { mut h : @lib.Handler }\n" +
+  "fn helper_slot() -> Unit raise { fail(\"boom\") }\n" +
+  "let slot : Slot = Slot::{ h: noop }\n" +
+  "test \"p1_4e\" {\n" +
+  "  slot.h = helper_slot\n" +
+  "}\n" +
+  "fn run_slot() -> Unit {\n" +
+  "  (slot.h)() catch { _ => () }\n" +
+  "}\n"
+  let (_, p1_4e_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p1_4e_wbtest.mbt", content: p1_4e_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p1_4e_rw.contains("p1_4e_wbtest.mbt::helper_slot"), "P1-4e: local struct with @lib.Handler field must fail closed")
+
+  // P2-self: legacy `fn get(self : Src)` method syntax MUST also enter `forbidden_methods`.
+  let p2_self_src =
+  "struct LegacySrc { f : () -> String raise }\n" +
+  "fn get(self : LegacySrc) -> String raise { (self.f)() }\n" +
+  "fn helper_self() -> String raise { fail(\"boom\") }\n" +
+  "fn load_self(s : LegacySrc) -> Json { @json.parse(s.get()) catch { _ => Json::null() } }\n" +
+  "test \"p2_self\" {\n" +
+  "  let _ = load_self(LegacySrc::{ f: helper_self })\n" +
+  "}\n"
+  let (_, p2_self_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p2_self_wbtest.mbt", content: p2_self_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p2_self_rw.contains("p2_self_wbtest.mbt::helper_self"), "P2-self: legacy fn get(self : T) must fail closed")
+
+  // P2-1a: `try ... catch { ... } noraise { ... }` MUST NOT be unwrapped by refail-only matcher.
+  let p2_1a_src =
+  "fn helper_nr(f : () -> Int raise) -> Int raise {\n" +
+  "  try f() catch { _ => fail(\"x\") } noraise { v => v + 1 }\n" +
+  "}\n"
+  let (p2_1a_out, p2_1a_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p2_1a_wbtest.mbt", content: p2_1a_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p2_1a_rw.contains("p2_1a_wbtest.mbt::helper_nr"), "P2-1a: try/catch with noraise clause must fail closed")
+  assert_true(w3_has(p2_1a_out[0].content, "noraise"), "P2-1a: try/catch/noraise must remain intact")
+
+  // P2-1b: shadowed `fail` in package MUST block refail-only unwrapping.
+  let p2_1b_src =
+  "fn fail(_msg : String) -> Unit { () }\n" +
+  "fn helper_sh(f : () -> Unit raise) -> Unit raise {\n" +
+  "  try f() catch { _ => fail(\"recovered\") }\n" +
+  "}\n"
+  let (_, p2_1b_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "p2_1b_wbtest.mbt", content: p2_1b_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(!p2_1b_rw.contains("p2_1b_wbtest.mbt::helper_sh"), "P2-1b: shadowed fail() must block refail-only unwrapping")
+
+  // P2-3: `split_src_prefix_module` preserves `@` inside directory segments (`deps/pkg@1.2/src`, `@scope/pkg/src`).
+  let (p1, m1) = split_src_prefix_module("deps/pkg@1.2/src")
+  assert_true(p1 == "deps/pkg@1.2/src" && m1 == "", "P2-3: @ in directory segment must not be split")
+  let (p2, m2) = split_src_prefix_module("@scope/pkg/src@mymod")
+  assert_true(p2 == "@scope/pkg/src" && m2 == "@mymod", "P2-3: last @ without / must split cleanly")
+
+  // Dep-ABI proven non-raise external value type (`dep_non_raise_types`):
+  // `@theme.Style` (monomorphic struct of pure value fields) does NOT bridge backward, while
+  // `@theme.Hook` (struct with `->` callback field) MUST fail closed and bridge backward.
+  let doc_sym = empty_symbol_table()
+  let doc_json = "{\"packages\":[{\"name\":\"theme\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"Patch\",\"sig\":\"struct Patch { gap: Double; wide: Option[Bool] }\"}," +
+  "{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { base: Patch }\"}," +
+  "{\"kind\":\"struct\",\"name\":\"Hook\",\"sig\":\"struct Hook { cb: () -> Unit }\"}" +
+  "]}]}"
+  symtab_load_pionc_doc_json(doc_sym, doc_json)
+  let doc_env = build_external_error_env(doc_sym, [], Map())
+  assert_true(doc_env.dep_non_raise_types.contains("theme::Style"), "pure value dep struct must enter dep_non_raise_types")
+  assert_true(!doc_env.dep_non_raise_types.contains("theme::Hook"), "dep struct with -> field must NOT enter dep_non_raise_types")
+  let style_ok_src =
+  "let shared_style : @theme.Style = @theme.mk_style()\n" +
+  "fn helper_clean() -> Unit raise { let _ = shared_style; assert_true(true) }\n" +
+  "fn catcher_uses_style() -> Unit { let _ = shared_style; try ext_fail() catch { _ => () } }\n"
+  let (_, style_ok_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "style_ok_wbtest.mbt", content: style_ok_src, is_test: true }],
+    cfg,
+    doc_env,
+    [],
+  )
+  assert_true(style_ok_rw.contains("style_ok_wbtest.mbt::helper_clean"), "proven non-raise @theme.Style global must not falsely bridge backward")
+  let hook_bad_src =
+  "let shared_hook : @theme.Hook = @theme.mk_hook()\n" +
+  "fn helper_hook() -> Unit raise { let _ = shared_hook; assert_true(true) }\n" +
+  "fn catcher_uses_hook() -> Unit { let _ = shared_hook; try ext_fail() catch { _ => () } }\n"
+  let (_, hook_bad_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "hook_bad_wbtest.mbt", content: hook_bad_src, is_test: true }],
+    cfg,
+    doc_env,
+    [],
+  )
+  assert_true(!hook_bad_rw.contains("hook_bad_wbtest.mbt::helper_hook"), "callback-bearing @theme.Hook global must fail closed and bridge backward")
+
+  // Swapped alias negative: `@theme` aliased to `evil` (where `evil::Style` holds `->`), even when
+  // `dep_alias_to_canon_pkg` has both `"theme" -> "theme"` and `"evil" -> "evil"`, MUST NOT match `theme::Style`.
+  let swap_sym = empty_symbol_table()
+  symtab_load_pionc_doc_json(
+    swap_sym,
+    "{\"packages\":[{\"name\":\"theme\",\"items\":[{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { gap: Double }\"}]}," +
+    "{\"name\":\"evil\",\"items\":[{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { cb: () -> Unit }\"}," +
+    "{\"kind\":\"enum\",\"name\":\"VarMap\",\"sig\":\"enum VarMap { B { m: Map[String, Style] } }\"}]}]}",
+  )
+  swap_sym.pkg_aliases["theme"] = "evil"
+  swap_sym.dep_alias_to_canon_pkg["theme"] = "theme"
+  swap_sym.dep_alias_to_canon_pkg["evil"] = "evil"
+  let swap_env = build_external_error_env(swap_sym, [], Map())
+  assert_true(
+    !cat_a_is_proven_non_raise_ext_type(swap_env, "theme", "Style"),
+    "swapped alias @theme -> evil must check evil::Style and fail closed",
+  )
+  assert_true(
+    !swap_env.dep_non_raise_types.contains("evil::VarMap"),
+    "enum struct-variant with Map[String, Hook] must not lose tracking across generic comma",
+  )
+}
+
+test "wave3: Stage B recursive JSON wrapping (Option::Some, Result tuple, multi-line array, == cmp)" {
+  // 1. Multi-line `Some([\n  mbt_compat::MbtJson::Object(...),\n])` preserves exact line count
+  let ml = "    value: Some([\n      mbt_compat::MbtJson::Object(x),\n    ]),"
+  match stage_b_rewrite_json_map_lit(ml, 5, "Option[mbt_compat::MbtJson]", "Option[Array[mbt_compat::MbtJson]]") {
+    Some(rw) => {
+      assert_true(w3_has(rw, "Some(mbt_compat::MbtJson::Array([\n"), "multi-line Option[Array[MbtJson]] must wrap in MbtJson::Array")
+      assert_true(rw.split("\n").length() == ml.split("\n").length(), "multi-line JSON wrap must preserve exact line count")
+    }
+    None => assert_true(false, "expected multi-line Option[Array[MbtJson]] rewrite to succeed")
+  }
+
+  // 2. `Option::Some(({ let __mbt_pairs_1 = [("n", 2)]; mbt_compat::ordered_map_from_array(__mbt_pairs_1) }))` in `==` cmp
+  let cmp_ln = "  { let __mbt_aa_1 = x; let __mbt_aa_2 = Option::Some(({ let __mbt_pairs_1 = [(\"n\", 2)]; mbt_compat::ordered_map_from_array(__mbt_pairs_1) })); if !(__mbt_aa_1 == __mbt_aa_2) { panic(\"fail\") } }"
+  let eq_col = cmp_ln.index_of("==") + 1
+  match stage_b_rewrite_json_cmp_lit(cmp_ln, eq_col, "Option[mbt_compat::MbtJson]", "Option[mbt_compat::OrderedMap[String, Int]]") {
+    Some(rw) => {
+      assert_true(w3_has(rw, "Option::Some(mbt_compat::MbtJson::Object("), "Option::Some map literal in == must wrap to MbtJson::Object")
+      assert_true(w3_has(rw, "mbt_compat::MbtJson::number((2).to_double())"), "nested Int value inside Option::Some map literal must wrap to MbtJson::number")
+    }
+    None => assert_true(false, "expected Option::Some JSON cmp rewrite to succeed")
+  }
+
+  // 3. `Result[(MbtJson, Bytes), String]` via `Ok((map, b))`
+  let ok_ln = "  Ok((({ let __mbt_pairs_2 = [(\"ok\", true)]; mbt_compat::ordered_map_from_array(__mbt_pairs_2) }), bs))"
+  let ok_col = ok_ln.index_of("Ok") + 1
+  match stage_b_rewrite_json_map_lit(ok_ln, ok_col, "Result[(mbt_compat::MbtJson, Bytes), String]", "Result[(mbt_compat::OrderedMap[String, Bool], Bytes), String]") {
+    Some(rw) => {
+      assert_true(w3_has(rw, "Ok((mbt_compat::MbtJson::Object("), "Ok tuple containing map literal must wrap to MbtJson::Object")
+      assert_true(w3_has(rw, "mbt_compat::MbtJson::boolean(true)"), "nested Bool must wrap to MbtJson::boolean")
+    }
+    None => assert_true(false, "expected Result tuple JSON rewrite to succeed")
+  }
+}

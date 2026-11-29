@@ -69,6 +69,7 @@ pub struct ExternalErrorEnv {
   dep_ctor_to_err_by_alias : Map[String, String]
   dep_ctor_to_err_by_canon : Map[String, String]
   dep_ctor_to_err_canon_ambig : Map[String, Bool]
+  dep_non_raise_types : Map[String, Bool]
   cat_a_rewritten : Map[String, Bool]
 }
 
@@ -90,6 +91,7 @@ pub fn empty_external_error_env() -> ExternalErrorEnv {
     dep_ctor_to_err_by_alias: Map(),
     dep_ctor_to_err_by_canon: Map(),
     dep_ctor_to_err_canon_ambig: Map(),
+    dep_non_raise_types: Map(),
     cat_a_rewritten: Map(),
   }
 }
@@ -115,6 +117,7 @@ pub fn external_error_env_with_cat_a(
     dep_ctor_to_err_by_alias: env.dep_ctor_to_err_by_alias,
     dep_ctor_to_err_by_canon: env.dep_ctor_to_err_by_canon,
     dep_ctor_to_err_canon_ambig: env.dep_ctor_to_err_canon_ambig,
+    dep_non_raise_types: env.dep_non_raise_types,
     cat_a_rewritten: cat_a_rewritten,
   }
 }
@@ -293,6 +296,193 @@ pub fn build_external_error_env(
       None => ()
     }
   }
+  // Compute dependency types proven non-raise by monotonic fixpoint over `symtab.dep_type_sigs`:
+  // a monomorphic `struct`/`enum` with visible `{ ... }` body containing NO `->`/`raise`/`!`/`&`/`?`/`_`/`dyn`/`@pkg`
+  // whose every field/payload type is a builtin non-raise type or another proven non-raise dep type.
+  let dep_non_raise_types : Map[String, Bool] = Map()
+  let dep_parsed_refs : Array[(String, Array[String])] = []
+  for dtk in symtab.dep_type_sigs.keys() {
+    match symtab.dep_type_sigs.get(dtk) {
+      Some(sig) => {
+        if sig == "__AMBIG__" || sig.length() == 0 {
+          continue
+        }
+        let cc = dtk.index_of("::")
+        if cc <= 0 {
+          continue
+        }
+        let dpkg = dtk.slice(0, cc)
+        if symtab.canon_pkg_ambig.contains(dpkg) {
+          continue
+        }
+        let stoks = lex_moonbit(sig)
+        let sn = stoks.length() - 1
+        let mut ki = 0
+        let mut is_struct = false
+        let mut is_enum = false
+        while ki < sn {
+          if is_kw_or_id(stoks[ki], "struct") {
+            is_struct = true
+            break
+          }
+          if is_kw_or_id(stoks[ki], "enum") {
+            is_enum = true
+            break
+          }
+          if stoks[ki].kind == TokenKind::LBrace {
+            break
+          }
+          ki = ki + 1
+        }
+        if !is_struct && !is_enum {
+          continue
+        }
+        let mut lb = ki + 1
+        let mut has_tparams = false
+        while lb < sn && stoks[lb].kind != TokenKind::LBrace {
+          if stoks[lb].kind == TokenKind::LBracket {
+            has_tparams = true
+          }
+          lb = lb + 1
+        }
+        if has_tparams || lb >= sn || stoks[lb].kind != TokenKind::LBrace {
+          continue
+        }
+        let rb = find_matching_delim(stoks, lb)
+        if rb <= lb || rb >= sn {
+          continue
+        }
+        let mut bad = false
+        let refs : Array[String] = []
+        let mut k = lb + 1
+        let mut in_type = false
+        let mut paren_d = 0
+        let mut inner_brace_d = 0
+        while k < rb {
+          let tk = stoks[k]
+          let kk = tk.kind
+          if kk == TokenKind::Arrow || kk == TokenKind::Bang || kk == TokenKind::Amp ||
+          kk == TokenKind::Question || kk == TokenKind::Underscore || kk == TokenKind::PkgRef ||
+          kk == TokenKind::DotDot || is_kw_or_id(tk, "raise") || is_kw_or_id(tk, "fn") ||
+          tk.raw == "dyn" || tk.raw == "_" {
+            bad = true
+            break
+          }
+          if is_struct {
+            if kk == TokenKind::Colon && paren_d == 0 && inner_brace_d == 0 {
+              in_type = true
+              k = k + 1
+              continue
+            }
+            if (kk == TokenKind::Semi || kk == TokenKind::Comma) && paren_d == 0 && inner_brace_d == 0 {
+              in_type = false
+              k = k + 1
+              continue
+            }
+            if kk == TokenKind::LParen || kk == TokenKind::LBracket { paren_d = paren_d + 1 }
+            else if kk == TokenKind::RParen || kk == TokenKind::RBracket { if paren_d > 0 { paren_d = paren_d - 1 } }
+            else if kk == TokenKind::LBrace { inner_brace_d = inner_brace_d + 1 }
+            else if kk == TokenKind::RBrace { if inner_brace_d > 0 { inner_brace_d = inner_brace_d - 1 } }
+            if in_type {
+              if kk == TokenKind::Ident && k + 2 < rb && stoks[k + 1].kind == TokenKind::ColonColon {
+                if stoks[k + 2].kind == TokenKind::UpperIdent && !(k + 3 < rb && stoks[k + 3].kind == TokenKind::ColonColon) {
+                  let q = tk.raw
+                  let tn = stoks[k + 2].raw
+                  if q == "mbt_compat" || q.starts_with("mbt_compat__") {
+                    if !(tn == "OrderedMap" || tn == "OrderedSet" || tn == "MbtJson" || tn == "ArrayView" || tn == "ArrayBuf" || tn == "MbtRef") {
+                      refs.push(q + "::" + tn)
+                    }
+                  } else {
+                    refs.push(q + "::" + tn)
+                  }
+                  k = k + 3
+                  continue
+                } else {
+                  bad = true
+                  break
+                }
+              }
+              if kk == TokenKind::UpperIdent {
+                if k + 1 < rb && stoks[k + 1].kind == TokenKind::ColonColon {
+                  bad = true
+                  break
+                }
+                if !cat_a_is_builtin_non_raise_type(tk.raw) {
+                  refs.push(dpkg + "::" + tk.raw)
+                }
+              }
+            }
+          } else {
+            // Enum: type names appear inside variant payload `(...)` or struct-variant `: <Ty>`.
+            if kk == TokenKind::LParen || kk == TokenKind::LBracket { paren_d = paren_d + 1; k = k + 1; continue }
+            if kk == TokenKind::RParen || kk == TokenKind::RBracket { if paren_d > 0 { paren_d = paren_d - 1 }; k = k + 1; continue }
+            if kk == TokenKind::LBrace { inner_brace_d = inner_brace_d + 1; k = k + 1; continue }
+            if kk == TokenKind::RBrace { if inner_brace_d > 0 { inner_brace_d = inner_brace_d - 1 }; if inner_brace_d == 0 { in_type = false }; k = k + 1; continue }
+            if inner_brace_d > 0 && paren_d == 0 && kk == TokenKind::Colon { in_type = true; k = k + 1; continue }
+            if inner_brace_d > 0 && paren_d == 0 && (kk == TokenKind::Semi || kk == TokenKind::Comma) { in_type = false; k = k + 1; continue }
+            if paren_d > 0 || in_type {
+              if kk == TokenKind::Ident && k + 2 < rb && stoks[k + 1].kind == TokenKind::ColonColon {
+                if stoks[k + 2].kind == TokenKind::UpperIdent && !(k + 3 < rb && stoks[k + 3].kind == TokenKind::ColonColon) {
+                  let q = tk.raw
+                  let tn = stoks[k + 2].raw
+                  if q == "mbt_compat" || q.starts_with("mbt_compat__") {
+                    if !(tn == "OrderedMap" || tn == "OrderedSet" || tn == "MbtJson" || tn == "ArrayView" || tn == "ArrayBuf" || tn == "MbtRef") {
+                      refs.push(q + "::" + tn)
+                    }
+                  } else {
+                    refs.push(q + "::" + tn)
+                  }
+                  k = k + 3
+                  continue
+                } else {
+                  bad = true
+                  break
+                }
+              }
+              if kk == TokenKind::UpperIdent {
+                if k + 1 < rb && stoks[k + 1].kind == TokenKind::ColonColon {
+                  bad = true
+                  break
+                }
+                if !cat_a_is_builtin_non_raise_type(tk.raw) {
+                  refs.push(dpkg + "::" + tk.raw)
+                }
+              }
+            }
+          }
+          k = k + 1
+        }
+        if !bad {
+          dep_parsed_refs.push((dtk, refs))
+        }
+      }
+      None => ()
+    }
+  }
+  let mut dnr_changed = true
+  while dnr_changed {
+    dnr_changed = false
+    for entry in dep_parsed_refs {
+      let dtk = entry.0
+      if dep_non_raise_types.contains(dtk) {
+        continue
+      }
+      let mut all_ok = true
+      for r in entry.1 {
+        if r == dtk {
+          continue
+        }
+        if !dep_non_raise_types.contains(r) {
+          all_ok = false
+          break
+        }
+      }
+      if all_ok {
+        dep_non_raise_types[dtk] = true
+        dnr_changed = true
+      }
+    }
+  }
   ExternalErrorEnv::{
     pkg_aliases: pkg_aliases,
     moon_import_paths: moon_import_paths,
@@ -310,6 +500,7 @@ pub fn build_external_error_env(
     dep_ctor_to_err_by_alias: dep_ctor_to_err_by_alias,
     dep_ctor_to_err_by_canon: dep_ctor_to_err_by_canon,
     dep_ctor_to_err_canon_ambig: dep_ctor_to_err_canon_ambig,
+    dep_non_raise_types: dep_non_raise_types,
     cat_a_rewritten: cat_a_rewritten,
   }
 }
@@ -4010,7 +4201,7 @@ pub fn lower_checked_errors_with_env(
   }
 
   // Pass 1: lower every file
-  let (catch_reachable_nodes, _) = cat_a_compute_catch_reachability(sources, all_toks)
+  let (catch_reachable_nodes, _) = cat_a_compute_catch_reachability(sources, all_toks, cfg, env)
   let out_sources : Array[SourceFile] = []
   let mut any_fail = false
   let mut any_out = false

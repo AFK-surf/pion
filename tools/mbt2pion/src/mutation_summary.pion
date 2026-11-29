@@ -281,6 +281,7 @@ pub struct PkgMutationSummary {
   non_escaping_cb_params : Map[String, Map[Int, Bool]]
   pure_map_fields : Map[String, Bool]
   pure_map_globals : Map[String, Bool]
+  unescaped_const_arrays : Map[String, Bool]
   top_level_var_types : Map[String, String]
   pub_fn_keys : Map[String, Bool]
   top_level_value_bindings : Map[String, Bool]
@@ -327,6 +328,7 @@ pub fn PkgMutationSummary::empty() -> PkgMutationSummary {
     non_escaping_cb_params: Map(),
     pure_map_fields: Map(),
     pure_map_globals: Map(),
+    unescaped_const_arrays: Map(),
     top_level_var_types: Map(),
     pub_fn_keys: Map(),
     top_level_value_bindings: Map(),
@@ -5522,7 +5524,8 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
     }
   }
 
-  // Pass 1.4: Package-level immutable pure Map/Set bindings (`pkg.pure_map_globals`).
+  // Pass 1.4: Package-level immutable pure Map/Set bindings (`pkg.pure_map_globals`)
+  // and private non-escaping immutable top-level array literals (`pkg.unescaped_const_arrays`).
   if top_level_map_cands.length() > 0 {
     let pkg_reassigned : Map[String, Bool] = Map()
     for ts_f in all_tokens {
@@ -5542,6 +5545,138 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
       if !ms_span_has_new_by(ts_c, c_s, c_e) &&
       ms_is_pure_map_ctor_expr(pkg, ts_c, c_s, c_e, empty_vt, empty_forb, empty_gen) {
         pkg.pure_map_globals[c_nm] = true
+      }
+      // Private non-escaping immutable top-level array literal `let c_nm [: Array[...]] = [...]`:
+      // verify non-pub, literal `[...]` RHS, and EVERY package-wide occurrence is strictly a
+      // non-mutating, non-escaping read (never mutated, aliased, passed out, or interpolated).
+      if c_s < c_e && ts_c[c_s].kind == TokenKind::LBracket && find_matching_delim(ts_c, c_s) == c_e - 1 {
+        let mut decl_is_pub = false
+        let mut decl_ni = -1
+        let mut dk = c_s - 1
+        while dk >= 0 {
+          if ts_c[dk].kind == TokenKind::Keyword && (ts_c[dk].raw == "let" || ts_c[dk].raw == "const") {
+            if dk + 1 < c_s && ts_c[dk + 1].kind == TokenKind::Ident && ts_c[dk + 1].raw == c_nm {
+              decl_ni = dk + 1
+            }
+            if dk > 0 && ((ts_c[dk - 1].kind == TokenKind::Keyword && ts_c[dk - 1].raw == "pub") || ts_c[dk - 1].kind == TokenKind::RParen) {
+              decl_is_pub = true
+            }
+            break
+          }
+          dk = dk - 1
+        }
+        if !decl_is_pub && decl_ni >= 0 {
+          let cname_set : Map[String, Bool] = Map()
+          cname_set[c_nm] = true
+          let mut all_reads_safe = true
+          let mut fi_u = 0
+          while fi_u < all_tokens.length() && all_reads_safe {
+            let ts_u = all_tokens[fi_u]
+            let nu = ts_u.length() - 1
+            let mut ui = 0
+            while ui < nu && all_reads_safe {
+              let utk = ts_u[ui]
+              if utk.kind == TokenKind::InterpString || utk.kind == TokenKind::InterpMultiline || utk.kind == TokenKind::StringLit {
+                for sub in interp_holes(utk.raw) {
+                  if sub.length() > 1 && span_mentions(sub, 0, sub.length() - 1, cname_set) {
+                    all_reads_safe = false
+                    break
+                  }
+                }
+              } else if utk.kind == TokenKind::Ident && utk.raw == c_nm {
+                if fi_u == c_fi && ui == decl_ni {
+                  ui = ui + 1
+                  continue
+                }
+                // Field/member access `.c_nm` or `::c_nm` is not the global itself.
+                if ui > 0 && (ts_u[ui - 1].kind == TokenKind::Dot || ts_u[ui - 1].kind == TokenKind::ColonColon) {
+                  ui = ui + 1
+                  continue
+                }
+                // `for ... in c_nm {`
+                if ui >= 2 && ts_u[ui - 1].kind == TokenKind::Keyword && ts_u[ui - 1].raw == "in" &&
+                ui + 1 < nu && ts_u[ui + 1].kind == TokenKind::LBrace {
+                  ui = ui + 1
+                  continue
+                }
+                // Read-only indexing `c_nm[idx]` (never `c_nm[idx] = ...` / `+=` etc.,
+                // and NEVER slice `c_nm[a:b]` which creates an aliasing ArrayView).
+                if ui + 1 < nu && ts_u[ui + 1].kind == TokenKind::LBracket && !ts_u[ui + 1].newline_before {
+                  let rb_u = find_matching_delim(ts_u, ui + 1)
+                  if rb_u > ui + 1 && rb_u < nu {
+                    let mut has_top_colon = false
+                    let mut sk_u = ui + 2
+                    let mut sd_u = 0
+                    while sk_u < rb_u {
+                      let skk = ts_u[sk_u].kind
+                      if skk == TokenKind::LParen || skk == TokenKind::LBracket || skk == TokenKind::LBrace { sd_u = sd_u + 1 }
+                      else if skk == TokenKind::RParen || skk == TokenKind::RBracket || skk == TokenKind::RBrace { if sd_u > 0 { sd_u = sd_u - 1 } }
+                      else if sd_u == 0 && skk == TokenKind::Colon {
+                        has_top_colon = true
+                        break
+                      }
+                      sk_u = sk_u + 1
+                    }
+                    let after_raw = if rb_u + 1 < nu { ts_u[rb_u + 1].raw } else { "" }
+                    let is_assign = after_raw.ends_with("=") && after_raw != "==" &&
+                    after_raw != "!=" && after_raw != "<=" && after_raw != ">="
+                    if !has_top_colon && !is_assign {
+                      ui = ui + 1
+                      continue
+                    }
+                  }
+                }
+                // Safe read-only method calls: `.length()`, `.is_empty()`, `.get(...)`, `.contains(...)`, `.copy()`
+                // or immediate non-escaping `.iter().(any|all|find_first|count|collect|to_array|head|last|nth)(...)`
+                if ui + 3 < nu && ts_u[ui + 1].kind == TokenKind::Dot &&
+                ts_u[ui + 2].kind == TokenKind::Ident && ts_u[ui + 3].kind == TokenKind::LParen {
+                  let um = ts_u[ui + 2].raw
+                  if um == "length" || um == "is_empty" || um == "get" || um == "contains" || um == "copy" {
+                    ui = ui + 1
+                    continue
+                  }
+                  if (um == "iter" || um == "iter2" || um == "rev_iter") &&
+                  ui + 7 < nu && find_matching_delim(ts_u, ui + 3) == ui + 4 &&
+                  ts_u[ui + 5].kind == TokenKind::Dot && ts_u[ui + 7].kind == TokenKind::LParen {
+                    let uc = ts_u[ui + 6].raw
+                    if uc == "any" || uc == "all" || uc == "find_first" || uc == "count" ||
+                    uc == "collect" || uc == "to_array" || uc == "head" || uc == "last" || uc == "nth" {
+                      ui = ui + 1
+                      continue
+                    }
+                  }
+                }
+                // Already-rewritten `mbt_compat::arr_iter(c_nm).<imm_consumer>(...)` or `mbt_compat::arr_get(c_nm, ...)`
+                if ui >= 4 && ts_u[ui - 1].kind == TokenKind::LParen &&
+                ts_u[ui - 2].kind == TokenKind::Ident && ts_u[ui - 3].kind == TokenKind::ColonColon &&
+                ts_u[ui - 4].raw == "mbt_compat" && !pkg.top_level_bindings.contains("mbt_compat") {
+                  let mf = ts_u[ui - 2].raw
+                  if (mf == "arr_get" || mf == "arr_last" || mf == "arr_contains") &&
+                  ui + 1 < nu && (ts_u[ui + 1].kind == TokenKind::Comma || ts_u[ui + 1].kind == TokenKind::RParen) {
+                    ui = ui + 1
+                    continue
+                  }
+                  if (mf == "arr_iter" || mf == "arr_iter2" || mf == "arr_rev_iter") &&
+                  ui + 4 < nu && ts_u[ui + 1].kind == TokenKind::RParen &&
+                  ts_u[ui + 2].kind == TokenKind::Dot && ts_u[ui + 4].kind == TokenKind::LParen {
+                    let uc = ts_u[ui + 3].raw
+                    if uc == "any" || uc == "all" || uc == "find_first" || uc == "count" ||
+                    uc == "collect" || uc == "to_array" || uc == "head" || uc == "last" || uc == "nth" {
+                      ui = ui + 1
+                      continue
+                    }
+                  }
+                }
+                all_reads_safe = false
+              }
+              ui = ui + 1
+            }
+            fi_u = fi_u + 1
+          }
+          if all_reads_safe {
+            pkg.unescaped_const_arrays[c_nm] = true
+          }
+        }
       }
     }
   }
@@ -7059,7 +7194,7 @@ fn ms_is_unshadowed_array_ty(pkg : PkgMutationSummary, ty : String) -> Bool {
 }
 
 fn ms_is_non_escaping_mbt_compat_arr_arg0(m : String) -> Bool {
-  m == "arr_push" || m == "arr_push_iter" || m == "arr_sort_by" || m == "arr_sort_by_key" ||
+  m == "arr_push" || m == "arr_push_iter" || m == "arr_sort" || m == "arr_sort_by" || m == "arr_sort_by_key" ||
   m == "arr_filter" || m == "arr_map" || m == "arr_mapi" || m == "arr_filter_map" ||
   m == "arr_search_by" || m == "arr_find_first" || m == "arr_any" || m == "arr_all" ||
   m == "arr_fold" || m == "arr_each" || m == "arr_eachi" || m == "arr_rev_each" ||
@@ -7429,7 +7564,7 @@ fn ms_param_is_non_escaping_arr(
         let m = tokens[j + 2].raw
         if m == "push" || m == "pop" || m == "length" || m == "is_empty" || m == "get" ||
         m == "last" || m == "clear" || m == "reverse" || m == "rev_in_place" ||
-        m == "sort_by" || m == "sort_by_key" || m == "copy" {
+        m == "sort" || m == "sort_by" || m == "sort_by_key" || m == "copy" || m == "contains" {
           j = j + 1
           continue
         }
@@ -7995,6 +8130,12 @@ fn ms_is_fresh_array_call_expr_d(
     ms_is_unshadowed_builtin_head(pkg, rty, rh, m, empty_g) {
       return true
     }
+    // `<Array>.copy()` always allocates a fresh `Array`.
+    if m == "copy" && lp + 1 == e - 1 &&
+    rh == "Array" &&
+    ms_is_unshadowed_builtin_head(pkg, rty, rh, m, empty_g) {
+      return true
+    }
     // Local type method `T::m`
     if rh.length() > 0 && !ms_is_qualified_external_ty(rty) && !pkg.using_type_targets.contains(rh) &&
     !pkg.type_alias_names.contains(rh) {
@@ -8208,7 +8349,7 @@ fn ms_is_unescaped_fresh_local_in_scope(
   if vname.length() == 0 || scope_open < 0 || scope_close <= scope_open {
     return false
   }
-  // Find single `let [mut] vname` whose block stays open through `use_pos`.
+  // Find `let [mut] vname` whose block stays open through `use_pos`.
   let mut bind = -1
   let mut let_cnt = 0
   let mut k = scope_open + 1
@@ -8222,39 +8363,109 @@ fn ms_is_unescaped_fresh_local_in_scope(
     }
     k = k + 1
   }
-  if bind < 0 || let_cnt != 1 {
+  if bind < 0 {
     return false
   }
-  // Must not also be bound as a parameter, pattern, for-var, or closure param in `scope_open`.
-  if name_binding_count(tokens, scope_open, vname) != 1 {
-    return false
+  // Exact lexical lifetime `[scan_open, scan_close)` of `bind`:
+  // - Single binding in `scope_open`: check the whole `(scope_open, scope_close)` as usual.
+  // - Sequential shadowing (`let_cnt > 1`) when `allow_secondary_channels == false`: restrict
+  //   to `bind`'s enclosing block from `bind`'s initializer end up to the next depth-0
+  //   `let [mut] vname` (or block close), rejecting any nested binding of `vname` in that range.
+  let mut scan_open = scope_open
+  let mut scan_close = scope_close
+  let mut use_scan_start = -1
+  if let_cnt != 1 {
+    if allow_secondary_channels || allowed_closure_lb >= 0 {
+      return false
+    }
+    let blk_open = enclosing_open(tokens, bind, scope_open, TokenKind::LBrace)
+    let eff_open = if blk_open >= scope_open { blk_open } else { scope_open }
+    let eff_close = find_matching_delim(tokens, eff_open)
+    if eff_close <= eff_open || use_pos >= eff_close {
+      return false
+    }
+    let mut live_end = eff_close
+    let mut d = 0
+    let mut sk = bind + 1
+    while sk < eff_close {
+      let skk = tokens[sk].kind
+      if skk == TokenKind::LBrace { d = d + 1 }
+      else if skk == TokenKind::RBrace { if d > 0 { d = d - 1 } }
+      else if d == 0 && tokens[sk].kind == TokenKind::Ident && tokens[sk].raw == vname &&
+      (tokens[sk - 1].raw == "let" || (tokens[sk - 1].raw == "mut" && sk >= 2 && tokens[sk - 2].raw == "let")) {
+        live_end = sk - (if tokens[sk - 1].raw == "mut" { 2 } else { 1 })
+        break
+      }
+      sk = sk + 1
+    }
+    if use_pos >= live_end {
+      return false
+    }
+    // Reject any inner/shadowing binding of `vname` (`let`/`for`/closure param/pattern) inside `(bind, live_end)`.
+    let mut bk = bind + 1
+    while bk < live_end {
+      let btk = tokens[bk]
+      if btk.kind == TokenKind::Ident && btk.raw == vname &&
+      !(tokens[bk - 1].kind == TokenKind::Dot || tokens[bk - 1].kind == TokenKind::ColonColon) {
+        let pk = tokens[bk - 1]
+        if pk.raw == "let" || pk.raw == "mut" || pk.raw == "fn" || pk.raw == "for" || pk.raw == "as" {
+          return false
+        }
+        if (pk.kind == TokenKind::LParen || pk.kind == TokenKind::Comma) &&
+        bk + 1 < live_end && (tokens[bk + 1].kind == TokenKind::Colon || tokens[bk + 1].raw == "in") {
+          return false
+        }
+        if pk.kind == TokenKind::LParen || pk.kind == TokenKind::Comma {
+          let po = enclosing_open(tokens, bk, bind, TokenKind::LParen)
+          if po > bind {
+            let pb = tokens[po - 1]
+            let pc = find_matching_delim(tokens, po)
+            let pa = if pc + 1 < live_end { tokens[pc + 1].raw } else { "" }
+            let bc0 = if pb.raw.length() > 0 { pb.raw.code_unit_at(0) } else { 0 }
+            if pb.raw == "let" || pb.raw == "fn" || pa == "=>" || pa == "=" ||
+            (pb.kind == TokenKind::UpperIdent && bc0 >= 65 && bc0 <= 90) {
+              return false
+            }
+          }
+        }
+      }
+      bk = bk + 1
+    }
+    scan_open = eff_open
+    scan_close = live_end
+    use_scan_start = bind
+  } else {
+    // Must not also be bound as a parameter, pattern, for-var, or closure param in `scope_open`.
+    if name_binding_count(tokens, scope_open, vname) != 1 {
+      return false
+    }
   }
   // Locate `=` and verify initializer `[q + 1, re)` is a fresh array call/expr.
   let mut q = bind + 1
-  if q < scope_close && tokens[q].kind == TokenKind::Colon {
+  if q < scan_close && tokens[q].kind == TokenKind::Colon {
     let mut d = 0
-    while q < scope_close && !(d == 0 && tokens[q].kind == TokenKind::Eq) {
+    while q < scan_close && !(d == 0 && tokens[q].kind == TokenKind::Eq) {
       let qk = tokens[q].kind
-      if qk == TokenKind::LBracket || qk == TokenKind::LParen { d = d + 1 }
-      else if qk == TokenKind::RBracket || qk == TokenKind::RParen { if d > 0 { d = d - 1 } }
+      if qk == TokenKind::LBracket || qk == TokenKind::LBrace || qk == TokenKind::LParen { d = d + 1 }
+      else if qk == TokenKind::RBracket || qk == TokenKind::RBrace || qk == TokenKind::RParen { if d > 0 { d = d - 1 } }
       q = q + 1
     }
   }
-  if q >= scope_close || tokens[q].kind != TokenKind::Eq {
+  if q >= scan_close || tokens[q].kind != TokenKind::Eq {
     return false
   }
-  let re = let_init_end(tokens, q + 1, scope_close)
+  let re = let_init_end(tokens, q + 1, scan_close)
   if re > use_pos || !ms_is_fresh_array_call_expr(pkg, tokens, q + 1, re, content, qfi_opt, vt) {
     return false
   }
-  // Collect all nested closure spans inside `(scope_open, scope_close)` and classify which ones
+  // Collect all nested closure spans inside `(scan_open, scan_close)` and classify which ones
   // are proven non-escaping (direct-call-only local `let c = fn(...) { ... }` OR direct positional
   // arg to a proven non-escaping callback param / synchronous `mbt_compat::arr_*` HOF).
-  let closure_ranges = ms_collect_closures_in_scope(tokens, scope_open, scope_close)
+  let closure_ranges = ms_collect_closures_in_scope(tokens, if use_scan_start >= 0 { re - 1 } else { scan_open }, scan_close)
   let non_esc_closure_lbs : Map[Int, Bool] = Map()
   if allow_secondary_channels {
     for cr in closure_ranges {
-      match ms_find_direct_call_arg_slot(pkg, tokens, cr.0, cr.2 + 1, scope_open, content, qfi_opt, vt) {
+      match ms_find_direct_call_arg_slot(pkg, tokens, cr.0, cr.2 + 1, scan_open, content, qfi_opt, vt) {
         Some((ckey, aidx, hof_kind)) => {
           if hof_kind == 2 {
             non_esc_closure_lbs[cr.1] = true
@@ -8275,7 +8486,7 @@ fn ms_is_unescaped_fresh_local_in_scope(
         if non_esc_closure_lbs.contains(cr.1) {
           continue
         }
-        if ms_is_local_direct_call_only_closure(tokens, cr.0, cr.1, cr.2, scope_open, scope_close, closure_ranges, non_esc_closure_lbs) {
+        if ms_is_local_direct_call_only_closure(tokens, cr.0, cr.1, cr.2, scan_open, scan_close, closure_ranges, non_esc_closure_lbs) {
           non_esc_closure_lbs[cr.1] = true
           cl_changed = true
         }
@@ -8289,8 +8500,8 @@ fn ms_is_unescaped_fresh_local_in_scope(
     tokens,
     vname,
     bind,
-    scope_open,
-    scope_close,
+    if use_scan_start >= 0 { re - 1 } else { scan_open },
+    scan_close,
     allowed_positions,
     closure_ranges,
     non_esc_closure_lbs,
@@ -8455,10 +8666,29 @@ fn ms_is_unescaped_var_uses_in_scope(
         j = j + 1
         continue
       }
-      // Indexing `vname[...]` (same line, never newline-separated array literal `[1, 2]`) -> non-escaping
+      // Indexing `vname[idx]` (same line, never newline-separated array literal `[1, 2]`,
+      // and NEVER slice `vname[a:b]` which creates an aliasing view) -> non-escaping
       if j + 1 < scope_close && tokens[j + 1].kind == TokenKind::LBracket && !tokens[j + 1].newline_before {
-        j = j + 1
-        continue
+        let rb_j = find_matching_delim(tokens, j + 1)
+        if rb_j > j + 1 && rb_j < scope_close {
+          let mut has_top_colon = false
+          let mut sk_j = j + 2
+          let mut sd_j = 0
+          while sk_j < rb_j {
+            let skk = tokens[sk_j].kind
+            if skk == TokenKind::LParen || skk == TokenKind::LBracket || skk == TokenKind::LBrace { sd_j = sd_j + 1 }
+            else if skk == TokenKind::RParen || skk == TokenKind::RBracket || skk == TokenKind::RBrace { if sd_j > 0 { sd_j = sd_j - 1 } }
+            else if sd_j == 0 && skk == TokenKind::Colon {
+              has_top_colon = true
+              break
+            }
+            sk_j = sk_j + 1
+          }
+          if !has_top_colon {
+            j = j + 1
+            continue
+          }
+        }
       }
       // Safe local method call `vname.<m>(...)`
       if j + 3 < scope_close && tokens[j + 1].kind == TokenKind::Dot &&
@@ -8466,7 +8696,7 @@ fn ms_is_unescaped_var_uses_in_scope(
         let m = tokens[j + 2].raw
         if m == "push" || m == "pop" || m == "length" || m == "is_empty" || m == "get" ||
         m == "last" || m == "clear" || m == "reverse" || m == "rev_in_place" ||
-        m == "sort_by" || m == "sort_by_key" || m == "copy" {
+        m == "sort" || m == "sort_by" || m == "sort_by_key" || m == "copy" || m == "contains" {
           j = j + 1
           continue
         }
@@ -8680,6 +8910,55 @@ pub fn ms_is_fresh_unnamed_receiver_in_interp_hole(
   ms_is_fresh_array_call_expr_with_outer(pkg, hole_tokens, recv_s, dot_i, hole_content, None, vt, outer_tokens, fn_body_open)
 }
 
+///| Gate C helper: true iff `tokens[dot_i]` is `<recv>.(iter|iter2|rev_iter)()` followed immediately
+///| by a purely callback-free adapter chain (`.rev()`, `.enumerate()`, `.take(<int_lit>)`, `.drop(<int_lit>)`)
+///| and a callback-free terminal consumer (`.collect()`, `.to_array()`, `.count()`, `.head()`, `.last()`,
+///| `.nth(<int_lit>)`). Because zero user code executes between iterator creation and full consumption,
+///| `<recv>` cannot be mutated or shrunk during iteration regardless of aliasing.
+pub fn ms_is_pure_no_cb_iter_chain(tokens : Array[Token], dot_i : Int) -> Bool {
+  let n = tokens.length() - 1
+  if dot_i < 1 || dot_i + 3 >= n || tokens[dot_i].kind != TokenKind::Dot ||
+  !(tokens[dot_i + 1].raw == "iter" || tokens[dot_i + 1].raw == "iter2" || tokens[dot_i + 1].raw == "rev_iter") ||
+  tokens[dot_i + 2].kind != TokenKind::LParen || find_matching_delim(tokens, dot_i + 2) != dot_i + 3 {
+    return false
+  }
+  let mut cur = dot_i + 4
+  let mut steps = 0
+  while cur + 2 < n && steps < 16 {
+    if tokens[cur].kind != TokenKind::Dot || tokens[cur + 1].kind != TokenKind::Ident ||
+    tokens[cur + 2].kind != TokenKind::LParen {
+      return false
+    }
+    let m = tokens[cur + 1].raw
+    let lp = cur + 2
+    let rp = find_matching_delim(tokens, lp)
+    if rp <= lp || rp >= n {
+      return false
+    }
+    let is_zero_arg = rp == lp + 1
+    let is_int_lit_arg = (rp == lp + 2 && tokens[lp + 1].kind == TokenKind::IntLit) ||
+    (rp == lp + 3 && tokens[lp + 1].kind == TokenKind::Minus && tokens[lp + 2].kind == TokenKind::IntLit)
+    if (m == "collect" || m == "to_array" || m == "count" || m == "head" || m == "last") && is_zero_arg {
+      return true
+    }
+    if m == "nth" && is_int_lit_arg {
+      return true
+    }
+    if (m == "rev" || m == "enumerate") && is_zero_arg {
+      cur = rp + 1
+      steps = steps + 1
+      continue
+    }
+    if (m == "take" || m == "drop") && is_int_lit_arg {
+      cur = rp + 1
+      steps = steps + 1
+      continue
+    }
+    return false
+  }
+  false
+}
+
 ///| Gate C helper: true iff `tokens[dot_i]` is `<recv>.iter().(any|all|find_first)(cb)` where
 ///| `<recv>` is EITHER:
 ///|   1. An unnamed freshly allocated array expression (`[..]`, `mbt_compat::arr_*`, `<map>.keys()`,
@@ -8757,6 +9036,11 @@ pub fn ms_is_fresh_receiver_for_imm_iter(
     let vname = tokens[dot_i - 1].raw
     let vset : Map[String, Bool] = Map()
     vset[vname] = true
+    // Case 3: Private unescaped immutable top-level array literal (`pkg.unescaped_const_arrays`),
+    // provided `vname` is not locally shadowed anywhere in `fn_body_open`.
+    if pkg.unescaped_const_arrays.contains(vname) && name_binding_count(tokens, fn_body_open, vname) == 0 {
+      return true
+    }
     if span_mentions(tokens, close_p + 4, cb_close, vset) {
       return false
     }
@@ -8793,6 +9077,23 @@ pub fn ms_is_fresh_receiver_for_imm_iter(
     }
     let allowed : Map[Int, Bool] = Map()
     allowed[dot_i - 1] = true
+    // If `vname` is also returned as the sole final tail expression of `scope_open` strictly after
+    // `cb_close`, it cannot be aliased while `vname.iter().(any|all|find_first)(cb)` executes.
+    let mut tail_s = -1
+    let mut tail_e = -1
+    let mut ts_i = scope_open + 1
+    while ts_i < scope_close {
+      if tokens[ts_i].kind == TokenKind::Semi { ts_i = ts_i + 1; continue }
+      let te_i = statement_end(tokens, ts_i, scope_close)
+      if te_i <= ts_i { break }
+      tail_s = ts_i
+      tail_e = te_i
+      ts_i = te_i
+    }
+    if tail_s > cb_close && tail_e == tail_s + 1 &&
+    tokens[tail_s].kind == TokenKind::Ident && tokens[tail_s].raw == vname {
+      allowed[tail_s] = true
+    }
     if ms_is_unescaped_fresh_local_in_scope(pkg, tokens, vname, scope_open, scope_close, dot_i - 1, allowed, content, qfi_opt, vt, false, -1) {
       return true
     }

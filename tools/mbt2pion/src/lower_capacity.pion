@@ -926,11 +926,8 @@ pub fn shrink_snapshot_hazard_with_qt(
   }
   let head = if h >= 0 && tokens[h].kind == TokenKind::Ident { tokens[h].raw } else { "" }
   let is_field = h < name_i - 2
-  // Enclosing function: name and parameters.
-  let mut f = body_open - 1
-  while f > 0 && tokens[f].raw != "fn" {
-    f = f - 1
-  }
+  // Enclosing function: name and parameters (never scan backwards past a `test`/`init` block).
+  let f = fn_start_of(tokens, body_open)
   let mut fname = ""
   let params : Map[String, Bool] = Map()
   if f >= 0 && tokens[f].raw == "fn" && f + 1 < body_open {
@@ -2060,12 +2057,9 @@ fn callable_locals(tokens : Array[Token], body_open : Int) -> Map[String, Bool] 
     return out
   }
   let body_close = find_matching_delim(tokens, body_open)
-  // Function parameters: `fn name(p : T, ..)` before the body.
-  let mut f = body_open - 1
-  while f > 0 && tokens[f].raw != "fn" {
-    f = f - 1
-  }
-  let mut k = f + 1
+  // Function parameters: `fn name(p : T, ..)` before the body (`-1` for `test`/`init` blocks).
+  let f = fn_start_of(tokens, body_open)
+  let mut k = if f >= 0 { f + 1 } else { body_open }
   while k < body_open {
     if tokens[k].kind == TokenKind::Ident && k + 1 < body_open && tokens[k + 1].kind == TokenKind::Colon &&
     (tokens[k - 1].kind == TokenKind::LParen || tokens[k - 1].kind == TokenKind::Comma) {
@@ -2489,15 +2483,27 @@ fn fn_start_of(tokens : Array[Token], body_open : Int) -> Int {
   let mut f = body_open - 1
   while f >= 0 {
     let fk = tokens[f].kind
-    if fk == TokenKind::RParen || fk == TokenKind::RBracket || fk == TokenKind::RBrace {
+    if fk == TokenKind::RBrace {
+      // A `fn` header never contains a top-level `}`; hitting one means `body_open` is a `test`/`init`/other block.
+      if d == 0 {
+        return -1
+      }
+      d = d + 1
+    } else if fk == TokenKind::RParen || fk == TokenKind::RBracket {
       d = d + 1
     } else if fk == TokenKind::LParen || fk == TokenKind::LBracket || fk == TokenKind::LBrace {
       if d == 0 {
         return -1
       }
       d = d - 1
-    } else if d == 0 && tokens[f].raw == "fn" {
-      return f
+    } else if d == 0 {
+      let r = tokens[f].raw
+      if r == "fn" {
+        return f
+      }
+      if r == "test" || r == "init" || r == "struct" || r == "enum" || r == "trait" || r == "let" || r == "const" {
+        return -1
+      }
     }
     f = f - 1
   }
@@ -2927,10 +2933,8 @@ pub fn closure_body_opacity(tokens : Array[Token], o : Int, oc : Int, callables 
 ///| parentheses, a `let (..)` / `=>` tuple, after `as`). Only a name bound once is followed to its closure.
 fn name_binding_count(tokens : Array[Token], body_open : Int, name : String) -> Int {
   let body_close = find_matching_delim(tokens, body_open)
-  let mut f = body_open - 1
-  while f > 0 && tokens[f].raw != "fn" {
-    f = f - 1
-  }
+  let fn_s = fn_start_of(tokens, body_open)
+  let f = if fn_s >= 0 { fn_s } else { body_open }
   let mut n = 0
   let mut k = f + 1
   while k < body_close {
