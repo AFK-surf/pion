@@ -142,6 +142,9 @@ pub struct QbeMonoTarget {
 ///|
 pub struct QbeMonoReq {
   sym : String
+  base_sym : String
+  is_canon : Bool
+  canon_rep_tys : Array[Ty]
   finfo : FnInfo
   subst : Map[String, Ty]
   /// Canonical package whose source declares the fn ("" = this package): its
@@ -241,6 +244,16 @@ pub struct QbeGen {
   mono_queue : Array[QbeMonoReq]
   mut mono_emitted : Int
   mut mono_pkg : String
+  generic_canon_scan_done : Map[String, Bool]
+  generic_canon_unsafe : Map[String, Bool]
+  generic_canon_rev_edges : Map[String, Array[String]]
+  mut canon_mono_sym : String
+  mut canon_mono_rep_tys : Array[Ty]
+  verify_mono_canon : Bool
+  mut verify_mono_in_progress : Bool
+  mono_canon_rep_ssa : Map[String, String]
+  mono_canon_check_seen : Map[String, Bool]
+  mono_canon_check_queue : Array[QbeMonoReq]
   generic_meth_indexed_pkgs : Map[String, Bool]
   generic_meth_index : Map[String, Array[String]]
   generic_scan_done : Map[String, Bool]
@@ -1080,6 +1093,1513 @@ fn qbe_mono_fn_sym(
       None => TError
     }
     sb.write_string(qbe_mangle_ty(t))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+let QBE_MONO_CANON_VERIFY : AtomicInt = AtomicInt::new(0)
+
+///|
+pub fn qbe_set_verify_mono_canon(enabled : Bool) -> Unit {
+  QBE_MONO_CANON_VERIFY.store(if enabled { 1 } else { 0 })
+}
+
+///|
+fn qbe_ty_contains_any_ty(haystack : Ty, needles : Array[Ty]) -> Bool {
+  let hm = qbe_mangle_ty(haystack)
+  let mut ni = 0
+  while ni < needles.length() {
+    if hm == qbe_mangle_ty(needles[ni]) {
+      return true
+    }
+    ni = ni + 1
+  }
+  match haystack {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+      qbe_ty_contains_any_ty(e, needles)
+    TResult(a, b) | TMap(a, b) =>
+      qbe_ty_contains_any_ty(a, needles) || qbe_ty_contains_any_ty(b, needles)
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      let mut i = 0
+      while i < es.length() {
+        if qbe_ty_contains_any_ty(es[i], needles) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      if qbe_ty_contains_any_ty(r, needles) {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_ty_contains_any_ty(ps[i], needles) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
+  if qbe_ty_has_param(t) || qbe_ty_has_error(t) {
+    return ""
+  }
+  match t {
+    TMap(_, _) | TChannel(_) | TMutex(_) | TStrView | TBytesView | TDynTrait(_) =>
+      return ""
+    TOption(inner) => {
+      match inner {
+        TOption(_) => return ""
+        _ => ()
+      }
+      let itag = qbe_canon_rc_tag(g, inner)
+      return if itag.length() > 0 { "Option_" + itag } else { "" }
+    }
+    _ => ()
+  }
+  if qbe_abi_ty(t) != "l" {
+    return ""
+  }
+  let saved_subst = g.cur_type_subst
+  g.cur_type_subst = Map([])
+  let tag = if !qbe_is_obj_ty(g, t) || !qbe_is_niche_opt_inner(g, t) {
+    ""
+  } else if qbe_is_u8_array_elem(g, t) || qbe_is_4b_array_elem(g, t) {
+    ""
+  } else if qbe_flat_pod_stride(g, t) > 0 || qbe_ty_has_vmap(g, t, 0) {
+    ""
+  } else {
+    let is_pod = match qbe_pure_scalar_pod_struct_info(g, t) {
+      Some(_) => true
+      None =>
+        match qbe_pure_scalar_pod_enum_info(g, t) {
+          Some(_) => true
+          None => false
+        }
+    }
+    if is_pod {
+      ""
+    } else if qbe_ty_has_flat_struct(g, t, 0) {
+      "_ZM"
+    } else if qbe_ty_needs_deep_freeze(g, t, 0) {
+      "_ZD"
+    } else {
+      "_ZO"
+    }
+  }
+  g.cur_type_subst = saved_subst
+  tag
+}
+
+///|
+fn qbe_tparam_in_tc_eq_or_op(tc : TypeChecker, fk : String, tp : String) -> Bool {
+  match tc.eq_tparams.get(fk) {
+    Some(tps) => if str_arr_contains(tps, tp) { return true }
+    None => ()
+  }
+  match tc.op_tparams.get(fk) {
+    Some(ops) =>
+      if str_arr_contains(ops, "num:" + tp) ||
+        str_arr_contains(ops, "add:" + tp) ||
+        str_arr_contains(ops, "int:" + tp) ||
+        str_arr_contains(ops, "ord:" + tp) {
+        return true
+      }
+    None => ()
+  }
+  false
+}
+
+///|
+fn qbe_tparam_has_eq_or_op(
+  g : QbeGen,
+  finfo : FnInfo,
+  norm_decl_pkg : String,
+  tp : String,
+) -> Bool {
+  if !g.tc.in_pass3 {
+    return qbe_fn_body_has_eq(g, finfo, norm_decl_pkg) ||
+      qbe_fn_body_has_arith(g, finfo, norm_decl_pkg)
+  }
+  let fk = span_key(finfo.decl.span)
+  if qbe_tparam_in_tc_eq_or_op(g.tc, fk, tp) {
+    return true
+  }
+  if norm_decl_pkg != "" {
+    match g.tc.all_imported_pkgs.get(norm_decl_pkg) {
+      Some(ipkg) => if qbe_tparam_in_tc_eq_or_op(ipkg.tc, fk, tp) { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+fn qbe_ty_has_sync_or_map(
+  g : QbeGen,
+  ty : Ty,
+  depth : Int,
+  seen : Map[String, Bool],
+) -> Bool {
+  if depth > 24 {
+    return true
+  }
+  match ty {
+    TChannel(_) | TMutex(_) | TMap(_, _) | TDynTrait(_) => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+      qbe_ty_has_sync_or_map(g, e, depth + 1, seen)
+    TResult(a, b) =>
+      qbe_ty_has_sync_or_map(g, a, depth + 1, seen) ||
+      qbe_ty_has_sync_or_map(g, b, depth + 1, seen)
+    TTuple(elems) => {
+      let mut i = 0
+      while i < elems.length() {
+        if qbe_ty_has_sync_or_map(g, elems[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      if qbe_ty_has_sync_or_map(g, r, depth + 1, seen) {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_ty_has_sync_or_map(g, ps[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TStruct(sname, sargs) => {
+      let mut i = 0
+      while i < sargs.length() {
+        if qbe_ty_has_sync_or_map(g, sargs[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      let sk = "S:" + g.mono_pkg + "::" + sname
+      if seen.contains(sk) {
+        return false
+      }
+      seen.set(sk, true)
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          let qp = split_qual_name(sname)
+          let saved_pkg = g.mono_pkg
+          if qp.prefix != "" {
+            g.mono_pkg = qbe_norm_mono_pkg(g, qp.prefix)
+          }
+          let mut fi = 0
+          while fi < sinfo.field_tys.length() {
+            if qbe_ty_has_sync_or_map(g, sinfo.field_tys[fi], depth + 1, seen) {
+              g.mono_pkg = saved_pkg
+              return true
+            }
+            fi = fi + 1
+          }
+          g.mono_pkg = saved_pkg
+          false
+        }
+        None => false
+      }
+    }
+    TEnum(ename, eargs) => {
+      let mut i = 0
+      while i < eargs.length() {
+        if qbe_ty_has_sync_or_map(g, eargs[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      let ek = "E:" + g.mono_pkg + "::" + ename
+      if seen.contains(ek) {
+        return false
+      }
+      seen.set(ek, true)
+      match qbe_lookup_enum_info(g, ename) {
+        Some(einfo) => {
+          let qp = split_qual_name(ename)
+          let saved_pkg = g.mono_pkg
+          if qp.prefix != "" {
+            g.mono_pkg = qbe_norm_mono_pkg(g, qp.prefix)
+          }
+          let mut vi = 0
+          while vi < einfo.variants.length() {
+            let v = einfo.variants[vi]
+            let mut fi = 0
+            while fi < v.field_tys.length() {
+              if qbe_ty_has_sync_or_map(g, v.field_tys[fi], depth + 1, seen) {
+                g.mono_pkg = saved_pkg
+                return true
+              }
+              fi = fi + 1
+            }
+            vi = vi + 1
+          }
+          g.mono_pkg = saved_pkg
+          false
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_type_expr_has_sync_or_map(
+  g : QbeGen,
+  te : TypeExpr,
+  depth : Int,
+  seen : Map[String, Bool],
+) -> Bool {
+  if depth > 24 {
+    return true
+  }
+  match te {
+    TyDynTrait(_, _) => true
+    TyName(name, args, _) => {
+      if name == "Channel" || name == "Mutex" || name == "Map" {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if qbe_type_expr_has_sync_or_map(g, args[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      let nk = "N:" + g.mono_pkg + "::" + name
+      if seen.contains(nk) {
+        return false
+      }
+      seen.set(nk, true)
+      match qbe_lookup_struct_info(g, name) {
+        Some(sinfo) => {
+          let qp = split_qual_name(name)
+          let saved_pkg = g.mono_pkg
+          if qp.prefix != "" {
+            g.mono_pkg = qbe_norm_mono_pkg(g, qp.prefix)
+          }
+          let mut fi = 0
+          while fi < sinfo.field_tys.length() {
+            if qbe_ty_has_sync_or_map(g, sinfo.field_tys[fi], depth + 1, seen) {
+              g.mono_pkg = saved_pkg
+              return true
+            }
+            fi = fi + 1
+          }
+          g.mono_pkg = saved_pkg
+        }
+        None => ()
+      }
+      match qbe_lookup_enum_info(g, name) {
+        Some(einfo) => {
+          let qp = split_qual_name(name)
+          let saved_pkg = g.mono_pkg
+          if qp.prefix != "" {
+            g.mono_pkg = qbe_norm_mono_pkg(g, qp.prefix)
+          }
+          let mut vi = 0
+          while vi < einfo.variants.length() {
+            let v = einfo.variants[vi]
+            let mut fi = 0
+            while fi < v.field_tys.length() {
+              if qbe_ty_has_sync_or_map(g, v.field_tys[fi], depth + 1, seen) {
+                g.mono_pkg = saved_pkg
+                return true
+              }
+              fi = fi + 1
+            }
+            vi = vi + 1
+          }
+          g.mono_pkg = saved_pkg
+        }
+        None => ()
+      }
+      false
+    }
+    TyTuple(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        if qbe_type_expr_has_sync_or_map(g, elems[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TyFn(ps, r, _) => {
+      if qbe_type_expr_has_sync_or_map(g, r, depth + 1, seen) {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_type_expr_has_sync_or_map(g, ps[i], depth + 1, seen) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+struct QbeCanonScanAcc {
+  mut local_unsafe : Bool
+  edges : Array[QbeGenericNode]
+  edge_seen : Map[String, Bool]
+  boxed_vars : Map[String, Bool]
+  mut fresh_arrs : Map[String, Bool]
+  mut prim_arrs : Map[String, Bool]
+  mut shadowed_locals : Map[String, Bool]
+}
+
+///|
+fn qbe_canon_clone_bool_map(m : Map[String, Bool]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    out.set(ks[i], true)
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn qbe_canon_intersect_bool_maps(
+  a : Map[String, Bool],
+  b : Map[String, Bool],
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let ks = a.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    if b.contains(k) {
+      out.set(k, true)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn qbe_canon_collect_pat_names(p : Pattern, out : Array[String]) -> Unit {
+  match p {
+    PIdent(n, _) => if n != "_" { out.push(n) }
+    PVariant(_, _, sub, _, _) | PTuple(sub, _) => {
+      let mut i = 0
+      while i < sub.length() {
+        qbe_canon_collect_pat_names(sub[i], out)
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn qbe_canon_shadow_names(acc : QbeCanonScanAcc, names : Array[String]) -> Unit {
+  let mut i = 0
+  while i < names.length() {
+    let n = names[i]
+    if n != "" && n != "_" {
+      acc.shadowed_locals.set(n, true)
+      if acc.fresh_arrs.contains(n) {
+        acc.fresh_arrs.remove(n)
+      }
+      if acc.prim_arrs.contains(n) {
+        acc.prim_arrs.remove(n)
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_canon_is_prim_ty(ty : Ty) -> Bool {
+  match ty {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TUnit =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_expr_is_prim(
+  cur_tc : TypeChecker,
+  shadowed : Map[String, Bool],
+  e : Expr,
+) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EUnit(_) => true
+    EIdent(name, _) =>
+      if shadowed.contains(name) {
+        false
+      } else {
+        match cur_tc.consts.get(name) {
+          Some(cty) => qbe_canon_is_prim_ty(cty)
+          None => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_init_is_fresh_arr(te : TypeExpr, e : Expr) -> Bool {
+  let ty_ok = match te {
+    TyMissing(_) => true
+    TyName("Array", _, _) => true
+    _ => false
+  }
+  if !ty_ok {
+    return false
+  }
+  match e {
+    EArrayLit(_, _) => true
+    ECall(EPath("Array", m, _), _, _) => m == "new" || m == "with_capacity" || m == "make"
+    _ => false
+  }
+}
+
+///|
+/// Strict conservative subset of `!qbe_expr_may_mutate_locals(g, e)` that does
+/// not depend on runtime local-scope tables. Any `EMethodCall`, `EMove`,
+/// `EMutArg`, control-flow block, or closure returns `false`.
+fn qbe_canon_expr_is_pure_arg(e : Expr) -> Bool {
+  if qbe_expr_has_assign(e) {
+    return false
+  }
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => true
+    EUnary(_, inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) | EField(inner, _, _) =>
+      qbe_canon_expr_is_pure_arg(inner)
+    EBinary(_, l, r, _) | EIndex(l, r, _) =>
+      qbe_canon_expr_is_pure_arg(l) && qbe_canon_expr_is_pure_arg(r)
+    ECall(callee, args, _) => {
+      if !qbe_canon_expr_is_pure_arg(callee) {
+        return false
+      }
+      let mut i = 0
+      while i < args.length() {
+        if !qbe_canon_expr_is_pure_arg(args[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) | EDotVariant(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if !qbe_canon_expr_is_pure_arg(es[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(sp_e) => if !qbe_canon_expr_is_pure_arg(sp_e) { return false }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        if !qbe_canon_expr_is_pure_arg(fields[i].value) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_args_are_pure(args : Array[Expr]) -> Bool {
+  let mut i = 0
+  while i < args.length() {
+    if !qbe_canon_expr_is_pure_arg(args[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Call-free subset for borrowed `EIndex(arr, idx)` matching `qbe.pion` read path.
+fn qbe_canon_idx_is_call_free(e : Expr) -> Bool {
+  if qbe_expr_has_assign(e) {
+    return false
+  }
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EIdent(_, _) => true
+    EUnary(_, inner, _) | EAs(inner, _, _) | EField(inner, _, _) =>
+      qbe_canon_idx_is_call_free(inner)
+    EBinary(_, l, r, _) =>
+      qbe_canon_idx_is_call_free(l) && qbe_canon_idx_is_call_free(r)
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_init_is_prim_arr(
+  cur_tc : TypeChecker,
+  shadowed : Map[String, Bool],
+  te : TypeExpr,
+  init : Expr,
+) -> Bool {
+  match te {
+    TyName("Array", args, _) =>
+      if args.length() == 1 {
+        match args[0] {
+          TyName(en, _, _) =>
+            if en == "Int" || en == "Int64" || en == "UInt" || en == "UInt64" ||
+              en == "Double" || en == "Float" || en == "Bool" || en == "Byte" ||
+              en == "Int8" || en == "Char" || en == "Unit" {
+              return true
+            }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  match init {
+    ECall(EIdent(fname, _), _, _) =>
+      if shadowed.contains(fname) {
+        false
+      } else {
+        match cur_tc.fns.get(fname) {
+          Some(fi) =>
+            match fi.ret_ty {
+              TArray(elem) => qbe_canon_is_prim_ty(elem)
+              _ => false
+            }
+          None => false
+        }
+      }
+    ECall(EPath("Array", "make", _), args, _) =>
+      args.length() >= 2 && qbe_canon_expr_is_prim(cur_tc, shadowed, args[1])
+    _ => false
+  }
+}
+
+///|
+fn qbe_canon_strip_escapes_expr(e : Expr, fresh : Map[String, Bool]) -> Unit {
+  if fresh.length() == 0 {
+    return
+  }
+  match e {
+    EIdent(name, _) => {
+      if fresh.contains(name) {
+        fresh.remove(name)
+      }
+    }
+    EUnary(_, inner, _) | EMove(inner, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EField(inner, _, _) | EAs(inner, _, _) | EIs(inner, _, _) =>
+      qbe_canon_strip_escapes_expr(inner, fresh)
+    EBinary(_, l, r, _) => {
+      qbe_canon_strip_escapes_expr(l, fresh)
+      qbe_canon_strip_escapes_expr(r, fresh)
+    }
+    EIndex(arr, idx, _) => {
+      let keep_arr = match arr {
+        EIdent(_, _) => qbe_canon_idx_is_call_free(idx)
+        _ => false
+      }
+      if !keep_arr {
+        qbe_canon_strip_escapes_expr(arr, fresh)
+      }
+      qbe_canon_strip_escapes_expr(idx, fresh)
+    }
+    ECall(callee, args, _) => {
+      qbe_canon_strip_escapes_expr(callee, fresh)
+      let mut i = 0
+      while i < args.length() {
+        qbe_canon_strip_escapes_expr(args[i], fresh)
+        i = i + 1
+      }
+    }
+    EMethodCall(obj, mname, args, _) => {
+      let safe_recv = match obj {
+        EIdent(_, _) =>
+          (mname == "length" && args.length() == 0) ||
+          (mname == "push" && qbe_canon_args_are_pure(args))
+        _ => false
+      }
+      if !safe_recv {
+        qbe_canon_strip_escapes_expr(obj, fresh)
+      }
+      let mut i = 0
+      while i < args.length() {
+        qbe_canon_strip_escapes_expr(args[i], fresh)
+        i = i + 1
+      }
+    }
+    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) | EDotVariant(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        qbe_canon_strip_escapes_expr(es[i], fresh)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(sp_e) => qbe_canon_strip_escapes_expr(sp_e, fresh)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        qbe_canon_strip_escapes_expr(fields[i].value, fresh)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => qbe_canon_strip_escapes_stmts(stmts, fresh)
+    EIf(cond, then_stmts, else_opt, _) => {
+      qbe_canon_strip_escapes_expr(cond, fresh)
+      qbe_canon_strip_escapes_stmts(then_stmts, fresh)
+      match else_opt {
+        Some(el) => qbe_canon_strip_escapes_expr(el, fresh)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      qbe_canon_strip_escapes_expr(scrut, fresh)
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) => qbe_canon_strip_escapes_expr(ge, fresh)
+          None => ()
+        }
+        qbe_canon_strip_escapes_expr(arms[i].body, fresh)
+        i = i + 1
+      }
+    }
+    EClosure(_, _, body, _) => {
+      // Closures may capture and share a local array across calls/threads.
+      fresh.clear()
+      let _ = body
+    }
+    EScope(a, b, _) | ESpawn(a, b, _) => {
+      fresh.clear()
+      let _ = a
+      let _ = b
+    }
+    _ => ()
+  }
+}
+
+///|
+fn qbe_canon_strip_escapes_stmt(st : Stmt, fresh : Map[String, Bool]) -> Unit {
+  if fresh.length() == 0 {
+    return
+  }
+  match st {
+    SLet(name, _, _, init, _) => {
+      qbe_canon_strip_escapes_expr(init, fresh)
+      if fresh.contains(name) {
+        fresh.remove(name)
+      }
+    }
+    SLetTuple(_, _, init, _) => qbe_canon_strip_escapes_expr(init, fresh)
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => {
+      qbe_canon_strip_escapes_expr(l, fresh)
+      qbe_canon_strip_escapes_expr(r, fresh)
+    }
+    SWhile(c, body, _) | SGuard(c, body, _) => {
+      qbe_canon_strip_escapes_expr(c, fresh)
+      qbe_canon_strip_escapes_stmts(body, fresh)
+    }
+    SBenchLoop(body, _) => qbe_canon_strip_escapes_stmts(body, fresh)
+    SFor(init, c, step, body, _) => {
+      qbe_canon_strip_escapes_stmt(init, fresh)
+      qbe_canon_strip_escapes_expr(c, fresh)
+      qbe_canon_strip_escapes_stmt(step, fresh)
+      qbe_canon_strip_escapes_stmts(body, fresh)
+    }
+    SForRange(_, a, b, _, body, _) => {
+      qbe_canon_strip_escapes_expr(a, fresh)
+      qbe_canon_strip_escapes_expr(b, fresh)
+      qbe_canon_strip_escapes_stmts(body, fresh)
+    }
+    SForIn(_, _, it, body, _) => {
+      qbe_canon_strip_escapes_expr(it, fresh)
+      qbe_canon_strip_escapes_stmts(body, fresh)
+    }
+    SReturn(ro, _) =>
+      match ro {
+        Some(re) => qbe_canon_strip_escapes_expr(re, fresh)
+        None => ()
+      }
+    SBreak(_) | SContinue(_) => ()
+    SDebugAssert(c, m, _) => {
+      qbe_canon_strip_escapes_expr(c, fresh)
+      qbe_canon_strip_escapes_expr(m, fresh)
+    }
+    SExpr(e, _) => qbe_canon_strip_escapes_expr(e, fresh)
+  }
+}
+
+///|
+fn qbe_canon_strip_escapes_stmts(stmts : Array[Stmt], fresh : Map[String, Bool]) -> Unit {
+  let mut i = 0
+  while i < stmts.length() && fresh.length() > 0 {
+    qbe_canon_strip_escapes_stmt(stmts[i], fresh)
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_canon_add_callee(
+  g : QbeGen,
+  callee_pkg : String,
+  callee_fi : FnInfo,
+  acc : QbeCanonScanAcc,
+) -> Unit {
+  if callee_fi.decl.type_params.length() == 0 {
+    return
+  }
+  if callee_fi.decl.is_verify {
+    acc.local_unsafe = true
+  }
+  let npkg = qbe_norm_mono_pkg(g, callee_pkg)
+  let ckey = qbe_generic_decl_key(g, callee_fi, npkg)
+  if !acc.edge_seen.contains(ckey) {
+    acc.edge_seen.set(ckey, true)
+    acc.edges.push(QbeGenericNode::{ key: ckey, finfo: callee_fi, pkg: npkg })
+  }
+}
+
+///|
+fn qbe_canon_add_method_key(
+  g : QbeGen,
+  norm_pkg : String,
+  cur_tc : TypeChecker,
+  mk : String,
+  is_canonical_key : Bool,
+  acc : QbeCanonScanAcc,
+) -> Bool {
+  let qp1 = split_qual_name(mk)
+  if qp1.prefix != "" && has_qual_sep(qp1.name) {
+    let pkg_qual = qp1.prefix
+    let sub_mk = qp1.name
+    if is_canonical_key {
+      if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
+        match g.tc.methods.get(sub_mk) {
+          Some(mi) => {
+            qbe_canon_add_callee(g, "", mi, acc)
+            return true
+          }
+          None => ()
+        }
+      }
+      match lookup_imported_pkg_transitive(g.tc, pkg_qual) {
+        Some(ipkg) => {
+          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
+          match ipkg.tc.methods.get(sub_mk) {
+            Some(mi) => {
+              qbe_canon_add_callee(g, callee_pkg, mi, acc)
+              return true
+            }
+            None => ()
+          }
+          match cur_tc.methods.get(mk) {
+            Some(mi) => {
+              qbe_canon_add_callee(g, callee_pkg, mi, acc)
+              return true
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    } else {
+      let ipkg_opt = match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, pkg_qual) {
+        Some(ip) => Some(ip)
+        None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
+      }
+      match ipkg_opt {
+        Some(ipkg) => {
+          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
+          match ipkg.tc.methods.get(sub_mk) {
+            Some(mi) => {
+              qbe_canon_add_callee(g, callee_pkg, mi, acc)
+              return true
+            }
+            None => ()
+          }
+          match cur_tc.methods.get(mk) {
+            Some(mi) => {
+              qbe_canon_add_callee(g, callee_pkg, mi, acc)
+              return true
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
+        match g.tc.methods.get(sub_mk) {
+          Some(mi) => {
+            qbe_canon_add_callee(g, "", mi, acc)
+            return true
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  match cur_tc.methods.get(mk) {
+    Some(mi) => {
+      qbe_canon_add_callee(g, norm_pkg, mi, acc)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+fn qbe_scan_exprs_canon_unsafe(
+  g : QbeGen,
+  norm_pkg : String,
+  cur_tc : TypeChecker,
+  es : Array[Expr],
+  acc : QbeCanonScanAcc,
+) -> Unit {
+  let mut i = 0
+  while i < es.length() {
+    qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, es[i], acc)
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_scan_expr_canon_unsafe(
+  g : QbeGen,
+  norm_pkg : String,
+  cur_tc : TypeChecker,
+  e : Expr,
+  acc : QbeCanonScanAcc,
+) -> Unit {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EUnit(_) => ()
+    EIdent(cname, _) => {
+      if acc.fresh_arrs.contains(cname) {
+        acc.fresh_arrs.remove(cname)
+      }
+      match cur_tc.fns.get(cname) {
+        Some(fi) => qbe_canon_add_callee(g, norm_pkg, fi, acc)
+        None => ()
+      }
+    }
+    EPath(qual, mem, _) => {
+      if qual == "Channel" || qual == "Mutex" || qual == "Map" {
+        acc.local_unsafe = true
+      }
+      let mut hit_fn = false
+      match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
+        Some(ipkg) =>
+          match ipkg.tc.fns.get(mem) {
+            Some(fi) => {
+              hit_fn = true
+              qbe_canon_add_callee(g, qbe_norm_mono_pkg(g, ipkg.name), fi, acc)
+            }
+            None => ()
+          }
+        None => ()
+      }
+      if !hit_fn {
+        let _ = qbe_canon_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
+      }
+    }
+    EUnary(_, inner, _) | EMove(inner, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EField(inner, _, _) =>
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, inner, acc)
+    EAs(inner, ty, _) => {
+      if qbe_type_expr_has_sync_or_map(g, ty, 0, Map([])) {
+        acc.local_unsafe = true
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, inner, acc)
+    }
+    EBinary(_, l, r, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, l, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, r, acc)
+    }
+    EIndex(arr, idx, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, idx, acc)
+      let keep_arr = match arr {
+        EIdent(_, _) => qbe_canon_idx_is_call_free(idx)
+        _ => false
+      }
+      if !keep_arr {
+        qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, arr, acc)
+      }
+    }
+    ECall(callee, args, _) => {
+      match callee {
+        EIdent(cname, _) =>
+          if cname == "Map" {
+            acc.local_unsafe = true
+          }
+        _ => ()
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, callee, acc)
+      qbe_scan_exprs_canon_unsafe(g, norm_pkg, cur_tc, args, acc)
+    }
+    EMethodCall(obj, mname, args, sp) => {
+      let mut resolved_user = false
+      match cur_tc.resolved_method_calls.get(span_key(sp)) {
+        Some(mk) => {
+          resolved_user = qbe_canon_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
+        }
+        None => ()
+      }
+      let args_pure = qbe_canon_args_are_pure(args)
+      // Scan args FIRST so escapes inside args (e.g. `xs.push(cb(xs))`) strip
+      // `fresh_arrs` before checking whether the receiver is still unfrozen.
+      qbe_scan_exprs_canon_unsafe(g, norm_pkg, cur_tc, args, acc)
+      let keep_fresh_recv = !resolved_user &&
+        args_pure &&
+        match obj {
+          EIdent(_, _) => mname == "length" || mname == "push"
+          _ => false
+        }
+      if !keep_fresh_recv {
+        qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, obj, acc)
+      }
+      let mut obj_is_fresh_arr = false
+      let mut obj_is_prim_arr = false
+      if !resolved_user {
+        match obj {
+          EIdent(oname, _) => {
+            obj_is_fresh_arr = args_pure && acc.fresh_arrs.contains(oname)
+            obj_is_prim_arr = acc.prim_arrs.contains(oname)
+          }
+          _ => ()
+        }
+        if mname == "fill" || mname == "blit_to" || mname == "append" || mname == "insert" {
+          if !obj_is_prim_arr {
+            acc.local_unsafe = true
+          }
+        } else if mname == "send" || mname == "set" {
+          acc.local_unsafe = true
+        } else if mname == "push" {
+          if !obj_is_fresh_arr && !obj_is_prim_arr {
+            acc.local_unsafe = true
+          }
+        }
+      }
+      let skip_cands = resolved_user ||
+        ((obj_is_fresh_arr || obj_is_prim_arr) && (mname == "push" || mname == "length"))
+      if !skip_cands {
+        let cands = qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname)
+        let mut ci = 0
+        while ci < cands.length() {
+          let _ = qbe_canon_add_method_key(g, norm_pkg, cur_tc, cands[ci], true, acc)
+          ci = ci + 1
+        }
+      }
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) =>
+      qbe_scan_exprs_canon_unsafe(g, norm_pkg, cur_tc, elems, acc)
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(sp_e) => qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, sp_e, acc)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, fields[i].value, acc)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => {
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, stmts, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    EIf(cond, then_stmts, else_opt, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, cond, acc)
+      let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let base_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, then_stmts, acc)
+      let then_fresh = qbe_canon_intersect_bool_maps(base_fresh, acc.fresh_arrs)
+      let then_prim = qbe_canon_intersect_bool_maps(base_prim, acc.prim_arrs)
+      match else_opt {
+        Some(el) => {
+          acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
+          acc.prim_arrs = qbe_canon_clone_bool_map(base_prim)
+          acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
+          qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, el, acc)
+          acc.fresh_arrs = qbe_canon_intersect_bool_maps(then_fresh, acc.fresh_arrs)
+          acc.prim_arrs = qbe_canon_intersect_bool_maps(then_prim, acc.prim_arrs)
+        }
+        None => {
+          acc.fresh_arrs = then_fresh
+          acc.prim_arrs = then_prim
+        }
+      }
+      acc.shadowed_locals = base_shad
+    }
+    EIs(scrut, pat, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, scrut, acc)
+      let pnames : Array[String] = []
+      qbe_canon_collect_pat_names(pat, pnames)
+      qbe_canon_shadow_names(acc, pnames)
+    }
+    EMatch(scrut, arms, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, scrut, acc)
+      let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let base_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      let mut out_fresh = qbe_canon_clone_bool_map(base_fresh)
+      let mut out_prim = qbe_canon_clone_bool_map(base_prim)
+      let mut i = 0
+      while i < arms.length() {
+        acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
+        acc.prim_arrs = qbe_canon_clone_bool_map(base_prim)
+        acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
+        let pnames : Array[String] = []
+        qbe_canon_collect_pat_names(arms[i].pat, pnames)
+        qbe_canon_shadow_names(acc, pnames)
+        match arms[i].guard_expr {
+          Some(ge) => qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, ge, acc)
+          None => ()
+        }
+        qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, arms[i].body, acc)
+        out_fresh = qbe_canon_intersect_bool_maps(out_fresh, acc.fresh_arrs)
+        out_prim = qbe_canon_intersect_bool_maps(out_prim, acc.prim_arrs)
+        i = i + 1
+      }
+      acc.fresh_arrs = out_fresh
+      acc.prim_arrs = out_prim
+      acc.shadowed_locals = base_shad
+    }
+    EClosure(ps, rty, body, _) => {
+      let outer_prim = acc.prim_arrs
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      acc.fresh_arrs = Map([])
+      acc.prim_arrs = Map([])
+      if qbe_type_expr_has_sync_or_map(g, rty, 0, Map([])) {
+        acc.local_unsafe = true
+      }
+      let pnames : Array[String] = []
+      let mut pi = 0
+      while pi < ps.length() {
+        if qbe_type_expr_has_sync_or_map(g, ps[pi].ty, 0, Map([])) {
+          acc.local_unsafe = true
+        }
+        pnames.push(ps[pi].name)
+        pi = pi + 1
+      }
+      qbe_canon_shadow_names(acc, pnames)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = Map([])
+      acc.prim_arrs = outer_prim
+      acc.shadowed_locals = outer_shad
+    }
+    EScope(a, b, _) | ESpawn(a, b, _) => {
+      acc.local_unsafe = true
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, a, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, b, acc)
+    }
+  }
+}
+
+///|
+fn qbe_scan_stmt_canon_unsafe(
+  g : QbeGen,
+  norm_pkg : String,
+  cur_tc : TypeChecker,
+  st : Stmt,
+  acc : QbeCanonScanAcc,
+) -> Unit {
+  match st {
+    SLet(name, _, ty, init, _) => {
+      if qbe_type_expr_has_sync_or_map(g, ty, 0, Map([])) {
+        acc.local_unsafe = true
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
+      let is_prim_arr = qbe_canon_init_is_prim_arr(cur_tc, acc.shadowed_locals, ty, init)
+      if name != "" && name != "_" {
+        acc.shadowed_locals.set(name, true)
+      }
+      if !acc.boxed_vars.contains(name) && qbe_canon_init_is_fresh_arr(ty, init) {
+        acc.fresh_arrs.set(name, true)
+      } else if acc.fresh_arrs.contains(name) {
+        acc.fresh_arrs.remove(name)
+      }
+      if is_prim_arr {
+        acc.prim_arrs.set(name, true)
+      } else if acc.prim_arrs.contains(name) {
+        acc.prim_arrs.remove(name)
+      }
+    }
+    SLetTuple(names, ty, init, _) => {
+      if qbe_type_expr_has_sync_or_map(g, ty, 0, Map([])) {
+        acc.local_unsafe = true
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
+      qbe_canon_shadow_names(acc, names)
+    }
+    SAssign(l, r, _) => {
+      match l {
+        EIndex(arr, _, _) => {
+          let prim_ok = qbe_canon_expr_is_prim(cur_tc, acc.shadowed_locals, r) ||
+            match arr {
+              EIdent(aname, _) => acc.prim_arrs.contains(aname)
+              _ => false
+            }
+          if !prim_ok {
+            acc.local_unsafe = true
+          }
+        }
+        EIdent(lname, _) => {
+          if acc.fresh_arrs.contains(lname) {
+            acc.fresh_arrs.remove(lname)
+          }
+          if acc.prim_arrs.contains(lname) {
+            acc.prim_arrs.remove(lname)
+          }
+        }
+        _ => ()
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, l, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, r, acc)
+    }
+    SCompoundAssign(_, l, r, _) => {
+      match l {
+        EIndex(_, _, _) | EField(_, _, _) => acc.local_unsafe = true
+        _ => ()
+      }
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, l, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, r, acc)
+    }
+    SWhile(c, body, _) => {
+      qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
+      qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SGuard(c, body, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SBenchLoop(body, _) => {
+      qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SFor(init, c, step, body, _) => {
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
+      qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
+      qbe_canon_strip_escapes_stmt(step, acc.fresh_arrs)
+      qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
+      qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, step, acc)
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SForRange(vname, a, b, _, body, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, a, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, b, acc)
+      qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_canon_shadow_names(acc, [vname])
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SForIn(kname, vname, it, body, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, it, acc)
+      qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
+      let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
+      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
+      let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      qbe_canon_shadow_names(acc, [kname, vname])
+      qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
+      acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
+      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
+      acc.shadowed_locals = outer_shad
+    }
+    SReturn(ro, _) =>
+      match ro {
+        Some(re) => qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, re, acc)
+        None => ()
+      }
+    SBreak(_) | SContinue(_) => ()
+    SDebugAssert(c, m, _) => {
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
+      qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, m, acc)
+    }
+    SExpr(e, _) => qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, e, acc)
+  }
+}
+
+///|
+fn qbe_scan_stmts_canon_unsafe(
+  g : QbeGen,
+  norm_pkg : String,
+  cur_tc : TypeChecker,
+  stmts : Array[Stmt],
+  acc : QbeCanonScanAcc,
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, stmts[i], acc)
+    i = i + 1
+  }
+}
+
+///|
+fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let root_key = qbe_generic_decl_key(g, finfo, norm_pkg)
+  if !g.generic_canon_scan_done.contains(root_key) {
+    g.generic_canon_scan_done.set(root_key, true)
+    let discover : Array[QbeGenericNode] = [
+      QbeGenericNode::{ key: root_key, finfo: finfo, pkg: norm_pkg },
+    ]
+    let unsafe_wl : Array[String] = []
+    let mut di = 0
+    while di < discover.length() {
+      let node = discover[di]
+      di = di + 1
+      let cur_tc = qbe_generic_tc_for_pkg(g, node.pkg)
+      let fd = node.finfo.decl
+      let saved_pkg = g.mono_pkg
+      g.mono_pkg = node.pkg
+      let mut loc = fd.is_verify ||
+        qbe_ty_has_sync_or_map(g, node.finfo.ret_ty, 0, Map([])) ||
+        qbe_type_expr_has_sync_or_map(g, fd.ret_ty, 0, Map([]))
+      if !loc {
+        let mut pi = 0
+        while pi < node.finfo.param_tys.length() {
+          if qbe_ty_has_sync_or_map(g, node.finfo.param_tys[pi], 0, Map([])) {
+            loc = true
+            break
+          }
+          pi = pi + 1
+        }
+      }
+      if !loc {
+        let mut pi = 0
+        while pi < fd.params.length() {
+          if qbe_type_expr_has_sync_or_map(g, fd.params[pi].ty, 0, Map([])) {
+            loc = true
+            break
+          }
+          pi = pi + 1
+        }
+      }
+      let param_shad : Map[String, Bool] = Map([])
+      let mut spi = 0
+      while spi < fd.params.length() {
+        let pn = fd.params[spi].name
+        if pn != "" && pn != "_" {
+          param_shad.set(pn, true)
+        }
+        spi = spi + 1
+      }
+      let acc = QbeCanonScanAcc::{
+        local_unsafe: loc,
+        edges: [],
+        edge_seen: Map([]),
+        boxed_vars: qbe_collect_boxed_mut_vars(fd.body),
+        fresh_arrs: Map([]),
+        prim_arrs: Map([]),
+        shadowed_locals: param_shad,
+      }
+      qbe_scan_stmts_canon_unsafe(g, node.pkg, cur_tc, fd.body, acc)
+      g.mono_pkg = saved_pkg
+      g.generic_canon_unsafe.set(node.key, acc.local_unsafe)
+      if acc.local_unsafe {
+        unsafe_wl.push(node.key)
+      }
+      let mut ei = 0
+      while ei < acc.edges.length() {
+        let edge = acc.edges[ei]
+        match g.generic_canon_rev_edges.get(edge.key) {
+          Some(callers) => callers.push(node.key)
+          None => g.generic_canon_rev_edges.set(edge.key, [node.key])
+        }
+        if g.generic_canon_unsafe.get(edge.key) == Some(true) &&
+          g.generic_canon_unsafe.get(node.key) != Some(true) {
+          g.generic_canon_unsafe.set(node.key, true)
+          unsafe_wl.push(node.key)
+        }
+        if !g.generic_canon_scan_done.contains(edge.key) {
+          g.generic_canon_scan_done.set(edge.key, true)
+          discover.push(edge)
+        }
+        ei = ei + 1
+      }
+    }
+    let mut wi = 0
+    while wi < unsafe_wl.length() {
+      let v = unsafe_wl[wi]
+      wi = wi + 1
+      match g.generic_canon_rev_edges.get(v) {
+        Some(callers) => {
+          let mut ci = 0
+          while ci < callers.length() {
+            let u = callers[ci]
+            if g.generic_canon_unsafe.get(u) != Some(true) {
+              g.generic_canon_unsafe.set(u, true)
+              unsafe_wl.push(u)
+            }
+            ci = ci + 1
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  g.generic_canon_unsafe.get(root_key) == Some(true)
+}
+
+///|
+fn qbe_fn_tparam_can_canon_rc(
+  g : QbeGen,
+  finfo : FnInfo,
+  norm_decl_pkg : String,
+  tp : String,
+) -> Bool {
+  let fd = finfo.decl
+  if fd.is_verify {
+    return false
+  }
+  let mut bi = 0
+  while bi < fd.type_bounds.length() {
+    if fd.type_bounds[bi].param == tp {
+      return false
+    }
+    bi = bi + 1
+  }
+  if qbe_tparam_has_eq_or_op(g, finfo, norm_decl_pkg, tp) {
+    return false
+  }
+  if qbe_generic_is_canon_unsafe(g, finfo, norm_decl_pkg) {
+    return false
+  }
+  true
+}
+
+///|
+fn qbe_mono_fn_sym_canon(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  subst : Map[String, Ty],
+  norm_decl_pkg : String,
+) -> String {
+  let tparams = finfo.decl.type_params
+  let sb = StringBuilder()
+  sb.write_string(base_sym)
+  sb.write_string("__mono")
+  let mut i = 0
+  while i < tparams.length() {
+    sb.write_string("_")
+    let tp = tparams[i]
+    let t = match subst.get(tp) {
+      Some(ty) => ty
+      None => TError
+    }
+    let ctag = qbe_canon_rc_tag(g, t)
+    if ctag.length() > 0 &&
+      qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
+      sb.write_string(ctag)
+    } else {
+      sb.write_string(qbe_mangle_ty(t))
+    }
     i = i + 1
   }
   sb.to_string()
@@ -26073,6 +27593,16 @@ fn qbe_new_for_target_name(
     mono_queue: [],
     mono_emitted: 0,
     mono_pkg: "",
+    generic_canon_scan_done: Map([]),
+    generic_canon_unsafe: Map([]),
+    generic_canon_rev_edges: Map([]),
+    canon_mono_sym: "",
+    canon_mono_rep_tys: [],
+    verify_mono_canon: QBE_MONO_CANON_VERIFY.load() != 0,
+    verify_mono_in_progress: false,
+    mono_canon_rep_ssa: Map([]),
+    mono_canon_check_seen: Map([]),
+    mono_canon_check_queue: [],
     generic_meth_indexed_pkgs: Map([]),
     generic_meth_index: Map([]),
     generic_scan_done: Map([]),
@@ -26820,7 +28350,7 @@ fn qbe_register_fn_wrapper(
   tp_flags : Array[String],
   is_extern_c : Bool,
 ) -> String {
-  if !g.fn_wrapper_seen.contains(wrap_sym) {
+  if !g.verify_mono_in_progress && !g.fn_wrapper_seen.contains(wrap_sym) {
     g.fn_wrapper_seen.set(wrap_sym, true)
     g.fn_wrappers.push(QbeFnWrapper::{
       wrap_sym: wrap_sym,
@@ -26920,7 +28450,13 @@ fn qbe_emit_fn_value(
     let mret = subst_ty(finfo.ret_ty, mono.subst)
     let wrap = qbe_register_fn_wrapper(
       g,
-      qbe_mono_fn_sym(wrap_pre + "m_" + wrap_tail, tps, mono.subst),
+      qbe_mono_fn_sym_canon(
+        g,
+        wrap_pre + "m_" + wrap_tail,
+        finfo,
+        mono.subst,
+        qbe_norm_mono_pkg(g, decl_pkg),
+      ),
       mono.sym,
       mptys,
       mret,
@@ -34066,6 +35602,11 @@ fn qbe_emit_adopt_if_frozen(
   if sym == "" || (deep_only && sym == "$pion_rc_freeze") {
     return
   }
+  if g.canon_mono_rep_tys.length() > 0 &&
+    sym != "$pion_rc_freeze" &&
+    qbe_ty_contains_any_ty(elem, g.canon_mono_rep_tys) {
+    panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete adopt_if_frozen " + sym)
+  }
   let hp = qbe_tmp(g)
   let tid = qbe_tmp(g)
   let fz = qbe_tmp(g)
@@ -34103,6 +35644,11 @@ fn qbe_emit_deep_freeze(g : QbeGen, reg_l : String, raw_ty : Ty) -> Unit {
   }
   let sym = qbe_ensure_freeze_fn(g, ty)
   if sym != "" {
+    if g.canon_mono_rep_tys.length() > 0 &&
+      sym != "$pion_rc_freeze" &&
+      qbe_ty_contains_any_ty(ty, g.canon_mono_rep_tys) {
+      panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete deep_freeze " + sym)
+    }
     qbe_emit(g, "call " + sym + "(l " + reg_l + ")")
   }
 }
@@ -45625,15 +47171,74 @@ fn qbe_request_mono(
     tpi = tpi + 1
   }
   let norm_decl_pkg = qbe_norm_mono_pkg(g, decl_pkg)
-  let mono_sym = qbe_mono_fn_sym(base_sym, finfo.decl.type_params, req_subst)
+  let raw_sym = qbe_mono_fn_sym(base_sym, finfo.decl.type_params, req_subst)
+  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg)
+  let is_canon = mono_sym != raw_sym
+  let rep_tys : Array[Ty] = []
+  if is_canon {
+    let tps = finfo.decl.type_params
+    let mut rti = 0
+    while rti < tps.length() {
+      let tp = tps[rti]
+      match req_subst.get(tp) {
+        Some(cty) =>
+          if qbe_canon_rc_tag(g, cty).length() > 0 &&
+            qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
+            rep_tys.push(cty)
+            match cty {
+              TOption(inner) => rep_tys.push(inner)
+              _ => ()
+            }
+          }
+        None => ()
+      }
+      rti = rti + 1
+    }
+  } else if g.canon_mono_rep_tys.length() > 0 {
+    let tps = finfo.decl.type_params
+    let mut rti = 0
+    while rti < tps.length() {
+      match req_subst.get(tps[rti]) {
+        Some(cty) =>
+          if qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
+            let mut gi = 0
+            while gi < g.canon_mono_rep_tys.length() {
+              rep_tys.push(g.canon_mono_rep_tys[gi])
+              gi = gi + 1
+            }
+            break
+          }
+        None => ()
+      }
+      rti = rti + 1
+    }
+  }
   if !g.mono_seen.contains(mono_sym) {
-    g.mono_seen.set(mono_sym, true)
-    g.mono_queue.push(QbeMonoReq::{
-      sym: mono_sym,
-      finfo: finfo,
-      subst: req_subst,
-      pkg: norm_decl_pkg,
-    })
+    if !g.verify_mono_in_progress {
+      g.mono_seen.set(mono_sym, true)
+      g.mono_queue.push(QbeMonoReq::{
+        sym: mono_sym,
+        base_sym: base_sym,
+        is_canon: is_canon,
+        canon_rep_tys: rep_tys,
+        finfo: finfo,
+        subst: req_subst,
+        pkg: norm_decl_pkg,
+      })
+    }
+  } else if g.verify_mono_canon && is_canon {
+    if !g.mono_canon_check_seen.contains(raw_sym) {
+      g.mono_canon_check_seen.set(raw_sym, true)
+      g.mono_canon_check_queue.push(QbeMonoReq::{
+        sym: mono_sym,
+        base_sym: base_sym,
+        is_canon: true,
+        canon_rep_tys: rep_tys,
+        finfo: finfo,
+        subst: req_subst,
+        pkg: norm_decl_pkg,
+      })
+    }
   }
   QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
 }
@@ -65009,6 +66614,10 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
   let body = qbe_fn_body(g, fd.body)
   g.boxed_mut_vars = qbe_collect_boxed_mut_vars(body)
   g.in_verify = fd.is_verify
+  let saved_canon_sym = g.canon_mono_sym
+  let saved_canon_reps = g.canon_mono_rep_tys
+  g.canon_mono_sym = if req.canon_rep_tys.length() > 0 { req.sym } else { "" }
+  g.canon_mono_rep_tys = req.canon_rep_tys
 
   qbe_scope_push(g)
   qbe_define_fn_params(g, fd.params, concrete_ptys)
@@ -65026,6 +66635,8 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
     let _ = g.scopes.pop()
   }
   qbe_fn_cleanup_flush(g)
+  g.canon_mono_sym = saved_canon_sym
+  g.canon_mono_rep_tys = saved_canon_reps
   g.in_verify = false
   g.cur_type_subst = Map([])
   g.lexical_type_subst = Map([])
@@ -65064,11 +66675,200 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
 }
 
 ///|
+fn qbe_is_ident_char_code(c : Int) -> Bool {
+  (c >= 65 && c <= 90) ||
+  (c >= 97 && c <= 122) ||
+  (c >= 48 && c <= 57) ||
+  c == 95 ||
+  c == 46
+}
+
+///|
+fn qbe_canon_norm_ssa(ssa : String) -> String {
+  let out = StringBuilder()
+  let tmap : Map[String, String] = Map([])
+  let lmap : Map[String, String] = Map([])
+  let cmap : Map[String, String] = Map([])
+  let emap : Map[String, String] = Map([])
+  let mut t_cnt = 0
+  let mut l_cnt = 0
+  let mut c_cnt = 0
+  let mut e_cnt = 0
+  let n = ssa.length()
+  let mut i = 0
+  while i < n {
+    let ch = str_code_at(ssa, i)
+    if ch == 37 || ch == 64 {
+      // `%` temp/param or `@` block label
+      let start = i
+      i = i + 1
+      while i < n && qbe_is_ident_char_code(str_code_at(ssa, i)) {
+        i = i + 1
+      }
+      let tok = slice_str(ssa, start, i)
+      if ch == 37 {
+        match tmap.get(tok) {
+          Some(r) => out.write_string(r)
+          None => {
+            let r = "%v" + t_cnt.to_string()
+            t_cnt = t_cnt + 1
+            tmap.set(tok, r)
+            out.write_string(r)
+          }
+        }
+      } else {
+        match lmap.get(tok) {
+          Some(r) => out.write_string(r)
+          None => {
+            let r = "@b" + l_cnt.to_string()
+            l_cnt = l_cnt + 1
+            lmap.set(tok, r)
+            out.write_string(r)
+          }
+        }
+      }
+    } else if ch == 36 {
+      // `$` global symbol: normalize local `$pion_clo_N` and `$__pion_clo_env_*` ids
+      let start = i
+      i = i + 1
+      while i < n && qbe_is_ident_char_code(str_code_at(ssa, i)) {
+        i = i + 1
+      }
+      let tok = slice_str(ssa, start, i)
+      if starts_with_str(tok, "$pion_clo_") {
+        match cmap.get(tok) {
+          Some(r) => out.write_string(r)
+          None => {
+            let r = "$__clo_" + c_cnt.to_string()
+            c_cnt = c_cnt + 1
+            cmap.set(tok, r)
+            out.write_string(r)
+          }
+        }
+      } else if starts_with_str(tok, "$__pion_clo_env_") {
+        match emap.get(tok) {
+          Some(r) => out.write_string(r)
+          None => {
+            let r = "$__clo_env_" + e_cnt.to_string()
+            e_cnt = e_cnt + 1
+            emap.set(tok, r)
+            out.write_string(r)
+          }
+        }
+      } else {
+        out.write_string(tok)
+      }
+    } else {
+      out.write_byte(ch.to_byte())
+      i = i + 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn qbe_canon_first_diff(a : String, b : String) -> String {
+  let la = split_lines(a)
+  let lb = split_lines(b)
+  let mut i = 0
+  while i < la.length() && i < lb.length() {
+    if la[i] != lb[i] {
+      return "line " + (i + 1).to_string() + ": rep=`" + la[i] + "` vs member=`" + lb[i] + "`"
+    }
+    i = i + 1
+  }
+  "len mismatch: rep=" + la.length().to_string() + " lines vs member=" + lb.length().to_string() + " lines"
+}
+
+///|
 fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
   while g.mono_emitted < g.mono_queue.length() {
     let req = g.mono_queue[g.mono_emitted]
     g.mono_emitted = g.mono_emitted + 1
-    qbe_emit_mono_fn(g, req, out)
+    if g.verify_mono_canon && req.is_canon {
+      let extra_before = g.extra_fns.length()
+      let fn_sb = StringBuilder()
+      qbe_emit_mono_fn(g, req, fn_sb)
+      let fn_text = fn_sb.to_string()
+      out.write_string(fn_text)
+      let fp_sb = StringBuilder()
+      fp_sb.write_string(fn_text)
+      let mut ei = extra_before
+      while ei < g.extra_fns.length() {
+        if g.extra_fns[ei].contains("$pion_clo_") {
+          fp_sb.write_string(g.extra_fns[ei])
+        }
+        ei = ei + 1
+      }
+      g.mono_canon_rep_ssa.set(req.sym, qbe_canon_norm_ssa(fp_sb.to_string()))
+    } else {
+      qbe_emit_mono_fn(g, req, out)
+    }
+  }
+  if g.verify_mono_canon && !g.verify_mono_in_progress && g.mono_canon_check_queue.length() > 0 {
+    g.verify_mono_in_progress = true
+    let saved_collect = g.collect_syms
+    g.collect_syms = false
+    let mut ci = 0
+    while ci < g.mono_canon_check_queue.length() {
+      let creq = g.mono_canon_check_queue[ci]
+      ci = ci + 1
+      let saved_tmp = g.next_tmp
+      let saved_lbl = g.next_lbl
+      let saved_clo = g.next_clo
+      let saved_extra = g.extra_fns.length()
+      let saved_clo_env = g.clo_env_consts.length()
+      let scratch_sb = StringBuilder()
+      qbe_emit_mono_fn(g, creq, scratch_sb)
+      let fp_sb = StringBuilder()
+      fp_sb.write_string(scratch_sb.to_string())
+      let kept_helpers : Array[String] = []
+      let mut ei = saved_extra
+      while ei < g.extra_fns.length() {
+        let ef = g.extra_fns[ei]
+        if ef.contains("$pion_clo_") {
+          fp_sb.write_string(ef)
+        } else {
+          kept_helpers.push(ef)
+        }
+        ei = ei + 1
+      }
+      let got_fp = qbe_canon_norm_ssa(fp_sb.to_string())
+      while g.extra_fns.length() > saved_extra {
+        let _ = g.extra_fns.pop()
+      }
+      let mut ki = 0
+      while ki < kept_helpers.length() {
+        g.extra_fns.push(kept_helpers[ki])
+        ki = ki + 1
+      }
+      while g.clo_env_consts.length() > saved_clo_env {
+        let _ = g.clo_env_consts.pop()
+      }
+      g.next_tmp = saved_tmp
+      g.next_lbl = saved_lbl
+      g.next_clo = saved_clo
+      match g.mono_canon_rep_ssa.get(creq.sym) {
+        Some(exp_fp) =>
+          if got_fp != exp_fp {
+            let concrete_sym = qbe_mono_fn_sym(creq.base_sym, creq.finfo.decl.type_params, creq.subst)
+            panic(
+              "PION_VERIFY_MONO_CANON mismatch for " +
+              creq.sym +
+              " vs " +
+              concrete_sym +
+              ": " +
+              qbe_canon_first_diff(exp_fp, got_fp),
+            )
+          }
+        None => ()
+      }
+    }
+    while g.mono_canon_check_queue.length() > 0 {
+      let _ = g.mono_canon_check_queue.pop()
+    }
+    g.collect_syms = saved_collect
+    g.verify_mono_in_progress = false
   }
 }
 
