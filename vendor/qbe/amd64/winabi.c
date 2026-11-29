@@ -259,10 +259,37 @@ static Ref register_for_arg(int cls, int counter) {
   }
 }
 
+static int small_struct_load_op(uint size) {
+  return size == 1 ? Oloadub
+         : size == 2 ? Oloaduh
+         : size == 4 ? Oloaduw
+                     : Oload;
+}
+
+static bool winabi_has_dynalloc(Fn* func) {
+  for (Blk* b = func->start; b; b = b->link) {
+    for (Ins* i = b->ins; i < &b->ins[b->nins]; ++i) {
+      if (i->op == Osalloc) {
+        return true;
+      }
+      if (isalloc(i->op)) {
+        if (b != func->start || rtype(i->arg[0]) != RCon ||
+            func->con[i->arg[0].val].type != CBits) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 static Ins* lower_call(Fn* func,
                        Blk* block,
                        Ins* call_instr,
-                       ExtraAlloc** pextra_alloc) {
+                       ExtraAlloc** pextra_alloc,
+                       bool prealloc_outargs,
+                       uint64_t* pmax_outsz,
+                       Ref* pout_args_base) {
   // Call arguments are instructions. Walk through them to find the end of the
   // call+args that we need to process (and return the instruction past the body
   // of the instruction for continuing processing).
@@ -313,19 +340,27 @@ static Ins* lower_call(Fn* func,
       if (arg->align > 4) {
         err("win abi cannot pass alignments > 16");
       }
-      stack_usage += arg->size;
+      stack_usage += 8;
     } else if (arg->style == APS_CopyAndPointerOnStack) {
       stack_usage += 8;
     }
   }
   stack_usage = ALIGN_UP(stack_usage, 16);
-
-  // Note that here we're logically 'after' the call (due to emitting
-  // instructions in reverse order), so we're doing a negative stack
-  // allocation to clean up after the call.
-  Ref stack_size_ref =
-      getcon(-(int64_t)(stack_usage + SHADOW_SPACE_SIZE), func);
-  emit(Osalloc, Kl, R, stack_size_ref, R);
+  uint64_t call_outsz = (uint64_t)stack_usage + SHADOW_SPACE_SIZE;
+  if (prealloc_outargs) {
+    if (call_outsz > *pmax_outsz) {
+      *pmax_outsz = call_outsz;
+    }
+  } else {
+    // Emit Osalloc -> %rsp moves in the body, so force an %rbp frame even if
+    // the triggering dynamic alloc is later eliminated by simpl/isel DCE.
+    func->dynalloc = 1;
+    // Note that here we're logically 'after' the call (due to emitting
+    // instructions in reverse order), so we're doing a negative stack
+    // allocation to clean up after the call.
+    Ref stack_size_ref = getcon(-(int64_t)call_outsz, func);
+    emit(Osalloc, Kl, R, stack_size_ref, R);
+  }
 
   ExtraAlloc* return_pad = NULL;
   if (is_struct_return) {
@@ -398,7 +433,17 @@ static Ins* lower_call(Fn* func,
 
   // This is where we actually do the load of values into registers or into
   // stack slots.
-  Ref arg_stack_slots = newtmp("abi.args", Kl, func);
+  Ref arg_stack_slots = R;
+  if (stack_usage) {
+    if (prealloc_outargs) {
+      if (req(*pout_args_base, R)) {
+        *pout_args_base = newtmp("abi.outargs", Kl, func);
+      }
+      arg_stack_slots = *pout_args_base;
+    } else {
+      arg_stack_slots = newtmp("abi.args", Kl, func);
+    }
+  }
   uint slot_offset = SHADOW_SPACE_SIZE;
   ArgClass* arg = arg_classes;
   for (Ins* instr = earliest_arg_instr; instr != call_instr; ++instr, ++arg) {
@@ -408,8 +453,8 @@ static Ins* lower_call(Fn* func,
         if (instr->op == Oargc) {
           // If this is a small struct being passed by value. The value in the
           // instruction in this case is a pointer, but it needs to be loaded
-          // into the register.
-          emit(Oload, arg->cls, into, instr->arg[1], R);
+          // into the register with its exact payload width (1/2/4/8 bytes).
+          emit(small_struct_load_op(arg->size), arg->cls, into, instr->arg[1], R);
         } else {
           // Otherwise, a normal value passed in a register.
           emit(Ocopy, instr->cls, into, instr->arg[0], R);
@@ -420,12 +465,11 @@ static Ins* lower_call(Fn* func,
         Ref slot = newtmp("abi.off", Kl, func);
         if (instr->op == Oargc) {
           // This is a small struct, so it's not passed by copy, but the
-          // instruction is a pointer. So we need to copy it into the stack
-          // slot. (And, remember that these are emitted backwards, so store,
-          // then load.)
-          Ref smalltmp = newtmp("abi.smalltmp", arg->cls, func);
+          // instruction is a pointer. Load exact 1/2/4/8-byte payload and store
+          // into its 8-byte Win64 stack argument slot.
+          Ref smalltmp = newtmp("abi.smalltmp", Kl, func);
           emit(Ostorel, 0, R, smalltmp, slot);
-          emit(Oload, arg->cls, smalltmp, instr->arg[1], R);
+          emit(small_struct_load_op(arg->size), Kl, smalltmp, instr->arg[1], R);
         } else {
           // Stash the value into the stack slot with a store of its class.
           int store_op = instr->cls == Kd   ? Ostored
@@ -435,17 +479,17 @@ static Ins* lower_call(Fn* func,
           emit(store_op, 0, R, instr->arg[0], slot);
         }
         emit(Oadd, Kl, slot, arg_stack_slots, getcon(slot_offset, func));
-        slot_offset += arg->size;
+        slot_offset += 8;
         break;
       }
       case APS_CopyAndPointerInRegister:
       case APS_CopyAndPointerOnStack: {
-        // Alloca a space to copy into, and blit the value from the instr to the
-        // copied location.
+        // Microsoft x64 requires caller-allocated copies of indirect aggregate
+        // arguments to be 16-byte aligned.
         ExtraAlloc* arg_copy = alloc(sizeof(ExtraAlloc));
         Ref copy_ref = newtmp("abi.copy", Kl, func);
         arg_copy->instr =
-            (Ins){Oalloc8, Kl, copy_ref, {getcon(arg->size, func)}};
+            (Ins){Oalloc16, Kl, copy_ref, {getcon(arg->size, func)}};
         arg_copy->link = (*pextra_alloc);
         *pextra_alloc = arg_copy;
         emit(Oblit1, 0, R, INT(arg->size), R);
@@ -473,16 +517,17 @@ static Ins* lower_call(Fn* func,
     }
   }
 
-  if (stack_usage) {
-    // The last (first in call order) thing we do is allocate the the stack
-    // space we're going to fill with temporaries.
-    emit(Osalloc, Kl, arg_stack_slots,
-         getcon(stack_usage + SHADOW_SPACE_SIZE, func), R);
-  } else {
-    // When there's no usage for temporaries, we can add this into the other
-    // alloca, but otherwise emit it separately (not storing into a reference)
-    // so that it doesn't get removed later for being useless.
-    emit(Osalloc, Kl, R, getcon(SHADOW_SPACE_SIZE, func), R);
+  if (!prealloc_outargs) {
+    if (stack_usage) {
+      // The last (first in call order) thing we do is allocate the the stack
+      // space we're going to fill with temporaries.
+      emit(Osalloc, Kl, arg_stack_slots, getcon((int64_t)call_outsz, func), R);
+    } else {
+      // When there's no usage for temporaries, we can add this into the other
+      // alloca, but otherwise emit it separately (not storing into a reference)
+      // so that it doesn't get removed later for being useless.
+      emit(Osalloc, Kl, R, getcon(SHADOW_SPACE_SIZE, func), R);
+    }
   }
 
   return instr_past_args;
@@ -564,7 +609,10 @@ static void lower_vaarg(Fn* func, Ins* vaarg_instr) {
 static void lower_args_for_block(Fn* func,
                                  Blk* block,
                                  RegisterUsage* param_reg_usage,
-                                 ExtraAlloc** pextra_alloc) {
+                                 ExtraAlloc** pextra_alloc,
+                                 bool prealloc_outargs,
+                                 uint64_t* pmax_outsz,
+                                 Ref* pout_args_base) {
   // global temporary buffer used by emit. Reset to the end, and predecremented
   // when adding to it.
   curi = &insb[NIns];
@@ -577,7 +625,8 @@ static void lower_args_for_block(Fn* func,
     for (Ins* instr = &block->ins[block->nins - 1]; instr >= block->ins;) {
       switch (instr->op) {
         case Ocall:
-          instr = lower_call(func, block, instr, pextra_alloc);
+          instr = lower_call(func, block, instr, pextra_alloc, prealloc_outargs,
+                             pmax_outsz, pout_args_base);
           break;
         case Ovastart:
           lower_vastart(func, param_reg_usage, instr->arg[0]);
@@ -604,6 +653,16 @@ static void lower_args_for_block(Fn* func,
   if (is_start_block) {
     for (ExtraAlloc* ea = *pextra_alloc; ea; ea = ea->link) {
       emiti(ea->instr);
+    }
+    // Emit the outgoing call area (32B shadow space + max stack args) LAST so
+    // it lands at func->start->ins[0]: amd64_isel assigns Oalloc16 in block
+    // order first, guaranteeing byte offset 0(%rsp) for outgoing args.
+    if (prealloc_outargs && *pmax_outsz > 0) {
+      Ref out_base = *pout_args_base;
+      if (req(out_base, R)) {
+        out_base = newtmp("abi.outargs", Kl, func);
+      }
+      emit(Oalloc16, Kl, out_base, getcon((int64_t)*pmax_outsz, func), R);
     }
   }
 
@@ -759,10 +818,15 @@ void amd64_winabi_abi(Fn* func) {
   // need to add stack allocas for copies when structs are passed or returned by
   // value.
   ExtraAlloc* extra_alloc = NULL;
+  bool prealloc_outargs = !winabi_has_dynalloc(func);
+  uint64_t max_outsz = 0;
+  Ref out_args_base = R;
   for (Blk* block = func->start->link; block; block = block->link) {
-    lower_args_for_block(func, block, &param_reg_usage, &extra_alloc);
+    lower_args_for_block(func, block, &param_reg_usage, &extra_alloc,
+                         prealloc_outargs, &max_outsz, &out_args_base);
   }
-  lower_args_for_block(func, func->start, &param_reg_usage, &extra_alloc);
+  lower_args_for_block(func, func->start, &param_reg_usage, &extra_alloc,
+                       prealloc_outargs, &max_outsz, &out_args_base);
 
   if (debug['A']) {
     fprintf(stderr, "\n> After ABI lowering:\n");

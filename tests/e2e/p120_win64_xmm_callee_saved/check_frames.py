@@ -213,9 +213,12 @@ def check(fn, ins, need):
         fail(fn, f'saved {sorted(regs)} but body uses {sorted(used)}')
     cells = [(o, o + 16) for _, o in saves]
     dyn = False
+    has_call = False
     for line in body:
         if LOAD.match(line):
             continue
+        if line.startswith('callq '):
+            has_call = True
         if re.match(r'^subq %\w+, %rsp$', line):
             dyn = True
         if base == 'rsp' and re.match(r'^(sub|add)q .*, %rsp$', line) \
@@ -227,6 +230,8 @@ def check(fn, ins, need):
                     fail(fn, f'body access {line!r} overlaps the xmm save area')
     if dyn and base != 'rbp':
         fail(fn, 'dynamic allocation without %rbp')
+    if base == 'rsp' and has_call and fsz < 32:
+        fail(fn, f'non-leaf %rsp frame too small for Win64 shadow space: {fsz}')
     rets = [i for i, l in enumerate(body) if l == 'ret']
     if not rets:
         fail(fn, 'no ret')

@@ -144,7 +144,7 @@ for i in range(NL):
     lines.append(f'\t%t =d mul %t, d_0.5')
     lines.append(f'\t%t =d add %t, %u{i}')
 lines += ['\tret %t', '}']
-fn('\n'.join(lines), 'p120_nonleaf save6-14 rbp')
+fn('\n'.join(lines), 'p120_nonleaf save6-14 rsp')
 
 
 def ref_nonleaf(a, b, c, e):
@@ -197,11 +197,11 @@ fn('\n'.join([
 for n, a, b in ((3, 1.5, 2.5), (700, -0.75, 6.0)):
     case('p120_dyn', [n, d(a), d(b)], [], 'd', DP.ref([a, b, a, b]))
 
-# 6. frames >= 4096 B (__chkstk probe): leaf (rsp) and non-leaf (rbp)
+# 6. frames >= 4096 B (__chkstk probe): leaf (rsp) and non-leaf (rsp)
 BP = Pressure('e', ['%a', '%b', '%l0', '%l1'], 20)
 body, res = BP.il()
 for nm, call, base in (('p120_bigleaf', [], 'rsp'),
-                       ('p120_bigcall', ['\t%b2 =d call $p120_vol(d %b)'], 'rbp')):
+                       ('p120_bigcall', ['\t%b2 =d call $p120_vol(d %b)'], 'rsp')):
     bsrc = '%b2' if call else '%b'
     fn('\n'.join([
         f'export function d ${nm}(d %a, d %b) {{',
@@ -367,15 +367,17 @@ for k in DYNK:
 for nm, dyn in (('p120_rspdyn', True), ('p120_rspcall', False)):
     lines = [f'export function l ${nm}(l %x, l %n) {{', '@start']
     if dyn:
-        lines += ['\t%p =l alloc16 %n', '\tstorel %x, %p']
+        lines += ['\t%p =l alloc16 %n', '\tstorel %x, %p', '\t%pa =l and %p, 15']
     for i in range(9):
         lines.append(f'\t%g{i} =l add %x, {i * 7 + 1}')
     lines.append('\t%c =l call $p120_rsp()')
     lines.append('\t%s =l copy %c')
+    if dyn:
+        lines.append('\t%s =l add %s, %pa')
     for i in range(9):
         lines.append(f'\t%s =l add %s, %g{i}')
     lines += ['\tret %s', '}']
-    fn('\n'.join(lines), f'{nm} rbp')
+    fn('\n'.join(lines), f'{nm} {"rbp" if dyn else "rsp"}')
     for x, n in ((100, 24), (5, 40)):
         case(nm, [x, n], [], 'l', (8 + sum(x + i * 7 + 1 for i in range(9))) & M64)
 

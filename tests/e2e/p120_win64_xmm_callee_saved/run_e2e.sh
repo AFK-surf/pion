@@ -20,7 +20,7 @@
 #   1. gen_il.py fixture.ssa, 25 Win64 functions: a leaf with > 18 live
 #      doubles, stack arguments and an alloc16 slot; a non-leaf keeping 10
 #      doubles across two calls; varargs; a dynamic alloca; 8 KB frames (leaf
-#      %rsp and non-leaf %rbp, probed); the three xmm15 scratch forms; a
+#      %rsp and non-leaf %rsp, probed); the three xmm15 scratch forms; a
 #      function touching only xmm0..xmm5; mixed alloc4 / alloc8 / alloc16;
 #      dynamic allocas behind 0..7 pushed GPRs; the call-site %rsp of callees
 #      (p120_rsp). check_frames.py checks the prologue / epilogue shape, the
@@ -384,6 +384,65 @@ else
   echo "NOTE: clang or lld-link unavailable; skipping linked PE /OPT:REF unwind gate"
 fi
 
+# 2c. Win64 outgoing-arg preallocation & aggregate ABI adversarial suite:
+#   - dead dynamic allocs after ABI (blit 0, empty struct) -> must keep %rbp
+#   - 1/2/4/8-byte structs on stack (8-byte slots, narrow loads, clear of alloc16)
+#   - 24-byte indirect aggregate copies (16-byte aligned in %rsp and vararg %rbp)
+#   - multi-block loops, 7 incoming args, sret + 9-arg call, vararg, recursion,
+#     and 600-arg (>4096 B) preallocated outgoing area with chkstk.
+ADV_DIR="$TMP_DIR/adv"
+python3 -E "$DIR/gen_prealloc_adv.py" "$ADV_DIR"
+"$QBE" -t amd64_win -o "$ADV_DIR/adv.s" "$ADV_DIR/adv.ssa"
+"$QBE" --seh -t amd64_win -o "$ADV_DIR/adv_seh.s" "$ADV_DIR/adv.ssa"
+python3 -E "$DIR/check_frames.py" "$ADV_DIR/adv.s" "$ADV_DIR/adv_expect.txt" --report "$ADV_DIR/frames.txt"
+python3 -E "$DIR/check_frames.py" "$ADV_DIR/adv_seh.s" "$ADV_DIR/adv_expect.txt" --seh --report "$ADV_DIR/frames_seh.txt"
+cmp "$ADV_DIR/frames.txt" "$ADV_DIR/frames_seh.txt" || fail "prealloc_adv --seh changed a frame"
+python3 -E - "$ADV_DIR/adv.s" <<'PYEOF' || fail "prealloc_adv assembly layout check"
+import re, sys
+text = open(sys.argv[1]).read()
+def body(fn):
+    m = re.search(rf'^{fn}:\n(.*?)/\* end function', text, re.M | re.S)
+    assert m, f"missing {fn}"
+    return m.group(1)
+
+# 1. Small structs at args 5..8 must use 8-byte slots (32/40/48/56(%rsp)) and
+#    the live alloc16 local must sit at >= 64(%rsp) (no overlap).
+sr = body('adv_small_structs_rsp')
+for off in (32, 40, 48, 56):
+    if f'{off}(%rsp)' not in sr:
+        raise SystemExit(f"adv_small_structs_rsp missing {off}(%rsp) stack slot")
+# 2. Both 24-byte indirect copies in adv_agg24_rsp (%rsp) and adv_agg24_vararg (%rbp)
+#    must be 16-byte aligned relative to the frame base.
+for fn, base in (('adv_agg24_rsp', 'rsp'), ('adv_agg24_vararg', 'rbp')):
+    b = body(fn)
+    leas = [int(x) for x in re.findall(rf'leaq (\d+)\(%{base}\), %r', b)]
+    bad = [x for x in leas if x % 16 != 0]
+    # Note: leaq may also address the local alloc8 24 (%p/%q) or %p+8; check the
+    # copies passed to ext_agg24_stack specifically (stored into 32/40(%rsp)).
+    call_idx = b.index('callq ext_agg24_stack')
+    pre = b[max(0, call_idx - 500):call_idx]
+    copy_offs = [int(x) for x in re.findall(rf'leaq (\d+)\(%{base}\), %r\w+\n\tmovq %r\w+, (?:32|40)\(%{base}\)', pre)]
+    if len(copy_offs) < 2 or any(o % 16 != 0 for o in copy_offs):
+        raise SystemExit(f"{fn} indirect aggregate copy offsets misaligned: {copy_offs}")
+PYEOF
+if [ -n "$CLANG_BIN" ]; then
+  "$CLANG_BIN" -target x86_64-pc-windows-msvc -c "$ADV_DIR/adv_seh.s" -o "$ADV_DIR/adv_seh.obj" || fail "clang assemble adv_seh.s"
+  python3 -E "$DIR/check_unwind.py" --coff "$ADV_DIR/adv_seh.s" "$ADV_DIR/adv_seh.obj" || fail "prealloc_adv COFF unwind tables"
+fi
+if [ "$RUN" = pe ]; then
+  "$CC_BIN" -std=c99 -O1 -Wall -Wextra -Werror "$ADV_DIR/adv_drv.c" "$ADV_DIR/adv.s" -o "$ADV_DIR/adv.exe" || fail "build prealloc_adv"
+  ADV_OUT=$("$ADV_DIR/adv.exe") || { echo "$ADV_OUT" >&2; fail "run prealloc_adv"; }
+  [ "$(printf '%s\n' "$ADV_OUT" | tr -d '\r' | tail -n 1)" = "p120 prealloc_adv bad 0" ] || { echo "$ADV_OUT" >&2; fail "prealloc_adv mismatch"; }
+  if [ -n "$CLANG_BIN" ]; then
+    "$CC_BIN" -std=c99 -O1 -Wall -Wextra -Werror "$ADV_DIR/adv_drv.c" "$ADV_DIR/adv_seh.obj" -o "$ADV_DIR/adv_seh.exe" || fail "build prealloc_adv --seh"
+    ADV_SEH_OUT=$("$ADV_DIR/adv_seh.exe") || { echo "$ADV_SEH_OUT" >&2; fail "run prealloc_adv --seh"; }
+    [ "$(printf '%s\n' "$ADV_SEH_OUT" | tr -d '\r' | tail -n 1)" = "p120 prealloc_adv bad 0" ] || { echo "$ADV_SEH_OUT" >&2; fail "prealloc_adv --seh mismatch"; }
+  fi
+  echo "p120 prealloc_adv: 15 adversarial Win64 functions OK (frames, COFF unwind, default + --seh native execution)"
+else
+  echo "p120 prealloc_adv: 15 adversarial Win64 functions OK (frames + asm layout; native PE execution skipped on $HOST_S/$HOST_M)"
+fi
+
 # 3. Real programs and the other backends.
 for B in nbody spectralnorm mandelbrot_mt; do
   "$PIONC" build --release --emit-ssa "$TMP_DIR/$B.ssa" -o "$TMP_DIR/$B.bin" "$ROOT_DIR/benchmarks/pion/$B.pion"
@@ -489,7 +548,8 @@ def fn_lines(path, name):
 
 def find_off(tgt, txt, reg):
     if tgt.startswith('amd64'):
-        m = re.search(rf'(?:leaq\s+(-?\d*)\(%rbp\),\s*%{reg}|movq\s+%rbp,\s*%{reg})\b', txt)
+        fp = 'rsp' if tgt == 'amd64_win' else 'rbp'
+        m = re.search(rf'(?:leaq\s+(-?\d*)\(%{fp}\),\s*%{reg}|movq\s+%{fp},\s*%{reg})\b', txt)
         if not m:
             return None
         return int(m.group(1)) if m.group(1) else 0
