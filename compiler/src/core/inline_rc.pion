@@ -1631,7 +1631,7 @@ fn irc_mark_compact_inner_loops(
 ///   `reachable` and `in_loop` to entry-reachable blocks (excluding unreachable
 ///   dead cycles).
 /// - Small SCCs (`<= max_small_scc_blocks`) keep all blocks hot; giant linear
-///   cycles (`branch_blks <= 1`) mark only their own blocks `block_uncapped`;
+///   cycles (`scc_len > 24 && branch_blks <= 1`) mark only their own blocks `block_uncapped`;
 ///   branched giant SCCs filter down to compact inner loops (including compact
 ///   self-loops `<= max_inner_insts`, rejecting oversized self-loops).
 fn irc_compute_hot_loops(
@@ -1751,7 +1751,7 @@ fn irc_compute_hot_loops(
             }
             si = si + 1
           }
-          if branch_blks <= 1 {
+          if scc_len > 24 && branch_blks <= 1 {
             si = 0
             while si < scc_len {
               let b = scc[si]
@@ -3132,7 +3132,7 @@ fn irc_extract_direct_call_target(t : String) -> String {
 
 ///|
 /// Build per-line RC expansion mask from reachable CFG loop membership,
-/// whole-function hot/small override, and deterministic per-function site
+/// whole-function hot-callee override, and deterministic per-function site
 /// budget for large functions (`eff_insts > 128`).
 /// Returns `(expand_mask, selected_count)`.
 /// When `cfg.disable_cfg` is true, conservatively returns all-false (`selected_count = 0`).
@@ -3564,16 +3564,14 @@ struct IrcModFn {
 /// Scan a function's lines block-by-block to compute:
 /// - `eff_insts`: effective non-empty, non-comment, non-label instructions
 /// - `rc_count`: remaining valid `$pion_rc_inc`/`$pion_rc_dec` calls
-/// - direct call targets appended to `fn_callees` (reachable blocks) and
-///   `loop_callees` (reachable hot loop blocks, when `!cfg.disable_cfg`).
+/// - direct call targets appended to `loop_callees` (reachable hot loop blocks,
+///   when `!cfg.disable_cfg`).
 fn irc_analyze_fn_body(
   fn_lines : Array[String],
   cfg : IrcCfg,
   loop_info : IrcLoopInfo,
-  fn_callees : Array[String],
   loop_callees : Array[String],
 ) -> (Int, Int) {
-  let seen_all : Map[String, Bool] = Map::new()
   let seen_loop : Map[String, Bool] = Map::new()
   let reachable = loop_info.reachable
   let in_loop = loop_info.in_loop
@@ -3596,17 +3594,11 @@ fn irc_analyze_fn_body(
           if irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
             rc_count = rc_count + 1
           }
-        } else if blk_reach {
+        } else if blk_hot {
           let callee = irc_extract_direct_call_target(t)
-          if callee.length() > 0 {
-            if !seen_all.contains(callee) {
-              seen_all.set(callee, true)
-              fn_callees.push(callee)
-            }
-            if blk_hot && !seen_loop.contains(callee) {
-              seen_loop.set(callee, true)
-              loop_callees.push(callee)
-            }
+          if callee.length() > 0 && !seen_loop.contains(callee) {
+            seen_loop.set(callee, true)
+            loop_callees.push(callee)
           }
         }
       }
@@ -3625,9 +3617,9 @@ fn irc_analyze_fn_body(
 ///    while still emitted verbatim).
 /// 2. Functions with `$pion_rc_` always run `irc_cleanup_fn_body_fast` (0 code bloat).
 /// 3. In `do_inline` mode, remaining RC calls are selectively expanded for:
-///    - loop basic blocks (deterministic iterative Tarjan SCC),
-///    - intra-module `called_in_loop` callees (direct loop callees + 1 hop, `eff_insts <= 128`),
-///    - small leaf/recursive functions (`rc_count <= 2 && eff_insts <= 32`),
+///    - small hot SCCs (`<= 12` blocks) and compact inner loops inside larger SCCs
+///      (`<= 8` blocks and `<= 40` eff_insts), capped at 6 sites in large functions (`eff_insts > 128`),
+///    - direct compact intra-module loop callees (`eff_insts <= 48`),
 ///    subject to the `Int64` product budget `est_blk * est_tmp <= 2^28`.
 fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String {
   if !ssa.contains("$pion_rc_inc") && !ssa.contains("$pion_rc_dec") {
@@ -3765,13 +3757,12 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
   // Release (`do_inline == true`):
   // Pass 1: clean all RC-bearing functions, build CFGs + compact hot-loop sets,
   // and collect intra-module call graph + loop-call seeds.
-  let max_small_scc_blocks = 24
-  let max_inner_loop_blocks = 16
-  let max_inner_loop_insts = 64
-  let large_fn_site_cap = 24
+  let max_small_scc_blocks = 12
+  let max_inner_loop_blocks = 8
+  let max_inner_loop_insts = 40
+  let large_fn_site_cap = 6
   let mod_fns : Array[IrcModFn] = []
   let fn_eff_insts : Map[String, Int] = Map::new()
-  let all_callees : Map[String, Array[String]] = Map::new()
   let loop_callees : Array[String] = []
 
   while pos < n {
@@ -3876,13 +3867,9 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           max_inner_loop_blocks,
           max_inner_loop_insts,
         )
-        let callees : Array[String] = []
-        let (eff_insts, _) = irc_analyze_fn_body(body, cfg, loop_info, callees, loop_callees)
+        let (eff_insts, _) = irc_analyze_fn_body(body, cfg, loop_info, loop_callees)
         if fn_name.length() > 0 {
           fn_eff_insts.set(fn_name, eff_insts)
-          if callees.length() > 0 {
-            all_callees.set(fn_name, callees)
-          }
         }
         pos = fn_end
         continue
@@ -3896,19 +3883,14 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         max_inner_loop_blocks,
         max_inner_loop_insts,
       )
-      let callees : Array[String] = []
       let (eff_insts, rc_count) = irc_analyze_fn_body(
         cleaned,
         cfg,
         loop_info,
-        callees,
         loop_callees,
       )
       if fn_name.length() > 0 {
         fn_eff_insts.set(fn_name, eff_insts)
-        if callees.length() > 0 {
-          all_callees.set(fn_name, callees)
-        }
       }
       mod_fns.push(IrcModFn::{
         line_start: line_start,
@@ -3929,15 +3911,10 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
     }
   }
 
-  // Propagate `called_in_loop` (direct loop callees + 1 hop) across compact
-  // intra-module callees (`eff_insts <= 128`), plus small leaf/recursive fallback.
-  let max_hot_callee_insts = 128
-  let max_hot_hops = 1
-  let small_fn_max_rc = 2
-  let small_fn_max_insts = 32
-
+  // Propagate `called_in_loop` to direct compact intra-module callees
+  // (`eff_insts <= 48`) without expanding cold non-loop small functions.
+  let max_hot_callee_insts = 48
   let hot_callees : Map[String, Bool] = Map::new()
-  let mut frontier : Array[String] = []
   let mut li = 0
   while li < loop_callees.length() {
     let tgt = loop_callees[li]
@@ -3946,43 +3923,11 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         Some(insts) =>
           if insts <= max_hot_callee_insts {
             hot_callees.set(tgt, true)
-            frontier.push(tgt)
           }
         None => ()
       }
     }
     li = li + 1
-  }
-  let mut hop = 0
-  while hop < max_hot_hops && frontier.length() > 0 {
-    let next_frontier : Array[String] = []
-    let mut fi = 0
-    while fi < frontier.length() {
-      let cur_fn = frontier[fi]
-      match all_callees.get(cur_fn) {
-        Some(callees) => {
-          let mut ci = 0
-          while ci < callees.length() {
-            let tgt = callees[ci]
-            if !hot_callees.contains(tgt) {
-              match fn_eff_insts.get(tgt) {
-                Some(insts) =>
-                  if insts <= max_hot_callee_insts {
-                    hot_callees.set(tgt, true)
-                    next_frontier.push(tgt)
-                  }
-                None => ()
-              }
-            }
-            ci = ci + 1
-          }
-        }
-        None => ()
-      }
-      fi = fi + 1
-    }
-    frontier = next_frontier
-    hop = hop + 1
   }
 
   // Pass 2: emit module with selective RC expansion.
@@ -3998,12 +3943,11 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
       irc_emit_lines(mf.cleaned, out)
     } else {
       let is_hot = mf.fn_name.length() > 0 && hot_callees.contains(mf.fn_name)
-      let is_small = mf.rc_count <= small_fn_max_rc && mf.eff_insts <= small_fn_max_insts
       let (expand_mask, sel_count) = irc_build_expand_mask(
         mf.cleaned,
         mf.cfg,
         mf.loop_info,
-        is_hot || is_small,
+        is_hot,
         mf.eff_insts,
         large_fn_site_cap,
       )
