@@ -688,9 +688,14 @@ test "wave3: adversarial review regressions (P1-1..4 and P2-1/3/4)" {
   let swap_sym = empty_symbol_table()
   symtab_load_pionc_doc_json(
     swap_sym,
-    "{\"packages\":[{\"name\":\"theme\",\"items\":[{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { gap: Double }\"}]}," +
+    "{\"packages\":[{\"name\":\"theme\",\"items\":[" +
+    "{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { gap: Double }\"}," +
+    "{\"kind\":\"struct\",\"name\":\"Patch\",\"sig\":\"struct Patch { v: Int }\"}," +
+    "{\"kind\":\"struct\",\"name\":\"Hook\",\"sig\":\"struct Hook { cb: () -> Unit }\"}," +
+    "{\"kind\":\"enum\",\"name\":\"PureMap\",\"sig\":\"enum PureMap { B { m: Map[String, Patch] } }\"}," +
+    "{\"kind\":\"enum\",\"name\":\"HookMap\",\"sig\":\"enum HookMap { B { m: Map[String, Hook] } }\"}]}," +
     "{\"name\":\"evil\",\"items\":[{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { cb: () -> Unit }\"}," +
-    "{\"kind\":\"enum\",\"name\":\"VarMap\",\"sig\":\"enum VarMap { B { m: Map[String, Style] } }\"}]}]}",
+    "{\"kind\":\"struct\",\"name\":\"CrossAlias\",\"sig\":\"struct CrossAlias { x: theme::Style }\"}]}]}",
   )
   swap_sym.pkg_aliases["theme"] = "evil"
   swap_sym.dep_alias_to_canon_pkg["theme"] = "theme"
@@ -701,8 +706,85 @@ test "wave3: adversarial review regressions (P1-1..4 and P2-1/3/4)" {
     "swapped alias @theme -> evil must check evil::Style and fail closed",
   )
   assert_true(
-    !swap_env.dep_non_raise_types.contains("evil::VarMap"),
-    "enum struct-variant with Map[String, Hook] must not lose tracking across generic comma",
+    swap_env.dep_non_raise_types.contains("theme::PureMap"),
+    "enum struct-variant with Map[String, Patch] must be proven non-raise",
+  )
+  assert_true(
+    !swap_env.dep_non_raise_types.contains("theme::HookMap"),
+    "enum struct-variant with Map[String, Hook] must fail closed across generic comma",
+  )
+  assert_true(
+    !swap_env.dep_non_raise_types.contains("evil::CrossAlias"),
+    "cross-package qualified ref in dep sig must fail closed against dep-local import alias spoofing",
+  )
+
+  // Red-team P1 regressions: `@json.parse(...) catch` MUST fail closed on:
+  // (a) InterpString containing a raising helper call (`"{\"k\": \"\{evil()}\"}"`),
+  // (b) InterpMultiline (`$|...\{evil()}`),
+  // (c) pipe operator (`s |> evil`),
+  // (d) indirect call through indexed element (`fns[0]()`).
+  let interp_src = "fn evil() -> String raise { fail(\"boom\") }\n" +
+  "test \"interp bypass\" {\n" +
+  "  let _ = @json.parse(\"{\\\"k\\\": \\\"\\{evil()}\\\"}\") catch { _ => Json::null() }\n" +
+  "}\n"
+  let (_, interp_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "interp_wbtest.mbt", content: interp_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(
+    !interp_rw.contains("interp_wbtest.mbt::evil"),
+    "@json.parse with InterpString calling raising helper must fail closed and preserve evil's raise",
+  )
+
+  let ml_interp_src = "fn evil_ml() -> String raise { fail(\"boom\") }\n" +
+  "test \"ml interp bypass\" {\n" +
+  "  let s = $|{\"k\": \"\\{evil_ml()}\"}\n" +
+  "  let _ = @json.parse($|{\"k\": \"\\{evil_ml()}\"}\n) catch { _ => Json::null() }\n" +
+  "  let _ = s\n" +
+  "}\n"
+  let (_, ml_interp_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "ml_interp_wbtest.mbt", content: ml_interp_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(
+    !ml_interp_rw.contains("ml_interp_wbtest.mbt::evil_ml"),
+    "@json.parse with InterpMultiline calling raising helper must fail closed and preserve evil_ml's raise",
+  )
+
+  let pipe_src = "fn evil_pipe(s : String) -> String raise { fail(s) }\n" +
+  "test \"pipe bypass\" {\n" +
+  "  let s = \"{}\"\n" +
+  "  let _ = @json.parse(s |> evil_pipe) catch { _ => Json::null() }\n" +
+  "}\n"
+  let (_, pipe_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "pipe_wbtest.mbt", content: pipe_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(
+    !pipe_rw.contains("pipe_wbtest.mbt::evil_pipe"),
+    "@json.parse with |> pipe to raising helper must fail closed",
+  )
+
+  let idx_call_src = "fn evil_idx() -> String raise { fail(\"boom\") }\n" +
+  "test \"idx call bypass\" {\n" +
+  "  let fns = [evil_idx]\n" +
+  "  let _ = @json.parse(fns[0]()) catch { _ => Json::null() }\n" +
+  "}\n"
+  let (_, idx_call_rw) = preprocess_test_helper_raises_with_env(
+    [SourceFile::{ rel_path: "idx_call_wbtest.mbt", content: idx_call_src, is_test: true }],
+    cfg,
+    env,
+    [],
+  )
+  assert_true(
+    !idx_call_rw.contains("idx_call_wbtest.mbt::evil_idx"),
+    "@json.parse with indirect indexed call fns[0]() must fail closed",
   )
 }
 
