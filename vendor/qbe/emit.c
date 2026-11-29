@@ -59,7 +59,7 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		} else if (T.windows) {
 			if (n[0] != '"' && n[0] != '\0') {
 				if (win_seh)
-					fprintf(f, ".section .rdata$%s,\"dr\",one_only,%s", n, n);
+					fprintf(f, ".section .rdata,\"dr\",one_only,%s", n);
 				else
 					fprintf(f, ".section .rdata$%s,\"dr\"\n.linkonce one_only", n);
 			} else {
@@ -83,20 +83,20 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 			fprintf(f, ".section .bss.%s,\"aw\",%%nobits", n);
 	} else if (T.windows && !l->thread && n[0] != '"' && n[0] != '\0') {
 		if (win_seh) {
-			/* MSVC / Clang (`--seh`): attach the COMDAT key inline
-			 * (`one_only,<sym>`) so Clang's COFF writer marks each
-			 * `.pdata`/`.xdata` section IMAGE_COMDAT_SELECT_ASSOCIATIVE
-			 * on the function section. Plain `.linkonce one_only`
-			 * lacks a COMDAT key in Clang, causing LLD `/OPT:REF`
-			 * to keep dead functions alive via `.pdata`. Non-exported
-			 * symbols lack `.globl` (`IMAGE_SYM_CLASS_STATIC`, scl 3)
-			 * so same-named locals across `.obj` files stay isolated. */
+			/* MSVC / Clang (`--seh`): emit plain `.text`/`.rdata`/`.data`/`.bss`
+			 * COMDAT sections (`one_only,<sym>`), matching `clang -ffunction-sections`
+			 * and `cl /Gy`, so Clang's COFF writer marks `.pdata`/`.xdata`
+			 * IMAGE_COMDAT_SELECT_ASSOCIATIVE without creating one COFF group
+			 * (`.text$<sym>`) per symbol (which makes MSVC `link.exe` emit a
+			 * multi-hundred-KB `COFFGRP` string table in `.rdata`). Non-exported
+			 * symbols lack `.globl` (`IMAGE_SYM_CLASS_STATIC`, scl 3) so
+			 * same-named locals across `.obj` files stay isolated. */
 			if (s == SecText)
-				fprintf(f, ".section .text$%s,\"xr\",one_only,%s", n, n);
+				fprintf(f, ".section .text,\"xr\",one_only,%s", n);
 			else if (s == SecData)
-				fprintf(f, ".section .data$%s,\"dw\",one_only,%s", n, n);
+				fprintf(f, ".section .data,\"dw\",one_only,%s", n);
 			else
-				fprintf(f, ".section .bss$%s,\"bw\",one_only,%s", n, n);
+				fprintf(f, ".section .bss,\"bw\",one_only,%s", n);
 		} else {
 			if (s == SecText)
 				fprintf(f, ".section .text$%s,\"xr\"", n);

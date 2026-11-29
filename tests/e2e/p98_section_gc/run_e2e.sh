@@ -187,28 +187,38 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-# 1. Verify QBE text assembly invariants across targets.
-WIN_ASM="$TMP/pkg_a_win.s"
-"$PIONC" build --target amd64_win --emit-asm "$WIN_ASM" "$WS/pkg_a/src/lib.pion"
-grep -q '\.section \.text\$' "$WIN_ASM" || { echo "FAIL: amd64_win asm missing .section .text\$" >&2; exit 1; }
-if [ "${PION_WIN_ABI:-}" = "msvc" ]; then
-  grep -q ',one_only,' "$WIN_ASM" || { echo "FAIL: amd64_win msvc asm missing inline COMDAT one_only,<sym>" >&2; exit 1; }
-else
-  grep -q '^\.linkonce one_only$' "$WIN_ASM" || { echo "FAIL: amd64_win asm missing .linkonce one_only" >&2; exit 1; }
-fi
-if grep -qE '^\.section \.rdata($|[^$])' "$WIN_ASM"; then
-  echo "FAIL: amd64_win jump table must stay in function section, not bare .rdata" >&2
-  exit 1
-fi
-if grep -q '^\.previous$' "$WIN_ASM"; then
-  echo "FAIL: amd64_win asm must not emit .previous" >&2
-  exit 1
-fi
-# Every COFF per-symbol section (both exported `.globl` and non-exported local)
-# MUST carry COMDAT `one_only` (inline `,one_only,<sym>` under MSVC/--seh for
-# associative .pdata/.xdata, or `.linkonce one_only` for MinGW GNU as) so
-# MSVC `/OPT:REF` and MinGW `--gc-sections` GC both dead exports and dead locals.
-python3 - "$WIN_ASM" "${PION_WIN_ABI:-}" <<'PYEOF'
+# 1. Verify QBE text assembly invariants across targets (both MinGW and MSVC/--seh COFF).
+for WIN_ABI_MODE in mingw msvc; do
+  WIN_ASM="$TMP/pkg_a_win_${WIN_ABI_MODE}.s"
+  PION_WIN_ABI="$WIN_ABI_MODE" "$PIONC" build --target amd64_win --emit-asm "$WIN_ASM" "$WS/pkg_a/src/lib.pion"
+  if [ "$WIN_ABI_MODE" = "msvc" ]; then
+    grep -q '\.section \.text,"xr",one_only,' "$WIN_ASM" || { echo "FAIL: amd64_win msvc asm missing inline COMDAT .section .text,\"xr\",one_only,<sym>" >&2; exit 1; }
+    if grep -qE '^\.section \.(text|data|rdata|bss)\$' "$WIN_ASM"; then
+      echo "FAIL: amd64_win msvc asm must not emit per-symbol COFF group \$suffix (bloats MSVC COFFGRP in .rdata)" >&2
+      exit 1
+    fi
+    if grep -qE '^\.section \.rdata$' "$WIN_ASM"; then
+      echo "FAIL: amd64_win msvc jump table must stay in function section, not bare .rdata" >&2
+      exit 1
+    fi
+  else
+    grep -q '\.section \.text\$' "$WIN_ASM" || { echo "FAIL: amd64_win mingw asm missing .section .text\$" >&2; exit 1; }
+    grep -q '^\.linkonce one_only$' "$WIN_ASM" || { echo "FAIL: amd64_win mingw asm missing .linkonce one_only" >&2; exit 1; }
+    if grep -qE '^\.section \.rdata($|[^$])' "$WIN_ASM"; then
+      echo "FAIL: amd64_win mingw jump table must stay in function section, not bare .rdata" >&2
+      exit 1
+    fi
+  fi
+  if grep -q '^\.previous$' "$WIN_ASM"; then
+    echo "FAIL: amd64_win ($WIN_ABI_MODE) asm must not emit .previous" >&2
+    exit 1
+  fi
+  # Every COFF per-symbol section (both exported `.globl` and non-exported local)
+  # MUST carry COMDAT `one_only` (inline `.section .<base>,"<flags>",one_only,<sym>`
+  # under MSVC/--seh for associative .pdata/.xdata without COFFGRP bloat, or
+  # `.section .<base>$<sym>,"<flags>"` + `.linkonce one_only` for MinGW GNU as) so
+  # MSVC `/OPT:REF` and MinGW `--gc-sections` GC both dead exports and dead locals.
+  python3 - "$WIN_ASM" "$WIN_ABI_MODE" <<'PYEOF'
 import re, sys
 lines = open(sys.argv[1]).read().splitlines()
 msvc = sys.argv[2] == "msvc"
@@ -216,36 +226,52 @@ found_local = False
 found_export = False
 found_jtbl = False
 for idx, line in enumerate(lines):
-    m = re.match(r'^\.section \.(?:text|data|rdata|bss)\$([^,]+),"[a-z]+"(,one_only,(\S+))?$', line)
-    if line.startswith('.section .text$') or line.startswith('.section .data$') or line.startswith('.section .rdata$') or line.startswith('.section .bss$'):
-        if not m:
-            sys.exit(f"FAIL: unexpected COFF section syntax: {line!r}")
-        sym = m.group(1)
-        inline_sym = m.group(3)
-        nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-        window = lines[idx + 1 : min(idx + 5, len(lines))]
-        is_globl = any(w.startswith(".globl ") for w in window)
-        if msvc:
-            if inline_sym != sym:
-                sys.exit(f"FAIL: MSVC COFF section {line} missing inline ,one_only,{sym}")
-        else:
+    if msvc:
+        m = re.match(r'^\.section \.(?:text|data|rdata|bss),"[a-z]+",one_only,(\S+)$', line)
+        if line.startswith('.section .text,') or line.startswith('.section .data,') or line.startswith('.section .rdata,') or line.startswith('.section .bss,'):
+            if not m:
+                sys.exit(f"FAIL: unexpected MSVC COFF section syntax: {line!r}")
+            sym = m.group(1)
+            window = lines[idx + 1 : min(idx + 5, len(lines))]
+            if f"{sym}:" not in window:
+                sys.exit(f"FAIL: MSVC COFF COMDAT key {sym!r} does not match following label in {window!r}")
+            is_globl = any(w.startswith(".globl ") for w in window)
+            if is_globl:
+                found_export = True
+            else:
+                found_local = True
+    else:
+        m = re.match(r'^\.section \.(?:text|data|rdata|bss)\$([^,]+),"[a-z]+"$', line)
+        if line.startswith('.section .text$') or line.startswith('.section .data$') or line.startswith('.section .rdata$') or line.startswith('.section .bss$'):
+            if not m:
+                sys.exit(f"FAIL: unexpected MinGW COFF section syntax: {line!r}")
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
             if nxt != ".linkonce one_only":
                 sys.exit(f"FAIL: COFF section {line} missing .linkonce one_only (got {nxt!r})")
-        if is_globl:
-            found_export = True
-        else:
-            found_local = True
+            window = lines[idx + 1 : min(idx + 5, len(lines))]
+            is_globl = any(w.startswith(".globl ") for w in window)
+            if is_globl:
+                found_export = True
+            else:
+                found_local = True
     if line.startswith('Ljt') or line.startswith('.Ljt'):
         found_jtbl = True
+        for k in range(idx - 1, max(-1, idx - 6), -1):
+            if lines[k].startswith(".section .rdata"):
+                sys.exit(f"FAIL: amd64_win jump table switched to .rdata before {line}: {lines[k]!r}")
+            if lines[k].startswith(".section .text"):
+                break
         for j in range(idx + 1, min(idx + 30, len(lines))):
             if lines[j] == ".text":
                 sys.exit("FAIL: amd64_win jump table switched back to .text")
             if lines[j].startswith("Lbb") or lines[j].startswith(".Lbb"):
                 break
-assert found_local, "FAIL: no local COFF section found in amd64_win asm"
-assert found_export, "FAIL: no exported COFF section found in amd64_win asm"
-assert found_jtbl, "FAIL: no jump table found in amd64_win asm"
+assert found_local, f"FAIL: no local COFF section found in amd64_win ({sys.argv[2]}) asm"
+assert found_export, f"FAIL: no exported COFF section found in amd64_win ({sys.argv[2]}) asm"
+assert found_jtbl, f"FAIL: no jump table found in amd64_win ({sys.argv[2]}) asm"
 PYEOF
+done
+WIN_ASM="$TMP/pkg_a_win_mingw.s"
 
 MAC_ARM_ASM="$TMP/pkg_a_arm64_apple.s"
 MAC_X64_ASM="$TMP/pkg_a_amd64_apple.s"

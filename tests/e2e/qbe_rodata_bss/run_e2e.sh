@@ -153,7 +153,7 @@ printf '%s\n' "$ASM_MINGW" | grep -qF '.section .rdata$pion_str_0_hdr,"dr"'
 printf '%s\n' "$ASM_MINGW" | grep -qF '.linkonce one_only'
 
 ASM_SEH="$("$QBE" -t amd64_win --seh "$MINI_SSA")"
-printf '%s\n' "$ASM_SEH" | grep -qF '.section .rdata$pion_str_0_hdr,"dr",one_only,pion_str_0_hdr'
+printf '%s\n' "$ASM_SEH" | grep -qF '.section .rdata,"dr",one_only,pion_str_0_hdr'
 
 if command -v readelf >/dev/null 2>&1; then
   OBJ="$TMP_DIR/mini.o"
