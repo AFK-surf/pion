@@ -518,7 +518,7 @@ fi
 echo "=== P90 E2E: A2 QBE rega.c Cold-Call Seeding + Cold-Block Layout ==="
 
 cat > "$TMP_DIR/a2_rc_layout.pion" <<'PIONEOF'
-struct Box {
+val struct Box {
   tag : Int
   label : String
   extra : Int

@@ -47,7 +47,17 @@ for fn in [
     body = fn_body(fn)
     allocs = body.count("$pion_alloc_uninit") + body.count("$pion_alloc(")
     assert allocs == 0, f"{fn} should not materialize temporary struct box, found {allocs} alloc calls"
-print("p106 SSA zero-boxing ok (6/6 functions)")
+
+# Confirm flat array storage is actually active for Scalar2 (16B) and Record (40B + RC mask)
+ms_body = fn_body("make_scalars")
+assert "$pion_arr_new(l 3, w 16)" in ms_body, f"make_scalars must allocate flat 16B Array[Scalar2]:\n{ms_body}"
+mr_body = fn_body("make_records")
+rec_flags_list = [int(f) for f in re.findall(r"\$pion_arr_new\(l 2, w (\d+)\)", mr_body)]
+flat_rec_flags = [f for f in rec_flags_list if (f & 0xFF) == 40 and (f >> 8) != 0]
+assert flat_rec_flags, (
+    f"make_records must allocate flat 40B RC Array[Record], got flags={rec_flags_list}"
+)
+print(f"p106 SSA zero-boxing & flat-stride ok (6/6 functions, Record flags={flat_rec_flags[0]})")
 PYEOF
 
 # 2. Native dev & release
@@ -83,7 +93,7 @@ fi
 
 # 5. Out-of-bounds traps (negative index, i >= len, owned temp array, matrix)
 cat > "$TMP_DIR/oob.pion" <<'EOF'
-struct Item {
+val struct Item {
   id : Int
   name : String
 }

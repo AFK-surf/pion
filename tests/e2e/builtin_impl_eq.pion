@@ -46,8 +46,8 @@ struct ColorWrap {
   c : Color
 }
 
-// 2-field immutable POD struct -> stored flat inline in Array/FixedArray/ImmArray
-struct FlatPair {
+// 2-field immutable val struct -> stored flat inline in Array/FixedArray/ImmArray
+val struct FlatPair {
   a : Int
   b : Int
 }
@@ -153,11 +153,44 @@ struct MutEl {
   hits : Array[Int]
 }
 
-// Nested custom Eq inside #derive(Eq) flat POD struct (2 RC fields -> flat POD array!)
+// Nested custom Eq inside #derive(Eq) plain struct (pointer-stored array)
 #derive(Eq)
 struct FlatNestedMut {
   a : MutEl
   b : MutEl
+}
+
+// Nested custom Eq inside #derive(Eq) Send RC val struct (flat inline array)
+// Triggers reallocation of the flat Array[FlatValRc] mid-comparison while field 0 is compared.
+val struct ValCustomLeaf {
+  tag : Int
+  label : String
+}
+
+#derive(Eq)
+val struct FlatValRc {
+  a : ValCustomLeaf
+  b : ValCustomLeaf
+}
+
+let FV_REALLOC_BOX : Array[Array[FlatValRc]] = []
+
+impl Eq for ValCustomLeaf {
+  fn equal(self : ValCustomLeaf, other : ValCustomLeaf) -> Bool {
+    if self.tag == 1 && FV_REALLOC_BOX.length() > 0 {
+      let arr = FV_REALLOC_BOX[0]
+      FV_REALLOC_BOX.clear()
+      let mut p = 0
+      while p < 64 {
+        arr.push(FlatValRc::{
+          a: ValCustomLeaf::{ tag: 100 + p, label: "grow_a_" + p.to_string() },
+          b: ValCustomLeaf::{ tag: 200 + p, label: "grow_b_" + p.to_string() },
+        })
+        p = p + 1
+      }
+    }
+    self.tag == other.tag && self.label == other.label
+  }
 }
 
 struct MutBoxTrigger {
@@ -443,7 +476,7 @@ pub fn main(world : World) -> Int {
   }
 
   // 9. Red-team P0-1 & P0-2 regressions:
-  // 9a. Nested custom Eq inside #derive(Eq) flat POD struct array (re-alloc during field 0)
+  // 9a. Nested custom Eq inside #derive(Eq) plain struct array (pointer-stored) & Send RC val struct array (flat inline)
   let fn_hits = [0]
   let fn_abox : Array[Array[MutEl]] = []
   let fn_el_a = MutEl::{ tag: 7, arr_box: fn_abox, hits: fn_hits }
@@ -452,6 +485,33 @@ pub fn main(world : World) -> Int {
   if !(fn_arr == fn_arr) { panic("FlatNestedMut == failed") }
   if !fn_arr.contains(FlatNestedMut::{ a: MutEl::{ tag: 7, arr_box: [], hits: fn_hits }, b: MutEl::{ tag: 8, arr_box: [], hits: fn_hits } }) {
     panic("FlatNestedMut contains failed")
+  }
+  let fv_arr : Array[FlatValRc] = [
+    FlatValRc::{
+      a: ValCustomLeaf::{ tag: 1, label: "al" + "pha" },
+      b: ValCustomLeaf::{ tag: 2, label: "be" + "ta" },
+    },
+    FlatValRc::{
+      a: ValCustomLeaf::{ tag: 3, label: "gam" + "ma" },
+      b: ValCustomLeaf::{ tag: 4, label: "del" + "ta" },
+    },
+  ]
+  FV_REALLOC_BOX.push(fv_arr)
+  if !(fv_arr == fv_arr) { panic("FlatValRc == with mid-comparison realloc failed") }
+  if fv_arr.length() != 66 { panic("FlatValRc == must have triggered 64-element realloc") }
+  FV_REALLOC_BOX.push(fv_arr)
+  if !fv_arr.contains(FlatValRc::{
+    a: ValCustomLeaf::{ tag: 3, label: "gamma" },
+    b: ValCustomLeaf::{ tag: 4, label: "delta" },
+  }) {
+    panic("FlatValRc contains with mid-comparison realloc failed")
+  }
+  if fv_arr.length() != 130 { panic("FlatValRc contains must have triggered second 64-element realloc") }
+  if fv_arr.contains(FlatValRc::{
+    a: ValCustomLeaf::{ tag: 1, label: "alpha" },
+    b: ValCustomLeaf::{ tag: 2, label: "other" },
+  }) {
+    panic("FlatValRc contains false positive")
   }
 
   // 9b. Loop with `x == y` reallocating `arr` (qbe_loop_has_no_calls_expr_with)

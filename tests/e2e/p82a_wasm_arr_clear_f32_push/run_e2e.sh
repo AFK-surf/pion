@@ -14,19 +14,19 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 cat <<'EOF' > "$TMP_DIR/p82a_main.pion"
-struct UndoEntry {
+val struct UndoEntry {
   pos : Int,
   text : String,
   end_pos : Int,
 }
 
-struct FlatClear6 {
+val struct FlatClear6 {
   a : Int,
   b : String,
   c : Int,
   d : String,
   e : Double,
-  f : Array[Int],
+  f : ImmArray[Int],
 }
 
 fn test_undo_clear() -> Int {

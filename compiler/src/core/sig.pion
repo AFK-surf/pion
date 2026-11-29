@@ -18091,6 +18091,37 @@ pub struct FileSigsSummary {
 }
 
 ///|
+/// Known internal per-file metadata line prefixes emitted by `emit_file_sig_entries`
+/// (excluding `#feff `, which is handled separately). Any other unrecognized line
+/// in `summarize_file_sigs` is folded into `sigs_hash` fail-closed.
+fn sig_is_known_meta_line(line : String) -> Bool {
+  starts_with_str(line, "#cdep ") ||
+  starts_with_str(line, "#cfdef ") ||
+  starts_with_str(line, "#cfalias ") ||
+  starts_with_str(line, "#cfspread ") ||
+  starts_with_str(line, "#fdep ") ||
+  starts_with_str(line, "#fdef ") ||
+  starts_with_str(line, "#fdefcb ") ||
+  starts_with_str(line, "#fdefpcall ") ||
+  starts_with_str(line, "#fdeffwd ") ||
+  starts_with_str(line, "#fcallp ") ||
+  starts_with_str(line, "#falias ") ||
+  starts_with_str(line, "#fslot ") ||
+  starts_with_str(line, "#fmutw ") ||
+  starts_with_str(line, "#fmutfwd ") ||
+  starts_with_str(line, "#fmutlink ") ||
+  starts_with_str(line, "#fcbw ") ||
+  starts_with_str(line, "#fcbfwd ") ||
+  starts_with_str(line, "#fcbcall ") ||
+  starts_with_str(line, "#fcbcallfwd ") ||
+  starts_with_str(line, "#fret ") ||
+  starts_with_str(line, "#fieldw ") ||
+  starts_with_str(line, "#fieldp ") ||
+  starts_with_str(line, "#fieldwp ") ||
+  starts_with_str(line, "#fieldpp ")
+}
+
+///|
 /// Reconstruct the exact same `sigs_hash` and `const_units` as `cli_prepare_qbe_units`
 /// from per-file signature texts (`emit_file_sig_entries`).
 pub fn summarize_file_sigs(
@@ -18100,6 +18131,7 @@ pub fn summarize_file_sigs(
   let entries : Array[SigEntry] = []
   let const_units : Array[Int] = []
   let feff_lines : Array[String] = []
+  let unknown_lines : Array[String] = []
   let mut has_main = false
   let mut fi = 0
   while fi < file_sigs.length() {
@@ -18114,59 +18146,21 @@ pub fn summarize_file_sigs(
       }
       if starts_with_str(line, "#feff ") {
         feff_lines.push(line)
-      } else if starts_with_str(line, "val struct ") {
-        entries.push(SigEntry::{
-          kind: "struct",
-          name: extract_sig_name(line, 11),
-          signature: line,
-        })
-      } else if starts_with_str(line, "struct ") {
-        entries.push(SigEntry::{
-          kind: "struct",
-          name: extract_sig_name(line, 7),
-          signature: line,
-        })
-      } else if starts_with_str(line, "enum ") {
-        entries.push(SigEntry::{
-          kind: "enum",
-          name: extract_sig_name(line, 5),
-          signature: line,
-        })
-      } else if sig_fn_name_offset(line) >= 0 {
-        let fname = extract_sig_name(line, sig_fn_name_offset(line))
-        if fname == "main" {
-          has_main = true
+      } else {
+        match parse_sig_entry_line(line) {
+          Some(entry) => {
+            if entry.kind == "fn" && entry.name == "main" {
+              has_main = true
+            } else if entry.kind == "const" {
+              has_const = true
+            }
+            entries.push(entry)
+          }
+          None =>
+            if !sig_is_known_meta_line(line) {
+              unknown_lines.push(line)
+            }
         }
-        entries.push(SigEntry::{
-          kind: "fn",
-          name: fname,
-          signature: line,
-        })
-      } else if starts_with_str(line, "const ") {
-        has_const = true
-        entries.push(SigEntry::{
-          kind: "const",
-          name: extract_sig_name(line, 6),
-          signature: line,
-        })
-      } else if starts_with_str(line, "extern \"C\" fn ") {
-        entries.push(SigEntry::{
-          kind: "extern_fn",
-          name: extract_sig_name(line, 14),
-          signature: line,
-        })
-      } else if starts_with_str(line, "trait ") {
-        entries.push(SigEntry::{
-          kind: "trait",
-          name: extract_sig_name(line, 6),
-          signature: line,
-        })
-      } else if starts_with_str(line, "impl ") {
-        entries.push(SigEntry::{
-          kind: "impl",
-          name: extract_sig_name(line, 5),
-          signature: line,
-        })
       }
       i = i + 1
     }
@@ -18197,6 +18191,16 @@ pub fn summarize_file_sigs(
   }
   sig_sort_strs_fast(feff_lines)
   append_feffs_to_sig_sb(sig_sb, feff_lines)
+  if unknown_lines.length() > 0 {
+    sig_sort_strs_fast(unknown_lines)
+    let mut ui = 0
+    while ui < unknown_lines.length() {
+      sig_sb.write_string("unknown:")
+      sig_sb.write_string(unknown_lines[ui])
+      sig_sb.write_string("\n")
+      ui = ui + 1
+    }
+  }
   FileSigsSummary::{
     sigs_hash: cas_sha256_hex(sig_sb.to_string()),
     const_units: const_units,
@@ -18280,6 +18284,109 @@ fn sig_fn_name_offset(line : String) -> Int {
 }
 
 ///|
+fn extract_impl_sig_name(line : String) -> String {
+  let len = line.length()
+  let mut pos = 4
+  if pos < len && str_code_at(line, pos) == 91 {
+    let mut depth = 0
+    while pos < len {
+      let ch = str_code_at(line, pos)
+      if ch == 91 {
+        depth = depth + 1
+      } else if ch == 93 {
+        depth = depth - 1
+        if depth == 0 {
+          pos = pos + 1
+          break
+        }
+      }
+      pos = pos + 1
+    }
+  }
+  while pos < len && str_code_at(line, pos) == 32 {
+    pos = pos + 1
+  }
+  let trait_name = extract_sig_name(line, pos)
+  pos = pos + trait_name.length()
+  if starts_with_str(slice_str(line, pos, len), " for ") {
+    let target_start = pos + 5
+    let mut end = target_start
+    while end < len {
+      let ch = str_code_at(line, end)
+      if ch == 32 || ch == 91 {
+        break
+      }
+      end = end + 1
+    }
+    let target_type = slice_str(line, target_start, end)
+    if target_type.length() > 0 {
+      return trait_name + "::" + target_type
+    }
+  }
+  trait_name
+}
+
+///|
+fn parse_sig_entry_line(line : String) -> Option[SigEntry] {
+  let type_line = if starts_with_str(line, "#derive(Eq) ") {
+    slice_str(line, 12, line.length())
+  } else {
+    line
+  }
+  if starts_with_str(type_line, "val struct ") {
+    Some(SigEntry::{
+      kind: "struct",
+      name: extract_sig_name(type_line, 11),
+      signature: line,
+    })
+  } else if starts_with_str(type_line, "struct ") {
+    Some(SigEntry::{
+      kind: "struct",
+      name: extract_sig_name(type_line, 7),
+      signature: line,
+    })
+  } else if starts_with_str(type_line, "enum ") {
+    Some(SigEntry::{
+      kind: "enum",
+      name: extract_sig_name(type_line, 5),
+      signature: line,
+    })
+  } else if sig_fn_name_offset(line) >= 0 {
+    Some(SigEntry::{
+      kind: "fn",
+      name: extract_sig_name(line, sig_fn_name_offset(line)),
+      signature: line,
+    })
+  } else if starts_with_str(line, "const ") {
+    Some(SigEntry::{
+      kind: "const",
+      name: extract_sig_name(line, 6),
+      signature: line,
+    })
+  } else if starts_with_str(line, "extern \"C\" fn ") {
+    Some(SigEntry::{
+      kind: "extern_fn",
+      name: extract_sig_name(line, 14),
+      signature: line,
+    })
+  } else if starts_with_str(line, "trait ") {
+    Some(SigEntry::{
+      kind: "trait",
+      name: extract_sig_name(line, 6),
+      signature: line,
+    })
+  } else if starts_with_str(line, "impl ") || starts_with_str(line, "impl[") {
+    Some(SigEntry::{
+      kind: "impl",
+      name: extract_impl_sig_name(line),
+      signature: line,
+    })
+  } else {
+    None
+  }
+}
+
+///|
 pub fn parse_pionsig(text : String) -> Result[PackageSig, String] {
   let lines = split_lines(text)
   if lines.length() < 2 {
@@ -18300,62 +18407,9 @@ pub fn parse_pionsig(text : String) -> Result[PackageSig, String] {
       i = i + 1
       continue
     }
-    if starts_with_str(line, "val struct ") {
-      entries.push(SigEntry::{
-        kind: "struct",
-        name: extract_sig_name(line, 11),
-        signature: line,
-      })
-    } else if starts_with_str(line, "struct ") {
-      entries.push(SigEntry::{
-        kind: "struct",
-        name: extract_sig_name(line, 7),
-        signature: line,
-      })
-    } else if starts_with_str(line, "enum ") {
-      entries.push(SigEntry::{
-        kind: "enum",
-        name: extract_sig_name(line, 5),
-        signature: line,
-      })
-    } else if sig_fn_name_offset(line) >= 0 {
-      entries.push(SigEntry::{
-        kind: "fn",
-        name: extract_sig_name(line, sig_fn_name_offset(line)),
-        signature: line,
-      })
-    } else if starts_with_str(line, "const ") {
-      entries.push(SigEntry::{
-        kind: "const",
-        name: extract_sig_name(line, 6),
-        signature: line,
-      })
-    } else if starts_with_str(line, "extern \"C\" fn ") {
-      entries.push(SigEntry::{
-        kind: "extern_fn",
-        name: extract_sig_name(line, 14),
-        signature: line,
-      })
-    } else if starts_with_str(line, "trait ") {
-      entries.push(SigEntry::{
-        kind: "trait",
-        name: extract_sig_name(line, 6),
-        signature: line,
-      })
-    } else if starts_with_str(line, "impl ") {
-      entries.push(SigEntry::{
-        kind: "impl",
-        name: extract_sig_name(line, 5),
-        signature: line,
-      })
-    } else if starts_with_str(line, "impl[") {
-      entries.push(SigEntry::{
-        kind: "impl",
-        name: extract_sig_name(line, 4),
-        signature: line,
-      })
-    } else {
-      return Err("unrecognized pionsig entry: " + line)
+    match parse_sig_entry_line(line) {
+      Some(entry) => entries.push(entry)
+      None => return Err("unrecognized pionsig entry: " + line)
     }
     i = i + 1
   }

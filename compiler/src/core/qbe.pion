@@ -19746,7 +19746,7 @@ fn qbe_try_inline_xpkg_fn_call(
 }
 
 ///|
-/// P55-C: Check whether `raw_ty` is a pure scalar immutable POD struct (1..=6 fields,
+/// P55-C: Check whether `raw_ty` is a pure scalar immutable POD struct (1..=16 fields,
 /// all immutable primitive scalar fields, zero RC references).
 fn qbe_pure_scalar_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
   let ty = subst_ty(raw_ty, g.cur_type_subst)
@@ -28975,19 +28975,23 @@ fn qbe_is_obj_flag_w(g : QbeGen, raw_t : Ty) -> String {
 }
 
 ///|
-/// Returns Some(sinfo) when `raw_ty` (after substitution) is an immutable
-/// 2..=16-field struct stored flat inline in arrays (`elem_stride = N * 8` in
-/// `16..=128`, `elem_is_obj = RC bitmask`):
+/// Returns Some(sinfo) when `raw_ty` (after substitution) is an explicit
+/// `val struct` (2..=16 immutable `Send` fields) stored flat inline in arrays
+/// (`elem_stride = N * 8` in `16..=128`, `elem_is_obj = RC bitmask`):
 /// - 2..=6 fields: any mix of primitive scalars, unboxed unit enums, or concrete RC objects
 /// - 7..=8 fields: at most 3 RC object fields (avoids per-field RC bloat on large AST records)
 /// - 9..=16 fields: pure scalar / unit-enum fields only (`rc_count == 0`, zero per-field RC)
-/// Excludes `TDynTrait`/`TParam`/`TError` fields.
+/// Excludes non-`val` `struct`s (which always use pointer storage to preserve
+/// `physical_equal` object identity) and `TDynTrait`/`TParam`/`TError` fields.
 fn qbe_flat_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
   let ty = subst_ty(raw_ty, g.cur_type_subst)
   match ty {
     TStruct(sname, sargs) =>
       match qbe_lookup_struct_info(g, sname) {
         Some(sinfo) => {
+          if !sinfo.decl.is_val {
+            return None
+          }
           let n = sinfo.field_names.length()
           if n < 2 || n > 16 {
             return None
@@ -29721,9 +29725,10 @@ fn qbe_ty_matches_pure_pod_struct(
 
 ///|
 /// P96: True only when `raw_ty` is both a pure-scalar POD struct matching `pod_ty`
-/// AND stored flat inline by value in `Array`/`FixedArray` (`2..=6` fields via
-/// `qbe_flat_pod_struct_info`). Single-field structs are pointer-stored in arrays,
-/// so stack-promoted pointers MUST NOT be pushed or index-assigned into them.
+/// AND stored flat inline by value in `Array`/`FixedArray` (`2..=16`-field `val struct`
+/// via `qbe_flat_pod_struct_info`). Plain structs and single-field structs are
+/// pointer-stored in arrays, so stack-promoted pointers MUST NOT be pushed or
+/// index-assigned into them.
 fn qbe_ty_matches_flat_pure_pod_struct(
   g : QbeGen,
   raw_ty : Ty,

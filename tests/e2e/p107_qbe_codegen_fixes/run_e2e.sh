@@ -6,8 +6,9 @@
 #   2b. Transitive generic `Map(xs.copy())` monomorphization (`wrap[J] -> mk[K]`).
 #   3a/3b. Early `return` / `?` RC cleanup (0 leaks / 0 UAF / 0 double-free under ASan/LSan).
 #   4. Trait & dyn Trait methods with labelled params (`w~`/`h~`) called positionally.
-#   5. Generic flat struct arrays (`Array[Pair[Int, Int]]` keeps flat 16B stride in SSA) +
-#      polymorphic generic functions (`get_first`/`get_second`/`push_and_set_pair`).
+#   5. Plain generic struct arrays (`Array[Pair[Int, Int]]` uses pointer storage `w 1`) and
+#      explicit `val struct` flat arrays (`Array[ValIntPair]` `w 16`, `Array[ValNamedPair]`
+#      flat 16B + RC mask) exercised live through generic `get`/`push`/`set` functions.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -28,7 +29,8 @@ check() {
 
 SRC="$DIR/p107.pion"
 
-# 1. SSA flat-array stride preservation for generic struct Array[Pair[Int, Int]]
+# 1. SSA stride checks: plain struct Array[Pair[Int, Int]] uses pointer storage (w 1),
+#    while explicit val struct Array[ValIntPair] keeps flat 16B stride (w 16).
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p107.ssa" "$SRC"
 python3 - "$TMP_DIR/p107.ssa" <<'PYEOF'
 import sys, re
@@ -36,8 +38,16 @@ ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*\$[^\s(]*make_flat_int_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert m, "make_flat_int_pairs not found in SSA"
 body = m.group(1)
-assert "$pion_arr_new(l 0, w 16)" in body, f"Array[Pair[Int, Int]] lost 16B flat stride:\n{body}"
-print("p107 SSA generic flat stride ok (w 16)")
+assert "$pion_arr_new(l 0, w 1)" in body, f"plain struct Array[Pair[Int, Int]] must use pointer storage (w 1):\n{body}"
+mv = re.search(r"function [^\n]*\$[^\s(]*make_flat_val_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
+assert mv, "make_flat_val_pairs not found in SSA"
+vbody = mv.group(1)
+assert "$pion_arr_new(l 0, w 16)" in vbody, f"val struct Array[ValIntPair] lost 16B flat stride:\n{vbody}"
+mvn = re.search(r"function [^\n]*\$[^\s(]*make_flat_val_named_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
+assert mvn, "make_flat_val_named_pairs not found in SSA"
+vnbody = mvn.group(1)
+assert "$pion_arr_new(l 0, w 272)" in vnbody, f"val struct Array[ValNamedPair] lost 16B+RC flat stride (w 272):\n{vnbody}"
+print("p107 SSA stride ok (plain Pair=w 1, val ValIntPair=w 16, val ValNamedPair=w 272)")
 
 # Verify swapped generic default-arg closure in flip_swapped[A, B] -> keep_swapped(b, a)
 # retains and releases the captured `x` under the SAME caller flag (`%tp_B`, not `%tp_A`).

@@ -3,9 +3,10 @@
 # shadowing in the codegen type probe.
 # Verifies:
 # 1. SSA (dev & --release): a generic fn value whose instance needs
-#    monomorphization (`Array[Pair[Int, String]]` flat layout, `==`) is wrapped
-#    around its `__mono_*` instance; a polymorphic one passes its trailing
-#    `%tp_*` flags, loaded from the closure env inside a polymorphic generic.
+#    monomorphization (generic `Array[Pair[Int, String]]`, flat `val struct`
+#    `Array[FlatEntry]`, `==`) is wrapped around its `__mono_*` instance; a
+#    polymorphic one passes its trailing `%tp_*` flags, loaded from the closure
+#    env inside a polymorphic generic.
 # 2. Exact output across Native dev & --release, Wasm32 dev & --release and
 #    ASan/LSan dev & --release (0 leaks): fn values passed to higher-order
 #    generics (before / after the argument fixing the type param), bound to a
@@ -68,13 +69,16 @@ def wrap(pat):
     return hits
 def callee(body):
     return re.search(r'call (\$[^\s(]+)\(', body).group(1)
-# Monomorphized instances (flat `Array[Pair[Int, String]]`, `==`): a
-# `wrap_m_*` thunk calling the `__mono_*` symbol.
-for pat in (r'wrap_m_lf_second_of__mono_Int$', r'wrap_m_lf_count_eq__mono_String$',
+# Monomorphized instances (generic `Array[Pair[Int, String]]`, flat `val struct`
+# `Array[FlatEntry]`, `==`): a `wrap_m_*` thunk calling the `__mono_*` symbol.
+for pat in (r'wrap_m_lf_second_of__mono_Int$', r'wrap_m_lf_second_elem__mono_\w*FlatEntry$',
+            r'wrap_m_lf_count_eq__mono_String$',
             r'wrap_m_lf_count_eq__mono_Int$', r'wrap_m_lm_Pairs\w*second_uof__mono_Int$',
             r'wrap_m_lf_same__mono_Float$', r'wrap_m_lf_same__mono_UInt$', r'wrap_m_lf_same__mono_Double$'):
     for w in wrap(pat):
         assert '__mono_' in callee(wraps[w]), f"{mode}: {w} does not call a mono instance:\n{wraps[w]}"
+# Confirm Array[FlatEntry] actually uses flat 16B+RC stride (w 528 = (2 << 8) | 16)
+assert '$pion_arr_new(l 2, w 528)' in ir, f"{mode}: Array[FlatEntry] lost flat 16B+RC stride (w 528)"
 # `Float` / `UInt` / `Double` targets are called with their own ABI.
 for pat, abi in ((r'wrap_m_lf_same__mono_Float$', 's'), (r'wrap_lf_half$', 's'),
                  (r'wrap_m_lf_same__mono_UInt$', 'w'), (r'wrap_lf_bump$', 'w'),
@@ -103,7 +107,7 @@ for pat in (r'wrap_tp0_lf_pick$', r'wrap_lf_pick__tp_0$', r'wrap_lf_pick__mono_I
     assert len(wrap(pat)) == 1, f"{mode}: {pat}"
 # No thunk calls a generic fn without instantiating it.
 for w, body in wraps.items():
-    if re.search(r'_(second_of|first_of|count_eq|same|second)(__|$)', w):
+    if re.search(r'_(second_of|second_elem|first_of|count_eq|same|second)(__|$)', w):
         assert 'wrap_m_' in w or 'wrap_tp' in w, f"{mode}: {w} is not instantiated"
 print(f"p110 {mode} SSA ok ({len(wraps)} fn value wrappers)")
 PYEOF

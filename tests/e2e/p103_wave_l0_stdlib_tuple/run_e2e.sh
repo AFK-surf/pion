@@ -16,7 +16,7 @@ export PION_CACHE_DIR="$TMP_DIR/cas"
 echo "=== P103 E2E: Wave L0 (Nested Tuple Patterns + Stdlib + Double Hash -0.0 + lnot) ==="
 
 cat > "$TMP_DIR/main.pion" <<'EOF'
-struct RcRec {
+val struct RcRec {
   tag : Int
   label : String
 }
