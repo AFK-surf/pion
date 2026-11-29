@@ -3709,12 +3709,17 @@ pub fn for_in_iter_body_allow_with_summary(
   tokens[dot_i + 2].kind != TokenKind::LParen {
     return None
   }
+  let iter_kind = tokens[dot_i + 1].raw
   let close_p = find_matching_delim(tokens, dot_i + 2)
   if close_p != dot_i + 3 {
     return None
   }
   // Walk pure non-escaping iterator adapters (`.drop(n)`, `.take(n)`, `.rev()`, `.enumerate()`) up to loop `{`.
+  // Record `.drop(arg)` / `.take(arg)` argument spans so they are checked for array mutations
+  // after `arr_iter(xs)` has already snapshotted `init_len` and taken a live reference to `xs`.
   let mut cur = close_p
+  let mut saw_enumerate = false
+  let ad_arg_spans : Array[(Int, Int)] = []
   while cur + 3 < n && tokens[cur + 1].kind == TokenKind::Dot &&
   tokens[cur + 2].kind == TokenKind::Ident && tokens[cur + 3].kind == TokenKind::LParen {
     let ad = tokens[cur + 2].raw
@@ -3724,6 +3729,16 @@ pub fn for_in_iter_body_allow_with_summary(
     let ad_close = find_matching_delim(tokens, cur + 3)
     if ad_close <= cur + 3 || ad_close >= n {
       return None
+    }
+    if ad == "rev" || ad == "enumerate" {
+      if ad_close != cur + 4 {
+        return None
+      }
+      if ad == "enumerate" {
+        saw_enumerate = true
+      }
+    } else {
+      ad_arg_spans.push((cur + 4, ad_close))
     }
     cur = ad_close
   }
@@ -3763,9 +3778,22 @@ pub fn for_in_iter_body_allow_with_summary(
     return None
   }
   let active_gen = enclosing_fn_generic_params_at(tokens, body_open, dot_i)
+  let empty_vt : Map[String, String] = Map()
+  for asp in ad_arg_spans {
+    if asp.1 > asp.0 {
+      let ad_sum = summarize_expr_span(mut_summary, tokens, asp.0, asp.1, body_open, content, qfi_opt, empty_vt, active_gen)
+      if summary_may_mutate_array_in_ctx(mut_summary, ad_sum, elem_ty, active_gen) {
+        return None
+      }
+    }
+  }
   let extra_vt : Map[String, String] = Map()
   if recv_s - 2 == f_found + 1 && tokens[f_found + 1].kind == TokenKind::Ident && elem_ty.length() > 0 {
-    extra_vt[tokens[f_found + 1].raw] = elem_ty
+    if iter_kind == "iter2" || saw_enumerate {
+      extra_vt[tokens[f_found + 1].raw] = "(Int, " + elem_ty + ")"
+    } else {
+      extra_vt[tokens[f_found + 1].raw] = elem_ty
+    }
   }
   let sum = summarize_expr_span(mut_summary, tokens, loop_lb + 1, loop_rb, body_open, content, qfi_opt, extra_vt, active_gen)
   if !summary_may_mutate_array_in_ctx(mut_summary, sum, elem_ty, active_gen) {

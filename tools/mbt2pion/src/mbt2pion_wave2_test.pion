@@ -346,7 +346,7 @@ test "wave2: interp string debug render preserves non-escaping fresh local" {
   assert_true(!ms_is_fresh_receiver_for_imm_iter(ms, toks, find_iter("bad_interp_escape"), src, None), "escape_arr(v) in InterpString MUST fail closed")
 }
 
-test "wave2: Opus R1 soundness regressions (P0-2a..f, P0-3, P0-5, P1-6, P1-7)" {
+test "wave2: soundness regressions (non-escaping locals, diverging bottom, derive_eq ABI, paren arithmetic, arr_dedup Eq)" {
   // P0-2a..f: all subtle escape & shadowing paths MUST fail closed (`returns_fresh_array == false`)
   let src_p02 =
   "struct Holder { mut items : Array[Int] }\n" +
@@ -563,7 +563,7 @@ test "wave2: Opus R1 soundness regressions (P0-2a..f, P0-3, P0-5, P1-6, P1-7)" {
   assert_true(ms_infer_expr_ty(ms_p16, toks_p16, rp_idx, src_p16, None, Map()) != "Int", "P1-6 fns[0](1) MUST NOT be misinferred as parenthesized Int")
 }
 
-test "wave2: Opus R1 Stage A regressions (P1-2/P1-3 UInt range loop, P1-4 jump guard binders)" {
+test "wave2: stage A regressions (UInt range loop eval order/binding and jump guard binders)" {
   let noop_check = fn(_fs : Array[(String, String)]) -> String { "{\"ok\":true,\"diagnostics\":[]}" }
   // P1-2 & P1-3: UInt range loop evaluates `lo` before `hi` and binds immutable per-iteration loop var
   let u_src =
@@ -611,5 +611,165 @@ test "wave2: Opus R1 Stage A regressions (P1-2/P1-3 UInt range loop, P1-4 jump g
     noop_check,
   )
   let g_out = g_res.files[0].content
-  assert_true(str_has(g_out, "Option::Some((x, y))"), "P1-4 jump-body array match arm must forward guard binder `y` in Option::Some((x, y))")
+  assert_true(str_has(g_out, "Option::Some((x, y))"), "jump-body array match arm must forward guard binder `y` in Option::Some((x, y))")
+}
+
+test "wave2: iterator adapter args, fresh-local imm iter channels, interp hole shadowing, and mixed labeled arg slot fail-closed" {
+  // 1. for_in_iter_body_allow_with_summary: mutating .drop/.take arg MUST fail closed;
+  //    iter2 / .enumerate() single-var binding must NOT misbind elem_ty as scalar/struct.
+  let src_ad =
+  "fn bad_drop(xs : Array[Int]) -> Int {\n" +
+  "  let mut acc = 0\n" +
+  "  for x in xs.iter().drop({ xs.clear(); 0 }) {\n" +
+  "    acc = acc + x\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "fn bad_take(xs : Array[Int]) -> Int {\n" +
+  "  let mut acc = 0\n" +
+  "  for x in xs.iter().take({ xs.push(99); 5 }) {\n" +
+  "    acc = acc + x\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "fn ok_drop_take(xs : Array[Int]) -> Int {\n" +
+  "  let mut acc = 0\n" +
+  "  for x in xs.iter().drop(1).take(3) {\n" +
+  "    acc = acc + x\n" +
+  "  }\n" +
+  "  acc\n" +
+  "}\n" +
+  "fn bad_enum_mut(xs : Array[Array[Int]]) -> Unit {\n" +
+  "  for p in xs.iter().enumerate() {\n" +
+  "    let (_, a) = p\n" +
+  "    a.push(1)\n" +
+  "  }\n" +
+  "}\n"
+  let toks_ad = lex_moonbit(src_ad)
+  let ms_ad = collect_pkg_mutation_summary([toks_ad], ["ad.pion"], [src_ad], empty_pkg_query_types(), Map(), Map())
+  let find_iter_in = fn(ts : Array[Token], fname : String) -> Int {
+    let mut k = 0
+    let mut in_f = false
+    while k < ts.length() - 1 {
+      if ts[k].kind == TokenKind::Keyword && ts[k].raw == "fn" && k + 1 < ts.length() && ts[k + 1].raw == fname {
+        in_f = true
+      }
+      if in_f && ts[k].kind == TokenKind::Dot && k + 1 < ts.length() &&
+      (ts[k + 1].raw == "iter" || ts[k + 1].raw == "iter2") {
+        return k
+      }
+      k = k + 1
+    }
+    -1
+  }
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_ad, find_iter_in(toks_ad, "bad_drop"), ms_ad, src_ad, None, "Int") is None,
+    "mutating .drop({ xs.clear(); 0 }) arg MUST fail closed",
+  )
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_ad, find_iter_in(toks_ad, "bad_take"), ms_ad, src_ad, None, "Int") is None,
+    "mutating .take({ xs.push(99); 5 }) arg MUST fail closed",
+  )
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_ad, find_iter_in(toks_ad, "ok_drop_take"), ms_ad, src_ad, None, "Int") is Some(_),
+    "pure .drop(1).take(3) still allowed",
+  )
+  assert_true(
+    for_in_iter_body_allow_with_summary(toks_ad, find_iter_in(toks_ad, "bad_enum_mut"), ms_ad, src_ad, None, "Array[Int]") is None,
+    "enumerate() tuple binding with array mutation MUST fail closed",
+  )
+
+  // 2. ms_is_fresh_receiver_for_imm_iter Case 2: local alias, direct-call closure, and block
+  //    pre-evaluation in .any(...) MUST all fail closed while plain fresh local still passes.
+  let src_imm =
+  "fn bad_alias_block() -> Bool {\n" +
+  "  let v = [1, 2, 3]\n" +
+  "  let a = v\n" +
+  "  v.iter().any({ a.clear(); fn(_) { false } })\n" +
+  "}\n" +
+  "fn bad_alias_in_cb() -> Bool {\n" +
+  "  let v = [1, 2, 3]\n" +
+  "  let a = v\n" +
+  "  v.iter().any(fn(_) { a.clear(); false })\n" +
+  "}\n" +
+  "fn bad_closure_block() -> Bool {\n" +
+  "  let v = [1, 2, 3]\n" +
+  "  let m = fn() { v.clear() }\n" +
+  "  v.iter().any({ m(); fn(_) { false } })\n" +
+  "}\n" +
+  "fn bad_closure_in_cb() -> Bool {\n" +
+  "  let v = [1, 2, 3]\n" +
+  "  let m = fn() { v.clear() }\n" +
+  "  v.iter().any(fn(_) { m(); false })\n" +
+  "}\n" +
+  "fn ok_fresh_local() -> Bool {\n" +
+  "  let v = [1, 2, 3]\n" +
+  "  v.push(4)\n" +
+  "  v.iter().any(fn(x) { x > 2 })\n" +
+  "}\n"
+  let toks_imm = lex_moonbit(src_imm)
+  let ms_imm = collect_pkg_mutation_summary([toks_imm], ["imm.pion"], [src_imm], empty_pkg_query_types(), Map(), Map())
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms_imm, toks_imm, find_iter_in(toks_imm, "bad_alias_block"), src_imm, None), "alias in block pre-eval MUST fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms_imm, toks_imm, find_iter_in(toks_imm, "bad_alias_in_cb"), src_imm, None), "alias mutated inside .any cb MUST fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms_imm, toks_imm, find_iter_in(toks_imm, "bad_closure_block"), src_imm, None), "direct-call closure in block pre-eval MUST fail closed")
+  assert_true(!ms_is_fresh_receiver_for_imm_iter(ms_imm, toks_imm, find_iter_in(toks_imm, "bad_closure_in_cb"), src_imm, None), "direct-call closure mutated inside .any cb MUST fail closed")
+  assert_true(ms_is_fresh_receiver_for_imm_iter(ms_imm, toks_imm, find_iter_in(toks_imm, "ok_fresh_local"), src_imm, None), "plain unaliased fresh local .iter().any(fn) still allowed")
+
+  // 3. ms_is_fresh_unnamed_receiver_in_interp_hole: local block shadowing inside hole AND
+  //    outer untyped `let mk_fresh = fn() { aliased }` MUST both fail closed.
+  let src_hole =
+  "fn mk_fresh() -> Array[Int] { [1, 2, 3] }\n" +
+  "fn bad_hole_block(aliased : Array[Int]) -> String {\n" +
+  "  \"\\{({ let mk_fresh = fn() { aliased }; mk_fresh() }).iter().any(fn(_) { aliased.clear(); false })}\"\n" +
+  "}\n" +
+  "fn bad_hole_outer_let(aliased : Array[Int]) -> String {\n" +
+  "  let mk_fresh = fn() { aliased }\n" +
+  "  \"\\{mk_fresh().iter().any(fn(_) { aliased.clear(); false })}\"\n" +
+  "}\n" +
+  "fn ok_hole_fresh() -> String {\n" +
+  "  \"\\{mk_fresh().iter().any(fn(x) { x > 1 })}\"\n" +
+  "}\n"
+  let toks_hole = lex_moonbit(src_hole)
+  let ms_hole = collect_pkg_mutation_summary([toks_hole], ["hole.pion"], [src_hole], empty_pkg_query_types(), Map(), Map())
+  let check_hole_in = fn(fname : String) -> Bool {
+    let mut k = 0
+    let mut in_f = false
+    while k < toks_hole.length() - 1 {
+      if toks_hole[k].kind == TokenKind::Keyword && toks_hole[k].raw == "fn" && k + 1 < toks_hole.length() && toks_hole[k + 1].raw == fname {
+        in_f = true
+      }
+      if in_f && toks_hole[k].kind == TokenKind::InterpString {
+        let hs = interp_holes(toks_hole[k].raw)
+        if hs.length() > 0 {
+          let ht = hs[0]
+          let mut di = 0
+          while di < ht.length() - 1 {
+            if ht[di].kind == TokenKind::Dot && di + 1 < ht.length() && ht[di + 1].raw == "iter" {
+              return ms_is_fresh_unnamed_receiver_in_interp_hole(ms_hole, toks_hole, k, ht, di, src_hole, "", None)
+            }
+            di = di + 1
+          }
+        }
+      }
+      k = k + 1
+    }
+    false
+  }
+  assert_true(!check_hole_in("bad_hole_block"), "interp hole local block shadowing mk_fresh MUST fail closed")
+  assert_true(!check_hole_in("bad_hole_outer_let"), "interp hole outer untyped let shadowing mk_fresh MUST fail closed")
+  assert_true(check_hole_in("ok_hole_fresh"), "unshadowed fresh call in interp hole still allowed")
+
+  // 4. ms_find_direct_call_arg_slot: mixing labeled and positional arguments MUST fail closed
+  //    so `foo(a=x, out)` never maps `out` to slot 0 instead of slot 1.
+  let src_mix =
+  "let g_sink : Array[Array[Int]] = []\n" +
+  "fn mix_fn(a~ : Int, out : Array[Int]) -> Int { g_sink.push(out); a }\n" +
+  "fn bad_mix_caller() -> Array[Int] {\n" +
+  "  let xs = [1, 2]\n" +
+  "  let _ = mix_fn(a=1, xs)\n" +
+  "  xs\n" +
+  "}\n"
+  let toks_mix = lex_moonbit(src_mix)
+  let ms_mix = collect_pkg_mutation_summary([toks_mix], ["mix.pion"], [src_mix], empty_pkg_query_types(), Map(), Map())
+  assert_true(!ms_mix.fresh_array_ret_fns.contains("bad_mix_caller"), "mixed labeled+positional arg call MUST fail closed on slot index")
 }
