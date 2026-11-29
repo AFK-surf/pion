@@ -1201,3 +1201,379 @@ test "w1a_captureless_closure_static_hoist_native_and_wasm" {
     "multi-package Wasm32 build with static captureless closures must succeed",
   )
 }
+
+///|
+test "mono_canon_rc_niche_sharing_and_negative_gates" {
+  let src =
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Beta { label : String, ys : Array[Int] }
+    #|struct Gamma { n : Int, name : String }
+    #|struct PurePod { a : Int, b : Int }
+    #|val struct FlatVal { x : Int, y : Int }
+    #|enum Niche2 { Empty; Wrap(String) }
+    #|enum UnitColor { Red; Green }
+    #|struct RecLink[T] { val_item : T, next : Option[RecLink[T]] }
+    #|struct RecWrap[T] { head : Option[RecLink[T]] }
+    #|
+    #|pub fn RecWrap::length[T](self : RecWrap[T]) -> Int {
+    #|  match self.head {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|trait Tag {
+    #|  fn tag_len(self : Self) -> Int
+    #|}
+    #|impl Tag for Alpha {
+    #|  fn tag_len(self : Alpha) -> Int { self.tag.length() }
+    #|}
+    #|impl Tag for Beta {
+    #|  fn tag_len(self : Beta) -> Int { self.label.length() }
+    #|}
+    #|
+    #|struct Slot[K, V] {
+    #|  keys : Array[K]
+    #|  vals : Array[V]
+    #|}
+    #|
+    #|fn slot_get[K, V](s : Slot[K, V], i : Int) -> Option[V] {
+    #|  if i < s.vals.length() { Some(s.vals[i]) } else { None }
+    #|}
+    #|
+    #|fn copy_vals[V](xs : Array[V]) -> Array[V] {
+    #|  let out : Array[V] = Array::with_capacity(xs.length())
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    out.push(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  out
+    #|}
+    #|
+    #|fn put_idx[T](xs : Array[T], v : T) -> Unit {
+    #|  xs[0] = v
+    #|}
+    #|
+    #|fn push_param[T](xs : Array[T], v : T) -> Unit {
+    #|  xs.push(v)
+    #|}
+    #|
+    #|fn set_some[T](xs : Array[Option[T]], i : Int, v : T) -> Unit {
+    #|  xs[i] = Some(v)
+    #|}
+    #|
+    #|fn slot_first_tagged[K : Tag, V](k : K, v : V) -> (Int, Option[V]) {
+    #|  (k.tag_len(), Some(v))
+    #|}
+    #|
+    #|fn same_eq[T](a : T, b : T) -> Bool {
+    #|  a == b
+    #|}
+    #|
+    #|fn send_chan[T](ch : Channel[T], v : T) -> Bool {
+    #|  ch.send(move v)
+    #|}
+    #|
+    #|fn send_fresh[T](v : T) -> Bool {
+    #|  let ch : Channel[T] = Channel::new()
+    #|  ch.send(move v)
+    #|}
+    #|
+    #|fn make_sender[T](hint : Option[T]) -> (T) -> Bool {
+    #|  let _ = hint
+    #|  send_fresh
+    #|}
+    #|
+    #|pub fn run_all() -> Int {
+    #|  let a = Alpha::{ tag: "a", x: 1 }
+    #|  let b = Beta::{ label: "bb", ys: [1, 2] }
+    #|  let g = Gamma::{ n: 7, name: "gg" }
+    #|  let p = PurePod::{ a: 3, b: 4 }
+    #|  let fv = FlatVal::{ x: 5, y: 6 }
+    #|  let n2 = Niche2::Wrap("hi")
+    #|  let uc = UnitColor::Red
+    #|  let bs = Bytes::new(4)
+    #|  let sv = "hello".view(0, 2)
+    #|  let rw : RecWrap[Int] = RecWrap::{ head: None }
+    #|  let _ = rw.length()
+    #|  let s_aa = Slot::{ keys: [1], vals: [a] }
+    #|  let s_ab = Slot::{ keys: [1], vals: [b] }
+    #|  let s_ag = Slot::{ keys: [1], vals: [g] }
+    #|  let s_as = Slot::{ keys: [1], vals: ["ok"] }
+    #|  let s_abs = Slot::{ keys: [1], vals: [bs] }
+    #|  let s_asv = Slot::{ keys: [1], vals: [sv] }
+    #|  let s_ap = Slot::{ keys: [1], vals: [p] }
+    #|  let s_af = Slot::{ keys: [1], vals: [fv] }
+    #|  let s_an = Slot::{ keys: [1], vals: [n2] }
+    #|  let s_au = Slot::{ keys: [1], vals: [uc] }
+    #|  let s_ao : Slot[Int, Option[Alpha]] = Slot::{ keys: [1], vals: [Some(a)] }
+    #|  let _ = slot_get(s_aa, 0)
+    #|  let _ = slot_get(s_ab, 0)
+    #|  let _ = slot_get(s_ag, 0)
+    #|  let _ = slot_get(s_as, 0)
+    #|  let _ = slot_get(s_abs, 0)
+    #|  let _ = slot_get(s_asv, 0)
+    #|  let _ = slot_get(s_ap, 0)
+    #|  let _ = slot_get(s_af, 0)
+    #|  let _ = slot_get(s_an, 0)
+    #|  let _ = slot_get(s_au, 0)
+    #|  let _ = slot_get(s_ao, 0)
+    #|  let _ = copy_vals([a])
+    #|  let _ = copy_vals([b])
+    #|  let _ = copy_vals([g])
+    #|  let _ = copy_vals(["x"])
+    #|  let _ = copy_vals([bs])
+    #|  let mb : Array[Beta] = [b]
+    #|  let mg : Array[Gamma] = [g]
+    #|  put_idx(mb, b)
+    #|  put_idx(mg, g)
+    #|  push_param(mb, b)
+    #|  push_param(mg, g)
+    #|  let os : Array[Option[String]] = [None]
+    #|  let osv : Array[Option[StrView]] = [None]
+    #|  set_some(os, 0, "s")
+    #|  set_some(osv, 0, sv)
+    #|  let _ = slot_first_tagged(a, b)
+    #|  let _ = slot_first_tagged(a, g)
+    #|  let _ = slot_first_tagged(a, "hi")
+    #|  let _ = slot_first_tagged(a, bs)
+    #|  let _ = slot_first_tagged(b, a)
+    #|  let _ = same_eq("x", "y")
+    #|  let _ = same_eq(uc, UnitColor::Green)
+    #|  let ch : Channel[Alpha] = Channel::new()
+    #|  let _ = send_chan(ch, a)
+    #|  let f_a = make_sender(Some(a))
+    #|  let f_g = make_sender(Some(g))
+    #|  let _ = f_a(a)
+    #|  let _ = f_g(g)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("mcanon", ["mcanon.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  // Oracle must be side-effect-free on emitted SSA.
+  assert_eq(ssa, ssa_plain)
+
+  // Positive: String + Bytes share `_ZO` (shallow RC niche); Alpha + Beta + Gamma share `_ZD` (deep RC niche).
+  // Recursive `RecWrap::length` in the same package must not poison `.length()` callers.
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int__ZD("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L13_mcanon__Alpha("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L12_mcanon__Beta("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_0L13_mcanon__Gamma("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_String("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_Bytes("), ssa)
+  // Fresh-local array push (`copy_vals`) shares `_ZO` and `_ZD` without triggering concrete freeze.
+  assert_true(ssa.contains("function l $pion_fn_copy_vals__mono__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_copy_vals__mono__ZD("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_0L12_mcanon__Beta("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_String("), ssa)
+  assert_true(!ssa.contains("copy_vals__mono_Bytes("), ssa)
+
+  // Partial bound: K : Tag stays concrete, while unbounded V canonicalizes to `_ZO` / `_ZD`.
+  assert_true(ssa.contains("function l $pion_fn_slot_first_tagged__mono_0L13_mcanon__Alpha__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_first_tagged__mono_0L13_mcanon__Alpha__ZD("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_first_tagged__mono_0L12_mcanon__Beta__ZD("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_String("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_Bytes("), ssa)
+  assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_0L13_mcanon__Gamma("), ssa)
+
+  // Negative gates: StrView (`$pion_freeze_strview`), PurePod, FlatVal, Niche2, UnitColor,
+  // Option[Alpha], container writes (`put_idx`/`push_param`/`set_some`), bare fn-value
+  // channel sender (`make_sender`), eq_tparams, and Channel must all stay concrete.
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L7_StrView("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L15_mcanon__PurePod("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L15_mcanon__FlatVal("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L14_mcanon__Niche2("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L17_mcanon__UnitColor("), ssa)
+  // Option[Alpha] canonicalizes to `Option__ZD` (separate from bare `_ZD` niche class).
+  assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_Option__ZD("), ssa)
+  assert_true(!ssa.contains("slot_get__mono_Int_Option_0L13_mcanon__Alpha("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_put_idx__mono_0L12_mcanon__Beta("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_put_idx__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_param__mono_0L12_mcanon__Beta("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_param__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_set_some__mono_String("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_set_some__mono_0L7_StrView("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_make_sender__mono_0L13_mcanon__Alpha("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_make_sender__mono_0L13_mcanon__Gamma("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_same_eq__mono_String("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_send_chan__mono_0L13_mcanon__Alpha("), ssa)
+
+  // Unchecked `emit_qbe_package` (`!tc.in_pass3`) must fall back conservatively on eq/arith.
+  let ssa_no_tc = emit_qbe_package(cr.pkg, true).ssa
+  assert_true(ssa_no_tc.contains("function l $pion_fn_same_eq__mono_String("), ssa_no_tc)
+}
+
+///|
+test "mono_canon_edge_soundness_regressions" {
+  let src =
+    #|struct DeepA { s : String, n : Int }
+    #|struct DeepB { n : Int, s : String }
+    #|val struct FlatPt { x : Int, y : Int }
+    #|struct HasFlatA { p : FlatPt, s : String }
+    #|struct HasFlatB { s : String, p : FlatPt }
+    #|struct Msg { text : String }
+    #|let SHADOW_C : Int = 7
+    #|let BUS : Channel[Msg] = Channel::new()
+    #|
+    #|trait Ping { fn ping(self : Self) -> Int }
+    #|impl Ping for Int { fn ping(self : Int) -> Int { self } }
+    #|fn take_dyn(p : dyn Ping) -> Int { p.ping() }
+    #|
+    #|fn send_ZO[T](ch : Channel[T], v : T) -> Bool {
+    #|  ch.send(move v)
+    #|}
+    #|
+    #|fn shadow_const_write[T](arr : Array[T], SHADOW_C : T) -> Unit {
+    #|  arr[0] = SHADOW_C
+    #|}
+    #|
+    #|struct SendBox[T] { val_item : T }
+    #|fn SendBox::length[T](self : SendBox[T]) -> Int {
+    #|  let ch : Channel[T] = Channel::new()
+    #|  let _ = ch.send(move self.val_item)
+    #|  1
+    #|}
+    #|fn shadow_closure_len[T](hint : Option[T]) -> (SendBox[T]) -> Int {
+    #|  let _ = hint
+    #|  let xs : Array[Int] = [1, 2]
+    #|  let _ = xs.length()
+    #|  fn(xs : SendBox[T]) -> Int { xs.length() }
+    #|}
+    #|
+    #|fn blit_copy[T](src : FixedArray[T], dst : FixedArray[T]) -> Unit {
+    #|  src.blit_to(dst, 1)
+    #|}
+    #|
+    #|fn captured_mut_arr[T](v : T) -> () -> Unit {
+    #|  let mut out : Array[T] = []
+    #|  out.push(v)
+    #|  fn() -> Unit { out.push(v) }
+    #|}
+    #|
+    #|fn wrap_opt[U](u : U) -> Option[U] { Some(u) }
+    #|fn call_wrap_opt[T](x : Option[T]) -> Option[Option[T]] { wrap_opt(x) }
+    #|
+    #|fn canon_with_unrelated_dyn_and_bus[T](x : Option[T]) -> Option[T] {
+    #|  let _ = take_dyn(42)
+    #|  let _ = BUS.send(Msg::{ text: "hi" })
+    #|  x
+    #|}
+    #|
+    #|fn id_fn[U](f : U) -> U { f }
+    #|fn pass_fn_arg[T](x : Option[T]) -> (T) -> Int {
+    #|  let _ = x
+    #|  id_fn(fn(_v : T) -> Int { 1 })
+    #|}
+    #|
+    #|fn via_cb[T](v : T, cb : (Array[T]) -> T) -> Option[Array[T]] {
+    #|  let xs : Array[T] = [v]
+    #|  xs.push(cb(xs))
+    #|  Some(xs)
+    #|}
+    #|
+    #|fn push_move[T](v : T) -> Array[T] {
+    #|  let out : Array[T] = []
+    #|  out.push(move v)
+    #|  out
+    #|}
+    #|
+    #|struct StepIt[T] { mut cur : Int, val_item : T }
+    #|fn StepIt::next[T](self : StepIt[T]) -> T {
+    #|  self.cur = self.cur + 1
+    #|  self.val_item
+    #|}
+    #|fn push_method_arg[T](v : T) -> Array[T] {
+    #|  let it = StepIt::{ cur: 0, val_item: v }
+    #|  let out : Array[T] = []
+    #|  out.push(it.next())
+    #|  out
+    #|}
+    #|
+    #|pub fn run_edges() -> Int {
+    #|  let a = DeepA::{ s: "a", n: 1 }
+    #|  let b = DeepB::{ n: 2, s: "b" }
+    #|  let fa = HasFlatA::{ p: FlatPt::{ x: 1, y: 2 }, s: "fa" }
+    #|  let fb = HasFlatB::{ s: "fb", p: FlatPt::{ x: 3, y: 4 } }
+    #|  let ch : Channel[DeepA] = Channel::new()
+    #|  let _ = send_ZO(ch, a)
+    #|  let aa : Array[DeepA] = [a]
+    #|  let ab : Array[DeepB] = [b]
+    #|  shadow_const_write(aa, a)
+    #|  shadow_const_write(ab, b)
+    #|  let f1 = shadow_closure_len(Some(a))
+    #|  let f2 = shadow_closure_len(Some(b))
+    #|  let _ = f1(SendBox::{ val_item: a })
+    #|  let _ = f2(SendBox::{ val_item: b })
+    #|  let sa : FixedArray[DeepA] = FixedArray::make(1, a)
+    #|  let da : FixedArray[DeepA] = FixedArray::make(1, a)
+    #|  let sb : FixedArray[DeepB] = FixedArray::make(1, b)
+    #|  let db : FixedArray[DeepB] = FixedArray::make(1, b)
+    #|  blit_copy(sa, da)
+    #|  blit_copy(sb, db)
+    #|  let c1 = captured_mut_arr(a)
+    #|  let c2 = captured_mut_arr(b)
+    #|  c1()
+    #|  c2()
+    #|  let _ = call_wrap_opt(Some(a))
+    #|  let _ = call_wrap_opt(Some(b))
+    #|  let _ = call_wrap_opt(Some(fa))
+    #|  let _ = call_wrap_opt(Some(fb))
+    #|  let _ = canon_with_unrelated_dyn_and_bus(Some(a))
+    #|  let _ = canon_with_unrelated_dyn_and_bus(Some(b))
+    #|  let _ = pass_fn_arg(Some([FlatPt::{ x: 1, y: 2 }]))
+    #|  let _ = pass_fn_arg(Some([(1, 2)]))
+    #|  let _ = via_cb(a, fn(xs : Array[DeepA]) -> DeepA { xs[0] })
+    #|  let _ = via_cb(b, fn(xs : Array[DeepB]) -> DeepB { xs[0] })
+    #|  let _ = push_move(a)
+    #|  let _ = push_move(b)
+    #|  let _ = push_method_arg(a)
+    #|  let _ = push_method_arg(b)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("medge", ["medge.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  assert_eq(ssa, ssa_plain)
+  // User fn named `send_ZO` must stay concrete and not false-trigger canonical ICE.
+  assert_true(ssa.contains("function l $pion_fn_send_ZO__mono_0L12_medge__DeepA("), ssa)
+  // Shadowed package const, shadowed closure param, `blit_to`, and closure-captured mut array must stay concrete.
+  assert_true(ssa.contains("function l $pion_fn_shadow_const_write__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_shadow_const_write__mono_0L12_medge__DeepB("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_shadow_closure_len__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_shadow_closure_len__mono_0L12_medge__DeepB("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_blit_copy__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_blit_copy__mono_0L12_medge__DeepB("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_captured_mut_arr__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_captured_mut_arr__mono_0L12_medge__DeepB("), ssa)
+  // `xs.push(cb(xs))`, `out.push(move v)`, and `out.push(it.next())` must stay concrete (no ICE).
+  assert_true(ssa.contains("function l $pion_fn_via_cb__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_via_cb__mono_0L12_medge__DeepB("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_move__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_move__mono_0L12_medge__DeepB("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_method_arg__mono_0L12_medge__DeepA("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_push_method_arg__mono_0L12_medge__DeepB("), ssa)
+  // Composite `Option[T]` call shares `Option__ZD` / `Option__ZM` cleanly.
+  assert_true(ssa.contains("function l $pion_fn_call_wrap_opt__mono__ZD("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_wrap_opt__mono_Option__ZD("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_call_wrap_opt__mono__ZM("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_wrap_opt__mono_Option__ZM("), ssa)
+  // `_ZM` excludes vmap-key-containing types (`Array[FlatPt]` & `Array[(Int, Int)]` stay concrete under `TFn`).
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array_0L13_medge__FlatPt("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array__ZTInt_ZSInt_ZE("), ssa)
+}
