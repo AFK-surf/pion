@@ -249,4 +249,117 @@ test "local_fn_capture: generic call return-type instantiation captures unannota
   let subst_mismatch : Map[String, String] = Map()
   let _ = unify_formal_type_params_f3d2("pkg1::Wrap[T]", "pkg2::Wrap[Int]", tp_set, subst_mismatch, 0)
   assert_true(!subst_mismatch.contains("T"), "distinct package heads pkg1::Wrap vs pkg2::Wrap must not unify")
+
+  // Additional regressions:
+  // 1. Concrete `struct T` + non-generic `fn new_t(x : Int) -> T` & `Array[T]` must NEVER be clobbered by legacy `[T]` logic.
+  // 2. `fn[T] pick(v? : Option[T] = None) -> T` called with `pick(v?=opt_opt)` (`Option[Option[Int]]`) must wrap outer `Option` and bind `T = Int` (not `Option[Int]`).
+  // 3. `ch.to_uint()` infers `UInt` for recursive local fn capture via `lookup_method_ret_ty_f3d2`.
+  let rt_reg_src =
+  "pub struct T { x : Int }\n" +
+  "pub fn new_t(x : Int) -> T { T::{ x } }\n" +
+  "pub fn new_ts(x : Int) -> Array[T] { [T::{ x }] }\n" +
+  "fn[T] pick(v? : Option[T] = None) -> T { v.unwrap().unwrap() }\n" +
+  "pub fn concrete_t_demo() -> Int {\n" +
+  "  let t = new_t(1)\n" +
+  "  let ts = new_ts(2)\n" +
+  "  fn rec(n : Int) -> Int {\n" +
+  "    if n <= 0 { t.x + ts.length() } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n" +
+  "pub fn nested_opt_demo(opt_opt : Option[Option[Int]]) -> Int {\n" +
+  "  let picked2 = pick(v?=opt_opt)\n" +
+  "  fn rec(n : Int) -> Int {\n" +
+  "    if n <= 0 { picked2 } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n" +
+  "pub fn char_uint_cap_demo(ch : Char) -> UInt {\n" +
+  "  let code = ch.to_uint()\n" +
+  "  fn rec(n : Int) -> UInt {\n" +
+  "    if n <= 0 { code } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  rec(1)\n" +
+  "}\n"
+  let rt_reg_res = transpile_package(
+    [SourceFile::{ rel_path: "rt_reg.mbt", content: rt_reg_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    default_options(),
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(rt_reg_res.diagnostics.length(), 0)
+  let rt_reg_out = rt_reg_res.files[0].content
+  assert_true(
+    str_has(rt_reg_out, "_t : T") && str_has(rt_reg_out, "_ts : Array[T]"),
+    "concrete struct T and Array[T] return types must stay intact:\n" + rt_reg_out,
+  )
+  assert_true(
+    str_has(rt_reg_out, "_picked2 : Int") && !str_has(rt_reg_out, "_picked2 : Option[Int]"),
+    "pick(v?=opt_opt) with default Option[T] must wrap outer Option and bind T = Int:\n" + rt_reg_out,
+  )
+  assert_true(
+    str_has(rt_reg_out, "_code : UInt"),
+    "ch.to_uint() must infer UInt for recursive local fn capture:\n" + rt_reg_out,
+  )
+
+  // 4. Blackbox namespace isolation: prod `pub fn foo(a~ : Int = 0) -> Array[Int]` must NOT hijack
+  //    or corrupt blackbox `fn[T] foo(a : () -> Int, b : () -> T) -> T` or `fn[T] bb_id(x : T) -> T`.
+  let bb_prod_src =
+  "pub fn foo(a~ : Int = 0) -> Array[Int] { [a] }\n"
+  let bb_test_src =
+  "fn[T] foo(a : () -> Int, b : () -> T) -> T { let _ = a(); b() }\n" +
+  "fn[T] bb_id(x : T) -> T { x }\n" +
+  "test \"bb_isolation\" {\n" +
+  "  let mk_int = fn() -> Int { 1 }\n" +
+  "  let mk_str = fn() -> String { \"ok\" }\n" +
+  "  let res_s = foo(mk_int, mk_str)\n" +
+  "  let res_n = bb_id(7)\n" +
+  "  fn rec(n : Int) -> Int {\n" +
+  "    if n <= 0 { res_s.length() + res_n } else { rec(n - 1) }\n" +
+  "  }\n" +
+  "  let _ = rec(1)\n" +
+  "}\n"
+  let bb_opts = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "bbpkg",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let bb_res = transpile_package(
+    [
+      SourceFile::{ rel_path: "lib.mbt", content: bb_prod_src, is_test: false },
+      SourceFile::{ rel_path: "lib_test.mbt", content: bb_test_src, is_test: true },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    bb_opts,
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(bb_res.diagnostics.length(), 0)
+  let mut bb_out = ""
+  for f in bb_res.files {
+    if f.rel_path == "lib_test.pion" {
+      bb_out = f.content
+    }
+  }
+  assert_true(
+    str_has(bb_out, "_res_s : String") && !str_has(bb_out, "_res_s : Int") && !str_has(bb_out, "_res_s : Array[Int]"),
+    "blackbox generic foo must not borrow prod labeled params or prod Array[Int] ret:\n" + bb_out,
+  )
+  assert_true(
+    str_has(bb_out, "_res_n : Int"),
+    "blackbox generic bb_id(7) preserves raw generic param T and infers Int:\n" + bb_out,
+  )
 }

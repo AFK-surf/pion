@@ -934,10 +934,11 @@ fn instantiate_call_ret_ty_f3d2(
   rty : String,
   fn_key : String,
   alt_fn_key : String,
-  use_symtab_labeled : Bool,
   tparams_map : Map[String, Array[String]],
   raw_param_types_map : Map[String, Array[(String, String)]],
   fallback_param_types_map : Map[String, Array[(String, String)]],
+  labeled_params_map : Map[String, Map[String, Bool]],
+  wrapped_opt_params_map : Map[String, Map[String, Bool]],
 ) -> String {
   if rty.length() == 0 {
     return ""
@@ -954,9 +955,16 @@ fn instantiate_call_ret_ty_f3d2(
       []
     }
   }
-  let is_legacy = explicit_tps.length() == 0
-  if is_legacy {
-    // Legacy api_map entries without explicit `fn_type_params` may still use bare `T` / `[T]`.
+  let from_api_map = ctx.symtab.api_map_fn_keys.contains(fn_key) ||
+  (alt_fn_key.length() > 0 && alt_fn_key != fn_key && ctx.symtab.api_map_fn_keys.contains(alt_fn_key))
+  let is_legacy = explicit_tps.length() == 0 && from_api_map &&
+  (str_has(fn_key, "::") || !ctx.symtab.local_types.contains("T"))
+  if explicit_tps.length() == 0 {
+    // Only legacy api_map entries without explicit `fn_type_params` use bare `T` / `[T]`.
+    // Regular non-generic functions returning a concrete type named `T` (or `Array[T]`) stay untouched.
+    if !is_legacy {
+      return rty
+    }
     if !str_has(rty, "[T]") && rty.trim() != "T" {
       return rty
     }
@@ -990,37 +998,29 @@ fn instantiate_call_ret_ty_f3d2(
       }
     }
   }
-  let lmap : Map[String, Bool] = if use_symtab_labeled {
-    match ctx.symtab.fn_labeled_params.get(fn_key) {
-      Some(m) => m
-      None =>
-      if alt_fn_key.length() > 0 && alt_fn_key != fn_key {
-        match ctx.symtab.fn_labeled_params.get(alt_fn_key) {
-          Some(m) => m
-          None => Map()
-        }
-      } else {
-        Map()
+  let lmap : Map[String, Bool] = match labeled_params_map.get(fn_key) {
+    Some(m) => m
+    None =>
+    if alt_fn_key.length() > 0 && alt_fn_key != fn_key {
+      match labeled_params_map.get(alt_fn_key) {
+        Some(m) => m
+        None => Map()
       }
+    } else {
+      Map()
     }
-  } else {
-    Map()
   }
-  let wrapped_opt_map : Map[String, Bool] = if use_symtab_labeled {
-    match ctx.symtab.fn_wrapped_opt_params.get(fn_key) {
-      Some(m) => m
-      None =>
-      if alt_fn_key.length() > 0 && alt_fn_key != fn_key {
-        match ctx.symtab.fn_wrapped_opt_params.get(alt_fn_key) {
-          Some(m) => m
-          None => Map()
-        }
-      } else {
-        Map()
+  let wrapped_opt_map : Map[String, Bool] = match wrapped_opt_params_map.get(fn_key) {
+    Some(m) => m
+    None =>
+    if alt_fn_key.length() > 0 && alt_fn_key != fn_key {
+      match wrapped_opt_params_map.get(alt_fn_key) {
+        Some(m) => m
+        None => Map()
       }
+    } else {
+      Map()
     }
-  } else {
-    Map()
   }
   let pos_formals : Array[String] = []
   let lbl_formals : Map[String, String] = Map()
@@ -1065,8 +1065,7 @@ fn instantiate_call_ret_ty_f3d2(
           if unwrapped.length() > 0 {
             fty = unwrapped
           }
-        } else if tokens[ai + 1].kind == TokenKind::QuestionEq && fty.length() > 0 &&
-        !wrapped_opt_map.contains(lbl) && !fty.starts_with("Option[") && !fty.ends_with("?") {
+        } else if tokens[ai + 1].kind == TokenKind::QuestionEq && fty.length() > 0 && !wrapped_opt_map.contains(lbl) {
           fty = "Option[" + fty + "]"
         }
         vs = ai + 2
@@ -1082,8 +1081,7 @@ fn instantiate_call_ret_ty_f3d2(
           if unwrapped.length() > 0 {
             fty = unwrapped
           }
-        } else if tokens[ai + 1].kind == TokenKind::Question && fty.length() > 0 &&
-        !wrapped_opt_map.contains(lbl) && !fty.starts_with("Option[") && !fty.ends_with("?") {
+        } else if tokens[ai + 1].kind == TokenKind::Question && fty.length() > 0 && !wrapped_opt_map.contains(lbl) {
           fty = "Option[" + fty + "]"
         }
         ve = ai + 1
@@ -1165,6 +1163,7 @@ fn lookup_method_ret_ty_f3d2(ctx : StageAContext, recv_ty : String, method : Str
   if method == "is_empty" || method == "contains" || method == "has_prefix" || method == "has_suffix" { return "Bool" }
   if method == "to_string" { return "String" }
   if method == "to_int" { return "Int" }
+  if method == "to_uint" { return "UInt" }
   if method == "to_int64" { return "Int64" }
   if method == "to_double" { return "Double" }
   if method == "to_float" { return "Float" }
@@ -3496,7 +3495,7 @@ fn find_eq_rhs_end_f3d2(tokens : Array[Token], rhs_start : Int, end : Int) -> In
   re
 }
 
-///| Record generic type params, raw param types, and labeled/optional param names for a local fn/method.
+///| Record generic type params, raw param types, and labeled/optional param names for a local or blackbox fn/method.
 fn register_local_fn_meta_f3d2(
   ctx : StageAContext,
   fn_key : String,
@@ -3505,8 +3504,9 @@ fn register_local_fn_meta_f3d2(
   close_p : Int,
   pnames : Array[String],
   ptys : Array[String],
+  is_blackbox : Bool,
 ) -> Unit {
-  if ctx.active_generics.length() > 0 {
+  if !is_blackbox && ctx.active_generics.length() > 0 {
     let tps : Array[String] = []
     for gk in sorted_map_keys(ctx.active_generics) {
       tps.push(gk)
@@ -3521,7 +3521,11 @@ fn register_local_fn_meta_f3d2(
     k = k + 1
   }
   if raw_pts.length() > 0 {
-    ctx.symtab.fn_raw_param_types[fn_key] = raw_pts
+    if is_blackbox {
+      ctx.symtab.blackbox_fn_raw_param_types[fn_key] = raw_pts
+    } else {
+      ctx.symtab.fn_raw_param_types[fn_key] = raw_pts
+    }
   }
   // Scan `[open_p + 1, close_p)` at depth 0 to detect labeled (`~`), optional (`?`),
   // and no-default `x? : T` params whose stored param type is wrapped in `Option[T]`.
@@ -3554,14 +3558,23 @@ fn register_local_fn_meta_f3d2(
     }
     pi = pe + 1
   }
-  if lmap.length() > 0 {
-    ctx.symtab.fn_labeled_params[fn_key] = lmap
-  }
-  if omap.length() > 0 {
-    ctx.symtab.fn_optional_params[fn_key] = omap
-  }
-  if wmap.length() > 0 {
-    ctx.symtab.fn_wrapped_opt_params[fn_key] = wmap
+  if is_blackbox {
+    if lmap.length() > 0 {
+      ctx.symtab.blackbox_fn_labeled_params[fn_key] = lmap
+    }
+    if wmap.length() > 0 {
+      ctx.symtab.blackbox_fn_wrapped_opt_params[fn_key] = wmap
+    }
+  } else {
+    if lmap.length() > 0 {
+      ctx.symtab.fn_labeled_params[fn_key] = lmap
+    }
+    if omap.length() > 0 {
+      ctx.symtab.fn_optional_params[fn_key] = omap
+    }
+    if wmap.length() > 0 {
+      ctx.symtab.fn_wrapped_opt_params[fn_key] = wmap
+    }
   }
 }
 
