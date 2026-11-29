@@ -3095,6 +3095,16 @@ test "p30d_inline_native_rc_ssa_phi_and_immortal" {
   let raw_ssa =
     #|data $pion_str_0_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 2, b "hi", b 0 }
     #|
+    #|export function l $demo_driver(l %x, w %cond) {
+    #|@entry
+    #|    jmp @loop
+    #|@loop
+    #|    %r =l call $demo(l %x, w %cond)
+    #|    jnz %cond, @loop, @done
+    #|@done
+    #|    ret %r
+    #|}
+    #|
     #|export function l $demo(l %x, w %cond) {
     #|@start
     #|    %lit =l add $pion_str_0_hdr, 24
@@ -3282,6 +3292,17 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   //    and immortal _hdr + dynamic RC with phi remap.
   let mixed_ssa =
     #|data $pion_str_0_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 2, b "ok", b 0 }
+    #|
+    #|export function w $mixed_driver(l %x, l %y, l %slot, w %c) {
+    #|@entry
+    #|    jmp @loop
+    #|@loop
+    #|    %r0 =w call $rc_no_hdr(l %x, l %y, l %slot)
+    #|    %r1 =l call $rc_with_hdr(l %x, w %c)
+    #|    jnz %c, @loop, @done
+    #|@done
+    #|    ret %r0
+    #|}
     #|
     #|export function w $pure_add(w %a, w %b) {
     #|@start
@@ -14245,6 +14266,15 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
   //     (b) `phi @left $"sym@left", @right %y` rewrites predecessor `@left` while keeping
   //         the quoted value `$"sym@left"` byte-for-byte intact.
   let ssa_phi_nospace =
+    #|export function l $f_phi_ns_drv(w %c, l %x, l %y) {
+    #|@s
+    #|    jmp @lp
+    #|@lp
+    #|    %r =l call $f_phi_ns(w %c, l %x, l %y)
+    #|    jnz %c, @lp, @ex
+    #|@ex
+    #|    ret %r
+    #|}
     #|export function l $f_phi_ns(w %c, l %x, l %y) {
     #|@start
     #|    jnz %c, @left, @right
@@ -14262,6 +14292,15 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
   assert_true(out_phi_ns.contains("phi@_rcd_end_0 %x, @right %y"), out_phi_ns)
 
   let ssa_phi_quoted =
+    #|export function l $f_phi_q_drv(w %c, l %x, l %y) {
+    #|@s
+    #|    jmp @lp
+    #|@lp
+    #|    %r =l call $f_phi_q(w %c, l %x, l %y)
+    #|    jnz %c, @lp, @ex
+    #|@ex
+    #|    ret %r
+    #|}
     #|export function l $f_phi_q(w %c, l %x, l %y) {
     #|@start
     #|    jnz %c, @left, @right
@@ -14280,6 +14319,15 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
 
   // 27c. Destination temp named `%phi` + negative int literal directly after `@left-1`.
   let ssa_phi_dest_neg =
+    #|export function l $f_phi_dn_drv(w %c, l %x, l %y) {
+    #|@s
+    #|    jmp @lp
+    #|@lp
+    #|    %r =l call $f_phi_dn(w %c, l %x, l %y)
+    #|    jnz %c, @lp, @ex
+    #|@ex
+    #|    ret %r
+    #|}
     #|export function l $f_phi_dn(w %c, l %x, l %y) {
     #|@start
     #|    jnz %c, @left, @right
@@ -14431,9 +14479,34 @@ test "k1b_selective_inline_rc_cfg_scc_called_in_loop" {
   assert_eq(out_cold.contains("@_rcd_fast_"), false)
   assert_true(out_cold.contains("call $pion_rc_inc(l %x)"), out_cold)
 
-  // 3. Comment & blank-line invariance: adding 60 comments + blank lines to a small
-  //    acyclic function MUST NOT push `eff_insts` over the small-fn threshold (32).
-  let small_plain =
+  // 3. Cold small acyclic function stays compact; comment & blank-line invariance on
+  //    a direct compact loop callee MUST NOT push `eff_insts` over the hot-callee threshold (48).
+  let cold_small =
+    #|export function w $cold_small_leaf(l %x, l %slot) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_cold_small = inline_native_rc_ssa(cold_small)
+  assert_eq(out_cold_small.contains("@_rci_fast_"), false)
+  assert_eq(out_cold_small.contains("@_rcd_fast_"), false)
+  assert_true(out_cold_small.contains("call $pion_rc_inc(l %x)"), out_cold_small)
+
+  let small_drv =
+    #|export function w $small_drv(l %x, l %slot, w %c) {
+    #|@s
+    #|    jmp @lp
+    #|@lp
+    #|    %r =w call $small_leaf(l %x, l %slot)
+    #|    jnz %c, @lp, @ex
+    #|@ex
+    #|    ret %r
+    #|}
+    #|
+  let small_plain = small_drv +
     #|export function w $small_leaf(l %x, l %slot) {
     #|@start
     #|    call $pion_rc_inc(l %x)
@@ -14443,6 +14516,7 @@ test "k1b_selective_inline_rc_cfg_scc_called_in_loop" {
     #|}
     #|
   let small_commented_sb = StringBuilder()
+  small_commented_sb.write_string(small_drv)
   small_commented_sb.write_string("export function w $small_leaf(l %x, l %slot) {\n@start\n")
   let mut k = 0
   while k < 60 {
@@ -14537,10 +14611,9 @@ test "k1b_selective_inline_rc_cfg_scc_called_in_loop" {
   assert_true(fn_jtbl.contains("@_rcd_fast_1"), fn_jtbl)
   assert_eq(fn_jtbl.contains("@_rci_fast_2"), false)
 
-  // 5. Intra-module `called_in_loop` propagation:
-  //    - Pure-compute outer loop `$driver` calls `$mid_helper` (acyclic, >2 RC calls -> not small-fn),
-  //      which calls `$leaf_helper` (acyclic, >2 RC calls -> 1st hop): BOTH must expand!
-  //    - `$cold_sibling` (identical to `$mid_helper` but NOT called in loop) must stay compact!
+  // 5. Intra-module `called_in_loop` direct compact propagation:
+  //    - Pure-compute outer loop `$driver` calls `$mid_helper` (acyclic, eff_insts <= 48): MUST expand!
+  //    - `$leaf_helper` (only called by `$mid_helper`, 1 hop away) and `$cold_sibling` (not called in loop) stay compact!
   let ssa_cil =
     #|export function w $driver(l %x, l %slot, w %n) {
     #|@start
@@ -14601,7 +14674,8 @@ test "k1b_selective_inline_rc_cfg_scc_called_in_loop" {
   let fn_leaf = j2_extract_fn(out_cil, "export function w $leaf_helper(")
   let fn_sib = j2_extract_fn(out_cil, "export function w $cold_sibling(")
   assert_true(fn_mid.contains("@_rci_fast_0"), fn_mid)
-  assert_true(fn_leaf.contains("@_rci_fast_0"), fn_leaf)
+  assert_eq(fn_leaf.contains("@_rci_fast_"), false)
+  assert_true(fn_leaf.contains("call $pion_rc_inc(l %x)"), fn_leaf)
   assert_eq(fn_sib.contains("@_rci_fast_"), false)
   assert_true(fn_sib.contains("call $pion_rc_inc(l %x)"), fn_sib)
 
@@ -14795,10 +14869,10 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
   assert_true(out_giant.contains("@arm0\n    call $pion_rc_dec(l %x)"), out_giant)
 
   // 3. AA2-2b: Large function (>128 eff_insts) with multiple compact loops exceeding
-  //    the per-function cap (24) prioritizes smaller loops (rank 1) over larger loops
+  //    the per-function cap (6) prioritizes smaller loops (rank 1) over larger loops
   //    (rank 6), and truncates equal-rank sites in deterministic source order.
   let cap_sb = StringBuilder()
-  cap_sb.write_string("export function w $many_inner_loops(l %x, l %y, l %slot, w %c) {\n@entry\n")
+  cap_sb.write_string("export function w $many_inner_loops(l %x0, l %x1, l %x2, l %x3, l %x, l %y, l %slot, w %c) {\n@entry\n")
   // Pad in @entry BEFORE branching so @big_loop5's jnz is a true terminator.
   let mut pi = 0
   while pi < 70 {
@@ -14806,13 +14880,24 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
     pi = pi + 1
   }
   cap_sb.write_string("    jnz %c, @big_loop0, @tight_spin\n")
-  // 6-block loop with 30 RC sites on %x (rank = 6): first 22 expand, last 8 stay compact.
+  // 6-block loop with 30 RC sites (rank = 6): first 4 (%x0..%x3) expand, remaining 26 (%x) stay compact.
   let mut li = 0
   while li < 6 {
     cap_sb.write_string("@big_loop" + li.to_string() + "\n")
     let mut ri = 0
     while ri < 5 {
-      cap_sb.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n")
+      let arg = if li == 0 && ri == 0 {
+        "%x0"
+      } else if li == 0 && ri == 1 {
+        "%x1"
+      } else if li == 0 && ri == 2 {
+        "%x2"
+      } else if li == 0 && ri == 3 {
+        "%x3"
+      } else {
+        "%x"
+      }
+      cap_sb.write_string("    call $pion_rc_inc(l " + arg + ")\n    storel " + arg + ", %slot\n")
       ri = ri + 1
     }
     if li + 1 < 6 {
@@ -14822,20 +14907,20 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
     }
     li = li + 1
   }
-  // 1-block self-loop with 2 RC sites on %y (rank = 1, dec then inc -> ids 22 & 23):
+  // 1-block self-loop with 2 RC sites on %y (rank = 1, dec then inc -> ids 4 & 5):
   cap_sb.write_string("@tight_spin\n    call $pion_rc_dec(l %y)\n    storel %y, %slot\n    call $pion_rc_inc(l %y)\n    storel %y, %slot\n    jnz %c, @tight_spin, @done\n")
   cap_sb.write_string("@done\n    ret 0\n}\n")
   let out_cap = inline_native_rc_ssa(cap_sb.to_string())
-  // Exact 24 expansions total: 0..21 (%x inc), 22 (%y dec), 23 (%y inc); zero id 24.
-  assert_true(out_cap.contains("@_rci_fast_21"), out_cap)
-  assert_true(out_cap.contains("@_rcd_fast_22"), out_cap)
-  assert_true(out_cap.contains("@_rci_fast_23"), out_cap)
-  assert_eq(out_cap.contains("@_rci_fast_24"), false)
-  assert_eq(out_cap.contains("@_rcd_fast_24"), false)
+  // Exact 6 expansions total: 0..3 (%x0..%x3), 4 (%y dec), 5 (%y inc); zero id 6.
+  assert_true(out_cap.contains("@_rci_fast_3"), out_cap)
+  assert_true(out_cap.contains("@_rcd_fast_4"), out_cap)
+  assert_true(out_cap.contains("@_rci_fast_5"), out_cap)
+  assert_eq(out_cap.contains("@_rci_fast_6"), false)
+  assert_eq(out_cap.contains("@_rcd_fast_6"), false)
   // Both %y sites in @tight_spin (rank 1) MUST expand:
   assert_eq(out_cap.contains("call $pion_rc_inc(l %y)\n    storel"), false)
   assert_eq(out_cap.contains("call $pion_rc_dec(l %y)\n    storel"), false)
-  // Source-order truncation on equal-rank %x sites: @big_loop0 expands, @big_loop5 stays compact:
+  // Exact source-order truncation within @big_loop0: %x0..%x3 expand, trailing %x stays compact:
   let bl0_pos = p18_find_from(out_cap, "@big_loop0\n", 0)
   let bl1_pos = p18_find_from(out_cap, "@big_loop1\n", bl0_pos)
   let bl5_pos = p18_find_from(out_cap, "@big_loop5\n", 0)
@@ -14844,13 +14929,102 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
   let bl0_slice = slice_str(out_cap, bl0_pos, bl1_pos)
   let bl5_slice = slice_str(out_cap, bl5_pos, ts_pos)
   assert_true(bl0_slice.contains("@_rci_fast_0"), bl0_slice)
-  assert_eq(bl0_slice.contains("call $pion_rc_inc(l %x)\n    storel"), false)
+  assert_true(bl0_slice.contains("@_rci_fast_3"), bl0_slice)
+  assert_eq(bl0_slice.contains("call $pion_rc_inc(l %x0)\n    storel"), false)
+  assert_eq(bl0_slice.contains("call $pion_rc_inc(l %x3)\n    storel"), false)
+  assert_true(bl0_slice.contains("call $pion_rc_inc(l %x)\n    storel"), bl0_slice)
   assert_eq(bl5_slice.contains("@_rci_fast_"), false)
   assert_true(bl5_slice.contains("call $pion_rc_inc(l %x)\n    storel"), bl5_slice)
 
+  // 3b. Exact threshold boundaries:
+  //   - 13-block linear cycle (between max_small_scc_blocks=12 and giant linear threshold 24)
+  //     with 130 RC sites MUST NOT bypass cap via `block_uncapped` (expands 0 sites).
+  //   - 12-block branched SCC expands; 13-block branched SCC (no compact inner loop) stays compact.
+  //   - Direct loop callee with 48 eff_insts expands; 49 eff_insts stays compact.
+  let lin13_sb = StringBuilder()
+  lin13_sb.write_string("export function w $linear_13blk_cycle(l %x, l %slot, w %c) {\n@entry\n    jmp @c0\n")
+  let mut c13 = 0
+  while c13 < 13 {
+    lin13_sb.write_string("@c" + c13.to_string() + "\n")
+    let mut r13 = 0
+    while r13 < 10 {
+      lin13_sb.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n")
+      r13 = r13 + 1
+    }
+    if c13 + 1 < 13 {
+      lin13_sb.write_string("    jmp @c" + (c13 + 1).to_string() + "\n")
+    } else {
+      lin13_sb.write_string("    jnz %c, @c0, @done\n")
+    }
+    c13 = c13 + 1
+  }
+  lin13_sb.write_string("@done\n    ret 0\n}\n")
+  let out_lin13 = inline_native_rc_ssa(lin13_sb.to_string())
+  assert_eq(out_lin13.contains("@_rci_fast_"), false)
+  assert_true(out_lin13.contains("call $pion_rc_inc(l %x)\n    storel"), out_lin13)
+
+  // 12-block vs 13-block branched SCC boundary (only final arm jumps back to @b0):
+  let make_branched_scc = fn(name : String, nblks : Int) -> String {
+    let sb = StringBuilder()
+    sb.write_string("export function w $" + name + "(l %x, l %slot, w %c) {\n@entry\n    jmp @b0\n")
+    let mut bi = 0
+    while bi < nblks {
+      sb.write_string("@b" + bi.to_string() + "\n")
+      if bi == 0 {
+        sb.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n")
+      } else {
+        sb.write_string("    %v" + bi.to_string() + " =w add %c, 1\n")
+      }
+      if bi + 1 < nblks {
+        sb.write_string("    jnz %c, @b" + (bi + 1).to_string() + ", @done\n")
+      } else {
+        sb.write_string("    jnz %c, @b0, @done\n")
+      }
+      bi = bi + 1
+    }
+    sb.write_string("@done\n    ret 0\n}\n")
+    sb.to_string()
+  }
+  let out_scc12 = inline_native_rc_ssa(make_branched_scc("scc_12", 12))
+  let out_scc13 = inline_native_rc_ssa(make_branched_scc("scc_13", 13))
+  assert_true(out_scc12.contains("@_rci_fast_0"), out_scc12)
+  assert_eq(out_scc13.contains("@_rci_fast_"), false)
+
+  // Direct loop callee 48 vs 49 eff_insts boundary:
+  let make_callee_sz = fn(name : String, pad_insts : Int) -> String {
+    let sb = StringBuilder()
+    sb.write_string("export function w $" + name + "(l %x, l %slot, w %c) {\n@start\n")
+    let mut pi2 = 0
+    while pi2 < pad_insts {
+      sb.write_string("    %p" + pi2.to_string() + " =w add %c, 1\n")
+      pi2 = pi2 + 1
+    }
+    sb.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n    ret 0\n}\n")
+    sb.to_string()
+  }
+  let callee_drv =
+    #|export function w $callee_sz_drv(l %x, l %slot, w %c) {
+    #|@s
+    #|    jmp @lp
+    #|@lp
+    #|    %r1 =w call $callee_48(l %x, l %slot, w %c)
+    #|    %r2 =w call $callee_49(l %x, l %slot, w %c)
+    #|    jnz %c, @lp, @ex
+    #|@ex
+    #|    ret %r1
+    #|}
+    #|
+  // 45 pad + 3 body (rc_inc, storel, ret) = 48 eff_insts -> expands; 46 + 3 = 49 -> stays compact.
+  let out_csz = inline_native_rc_ssa(callee_drv + make_callee_sz("callee_48", 45) + make_callee_sz("callee_49", 46))
+  let fn_c48 = j2_extract_fn(out_csz, "export function w $callee_48(")
+  let fn_c49 = j2_extract_fn(out_csz, "export function w $callee_49(")
+  assert_true(fn_c48.contains("@_rci_fast_0"), fn_c48)
+  assert_eq(fn_c49.contains("@_rci_fast_"), false)
+  assert_true(fn_c49.contains("call $pion_rc_inc(l %x)"), fn_c49)
+
   // 4. AA2-2c: Mixed SCC per-block uncapped isolation:
   //    A 25-block linear cycle (branch_blks <= 1, 0 RC sites) in the SAME function
-  //    must NOT exempt a separate 6-block 30-RC-site loop from the 24-site cap.
+  //    must NOT exempt a separate 6-block 30-RC-site loop from the 6-site cap.
   let mix_sb = StringBuilder()
   mix_sb.write_string("export function w $mixed_linear_and_hot_scc(l %x, l %slot, w %c) {\n@entry\n")
   let mut mp = 0
@@ -14882,8 +15056,8 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
   }
   mix_sb.write_string("@done\n    ret 0\n}\n")
   let out_mix_scc = inline_native_rc_ssa(mix_sb.to_string())
-  assert_true(out_mix_scc.contains("@_rci_fast_23"), out_mix_scc)
-  assert_eq(out_mix_scc.contains("@_rci_fast_24"), false)
+  assert_true(out_mix_scc.contains("@_rci_fast_5"), out_mix_scc)
+  assert_eq(out_mix_scc.contains("@_rci_fast_6"), false)
   let hot5_pos = p18_find_from(out_mix_scc, "@hot5\n", 0)
   let hot_done_pos = p18_find_from(out_mix_scc, "@done\n", hot5_pos)
   assert_true(hot5_pos >= 0 && hot_done_pos > hot5_pos, out_mix_scc)
@@ -14891,8 +15065,8 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
   assert_eq(hot5_slice.contains("@_rci_fast_"), false)
   assert_true(hot5_slice.contains("call $pion_rc_inc(l %x)\n    storel"), hot5_slice)
 
-  // 5. AA2-2d: Oversized self-loop (>64 eff_insts) inside a branched giant SCC
-  //    must NOT bypass compact filtering; a compact self-loop (<=64 eff_insts)
+  // 5. AA2-2d: Oversized self-loop (>40 eff_insts) inside a branched giant SCC
+  //    must NOT bypass compact filtering; a compact self-loop (<=40 eff_insts)
   //    in the same giant SCC MUST still expand.
   let self_giant_sb = StringBuilder()
   self_giant_sb.write_string("export function w $giant_scc_self_loops(l %x, l %y, l %slot, w %c) {\n@entry\n    jmp @outer_hdr\n")
@@ -14907,15 +15081,15 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
     }
     sbi = sbi + 1
   }
-  // Oversized self-loop (>64 eff_insts): must NOT expand
+  // Oversized self-loop (>40 eff_insts): must NOT expand
   self_giant_sb.write_string("@huge_self\n")
   let mut hsi = 0
-  while hsi < 66 {
+  while hsi < 42 {
     self_giant_sb.write_string("    %hs" + hsi.to_string() + " =w add %c, 1\n")
     hsi = hsi + 1
   }
   self_giant_sb.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n    jnz %c, @huge_self, @outer_hdr\n")
-  // Compact self-loop (<=64 eff_insts): MUST expand
+  // Compact self-loop (<=40 eff_insts): MUST expand
   self_giant_sb.write_string("@tiny_self\n    call $pion_rc_inc(l %y)\n    storel %y, %slot\n    jnz %c, @tiny_self, @outer_hdr\n")
   self_giant_sb.write_string("@done\n    ret 0\n}\n")
   let out_sg = inline_native_rc_ssa(self_giant_sb.to_string())
@@ -14924,8 +15098,8 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
   assert_true(out_sg.contains("call $pion_rc_inc(l %x)\n    storel"), out_sg)
   assert_eq(out_sg.contains("call $pion_rc_inc(l %y)\n    storel"), false)
 
-  // 6. AA2-3: Strictly-forward diamond DAG skips Tarjan cleanly (no expansion when
-  //    large & cold, still propagates 1-hop callees when called from a loop).
+  // 6. AA2-3: Strictly-forward diamond DAG skips Tarjan cleanly (direct compact
+  //    loop callee expands; 1-hop callee stays compact).
   let ssa_dag =
     #|export function w $dag_driver(l %x, l %slot, w %n) {
     #|@start
@@ -14940,6 +15114,8 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
     #|@entry
     #|    jnz %c, @left, @right
     #|@left
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
     #|    %a =w call $dag_leaf(l %x, l %slot)
     #|    jmp @merge
     #|@right
@@ -14960,8 +15136,11 @@ test "wave_aa2_inline_rc_unreachable_giant_scc_cap_and_forward_dag" {
     #|}
     #|
   let out_dag = inline_native_rc_ssa(ssa_dag)
+  let fn_dag_mid = j2_extract_fn(out_dag, "export function w $dag_mid(")
   let fn_dag_leaf = j2_extract_fn(out_dag, "export function w $dag_leaf(")
-  assert_true(fn_dag_leaf.contains("@_rci_fast_0"), fn_dag_leaf)
+  assert_true(fn_dag_mid.contains("@_rci_fast_0"), fn_dag_mid)
+  assert_eq(fn_dag_leaf.contains("@_rci_fast_"), false)
+  assert_true(fn_dag_leaf.contains("call $pion_rc_inc(l %x)"), fn_dag_leaf)
 }
 
 ///|
