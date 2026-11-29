@@ -496,39 +496,49 @@ pub fn utf16_slice_from(s : String, start : Int) -> String {
 
 /// MoonBit `StringBuilder::write_substring(self, s, start, len)` where `start` and `len`
 /// are UTF-16 code-unit offset and length (unlike Pion stdlib's UTF-8 byte `[start, end)`).
-/// Empty/non-positive `len` is a no-op; bounds are clamped to `0..=utf16_len(s)` with
-/// interior surrogate pairs adjusted inward, matching `utf16_slice`, without allocating an
-/// intermediate `String`.
+/// Panics if `start < 0`, `len < 0`, `start + len > utf16_len(s)`, or either boundary splits
+/// a surrogate pair (matching MoonBit's fail-closed `write_substring` / `utf16_exact_view`),
+/// in a single O(start + len) UTF-8 pass without allocating an intermediate `String`.
 pub fn sb_write_substring(sb : StringBuilder, s : String, start : Int, len : Int) -> Unit {
-  if len <= 0 {
-    return ()
+  if start < 0 || len < 0 {
+    panic("abort: sb_write_substring(\{start}, \{len}) negative index or length")
   }
-  let total = utf16_len(s)
-  let lo = if start <= 0 {
-    0
-  } else if start >= total {
-    total
-  } else if is_trailing_at(s, start) && is_leading_at(s, start - 1) {
-    start + 1
-  } else {
-    start
+  let n = s.length()
+  let mut b = 0
+  let mut u = 0
+  let mut b0 = -1
+  let mut b1 = -1
+  while b < n {
+    if b0 < 0 && u == start {
+      b0 = b
+    }
+    if b0 >= 0 && u - start == len {
+      b1 = b
+      break
+    }
+    let l = seq_len(s, b)
+    let step = if l == 4 { 2 } else { 1 }
+    if b0 < 0 && u < start && start < u + step {
+      panic("abort: sb_write_substring start \{start} splits a surrogate pair")
+    }
+    if b0 >= 0 && u - start < len && len < (u + step) - start {
+      panic("abort: sb_write_substring end splits a surrogate pair")
+    }
+    u = u + step
+    b = b + l
   }
-  let raw_end = if start > total - len { total } else { start + len }
-  let hi = if raw_end <= 0 {
-    0
-  } else if raw_end >= total {
-    total
-  } else if is_trailing_at(s, raw_end) && is_leading_at(s, raw_end - 1) {
-    raw_end - 1
-  } else {
-    raw_end
+  if b0 < 0 && u == start {
+    b0 = b
   }
-  if lo >= hi {
-    return ()
+  if b0 >= 0 && b1 < 0 && u - start == len {
+    b1 = b
   }
-  let b0 = utf16_to_utf8_off(s, lo)
-  let b1 = utf16_to_utf8_off(s, hi)
-  sb.write_substring(s, b0, b1)
+  if b0 < 0 || b1 < 0 {
+    panic("abort: sb_write_substring(\{start}, \{len}) out of bounds, length \{u}")
+  }
+  if b1 > b0 {
+    sb.write_substring(s, b0, b1)
+  }
 }
 
 /// MoonBit `String::exact_view(start~, end~)`, owned: panics unless

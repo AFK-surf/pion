@@ -44,7 +44,9 @@ import hashlib, json, os, subprocess, sys
 bin_p, pionc, compat, work, neg_out = sys.argv[1:6]
 neg_cases = [
     ("astra_p01", "t_wbtest.mbt", 'fn a() -> Unit raise { fail("x") }\nfn via(f : () -> Unit raise) -> Int raise { f(); 1 }\ntest { let _ = try { via(a) } catch { _ => 9 } }\n', ["--with-tests"]),
-    ("opus_p13", "t_wbtest.mbt", 'fn helper(x : Int) -> Int raise { assert_eq(x, 1); x }\ntest { let _ = try { helper(2) } catch { _ => -4 } }\n', ["--with-tests"]),
+    ("pub_test_bare_raise", "t_wbtest.mbt", 'pub fn helper(x : Int) -> Int raise { assert_eq(x, 1); x }\ntest { let _ = try { helper(2) } catch { _ => -4 } }\n', ["--with-tests"]),
+    ("alias_test_bare_raise", "t_wbtest.mbt", '#alias(h_alias)\nfn helper(x : Int) -> Int raise { assert_eq(x, 1); x }\ntest { let _ = try { helper(2) } catch { _ => -4 } }\n', ["--with-tests"]),
+    ("prod_bare_raise", "a.mbt", 'fn helper(x : Int) -> Int raise { assert_eq(x, 1); x }\npub fn f() -> Int { try { helper(2) } catch { _ => -4 } }\n', []),
     ("astra_v2_p0_notry", "t_wbtest.mbt", 'fn h(x : Int) -> Unit raise { assert_eq(x, 1) }\ntest { let f = h; f(1) }\n', ["--with-tests"]),
     ("fn_alias", "a.mbt", 'priv suberror Bad\nfn bad() -> Int raise Bad { raise Bad }\npub fn f() -> Int { let g = bad; let _ = g; 10 }\n', []),
     ("meth_alias", "a.mbt", 'priv suberror Bad\nstruct P { x : Int }\nfn P::bad(self : P) -> Int raise Bad { raise Bad }\npub fn f() -> Int { let g = P::bad; let _ = g; 10 }\n', []),
@@ -72,6 +74,25 @@ for tag, fn, code, extra in neg_cases:
                         "--mbt-compat", compat, "--report", rep, "--pionc", pionc] + extra, capture_output=True, text=True)
     assert r.returncode != 0 and "MBT2PION_UNSUPPORTED_SYNTAX" in open(rep).read(), f"{tag} failed: rc={r.returncode}"
     assert open(os.path.join(neg_out, "sentinel.pion")).read().strip() == "SENTINEL"
+
+# Positive E2E: private catchable bare-raise wbtest helper catches assert_eq instead of aborting
+pos_wb_src = os.path.join(work, "pos_wb_src"); pos_wb_pkg = os.path.join(work, "pos_wb_pkg")
+os.makedirs(pos_wb_src); os.makedirs(os.path.join(pos_wb_pkg, "src"))
+open(os.path.join(pos_wb_src, "lib.mbt"), "w").write("pub fn base_id(x : Int) -> Int { x }\n")
+open(os.path.join(pos_wb_src, "t_wbtest.mbt"), "w").write(
+    'fn helper(x : Int) -> Int raise { assert_eq(base_id(x), 1); x }\n'
+    'test "catchable assert_eq" { assert_eq(try { helper(2) } catch { _ => -4 }, -4) }\n'
+)
+open(os.path.join(pos_wb_pkg, "pion.toml"), "w").write(
+    f'[package]\nname = "pos_wb"\nversion = "0.1.0"\n[dependencies]\nmbt_compat = {{ path = "{compat}" }}\n'
+)
+r = subprocess.run([bin_p, "--src", pos_wb_src, "--out", os.path.join(pos_wb_pkg, "src"), "--target", "native",
+                    "--mode", "publish", "--with-tests", "--mbt-compat", compat, "--pionc", pionc],
+                   capture_output=True, text=True)
+assert r.returncode == 0, f"pos_wb publish failed: {r.stdout}\n{r.stderr}"
+assert "MbtFailure" not in open(os.path.join(pos_wb_pkg, "src", "lib.pion")).read(), "prod lib.pion polluted by MbtFailure"
+r = subprocess.run([pionc, "test", pos_wb_pkg], capture_output=True, text=True)
+assert r.returncode == 0, f"pos_wb pionc test failed: {r.stdout}\n{r.stderr}"
 
 root = os.path.join(work, "abi_compat"); cons = os.path.join(root, "cons"); os.makedirs(cons)
 open(os.path.join(cons, "c.mbt"), "w").write("pub fn f() -> Int { @d.g() }\n")
