@@ -5697,23 +5697,6 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
       }
     }
   }
-  // Bare local call `foo(...)`: lexical local variable/closure shadows any package-level `fn foo`
-  if t.kind == TokenKind::Ident && start + 1 < end &&
-  tokens[start + 1].kind == TokenKind::LParen && find_matching_delim(tokens, start + 1) == end - 1 {
-    let scoped_nm = resolve_ident_in_scope(ctx, t.raw)
-    match lookup_scope_var(ctx, scoped_nm) {
-      Some(sv) => return extract_fn_ret_type_str(sv.ty).trim()
-      None => ()
-    }
-    match ctx.symtab.fn_ret_types.get(t.raw) {
-      Some(rty) =>
-      if rty.length() > 0 && !fn_ret_mentions_formal_generic(rty, ctx.symtab.fn_type_params, t.raw) &&
-      (rty.starts_with("Option[") || rty.starts_with("Array[") || rty.starts_with("(") || ctx.struct_field_renames.contains(strip_type_args_sym(rty))) {
-        return rty
-      }
-      None => ()
-    }
-  }
   // Json / MbtJson factory functions and constructors -> `mbt_compat::MbtJson`
   if !ctx.symtab.local_types.contains("Json") && !ctx.active_generics.contains("Json") {
     if t.kind == TokenKind::UpperIdent && (t.raw == "Json" || t.raw == "MbtJson") &&
@@ -5803,75 +5786,153 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
     let fname = tokens[start + 2].raw
     let mapped_key = mapped_pkg + "::" + fname
     let raw_key = raw_pkg + "::" + fname
-    let rty = match ctx.symtab.fn_ret_types.get(mapped_key) {
-      Some(r) => r
+    let (rty, eff_key) = match ctx.symtab.fn_ret_types.get(mapped_key) {
+      Some(r) => (r, mapped_key)
       None =>
       if raw_pkg != mapped_pkg {
         match ctx.symtab.fn_ret_types.get(raw_key) {
-          Some(r) => r
-          None => ""
+          Some(r) => (r, raw_key)
+          None => ("", mapped_key)
         }
       } else {
-        ""
+        ("", mapped_key)
       }
     }
     if rty.length() > 0 {
-      let mut resolved = rty
-      // Substitute single type param `[T]` from first argument when possible (e.g. `Signal[T]` -> `Signal[Double]`)
-      if str_has(resolved, "[T]") {
-        let cp = find_matching_delim(tokens, start + 3)
-        if cp > start + 4 {
-          let arg_ty = infer_simple_expr_type(ctx, tokens, start + 4, cp)
-          if arg_ty.length() > 0 {
-            resolved = str_replace_all(resolved, "[T]", "[" + arg_ty + "]")
-          }
-        }
+      let cp = find_matching_delim(tokens, start + 3)
+      let alt_key = if raw_pkg != mapped_pkg {
+        if eff_key == mapped_key { raw_key } else { mapped_key }
+      } else {
+        ""
       }
-      let leaks_gen = fn_ret_mentions_formal_generic(resolved, ctx.symtab.fn_type_params, mapped_key) ||
-      (raw_pkg != mapped_pkg && fn_ret_mentions_formal_generic(resolved, ctx.symtab.fn_type_params, raw_key))
-      if !leaks_gen {
+      let resolved = instantiate_call_ret_ty_f3d2(
+        ctx,
+        tokens,
+        start + 3,
+        cp,
+        rty,
+        eff_key,
+        alt_key,
+        ctx.symtab.fn_type_params,
+        ctx.symtab.fn_raw_param_types,
+        ctx.symtab.fn_param_types,
+        ctx.symtab.fn_labeled_params,
+        ctx.symtab.fn_wrapped_opt_params,
+      )
+      if resolved.length() > 0 {
         return resolved
       }
     }
   }
-  // Local function call `f(...)` -> look up `symtab.fn_ret_types` (ONLY when no trailing `.method(...)` chain!)
+  // Local function call `f(...)` -> check lexical scope first (shadows package-level / `using` fns),
+  // then look up `symtab.fn_ret_types` (ONLY when no trailing `.method(...)` chain!)
   if t.kind == TokenKind::Ident && start + 1 < end && tokens[start + 1].kind == TokenKind::LParen &&
   find_matching_delim(tokens, start + 1) == end - 1 {
     let fname = rename_keyword_ident(t.raw)
-    if ctx.cur_is_blackbox {
-      match ctx.symtab.blackbox_fn_ret_types.get(fname) {
-        Some(r) => if r.length() > 0 && !fn_ret_mentions_formal_generic(r, ctx.symtab.blackbox_fn_type_params, fname) { return r }
-        None => ()
-      }
-      if !ctx.symtab.blackbox_decls.contains(t.raw) {
-        match ctx.symtab.fn_ret_types.get(fname) {
-          Some(r) => if r.length() > 0 && !fn_ret_mentions_formal_generic(r, ctx.symtab.fn_type_params, fname) { return r }
-          None => ()
-        }
-      }
-    } else {
-      match ctx.symtab.fn_ret_types.get(fname) {
-        Some(r) => if r.length() > 0 && !fn_ret_mentions_formal_generic(r, ctx.symtab.fn_type_params, fname) { return r }
-        None => ()
-      }
-    }
-    match lookup_scope_var(ctx, fname) {
+    let resolved_local = resolve_ident_in_scope(ctx, t.raw)
+    let cp = end - 1
+    match lookup_scope_var(ctx, resolved_local) {
       Some(sv) => {
         let rty = extract_fn_ret_type_str(sv.ty).trim()
         if rty.length() > 0 {
           return rty
         }
+        return ""
       }
       None =>
-      if !ctx.symtab.local_fn_names.contains(t.raw) && !ctx.symtab.local_value_names.contains(t.raw) {
-        match ctx.symtab.using_values.get(t.raw) {
-          Some(uqual) =>
-          match ctx.symtab.fn_ret_types.get(uqual) {
-            Some(r) => if r.length() > 0 && !fn_ret_mentions_formal_generic(r, ctx.symtab.fn_type_params, uqual) { return r }
-            None => ()
+      if resolved_local != fname {
+        return ""
+      }
+    }
+    if ctx.cur_is_blackbox {
+      match ctx.symtab.blackbox_fn_ret_types.get(fname) {
+        Some(r) => {
+          let resolved = instantiate_call_ret_ty_f3d2(
+            ctx,
+            tokens,
+            start + 1,
+            cp,
+            r,
+            fname,
+            "",
+            ctx.symtab.blackbox_fn_type_params,
+            ctx.symtab.blackbox_fn_raw_param_types,
+            ctx.symtab.blackbox_fn_param_types,
+            ctx.symtab.blackbox_fn_labeled_params,
+            ctx.symtab.blackbox_fn_wrapped_opt_params,
+          )
+          if resolved.length() > 0 { return resolved }
+        }
+        None => ()
+      }
+      if !ctx.symtab.blackbox_decls.contains(t.raw) {
+        match ctx.symtab.fn_ret_types.get(fname) {
+          Some(r) => {
+            let resolved = instantiate_call_ret_ty_f3d2(
+              ctx,
+              tokens,
+              start + 1,
+              cp,
+              r,
+              fname,
+              "",
+              ctx.symtab.fn_type_params,
+              ctx.symtab.fn_raw_param_types,
+              ctx.symtab.fn_param_types,
+              ctx.symtab.fn_labeled_params,
+              ctx.symtab.fn_wrapped_opt_params,
+            )
+            if resolved.length() > 0 { return resolved }
           }
           None => ()
         }
+      }
+    } else {
+      match ctx.symtab.fn_ret_types.get(fname) {
+        Some(r) => {
+          let resolved = instantiate_call_ret_ty_f3d2(
+            ctx,
+            tokens,
+            start + 1,
+            cp,
+            r,
+            fname,
+            "",
+            ctx.symtab.fn_type_params,
+            ctx.symtab.fn_raw_param_types,
+            ctx.symtab.fn_param_types,
+            ctx.symtab.fn_labeled_params,
+            ctx.symtab.fn_wrapped_opt_params,
+          )
+          if resolved.length() > 0 { return resolved }
+        }
+        None => ()
+      }
+    }
+    if !ctx.symtab.local_fn_names.contains(t.raw) && !ctx.symtab.local_value_names.contains(t.raw) {
+      match ctx.symtab.using_values.get(t.raw) {
+        Some(uqual) =>
+        match ctx.symtab.fn_ret_types.get(uqual) {
+          Some(r) => {
+            let resolved = instantiate_call_ret_ty_f3d2(
+              ctx,
+              tokens,
+              start + 1,
+              cp,
+              r,
+              uqual,
+              "",
+              ctx.symtab.fn_type_params,
+              ctx.symtab.fn_raw_param_types,
+              ctx.symtab.fn_param_types,
+              ctx.symtab.fn_labeled_params,
+              ctx.symtab.fn_wrapped_opt_params,
+            )
+            if resolved.length() > 0 { return resolved }
+          }
+          None => ()
+        }
+        None => ()
       }
     }
   }
@@ -23703,13 +23764,14 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
               if fn_added_g.length() > 0 {
                 ctx.symtab.blackbox_fn_type_params[qual_fn] = fn_added_g
               }
+              register_local_fn_meta_f3d2(ctx, qual_fn, tokens, name_i + 3, cp, pnames, ptys, true)
             } else {
               ctx.symtab.local_fn_names[qual_fn] = true
               ctx.symtab.fn_param_types[qual_fn] = pts
               if fn_added_g.length() > 0 {
                 ctx.symtab.fn_type_params[qual_fn] = fn_added_g
               }
-              register_local_fn_meta_f3d2(ctx, qual_fn, tokens, name_i + 3, cp, pnames, ptys)
+              register_local_fn_meta_f3d2(ctx, qual_fn, tokens, name_i + 3, cp, pnames, ptys, false)
               let p_renames = compute_param_renames(extract_raw_param_names(tokens, name_i + 3, cp))
               if p_renames.length() > 0 {
                 ctx.symtab.fn_param_renames[qual_fn] = p_renames
@@ -23815,12 +23877,13 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
                 if fn_added_g.length() > 0 {
                   ctx.symtab.blackbox_fn_type_params[fn_tok.raw] = fn_added_g
                 }
+                register_local_fn_meta_f3d2(ctx, fn_tok.raw, tokens, name_i + 1, cp, pnames, ptys, true)
               } else {
                 ctx.symtab.fn_param_types[fn_tok.raw] = pts
                 if fn_added_g.length() > 0 {
                   ctx.symtab.fn_type_params[fn_tok.raw] = fn_added_g
                 }
-                register_local_fn_meta_f3d2(ctx, fn_tok.raw, tokens, name_i + 1, cp, pnames, ptys)
+                register_local_fn_meta_f3d2(ctx, fn_tok.raw, tokens, name_i + 1, cp, pnames, ptys, false)
               }
               if p_renames.length() > 0 {
                 ctx.symtab.fn_param_renames[fn_tok.raw] = p_renames
@@ -23977,6 +24040,22 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       ctx.symtab.blackbox_colliding_privs[nm] = cand
       match ctx.symtab.blackbox_fn_param_types.get(nm) {
         Some(pts) => ctx.symtab.blackbox_fn_param_types[cand] = pts
+        None => ()
+      }
+      match ctx.symtab.blackbox_fn_raw_param_types.get(nm) {
+        Some(pts) => ctx.symtab.blackbox_fn_raw_param_types[cand] = pts
+        None => ()
+      }
+      match ctx.symtab.blackbox_fn_type_params.get(nm) {
+        Some(tps) => ctx.symtab.blackbox_fn_type_params[cand] = tps
+        None => ()
+      }
+      match ctx.symtab.blackbox_fn_labeled_params.get(nm) {
+        Some(lm) => ctx.symtab.blackbox_fn_labeled_params[cand] = lm
+        None => ()
+      }
+      match ctx.symtab.blackbox_fn_wrapped_opt_params.get(nm) {
+        Some(wm) => ctx.symtab.blackbox_fn_wrapped_opt_params[cand] = wm
         None => ()
       }
       match ctx.symtab.blackbox_fn_ret_types.get(nm) {

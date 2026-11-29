@@ -2970,6 +2970,9 @@ export function createPionRuntime(options = {}) {
       pion_ptr_read_i64, pion_ptr_write_i64,
       pion_cstr_to_str,
 
+      // Standard libc no-op stubs
+      fflush: () => 0,
+
       // Profiler window control (optional imports, zero impact on unprofiled modules)
       pion_prof_pause: () => { if (prof) prof.pause(); },
       pion_prof_resume: () => { if (prof) prof.resume(); },

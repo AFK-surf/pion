@@ -6229,4 +6229,42 @@ console.log("  val_struct_array_identity (" + mode + "/" + rtLabel + "): " + out
 done
 done
 
+cat > "$WOPT_DIR/fflush_stub.pion" << 'EOF'
+extern "C" fn c_fflush(all : UInt64) -> Int = "fflush"
+
+pub fn main(world : World) -> Int {
+  let rc = c_fflush(0UL)
+  io_println(world, "fflush_rc=" + rc.to_string())
+  rc
+}
+EOF
+FFLUSH_WASM="$WOPT_DIR/fflush_stub.wasm"
+"$PIONC" build --target wasm32 -o "$FFLUSH_WASM" "$WOPT_DIR/fflush_stub.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const wasmPath = process.argv[1];
+const rtPath = process.argv[2];
+const rtLabel = path.basename(rtPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const bytes = fs.readFileSync(wasmPath);
+const lines = [];
+const rt = createPionRuntime({
+  print: (s) => lines.push(s),
+  println: (s) => lines.push(s + "\n"),
+});
+const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+rt.bindExports(instance.exports);
+const rc = instance.exports.main(0, 0n);
+const out = lines.join("").trim();
+if ((rc | 0) !== 0 || out !== "fflush_rc=0") {
+  console.error("FAIL (" + rtLabel + "): fflush stub mismatch: rc=" + rc + " out=" + JSON.stringify(out));
+  process.exit(1);
+}
+console.log("  fflush_stub (" + rtLabel + "): " + out);
+' "$FFLUSH_WASM" "$rt_path"
+done
+
 echo "p29c_wasm32 E2E: OK"

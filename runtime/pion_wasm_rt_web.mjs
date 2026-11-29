@@ -969,6 +969,7 @@ export function createPionRuntime(opts = {}) {
       cosf: (x) => Math.fround(Math.cos(x)), tanf: (x) => Math.fround(Math.tan(x)),
       atan2f: (y, x) => Math.fround(Math.atan2(y, x)), asinf: (x) => Math.fround(Math.asin(x)),
       acosf: (x) => Math.fround(Math.acos(x)), atanf: (x) => Math.fround(Math.atan(x)),
+      fflush: () => 0,
       pion_str_from_cstr, pion_str_len, pion_str_byte_at, pion_str_concat, pion_str_concat_n,
       pion_str_eq, pion_str_cmp, pion_str_slice, pion_int_to_str, pion_uint64_to_str,
       pion_double_to_str, pion_float_to_str, pion_str_to_int, pion_str_to_double,
