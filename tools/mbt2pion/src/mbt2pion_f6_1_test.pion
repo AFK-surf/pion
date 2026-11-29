@@ -722,15 +722,27 @@ test "F6-2a R2: Category A soundness, load-order invariance, opaque catch, unann
     let out = preprocess_controlled_errors([SourceFile::{ rel_path: okc.0 + "_test.mbt", content: okc.1, is_test: true }], ds)
     assert_true(ds.length() == 0 && str_has(out[0].content, okc.2), "uncaught test-only `" + okc.0 + "` lowers cleanly to panic semantics")
   }
+  // Catchable private test bare-raise helpers MUST NOT be panic-stripped by Category A,
+  // and instead lower cleanly to exact `Result[_, MbtFailure]` + `match`.
+  let cat_a_catchable_ok : Array[(String, String, String)] = [
+    ("cat_a_postfix", "fn h(x : Int) -> Int raise { assert_eq(x, 1); x }\ntest { let _ = h(2) catch { _ => 0 } }\n", "fn h(x : Int) -> Result[Int, MbtFailure]"),
+    ("cat_a_fail_in_try", "fn h() -> Int raise { fail(\"boom\") }\ntest { let _ = try { h() } catch { _ => 0 } }\n", "fn h() -> Result[Int, MbtFailure]"),
+    ("cat_a_fail_try_q", "fn h() -> Int raise { fail(\"boom\") }\ntest { let _ = try? h() }\n", "fn h() -> Result[Int, MbtFailure]"),
+    ("cat_a_ext_try_bang", "fn h(s : String) -> Int raise { let _ = @json.parse(s); 1 }\ntest { let _ = try! h(\"1\") }\n", "fn h(s : String) -> Result[Int, MbtFailure]"),
+  ]
+  for ckc in cat_a_catchable_ok {
+    let sf = SourceFile::{ rel_path: ckc.0 + "_test.mbt", content: ckc.1, is_test: true }
+    let (_, rw_map) = preprocess_test_helper_raises_with_env([sf], default_error_lower_config(), empty_external_error_env(), [])
+    assert_true(!rw_map.contains(sf.rel_path + "::h"), "catchable `" + ckc.0 + "` MUST NOT be panic-stripped by Category A")
+    let ds : Array[Diag] = []
+    let out = preprocess_controlled_errors([sf], ds)
+    assert_true(ds.length() == 0 && str_has(out[0].content, ckc.2), "catchable `" + ckc.0 + "` lowers cleanly to Result[..., MbtFailure]: " + out[0].content)
+  }
   let cat_a_bads : Array[(String, String, Bool)] = [
-    ("cat_a_postfix", "fn h(x : Int) -> Int raise { assert_eq(x, 1); x }\ntest { let _ = h(2) catch { _ => 0 } }\n", true),
     ("cat_a_method", "struct T { x : Int }\nfn T::h(self : T) -> Unit raise { assert_eq(self.x, 1) }\ntest { T::{ x: 1 }.h() }\n", true),
     ("cat_a_fail_prod", "fn h() -> Int raise { fail(\"boom\") }\nfn main() -> Unit { let _ = h() }\n", false),
     ("cat_a_ext_prod", "fn h(s : String) -> Int raise { let _ = @json.parse(s); 1 }\nfn main() -> Unit { let _ = h(\"1\") }\n", false),
     ("cat_a_closure_prod", "fn f() -> Unit { let g = fn(x : Int) raise { let _ = x }; let _ = g(1) }\n", false),
-    ("cat_a_fail_in_try", "fn h() -> Int raise { fail(\"boom\") }\ntest { let _ = try { h() } catch { _ => 0 } }\n", true),
-    ("cat_a_fail_try_q", "fn h() -> Int raise { fail(\"boom\") }\ntest { let _ = try? h() }\n", true),
-    ("cat_a_ext_try_bang", "fn h(s : String) -> Int raise { let _ = @json.parse(s); 1 }\ntest { let _ = try! h(\"1\") }\n", true),
     ("cat_a_closure_in_try", "test { let g = fn(x : Int) raise { fail(\"x\") }; let _ = try? g(1) }\n", true),
     ("cat_a_cb_in_try", "fn run(act : (Int) -> Unit raise) -> Unit { let _ = try? act(1) }\ntest { run(fn(x) { let _ = x }) }\n", true),
     ("cat_a_pub_in_test", "pub fn h() -> Int raise { fail(\"boom\") }\ntest { let _ = h() }\n", true),
