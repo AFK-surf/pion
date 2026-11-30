@@ -9355,7 +9355,7 @@ fn qbe_try_emit_borrowed_field_chain_ext(
   if root_name == "" || fields.length() < 2 {
     return None
   }
-  let (root_slot, root_ty) : (String, Ty) = match qbe_lookup_local(g, root_name) {
+  let (root_slot, root_ty, is_const_root) : (String, Ty, Bool) = match qbe_lookup_local(g, root_name) {
     Some(loc) => {
       if loc.is_cell {
         return None
@@ -9374,11 +9374,11 @@ fn qbe_try_emit_borrowed_field_chain_ext(
           }
         }
       }
-      (loc.slot, subst_ty(loc.ty, g.cur_type_subst))
+      (loc.slot, subst_ty(loc.ty, g.cur_type_subst), false)
     }
     None =>
       match qbe_lookup_const_borrow(g, root_name) {
-        Some((csym, cty)) => (csym, cty)
+        Some((csym, cty)) => (csym, cty, true)
         None => return None
       }
   }
@@ -9396,7 +9396,7 @@ fn qbe_try_emit_borrowed_field_chain_ext(
             let mut found = false
             while fi < sinfo.field_names.length() {
               if sinfo.field_names[fi] == fname {
-                if !allow_mut_fields && sinfo.field_muts[fi] {
+                if (!allow_mut_fields || is_const_root) && sinfo.field_muts[fi] {
                   return None
                 }
                 offsets.push(fi * 8)
@@ -9604,7 +9604,7 @@ fn qbe_emit_arg_maybe_borrow_ext(
                         let mut fi = 0
                         while fi < sinfo.field_names.length() {
                           if sinfo.field_names[fi] == fname {
-                            if !sinfo.field_muts[fi] || can_borrow_arr_field {
+                            if !sinfo.field_muts[fi] {
                               let fty = if sargs.length() == 0 {
                                 sinfo.field_tys[fi]
                               } else {
@@ -9651,8 +9651,8 @@ fn qbe_emit_arg_maybe_borrow_ext(
             Some(aloc) => if !aloc.is_cell { Some(aloc.ty) } else { None }
             None =>
               match qbe_lookup_const_borrow(g, aname) {
-                Some((_, cty)) => Some(cty)
-                None => None
+                Some((_, TImmArray(elem))) => Some(TImmArray(elem))
+                _ => None
               }
           }
           match aty_opt {
@@ -9668,12 +9668,12 @@ fn qbe_emit_arg_maybe_borrow_ext(
         }
       EField(EIndex(EIdent(aname, _), idx_expr, _), fname, _) =>
         if can_borrow_arr_field && !expect_dyn {
-          let aty_opt : Option[Ty] = match qbe_lookup_local(g, aname) {
-            Some(aloc) => if !aloc.is_cell { Some(aloc.ty) } else { None }
+          let (aty_opt, is_const_arr) : (Option[Ty], Bool) = match qbe_lookup_local(g, aname) {
+            Some(aloc) => if !aloc.is_cell { (Some(aloc.ty), false) } else { (None, false) }
             None =>
               match qbe_lookup_const_borrow(g, aname) {
-                Some((_, cty)) => Some(cty)
-                None => None
+                Some((_, TImmArray(elem))) => (Some(TImmArray(elem)), true)
+                _ => (None, false)
               }
           }
           match aty_opt {
@@ -9684,15 +9684,17 @@ fn qbe_emit_arg_maybe_borrow_ext(
                   let mut fi = 0
                   while fi < sinfo.field_names.length() {
                     if sinfo.field_names[fi] == fname {
-                      match qbe_try_emit_borrowed_arr_elem(g, aname, idx_expr) {
-                        Some(ev) => {
-                          let fty = subst_ty(sinfo.field_tys[fi], subst)
-                          let fp = qbe_tmp(g)
-                          qbe_emit(g, fp + " =l add " + ev.reg + ", " + (fi * 8).to_string())
-                          let fv = qbe_load_heap_slot(g, fp, fty)
-                          return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
+                      if !is_const_arr || !sinfo.field_muts[fi] {
+                        match qbe_try_emit_borrowed_arr_elem(g, aname, idx_expr) {
+                          Some(ev) => {
+                            let fty = subst_ty(sinfo.field_tys[fi], subst)
+                            let fp = qbe_tmp(g)
+                            qbe_emit(g, fp + " =l add " + ev.reg + ", " + (fi * 8).to_string())
+                            let fv = qbe_load_heap_slot(g, fp, fty)
+                            return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
+                          }
+                          None => ()
                         }
-                        None => ()
                       }
                       break
                     }
@@ -20760,8 +20762,16 @@ fn qbe_emit_inline_closure_call(
         !qbe_stmts_assigns_ident(iclo.body, pname) &&
         qbe_ident_is_flat_field_only_stmts(iclo.body, 0, pname) {
         match args[i] {
-          EIndex(EIdent(aname, _), idx_expr, _) =>
-            if !qbe_locals_contain_name(iclo.cap_locals, aname) {
+          EIndex(EIdent(aname, _), idx_expr, _) => {
+            let can_borrow_flat_arr = match qbe_lookup_local(g, aname) {
+              Some(_) => !qbe_locals_contain_name(iclo.cap_locals, aname)
+              None =>
+                match qbe_lookup_const_borrow(g, aname) {
+                  Some((_, TImmArray(_))) => true
+                  _ => false
+                }
+            }
+            if can_borrow_flat_arr {
               match qbe_try_emit_borrowed_arr_elem(g, aname, idx_expr) {
                 Some(ev) => {
                   arg_vals.push(ev.reg)
@@ -20772,6 +20782,7 @@ fn qbe_emit_inline_closure_call(
                 None => ()
               }
             }
+          }
           _ => ()
         }
       }
@@ -21033,8 +21044,16 @@ fn qbe_emit_inline_closure_flat_struct_lit(
         !qbe_stmts_assigns_ident(iclo.body, pname) &&
         qbe_ident_is_flat_field_only_stmts(iclo.body, 0, pname) {
         match args[i] {
-          EIndex(EIdent(aname, _), idx_expr, _) =>
-            if !qbe_locals_contain_name(iclo.cap_locals, aname) {
+          EIndex(EIdent(aname, _), idx_expr, _) => {
+            let can_borrow_flat_arr = match qbe_lookup_local(g, aname) {
+              Some(_) => !qbe_locals_contain_name(iclo.cap_locals, aname)
+              None =>
+                match qbe_lookup_const_borrow(g, aname) {
+                  Some((_, TImmArray(_))) => true
+                  _ => false
+                }
+            }
+            if can_borrow_flat_arr {
               match qbe_try_emit_borrowed_arr_elem(g, aname, idx_expr) {
                 Some(ev) => {
                   arg_vals.push(ev.reg)
@@ -21045,6 +21064,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
                 None => ()
               }
             }
+          }
           _ => ()
         }
       }
@@ -39553,7 +39573,7 @@ fn qbe_emit_method_call(
         } else {
           let vloc_ok = match qbe_lookup_local(g, vname) {
             Some(vloc) => !vloc.is_cell && vloc.ref_slot == ""
-            None => qbe_lookup_const_borrow(g, vname) is Some(_)
+            None => false
           }
           vloc_ok &&
           !qbe_args_may_write_field(g, args, fname) &&

@@ -57,9 +57,20 @@ struct MutBox {
   extra : String
 }
 
+struct MutDeep {
+  mut text : String
+}
+
 struct MutHolder {
   mut arr : Array[MutBox]
   mut cur : MutBox
+  mut key_str : String
+  deep : MutDeep
+}
+
+val struct ValPt {
+  x : Int
+  y : Int
 }
 
 struct RecNode {
@@ -87,7 +98,13 @@ let g_pair : (String, Int) = ("pair_tag", 33)
 let g_mut : MutHolder = MutHolder::{
   arr: [MutBox::{ tag: 100, label: "old_arr_0", extra: "old_ext_0" }],
   cur: MutBox::{ tag: 200, label: "old_cur_lbl", extra: "old_cur_ext" },
+  key_str: "init_key",
+  deep: MutDeep::{ text: "init_deep" },
 }
+
+let g_pts : Array[ValPt] = [ValPt::{ x: 1, y: 2 }]
+
+let g_strs : Array[String] = ["init_str_0"]
 
 fn has_live_active_sub() -> Bool {
   g.active_sub >= 0 &&
@@ -282,12 +299,101 @@ fn test_mt_imm_proj(world : World) -> Int {
   if sum == 28 { 30 } else { 0 }
 }
 
+fn replace_g_mut_key(seed : Int) -> Int {
+  g_mut.key_str = "replaced_key_" + seed.to_string()
+  0
+}
+
+fn replace_g_mut_deep(seed : Int) -> String {
+  g_mut.deep.text = "replaced_deep_" + seed.to_string()
+  "orig_deep_" + seed.to_string()
+}
+
+fn replace_g_strs(seed : Int) -> String {
+  g_strs[0] = "replaced_s_" + seed.to_string()
+  "orig_s_" + seed.to_string()
+}
+
+fn realloc_g_pts(seed : Int) -> Int {
+  let mut i = 0
+  while i < 64 {
+    g_pts.push(ValPt::{ x: seed + i, y: i })
+    i = i + 1
+  }
+  5
+}
+
+fn apply_val1(f : (ValPt) -> Int) -> Int {
+  f(g_pts[0])
+}
+
+fn apply_val2(seed : Int, f : (ValPt, Int) -> Int) -> Int {
+  f(g_pts[0], realloc_g_pts(seed))
+}
+
+fn apply_val_lit(out : Array[ValPt], seed : Int, f : (ValPt, Int) -> ValPt) -> Unit {
+  out.push(f(g_pts[0], realloc_g_pts(seed)))
+}
+
+// Adversarial 3: inline closures receiving flat-POD `val struct` from mutable global `Array[ValPt]`
+// must NEVER pass interior array pointers across realloc or body overwrite.
+fn test_inline_closure_global_flat_adversarial(seed : Int) -> Int {
+  g_pts.clear()
+  g_pts.push(ValPt::{ x: 11, y: 22 })
+  let r1 = apply_val2(seed, fn(p : ValPt, k : Int) -> Int { p.x + p.y + k })
+  g_pts.clear()
+  g_pts.push(ValPt::{ x: 13, y: 24 })
+  let out : Array[ValPt] = []
+  apply_val_lit(out, seed, fn(p : ValPt, k : Int) -> ValPt { ValPt::{ x: p.x + k, y: p.y } })
+  g_pts.clear()
+  g_pts.push(ValPt::{ x: 42, y: 7 })
+  let r3 = apply_val1(fn(p : ValPt) -> Int {
+    g_pts[0] = ValPt::{ x: 99, y: 99 }
+    p.x
+  })
+  if r1 == 38 && out.length() == 1 && out[0].x == 18 && out[0].y == 24 && r3 == 42 && g_pts[0].x == 99 {
+    20
+  } else {
+    0
+  }
+}
+
+// Adversarial 4: `m.set(g_mut.key_str, f())` and `sb.write_substring(g_mut.key_str, f(), n)`
+// must retain `g_mut.key_str` across sibling argument calls that overwrite `g_mut.key_str`.
+fn test_mut_global_sibling_arg_adversarial(seed : Int) -> Int {
+  g_mut.key_str = "orig_key_" + seed.to_string()
+  let m : Map[String, Int] = Map([])
+  m.set(g_mut.key_str, replace_g_mut_key(seed))
+  let ok1 = match m.get("orig_key_" + seed.to_string()) {
+    Some(v) => v == 0
+    None => false
+  }
+  g_mut.key_str = "sub_key_" + seed.to_string()
+  let sb = StringBuilder::new()
+  sb.write_substring(g_mut.key_str, replace_g_mut_key(seed + 1), 7)
+  let ok2 = sb.to_string() == "sub_key"
+  if ok1 && ok2 { 20 } else { 0 }
+}
+
+// Adversarial 5: depth-2 global mut field chain and mutable global `Array[String]`
+// in binary `==` whose RHS mutates the LHS storage must NOT UAF.
+fn test_mut_global_chain_and_arr_eq_adversarial(seed : Int) -> Int {
+  g_mut.deep.text = "orig_deep_" + seed.to_string()
+  let ok1 = g_mut.deep.text == replace_g_mut_deep(seed)
+  g_strs[0] = "orig_s_" + seed.to_string()
+  let ok2 = g_strs[0] == replace_g_strs(seed)
+  if ok1 && ok2 { 20 } else { 0 }
+}
+
 fn main(world : World) -> Int {
   let mut total = 0
   total = total + test_global_signals()
   total = total + test_local_shadowing()
   total = total + test_heap_and_tuple_proj(1)
   total = total + test_mut_global_adversarial(7)
+  total = total + test_inline_closure_global_flat_adversarial(9)
+  total = total + test_mut_global_sibling_arg_adversarial(5)
+  total = total + test_mut_global_chain_and_arr_eq_adversarial(3)
   total = total + test_rec_walk()
   total = total + test_mt_imm_proj(world)
   io_println(world, "p139_ok:" + total.to_string())
@@ -323,7 +429,7 @@ PY
 DEV_OUT="$("$TMP_DIR/p139_dev")"
 REL_OUT="$("$TMP_DIR/p139_rel")"
 echo "p139_global_borrow_and_index_proj -> dev=$DEV_OUT release=$REL_OUT"
-[ "$DEV_OUT" = "p139_ok:145" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
+[ "$DEV_OUT" = "p139_ok:205" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan and TSan checks (fail closed when PION_REQUIRE_SANITIZERS=1).

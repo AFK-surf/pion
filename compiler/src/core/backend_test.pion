@@ -23521,6 +23521,11 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|pub struct MutHolder {
     #|  mut arr : Array[SigNode]
     #|  mut cur : SigNode
+    #|  mut key_str : String
+    #|}
+    #|pub val struct ValPt {
+    #|  x : Int
+    #|  y : Int
     #|}
     #|pub struct RecNode {
     #|  num : Int
@@ -23535,7 +23540,10 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|let g_mut : MutHolder = MutHolder::{
     #|  arr: [SigNode::{ alive: true, flags: 1, name: "m0" }],
     #|  cur: SigNode::{ alive: true, flags: 2, name: "c0" },
+    #|  key_str: "k0",
     #|}
+    #|let g_pts : Array[ValPt] = [ValPt::{ x: 1, y: 2 }]
+    #|let g_strs : Array[String] = ["s0"]
     #|pub fn has_live_active_sub() -> Bool {
     #|  g.active_sub >= 0 && g.nodes[g.active_sub].alive && (g.nodes[g.active_sub].flags & 4) == 0
     #|}
@@ -23556,11 +23564,45 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|  g_mut.cur = SigNode::{ alive: false, flags: 8, name: "c1" }
     #|  5
     #|}
+    #|fn mutate_g_mut_key() -> Int {
+    #|  g_mut.key_str = "k1"
+    #|  1
+    #|}
+    #|fn mutate_g_strs() -> String {
+    #|  g_strs[0] = "s1"
+    #|  "s0"
+    #|}
+    #|fn realloc_g_pts() -> Int {
+    #|  let mut i = 0
+    #|  while i < 64 {
+    #|    g_pts.push(ValPt::{ x: i, y: i })
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+    #|fn apply_val2(f : (ValPt, Int) -> Int) -> Int {
+    #|  f(g_pts[0], realloc_g_pts())
+    #|}
+    #|fn apply_val_lit(out : Array[ValPt], f : (ValPt, Int) -> ValPt) -> Unit {
+    #|  out.push(f(g_pts[0], realloc_g_pts()))
+    #|}
     #|pub fn mut_field_idx_with_call() -> Int {
     #|  g_mut.arr[mutate_g_mut_arr()].flags
     #|}
     #|pub fn spread_mut_field_with_call() -> SigNode {
     #|  SigNode::{ ..g_mut.cur, flags: mutate_g_mut_cur() }
+    #|}
+    #|pub fn map_set_mut_global_key(m : Map[String, Int]) -> Unit {
+    #|  m.set(g_mut.key_str, mutate_g_mut_key())
+    #|}
+    #|pub fn eq_mut_global_arr_elem() -> Bool {
+    #|  g_strs[0] == mutate_g_strs()
+    #|}
+    #|pub fn inline_clo_global_flat_call() -> Int {
+    #|  apply_val2(fn(p : ValPt, k : Int) -> Int { p.x + k })
+    #|}
+    #|pub fn inline_clo_global_flat_lit(out : Array[ValPt]) -> Unit {
+    #|  apply_val_lit(out, fn(p : ValPt, k : Int) -> ValPt { ValPt::{ x: p.x + k, y: p.y } })
     #|}
     #|pub fn rec_walk(n : Option[RecNode]) -> Int {
     #|  match n {
@@ -23612,6 +23654,22 @@ test "p139 global const borrow, heap index field projection, and compact self-re
   let f_neg_sp = j2_extract_fn(nat_ssa, "function l $pion_fn_spread_mut_field_with_call(")
   assert_true(f_neg_sp.length() > 0, nat_ssa)
   assert_true(f_neg_sp.contains("$pion_rc_inc") && f_neg_sp.contains("$pion_rc_dec"), f_neg_sp)
+  // Negative 3: `m.set(g_mut.key_str, mutate_g_mut_key())` MUST retain `g_mut.key_str`.
+  let f_neg_map = j2_extract_fn(nat_ssa, "function l $pion_fn_map_set_mut_global_key(")
+  assert_true(f_neg_map.length() > 0, nat_ssa)
+  assert_true(f_neg_map.contains("$pion_rc_inc") && f_neg_map.contains("$pion_rc_dec"), f_neg_map)
+  // Negative 4: `g_strs[0] == mutate_g_strs()` MUST retain `g_strs[0]` across RHS call.
+  let f_neg_eq = j2_extract_fn(nat_ssa, "function l $pion_fn_eq_mut_global_arr_elem(")
+  assert_true(f_neg_eq.length() > 0, nat_ssa)
+  assert_true(f_neg_eq.contains("$pion_rc_inc") && f_neg_eq.contains("$pion_rc_dec"), f_neg_eq)
+  // Negative 5: inline closure flat-POD args from mutable global `Array[ValPt]` MUST materialize
+  // (`$pion_alloc_uninit`), never pass interior array pointers across realloc/mutation.
+  let f_neg_c1 = j2_extract_fn(nat_ssa, "function w $pion_fn_inline_clo_global_flat_call(")
+  assert_true(f_neg_c1.length() > 0, nat_ssa)
+  assert_true(f_neg_c1.contains("$pion_alloc_uninit"), f_neg_c1)
+  let f_neg_c2 = j2_extract_fn(nat_ssa, "function l $pion_fn_inline_clo_global_flat_lit(")
+  assert_true(f_neg_c2.length() > 0, nat_ssa)
+  assert_true(f_neg_c2.contains("$pion_alloc_uninit"), f_neg_c2)
   // Positive 4: compact non-tail self-recursive function gets inline RC fast paths in release SSA,
   // while a cold non-recursive leaf function stays compact.
   let opt_ssa = inline_native_rc_ssa(nat_ssa)
