@@ -145,17 +145,22 @@ fn scan_pairs(lines : Array[(String, Double, Double, Double, Double)]) -> Int {
 // Adversarial UAF #1: clear array after borrowed element's last use while sub-field lives.
 fn adv_clear_after_subborrow(seed : Int) -> Int {
   let s = Style::{ pos: PosMode::Relative, ends: 3.0, come_at: 1.0, drop: true }
+  let tag = "img_" + seed.to_string()
   let n0 = TreeNode::{
     live: true, gen: seed, slot: false,
     flex: Flex::{ style: s },
-    look: Look::{ img: Some("img_" + seed.to_string()) },
+    look: Look::{ img: Some(tag) },
     kids: [], left_at: -1.0, scroll_off: None, beside: Some(seed),
   }
   let arr : Array[TreeNode] = [n0]
   let n = arr[0]
-  let fl = n.flex
+  let lk = n.look
   arr.clear()
-  if fl.style.drop && fl.style.ends > 2.0 { 11 } else { 0 }
+  // Read through runtime C `pion_str_eq` so ASan flags any freed heap read.
+  match lk.img {
+    Some(v) => if v == "img_" + seed.to_string() { 11 } else { 0 }
+    None => 0
+  }
 }
 
 // Adversarial UAF #2: mutate owner array inside `for k in n.kids`.
@@ -181,7 +186,7 @@ fn adv_mutate_owner_in_forin(seed : Int) -> Int {
 fn adv_eis_side_effect(seed : Int) -> Int {
   let arr : Array[Option[String]] = [Some("old_" + seed.to_string())]
   if arr[{ arr.clear(); arr.push(Some("fresh_" + seed.to_string())); 0 }] is Some(v) {
-    v.length()
+    if v == "fresh_" + seed.to_string() { 7 } else { 0 }
   } else {
     0
   }
@@ -205,7 +210,7 @@ fn Tree::mut_walk(self : Tree, at : Int) -> Int {
   acc
 }
 
-// Adversarial UAF #5: mutable struct field replaced mid-loop.
+// Adversarial UAF #5: mutable struct field replaced mid-loop (verified via pion_str_eq).
 struct MutListBox {
   mut items : Array[String]
 }
@@ -215,9 +220,81 @@ fn adv_mut_field_forin(seed : Int) -> Int {
   let mut total = 0
   for s in b.items {
     b.items = []
-    total = total + s.length()
+    if s == "aa_" + seed.to_string() { total = total + 4 }
+    else if s == "bbb_" + seed.to_string() { total = total + 5 }
   }
   total
+}
+
+// Adversarial UAF #6: local array mutated (`push`, `pop`, `clear`) inside `for x in local_arr`.
+fn adv_forin_local_mut(seed : Int) -> Int {
+  // Scalar elements: push inside loop must reallocate safely and preserve fixed entry length.
+  let a1 = [1, 2, 3]
+  let mut s1 = 0
+  for x in a1 {
+    s1 = s1 + x
+    a1.push(99)
+  }
+  if s1 != 6 || a1.length() != 6 { panic("forin local push int failed") }
+  // RC String elements: push inside loop must not hoist stale data ptr or borrow across realloc.
+  let a2 : Array[String] = ["p_" + seed.to_string(), "q_" + seed.to_string(), "r_" + seed.to_string()]
+  let mut hits = 0
+  for s in a2 {
+    a2.push("extra_" + seed.to_string())
+    if s == "p_" + seed.to_string() || s == "q_" + seed.to_string() || s == "r_" + seed.to_string() {
+      hits = hits + 1
+    }
+  }
+  if hits != 3 || a2.length() != 6 { panic("forin local push str failed") }
+  // RC String elements: clear/pop mid-loop on single-element array must keep `s` alive via RC.
+  let a3 : Array[String] = ["solo_" + seed.to_string()]
+  let mut ok3 = 0
+  for s in a3 {
+    a3.clear()
+    if s == "solo_" + seed.to_string() { ok3 = 1 }
+  }
+  let a4 : Array[String] = ["pop_" + seed.to_string()]
+  let mut ok4 = 0
+  for s in a4 {
+    let _ = a4.pop()
+    if s == "pop_" + seed.to_string() { ok4 = 1 }
+  }
+  if ok3 != 1 || ok4 != 1 { panic("forin local clear/pop str failed") }
+  s1 + hits + ok3 + ok4
+}
+
+// Adversarial UAF #7: chained sub-borrow `let a = h.arr[0]; let x = a[0]; h.arr = []`.
+struct NamedBox {
+  mut name : String
+}
+
+struct NestedHolder {
+  mut arr : Array[Array[NamedBox]]
+}
+
+fn adv_chained_subborrow(seed : Int) -> Int {
+  let inner : Array[NamedBox] = [NamedBox::{ name: "nest_" + seed.to_string() }]
+  let h = NestedHolder::{ arr: [inner] }
+  let a = h.arr[0]
+  let x = a[0]
+  h.arr = []
+  if x.name == "nest_" + seed.to_string() { 13 } else { 0 }
+}
+
+// Adversarial UAF #8: mutable field write through aliased struct / array element / batched reset.
+fn adv_aliased_mut_field(seed : Int) -> Int {
+  let arr : Array[NamedBox] = [NamedBox::{ name: "nb_" + seed.to_string() }]
+  let n = arr[0]
+  let k1 = n.name
+  arr[0].name = "z"
+  let r1 = if k1 == "nb_" + seed.to_string() { 1 } else { 0 }
+
+  let a = NamedBox::{ name: "na_" + seed.to_string() }
+  let b = a
+  let k2 = b.name
+  a.name = "y"
+  let r2 = if k2 == "na_" + seed.to_string() { 2 } else { 0 }
+  r1 + r2
 }
 """)
 
@@ -314,11 +391,17 @@ pub fn main(world : World) -> Int {
   let mut_tree = build_tree()
   total = total + mut_tree.mut_walk(0)
   total = total + adv_mut_field_forin(6)
+  total = total + adv_forin_local_mut(7)
+  total = total + adv_chained_subborrow(8)
+  total = total + adv_aliased_mut_field(9)
 
-  // 70-field reset test (shared ref + heap strings + None + NaN)
+  // 70-field reset test (shared ref + aliased field read before batched reset + heap strings + None + NaN)
   let shared = "shared_val_" + total.to_string()
   let r70 = make_reset70(shared, 9)
+  let r70_alias = r70
+  let keep_f3 = r70_alias.f3
   r70.reset_all()
+  if keep_f3 != "r_9_3" { panic("aliased reset70 field clobbered") }
   if r70.id != 0 || r70.nan == r70.nan || r70.f0 != "" || r70.f1 is Some(_) {
     panic("reset70 failed")
   }
@@ -395,6 +478,11 @@ case "$DEV_OUT" in
   *) echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1 ;;
 esac
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
+
+# 1b. Verify PION_J2_DISABLE=xblock_rc CLI toggle builds and matches output.
+PION_J2_DISABLE=xblock_rc "$PIONC" build --release -o "$TMP_DIR/p137_noxblk" "$TMP_DIR/p137.pion"
+NOXBLK_OUT="$("$TMP_DIR/p137_noxblk")"
+[ "$NOXBLK_OUT" = "$REL_OUT" ] || { echo "FAIL: PION_J2_DISABLE=xblock_rc output mismatch ($NOXBLK_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan and TSan checks (fail closed when PION_REQUIRE_SANITIZERS=1).
 CC_BIN="${CC:-cc}"

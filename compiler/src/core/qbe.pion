@@ -35043,7 +35043,7 @@ fn qbe_ty_has_custom_eq_resolved(
       }
       visited.set(key, true)
       match qbe_lookup_struct_info(g, sname) {
-        None => false
+        None => true
         Some(sinfo) => {
           let subst = make_subst(sinfo.decl.type_params, sargs)
           let mut fi = 0
@@ -35073,7 +35073,7 @@ fn qbe_ty_has_custom_eq_resolved(
       }
       visited.set(key, true)
       match qbe_lookup_enum_info(g, ename) {
-        None => false
+        None => true
         Some(einfo) => {
           let subst = make_subst(einfo.decl.type_params, eargs)
           let mut vi = 0
@@ -54835,6 +54835,7 @@ fn qbe_expr_has_any_mut_call(g : QbeGen, e : Expr) -> Bool {
         qbe_has_any_custom_eq(g) {
         let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
         let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+        let mut resolved_eq = false
         let mut may_c = true
         match cur_tc.let_infer.get(span_key(bin_sp) + "#eq_op") {
           Some(raw_eq_ty) => {
@@ -54845,15 +54846,16 @@ fn qbe_expr_has_any_mut_call(g : QbeGen, e : Expr) -> Bool {
             }
             let sub_eq = subst_ty(eq_ty, g.cur_type_subst)
             if !qbe_ty_has_error(sub_eq) && !qbe_ty_has_param(sub_eq) {
+              resolved_eq = true
               may_c = qbe_ty_has_custom_eq_resolved(g, sub_eq, Map([]), 0)
             }
           }
           None => ()
         }
-        if may_c {
-          qbe_eq_op_may_call_custom(g, l, r, qbe_hints_new())
+        if resolved_eq {
+          may_c
         } else {
-          false
+          qbe_eq_op_may_call_custom(g, l, r, qbe_hints_new())
         }
       } else {
         false
@@ -56653,7 +56655,6 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
           if aloc.is_cell || aloc.ref_slot != "" || g.mut_local_slots.contains(aloc.slot) {
             ""
           } else {
-          let mut has_known_owner = aloc.owned
           let mut owner_slot = aloc.slot
           let mut owner_name = aname
           if !aloc.owned {
@@ -56662,11 +56663,10 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                 if g.mut_local_slots.contains(os) {
                   return ""
                 } else {
-                  has_known_owner = true
                   owner_slot = os
                   owner_name = on
                 }
-              _ => ()
+              _ => return ""
             }
           }
           let aloc_ty = subst_ty(aloc.ty, g.cur_type_subst)
@@ -56684,8 +56684,8 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                 qbe_stmts_assigns_ident_range(stmts, idx + 1, last_use, owner_name) {
                 return ""
               }
-              let mut scope_wide_stable = has_known_owner &&
-                (owner_name == aname || !qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name))
+              let mut scope_wide_stable = owner_name == aname ||
+                !qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name)
               if !g.unfrozen_local_arrs.contains(aname) {
                 // `aname` may be aliased; while `bname` is live (up to `last_use`),
                 // reject any call that may mutate arrays or any array element assignment.
@@ -56980,9 +56980,20 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
       }
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
-          if bloc.is_cell || (!bloc.owned && !g.borrow_owner_slot.contains(bloc.slot)) {
+          if bloc.is_cell {
             ""
           } else {
+          let (os_ok, owner_slot, owner_name) = if bloc.owned {
+            (true, bloc.slot, base)
+          } else {
+            match (g.borrow_owner_slot.get(bloc.slot), g.borrow_owner_name.get(bloc.slot)) {
+              (Some(os), Some(on)) => (!g.mut_local_slots.contains(os), os, on)
+              _ => (false, "", "")
+            }
+          }
+          if !os_ok || (owner_name != base && qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name)) {
+            return ""
+          }
           match bloc.ty {
             TStruct(sname, sargs) =>
               match qbe_lookup_struct_info(g, sname) {
@@ -57004,8 +57015,8 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                         _ => ()
                       }
                       if sinfo.field_muts[fi] {
-                        if !qbe_field_base_is_stable_stmts(stmts, idx + 1, base, fname, true) ||
-                          qbe_stmts_has_any_mut_call(g, stmts, idx + 1) {
+                        if qbe_stmts_assigns_ident_from(stmts, idx + 1, base) ||
+                          qbe_stmts_may_write_field_with_bound(g, stmts, idx + 1, fname, bname) {
                           return ""
                         }
                       } else {
@@ -57041,10 +57052,7 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                       }
                       let loc = qbe_define_local(g, bname, final_ty, false)
                       qbe_store_local_slot(g, qbe_coerce_val(g, qval(fv, fty), final_ty), loc.slot, final_ty)
-                      return match g.borrow_owner_slot.get(bloc.slot) {
-                        Some(os) => os
-                        None => bloc.slot
-                      }
+                      return owner_slot
                     }
                     fi = fi + 1
                   }
@@ -57071,14 +57079,26 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
       if !qbe_ident_is_borrow_safe_stmts(g, stmts, idx + 1, bname) {
         return ""
       }
+      let mut owner_slot4 = ""
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
-          if bloc.is_cell || (!bloc.owned && !g.borrow_owner_slot.contains(bloc.slot)) {
+          if bloc.is_cell {
             return ""
+          } else if bloc.owned {
+            owner_slot4 = bloc.slot
           } else {
-            ()
+            match (g.borrow_owner_slot.get(bloc.slot), g.borrow_owner_name.get(bloc.slot)) {
+              (Some(os), Some(on)) =>
+                if g.mut_local_slots.contains(os) ||
+                  (on != base && qbe_stmts_assigns_ident_from(stmts, idx + 1, on)) {
+                  return ""
+                } else {
+                  owner_slot4 = os
+                }
+              _ => return ""
+            }
           }
-        None => ()
+        None => return ""
       }
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
@@ -57128,10 +57148,7 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                                   let fv = qbe_load_heap_slot(g, fp2, fty)
                                   let loc = qbe_define_local(g, bname, final_ty, false)
                                   qbe_store_local_slot(g, qbe_coerce_val(g, qval(fv, fty), final_ty), loc.slot, final_ty)
-                                  return match g.borrow_owner_slot.get(bloc.slot) {
-                                    Some(os) => os
-                                    None => bloc.slot
-                                  }
+                                  return owner_slot4
                                 }
                                 fi2 = fi2 + 1
                               }
@@ -65556,6 +65573,10 @@ fn qbe_emit_stmt(
                       }
                     }
                     if direct_owner && !qbe_stmts_assigns_ident_from(body, 0, aname) {
+                      // `@pion_fa_*` aliases `aname` for the loop duration; drop unique-local
+                      // status so loop hoisting / push promotion see mutations via `aname`.
+                      g.unfrozen_local_arrs.remove(aname)
+                      qbe_invalidate_known_min_len_if_dyn(g, aname)
                       let r = qbe_load_local_slot(g, aloc.slot, aloc_ty)
                       av = qval(r, aloc_ty)
                       for_iter_borrowed = true
@@ -65601,7 +65622,17 @@ fn qbe_emit_stmt(
                                     let root_stable = if bloc.owned || os == bloc.slot {
                                       true
                                     } else {
-                                      let bhints = QbeProbeHints::{ names: [var_name], tys: [elem] }
+                                      let bnames : Array[String] = []
+                                      let btys : Array[Ty] = []
+                                      if user_idx_name != "" && user_idx_name != "_" && user_idx_name != var_name {
+                                        bnames.push(user_idx_name)
+                                        btys.push(TInt)
+                                      }
+                                      if var_name != "" && var_name != "_" {
+                                        bnames.push(var_name)
+                                        btys.push(elem)
+                                      }
+                                      let bhints = QbeProbeHints::{ names: bnames, tys: btys }
                                       qbe_no_aliasing_calls_stmts(g, body, "", bhints) &&
                                       !qbe_stmts_has_other_arr_elem_assign(body)
                                     }

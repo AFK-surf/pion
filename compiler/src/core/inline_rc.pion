@@ -2999,7 +2999,23 @@ fn irc_cancel_xblock_rc(
     return fn_lines
   }
   let n = fn_lines.length()
-  if n == 0 || !irc_has_rc_call(fn_lines) {
+  if n == 0 {
+    return fn_lines
+  }
+  let mut has_inc = false
+  let mut has_dec = false
+  let mut scan_i = 0
+  while scan_i < n && !(has_inc && has_dec) {
+    let sl = fn_lines[scan_i]
+    let p0 = irc_first_non_ws(sl)
+    if irc_slice_starts_with(sl, p0, sl.length(), "call $pion_rc_inc(") {
+      has_inc = true
+    } else if irc_slice_starts_with(sl, p0, sl.length(), "call $pion_rc_dec(") {
+      has_dec = true
+    }
+    scan_i = scan_i + 1
+  }
+  if !has_inc || !has_dec {
     return fn_lines
   }
   let allow_safe_load = (disable_mask & 4) == 0
@@ -3118,6 +3134,13 @@ fn irc_cancel_xblock_rc(
   let deleted : Array[Bool] = Array::make(n, false)
   let mut any_deleted = false
   let empty_blk : Map[String, Int] = Map::new()
+  // Lazy-cached trap-block classification (-1 = unknown, 0 = non-trap, 1 = trap)
+  // and flat stamp-indexed BFS tables so each `inc` allocates zero Maps for CFG traversal.
+  let trap_blk : Array[Int] = Array::make(nblk, -1)
+  let in_preds_arr : Array[Int] = Array::make(nblk, 0)
+  let in_preds_stamp : Array[Int] = Array::make(nblk, 0)
+  let disc_stamp : Array[Int] = Array::make(nblk, 0)
+  let mut cur_stamp = 0
 
   // Walk blocks in reverse order so inner RC pairs cancel before outer ones.
   let mut bi = nblk - 1
@@ -3219,10 +3242,11 @@ fn irc_cancel_xblock_rc(
                 any_deleted = true
               } else if ok {
                 // Explore strictly-forward dominated sub-CFG (<= 32 blocks).
-                let in_preds : Map[Int, Int] = Map::new()
+                cur_stamp = cur_stamp + 1
+                let st = cur_stamp
                 let pending : Array[Int] = []
-                let discovered : Map[Int, Bool] = Map::new()
                 let matched_decs : Array[Int] = []
+                let mut disc_count = 0
                 let adj0 = cfg.succs[bi]
                 if adj0.length() == 0 {
                   ok = false
@@ -3233,13 +3257,15 @@ fn irc_cancel_xblock_rc(
                   if s <= bi {
                     ok = false
                   } else {
-                    let prev = match in_preds.get(s) {
-                      Some(c) => c
-                      None => 0
+                    if in_preds_stamp[s] != st {
+                      in_preds_stamp[s] = st
+                      in_preds_arr[s] = 1
+                    } else {
+                      in_preds_arr[s] = in_preds_arr[s] + 1
                     }
-                    in_preds.set(s, prev + 1)
-                    if !discovered.contains(s) {
-                      discovered.set(s, true)
+                    if disc_stamp[s] != st {
+                      disc_stamp[s] = st
+                      disc_count = disc_count + 1
                       pending.push(s)
                     }
                   }
@@ -3265,10 +3291,7 @@ fn irc_cancel_xblock_rc(
                     ok = false
                     break
                   }
-                  let inp = match in_preds.get(u) {
-                    Some(c) => c
-                    None => 0
-                  }
+                  let inp = if in_preds_stamp[u] == st { in_preds_arr[u] } else { 0 }
                   if inp != cfg.pred_count[u] {
                     // External predecessor outside b_inc's dominated region.
                     ok = false
@@ -3277,7 +3300,10 @@ fn irc_cancel_xblock_rc(
                   let ubs = cfg.blk_starts[u]
                   let ube = cfg.blk_ends[u]
                   let uti = cfg.term_idx[u]
-                  if irc_is_trap_block(fn_lines, ubs, ube, safe_load_addrs, allow_safe_load) {
+                  if trap_blk[u] < 0 {
+                    trap_blk[u] = if irc_is_trap_block(fn_lines, ubs, ube, safe_load_addrs, allow_safe_load) { 1 } else { 0 }
+                  }
+                  if trap_blk[u] == 1 {
                     continue
                   }
                   let mut found_dec = false
@@ -3365,17 +3391,19 @@ fn irc_cancel_xblock_rc(
                         ok = false
                         break
                       }
-                      let prev = match in_preds.get(s) {
-                        Some(c) => c
-                        None => 0
+                      if in_preds_stamp[s] != st {
+                        in_preds_stamp[s] = st
+                        in_preds_arr[s] = 1
+                      } else {
+                        in_preds_arr[s] = in_preds_arr[s] + 1
                       }
-                      in_preds.set(s, prev + 1)
-                      if !discovered.contains(s) {
-                        if discovered.length() >= 32 {
+                      if disc_stamp[s] != st {
+                        if disc_count >= 32 {
                           ok = false
                           break
                         }
-                        discovered.set(s, true)
+                        disc_stamp[s] = st
+                        disc_count = disc_count + 1
                         pending.push(s)
                       }
                       uei = uei + 1
