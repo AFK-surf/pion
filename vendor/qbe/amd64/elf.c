@@ -1587,6 +1587,21 @@ emitins(Ins i, EF *e)
 			break;
 		}
 		if (isfp) {
+			if (t0 == RCon) {
+				Con *c = &e->fn->con[i.arg[0].val];
+				assert(c->type == CBits
+					&& (i.cls == Kd ? c->bits.i == 0
+					                : (uint32_t)c->bits.i == 0));
+				if (isreg(i.to)) {
+					assert(is_xmm(i.to.val));
+					uint8_t d = hw_reg(i.to.val);
+					emit_modrm(0, 0, 0, 0x0f, 0x57, d, rm_reg(d), 0, 0);
+				} else {
+					RmOp d = ref_to_rm(i.to, 0, e);
+					emit_modrm(0, i.cls == Kd ? 1 : 0, 0, 0xc7, -1, 0, d, 4, 0);
+				}
+				break;
+			}
 			uint8_t pfx = (i.cls == Kd) ? 0xf2 : 0xf3;
 			if (isreg(i.to)) {
 				assert(is_xmm(i.to.val));
@@ -1906,11 +1921,13 @@ emitjtbl(Blk *b, EF *e)
  *    none.  When the lea rewrite below replaces an Oadd it writes nothing,
  *    but it only fires when flags are already dead after it, so "dead
  *    before" stays true either way.
- *  - Onop/Odbgloc/Ocopy/Oaddr/loads/stores read no flags (Oaddr's SExtThr
- *    add may write them), so dead-after implies dead-before.
- *  - Everything else (setcc, cmov, shifts, swaps, ...) is unknown: live.
- * Block exits: only ret (ABI) and ud2 kill flags; every jump, including a
- * plain Jjmp, is treated as live, since successors are not analysed. */
+ *  - Onop/Odbgloc/Ocopy/Oaddr/Ocast/Oswap/SSE-converts/loads/stores/exts
+ *    read no arithmetic flags (Oaddr's SExtThr add may write them), so
+ *    dead-after implies dead-before.
+ *  - Everything else (setcc, cmov, shifts, ...) is unknown: live.
+ * Block exits: only Jjf* conditional jumps read arithmetic flags; Jret0,
+ * Jhlt, Jjmp (QBE never carries CPU flags across blocks), and Jjtbl
+ * (starts with cmpl) all kill flags. */
 static int
 flags_dead_before(Ins *i, int after)
 {
@@ -1920,9 +1937,11 @@ flags_dead_before(Ins *i, int after)
 	case Oadd: case Osub: case Oand: case Oor: case Oxor:
 		return !KBASE(i->cls) || after;
 	case Onop: case Odbgloc: case Ocopy: case Oaddr:
+	case Ocast: case Oswap: case Oswtof: case Osltof:
+	case Ostosi: case Odtosi: case Oexts: case Otruncd: case Osqrt:
 		return after;
 	default:
-		return (isload(i->op) || isstore(i->op)) ? after : 0;
+		return (isload(i->op) || isstore(i->op) || isext(i->op)) ? after : 0;
 	}
 }
 
@@ -2171,7 +2190,8 @@ amd64_elf_fn(Fn *fn)
 		e.grouped_cvt = amd64_grouped_cvt(b);
 		/* dead[n]: arithmetic flags dead just before b->ins[n]. */
 		uint8_t *dead = emalloc(b->nins + 1);
-		dead[b->nins] = b->jmp.type == Jret0 || b->jmp.type == Jhlt;
+		dead[b->nins] = b->jmp.type == Jret0 || b->jmp.type == Jhlt
+			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl;
 		for (uint n = b->nins; n > 0; n--)
 			dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
 		for (uint n = 0; n < b->nins; n++) {

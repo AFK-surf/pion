@@ -344,7 +344,8 @@ schedins(Fn *fn, Blk *b, Ins *i, Ins **pvins, uint *pnins)
 			schedins(fn, b, t->def, pvins, pnins);
 		}
 	for (i=i0; i<i1; i++) {
-		addins(pvins, pnins, i);
+		if (i->op != Onop)
+			addins(pvins, pnins, i);
 		*i = (Ins){.op = Onop};
 	}
 	return i1;
@@ -363,6 +364,40 @@ schedblk(Fn *fn)
 		nins = 0;
 		for (i=b->ins; i<&b->ins[b->nins];)
 			i = schedins(fn, b, i, &vins, &nins);
+		if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp
+		&& b->jmp.arg.val >= Tmp0 && nins >= 2
+		&& fn->tmp[b->jmp.arg.val].nuse == 1) {
+			uint k;
+			int dk, dc;
+			for (k = nins; k-- > 0;)
+				if (req(vins[k].to, b->jmp.arg)) {
+					Ins cand = vins[k];
+					if (k + 1 < nins
+					&& !pinned_fn(fn, &cand)
+					&& ((iscmp(cand.op, &dk, &dc)
+					     && dc != NCmpI+Cfeq
+					     && dc != NCmpI+Cfne)
+					    || cand.op == Oand)
+					&& !isreg(cand.to)
+					&& !isreg(cand.arg[0])
+					&& !isreg(cand.arg[1])) {
+						uint j;
+						int used = 0;
+						for (j = k + 1; j < nins; j++)
+							if (vins[j].op == Ocall
+							|| req(vins[j].arg[0], cand.to)
+							|| req(vins[j].arg[1], cand.to)) {
+								used = 1;
+								break;
+							}
+						if (!used) {
+							memmove(&vins[k], &vins[k+1], (nins - 1 - k) * sizeof vins[0]);
+							vins[nins - 1] = cand;
+						}
+					}
+					break;
+				}
+		}
 		idup(b, vins, nins);
 	}
 	vfree(vins);
@@ -500,6 +535,30 @@ sink(Fn *fn)
 	addgcmins(fn, curi, &insb[NIns] - curi);
 }
 
+static void
+elimsunk(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	int changed;
+
+	do {
+		changed = 0;
+		for (b=fn->start; b; b=b->link)
+			for (i=b->ins; i<&b->ins[b->nins]; i++)
+				if (i->op != Onop
+				&& !pinned_fn(fn, i)
+				&& rtype(i->to) == RTmp
+				&& i->to.val >= Tmp0
+				&& fn->tmp[i->to.val].nuse == 0) {
+					*i = (Ins){.op = Onop};
+					changed = 1;
+				}
+		if (changed)
+			filluse(fn);
+	} while (changed);
+}
+
 /* requires use dom
  * maintains rpo pred dom
  * breaks use
@@ -527,6 +586,7 @@ gcm(Fn *fn)
 	curi = &insb[NIns];
 	sink(fn);
 	filluse(fn);
+	elimsunk(fn);
 	schedblk(fn);
 	for (Blk *b = fn->start; b; b = b->link)
 		groupconverts(b);

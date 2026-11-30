@@ -26,8 +26,8 @@
 #      assembled text byte for byte (relocated fields compared as relocations),
 #      or as canonical instruction streams where the pre-existing --obj-only
 #      loop-header NOP padding spelling differs (emit.c now shares elf.c's
-#      flags-dead mov+add -> lea rewrite, so nine9, twophi and callbody are
-#      byte-identical);
+#      flags-dead mov+add -> lea rewrite, so twophi and callbody are
+#      byte-identical; divbody, nine9 and varstart differ only in NOP padding);
 #      the 13 fully expanded functions have no backward branch, the others
 #      exactly one.
 #   4. benchmarks/pion/fannkuchredux.pion dev and --release print the C
@@ -333,7 +333,7 @@ for n in sorted(a):
 LOOPFREE = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5', 'extuw3',
             'once1', 'eight8', 'long7', 'alias6', 'nested']
 need(not set(LOOPFREE) & set(rewritten), f"expanded functions differ: {sorted(set(LOOPFREE) & set(rewritten))}")
-need(sorted(rewritten) == ['multi', 'overbudget', 'varstart'], f"unexpected canonical-only set {rewritten}")
+need(sorted(rewritten) == ['divbody', 'nine9', 'varstart'], f"unexpected canonical-only set {rewritten}")
 print(f"p117 --obj == as: {len(a)} function sections ({total} bytes, {nrel} relocations): {exact} byte-identical, "
       f"{len(rewritten)} equal up to NOP padding / the --obj lea rewrite ({', '.join(rewritten) or '-'})")
 PYEOF

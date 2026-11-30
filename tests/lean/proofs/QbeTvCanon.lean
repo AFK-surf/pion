@@ -1519,6 +1519,75 @@ theorem rc_cne0 {x y : BitVec 64} (hy : maskC .W y = 0) (hx : x.toNat < 2) (hxm 
     · right; apply BitVec.eq_of_toNat_eq; simp; omega
   rcases this with rfl | rfl <;> decide
 
+theorem extS32_maskW (x : BitVec 64) : extS 32 (maskC .W x) = extS 32 x := by
+  simp only [extS, maskC]
+  congr 1
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [zx32, lo32, hi]
+
+theorem extS32_idem (x : BitVec 64) : extS 32 (extS 32 x) = extS 32 x := by
+  rw [← extS32_maskW (extS 32 x), maskW_extS32, extS32_maskW]
+
+theorem extU32_eq_maskW (x : BitVec 64) : extU 32 x = maskC .W x := rfl
+
+theorem rc_ceq_extuw_oor {cls : Cls} {x y : BitVec 64} (hy : 4294967295 < y.toNat) :
+    evalBin cls (.CEq .L) (extU 32 x) y = some 0 := by
+  have hlt : (extU 32 x).toNat < 2 ^ 32 := extU_lt 32 (by norm_num) x
+  have hne : extU 32 x ≠ y := by intro h; rw [h] at hlt; omega
+  simp [evalBin, maskC, b2v, hne]
+
+theorem rc_cne_extuw_oor {cls : Cls} {x y : BitVec 64} (hy : 4294967295 < y.toNat) :
+    evalBin cls (.CNe .L) (extU 32 x) y = some 1 := by
+  have hlt : (extU 32 x).toNat < 2 ^ 32 := extU_lt 32 (by norm_num) x
+  have hne : extU 32 x ≠ y := by intro h; rw [h] at hlt; omega
+  simp [evalBin, maskC, b2v, hne]
+
+theorem rc_ceq_extuw_in {cls : Cls} {x y : BitVec 64} (hy : ¬ 4294967295 < y.toNat) :
+    evalBin cls (.CEq .L) (extU 32 x) y = evalBin cls (.CEq .W) x (maskC .W y) := by
+  have hL : ∀ z : BitVec 64, maskC .L z = z := fun _ => rfl
+  have hym : maskC .W y = y := extU_of_lt 32 (by norm_num) y (by omega)
+  simp only [evalBin, hL, extU32_eq_maskW, hym]
+
+theorem rc_cne_extuw_in {cls : Cls} {x y : BitVec 64} (hy : ¬ 4294967295 < y.toNat) :
+    evalBin cls (.CNe .L) (extU 32 x) y = evalBin cls (.CNe .W) x (maskC .W y) := by
+  have hL : ∀ z : BitVec 64, maskC .L z = z := fun _ => rfl
+  have hym : maskC .W y = y := extU_of_lt 32 (by norm_num) y (by omega)
+  simp only [evalBin, hL, extU32_eq_maskW, hym]
+
+theorem rc_ceq_extsw_oor {cls : Cls} {x y : BitVec 64} (hy : extS 32 y ≠ y) :
+    evalBin cls (.CEq .L) (extS 32 x) y = some 0 := by
+  have hne : extS 32 x ≠ y := fun h => hy (by rw [← h, extS32_idem])
+  simp [evalBin, maskC, b2v, hne]
+
+theorem rc_cne_extsw_oor {cls : Cls} {x y : BitVec 64} (hy : extS 32 y ≠ y) :
+    evalBin cls (.CNe .L) (extS 32 x) y = some 1 := by
+  have hne : extS 32 x ≠ y := fun h => hy (by rw [← h, extS32_idem])
+  simp [evalBin, maskC, b2v, hne]
+
+theorem u64_gt_iff (a b : Std.U64) : a > b ↔ b.bv.toNat < a.bv.toNat := Iff.rfl
+
+theorem rc_ceq_extsw_in {cls : Cls} {x y : BitVec 64} (hy : extS 32 y = y) :
+    evalBin cls (.CEq .L) (extS 32 x) y = evalBin cls (.CEq .W) x (maskC .W y) := by
+  have hL : ∀ z : BitVec 64, maskC .L z = z := fun _ => rfl
+  simp only [evalBin, maskC_idem, hL]
+  congr 2
+  apply decide_eq_decide.2
+  constructor
+  · intro h; have := congrArg (maskC .W) h; rw [maskW_extS32] at this; exact this
+  · intro h; rw [← extS32_maskW x, h, extS32_maskW y, hy]
+
+theorem rc_cne_extsw_in {cls : Cls} {x y : BitVec 64} (hy : extS 32 y = y) :
+    evalBin cls (.CNe .L) (extS 32 x) y = evalBin cls (.CNe .W) x (maskC .W y) := by
+  have hL : ∀ z : BitVec 64, maskC .L z = z := fun _ => rfl
+  simp only [evalBin, maskC_idem, hL]
+  congr 2
+  apply decide_eq_decide.2
+  simp only [ne_eq, not_iff_not]
+  constructor
+  · intro h; have := congrArg (maskC .W) h; rw [maskW_extS32] at this; exact this
+  · intro h; rw [← extS32_maskW x, h, extS32_maskW y, hy]
+
 theorem kv_bv (k : Std.I32) (h0 : 0 ≤ k.val) (h1 : k.val < 64) :
     (Pion.I64.reinterpret_as_uint64 (Pion.I32.to_int64 k)).bv = BitVec.ofNat 64 k.val.toNat := by
   apply BitVec.eq_of_toInt_eq
@@ -2197,7 +2266,93 @@ theorem vg_canon_bin_motive (cls : Cls) : BinMotive1 cls (fun vg => vg_canon_bin
             have := ok_inj' ht
             subst this
             cases htt
-        · exact Or.inl (ok_inj' hs').symm
+        · obtain ⟨t4, ht4, hs'⟩ := bind_eq_ok hs'
+          split at hs'
+          · rename_i ht4t
+            by_cases hcL : (c == Cls.L) = true
+            · simp only [hcL, ↓reduceIte] at ht4
+              have hcL' : c = .L := beq_iff_eq.1 hcL
+              subst hcL'
+              obtain ⟨tv, htv, ht4⟩ := bind_eq_ok ht4
+              have := ok_inj' ht4; subst this; subst ht4t
+              obtain ⟨hv1, hv2⟩ := vg_valid_ok htv
+              have hl := hv2 rfl
+              simp only [nodes_get_eq hva, bind_ok] at hs'
+              have hnode := valid_nodeAt hva
+              generalize vg.nodes.val[a.val.toNat]'hva.2 = nd at hs' hnode
+              cases nd with
+              | SUn c2 op2 x =>
+                cases c2 with
+                | W => exact Or.inl (ok_inj' hs').symm
+                | L =>
+                  cases op2 with
+                  | ExtUW =>
+                    have hvx := child_un hd hnode
+                    simp only [vg_cls_eq hl, bind_ok] at hs'
+                    split at hs'
+                    · rename_i hcx
+                      simp only [maskC, u64_gt_iff, u64_mk_bv] at hs'
+                      by_cases hoor : 4294967295 < y0.bv.toNat
+                      · simp only [show (4294967295#u64).bv.toNat = 4294967295 from rfl, hoor, ↓reduceIte] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r1, vg1⟩ := q1
+                        refine Or.inr ⟨_, (ok_inj' hs').symm, hkon cls _ _ hq1 (fun env v hv => ?_)⟩
+                        rw [hevb, evI_node hd env hnode] at hv
+                        simp only [evalNode, evalUn, maskC] at hv
+                        rw [rc_ceq_extuw_oor hoor] at hv
+                        rw [← Option.some.inj hv]; cases cls <;> decide
+                      · simp only [show (4294967295#u64).bv.toNat = 4294967295 from rfl, hoor, ↓reduceIte] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨yw, vg1⟩ := q1
+                        obtain ⟨q2, hq2, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r2, vg2⟩ := q2
+                        obtain ⟨e1, d1, vyw, _, _, evyw⟩ := konst_facts hd hq1
+                        have hok2 : BinArgOK vg1 cls (.CEq .W) x yw := by simp [BinArgOK, isCmp]
+                        have hr := ih1 vg1 (.CEq .W) x yw _ hq2 d1 (extends_valid e1 hvx) vyw hok2
+                        refine Or.inr ⟨_, (ok_inj' hs').symm,
+                          ⟨vg_extends_trans e1 hr.1, hr.2.1, fun _ => ⟨hr.2.2.1, hr.2.2.2.1, fun env v hv => ?_⟩⟩⟩
+                        apply hr.2.2.2.2 env v
+                        rw [extends_evI e1 env hvx, evyw, ← hv, hevb, evI_node hd env hnode]
+                        simp only [evalNode, evalUn, maskC, u64_mk_bv]
+                        exact (rc_ceq_extuw_in hoor).symm
+                    · exact Or.inl (ok_inj' hs').symm
+                  | ExtSW =>
+                    have hvx := child_un hd hnode
+                    simp only [vg_cls_eq hl, bind_ok] at hs'
+                    split at hs'
+                    · rename_i hcx
+                      simp only [maskC, sext32_spec, bind_ok] at hs'
+                      simp only [u64_ne] at hs'
+                      by_cases hoor : extS 32 y0.bv ≠ y0.bv
+                      · rw [if_pos hoor] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r1, vg1⟩ := q1
+                        refine Or.inr ⟨_, (ok_inj' hs').symm, hkon cls _ _ hq1 (fun env v hv => ?_)⟩
+                        rw [hevb, evI_node hd env hnode] at hv
+                        simp only [evalNode, evalUn, maskC] at hv
+                        rw [rc_ceq_extsw_oor hoor] at hv
+                        rw [← Option.some.inj hv]; cases cls <;> decide
+                      · rw [if_neg hoor] at hs'
+                        have hin' : extS 32 y0.bv = y0.bv := not_not.1 hoor
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨yw, vg1⟩ := q1
+                        obtain ⟨q2, hq2, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r2, vg2⟩ := q2
+                        obtain ⟨e1, d1, vyw, _, _, evyw⟩ := konst_facts hd hq1
+                        have hok2 : BinArgOK vg1 cls (.CEq .W) x yw := by simp [BinArgOK, isCmp]
+                        have hr := ih1 vg1 (.CEq .W) x yw _ hq2 d1 (extends_valid e1 hvx) vyw hok2
+                        refine Or.inr ⟨_, (ok_inj' hs').symm,
+                          ⟨vg_extends_trans e1 hr.1, hr.2.1, fun _ => ⟨hr.2.2.1, hr.2.2.2.1, fun env v hv => ?_⟩⟩⟩
+                        apply hr.2.2.2.2 env v
+                        rw [extends_evI e1 env hvx, evyw, ← hv, hevb, evI_node hd env hnode]
+                        simp only [evalNode, evalUn, maskC, u64_mk_bv]
+                        exact (rc_ceq_extsw_in hin').symm
+                    · exact Or.inl (ok_inj' hs').symm
+                  | _ => exact Or.inl (ok_inj' hs').symm
+              | _ => exact Or.inl (ok_inj' hs').symm
+            · simp only [hcL, Bool.false_eq_true, ↓reduceIte] at ht4
+              have := ok_inj' ht4; subst this; cases ht4t
+          · exact Or.inl (ok_inj' hs').symm
       case CNe c =>
         simp only [argCls1] at hs
         obtain ⟨t, ht, hs'⟩ := bind_eq_ok hs
@@ -2223,7 +2378,93 @@ theorem vg_canon_bin_motive (cls : Cls) : BinMotive1 cls (fun vg => vg_canon_bin
             have := ok_inj' ht
             subst this
             cases htt
-        · exact Or.inl (ok_inj' hs').symm
+        · obtain ⟨t4, ht4, hs'⟩ := bind_eq_ok hs'
+          split at hs'
+          · rename_i ht4t
+            by_cases hcL : (c == Cls.L) = true
+            · simp only [hcL, ↓reduceIte] at ht4
+              have hcL' : c = .L := beq_iff_eq.1 hcL
+              subst hcL'
+              obtain ⟨tv, htv, ht4⟩ := bind_eq_ok ht4
+              have := ok_inj' ht4; subst this; subst ht4t
+              obtain ⟨hv1, hv2⟩ := vg_valid_ok htv
+              have hl := hv2 rfl
+              simp only [nodes_get_eq hva, bind_ok] at hs'
+              have hnode := valid_nodeAt hva
+              generalize vg.nodes.val[a.val.toNat]'hva.2 = nd at hs' hnode
+              cases nd with
+              | SUn c2 op2 x =>
+                cases c2 with
+                | W => exact Or.inl (ok_inj' hs').symm
+                | L =>
+                  cases op2 with
+                  | ExtUW =>
+                    have hvx := child_un hd hnode
+                    simp only [vg_cls_eq hl, bind_ok] at hs'
+                    split at hs'
+                    · rename_i hcx
+                      simp only [maskC, u64_gt_iff, u64_mk_bv] at hs'
+                      by_cases hoor : 4294967295 < y0.bv.toNat
+                      · simp only [show (4294967295#u64).bv.toNat = 4294967295 from rfl, hoor, ↓reduceIte] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r1, vg1⟩ := q1
+                        refine Or.inr ⟨_, (ok_inj' hs').symm, hkon cls _ _ hq1 (fun env v hv => ?_)⟩
+                        rw [hevb, evI_node hd env hnode] at hv
+                        simp only [evalNode, evalUn, maskC] at hv
+                        rw [rc_cne_extuw_oor hoor] at hv
+                        rw [← Option.some.inj hv]; cases cls <;> decide
+                      · simp only [show (4294967295#u64).bv.toNat = 4294967295 from rfl, hoor, ↓reduceIte] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨yw, vg1⟩ := q1
+                        obtain ⟨q2, hq2, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r2, vg2⟩ := q2
+                        obtain ⟨e1, d1, vyw, _, _, evyw⟩ := konst_facts hd hq1
+                        have hok2 : BinArgOK vg1 cls (.CNe .W) x yw := by simp [BinArgOK, isCmp]
+                        have hr := ih1 vg1 (.CNe .W) x yw _ hq2 d1 (extends_valid e1 hvx) vyw hok2
+                        refine Or.inr ⟨_, (ok_inj' hs').symm,
+                          ⟨vg_extends_trans e1 hr.1, hr.2.1, fun _ => ⟨hr.2.2.1, hr.2.2.2.1, fun env v hv => ?_⟩⟩⟩
+                        apply hr.2.2.2.2 env v
+                        rw [extends_evI e1 env hvx, evyw, ← hv, hevb, evI_node hd env hnode]
+                        simp only [evalNode, evalUn, maskC, u64_mk_bv]
+                        exact (rc_cne_extuw_in hoor).symm
+                    · exact Or.inl (ok_inj' hs').symm
+                  | ExtSW =>
+                    have hvx := child_un hd hnode
+                    simp only [vg_cls_eq hl, bind_ok] at hs'
+                    split at hs'
+                    · rename_i hcx
+                      simp only [maskC, sext32_spec, bind_ok] at hs'
+                      simp only [u64_ne] at hs'
+                      by_cases hoor : extS 32 y0.bv ≠ y0.bv
+                      · rw [if_pos hoor] at hs'
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r1, vg1⟩ := q1
+                        refine Or.inr ⟨_, (ok_inj' hs').symm, hkon cls _ _ hq1 (fun env v hv => ?_)⟩
+                        rw [hevb, evI_node hd env hnode] at hv
+                        simp only [evalNode, evalUn, maskC] at hv
+                        rw [rc_cne_extsw_oor hoor] at hv
+                        rw [← Option.some.inj hv]; cases cls <;> decide
+                      · rw [if_neg hoor] at hs'
+                        have hin' : extS 32 y0.bv = y0.bv := not_not.1 hoor
+                        obtain ⟨q1, hq1, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨yw, vg1⟩ := q1
+                        obtain ⟨q2, hq2, hs'⟩ := bind_eq_ok hs'
+                        obtain ⟨r2, vg2⟩ := q2
+                        obtain ⟨e1, d1, vyw, _, _, evyw⟩ := konst_facts hd hq1
+                        have hok2 : BinArgOK vg1 cls (.CNe .W) x yw := by simp [BinArgOK, isCmp]
+                        have hr := ih1 vg1 (.CNe .W) x yw _ hq2 d1 (extends_valid e1 hvx) vyw hok2
+                        refine Or.inr ⟨_, (ok_inj' hs').symm,
+                          ⟨vg_extends_trans e1 hr.1, hr.2.1, fun _ => ⟨hr.2.2.1, hr.2.2.2.1, fun env v hv => ?_⟩⟩⟩
+                        apply hr.2.2.2.2 env v
+                        rw [extends_evI e1 env hvx, evyw, ← hv, hevb, evI_node hd env hnode]
+                        simp only [evalNode, evalUn, maskC, u64_mk_bv]
+                        exact (rc_cne_extsw_in hin').symm
+                    · exact Or.inl (ok_inj' hs').symm
+                  | _ => exact Or.inl (ok_inj' hs').symm
+              | _ => exact Or.inl (ok_inj' hs').symm
+            · simp only [hcL, Bool.false_eq_true, ↓reduceIte] at ht4
+              have := ok_inj' ht4; subst this; cases ht4t
+          · exact Or.inl (ok_inj' hs').symm
       all_goals exact Or.inl (ok_inj' hs).symm
     rcases hcase with rfl | ⟨q, rfl, hq⟩
     · -- 7. `(x op c1) op c2` is `x op (c1 op c2)`

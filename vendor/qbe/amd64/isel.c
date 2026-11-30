@@ -85,6 +85,11 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 	s = rslot(r0, fn);
 	op = i ? i->op : Ocopy;
 	if (KBASE(k) == 1 && rtype(r0) == RCon) {
+		if (op == Ocopy
+		&& fn->con[r0.val].type == CBits
+		&& (k == Kd ? fn->con[r0.val].bits.i == 0
+		            : (uint32_t)fn->con[r0.val].bits.i == 0))
+			return;
 		/* load floating points from memory
 		 * slots, they can't be used as
 		 * immediates
@@ -670,10 +675,10 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 	Other:
 		/* since flags are not tracked in liveness,
 		 * the result of the flag-setting instruction
-		 * has to be marked as live
+		 * has to be marked as live (other uses may
+		 * become dead later during isel)
 		 */
-		if (t->nuse == 1)
-			gencpy = 1;
+		gencpy = 1;
 	}
 	/* generate conditional moves */
 	for (isel1=i; isel0<isel1; --isel1) {
@@ -753,10 +758,10 @@ seljmp(Blk *b, Fn *fn)
 	else {
 		/* since flags are not tracked in liveness,
 		 * the result of the flag-setting instruction
-		 * has to be marked as live
+		 * has to be marked as live (other uses may
+		 * become dead later during isel)
 		 */
-		if (t->nuse == 1)
-			emit(Ocopy, Kw, R, r, R);
+		emit(Ocopy, Kw, R, r, R);
 		b->jmp.type = Jjf + Cine;
 	}
 }
