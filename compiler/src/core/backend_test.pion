@@ -23775,3 +23775,40 @@ test "p139b aliased local mut field and mutable array in Map::set / StringBuilde
   assert_true(f4.length() > 0, nat_ssa)
   assert_true(!f4.contains("$pion_rc_inc") && !f4.contains("$pion_rc_dec"), f4)
 }
+
+test "int_to_string_radix: typecheck, QBE codegen, and Wasm32 emission" {
+  let ok_src =
+    #|pub fn fmt_all(a : Int, b : Int64, c : UInt, d : UInt64, e : Int8) -> String {
+    #|  let radix = 16
+    #|  a.to_string(radix=16) + ":" + b.to_string(radix~) + ":" + c.to_string(radix=2) + ":" + d.to_string(radix=36) + ":" + e.to_string(radix=8) + ":" + a.to_string()
+    #|}
+  let cr = check_source_files_full("radix_ok", ["radix_ok.pion"], [ok_src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  assert_true(ssa.contains("function l $__pion_int_to_str_radix("), ssa)
+  assert_true(ssa.contains("call $__pion_int_to_str_radix("), ssa)
+  assert_true(ssa.contains("call $pion_int_to_str("), ssa)
+  let plain_src = "pub fn fmt_plain(a : Int) -> String { a.to_string() }\n"
+  let pcr = check_source_files_full("radix_plain", ["radix_plain.pion"], [plain_src])
+  assert_true(pcr.diagnostics.length() == 0, check_result_to_json(pcr.diagnostics))
+  let plain_ssa = emit_qbe_package_with_tc_target(pcr.pkg, pcr.tc, true, "amd64_sysv").ssa
+  assert_true(!plain_ssa.contains("$__pion_int_to_str_radix"), plain_ssa)
+  let wbytes = emit_wasm_from_ssa(ssa)
+  assert_true(wbytes.length() > 32, "wasm module should emit non-empty bytes")
+  assert_eq(wbytes[0].to_int(), 0)
+  assert_eq(wbytes[1].to_int(), 97)
+  assert_eq(wbytes[2].to_int(), 115)
+  assert_eq(wbytes[3].to_int(), 109)
+
+  // Negative typecheck cases: positional arg, wrong label, wrong type, too many args, opt_fwd
+  let bad_pos = "pub fn f(n : Int) -> String { n.to_string(16) }\n"
+  assert_true(check_source_files("bad_pos", ["bad_pos.pion"], [bad_pos]).diagnostics.length() > 0, "positional radix must fail")
+  let bad_lbl = "pub fn f(n : Int) -> String { n.to_string(base=16) }\n"
+  assert_true(check_source_files("bad_lbl", ["bad_lbl.pion"], [bad_lbl]).diagnostics.length() > 0, "unknown label must fail")
+  let bad_ty = "pub fn f(n : Int) -> String { n.to_string(radix=\"16\") }\n"
+  assert_true(check_source_files("bad_ty", ["bad_ty.pion"], [bad_ty]).diagnostics.length() > 0, "non-Int radix must fail")
+  let bad_arity = "pub fn f(n : Int) -> String { n.to_string(radix=16, radix=10) }\n"
+  assert_true(check_source_files("bad_arity", ["bad_arity.pion"], [bad_arity]).diagnostics.length() > 0, "2 args must fail")
+  let bad_opt = "pub fn f(n : Int, r : Option[Int]) -> String { n.to_string(radix?=r) }\n"
+  assert_true(check_source_files("bad_opt", ["bad_opt.pion"], [bad_opt]).diagnostics.length() > 0, "radix?= must fail")
+}
