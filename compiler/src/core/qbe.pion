@@ -9386,8 +9386,18 @@ fn qbe_emit_arg_maybe_borrow_ext(
           }
         }
         match qbe_lookup_local(g, lname) {
-          Some(loc) =>
-            if !loc.is_cell {
+          Some(loc) => {
+            let mut owner_ok = !loc.is_cell
+            if owner_ok && !can_borrow_arr_field && !loc.owned {
+              match g.borrow_owner_slot.get(loc.slot) {
+                Some(os) =>
+                  if g.mut_local_slots.contains(os) {
+                    owner_ok = false
+                  }
+                None => owner_ok = false
+              }
+            }
+            if owner_ok {
             match loc.ty {
               TStruct(sname, sargs) =>
                 match qbe_lookup_struct_info(g, sname) {
@@ -9435,6 +9445,7 @@ fn qbe_emit_arg_maybe_borrow_ext(
               _ => ()
             }
             }
+          }
           None => ()
         }
         }
@@ -49273,36 +49284,294 @@ fn qbe_i32_literal_sym(g : QbeGen) -> String {
 }
 
 ///|
-// Materialize a fresh array via the runtime's existing stride-4 copy path.
-// The unnamed backing storage and its descriptor are never exposed to user code.
-fn qbe_i32_literal_table(g : QbeGen, elems : Array[Expr], ty : Ty) -> Option[QbeVal] {
-  let words = StringBuilder()
+fn qbe_clean_float_lit(raw : String) -> String {
+  let sb = StringBuilder()
+  let mut len = raw.length()
+  if len > 0 && str_code_at(raw, len - 1) == 102 {
+    len = len - 1
+  }
   let mut i = 0
-  while i < elems.length() {
-    let word = match elems[i] {
-      EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
-      EUnary("-", EInt(raw, _), _) => (0L - qbe_parse_int64_lit(raw)).to_int()
-      _ => return None
+  while i < len {
+    let c = str_code_at(raw, i)
+    if c != 95 {
+      sb.write_char(c.unsafe_to_char())
     }
-    if i > 0 {
-      words.write_string(", ")
-    }
-    words.write_string("w ")
-    words.write_string(word.to_string())
     i = i + 1
   }
+  sb.to_string()
+}
+
+///|
+// Materialize a fresh array via the runtime's existing `pion_arr_copy` path.
+// The unnamed backing storage and its descriptor are never exposed to user code.
+fn qbe_const_literal_table(g : QbeGen, elems : Array[Expr], ty : Ty, elem_ty : Ty) -> Option[QbeVal] {
+  let resolved_elem = subst_ty(elem_ty, g.cur_type_subst)
+  let n_elems = elems.length()
+  let mut align_str = ""
+  let mut elem_is_obj = "0"
+  let mut stride_str = ""
+  let mut is_rodata = true
+  let words = StringBuilder()
+  match resolved_elem {
+    TInt => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
+          EUnary("-", EInt(raw, _), _) => (0L - qbe_parse_int64_lit(raw)).to_int()
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TUInt => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EUInt(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TChar => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EChar(raw, _) => qbe_parse_char_lit(raw)
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TInt64 => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let v = match elems[i] {
+          EInt64(raw, _) => qbe_parse_int64_lit(raw)
+          EUnary("-", EInt64(raw, _), _) => 0L - qbe_parse_int64_lit(raw)
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("l ")
+        words.write_string(v.to_string())
+        i = i + 1
+      }
+    }
+    TUInt64 => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let v = match elems[i] {
+          EUInt64(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw)
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("l ")
+        words.write_string(v.to_string())
+        i = i + 1
+      }
+    }
+    TDouble => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let lit = match elems[i] {
+          EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EUnary("-", EDouble(raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return None } else { "-" + c }
+          }
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("d d_")
+        words.write_string(lit)
+        i = i + 1
+      }
+    }
+    TFloat => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let lit = match elems[i] {
+          EFloat(raw, _) | EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return None } else { "-" + c }
+          }
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("s s_")
+        words.write_string(lit)
+        i = i + 1
+      }
+    }
+    TByte => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EByte(raw, _) => qbe_parse_char_lit(raw) & 255
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TInt8 => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
+          EUnary("-", EInt(raw, _), _) => ((0L - qbe_parse_int64_lit(raw)) & 255L).to_int()
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TBool => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EBool(b, _) => if b { 1 } else { 0 }
+          _ => return None
+        }
+        if i > 0 {
+          words.write_string(", ")
+        }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TString => {
+      let mut ci = 0
+      while ci < n_elems {
+        match elems[ci] {
+          EString(_, _) => ()
+          _ => return None
+        }
+        ci = ci + 1
+      }
+      align_str = "8"
+      elem_is_obj = "1"
+      stride_str = "0"
+      is_rodata = false
+      let mut i = 0
+      while i < n_elems {
+        match elems[i] {
+          EString(s, _) => {
+            let sid = qbe_intern_string(g, s)
+            if i > 0 {
+              words.write_string(", ")
+            }
+            words.write_string("l $pion_str_")
+            words.write_string(sid.to_string())
+            words.write_string("_hdr + 24")
+          }
+          _ => return None
+        }
+        i = i + 1
+      }
+    }
+    _ => return None
+  }
   let sym = "$" + qbe_i32_literal_sym(g)
-  let n = elems.length().to_string()
+  let n = n_elems.to_string()
   let data = StringBuilder()
-  data.write_string("section \".rodata\" data " + sym + "_words = align 4 { ")
+  if is_rodata {
+    data.write_string("section \".rodata\" ")
+  }
+  data.write_string("data " + sym + "_words = align " + align_str + " { ")
   data.write_string(words.to_string())
   data.write_string(" }\n")
   // Array ABI: length, capacity, ownership flag, element stride, data pointer.
-  data.write_string("data " + sym + " = align 8 { l " + n + ", l " + n + ", w 0, w 4, l " + sym + "_words }\n")
+  data.write_string(
+    "data " +
+    sym +
+    " = align 8 { l " +
+    n +
+    ", l " +
+    n +
+    ", w " +
+    elem_is_obj +
+    ", w " +
+    stride_str +
+    ", l " +
+    sym +
+    "_words }\n",
+  )
   g.i32_literal_tables.push(data.to_string())
   let arr = qbe_tmp(g)
   qbe_emit(g, arr + " =l call $pion_arr_copy(l " + sym + ")")
   Some(qval(arr, ty))
+}
+
+///|
+fn qbe_infer_const_arr_elem_ty(first : Expr) -> Option[Ty] {
+  match first {
+    EInt(_, _) | EUnary("-", EInt(_, _), _) => Some(TInt)
+    EInt64(_, _) | EUnary("-", EInt64(_, _), _) => Some(TInt64)
+    EUInt(_, _) => Some(TUInt)
+    EUInt64(_, _) => Some(TUInt64)
+    EDouble(_, _) | EUnary("-", EDouble(_, _), _) => Some(TDouble)
+    EFloat(_, _) | EUnary("-", EFloat(_, _), _) => Some(TFloat)
+    EBool(_, _) => Some(TBool)
+    EByte(_, _) => Some(TByte)
+    EChar(_, _) => Some(TChar)
+    EString(_, _) => Some(TString)
+    _ => None
+  }
 }
 
 ///|
@@ -52062,20 +52331,6 @@ fn qbe_emit_expr_inner(
       qbe_emit_index(g, obj, idx, "", mut projected)
     }
     EArrayLit(elems, sp) => {
-      if elems.length() >= 1024 {
-        match expected {
-          Some(t) =>
-            match t {
-              TArray(TInt) | TFixedArray(TInt) | TImmArray(TInt) =>
-                match qbe_i32_literal_table(g, elems, t) {
-                  Some(qv) => return qv
-                  None => ()
-                }
-              _ => ()
-            }
-          None => ()
-        }
-      }
       let is_fixed = match expected {
         Some(TFixedArray(_)) => true
         _ => false
@@ -52097,6 +52352,33 @@ fn qbe_emit_expr_inner(
         sp,
         "#arr_elem",
       )
+      if elems.length() >= 8 {
+        let lit_elem_opt = match exp_elem {
+          Some(ee) =>
+            if !ty_has_unresolved(ee) && !qbe_ty_has_param(subst_ty(ee, g.cur_type_subst)) {
+              Some(ee)
+            } else {
+              qbe_infer_const_arr_elem_ty(elems[0])
+            }
+          None => qbe_infer_const_arr_elem_ty(elems[0])
+        }
+        match lit_elem_opt {
+          Some(le) => {
+            let arr_ty = if is_fixed {
+              TFixedArray(le)
+            } else if is_imm {
+              TImmArray(le)
+            } else {
+              TArray(le)
+            }
+            match qbe_const_literal_table(g, elems, arr_ty, le) {
+              Some(qv) => return qv
+              None => ()
+            }
+          }
+          None => ()
+        }
+      }
       let elem_vals : Array[String] = []
       let elem_tys : Array[Ty] = []
       let mut elem_ty = match exp_elem {
@@ -53308,7 +53590,7 @@ fn qbe_emit_expr_inner(
               sp.line.to_string() +
               ")",
             )
-            qbe_emit_term(g, "jmp " + l_end)
+            qbe_emit_term(g, "hlt")
             qbe_emit_lbl(g, l_end)
             qbe_scope_pop(g)
             let final_ty = match res_ty {
@@ -53974,7 +54256,7 @@ fn qbe_emit_expr_inner(
                       sp.line.to_string() +
                       ")",
                     )
-                    qbe_emit_term(g, "jmp " + l_end)
+                    qbe_emit_term(g, "hlt")
                   }
                   qbe_emit_lbl(g, l_end)
                   g.known_min_len_arrs = match merged_kml {
@@ -54145,7 +54427,7 @@ fn qbe_emit_expr_inner(
           sp.line.to_string() +
           ")",
         )
-        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_term(g, "hlt")
       }
       qbe_emit_lbl(g, l_end)
       g.known_min_len_arrs = match merged_kml {
@@ -62195,32 +62477,16 @@ fn qbe_emit_stmt(
             _ => ()
           }
           if !prom_handled {
-          let mut borrowed = false
-          let mut ov = qval("0", TError)
-          if !qbe_expr_has_assign(rhs) {
-            match obj {
-              EIdent(lname, _) =>
-                match qbe_lookup_local(g, lname) {
-                  Some(loc) =>
-                    if !loc.is_cell {
-                    match loc.ty {
-                      TStruct(_, _) => {
-                        let r = qbe_tmp(g)
-                        qbe_emit(g, r + " =l loadl " + loc.slot)
-                        ov = qval(r, loc.ty)
-                        borrowed = true
-                      }
-                      _ => ()
-                    }
-                    }
-                  None => ()
-                }
-              _ => ()
-            }
-          }
-          if !borrowed {
-            ov = qbe_emit_expr(g, obj, None)
-          }
+          let rhs_safe = !qbe_expr_may_mutate_locals(g, rhs)
+          let oa = qbe_emit_arg_maybe_borrow_ext(
+            g,
+            obj,
+            None,
+            rhs_safe,
+            rhs_safe && qbe_loop_has_no_calls_expr(g, rhs),
+          )
+          let ov = oa.qv
+          let borrowed = oa.borrowed
           match ov.ty {
             TStruct(sname, sargs) =>
               match qbe_lookup_struct_info(g, sname) {
@@ -62971,7 +63237,16 @@ fn qbe_emit_stmt(
             _ => ()
           }
           if !prom_handled {
-          let ov = qbe_emit_expr(g, obj, None)
+          let rhs_safe = !qbe_expr_may_mutate_locals(g, rhs)
+          let oa = qbe_emit_arg_maybe_borrow_ext(
+            g,
+            obj,
+            None,
+            rhs_safe,
+            rhs_safe && qbe_loop_has_no_calls_expr(g, rhs),
+          )
+          let ov = oa.qv
+          let borrowed = oa.borrowed
           match ov.ty {
             TStruct(sname, sargs) =>
               match qbe_lookup_struct_info(g, sname) {
@@ -63000,7 +63275,9 @@ fn qbe_emit_stmt(
               }
             _ => ()
           }
-          qbe_rc_dec(g, ov.reg, ov.ty)
+          if !borrowed {
+            qbe_rc_dec(g, ov.reg, ov.ty)
+          }
           }
           qval("0", TUnit)
         }
@@ -66465,11 +66742,7 @@ fn qbe_emit_tco_return(
         sp.line.to_string() +
         ")",
       )
-      if g.cur_fn_void {
-        qbe_emit_term(g, "ret")
-      } else {
-        qbe_emit_term(g, "ret " + qbe_zero_reg(g.cur_ret_abi_ty))
-      }
+      qbe_emit_term(g, "hlt")
       let _ = g.scopes.pop()
       g.block_term = true
     }
@@ -68200,7 +68473,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       }
       let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
       let cv_reg = qbe_coerce_val(g, cv, cty)
-      if qbe_is_obj_ty(g, cty) {
+      if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
         qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
       }
       qbe_store_heap_slot(
@@ -68816,7 +69089,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       }
       let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
       let cv_reg = qbe_coerce_val(g, cv, cty)
-      if qbe_is_obj_ty(g, cty) {
+      if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
         qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
       }
       qbe_store_heap_slot(g, cv_reg, "$pion_const_" + cd.name, cty)
@@ -69220,7 +69493,7 @@ pub fn emit_qbe_test_package_target(
       }
       let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
       let cv_reg = qbe_coerce_val(g, cv, cty)
-      if qbe_is_obj_ty(g, cty) {
+      if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
         qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
       }
       qbe_store_heap_slot(
@@ -69695,7 +69968,7 @@ pub fn emit_qbe_benches_target(
       }
       let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
       let cv_reg = qbe_coerce_val(g, cv, cty)
-      if qbe_is_obj_ty(g, cty) {
+      if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
         qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
       }
       qbe_store_heap_slot(
