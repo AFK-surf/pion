@@ -8864,14 +8864,14 @@ fn qbe_args_have_assign(args : Array[Expr]) -> Bool {
 }
 
 ///|
-/// Stronger call-window mutation check: catches everything `qbe_expr_has_assign`
-/// catches plus any `EMethodCall` whose receiver root is a mutable local, `mut`
+/// Stronger call-window mutation check: catches assignments, `mut` args, moves,
+/// and any `EMethodCall` whose receiver root is a mutable local, `mut`
 /// parameter, or boxed cell (protecting against `mut self` methods even when not
-/// pre-lowered to `EMutArg`).
+/// pre-lowered to `EMutArg`). Creating a closure literal (`EClosure`) only
+/// captures locals and never executes its body or mutates caller locals (any
+/// local mutated by a closure is already boxed as `is_cell` and excluded from
+/// call-argument borrowing).
 fn qbe_expr_may_mutate_locals(g : QbeGen, e : Expr) -> Bool {
-  if qbe_expr_has_assign(e) {
-    return true
-  }
   match e {
     EInt(_, _)
     | EInt64(_, _)
@@ -8885,11 +8885,32 @@ fn qbe_expr_may_mutate_locals(g : QbeGen, e : Expr) -> Bool {
     | EString(_, _)
     | EIdent(_, _)
     | EPath(_, _, _)
-    | EUnit(_) => false
+    | EUnit(_)
+    | EClosure(_, _, _, _) => false
     EMutArg(_, _) | EMove(_, _) => true
     EUnary(_, inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) | EField(inner, _, _) =>
       qbe_expr_may_mutate_locals(g, inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
+    EBinary(_, l, r, _) => {
+      let work : Array[Expr] = [r, l]
+      while work.length() > 0 {
+        match work.pop() {
+          Some(cur) =>
+            match cur {
+              EBinary(_, cl, cr, _) => {
+                work.push(cr)
+                work.push(cl)
+              }
+              _ =>
+                if qbe_expr_may_mutate_locals(g, cur) {
+                  return true
+                }
+            }
+          None => break
+        }
+      }
+      false
+    }
+    EIndex(l, r, _) =>
       qbe_expr_may_mutate_locals(g, l) || qbe_expr_may_mutate_locals(g, r)
     ECall(callee, args, _) =>
       qbe_expr_may_mutate_locals(g, callee) || qbe_args_may_mutate_locals(g, args)
@@ -8950,7 +8971,7 @@ fn qbe_expr_may_mutate_locals(g : QbeGen, e : Expr) -> Bool {
       }
       false
     }
-    EBlock(_, _) | EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) | ETry(_, _) => true
+    EBlock(_, _) | EScope(_, _, _) | ESpawn(_, _, _) | ETry(_, _) => true
   }
 }
 
@@ -24796,30 +24817,20 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
       }
       let mut scrut_slot = ""
       let mut scrut_ty = TUnit
+      let mut scrut_owner_slot = ""
+      let mut scrut_owner_name = ""
       match scrut {
         EIdent(sname, _) =>
           match qbe_lookup_local(g, sname) {
             Some(sloc) =>
-              if !sloc.is_cell {
-                let mut mutated = false
-                let mut ai = 0
-                while ai < arms.length() {
-                  match arms[ai].guard_expr {
-                    Some(ge) =>
-                      if qbe_expr_assigns_ident(ge, sname) {
-                        mutated = true
-                      }
-                    None => ()
-                  }
-                  if qbe_expr_assigns_ident(arms[ai].body, sname) {
-                    mutated = true
-                  }
-                  ai = ai + 1
-                }
-                if !mutated {
+              match qbe_resolve_match_scrut_borrow_owner(g, sloc, sname, arms, [], 0) {
+                Some((os, on)) => {
                   scrut_slot = sloc.slot
                   scrut_ty = sloc.ty
+                  scrut_owner_slot = os
+                  scrut_owner_name = on
                 }
+                None => ()
               }
             None => ()
           }
@@ -24836,6 +24847,8 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
         qbe_store_local_slot(g, sv.reg, scrut_loc.slot, sv.ty)
         scrut_slot = scrut_loc.slot
         scrut_ty = sv.ty
+        scrut_owner_slot = scrut_loc.slot
+        scrut_owner_name = "__sc_match_scrut"
       }
       let l_end = qbe_lbl(g, "sc_mend")
       let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
@@ -24850,7 +24863,7 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
         qbe_emit_pat_test(g, arm.pat, cur_sv, scrut_ty, l_next)
         qbe_scope_push(g)
         let bind_sv = qbe_load_local_slot(g, scrut_slot, scrut_ty)
-        qbe_emit_pat_bind(g, arm.pat, bind_sv, scrut_ty, false, arm.body)
+        qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, scrut_ty, scrut_owner_slot, scrut_owner_name)
         let sc_arm_dp_pinned : Array[String] = []
         qbe_pin_top_scope_for_arm(g, None, arm.body, sc_arm_dp_pinned)
         qbe_emit_tail_opt_res_expr_into_slots(
@@ -26321,23 +26334,20 @@ fn qbe_emit_tail_tuple_expr_into_slots(
     EMatch(scrut, arms, sp) => {
       let mut scrut_slot = ""
       let mut scrut_ty = TUnit
+      let mut scrut_owner_slot = ""
+      let mut scrut_owner_name = ""
       match scrut {
         EIdent(sname, _) =>
           match qbe_lookup_local(g, sname) {
             Some(sloc) =>
-              if !sloc.is_cell {
-                let mut mutated = false
-                let mut ai = 0
-                while ai < arms.length() {
-                  if qbe_expr_assigns_ident(arms[ai].body, sname) {
-                    mutated = true
-                  }
-                  ai = ai + 1
-                }
-                if !mutated {
+              match qbe_resolve_match_scrut_borrow_owner(g, sloc, sname, arms, [], 0) {
+                Some((os, on)) => {
                   scrut_slot = sloc.slot
                   scrut_ty = sloc.ty
+                  scrut_owner_slot = os
+                  scrut_owner_name = on
                 }
+                None => ()
               }
             None => ()
           }
@@ -26354,6 +26364,8 @@ fn qbe_emit_tail_tuple_expr_into_slots(
         qbe_store_local_slot(g, sv.reg, scrut_loc.slot, sv.ty)
         scrut_slot = scrut_loc.slot
         scrut_ty = sv.ty
+        scrut_owner_slot = scrut_loc.slot
+        scrut_owner_name = "__st_match_scrut"
       }
       let l_end = qbe_lbl(g, "st_mend")
       let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
@@ -26368,7 +26380,7 @@ fn qbe_emit_tail_tuple_expr_into_slots(
         qbe_emit_pat_test(g, arm.pat, cur_sv, scrut_ty, l_next)
         qbe_scope_push(g)
         let bind_sv = qbe_load_local_slot(g, scrut_slot, scrut_ty)
-        qbe_emit_pat_bind(g, arm.pat, bind_sv, scrut_ty, false, arm.body)
+        qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, scrut_ty, scrut_owner_slot, scrut_owner_name)
         let st_arm_dp_pinned : Array[String] = []
         qbe_pin_top_scope_for_arm(g, None, arm.body, st_arm_dp_pinned)
         qbe_emit_tail_tuple_expr_into_slots(g, arm.body, dst_slots, elem_tys)
@@ -27131,6 +27143,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
   g.block_immut_fields = Map([])
   qbe_scope_push(g)
   let mut ok_loc_slot = ""
+  let mut ok_loc_name = ""
   if !sc.val_is_pod_buf {
     let v_ok = qbe_load_heap_slot(g, sc.val_slot, ok_ty)
     let ok_tmp_name = "$__scmn_ok_" + g.next_tmp.to_string()
@@ -27138,6 +27151,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     let oloc = qbe_define_local(g, ok_tmp_name, ok_ty, true)
     qbe_store_local_slot(g, v_ok, oloc.slot, ok_ty)
     ok_loc_slot = oloc.slot
+    ok_loc_name = ok_tmp_name
   }
   let l_ok_done = qbe_lbl(g, "scmn_ok_done")
   let mut ok_all_term = true
@@ -27168,7 +27182,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
         _ => qbe_emit_pat_bind(g, subpat, bind_ok, ok_ty, false, arm.body)
       }
     } else {
-      qbe_emit_pat_bind(g, subpat, bind_ok, ok_ty, false, arm.body)
+      qbe_emit_pat_bind_borrowed(g, subpat, bind_ok, ok_ty, ok_loc_slot, ok_loc_name)
     }
     let ok_dp_pinned : Array[String] = []
     qbe_pin_top_scope_for_arm(g, None, arm.body, ok_dp_pinned)
@@ -27244,6 +27258,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
   g.block_immut_fields = Map([])
   qbe_scope_push(g)
   let mut err_loc_slot = ""
+  let mut err_loc_name = ""
   match err_ty_opt {
     Some(err_ty) => {
       let v_err = qbe_load_heap_slot(g, sc.err_slot, err_ty)
@@ -27252,6 +27267,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
       let eloc = qbe_define_local(g, err_tmp_name, err_ty, true)
       qbe_store_local_slot(g, v_err, eloc.slot, err_ty)
       err_loc_slot = eloc.slot
+      err_loc_name = err_tmp_name
     }
     None => ()
   }
@@ -27274,7 +27290,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     match err_ty_opt {
       Some(err_ty) => {
         let bind_err = qbe_load_local_slot(g, err_loc_slot, err_ty)
-        qbe_emit_pat_bind(g, subpat, bind_err, err_ty, false, arm.body)
+        qbe_emit_pat_bind_borrowed(g, subpat, bind_err, err_ty, err_loc_slot, err_loc_name)
       }
       None => ()
     }
@@ -37240,11 +37256,13 @@ fn qbe_emit_string_lit(g : QbeGen, s : String) -> String {
 }
 
 ///|
-fn qbe_emit_closure_call(
+fn qbe_emit_closure_call_borrowed(
   g : QbeGen,
   clo_val : String,
+  clo_borrowed : Bool,
   arg_vals : Array[String],
   arg_tys : Array[Ty],
+  arg_borrowed : Array[Bool],
 ) -> String {
   let l_args : Array[String] = []
   let mut k = 0
@@ -37271,13 +37289,25 @@ fn qbe_emit_closure_call(
   qbe_emit(g, sb.to_string())
   let mut j = 0
   while j < arg_vals.length() {
-    qbe_rc_dec(g, arg_vals[j], arg_tys[j])
+    if j >= arg_borrowed.length() || !arg_borrowed[j] {
+      qbe_rc_dec(g, arg_vals[j], arg_tys[j])
+    }
     j = j + 1
   }
-  if !g.immortal_regs.contains(clo_val) {
+  if !clo_borrowed && !g.immortal_regs.contains(clo_val) {
     qbe_emit(g, "call $pion_rc_dec(l " + clo_val + ")")
   }
   res
+}
+
+///|
+fn qbe_emit_closure_call(
+  g : QbeGen,
+  clo_val : String,
+  arg_vals : Array[String],
+  arg_tys : Array[Ty],
+) -> String {
+  qbe_emit_closure_call_borrowed(g, clo_val, false, arg_vals, arg_tys, [])
 }
 
 ///|
@@ -43502,18 +43532,23 @@ fn qbe_emit_method_call_dispatch(
                   let fty = subst_ty(sinfo.field_tys[fi], subst)
                   match fty {
                     TFn(ptys, rty) => {
+                      let can_borrow = !qbe_args_may_mutate_locals(g, args)
+                      let clo_borrowed = obj_borrowed && !sinfo.field_muts[fi] && can_borrow
                       let fp = qbe_tmp(g)
                       let clo_v = qbe_tmp(g)
                       qbe_emit(g, fp + " =l add " + obj_val + ", " + (fi * 8).to_string())
                       qbe_emit(g, clo_v + " =l loadl " + fp)
-                      qbe_emit(g, "call $pion_rc_inc(l " + clo_v + ")")
+                      if !clo_borrowed {
+                        qbe_emit(g, "call $pion_rc_inc(l " + clo_v + ")")
+                      }
                       if !obj_borrowed {
                         qbe_rc_dec(g, obj_val, recv_ty)
                       }
                       let guards = qbe_arg_guards_in_order(g, args)
-                      qbe_guard_callee(g, guards, args, qval(clo_v, fty), false)
+                      qbe_guard_callee(g, guards, args, qval(clo_v, fty), clo_borrowed)
                       let arg_vals : Array[String] = []
                       let arg_tys : Array[Ty] = []
+                      let arg_borrowed : Array[Bool] = []
                       let mut ai = 0
                       while ai < args.length() {
                         let ep : Option[Ty] = if ai < ptys.length() {
@@ -43521,22 +43556,32 @@ fn qbe_emit_method_call_dispatch(
                         } else {
                           None
                         }
-                        let av = qbe_emit_expr(g, args[ai], ep)
+                        let aa = qbe_emit_arg_maybe_borrow(g, args[ai], ep, can_borrow)
+                        let av = aa.qv
                         let cty = if ai < ptys.length() { ptys[ai] } else { av.ty }
                         let creg = qbe_coerce_val(g, av, cty)
+                        let ab = aa.borrowed && creg == av.reg
                         arg_vals.push(creg)
                         arg_tys.push(cty)
+                        arg_borrowed.push(ab)
                         qbe_guard_val(
                           g,
                           guards,
-                          QbeArgVal::{ qv: qval(creg, cty), borrowed: false },
+                          QbeArgVal::{ qv: qval(creg, cty), borrowed: ab },
                           false,
                           guards.exits[ai],
                         )
                         ai = ai + 1
                       }
                       qbe_release_guards(g, guards)
-                      let res_l = qbe_emit_closure_call(g, clo_v, arg_vals, arg_tys)
+                      let res_l = qbe_emit_closure_call_borrowed(
+                        g,
+                        clo_v,
+                        clo_borrowed,
+                        arg_vals,
+                        arg_tys,
+                        arg_borrowed,
+                      )
                       return qval(qbe_from_l(g, res_l, rty), rty)
                     }
                     _ => ()
@@ -44135,6 +44180,288 @@ fn qbe_arm_can_share(a : MatchArm, b : MatchArm) -> Bool {
 }
 
 ///|
+fn qbe_resolve_match_scrut_borrow_owner(
+  g : QbeGen,
+  loc : QbeLocal,
+  xname : String,
+  arms : Array[MatchArm],
+  extra_exprs : Array[Expr],
+  extra_start : Int,
+) -> Option[(String, String)] {
+  if loc.is_cell || loc.ref_slot != "" {
+    return None
+  }
+  let (owner_slot, owner_name) = if loc.owned {
+    (loc.slot, xname)
+  } else {
+    match (g.borrow_owner_slot.get(loc.slot), g.borrow_owner_name.get(loc.slot)) {
+      (Some(os), Some(on)) => (os, on)
+      _ => return None
+    }
+  }
+  let check_x = g.mut_local_slots.contains(loc.slot)
+  let check_owner = owner_name != xname && g.mut_local_slots.contains(owner_slot)
+  if check_x || check_owner {
+    let cur_tc = qbe_generic_tc_for_pkg(g, qbe_norm_mono_pkg(g, g.mono_pkg))
+    let mut ej = extra_start
+    while ej < extra_exprs.length() {
+      if (check_x && qbe_expr_mutates_ident_tc(cur_tc, extra_exprs[ej], xname)) ||
+        (check_owner && qbe_expr_mutates_ident_tc(cur_tc, extra_exprs[ej], owner_name)) {
+        return None
+      }
+      ej = ej + 1
+    }
+    let mut ai = 0
+    while ai < arms.length() {
+      match arms[ai].guard_expr {
+        Some(ge) =>
+          if (check_x && qbe_expr_mutates_ident_tc(cur_tc, ge, xname)) ||
+            (check_owner && qbe_expr_mutates_ident_tc(cur_tc, ge, owner_name)) {
+            return None
+          }
+        None => ()
+      }
+      if (check_x && qbe_expr_mutates_ident_tc(cur_tc, arms[ai].body, xname)) ||
+        (check_owner && qbe_expr_mutates_ident_tc(cur_tc, arms[ai].body, owner_name)) {
+        return None
+      }
+      ai = ai + 1
+    }
+  }
+  Some((owner_slot, owner_name))
+}
+
+///|
+fn qbe_resolve_is_scrut_borrow_owner(
+  g : QbeGen,
+  scrut : Expr,
+  terms : Array[Expr],
+  next_ti : Int,
+  then_stmts : Array[Stmt],
+) -> Option[(String, String)] {
+  let (xname, loc_opt) : (String, Option[QbeLocal]) = match scrut {
+    EIdent(n, _) =>
+      match qbe_lookup_local(g, n) {
+        Some(l) => (n, Some(l))
+        None =>
+          match qbe_lookup_const_borrow(g, n) {
+            Some(_) => return Some(("", ""))
+            None => return None
+          }
+      }
+    EField(EIdent(n, _), fname, _) =>
+      match qbe_lookup_local(g, n) {
+        Some(l) => {
+          let field_immut = match subst_ty(l.ty, g.cur_type_subst) {
+            TStruct(sname, _) =>
+              match qbe_lookup_struct_info(g, sname) {
+                Some(sinfo) => {
+                  let mut fi = 0
+                  let mut ok = false
+                  while fi < sinfo.field_names.length() {
+                    if sinfo.field_names[fi] == fname {
+                      ok = !sinfo.field_muts[fi]
+                      break
+                    }
+                    fi = fi + 1
+                  }
+                  ok
+                }
+                None => false
+              }
+            TTuple(elems) => {
+              let tidx = parse_tuple_index(fname)
+              tidx >= 0 && tidx < elems.length()
+            }
+            _ => false
+          }
+          if !field_immut {
+            return None
+          }
+          (n, Some(l))
+        }
+        None =>
+          match qbe_lookup_const_borrow(g, n) {
+            Some((_, cty)) => {
+              let field_immut = match cty {
+                TStruct(sname, _) =>
+                  match qbe_lookup_struct_info(g, sname) {
+                    Some(sinfo) => {
+                      let mut fi = 0
+                      let mut ok = false
+                      while fi < sinfo.field_names.length() {
+                        if sinfo.field_names[fi] == fname {
+                          ok = !sinfo.field_muts[fi]
+                          break
+                        }
+                        fi = fi + 1
+                      }
+                      ok
+                    }
+                    None => false
+                  }
+                TTuple(elems) => {
+                  let tidx = parse_tuple_index(fname)
+                  tidx >= 0 && tidx < elems.length()
+                }
+                _ => false
+              }
+              if field_immut {
+                return Some(("", ""))
+              }
+              return None
+            }
+            None => return None
+          }
+      }
+    _ => return None
+  }
+  let loc = match loc_opt {
+    Some(l) => l
+    None => return None
+  }
+  if loc.is_cell || loc.ref_slot != "" {
+    return None
+  }
+  let (owner_slot, owner_name) = if loc.owned {
+    (loc.slot, xname)
+  } else {
+    match (g.borrow_owner_slot.get(loc.slot), g.borrow_owner_name.get(loc.slot)) {
+      (Some(os), Some(on)) => (os, on)
+      _ => return None
+    }
+  }
+  let check_x = g.mut_local_slots.contains(loc.slot)
+  let check_owner = owner_name != xname && g.mut_local_slots.contains(owner_slot)
+  if check_x || check_owner {
+    let cur_tc = qbe_generic_tc_for_pkg(g, qbe_norm_mono_pkg(g, g.mono_pkg))
+    let mut tj = next_ti
+    while tj < terms.length() {
+      if (check_x && qbe_expr_mutates_ident_tc(cur_tc, terms[tj], xname)) ||
+        (check_owner && qbe_expr_mutates_ident_tc(cur_tc, terms[tj], owner_name)) {
+        return None
+      }
+      tj = tj + 1
+    }
+    if (check_x && qbe_stmts_mutates_ident_tc(cur_tc, then_stmts, xname)) ||
+      (check_owner && qbe_stmts_mutates_ident_tc(cur_tc, then_stmts, owner_name)) {
+      return None
+    }
+  }
+  Some((owner_slot, owner_name))
+}
+
+///|
+/// Bind pattern variables as borrowed locals (`owned = false`) when the match/`is`
+/// scrutinee is guaranteed to remain alive and unmutated across the entire binding
+/// scope. Enum, `Option`, `Result`, and tuple payloads are immutable, so borrowed
+/// uses incur 0 RC while owning uses emit `qbe_rc_inc` at the point of use.
+fn qbe_emit_pat_bind_borrowed(
+  g : QbeGen,
+  pat : Pattern,
+  vreg : String,
+  scrut_ty : Ty,
+  owner_slot : String,
+  owner_name : String,
+) -> Unit {
+  if !qbe_pat_has_binds(pat) {
+    return
+  }
+  match pat {
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => ()
+    PIdent(name, _) => {
+      let borrow_this = qbe_is_obj_ty(g, scrut_ty)
+      if !borrow_this {
+        qbe_rc_inc(g, vreg, scrut_ty)
+      }
+      let loc = qbe_define_local(g, name, scrut_ty, !borrow_this)
+      qbe_store_local_slot(g, vreg, loc.slot, scrut_ty)
+      if borrow_this && owner_slot != "" && owner_name != "" {
+        g.borrow_owner_slot.set(loc.slot, owner_slot)
+        g.borrow_owner_name.set(loc.slot, owner_name)
+      }
+    }
+    PTuple(subs, _) =>
+      match scrut_ty {
+        TTuple(elems) => {
+          let mut i = 0
+          while i < subs.length() && i < elems.length() {
+            let p = qbe_tmp(g)
+            qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
+            let fv = qbe_load_heap_slot(g, p, elems[i])
+            qbe_emit_pat_bind_borrowed(g, subs[i], fv, elems[i], owner_slot, owner_name)
+            i = i + 1
+          }
+        }
+        _ => ()
+      }
+    PVariant(_, vname, subs, _, _) => {
+      match scrut_ty {
+        TOption(inner) =>
+          if qbe_is_niche_opt_inner(g, inner) {
+            if vname == "Some" && subs.length() >= 1 {
+              qbe_emit_pat_bind_borrowed(g, subs[0], vreg, inner, owner_slot, owner_name)
+            }
+            return
+          }
+        _ => ()
+      }
+      let field_tys : Array[Ty] = []
+      match scrut_ty {
+        TOption(inner) =>
+          if vname == "Some" {
+            field_tys.push(inner)
+          }
+        TResult(ok, err) =>
+          if vname == "Ok" {
+            field_tys.push(ok)
+          } else {
+            field_tys.push(err)
+          }
+        TEnum(ename, eargs) =>
+          match qbe_lookup_enum_info(g, ename) {
+            Some(einfo) => {
+              let subst = make_subst(einfo.decl.type_params, eargs)
+              let mut vi = 0
+              while vi < einfo.variants.length() {
+                let v = einfo.variants[vi]
+                if v.name == vname {
+                  let mut fi = 0
+                  while fi < v.field_tys.length() {
+                    field_tys.push(subst_ty(v.field_tys[fi], subst))
+                    fi = fi + 1
+                  }
+                  break
+                }
+                vi = vi + 1
+              }
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      let payload_offset = qbe_enum_layout(g, scrut_ty).payload_offset
+      let mut fi = 0
+      while fi < subs.length() && fi < field_tys.length() {
+        if qbe_pat_has_binds(subs[fi]) {
+          let off = payload_offset + fi * 8
+          let p = if off == 0 {
+            vreg
+          } else {
+            let pt = qbe_tmp(g)
+            qbe_emit(g, pt + " =l add " + vreg + ", " + off.to_string())
+            pt
+          }
+          let fv = qbe_load_heap_slot(g, p, field_tys[fi])
+          qbe_emit_pat_bind_borrowed(g, subs[fi], fv, field_tys[fi], owner_slot, owner_name)
+        }
+        fi = fi + 1
+      }
+    }
+  }
+}
+
+///|
 fn qbe_emit_pat_bind(
   g : QbeGen,
   pat : Pattern,
@@ -44314,6 +44641,18 @@ fn qbe_emit_cond_branch_bind(
   l_false : String,
   then_stmts_opt : Option[Array[Stmt]],
 ) -> Unit {
+  qbe_emit_cond_branch_bind_ex(g, cond, l_true, l_false, then_stmts_opt, true)
+}
+
+///|
+fn qbe_emit_cond_branch_bind_ex(
+  g : QbeGen,
+  cond : Expr,
+  l_true : String,
+  l_false : String,
+  then_stmts_opt : Option[Array[Stmt]],
+  allow_is_borrow : Bool,
+) -> Unit {
   // Iteratively flatten `&&` trees left-to-right so arbitrarily deep `&&` chains
   // with `is` bindings never overflow the compiler's native stack.
   let terms : Array[Expr] = []
@@ -44375,7 +44714,23 @@ fn qbe_emit_cond_branch_bind(
           let sv = sa.qv
           let l_pfail = qbe_lbl(g, "is_f")
           qbe_emit_pat_test(g, pat, sv.reg, sv.ty, l_pfail)
-          qbe_emit_pat_bind(g, pat, sv.reg, sv.ty, false, EUnit(sp))
+          let mut bound_borrowed = false
+          if sa.borrowed && allow_is_borrow {
+            match then_stmts_opt {
+              Some(ts) =>
+                match qbe_resolve_is_scrut_borrow_owner(g, scrut, terms, ti + 1, ts) {
+                  Some((os, on)) => {
+                    qbe_emit_pat_bind_borrowed(g, pat, sv.reg, sv.ty, os, on)
+                    bound_borrowed = true
+                  }
+                  None => ()
+                }
+              None => ()
+            }
+          }
+          if !bound_borrowed {
+            qbe_emit_pat_bind(g, pat, sv.reg, sv.ty, false, EUnit(sp))
+          }
           if !sa.borrowed {
             qbe_rc_dec(g, sv.reg, sv.ty)
           }
@@ -46169,11 +46524,12 @@ fn qbe_emit_const_closure_call(
 ) -> QbeVal {
   let clo_ty = TFn(ptys, rty)
   let clo_v = qbe_load_heap_slot(g, const_sym, clo_ty)
-  qbe_emit(g, "call $pion_rc_inc(l " + clo_v + ")")
+  let can_borrow = !qbe_args_may_mutate_locals(g, args)
   let arg_vals : Array[String] = []
   let arg_tys : Array[Ty] = []
+  let arg_borrowed : Array[Bool] = []
   let guards = qbe_arg_guards_in_order(g, args)
-  qbe_guard_callee(g, guards, args, qval(clo_v, clo_ty), false)
+  qbe_guard_callee(g, guards, args, qval(clo_v, clo_ty), true)
   let mut i = 0
   while i < args.length() {
     let ep : Option[Ty] = if i < ptys.length() {
@@ -46181,20 +46537,21 @@ fn qbe_emit_const_closure_call(
     } else {
       None
     }
-    let av = qbe_emit_expr(g, args[i], ep)
-    arg_vals.push(av.reg)
-    arg_tys.push(av.ty)
+    let aa = qbe_emit_arg_maybe_borrow(g, args[i], ep, can_borrow)
+    arg_vals.push(aa.qv.reg)
+    arg_tys.push(aa.qv.ty)
+    arg_borrowed.push(aa.borrowed)
     qbe_guard_val(
       g,
       guards,
-      QbeArgVal::{ qv: av, borrowed: false },
+      aa,
       false,
       guards.exits[i],
     )
     i = i + 1
   }
   qbe_release_guards(g, guards)
-  let res = qbe_emit_closure_call(g, clo_v, arg_vals, arg_tys)
+  let res = qbe_emit_closure_call_borrowed(g, clo_v, true, arg_vals, arg_tys, arg_borrowed)
   g.block_immut_fields = Map([])
   qval(qbe_from_l(g, res, rty), rty)
 }
@@ -51838,6 +52195,8 @@ fn qbe_emit_expr_inner(
               Some(loc) =>
                 match loc.ty {
                   TFn(ptys, rty) => {
+                    let can_borrow = !qbe_args_may_mutate_locals(g, args)
+                    let clo_borrowed = !loc.is_cell && can_borrow
                     let clo_v = qbe_tmp(g)
                     if loc.is_cell {
                       let cell_p = qbe_tmp(g)
@@ -51849,11 +52208,14 @@ fn qbe_emit_expr_inner(
                         g.immortal_regs.set(clo_v, true)
                       }
                     }
-                    qbe_rc_inc(g, clo_v, loc.ty)
+                    if !clo_borrowed {
+                      qbe_rc_inc(g, clo_v, loc.ty)
+                    }
                     let arg_vals : Array[String] = []
                     let arg_tys : Array[Ty] = []
+                    let arg_borrowed : Array[Bool] = []
                     let guards = qbe_arg_guards_in_order(g, args)
-                    qbe_guard_callee(g, guards, args, qval(clo_v, loc.ty), false)
+                    qbe_guard_callee(g, guards, args, qval(clo_v, loc.ty), clo_borrowed)
                     let mut i = 0
                     while i < args.length() {
                       let ep : Option[Ty] = if i < ptys.length() {
@@ -51861,20 +52223,28 @@ fn qbe_emit_expr_inner(
                       } else {
                         None
                       }
-                      let av = qbe_emit_expr(g, args[i], ep)
-                      arg_vals.push(av.reg)
-                      arg_tys.push(av.ty)
+                      let aa = qbe_emit_arg_maybe_borrow(g, args[i], ep, can_borrow)
+                      arg_vals.push(aa.qv.reg)
+                      arg_tys.push(aa.qv.ty)
+                      arg_borrowed.push(aa.borrowed)
                       qbe_guard_val(
                         g,
                         guards,
-                        QbeArgVal::{ qv: av, borrowed: false },
+                        aa,
                         false,
                         guards.exits[i],
                       )
                       i = i + 1
                     }
                     qbe_release_guards(g, guards)
-                    let res = qbe_emit_closure_call(g, clo_v, arg_vals, arg_tys)
+                    let res = qbe_emit_closure_call_borrowed(
+                      g,
+                      clo_v,
+                      clo_borrowed,
+                      arg_vals,
+                      arg_tys,
+                      arg_borrowed,
+                    )
                     g.block_immut_fields = Map([])
                     return qval(qbe_from_l(g, res, rty), rty)
                   }
@@ -52777,7 +53147,10 @@ fn qbe_emit_expr_inner(
           }
         }
         _ => {
-          let cv = qbe_emit_expr(g, callee, None)
+          let can_borrow = !qbe_expr_may_mutate_locals(g, callee) &&
+            !qbe_args_may_mutate_locals(g, args)
+          let ca = qbe_emit_arg_maybe_borrow(g, callee, None, can_borrow)
+          let cv = ca.qv
           let mut ptys : Array[Ty] = []
           let mut rty = TError
           match cv.ty {
@@ -52788,9 +53161,10 @@ fn qbe_emit_expr_inner(
             _ => ()
           }
           let guards = qbe_arg_guards_in_order(g, args)
-          qbe_guard_callee(g, guards, args, cv, false)
+          qbe_guard_callee(g, guards, args, cv, ca.borrowed)
           let arg_vals : Array[String] = []
           let arg_tys : Array[Ty] = []
+          let arg_borrowed : Array[Bool] = []
           let mut i = 0
           while i < args.length() {
             let ep : Option[Ty] = if i < ptys.length() {
@@ -52798,14 +53172,22 @@ fn qbe_emit_expr_inner(
             } else {
               None
             }
-            let av = qbe_emit_expr(g, args[i], ep)
-            arg_vals.push(av.reg)
-            arg_tys.push(av.ty)
-            qbe_guard_val(g, guards, QbeArgVal::{ qv: av, borrowed: false }, false, guards.exits[i])
+            let aa = qbe_emit_arg_maybe_borrow(g, args[i], ep, can_borrow)
+            arg_vals.push(aa.qv.reg)
+            arg_tys.push(aa.qv.ty)
+            arg_borrowed.push(aa.borrowed)
+            qbe_guard_val(g, guards, aa, false, guards.exits[i])
             i = i + 1
           }
           qbe_release_guards(g, guards)
-          let res = qbe_emit_closure_call(g, cv.reg, arg_vals, arg_tys)
+          let res = qbe_emit_closure_call_borrowed(
+            g,
+            cv.reg,
+            ca.borrowed,
+            arg_vals,
+            arg_tys,
+            arg_borrowed,
+          )
           g.block_immut_fields = Map([])
           qval(qbe_from_l(g, res, rty), rty)
         }
@@ -54344,49 +54726,28 @@ fn qbe_emit_expr_inner(
             qbe_scope_push(g)
             let elem_slots : Array[String] = []
             let elem_tys : Array[Ty] = []
-            let elem_borrowed : Array[Bool] = []
+            let elem_owner_slots : Array[String] = []
+            let elem_owner_names : Array[String] = []
             let mut ei = 0
             while ei < elems.length() {
               let mut e_borrowed = false
+              let mut e_owner_slot = ""
+              let mut e_owner_name = ""
               let mut ev = qval("0", TError)
               match elems[ei] {
                 EIdent(xname, _) =>
                   match qbe_lookup_local(g, xname) {
                     Some(loc) =>
-                      if !loc.is_cell {
-                      let mut reassigned = false
-                      let mut ej = ei + 1
-                      while ej < elems.length() {
-                        if qbe_expr_assigns_ident(elems[ej], xname) {
-                          reassigned = true
-                          break
+                      match qbe_resolve_match_scrut_borrow_owner(g, loc, xname, arms, elems, ei + 1) {
+                        Some((os, on)) => {
+                          let r = qbe_load_local_slot(g, loc.slot, loc.ty)
+                          ev = qval(r, loc.ty)
+                          e_borrowed = true
+                          e_owner_slot = os
+                          e_owner_name = on
                         }
-                        ej = ej + 1
+                        None => ()
                       }
-                      if !reassigned {
-                        ai = 0
-                        while ai < arms.length() {
-                          match arms[ai].guard_expr {
-                            Some(ge) =>
-                              if qbe_expr_assigns_ident(ge, xname) {
-                                reassigned = true
-                                break
-                              }
-                            None => ()
-                          }
-                          if qbe_expr_assigns_ident(arms[ai].body, xname) {
-                            reassigned = true
-                            break
-                          }
-                          ai = ai + 1
-                        }
-                      }
-                      if !reassigned {
-                        let r = qbe_load_local_slot(g, loc.slot, loc.ty)
-                        ev = qval(r, loc.ty)
-                        e_borrowed = true
-                      }
-                    }
                     None => ()
                   }
                 EField(EIdent(xname, _), fname, _) =>
@@ -54409,68 +54770,50 @@ fn qbe_emit_expr_inner(
                                   fi = fi + 1
                                 }
                                 if found_immut >= 0 {
-                                  let mut reassigned = false
-                                  let mut ej = ei + 1
-                                  while ej < elems.length() {
-                                    if qbe_expr_assigns_ident(elems[ej], xname) {
-                                      reassigned = true
-                                      break
-                                    }
-                                    ej = ej + 1
-                                  }
-                                  if !reassigned {
-                                    ai = 0
-                                    while ai < arms.length() {
-                                      match arms[ai].guard_expr {
-                                        Some(ge) =>
-                                          if qbe_expr_assigns_ident(ge, xname) {
-                                            reassigned = true
-                                            break
-                                          }
-                                        None => ()
-                                      }
-                                      if qbe_expr_assigns_ident(arms[ai].body, xname) {
-                                        reassigned = true
-                                        break
-                                      }
-                                      ai = ai + 1
-                                    }
-                                  }
-                                  if !reassigned {
-                                    let fkey = xname + "." + fname
-                                    match g.hoisted_fields.get(fkey) {
-                                      Some(hv) => {
-                                        ev = hv
-                                        e_borrowed = true
-                                      }
-                                      None =>
-                                        match g.block_immut_fields.get(fkey) {
-                                          Some(bv) => {
-                                            ev = bv
-                                            e_borrowed = true
-                                          }
-                                          None => {
-                                            let subst = make_subst(
-                                              sinfo.decl.type_params,
-                                              sargs,
-                                            )
-                                            let fty = subst_ty(
-                                              sinfo.field_tys[found_immut],
-                                              subst,
-                                            )
-                                            let obj_p = qbe_tmp(g)
-                                            let fp = qbe_tmp(g)
-                                            qbe_emit(g, obj_p + " =l loadl " + loc.slot)
-                                            qbe_emit(
-                                              g,
-                                              fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
-                                            )
-                                            let fv = qbe_load_heap_slot(g, fp, fty)
-                                            ev = qval(fv, fty)
-                                            e_borrowed = true
-                                          }
+                                  match qbe_resolve_match_scrut_borrow_owner(g, loc, xname, arms, elems, ei + 1) {
+                                    Some((os, on)) => {
+                                      let fkey = xname + "." + fname
+                                      match g.hoisted_fields.get(fkey) {
+                                        Some(hv) => {
+                                          ev = hv
+                                          e_borrowed = true
+                                          e_owner_slot = os
+                                          e_owner_name = on
                                         }
+                                        None =>
+                                          match g.block_immut_fields.get(fkey) {
+                                            Some(bv) => {
+                                              ev = bv
+                                              e_borrowed = true
+                                              e_owner_slot = os
+                                              e_owner_name = on
+                                            }
+                                            None => {
+                                              let subst = make_subst(
+                                                sinfo.decl.type_params,
+                                                sargs,
+                                              )
+                                              let fty = subst_ty(
+                                                sinfo.field_tys[found_immut],
+                                                subst,
+                                              )
+                                              let obj_p = qbe_tmp(g)
+                                              let fp = qbe_tmp(g)
+                                              qbe_emit(g, obj_p + " =l loadl " + loc.slot)
+                                              qbe_emit(
+                                                g,
+                                                fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
+                                              )
+                                              let fv = qbe_load_heap_slot(g, fp, fty)
+                                              ev = qval(fv, fty)
+                                              e_borrowed = true
+                                              e_owner_slot = os
+                                              e_owner_name = on
+                                            }
+                                          }
+                                      }
                                     }
+                                    None => ()
                                   }
                                 }
                               }
@@ -54486,16 +54829,23 @@ fn qbe_emit_expr_inner(
               if !e_borrowed {
                 ev = qbe_emit_expr(g, elems[ei], None)
               }
+              let ename = "__match_tup_" + ei.to_string()
               let eloc = qbe_define_local(
                 g,
-                "__match_tup_" + ei.to_string(),
+                ename,
                 ev.ty,
                 !e_borrowed,
               )
               qbe_store_local_slot(g, ev.reg, eloc.slot, ev.ty)
               elem_slots.push(eloc.slot)
               elem_tys.push(ev.ty)
-              elem_borrowed.push(e_borrowed)
+              if !e_borrowed {
+                elem_owner_slots.push(eloc.slot)
+                elem_owner_names.push(ename)
+              } else {
+                elem_owner_slots.push(e_owner_slot)
+                elem_owner_names.push(e_owner_name)
+              }
               ei = ei + 1
             }
             let tup_scrut_ty = TTuple(elem_tys)
@@ -54557,18 +54907,20 @@ fn qbe_emit_expr_inner(
                 }
               }
               qbe_scope_push(g)
-              let has_guard = match arm.guard_expr {
-                Some(_) => true
-                None => false
-              }
               if grp_end == i + 1 {
                 match arm.pat {
                   PTuple(subs, _) => {
                     let mut k = 0
                     while k < subs.length() && k < elem_tys.length() {
                       let bind_ek = qbe_load_local_slot(g, elem_slots[k], elem_tys[k])
-                      let ek_borrow = !has_guard && elem_borrowed[k]
-                      qbe_emit_pat_bind(g, subs[k], bind_ek, elem_tys[k], ek_borrow, arm.body)
+                      qbe_emit_pat_bind_borrowed(
+                        g,
+                        subs[k],
+                        bind_ek,
+                        elem_tys[k],
+                        elem_owner_slots[k],
+                        elem_owner_names[k],
+                      )
                       k = k + 1
                     }
                   }
@@ -54766,35 +55118,23 @@ fn qbe_emit_expr_inner(
       }
       qbe_scope_push(g)
       let mut scrut_borrowed = false
+      let mut scrut_owner_slot = ""
+      let mut scrut_owner_name = ""
       let mut sv = qval("0", TError)
       match scrut {
         EIdent(xname, _) =>
           match qbe_lookup_local(g, xname) {
             Some(loc) =>
-              if !loc.is_cell {
-              let mut reassigned = false
-              let mut ai = 0
-              while ai < arms.length() {
-                match arms[ai].guard_expr {
-                  Some(ge) =>
-                    if qbe_expr_assigns_ident(ge, xname) {
-                      reassigned = true
-                      break
-                    }
-                  None => ()
+              match qbe_resolve_match_scrut_borrow_owner(g, loc, xname, arms, [], 0) {
+                Some((os, on)) => {
+                  let r = qbe_load_local_slot(g, loc.slot, loc.ty)
+                  sv = qval(r, loc.ty)
+                  scrut_borrowed = true
+                  scrut_owner_slot = os
+                  scrut_owner_name = on
                 }
-                if qbe_expr_assigns_ident(arms[ai].body, xname) {
-                  reassigned = true
-                  break
-                }
-                ai = ai + 1
+                None => ()
               }
-              if !reassigned {
-                let r = qbe_load_local_slot(g, loc.slot, loc.ty)
-                sv = qval(r, loc.ty)
-                scrut_borrowed = true
-              }
-            }
             None => ()
           }
         EField(EIdent(xname, _), fname, _) =>
@@ -54817,58 +55157,50 @@ fn qbe_emit_expr_inner(
                           fi = fi + 1
                         }
                         if found_immut >= 0 {
-                          let mut reassigned = false
-                          let mut ai = 0
-                          while ai < arms.length() {
-                            match arms[ai].guard_expr {
-                              Some(ge) =>
-                                if qbe_expr_assigns_ident(ge, xname) {
-                                  reassigned = true
-                                  break
+                          match qbe_resolve_match_scrut_borrow_owner(g, loc, xname, arms, [], 0) {
+                            Some((os, on)) => {
+                              let fkey = xname + "." + fname
+                              match g.hoisted_fields.get(fkey) {
+                                Some(hv) => {
+                                  sv = hv
+                                  scrut_borrowed = true
+                                  scrut_owner_slot = os
+                                  scrut_owner_name = on
                                 }
-                              None => ()
-                            }
-                            if qbe_expr_assigns_ident(arms[ai].body, xname) {
-                              reassigned = true
-                              break
-                            }
-                            ai = ai + 1
-                          }
-                          if !reassigned {
-                            let fkey = xname + "." + fname
-                            match g.hoisted_fields.get(fkey) {
-                              Some(hv) => {
-                                sv = hv
-                                scrut_borrowed = true
+                                None =>
+                                  match g.block_immut_fields.get(fkey) {
+                                    Some(bv) => {
+                                      sv = bv
+                                      scrut_borrowed = true
+                                      scrut_owner_slot = os
+                                      scrut_owner_name = on
+                                    }
+                                    None => {
+                                      let subst = make_subst(
+                                        sinfo.decl.type_params,
+                                        sargs,
+                                      )
+                                      let fty = subst_ty(
+                                        sinfo.field_tys[found_immut],
+                                        subst,
+                                      )
+                                      let obj_p = qbe_tmp(g)
+                                      let fp = qbe_tmp(g)
+                                      qbe_emit(g, obj_p + " =l loadl " + loc.slot)
+                                      qbe_emit(
+                                        g,
+                                        fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
+                                      )
+                                      let fv = qbe_load_heap_slot(g, fp, fty)
+                                      sv = qval(fv, fty)
+                                      scrut_borrowed = true
+                                      scrut_owner_slot = os
+                                      scrut_owner_name = on
+                                    }
+                                  }
                               }
-                              None =>
-                                match g.block_immut_fields.get(fkey) {
-                                  Some(bv) => {
-                                    sv = bv
-                                    scrut_borrowed = true
-                                  }
-                                  None => {
-                                    let subst = make_subst(
-                                      sinfo.decl.type_params,
-                                      sargs,
-                                    )
-                                    let fty = subst_ty(
-                                      sinfo.field_tys[found_immut],
-                                      subst,
-                                    )
-                                    let obj_p = qbe_tmp(g)
-                                    let fp = qbe_tmp(g)
-                                    qbe_emit(g, obj_p + " =l loadl " + loc.slot)
-                                    qbe_emit(
-                                      g,
-                                      fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
-                                    )
-                                    let fv = qbe_load_heap_slot(g, fp, fty)
-                                    sv = qval(fv, fty)
-                                    scrut_borrowed = true
-                                  }
-                                }
                             }
+                            None => ()
                           }
                         }
                       }
@@ -55008,6 +55340,10 @@ fn qbe_emit_expr_inner(
       }
       let scrut_loc = qbe_define_local(g, "__match_scrut", sv.ty, !scrut_borrowed)
       qbe_store_local_slot(g, sv.reg, scrut_loc.slot, sv.ty)
+      if !scrut_borrowed {
+        scrut_owner_slot = scrut_loc.slot
+        scrut_owner_name = "__match_scrut"
+      }
       // Dense guardless single-layer TEnum match -> native QBE jtbl jump table
       if arms.length() >= 4 {
         match sv.ty {
@@ -55184,7 +55520,7 @@ fn qbe_emit_expr_inner(
                     g.known_min_len_arrs = qbe_clone_int_map(pre_kml)
                     if qbe_pat_has_binds(arm.pat) {
                       let bind_sv = qbe_load_local_slot(g, scrut_loc.slot, sv.ty)
-                      qbe_emit_pat_bind(g, arm.pat, bind_sv, sv.ty, true, arm.body)
+                      qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, sv.ty, scrut_owner_slot, scrut_owner_name)
                     }
                     let jtbl_dp_pinned : Array[String] = []
                     qbe_pin_top_scope_for_arm(g, None, arm.body, jtbl_dp_pinned)
@@ -55246,7 +55582,7 @@ fn qbe_emit_expr_inner(
                     g.known_min_len_arrs = qbe_clone_int_map(pre_kml)
                     if qbe_pat_has_binds(arm.pat) {
                       let bind_sv = qbe_load_local_slot(g, scrut_loc.slot, sv.ty)
-                      qbe_emit_pat_bind(g, arm.pat, bind_sv, sv.ty, true, arm.body)
+                      qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, sv.ty, scrut_owner_slot, scrut_owner_name)
                     }
                     let jtbl_dp_pinned : Array[String] = []
                     qbe_pin_top_scope_for_arm(g, None, arm.body, jtbl_dp_pinned)
@@ -55386,11 +55722,7 @@ fn qbe_emit_expr_inner(
         qbe_scope_push(g)
         if grp_end == i + 1 && qbe_pat_has_binds(arm.pat) {
           let bind_sv = qbe_load_local_slot(g, scrut_loc.slot, sv.ty)
-          let arm_allow_borrow = match arm.guard_expr {
-            Some(_) => false
-            None => true
-          }
-          qbe_emit_pat_bind(g, arm.pat, bind_sv, sv.ty, arm_allow_borrow, arm.body)
+          qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, sv.ty, scrut_owner_slot, scrut_owner_name)
         }
         let arm_dp_pinned : Array[String] = []
         qbe_pin_top_scope_for_arm(g, arm.guard_expr, arm.body, arm_dp_pinned)
@@ -68316,7 +68648,7 @@ fn qbe_emit_tco_return(
       let saved_roots = g.tco_borrowed_roots
       if has_is {
         qbe_scope_push(g)
-        qbe_emit_cond_branch_bind(g, cond, l_then, l_else, Some(then_stmts))
+        qbe_emit_cond_branch_bind_ex(g, cond, l_then, l_else, Some(then_stmts), false)
         qbe_emit_lbl(g, l_then)
         // Pattern vars from `is` may shadow borrowed roots; conservatively drop any shadowed names
         let cur_sc = g.scopes[g.scopes.length() - 1]

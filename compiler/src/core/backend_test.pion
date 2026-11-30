@@ -15527,20 +15527,18 @@ test "wave_l0: QBE lowering for nested tuple patterns, Array truncate/is_empty, 
   assert_true(gen_s >= 0, ssa2)
   let gen_e = p18_find_from(ssa2, "\n}\n", gen_s)
   assert_true(gen_e > gen_s, ssa2)
-  // Generic trait guard must retain scrutinee xs[0] AND binding s -> >= 2 rc_inc calls.
+  // Generic trait guard must retain scrutinee xs[0] (>= 1 rc_inc); pattern binding s borrows from retained scrutinee.
   let gen_inc1 = p18_find_from(ssa2, "call $pion_rc_inc(", gen_s)
-  let gen_inc2 = p18_find_from(ssa2, "call $pion_rc_inc(", gen_inc1 + 1)
-  assert_true(gen_inc1 > gen_s && gen_inc2 > gen_inc1 && gen_inc2 < gen_e, "generic trait guard must retain xs[0]: " + ssa2)
+  assert_true(gen_inc1 > gen_s && gen_inc1 < gen_e, "generic trait guard must retain xs[0]: " + ssa2)
   let con_s = p18_find_from(ssa2, "function w $pion_fn_f_concrete(", 0)
   assert_true(con_s >= 0, ssa2)
   let con_e = p18_find_from(ssa2, "\n}\n", con_s)
   assert_true(con_e > con_s, ssa2)
-  // Concrete Byte.to_int guard borrows scrutinee xs[0] -> exactly 1 rc_inc (for binding s), no second rc_inc.
+  // Concrete Byte.to_int guard borrows both scrutinee xs[0] and pattern binding s -> 0 rc_inc.
   let con_inc1 = p18_find_from(ssa2, "call $pion_rc_inc(", con_s)
-  let con_inc2 = if con_inc1 >= 0 && con_inc1 < con_e { p18_find_from(ssa2, "call $pion_rc_inc(", con_inc1 + 1) } else { -1 }
   assert_true(
-    con_inc1 > con_s && con_inc1 < con_e && (con_inc2 < 0 || con_inc2 > con_e),
-    "concrete Byte.to_int guard must have exactly 1 rc_inc (for binding s, not scrutinee): " + ssa2,
+    con_inc1 < 0 || con_inc1 > con_e,
+    "concrete Byte.to_int guard must borrow both scrutinee and binding s (0 rc_inc): " + ssa2,
   )
 }
 
@@ -23531,8 +23529,13 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|}
     #|pub struct RecNode {
     #|  num : Int
-    #|  label : String
+    #|  mut label : String
     #|  next : Option[RecNode]
+    #|}
+    #|pub struct ImmutRecNode {
+    #|  num : Int
+    #|  label : String
+    #|  next : Option[ImmutRecNode]
     #|}
     #|let g : SigState = SigState::{
     #|  active_sub: 0,
@@ -23609,8 +23612,18 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|pub fn rec_walk(n : Option[RecNode]) -> Int {
     #|  match n {
     #|    Some(node) => {
-    #|      let s = node.label
+    #|      let s = node.label + "!"
     #|      let rest = rec_walk(node.next)
+    #|      node.num + s.length() + rest
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|pub fn rec_walk_immut(n : Option[ImmutRecNode]) -> Int {
+    #|  match n {
+    #|    Some(node) => {
+    #|      let s = node.label
+    #|      let rest = rec_walk_immut(node.next)
     #|      node.num + s.length() + rest
     #|    }
     #|    None => 0
@@ -23619,7 +23632,7 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|pub fn cold_non_rec(n : Option[RecNode]) -> Int {
     #|  match n {
     #|    Some(node) => {
-    #|      let s = node.label
+    #|      let s = node.label + "!"
     #|      node.num + s.length()
     #|    }
     #|    None => 0
@@ -23672,8 +23685,13 @@ test "p139 global const borrow, heap index field projection, and compact self-re
   let f_neg_c2 = j2_extract_fn(nat_ssa, "function l $pion_fn_inline_clo_global_flat_lit(")
   assert_true(f_neg_c2.length() > 0, nat_ssa)
   assert_true(f_neg_c2.contains("$pion_alloc_uninit"), f_neg_c2)
-  // Positive 4: compact non-tail self-recursive function gets inline RC fast paths in release SSA,
-  // while a cold non-recursive leaf function stays compact.
+  // Positive 4: compact non-tail self-recursive function with RC retains inline RC fast paths
+  // in release SSA, while an immutable recursive walk borrows through match with 0 RC and a
+  // cold non-recursive leaf function stays compact.
+  let f_rec_immut = j2_extract_fn(nat_ssa, "function w $pion_fn_rec_walk_immut(")
+  assert_true(f_rec_immut.length() > 0, nat_ssa)
+  assert_true(!f_rec_immut.contains("$pion_rc_inc"), f_rec_immut)
+  assert_true(!f_rec_immut.contains("$pion_rc_dec"), f_rec_immut)
   let opt_ssa = inline_native_rc_ssa(nat_ssa)
   let f_rec = j2_extract_fn(opt_ssa, "function w $pion_fn_rec_walk(")
   assert_true(f_rec.length() > 0, opt_ssa)
@@ -24030,4 +24048,249 @@ test "wave2_borrowed_tuple_destructure_runtime" {
   }
   sb.write_char(',')
   assert_eq(sb.to_string().length(), 13)
+}
+
+///|
+test "w3 borrow rc elision: EClosure args, closure calls, match and is pattern bindings" {
+  let src =
+    #|pub struct W3Node {
+    #|  label : String
+    #|  child : Option[W3Node]
+    #|}
+    #|pub struct W3MutBox {
+    #|  mut item : W3Node
+    #|  mut cb : (W3Node) -> Int
+    #|  immut_cb : (W3Node) -> Int
+    #|}
+    #|fn W3Node::visit(self : W3Node, f : (W3Node) -> Int) -> Int {
+    #|  let a = f(self)
+    #|  match self.child {
+    #|    Some(c) => a + f(c)
+    #|    None => a
+    #|  }
+    #|}
+    #|pub fn w3_hof_with_closure(n : W3Node) -> Int {
+    #|  n.visit(fn(x : W3Node) -> Int { x.label.length() })
+    #|}
+    #|pub fn w3_guarded_match_borrow(o : Option[W3Node], pred : (W3Node) -> Bool) -> Int {
+    #|  match o {
+    #|    Some(c) if pred(c) => c.label.length()
+    #|    Some(c) => c.label.length() + 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|pub fn w3_is_borrow(o : Option[W3Node], f : (W3Node) -> Int) -> Int {
+    #|  if o is Some(c) && c.child is Some(gc) {
+    #|    f(c) + f(gc)
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|pub fn w3_immut_field_cb_call(b : W3MutBox, n : W3Node) -> Int {
+    #|  b.immut_cb(n)
+    #|}
+    #|pub fn w3_neg_mut_cell_capture(n0 : W3Node) -> Int {
+    #|  let mut x = n0
+    #|  x.visit(fn(cur : W3Node) -> Int {
+    #|    x = W3Node::{ label: "replaced", child: None }
+    #|    cur.label.length()
+    #|  })
+    #|}
+    #|pub fn w3_neg_mut_field_arg(b : W3MutBox) -> Int {
+    #|  b.item.visit(fn(cur : W3Node) -> Int {
+    #|    b.item = W3Node::{ label: "replaced", child: None }
+    #|    cur.label.length()
+    #|  })
+    #|}
+    #|pub fn w3_neg_mut_cb_field(b : W3MutBox, n : W3Node) -> Int {
+    #|  b.cb(n)
+    #|}
+    #|pub fn w3_neg_is_mutated(o0 : Option[W3Node]) -> Int {
+    #|  let mut o = o0
+    #|  if o is Some(c) {
+    #|    o = None
+    #|    c.label.length()
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|pub fn w3_neg_match_mutated(o0 : Option[W3Node]) -> Int {
+    #|  let mut o = o0
+    #|  match o {
+    #|    Some(c) => {
+    #|      o = None
+    #|      c.label.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+  let cr = check_source_files_full("w3_elide", ["w3.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  // Positive 1: `W3Node::visit` borrows closure `f`, `self`, and `Some(c)` -> 0 RC.
+  let f_visit = j2_extract_fn(nat_ssa, "function w $pion_m_W3Node__visit(")
+  assert_true(f_visit.length() > 0, nat_ssa)
+  assert_true(!f_visit.contains("$pion_rc_inc"), f_visit)
+  assert_true(!f_visit.contains("$pion_rc_dec"), f_visit)
+  // Positive 2: `n.visit(fn(x) { ... })` borrows `n` across `EClosure` arg -> 0 RC after cleanup.
+  let clean_ssa = cleanup_native_rc_ssa(nat_ssa)
+  let f_hof = j2_extract_fn(clean_ssa, "function w $pion_fn_w3_hof_with_closure(")
+  assert_true(f_hof.length() > 0, clean_ssa)
+  assert_true(!f_hof.contains("$pion_rc_inc"), f_hof)
+  assert_true(!f_hof.contains("$pion_rc_dec"), f_hof)
+  // Positive 3: guarded `Some(c) if pred(c)` borrows both `c` and `pred` -> 0 RC.
+  let f_gmatch = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_guarded_match_borrow(")
+  assert_true(f_gmatch.length() > 0, nat_ssa)
+  assert_true(!f_gmatch.contains("$pion_rc_inc"), f_gmatch)
+  assert_true(!f_gmatch.contains("$pion_rc_dec"), f_gmatch)
+  // Positive 4: chained `if o is Some(c) && c.child is Some(gc)` borrows `c`, `gc`, `f` -> 0 RC.
+  let f_is = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_is_borrow(")
+  assert_true(f_is.length() > 0, nat_ssa)
+  assert_true(!f_is.contains("$pion_rc_inc"), f_is)
+  assert_true(!f_is.contains("$pion_rc_dec"), f_is)
+  // Positive 5: immutable struct-field closure call `b.immut_cb(n)` borrows `b`, `immut_cb`, `n` -> 0 RC.
+  let f_icb = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_immut_field_cb_call(")
+  assert_true(f_icb.length() > 0, nat_ssa)
+  assert_true(!f_icb.contains("$pion_rc_inc"), f_icb)
+  assert_true(!f_icb.contains("$pion_rc_dec"), f_icb)
+  // Negative 1: closure-mutated cell local `x` MUST retain `x` before calling `visit`.
+  let f_ncell = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_cell_capture(")
+  assert_true(f_ncell.length() > 0, nat_ssa)
+  assert_true(f_ncell.contains("$pion_rc_inc") && f_ncell.contains("$pion_rc_dec"), f_ncell)
+  // Negative 2: mutable struct field `b.item` receiver MUST retain across closure arg.
+  let f_nmf = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_field_arg(")
+  assert_true(f_nmf.length() > 0, nat_ssa)
+  assert_true(f_nmf.contains("$pion_rc_inc") && f_nmf.contains("$pion_rc_dec"), f_nmf)
+  // Negative 3: mutable struct-field closure `b.cb(n)` MUST retain `b.cb`.
+  let f_ncb = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_cb_field(")
+  assert_true(f_ncb.length() > 0, nat_ssa)
+  assert_true(f_ncb.contains("$pion_rc_inc") && f_ncb.contains("$pion_rc_dec"), f_ncb)
+  // Negative 4: `if o is Some(c) { o = None; ... }` MUST retain `c`.
+  let f_nis = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_is_mutated(")
+  assert_true(f_nis.length() > 0, nat_ssa)
+  assert_true(f_nis.contains("$pion_rc_inc") && f_nis.contains("$pion_rc_dec"), f_nis)
+  // Negative 5: `match o { Some(c) => { o = None; ... } }` MUST retain scrutinee `o`.
+  let f_nmat = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_match_mutated(")
+  assert_true(f_nmat.length() > 0, nat_ssa)
+  assert_true(f_nmat.contains("$pion_rc_inc") && f_nmat.contains("$pion_rc_dec"), f_nmat)
+}
+
+///|
+struct W3RtNode {
+  label : String
+  next : Option[W3RtNode]
+}
+
+///|
+struct W3RtHolder {
+  mut cur : W3RtNode
+  mut cb : (W3RtNode) -> Int
+}
+
+///|
+fn W3RtNode::apply_cb(self : W3RtNode, f : (W3RtNode) -> Int) -> Int {
+  f(self)
+}
+
+///|
+fn w3_rt_escape_from_match(o : Option[W3RtNode], take : Bool) -> Option[W3RtNode] {
+  match o {
+    Some(n) if take => Some(n)
+    Some(n) => {
+      let _ = n.label.length()
+      None
+    }
+    None => None
+  }
+}
+
+///|
+test "w3 borrow rc elision runtime safety: aliasing, mut capture, guard fail, escape, is/while mutation" {
+  // 1. Mut cell captured and overwritten inside closure while receiver is live.
+  let mut x = W3RtNode::{ label: "orig_" + "cell_payload_1234567890", next: None }
+  let r1 = x.apply_cb(fn(cur : W3RtNode) -> Int {
+    x = W3RtNode::{ label: "new", next: None }
+    cur.label.length()
+  })
+  assert_eq(r1, 28)
+  assert_eq(x.label, "new")
+
+  // 2. Mutable struct field receiver + mutable closure field overwritten mid-call.
+  let h = W3RtHolder::{
+    cur: W3RtNode::{ label: "field_" + "payload_abcdefghij", next: None },
+    cb: fn(n : W3RtNode) -> Int { n.label.length() },
+  }
+  let r2 = h.cur.apply_cb(fn(cur : W3RtNode) -> Int {
+    h.cur = W3RtNode::{ label: "swapped", next: None }
+    cur.label.length()
+  })
+  assert_eq(r2, 24)
+  assert_eq(h.cur.label, "swapped")
+
+  h.cb = fn(cur : W3RtNode) -> Int {
+    h.cb = fn(_n : W3RtNode) -> Int { 999 }
+    cur.label.length()
+  }
+  assert_eq(h.cb(h.cur), 7)
+  assert_eq(h.cb(h.cur), 999)
+
+  // 3. Array element arg cleared inside closure callback.
+  let arr : Array[W3RtNode] = [W3RtNode::{ label: "arr_" + "elem_keep_alive_123", next: None }]
+  let r3 = arr[0].apply_cb(fn(cur : W3RtNode) -> Int {
+    arr.clear()
+    cur.label.length()
+  })
+  assert_eq(r3, 23)
+  assert_eq(arr.length(), 0)
+
+  // 4. Match & `is` when scrutinee `mut` local is overwritten inside body/loop.
+  let mut opt : Option[W3RtNode] = Some(W3RtNode::{ label: "match_" + "mut_scrut_12345", next: None })
+  let r4 = match opt {
+    Some(n) => {
+      opt = None
+      n.label.length()
+    }
+    None => -1
+  }
+  assert_eq(r4, 21)
+
+  let mut opt2 : Option[W3RtNode] = Some(W3RtNode::{ label: "is_" + "mut_scrut_67890", next: None })
+  let mut r5 = 0
+  if opt2 is Some(n) {
+    opt2 = None
+    r5 = n.label.length()
+  }
+  assert_eq(r5, 18)
+
+  let mut chain : Option[W3RtNode] = Some(W3RtNode::{
+    label: "node_" + "a",
+    next: Some(W3RtNode::{ label: "node_" + "bb", next: None }),
+  })
+  let mut sum = 0
+  while chain is Some(n) {
+    chain = n.next
+    sum = sum + n.label.length()
+  }
+  assert_eq(sum, 13)
+
+  // 5. Guarded match fallthrough + escape (return + closure capture + array push).
+  let fresh = Some(W3RtNode::{ label: "esc_" + "guard_ok_012345", next: None })
+  let escaped = w3_rt_escape_from_match(fresh, true)
+  assert_true(escaped is Some(_), "escaped should be Some")
+  match escaped {
+    Some(n) => assert_eq(n.label, "esc_guard_ok_012345")
+    None => assert_true(false, "unreachable")
+  }
+  let mut dropped_len = 0
+  let mut saved_cb : () -> Int = fn() -> Int { 0 }
+  match Some(W3RtNode::{ label: "clo_" + "capture_from_pat", next: None }) {
+    Some(n) if n.label.length() < 5 => dropped_len = -1
+    Some(n) => {
+      saved_cb = fn() -> Int { n.label.length() }
+      dropped_len = n.label.length()
+    }
+    None => ()
+  }
+  assert_eq(dropped_len, 20)
+  assert_eq(saved_cb(), 20)
 }
