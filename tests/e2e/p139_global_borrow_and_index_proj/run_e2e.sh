@@ -248,11 +248,23 @@ fn rec_walk(n : Option[RecNode]) -> Int {
   }
 }
 
+fn rec_walk_owned(n : Option[RecNode]) -> Int {
+  match n {
+    Some(node) => {
+      let s = node.label + "!"
+      let rest = rec_walk_owned(node.next)
+      node.num + s.length() + rest
+    }
+    None => 0
+  }
+}
+
 fn test_rec_walk() -> Int {
   let head = build_rec(10)
-  // vals: 1..10 = 55; labels "r_0".."r_9" each len 3 -> 30; total = 85
+  // vals: 1..10 = 55; labels "r_0".."r_9" each len 3 -> 30 (total 85); with "!" -> 40 (total 95)
   let r = rec_walk(head)
-  if r == 85 { 18 } else { 0 }
+  let r2 = rec_walk_owned(head)
+  if r == 85 && r2 == 95 { 18 } else { 0 }
 }
 
 fn test_mt_imm_proj(world : World) -> Int {
@@ -484,7 +496,10 @@ f_slots = get_fn("Tree__read_slots(")
 assert "$pion_rc_inc" not in f_slots and "$pion_rc_dec" not in f_slots, f"Tree::read_slots must have 0 RC:\n{f_slots}"
 
 f_rec = get_fn("rec_walk(")
-assert ("@_rci_fast_" in f_rec or "@_rcd_fast_" in f_rec), f"rec_walk must inline RC fast paths:\n{f_rec}"
+assert "$pion_rc_inc" not in f_rec and "$pion_rc_dec" not in f_rec, f"rec_walk must have 0 RC:\n{f_rec}"
+
+f_rec_owned = get_fn("rec_walk_owned(")
+assert ("@_rci_fast_" in f_rec_owned or "@_rcd_fast_" in f_rec_owned), f"rec_walk_owned must inline RC fast paths:\n{f_rec_owned}"
 PY
 
 DEV_OUT="$("$TMP_DIR/p139_dev")"
