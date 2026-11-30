@@ -884,34 +884,27 @@ PION_MINSIZE void pion_destroy_obj(void *obj) {
 PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
-    if (hdr->flags & PION_FLAG_IMMORTAL) {
-#ifdef PION_PROF
-        pion_prof_on_rc_inc(hdr->type_tag, 0, 1);
-#endif
-        return;
-    }
-    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
-        if (__builtin_expect(hdr->owner_tid != 0, 1)) {
-            hdr->local_rc++;
-#ifdef PION_PROF
-            pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
-#endif
-            return;
-        }
-        uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
-        atomic_store_explicit(&hdr->shared_rc, rc + 1u, memory_order_relaxed);
-#ifdef PION_PROF
-        pion_prof_on_rc_inc(hdr->type_tag, 1, 0);
-#endif
-        return;
-    } else if (__builtin_expect(hdr->owner_tid == pion_cur_tid_mt(), 1)) {
+    uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_cur_tid_mt();
+    if (__builtin_expect(hdr->owner_tid == cur_tid, 1)) {
         hdr->local_rc++;
 #ifdef PION_PROF
         pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
 #endif
         return;
     }
-    atomic_fetch_add_explicit(&hdr->shared_rc, 1, memory_order_relaxed);
+    if (hdr->flags & PION_FLAG_IMMORTAL) {
+#ifdef PION_PROF
+        pion_prof_on_rc_inc(hdr->type_tag, 0, 1);
+#endif
+        return;
+    }
+    if (__builtin_expect(!mt, 1)) {
+        uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
+        atomic_store_explicit(&hdr->shared_rc, rc + 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&hdr->shared_rc, 1, memory_order_relaxed);
+    }
 #ifdef PION_PROF
     pion_prof_on_rc_inc(hdr->type_tag, 1, 0);
 #endif
@@ -920,22 +913,27 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
 PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
+    uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_cur_tid_mt();
+    if (__builtin_expect(hdr->owner_tid == cur_tid, 1)) {
+#ifdef PION_PROF
+        pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
+#endif
+        if (__builtin_expect(--hdr->local_rc == 0, 0)) {
+            if (__builtin_expect(!mt, 1) ||
+                atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0) {
+                pion_destroy(hdr, obj);
+            }
+        }
+        return;
+    }
     if (hdr->flags & PION_FLAG_IMMORTAL) {
 #ifdef PION_PROF
         pion_prof_on_rc_dec(hdr->type_tag, 0, 1);
 #endif
         return;
     }
-    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
-        if (__builtin_expect(hdr->owner_tid != 0, 1)) {
-#ifdef PION_PROF
-            pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
-#endif
-            if (--hdr->local_rc == 0) {
-                pion_destroy(hdr, obj);
-            }
-            return;
-        }
+    if (__builtin_expect(!mt, 1)) {
         uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
         atomic_store_explicit(&hdr->shared_rc, rc - 1u, memory_order_relaxed);
 #ifdef PION_PROF
@@ -943,16 +941,6 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
 #endif
         if (rc == 1u) {
             pion_destroy(hdr, obj);
-        }
-        return;
-    } else if (__builtin_expect(hdr->owner_tid == pion_cur_tid_mt(), 1)) {
-#ifdef PION_PROF
-        pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
-#endif
-        if (--hdr->local_rc == 0) {
-            if (atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0) {
-                pion_destroy(hdr, obj);
-            }
         }
         return;
     }
@@ -991,7 +979,6 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
         else pion_rc_dec(child);
 #else
         PionHeader *hdr = pion_hdr(child);
-        if (hdr->flags & PION_FLAG_IMMORTAL) continue;
         if (__builtin_expect(hdr->owner_tid == cur_tid, 1)) {
             if (!is_dec) {
                 hdr->local_rc++;
@@ -1000,6 +987,8 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
                     pion_destroy(hdr, child);
                 }
             }
+        } else if (hdr->flags & PION_FLAG_IMMORTAL) {
+            continue;
         } else if (__builtin_expect(!mt, 1)) {
             /* Single-threaded frozen object (`owner_tid == 0`): update shared_rc
              * inline without calling out to `pion_rc_inc` / `pion_rc_dec`. */
