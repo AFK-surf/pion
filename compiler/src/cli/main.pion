@@ -14699,6 +14699,7 @@ fn drv_compute_test_src_key(
   compiler_fp : String,
   qbe_target : String,
   qbe_macos_ver : String,
+  release : Bool,
   node : PkgNodeInput,
   pkg_root : String,
   pkg_cwd : String,
@@ -14716,6 +14717,9 @@ fn drv_compute_test_src_key(
 ) -> String {
   let sb = StringBuilder()
   drv_hash_field(sb, "testsrc_v2")
+  if release {
+    drv_hash_field(sb, "rel")
+  }
   drv_hash_field(sb, compiler_fp)
   drv_hash_field(sb, qbe_target)
   drv_hash_field(sb, qbe_macos_ver)
@@ -15213,6 +15217,7 @@ fn drv_exec_test_jobs(
   as_json : Bool,
   isolate : Bool,
   active_target : String,
+  release : Bool,
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
@@ -15302,13 +15307,13 @@ fn drv_exec_test_jobs(
         qbe_target +
         "|" +
         qbe_macos_ver +
-        "|" +
+        (if release { "|rel|" } else { "|" }) +
         sha256_hex(job.ssa),
       )
     }
     let dsb = StringBuilder()
     dsb.write_string(compiler_fp)
-    dsb.write_string("|testbin|")
+    dsb.write_string(if release { "|testbin_rel|" } else { "|testbin|" })
     dsb.write_string(qbe_target)
     dsb.write_string("|")
     dsb.write_string(qbe_macos_ver)
@@ -16007,6 +16012,7 @@ fn drv_build_needed_objects(
   jobs : Int,
   quiet : Bool,
   active_target : String,
+  release : Bool,
   pin : DrvCasPinSession,
 ) -> Result[DrvNeededObjs, String] {
   let n = order.length()
@@ -16105,7 +16111,7 @@ fn drv_build_needed_objects(
       node.sources,
       upstream_sigs,
       qbe_target,
-      false,
+      release,
       compiler_fp,
     )
     let obj_path = cache_dir + "/obj/" + key + ".o"
@@ -16176,7 +16182,7 @@ fn drv_build_needed_objects(
       let res = emit_qbe_package_multi_entry_target(
         cr.pkg,
         cr.tc,
-        false,
+        release,
         false,
         trans.topo_names[k],
         false,
@@ -16184,10 +16190,15 @@ fn drv_build_needed_objects(
         "main",
         false,
       )
+      let dep_ssa = if release {
+        inline_pion_native_rc_ssa_opts(res.ssa, 0)
+      } else {
+        res.ssa
+      }
       let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
       let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
       stub_paths[k] = stub_path
-      if !drv_write_cas_text_atomic(world, ssa_path, res.ssa) {
+      if !drv_write_cas_text_atomic(world, ssa_path, dep_ssa) {
         if !keep_native_ssa && miss_ssa_paths.length() > 0 {
           drv_remove_files(world, miss_ssa_paths, 0)
         }
@@ -16459,6 +16470,7 @@ fn drv_compile_ws_c_sources_parallel(
   topo_order : Array[Int],
   need_cstub : Array[Bool],
   qbe_target : String,
+  release : Bool,
   rt_lib : String,
   cache_dir : String,
   trace_cas : Bool,
@@ -16534,20 +16546,38 @@ fn drv_compile_ws_c_sources_parallel(
           let _ = fs_mkdir_p(world, cache_dir + "/obj")
           made_obj_dir = true
         }
+        let user_cc_flags : Array[String] = []
+        let mut user_has_opt = false
+        i = 0
+        while i < node.link_common.cc_flags.length() {
+          let fl = drv_resolve_cc_flag(node.dir, node.link_common.cc_flags[i])
+          if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+            user_has_opt = true
+          }
+          user_cc_flags.push(fl)
+          i = i + 1
+        }
+        i = 0
+        while i < plat.cc_flags.length() {
+          let fl = drv_resolve_cc_flag(node.dir, plat.cc_flags[i])
+          if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+            user_has_opt = true
+          }
+          user_cc_flags.push(fl)
+          i = i + 1
+        }
         let cc_flags : Array[String] = []
         i = 0
         while i < base_cc_flags.length() {
           cc_flags.push(base_cc_flags[i])
           i = i + 1
         }
-        i = 0
-        while i < node.link_common.cc_flags.length() {
-          cc_flags.push(drv_resolve_cc_flag(node.dir, node.link_common.cc_flags[i]))
-          i = i + 1
+        if release && !user_has_opt {
+          cc_flags.push("-O3")
         }
         i = 0
-        while i < plat.cc_flags.length() {
-          cc_flags.push(drv_resolve_cc_flag(node.dir, plat.cc_flags[i]))
+        while i < user_cc_flags.length() {
+          cc_flags.push(user_cc_flags[i])
           i = i + 1
         }
         let cstub_objs : Array[String] = []
@@ -16576,7 +16606,7 @@ fn drv_compile_ws_c_sources_parallel(
             eff_cc_flags.push(cc_flags[efi])
             efi = efi + 1
           }
-          let sec_flags = drv_c_source_section_flags(compiler, qbe_target, cc_flags)
+          let sec_flags = drv_c_source_section_flags(compiler, qbe_target, user_cc_flags)
           efi = 0
           while efi < sec_flags.length() {
             eff_cc_flags.push(sec_flags[efi])
@@ -16892,6 +16922,7 @@ fn drv_exec_wasm_test_units(
   tnames : Array[String],
   run_idx : Array[Int],
   as_json : Bool,
+  release : Bool,
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
@@ -16906,7 +16937,7 @@ fn drv_exec_wasm_test_units(
   let wasm_fp = drv_compute_self_fp(world, "wasm32-test-v1")
   let ksb = StringBuilder()
   ksb.write_string(wasm_fp)
-  ksb.write_string("|testwasm|")
+  ksb.write_string(if release { "|testwasm_rel|" } else { "|testwasm|" })
   let mut ui = 0
   while ui < ssa_units.length() {
     ksb.write_string(sha256_hex(ssa_units[ui]))
@@ -16998,6 +17029,7 @@ fn drv_run_ws_tests_collect(
   locked : Bool,
   offline : Bool,
   active_target : String,
+  release : Bool,
   out_tested : Array[String],
   out_pkgs : Array[String],
   out_names : Array[String],
@@ -17161,7 +17193,7 @@ fn drv_run_ws_tests_collect(
         let res = emit_qbe_package_multi_for_target(
           cr.pkg,
           cr.tc,
-          false,
+          release,
           false,
           trans.topo_names[k],
           true,
@@ -17229,7 +17261,7 @@ fn drv_run_ws_tests_collect(
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       if run_idx.length() > 0 {
-        let test_res = emit_qbe_test_package_target(cr.pkg, cr.tc, dep_names, "wasm32")
+        let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, dep_names, "wasm32", release)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(test_res.ssa, ns_prefix))
         match drv_exec_wasm_test_units(
@@ -17239,6 +17271,7 @@ fn drv_run_ws_tests_collect(
           tnames,
           run_idx,
           as_json,
+          release,
           out_pkgs,
           out_names,
           out_oks,
@@ -17257,7 +17290,7 @@ fn drv_run_ws_tests_collect(
     return Ok(deps_skipped)
   }
   let t_loaded = clock_now_ms(world)
-  let built = match drv_build_needed_objects(world, nodes, topo.order, trans, need, jobs, as_json, active_target, pin) {
+  let built = match drv_build_needed_objects(world, nodes, topo.order, trans, need, jobs, as_json, active_target, release, pin) {
     Err(msg) => {
       drv_cas_pin_close(world, pin)
       return Err(msg)
@@ -17301,6 +17334,7 @@ fn drv_run_ws_tests_collect(
     topo.order,
     need_cstub,
     qbe_target,
+    release,
     rt_lib,
     cache_dir,
     trace,
@@ -17449,6 +17483,7 @@ fn drv_run_ws_tests_collect(
       compiler_fp,
       qbe_target,
       qbe_macos_ver,
+      release,
       node,
       pkg_root,
       ws_pkg_cwd,
@@ -17604,15 +17639,19 @@ fn drv_run_ws_tests_collect(
       if tnames.length() == 0 {
         zero_meta_keys.push(miss_src_keys[mi])
       } else if run_idx.length() > 0 {
-        let test_res = emit_qbe_test_package_target(cr.pkg, cr.tc, trans.topo_names[tk], qbe_target)
-        let cleaned_ssa = cleanup_native_rc_ssa(test_res.ssa)
+        let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, trans.topo_names[tk], qbe_target, release)
+        let cleaned_ssa = if release {
+          inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+        } else {
+          cleanup_native_rc_ssa(test_res.ssa)
+        }
         let okey = sha256_hex(
           compiler_fp +
           "|testobj_v2|" +
           qbe_target +
           "|" +
           qbe_macos_ver +
-          "|" +
+          (if release { "|rel|" } else { "|" }) +
           sha256_hex(cleaned_ssa),
         )
         let spath = tb_dir + "/" + okey + ".ssa.tmp." + ssa_stamp + "_" + cur_si.to_string()
@@ -17701,6 +17740,7 @@ fn drv_run_ws_tests_collect(
     let w_cfp = compiler_fp
     let w_tb_dir = tb_dir
     let w_stamp = ssa_stamp
+    let w_rel = release
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -17848,15 +17888,19 @@ fn drv_run_ws_tests_collect(
               if tnames.length() == 0 {
                 let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z"]))
               } else if run_idx.length() > 0 {
-                let test_res = emit_qbe_test_package_target(cr.pkg, cr.tc, dep_names, qt)
-                let cleaned_ssa = cleanup_native_rc_ssa(test_res.ssa)
+                let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, dep_names, qt, w_rel)
+                let cleaned_ssa = if w_rel {
+                  inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+                } else {
+                  cleanup_native_rc_ssa(test_res.ssa)
+                }
                 let okey = sha256_hex(
                   w_cfp +
                   "|testobj_v2|" +
                   qt +
                   "|" +
                   qmv +
-                  "|" +
+                  (if w_rel { "|rel|" } else { "|" }) +
                   sha256_hex(cleaned_ssa),
                 )
                 let spath = w_tb_dir + "/" + okey + ".ssa.tmp." + w_stamp + "_" + cur_si
@@ -17998,7 +18042,7 @@ fn drv_run_ws_tests_collect(
     si = si + 1
   }
   let t_checked = clock_now_ms(world)
-  match drv_exec_test_jobs(world, test_jobs, jobs, as_json, isolate, active_target, out_pkgs, out_names, out_oks, pin) {
+  match drv_exec_test_jobs(world, test_jobs, jobs, as_json, isolate, active_target, release, out_pkgs, out_names, out_oks, pin) {
     Err(e) => {
       drv_cas_pin_close(world, pin)
       return Err(e)
@@ -18038,6 +18082,7 @@ fn drv_run_ws_tests(
   locked : Bool,
   offline : Bool,
   active_target : String,
+  release : Bool,
 ) -> Int {
   let tested : Array[String] = []
   let out_pkgs : Array[String] = []
@@ -18056,6 +18101,7 @@ fn drv_run_ws_tests(
     locked,
     offline,
     active_target,
+    release,
     tested,
     out_pkgs,
     out_names,
@@ -18105,6 +18151,7 @@ fn drv_run_tests_cmd(
   locked : Bool,
   offline : Bool,
   target_override : String,
+  release : Bool,
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   if !drv_target_is_valid(active_target) {
@@ -18146,6 +18193,7 @@ fn drv_run_tests_cmd(
           locked,
           offline,
           active_target,
+          release,
         )
       None => ()
     }
@@ -18198,6 +18246,7 @@ fn drv_run_tests_cmd(
             locked,
             offline,
             active_target,
+            release,
             all_tested,
             all_pkgs,
             all_names,
@@ -18243,6 +18292,7 @@ fn drv_run_tests_cmd(
           locked,
           offline,
           active_target,
+          release,
         )
         if rc != 0 {
           overall_rc = rc
@@ -18282,7 +18332,7 @@ fn drv_run_tests_cmd(
   let pin = drv_cas_pin_open(world, cache_dir)
   if drv_target_is_wasm(active_target) {
     if run_idx.length() > 0 {
-      let test_res = emit_qbe_test_package_target(cr.pkg, cr.tc, [], "wasm32")
+      let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", release)
       match drv_exec_wasm_test_units(
         world,
         "",
@@ -18290,6 +18340,7 @@ fn drv_run_tests_cmd(
         tnames,
         run_idx,
         as_json,
+        release,
         out_pkgs,
         out_names,
         out_oks,
@@ -18305,11 +18356,15 @@ fn drv_run_tests_cmd(
   } else {
     let test_jobs : Array[DrvTestJob] = []
     if run_idx.length() > 0 {
-      let test_res = emit_qbe_test_package_target(cr.pkg, cr.tc, [], active_target)
+      let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], active_target, release)
       let job_opts = drv_link_opts_from_libs(cli_libs)
       test_jobs.push(DrvTestJob::{
         label: "",
-        ssa: cleanup_native_rc_ssa(test_res.ssa),
+        ssa: if release {
+          inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+        } else {
+          cleanup_native_rc_ssa(test_res.ssa)
+        },
         ssa_path: "",
         okey: "",
         cached_bin: "",
@@ -18328,6 +18383,7 @@ fn drv_run_tests_cmd(
       as_json,
       isolate,
       active_target,
+      release,
       out_pkgs,
       out_names,
       out_oks,
@@ -24247,7 +24303,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [input1 ...]\n" +
-  "  pionc test [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>] [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>] [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input]\n" +
   "  pionc doc [--target <target>] [--json] [input1 ...]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
@@ -25517,6 +25573,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut target_override = ""
     let mut explicit_no_deps = false
     let mut explicit_deps = false
+    let mut explicit_release = false
+    let mut explicit_dev = false
     let mut locked = false
     let mut offline = false
     let mut isolate = false
@@ -25533,6 +25591,10 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       if a == "--json" {
         as_json = true
+      } else if a == "--release" {
+        explicit_release = true
+      } else if a == "--dev" {
+        explicit_dev = true
       } else if a == "--locked" {
         locked = true
       } else if a == "--offline" {
@@ -25597,6 +25659,13 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       i = i + 1
     }
+    if explicit_release && explicit_dev {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--release and --dev are mutually exclusive",
+      )
+    }
     if explicit_deps && explicit_no_deps {
       return drv_cmd_fail(
         world,
@@ -25643,6 +25712,7 @@ fn drv_main_dispatch(world : World) -> Int {
       locked,
       offline,
       target_override,
+      explicit_release,
     )
   } else if cmd == "doc" {
     let mut as_json = false

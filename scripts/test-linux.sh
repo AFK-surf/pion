@@ -901,6 +901,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"
+# E2E: `pionc test --release` / `--dev` (debug_assert stripping, RC inlining, -O3 c_sources, CAS sharing & isolation).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC"
 # First-class extern "C" fn values (local, cross-package, mono_pkg, all C ABI types + void return).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC"
 # Built-in independent linter (`pionc lint` + transactional `--fix`).

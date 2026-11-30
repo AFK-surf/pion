@@ -22897,3 +22897,37 @@ test "fn_value_canonical_hdr_multi_pkg_unit_and_wasm" {
   assert_true(ssa_u0.contains(", l $pion_fn_shared_fill }"), ssa_u0)
   assert_true(ssa_u1.contains(", l $pion_fn_shared_fill }"), ssa_u1)
 }
+
+test "emit_qbe_test_package_target_release: strips debug_assert and supports release RC inlining" {
+  let src =
+    #|fn touch_str(s : String) -> Int {
+    #|  let copy = s
+    #|  debug_assert(copy.length() > 0, "nonempty")
+    #|  copy.length()
+    #|}
+    #|test "rel_test_mode" {
+    #|  let xs = ["a", "b", "c"]
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    acc = acc + touch_str(xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  debug_assert(acc == 3, "sum")
+    #|  if acc != 3 { panic("bad sum") }
+    #|}
+  let cr = check_source_files_full("test_rel_unit", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let dev_ssa = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "amd64_sysv", false).ssa
+  let rel_ssa = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "amd64_sysv", true).ssa
+  assert_true(dev_ssa.contains("$pion_debug_assert("), "dev test SSA must retain debug_assert")
+  assert_true(!rel_ssa.contains("$pion_debug_assert("), "release test SSA must strip debug_assert")
+  assert_true(rel_ssa.contains("$pion_panic("), "release test SSA must keep explicit panic/assertions")
+  let dev_clean = cleanup_native_rc_ssa(dev_ssa)
+  let rel_inlined = inline_pion_native_rc_ssa_opts(rel_ssa, 0)
+  assert_true(rel_inlined != dev_clean, "release inlined test SSA must differ from dev SSA")
+  let wasm_dev = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", false).ssa
+  let wasm_rel = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", true).ssa
+  assert_true(wasm_dev.contains("$pion_debug_assert("), "wasm32 dev test SSA must retain debug_assert")
+  assert_true(!wasm_rel.contains("$pion_debug_assert("), "wasm32 release test SSA must strip debug_assert")
+}
