@@ -383,6 +383,7 @@ pub struct QbeGen {
   mut need_bb_l : Bool
   mut need_bb_s : Bool
   mut need_bb_d : Bool
+  mut need_int_to_str_radix : Bool
   mut collect_syms : Bool
   syms_sidecar : StringBuilder
   /// Emitting a `#verify` function: `/`, `%`, `<<`, `>>` get runtime checks.
@@ -28438,6 +28439,7 @@ fn qbe_new_for_target_name(
     need_bb_l: false,
     need_bb_s: false,
     need_bb_d: false,
+    need_int_to_str_radix: false,
     collect_syms: false,
     syms_sidecar: StringBuilder(),
     in_verify: false,
@@ -39670,6 +39672,121 @@ fn qbe_emit_method_call(
 }
 
 ///|
+fn qbe_build_int_to_str_radix_fn(msg_id : Int, file_id : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string("function l $__pion_int_to_str_radix(l %v, l %radix, w %is_signed) {\n")
+  sb.write_string("@start\n")
+  sb.write_string("    %buf =l alloc8 80\n")
+  sb.write_string("    %pos_sl =l alloc8 8\n")
+  sb.write_string("    %u_sl =l alloc8 8\n")
+  sb.write_string("    %neg_sl =l alloc8 4\n")
+  sb.write_string("    %end =l add %buf, 80\n")
+  sb.write_string("    %lt2 =w csltl %radix, 2\n")
+  sb.write_string("    %gt36 =w csgtl %radix, 36\n")
+  sb.write_string("    %bad =w or %lt2, %gt36\n")
+  sb.write_string("    jnz %bad, @bad_radix, @ok_radix\n")
+  sb.write_string("@bad_radix\n")
+  sb.write_string(
+    "    call $pion_panic(l $pion_cstr_" +
+    msg_id.to_string() +
+    ", l $pion_cstr_" +
+    file_id.to_string() +
+    ", w 0)\n",
+  )
+  sb.write_string("    hlt\n")
+  sb.write_string("@ok_radix\n")
+  sb.write_string("    storel %end, %pos_sl\n")
+  sb.write_string("    storew 0, %neg_sl\n")
+  sb.write_string("    storel %v, %u_sl\n")
+  sb.write_string("    %vneg =w csltl %v, 0\n")
+  sb.write_string("    %is_s =w cnew %is_signed, 0\n")
+  sb.write_string("    %do_neg =w and %is_s, %vneg\n")
+  sb.write_string("    jnz %do_neg, @neg, @loop\n")
+  sb.write_string("@neg\n")
+  sb.write_string("    storew 1, %neg_sl\n")
+  sb.write_string("    %nv =l sub 0, %v\n")
+  sb.write_string("    storel %nv, %u_sl\n")
+  sb.write_string("    jmp @loop\n")
+  sb.write_string("@loop\n")
+  sb.write_string("    %u =l loadl %u_sl\n")
+  sb.write_string("    %q =l udiv %u, %radix\n")
+  sb.write_string("    %qr =l mul %q, %radix\n")
+  sb.write_string("    %rem =l sub %u, %qr\n")
+  sb.write_string("    %remw =w copy %rem\n")
+  sb.write_string("    %pos0 =l loadl %pos_sl\n")
+  sb.write_string("    %pos1 =l sub %pos0, 1\n")
+  sb.write_string("    storel %pos1, %pos_sl\n")
+  sb.write_string("    %is_dig =w cultl %rem, 10\n")
+  sb.write_string("    jnz %is_dig, @d0, @da\n")
+  sb.write_string("@d0\n")
+  sb.write_string("    %c0 =w add %remw, 48\n")
+  sb.write_string("    storeb %c0, %pos1\n")
+  sb.write_string("    jmp @next\n")
+  sb.write_string("@da\n")
+  sb.write_string("    %ca =w add %remw, 87\n")
+  sb.write_string("    storeb %ca, %pos1\n")
+  sb.write_string("    jmp @next\n")
+  sb.write_string("@next\n")
+  sb.write_string("    storel %q, %u_sl\n")
+  sb.write_string("    %more =w cnel %q, 0\n")
+  sb.write_string("    jnz %more, @loop, @after_loop\n")
+  sb.write_string("@after_loop\n")
+  sb.write_string("    %neg =w loadw %neg_sl\n")
+  sb.write_string("    jnz %neg, @put_minus, @finish\n")
+  sb.write_string("@put_minus\n")
+  sb.write_string("    %pm0 =l loadl %pos_sl\n")
+  sb.write_string("    %pm1 =l sub %pm0, 1\n")
+  sb.write_string("    storel %pm1, %pos_sl\n")
+  sb.write_string("    storeb 45, %pm1\n")
+  sb.write_string("    jmp @finish\n")
+  sb.write_string("@finish\n")
+  sb.write_string("    %p =l loadl %pos_sl\n")
+  sb.write_string("    %len =l sub %end, %p\n")
+  sb.write_string("    %res =l call $pion_str_from_cstr(l %p, l %len)\n")
+  sb.write_string("    ret %res\n")
+  sb.write_string("}\n\n")
+  sb.to_string()
+}
+
+///|
+fn qbe_emit_int_to_str_radix(
+  g : QbeGen,
+  v64 : String,
+  args : Array[Expr],
+  is_signed : Bool,
+) -> QbeVal {
+  let radix_expr = match args[0] {
+    ENamedArg(_, _, inner, _) => inner
+    other => other
+  }
+  let rv = qbe_emit_expr(g, radix_expr, Some(TInt))
+  if g.block_term {
+    return qval("0", TString)
+  }
+  if !g.need_int_to_str_radix {
+    g.need_int_to_str_radix = true
+    let msg_id = qbe_intern_cstring(g, "radix must be between 2 and 36")
+    let file_id = qbe_intern_cstring(g, "<builtin>")
+    g.extra_fns.push(qbe_build_int_to_str_radix_fn(msg_id, file_id))
+  }
+  let r64 = qbe_as_l(g, rv)
+  let r = qbe_tmp(g)
+  let signed_flag = if is_signed { "1" } else { "0" }
+  qbe_emit(
+    g,
+    r +
+    " =l call $__pion_int_to_str_radix(l " +
+    v64 +
+    ", l " +
+    r64 +
+    ", w " +
+    signed_flag +
+    ")",
+  )
+  qval(r, TString)
+}
+
+///|
 fn qbe_emit_method_call_dispatch(
   g : QbeGen,
   obj_expr : Expr,
@@ -39689,6 +39806,9 @@ fn qbe_emit_method_call_dispatch(
     TInt => {
       if method_name == "to_string" {
         let v64 = qbe_as_l(g, qval(obj_val, TInt))
+        if args.length() == 1 {
+          return qbe_emit_int_to_str_radix(g, v64, args, true)
+        }
         let r = qbe_tmp(g)
         qbe_emit(g, r + " =l call $pion_int_to_str(l " + v64 + ")")
         return qval(r, TString)
@@ -39742,6 +39862,9 @@ fn qbe_emit_method_call_dispatch(
     }
     TInt64 => {
       if method_name == "to_string" {
+        if args.length() == 1 {
+          return qbe_emit_int_to_str_radix(g, obj_val, args, true)
+        }
         let r = qbe_tmp(g)
         qbe_emit(g, r + " =l call $pion_int_to_str(l " + obj_val + ")")
         return qval(r, TString)
@@ -39782,6 +39905,9 @@ fn qbe_emit_method_call_dispatch(
     TUInt => {
       if method_name == "to_string" {
         let v64 = qbe_as_l(g, qval(obj_val, TUInt))
+        if args.length() == 1 {
+          return qbe_emit_int_to_str_radix(g, v64, args, false)
+        }
         let r = qbe_tmp(g)
         qbe_emit(g, r + " =l call $pion_int_to_str(l " + v64 + ")")
         return qval(r, TString)
@@ -39825,6 +39951,9 @@ fn qbe_emit_method_call_dispatch(
     }
     TUInt64 => {
       if method_name == "to_string" {
+        if args.length() == 1 {
+          return qbe_emit_int_to_str_radix(g, obj_val, args, false)
+        }
         let res_slot = qbe_alloc_slot(g)
         let is_big = qbe_tmp(g)
         let l_big = qbe_lbl(g, "u64s_big")
@@ -40237,6 +40366,9 @@ fn qbe_emit_method_call_dispatch(
         return qval(r, TDouble)
       }
       if method_name == "to_string" {
+        if args.length() == 1 {
+          return qbe_emit_int_to_str_radix(g, obj_val, args, true)
+        }
         let r = qbe_tmp(g)
         qbe_emit(g, r + " =l call $pion_int_to_str(l " + obj_val + ")")
         return qval(r, TString)
