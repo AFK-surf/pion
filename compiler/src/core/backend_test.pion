@@ -14199,9 +14199,35 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|    ret 0
     #|}
     #|
-  let out_dollar = cleanup_native_rc_ssa(ssa_dollar_lbls)
-  assert_true(out_dollar.contains("$pion_rc_inc"), out_dollar)
-  assert_true(out_dollar.contains("$pion_rc_dec"), out_dollar)
+  let out_dollar_nox = cleanup_native_rc_ssa_opts(ssa_dollar_lbls, 128)
+  assert_true(out_dollar_nox.contains("$pion_rc_inc"), out_dollar_nox)
+  assert_true(out_dollar_nox.contains("$pion_rc_dec"), out_dollar_nox)
+  // With cross-block pure-read cancellation enabled, both dominated exits
+  // (`@side$a` and `@ok`) balance `%arr` cleanly, so all 3 RC calls cancel.
+  let out_dollar_xb = cleanup_native_rc_ssa(ssa_dollar_lbls)
+  assert_true(!out_dollar_xb.contains("$pion_rc_inc"), out_dollar_xb)
+  assert_true(!out_dollar_xb.contains("$pion_rc_dec"), out_dollar_xb)
+  // Adding a side effect in `@side$a` must still keep `@side$a` distinct from
+  // `@side$b` (`hlt`) so neither trap-penetration nor cross-block cancels it.
+  let ssa_dollar_side =
+    #|export function w $f_dollar_lbls_side(l %arr, w %c) {
+    #|@start
+    #|    call $pion_rc_inc(l %arr)
+    #|    jnz %c, @side$a, @ok
+    #|@side$a
+    #|    call $ext_side_effect()
+    #|    call $pion_rc_dec(l %arr)
+    #|    ret 1
+    #|@side$b
+    #|    hlt
+    #|@ok
+    #|    call $pion_rc_dec(l %arr)
+    #|    ret 0
+    #|}
+    #|
+  let out_dollar_side = cleanup_native_rc_ssa(ssa_dollar_side)
+  assert_true(out_dollar_side.contains("$pion_rc_inc"), out_dollar_side)
+  assert_true(out_dollar_side.contains("$pion_rc_dec"), out_dollar_side)
 
   // 24. No-space `jmp@ok` from a non-adjacent block MUST be counted as a predecessor of `@ok`,
   //     preventing cross-block RC cancellation across `@arm0 -> @ok`.
@@ -23243,4 +23269,124 @@ test "p136_rc_batch_mask_slot_drops_and_struct_lit" {
   assert_true(wide_drop.contains("call $pion_rc_dec_mask(l %p, l 7)"), wide_drop)
   assert_true(wide_drop.contains("=l add %p, 504"), wide_drop)
   assert_true(wide_drop.contains("call $pion_rc_dec_mask(l %cp1, l 7)"), wide_drop)
+}
+
+///|
+test "p137_crossblock_borrow_forin_is_tuple_and_reset_batch" {
+  let src =
+    #|pub struct CustomKey { k : Int }
+    #|impl Eq for CustomKey {
+    #|  fn equal(self : CustomKey, other : CustomKey) -> Bool { self.k == other.k }
+    #|}
+    #|pub enum PosMode { Relative; Absolute }
+    #|pub struct Style { pos : PosMode; ends : Double; drop : Bool }
+    #|pub struct Flex { style : Style }
+    #|pub struct Look { mut img : Option[String] }
+    #|pub struct NodeId { at : Int; gen : Int }
+    #|pub struct Node {
+    #|  mut live : Bool
+    #|  mut gen : Int
+    #|  mut slot : Bool
+    #|  flex : Flex
+    #|  look : Look
+    #|  kids : Array[Int]
+    #|  mut beside : Option[Int]
+    #|}
+    #|pub struct Tree { nodes : Array[Node] }
+    #|pub fn Tree::alive_id(self : Tree, id : NodeId) -> Bool {
+    #|  id.at >= 0 &&
+    #|  id.at < self.nodes.length() && {
+    #|    let n = self.nodes[id.at]
+    #|    n.live && n.gen == id.gen
+    #|  }
+    #|}
+    #|pub fn Tree::walk_ends(self : Tree, at : Int) -> Double {
+    #|  let n = self.nodes[at]
+    #|  if !n.slot && n.flex.style.pos == PosMode::Absolute {
+    #|    return -1.0
+    #|  }
+    #|  let e = n.flex.style.ends
+    #|  let mut end = if e == e { e } else { -1.0 }
+    #|  for k in n.kids {
+    #|    let r = self.walk_ends(k)
+    #|    if r > end { end = r }
+    #|  }
+    #|  end
+    #|}
+    #|pub fn Tree::facts(self : Tree, id : NodeId) -> Int {
+    #|  guard self.alive_id(id) else { return 0 }
+    #|  let n = self.nodes[id.at]
+    #|  let st = n.flex.style
+    #|  let mut acc = 0
+    #|  if n.beside is Some(_) { acc = acc + 1 }
+    #|  if n.look.img is Some(_) { acc = acc + 2 }
+    #|  if st.drop { acc = acc + 4 }
+    #|  acc
+    #|}
+    #|pub fn pair_eq(a : (String, Double), b : (String, Double)) -> Bool {
+    #|  a.0 == b.0 && a.1 == b.1
+    #|}
+    #|pub struct Resettable {
+    #|  mut id : Int
+    #|  mut a : Option[String]
+    #|  mut b : Option[String]
+    #|  mut c : Option[String]
+    #|  mut s : String
+    #|  mut nan : Double
+    #|}
+    #|pub fn Resettable::reset_all(self : Resettable) -> Unit {
+    #|  self.id = 0
+    #|  self.a = Option::None
+    #|  self.b = Option::None
+    #|  self.c = Option::None
+    #|  self.s = ""
+    #|  self.nan = 0.0 / 0.0
+    #|}
+    #|pub fn neg_clear_after_subborrow(arr : Array[Node]) -> Int {
+    #|  let n = arr[0]
+    #|  let fl = n.flex
+    #|  arr.clear()
+    #|  if fl.style.drop { 1 } else { 0 }
+    #|}
+    #|pub fn neg_mut_forin(self : Tree) -> Int {
+    #|  let n = self.nodes[0]
+    #|  let mut acc = 0
+    #|  for k in n.kids {
+    #|    self.nodes.clear()
+    #|    acc = acc + k
+    #|  }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("p137_cb", ["cb.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let alive_fn = j2_extract_fn(nat_ssa, "function l $pion_m_Tree__alive_id(")
+  assert_eq(p58_count_substr(alive_fn, "$pion_rc_inc"), 0)
+  assert_eq(p58_count_substr(alive_fn, "$pion_rc_dec"), 0)
+  let walk_fn = j2_extract_fn(nat_ssa, "function d $pion_m_Tree__walk_ends(")
+  assert_eq(p58_count_substr(walk_fn, "$pion_rc_inc"), 0)
+  assert_eq(p58_count_substr(walk_fn, "$pion_rc_dec"), 0)
+  let facts_fn = j2_extract_fn(nat_ssa, "function w $pion_m_Tree__facts(")
+  assert_eq(p58_count_substr(facts_fn, "$pion_rc_inc"), 0)
+  assert_eq(p58_count_substr(facts_fn, "$pion_rc_dec"), 0)
+  let eq_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_pair_eq(")
+  assert_eq(p58_count_substr(eq_fn, "$pion_rc_inc"), 0)
+  assert_eq(p58_count_substr(eq_fn, "$pion_rc_dec"), 0)
+  // Resettable has RC slots {1,2,3,4} -> mask = 2+4+8+16 = 30.
+  let rst_fn = j2_extract_fn(nat_ssa, "function l $pion_m_Resettable__reset_all(")
+  assert_true(rst_fn.contains("call $pion_rc_dec_mask(l "), rst_fn)
+  assert_true(rst_fn.contains(", l 30)"), rst_fn)
+  assert_eq(p58_count_substr(rst_fn, "call $pion_rc_dec("), 0)
+  // Negative 1: `arr.clear()` after `let fl = n.flex` prevents scope-wide sub-borrow of `fl`.
+  let neg1_fn = j2_extract_fn(nat_ssa, "function w $pion_fn_neg_clear_after_subborrow(")
+  assert_true(p58_count_substr(neg1_fn, "$pion_rc_inc") >= 1, neg1_fn)
+  assert_true(p58_count_substr(neg1_fn, "$pion_rc_dec") >= 1, neg1_fn)
+  // Negative 2: `self.nodes.clear()` inside `for k in n.kids` prevents borrowing `n`
+  // (once `n` is owned & pinned, its immutable field `n.kids` stays safely alive).
+  let neg2_fn = j2_extract_fn(nat_ssa, "function w $pion_fn_neg_mut_forin(")
+  assert_true(p58_count_substr(neg2_fn, "$pion_rc_inc") >= 1, neg2_fn)
+  assert_true(p58_count_substr(neg2_fn, "$pion_rc_dec") >= 1, neg2_fn)
+  // Wasm32 must emit zero native mask helpers.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("$pion_rc_dec_mask"), wasm_ssa)
 }

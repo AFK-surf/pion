@@ -920,3 +920,114 @@ test "w1a_cleanup_rc_eliminates_static_closure_env" {
   assert_eq(cleaned.contains("pion_rc_inc"), false)
   assert_eq(cleaned.contains("pion_rc_dec"), false)
 }
+
+///|
+test "p137_xblock_pure_read_rc_cancellation" {
+  // 1. Positive: diamond pure-read CFG with single-store private alloc8 8 slot
+  //    spill/reload cancels inc + dec cleanly.
+  let ssa_diamond =
+    #|export function w $f_diam(l %x, w %c) {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    %res =l alloc8 8
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    jnz %c, @then, @else
+    #|@then
+    #|    %fp =l add %x, 8
+    #|    %v =w loadw %fp
+    #|    storel 1, %res
+    #|    jmp @join
+    #|@else
+    #|    storel 0, %res
+    #|    jmp @join
+    #|@join
+    #|    %r =l loadl %slot
+    #|    call $pion_rc_dec(l %r)
+    #|    %out =l loadl %res
+    #|    %ow =w copy %out
+    #|    ret %ow
+    #|}
+    #|
+  let out_diam = cleanup_native_rc_ssa(ssa_diamond)
+  assert_eq(out_diam.contains("pion_rc_inc"), false)
+  assert_eq(out_diam.contains("pion_rc_dec"), false)
+  // Bit 128 disables cross-block pure-read cancellation.
+  let out_diam_off = cleanup_native_rc_ssa_opts(ssa_diamond, 128)
+  assert_eq(out_diam_off.contains("pion_rc_inc"), true)
+  assert_eq(out_diam_off.contains("pion_rc_dec"), true)
+
+  // 2. Negative: external predecessor jumping into @join must NOT cancel.
+  let ssa_ext_pred =
+    #|export function w $f_ext(l %x, w %c) {
+    #|@start
+    #|    jnz %c, @do_inc, @join
+    #|@do_inc
+    #|    call $pion_rc_inc(l %x)
+    #|    jmp @join
+    #|@join
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_ext = cleanup_native_rc_ssa(ssa_ext_pred)
+  assert_eq(out_ext.contains("pion_rc_inc"), true)
+  assert_eq(out_ext.contains("pion_rc_dec"), true)
+
+  // 3. Negative: back-edge loop before dec must NOT cancel.
+  let ssa_loop =
+    #|export function w $f_loop(l %x, w %c) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    jmp @hdr
+    #|@hdr
+    #|    jnz %c, @hdr, @done
+    #|@done
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_loop = cleanup_native_rc_ssa(ssa_loop)
+  assert_eq(out_loop.contains("pion_rc_inc"), true)
+  assert_eq(out_loop.contains("pion_rc_dec"), true)
+
+  // 4. Negative: private slot written twice must NOT be treated as %x alias.
+  let ssa_two_stores =
+    #|export function w $f_two(l %x, l %y, w %c) {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    jnz %c, @ov, @join
+    #|@ov
+    #|    storel %y, %slot
+    #|    jmp @join
+    #|@join
+    #|    %r =l loadl %slot
+    #|    call $pion_rc_dec(l %r)
+    #|    ret 0
+    #|}
+    #|
+  let out_two = cleanup_native_rc_ssa(ssa_two_stores)
+  assert_eq(out_two.contains("pion_rc_inc"), true)
+  assert_eq(out_two.contains("pion_rc_dec"), true)
+
+  // 5. Negative: side-effecting call between inc and dec must NOT cancel.
+  let ssa_call =
+    #|export function w $f_call(l %x, w %c) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    jnz %c, @then, @else
+    #|@then
+    #|    call $external_mut(l %x)
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 1
+    #|@else
+    #|    call $pion_rc_dec(l %x)
+    #|    ret 0
+    #|}
+    #|
+  let out_call = cleanup_native_rc_ssa(ssa_call)
+  assert_eq(out_call.contains("pion_rc_inc"), true)
+  assert_eq(out_call.contains("pion_rc_dec"), true)
+}
