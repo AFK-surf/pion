@@ -982,11 +982,14 @@ pub struct SymbolTable {
   dep_has_structs_meta : Map[String, Bool]
   doc_struct_schema_keys : Map[String, Bool]
   doc_canon_struct_schema_keys : Map[String, Bool]
+  doc_canon_struct_owners : Map[String, String]
   doc_struct_pkgs : Map[String, Bool]
   doc_canon_struct_pkgs : Map[String, Bool]
+  doc_canon_pkg_owners : Map[String, String]
   doc_struct_ambig : Map[String, Bool]
-  doc_canon_struct_ambig : Map[String, Bool]
   doc_canon_type_sigs : Map[String, String]
+  verified_abi_dep_aliases : Map[String, Bool]
+  verified_abi_canon_owners : Map[String, String]
   dep_reexports_type : Map[String, AbiReexport]
   dep_reexports_value : Map[String, AbiReexport]
   canon_enum_schemas : Map[String, AbiEnumSchema]
@@ -1076,11 +1079,14 @@ pub fn empty_symbol_table() -> SymbolTable {
     dep_has_structs_meta: Map(),
     doc_struct_schema_keys: Map(),
     doc_canon_struct_schema_keys: Map(),
+    doc_canon_struct_owners: Map(),
     doc_struct_pkgs: Map(),
     doc_canon_struct_pkgs: Map(),
+    doc_canon_pkg_owners: Map(),
     doc_struct_ambig: Map(),
-    doc_canon_struct_ambig: Map(),
     doc_canon_type_sigs: Map(),
+    verified_abi_dep_aliases: Map(),
+    verified_abi_canon_owners: Map(),
     dep_reexports_type: Map(),
     dep_reexports_value: Map(),
     canon_enum_schemas: Map(),
@@ -1221,11 +1227,13 @@ pub fn resolve_dep_pkg_identity(
   }
 }
 
-fn symtab_evict_doc_struct_schemas_for_pkg(st : SymbolTable, pkg : String) -> Unit {
-  if pkg.length() == 0 {
+///| Evict doc-derived struct schemas ONLY from the import-alias namespace (`dep_name::*`).
+///| Never touches canonical tables or any other dependency's import alias.
+fn symtab_evict_doc_alias_struct_schemas(st : SymbolTable, dep_name : String) -> Unit {
+  if dep_name.length() == 0 {
     return
   }
-  let pfx = pkg + "::"
+  let pfx = dep_name + "::"
   let rm_keys : Array[String] = []
   for k in st.doc_struct_schema_keys.keys() {
     if k.starts_with(pfx) { rm_keys.push(k) }
@@ -1241,29 +1249,56 @@ fn symtab_evict_doc_struct_schemas_for_pkg(st : SymbolTable, pkg : String) -> Un
   for k in rm_amb {
     let _ = st.doc_struct_ambig.remove(k)
   }
-  if st.doc_struct_pkgs.contains(pkg) {
-    let _ = st.doc_struct_pkgs.remove(pkg)
-    let _ = st.dep_has_structs_meta.remove(pkg)
+  if st.doc_struct_pkgs.contains(dep_name) {
+    let _ = st.doc_struct_pkgs.remove(dep_name)
+    let _ = st.dep_has_structs_meta.remove(dep_name)
   }
-  let rm_ckeys : Array[String] = []
-  for ck in st.doc_canon_struct_schema_keys.keys() {
-    if ck.starts_with(pfx) { rm_ckeys.push(ck) }
+}
+
+///| Reconcile doc-derived canonical struct schemas (`canon_pkg::*`) when a verified ABI for
+///| `(dep_name, canon_pkg)` loads.
+///| - If a doc canonical schema came from THIS same dep (`owner == dep_name`), evict it so the
+///|   verified ABI authoritatively replaces it (including legacy `structs: None` and readonly structs).
+///| - If a doc canonical schema came from a DIFFERENT dep alias (`owner != dep_name`), evict the
+///|   doc entry AND permanently mark `st.canon_struct_ambig[ck] = true` (fail-closed).
+///| - NEVER deletes `st.canon_struct_ambig` (strict monotonicity).
+fn symtab_evict_doc_canon_struct_schemas(
+  st : SymbolTable,
+  dep_name : String,
+  canon_pkg : String,
+) -> Unit {
+  if canon_pkg.length() == 0 {
+    return
   }
-  for ck in rm_ckeys {
+  let pfx = canon_pkg + "::"
+  let rm_tkeys : Array[String] = []
+  for ck in st.doc_canon_struct_owners.keys() {
+    if ck.starts_with(pfx) { rm_tkeys.push(ck) }
+  }
+  for ck in rm_tkeys {
+    let owner = match st.doc_canon_struct_owners.get(ck) {
+      Some(o) => o
+      None => ""
+    }
     let _ = st.canon_struct_schemas.remove(ck)
     let _ = st.doc_canon_struct_schema_keys.remove(ck)
+    let _ = st.doc_canon_struct_owners.remove(ck)
+    if owner != dep_name {
+      st.canon_struct_ambig[ck] = true
+    }
   }
-  let rm_camb : Array[String] = []
-  for ck in st.doc_canon_struct_ambig.keys() {
-    if ck.starts_with(pfx) { rm_camb.push(ck) }
-  }
-  for ck in rm_camb {
-    let _ = st.canon_struct_ambig.remove(ck)
-    let _ = st.doc_canon_struct_ambig.remove(ck)
-  }
-  if st.doc_canon_struct_pkgs.contains(pkg) {
-    let _ = st.doc_canon_struct_pkgs.remove(pkg)
-    let _ = st.canon_has_structs_meta.remove(pkg)
+  if st.doc_canon_struct_pkgs.contains(canon_pkg) {
+    let pkg_owner = match st.doc_canon_pkg_owners.get(canon_pkg) {
+      Some(o) => o
+      None => ""
+    }
+    if pkg_owner == dep_name {
+      let _ = st.doc_canon_struct_pkgs.remove(canon_pkg)
+      let _ = st.doc_canon_pkg_owners.remove(canon_pkg)
+      let _ = st.canon_has_structs_meta.remove(canon_pkg)
+    } else {
+      st.doc_canon_pkg_owners[canon_pkg] = "__MULTI__"
+    }
   }
 }
 
@@ -1274,13 +1309,19 @@ pub fn symtab_load_dep_abi(st : SymbolTable, dep_name : String, abi : PackageAbi
   st.verified_abi_deps[dep_name] = true
   let canon_pkg = if abi.package_name.length() > 0 { abi.package_name } else { dep_name }
   st.verified_abi_deps[canon_pkg] = true
-  // Verified `mbt2pion_abi.json` is strictly authoritative over any `pionc doc --json`-derived
-  // struct schemas for both the import alias and canonical package (including legacy ABIs with
-  // `structs: None` or readonly/excluded structs).
-  symtab_evict_doc_struct_schemas_for_pkg(st, dep_name)
-  if canon_pkg != dep_name {
-    symtab_evict_doc_struct_schemas_for_pkg(st, canon_pkg)
+  st.verified_abi_dep_aliases[dep_name] = true
+  match st.verified_abi_canon_owners.get(canon_pkg) {
+    Some(prev_owner) =>
+    if prev_owner != dep_name {
+      st.verified_abi_canon_owners[canon_pkg] = "__MULTI__"
+    }
+    None => st.verified_abi_canon_owners[canon_pkg] = dep_name
   }
+  // Verified `mbt2pion_abi.json` is strictly authoritative over doc-derived schemas for its
+  // own import alias (`dep_name`) and reconciles canonical schemas (`canon_pkg`) without ever
+  // touching unrelated import aliases or erasing `canon_struct_ambig`.
+  symtab_evict_doc_alias_struct_schemas(st, dep_name)
+  symtab_evict_doc_canon_struct_schemas(st, dep_name, canon_pkg)
   st.dep_pkg_names[dep_name] = true
   if dep_name.length() > 0 {
     st.dep_alias_names[dep_name] = true
@@ -1318,7 +1359,7 @@ pub fn symtab_load_dep_abi(st : SymbolTable, dep_name : String, abi : PackageAbi
         variants: en.variants,
       }
       let ckey = canon_pkg + "::" + en.name
-      if st.canon_enum_schemas.contains(ckey) || st.canon_struct_schemas.contains(ckey) || st.canon_reexports_type.contains(ckey) {
+      if st.canon_enum_schemas.contains(ckey) || st.canon_struct_schemas.contains(ckey) || st.canon_struct_ambig.contains(ckey) || st.canon_reexports_type.contains(ckey) {
         st.canon_enum_ambig[ckey] = true
         st.canon_struct_ambig[ckey] = true
         st.canon_reexports_type_ambig[ckey] = true
@@ -1403,10 +1444,11 @@ pub fn symtab_load_dep_abi(st : SymbolTable, dep_name : String, abi : PackageAbi
             complete: s.complete,
           }
           let ckey = canon_pkg + "::" + s.name
-          if st.canon_struct_schemas.contains(ckey) || st.canon_enum_schemas.contains(ckey) || st.canon_reexports_type.contains(ckey) {
+          if st.canon_struct_ambig.contains(ckey) || st.canon_struct_schemas.contains(ckey) || st.canon_enum_schemas.contains(ckey) || st.canon_reexports_type.contains(ckey) {
             st.canon_struct_ambig[ckey] = true
             st.canon_enum_ambig[ckey] = true
             st.canon_reexports_type_ambig[ckey] = true
+            let _ = st.canon_struct_schemas.remove(ckey)
           } else {
             st.canon_struct_schemas[ckey] = canon_s
           }
@@ -2828,21 +2870,43 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                     break
                   }
                 }
-                let allow_doc_struct_schema = !skip_doc_struct_schemas &&
+                let allow_doc_base = !skip_doc_struct_schemas &&
                 (!native_root_only || is_root_pkg) &&
                 is_real_doc_pkg &&
                 pkg_name.length() > 0 &&
-                pkg_name != "mbt_compat" &&
-                !st.verified_abi_deps.contains(pkg_name) &&
-                !st.verified_abi_deps.contains(canon_pkg)
-                if allow_doc_struct_schema {
+                pkg_name != "mbt_compat"
+                let allow_alias_doc_struct = allow_doc_base && !st.verified_abi_dep_aliases.contains(pkg_name)
+                let verified_canon_owner = match st.verified_abi_canon_owners.get(canon_pkg) {
+                  Some(o) => o
+                  None => ""
+                }
+                let allow_canon_doc_struct = allow_doc_base &&
+                canon_pkg.length() > 0 &&
+                verified_canon_owner.length() == 0
+                let conflict_with_verified_canon = allow_doc_base &&
+                !st.verified_abi_dep_aliases.contains(pkg_name) &&
+                canon_pkg.length() > 0 &&
+                verified_canon_owner.length() > 0 &&
+                verified_canon_owner != pkg_name
+                if allow_alias_doc_struct {
                   if !st.dep_has_structs_meta.contains(pkg_name) {
                     st.dep_has_structs_meta[pkg_name] = true
                     st.doc_struct_pkgs[pkg_name] = true
                   }
-                  if canon_pkg.length() > 0 && !st.canon_has_structs_meta.contains(canon_pkg) {
+                }
+                if allow_canon_doc_struct {
+                  if !st.canon_has_structs_meta.contains(canon_pkg) {
                     st.canon_has_structs_meta[canon_pkg] = true
                     st.doc_canon_struct_pkgs[canon_pkg] = true
+                    st.doc_canon_pkg_owners[canon_pkg] = pkg_name
+                  } else if st.doc_canon_struct_pkgs.contains(canon_pkg) {
+                    match st.doc_canon_pkg_owners.get(canon_pkg) {
+                      Some(prev_o) =>
+                      if prev_o != pkg_name {
+                        st.doc_canon_pkg_owners[canon_pkg] = "__MULTI__"
+                      }
+                      None => st.doc_canon_pkg_owners[canon_pkg] = pkg_name
+                    }
                   }
                 }
                 // Type names (enums, structs, type aliases) this dependency declares: bare names in its
@@ -2870,7 +2934,7 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                         }
                         None => st.dep_type_sigs[dtk] = sig
                       }
-                      if canon_pkg.length() > 0 {
+                      if allow_doc_base && canon_pkg.length() > 0 {
                         let ctk = canon_pkg + "::" + name
                         match st.doc_canon_type_sigs.get(ctk) {
                           Some(prev_csig) =>
@@ -2878,6 +2942,13 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                             st.doc_canon_type_sigs[ctk] = "__AMBIG__"
                           }
                           None => st.doc_canon_type_sigs[ctk] = sig
+                        }
+                        match st.doc_canon_struct_owners.get(ctk) {
+                          Some(prev_o) =>
+                          if prev_o != pkg_name {
+                            st.doc_canon_struct_owners[ctk] = "__MULTI__"
+                          }
+                          None => st.doc_canon_struct_owners[ctk] = pkg_name
                         }
                       }
                     }
@@ -2932,13 +3003,16 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                         st.doc_struct_ambig[ekey_coll] = true
                       }
                     }
-                    if canon_pkg.length() > 0 {
+                    if allow_doc_base && canon_pkg.length() > 0 {
                       let ckey_coll = canon_pkg + "::" + name
                       if st.doc_canon_struct_schema_keys.contains(ckey_coll) {
                         let _ = st.canon_struct_schemas.remove(ckey_coll)
                         let _ = st.doc_canon_struct_schema_keys.remove(ckey_coll)
+                        let _ = st.doc_canon_struct_owners.remove(ckey_coll)
                         st.canon_struct_ambig[ckey_coll] = true
-                        st.doc_canon_struct_ambig[ckey_coll] = true
+                      } else if conflict_with_verified_canon && st.canon_struct_schemas.contains(ckey_coll) {
+                        let _ = st.canon_struct_schemas.remove(ckey_coll)
+                        st.canon_struct_ambig[ckey_coll] = true
                       }
                     }
                     let lb = sig.index_of("{")
@@ -3085,10 +3159,10 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                   } else if kind == "struct" && name.length() > 0 {
                     let (tps, doc_fields, fmap, has_priv, parse_ok) = parse_pionc_doc_struct_sig(pkg_name, name, sig, dep_enums)
                     let skey = if pkg_name.length() > 0 { pkg_name + "::" + name } else { name }
-                    if fmap.length() > 0 {
+                    if parse_ok && fmap.length() > 0 {
                       st.struct_field_types[skey] = fmap
                     }
-                    if allow_doc_struct_schema {
+                    if allow_alias_doc_struct {
                       let alias_sig_ambig = match st.dep_type_sigs.get(skey) {
                         Some(sv) => sv == "__AMBIG__"
                         None => false
@@ -3112,37 +3186,51 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                         }
                         st.doc_struct_schema_keys[skey] = true
                       }
-                      if canon_pkg.length() > 0 {
-                        let ckey = canon_pkg + "::" + name
-                        let canon_sig_ambig = match st.doc_canon_type_sigs.get(ckey) {
-                          Some(sv) => sv == "__AMBIG__"
-                          None => false
+                    }
+                    if allow_canon_doc_struct {
+                      let ckey = canon_pkg + "::" + name
+                      let canon_sig_ambig = match st.doc_canon_type_sigs.get(ckey) {
+                        Some(sv) => sv == "__AMBIG__"
+                        None => false
+                      }
+                      if canon_sig_ambig || st.canon_enum_schemas.contains(ckey) || st.canon_reexports_type.contains(ckey) {
+                        st.canon_struct_ambig[ckey] = true
+                        if st.doc_canon_struct_schema_keys.contains(ckey) {
+                          let _ = st.canon_struct_schemas.remove(ckey)
+                          let _ = st.doc_canon_struct_schema_keys.remove(ckey)
+                          let _ = st.doc_canon_struct_owners.remove(ckey)
                         }
-                        if canon_sig_ambig || st.canon_enum_schemas.contains(ckey) || st.canon_reexports_type.contains(ckey) {
-                          st.canon_struct_ambig[ckey] = true
-                          st.doc_canon_struct_ambig[ckey] = true
-                          if st.doc_canon_struct_schema_keys.contains(ckey) {
-                            let _ = st.canon_struct_schemas.remove(ckey)
-                            let _ = st.doc_canon_struct_schema_keys.remove(ckey)
-                          }
-                        } else if !st.canon_struct_ambig.contains(ckey) &&
-                        (!st.canon_struct_schemas.contains(ckey) || st.doc_canon_struct_schema_keys.contains(ckey)) {
-                          let (ctps, cfields, _, chas_priv, cparse_ok) = if canon_pkg == pkg_name {
-                            (tps, doc_fields, fmap, has_priv, parse_ok)
-                          } else {
-                            parse_pionc_doc_struct_sig(canon_pkg, name, sig, dep_enums)
-                          }
-                          st.canon_struct_schemas[ckey] = AbiStructSchema::{
-                            pkg: canon_pkg,
-                            name: name,
-                            type_params: ctps,
-                            fields: cfields,
-                            can_construct: cparse_ok && !chas_priv,
-                            can_update: cparse_ok && !chas_priv,
-                            complete: cparse_ok,
-                          }
-                          st.doc_canon_struct_schema_keys[ckey] = true
+                      } else if !st.canon_struct_ambig.contains(ckey) &&
+                      (!st.canon_struct_schemas.contains(ckey) || st.doc_canon_struct_schema_keys.contains(ckey)) {
+                        let (ctps, cfields, _, chas_priv, cparse_ok) = if canon_pkg == pkg_name {
+                          (tps, doc_fields, fmap, has_priv, parse_ok)
+                        } else {
+                          parse_pionc_doc_struct_sig(canon_pkg, name, sig, dep_enums)
                         }
+                        st.canon_struct_schemas[ckey] = AbiStructSchema::{
+                          pkg: canon_pkg,
+                          name: name,
+                          type_params: ctps,
+                          fields: cfields,
+                          can_construct: cparse_ok && !chas_priv,
+                          can_update: cparse_ok && !chas_priv,
+                          complete: cparse_ok,
+                        }
+                        st.doc_canon_struct_schema_keys[ckey] = true
+                        match st.doc_canon_struct_owners.get(ckey) {
+                          Some(prev_o) =>
+                          if prev_o != pkg_name {
+                            st.doc_canon_struct_owners[ckey] = "__MULTI__"
+                          }
+                          None => st.doc_canon_struct_owners[ckey] = pkg_name
+                        }
+                      }
+                    } else if conflict_with_verified_canon {
+                      let ckey = canon_pkg + "::" + name
+                      st.canon_struct_ambig[ckey] = true
+                      let _ = st.canon_struct_schemas.remove(ckey)
+                      if st.canon_enum_schemas.contains(ckey) {
+                        st.canon_enum_ambig[ckey] = true
                       }
                     }
                   } else if kind == "fn" || kind == "method" {

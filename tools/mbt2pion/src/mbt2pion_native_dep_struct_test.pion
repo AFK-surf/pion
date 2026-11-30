@@ -324,3 +324,180 @@ test "native-dep-structs: aliased dep, conflicting docs fail closed, and transit
     _ => assert_true(false, "ambiguous canonical same::S across aliased native deps must be Rejected")
   }
 }
+
+test "native-dep-structs: R2 swapped aliases, shared-canon ABI vs native, monotonic canon_struct_ambig, malformed field_types" {
+  // 1. Malformed struct sig must NOT pollute st.struct_field_types
+  let st_bad = empty_symbol_table()
+  symtab_load_pionc_doc_json(
+    st_bad,
+    "{\"packages\":[{\"name\":\"badp\",\"items\":[{\"kind\":\"struct\",\"name\":\"Broken\",\"sig\":\"struct Broken { ok_f: Int; bad_no_colon }\",\"file\":\"src/b.pion\",\"line\":1}]}]}",
+  )
+  assert_true(!st_bad.struct_field_types.contains("badp::Broken"), "malformed struct sig must not write partial struct_field_types")
+
+  // 2. Swapped aliases: verified ABI `--dep renamed` (canon `one`) + handwritten native `--dep one` (canon `two`)
+  //    MUST stay 100% isolated in BOTH load orders (zero cross-dep eviction or dep_type_sigs pollution).
+  let abi_one = PackageAbi::{
+    package_name: "one",
+    enums: [],
+    struct_val_fields: [],
+    structs: Some([
+      AbiStructSchema::{
+        pkg: "one",
+        name: "S",
+        type_params: [],
+        fields: [AbiStructField::{ src_name: "x", emit_name: "x", is_mut: false, visibility: "pub", ty: "Int" }],
+        can_construct: true,
+        can_update: true,
+        complete: true,
+      },
+    ]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let doc_renamed_ver =
+  "{\"dep_alias\":\"renamed\",\"skip_doc_struct_schemas\":true,\"packages\":[{\"name\":\"one\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { x: Int }\",\"file\":\"src/one.pion\",\"line\":1}]}]}"
+  let doc_one_native =
+  "{\"dep_alias\":\"one\",\"native_root_only\":true,\"packages\":[{\"name\":\"two\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { y: Double }\",\"file\":\"src/two.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"PrivS\",\"sig\":\"struct PrivS { a: Int; priv b: Int }\",\"file\":\"src/two.pion\",\"line\":2}]}]}"
+
+  for abi_first in [false, true] {
+    let st = empty_symbol_table()
+    if abi_first {
+      symtab_load_dep_abi(st, "renamed", abi_one)
+      symtab_load_pionc_doc_json(st, doc_renamed_ver)
+      symtab_load_pionc_doc_json(st, doc_one_native)
+    } else {
+      symtab_load_pionc_doc_json(st, doc_renamed_ver)
+      symtab_load_pionc_doc_json(st, doc_one_native)
+      symtab_load_dep_abi(st, "renamed", abi_one)
+    }
+    match symtab_query_foreign_struct_update(st, "renamed::S") {
+      ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "x", "renamed::S has ABI field x")
+      _ => assert_true(false, "renamed::S must be Expandable in both orders")
+    }
+    match symtab_query_foreign_struct_update(st, "one::S") {
+      ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "y", "one::S keeps native field y")
+      _ => assert_true(false, "one::S must remain Expandable (not evicted by renamed's canon_pkg=one)")
+    }
+    match symtab_query_foreign_struct_update(st, "one::PrivS") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "one::PrivS must remain Rejected (not evicted)")
+    }
+    match symtab_query_foreign_struct_update(st, "one::NonExported") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "one::NonExported must remain Rejected (dep_has_structs_meta preserved)")
+    }
+  }
+
+  // 3. Shared canonical package name: native `--dep nat` (canon `same`) + verified ABI `--dep ver` (canon `same`)
+  //    + `mid` re-exporting `same::S`.
+  //    In BOTH load orders: `nat::S` and `ver::S` remain Expandable under their own aliases,
+  //    while transitive `mid::S` (canonical `same::S`) MUST fail closed as Rejected (ambiguous)!
+  let doc_nat_same =
+  "{\"dep_alias\":\"nat\",\"native_root_only\":true,\"packages\":[{\"name\":\"same\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { x: Int }\",\"file\":\"src/s.pion\",\"line\":1}]}]}"
+  let abi_ver_same = PackageAbi::{
+    package_name: "same",
+    enums: [],
+    struct_val_fields: [],
+    structs: Some([
+      AbiStructSchema::{
+        pkg: "same",
+        name: "S",
+        type_params: [],
+        fields: [AbiStructField::{ src_name: "y", emit_name: "y", is_mut: false, visibility: "pub", ty: "Double" }],
+        can_construct: true,
+        can_update: true,
+        complete: true,
+      },
+    ]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let abi_mid_same = PackageAbi::{
+    package_name: "mid",
+    enums: [],
+    struct_val_fields: [],
+    structs: Some([]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [AbiReexport::{ name: "S", kind: "type", target_pkg: "same", target_name: "S" }],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  for abi_first in [false, true] {
+    let st = empty_symbol_table()
+    if abi_first {
+      symtab_load_dep_abi(st, "ver", abi_ver_same)
+      symtab_load_dep_abi(st, "mid", abi_mid_same)
+      symtab_load_pionc_doc_json(st, doc_nat_same)
+    } else {
+      symtab_load_pionc_doc_json(st, doc_nat_same)
+      symtab_load_dep_abi(st, "ver", abi_ver_same)
+      symtab_load_dep_abi(st, "mid", abi_mid_same)
+    }
+    let diags : Array[Diag] = []
+    symtab_finalize_dep_reexports(st, diags)
+    match symtab_query_foreign_struct_update(st, "nat::S") {
+      ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "x", "nat::S has native field x")
+      _ => assert_true(false, "nat::S must be Expandable in both orders")
+    }
+    match symtab_query_foreign_struct_update(st, "ver::S") {
+      ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "y", "ver::S has ABI field y")
+      _ => assert_true(false, "ver::S must be Expandable in both orders")
+    }
+    match symtab_query_foreign_struct_update(st, "mid::S") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "mid::S -> same::S must be Rejected (ambiguous) in both orders")
+    }
+  }
+
+  // 4. Monotonicity of `canon_struct_ambig`: pre-existing doc canonical ambiguity between two native
+  //    deps (`a`, `b`, both canon `same`) MUST NOT be erased when a verified ABI (`ver`, canon `same`) loads later.
+  let doc_a_same =
+  "{\"dep_alias\":\"a\",\"native_root_only\":true,\"packages\":[{\"name\":\"same\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { x: Int }\",\"file\":\"a.pion\",\"line\":1}]}]}"
+  let doc_b_same =
+  "{\"dep_alias\":\"b\",\"native_root_only\":true,\"packages\":[{\"name\":\"same\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { z: String }\",\"file\":\"b.pion\",\"line\":1}]}]}"
+  let st_mono = empty_symbol_table()
+  symtab_load_pionc_doc_json(st_mono, doc_a_same)
+  symtab_load_pionc_doc_json(st_mono, doc_b_same)
+  symtab_load_dep_abi(st_mono, "ver", abi_ver_same)
+  symtab_load_dep_abi(st_mono, "mid", abi_mid_same)
+  let mono_diags : Array[Diag] = []
+  symtab_finalize_dep_reexports(st_mono, mono_diags)
+  match symtab_query_foreign_struct_update(st_mono, "mid::S") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "pre-existing canon_struct_ambig must never be cleared by later verified ABI")
+  }
+}

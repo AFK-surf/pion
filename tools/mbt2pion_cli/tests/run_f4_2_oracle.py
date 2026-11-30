@@ -599,8 +599,9 @@ def main():
 
         # 3m. Handwritten native Pion `--dep` (no `mbt2pion_abi.json`, no `// abi-sha256:`)
         #     consumes `pionc doc --json` `kind == "struct"` schemas cleanly in `--mode publish`
-        #     (pure & effectful struct updates, generic structs, aliased `--dep`), while staying
-        #     fail-closed with `MBT2PION_DEP_ABI_ERROR` on `priv`-field and non-exported structs.
+        #     (pure & effectful struct updates, real generic structs, aliased `--dep`), while
+        #     staying fail-closed with `MBT2PION_DEP_ABI_ERROR` on `priv`-field and non-exported
+        #     private structs, and keeping audit-mode doc enums/fns intact on corrupted sidecars.
         nat_dep = os.path.join(work, "p_native_ui")
         os.makedirs(os.path.join(nat_dep, "src"))
         with open(os.path.join(nat_dep, "pion.toml"), "w") as fh:
@@ -609,8 +610,11 @@ def main():
             fh.write(
                 "pub struct Tone { alpha : Int }\n"
                 "pub struct Look { tone : Tone; mut gap : Int; label : String }\n"
+                "pub struct Holder[T] { item : T; tag : Int }\n"
                 "pub struct PrivLook { x : Int; priv secret : Int }\n"
+                "struct HiddenLook { x : Int }\n"
                 "pub fn mk_look() -> Look { Look::{ tone: Tone::{ alpha: 10 }, gap: 2, label: \"init\" } }\n"
+                "pub fn mk_holder() -> Holder[Int] { Holder::{ item: 7, tag: 1 } }\n"
                 "pub fn mk_priv() -> PrivLook { PrivLook::{ x: 1, secret: 99 } }\n"
             )
         nat_app_src = os.path.join(work, "nat_app_src")
@@ -621,36 +625,87 @@ def main():
             fh.write(
                 f'[package]\nname = "nat_app"\nversion = "0.1.0"\n[dependencies]\n'
                 f'mbt_compat = {{ path = "{COMPAT_DIR}" }}\n'
-                f'native_ui = {{ path = "{nat_dep}" }}\n'
+                f'ui_alias = {{ package = "native_ui", path = "{nat_dep}" }}\n'
             )
         with open(os.path.join(nat_app_src, "app.mbt"), "w") as fh:
             fh.write(
                 "let ticks : Ref[Int] = { val: 0 }\n"
                 "fn next_gap() -> Int { ticks.val = ticks.val + 1; ticks.val * 5 }\n"
                 "pub fn run_native_dep() -> String {\n"
-                "  let a = @native_ui.mk_look()\n"
+                "  let a = @ui_alias.mk_look()\n"
                 "  let b = { ..a, label: \"patched\" }\n"
                 "  let c = { ..b, gap: next_gap(), tone: { alpha: 42 } }\n"
-                "  \"\\{c.tone.alpha}:\\{c.gap}:\\{c.label}:\\{ticks.val}\"\n"
+                "  let h = @ui_alias.mk_holder()\n"
+                "  let h2 = { ..h, tag: 9 }\n"
+                "  \"\\{c.tone.alpha}:\\{c.gap}:\\{c.label}:\\{ticks.val}:\\{h2.item}:\\{h2.tag}\"\n"
                 "}\n"
             )
         run_cmd([
             bin_path, "--src", nat_app_src, "--out", os.path.join(nat_app_dir, "src"),
             "--target", "native", "--mode", "publish", "--mbt-compat", COMPAT_DIR, "--pionc", args.pionc,
-            "--dep", f"native_ui={nat_dep}",
+            "--dep", f"ui_alias={nat_dep}",
         ])
         with open(os.path.join(nat_app_dir, "src", "main.pion"), "w") as fh:
             fh.write("pub fn main(w : World) -> Int { io_println(w, run_native_dep()); 0 }\n")
         nat_out = run_cmd([args.pionc, "run", nat_app_dir]).strip()
-        assert nat_out == "42:5:patched:1", f"unexpected native dep struct update output: {nat_out!r}"
+        assert nat_out == "42:5:patched:1:7:9", f"unexpected native dep struct update output: {nat_out!r}"
         nat_wasm = run_cmd([args.pionc, "run", "--target", "wasm32", nat_app_dir]).strip()
-        assert nat_wasm == "42:5:patched:1", f"unexpected native dep wasm32 output: {nat_wasm!r}"
-        # Negative: `priv`-field struct on handwritten native Pion `--dep` MUST fail closed
+        assert nat_wasm == "42:5:patched:1:7:9", f"unexpected native dep wasm32 output: {nat_wasm!r}"
+        # Negative 1: `priv`-field struct on handwritten native Pion `--dep` MUST fail closed
         assert_publish_blocked(
             bin_path, args.pionc, work, "native_dep_priv_struct",
-            "pub fn f(p : @native_ui.PrivLook) -> @native_ui.PrivLook { { ..p, x: 7 } }\n",
+            "pub fn f(p : @ui_alias.PrivLook) -> @ui_alias.PrivLook { { ..p, x: 7 } }\n",
             "MBT2PION_DEP_ABI_ERROR",
-            ["--dep", f"native_ui={nat_dep}"],
+            ["--dep", f"ui_alias={nat_dep}"],
+        )
+        # Negative 2: non-exported private struct on handwritten native Pion `--dep` MUST fail closed
+        assert_publish_blocked(
+            bin_path, args.pionc, work, "native_dep_nonexported_struct",
+            "pub fn f(p : @ui_alias.HiddenLook) -> @ui_alias.HiddenLook { { ..p, x: 7 } }\n",
+            "MBT2PION_DEP_ABI_ERROR",
+            ["--dep", f"ui_alias={nat_dep}"],
+        )
+        # Audit-mode regression check: corrupted sidecar still loads doc enums/fns (no cascading
+        # enum-resolution failure) while keeping doc struct schemas blocked with MBT2PION_DEP_ABI_ERROR.
+        corrupt_dep = os.path.join(work, "p_corrupt_audit_dep")
+        os.makedirs(os.path.join(corrupt_dep, "src"))
+        with open(os.path.join(corrupt_dep, "pion.toml"), "w") as fh:
+            fh.write('[package]\nname = "cdep"\nversion = "0.1.0"\n')
+        with open(os.path.join(corrupt_dep, "src", "lib.pion"), "w") as fh:
+            fh.write(
+                "// generated by mbt2pion\n// abi-sha256: 0000000000000000000000000000000000000000000000000000000000000000\n"
+                "pub enum Flag { On; Off }\n"
+                "pub struct Rec { x : Int }\n"
+                "pub fn mk_flag() -> Flag { Flag::On }\n"
+            )
+        with open(os.path.join(corrupt_dep, "src", "mbt2pion_abi.json"), "w") as fh:
+            fh.write("{corrupt json")
+        audit_src = os.path.join(work, "corrupt_audit_src")
+        audit_out = os.path.join(work, "corrupt_audit_out")
+        audit_rep = os.path.join(work, "corrupt_audit_report.json")
+        os.makedirs(audit_src)
+        with open(os.path.join(audit_src, "a.mbt"), "w") as fh:
+            fh.write(
+                "pub fn use_flag() -> Bool {\n"
+                "  match @cdep.mk_flag() {\n"
+                "    On => true\n"
+                "    Off => false\n"
+                "  }\n"
+                "}\n"
+                "pub fn upd_rec(r : @cdep.Rec) -> @cdep.Rec { { ..r, x: 2 } }\n"
+            )
+        p_aud = subprocess.run([
+            bin_path, "--src", audit_src, "--out", audit_out,
+            "--target", "native", "--mode", "audit", "--mbt-compat", COMPAT_DIR, "--pionc", args.pionc,
+            "--dep", f"cdep={corrupt_dep}", "--report", audit_rep,
+        ], capture_output=True, text=True)
+        assert p_aud.returncode == 0, f"audit mode must still emit files on corrupt sidecar: {p_aud.stderr}"
+        aud_rep_txt = open(audit_rep).read()
+        assert "MBT2PION_DEP_ABI_ERROR" in aud_rep_txt, f"corrupt sidecar must report MBT2PION_DEP_ABI_ERROR: {aud_rep_txt}"
+        aud_emitted = open(os.path.join(audit_out, "a.pion")).read()
+        assert "cdep::Rec::{ ..r, x: 2 }" in aud_emitted, f"corrupt sidecar must NOT expand doc struct schema: {aud_emitted}"
+        assert "cdep::mk_flag()" in aud_emitted and ".On => true" in aud_emitted, (
+            f"audit mode must still resolve dep fn and enum ctor via doc: {aud_emitted}"
         )
 
         print("PASS: Wave M2-F4 Track F4-2 4-Target Differential Oracle (Moon native == Moon wasm-gc == Pion native == Pion wasm32 + all negative gates)")
