@@ -329,6 +329,7 @@ pub struct QbeGen {
   mut w_to_l_ext : Map[String, String]
   mut local_w_to_l_ext : Map[String, String]
   mut unfrozen_local_arrs : Map[String, Bool]
+  mut stmt_same_arr_elem : Map[String, String]
   mut stack_view_slots : Map[String, Bool]
   mut pinned_slots : Map[String, Int]
   mut borrow_owner_slot : Map[String, String]
@@ -1470,6 +1471,7 @@ struct QbeCanonScanAcc {
   mut fresh_arrs : Map[String, Bool]
   mut prim_arrs : Map[String, Bool]
   mut shadowed_locals : Map[String, Bool]
+  mut same_arr_elem : Map[String, String]
 }
 
 ///|
@@ -1691,6 +1693,151 @@ fn qbe_canon_idx_is_call_free(e : Expr) -> Bool {
       qbe_canon_idx_is_call_free(l) && qbe_canon_idx_is_call_free(r)
     _ => false
   }
+}
+
+///|
+/// Call-free, non-overloaded pure expression predicate used by same-array
+/// element tracking. Rejects `==`/`!=`, short-circuit ops, and any expression
+/// resolved to a trait or method call so no user code can run between a load
+/// from `arr` and a write back to `arr`.
+fn qbe_same_arr_pure_expr(cur_tc : TypeChecker, e : Expr) -> Bool {
+  if qbe_expr_has_assign(e) {
+    return false
+  }
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EIdent(_, _) => true
+    EUnary(op, inner, sp) => {
+      let sk = span_key(sp)
+      (op == "-" || op == "~" || op == "!") &&
+      !cur_tc.resolved_trait_methods.contains(sk) &&
+      !cur_tc.resolved_method_calls.contains(sk) &&
+      qbe_same_arr_pure_expr(cur_tc, inner)
+    }
+    EAs(inner, _, _) | EField(inner, _, _) =>
+      qbe_same_arr_pure_expr(cur_tc, inner)
+    EBinary(op, l, r, sp) => {
+      let sk = span_key(sp)
+      op != "==" &&
+      op != "!=" &&
+      op != "&&" &&
+      op != "||" &&
+      !cur_tc.resolved_trait_methods.contains(sk) &&
+      !cur_tc.resolved_method_calls.contains(sk) &&
+      qbe_same_arr_pure_expr(cur_tc, l) &&
+      qbe_same_arr_pure_expr(cur_tc, r)
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_same_arr_invalidate_name(m : Map[String, String], name : String) -> Unit {
+  if m.length() == 0 {
+    return
+  }
+  if m.contains(name) {
+    m.remove(name)
+  }
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    if m.get(k) == Some(name) {
+      m.remove(k)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// True when `arr[idx] = rhs` provably writes back an element loaded from the
+/// exact same array `arr` without any intervening call, control-flow merge, or
+/// rebinding of `arr`. If `arr` is frozen (`owner_tid == 0`), any element
+/// already stored in `arr` is deeply frozen, so `adopt_if_frozen` is a no-op.
+fn qbe_same_arr_assign_ok(
+  cur_tc : TypeChecker,
+  same_arr_elem : Map[String, String],
+  arr : Expr,
+  idx : Expr,
+  rhs : Expr,
+) -> Bool {
+  match arr {
+    EIdent(aname, _) =>
+      qbe_same_arr_pure_expr(cur_tc, idx) &&
+      match rhs {
+        EIndex(EIdent(rname, _), ridx, _) =>
+          rname == aname && qbe_same_arr_pure_expr(cur_tc, ridx)
+        EIdent(rvar, _) =>
+          match same_arr_elem.get(rvar) {
+            Some(src_arr) => src_arr == aname
+            None => false
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn qbe_same_arr_step_stmt(
+  cur_tc : TypeChecker,
+  same_arr_elem : Map[String, String],
+  st : Stmt,
+) -> Unit {
+  match st {
+    SLet(name, is_mut, _, init, _) => {
+      match init {
+        EIndex(EIdent(aname, _), idx, _) =>
+          if qbe_same_arr_pure_expr(cur_tc, idx) {
+            qbe_same_arr_invalidate_name(same_arr_elem, name)
+            if !is_mut &&
+              name != "" &&
+              name != "_" &&
+              name != aname {
+              same_arr_elem.set(name, aname)
+            }
+            return
+          }
+        _ => ()
+      }
+      if !qbe_same_arr_pure_expr(cur_tc, init) {
+        same_arr_elem.clear()
+      } else {
+        qbe_same_arr_invalidate_name(same_arr_elem, name)
+      }
+    }
+    SAssign(lhs, rhs, _) =>
+      match lhs {
+        EIndex(arr, idx, _) =>
+          if !qbe_same_arr_assign_ok(cur_tc, same_arr_elem, arr, idx, rhs) {
+            same_arr_elem.clear()
+          }
+        EIdent(lname, _) =>
+          if !qbe_same_arr_pure_expr(cur_tc, rhs) {
+            same_arr_elem.clear()
+          } else {
+            qbe_same_arr_invalidate_name(same_arr_elem, lname)
+          }
+        _ => same_arr_elem.clear()
+      }
+    _ => same_arr_elem.clear()
+  }
+}
+
+///|
+fn qbe_step_stmt_same_arr(g : QbeGen, st : Stmt) -> Unit {
+  qbe_same_arr_step_stmt(
+    qbe_generic_tc_for_pkg(g, g.mono_pkg),
+    g.stmt_same_arr_elem,
+    st,
+  )
 }
 
 ///|
@@ -2308,13 +2455,14 @@ fn qbe_scan_stmt_canon_unsafe(
     }
     SAssign(l, r, _) => {
       match l {
-        EIndex(arr, _, _) => {
+        EIndex(arr, idx, _) => {
           let prim_ok = qbe_canon_expr_is_prim(cur_tc, acc.shadowed_locals, r) ||
             match arr {
               EIdent(aname, _) => acc.prim_arrs.contains(aname)
               _ => false
             }
-          if !prim_ok {
+          let same_arr_ok = qbe_same_arr_assign_ok(cur_tc, acc.same_arr_elem, arr, idx, r)
+          if !prim_ok && !same_arr_ok {
             acc.local_unsafe = true
           }
         }
@@ -2375,16 +2523,20 @@ fn qbe_scan_stmt_canon_unsafe(
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
       let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
+      let outer_sae = acc.same_arr_elem
+      acc.same_arr_elem = Map([])
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
       qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
       qbe_canon_strip_escapes_stmt(step, acc.fresh_arrs)
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
+      acc.same_arr_elem = Map([])
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, step, acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
       acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
+      acc.same_arr_elem = outer_sae
     }
     SForRange(vname, a, b, _, body, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, a, acc)
@@ -2433,11 +2585,15 @@ fn qbe_scan_stmts_canon_unsafe(
   stmts : Array[Stmt],
   acc : QbeCanonScanAcc,
 ) -> Unit {
+  let outer_sae = acc.same_arr_elem
+  acc.same_arr_elem = Map([])
   let mut i = 0
   while i < stmts.length() {
     qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, stmts[i], acc)
+    qbe_same_arr_step_stmt(cur_tc, acc.same_arr_elem, stmts[i])
     i = i + 1
   }
+  acc.same_arr_elem = outer_sae
 }
 
 ///|
@@ -2498,6 +2654,7 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
         fresh_arrs: Map([]),
         prim_arrs: Map([]),
         shadowed_locals: param_shad,
+        same_arr_elem: Map([]),
       }
       qbe_scan_stmts_canon_unsafe(g, node.pkg, cur_tc, fd.body, acc)
       g.mono_pkg = saved_pkg
@@ -21936,17 +22093,22 @@ fn qbe_emit_tail_pod_struct_stmts_into_buf(
   struct_ty : Ty,
   buf : String,
 ) -> Unit {
+  let saved_sae = g.stmt_same_arr_elem
+  g.stmt_same_arr_elem = Map([])
   let n = stmts.length()
   let mut i = 0
   while i < n - 1 {
     if g.block_term {
+      g.stmt_same_arr_elem = saved_sae
       return
     }
     if qbe_try_emit_stack_pod_let(g, stmts, i) {
+      qbe_step_stmt_same_arr(g, stmts[i])
       i = i + 1
       continue
     }
     let _ = qbe_emit_stmt(g, stmts[i], None, false)
+    qbe_step_stmt_same_arr(g, stmts[i])
     i = i + 1
   }
   if !g.block_term && n > 0 {
@@ -21959,6 +22121,7 @@ fn qbe_emit_tail_pod_struct_stmts_into_buf(
       _ => ()
     }
   }
+  g.stmt_same_arr_elem = saved_sae
 }
 
 ///|
@@ -22612,6 +22775,8 @@ fn qbe_emit_tail_pod_enum_into_buf(
   match e {
     EBlock(bs, _) => {
       qbe_scope_push(g)
+      let saved_sae = g.stmt_same_arr_elem
+      g.stmt_same_arr_elem = Map([])
       let n = bs.length()
       let mut i = 0
       while i < n - 1 {
@@ -22619,6 +22784,7 @@ fn qbe_emit_tail_pod_enum_into_buf(
           break
         }
         let _ = qbe_emit_stmt(g, bs[i], None, false)
+        qbe_step_stmt_same_arr(g, bs[i])
         i = i + 1
       }
       if !g.block_term && n > 0 {
@@ -22627,6 +22793,7 @@ fn qbe_emit_tail_pod_enum_into_buf(
           _ => ()
         }
       }
+      g.stmt_same_arr_elem = saved_sae
       qbe_scope_pop(g)
     }
     EIf(cond, then_s, Some(else_e), _) => {
@@ -22643,6 +22810,8 @@ fn qbe_emit_tail_pod_enum_into_buf(
         qbe_scope_push(g)
       }
       g.block_immut_fields = Map([])
+      let saved_sae = g.stmt_same_arr_elem
+      g.stmt_same_arr_elem = Map([])
       let tn = then_s.length()
       let mut ti = 0
       while ti < tn - 1 {
@@ -22650,6 +22819,7 @@ fn qbe_emit_tail_pod_enum_into_buf(
           break
         }
         let _ = qbe_emit_stmt(g, then_s[ti], None, false)
+        qbe_step_stmt_same_arr(g, then_s[ti])
         ti = ti + 1
       }
       if !g.block_term && tn > 0 {
@@ -22665,9 +22835,11 @@ fn qbe_emit_tail_pod_enum_into_buf(
       }
       qbe_emit_lbl(g, l_else)
       g.block_immut_fields = Map([])
+      g.stmt_same_arr_elem = Map([])
       qbe_scope_push(g)
       qbe_emit_tail_pod_enum_into_buf(g, else_e, einfo, enum_ty, buf)
       qbe_scope_pop(g)
+      g.stmt_same_arr_elem = saved_sae
       let else_term = g.block_term
       if !else_term {
         qbe_emit_term(g, "jmp " + l_end)
@@ -24449,17 +24621,22 @@ fn qbe_emit_tail_opt_res_stmts_into_slots(
   err_slot : String,
   val_is_pod_buf : Bool,
 ) -> Unit {
+  let saved_sae = g.stmt_same_arr_elem
+  g.stmt_same_arr_elem = Map([])
   let n = stmts.length()
   let mut i = 0
   while i < n - 1 {
     if g.block_term {
+      g.stmt_same_arr_elem = saved_sae
       return
     }
     if qbe_try_emit_stack_pod_let(g, stmts, i) {
+      qbe_step_stmt_same_arr(g, stmts[i])
       i = i + 1
       continue
     }
     let _ = qbe_emit_stmt(g, stmts[i], None, false)
+    qbe_step_stmt_same_arr(g, stmts[i])
     i = i + 1
   }
   if !g.block_term && n > 0 {
@@ -24480,6 +24657,7 @@ fn qbe_emit_tail_opt_res_stmts_into_slots(
       _ => ()
     }
   }
+  g.stmt_same_arr_elem = saved_sae
 }
 
 ///|
@@ -27752,6 +27930,7 @@ fn qbe_new_for_target_name(
     w_to_l_ext: Map([]),
     local_w_to_l_ext: Map([]),
     unfrozen_local_arrs: Map([]),
+    stmt_same_arr_elem: Map([]),
     stack_view_slots: Map([]),
     pinned_slots: Map([]),
     borrow_owner_slot: Map([]),
@@ -27986,6 +28165,7 @@ fn qbe_reset_fn_state_maps(g : QbeGen) -> Unit {
   if g.w_to_l_ext.length() > 0 { g.w_to_l_ext.clear() }
   if g.local_w_to_l_ext.length() > 0 { g.local_w_to_l_ext.clear() }
   if g.unfrozen_local_arrs.length() > 0 { g.unfrozen_local_arrs.clear() }
+  if g.stmt_same_arr_elem.length() > 0 { g.stmt_same_arr_elem.clear() }
 }
 
 ///|
@@ -29859,10 +30039,13 @@ fn qbe_emit_mut_writebacks(g : QbeGen, wbs : Array[QbeMutWb]) -> Unit {
     let loc = qbe_define_local(g, hname, wb.ty, true)
     qbe_store_local_slot(g, nv, loc.slot, wb.ty)
     let saved_mov = g.movable_locals
+    let saved_wb_sae = g.stmt_same_arr_elem
     let mm : Map[String, String] = Map([])
     mm.set(hname, loc.slot)
     g.movable_locals = mm
+    g.stmt_same_arr_elem = Map([])
     let _ = qbe_emit_stmt(g, SAssign(wb.place, EIdent(hname, span_new("", 0, 0)), span_new("", 0, 0)), None, false)
+    g.stmt_same_arr_elem = saved_wb_sae
     g.movable_locals = saved_mov
     if !qbe_is_early_drop_ty(g, wb.ty) {
       // Not moved by the read above (scalars, generic `T`): drop the hidden
@@ -58907,6 +59090,8 @@ fn qbe_emit_field_promoted_body(
       qbe_rc_dec(g, bv.reg, bv.ty)
     }
   } else {
+    let saved_sae = g.stmt_same_arr_elem
+    g.stmt_same_arr_elem = Map([])
     let mut si = 0
     while si < body.length() {
       if g.block_term {
@@ -58964,8 +59149,10 @@ fn qbe_emit_field_promoted_body(
           qbe_rc_dec(g, sv.reg, sv.ty)
         }
       }
+      qbe_step_stmt_same_arr(g, st)
       si = si + 1
     }
+    g.stmt_same_arr_elem = saved_sae
   }
   qbe_scope_pop(g)
   let _ = g.loop_breaks.pop()
@@ -59409,6 +59596,8 @@ fn qbe_try_emit_while_field_promoted(
     g.hot_loop_depth = g.hot_loop_depth + 1
     qbe_scope_push(g)
     let loop_pinned_b2 : Array[String] = []
+    let saved_sae_b2 = g.stmt_same_arr_elem
+    g.stmt_same_arr_elem = Map([])
     let mut si = 0
     while si <= b2_idx {
       if g.block_term {
@@ -59419,11 +59608,13 @@ fn qbe_try_emit_while_field_promoted(
         let bf_os = qbe_try_emit_borrowed_field_let(g, body, si)
         if bf_os != "" {
           qbe_pin_slot(g, bf_os, loop_pinned_b2)
+          qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
         }
         if qbe_try_emit_borrowed_arr_elem_let(g, body, si) ||
           qbe_try_emit_stack_pod_let(g, body, si) {
+          qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
         }
@@ -59432,6 +59623,7 @@ fn qbe_try_emit_while_field_promoted(
       if !g.block_term {
         qbe_rc_dec(g, sv.reg, sv.ty)
       }
+      qbe_step_stmt_same_arr(g, body[si])
       si = si + 1
     }
     // Snapshot scope locals bound in body[0 .. b2_idx] for alias bailout cleanup
@@ -59461,11 +59653,13 @@ fn qbe_try_emit_while_field_promoted(
         let bf_os = qbe_try_emit_borrowed_field_let(g, body, si)
         if bf_os != "" {
           qbe_pin_slot(g, bf_os, loop_pinned_b2)
+          qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
         }
         if qbe_try_emit_borrowed_arr_elem_let(g, body, si) ||
           qbe_try_emit_stack_pod_let(g, body, si) {
+          qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
         }
@@ -59474,8 +59668,10 @@ fn qbe_try_emit_while_field_promoted(
       if !g.block_term {
         qbe_rc_dec(g, sv.reg, sv.ty)
       }
+      qbe_step_stmt_same_arr(g, body[si])
       si = si + 1
     }
+    g.stmt_same_arr_elem = saved_sae_b2
     qbe_unpin_slot_list(g, loop_pinned_b2)
     qbe_scope_pop(g)
     qbe_emit_cond_branch(g, cond, l_fast, l_wb)
@@ -60096,6 +60292,8 @@ fn qbe_try_emit_while_sq_reuse(
   g.hot_loop_depth = g.hot_loop_depth + 1
   qbe_scope_push(g)
   let loop_pinned_sq : Array[String] = []
+  let saved_sae_sq = g.stmt_same_arr_elem
+  g.stmt_same_arr_elem = Map([])
   si = 0
   while si < eff_body.length() {
     if g.block_term {
@@ -60106,11 +60304,13 @@ fn qbe_try_emit_while_sq_reuse(
       let bf_os = qbe_try_emit_borrowed_field_let(g, eff_body, si)
       if bf_os != "" {
         qbe_pin_slot(g, bf_os, loop_pinned_sq)
+        qbe_step_stmt_same_arr(g, eff_body[si])
         si = si + 1
         continue
       }
       if qbe_try_emit_borrowed_arr_elem_let(g, eff_body, si) ||
         qbe_try_emit_stack_pod_let(g, eff_body, si) {
+        qbe_step_stmt_same_arr(g, eff_body[si])
         si = si + 1
         continue
       }
@@ -60149,8 +60349,10 @@ fn qbe_try_emit_while_sq_reuse(
         ci = ci + 1
       }
     }
+    qbe_step_stmt_same_arr(g, eff_body[si])
     si = si + 1
   }
+  g.stmt_same_arr_elem = saved_sae_sq
   qbe_unpin_slot_list(g, loop_pinned_sq)
   qbe_scope_pop(g)
   let _ = g.loop_breaks.pop()
@@ -60727,8 +60929,11 @@ fn qbe_emit_stmts(
   if n == 0 {
     return qval("0", TUnit)
   }
+  let saved_sae = g.stmt_same_arr_elem
+  g.stmt_same_arr_elem = Map([])
   if n == 1 {
     if g.block_term {
+      g.stmt_same_arr_elem = saved_sae
       return qval("0", TUnit)
     }
     let last_one = match stmts[0] {
@@ -60744,6 +60949,7 @@ fn qbe_emit_stmts(
       SWhile(_, _, _) => qbe_record_counted_fill(g, stmts, 0)
       _ => ()
     }
+    g.stmt_same_arr_elem = saved_sae
     return last_one
   }
   // Perceus-lite last-use early drop: for each top-level immutable `SLet` in this
@@ -60851,6 +61057,7 @@ fn qbe_emit_stmts(
         ed_names, ed_slots, ed_last, pinned, pinned_slot_list,
       )
       i = i + 2
+      g.stmt_same_arr_elem.clear()
       last = qval("0", TUnit)
       continue
     }
@@ -60871,6 +61078,7 @@ fn qbe_emit_stmts(
         pinned, pinned_slot_list,
       )
       i = i + consumed
+      g.stmt_same_arr_elem.clear()
       last = qval("0", TUnit)
       continue
     }
@@ -60921,6 +61129,7 @@ fn qbe_emit_stmts(
               }
             }
             last = mv
+            g.stmt_same_arr_elem.clear()
             i = i + 2
             true
           }
@@ -61081,9 +61290,11 @@ fn qbe_emit_stmts(
         }
       }
     }
+    qbe_step_stmt_same_arr(g, stmts[i])
     i = i + 1
   }
   qbe_unpin_slot_list(g, pinned_slot_list)
+  g.stmt_same_arr_elem = saved_sae
   last
 }
 
@@ -61436,7 +61647,10 @@ fn qbe_try_emit_byte_scan(g : QbeGen, cond : Expr, body : Array[Stmt]) -> Bool {
       qbe_emit_lbl(g, slow)
       qbe_emit_cond_branch(g, cond, step, done)
       qbe_emit_lbl(g, step)
+      let saved_bs_sae = g.stmt_same_arr_elem
+      g.stmt_same_arr_elem = Map([])
       let _ = qbe_emit_stmt(g, body[0], None, false)
+      g.stmt_same_arr_elem = saved_bs_sae
       qbe_emit_term(g, "jmp " + slow)
       qbe_emit_lbl(g, done)
       true
@@ -62611,9 +62825,18 @@ fn qbe_emit_stmt(
                   }
                 }
               } else {
+                let same_arr_ok = qbe_same_arr_assign_ok(
+                  qbe_generic_tc_for_pkg(g, g.mono_pkg),
+                  g.stmt_same_arr_elem,
+                  obj,
+                  idx,
+                  rhs,
+                )
                 let rv = qbe_emit_expr(g, rhs, Some(elem))
                 let vl = qbe_as_l(g, rv)
-                qbe_emit_adopt_if_frozen(g, ov.reg, vl, elem, true)
+                if !same_arr_ok {
+                  qbe_emit_adopt_if_frozen(g, ov.reg, vl, elem, true)
+                }
                 qbe_emit(
                   g,
                   "call $pion_arr_set(l " + ov.reg + ", l " + il + ", l " + vl + ")",
@@ -64175,6 +64398,8 @@ fn qbe_emit_stmt(
     }
     SFor(init_s, cond, step_s, body, _) => {
       qbe_scope_push(g)
+      let saved_for_sae = g.stmt_same_arr_elem
+      g.stmt_same_arr_elem = Map([])
       let _ = qbe_emit_stmt(g, init_s, None, false)
       let for_dp_pinned : Array[String] = []
       if qbe_expr_has_any_data_ptr(cond) ||
@@ -64219,7 +64444,9 @@ fn qbe_emit_stmt(
       let _ = g.loop_depths.pop()
       qbe_emit_term(g, "jmp " + l_step)
       qbe_emit_lbl(g, l_step)
+      g.stmt_same_arr_elem = Map([])
       let _ = qbe_emit_stmt(g, step_s, None, false)
+      g.stmt_same_arr_elem = saved_for_sae
       g.hot_loop_depth = g.hot_loop_depth - 1
       qbe_emit_term(g, "jmp " + l_cond)
       qbe_emit_lbl(g, l_end)
@@ -66257,20 +66484,25 @@ fn qbe_emit_tco_stmts(
   expected : Option[Ty],
 ) -> Unit {
   let saved_roots = g.tco_borrowed_roots
+  let saved_sae = g.stmt_same_arr_elem
+  g.stmt_same_arr_elem = Map([])
   let n = stmts.length()
   if n == 0 {
     if !g.block_term {
       qbe_emit_tco_leaf_return(g, EUnit(span_new("", 0, 0)), expected)
     }
+    g.stmt_same_arr_elem = saved_sae
     return
   }
   let mut i = 0
   while i < n - 1 {
     if g.block_term {
       g.tco_borrowed_roots = saved_roots
+      g.stmt_same_arr_elem = saved_sae
       return
     }
     let _ = qbe_emit_stmt(g, stmts[i], None, false)
+    qbe_step_stmt_same_arr(g, stmts[i])
     match stmts[i] {
       SLet(name, _, _, _, _) =>
         g.tco_borrowed_roots = qbe_tco_remove_root(g.tco_borrowed_roots, name)
@@ -66303,6 +66535,7 @@ fn qbe_emit_tco_stmts(
     }
   }
   g.tco_borrowed_roots = saved_roots
+  g.stmt_same_arr_elem = saved_sae
 }
 
 ///|
