@@ -9,8 +9,9 @@ arithmetic-FLAGS liveness scan (`flags_dead_before`):
 
 Machine model: 16 GPRs of 64 bits plus an arbitrary FLAGS value. Both
 rewrites may only differ from the original in FLAGS, and the emitter fires
-them only where FLAGS are dead (a later full write, a call or `ret`
-precedes their next read), so the observation is the register file.
+them only where FLAGS are dead (a later full write, a call, `ret`, `ud2`,
+unconditional `jmp` — QBE never carries CPU flags across basic blocks —
+or `jtbl`, which begins with `cmpl`), so the observation is the register file.
 Writing a 32-bit register zero-extends into the full 64-bit register.
 
 Complete kernel proofs: no external SAT/compiler trust axioms.

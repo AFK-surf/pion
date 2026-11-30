@@ -483,6 +483,297 @@ export function l $opt11_lea_flags(w %x, w %y) {
   %r =l add %pl, 1000000
   ret %r
 }
+
+# Opt 12A: narrow ceql/cnel of extuw/extsw + dedupjmp ext stripping
+export function w $opt12_cmp_narrow(w %a, w %b, w %u) {
+@start
+  %gt =w csgtw %a, %b
+  %gtl =l extuw %gt
+  %nz =w cnel %gtl, 0
+  jnz %nz, @t, @f
+@t
+  %ul =l extuw %u
+  %oor =w ceql %ul, -1
+  %sl =l extsw %u
+  %eqm1 =w ceql %sl, -1
+  jnz %eqm1, @ism1, @notm1
+@ism1
+  %r1 =w add %oor, 10
+  ret %r1
+@notm1
+  %lt =w csltw %a, 100
+  %ltl =l extuw %lt
+  jnz %ltl, @small, @big
+@small
+  ret 20
+@big
+  ret 30
+@f
+  ret 40
+}
+
+# Opt 12B: IEEE-754 self-equality/inequality -> cod/cuod (ucomisd + jnp/jp, NaN-safe)
+export function w $opt12_fp_self(d %x) {
+@start
+  %eq =w ceqd %x, %x
+  jnz %eq, @ord, @nan
+@ord
+  %ne =w cned %x, %x
+  jnz %ne, @nan, @ok
+@ok
+  ret 1
+@nan
+  ret 0
+}
+
+# Opt 12C: GCM dead sink + sink-jmp-cmp preserves seljmp flag fusion across arms
+export function l $opt12_gcm_jnz(l %p) {
+@start
+  %tag =l loadl %p
+  %c3 =w ceql %tag, 3
+  jnz %c3, @v3, @n3
+@v3
+  %a3 =l add %p, 16
+  %v3 =l loadl %a3
+  ret %v3
+@n3
+  %c4 =w ceql %tag, 4
+  jnz %c4, @v4, @n4
+@v4
+  %a4 =l add %p, 8
+  %v4 =l loadl %a4
+  ret %v4
+@n4
+  %c5 =w ceql %tag, 5
+  jnz %c5, @v5, @n5
+@v5
+  %a5 =l add %p, 8
+  %v5 =l loadl %a5
+  ret %v5
+@n5
+  %c6 =w ceql %tag, 6
+  jnz %c6, @v6, @n6
+@v6
+  %a6 =l add %p, 8
+  %v6 =l loadl %a6
+  ret %v6
+@n6
+  ret 0
+}
+
+# Opt 12D: Jjmp kills flags -> copy 0 becomes xorl before unconditional jump
+export function l $opt12_jmp_zero(w %c, l %sink) {
+@start
+  jnz %c, @a, @b
+@a
+  storel 1, %sink
+  %va =l copy 0
+  jmp @join
+@b
+  storel 2, %sink
+  %vb =l copy 7
+  jmp @join
+@join
+  %r =l phi @a %va, @b %vb
+  ret %r
+}
+
+# Opt 12E: FP +0.0 materializes via xorps (including xmm8..15, phi, spilled slots); -0.0 preserves sign bit
+export function d $opt12_fp_poszero() {
+@start
+  ret d_0.0
+}
+export function d $opt12_fp_negzero() {
+@start
+  ret d_-0.0
+}
+export function s $opt12_f32_poszero() {
+@start
+  ret s_0.0
+}
+export function s $opt12_f32_negzero() {
+@start
+  ret s_-0.0
+}
+export function d $opt12_fp_zero_hi(d %a0, d %a1, d %a2, d %a3, d %a4, d %a5, d %a6, d %a7, w %c) {
+@start
+  jnz %c, @z, @nz
+@z
+  jmp @join
+@nz
+  jmp @join
+@join
+  %p0 =d phi @z d_0.0, @nz %a0
+  %p1 =d phi @z d_0.0, @nz %a1
+  %p2 =d phi @z d_0.0, @nz %a2
+  %p3 =d phi @z d_0.0, @nz %a3
+  %p4 =d phi @z d_0.0, @nz %a4
+  %p5 =d phi @z d_0.0, @nz %a5
+  %p6 =d phi @z d_0.0, @nz %a6
+  %p7 =d phi @z d_0.0, @nz %a7
+  %p8 =d phi @z d_0.0, @nz d_-0.0
+  %p9 =d phi @z d_0.0, @nz d_1.5
+  %t0 =d add %p0, %p1
+  %t1 =d add %p2, %p3
+  %t2 =d add %p4, %p5
+  %t3 =d add %p6, %p7
+  %t4 =d add %p8, %p9
+  %u0 =d add %t0, %t1
+  %u1 =d add %t2, %t3
+  %u2 =d add %u0, %u1
+  %res =d add %u2, %t4
+  ret %res
+}
+export function d $opt12_fp_zero_spill(d %a0, s %f0, w %c) {
+@start
+  jnz %c, @z, @nz
+@z
+  jmp @join
+@nz
+  jmp @join
+@join
+  %pd =d phi @z d_0.0, @nz %a0
+  %ps =s phi @z s_0.0, @nz %f0
+  %k =l call $opt12_call_bump(l 1)
+  %kd =d sltof %k
+  %psd =d exts %ps
+  %s1 =d add %pd, %psd
+  %res =d add %s1, %kd
+  ret %res
+}
+
+# Opt 12F: seljmp dead-use regression (ifconvert leaves dead cross-block use so nuse>1
+# entering isel; ceqd/cned/sub/and must still preserve flags for jnz and schedblk must
+# not sink multi-use or Cfeq/Cfne defs)
+export function w $opt12_b1_feq(d %x, d %y, w %z) {
+@s
+  %c =w ceqd %x, %y
+  jnz %c, @t, @f
+@t
+  %o =w add %c, %z
+  jnz %o, @a, @b
+@a
+  jmp @j
+@b
+  jmp @j
+@j
+  %ph =w phi @a 1, @b 2
+  ret 7
+@f
+  ret 1
+}
+export function w $opt12_b1_feq_sink(d %x, d %y, w %z, l %a0, l %b0) {
+@s
+  %c =w ceqd %x, %y
+  %k =w csltl %a0, %b0
+  jnz %c, @t, @f
+@t
+  %o =w add %c, %z
+  jnz %o, @a, @b
+@a
+  jmp @j
+@b
+  jmp @j
+@j
+  %ph =w phi @a 1, @b 2
+  %r =w add %k, 7
+  ret %r
+@f
+  ret %k
+}
+export function w $opt12_b1_fne_sink(d %x, d %y, w %z, l %a0, l %b0) {
+@s
+  %c =w cned %x, %y
+  %k =w csltl %a0, %b0
+  jnz %c, @t, @f
+@t
+  %o =w add %c, %z
+  jnz %o, @a, @b
+@a
+  jmp @j
+@b
+  jmp @j
+@j
+  %ph =w phi @a 1, @b 2
+  %r =w add %k, 7
+  ret %r
+@f
+  ret %k
+}
+export function w $opt12_b1_sub(w %x, w %y, w %z) {
+@s
+  %c =w sub %x, %y
+  jnz %c, @t, @f
+@t
+  %o =w add %c, %z
+  jnz %o, @a, @b
+@a
+  jmp @j
+@b
+  jmp @j
+@j
+  %ph =w phi @a 1, @b 2
+  ret 7
+@f
+  ret 1
+}
+export function w $opt12_b1_and_sink(w %x, w %y, w %z, l %a0, l %b0) {
+@s
+  %c =w and %x, %y
+  %k =w csltl %a0, %b0
+  jnz %c, @t, @f
+@t
+  %o =w add %c, %z
+  jnz %o, @a, @b
+@a
+  jmp @j
+@b
+  jmp @j
+@j
+  %ph =w phi @a 1, @b 2
+  %r =w add %k, 7
+  ret %r
+@f
+  ret %k
+}
+
+# Opt 12G: Jjtbl kills flags (starts with cmpl) -> copy 0 before jtbl becomes xorl
+export function l $opt12_jtbl_zero(w %k, l %p) {
+@start
+  %z =l copy 0
+  storel %z, %p
+  jtbl %k, @def, @c0, @c1, @c2, @c3, @c4
+@c0
+  ret 10
+@c1
+  ret 20
+@c2
+  ret 30
+@c3
+  ret 40
+@c4
+  ret 50
+@def
+  ret %z
+}
+
+# Opt 12H: schedblk must not sink cmp across Ocall
+export function l $opt12_call_bump(l %x) {
+@start
+  %r =l add %x, 1
+  ret %r
+}
+export function l $opt12_gcm_call_guard(l %a, l %b) {
+@start
+  %c =w ceql %a, %b
+  %v =l call $opt12_call_bump(l %a)
+  jnz %c, @eq, @ne
+@eq
+  %r =l add %v, 100
+  ret %r
+@ne
+  ret %v
+}
 EOF
 
 # Opt 2 regression C: 300 live cross-call values pushing stack frame past 1024B
@@ -526,6 +817,7 @@ cat > "$TMP_DIR/driver.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern int64_t sib_table;
 extern int64_t opt1_cmp0(int64_t a, int32_t b);
@@ -554,6 +846,23 @@ extern int64_t opt11_lea(int64_t a, int64_t b);
 extern uint32_t opt11_lea_w(uint64_t x, uint64_t y);
 extern int64_t opt11_lea_callee(const int64_t *p);
 extern int64_t opt11_lea_flags(uint32_t x, uint32_t y);
+extern int32_t opt12_cmp_narrow(int32_t a, int32_t b, int32_t u);
+extern int32_t opt12_fp_self(double x);
+extern int64_t opt12_gcm_jnz(const int64_t *p);
+extern int64_t opt12_jmp_zero(int32_t c, int64_t *sink);
+extern double  opt12_fp_poszero(void);
+extern double  opt12_fp_negzero(void);
+extern float   opt12_f32_poszero(void);
+extern float   opt12_f32_negzero(void);
+extern double  opt12_fp_zero_hi(double, double, double, double, double, double, double, double, int32_t);
+extern double  opt12_fp_zero_spill(double, float, int32_t);
+extern int32_t opt12_b1_feq(double, double, int32_t);
+extern int32_t opt12_b1_feq_sink(double, double, int32_t, int64_t, int64_t);
+extern int32_t opt12_b1_fne_sink(double, double, int32_t, int64_t, int64_t);
+extern int32_t opt12_b1_sub(int32_t, int32_t, int32_t);
+extern int32_t opt12_b1_and_sink(int32_t, int32_t, int32_t, int64_t, int64_t);
+extern int64_t opt12_jtbl_zero(int32_t, int64_t *);
+extern int64_t opt12_gcm_call_guard(int64_t, int64_t);
 
 int main(void) {
     /* Opt 1: test zero, positive, negative, INT64_MIN, INT32_MIN */
@@ -709,6 +1018,83 @@ int main(void) {
         }
     }
 
+    /* Opt 12: compare narrowing, FP self-cmp, GCM jnz fusion, Jjmp dead-flags, FP +-0.0 */
+    {
+        if (opt12_cmp_narrow(5, 10, -1) != 40
+        || opt12_cmp_narrow(10, 5, -1) != 10
+        || opt12_cmp_narrow(10, 5, 0) != 20
+        || opt12_cmp_narrow(200, 5, 0) != 30) {
+            fprintf(stderr, "opt12_cmp_narrow failed\n"); return 1;
+        }
+        uint64_t nan_bits = 0x7ff8000000000000ULL, inf_bits = 0x7ff0000000000000ULL;
+        double dnan, dinf;
+        memcpy(&dnan, &nan_bits, 8);
+        memcpy(&dinf, &inf_bits, 8);
+        if (opt12_fp_self(0.0) != 1 || opt12_fp_self(-0.0) != 1
+        || opt12_fp_self(42.5) != 1 || opt12_fp_self(dinf) != 1
+        || opt12_fp_self(-dinf) != 1 || opt12_fp_self(dnan) != 0) {
+            fprintf(stderr, "opt12_fp_self failed\n"); return 1;
+        }
+        int64_t e3[3] = {3, 111, 222}, e4[3] = {4, 333, 444}, e5[3] = {5, 555, 666}, e6[3] = {6, 777, 888}, e9[3] = {9, 1, 2};
+        if (opt12_gcm_jnz(e3) != 222 || opt12_gcm_jnz(e4) != 333
+        || opt12_gcm_jnz(e5) != 555 || opt12_gcm_jnz(e6) != 777
+        || opt12_gcm_jnz(e9) != 0) {
+            fprintf(stderr, "opt12_gcm_jnz failed\n"); return 1;
+        }
+        int64_t zsink = 0;
+        if (opt12_jmp_zero(1, &zsink) != 0 || zsink != 1
+        || opt12_jmp_zero(0, &zsink) != 7 || zsink != 2) {
+            fprintf(stderr, "opt12_jmp_zero failed\n"); return 1;
+        }
+        double dpz = opt12_fp_poszero(), dnz = opt12_fp_negzero();
+        float  fpz = opt12_f32_poszero(), fnz = opt12_f32_negzero();
+        uint64_t dpzb, dnzb; uint32_t fpzb, fnzb;
+        memcpy(&dpzb, &dpz, 8); memcpy(&dnzb, &dnz, 8);
+        memcpy(&fpzb, &fpz, 4); memcpy(&fnzb, &fnz, 4);
+        if (dpzb != 0ULL || dnzb != 0x8000000000000000ULL
+        || fpzb != 0U || fnzb != 0x80000000U) {
+            fprintf(stderr, "opt12_fp_zero bits mismatch: %llx %llx %x %x\n",
+                (unsigned long long)dpzb, (unsigned long long)dnzb, fpzb, fnzb);
+            return 1;
+        }
+        if (opt12_fp_zero_hi(1, 2, 3, 4, 5, 6, 7, 8, 1) != 0.0
+        || opt12_fp_zero_hi(1, 2, 3, 4, 5, 6, 7, 8, 0) != 37.5) {
+            fprintf(stderr, "opt12_fp_zero_hi failed\n"); return 1;
+        }
+        if (opt12_fp_zero_spill(10.0, 2.5f, 1) != 2.0
+        || opt12_fp_zero_spill(10.0, 2.5f, 0) != 14.5) {
+            fprintf(stderr, "opt12_fp_zero_spill failed\n"); return 1;
+        }
+        double fv[3] = {0.0, 1.5, dnan};
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                double x = fv[i], y = fv[j];
+                int eq = (x == y), ne = (x != y);
+                if (opt12_b1_feq(x, y, 5) != (eq ? 7 : 1)
+                || opt12_b1_feq_sink(x, y, 5, 1, 2) != (eq ? 8 : 1)
+                || opt12_b1_fne_sink(x, y, 5, 1, 2) != (ne ? 8 : 1)) {
+                    fprintf(stderr, "opt12_b1_fp(%d,%d) failed\n", i, j); return 1;
+                }
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                if (opt12_b1_sub(i, j, 5) != ((i - j) ? 7 : 1)
+                || opt12_b1_and_sink(i, j, 5, 1, 2) != ((i & j) ? 8 : 1)) {
+                    fprintf(stderr, "opt12_b1_int(%d,%d) failed\n", i, j); return 1;
+                }
+            }
+        }
+        int64_t jsink = 99;
+        if (opt12_jtbl_zero(2, &jsink) != 30 || jsink != 0
+        || opt12_jtbl_zero(9, &jsink) != 0) {
+            fprintf(stderr, "opt12_jtbl_zero failed\n"); return 1;
+        }
+        if (opt12_gcm_call_guard(7, 7) != 108 || opt12_gcm_call_guard(7, 8) != 8) {
+            fprintf(stderr, "opt12_gcm_call_guard failed\n"); return 1;
+        }
+    }
+
     printf("ALL_OPTS_OK %lld %lld %lld\n", (long long)opt3_short_br(-10), (long long)opt4_loop(100), (long long)r6);
     return 0;
 }
@@ -798,9 +1184,34 @@ b11d = body('opt11_lea_flags')
 assert re.search(r'\taddl %', b11d), f"{tgt}: opt11_lea_flags lost addl"
 pre_j = b11d.split('\tj', 1)[0]
 assert not re.search(r'\tlea[lq] ', pre_j), f"{tgt}: opt11_lea_flags emitted lea before jcc"
+
+for fn12 in ('opt12_cmp_narrow', 'opt12_fp_self', 'opt12_gcm_jnz'):
+    b12 = body(fn12)
+    assert not re.search(r'\tset[a-z]+ ', b12), f"{tgt}: {fn12} kept unfused setcc:\n{b12}"
+
+b12d = body('opt12_jmp_zero')
+assert re.search(r'\txorl %[a-z0-9]+, %[a-z0-9]+', b12d), f"{tgt}: opt12_jmp_zero missing xorl"
+assert not re.search(r'\tmov[lq] \$0, %', b12d), f"{tgt}: opt12_jmp_zero kept mov $0"
+
+for fn12z in ('opt12_fp_poszero', 'opt12_f32_poszero'):
+    b12z = body(fn12z)
+    assert re.search(r'\txorps %xmm0, %xmm0', b12z), f"{tgt}: {fn12z} missing xorps"
+    assert not re.search(r'\tmovs[sd] ', b12z), f"{tgt}: {fn12z} kept memory movs"
+for fn12nz in ('opt12_fp_negzero', 'opt12_f32_negzero'):
+    b12nz = body(fn12nz)
+    assert not re.search(r'\txorps ', b12nz), f"{tgt}: {fn12nz} clobbered -0.0 with xorps"
+
+b12hi = body('opt12_fp_zero_hi')
+assert re.search(r'\txorps %xmm(8|9|1[0-5]), %xmm\1', b12hi), f"{tgt}: opt12_fp_zero_hi missing high xmm xorps:\n{b12hi}"
+b12sp = body('opt12_fp_zero_spill')
+if tgt != 'amd64_win':
+    assert re.search(r'\tmovq \$0, ', b12sp) and re.search(r'\tmovl \$0, ', b12sp), f"{tgt}: opt12_fp_zero_spill missing movq/movl $0 slot:\n{b12sp}"
+b12jt = body('opt12_jtbl_zero')
+assert re.search(r'\txorl %[a-z0-9]+, %[a-z0-9]+', b12jt), f"{tgt}: opt12_jtbl_zero missing xorl:\n{b12jt}"
+assert not re.search(r'\tmov[lq] \$0, %', b12jt), f"{tgt}: opt12_jtbl_zero kept mov $0:\n{b12jt}"
 PYEOF
 done
-echo "[PASS] amd64/emit.c text (amd64_sysv, amd64_win, amd64_apple): test / xorl / lea + live-FLAGS guards"
+echo "[PASS] amd64/emit.c text (amd64_sysv, amd64_win, amd64_apple): test / xorl / lea / cmp-fusion / fp-zero + live-FLAGS guards"
 
 # 2. Verify x86-64 direct ELF64 encoding + disassembly + relocations + execution
 UNAME_S="$(uname -s)"
@@ -989,6 +1400,51 @@ if [ "$UNAME_M" = "x86_64" ]; then
     || printf '%s\n' "$OPT11D" | sed -n '1,/j[n]\{0,1\}[ez]/p' | grep -E '[[:space:]]lea[[:space:]]' >/dev/null; then
       echo "FAIL: opt11_lea_flags turned a FLAGS-producing add into lea" >&2
       printf '%s\n' "$OPT11D" >&2
+      exit 1
+    fi
+    # Opt 12: direct ELF64 parity for cmp fusion, Jjmp/Jjtbl xorl, FP +0.0 xorps (low + xmm8..15 + spill), -0.0 preservation
+    for fn12 in opt12_cmp_narrow opt12_fp_self opt12_gcm_jnz; do
+      if awk "/<$fn12>:/,/^\$/" "$TMP_DIR/opts_x64.dis" | grep -E '[[:space:]]set[a-z]+[[:space:]]' >/dev/null; then
+        echo "FAIL: ELF $fn12 kept unfused setcc" >&2
+        awk "/<$fn12>:/,/^\$/" "$TMP_DIR/opts_x64.dis" >&2
+        exit 1
+      fi
+    done
+    for fn12j in opt12_jmp_zero opt12_jtbl_zero; do
+      OPT12J="$(awk "/<$fn12j>:/,/^\$/" "$TMP_DIR/opts_x64.dis")"
+      if ! printf '%s\n' "$OPT12J" | grep -E '[[:space:]]xor[[:space:]]+%[er]' >/dev/null \
+      || printf '%s\n' "$OPT12J" | grep -E '[[:space:]]mov[lq]?[[:space:]]+\$0x0,%' >/dev/null; then
+        echo "FAIL: ELF $fn12j did not rewrite copy 0 to xorl" >&2
+        printf '%s\n' "$OPT12J" >&2
+        exit 1
+      fi
+    done
+    for fn12z in opt12_fp_poszero opt12_f32_poszero; do
+      OPT12Z="$(awk "/<$fn12z>:/,/^\$/" "$TMP_DIR/opts_x64.dis")"
+      if ! printf '%s\n' "$OPT12Z" | grep -E '0f 57 c0[[:space:]]+xorps[[:space:]]+%xmm0,%xmm0' >/dev/null; then
+        echo "FAIL: ELF $fn12z did not emit xorps %xmm0,%xmm0" >&2
+        printf '%s\n' "$OPT12Z" >&2
+        exit 1
+      fi
+    done
+    for fn12nz in opt12_fp_negzero opt12_f32_negzero; do
+      if awk "/<$fn12nz>:/,/^\$/" "$TMP_DIR/opts_x64.dis" | grep -E '[[:space:]]xorps[[:space:]]' >/dev/null; then
+        echo "FAIL: ELF $fn12nz clobbered -0.0 with xorps" >&2
+        awk "/<$fn12nz>:/,/^\$/" "$TMP_DIR/opts_x64.dis" >&2
+        exit 1
+      fi
+    done
+    OPT12HI="$(awk '/<opt12_fp_zero_hi>:/,/^$/' "$TMP_DIR/opts_x64.dis")"
+    if ! printf '%s\n' "$OPT12HI" | grep -E '45 0f 57 [c-f][0-9a-f][[:space:]]+xorps[[:space:]]+%xmm(8|9|1[0-5]),%xmm' >/dev/null; then
+      echo "FAIL: ELF opt12_fp_zero_hi missing REX.RB xorps %xmm8..15" >&2
+      printf '%s\n' "$OPT12HI" >&2
+      exit 1
+    fi
+    OPT12SP="$(awk '/<opt12_fp_zero_spill>:/,/^$/' "$TMP_DIR/opts_x64.dis")"
+    if ! printf '%s\n' "$OPT12SP" | grep -E 'movq[[:space:]]+\$0x0,' >/dev/null \
+    || ! printf '%s\n' "$OPT12SP" | grep -E 'movl[[:space:]]+\$0x0,' >/dev/null; then
+      echo "FAIL: ELF opt12_fp_zero_spill missing movq/movl \$0x0 to stack slot" >&2
+      printf '%s\n' "$OPT12SP" >&2
       exit 1
     fi
   fi

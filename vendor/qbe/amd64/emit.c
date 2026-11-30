@@ -547,6 +547,19 @@ emitins(Ins i, E *e)
 			break;
 		}
 		t0 = rtype(i.arg[0]);
+		if (KBASE(i.cls) && t0 == RCon) {
+			con = &e->fn->con[i.arg[0].val];
+			assert(con->type == CBits
+				&& (i.cls == Kd ? con->bits.i == 0
+				                : (uint32_t)con->bits.i == 0));
+			if (isreg(i.to)) {
+				emitf("xorps %=, %=", &i, e);
+			} else {
+				assert(rtype(i.to) == RSlot);
+				emitf(i.cls == Kd ? "movq $0, %=" : "movl $0, %=", &i, e);
+			}
+			break;
+		}
 		if (i.cls == Kl
 		&& t0 == RCon
 		&& e->fn->con[i.arg[0].val].type == CBits) {
@@ -711,9 +724,11 @@ flags_dead_before(Ins *i, int after)
 	case Oadd: case Osub: case Oand: case Oor: case Oxor:
 		return !KBASE(i->cls) || after;
 	case Onop: case Odbgloc: case Ocopy: case Oaddr:
+	case Ocast: case Oswap: case Oswtof: case Osltof:
+	case Ostosi: case Odtosi: case Oexts: case Otruncd: case Osqrt:
 		return after;
 	default:
-		return (isload(i->op) || isstore(i->op)) ? after : 0;
+		return (isload(i->op) || isstore(i->op) || isext(i->op)) ? after : 0;
 	}
 }
 
@@ -791,7 +806,8 @@ emitblk(Blk *b, E *e)
 	uint n;
 
 	dead = b->nins < sizeof sbuf ? sbuf : emalloc(b->nins + 1);
-	dead[b->nins] = (b->jmp.type == Jret0 || b->jmp.type == Jhlt);
+	dead[b->nins] = (b->jmp.type == Jret0 || b->jmp.type == Jhlt
+		|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl);
 	for (n = b->nins; n > 0; n--)
 		dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
 	for (n = 0; n < b->nins; n++) {

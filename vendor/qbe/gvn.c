@@ -242,6 +242,42 @@ killins(Fn *fn, Ins *i, Ref r)
 	*i = (Ins){.op = Onop};
 }
 
+static Ref
+narrowcmpl(Fn *fn, Blk *b, Ins *i)
+{
+	Tmp *t;
+	Ins *d;
+	int64_t v;
+	int inrange;
+
+	if ((i->op != Oceql && i->op != Ocnel)
+	|| rtype(i->arg[0]) != RTmp || i->arg[0].val < Tmp0
+	|| !isconbits(fn, i->arg[1], &v))
+		return R;
+	t = &fn->tmp[i->arg[0].val];
+	d = t->def;
+	if (!d || d->cls != Kl || (d->op != Oextuw && d->op != Oextsw))
+		return R;
+	if (rtype(d->arg[0]) != RTmp || d->arg[0].val < Tmp0)
+		return R;
+	if (d->op == Oextuw)
+		inrange = (uint64_t)v <= UINT32_MAX;
+	else
+		inrange = v >= INT32_MIN && v <= INT32_MAX;
+	if (!inrange)
+		return con01[i->op == Ocnel];
+	i->op = (i->op == Oceql) ? Oceqw : Ocnew;
+	i->arg[0] = d->arg[0];
+	if (v == 0 || v == 1) {
+		i->arg[1] = con01[v];
+	} else {
+		Con c = {.type = CBits, .bits.i = (uint64_t)(uint32_t)v};
+		i->arg[1] = newcon(&c, fn);
+	}
+	adduse(&fn->tmp[i->arg[0].val], UIns, b, i);
+	return R;
+}
+
 static void
 dedupins(Fn *fn, Blk *b, Ins *i)
 {
@@ -258,6 +294,22 @@ dedupins(Fn *fn, Blk *b, Ins *i)
 	assert(i->op != Osel0);
 	assert(!req(i->to, R));
 	assoccon(fn, b, i);
+
+	r = narrowcmpl(fn, b, i);
+	if (!req(r, R)) {
+		killins(fn, i, r);
+		return;
+	}
+	if (req(i->arg[0], i->arg[1])) {
+		if (i->op == Oceqd)
+			i->op = Ocod;
+		else if (i->op == Ocned)
+			i->op = Ocuod;
+		else if (i->op == Oceqs)
+			i->op = Ocos;
+		else if (i->op == Ocnes)
+			i->op = Ocuos;
+	}
 
 	r = copyref(fn, b, i);
 	if (!req(r, R)) {
@@ -450,6 +502,16 @@ dedupjmp(Fn *fn, Blk *b)
 	if (cmpeqz(fn, b->jmp.arg, &arg, &cls, &eqval)) {
 		ps = (Blk*[]){b->s1, b->s2};
 		propjnz0(fn, b, ps[eqval^1], ps[eqval], arg, cls);
+	}
+
+	/* strip 32->64 ext wrapper on jnz (jnz only tests low 32 bits) */
+	while (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0) {
+		Ins *jd = fn->tmp[b->jmp.arg.val].def;
+		if (!jd || jd->cls != Kl || (jd->op != Oextuw && jd->op != Oextsw))
+			break;
+		b->jmp.arg = jd->arg[0];
+		if (rtype(b->jmp.arg) == RTmp)
+			adduse(&fn->tmp[b->jmp.arg.val], UJmp, b, 0);
 	}
 
 	/* collapse trivial/constant jnz to jmp */
