@@ -22900,34 +22900,63 @@ test "fn_value_canonical_hdr_multi_pkg_unit_and_wasm" {
 
 test "emit_qbe_test_package_target_release: strips debug_assert and supports release RC inlining" {
   let src =
+    #|struct Inner { s : String }
+    #|struct Box { inner : Inner }
     #|fn touch_str(s : String) -> Int {
     #|  let copy = s
     #|  debug_assert(copy.length() > 0, "nonempty")
     #|  copy.length()
+    #|}
+    #|fn dup_a(x : Int) -> Int {
+    #|  let mut acc = x
+    #|  let mut i = 0
+    #|  while i < 5 {
+    #|    acc = acc + i * 3 + 1
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|fn dup_b(x : Int) -> Int {
+    #|  let mut acc = x
+    #|  let mut i = 0
+    #|  while i < 5 {
+    #|    acc = acc + i * 3 + 1
+    #|    i = i + 1
+    #|  }
+    #|  acc
     #|}
     #|test "rel_test_mode" {
     #|  let xs = ["a", "b", "c"]
     #|  let mut acc = 0
     #|  let mut i = 0
     #|  while i < xs.length() {
-    #|    acc = acc + touch_str(xs[i])
+    #|    let b = Box::{ inner: Inner::{ s: xs[i] } }
+    #|    let mid = b.inner
+    #|    acc = acc + touch_str(b.inner.s) + touch_str(mid.s)
     #|    i = i + 1
     #|  }
-    #|  debug_assert(acc == 3, "sum")
-    #|  if acc != 3 { panic("bad sum") }
+    #|  debug_assert(acc == 6, "sum")
+    #|  if acc + dup_a(1) - dup_b(1) != 6 { panic("bad sum") }
     #|}
   let cr = check_source_files_full("test_rel_unit", ["t.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
-  let dev_ssa = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "amd64_sysv", false).ssa
-  let rel_ssa = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "amd64_sysv", true).ssa
+  let dev_ssa = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", false, 0).ssa
+  let rel_ssa = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 0).ssa
+  let rel_ssa_no_j2 = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 15).ssa
   assert_true(dev_ssa.contains("$pion_debug_assert("), "dev test SSA must retain debug_assert")
   assert_true(!rel_ssa.contains("$pion_debug_assert("), "release test SSA must strip debug_assert")
   assert_true(rel_ssa.contains("$pion_panic("), "release test SSA must keep explicit panic/assertions")
-  let dev_clean = cleanup_native_rc_ssa(dev_ssa)
+  assert_true(rel_ssa != rel_ssa_no_j2, "emit_qbe_test_package_target_release_opts must respect j2_disable_mask")
+  let rel_clean = cleanup_native_rc_ssa_opts(rel_ssa, 0)
   let rel_inlined = inline_pion_native_rc_ssa_opts(rel_ssa, 0)
-  assert_true(rel_inlined != dev_clean, "release inlined test SSA must differ from dev SSA")
-  let wasm_dev = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", false).ssa
-  let wasm_rel = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", true).ssa
+  let rel_inlined_no_dedup = inline_pion_native_rc_ssa_opts(rel_ssa, 64)
+  assert_true(rel_inlined != rel_clean, "release RC inlining must transform release test SSA")
+  assert_true(
+    rel_inlined != rel_inlined_no_dedup,
+    "release test RC/dedup pass must respect j2_disable_mask (ssa_dedup)",
+  )
+  let wasm_dev = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", false, 0).ssa
+  let wasm_rel = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", true, 0).ssa
   assert_true(wasm_dev.contains("$pion_debug_assert("), "wasm32 dev test SSA must retain debug_assert")
   assert_true(!wasm_rel.contains("$pion_debug_assert("), "wasm32 release test SSA must strip debug_assert")
 }

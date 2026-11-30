@@ -32,9 +32,9 @@ fail() {
 
 assert_no_tmp_ssa() {
   cas_d="$1"
-  found="$(find "$cas_d/testbin" -name '*.ssa.tmp.*' 2>/dev/null || true)"
+  found="$(find "$cas_d" \( -name '*.ssa.tmp.*' -o -path '*/ws_stage/*' \) 2>/dev/null || true)"
   if [ -n "$found" ]; then
-    fail "leaked temp SSA files in $cas_d/testbin: $found"
+    fail "leaked temp SSA or ws_stage files in $cas_d: $found"
   fi
 }
 
@@ -186,7 +186,10 @@ PY
 
 # Warm --release rerun must hit testmeta!
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --release --json "$ZERO_PKG" > "$TMP_DIR/z_rel2.json" 2> "$TMP_DIR/z_rel2.trace"
-grep -q "testmeta=zero_pkg HIT" "$TMP_DIR/z_rel2.trace" || fail "warm --release rerun must hit testmeta:\n$(cat "$TMP_DIR/z_rel2.trace")"
+if ! grep -q "testmeta=zero_pkg HIT" "$TMP_DIR/z_rel2.trace"; then
+  cat "$TMP_DIR/z_rel2.trace" >&2
+  fail "warm --release rerun must hit testmeta"
+fi
 
 # Dev rerun on same CAS must still fail (zero cross-mode testmeta pollution)!
 set +e
@@ -227,10 +230,28 @@ EOF
 cat > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tr_c_is_optimized() -> Int64
 pub fn c_is_opt() -> Int64 { tr_c_is_optimized() }
+fn dep_dup_a(x : Int) -> Int {
+  let mut acc = x
+  let mut i = 0
+  while i < 5 {
+    acc = acc + i * 3 + 1
+    i = i + 1
+  }
+  acc
+}
+fn dep_dup_b(x : Int) -> Int {
+  let mut acc = x
+  let mut i = 0
+  while i < 5 {
+    acc = acc + i * 3 + 1
+    i = i + 1
+  }
+  acc
+}
 pub fn dep_work(s : String) -> Int {
   let t = s
   debug_assert(false, "dep_dev_assert")
-  t.length()
+  t.length() + dep_dup_a(1) - dep_dup_b(1)
 }
 EOF
 cat > "$WS/dep/src/dep_test.pion" <<'EOF'
@@ -288,8 +309,14 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
 PY
-grep -q "\[cas\] pkg=dep HIT" "$TMP_DIR/ws_rel.trace" || fail "test --release must HIT dep .o from build --release:\n$(cat "$TMP_DIR/ws_rel.trace")"
-grep -q "\[cas\] cstub=.*opt_probe.c HIT" "$TMP_DIR/ws_rel.trace" || fail "test --release must HIT cstub .o from build --release:\n$(cat "$TMP_DIR/ws_rel.trace")"
+if ! grep -q "\[cas\] pkg=dep HIT" "$TMP_DIR/ws_rel.trace"; then
+  cat "$TMP_DIR/ws_rel.trace" >&2
+  fail "test --release must HIT dep .o from build --release"
+fi
+if ! grep -q "\[cas\] cstub=.*opt_probe.c HIT" "$TMP_DIR/ws_rel.trace"; then
+  cat "$TMP_DIR/ws_rel.trace" >&2
+  fail "test --release must HIT cstub .o from build --release"
+fi
 
 # Dev run on the same CAS must stay isolated (dep_work trips debug_assert(false),
 # and dep's c_sources compiles without -O3 so c_is_opt() == 0L).
@@ -328,4 +355,81 @@ PY
 assert_no_tmp_ssa "$CAS_PAR"
 assert_no_tmp_ssa "$CAS_SER"
 
-echo "[PASS] E2E pionc test --release / --dev (help, mutex, debug_assert, wasm32, testmeta isolation, build --release CAS sharing, -O3 c_sources, parallel==serial)"
+# ----------------------------------------------------------------------------
+# 6. PION_J2_DISABLE byte-for-byte CAS parity (build --release == test --release),
+#    --isolate --release, multi-manifest dirs, and workspace wasm32 --release
+# ----------------------------------------------------------------------------
+extract_dep_obj() {
+  cas_d="$1"
+  trace_f="$2"
+  pref="$(python3 - "$trace_f" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r"\[cas\] pkg=dep (?:MISS|HIT) key=([0-9a-f]+)", txt)
+assert m, txt
+print(m.group(1))
+PY
+)"
+  matches="$(ls "$cas_d/obj/${pref}"*.o 2>/dev/null || true)"
+  [ -n "$matches" ] || fail "missing dep .o for prefix $pref in $cas_d/obj"
+  printf '%s\n' "$matches" | head -n 1
+}
+
+CAS_J2_DEF="$TMP_DIR/cas_j2_def"
+CAS_J2_T_ALL="$TMP_DIR/cas_j2_t_all"
+CAS_J2_B_ALL="$TMP_DIR/cas_j2_b_all"
+CAS_J2_T_DEDUP="$TMP_DIR/cas_j2_t_dedup"
+CAS_J2_B_DEDUP="$TMP_DIR/cas_j2_b_dedup"
+mkdir -p "$CAS_J2_DEF" "$CAS_J2_T_ALL" "$CAS_J2_B_ALL" "$CAS_J2_T_DEDUP" "$CAS_J2_B_DEDUP"
+
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_DEF" "$PIONC" test --release --json "$WS/app" > /dev/null 2> "$TMP_DIR/j2_def.trace"
+DEP_OBJ_DEF="$(extract_dep_obj "$CAS_J2_DEF" "$TMP_DIR/j2_def.trace")"
+
+PION_J2_DISABLE=all PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_T_ALL" "$PIONC" test --release --json "$WS/app" > /dev/null 2> "$TMP_DIR/j2_t_all.trace"
+PION_J2_DISABLE=all PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_B_ALL" "$PIONC" build --release "$WS/app" -o "$TMP_DIR/app_j2_all_bin" 2> "$TMP_DIR/j2_b_all.trace"
+DEP_OBJ_T_ALL="$(extract_dep_obj "$CAS_J2_T_ALL" "$TMP_DIR/j2_t_all.trace")"
+DEP_OBJ_B_ALL="$(extract_dep_obj "$CAS_J2_B_ALL" "$TMP_DIR/j2_b_all.trace")"
+cmp "$DEP_OBJ_T_ALL" "$DEP_OBJ_B_ALL" || fail "PION_J2_DISABLE=all dep .o differs between test --release and build --release"
+
+PION_J2_DISABLE=ssa_dedup PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_T_DEDUP" "$PIONC" test --release --json "$WS/app" > /dev/null 2> "$TMP_DIR/j2_t_dedup.trace"
+PION_J2_DISABLE=ssa_dedup PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_B_DEDUP" "$PIONC" build --release "$WS/app" -o "$TMP_DIR/app_j2_dedup_bin" 2> "$TMP_DIR/j2_b_dedup.trace"
+DEP_OBJ_T_DEDUP="$(extract_dep_obj "$CAS_J2_T_DEDUP" "$TMP_DIR/j2_t_dedup.trace")"
+DEP_OBJ_B_DEDUP="$(extract_dep_obj "$CAS_J2_B_DEDUP" "$TMP_DIR/j2_b_dedup.trace")"
+cmp "$DEP_OBJ_T_DEDUP" "$DEP_OBJ_B_DEDUP" || fail "PION_J2_DISABLE=ssa_dedup dep .o differs between test --release and build --release"
+if cmp -s "$DEP_OBJ_DEF" "$DEP_OBJ_T_DEDUP"; then
+  fail "PION_J2_DISABLE=ssa_dedup did not change dep .o under test --release"
+fi
+# Subsequent build --release with PION_J2_DISABLE=ssa_dedup hits the exact dep .o populated by test --release.
+PION_J2_DISABLE=ssa_dedup PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_J2_T_DEDUP" "$PIONC" build --release "$WS/app" -o "$TMP_DIR/app_j2_hit_bin" 2> "$TMP_DIR/j2_hit.trace"
+if ! grep -q "\[cas\] pkg=dep HIT" "$TMP_DIR/j2_hit.trace"; then
+  cat "$TMP_DIR/j2_hit.trace" >&2
+  fail "build --release with PION_J2_DISABLE=ssa_dedup must HIT dep .o populated by test --release"
+fi
+"$TMP_DIR/app_j2_hit_bin"
+
+# --isolate --release and multi-manifest directory invocation
+PION_CACHE_DIR="$CAS_WS" "$PIONC" test --release --isolate --json "$ZERO_PKG" "$WS/app" > "$TMP_DIR/multi_iso.json"
+python3 - "$TMP_DIR/multi_iso.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
+PY
+
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --release --target wasm32 --json "$ZERO_PKG" > "$TMP_DIR/ws_wasm_rel.json"
+  python3 - "$TMP_DIR/ws_wasm_rel.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PY
+  set +e
+  PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --dev --target wasm32 --json "$ZERO_PKG" > "$TMP_DIR/ws_wasm_dev.json"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "workspace wasm32 --dev must still fail on debug_assert(false)"
+fi
+assert_no_tmp_ssa "$CAS_WS"
+assert_no_tmp_ssa "$CAS_J2_T_ALL"
+assert_no_tmp_ssa "$CAS_J2_T_DEDUP"
+
+echo "[PASS] E2E pionc test --release / --dev (help, mutex, debug_assert, wasm32, testmeta isolation, build --release CAS sharing, -O3 c_sources, PION_J2_DISABLE parity, --isolate, multi-manifest, parallel==serial)"

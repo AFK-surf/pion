@@ -16069,6 +16069,7 @@ fn drv_build_needed_objects(
   }
   let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let j2_mask = drv_j2_disable_mask(world)
   let keep_native_ssa = drv_keep_native_ssa(world)
   let needed_ssa_stage = if keep_native_ssa {
     WsStageHandle::{ dir: "", lock_fd: -1L }
@@ -16179,7 +16180,7 @@ fn drv_build_needed_objects(
       sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
       let pionstub = emit_pion_stub(cr.pkg)
       stub_hashes.set(node.name, drv_stub_hash(pionstub, node.sources))
-      let res = emit_qbe_package_multi_entry_target(
+      let res = emit_qbe_package_multi_entry_target_opts(
         cr.pkg,
         cr.tc,
         release,
@@ -16189,11 +16190,12 @@ fn drv_build_needed_objects(
         qbe_target,
         "main",
         false,
+        j2_mask,
       )
       let dep_ssa = if release {
-        inline_pion_native_rc_ssa_opts(res.ssa, 0)
+        inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
       } else {
-        res.ssa
+        drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
       }
       let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
       let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
@@ -17151,6 +17153,7 @@ fn drv_run_ws_tests_collect(
     si = si + 1
   }
   let cache_dir = drv_resolve_cache_dir(world)
+  let j2_mask = drv_j2_disable_mask(world)
   let pin = drv_cas_pin_open(world, cache_dir)
   if drv_target_is_wasm(active_target) {
     let dep_imported : Array[Option[ImportedPkg]] = []
@@ -17190,13 +17193,17 @@ fn drv_run_ws_tests_collect(
         }
         cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
         cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-        let res = emit_qbe_package_multi_for_target(
+        let res = emit_qbe_package_multi_entry_target_opts(
           cr.pkg,
           cr.tc,
           release,
           false,
           trans.topo_names[k],
           true,
+          "wasm32",
+          "main",
+          false,
+          j2_mask,
         )
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         dep_ssas[k] = wasm_namespace_local_ssa(res.ssa, ns_prefix)
@@ -17261,7 +17268,7 @@ fn drv_run_ws_tests_collect(
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       if run_idx.length() > 0 {
-        let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, dep_names, "wasm32", release)
+        let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(test_res.ssa, ns_prefix))
         match drv_exec_wasm_test_units(
@@ -17639,11 +17646,11 @@ fn drv_run_ws_tests_collect(
       if tnames.length() == 0 {
         zero_meta_keys.push(miss_src_keys[mi])
       } else if run_idx.length() > 0 {
-        let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, trans.topo_names[tk], qbe_target, release)
+        let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, trans.topo_names[tk], qbe_target, release, j2_mask)
         let cleaned_ssa = if release {
-          inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+          inline_pion_native_rc_ssa_opts(test_res.ssa, j2_mask)
         } else {
-          cleanup_native_rc_ssa(test_res.ssa)
+          cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
         }
         let okey = sha256_hex(
           compiler_fp +
@@ -17741,6 +17748,7 @@ fn drv_run_ws_tests_collect(
     let w_tb_dir = tb_dir
     let w_stamp = ssa_stamp
     let w_rel = release
+    let w_j2_mask = j2_mask
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -17888,11 +17896,11 @@ fn drv_run_ws_tests_collect(
               if tnames.length() == 0 {
                 let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z"]))
               } else if run_idx.length() > 0 {
-                let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, dep_names, qt, w_rel)
+                let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask)
                 let cleaned_ssa = if w_rel {
-                  inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+                  inline_pion_native_rc_ssa_opts(test_res.ssa, w_j2_mask)
                 } else {
-                  cleanup_native_rc_ssa(test_res.ssa)
+                  cleanup_native_rc_ssa_opts(test_res.ssa, w_j2_mask)
                 }
                 let okey = sha256_hex(
                   w_cfp +
@@ -18329,10 +18337,11 @@ fn drv_run_tests_cmd(
   let tnames = drv_test_names(cr.pkg)
   let run_idx = drv_filter_tests(tnames, filter)
   let cache_dir = drv_resolve_cache_dir(world)
+  let j2_mask = drv_j2_disable_mask(world)
   let pin = drv_cas_pin_open(world, cache_dir)
   if drv_target_is_wasm(active_target) {
     if run_idx.length() > 0 {
-      let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", release)
+      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", release, j2_mask)
       match drv_exec_wasm_test_units(
         world,
         "",
@@ -18356,14 +18365,14 @@ fn drv_run_tests_cmd(
   } else {
     let test_jobs : Array[DrvTestJob] = []
     if run_idx.length() > 0 {
-      let test_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], active_target, release)
+      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, j2_mask)
       let job_opts = drv_link_opts_from_libs(cli_libs)
       test_jobs.push(DrvTestJob::{
         label: "",
         ssa: if release {
-          inline_pion_native_rc_ssa_opts(test_res.ssa, 0)
+          inline_pion_native_rc_ssa_opts(test_res.ssa, j2_mask)
         } else {
-          cleanup_native_rc_ssa(test_res.ssa)
+          cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
         },
         ssa_path: "",
         okey: "",
