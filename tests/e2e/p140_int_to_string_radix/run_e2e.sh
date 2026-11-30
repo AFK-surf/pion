@@ -188,6 +188,17 @@ if command -v node >/dev/null 2>&1; then
     done
     echo "p140 wasm32 $MODE: OK (exact output + 3 radix trap cases)"
   done
+  WPROF="$TMP_DIR/radapp_prof.wasm"
+  "$PIONC" build --release --target wasm32 --profile=alloc -o "$WPROF" "$TMP_DIR/app"
+  node "$WASM_RT" "$WPROF" > "$TMP_DIR/wout_prof.txt"
+  cmp -s "$TMP_DIR/expected.txt" "$TMP_DIR/wout_prof.txt" || {
+    diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/wout_prof.txt" >&2 || true
+    echo "FAIL: wasm32 --profile=alloc output mismatch" >&2
+    exit 1
+  }
+  echo "p140 wasm32 --profile=alloc: OK (exact output)"
+else
+  echo "p140 wasm32: skipped (node not found)"
 fi
 
 echo "PASS: p140_int_to_string_radix"
