@@ -2566,7 +2566,15 @@ fn rewrite_method_call_with_index(
   if seg_start < rp_ti {
     arg_spans.push((seg_start, rp_ti - 1))
   }
-  let (eff_helper, args) = normalize_helper_args_tokens(src, tokens, arg_spans, helper)
+  let mut wrap_recv_copy = false
+  let mut norm_helper = helper
+  if helper == "mbt_compat::arr_iter@copy" ||
+  helper == "mbt_compat::arr_iter2@copy" ||
+  helper == "mbt_compat::arr_rev_iter@copy" {
+    wrap_recv_copy = true
+    norm_helper = helper.slice(0, helper.length() - 5)
+  }
+  let (eff_helper, args) = normalize_helper_args_tokens(src, tokens, arg_spans, norm_helper)
 
   let first_line_start_b = idx.line_starts[recv_start_line]
   let last_line_end_b = if close_end_line + 1 < idx.line_starts.length() {
@@ -2576,10 +2584,15 @@ fn rewrite_method_call_with_index(
   }
   let prefix = src.slice(first_line_start_b, tokens[recv_start_ti].start_byte)
   let suffix = src.slice(tokens[rp_ti].end_byte, last_line_end_b)
-  let call = if args.length() > 0 {
-    eff_helper + "(" + recv_code + ", " + args + ")"
+  let recv_arg = if wrap_recv_copy {
+    "mbt_compat::arr_copy(" + recv_code + ")"
   } else {
-    eff_helper + "(" + recv_code + ")"
+    recv_code
+  }
+  let call = if args.length() > 0 {
+    eff_helper + "(" + recv_arg + ", " + args + ")"
+  } else {
+    eff_helper + "(" + recv_arg + ")"
   }
   let replacement = prefix + call + suffix
   let rep_lines = replacement.split("\n")
@@ -4033,6 +4046,14 @@ fn rewrite_shadowed_enum_ctor_at(
   let is_cmp = d.message == "comparison `==` operand type mismatch" || d.message == "comparison `!=` operand type mismatch"
   let is_assign = d.message == "type mismatch in assignment"
   let is_arr_elem = d.message == "array literal element type mismatch"
+  let mut struct_field_name = ""
+  if d.message.starts_with("field `") {
+    let fmarker = "` type mismatch in `"
+    let fidx = d.message.index_of(fmarker)
+    if fidx > 7 {
+      struct_field_name = d.message.slice(7, fidx)
+    }
+  }
   let mut ti = lo
   while ti < n && toks[ti].line == d.line {
     let t = toks[ti]
@@ -4095,6 +4116,11 @@ fn rewrite_shadowed_enum_ctor_at(
           Some(r) => return Some(r)
           None => ()
         }
+      }
+    } else if struct_field_name.length() > 0 {
+      // `pionc` reports `field `<fname>` type mismatch in `<Struct>`` on the field name token.
+      if t.col == d.col && t.raw == struct_field_name && ti + 2 < n && toks[ti + 1].kind == TokenKind::Colon {
+        return shadowed_ctor_in_expr_at(toks, ti + 2, expected, found, owns)
       }
     } else if t.kind == TokenKind::UpperIdent {
       let end_col = t.col + (t.end_byte - t.start_byte)
@@ -5063,12 +5089,16 @@ pub fn run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
                       skip_rewrite = true
                     }
                   }
+                  let mut eff_helper = helper
                   if helper == "mbt_compat::arr_iter" || helper == "mbt_compat::arr_iter2" || helper == "mbt_compat::arr_rev_iter" {
                     let _ = stage_b_get_file_tokens(round_file_tokens, token_cache, file_vers, f.rel_path, f.content)
                     let decl_tys = if get_round_qt().ok { get_shrink_pkg().declared_types } else { Map() }
                     let elem_ty_c = ms_extract_array_elem_ty(rty)
-                    if !stage_b_check_kept_iter_with_summary(round_file_tokens, get_mut_summary(), f.rel_path, f.content, get_file_qfi(), decl_tys, elem_ty_c, d.line, d.col, diags, drift_ledger) {
+                    let iter_mode = stage_b_check_kept_iter_with_summary_mode(round_file_tokens, get_mut_summary(), f.rel_path, f.content, get_file_qfi(), decl_tys, elem_ty_c, d.line, d.col, diags, drift_ledger)
+                    if iter_mode == 0 {
                       skip_rewrite = true
+                    } else if iter_mode == 2 {
+                      eff_helper = helper + "@copy"
                     }
                   }
                   if helper == "mbt_compat::arr_push_iter" {
@@ -5150,7 +5180,7 @@ pub fn run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
                     let cov_interp = find_covering_interp_token(rw_idx, lidx, tb)
                     let mut batched_interp = false
                     if cov_interp >= 0 {
-                      match compute_interp_hole_edit(rw_idx, lines, lidx, d.col, cov_interp, mname, helper) {
+                      match compute_interp_hole_edit(rw_idx, lines, lidx, d.col, cov_interp, mname, eff_helper) {
                         Some((abs_s, abs_e, new_sub)) => {
                           let (sbl, _sbc) = line_starts_to_line_col(rw_idx.line_starts, abs_s)
                           let (sll, _slc) = line_starts_to_line_col(rw_idx.line_starts, abs_e)
@@ -5189,7 +5219,7 @@ pub fn run_stage_b_with_ops_deps_qt_cross_pkg_and_rets(
                       }
                     }
                     if !batched_interp {
-                      let (rw_s, _rw_e) = rewrite_method_call_with_index(rw_idx, lines, mutated_lines, lidx, d.col, mname, helper)
+                      let (rw_s, _rw_e) = rewrite_method_call_with_index(rw_idx, lines, mutated_lines, lidx, d.col, mname, eff_helper)
                       if rw_s >= 0 {
                         file_changed = true
                         line_mutated = true
@@ -8363,6 +8393,384 @@ pub fn stage_b_lower_pure_mapkey_lookups_with_rets(
   (out_files, any_changed)
 }
 
+///| Find enclosing top-level private `fn ... { ... }` or `test "..." { ... }` containing `pos_ti`.
+///| Returns `Some((item_start, body_s, body_e))` only for private top-level functions and test blocks;
+///| returns `None` for `pub fn`, `pub(...) fn`, `impl`, `trait`, or top-level `let`/`const` initializers.
+fn stage_b_enclosing_private_test_item_body(
+  tokens : Array[Token],
+  pos_ti : Int,
+) -> Option[(Int, Int, Int)] {
+  let n = tokens.length() - 1
+  let mut i = 0
+  let mut depth = 0
+  while i < n {
+    let tk = tokens[i]
+    if tk.kind == TokenKind::LBrace {
+      if depth == 0 {
+        let rb = find_matching_delim(tokens, i)
+        if rb > i && pos_ti > i && pos_ti < rb {
+          // Case 1: `test "name" { ... }` or `test { ... }`
+          let mut test_ti = -1
+          if i >= 2 && tokens[i - 1].kind == TokenKind::StringLit && tokens[i - 2].raw == "test" {
+            test_ti = i - 2
+          } else if i >= 1 && tokens[i - 1].raw == "test" {
+            test_ti = i - 1
+          }
+          if test_ti >= 0 {
+            let at_start = test_ti == 0 || tokens[test_ti].newline_before ||
+            tokens[test_ti - 1].kind == TokenKind::RBrace || tokens[test_ti - 1].kind == TokenKind::Semi
+            if at_start {
+              return Some((test_ti, i + 1, rb))
+            }
+            return None
+          }
+          // Case 2: private top-level `fn ... { ... }`
+          let mut fn_ti = -1
+          let mut pd = 0
+          let mut j = i - 1
+          while j >= 0 {
+            let jk = tokens[j].kind
+            if jk == TokenKind::RParen || jk == TokenKind::RBracket {
+              pd = pd + 1
+            } else if jk == TokenKind::LParen || jk == TokenKind::LBracket {
+              if pd > 0 { pd = pd - 1 } else { break }
+            } else if pd == 0 {
+              if jk == TokenKind::RBrace || jk == TokenKind::Semi || jk == TokenKind::Eq {
+                break
+              }
+              if jk == TokenKind::Keyword && tokens[j].raw == "fn" {
+                fn_ti = j
+                break
+              }
+            }
+            j = j - 1
+          }
+          if fn_ti < 0 {
+            return None
+          }
+          if fn_ti > 0 && tokens[fn_ti - 1].raw == "pub" {
+            return None
+          }
+          if fn_ti >= 3 && tokens[fn_ti - 1].kind == TokenKind::RParen {
+            let mut lpd = 1
+            let mut lp = fn_ti - 2
+            while lp >= 0 && lpd > 0 {
+              if tokens[lp].kind == TokenKind::RParen { lpd = lpd + 1 }
+              else if tokens[lp].kind == TokenKind::LParen { lpd = lpd - 1 }
+              if lpd > 0 { lp = lp - 1 }
+            }
+            if lp > 0 && tokens[lp - 1].raw == "pub" {
+              return None
+            }
+          }
+          let fn_at_start = fn_ti == 0 || tokens[fn_ti].newline_before ||
+          tokens[fn_ti - 1].kind == TokenKind::RBrace || tokens[fn_ti - 1].kind == TokenKind::Semi
+          if !fn_at_start {
+            return None
+          }
+          return Some((fn_ti, i + 1, rb))
+        }
+        if rb > i {
+          i = rb + 1
+          continue
+        }
+      }
+      depth = depth + 1
+    } else if tk.kind == TokenKind::RBrace {
+      if depth > 0 { depth = depth - 1 }
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn stage_b_is_iter_terminal_consumer(m : String) -> Bool {
+  m == "any" || m == "all" || m == "find_first" || m == "each" || m == "eachi" ||
+  m == "fold" || m == "count" || m == "collect" || m == "to_array" || m == "last" ||
+  m == "head" || m == "nth" || m == "maximum" || m == "minimum" || m == "join" ||
+  m == "contains" || m == "just_run" || m == "run"
+}
+
+fn stage_b_is_iter_adapter(m : String) -> Bool {
+  m == "filter" || m == "map" || m == "mapi" || m == "filter_map" || m == "flat_map" ||
+  m == "take" || m == "drop" || m == "take_while" || m == "drop_while" || m == "skip" ||
+  m == "step_by" || m == "concat" || m == "intersperse" || m == "peek" || m == "tap" ||
+  m == "enumerate" || m == "rev" || m == "prepend" || m == "append"
+}
+
+fn stage_b_is_ro_array_query_method(m : String) -> Bool {
+  m == "length" || m == "is_empty" || m == "get" || m == "op_get" ||
+  m == "contains" || m == "first" || m == "last" || m == "binary_search" || m == "copy"
+}
+
+///| Extract `(direct_path_root, all_bare_idents)` from the receiver expression ending at `dot_i - 1`.
+fn stage_b_iter_recv_path_root_and_idents(
+  tokens : Array[Token],
+  dot_i : Int,
+) -> (String, Map[String, Bool]) {
+  let recv_idents : Map[String, Bool] = Map()
+  let rs = find_receiver_start_token(tokens, dot_i)
+  if rs < 0 || rs >= dot_i {
+    return ("", recv_idents)
+  }
+  let mut k = rs
+  while k < dot_i {
+    if tokens[k].kind == TokenKind::Ident &&
+    tokens[k].raw != "mbt_compat" &&
+    !(k > rs && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)) {
+      recv_idents[tokens[k].raw] = true
+    }
+    k = k + 1
+  }
+  let mut s = rs
+  let mut e = dot_i - 1
+  while s < e && tokens[s].kind == TokenKind::LParen && find_matching_delim(tokens, s) == e {
+    s = s + 1
+    e = e - 1
+  }
+  if s > e || tokens[s].kind != TokenKind::Ident {
+    return ("", recv_idents)
+  }
+  // Check whether `tokens[s..=e]` is a pure path (`ident`, `.field`, `.0`, `[expr]`) with no calls.
+  let mut p = s + 1
+  let mut is_path = true
+  while p <= e {
+    if tokens[p].kind == TokenKind::Dot {
+      if p + 1 <= e && (tokens[p + 1].kind == TokenKind::Ident || tokens[p + 1].kind == TokenKind::IntLit) {
+        if p + 2 <= e && tokens[p + 2].kind == TokenKind::LParen {
+          is_path = false
+          break
+        }
+        p = p + 2
+        continue
+      }
+      is_path = false
+      break
+    } else if tokens[p].kind == TokenKind::LBracket {
+      let rb = find_matching_delim(tokens, p)
+      if rb <= p || rb > e {
+        is_path = false
+        break
+      }
+      p = rb + 1
+      continue
+    }
+    is_path = false
+    break
+  }
+  let direct_root = if is_path { tokens[s].raw } else { "" }
+  (direct_root, recv_idents)
+}
+
+///| Verify that none of `spans` directly mutates any identifier from the receiver expression,
+///| and none mutates or escapes `direct_root` into an opaque call or alias binding.
+fn stage_b_test_iter_spans_safe_for_snapshot(
+  tokens : Array[Token],
+  spans : Array[(Int, Int)],
+  direct_root : String,
+  recv_idents : Map[String, Bool],
+) -> Bool {
+  for sp in spans {
+    let (cs, ce) = sp
+    let mut k = cs
+    while k < ce {
+      if tokens[k].kind == TokenKind::Ident &&
+      !(k > cs && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)) {
+        let nm = tokens[k].raw
+        if recv_idents.contains(nm) {
+          // Walk trailing `.field` / `[idx]` chain from `k`.
+          let mut end_k = k
+          while end_k + 1 < ce {
+            if tokens[end_k + 1].kind == TokenKind::LBracket {
+              let rb = find_matching_delim(tokens, end_k + 1)
+              if rb > end_k + 1 && rb < ce {
+                end_k = rb
+                continue
+              }
+              break
+            }
+            if tokens[end_k + 1].kind == TokenKind::Dot && end_k + 2 < ce &&
+            (tokens[end_k + 2].kind == TokenKind::Ident || tokens[end_k + 2].kind == TokenKind::IntLit) &&
+            !(end_k + 3 < ce && tokens[end_k + 3].kind == TokenKind::LParen) {
+              end_k = end_k + 2
+              continue
+            }
+            break
+          }
+          // Direct assignment / indexed assignment / field assignment on any receiver ident -> fail closed.
+          if end_k + 1 < ce &&
+          (tokens[end_k + 1].kind == TokenKind::Eq || tokens[end_k + 1].kind == TokenKind::AssignOp) {
+            return false
+          }
+          // `mbt_compat::<arr_mutating>(..., ident, ...)` -> fail closed.
+          let mut call_lp = -1
+          let mut cpd = 0
+          let mut ck = k - 1
+          while ck >= cs {
+            let ckk = tokens[ck].kind
+            if ckk == TokenKind::RParen || ckk == TokenKind::RBracket || ckk == TokenKind::RBrace {
+              cpd = cpd + 1
+            } else if ckk == TokenKind::LParen {
+              if cpd == 0 {
+                call_lp = ck
+                break
+              }
+              cpd = cpd - 1
+            } else if ckk == TokenKind::LBracket || ckk == TokenKind::LBrace {
+              if cpd > 0 { cpd = cpd - 1 } else { break }
+            }
+            ck = ck - 1
+          }
+          if call_lp >= cs + 3 &&
+          tokens[call_lp - 1].kind == TokenKind::Ident &&
+          tokens[call_lp - 2].kind == TokenKind::ColonColon &&
+          tokens[call_lp - 3].raw == "mbt_compat" &&
+          ms_is_mbt_compat_arr_mutating(tokens[call_lp - 1].raw) {
+            return false
+          }
+          // Method call on `ident...`: reject array-mutating methods for any receiver ident,
+          // and reject any non-RO method for `direct_root`.
+          let has_method = end_k + 3 < ce && tokens[end_k + 1].kind == TokenKind::Dot &&
+          tokens[end_k + 2].kind == TokenKind::Ident && tokens[end_k + 3].kind == TokenKind::LParen
+          if has_method {
+            let meth = tokens[end_k + 2].raw
+            if ms_is_array_mutating_method(meth) {
+              return false
+            }
+            if nm == direct_root && !stage_b_is_ro_array_query_method(meth) {
+              return false
+            }
+          } else if nm == direct_root {
+            // For `direct_root` without a validated RO method call: allow only pure read-only
+            // `mbt_compat::arr_*(direct_root, ...)` or equality/order comparisons; fail closed on
+            // aliasing or passing `direct_root` (or its elements/fields) to opaque functions.
+            let is_pure_compat_arg = call_lp == k - 1 && call_lp >= cs + 3 &&
+            tokens[call_lp - 1].kind == TokenKind::Ident &&
+            tokens[call_lp - 2].kind == TokenKind::ColonColon &&
+            tokens[call_lp - 3].raw == "mbt_compat" &&
+            ms_is_mbt_compat_pure_ro(tokens[call_lp - 1].raw)
+            let is_cmp_tok = fn(tk : TokenKind) -> Bool {
+              match tk {
+                TokenKind::EqEq | TokenKind::BangEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => true
+                _ => false
+              }
+            }
+            let is_cmp_use = (end_k + 1 < ce && is_cmp_tok(tokens[end_k + 1].kind)) ||
+            (k > cs && is_cmp_tok(tokens[k - 1].kind))
+            if !is_pure_compat_arg && !is_cmp_use {
+              return false
+            }
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+  true
+}
+
+///| Private `*_test.pion` snapshot fallback for immediate `Array::{iter,iter2,rev_iter}()` consumers
+///| whose callbacks/bodies invoke opaque test helpers without directly mutating or escaping the receiver.
+///| Production files, `pub fn`, kept/escaped iterators, and shadowed `mbt_compat` remain fail-closed.
+fn stage_b_test_iter_snapshot_allowed(
+  tokens : Array[Token],
+  mut_summary : PkgMutationSummary,
+  f_rel : String,
+  dot_i : Int,
+) -> Bool {
+  if !f_rel.ends_with("_test.pion") {
+    return false
+  }
+  if mut_summary.declared_types.contains("mbt_compat") ||
+  mut_summary.top_level_value_bindings.contains("mbt_compat") ||
+  mut_summary.using_types.contains("mbt_compat") {
+    return false
+  }
+  let (item_start, body_s, body_e) = match stage_b_enclosing_private_test_item_body(tokens, dot_i) {
+    Some(x) => x
+    None => return false
+  }
+  // Reject any local shadowing of `mbt_compat` in the enclosing test item.
+  let mut mk = item_start
+  while mk < body_e {
+    if tokens[mk].kind == TokenKind::Ident && tokens[mk].raw == "mbt_compat" &&
+    !(mk + 1 < body_e && tokens[mk + 1].kind == TokenKind::ColonColon) &&
+    !(mk > item_start && (tokens[mk - 1].kind == TokenKind::Dot || tokens[mk - 1].kind == TokenKind::ColonColon)) {
+      return false
+    }
+    mk = mk + 1
+  }
+  let close_p = find_matching_delim(tokens, dot_i + 2)
+  if close_p != dot_i + 3 || close_p >= body_e {
+    return false
+  }
+  let check_spans : Array[(Int, Int)] = []
+  let mut cur_end = close_p
+  let mut consumed = false
+  while cur_end + 3 < body_e &&
+  tokens[cur_end + 1].kind == TokenKind::Dot &&
+  tokens[cur_end + 2].kind == TokenKind::Ident &&
+  tokens[cur_end + 3].kind == TokenKind::LParen {
+    let cm = tokens[cur_end + 2].raw
+    let cp = find_matching_delim(tokens, cur_end + 3)
+    if cp <= cur_end + 3 || cp >= body_e {
+      return false
+    }
+    check_spans.push((cur_end + 4, cp))
+    if stage_b_is_iter_terminal_consumer(cm) {
+      consumed = true
+      break
+    }
+    if stage_b_is_iter_adapter(cm) {
+      cur_end = cp
+      continue
+    }
+    return false
+  }
+  if !consumed {
+    // Case B: `for <pat> in <recv>.iter()[.adapter(...)]* { <body> }`
+    if cur_end + 1 < body_e && tokens[cur_end + 1].kind == TokenKind::LBrace {
+      let for_lb = cur_end + 1
+      let for_rb = find_matching_delim(tokens, for_lb)
+      if for_rb > for_lb && for_rb < body_e {
+        let mut rs = find_receiver_start_token(tokens, dot_i)
+        while rs > body_s && tokens[rs - 1].kind == TokenKind::LParen {
+          rs = rs - 1
+        }
+        if rs > body_s && tokens[rs - 1].kind == TokenKind::Keyword && tokens[rs - 1].raw == "in" {
+          let mut fk = rs - 2
+          let mut fpd = 0
+          let mut found_for = false
+          while fk >= body_s {
+            let fkk = tokens[fk].kind
+            if fkk == TokenKind::RParen || fkk == TokenKind::RBracket || fkk == TokenKind::RBrace {
+              fpd = fpd + 1
+            } else if fkk == TokenKind::LParen || fkk == TokenKind::LBracket || fkk == TokenKind::LBrace {
+              if fpd > 0 { fpd = fpd - 1 } else { break }
+            } else if fpd == 0 {
+              if fkk == TokenKind::Semi { break }
+              if fkk == TokenKind::Keyword && tokens[fk].raw == "for" {
+                found_for = true
+                break
+              }
+            }
+            fk = fk - 1
+          }
+          if found_for {
+            consumed = true
+            check_spans.push((for_lb + 1, for_rb))
+          }
+        }
+      }
+    }
+  }
+  if !consumed {
+    return false
+  }
+  let (direct_root, recv_idents) = stage_b_iter_recv_path_root_and_idents(tokens, dot_i)
+  stage_b_test_iter_spans_safe_for_snapshot(tokens, check_spans, direct_root, recv_idents)
+}
+
 ///| Gate C: Immediate `.iter().(any|all|find_first)(cb)` backed by `PkgMutationSummary` + allow ledger.
 fn stage_b_check_kept_iter_with_summary(
   file_tokens : Map[String, Array[Token]],
@@ -8377,6 +8785,36 @@ fn stage_b_check_kept_iter_with_summary(
   diags : Array[Diag],
   drift_ledger : Array[DriftEntry],
 ) -> Bool {
+  stage_b_check_kept_iter_with_summary_mode(
+    file_tokens,
+    mut_summary,
+    f_rel,
+    content,
+    qfi_opt,
+    declared_types,
+    elem_ty,
+    line,
+    col,
+    diags,
+    drift_ledger,
+  ) > 0
+}
+
+///| Gate C mode: `0` = blocked (fail-closed), `1` = proven safe direct `arr_iter*`,
+///| `2` = private `*_test.pion` snapshot `arr_iter*(mbt_compat::arr_copy(recv))`.
+fn stage_b_check_kept_iter_with_summary_mode(
+  file_tokens : Map[String, Array[Token]],
+  mut_summary : PkgMutationSummary,
+  f_rel : String,
+  content : String,
+  qfi_opt : Option[QtFileIndex],
+  declared_types : Map[String, Bool],
+  elem_ty : String,
+  line : Int,
+  col : Int,
+  diags : Array[Diag],
+  drift_ledger : Array[DriftEntry],
+) -> Int {
   let tokens = match file_tokens.get(f_rel) {
     Some(ts) => ts
     None => {
@@ -8463,7 +8901,7 @@ fn stage_b_check_kept_iter_with_summary(
                 h_helper,
                 "callback-free immediate iterator chain inside string interpolation executes no user code during iteration",
               )
-              return true
+              return 1
             }
             if ms_is_fresh_unnamed_receiver_in_interp_hole(mut_summary, tokens, ii, h_sub, h_dot, content, h_text, qfi_opt) {
               stage_b_record_mutation_allow(
@@ -8476,14 +8914,14 @@ fn stage_b_check_kept_iter_with_summary(
                 h_helper,
                 "proven unnamed fresh array receiver inside string interpolation cannot be aliased or mutated",
               )
-              return true
+              return 1
             }
           }
         }
       }
       ii = ii + 1
     }
-    return false
+    return 0
   }
   let iter_m = tokens[dot_i + 1].raw
   let iter_helper = if iter_m == "iter2" {
@@ -8512,7 +8950,7 @@ fn stage_b_check_kept_iter_with_summary(
         "callback-free immediate iterator chain executes no user code during iteration",
       )
     }
-    return true
+    return 1
   }
   if ms_is_fresh_unnamed_receiver_for_iter(mut_summary, tokens, dot_i, content, qfi_opt) {
     if why.length() > 0 {
@@ -8527,7 +8965,7 @@ fn stage_b_check_kept_iter_with_summary(
         "proven unnamed fresh array receiver cannot be aliased or mutated",
       )
     }
-    return true
+    return 1
   }
   if is_imm_pred && ms_is_fresh_receiver_for_imm_iter(mut_summary, tokens, dot_i, content, qfi_opt) {
     if why.length() > 0 {
@@ -8542,7 +8980,7 @@ fn stage_b_check_kept_iter_with_summary(
         "proven unescaped fresh array receiver cannot be mutated by immediate consumer callback",
       )
     }
-    return true
+    return 1
   }
   if why.length() == 0 {
     // Soundness check: for immediate `.iter().(any|all|find_first)(cb)` on ANY named receiver
@@ -8550,11 +8988,11 @@ fn stage_b_check_kept_iter_with_summary(
     // `mutation_summary` to rule out trait/operator/indirect-closure mutations.
     if is_imm_pred && !is_array_literal_end(tokens, dot_i - 1) {
       match immediate_iter_consumer_allow_with_summary(tokens, dot_i, mut_summary, content, qfi_opt, elem_ty) {
-        Some(_) => return true
+        Some(_) => return 1
         None => why = "callback in immediate `." + iter_m + "()." + tokens[close_p + 2].raw + "(...)` may mutate the array (trait/operator/opaque/mutating call)"
       }
     } else {
-      return true
+      return 1
     }
   } else {
     match immediate_iter_consumer_allow_with_summary(tokens, dot_i, mut_summary, content, qfi_opt, elem_ty) {
@@ -8569,7 +9007,7 @@ fn stage_b_check_kept_iter_with_summary(
           iter_helper,
           detail,
         )
-        return true
+        return 1
       }
       None => ()
     }
@@ -8585,14 +9023,27 @@ fn stage_b_check_kept_iter_with_summary(
           iter_helper,
           detail,
         )
-        return true
+        return 1
       }
       None => ()
     }
   }
+  if stage_b_test_iter_snapshot_allowed(tokens, mut_summary, f_rel, dot_i) {
+    stage_b_record_mutation_allow(
+      drift_ledger,
+      "test_array_iter_snapshot",
+      f_rel,
+      line,
+      col,
+      "." + iter_m + "()",
+      iter_helper + "(mbt_compat::arr_copy(...))",
+      "private test immediate iterator consumer snapshotted via `mbt_compat::arr_copy` with no direct receiver mutation or escape",
+    )
+    return 2
+  }
   for existing in diags {
     if existing.code == "MBT2PION_ARRAY_ITER_MUTATION" && existing.file == f_rel && existing.line == line {
-      return false
+      return 0
     }
   }
   diags.push(diag_error(
@@ -8603,7 +9054,7 @@ fn stage_b_check_kept_iter_with_summary(
     "a kept `Array::" + iter_m + "()` is not supported where its array changes in a way MoonBit's buffer snapshot would not see: " +
     why + " (fail-closed)",
   ))
-  false
+  0
 }
 
 fn stage_b_is_simple_ident(s : String) -> Bool {

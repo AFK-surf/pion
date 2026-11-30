@@ -5040,6 +5040,14 @@ pub fn run_stage_a5_with_debug_types(
   )
 }
 
+///| True iff `probe_kind` belongs to the `slice_only_pass` priority tier that defers
+///| non-slice probes (`__mbt_debug_fmt`, `__mbt_arrpat_len`, `.length()`, etc.) in the same file.
+fn is_slice_only_probe_kind(pk : String) -> Bool {
+  pk == "mbt_slice_owned_probe" || pk == "mbt_slice_borrow_probe" ||
+  pk == "mbt_slice_ro_join_probe" || pk == "mbt_slice_ro_show_probe" ||
+  pk == "mbt_match_scrut_probe" || pk == "mbt_ufcs_probe" || pk == "mbt_show_trait_probe"
+}
+
 ///| Stub deferred debug/arrpat placeholders in a temporary Stage A.5 check batch so `pionc check`
 ///| still typechecks and reports inner slice probes during slice-only passes (never written to output).
 fn stub_a5_deferred_placeholders(batch : Array[(String, String)]) -> Array[(String, String)] {
@@ -5586,6 +5594,9 @@ fn run_stage_a5_core(
     let will_continue = (any_changed || newly_marked_safe) && (round + 1 < max_rounds)
     if !will_continue {
       // Fixpoint reached: report every remaining unresolved probe fail-closed (zero silent fallback).
+      // If a stuck `slice_only_pass` probe blocked non-slice probes (such as `__mbt_debug_fmt`) in the
+      // same file, mark it in `failed_map_by_file` and take another pass so unrelated probes are not starved.
+      let mut unblocked_after_slice_fail = false
       for entry in round_unresolved {
         let (rel_p, fcontent, site, site_slot) = entry
         let (rep_file, rep_line, rep_col) = resolve_init_order_origin_structured(init_origins_by_file, fcontent, rel_p, site.line, site.col, site.probe_kind, site_slot)
@@ -5623,9 +5634,16 @@ fn run_stage_a5_core(
               Some(flist) => flist.push(site.op_byte)
               None => ()
             }
+            if is_slice_only_probe_kind(site.probe_kind) {
+              unblocked_after_slice_fail = true
+            }
           }
           None => ()
         }
+      }
+      if unblocked_after_slice_fail && (round + 1 < max_rounds) {
+        round = round + 1
+        continue
       }
       break
     }

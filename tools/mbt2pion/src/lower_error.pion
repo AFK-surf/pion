@@ -3421,18 +3421,32 @@ fn le_is_ho_raise_closure_eligible(
   }
 }
 
-///| Lower a tuple-array literal `[ (e0, e1, ...), ... ]` at `[lb, rb]`, converting inline `fn(...) { ... }`
-///| closures in tuple slots listed by `slot_rty` into `Result[_, MbtFailure]` raising closures.
-///| Pre-validates that EVERY element is an inline tuple and EVERY element at a given slot is an eligible
-///| inline closure; any slot failing on any element is dropped (fail-closed, never partially lowered).
-fn le_lower_tuple_array_with_ho_slots(
+///| Compact ASCII whitespace inside a type string for exact structural type comparison.
+fn le_compact_type_str(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c != 32 && c != 9 && c != 10 && c != 13 {
+      sb.write_string(s.slice(i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///| Validate tuple slots of an inline tuple-array literal `[ (e0, e1, ...), ... ]` at `[lb, rb]`.
+///| Returns the subset of `slot_rty` where EVERY element is an inline tuple and EVERY element at
+///| that slot is an eligible inline closure; returns an empty map on any non-tuple or empty array.
+fn le_validate_tuple_array_ho_slots(
   st : LeState,
   src : String,
   tokens : Array[Token],
   lb : Int,
   rb : Int,
   slot_rty : Map[Int, String],
-) -> String {
+) -> Map[Int, String] {
+  let empty : Map[Int, String] = Map()
   let elems : Array[(Int, Int)] = []
   let mut pei = lb + 1
   while pei < rb {
@@ -3445,14 +3459,14 @@ fn le_lower_tuple_array_with_ho_slots(
     }
     if pee > pei {
       if !(tokens[pei].kind == TokenKind::LParen && find_matching_delim(tokens, pei) + 1 == pee) {
-        return le_lower_range(st, src, tokens, lb, rb + 1)
+        return empty
       }
       elems.push((pei, pee))
     }
     pei = if pee < rb { pee + 1 } else { rb }
   }
   if elems.length() == 0 {
-    return le_lower_range(st, src, tokens, lb, rb + 1)
+    return empty
   }
   let valid_slots : Map[Int, String] = Map()
   for sk in slot_rty.keys() {
@@ -3493,9 +3507,178 @@ fn le_lower_tuple_array_with_ho_slots(
       valid_slots.remove(ds)
     }
     if valid_slots.length() == 0 {
-      return le_lower_range(st, src, tokens, lb, rb + 1)
+      return empty
     }
   }
+  valid_slots
+}
+
+///| Match and atomically rewrite a private test declaration `let v : Array[(T0, ...)] =`
+///| against `valid_slots`. Only slots whose annotation type is strictly `(<params>) -> <R> raise`
+///| with `<R>` matching the inferred bare-`raise` HO return type are rewritten to
+///| `(<params>) -> Result[<R>, MbtFailure]`. Non-matching slots stay untouched (fail-closed).
+fn le_rewrite_tuple_array_ho_type_ann(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  decl_s : Int,
+  eq_i : Int,
+  valid_slots : Map[Int, String],
+) -> (String, Map[Int, String]) {
+  let matched_slots : Map[Int, String] = Map()
+  if !st.is_test || st.in_pub_fn || valid_slots.length() == 0 {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  // Find depth-0 `:` in `[decl_s, eq_i)`.
+  let mut colon_i = -1
+  let mut cd = 0
+  let mut ck = decl_s
+  while ck < eq_i {
+    if cd == 0 && tokens[ck].kind == TokenKind::Colon {
+      colon_i = ck
+      break
+    }
+    cd = le_step_depth(tokens[ck].kind, cd)
+    ck = ck + 1
+  }
+  if colon_i < 0 || colon_i + 5 >= eq_i {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  // Must be `Array[( T0, T1, ... )]` spanning `[colon_i + 1, eq_i)`.
+  if !(tokens[colon_i + 1].kind == TokenKind::UpperIdent && tokens[colon_i + 1].raw == "Array" &&
+    tokens[colon_i + 2].kind == TokenKind::LBracket &&
+    find_matching_delim(tokens, colon_i + 2) == eq_i - 1) {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  let arr_rb = eq_i - 1
+  if !(tokens[colon_i + 3].kind == TokenKind::LParen &&
+    find_matching_delim(tokens, colon_i + 3) == arr_rb - 1) {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  let tup_rp = arr_rb - 1
+  let ty_slots : Array[(Int, Int)] = []
+  let mut si = colon_i + 4
+  while si < tup_rp {
+    let mut se = si
+    let mut sd = 0
+    while se < tup_rp {
+      if sd == 0 && tokens[se].kind == TokenKind::Comma { break }
+      sd = le_step_depth(tokens[se].kind, sd)
+      se = se + 1
+    }
+    if se > si {
+      ty_slots.push((si, se))
+    }
+    si = if se < tup_rp { se + 1 } else { tup_rp }
+  }
+  if ty_slots.length() < 2 {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  // Map `rty_s -> raise_i` for every validated slot whose annotation matches `(...) -> R raise`.
+  let slot_rty_spans : Map[Int, Int] = Map()
+  for sk in valid_slots.keys() {
+    match valid_slots.get(sk) {
+      Some(want_rty) =>
+      if sk >= 0 && sk < ty_slots.length() {
+        let mut ts = ty_slots[sk].0
+        let mut te = ty_slots[sk].1
+        while ts + 1 < te && tokens[ts].kind == TokenKind::LParen && find_matching_delim(tokens, ts) == te - 1 {
+          ts = ts + 1
+          te = te - 1
+        }
+        if te > ts + 3 && tokens[ts].kind == TokenKind::LParen {
+          let fn_rp = find_matching_delim(tokens, ts)
+          let raise_i = te - 1
+          if fn_rp > ts && fn_rp + 2 < raise_i &&
+          tokens[fn_rp + 1].kind == TokenKind::Arrow &&
+          le_is_kw(tokens[raise_i], "raise") {
+            let mut inner_raise = false
+            let mut rk = ts
+            while rk < raise_i {
+              if le_is_kw(tokens[rk], "raise") {
+                inner_raise = true
+                break
+              }
+              rk = rk + 1
+            }
+            if !inner_raise {
+              let rty_s = fn_rp + 2
+              let ann_rty = src.slice(tokens[rty_s].start_byte, tokens[raise_i - 1].end_byte).trim()
+              if ann_rty.length() > 0 && le_compact_type_str(ann_rty) == le_compact_type_str(want_rty) {
+                matched_slots[sk] = want_rty
+                slot_rty_spans[rty_s] = raise_i
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if matched_slots.length() == 0 {
+    return (le_rewrite_test_error_type(st, src, tokens, decl_s, eq_i + 1), matched_slots)
+  }
+  let rewrite_err = !st.suberror_names.contains("Error") && !st.pkg_concrete_types.contains("Error")
+  let edits : Array[(Int, Int, String)] = []
+  let base_b = tokens[decl_s].start_byte
+  let end_i = eq_i + 1
+  let mut k = decl_s
+  while k < end_i {
+    match slot_rty_spans.get(k) {
+      Some(raise_i) => {
+        let inner_rty = le_rewrite_test_error_type(st, src, tokens, k, raise_i).trim()
+        st.need_failure = true
+        edits.push((tokens[k].start_byte - base_b, tokens[raise_i].end_byte - base_b, "Result[" + inner_rty + ", " + st.failure_enum + "]"))
+        k = raise_i + 1
+        continue
+      }
+      None => ()
+    }
+    let tk = tokens[k]
+    if rewrite_err && tk.kind == TokenKind::UpperIdent && tk.raw == "Error" {
+      let prev_qual = k > decl_s && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)
+      let next_qual = k + 1 < end_i && tokens[k + 1].kind == TokenKind::ColonColon
+      if !prev_qual && !next_qual {
+        st.need_failure = true
+        edits.push((tk.start_byte - base_b, tk.end_byte - base_b, st.failure_enum))
+      }
+    } else if le_is_kw(tk, "raise") && k > decl_s && cat_a_is_bare_fn_type_raise(tokens, k, decl_s, end_i) {
+      edits.push((tokens[k - 1].end_byte - base_b, tk.end_byte - base_b, ""))
+    }
+    k = k + 1
+  }
+  let raw = src.slice(tokens[decl_s].start_byte, tokens[end_i - 1].end_byte)
+  let rewritten = if edits.length() > 0 { apply_byte_edits(raw, edits) } else { raw }
+  (rewritten, matched_slots)
+}
+
+///| Lower a tuple-array literal `[ (e0, e1, ...), ... ]` at `[lb, rb]`, converting inline `fn(...) { ... }`
+///| closures in tuple slots listed by `slot_rty` into `Result[_, MbtFailure]` raising closures.
+///| Pre-validates that EVERY element is an inline tuple and EVERY element at a given slot is an eligible
+///| inline closure; any slot failing on any element is dropped (fail-closed, never partially lowered).
+fn le_lower_tuple_array_with_ho_slots(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  lb : Int,
+  rb : Int,
+  slot_rty : Map[Int, String],
+) -> String {
+  let valid_slots = le_validate_tuple_array_ho_slots(st, src, tokens, lb, rb, slot_rty)
+  if valid_slots.length() == 0 {
+    return le_lower_range(st, src, tokens, lb, rb + 1)
+  }
+  le_lower_tuple_array_with_validated_ho_slots(st, src, tokens, lb, rb, valid_slots)
+}
+
+fn le_lower_tuple_array_with_validated_ho_slots(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  lb : Int,
+  rb : Int,
+  valid_slots : Map[Int, String],
+) -> String {
   let sb = StringBuilder()
   sb.write_string(tokens[lb].leading_trivia + "[")
   let mut ei = lb + 1
@@ -4101,25 +4284,39 @@ fn le_lower_range(
             }
           }
           let rhs_end = le_find_stmt_expr_end(tokens, eq_i + 1, end)
-          let lhs_decl_str = if has_type_ann {
-            le_rewrite_test_error_type(st, src, tokens, i, eq_i + 1)
-          } else {
-            src.slice(t.start_byte, tokens[eq_i].end_byte)
-          }
           let mut rhs_ce = rhs_end
           while rhs_ce > eq_i + 1 && tokens[rhs_ce - 1].kind == TokenKind::Semi { rhs_ce = rhs_ce - 1 }
+          let mut lhs_decl_str = ""
           let mut rhs_str = ""
-          if !has_type_ann && !is_mut && st.is_test && !st.in_pub_fn &&
+          if !is_mut && st.is_test && !st.in_pub_fn &&
           eq_i + 1 < rhs_ce && tokens[eq_i + 1].kind == TokenKind::LBracket &&
           find_matching_delim(tokens, eq_i + 1) + 1 == rhs_ce {
             let ho_slots = le_infer_tuple_array_ho_raise_slots(st, tokens, vname, rhs_end, end)
             if ho_slots.length() > 0 {
-              let trail_semi = if rhs_ce < rhs_end {
-                le_lower_range(st, src, tokens, rhs_ce, rhs_end)
-              } else {
-                ""
+              let valid_slots = le_validate_tuple_array_ho_slots(st, src, tokens, eq_i + 1, rhs_ce - 1, ho_slots)
+              if valid_slots.length() > 0 {
+                let trail_semi = if rhs_ce < rhs_end {
+                  le_lower_range(st, src, tokens, rhs_ce, rhs_end)
+                } else {
+                  ""
+                }
+                if has_type_ann {
+                  let (ann_lhs, ann_slots) = le_rewrite_tuple_array_ho_type_ann(st, src, tokens, i, eq_i, valid_slots)
+                  lhs_decl_str = ann_lhs
+                  if ann_slots.length() > 0 {
+                    rhs_str = le_lower_tuple_array_with_validated_ho_slots(st, src, tokens, eq_i + 1, rhs_ce - 1, ann_slots) + trail_semi
+                  }
+                } else {
+                  rhs_str = le_lower_tuple_array_with_validated_ho_slots(st, src, tokens, eq_i + 1, rhs_ce - 1, valid_slots) + trail_semi
+                }
               }
-              rhs_str = le_lower_tuple_array_with_ho_slots(st, src, tokens, eq_i + 1, rhs_ce - 1, ho_slots) + trail_semi
+            }
+          }
+          if lhs_decl_str.length() == 0 {
+            lhs_decl_str = if has_type_ann {
+              le_rewrite_test_error_type(st, src, tokens, i, eq_i + 1)
+            } else {
+              src.slice(t.start_byte, tokens[eq_i].end_byte)
             }
           }
           if rhs_str.length() == 0 {
