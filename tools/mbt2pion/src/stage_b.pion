@@ -8756,20 +8756,89 @@ fn stage_b_enclosing_item_aliases_or_captures_recv(
     }
     k = k + 1
   }
-  // 2. Allowlist every occurrence of any `recv_ident` in `[body_s, dot_i)` (outside `[recv_s, dot_i)`):
-  //    ONLY allow (a) its own `let [mut] <id>` / match-or-is pattern binder, (b) scalar/copy RO or
-  //    sibling `.iter*()` or non-aliasing array setup method calls (`push`/`append`/`clear`/`pop`/
-  //    `sort`/`reverse`), (c) direct argument to `stage_b_is_scalar_or_copy_compat_helper`, or
-  //    (d) direct `==`/`!=` comparison. Any other occurrence (`{ a }`, `if c { a } else { a }`,
-  //    `match x { _ => a }`, `let b = a`, `ext::wrap(a)`, `Holder::new(a)`, etc.) fails closed.
+  // 2. Allowlist every occurrence of any `recv_ident` in `[body_s, scan_end)` (outside
+  //    `[recv_s, dot_i)` and `check_spans`), where `scan_end` defaults to `dot_i` and extends to
+  //    the outermost enclosing loop's closing `}` whenever any `recv_ident` outlives that loop
+  //    (so a loop back-edge cannot alias/escape it after `dot_i` before the next iteration).
+  //    ONLY allow (a) its own `let [mut] <id>` / real constructor pattern binder (never inside a
+  //    `match` `if`-guard), (b) scalar/copy RO or sibling `.iter*()` or non-aliasing array setup
+  //    method calls (`push`/`append`/`clear`/`pop`/`sort`/`reverse`), (c) direct argument to
+  //    `stage_b_is_scalar_or_copy_compat_helper`, or (d) direct `==`/`!=` comparison.
+  let mut scan_end = dot_i
+  let mut lp = body_s
+  while lp < dot_i {
+    if tokens[lp].kind == TokenKind::Keyword &&
+    (tokens[lp].raw == "for" || tokens[lp].raw == "while" || tokens[lp].raw == "loop") {
+      let mut lq = lp + 1
+      let mut ld = 0
+      while lq < dot_i {
+        let lqk = tokens[lq].kind
+        if ld == 0 && lqk == TokenKind::LBrace {
+          let lrb = find_matching_delim(tokens, lq)
+          if lrb > lq && lrb < body_e {
+            if dot_i < lrb {
+              // Check whether every `recv_ident` is locally declared at depth 0 in `(lq, dot_i)`.
+              let mut all_local = true
+              for nm in recv_idents.keys() {
+                let mut found_local = false
+                let mut lk = lq + 1
+                let mut lbd = 0
+                while lk < dot_i {
+                  let lkk = tokens[lk].kind
+                  if lkk == TokenKind::LBrace {
+                    lbd = lbd + 1
+                  } else if lkk == TokenKind::RBrace {
+                    if lbd > 0 { lbd = lbd - 1 }
+                  } else if lbd == 0 && lkk == TokenKind::Ident && tokens[lk].raw == nm {
+                    let is_local_let = (lk > lq && tokens[lk - 1].kind == TokenKind::Keyword && tokens[lk - 1].raw == "let") ||
+                    (lk >= lq + 2 && tokens[lk - 1].kind == TokenKind::Keyword && tokens[lk - 1].raw == "mut" &&
+                      tokens[lk - 2].kind == TokenKind::Keyword && tokens[lk - 2].raw == "let")
+                    if is_local_let {
+                      found_local = true
+                      break
+                    }
+                  }
+                  lk = lk + 1
+                }
+                if !found_local {
+                  all_local = false
+                  break
+                }
+              }
+              if !all_local && lrb > scan_end {
+                scan_end = lrb
+              }
+              break
+            }
+            // Skip block inside C-style `for` header (e.g. `for i = { 0 }; ...`) if `Semi` follows.
+            if tokens[lp].raw == "for" && lrb + 1 < dot_i && tokens[lrb + 1].kind == TokenKind::Semi {
+              lq = lrb + 1
+              continue
+            }
+          }
+          break
+        }
+        if ld == 0 && (lqk == TokenKind::RBrace || (tokens[lp].raw != "for" && lqk == TokenKind::Semi)) {
+          break
+        }
+        if lqk == TokenKind::LParen || lqk == TokenKind::LBracket || lqk == TokenKind::LBrace {
+          ld = ld + 1
+        } else if lqk == TokenKind::RParen || lqk == TokenKind::RBracket || lqk == TokenKind::RBrace {
+          if ld > 0 { ld = ld - 1 }
+        }
+        lq = lq + 1
+      }
+    }
+    lp = lp + 1
+  }
   let is_pre_iter_setup_method = fn(m : String) -> Bool {
     stage_b_is_ro_array_query_method(m) ||
     m == "iter" || m == "iter2" || m == "rev_iter" ||
     m == "push" || m == "append" || m == "clear" || m == "pop" || m == "sort" || m == "reverse"
   }
   let mut p = body_s
-  while p < dot_i {
-    if p >= recv_s && p < dot_i {
+  while p < scan_end {
+    if (p >= recv_s && p < dot_i) || in_check_spans(p) {
       p = p + 1
       continue
     }
@@ -8787,20 +8856,47 @@ fn stage_b_enclosing_item_aliases_or_captures_recv(
     }
     if tk.kind == TokenKind::Ident &&
     !(p > body_s && (tokens[p - 1].kind == TokenKind::Dot || tokens[p - 1].kind == TokenKind::ColonColon)) &&
-    !(p + 1 < dot_i && tokens[p + 1].kind == TokenKind::ColonColon) &&
+    !(p + 1 < scan_end && tokens[p + 1].kind == TokenKind::ColonColon) &&
     recv_idents.contains(tk.raw) {
-      // (a) Own binding site: `let [mut] <id> [: T] =` or pattern binder inside `Some(Array(<id>)) =>`
+      // (a) Own binding site: `let [mut] <id> [: T] =` or real constructor pattern binder
+      //     `Ctor(<id>) =>` (never inside a `match` `if`-guard).
       let is_let_bind = (p > body_s && tokens[p - 1].kind == TokenKind::Keyword && tokens[p - 1].raw == "let") ||
       (p >= body_s + 2 && tokens[p - 1].kind == TokenKind::Keyword && tokens[p - 1].raw == "mut" &&
         tokens[p - 2].kind == TokenKind::Keyword && tokens[p - 2].raw == "let")
       let mut is_pat_bind = false
-      if !is_let_bind && p > body_s && tokens[p - 1].kind == TokenKind::LParen {
+      if !is_let_bind && p >= body_s + 2 &&
+      tokens[p - 1].kind == TokenKind::LParen &&
+      tokens[p - 2].kind == TokenKind::UpperIdent {
         let mut ap = p + 1
-        while ap < dot_i && tokens[ap].kind == TokenKind::RParen {
+        while ap < scan_end && tokens[ap].kind == TokenKind::RParen {
           ap = ap + 1
         }
-        if ap < dot_i && tokens[ap].kind == TokenKind::FatArrow {
-          is_pat_bind = true
+        if ap < scan_end && tokens[ap].kind == TokenKind::FatArrow {
+          let mut has_guard_if = false
+          let mut bp = p - 3
+          let mut bd = 0
+          while bp >= body_s {
+            let bpk = tokens[bp].kind
+            if bpk == TokenKind::RParen || bpk == TokenKind::RBracket || bpk == TokenKind::RBrace {
+              bd = bd + 1
+            } else if bpk == TokenKind::LBrace {
+              if bd > 0 { bd = bd - 1 } else { break }
+            } else if bpk == TokenKind::LParen || bpk == TokenKind::LBracket {
+              if bd > 0 { bd = bd - 1 }
+            } else if bd == 0 {
+              if bpk == TokenKind::Semi || bpk == TokenKind::FatArrow {
+                break
+              }
+              if bpk == TokenKind::Keyword && tokens[bp].raw == "if" {
+                has_guard_if = true
+                break
+              }
+            }
+            bp = bp - 1
+          }
+          if !has_guard_if {
+            is_pat_bind = true
+          }
         }
       }
       if is_let_bind || is_pat_bind {
@@ -8809,25 +8905,25 @@ fn stage_b_enclosing_item_aliases_or_captures_recv(
       }
       // Walk trailing `.field` / `[idx]` chain from `p`.
       let mut end_p = p
-      while end_p + 1 < dot_i {
+      while end_p + 1 < scan_end {
         if tokens[end_p + 1].kind == TokenKind::LBracket {
           let rb = find_matching_delim(tokens, end_p + 1)
-          if rb > end_p + 1 && rb < dot_i {
+          if rb > end_p + 1 && rb < scan_end {
             end_p = rb
             continue
           }
           break
         }
-        if tokens[end_p + 1].kind == TokenKind::Dot && end_p + 2 < dot_i &&
+        if tokens[end_p + 1].kind == TokenKind::Dot && end_p + 2 < scan_end &&
         (tokens[end_p + 2].kind == TokenKind::Ident || tokens[end_p + 2].kind == TokenKind::IntLit) &&
-        !(end_p + 3 < dot_i && tokens[end_p + 3].kind == TokenKind::LParen) {
+        !(end_p + 3 < scan_end && tokens[end_p + 3].kind == TokenKind::LParen) {
           end_p = end_p + 2
           continue
         }
         break
       }
       // (b) Safe scalar/copy RO, sibling `.iter*()`, or non-aliasing array setup method call.
-      let is_safe_method = end_p + 3 < dot_i &&
+      let is_safe_method = end_p + 3 < scan_end &&
       tokens[end_p + 1].kind == TokenKind::Dot &&
       tokens[end_p + 2].kind == TokenKind::Ident &&
       tokens[end_p + 3].kind == TokenKind::LParen &&
@@ -8843,14 +8939,14 @@ fn stage_b_enclosing_item_aliases_or_captures_recv(
       tokens[p - 3].kind == TokenKind::ColonColon &&
       tokens[p - 4].raw == "mbt_compat" &&
       stage_b_is_scalar_or_copy_compat_helper(tokens[p - 2].raw) &&
-      end_p + 1 < dot_i && tokens[end_p + 1].kind == TokenKind::RParen
+      end_p + 1 < scan_end && tokens[end_p + 1].kind == TokenKind::RParen
       if is_safe_compat {
         p = end_p + 1
         continue
       }
       // (d) Direct `==` / `!=` comparison on bare `nm`.
       let is_cmp = end_p == p &&
-      ((p + 1 < dot_i && (tokens[p + 1].kind == TokenKind::EqEq || tokens[p + 1].kind == TokenKind::BangEq)) ||
+      ((p + 1 < scan_end && (tokens[p + 1].kind == TokenKind::EqEq || tokens[p + 1].kind == TokenKind::BangEq)) ||
         (p > body_s && (tokens[p - 1].kind == TokenKind::EqEq || tokens[p - 1].kind == TokenKind::BangEq)))
       if is_cmp {
         p = p + 1
@@ -8862,6 +8958,324 @@ fn stage_b_enclosing_item_aliases_or_captures_recv(
     p = p + 1
   }
   false
+}
+
+///| True when `tokens[s, e)` is provably a fresh array allocation that cannot alias any outer
+///| array buffer (`[...]`, `Array::{new,make,makei,from_fixed_array}(...)`, `mbt_compat::arr_copy(...)`).
+fn stage_b_is_fresh_array_init(tokens : Array[Token], s_in : Int, e_in : Int) -> Bool {
+  let mut s = s_in
+  let mut e = e_in
+  while e - s >= 2 && tokens[s].kind == TokenKind::LParen && find_matching_delim(tokens, s) == e - 1 {
+    s = s + 1
+    e = e - 1
+  }
+  if s >= e {
+    return false
+  }
+  if tokens[s].kind == TokenKind::LBracket && find_matching_delim(tokens, s) == e - 1 {
+    return true
+  }
+  if e - s >= 5 &&
+  tokens[s].kind == TokenKind::UpperIdent &&
+  tokens[s].raw == "Array" &&
+  tokens[s + 1].kind == TokenKind::ColonColon &&
+  tokens[s + 2].kind == TokenKind::Ident &&
+  (tokens[s + 2].raw == "new" || tokens[s + 2].raw == "make" ||
+    tokens[s + 2].raw == "makei" || tokens[s + 2].raw == "from_fixed_array") &&
+  tokens[s + 3].kind == TokenKind::LParen &&
+  find_matching_delim(tokens, s + 3) == e - 1 {
+    return true
+  }
+  if e - s >= 5 &&
+  tokens[s].kind == TokenKind::Ident &&
+  tokens[s].raw == "mbt_compat" &&
+  tokens[s + 1].kind == TokenKind::ColonColon &&
+  tokens[s + 2].kind == TokenKind::Ident &&
+  tokens[s + 2].raw == "arr_copy" &&
+  tokens[s + 3].kind == TokenKind::LParen &&
+  find_matching_delim(tokens, s + 3) == e - 1 {
+    return true
+  }
+  false
+}
+
+///| Collect all value identifiers in `tokens[s, e)` into `out` (skipping `mbt_compat`,
+///| `pkg::` prefixes, direct callee names `foo(...)`, and `.member`/`::member` names,
+///| while recursing into `InterpString`/`InterpMultiline` holes). Returns true if any new ident was added.
+fn stage_b_collect_value_idents_in_span(
+  tokens : Array[Token],
+  s : Int,
+  e : Int,
+  out : Map[String, Bool],
+) -> Bool {
+  let mut added = false
+  let mut k = s
+  while k < e {
+    let tk = tokens[k]
+    if tk.kind == TokenKind::InterpString || tk.kind == TokenKind::InterpMultiline {
+      for hs in interp_hole_spans(tk.raw) {
+        let h_sub = hs.2
+        if h_sub.length() > 1 && stage_b_collect_value_idents_in_span(h_sub, 0, h_sub.length() - 1, out) {
+          added = true
+        }
+      }
+    } else if tk.kind == TokenKind::Ident &&
+    tk.raw != "mbt_compat" &&
+    !(k > s && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)) &&
+    !(k + 1 < e && (tokens[k + 1].kind == TokenKind::ColonColon || tokens[k + 1].kind == TokenKind::LParen)) {
+      if !out.contains(tk.raw) {
+        out[tk.raw] = true
+        added = true
+      }
+    }
+    k = k + 1
+  }
+  added
+}
+
+///| Expand `recv_idents` to a fixpoint across any `let [mut] <pat> [: T] = <init>`, enclosing
+///| `match <scrut> { ... <pat> => ... }`, or `is <pat>` binding of a `recv_ident` in `[body_s, dot_i)`,
+///| so alias sources (`let a = b`, `let a = s.items`, `match Some(b) { Some(a) => ... }`) inherit
+///| the exact same mutation, capture, and allowlist guards.
+fn stage_b_expand_recv_idents_fixpoint(
+  tokens : Array[Token],
+  body_s : Int,
+  dot_i : Int,
+  recv_idents : Map[String, Bool],
+) -> Unit {
+  if recv_idents.length() == 0 {
+    return
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut p = body_s
+    while p < dot_i {
+      let tk = tokens[p]
+      // 1. `let [mut] <pat> [: T] = <init_expr>`
+      if tk.kind == TokenKind::Keyword && tk.raw == "let" {
+        let mut pat_s = p + 1
+        if pat_s < dot_i && tokens[pat_s].kind == TokenKind::Keyword && tokens[pat_s].raw == "mut" {
+          pat_s = pat_s + 1
+        }
+        let mut pat_e = pat_s
+        let mut eq_i = -1
+        let mut pd = 0
+        let mut q = pat_s
+        while q < dot_i {
+          let qk = tokens[q].kind
+          if pd == 0 && qk == TokenKind::Colon && pat_e == pat_s {
+            pat_e = q
+          } else if pd == 0 && qk == TokenKind::Eq {
+            if pat_e == pat_s { pat_e = q }
+            eq_i = q
+            break
+          } else if pd == 0 && (qk == TokenKind::Semi || qk == TokenKind::RBrace) {
+            break
+          }
+          if qk == TokenKind::LParen || qk == TokenKind::LBracket || qk == TokenKind::LBrace {
+            pd = pd + 1
+          } else if qk == TokenKind::RParen || qk == TokenKind::RBracket || qk == TokenKind::RBrace {
+            if pd > 0 { pd = pd - 1 }
+          }
+          q = q + 1
+        }
+        if eq_i > pat_s && eq_i + 1 < dot_i {
+          let mut binds_recv = false
+          let mut bk = pat_s
+          while bk < pat_e {
+            if tokens[bk].kind == TokenKind::Ident && recv_idents.contains(tokens[bk].raw) {
+              binds_recv = true
+              break
+            }
+            bk = bk + 1
+          }
+          if binds_recv {
+            let mut init_e = eq_i + 1
+            let mut id = 0
+            while init_e < dot_i {
+              let ik = tokens[init_e].kind
+              if id == 0 && (ik == TokenKind::Semi || ik == TokenKind::RBrace) {
+                break
+              }
+              if id == 0 && init_e > eq_i + 1 && tokens[init_e].newline_before {
+                let prev_k = tokens[init_e - 1].kind
+                let prev_open = prev_k == TokenKind::Eq || prev_k == TokenKind::Comma ||
+                prev_k == TokenKind::Colon || prev_k == TokenKind::Arrow || prev_k == TokenKind::FatArrow ||
+                prev_k == TokenKind::Plus || prev_k == TokenKind::Minus || prev_k == TokenKind::Star ||
+                prev_k == TokenKind::Slash || prev_k == TokenKind::AmpAmp || prev_k == TokenKind::PipePipe ||
+                prev_k == TokenKind::EqEq || prev_k == TokenKind::BangEq
+                let cur_cont = ik == TokenKind::Dot || ik == TokenKind::PipeGt ||
+                ik == TokenKind::AmpAmp || ik == TokenKind::PipePipe ||
+                ik == TokenKind::Plus || ik == TokenKind::Minus || ik == TokenKind::Star ||
+                ik == TokenKind::Slash || ik == TokenKind::EqEq || ik == TokenKind::BangEq ||
+                (ik == TokenKind::Keyword && (tokens[init_e].raw == "else" || tokens[init_e].raw == "catch"))
+                if !prev_open && !cur_cont {
+                  break
+                }
+              }
+              if ik == TokenKind::LParen || ik == TokenKind::LBracket || ik == TokenKind::LBrace {
+                id = id + 1
+              } else if ik == TokenKind::RParen || ik == TokenKind::RBracket || ik == TokenKind::RBrace {
+                if id > 0 { id = id - 1 }
+              }
+              init_e = init_e + 1
+            }
+            if !stage_b_is_fresh_array_init(tokens, eq_i + 1, init_e) &&
+            stage_b_collect_value_idents_in_span(tokens, eq_i + 1, init_e, recv_idents) {
+              changed = true
+            }
+          }
+        }
+      } else if tk.kind == TokenKind::Keyword && tk.raw == "match" {
+        // 2. Enclosing `match <scrut> { ... <pat> => ... }`
+        let mut mlb = -1
+        let mut md = 0
+        let mut mq = p + 1
+        while mq < dot_i {
+          let mqk = tokens[mq].kind
+          if md == 0 && mqk == TokenKind::LBrace {
+            mlb = mq
+            break
+          }
+          if mqk == TokenKind::LParen || mqk == TokenKind::LBracket || mqk == TokenKind::LBrace {
+            md = md + 1
+          } else if mqk == TokenKind::RParen || mqk == TokenKind::RBracket || mqk == TokenKind::RBrace {
+            if md > 0 { md = md - 1 }
+          }
+          mq = mq + 1
+        }
+        if mlb > p + 1 {
+          let mrb = find_matching_delim(tokens, mlb)
+          if mrb > mlb && dot_i < mrb {
+            // Check whether any pattern before `=>` in `[mlb + 1, dot_i)` binds a `recv_ident`
+            // (covering `Some(a) =>`, `(a, _) =>`, `Pair(a, x) =>`, `Some(a) if g =>`, etc.).
+            let mut pat_binds_recv = false
+            let mut ak = mlb + 1
+            while ak < dot_i {
+              if tokens[ak].kind == TokenKind::Ident && recv_idents.contains(tokens[ak].raw) {
+                let mut fwk = ak + 1
+                let mut fd = 0
+                while fwk < dot_i {
+                  let fwkk = tokens[fwk].kind
+                  if fwkk == TokenKind::LParen || fwkk == TokenKind::LBracket {
+                    fd = fd + 1
+                  } else if fwkk == TokenKind::RParen || fwkk == TokenKind::RBracket {
+                    if fd > 0 { fd = fd - 1 }
+                  } else if fwkk == TokenKind::LBrace {
+                    if fd == 0 { break }
+                    fd = fd + 1
+                  } else if fwkk == TokenKind::RBrace {
+                    if fd == 0 { break }
+                    fd = fd - 1
+                  } else if fd == 0 {
+                    if fwkk == TokenKind::FatArrow {
+                      pat_binds_recv = true
+                      break
+                    }
+                    if fwkk == TokenKind::Semi {
+                      break
+                    }
+                  }
+                  fwk = fwk + 1
+                }
+                if pat_binds_recv {
+                  break
+                }
+              }
+              ak = ak + 1
+            }
+            if pat_binds_recv {
+              if stage_b_collect_value_idents_in_span(tokens, p + 1, mlb, recv_idents) {
+                changed = true
+              }
+            }
+          }
+        }
+      } else if tk.kind == TokenKind::Keyword && tk.raw == "for" {
+        // 3. Enclosing `for <pat> in <iterable> { ... }` binding a `recv_ident`
+        let mut in_i = -1
+        let mut flb = -1
+        let mut fd = 0
+        let mut fq = p + 1
+        while fq < dot_i {
+          let fqk = tokens[fq].kind
+          if fd == 0 && fqk == TokenKind::Keyword && tokens[fq].raw == "in" && in_i < 0 {
+            in_i = fq
+          } else if fd == 0 && fqk == TokenKind::LBrace {
+            flb = fq
+            break
+          } else if fd == 0 && (fqk == TokenKind::Semi || fqk == TokenKind::RBrace) {
+            break
+          }
+          if fqk == TokenKind::LParen || fqk == TokenKind::LBracket || fqk == TokenKind::LBrace {
+            fd = fd + 1
+          } else if fqk == TokenKind::RParen || fqk == TokenKind::RBracket || fqk == TokenKind::RBrace {
+            if fd > 0 { fd = fd - 1 }
+          }
+          fq = fq + 1
+        }
+        if in_i > p + 1 && flb > in_i + 1 {
+          let frb = find_matching_delim(tokens, flb)
+          if frb > flb && dot_i < frb {
+            let mut pat_binds_recv = false
+            let mut fk = p + 1
+            while fk < in_i {
+              if tokens[fk].kind == TokenKind::Ident && recv_idents.contains(tokens[fk].raw) {
+                pat_binds_recv = true
+                break
+              }
+              fk = fk + 1
+            }
+            if pat_binds_recv && !stage_b_is_fresh_array_init(tokens, in_i + 1, flb) {
+              if stage_b_collect_value_idents_in_span(tokens, in_i + 1, flb, recv_idents) {
+                changed = true
+              }
+            }
+          }
+        }
+      } else if tk.kind == TokenKind::Keyword && tk.raw == "is" {
+        // 4. `<scrut> is <pat>` binding a `recv_ident`
+        let mut pat_binds_recv = false
+        let mut ik = p + 1
+        let mut id = 0
+        while ik < dot_i {
+          let ikk = tokens[ik].kind
+          if id == 0 && (ikk == TokenKind::LBrace || ikk == TokenKind::AmpAmp || ikk == TokenKind::PipePipe ||
+            ikk == TokenKind::Semi || (ikk == TokenKind::Keyword && tokens[ik].raw == "else")) {
+            break
+          }
+          if ikk == TokenKind::Ident && recv_idents.contains(tokens[ik].raw) {
+            pat_binds_recv = true
+            break
+          }
+          if ikk == TokenKind::LParen || ikk == TokenKind::LBracket { id = id + 1 }
+          else if ikk == TokenKind::RParen || ikk == TokenKind::RBracket { if id > 0 { id = id - 1 } }
+          ik = ik + 1
+        }
+        if pat_binds_recv {
+          let mut ss = p - 1
+          let mut sd = 0
+          while ss >= body_s {
+            let ssk = tokens[ss].kind
+            if ssk == TokenKind::RParen || ssk == TokenKind::RBracket || ssk == TokenKind::RBrace {
+              sd = sd + 1
+            } else if ssk == TokenKind::LParen || ssk == TokenKind::LBracket || ssk == TokenKind::LBrace {
+              if sd > 0 { sd = sd - 1 } else { break }
+            } else if sd == 0 && (ssk == TokenKind::AmpAmp || ssk == TokenKind::PipePipe || ssk == TokenKind::Semi ||
+              (ssk == TokenKind::Keyword && (tokens[ss].raw == "if" || tokens[ss].raw == "guard" || tokens[ss].raw == "while"))) {
+              break
+            }
+            ss = ss - 1
+          }
+          if stage_b_collect_value_idents_in_span(tokens, ss + 1, p, recv_idents) {
+            changed = true
+          }
+        }
+      }
+      p = p + 1
+    }
+  }
 }
 
 ///| Private `*_test.pion` snapshot fallback for immediate `Array::{iter,iter2,rev_iter}()` consumers
@@ -8968,6 +9382,9 @@ fn stage_b_test_iter_snapshot_allowed(
   if recv_s < 0 {
     return false
   }
+  // Expand `recv_idents` transitively across `let` initializers and `match`/`is` scrutinees
+  // before checking globals, consumer spans, sibling closures, and pre-iter allowlist.
+  stage_b_expand_recv_idents_fixpoint(tokens, body_s, dot_i, recv_idents)
   // Reject top-level/global receiver bindings (opaque calls may mutate them indirectly).
   for nm in recv_idents.keys() {
     if mut_summary.top_level_value_bindings.contains(nm) {
