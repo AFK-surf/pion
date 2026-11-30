@@ -597,6 +597,62 @@ def main():
             ["--dep", f"hookdep={hook_out}"],
         )
 
+        # 3m. Handwritten native Pion `--dep` (no `mbt2pion_abi.json`, no `// abi-sha256:`)
+        #     consumes `pionc doc --json` `kind == "struct"` schemas cleanly in `--mode publish`
+        #     (pure & effectful struct updates, generic structs, aliased `--dep`), while staying
+        #     fail-closed with `MBT2PION_DEP_ABI_ERROR` on `priv`-field and non-exported structs.
+        nat_dep = os.path.join(work, "p_native_ui")
+        os.makedirs(os.path.join(nat_dep, "src"))
+        with open(os.path.join(nat_dep, "pion.toml"), "w") as fh:
+            fh.write('[package]\nname = "native_ui"\nversion = "0.1.0"\n')
+        with open(os.path.join(nat_dep, "src", "lib.pion"), "w") as fh:
+            fh.write(
+                "pub struct Tone { alpha : Int }\n"
+                "pub struct Look { tone : Tone; mut gap : Int; label : String }\n"
+                "pub struct PrivLook { x : Int; priv secret : Int }\n"
+                "pub fn mk_look() -> Look { Look::{ tone: Tone::{ alpha: 10 }, gap: 2, label: \"init\" } }\n"
+                "pub fn mk_priv() -> PrivLook { PrivLook::{ x: 1, secret: 99 } }\n"
+            )
+        nat_app_src = os.path.join(work, "nat_app_src")
+        nat_app_dir = os.path.join(work, "p_nat_app")
+        os.makedirs(nat_app_src)
+        os.makedirs(os.path.join(nat_app_dir, "src"))
+        with open(os.path.join(nat_app_dir, "pion.toml"), "w") as fh:
+            fh.write(
+                f'[package]\nname = "nat_app"\nversion = "0.1.0"\n[dependencies]\n'
+                f'mbt_compat = {{ path = "{COMPAT_DIR}" }}\n'
+                f'native_ui = {{ path = "{nat_dep}" }}\n'
+            )
+        with open(os.path.join(nat_app_src, "app.mbt"), "w") as fh:
+            fh.write(
+                "let ticks : Ref[Int] = { val: 0 }\n"
+                "fn next_gap() -> Int { ticks.val = ticks.val + 1; ticks.val * 5 }\n"
+                "pub fn run_native_dep() -> String {\n"
+                "  let a = @native_ui.mk_look()\n"
+                "  let b = { ..a, label: \"patched\" }\n"
+                "  let c = { ..b, gap: next_gap(), tone: { alpha: 42 } }\n"
+                "  \"\\{c.tone.alpha}:\\{c.gap}:\\{c.label}:\\{ticks.val}\"\n"
+                "}\n"
+            )
+        run_cmd([
+            bin_path, "--src", nat_app_src, "--out", os.path.join(nat_app_dir, "src"),
+            "--target", "native", "--mode", "publish", "--mbt-compat", COMPAT_DIR, "--pionc", args.pionc,
+            "--dep", f"native_ui={nat_dep}",
+        ])
+        with open(os.path.join(nat_app_dir, "src", "main.pion"), "w") as fh:
+            fh.write("pub fn main(w : World) -> Int { io_println(w, run_native_dep()); 0 }\n")
+        nat_out = run_cmd([args.pionc, "run", nat_app_dir]).strip()
+        assert nat_out == "42:5:patched:1", f"unexpected native dep struct update output: {nat_out!r}"
+        nat_wasm = run_cmd([args.pionc, "run", "--target", "wasm32", nat_app_dir]).strip()
+        assert nat_wasm == "42:5:patched:1", f"unexpected native dep wasm32 output: {nat_wasm!r}"
+        # Negative: `priv`-field struct on handwritten native Pion `--dep` MUST fail closed
+        assert_publish_blocked(
+            bin_path, args.pionc, work, "native_dep_priv_struct",
+            "pub fn f(p : @native_ui.PrivLook) -> @native_ui.PrivLook { { ..p, x: 7 } }\n",
+            "MBT2PION_DEP_ABI_ERROR",
+            ["--dep", f"native_ui={nat_dep}"],
+        )
+
         print("PASS: Wave M2-F4 Track F4-2 4-Target Differential Oracle (Moon native == Moon wasm-gc == Pion native == Pion wasm32 + all negative gates)")
     finally:
         shutil.rmtree(work, ignore_errors=True)

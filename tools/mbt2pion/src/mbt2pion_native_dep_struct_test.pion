@@ -1,0 +1,326 @@
+///| Unit tests for handwritten native Pion `--dep` struct schema loading via `pionc doc --json`:
+///| 1. Positive: plain structs, `#derive(Eq) val struct`, generic structs with bounds, empty structs,
+///|    `mut` fields, same-package type qualification without qualifying generic type params,
+///|    end-to-end `transpile_package` struct update (both pure and effectful overrides), and aliased `--dep`.
+///| 2. Fail-closed negatives: `priv` fields (`priv x`, `priv mut x`, `mut priv x`), non-exported private
+///|    structs, wrong generic type arg arity, malformed/incomplete struct signatures, conflicting `pionc doc`
+///|    struct/struct and struct/enum collisions, and `native_root_only` isolation of unverified transitive deps.
+///| 3. Verified ABI precedence (load-order independent): verified v2 `mbt2pion_abi.json` (including legacy
+///|    `structs: None`, `structs: Some([])`, `ReadonlyS`, and `val -> val_` renames) strictly overrides and
+///|    evicts doc-derived struct schemas in both load orders.
+///| 4. Transitive `pub using` re-export of a native Pion struct.
+
+test "native-dep-structs: positive struct schemas, generics, empty struct, and publish struct update" {
+  let doc_json =
+  "{\"dep_alias\":\"theme\",\"native_root_only\":true,\"packages\":[" +
+  "{\"name\":\"trans_dep\",\"items\":[{\"kind\":\"struct\",\"name\":\"Leak\",\"sig\":\"struct Leak { a: Int }\",\"file\":\"src/t.pion\",\"line\":1}]}," +
+  "{\"name\":\"theme\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"Color\",\"sig\":\"#derive(Eq) val struct Color { r: Double; g: Double; b: Double; a: Double }\",\"file\":\"src/color.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"Look\",\"sig\":\"struct Look { bg: Color; mut gap: Double; label: String }\",\"file\":\"src/look.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"Box\",\"sig\":\"struct Box[T : Show, U] { mut item: T; other: Option[U]; tint: Color }\",\"file\":\"src/box.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"Empty\",\"sig\":\"struct Empty { }\",\"file\":\"src/empty.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"Secret\",\"sig\":\"struct Secret { x: Int; priv mut hidden: Int }\",\"file\":\"src/secret.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"BadSig\",\"sig\":\"struct BadSig { broken_no_colon }\",\"file\":\"src/bad.pion\",\"line\":1}" +
+  "]}]}"
+  let st = empty_symbol_table()
+  symtab_load_pionc_doc_json(st, doc_json)
+
+  // `native_root_only: true` must NOT expose unverified transitive dep `trans_dep::Leak`
+  match symtab_query_foreign_struct_update(st, "trans_dep::Leak") {
+    ForeignStructUpdateInfo::Unknown(_) => ()
+    _ => assert_true(false, "native_root_only must not load struct_schemas for transitive deps")
+  }
+
+  // Plain `#derive(Eq) val struct Color`
+  match symtab_query_foreign_struct_update(st, "theme::Color") {
+    ForeignStructUpdateInfo::Expandable(s) => {
+      assert_true(s.fields.length() == 4 && s.fields[0].src_name == "r" && s.fields[3].src_name == "a", "Color fields")
+    }
+    _ => assert_true(false, "theme::Color must be Expandable")
+  }
+
+  // Struct referencing same-pkg `Color` + `mut` field
+  match symtab_query_foreign_struct_update(st, "theme::Look") {
+    ForeignStructUpdateInfo::Expandable(s) => {
+      assert_true(s.fields.length() == 3, "Look field count")
+      assert_true(s.fields[0].ty == "theme::Color" && !s.fields[0].is_mut, "Look.bg qualified to theme::Color")
+      assert_true(s.fields[1].src_name == "gap" && s.fields[1].is_mut && s.fields[1].ty == "Double", "Look.gap mut Double")
+      assert_true(s.fields[2].src_name == "label" && s.fields[2].ty == "String", "Look.label String")
+    }
+    _ => assert_true(false, "theme::Look must be Expandable")
+  }
+
+  // Generic struct `Box[T : Show, U]`: type params preserved, NOT qualified as `theme::T`, `Color` IS qualified
+  match symtab_query_foreign_struct_update_with_targs(st, "theme::Box", 2) {
+    ForeignStructUpdateInfo::Expandable(s) => {
+      assert_true(s.type_params.length() == 2 && s.type_params[0] == "T" && s.type_params[1] == "U", "Box type_params")
+      assert_true(s.fields[0].ty == "T" && s.fields[0].is_mut, "Box.item keeps generic T")
+      assert_true(s.fields[1].ty == "Option[U]", "Box.other keeps generic U")
+      assert_true(s.fields[2].ty == "theme::Color", "Box.tint qualifies same-pkg Color")
+    }
+    _ => assert_true(false, "theme::Box with 2 targs must be Expandable")
+  }
+  match symtab_query_foreign_struct_update_with_targs(st, "theme::Box", 1) {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "theme::Box with wrong targ count must be Rejected")
+  }
+
+  // Empty struct `struct Empty { }`
+  match symtab_query_foreign_struct_update(st, "theme::Empty") {
+    ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields.length() == 0, "Empty has 0 fields")
+    _ => assert_true(false, "theme::Empty must be Expandable")
+  }
+
+  // Negative: `priv mut hidden: Int` must be Rejected
+  match symtab_query_foreign_struct_update(st, "theme::Secret") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "struct with priv field must be Rejected")
+  }
+
+  // Negative: non-exported private struct must be Rejected (dep_has_structs_meta == true)
+  match symtab_query_foreign_struct_update(st, "theme::HiddenPrivStruct") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "non-exported struct in native doc dep must be Rejected")
+  }
+
+  // Negative: malformed struct sig must be Rejected (`complete: false`)
+  match symtab_query_foreign_struct_update(st, "theme::BadSig") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "malformed doc struct sig must be Rejected")
+  }
+
+  // Full publish-mode transpile: pure & effectful `{ ..base, ... }` on native Pion struct succeeds with 0 diags
+  let src_ok =
+  "fn bump(n : Ref[Int]) -> Double { n.val = n.val + 1; 4.0 }\n" +
+  "pub fn patch_look(base : @theme.Look, n : Ref[Int]) -> @theme.Look {\n" +
+  "  let p1 = { ..base, label: \"hi\" }\n" +
+  "  { ..p1, gap: bump(n), label: \"ok\" }\n" +
+  "}\n"
+  let pub_opts = TranspileOptions::{
+    target: "native",
+    mode: "publish",
+    with_tests: false,
+    src_prefix: "app",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let res_ok = transpile_package_with_abis_and_companions(
+    [SourceFile::{ rel_path: "app.mbt", content: src_ok, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    [doc_json],
+    [],
+    [],
+    [],
+    pub_opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  assert_eq(res_ok.diagnostics.length(), 0)
+  assert_true(str_has(res_ok.files[0].content, "theme::Look::{"), "native dep struct update lowered cleanly")
+
+  // Negative publish-mode transpile: `{ ..s, x: 2 }` on `priv`-field struct MUST emit MBT2PION_DEP_ABI_ERROR
+  let src_bad = "pub fn bad(s : @theme.Secret) -> @theme.Secret { { ..s, x: 2 } }\n"
+  let res_bad = transpile_package_with_abis_and_companions(
+    [SourceFile::{ rel_path: "bad.mbt", content: src_bad, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    [doc_json],
+    [],
+    [],
+    [],
+    pub_opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  let mut saw_dep_abi_err = false
+  for d in res_bad.diagnostics {
+    if d.code == "MBT2PION_DEP_ABI_ERROR" { saw_dep_abi_err = true }
+  }
+  assert_true(saw_dep_abi_err, "priv-field native dep struct update MUST emit MBT2PION_DEP_ABI_ERROR")
+}
+
+test "native-dep-structs: verified ABI strictly overrides/evicts doc structs in both load orders" {
+  let leg_doc = "{\"packages\":[{\"name\":\"leg\",\"items\":[{\"kind\":\"struct\",\"name\":\"Pt\",\"sig\":\"struct Pt { x: Int; y: Int }\",\"file\":\"src/leg.pion\",\"line\":1}]}]}"
+  let leg_abi = empty_package_abi("leg")
+
+  // 1. Legacy ABI (`structs: None`) MUST win over `pionc doc --json` in BOTH load orders
+  for abi_first in [false, true] {
+    let st = empty_symbol_table()
+    if abi_first {
+      symtab_load_dep_abi(st, "leg", leg_abi)
+      symtab_load_pionc_doc_json(st, leg_doc)
+    } else {
+      symtab_load_pionc_doc_json(st, leg_doc)
+      symtab_load_dep_abi(st, "leg", leg_abi)
+    }
+    match symtab_query_foreign_struct_update(st, "leg::Pt") {
+      ForeignStructUpdateInfo::Unknown(msg) => assert_true(str_has(msg, "legacy ABI"), "must report legacy ABI")
+      _ => assert_true(false, "legacy ABI must evict/block doc struct Pt in both load orders")
+    }
+  }
+
+  // 2. Verified v2 ABI with `ReadonlyS` (`can_construct: false`) + `val -> val_` + excluded struct MUST win in BOTH load orders
+  let dep_doc =
+  "{\"packages\":[{\"name\":\"dep\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"ReadonlyS\",\"sig\":\"struct ReadonlyS { a: Int }\",\"file\":\"src/d.pion\",\"line\":1}," +
+  "{\"kind\":\"struct\",\"name\":\"Box\",\"sig\":\"struct Box { mut val_: Int }\",\"file\":\"src/d.pion\",\"line\":2}," +
+  "{\"kind\":\"struct\",\"name\":\"Extra\",\"sig\":\"struct Extra { z: Int }\",\"file\":\"src/d.pion\",\"line\":3}" +
+  "]}]}"
+  let dep_abi = PackageAbi::{
+    package_name: "dep",
+    enums: [],
+    struct_val_fields: [AbiStructValRename::{ pkg: "dep", struct_name: "Box", renamed_field: "val_" }],
+    structs: Some([
+      AbiStructSchema::{
+        pkg: "dep",
+        name: "Box",
+        type_params: [],
+        fields: [AbiStructField::{ src_name: "val", emit_name: "val_", is_mut: true, visibility: "pub", ty: "Int" }],
+        can_construct: true,
+        can_update: true,
+        complete: true,
+      },
+      AbiStructSchema::{
+        pkg: "dep",
+        name: "ReadonlyS",
+        type_params: [],
+        fields: [AbiStructField::{ src_name: "a", emit_name: "a", is_mut: false, visibility: "pub", ty: "Int" }],
+        can_construct: false,
+        can_update: false,
+        complete: true,
+      },
+    ]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  for abi_first in [false, true] {
+    let st = empty_symbol_table()
+    if abi_first {
+      symtab_load_dep_abi(st, "dep", dep_abi)
+      symtab_load_pionc_doc_json(st, dep_doc)
+    } else {
+      symtab_load_pionc_doc_json(st, dep_doc)
+      symtab_load_dep_abi(st, "dep", dep_abi)
+    }
+    match symtab_query_foreign_struct_update(st, "dep::ReadonlyS") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "verified ABI ReadonlyS must stay Rejected even when doc_json shows pub struct")
+    }
+    match symtab_query_foreign_struct_update(st, "dep::Extra") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "struct absent from verified ABI structs list must stay Rejected")
+    }
+    match symtab_query_foreign_struct_update(st, "dep::Box") {
+      ForeignStructUpdateInfo::Expandable(s) =>
+      assert_true(s.fields.length() == 1 && s.fields[0].src_name == "val" && s.fields[0].emit_name == "val_", "verified ABI val -> val_ must be preserved")
+      _ => assert_true(false, "verified ABI Box must be Expandable")
+    }
+  }
+}
+
+test "native-dep-structs: aliased dep, conflicting docs fail closed, and transitive pub using re-export" {
+  // 1. Aliased native dep (`dep_alias: "my_ui"` for `name: "core_ui"`) + transitive `pub using` re-export
+  let ui_doc =
+  "{\"dep_alias\":\"my_ui\",\"native_root_only\":true,\"packages\":[{\"name\":\"core_ui\",\"items\":[" +
+  "{\"kind\":\"struct\",\"name\":\"Style\",\"sig\":\"struct Style { pad: Int }\",\"file\":\"src/s.pion\",\"line\":1}" +
+  "]}]}"
+  let mid_abi = PackageAbi::{
+    package_name: "mid",
+    enums: [],
+    struct_val_fields: [],
+    structs: Some([]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [AbiReexport::{ name: "Style", kind: "type", target_pkg: "core_ui", target_name: "Style" }],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let st = empty_symbol_table()
+  symtab_load_pionc_doc_json(st, ui_doc)
+  symtab_load_dep_abi(st, "mid", mid_abi)
+  let diags : Array[Diag] = []
+  symtab_finalize_dep_reexports(st, diags)
+  assert_eq(diags.length(), 0)
+  match symtab_query_foreign_struct_update(st, "my_ui::Style") {
+    ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields.length() == 1 && s.fields[0].src_name == "pad", "aliased my_ui::Style expandable")
+    _ => assert_true(false, "aliased my_ui::Style must be Expandable")
+  }
+  match symtab_query_foreign_struct_update(st, "mid::Style") {
+    ForeignStructUpdateInfo::Expandable(s) => assert_true(s.pkg == "core_ui" && s.fields[0].src_name == "pad", "re-exported mid::Style expandable")
+    _ => assert_true(false, "transitive re-export mid::Style -> core_ui::Style must be Expandable")
+  }
+
+  // 2. Conflicting struct definitions for same alias `dup::S` MUST fail closed
+  let d1 = "{\"packages\":[{\"name\":\"dup\",\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { x: Int }\",\"file\":\"a.pion\",\"line\":1}]}]}"
+  let d2 = "{\"packages\":[{\"name\":\"dup\",\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { y: Double }\",\"file\":\"b.pion\",\"line\":1}]}]}"
+  let st_dup = empty_symbol_table()
+  symtab_load_pionc_doc_json(st_dup, d1)
+  symtab_load_pionc_doc_json(st_dup, d2)
+  match symtab_query_foreign_struct_update(st_dup, "dup::S") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "conflicting doc structs for dup::S must be Rejected")
+  }
+
+  // 3. Cross-kind struct vs enum collision in `pionc doc --json` MUST fail closed in both orders
+  let de = "{\"packages\":[{\"name\":\"ck\",\"items\":[{\"kind\":\"enum\",\"name\":\"K\",\"sig\":\"enum K { A }\",\"file\":\"e.pion\",\"line\":1}]}]}"
+  let ds = "{\"packages\":[{\"name\":\"ck\",\"items\":[{\"kind\":\"struct\",\"name\":\"K\",\"sig\":\"struct K { x: Int }\",\"file\":\"s.pion\",\"line\":1}]}]}"
+  for enum_first in [false, true] {
+    let st_ck = empty_symbol_table()
+    if enum_first {
+      symtab_load_pionc_doc_json(st_ck, de)
+      symtab_load_pionc_doc_json(st_ck, ds)
+    } else {
+      symtab_load_pionc_doc_json(st_ck, ds)
+      symtab_load_pionc_doc_json(st_ck, de)
+    }
+    match symtab_query_foreign_struct_update(st_ck, "ck::K") {
+      ForeignStructUpdateInfo::Rejected(_) => ()
+      _ => assert_true(false, "struct/enum collision in doc json must be Rejected in both orders")
+    }
+  }
+
+  // 4. Two aliased native deps with same canonical name `"same"` and different `S`:
+  //    direct aliases `a::S` / `b::S` work, while canonical `same::S` is Rejected!
+  let da = "{\"dep_alias\":\"a\",\"native_root_only\":true,\"packages\":[{\"name\":\"same\",\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { x: Int }\",\"file\":\"a.pion\",\"line\":1}]}]}"
+  let db = "{\"dep_alias\":\"b\",\"native_root_only\":true,\"packages\":[{\"name\":\"same\",\"items\":[{\"kind\":\"struct\",\"name\":\"S\",\"sig\":\"struct S { y: Double }\",\"file\":\"b.pion\",\"line\":1}]}]}"
+  let st_ab = empty_symbol_table()
+  symtab_load_pionc_doc_json(st_ab, da)
+  symtab_load_pionc_doc_json(st_ab, db)
+  match symtab_query_foreign_struct_update(st_ab, "a::S") {
+    ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "x", "a::S has x")
+    _ => assert_true(false, "a::S must be Expandable")
+  }
+  match symtab_query_foreign_struct_update(st_ab, "b::S") {
+    ForeignStructUpdateInfo::Expandable(s) => assert_true(s.fields[0].src_name == "y", "b::S has y")
+    _ => assert_true(false, "b::S must be Expandable")
+  }
+  match symtab_query_foreign_struct_update(st_ab, "same::S") {
+    ForeignStructUpdateInfo::Rejected(_) => ()
+    _ => assert_true(false, "ambiguous canonical same::S across aliased native deps must be Rejected")
+  }
+}

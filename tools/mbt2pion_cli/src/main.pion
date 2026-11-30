@@ -2714,7 +2714,7 @@ pub fn main(world : World) -> Int {
     }
   }
 
-  // Wave M1.2 A.5: load ALL target enums & fn signatures from `--dep` packages via `pionc doc --json`
+  // Wave M1.2 A.5: load ALL target enums, handwritten native Pion struct schemas & fn signatures via `pionc doc --json`
   // Wave M2-C §6: bidirectionally verify `mbt2pion_abi.json` <-> `// abi-sha256:` for transpiled `--dep`s
   let dep_doc_jsons : Array[String] = []
   let dep_abis : Array[(String, m2p::PackageAbi)] = []
@@ -2723,10 +2723,8 @@ pub fn main(world : World) -> Int {
   for dep in check_deps {
     if !seen_doc_dep.contains(dep.0) && fs_is_dir(world, dep.1) {
       seen_doc_dep[dep.0] = true
-      match proc_exec_capture(world, [pionc_bin, "doc", "--json", dep.1]) {
-        Ok(doc_out) => dep_doc_jsons.push(doc_out)
-        Err(_) => ()
-      }
+      let mut dep_abi_ok = false
+      let mut dep_abi_failed = false
       if dep.0 != "mbt_compat" {
         let dep_src = join_path(dep.1, "src")
         let scan_root = if fs_is_dir(world, dep_src) { dep_src } else { dep.1 }
@@ -2753,7 +2751,7 @@ pub fn main(world : World) -> Int {
             None
           }
         }
-        let mut dep_abi_ok = false
+        let pre_diags_before = pre_diags.length()
         match m2p::verify_and_parse_dep_abi_for_target(dep.0, scan_root, dep_pion_files, abi_json_opt, target, pre_diags) {
           Some(parsed_abi) =>
           if mode == "publish" && !parsed_abi.publishable {
@@ -2764,12 +2762,16 @@ pub fn main(world : World) -> Int {
               1,
               "dep `" + dep.0 + "` was emitted in `--mode audit` with blockers (`publishable: false`) and cannot be consumed by `--mode publish`",
             ))
+            dep_abi_failed = true
           } else {
             dep_abis.push((dep.0, parsed_abi))
             dep_canon_dirs[dep.0] = dep.1
             dep_abi_ok = true
           }
-          None => ()
+          None =>
+          if pre_diags.length() > pre_diags_before {
+            dep_abi_failed = true
+          }
         }
         if dep_abi_ok || mode == "audit" {
           // Extract `pub let <name> : mbt_compat::Ref[...]` from verified (or audit-mode) dep `.pion` files
@@ -2840,6 +2842,25 @@ pub fn main(world : World) -> Int {
           if show_cnt > 0 {
             dep_doc_jsons.push("{\"packages\":[{\"name\":\"" + dep.0 + "\",\"items\":[" + show_sb.to_string() + "]}]}")
           }
+        }
+      }
+      if !dep_abi_failed {
+        match proc_exec_capture(world, [pionc_bin, "doc", "--json", dep.1]) {
+          Ok(doc_out) => {
+            let trimmed_doc = doc_out.trim()
+            if dep.0 != "mbt_compat" && trimmed_doc.starts_with("{") {
+              if dep_abi_ok {
+                dep_doc_jsons.push("{\"skip_doc_struct_schemas\":true," + trimmed_doc.slice(1, trimmed_doc.length()))
+              } else if !dep.0.contains("\"") && !dep.0.contains("\\") && !dep.0.contains("\n") && !dep.0.contains("\r") {
+                dep_doc_jsons.push("{\"dep_alias\":\"" + dep.0 + "\",\"native_root_only\":true," + trimmed_doc.slice(1, trimmed_doc.length()))
+              } else {
+                dep_doc_jsons.push(doc_out)
+              }
+            } else {
+              dep_doc_jsons.push(doc_out)
+            }
+          }
+          Err(_) => ()
         }
       }
     }
