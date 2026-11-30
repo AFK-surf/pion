@@ -23826,3 +23826,206 @@ test "int_to_string_radix: typecheck, QBE codegen, and Wasm32 emission" {
   let bad_i8_shorthand = "pub fn f(n : Int8) -> String { let radix = true; n.to_string(radix~) }\n"
   assert_true(check_source_files("bad_i8_sh", ["bad_i8_sh.pion"], [bad_i8_shorthand]).diagnostics.length() > 0, "Int8 non-Int radix~ must fail")
 }
+
+///|
+test "wave2_borrowed_tuple_destructure_and_strbuf_ascii_inline" {
+  let src =
+    #|pub struct Item {
+    #|  pub x : Double
+    #|  pub edge : (Double, Int64)
+    #|}
+    #|
+    #|pub fn sum_edges(items : Array[(Item, Int, Bool)]) -> Double {
+    #|  let mut acc = 0.0
+    #|  for h in items {
+    #|    let (d, idx, ok) = h
+    #|    if ok {
+    #|      let (ew, ec) = d.edge
+    #|      acc = acc + d.x + ew + idx.to_double() + ec.to_double()
+    #|    }
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|pub fn shadow_tup(t : (String, Int)) -> Int {
+    #|  let (t, n) = t
+    #|  t.length() + n
+    #|}
+    #|
+    #|pub fn append_sep_hot(sb : StringBuilder, b : Byte, n : Int) -> Unit {
+    #|  for _i in 0..<n {
+    #|    sb.write_char(',')
+    #|    sb.write_byte(b)
+    #|  }
+    #|}
+    #|
+    #|pub fn append_sep_cold(sb : StringBuilder, b : Byte) -> Unit {
+    #|  sb.write_char(',')
+    #|  sb.write_byte(b)
+    #|}
+    #|
+  let cr = check_source_files_full("w2_bor", ["w2_bor.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let opt = inline_pion_native_rc_ssa_opts(ssa, 0)
+
+  let extract_fn = fn(marker : String) -> String {
+    match opt.index_of(marker) {
+      i if i >= 0 => {
+        let rest = opt.slice(i, opt.length())
+        match rest.index_of("\n}\n") {
+          e if e >= 0 => rest.slice(0, e + 3)
+          _ => rest
+        }
+      }
+      _ => ""
+    }
+  }
+
+  // Extract sum_edges: borrowed `h`, borrowed `(d, idx, ok) = h`, and borrowed `(ew, ec) = d.edge`
+  // must emit zero `$pion_rc_inc` / `$pion_rc_dec` calls.
+  let f_sum = extract_fn("sum_edges(")
+  assert_true(f_sum.length() > 0, "missing sum_edges function")
+  assert_true(!f_sum.contains("pion_rc_inc"), "sum_edges must have zero rc_inc:\n" + f_sum)
+  assert_true(!f_sum.contains("pion_rc_dec"), "sum_edges must have zero rc_dec:\n" + f_sum)
+
+  // shadow_tup must borrow `t` as place without inc/dec on tuple container itself:
+  // only the extracted String element gets inc/dec (at most 1 fast/slow RC site each).
+  let f_sh = extract_fn("shadow_tup(")
+  assert_true(f_sh.length() > 0, "missing shadow_tup function")
+  let mut sh_inc_calls = 0
+  let mut sh_dec_calls = 0
+  let mut sh_pos = 0
+  while sh_pos < f_sh.length() {
+    match f_sh.slice(sh_pos, f_sh.length()).index_of("call $pion_rc_inc(") {
+      k if k >= 0 => {
+        sh_inc_calls = sh_inc_calls + 1
+        sh_pos = sh_pos + k + 18
+      }
+      _ => break
+    }
+  }
+  sh_pos = 0
+  while sh_pos < f_sh.length() {
+    match f_sh.slice(sh_pos, f_sh.length()).index_of("call $pion_rc_dec(") {
+      k if k >= 0 => {
+        sh_dec_calls = sh_dec_calls + 1
+        sh_pos = sh_pos + k + 18
+      }
+      _ => break
+    }
+  }
+  assert_true(sh_inc_calls <= 1, "shadow_tup must not inc tuple container:\n" + f_sh)
+  assert_true(sh_dec_calls <= 1, "shadow_tup must not dec tuple container:\n" + f_sh)
+
+  // append_sep_hot: ASCII char literal skips `cultw ..., 128` and inlines fast path inside loop
+  let f_hot = extract_fn("append_sep_hot(")
+  assert_true(f_hot.length() > 0, "missing append_sep_hot function")
+  assert_true(!f_hot.contains("cultw"), "ASCII write_char literal must skip runtime < 128 check:\n" + f_hot)
+  assert_true(f_hot.contains("@sb_fast"), "hot loop write_char/write_byte must inline fast path:\n" + f_hot)
+
+  // append_sep_cold: cold ASCII char literal uses compact `pion_strbuf_push_byte` without `cultw` or inline bloat
+  let f_cold = extract_fn("append_sep_cold(")
+  assert_true(f_cold.length() > 0, "missing append_sep_cold function")
+  assert_true(!f_cold.contains("cultw"), "cold ASCII write_char must skip runtime < 128 check:\n" + f_cold)
+  assert_true(f_cold.contains("call $pion_strbuf_push_byte("), "cold ASCII write_char must call push_byte:\n" + f_cold)
+  assert_true(!f_cold.contains("@sb_fast"), "cold write_char/write_byte must stay compact:\n" + f_cold)
+}
+
+///|
+struct Wave2RtItem {
+  x : Double
+  name : String
+  edge : (Double, Int64)
+}
+
+///|
+struct Wave2RtBox {
+  mut tup : (Wave2RtItem, Int, Bool)
+}
+
+///|
+struct Wave2RtMix {
+  a : String
+  b : String
+  c : Option[String]
+  d : Option[String]
+}
+
+///|
+fn wave2_rt_alias_clear(
+  xs : Array[(Wave2RtItem, Int, Bool)],
+  ys : Array[(Wave2RtItem, Int, Bool)],
+) -> Double {
+  let mut acc = 0.0
+  for h in xs {
+    let (d, idx, ok) = h
+    ys.clear()
+    if ok {
+      let (ew, ec) = d.edge
+      acc = acc + d.x + ew + idx.to_double() + ec.to_double() + d.name.length().to_double()
+    }
+    break
+  }
+  acc
+}
+
+///|
+test "wave2_borrowed_tuple_destructure_runtime" {
+  let items : Array[(Wave2RtItem, Int, Bool)] = []
+  for i in 0..<8 {
+    let it = Wave2RtItem::{
+      x: i.to_double(),
+      name: "item_" + i.to_string(),
+      edge: (0.5, i.to_int64()),
+    }
+    items.push((it, i, i % 2 == 0))
+  }
+  let mut acc = 0.0
+  for h in items {
+    let (d, idx, ok) = h
+    if ok {
+      let (ew, ec) = d.edge
+      acc = acc + d.x + ew + idx.to_double() + ec.to_double()
+    }
+  }
+  assert_true(acc > 0.0, "borrowed loop sum")
+
+  let t = ("hello" + "_world", 5)
+  let (t, n) = t
+  assert_eq(t.length() + n, 16)
+
+  let h0 = items[0]
+  let (d0, _i0, _ok0) = h0
+  items.push((Wave2RtItem::{ x: 9.0, name: "z" + "9", edge: (1.0, 2L) }, 9, false))
+  assert_eq(d0.name, "item_0")
+
+  let b = Wave2RtBox::{
+    tup: (Wave2RtItem::{ x: 42.0, name: "old" + "_val", edge: (1.0, 1L) }, 1, true),
+  }
+  let hb = b.tup
+  let (db, _ib, _okb) = hb
+  b.tup = (Wave2RtItem::{ x: 99.0, name: "new" + "_val", edge: (3.0, 4L) }, 2, false)
+  assert_eq(db.name, "old_val")
+
+  let alias_sum = wave2_rt_alias_clear(items, items)
+  assert_true(alias_sum > 0.0, "alias clear")
+  assert_eq(items.length(), 0)
+
+  let live = "dyn" + "_str"
+  let mix = Wave2RtMix::{ a: "static_a", b: live, c: None, d: Some(live) }
+  assert_eq(mix.a, "static_a")
+  assert_eq(mix.b, "dyn_str")
+
+  let sb = StringBuilder::new()
+  for _k in 0..<2 {
+    sb.write_char('a')
+    sb.write_char('\n')
+    sb.write_char('\t')
+    sb.write_char('\\')
+    sb.write_char('\'')
+    sb.write_char('\x7f')
+  }
+  sb.write_char(',')
+  assert_eq(sb.to_string().length(), 13)
+}
