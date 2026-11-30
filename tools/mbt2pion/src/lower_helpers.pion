@@ -4903,12 +4903,14 @@ fn cat_a_collect_test_body_bare_raise_edits(
   let mut k = body_s
   while k < body_e {
     let kt = toks[k]
-    // Local `let [mut] <pat> : <Type> = ...` — strip strictly bare `raise` in nested function types.
+    // Local `let [mut] <pat> : <Type> = ...` — strip strictly bare `raise` in nested function types,
+    // except when `cat_a_rejected` is non-empty and this is an immutable annotated tuple-array literal
+    // `let v : Array[(...)] = [...]`: defer that declaration to `lower_error.pion` so slots passed
+    // solely to `Result`-lowered HO test helpers rewrite atomically in both LHS and RHS, while any
+    // remaining bare `raise` is still stripped by `le_rewrite_test_error_type`.
     if kt.kind == TokenKind::Keyword && kt.raw == "let" {
-      let mut ni = k + 1
-      if ni < body_e && toks[ni].kind == TokenKind::Keyword && toks[ni].raw == "mut" {
-        ni = ni + 1
-      }
+      let is_mut = k + 1 < body_e && toks[k + 1].kind == TokenKind::Keyword && toks[k + 1].raw == "mut"
+      let ni = if is_mut { k + 2 } else { k + 1 }
       let mut col_i = -1
       let mut eq_i = ni
       let mut ld = 0
@@ -4920,12 +4922,21 @@ fn cat_a_collect_test_body_bare_raise_edits(
         eq_i = eq_i + 1
       }
       if col_i >= ni && eq_i < body_e && toks[eq_i].kind == TokenKind::Eq {
-        let mut tk = col_i + 1
-        while tk < eq_i {
-          if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, col_i + 1, eq_i) {
-            edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+        let defer_to_le = cat_a_rejected.length() > 0 && !is_mut &&
+        ni + 1 == col_i && toks[ni].kind == TokenKind::Ident &&
+        col_i + 5 < eq_i &&
+        toks[col_i + 1].kind == TokenKind::UpperIdent && toks[col_i + 1].raw == "Array" &&
+        toks[col_i + 2].kind == TokenKind::LBracket && find_matching_delim(toks, col_i + 2) == eq_i - 1 &&
+        toks[col_i + 3].kind == TokenKind::LParen && find_matching_delim(toks, col_i + 3) == eq_i - 2 &&
+        eq_i + 1 < body_e && toks[eq_i + 1].kind == TokenKind::LBracket
+        if !defer_to_le {
+          let mut tk = col_i + 1
+          while tk < eq_i {
+            if is_kw_or_id(toks[tk], "raise") && cat_a_is_bare_fn_type_raise(toks, tk, col_i + 1, eq_i) {
+              edits.push((toks[tk - 1].end_byte, toks[tk].end_byte, ""))
+            }
+            tk = tk + 1
           }
-          tk = tk + 1
         }
       }
     }

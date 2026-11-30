@@ -1,0 +1,1067 @@
+///| Regression tests for the final 4 whitebox test convergence gaps:
+///| - Item 1: Private `*_test.pion` immediate `Array::{iter,iter2,rev_iter}()` snapshot fallback
+///|   (`mbt_compat::arr_iter*(mbt_compat::arr_copy(<recv>))`) with strict fail-closed guards for
+///|   production files, `pub fn`, kept iterators, direct mutations/escapes, and `mbt_compat` shadowing.
+///| - Item 2: `ms_is_mbt_compat_pure_ro` coverage for `__mbt_slice_*` / `__mbt_debug_fmt` plus
+///|   `stage_a5` non-starvation so an unresolvable slice probe never blocks unrelated probes in the file.
+///| - Item 3: Shadowed bare enum constructor inside struct literal fields
+///|   (`field `<fname>` type mismatch in `<Struct>``).
+///| - Item 4: Annotated tuple-array literals `let cases : Array[(..., (T) -> R raise, ...)] = [...]`
+///|   lowering both LHS annotation and RHS closures atomically, with fail-closed negatives.
+
+test "final4-1a: private *_test.pion immediate iter consumers rewrite with arr_copy snapshot" {
+  let src =
+  "fn menu_read(t : Int, places : Array[String]) -> Bool {\n" +
+  "  places.iter().all(fn(p) { ext::find(t, p) })\n" +
+  "}\n" +
+  "test \"table_and_loop\" {\n" +
+  "  let head = ext::rows()\n" +
+  "  let _ = head[0].runs.iter().all(fn(r) { ext::check(r) })\n" +
+  "  for tile in ext::items(1, \"tiles\").iter().drop(1) {\n" +
+  "    ext::visit(tile)\n" +
+  "  }\n" +
+  "  let _ = ext::items(1, \"k\")\n" +
+  "    .iter()\n" +
+  "    .find_first(fn(e) { ext::ok(e) })\n" +
+  "  let _ = head[0].runs.iter2().any(fn(i, r) { i >= 0 && ext::check(r) })\n" +
+  "  let _ = head[0].runs.rev_iter().any(fn(r) { ext::check(r) })\n" +
+  "}\n"
+  let gf = GeneratedFile::{
+    rel_path: "ui_wbtest_test.pion",
+    content: src,
+    source_file: "ui_wbtest.mbt",
+    anchors: [],
+  }
+  let check_fn = fn(files : Array[(String, String)]) -> String {
+    let cur = files[0].1
+    let diags_json : Array[String] = []
+    let lines = cur.split("\n")
+    let mut li = 0
+    while li < lines.length() {
+      let ln = lines[li]
+      if str_has(ln, ".iter()") {
+        let col = ln.index_of(".iter()") + 2
+        diags_json.push(
+          "{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"ui_wbtest_test.pion\",\"line\":" +
+          (li + 1).to_string() +
+          ",\"col\":" +
+          col.to_string() +
+          ",\"message\":\"unknown method `iter` on type `Array[String]`\"}",
+        )
+      } else if str_has(ln, ".iter2()") {
+        let col = ln.index_of(".iter2()") + 2
+        diags_json.push(
+          "{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"ui_wbtest_test.pion\",\"line\":" +
+          (li + 1).to_string() +
+          ",\"col\":" +
+          col.to_string() +
+          ",\"message\":\"unknown method `iter2` on type `Array[String]`\"}",
+        )
+      } else if str_has(ln, ".rev_iter()") {
+        let col = ln.index_of(".rev_iter()") + 2
+        diags_json.push(
+          "{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"ui_wbtest_test.pion\",\"line\":" +
+          (li + 1).to_string() +
+          ",\"col\":" +
+          col.to_string() +
+          ",\"message\":\"unknown method `rev_iter` on type `Array[String]`\"}",
+        )
+      }
+      li = li + 1
+    }
+    "{\"diagnostics\":[" + diags_json.join(",") + "]}"
+  }
+  let diags : Array[Diag] = []
+  let ledger : Array[DriftEntry] = []
+  let (out_files, _iters, _hist) = run_stage_b([gf], empty_api_map(), check_fn, diags, ledger)
+  assert_eq(diags.length(), 0)
+  let out = out_files[0].content
+  assert_true(
+    str_has(out, "mbt_compat::arr_iter(mbt_compat::arr_copy(places)).all("),
+    "private test fn places.iter().all must snapshot via arr_copy:\n" + out,
+  )
+  assert_true(
+    str_has(out, "mbt_compat::arr_iter(mbt_compat::arr_copy(head[0].runs)).all("),
+    "indexed field runs.iter().all must snapshot via arr_copy:\n" + out,
+  )
+  assert_true(
+    str_has(out, "for tile in mbt_compat::arr_iter(mbt_compat::arr_copy(ext::items(1, \"tiles\"))).drop(1)"),
+    "for-in iter().drop(1) must snapshot via arr_copy:\n" + out,
+  )
+  assert_true(
+    str_has(out, "mbt_compat::arr_iter(mbt_compat::arr_copy(ext::items(1, \"k\")))"),
+    "multiline .iter().find_first must snapshot via arr_copy:\n" + out,
+  )
+  assert_true(
+    str_has(out, "mbt_compat::arr_iter2(mbt_compat::arr_copy(head[0].runs)).any("),
+    "iter2 in private test must snapshot via arr_copy:\n" + out,
+  )
+  assert_true(
+    str_has(out, "mbt_compat::arr_rev_iter(mbt_compat::arr_copy(head[0].runs)).any("),
+    "rev_iter in private test must snapshot via arr_copy:\n" + out,
+  )
+  let mut snap_entries = 0
+  for e in ledger {
+    if e.category == "test_array_iter_snapshot" {
+      snap_entries = snap_entries + 1
+    }
+  }
+  assert_eq(snap_entries, 6)
+}
+
+test "final4-1b: iter snapshot fallback stays fail-closed on prod, pub fn, kept iter, direct mutation/escape, and mbt_compat shadow" {
+  let cases = [
+    (
+      "prod_file",
+      "prod.pion",
+      "fn check_all(xs : Array[Int]) -> Bool {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "pub_fn_in_test",
+      "pub_wbtest_test.pion",
+      "pub fn check_all(xs : Array[Int]) -> Bool {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "pub_all_fn_in_test",
+      "pub_all_test.pion",
+      "pub(all) fn check_all(xs : Array[Int]) -> Bool {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "kept_iter_binding",
+      "kept_test.pion",
+      "test \"kept\" {\n  let xs = [1, 2]\n  let it = xs.iter()\n  xs.clear()\n  let _ = it.count()\n}\n",
+      3,
+      15,
+      false,
+    ),
+    (
+      "direct_push_in_cb",
+      "mut_push_test.pion",
+      "fn check_mut(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { xs.push(x); ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "direct_index_assign_in_cb",
+      "mut_idx_test.pion",
+      "fn check_mut(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { xs[0] = x; ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "mbt_compat_blit_nonfirst_arg",
+      "mut_blit_test.pion",
+      "fn check_mut(src : Array[Int], xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { mbt_compat::arr_blit_to(src, xs, 0, 0, 1); ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "direct_root_escape_to_call",
+      "escape_root_test.pion",
+      "fn check_esc(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { ext::mutate(xs); ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "direct_root_indexed_escape_to_call",
+      "escape_idx_test.pion",
+      "fn check_esc(items : Array[Box]) -> Bool {\n  items[0].runs.iter().any(fn(x) { ext::mutate(items[0]); ext::ok(x) })\n}\n",
+      2,
+      17,
+      false,
+    ),
+    (
+      "call_recv_arg_mutated",
+      "call_arg_mut_test.pion",
+      "fn check_arg(xs : Array[Int]) -> Bool {\n  ext::alias(xs).iter().any(fn(x) { xs.push(x); ext::ok(x) })\n}\n",
+      2,
+      18,
+      false,
+    ),
+    (
+      "call_recv_arg_escaped_opaque",
+      "call_arg_esc_test.pion",
+      "fn check_arg(xs : Array[Int]) -> Bool {\n  ext::alias(xs).iter().any(fn(x) { ext::mutate(xs); ext::ok(x) })\n}\n",
+      2,
+      18,
+      false,
+    ),
+    (
+      "call_recv_arg_aliased_in_cb",
+      "call_arg_alias_test.pion",
+      "fn check_arg(xs : Array[Int]) -> Bool {\n  ext::alias(xs).iter().any(fn(x) { let y = xs; y.push(x); ext::ok(x) })\n}\n",
+      2,
+      18,
+      false,
+    ),
+    (
+      "call_recv_arg_custom_mut_method",
+      "call_arg_cmut_test.pion",
+      "fn check_box(b : Box) -> Bool {\n  get_runs(b).iter().any(fn(x) { b.custom_mut(); ext::ok(x) })\n}\n",
+      2,
+      15,
+      false,
+    ),
+    (
+      "ro_first_unwrap_chained_push",
+      "ro_first_mut_test.pion",
+      "fn check_first(items : Array[Box]) -> Bool {\n  items[0].runs.iter().any(fn(x) { items.first().unwrap().runs.push(x); ext::ok(x) })\n}\n",
+      2,
+      17,
+      false,
+    ),
+    (
+      "compat_ref_new_escape",
+      "ref_new_esc_test.pion",
+      "fn check_ref(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { let r = mbt_compat::ref_new(xs); r.val.push(x); ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "compat_arr_get_chained_push",
+      "arr_get_mut_test.pion",
+      "fn check_get(items : Array[Box]) -> Bool {\n  items[0].runs.iter().any(fn(x) { mbt_compat::arr_get(items, 0).runs.push(x); ext::ok(x) })\n}\n",
+      2,
+      17,
+      false,
+    ),
+    (
+      "interp_hole_direct_push",
+      "interp_push_test.pion",
+      "fn check_ip(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { let _ = \"\\{xs.push(x)}\"; ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "interp_hole_opaque_escape",
+      "interp_esc_test.pion",
+      "fn check_ie(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { let _ = \"\\{ext::mutate(xs)}\"; ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "multiline_pub_let_anon_fn",
+      "ml_pub_let_test.pion",
+      "pub let f : (Array[Int]) -> Bool =\nfn(xs) {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      3,
+      6,
+      false,
+    ),
+    (
+      "multiline_priv_let_anon_fn",
+      "ml_priv_let_test.pion",
+      "let f =\nfn(xs : Array[Int]) -> Bool {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      3,
+      6,
+      false,
+    ),
+    (
+      "stored_sibling_closure_capture",
+      "stored_clo_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let bump = fn() { a[2] = 30 }\n  a.iter().each(fn(x) { bump(); ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "local_alias_before_iter",
+      "local_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let b = a\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "tuple_alias_before_iter",
+      "tuple_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let (b, _) = (a, 1)\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "block_expr_alias_before_iter",
+      "block_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let b = { a }\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "if_else_alias_before_iter",
+      "if_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let b = if true { a } else { a }\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "match_arm_alias_before_iter",
+      "match_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let b = match 1 { _ => a }\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "opaque_wrap_alias_before_iter",
+      "wrap_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let h = ext::wrap(a)\n  a.iter().each(fn(x) { ext::touch(h); ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "init_alias_let_a_eq_b",
+      "init_alias_b_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  let a = b\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "init_alias_field_projection",
+      "init_alias_field_test.pion",
+      "test \"t\" {\n  let s = Holder::{ items: [1, 2, 3] }\n  let a = s.items\n  a.iter().each(fn(x) { s.items[0] = 9; ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "init_alias_match_scrutinee",
+      "init_alias_match_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  match Some(b) {\n    Some(a) => a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n    None => ()\n  }\n}\n",
+      4,
+      18,
+      false,
+    ),
+    (
+      "init_alias_transitive_chain",
+      "init_alias_chain_test.pion",
+      "test \"t\" {\n  let c = [1, 2, 3]\n  let b = c\n  let a = b\n  a.iter().each(fn(x) { c[0] = 9; ext::ok(x) })\n}\n",
+      5,
+      5,
+      false,
+    ),
+    (
+      "init_alias_for_in_iterable",
+      "init_alias_forin_test.pion",
+      "test \"t\" {\n  let rows = [[1, 2, 3]]\n  for a in rows {\n    a.iter().each(fn(x) { rows[0][2] = 30; ext::ok(x) })\n  }\n}\n",
+      4,
+      7,
+      false,
+    ),
+    (
+      "match_guard_ext_call_alias",
+      "guard_ext_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let _ = match 0 { _ if ext::wrap(a) => 1, _ => 0 }\n  a.iter().each(fn(x) { ext::touch(); ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "match_guard_ctor_alias",
+      "guard_ctor_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let _ = match 0 { _ if Holder(a) => 1, _ => 0 }\n  a.iter().each(fn(x) { ext::touch(); ext::ok(x) })\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "loop_backedge_alias_after_iter",
+      "loop_back_alias_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  let mut b : Array[Int] = []\n  for round in 0..<2 {\n    a.iter().each(fn(x) { if round == 1 { b[2] = 30 }; ext::ok(x) })\n    b = a\n  }\n}\n",
+      5,
+      7,
+      false,
+    ),
+    (
+      "loop_backedge_escape_after_iter",
+      "loop_back_esc_test.pion",
+      "test \"t\" {\n  let a = [1, 2, 3]\n  for round in 0..<2 {\n    a.iter().each(fn(x) { ext::touch(); ext::ok(x) })\n    ext::register(a)\n  }\n}\n",
+      4,
+      7,
+      false,
+    ),
+    (
+      "local_closure_callee_direct_iter",
+      "local_clo_direct_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  let get = fn() { b }\n  get().iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      9,
+      false,
+    ),
+    (
+      "local_closure_callee_let_init",
+      "local_clo_let_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  let get = fn() { b }\n  let a = get()\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      5,
+      5,
+      false,
+    ),
+    (
+      "local_nested_fn_callee_direct_iter",
+      "local_fn_direct_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  fn get() -> Array[Int] { b }\n  get().iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      9,
+      false,
+    ),
+    (
+      "local_nested_fn_callee_let_init",
+      "local_fn_let_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  fn get() -> Array[Int] { b }\n  let a = get()\n  a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      5,
+      5,
+      false,
+    ),
+    (
+      "indirect_closure_array_call_iter",
+      "indirect_clo_arr_test.pion",
+      "test \"t\" {\n  let b = [1, 2, 3]\n  let fs = [fn() { b }]\n  fs[0]().iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      11,
+      false,
+    ),
+    (
+      "unqualified_pkg_fn_zero_arg_iter",
+      "unqual_pkg_fn_test.pion",
+      "let g_arr = [1, 2, 3]\nfn get_g() -> Array[Int] { g_arr }\ntest \"t\" {\n  get_g().iter().each(fn(x) { g_arr[0] = 9; ext::ok(x) })\n}\n",
+      4,
+      11,
+      false,
+    ),
+    (
+      "proj_array_literal_elem_alias",
+      "proj_arr_lit_test.pion",
+      "test \"t1\" {\n  let b = [1, 2, 3]\n  let a = [b]\n  a[0].iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      4,
+      8,
+      false,
+    ),
+    (
+      "proj_shallow_arr_copy_elem_alias",
+      "proj_copy_test.pion",
+      "test \"t2\" {\n  let rows = [[1, 2, 3]]\n  let a = mbt_compat::arr_copy(rows)\n  a[0].iter().each(fn(x) { rows[0][2] = 30; ext::ok(x) })\n}\n",
+      4,
+      8,
+      false,
+    ),
+    (
+      "proj_push_elem_alias",
+      "proj_push_test.pion",
+      "test \"t3\" {\n  let b = [1, 2, 3]\n  let a : Array[Array[Int]] = []\n  a.push(b)\n  a[0].iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n}\n",
+      5,
+      8,
+      false,
+    ),
+    (
+      "loop_struct_lit_header_backedge_escape",
+      "loop_struct_hdr_test.pion",
+      "test \"t6\" {\n  let a = [1, 2, 3]\n  for x in Holder::{ n: 2 }.range() {\n    a.iter().each(fn(v) { ext::touch(); ext::ok(v) })\n    ext::register(a)\n  }\n}\n",
+      4,
+      7,
+      false,
+    ),
+    (
+      "match_struct_lit_scrutinee_alias",
+      "match_struct_scrut_test.pion",
+      "test \"t7\" {\n  let b = [1, 2, 3]\n  match Box::{ val: Some(b) }.val {\n    Some(a) => a.iter().each(fn(x) { b[2] = 30; ext::ok(x) })\n    None => ()\n  }\n}\n",
+      4,
+      18,
+      false,
+    ),
+    (
+      "loop_shared_ext_let_escape",
+      "loop_shared_ext_test.pion",
+      "test \"t8\" {\n  for round in 0..<2 {\n    let a = ext::get_shared()\n    a.iter().each(fn(x) { ext::touch(); ext::ok(x) })\n    ext::register(a)\n  }\n}\n",
+      4,
+      7,
+      false,
+    ),
+    (
+      "param_closure_callee_in_cb",
+      "param_clo_cb_test.pion",
+      "fn check(xs : Array[Int], mutator : () -> Unit) -> Bool {\n  xs.iter().any(fn(x) { mutator(); ext::ok(x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "param_fn_passed_to_each",
+      "param_fn_each_test.pion",
+      "fn run_all(xs : Array[Int], f : (Int) -> Unit) -> Unit {\n  xs.iter().each(f)\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "param_fn_passed_to_ext_apply",
+      "param_fn_ext_test.pion",
+      "fn run_all(xs : Array[Int], f : (Int) -> Unit) -> Unit {\n  xs.iter().each(fn(x) { ext::apply(f, x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "param_generic_type_t",
+      "param_generic_t_test.pion",
+      "fn run_gen[T](xs : Array[Int], h : T) -> Unit {\n  xs.iter().each(fn(x) { ext::apply(h, x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "param_array_of_closures",
+      "param_arr_fn_test.pion",
+      "fn run_arr(xs : Array[Int], fs : Array[(Int) -> Unit]) -> Unit {\n  xs.iter().each(fn(x) { ext::apply_all(fs, x) })\n}\n",
+      2,
+      6,
+      false,
+    ),
+    (
+      "param_aliased_second_array",
+      "param_alias_arr_test.pion",
+      "fn run_two(a : Array[Int], b : Array[Int]) -> Unit {\n  a.iter().each(fn(x) { ext::mutate(b); ext::ok(x) })\n}\n",
+      2,
+      5,
+      false,
+    ),
+    (
+      "top_level_fn_passed_to_each",
+      "top_fn_each_test.pion",
+      "fn evil(x : Int) -> Unit { ext::touch(x) }\ntest \"t\" {\n  let a = [1, 2, 3]\n  a.iter().each(evil)\n}\n",
+      4,
+      5,
+      false,
+    ),
+    (
+      "param_recv_global_mutated_by_pkg_fn",
+      "param_global_fn_test.pion",
+      "let g : Array[Int] = [1, 2, 3]\nfn bump_g() -> Unit { g[2] = 30 }\nfn run(xs : Array[Int]) -> Unit {\n  xs.iter().each(fn(x) { bump_g(); ext::ok(x) })\n}\n",
+      4,
+      6,
+      false,
+    ),
+    (
+      "param_recv_global_mutated_by_show_impl",
+      "param_global_show_test.pion",
+      "let g : Array[Int] = [1, 2, 3]\nstruct Tag { v : Int }\nfn Tag::to_string(self : Tag) -> String { g[2] = 30; self.v.to_string() }\nfn run(xs : Array[Int]) -> Unit {\n  xs.iter().each(fn(x) { let _ = (Tag::{ v: x }).to_string(); ext::ok(x) })\n}\n",
+      5,
+      6,
+      false,
+    ),
+    (
+      "top_level_global_array",
+      "global_arr_test.pion",
+      "pub let g_arr : Array[Int] = [1, 2]\ntest \"t\" {\n  let _ = g_arr.iter().any(fn(x) { ext::ok(x) })\n}\n",
+      3,
+      17,
+      false,
+    ),
+    (
+      "wrong_col_same_line_iter",
+      "wrong_col_test.pion",
+      "fn check_col(xs : Array[Int]) -> Bool {\n  xs.iter().all(fn(x) { ext::ok(x) })\n}\n",
+      2,
+      20,
+      false,
+    ),
+    (
+      "local_shadow_mbt_compat",
+      "shadow_local_test.pion",
+      "test \"shadow\" {\n  let mbt_compat = 1\n  let xs = ext::make()\n  let _ = xs.iter().any(fn(x) { ext::ok(x) + mbt_compat == 0 })\n}\n",
+      4,
+      14,
+      false,
+    ),
+    (
+      "pkg_shadow_mbt_compat",
+      "shadow_pkg_test.pion",
+      "struct mbt_compat { v : Int }\nfn check_sh(xs : Array[Int]) -> Bool {\n  xs.iter().any(fn(x) { ext::ok(x) })\n}\n",
+      3,
+      6,
+      true,
+    ),
+  ]
+  for c in cases {
+    let (label, rel_path, src, ln, col, pkg_shadow) = c
+    let ts = lex_moonbit(src)
+    let ms = collect_pkg_mutation_summary([ts], [rel_path], [src], empty_pkg_query_types(), Map(), Map())
+    if pkg_shadow {
+      ms.declared_types["mbt_compat"] = true
+    }
+    let diags : Array[Diag] = []
+    let ledger : Array[DriftEntry] = []
+    let mode = stage_b_check_kept_iter_with_summary_mode(
+      Map(),
+      ms,
+      rel_path,
+      src,
+      None,
+      Map(),
+      "Int",
+      ln,
+      col,
+      diags,
+      ledger,
+    )
+    assert_true(mode == 0, "case `" + label + "` must stay fail-closed (mode=0), got " + mode.to_string())
+    assert_true(
+      diags.length() == 1 && diags[0].code == "MBT2PION_ARRAY_ITER_MUTATION",
+      "case `" + label + "` must emit MBT2PION_ARRAY_ITER_MUTATION",
+    )
+  }
+}
+
+test "final4-1c: pure production each/eachi/iter2.each/fold on named receivers keep mode=1 with zero diagnostics" {
+  let prod_cases = [
+    (
+      "prod_iter_each",
+      "pub fn sum_each(xs : Array[Int]) -> Int {\n  let mut s = 0\n  xs.iter().each(fn(x) { s = s + x })\n  s\n}\n",
+      3,
+      6,
+    ),
+    (
+      "prod_iter2_each",
+      "pub fn sum_iter2(xs : Array[Int]) -> Int {\n  let mut s = 0\n  xs.iter2().each(fn(i, x) { s = s + i * 100 + x })\n  s\n}\n",
+      3,
+      6,
+    ),
+    (
+      "prod_iter_eachi",
+      "pub fn sum_eachi(xs : Array[Int]) -> Int {\n  let mut s = 0\n  xs.iter().eachi(fn(i, x) { s = s + i + x })\n  s\n}\n",
+      3,
+      6,
+    ),
+    (
+      "prod_iter_fold_labeled",
+      "pub fn sum_fold(xs : Array[Int]) -> Int {\n  xs.iter().fold(init=0, fn(acc, x) { acc + x })\n}\n",
+      2,
+      6,
+    ),
+    (
+      "prod_iter_fold_pos",
+      "pub fn sum_fold_pos(xs : Array[Int]) -> Int {\n  xs.iter().fold(0, fn(acc : Int, x) { acc + x })\n}\n",
+      2,
+      6,
+    ),
+  ]
+  for pc in prod_cases {
+    let (label, src, ln, col) = pc
+    let ts = lex_moonbit(src)
+    let ms = collect_pkg_mutation_summary([ts], ["prod_cb.pion"], [src], empty_pkg_query_types(), Map(), Map())
+    let diags : Array[Diag] = []
+    let ledger : Array[DriftEntry] = []
+    let mode = stage_b_check_kept_iter_with_summary_mode(
+      Map(),
+      ms,
+      "prod_cb.pion",
+      src,
+      None,
+      Map(),
+      "Int",
+      ln,
+      col,
+      diags,
+      ledger,
+    )
+    assert_true(mode == 1, "pure production case `" + label + "` must return mode=1, got " + mode.to_string())
+    assert_eq(diags.length(), 0)
+  }
+}
+
+test "final4-2: slice_only_pass failure does not starve unrelated __mbt_debug_fmt probes; pure_ro covers slice/debug helpers" {
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_slice_owned"), "__mbt_slice_owned must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_slice_borrow"), "__mbt_slice_borrow must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_slice_ro_join"), "__mbt_slice_ro_join must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_slice_ro_show"), "__mbt_slice_ro_show must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_debug_fmt"), "__mbt_debug_fmt must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_debug_inspect_fmt"), "__mbt_debug_inspect_fmt must be pure_ro")
+  assert_true(ms_is_mbt_compat_pure_ro("__mbt_repr_fmt"), "__mbt_repr_fmt must be pure_ro")
+
+  let src =
+  "fn probe_mix(bad : Bad, name : String) -> String {\n" +
+  "  let _ = mbt_compat::__mbt_slice_owned(bad, 0, 1)\n" +
+  "  mbt_compat::__mbt_debug_fmt(name)\n" +
+  "}\n"
+  let gf = GeneratedFile::{
+    rel_path: "mix_test.pion",
+    content: src,
+    source_file: "mix_wbtest.mbt",
+    anchors: [],
+  }
+  let mock_check = fn(batch : Array[(String, String)]) -> String {
+    let body = batch[0].1
+    if str_has(body, "mbt_slice_owned_probe") {
+      // Simulate `<error>` receiver: `pionc` reports no usable type for `mbt_slice_owned_probe`.
+      "{\"ok\":false,\"diagnostics\":[{\"file\":\"mix_test.pion\",\"line\":2,\"col\":14,\"code\":\"E_TYPE_MISMATCH\",\"message\":\"unknown method `mbt_slice_owned_probe` on type `<error>`\"}]}"
+    } else if str_has(body, "mbt_debug_probe") {
+      let blines = body.split("\n")
+      let col3 = blines[2].index_of("mbt_debug_probe") + 1
+      "{\"ok\":false,\"diagnostics\":[{\"file\":\"mix_test.pion\",\"line\":3,\"col\":" + col3.to_string() + ",\"code\":\"E_TYPE_MISMATCH\",\"message\":\"unknown method `mbt_debug_probe` on type `String`\"}]}"
+    } else {
+      "{\"ok\":true,\"diagnostics\":[]}"
+    }
+  }
+  let diags : Array[Diag] = []
+  let ledger : Array[DriftEntry] = []
+  let (out_files, _, _, _) = run_stage_a5([gf], default_recipes(), mock_check, diags, ledger)
+  let out = out_files[0].content
+  assert_true(
+    !str_has(out, "__mbt_debug_fmt") && str_has(out, "mbt_compat::debug_string(name)"),
+    "stuck __mbt_slice_owned must NOT starve __mbt_debug_fmt lowering in the same file:\n" + out,
+  )
+  let mut has_slice_diag = false
+  for d in diags {
+    if d.code == "MBT2PION_UNDISPOSED_PROBE_SITE" && str_has(d.message, "mbt_slice_owned_probe") {
+      has_slice_diag = true
+    }
+  }
+  assert_true(has_slice_diag, "unresolvable __mbt_slice_owned must still report MBT2PION_UNDISPOSED_PROBE_SITE")
+}
+
+test "final4-3: shadowed bare enum ctor in struct literal field (`field <f> type mismatch in <S>`)" {
+  let src =
+  "let q = Some({ filter: \"mine\", project: All, tag: None })\n" +
+  "let q2 = Some({ filter: \"mine\", project: Some(All), tag: None })\n" +
+  "let q3 = Some({ filter: \"mine\", project })\n"
+  let toks = lex_moonbit(src)
+  let owns = fn(ty : String, ctor : String, has_payload : Bool) -> Bool {
+    if has_payload {
+      false
+    } else if ctor == "All" {
+      ty == "dep::ProjectFilter" || ty == "dep::ChatFilter"
+    } else {
+      false
+    }
+  }
+  // 1. Bare `All` in `project: All`
+  let lines = src.split("\n")
+  let col1 = lines[0].index_of("project:") + 1
+  let d1 = PioncDiag::{
+    code: "E_TYPE_MISMATCH",
+    file: "first_page_test.pion",
+    line: 1,
+    col: col1,
+    message: "field `project` type mismatch in `dep::ListQuery`",
+    expected: "dep::ProjectFilter",
+    found: "dep::ChatFilter",
+    fixit: "",
+  }
+  match rewrite_shadowed_enum_ctor_at(toks, d1, owns) {
+    Some(ed) => {
+      assert_true(ed.repl == "dep::ProjectFilter::All", "expected dep::ProjectFilter::All, got " + ed.repl)
+      assert_true(toks[ed.span_s].raw == "All", "expected span_s token All")
+    }
+    None => assert_true(false, "expected shadowed ctor edit for `project: All`")
+  }
+  // 2. Wrapped `Some(All)` in `project: Some(All)`
+  let col2 = lines[1].index_of("project:") + 1
+  let d2 = PioncDiag::{
+    code: "E_TYPE_MISMATCH",
+    file: "first_page_test.pion",
+    line: 2,
+    col: col2,
+    message: "field `project` type mismatch in `dep::ListQuery`",
+    expected: "Option[dep::ProjectFilter]",
+    found: "Option[dep::ChatFilter]",
+    fixit: "",
+  }
+  match rewrite_shadowed_enum_ctor_at(toks, d2, owns) {
+    Some(ed) => {
+      assert_true(ed.repl == "dep::ProjectFilter::All", "expected dep::ProjectFilter::All, got " + ed.repl)
+      assert_true(toks[ed.span_s].raw == "All", "expected span_s token All")
+    }
+    None => assert_true(false, "expected shadowed ctor edit for `project: Some(All)`")
+  }
+  // 3. Punned field `{ project }` must fail closed (None)
+  let col3 = lines[2].index_of("project }") + 1
+  let d3 = PioncDiag::{
+    code: "E_TYPE_MISMATCH",
+    file: "first_page_test.pion",
+    line: 3,
+    col: col3,
+    message: "field `project` type mismatch in `dep::ListQuery`",
+    expected: "dep::ProjectFilter",
+    found: "dep::ChatFilter",
+    fixit: "",
+  }
+  assert_true(
+    rewrite_shadowed_enum_ctor_at(toks, d3, owns) is None,
+    "punned struct field `{ project }` must fail closed",
+  )
+  // 4. Mismatched field name in message must fail closed (None)
+  let d4 = PioncDiag::{
+    code: "E_TYPE_MISMATCH",
+    file: "first_page_test.pion",
+    line: 1,
+    col: col1,
+    message: "field `other` type mismatch in `dep::ListQuery`",
+    expected: "dep::ProjectFilter",
+    found: "dep::ChatFilter",
+    fixit: "",
+  }
+  assert_true(
+    rewrite_shadowed_enum_ctor_at(toks, d4, owns) is None,
+    "mismatched field name must fail closed",
+  )
+}
+
+test "final4-4: annotated tuple-array literal lowers LHS type annotation and RHS closures atomically, failing closed on mismatches" {
+  let src =
+  "suberror MyErr { Boom }\n" +
+  "fn press(t : Int, label : String) -> Unit raise {\n" +
+  "  if t < 0 { fail(label) }\n" +
+  "}\n" +
+  "fn run_case(w : Int, act : (Int) -> Unit raise) -> Int raise {\n" +
+  "  act(w)\n" +
+  "  w\n" +
+  "}\n" +
+  "fn run_err_ret(w : Int, act : (Int) -> Error raise) -> Error raise {\n" +
+  "  act(w)\n" +
+  "}\n" +
+  "fn run_curried(w : Int, act : (Int) -> (Int) -> Unit raise) -> Int raise {\n" +
+  "  let _ = act(w)\n" +
+  "  w\n" +
+  "}\n" +
+  "fn existing_act(_t : Int) -> Unit { () }\n" +
+  "fn sink_arr(_x : Array[(String, Int, (Int) -> Unit raise)]) -> Unit { () }\n" +
+  "test \"keep_catch\" {\n" +
+  "  try {\n" +
+  "    let _ = run_case(1, fn(t) { press(t, \"ok\") })\n" +
+  "    let _ = run_err_ret(1, fn(_t) { Failure(\"e\") })\n" +
+  "    let _ = run_curried(1, fn(_t) { fn(_u) { () } })\n" +
+  "  } catch { _ => () }\n" +
+  "}\n" +
+  "test \"annotated_tuple_array_positive\" {\n" +
+  "  let cases : Array[(String, Int, (Int) -> Unit raise, String)] = [\n" +
+  "    (\"first\", 1, fn(t) { press(t, \"go\") }, \"done\"),\n" +
+  "    (\"second\", 2, fn(_t) { () }, \"idle\"),\n" +
+  "  ]\n" +
+  "  for c in cases {\n" +
+  "    let _ = run_case(c.1, c.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_error_ret_rewrite\" {\n" +
+  "  let err_cases : Array[(String, Int, (Int) -> Error raise)] = [\n" +
+  "    (\"er\", 1, fn(_t) { Failure(\"x\") }),\n" +
+  "  ]\n" +
+  "  for ec in err_cases {\n" +
+  "    let _ = run_err_ret(ec.1, ec.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_multi_slot_mixed\" {\n" +
+  "  let mixed : Array[(String, (Int) -> Unit raise, (Int) -> String raise)] = [\n" +
+  "    (\"m\", fn(mx_ok) { press(mx_ok, \"ok\") }, fn(_mx_no) { \"s\" }),\n" +
+  "  ]\n" +
+  "  for mc in mixed {\n" +
+  "    let _ = run_case(1, mc.1)\n" +
+  "    let _ = (mc.2)(1)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_mismatch_ret_fail_closed\" {\n" +
+  "  let bad_ret : Array[(String, Int, (Int) -> String raise)] = [\n" +
+  "    (\"br_tag\", 1, fn(_br_t) { \"x\" }),\n" +
+  "  ]\n" +
+  "  for br in bad_ret {\n" +
+  "    let _ = run_case(br.1, br.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_curried_fn_fail_closed\" {\n" +
+  "  let bad_cur : Array[(String, Int, (Int) -> (Int) -> Unit raise)] = [\n" +
+  "    (\"cur_tag\", 1, fn(_cur_t) { fn(_u) { () } }),\n" +
+  "  ]\n" +
+  "  for bc in bad_cur {\n" +
+  "    let _ = run_curried(bc.1, bc.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_nested_raise_fail_closed\" {\n" +
+  "  let bad_nest : Array[(String, Int, ((Int) -> Unit raise) -> Unit raise)] = [\n" +
+  "    (\"nest_tag\", 1, fn(_nf) { () }),\n" +
+  "  ]\n" +
+  "  for bn0 in bad_nest {\n" +
+  "    let _ = run_case(bn0.1, bn0.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_no_raise_fail_closed\" {\n" +
+  "  let bad_nr : Array[(String, Int, (Int) -> Unit)] = [\n" +
+  "    (\"nr_tag\", 1, fn(_nr_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for bn in bad_nr {\n" +
+  "    let _ = run_case(bn.1, bn.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_typed_raise_fail_closed\" {\n" +
+  "  let bad_tr : Array[(String, Int, (Int) -> Unit raise MyErr)] = [\n" +
+  "    (\"tr_tag\", 1, fn(_tr_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for bt in bad_tr {\n" +
+  "    let _ = run_case(bt.1, bt.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_hetero_rhs_fail_closed\" {\n" +
+  "  let bad_het : Array[(String, Int, (Int) -> Unit raise)] = [\n" +
+  "    (\"het_tag\", 1, fn(_het_t : Int) -> Unit { () }),\n" +
+  "    (\"b\", 2, existing_act),\n" +
+  "  ]\n" +
+  "  for bh in bad_het {\n" +
+  "    let _ = run_case(bh.1, bh.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"annotated_mut_and_escape_fail_closed\" {\n" +
+  "  let mut bad_mut : Array[(String, Int, (Int) -> Unit raise)] = [\n" +
+  "    (\"mut_tag\", 1, fn(_mut_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for bm in bad_mut {\n" +
+  "    let _ = run_case(bm.1, bm.2)\n" +
+  "  }\n" +
+  "  let bad_esc : Array[(String, Int, (Int) -> Unit raise)] = [\n" +
+  "    (\"esc_tag\", 1, fn(_esc_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  sink_arr(bad_esc)\n" +
+  "  for be in bad_esc {\n" +
+  "    let _ = run_case(be.1, be.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "pub fn pub_annotated_fail_closed() -> Unit {\n" +
+  "  let pub_cases : Array[(String, Int, (Int) -> Unit raise)] = [\n" +
+  "    (\"pub_tag\", 1, fn(_pub_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for pc in pub_cases {\n" +
+  "    let _ = run_case(pc.1, pc.2)\n" +
+  "  }\n" +
+  "}\n"
+  let opts = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "pkg",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let noop_check = fn(_ : Array[(String, String)]) -> String { "{\"diagnostics\":[]}" }
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "ann_ho_wbtest.mbt", content: src, is_test: true }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  let out = res.files[0].content
+  assert_true(
+    str_has(out, "let cases : Array[(String, Int, (Int) -> Result[Unit, MbtFailure], String)] = ["),
+    "positive annotated tuple-array LHS must rewrite slot 2 to Result[Unit, MbtFailure]:\n" + out,
+  )
+  assert_true(
+    str_has(out, "(\"first\", 1, fn(t) -> Result[Unit, MbtFailure]") &&
+    str_has(out, "(\"second\", 2, fn(_t) -> Result[Unit, MbtFailure]"),
+    "positive annotated tuple-array RHS closures must lower to Result[Unit, MbtFailure]:\n" + out,
+  )
+  assert_true(
+    str_has(out, "let err_cases : Array[(String, Int, (Int) -> Result[MbtFailure, MbtFailure])] = [") &&
+    str_has(out, "(\"er\", 1, fn(_t) { if false { return Err(MbtFailure::Failure(\"\")) }; Ok({"),
+    "Error return type in annotated tuple-array must rewrite LHS to Result[MbtFailure, MbtFailure] and lower RHS closure:\n" + out,
+  )
+  assert_true(
+    str_has(out, "let mixed : Array[(String, (Int) -> Result[Unit, MbtFailure], (Int) -> String)] = [") &&
+    str_has(out, "fn(mx_ok) -> Result[Unit, MbtFailure]") &&
+    str_has(out, "fn(_mx_no) { \"s\" }"),
+    "multi-slot mixed tuple-array must lower ONLY matched slot 1 in LHS & RHS while leaving slot 2 unlowered:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_ret : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"br_tag\", 1, fn(_br_t) { \"x\" })"),
+    "mismatched return type annotation must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_cur : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"cur_tag\", 1, fn(_cur_t) { fn(_u) { () } })"),
+    "curried fn type `(Int) -> (Int) -> Unit raise` must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_nest : Array[(String, Int, ((Int) -> Unit) -> Result[") &&
+    str_has(out, "(\"nest_tag\", 1, fn(_nf) { () })"),
+    "nested raise in fn param type must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_nr : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"nr_tag\", 1, fn(_nr_t : Int) -> Unit { () })"),
+    "non-raise annotation slot must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_tr : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"tr_tag\", 1, fn(_tr_t : Int) -> Unit { () })"),
+    "typed raise MyErr annotation slot must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_het : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"het_tag\", 1, fn(_het_t : Int) -> Unit { () })"),
+    "heterogeneous RHS must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let mut bad_mut : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"mut_tag\", 1, fn(_mut_t : Int) -> Unit { () })"),
+    "mutable annotated tuple-array must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let bad_esc : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"esc_tag\", 1, fn(_esc_t : Int) -> Unit { () })"),
+    "escaped annotated tuple-array must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+  assert_true(
+    !str_has(out, "let pub_cases : Array[(String, Int, (Int) -> Result[") &&
+    str_has(out, "(\"pub_tag\", 1, fn(_pub_t : Int) -> Unit { () })"),
+    "pub fn annotated tuple-array must keep BOTH LHS and RHS fail-closed:\n" + out,
+  )
+
+  // Production file (`is_test: false`) must stay completely fail-closed.
+  let prod_src =
+  "fn prod_run(w : Int, act : (Int) -> Unit raise) -> Int raise { act(w); w }\n" +
+  "fn prod_driver() -> Unit raise {\n" +
+  "  let pcases : Array[(String, Int, (Int) -> Unit raise)] = [\n" +
+  "    (\"prod_tag\", 1, fn(_pt : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for pc in pcases {\n" +
+  "    let _ = prod_run(pc.1, pc.2)\n" +
+  "  }\n" +
+  "}\n"
+  let prod_res = transpile_package(
+    [SourceFile::{ rel_path: "prod_ho.mbt", content: prod_src, is_test: false }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  let pout = prod_res.files[0].content
+  assert_true(
+    !str_has(pout, "let pcases : Array[(String, Int, (Int) -> Result[") &&
+    str_has(pout, "(\"prod_tag\", 1, fn(_pt : Int) -> Unit { () })"),
+    "production file annotated tuple-array must stay fail-closed:\n" + pout,
+  )
+}
