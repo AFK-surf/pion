@@ -632,6 +632,18 @@ emitins(Ins i, E *e)
 			goto Table;
 		}
 		break;
+	case Oxcmp:
+		if (!KBASE(i.cls) && rtype(i.arg[0]) == RCon && isreg(i.arg[1])
+		&& i.arg[1].val < XMM0) {
+			con = &e->fn->con[i.arg[0].val];
+			if (con->type == CBits
+			&& (KWIDE(i.cls) ? con->bits.i
+				: (int64_t)(int32_t)(uint32_t)con->bits.i) == 0) {
+				emitf("test%k %1, %1", &i, e);
+				break;
+			}
+		}
+		goto Table;
 	case Ocall:
 		/* calls simply have a weird syntax in AT&T
 		 * assembly... */
@@ -686,6 +698,110 @@ emitins(Ins i, E *e)
 		}
 		break;
 	}
+}
+
+/* Intrablock arithmetic-FLAGS liveness matching amd64/elf.c and
+ * tests/lean/proofs/QbeX86ZeroLea.lean. */
+static int
+flags_dead_before(Ins *i, int after)
+{
+	switch (i->op) {
+	case Ocall: case Oxcmp: case Oxtest:
+		return 1;
+	case Oadd: case Osub: case Oand: case Oor: case Oxor:
+		return !KBASE(i->cls) || after;
+	case Onop: case Odbgloc: case Ocopy: case Oaddr:
+		return after;
+	default:
+		return (isload(i->op) || isstore(i->op)) ? after : 0;
+	}
+}
+
+static int
+emit_zero_idiom(Ins *i, E *e)
+{
+	Con *c;
+
+	if (i->op != Ocopy || KBASE(i->cls) || req(i->to, R) || !isreg(i->to)
+	|| i->to.val >= XMM0 || rtype(i->arg[0]) != RCon)
+		return 0;
+	c = &e->fn->con[i->arg[0].val];
+	if (c->type != CBits || c->bits.i != 0)
+		return 0;
+	fprintf(e->f, "\txorl %%%s, %%%s\n",
+		rname[i->to.val][SWord], rname[i->to.val][SWord]);
+	return 1;
+}
+
+static int
+emit_lea_add(Ins *i, E *e)
+{
+	Ref a, v;
+	int64_t disp;
+	int sz;
+
+	if (i->op != Oadd || KBASE(i->cls) || req(i->to, R) || !isreg(i->to)
+	|| i->to.val >= XMM0 || req(i->to, i->arg[0]) || req(i->to, i->arg[1]))
+		return 0;
+	a = i->arg[0];
+	v = i->arg[1];
+	if (!isreg(a)) {
+		a = i->arg[1];
+		v = i->arg[0];
+	}
+	if (!isreg(a) || a.val >= XMM0)
+		return 0;
+	sz = KWIDE(i->cls) ? SLong : SWord;
+	if (isreg(v)) {
+		if (v.val >= XMM0 || (req(a, TMP(RSP)) && req(v, TMP(RSP))))
+			return 0;
+		if (req(v, TMP(RSP))) {
+			v = a;
+			a = TMP(RSP);
+		}
+		fprintf(e->f, "\tlea%c (%%%s,%%%s), %%%s\n",
+			KWIDE(i->cls) ? 'q' : 'l',
+			rname[a.val][SLong], rname[v.val][SLong], rname[i->to.val][sz]);
+		return 1;
+	}
+	if (rtype(v) == RCon && e->fn->con[v.val].type == CBits) {
+		disp = e->fn->con[v.val].bits.i;
+		if (!KWIDE(i->cls))
+			disp = (int64_t)(int32_t)(uint32_t)disp;
+		if (disp < INT32_MIN || disp > INT32_MAX)
+			return 0;
+		if (disp == 0)
+			fprintf(e->f, "\tlea%c (%%%s), %%%s\n",
+				KWIDE(i->cls) ? 'q' : 'l',
+				rname[a.val][SLong], rname[i->to.val][sz]);
+		else
+			fprintf(e->f, "\tlea%c %"PRId64"(%%%s), %%%s\n",
+				KWIDE(i->cls) ? 'q' : 'l',
+				disp, rname[a.val][SLong], rname[i->to.val][sz]);
+		return 1;
+	}
+	return 0;
+}
+
+static void
+emitblk(Blk *b, E *e)
+{
+	uint8_t sbuf[256];
+	uint8_t *dead;
+	uint n;
+
+	dead = b->nins < sizeof sbuf ? sbuf : emalloc(b->nins + 1);
+	dead[b->nins] = (b->jmp.type == Jret0 || b->jmp.type == Jhlt);
+	for (n = b->nins; n > 0; n--)
+		dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
+	for (n = 0; n < b->nins; n++) {
+		if (dead[n+1] && (emit_zero_idiom(&b->ins[n], e)
+		|| emit_lea_add(&b->ins[n], e)))
+			continue;
+		emitins(b->ins[n], e);
+	}
+	if (dead != sbuf)
+		free(dead);
 }
 
 static void
@@ -761,7 +877,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 	};
 	static int id0;
 	Blk *b, *s;
-	Ins *i, itmp;
+	Ins itmp;
 	int *r, c, o, n, lbl;
 	uint p;
 	E *e;
@@ -801,8 +917,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		}
 		e->grouped_cvt = amd64_grouped_cvt(b);
-		for (i=b->ins; i!=&b->ins[b->nins]; i++)
-			emitins(*i, e);
+		emitblk(b, e);
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:
@@ -1077,7 +1192,6 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 	};
 	static int id0;
 	Blk *b, *s;
-	Ins *i;
 	int c, n, lbl;
 	E *e;
 
@@ -1092,8 +1206,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		/* e->grouped_cvt stays 0: amd64_win keeps its scalar
 		 * conversions unchanged. */
-		for (i=b->ins; i!=&b->ins[b->nins]; i++)
-			emitins(*i, e);
+		emitblk(b, e);
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:
