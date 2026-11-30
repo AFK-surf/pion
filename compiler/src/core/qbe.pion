@@ -8984,9 +8984,11 @@ fn qbe_args_may_mutate_locals(g : QbeGen, args : Array[Expr]) -> Bool {
 ///|
 /// Resolve a non-shadowed, immutable top-level `let` global (`consts`) whose
 /// runtime storage is a module global heap pointer slot (`$pion_const_*`).
-/// Top-level `let` bindings in Pion are initialized once before `main` and
-/// never reassigned or released during process lifetime, so borrowing their
-/// heap pointer without `pion_rc_inc` / `pion_rc_dec` is always sound.
+/// Only the top-level binding itself is initialized once before `main` and
+/// never reassigned or released during process lifetime; interior `mut` struct
+/// fields and mutable `Array`/`FixedArray` elements can still be overwritten
+/// and freed by calls, so callers must only borrow interior values across
+/// other expressions/calls when they are immutable fields or `ImmArray` elements.
 fn qbe_lookup_const_borrow(g : QbeGen, name : String) -> Option[(String, Ty)] {
   if qbe_lookup_local(g, name) is Some(_) {
     return None
@@ -9127,6 +9129,11 @@ fn qbe_try_emit_borrowed_arr_elem(
 }
 
 ///|
+/// Immediate-consumption-only place borrow check: may accept `mut` struct fields
+/// and mutable global/local `Array`/`FixedArray` elements because every caller
+/// (`EField` field load and `EField(...).length()`) consumes the returned pointer
+/// immediately in straight-line code with zero intervening expressions or calls.
+/// Never use this helper for borrows that must stay alive across sibling args/calls.
 fn qbe_can_borrow_place(g : QbeGen, e : Expr) -> Option[Ty] {
   match e {
     EIdent(lname, _) =>
@@ -41415,7 +41422,10 @@ fn qbe_emit_method_call_dispatch(
           args[0],
           Some(TString),
           args_pure,
-          args_pure && qbe_loop_has_no_calls_expr(g, args[0]),
+          args_pure &&
+            qbe_loop_has_no_calls_expr(g, args[0]) &&
+            qbe_loop_has_no_calls_expr(g, args[1]) &&
+            qbe_loop_has_no_calls_expr(g, args[2]),
         )
         let sv = sa.qv
         let start_v = qbe_emit_expr(g, args[1], Some(TInt))
@@ -42716,6 +42726,9 @@ fn qbe_emit_method_call_dispatch(
       if qbe_is_vmap_key_ty(g, kty) {
         let m = qbe_ensure_vmap_fns(g, kty, vty)
         if method_name == "set" {
+          // VMap key fields are all hashable scalars loaded into registers
+          // inside qbe_emit_vmap_key_args before args[1] runs (matching
+          // m[k] = rhs), so key borrowing does not extend across args[1].
           let vka = qbe_emit_vmap_key_args(g, args[0], kty, args_pure)
           let va = qbe_emit_arg_maybe_borrow_ext(
             g,
@@ -42844,7 +42857,9 @@ fn qbe_emit_method_call_dispatch(
           args[0],
           Some(kty),
           args_pure,
-          args_pure && qbe_loop_has_no_calls_expr(g, args[0]),
+          args_pure &&
+            qbe_loop_has_no_calls_expr(g, args[0]) &&
+            qbe_loop_has_no_calls_expr(g, args[1]),
         )
         let v_exits = qbe_expr_may_early_exit(g, args[1])
         let k_guards = QbeArgGuards::{ exits: [v_exits], slots: [], stores: [] }
