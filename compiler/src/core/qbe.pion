@@ -9247,7 +9247,22 @@ fn qbe_try_emit_borrowed_immut_field_chain(
   g : QbeGen,
   e : Expr,
 ) -> Option[QbeVal] {
-  if (g.j2_disable_mask & 2) != 0 {
+  qbe_try_emit_borrowed_field_chain_ext(g, e, false)
+}
+
+///|
+/// Borrow an arbitrary-depth struct/tuple field chain `root.f1.f2...` (depth >= 2).
+/// When `allow_mut_fields` is false, every struct field on the chain must be non-`mut`
+/// and `root` must be owned or chase to a known non-mut owner slot.
+/// When `allow_mut_fields` is true (no intervening calls or mutations between load and
+/// immediate read, e.g. `EIs` scrutinee or comparison operand), mutable struct fields
+/// and borrowed roots are also eligible.
+fn qbe_try_emit_borrowed_field_chain_ext(
+  g : QbeGen,
+  e : Expr,
+  allow_mut_fields : Bool,
+) -> Option[QbeVal] {
+  if !allow_mut_fields && (g.j2_disable_mask & 2) != 0 {
     return None
   }
   let fields : Array[String] = []
@@ -9259,16 +9274,21 @@ fn qbe_try_emit_borrowed_immut_field_chain(
     Some(l) => l
     None => return None
   }
-  if loc.is_cell || loc.ref_slot != "" || g.mut_local_slots.contains(loc.slot) {
+  if loc.is_cell {
     return None
   }
-  if !loc.owned {
-    match g.borrow_owner_slot.get(loc.slot) {
-      Some(os) =>
-        if g.mut_local_slots.contains(os) {
-          return None
-        }
-      None => return None
+  if !allow_mut_fields {
+    if loc.ref_slot != "" || g.mut_local_slots.contains(loc.slot) {
+      return None
+    }
+    if !loc.owned {
+      match g.borrow_owner_slot.get(loc.slot) {
+        Some(os) =>
+          if g.mut_local_slots.contains(os) {
+            return None
+          }
+        None => return None
+      }
     }
   }
   let mut cur_ty = subst_ty(loc.ty, g.cur_type_subst)
@@ -9285,7 +9305,7 @@ fn qbe_try_emit_borrowed_immut_field_chain(
             let mut found = false
             while fi < sinfo.field_names.length() {
               if sinfo.field_names[fi] == fname {
-                if sinfo.field_muts[fi] {
+                if !allow_mut_fields && sinfo.field_muts[fi] {
                   return None
                 }
                 offsets.push(fi * 8)
@@ -9304,6 +9324,14 @@ fn qbe_try_emit_borrowed_immut_field_chain(
           }
           None => return None
         }
+      TTuple(elems) => {
+        let tidx = parse_tuple_index(fname)
+        if tidx < 0 || tidx >= elems.length() {
+          return None
+        }
+        offsets.push(tidx * 8)
+        cur_ty = subst_ty(elems[tidx], g.cur_type_subst)
+      }
       _ => return None
     }
     k = k + 1
@@ -9442,6 +9470,18 @@ fn qbe_emit_arg_maybe_borrow_ext(
                   }
                   None => ()
                 }
+              TTuple(elems) => {
+                let tidx = parse_tuple_index(fname)
+                if tidx >= 0 && tidx < elems.length() {
+                  let fty = subst_ty(elems[tidx], g.cur_type_subst)
+                  let obj_p = qbe_tmp(g)
+                  let fp = qbe_tmp(g)
+                  qbe_emit3(g, obj_p, " =l loadl ", loc.slot)
+                  qbe_emit5(g, fp, " =l add ", obj_p, ", ", (tidx * 8).to_string())
+                  let fv = qbe_load_heap_slot(g, fp, fty)
+                  return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
+                }
+              }
               _ => ()
             }
             }
@@ -9506,7 +9546,7 @@ fn qbe_emit_arg_maybe_borrow_ext(
         }
       EField(EField(_, _, _), _, _) =>
         if !expect_dyn {
-          match qbe_try_emit_borrowed_immut_field_chain(g, arg) {
+          match qbe_try_emit_borrowed_field_chain_ext(g, arg, can_borrow_arr_field) {
             Some(fv) => return QbeArgVal::{ qv: fv, borrowed: true }
             None => ()
           }
@@ -14828,12 +14868,25 @@ fn qbe_scan_fw_expr(
         !qbe_is_primitive_or_str_lit(l) &&
         !qbe_is_primitive_or_str_lit(r) &&
         qbe_has_any_custom_eq(g) {
-        let eq_may_custom = if is_cur_fn &&
+        let mut eq_may_custom = true
+        match cur_tc.let_infer.get(sk + "#eq_op") {
+          Some(raw_eq_ty) => {
+            let eq_ty = if norm_pkg != "" {
+              qualify_imported_ty(norm_pkg, raw_eq_ty)
+            } else {
+              raw_eq_ty
+            }
+            if !qbe_ty_has_error(eq_ty) && !qbe_ty_has_param(eq_ty) {
+              eq_may_custom = qbe_ty_has_custom_eq_resolved(g, eq_ty, Map([]), 0)
+            }
+          }
+          None => ()
+        }
+        if eq_may_custom &&
+          is_cur_fn &&
           !qbe_expr_has_local_or_bound(l, bound_names) &&
           !qbe_expr_has_local_or_bound(r, bound_names) {
-          qbe_eq_op_may_call_custom(g, l, r, qbe_hints_new())
-        } else {
-          true
+          eq_may_custom = qbe_eq_op_may_call_custom(g, l, r, qbe_hints_new())
         }
         if eq_may_custom {
           acc.writes_any = true
@@ -14872,25 +14925,41 @@ fn qbe_scan_fw_expr(
         return
       }
       if qbe_has_any_custom_eq(g) {
-        let index_safe = if is_cur_fn && !qbe_expr_has_local_or_bound(l, bound_names) {
-          match qbe_probe_expr_ty(g, l) {
-            Some(raw_ty) =>
-              match subst_ty(raw_ty, g.cur_type_subst) {
-                TArray(_)
-                | TFixedArray(_)
-                | TImmArray(_)
-                | TString
-                | TStrView
-                | TBytes
-                | TBytesView => true
-                _ => false
-              }
-            None => false
-          }
-        } else {
-          match r {
-            EInt(_, _) => true
-            _ => false
+        let mut index_safe = match cur_tc.let_infer.get(sk + "#idx_obj") {
+          Some(raw_ty) =>
+            match raw_ty {
+              TArray(_)
+              | TFixedArray(_)
+              | TImmArray(_)
+              | TString
+              | TStrView
+              | TBytes
+              | TBytesView => true
+              _ => false
+            }
+          None => false
+        }
+        if !index_safe {
+          index_safe = if is_cur_fn && !qbe_expr_has_local_or_bound(l, bound_names) {
+            match qbe_probe_expr_ty(g, l) {
+              Some(raw_ty) =>
+                match subst_ty(raw_ty, g.cur_type_subst) {
+                  TArray(_)
+                  | TFixedArray(_)
+                  | TImmArray(_)
+                  | TString
+                  | TStrView
+                  | TBytes
+                  | TBytesView => true
+                  _ => false
+                }
+              None => false
+            }
+          } else {
+            match r {
+              EInt(_, _) => true
+              _ => false
+            }
           }
         }
         if !index_safe {
@@ -15241,9 +15310,19 @@ fn qbe_scan_fw_stmt(
       }
       qbe_scan_fw_stmts(g, norm_pkg, cur_tc, body, 0, loop_bounds, is_cur_fn, acc)
     }
-    SForIn(_, _, _, _, _) => {
-      acc.writes_any = true
-      acc.mutates_any_array = true
+    SForIn(idx_v, elem_v, iter_e, body, _) => {
+      qbe_scan_fw_expr(g, norm_pkg, cur_tc, iter_e, bound_names, is_cur_fn, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
+      let loop_bounds = qbe_copy_str_bool_map(bound_names)
+      if idx_v != "" && idx_v != "_" {
+        loop_bounds.set(idx_v, true)
+      }
+      if elem_v != "" && elem_v != "_" {
+        loop_bounds.set(elem_v, true)
+      }
+      qbe_scan_fw_stmts(g, norm_pkg, cur_tc, body, 0, loop_bounds, is_cur_fn, acc)
     }
     SReturn(opt, _) =>
       match opt {
@@ -34964,7 +35043,7 @@ fn qbe_ty_has_custom_eq_resolved(
       }
       visited.set(key, true)
       match qbe_lookup_struct_info(g, sname) {
-        None => false
+        None => true
         Some(sinfo) => {
           let subst = make_subst(sinfo.decl.type_params, sargs)
           let mut fi = 0
@@ -34994,7 +35073,7 @@ fn qbe_ty_has_custom_eq_resolved(
       }
       visited.set(key, true)
       match qbe_lookup_enum_info(g, ename) {
-        None => false
+        None => true
         Some(einfo) => {
           let subst = make_subst(einfo.decl.type_params, eargs)
           let mut vi = 0
@@ -43777,14 +43856,21 @@ fn qbe_emit_cond_branch_bind(
           None => false
         }
         if !qbe_try_emit_scalar_is_branch(g, scrut, pat, next_true, cur_fail, pod_bind_ok) {
-          let sv = qbe_emit_expr(g, scrut, None)
+          let sc_no_assign = !qbe_expr_has_assign(scrut)
+          let sc_no_calls = sc_no_assign && qbe_loop_has_no_calls_expr(g, scrut)
+          let sa = qbe_emit_arg_maybe_borrow_ext(g, scrut, None, sc_no_assign, sc_no_calls)
+          let sv = sa.qv
           let l_pfail = qbe_lbl(g, "is_f")
           qbe_emit_pat_test(g, pat, sv.reg, sv.ty, l_pfail)
           qbe_emit_pat_bind(g, pat, sv.reg, sv.ty, false, EUnit(sp))
-          qbe_rc_dec(g, sv.reg, sv.ty)
+          if !sa.borrowed {
+            qbe_rc_dec(g, sv.reg, sv.ty)
+          }
           qbe_emit_term(g, "jmp " + next_true)
           qbe_emit_lbl(g, l_pfail)
-          qbe_rc_dec(g, sv.reg, sv.ty)
+          if !sa.borrowed {
+            qbe_rc_dec(g, sv.reg, sv.ty)
+          }
           qbe_emit_term(g, "jmp " + cur_fail)
         }
       }
@@ -45221,6 +45307,14 @@ fn qbe_peek_expr_ty(g : QbeGen, e : Expr) -> Option[Ty] {
             }
             None => None
           }
+        Some(TTuple(elems)) => {
+          let tidx = parse_tuple_index(fname)
+          if tidx >= 0 && tidx < elems.length() {
+            Some(elems[tidx])
+          } else {
+            None
+          }
+        }
         _ => None
       }
     EMove(inner, _) => qbe_peek_expr_ty(g, inner)
@@ -45723,6 +45817,14 @@ fn qbe_probe_expr_ty_with(
             }
             None => None
           }
+        Some(TTuple(elems)) => {
+          let tidx = parse_tuple_index(fname)
+          if tidx >= 0 && tidx < elems.length() {
+            Some(elems[tidx])
+          } else {
+            None
+          }
+        }
         _ => None
       }
     EArrayLit(elems, _) => {
@@ -53372,17 +53474,24 @@ fn qbe_emit_expr_inner(
         Some(qv) => return qv
         None => ()
       }
-      let sv = qbe_emit_expr(g, scrut, None)
+      let sc_no_assign = !qbe_expr_has_assign(scrut)
+      let sc_no_calls = sc_no_assign && qbe_loop_has_no_calls_expr(g, scrut)
+      let sa = qbe_emit_arg_maybe_borrow_ext(g, scrut, None, sc_no_assign, sc_no_calls)
+      let sv = sa.qv
       let res_slot = qbe_alloc_slot(g)
       let l_fail = qbe_lbl(g, "isv_f")
       let l_end = qbe_lbl(g, "isv_e")
       qbe_emit_pat_test(g, pat, sv.reg, sv.ty, l_fail)
       qbe_emit(g, "storel 1, " + res_slot)
-      qbe_rc_dec(g, sv.reg, sv.ty)
+      if !sa.borrowed {
+        qbe_rc_dec(g, sv.reg, sv.ty)
+      }
       qbe_emit_term(g, "jmp " + l_end)
       qbe_emit_lbl(g, l_fail)
       qbe_emit(g, "storel 0, " + res_slot)
-      qbe_rc_dec(g, sv.reg, sv.ty)
+      if !sa.borrowed {
+        qbe_rc_dec(g, sv.reg, sv.ty)
+      }
       qbe_emit_term(g, "jmp " + l_end)
       qbe_emit_lbl(g, l_end)
       let r = qbe_tmp(g)
@@ -54719,13 +54828,42 @@ fn qbe_expr_has_any_mut_call(g : QbeGen, e : Expr) -> Bool {
     EMutArg(_, _) => true
     EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ENamedArg(_, _, inner, _) =>
       qbe_expr_has_any_mut_call(g, inner)
-    EBinary(op, l, r, _) =>
-      ((op == "==" || op == "!=") &&
-      !qbe_is_primitive_or_str_lit(l) &&
-      !qbe_is_primitive_or_str_lit(r) &&
-      qbe_has_any_custom_eq(g)) ||
+    EBinary(op, l, r, bin_sp) => {
+      let eq_mut = if (op == "==" || op == "!=") &&
+        !qbe_is_primitive_or_str_lit(l) &&
+        !qbe_is_primitive_or_str_lit(r) &&
+        qbe_has_any_custom_eq(g) {
+        let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+        let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+        let mut resolved_eq = false
+        let mut may_c = true
+        match cur_tc.let_infer.get(span_key(bin_sp) + "#eq_op") {
+          Some(raw_eq_ty) => {
+            let eq_ty = if norm_pkg != "" {
+              qualify_imported_ty(norm_pkg, raw_eq_ty)
+            } else {
+              raw_eq_ty
+            }
+            let sub_eq = subst_ty(eq_ty, g.cur_type_subst)
+            if !qbe_ty_has_error(sub_eq) && !qbe_ty_has_param(sub_eq) {
+              resolved_eq = true
+              may_c = qbe_ty_has_custom_eq_resolved(g, sub_eq, Map([]), 0)
+            }
+          }
+          None => ()
+        }
+        if resolved_eq {
+          may_c
+        } else {
+          qbe_eq_op_may_call_custom(g, l, r, qbe_hints_new())
+        }
+      } else {
+        false
+      }
+      eq_mut ||
       qbe_expr_has_any_mut_call(g, l) ||
       qbe_expr_has_any_mut_call(g, r)
+    }
     EIndex(l, r, _) =>
       qbe_expr_has_any_mut_call(g, l) || qbe_expr_has_any_mut_call(g, r)
     ECall(callee, args, _) => {
@@ -56391,102 +56529,208 @@ fn qbe_try_emit_borrowed_field_let(
 }
 
 ///|
-fn qbe_try_emit_borrowed_arr_elem_let(
+fn qbe_stmts_assigns_ident_range(
+  stmts : Array[Stmt],
+  start_idx : Int,
+  end_idx : Int,
+  name : String,
+) -> Bool {
+  let mut i = start_idx
+  while i <= end_idx && i < stmts.length() {
+    match stmts[i] {
+      SLet(lname, _, _, init, _) => {
+        if qbe_expr_assigns_ident(init, name) {
+          return true
+        }
+        if lname == name {
+          return false
+        }
+      }
+      SLetTuple(lnames, _, init, _) => {
+        if qbe_expr_assigns_ident(init, name) {
+          return true
+        }
+        if str_arr_contains(lnames, name) {
+          return false
+        }
+      }
+      _ =>
+        if qbe_stmt_assigns_ident(stmts[i], name) {
+          return true
+        }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_stmts_may_write_field_range(
+  g : QbeGen,
+  stmts : Array[Stmt],
+  start_idx : Int,
+  end_idx : Int,
+  fname : String,
+  init_bound : String,
+) -> Bool {
+  let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
+  let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let acc = QbeDirectFieldWrites::{
+    writes_any: false,
+    mutates_any_array: false,
+    fields: Map([]),
+    callees: [],
+    callee_seen: Map([]),
+  }
+  let bounds : Map[String, Bool] = Map([])
+  if init_bound != "" && init_bound != "_" {
+    bounds.set(init_bound, true)
+  }
+  let mut i = start_idx
+  while i <= end_idx && i < stmts.length() {
+    qbe_scan_fw_stmt(g, norm_pkg, cur_tc, stmts[i], bounds, true, acc)
+    if acc.writes_any || acc.fields.contains(fname) {
+      return true
+    }
+    i = i + 1
+  }
+  qbe_fw_acc_may_write(g, acc, fname)
+}
+
+///|
+fn qbe_stmt_last_use_arr_assign_ok(s : Stmt) -> Bool {
+  match s {
+    SAssign(EIndex(arr_e, idx_e, _), rhs_e, _) =>
+      !qbe_expr_has_other_arr_elem_assign(arr_e) &&
+      !qbe_expr_has_other_arr_elem_assign(idx_e) &&
+      !qbe_expr_has_other_arr_elem_assign(rhs_e)
+    SCompoundAssign(_, EIndex(arr_e, idx_e, _), rhs_e, _) =>
+      !qbe_expr_has_other_arr_elem_assign(arr_e) &&
+      !qbe_expr_has_other_arr_elem_assign(idx_e) &&
+      !qbe_expr_has_other_arr_elem_assign(rhs_e)
+    _ => !qbe_stmt_has_other_arr_elem_assign(s)
+  }
+}
+
+///|
+fn qbe_find_local_last_use(
+  stmts : Array[Stmt],
+  idx : Int,
+  bname : String,
+) -> Int {
+  let mut last_use = idx
+  let mut uj = idx + 1
+  while uj < stmts.length() {
+    if qbe_stmt_mentions_ident(stmts[uj], bname) {
+      last_use = uj
+    }
+    match stmts[uj] {
+      SLet(rn, _, _, _, _) => if rn == bname { break }
+      SLetTuple(rns, _, _, _) => {
+        if str_arr_contains(rns, bname) {
+          break
+        }
+      }
+      _ => ()
+    }
+    uj = uj + 1
+  }
+  last_use
+}
+
+///|
+fn qbe_try_emit_borrowed_arr_elem_let_owner(
   g : QbeGen,
   stmts : Array[Stmt],
   idx : Int,
-) -> Bool {
+) -> String {
   match stmts[idx] {
     SLet(bname, is_mut, ty_expr, EIndex(EIdent(aname, _), idx_expr, _), _) => {
-      if is_mut || bname == "_" || bname == aname || qbe_expr_has_assign(idx_expr) {
-        return false
+      if is_mut || bname == "_" || bname == aname || qbe_expr_has_assign(idx_expr) ||
+        g.boxed_mut_vars.contains(bname) {
+        return ""
       }
       match qbe_lookup_local(g, aname) {
         Some(aloc) =>
-          if aloc.is_cell {
-            false
+          if aloc.is_cell || aloc.ref_slot != "" || g.mut_local_slots.contains(aloc.slot) {
+            ""
           } else {
-          match aloc.ty {
+          let mut owner_slot = aloc.slot
+          let mut owner_name = aname
+          if !aloc.owned {
+            match (g.borrow_owner_slot.get(aloc.slot), g.borrow_owner_name.get(aloc.slot)) {
+              (Some(os), Some(on)) =>
+                if g.mut_local_slots.contains(os) {
+                  return ""
+                } else {
+                  owner_slot = os
+                  owner_name = on
+                }
+              _ => return ""
+            }
+          }
+          let aloc_ty = subst_ty(aloc.ty, g.cur_type_subst)
+          match aloc_ty {
             TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
               if !qbe_is_obj_ty(g, elem) {
-                return false
+                return ""
               }
               let flat_stride = qbe_flat_pod_stride(g, elem)
               if !qbe_arr_is_stable_stmts(stmts, idx + 1, aname, false) {
-                return false
+                return ""
               }
+              let last_use = qbe_find_local_last_use(stmts, idx, bname)
+              if owner_name != aname &&
+                qbe_stmts_assigns_ident_range(stmts, idx + 1, last_use, owner_name) {
+                return ""
+              }
+              let mut scope_wide_stable = owner_name == aname ||
+                !qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name)
               if !g.unfrozen_local_arrs.contains(aname) {
-                // P74-C: `aname` may be aliased; while `bname` is live (up to `last_use`),
-                // reject any call (could realloc/shrink/overwrite via alias) or any other
-                // array element assignment before `last_use` (could overwrite & rc_dec slot).
-                let mut last_use = idx
-                let mut uj = idx + 1
-                while uj < stmts.length() {
-                  if qbe_stmt_mentions_ident(stmts[uj], bname) {
-                    last_use = uj
-                  }
-                  match stmts[uj] {
-                    SLet(rn, _, _, _, _) => if rn == bname { break }
-                    SLetTuple(rns, _, _, _) => {
-                      let mut rbi = 0
-                      let mut shadowed = false
-                      while rbi < rns.length() {
-                        if rns[rbi] == bname {
-                          shadowed = true
-                        }
-                        rbi = rbi + 1
-                      }
-                      if shadowed {
-                        break
-                      }
-                    }
-                    _ => ()
-                  }
-                  uj = uj + 1
-                }
+                // `aname` may be aliased; while `bname` is live (up to `last_use`),
+                // reject any call that may mutate arrays or any array element assignment.
                 let cur_hints = QbeProbeHints::{ names: [bname], tys: [elem] }
                 let mut cj = idx + 1
                 while cj <= last_use {
                   if !qbe_no_aliasing_calls_stmt(g, stmts[cj], aname, cur_hints) {
-                    return false
+                    return ""
                   }
                   qbe_hints_advance_stmt(g, stmts[cj], cur_hints)
                   if cj < last_use {
                     if qbe_stmt_has_other_arr_elem_assign(stmts[cj]) {
-                      return false
+                      return ""
                     }
-                  } else {
-                    let last_assign_ok = match stmts[cj] {
-                      SAssign(EIndex(arr_e, idx_e, _), rhs_e, _) =>
-                        !qbe_expr_has_other_arr_elem_assign(arr_e) &&
-                        !qbe_expr_has_other_arr_elem_assign(idx_e) &&
-                        !qbe_expr_has_other_arr_elem_assign(rhs_e)
-                      SCompoundAssign(_, EIndex(arr_e, idx_e, _), rhs_e, _) =>
-                        !qbe_expr_has_other_arr_elem_assign(arr_e) &&
-                        !qbe_expr_has_other_arr_elem_assign(idx_e) &&
-                        !qbe_expr_has_other_arr_elem_assign(rhs_e)
-                      _ => !qbe_stmt_has_other_arr_elem_assign(stmts[cj])
-                    }
-                    if !last_assign_ok {
-                      return false
-                    }
+                  } else if !qbe_stmt_last_use_arr_assign_ok(stmts[cj]) {
+                    return ""
+                  } else if qbe_stmt_has_other_arr_elem_assign(stmts[cj]) {
+                    scope_wide_stable = false
                   }
                   cj = cj + 1
+                }
+                if scope_wide_stable {
+                  let mut sj = last_use + 1
+                  while sj < stmts.length() {
+                    if !qbe_no_aliasing_calls_stmt(g, stmts[sj], aname, cur_hints) ||
+                      qbe_stmt_has_other_arr_elem_assign(stmts[sj]) {
+                      scope_wide_stable = false
+                      break
+                    }
+                    qbe_hints_advance_stmt(g, stmts[sj], cur_hints)
+                    sj = sj + 1
+                  }
                 }
               }
               if flat_stride > 0 {
                 if !qbe_ident_is_flat_field_only_stmts(stmts, idx + 1, bname) {
-                  return false
+                  return ""
                 }
-              } else if !qbe_ident_is_borrow_safe_stmts(g, stmts, idx + 1, bname) {
-                return false
               }
               let final_ty = match ty_expr {
                 TyMissing(_) => elem
-                _ => qbe_resolve_type(g, ty_expr)
+                _ => subst_ty(qbe_resolve_type(g, ty_expr), g.cur_type_subst)
               }
               match final_ty {
-                TDynTrait(_) => return false
+                TDynTrait(_) | TParam(_) => return ""
                 _ => ()
               }
               let arr_reg = if g.hoisted_arr_len.contains(aname) &&
@@ -56540,24 +56784,51 @@ fn qbe_try_emit_borrowed_arr_elem_let(
               }
               let loc = qbe_define_local(g, bname, final_ty, false)
               qbe_store_local_slot(g, qbe_coerce_val(g, qval(r, elem), final_ty), loc.slot, final_ty)
-              true
+              if scope_wide_stable && flat_stride == 0 {
+                g.borrow_owner_slot.set(loc.slot, owner_slot)
+                g.borrow_owner_name.set(loc.slot, owner_name)
+              }
+              owner_slot
             }
-            _ => false
+            _ => ""
           }
           }
-        None => false
+        None => ""
       }
     }
     SLet(bname, is_mut, ty_expr, EIndex(EField(EIdent(base, _), fname, _), idx_expr, _), _) => {
-      if is_mut || bname == "_" || bname == base || qbe_expr_has_assign(idx_expr) {
-        return false
+      if is_mut || bname == "_" || bname == base || qbe_expr_has_assign(idx_expr) ||
+        g.boxed_mut_vars.contains(bname) {
+        return ""
       }
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
-          if bloc.is_cell {
-            return false
+          if bloc.is_cell || bloc.ref_slot != "" || g.mut_local_slots.contains(bloc.slot) {
+            return ""
           } else {
-          match bloc.ty {
+          let owner_slot = if bloc.owned {
+            bloc.slot
+          } else {
+            match g.borrow_owner_slot.get(bloc.slot) {
+              Some(os) =>
+                if g.mut_local_slots.contains(os) {
+                  return ""
+                } else {
+                  os
+                }
+              None => return ""
+            }
+          }
+          let owner_name = if bloc.owned {
+            base
+          } else {
+            match g.borrow_owner_name.get(bloc.slot) {
+              Some(on) => on
+              None => return ""
+            }
+          }
+          let bloc_ty = subst_ty(bloc.ty, g.cur_type_subst)
+          match bloc_ty {
             TStruct(sname, sargs) =>
               match qbe_lookup_struct_info(g, sname) {
                 Some(sinfo) => {
@@ -56565,32 +56836,72 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                   let mut fi = 0
                   while fi < sinfo.field_names.length() {
                     if sinfo.field_names[fi] == fname {
-                      let fty = subst_ty(sinfo.field_tys[fi], subst)
+                      let fty = subst_ty(subst_ty(sinfo.field_tys[fi], subst), g.cur_type_subst)
                       match fty {
                         TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
                           if !qbe_is_obj_ty(g, elem) {
-                            return false
+                            return ""
                           }
                           let flat_stride = qbe_flat_pod_stride(g, elem)
-                          if !qbe_field_base_is_stable_stmts(stmts, idx + 1, base, fname, false) {
-                            return false
+                          let last_use = qbe_find_local_last_use(stmts, idx, bname)
+                          if qbe_stmts_assigns_ident_range(stmts, idx + 1, last_use, base) {
+                            return ""
                           }
-                          if qbe_stmts_has_any_mut_call(g, stmts, idx + 1) {
-                            return false
+                          if owner_name != base &&
+                            qbe_stmts_assigns_ident_range(stmts, idx + 1, last_use, owner_name) {
+                            return ""
+                          }
+                          if sinfo.field_muts[fi] &&
+                            qbe_stmts_may_write_field_range(g, stmts, idx + 1, last_use, fname, bname) {
+                            return ""
+                          }
+                          let cur_hints = QbeProbeHints::{ names: [bname], tys: [elem] }
+                          let mut scope_wide_stable = !qbe_stmts_assigns_ident_from(stmts, idx + 1, base) &&
+                            (owner_name == base || !qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name))
+                          let mut cj = idx + 1
+                          while cj <= last_use {
+                            if !qbe_no_aliasing_calls_stmt(g, stmts[cj], "", cur_hints) {
+                              return ""
+                            }
+                            qbe_hints_advance_stmt(g, stmts[cj], cur_hints)
+                            if cj < last_use {
+                              if qbe_stmt_has_other_arr_elem_assign(stmts[cj]) {
+                                return ""
+                              }
+                            } else if !qbe_stmt_last_use_arr_assign_ok(stmts[cj]) {
+                              return ""
+                            } else if qbe_stmt_has_other_arr_elem_assign(stmts[cj]) {
+                              scope_wide_stable = false
+                            }
+                            cj = cj + 1
+                          }
+                          if scope_wide_stable && sinfo.field_muts[fi] &&
+                            qbe_stmts_may_write_field_with_bound(g, stmts, idx + 1, fname, bname) {
+                            scope_wide_stable = false
+                          }
+                          if scope_wide_stable {
+                            let mut sj = last_use + 1
+                            while sj < stmts.length() {
+                              if !qbe_no_aliasing_calls_stmt(g, stmts[sj], "", cur_hints) ||
+                                qbe_stmt_has_other_arr_elem_assign(stmts[sj]) {
+                                scope_wide_stable = false
+                                break
+                              }
+                              qbe_hints_advance_stmt(g, stmts[sj], cur_hints)
+                              sj = sj + 1
+                            }
                           }
                           if flat_stride > 0 {
                             if !qbe_ident_is_flat_field_only_stmts(stmts, idx + 1, bname) {
-                              return false
+                              return ""
                             }
-                          } else if !qbe_ident_is_borrow_safe_stmts(g, stmts, idx + 1, bname) {
-                            return false
                           }
                           let final_ty = match ty_expr {
                             TyMissing(_) => elem
-                            _ => qbe_resolve_type(g, ty_expr)
+                            _ => subst_ty(qbe_resolve_type(g, ty_expr), g.cur_type_subst)
                           }
                           match final_ty {
-                            TDynTrait(_) => return false
+                            TDynTrait(_) | TParam(_) => return ""
                             _ => ()
                           }
                           let mut arr_reg = ""
@@ -56642,32 +56953,47 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                           }
                           let loc = qbe_define_local(g, bname, final_ty, false)
                           qbe_store_local_slot(g, qbe_coerce_val(g, qval(r, elem), final_ty), loc.slot, final_ty)
-                          return true
+                          if scope_wide_stable && flat_stride == 0 {
+                            g.borrow_owner_slot.set(loc.slot, owner_slot)
+                            g.borrow_owner_name.set(loc.slot, owner_name)
+                          }
+                          return owner_slot
                         }
-                        _ => return false
+                        _ => return ""
                       }
                     }
                     fi = fi + 1
                   }
-                  false
+                  ""
                 }
-                None => false
+                None => ""
               }
-            _ => false
+            _ => ""
           }
           }
-        None => false
+        None => ""
       }
     }
     SLet(bname, is_mut, ty_expr, EField(EIdent(base, _), fname, _), _) => {
       if is_mut || bname == "_" || bname == base {
-        return false
+        return ""
       }
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
           if bloc.is_cell {
-            false
+            ""
           } else {
+          let (os_ok, owner_slot, owner_name) = if bloc.owned {
+            (true, bloc.slot, base)
+          } else {
+            match (g.borrow_owner_slot.get(bloc.slot), g.borrow_owner_name.get(bloc.slot)) {
+              (Some(os), Some(on)) => (!g.mut_local_slots.contains(os), os, on)
+              _ => (false, "", "")
+            }
+          }
+          if !os_ok || (owner_name != base && qbe_stmts_assigns_ident_from(stmts, idx + 1, owner_name)) {
+            return ""
+          }
           match bloc.ty {
             TStruct(sname, sargs) =>
               match qbe_lookup_struct_info(g, sname) {
@@ -56678,32 +57004,32 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                     if sinfo.field_names[fi] == fname {
                       let fty = subst_ty(sinfo.field_tys[fi], subst)
                       if !qbe_is_obj_ty(g, fty) {
-                        return false
+                        return ""
                       }
                       let final_ty = match ty_expr {
                         TyMissing(_) => fty
                         _ => qbe_resolve_type(g, ty_expr)
                       }
                       match final_ty {
-                        TDynTrait(_) => return false
+                        TDynTrait(_) => return ""
                         _ => ()
                       }
                       if sinfo.field_muts[fi] {
-                        if !qbe_field_base_is_stable_stmts(stmts, idx + 1, base, fname, true) ||
-                          qbe_stmts_has_any_mut_call(g, stmts, idx + 1) {
-                          return false
+                        if qbe_stmts_assigns_ident_from(stmts, idx + 1, base) ||
+                          qbe_stmts_may_write_field_with_bound(g, stmts, idx + 1, fname, bname) {
+                          return ""
                         }
                       } else {
                         if (g.j2_disable_mask & 1) == 0 &&
                           (bloc.ref_slot != "" || g.mut_local_slots.contains(bloc.slot)) {
-                          return false
+                          return ""
                         }
                         if qbe_stmts_assigns_ident_from(stmts, idx + 1, base) {
-                          return false
+                          return ""
                         }
                       }
                       if !qbe_ident_is_borrow_safe_stmts(g, stmts, idx + 1, bname) {
-                        return false
+                        return ""
                       }
                       let mut fv = ""
                       let fkey = base + "." + fname
@@ -56726,41 +57052,53 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                       }
                       let loc = qbe_define_local(g, bname, final_ty, false)
                       qbe_store_local_slot(g, qbe_coerce_val(g, qval(fv, fty), final_ty), loc.slot, final_ty)
-                      return true
+                      return owner_slot
                     }
                     fi = fi + 1
                   }
-                  false
+                  ""
                 }
-                None => false
+                None => ""
               }
-            _ => false
+            _ => ""
           }
           }
-        None => false
+        None => ""
       }
     }
     SLet(bname, is_mut, ty_expr, EField(EField(EIdent(base, _), f1, _), f2, _), _) => {
       if (g.j2_disable_mask & 1) == 0 {
-        return false
+        return ""
       }
       if is_mut || bname == "_" || bname == base {
-        return false
+        return ""
       }
       if qbe_stmts_assigns_ident_from(stmts, idx + 1, base) {
-        return false
+        return ""
       }
       if !qbe_ident_is_borrow_safe_stmts(g, stmts, idx + 1, bname) {
-        return false
+        return ""
       }
+      let mut owner_slot4 = ""
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
           if bloc.is_cell {
-            return false
+            return ""
+          } else if bloc.owned {
+            owner_slot4 = bloc.slot
           } else {
-            ()
+            match (g.borrow_owner_slot.get(bloc.slot), g.borrow_owner_name.get(bloc.slot)) {
+              (Some(os), Some(on)) =>
+                if g.mut_local_slots.contains(os) ||
+                  (on != base && qbe_stmts_assigns_ident_from(stmts, idx + 1, on)) {
+                  return ""
+                } else {
+                  owner_slot4 = os
+                }
+              _ => return ""
+            }
           }
-        None => ()
+        None => return ""
       }
       match qbe_lookup_local(g, base) {
         Some(bloc) =>
@@ -56773,7 +57111,7 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                   while fi1 < si1.field_names.length() {
                     if si1.field_names[fi1] == f1 {
                       if si1.field_muts[fi1] {
-                        return false
+                        return ""
                       }
                       let t1 = subst_ty(si1.field_tys[fi1], sub1)
                       match t1 {
@@ -56785,18 +57123,18 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                               while fi2 < si2.field_names.length() {
                                 if si2.field_names[fi2] == f2 {
                                   if si2.field_muts[fi2] {
-                                    return false
+                                    return ""
                                   }
                                   let fty = subst_ty(si2.field_tys[fi2], sub2)
                                   if !qbe_is_obj_ty(g, fty) {
-                                    return false
+                                    return ""
                                   }
                                   let final_ty = match ty_expr {
                                     TyMissing(_) => fty
                                     _ => qbe_resolve_type(g, ty_expr)
                                   }
                                   match final_ty {
-                                    TDynTrait(_) => return false
+                                    TDynTrait(_) => return ""
                                     _ => ()
                                   }
                                   let p0 = qbe_tmp(g)
@@ -56810,29 +57148,29 @@ fn qbe_try_emit_borrowed_arr_elem_let(
                                   let fv = qbe_load_heap_slot(g, fp2, fty)
                                   let loc = qbe_define_local(g, bname, final_ty, false)
                                   qbe_store_local_slot(g, qbe_coerce_val(g, qval(fv, fty), final_ty), loc.slot, final_ty)
-                                  return true
+                                  return owner_slot4
                                 }
                                 fi2 = fi2 + 1
                               }
-                              return false
+                              return ""
                             }
-                            None => return false
+                            None => return ""
                           }
-                        _ => return false
+                        _ => return ""
                       }
                     }
                     fi1 = fi1 + 1
                   }
-                  false
+                  ""
                 }
-                None => false
+                None => ""
               }
-            _ => false
+            _ => ""
           }
-        None => false
+        None => ""
       }
     }
-    _ => false
+    _ => ""
   }
 }
 
@@ -60026,8 +60364,14 @@ fn qbe_try_emit_while_field_promoted(
           si = si + 1
           continue
         }
-        if qbe_try_emit_borrowed_arr_elem_let(g, body, si) ||
-          qbe_try_emit_stack_pod_let(g, body, si) {
+        let ba_os = qbe_try_emit_borrowed_arr_elem_let_owner(g, body, si)
+        if ba_os != "" {
+          qbe_pin_slot(g, ba_os, loop_pinned_b2)
+          qbe_step_stmt_same_arr(g, body[si])
+          si = si + 1
+          continue
+        }
+        if qbe_try_emit_stack_pod_let(g, body, si) {
           qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
@@ -60071,8 +60415,14 @@ fn qbe_try_emit_while_field_promoted(
           si = si + 1
           continue
         }
-        if qbe_try_emit_borrowed_arr_elem_let(g, body, si) ||
-          qbe_try_emit_stack_pod_let(g, body, si) {
+        let ba_os = qbe_try_emit_borrowed_arr_elem_let_owner(g, body, si)
+        if ba_os != "" {
+          qbe_pin_slot(g, ba_os, loop_pinned_b2)
+          qbe_step_stmt_same_arr(g, body[si])
+          si = si + 1
+          continue
+        }
+        if qbe_try_emit_stack_pod_let(g, body, si) {
           qbe_step_stmt_same_arr(g, body[si])
           si = si + 1
           continue
@@ -60722,8 +61072,14 @@ fn qbe_try_emit_while_sq_reuse(
         si = si + 1
         continue
       }
-      if qbe_try_emit_borrowed_arr_elem_let(g, eff_body, si) ||
-        qbe_try_emit_stack_pod_let(g, eff_body, si) {
+      let ba_os = qbe_try_emit_borrowed_arr_elem_let_owner(g, eff_body, si)
+      if ba_os != "" {
+        qbe_pin_slot(g, ba_os, loop_pinned_sq)
+        qbe_step_stmt_same_arr(g, eff_body[si])
+        si = si + 1
+        continue
+      }
+      if qbe_try_emit_stack_pod_let(g, eff_body, si) {
         qbe_step_stmt_same_arr(g, eff_body[si])
         si = si + 1
         continue
@@ -61331,6 +61687,216 @@ fn qbe_fused_stmts_done(
 /// tuple is destructured immediately (`qbe_has_simple_tuple_tail`); the tail
 /// expression is emitted in destructure mode (private stack buffer). Every
 /// other statement, and the last-use early drops, are emitted as usual.
+fn qbe_expr_is_pure_reset_const(g : QbeGen, e : Expr) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EUnit(_) => true
+    EUnary("-", inner, _) =>
+      match inner {
+        EInt(_, _) | EInt64(_, _) | EDouble(_, _) | EFloat(_, _) => true
+        _ => false
+      }
+    EBinary("/", EDouble(_, _), EDouble(_, _), _) => true
+    EIdent(cname, _) =>
+      match qbe_lookup_local(g, cname) {
+        Some(_) => false
+        None =>
+          cname == "None" ||
+          (!g.tc.fns.contains(cname) &&
+            !g.tc.extern_fns.contains(cname) &&
+            !g.tc.consts.contains(cname) &&
+            (match qbe_lookup_variant_enum(g, cname) {
+              Some(_) => true
+              None => false
+            }))
+      }
+    EPath(qual, mem, _) =>
+      (qual == "Option" && mem == "None") || qbe_path_is_enum_variant(g, qual, mem)
+    EDotVariant(_, args, _) => args.length() == 0
+    _ => false
+  }
+}
+
+///|
+/// Batch a maximal contiguous run of `base.field_k = <pure_const>` assignments
+/// on the same heap struct local into chunked `call $pion_rc_dec_mask` calls
+/// (one 63-slot bitmask call per chunk with >= 2 RC-object fields) followed by
+/// the stores using a single loaded struct pointer.
+/// Returns the number of statements consumed (`0` if fewer than 2 RC-object
+/// fields are reset or on Wasm32).
+fn qbe_try_batch_struct_field_resets(
+  g : QbeGen,
+  stmts : Array[Stmt],
+  start_idx : Int,
+) -> Int {
+  if g.target_wasm || start_idx + 1 >= stmts.length() {
+    return 0
+  }
+  let base_name = match stmts[start_idx] {
+    SAssign(EField(EIdent(b, _), _, _), rhs, _) =>
+      if qbe_expr_is_pure_reset_const(g, rhs) { b } else { return 0 }
+    _ => return 0
+  }
+  let bloc = match qbe_lookup_local(g, base_name) {
+    Some(l) => l
+    None => return 0
+  }
+  if bloc.is_cell {
+    return 0
+  }
+  let bloc_ty = subst_ty(bloc.ty, g.cur_type_subst)
+  if qbe_flat_pod_stride(g, bloc_ty) > 0 {
+    return 0
+  }
+  let (sinfo, subst) = match bloc_ty {
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(si) => (si, make_subst(si.decl.type_params, sargs))
+        None => return 0
+      }
+    _ => return 0
+  }
+  let field_idxs : Array[Int] = []
+  let field_tys : Array[Ty] = []
+  let field_rhss : Array[Expr] = []
+  let field_is_rc : Array[Bool] = []
+  let seen_fields : Map[Int, Bool] = Map([])
+  let mut rc_count = 0
+  let mut k = start_idx
+  while k < stmts.length() {
+    match stmts[k] {
+      SAssign(EField(EIdent(b, _), fname, _), rhs, _) => {
+        if b != base_name || !qbe_expr_is_pure_reset_const(g, rhs) {
+          break
+        }
+        if g.promoted_fields.contains(base_name + "." + fname) {
+          break
+        }
+        let mut found_fi = -1
+        let mut fi = 0
+        while fi < sinfo.field_names.length() {
+          if sinfo.field_names[fi] == fname {
+            found_fi = fi
+            break
+          }
+          fi = fi + 1
+        }
+        if found_fi < 0 || seen_fields.contains(found_fi) {
+          break
+        }
+        let fty = subst_ty(subst_ty(sinfo.field_tys[found_fi], subst), g.cur_type_subst)
+        match fty {
+          TParam(_) => break
+          _ => ()
+        }
+        if qbe_flat_pod_stride(g, fty) > 0 {
+          break
+        }
+        let is_rc = qbe_is_obj_ty(g, fty)
+        seen_fields.set(found_fi, true)
+        field_idxs.push(found_fi)
+        field_tys.push(fty)
+        field_rhss.push(rhs)
+        field_is_rc.push(is_rc)
+        if is_rc {
+          rc_count = rc_count + 1
+        }
+        k = k + 1
+      }
+      _ => break
+    }
+  }
+  if rc_count < 2 {
+    return 0
+  }
+  let obj_p = qbe_tmp(g)
+  qbe_emit3(g, obj_p, " =l loadl ", bloc.slot)
+  // Build 63-slot chunks for RC-object fields and emit batched pion_rc_dec_mask
+  // BEFORE overwriting the slots (all RHS expressions are pure non-trapping
+  // constants independent of `base_name`).
+  let chunk_ids : Array[Int] = []
+  let chunk_masks : Array[Int64] = []
+  let chunk_counts : Array[Int] = []
+  let chunk_first_fi : Array[Int] = []
+  let chunk_first_ty : Array[Ty] = []
+  let mut ri = 0
+  while ri < field_idxs.length() {
+    if field_is_rc[ri] {
+      let fi = field_idxs[ri]
+      let cid = fi / 63
+      let bit = 1L << (fi - cid * 63)
+      let mut found = -1
+      let mut ci = 0
+      while ci < chunk_ids.length() {
+        if chunk_ids[ci] == cid {
+          found = ci
+          break
+        }
+        ci = ci + 1
+      }
+      if found >= 0 {
+        chunk_masks[found] = chunk_masks[found] | bit
+        chunk_counts[found] = chunk_counts[found] + 1
+      } else {
+        chunk_ids.push(cid)
+        chunk_masks.push(bit)
+        chunk_counts.push(1)
+        chunk_first_fi.push(fi)
+        chunk_first_ty.push(field_tys[ri])
+      }
+    }
+    ri = ri + 1
+  }
+  let mut ci = 0
+  while ci < chunk_ids.length() {
+    if chunk_counts[ci] >= 2 {
+      let cid = chunk_ids[ci]
+      let cp = if cid == 0 {
+        obj_p
+      } else {
+        let t = qbe_tmp(g)
+        qbe_emit(g, t + " =l add " + obj_p + ", " + (cid * 504).to_string())
+        t
+      }
+      qbe_emit(
+        g,
+        "call $pion_rc_dec_mask(l " + cp + ", l " + chunk_masks[ci].to_string() + ")",
+      )
+    } else {
+      let fi0 = chunk_first_fi[ci]
+      let p0 = qbe_tmp(g)
+      let old0 = qbe_tmp(g)
+      qbe_emit(g, p0 + " =l add " + obj_p + ", " + (fi0 * 8).to_string())
+      qbe_emit(g, old0 + " =l loadl " + p0)
+      qbe_rc_dec(g, old0, chunk_first_ty[ci])
+    }
+    ci = ci + 1
+  }
+  ri = 0
+  while ri < field_idxs.length() {
+    let fi = field_idxs[ri]
+    let fty = field_tys[ri]
+    let rv = qbe_emit_expr(g, field_rhss[ri], Some(fty))
+    let rval_reg = qbe_coerce_val(g, rv, fty)
+    let p = qbe_tmp(g)
+    qbe_emit(g, p + " =l add " + obj_p + ", " + (fi * 8).to_string())
+    qbe_store_heap_slot(g, rval_reg, p, fty)
+    g.block_immut_fields.remove(base_name + "." + sinfo.field_names[fi])
+    ri = ri + 1
+  }
+  field_idxs.length()
+}
+
+///|
 fn qbe_emit_stmts(
   g : QbeGen,
   stmts : Array[Stmt],
@@ -61496,16 +62062,32 @@ fn qbe_emit_stmts(
       last = qval("0", TUnit)
       continue
     }
+    let reset_consumed = qbe_try_batch_struct_field_resets(g, stmts, i)
+    if reset_consumed > 0 {
+      qbe_fused_stmts_done(
+        g, n, i, i + reset_consumed - 1, -1, def_names, def_last_use, def_dp_pinned, ed_names, ed_slots, ed_last,
+        pinned, pinned_slot_list,
+      )
+      i = i + reset_consumed
+      g.stmt_same_arr_elem.clear()
+      last = qval("0", TUnit)
+      continue
+    }
     let is_last = i == n - 1
     let bf_owner_slot = if !is_last {
       qbe_try_emit_borrowed_field_let(g, stmts, i)
     } else {
       ""
     }
+    let ba_owner_slot = if bf_owner_slot == "" && !is_last {
+      qbe_try_emit_borrowed_arr_elem_let_owner(g, stmts, i)
+    } else {
+      ""
+    }
     if bf_owner_slot != "" {
       qbe_pin_slot(g, bf_owner_slot, pinned_slot_list)
       last = qval("0", TUnit)
-    } else if !is_last && qbe_try_emit_borrowed_arr_elem_let(g, stmts, i) {
+    } else if ba_owner_slot != "" {
       let pin_root = match stmts[i] {
         SLet(_, _, _, EIndex(EIdent(aname, _), _, _), _) => aname
         SLet(_, _, _, EIndex(EField(EIdent(bname, _), _, _), _, _), _) => bname
@@ -61515,18 +62097,8 @@ fn qbe_emit_stmts(
       }
       if pin_root != "" {
         pinned.set(pin_root, true)
-        match qbe_lookup_local(g, pin_root) {
-          Some(ploc) => {
-            let prev = match g.pinned_slots.get(ploc.slot) {
-              Some(c) => c
-              None => 0
-            }
-            g.pinned_slots.set(ploc.slot, prev + 1)
-            pinned_slot_list.push(ploc.slot)
-          }
-          None => ()
-        }
       }
+      qbe_pin_slot(g, ba_owner_slot, pinned_slot_list)
       last = qval("0", TUnit)
     } else if !is_last &&
       {
@@ -64979,13 +65551,137 @@ fn qbe_emit_stmt(
     }
     SForIn(user_idx_name, var_name, iter_e, body, sp) => {
       qbe_scope_push(g)
-      let av = qbe_emit_expr(g, iter_e, None)
+      let for_pinned : Array[String] = []
+      let mut for_iter_borrowed = false
+      let mut for_owner_slot = ""
+      let mut for_owner_name = ""
+      let mut av = qval("0", TError)
+      match iter_e {
+        EIdent(aname, _) =>
+          match qbe_lookup_local(g, aname) {
+            Some(aloc) =>
+              if !aloc.is_cell && aloc.ref_slot == "" && !g.mut_local_slots.contains(aloc.slot) {
+                let aloc_ty = subst_ty(aloc.ty, g.cur_type_subst)
+                match aloc_ty {
+                  TArray(_) | TFixedArray(_) | TImmArray(_) => {
+                    let direct_owner = if aloc.owned {
+                      true
+                    } else {
+                      match g.borrow_owner_slot.get(aloc.slot) {
+                        Some(os) => os == aloc.slot && !g.mut_local_slots.contains(os)
+                        None => false
+                      }
+                    }
+                    if direct_owner && !qbe_stmts_assigns_ident_from(body, 0, aname) {
+                      // `@pion_fa_*` aliases `aname` for the loop duration; drop unique-local
+                      // status so loop hoisting / push promotion see mutations via `aname`.
+                      g.unfrozen_local_arrs.remove(aname)
+                      qbe_invalidate_known_min_len_if_dyn(g, aname)
+                      let r = qbe_load_local_slot(g, aloc.slot, aloc_ty)
+                      av = qval(r, aloc_ty)
+                      for_iter_borrowed = true
+                      for_owner_slot = aloc.slot
+                      for_owner_name = aname
+                    }
+                  }
+                  _ => ()
+                }
+              }
+            None => ()
+          }
+        EField(EIdent(base, _), fname, _) =>
+          if !g.promoted_fields.contains(base + "." + fname) {
+            match qbe_lookup_local(g, base) {
+              Some(bloc) =>
+                if !bloc.is_cell && bloc.ref_slot == "" && !g.mut_local_slots.contains(bloc.slot) {
+                  let (os_ok, os, on) = if bloc.owned {
+                    (true, bloc.slot, base)
+                  } else {
+                    match (g.borrow_owner_slot.get(bloc.slot), g.borrow_owner_name.get(bloc.slot)) {
+                      (Some(s), Some(n)) => (!g.mut_local_slots.contains(s), s, n)
+                      _ => (false, "", "")
+                    }
+                  }
+                  if os_ok &&
+                    !qbe_stmts_assigns_ident_from(body, 0, base) &&
+                    (on == base || !qbe_stmts_assigns_ident_from(body, 0, on)) {
+                    let bloc_ty = subst_ty(bloc.ty, g.cur_type_subst)
+                    match bloc_ty {
+                      TStruct(sname, sargs) =>
+                        match qbe_lookup_struct_info(g, sname) {
+                          Some(sinfo) => {
+                            let subst = make_subst(sinfo.decl.type_params, sargs)
+                            let mut fi = 0
+                            while fi < sinfo.field_names.length() {
+                              if sinfo.field_names[fi] == fname {
+                                let fty = subst_ty(subst_ty(sinfo.field_tys[fi], subst), g.cur_type_subst)
+                                match fty {
+                                  TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
+                                    let field_stable = !sinfo.field_muts[fi] ||
+                                      !qbe_stmts_may_write_field_with_bound(g, body, 0, fname, var_name)
+                                    let root_stable = if bloc.owned || os == bloc.slot {
+                                      true
+                                    } else {
+                                      let bnames : Array[String] = []
+                                      let btys : Array[Ty] = []
+                                      if user_idx_name != "" && user_idx_name != "_" && user_idx_name != var_name {
+                                        bnames.push(user_idx_name)
+                                        btys.push(TInt)
+                                      }
+                                      if var_name != "" && var_name != "_" {
+                                        bnames.push(var_name)
+                                        btys.push(elem)
+                                      }
+                                      let bhints = QbeProbeHints::{ names: bnames, tys: btys }
+                                      qbe_no_aliasing_calls_stmts(g, body, "", bhints) &&
+                                      !qbe_stmts_has_other_arr_elem_assign(body)
+                                    }
+                                    if field_stable && root_stable {
+                                      let obj_p = qbe_tmp(g)
+                                      let fp = qbe_tmp(g)
+                                      let fv = qbe_tmp(g)
+                                      qbe_emit3(g, obj_p, " =l loadl ", bloc.slot)
+                                      qbe_emit5(g, fp, " =l add ", obj_p, ", ", (fi * 8).to_string())
+                                      qbe_emit3(g, fv, " =l loadl ", fp)
+                                      av = qval(fv, fty)
+                                      for_iter_borrowed = true
+                                      for_owner_slot = os
+                                      for_owner_name = on
+                                    }
+                                  }
+                                  _ => ()
+                                }
+                                break
+                              }
+                              fi = fi + 1
+                            }
+                          }
+                          None => ()
+                        }
+                      _ => ()
+                    }
+                  }
+                }
+              None => ()
+            }
+          }
+        _ => ()
+      }
+      if !for_iter_borrowed {
+        av = qbe_emit_expr(g, iter_e, None)
+      } else {
+        qbe_pin_slot(g, for_owner_slot, for_pinned)
+      }
       qbe_invalidate_escaping_unfrozen_arrs(g, None, None, body)
       let loop_inv_kml = qbe_prepare_loop_min_lens(g, None, None, body)
       let arr_name = "@pion_fa_" + g.next_tmp.to_string()
       g.next_tmp = g.next_tmp + 1
-      let arr_loc = qbe_define_local(g, arr_name, av.ty, qbe_is_obj_ty(g, av.ty))
+      let arr_loc = qbe_define_local(g, arr_name, av.ty, !for_iter_borrowed && qbe_is_obj_ty(g, av.ty))
       qbe_store_local_slot(g, av.reg, arr_loc.slot, av.ty)
+      if for_iter_borrowed {
+        g.borrow_owner_slot.set(arr_loc.slot, for_owner_slot)
+        g.borrow_owner_name.set(arr_loc.slot, for_owner_name)
+      }
       let len_name = "@pion_fl_" + g.next_tmp.to_string()
       g.next_tmp = g.next_tmp + 1
       let len_r64 = qbe_tmp(g)
@@ -65087,6 +65783,7 @@ fn qbe_emit_stmt(
       }
       g.len_aliases.remove(len_name)
       g.known_min_len_arrs = loop_inv_kml
+      qbe_unpin_slot_list(g, for_pinned)
       qbe_scope_pop(g)
       qval("0", TUnit)
     }

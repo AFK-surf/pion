@@ -2945,14 +2945,515 @@ fn irc_has_rc_call(lines : Array[String]) -> Bool {
 }
 
 ///|
-/// Run Step 1 (same-block RC pair cancellation) + Step 2 (elimination of RC calls on
-/// proven NULL / immortal values) on a single function body. Zero CFG changes.
+fn irc_parse_store_private(t : String) -> Option[(String, String)] {
+  let prefix_len = if irc_starts_with(t, "storel ") ||
+    irc_starts_with(t, "storew ") ||
+    irc_starts_with(t, "stored ") ||
+    irc_starts_with(t, "stores ") ||
+    irc_starts_with(t, "storeh ") ||
+    irc_starts_with(t, "storeb ") {
+    7
+  } else {
+    0
+  }
+  if prefix_len == 0 {
+    return None
+  }
+  let comma = irc_find_char_unquoted(t, prefix_len, 44)
+  if comma < 0 {
+    return None
+  }
+  let v = irc_trim_slice(t, prefix_len, comma)
+  let a = irc_trim_slice(t, comma + 1, t.length())
+  if v.length() == 0 || !irc_is_valid_qbe_tmp(a) {
+    return None
+  }
+  Some((v, a))
+}
+
+///|
+fn irc_is_private_alloc_rhs(rhs : String) -> Bool {
+  rhs == "alloc8 8" || rhs == "alloc4 4" || rhs == "alloc8 4"
+}
+
+///|
+/// Cross-block acyclic pure-read RC pair cancellation (zero new basic blocks,
+/// bounded O(N) via strictly-forward <= 32-block sub-CFG per `pion_rc_inc`).
+/// Cancels `call $pion_rc_inc(l %x)` together with every post-dominating
+/// `call $pion_rc_dec(l %y)` (where `%y` is `%x`, a copy of `%x`, or a load from
+/// a single-store private `alloc8 8` slot storing `%x` in the `inc` block) when:
+/// - every reachable path out of `inc` stays strictly forward (`succ > cur`),
+/// - every visited successor block is strictly dominated by the `inc` block
+///   (`in_region_preds[u] == cfg.pred_count[u]`),
+/// - every non-trapping path hits a matching `pion_rc_dec` within <= 32 blocks,
+/// - every intervening instruction is pure/whitelisted read-only or a store to
+///   an unescaped private stack slot (zero side effects, zero calls outside the
+///   read-only whitelist, zero negative-offset RC header reads).
+/// Gated by `(disable_mask & 128) == 0`.
+fn irc_cancel_xblock_rc(
+  fn_hdr : String,
+  fn_lines : Array[String],
+  disable_mask : Int,
+) -> Array[String] {
+  if (disable_mask & 128) != 0 {
+    return fn_lines
+  }
+  let n = fn_lines.length()
+  if n == 0 {
+    return fn_lines
+  }
+  let mut has_inc = false
+  let mut has_dec = false
+  let mut scan_i = 0
+  while scan_i < n && !(has_inc && has_dec) {
+    let sl = fn_lines[scan_i]
+    let p0 = irc_first_non_ws(sl)
+    if irc_slice_starts_with(sl, p0, sl.length(), "call $pion_rc_inc(") {
+      has_inc = true
+    } else if irc_slice_starts_with(sl, p0, sl.length(), "call $pion_rc_dec(") {
+      has_dec = true
+    }
+    scan_i = scan_i + 1
+  }
+  if !has_inc || !has_dec {
+    return fn_lines
+  }
+  let allow_safe_load = (disable_mask & 4) == 0
+  let safe_info = if allow_safe_load {
+    irc_collect_safe_load_info(fn_hdr, fn_lines)
+  } else {
+    IrcSafeInfo::{
+      def_count: Map::new(),
+      valid_rc_objs: Map::new(),
+      safe_addrs: Map::new(),
+      dp_addr_of: Map::new(),
+    }
+  }
+  let def_count = safe_info.def_count
+  let safe_load_addrs = safe_info.safe_addrs
+  let cfg = irc_build_cfg(fn_lines)
+  if cfg.disable_cfg {
+    return fn_lines
+  }
+  let nblk = cfg.blk_starts.length()
+  if nblk < 2 {
+    return fn_lines
+  }
+
+  // Pre-strip comments once and collect private non-escaping stack slots
+  // (`alloc8 8` / `alloc4 4` in entry block used only as load/store address).
+  let code : Array[String] = []
+  let priv_slots : Map[String, Bool] = Map::new()
+  let priv_slot_is_8 : Map[String, Bool] = Map::new()
+  let maybe_slot : Array[Bool] = Array::make(1024, false)
+  let entry_end = cfg.blk_ends[0]
+  let mut li = 0
+  while li < n {
+    let t = irc_strip_comment(fn_lines[li])
+    code.push(t)
+    if li < entry_end && t.length() > 0 && str_code_at(t, 0) == 37 {
+      match irc_parse_typed_def(t) {
+        Some((lhs, ty_c, rhs)) =>
+          if ty_c == 108 && irc_def_is_unique(def_count, lhs) && irc_is_private_alloc_rhs(rhs) {
+            priv_slots.set(lhs, true)
+            priv_slot_is_8.set(lhs, rhs == "alloc8 8")
+            maybe_slot[irc_name_bucket(lhs, 0, lhs.length())] = true
+          }
+        None => ()
+      }
+    }
+    li = li + 1
+  }
+
+  // Drop any candidate slot that appears anywhere other than as the address
+  // operand of a load/store (same sound privacy filter as irc_collect_immortal_regs).
+  let slot_store_count : Map[String, Int] = Map::new()
+  if priv_slots.length() > 0 {
+    li = 0
+    while li < n {
+      let t = code[li]
+      let tn = t.length()
+      let mut scan_from = 0
+      let mut scan_to = tn
+      if tn > 0 {
+        if str_code_at(t, 0) == 37 {
+          scan_from = 1
+          match irc_parse_typed_def(t) {
+            Some((_, _, rhs)) => {
+              let rn = rhs.length()
+              let mut op_end = 0
+              while op_end < rn && !irc_is_ws(str_code_at(rhs, op_end)) {
+                op_end = op_end + 1
+              }
+              let op = irc_slice(rhs, 0, op_end)
+              if irc_is_load_op(op) {
+                let addr = irc_trim_slice(rhs, op_end, rn)
+                if irc_is_valid_qbe_tmp(addr) {
+                  scan_to = 0
+                }
+              }
+            }
+            None => ()
+          }
+        } else {
+          match irc_parse_store_private(t) {
+            Some((_, addr)) => {
+              if priv_slots.contains(addr) {
+                let prev = match slot_store_count.get(addr) {
+                  Some(c) => c
+                  None => 0
+                }
+                slot_store_count.set(addr, prev + 1)
+              }
+              scan_from = 7
+              scan_to = irc_find_char_unquoted(t, 7, 44)
+            }
+            None => ()
+          }
+        }
+      }
+      let mut p = scan_from
+      while p < scan_to {
+        if str_code_at(t, p) == 37 {
+          let mut q = p + 1
+          while q < scan_to && irc_is_qbe_ident_char(str_code_at(t, q)) {
+            q = q + 1
+          }
+          if q > p + 1 && maybe_slot[irc_name_bucket(t, p, q)] {
+            priv_slots.remove(irc_slice(t, p, q))
+          }
+          p = q
+        } else {
+          p = p + 1
+        }
+      }
+      li = li + 1
+    }
+  }
+
+  let deleted : Array[Bool] = Array::make(n, false)
+  let mut any_deleted = false
+  let empty_blk : Map[String, Int] = Map::new()
+  // Lazy-cached trap-block classification (-1 = unknown, 0 = non-trap, 1 = trap)
+  // and flat stamp-indexed BFS tables so each `inc` allocates zero Maps for CFG traversal.
+  let trap_blk : Array[Int] = Array::make(nblk, -1)
+  let in_preds_arr : Array[Int] = Array::make(nblk, 0)
+  let in_preds_stamp : Array[Int] = Array::make(nblk, 0)
+  let disc_stamp : Array[Int] = Array::make(nblk, 0)
+  let mut cur_stamp = 0
+
+  // Walk blocks in reverse order so inner RC pairs cancel before outer ones.
+  let mut bi = nblk - 1
+  while bi >= 0 {
+    let bs = cfg.blk_starts[bi]
+    let be = cfg.blk_ends[bi]
+    let ti = cfg.term_idx[bi]
+    if ti >= bs && (cfg.term_kind[bi] == 1 || cfg.term_kind[bi] == 2) {
+      let mut inc_li = ti - 1
+      while inc_li >= bs {
+        if !deleted[inc_li] {
+          let inc_t = code[inc_li]
+          if inc_t.length() > 0 && str_code_at(inc_t, 0) == 99 && irc_match_rc_call(inc_t) == 1 {
+            let x = irc_extract_rc_arg(inc_t)
+            if irc_is_valid_qbe_tmp(x) && irc_def_is_unique(def_count, x) {
+              let aliases_x : Map[String, Bool] = Map::new()
+              aliases_x.set(x, true)
+              let slots_x : Map[String, Bool] = Map::new()
+              let mut ok = true
+              let mut matched_in_same = -1
+              // Scan tail of b_inc after inc_li up to terminator.
+              let mut k = inc_li + 1
+              while k < ti && ok {
+                if !deleted[k] {
+                  let t = code[k]
+                  if t.length() > 0 && str_code_at(t, 0) != 64 {
+                    let rc_k = if str_code_at(t, 0) == 99 { irc_match_rc_call(t) } else { 0 }
+                    if rc_k == 2 {
+                      let darg = irc_extract_rc_arg(t)
+                      if aliases_x.contains(darg) {
+                        matched_in_same = k
+                        break
+                      } else {
+                        ok = false
+                      }
+                    } else if rc_k == 1 || irc_starts_with(t, "call $pion_rc_") {
+                      ok = false
+                    } else {
+                      match irc_parse_store_private(t) {
+                        Some((sv, sa)) =>
+                          if priv_slots.contains(sa) {
+                            let is8 = match priv_slot_is_8.get(sa) {
+                              Some(b) => b
+                              None => false
+                            }
+                            let scnt = match slot_store_count.get(sa) {
+                              Some(c) => c
+                              None => 0
+                            }
+                            if irc_starts_with(t, "storel ") && is8 && scnt == 1 && aliases_x.contains(sv) {
+                              slots_x.set(sa, true)
+                            } else if slots_x.contains(sa) || aliases_x.contains(sv) {
+                              ok = false
+                            }
+                          } else {
+                            ok = false
+                          }
+                        None =>
+                          match irc_parse_typed_def(t) {
+                            Some((lhs, ty_c, rhs)) =>
+                              if aliases_x.contains(lhs) {
+                                ok = false
+                              } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
+                                let la = irc_trim_slice(rhs, 6, rhs.length())
+                                if slots_x.contains(la) && irc_def_is_unique(def_count, lhs) {
+                                  aliases_x.set(lhs, true)
+                                } else {
+                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                    Some(_) => ()
+                                    None => ok = false
+                                  }
+                                }
+                              } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
+                                let ca = irc_trim_slice(rhs, 5, rhs.length())
+                                if aliases_x.contains(ca) && irc_def_is_unique(def_count, lhs) {
+                                  aliases_x.set(lhs, true)
+                                }
+                              } else {
+                                match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                  Some(_) => ()
+                                  None => ok = false
+                                }
+                              }
+                            None =>
+                              match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                Some(_) => ()
+                                None => ok = false
+                              }
+                          }
+                      }
+                    }
+                  }
+                }
+                k = k + 1
+              }
+              if ok && matched_in_same >= 0 {
+                deleted[inc_li] = true
+                deleted[matched_in_same] = true
+                any_deleted = true
+              } else if ok {
+                // Explore strictly-forward dominated sub-CFG (<= 32 blocks).
+                cur_stamp = cur_stamp + 1
+                let st = cur_stamp
+                let pending : Array[Int] = []
+                let matched_decs : Array[Int] = []
+                let mut disc_count = 0
+                let adj0 = cfg.succs[bi]
+                if adj0.length() == 0 {
+                  ok = false
+                }
+                let mut ei0 = 0
+                while ei0 < adj0.length() && ok {
+                  let s = adj0[ei0]
+                  if s <= bi {
+                    ok = false
+                  } else {
+                    if in_preds_stamp[s] != st {
+                      in_preds_stamp[s] = st
+                      in_preds_arr[s] = 1
+                    } else {
+                      in_preds_arr[s] = in_preds_arr[s] + 1
+                    }
+                    if disc_stamp[s] != st {
+                      disc_stamp[s] = st
+                      disc_count = disc_count + 1
+                      pending.push(s)
+                    }
+                  }
+                  ei0 = ei0 + 1
+                }
+                let mut visited_count = 0
+                while ok && pending.length() > 0 {
+                  // Pick smallest block index in `pending` (topological order for strictly-forward DAG).
+                  let mut best_pi = 0
+                  let mut pi = 1
+                  while pi < pending.length() {
+                    if pending[pi] < pending[best_pi] {
+                      best_pi = pi
+                    }
+                    pi = pi + 1
+                  }
+                  let u = pending[best_pi]
+                  let last_p = pending.length() - 1
+                  pending[best_pi] = pending[last_p]
+                  let _ = pending.pop()
+                  visited_count = visited_count + 1
+                  if visited_count > 32 {
+                    ok = false
+                    break
+                  }
+                  let inp = if in_preds_stamp[u] == st { in_preds_arr[u] } else { 0 }
+                  if inp != cfg.pred_count[u] {
+                    // External predecessor outside b_inc's dominated region.
+                    ok = false
+                    break
+                  }
+                  let ubs = cfg.blk_starts[u]
+                  let ube = cfg.blk_ends[u]
+                  let uti = cfg.term_idx[u]
+                  if trap_blk[u] < 0 {
+                    trap_blk[u] = if irc_is_trap_block(fn_lines, ubs, ube, safe_load_addrs, allow_safe_load) { 1 } else { 0 }
+                  }
+                  if trap_blk[u] == 1 {
+                    continue
+                  }
+                  let mut found_dec = false
+                  let mut uk = ubs
+                  let u_scan_end = if uti >= ubs && cfg.term_kind[u] != 4 { uti } else { ube }
+                  while uk < u_scan_end && ok {
+                    if !deleted[uk] {
+                      let t = code[uk]
+                      if t.length() > 0 && str_code_at(t, 0) != 64 {
+                        let rc_k = if str_code_at(t, 0) == 99 { irc_match_rc_call(t) } else { 0 }
+                        if rc_k == 2 {
+                          let darg = irc_extract_rc_arg(t)
+                          if aliases_x.contains(darg) {
+                            matched_decs.push(uk)
+                            found_dec = true
+                            break
+                          } else {
+                            ok = false
+                          }
+                        } else if rc_k == 1 || irc_starts_with(t, "call $pion_rc_") {
+                          ok = false
+                        } else {
+                          match irc_parse_store_private(t) {
+                            Some((sv, sa)) =>
+                              if !priv_slots.contains(sa) || slots_x.contains(sa) || aliases_x.contains(sv) {
+                                ok = false
+                              }
+                            None =>
+                              match irc_parse_typed_def(t) {
+                                Some((lhs, ty_c, rhs)) =>
+                                  if aliases_x.contains(lhs) {
+                                    ok = false
+                                  } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
+                                    let la = irc_trim_slice(rhs, 6, rhs.length())
+                                    if slots_x.contains(la) && irc_def_is_unique(def_count, lhs) {
+                                      aliases_x.set(lhs, true)
+                                    } else {
+                                      match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                        Some(_) => ()
+                                        None => ok = false
+                                      }
+                                    }
+                                  } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
+                                    let ca = irc_trim_slice(rhs, 5, rhs.length())
+                                    if aliases_x.contains(ca) && irc_def_is_unique(def_count, lhs) {
+                                      aliases_x.set(lhs, true)
+                                    }
+                                  } else if irc_has_kw_sep(rhs, "phi") {
+                                    ()
+                                  } else {
+                                    match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                      Some(_) => ()
+                                      None => ok = false
+                                    }
+                                  }
+                                None =>
+                                  match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
+                                    Some(_) => ()
+                                    None => ok = false
+                                  }
+                              }
+                          }
+                        }
+                      }
+                    }
+                    uk = uk + 1
+                  }
+                  if !ok {
+                    break
+                  }
+                  if !found_dec {
+                    if uti < ubs || (cfg.term_kind[u] != 1 && cfg.term_kind[u] != 2) {
+                      ok = false
+                      break
+                    }
+                    let uadj = cfg.succs[u]
+                    if uadj.length() == 0 {
+                      ok = false
+                      break
+                    }
+                    let mut uei = 0
+                    while uei < uadj.length() {
+                      let s = uadj[uei]
+                      if s <= u {
+                        ok = false
+                        break
+                      }
+                      if in_preds_stamp[s] != st {
+                        in_preds_stamp[s] = st
+                        in_preds_arr[s] = 1
+                      } else {
+                        in_preds_arr[s] = in_preds_arr[s] + 1
+                      }
+                      if disc_stamp[s] != st {
+                        if disc_count >= 32 {
+                          ok = false
+                          break
+                        }
+                        disc_stamp[s] = st
+                        disc_count = disc_count + 1
+                        pending.push(s)
+                      }
+                      uei = uei + 1
+                    }
+                  }
+                }
+                if ok && matched_decs.length() > 0 {
+                  deleted[inc_li] = true
+                  let mut mi = 0
+                  while mi < matched_decs.length() {
+                    deleted[matched_decs[mi]] = true
+                    mi = mi + 1
+                  }
+                  any_deleted = true
+                }
+              }
+            }
+          }
+        }
+        inc_li = inc_li - 1
+      }
+    }
+    bi = bi - 1
+  }
+
+  if !any_deleted {
+    return fn_lines
+  }
+  let res : Array[String] = []
+  let mut k = 0
+  while k < n {
+    if !deleted[k] {
+      res.push(fn_lines[k])
+    }
+    k = k + 1
+  }
+  res
+}
+
+///|
+/// Run Step 1 (same-block + cross-block pure-read RC pair cancellation) + Step 2
+/// (elimination of RC calls on proven NULL / immortal values) on a single function
+/// body. Zero CFG changes.
 fn irc_cleanup_fn_body_fast(
   fn_hdr : String,
   fn_lines : Array[String],
   disable_mask : Int,
 ) -> Array[String] {
-  let after_cancel = irc_cancel_same_block_rc(fn_hdr, fn_lines, disable_mask)
+  let after_same = irc_cancel_same_block_rc(fn_hdr, fn_lines, disable_mask)
+  let after_cancel = irc_cancel_xblock_rc(fn_hdr, after_same, disable_mask)
   if !irc_has_rc_call(after_cancel) {
     return after_cancel
   }
