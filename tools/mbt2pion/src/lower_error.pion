@@ -1254,8 +1254,8 @@ fn le_propagate_call(st : LeState, call_expr : String, call_err_ty : String, lin
           let err_v = le_fresh_ident(st, "__mbt_err_")
           "(match " + call_expr + " { Ok(" + ok_v + ") => " + ok_v + ", Err(" + err_v + ") => return Err(" + err_v + ") })"
         }
-        LeFrame::RaisingFn(_, _) =>
-        if st.cfg.use_try_op {
+        LeFrame::RaisingFn(rty, _) =>
+        if st.cfg.use_try_op && rty.length() > 0 {
           call_expr + "?"
         } else {
           let ok_v = le_fresh_ident(st, "__mbt_ok_")
@@ -3087,6 +3087,333 @@ fn le_try_lower_direct_result_call(
   None
 }
 
+///| Lower an inline `fn(...) { ... }` closure at `[val_s, seg_e)` into a `Result[_, MbtFailure]`
+///| raising closure matching a bare-`raise` higher-order test parameter with return type `matched_rty`.
+///| Returns `Some(lowered_fn_str)` (without leading trivia of `val_s`) or `None` if not eligible.
+fn le_try_lower_ho_raise_closure(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  val_s : Int,
+  seg_e : Int,
+  matched_rty : String,
+) -> Option[String] {
+  if !(val_s < seg_e && tokens[val_s].kind == TokenKind::Keyword && tokens[val_s].raw == "fn") {
+    return None
+  }
+  match le_parse_fn_header(src, tokens, val_s, seg_e) {
+    Some((_, op, cp, rty, _has_r, ety, has_rp, clb)) => {
+      let crb = find_matching_delim(tokens, clb)
+      if crb + 1 == seg_e && !has_rp && (ety.length() == 0 || ety == "Failure") {
+        st.need_failure = true
+        let eff_rty = if rty.length() > 0 { rty } else if matched_rty.length() > 0 { matched_rty } else { "Unit" }
+        let emit_ret_ann = if rty.length() > 0 {
+          " -> Result[" + rty + ", " + st.failure_enum + "]"
+        } else if matched_rty == "Unit" {
+          " -> Result[Unit, " + st.failure_enum + "]"
+        } else {
+          ""
+        }
+        let pm : Map[String, String] = Map()
+        let cm : Map[String, String] = Map()
+        le_seed_params(tokens, op, cp, "", pm, cm)
+        st.lex_var_types.push(pm)
+        st.lex_raise_closures.push(cm)
+        st.lex_err_vars.push(Map())
+        let def_i = le_find_defer_in_span(tokens, clb + 1, crb)
+        if def_i >= 0 {
+          le_unsup(st, tokens[def_i].line, tokens[def_i].col, "`defer` inside raising closure is not supported")
+        }
+        st.frames.push(LeFrame::RaisingFn(eff_rty, st.failure_enum))
+        let bt = le_lower_range(st, src, tokens, clb + 1, crb)
+        let always_exits = le_body_always_exits(st, tokens, clb, crb)
+        let _ = st.frames.pop()
+        let _ = st.lex_err_vars.pop()
+        let _ = st.lex_raise_closures.pop()
+        let _ = st.lex_var_types.pop()
+        let tail_triv = tokens[crb].leading_trivia
+        let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
+        let wrapped = if always_exits {
+          "{" + bt + tail_triv + "}"
+        } else if eff_rty == "Unit" {
+          "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
+        } else {
+          "{ Ok({" + bt + tail_triv + tail_nl + "}) }"
+        }
+        let params_txt = src.slice(tokens[op].start_byte, tokens[cp].end_byte)
+        return Some("fn" + params_txt + emit_ret_ann + " " + wrapped)
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///| Parse a MoonBit tuple field index token (`3` or `_3`) -> non-negative slot index, or `-1`.
+fn le_parse_tuple_slot_tok(t : Token) -> Int {
+  let raw = if t.kind == TokenKind::IntLit {
+    t.raw
+  } else if t.kind == TokenKind::Ident && t.raw.length() >= 2 && t.raw.code_unit_at(0) == 95 {
+    t.raw.slice(1, t.raw.length())
+  } else {
+    ""
+  }
+  if raw.length() == 0 {
+    return -1
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < raw.length() {
+    let ch = raw.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return -1
+    }
+    acc = acc * 10 + (ch - 48)
+    i = i + 1
+  }
+  acc
+}
+
+///| Find tuple slots of an unannotated immutable test `let vname = [ (...), ... ]` that are ONLY
+///| read via `for loop_v in vname { ... }` and whose `loop_v.<slot>` projections are ONLY passed
+///| to bare-`raise` higher-order test parameters (`pkg_raise_ho_params`) with a consistent return type.
+fn le_infer_tuple_array_ho_raise_slots(
+  st : LeState,
+  tokens : Array[Token],
+  vname : String,
+  scan_s : Int,
+  scan_e : Int,
+) -> Map[Int, String] {
+  let slot_rty : Map[Int, String] = Map()
+  let bad_slots : Map[Int, Bool] = Map()
+  if !st.is_test || st.in_pub_fn || st.pkg_raise_ho_params.length() == 0 {
+    return slot_rty
+  }
+  // Collect all `for <loop_v> in <vname> { ... }` bodies, failing closed if `vname` is used in any other way
+  // (mutation, aliasing, indexing, or passing to another fn) before being shadowed.
+  let loop_bodies : Array[(String, Int, Int)] = []
+  let mut k = scan_s
+  let mut depth = 0
+  while k < scan_e {
+    let tk = tokens[k]
+    if depth == 0 && tk.kind == TokenKind::Keyword && tk.raw == "let" {
+      let ni = if k + 1 < scan_e && tokens[k + 1].kind == TokenKind::Keyword && tokens[k + 1].raw == "mut" { k + 2 } else { k + 1 }
+      if ni < scan_e && tokens[ni].kind == TokenKind::Ident && tokens[ni].raw == vname {
+        break
+      }
+    }
+    if tk.kind == TokenKind::Ident && tk.raw == vname &&
+    !(k > scan_s && (tokens[k - 1].kind == TokenKind::Dot || tokens[k - 1].kind == TokenKind::ColonColon)) {
+      if k >= scan_s + 3 && tokens[k - 1].kind == TokenKind::Keyword && tokens[k - 1].raw == "in" &&
+      tokens[k - 2].kind == TokenKind::Ident && tokens[k - 3].kind == TokenKind::Keyword && tokens[k - 3].raw == "for" &&
+      k + 1 < scan_e && tokens[k + 1].kind == TokenKind::LBrace {
+        let lb = k + 1
+        let rb = find_matching_delim(tokens, lb)
+        if rb > lb && rb < scan_e {
+          loop_bodies.push((tokens[k - 2].raw, lb + 1, rb))
+          k = rb + 1
+          continue
+        }
+      }
+      // Non-`for .. in vname` use -> fail closed
+      return Map()
+    }
+    depth = le_step_depth(tk.kind, depth)
+    k = k + 1
+  }
+  if loop_bodies.length() == 0 {
+    return slot_rty
+  }
+  for lb_info in loop_bodies {
+    let (loop_v, bs, be) = lb_info
+    // Collect any locally bound identifiers inside `[bs, be)` so shadowed callees fail closed.
+    let inner_binds : Map[String, Bool] = Map()
+    let mut sb_i = bs
+    while sb_i < be {
+      if tokens[sb_i].kind == TokenKind::Keyword && tokens[sb_i].raw == "let" {
+        let mut bi0 = sb_i + 1
+        if bi0 < be && tokens[bi0].kind == TokenKind::Keyword && tokens[bi0].raw == "mut" {
+          bi0 = bi0 + 1
+        }
+        if bi0 < be && tokens[bi0].kind == TokenKind::Ident {
+          inner_binds[tokens[bi0].raw] = true
+        }
+      } else if tokens[sb_i].kind == TokenKind::Keyword && tokens[sb_i].raw == "for" &&
+      sb_i + 1 < be && tokens[sb_i + 1].kind == TokenKind::Ident {
+        inner_binds[tokens[sb_i + 1].raw] = true
+      }
+      sb_i = sb_i + 1
+    }
+    // Track every occurrence of `loop_v.<slot>` inside `[bs, be)` and map which ones sit directly as
+    // a matching argument to an unshadowed `pkg_raise_ho_params` callee.
+    let matched_dot_pos : Map[Int, String] = Map()
+    let mut bi = bs
+    while bi + 2 < be {
+      if tokens[bi].kind == TokenKind::Ident && tokens[bi + 1].kind == TokenKind::LParen &&
+      !(bi > bs && (tokens[bi - 1].kind == TokenKind::Dot || tokens[bi - 1].kind == TokenKind::ColonColon || tokens[bi - 1].raw == "fn")) &&
+      !le_is_lex_bound(st, tokens[bi].raw) && !inner_binds.contains(tokens[bi].raw) && tokens[bi].raw != loop_v {
+        match st.pkg_raise_ho_params.get(tokens[bi].raw) {
+          Some(ho_ps) => {
+            let rp = find_matching_delim(tokens, bi + 1)
+            if rp > bi + 1 && rp < be {
+              let mut seg_s = bi + 2
+              let mut pos_idx = 0
+              while seg_s < rp {
+                let mut seg_e = seg_s
+                let mut ad = 0
+                while seg_e < rp {
+                  if ad == 0 && tokens[seg_e].kind == TokenKind::Comma { break }
+                  ad = le_step_depth(tokens[seg_e].kind, ad)
+                  seg_e = seg_e + 1
+                }
+                if seg_e > seg_s {
+                  let mut label = ""
+                  let mut val_s = seg_s
+                  if seg_s + 2 < seg_e && tokens[seg_s].kind == TokenKind::Ident &&
+                  (tokens[seg_s + 1].kind == TokenKind::Question || tokens[seg_s + 1].kind == TokenKind::Tilde) &&
+                  tokens[seg_s + 2].kind == TokenKind::Eq {
+                    label = tokens[seg_s].raw
+                    val_s = seg_s + 3
+                  } else if seg_s + 1 < seg_e && tokens[seg_s].kind == TokenKind::Ident && tokens[seg_s + 1].kind == TokenKind::Eq {
+                    label = tokens[seg_s].raw
+                    val_s = seg_s + 2
+                  }
+                  if val_s + 3 == seg_e && tokens[val_s].kind == TokenKind::Ident && tokens[val_s].raw == loop_v &&
+                  tokens[val_s + 1].kind == TokenKind::Dot {
+                    let slot = le_parse_tuple_slot_tok(tokens[val_s + 2])
+                    if slot >= 0 {
+                      for hp in ho_ps {
+                        if (label.length() > 0 && hp.0 < 0 && hp.1 == label) ||
+                        (label.length() == 0 && hp.0 >= 0 && hp.0 == pos_idx) {
+                          let want_rty = if hp.2.length() > 0 { hp.2 } else { "Unit" }
+                          matched_dot_pos[val_s] = want_rty
+                          break
+                        }
+                      }
+                    }
+                  }
+                  if label.length() == 0 { pos_idx = pos_idx + 1 }
+                }
+                seg_s = if seg_e < rp { seg_e + 1 } else { rp }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      bi = bi + 1
+    }
+    // Verify every `loop_v` use inside `[bs, be)`: any slot used outside a matching HO param is marked bad;
+    // any whole-tuple escape of `loop_v` fails closed on all slots.
+    let mut ui = bs
+    while ui < be {
+      if tokens[ui].kind == TokenKind::Ident && tokens[ui].raw == loop_v &&
+      !(ui > bs && (tokens[ui - 1].kind == TokenKind::Dot || tokens[ui - 1].kind == TokenKind::ColonColon)) {
+        if ui + 2 < be && tokens[ui + 1].kind == TokenKind::Dot {
+          let slot = le_parse_tuple_slot_tok(tokens[ui + 2])
+          if slot >= 0 {
+            // Check no chained call `(c.3)(...)` or `c.3(...)`
+            let chained = ui + 3 < be && (tokens[ui + 3].kind == TokenKind::LParen || tokens[ui + 3].kind == TokenKind::Dot)
+            match matched_dot_pos.get(ui) {
+              Some(rty) =>
+              if chained {
+                bad_slots[slot] = true
+              } else {
+                match slot_rty.get(slot) {
+                  Some(prev) => if prev != rty { bad_slots[slot] = true }
+                  None => slot_rty[slot] = rty
+                }
+              }
+              None => bad_slots[slot] = true
+            }
+            ui = ui + 3
+            continue
+          }
+        }
+        // Whole `loop_v` escaped or non-slot access -> fail closed
+        return Map()
+      }
+      ui = ui + 1
+    }
+  }
+  for bs_k in bad_slots.keys() {
+    slot_rty.remove(bs_k)
+  }
+  slot_rty
+}
+
+///| Lower a tuple-array literal `[ (e0, e1, ...), ... ]` at `[lb, rb]`, converting inline `fn(...) { ... }`
+///| closures in tuple slots listed by `slot_rty` into `Result[_, MbtFailure]` raising closures.
+fn le_lower_tuple_array_with_ho_slots(
+  st : LeState,
+  src : String,
+  tokens : Array[Token],
+  lb : Int,
+  rb : Int,
+  slot_rty : Map[Int, String],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(tokens[lb].leading_trivia + "[")
+  let mut ei = lb + 1
+  while ei < rb {
+    let mut ee = ei
+    let mut d = 0
+    while ee < rb {
+      if d == 0 && tokens[ee].kind == TokenKind::Comma { break }
+      d = le_step_depth(tokens[ee].kind, d)
+      ee = ee + 1
+    }
+    if ee > ei {
+      if tokens[ei].kind == TokenKind::LParen && find_matching_delim(tokens, ei) + 1 == ee {
+        let trp = ee - 1
+        sb.write_string(tokens[ei].leading_trivia + "(")
+        let mut fi = ei + 1
+        let mut slot = 0
+        while fi < trp {
+          let mut fe = fi
+          let mut fd = 0
+          while fe < trp {
+            if fd == 0 && tokens[fe].kind == TokenKind::Comma { break }
+            fd = le_step_depth(tokens[fe].kind, fd)
+            fe = fe + 1
+          }
+          if fe > fi {
+            let mut emitted = false
+            match slot_rty.get(slot) {
+              Some(mrty) =>
+              match le_try_lower_ho_raise_closure(st, src, tokens, fi, fe, mrty) {
+                Some(cls) => {
+                  sb.write_string(tokens[fi].leading_trivia + cls)
+                  emitted = true
+                }
+                None => ()
+              }
+              None => ()
+            }
+            if !emitted {
+              sb.write_string(le_lower_range(st, src, tokens, fi, fe))
+            }
+            slot = slot + 1
+          }
+          if fe < trp && tokens[fe].kind == TokenKind::Comma {
+            sb.write_string(tokens[fe].leading_trivia + ",")
+          }
+          fi = if fe < trp { fe + 1 } else { trp }
+        }
+        sb.write_string(tokens[trp].leading_trivia + ")")
+      } else {
+        sb.write_string(le_lower_range(st, src, tokens, ei, ee))
+      }
+    }
+    if ee < rb && tokens[ee].kind == TokenKind::Comma {
+      sb.write_string(tokens[ee].leading_trivia + ",")
+    }
+    ei = if ee < rb { ee + 1 } else { rb }
+  }
+  sb.write_string(tokens[rb].leading_trivia + "]")
+  sb.to_string()
+}
+
 ///| Lower call arguments `[arg_s, rp)` for `fn_name`, adapting inline closure arguments passed to
 ///| bare-`raise` higher-order test parameters (`pkg_raise_ho_params`) into `Result[_, MbtFailure]` closures.
 fn le_lower_call_args_for_fn(
@@ -3149,60 +3476,21 @@ fn le_lower_call_args_for_fn(
           break
         }
       }
-      if is_ho_slot && val_s < seg_e && tokens[val_s].kind == TokenKind::Keyword && tokens[val_s].raw == "fn" {
-        match le_parse_fn_header(src, tokens, val_s, seg_e) {
-          Some((_, op, cp, rty, has_r, ety, has_rp, clb)) => {
-            let crb = find_matching_delim(tokens, clb)
-            if crb + 1 == seg_e && !has_rp && (ety.length() == 0 || ety == "Failure") {
-              st.need_failure = true
-              let eff_rty = if rty.length() > 0 { rty } else if matched_rty.length() > 0 { matched_rty } else { "Unit" }
-              let emit_ret_ann = if rty.length() > 0 {
-                " -> Result[" + rty + ", " + st.failure_enum + "]"
-              } else if matched_rty == "Unit" {
-                " -> Result[Unit, " + st.failure_enum + "]"
-              } else {
-                ""
-              }
-              let pm : Map[String, String] = Map()
-              let cm : Map[String, String] = Map()
-              le_seed_params(tokens, op, cp, "", pm, cm)
-              st.lex_var_types.push(pm)
-              st.lex_raise_closures.push(cm)
-              st.lex_err_vars.push(Map())
-              let def_i = le_find_defer_in_span(tokens, clb + 1, crb)
-              if def_i >= 0 {
-                le_unsup(st, tokens[def_i].line, tokens[def_i].col, "`defer` inside raising closure is not supported")
-              }
-              st.frames.push(LeFrame::RaisingFn(eff_rty, st.failure_enum))
-              let bt = le_lower_range(st, src, tokens, clb + 1, crb)
-              let always_exits = le_body_always_exits(st, tokens, clb, crb)
-              let _ = st.frames.pop()
-              let _ = st.lex_err_vars.pop()
-              let _ = st.lex_raise_closures.pop()
-              let _ = st.lex_var_types.pop()
-              let tail_triv = tokens[crb].leading_trivia
-              let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
-              let wrapped = if always_exits {
-                "{" + bt + tail_triv + "}"
-              } else if eff_rty == "Unit" {
-                "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
-              } else {
-                "{ Ok({" + bt + tail_triv + tail_nl + "}) }"
-              }
-              let label_pfx = if val_s > seg_s {
-                tokens[seg_s].leading_trivia + src.slice(tokens[seg_s].start_byte, tokens[val_s - 1].end_byte) + tokens[val_s].leading_trivia
-              } else {
-                tokens[seg_s].leading_trivia
-              }
-              let params_txt = src.slice(tokens[op].start_byte, tokens[cp].end_byte)
-              sb.write_string(label_pfx + "fn" + params_txt + emit_ret_ann + " " + wrapped)
-              if seg_e < rp && tokens[seg_e].kind == TokenKind::Comma {
-                sb.write_string(tokens[seg_e].leading_trivia + ",")
-              }
-              if label.length() == 0 { pos_idx = pos_idx + 1 }
-              seg_s = if seg_e < rp { seg_e + 1 } else { rp }
-              continue
+      if is_ho_slot {
+        match le_try_lower_ho_raise_closure(st, src, tokens, val_s, seg_e, matched_rty) {
+          Some(cls) => {
+            let label_pfx = if val_s > seg_s {
+              tokens[seg_s].leading_trivia + src.slice(tokens[seg_s].start_byte, tokens[val_s - 1].end_byte) + tokens[val_s].leading_trivia
+            } else {
+              tokens[seg_s].leading_trivia
             }
+            sb.write_string(label_pfx + cls)
+            if seg_e < rp && tokens[seg_e].kind == TokenKind::Comma {
+              sb.write_string(tokens[seg_e].leading_trivia + ",")
+            }
+            if label.length() == 0 { pos_idx = pos_idx + 1 }
+            seg_s = if seg_e < rp { seg_e + 1 } else { rp }
+            continue
           }
           None => ()
         }
@@ -3593,7 +3881,7 @@ fn le_lower_range(
               if has_r || has_rp {
                 let crb = find_matching_delim(tokens, clb)
                 let is_test_bare_raise_clo = st.is_test && !st.in_pub_fn && has_r && !has_rp &&
-                ety.length() == 0 && rty.length() > 0
+                ety.length() == 0
                 let valid_et = is_test_bare_raise_clo || (ety.length() > 0 && ety != "Error" &&
                   (ety == "Failure" || st.suberror_names.contains(ety) || ety.starts_with("@") || str_has(ety, "::")))
                 if is_mut || has_type_ann || has_rp || !valid_et {
@@ -3602,7 +3890,8 @@ fn le_lower_range(
                   i = crb + 1
                   continue
                 }
-                let eff_rty = if rty.length() > 0 { rty } else { "Unit" }
+                let infer_ret = is_test_bare_raise_clo && rty.length() == 0
+                let eff_rty = if infer_ret { "" } else if rty.length() > 0 { rty } else { "Unit" }
                 let canon_et = if is_test_bare_raise_clo {
                   st.need_failure = true
                   st.failure_enum
@@ -3615,36 +3904,52 @@ fn le_lower_range(
                 } else {
                   ety
                 }
-                st.lex_raise_closures[st.lex_raise_closures.length() - 1][vname] = canon_et
-                st.lex_var_types[st.lex_var_types.length() - 1][vname] = ""
-                st.lex_err_vars[st.lex_err_vars.length() - 1][vname] = ""
                 let pm : Map[String, String] = Map()
                 let cm : Map[String, String] = Map()
                 le_seed_params(tokens, op, cp, "", pm, cm)
                 st.lex_var_types.push(pm)
                 st.lex_raise_closures.push(cm)
                 st.lex_err_vars.push(Map())
+                let always_exits = le_body_always_exits(st, tokens, clb, crb)
+                if infer_ret && always_exits {
+                  let _ = st.lex_err_vars.pop()
+                  let _ = st.lex_raise_closures.pop()
+                  let _ = st.lex_var_types.pop()
+                  le_unsup(st, tokens[eq_i + 1].line, tokens[eq_i + 1].col, "unsupported always-exiting unannotated `raise` in local closure `" + vname + "`")
+                  sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[crb].end_byte))
+                  i = crb + 1
+                  continue
+                }
+                let outer_idx = st.lex_raise_closures.length() - 2
+                st.lex_raise_closures[outer_idx][vname] = canon_et
+                st.lex_var_types[outer_idx][vname] = ""
+                st.lex_err_vars[outer_idx][vname] = ""
                 let def_i = le_find_defer_in_span(tokens, clb + 1, crb)
                 if def_i >= 0 {
                   le_unsup(st, tokens[def_i].line, tokens[def_i].col, "`defer` inside raising local closure is not supported")
                 }
                 st.frames.push(LeFrame::RaisingFn(eff_rty, canon_et))
                 let bt = le_lower_range(st, src, tokens, clb + 1, crb)
-                let always_exits = le_body_always_exits(st, tokens, clb, crb)
                 let _ = st.frames.pop()
                 let _ = st.lex_err_vars.pop()
                 let _ = st.lex_raise_closures.pop()
                 let _ = st.lex_var_types.pop()
                 let tail_triv = tokens[crb].leading_trivia
                 let tail_nl = if tail_triv.ends_with("\n") { "" } else { "\n" }
-                let wrapped = if always_exits {
-                  "{" + bt + tail_triv + "}"
-                } else if eff_rty == "Unit" {
-                  "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
+                if infer_ret {
+                  let err_pin = "if false { return Err(" + emit_et + "::Failure(\"\")) }; "
+                  let wrapped = "{ " + err_pin + "Ok({" + bt + tail_triv + tail_nl + "}) }"
+                  sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[eq_i].end_byte) + " fn" + src.slice(tokens[op].start_byte, tokens[cp].end_byte) + " " + wrapped)
                 } else {
-                  "{ Ok({" + bt + tail_triv + tail_nl + "}) }"
+                  let wrapped = if always_exits {
+                    "{" + bt + tail_triv + "}"
+                  } else if eff_rty == "Unit" {
+                    "{" + bt + tail_triv + tail_nl + "  Ok(())\n}"
+                  } else {
+                    "{ Ok({" + bt + tail_triv + tail_nl + "}) }"
+                  }
+                  sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[eq_i].end_byte) + " fn" + src.slice(tokens[op].start_byte, tokens[cp].end_byte) + " -> Result[" + eff_rty + ", " + emit_et + "] " + wrapped)
                 }
-                sb.write_string(t.leading_trivia + src.slice(t.start_byte, tokens[eq_i].end_byte) + " fn" + src.slice(tokens[op].start_byte, tokens[cp].end_byte) + " -> Result[" + eff_rty + ", " + emit_et + "] " + wrapped)
                 i = crb + 1
                 continue
               }
@@ -3657,9 +3962,26 @@ fn le_lower_range(
           } else {
             src.slice(t.start_byte, tokens[eq_i].end_byte)
           }
-          sb.write_string(t.leading_trivia + lhs_decl_str + le_lower_range(st, src, tokens, eq_i + 1, rhs_end))
           let mut rhs_ce = rhs_end
           while rhs_ce > eq_i + 1 && tokens[rhs_ce - 1].kind == TokenKind::Semi { rhs_ce = rhs_ce - 1 }
+          let mut rhs_str = ""
+          if !has_type_ann && !is_mut && st.is_test && !st.in_pub_fn &&
+          eq_i + 1 < rhs_ce && tokens[eq_i + 1].kind == TokenKind::LBracket &&
+          find_matching_delim(tokens, eq_i + 1) + 1 == rhs_ce {
+            let ho_slots = le_infer_tuple_array_ho_raise_slots(st, tokens, vname, rhs_end, end)
+            if ho_slots.length() > 0 {
+              let trail_semi = if rhs_ce < rhs_end {
+                le_lower_range(st, src, tokens, rhs_ce, rhs_end)
+              } else {
+                ""
+              }
+              rhs_str = le_lower_tuple_array_with_ho_slots(st, src, tokens, eq_i + 1, rhs_ce - 1, ho_slots) + trail_semi
+            }
+          }
+          if rhs_str.length() == 0 {
+            rhs_str = le_lower_range(st, src, tokens, eq_i + 1, rhs_end)
+          }
+          sb.write_string(t.leading_trivia + lhs_decl_str + rhs_str)
           if ann_ty.length() == 0 && eq_i + 1 < rhs_ce {
             let r1 = tokens[eq_i + 1]
             if r1.kind == TokenKind::UpperIdent && eq_i + 2 < rhs_ce && tokens[eq_i + 2].kind == TokenKind::ColonColon {
