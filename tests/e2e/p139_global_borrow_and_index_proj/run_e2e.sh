@@ -458,6 +458,166 @@ fn test_mut_global_chain_and_arr_eq_adversarial(seed : Int) -> Int {
   if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 { 20 } else { 0 }
 }
 
+struct PinNode {
+  label : String
+  child : Option[PinNode]
+}
+
+struct PinPair {
+  opt : Option[PinNode]
+  tag : Int
+}
+
+enum PinFour {
+  PFA(PinNode)
+  PFB(Int)
+  PFC(Int)
+  PFD(Int)
+}
+
+struct PinCbBox {
+  cb : (Int) -> Int
+  tag : Int
+}
+
+fn pin_dyn(seed : Int, prefix : String) -> String {
+  prefix + "_" + seed.to_string() + "_" + (seed * 7 + 3).to_string()
+}
+
+fn pin_mk_node(seed : Int) -> PinNode {
+  PinNode::{
+    label: pin_dyn(seed, "lbl"),
+    child: Some(PinNode::{ label: pin_dyn(seed + 1, "gc"), child: None }),
+  }
+}
+
+fn pin_mk_opt(seed : Int) -> Option[PinNode] {
+  Some(pin_mk_node(seed))
+}
+
+fn pin_c1(seed : Int) -> Int {
+  let opt = pin_mk_opt(seed)
+  match opt {
+    Some(n) => return [opt].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+fn pin_c2(seed : Int) -> Int {
+  let opt = pin_mk_opt(seed)
+  if opt is Some(n) {
+    return [opt].length() + (n.label + "!").length()
+  }
+  0
+}
+
+fn pin_c3(seed : Int) -> Int {
+  let opt = pin_mk_opt(seed)
+  match (opt, 1) {
+    (Some(n), _) => return [opt].length() + (n.label + "!").length()
+    _ => 0
+  }
+}
+
+fn pin_c4(seed : Int) -> Int {
+  let p = PinPair::{ opt: pin_mk_opt(seed), tag: seed }
+  match p.opt {
+    Some(n) => return [PinPair::{ ..p, opt: None }].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+fn pin_c5(seed : Int) -> Int {
+  let s = pin_dyn(seed, "clo")
+  let opt : Option[(Int) -> Int] = Some(fn(x : Int) -> Int { (s + "!").length() + x })
+  match opt {
+    Some(f) => return f([opt].length())
+    None => 0
+  }
+}
+
+fn pin_c6(seed : Int) -> Int {
+  let fw = PinFour::PFA(pin_mk_node(seed))
+  match fw {
+    PFA(n) => return [fw].length() + (n.label + "!").length()
+    PFB(x) => x
+    PFC(x) => x
+    PFD(x) => x
+  }
+}
+
+fn pin_c7(seed : Int) -> Int {
+  let opt = pin_mk_opt(seed)
+  if opt is Some(c) && c.child is Some(gc) {
+    return [opt].length() + (gc.label + "!").length()
+  }
+  0
+}
+
+fn pin_c8(seed : Int) -> (Int, Int) {
+  let opt = pin_mk_opt(seed)
+  match opt {
+    Some(n) => return ([opt].length(), (n.label + "!").length())
+    None => (0, 0)
+  }
+}
+
+fn pin_c9(seed : Int) -> Int {
+  if pin_mk_opt(seed) is Some(c) && c.child is Some(gc) {
+    return [c].length() + (gc.label + "!").length()
+  }
+  0
+}
+
+fn pin_c10(seed : Int, flag : Bool) -> Int {
+  let opt = pin_mk_opt(seed)
+  match opt {
+    Some(n) if flag => return [opt].length() + (n.label + "!").length()
+    _ => 0
+  }
+}
+
+fn pin_c11(seed : Int) -> Int {
+  let arr : Array[Option[PinNode]] = [pin_mk_opt(seed)]
+  match arr[0] {
+    Some(n) => return [arr].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+fn pin_c12(seed : Int) -> Int {
+  let s = pin_dyn(seed, "fld")
+  let box = PinCbBox::{ cb: fn(x : Int) -> Int { (s + "!").length() + x }, tag: seed }
+  return box.cb([PinCbBox::{ ..box, tag: seed + 1 }].length())
+}
+
+fn test_borrow_owner_pinning() -> Int {
+  let mut i = 1
+  while i <= 15 {
+    let el = pin_dyn(i, "lbl").length() + 1
+    let eg = pin_dyn(i + 1, "gc").length() + 1
+    let ec = pin_dyn(i, "clo").length() + 1
+    let ef = pin_dyn(i, "fld").length() + 1
+    let (a8, b8) = pin_c8(i)
+    if pin_c1(i) != 1 + el ||
+      pin_c2(i) != 1 + el ||
+      pin_c3(i) != 1 + el ||
+      pin_c4(i) != 1 + el ||
+      pin_c5(i) != 1 + ec ||
+      pin_c6(i) != 1 + el ||
+      pin_c7(i) != 1 + eg ||
+      a8 != 1 || b8 != el ||
+      pin_c9(i) != 1 + eg ||
+      pin_c10(i, true) != 1 + el ||
+      pin_c11(i) != 1 + el ||
+      pin_c12(i) != 1 + ef {
+      return 0
+    }
+    i = i + 1
+  }
+  10
+}
+
 fn main(world : World) -> Int {
   let mut total = 0
   total = total + test_global_signals()
@@ -469,6 +629,7 @@ fn main(world : World) -> Int {
   total = total + test_mut_global_chain_and_arr_eq_adversarial(3)
   total = total + test_rec_walk()
   total = total + test_mt_imm_proj(world)
+  total = total + test_borrow_owner_pinning()
   io_println(world, "p139_ok:" + total.to_string())
   0
 }
@@ -505,7 +666,7 @@ PY
 DEV_OUT="$("$TMP_DIR/p139_dev")"
 REL_OUT="$("$TMP_DIR/p139_rel")"
 echo "p139_global_borrow_and_index_proj -> dev=$DEV_OUT release=$REL_OUT"
-[ "$DEV_OUT" = "p139_ok:205" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
+[ "$DEV_OUT" = "p139_ok:215" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan and TSan checks (fail closed when PION_REQUIRE_SANITIZERS=1).

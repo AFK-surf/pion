@@ -24294,3 +24294,181 @@ test "w3 borrow rc elision runtime safety: aliasing, mut capture, guard fail, es
   assert_eq(dropped_len, 20)
   assert_eq(saved_cb(), 20)
 }
+
+///|
+struct W3PinNode {
+  label : String
+  child : Option[W3PinNode]
+}
+
+///|
+struct W3PinPair {
+  opt : Option[W3PinNode]
+  tag : Int
+}
+
+///|
+enum W3PinFour {
+  PA(W3PinNode)
+  PB(Int)
+  PC(Int)
+  PD(Int)
+}
+
+///|
+struct W3PinCbBox {
+  cb : (Int) -> Int
+  tag : Int
+}
+
+///|
+fn w3_pin_dyn_str(seed : Int, prefix : String) -> String {
+  prefix + "_" + seed.to_string() + "_" + (seed * 7 + 3).to_string()
+}
+
+///|
+fn w3_pin_make_node(seed : Int) -> W3PinNode {
+  W3PinNode::{
+    label: w3_pin_dyn_str(seed, "lbl"),
+    child: Some(W3PinNode::{ label: w3_pin_dyn_str(seed + 1, "gc"), child: None }),
+  }
+}
+
+///|
+fn w3_pin_make_opt(seed : Int) -> Option[W3PinNode] {
+  Some(w3_pin_make_node(seed))
+}
+
+///|
+fn w3_pin_case1_match_return_move(seed : Int) -> Int {
+  let opt = w3_pin_make_opt(seed)
+  match opt {
+    Some(n) => return [opt].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+///|
+fn w3_pin_case2_if_is_return_move(seed : Int) -> Int {
+  let opt = w3_pin_make_opt(seed)
+  if opt is Some(n) {
+    return [opt].length() + (n.label + "!").length()
+  }
+  0
+}
+
+///|
+fn w3_pin_case3_tuple_match_return_move(seed : Int) -> Int {
+  let opt = w3_pin_make_opt(seed)
+  match (opt, 1) {
+    (Some(n), _) => return [opt].length() + (n.label + "!").length()
+    _ => 0
+  }
+}
+
+///|
+fn w3_pin_case4_field_match_spread_reuse(seed : Int) -> Int {
+  let p = W3PinPair::{ opt: w3_pin_make_opt(seed), tag: seed }
+  match p.opt {
+    Some(n) => return [W3PinPair::{ ..p, opt: None }].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+///|
+fn w3_pin_case5_match_borrowed_closure_move(seed : Int) -> Int {
+  let s = w3_pin_dyn_str(seed, "clo")
+  let opt : Option[(Int) -> Int] = Some(fn(x : Int) -> Int { (s + "!").length() + x })
+  match opt {
+    Some(f) => return f([opt].length())
+    None => 0
+  }
+}
+
+///|
+fn w3_pin_case6_jtbl_match_return_move(seed : Int) -> Int {
+  let fw = W3PinFour::PA(w3_pin_make_node(seed))
+  match fw {
+    PA(n) => return [fw].length() + (n.label + "!").length()
+    PB(x) => x
+    PC(x) => x
+    PD(x) => x
+  }
+}
+
+///|
+fn w3_pin_case7_chained_if_is_owner_move(seed : Int) -> Int {
+  let opt = w3_pin_make_opt(seed)
+  if opt is Some(c) && c.child is Some(gc) {
+    return [opt].length() + (gc.label + "!").length()
+  }
+  0
+}
+
+///|
+fn w3_pin_case8_tail_tuple_match_return_move(seed : Int) -> (Int, Int) {
+  let opt = w3_pin_make_opt(seed)
+  match opt {
+    Some(n) => return ([opt].length(), (n.label + "!").length())
+    None => (0, 0)
+  }
+}
+
+///|
+fn w3_pin_case9_temp_scrut_chained_if_is(seed : Int) -> Int {
+  if w3_pin_make_opt(seed) is Some(c) && c.child is Some(gc) {
+    return [c].length() + (gc.label + "!").length()
+  }
+  0
+}
+
+///|
+fn w3_pin_case10_guarded_match_return_move(seed : Int, flag : Bool) -> Int {
+  let opt = w3_pin_make_opt(seed)
+  match opt {
+    Some(n) if flag => return [opt].length() + (n.label + "!").length()
+    _ => 0
+  }
+}
+
+///|
+fn w3_pin_case11_arr_index_match_return_move(seed : Int) -> Int {
+  let arr : Array[Option[W3PinNode]] = [w3_pin_make_opt(seed)]
+  match arr[0] {
+    Some(n) => return [arr].length() + (n.label + "!").length()
+    None => 0
+  }
+}
+
+///|
+fn w3_pin_case12_closure_field_spread_arg(seed : Int) -> Int {
+  let s = w3_pin_dyn_str(seed, "fld")
+  let box = W3PinCbBox::{ cb: fn(x : Int) -> Int { (s + "!").length() + x }, tag: seed }
+  return box.cb([W3PinCbBox::{ ..box, tag: seed + 1 }].length())
+}
+
+///|
+test "w3 borrow rc elision: owner slot pinning against move, early-drop, and spread reuse" {
+  let mut i = 1
+  while i <= 20 {
+    let expected_lbl = w3_pin_dyn_str(i, "lbl").length() + 1
+    let expected_gc = w3_pin_dyn_str(i + 1, "gc").length() + 1
+    let expected_clo = w3_pin_dyn_str(i, "clo").length() + 1
+    let expected_fld = w3_pin_dyn_str(i, "fld").length() + 1
+    assert_eq(w3_pin_case1_match_return_move(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case2_if_is_return_move(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case3_tuple_match_return_move(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case4_field_match_spread_reuse(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case5_match_borrowed_closure_move(i), 1 + expected_clo)
+    assert_eq(w3_pin_case6_jtbl_match_return_move(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case7_chained_if_is_owner_move(i), 1 + expected_gc)
+    let (a8, b8) = w3_pin_case8_tail_tuple_match_return_move(i)
+    assert_eq(a8, 1)
+    assert_eq(b8, expected_lbl)
+    assert_eq(w3_pin_case9_temp_scrut_chained_if_is(i), 1 + expected_gc)
+    assert_eq(w3_pin_case10_guarded_match_return_move(i, true), 1 + expected_lbl)
+    assert_eq(w3_pin_case11_arr_index_match_return_move(i), 1 + expected_lbl)
+    assert_eq(w3_pin_case12_closure_field_spread_arg(i), 1 + expected_fld)
+    i = i + 1
+  }
+}
