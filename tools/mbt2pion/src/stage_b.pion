@@ -3921,6 +3921,93 @@ fn shadowed_ctor_edit(
   }
 }
 
+///| Try qualifying a shadowed bare enum ctor directly at `expr_ti`, inside `[BareCtor, ...]`,
+///| or inside `mbt_compat::arr_map(xs, fn(_) { BareCtor })` / `arr_mapi`.
+fn shadowed_ctor_in_expr_at(
+  toks : Array[Token],
+  expr_ti : Int,
+  expected : String,
+  found : String,
+  owns : (String, String, Bool) -> Bool,
+) -> Option[ShadowedCtorEdit] {
+  let n = toks.length() - 1
+  if expr_ti < 0 || expr_ti >= n {
+    return None
+  }
+  match shadowed_ctor_edit(toks, expr_ti, expected, found, owns) {
+    Some(ed) => return Some(ed)
+    None => ()
+  }
+  let t = toks[expr_ti]
+  match (stage_b_extract_array_elem_ty(expected), stage_b_extract_array_elem_ty(found)) {
+    (Some(exp_el), Some(fnd_el)) =>
+    if exp_el != fnd_el {
+      if t.kind == TokenKind::LBracket {
+        let rb = find_matching_delim(toks, expr_ti)
+        if rb > expr_ti + 1 && rb < n {
+          for sp in stage_b_split_comma_spans(toks, expr_ti + 1, rb) {
+            match shadowed_ctor_edit(toks, sp.0, exp_el, fnd_el, owns) {
+              Some(ed) => return Some(ed)
+              None => ()
+            }
+          }
+        }
+      } else if t.kind == TokenKind::Ident && t.raw == "mbt_compat" && expr_ti + 3 < n &&
+      toks[expr_ti + 1].kind == TokenKind::ColonColon &&
+      (toks[expr_ti + 2].raw == "arr_map" || toks[expr_ti + 2].raw == "arr_mapi") &&
+      toks[expr_ti + 3].kind == TokenKind::LParen {
+        let cp = find_matching_delim(toks, expr_ti + 3)
+        if cp > expr_ti + 4 && cp < n {
+          let cargs = stage_b_split_comma_spans(toks, expr_ti + 4, cp)
+          if cargs.length() == 2 {
+            let (cs, ce) = cargs[1]
+            if cs + 3 < ce && toks[cs].kind == TokenKind::Keyword && toks[cs].raw == "fn" &&
+            toks[cs + 1].kind == TokenKind::LParen {
+              let fn_cp = find_matching_delim(toks, cs + 1)
+              let mut clb = fn_cp + 1
+              while clb < ce && toks[clb].kind != TokenKind::LBrace { clb = clb + 1 }
+              if clb < ce && toks[clb].kind == TokenKind::LBrace {
+                let crb = find_matching_delim(toks, clb)
+                if crb == ce - 1 && crb > clb + 1 {
+                  let mut tail_s = clb + 1
+                  while tail_s < crb && toks[tail_s].kind == TokenKind::Semi { tail_s = tail_s + 1 }
+                  if tail_s < crb {
+                    match shadowed_ctor_edit(toks, tail_s, exp_el, fnd_el, owns) {
+                      Some(ed) => if ed.span_e + 1 == crb { return Some(ed) }
+                      None => ()
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+///| Locate the RHS start token of a same-line `let <aa_name> = <rhs>` assert temp binding before `limit_ti`.
+fn find_same_line_aa_rhs_ti(toks : Array[Token], line_lo : Int, limit_ti : Int, aa_name : String) -> Int {
+  if !(aa_name.starts_with("__mbt_aa_") || aa_name.starts_with("__aa_")) {
+    return -1
+  }
+  let mut k = line_lo
+  while k + 3 < limit_ti {
+    if toks[k].kind == TokenKind::Keyword && toks[k].raw == "let" {
+      let ni = if toks[k + 1].kind == TokenKind::Keyword && toks[k + 1].raw == "mut" { k + 2 } else { k + 1 }
+      if ni + 2 < limit_ti && toks[ni].kind == TokenKind::Ident && toks[ni].raw == aa_name &&
+      toks[ni + 1].kind == TokenKind::Eq {
+        return ni + 2
+      }
+    }
+    k = k + 1
+  }
+  -1
+}
+
 ///| Edit for a bare enum constructor that a same-named variant of another enum shadows: a type-mismatch
 ///| diagnostic on the constructor itself (column on its name, or on the `(` of its payload), or on an
 ///| `==` / `!=` one of whose operands it is (column on the operator; `expected` / `found` are the left / right
@@ -3951,13 +4038,28 @@ fn rewrite_shadowed_enum_ctor_at(
     let t = toks[ti]
     if is_cmp {
       if t.col == d.col && (t.kind == TokenKind::EqEq || t.kind == TokenKind::BangEq) {
-        let rhs = shadowed_ctor_edit(toks, ti + 1, expected, found, owns)
+        let mut rhs = shadowed_ctor_edit(toks, ti + 1, expected, found, owns)
         // A left operand ends right before the operator: only a nullary constructor opening its own operand.
-        let lhs = if ti > 0 && toks[ti - 1].kind == TokenKind::UpperIdent &&
+        let mut lhs = if ti > 0 && toks[ti - 1].kind == TokenKind::UpperIdent &&
         (ti == 1 || shadowed_ctor_opens_operand(toks[ti - 2])) {
           shadowed_ctor_edit(toks, ti - 1, found, expected, owns)
         } else {
           None
+        }
+        if lhs is None && rhs is None {
+          // Resolve same-line `assert_eq` / `assert_not_eq` temps (`let __mbt_aa_N = <expr>; ... __mbt_aa_M == __mbt_aa_N`)
+          if ti + 1 < n && toks[ti + 1].kind == TokenKind::Ident {
+            let rhs_expr = find_same_line_aa_rhs_ti(toks, lo, ti, toks[ti + 1].raw)
+            if rhs_expr >= 0 {
+              rhs = shadowed_ctor_in_expr_at(toks, rhs_expr, expected, found, owns)
+            }
+          }
+          if ti > 0 && toks[ti - 1].kind == TokenKind::Ident {
+            let lhs_expr = find_same_line_aa_rhs_ti(toks, lo, ti, toks[ti - 1].raw)
+            if lhs_expr >= 0 {
+              lhs = shadowed_ctor_in_expr_at(toks, lhs_expr, found, expected, owns)
+            }
+          }
         }
         return match (lhs, rhs) {
           (Some(l), None) => Some(l)
@@ -4002,53 +4104,9 @@ fn rewrite_shadowed_enum_ctor_at(
         return shadowed_ctor_edit(toks, ti, expected, found, owns)
       }
     } else if t.col == d.col {
-      // `Array[ExpectedEnum]` vs `Array[FoundEnum]` on `mbt_compat::arr_map(xs, fn(_) { BareCtor })` or `[BareCtor, ...]`.
-      match (stage_b_extract_array_elem_ty(expected), stage_b_extract_array_elem_ty(found)) {
-        (Some(exp_el), Some(fnd_el)) =>
-        if exp_el != fnd_el {
-          if t.kind == TokenKind::LBracket {
-            let rb = find_matching_delim(toks, ti)
-            if rb > ti + 1 && rb < n {
-              for sp in stage_b_split_comma_spans(toks, ti + 1, rb) {
-                match shadowed_ctor_edit(toks, sp.0, exp_el, fnd_el, owns) {
-                  Some(ed) => return Some(ed)
-                  None => ()
-                }
-              }
-            }
-          } else if t.kind == TokenKind::Ident && t.raw == "mbt_compat" && ti + 3 < n &&
-          toks[ti + 1].kind == TokenKind::ColonColon &&
-          (toks[ti + 2].raw == "arr_map" || toks[ti + 2].raw == "arr_mapi") &&
-          toks[ti + 3].kind == TokenKind::LParen {
-            let cp = find_matching_delim(toks, ti + 3)
-            if cp > ti + 4 && cp < n {
-              let cargs = stage_b_split_comma_spans(toks, ti + 4, cp)
-              if cargs.length() == 2 {
-                let (cs, ce) = cargs[1]
-                if cs + 3 < ce && toks[cs].kind == TokenKind::Keyword && toks[cs].raw == "fn" &&
-                toks[cs + 1].kind == TokenKind::LParen {
-                  let fn_cp = find_matching_delim(toks, cs + 1)
-                  let mut clb = fn_cp + 1
-                  while clb < ce && toks[clb].kind != TokenKind::LBrace { clb = clb + 1 }
-                  if clb < ce && toks[clb].kind == TokenKind::LBrace {
-                    let crb = find_matching_delim(toks, clb)
-                    if crb == ce - 1 && crb > clb + 1 {
-                      let mut tail_s = clb + 1
-                      while tail_s < crb && toks[tail_s].kind == TokenKind::Semi { tail_s = tail_s + 1 }
-                      if tail_s < crb {
-                        match shadowed_ctor_edit(toks, tail_s, exp_el, fnd_el, owns) {
-                          Some(ed) => if ed.span_e + 1 == crb { return Some(ed) }
-                          None => ()
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-        _ => ()
+      match shadowed_ctor_in_expr_at(toks, ti, expected, found, owns) {
+        Some(ed) => return Some(ed)
+        None => ()
       }
     }
     ti = ti + 1
@@ -7859,6 +7917,262 @@ fn apply_nested_mapkey_edits(
 ///| the receiver is `mbt_compat::OrderedMap`/`OrderedSet`, canonicalized key `K` is a sealed
 ///| built-in `MapKey` type, `mbt_compat` is not shadowed, and no `new_by` construction taints the
 ///| enclosing function or package globals.
+///| Fallback receiver type lookup for `.get(k)` / `.contains(k)` inside an unlowered
+///| `<arr>.(iter|iter2|rev_iter)().(any|all|find_first)(fn(p) { ... })` callback where `pionc`
+///| cannot yet infer closure parameter `p` until `.iter()` is lowered. Also recovers the
+///| `mbt_compat::OrderedMap[String, mbt_compat::MbtJson]` binding `o` inside `match m { mbt_compat::MbtJson::Object(o) => ... }`.
+fn stage_b_infer_mapkey_recv_in_unlowered_iter(
+  pkg_ms : PkgMutationSummary,
+  tokens : Array[Token],
+  dot_ti : Int,
+  body_open : Int,
+  content : String,
+  qfi : QtFileIndex,
+) -> Option[String] {
+  if body_open < 0 || dot_ti <= body_open {
+    return None
+  }
+  let vt : Map[String, String] = Map()
+  let mut found_ctx = false
+  let mut b = dot_ti
+  while true {
+    let o = enclosing_open(tokens, b, body_open, TokenKind::LBrace)
+    if o < 0 || o <= body_open {
+      break
+    }
+    let (kind, kw_i, _) = find_block_header_kind(tokens, o, body_open)
+    if kind == "fn" {
+      let op = enclosing_open(tokens, kw_i, body_open, TokenKind::LParen)
+      if op >= 5 && tokens[op - 1].kind == TokenKind::Ident &&
+      (tokens[op - 1].raw == "any" || tokens[op - 1].raw == "all" || tokens[op - 1].raw == "find_first") &&
+      tokens[op - 2].kind == TokenKind::Dot &&
+      tokens[op - 3].kind == TokenKind::RParen && tokens[op - 4].kind == TokenKind::LParen &&
+      (tokens[op - 5].raw == "iter" || tokens[op - 5].raw == "iter2" || tokens[op - 5].raw == "rev_iter") &&
+      op >= 6 && tokens[op - 6].kind == TokenKind::Dot {
+        let iter_dot = op - 6
+        let arr_s = receiver_path_start_token(tokens, iter_dot - 1)
+        if arr_s >= 0 && arr_s < iter_dot {
+          let arr_ty_opt = qt_lookup_expr_span_ty(qfi, content, tokens[arr_s].start_byte, tokens[iter_dot - 1].end_byte, true)
+          let elem_ty = match arr_ty_opt {
+            Some(at) => ms_extract_array_elem_ty(qt_strip_pkg_hash(at).trim())
+            None => ""
+          }
+          if elem_ty.length() > 0 && kw_i + 1 < o && tokens[kw_i + 1].kind == TokenKind::LParen {
+            let cl_cp = find_matching_delim(tokens, kw_i + 1)
+            let pnames = collect_pion_fn_param_names(tokens, kw_i + 1, cl_cp)
+            if pnames.length() >= 1 {
+              let ep = pnames[pnames.length() - 1]
+              if ep.length() > 0 && ep != "_" && !vt.contains(ep) {
+                // Verify `ep` is not shadowed inside `(o, dot_ti)` by a `let`, `for`, or inner closure param.
+                let ep_shadow : Map[String, Bool] = Map()
+                let mut esk = o + 1
+                while esk < dot_ti {
+                  if tokens[esk].kind == TokenKind::Keyword && tokens[esk].raw == "let" {
+                    let mut p_s = esk + 1
+                    if p_s < dot_ti && tokens[p_s].kind == TokenKind::Keyword && tokens[p_s].raw == "mut" {
+                      p_s = p_s + 1
+                    }
+                    let mut p_e = p_s
+                    let mut pd = 0
+                    while p_e < dot_ti {
+                      let pk = tokens[p_e].kind
+                      if pd == 0 && (pk == TokenKind::Eq || pk == TokenKind::Colon || pk == TokenKind::Semi) { break }
+                      if pk == TokenKind::LParen || pk == TokenKind::LBracket || pk == TokenKind::LBrace { pd = pd + 1 }
+                      else if pk == TokenKind::RParen || pk == TokenKind::RBracket || pk == TokenKind::RBrace { if pd > 0 { pd = pd - 1 } }
+                      p_e = p_e + 1
+                    }
+                    ms_add_pat_idents(tokens, p_s, p_e, ep_shadow)
+                  } else if tokens[esk].kind == TokenKind::Keyword && tokens[esk].raw == "for" {
+                    let mut p_e = esk + 1
+                    let mut pd = 0
+                    while p_e < dot_ti {
+                      let pk = tokens[p_e].kind
+                      if pd == 0 && ((pk == TokenKind::Keyword && tokens[p_e].raw == "in") || pk == TokenKind::LBrace) { break }
+                      if pk == TokenKind::LParen || pk == TokenKind::LBracket || pk == TokenKind::LBrace { pd = pd + 1 }
+                      else if pk == TokenKind::RParen || pk == TokenKind::RBracket || pk == TokenKind::RBrace { if pd > 0 { pd = pd - 1 } }
+                      p_e = p_e + 1
+                    }
+                    ms_add_pat_idents(tokens, esk + 1, p_e, ep_shadow)
+                  } else if tokens[esk].kind == TokenKind::Keyword && tokens[esk].raw == "fn" &&
+                  esk + 1 < dot_ti && tokens[esk + 1].kind == TokenKind::LParen {
+                    let icp = find_matching_delim(tokens, esk + 1)
+                    if icp > esk + 1 && icp < dot_ti {
+                      for ipn in collect_pion_fn_param_names(tokens, esk + 1, icp) {
+                        if ipn.length() > 0 && ipn != "_" {
+                          ep_shadow[ipn] = true
+                        }
+                      }
+                    }
+                  }
+                  esk = esk + 1
+                }
+                if !ep_shadow.contains(ep) {
+                  vt[ep] = elem_ty
+                  found_ctx = true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    b = o
+  }
+  // Check for an enclosing `match <scrut> { ... MbtJson::Object(<o>) => ... <dot_ti> ... }` arm
+  // whose pattern binds `tokens[dot_ti - 1].raw` directly to the `MbtJson::Object` map payload.
+  if tokens[dot_ti - 1].kind == TokenKind::Ident &&
+  !(dot_ti >= 2 && (tokens[dot_ti - 2].kind == TokenKind::Dot || tokens[dot_ti - 2].kind == TokenKind::ColonColon)) {
+    let target_v = tokens[dot_ti - 1].raw
+    let mut k = dot_ti - 1
+    let mut d = 0
+    let mut arm_arrow = -1
+    while k > body_open {
+      let kk = tokens[k].kind
+      if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace {
+        d = d + 1
+      } else if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace {
+        if d > 0 {
+          d = d - 1
+        } else if kk == TokenKind::LBrace && k > body_open + 1 && tokens[k - 1].kind == TokenKind::FatArrow {
+          arm_arrow = k - 1
+          break
+        } else {
+          break
+        }
+      } else if d == 0 && (kk == TokenKind::Comma || kk == TokenKind::Semi) {
+        break
+      } else if d == 0 && kk == TokenKind::FatArrow {
+        arm_arrow = k
+        break
+      }
+      k = k - 1
+    }
+    // Verify `dot_ti` lies strictly inside the arm body belonging to `arm_arrow`, never leaking
+    // across a braced arm or across a statement/arm boundary into the next arm's guard/pattern.
+    if arm_arrow >= 0 && arm_arrow + 1 < tokens.length() {
+      if tokens[arm_arrow + 1].kind == TokenKind::LBrace {
+        let arm_rb = find_matching_delim(tokens, arm_arrow + 1)
+        if !(arm_rb > arm_arrow + 1 && dot_ti > arm_arrow + 1 && dot_ti < arm_rb) {
+          arm_arrow = -1
+        }
+      } else {
+        let mut ck = arm_arrow + 1
+        let mut cd = 0
+        while ck < dot_ti {
+          let ckk = tokens[ck].kind
+          if cd == 0 && (ckk == TokenKind::Comma || ckk == TokenKind::Semi || ckk == TokenKind::FatArrow) {
+            arm_arrow = -1
+            break
+          }
+          if cd == 0 && ck > arm_arrow + 1 && tokens[ck].newline_before &&
+          !ms_is_expr_continuation_tok(tokens[ck - 1], tokens[ck]) {
+            arm_arrow = -1
+            break
+          }
+          if ckk == TokenKind::LParen || ckk == TokenKind::LBracket || ckk == TokenKind::LBrace { cd = cd + 1 }
+          else if ckk == TokenKind::RParen || ckk == TokenKind::RBracket || ckk == TokenKind::RBrace { if cd > 0 { cd = cd - 1 } }
+          ck = ck + 1
+        }
+      }
+    }
+    if arm_arrow >= 4 && tokens[arm_arrow - 1].kind == TokenKind::RParen &&
+    tokens[arm_arrow - 2].kind == TokenKind::Ident && tokens[arm_arrow - 2].raw == target_v &&
+    tokens[arm_arrow - 3].kind == TokenKind::LParen &&
+    tokens[arm_arrow - 4].kind == TokenKind::UpperIdent && tokens[arm_arrow - 4].raw == "Object" {
+      let mut is_mbt_json_obj = false
+      if arm_arrow >= 8 && tokens[arm_arrow - 5].kind == TokenKind::ColonColon &&
+      tokens[arm_arrow - 6].raw == "MbtJson" && tokens[arm_arrow - 7].kind == TokenKind::ColonColon &&
+      tokens[arm_arrow - 8].raw == "mbt_compat" {
+        is_mbt_json_obj = true
+      } else if arm_arrow >= 6 && tokens[arm_arrow - 5].kind == TokenKind::ColonColon &&
+      tokens[arm_arrow - 6].raw == "MbtJson" &&
+      !(arm_arrow >= 7 && tokens[arm_arrow - 7].kind == TokenKind::ColonColon) &&
+      !pkg_ms.declared_types.contains("MbtJson") && !pkg_ms.using_types.contains("MbtJson") {
+        is_mbt_json_obj = true
+      } else if !(arm_arrow >= 5 && tokens[arm_arrow - 5].kind == TokenKind::ColonColon) {
+        // Bare `Object(o)` arm inside `match <scrut> { ... }` where `<scrut>` is proven `mbt_compat::MbtJson`.
+        let match_lb = enclosing_open(tokens, arm_arrow, body_open, TokenKind::LBrace)
+        if match_lb > body_open + 2 {
+          let mut mk = match_lb - 1
+          let mut md = 0
+          let mut match_kw = -1
+          while mk > body_open {
+            let mkk = tokens[mk].kind
+            if mkk == TokenKind::RParen || mkk == TokenKind::RBracket || mkk == TokenKind::RBrace { md = md + 1 }
+            else if mkk == TokenKind::LParen || mkk == TokenKind::LBracket || mkk == TokenKind::LBrace {
+              if md > 0 { md = md - 1 } else { break }
+            } else if md == 0 && mkk == TokenKind::Keyword && tokens[mk].raw == "match" {
+              match_kw = mk
+              break
+            }
+            mk = mk - 1
+          }
+          if match_kw >= 0 && match_kw + 1 < match_lb {
+            let scrut_ty = qt_strip_pkg_hash(ms_infer_expr_ty(pkg_ms, tokens, match_lb - 1, content, Some(qfi), vt)).trim()
+            if scrut_ty == "mbt_compat::MbtJson" {
+              is_mbt_json_obj = true
+            }
+          }
+        }
+      }
+      // Verify `target_v` is not shadowed by a local `let` (including tuple/struct destructuring) or `for` binding between `arm_arrow` and `dot_ti`.
+      let arm_shadow : Map[String, Bool] = Map()
+      let mut sk = arm_arrow + 1
+      while sk < dot_ti {
+        if tokens[sk].kind == TokenKind::Keyword && tokens[sk].raw == "let" {
+          let mut p_s = sk + 1
+          if p_s < dot_ti && tokens[p_s].kind == TokenKind::Keyword && tokens[p_s].raw == "mut" {
+            p_s = p_s + 1
+          }
+          let mut p_e = p_s
+          let mut pd = 0
+          while p_e < dot_ti {
+            let pk = tokens[p_e].kind
+            if pd == 0 && (pk == TokenKind::Eq || pk == TokenKind::Colon || pk == TokenKind::Semi) { break }
+            if pk == TokenKind::LParen || pk == TokenKind::LBracket || pk == TokenKind::LBrace { pd = pd + 1 }
+            else if pk == TokenKind::RParen || pk == TokenKind::RBracket || pk == TokenKind::RBrace { if pd > 0 { pd = pd - 1 } }
+            p_e = p_e + 1
+          }
+          ms_add_pat_idents(tokens, p_s, p_e, arm_shadow)
+        } else if tokens[sk].kind == TokenKind::Keyword && tokens[sk].raw == "for" {
+          let mut p_e = sk + 1
+          let mut pd = 0
+          while p_e < dot_ti {
+            let pk = tokens[p_e].kind
+            if pd == 0 && ((pk == TokenKind::Keyword && tokens[p_e].raw == "in") || pk == TokenKind::LBrace) { break }
+            if pk == TokenKind::LParen || pk == TokenKind::LBracket || pk == TokenKind::LBrace { pd = pd + 1 }
+            else if pk == TokenKind::RParen || pk == TokenKind::RBracket || pk == TokenKind::RBrace { if pd > 0 { pd = pd - 1 } }
+            p_e = p_e + 1
+          }
+          ms_add_pat_idents(tokens, sk + 1, p_e, arm_shadow)
+        }
+        sk = sk + 1
+      }
+      let shadowed_in_arm = arm_shadow.contains(target_v)
+      if is_mbt_json_obj && !shadowed_in_arm && !stage_b_is_ident_shadowed_in_fn(tokens, body_open, "mbt_compat") {
+        vt[target_v] = "mbt_compat::OrderedMap[String, mbt_compat::MbtJson]"
+        found_ctx = true
+      }
+    }
+  }
+  if !found_ctx {
+    return None
+  }
+  let inferred = ms_infer_expr_ty(pkg_ms, tokens, dot_ti - 1, content, Some(qfi), vt).trim()
+  if inferred.length() == 0 {
+    return None
+  }
+  let stripped = qt_strip_pkg_hash(inferred).trim()
+  if stripped.starts_with("mbt_compat::OrderedMap[") || stripped.starts_with("mbt_compat::OrderedSet[") {
+    return Some(stripped)
+  }
+  if (stripped.starts_with("OrderedMap[") && !pkg_ms.declared_types.contains("OrderedMap") && !pkg_ms.using_types.contains("OrderedMap")) ||
+  (stripped.starts_with("OrderedSet[") && !pkg_ms.declared_types.contains("OrderedSet") && !pkg_ms.using_types.contains("OrderedSet")) {
+    return Some("mbt_compat::" + stripped)
+  }
+  None
+}
+
 pub fn stage_b_lower_pure_mapkey_lookups(
   cur_files : Array[GeneratedFile],
   pkg_qt : PkgQueryTypes,
@@ -7975,7 +8289,11 @@ pub fn stage_b_lower_pure_mapkey_lookups_with_rets(
                   }
                   let recv_s_b = tokens[recv_start_ti].start_byte
                   let recv_e_b = tokens[ti - 1].end_byte
-                  match qt_lookup_receiver_ty_at_op(qfi, f.content, tokens[ti + 1].start_byte, recv_s_b, tokens[rp_ti].end_byte, true) {
+                  let rty_opt = match qt_lookup_receiver_ty_at_op(qfi, f.content, tokens[ti + 1].start_byte, recv_s_b, tokens[rp_ti].end_byte, true) {
+                    Some(r) => Some(r)
+                    None => stage_b_infer_mapkey_recv_in_unlowered_iter(pkg_ms, tokens, ti, body_open, f.content, qfi)
+                  }
+                  match rty_opt {
                     Some(raw_rty) => {
                       let rty_canon = qt_strip_pkg_hash(raw_rty).trim()
                       let mut raw_k = ""
@@ -9374,6 +9692,41 @@ fn stage_b_rewrite_json_map_lit(cur_ln : String, col : Int, expected : String, f
             }
             None => ()
           }
+          // 1b) `ordered_map_from_array(__mbt_pairs_...)` where `col` points to `__mbt_pairs_*` bound on the same chunk
+          let mut pair_use_i = -1
+          let mut best_pair_d = 1000000
+          let mut pui = 0
+          while pui < n {
+            if ltoks[pui].line == 1 && ltoks[pui].kind == TokenKind::Ident &&
+            ltoks[pui].raw.starts_with("__mbt_pairs_") {
+              let pd = if ltoks[pui].col >= col { ltoks[pui].col - col } else { col - ltoks[pui].col }
+              if pd < best_pair_d && pd <= 2 {
+                best_pair_d = pd
+                pair_use_i = pui
+              }
+            }
+            pui = pui + 1
+          }
+          if pair_use_i > 0 {
+            let pname = ltoks[pair_use_i].raw
+            let mut pli = 0
+            while pli + 4 < pair_use_i {
+              if ltoks[pli].kind == TokenKind::Keyword && ltoks[pli].raw == "let" &&
+              ltoks[pli + 1].kind == TokenKind::Ident && ltoks[pli + 1].raw == pname &&
+              ltoks[pli + 2].kind == TokenKind::Eq && ltoks[pli + 3].kind == TokenKind::LBracket {
+                let prb = find_matching_delim(ltoks, pli + 3)
+                if prb > pli + 3 && prb < pair_use_i {
+                  match stage_b_wrap_json_expected(cur_ln, ltoks, pli + 3, prb + 1, expected, found) {
+                    Some(w) =>
+                    return Some(cur_ln.slice(0, ltoks[pli + 3].start_byte) + w + cur_ln.slice(ltoks[prb].end_byte, cur_ln.length()))
+                    None => ()
+                  }
+                }
+                break
+              }
+              pli = pli + 1
+            }
+          }
           // 2) Fallback: `arr_map(..., fn(s) { ({ let __mbt_pairs_... }) })`
           if (exp_el == "mbt_compat::MbtJson" || exp_el == "MbtJson") && stage_b_extract_ordered_map_str_val_ty(felem) is Some(_) {
             match stage_b_find_expr_span_at_col(ltoks, n, col, felem) {
@@ -10057,7 +10410,7 @@ fn stage_b_infer_empty_array_from_qfi(
     case1_vname = msg.slice(46, msg.length() - 1).trim()
   }
   if case1_vname.length() > 0 {
-    let vname = case1_vname
+    let mut vname = case1_vname
     let mut diag_ti = -1
     let mut dti = 0
     while dti < fn_len {
@@ -10073,9 +10426,38 @@ fn stage_b_infer_empty_array_from_qfi(
     if diag_ti < 0 {
       return (-1, "")
     }
-    let diag_blk_open = enclosing_open(ftoks, diag_ti, 0, TokenKind::LBrace)
+    let mut diag_blk_open = enclosing_open(ftoks, diag_ti, 0, TokenKind::LBrace)
     if diag_blk_open < 0 {
       return (-1, "")
+    }
+    // Follow up to 2 hops of `assert_eq`/`assert_not_eq` temp copy aliases (`let __mbt_aa_N = orig_var;`)
+    // so `cannot use '__mbt_aa_N' before its type is known` resolves back to `let (..., orig_var, ...) = (..., [], ...)`.
+    let mut alias_hops = 0
+    while alias_hops < 2 && (vname.starts_with("__mbt_aa_") || vname.starts_with("__aa_")) {
+      let mut resolved_alias = -1
+      let mut ati = diag_blk_open + 1
+      while ati + 3 < fn_len && ati <= diag_ti {
+        if ftoks[ati].kind == TokenKind::Keyword && ftoks[ati].raw == "let" {
+          let ani = if ftoks[ati + 1].kind == TokenKind::Keyword && ftoks[ati + 1].raw == "mut" { ati + 2 } else { ati + 1 }
+          if ani + 2 < fn_len && ani <= diag_ti && ftoks[ani].kind == TokenKind::Ident && ftoks[ani].raw == vname &&
+          block_open_through(ftoks, ani, diag_ti) && ftoks[ani + 1].kind == TokenKind::Eq &&
+          ftoks[ani + 2].kind == TokenKind::Ident &&
+          (ani + 3 >= fn_len || ftoks[ani + 3].kind == TokenKind::Semi || ftoks[ani + 3].kind == TokenKind::RBrace || ftoks[ani + 3].newline_before) {
+            resolved_alias = ani + 2
+          }
+        }
+        ati = ati + 1
+      }
+      if resolved_alias < 0 {
+        break
+      }
+      vname = ftoks[resolved_alias].raw
+      diag_ti = resolved_alias
+      diag_blk_open = enclosing_open(ftoks, diag_ti, 0, TokenKind::LBrace)
+      if diag_blk_open < 0 {
+        return (-1, "")
+      }
+      alias_hops = alias_hops + 1
     }
     // Walk outward across enclosing `{ ... }` blocks to find the innermost unshadowed
     // `let [mut] vname = []` OR `let (..., vname, ...) = (..., [], ...)`.
@@ -10326,6 +10708,75 @@ fn stage_b_infer_empty_array_from_qfi(
           }
         }
         fk = fk + 1
+      }
+    }
+    // (d) Compared with a typed array expression (`vname == rhs`, `rhs == vname`, or `assert_eq` temps `let __mbt_aa_a = vname; let __mbt_aa_b = rhs; ... __mbt_aa_a == __mbt_aa_b`)
+    if inferred_elem.length() == 0 {
+      let mut ek = scan_from
+      while ek + 2 < blk_close {
+        if ftoks[ek].kind == TokenKind::EqEq || ftoks[ek].kind == TokenKind::BangEq {
+          let mut other_s = -1
+          let mut other_e = -1
+          if ek > scan_from && ftoks[ek - 1].kind == TokenKind::Ident && ftoks[ek + 1].kind == TokenKind::Ident {
+            let l_nm = ftoks[ek - 1].raw
+            let r_nm = ftoks[ek + 1].raw
+            if l_nm == vname {
+              other_s = ek + 1
+              other_e = ek + 2
+            } else if r_nm == vname {
+              other_s = ek - 1
+              other_e = ek
+            } else if (l_nm.starts_with("__mbt_aa_") || l_nm.starts_with("__aa_")) &&
+            (r_nm.starts_with("__mbt_aa_") || r_nm.starts_with("__aa_")) {
+              let mut line_lo = ek
+              while line_lo > scan_from && ftoks[line_lo - 1].line == ftoks[ek].line {
+                line_lo = line_lo - 1
+              }
+              let lr = find_same_line_aa_rhs_ti(ftoks, line_lo, ek, l_nm)
+              let rr = find_same_line_aa_rhs_ti(ftoks, line_lo, ek, r_nm)
+              if lr >= 0 && rr >= 0 {
+                let mut l_end = lr
+                let mut ld = 0
+                while l_end < ek && !(ld == 0 && ftoks[l_end].kind == TokenKind::Semi) {
+                  let k0 = ftoks[l_end].kind
+                  if k0 == TokenKind::LParen || k0 == TokenKind::LBracket || k0 == TokenKind::LBrace { ld = ld + 1 }
+                  else if k0 == TokenKind::RParen || k0 == TokenKind::RBracket || k0 == TokenKind::RBrace { if ld > 0 { ld = ld - 1 } }
+                  l_end = l_end + 1
+                }
+                let mut r_end = rr
+                let mut rd = 0
+                while r_end < ek && !(rd == 0 && ftoks[r_end].kind == TokenKind::Semi) {
+                  let k0 = ftoks[r_end].kind
+                  if k0 == TokenKind::LParen || k0 == TokenKind::LBracket || k0 == TokenKind::LBrace { rd = rd + 1 }
+                  else if k0 == TokenKind::RParen || k0 == TokenKind::RBracket || k0 == TokenKind::RBrace { if rd > 0 { rd = rd - 1 } }
+                  r_end = r_end + 1
+                }
+                if l_end == lr + 1 && ftoks[lr].kind == TokenKind::Ident && ftoks[lr].raw == vname && r_end > rr {
+                  other_s = rr
+                  other_e = r_end
+                } else if r_end == rr + 1 && ftoks[rr].kind == TokenKind::Ident && ftoks[rr].raw == vname && l_end > lr {
+                  other_s = lr
+                  other_e = l_end
+                }
+              }
+            }
+          }
+          if other_s >= 0 && other_e > other_s {
+            match qt_lookup_expr_span_ty(qfi, content, ftoks[other_s].start_byte, ftoks[other_e - 1].end_byte, false) {
+              Some(oty) =>
+              match stage_b_extract_array_elem_ty(oty) {
+                Some(el) =>
+                if stage_b_is_concrete_pion_ty(el) {
+                  inferred_elem = el.trim()
+                  break
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+        ek = ek + 1
       }
     }
     if inferred_elem.length() > 0 {

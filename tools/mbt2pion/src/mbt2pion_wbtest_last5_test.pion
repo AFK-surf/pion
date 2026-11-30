@@ -1,0 +1,767 @@
+///| Regression tests for the final wbtest convergence items:
+///| - Item 1: `shrink_to_fit` false positives under `--with-tests` (range `for`, annotated private
+///|   array literals, ground function types in `qt_is_ground_canon_type`, non-call decl/shadowed
+///|   ident occurrences) and `.iter()` callback mutation_summary precision (`strip_prefix`,
+///|   `clamped_view`, `opt_map`, bitwise parenthesized ops, tuple destructuring, local closure
+///|   return type, cross-pkg method vs unrelated fn-typed field, `arr_concat`/`join` fresh local,
+///|   and MapKey `.get`/`.contains` inside unlowered `.iter().any/find_first` callbacks).
+///| - Item 2: Empty array in tuple destructuring `let (a, b, picks) = (..., ..., [])` when
+///|   `E_MISSING_TYPE` fires on an `assert_eq` temp alias `let __mbt_aa_N = picks;`.
+///| - Item 3: Shadowed bare enum constructor inside `assert_eq(grounds, points.map(fn(_) { Arrow }))`
+///|   (`comparison '==' operand type mismatch` on same-line `let __mbt_aa_N = mbt_compat::arr_map(...)`).
+///| - Item 4: Homogeneous non-`MbtJson` values (array/bool) inside `let __mbt_pairs_* = [...];
+///|   mbt_compat::ordered_map_from_array(__mbt_pairs_*)` when `ordered_map_from_array` arg 1 expects
+///|   `Array[(String, mbt_compat::MbtJson)]`.
+///| - Item 5a: Tuple-array literal `let cases = [ (..., fn(t) { helper(t) }, ...), ... ]` whose slot
+///|   projection `c.2` is passed solely to a bare-`raise` higher-order test helper parameter.
+///| - Item 5b: Unannotated `let f = fn(...) raise { ... }` local closures inside test files.
+
+test "last5-1a: shrink_to_fit ignores range loops, ground fn-tuple arrays, and shadowed locals; stays fail-closed on real escape" {
+  let prod =
+  "enum Mode { Sheet, Dialog }\n" +
+  "let active_modes : Array[Mode] = []\n" +
+  "fn sync_modes(flag : Bool) -> Unit {\n" +
+  "  active_modes.clear()\n" +
+  "  if flag { active_modes.push(Mode::Sheet) }\n" +
+  "  active_modes.shrink_to_fit()\n" +
+  "}\n" +
+  "fn mount_modes(flag : Bool) -> Unit {\n" +
+  "  sync_modes(flag)\n" +
+  "}\n"
+  let wb =
+  "struct Opt { mount_modes : Int }\n" +
+  "fn test_drive(flag : Bool) -> Unit {\n" +
+  "  let mount_modes = 1\n" +
+  "  let _ = mount_modes + 1\n" +
+  "  let _ = Opt::{ mount_modes: 2 }\n" +
+  "  for i in 0..<5 {\n" +
+  "    if i > 0 { mount_modes(flag) }\n" +
+  "  }\n" +
+  "  let cases : Array[(String, fn(Int) -> Unit)] = [\n" +
+  "    (\"a\", fn(_x) { () }),\n" +
+  "  ]\n" +
+  "  for item in cases {\n" +
+  "    let (_, _) = item\n" +
+  "    mount_modes(flag)\n" +
+  "  }\n" +
+  "}\n"
+  let ts0 = lex_moonbit(prod)
+  let ts1 = lex_moonbit(wb)
+  let ms = collect_pkg_mutation_summary([ts0, ts1], ["prod.pion", "wb_test.pion"], [prod, wb], empty_pkg_query_types(), Map(), Map())
+  let base_pkg = collect_shrink_pkg_tokens([ts0, ts1])
+  let sum_pkg = collect_shrink_pkg_tokens_with_summary([ts0, ts1], ["prod.pion", "wb_test.pion"], [prod, wb], empty_pkg_query_types(), ms)
+  let mut sh_i = -1
+  let mut k = 0
+  while k < ts0.length() - 1 {
+    if ts0[k].raw == "shrink_to_fit" { sh_i = k; break }
+    k = k + 1
+  }
+  assert_true(sh_i > 0, "found shrink_to_fit token")
+  let (why, _) = shrink_snapshot_hazard_with_summary(ts0, sh_i, base_pkg, sum_pkg, ms, prod, None)
+  assert_true(why == "", "range loop + annotated private array + shadowed local must not taint shrink_to_fit: " + why)
+
+  // Negative fail-closed test: genuinely passing `mount_modes` as a function value MUST fail closed.
+  let wb_bad =
+  "fn run_cb(f : (Bool) -> Unit) -> Unit { f(true) }\n" +
+  "fn test_escape() -> Unit {\n" +
+  "  run_cb(mount_modes)\n" +
+  "}\n"
+  let ts_bad = lex_moonbit(wb_bad)
+  let ms_bad = collect_pkg_mutation_summary([ts0, ts_bad], ["prod.pion", "bad_test.pion"], [prod, wb_bad], empty_pkg_query_types(), Map(), Map())
+  let base_bad = collect_shrink_pkg_tokens([ts0, ts_bad])
+  let sum_bad = collect_shrink_pkg_tokens_with_summary([ts0, ts_bad], ["prod.pion", "bad_test.pion"], [prod, wb_bad], empty_pkg_query_types(), ms_bad)
+  let (why_bad, _) = shrink_snapshot_hazard_with_summary(ts0, sh_i, base_bad, sum_bad, ms_bad, prod, None)
+  assert_true(why_bad.length() > 0, "genuine function-value escape must stay fail-closed")
+
+  // Verify `qt_is_ground_canon_type` accepts canonical `(P) -> R` fn-tuple arrays and rejects
+  // non-canonical `fn(...) -> ...`, generic, and `dyn` fn types.
+  let decl : Map[String, Bool] = Map()
+  decl["Anchor"] = true
+  let gen : Map[String, Bool] = Map()
+  gen["T"] = true
+  assert_true(
+    qt_is_ground_canon_type("Array[(String, (Anchor) -> Unit)]", decl, gen),
+    "ground canonical fn-tuple array must be ground",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("Array[(String, fn(Anchor) -> Unit)]", decl, gen),
+    "non-canonical fn(...) -> ... syntax must NOT be accepted alongside (...) -> ...",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("Array[fn(dep::View) -> Unit]", decl, gen),
+    "non-canonical fn(pkg::T) -> R inside container must NOT match :: fallback",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("fn(dep::View) -> Unit", decl, gen),
+    "non-canonical fn(pkg::T) -> R must NOT match :: fallback",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("fn(T) -> dep::U", decl, gen),
+    "non-canonical fn(T) -> pkg::U with active generic must NOT match :: fallback",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("fn(dep::View) -> Array[Int]", decl, gen),
+    "non-canonical fn(pkg::T) -> Array[Int] must NOT match container-head :: fallback",
+  )
+  assert_true(
+    qt_is_ground_canon_type("Array[(dep::View) -> Unit]", decl, gen),
+    "canonical (pkg::T) -> R inside container must be ground",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("(T) -> dep::U", decl, gen),
+    "canonical (T) -> pkg::U with active generic must NOT be ground",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("Array[(String, (T) -> Unit)]", decl, gen),
+    "generic fn-tuple array must NOT be ground",
+  )
+  assert_true(
+    !qt_is_ground_canon_type("Array[(String, (dyn Show) -> Unit)]", decl, gen),
+    "dyn fn-tuple array must NOT be ground",
+  )
+}
+
+test "last5-1b: mutation_summary proves strip_prefix, clamped_view, opt_map, bitwise parens, tuple let, local closure, and xpkg method pure" {
+  let src =
+  "struct Unrelated { alive : () -> Bool }\n" +
+  "fn get_pair() -> (Double, Double) { (1.0, 2.0) }\n" +
+  "fn split_three(s : String) -> (String, String, String) { (s, s, s) }\n" +
+  "fn pieces_of(_x : Int) -> Option[Array[Int]] { Some([1, 2]) }\n" +
+  "fn check_all(rows : Array[String], rects : Array[(Double, Double, Double, Double, Int64)], xs : Array[Int], vs : Array[dep::View]) -> Bool {\n" +
+  "  let (tx, tw) = get_pair()\n" +
+  "  let down = fn(l : String) {\n" +
+  "    let (_, _, rest) = split_three(l)\n" +
+  "    match rest.find(\" \") {\n" +
+  "      Some(sp) => rest.exact_view(end=sp).to_owned()\n" +
+  "      None => rest\n" +
+  "    }\n" +
+  "  }\n" +
+  "  let a = rows.iter().any(fn(s) { let num = s.strip_prefix(\"Row #\").unwrap_or(\"0\"); num.length() >= 3 })\n" +
+  "  let b = rows.iter().all(fn(s) { s.has_prefix(s.clamped_view(end=1).to_owned()) })\n" +
+  "  let c = rects.iter().any(fn(r) { (r.4 & 0xFFL) > 0L && r.0 + r.2 <= tx + tw - 5.0 })\n" +
+  "  let d = xs.iter().find_first(fn(e) { mbt_compat::opt_map(pieces_of(e), fn(ps) { ps.length() > 1 }).unwrap_or(false) }).is_some()\n" +
+  "  let e = rows.iter().all(fn(l) { down(l) == down(rows[0]) })\n" +
+  "  let f = vs.iter().all(fn(v) { v.alive() })\n" +
+  "  a && b && c && d && e && f\n" +
+  "}\n"
+  let dep_abi = PackageAbi::{
+    package_name: "dep",
+    enums: [],
+    struct_val_fields: [],
+    structs: Some([AbiStructSchema::{ pkg: "dep", name: "View", type_params: [], fields: [], complete: true, can_construct: false, can_update: false }]),
+    companion_files: [],
+    op_impls: [],
+    reexports: [],
+    values: [],
+    raising_fns: [],
+    fn_mutation_summaries: [
+      AbiFnMutationSummary::{
+        name: "View::alive",
+        mutates_any_array: false,
+        reaches_shrink: false,
+        unknown: false,
+        mutated_elem_types: [],
+        returns_fresh_array: false,
+      },
+    ],
+    debug_repr_types: [],
+    derive_eq_types: [],
+    ffi_shim_prefix: "",
+    publishable: true,
+    empty_target_pkg: false,
+    empty_target: "",
+  }
+  let dep_methods : Map[String, Bool] = Map()
+  dep_methods["eq"] = true
+  dep_methods["compare"] = true
+  let xpkg = CrossPkgMutationContext::{ dep_abis: [("dep", dep_abi)], pkg_aliases: Map(), using_values: Map(), using_types: Map() }
+  let ts = lex_moonbit(src)
+  let ms = collect_pkg_mutation_summary_with_cross_pkg([ts], ["demo_test.pion"], [src], empty_pkg_query_types(), dep_methods, Map(), xpkg)
+  let elem_tys = [
+    "String",
+    "String",
+    "(Double, Double, Double, Double, Int64)",
+    "Int",
+    "String",
+    "dep::View",
+  ]
+  let mut idx = 0
+  let mut k = 0
+  while k + 2 < ts.length() - 1 {
+    if ts[k].kind == TokenKind::Dot && ts[k + 1].raw == "iter" && ts[k + 2].kind == TokenKind::LParen {
+      let ok = immediate_iter_consumer_allow_with_summary(ts, k, ms, src, None, elem_tys[idx])
+      assert_true(ok is Some(_), "iter #" + idx.to_string() + " (" + elem_tys[idx] + ") must be proven pure")
+      idx = idx + 1
+    }
+    k = k + 1
+  }
+  assert_eq(idx, 6)
+
+  // Negative check: calling `u.alive()` on local struct `Unrelated` (which has fn-typed field `alive`) MUST fail closed!
+  let bad_src =
+  "struct Unrelated { alive : () -> Bool }\n" +
+  "fn check_bad(us : Array[Unrelated]) -> Bool {\n" +
+  "  us.iter().all(fn(u) { u.alive() })\n" +
+  "}\n"
+  let bts = lex_moonbit(bad_src)
+  let bms = collect_pkg_mutation_summary_with_cross_pkg([bts], ["bad.pion"], [bad_src], empty_pkg_query_types(), dep_methods, Map(), xpkg)
+  let mut bd = -1
+  let mut bk = 0
+  while bk + 2 < bts.length() - 1 {
+    if bts[bk].kind == TokenKind::Dot && bts[bk + 1].raw == "iter" { bd = bk; break }
+    bk = bk + 1
+  }
+  assert_true(
+    immediate_iter_consumer_allow_with_summary(bts, bd, bms, bad_src, None, "Unrelated") is None,
+    "fn-typed field call on local struct must stay fail-closed",
+  )
+}
+
+test "last5-1g: pure MapKey lookup lowers .get/.contains inside unlowered .iter() callback and MbtJson::Object arm" {
+  let src =
+  "pub fn demo(asks : Array[(String, mbt_compat::OrderedMap[String, mbt_compat::MbtJson])], msgs : Array[mbt_compat::MbtJson]) -> Bool {\n" +
+  "  let a = asks.iter().any(fn(x) { x.1.get(\"station\") == Some(mbt_compat::MbtJson::string(\"s1\")) })\n" +
+  "  let b = msgs.iter().find_first(fn(m) { match m { mbt_compat::MbtJson::Object(o) => o.contains(\"notice\"), _ => false } }).is_some()\n" +
+  "  a && b\n" +
+  "}\n"
+  let asks_s = src.index_of("asks.iter()")
+  let msgs_s = src.index_of("msgs.iter()")
+  assert_true(asks_s > 0 && msgs_s > 0, "found iter receivers")
+  let qt_json =
+  "{\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"mk_test.pion\",\"expr_tys\":[" +
+  "{\"start_byte\":" + asks_s.to_string() + ",\"end_byte\":" + (asks_s + 4).to_string() +
+  ",\"ty\":\"Array[(String, mbt_compat::OrderedMap[String, mbt_compat::MbtJson])]\",\"ty_canon\":\"Array[(String, mbt_compat::OrderedMap[String, mbt_compat::MbtJson])]\"}," +
+  "{\"start_byte\":" + msgs_s.to_string() + ",\"end_byte\":" + (msgs_s + 4).to_string() +
+  ",\"ty\":\"Array[mbt_compat::MbtJson]\",\"ty_canon\":\"Array[mbt_compat::MbtJson]\"}" +
+  "],\"call_targets\":[]}]}"
+  let pkg_qt = parse_pkg_query_types_json(qt_json)
+  let f = GeneratedFile::{ rel_path: "mk_test.pion", content: src, source_file: "mk_wbtest.mbt", anchors: [] }
+  let empty_xpkg = CrossPkgMutationContext::{ dep_abis: [], pkg_aliases: Map(), using_values: Map(), using_types: Map() }
+  let (out_files, changed) = stage_b_lower_pure_mapkey_lookups([f], pkg_qt, Map(), Map(), empty_xpkg)
+  assert_true(changed, "MapKey lookup inside unlowered .iter() callback must be lowered")
+  let out = out_files[0].content
+  assert_true(
+    str_has(out, "mbt_compat::ordered_map_get_mapkey(x.1, \"station\")"),
+    "x.1.get inside unlowered .iter().any must lower to ordered_map_get_mapkey:\n" + out,
+  )
+  assert_true(
+    str_has(out, "mbt_compat::ordered_map_contains_mapkey(o, \"notice\")"),
+    "MbtJson::Object(o) arm o.contains must lower to ordered_map_contains_mapkey:\n" + out,
+  )
+  // Negative checks: shadowed `o` inside arm or `new_by` present in package MUST fail closed!
+  let shad_src =
+  "pub fn demo_shad(msgs : Array[mbt_compat::MbtJson], other : CustomMap) -> Bool {\n" +
+  "  msgs.iter().find_first(fn(m) { match m { mbt_compat::MbtJson::Object(o) => { let o = other; o.contains(\"notice\") }, _ => false } }).is_some()\n" +
+  "}\n"
+  let sm_s = shad_src.index_of("msgs.iter()")
+  let sqt_json =
+  "{\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"mk_shad.pion\",\"expr_tys\":[" +
+  "{\"start_byte\":" + sm_s.to_string() + ",\"end_byte\":" + (sm_s + 4).to_string() +
+  ",\"ty\":\"Array[mbt_compat::MbtJson]\",\"ty_canon\":\"Array[mbt_compat::MbtJson]\"}" +
+  "],\"call_targets\":[]}]}"
+  let sf = GeneratedFile::{ rel_path: "mk_shad.pion", content: shad_src, source_file: "mk_shad_wbtest.mbt", anchors: [] }
+  let (sout, schanged) = stage_b_lower_pure_mapkey_lookups([sf], parse_pkg_query_types_json(sqt_json), Map(), Map(), empty_xpkg)
+  assert_true(!schanged && !str_has(sout[0].content, "ordered_map_contains_mapkey"), "shadowed MbtJson::Object(o) binding must fail closed")
+
+  let nb_src = src + "pub fn taint() -> Unit { let _ = mbt_compat::ordered_map_new_by(fn(a : String, b : String) { a == b }) }\n"
+  let nf = GeneratedFile::{ rel_path: "mk_test.pion", content: nb_src, source_file: "mk_wbtest.mbt", anchors: [] }
+  let (_, nchanged) = stage_b_lower_pure_mapkey_lookups([nf], pkg_qt, Map(), Map(), empty_xpkg)
+  assert_true(!nchanged, "package with ordered_map_new_by must fail closed")
+}
+
+test "last5-2: empty array in tuple destructuring infers element type through __mbt_aa_ assert_eq alias" {
+  let src =
+  "fn stops_run(xs : Array[Int]) -> Int {\n" +
+  "  xs.length()\n" +
+  "}\n" +
+  "pub fn demo() -> Unit {\n" +
+  "  let (a, b, picks) = (1, 2, [])\n" +
+  "  let _ = a + b + stops_run(picks)\n" +
+  "  { let __mbt_aa_8534 = picks; let __mbt_aa_8535 = [3]; if !(__mbt_aa_8534 == __mbt_aa_8535) { panic(\"fail\") } }\n" +
+  "}\n"
+  let f = GeneratedFile::{ rel_path: "stops_test.pion", content: src, source_file: "stops_wbtest.mbt", anchors: [] }
+  let check_fn = fn(batch : Array[(String, String)]) -> String {
+    let s = batch[0].1
+    if str_has(s, ": Array[Int] = []") {
+      "{\"diagnostics\":[]}"
+    } else {
+      "{\"diagnostics\":[{\"code\":\"E_MISSING_TYPE\",\"file\":\"stops_test.pion\",\"line\":7,\"col\":58,\"message\":\"cannot use `__mbt_aa_8534` before its type is known\"}]}"
+    }
+  }
+  let qt_cb = fn(_batch : Array[(String, String)]) -> String {
+    "{\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"stops_test.pion\",\"expr_tys\":[],\"call_targets\":[]}]}"
+  }
+  let (out_files, _, _, _) = run_stage_b_with_ops_deps_and_qt([f], empty_api_map(), Map(), Map(), check_fn, Some(qt_cb), empty_pkg_query_types(), [], [])
+  assert_true(
+    str_has(out_files[0].content, ": Array[Int] = []"),
+    "tuple-destructured empty array must infer Array[Int] through __mbt_aa_ alias:\n" + out_files[0].content,
+  )
+
+  // Also test inference purely via `assert_eq` comparison with `[3]` (no `stops_run` helper call).
+  let cmp_src =
+  "pub fn demo_cmp() -> Unit {\n" +
+  "  let (a, picks) = (1, [])\n" +
+  "  let _ = a\n" +
+  "  { let __mbt_aa_1 = picks; let __mbt_aa_2 = [3]; if !(__mbt_aa_1 == __mbt_aa_2) { panic(\"fail\") } }\n" +
+  "}\n"
+  let lit_pos = cmp_src.index_of("[3]")
+  assert_true(lit_pos > 0, "found [3] byte offset")
+  let f2 = GeneratedFile::{ rel_path: "stops_cmp.pion", content: cmp_src, source_file: "stops_wbtest.mbt", anchors: [] }
+  let check_fn2 = fn(batch : Array[(String, String)]) -> String {
+    let s = batch[0].1
+    if str_has(s, ": Array[Int] = []") {
+      "{\"diagnostics\":[]}"
+    } else {
+      "{\"diagnostics\":[{\"code\":\"E_MISSING_TYPE\",\"file\":\"stops_cmp.pion\",\"line\":4,\"col\":56,\"message\":\"cannot use `__mbt_aa_1` before its type is known\"}]}"
+    }
+  }
+  let qt_cb2 = fn(_batch : Array[(String, String)]) -> String {
+    "{\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"stops_cmp.pion\",\"expr_tys\":[{\"start_byte\":" +
+    lit_pos.to_string() + ",\"end_byte\":" + (lit_pos + 3).to_string() +
+    ",\"ty\":\"Array[Int]\",\"ty_canon\":\"Array[Int]\"}],\"call_targets\":[]}]}"
+  }
+  let (out_files2, _, _, _) = run_stage_b_with_ops_deps_and_qt([f2], empty_api_map(), Map(), Map(), check_fn2, Some(qt_cb2), empty_pkg_query_types(), [], [])
+  assert_true(
+    str_has(out_files2[0].content, ": Array[Int] = []"),
+    "tuple-destructured empty array must infer Array[Int] from assert_eq RHS [3]:\n" + out_files2[0].content,
+  )
+}
+
+test "last5-3: shadowed bare enum ctor in assert_eq arr_map qualifies to expected dep enum" {
+  let src =
+  "enum LocalShape { Arrow }\n" +
+  "pub fn demo(points : Array[Int], grounds : Array[hostapi::Cursor]) -> Unit {\n" +
+  "  { let __mbt_aa_1 = grounds; let __mbt_aa_2 = mbt_compat::arr_map(points, fn(_) { Arrow }); if !(__mbt_aa_1 == __mbt_aa_2) { panic(\"fail\") } }\n" +
+  "}\n"
+  let eq_col = src.split("\n")[2].index_of("==") + 1
+  let f = GeneratedFile::{ rel_path: "ground_test.pion", content: src, source_file: "ground_wbtest.mbt", anchors: [] }
+  let dep_methods : Map[String, Bool] = Map()
+  dep_methods[" enum_ctor:hostapi::Cursor::Arrow"] = true
+  dep_methods[" enum_ctor_zero:hostapi::Cursor::Arrow"] = true
+  let check_fn = fn(batch : Array[(String, String)]) -> String {
+    let s = batch[0].1
+    if str_has(s, "hostapi::Cursor::Arrow") {
+      "{\"diagnostics\":[]}"
+    } else {
+      "{\"diagnostics\":[{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"ground_test.pion\",\"line\":3,\"col\":" +
+      eq_col.to_string() +
+      ",\"message\":\"comparison `==` operand type mismatch\",\"expected\":\"Array[hostapi::Cursor]\",\"found\":\"Array[LocalShape]\"}]}"
+    }
+  }
+  let (out_files, _, _) = run_stage_b_with_ops_and_deps([f], empty_api_map(), Map(), dep_methods, check_fn, [], [])
+  assert_true(
+    str_has(out_files[0].content, "hostapi::Cursor::Arrow"),
+    "bare Arrow inside assert_eq arr_map must qualify to hostapi::Cursor::Arrow:\n" + out_files[0].content,
+  )
+}
+
+test "last5-4: ordered_map_from_array(__mbt_pairs_*) boxes array and bool values into MbtJson" {
+  let src =
+  "pub fn demo(long_of : (Int, mbt_compat::OrderedMap[String, mbt_compat::MbtJson]) -> Unit) -> Unit {\n" +
+  "  long_of(6, ({ let __mbt_pairs_1 = [(\"md\", [mbt_compat::MbtJson::Array([])])]; mbt_compat::ordered_map_from_array(__mbt_pairs_1) }))\n" +
+  "  long_of(4, ({ let __mbt_pairs_2 = [(\"system\", true)]; mbt_compat::ordered_map_from_array(__mbt_pairs_2) }))\n" +
+  "}\n"
+  let l1 = src.split("\n")[1]
+  let l2 = src.split("\n")[2]
+  let col1 = l1.index_of("ordered_map_from_array(__mbt_pairs_1)") + 24
+  let col2 = l2.index_of("ordered_map_from_array(__mbt_pairs_2)") + 24
+  let f = GeneratedFile::{ rel_path: "keyed_test.pion", content: src, source_file: "keyed_wbtest.mbt", anchors: [] }
+  let check_fn = fn(batch : Array[(String, String)]) -> String {
+    let s = batch[0].1
+    let diags : Array[String] = []
+    if !str_has(s, "(\"md\", mbt_compat::MbtJson::Array([mbt_compat::MbtJson::Array([])]))") {
+      diags.push(
+        "{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"keyed_test.pion\",\"line\":2,\"col\":" + col1.to_string() +
+        ",\"message\":\"argument 1 type mismatch in call to `ordered_map_from_array`\",\"expected\":\"Array[(String, mbt_compat::MbtJson)]\",\"found\":\"Array[(String, Array[mbt_compat::MbtJson])]\"}",
+      )
+    }
+    if !str_has(s, "(\"system\", mbt_compat::MbtJson::boolean(true))") {
+      diags.push(
+        "{\"code\":\"E_TYPE_MISMATCH\",\"file\":\"keyed_test.pion\",\"line\":3,\"col\":" + col2.to_string() +
+        ",\"message\":\"argument 1 type mismatch in call to `ordered_map_from_array`\",\"expected\":\"Array[(String, mbt_compat::MbtJson)]\",\"found\":\"Array[(String, Bool)]\"}",
+      )
+    }
+    "{\"diagnostics\":[" + diags.join(",") + "]}"
+  }
+  let (out_files, _, _) = run_stage_b([f], empty_api_map(), check_fn, [], [])
+  let out = out_files[0].content
+  assert_true(
+    str_has(out, "(\"md\", mbt_compat::MbtJson::Array([mbt_compat::MbtJson::Array([])]))"),
+    "array value inside __mbt_pairs_* must box to MbtJson::Array:\n" + out,
+  )
+  assert_true(
+    str_has(out, "(\"system\", mbt_compat::MbtJson::boolean(true))"),
+    "bool value inside __mbt_pairs_* must box to MbtJson::boolean:\n" + out,
+  )
+}
+
+test "last5-5a: tuple-array literal lowers bare-raise closures for HO test helper and fails closed on escape" {
+  let src =
+  "fn press_helper(x : Int) -> Unit raise {\n" +
+  "  if x < 0 { fail(\"neg\") }\n" +
+  "}\n" +
+  "fn run_act(a : Int, act : (Int) -> Unit raise) -> Int raise {\n" +
+  "  act(a)\n" +
+  "  a\n" +
+  "}\n" +
+  "test \"catch_keep_result\" {\n" +
+  "  try {\n" +
+  "    let _ = run_act(1, fn(x) { press_helper(x) })\n" +
+  "  } catch {\n" +
+  "    _ => ()\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"tuple_ho_positive\" {\n" +
+  "  let cases = [\n" +
+  "    (\"a\", 1, fn(t) { press_helper(t) }),\n" +
+  "    (\"b\", 2, fn(_t) { () }),\n" +
+  "  ]\n" +
+  "  for c in cases {\n" +
+  "    let _ = run_act(c.1, c.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"tuple_ho_negative_direct_call\" {\n" +
+  "  let mixed = [\n" +
+  "    (\"a\", 1, fn(_t : Int) -> Unit { () }),\n" +
+  "  ]\n" +
+  "  for m in mixed {\n" +
+  "    let _ = run_act(m.1, m.2)\n" +
+  "    (m.2)(m.1)\n" +
+  "  }\n" +
+  "}\n"
+  let opts = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "pkg",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let noop_check = fn(_ : Array[(String, String)]) -> String { "{\"diagnostics\":[]}" }
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "signin_wbtest.mbt", content: src, is_test: true }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(res.diagnostics.length(), 0)
+  let out = res.files[0].content
+  assert_true(
+    str_has(out, "fn(t) -> Result[Unit, MbtFailure]"),
+    "tuple-array slot closure passed only to raising HO param must lower to Result[Unit, MbtFailure]:\n" + out,
+  )
+  assert_true(
+    str_has(out, "fn(_t) -> Result[Unit, MbtFailure]"),
+    "sibling tuple-array slot closure must also lower to Result[Unit, MbtFailure] for homogeneity:\n" + out,
+  )
+  assert_true(
+    str_has(out, "fn(_t : Int) -> Unit { () }"),
+    "mixed tuple-array slot also called directly must stay untouched (fail-closed):\n" + out,
+  )
+}
+
+test "last5-5b: unannotated bare-raise local closures in test blocks lower both Unit and value returns" {
+  let src =
+  "fn open_pair(x : Int) -> (Int, Int) raise {\n" +
+  "  if x < 0 { fail(\"neg\") }\n" +
+  "  (x, x + 1)\n" +
+  "}\n" +
+  "test \"catch_keep\" {\n" +
+  "  try {\n" +
+  "    let _ = open_pair(1)\n" +
+  "  } catch {\n" +
+  "    _ => ()\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"unannotated_local_raise_closures\" {\n" +
+  "  let check_win = fn(tag : String, n : Int) raise {\n" +
+  "    let (a, b) = open_pair(n)\n" +
+  "    if a + b < 0 { fail(tag) }\n" +
+  "  }\n" +
+  "  let drawn_at = fn(n : Int) raise {\n" +
+  "    let (a, b) = open_pair(n)\n" +
+  "    a + b\n" +
+  "  }\n" +
+  "  check_win(\"ok\", 3)\n" +
+  "  let total = drawn_at(4)\n" +
+  "  assert_eq(total, 9)\n" +
+  "}\n"
+  let opts = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "pkg",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let noop_check = fn(_ : Array[(String, String)]) -> String { "{\"diagnostics\":[]}" }
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "clo_wbtest.mbt", content: src, is_test: true }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(res.diagnostics.length(), 0)
+  let out = res.files[0].content
+  assert_true(
+    str_has(out, "if false { return Err(MbtFailure::Failure(\"\")) }; Ok({"),
+    "unannotated local bare-raise closure must pin MbtFailure and wrap body in Ok({...}):\n" + out,
+  )
+  assert_true(
+    str_has(out, "match open_pair(n) {") && !str_has(out, "open_pair(n)?"),
+    "raising call inside unannotated local bare-raise closure must expand to match (never ?):\n" + out,
+  )
+  assert_true(
+    str_has(out, "match check_win(\"ok\", 3) {") && str_has(out, "match drawn_at(4) {"),
+    "callers in test block must unwrap unannotated local bare-raise closures:\n" + out,
+  )
+}
+
+test "last5-r2-adversarial: P0/P1/P2 fail-closed regressions (shrink escape, tuple-array HO, MapKey arm guard/shadow, closure match pat)" {
+  // 1. P0-1 + R1 P1-1/P1-2: shrink_to_fit non-call fn value escape regressions
+  let prod =
+  "struct Ctl { x : Int }\n" +
+  "let active_modes : Array[Int] = []\n" +
+  "fn sync_modes(flag : Bool) -> Unit {\n" +
+  "  active_modes.clear()\n" +
+  "  if flag { active_modes.push(1) }\n" +
+  "  active_modes.shrink_to_fit()\n" +
+  "}\n" +
+  "fn mount_modes(flag : Bool) -> Unit { sync_modes(flag) }\n" +
+  "fn Ctl::mount_m(flag : Bool) -> Unit { sync_modes(flag) }\n"
+  let ts0 = lex_moonbit(prod)
+  let mut sh_i = -1
+  let mut k = 0
+  while k < ts0.length() - 1 {
+    if ts0[k].raw == "shrink_to_fit" { sh_i = k; break }
+    k = k + 1
+  }
+  assert_true(sh_i > 0, "found shrink_to_fit")
+  let bad_shrink_cases = [
+    ("label_punning_tilde", "fn test_e() -> Unit { run_cb(mount_modes~) }\n"),
+    ("label_punning_question", "fn test_e() -> Unit { run_cb(mount_modes?) }\n"),
+    ("self_init_let", "fn test_e() -> Unit {\n  let mount_modes = mount_modes\n  run_cb(mount_modes)\n}\n"),
+    ("self_init_for_iter", "fn test_e() -> Unit {\n  for mount_modes in [mount_modes] { let _ = mount_modes }\n}\n"),
+    ("static_method_type_coloncolon", "fn test_e() -> Unit { run_cb(Ctl::mount_m) }\n"),
+  ]
+  for bc in bad_shrink_cases {
+    let (label, wb_bad) = bc
+    let ts_bad = lex_moonbit(wb_bad)
+    let ms_bad = collect_pkg_mutation_summary([ts0, ts_bad], ["prod.pion", "bad.pion"], [prod, wb_bad], empty_pkg_query_types(), Map(), Map())
+    let base_bad = collect_shrink_pkg_tokens([ts0, ts_bad])
+    let sum_bad = collect_shrink_pkg_tokens_with_summary([ts0, ts_bad], ["prod.pion", "bad.pion"], [prod, wb_bad], empty_pkg_query_types(), ms_bad)
+    let (why_bad, _) = shrink_snapshot_hazard_with_summary(ts0, sh_i, base_bad, sum_bad, ms_bad, prod, None)
+    assert_true(why_bad.length() > 0, "shrink escape case `" + label + "` must stay fail-closed")
+  }
+
+  // 2. P0-2 + R1 P2-4/P2-5: tuple-array HO loop-body vname escape, heterogeneous elements,
+  //    shadowed HO callee between let & for, and non-Unit unannotated HO closure (never emits `?`).
+  let err_src =
+  "fn open_pair(x : Int) -> (Int, Int) raise {\n" +
+  "  if x < 0 { fail(\"neg\") }\n" +
+  "  (x, x + 1)\n" +
+  "}\n" +
+  "fn run_act(a : Int, act : (Int) -> Unit raise) -> Int raise {\n" +
+  "  act(a)\n" +
+  "  a\n" +
+  "}\n" +
+  "fn run_int(a : Int, act : (Int) -> Int raise) -> Int raise {\n" +
+  "  act(a)\n" +
+  "}\n" +
+  "fn existing_fn(_t : Int) -> Unit { () }\n" +
+  "test \"keep_catch\" {\n" +
+  "  try {\n" +
+  "    let _ = run_act(1, fn(x) { let _ = open_pair(x) })\n" +
+  "    let _ = run_int(1, fn(x) { let (a, _) = open_pair(x); a })\n" +
+  "  } catch { _ => () }\n" +
+  "}\n" +
+  "test \"positive_tuple_control\" {\n" +
+  "  let pos = [(\"a\", 1, fn(ok_t : Int) -> Unit { () })]\n" +
+  "  for p in pos {\n" +
+  "    let _ = run_act(p.1, p.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"loop_body_vname_escape\" {\n" +
+  "  let cases = [(\"a\", 1, fn(_t : Int) -> Unit { () })]\n" +
+  "  for c in cases {\n" +
+  "    let _ = run_act(c.1, c.2)\n" +
+  "    (cases[0].2)(1)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"heterogeneous_elements\" {\n" +
+  "  let hetero = [\n" +
+  "    (\"a\", 1, fn(_t : Int) -> Unit { () }),\n" +
+  "    (\"b\", 2, existing_fn),\n" +
+  "  ]\n" +
+  "  for h in hetero {\n" +
+  "    let _ = run_act(h.1, h.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"shadowed_ho_between_let_and_for\" {\n" +
+  "  let shad_cases = [(\"a\", 1, fn(_t : Int) -> Unit { () })]\n" +
+  "  let run_act = fn(_a : Int, _f : (Int) -> Unit) -> Int { 0 }\n" +
+  "  for sc in shad_cases {\n" +
+  "    let _ = run_act(sc.1, sc.2)\n" +
+  "  }\n" +
+  "}\n" +
+  "test \"non_unit_unannotated_ho_closure\" {\n" +
+  "  let int_cases = [\n" +
+  "    (\"a\", 1, fn(t) { let (x, _) = open_pair(t); x }),\n" +
+  "  ]\n" +
+  "  for ic in int_cases {\n" +
+  "    let _ = run_int(ic.1, ic.2)\n" +
+  "  }\n" +
+  "}\n"
+  let opts = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "pkg",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let noop_check = fn(_ : Array[(String, String)]) -> String { "{\"diagnostics\":[]}" }
+  let res = transpile_package(
+    [SourceFile::{ rel_path: "r2_ho_wbtest.mbt", content: err_src, is_test: true }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  assert_eq(res.diagnostics.length(), 0)
+  let eout = res.files[0].content
+  assert_true(
+    str_has(eout, "fn(ok_t : Int) -> Result[Unit, MbtFailure]"),
+    "positive control tuple-array slot must lower to prove run_act is in pkg_raise_ho_params:\n" + eout,
+  )
+  assert_true(
+    !str_has(eout, "fn(_t : Int) -> Result[Unit, MbtFailure]"),
+    "loop-body vname escape, heterogeneous array, and shadowed HO helper must ALL stay unlowered (fail-closed):\n" + eout,
+  )
+  assert_true(
+    str_has(eout, "if false { return Err(MbtFailure::Failure(\"\")) }; Ok({") &&
+    str_has(eout, "match open_pair(t) {") && !str_has(eout, "open_pair(t)?"),
+    "non-Unit unannotated HO closure must pin MbtFailure and expand ? to match (never ?):\n" + eout,
+  )
+
+  // 3. P0-3 + R1 P2-2/P2-3: stage_b_infer_mapkey_recv_in_unlowered_iter fail-closed regressions
+  let empty_xpkg = CrossPkgMutationContext::{ dep_abis: [], pkg_aliases: Map(), using_values: Map(), using_types: Map() }
+  let mk_neg_cases = [
+    (
+      "next_arm_guard_unbraced",
+      "pub fn d(msgs : Array[mbt_compat::MbtJson], o : CustomMap) -> Bool {\n" +
+      "  msgs.iter().any(fn(m) {\n" +
+      "    match m {\n" +
+      "      mbt_compat::MbtJson::Object(o) => true\n" +
+      "      Other(_) if o.contains(\"k\") => false\n" +
+      "    }\n" +
+      "  })\n" +
+      "}\n",
+    ),
+    (
+      "next_arm_guard_braced",
+      "pub fn d(msgs : Array[mbt_compat::MbtJson], o : CustomMap) -> Bool {\n" +
+      "  msgs.iter().any(fn(m) {\n" +
+      "    match m {\n" +
+      "      mbt_compat::MbtJson::Object(o) => { true }\n" +
+      "      Other(_) if o.contains(\"k\") => false\n" +
+      "    }\n" +
+      "  })\n" +
+      "}\n",
+    ),
+    (
+      "local_enum_mbt_json",
+      "enum MbtJson { Object(CustomMap) }\n" +
+      "pub fn d(msgs : Array[MbtJson]) -> Bool {\n" +
+      "  msgs.iter().any(fn(m) { match m { MbtJson::Object(o) => o.contains(\"k\") } })\n" +
+      "}\n",
+    ),
+    (
+      "tuple_destruct_shadow_o",
+      "pub fn d(msgs : Array[mbt_compat::MbtJson], pair : (Int, CustomMap)) -> Bool {\n" +
+      "  msgs.iter().any(fn(m) { match m { mbt_compat::MbtJson::Object(o) => { let (_, o) = pair; o.contains(\"k\") }, _ => false } })\n" +
+      "}\n",
+    ),
+    (
+      "shadowed_iter_cb_param",
+      "pub fn d(msgs : Array[mbt_compat::OrderedMap[String, mbt_compat::MbtJson]], other : CustomMap) -> Bool {\n" +
+      "  msgs.iter().any(fn(x) { let x = other; x.contains(\"k\") })\n" +
+      "}\n",
+    ),
+  ]
+  for nc in mk_neg_cases {
+    let (label, nsrc) = nc
+    let ms_pos = nsrc.index_of("msgs.iter()")
+    assert_true(ms_pos > 0, "found msgs.iter() in " + label)
+    let arr_ty = if label == "shadowed_iter_cb_param" {
+      "Array[mbt_compat::OrderedMap[String, mbt_compat::MbtJson]]"
+    } else if label == "local_enum_mbt_json" {
+      "Array[MbtJson]"
+    } else {
+      "Array[mbt_compat::MbtJson]"
+    }
+    let qt_j =
+    "{\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"neg.pion\",\"expr_tys\":[" +
+    "{\"start_byte\":" + ms_pos.to_string() + ",\"end_byte\":" + (ms_pos + 4).to_string() +
+    ",\"ty\":\"" + arr_ty + "\",\"ty_canon\":\"" + arr_ty + "\"}" +
+    "],\"call_targets\":[]}]}"
+    let nf = GeneratedFile::{ rel_path: "neg.pion", content: nsrc, source_file: "neg_wbtest.mbt", anchors: [] }
+    let (nout, nchanged) = stage_b_lower_pure_mapkey_lookups([nf], parse_pkg_query_types_json(qt_j), Map(), Map(), empty_xpkg)
+    assert_true(
+      !nchanged && !str_has(nout[0].content, "ordered_map_contains_mapkey"),
+      "MapKey negative case `" + label + "` must stay fail-closed:\n" + nout[0].content,
+    )
+  }
+
+  // 4. P1-1: local closure tail `match` arm pattern shadowing outer scalar `String` must NOT infer `String`
+  let pat_src =
+  "struct CustomVal { n : Int }\n" +
+  "fn check_pat(xs : Array[Option[CustomVal]]) -> Bool {\n" +
+  "  let x = \"outer_string\"\n" +
+  "  let pick = fn(o : Option[CustomVal]) {\n" +
+  "    match o {\n" +
+  "      Some(x) => x\n" +
+  "      None => x\n" +
+  "    }\n" +
+  "  }\n" +
+  "  xs.iter().all(fn(v) { pick(v) == pick(v) })\n" +
+  "}\n"
+  let pts = lex_moonbit(pat_src)
+  let eq_dep_methods : Map[String, Bool] = Map()
+  eq_dep_methods["eq"] = true
+  let pms = collect_pkg_mutation_summary([pts], ["pat.pion"], [pat_src], empty_pkg_query_types(), eq_dep_methods, Map())
+  let mut pd = -1
+  let mut pk = 0
+  while pk + 2 < pts.length() - 1 {
+    if pts[pk].kind == TokenKind::Dot && pts[pk + 1].raw == "iter" { pd = pk; break }
+    pk = pk + 1
+  }
+  assert_true(pd > 0, "found iter in check_pat")
+  let pick_lb = local_closure_body(pts, pd, "pick")
+  assert_true(pick_lb > 0, "found local closure pick body")
+  let pick_vt : Map[String, String] = Map()
+  pick_vt["x"] = "String"
+  let pick_rt = ms_infer_local_closure_ret_ty(pms, pts, pick_lb, find_matching_delim(pts, pick_lb), pat_src, None, pick_vt)
+  assert_true(pick_rt == "", "pick closure must not infer String when Some(x) shadows x, got: " + pick_rt)
+  assert_true(
+    immediate_iter_consumer_allow_with_summary(pts, pd, pms, pat_src, None, "Option[CustomVal]") is None,
+    "match arm pattern `Some(x) => x` shadowing outer String must NOT infer String (must stay fail-closed)",
+  )
+}

@@ -146,11 +146,47 @@ fn qt_split_top_level_type_args(inner : String) -> Array[String] {
   out
 }
 
+fn qt_is_ident_start(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn qt_is_ident_cont(c : Int) -> Bool {
+  qt_is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn qt_is_qualified_nominal_path(s : String) -> Bool {
+  let n = s.length()
+  if n < 4 || s.index_of("::") <= 0 {
+    return false
+  }
+  let mut i = 0
+  let mut seg_count = 0
+  while i < n {
+    if !qt_is_ident_start(s.code_unit_at(i)) {
+      return false
+    }
+    i = i + 1
+    while i < n && qt_is_ident_cont(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    seg_count = seg_count + 1
+    if i == n {
+      break
+    }
+    if i + 2 >= n || s.code_unit_at(i) != 58 || s.code_unit_at(i + 1) != 58 {
+      return false
+    }
+    i = i + 2
+  }
+  seg_count >= 2
+}
+
 ///| Check whether a canonical type string (`ty_canon` / `receiver_ty_canon`) is completely ground
-///| (no error types, no `dyn`/function types, and no generic type parameters — including any
-///| type parameter in `active_generics` that shadows a top-level struct/enum name).
-///| Accepts built-in primitives, package-qualified nominal types (`pkg::Name`), and same-package
-///| nominal types explicitly present in `declared_types` and not shadowed by `active_generics`.
+///| (no error types, no `dyn` or non-canonical `fn(...)` types, and no generic type parameters —
+///| including any type parameter in `active_generics` that shadows a top-level struct/enum name).
+///| Accepts built-in primitives, ground canonical `(P...) -> R` function types, ground tuples,
+///| package-qualified nominal types (`pkg::Name`), and same-package nominal types explicitly
+///| present in `declared_types` and not shadowed by `active_generics`.
 ///| Strictly fail-closed otherwise.
 pub fn qt_is_ground_canon_type(
   ty_canon : String,
@@ -163,6 +199,49 @@ pub fn qt_is_ground_canon_type(
   }
   if active_generics.contains(t) {
     return false
+  }
+  // Ground canonical function type `(P1, P2) -> R` (Pion's sole canonical `TFn` format):
+  // ground iff every parameter and return type is ground (no active generic param, no `dyn`,
+  // no unknown/placeholder types). Reject non-canonical `fn(...) -> ...` so canonical string
+  // comparisons (`mt != iter_ty_canon`) can never diverge on dual syntax.
+  if t.starts_with("(") && str_has(t, "->") {
+    let mut rp = -1
+    let mut d = 0
+    let mut k = 0
+    while k < t.length() {
+      let c = t.code_unit_at(k)
+      if c == 40 || c == 91 { d = d + 1 }
+      else if c == 41 || c == 93 {
+        d = d - 1
+        if d == 0 && c == 41 {
+          rp = k
+          break
+        }
+      }
+      k = k + 1
+    }
+    if rp > 0 && rp + 1 < t.length() {
+      let after = t.slice(rp + 1, t.length()).trim()
+      if after.starts_with("->") {
+        let ret_s = after.slice(2, after.length()).trim()
+        if !qt_is_ground_canon_type(ret_s, declared_types, active_generics) {
+          return false
+        }
+        let params_s = t.slice(1, rp).trim()
+        if params_s.length() > 0 {
+          let pparts = qt_split_top_level_type_args(params_s)
+          if pparts.length() == 0 {
+            return false
+          }
+          for pp in pparts {
+            if !qt_is_ground_canon_type(pp, declared_types, active_generics) {
+              return false
+            }
+          }
+        }
+        return true
+      }
+    }
   }
   if t.starts_with("(") && t.ends_with(")") {
     let inner = t.slice(1, t.length() - 1).trim()
@@ -189,7 +268,7 @@ pub fn qt_is_ground_canon_type(
     if active_generics.contains(head) {
       return false
     }
-    if !(qt_is_builtin_container_head(head) || head.index_of("::") > 0 || declared_types.contains(head)) {
+    if !(qt_is_builtin_container_head(head) || qt_is_qualified_nominal_path(head) || declared_types.contains(head)) {
       return false
     }
     let inner = t.slice(lb + 1, t.length() - 1).trim()
@@ -204,7 +283,7 @@ pub fn qt_is_ground_canon_type(
     }
     return true
   }
-  qt_is_builtin_primitive_type(t) || t.index_of("::") > 0 || declared_types.contains(t)
+  qt_is_builtin_primitive_type(t) || qt_is_qualified_nominal_path(t) || declared_types.contains(t)
 }
 
 ///| True when a ground canonical type is a built-in container whose pure-storage mutating methods

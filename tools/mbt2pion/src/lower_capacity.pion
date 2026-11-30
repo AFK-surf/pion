@@ -120,11 +120,22 @@ fn loop_iterable_private_copy(
         if status != -1 || k > in_i {
           return -1
         }
-        // `let g = <rhs>` (no annotation): the rhs runs to the next statement.
-        if k + 2 >= body_close || tokens[k + 1].kind != TokenKind::Eq {
+        // `let g [: T] = <rhs>`: skip optional type annotation before `=`.
+        let mut eq_i = k + 1
+        if eq_i < body_close && tokens[eq_i].kind == TokenKind::Colon {
+          let mut td = 0
+          eq_i = eq_i + 1
+          while eq_i < body_close && !(td == 0 && tokens[eq_i].kind == TokenKind::Eq) {
+            let ek = tokens[eq_i].kind
+            if ek == TokenKind::LParen || ek == TokenKind::LBracket || ek == TokenKind::LBrace { td = td + 1 }
+            else if ek == TokenKind::RParen || ek == TokenKind::RBracket || ek == TokenKind::RBrace { if td > 0 { td = td - 1 } else { break } }
+            eq_i = eq_i + 1
+          }
+        }
+        if eq_i + 1 >= body_close || tokens[eq_i].kind != TokenKind::Eq {
           return -1
         }
-        let rs = k + 2
+        let rs = eq_i + 1
         if tokens[rs].kind == TokenKind::LBracket {
           let c = find_matching_delim(tokens, rs)
           status = if c + 1 < body_close && tokens[c + 1].newline_before { 1 } else { -1 }
@@ -209,6 +220,146 @@ fn find_block_header_kind(tokens : Array[Token], o : Int, body_open : Int) -> (S
 ///| Why the block structure around token `idx` (inside the function body `(body_open, body_close)`) iterates a
 ///| buffer snapshot -- a `for .. in` body (unless over a private copy) or a closure handed to an iteration helper --
 ///| or "".
+///| True iff `for <pat> in <lo>..<hi>` / `<lo>..=<hi>` / `<lo>..<=<hi>` / `<lo>..<hi>` is a
+///| numeric/char range loop (contains a depth-0 range operator in `(in_i, open)`), which never
+///| snapshots or iterates an `Array` buffer.
+fn is_range_iterable(tokens : Array[Token], in_i : Int, open : Int) -> Bool {
+  if in_i < 0 || open <= in_i + 1 {
+    return false
+  }
+  let mut k = in_i + 1
+  let mut d = 0
+  while k < open {
+    let kk = tokens[k].kind
+    if d == 0 && (kk == TokenKind::DotDot || kk == TokenKind::DotDotLt ||
+      kk == TokenKind::DotDotLtEq || kk == TokenKind::DotDotEq) {
+      return true
+    }
+    if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace {
+      d = d + 1
+    } else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace {
+      if d > 0 { d = d - 1 }
+    }
+    k = k + 1
+  }
+  false
+}
+
+///| True iff `ts[t]` is a non-call occurrence of package function name `name` that is genuinely
+///| used as a function value (not a binding/param/struct-field/labeled-arg/already-shadowed local).
+fn is_shrink_non_call_fn_value(ts : Array[Token], t : Int, n : Int) -> Bool {
+  let prev_k = if t > 0 { ts[t - 1].kind } else { TokenKind::Eof }
+  let prev_raw = if t > 0 { ts[t - 1].raw } else { "" }
+  let next_k = if t + 1 < n { ts[t + 1].kind } else { TokenKind::Eof }
+  if prev_k == TokenKind::Dot {
+    return false
+  }
+  // Only exempt external package-qualified `pkg::name` (lowercase qualifier);
+  // keep `Type::method` and `Self::method` as first-class function values (fail-closed).
+  if prev_k == TokenKind::ColonColon && t >= 2 && ts[t - 2].kind == TokenKind::Ident {
+    return false
+  }
+  if prev_raw == "let" || prev_raw == "mut" || prev_raw == "for" || prev_raw == "fn" || prev_raw == "pub" || prev_raw == "priv" {
+    return false
+  }
+  // Parameter / struct-field declaration or struct-literal field label `name : ...`,
+  // or explicit labeled call arg `name = ...`. Never exempt bare label punning `name~` / `name?`,
+  // which passes the function value itself; allow `name~ : ...` / `name? : ...` only inside a `fn(...)` param list.
+  if next_k == TokenKind::Colon || next_k == TokenKind::Eq {
+    return false
+  }
+  if (next_k == TokenKind::Tilde || next_k == TokenKind::Question) &&
+  t + 2 < n && (ts[t + 2].kind == TokenKind::Colon || ts[t + 2].kind == TokenKind::Eq) {
+    let op = enclosing_open(ts, t, 0, TokenKind::LParen)
+    if op > 0 {
+      let mut fi = op - 1
+      while fi >= 0 && ts[fi].kind != TokenKind::LBrace && ts[fi].kind != TokenKind::RBrace && ts[fi].kind != TokenKind::Semi {
+        if ts[fi].kind == TokenKind::Keyword && ts[fi].raw == "fn" {
+          return false
+        }
+        fi = fi - 1
+      }
+    }
+  }
+  // Check if `ts[t].raw` is shadowed in scope at `t` by a parameter of the enclosing fn
+  // or a `let [mut]` / `for` binding strictly before `t` whose initializer has already ended
+  // and whose block remains open through `t`.
+  let bo = outermost_body_open(ts, t)
+  if bo >= 0 {
+    let name = ts[t].raw
+    let bc_raw = find_matching_delim(ts, bo)
+    let bc = if bc_raw > bo { bc_raw } else { n }
+    let fstart = fn_start_of(ts, bo)
+    if fstart >= 0 && ts[fstart].raw == "fn" {
+      // Locate the fn parameter list `(` (skipping fn name and optional `[T : ...]` generic params).
+      let mut lp = fstart + 1
+      while lp < bo && ts[lp].kind != TokenKind::LParen {
+        if ts[lp].kind == TokenKind::LBracket {
+          let rb = find_matching_delim(ts, lp)
+          if rb > lp && rb < bo {
+            lp = rb + 1
+            continue
+          }
+        }
+        lp = lp + 1
+      }
+      if lp < bo && ts[lp].kind == TokenKind::LParen {
+        let cp = find_matching_delim(ts, lp)
+        if cp > lp && cp < bo {
+          let mut p = lp + 1
+          let mut d = 0
+          while p + 1 < cp {
+            let pk = ts[p].kind
+            if pk == TokenKind::LParen || pk == TokenKind::LBracket || pk == TokenKind::LBrace { d = d + 1 }
+            else if pk == TokenKind::RParen || pk == TokenKind::RBracket || pk == TokenKind::RBrace { if d > 0 { d = d - 1 } }
+            else if d == 0 && pk == TokenKind::Ident && ts[p].raw == name &&
+            (ts[p + 1].kind == TokenKind::Colon ||
+              ((ts[p + 1].kind == TokenKind::Tilde || ts[p + 1].kind == TokenKind::Question) &&
+                p + 2 < cp && (ts[p + 2].kind == TokenKind::Colon || ts[p + 2].kind == TokenKind::Eq))) {
+              return false
+            }
+            p = p + 1
+          }
+        }
+      }
+    }
+    let mut k = bo + 1
+    while k < t {
+      if ts[k].kind == TokenKind::Ident && ts[k].raw == name && block_open_through(ts, k, t) {
+        let pk_r = ts[k - 1].raw
+        if pk_r == "let" || (pk_r == "mut" && k >= 2 && ts[k - 2].raw == "let") {
+          let eq_i = let_eq_index(ts, k, bc)
+          if eq_i >= 0 && eq_i + 1 < bc {
+            let init_e = let_init_end(ts, eq_i + 1, bc)
+            if t >= init_e {
+              return false
+            }
+          }
+        } else if pk_r == "for" {
+          // Only shadowed strictly inside the `for` loop body `(flb, frb)`, never in the iterable expression.
+          let mut flb = k + 1
+          let mut fd = 0
+          while flb < bc {
+            let fk = ts[flb].kind
+            if fd == 0 && fk == TokenKind::LBrace { break }
+            if fk == TokenKind::LParen || fk == TokenKind::LBracket || fk == TokenKind::LBrace { fd = fd + 1 }
+            else if fk == TokenKind::RParen || fk == TokenKind::RBracket || fk == TokenKind::RBrace { if fd > 0 { fd = fd - 1 } }
+            flb = flb + 1
+          }
+          if flb < bc && ts[flb].kind == TokenKind::LBrace {
+            let frb = find_matching_delim(ts, flb)
+            if frb > flb && t > flb && t < frb {
+              return false
+            }
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+  true
+}
+
 fn iteration_scope_reason(
   tokens : Array[Token],
   idx : Int,
@@ -226,7 +377,7 @@ fn iteration_scope_reason(
     let (kind, h, in_i) = find_block_header_kind(tokens, o, body_open)
     // A loop over something that cannot be the private array (`private_names`: its names) reads another buffer.
     let other = private_names.length() > 0 && kind == "for" && !span_mentions(tokens, in_i + 1, o, private_names)
-    if kind == "for" && !other {
+    if kind == "for" && !other && !is_range_iterable(tokens, in_i, o) {
       if loop_iterable_private_copy(tokens, body_open, body_close, in_i, o, array_fields) != 1 {
         return "it runs inside a `for .. in` loop body (the loop reads the buffer it started with)"
       }
@@ -663,7 +814,7 @@ pub fn collect_shrink_pkg_tokens_with_qt(
         let is_call = ts[t + 1].kind == TokenKind::LParen
         let is_decl = t >= 2 && ts[t - 1].kind == TokenKind::ColonColon && t >= 3 && ts[t - 3].raw == "fn"
         if !is_call && !is_decl && !pkg.iter_fns.contains(tk.raw) &&
-        !(t > 0 && ts[t - 1].kind == TokenKind::Dot) {
+        is_shrink_non_call_fn_value(ts, t, n) {
           pkg.iter_fns[tk.raw] = "it is used as a function value"
         } else if is_call && !pkg.iter_fns.contains(tk.raw) {
           let bo = outermost_body_open(ts, t)
@@ -689,7 +840,8 @@ pub fn collect_shrink_pkg_tokens_with_qt(
           let close = find_matching_delim(ts, j)
           let bo = outermost_body_open(ts, t)
           let private = bo >= 0 &&
-          loop_iterable_private_copy(ts, bo, find_matching_delim(ts, bo), in_i, j, pkg.array_fields) == 1
+          (is_range_iterable(ts, in_i, j) ||
+            loop_iterable_private_copy(ts, bo, find_matching_delim(ts, bo), in_i, j, pkg.array_fields) == 1)
           let mut tail_i = j - 1
           if tail_i >= 3 && ts[tail_i].kind == TokenKind::RParen && ts[tail_i - 1].kind == TokenKind::LParen &&
           (ts[tail_i - 2].raw == "iter" || ts[tail_i - 2].raw == "iter2" || ts[tail_i - 2].raw == "rev_iter") &&
@@ -1944,6 +2096,7 @@ fn is_fresh_array_rhs(tokens : Array[Token], s : Int, e : Int) -> Bool {
     tokens[s + 2].raw == "arr_map" || tokens[s + 2].raw == "arr_mapi" ||
     tokens[s + 2].raw == "arr_filter_map" || tokens[s + 2].raw == "arr_rev" ||
     tokens[s + 2].raw == "arr_drop" ||
+    tokens[s + 2].raw == "arr_concat" || tokens[s + 2].raw == "arr_flatten" ||
     tokens[s + 2].raw == "array_slice_clamp" || tokens[s + 2].raw == "arr_make" ||
     tokens[s + 2].raw == "arr_makei") &&
   tokens[s + 3].kind == TokenKind::LParen && whole(s + 3) {
@@ -3438,7 +3591,8 @@ fn shrink_record_call_in_iter_scopes(
         tail_i = tail_i - 4
       }
       let is_private_or_lit = in_i > kw_i && in_i < o &&
-      (is_array_literal_end(ts, tail_i) ||
+      (is_range_iterable(ts, in_i, o) ||
+        is_array_literal_end(ts, tail_i) ||
         loop_iterable_private_copy(ts, bo, bc, in_i, o, pkg.array_fields) == 1)
       if !is_private_or_lit {
         let bsum = summarize_expr_span(mut_summary, ts, o + 1, close, bo, fcontent, qfi_opt, Map(), active_gen)
@@ -3575,7 +3729,7 @@ pub fn collect_shrink_pkg_tokens_with_summary(
       !(t >= 2 && ts[t - 1].kind == TokenKind::ColonColon && ts[t - 2].raw == "fn") {
         let is_call = ts[t + 1].kind == TokenKind::LParen
         let is_decl = t >= 2 && ts[t - 1].kind == TokenKind::ColonColon && t >= 3 && ts[t - 3].raw == "fn"
-        if !is_call && !is_decl && !(t > 0 && ts[t - 1].kind == TokenKind::Dot) {
+        if !is_call && !is_decl && is_shrink_non_call_fn_value(ts, t, n) {
           shrink_record_iter_fn(pkg, tk.raw, "it is used as a function value", None, pkg.declared_types, Map())
         } else if is_call {
           let bo = outermost_body_open(ts, t)
@@ -3613,7 +3767,8 @@ pub fn collect_shrink_pkg_tokens_with_summary(
           let close = find_matching_delim(ts, j)
           let bo = outermost_body_open(ts, t)
           let private = bo >= 0 &&
-          loop_iterable_private_copy(ts, bo, find_matching_delim(ts, bo), in_i, j, pkg.array_fields) == 1
+          (is_range_iterable(ts, in_i, j) ||
+            loop_iterable_private_copy(ts, bo, find_matching_delim(ts, bo), in_i, j, pkg.array_fields) == 1)
           let mut tail_i = j - 1
           if tail_i >= 3 && ts[tail_i].kind == TokenKind::RParen && ts[tail_i - 1].kind == TokenKind::LParen &&
           (ts[tail_i - 2].raw == "iter" || ts[tail_i - 2].raw == "iter2" || ts[tail_i - 2].raw == "rev_iter") &&
