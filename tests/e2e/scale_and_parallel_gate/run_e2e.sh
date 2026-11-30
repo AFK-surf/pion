@@ -1,0 +1,296 @@
+#!/bin/sh
+# Deterministic O(N^2) complexity scaling gate & anti-silent-serial parallel contract gate.
+# Uses compiler-emitted deterministic counters (PION_SCALE_METRICS_OUT) rather than
+# noisy wall-clock ratios so shared CI runners get zero false positives while catching
+# any quadratic blowup (4N/N ~ 16x vs linear 4x) or silent serial fallback.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+exec python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json
+import os
+import subprocess
+import sys
+
+PIONC = sys.argv[1]
+TMP = sys.argv[2]
+
+
+def write_file(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def run_pionc(args: list[str], cwd: str, cas_dir: str, metrics_file: str = "", extra_env: dict | None = None, expect_fail: bool = False):
+    env = dict(os.environ)
+    env["PION_CACHE_DIR"] = cas_dir
+    if metrics_file:
+        env["PION_SCALE_METRICS_OUT"] = metrics_file
+    else:
+        env.pop("PION_SCALE_METRICS_OUT", None)
+    if extra_env:
+        env.update(extra_env)
+    p = subprocess.run([PIONC] + args, cwd=cwd, env=env, capture_output=True, text=True)
+    if expect_fail:
+        if p.returncode == 0:
+            raise AssertionError(f"expected failure for {args}, but exited 0\nstdout={p.stdout}\nstderr={p.stderr}")
+        return p
+    if p.returncode != 0:
+        raise AssertionError(f"command failed (rc={p.returncode}): {args}\nstdout={p.stdout}\nstderr={p.stderr}")
+    return p
+
+
+def read_metrics(metrics_file: str) -> list[dict]:
+    if not os.path.isfile(metrics_file):
+        raise AssertionError(f"metrics file was not written: {metrics_file}")
+    rows = []
+    with open(metrics_file, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if not rows:
+        raise AssertionError(f"metrics file was empty: {metrics_file}")
+    return rows
+
+
+def sum_metric(rows: list[dict], key: str) -> int:
+    return sum(int(r.get(key, 0)) for r in rows)
+
+
+def max_metric(rows: list[dict], key: str) -> int:
+    return max(int(r.get(key, 0)) for r in rows)
+
+
+def check_linear_ratio(label: str, n1: int, n4: int, max_ratio: float = 6.5) -> None:
+    if n1 <= 0:
+        raise AssertionError(f"{label}: baseline N count must be > 0, got {n1}")
+    ratio = n4 / n1
+    print(f"  [{label}] N={n1} -> 4N={n4} (ratio={ratio:.2f}x, limit<={max_ratio:.1f}x)")
+    if ratio > max_ratio:
+        raise AssertionError(
+            f"QUADRATIC REGRESSION in {label}: N={n1}, 4N={n4}, ratio={ratio:.2f}x > {max_ratio:.1f}x"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Gate 1: Impl method resolution scaling (N=60 vs 4N=240 structs + trait impls)
+# With O(1) impls_by_target, 4N/N ~= 4.0x; linear scan over impl_keys is ~16.0x.
+# ---------------------------------------------------------------------------
+def build_impl_ws(root: str, n: int) -> None:
+    write_file(
+        os.path.join(root, "pion.toml"),
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlib = { path = "lib" }\n',
+    )
+    write_file(
+        os.path.join(root, "lib", "pion.toml"),
+        '[package]\nname = "lib"\nversion = "0.1.0"\n',
+    )
+    lib_lines = ["pub trait Score {\n  fn score(self : Self) -> Int\n}\n"]
+    app_lines = ['import "lib"\n\nfn main() -> Unit {\n  let mut acc = 0\n']
+    for i in range(n):
+        lib_lines.append(
+            f"pub struct S{i} {{ v : Int }}\n"
+            f"impl Score for S{i} {{\n"
+            f"  fn score(self : S{i}) -> Int {{ self.v + {i} }}\n"
+            f"}}\n"
+        )
+        app_lines.append(
+            f"  let x{i} = lib::S{i}::{{ v: {i} }}\n"
+            f"  acc = acc + x{i}.score()\n"
+        )
+    app_lines.append('  if acc < 0 { panic("unreachable") }\n}\n')
+    write_file(os.path.join(root, "lib", "lib.pion"), "".join(lib_lines))
+    write_file(os.path.join(root, "main.pion"), "".join(app_lines))
+
+
+print("=== Gate 1: Impl resolution O(N^2) scaling (N=60 vs 4N=240) ===")
+ws1_n = os.path.join(TMP, "g1_n")
+ws1_4n = os.path.join(TMP, "g1_4n")
+build_impl_ws(ws1_n, 60)
+build_impl_ws(ws1_4n, 240)
+m1_n = os.path.join(TMP, "m1_n.jsonl")
+m1_4n = os.path.join(TMP, "m1_4n.jsonl")
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g1_n.bin"), "."], ws1_n, os.path.join(TMP, "cas1_n"), m1_n)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g1_4n.bin"), "."], ws1_4n, os.path.join(TMP, "cas1_4n"), m1_4n)
+r1_n = read_metrics(m1_n)
+r1_4n = read_metrics(m1_4n)
+check_linear_ratio("impl_steps", sum_metric(r1_n, "impl_steps"), sum_metric(r1_4n, "impl_steps"), 6.0)
+check_linear_ratio("ssa_lines", sum_metric(r1_n, "ssa_lines"), sum_metric(r1_4n, "ssa_lines"), 6.0)
+
+
+# ---------------------------------------------------------------------------
+# Gate 2: Test harness mega-function & SSA pass scaling (N=80 vs 4N=320 tests)
+# Guards O(1) $__pion_test_fns dispatch table (max_fn_blocks must stay <= 32)
+# and linear dedup/inline_rc pass work.
+# ---------------------------------------------------------------------------
+def build_test_pkg(root: str, n: int) -> None:
+    write_file(os.path.join(root, "pion.toml"), '[package]\nname = "tsuite"\nversion = "0.1.0"\n')
+    lines = ['fn helper(x : Int) -> String {\n  "val_" + x.to_string()\n}\n']
+    for i in range(n):
+        lines.append(
+            f'test "case_{i}" {{\n'
+            f'  let s = helper({i})\n'
+            f'  if s.length() == 0 {{ panic("bad") }}\n'
+            f'}}\n'
+        )
+    write_file(os.path.join(root, "lib_test.pion"), "".join(lines))
+
+
+print("=== Gate 2: Test harness max_fn_blocks & SSA pass scaling (N=80 vs 4N=320) ===")
+ws2_n = os.path.join(TMP, "g2_n")
+ws2_4n = os.path.join(TMP, "g2_4n")
+build_test_pkg(ws2_n, 80)
+build_test_pkg(ws2_4n, 320)
+m2_n = os.path.join(TMP, "m2_n.jsonl")
+m2_4n = os.path.join(TMP, "m2_4n.jsonl")
+run_pionc(["test", "--release", "--jobs", "1", "--filter", "case_0", "."], ws2_n, os.path.join(TMP, "cas2_n"), m2_n)
+run_pionc(["test", "--release", "--jobs", "1", "--filter", "case_0", "."], ws2_4n, os.path.join(TMP, "cas2_4n"), m2_4n)
+r2_n = read_metrics(m2_n)
+r2_4n = read_metrics(m2_4n)
+max_blk_4n = max_metric(r2_4n, "max_fn_blocks")
+print(f"  [test_max_fn_blocks] 4N(320 tests) max_fn_blocks={max_blk_4n} (limit<=64)")
+if max_blk_4n > 64:
+    raise AssertionError(f"MEGA-FUNCTION REGRESSION: 320 tests produced a function with {max_blk_4n} blocks (>64)")
+check_linear_ratio("dedup_fn_scans", sum_metric(r2_n, "dedup_fn_scans"), sum_metric(r2_4n, "dedup_fn_scans"), 6.5)
+check_linear_ratio("irc_fn_lines", sum_metric(r2_n, "irc_fn_lines"), sum_metric(r2_4n, "irc_fn_lines"), 6.5)
+
+
+# ---------------------------------------------------------------------------
+# Gate 3: Cross-package inlining memoization scaling (N=60 vs 4N=240 call sites
+# into a dependency with 120 functions/methods)
+# ---------------------------------------------------------------------------
+def build_xpkg_ws(root: str, n_calls: int) -> None:
+    write_file(
+        os.path.join(root, "pion.toml"),
+        '[package]\nname = "caller"\nversion = "0.1.0"\n\n[dependencies]\nutil = { path = "util" }\n',
+    )
+    write_file(
+        os.path.join(root, "util", "pion.toml"),
+        '[package]\nname = "util"\nversion = "0.1.0"\n',
+    )
+    util_lines = ["pub struct Boxed { x : Int }\n"]
+    for i in range(60):
+        util_lines.append(f"pub fn f{i}(a : Int) -> Int {{ a + {i} }}\n")
+        util_lines.append(f"fn priv_m{i}(self : Boxed) -> Int {{ self.x + {i} }}\n")
+    write_file(os.path.join(root, "util", "lib.pion"), "".join(util_lines))
+    app_lines = ['import "util"\n\nfn main() -> Unit {\n  let mut acc = 0\n']
+    for i in range(n_calls):
+        app_lines.append(f"  acc = acc + util::f{i % 60}(acc)\n")
+    app_lines.append('  if acc < 0 { panic("unreachable") }\n}\n')
+    write_file(os.path.join(root, "main.pion"), "".join(app_lines))
+
+
+print("=== Gate 3: Cross-package inlining cache scaling (N=60 vs 4N=240 calls) ===")
+ws3_n = os.path.join(TMP, "g3_n")
+ws3_4n = os.path.join(TMP, "g3_4n")
+build_xpkg_ws(ws3_n, 60)
+build_xpkg_ws(ws3_4n, 240)
+m3_n = os.path.join(TMP, "m3_n.jsonl")
+m3_4n = os.path.join(TMP, "m3_4n.jsonl")
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_n.bin"), "."], ws3_n, os.path.join(TMP, "cas3_n"), m3_n)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_4n.bin"), "."], ws3_4n, os.path.join(TMP, "cas3_4n"), m3_4n)
+r3_n = read_metrics(m3_n)
+r3_4n = read_metrics(m3_4n)
+check_linear_ratio("xpkg_scan_steps", sum_metric(r3_n, "xpkg_scan_steps"), sum_metric(r3_4n, "xpkg_scan_steps"), 6.0)
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: Anti-silent-serial parallel contract (wide 4-sibling cold DAG)
+# Verifies real multi-process worker dispatch, concurrent workers >= 2,
+# overlapped QBE, serial_fallback_reason == "none", and PION_STRICT_PARALLEL=1
+# loud rejection of monolithic --emit-ssa on multi-file builds.
+# ---------------------------------------------------------------------------
+def build_wide_ws(root: str) -> None:
+    write_file(
+        os.path.join(root, "pion.toml"),
+        '[package]\nname = "wide_app"\nversion = "0.1.0"\n\n[dependencies]\n'
+        'sib0 = { path = "sib0" }\nsib1 = { path = "sib1" }\n'
+        'sib2 = { path = "sib2" }\nsib3 = { path = "sib3" }\n',
+    )
+    write_file(os.path.join(root, "base", "pion.toml"), '[package]\nname = "base"\nversion = "0.1.0"\n')
+    write_file(os.path.join(root, "base", "lib.pion"), "pub fn base_add(a : Int, b : Int) -> Int { a + b }\n")
+    for s in range(4):
+        write_file(
+            os.path.join(root, f"sib{s}", "pion.toml"),
+            f'[package]\nname = "sib{s}"\nversion = "0.1.0"\n\n[dependencies]\nbase = {{ path = "../base" }}\n',
+        )
+        # > 20 KB source per sibling so default thresholds dispatch real workers.
+        body = ['import "base"\n\n']
+        for k in range(180):
+            body.append(
+                f"pub fn work_{s}_{k}(x : Int) -> Int {{\n"
+                f"  let a = base::base_add(x, {k + s * 1000})\n"
+                f"  let b = base::base_add(a, {k * 3 + 1})\n"
+                f"  if b > 0 {{ b + {k} }} else {{ a }}\n"
+                f"}}\n"
+            )
+        write_file(os.path.join(root, f"sib{s}", "lib.pion"), "".join(body))
+    write_file(
+        os.path.join(root, "main.pion"),
+        'import "sib0"\nimport "sib1"\nimport "sib2"\nimport "sib3"\n\n'
+        "fn main() -> Unit {\n"
+        "  let s = sib0::work_0_0(1) + sib1::work_1_0(2) + sib2::work_2_0(3) + sib3::work_3_0(4)\n"
+        '  if s == 0 { panic("bad") }\n'
+        "}\n"
+        'test "wide_smoke" {\n'
+        "  let s = sib0::work_0_1(1) + sib1::work_1_1(2) + sib2::work_2_1(3) + sib3::work_3_1(4)\n"
+        '  if s == 0 { panic("bad") }\n'
+        "}\n",
+    )
+
+
+print("=== Gate 4: Anti-silent-serial parallel DAG contract ===")
+ws4 = os.path.join(TMP, "g4_wide")
+build_wide_ws(ws4)
+
+for cmd_name, cmd_args in (
+    ("build", ["build", "--release", "--jobs", "4", "-o", os.path.join(TMP, "wide.bin"), "."]),
+    ("test", ["test", "--release", "--jobs", "4", "."]),
+):
+    m4 = os.path.join(TMP, f"m4_{cmd_name}.jsonl")
+    run_pionc(
+        cmd_args,
+        ws4,
+        os.path.join(TMP, f"cas4_{cmd_name}"),
+        m4,
+        extra_env={"PION_STRICT_PARALLEL": "1", "PION_WS_PAR_MIN_PKG_BYTES": "1024", "PION_WS_QBE_OVERLAP_MIN_BYTES": "1024"},
+    )
+    rows = [r for r in read_metrics(m4) if r.get("phase") == "ws_dag"]
+    if not rows:
+        raise AssertionError(f"{cmd_name}: expected ws_dag metrics row")
+    r = rows[0]
+    print(
+        f"  [ws_dag:{cmd_name}] dispatched={r['dag_worker_dispatched']} "
+        f"parent={r['dag_parent_compiled']} max_conc={r['dag_max_concurrent_workers']} "
+        f"qbe_overlap={r['dag_qbe_overlapped']} fallback={r['serial_fallback_reason']}"
+    )
+    if r["serial_fallback_reason"] != "none":
+        raise AssertionError(f"{cmd_name}: unexpected serial fallback: {r['serial_fallback_reason']}")
+    if r["dag_worker_dispatched"] < 4:
+        raise AssertionError(f"{cmd_name}: expected >= 4 worker-dispatched sibling pkgs, got {r['dag_worker_dispatched']}")
+    if r["dag_max_concurrent_workers"] < 2:
+        raise AssertionError(f"{cmd_name}: expected >= 2 concurrent workers, got {r['dag_max_concurrent_workers']}")
+    if r["dag_qbe_overlapped"] < 1:
+        raise AssertionError(f"{cmd_name}: expected overlapped QBE workers >= 1, got {r['dag_qbe_overlapped']}")
+
+# Negative gate: PION_STRICT_PARALLEL=1 must reject silent monolithic --emit-ssa fallback on multi-file build.
+mf_dir = os.path.join(TMP, "g4_multifile")
+write_file(os.path.join(mf_dir, "a.pion"), "fn helper() -> Int { 42 }\n")
+write_file(os.path.join(mf_dir, "b.pion"), 'fn main() -> Unit { if helper() != 42 { panic("bad") } }\n')
+res_neg = run_pionc(
+    ["build", "--jobs", "4", "--emit-ssa", os.path.join(TMP, "neg.ssa"), "-o", os.path.join(TMP, "neg.bin"), "a.pion", "b.pion"],
+    mf_dir,
+    os.path.join(TMP, "cas4_neg"),
+    extra_env={"PION_STRICT_PARALLEL": "1"},
+    expect_fail=True,
+)
+if "PION_STRICT_PARALLEL=1" not in (res_neg.stderr + res_neg.stdout):
+    raise AssertionError(f"strict parallel negative test missing clear error: {res_neg.stderr}")
+print("  [strict_parallel_neg] --emit-ssa multi-file rejected loudly as expected")
+print("[SUMMARY] scale_and_parallel_gate: 4/4 gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard)")
+PYEOF

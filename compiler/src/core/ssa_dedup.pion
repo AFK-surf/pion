@@ -1640,7 +1640,7 @@ fn sd_resolve_alias(aliases : Map[String, String], sym : String) -> String {
 /// General QBE-sound intra-module identical-function deduplication: never folds
 /// any function whose address is taken outside direct `call $fn(` sites.
 pub fn dedup_native_ssa(ssa : String) -> String {
-  dedup_native_ssa_impl(ssa, false)
+  dedup_native_ssa_impl(ssa, false, [])
 }
 
 ///|
@@ -1649,11 +1649,28 @@ pub fn dedup_native_ssa(ssa : String) -> String {
 /// whose code pointers live only in closure envs, vtables, or `pion_scope_spawn`
 /// and are never compared directly by Pion semantics.
 pub fn dedup_pion_native_ssa(ssa : String) -> String {
-  dedup_native_ssa_impl(ssa, true)
+  dedup_native_ssa_impl(ssa, true, [])
 }
 
 ///|
-fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> String {
+/// Same as `dedup_pion_native_ssa`, recording deterministic work counters into
+/// `metrics[0]` (total function inspections + rewrites across all rounds) when
+/// `metrics.length() >= 1`.
+pub fn dedup_pion_native_ssa_metrics(
+  ssa : String,
+  metrics : Array[Int64],
+) -> String {
+  dedup_native_ssa_impl(ssa, true, metrics)
+}
+
+///|
+fn dedup_native_ssa_impl(
+  ssa : String,
+  allow_pion_internal_addrs : Bool,
+  metrics : Array[Int64],
+) -> String {
+  let track_metrics = metrics.length() >= 1
+  let mut fn_scans : Int64 = 0L
   let n = ssa.length()
   if n == 0 {
     return ssa
@@ -2012,6 +2029,9 @@ fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> Stri
     fi = 0
     while fi < funcs.length() {
       let f = funcs[fi]
+      if track_metrics {
+        fn_scans = fn_scans + 1L
+      }
       if !f.dropped && f.eligible_drop && bucket_dirty.contains(f.bkey) {
         let dup_name = match fn_name_count.get(f.name) {
           Some(c) => c > 1
@@ -2059,6 +2079,9 @@ fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> Stri
               touched_round[ufi] = round
               let uf = funcs[ufi]
               if !uf.dropped && uf.has_dollar {
+                if track_metrics {
+                  fn_scans = fn_scans + 1L
+                }
                 let (nb, chg) = sd_rewrite_syms(
                   uf.body,
                   uf.body_has_qh,
@@ -2086,6 +2109,9 @@ fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> Stri
     round = round + 1
   }
 
+  if track_metrics {
+    metrics[0] = metrics[0] + funcs.length().to_int64() + fn_scans
+  }
   if total_merged == 0 {
     return ssa
   }

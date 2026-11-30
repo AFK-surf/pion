@@ -10540,6 +10540,9 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   cr.tc.pkg_cwd = pkg_cwd
   let pionsig = emit_pionsig(cr.pkg)
   let pionstub = emit_pion_stub(cr.pkg)
+  let want_scale = drv_scale_metrics_path(world).length() > 0
+  let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+  let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
   let final_ssa = if is_wasm {
     let res = emit_qbe_package_multi_entry_target_opts(
       cr.pkg,
@@ -10574,7 +10577,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
     }
     if release && !no_inline_rc {
-      inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
+      inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
     } else {
       // Worker always uses jobs = 1 to avoid N x 16 thread oversubscription.
       drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
@@ -10616,10 +10619,124 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 2
   }
-  if !drv_ws_write_worker_result(world, result_path, "OK\n") {
+  let ok_payload = if want_scale {
+    let xpkg_delta = drv_tc_xpkg_steps(cr.tc) - xpkg_before
+    let (s_fns, s_max_blk, s_lines) = if is_wasm {
+      (0, 0, 0)
+    } else {
+      scale_scan_ssa_stats(final_ssa)
+    }
+    let m_dedup = if pass_m.length() >= 1 { pass_m[0] } else { 0L }
+    let m_irc = if pass_m.length() >= 2 { pass_m[1] } else { 0L }
+    "OK\nMETRICS\t" +
+    cr.tc.scale_impl_steps.to_string() +
+    "\t" +
+    xpkg_delta.to_string() +
+    "\t" +
+    s_fns.to_string() +
+    "\t" +
+    s_max_blk.to_string() +
+    "\t" +
+    s_lines.to_string() +
+    "\t" +
+    m_dedup.to_string() +
+    "\t" +
+    m_irc.to_string() +
+    "\n"
+  } else {
+    "OK\n"
+  }
+  if !drv_ws_write_worker_result(world, result_path, ok_payload) {
     return 2
   }
   0
+}
+
+///|
+fn drv_scale_metrics_path(world : World) -> String {
+  drv_env_str(world, "PION_SCALE_METRICS_OUT")
+}
+
+///|
+fn drv_strict_parallel(world : World) -> Bool {
+  drv_env_str(world, "PION_STRICT_PARALLEL") == "1"
+}
+
+///|
+fn drv_tc_xpkg_steps(tc : TypeChecker) -> Int64 {
+  let mut total = tc.scale_xpkg_scan_steps
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[i]) {
+      Some(ipkg) => total = total + ipkg.tc.scale_xpkg_scan_steps
+      None => ()
+    }
+    i = i + 1
+  }
+  total
+}
+
+///|
+fn drv_scale_append_metrics(
+  world : World,
+  out_path : String,
+  phase : String,
+  impl_steps : Int64,
+  xpkg_scan_steps : Int64,
+  ssa_fns : Int,
+  max_fn_blocks : Int,
+  ssa_lines : Int,
+  dedup_fn_scans : Int64,
+  irc_fn_lines : Int64,
+  dag_total_pkgs : Int,
+  dag_miss_pkgs : Int,
+  dag_worker_dispatched : Int,
+  dag_parent_compiled : Int,
+  dag_parent_anc_fallback : Int,
+  dag_parent_small : Int,
+  dag_qbe_overlapped : Int,
+  dag_max_concurrent_workers : Int,
+  serial_fallback_reason : String,
+) -> Unit {
+  if out_path.length() == 0 {
+    return
+  }
+  let line = "{\"phase\":\"" +
+    phase +
+    "\",\"impl_steps\":" +
+    impl_steps.to_string() +
+    ",\"xpkg_scan_steps\":" +
+    xpkg_scan_steps.to_string() +
+    ",\"ssa_fns\":" +
+    ssa_fns.to_string() +
+    ",\"max_fn_blocks\":" +
+    max_fn_blocks.to_string() +
+    ",\"ssa_lines\":" +
+    ssa_lines.to_string() +
+    ",\"dedup_fn_scans\":" +
+    dedup_fn_scans.to_string() +
+    ",\"irc_fn_lines\":" +
+    irc_fn_lines.to_string() +
+    ",\"dag_total_pkgs\":" +
+    dag_total_pkgs.to_string() +
+    ",\"dag_miss_pkgs\":" +
+    dag_miss_pkgs.to_string() +
+    ",\"dag_worker_dispatched\":" +
+    dag_worker_dispatched.to_string() +
+    ",\"dag_parent_compiled\":" +
+    dag_parent_compiled.to_string() +
+    ",\"dag_parent_anc_fallback\":" +
+    dag_parent_anc_fallback.to_string() +
+    ",\"dag_parent_small\":" +
+    dag_parent_small.to_string() +
+    ",\"dag_qbe_overlapped\":" +
+    dag_qbe_overlapped.to_string() +
+    ",\"dag_max_concurrent_workers\":" +
+    dag_max_concurrent_workers.to_string() +
+    ",\"serial_fallback_reason\":\"" +
+    serial_fallback_reason +
+    "\"}\n"
+  let _ = fs_append(world, out_path, line)
 }
 
 ///|
@@ -11056,6 +11173,41 @@ fn drv_ws_run_dag_ex(
   let inflight_idxs : Array[Int] = []
   let mut pkg_in_flight = 0
   let mut qbe_in_flight = 0
+  let scale_out = drv_scale_metrics_path(world)
+  let want_scale = scale_out.length() > 0
+  let strict_par = drv_strict_parallel(world)
+  let mut strict_par_err = ""
+  let mut m_impl_steps : Int64 = 0L
+  let mut m_xpkg_steps : Int64 = 0L
+  let mut m_ssa_fns = 0
+  let mut m_max_fn_blocks = 0
+  let mut m_ssa_lines = 0
+  let mut m_dedup_scans : Int64 = 0L
+  let mut m_irc_lines : Int64 = 0L
+  let mut dag_miss_pkgs = 0
+  let mut dag_worker_dispatched = 0
+  let mut dag_parent_compiled = 0
+  let mut dag_parent_anc_fallback = 0
+  let mut dag_parent_small = 0
+  let mut dag_qbe_overlapped = 0
+  let mut dag_max_concurrent_workers = 0
+  let mut serial_fallback_reason = if eff_jobs <= 1 {
+    "jobs_le_1"
+  } else if !can_spawn {
+    "spawn_unavailable"
+  } else {
+    "none"
+  }
+  let note_worker_degrade = fn(reason : String) -> Unit {
+    if serial_fallback_reason == "none" {
+      serial_fallback_reason = reason
+    }
+    if strict_par && eff_jobs > 1 && strict_par_err.length() == 0 {
+      strict_par_err = "PION_STRICT_PARALLEL=1: workspace parallel worker degraded to serial (" +
+        reason +
+        ")"
+    }
+  }
   let qbe_pending : Array[Int] = []
   let qbe_batches_idxs : Array[Array[Int]] = []
   let qbe_batches_tmps : Array[Array[String]] = []
@@ -11324,6 +11476,8 @@ fn drv_ws_run_dag_ex(
     if !stub_first || pionstub.length() == 0 {
       loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     }
+    let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+    let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
     let final_ssa = if is_wasm {
       let res = emit_qbe_package_multi_entry_target_opts(
         cr.pkg,
@@ -11357,11 +11511,46 @@ fn drv_ws_run_dag_ex(
         let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
       }
       if release && !no_inline_rc {
-        inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
+        inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
       } else {
         // Keep parent process in ST biased-RC mode (spawning threads here would
         // permanently flip the parent into atomic RC for all remaining packages).
         drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+      }
+    }
+    dag_miss_pkgs = dag_miss_pkgs + 1
+    dag_parent_compiled = dag_parent_compiled + 1
+    if pkg_src_bytes[idx] < min_pkg_bytes {
+      dag_parent_small = dag_parent_small + 1
+    } else if drv_ws_should_fallback_parent(
+      world,
+      nodes,
+      topo_order,
+      trans_dep_topo,
+      was_preexisting_hit,
+      idx,
+    ) {
+      dag_parent_anc_fallback = dag_parent_anc_fallback + 1
+    }
+    if want_scale {
+      m_impl_steps = m_impl_steps + cr.tc.scale_impl_steps
+      let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
+      if xd > 0L {
+        m_xpkg_steps = m_xpkg_steps + xd
+      }
+      if !is_wasm {
+        let (sf, sb, sl) = scale_scan_ssa_stats(final_ssa)
+        m_ssa_fns = m_ssa_fns + sf
+        if sb > m_max_fn_blocks {
+          m_max_fn_blocks = sb
+        }
+        m_ssa_lines = m_ssa_lines + sl
+      }
+      if pass_m.length() >= 1 {
+        m_dedup_scans = m_dedup_scans + pass_m[0]
+      }
+      if pass_m.length() >= 2 {
+        m_irc_lines = m_irc_lines + pass_m[1]
       }
     }
     if !drv_write_cas_text_atomic(world, sig_path, pionsig) {
@@ -11410,6 +11599,7 @@ fn drv_ws_run_dag_ex(
       // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
       // an incomplete DAG; disable spawning and re-queue all in-flight packages.
       can_spawn = false
+      note_worker_degrade("worker_wait_failed")
       let mut ri = 0
       while ri < inflight_idxs.length() {
         let ridx = inflight_idxs[ri]
@@ -11497,6 +11687,7 @@ fn drv_ws_run_dag_ex(
     if rc == 86 {
       // Image identity mismatch or watch_parent failure: degrade deterministically to serial.
       can_spawn = false
+      note_worker_degrade("worker_rc_86")
       if idx < min_fail_idx {
         drv_ws_insert_sorted(ready_miss, idx)
       }
@@ -11508,8 +11699,15 @@ fn drv_ws_run_dag_ex(
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let ssa_path = pkg_ssa_paths[idx]
     if rc == 0 {
+      let mut res_txt_ok = ""
       let res_ok = match fs_read(world, res_path) {
-        Ok(t) => drv_starts_with(t, "OK")
+        Ok(t) =>
+          if drv_starts_with(t, "OK") {
+            res_txt_ok = t
+            true
+          } else {
+            false
+          }
         Err(_) => false
       }
       let mut accepted = false
@@ -11534,6 +11732,7 @@ fn drv_ws_run_dag_ex(
                   stub_paths[idx] = stub_path
                   was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
                   pkg_was_miss[idx] = true
+                  dag_miss_pkgs = dag_miss_pkgs + 1
                   accepted = true
                   unlock_dependents(idx)
                 }
@@ -11548,6 +11747,7 @@ fn drv_ws_run_dag_ex(
               stub_paths[idx] = stub_path
               was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
               pkg_was_miss[idx] = true
+              dag_miss_pkgs = dag_miss_pkgs + 1
               accepted = true
               qbe_enqueue_pkg(idx)
               unlock_dependents(idx)
@@ -11555,9 +11755,33 @@ fn drv_ws_run_dag_ex(
           _ => ()
         }
       }
+      if accepted && want_scale {
+        let rlines = drv_split_lines(res_txt_ok)
+        let mut rli = 1
+        while rli < rlines.length() {
+          if drv_starts_with(rlines[rli], "METRICS\t") {
+            let cols = drv_ws_split_tab(rlines[rli])
+            if cols.length() >= 8 {
+              m_impl_steps = m_impl_steps + drv_parse_nonneg_int64(cols[1], 0L)
+              m_xpkg_steps = m_xpkg_steps + drv_parse_nonneg_int64(cols[2], 0L)
+              m_ssa_fns = m_ssa_fns + drv_parse_nonneg_int64(cols[3], 0L).to_int()
+              let wb = drv_parse_nonneg_int64(cols[4], 0L).to_int()
+              if wb > m_max_fn_blocks {
+                m_max_fn_blocks = wb
+              }
+              m_ssa_lines = m_ssa_lines + drv_parse_nonneg_int64(cols[5], 0L).to_int()
+              m_dedup_scans = m_dedup_scans + drv_parse_nonneg_int64(cols[6], 0L)
+              m_irc_lines = m_irc_lines + drv_parse_nonneg_int64(cols[7], 0L)
+            }
+            break
+          }
+          rli = rli + 1
+        }
+      }
       if !accepted {
         // Worker did not produce a valid OK + readable CAS artifacts: fall back deterministically.
         can_spawn = false
+        note_worker_degrade("worker_unaccepted_result")
         if idx < min_fail_idx {
           drv_ws_insert_sorted(ready_miss, idx)
         }
@@ -11722,6 +11946,7 @@ fn drv_ws_run_dag_ex(
           let h = drv_spawn_ws_worker(self_exe, spec_path, res_path, self_id, my_pid_str)
           if h <= 0L {
             can_spawn = false
+            note_worker_degrade("qbe_worker_spawn_failed")
             break
           }
           qbe_batches_idxs.push(b_idxs)
@@ -11731,6 +11956,10 @@ fn drv_ws_run_dag_ex(
           inflight_handles.push(h)
           inflight_idxs.push(-(bid + 1))
           qbe_in_flight = qbe_in_flight + 1
+          dag_qbe_overlapped = dag_qbe_overlapped + b_idxs.length()
+          if pkg_in_flight + qbe_in_flight > dag_max_concurrent_workers {
+            dag_max_concurrent_workers = pkg_in_flight + qbe_in_flight
+          }
         }
       }
     }
@@ -11863,12 +12092,17 @@ fn drv_ws_run_dag_ex(
           )
           if h <= 0L {
             can_spawn = false
+            note_worker_degrade("pkg_worker_spawn_failed")
             drv_ws_insert_sorted(ready_miss, idx)
             break
           }
           inflight_handles.push(h)
           inflight_idxs.push(idx)
           pkg_in_flight = pkg_in_flight + 1
+          dag_worker_dispatched = dag_worker_dispatched + 1
+          if pkg_in_flight + qbe_in_flight > dag_max_concurrent_workers {
+            dag_max_concurrent_workers = pkg_in_flight + qbe_in_flight
+          }
         }
       }
     }
@@ -11981,6 +12215,12 @@ fn drv_ws_run_dag_ex(
     cleanup_temp_ssas()
     return Err(qbe_err)
   }
+  if strict_par_err.length() > 0 {
+    drv_remove_files(world, qbe_all_tmps, 0)
+    cleanup_stage_dir()
+    cleanup_temp_ssas()
+    return Err(strict_par_err)
+  }
   let mut qbi = 0
   while qbi < qbe_done_batches.length() {
     let bid = qbe_done_batches[qbi]
@@ -12000,6 +12240,29 @@ fn drv_ws_run_dag_ex(
     qbi = qbi + 1
   }
   cleanup_stage_dir()
+  if want_scale {
+    drv_scale_append_metrics(
+      world,
+      scale_out,
+      "ws_dag",
+      m_impl_steps,
+      m_xpkg_steps,
+      m_ssa_fns,
+      m_max_fn_blocks,
+      m_ssa_lines,
+      m_dedup_scans,
+      m_irc_lines,
+      n,
+      dag_miss_pkgs,
+      dag_worker_dispatched,
+      dag_parent_compiled,
+      dag_parent_anc_fallback,
+      dag_parent_small,
+      dag_qbe_overlapped,
+      dag_max_concurrent_workers,
+      serial_fallback_reason,
+    )
+  }
   Ok(DrvWsDagOut::{
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
@@ -13698,6 +13961,19 @@ fn drv_build_targets(
   let single_file_hash_memo : Map[String, String] = Map([])
 
   // Multi-file unit-level parallel compilation + unit-level global CAS + incremental .sig/.stub skip
+  if paths.length() > 1 && (emit_ssa_path != "" || emit_asm_path != "") {
+    if drv_strict_parallel(world) && jobs > 1 {
+      return Err(
+        "PION_STRICT_PARALLEL=1 forbids monolithic serial fallback (--emit-ssa/--emit-asm)",
+      )
+    }
+    if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+      io_eprintln(
+        world,
+        "[pionc] note: --emit-ssa/--emit-asm bypasses parallel unit pipeline (monolithic serial mode)",
+      )
+    }
+  }
   if paths.length() > 1 &&
     emit_ssa_path == "" &&
     emit_asm_path == "" &&
@@ -18405,11 +18681,40 @@ fn drv_run_ws_tests_collect(
       if tnames.length() == 0 {
         zero_meta_keys.push(miss_src_keys[mi])
       } else if run_idx.length() > 0 {
+        let scale_out = drv_scale_metrics_path(world)
+        let want_scale = scale_out.length() > 0
+        let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+        let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, trans.topo_names[tk], qbe_target, release, j2_mask)
         let cleaned_ssa = if release {
-          inline_pion_native_rc_ssa_opts(test_res.ssa, j2_mask)
+          inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, j2_mask, pass_m)
         } else {
           cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
+        }
+        if want_scale {
+          let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
+          let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
+          drv_scale_append_metrics(
+            world,
+            scale_out,
+            "test_pkg",
+            cr.tc.scale_impl_steps,
+            if xd > 0L { xd } else { 0L },
+            sf,
+            sb,
+            sl,
+            if pass_m.length() >= 1 { pass_m[0] } else { 0L },
+            if pass_m.length() >= 2 { pass_m[1] } else { 0L },
+            1,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            "none",
+          )
         }
         let okey = sha256_hex(
           compiler_fp +
@@ -19124,15 +19429,45 @@ fn drv_run_tests_cmd(
   } else {
     let test_jobs : Array[DrvTestJob] = []
     if run_idx.length() > 0 {
+      let scale_out = drv_scale_metrics_path(world)
+      let want_scale = scale_out.length() > 0
+      let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+      let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
       let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, j2_mask)
+      let cleaned_ssa = if release {
+        inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, j2_mask, pass_m)
+      } else {
+        cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
+      }
+      if want_scale {
+        let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
+        let xd = drv_tc_xpkg_steps(cr.tc) - xpkg_before
+        drv_scale_append_metrics(
+          world,
+          scale_out,
+          "test_pkg",
+          cr.tc.scale_impl_steps,
+          if xd > 0L { xd } else { 0L },
+          sf,
+          sb,
+          sl,
+          if pass_m.length() >= 1 { pass_m[0] } else { 0L },
+          if pass_m.length() >= 2 { pass_m[1] } else { 0L },
+          1,
+          1,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          "none",
+        )
+      }
       let job_opts = drv_link_opts_from_libs(cli_libs)
       test_jobs.push(DrvTestJob::{
         label: "",
-        ssa: if release {
-          inline_pion_native_rc_ssa_opts(test_res.ssa, j2_mask)
-        } else {
-          cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
-        },
+        ssa: cleaned_ssa,
         ssa_path: "",
         okey: "",
         cached_bin: "",
