@@ -23497,3 +23497,187 @@ test "p138_dead_struct_update_inplace_reuse" {
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(!wasm_ssa.contains("@su_reuse_"), wasm_ssa)
 }
+
+///|
+test "p139 global const borrow, heap index field projection, and compact self-recursive inline RC" {
+  let src =
+    #|pub struct SigNode {
+    #|  mut alive : Bool
+    #|  mut flags : Int
+    #|  name : String
+    #|}
+    #|pub struct SigState {
+    #|  mut active_sub : Int
+    #|  nodes : Array[SigNode]
+    #|}
+    #|pub struct TreeNode {
+    #|  slot : Int
+    #|  parent : Int
+    #|  label : String
+    #|}
+    #|pub struct Tree {
+    #|  nodes : Array[TreeNode]
+    #|}
+    #|pub struct MutHolder {
+    #|  mut arr : Array[SigNode]
+    #|  mut cur : SigNode
+    #|  mut key_str : String
+    #|}
+    #|pub val struct ValPt {
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|pub struct RecNode {
+    #|  num : Int
+    #|  label : String
+    #|  next : Option[RecNode]
+    #|}
+    #|let g : SigState = SigState::{
+    #|  active_sub: 0,
+    #|  nodes: [SigNode::{ alive: true, flags: 1, name: "n0" }],
+    #|}
+    #|let g_items : Array[SigNode] = [SigNode::{ alive: true, flags: 7, name: "g0" }]
+    #|let g_mut : MutHolder = MutHolder::{
+    #|  arr: [SigNode::{ alive: true, flags: 1, name: "m0" }],
+    #|  cur: SigNode::{ alive: true, flags: 2, name: "c0" },
+    #|  key_str: "k0",
+    #|}
+    #|let g_pts : Array[ValPt] = [ValPt::{ x: 1, y: 2 }]
+    #|let g_strs : Array[String] = ["s0"]
+    #|pub fn has_live_active_sub() -> Bool {
+    #|  g.active_sub >= 0 && g.nodes[g.active_sub].alive && (g.nodes[g.active_sub].flags & 4) == 0
+    #|}
+    #|pub fn tree_read_slot(self : Tree, p : Int) -> Int {
+    #|  self.nodes[p].slot + self.nodes[p].parent
+    #|}
+    #|pub fn global_arr_read_flags(i : Int) -> Int {
+    #|  g_items[i].flags
+    #|}
+    #|pub fn global_arr_read_name(i : Int) -> String {
+    #|  g_items[i].name
+    #|}
+    #|fn mutate_g_mut_arr() -> Int {
+    #|  g_mut.arr = [SigNode::{ alive: false, flags: 9, name: "m1" }]
+    #|  0
+    #|}
+    #|fn mutate_g_mut_cur() -> Int {
+    #|  g_mut.cur = SigNode::{ alive: false, flags: 8, name: "c1" }
+    #|  5
+    #|}
+    #|fn mutate_g_mut_key() -> Int {
+    #|  g_mut.key_str = "k1"
+    #|  1
+    #|}
+    #|fn mutate_g_strs() -> String {
+    #|  g_strs[0] = "s1"
+    #|  "s0"
+    #|}
+    #|fn realloc_g_pts() -> Int {
+    #|  let mut i = 0
+    #|  while i < 64 {
+    #|    g_pts.push(ValPt::{ x: i, y: i })
+    #|    i = i + 1
+    #|  }
+    #|  0
+    #|}
+    #|fn apply_val2(f : (ValPt, Int) -> Int) -> Int {
+    #|  f(g_pts[0], realloc_g_pts())
+    #|}
+    #|fn apply_val_lit(out : Array[ValPt], f : (ValPt, Int) -> ValPt) -> Unit {
+    #|  out.push(f(g_pts[0], realloc_g_pts()))
+    #|}
+    #|pub fn mut_field_idx_with_call() -> Int {
+    #|  g_mut.arr[mutate_g_mut_arr()].flags
+    #|}
+    #|pub fn spread_mut_field_with_call() -> SigNode {
+    #|  SigNode::{ ..g_mut.cur, flags: mutate_g_mut_cur() }
+    #|}
+    #|pub fn map_set_mut_global_key(m : Map[String, Int]) -> Unit {
+    #|  m.set(g_mut.key_str, mutate_g_mut_key())
+    #|}
+    #|pub fn eq_mut_global_arr_elem() -> Bool {
+    #|  g_strs[0] == mutate_g_strs()
+    #|}
+    #|pub fn inline_clo_global_flat_call() -> Int {
+    #|  apply_val2(fn(p : ValPt, k : Int) -> Int { p.x + k })
+    #|}
+    #|pub fn inline_clo_global_flat_lit(out : Array[ValPt]) -> Unit {
+    #|  apply_val_lit(out, fn(p : ValPt, k : Int) -> ValPt { ValPt::{ x: p.x + k, y: p.y } })
+    #|}
+    #|pub fn rec_walk(n : Option[RecNode]) -> Int {
+    #|  match n {
+    #|    Some(node) => {
+    #|      let s = node.label
+    #|      let rest = rec_walk(node.next)
+    #|      node.num + s.length() + rest
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|pub fn cold_non_rec(n : Option[RecNode]) -> Int {
+    #|  match n {
+    #|    Some(node) => {
+    #|      let s = node.label
+    #|      node.num + s.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+  let cr = check_source_files_full("p139_gb", ["gb.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  // Positive 1: module global `g.active_sub` + `g.nodes[g.active_sub].alive/flags` -> 0 RC.
+  let f_sig = j2_extract_fn(nat_ssa, "function l $pion_fn_has_live_active_sub(")
+  assert_true(f_sig.length() > 0, nat_ssa)
+  assert_true(!f_sig.contains("$pion_rc_inc"), f_sig)
+  assert_true(!f_sig.contains("$pion_rc_dec"), f_sig)
+  // Positive 2: heap struct `self.nodes[p].slot/parent` direct projection -> 0 RC.
+  let f_tree = j2_extract_fn(nat_ssa, "function w $pion_fn_tree_read_slot(")
+  assert_true(f_tree.length() > 0, nat_ssa)
+  assert_true(!f_tree.contains("$pion_rc_inc"), f_tree)
+  assert_true(!f_tree.contains("$pion_rc_dec"), f_tree)
+  // Positive 3a: global array scalar field projection -> 0 RC.
+  let f_gf = j2_extract_fn(nat_ssa, "function w $pion_fn_global_arr_read_flags(")
+  assert_true(f_gf.length() > 0, nat_ssa)
+  assert_true(!f_gf.contains("$pion_rc_inc"), f_gf)
+  assert_true(!f_gf.contains("$pion_rc_dec"), f_gf)
+  // Positive 3b: global array RC field projection -> 1 inc (for returned String), 0 dec (no elem bounce).
+  let f_gn = j2_extract_fn(nat_ssa, "function l $pion_fn_global_arr_read_name(")
+  assert_true(f_gn.length() > 0, nat_ssa)
+  assert_true(f_gn.contains("$pion_rc_inc"), f_gn)
+  assert_true(!f_gn.contains("$pion_rc_dec"), f_gn)
+  // Negative 1: `g_mut.arr[mutate_g_mut_arr()].flags` MUST retain `g_mut.arr` across the call.
+  let f_neg_idx = j2_extract_fn(nat_ssa, "function w $pion_fn_mut_field_idx_with_call(")
+  assert_true(f_neg_idx.length() > 0, nat_ssa)
+  assert_true(f_neg_idx.contains("$pion_rc_inc") && f_neg_idx.contains("$pion_rc_dec"), f_neg_idx)
+  // Negative 2: `SigNode::{ ..g_mut.cur, flags: mutate_g_mut_cur() }` MUST retain `g_mut.cur`.
+  let f_neg_sp = j2_extract_fn(nat_ssa, "function l $pion_fn_spread_mut_field_with_call(")
+  assert_true(f_neg_sp.length() > 0, nat_ssa)
+  assert_true(f_neg_sp.contains("$pion_rc_inc") && f_neg_sp.contains("$pion_rc_dec"), f_neg_sp)
+  // Negative 3: `m.set(g_mut.key_str, mutate_g_mut_key())` MUST retain `g_mut.key_str`.
+  let f_neg_map = j2_extract_fn(nat_ssa, "function l $pion_fn_map_set_mut_global_key(")
+  assert_true(f_neg_map.length() > 0, nat_ssa)
+  assert_true(f_neg_map.contains("$pion_rc_inc") && f_neg_map.contains("$pion_rc_dec"), f_neg_map)
+  // Negative 4: `g_strs[0] == mutate_g_strs()` MUST retain `g_strs[0]` across RHS call.
+  let f_neg_eq = j2_extract_fn(nat_ssa, "function l $pion_fn_eq_mut_global_arr_elem(")
+  assert_true(f_neg_eq.length() > 0, nat_ssa)
+  assert_true(f_neg_eq.contains("$pion_rc_inc") && f_neg_eq.contains("$pion_rc_dec"), f_neg_eq)
+  // Negative 5: inline closure flat-POD args from mutable global `Array[ValPt]` MUST materialize
+  // (`$pion_alloc_uninit`), never pass interior array pointers across realloc/mutation.
+  let f_neg_c1 = j2_extract_fn(nat_ssa, "function w $pion_fn_inline_clo_global_flat_call(")
+  assert_true(f_neg_c1.length() > 0, nat_ssa)
+  assert_true(f_neg_c1.contains("$pion_alloc_uninit"), f_neg_c1)
+  let f_neg_c2 = j2_extract_fn(nat_ssa, "function l $pion_fn_inline_clo_global_flat_lit(")
+  assert_true(f_neg_c2.length() > 0, nat_ssa)
+  assert_true(f_neg_c2.contains("$pion_alloc_uninit"), f_neg_c2)
+  // Positive 4: compact non-tail self-recursive function gets inline RC fast paths in release SSA,
+  // while a cold non-recursive leaf function stays compact.
+  let opt_ssa = inline_native_rc_ssa(nat_ssa)
+  let f_rec = j2_extract_fn(opt_ssa, "function w $pion_fn_rec_walk(")
+  assert_true(f_rec.length() > 0, opt_ssa)
+  assert_true(f_rec.contains("call $pion_fn_rec_walk("), f_rec)
+  assert_true(f_rec.contains("@_rci_fast_") || f_rec.contains("@_rcd_fast_"), f_rec)
+  let f_cold = j2_extract_fn(opt_ssa, "function w $pion_fn_cold_non_rec(")
+  assert_true(f_cold.length() > 0, opt_ssa)
+  assert_true(!f_cold.contains("@_rci_fast_") && !f_cold.contains("@_rcd_fast_"), f_cold)
+}
