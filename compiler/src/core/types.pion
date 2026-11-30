@@ -10146,11 +10146,58 @@ fn resolve_pending_gcalls(tc : TypeChecker) -> Unit {
 }
 
 ///|
+fn ty_has_nested_unresolved(t : Ty) -> Bool {
+  match t {
+    TError => false
+    _ => ty_has_materialized_unresolved(t)
+  }
+}
+
+///|
+fn ty_has_materialized_unresolved(t : Ty) -> Bool {
+  match t {
+    TError => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+      ty_has_materialized_unresolved(e)
+    TMap(k, v) =>
+      ty_has_materialized_unresolved(k) || ty_has_materialized_unresolved(v)
+    TResult(ok_t, err_t) =>
+      ty_has_nested_unresolved(ok_t) || ty_has_nested_unresolved(err_t)
+    TChannel(_) | TMutex(_) => false
+    TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
+      let mut i = 0
+      while i < args.length() {
+        if ty_has_materialized_unresolved(args[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      if ty_has_materialized_unresolved(r) {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if ty_has_materialized_unresolved(ps[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn ty_is_pending_generic(t : Ty) -> Bool {
   match t {
     TStruct(_, args) | TEnum(_, args) => args.length() > 0 && ty_has_unresolved(t)
     TOption(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
       ty_has_unresolved(t)
+    TTuple(_) | TResult(_, _) => ty_has_materialized_unresolved(t)
     _ => false
   }
 }
@@ -10529,6 +10576,7 @@ fn infer_init_accepts_hint(tc : TypeChecker, init : Expr, t : Ty) -> Bool {
     TStruct(_, args) | TEnum(_, args) => args.length() > 0
     TOption(_) | TResult(_, _) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
       true
+    TTuple(_) => expr_needs_rhs_ty_hint(tc, None, init)
     _ => false
   }
   if !is_generic_or_container || ty_has_unresolved(t) || ty_contains_never(t) {
@@ -12120,11 +12168,13 @@ fn check_stmt(
     SLet(name, is_mut, ty_expr, init, sp) =>
       check_let(tc, env, name, is_mut, ty_expr, init, sp, None)
     SLetTuple(names, ty_expr, init, sp) => {
+      let diag_before = tc.diagnostics.length()
       let ann_opt : Option[Ty] = match ty_expr {
         TyMissing(_) => None
         _ => Some(resolve_type_expr(tc, ty_expr, env.type_params))
       }
       let init_ty = check_expr(tc, env, init, ann_opt)
+      let init_had_err = tc.diagnostics.length() > diag_before
       let final_ty = match ann_opt {
         Some(ann) => {
           if !ty_compat(ann, init_ty) {
@@ -12160,6 +12210,17 @@ fn check_stmt(
               "match the number of bindings to the tuple's length",
             )
           } else {
+            if !init_had_err && ty_has_materialized_unresolved(final_ty) {
+              tc_err(
+                tc,
+                sp,
+                "E_MISSING_TYPE",
+                "cannot infer concrete element types in tuple destructuring `let (...)`",
+                "concrete tuple type",
+                ty_to_string(final_ty),
+                "add a type annotation `let (...) : (...) = ...` or annotate the polymorphic element",
+              )
+            }
             let mut ni = 0
             while ni < names.length() {
               if names[ni] != "_" {
@@ -22799,7 +22860,7 @@ fn check_binary_chain(
             op != ">" &&
             op != ">="
           let lhs_exp : Option[Ty] = if is_arith_or_bit { cur_exp } else { None }
-          let lhs_needs_rhs = ((op == "==" || op == "!=") && expr_needs_rhs_ty_hint(lhs)) ||
+          let lhs_needs_rhs = ((op == "==" || op == "!=") && expr_needs_rhs_ty_hint(tc, Some(env), lhs)) ||
             (is_arith_or_bit &&
               (match lhs_exp {
                 Some(t) => ty_has_unresolved(t)
@@ -22941,10 +23002,25 @@ fn check_builtin_no_named_args(
 }
 
 ///|
-fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
+fn expr_needs_rhs_ty_hint(tc : TypeChecker, env_opt : Option[Env], e : Expr) -> Bool {
+  if infer_empty_kind(e) != 0 {
+    return true
+  }
   match e {
     EDotVariant(_, _, _) => true
-    EIdent(n, _) => n == "None"
+    EIdent(n, _) =>
+      if n == "None" {
+        true
+      } else {
+        match env_opt {
+          Some(env) =>
+            match env_lookup(env, n) {
+              Some(b) => tc_is_infer_pending(tc, b.decl_span)
+              None => false
+            }
+          None => false
+        }
+      }
     EPath(q, m, _) => q == "Option" && m == "None"
     EArrayLit(elems, _) => {
       if elems.length() == 0 {
@@ -22952,7 +23028,7 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
       }
       let mut i = 0
       while i < elems.length() {
-        if expr_needs_rhs_ty_hint(elems[i]) {
+        if expr_needs_rhs_ty_hint(tc, env_opt, elems[i]) {
           return true
         }
         i = i + 1
@@ -22962,7 +23038,7 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
     ETuple(elems, _) => {
       let mut i = 0
       while i < elems.length() {
-        if expr_needs_rhs_ty_hint(elems[i]) {
+        if expr_needs_rhs_ty_hint(tc, env_opt, elems[i]) {
           return true
         }
         i = i + 1
@@ -22972,21 +23048,21 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
     ECall(EIdent(n, _), args, _) =>
       n == "Ok" ||
       n == "Err" ||
-      (n == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(args[0]))
+      (n == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(tc, env_opt, args[0]))
     ECall(EPath(q, m, _), args, _) =>
       (q == "Result" && (m == "Ok" || m == "Err")) ||
-      (q == "Option" && m == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(args[0]))
+      (q == "Option" && m == "Some" && args.length() == 1 && expr_needs_rhs_ty_hint(tc, env_opt, args[0]))
     EStructLit(sname, spread, fields, _) => {
       if sname == "" {
         return true
       }
       match spread {
-        Some(se) => if expr_needs_rhs_ty_hint(se) { return true }
+        Some(se) => if expr_needs_rhs_ty_hint(tc, env_opt, se) { return true }
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        if expr_needs_rhs_ty_hint(fields[i].value) {
+        if expr_needs_rhs_ty_hint(tc, env_opt, fields[i].value) {
           return true
         }
         i = i + 1
@@ -22996,7 +23072,7 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
     EBlock(stmts, _) =>
       if stmts.length() > 0 {
         match stmts[stmts.length() - 1] {
-          SExpr(e, _) => expr_needs_rhs_ty_hint(e)
+          SExpr(e, _) => expr_needs_rhs_ty_hint(tc, env_opt, e)
           _ => false
         }
       } else {
@@ -23005,7 +23081,7 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
     EIf(_, then_stmts, else_opt, _) => {
       let then_needs = if then_stmts.length() > 0 {
         match then_stmts[then_stmts.length() - 1] {
-          SExpr(e, _) => expr_needs_rhs_ty_hint(e)
+          SExpr(e, _) => expr_needs_rhs_ty_hint(tc, env_opt, e)
           _ => false
         }
       } else {
@@ -23015,14 +23091,14 @@ fn expr_needs_rhs_ty_hint(e : Expr) -> Bool {
         return true
       }
       match else_opt {
-        Some(ee) => expr_needs_rhs_ty_hint(ee)
+        Some(ee) => expr_needs_rhs_ty_hint(tc, env_opt, ee)
         None => false
       }
     }
     EMatch(_, arms, _) => {
       let mut i = 0
       while i < arms.length() {
-        if expr_needs_rhs_ty_hint(arms[i].body) {
+        if expr_needs_rhs_ty_hint(tc, env_opt, arms[i].body) {
           return true
         }
         i = i + 1
@@ -24742,7 +24818,7 @@ fn check_expr_inner(
               }
               _ => args[1]
             }
-            let (ta, tb) = if expr_needs_rhs_ty_hint(a0) {
+            let (ta, tb) = if expr_needs_rhs_ty_hint(tc, Some(env), a0) {
               let tb0 = check_expr(tc, env, a1, None)
               let exp_a : Option[Ty] = match tb0 {
                 TError => None
