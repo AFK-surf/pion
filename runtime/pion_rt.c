@@ -1004,13 +1004,10 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
             /* Single-threaded frozen object (`owner_tid == 0`): update shared_rc
              * inline without calling out to `pion_rc_inc` / `pion_rc_dec`. */
             uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
-            if (!is_dec) {
-                atomic_store_explicit(&hdr->shared_rc, rc + 1u, memory_order_relaxed);
-            } else {
-                atomic_store_explicit(&hdr->shared_rc, rc - 1u, memory_order_relaxed);
-                if (__builtin_expect(rc == 1u, 0)) {
-                    pion_destroy(hdr, child);
-                }
+            uint32_t next = is_dec ? rc - 1u : rc + 1u;
+            atomic_store_explicit(&hdr->shared_rc, next, memory_order_relaxed);
+            if (__builtin_expect(is_dec && next == 0u, 0)) {
+                pion_destroy(hdr, child);
             }
         } else if (!is_dec) {
             pion_rc_inc(child);
@@ -1079,7 +1076,7 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*f
     }
 }
 
-PION_NOINLINE PION_HOT void pion_rc_freeze(void *obj) {
+PION_NOINLINE void pion_rc_freeze(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
     if ((hdr->flags & PION_FLAG_IMMORTAL) || hdr->owner_tid == 0) {

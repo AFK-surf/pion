@@ -57,6 +57,43 @@ struct Holder {
   items : Array[Style]
 }
 
+struct StrPair {
+  a : String
+  b : String
+}
+
+fn StrPair::replace_self(mut self : StrPair) -> String {
+  self = StrPair::{ a: "rep_a", b: "rep_b" }
+  "override_a"
+}
+
+fn MutOrder::set_x(self : MutOrder, v : Int) -> Unit {
+  self.x = v
+}
+
+struct Wide70 {
+  f0 : String; f1 : Int; f2 : Int; f3 : Int; f4 : Int; f5 : Int; f6 : Int; f7 : Int; f8 : Int; f9 : Int
+  f10 : Int; f11 : Int; f12 : Int; f13 : Int; f14 : Int; f15 : Int; f16 : Int; f17 : Int; f18 : Int; f19 : Int
+  f20 : Int; f21 : Int; f22 : Int; f23 : Int; f24 : Int; f25 : Int; f26 : Int; f27 : Int; f28 : Int; f29 : Int
+  f30 : Int; f31 : Int; f32 : Int; f33 : Int; f34 : Int; f35 : Int; f36 : Int; f37 : Int; f38 : Int; f39 : Int
+  f40 : Int; f41 : Int; f42 : Int; f43 : Int; f44 : Int; f45 : Int; f46 : Int; f47 : Int; f48 : Int; f49 : Int
+  f50 : Int; f51 : Int; f52 : Int; f53 : Int; f54 : Int; f55 : Int; f56 : Int; f57 : Int; f58 : Int; f59 : Int
+  f60 : Int; f61 : Int; f62 : String; f63 : String; f64 : String; f65 : Int; f66 : Int; f67 : Int; f68 : Int; f69 : String
+}
+
+fn make_wide70(seed : Int) -> Wide70 {
+  let p = "w_" + seed.to_string()
+  Wide70::{
+    f0: p + "_0", f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8, f9: 9,
+    f10: 10, f11: 11, f12: 12, f13: 13, f14: 14, f15: 15, f16: 16, f17: 17, f18: 18, f19: 19,
+    f20: 20, f21: 21, f22: 22, f23: 23, f24: 24, f25: 25, f26: 26, f27: 27, f28: 28, f29: 29,
+    f30: 30, f31: 31, f32: 32, f33: 33, f34: 34, f35: 35, f36: 36, f37: 37, f38: 38, f39: 39,
+    f40: 40, f41: 41, f42: 42, f43: 43, f44: 44, f45: 45, f46: 46, f47: 47, f48: 48, f49: 49,
+    f50: 50, f51: 51, f52: 52, f53: 53, f54: 54, f55: 55, f56: 56, f57: 57, f58: 58, f59: 59,
+    f60: 60, f61: 61, f62: p + "_62", f63: p + "_63", f64: p + "_64", f65: 65, f66: 66, f67: 67, f68: 68, f69: p + "_69",
+  }
+}
+
 fn make_style(seed : Int) -> Style {
   let p = "s_" + seed.to_string()
   Style::{
@@ -243,6 +280,56 @@ fn test_st_frozen_rc(seed : Int) -> Int {
   if ok_fr { 25 } else { 0 }
 }
 
+// 12a. Adversarial: `mut self` method replacing base inside SAssign override must NOT reuse/UAF/leak.
+fn test_mut_self_replace_assign(seed : Int) -> Int {
+  let mut s = StrPair::{ a: "old_a_" + seed.to_string(), b: "old_b_" + seed.to_string() }
+  s = StrPair::{ ..s, a: s.replace_self() }
+  if s.a == "override_a" && s.b == "old_b_" + seed.to_string() { 7 } else { 0 }
+}
+
+// 12b. Adversarial: `mut self` method replacing base inside SReturn override must NOT reuse/UAF/leak.
+fn mut_self_replace_ret_helper(seed : Int) -> StrPair {
+  let mut s = StrPair::{ a: "ret_a_" + seed.to_string(), b: "ret_b_" + seed.to_string() }
+  return StrPair::{ ..s, a: s.replace_self() }
+}
+
+fn test_mut_self_replace_return(seed : Int) -> Int {
+  let r = mut_self_replace_ret_helper(seed)
+  if r.a == "override_a" && r.b == "ret_b_" + seed.to_string() { 8 } else { 0 }
+}
+
+// 13. Adversarial: aliased setter mutating non-overridden `mut` field preserves SPEC §234 order.
+fn test_mut_setter_alias(seed : Int) -> Int {
+  let m = MutOrder::{ x: 1, y: 2, label: "ma_" + seed.to_string() }
+  let alias = m
+  let m2 = MutOrder::{ ..m, y: { alias.set_x(99); 20 } }
+  if m2.x == 1 && m2.y == 20 && alias.x == 99 && m2.label == "ma_" + seed.to_string() { 9 } else { 0 }
+}
+
+// 14. Adversarial: >63-slot struct crossing 63-slot chunk boundary with cross-chunk RC self-swap.
+fn test_wide70_cross_chunk_swap(seed : Int) -> Int {
+  let d = make_wide70(seed)
+  let d2 = Wide70::{
+    ..d,
+    f0: "new_0_" + seed.to_string(),
+    f62: "new_62_" + seed.to_string(),
+    f63: d.f64,
+    f64: d.f63,
+    f69: "new_69_" + seed.to_string(),
+  }
+  let p = "w_" + seed.to_string()
+  if d2.f0 == "new_0_" + seed.to_string() &&
+    d2.f62 == "new_62_" + seed.to_string() &&
+    d2.f63 == p + "_64" &&
+    d2.f64 == p + "_63" &&
+    d2.f69 == "new_69_" + seed.to_string() &&
+    d2.f61 == 61 {
+    11
+  } else {
+    0
+  }
+}
+
 pub fn main(world : World) -> Int {
   let mut total = 0
   total = total + test_dead_local(1, true)
@@ -256,6 +343,10 @@ pub fn main(world : World) -> Int {
   total = total + test_early_return_in_override(9, true)
   total = total + test_early_return_in_override(10, false)
   total = total + test_st_frozen_rc(11)
+  total = total + test_mut_self_replace_assign(12)
+  total = total + test_mut_self_replace_return(13)
+  total = total + test_mut_setter_alias(14)
+  total = total + test_wide70_cross_chunk_swap(15)
 
   // 11. Multithreaded TSan check: concurrent frozen struct drops + struct updates.
   let shared_arr = ImmArray::from_array([
@@ -310,19 +401,23 @@ def get_fn(substr):
             return f
     raise AssertionError(f"missing function {substr}")
 
-for name in ["test_dead_local", "test_self_assign_loop", "test_chained_temp", "test_self_swap"]:
+for name in ["test_dead_local", "test_self_assign_loop", "test_chained_temp", "test_self_swap", "test_wide70_cross_chunk_swap"]:
     body = get_fn(name)
     assert "@su_reuse_" in body, f"{name} must emit @su_reuse_:\n{body}"
     assert "@su_alloc_" in body, f"{name} must emit @su_alloc_:\n{body}"
 
-mut_fn = get_fn("test_mut_eval_order")
-assert "@su_reuse_" not in mut_fn, f"test_mut_eval_order must NOT reuse across mut field write:\n{mut_fn}"
+w70 = get_fn("test_wide70_cross_chunk_swap")
+assert "call $pion_rc_dec_mask(" in w70, f"test_wide70_cross_chunk_swap must batch chunk RC decs:\n{w70}"
+
+for name in ["test_mut_eval_order", "test_mut_self_replace_assign", "mut_self_replace_ret_helper", "test_mut_setter_alias"]:
+    fn_body = get_fn(name)
+    assert "@su_reuse_" not in fn_body, f"{name} must NOT reuse:\n{fn_body}"
 PY
 
 DEV_OUT="$("$TMP_DIR/p138_dev")"
 REL_OUT="$("$TMP_DIR/p138_rel")"
 echo "p138_struct_reuse_and_st_frozen_rc -> dev=$DEV_OUT release=$REL_OUT"
-[ "$DEV_OUT" = "p138_ok:212" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
+[ "$DEV_OUT" = "p138_ok:247" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 1b. Verify PION_J2_DISABLE=struct_reuse CLI toggle disables @su_reuse_ and matches output.

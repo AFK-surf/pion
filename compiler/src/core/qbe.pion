@@ -9747,6 +9747,178 @@ fn qbe_stmts_assigns_ident(stmts : Array[Stmt], name : String) -> Bool {
 }
 
 ///|
+/// Defense-in-depth mutation check for `name`: returns true whenever `e` assigns
+/// `name`, passes `name` via `EMutArg`, OR invokes a `mut self` method directly
+/// on `name` (checked via `cur_tc.mut_recv_calls` even if not pre-lowered).
+fn qbe_expr_mutates_ident_tc(cur_tc : TypeChecker, e : Expr, name : String) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => false
+    EMutArg(inner, _) =>
+      qbe_mut_place_root(inner) == name || qbe_expr_mutates_ident_tc(cur_tc, inner, name)
+    EUnary(_, inner, _)
+    | EMove(inner, _)
+    | EAs(inner, _, _)
+    | EField(inner, _, _)
+    | ETry(inner, _)
+    | ENamedArg(_, _, inner, _) => qbe_expr_mutates_ident_tc(cur_tc, inner, name)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, l, name) || qbe_expr_mutates_ident_tc(cur_tc, r, name)
+    ECall(callee, args, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, callee, name) {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, args[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EMethodCall(obj, _, args, msp) => {
+      if cur_tc.mut_recv_calls.contains(span_key(msp)) && qbe_mut_place_root(obj) == name {
+        return true
+      }
+      if qbe_expr_mutates_ident_tc(cur_tc, obj, name) {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, args[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, elems[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(b) => if qbe_expr_mutates_ident_tc(cur_tc, b, name) { return true }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, fields[i].value, name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EBlock(stmts, _) => qbe_stmts_mutates_ident_tc(cur_tc, stmts, name)
+    EIf(cond, then_stmts, else_opt, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, cond, name) ||
+        qbe_stmts_mutates_ident_tc(cur_tc, then_stmts, name) {
+        return true
+      }
+      match else_opt {
+        None => false
+        Some(el) => qbe_expr_mutates_ident_tc(cur_tc, el, name)
+      }
+    }
+    EIs(scrut, _, _) => qbe_expr_mutates_ident_tc(cur_tc, scrut, name)
+    EMatch(scrut, arms, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, scrut, name) {
+        return true
+      }
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) => if qbe_expr_mutates_ident_tc(cur_tc, ge, name) { return true }
+          None => ()
+        }
+        if qbe_expr_mutates_ident_tc(cur_tc, arms[i].body, name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EClosure(_, _, body, _) => qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+  }
+}
+
+///|
+fn qbe_stmt_mutates_ident_tc(cur_tc : TypeChecker, s : Stmt, name : String) -> Bool {
+  match s {
+    SLet(_, _, _, init, _) => qbe_expr_mutates_ident_tc(cur_tc, init, name)
+    SLetTuple(_, _, init, _) => qbe_expr_mutates_ident_tc(cur_tc, init, name)
+    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+      match lhs {
+        EIdent(n, _) => if n == name { return true }
+        _ => ()
+      }
+      qbe_expr_mutates_ident_tc(cur_tc, lhs, name) || qbe_expr_mutates_ident_tc(cur_tc, rhs, name)
+    }
+    SWhile(cond, body, _) | SGuard(cond, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, cond, name) || qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SBenchLoop(body, _) => qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SFor(init_s, cond, step_s, body, _) =>
+      qbe_stmt_mutates_ident_tc(cur_tc, init_s, name) ||
+      qbe_expr_mutates_ident_tc(cur_tc, cond, name) ||
+      qbe_stmt_mutates_ident_tc(cur_tc, step_s, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SForRange(_, start_e, end_e, _, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, start_e, name) ||
+      qbe_expr_mutates_ident_tc(cur_tc, end_e, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SForIn(_, _, iter_e, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, iter_e, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SReturn(opt, _) =>
+      match opt {
+        None => false
+        Some(e) => qbe_expr_mutates_ident_tc(cur_tc, e, name)
+      }
+    SBreak(_) | SContinue(_) => false
+    SDebugAssert(c, m, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, c, name) || qbe_expr_mutates_ident_tc(cur_tc, m, name)
+    SExpr(e, _) => qbe_expr_mutates_ident_tc(cur_tc, e, name)
+  }
+}
+
+///|
+fn qbe_stmts_mutates_ident_tc(cur_tc : TypeChecker, stmts : Array[Stmt], name : String) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    if qbe_stmt_mutates_ident_tc(cur_tc, stmts[i], name) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_expr_mutates_ident(g : QbeGen, e : Expr, name : String) -> Bool {
+  let cur_tc = qbe_generic_tc_for_pkg(g, qbe_norm_mono_pkg(g, g.mono_pkg))
+  qbe_expr_mutates_ident_tc(cur_tc, e, name)
+}
+
+///|
 fn qbe_expr_mentions_ident(e : Expr, name : String) -> Bool {
   match e {
     EInt(_, _)
@@ -52665,7 +52837,7 @@ fn qbe_emit_expr_inner(
                         let mut ov_assigns_base = false
                         let mut oi = 0
                         while oi < fields.length() {
-                          if qbe_expr_assigns_ident(fields[oi].value, bname) {
+                          if qbe_expr_mutates_ident(g, fields[oi].value, bname) {
                             ov_assigns_base = true
                             break
                           }
@@ -52837,6 +53009,10 @@ fn qbe_emit_expr_inner(
                     }
                     fi = fi + 1
                   }
+                  // SPEC §234 soundness barrier: because `@su_alloc` defers reading
+                  // non-overridden fields until AFTER overrides execute, `qbe_expr_may_write_field`
+                  // MUST stay conservative (treating `mut self` calls / aliased field writes as
+                  // writing `fname_bi`) or reuse could observe post-override field values.
                   let mut eval_order_ok = !dup_field
                   let mut bi = 0
                   while bi < n_fields && eval_order_ok {
@@ -63409,7 +63585,6 @@ fn qbe_emit_stmt(
             Some(loc) => {
               let mut self_su_mov = false
               let mut saved_su_mov : Map[String, String] = Map([])
-              let mut prev_slot_moved = false
               if !g.target_wasm &&
                 (g.j2_disable_mask & 256) == 0 &&
                 loc.owned &&
@@ -63424,7 +63599,6 @@ fn qbe_emit_stmt(
                       match subst_ty(loc.ty, g.cur_type_subst) {
                         TStruct(_, _) => {
                           saved_su_mov = g.movable_locals
-                          prev_slot_moved = g.moved_slots.contains(loc.slot)
                           let mm : Map[String, String] = Map([])
                           mm.set(name, loc.slot)
                           g.movable_locals = mm
@@ -63439,7 +63613,7 @@ fn qbe_emit_stmt(
               let rv = qbe_emit_expr(g, rhs, Some(loc.ty))
               let mut self_su_consumed = false
               if self_su_mov {
-                self_su_consumed = !prev_slot_moved && g.moved_slots.contains(loc.slot)
+                self_su_consumed = g.moved_slots.contains(loc.slot)
                 g.movable_locals = saved_su_mov
                 if self_su_consumed {
                   g.moved_slots.remove(loc.slot)
