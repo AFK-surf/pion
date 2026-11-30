@@ -10,6 +10,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 exec python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+from __future__ import annotations
 import json
 import os
 import platform
@@ -26,7 +27,7 @@ def write_file(path: str, content: str) -> None:
         f.write(content)
 
 
-def run_pionc(args: list[str], cwd: str, cas_dir: str, metrics_file: str = "", extra_env: dict | None = None, expect_fail: bool = False):
+def run_pionc(args, cwd: str, cas_dir: str, metrics_file: str = "", extra_env=None, expect_fail: bool = False):
     env = dict(os.environ)
     env["PION_CACHE_DIR"] = cas_dir
     if metrics_file:
