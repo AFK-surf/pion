@@ -52521,8 +52521,17 @@ fn qbe_emit_expr_inner(
     }
     EStructLit(sname, spread_opt, fields, lit_sp) => {
       let sp = lit_sp
+      let mut base_borrowed = false
       let base_qv_opt : Option[QbeVal] = match spread_opt {
-        Some(base_e) => Some(qbe_emit_expr(g, base_e, expected))
+        Some(base_e) =>
+          if !g.target_wasm && qbe_lookup_try_into_conv(g, expr_span(base_e)) is None {
+            let can_af = !qbe_expr_has_assign(base_e)
+            let ba = qbe_emit_arg_maybe_borrow_ext(g, base_e, expected, true, can_af)
+            base_borrowed = ba.borrowed
+            Some(ba.qv)
+          } else {
+            Some(qbe_emit_expr(g, base_e, expected))
+          }
         None => None
       }
       let tc_st_opt : Option[String] = if g.mono_pkg == "" {
@@ -52630,6 +52639,7 @@ fn qbe_emit_expr_inner(
           match base_qv_opt {
             Some(bv) => {
               let exits = qbe_guards_exit_before_order(g, guards, field_exprs, order)
+              let base_rc_slots : Array[Int] = []
               let mut bi = 0
               while bi < n_fields {
                 let mut is_over = false
@@ -52641,21 +52651,57 @@ fn qbe_emit_expr_inner(
                   fi = fi + 1
                 }
                 if !is_over {
-                  let concrete_ty = subst_ty(sinfo.field_tys[bi], subst)
+                  let concrete_ty = subst_ty(
+                    subst_ty(sinfo.field_tys[bi], subst),
+                    g.cur_type_subst,
+                  )
                   let bp = qbe_tmp(g)
                   qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
                   let loaded = qbe_load_heap_slot(g, bp, concrete_ty)
-                  qbe_rc_inc(g, loaded, concrete_ty)
                   slot_vals[bi] = loaded
                   slot_tys[bi] = concrete_ty
+                  if !g.target_wasm &&
+                    qbe_is_obj_ty(g, concrete_ty) &&
+                    !qbe_ty_has_param(concrete_ty) {
+                    base_rc_slots.push(bi)
+                  } else {
+                    qbe_rc_inc(g, loaded, concrete_ty)
+                  }
                   qbe_guard_val(g, guards, QbeArgVal::{ qv: qval(loaded, concrete_ty), borrowed: false }, false, exits)
                 }
                 bi = bi + 1
               }
-              qbe_rc_dec(g, bv.reg, bv.ty)
+              if base_rc_slots.length() > 0 {
+                qbe_emit_rc_inc_mask_for_slots(g, bv.reg, base_rc_slots, slot_vals, slot_tys)
+              }
+              if !base_borrowed {
+                qbe_rc_dec(g, bv.reg, bv.ty)
+              }
             }
             None => ()
           }
+          // Precompute suffix mutation/call flags so eligible borrowed RC field
+          // initializers can batch their `rc_inc` into one `$pion_rc_inc_mask`.
+          let nf_in = fields.length()
+          let later_mut_local = Array::make(nf_in, false)
+          let later_mut_call = Array::make(nf_in, false)
+          if !g.target_wasm && nf_in >= 2 {
+            let mut lml = false
+            let mut lmc = false
+            let mut ri = nf_in - 1
+            while ri >= 0 {
+              later_mut_local[ri] = lml
+              later_mut_call[ri] = lmc
+              if !lml && qbe_expr_may_mutate_locals(g, fields[ri].value) {
+                lml = true
+              }
+              if !lmc && qbe_expr_has_any_mut_call(g, fields[ri].value) {
+                lmc = true
+              }
+              ri = ri - 1
+            }
+          }
+          let deferred_rc_slots : Array[Int] = []
           fi = 0
           while fi < fields.length() {
             let f = fields[fi]
@@ -52667,12 +52713,95 @@ fn qbe_emit_expr_inner(
                   sinfo.decl.type_params,
                   subst,
                 )
-                let fv = qbe_emit_expr(g, f.value, Some(exp_f))
-                qbe_unify_tparams(g, sinfo.field_tys[j], fv.ty, subst)
-                slot_vals[j] = fv.reg
-                slot_tys[j] = fv.ty
-                overridden[j] = true
-                qbe_guard_val(g, guards, QbeArgVal::{ qv: fv, borrowed: false }, false, guards.exits[fi])
+                let concrete_exp = subst_ty(exp_f, g.cur_type_subst)
+                let exp_is_dyn = match concrete_exp {
+                  TDynTrait(_) => true
+                  _ => false
+                }
+                let mut can_defer_rc = false
+                if !g.target_wasm &&
+                  nf_in >= 2 &&
+                  !later_mut_local[fi] &&
+                  !exp_is_dyn &&
+                  !ty_has_unresolved(concrete_exp) &&
+                  !qbe_ty_has_param(concrete_exp) &&
+                  qbe_is_obj_ty(g, concrete_exp) &&
+                  qbe_lookup_try_into_conv(g, expr_span(f.value)) is None {
+                  let root_name = qbe_struct_field_borrow_root(f.value)
+                  if root_name != "" {
+                    match qbe_lookup_local(g, root_name) {
+                      Some(rloc) =>
+                        if !rloc.is_cell &&
+                          rloc.ref_slot == "" &&
+                          !g.mut_local_slots.contains(rloc.slot) {
+                          let root_alive_ok = if rloc.owned {
+                            true
+                          } else {
+                            match g.borrow_owner_slot.get(rloc.slot) {
+                              Some(os) =>
+                                !g.mut_local_slots.contains(os) &&
+                                (os == rloc.slot || !later_mut_call[fi])
+                              None => !later_mut_call[fi]
+                            }
+                          }
+                          let is_movable_ident = match f.value {
+                            EIdent(id_name, _) =>
+                              rloc.owned &&
+                              qbe_is_early_drop_ty(g, rloc.ty) && (match g.movable_locals.get(id_name) {
+                                Some(mslot) => mslot == rloc.slot
+                                None => false
+                              })
+                            _ => false
+                          }
+                          let is_stack_view = g.stack_view_slots.length() > 0 &&
+                            g.stack_view_slots.contains(rloc.slot)
+                          if root_alive_ok && !is_movable_ident && !is_stack_view {
+                            can_defer_rc = true
+                          }
+                        }
+                      None => ()
+                    }
+                  }
+                }
+                if can_defer_rc {
+                  let ba = qbe_emit_arg_maybe_borrow_ext(
+                    g,
+                    f.value,
+                    Some(exp_f),
+                    true,
+                    !later_mut_call[fi],
+                  )
+                  let fv = ba.qv
+                  qbe_unify_tparams(g, sinfo.field_tys[j], fv.ty, subst)
+                  slot_vals[j] = fv.reg
+                  slot_tys[j] = fv.ty
+                  overridden[j] = true
+                  let opt_shape_ok = match (fv.ty, concrete_exp) {
+                    (TOption(_), TOption(_)) => true
+                    (_, TOption(_)) => false
+                    _ => true
+                  }
+                  if ba.borrowed &&
+                    opt_shape_ok &&
+                    qbe_is_obj_ty(g, fv.ty) &&
+                    !qbe_ty_has_param(fv.ty) &&
+                    !qbe_ty_has_untyped_option(fv.ty) {
+                    deferred_rc_slots.push(j)
+                    qbe_guard_val(g, guards, ba, false, guards.exits[fi])
+                  } else {
+                    if ba.borrowed {
+                      qbe_rc_inc(g, fv.reg, fv.ty)
+                    }
+                    qbe_guard_val(g, guards, QbeArgVal::{ qv: fv, borrowed: false }, false, guards.exits[fi])
+                  }
+                } else {
+                  let fv = qbe_emit_expr(g, f.value, Some(exp_f))
+                  qbe_unify_tparams(g, sinfo.field_tys[j], fv.ty, subst)
+                  slot_vals[j] = fv.reg
+                  slot_tys[j] = fv.ty
+                  overridden[j] = true
+                  qbe_guard_val(g, guards, QbeArgVal::{ qv: fv, borrowed: false }, false, guards.exits[fi])
+                }
                 break
               }
               j = j + 1
@@ -52825,6 +52954,9 @@ fn qbe_emit_expr_inner(
             let coerced = qbe_coerce_val(g, qval(slot_vals[k], slot_tys[k]), store_ty)
             qbe_store_heap_slot(g, coerced, p, store_ty)
             k = k + 1
+          }
+          if deferred_rc_slots.length() > 0 {
+            qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_rc_slots, slot_vals, slot_tys)
           }
           let targs : Array[Ty] = []
           let mut ti = 0
@@ -67805,6 +67937,102 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     out.write_string("function $pion_drop_slots_")
     out.write_string(key)
     out.write_string("(l %p) {\n@start\n")
+    qbe_emit_slot_drop_body(g, out, slots)
+    out.write_string("    ret\n}\n\n")
+    i = i + 1
+  }
+}
+
+///|
+/// Emit batched `$pion_rc_inc_mask` calls (chunked by 63 slots so every mask
+/// is a strictly positive 64-bit integer) for `slots` on heap struct `base_reg`.
+/// Single-slot chunks fall back to direct `qbe_rc_inc` to avoid mask call overhead.
+fn qbe_emit_rc_inc_mask_for_slots(
+  g : QbeGen,
+  base_reg : String,
+  slots : Array[Int],
+  slot_vals : Array[String],
+  slot_tys : Array[Ty],
+) -> Unit {
+  if slots.length() == 0 {
+    return
+  }
+  let chunk_ids : Array[Int] = []
+  let chunk_masks : Array[Int64] = []
+  let chunk_counts : Array[Int] = []
+  let chunk_first_slot : Array[Int] = []
+  let mut i = 0
+  while i < slots.length() {
+    let s = slots[i]
+    let cid = s / 63
+    let bit = s % 63
+    let bmask = 1L << bit
+    let mut found = -1
+    let mut ci = 0
+    while ci < chunk_ids.length() {
+      if chunk_ids[ci] == cid {
+        found = ci
+        break
+      }
+      ci = ci + 1
+    }
+    if found >= 0 {
+      if (chunk_masks[found] & bmask) == 0L {
+        chunk_masks[found] = chunk_masks[found] | bmask
+        chunk_counts[found] = chunk_counts[found] + 1
+      }
+    } else {
+      chunk_ids.push(cid)
+      chunk_masks.push(bmask)
+      chunk_counts.push(1)
+      chunk_first_slot.push(s)
+    }
+    i = i + 1
+  }
+  let mut ci = 0
+  while ci < chunk_ids.length() {
+    if chunk_counts[ci] >= 2 {
+      let cid = chunk_ids[ci]
+      let cp = if cid == 0 {
+        base_reg
+      } else {
+        let t = qbe_tmp(g)
+        qbe_emit(g, t + " =l add " + base_reg + ", " + (cid * 504).to_string())
+        t
+      }
+      qbe_emit(
+        g,
+        "call $pion_rc_inc_mask(l " + cp + ", l " + chunk_masks[ci].to_string() + ")",
+      )
+    } else {
+      let s0 = chunk_first_slot[ci]
+      qbe_rc_inc(g, slot_vals[s0], slot_tys[s0])
+    }
+    ci = ci + 1
+  }
+}
+
+///|
+/// Return the root local name of an `EIdent` or pure `EField(...EIdent...)` chain,
+/// or `""` for any other expression.
+fn qbe_struct_field_borrow_root(e : Expr) -> String {
+  match e {
+    EIdent(vname, _) => vname
+    EField(inner, _, _) => qbe_struct_field_borrow_root(inner)
+    _ => ""
+  }
+}
+
+///|
+/// Emit `$pion_drop_slots_<key>` body: chunked `$pion_rc_dec_mask` for native
+/// chunks with >= 3 RC slots, direct null-checked `$pion_rc_dec` for 1..2 slots
+/// or Wasm32 (required by Wasm32 P47-A slot-mask decoder).
+fn qbe_emit_slot_drop_body(
+  g : QbeGen,
+  out : StringBuilder,
+  slots : Array[Int],
+) -> Unit {
+  if g.target_wasm || slots.length() < 3 {
     let mut si = 0
     while si < slots.length() {
       let slot_idx = slots[si]
@@ -67837,8 +68065,94 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
       out.write_string("\n")
       si = si + 1
     }
-    out.write_string("    ret\n}\n\n")
-    i = i + 1
+    return
+  }
+  let chunk_ids : Array[Int] = []
+  let chunk_masks : Array[Int64] = []
+  let chunk_slots : Array[Array[Int]] = []
+  let mut si = 0
+  while si < slots.length() {
+    let slot_idx = slots[si]
+    let cid = slot_idx / 63
+    let bit = slot_idx % 63
+    let bmask = 1L << bit
+    let mut found = -1
+    let mut ci = 0
+    while ci < chunk_ids.length() {
+      if chunk_ids[ci] == cid {
+        found = ci
+        break
+      }
+      ci = ci + 1
+    }
+    if found >= 0 {
+      if (chunk_masks[found] & bmask) == 0L {
+        chunk_masks[found] = chunk_masks[found] | bmask
+        chunk_slots[found].push(slot_idx)
+      }
+    } else {
+      chunk_ids.push(cid)
+      chunk_masks.push(bmask)
+      chunk_slots.push([slot_idx])
+    }
+    si = si + 1
+  }
+  let mut ci = 0
+  while ci < chunk_ids.length() {
+    let cslots = chunk_slots[ci]
+    if cslots.length() >= 3 {
+      let cid = chunk_ids[ci]
+      if cid == 0 {
+        out.write_string("    call $pion_rc_dec_mask(l %p, l ")
+        out.write_string(chunk_masks[ci].to_string())
+        out.write_string(")\n")
+      } else {
+        let cs = cid.to_string()
+        out.write_string("    %cp")
+        out.write_string(cs)
+        out.write_string(" =l add %p, ")
+        out.write_string((cid * 504).to_string())
+        out.write_string("\n    call $pion_rc_dec_mask(l %cp")
+        out.write_string(cs)
+        out.write_string(", l ")
+        out.write_string(chunk_masks[ci].to_string())
+        out.write_string(")\n")
+      }
+    } else {
+      let mut j = 0
+      while j < cslots.length() {
+        let slot_idx = cslots[j]
+        let off = slot_idx * 8
+        let ss = slot_idx.to_string()
+        out.write_string("    %a")
+        out.write_string(ss)
+        out.write_string(" =l add %p, ")
+        out.write_string(off.to_string())
+        out.write_string("\n    %v")
+        out.write_string(ss)
+        out.write_string(" =l loadl %a")
+        out.write_string(ss)
+        out.write_string("\n    %vnz")
+        out.write_string(ss)
+        out.write_string(" =w cnel %v")
+        out.write_string(ss)
+        out.write_string(", 0\n    jnz %vnz")
+        out.write_string(ss)
+        out.write_string(", @d")
+        out.write_string(ss)
+        out.write_string(", @n")
+        out.write_string(ss)
+        out.write_string("\n@d")
+        out.write_string(ss)
+        out.write_string("\n    call $pion_rc_dec(l %v")
+        out.write_string(ss)
+        out.write_string(")\n@n")
+        out.write_string(ss)
+        out.write_string("\n")
+        j = j + 1
+      }
+    }
+    ci = ci + 1
   }
 }
 

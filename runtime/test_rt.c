@@ -4794,6 +4794,99 @@ static void test_cli_parallel_helpers(void) {
     printf("  cli parallel helpers (self_exe, image_id, cpu_count, pid_alive, watch_parent): OK\n");
 }
 
+static _Atomic int g_batch_drop_count = 0;
+static void batch_count_drop(void *obj) {
+    (void)obj;
+    atomic_fetch_add(&g_batch_drop_count, 1);
+}
+
+static void batch_nested_drop(void *obj) {
+    /* Nested pion_rc_dec_mask inside pion_destroy (tests reentrancy + depth >= 64 worklist). */
+    pion_rc_dec_mask(obj, 0x7ULL);
+    atomic_fetch_add(&g_batch_drop_count, 1);
+}
+
+static void batch_mt_worker(void *env) {
+    /* Worker thread exercises pion_rc_inc_mask/dec_mask on frozen shared slots
+     * AND worker-owned local slots concurrently under g_pion_mt == 1. */
+    void **shared = *(void ***)env;
+    void *loc[3];
+    loc[0] = pion_alloc(8, 4, batch_count_drop);
+    loc[1] = shared[0];
+    loc[2] = shared[1];
+    for (int i = 0; i < 64; i++) {
+        pion_rc_inc_mask(loc, 0x7ULL);
+        pion_rc_dec_mask(loc, 0x7ULL);
+    }
+    pion_rc_dec_mask(loc, 0x1ULL);
+}
+
+static void test_rc_batch_mask_phase(const char *label) {
+    atomic_store(&g_batch_drop_count, 0);
+    void *slots[64];
+    memset(slots, 0, sizeof(slots));
+    void *a = pion_alloc(8, 4, batch_count_drop);
+    void *b = pion_alloc(8, 4, batch_count_drop);
+    void *frz = pion_alloc(8, 4, batch_count_drop);
+    pion_rc_freeze(frz);
+    void *hi = pion_alloc(8, 4, batch_count_drop);
+    slots[0] = a;
+    slots[1] = NULL;
+    slots[2] = b;
+    slots[5] = kImmortalHello;
+    slots[10] = frz;
+    slots[62] = hi;
+    slots[63] = (void *)(uintptr_t)0xdeadbeefULL; /* unmasked bit: must not be touched */
+    uint64_t mask = (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 5) | (1ULL << 10) | (1ULL << 62);
+    pion_rc_inc_mask(NULL, mask);
+    pion_rc_inc_mask(slots, 0);
+    pion_rc_dec_mask(NULL, mask);
+    pion_rc_dec_mask(slots, 0);
+
+    pion_rc_inc_mask(slots, mask);
+    pion_rc_dec_mask(slots, mask);
+    assert(atomic_load(&g_batch_drop_count) == 0);
+    pion_rc_dec_mask(slots, mask);
+    /* a, b, frz, hi dropped (4); kImmortalHello untouched; NULL ignored; slot 63 untouched */
+    assert(atomic_load(&g_batch_drop_count) == 4);
+    assert(pion_str_len(kImmortalHello) == 14);
+
+    /* Nested mask drop + deep chain (depth 96 >= 64 worklist threshold). */
+    atomic_store(&g_batch_drop_count, 0);
+    void *head = NULL;
+    for (int i = 0; i < 96; i++) {
+        void **node = (void **)pion_alloc(24, 4, batch_nested_drop);
+        node[0] = head;
+        node[1] = pion_alloc(8, 4, batch_count_drop);
+        node[2] = NULL;
+        head = node;
+    }
+    pion_rc_dec(head);
+    assert(atomic_load(&g_batch_drop_count) == 192);
+
+    /* MT concurrent phase: 4 worker threads inc/dec mixed worker-owned + frozen shared slots. */
+    if (strcmp(label, "mt") == 0) {
+        atomic_store(&g_batch_drop_count, 0);
+        void *mt_slots[2];
+        mt_slots[0] = pion_alloc(8, 4, batch_count_drop);
+        mt_slots[1] = pion_alloc(8, 4, batch_count_drop);
+        pion_rc_freeze(mt_slots[0]);
+        pion_rc_freeze(mt_slots[1]);
+        void ***env = (void ***)pion_alloc((uint32_t)sizeof(void **), 4, NULL);
+        *env = mt_slots;
+        void *sc = pion_scope_begin();
+        for (int w = 0; w < 4; w++) {
+            pion_scope_spawn(sc, batch_mt_worker, env);
+        }
+        pion_scope_end(sc);
+        pion_rc_dec(env);
+        assert(atomic_load(&g_batch_drop_count) == 4); /* 4 worker-owned objects dropped */
+        pion_rc_dec_mask(mt_slots, 0x3ULL);
+        assert(atomic_load(&g_batch_drop_count) == 6); /* +2 frozen shared objects dropped */
+    }
+    printf("[PASS] rc_batch_mask (%s)\n", label);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -4808,6 +4901,7 @@ int main(int argc, char **argv) {
     }
 
     test_biased_rc_and_immortal();
+    test_rc_batch_mask_phase("st");
     test_alloc_uninit();
     test_string_and_strbuf();
     test_short_str_and_hash_edges();
@@ -4833,6 +4927,7 @@ int main(int argc, char **argv) {
 
     test_st_frozen_slab_recycle();
     test_mt_shared_rc();
+    test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();

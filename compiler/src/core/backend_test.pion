@@ -2709,13 +2709,14 @@ test "p30a_bug14_large_closure_40_slots_drop" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
   // Never emit a negative signed-32-bit slot drop mask symbol.
   assert_true(p18_find_from(ssa, "$pion_drop_slots_-", 0) < 0, ssa)
-  // Must emit an unsigned hex-chunked slot drop function covering slot 40 (offset 320).
+  // Must emit an unsigned hex-chunked slot drop function covering slots 1..40
+  // (batched into $pion_rc_dec_mask with bitmask (1 << 41) - 2 = 2199023255550).
   let drop_pos = p18_find_from(ssa, "function $pion_drop_slots_x_", 0)
   assert_true(drop_pos >= 0, ssa)
   let drop_end = p18_find_from(ssa, "\n}", drop_pos)
   assert_true(drop_end > drop_pos, ssa)
-  let off320 = p18_find_from(ssa, "add %p, 320", drop_pos)
-  assert_true(off320 > drop_pos && off320 < drop_end, ssa)
+  let mask40 = p18_find_from(ssa, "call $pion_rc_dec_mask(l %p, l 2199023255550)", drop_pos)
+  assert_true(mask40 > drop_pos && mask40 < drop_end, ssa)
 }
 
 ///|
@@ -23108,4 +23109,138 @@ test "emit_qbe_test_package_target_release: strips debug_assert and supports rel
   let wasm_rel = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", true, 0).ssa
   assert_true(wasm_dev.contains("$pion_debug_assert("), "wasm32 dev test SSA must retain debug_assert")
   assert_true(!wasm_rel.contains("$pion_debug_assert("), "wasm32 release test SSA must strip debug_assert")
+}
+
+///|
+test "p136_rc_batch_mask_slot_drops_and_struct_lit" {
+  let src =
+    #|pub struct Card {
+    #|  tag : Int
+    #|  a : String
+    #|  b : String
+    #|  c : String
+    #|  d : Option[String]
+    #|  e : Array[Int]
+    #|  f : String
+    #|}
+    #|pub struct MutHolder {
+    #|  mut s : String
+    #|  t : String
+    #|  u : String
+    #|}
+    #|pub fn clone_from_param(src : Card) -> Card {
+    #|  Card::{
+    #|    tag: src.tag + 1,
+    #|    a: src.a,
+    #|    b: src.b,
+    #|    c: src.c,
+    #|    d: src.d,
+    #|    e: src.e,
+    #|    f: src.f,
+    #|  }
+    #|}
+    #|pub fn update_spread(base : Card, new_tag : Int) -> Card {
+    #|  Card::{ ..base, tag: new_tag }
+    #|}
+    #|fn consume_str(s : String) -> String { s + "!" }
+    #|pub fn move_in_later_field(x : String) -> Card {
+    #|  let local_s = x + "_loc"
+    #|  let arr = [1, 2]
+    #|  Card::{
+    #|    tag: 1,
+    #|    a: local_s,
+    #|    b: consume_str(move local_s),
+    #|    c: x,
+    #|    d: None,
+    #|    e: arr,
+    #|    f: x,
+    #|  }
+    #|}
+    #|fn mutate_holder(h : MutHolder) -> String {
+    #|  h.s = "changed"
+    #|  h.t
+    #|}
+    #|pub fn mut_field_with_later_call(h : MutHolder) -> MutHolder {
+    #|  MutHolder::{ s: h.s, t: mutate_holder(h), u: h.u }
+    #|}
+    #|pub struct ChainOuter { mid : ChainMid, tag : String }
+    #|pub struct ChainMid { leaf : String, extra : String }
+    #|fn opaque_str(s : String) -> String { s + "_ok" }
+    #|pub fn owned_chain_with_call(seed : String) -> MutHolder {
+    #|  let o = ChainOuter::{ mid: ChainMid::{ leaf: seed + "_l", extra: seed + "_e" }, tag: seed + "_t" }
+    #|  MutHolder::{ s: o.mid.leaf, t: opaque_str(o.tag), u: o.mid.extra }
+    #|}
+    #|fn maybe_str(flag : Bool, s : String) -> Result[String, String] {
+    #|  if flag { Ok(s + "_ok") } else { Err("bail") }
+    #|}
+    #|pub fn try_in_later_field(src : Card, flag : Bool) -> Result[Card, String] {
+    #|  Ok(Card::{
+    #|    tag: src.tag,
+    #|    a: src.a,
+    #|    b: maybe_str(flag, src.b)?,
+    #|    c: src.c,
+    #|    d: src.d,
+    #|    e: src.e,
+    #|    f: src.f,
+    #|  })
+    #|}
+    #|pub fn spread_last_use_local(seed : String) -> Card {
+    #|  let c = Card::{ tag: 1, a: seed, b: seed, c: seed, d: None, e: [1], f: seed }
+    #|  Card::{ ..c, tag: 2 }
+    #|}
+  let cr = check_source_files_full("p136_mask", ["m.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  // Card has RC slots {1,2,3,4,5,6} -> mask = 2+4+8+16+32+64 = 126.
+  let drop_card = j2_extract_fn(nat_ssa, "function $pion_drop_slots_126(")
+  assert_true(
+    drop_card.contains("call $pion_rc_dec_mask(l %p, l 126)"),
+    drop_card,
+  )
+  assert_eq(p58_count_substr(drop_card, "call $pion_rc_dec("), 0)
+  // clone_from_param borrows all 6 RC fields from `src` and batches them into 1 mask call.
+  let clone_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_clone_from_param(")
+  assert_true(
+    clone_fn.contains("call $pion_rc_inc_mask(l "),
+    clone_fn,
+  )
+  assert_true(clone_fn.contains(", l 126)"), clone_fn)
+  assert_eq(p58_count_substr(clone_fn, "call $pion_rc_inc("), 0)
+  // update_spread borrows `base` (0 rc_inc/rc_dec on base) and uses 1 mask call for slots 1..6.
+  let upd_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_update_spread(")
+  assert_true(upd_fn.contains("call $pion_rc_inc_mask(l "), upd_fn)
+  assert_true(upd_fn.contains(", l 126)"), upd_fn)
+  assert_eq(p58_count_substr(upd_fn, "call $pion_rc_inc("), 0)
+  assert_eq(p58_count_substr(upd_fn, "call $pion_rc_dec("), 0)
+  // Negative: move_in_later_field must NOT defer `a: local_s` across `consume_str(move local_s)`.
+  let mv_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_move_in_later_field(")
+  assert_true(p58_count_substr(mv_fn, "call $pion_rc_inc(") >= 1, mv_fn)
+  // Negative: mut_field_with_later_call must eagerly rc_inc `h.s` before `mutate_holder(h)`.
+  let mut_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_mut_field_with_later_call(")
+  assert_true(p58_count_substr(mut_fn, "call $pion_rc_inc(") >= 1, mut_fn)
+  // Owned root via immutable chain + later call: batches slots 0 & 2 (mask 5) across the call.
+  let ch_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_owned_chain_with_call(")
+  assert_true(ch_fn.contains("call $pion_rc_inc_mask(l "), ch_fn)
+  assert_true(ch_fn.contains(", l 5)"), ch_fn)
+  // Early exit via `?` (`ETry`) in a later field keeps deferred borrowed fields leak-free.
+  let try_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_try_in_later_field(")
+  assert_true(try_fn.contains("call $pion_rc_inc_mask(l "), try_fn)
+  // `..c` on a last-use local borrows `c` (batched inc_mask on slots 1..6, single drop of `c`).
+  let lu_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_spread_last_use_local(")
+  assert_true(lu_fn.contains("call $pion_rc_inc_mask(l "), lu_fn)
+  assert_true(lu_fn.contains(", l 126)"), lu_fn)
+  assert_eq(p58_count_substr(lu_fn, "call $pion_rc_dec("), 1)
+  // Wasm32 must emit zero native mask helpers.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("$pion_rc_dec_mask"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("$pion_rc_inc_mask"), wasm_ssa)
+  // Chunking >63 slots: slots [0, 1, 2, 63, 64, 65] -> 2 chunks (chunk 0 mask=7, chunk 1 at +504 mask=7).
+  let g = qbe_new_for_target_name(cr.tc, true, false, false, "amd64_sysv")
+  let _ = qbe_register_slot_drop(g, [0, 1, 2, 63, 64, 65])
+  let drop_sb = StringBuilder()
+  qbe_emit_helper_drops(g, drop_sb)
+  let wide_drop = drop_sb.to_string()
+  assert_true(wide_drop.contains("call $pion_rc_dec_mask(l %p, l 7)"), wide_drop)
+  assert_true(wide_drop.contains("=l add %p, 504"), wide_drop)
+  assert_true(wide_drop.contains("call $pion_rc_dec_mask(l %cp1, l 7)"), wide_drop)
 }
