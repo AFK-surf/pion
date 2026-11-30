@@ -755,9 +755,71 @@ grep -E 'ldp[[:space:]]+d[0-9]+, d[0-9]+, \[x29,' "$TMP_DIR/opts_arm64.s" >/dev/
   exit 1
 }
 
+# 1b. Verify amd64/emit.c text assembly (amd64_sysv, amd64_win, amd64_apple) for
+# Opt 1 (cmp $0 -> test), Opt 10 (dead-FLAGS copy 0 -> xorl, live-FLAGS kept),
+# and Opt 11 (dead-FLAGS 3-addr add -> lea, live-FLAGS kept).
+for TGT in amd64_sysv amd64_win amd64_apple; do
+  "$QBE" -t "$TGT" -o "$TMP_DIR/opts_${TGT}.s" "$TMP_DIR/opts.ssa"
+  python3 -E - "$TGT" "$TMP_DIR/opts_${TGT}.s" <<'PYEOF'
+import re, sys
+tgt, path = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+pfx = '_' if tgt == 'amd64_apple' else ''
+def body(fn):
+    m = re.search(rf'^{pfx}{fn}:\n(.*?)/\* end function', txt, re.M | re.S)
+    assert m, f"{tgt}: missing {fn}"
+    return m.group(1)
+
+b1 = body('opt1_cmp0')
+assert re.search(r'\ttest[lq] %[a-z0-9]+, %[a-z0-9]+', b1), f"{tgt}: opt1_cmp0 missing test"
+assert not re.search(r'\tcmp[lq] \$0, %', b1), f"{tgt}: opt1_cmp0 kept cmp $0, %reg"
+
+for fn10 in ('opt10_zero_args', 'opt10_zero_args_w'):
+    b10 = body(fn10)
+    assert re.search(r'\txorl %[a-z0-9]+, %[a-z0-9]+', b10), f"{tgt}: {fn10} missing xorl"
+    assert not re.search(r'\tmov[lq] \$0, %', b10), f"{tgt}: {fn10} kept mov $0, %reg"
+
+b10b = body('opt10_zero_flags')
+assert re.search(r'\tcmov', b10b), f"{tgt}: opt10_zero_flags missing cmov"
+assert re.search(r'\tmov[lq] \$0, %', b10b), f"{tgt}: opt10_zero_flags dropped mov $0"
+assert not re.search(r'\txor[lq]? ', b10b), f"{tgt}: opt10_zero_flags emitted xor with live flags"
+
+b11a = body('opt11_lea')
+assert re.search(r'\tleaq \(%r[a-z0-9]+,%r[a-z0-9]+\), %r', b11a), f"{tgt}: opt11_lea missing reg+reg leaq"
+assert re.search(r'\tleaq 100000\(%r[a-z0-9]+\), %r', b11a), f"{tgt}: opt11_lea missing disp32 leaq"
+assert not re.search(r'\taddq ', b11a), f"{tgt}: opt11_lea kept addq"
+
+b11b = body('opt11_lea_w')
+assert re.search(r'\tleal \(%r[a-z0-9]+,%r[a-z0-9]+\), %[er]', b11b), f"{tgt}: opt11_lea_w missing reg+reg leal"
+assert re.search(r'\tleal -1\(%r[a-z0-9]+\), %[er]', b11b), f"{tgt}: opt11_lea_w missing disp8 -1 leal"
+assert not re.search(r'\taddl ', b11b), f"{tgt}: opt11_lea_w kept addl"
+
+b11d = body('opt11_lea_flags')
+assert re.search(r'\taddl %', b11d), f"{tgt}: opt11_lea_flags lost addl"
+pre_j = b11d.split('\tj', 1)[0]
+assert not re.search(r'\tlea[lq] ', pre_j), f"{tgt}: opt11_lea_flags emitted lea before jcc"
+PYEOF
+done
+echo "[PASS] amd64/emit.c text (amd64_sysv, amd64_win, amd64_apple): test / xorl / lea + live-FLAGS guards"
+
 # 2. Verify x86-64 direct ELF64 encoding + disassembly + relocations + execution
+UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
 if [ "$UNAME_M" = "x86_64" ]; then
+  case "$UNAME_S" in
+    MINGW*|MSYS*|CYGWIN*)
+      "$CC" -c "$TMP_DIR/opts_amd64_win.s" -o "$TMP_DIR/opts_win.o"
+      "$CC" -O2 "$TMP_DIR/driver.c" "$TMP_DIR/opts_win.o" -o "$TMP_DIR/test_win.exe"
+      OUT_WIN="$("$TMP_DIR/test_win.exe" | tr -d '\r')"
+      if [ "$OUT_WIN" != "ALL_OPTS_OK 1017 4950 68" ]; then
+        echo "FAIL: amd64_win text-asm execution mismatch: $OUT_WIN" >&2
+        exit 1
+      fi
+      echo "[PASS] x86_64 Win64 text execution: $OUT_WIN"
+      echo "[PASS] p102_qbe_codegen_opts"
+      exit 0
+      ;;
+  esac
   # Verify both text asm (-t amd64_sysv) and direct ELF64 (-t amd64_sysv --obj)
   # succeed without out-of-range disp32 on opt2_sib_pressure
   "$QBE" -t amd64_sysv -o "$TMP_DIR/opts_x64.s" "$TMP_DIR/opts.ssa"
