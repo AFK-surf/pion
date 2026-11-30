@@ -1138,6 +1138,236 @@ assert_cas_parity "C.9-big-anc-parity" "$CAS_C9_1" "$CAS_C9_4"
 test ! -d "$CAS_C9_4/ssa_tmp/.pion_ws.999999.1"
 test "$("$TMP_DIR/c9_j1")" = "$("$TMP_DIR/c9_j4")"
 
-echo "Contract C (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race, parallel c_sources, err/test/big-anc parity + orphan reap): OK"
+# C.10: `pionc test` parallel DAG + 0-test package skip (--jobs 1 vs --jobs 4 CAS & test parity,
+# comment/string/interp/raw-string false-positive immunity, inline test + _test.pion + raw test name,
+# and unskipped leaf package error detection)
+WS_TP="$TMP_DIR/ws_test_par"
+mkdir -p "$WS_TP/tbase/src" "$WS_TP/tleft/src" "$WS_TP/tright/src" "$WS_TP/tapp/src"
+cat <<'EOF' > "$WS_TP/tbase/pion.toml"
+[package]
+name = "tbase"
+version = "0.1.0"
+EOF
+cat <<'EOF' > "$WS_TP/tbase/src/lib.pion"
+// test "commented_out" { panic() }
+fn priv_noise(a : Array[Int]) -> Int { a.length() }
+pub fn base_val() -> Int {
+  let s1 = "test \"in_string\" { panic() }"
+  let k = 1
+  let s2 = "pre \{ "test \"in_interp\" \{k}" } post"
+  let s3 =
+    #|test "in_raw_string" { panic() }
+  let c = 't'
+  let _ = priv_noise([s1.length(), s2.length(), s3.length(), c.to_int()])
+  21
+}
+pub fn tpad1() -> Int { 1 }
+pub fn tpad2() -> Int { 2 }
+pub fn tpad3() -> Int { 3 }
+pub fn tpad4() -> Int { 4 }
+EOF
+cat <<'EOF' > "$WS_TP/tleft/pion.toml"
+[package]
+name = "tleft"
+version = "0.1.0"
+[dependencies]
+tbase = { path = "../tbase" }
+EOF
+cat <<'EOF' > "$WS_TP/tleft/src/lib.pion"
+import "tbase"
+pub fn left_val() -> Int { tbase::base_val() + 1 }
+test "left_inline_ok" {
+  if left_val() != 22 { panic() }
+}
+EOF
+cat <<'EOF' > "$WS_TP/tright/pion.toml"
+[package]
+name = "tright"
+version = "0.1.0"
+[dependencies]
+tbase = { path = "../tbase" }
+EOF
+cat <<'EOF' > "$WS_TP/tright/src/lib.pion"
+import "tbase"
+pub fn right_val() -> Int { tbase::base_val() + 2 }
+EOF
+cat <<'EOF' > "$WS_TP/tright/src/right_test.pion"
+test "right_file_ok" {
+  if right_val() != 23 { panic() }
+}
+EOF
+cat <<'EOF' > "$WS_TP/tapp/pion.toml"
+[package]
+name = "tapp_par"
+version = "0.1.0"
+[dependencies]
+tleft = { path = "../tleft" }
+tright = { path = "../tright" }
+EOF
+cat <<'EOF' > "$WS_TP/tapp/src/lib.pion"
+import "tleft"
+import "tright"
+pub fn total() -> Int { tleft::left_val() + tright::right_val() }
+test
+  // comment before raw test name
+  #|app_raw_name_ok
+{
+  if total() != 45 { panic() }
+}
+EOF
+CAS_C10_1="$TMP_DIR/cas_c10_j1"
+CAS_C10_4="$TMP_DIR/cas_c10_j4"
+mkdir -p "$CAS_C10_1" "$CAS_C10_4"
+T10_J1="$(PION_CACHE_DIR="$CAS_C10_1" "$PIONC" test --deps --release --json --jobs 1 "$WS_TP/tapp")"
+T10_J4="$(PION_CACHE_DIR="$CAS_C10_4" "$PIONC" test --deps --release --json --jobs 4 "$WS_TP/tapp")"
+printf '%s' "$T10_J1" | grep -q '"ok":true'
+printf '%s' "$T10_J4" | grep -q '"ok":true'
+printf '%s' "$T10_J1" | grep -q '"passed":3'
+printf '%s' "$T10_J4" | grep -q '"passed":3'
+printf '%s' "$T10_J4" | grep -q 'left_inline_ok'
+printf '%s' "$T10_J4" | grep -q 'right_file_ok'
+printf '%s' "$T10_J4" | grep -q 'app_raw_name_ok'
+assert_ssa_empty "C.10-test-j1" "$CAS_C10_1"
+assert_ssa_empty "C.10-test-j4" "$CAS_C10_4"
+assert_cas_parity "C.10-pionc-test-dag-parity" "$CAS_C10_1" "$CAS_C10_4"
+
+# Leaf 0-test package with a type error must NOT be skipped by 0-test optimization
+WS_TERR="$TMP_DIR/ws_test_leaf_err"
+mkdir -p "$WS_TERR/leaf/src"
+cat <<'EOF' > "$WS_TERR/leaf/pion.toml"
+[package]
+name = "leaf_err"
+version = "0.1.0"
+EOF
+cat <<'EOF' > "$WS_TERR/leaf/src/lib.pion"
+pub fn bad() -> Int { "not_int" }
+EOF
+CAS_C10_ERR="$TMP_DIR/cas_c10_err"
+mkdir -p "$CAS_C10_ERR"
+if PION_CACHE_DIR="$CAS_C10_ERR" "$PIONC" test --release --json --jobs 4 "$WS_TERR/leaf" >/dev/null 2>&1; then
+  echo "FAIL [C.10]: expected 0-test leaf package type error to fail pionc test" >&2
+  exit 1
+fi
+
+# C.10b: Minimal private stub diagnostic parity across check, cold/hot build, and test --jobs 1/4
+WS_PRIV="$TMP_DIR/ws_priv_diag"
+mkdir -p "$WS_PRIV/pdep/src" "$WS_PRIV/pwarm/src" "$WS_PRIV/papp/src"
+cat <<'EOF' > "$WS_PRIV/pdep/pion.toml"
+[package]
+name = "pdep"
+version = "0.1.0"
+EOF
+cat <<'EOF' > "$WS_PRIV/pdep/src/lib.pion"
+pub struct Box { v : Int }
+fn helper(xs : Array[Int], k : Int) -> Int { xs.length() + k }
+fn Box::secret(self : Box, k : Int) -> Int { self.v + k }
+let TABLE : Array[Int] = [1, 2, 3]
+pub fn p1() -> Int { 1 }
+pub fn p2() -> Int { 2 }
+pub fn p3() -> Int { 3 }
+pub fn p4() -> Int { 4 }
+EOF
+cat <<'EOF' > "$WS_PRIV/pwarm/pion.toml"
+[package]
+name = "pwarm"
+version = "0.1.0"
+[dependencies]
+pdep = { path = "../pdep" }
+EOF
+cat <<'EOF' > "$WS_PRIV/pwarm/src/main.pion"
+import "pdep"
+pub fn main() -> Int { pdep::p1() }
+EOF
+cat <<'EOF' > "$WS_PRIV/papp/pion.toml"
+[package]
+name = "papp"
+version = "0.1.0"
+[dependencies]
+pdep = { path = "../pdep" }
+EOF
+cat <<'EOF' > "$WS_PRIV/papp/src/main.pion"
+import "pdep"
+pub fn main() -> Int {
+  let b = pdep::Box::{ v: 1 }
+  let n : Int = pdep::helper([1], 2)
+  let m : Int = b.secret(3) + 1
+  let t : Int = pdep::TABLE.length()
+  n + m + t
+}
+EOF
+CAS_PRIV_COLD="$TMP_DIR/cas_priv_cold"
+CAS_PRIV_HOT="$TMP_DIR/cas_priv_hot"
+CAS_PRIV_T1="$TMP_DIR/cas_priv_t1"
+CAS_PRIV_T4="$TMP_DIR/cas_priv_t4"
+mkdir -p "$CAS_PRIV_COLD" "$CAS_PRIV_HOT" "$CAS_PRIV_T1" "$CAS_PRIV_T4"
+# Warm pdep into CAS_PRIV_HOT first so papp build hits pdep's .pionstub
+PION_CACHE_DIR="$CAS_PRIV_HOT" "$PIONC" build --release -o "$TMP_DIR/pwarm_bin" "$WS_PRIV/pwarm" >/dev/null
+test "$(ls "$CAS_PRIV_HOT"/sig/*.pionstub 2>/dev/null | wc -l)" -ge 1
+D_CHK="$(PION_CACHE_DIR="$CAS_PRIV_COLD" "$PIONC" check --json "$WS_PRIV/papp" 2>&1 || true)"
+D_BLD_COLD="$(PION_CACHE_DIR="$TMP_DIR/cas_priv_bcold" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/papp_bc" "$WS_PRIV/papp" 2>&1 || true)"
+D_BLD_HOT="$(PION_CACHE_DIR="$CAS_PRIV_HOT" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/papp_bh" "$WS_PRIV/papp" 2>&1 || true)"
+D_TST_1="$(PION_CACHE_DIR="$CAS_PRIV_T1" "$PIONC" test --release --jobs 1 --json "$WS_PRIV/papp" 2>&1 || true)"
+D_TST_4="$(PION_CACHE_DIR="$CAS_PRIV_T4" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" test --release --jobs 4 --json "$WS_PRIV/papp" 2>&1 || true)"
+python3 - "$D_CHK" "$D_BLD_COLD" "$D_BLD_HOT" "$D_TST_1" "$D_TST_4" <<'PY'
+import json, sys
+names = ["check", "build_cold", "build_hot", "test_j1", "test_j4"]
+sigs = []
+for name, raw in zip(names, sys.argv[1:]):
+    s = raw.strip()
+    idxs = [i for i in (s.find("{"), s.find("[")) if i != -1]
+    assert idxs, (name, raw)
+    obj = json.loads(s[min(idxs):])
+    diags = obj["diagnostics"] if isinstance(obj, dict) else obj
+    codes = [d["code"] for d in diags]
+    assert len(diags) == 3 and codes == ["E_PRIVATE_SYMBOL"] * 3, (name, codes, diags)
+    for d in diags:
+        for e in d.get("edits", []):
+            assert not e.get("file", "").endswith(".pionstub"), (name, e)
+    sigs.append([(d["code"], d["message"], d["line"], d["col"]) for d in diags])
+for name, sig in zip(names[1:], sigs[1:]):
+    assert sig == sigs[0], (name, sig, sigs[0])
+PY
+
+# C.10c: Worker with skipped ancestor FILE lines must deterministically fall back to parent
+# (exit 86) when a cached ancestor .pionstub fails to typecheck, rather than silently loading
+# an empty package and emitting bogus E_UNKNOWN_SYMBOL diagnostics (both `build` and `test`).
+mkdir -p "$WS_TP/tbin/src"
+cat <<'EOF' > "$WS_TP/tbin/pion.toml"
+[package]
+name = "tbin_par"
+version = "0.1.0"
+[dependencies]
+tleft = { path = "../tleft" }
+tright = { path = "../tright" }
+EOF
+cat <<'EOF' > "$WS_TP/tbin/src/main.pion"
+import "tleft"
+import "tright"
+pub fn main() -> Int {
+  let v = tleft::left_val() + tright::right_val()
+  if v != 45 { panic() }
+  0
+}
+EOF
+CAS_POISON="$TMP_DIR/cas_poison"
+mkdir -p "$CAS_POISON"
+PION_CACHE_DIR="$CAS_POISON" "$PIONC" test --release --jobs 1 "$WS_TP/tleft" >/dev/null
+POISON_CNT=0
+for sf in "$CAS_POISON"/sig/*.pionstub; do
+  if [ -f "$sf" ] && grep -q 'base_val' "$sf"; then
+    printf 'pub fn broken() -> NonExistentStubType { panic() }\n' > "$sf"
+    POISON_CNT=$((POISON_CNT + 1))
+  fi
+done
+test "$POISON_CNT" -ge 1
+CAS_POISON_TEST="$TMP_DIR/cas_poison_test"
+cp -a "$CAS_POISON" "$CAS_POISON_TEST"
+PION_CACHE_DIR="$CAS_POISON" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/tbin_poison" "$WS_TP/tbin"
+"$TMP_DIR/tbin_poison"
+T_POISON="$(PION_CACHE_DIR="$CAS_POISON_TEST" PION_WS_PAR_MIN_PKG_BYTES=0 "$PIONC" test --deps --release --json --jobs 4 "$WS_TP/tapp")"
+printf '%s' "$T_POISON" | grep -q '"ok":true'
+printf '%s' "$T_POISON" | grep -q '"passed":3'
+
+echo "Contract C (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race, parallel c_sources, err/test/big-anc/test-dag/priv-diag/stub-fallback parity + orphan reap): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B & Contract C)"

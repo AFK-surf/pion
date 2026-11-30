@@ -755,7 +755,7 @@ test "p10c: emit_pion_stub preserves imports, pub/private visibility, and cross-
   assert_true(str_contains(az_stub, "pub val struct Stats"), "stub preserves pub val struct")
   assert_true(str_contains(az_stub, "pub enum Mode"), "stub preserves pub enum")
   assert_true(str_contains(az_stub, "pub let MAX_N : Int = panic()"), "stub preserves pub const")
-  assert_true(str_contains(az_stub, "fn secret_helper(x : Int) -> Int { panic() }"), "stub preserves private fn for E_PRIVATE_SYMBOL")
+  assert_true(str_contains(az_stub, "fn secret_helper() -> Unit { panic() }"), "stub preserves private fn for E_PRIVATE_SYMBOL")
 
   let az_stub_cr = check_source_files_with_imports("analyzer", ["analyzer.pionstub"], [az_stub], [], true)
   assert_true(az_stub_cr.diagnostics.length() == 0, "analyzer stub should typecheck cleanly")
@@ -18067,4 +18067,127 @@ test "strbuf to_bytes take_bytes write_builder types and diagnostics" {
     #|}
   let (ok4, j4, d4) = check_one(bad_verify_borrow)
   assert_true(!ok4 && d4.length() >= 2 && str_contains(j4, "E_VERIFY_BORROW_ESCAPE"), j4)
+}
+
+///|
+test "stub: minimal private stubs preserve E_PRIVATE_SYMBOL and keep reachable private deps" {
+  let dep_src =
+    #|pub struct Box {
+    #|  mut v : Int
+    #|}
+    #|let UNUSED_CONST : Array[Int] = [1, 2, 3]
+    #|let UNUSED_INT : Int = 42
+    #|let PRIV_CB : (Int) -> Int = fn(x : Int) -> Int { x + 1 }
+    #|let REACH_CONST : Int = 7
+    #|let PAT_CONST : Int = 99
+    #|fn unused_fn(xs : Array[Int], m : Map[String, Int]) -> Option[Int] {
+    #|  let _ = xs
+    #|  m.get("k")
+    #|}
+    #|fn unused_gen[T](x : T) -> T {
+    #|  x
+    #|}
+    #|fn Box::unused_method(self : Box, k : String) -> Int {
+    #|  self.v + k.length()
+    #|}
+    #|fn Box::unused_mut_method(mut self : Box, k : Int) -> Int {
+    #|  self.v = self.v + k
+    #|  self.v
+    #|}
+    #|fn reach_helper(x : Int) -> Int {
+    #|  x + REACH_CONST
+    #|}
+    #|fn Box::reach_method(self : Box) -> Int {
+    #|  self.v + 1
+    #|}
+    #|pub fn pad1() -> Int { 1 }
+    #|pub fn pad2() -> Int { 2 }
+    #|pub fn pad3() -> Int { 3 }
+    #|pub fn pad4() -> Int { 4 }
+    #|pub fn gen_use[T](b : Box, x : T) -> Int {
+    #|  let _ = x
+    #|  let n = reach_helper(b.reach_method())
+    #|  match n {
+    #|    PAT_CONST => 1
+    #|    _ => n
+    #|  }
+    #|}
+    #|pub fn def_use(x~ : Int = REACH_CONST) -> Int {
+    #|  x
+    #|}
+  let dep_cr = check_source_files_with_imports("pstub_dep", ["lib.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let stub_txt = emit_pion_stub(dep_cr.pkg)
+  assert_true(stub_txt.length() > 0, "expected non-empty stub")
+  assert_true(
+    str_contains(stub_txt, "fn unused_fn() -> Unit { panic() }"),
+    "unreachable private fn must emit minimal stub: " + stub_txt,
+  )
+  assert_true(
+    str_contains(stub_txt, "fn Box::unused_method() -> Unit { panic() }"),
+    "unreachable private method must emit minimal stub: " + stub_txt,
+  )
+  assert_true(
+    str_contains(stub_txt, "let UNUSED_CONST : Unit = panic()"),
+    "unreachable private const must emit minimal stub: " + stub_txt,
+  )
+  assert_true(
+    str_contains(stub_txt, "fn reach_helper(x : Int) -> Int {") &&
+      str_contains(stub_txt, "fn Box::reach_method(self : Box) -> Int {") &&
+      str_contains(stub_txt, "let REACH_CONST : Int = 7") &&
+      str_contains(stub_txt, "let PAT_CONST : Int = 99"),
+    "reachable private deps (incl. const pattern) must stay intact: " + stub_txt,
+  )
+  let stub_cr = check_source_files_with_imports("pstub_dep", ["pstub_dep.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let full_imp = imported_pkg_new("pstub_dep", dep_cr.tc)
+  let stub_imp = imported_pkg_new("pstub_dep", stub_cr.tc)
+
+  let ok_app =
+    #|import "pstub_dep"
+    #|pub fn main() -> Int {
+    #|  let b = pstub_dep::Box::{ v: 10 }
+    #|  pstub_dep::gen_use(b, "ok") + pstub_dep::def_use()
+    #|}
+  let ok_cr = check_source_files_with_imports("app_ok", ["main.pion"], [ok_app], [stub_imp], true)
+  assert_true(ok_cr.diagnostics.length() == 0, check_result_to_json(ok_cr.diagnostics))
+
+  // Full-source vs minimal-stub diagnostics must match exactly (single E_PRIVATE_SYMBOL,
+  // zero spurious arity/type/method cascading errors, and zero bogus `.pionstub` edits).
+  let bad_cases = [
+    "let _n : Option[Int] = pstub_dep::unused_fn([1], Map([(\"k\", 2)]))",
+    "let b = pstub_dep::Box::{ v: 1 }; let _m : Int = b.unused_method(\"hi\") + 1",
+    "let b = pstub_dep::Box::{ v: 1 }; let _q : Int = pstub_dep::Box::unused_method(b, \"hi\") + 1",
+    "let _t : Int = pstub_dep::UNUSED_CONST.length()",
+    "let _c : Int = pstub_dep::PRIV_CB(3) + 1",
+    "let _p : Int = match 1 { pstub_dep::UNUSED_INT => 1; _ => 0 }",
+    "let _f : (Array[Int], Map[String, Int]) -> Option[Int] = pstub_dep::unused_fn",
+    "let b = pstub_dep::Box::{ v: 1 }; let _u : Int = b.unused_mut_method(1)",
+    "let _g = pstub_dep::unused_gen",
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    let bad_src = "import \"pstub_dep\"\npub fn main() -> Unit {\n  " + bad_cases[bi] + "\n}\n"
+    let full_bad = check_source_files_with_imports("app_full_" + bi.to_string(), ["main.pion"], [bad_src], [full_imp], true)
+    let stub_bad = check_source_files_with_imports("app_stub_" + bi.to_string(), ["main.pion"], [bad_src], [stub_imp], true)
+    let fj = check_result_to_json(full_bad.diagnostics)
+    let sj = check_result_to_json(stub_bad.diagnostics)
+    assert_true(
+      full_bad.diagnostics.length() == 1 && full_bad.diagnostics[0].code == "E_PRIVATE_SYMBOL",
+      "full-source case " + bi.to_string() + " must emit single E_PRIVATE_SYMBOL: " + fj,
+    )
+    assert_true(
+      stub_bad.diagnostics.length() == 1 && stub_bad.diagnostics[0].code == "E_PRIVATE_SYMBOL",
+      "stub case " + bi.to_string() + " must emit single E_PRIVATE_SYMBOL: " + sj,
+    )
+    assert_eq(stub_bad.diagnostics[0].message, full_bad.diagnostics[0].message)
+    assert_eq(stub_bad.diagnostics[0].expected, full_bad.diagnostics[0].expected)
+    assert_eq(stub_bad.diagnostics[0].found, full_bad.diagnostics[0].found)
+    assert_eq(stub_bad.diagnostics[0].fixit, full_bad.diagnostics[0].fixit)
+    assert_true(
+      !str_contains(sj, ".pionstub"),
+      "stub diagnostic must never emit bogus .pionstub edit: " + sj,
+    )
+    bi = bi + 1
+  }
 }
