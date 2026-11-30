@@ -1577,3 +1577,334 @@ test "mono_canon_edge_soundness_regressions" {
   assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array_0L13_medge__FlatPt("), ssa)
   assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array__ZTInt_ZSInt_ZE("), ssa)
 }
+
+///|
+test "mono_canon_same_array_swap_and_shift_soundness" {
+  let src =
+    #|struct DeepX { s : String, n : Int }
+    #|struct DeepY { n : Int, s : String, xs : Array[Int] }
+    #|
+    #|fn swap_same[T](xs : Array[T], i : Int, j : Int) -> Unit {
+    #|  let t = xs[i]
+    #|  xs[i] = xs[j]
+    #|  xs[j] = t
+    #|}
+    #|
+    #|fn shift_remove[T](xs : Array[T], i : Int) -> T {
+    #|  let n = xs.length()
+    #|  let v = xs[i]
+    #|  let mut j = i
+    #|  while j + 1 < n {
+    #|    xs[j] = xs[j + 1]
+    #|    j = j + 1
+    #|  }
+    #|  let _ = xs.pop()
+    #|  v
+    #|}
+    #|
+    #|fn sort_via_swap[T](xs : Array[T], cmp : (T, T) -> Int) -> Unit {
+    #|  if xs.length() >= 2 && cmp(xs[0], xs[1]) > 0 {
+    #|    swap_same(xs, 0, 1)
+    #|  }
+    #|}
+    #|
+    #|fn neg_call_between[T](xs : Array[T], cb : (Array[T]) -> Unit) -> Unit {
+    #|  let t = xs[0]
+    #|  cb(xs)
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_rebind_arr[T](xs0 : Array[T], ys : Array[T]) -> Unit {
+    #|  let mut xs = xs0
+    #|  let t = xs[0]
+    #|  xs = ys
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_shadow_arr[T](xs : Array[T], ys : Array[T]) -> Unit {
+    #|  let t = xs[0]
+    #|  let xs = ys
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_diff_arr[T](xs : Array[T], ys : Array[T]) -> Unit {
+    #|  xs[0] = ys[0]
+    #|}
+    #|
+    #|fn neg_cross_if[T](xs : Array[T], flag : Bool) -> Unit {
+    #|  let t = xs[0]
+    #|  if flag {
+    #|    xs[1] = t
+    #|  }
+    #|}
+    #|
+    #|fn neg_mut_elem[T](xs : Array[T], extra : T) -> Unit {
+    #|  let mut t = xs[0]
+    #|  t = extra
+    #|  xs[1] = t
+    #|}
+    #|
+    #|fn neg_other_store[T](xs : Array[T], mat : Array[Array[T]]) -> Unit {
+    #|  let t = xs[0]
+    #|  xs[0] = xs[1]
+    #|  mat[0] = xs
+    #|  xs[1] = t
+    #|}
+    #|
+    #|pub fn run_same_arr() -> Int {
+    #|  let ax : Array[DeepX] = [DeepX::{ s: "a", n: 1 }, DeepX::{ s: "b", n: 2 }]
+    #|  let ay : Array[DeepY] = [DeepY::{ n: 1, s: "x", xs: [1] }, DeepY::{ n: 2, s: "y", xs: [2] }]
+    #|  let as_ : Array[String] = ["p", "q"]
+    #|  let ab : Array[Bytes] = [Bytes::new(1), Bytes::new(2)]
+    #|  sort_via_swap(ax, fn(a : DeepX, b : DeepX) -> Int { a.n - b.n })
+    #|  sort_via_swap(ay, fn(a : DeepY, b : DeepY) -> Int { a.n - b.n })
+    #|  sort_via_swap(as_, fn(a : String, b : String) -> Int { a.length() - b.length() })
+    #|  sort_via_swap(ab, fn(a : Bytes, b : Bytes) -> Int { a.length() - b.length() })
+    #|  let _ = shift_remove(ax, 0)
+    #|  let _ = shift_remove(ay, 0)
+    #|  let _ = shift_remove(as_, 0)
+    #|  let _ = shift_remove(ab, 0)
+    #|  neg_call_between(ax, fn(_ : Array[DeepX]) -> Unit { () })
+    #|  neg_call_between(ay, fn(_ : Array[DeepY]) -> Unit { () })
+    #|  neg_rebind_arr(ax, ax)
+    #|  neg_rebind_arr(ay, ay)
+    #|  neg_shadow_arr(ax, ax)
+    #|  neg_shadow_arr(ay, ay)
+    #|  neg_diff_arr(ax, ax)
+    #|  neg_diff_arr(ay, ay)
+    #|  neg_cross_if(ax, true)
+    #|  neg_cross_if(ay, true)
+    #|  neg_mut_elem(ax, DeepX::{ s: "z", n: 9 })
+    #|  neg_mut_elem(ay, DeepY::{ n: 9, s: "z", xs: [9] })
+    #|  let mx : Array[Array[DeepX]] = [ax]
+    #|  let my : Array[Array[DeepY]] = [ay]
+    #|  neg_other_store(ax, mx)
+    #|  neg_other_store(ay, my)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("msame", ["msame.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let ssa_plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  assert_eq(ssa, ssa_plain)
+  // Positive: swap_same, shift_remove, and sort_via_swap canonicalize to `_ZO` & `_ZD`
+  // (with `_ZO` calling polymorphic `$pion_fn_swap_same` directly) and emit no concrete copies.
+  assert_true(ssa.contains("function l $pion_fn_swap_same__mono__ZD("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_0L12_msame__DeepY("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_String("), ssa)
+  assert_true(!ssa.contains("swap_same__mono_Bytes("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_shift_remove__mono__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_shift_remove__mono__ZD("), ssa)
+  assert_true(!ssa.contains("shift_remove__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("shift_remove__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_sort_via_swap__mono__ZO("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_sort_via_swap__mono__ZD("), ssa)
+  assert_true(!ssa.contains("sort_via_swap__mono_0L12_msame__DeepX("), ssa)
+  assert_true(!ssa.contains("sort_via_swap__mono_0L12_msame__DeepY("), ssa)
+
+  // Negative controls: call between load & store, array rebind/shadow, different array,
+  // cross-branch write, mutated local, and intervening store into another array must all stay concrete.
+  assert_true(ssa.contains("function l $pion_fn_neg_call_between__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_call_between__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_rebind_arr__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_rebind_arr__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_shadow_arr__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_shadow_arr__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_diff_arr__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_diff_arr__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_cross_if__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_cross_if__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_mut_elem__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_mut_elem__mono_0L12_msame__DeepY("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_other_store__mono_0L12_msame__DeepX("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_neg_other_store__mono_0L12_msame__DeepY("), ssa)
+}
+
+///|
+test "mono_canon_same_array_direct_stmt_loops_and_stale_guard" {
+  let src =
+    #|struct DeepX { s : String, n : Int }
+    #|struct DeepY { n : Int, s : String, xs : Array[Int] }
+    #|val struct Pair { x : Int, y : Int }
+    #|enum Pe { Pa(Int), Pb(Int, Int) }
+    #|struct Ctr { mut i : Int, mut swaps : Int }
+    #|
+    #|fn rotate_pod_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let p = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Pair::{ x: n, y: n }
+    #|  } else {
+    #|    Pair::{ x: 0, y: 0 }
+    #|  }
+    #|  p.x
+    #|}
+    #|
+    #|fn rotate_enum_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let e = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Pe::Pb(n, n)
+    #|  } else {
+    #|    Pe::Pa(0)
+    #|  }
+    #|  match e {
+    #|    Pe::Pa(a) => a
+    #|    Pe::Pb(a, _) => a
+    #|  }
+    #|}
+    #|
+    #|fn rotate_opt_branch[T](xs : Array[T], n : Int) -> Int {
+    #|  let o : Option[Int] = if n > 0 {
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    Some(n)
+    #|  } else {
+    #|    None
+    #|  }
+    #|  match o {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn sift_sq_reuse[T](xs : Array[T], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    let t = xs[0]
+    #|    xs[0] = xs[1]
+    #|    xs[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|fn bubble_fp_eret[T](xs : Array[T], c : Ctr, n : Int) -> Int {
+    #|  while c.i + 1 < n {
+    #|    if c.swaps > 100 {
+    #|      return 1
+    #|    }
+    #|    let t = xs[c.i]
+    #|    xs[c.i] = xs[c.i + 1]
+    #|    xs[c.i + 1] = t
+    #|    c.i = c.i + 1
+    #|    c.swaps = c.swaps + 1
+    #|  }
+    #|  0
+    #|}
+    #|
+    #|fn tco_swap[T](xs : Array[T], n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    return 0
+    #|  }
+    #|  let t = xs[0]
+    #|  xs[0] = xs[1]
+    #|  xs[1] = t
+    #|  tco_swap(xs, n - 1)
+    #|}
+    #|
+    #|pub fn u1_sq_rebind(xs : Array[DeepY], ys : Array[DeepY], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  let mut a = xs
+    #|  let t = a[0]
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    a = ys
+    #|    a[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|pub fn u2_fp_rebind(xs : Array[DeepY], ys : Array[DeepY], c : Ctr, n : Int) -> Int {
+    #|  let mut a = xs
+    #|  let t = a[0]
+    #|  while c.i + 1 < n {
+    #|    if c.swaps > 100 {
+    #|      return 1
+    #|    }
+    #|    a = ys
+    #|    a[1] = t
+    #|    c.i = c.i + 1
+    #|    c.swaps = c.swaps + 1
+    #|  }
+    #|  0
+    #|}
+    #|
+    #|pub fn u3_sq_shadow(xs : Array[DeepY], ys : Array[DeepY], n : Int) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut v = 1.0
+    #|  let mut k = 0
+    #|  let t = xs[0]
+    #|  while k < n {
+    #|    acc = acc + v * v
+    #|    let t = ys[0]
+    #|    xs[1] = t
+    #|    v = v + 1.0
+    #|    acc = acc + v * v
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|
+    #|pub fn run_direct_loops() -> Int {
+    #|  let ax = [DeepX::{ s: "a", n: 1 }, DeepX::{ s: "b", n: 2 }]
+    #|  let ay = [DeepY::{ n: 1, s: "x", xs: [1] }, DeepY::{ n: 2, s: "y", xs: [2] }]
+    #|  let _ = rotate_pod_branch(ax, 1)
+    #|  let _ = rotate_pod_branch(ay, 1)
+    #|  let _ = rotate_enum_branch(ax, 1)
+    #|  let _ = rotate_enum_branch(ay, 1)
+    #|  let _ = rotate_opt_branch(ax, 1)
+    #|  let _ = rotate_opt_branch(ay, 1)
+    #|  let _ = sift_sq_reuse(ax, 2)
+    #|  let _ = sift_sq_reuse(ay, 2)
+    #|  let _ = bubble_fp_eret(ax, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = bubble_fp_eret(ay, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = tco_swap(ax, 2)
+    #|  let _ = tco_swap(ay, 2)
+    #|  let _ = u1_sq_rebind(ay, ay, 1)
+    #|  let _ = u2_fp_rebind(ay, ay, Ctr::{ i: 0, swaps: 0 }, 2)
+    #|  let _ = u3_sq_shadow(ay, ay, 1)
+    #|  0
+    #|}
+    #|
+  let cr = check_source_files_full("mdirect", ["mdirect.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+
+  // All 6 generic direct-statement-loop paths canonicalize cleanly under `_ZD` without ICE.
+  assert_true(ssa.contains("function w $pion_fn_rotate_pod_branch__mono__ZD("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_rotate_enum_branch__mono__ZD("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_rotate_opt_branch__mono__ZD("), ssa)
+  assert_true(ssa.contains("function d $pion_fn_sift_sq_reuse__mono__ZD("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_bubble_fp_eret__mono__ZD("), ssa)
+  assert_true(ssa.contains("function w $pion_fn_tco_swap__mono__ZD("), ssa)
+
+  // All 3 non-generic loop stale-map soundness cases must preserve concrete adopt_if_frozen.
+  let u1_body = qso_extract_fn(ssa, "$pion_fn_u1_sq_rebind")
+  let u2_body = qso_extract_fn(ssa, "$pion_fn_u2_fp_rebind")
+  let u3_body = qso_extract_fn(ssa, "$pion_fn_u3_sq_shadow")
+  assert_true(u1_body.contains("call $pion_freeze_st_") && u1_body.contains("@adopt_fz_"), u1_body)
+  assert_true(u2_body.contains("call $pion_freeze_st_") && u2_body.contains("@adopt_fz_"), u2_body)
+  assert_true(u3_body.contains("call $pion_freeze_st_") && u3_body.contains("@adopt_fz_"), u3_body)
+}
