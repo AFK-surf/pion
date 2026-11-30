@@ -28,6 +28,7 @@ static struct {
 } *pm;                 /* parallel move constructed (grows) */
 static int npm;        /* size of pm */
 static int loop;       /* current loop level */
+static int hascall;    /* current block contains a call */
 
 static uint stmov;     /* stats: added moves */
 static uint stblk;     /* stats: added blocks */
@@ -39,12 +40,17 @@ hint(int t)
 }
 
 static void
-sethint(int t, int r)
+sethint0(int t, int r, int strict)
 {
 	Tmp *p;
+	int av;
 
 	p = &tmp[phicls(t, tmp)];
-	if (p->hint.r == -1 || p->hint.w < loop) {
+	av = (p->hint.m & BIT(r)) != 0;
+	if (av && (strict || hascall))
+		return;
+	if (p->hint.r == -1 || p->hint.w < loop
+	|| (!av && p->hint.w == loop && (p->hint.m & BIT(p->hint.r)) != 0)) {
 		p->hint.r = r;
 		p->hint.w = loop;
 		tmp[t].visit = -1;
@@ -144,10 +150,11 @@ ralloctry(RMap *m, int t, int try)
 	}
 Found:
 	radd(m, t, r);
-	sethint(t, r);
+	sethint0(t, r, 0);
 	tmp[t].visit = r;
 	h = *hint(t);
-	if (h != -1 && h != r)
+	if (h != -1 && h != r
+	&& (!hascall || (tmp[phicls(t, tmp)].hint.m & BIT(h)) == 0))
 		m->w[h] = t;
 	return TMP(r);
 }
@@ -395,7 +402,7 @@ doblk(Blk *b, RMap *cur)
 			}
 			if (isreg(i->to))
 			if (rtype(i->arg[0]) == RTmp)
-				sethint(i->arg[0].val, i->to.val);
+				sethint0(i->arg[0].val, i->to.val, 1);
 			/* fall through */
 		default:
 			if (!req(i->to, R)) {
@@ -670,6 +677,7 @@ rega(Fn *fn)
 	bsinit(cur.b, fn->ntmp);
 
 	loop = 0;
+	hascall = 0;
 	for (t=0; t<fn->ntmp; t++) {
 		tmp[t].hint.r = t < Tmp0 ? t : -1;
 		tmp[t].hint.w = loop;
@@ -683,7 +691,7 @@ rega(Fn *fn)
 			break;
 		else {
 			assert(rtype(i->to) == RTmp);
-			sethint(i->to.val, i->arg[0].val);
+			sethint0(i->to.val, i->arg[0].val, 1);
 		}
 
 	/* 2. assign registers */
@@ -691,6 +699,7 @@ rega(Fn *fn)
 		b = *bp;
 		n = b->id;
 		loop = b->loop;
+		hascall = b->hascall;
 		/* Seed visit registers from the hottest already-allocated
 		 * successor so end[b] aligns directly with beg[s].
 		 * Priority: higher loop depth > call-free block > fall-through. */

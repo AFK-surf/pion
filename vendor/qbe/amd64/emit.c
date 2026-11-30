@@ -1100,7 +1100,6 @@ winabi_prologue(Fn *fn, E *e)
 	f = e->f;
 	if (e->framed && win_seh)
 		fprintf(f, "\t.seh_proc %s\n", fn->name);
-	fputs("\tendbr64\n", f);
 	if (fn->vararg) {
 		fprintf(f, "\tmovq %%rcx, 0x8(%%rsp)\n");
 		fprintf(f, "\tmovq %%rdx, 0x10(%%rsp)\n");
