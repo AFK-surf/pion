@@ -8189,7 +8189,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
       let mut p3 = -1
       let mut j = 0
       while j < n {
-        if str_code_at(rest, j) == 124 {
+        if rest.code_unit_at(j) == 124 {
           if p1 < 0 {
             p1 = j
           } else if p2 < 0 {
@@ -8212,7 +8212,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
         let mut has_arg_call = false
         let mut fk = 0
         while fk < flags.length() {
-          let c = str_code_at(flags, fk)
+          let c = flags.code_unit_at(fk)
           if c == 70 {
             writes_any = true
           } else if c == 65 {
@@ -8586,35 +8586,35 @@ fn xpkg_sym_has_priv_method(view : XpkgSymView, mname : String) -> Bool {
     None =>
       match view.tc {
         Some(tc) => {
-          let mut i = 0
-          while i < tc.method_names.length() {
-            match tc.methods.get(tc.method_names[i]) {
-              Some(mi) =>
-                if mi.decl.name == mname &&
-                  (!mi.decl.is_pub || mi.decl.type_params.length() > 0) {
-                  return true
-                }
-              None => ()
-            }
-            i = i + 1
-          }
-          let mut ii = 0
-          while ii < tc.impl_keys.length() {
-            match tc.impls.get(tc.impl_keys[ii]) {
-              Some(imp) => {
-                let mut mi = 0
-                while mi < imp.decl.methods.length() {
-                  if imp.decl.methods[mi].name == mname {
-                    return true
+          if !tc.xpkg_priv_methods_ready {
+            let mut i = 0
+            while i < tc.method_names.length() {
+              match tc.methods.get(tc.method_names[i]) {
+                Some(mi) =>
+                  if !mi.decl.is_pub || mi.decl.type_params.length() > 0 {
+                    tc.xpkg_priv_methods.set(mi.decl.name, true)
                   }
-                  mi = mi + 1
-                }
+                None => ()
               }
-              None => ()
+              i = i + 1
             }
-            ii = ii + 1
+            let mut ii = 0
+            while ii < tc.impl_keys.length() {
+              match tc.impls.get(tc.impl_keys[ii]) {
+                Some(imp) => {
+                  let mut mi = 0
+                  while mi < imp.decl.methods.length() {
+                    tc.xpkg_priv_methods.set(imp.decl.methods[mi].name, true)
+                    mi = mi + 1
+                  }
+                }
+                None => ()
+              }
+              ii = ii + 1
+            }
+            tc.xpkg_priv_methods_ready = true
           }
-          false
+          tc.xpkg_priv_methods.contains(mname)
         }
         None => true
       }
@@ -9113,11 +9113,47 @@ pub fn xpkg_fn_is_inlinable_priv_leaf(syms : XpkgPubSyms, fd : FnDecl) -> Bool {
 }
 
 ///|
+pub fn xpkg_fn_inline_cost_tc(
+  tc : TypeChecker,
+  fd : FnDecl,
+  self_key : String,
+  is_opt_res : Bool,
+) -> Int {
+  let ckey = if is_opt_res { "1:" + self_key } else { "0:" + self_key }
+  match tc.xpkg_inl_cost_cache.get(ckey) {
+    Some(c) => c
+    None => {
+      let c = qbe_stmts_inline_cost_in(
+        fd.body,
+        self_key,
+        false,
+        if is_opt_res { 1 } else { 0 },
+      )
+      tc.xpkg_inl_cost_cache.set(ckey, c)
+      c
+    }
+  }
+}
+
+///|
 pub fn xpkg_fn_is_inlinable_priv_leaf_tc(tc : TypeChecker, fd : FnDecl) -> Bool {
-  xpkg_fn_is_inlinable_priv_leaf_view(
-    XpkgSymView::{ pkg_syms: None, tc: Some(tc) },
-    fd,
-  )
+  if fd.is_pub ||
+    fd.receiver_type != "" ||
+    fd.type_params.length() != 0 ||
+    fd.body.length() == 0 {
+    return false
+  }
+  match tc.xpkg_priv_inl_cache.get(fd.name) {
+    Some(v) => v
+    None => {
+      let v = xpkg_fn_is_inlinable_priv_leaf_view(
+        XpkgSymView::{ pkg_syms: None, tc: Some(tc) },
+        fd,
+      )
+      tc.xpkg_priv_inl_cache.set(fd.name, v)
+      v
+    }
+  }
 }
 
 ///|
@@ -9174,7 +9210,10 @@ fn xpkg_fn_is_inlinable_view(view : XpkgSymView, fd : FnDecl) -> Bool {
     22
   }
   let allow_loops = if is_opt_res { 1 } else { 0 }
-  let cost = qbe_stmts_inline_cost_in(fd.body, self_key, false, allow_loops)
+  let cost = match view.tc {
+    Some(tc) => xpkg_fn_inline_cost_tc(tc, fd, self_key, is_opt_res)
+    None => qbe_stmts_inline_cost_in(fd.body, self_key, false, allow_loops)
+  }
   if cost < 0 || cost > max_cost {
     return false
   }
@@ -9191,10 +9230,25 @@ pub fn xpkg_fn_is_inlinable(syms : XpkgPubSyms, fd : FnDecl) -> Bool {
 
 ///|
 pub fn xpkg_fn_is_inlinable_tc(tc : TypeChecker, fd : FnDecl) -> Bool {
-  xpkg_fn_is_inlinable_view(
-    XpkgSymView::{ pkg_syms: None, tc: Some(tc) },
-    fd,
-  )
+  if !fd.is_pub || fd.type_params.length() != 0 || fd.body.length() == 0 {
+    return false
+  }
+  let key = if fd.receiver_type != "" {
+    fd.receiver_type + "::" + fd.name
+  } else {
+    fd.name
+  }
+  match tc.xpkg_pub_inl_cache.get(key) {
+    Some(v) => v
+    None => {
+      let v = xpkg_fn_is_inlinable_view(
+        XpkgSymView::{ pkg_syms: None, tc: Some(tc) },
+        fd,
+      )
+      tc.xpkg_pub_inl_cache.set(key, v)
+      v
+    }
+  }
 }
 
 ///|
@@ -9215,11 +9269,11 @@ fn stub_write_str_escaped(sb : StringBuilder, s : String) -> Unit {
   let len = s.length()
   let mut i = 0
   while i < len {
-    let ch = str_code_at(s, i)
+    let ch = s.code_unit_at(i)
     if ch >= 0x80 {
       // Copy the whole non-ASCII UTF-8 run unchanged (never slice byte-by-byte).
       let mut j = i + 1
-      while j < len && str_code_at(s, j) >= 0x80 {
+      while j < len && s.code_unit_at(j) >= 0x80 {
         j = j + 1
       }
       sb_write_range(sb, s, i, j)
@@ -10630,7 +10684,7 @@ fn sig_is_digits(s : String) -> Bool {
   }
   let mut i = 0
   while i < s.length() {
-    let ch = str_code_at(s, i)
+    let ch = s.code_unit_at(i)
     if ch < 48 || ch > 57 {
       return false
     }
@@ -10644,7 +10698,7 @@ fn sig_parse_nonneg_int(s : String) -> Int {
   let mut v = 0
   let mut i = 0
   while i < s.length() {
-    let ch = str_code_at(s, i)
+    let ch = s.code_unit_at(i)
     if ch >= 48 && ch <= 57 {
       v = v * 10 + (ch - 48)
     } else {
@@ -10678,7 +10732,7 @@ fn sig_parse_call_desc(raw : String) -> SigCallDesc {
     let mut qs = q_i + 1
     let mut qi = qs
     while qi <= raw.length() {
-      if qi == raw.length() || str_code_at(raw, qi) == 63 {
+      if qi == raw.length() || raw.code_unit_at(qi) == 63 {
         if qi > qs {
           let part = slice_str(raw, qs, qi)
           let eq_i = sig_find_char(part, 61, 0)
@@ -10708,7 +10762,7 @@ fn sig_parse_call_desc(raw : String) -> SigCallDesc {
   let mut start = semi + 1
   let mut i = start
   while i < rest.length() {
-    if str_code_at(rest, i) == 59 {
+    if rest.code_unit_at(i) == 59 {
       if i > start {
         named.push(slice_str(rest, start, i))
       }
@@ -10840,7 +10894,7 @@ fn sig_split_csv(s : String) -> Array[String] {
   let mut start = 0
   let mut i = 0
   while i < s.length() {
-    if str_code_at(s, i) == 44 {
+    if s.code_unit_at(i) == 44 {
       if i > start {
         out.push(slice_str(s, start, i))
       }
@@ -10858,7 +10912,7 @@ fn sig_split_csv(s : String) -> Array[String] {
 fn sig_find_char(s : String, ch : Int, from : Int) -> Int {
   let mut i = from
   while i < s.length() {
-    if str_code_at(s, i) == ch {
+    if s.code_unit_at(i) == ch {
       return i
     }
     i = i + 1
@@ -10916,7 +10970,7 @@ fn sig_find_const_cycle_dfs(
 fn sig_scan_ident_end(s : String, start : Int) -> Int {
   let mut i = start
   while i < s.length() {
-    let ch = str_code_at(s, i)
+    let ch = s.code_unit_at(i)
     if (ch >= 65 && ch <= 90) ||
       (ch >= 97 && ch <= 122) ||
       (ch >= 48 && ch <= 57) ||
@@ -10973,7 +11027,7 @@ fn sig_ctor_query_is_ambig(
 ) -> Bool {
   let key = slice_str(cname, 6, cname.length())
   let sep = sig_find_char(key, 58, 0)
-  if sep > 0 && sep + 2 < key.length() && str_code_at(key, sep + 1) == 58 {
+  if sep > 0 && sep + 2 < key.length() && key.code_unit_at(sep + 1) == 58 {
     let qual = slice_str(key, 0, sep)
     if local_enums.contains(qual) {
       local_enum_qual_variants.contains(key) || !fn_key_idx.contains(key)
@@ -11631,7 +11685,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
             if lb >= 0 && rb > lb {
               let mut pos = lb + 1
               while pos < rb {
-                while pos < rb && (str_code_at(s, pos) == 32 || str_code_at(s, pos) == 59) {
+                while pos < rb && (s.code_unit_at(pos) == 32 || s.code_unit_at(pos) == 59) {
                   pos = pos + 1
                 }
                 if pos >= rb {
@@ -11664,7 +11718,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
             if lbr >= send && rbr > lbr && rbr < lb {
               let mut tp = lbr + 1
               while tp < rbr {
-                let c = str_code_at(s, tp)
+                let c = s.code_unit_at(tp)
                 if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
                   let te = sig_scan_ident_end(s, tp)
                   if te > tp {
@@ -11683,7 +11737,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
           if lb >= 0 && rb > lb {
             let mut pos = lb + 1
             while pos < rb {
-              while pos < rb && (str_code_at(s, pos) == 32 || str_code_at(s, pos) == 59) {
+              while pos < rb && (s.code_unit_at(pos) == 32 || s.code_unit_at(pos) == 59) {
                 pos = pos + 1
               }
               if pos >= rb {
@@ -11703,11 +11757,11 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                 let mut scan = fend
                 let mut has_fn_ty = false
                 while scan < seg_end {
-                  if scan + 1 < seg_end && str_code_at(s, scan) == 45 && str_code_at(s, scan + 1) == 62 {
+                  if scan + 1 < seg_end && s.code_unit_at(scan) == 45 && s.code_unit_at(scan + 1) == 62 {
                     has_fn_ty = true
                     break
                   }
-                  let c = str_code_at(s, scan)
+                  let c = s.code_unit_at(scan)
                   if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
                     let id_end = sig_scan_ident_end(s, scan)
                     if id_end > scan {
@@ -11743,7 +11797,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
           if lb >= 0 && rb > lb {
             let mut pos = lb + 1
             while pos < rb {
-              while pos < rb && (str_code_at(s, pos) == 32 || str_code_at(s, pos) == 59) {
+              while pos < rb && (s.code_unit_at(pos) == 32 || s.code_unit_at(pos) == 59) {
                 pos = pos + 1
               }
               if pos >= rb {
@@ -11826,7 +11880,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                 }
                 // If `Type::method`, index under `.method` for instance method calls
                 let sep = sig_find_char(fkey, 58, 0)
-                if sep > 0 && sep + 2 < fkey.length() && str_code_at(fkey, sep + 1) == 58 {
+                if sep > 0 && sep + 2 < fkey.length() && fkey.code_unit_at(sep + 1) == 58 {
                   let mk = "." + slice_str(fkey, sep + 2, fkey.length())
                   match method_name_to_idxs.get(mk) {
                     Some(arr) => arr.push(idx)
@@ -11998,7 +12052,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                   fn_called_params.push(Map([]))
                   fn_fwd_edges.push([])
                   let sep = sig_find_char(fkey, 58, 0)
-                  if sep > 0 && sep + 2 < fkey.length() && str_code_at(fkey, sep + 1) == 58 {
+                  if sep > 0 && sep + 2 < fkey.length() && fkey.code_unit_at(sep + 1) == 58 {
                     let mk = "." + slice_str(fkey, sep + 2, fkey.length())
                     match method_name_to_idxs.get(mk) {
                       Some(arr) => arr.push(nidx)
@@ -12186,7 +12240,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                   None => fdef_by_fn.set(fkey, [didx])
                 }
                 let sep = sig_find_char(fkey, 58, 0)
-                if sep > 0 && sep + 2 < fkey.length() && str_code_at(fkey, sep + 1) == 58 {
+                if sep > 0 && sep + 2 < fkey.length() && fkey.code_unit_at(sep + 1) == 58 {
                   let mk = "." + slice_str(fkey, sep + 2, fkey.length())
                   match fdef_by_method.get(mk) {
                     Some(arr) => arr.push(didx)
@@ -13408,7 +13462,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
             let mut tilde = -1
             let mut ti = rest.length() - 1
             while ti >= 0 {
-              if str_code_at(rest, ti) == 126 {
+              if rest.code_unit_at(ti) == 126 {
                 tilde = ti
                 break
               }
@@ -13852,7 +13906,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                 let mut tilde = -1
                 let mut ti = rest.length() - 1
                 while ti >= 0 {
-                  if str_code_at(rest, ti) == 126 {
+                  if rest.code_unit_at(ti) == 126 {
                     tilde = ti
                     break
                   }
@@ -13942,7 +13996,7 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
                       let mut tilde = -1
                       let mut ti = rest.length() - 1
                       while ti >= 0 {
-                        if str_code_at(rest, ti) == 126 {
+                        if rest.code_unit_at(ti) == 126 {
                           tilde = ti
                           break
                         }
@@ -15718,7 +15772,7 @@ fn sig_demand_split_retp(rest : String) -> (String, String) {
 ///|
 fn sig_demand_bare_method_of(fn_key : String) -> String {
   let sep = sig_find_char(fn_key, 58, 0)
-  if sep > 0 && sep + 2 < fn_key.length() && str_code_at(fn_key, sep + 1) == 58 {
+  if sep > 0 && sep + 2 < fn_key.length() && fn_key.code_unit_at(sep + 1) == 58 {
     "." + slice_str(fn_key, sep + 2, fn_key.length())
   } else {
     ""
@@ -15914,7 +15968,7 @@ fn sig_demand_const_aux_owner(line : String) -> String {
 fn sig_demand_find_last_char(s : String, ch : Int) -> Int {
   let mut i = s.length() - 1
   while i >= 0 {
-    if str_code_at(s, i) == ch {
+    if s.code_unit_at(i) == ch {
       return i
     }
     i = i - 1
@@ -16824,7 +16878,7 @@ fn sig_demand_register_local_fn(
     None => fn_by_key.set(fkey, [idx])
   }
   let sep = sig_find_char(fkey, 58, 0)
-  if sep > 0 && sep + 2 < fkey.length() && str_code_at(fkey, sep + 1) == 58 {
+  if sep > 0 && sep + 2 < fkey.length() && fkey.code_unit_at(sep + 1) == 58 {
     let mk = "." + slice_str(fkey, sep + 2, fkey.length())
     match method_by_bare.get(mk) {
       Some(arr) => arr.push(idx)
@@ -18147,7 +18201,7 @@ fn sig_const_rows_without_calls(file_sigs : Array[String]) -> Option[Array[Strin
         }
         let mut k = 6
         while k < line.length() {
-          let ch = str_code_at(line, k)
+          let ch = line.code_unit_at(k)
           if ch < 32 || ch >= 127 {
             return None
           }
@@ -18313,7 +18367,7 @@ fn split_lines(s : String) -> Array[String] {
   let mut start = 0
   let mut i = 0
   while i < len {
-    if str_code_at(s, i) == 10 {
+    if s.code_unit_at(i) == 10 {
       out.push(slice_str(s, start, i))
       start = i + 1
     }
@@ -18332,7 +18386,7 @@ fn starts_with_str(s : String, prefix : String) -> Bool {
   }
   let mut i = 0
   while i < prefix.length() {
-    if str_code_at(s, i) != str_code_at(prefix, i) {
+    if s.code_unit_at(i) != prefix.code_unit_at(i) {
       return false
     }
     i = i + 1
@@ -18345,9 +18399,9 @@ fn extract_sig_name(line : String, start_idx : Int) -> String {
   let mut i = start_idx
   let len = line.length()
   while i < len {
-    let ch = str_code_at(line, i)
+    let ch = line.code_unit_at(i)
     if ch == 32 || ch == 40 || ch == 91 || ch == 58 {
-      if ch == 58 && i + 1 < len && str_code_at(line, i + 1) == 58 {
+      if ch == 58 && i + 1 < len && line.code_unit_at(i + 1) == 58 {
         i = i + 2
         continue
       }
@@ -18381,10 +18435,10 @@ fn sig_fn_name_offset(line : String) -> Int {
 fn extract_impl_sig_name(line : String) -> String {
   let len = line.length()
   let mut pos = 4
-  if pos < len && str_code_at(line, pos) == 91 {
+  if pos < len && line.code_unit_at(pos) == 91 {
     let mut depth = 0
     while pos < len {
-      let ch = str_code_at(line, pos)
+      let ch = line.code_unit_at(pos)
       if ch == 91 {
         depth = depth + 1
       } else if ch == 93 {
@@ -18397,7 +18451,7 @@ fn extract_impl_sig_name(line : String) -> String {
       pos = pos + 1
     }
   }
-  while pos < len && str_code_at(line, pos) == 32 {
+  while pos < len && line.code_unit_at(pos) == 32 {
     pos = pos + 1
   }
   let trait_name = extract_sig_name(line, pos)
@@ -18406,7 +18460,7 @@ fn extract_impl_sig_name(line : String) -> String {
     let target_start = pos + 5
     let mut end = target_start
     while end < len {
-      let ch = str_code_at(line, end)
+      let ch = line.code_unit_at(end)
       if ch == 32 || ch == 91 {
         break
       }
@@ -18518,7 +18572,7 @@ pub fn sig_hash_hex(text : String) -> String {
   let len = text.length()
   let mut i = 0
   while i < len {
-    let ch = str_code_at(text, i).to_int64()
+    let ch = text.code_unit_at(i).to_int64()
     h = (h ^ ch) * prime
     i = i + 1
   }
