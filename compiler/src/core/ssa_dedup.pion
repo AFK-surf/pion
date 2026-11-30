@@ -245,13 +245,29 @@ fn sd_is_valid_param_name(tok : String) -> Bool {
 
 ///|
 fn sd_is_standalone_linkage_line(s : String, line_start : Int, line_end : Int) -> Bool {
-  let cend = sd_strip_comment_end(s, line_start, line_end)
   let mut ts = line_start
-  while ts < cend && irc_is_ws(s.code_unit_at(ts)) {
+  while ts < line_end {
+    let c = s.code_unit_at(ts)
+    if c != 32 && c != 9 && c != 13 {
+      break
+    }
     ts = ts + 1
   }
+  if ts >= line_end {
+    return false
+  }
+  let c0 = s.code_unit_at(ts)
+  // Only `export`, `thread`, `common`, `section` can start a standalone linkage line.
+  if c0 != 101 && c0 != 116 && c0 != 99 && c0 != 115 {
+    return false
+  }
+  let cend = sd_strip_comment_end(s, ts, line_end)
   let mut te = cend
-  while te > ts && irc_is_ws(s.code_unit_at(te - 1)) {
+  while te > ts {
+    let c = s.code_unit_at(te - 1)
+    if c != 32 && c != 9 && c != 13 {
+      break
+    }
     te = te - 1
   }
   if te <= ts {
@@ -523,7 +539,7 @@ fn sd_bucket_key(
 ) -> Int64 {
   let mut h : Int64 = 1469598103934665603L
   h = sd_fnv_mix_str(h, ret_abi)
-  h = sd_fnv_mix_byte(h, param_tys.length())
+  h = (h ^ param_tys.length().to_int64()) * 1099511628211L
   let mut pi = 0
   while pi < param_tys.length() {
     h = sd_fnv_mix_str(h, param_tys[pi])
@@ -555,51 +571,72 @@ fn sd_bucket_key(
       eol
     }
     let mut s = pos
-    while s < cend && irc_is_ws(body.code_unit_at(s)) {
+    while s < cend {
+      let c = body.code_unit_at(s)
+      if c != 32 && c != 9 && c != 13 {
+        break
+      }
       s = s + 1
     }
-    let mut e = cend
-    while e > s && irc_is_ws(body.code_unit_at(e - 1)) {
-      e = e - 1
-    }
-    if e > s {
+    if s < cend {
       let c0 = body.code_unit_at(s)
       if c0 == 64 {
         blk_cnt = blk_cnt + 1
-        h = sd_fnv_mix_byte(h, 1)
+        h = (h ^ 1L) * 1099511628211L
       } else {
         inst_cnt = inst_cnt + 1
-        h = sd_fnv_mix_byte(h, 2)
+        h = (h ^ 2L) * 1099511628211L
         let mut op_s = s
         if c0 == 37 {
           let mut eq = s + 1
-          while eq < e && body.code_unit_at(eq) != 61 {
+          while eq < cend && body.code_unit_at(eq) != 61 {
             eq = eq + 1
           }
-          if eq < e {
-            h = sd_fnv_mix_byte(h, 61)
+          if eq < cend {
+            h = (h ^ 61L) * 1099511628211L
             let mut ts = eq + 1
-            while ts < e && irc_is_ws(body.code_unit_at(ts)) {
+            while ts < cend {
+              let c = body.code_unit_at(ts)
+              if c != 32 && c != 9 && c != 13 {
+                break
+              }
               ts = ts + 1
             }
             let mut te = ts
-            while te < e && !irc_is_ws(body.code_unit_at(te)) {
-              h = sd_fnv_mix_byte(h, body.code_unit_at(te))
+            while te < cend {
+              let c = body.code_unit_at(te)
+              if c == 32 || c == 9 || c == 13 {
+                break
+              }
+              h = (h ^ c.to_int64()) * 1099511628211L
               te = te + 1
             }
-            h = sd_fnv_mix_byte(h, 32)
+            h = (h ^ 32L) * 1099511628211L
             op_s = te
-            while op_s < e && irc_is_ws(body.code_unit_at(op_s)) {
+            while op_s < cend {
+              let c = body.code_unit_at(op_s)
+              if c != 32 && c != 9 && c != 13 {
+                break
+              }
               op_s = op_s + 1
             }
           }
         }
         let mut op_e = op_s
-        while op_e < e && sd_is_ident_char(body.code_unit_at(op_e)) {
-          h = sd_fnv_mix_byte(h, body.code_unit_at(op_e))
+        while op_e < cend {
+          let c = body.code_unit_at(op_e)
+          if !((c >= 97 && c <= 122) ||
+            (c >= 65 && c <= 90) ||
+            (c >= 48 && c <= 57) ||
+            c == 95 ||
+            c == 46 ||
+            c == 36) {
+            break
+          }
+          h = (h ^ c.to_int64()) * 1099511628211L
           op_e = op_e + 1
         }
-        h = sd_fnv_mix_byte(h, 10)
+        h = (h ^ 10L) * 1099511628211L
       }
     }
     pos = if eol < n { eol + 1 } else { n }
@@ -1634,24 +1671,45 @@ fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> Stri
 
   while pos < n {
     let line_start = pos
+    let was_top = !in_quote && brace_depth == 0
     let mut line_end = pos
-    while line_end < n && ssa.code_unit_at(line_end) != 10 {
+    let mut n_braces = 0
+    let mut in_comment = false
+    while line_end < n {
+      let c = ssa.code_unit_at(line_end)
+      if c == 10 {
+        if in_quote && escaped {
+          escaped = false
+        }
+        break
+      }
+      if !in_comment {
+        if in_quote {
+          if escaped {
+            escaped = false
+          } else if c == 92 {
+            escaped = true
+          } else if c == 34 {
+            in_quote = false
+          }
+        } else if c == 34 {
+          in_quote = true
+        } else if c == 35 {
+          in_comment = true
+        } else if c == 123 {
+          brace_depth = brace_depth + 1
+          n_braces = n_braces + 1
+        } else if c == 125 {
+          if brace_depth > 0 {
+            brace_depth = brace_depth - 1
+          }
+          n_braces = n_braces + 1
+        }
+      }
       line_end = line_end + 1
     }
     let next_pos = if line_end < n { line_end + 1 } else { n }
-    let was_top = !in_quote && brace_depth == 0
     let is_hdr = was_top && irc_is_fn_hdr_range(ssa, line_start, line_end)
-    let (nq, ne, nd, n_braces) = irc_scan_line_lex(
-      ssa,
-      line_start,
-      next_pos,
-      in_quote,
-      escaped,
-      brace_depth,
-    )
-    in_quote = nq
-    escaped = ne
-    brace_depth = nd
 
     if is_hdr {
       let had_pending = pending_linkage
@@ -1700,17 +1758,33 @@ fn dedup_native_ssa_impl(ssa : String, allow_pion_internal_addrs : Bool) -> Stri
           body_has_qh = true
         }
         if !plain {
-          let (bq, be, bd, b_braces) = irc_scan_line_lex(
-            ssa,
-            ls,
-            np,
-            in_quote,
-            escaped,
-            brace_depth,
-          )
-          in_quote = bq
-          escaped = be
-          brace_depth = bd
+          let mut b_braces = 0
+          let mut bi_lex = ls
+          while bi_lex < np {
+            let c = ssa.code_unit_at(bi_lex)
+            if in_quote {
+              if escaped {
+                escaped = false
+              } else if c == 92 {
+                escaped = true
+              } else if c == 34 {
+                in_quote = false
+              }
+            } else if c == 34 {
+              in_quote = true
+            } else if c == 35 {
+              break
+            } else if c == 123 {
+              brace_depth = brace_depth + 1
+              b_braces = b_braces + 1
+            } else if c == 125 {
+              if brace_depth > 0 {
+                brace_depth = brace_depth - 1
+              }
+              b_braces = b_braces + 1
+            }
+            bi_lex = bi_lex + 1
+          }
           if in_quote || b_braces > 0 {
             has_unclean = true
           }
