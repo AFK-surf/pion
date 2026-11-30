@@ -817,8 +817,8 @@ fn irct_ascii(s : String) -> Bool {
 
 ///|
 test "z1_irc_body_lines_matches_split_lines_range" {
-  // ASCII bodies take the batch `split("\n")` path, others the byte scanner;
-  // both must give the lines of `irc_split_lines_range`.
+  // Batch `split("\n")` must give the exact lines of `irc_split_lines_range`
+  // for both ASCII and multi-byte UTF-8 bodies.
   let cases : Array[String] = [
     "", "\n", "\n\n", "a", "a\n", "a\n\n\r\nb\n\n", "@start\n    ret 0",
     "@start\n    ret 0\n", "    call $f()\n@b\n", "x\u{4E2D}y\nascii\n",
@@ -827,7 +827,7 @@ test "z1_irc_body_lines_matches_split_lines_range" {
   let mut k = 0
   while k < cases.length() {
     let s = cases[k]
-    let got = irc_body_lines(s, 0, s.length(), s, irct_ascii(s))
+    let got = irc_body_lines(s)
     assert_eq(irct_join(got), irct_split(s))
     assert_eq(got.length(), irc_split_lines_range(s, 0, s.length()).length())
     k = k + 1
@@ -1030,4 +1030,68 @@ test "p137_xblock_pure_read_rc_cancellation" {
   let out_call = cleanup_native_rc_ssa(ssa_call)
   assert_eq(out_call.contains("pion_rc_inc"), true)
   assert_eq(out_call.contains("pion_rc_dec"), true)
+}
+
+///|
+test "irc_is_load_tmp_line_and_immortal_seed_fast_path" {
+  // All 10 QBE load opcodes with a valid %tmp address match; non-loads and
+  // non-tmp addresses must not match.
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loaduw %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsh %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loaduh %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadsb %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =w loadub %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =s loads %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =d loadd %s0"), true)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl $glob"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadl %s0, extra"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l add %s0, 8"), false)
+  assert_eq(irc_is_load_tmp_line("%t1 =l loadx %s0"), false)
+  assert_eq(irc_is_load_tmp_line("storel %x, %s0"), false)
+
+  // Early-exit `has_seed` in `irc_collect_immortal_regs` must recognize each
+  // seed class in isolation: `storel 0, %slot`, `phi @a 0, @b 0`, and `add $..._hdr, 24`.
+  let ssa_store0 =
+    #|export function w $f_store0() {
+    #|@start
+    #|    %slot =l alloc8 8
+    #|    storel 0, %slot
+    #|    %v =l loadl %slot
+    #|    call $pion_rc_dec(l %v)
+    #|    ret 0
+    #|}
+    #|
+  let out_store0 = cleanup_native_rc_ssa(ssa_store0)
+  assert_eq(out_store0.contains("pion_rc_dec"), false)
+
+  let ssa_phi0 =
+    #|export function w $f_phi0(w %c) {
+    #|@start
+    #|    jnz %c, @a, @b
+    #|@a
+    #|    jmp @m
+    #|@b
+    #|    jmp @m
+    #|@m
+    #|    %p =l phi @a 0, @b 0
+    #|    call $pion_rc_dec(l %p)
+    #|    ret 1
+    #|}
+    #|
+  let out_phi0 = cleanup_native_rc_ssa(ssa_phi0)
+  assert_eq(out_phi0.contains("pion_rc_dec"), false)
+
+  let ssa_hdr =
+    #|export function w $f_hdr() {
+    #|@start
+    #|    %h =l add $pion_none_hdr, 24
+    #|    call $pion_rc_dec(l %h)
+    #|    ret 1
+    #|}
+    #|
+  let out_hdr = cleanup_native_rc_ssa(ssa_hdr)
+  assert_eq(out_hdr.contains("pion_rc_dec"), false)
 }

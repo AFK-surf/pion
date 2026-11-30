@@ -13,26 +13,21 @@
 ///| Stage-0 bootstrap safe (pure Pion, zero external dependencies).
 
 ///|
-/// `slice_str` with an ASCII fast path. QBE SSA is almost all ASCII: such
-/// ranges take a byte slice (and the full range reuses `s`) instead of
-/// re-encoding one char at a time through a `StringBuilder`. A range with any
-/// non-ASCII code unit falls back to `slice_str`, so the result is the same
-/// on both hosts.
+/// Byte-range substring slice with bounds clamping and zero-copy full-range reuse.
 fn irc_slice(s : String, start : Int, end : Int) -> String {
   if end <= start {
     return ""
   }
-  let mut i = start
-  while i < end {
-    if s.code_unit_at(i) >= 128 {
-      return slice_str(s, start, end)
-    }
-    i = i + 1
+  let n = s.length()
+  let lo = if start < 0 { 0 } else if start > n { n } else { start }
+  let hi = if end < lo { lo } else if end > n { n } else { end }
+  if hi <= lo {
+    return ""
   }
-  if start == 0 && end == s.length() {
+  if lo == 0 && hi == n {
     s
   } else {
-    s.slice(start, end)
+    s.slice(lo, hi)
   }
 }
 
@@ -61,33 +56,41 @@ fn irc_is_label_char(c : Int) -> Bool {
 fn irc_trim(s : String) -> String {
   let n = s.length()
   let mut start = 0
-  while start < n && irc_is_ws(str_code_at(s, start)) {
+  while start < n && irc_is_ws(s.code_unit_at(start)) {
     start = start + 1
   }
   let mut end = n
-  while end > start && irc_is_ws(str_code_at(s, end - 1)) {
+  while end > start && irc_is_ws(s.code_unit_at(end - 1)) {
     end = end - 1
   }
-  if start == 0 && end == n {
+  if end <= start {
+    ""
+  } else if start == 0 && end == n {
     s
   } else {
-    irc_slice(s, start, end)
+    s.slice(start, end)
   }
 }
 
-///| For ASCII, trim the two offsets before materializing the operand.
+///| Trim whitespace within `lo..hi` before materializing the slice.
 fn irc_trim_slice(s : String, lo : Int, hi : Int) -> String {
-  let mut first = lo
-  while first < hi && irc_is_ws(s.code_unit_at(first)) { first = first + 1 }
-  let mut last = hi
-  while last > first && irc_is_ws(s.code_unit_at(last - 1)) { last = last - 1 }
-  if first >= last { return "" }
-  let mut i = first
-  while i < last {
-    if s.code_unit_at(i) >= 128 { return irc_trim(irc_slice(s, lo, hi)) }
-    i = i + 1
+  let n = s.length()
+  let mut first = if lo < 0 { 0 } else if lo > n { n } else { lo }
+  let mut last = if hi < first { first } else if hi > n { n } else { hi }
+  while first < last && irc_is_ws(s.code_unit_at(first)) {
+    first = first + 1
   }
-  if first == 0 && last == s.length() { s } else { s.slice(first, last) }
+  while last > first && irc_is_ws(s.code_unit_at(last - 1)) {
+    last = last - 1
+  }
+  if first >= last {
+    return ""
+  }
+  if first == 0 && last == n {
+    s
+  } else {
+    s.slice(first, last)
+  }
 }
 
 ///|
@@ -99,7 +102,7 @@ fn irc_starts_with(s : String, pre : String) -> Bool {
   }
   let mut i = 0
   while i < pl {
-    if str_code_at(s, i) != str_code_at(pre, i) {
+    if s.code_unit_at(i) != pre.code_unit_at(i) {
       return false
     }
     i = i + 1
@@ -117,7 +120,7 @@ fn irc_ends_with(s : String, suf : String) -> Bool {
   let off = sl - sufl
   let mut i = 0
   while i < sufl {
-    if str_code_at(s, off + i) != str_code_at(suf, i) {
+    if s.code_unit_at(off + i) != suf.code_unit_at(i) {
       return false
     }
     i = i + 1
@@ -132,7 +135,7 @@ fn irc_split_lines(s : String) -> Array[String] {
   let mut start = 0
   let mut i = 0
   while i < n {
-    if str_code_at(s, i) == 10 {
+    if s.code_unit_at(i) == 10 {
       lines.push(irc_slice(s, start, i))
       start = i + 1
     }
@@ -150,13 +153,13 @@ fn irc_is_valid_qbe_val(arg : String) -> Bool {
   if n < 2 {
     return false
   }
-  let c0 = str_code_at(arg, 0)
+  let c0 = arg.code_unit_at(0)
   if c0 != 37 && c0 != 36 {
     return false
   }
   let mut i = 1
   while i < n {
-    let c = str_code_at(arg, i)
+    let c = arg.code_unit_at(i)
     if irc_is_ws(c) || c == 44 || c == 41 || c == 40 {
       return false
     }
@@ -167,7 +170,7 @@ fn irc_is_valid_qbe_val(arg : String) -> Bool {
 
 ///|
 fn irc_is_valid_qbe_tmp(arg : String) -> Bool {
-  arg.length() >= 2 && str_code_at(arg, 0) == 37 && irc_is_valid_qbe_val(arg)
+  arg.length() >= 2 && arg.code_unit_at(0) == 37 && irc_is_valid_qbe_val(arg)
 }
 
 ///|
@@ -275,6 +278,87 @@ fn irc_is_load_op(op : String) -> Bool {
 }
 
 ///|
+/// Allocation-free check for `%lhs =<w|l|s|d> <load_op> %addr` where `%addr`
+/// is a valid QBE temporary (matching `irc_parse_typed_def` + `irc_is_load_op`
+/// + `irc_is_valid_qbe_tmp`).
+fn irc_is_load_tmp_line(t : String) -> Bool {
+  let n = t.length()
+  if n < 14 || t.code_unit_at(0) != 37 {
+    return false
+  }
+  let mut eq_pos = -1
+  let mut j = 1
+  while j + 3 < n {
+    let c = t.code_unit_at(j)
+    if c == 32 {
+      if t.code_unit_at(j + 1) == 61 && t.code_unit_at(j + 3) == 32 {
+        let kc = t.code_unit_at(j + 2)
+        if kc == 119 || kc == 108 || kc == 115 || kc == 100 {
+          eq_pos = j
+        }
+      }
+      break
+    }
+    if irc_is_ws(c) {
+      break
+    }
+    j = j + 1
+  }
+  if eq_pos < 2 {
+    return false
+  }
+  let mut op_s = eq_pos + 4
+  while op_s < n && irc_is_ws(t.code_unit_at(op_s)) {
+    op_s = op_s + 1
+  }
+  if op_s + 5 >= n ||
+    t.code_unit_at(op_s) != 108 ||
+    t.code_unit_at(op_s + 1) != 111 ||
+    t.code_unit_at(op_s + 2) != 97 ||
+    t.code_unit_at(op_s + 3) != 100 {
+    return false
+  }
+  let mut op_e = op_s + 4
+  while op_e < n && !irc_is_ws(t.code_unit_at(op_e)) {
+    op_e = op_e + 1
+  }
+  let op_len = op_e - op_s
+  let ok_op = if op_len == 5 {
+    let c4 = t.code_unit_at(op_s + 4)
+    c4 == 108 || c4 == 119 || c4 == 115 || c4 == 100
+  } else if op_len == 6 {
+    let c4 = t.code_unit_at(op_s + 4)
+    let c5 = t.code_unit_at(op_s + 5)
+    (c4 == 115 || c4 == 117) && (c5 == 119 || c5 == 104 || c5 == 98)
+  } else {
+    false
+  }
+  if !ok_op {
+    return false
+  }
+  let mut a_s = op_e
+  while a_s < n && irc_is_ws(t.code_unit_at(a_s)) {
+    a_s = a_s + 1
+  }
+  let mut a_e = n
+  while a_e > a_s && irc_is_ws(t.code_unit_at(a_e - 1)) {
+    a_e = a_e - 1
+  }
+  if a_e - a_s < 2 || t.code_unit_at(a_s) != 37 {
+    return false
+  }
+  let mut k = a_s + 1
+  while k < a_e {
+    let ch = t.code_unit_at(k)
+    if irc_is_ws(ch) || ch == 44 || ch == 41 || ch == 40 {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
 fn irc_is_alloc_op(op : String) -> Bool {
   op == "alloc4" || op == "alloc8" || op == "alloc16"
 }
@@ -287,7 +371,7 @@ fn irc_is_nonneg_int_lit(s : String) -> Bool {
   }
   let mut i = 0
   while i < n {
-    let c = str_code_at(s, i)
+    let c = s.code_unit_at(i)
     if c < 48 || c > 57 {
       return false
     }
@@ -301,7 +385,7 @@ fn irc_find_char(s : String, start : Int, target : Int) -> Int {
   let n = s.length()
   let mut i = start
   while i < n {
-    if str_code_at(s, i) == target {
+    if s.code_unit_at(i) == target {
       return i
     }
     i = i + 1
@@ -338,16 +422,16 @@ fn irc_load_op_width(op : String) -> Int {
 /// If `t` is `%lhs =<w|l|s|d> <rhs>`, returns `Some((lhs, ty_c, rhs))`.
 fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
   let n = t.length()
-  if n < 7 || str_code_at(t, 0) != 37 {
+  if n < 7 || t.code_unit_at(0) != 37 {
     return None
   }
   let mut eq_pos = -1
   let mut j = 1
   while j + 3 < n {
-    let c = str_code_at(t, j)
+    let c = t.code_unit_at(j)
     if c == 32 {
-      if str_code_at(t, j + 1) == 61 && str_code_at(t, j + 3) == 32 {
-        let kc = str_code_at(t, j + 2)
+      if t.code_unit_at(j + 1) == 61 && t.code_unit_at(j + 3) == 32 {
+        let kc = t.code_unit_at(j + 2)
         if kc == 119 || kc == 108 || kc == 115 || kc == 100 {
           eq_pos = j
         }
@@ -363,7 +447,7 @@ fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
     return None
   }
   let lhs = irc_slice(t, 0, eq_pos)
-  let ty_c = str_code_at(t, eq_pos + 2)
+  let ty_c = t.code_unit_at(eq_pos + 2)
   let rhs = irc_trim_slice(t, eq_pos + 4, n)
   if rhs.length() == 0 {
     return None
@@ -373,7 +457,8 @@ fn irc_parse_typed_def(t : String) -> Option[(String, Int, String)] {
 
 ///|
 /// Strip QBE `# ...` comment (quote-aware for `"..."` globals/strings) and
-/// surrounding whitespace.
+/// surrounding whitespace. Uses libc `memchr` (`contains("#")`) to skip
+/// scanning the vast majority of comment-free QBE lines.
 fn irc_strip_comment(raw : String) -> String {
   if !raw.contains("#") {
     return irc_trim(raw)
@@ -383,7 +468,7 @@ fn irc_strip_comment(raw : String) -> String {
   let mut escaped = false
   let mut i = 0
   while i < n {
-    let c = str_code_at(raw, i)
+    let c = raw.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -410,7 +495,7 @@ fn irc_find_char_unquoted(s : String, start : Int, target : Int) -> Int {
   let mut escaped = false
   let mut i = start
   while i < n {
-    let c = str_code_at(s, i)
+    let c = s.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -436,7 +521,7 @@ fn irc_find_char_unquoted(s : String, start : Int, target : Int) -> Int {
 fn irc_has_kw_sep(t : String, kw : String) -> Bool {
   irc_starts_with(t, kw) &&
   t.length() > kw.length() &&
-  !irc_is_qbe_ident_char(str_code_at(t, kw.length()))
+  !irc_is_qbe_ident_char(t.code_unit_at(kw.length()))
 }
 
 ///|
@@ -450,7 +535,7 @@ fn irc_find_phi_opcode_end(line : String, code_end : Int) -> Int {
   let mut escaped = false
   let mut i = 0
   while i < code_end {
-    let c = str_code_at(line, i)
+    let c = line.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -471,37 +556,37 @@ fn irc_find_phi_opcode_end(line : String, code_end : Int) -> Int {
     return -1
   }
   let mut p = eq + 1
-  while p < code_end && irc_is_ws(str_code_at(line, p)) {
+  while p < code_end && irc_is_ws(line.code_unit_at(p)) {
     p = p + 1
   }
   if p >= code_end {
     return -1
   }
-  let tc = str_code_at(line, p)
+  let tc = line.code_unit_at(p)
   if tc == 58 {
     p = p + 1
     let ts = p
-    while p < code_end && irc_is_qbe_ident_char(str_code_at(line, p)) {
+    while p < code_end && irc_is_qbe_ident_char(line.code_unit_at(p)) {
       p = p + 1
     }
     if p == ts {
       return -1
     }
   } else if irc_is_qbe_ident_char(tc) {
-    while p < code_end && irc_is_qbe_ident_char(str_code_at(line, p)) {
+    while p < code_end && irc_is_qbe_ident_char(line.code_unit_at(p)) {
       p = p + 1
     }
   } else {
     return -1
   }
-  while p < code_end && irc_is_ws(str_code_at(line, p)) {
+  while p < code_end && irc_is_ws(line.code_unit_at(p)) {
     p = p + 1
   }
   if p + 3 <= code_end &&
-    str_code_at(line, p) == 112 &&
-    str_code_at(line, p + 1) == 104 &&
-    str_code_at(line, p + 2) == 105 &&
-    (p + 3 == code_end || !irc_is_qbe_ident_char(str_code_at(line, p + 3))) {
+    line.code_unit_at(p) == 112 &&
+    line.code_unit_at(p + 1) == 104 &&
+    line.code_unit_at(p + 2) == 105 &&
+    (p + 3 == code_end || !irc_is_qbe_ident_char(line.code_unit_at(p + 3))) {
     p + 3
   } else {
     -1
@@ -576,7 +661,7 @@ fn irc_collect_safe_load_info(
   while i < fn_lines.length() {
     let raw = fn_lines[i]
     let ws = irc_first_non_ws(raw)
-    if ws < raw.length() && str_code_at(raw, ws) == 37 {
+    if ws < raw.length() && raw.code_unit_at(ws) == 37 {
       let t = irc_strip_comment(raw)
       match irc_extract_def_lhs(t) {
         Some(lhs) => irc_bump_def(def_count, lhs)
@@ -594,7 +679,7 @@ fn irc_collect_safe_load_info(
   while i < fn_lines.length() {
     let raw = fn_lines[i]
     let ws = irc_first_non_ws(raw)
-    if ws < raw.length() && str_code_at(raw, ws) == 99 {
+    if ws < raw.length() && raw.code_unit_at(ws) == 99 {
       let t = irc_strip_comment(raw)
       if irc_match_rc_call(t) == 1 {
         let arg = irc_extract_rc_arg(t)
@@ -617,7 +702,7 @@ fn irc_collect_safe_load_info(
   while i < fn_lines.length() {
     let raw = fn_lines[i]
     let ws = irc_first_non_ws(raw)
-    if ws < raw.length() && str_code_at(raw, ws) == 37 {
+    if ws < raw.length() && raw.code_unit_at(ws) == 37 {
       let t = irc_strip_comment(raw)
       match if irc_may_define_safe(t) { irc_parse_typed_def(t) } else { None } {
         Some((lhs, ty_c, rhs)) => {
@@ -628,7 +713,7 @@ fn irc_collect_safe_load_info(
           if is_u && ty_c == 108 {
             let rn = rhs.length()
             let mut op_end = 0
-            while op_end < rn && !irc_is_ws(str_code_at(rhs, op_end)) {
+            while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
               op_end = op_end + 1
             }
             let op = irc_slice(rhs, 0, op_end)
@@ -690,7 +775,7 @@ fn irc_whitelist_def_lhs_ex(
     Some((lhs, ty_c, rhs)) => {
       let rn = rhs.length()
       let mut op_end = 0
-      while op_end < rn && !irc_is_ws(str_code_at(rhs, op_end)) {
+      while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
         op_end = op_end + 1
       }
       let op = irc_slice(rhs, 0, op_end)
@@ -749,7 +834,11 @@ fn irc_extract_rc_arg(t : String) -> String {
 fn irc_first_non_ws(s : String) -> Int {
   let n = s.length()
   let mut i = 0
-  while i < n && irc_is_ws(str_code_at(s, i)) {
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c != 32 && c != 9 && c != 13 {
+      break
+    }
     i = i + 1
   }
   i
@@ -763,7 +852,7 @@ fn irc_slice_starts_with(s : String, start : Int, end : Int, pre : String) -> Bo
   }
   let mut i = 0
   while i < pl {
-    if str_code_at(s, start + i) != str_code_at(pre, i) {
+    if s.code_unit_at(start + i) != pre.code_unit_at(i) {
       return false
     }
     i = i + 1
@@ -790,7 +879,7 @@ fn irc_scan_line_lex(
   let mut braces = 0
   let mut i = start
   while i < end {
-    let c = str_code_at(s, i)
+    let c = s.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -824,7 +913,7 @@ fn irc_strip_comment_end(s : String, start : Int, end : Int) -> Int {
   let mut escaped = false
   let mut i = start
   while i < end {
-    let c = str_code_at(s, i)
+    let c = s.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -847,28 +936,28 @@ fn irc_strip_comment_end(s : String, start : Int, end : Int) -> Int {
 fn irc_is_fn_hdr_range(s : String, line_start : Int, line_end : Int) -> Bool {
   let cend = irc_strip_comment_end(s, line_start, line_end)
   let mut ts = line_start
-  while ts < cend && irc_is_ws(str_code_at(s, ts)) {
+  while ts < cend && irc_is_ws(s.code_unit_at(ts)) {
     ts = ts + 1
   }
   let mut te = cend
-  while te > ts && irc_is_ws(str_code_at(s, te - 1)) {
+  while te > ts && irc_is_ws(s.code_unit_at(te - 1)) {
     te = te - 1
   }
-  if te <= ts || str_code_at(s, te - 1) != 123 {
+  if te <= ts || s.code_unit_at(te - 1) != 123 {
     return false
   }
   if irc_slice_starts_with(s, ts, te, "export") &&
     te > ts + 6 &&
-    irc_is_ws(str_code_at(s, ts + 6)) {
+    irc_is_ws(s.code_unit_at(ts + 6)) {
     let mut k = ts + 6
-    while k < te && irc_is_ws(str_code_at(s, k)) {
+    while k < te && irc_is_ws(s.code_unit_at(k)) {
       k = k + 1
     }
     ts = k
   }
   irc_slice_starts_with(s, ts, te, "function") &&
   te > ts + 8 &&
-  !irc_is_qbe_ident_char(str_code_at(s, ts + 8))
+  !irc_is_qbe_ident_char(s.code_unit_at(ts + 8))
 }
 
 ///|
@@ -876,17 +965,17 @@ fn irc_is_fn_hdr_range(s : String, line_start : Int, line_end : Int) -> Bool {
 /// whitespace and followed by a `#` comment.
 fn irc_is_close_brace_range(s : String, line_start : Int, line_end : Int) -> Bool {
   let mut k = line_start
-  while k < line_end && irc_is_ws(str_code_at(s, k)) {
+  while k < line_end && irc_is_ws(s.code_unit_at(k)) {
     k = k + 1
   }
-  if k == line_end || str_code_at(s, k) != 125 {
+  if k == line_end || s.code_unit_at(k) != 125 {
     return false
   }
   k = k + 1
-  while k < line_end && irc_is_ws(str_code_at(s, k)) {
+  while k < line_end && irc_is_ws(s.code_unit_at(k)) {
     k = k + 1
   }
-  k == line_end || str_code_at(s, k) == 35
+  k == line_end || s.code_unit_at(k) == 35
 }
 
 ///|
@@ -911,31 +1000,29 @@ fn irc_body_has_call(body : String) -> Bool {
 fn irc_split_lines_range(s : String, start : Int, end : Int) -> Array[String] {
   let lines : Array[String] = []
   let mut cur = start
-  let mut ascii = true
   let mut i = start
   while i < end {
-    let c = s.code_unit_at(i)
-    if c == 10 {
-      lines.push(if ascii { s.slice(cur, i) } else { irc_slice(s, cur, i) })
+    if s.code_unit_at(i) == 10 {
+      lines.push(s.slice(cur, i))
       cur = i + 1
-      ascii = true
-    } else if c >= 128 {
-      ascii = false
     }
     i = i + 1
   }
   if cur < end {
-    lines.push(if ascii { s.slice(cur, end) } else { irc_slice(s, cur, end) })
+    lines.push(s.slice(cur, end))
   }
   lines
 }
 
 ///| A recognized function body ends immediately before a closing-brace line.
-fn irc_body_lines(ssa : String, lo : Int, hi : Int, body : String, ascii : Bool) -> Array[String] {
-  if !ascii { return irc_split_lines_range(ssa, lo, hi) }
-  if lo == hi { return [] }
+fn irc_body_lines(body : String) -> Array[String] {
+  if body.length() == 0 {
+    return []
+  }
   let lines = body.split("\n")
-  if body.code_unit_at(body.length() - 1) == 10 { let _ = lines.pop() }
+  if body.code_unit_at(body.length() - 1) == 10 {
+    let _ = lines.pop()
+  }
   lines
 }
 
@@ -943,7 +1030,7 @@ fn irc_body_lines(ssa : String, lo : Int, hi : Int, body : String, ascii : Bool)
 fn irc_parse_jmp_target(t : String) -> String {
   if irc_has_kw_sep(t, "jmp") {
     let rest = irc_trim_slice(t, 3, t.length())
-    if rest.length() > 1 && str_code_at(rest, 0) == 64 {
+    if rest.length() > 1 && rest.code_unit_at(0) == 64 {
       let lbl = irc_extract_label_tok(rest)
       if lbl == rest {
         return lbl
@@ -970,9 +1057,9 @@ fn irc_parse_jnz_full(t : String) -> (String, String, String) {
   let a1 = irc_trim_slice(t, c1 + 1, c2)
   let a2 = irc_trim_slice(t, c2 + 1, t.length())
   if a1.length() > 1 &&
-    str_code_at(a1, 0) == 64 &&
+    a1.code_unit_at(0) == 64 &&
     a2.length() > 1 &&
-    str_code_at(a2, 0) == 64 {
+    a2.code_unit_at(0) == 64 {
     let l1 = irc_extract_label_tok(a1)
     let l2 = irc_extract_label_tok(a2)
     if l1 == a1 && l2 == a2 {
@@ -1001,7 +1088,7 @@ fn irc_parse_jtbl_targets(t : String) -> Array[String] {
     let next_c = irc_find_char_unquoted(t, pos, 44)
     let end = if next_c >= 0 { next_c } else { n }
     let tok = irc_trim_slice(t, pos, end)
-    if tok.length() > 1 && str_code_at(tok, 0) == 64 {
+    if tok.length() > 1 && tok.code_unit_at(0) == 64 {
       let lbl = irc_extract_label_tok(tok)
       if lbl == tok {
         out.push(lbl)
@@ -1028,7 +1115,7 @@ fn irc_collect_at_labels(t : String) -> Array[String] {
   let mut escaped = false
   let mut i = 0
   while i < n {
-    let c = str_code_at(t, i)
+    let c = t.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -1078,7 +1165,7 @@ fn irc_trap_oob_kind(
   while i < b_end {
     let t = irc_strip_comment(fn_lines[i])
     if t.length() > 0 {
-      if !saw_lbl && str_code_at(t, 0) == 64 {
+      if !saw_lbl && t.code_unit_at(0) == 64 {
         saw_lbl = true
         let lbl = irc_extract_label_tok(t)
         if irc_starts_with(lbl, "@bytes_oob") || irc_starts_with(lbl, "@bri8_oob") {
@@ -1116,7 +1203,7 @@ fn irc_is_trap_block(
   let mut i = b_end - 1
   while i >= b_start {
     let t = irc_strip_comment(fn_lines[i])
-    if t.length() > 0 && str_code_at(t, 0) != 64 {
+    if t.length() > 0 && t.code_unit_at(0) != 64 {
       last_idx = i
       break
     }
@@ -1128,7 +1215,7 @@ fn irc_is_trap_block(
   i = b_start
   while i < last_idx {
     let t = irc_strip_comment(fn_lines[i])
-    if t.length() == 0 || str_code_at(t, 0) == 64 {
+    if t.length() == 0 || t.code_unit_at(0) == 64 {
       i = i + 1
       continue
     }
@@ -1182,7 +1269,7 @@ fn irc_build_cfg(fn_lines : Array[String]) -> IrcCfg {
   while li < n {
     let raw = fn_lines[li]
     let ws = irc_first_non_ws(raw)
-    if ws < raw.length() && str_code_at(raw, ws) == 64 {
+    if ws < raw.length() && raw.code_unit_at(ws) == 64 {
       if cur_start >= 0 {
         blk_starts.push(cur_start)
         blk_ends.push(li)
@@ -1237,18 +1324,19 @@ fn irc_build_cfg(fn_lines : Array[String]) -> IrcCfg {
     let bs = blk_starts[bi]
     let be = blk_ends[bi]
     let mut last_i = -1
+    let mut lt = ""
     let mut k = be - 1
     while k >= bs {
       let t = irc_strip_comment(fn_lines[k])
-      if t.length() > 0 && str_code_at(t, 0) != 64 {
+      if t.length() > 0 && t.code_unit_at(0) != 64 {
         last_i = k
+        lt = t
         break
       }
       k = k - 1
     }
     term_idx[bi] = last_i
     if last_i >= 0 {
-      let lt = irc_strip_comment(fn_lines[last_i])
       if lt == "hlt" || lt == "ret" || irc_has_kw_sep(lt, "ret") {
         term_kind[bi] = 0
       } else {
@@ -1446,7 +1534,7 @@ fn irc_block_eff_insts(fn_lines : Array[String], bs : Int, be : Int) -> Int {
   let mut li = bs
   while li < be {
     let t = irc_strip_comment(fn_lines[li])
-    if t.length() > 0 && str_code_at(t, 0) != 64 {
+    if t.length() > 0 && t.code_unit_at(0) != 64 {
       cnt = cnt + 1
     }
     li = li + 1
@@ -1962,7 +2050,7 @@ fn irc_cancel_same_block_rc(
     while i < be {
       let raw = fn_lines[i]
       let ws = irc_first_non_ws(raw)
-      if ws == raw.length() || str_code_at(raw, ws) == 64 || str_code_at(raw, ws) == 35 {
+      if ws == raw.length() || raw.code_unit_at(ws) == 64 || raw.code_unit_at(ws) == 35 {
         i = i + 1
         continue
       }
@@ -2036,7 +2124,7 @@ fn irc_cancel_same_block_rc(
       }
       let has_open = open_stacks.length() > 0
       let has_live_bounds = blk_len_of.length() > 0 || blk_cugel_idx.length() > 0
-      let c0 = str_code_at(raw, ws)
+      let c0 = raw.code_unit_at(ws)
       if !has_open && !has_checked && !has_live_bounds && c0 != 99 && !(allow_safe_load && c0 == 37) {
         i = i + 1
         continue
@@ -2063,7 +2151,7 @@ fn irc_cancel_same_block_rc(
             } else {
               let rn = rhs.length()
               let mut op_end = 0
-              while op_end < rn && !irc_is_ws(str_code_at(rhs, op_end)) {
+              while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
                 op_end = op_end + 1
               }
               let op = irc_slice(rhs, 0, op_end)
@@ -2352,7 +2440,7 @@ fn irc_scan_fn_params(fn_hdr : String, def_count : Map[String, Int]) -> Int {
   let mut escaped = false
   let mut i = 0
   while i < n {
-    let c = str_code_at(hdr, i)
+    let c = hdr.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -2379,7 +2467,7 @@ fn irc_scan_fn_params(fn_hdr : String, def_count : Map[String, Int]) -> Int {
   let mut p_in_quote = false
   let mut p_escaped = false
   while p < rp {
-    let c = str_code_at(hdr, p)
+    let c = hdr.code_unit_at(p)
     if p_in_quote {
       if p_escaped {
         p_escaped = false
@@ -2394,7 +2482,7 @@ fn irc_scan_fn_params(fn_hdr : String, def_count : Map[String, Int]) -> Int {
       p = p + 1
     } else if c == 37 {
       let mut q = p + 1
-      while q < rp && irc_is_qbe_ident_char(str_code_at(hdr, q)) {
+      while q < rp && irc_is_qbe_ident_char(hdr.code_unit_at(q)) {
         q = q + 1
       }
       if q > p + 1 {
@@ -2414,12 +2502,12 @@ fn irc_scan_fn_params(fn_hdr : String, def_count : Map[String, Int]) -> Int {
 /// `%lhs=...`, `%lhs  =...`, `%lhs\t=...`).
 fn irc_extract_def_lhs(t : String) -> Option[String] {
   let n = t.length()
-  if n < 3 || str_code_at(t, 0) != 37 {
+  if n < 3 || t.code_unit_at(0) != 37 {
     return None
   }
   let mut j = 1
   while j < n {
-    let c = str_code_at(t, j)
+    let c = t.code_unit_at(j)
     if irc_is_ws(c) || c == 61 {
       break
     }
@@ -2429,10 +2517,10 @@ fn irc_extract_def_lhs(t : String) -> Option[String] {
     return None
   }
   let mut k = j
-  while k < n && irc_is_ws(str_code_at(t, k)) {
+  while k < n && irc_is_ws(t.code_unit_at(k)) {
     k = k + 1
   }
-  if k < n && str_code_at(t, k) == 61 {
+  if k < n && t.code_unit_at(k) == 61 {
     Some(irc_slice(t, 0, j))
   } else {
     None
@@ -2468,7 +2556,7 @@ fn irc_parse_phi_vals(rest : String) -> Array[String] {
     let comma = irc_find_char_unquoted(rest, p, 44)
     let e = if comma < 0 { n } else { comma }
     let part = irc_trim_slice(rest, p, e)
-    let lbl = if part.length() > 1 && str_code_at(part, 0) == 64 {
+    let lbl = if part.length() > 1 && part.code_unit_at(0) == 64 {
       irc_extract_label_tok(part)
     } else {
       ""
@@ -2537,7 +2625,7 @@ fn irc_silent_node(st : IrcSilent, node : String, inputs : Array[String]) -> Uni
 fn irc_silent_op(t : String) -> Int {
   let n = t.length()
   let mut j = 1
-  while j < n && !irc_is_ws(str_code_at(t, j)) {
+  while j < n && !irc_is_ws(t.code_unit_at(j)) {
     j = j + 1
   }
   irc_silent_op_at(t, j)
@@ -2551,7 +2639,7 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
     return 0
   }
   let mut o = j + 4
-  while o < n && irc_is_ws(str_code_at(t, o)) {
+  while o < n && irc_is_ws(t.code_unit_at(o)) {
     o = o + 1
   }
   if irc_slice_starts_with(t, o, n, "loadl ") {
@@ -2575,7 +2663,7 @@ fn irc_name_bucket(s : String, start : Int, end : Int) -> Int {
   let mut h = 0
   let mut i = start
   while i < end {
-    h = (h * 31 + str_code_at(s, i)) & 1023
+    h = (h * 31 + s.code_unit_at(i)) & 1023
     i = i + 1
   }
   h
@@ -2660,15 +2748,38 @@ fn irc_collect_immortal_regs(
     return Map::new()
   }
   let n = fn_lines.length()
+  // Pass A0: strip comments and check whether any immortal seed exists before
+  // allocating slot tables or running `irc_unique_lhs_ends`.
+  let code : Array[String] = []
+  let mut has_seed = false
+  let mut ci = 0
+  while ci < n {
+    let t = irc_strip_comment(fn_lines[ci])
+    code.push(t)
+    if !has_seed {
+      let tn = t.length()
+      if tn > 0 {
+        let c0 = t.code_unit_at(0)
+        if c0 == 37 {
+          if t.code_unit_at(tn - 1) == 48 || t.contains("_hdr") || t.contains("phi") {
+            has_seed = true
+          }
+        } else if c0 == 115 && tn > 8 && t.code_unit_at(6) == 32 {
+          let v0 = t.code_unit_at(7)
+          if v0 == 48 || irc_is_ws(v0) {
+            has_seed = true
+          }
+        }
+      }
+    }
+    ci = ci + 1
+  }
+  if !has_seed {
+    return Map::new()
+  }
   // Pass A: definition counts, candidate slots, entry block.
   let slots : Map[String, Bool] = Map::new()
   let maybe_slot : Array[Bool] = Array::make(1024, false)
-  let code : Array[String] = []
-  let mut ci = 0
-  while ci < n {
-    code.push(irc_strip_comment(fn_lines[ci]))
-    ci = ci + 1
-  }
   let ends = irc_unique_lhs_ends(code, fn_hdr)
   let unique = ends.length() != 0
   let mut entry_lbl = ""
@@ -2677,12 +2788,13 @@ fn irc_collect_immortal_regs(
   let mut i = 0
   while i < n {
     let t = code[i]
-    if t.length() > 0 {
-      let c0 = str_code_at(t, 0)
+    let tn = t.length()
+    if tn > 0 {
+      let c0 = t.code_unit_at(0)
       if c0 == 37 {
         if unique {
           let j = ends[i]
-          if t.length() - j == 12 && t.ends_with(" =l alloc8 8") {
+          if tn - j == 12 && t.ends_with(" =l alloc8 8") {
             slots.set(t.slice(0, j), entry_ok && entry_end == n)
             maybe_slot[irc_name_bucket(t, 0, j)] = true
           }
@@ -2690,7 +2802,7 @@ fn irc_collect_immortal_regs(
           match irc_extract_def_lhs(t) {
             Some(lhs) => {
               irc_bump_def(def_count, lhs)
-              if irc_ends_with(t, " =l alloc8 8") && lhs.length() + 12 == t.length() {
+              if irc_ends_with(t, " =l alloc8 8") && lhs.length() + 12 == tn {
                 slots.set(lhs, entry_ok && entry_end == n)
                 maybe_slot[irc_name_bucket(lhs, 0, lhs.length())] = true
               }
@@ -2729,7 +2841,7 @@ fn irc_collect_immortal_regs(
       let mut scan_from = 0
       let mut scan_to = tn
       if tn > 0 {
-        if str_code_at(t, 0) == 37 {
+        if t.code_unit_at(0) == 37 {
           // The definition itself is not a use (a second one is caught by `def_count`).
           scan_from = 1
           let op = if unique { irc_silent_op_at(t, ends[i]) } else { irc_silent_op(t) }
@@ -2750,13 +2862,22 @@ fn irc_collect_immortal_regs(
       }
       let mut p = scan_from
       while p < scan_to {
-        if str_code_at(t, p) == 37 {
+        if t.code_unit_at(p) == 37 {
           let mut q = p + 1
-          while q < scan_to && irc_is_qbe_ident_char(str_code_at(t, q)) {
+          while q < scan_to {
+            let ch = t.code_unit_at(q)
+            if !((ch >= 48 && ch <= 57) ||
+              (ch >= 97 && ch <= 122) ||
+              ch == 95 ||
+              (ch >= 65 && ch <= 90) ||
+              ch == 46 ||
+              ch == 36) {
+              break
+            }
             q = q + 1
           }
           if q > p + 1 && maybe_slot[irc_name_bucket(t, p, q)] {
-            slots.remove(irc_slice(t, p, q))
+            slots.remove(t.slice(p, q))
           }
           p = q
         } else {
@@ -2782,7 +2903,7 @@ fn irc_collect_immortal_regs(
   while i < n {
     let t = code[i]
     if t.length() > 0 {
-      let c0 = str_code_at(t, 0)
+      let c0 = t.code_unit_at(0)
       if c0 == 64 {
         if latest.length() > 0 {
           latest = Map::new()
@@ -3051,7 +3172,7 @@ fn irc_cancel_xblock_rc(
   while li < n {
     let t = irc_strip_comment(fn_lines[li])
     code.push(t)
-    if li < entry_end && t.length() > 0 && str_code_at(t, 0) == 37 {
+    if li < entry_end && t.length() > 0 && t.code_unit_at(0) == 37 {
       match irc_parse_typed_def(t) {
         Some((lhs, ty_c, rhs)) =>
           if ty_c == 108 && irc_def_is_unique(def_count, lhs) && irc_is_private_alloc_rhs(rhs) {
@@ -3076,24 +3197,10 @@ fn irc_cancel_xblock_rc(
       let mut scan_from = 0
       let mut scan_to = tn
       if tn > 0 {
-        if str_code_at(t, 0) == 37 {
+        if t.code_unit_at(0) == 37 {
           scan_from = 1
-          match irc_parse_typed_def(t) {
-            Some((_, _, rhs)) => {
-              let rn = rhs.length()
-              let mut op_end = 0
-              while op_end < rn && !irc_is_ws(str_code_at(rhs, op_end)) {
-                op_end = op_end + 1
-              }
-              let op = irc_slice(rhs, 0, op_end)
-              if irc_is_load_op(op) {
-                let addr = irc_trim_slice(rhs, op_end, rn)
-                if irc_is_valid_qbe_tmp(addr) {
-                  scan_to = 0
-                }
-              }
-            }
-            None => ()
+          if irc_is_load_tmp_line(t) {
+            scan_to = 0
           }
         } else {
           match irc_parse_store_private(t) {
@@ -3114,13 +3221,22 @@ fn irc_cancel_xblock_rc(
       }
       let mut p = scan_from
       while p < scan_to {
-        if str_code_at(t, p) == 37 {
+        if t.code_unit_at(p) == 37 {
           let mut q = p + 1
-          while q < scan_to && irc_is_qbe_ident_char(str_code_at(t, q)) {
+          while q < scan_to {
+            let ch = t.code_unit_at(q)
+            if !((ch >= 48 && ch <= 57) ||
+              (ch >= 97 && ch <= 122) ||
+              ch == 95 ||
+              (ch >= 65 && ch <= 90) ||
+              ch == 46 ||
+              ch == 36) {
+              break
+            }
             q = q + 1
           }
           if q > p + 1 && maybe_slot[irc_name_bucket(t, p, q)] {
-            priv_slots.remove(irc_slice(t, p, q))
+            priv_slots.remove(t.slice(p, q))
           }
           p = q
         } else {
@@ -3153,7 +3269,7 @@ fn irc_cancel_xblock_rc(
       while inc_li >= bs {
         if !deleted[inc_li] {
           let inc_t = code[inc_li]
-          if inc_t.length() > 0 && str_code_at(inc_t, 0) == 99 && irc_match_rc_call(inc_t) == 1 {
+          if inc_t.length() > 0 && inc_t.code_unit_at(0) == 99 && irc_match_rc_call(inc_t) == 1 {
             let x = irc_extract_rc_arg(inc_t)
             if irc_is_valid_qbe_tmp(x) && irc_def_is_unique(def_count, x) {
               let aliases_x : Map[String, Bool] = Map::new()
@@ -3166,8 +3282,8 @@ fn irc_cancel_xblock_rc(
               while k < ti && ok {
                 if !deleted[k] {
                   let t = code[k]
-                  if t.length() > 0 && str_code_at(t, 0) != 64 {
-                    let rc_k = if str_code_at(t, 0) == 99 { irc_match_rc_call(t) } else { 0 }
+                  if t.length() > 0 && t.code_unit_at(0) != 64 {
+                    let rc_k = if t.code_unit_at(0) == 99 { irc_match_rc_call(t) } else { 0 }
                     if rc_k == 2 {
                       let darg = irc_extract_rc_arg(t)
                       if aliases_x.contains(darg) {
@@ -3312,8 +3428,8 @@ fn irc_cancel_xblock_rc(
                   while uk < u_scan_end && ok {
                     if !deleted[uk] {
                       let t = code[uk]
-                      if t.length() > 0 && str_code_at(t, 0) != 64 {
-                        let rc_k = if str_code_at(t, 0) == 99 { irc_match_rc_call(t) } else { 0 }
+                      if t.length() > 0 && t.code_unit_at(0) != 64 {
+                        let rc_k = if t.code_unit_at(0) == 99 { irc_match_rc_call(t) } else { 0 }
                         if rc_k == 2 {
                           let darg = irc_extract_rc_arg(t)
                           if aliases_x.contains(darg) {
@@ -3463,7 +3579,7 @@ fn irc_cleanup_fn_body_fast(
   while i < after_cancel.length() {
     let line = after_cancel[i]
     let ws = irc_first_non_ws(line)
-    if ws < line.length() && str_code_at(line, ws) == 99 {
+    if ws < line.length() && line.code_unit_at(ws) == 99 {
       let t = irc_trim(line)
       let kind = irc_match_rc_call(t)
       if kind != 0 {
@@ -3485,14 +3601,14 @@ fn irc_cleanup_fn_body_fast(
 /// Extract a QBE global symbol starting at `$` at `s[pos]`: either `$"..."`
 /// (quote/escape-aware) or `$[A-Za-z0-9._$]+`. Returns `""` if invalid.
 fn irc_extract_global_sym(s : String, pos : Int, end : Int) -> String {
-  if pos >= end || str_code_at(s, pos) != 36 {
+  if pos >= end || s.code_unit_at(pos) != 36 {
     return ""
   }
-  if pos + 1 < end && str_code_at(s, pos + 1) == 34 {
+  if pos + 1 < end && s.code_unit_at(pos + 1) == 34 {
     let mut i = pos + 2
     let mut esc = false
     while i < end {
-      let c = str_code_at(s, i)
+      let c = s.code_unit_at(i)
       if esc {
         esc = false
       } else if c == 92 {
@@ -3505,7 +3621,7 @@ fn irc_extract_global_sym(s : String, pos : Int, end : Int) -> String {
     return ""
   }
   let mut j = pos + 1
-  while j < end && irc_is_qbe_ident_char(str_code_at(s, j)) {
+  while j < end && irc_is_qbe_ident_char(s.code_unit_at(j)) {
     j = j + 1
   }
   if j > pos + 1 {
@@ -3531,7 +3647,7 @@ fn irc_extract_fn_name(fn_hdr : String) -> String {
   let mut last_dollar = -1
   let mut i = 0
   while i < lp {
-    let c = str_code_at(hdr, i)
+    let c = hdr.code_unit_at(i)
     if in_quote {
       if escaped {
         escaped = false
@@ -3543,7 +3659,7 @@ fn irc_extract_fn_name(fn_hdr : String) -> String {
     } else if c == 34 {
       in_quote = true
     } else if c == 36 {
-      if i == 0 || !irc_is_qbe_ident_char(str_code_at(hdr, i - 1)) {
+      if i == 0 || !irc_is_qbe_ident_char(hdr.code_unit_at(i - 1)) {
         last_dollar = i
       }
     }
@@ -3558,7 +3674,7 @@ fn irc_extract_fn_name(fn_hdr : String) -> String {
   }
   let mut tail = last_dollar + sym.length()
   while tail < lp {
-    if !irc_is_ws(str_code_at(hdr, tail)) {
+    if !irc_is_ws(hdr.code_unit_at(tail)) {
       return ""
     }
     tail = tail + 1
@@ -3578,41 +3694,41 @@ fn irc_extract_direct_call_target(t : String) -> String {
   let mut p = 0
   if irc_has_kw_sep(t, "call") {
     p = 4
-  } else if str_code_at(t, 0) == 37 {
+  } else if t.code_unit_at(0) == 37 {
     let eq = irc_find_char_unquoted(t, 1, 61)
     if eq < 0 {
       return ""
     }
     p = eq + 1
-    while p < n && irc_is_ws(str_code_at(t, p)) {
+    while p < n && irc_is_ws(t.code_unit_at(p)) {
       p = p + 1
     }
     if p >= n {
       return ""
     }
-    let tc = str_code_at(t, p)
+    let tc = t.code_unit_at(p)
     if tc == 58 {
       p = p + 1
       let ts = p
-      while p < n && irc_is_qbe_ident_char(str_code_at(t, p)) {
+      while p < n && irc_is_qbe_ident_char(t.code_unit_at(p)) {
         p = p + 1
       }
       if p == ts {
         return ""
       }
     } else if irc_is_qbe_ident_char(tc) {
-      while p < n && irc_is_qbe_ident_char(str_code_at(t, p)) {
+      while p < n && irc_is_qbe_ident_char(t.code_unit_at(p)) {
         p = p + 1
       }
     } else {
       return ""
     }
-    while p < n && irc_is_ws(str_code_at(t, p)) {
+    while p < n && irc_is_ws(t.code_unit_at(p)) {
       p = p + 1
     }
     if p + 4 < n &&
       irc_slice_starts_with(t, p, n, "call") &&
-      !irc_is_qbe_ident_char(str_code_at(t, p + 4)) {
+      !irc_is_qbe_ident_char(t.code_unit_at(p + 4)) {
       p = p + 4
     } else {
       return ""
@@ -3620,7 +3736,7 @@ fn irc_extract_direct_call_target(t : String) -> String {
   } else {
     return ""
   }
-  while p < n && irc_is_ws(str_code_at(t, p)) {
+  while p < n && irc_is_ws(t.code_unit_at(p)) {
     p = p + 1
   }
   let sym = irc_extract_global_sym(t, p, n)
@@ -3685,7 +3801,7 @@ fn irc_build_expand_mask(
       while li < be {
         let raw = fn_lines[li]
         let ws = irc_first_non_ws(raw)
-        if ws < raw.length() && str_code_at(raw, ws) == 99 {
+        if ws < raw.length() && raw.code_unit_at(ws) == 99 {
           let t = irc_strip_comment(raw)
           let kind = irc_match_rc_call(t)
           if kind != 0 && irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
@@ -3762,7 +3878,7 @@ fn irc_within_inline_budget_mask(
   let mut i = 0
   while i < fn_lines.length() {
     let t = irc_strip_comment(fn_lines[i])
-    if t.length() > 1 && str_code_at(t, 0) == 64 {
+    if t.length() > 1 && t.code_unit_at(0) == 64 {
       nblk = nblk + 1L
     } else if i < expand_mask.length() && expand_mask[i] {
       let kind = irc_match_rc_call(t)
@@ -3796,7 +3912,7 @@ fn irc_within_inline_budget_mask(
 fn irc_extract_label_tok(t : String) -> String {
   let n = t.length()
   let mut i = 1
-  while i < n && irc_is_label_char(str_code_at(t, i)) {
+  while i < n && irc_is_label_char(t.code_unit_at(i)) {
     i = i + 1
   }
   irc_slice(t, 0, i)
@@ -3822,12 +3938,12 @@ fn irc_rewrite_phi_line(
   let mut p = phi_end
   let mut last = 0
   while p < code_end {
-    while p < code_end && irc_is_ws(str_code_at(line, p)) {
+    while p < code_end && irc_is_ws(line.code_unit_at(p)) {
       p = p + 1
     }
-    if p < code_end && str_code_at(line, p) == 64 {
+    if p < code_end && line.code_unit_at(p) == 64 {
       let mut j = p + 1
-      while j < code_end && irc_is_label_char(str_code_at(line, j)) {
+      while j < code_end && irc_is_label_char(line.code_unit_at(j)) {
         j = j + 1
       }
       if j > p + 1 {
@@ -3849,7 +3965,7 @@ fn irc_rewrite_phi_line(
     let mut v_in_quote = false
     let mut v_escaped = false
     while p < code_end {
-      let c = str_code_at(line, p)
+      let c = line.code_unit_at(p)
       if v_in_quote {
         if v_escaped {
           v_escaped = false
@@ -3904,7 +4020,7 @@ fn irc_expand_fn_body_mask(
   while i < fn_lines.length() {
     let line = fn_lines[i]
     let t = irc_strip_comment(line)
-    if t.length() > 1 && str_code_at(t, 0) == 64 {
+    if t.length() > 1 && t.code_unit_at(0) == 64 {
       if cur_orig.length() > 0 && cur_tail != cur_orig {
         tail_map.set(cur_orig, cur_tail)
       }
@@ -4092,7 +4208,7 @@ fn irc_analyze_fn_body(
     let mut li = bs
     while li < be {
       let t = irc_strip_comment(fn_lines[li])
-      if t.length() > 0 && str_code_at(t, 0) != 64 {
+      if t.length() > 0 && t.code_unit_at(0) != 64 {
         eff_insts = eff_insts + 1
         let kind = irc_match_rc_call(t)
         if kind != 0 {
@@ -4147,7 +4263,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
     while pos < n {
       let line_start = pos
       let mut line_end = pos
-      while line_end < n && str_code_at(ssa, line_end) != 10 {
+      while line_end < n && ssa.code_unit_at(line_end) != 10 {
         line_end = line_end + 1
       }
       let next_pos = if line_end < n { line_end + 1 } else { n }
@@ -4175,7 +4291,6 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         let mut body_end = n
         let mut close_end = n
         let mut fn_end = n
-        let mut ascii_body = true
         let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
         while cur < n {
           let ls = cur
@@ -4188,7 +4303,6 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
             if b == 10 {
               break
             }
-            if b >= 128 { ascii_body = false }
             if b == 34 || b == 35 || b == 123 || b == 125 {
               plain = false
             }
@@ -4234,16 +4348,16 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           continue
         }
         if line_start > raw_start {
-          out.write_string(irc_slice(ssa, raw_start, line_start))
+          out.write_substring(ssa, raw_start, line_start)
         }
         let fn_hdr = irc_slice(ssa, line_start, line_end)
         out.write_string(fn_hdr)
         out.write_char('\n')
-        let body = irc_body_lines(ssa, body_start, body_end, raw_body, ascii_body)
+        let body = irc_body_lines(raw_body)
         let cleaned = irc_cleanup_fn_body_fast(fn_hdr, body, disable_mask)
         irc_emit_lines(cleaned, out)
         if body_end < n {
-          out.write_string(irc_slice(ssa, body_end, close_end))
+          out.write_substring(ssa, body_end, close_end)
           out.write_char('\n')
         }
         pos = fn_end
@@ -4252,12 +4366,12 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         pos = next_pos
       }
     }
-    if raw_start == 0 && n > 0 && str_code_at(ssa, n - 1) == 10 {
+    if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
       return ssa
     }
     if raw_start < n {
-      out.write_string(irc_slice(ssa, raw_start, n))
-      if str_code_at(ssa, n - 1) != 10 {
+      out.write_substring(ssa, raw_start, n)
+      if ssa.code_unit_at(n - 1) != 10 {
         out.write_char('\n')
       }
     }
@@ -4278,7 +4392,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
   while pos < n {
     let line_start = pos
     let mut line_end = pos
-    while line_end < n && str_code_at(ssa, line_end) != 10 {
+    while line_end < n && ssa.code_unit_at(line_end) != 10 {
       line_end = line_end + 1
     }
     let next_pos = if line_end < n { line_end + 1 } else { n }
@@ -4306,7 +4420,6 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
       let mut body_end = n
       let mut close_end = n
       let mut fn_end = n
-      let mut ascii_body = true
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
       while cur < n {
         let ls = cur
@@ -4319,7 +4432,6 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           if b == 10 {
             break
           }
-          if b >= 128 { ascii_body = false }
           if b == 34 || b == 35 || b == 123 || b == 125 {
             plain = false
           }
@@ -4367,7 +4479,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
       }
       let fn_hdr = irc_slice(ssa, line_start, line_end)
       let fn_name = irc_extract_fn_name(fn_hdr)
-      let body = irc_body_lines(ssa, body_start, body_end, raw_body, ascii_body)
+      let body = irc_body_lines(raw_body)
       if !has_rc {
         let cfg = irc_build_cfg(body)
         let loop_info = irc_compute_hot_loops(
@@ -4447,7 +4559,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
   while mi < mod_fns.length() {
     let mf = mod_fns[mi]
     if mf.line_start > raw_start {
-      out.write_string(irc_slice(ssa, raw_start, mf.line_start))
+      out.write_substring(ssa, raw_start, mf.line_start)
     }
     out.write_string(mf.fn_hdr)
     out.write_char('\n')
@@ -4471,19 +4583,19 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
       }
     }
     if mf.body_end < n {
-      out.write_string(irc_slice(ssa, mf.body_end, mf.close_end))
+      out.write_substring(ssa, mf.body_end, mf.close_end)
       out.write_char('\n')
     }
     raw_start = mf.fn_end
     mi = mi + 1
   }
 
-  if raw_start == 0 && n > 0 && str_code_at(ssa, n - 1) == 10 {
+  if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
     return ssa
   }
   if raw_start < n {
-    out.write_string(irc_slice(ssa, raw_start, n))
-    if str_code_at(ssa, n - 1) != 10 {
+    out.write_substring(ssa, raw_start, n)
+    if ssa.code_unit_at(n - 1) != 10 {
       out.write_char('\n')
     }
   }

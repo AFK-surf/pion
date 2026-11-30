@@ -408,3 +408,66 @@ test "ssa_dedup: end-to-end compiled Pion closures and generic container writes 
   assert_true(opt.contains("add $__pion_clo_env_0_hdr, 24") || opt.contains("add $__pion_clo_env_1_hdr, 24"), "distinct env refs in main")
   assert_true(opt.contains("add $__pion_clo_env_1_hdr, 24") && opt.contains("add $__pion_clo_env_2_hdr, 24") || (opt.contains("add $__pion_clo_env_0_hdr, 24") && opt.contains("add $__pion_clo_env_1_hdr, 24")), "main must reference two distinct closure env headers")
 }
+
+///|
+test "ssa_dedup: reverse-ref multi-round chain, plain-fn clo alloc prev-line, and adjacent-token fallback" {
+  // 1. Multi-round chain where `$root` initially calls `$mid_y` (folded -> `$mid_x` in round 0),
+  //    and `$mid_x` folds -> `$mid_w` in round 1 once `$leaf_b` folds -> `$leaf_a`.
+  //    `ref_funcs` must dynamically register `$root` under `$mid_x` after round 0 so round 1 rewrites `$root`.
+  //    Also verify `raw_touched` rewrites a raw `data` segment referencing `$mid_y` through the full chain,
+  //    and verify the lex path (`body_has_qh == true`, with `#` comment and `"` string) cascades identically.
+  let chain =
+    "data $pion_vtable_0 = align 8 { l $pion_wrap_mid_y }\n\n" +
+    "export function l $root() {\n@start\n    %r =l call $pion_wrap_mid_y()\n    ret %r\n}\n\n" +
+    "export function l $root_qh() {\n@start\n    # comment mentioning $pion_wrap_mid_y\n    %r =l call $pion_wrap_mid_y()\n    ret %r\n}\n\n" +
+    "function l $pion_wrap_mid_w() {\n@start\n    %r =l call $leaf_a()\n    ret %r\n}\n\n" +
+    "function l $pion_wrap_mid_x() {\n@start\n    %r =l call $leaf_b()\n    ret %r\n}\n\n" +
+    "function l $pion_wrap_mid_y() {\n@start\n    %r =l call $leaf_b()\n    ret %r\n}\n\n" +
+    "function l $leaf_a() {\n@start\n    ret 42\n}\n\n" +
+    "function l $leaf_b() {\n@s0\n    ret 42\n}\n"
+  let chain_out = dedup_pion_native_ssa(chain)
+  assert_true(chain_out.contains("data $pion_vtable_0 = align 8 { l $pion_wrap_mid_w }"), "raw_touched must rewrite data ref through transitive chain")
+  assert_true(chain_out.contains("export function l $root() {\n@start\n    %r =l call $pion_wrap_mid_w()"), "root must chase transitive alias mid_y -> mid_x -> mid_w")
+  assert_true(chain_out.contains("# comment mentioning $pion_wrap_mid_y\n    %r =l call $pion_wrap_mid_w()"), "body_has_qh lex path preserves comment and chases transitive alias")
+  assert_true(!chain_out.contains("function l $pion_wrap_mid_x("), "mid_x folded in round 1")
+  assert_true(!chain_out.contains("function l $pion_wrap_mid_y("), "mid_y folded in round 0")
+
+  // 2. Plain function body (`!body_has_qh`): on-demand prev-line `last_clo_alloc_dst` lookup.
+  //    `$pion_clo_ok_b` stored right after `$pion_alloc_uninit(..., w 6, ...)` is safe to fold;
+  //    `$pion_clo_blank_b` separated only by blank/whitespace lines must ALSO fold (parity with full scan);
+  //    `$pion_clo_sep_b` separated by an unrelated instruction must stay protected (not dropped).
+  let clo_ssa =
+    "export function l $mk() {\n@start\n" +
+    "    %c1 =l call $pion_alloc_uninit(w 24, w 6, w 0)\n" +
+    "    storel $pion_clo_ok_a, %c1\n" +
+    "    %c2 =l call $pion_alloc_uninit(w 24, w 6, w 0)\n" +
+    "    storel $pion_clo_ok_b, %c2\n" +
+    "    %c2b =l call $pion_alloc_uninit(w 24, w 6, w 0)\n" +
+    "\n" +
+    "    \t  \n" +
+    "    storel $pion_clo_blank_b, %c2b\n" +
+    "    %c3 =l call $pion_alloc_uninit(w 24, w 6, w 0)\n" +
+    "    %nop =w add 1, 2\n" +
+    "    storel $pion_clo_sep_b, %c3\n" +
+    "    ret %c1\n}\n\n" +
+    "function l $pion_clo_ok_a(l %e) {\n@start\n    ret 7\n}\n\n" +
+    "function l $pion_clo_ok_b(l %e) {\n@start\n    ret 7\n}\n\n" +
+    "function l $pion_clo_blank_b(l %e) {\n@start\n    ret 7\n}\n\n" +
+    "function l $pion_clo_sep_b(l %e) {\n@start\n    ret 7\n}\n"
+  let clo_out = dedup_pion_native_ssa(clo_ssa)
+  assert_true(!clo_out.contains("function l $pion_clo_ok_b("), "adjacent clo alloc store folds safely")
+  assert_true(clo_out.contains("storel $pion_clo_ok_a, %c2"), "rewritten to canonical closure code")
+  assert_true(!clo_out.contains("function l $pion_clo_blank_b("), "blank lines between clo alloc and store still fold")
+  assert_true(clo_out.contains("storel $pion_clo_ok_a, %c2b"), "blank-separated store rewritten to canonical closure code")
+  assert_true(clo_out.contains("function l $pion_clo_sep_b("), "separated store keeps sep_b protected")
+
+  // 3. Plain function body with adjacent-token `$` (`%v$t_b` inside temp name vs real `$t_b` call):
+  //    must fall back to full lexer and leave `%v$t_b` untouched while rewriting `call $t_b()`.
+  let adj_ssa =
+    "export function l $caller(l %v$t_b) {\n@start\n    %r =l call $t_b(l %v$t_b)\n    ret %r\n}\n\n" +
+    "function l $t_a(l %x) {\n@start\n    ret %x\n}\n\n" +
+    "function l $t_b(l %y) {\n@start\n    ret %y\n}\n"
+  let adj_out = dedup_native_ssa(adj_ssa)
+  assert_true(adj_out.contains("call $t_a(l %v$t_b)"), "temp %v$t_b preserved while $t_b rewritten to $t_a")
+  assert_true(!adj_out.contains("function l $t_b("), "$t_b folded into $t_a")
+}
