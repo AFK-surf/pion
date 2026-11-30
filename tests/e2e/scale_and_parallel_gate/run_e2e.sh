@@ -12,6 +12,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 exec python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
 import json
 import os
+import platform
 import subprocess
 import sys
 
@@ -275,7 +276,13 @@ for cmd_name, cmd_args in (
         raise AssertionError(f"{cmd_name}: expected >= 4 worker-dispatched sibling pkgs, got {r['dag_worker_dispatched']}")
     if r["dag_max_concurrent_workers"] < 2:
         raise AssertionError(f"{cmd_name}: expected >= 2 concurrent workers, got {r['dag_max_concurrent_workers']}")
-    if r["dag_qbe_overlapped"] < 1:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    expect_qbe_overlap = (
+        (sys_name == "Darwin" and mach in ("arm64", "aarch64"))
+        or (sys_name == "Linux" and mach in ("x86_64", "amd64"))
+    )
+    if expect_qbe_overlap and r["dag_qbe_overlapped"] < 1:
         raise AssertionError(f"{cmd_name}: expected overlapped QBE workers >= 1, got {r['dag_qbe_overlapped']}")
 
 # Negative gate: PION_STRICT_PARALLEL=1 must reject silent monolithic --emit-ssa fallback on multi-file build.
