@@ -47,6 +47,9 @@
 #      check_frames.py; amd64_sysv has no xmm saves.
 #   4. An ASan + UBSan QBE replays every input above for amd64_win, amd64_sysv
 #      (text and --obj), arm64 and arm64_apple with output equal to out/qbe.
+#   5. rega_hint.ssa: cross-target (amd64_win, amd64_win --seh, amd64_sysv,
+#      arm64_apple) regression check verifying zero `endbr64` on amd64_win and
+#      no caller-saved/callee-saved ping-pong moves for call-crossing temps.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -688,4 +691,46 @@ elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
 else
   echo "NOTE: $CC_BIN -fsanitize=address,undefined unavailable; skipping the sanitized QBE replay"
 fi
+
+# 5. Regression: rega sethint must ignore avoided caller-saved registers in hint.m
+# (no callee<->caller ping-pong across sequential calls on amd64_win/amd64_sysv/arm64_apple)
+# and amd64_win prologues must not emit unused CET endbr64.
+cat > "$TMP_DIR/rega_hint.ssa" <<'EOF'
+export function $p120_seq_calls(l %p) {
+@start
+	%a0 =l add %p, 8
+	%v0 =l loadl %a0
+	call $p120_sink(l %v0)
+	%a1 =l add %p, 16
+	%v1 =l loadl %a1
+	call $p120_sink(l %v1)
+	%a2 =l add %p, 24
+	%v2 =l loadl %a2
+	call $p120_sink(l %v2)
+	ret
+}
+EOF
+python3 -E - "$QBE" "$TMP_DIR/rega_hint.ssa" <<'PYEOF' || fail "rega hint / win64 endbr64 regression"
+import re, subprocess, sys
+
+qbe, ssa = sys.argv[1], sys.argv[2]
+for tgt, extra in [("amd64_win", []), ("amd64_win", ["--seh"]), ("amd64_sysv", []), ("arm64_apple", [])]:
+    out = subprocess.check_output([qbe, *extra, "-t", tgt, ssa], text=True)
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if tgt == "amd64_win" and any(l == "endbr64" for l in lines):
+        raise SystemExit(f"unexpected endbr64 in {tgt} {extra}")
+    # No back-to-back reg<->reg ping-pong copies (movq %a, %b; movq %b, %a or mov xA, xB; mov xB, xA).
+    for a, b in zip(lines, lines[1:]):
+        m1 = re.match(r'^(movq|mov)\s+([^,\s]+),\s*([^,\s]+)$', a)
+        m2 = re.match(r'^(movq|mov)\s+([^,\s]+),\s*([^,\s]+)$', b)
+        if m1 and m2 and m1.group(1) == m2.group(1) and m1.group(2) == m2.group(3) and m1.group(3) == m2.group(2):
+            raise SystemExit(f"ping-pong move in {tgt} {extra}: {a} / {b}")
+    # Exactly 1 reg-to-reg copy of the parameter into a callee-saved register (not 4).
+    if tgt.startswith("amd64"):
+        movs = [l for l in lines if re.match(r'^movq\s+%\w+,\s*%\w+$', l) and "%rsp" not in l and "%rbp" not in l]
+    else:
+        movs = [l for l in lines if re.match(r'^mov\s+x\d+,\s*x\d+$', l)]
+    if len(movs) != 1:
+        raise SystemExit(f"expected 1 param save move in {tgt} {extra}, got {len(movs)}: {movs}")
+PYEOF
 echo "p120 OK"

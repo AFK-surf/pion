@@ -8,7 +8,6 @@ is required; without it the same layout must carry none of them.
 A framed function (one with pushes, a frame, saved xmm or %rbp) must be
 
     .seh_proc NAME
-    endbr64
     [movq %rcx/%rdx/%r8/%r9, 0x8..0x20(%rsp)]              vararg homes
     [pushq %rbp; .seh_pushreg %rbp]
     {pushq %R; .seh_pushreg %R}                            GPRs
@@ -116,9 +115,8 @@ def check(fn, ins, need):
     framed = at(0) == f'.seh_proc {fn}'
     if framed:
         k += 1
-    if at(k) != 'endbr64':
-        fail(fn, 'no endbr64')
-    k += 1
+    if at(k) == 'endbr64':
+        fail(fn, 'unexpected endbr64 on amd64_win')
     vararg = False
     while re.match(r'^movq %(rcx|rdx|r8|r9), 0x[0-9a-f]+\(%rsp\)$', at(k)):
         vararg = True
