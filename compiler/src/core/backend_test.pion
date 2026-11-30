@@ -23390,3 +23390,110 @@ test "p137_crossblock_borrow_forin_is_tuple_and_reset_batch" {
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(!wasm_ssa.contains("$pion_rc_dec_mask"), wasm_ssa)
 }
+
+///|
+test "p138_dead_struct_update_inplace_reuse" {
+  let src =
+    #|pub struct BigStyle {
+    #|  w : Double
+    #|  h : Double
+    #|  a : String
+    #|  b : String
+    #|  c : Option[String]
+    #|  d : Option[String]
+    #|}
+    #|pub struct MutPair {
+    #|  mut x : Int
+    #|  mut y : Int
+    #|}
+    #|pub struct StrPair {
+    #|  a : String
+    #|  b : String
+    #|}
+    #|fn StrPair::replace_self(mut self : StrPair) -> String {
+    #|  self = StrPair::{ a: "rep_a", b: "rep_b" }
+    #|  "override_a"
+    #|}
+    #|fn MutPair::set_x(self : MutPair, v : Int) -> Unit {
+    #|  self.x = v
+    #|}
+    #|fn mk(tag : String) -> BigStyle {
+    #|  BigStyle::{ w: 1.0, h: 2.0, a: tag, b: "b", c: Some("c"), d: None }
+    #|}
+    #|pub fn reuse_dead_local(tag : String) -> BigStyle {
+    #|  let d0 = mk(tag)
+    #|  let d1 = BigStyle::{ ..d0, w: d0.w + 10.0 }
+    #|  d1
+    #|}
+    #|pub fn reuse_self_assign(tag : String) -> BigStyle {
+    #|  let mut s = mk(tag)
+    #|  s = BigStyle::{ ..s, a: "n1", b: "n2" }
+    #|  s
+    #|}
+    #|pub fn reuse_temp(tag : String) -> BigStyle {
+    #|  BigStyle::{ ..mk(tag), h: 9.0 }
+    #|}
+    #|pub fn no_reuse_param(p : BigStyle) -> BigStyle {
+    #|  BigStyle::{ ..p, w: 3.0 }
+    #|}
+    #|pub fn no_reuse_mut_eval_order() -> MutPair {
+    #|  let m = MutPair::{ x: 1, y: 2 }
+    #|  MutPair::{ ..m, y: { m.x = 99; 20 } }
+    #|}
+    #|pub fn no_reuse_mut_self_replace_assign(tag : String) -> StrPair {
+    #|  let mut s = StrPair::{ a: tag, b: "old_b" }
+    #|  s = StrPair::{ ..s, a: s.replace_self() }
+    #|  s
+    #|}
+    #|pub fn no_reuse_mut_self_replace_return(tag : String) -> StrPair {
+    #|  let mut s = StrPair::{ a: tag, b: "old_b" }
+    #|  return StrPair::{ ..s, a: s.replace_self() }
+    #|}
+    #|pub fn no_reuse_mut_setter_alias() -> MutPair {
+    #|  let m = MutPair::{ x: 1, y: 2 }
+    #|  let alias = m
+    #|  MutPair::{ ..m, y: { alias.set_x(99); 20 } }
+    #|}
+  let cr = check_source_files_full("p138_su", ["su.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let f_dead = j2_extract_fn(nat_ssa, "function l $pion_fn_reuse_dead_local(")
+  assert_true(f_dead.contains("@su_reuse_"), f_dead)
+  assert_true(f_dead.contains("@su_alloc_"), f_dead)
+  let f_self = j2_extract_fn(nat_ssa, "function l $pion_fn_reuse_self_assign(")
+  assert_true(f_self.contains("@su_reuse_"), f_self)
+  assert_true(f_self.contains("call $pion_rc_dec_mask("), f_self)
+  let f_tmp = j2_extract_fn(nat_ssa, "function l $pion_fn_reuse_temp(")
+  assert_true(f_tmp.contains("@su_reuse_"), f_tmp)
+  // Negative 1: borrowed parameter must never emit in-place reuse.
+  let f_param = j2_extract_fn(nat_ssa, "function l $pion_fn_no_reuse_param(")
+  assert_true(!f_param.contains("@su_reuse_"), f_param)
+  // Negative 2: override mutating a non-overridden `mut` field must preserve eval order.
+  let f_mut = j2_extract_fn(nat_ssa, "function l $pion_fn_no_reuse_mut_eval_order(")
+  assert_true(!f_mut.contains("@su_reuse_"), f_mut)
+  // Negative 3: `mut self` method replacing base inside override (SAssign + SReturn).
+  let f_ms1 = j2_extract_fn(nat_ssa, "function l $pion_fn_no_reuse_mut_self_replace_assign(")
+  assert_true(!f_ms1.contains("@su_reuse_"), f_ms1)
+  let f_ms2 = j2_extract_fn(nat_ssa, "function l $pion_fn_no_reuse_mut_self_replace_return(")
+  assert_true(!f_ms2.contains("@su_reuse_"), f_ms2)
+  // Negative 4: aliased setter mutating a non-overridden `mut` field (SPEC §234 barrier).
+  let f_msa = j2_extract_fn(nat_ssa, "function l $pion_fn_no_reuse_mut_setter_alias(")
+  assert_true(!f_msa.contains("@su_reuse_"), f_msa)
+  // Toggle: bit 256 (`struct_reuse`) disables in-place reuse completely.
+  let dis_ssa = emit_qbe_package_multi_entry_target_opts(
+    cr.pkg,
+    cr.tc,
+    true,
+    true,
+    [],
+    false,
+    "amd64_sysv",
+    "main",
+    false,
+    256,
+  ).ssa
+  assert_true(!dis_ssa.contains("@su_reuse_"), dis_ssa)
+  // Wasm32 must not emit native header checks or `@su_reuse_`.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("@su_reuse_"), wasm_ssa)
+}

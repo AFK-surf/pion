@@ -9747,6 +9747,178 @@ fn qbe_stmts_assigns_ident(stmts : Array[Stmt], name : String) -> Bool {
 }
 
 ///|
+/// Defense-in-depth mutation check for `name`: returns true whenever `e` assigns
+/// `name`, passes `name` via `EMutArg`, OR invokes a `mut self` method directly
+/// on `name` (checked via `cur_tc.mut_recv_calls` even if not pre-lowered).
+fn qbe_expr_mutates_ident_tc(cur_tc : TypeChecker, e : Expr, name : String) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => false
+    EMutArg(inner, _) =>
+      qbe_mut_place_root(inner) == name || qbe_expr_mutates_ident_tc(cur_tc, inner, name)
+    EUnary(_, inner, _)
+    | EMove(inner, _)
+    | EAs(inner, _, _)
+    | EField(inner, _, _)
+    | ETry(inner, _)
+    | ENamedArg(_, _, inner, _) => qbe_expr_mutates_ident_tc(cur_tc, inner, name)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, l, name) || qbe_expr_mutates_ident_tc(cur_tc, r, name)
+    ECall(callee, args, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, callee, name) {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, args[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EMethodCall(obj, _, args, msp) => {
+      if cur_tc.mut_recv_calls.contains(span_key(msp)) && qbe_mut_place_root(obj) == name {
+        return true
+      }
+      if qbe_expr_mutates_ident_tc(cur_tc, obj, name) {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, args[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, elems[i], name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(b) => if qbe_expr_mutates_ident_tc(cur_tc, b, name) { return true }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        if qbe_expr_mutates_ident_tc(cur_tc, fields[i].value, name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EBlock(stmts, _) => qbe_stmts_mutates_ident_tc(cur_tc, stmts, name)
+    EIf(cond, then_stmts, else_opt, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, cond, name) ||
+        qbe_stmts_mutates_ident_tc(cur_tc, then_stmts, name) {
+        return true
+      }
+      match else_opt {
+        None => false
+        Some(el) => qbe_expr_mutates_ident_tc(cur_tc, el, name)
+      }
+    }
+    EIs(scrut, _, _) => qbe_expr_mutates_ident_tc(cur_tc, scrut, name)
+    EMatch(scrut, arms, _) => {
+      if qbe_expr_mutates_ident_tc(cur_tc, scrut, name) {
+        return true
+      }
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) => if qbe_expr_mutates_ident_tc(cur_tc, ge, name) { return true }
+          None => ()
+        }
+        if qbe_expr_mutates_ident_tc(cur_tc, arms[i].body, name) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EClosure(_, _, body, _) => qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+  }
+}
+
+///|
+fn qbe_stmt_mutates_ident_tc(cur_tc : TypeChecker, s : Stmt, name : String) -> Bool {
+  match s {
+    SLet(_, _, _, init, _) => qbe_expr_mutates_ident_tc(cur_tc, init, name)
+    SLetTuple(_, _, init, _) => qbe_expr_mutates_ident_tc(cur_tc, init, name)
+    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+      match lhs {
+        EIdent(n, _) => if n == name { return true }
+        _ => ()
+      }
+      qbe_expr_mutates_ident_tc(cur_tc, lhs, name) || qbe_expr_mutates_ident_tc(cur_tc, rhs, name)
+    }
+    SWhile(cond, body, _) | SGuard(cond, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, cond, name) || qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SBenchLoop(body, _) => qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SFor(init_s, cond, step_s, body, _) =>
+      qbe_stmt_mutates_ident_tc(cur_tc, init_s, name) ||
+      qbe_expr_mutates_ident_tc(cur_tc, cond, name) ||
+      qbe_stmt_mutates_ident_tc(cur_tc, step_s, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SForRange(_, start_e, end_e, _, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, start_e, name) ||
+      qbe_expr_mutates_ident_tc(cur_tc, end_e, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SForIn(_, _, iter_e, body, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, iter_e, name) ||
+      qbe_stmts_mutates_ident_tc(cur_tc, body, name)
+    SReturn(opt, _) =>
+      match opt {
+        None => false
+        Some(e) => qbe_expr_mutates_ident_tc(cur_tc, e, name)
+      }
+    SBreak(_) | SContinue(_) => false
+    SDebugAssert(c, m, _) =>
+      qbe_expr_mutates_ident_tc(cur_tc, c, name) || qbe_expr_mutates_ident_tc(cur_tc, m, name)
+    SExpr(e, _) => qbe_expr_mutates_ident_tc(cur_tc, e, name)
+  }
+}
+
+///|
+fn qbe_stmts_mutates_ident_tc(cur_tc : TypeChecker, stmts : Array[Stmt], name : String) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    if qbe_stmt_mutates_ident_tc(cur_tc, stmts[i], name) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_expr_mutates_ident(g : QbeGen, e : Expr, name : String) -> Bool {
+  let cur_tc = qbe_generic_tc_for_pkg(g, qbe_norm_mono_pkg(g, g.mono_pkg))
+  qbe_expr_mutates_ident_tc(cur_tc, e, name)
+}
+
+///|
 fn qbe_expr_mentions_ident(e : Expr, name : String) -> Bool {
   match e {
     EInt(_, _)
@@ -52623,17 +52795,83 @@ fn qbe_emit_expr_inner(
     }
     EStructLit(sname, spread_opt, fields, lit_sp) => {
       let sp = lit_sp
+      let allow_struct_reuse = !g.target_wasm && (g.j2_disable_mask & 256) == 0
       let mut base_borrowed = false
+      let mut reuse_from_local = false
+      let mut reuse_local_slot = ""
+      let mut reuse_from_temp = false
       let base_qv_opt : Option[QbeVal] = match spread_opt {
-        Some(base_e) =>
+        Some(base_e) => {
+          // Consume any `movable_locals` entry for a spread base ident BEFORE
+          // emitting `base_e` or overrides so no fallback/override can double-move it.
+          let mut spread_was_movable = false
+          let mut spread_movable_slot = ""
+          if allow_struct_reuse {
+            match base_e {
+              EIdent(bname, _) =>
+                match g.movable_locals.get(bname) {
+                  Some(mslot) => {
+                    g.movable_locals.remove(bname)
+                    spread_was_movable = true
+                    spread_movable_slot = mslot
+                  }
+                  None => ()
+                }
+              _ => ()
+            }
+          }
           if !g.target_wasm && qbe_lookup_try_into_conv(g, expr_span(base_e)) is None {
-            let can_af = !qbe_expr_has_assign(base_e)
-            let ba = qbe_emit_arg_maybe_borrow_ext(g, base_e, expected, true, can_af)
-            base_borrowed = ba.borrowed
-            Some(ba.qv)
+            let mut handled_local_reuse = false
+            let mut local_reuse_qv = qval("0", TError)
+            if allow_struct_reuse && spread_was_movable {
+              match base_e {
+                EIdent(bname, _) =>
+                  match qbe_lookup_local(g, bname) {
+                    Some(bloc) =>
+                      if bloc.owned &&
+                        !bloc.is_cell &&
+                        bloc.ref_slot == "" &&
+                        !g.pinned_slots.contains(bloc.slot) &&
+                        !g.immortal_slots.contains(bloc.slot) &&
+                        spread_movable_slot == bloc.slot {
+                        let mut ov_assigns_base = false
+                        let mut oi = 0
+                        while oi < fields.length() {
+                          if qbe_expr_mutates_ident(g, fields[oi].value, bname) {
+                            ov_assigns_base = true
+                            break
+                          }
+                          oi = oi + 1
+                        }
+                        if !ov_assigns_base {
+                          let breg = qbe_load_local_slot(g, bloc.slot, bloc.ty)
+                          local_reuse_qv = qval(breg, bloc.ty)
+                          base_borrowed = true
+                          reuse_from_local = true
+                          reuse_local_slot = bloc.slot
+                          handled_local_reuse = true
+                        }
+                      }
+                    None => ()
+                  }
+                _ => ()
+              }
+            }
+            if handled_local_reuse {
+              Some(local_reuse_qv)
+            } else {
+              let can_af = !qbe_expr_has_assign(base_e)
+              let ba = qbe_emit_arg_maybe_borrow_ext(g, base_e, expected, true, can_af)
+              base_borrowed = ba.borrowed
+              if allow_struct_reuse && !ba.borrowed {
+                reuse_from_temp = true
+              }
+              Some(ba.qv)
+            }
           } else {
             Some(qbe_emit_expr(g, base_e, expected))
           }
+        }
         None => None
       }
       let tc_st_opt : Option[String] = if g.mono_pkg == "" {
@@ -52737,49 +52975,117 @@ fn qbe_emit_expr_inner(
             fi = fi + 1
           }
           let guards = qbe_arg_guards(g, field_exprs, order)
-          // `..base` fields are read before any override runs.
+          // Check whether this spread update qualifies for Perceus in-place reuse
+          // (non-generic native heap struct whose dead/owned base can be updated in
+          // place when unique at runtime without altering left-to-right override
+          // evaluation order or mutable non-overridden fields).
+          let mut can_reuse = false
           match base_qv_opt {
-            Some(bv) => {
-              let exits = qbe_guards_exit_before_order(g, guards, field_exprs, order)
-              let base_rc_slots : Array[Int] = []
-              let mut bi = 0
-              while bi < n_fields {
-                let mut is_over = false
-                fi = 0
-                while fi < fields.length() {
-                  if fields[fi].name == sinfo.field_names[bi] {
-                    is_over = true
-                  }
-                  fi = fi + 1
+            Some(bv) =>
+              if allow_struct_reuse &&
+                (reuse_from_local || reuse_from_temp) &&
+                n_fields > 0 &&
+                fields.length() > 0 &&
+                sinfo.decl.type_params.length() == 0 {
+                let ty_match = match subst_ty(bv.ty, g.cur_type_subst) {
+                  TStruct(bn, _) => bn == resolved_name
+                  _ => false
                 }
-                if !is_over {
-                  let concrete_ty = subst_ty(
-                    subst_ty(sinfo.field_tys[bi], subst),
-                    g.cur_type_subst,
-                  )
-                  let bp = qbe_tmp(g)
-                  qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
-                  let loaded = qbe_load_heap_slot(g, bp, concrete_ty)
-                  slot_vals[bi] = loaded
-                  slot_tys[bi] = concrete_ty
-                  if !g.target_wasm &&
-                    qbe_is_obj_ty(g, concrete_ty) &&
-                    !qbe_ty_has_param(concrete_ty) {
-                    base_rc_slots.push(bi)
-                  } else {
-                    qbe_rc_inc(g, loaded, concrete_ty)
+                if ty_match {
+                  let over_mask : Array[Bool] = Array::make(n_fields, false)
+                  let mut dup_field = false
+                  fi = 0
+                  while fi < fields.length() {
+                    let mut j = 0
+                    while j < n_fields {
+                      if sinfo.field_names[j] == fields[fi].name {
+                        if over_mask[j] {
+                          dup_field = true
+                        }
+                        over_mask[j] = true
+                        break
+                      }
+                      j = j + 1
+                    }
+                    fi = fi + 1
                   }
-                  qbe_guard_val(g, guards, QbeArgVal::{ qv: qval(loaded, concrete_ty), borrowed: false }, false, exits)
+                  // SPEC §234 soundness barrier: because `@su_alloc` defers reading
+                  // non-overridden fields until AFTER overrides execute, `qbe_expr_may_write_field`
+                  // MUST stay conservative (treating `mut self` calls / aliased field writes as
+                  // writing `fname_bi`) or reuse could observe post-override field values.
+                  let mut eval_order_ok = !dup_field
+                  let mut bi = 0
+                  while bi < n_fields && eval_order_ok {
+                    if !over_mask[bi] && sinfo.field_muts[bi] {
+                      let fname_bi = sinfo.field_names[bi]
+                      fi = 0
+                      while fi < fields.length() {
+                        if qbe_expr_may_write_field(g, fields[fi].value, fname_bi) {
+                          eval_order_ok = false
+                          break
+                        }
+                        fi = fi + 1
+                      }
+                    }
+                    bi = bi + 1
+                  }
+                  if eval_order_ok {
+                    can_reuse = true
+                  }
                 }
-                bi = bi + 1
               }
-              if base_rc_slots.length() > 0 {
-                qbe_emit_rc_inc_mask_for_slots(g, bv.reg, base_rc_slots, slot_vals, slot_tys)
+            None => ()
+          }
+          // `..base` fields are read before any override runs (unless `can_reuse`
+          // defers base copying to the `@su_alloc` fallback after evaluating overrides).
+          match base_qv_opt {
+            Some(bv) =>
+              if can_reuse {
+                if reuse_from_temp {
+                  let exits = qbe_guards_exit_before_order(g, guards, field_exprs, order)
+                  qbe_guard_val(g, guards, QbeArgVal::{ qv: bv, borrowed: false }, false, exits)
+                }
+              } else {
+                let exits = qbe_guards_exit_before_order(g, guards, field_exprs, order)
+                let base_rc_slots : Array[Int] = []
+                let mut bi = 0
+                while bi < n_fields {
+                  let mut is_over = false
+                  fi = 0
+                  while fi < fields.length() {
+                    if fields[fi].name == sinfo.field_names[bi] {
+                      is_over = true
+                    }
+                    fi = fi + 1
+                  }
+                  if !is_over {
+                    let concrete_ty = subst_ty(
+                      subst_ty(sinfo.field_tys[bi], subst),
+                      g.cur_type_subst,
+                    )
+                    let bp = qbe_tmp(g)
+                    qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
+                    let loaded = qbe_load_heap_slot(g, bp, concrete_ty)
+                    slot_vals[bi] = loaded
+                    slot_tys[bi] = concrete_ty
+                    if !g.target_wasm &&
+                      qbe_is_obj_ty(g, concrete_ty) &&
+                      !qbe_ty_has_param(concrete_ty) {
+                      base_rc_slots.push(bi)
+                    } else {
+                      qbe_rc_inc(g, loaded, concrete_ty)
+                    }
+                    qbe_guard_val(g, guards, QbeArgVal::{ qv: qval(loaded, concrete_ty), borrowed: false }, false, exits)
+                  }
+                  bi = bi + 1
+                }
+                if base_rc_slots.length() > 0 {
+                  qbe_emit_rc_inc_mask_for_slots(g, bv.reg, base_rc_slots, slot_vals, slot_tys)
+                }
+                if !base_borrowed {
+                  qbe_rc_dec(g, bv.reg, bv.ty)
+                }
               }
-              if !base_borrowed {
-                qbe_rc_dec(g, bv.reg, bv.ty)
-              }
-            }
             None => ()
           }
           // Precompute suffix mutation/call flags so eligible borrowed RC field
@@ -52787,7 +53093,7 @@ fn qbe_emit_expr_inner(
           let nf_in = fields.length()
           let later_mut_local = Array::make(nf_in, false)
           let later_mut_call = Array::make(nf_in, false)
-          if !g.target_wasm && nf_in >= 2 {
+          if !g.target_wasm && !can_reuse && nf_in >= 2 {
             let mut lml = false
             let mut lmc = false
             let mut ri = nf_in - 1
@@ -52822,6 +53128,7 @@ fn qbe_emit_expr_inner(
                 }
                 let mut can_defer_rc = false
                 if !g.target_wasm &&
+                  !can_reuse &&
                   nf_in >= 2 &&
                   !later_mut_local[fi] &&
                   !exp_is_dyn &&
@@ -53026,6 +53333,159 @@ fn qbe_emit_expr_inner(
               k = k + 1
             }
             qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
+          }
+          if can_reuse {
+            match base_qv_opt {
+              Some(bv) => {
+                if g.block_term {
+                  return qval("0", TStruct(resolved_name, []))
+                }
+                if reuse_from_local {
+                  qbe_emit(g, "storel 0, " + reuse_local_slot)
+                  g.moved_slots.set(reuse_local_slot, true)
+                }
+                // Coerce overridden field values once before branching so boxing/coercion
+                // runs once and both `@su_reuse` and `@su_alloc` store identical SSA regs.
+                let over_rc_slots : Array[Int] = []
+                let mut k = 0
+                while k < n_fields {
+                  if overridden[k] {
+                    let concrete_ty = subst_ty(
+                      subst_ty(sinfo.field_tys[k], subst),
+                      g.cur_type_subst,
+                    )
+                    let store_ty = if ty_has_unresolved(concrete_ty) {
+                      slot_tys[k]
+                    } else {
+                      concrete_ty
+                    }
+                    slot_vals[k] = qbe_coerce_val(g, qval(slot_vals[k], slot_tys[k]), store_ty)
+                    slot_tys[k] = store_ty
+                    if qbe_is_obj_ty(g, store_ty) && !qbe_ty_has_param(store_ty) {
+                      over_rc_slots.push(k)
+                    }
+                  }
+                  k = k + 1
+                }
+                let res_slot = qbe_alloc_slot(g)
+                let l_c1 = qbe_lbl(g, "su_c1")
+                let l_c2 = qbe_lbl(g, "su_c2")
+                let l_c3 = qbe_lbl(g, "su_c3")
+                let l_c4 = qbe_lbl(g, "su_c4")
+                let l_reuse = qbe_lbl(g, "su_reuse")
+                let l_alloc = qbe_lbl(g, "su_alloc")
+                let l_done = qbe_lbl(g, "su_done")
+                let mt_r = qbe_tmp(g)
+                qbe_emit(g, mt_r + " =w loaduw $pion_mt_flag")
+                qbe_emit_term(g, "jnz " + mt_r + ", " + l_alloc + ", " + l_c1)
+                qbe_emit_lbl(g, l_c1)
+                let tid_p = qbe_tmp(g)
+                let tid_r = qbe_tmp(g)
+                qbe_emit(g, tid_p + " =l sub " + bv.reg + ", 24")
+                qbe_emit(g, tid_r + " =w loaduw " + tid_p)
+                qbe_emit_term(g, "jnz " + tid_r + ", " + l_c2 + ", " + l_alloc)
+                qbe_emit_lbl(g, l_c2)
+                let rc_p = qbe_tmp(g)
+                let rc_r = qbe_tmp(g)
+                let rc_ok = qbe_tmp(g)
+                qbe_emit(g, rc_p + " =l sub " + bv.reg + ", 20")
+                qbe_emit(g, rc_r + " =w loaduw " + rc_p)
+                qbe_emit(g, rc_ok + " =w ceqw " + rc_r + ", 1")
+                qbe_emit_term(g, "jnz " + rc_ok + ", " + l_c3 + ", " + l_alloc)
+                qbe_emit_lbl(g, l_c3)
+                let fl_p = qbe_tmp(g)
+                let fl_r = qbe_tmp(g)
+                let fl_bad = qbe_tmp(g)
+                qbe_emit(g, fl_p + " =l sub " + bv.reg + ", 10")
+                qbe_emit(g, fl_r + " =w loaduh " + fl_p)
+                qbe_emit(g, fl_bad + " =w and " + fl_r + ", 3")
+                qbe_emit_term(g, "jnz " + fl_bad + ", " + l_alloc + ", " + l_c4)
+                qbe_emit_lbl(g, l_c4)
+                let dp_p = qbe_tmp(g)
+                let dp_r = qbe_tmp(g)
+                let dp_ok = qbe_tmp(g)
+                qbe_emit(g, dp_p + " =l sub " + bv.reg + ", 8")
+                qbe_emit(g, dp_r + " =l loadl " + dp_p)
+                qbe_emit(g, dp_ok + " =w ceql " + dp_r + ", " + drop_sym)
+                qbe_emit_term(g, "jnz " + dp_ok + ", " + l_reuse + ", " + l_alloc)
+
+                // Fast path: uniquely owned, single-threaded, unfrozen, matching drop_fn.
+                // Release only overridden RC slots and overwrite only overridden fields.
+                qbe_emit_lbl(g, l_reuse)
+                if over_rc_slots.length() > 0 {
+                  qbe_emit_rc_dec_mask_for_slots(g, bv.reg, over_rc_slots, slot_tys)
+                }
+                k = 0
+                while k < n_fields {
+                  if overridden[k] {
+                    let p = qbe_tmp(g)
+                    qbe_emit(g, p + " =l add " + bv.reg + ", " + (k * 8).to_string())
+                    qbe_store_heap_slot(g, slot_vals[k], p, slot_tys[k])
+                  }
+                  k = k + 1
+                }
+                qbe_emit(g, "storel " + bv.reg + ", " + res_slot)
+                qbe_emit_term(g, "jmp " + l_done)
+
+                // Fallback path: shared/frozen/immortal/MT/mismatched drop_fn.
+                qbe_emit_lbl(g, l_alloc)
+                let base_vals : Array[String] = []
+                let base_tys : Array[Ty] = []
+                let base_rc_slots : Array[Int] = []
+                let mut bi = 0
+                while bi < n_fields {
+                  if !overridden[bi] {
+                    let concrete_ty = subst_ty(
+                      subst_ty(sinfo.field_tys[bi], subst),
+                      g.cur_type_subst,
+                    )
+                    let bp = qbe_tmp(g)
+                    qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
+                    let loaded = qbe_load_heap_slot(g, bp, concrete_ty)
+                    base_vals.push(loaded)
+                    base_tys.push(concrete_ty)
+                    if qbe_is_obj_ty(g, concrete_ty) && !qbe_ty_has_param(concrete_ty) {
+                      base_rc_slots.push(bi)
+                    } else {
+                      qbe_rc_inc(g, loaded, concrete_ty)
+                    }
+                  } else {
+                    base_vals.push(slot_vals[bi])
+                    base_tys.push(slot_tys[bi])
+                  }
+                  bi = bi + 1
+                }
+                if base_rc_slots.length() > 0 {
+                  qbe_emit_rc_inc_mask_for_slots(g, bv.reg, base_rc_slots, base_vals, base_tys)
+                }
+                let new_obj = qbe_tmp(g)
+                qbe_emit(
+                  g,
+                  new_obj +
+                  " =l call $pion_alloc_uninit(w " +
+                  payload_sz.to_string() +
+                  ", w 4, l " +
+                  drop_sym +
+                  ")",
+                )
+                k = 0
+                while k < n_fields {
+                  let p = qbe_tmp(g)
+                  qbe_emit(g, p + " =l add " + new_obj + ", " + (k * 8).to_string())
+                  qbe_store_heap_slot(g, base_vals[k], p, base_tys[k])
+                  k = k + 1
+                }
+                qbe_rc_dec(g, bv.reg, bv.ty)
+                qbe_emit(g, "storel " + new_obj + ", " + res_slot)
+                qbe_emit_term(g, "jmp " + l_done)
+
+                qbe_emit_lbl(g, l_done)
+                let out_reg = qbe_tmp(g)
+                qbe_emit(g, out_reg + " =l loadl " + res_slot)
+                return qval(out_reg, TStruct(resolved_name, []))
+              }
+              None => ()
+            }
           }
           let obj = qbe_tmp(g)
           let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
@@ -62149,35 +62609,45 @@ fn qbe_emit_stmts(
       last = qval("0", TUnit)
     } else {
       let exp = if is_last { expected } else { None }
-      let move_expr_opt : Option[Expr] = match stmts[i] {
-        SExpr(me, _) =>
-          if qbe_expr_is_straight_line_movable(me) { Some(me) } else { None }
-        SLet(_, _, _, me, _) =>
-          if qbe_expr_is_straight_line_movable(me) { Some(me) } else { None }
+      let raw_me_opt : Option[Expr] = match stmts[i] {
+        SExpr(me, _) => Some(me)
+        SLet(_, _, _, me, _) => Some(me)
         _ => None
       }
       let old_mov = g.movable_locals
       let old_moved = g.moved_slots
       let mut did_mov_setup = false
-      match move_expr_opt {
+      match raw_me_opt {
         Some(me) =>
           if ed_names.length() > 0 {
-            let mov_map : Map[String, String] = Map([])
-            let mut mk = 0
-            while mk < ed_names.length() {
-              if ed_last[mk] == i &&
-                !pinned.contains(ed_names[mk]) &&
-                !g.pinned_slots.contains(ed_slots[mk]) {
-                if qbe_expr_count_mentions(me, ed_names[mk]) == 1 {
-                  mov_map.set(ed_names[mk], ed_slots[mk])
-                }
+            let is_sl_mov = qbe_expr_is_straight_line_movable(me)
+            let spread_base_name = if !g.target_wasm && (g.j2_disable_mask & 256) == 0 {
+              match me {
+                EStructLit(_, Some(EIdent(bn, _)), _, _) => bn
+                _ => ""
               }
-              mk = mk + 1
+            } else {
+              ""
             }
-            if mov_map.length() > 0 {
-              g.movable_locals = mov_map
-              g.moved_slots = Map([])
-              did_mov_setup = true
+            if is_sl_mov || spread_base_name != "" {
+              let mov_map : Map[String, String] = Map([])
+              let mut mk = 0
+              while mk < ed_names.length() {
+                if ed_last[mk] == i &&
+                  !pinned.contains(ed_names[mk]) &&
+                  !g.pinned_slots.contains(ed_slots[mk]) {
+                  if (is_sl_mov && qbe_expr_count_mentions(me, ed_names[mk]) == 1) ||
+                    (spread_base_name != "" && ed_names[mk] == spread_base_name) {
+                    mov_map.set(ed_names[mk], ed_slots[mk])
+                  }
+                }
+                mk = mk + 1
+              }
+              if mov_map.length() > 0 {
+                g.movable_locals = mov_map
+                g.moved_slots = Map([])
+                did_mov_setup = true
+              }
             }
           }
         None => ()
@@ -63113,7 +63583,42 @@ fn qbe_emit_stmt(
           }
           match qbe_lookup_local(g, name) {
             Some(loc) => {
+              let mut self_su_mov = false
+              let mut saved_su_mov : Map[String, String] = Map([])
+              if !g.target_wasm &&
+                (g.j2_disable_mask & 256) == 0 &&
+                loc.owned &&
+                !loc.is_cell &&
+                loc.ref_slot == "" &&
+                !g.pinned_slots.contains(loc.slot) &&
+                !g.immortal_slots.contains(loc.slot) &&
+                !g.moved_slots.contains(loc.slot) {
+                match rhs {
+                  EStructLit(_, Some(EIdent(bname, _)), _, _) =>
+                    if bname == name {
+                      match subst_ty(loc.ty, g.cur_type_subst) {
+                        TStruct(_, _) => {
+                          saved_su_mov = g.movable_locals
+                          let mm : Map[String, String] = Map([])
+                          mm.set(name, loc.slot)
+                          g.movable_locals = mm
+                          self_su_mov = true
+                        }
+                        _ => ()
+                      }
+                    }
+                  _ => ()
+                }
+              }
               let rv = qbe_emit_expr(g, rhs, Some(loc.ty))
+              let mut self_su_consumed = false
+              if self_su_mov {
+                self_su_consumed = g.moved_slots.contains(loc.slot)
+                g.movable_locals = saved_su_mov
+                if self_su_consumed {
+                  g.moved_slots.remove(loc.slot)
+                }
+              }
               let rval_reg = qbe_coerce_val(g, rv, loc.ty)
               if loc.is_cell {
                 let cell_p = qbe_tmp(g)
@@ -63131,7 +63636,7 @@ fn qbe_emit_stmt(
                   qbe_store_heap_slot(g, rval_reg, cell_p, loc.ty)
                 }
               } else {
-                let need_dec = if loc.owned {
+                let need_dec = if loc.owned && !self_su_consumed {
                   match loc.ty {
                     TParam(_) => true
                     _ => qbe_is_obj_ty(g, loc.ty)
@@ -65853,7 +66358,16 @@ fn qbe_emit_stmt(
         let mut did_ret_mov = false
         let rv = match opt {
           Some(e) => {
-            if qbe_expr_is_straight_line_movable(e) {
+            let is_sl_ret = qbe_expr_is_straight_line_movable(e)
+            let ret_spread_base = if !g.target_wasm && (g.j2_disable_mask & 256) == 0 {
+              match e {
+                EStructLit(_, Some(EIdent(bn, _)), _, _) => bn
+                _ => ""
+              }
+            } else {
+              ""
+            }
+            if is_sl_ret || ret_spread_base != "" {
               let mov_map : Map[String, String] = Map([])
               let seen_n : Map[String, Bool] = Map([])
               let mut si = g.scopes.length() - 1
@@ -65870,7 +66384,8 @@ fn qbe_emit_stmt(
                       qbe_is_early_drop_ty(g, loc.ty) &&
                       !g.zeroed_slots.contains(loc.slot) &&
                       !g.pinned_slots.contains(loc.slot) &&
-                      qbe_expr_count_mentions(e, loc.name) == 1 {
+                      ((is_sl_ret && qbe_expr_count_mentions(e, loc.name) == 1) ||
+                        (ret_spread_base != "" && loc.name == ret_spread_base)) {
                       mov_map.set(loc.name, loc.slot)
                     }
                   }
@@ -65922,7 +66437,16 @@ fn qbe_emit_stmt(
       let mut did_ret_mov = false
       let rv = match opt {
         Some(e) => {
-          if qbe_expr_is_straight_line_movable(e) {
+          let is_sl_ret = qbe_expr_is_straight_line_movable(e)
+          let ret_spread_base = if !g.target_wasm && (g.j2_disable_mask & 256) == 0 {
+            match e {
+              EStructLit(_, Some(EIdent(bn, _)), _, _) => bn
+              _ => ""
+            }
+          } else {
+            ""
+          }
+          if is_sl_ret || ret_spread_base != "" {
             let mov_map : Map[String, String] = Map([])
             let seen_n : Map[String, Bool] = Map([])
             let mut si = g.scopes.length() - 1
@@ -65939,7 +66463,8 @@ fn qbe_emit_stmt(
                     qbe_is_early_drop_ty(g, loc.ty) &&
                     !g.zeroed_slots.contains(loc.slot) &&
                     !g.pinned_slots.contains(loc.slot) &&
-                    qbe_expr_count_mentions(e, loc.name) == 1 {
+                    ((is_sl_ret && qbe_expr_count_mentions(e, loc.name) == 1) ||
+                      (ret_spread_base != "" && loc.name == ret_spread_base)) {
                     mov_map.set(loc.name, loc.slot)
                   }
                 }
@@ -68704,6 +69229,77 @@ fn qbe_emit_rc_inc_mask_for_slots(
     } else {
       let s0 = chunk_first_slot[ci]
       qbe_rc_inc(g, slot_vals[s0], slot_tys[s0])
+    }
+    ci = ci + 1
+  }
+}
+
+///|
+/// Emit chunked `$pion_rc_dec_mask` (63-slot chunks with >= 2 RC slots, single
+/// load + `$pion_rc_dec` for 1-slot chunks) for the given heap struct slots
+/// BEFORE they are overwritten during in-place struct reuse.
+fn qbe_emit_rc_dec_mask_for_slots(
+  g : QbeGen,
+  base_reg : String,
+  slots : Array[Int],
+  slot_tys : Array[Ty],
+) -> Unit {
+  if slots.length() == 0 {
+    return
+  }
+  let chunk_ids : Array[Int] = []
+  let chunk_masks : Array[Int64] = []
+  let chunk_counts : Array[Int] = []
+  let chunk_first_slot : Array[Int] = []
+  let mut i = 0
+  while i < slots.length() {
+    let s = slots[i]
+    let cid = s / 63
+    let bit = s % 63
+    let bmask = 1L << bit
+    let mut found = -1
+    let mut ci = 0
+    while ci < chunk_ids.length() {
+      if chunk_ids[ci] == cid {
+        found = ci
+        break
+      }
+      ci = ci + 1
+    }
+    if found >= 0 {
+      if (chunk_masks[found] & bmask) == 0L {
+        chunk_masks[found] = chunk_masks[found] | bmask
+        chunk_counts[found] = chunk_counts[found] + 1
+      }
+    } else {
+      chunk_ids.push(cid)
+      chunk_masks.push(bmask)
+      chunk_counts.push(1)
+      chunk_first_slot.push(s)
+    }
+    i = i + 1
+  }
+  let mut ci = 0
+  while ci < chunk_ids.length() {
+    if chunk_counts[ci] >= 2 {
+      let cid = chunk_ids[ci]
+      let cp = if cid == 0 {
+        base_reg
+      } else {
+        let t = qbe_tmp(g)
+        qbe_emit(g, t + " =l add " + base_reg + ", " + (cid * 504).to_string())
+        t
+      }
+      qbe_emit(
+        g,
+        "call $pion_rc_dec_mask(l " + cp + ", l " + chunk_masks[ci].to_string() + ")",
+      )
+    } else {
+      let s0 = chunk_first_slot[ci]
+      let p0 = qbe_tmp(g)
+      qbe_emit(g, p0 + " =l add " + base_reg + ", " + (s0 * 8).to_string())
+      let old0 = qbe_load_heap_slot(g, p0, slot_tys[s0])
+      qbe_rc_dec(g, old0, slot_tys[s0])
     }
     ci = ci + 1
   }

@@ -975,7 +975,8 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
     if (!base || !mask) return;
     void **slots = (void **)base;
 #ifndef PION_PROF
-    uint32_t cur_tid = (uint32_t)pion_cur_tid();
+    uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_cur_tid_mt();
 #endif
 #if defined(__clang__)
 #pragma clang loop unroll(disable) vectorize(disable)
@@ -995,9 +996,18 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
             if (!is_dec) {
                 hdr->local_rc++;
             } else if (__builtin_expect(--hdr->local_rc == 0u, 0)) {
-                if (atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+                if (!mt || atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
                     pion_destroy(hdr, child);
                 }
+            }
+        } else if (__builtin_expect(!mt, 1)) {
+            /* Single-threaded frozen object (`owner_tid == 0`): update shared_rc
+             * inline without calling out to `pion_rc_inc` / `pion_rc_dec`. */
+            uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
+            uint32_t next = is_dec ? rc - 1u : rc + 1u;
+            atomic_store_explicit(&hdr->shared_rc, next, memory_order_relaxed);
+            if (__builtin_expect(is_dec && next == 0u, 0)) {
+                pion_destroy(hdr, child);
             }
         } else if (!is_dec) {
             pion_rc_inc(child);
@@ -1066,7 +1076,7 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*f
     }
 }
 
-PION_COLD PION_MINSIZE void pion_rc_freeze(void *obj) {
+PION_NOINLINE void pion_rc_freeze(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
     if ((hdr->flags & PION_FLAG_IMMORTAL) || hdr->owner_tid == 0) {
@@ -1077,12 +1087,19 @@ PION_COLD PION_MINSIZE void pion_rc_freeze(void *obj) {
 #endif
         return;
     }
-    if (hdr->owner_tid != pion_cur_tid_fast()) {
+    uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_cur_tid_mt();
+    if (__builtin_expect(hdr->owner_tid != cur_tid, 0)) {
         PION_FAIL(freeze_owner);
     }
     uint32_t rc = hdr->local_rc;
     hdr->local_rc = 0;
-    atomic_fetch_add_explicit(&hdr->shared_rc, rc, memory_order_relaxed);
+    if (__builtin_expect(!mt, 1)) {
+        uint32_t prev = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
+        atomic_store_explicit(&hdr->shared_rc, prev + rc, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&hdr->shared_rc, rc, memory_order_relaxed);
+    }
     hdr->flags |= PION_FLAG_FROZEN;
     hdr->owner_tid = 0;
     if (hdr->type_tag == PION_TAG_MAP) {
