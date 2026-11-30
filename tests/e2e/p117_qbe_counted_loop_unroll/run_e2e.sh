@@ -25,10 +25,10 @@
 #   3. Linux x86-64: the executable sections of `--obj` equal those of the
 #      assembled text byte for byte (relocated fields compared as relocations),
 #      or as canonical instruction streams where the pre-existing --obj-only
-#      differences apply (loop-header NOP padding spelling, elf.c's flags-dead
-#      mov+add -> lea rewrite, fused only where a later instruction rewrites
-#      all flags first, with self-checked negative cases); the 13 fully
-#      expanded functions have no backward branch, the others exactly one.
+#      loop-header NOP padding spelling differs (emit.c now shares elf.c's
+#      flags-dead mov+add -> lea rewrite, so nine9 and twophi are byte-identical);
+#      the 13 fully expanded functions have no backward branch, the others
+#      exactly one.
 #   4. benchmarks/pion/fannkuchredux.pion dev and --release print the C
 #      result (`73196 38` for n = 10) and the release SSA expands loops.
 #   5. An ASan + UBSan QBE (when the compiler can build one) replays loops.ssa
@@ -332,7 +332,7 @@ for n in sorted(a):
 LOOPFREE = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5', 'extuw3',
             'once1', 'eight8', 'long7', 'alias6', 'nested']
 need(not set(LOOPFREE) & set(rewritten), f"expanded functions differ: {sorted(set(LOOPFREE) & set(rewritten))}")
-need(sorted(rewritten) == ['callbody', 'multi', 'nine9', 'overbudget', 'twophi', 'varstart'], f"unexpected canonical-only set {rewritten}")
+need(sorted(rewritten) == ['callbody', 'multi', 'overbudget', 'varstart'], f"unexpected canonical-only set {rewritten}")
 print(f"p117 --obj == as: {len(a)} function sections ({total} bytes, {nrel} relocations): {exact} byte-identical, "
       f"{len(rewritten)} equal up to NOP padding / the --obj lea rewrite ({', '.join(rewritten) or '-'})")
 PYEOF
