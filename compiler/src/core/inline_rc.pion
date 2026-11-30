@@ -4059,25 +4059,29 @@ struct IrcModFn {
   loop_info : IrcLoopInfo
   eff_insts : Int
   rc_count : Int
+  is_self_rec : Bool
 }
 
 ///|
 /// Scan a function's lines block-by-block to compute:
 /// - `eff_insts`: effective non-empty, non-comment, non-label instructions
 /// - `rc_count`: remaining valid `$pion_rc_inc`/`$pion_rc_dec` calls
+/// - `is_self_rec`: whether any reachable block directly calls `fn_name`
 /// - direct call targets appended to `loop_callees` (reachable hot loop blocks,
 ///   when `!cfg.disable_cfg`).
 fn irc_analyze_fn_body(
+  fn_name : String,
   fn_lines : Array[String],
   cfg : IrcCfg,
   loop_info : IrcLoopInfo,
   loop_callees : Array[String],
-) -> (Int, Int) {
+) -> (Int, Int, Bool) {
   let seen_loop : Map[String, Bool] = Map::new()
   let reachable = loop_info.reachable
   let in_loop = loop_info.in_loop
   let mut eff_insts = 0
   let mut rc_count = 0
+  let mut is_self_rec = false
   let nblk = cfg.blk_starts.length()
   let mut bi = 0
   while bi < nblk {
@@ -4095,11 +4099,16 @@ fn irc_analyze_fn_body(
           if irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
             rc_count = rc_count + 1
           }
-        } else if blk_hot {
+        } else if blk_reach {
           let callee = irc_extract_direct_call_target(t)
-          if callee.length() > 0 && !seen_loop.contains(callee) {
-            seen_loop.set(callee, true)
-            loop_callees.push(callee)
+          if callee.length() > 0 {
+            if fn_name.length() > 0 && callee == fn_name {
+              is_self_rec = true
+            }
+            if blk_hot && !seen_loop.contains(callee) {
+              seen_loop.set(callee, true)
+              loop_callees.push(callee)
+            }
           }
         }
       }
@@ -4107,7 +4116,7 @@ fn irc_analyze_fn_body(
     }
     bi = bi + 1
   }
-  (eff_insts, rc_count)
+  (eff_insts, rc_count, is_self_rec)
 }
 
 ///|
@@ -4368,7 +4377,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           max_inner_loop_blocks,
           max_inner_loop_insts,
         )
-        let (eff_insts, _) = irc_analyze_fn_body(body, cfg, loop_info, loop_callees)
+        let (eff_insts, _, _) = irc_analyze_fn_body(fn_name, body, cfg, loop_info, loop_callees)
         if fn_name.length() > 0 {
           fn_eff_insts.set(fn_name, eff_insts)
         }
@@ -4384,7 +4393,8 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         max_inner_loop_blocks,
         max_inner_loop_insts,
       )
-      let (eff_insts, rc_count) = irc_analyze_fn_body(
+      let (eff_insts, rc_count, is_self_rec) = irc_analyze_fn_body(
+        fn_name,
         cleaned,
         cfg,
         loop_info,
@@ -4405,6 +4415,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         loop_info: loop_info,
         eff_insts: eff_insts,
         rc_count: rc_count,
+        is_self_rec: is_self_rec,
       })
       pos = fn_end
     } else {
@@ -4443,7 +4454,8 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
     if mf.rc_count == 0 || mf.cfg.disable_cfg {
       irc_emit_lines(mf.cleaned, out)
     } else {
-      let is_hot = mf.fn_name.length() > 0 && hot_callees.contains(mf.fn_name)
+      let is_hot = (mf.fn_name.length() > 0 && hot_callees.contains(mf.fn_name)) ||
+        (mf.is_self_rec && mf.eff_insts <= 128 && mf.rc_count <= 8)
       let (expand_mask, sel_count) = irc_build_expand_mask(
         mf.cleaned,
         mf.cfg,
