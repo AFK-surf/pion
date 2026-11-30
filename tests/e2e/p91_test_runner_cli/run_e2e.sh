@@ -1151,8 +1151,8 @@ expected = {
     "t6_pass_end": True,
 }
 assert got == expected, f"unexpected per-test results: {got}"
-assert "fallbacks=5 bisects=3" in rd("mix_cold.trace"), rd("mix_cold.trace")
-assert "fallbacks=5 bisects=3" in rd("mix_warm.trace"), rd("mix_warm.trace")
+assert "fallbacks=5 bisects=2" in rd("mix_cold.trace"), rd("mix_cold.trace")
+assert "fallbacks=5 bisects=2" in rd("mix_warm.trace"), rd("mix_warm.trace")
 
 # Human output: passing stdout appears ONCE (zero duplication from failed batch!)
 # and partial stdout from a crashing test is discarded from the batch (appears
@@ -1585,8 +1585,166 @@ assert failed == ["t_04"], failed
 for j in (1, 4):
     tr = open(os.path.join(td, f"bise_j{j}.trace")).read()
     assert "units=2 fallbacks=2 bisects=2" in tr, f"(h6e) --jobs {j} trace mismatch:\n{tr}"
-    assert "warning: test batch_bisect_e::t_00 exited abnormally in shared batch (first test) but passed in isolation" in tr, f"(h6e) --jobs {j} missing warning:\n{tr}"
+    assert "warning: test batch_bisect_e::t_00 exited 0 early in shared batch (first test) without returning" in tr, f"(h6e) --jobs {j} missing warning:\n{tr}"
+    assert "shared mutable global state" not in tr, f"(h6e) --jobs {j} false global-state warning:\n{tr}"
 PYEOF
-echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a/h6b/h6c/h6d/h6e) -> OK"
+
+# (h6f) All-fail 16-test batch: circuit breaker trips after 1 continuation round
+#       (m=0 on initial batch -> continuation [1..15] fails at local m=0 ->
+#        remaining tail [2..15] routes straight to Phase 3 parallel isolation).
+BIS_F="$TMP_DIR/batch_allfail_f"
+mkdir -p "$BIS_F/src"
+cat > "$BIS_F/pion.toml" <<'EOF'
+[package]
+name = "batch_allfail_f"
+version = "0.1.0"
+EOF
+cat > "$BIS_F/src/lib.pion" <<'EOF'
+pub fn id_f(x : Int) -> Int { x }
+EOF
+python3 - "$BIS_F/src/allfail_test.pion" <<'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    for i in range(16):
+        f.write(f'test "af_{i:02d}" {{ debug_assert(id_f({i}) == -1, "allfail_{i}") }}\n')
+PYEOF
+CAS_BISF="$TMP_DIR/cas_bisf"
+mkdir -p "$CAS_BISF"
+if PION_CACHE_DIR="$CAS_BISF" "$PIONC" test --jobs 1 --json "$BIS_F" > "$TMP_DIR/bisf_cold.json" 2>"$TMP_DIR/bisf_cold.trace"; then
+  echo "FAIL: (h6f) cold run unexpectedly exited 0" >&2
+  exit 1
+fi
+for J in 1 4; do
+  if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISF" "$PIONC" test --jobs "$J" --json "$BIS_F" > "$TMP_DIR/bisf_j${J}.json" 2>"$TMP_DIR/bisf_j${J}.trace"; then
+    echo "FAIL: (h6f) --jobs $J unexpectedly exited 0" >&2
+    exit 1
+  fi
+done
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, os, sys
+td = sys.argv[1]
+j1 = open(os.path.join(td, "bisf_j1.json")).read()
+j4 = open(os.path.join(td, "bisf_j4.json")).read()
+assert j4 == j1, f"(h6f) --jobs 4 JSON differs from --jobs 1"
+d = json.loads(j1)
+assert d["ok"] is False and d["total"] == 16 and d["passed"] == 0 and d["failed"] == 16, d
+for j in (1, 4):
+    tr = open(os.path.join(td, f"bisf_j{j}.trace")).read()
+    assert "units=1 fallbacks=16 bisects=1" in tr, f"(h6f) --jobs {j} circuit breaker failed:\n{tr}"
+PYEOF
+
+# (h6g) No-trailing-newline stdout at m > 0 before early _Exit(0) & crash:
+#       preserves stdout without token leakage, and emits accurate early-exit-0
+#       warning at m=2 without falsely blaming shared mutable global state.
+BIS_G="$TMP_DIR/batch_nonl_g"
+mkdir -p "$BIS_G/src" "$BIS_G/csrc"
+cat > "$BIS_G/pion.toml" <<'EOF'
+[package]
+name = "batch_nonl_g"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/nonl_g.c"]
+EOF
+cat > "$BIS_G/csrc/nonl_g.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+void p91_g_print_nonl_1(void) { printf("NO_NL_M1"); }
+void p91_g_print_nonl_3(void) { printf("NO_NL_M3"); }
+void p91_g_exit0(void) { _Exit(0); }
+EOF
+cat > "$BIS_G/src/lib.pion" <<'EOF'
+extern "C" fn p91_g_print_nonl_1() -> Unit
+extern "C" fn p91_g_print_nonl_3() -> Unit
+extern "C" fn p91_g_exit0() -> Unit
+pub fn g_print_nonl_1() -> Unit { p91_g_print_nonl_1() }
+pub fn g_print_nonl_3() -> Unit { p91_g_print_nonl_3() }
+pub fn g_exit0() -> Unit { p91_g_exit0() }
+EOF
+cat > "$BIS_G/src/nonl_test.pion" <<'EOF'
+test "t0_pass" { debug_assert(1 == 1, "ok0") }
+test "t1_nonl_pass" { g_print_nonl_1() }
+test "t2_exit0_m2" { g_exit0() }
+test "t3_nonl_pass" { g_print_nonl_3() }
+test "t4_fail" { debug_assert(1 == 2, "fail4") }
+EOF
+CAS_BISG="$TMP_DIR/cas_bisg"
+mkdir -p "$CAS_BISG"
+if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISG" "$PIONC" test --jobs 1 "$BIS_G" > "$TMP_DIR/bisg_human.out" 2>"$TMP_DIR/bisg_human.err"; then
+  echo "FAIL: (h6g) human run unexpectedly exited 0" >&2
+  exit 1
+fi
+if PION_CACHE_DIR="$CAS_BISG" "$PIONC" test --jobs 1 --json "$BIS_G" > "$TMP_DIR/bisg.json" 2>"$TMP_DIR/bisg.err"; then
+  echo "FAIL: (h6g) JSON run unexpectedly exited 0" >&2
+  exit 1
+fi
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, os, sys
+td = sys.argv[1]
+d = json.loads(open(os.path.join(td, "bisg.json")).read())
+assert d["ok"] is False and d["total"] == 5 and d["passed"] == 4 and d["failed"] == 1, d
+failed = [t["name"] for t in d["tests"] if not t["ok"]]
+assert failed == ["t4_fail"], failed
+ho = open(os.path.join(td, "bisg_human.out")).read()
+assert ho.count("NO_NL_M1") == 1, repr(ho)
+assert ho.count("NO_NL_M3") == 1, repr(ho)
+assert "__PION_BATCH_DONE_" not in ho, repr(ho)
+he = open(os.path.join(td, "bisg_human.err")).read()
+assert "warning: test batch_nonl_g::t2_exit0_m2 exited 0 early in shared batch after 2 prior test(s) without returning" in he, he
+assert "shared mutable global state" not in he, he
+PYEOF
+
+# (h6h) Teardown crash (atexit exits 9 after all K tests complete and emit
+#       all K+1 tokens): runner conservatively isolates all K tests and catches
+#       the failing test (never false green).
+BIS_H="$TMP_DIR/batch_teardown_h"
+mkdir -p "$BIS_H/src" "$BIS_H/csrc"
+cat > "$BIS_H/pion.toml" <<'EOF'
+[package]
+name = "batch_teardown_h"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/teardown_h.c"]
+EOF
+cat > "$BIS_H/csrc/teardown_h.c" <<'EOF'
+#include <stdlib.h>
+static void p91_h_atexit_fail(void) { _Exit(9); }
+void p91_h_arm_teardown_crash(void) { atexit(p91_h_atexit_fail); }
+EOF
+cat > "$BIS_H/src/lib.pion" <<'EOF'
+extern "C" fn p91_h_arm_teardown_crash() -> Unit
+pub fn h_arm_teardown_crash() -> Unit { p91_h_arm_teardown_crash() }
+EOF
+cat > "$BIS_H/src/teardown_test.pion" <<'EOF'
+test "th_0" { debug_assert(1 == 1, "ok0") }
+test "th_1" { debug_assert(2 == 2, "ok1") }
+test "th_2_teardown_crash" { h_arm_teardown_crash() }
+test "th_3" { debug_assert(3 == 3, "ok3") }
+EOF
+CAS_BISH="$TMP_DIR/cas_bish"
+mkdir -p "$CAS_BISH"
+if PION_CACHE_DIR="$CAS_BISH" "$PIONC" test --jobs 1 --json "$BIS_H" > "$TMP_DIR/bish_cold.json" 2>"$TMP_DIR/bish_cold.trace"; then
+  echo "FAIL: (h6h) teardown crash unexpectedly exited 0 (false green!)" >&2
+  exit 1
+fi
+if PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BISH" "$PIONC" test --jobs 4 --json "$BIS_H" > "$TMP_DIR/bish_warm.json" 2>"$TMP_DIR/bish_warm.trace"; then
+  echo "FAIL: (h6h) warm teardown crash unexpectedly exited 0 (false green!)" >&2
+  exit 1
+fi
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, os, sys
+td = sys.argv[1]
+jc = open(os.path.join(td, "bish_cold.json")).read()
+jw = open(os.path.join(td, "bish_warm.json")).read()
+assert jc == jw, f"(h6h) JSON mismatch:\n{jc}\nvs\n{jw}"
+d = json.loads(jw)
+assert d["ok"] is False and d["total"] == 4 and d["passed"] == 3 and d["failed"] == 1, d
+failed = [t["name"] for t in d["tests"] if not t["ok"]]
+assert failed == ["th_2_teardown_crash"], failed
+tr = open(os.path.join(td, "bish_warm.trace")).read()
+assert "units=1 fallbacks=4 bisects=0" in tr, tr
+PYEOF
+echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a-h6h) -> OK"
 
 echo "PASS: p91_test_runner_cli"

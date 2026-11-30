@@ -15160,11 +15160,15 @@ fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
 /// Runs one test batch with per-test flushed completion tokens.
 /// Return codes:
 /// - `0`: all `K` tests passed (`K + 1` tokens ending at EOF).
-/// - `2 + m` (`0 <= m < K`): tests `0..m-1` passed (their stdout already
-///   flushed to parent), test `m` panicked/crashed/exited early, and
+/// - `2 + 2 * m` (`0 <= m < K`): tests `0..m-1` passed (their stdout already
+///   flushed to parent), test `m` exited non-zero (panic/assert/crash), and
 ///   `m+1..K-1` did not execute yet.
-/// - `1`: anomalous failure (spawn failure, teardown crash after test `K-1`,
-///   or unexpected token count) — fall back to isolating all `K` tests.
+/// - `3 + 2 * m` (`0 <= m < K`): tests `0..m-1` passed, test `m` exited `0`
+///   early (e.g. `_Exit(0)` / `exit(0)`) without returning, and `m+1..K-1`
+///   did not execute yet.
+/// - `1`: anomalous failure (spawn/pipe failure `exit 127:` / `exit -1:` with
+///   empty output, teardown crash after test `K-1`, or unexpected token count)
+///   — fall back to isolating all `K` tests with no false contamination warning.
 fn drv_exec_test_batch(
   world : World,
   bin : String,
@@ -15193,7 +15197,7 @@ fn drv_exec_test_batch(
         if !as_json && p.clean_prefix.length() > 0 {
           io_print(world, p.clean_prefix)
         }
-        2 + p.count
+        3 + 2 * p.count
       } else {
         1
       }
@@ -15203,8 +15207,10 @@ fn drv_exec_test_batch(
       if sep < 0 {
         return 1
       }
+      let code_str = slice_str(err_msg, 0, sep)
       let raw_out = slice_str(err_msg, sep + 2, err_msg.length())
-      if raw_out.length() == 0 && drv_starts_with(err_msg, "exit 127: ") {
+      if raw_out.length() == 0 &&
+        (code_str == "exit 127" || code_str == "exit -1") {
         return 1
       }
       let p = drv_parse_batch_tokens(raw_out, tok)
@@ -15212,7 +15218,7 @@ fn drv_exec_test_batch(
         if !as_json && p.clean_prefix.length() > 0 {
           io_print(world, p.clean_prefix)
         }
-        2 + p.count
+        2 + 2 * p.count
       } else {
         1
       }
@@ -15239,10 +15245,12 @@ fn drv_exec_test_unit(
 fn drv_record_test_unit_rc(
   rcs : Array[Int],
   batch_crashed_prior : Array[Int],
+  batch_fail_kind : Array[Int],
   cont_batches : Array[DrvContBatch],
   job_idx : Int,
   gis : Array[Int],
   is_batch : Bool,
+  is_cont : Bool,
   rc : Int,
 ) -> Unit {
   if rc == 0 {
@@ -15257,7 +15265,8 @@ fn drv_record_test_unit_rc(
     return
   }
   if is_batch && rc >= 2 {
-    let m = rc - 2
+    let m = (rc - 2) / 2
+    let fail_kind = if (rc - 2) % 2 == 1 { 2 } else { 1 }
     if m >= 0 && m < gis.length() {
       let mut k = 0
       while k < m {
@@ -15271,9 +15280,23 @@ fn drv_record_test_unit_rc(
       if fail_gi >= 0 && fail_gi < rcs.length() {
         rcs[fail_gi] = -2
         batch_crashed_prior[fail_gi] = m
+        batch_fail_kind[fail_gi] = fail_kind
       }
       let rem = gis.length() - (m + 1)
-      if rem == 1 {
+      if is_cont && m == 0 {
+        // Circuit breaker: two consecutive failures with zero passes in
+        // between (e.g. an all-fail batch after breaking a shared helper).
+        // Route the remaining tail straight to Phase 3 parallel isolation
+        // instead of running O(K) sequential continuation rounds.
+        let mut tk = m + 1
+        while tk < gis.length() {
+          let tail_gi = gis[tk]
+          if tail_gi >= 0 && tail_gi < rcs.length() {
+            rcs[tail_gi] = -2
+          }
+          tk = tk + 1
+        }
+      } else if rem == 1 {
         let tail_gi = gis[m + 1]
         if tail_gi >= 0 && tail_gi < rcs.length() {
           rcs[tail_gi] = -2
@@ -15379,6 +15402,7 @@ fn drv_exec_test_jobs(
   // rcs[gi]: -1 = pending, 0 = passed, 1 = failed (isolated), -2 = batch failed (needs isolated rerun).
   let rcs : Array[Int] = []
   let batch_crashed_prior : Array[Int] = []
+  let batch_fail_kind : Array[Int] = []
   let fb_ms : Array[Int64] = []
   let mut cont_batches : Array[DrvContBatch] = []
   let link_cc_ver_cache : Map[String, String] = Map([])
@@ -15392,6 +15416,7 @@ fn drv_exec_test_jobs(
     while ri < job.run_idx.length() {
       rcs.push(-1)
       batch_crashed_prior.push(-1)
+      batch_fail_kind.push(0)
       fb_ms.push(0L)
       ri = ri + 1
     }
@@ -15638,10 +15663,12 @@ fn drv_exec_test_jobs(
               drv_record_test_unit_rc(
                 rcs,
                 batch_crashed_prior,
+                batch_fail_kind,
                 cont_batches,
                 ji,
                 all_units[ji][ui].gis,
                 is_b,
+                false,
                 rc,
               )
             }
@@ -15765,10 +15792,12 @@ fn drv_exec_test_jobs(
         drv_record_test_unit_rc(
           rcs,
           batch_crashed_prior,
+          batch_fail_kind,
           cont_batches,
           ji,
           all_units[ji][ui].gis,
           is_b,
+          false,
           rc,
         )
       }
@@ -15813,10 +15842,12 @@ fn drv_exec_test_jobs(
               drv_record_test_unit_rc(
                 rcs,
                 batch_crashed_prior,
+                batch_fail_kind,
                 cont_batches,
                 ji,
                 all_units[ji][ui].gis,
                 is_b,
+                false,
                 rc,
               )
             }
@@ -15902,9 +15933,11 @@ fn drv_exec_test_jobs(
       drv_record_test_unit_rc(
         rcs,
         batch_crashed_prior,
+        batch_fail_kind,
         next_cont,
         cb.job_idx,
         cb.gis,
+        true,
         true,
         sub_rcs[pi],
       )
@@ -15990,15 +16023,15 @@ fn drv_exec_test_jobs(
     }
   }
 
-  // Deterministic stderr warnings for tests that failed in a shared batch
-  // but passed when re-run in isolation (typically shared mutable global state).
+  // Deterministic-order stderr warnings for tests that failed or exited 0
+  // early in a shared batch but passed when re-run in isolation.
   let mut gi_w = 0
   j = 0
   while j < jobs_list.length() {
     let job = jobs_list[j]
     let mut ri = 0
     while ri < job.run_idx.length() {
-      if rcs[gi_w] == 0 && batch_crashed_prior[gi_w] >= 0 {
+      if rcs[gi_w] == 0 && batch_fail_kind[gi_w] > 0 {
         let tname = job.names[job.run_idx[ri]]
         let shown = if job.label.length() > 0 {
           job.label + "::" + tname
@@ -16007,7 +16040,29 @@ fn drv_exec_test_jobs(
         }
         let prior = batch_crashed_prior[gi_w]
         let ms_str = fb_ms[gi_w].to_string()
-        if prior > 0 {
+        if batch_fail_kind[gi_w] == 2 {
+          if prior > 0 {
+            io_eprintln(
+              world,
+              "warning: test " +
+              shown +
+              " exited 0 early in shared batch after " +
+              prior.to_string() +
+              " prior test(s) without returning (isolated rerun +" +
+              ms_str +
+              "ms)",
+            )
+          } else {
+            io_eprintln(
+              world,
+              "warning: test " +
+              shown +
+              " exited 0 early in shared batch (first test) without returning (isolated rerun +" +
+              ms_str +
+              "ms)",
+            )
+          }
+        } else if prior > 0 {
           io_eprintln(
             world,
             "warning: test " +
@@ -16023,7 +16078,7 @@ fn drv_exec_test_jobs(
             world,
             "warning: test " +
             shown +
-            " exited abnormally in shared batch (first test) but passed in isolation (+" +
+            " failed in shared batch (first test) but passed in isolation (+" +
             ms_str +
             "ms)",
           )
