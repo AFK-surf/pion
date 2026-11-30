@@ -23681,3 +23681,97 @@ test "p139 global const borrow, heap index field projection, and compact self-re
   assert_true(f_cold.length() > 0, opt_ssa)
   assert_true(!f_cold.contains("@_rci_fast_") && !f_cold.contains("@_rcd_fast_"), f_cold)
 }
+
+///|
+test "p139b aliased local mut field and mutable array in Map::set / StringBuilder::write_substring retain across sibling calls" {
+  let src =
+    #|pub struct KeyBox {
+    #|  mut key : String
+    #|}
+    #|let g_store : Array[KeyBox] = []
+    #|let g_arr_store : Array[Array[String]] = []
+    #|fn replace_stored(v : Int) -> Int {
+    #|  if v < -999 {
+    #|    return replace_stored(v + 1)
+    #|  }
+    #|  if g_store.length() > 0 {
+    #|    g_store[0].key = "replaced_" + v.to_string()
+    #|  }
+    #|  v
+    #|}
+    #|fn replace_stored_arr(v : Int) -> Int {
+    #|  if v < -999 {
+    #|    return replace_stored_arr(v + 1)
+    #|  }
+    #|  if g_arr_store.length() > 0 {
+    #|    g_arr_store[0][0] = "replaced_arr_" + v.to_string()
+    #|  }
+    #|  v
+    #|}
+    #|pub fn local_map_set_mut_field(m : Map[String, Int], kb : KeyBox) -> Unit {
+    #|  m.set(kb.key, replace_stored(7))
+    #|}
+    #|pub fn local_map_set_arr_elem(m : Map[String, Int], xs : Array[String]) -> Unit {
+    #|  m.set(xs[0], replace_stored_arr(7))
+    #|}
+    #|pub fn local_sb_substr_mut_field(sb : StringBuilder, kb : KeyBox) -> Unit {
+    #|  sb.write_substring(kb.key, replace_stored(0), 4)
+    #|}
+    #|pub fn local_vmap_set_tuple_elem(
+    #|  vm : Map[(Int, Int), Int],
+    #|  tuples : Array[(Int, Int)],
+    #|) -> Unit {
+    #|  vm.set(tuples[0], replace_stored(7))
+    #|}
+  let cr = check_source_files_full("p139b_sib", ["sib.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let f1 = j2_extract_fn(nat_ssa, "function l $pion_fn_local_map_set_mut_field(")
+  assert_true(f1.length() > 0, nat_ssa)
+  let f1_inc = match t_str_find(f1, "call $pion_rc_inc") {
+    Some(i) => i
+    None => -1
+  }
+  let f1_call = match t_str_find(f1, "call $pion_fn_replace_stored(") {
+    Some(i) => i
+    None => -1
+  }
+  let f1_dec = match t_str_find(f1, "call $pion_rc_dec") {
+    Some(i) => i
+    None => -1
+  }
+  assert_true(f1_inc > 0 && f1_call > f1_inc && f1_dec > f1_call, f1)
+  let f2 = j2_extract_fn(nat_ssa, "function l $pion_fn_local_map_set_arr_elem(")
+  assert_true(f2.length() > 0, nat_ssa)
+  let f2_inc = match t_str_find(f2, "call $pion_rc_inc") {
+    Some(i) => i
+    None => -1
+  }
+  let f2_call = match t_str_find(f2, "call $pion_fn_replace_stored_arr(") {
+    Some(i) => i
+    None => -1
+  }
+  let f2_dec = match t_str_find(f2, "call $pion_rc_dec") {
+    Some(i) => i
+    None => -1
+  }
+  assert_true(f2_inc > 0 && f2_call > f2_inc && f2_dec > f2_call, f2)
+  let f3 = j2_extract_fn(nat_ssa, "function l $pion_fn_local_sb_substr_mut_field(")
+  assert_true(f3.length() > 0, nat_ssa)
+  let f3_inc = match t_str_find(f3, "call $pion_rc_inc") {
+    Some(i) => i
+    None => -1
+  }
+  let f3_call = match t_str_find(f3, "call $pion_fn_replace_stored(") {
+    Some(i) => i
+    None => -1
+  }
+  let f3_dec = match t_str_find(f3, "call $pion_rc_dec") {
+    Some(i) => i
+    None => -1
+  }
+  assert_true(f3_inc > 0 && f3_call > f3_inc && f3_dec > f3_call, f3)
+  let f4 = j2_extract_fn(nat_ssa, "function l $pion_fn_local_vmap_set_tuple_elem(")
+  assert_true(f4.length() > 0, nat_ssa)
+  assert_true(!f4.contains("$pion_rc_inc") && !f4.contains("$pion_rc_dec"), f4)
+}

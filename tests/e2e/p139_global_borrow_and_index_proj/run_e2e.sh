@@ -376,13 +376,74 @@ fn test_mut_global_sibling_arg_adversarial(seed : Int) -> Int {
 }
 
 // Adversarial 5: depth-2 global mut field chain and mutable global `Array[String]`
-// in binary `==` whose RHS mutates the LHS storage must NOT UAF.
+// in binary `==`, `Map::set`, and aliased-local sibling-call cases must NOT UAF.
+let g_local_kb_store : Array[MutDeep] = []
+let g_local_arr_store : Array[Array[String]] = []
+
+fn clobber_aliased_kb(seed : Int) -> Int {
+  g_local_kb_store[0].text = "clobbered_kb_" + seed.to_string()
+  0
+}
+
+fn clobber_aliased_arr(seed : Int) -> Int {
+  g_local_arr_store[0][0] = "clobbered_arr_" + seed.to_string()
+  0
+}
+
+fn clobber_global_strs_int(seed : Int) -> Int {
+  g_strs[0] = "clobbered_gs_" + seed.to_string()
+  9
+}
+
+fn clobber_global_deep_int(seed : Int) -> Int {
+  g_mut.deep.text = "clobbered_gd_" + seed.to_string()
+  8
+}
+
 fn test_mut_global_chain_and_arr_eq_adversarial(seed : Int) -> Int {
   g_mut.deep.text = "orig_deep_" + seed.to_string()
   let ok1 = g_mut.deep.text == replace_g_mut_deep(seed)
   g_strs[0] = "orig_s_" + seed.to_string()
   let ok2 = g_strs[0] == replace_g_strs(seed)
-  if ok1 && ok2 { 20 } else { 0 }
+  // Global mutable array element & global mut field chain as Map::set key across sibling call.
+  g_strs[0] = "gkey_" + seed.to_string()
+  let m1 : Map[String, Int] = Map([])
+  m1.set(g_strs[0], clobber_global_strs_int(seed))
+  let ok3 = match m1.get("gkey_" + seed.to_string()) {
+    Some(v) => v == 9
+    None => false
+  }
+  g_mut.deep.text = "dkey_" + seed.to_string()
+  let m2 : Map[String, Int] = Map([])
+  m2.set(g_mut.deep.text, clobber_global_deep_int(seed))
+  let ok4 = match m2.get("dkey_" + seed.to_string()) {
+    Some(v) => v == 8
+    None => false
+  }
+  // Aliased local mut field & local mutable array across sibling calls in Map::set + write_substring.
+  let kb = MutDeep::{ text: "lkey_" + seed.to_string() }
+  g_local_kb_store.clear()
+  g_local_kb_store.push(kb)
+  let m3 : Map[String, Int] = Map([])
+  m3.set(kb.text, clobber_aliased_kb(seed))
+  let ok5 = match m3.get("lkey_" + seed.to_string()) {
+    Some(v) => v == 0
+    None => false
+  }
+  kb.text = "lsub_" + seed.to_string()
+  let sb = StringBuilder::new()
+  sb.write_substring(kb.text, clobber_aliased_kb(seed + 1), 4)
+  let ok6 = sb.to_string() == "lsub"
+  let xs : Array[String] = ["larr_" + seed.to_string()]
+  g_local_arr_store.clear()
+  g_local_arr_store.push(xs)
+  let m4 : Map[String, Int] = Map([])
+  m4.set(xs[0], clobber_aliased_arr(seed))
+  let ok7 = match m4.get("larr_" + seed.to_string()) {
+    Some(v) => v == 0
+    None => false
+  }
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 { 20 } else { 0 }
 }
 
 fn main(world : World) -> Int {
