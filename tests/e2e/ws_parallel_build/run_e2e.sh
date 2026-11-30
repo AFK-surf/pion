@@ -1370,4 +1370,32 @@ printf '%s' "$T_POISON" | grep -q '"passed":3'
 
 echo "Contract C (Native zero-byte ssa/ cleanup, PION_KEEP_NATIVE_SSA=1, Wasm32 ssa/ retention, concurrent temp-SSA race, parallel c_sources, err/test/big-anc/test-dag/priv-diag/stub-fallback parity + orphan reap): OK"
 
-echo "PASS: ws_parallel_build (Contract A, Contract B & Contract C)"
+# --- Contract D: Overlapped background QBE workers (CAS parity + error cleanup + SIGCHLD fallback) ---
+CAS_QOV1="$TMP_DIR/cas_qov_1"
+CAS_QOV4="$TMP_DIR/cas_qov_4"
+mkdir -p "$CAS_QOV1" "$CAS_QOV4"
+PION_CACHE_DIR="$CAS_QOV1" "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_j1" "$WS_D/app"
+PION_CACHE_DIR="$CAS_QOV4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_j4" "$WS_D/app"
+assert_cas_parity "D.1-qbe-overlap-build" "$CAS_QOV1" "$CAS_QOV4"
+test "$("$TMP_DIR/qov_j4")" = "diamond=119"
+
+CAS_QOV_T1="$TMP_DIR/cas_qov_t1"
+CAS_QOV_T4="$TMP_DIR/cas_qov_t4"
+mkdir -p "$CAS_QOV_T1" "$CAS_QOV_T4"
+T_QOV1="$(PION_CACHE_DIR="$CAS_QOV_T1" "$PIONC" test --deps --release --json --jobs 1 "$WS_TP/tapp")"
+T_QOV4="$(PION_CACHE_DIR="$CAS_QOV_T4" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" test --deps --release --json --jobs 4 "$WS_TP/tapp")"
+printf '%s' "$T_QOV1" | grep -q '"ok":true'
+printf '%s' "$T_QOV4" | grep -q '"ok":true'
+assert_cas_parity "D.2-qbe-overlap-test" "$CAS_QOV_T1" "$CAS_QOV_T4"
+
+# Downstream compile error with overlapped QBE enabled must publish zero `.o` files
+CAS_QOV_ERR="$TMP_DIR/cas_qov_err"
+mkdir -p "$CAS_QOV_ERR"
+if PION_CACHE_DIR="$CAS_QOV_ERR" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build --release --jobs 4 -o "$TMP_DIR/qov_err" "$WS_ERR/app" >/dev/null 2>&1; then
+  echo "ERROR: Contract D.3 expected compile error" >&2
+  exit 1
+fi
+test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "0"
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error): OK"
+
+echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

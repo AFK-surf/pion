@@ -995,6 +995,136 @@ fn irc_is_close_brace_range(s : String, line_start : Int, line_end : Int) -> Boo
 }
 
 ///|
+fn irc_at_pion_rc(s : String, i : Int, end : Int) -> Bool {
+  i + 9 <= end &&
+  s.code_unit_at(i + 1) == 112 &&
+  s.code_unit_at(i + 2) == 105 &&
+  s.code_unit_at(i + 3) == 111 &&
+  s.code_unit_at(i + 4) == 110 &&
+  s.code_unit_at(i + 5) == 95 &&
+  s.code_unit_at(i + 6) == 114 &&
+  s.code_unit_at(i + 7) == 99 &&
+  s.code_unit_at(i + 8) == 95
+}
+
+///|
+fn irc_strip_comment_range(s : String, lo : Int, hi : Int) -> String {
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = lo
+  while i < hi {
+    let c = s.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      return irc_trim_slice(s, lo, i)
+    }
+    i = i + 1
+  }
+  irc_trim_slice(s, lo, hi)
+}
+
+///|
+fn irc_split_stripped_lines_range(
+  s : String,
+  start : Int,
+  end : Int,
+  may_have_hash : Bool,
+) -> Array[String] {
+  let code : Array[String] = []
+  if start >= end {
+    return code
+  }
+  let mut cur = start
+  let mut i = start
+  while i < end {
+    if s.code_unit_at(i) == 10 {
+      if may_have_hash {
+        code.push(irc_strip_comment_range(s, cur, i))
+      } else {
+        code.push(irc_trim_slice(s, cur, i))
+      }
+      cur = i + 1
+    }
+    i = i + 1
+  }
+  if cur < end {
+    if may_have_hash {
+      code.push(irc_strip_comment_range(s, cur, end))
+    } else {
+      code.push(irc_trim_slice(s, cur, end))
+    }
+  }
+  code
+}
+
+///|
+fn irc_split_body_and_code_range(
+  s : String,
+  start : Int,
+  end : Int,
+  may_have_hash : Bool,
+) -> (Array[String], Array[String]) {
+  let lines : Array[String] = []
+  let code : Array[String] = []
+  if start >= end {
+    return (lines, code)
+  }
+  let mut cur = start
+  let mut i = start
+  while i <= end {
+    let is_end = i == end
+    if is_end || s.code_unit_at(i) == 10 {
+      if is_end && cur >= end {
+        break
+      }
+      if may_have_hash {
+        let raw_line = if cur == i { "" } else { s.slice(cur, i) }
+        lines.push(raw_line)
+        code.push(irc_strip_comment(raw_line))
+      } else {
+        let mut ts = cur
+        while ts < i {
+          let c = s.code_unit_at(ts)
+          if c != 32 && c != 9 && c != 13 {
+            break
+          }
+          ts = ts + 1
+        }
+        let mut te = i
+        while te > ts {
+          let c = s.code_unit_at(te - 1)
+          if c != 32 && c != 9 && c != 13 {
+            break
+          }
+          te = te - 1
+        }
+        let raw_line = if cur == i { "" } else { s.slice(cur, i) }
+        lines.push(raw_line)
+        if te <= ts {
+          code.push("")
+        } else if ts == cur && te == i {
+          code.push(raw_line)
+        } else {
+          code.push(s.slice(ts, te))
+        }
+      }
+      cur = i + 1
+    }
+    i = i + 1
+  }
+  (lines, code)
+}
+
+///|
 /// The caller has already established that the body contains no RC marker.
 fn irc_body_has_call(body : String) -> Bool {
   let first = body.index_of("call")
@@ -3624,14 +3754,105 @@ struct IrcCleanupResult {
 /// (elimination of RC calls on proven NULL / immortal values) on a single function
 /// body while threading pre-stripped `code` and reusing `safe_info`/`cfg` across
 /// phases whenever no lines were deleted. Zero CFG changes.
-fn irc_cleanup_fn_body_ex(
+///|
+fn irc_scan_has_inc_dec(code : Array[String]) -> (Bool, Bool) {
+  let mut has_inc = false
+  let mut has_dec = false
+  let mut i = 0
+  while i < code.length() && !(has_inc && has_dec) {
+    let t = code[i]
+    if t.length() >= 18 && t.code_unit_at(0) == 99 {
+      if irc_starts_with(t, "call $pion_rc_inc(") {
+        has_inc = true
+      } else if irc_starts_with(t, "call $pion_rc_dec(") {
+        has_dec = true
+      }
+    }
+    i = i + 1
+  }
+  (has_inc, has_dec)
+}
+
+///|
+fn irc_scan_has_rc_zero(code : Array[String]) -> (Bool, Bool) {
+  let mut has_rc = false
+  let mut has_rc_zero = false
+  let mut i = 0
+  while i < code.length() {
+    let ct = code[i]
+    if ct.length() >= 14 && ct.code_unit_at(0) == 99 && irc_starts_with(ct, "call $pion_rc_") {
+      has_rc = true
+      if !has_rc_zero && irc_match_rc_call(ct) != 0 && irc_extract_rc_arg(ct) == "0" {
+        has_rc_zero = true
+      }
+    }
+    i = i + 1
+  }
+  (has_rc, has_rc_zero)
+}
+
+///|
+fn irc_collect_immortal_dels(
+  lines : Array[String],
+  code : Array[String],
+  raw_has_hash : Bool,
+  immortal_regs : Map[String, Bool],
+) -> Array[Int] {
+  let del_idxs : Array[Int] = []
+  let mut i = 0
+  while i < code.length() {
+    let ct = code[i]
+    if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
+      let t = if raw_has_hash && lines[i].contains("#") { irc_trim(lines[i]) } else { ct }
+      let kind = irc_match_rc_call(t)
+      if kind != 0 {
+        let arg = irc_extract_rc_arg(t)
+        if arg == "0" ||
+          (irc_is_valid_qbe_val(arg) && irc_is_immortal_arg(arg, immortal_regs)) {
+          del_idxs.push(i)
+        }
+      }
+    }
+    i = i + 1
+  }
+  del_idxs
+}
+
+///|
+fn irc_filter_deleted_lines(
+  lines : Array[String],
+  code : Array[String],
+  del_idxs : Array[Int],
+) -> (Array[String], Array[String]) {
+  let res_lines : Array[String] = []
+  let res_code : Array[String] = []
+  let mut di = 0
+  let mut k = 0
+  while k < lines.length() {
+    if di < del_idxs.length() && del_idxs[di] == k {
+      di = di + 1
+    } else {
+      res_lines.push(lines[k])
+      res_code.push(code[k])
+    }
+    k = k + 1
+  }
+  (res_lines, res_code)
+}
+
+///|
+/// Clean up RC calls in a function body, returning the updated lines, code, and
+/// CFG (if built and still valid). Keeps `cur_code`/`cur_lines` scans in
+/// immutable-parameter helpers so borrowed-read RC elision removes per-line RC.
+fn irc_cleanup_fn_body_with_code(
   fn_hdr : String,
   fn_lines : Array[String],
+  fn_code : Array[String],
   raw_has_hash : Bool,
   disable_mask : Int,
 ) -> IrcCleanupResult {
   let mut cur_lines = fn_lines
-  let mut cur_code = irc_strip_lines(fn_lines, raw_has_hash)
+  let mut cur_code = fn_code
   let mut cur_cfg = irc_empty_cfg()
   let mut has_cfg = false
   let mut has_safe = false
@@ -3642,21 +3863,7 @@ fn irc_cleanup_fn_body_ex(
     dp_addr_of: Map::new(),
   }
 
-  let mut has_inc = false
-  let mut has_dec = false
-  let mut si = 0
-  while si < cur_code.length() && !(has_inc && has_dec) {
-    let t = cur_code[si]
-    if t.length() >= 18 && t.code_unit_at(0) == 99 {
-      if irc_starts_with(t, "call $pion_rc_inc(") {
-        has_inc = true
-      } else if irc_starts_with(t, "call $pion_rc_dec(") {
-        has_dec = true
-      }
-    }
-    si = si + 1
-  }
-
+  let (has_inc, has_dec) = irc_scan_has_inc_dec(cur_code)
   let allow_safe_load = (disable_mask & 4) == 0
   if has_inc && has_dec {
     let mut same_del = false
@@ -3683,23 +3890,10 @@ fn irc_cleanup_fn_body_ex(
       }
     }
     if (disable_mask & 128) == 0 && cur_code.length() > 0 {
-      let mut x_has_inc = true
-      let mut x_has_dec = true
-      if same_del {
-        x_has_inc = false
-        x_has_dec = false
-        let mut xi = 0
-        while xi < cur_code.length() && !(x_has_inc && x_has_dec) {
-          let t = cur_code[xi]
-          if t.length() >= 18 && t.code_unit_at(0) == 99 {
-            if irc_starts_with(t, "call $pion_rc_inc(") {
-              x_has_inc = true
-            } else if irc_starts_with(t, "call $pion_rc_dec(") {
-              x_has_dec = true
-            }
-          }
-          xi = xi + 1
-        }
+      let (x_has_inc, x_has_dec) = if same_del {
+        irc_scan_has_inc_dec(cur_code)
+      } else {
+        (true, true)
       }
       if x_has_inc && x_has_dec {
         if !has_cfg {
@@ -3737,19 +3931,7 @@ fn irc_cleanup_fn_body_ex(
     }
   }
 
-  let mut has_rc = false
-  let mut has_rc_zero = false
-  let mut ri = 0
-  while ri < cur_code.length() {
-    let ct = cur_code[ri]
-    if ct.length() >= 14 && ct.code_unit_at(0) == 99 && irc_starts_with(ct, "call $pion_rc_") {
-      has_rc = true
-      if !has_rc_zero && irc_match_rc_call(ct) != 0 && irc_extract_rc_arg(ct) == "0" {
-        has_rc_zero = true
-      }
-    }
-    ri = ri + 1
-  }
+  let (has_rc, has_rc_zero) = irc_scan_has_rc_zero(cur_code)
   if !has_rc {
     return IrcCleanupResult::{
       lines: cur_lines,
@@ -3769,24 +3951,7 @@ fn irc_cleanup_fn_body_ex(
     }
   }
 
-  let del_idxs : Array[Int] = []
-  let mut i = 0
-  while i < cur_code.length() {
-    let ct = cur_code[i]
-    if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let raw_line = cur_lines[i]
-      let t = if raw_has_hash && raw_line.contains("#") { irc_trim(raw_line) } else { ct }
-      let kind = irc_match_rc_call(t)
-      if kind != 0 {
-        let arg = irc_extract_rc_arg(t)
-        if arg == "0" ||
-          (irc_is_valid_qbe_val(arg) && irc_is_immortal_arg(arg, immortal_regs)) {
-          del_idxs.push(i)
-        }
-      }
-    }
-    i = i + 1
-  }
+  let del_idxs = irc_collect_immortal_dels(cur_lines, cur_code, raw_has_hash, immortal_regs)
   if del_idxs.length() == 0 {
     return IrcCleanupResult::{
       lines: cur_lines,
@@ -3795,25 +3960,29 @@ fn irc_cleanup_fn_body_ex(
       has_cfg: has_cfg,
     }
   }
-  let res_lines : Array[String] = []
-  let res_code : Array[String] = []
-  let mut di = 0
-  let mut k = 0
-  while k < cur_lines.length() {
-    if di < del_idxs.length() && del_idxs[di] == k {
-      di = di + 1
-    } else {
-      res_lines.push(cur_lines[k])
-      res_code.push(cur_code[k])
-    }
-    k = k + 1
-  }
+  let (res_lines, res_code) = irc_filter_deleted_lines(cur_lines, cur_code, del_idxs)
   IrcCleanupResult::{
     lines: res_lines,
     code: res_code,
     cfg: cur_cfg,
     has_cfg: false,
   }
+}
+
+///|
+fn irc_cleanup_fn_body_ex(
+  fn_hdr : String,
+  fn_lines : Array[String],
+  raw_has_hash : Bool,
+  disable_mask : Int,
+) -> IrcCleanupResult {
+  irc_cleanup_fn_body_with_code(
+    fn_hdr,
+    fn_lines,
+    irc_strip_lines(fn_lines, raw_has_hash),
+    raw_has_hash,
+    disable_mask,
+  )
 }
 
 ///|
@@ -4543,6 +4712,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         let mut close_end = n
         let mut fn_end = n
         let mut body_has_hash = false
+        let mut body_has_rc = false
         let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
         while cur < n {
           let ls = cur
@@ -4550,12 +4720,17 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           // A line outside a string with no `"`, `#`, `{` or `}` leaves the lexer
           // state unchanged and cannot close the function: skip both checks.
           let mut plain = !in_quote
+          let mut line_has_rc = false
           while le < n {
             let b = ssa.code_unit_at(le)
             if b == 10 {
               break
             }
-            if b == 35 {
+            if b == 36 {
+              if !body_has_rc && !line_has_rc && irc_at_pion_rc(ssa, le, n) {
+                line_has_rc = true
+              }
+            } else if b == 35 {
               body_has_hash = true
               plain = false
             } else if b == 34 || b == 123 || b == 125 {
@@ -4570,6 +4745,9 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
             close_end = le
             fn_end = np
             break
+          }
+          if line_has_rc {
+            body_has_rc = true
           }
           if !plain {
             let mut b_braces = 0
@@ -4613,8 +4791,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           pos = fn_end
           continue
         }
-        let raw_body = ssa.slice(body_start, body_end)
-        if !raw_body.contains("$pion_rc_") {
+        if !body_has_rc {
           pos = fn_end
           continue
         }
@@ -4624,8 +4801,8 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         let fn_hdr = irc_slice(ssa, line_start, line_end)
         out.write_string(fn_hdr)
         out.write_char('\n')
-        let body = irc_body_lines(raw_body)
-        let cleaned = irc_cleanup_fn_body_ex(fn_hdr, body, body_has_hash, disable_mask).lines
+        let (body, body_code) = irc_split_body_and_code_range(ssa, body_start, body_end, body_has_hash)
+        let cleaned = irc_cleanup_fn_body_with_code(fn_hdr, body, body_code, body_has_hash, disable_mask).lines
         irc_emit_lines(cleaned, out)
         if body_end < n {
           out.write_substring(ssa, body_end, close_end)
@@ -4712,6 +4889,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
       let mut close_end = n
       let mut fn_end = n
       let mut body_has_hash = false
+      let mut body_has_rc = false
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
       while cur < n {
         let ls = cur
@@ -4719,12 +4897,17 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         // A line outside a string with no `"`, `#`, `{` or `}` leaves the lexer
         // state unchanged and cannot close the function: skip both checks.
         let mut plain = !in_quote
+        let mut line_has_rc = false
         while le < n {
           let b = ssa.code_unit_at(le)
           if b == 10 {
             break
           }
-          if b == 35 {
+          if b == 36 {
+            if !body_has_rc && !line_has_rc && irc_at_pion_rc(ssa, le, n) {
+              line_has_rc = true
+            }
+          } else if b == 35 {
             body_has_hash = true
             plain = false
           } else if b == 34 || b == 123 || b == 125 {
@@ -4739,6 +4922,9 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
           close_end = le
           fn_end = np
           break
+        }
+        if line_has_rc {
+          body_has_rc = true
         }
         if !plain {
           let mut b_braces = 0
@@ -4782,17 +4968,15 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         pos = fn_end
         continue
       }
-      let raw_body = ssa.slice(body_start, body_end)
-      let has_rc = raw_body.contains("$pion_rc_")
-      if !has_rc && !irc_body_has_call(raw_body) {
+      let has_rc = body_has_rc
+      if !has_rc && !irc_body_has_call(ssa.slice(body_start, body_end)) {
         pos = fn_end
         continue
       }
       let fn_hdr = irc_slice(ssa, line_start, line_end)
       let fn_name = irc_extract_fn_name(fn_hdr)
-      let body = irc_body_lines(raw_body)
       if !has_rc {
-        let body_code = irc_strip_lines(body, body_has_hash)
+        let body_code = irc_split_stripped_lines_range(ssa, body_start, body_end, body_has_hash)
         let cfg = irc_build_cfg_code(body_code)
         let loop_info = irc_compute_hot_loops_code(
           body_code,
@@ -4808,7 +4992,8 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
         pos = fn_end
         continue
       }
-      let clean = irc_cleanup_fn_body_ex(fn_hdr, body, body_has_hash, disable_mask)
+      let (body, body_code) = irc_split_body_and_code_range(ssa, body_start, body_end, body_has_hash)
+      let clean = irc_cleanup_fn_body_with_code(fn_hdr, body, body_code, body_has_hash, disable_mask)
       let cleaned = clean.lines
       let cleaned_code = clean.code
       let cfg = if clean.has_cfg { clean.cfg } else { irc_build_cfg_code(cleaned_code) }
@@ -4869,7 +5054,32 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
     li = li + 1
   }
 
-  // Pass 2: emit module with selective RC expansion.
+  // Pass 2: emit module with selective RC expansion (immutable `mod_fns` param avoids per-item RC churn).
+  raw_start = irc_emit_mod_fns(ssa, mod_fns, hot_callees, large_fn_site_cap, raw_start, out)
+
+  if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
+    return ssa
+  }
+  if raw_start < n {
+    out.write_substring(ssa, raw_start, n)
+    if ssa.code_unit_at(n - 1) != 10 {
+      out.write_char('\n')
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn irc_emit_mod_fns(
+  ssa : String,
+  mod_fns : Array[IrcModFn],
+  hot_callees : Map[String, Bool],
+  large_fn_site_cap : Int,
+  init_raw_start : Int,
+  out : StringBuilder,
+) -> Int {
+  let n = ssa.length()
+  let mut raw_start = init_raw_start
   let mut mi = 0
   while mi < mod_fns.length() {
     let mf = mod_fns[mi]
@@ -4904,17 +5114,7 @@ fn irc_process_ssa(ssa : String, do_inline : Bool, disable_mask : Int) -> String
     raw_start = mf.fn_end
     mi = mi + 1
   }
-
-  if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
-    return ssa
-  }
-  if raw_start < n {
-    out.write_substring(ssa, raw_start, n)
-    if ssa.code_unit_at(n - 1) != 10 {
-      out.write_char('\n')
-    }
-  }
-  out.to_string()
+  raw_start
 }
 
 ///|

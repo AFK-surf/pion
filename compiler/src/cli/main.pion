@@ -10251,6 +10251,75 @@ fn drv_ws_write_worker_result(world : World, result_path : String, body : String
 }
 
 ///|
+fn drv_run_ws_qbe_worker(
+  world : World,
+  spec_txt : String,
+  result_path : String,
+  parent_pid : Int64,
+) -> Int {
+  let mut qbe_bin = ""
+  let mut qbe_target = ""
+  let mut qbe_macos_ver = ""
+  let mut quiet = false
+  let pair_ssas : Array[String] = []
+  let pair_tmps : Array[String] = []
+  let lines = drv_split_lines(spec_txt)
+  let mut li = 0
+  while li < lines.length() {
+    let ln = lines[li]
+    if ln.length() > 0 {
+      let cols = drv_ws_split_tab(ln)
+      if cols.length() >= 2 {
+        let tag = cols[0]
+        if tag == "QBE_BIN" {
+          qbe_bin = drv_ws_spec_unescape(cols[1])
+        } else if tag == "QBE_TARGET" {
+          qbe_target = drv_ws_spec_unescape(cols[1])
+        } else if tag == "QBE_MACOS_VER" {
+          qbe_macos_ver = drv_ws_spec_unescape(cols[1])
+        } else if tag == "QUIET" {
+          quiet = cols[1] == "1"
+        } else if tag == "PAIR" && cols.length() >= 3 {
+          pair_ssas.push(drv_ws_spec_unescape(cols[1]))
+          pair_tmps.push(drv_ws_spec_unescape(cols[2]))
+        }
+      }
+    }
+    li = li + 1
+  }
+  if qbe_bin.length() == 0 || pair_ssas.length() == 0 {
+    let _ = drv_ws_write_worker_result(world, result_path, "ERR\ninvalid qbe_obj worker spec")
+    return 2
+  }
+  let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, true)
+  let mut pi = 0
+  while pi < pair_ssas.length() {
+    argv.push(pair_ssas[pi])
+    argv.push(pair_tmps[pi])
+    pi = pi + 1
+  }
+  let rc = drv_exec_quiet(world, argv, quiet)
+  if rc != 0 {
+    drv_remove_files(world, pair_tmps, 0)
+    let _ = drv_ws_write_worker_result(
+      world,
+      result_path,
+      "ERR\nqbe --obj-batch failed with exit code " + rc.to_string(),
+    )
+    return 1
+  }
+  if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+    drv_remove_files(world, pair_tmps, 0)
+    return 1
+  }
+  if !drv_ws_write_worker_result(world, result_path, "OK\n") {
+    drv_remove_files(world, pair_tmps, 0)
+    return 2
+  }
+  0
+}
+
+///|
 /// Internal worker entry (`pionc --internal-ws-pkg-worker ...`) compiling one
 /// workspace package from immutable stage snapshots with `jobs = 1`, verifying
 /// image content SHA-256 and parent liveness before publishing CAS artifacts.
@@ -10294,6 +10363,9 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       let _ = drv_ws_write_worker_result(world, result_path, "ERR\nfailed to read spec: " + e)
       return 2
     }
+  }
+  if drv_starts_with(spec_txt, "MODE\tqbe_obj\n") {
+    return drv_run_ws_qbe_worker(world, spec_txt, result_path, parent_pid)
   }
   let mut is_wasm = false
   let mut release = false
@@ -10551,9 +10623,17 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
 }
 
 ///|
+struct DrvWsQbeOverlap {
+  qbe_bin : String
+  qbe_macos_ver : String
+  quiet : Bool
+}
+
+///|
 struct DrvWsDagOut {
   pkg_keys : Array[String]
   pkg_was_miss : Array[Bool]
+  pkg_obj_done : Array[Bool]
   pkg_ssa_paths : Array[String]
   pkg_ssa_mem : Array[String]
   pkg_obj_paths : Array[String]
@@ -10770,6 +10850,7 @@ fn drv_ws_run_dag(
   ssa_stage_dir : String,
   no_inline_rc : Bool,
   emit_syms : Bool,
+  qbe_overlap_opt : Option[DrvWsQbeOverlap],
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -10793,6 +10874,7 @@ fn drv_ws_run_dag(
     None,
     false,
     false,
+    qbe_overlap_opt,
   )
 }
 
@@ -10819,6 +10901,7 @@ fn drv_ws_run_dag_ex(
   need_opt : Option[Array[Bool]],
   is_lib_only : Bool,
   stub_first : Bool,
+  qbe_overlap_opt : Option[DrvWsQbeOverlap],
 ) -> Result[DrvWsDagOut, String] {
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -10890,6 +10973,7 @@ fn drv_ws_run_dag_ex(
   let loaded_imported : Array[Option[ImportedPkg]] = []
   let pkg_keys : Array[String] = []
   let pkg_was_miss : Array[Bool] = []
+  let pkg_obj_done : Array[Bool] = []
   let pkg_ssa_paths : Array[String] = []
   let pkg_ssa_mem : Array[String] = []
   let pkg_obj_paths : Array[String] = []
@@ -10907,6 +10991,7 @@ fn drv_ws_run_dag_ex(
     loaded_imported.push(None)
     pkg_keys.push("")
     pkg_was_miss.push(false)
+    pkg_obj_done.push(false)
     pkg_ssa_paths.push("")
     pkg_ssa_mem.push("")
     pkg_obj_paths.push("")
@@ -10964,6 +11049,28 @@ fn drv_ws_run_dag_ex(
   let ready_miss : Array[Int] = []
   let mut stage_dir = ""
   let mut stage_lock_fd : Int64 = -1L
+  let mut stage_inited = false
+  let mut self_id = ""
+  let my_pid_str = if can_spawn { c_cli_getpid().to_string() } else { "" }
+  let inflight_handles : Array[Int64] = []
+  let inflight_idxs : Array[Int] = []
+  let mut pkg_in_flight = 0
+  let mut qbe_in_flight = 0
+  let qbe_pending : Array[Int] = []
+  let qbe_batches_idxs : Array[Array[Int]] = []
+  let qbe_batches_tmps : Array[Array[String]] = []
+  let qbe_batches_objs : Array[Array[String]] = []
+  let qbe_batches_res : Array[String] = []
+  let qbe_done_batches : Array[Int] = []
+  let qbe_all_tmps : Array[String] = []
+  let mut qbe_err = ""
+  let qbe_overlap_env = drv_env_str(world, "PION_WS_QBE_OVERLAP_MIN_BYTES")
+  let qbe_overlap_has_env = qbe_overlap_env.length() > 0
+  let qbe_overlap_env_min = if qbe_overlap_has_env {
+    drv_parse_nonneg_int64(qbe_overlap_env, 65536L)
+  } else {
+    65536L
+  }
   let snap_paths : Array[Array[String]] = []
   let snap_written : Array[Bool] = []
   k = 0
@@ -10971,6 +11078,39 @@ fn drv_ws_run_dag_ex(
     snap_paths.push([])
     snap_written.push(false)
     k = k + 1
+  }
+
+  let ensure_stage = fn() -> Bool {
+    if stage_inited {
+      return can_spawn
+    }
+    stage_inited = true
+    self_id = drv_self_image_id()
+    if self_id.length() == 0 {
+      can_spawn = false
+      return false
+    }
+    match drv_make_ws_stage(world, stage_root) {
+      Err(_) => {
+        can_spawn = false
+        false
+      }
+      Ok(sh) => {
+        stage_dir = sh.dir
+        stage_lock_fd = sh.lock_fd
+        true
+      }
+    }
+  }
+
+  let qbe_enqueue_pkg = fn(idx : Int) -> Unit {
+    match qbe_overlap_opt {
+      Some(_) =>
+        if !is_wasm && can_spawn && pkg_was_miss[idx] && qbe_err.length() == 0 && min_fail_idx == n {
+          qbe_pending.push(idx)
+        }
+      None => ()
+    }
   }
 
   let compute_pkg_key = fn(idx : Int) -> String {
@@ -11258,8 +11398,342 @@ fn drv_ws_run_dag_ex(
       pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
         (if stub_sz > 0L { stub_sz } else { 0L }) +
         (if ssa_sz > 0L { ssa_sz } else { 0L })
+    } else {
+      qbe_enqueue_pkg(idx)
     }
     unlock_dependents(idx)
+  }
+
+  let reap_one_worker = fn() -> Bool {
+    let done_h = c_cli_wait_any_ws_worker()
+    if done_h <= 0L {
+      // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
+      // an incomplete DAG; disable spawning and re-queue all in-flight packages.
+      can_spawn = false
+      let mut ri = 0
+      while ri < inflight_idxs.length() {
+        let ridx = inflight_idxs[ri]
+        if ridx >= 0 && ridx < n && ridx < min_fail_idx {
+          drv_ws_insert_sorted(ready_miss, ridx)
+        }
+        ri = ri + 1
+      }
+      while inflight_handles.length() > 0 {
+        let _ = inflight_handles.pop()
+        let _ = inflight_idxs.pop()
+      }
+      pkg_in_flight = 0
+      qbe_in_flight = 0
+      return false
+    }
+    let rc = c_cli_last_ws_worker_rc()
+    let mut found_pos = -1
+    let mut fi = 0
+    while fi < inflight_handles.length() {
+      if inflight_handles[fi] == done_h {
+        found_pos = fi
+        break
+      }
+      fi = fi + 1
+    }
+    if found_pos < 0 {
+      return true
+    }
+    let raw_idx = inflight_idxs[found_pos]
+    let last_pos = inflight_handles.length() - 1
+    inflight_handles[found_pos] = inflight_handles[last_pos]
+    inflight_idxs[found_pos] = inflight_idxs[last_pos]
+    let _ = inflight_handles.pop()
+    let _ = inflight_idxs.pop()
+    if raw_idx < 0 {
+      qbe_in_flight = qbe_in_flight - 1
+      let bid = -(raw_idx + 1)
+      if bid < 0 || bid >= qbe_batches_res.length() {
+        return true
+      }
+      if rc == 86 {
+        can_spawn = false
+        drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        return true
+      }
+      let res_path = qbe_batches_res[bid]
+      if rc == 0 {
+        let res_ok = match fs_read(world, res_path) {
+          Ok(t) => drv_starts_with(t, "OK")
+          Err(_) => false
+        }
+        if res_ok {
+          qbe_done_batches.push(bid)
+        } else {
+          can_spawn = false
+          drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        }
+      } else {
+        drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        if qbe_err.length() == 0 {
+          match fs_read(world, res_path) {
+            Ok(t) =>
+              if drv_starts_with(t, "ERR\n") {
+                qbe_err = slice_str(t, 4, t.length())
+              } else {
+                qbe_err = "qbe --obj-batch failed with exit code " + rc.to_string()
+              }
+            Err(_) => {
+              // Abnormal worker exit without ERR result: degrade gracefully so
+              // drv_compile_missed compiles these packages cleanly.
+              can_spawn = false
+            }
+          }
+        }
+      }
+      return true
+    }
+    pkg_in_flight = pkg_in_flight - 1
+    let idx = raw_idx
+    if idx < 0 || idx >= n {
+      return true
+    }
+    let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
+    if rc == 86 {
+      // Image identity mismatch or watch_parent failure: degrade deterministically to serial.
+      can_spawn = false
+      if idx < min_fail_idx {
+        drv_ws_insert_sorted(ready_miss, idx)
+      }
+      return true
+    }
+    let node = nodes[topo_order[idx]]
+    let key = pkg_keys[idx]
+    let sig_path = pkg_sig_paths[idx]
+    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    let ssa_path = pkg_ssa_paths[idx]
+    if rc == 0 {
+      let res_ok = match fs_read(world, res_path) {
+        Ok(t) => drv_starts_with(t, "OK")
+        Err(_) => false
+      }
+      let mut accepted = false
+      if res_ok {
+        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+          (Ok(sig_text), Ok(stub_text)) =>
+            if is_wasm {
+              match fs_read(world, ssa_path) {
+                Ok(ssa_text) => {
+                  pkg_ssa_mem[idx] = ssa_text
+                  let sig_sz = fs_size(world, sig_path)
+                  let stub_sz = fs_size(world, stub_path)
+                  let ssa_sz = fs_size(world, ssa_path)
+                  pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
+                    (if stub_sz > 0L { stub_sz } else { 0L }) +
+                    (if ssa_sz > 0L { ssa_sz } else { 0L })
+                  sig_hashes.set(
+                    node.name,
+                    drv_effective_sig_hash(sig_text, node, sig_hashes),
+                  )
+                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
+                  stub_paths[idx] = stub_path
+                  was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
+                  pkg_was_miss[idx] = true
+                  accepted = true
+                  unlock_dependents(idx)
+                }
+                Err(_) => ()
+              }
+            } else {
+              sig_hashes.set(
+                node.name,
+                drv_effective_sig_hash(sig_text, node, sig_hashes),
+              )
+              stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
+              stub_paths[idx] = stub_path
+              was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
+              pkg_was_miss[idx] = true
+              accepted = true
+              qbe_enqueue_pkg(idx)
+              unlock_dependents(idx)
+            }
+          _ => ()
+        }
+      }
+      if !accepted {
+        // Worker did not produce a valid OK + readable CAS artifacts: fall back deterministically.
+        can_spawn = false
+        if idx < min_fail_idx {
+          drv_ws_insert_sorted(ready_miss, idx)
+        }
+      }
+    } else {
+      let mut handled_diag_or_err = false
+      match fs_read(world, res_path) {
+        Ok(res_txt) =>
+          if drv_starts_with(res_txt, "DIAG\n") {
+            if idx < min_fail_idx {
+              min_fail_idx = idx
+            }
+            fail_diag[idx] = slice_str(res_txt, 5, res_txt.length())
+            handled_diag_or_err = true
+          } else if drv_starts_with(res_txt, "ERR\n") {
+            if idx < min_fail_idx {
+              min_fail_idx = idx
+            }
+            fail_diag[idx] = slice_str(res_txt, 4, res_txt.length())
+            handled_diag_or_err = true
+          }
+        Err(_) => ()
+      }
+      if !handled_diag_or_err {
+        // Any abnormal worker exit without a valid DIAG/ERR result (SIGKILL,
+        // replaced binary, spawn failure) degrades deterministically to parent.
+        can_spawn = false
+        if idx < min_fail_idx {
+          drv_ws_insert_sorted(ready_miss, idx)
+        }
+      }
+    }
+    true
+  }
+
+  let reap_ready_qbe_workers = fn() -> Unit {
+    while qbe_in_flight > 0 {
+      let mut any_ready = false
+      let mut fi = 0
+      while fi < inflight_idxs.length() {
+        let ridx = inflight_idxs[fi]
+        if ridx < 0 {
+          let bid = -(ridx + 1)
+          if bid >= 0 && bid < qbe_batches_res.length() && drv_is_regular_file(qbe_batches_res[bid]) {
+            any_ready = true
+            break
+          }
+        }
+        fi = fi + 1
+      }
+      if !any_ready {
+        break
+      }
+      if !reap_one_worker() {
+        break
+      }
+    }
+  }
+
+  let maybe_spawn_qbe_workers = fn(slot_limit : Int) -> Unit {
+    reap_ready_qbe_workers()
+    match qbe_overlap_opt {
+      None => return
+      Some(qcfg) => {
+        if is_wasm || !can_spawn || min_fail_idx < n || qbe_err.length() > 0 || slot_limit <= 0 {
+          return
+        }
+        while can_spawn &&
+          min_fail_idx == n &&
+          qbe_err.length() == 0 &&
+          (pkg_in_flight + qbe_in_flight) < slot_limit &&
+          qbe_pending.length() > 0 {
+          // Avoid spawning a QBE wrapper worker (and creating ws_stage) for tiny workspaces:
+          // only dispatch an overlapped QBE batch when pending `.ssa` volume justifies it.
+          let mut total_pend_sz : Int64 = 0L
+          let mut tpi = 0
+          while tpi < qbe_pending.length() {
+            let sz = fs_size(world, pkg_ssa_paths[qbe_pending[tpi]])
+            if sz > 0L {
+              total_pend_sz = total_pend_sz + sz
+            }
+            tpi = tpi + 1
+          }
+          let min_qbe_bytes = if qbe_overlap_has_env {
+            qbe_overlap_env_min
+          } else if stage_inited {
+            65536L
+          } else {
+            262144L
+          }
+          if total_pend_sz < min_qbe_bytes {
+            break
+          }
+          if !ensure_stage() {
+            break
+          }
+          let b_idxs : Array[Int] = []
+          let b_tmps : Array[String] = []
+          let b_objs : Array[String] = []
+          let mut b_bytes : Int64 = 0L
+          // Pick largest pending `.ssa` first so critical-path giants start QBE immediately.
+          while qbe_pending.length() > 0 && b_idxs.length() < 8 {
+            let mut best_pos = 0
+            let mut best_sz = fs_size(world, pkg_ssa_paths[qbe_pending[0]])
+            let mut pi = 1
+            while pi < qbe_pending.length() {
+              let sz = fs_size(world, pkg_ssa_paths[qbe_pending[pi]])
+              if sz > best_sz {
+                best_sz = sz
+                best_pos = pi
+              }
+              pi = pi + 1
+            }
+            if b_idxs.length() > 0 && (b_bytes + best_sz) > 524288L {
+              break
+            }
+            let pidx = drv_ws_remove_at(qbe_pending, best_pos)
+            let u_obj = pkg_obj_paths[pidx]
+            let u_tmp = stage_dir + "/qbe_obj_" + pidx.to_string() + ".o"
+            b_idxs.push(pidx)
+            b_tmps.push(u_tmp)
+            b_objs.push(u_obj)
+            qbe_all_tmps.push(u_tmp)
+            b_bytes = b_bytes + (if best_sz > 0L { best_sz } else { 1L })
+            if best_sz >= 262144L {
+              break
+            }
+          }
+          if b_idxs.length() == 0 {
+            break
+          }
+          let bid = qbe_batches_res.length()
+          let spec_path = stage_dir + "/qbe_spec_" + bid.to_string() + ".txt"
+          let res_path = stage_dir + "/qbe_res_" + bid.to_string() + ".txt"
+          let sb = StringBuilder()
+          sb.write_string("MODE\tqbe_obj\n")
+          sb.write_string("QBE_BIN\t")
+          sb.write_string(drv_ws_spec_escape(qcfg.qbe_bin))
+          sb.write_char('\n')
+          sb.write_string("QBE_TARGET\t")
+          sb.write_string(drv_ws_spec_escape(qbe_target))
+          sb.write_char('\n')
+          sb.write_string("QBE_MACOS_VER\t")
+          sb.write_string(drv_ws_spec_escape(qcfg.qbe_macos_ver))
+          sb.write_char('\n')
+          sb.write_string("QUIET\t")
+          sb.write_string(if qcfg.quiet { "1" } else { "0" })
+          sb.write_char('\n')
+          let mut bi = 0
+          while bi < b_idxs.length() {
+            sb.write_string("PAIR\t")
+            sb.write_string(drv_ws_spec_escape(pkg_ssa_paths[b_idxs[bi]]))
+            sb.write_char('\t')
+            sb.write_string(drv_ws_spec_escape(b_tmps[bi]))
+            sb.write_char('\n')
+            bi = bi + 1
+          }
+          if !drv_write_text_atomic(world, spec_path, sb.to_string()) {
+            can_spawn = false
+            break
+          }
+          let h = drv_spawn_ws_worker(self_exe, spec_path, res_path, self_id, my_pid_str)
+          if h <= 0L {
+            can_spawn = false
+            break
+          }
+          qbe_batches_idxs.push(b_idxs)
+          qbe_batches_tmps.push(b_tmps)
+          qbe_batches_objs.push(b_objs)
+          qbe_batches_res.push(res_path)
+          inflight_handles.push(h)
+          inflight_idxs.push(-(bid + 1))
+          qbe_in_flight = qbe_in_flight + 1
+        }
+      }
+    }
   }
 
   let count_worth_ready = fn() -> Int {
@@ -11284,169 +11758,35 @@ fn drv_ws_run_dag_ex(
     cnt
   }
 
-  // Serial fast-loop until >= 2 worker-worthy MISS packages are simultaneously ready.
-  let mut enter_parallel = false
+  // Unified parent-scheduled DAG loop: dispatches pkg workers when >= 2
+  // worker-worthy MISS packages are ready simultaneously, and overlaps
+  // background QBE `.ssa -> .o` workers onto otherwise-idle cores.
   while true {
     drain_ready()
     while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
       let _ = ready_miss.pop()
     }
-    if ready_miss.length() == 0 {
+    if pkg_in_flight == 0 && ready_miss.length() == 0 {
       break
     }
-    if !can_spawn || count_worth_ready() < 2 {
+    if pkg_in_flight == 0 && (!can_spawn || count_worth_ready() < 2) {
+      maybe_spawn_qbe_workers(max_workers - 1)
       let idx = drv_ws_pop_front(ready_miss)
       compile_in_proc(idx)
-    } else {
-      enter_parallel = true
-      break
+      continue
     }
-  }
-
-  if enter_parallel {
-    // Obtain zero-I/O in-memory image identity lazily only when entering parallel mode.
-    let self_id = drv_self_image_id()
-    if self_id.length() == 0 {
-      can_spawn = false
-    } else {
-      match drv_make_ws_stage(world, stage_root) {
-        Err(_) => {
-          can_spawn = false
-        }
-        Ok(sh) => {
-          stage_dir = sh.dir
-          stage_lock_fd = sh.lock_fd
-        }
+    while can_spawn && pkg_in_flight < max_workers && ready_miss.length() > 0 {
+      if !ensure_stage() {
+        break
       }
-    }
-    if can_spawn {
-      let nw = max_workers
-      let my_pid_str = c_cli_getpid().to_string()
-      let exe_for_workers = self_exe
-      let fp_for_workers = self_id
-      let inflight_handles : Array[Int64] = []
-      let inflight_idxs : Array[Int] = []
-      let mut in_flight = 0
-      while true {
-        drain_ready()
-        while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
-          let _ = ready_miss.pop()
-        }
-        if in_flight == 0 && ready_miss.length() == 0 {
-          break
-        }
-        if in_flight == 0 && (!can_spawn || count_worth_ready() < 2) {
-          let idx = drv_ws_pop_front(ready_miss)
-          compile_in_proc(idx)
-          continue
-        }
-        while can_spawn && in_flight < nw && ready_miss.length() > 0 {
-          let mut pick_pos = -1
-          let mut pick_crit : Int64 = -1L
-          let mut pick_bytes : Int64 = -1L
-          let mut ri = 0
-          while ri < ready_miss.length() {
-            let cand = ready_miss[ri]
-            if cand < min_fail_idx &&
-              drv_ws_pkg_worth_worker(
-                world,
-                nodes,
-                topo_order,
-                trans_dep_topo,
-                was_preexisting_hit,
-                min_pkg_bytes,
-                cand,
-              ) {
-              let cb = crit_bytes[cand]
-              let sz = pkg_src_bytes[cand]
-              if cb > pick_crit || (cb == pick_crit && sz > pick_bytes) {
-                pick_crit = cb
-                pick_bytes = sz
-                pick_pos = ri
-              }
-            }
-            ri = ri + 1
-          }
-          if pick_pos < 0 {
-            break
-          }
-          let idx = drv_ws_remove_at(ready_miss, pick_pos)
-          let is_entry = !is_lib_only && idx == n - 1
-          let key = pkg_keys[idx]
-          let sig_path = pkg_sig_paths[idx]
-          let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-          let ssa_path = pkg_ssa_paths[idx]
-          let spec_path = stage_dir + "/spec_" + idx.to_string() + ".txt"
-          let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
-          let syms_path = if !is_wasm && emit_syms {
-            cache_dir + "/ssa/" + key + ".syms"
-          } else {
-            ""
-          }
-          match drv_ws_write_pkg_spec(
-            world,
-            stage_dir,
-            spec_path,
-            is_wasm,
-            release,
-            is_entry,
-            qbe_target,
-            entry_symbol,
-            no_main,
-            j2_mask,
-            no_inline_rc,
-            syms_path,
-            pkg_cwd,
-            sig_path,
-            stub_path,
-            ssa_path,
-            nodes,
-            topo_order,
-            trans_dep_topo,
-            trans.topo_names[idx],
-            stub_paths,
-            was_preexisting_hit,
-            snap_paths,
-            snap_written,
-            idx,
-          ) {
-            Err(_) => {
-              can_spawn = false
-              drv_ws_insert_sorted(ready_miss, idx)
-              break
-            }
-            Ok(_) => {
-              let h = drv_spawn_ws_worker(
-                exe_for_workers,
-                spec_path,
-                res_path,
-                fp_for_workers,
-                my_pid_str,
-              )
-              if h <= 0L {
-                can_spawn = false
-                drv_ws_insert_sorted(ready_miss, idx)
-                break
-              }
-              inflight_handles.push(h)
-              inflight_idxs.push(idx)
-              in_flight = in_flight + 1
-            }
-          }
-        }
-        if in_flight == 0 {
-          continue
-        }
-        // If any small/fallback package is ready while workers are busy, compile
-        // the largest one in-process on the main thread (staying in ST biased-RC mode).
-        if ready_miss.length() > 0 {
-          let mut fb_pos = -1
-          let mut fb_bytes : Int64 = -1L
-          let mut fi = 0
-          while fi < ready_miss.length() {
-            let cand = ready_miss[fi]
-            if cand < min_fail_idx &&
-            !drv_ws_pkg_worth_worker(
+      let mut pick_pos = -1
+      let mut pick_crit : Int64 = -1L
+      let mut pick_bytes : Int64 = -1L
+      let mut ri = 0
+      while ri < ready_miss.length() {
+        let cand = ready_miss[ri]
+        if cand < min_fail_idx &&
+          drv_ws_pkg_worth_worker(
             world,
             nodes,
             topo_order,
@@ -11455,205 +11795,155 @@ fn drv_ws_run_dag_ex(
             min_pkg_bytes,
             cand,
           ) {
-              let sz = pkg_src_bytes[cand]
-              if sz > fb_bytes {
-                fb_bytes = sz
-                fb_pos = fi
-              }
-            }
-            fi = fi + 1
-          }
-          if fb_pos >= 0 {
-            let idx = drv_ws_remove_at(ready_miss, fb_pos)
-            compile_in_proc(idx)
-            continue
+          let cb = crit_bytes[cand]
+          let sz = pkg_src_bytes[cand]
+          if cb > pick_crit || (cb == pick_crit && sz > pick_bytes) {
+            pick_crit = cb
+            pick_bytes = sz
+            pick_pos = ri
           }
         }
-        let done_h = c_cli_wait_any_ws_worker()
-        if done_h <= 0L {
-          // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
-          // an incomplete DAG; disable spawning and re-queue all in-flight packages.
+        ri = ri + 1
+      }
+      if pick_pos < 0 {
+        break
+      }
+      let idx = drv_ws_remove_at(ready_miss, pick_pos)
+      let is_entry = !is_lib_only && idx == n - 1
+      let key = pkg_keys[idx]
+      let sig_path = pkg_sig_paths[idx]
+      let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+      let ssa_path = pkg_ssa_paths[idx]
+      let spec_path = stage_dir + "/spec_" + idx.to_string() + ".txt"
+      let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
+      let syms_path = if !is_wasm && emit_syms {
+        cache_dir + "/ssa/" + key + ".syms"
+      } else {
+        ""
+      }
+      match drv_ws_write_pkg_spec(
+        world,
+        stage_dir,
+        spec_path,
+        is_wasm,
+        release,
+        is_entry,
+        qbe_target,
+        entry_symbol,
+        no_main,
+        j2_mask,
+        no_inline_rc,
+        syms_path,
+        pkg_cwd,
+        sig_path,
+        stub_path,
+        ssa_path,
+        nodes,
+        topo_order,
+        trans_dep_topo,
+        trans.topo_names[idx],
+        stub_paths,
+        was_preexisting_hit,
+        snap_paths,
+        snap_written,
+        idx,
+      ) {
+        Err(_) => {
           can_spawn = false
-          let mut ri = 0
-          while ri < inflight_idxs.length() {
-            let ridx = inflight_idxs[ri]
-            if ridx >= 0 && ridx < n && ridx < min_fail_idx {
-              drv_ws_insert_sorted(ready_miss, ridx)
-            }
-            ri = ri + 1
-          }
-          while inflight_handles.length() > 0 {
-            let _ = inflight_handles.pop()
-            let _ = inflight_idxs.pop()
-          }
-          in_flight = 0
-          continue
+          drv_ws_insert_sorted(ready_miss, idx)
+          break
         }
-        let rc = c_cli_last_ws_worker_rc()
-        let mut found_pos = -1
-        let mut fi = 0
-        while fi < inflight_handles.length() {
-          if inflight_handles[fi] == done_h {
-            found_pos = fi
+        Ok(_) => {
+          let h = drv_spawn_ws_worker(
+            self_exe,
+            spec_path,
+            res_path,
+            self_id,
+            my_pid_str,
+          )
+          if h <= 0L {
+            can_spawn = false
+            drv_ws_insert_sorted(ready_miss, idx)
             break
           }
-          fi = fi + 1
-        }
-        if found_pos < 0 {
-          continue
-        }
-        let idx = inflight_idxs[found_pos]
-        let last_pos = inflight_handles.length() - 1
-        inflight_handles[found_pos] = inflight_handles[last_pos]
-        inflight_idxs[found_pos] = inflight_idxs[last_pos]
-        let _ = inflight_handles.pop()
-        let _ = inflight_idxs.pop()
-        in_flight = in_flight - 1
-        if idx < 0 || idx >= n {
-          continue
-        }
-        let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
-        if rc == 86 {
-          // Image identity mismatch or watch_parent failure: degrade deterministically to serial.
-          can_spawn = false
-          if idx < min_fail_idx {
-            drv_ws_insert_sorted(ready_miss, idx)
-          }
-          continue
-        }
-        let node = nodes[topo_order[idx]]
-        let key = pkg_keys[idx]
-        let sig_path = pkg_sig_paths[idx]
-        let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-        let ssa_path = pkg_ssa_paths[idx]
-        if rc == 0 {
-          let res_ok = match fs_read(world, res_path) {
-            Ok(t) => drv_starts_with(t, "OK")
-            Err(_) => false
-          }
-          let mut accepted = false
-          if res_ok {
-            match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-              (Ok(sig_text), Ok(stub_text)) =>
-                if is_wasm {
-                  match fs_read(world, ssa_path) {
-                    Ok(ssa_text) => {
-                      pkg_ssa_mem[idx] = ssa_text
-                      let sig_sz = fs_size(world, sig_path)
-                      let stub_sz = fs_size(world, stub_path)
-                      let ssa_sz = fs_size(world, ssa_path)
-                      pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
-                        (if stub_sz > 0L { stub_sz } else { 0L }) +
-                        (if ssa_sz > 0L { ssa_sz } else { 0L })
-                      sig_hashes.set(
-                        node.name,
-                        drv_effective_sig_hash(sig_text, node, sig_hashes),
-                      )
-                      stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
-                      stub_paths[idx] = stub_path
-                      was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
-                      pkg_was_miss[idx] = true
-                      accepted = true
-                      unlock_dependents(idx)
-                    }
-                    Err(_) => ()
-                  }
-                } else {
-                  sig_hashes.set(
-                    node.name,
-                    drv_effective_sig_hash(sig_text, node, sig_hashes),
-                  )
-                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
-                  stub_paths[idx] = stub_path
-                  was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
-                  pkg_was_miss[idx] = true
-                  accepted = true
-                  unlock_dependents(idx)
-                }
-              _ => ()
-            }
-          }
-          if !accepted {
-            // Worker did not produce a valid OK + readable CAS artifacts: fall back deterministically.
-            can_spawn = false
-            if idx < min_fail_idx {
-              drv_ws_insert_sorted(ready_miss, idx)
-            }
-          }
-        } else {
-          let mut handled_diag_or_err = false
-          match fs_read(world, res_path) {
-            Ok(res_txt) =>
-              if drv_starts_with(res_txt, "DIAG\n") {
-                if idx < min_fail_idx {
-                  min_fail_idx = idx
-                }
-                fail_diag[idx] = slice_str(res_txt, 5, res_txt.length())
-                handled_diag_or_err = true
-              } else if drv_starts_with(res_txt, "ERR\n") {
-                if idx < min_fail_idx {
-                  min_fail_idx = idx
-                }
-                fail_diag[idx] = slice_str(res_txt, 4, res_txt.length())
-                handled_diag_or_err = true
-              }
-            Err(_) => ()
-          }
-          if !handled_diag_or_err {
-            // Any abnormal worker exit without a valid DIAG/ERR result (SIGKILL,
-            // replaced binary, spawn failure) degrades deterministically to parent.
-            can_spawn = false
-            if idx < min_fail_idx {
-              drv_ws_insert_sorted(ready_miss, idx)
-            }
-          }
+          inflight_handles.push(h)
+          inflight_idxs.push(idx)
+          pkg_in_flight = pkg_in_flight + 1
         }
       }
-      while in_flight > 0 {
-        if c_cli_wait_any_ws_worker() <= 0L {
-          break
+    }
+    if pkg_in_flight == 0 {
+      continue
+    }
+    // Fill any remaining idle cores with pending QBE `.ssa -> .o` batches.
+    maybe_spawn_qbe_workers(max_workers)
+    // If any small/fallback package is ready while workers are busy, compile
+    // the largest one in-process on the main thread (staying in ST biased-RC mode).
+    if ready_miss.length() > 0 {
+      let mut fb_pos = -1
+      let mut fb_bytes : Int64 = -1L
+      let mut fi = 0
+      while fi < ready_miss.length() {
+        let cand = ready_miss[fi]
+        if cand < min_fail_idx &&
+          !drv_ws_pkg_worth_worker(
+            world,
+            nodes,
+            topo_order,
+            trans_dep_topo,
+            was_preexisting_hit,
+            min_pkg_bytes,
+            cand,
+          ) {
+          let sz = pkg_src_bytes[cand]
+          if sz > fb_bytes {
+            fb_bytes = sz
+            fb_pos = fi
+          }
         }
-        in_flight = in_flight - 1
+        fi = fi + 1
       }
-    } else {
-      // Fallback if stage creation or image identity failed.
-      while true {
-        drain_ready()
-        while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
-          let _ = ready_miss.pop()
-        }
-        if ready_miss.length() == 0 {
-          break
-        }
-        let idx = drv_ws_pop_front(ready_miss)
+      if fb_pos >= 0 {
+        let idx = drv_ws_remove_at(ready_miss, fb_pos)
         compile_in_proc(idx)
+        continue
       }
+    }
+    let _ = reap_one_worker()
+  }
+
+  // Wait for any remaining background QBE workers before publishing or cleaning up.
+  while pkg_in_flight > 0 || qbe_in_flight > 0 {
+    if !reap_one_worker() {
+      break
     }
   }
 
-  if stage_dir.length() > 0 {
-    let gc_lk = c_fs_lock(drv_cpath(stage_root + "/.gc.lock"))
-    if gc_lk < 0L {
-      if stage_lock_fd >= 0L {
-        c_fs_unlock(stage_lock_fd)
+  let cleanup_stage_dir = fn() -> Unit {
+    if stage_dir.length() > 0 {
+      let gc_lk = c_fs_lock(drv_cpath(stage_root + "/.gc.lock"))
+      if gc_lk < 0L {
+        if stage_lock_fd >= 0L {
+          c_fs_unlock(stage_lock_fd)
+        }
+      } else {
+        if stage_lock_fd >= 0L {
+          c_fs_unlock(stage_lock_fd)
+        }
+        let reap_path = stage_root +
+          "/.reaping." +
+          c_cli_getpid().to_string() +
+          "." +
+          c_cli_next_seq().to_string()
+        let moved = fs_rename(world, stage_dir, reap_path)
+        c_fs_unlock(gc_lk)
+        if moved {
+          let _ = drv_remove_tree_nofollow(world, reap_path)
+        }
       }
-    } else {
-      if stage_lock_fd >= 0L {
-        c_fs_unlock(stage_lock_fd)
-      }
-      let reap_path = stage_root +
-        "/.reaping." +
-        c_cli_getpid().to_string() +
-        "." +
-        c_cli_next_seq().to_string()
-      let moved = fs_rename(world, stage_dir, reap_path)
-      c_fs_unlock(gc_lk)
-      if moved {
-        let _ = drv_remove_tree_nofollow(world, reap_path)
-      }
+    } else if stage_lock_fd >= 0L {
+      c_fs_unlock(stage_lock_fd)
     }
-  } else if stage_lock_fd >= 0L {
-    c_fs_unlock(stage_lock_fd)
   }
   let cleanup_temp_ssas = fn() -> Unit {
     if !is_wasm && !keep_native_ssa {
@@ -11667,12 +11957,16 @@ fn drv_ws_run_dag_ex(
     }
   }
   if min_fail_idx < n {
+    drv_remove_files(world, qbe_all_tmps, 0)
+    cleanup_stage_dir()
     cleanup_temp_ssas()
     return Err(fail_diag[min_fail_idx])
   }
   let mut chk = 0
   while chk < n {
     if !pkg_done[chk] {
+      drv_remove_files(world, qbe_all_tmps, 0)
+      cleanup_stage_dir()
       cleanup_temp_ssas()
       return Err(
         "internal error: workspace DAG did not complete package " +
@@ -11681,9 +11975,35 @@ fn drv_ws_run_dag_ex(
     }
     chk = chk + 1
   }
+  if qbe_err.length() > 0 {
+    drv_remove_files(world, qbe_all_tmps, 0)
+    cleanup_stage_dir()
+    cleanup_temp_ssas()
+    return Err(qbe_err)
+  }
+  let mut qbi = 0
+  while qbi < qbe_done_batches.length() {
+    let bid = qbe_done_batches[qbi]
+    let pub_err = drv_publish_unit_objs(world, qbe_batches_tmps[bid], qbe_batches_objs[bid])
+    if pub_err != "" {
+      drv_remove_files(world, qbe_all_tmps, 0)
+      cleanup_stage_dir()
+      cleanup_temp_ssas()
+      return Err(pub_err)
+    }
+    let b_idxs = qbe_batches_idxs[bid]
+    let mut ji = 0
+    while ji < b_idxs.length() {
+      pkg_obj_done[b_idxs[ji]] = true
+      ji = ji + 1
+    }
+    qbi = qbi + 1
+  }
+  cleanup_stage_dir()
   Ok(DrvWsDagOut::{
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
+    pkg_obj_done: pkg_obj_done,
     pkg_ssa_paths: pkg_ssa_paths,
     pkg_ssa_mem: pkg_ssa_mem,
     pkg_obj_paths: pkg_obj_paths,
@@ -12215,6 +12535,15 @@ fn drv_build_nodes_objects_entry(
   } else {
     drv_open_temp_ssa_stage(world, cache_dir)
   }
+  let qbe_overlap_opt : Option[DrvWsQbeOverlap] = if direct_obj {
+    Some(DrvWsQbeOverlap::{
+      qbe_bin: qbe_bin,
+      qbe_macos_ver: qbe_macos_ver,
+      quiet: false,
+    })
+  } else {
+    None
+  }
   let dag = match drv_ws_run_dag(
     world,
     nodes,
@@ -12234,6 +12563,7 @@ fn drv_build_nodes_objects_entry(
     ssa_stage.dir,
     no_inline_rc,
     emit_syms,
+    qbe_overlap_opt,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -12246,6 +12576,8 @@ fn drv_build_nodes_objects_entry(
   let dep_pkg_names : Array[String] = []
   let miss_ssa_paths : Array[String] = []
   let miss_obj_paths : Array[String] = []
+  let all_miss_ssa_paths : Array[String] = []
+  let all_miss_obj_paths : Array[String] = []
   let miss_keys : Array[String] = []
   let root_checked : Option[CheckedPackage] = dag.root_checked
   let link_key_sb = StringBuilder()
@@ -12261,9 +12593,13 @@ fn drv_build_nodes_objects_entry(
     }
     drv_cas_pin_add(pin, dag.pkg_keys[k])
     if dag.pkg_was_miss[k] {
-      miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-      miss_obj_paths.push(dag.pkg_obj_paths[k])
+      all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
+      all_miss_obj_paths.push(dag.pkg_obj_paths[k])
       miss_keys.push(dag.pkg_keys[k])
+      if !dag.pkg_obj_done[k] {
+        miss_ssa_paths.push(dag.pkg_ssa_paths[k])
+        miss_obj_paths.push(dag.pkg_obj_paths[k])
+      }
     }
     obj_paths.push(dag.pkg_obj_paths[k])
     if !is_entry {
@@ -12275,7 +12611,7 @@ fn drv_build_nodes_objects_entry(
   }
   let _ = drv_cas_pin_flush(world, pin)
 
-  // Compile all CAS-missed packages (parallel --obj-batch on direct_obj, parallel qbe+as otherwise)
+  // Compile all remaining CAS-missed packages not already compiled by overlapped QBE workers
   let n_miss = miss_keys.length()
   let compile_miss_res = drv_compile_missed(
     world,
@@ -12291,8 +12627,8 @@ fn drv_build_nodes_objects_entry(
     jobs,
     false,
   )
-  if !keep_native_ssa && miss_ssa_paths.length() > 0 {
-    drv_remove_files(world, miss_ssa_paths, 0)
+  if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
+    drv_remove_files(world, all_miss_ssa_paths, 0)
   }
   drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
   match compile_miss_res {
@@ -12304,7 +12640,7 @@ fn drv_build_nodes_objects_entry(
     let miss_sizes : Array[Int64] = []
     let mut mi = 0
     while mi < n_miss {
-      let sz = fs_size(world, miss_obj_paths[mi])
+      let sz = fs_size(world, all_miss_obj_paths[mi])
       miss_sizes.push(if sz > 0L { sz } else { 0L })
       mi = mi + 1
     }
@@ -12688,6 +13024,7 @@ fn drv_build_wasm_targets(
           "",
           false,
           false,
+          None,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -16417,6 +16754,15 @@ fn drv_build_needed_objects(
   } else {
     drv_open_temp_ssa_stage(world, cache_dir)
   }
+  let qbe_overlap_opt : Option[DrvWsQbeOverlap] = if direct_obj {
+    Some(DrvWsQbeOverlap::{
+      qbe_bin: qbe_bin,
+      qbe_macos_ver: qbe_macos_ver,
+      quiet: quiet,
+    })
+  } else {
+    None
+  }
   let dag = match drv_ws_run_dag_ex(
     world,
     nodes,
@@ -16439,6 +16785,7 @@ fn drv_build_needed_objects(
     Some(need),
     true,
     true,
+    qbe_overlap_opt,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
@@ -16448,6 +16795,8 @@ fn drv_build_needed_objects(
   }
   let miss_ssa_paths : Array[String] = []
   let miss_obj_paths : Array[String] = []
+  let all_miss_ssa_paths : Array[String] = []
+  let all_miss_obj_paths : Array[String] = []
   let miss_keys : Array[String] = []
   k = 0
   while k < n {
@@ -16456,9 +16805,13 @@ fn drv_build_needed_objects(
       obj_paths[k] = dag.pkg_obj_paths[k]
       stub_paths[k] = dag.pkg_stub_paths[k]
       if dag.pkg_was_miss[k] {
-        miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-        miss_obj_paths.push(dag.pkg_obj_paths[k])
+        all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
+        all_miss_obj_paths.push(dag.pkg_obj_paths[k])
         miss_keys.push(dag.pkg_keys[k])
+        if !dag.pkg_obj_done[k] {
+          miss_ssa_paths.push(dag.pkg_ssa_paths[k])
+          miss_obj_paths.push(dag.pkg_obj_paths[k])
+        }
       }
     }
     k = k + 1
@@ -16477,8 +16830,8 @@ fn drv_build_needed_objects(
     jobs,
     quiet,
   )
-  if !keep_native_ssa && miss_ssa_paths.length() > 0 {
-    drv_remove_files(world, miss_ssa_paths, 0)
+  if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
+    drv_remove_files(world, all_miss_ssa_paths, 0)
   }
   drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
   match compile_needed_res {
@@ -16490,7 +16843,7 @@ fn drv_build_needed_objects(
     let miss_sizes : Array[Int64] = []
     let mut mi = 0
     while mi < miss_keys.length() {
-      let sz = fs_size(world, miss_obj_paths[mi])
+      let sz = fs_size(world, all_miss_obj_paths[mi])
       miss_sizes.push(if sz > 0L { sz } else { 0L })
       mi = mi + 1
     }
