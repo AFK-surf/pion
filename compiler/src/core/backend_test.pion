@@ -24472,3 +24472,40 @@ test "w3 borrow rc elision: owner slot pinning against move, early-drop, and spr
     i = i + 1
   }
 }
+
+///|
+test "w3 test harness: O(1) $main dispatch table ($__pion_test_fns) for 120 tests" {
+  let sb = StringBuilder()
+  sb.write_string("pub fn helper(x : Int) -> Int { x + 1 }\n")
+  let mut i = 0
+  while i < 120 {
+    sb.write_string("test \"t")
+    sb.write_string(i.to_string())
+    sb.write_string("\" { if helper(")
+    sb.write_string(i.to_string())
+    sb.write_string(") != ")
+    sb.write_string((i + 1).to_string())
+    sb.write_string(" { panic() } }\n")
+    i = i + 1
+  }
+  let cr = check_source_files_with_imports("tscale", ["lib.pion"], [sb.to_string()], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res = emit_qbe_test_package(cr.pkg, cr.tc, [])
+  assert_eq(res.test_names.length(), 120)
+  assert_true(res.ssa.contains("data $__pion_test_fns = align 8 {"), "expected $__pion_test_fns table")
+  assert_true(res.ssa.contains("l $pion_test_fn_0,"), "expected test fn 0 in table")
+  assert_true(res.ssa.contains("l $pion_test_fn_119"), "expected test fn 119 in table")
+  let main_pos = p18_find_from(res.ssa, "export function w $main(", 0)
+  assert_true(main_pos >= 0, "expected $main")
+  let main_ssa = res.ssa.slice(main_pos, res.ssa.length())
+  assert_true(!main_ssa.contains("@next_0"), "$main must not emit linear @next_i chain")
+  assert_true(!main_ssa.contains("call $pion_test_fn_0()"), "$main must not unroll direct test calls")
+  assert_true(main_ssa.contains("call %fn_a()") && main_ssa.contains("call %fn_d()"), "$main must dispatch via fn table")
+  assert_true(main_ssa.length() < 4096, "expected O(1) $main size, got " + main_ssa.length().to_string())
+
+  // Wasm32 target emits the same O(1) table and compiles cleanly to a valid Wasm module
+  let wasm_res = emit_qbe_test_package_target_release(cr.pkg, cr.tc, [], "wasm32", true)
+  assert_true(wasm_res.ssa.contains("data $__pion_test_fns = align 8 {"), "expected wasm32 $__pion_test_fns table")
+  let wasm_bytes = emit_wasm_from_ssa(wasm_res.ssa)
+  assert_true(wasm_bytes.length() > 100, "expected non-empty wasm module")
+}

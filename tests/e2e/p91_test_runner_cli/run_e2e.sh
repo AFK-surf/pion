@@ -1747,4 +1747,72 @@ assert "units=1 fallbacks=4 bisects=0" in tr, tr
 PYEOF
 echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a-h6h) -> OK"
 
+# (h7) O(1) $__pion_test_fns dispatch table: 64-test package batch, --filter,
+#      --isolate, direct -1 / out-of-bounds rejection, and failure localization.
+TBL_PKG="$TMP_DIR/fn_table_64"
+mkdir -p "$TBL_PKG/src"
+cat > "$TBL_PKG/pion.toml" <<'EOF'
+[package]
+name = "fn_table_64"
+version = "0.1.0"
+EOF
+python3 - "$TBL_PKG/src/lib.pion" <<'PYEOF'
+import sys
+lines = ['pub fn twice(x : Int) -> Int { x * 2 }']
+for i in range(64):
+    lines.append(f'test "case_{i:02d}" {{ if twice({i}) != {i * 2} {{ panic() }} }}')
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(lines) + "\n")
+PYEOF
+CAS_TBL="$TMP_DIR/cas_tbl64"
+mkdir -p "$CAS_TBL"
+PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --json "$TBL_PKG" > "$TMP_DIR/tbl64_all.json"
+PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --filter case_63 --json "$TBL_PKG" > "$TMP_DIR/tbl64_flt.json"
+PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --isolate --filter case_0 --json "$TBL_PKG" > "$TMP_DIR/tbl64_iso.json"
+python3 - "$TMP_DIR" "$CAS_TBL" <<'PYEOF'
+import json, os, subprocess, sys
+td, cas = sys.argv[1:3]
+d_all = json.load(open(os.path.join(td, "tbl64_all.json")))
+assert d_all["ok"] is True and d_all["total"] == 64 and d_all["passed"] == 64 and d_all["failed"] == 0, d_all
+d_flt = json.load(open(os.path.join(td, "tbl64_flt.json")))
+assert d_flt["ok"] is True and d_flt["total"] == 1 and d_flt["passed"] == 1, d_flt
+d_iso = json.load(open(os.path.join(td, "tbl64_iso.json")))
+assert d_iso["ok"] is True and d_iso["total"] == 10 and d_iso["passed"] == 10, d_iso
+
+# Find the cached test binary and exercise direct -1, token -1, and OOB rejection
+tb_dir = os.path.join(cas, "testbin")
+bins = []
+for f in os.listdir(tb_dir):
+    p = os.path.join(tb_dir, f)
+    if not os.path.isfile(p) or ".tmp." in f:
+        continue
+    if sys.platform == "win32":
+        if f.endswith(".exe"):
+            bins.append(p)
+    else:
+        if not f.endswith((".o", ".ssa", ".meta", ".lock")) and os.access(p, os.X_OK):
+            bins.append(p)
+assert len(bins) == 1, bins
+tbin = bins[0]
+assert subprocess.run([tbin, "-1"], capture_output=True).returncode == 0
+p_tok = subprocess.run([tbin, "-2", "TOK64", "-1"], capture_output=True, text=True)
+assert p_tok.returncode == 0 and p_tok.stdout.strip() == "TOK64", (p_tok.returncode, p_tok.stdout)
+for bad in ["-3", "64", "999999"]:
+    p_bad = subprocess.run([tbin, bad], capture_output=True)
+    assert p_bad.returncode == 1, f"expected rc=1 for OOB index {bad}, got {p_bad.returncode}"
+PYEOF
+echo 'test "case_64_boom" { panic() }' >> "$TBL_PKG/src/lib.pion"
+if PION_CACHE_DIR="$CAS_TBL" "$PIONC" test --release --jobs 4 --json "$TBL_PKG" > "$TMP_DIR/tbl64_fail.json" 2>/dev/null; then
+  echo "FAIL: (h7) expected case_64_boom failure" >&2
+  exit 1
+fi
+python3 - "$TMP_DIR/tbl64_fail.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is False and d["total"] == 65 and d["passed"] == 64 and d["failed"] == 1, d
+failed = [t["name"] for t in d["tests"] if not t["ok"]]
+assert failed == ["case_64_boom"], failed
+PYEOF
+echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
+
 echo "PASS: p91_test_runner_cli"
