@@ -2643,7 +2643,7 @@ fn emit_private_err_at(
   decl_span : Span,
 ) -> Unit {
   emit_private_err(tc, sp, kind, pkg_name, sym)
-  if decl_span.file != "" {
+  if decl_span.file != "" && !decl_span.file.ends_with(".pionstub") {
     tc_add_edit(tc, text_edit_insert(decl_span, 0, "pub "))
   }
 }
@@ -9547,28 +9547,32 @@ fn bind_pattern(
           if !explicit_ctor && sub.length() == 0 {
             match resolve_const_pat(tc, env, pat_enum, vname, sp) {
               Some((cty, canon_key)) =>
-                if !ty_is_const_pat_allowed(tc, cty) {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "constant `" + pat_disp + "` of type `" + ty_to_string(cty) + "` cannot be used as a pattern",
-                    "supported constant pattern type",
-                    ty_to_string(cty),
-                    const_pat_fix,
-                  )
-                } else if !ty_compat(cty, scrut_ty) {
-                  tc_err(
-                    tc,
-                    sp,
-                    "E_TYPE_MISMATCH",
-                    "constant pattern `" + pat_disp + "` has type `" + ty_to_string(cty) + "`, expected `" + ty_to_string(scrut_ty) + "`",
-                    ty_to_string(scrut_ty),
-                    ty_to_string(cty),
-                    const_pat_fix,
-                  )
-                } else {
-                  tc.resolved_method_calls.set("pat_const:" + span_key(sp), canon_key)
+                match cty {
+                  TError => ()
+                  _ =>
+                    if !ty_is_const_pat_allowed(tc, cty) {
+                      tc_err(
+                        tc,
+                        sp,
+                        "E_TYPE_MISMATCH",
+                        "constant `" + pat_disp + "` of type `" + ty_to_string(cty) + "` cannot be used as a pattern",
+                        "supported constant pattern type",
+                        ty_to_string(cty),
+                        const_pat_fix,
+                      )
+                    } else if !ty_compat(cty, scrut_ty) {
+                      tc_err(
+                        tc,
+                        sp,
+                        "E_TYPE_MISMATCH",
+                        "constant pattern `" + pat_disp + "` has type `" + ty_to_string(cty) + "`, expected `" + ty_to_string(scrut_ty) + "`",
+                        ty_to_string(scrut_ty),
+                        ty_to_string(cty),
+                        const_pat_fix,
+                      )
+                    } else {
+                      tc.resolved_method_calls.set("pat_const:" + span_key(sp), canon_key)
+                    }
                 }
               None =>
                 tc_err(
@@ -9673,6 +9677,7 @@ fn resolve_const_pat(
             }
             if !is_p && !env.in_default_arg {
               emit_private_err(tc, sp, "let", ipkg.name, vname)
+              return Some((TError, ipkg.name + "::" + vname))
             }
             Some((qualify_imported_ty(ipkg.name, cty), ipkg.name + "::" + vname))
           }
@@ -15732,7 +15737,10 @@ fn method_params_for(tc : TypeChecker, env : Env, recv_ty : Ty, m : String) -> O
         match lookup_imported_pkg_transitive(tc, qp.prefix) {
           Some(ipkg) =>
             match ipkg.tc.methods.get(qp.name + "::" + m) {
-              Some(mi) => return Some(mi.decl.params)
+              Some(mi) =>
+                if mi.decl.is_pub || env.in_default_arg {
+                  return Some(mi.decl.params)
+                }
               None => ()
             }
           None => ()
@@ -15888,7 +15896,12 @@ fn tc_generic_fn_ref(tc : TypeChecker, env : Env, e : Expr) -> Option[FnInfo] {
       match resolve_pkg_for_lookup(tc, q, true) {
         Some(ipkg) =>
           match ipkg.tc.fns.get(m) {
-            Some(fi) => return if fi.decl.type_params.length() > 0 { Some(qualify_fn_info(ipkg, fi)) } else { None }
+            Some(fi) =>
+              return if fi.decl.type_params.length() > 0 && (fi.decl.is_pub || env.in_default_arg) {
+                Some(qualify_fn_info(ipkg, fi))
+              } else {
+                None
+              }
             None => ()
           }
         None => ()
@@ -15898,7 +15911,12 @@ fn tc_generic_fn_ref(tc : TypeChecker, env : Env, e : Expr) -> Option[FnInfo] {
         match resolve_pkg_for_lookup(tc, qp.prefix, true) {
           Some(ipkg) =>
             match ipkg.tc.methods.get(qp.name + "::" + m) {
-              Some(mi) => return if mi.decl.type_params.length() > 0 { Some(qualify_fn_info(ipkg, mi)) } else { None }
+              Some(mi) =>
+                return if mi.decl.type_params.length() > 0 && (mi.decl.is_pub || env.in_default_arg) {
+                  Some(qualify_fn_info(ipkg, mi))
+                } else {
+                  None
+                }
               None => ()
             }
           None => ()
@@ -22179,7 +22197,7 @@ fn check_method_call(
                         canon_pkg,
                         st_name + "::" + method_name,
                       )
-                      return qualify_imported_ty(canon_pkg, mi.ret_ty)
+                      return TError
                     }
                   None => ()
                 }
@@ -23690,6 +23708,7 @@ fn check_expr_inner(
               Some(mi) => {
                 if !mi.decl.is_pub && !env.in_default_arg {
                   emit_private_err(tc, sp, "fn", ipkg.name, q_sub + "::" + mem)
+                  return TError
                 }
                 let qmi = qualify_fn_info(ipkg, mi)
                 tc_check_fn_value_no_mut(tc, mi.decl, q_sub + "::" + mem, sp)
@@ -23720,6 +23739,7 @@ fn check_expr_inner(
               }
               if !is_p && !env.in_default_arg {
                 emit_private_err(tc, sp, "let", ipkg.name, mem)
+                return TError
               }
               return qualify_imported_ty(ipkg.name, cty)
             }
@@ -23729,6 +23749,7 @@ fn check_expr_inner(
             Some(fi) => {
               if !fi.decl.is_pub && !env.in_default_arg {
                 emit_private_err_at(tc, sp, "fn", ipkg.name, mem, fi.decl.span)
+                return TError
               }
               let qfi = qualify_fn_info(ipkg, fi)
               tc_check_fn_value_no_mut(tc, fi.decl, mem, sp)
@@ -25793,6 +25814,7 @@ fn check_expr_inner(
                         ipkg.name,
                         q_sub + "::" + mem,
                       )
+                      return TError
                     }
                     return check_fn_call(
                       tc,
@@ -25816,6 +25838,7 @@ fn check_expr_inner(
                 Some(fi) => {
                   if !fi.decl.is_pub && !env.in_default_arg {
                     emit_private_err_at(tc, sp, "fn", ipkg.name, mem, fi.decl.span)
+                    return TError
                   }
                   return check_fn_call(
                     tc,
@@ -25848,16 +25871,17 @@ fn check_expr_inner(
                 None => ()
               }
               match ipkg.tc.consts.get(mem) {
-                Some(cty) =>
+                Some(cty) => {
+                  let is_p = match ipkg.tc.const_pub.get(mem) {
+                    Some(v) => v
+                    None => false
+                  }
+                  if !is_p && !env.in_default_arg {
+                    emit_private_err(tc, sp, "let", ipkg.name, mem)
+                    return TError
+                  }
                   match qualify_imported_ty(ipkg.name, cty) {
                     TFn(ptys, rty) => {
-                      let is_p = match ipkg.tc.const_pub.get(mem) {
-                        Some(v) => v
-                        None => false
-                      }
-                      if !is_p && !env.in_default_arg {
-                        emit_private_err(tc, sp, "let", ipkg.name, mem)
-                      }
                       if args.length() != ptys.length() {
                         tc_err(
                           tc,
@@ -25908,6 +25932,7 @@ fn check_expr_inner(
                     }
                     _ => ()
                   }
+                }
                 None => ()
               }
               match ipkg.tc.variant_to_enum.get(mem) {

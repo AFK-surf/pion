@@ -9825,7 +9825,10 @@ fn stub_collect_refs_expr(
     EDotVariant(_, args, _) => stub_collect_refs_exprs(args, out_names, out_methods)
     EUnary(_, inner, _) | EMutArg(inner, _) | EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) =>
       stub_collect_refs_expr(inner, out_names, out_methods)
-    EIs(inner, _, _) => stub_collect_refs_expr(inner, out_names, out_methods)
+    EIs(inner, pat, _) => {
+      stub_collect_refs_expr(inner, out_names, out_methods)
+      stub_collect_refs_pat(pat, out_names)
+    }
     EBinary(_, lhs, rhs, _) => {
       stub_collect_refs_expr(lhs, out_names, out_methods)
       stub_collect_refs_expr(rhs, out_names, out_methods)
@@ -9870,6 +9873,7 @@ fn stub_collect_refs_expr(
       stub_collect_refs_expr(scrut, out_names, out_methods)
       let mut i = 0
       while i < arms.length() {
+        stub_collect_refs_pat(arms[i].pat, out_names)
         match arms[i].guard_expr {
           Some(g) => stub_collect_refs_expr(g, out_names, out_methods)
           None => ()
@@ -9884,6 +9888,31 @@ fn stub_collect_refs_expr(
       stub_collect_refs_expr(b, out_names, out_methods)
     }
     ENamedArg(_, _, inner, _) => stub_collect_refs_expr(inner, out_names, out_methods)
+    _ => ()
+  }
+}
+
+///|
+fn stub_collect_refs_pat(pat : Pattern, out_names : Array[String]) -> Unit {
+  match pat {
+    PIdent(name, _) => out_names.push(name)
+    PVariant(q, vname, subpats, _, _) => {
+      if q == "" {
+        out_names.push(vname)
+      }
+      let mut i = 0
+      while i < subpats.length() {
+        stub_collect_refs_pat(subpats[i], out_names)
+        i = i + 1
+      }
+    }
+    PTuple(subpats, _) => {
+      let mut i = 0
+      while i < subpats.length() {
+        stub_collect_refs_pat(subpats[i], out_names)
+        i = i + 1
+      }
+    }
     _ => ()
   }
 }
@@ -9963,12 +9992,15 @@ fn stub_fn_key(fd : FnDecl) -> String {
 /// private stub.
 fn stub_collect_reachable_priv_deps(
   pkg : Package,
+  xpkg_syms : Option[XpkgPubSyms],
 ) -> (Map[String, Bool], Map[String, Bool]) {
   let priv_fns : Map[String, FnDecl] = Map([])
   let priv_methods_by_name : Map[String, Array[String]] = Map([])
   let priv_consts : Map[String, Expr] = Map([])
   let q_names : Array[String] = []
   let q_methods : Array[String] = []
+  let keep_fns : Map[String, Bool] = Map([])
+  let keep_consts : Map[String, Bool] = Map([])
 
   let mut fi = 0
   while fi < pkg.files.length() {
@@ -9978,16 +10010,28 @@ fn stub_collect_reachable_priv_deps(
       match f.decls[di] {
         DFn(fd) => {
           let fk = stub_fn_key(fd)
-          if !fd.is_pub && fd.type_params.length() == 0 {
+          if !fd.is_pub {
             priv_fns.set(fk, fd)
             if fd.receiver_type != "" {
               sig_demand_map_push_unique(priv_methods_by_name, fd.name, fk)
             }
           }
-          if fd.type_params.length() > 0 {
+          let seed_body = if fd.is_pub {
+            fd.type_params.length() > 0 ||
+              match xpkg_syms {
+                Some(syms) => xpkg_fn_is_inlinable(syms, fd)
+                None => false
+              }
+          } else {
+            fd.is_into && fd.type_params.length() > 0
+          }
+          if seed_body {
+            if !fd.is_pub {
+              keep_fns.set(fk, true)
+            }
             stub_collect_refs_stmts(fd.body, q_names, q_methods)
           }
-          if fd.is_pub {
+          if fd.is_pub || fd.is_into {
             let mut pi = 0
             while pi < fd.params.length() {
               match fd.params[pi].default_expr {
@@ -9998,10 +10042,33 @@ fn stub_collect_reachable_priv_deps(
             }
           }
         }
+        DTrait(td) => {
+          let mut mi = 0
+          while mi < td.methods.length() {
+            let m = td.methods[mi]
+            let mut pi = 0
+            while pi < m.params.length() {
+              match m.params[pi].default_expr {
+                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
+                None => ()
+              }
+              pi = pi + 1
+            }
+            mi = mi + 1
+          }
+        }
         DImpl(id) => {
           let mut mi = 0
           while mi < id.methods.length() {
             let m = id.methods[mi]
+            let mut pi = 0
+            while pi < m.params.length() {
+              match m.params[pi].default_expr {
+                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
+                None => ()
+              }
+              pi = pi + 1
+            }
             if id.type_params.length() > 0 || m.type_params.length() > 0 {
               stub_collect_refs_stmts(m.body, q_names, q_methods)
             }
@@ -10019,8 +10086,6 @@ fn stub_collect_reachable_priv_deps(
     fi = fi + 1
   }
 
-  let keep_fns : Map[String, Bool] = Map([])
-  let keep_consts : Map[String, Bool] = Map([])
   let mut ni = 0
   let mut mi = 0
   while ni < q_names.length() || mi < q_methods.length() {
@@ -10031,6 +10096,14 @@ fn stub_collect_reachable_priv_deps(
         match priv_fns.get(nm) {
           Some(fd) => {
             keep_fns.set(nm, true)
+            let mut pi = 0
+            while pi < fd.params.length() {
+              match fd.params[pi].default_expr {
+                Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
+                None => ()
+              }
+              pi = pi + 1
+            }
             stub_collect_refs_stmts(fd.body, q_names, q_methods)
           }
           None => ()
@@ -10068,7 +10141,7 @@ fn stub_collect_reachable_priv_deps(
 /// Emit a minimal parseable `.pion` stub containing only top-level declarations
 /// (structs, enums, const types, and fn signatures with `{ panic() }` bodies).
 pub fn emit_file_stub(f : SourceFile) -> String {
-  emit_file_stub_with_syms(f, None, Map([]), Map([]))
+  emit_file_stub_with_syms(f, None, Map([]), Map([]), false)
 }
 
 ///|
@@ -10077,6 +10150,7 @@ fn emit_file_stub_with_syms(
   xpkg_syms : Option[XpkgPubSyms],
   keep_priv_fns : Map[String, Bool],
   keep_priv_consts : Map[String, Bool],
+  prune_priv : Bool,
 ) -> String {
   let sb = StringBuilder()
   let mut di = 0
@@ -10148,6 +10222,19 @@ fn emit_file_stub_with_syms(
         sb.write_string("}\n")
       }
       DFn(fd) => {
+        if prune_priv && !fd.is_pub && !fd.is_into && !keep_priv_fns.contains(stub_fn_key(fd)) {
+          // Minimal name-only stub preserves E_PRIVATE_SYMBOL diagnostics while
+          // avoiding complex parameter/return type resolution for unreachable privates.
+          sb.write_string("fn ")
+          if fd.receiver_type != "" {
+            sb.write_string(fd.receiver_type)
+            sb.write_string("::")
+          }
+          sb.write_string(fd.name)
+          sb.write_string("() -> Unit { panic() }\n")
+          di = di + 1
+          continue
+        }
         if fd.is_into {
           sb.write_string("#into\n")
         }
@@ -10319,6 +10406,13 @@ fn emit_file_stub_with_syms(
         sb.write_string("}\n")
       }
       DConst(cd) => {
+        if prune_priv && !cd.is_pub && !keep_priv_consts.contains(cd.name) {
+          sb.write_string("let ")
+          sb.write_string(cd.name)
+          sb.write_string(" : Unit = panic()\n")
+          di = di + 1
+          continue
+        }
         if cd.is_pub {
           sb.write_string("pub ")
         }
@@ -10494,10 +10588,10 @@ pub fn emit_pion_stub(pkg : Package) -> String {
     fi = fi + 1
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
-  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg)
+  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
   fi = 0
   while fi < pkg.files.length() {
-    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts))
+    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true))
     fi = fi + 1
   }
   let stub_txt = sb.to_string()
