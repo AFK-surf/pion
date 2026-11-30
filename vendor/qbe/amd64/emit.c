@@ -1083,7 +1083,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
-	e->fp = (!fn->leaf || fn->vararg || fn->dynalloc) ? RBP : RSP;
+	e->fp = (fn->vararg || fn->dynalloc) ? RBP : RSP;
 	winabi_framesz(e);
 	winabi_prologue(fn, e);
 
