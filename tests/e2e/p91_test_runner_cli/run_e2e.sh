@@ -1151,13 +1151,16 @@ expected = {
     "t6_pass_end": True,
 }
 assert got == expected, f"unexpected per-test results: {got}"
-assert "fallbacks=7" in rd("mix_cold.trace"), rd("mix_cold.trace")
-assert "fallbacks=7" in rd("mix_warm.trace"), rd("mix_warm.trace")
+assert "fallbacks=5 bisects=3" in rd("mix_cold.trace"), rd("mix_cold.trace")
+assert "fallbacks=5 bisects=3" in rd("mix_warm.trace"), rd("mix_warm.trace")
 
 # Human output: passing stdout appears ONCE (zero duplication from failed batch!)
+# and partial stdout from a crashing test is discarded from the batch (appears
+# once from its isolated Phase 3 replay, never duplicated).
 ho = rd("mix_human.out")
 for tag in ("MIX_PASS_OUT_0", "MIX_PASS_OUT_2", "MIX_PASS_OUT_6"):
     assert ho.count(tag) == 1, f"expected {tag} once in human output, got {ho!r}"
+assert ho.count("t_fake") == 1, f"expected crashing test stdout once (Phase 3 only), got {ho!r}"
 assert "test batch_mix::t0_pass_stdout ... ok" in ho, ho
 assert "test batch_mix::t1_panic ... FAILED" in ho, ho
 assert "test batch_mix::t3_abort_sigabrt ... FAILED" in ho, ho
@@ -1224,7 +1227,8 @@ with open(sys.argv[1], "w") as f:
     for i in range(70):
         # num_batches = ceil(70/16) = 5, 14 tests per batch (i % 5 == b).
         # Batch 0 (i % 5 == 0): 14 tests all pass, bumping shared_counter 1..14.
-        # Batch 3 (i % 5 == 3): i == 68 fails -> bisects 14 -> 7 -> 4 -> fallbacks=4, bisects=4.
+        # Batch 3 (i % 5 == 3): i == 68 (last item, pos 13) fails -> O(1) localization:
+        # 0..12 pass without re-running, only s_68 runs in isolation -> fallbacks=1, bisects=0.
         if i == 68:
             f.write(f'test "s_{i:02d}" {{ let _ = bump(); debug_assert(1 == 2, "fail_68") }}\n')
         elif i % 5 == 0:
@@ -1252,7 +1256,7 @@ assert d["ok"] is False and d["total"] == 70 and d["passed"] == 69 and d["failed
 failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["s_68"], failed
 tr8 = open(os.path.join(td, "shd_j8.trace")).read()
-assert "units=5 fallbacks=4 bisects=4" in tr8, tr8
+assert "units=5 fallbacks=1 bisects=0" in tr8, tr8
 PYEOF
 
 # (h5) Early _Exit(0) adversarial test: t0 calls _Exit(0) before t1 fails ->
@@ -1321,21 +1325,25 @@ for bad in (["-2"], ["-2", "tok"], ["-2", "tok", "-1", "0"], ["-2", "tok", "2", 
 PYEOF
 echo "(h) batch runner (interleaved-16/determinism/token-guard/direct CLI) + panic/SIGABRT/exit42/_Exit(0) isolated fallback -> OK"
 
-# (h6) Deterministic interleaved 16-test batching + midpoint bisection (> 4):
+# (h6) Deterministic interleaved 16-test batching + O(1) per-test progress token localization:
 #      (h6a) 64 tests -> 4 batches of 16; in batch 0 (i % 4 == 0), i == 4 (pos 1)
 #            mutates global state and i == 48 (pos 12) asserts clean state:
-#            splitting [0..7] and [8..15] passes both -> units=4, passed=64,
-#            failed=0, fallbacks=0, bisects=2, byte-identical JSON across --jobs 1/2/4/8.
-#      (h6b) 64 tests with real failure at i == 57 (batch 1): 16->8->4 ->
-#            units=4, passed=63, failed=1, fallbacks=4, bisects=4, byte-identical
-#            JSON across --jobs 1/2/4/8.
+#            pos 0..11 pass immediately, pos 12 (`ba_48`) runs alone in isolation
+#            (passing + emitting stderr contamination warning), and tail [13..15]
+#            runs once in a fresh continuation batch -> units=4, passed=64,
+#            failed=0, fallbacks=1, bisects=1, byte-identical JSON across --jobs 1/2/4/8.
+#      (h6b) 64 tests with real failure at i == 57 (batch 1, pos 14): pos 0..13
+#            pass immediately, pos 14 (`bb_57`) and single tail pos 15 (`bb_61`)
+#            run in Phase 3 -> units=4, passed=63, failed=1, fallbacks=2, bisects=0,
+#            byte-identical JSON across --jobs 1/2/4/8.
 #      (h6c) 32 tests -> 2 interleaved batches: index 0 and 1 land in DIFFERENT
 #            batches while index 0 and 2 share batch 0 (units=2, fallbacks=0).
 #      (h6d) 16 tests in 1 batch with failures at both i == 2 and i == 12:
-#            both halves [0..7] and [8..15] fail -> circuit-break straight to
-#            isolated Phase 3 (units=1, fallbacks=16, bisects=2).
+#            0..1 pass, 2 isolated, continuation [3..15] passes 3..11 and fails at 12,
+#            12 isolated, continuation [13..15] passes -> units=1, fallbacks=2, bisects=2.
 #      (h6e) N=17 boundary (9/8 two batches) with early _Exit(0) at i == 0 and
-#            real failure at i == 4 (both inside batch 0's left half of 4 tests):
+#            real failure at i == 4: batch 0 localizes 0, continuation [2..16] localizes 4,
+#            continuation [6..16] passes -> units=2, fallbacks=2, bisects=2,
 #            non-zero exit, t_00=ok, t_04=FAIL, other 15=ok, --jobs 1 vs 4 identical.
 #      Note: in (h6a)/(h6b), trace `units=4` is checked on warm runs j=2,4,8
 #      because cold run j=1 executes batch 0 inline during Phase 1 build overlap.
@@ -1379,7 +1387,8 @@ assert d["ok"] is True and d["total"] == 64 and d["passed"] == 64 and d["failed"
 # Cold run j=1 executes batch 0 during Phase 1 build overlap; warm runs j=2,4,8 report all 4 units in Phase 2.
 for j in (2, 4, 8):
     tr = open(os.path.join(td, f"bisa_j{j}.trace")).read()
-    assert "units=4 fallbacks=0 bisects=2" in tr, f"(h6a) --jobs {j} trace mismatch:\n{tr}"
+    assert "units=4 fallbacks=1 bisects=1" in tr, f"(h6a) --jobs {j} trace mismatch:\n{tr}"
+    assert "warning: test batch_bisect_a::ba_48 failed in shared batch after 12 prior test(s) but passed in isolation" in tr, f"(h6a) --jobs {j} missing contamination warning:\n{tr}"
 PYEOF
 
 BIS_B="$TMP_DIR/batch_bisect_b"
@@ -1423,7 +1432,7 @@ assert failed == ["bb_57"], failed
 # Cold run j=1 executes batch 0 during Phase 1 build overlap; warm runs j=2,4,8 report all 4 units in Phase 2.
 for j in (2, 4, 8):
     tr = open(os.path.join(td, f"bisb_j{j}.trace")).read()
-    assert "units=4 fallbacks=4 bisects=4" in tr, f"(h6b) --jobs {j} trace mismatch:\n{tr}"
+    assert "units=4 fallbacks=2 bisects=0" in tr, f"(h6b) --jobs {j} trace mismatch:\n{tr}"
 PYEOF
 
 BIS_C="$TMP_DIR/batch_interleave_c"
@@ -1516,7 +1525,7 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["bd_02", "bd_12"], failed
 for j in (1, 2, 4):
     tr = open(os.path.join(td, f"bisd_j{j}.trace")).read()
-    assert "units=1 fallbacks=16 bisects=2" in tr, f"(h6d) --jobs {j} trace mismatch:\n{tr}"
+    assert "units=1 fallbacks=2 bisects=2" in tr, f"(h6d) --jobs {j} trace mismatch:\n{tr}"
 PYEOF
 
 BIS_E="$TMP_DIR/batch_bisect_e"
@@ -1575,8 +1584,9 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["t_04"], failed
 for j in (1, 4):
     tr = open(os.path.join(td, f"bise_j{j}.trace")).read()
-    assert "units=2 fallbacks=4 bisects=2" in tr, f"(h6e) --jobs {j} trace mismatch:\n{tr}"
+    assert "units=2 fallbacks=2 bisects=2" in tr, f"(h6e) --jobs {j} trace mismatch:\n{tr}"
+    assert "warning: test batch_bisect_e::t_00 exited abnormally in shared batch (first test) but passed in isolation" in tr, f"(h6e) --jobs {j} missing warning:\n{tr}"
 PYEOF
-echo "(h6) deterministic interleaved 16-test batching + midpoint bisection (h6a/h6b/h6c/h6d/h6e) -> OK"
+echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token localization (h6a/h6b/h6c/h6d/h6e) -> OK"
 
 echo "PASS: p91_test_runner_cli"

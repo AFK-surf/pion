@@ -14984,10 +14984,9 @@ struct DrvTestUnit {
 }
 
 ///|
-struct DrvBisectPair {
+struct DrvContBatch {
   job_idx : Int
-  left_gis : Array[Int]
-  right_gis : Array[Int]
+  gis : Array[Int]
 }
 
 ///|
@@ -15057,30 +15056,18 @@ fn drv_plan_job_units(
   let batch_chunk = 16
   if n <= batch_chunk {
     let all_gis : Array[Int] = []
+    let chunk_args : Array[String] = []
     let mut ri = 0
     while ri < n {
       all_gis.push(job_gi + ri)
+      chunk_args.push(job.run_idx[ri].to_string())
       ri = ri + 1
     }
-    if n == job.names.length() {
-      units.push(DrvTestUnit::{
-        args_usep: "-1",
-        gis: all_gis,
-        is_batch: true,
-      })
-    } else {
-      let chunk_args : Array[String] = []
-      ri = 0
-      while ri < n {
-        chunk_args.push(job.run_idx[ri].to_string())
-        ri = ri + 1
-      }
-      units.push(DrvTestUnit::{
-        args_usep: drv_join_char(chunk_args, usep),
-        gis: all_gis,
-        is_batch: true,
-      })
-    }
+    units.push(DrvTestUnit::{
+      args_usep: drv_join_char(chunk_args, usep),
+      gis: all_gis,
+      is_batch: true,
+    })
     return units
   }
   let num_batches = (n + batch_chunk - 1) / batch_chunk
@@ -15117,21 +15104,67 @@ fn drv_exec_test_child(world : World, bin : String, idx : String, as_json : Bool
 }
 
 ///|
-fn drv_strip_batch_token(out : String, tok : String) -> Option[String] {
-  let crlf = tok + "\r\n"
-  if out.length() >= crlf.length() &&
-    slice_str(out, out.length() - crlf.length(), out.length()) == crlf {
-    return Some(slice_str(out, 0, out.length() - crlf.length()))
-  }
-  let lf = tok + "\n"
-  if out.length() >= lf.length() &&
-    slice_str(out, out.length() - lf.length(), out.length()) == lf {
-    return Some(slice_str(out, 0, out.length() - lf.length()))
-  }
-  None
+struct DrvBatchParse {
+  count : Int
+  ended_with_tok : Bool
+  clean_prefix : String
 }
 
 ///|
+/// Counts exact `<tok>\r?\n` progress markers emitted by a batched test process.
+/// `clean_prefix` collects only user stdout printed before the last completed
+/// marker (stripping the markers themselves) so partial stdout from a crashing
+/// test is discarded cleanly before isolated replay.
+fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
+  let tlen = tok.length()
+  let olen = out.length()
+  let sb = StringBuilder()
+  let mut pos = 0
+  let mut seg_start = 0
+  let mut count = 0
+  let mut last_tok_end = 0
+  while pos < olen {
+    let hit = drv_find_substr(out, tok, pos)
+    if hit < 0 {
+      break
+    }
+    let after = hit + tlen
+    let mut tok_end = -1
+    if after + 1 < olen &&
+      str_code_at(out, after) == 13 &&
+      str_code_at(out, after + 1) == 10 {
+      tok_end = after + 2
+    } else if after < olen && str_code_at(out, after) == 10 {
+      tok_end = after + 1
+    }
+    if tok_end >= 0 {
+      if hit > seg_start {
+        sb.write_string(slice_str(out, seg_start, hit))
+      }
+      count = count + 1
+      last_tok_end = tok_end
+      seg_start = tok_end
+      pos = tok_end
+    } else {
+      pos = after
+    }
+  }
+  DrvBatchParse::{
+    count: count,
+    ended_with_tok: count > 0 && last_tok_end == olen,
+    clean_prefix: sb.to_string(),
+  }
+}
+
+///|
+/// Runs one test batch with per-test flushed completion tokens.
+/// Return codes:
+/// - `0`: all `K` tests passed (`K + 1` tokens ending at EOF).
+/// - `2 + m` (`0 <= m < K`): tests `0..m-1` passed (their stdout already
+///   flushed to parent), test `m` panicked/crashed/exited early, and
+///   `m+1..K-1` did not execute yet.
+/// - `1`: anomalous failure (spawn failure, teardown crash after test `K-1`,
+///   or unexpected token count) — fall back to isolating all `K` tests.
 fn drv_exec_test_batch(
   world : World,
   bin : String,
@@ -15142,23 +15175,48 @@ fn drv_exec_test_batch(
     sha256_hex(bin + "|" + args_usep + "|" + drv_tmp_tag(world, "btok"))
   let argv : Array[String] = [bin, "-2", tok]
   let parts = drv_split_char(args_usep, 31)
+  let expected = parts.length()
   let mut pi = 0
-  while pi < parts.length() {
+  while pi < expected {
     argv.push(parts[pi])
     pi = pi + 1
   }
   match proc_exec_capture(world, argv) {
-    Ok(out) =>
-      match drv_strip_batch_token(out, tok) {
-        Some(rem) => {
-          if !as_json && rem.length() > 0 {
-            io_print(world, rem)
-          }
-          0
+    Ok(out) => {
+      let p = drv_parse_batch_tokens(out, tok)
+      if p.count == expected + 1 && p.ended_with_tok {
+        if !as_json && p.clean_prefix.length() > 0 {
+          io_print(world, p.clean_prefix)
         }
-        None => 1
+        0
+      } else if p.count >= 0 && p.count < expected {
+        if !as_json && p.clean_prefix.length() > 0 {
+          io_print(world, p.clean_prefix)
+        }
+        2 + p.count
+      } else {
+        1
       }
-    Err(_) => 1
+    }
+    Err(err_msg) => {
+      let sep = drv_find_substr(err_msg, ": ", 0)
+      if sep < 0 {
+        return 1
+      }
+      let raw_out = slice_str(err_msg, sep + 2, err_msg.length())
+      if raw_out.length() == 0 && drv_starts_with(err_msg, "exit 127: ") {
+        return 1
+      }
+      let p = drv_parse_batch_tokens(raw_out, tok)
+      if p.count >= 0 && p.count < expected {
+        if !as_json && p.clean_prefix.length() > 0 {
+          io_print(world, p.clean_prefix)
+        }
+        2 + p.count
+      } else {
+        1
+      }
+    }
   }
 }
 
@@ -15180,17 +15238,56 @@ fn drv_exec_test_unit(
 ///|
 fn drv_record_test_unit_rc(
   rcs : Array[Int],
+  batch_crashed_prior : Array[Int],
+  cont_batches : Array[DrvContBatch],
+  job_idx : Int,
   gis : Array[Int],
   is_batch : Bool,
   rc : Int,
 ) -> Unit {
-  let rc_val = if rc == 0 {
-    0
-  } else if is_batch {
-    -2
-  } else {
-    1
+  if rc == 0 {
+    let mut k = 0
+    while k < gis.length() {
+      let gi = gis[k]
+      if gi >= 0 && gi < rcs.length() {
+        rcs[gi] = 0
+      }
+      k = k + 1
+    }
+    return
   }
+  if is_batch && rc >= 2 {
+    let m = rc - 2
+    if m >= 0 && m < gis.length() {
+      let mut k = 0
+      while k < m {
+        let gi = gis[k]
+        if gi >= 0 && gi < rcs.length() {
+          rcs[gi] = 0
+        }
+        k = k + 1
+      }
+      let fail_gi = gis[m]
+      if fail_gi >= 0 && fail_gi < rcs.length() {
+        rcs[fail_gi] = -2
+        batch_crashed_prior[fail_gi] = m
+      }
+      let rem = gis.length() - (m + 1)
+      if rem == 1 {
+        let tail_gi = gis[m + 1]
+        if tail_gi >= 0 && tail_gi < rcs.length() {
+          rcs[tail_gi] = -2
+        }
+      } else if rem >= 2 {
+        cont_batches.push(DrvContBatch::{
+          job_idx: job_idx,
+          gis: drv_slice_ints(gis, m + 1, gis.length()),
+        })
+      }
+      return
+    }
+  }
+  let rc_val = if is_batch { -2 } else { 1 }
   let mut k = 0
   while k < gis.length() {
     let gi = gis[k]
@@ -15203,20 +15300,19 @@ fn drv_record_test_unit_rc(
 
 ///|
 /// Builds and runs every job's tests. Test binaries live in the global CAS
-/// (`$PION_CACHE_DIR/testbin/`): the test object is keyed by `testobj_v2` plus
+/// (`$PION_CACHE_DIR/testbin/`): the test object is keyed by `testobj_v3` plus
 /// the test SSA, and the linked binary by that object plus every linked
 /// dependency object's pure-content identity and link options. Missing binaries
 /// are compiled and linked in parallel (overlapping each binary's first planned
 /// execution unit). By default, tests run in deterministic interleaved 16-test
 /// batches (`i % ceil(N / 16)`, independent of `--jobs`, sharing process state
-/// within a batch) with per-batch completion-token verification; any non-zero
-/// exit, crash, or early `exit(0)` (missing token) discards that batch's
-/// partial stdout and automatically falls back: batches with `> 4` tests bisect
-/// at the midpoint (`count / 2`) in parallel (circuit-breaking to isolated
-/// fallback if both halves fail) until `<= 4` tests, then replay as isolated
-/// single-test child processes. `--isolate` or `PION_TEST_ISOLATE=1` forces
-/// strict per-test process isolation from the start. Results are appended in
-/// job order, then test index order.
+/// within a batch) with per-test flushed completion tokens; any non-zero exit,
+/// crash, or early `exit(0)` (missing token) locates the exact failing test
+/// `m` in `O(1)` without re-running `0..m-1`, queues `m` alone for Phase 3
+/// isolated replay (warning on stderr if it passes in isolation after prior
+/// tests), and resumes `m+1..K-1` in a fresh continuation batch. `--isolate`
+/// or `PION_TEST_ISOLATE=1` forces strict per-test process isolation from the
+/// start. Results are appended in job order, then test index order.
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -15282,6 +15378,9 @@ fn drv_exec_test_jobs(
   let pending_meta_job_idx : Array[Int] = []
   // rcs[gi]: -1 = pending, 0 = passed, 1 = failed (isolated), -2 = batch failed (needs isolated rerun).
   let rcs : Array[Int] = []
+  let batch_crashed_prior : Array[Int] = []
+  let fb_ms : Array[Int64] = []
+  let mut cont_batches : Array[DrvContBatch] = []
   let link_cc_ver_cache : Map[String, String] = Map([])
   let mut gi_base = 0
   let mut j = 0
@@ -15292,6 +15391,8 @@ fn drv_exec_test_jobs(
     let mut ri = 0
     while ri < job.run_idx.length() {
       rcs.push(-1)
+      batch_crashed_prior.push(-1)
+      fb_ms.push(0L)
       ri = ri + 1
     }
     gi_base = gi_base + job.run_idx.length()
@@ -15310,7 +15411,7 @@ fn drv_exec_test_jobs(
     } else {
       sha256_hex(
         compiler_fp +
-        "|testobj_v2|" +
+        "|testobj_v3|" +
         qbe_target +
         "|" +
         qbe_macos_ver +
@@ -15531,9 +15632,18 @@ fn drv_exec_test_jobs(
             let ji = drv_msg_idx(rf[0] + "\t")
             let ui = drv_msg_idx(rf[1] + "\t")
             let is_b = rf[2] == "1"
-            let rc = if rf[3] == "0" { 0 } else { 1 }
+            let raw_rc = drv_msg_idx(rf[3] + "\t")
+            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
             if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-              drv_record_test_unit_rc(rcs, all_units[ji][ui].gis, is_b, rc)
+              drv_record_test_unit_rc(
+                rcs,
+                batch_crashed_prior,
+                cont_batches,
+                ji,
+                all_units[ji][ui].gis,
+                is_b,
+                rc,
+              )
             }
           }
         }
@@ -15652,7 +15762,15 @@ fn drv_exec_test_jobs(
       let is_b = f[4] == "1"
       let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json)
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-        drv_record_test_unit_rc(rcs, all_units[ji][ui].gis, is_b, rc)
+        drv_record_test_unit_rc(
+          rcs,
+          batch_crashed_prior,
+          cont_batches,
+          ji,
+          all_units[ji][ui].gis,
+          is_b,
+          rc,
+        )
       }
       ri = ri + 1
     }
@@ -15689,9 +15807,18 @@ fn drv_exec_test_jobs(
             let ji = drv_msg_idx(rf[0] + "\t")
             let ui = drv_msg_idx(rf[1] + "\t")
             let is_b = rf[2] == "1"
-            let rc = if rf[3] == "0" { 0 } else { 1 }
+            let raw_rc = drv_msg_idx(rf[3] + "\t")
+            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
             if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
-              drv_record_test_unit_rc(rcs, all_units[ji][ui].gis, is_b, rc)
+              drv_record_test_unit_rc(
+                rcs,
+                batch_crashed_prior,
+                cont_batches,
+                ji,
+                all_units[ji][ui].gis,
+                is_b,
+                rc,
+              )
             }
           }
         }
@@ -15700,40 +15827,20 @@ fn drv_exec_test_jobs(
     }
   }
 
-  // Phase 2.5: deterministic midpoint bisection for failed batches (> 4 tests).
-  // Halves run in parallel; if both halves of a parent fail, circuit-break
-  // straight to Phase 3 isolated fallback to avoid 2x worst-case blowup.
-  let mut bisect_pairs : Array[DrvBisectPair] = []
-  j = 0
-  while j < jobs_list.length() {
-    let units = all_units[j]
-    let mut ui = 0
-    while ui < units.length() {
-      let u = units[ui]
-      if u.is_batch && u.gis.length() > 4 && rcs[u.gis[0]] == -2 {
-        let mid = u.gis.length() / 2
-        bisect_pairs.push(DrvBisectPair::{
-          job_idx: j,
-          left_gis: drv_slice_ints(u.gis, 0, mid),
-          right_gis: drv_slice_ints(u.gis, mid, u.gis.length()),
-        })
-      }
-      ui = ui + 1
-    }
-    j = j + 1
-  }
+  // Phase 2.5: O(1) crash-localized continuation batches.
+  // Any batch that crashed/exited early at index `m` already accepted `0..m-1`
+  // and queued `m` alone for Phase 3; run only the unexecuted tail `m+1..K-1`
+  // in a fresh shared process without re-running any already-passed test.
   let mut n_bisects = 0
-  while bisect_pairs.length() > 0 {
+  while cont_batches.length() > 0 {
     let sub_lines : Array[String] = []
     let mut pi = 0
-    while pi < bisect_pairs.length() {
-      let p = bisect_pairs[pi]
-      let job = jobs_list[p.job_idx]
-      let jgi = job_gis[p.job_idx]
-      let l_args = drv_test_gis_args_usep(job, jgi, p.left_gis, usep)
-      let r_args = drv_test_gis_args_usep(job, jgi, p.right_gis, usep)
-      sub_lines.push(bins[p.job_idx] + "\t" + l_args)
-      sub_lines.push(bins[p.job_idx] + "\t" + r_args)
+    while pi < cont_batches.length() {
+      let cb = cont_batches[pi]
+      let job = jobs_list[cb.job_idx]
+      let jgi = job_gis[cb.job_idx]
+      let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
+      sub_lines.push(bins[cb.job_idx] + "\t" + c_args)
       pi = pi + 1
     }
     let ns = sub_lines.length()
@@ -15748,8 +15855,7 @@ fn drv_exec_test_jobs(
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
-        let rc = drv_exec_test_batch(world, f[0], f[1], as_json)
-        sub_rcs[si] = if rc == 0 { 0 } else { 1 }
+        sub_rcs[si] = drv_exec_test_batch(world, f[0], f[1], as_json)
         si = si + 1
       }
     } else {
@@ -15781,48 +15887,33 @@ fn drv_exec_test_jobs(
           Some(msg) => {
             let idx = drv_msg_idx(msg)
             if idx >= 0 && idx < sub_rcs.length() {
-              sub_rcs[idx] = if drv_msg_payload(msg) == "0" { 0 } else { 1 }
+              let raw_rc = drv_msg_idx(drv_msg_payload(msg) + "\t")
+              sub_rcs[idx] = if raw_rc >= 0 { raw_rc } else { 1 }
             }
           }
           None => break
         }
       }
     }
-    let next_pairs : Array[DrvBisectPair] = []
+    let next_cont : Array[DrvContBatch] = []
     pi = 0
-    while pi < bisect_pairs.length() {
-      let p = bisect_pairs[pi]
-      let l_ok = sub_rcs[pi * 2] == 0
-      let r_ok = sub_rcs[pi * 2 + 1] == 0
-      if l_ok {
-        drv_record_test_unit_rc(rcs, p.left_gis, true, 0)
-      }
-      if r_ok {
-        drv_record_test_unit_rc(rcs, p.right_gis, true, 0)
-      }
-      if !l_ok && !r_ok {
-        ()
-      } else if !l_ok && p.left_gis.length() > 4 {
-        let mid = p.left_gis.length() / 2
-        next_pairs.push(DrvBisectPair::{
-          job_idx: p.job_idx,
-          left_gis: drv_slice_ints(p.left_gis, 0, mid),
-          right_gis: drv_slice_ints(p.left_gis, mid, p.left_gis.length()),
-        })
-      } else if !r_ok && p.right_gis.length() > 4 {
-        let mid = p.right_gis.length() / 2
-        next_pairs.push(DrvBisectPair::{
-          job_idx: p.job_idx,
-          left_gis: drv_slice_ints(p.right_gis, 0, mid),
-          right_gis: drv_slice_ints(p.right_gis, mid, p.right_gis.length()),
-        })
-      }
+    while pi < cont_batches.length() {
+      let cb = cont_batches[pi]
+      drv_record_test_unit_rc(
+        rcs,
+        batch_crashed_prior,
+        next_cont,
+        cb.job_idx,
+        cb.gis,
+        true,
+        sub_rcs[pi],
+      )
       pi = pi + 1
     }
-    bisect_pairs = next_pairs
+    cont_batches = next_cont
   }
 
-  // Phase 3: isolated fallback for any failed/crashed batch.
+  // Phase 3: isolated fallback for any failed/crashed test (or single-test tail).
   let fb_lines : Array[String] = []
   let mut gi_fb = 0
   j = 0
@@ -15844,8 +15935,11 @@ fn drv_exec_test_jobs(
     while fi < nf {
       let f = drv_split_char(fb_lines[fi], 9)
       let gi = drv_msg_idx(f[2] + "\t")
+      let t_i0 = clock_now_ms(world)
       let rc = drv_exec_test_child(world, f[0], f[1], as_json)
+      let iso_ms = clock_now_ms(world) - t_i0
       rcs[gi] = if rc == 0 { 0 } else { 1 }
+      fb_ms[gi] = if iso_ms >= 0L { iso_ms } else { 0L }
       fi = fi + 1
     }
   } else if nf > 1 {
@@ -15864,8 +15958,11 @@ fn drv_exec_test_jobs(
               break
             }
             let f = drv_split_char(items[fi], 9)
+            let t_i0 = clock_now_ms(world)
             let rc = drv_exec_test_child(world, f[0], f[1], as_json)
-            let _ = res_ch.send(f[2] + "\t" + rc.to_string())
+            let iso_ms = clock_now_ms(world) - t_i0
+            let ms_v = if iso_ms >= 0L { iso_ms } else { 0L }
+            let _ = res_ch.send(f[2] + "\t" + rc.to_string() + "\t" + ms_v.to_string())
           }
         })
         wi = wi + 1
@@ -15875,14 +15972,67 @@ fn drv_exec_test_jobs(
     while true {
       match res_ch.recv() {
         Some(msg) => {
-          let gi = drv_msg_idx(msg)
-          if gi >= 0 && gi < rcs.length() {
-            rcs[gi] = if drv_msg_payload(msg) == "0" { 0 } else { 1 }
+          let rf = drv_split_char(msg, 9)
+          if rf.length() >= 3 {
+            let gi = drv_msg_idx(rf[0] + "\t")
+            if gi >= 0 && gi < rcs.length() {
+              rcs[gi] = if rf[1] == "0" { 0 } else { 1 }
+              fb_ms[gi] = if rf[2] == "0" {
+                0L
+              } else {
+                drv_parse_pos_int64(rf[2], 0L)
+              }
+            }
           }
         }
         None => break
       }
     }
+  }
+
+  // Deterministic stderr warnings for tests that failed in a shared batch
+  // but passed when re-run in isolation (typically shared mutable global state).
+  let mut gi_w = 0
+  j = 0
+  while j < jobs_list.length() {
+    let job = jobs_list[j]
+    let mut ri = 0
+    while ri < job.run_idx.length() {
+      if rcs[gi_w] == 0 && batch_crashed_prior[gi_w] >= 0 {
+        let tname = job.names[job.run_idx[ri]]
+        let shown = if job.label.length() > 0 {
+          job.label + "::" + tname
+        } else {
+          tname
+        }
+        let prior = batch_crashed_prior[gi_w]
+        let ms_str = fb_ms[gi_w].to_string()
+        if prior > 0 {
+          io_eprintln(
+            world,
+            "warning: test " +
+            shown +
+            " failed in shared batch after " +
+            prior.to_string() +
+            " prior test(s) but passed in isolation (+" +
+            ms_str +
+            "ms); check for shared mutable global state",
+          )
+        } else {
+          io_eprintln(
+            world,
+            "warning: test " +
+            shown +
+            " exited abnormally in shared batch (first test) but passed in isolation (+" +
+            ms_str +
+            "ms)",
+          )
+        }
+      }
+      gi_w = gi_w + 1
+      ri = ri + 1
+    }
+    j = j + 1
   }
 
   if trace_cas {
@@ -17661,7 +17811,7 @@ fn drv_run_ws_tests_collect(
         }
         let okey = sha256_hex(
           compiler_fp +
-          "|testobj_v2|" +
+          "|testobj_v3|" +
           qbe_target +
           "|" +
           qbe_macos_ver +
@@ -17911,7 +18061,7 @@ fn drv_run_ws_tests_collect(
                 }
                 let okey = sha256_hex(
                   w_cfp +
-                  "|testobj_v2|" +
+                  "|testobj_v3|" +
                   qt +
                   "|" +
                   qmv +
