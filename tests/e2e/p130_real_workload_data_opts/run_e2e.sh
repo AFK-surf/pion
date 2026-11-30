@@ -21,7 +21,7 @@
 #   5. collide: `extern "C"` exports named `pion_i32_literal_0` and
 #      `pion_i32_literal_1_words` next to two word-table literals (the tables
 #      take other names); edges: out-of-range decimal / hex / underscore /
-#      negative literals give the same words through 1,023 element stores and
+#      negative literals give the same words through <8 element stores and
 #      a 1,024 element word table;
 #   6. ints as a static library whose `--entry-symbol` is
 #      `pion_i32_literal_0` / `pion_i32_literal_0_words` (dev, --release),

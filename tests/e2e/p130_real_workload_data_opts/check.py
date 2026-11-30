@@ -15,7 +15,7 @@ ssa: checks the QBE text SSA that `pionc build --emit-ssa` wrote for PROGRAM
     tables hold -2147483648 and 2147483647 as `w` words with an
     `l N, l N, w 0, w 4` descriptor; dyn_array keeps its 1,100 element
     stores and copies no table (the in-order tick log is checked at run
-    time). edges: edge_small (1,023 elements) keeps its stores. collide:
+    time). edges: edge_small (<8 elements per literal) keeps its stores. collide:
     the `extern "C"` exports `pion_i32_literal_0` / `pion_i32_literal_1_words`
     exist and no word table or descriptor uses either name (or its pair).
   records: entities and triples allocate their array (`$pion_arr_new`) and
@@ -104,7 +104,7 @@ def check_ssa(prog, path, gen):
                 fail('ints: dyn_array does not keep element evaluation')
         if prog == 'edges':
             small = fn_body(fns, 'edge_small')
-            if 'arr_copy' in small or 'i32_literal_' in small or small.count('storew ') < 1023:
+            if 'arr_copy' in small or 'i32_literal_' in small or small.count('storew ') < 15:
                 fail('edges: edge_small does not keep element stores')
         if prog == 'collide':
             for sym in ('pion_i32_literal_0', 'pion_i32_literal_1_words'):

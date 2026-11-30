@@ -18128,17 +18128,166 @@ test "p130 large Int literal arrays copy a private word table, other arrays keep
     let lib = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, true, [], false, sym, true).ssa
     assert_true(lib.contains("call $pion_arr_copy(l $pion_pkg_words_i32_literal_0)"), lib)
   }
-  // 1,023 elements, a dynamic element and a non-Int element type keep stores.
+  // Fewer than 8 elements, a dynamic element, and a non-scalar/non-String element type keep stores.
   let fallbacks = [
-    "pub fn make(x : Int) -> Array[Int] { let a : Array[Int] = [" + lits + "1, 2]; a }",
+    "pub fn make(x : Int) -> Array[Int] { let a : Array[Int] = [0, 1, 2, 3, 4, 5, 6]; a }",
     "pub fn make(x : Int) -> Array[Int] { let a : Array[Int] = [" + lits + "1, 2, x]; a }",
-    "pub fn make(x : Int) -> Array[Int64] { let a : Array[Int64] = [" + p130_int_literals(1024, "L") + "]; a }",
+    "struct Box { v : Int }\npub fn make(x : Int) -> Array[Box] { let a : Array[Box] = [Box::{ v: 0 }, Box::{ v: 1 }, Box::{ v: 2 }, Box::{ v: 3 }, Box::{ v: 4 }, Box::{ v: 5 }, Box::{ v: 6 }, Box::{ v: 7 }]; a }",
   ]
   for src in fallbacks {
     let ssa = p130_ssa(src)
     assert_true(!ssa.contains("i32_literal_"), ssa)
     assert_true(!ssa.contains("$pion_arr_copy"), ssa)
   }
+}
+
+///|
+test "p130 generalized scalar and string literal array tables and inferred element types" {
+  let src =
+    #|pub fn ints_inferred() -> Array[Int] { [0, 1, 2, 3, 4, 5, 6, 7] }
+    #|pub fn i64s() -> Array[Int64] { [0L, -1L, 2L, 3L, 4L, 5L, 6L, 7L] }
+    #|pub fn f64s() -> Array[Double] { [0.0, -0.0, 1.5, -2.25, 3.0, 4.0, 5.0, 6.0] }
+    #|pub fn f32s() -> Array[Float] { [0.0f, -0.0f, 1.5f, -2.5f, 3.0f, 4.0f, 5.0f, 6.0f] }
+    #|pub fn bytes() -> Array[Byte] { [b'\x00', b'\x01', b'\x02', b'\x03', b'\x04', b'\x05', b'\x06', b'\xff'] }
+    #|pub fn bools() -> Array[Bool] { [true, false, true, false, true, false, true, false] }
+    #|pub fn strs() -> Array[String] { ["a", "b", "c", "d", "e", "f", "g", "h"] }
+  let ssa = p130_ssa(src)
+  assert_true(ssa.contains("section \".rodata\" data $pion_pkg_words_i32_literal_0_words = align 4 { w 0, w 1, w 2, w 3, w 4, w 5, w 6, w 7 }"), ssa)
+  assert_true(ssa.contains("w 0, w 0, l $pion_pkg_words_i32_literal_1_words }"), ssa)
+  assert_true(ssa.contains("l 0, l -1, l 2, l 3, l 4, l 5, l 6, l 7 }"), ssa)
+  assert_true(ssa.contains("d d_0.0, d d_-0.0, d d_1.5, d d_-2.25"), ssa)
+  assert_true(ssa.contains("s s_0.0, s s_-0.0, s s_1.5, s s_-2.5"), ssa)
+  assert_true(ssa.contains("b 0, b 1, b 2, b 3, b 4, b 5, b 6, b 255 }"), ssa)
+  assert_true(ssa.contains("w 0, w 1, l $pion_pkg_words_i32_literal_4_words }"), ssa)
+  assert_true(ssa.contains("b 1, b 0, b 1, b 0, b 1, b 0, b 1, b 0 }"), ssa)
+  assert_true(ssa.contains("w 1, w 0, l $pion_pkg_words_i32_literal_6_words }"), ssa)
+  assert_true(ssa.contains("_hdr + 24"), ssa)
+  // Wasm32 backend must also accept all generalized literal tables (including String sym + 24).
+  let cr = check_source_files_with_imports("words", ["words.pion"], [src], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  let wasm_bytes = emit_wasm_from_ssa(wssa)
+  assert_true(wasm_bytes.length() > 64, "expected valid wasm module for generalized literal tables")
+}
+
+///|
+test "p130 match panic terminates with hlt, field assign borrows receiver safely, and immortal const skips immortalize" {
+  let src =
+    #|pub enum E { A; B }
+    #|pub struct Counter { mut n : Int }
+    #|pub fn Counter::rebind(mut self : Counter, other : Counter) -> Int {
+    #|  self = other
+    #|  11
+    #|}
+    #|pub struct Holder { mut c : Counter }
+    #|pub fn match_panic(e : E) -> Int {
+    #|  match e {
+    #|    A => 1
+    #|    B => 2
+    #|  }
+    #|}
+    #|pub fn bump_chain_pure(h : Holder) -> Unit {
+    #|  h.c.n = 5
+    #|  h.c.n += 2
+    #|}
+    #|pub fn clobber(h : Holder, other : Counter) -> Int {
+    #|  h.c = other
+    #|  7
+    #|}
+    #|pub fn bump_chain_call(h : Holder, other : Counter) -> Unit {
+    #|  h.c.n = clobber(h, other)
+    #|}
+    #|pub fn bump_chain_assign(h : Holder, other : Counter) -> Unit {
+    #|  h.c.n = {
+    #|    h.c = other
+    #|    9
+    #|  }
+    #|}
+    #|pub fn bump_mut_self_assign(init : Counter, other : Counter) -> Int {
+    #|  let mut c = init
+    #|  c.n = c.rebind(other)
+    #|  c.n
+    #|}
+    #|pub fn bump_mut_self_compound(init : Counter, other : Counter) -> Int {
+    #|  let mut c = init
+    #|  c.n += c.rebind(other)
+    #|  c.n
+    #|}
+    #|pub let s_const : String = "hello"
+    #|pub let a_const : Array[Int] = [1, 2, 3]
+  let cr = check_source_files_with_imports("opt5", ["opt5.pion"], [src], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, true, false, []).ssa
+  // Match fallback emits hlt immediately after $pion_panic.
+  let mp_start = p18_find_from(ssa, "function w $pion_pkg_opt5_fn_match_panic(", 0)
+  let mp_end = p18_find_from(ssa, "\n}", mp_start)
+  assert_true(mp_start >= 0 && mp_end > mp_start, ssa)
+  let mp_body = slice_str(ssa, mp_start, mp_end)
+  assert_true(mp_body.contains("call $pion_panic("), mp_body)
+  assert_true(mp_body.contains("hlt"), mp_body)
+  // Pure chained field assign / compound assign borrow receiver without rc_inc/rc_dec.
+  let bp_start = p18_find_from(ssa, "function l $pion_pkg_opt5_fn_bump_chain_pure(", 0)
+  let bp_end = p18_find_from(ssa, "\n}", bp_start)
+  assert_true(bp_start >= 0 && bp_end > bp_start, ssa)
+  let bp_body = slice_str(ssa, bp_start, bp_end)
+  assert_true(!bp_body.contains("$pion_rc_inc"), bp_body)
+  assert_true(!bp_body.contains("$pion_rc_dec"), bp_body)
+  // Call or assignment in RHS MUST retain rc_inc/rc_dec to protect h.c from UAF.
+  let bc_start = p18_find_from(ssa, "function l $pion_pkg_opt5_fn_bump_chain_call(", 0)
+  let bc_end = p18_find_from(ssa, "\n}", bc_start)
+  assert_true(bc_start >= 0 && bc_end > bc_start, ssa)
+  let bc_body = slice_str(ssa, bc_start, bc_end)
+  assert_true(bc_body.contains("$pion_rc_inc"), bc_body)
+  assert_true(bc_body.contains("$pion_rc_dec"), bc_body)
+  let ba_start = p18_find_from(ssa, "function l $pion_pkg_opt5_fn_bump_chain_assign(", 0)
+  let ba_end = p18_find_from(ssa, "\n}", ba_start)
+  assert_true(ba_start >= 0 && ba_end > ba_start, ssa)
+  let ba_body = slice_str(ssa, ba_start, ba_end)
+  assert_true(ba_body.contains("$pion_rc_inc"), ba_body)
+  assert_true(ba_body.contains("$pion_rc_dec"), ba_body)
+  // Implicit `mut self` method call in RHS MUST retain & release the exact receiver register of `c` across the call.
+  for fn_sig in [
+    "function w $pion_pkg_opt5_fn_bump_mut_self_assign(",
+    "function w $pion_pkg_opt5_fn_bump_mut_self_compound(",
+  ] {
+    let ms_start = p18_find_from(ssa, fn_sig, 0)
+    let ms_end = p18_find_from(ssa, "\n}", ms_start)
+    assert_true(ms_start >= 0 && ms_end > ms_start, ssa)
+    let ms_body = slice_str(ssa, ms_start, ms_end)
+    let mut matched_receiver = false
+    let mut scan = 0
+    while true {
+      let inc_i = p18_find_from(ms_body, "call $pion_rc_inc(l ", scan)
+      if inc_i < 0 { break }
+      let reg_start = inc_i + 20
+      let reg_end = p18_find_from(ms_body, ")", reg_start)
+      if reg_end > reg_start {
+        let reg = slice_str(ms_body, reg_start, reg_end)
+        let add_i = p18_find_from(ms_body, " =l add " + reg + ", 0", reg_end)
+        let dec_i = p18_find_from(ms_body, "call $pion_rc_dec(l " + reg + ")", reg_end)
+        if add_i >= 0 && dec_i > add_i {
+          matched_receiver = true
+          break
+        }
+      }
+      scan = inc_i + 20
+    }
+    assert_true(matched_receiver, ms_body)
+  }
+  // Static immortal String const skips $pion_rc_immortalize, heap Array const keeps it.
+  let ic_start = p18_find_from(ssa, "function $pion_pkg_opt5_init_consts__body(", 0)
+  let ic_end = p18_find_from(ssa, "\n}", ic_start)
+  assert_true(ic_start >= 0 && ic_end > ic_start, ssa)
+  let ic_body = slice_str(ssa, ic_start, ic_end)
+  let mut imm_cnt = 0
+  let mut pos = 0
+  while true {
+    let idx = p18_find_from(ic_body, "$pion_rc_immortalize", pos)
+    if idx < 0 { break }
+    imm_cnt = imm_cnt + 1
+    pos = idx + 20
+  }
+  assert_eq(imm_cnt, 1)
 }
 
 ///|

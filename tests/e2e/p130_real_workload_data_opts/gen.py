@@ -21,7 +21,7 @@ here, independently of the compiler) into OUT_DIR:
                 segment budget, so the image ends in one dense tail segment;
   collide.pion  `extern "C"` exports named like the first private word tables
                 next to two 1,024+ element literals;
-  edges.pion    the same edge literals through a 1,023 element (stores) and a
+  edges.pion    the same edge literals through <8 element (stores) and a
                 1,024 element (word table) literal;
   twopkg/       an app package whose dependency `words` holds a 1,024 element
                 literal (for --entry-symbol cache determinism);
@@ -474,11 +474,23 @@ def edge_lit(n):
     return '\n'.join('    ' + ', '.join(items[k:k + 16]) + ',' for k in range(0, len(items), 16))
 
 
-src = '''// The same edge literals through element stores (1,023) and a word table (1,024).
+src = '''// The same edge literals through <8 element stores (7 + 7 + 1) and a word table (1,024).
 fn edge_small() -> Array[Int] {
   let a : Array[Int] = [
 %s
   ]
+  let b : Array[Int] = [
+%s
+  ]
+  let c : Array[Int] = [
+%s
+  ]
+  let mut i = 0
+  while i < b.length() {
+    a.push(b[i])
+    i = i + 1
+  }
+  a.push(c[0])
   a
 }
 
@@ -516,10 +528,14 @@ fn main(world : World) -> Int {
   io_println(world, "same " + same.to_string() + " of " + s.length().to_string() + " " + b.length().to_string())
   0
 }
-''' % (edge_lit(1023), edge_lit(1024), len(EDGE), len(EDGE))
+''' % (
+    '    ' + ', '.join(EDGE[:7]) + ',',
+    '    ' + ', '.join(EDGE[7:14]) + ',',
+    '    ' + ', '.join(EDGE[14:]) + ',',
+    edge_lit(1024), len(EDGE), len(EDGE))
 write('edges.pion', src)
 vals = ' '.join(str(wrap32(t)) for t in EDGE) + ' '
-write('edges.expected', 'small %s\nbig %s\nsame 1023 of 1023 1024\n' % (vals, vals))
+write('edges.expected', 'small %s\nbig %s\nsame %d of %d 1024\n' % (vals, vals, len(EDGE), len(EDGE)))
 
 # ---------------------------------------------------------------- twopkg
 TW = int_values(1024, 6)
