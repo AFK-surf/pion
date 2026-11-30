@@ -124,6 +124,8 @@ void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);
+void     pion_rc_inc_mask(void *base, uint64_t mask);
+void     pion_rc_dec_mask(void *base, uint64_t mask);
 void     pion_destroy_obj(void *obj);
 void     pion_rc_freeze(void *obj);
 void     pion_rc_immortalize(void *obj);
