@@ -18191,3 +18191,89 @@ test "stub: minimal private stubs preserve E_PRIVATE_SYMBOL and keep reachable p
     bi = bi + 1
   }
 }
+
+///|
+test "pending inference: tuple and Result containing Option::None refine symmetrically and reject unrefined" {
+  let ok_src =
+    #|pub fn mk_pair() -> (Int, Option[String]) {
+    #|  let p = (7, Option::None)
+    #|  p
+    #|}
+    #|pub fn ok_result_compat(s : String) -> Result[Int, String] {
+    #|  let r1 = Ok(1)
+    #|  let v1 = match r1 { Ok(x) => x; Err(_) => 0 }
+    #|  let r2 = Ok(s.length() + v1)
+    #|  let r3 = Ok(3)
+    #|  let _is_ok = r3 is Ok(_)
+    #|  match r2 { Ok(n) => Ok(n + 1); Err(e) => Err(e) }
+    #|}
+    #|pub fn chan_mutex_compat() -> Int {
+    #|  let ch = Channel::new(1)
+    #|  let _ = ch.send(3)
+    #|  let m = Mutex::new([1])
+    #|  let v = m.lock()
+    #|  let n = v.length()
+    #|  m.unlock(v)
+    #|  let t = (1, Ok(2))
+    #|  let tv = match t.1 { Ok(x) => x; Err(_) => 0 }
+    #|  let (da, db) = (1, Ok(2))
+    #|  let dv = match db { Ok(x) => x; Err(_) => 0 }
+    #|  let p = (1, Channel::new(1))
+    #|  let _ = p.1.send(5)
+    #|  let pm = (1, Mutex::new([]))
+    #|  let pv = pm.1.lock()
+    #|  pv.push(1)
+    #|  pm.1.unlock(pv)
+    #|  n + tv + da + dv
+    #|}
+    #|pub fn check_all() -> Bool {
+    #|  let o1 : Option[String] = None
+    #|  let a = (0, [1, 2, 3], o1)
+    #|  let b = (0, [1, 2, 3], Option::None)
+    #|  let b_rev = (0, [1, 2, 3], Option::None)
+    #|  let o2 : Option[(Double, Double)] = None
+    #|  let c = ("light", 0, o2)
+    #|  let d = ("light", 0, Option::None)
+    #|  let d_rev = ("light", 0, Option::None)
+    #|  let r_ref : Result[Option[String], Int] = Ok(None)
+    #|  let r_a = Ok(Option::None)
+    #|  let r_b = Ok(Option::None)
+    #|  let m_ref : (Int, Array[String], Option[String]) = (1, [], None)
+    #|  let m_b = (1, [], Option::None)
+    #|  let nested_ref : ((Int, Option[String]), Int) = ((1, None), 2)
+    #|  let nested_b = ((1, Option::None), 2)
+    #|  let xs : Array[(Int, Array[Int], Option[String])] = [a]
+    #|  let bp = (0, [1, 2, 3], Option::None)
+    #|  xs.push(bp)
+    #|  let p = mk_pair()
+    #|  a == b && b_rev == a && c == d && d_rev == c && r_ref == r_a && r_b == r_ref && m_ref == m_b && nested_ref == nested_b && xs[0] == xs[1] && p == (7, None)
+    #|}
+    #|
+  let cr = check_source_files_with_imports("tup_pend_ok", ["lib.pion"], [ok_src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // Verify codegen lowers all refined Option[String] / Option[(Double, Double)] tuples with null niche (no $pion_none_hdr!)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  assert_true(
+    !str_contains(ssa, "$pion_none_hdr"),
+    "refined niche Option::None inside tuple/Result must not emit boxed $pion_none_hdr",
+  )
+
+  // Negative cases: unrefined polymorphic tuple / Result / tuple-destructure must emit E_MISSING_TYPE
+  let bad_cases = [
+    "let b = (0, [1, 2, 3], Option::None)\n  let _ = b.0",
+    "let b = (0, Option::None)\n  let c = (0, Option::None)\n  let _ = b == c",
+    "let (_x, _y) = (0, Option::None)",
+    "let r = Ok(Option::None)\n  let _ = r",
+    "let (_a, _b) = (1, Ok(Option::None))",
+  ]
+  let mut i = 0
+  while i < bad_cases.length() {
+    let src = "pub fn bad() -> Unit {\n  " + bad_cases[i] + "\n}\n"
+    let bcr = check_source_files_with_imports("tup_pend_bad_" + i.to_string(), ["lib.pion"], [src], [], true)
+    assert_true(
+      bcr.diagnostics.length() > 0 && bcr.diagnostics[0].code == "E_MISSING_TYPE",
+      "bad case " + i.to_string() + " must emit E_MISSING_TYPE, got: " + check_result_to_json(bcr.diagnostics),
+    )
+    i = i + 1
+  }
+}
