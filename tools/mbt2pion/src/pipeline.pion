@@ -1683,7 +1683,20 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
       }
 
       let mut mid_files = a5_files
-      let mut post_a5_qt = pkg_qt
+      let mut a5_modified = a5_files.length() != gen_files.length()
+      if !a5_modified {
+        let mut ai = 0
+        while ai < a5_files.length() {
+          if a5_files[ai].content != gen_files[ai].content {
+            a5_modified = true
+            break
+          }
+          ai = ai + 1
+        }
+      }
+      // Stage A.5 rewrites (e.g. `.length()` -> `mbt_compat::utf16_len(...)`) shift byte offsets
+      // relative to the pre-rewrite `pkg_qt`; drop stale offsets so Stage B / post-passes re-query.
+      let mut post_a5_qt = if a5_modified { empty_pkg_query_types() } else { pkg_qt }
       let round_neg_diags : Array[Diag] = []
       // §D1-3: Active type-directed `Neg` (`-p`) lowering (zero overhead when no `Neg` impl exists)
       if has_any_neg_impl(op_lookup) {
@@ -1885,6 +1898,41 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
     }
   }
 
+  // Type-directed `#callsite(autofill(loc))` backfill for dot-method calls whose receiver type was
+  // unresolved in Stage A (e.g. generic calls, complex expressions, or nested closures inside them).
+  // Always runs when any pending marker was emitted so sentinels are stripped even when `!run_probes`
+  // or `query_types_cb` is a no-op.
+  let mut dot_loc_changed = false
+  if ctx.pending_dot_loc_sites.length() > 0 {
+    if run_probes && !final_pkg_qt.ok {
+      let qt_batch : Array[(String, String)] = []
+      for gf in gen_files {
+        qt_batch.push((gf.rel_path, gf.content))
+      }
+      let qt_raw = query_types_cb(qt_batch)
+      if qt_raw.length() > 0 {
+        let parsed_qt = parse_pkg_query_types_json(qt_raw)
+        if parsed_qt.ok {
+          final_pkg_qt = parsed_qt
+        }
+      }
+    }
+    let (dl_files, dl_loc_injected, dl_text_changed) = stage_b_backfill_dot_autofill_loc(
+      gen_files,
+      if run_probes { final_pkg_qt } else { empty_pkg_query_types() },
+      symtab.autofill_loc_fns,
+      ctx.pending_dot_loc_sites,
+      ctx.self_pkg_name,
+    )
+    if dl_text_changed {
+      gen_files = dl_files
+    }
+    if dl_loc_injected {
+      dot_loc_changed = true
+      final_pkg_qt = empty_pkg_query_types()
+    }
+  }
+
   // Pure `MapKey` lookup lowering before final ABI summary export (also covers packages whose
   // Stage A output already had 0 `pionc check` errors so upstream helpers export `unknown: false`).
   if run_probes {
@@ -1925,7 +1973,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
         }
       }
     }
-    if lk_changed || str_sort_changed {
+    if lk_changed || str_sort_changed || dot_loc_changed {
       let recheck_batch : Array[(String, String)] = []
       for gf in gen_files {
         recheck_batch.push((gf.rel_path, gf.content))

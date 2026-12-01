@@ -927,6 +927,7 @@ pub struct ConstDef {
 pub struct SymbolTable {
   ctors : Map[String, Array[CtorTarget]]
   autofill_loc_fns : Map[String, Bool]
+  autofill_loc_method_names : Map[String, Bool]
   external_tilde_fns : Map[String, Bool]
   external_tilde_params : Map[String, Bool]
   api_by_key : Map[String, ApiSymbol]
@@ -1028,6 +1029,7 @@ pub fn empty_symbol_table() -> SymbolTable {
   SymbolTable::{
     ctors: Map(),
     autofill_loc_fns: Map(),
+    autofill_loc_method_names: Map(),
     external_tilde_fns: Map(),
     external_tilde_params: Map(),
     api_by_key: Map(),
@@ -2266,6 +2268,75 @@ pub fn symtab_add_ctor(st : SymbolTable, ctor_name : String, target : CtorTarget
   list.push(target)
 }
 
+///| Record an `#callsite(autofill(loc))` function/method key and index its bare method name only when
+///| the owner segment immediately preceding the last `::` is a type name (`UpperIdent`, e.g. `Type::m`
+///| or `pkg::Type::m`), avoiding package-qualified free functions such as `dep::trace`.
+pub fn symtab_mark_autofill_loc(st : SymbolTable, key : String) -> Unit {
+  if key.length() == 0 {
+    return
+  }
+  st.autofill_loc_fns[key] = true
+  let mut last_cc = -1
+  let mut i = 0
+  while i + 1 < key.length() {
+    if key.code_unit_at(i) == 58 && key.code_unit_at(i + 1) == 58 {
+      last_cc = i
+    }
+    i = i + 1
+  }
+  if last_cc > 0 && last_cc + 2 < key.length() {
+    let mut prev_cc = -1
+    let mut j = 0
+    while j + 1 < last_cc {
+      if key.code_unit_at(j) == 58 && key.code_unit_at(j + 1) == 58 {
+        prev_cc = j
+      }
+      j = j + 1
+    }
+    let owner_start = if prev_cc >= 0 { prev_cc + 2 } else { 0 }
+    if owner_start < last_cc {
+      let oc = key.code_unit_at(owner_start)
+      if oc >= 65 && oc <= 90 {
+        let mname = key.slice(last_cc + 2, key.length())
+        if mname.length() > 0 {
+          st.autofill_loc_method_names[mname] = true
+        }
+      }
+    }
+  }
+}
+
+///| Replace standalone `Self` type identifiers in a `.mbti` signature type with `owner_ty`.
+fn replace_mbti_self_type(ty : String, owner_ty : String) -> String {
+  if owner_ty.length() == 0 || !str_has(ty, "Self") {
+    return ty
+  }
+  let sb = StringBuilder()
+  let n = ty.length()
+  let mut i = 0
+  while i < n {
+    let c = ty.code_unit_at(i)
+    if is_alnum(c) {
+      let s = i
+      while i < n && is_alnum(ty.code_unit_at(i)) {
+        i = i + 1
+      }
+      let word = ty.slice(s, i)
+      let qual_before = s >= 2 && ty.code_unit_at(s - 1) == 58 && ty.code_unit_at(s - 2) == 58
+      let qual_after = i + 1 < n && ty.code_unit_at(i) == 58 && ty.code_unit_at(i + 1) == 58
+      if !qual_before && !qual_after && word == "Self" {
+        sb.write_string(owner_ty)
+      } else {
+        sb.write_string(word)
+      }
+    } else {
+      sb.write_string(ty.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
 ///| Load symbols from `ApiMap` into `SymbolTable`.
 pub fn symtab_load_api_map(st : SymbolTable, am : ApiMap) -> Unit {
   let alias_keys = sorted_map_keys(am.pkg_aliases)
@@ -2279,8 +2350,8 @@ pub fn symtab_load_api_map(st : SymbolTable, am : ApiMap) -> Unit {
     let key = if sym.src_pkg.length() > 0 { sym.src_pkg + "::" + sym.src_name } else { sym.src_name }
     st.api_by_key[key] = sym
     if sym.autofill_loc {
-      st.autofill_loc_fns[sym.src_name] = true
-      st.autofill_loc_fns[key] = true
+      symtab_mark_autofill_loc(st, sym.src_name)
+      symtab_mark_autofill_loc(st, key)
     }
     if sym.external_tilde_default {
       st.external_tilde_fns[sym.src_name] = true
@@ -2460,9 +2531,9 @@ pub fn symtab_load_mbti(st : SymbolTable, pkg_hint : String, content : String) -
           }
           let fname = rest.slice(0, fi)
           if fname.length() > 0 {
-            st.autofill_loc_fns[fname] = true
+            symtab_mark_autofill_loc(st, fname)
             if pkg_name.length() > 0 {
-              st.autofill_loc_fns[pkg_name + "::" + fname] = true
+              symtab_mark_autofill_loc(st, pkg_name + "::" + fname)
             }
           }
         }
@@ -2526,6 +2597,13 @@ pub fn symtab_load_mbti(st : SymbolTable, pkg_hint : String, content : String) -
         }
         if rp > lp && mfname.length() > 0 {
           let fkey = if pkg_name.length() > 0 { pkg_name + "::" + mfname } else { mfname }
+          let owner_cc = mfname.index_of("::")
+          let mbti_owner_ty = if owner_cc > 0 {
+            let base_o = mfname.slice(0, owner_cc).trim()
+            if pkg_name.length() > 0 { pkg_name + "::" + base_o } else { base_o }
+          } else {
+            ""
+          }
           if !st.fn_raw_param_types.contains(fkey) {
             let pbody = sig_rest.slice(lp + 1, rp)
             let raw_pts : Array[(String, String)] = []
@@ -2565,6 +2643,7 @@ pub fn symtab_load_mbti(st : SymbolTable, pkg_hint : String, content : String) -
                     if is_opt && pn.length() > 0 {
                       omap[pn] = true
                     }
+                    pty = replace_mbti_self_type(pty, mbti_owner_ty)
                     raw_pts.push((pn, pty))
                   } else {
                     let mut pty = part
@@ -2577,6 +2656,7 @@ pub fn symtab_load_mbti(st : SymbolTable, pkg_hint : String, content : String) -
                     if pty == "SourceLoc" || pty == "mbt_compat::SourceLoc" {
                       omap[pn] = true
                     }
+                    pty = replace_mbti_self_type(pty, mbti_owner_ty)
                     raw_pts.push((pn, pty))
                   }
                   p_idx = p_idx + 1
@@ -2595,6 +2675,20 @@ pub fn symtab_load_mbti(st : SymbolTable, pkg_hint : String, content : String) -
               }
               if omap.length() > 0 {
                 st.fn_optional_params[fkey] = omap
+              }
+            }
+          }
+          if !st.fn_ret_types.contains(fkey) {
+            let after_rp = sig_rest.slice(rp + 1, sig_rest.length()).trim()
+            if after_rp.starts_with("->") {
+              let mut rty = after_rp.slice(2, after_rp.length()).trim()
+              let r_raise = rty.index_of(" raise")
+              if r_raise > 0 {
+                rty = rty.slice(0, r_raise).trim()
+              }
+              rty = replace_mbti_self_type(rty, mbti_owner_ty)
+              if rty.length() > 0 {
+                st.fn_ret_types[fkey] = rty
               }
             }
           }
@@ -3363,7 +3457,7 @@ pub fn symtab_load_pionc_doc_json(st : SymbolTable, json_text : String) -> Unit 
                             st.fn_optional_params[fkey] = omap
                           }
                           if has_dep_autofill_loc && pkg_name.length() > 0 {
-                            st.autofill_loc_fns[fkey] = true
+                            symtab_mark_autofill_loc(st, fkey)
                           }
                         }
                         let after_rp = sig.slice(rp + 1, sig.length()).trim()
