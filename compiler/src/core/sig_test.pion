@@ -1417,3 +1417,66 @@ test "issue129_method_receiver_ho_const_cycle" {
     false,
   )
 }
+
+///|
+test "sig_const_plan_from_sigs_fast_parity" {
+  // Enable verification against compute_const_init_plan_from_sigs_full for all cases.
+  sig_set_verify_demand(true)
+  // Case 1: 0 consts + many unrelated functions / mutlinks
+  let s0 = "fn f1() -> Int\n#fdep f1||\n#fmutlink f1|0|f1|0\n#fmutfwd f1|0|f1|0\n"
+  let p0 = compute_const_init_plan_from_sigs([s0])
+  assert_eq(p0.order.length(), 0)
+  assert_eq(p0.has_cycle, false)
+
+  // Case 2: External-call consts (AtomicInt::new / Mutex::new) + unrelated local fns (Stage 1 fast path)
+  let s1 =
+    "struct Foo { x : Int }\n" +
+    "const C0 : Int\n#cdep C0||\n" +
+    "const C1 : AtomicInt\n#cdep C1||AtomicInt::new@1,ctor?:AtomicInt::new\n" +
+    "const C2 : Mutex[Array[String]]\n#cdep C2||Mutex::new@1,ctor?:Mutex::new\n" +
+    "const C3 : Int\n#cdep C3|C0|\n" +
+    "fn unrelated() -> Int\n#fdep unrelated|C0|\n#fmutlink unrelated|0|unrelated|0\n"
+  let p1 = compute_const_init_plan_from_sigs([s1])
+  assert_eq(p1.order.length(), 4)
+  assert_eq(p1.has_cycle, false)
+  assert_eq(p1.has_ambiguous_method, false)
+
+  // Case 3: Local function call creates cycle -> must fall back to full and detect cycle
+  let s2 =
+    "const A : Int\n#cdep A||helper@0\n" +
+    "const B : Int\n#cdep B|A|\n" +
+    "fn helper() -> Int\n#fdep helper|B|\n"
+  let p2 = compute_const_init_plan_from_sigs([s2])
+  assert_eq(p2.has_cycle, true)
+
+  // Case 4: Const closure called by another const -> must fall back to full and detect cycle
+  let s3 =
+    "const F : () -> Int\n#cdep F||\n#fdep F|G|\n" +
+    "const G : Int\n#cdep G||F@0\n"
+  let p3 = compute_const_init_plan_from_sigs([s3])
+  assert_eq(p3.has_cycle, true)
+
+  // Case 5: Local enum ctor?: query vs non-enum struct ctor?: query
+  let s4 =
+    "enum MyE { Mk(Int) }\n" +
+    "const E1 : MyE\n#cdep E1||MyE::Mk@1,ctor?:MyE::Mk\n"
+  let p4 = compute_const_init_plan_from_sigs([s4])
+  assert_eq(p4.has_ambiguous_method, true)
+
+  // Case 6: Local fn ident passed to external call -> conservative fallback matches full
+  let s5 =
+    "const X : Int\n#cdep X|my_cb|Ext::run@1\n" +
+    "fn my_cb() -> Int\n#fdep my_cb|X|\n"
+  let p5 = compute_const_init_plan_from_sigs([s5])
+  assert_eq(p5.has_cycle, false)
+
+  // Case 7: summarize_file_sigs produces identical hash with fast path vs force_full
+  let sum_fast = summarize_file_sigs("pkg_fast", [s1])
+  sig_set_force_full(true)
+  let sum_full = summarize_file_sigs("pkg_fast", [s1])
+  sig_set_force_full(false)
+  assert_eq(sum_fast.sigs_hash, sum_full.sigs_hash)
+  assert_eq(sum_fast.const_units.length(), sum_full.const_units.length())
+  assert_eq(sum_fast.const_init_order.length(), sum_full.const_init_order.length())
+  sig_set_verify_demand(false)
+}

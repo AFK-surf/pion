@@ -11590,7 +11590,256 @@ fn sig_lookup_call_ret_depths(
 }
 
 ///|
+fn sig_starts_with_at(s : String, pos : Int, end : Int, prefix : String) -> Bool {
+  let plen = prefix.length()
+  if pos + plen > end {
+    return false
+  }
+  let mut i = 0
+  while i < plen {
+    if s.code_unit_at(pos + i) != prefix.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn sig_find_char_range(s : String, target : Int, start : Int, end : Int) -> Int {
+  let mut i = start
+  while i < end {
+    if s.code_unit_at(i) == target {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn sig_has_single_colon(s : String) -> Bool {
+  let len = s.length()
+  let mut i = 0
+  while i < len {
+    if s.code_unit_at(i) == 58 {
+      if i + 1 < len && s.code_unit_at(i + 1) == 58 {
+        i = i + 2
+        continue
+      }
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn sig_has_special_call_char(s : String) -> Bool {
+  let len = s.length()
+  let mut i = 0
+  while i < len {
+    let c = s.code_unit_at(i)
+    // Reject callback/arg/closure/slot tokens: '=', '(', '~', '>', '$', '|'
+    if c == 61 || c == 40 || c == 126 || c == 62 || c == 36 || c == 124 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Demand-pruned fast path for `compute_const_init_plan_from_sigs`:
+/// scans `file_sigs` in-place without slicing `#fmut*`/`#field*`/`#fret`/`#feff`
+/// lines. Returns `Some(plan)` when there are 0 `#cdep` rows (Stage 0) or when
+/// no `#cdep` call token can invoke any local function, method, alias, slot, or
+/// default-arg expression (Stage 1: replays only type/extern headers + `#cdep`).
+fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstInitPlan] {
+  let type_sb = StringBuilder()
+  let cdep_lines : Array[String] = []
+  let const_names : Map[String, Bool] = Map([])
+  let local_fn_names : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < file_sigs.length() {
+    let src = file_sigs[fi]
+    let slen = src.length()
+    let mut start = 0
+    while start < slen {
+      let mut nl = start
+      while nl < slen && src.code_unit_at(nl) != 10 {
+        nl = nl + 1
+      }
+      if nl > start {
+        let b0 = src.code_unit_at(start)
+        if b0 == 35 {
+          // '#' lines: only inspect `#cdep `, `#cf*`, `#fdep `, `#falias `, `#fslot `, `#fdef `, `#derive(`
+          if sig_starts_with_at(src, start, nl, "#cdep ") {
+            let line = slice_str(src, start, nl)
+            let p1 = sig_find_char(line, 124, 6)
+            if p1 > 6 {
+              let p2 = sig_find_char(line, 124, p1 + 1)
+              if p2 > p1 {
+                let cname = slice_str(line, 6, p1)
+                const_names.set(cname, true)
+                cdep_lines.push(line)
+              }
+            }
+          } else if sig_starts_with_at(src, start, nl, "#cfalias ") ||
+            sig_starts_with_at(src, start, nl, "#cfspread ") ||
+            sig_starts_with_at(src, start, nl, "#cfdef ") {
+            return None
+          } else if sig_starts_with_at(src, start, nl, "#fdep ") {
+            let bar = sig_find_char_range(src, 124, start + 6, nl)
+            if bar > start + 6 {
+              local_fn_names.set(slice_str(src, start + 6, bar), true)
+            }
+          } else if sig_starts_with_at(src, start, nl, "#falias ") {
+            let bar = sig_find_char_range(src, 124, start + 8, nl)
+            if bar > start + 8 {
+              local_fn_names.set(slice_str(src, start + 8, bar), true)
+            }
+          } else if sig_starts_with_at(src, start, nl, "#fslot ") {
+            let bar = sig_find_char_range(src, 124, start + 7, nl)
+            if bar > start + 7 {
+              local_fn_names.set(slice_str(src, start + 7, bar), true)
+            }
+          } else if sig_starts_with_at(src, start, nl, "#fdef ") {
+            let bar = sig_find_char_range(src, 124, start + 6, nl)
+            if bar > start + 6 {
+              local_fn_names.set(slice_str(src, start + 6, bar), true)
+            }
+          } else if sig_starts_with_at(src, start, nl, "#derive(") {
+            type_sb.write_string(slice_str(src, start, nl))
+            type_sb.write_string("\n")
+          }
+        } else {
+          // Non-'#' lines: keep only enum/struct/trait/extern headers for `ctor?:` & ambiguity checks.
+          let mut p = start
+          if sig_starts_with_at(src, p, nl, "pub ") {
+            p = p + 4
+          }
+          if sig_starts_with_at(src, p, nl, "val ") {
+            p = p + 4
+          }
+          if sig_starts_with_at(src, p, nl, "enum ") ||
+            sig_starts_with_at(src, p, nl, "struct ") ||
+            sig_starts_with_at(src, p, nl, "trait ") ||
+            sig_starts_with_at(src, p, nl, "extern ") {
+            type_sb.write_string(slice_str(src, start, nl))
+            type_sb.write_string("\n")
+          }
+        }
+      }
+      start = nl + 1
+    }
+    fi = fi + 1
+  }
+
+  if cdep_lines.length() == 0 {
+    return Some(ConstInitPlan::{
+      order: [],
+      has_cycle: false,
+      cycle_path: [],
+      plan_hash: "",
+      has_ambiguous_method: false,
+    })
+  }
+
+  let mut ci = 0
+  while ci < cdep_lines.length() {
+    let line = cdep_lines[ci]
+    let p1 = sig_find_char(line, 124, 6)
+    let p2 = sig_find_char(line, 124, p1 + 1)
+    let id_s = slice_str(line, p1 + 1, p2)
+    let ca_s = slice_str(line, p2 + 1, line.length())
+    if ca_s.length() > 0 {
+      // Conservative guard: if a const both makes calls and mentions a local fn ident, fall back to full.
+      if id_s.length() > 0 {
+        let ids = sig_split_csv(id_s)
+        let mut ii = 0
+        while ii < ids.length() {
+          if local_fn_names.contains(ids[ii]) {
+            return None
+          }
+          ii = ii + 1
+        }
+      }
+      let calls = sig_split_csv(ca_s)
+      let mut cj = 0
+      while cj < calls.length() {
+        let tok = calls[cj]
+        if starts_with_str(tok, "ctor?:") {
+          let inner = slice_str(tok, 6, tok.length())
+          if local_fn_names.contains(inner) || const_names.contains(inner) {
+            return None
+          }
+        } else if starts_with_str(tok, "pat?:") {
+          ()
+        } else {
+          if sig_has_special_call_char(tok) {
+            return None
+          }
+          let desc = sig_parse_call_desc(tok)
+          let cname = desc.target
+          if cname.length() == 0 ||
+            starts_with_str(cname, ".") ||
+            starts_with_str(cname, "mth?:") ||
+            starts_with_str(cname, "call?:") ||
+            starts_with_str(cname, "fw:") ||
+            starts_with_str(cname, "fp:") ||
+            starts_with_str(cname, "cf?:") ||
+            sig_has_single_colon(cname) ||
+            local_fn_names.contains(cname) ||
+            const_names.contains(cname) {
+            return None
+          }
+        }
+        cj = cj + 1
+      }
+    }
+    type_sb.write_string(line)
+    type_sb.write_string("\n")
+    ci = ci + 1
+  }
+  Some(compute_const_init_plan_from_sigs_full([type_sb.to_string()]))
+}
+
+///|
+fn sig_record_demand_sigs_trace(stage : String) -> Unit {
+  if SIG_DEMAND_TRACE.load() != 0 {
+    let log = SIG_DEMAND_TRACE_LOG.lock()
+    log.push("[sig-demand-sigs] stage=" + stage)
+    SIG_DEMAND_TRACE_LOG.unlock()
+  }
+}
+
+///|
 pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInitPlan {
+  if SIG_DEMAND_FORCE_FULL.load() != 0 {
+    sig_record_demand_sigs_trace("full")
+    return compute_const_init_plan_from_sigs_full(file_sigs)
+  }
+  match sig_try_const_plan_from_sigs_fast(file_sigs) {
+    Some(fast_plan) => {
+      sig_record_demand_sigs_trace(if fast_plan.order.length() == 0 { "0" } else { "1" })
+      if SIG_DEMAND_VERIFY.load() != 0 {
+        let full_plan = compute_const_init_plan_from_sigs_full(file_sigs)
+        if !sig_const_init_plans_equal(fast_plan, full_plan) {
+          panic("sig demand fast-path mismatch in compute_const_init_plan_from_sigs")
+        }
+      }
+      fast_plan
+    }
+    None => {
+      sig_record_demand_sigs_trace("full")
+      compute_const_init_plan_from_sigs_full(file_sigs)
+    }
+  }
+}
+
+///|
+fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstInitPlan {
   let local_enums : Map[String, Bool] = Map([])
   let local_enum_variants : Map[String, Bool] = Map([])
   let local_enum_qual_variants : Map[String, Bool] = Map([])
@@ -18284,6 +18533,36 @@ fn sig_is_known_meta_line(line : String) -> Bool {
   starts_with_str(line, "#fieldpp ")
 }
 
+fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
+  if pos >= end || s.code_unit_at(pos) != 35 {
+    return false
+  }
+  sig_starts_with_at(s, pos, end, "#fmutlink ") ||
+  sig_starts_with_at(s, pos, end, "#fmutfwd ") ||
+  sig_starts_with_at(s, pos, end, "#fdep ") ||
+  sig_starts_with_at(s, pos, end, "#fcallp ") ||
+  sig_starts_with_at(s, pos, end, "#fret ") ||
+  sig_starts_with_at(s, pos, end, "#fieldp ") ||
+  sig_starts_with_at(s, pos, end, "#fieldpp ") ||
+  sig_starts_with_at(s, pos, end, "#fmutw ") ||
+  sig_starts_with_at(s, pos, end, "#fieldwp ") ||
+  sig_starts_with_at(s, pos, end, "#fieldw ") ||
+  sig_starts_with_at(s, pos, end, "#fcbfwd ") ||
+  sig_starts_with_at(s, pos, end, "#fcbcallfwd ") ||
+  sig_starts_with_at(s, pos, end, "#fcbcall ") ||
+  sig_starts_with_at(s, pos, end, "#cdep ") ||
+  sig_starts_with_at(s, pos, end, "#cfdef ") ||
+  sig_starts_with_at(s, pos, end, "#cfalias ") ||
+  sig_starts_with_at(s, pos, end, "#cfspread ") ||
+  sig_starts_with_at(s, pos, end, "#fdef ") ||
+  sig_starts_with_at(s, pos, end, "#fdefcb ") ||
+  sig_starts_with_at(s, pos, end, "#fdefpcall ") ||
+  sig_starts_with_at(s, pos, end, "#fdeffwd ") ||
+  sig_starts_with_at(s, pos, end, "#falias ") ||
+  sig_starts_with_at(s, pos, end, "#fslot ") ||
+  sig_starts_with_at(s, pos, end, "#fcbw ")
+}
+
 ///|
 /// Reconstruct the exact same `sigs_hash` and `const_units` as `cli_prepare_qbe_units`
 /// from per-file signature texts (`emit_file_sig_entries`).
@@ -18298,34 +18577,37 @@ pub fn summarize_file_sigs(
   let mut has_main = false
   let mut fi = 0
   while fi < file_sigs.length() {
-    let lines = split_lines(file_sigs[fi])
+    let src = file_sigs[fi]
+    let slen = src.length()
     let mut has_const = false
-    let mut i = 0
-    while i < lines.length() {
-      let line = lines[i]
-      if line.length() == 0 {
-        i = i + 1
-        continue
+    let mut start = 0
+    while start < slen {
+      let mut nl = start
+      while nl < slen && src.code_unit_at(nl) != 10 {
+        nl = nl + 1
       }
-      if starts_with_str(line, "#feff ") {
-        feff_lines.push(line)
-      } else {
-        match parse_sig_entry_line(line) {
-          Some(entry) => {
-            if entry.kind == "fn" && entry.name == "main" {
-              has_main = true
-            } else if entry.kind == "const" {
-              has_const = true
+      if nl > start {
+        if sig_starts_with_at(src, start, nl, "#feff ") {
+          feff_lines.push(slice_str(src, start, nl))
+        } else if !sig_is_known_meta_at(src, start, nl) {
+          let line = slice_str(src, start, nl)
+          match parse_sig_entry_line(line) {
+            Some(entry) => {
+              if entry.kind == "fn" && entry.name == "main" {
+                has_main = true
+              } else if entry.kind == "const" {
+                has_const = true
+              }
+              entries.push(entry)
             }
-            entries.push(entry)
+            None =>
+              if !sig_is_known_meta_line(line) {
+                unknown_lines.push(line)
+              }
           }
-          None =>
-            if !sig_is_known_meta_line(line) {
-              unknown_lines.push(line)
-            }
         }
       }
-      i = i + 1
+      start = nl + 1
     }
     if has_const {
       const_units.push(fi)
