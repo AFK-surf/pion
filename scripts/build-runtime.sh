@@ -155,7 +155,7 @@ case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
     RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
-    RT_PROBE_FLAGS="-mno-outline -fno-jump-tables -fno-stack-protector"
+    RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
     STRIP_MODE="darwin"
     ;;
   Linux:aarch64|Linux:arm64)

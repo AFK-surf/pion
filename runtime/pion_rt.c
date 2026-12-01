@@ -1405,8 +1405,8 @@ PION_MINSIZE void *pion_double_to_str(double v) {
         n = snprintf(buf, sizeof(buf), "%.*g", prec, v);
         if (!isfinite(v) || prec == 17 || (n > 0 && strtod(buf, NULL) == v)) break;
     }
-    if (n < 0) return pion_empty_str();
-    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    if (n < 0) n = 0;
+    else if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     return pion_str_from_cstr(buf, (int64_t)n);
 }
 
@@ -1649,11 +1649,7 @@ PION_MINSIZE void *pion_str_replace(void *s, void *from, void *to) {
     if (!ss) return pion_empty_str();
     PionString *sf = (PionString *)from;
     int64_t sl = ss->len, fl = sf ? sf->len : 0;
-    if (fl == 0 || fl > sl) {
-        pion_rc_inc(ss);
-        return ss;
-    }
-    const char *hit = pion_memmem(ss->data, sl, sf->data, fl);
+    const char *hit = (fl > 0 && fl <= sl) ? pion_memmem(ss->data, sl, sf->data, fl) : NULL;
     if (!hit) {
         pion_rc_inc(ss);
         return ss;
@@ -1739,7 +1735,7 @@ PION_MINSIZE void pion_bytes_set(void *b_ptr, int64_t idx, int32_t val) {
 PION_MINSIZE void *pion_bytes_from_ptr(void *p, int64_t len) {
     if (len <= 0 || !p) return pion_bytes_alloc_uninit(0);
     PionBytes *out = pion_bytes_alloc_uninit(len);
-    pion_copy_short((char *)out->data, (const char *)p, (size_t)len);
+    memcpy(out->data, p, (size_t)len);
     return out;
 }
 
@@ -1984,8 +1980,7 @@ PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
     if (!sb) return pion_bytes_alloc_uninit(0);
     if (sb->len <= 0) {
-        sb->len = 0;
-        if (sb->data) sb->data[0] = '\0';
+        pion_strbuf_reset(sb);
         return pion_bytes_alloc_uninit(0);
     }
     PionHeader *hdr = pion_hdr(sb);
@@ -2004,8 +1999,7 @@ PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
         return out;
     }
     void *out = pion_bytes_from_ptr(sb->data, sb->len);
-    sb->len = 0;
-    if (sb->data) sb->data[0] = '\0';
+    pion_strbuf_reset(sb);
     return out;
 }
 
@@ -2288,18 +2282,16 @@ PION_MINSIZE void pion_arr_reverse(void *a_ptr) {
     PionArray *a = (PionArray *)a_ptr;
     if (!a || a->len <= 1) return;
     size_t stride = pion_arr_stride(a);
-    int64_t i = 0;
-    int64_t j = a->len - 1;
-    uint8_t tmp[64];
-    uint8_t *base = (uint8_t *)a->data;
-    while (i < j) {
-        uint8_t *pi = base + (size_t)i * stride;
-        uint8_t *pj = base + (size_t)j * stride;
-        memcpy(tmp, pi, stride);
-        memcpy(pi, pj, stride);
-        memcpy(pj, tmp, stride);
-        i++;
-        j--;
+    uint8_t *lo = (uint8_t *)a->data;
+    uint8_t *hi = lo + (size_t)(a->len - 1) * stride;
+    while (lo < hi) {
+        for (size_t k = 0; k < stride; k++) {
+            uint8_t t = lo[k];
+            lo[k] = hi[k];
+            hi[k] = t;
+        }
+        lo += stride;
+        hi -= stride;
     }
 }
 
@@ -2395,10 +2387,13 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
         g_pion_hash_seed2 = pion_splitmix64(s1 ^ 0x9e3779b97f4a7c15ULL);
         return;
     }
-    uint64_t seeds[2] = {0, 0};
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__ANDROID__)
-    arc4random_buf(seeds, sizeof(seeds));
-#elif defined(__linux__)
+    g_pion_hash_seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
+    g_pion_hash_seed2 = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
+    return;
+#else
+    uint64_t seeds[2] = {0, 0};
+#if defined(__linux__)
     if (getrandom(seeds, sizeof(seeds), 0) != (ssize_t)sizeof(seeds)) {
         seeds[0] = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&g_pion_hash_seed;
         seeds[1] = pion_splitmix64(seeds[0] ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
@@ -2412,6 +2407,7 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
 #endif
     g_pion_hash_seed = seeds[0];
     g_pion_hash_seed2 = seeds[1];
+#endif
 }
 #endif
 
@@ -3394,31 +3390,20 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(void *path_str, int as_
     if (f) {
         long sz;
         if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-            /* Reserve room for the managed header only for a representable String.
-             * malloc failure and incomplete reads still take the ordinary IO error path.
-             * Bytes retain their allocator's capacity/free-class contract. */
-            size_t prefix = as_bytes ? 0 : sizeof(PionHeader) + sizeof(PionString);
-            char *allocation = (char *)malloc(prefix + (size_t)sz + 1);
-            if (allocation && (sz == 0 || fread(allocation + prefix, 1, (size_t)sz, f) == (size_t)sz)) {
-                if (as_bytes) {
-                    out = pion_bytes_from_ptr(allocation, sz);
-                } else {
-                    /* Same length limit as pion_str_from_cstr on the staged copy. */
-                    if ((uint64_t)sz > (uint64_t)PION_MAX_CONTAINER_LEN) pion_die_len();
-                    PionString *str = (PionString *)pion_alloc_uninit_slow(
-#ifdef PION_PROF
-                        (uint32_t)(sizeof(PionString) + (size_t)sz + 1),
-#else
-                        0,
-#endif
-                        PION_TAG_STRING, NULL, (PionHeader *)allocation);
-                    str->len = sz;
-                    str->data[sz] = 0;
-                    out = str;
-                    allocation = NULL;
-                }
+            void *dst;
+            if (as_bytes) {
+                PionBytes *b = pion_bytes_alloc_uninit(sz);
+                out = b;
+                dst = b->data;
+            } else {
+                PionString *s = pion_str_alloc_checked(sz);
+                out = s;
+                dst = s->data;
             }
-            free(allocation);
+            if (sz > 0 && fread(dst, 1, (size_t)sz, f) != (size_t)sz) {
+                pion_rc_dec(out);
+                out = NULL;
+            }
         }
         fclose(f);
     }
@@ -3736,40 +3721,48 @@ static PION_NOINLINE PION_IO_FN void *pion_errno_str(int err) {
 PION_IO_FN void *pion_world_fs_lstat(void *w_ptr, void *path_str, int32_t *ok_out) {
     (void)w_ptr;
     if (ok_out) *ok_out = 0;
+    char buf[128];
+    int n = -1;
+    int err = EINVAL;
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    if (!wp) return pion_errno_str(EINVAL);
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    BOOL got = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
-    pion_wfree(wp, wb);
-    if (!got) return pion_errno_str(ENOENT);
-    const char *kind = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? "link"
-                     : (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? "dir"
-                     : "file";
-    int64_t fsz = ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
-    int64_t mtime_ms = pion_win_filetime_to_ms(fad.ftLastWriteTime);
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "%s|%lld|0|%lld|0",
-                     kind, (long long)fsz, (long long)mtime_ms);
-    if (ok_out) *ok_out = 1;
-    return pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
+    if (wp) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        BOOL got = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
+        pion_wfree(wp, wb);
+        if (got) {
+            const char *kind = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? "link"
+                             : (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? "dir"
+                             : "file";
+            int64_t fsz = ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
+            n = snprintf(buf, sizeof(buf), "%s|%lld|0|%lld|0",
+                         kind, (long long)fsz, (long long)pion_win_filetime_to_ms(fad.ftLastWriteTime));
+        } else {
+            err = ENOENT;
+        }
+    }
 #else
     const char *cpath = pion_path_cstr(path_str);
-    if (!cpath) return pion_errno_str(EINVAL);
     struct stat st;
-    if (lstat(cpath, &st) != 0) return pion_errno_str(errno);
-    const char *kind = S_ISREG(st.st_mode) ? "file"
-                     : S_ISDIR(st.st_mode) ? "dir"
-                     : S_ISLNK(st.st_mode) ? "link"
-                     : "other";
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "%s|%lld|%d|%lld|%lld",
-                     kind, (long long)st.st_size, (st.st_mode & 0111) != 0,
-                     (long long)pion_stat_mtime_ms(&st), (long long)st.st_dev);
-    if (ok_out) *ok_out = 1;
-    return pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
+    if (cpath) {
+        if (lstat(cpath, &st) == 0) {
+            const char *kind = S_ISREG(st.st_mode) ? "file"
+                             : S_ISDIR(st.st_mode) ? "dir"
+                             : S_ISLNK(st.st_mode) ? "link"
+                             : "other";
+            n = snprintf(buf, sizeof(buf), "%s|%lld|%d|%lld|%lld",
+                         kind, (long long)st.st_size, (st.st_mode & 0111) != 0,
+                         (long long)pion_stat_mtime_ms(&st), (long long)st.st_dev);
+        } else {
+            err = errno;
+        }
+    }
 #endif
+    if (n < 0) return pion_errno_str(err);
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    if (ok_out) *ok_out = 1;
+    return pion_str_from_cstr(buf, (int64_t)n);
 }
 
 PION_IO_FN void *pion_world_fs_readlink(void *w_ptr, void *path_str, int32_t *ok_out) {
@@ -4259,167 +4252,117 @@ PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
 #endif
 }
 
-static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr,
-                                                size_t *out_len, int32_t *exit_code_out) {
-    if (out_len) *out_len = 0;
-    if (exit_code_out) *exit_code_out = -1;
-#ifdef _WIN32
-    PionArray *arr = (PionArray *)argv_arr;
-    if (!arr || arr->len <= 0) return NULL;
-    char *cmdline = pion_win_build_cmdline(arr);
-    if (!cmdline) return NULL;
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = (DWORD)sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-    HANDLE rd = NULL, wr = NULL;
-    /* wr and nul_h are inheritable until closed below: no other spawn may run meanwhile. */
-    AcquireSRWLockExclusive(&g_pion_spawn_lock);
-    if (!CreatePipe(&rd, &wr, &sa, 0)) {
-        ReleaseSRWLockExclusive(&g_pion_spawn_lock);
-        free(cmdline);
-        return NULL;
-    }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul_h = INVALID_HANDLE_VALUE;
-    if (silence_stderr) {
-        nul_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    }
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = (DWORD)sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = wr;
-    si.hStdError = (silence_stderr && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
-    CloseHandle(wr);
-    if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
-    ReleaseSRWLockExclusive(&g_pion_spawn_lock);
-    free(cmdline);
-    if (!ok) {
-        CloseHandle(rd);
-        if (exit_code_out) *exit_code_out = 127;
-        return NULL;
-    }
-    size_t cap = 4096;
-    size_t len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        CloseHandle(rd);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        return NULL;
-    }
-    for (;;) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                CloseHandle(rd);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-                return NULL;
-            }
-            buf = nb;
-        }
-        DWORD n = 0;
-        if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &n, NULL) || n == 0) {
-            break;
-        }
-        len += (size_t)n;
-    }
-    CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    (void)GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (exit_code_out) *exit_code_out = (int32_t)code;
-    if (out_len) *out_len = len;
-    return buf;
-#elif PION_NO_SPAWN
-    (void)argv_arr;
-    (void)silence_stderr;
-    errno = ENOSYS;
-    return NULL;
-#else
-    char **argv = pion_posix_build_argv((PionArray *)argv_arr);
-    if (!argv) return NULL;
-
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        free(argv);
-        return NULL;
-    }
-
-    int pfd[2];
-    pid_t pid = 0;
-    int rc = -1;
-    PION_SPAWN_LOCK();
-#ifdef __linux__
-    int prc = pipe2(pfd, O_CLOEXEC);
-#else
-    int prc = pipe(pfd);
-    if (prc == 0) {
-        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-    }
-#endif
-    if (prc == 0) {
-        (void)posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
-        if (silence_stderr) {
-            (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
-    }
-    PION_SPAWN_UNLOCK();
-    posix_spawn_file_actions_destroy(&actions);
-    free(argv);
-    if (prc != 0) return NULL;
-    close(pfd[1]);
-
-    if (rc != 0) {
-        close(pfd[0]);
-        if (exit_code_out) *exit_code_out = 127;
-        return NULL;
-    }
-
-    size_t cap = 4096, len = 0;
-    char *buf = (char *)malloc(cap);
-    while (buf) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); buf = NULL; break; }
-            buf = nb;
-        }
-        ssize_t n = read(pfd[0], buf + len, cap - len);
-        if (n > 0) len += (size_t)n;
-        else if (n == 0 || errno != EINTR) break;
-    }
-    close(pfd[0]);
-    int32_t code = pion_posix_wait_pid(pid);
-    if (!buf) return NULL;
-    if (exit_code_out) *exit_code_out = code;
-    *out_len = len;
-    return buf;
-#endif
-}
-
 static PION_NOINLINE PION_IO_FN void *pion_exec_capture_obj(void *argv_arr, int as_bytes,
                                                               int32_t *exit_code_out) {
-    size_t len = 0;
-    char *buf = pion_exec_capture_raw(argv_arr, as_bytes, &len, exit_code_out);
-    void *out = as_bytes ? pion_bytes_from_ptr(buf, (int64_t)len)
-                         : pion_str_from_cstr(buf ? buf : "", (int64_t)len);
-    free(buf);
+    if (exit_code_out) *exit_code_out = -1;
+    PionStrBuf *sb = NULL;
+#ifdef _WIN32
+    PionArray *arr = (PionArray *)argv_arr;
+    char *cmdline = (arr && arr->len > 0) ? pion_win_build_cmdline(arr) : NULL;
+    if (cmdline) {
+        SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
+        HANDLE rd = NULL, wr = NULL;
+        AcquireSRWLockExclusive(&g_pion_spawn_lock);
+        BOOL ok = CreatePipe(&rd, &wr, &sa, 0);
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof(pi));
+        if (ok) {
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            HANDLE nul_h = as_bytes
+                ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+                : INVALID_HANDLE_VALUE;
+            STARTUPINFOA si;
+            memset(&si, 0, sizeof(si));
+            si.cb = (DWORD)sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = wr;
+            si.hStdError = (as_bytes && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
+            ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+            CloseHandle(wr);
+            if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
+        }
+        ReleaseSRWLockExclusive(&g_pion_spawn_lock);
+        free(cmdline);
+        if (ok) {
+            sb = (PionStrBuf *)pion_strbuf_new(4096);
+            for (;;) {
+                pion_strbuf_reserve(sb, 4096);
+                size_t avail = (size_t)(sb->cap - sb->len - 1);
+                DWORD chunk = avail > 0x7fffffffu ? 0x7fffffffu : (DWORD)avail;
+                DWORD n = 0;
+                if (!ReadFile(rd, sb->data + sb->len, chunk, &n, NULL) || n == 0) break;
+                sb->len += (int64_t)n;
+                sb->data[sb->len] = '\0';
+            }
+            CloseHandle(rd);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD code = 1;
+            (void)GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            if (exit_code_out) *exit_code_out = (int32_t)code;
+        } else if (rd) {
+            CloseHandle(rd);
+            if (exit_code_out) *exit_code_out = 127;
+        }
+    }
+#elif PION_NO_SPAWN
+    (void)argv_arr;
+    errno = ENOSYS;
+#else
+    char **argv = pion_posix_build_argv((PionArray *)argv_arr);
+    posix_spawn_file_actions_t actions;
+    if (argv && posix_spawn_file_actions_init(&actions) == 0) {
+        int pfd[2];
+        pid_t pid = 0;
+        int rc = -1;
+        PION_SPAWN_LOCK();
+#ifdef __linux__
+        int prc = pipe2(pfd, O_CLOEXEC);
+#else
+        int prc = pipe(pfd);
+        if (prc == 0) {
+            for (int i = 0; i < 2; i++) (void)fcntl(pfd[i], F_SETFD, FD_CLOEXEC);
+        }
+#endif
+        if (prc == 0) {
+            (void)posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+            if (as_bytes) {
+                (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+            }
+            rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+        }
+        PION_SPAWN_UNLOCK();
+        posix_spawn_file_actions_destroy(&actions);
+        if (prc == 0) {
+            close(pfd[1]);
+            if (rc == 0) {
+                sb = (PionStrBuf *)pion_strbuf_new(4096);
+                for (;;) {
+                    pion_strbuf_reserve(sb, 4096);
+                    ssize_t n = read(pfd[0], sb->data + sb->len, (size_t)(sb->cap - sb->len - 1));
+                    if (n > 0) {
+                        sb->len += (int64_t)n;
+                        sb->data[sb->len] = '\0';
+                    } else if (n == 0 || errno != EINTR) {
+                        break;
+                    }
+                }
+                close(pfd[0]);
+                int32_t code = pion_posix_wait_pid(pid);
+                if (exit_code_out) *exit_code_out = code;
+            } else {
+                close(pfd[0]);
+                if (exit_code_out) *exit_code_out = 127;
+            }
+        }
+    }
+    free(argv);
+#endif
+    void *out = as_bytes ? pion_strbuf_take_bytes(sb) : pion_strbuf_to_str(sb);
+    if (sb) pion_rc_dec(sb);
     return out;
 }
 
@@ -4506,12 +4449,12 @@ PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
         sha256_transform(st, tail + b);
     }
 
-    static const char hex[] = "0123456789abcdef";
-    char out[64];
+    PionString *out = pion_str_alloc_checked(64);
     for (int i = 0; i < 64; i++) {
-        out[i] = hex[(st[i >> 3] >> (28 - (i & 7) * 4)) & 0xFu];
+        uint32_t d = (st[i >> 3] >> (28 - (i & 7) * 4)) & 0xFu;
+        out->data[i] = (char)(d < 10u ? '0' + d : 'a' - 10u + d);
     }
-    return pion_str_from_cstr(out, 64);
+    return out;
 }
 
 /* ============================================================================
@@ -4619,24 +4562,32 @@ PION_IO_FN static int pion_parse_ipv4_addr(void *host_str, int32_t port, int all
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
-static PION_NOINLINE PION_IO_FN int32_t pion_tcp_listen_impl(void *host_str, int32_t port, int reuse_port) {
+static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32_t port, int mode) {
+    /* mode: 0 = listen, 1 = listen_reuse, 2 = connect */
     pion_net_init();
-    if (port < 0 || port > 65535) return -1;
+    if (port < (mode == 2 ? 1 : 0) || port > 65535) return -1;
     struct sockaddr_in addr;
-    if (!pion_parse_ipv4_addr(host_str, port, 1, &addr)) return -1;
+    if (!pion_parse_ipv4_addr(host_str, port, mode != 2, &addr)) return -1;
     SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == INVALID_SOCKET) return -1;
-    int yes = 1;
-    if (reuse_port) {
-        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, (int)sizeof(yes));
+    int ok;
+    if (mode == 2) {
+        int rc;
+        do {
+            rc = connect(s, (struct sockaddr *)&addr, (int)sizeof(addr));
+        } while (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+        ok = (rc == 0);
     } else {
-        (void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&yes, (int)sizeof(yes));
+        int yes = 1;
+        (void)setsockopt(s, SOL_SOCKET, mode ? SO_REUSEADDR : SO_EXCLUSIVEADDRUSE,
+                         (const char *)&yes, (int)sizeof(yes));
+        ok = (bind(s, (struct sockaddr *)&addr, (int)sizeof(addr)) == 0 && listen(s, 1024) == 0);
     }
-    if (bind(s, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0 ||
-        listen(s, 1024) != 0) {
+    if (!ok) {
         int werr = WSAGetLastError();
         closesocket(s);
-        errno = (werr == WSAEADDRINUSE || werr == WSAEACCES) ? EADDRINUSE : EIO;
+        errno = mode == 2 ? ECONNREFUSED
+              : (werr == WSAEADDRINUSE || werr == WSAEACCES) ? EADDRINUSE : EIO;
         return -1;
     }
     return (int32_t)s;
@@ -4644,12 +4595,12 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_listen_impl(void *host_str, int
 
 PION_IO_FN int32_t pion_tcp_listen(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    return pion_tcp_listen_impl(host_str, port, 0);
+    return pion_tcp_open_impl(host_str, port, 0);
 }
 
 PION_IO_FN int32_t pion_tcp_listen_reuse(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    return pion_tcp_listen_impl(host_str, port, 1);
+    return pion_tcp_open_impl(host_str, port, 1);
 }
 
 PION_IO_FN int32_t pion_tcp_local_port(void *w_ptr, int32_t fd) {
@@ -4674,22 +4625,7 @@ PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
 
 PION_IO_FN int32_t pion_tcp_connect(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    pion_net_init();
-    if (port <= 0 || port > 65535) return -1;
-    struct sockaddr_in addr;
-    if (!pion_parse_ipv4_addr(host_str, port, 0, &addr)) return -1;
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return -1;
-    int rc;
-    do {
-        rc = connect(s, (struct sockaddr *)&addr, (int)sizeof(addr));
-    } while (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
-    if (rc != 0) {
-        closesocket(s);
-        errno = ECONNREFUSED;
-        return -1;
-    }
-    return (int32_t)s;
+    return pion_tcp_open_impl(host_str, port, 2);
 }
 
 PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
@@ -4697,15 +4633,14 @@ PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
     if (fd < 0) return pion_empty_str();
     size_t cap = max_bytes <= 0 ? 4096u : (size_t)max_bytes;
     if (cap > (size_t)(4 * 1024 * 1024)) cap = (size_t)(4 * 1024 * 1024);
-    char stack_buf[4096];
-    char *buf = cap <= sizeof(stack_buf) ? stack_buf : (char *)malloc(cap);
+    char *buf = (char *)malloc(cap);
     if (!buf) return pion_empty_str();
     int n;
     do {
         n = recv(pion_to_sock(fd), buf, (int)cap, 0);
     } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
     void *out = pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
-    if (buf != stack_buf) free(buf);
+    free(buf);
     return out;
 }
 
@@ -5061,22 +4996,30 @@ static PION_NOINLINE PION_IO_FN int pion_parse_ipv4_addr(void *host_str, int32_t
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
-static PION_NOINLINE PION_IO_FN int32_t pion_tcp_listen_impl(void *host_str, int32_t port, int reuse_port) {
+static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32_t port, int mode) {
+    /* mode: 0 = listen, 1 = listen_reuse, 2 = connect */
     pthread_once(&g_sigpipe_once, pion_ignore_sigpipe_init);
-    if (port < 0 || port > 65535) return -1;
+    if (port < (mode == 2 ? 1 : 0) || port > 65535) return -1;
     struct sockaddr_in addr;
-    if (!pion_parse_ipv4_addr(host_str, port, 1, &addr)) return -1;
+    if (!pion_parse_ipv4_addr(host_str, port, mode != 2, &addr)) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    int yes = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes));
+    int ok;
+    if (mode == 2) {
+        int rc;
+        do {
+            rc = connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+        } while (rc < 0 && errno == EINTR);
+        ok = (rc == 0);
+    } else {
+        int yes = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes));
 #ifdef SO_REUSEPORT
-    if (reuse_port) (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, (socklen_t)sizeof(yes));
-#else
-    (void)reuse_port;
+        if (mode == 1) (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, (socklen_t)sizeof(yes));
 #endif
-    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0 ||
-        listen(fd, 1024) != 0) {
+        ok = (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == 0 && listen(fd, 1024) == 0);
+    }
+    if (!ok) {
         int saved = errno;
         close(fd);
         errno = saved;
@@ -5087,12 +5030,12 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_listen_impl(void *host_str, int
 
 PION_IO_FN int32_t pion_tcp_listen(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    return pion_tcp_listen_impl(host_str, port, 0);
+    return pion_tcp_open_impl(host_str, port, 0);
 }
 
 PION_IO_FN int32_t pion_tcp_listen_reuse(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    return pion_tcp_listen_impl(host_str, port, 1);
+    return pion_tcp_open_impl(host_str, port, 1);
 }
 
 PION_IO_FN int32_t pion_tcp_local_port(void *w_ptr, int32_t fd) {
@@ -5117,23 +5060,7 @@ PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
 
 PION_IO_FN int32_t pion_tcp_connect(void *w_ptr, void *host_str, int32_t port) {
     (void)w_ptr;
-    pthread_once(&g_sigpipe_once, pion_ignore_sigpipe_init);
-    if (port <= 0 || port > 65535) return -1;
-    struct sockaddr_in addr;
-    if (!pion_parse_ipv4_addr(host_str, port, 0, &addr)) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int rc;
-    do {
-        rc = connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
-    } while (rc < 0 && errno == EINTR);
-    if (rc != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return (int32_t)fd;
+    return pion_tcp_open_impl(host_str, port, 2);
 }
 
 PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
@@ -5141,15 +5068,14 @@ PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
     if (fd < 0) return pion_empty_str();
     size_t cap = max_bytes <= 0 ? 4096u : (size_t)max_bytes;
     if (cap > (size_t)(4 * 1024 * 1024)) cap = (size_t)(4 * 1024 * 1024);
-    char stack_buf[4096];
-    char *buf = cap <= sizeof(stack_buf) ? stack_buf : (char *)malloc(cap);
+    char *buf = (char *)malloc(cap);
     if (!buf) return pion_empty_str();
     ssize_t n;
     do {
         n = recv(fd, buf, cap, 0);
     } while (n < 0 && errno == EINTR);
     void *out = pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
-    if (buf != stack_buf) free(buf);
+    free(buf);
     return out;
 }
 
@@ -5202,16 +5128,20 @@ PION_IO_FN int32_t pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable
     return fd >= 0 && pion_fd_set_nonblock(fd, enable != 0);
 }
 
+static PION_NOINLINE PION_IO_FN int pion_sock_setup_nb(int fd, int nodelay) {
+    int yes = 1;
+    if (nodelay) (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
+#endif
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return pion_fd_set_nonblock(fd, 1);
+}
+
 PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
     int cfd = (int)pion_tcp_accept(w_ptr, listen_fd);
     if (cfd < 0) return listen_fd >= 0 && (pion_io_would_block() || errno == ECONNABORTED) ? PION_IO_AGAIN : -1;
-    int yes = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
-#ifdef SO_NOSIGPIPE
-    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
-#endif
-    (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-    if (!pion_fd_set_nonblock(cfd, 1)) {
+    if (!pion_sock_setup_nb(cfd, 1)) {
         close(cfd);
         return -1;
     }
@@ -5281,7 +5211,6 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
     if (pfd < 0 || fd < 0 || op < 1 || op > 3) return 0;
 #if defined(__APPLE__)
     struct kevent ch[2];
-    struct kevent res[2];
     for (int i = 0; i < 2; i++) {
         int16_t filt = i == 0 ? EVFILT_READ : EVFILT_WRITE;
         int on = (events & (i == 0 ? PION_EV_READ : PION_EV_WRITE)) != 0;
@@ -5290,13 +5219,13 @@ PION_IO_FN int32_t pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t f
     }
     int n;
     do {
-        n = kevent(pfd, ch, 2, res, 2, NULL);
+        n = kevent(pfd, ch, 2, ch, 2, NULL);
     } while (n < 0 && errno == EINTR);
     if (n < 0) return 0;
     for (int i = 0; i < n; i++) {
-        if ((res[i].flags & EV_ERROR) && res[i].data != 0 &&
-            !(op == 3 && res[i].data == ENOENT)) {
-            errno = (int)res[i].data;
+        if ((ch[i].flags & EV_ERROR) && ch[i].data != 0 &&
+            !(op == 3 && ch[i].data == ENOENT)) {
+            errno = (int)ch[i].data;
             return 0;
         }
     }
@@ -5325,9 +5254,6 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
     if (pfd < 0 || !out_fds || !out_events) return -1;
     int cap = max_events <= 0 || max_events > PION_POLL_MAX ? PION_POLL_MAX : (int)max_events;
 #if defined(__APPLE__)
-    int fds[PION_POLL_MAX];
-    int masks[PION_POLL_MAX];
-    int m = 0;
     struct kevent evs[PION_POLL_MAX];
     struct timespec ts;
     ts.tv_sec = (time_t)(timeout_ms / 1000);
@@ -5337,21 +5263,20 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
         n = kevent(pfd, NULL, 0, evs, cap, timeout_ms < 0 ? NULL : &ts);
     } while (n < 0 && errno == EINTR);
     if (n < 0) return -1;
+    int64_t m = 0;
     for (int i = 0; i < n; i++) {
-        int fd = (int)evs[i].ident;
-        int mask = evs[i].filter == EVFILT_READ ? PION_EV_READ : PION_EV_WRITE;
+        int64_t fd = (int64_t)(int)evs[i].ident;
+        int64_t mask = evs[i].filter == EVFILT_READ ? PION_EV_READ : PION_EV_WRITE;
         if (evs[i].flags & (EV_EOF | EV_ERROR)) mask |= PION_EV_ERR;
-        int j = 0;
-        while (j < m && fds[j] != fd) j++;
+        int64_t j = 0;
+        while (j < m && pion_arr_get(out_fds, j) != fd) j++;
         if (j == m) {
-            fds[m] = fd;
-            masks[m++] = 0;
+            pion_arr_push(out_fds, fd);
+            pion_arr_push(out_events, mask);
+            m++;
+        } else {
+            pion_arr_set(out_events, j, pion_arr_get(out_events, j) | mask);
         }
-        masks[j] |= mask;
-    }
-    for (int i = 0; i < m; i++) {
-        pion_arr_push(out_fds, (int64_t)fds[i]);
-        pion_arr_push(out_events, (int64_t)masks[i]);
     }
     return (int32_t)m;
 #elif defined(__linux__)
@@ -5396,13 +5321,8 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
      * AF_UNIX socketpair accepts both filters (unlike a pipe read end). */
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0) return -1;
-    int yes = 1;
     for (int i = 0; i < 2; i++) {
-        (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-        (void)setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
-#endif
-        if (!pion_fd_set_nonblock(fds[i], 1)) {
+        if (!pion_sock_setup_nb(fds[i], 0)) {
             close(fds[0]);
             close(fds[1]);
             return -1;
