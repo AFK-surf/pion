@@ -183,20 +183,7 @@ uname -a
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
 
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="
-"$CC" -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-  -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-rm -f "$OUT_DIR/libpionrt.a"
-ar rcsD "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
-LIB_SIZE="$(wc -c < "$OUT_DIR/libpionrt.a" | tr -d ' ')"
-echo "Windows x86_64 libpionrt.a size: ${LIB_SIZE} bytes"
-if [ "$LIB_SIZE" -ge 65536 ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds 64 KB budget" >&2
-  exit 1
-fi
-"$CC" -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-  -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
-rm -f "$OUT_DIR/libpionrt_cli.a"
-ar rcsD "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 
 # test_rt only depends on libpionrt.a: overlap it with the Stage 0 bootstrap below.
 bg_start "$TMP_DIR/test_rt.log" sh -euc '

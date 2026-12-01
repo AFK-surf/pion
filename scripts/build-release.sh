@@ -11,7 +11,6 @@ set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
-RT_DIR="$ROOT_DIR/runtime"
 mkdir -p "$OUT_DIR"
 
 TMP_DIR=$(mktemp -d)
@@ -21,7 +20,6 @@ UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 EXE=""
 LINK_LIBS="-lm -lpthread"
-STRIP_CMD="strip --strip-unneeded"
 SEED_OBJ=0          # 1: `qbe --obj` emits ELF64 directly (no `as`)
 SEED_ASFLAGS=""
 STAGE1_TARGET=""    # PION_TARGET for the seed-driven stage 1 (seeds may predate host auto-detection)
@@ -29,41 +27,20 @@ STAGE1_SPLIT_LINK=0 # 1: the seed's driver cannot link this host, link stage 1 h
 case "$UNAME_S:$UNAME_M" in
   Darwin:arm64)
     CC="${CC:-clang}"
-    RT_FLAGS="-O2 -fno-asynchronous-unwind-tables"
-    for _rt_flag in -mno-outline -fno-jump-tables; do
-      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
-        RT_FLAGS="$RT_FLAGS $_rt_flag"
-      fi
-    done
-    STRIP_CMD="strip -x"
     QBE_TARGET="arm64_apple"
     ;;
   Linux:x86_64)
     CC="${CC:-cc}"
-    RT_FLAGS="-O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
-    for _rt_flag in -fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1; do
-      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
-        RT_FLAGS="$RT_FLAGS $_rt_flag"
-      fi
-    done
     QBE_TARGET="amd64_sysv"
     SEED_OBJ=1
     ;;
   Linux:aarch64|Linux:arm64)
     CC="${CC:-cc}"
-    RT_FLAGS="-Os -mbranch-protection=none -fno-stack-protector -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
-    for _rt_flag in -fno-semantic-interposition -fno-jump-tables; do
-      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
-        RT_FLAGS="$RT_FLAGS $_rt_flag"
-      fi
-    done
     QBE_TARGET="arm64"
     STAGE1_TARGET="arm64"
     ;;
   MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
     CC="${CC:-gcc}"
-    RT_FLAGS="-O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
-    STRIP_CMD=""
     QBE_TARGET="amd64_win"
     EXE=".exe"
     LINK_LIBS="-lm -lws2_32 -Wl,--stack,16777216"
@@ -90,31 +67,9 @@ echo "=== [1/5] QBE ($QBE_TARGET) ==="
 "$CC" --version | head -n 1
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$QBE"
 
-echo "=== [2/5] libpionrt.a / libpionrt_cli.a ($RT_FLAGS) ==="
-# shellcheck disable=SC2086
-"$CC" -std=c11 $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-if [ -n "$STRIP_CMD" ]; then
-  $STRIP_CMD "$OUT_DIR/pion_rt.o"
-fi
-pion_ar() {
-  if [ "$(uname -s)" = "Darwin" ]; then
-    ZERO_AR_DATE=1 ar rcs "$@"
-  else
-    ar rcsD "$@"
-  fi
-}
-rm -f "$RT_LIB"
-pion_ar "$RT_LIB" "$OUT_DIR/pion_rt.o"
+echo "=== [2/5] libpionrt.a / libpionrt_cli.a ==="
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 LIB_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
-echo "libpionrt.a: ${LIB_SIZE} bytes"
-if [ "$LIB_SIZE" -ge 65536 ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds the 64 KB budget (65536 bytes)" >&2
-  exit 1
-fi
-# shellcheck disable=SC2086
-"$CC" -std=c11 $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
-rm -f "$RT_CLI_LIB"
-pion_ar "$RT_CLI_LIB" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
 
 echo "=== [3/5] Seed: bootstrap/pionc-seed.ssa.gz -> pionc_seed$EXE ==="
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
