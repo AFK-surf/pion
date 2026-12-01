@@ -2796,36 +2796,40 @@ static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
 }
 #endif
 
-static PION_MINSIZE void pion_scope_join_list(PionScopeNode *list) {
-    while (list) {
-        PionScopeNode *next = list->next;
-#ifdef _WIN32
-        WaitForSingleObject(list->th, INFINITE);
-        CloseHandle(list->th);
-#else
-        pthread_join(list->th, NULL);
-#endif
-        free(list);
-        list = next;
-    }
-}
-
-static PION_MINSIZE void pion_scope_reap_done(PionScope *s) {
+static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
     PionScopeNode *reap = NULL;
     pion_mu_lock(&s->mu);
-    PionScopeNode **pp = &s->head;
-    while (*pp) {
-        PionScopeNode *cur = *pp;
-        if (atomic_load_explicit(&cur->done, memory_order_acquire)) {
-            *pp = cur->next;
-            cur->next = reap;
-            reap = cur;
-        } else {
-            pp = &cur->next;
+    if (all) {
+        reap = s->head;
+        s->head = NULL;
+    } else {
+        PionScopeNode **pp = &s->head;
+        while (*pp) {
+            PionScopeNode *cur = *pp;
+            if (atomic_load_explicit(&cur->done, memory_order_acquire)) {
+                *pp = cur->next;
+                cur->next = reap;
+                reap = cur;
+            } else {
+                pp = &cur->next;
+            }
         }
     }
     pion_mu_unlock(&s->mu);
-    pion_scope_join_list(reap);
+    int reaped = 0;
+    while (reap) {
+        PionScopeNode *next = reap->next;
+#ifdef _WIN32
+        WaitForSingleObject(reap->th, INFINITE);
+        CloseHandle(reap->th);
+#else
+        pthread_join(reap->th, NULL);
+#endif
+        free(reap);
+        reap = next;
+        reaped = 1;
+    }
+    return reaped;
 }
 
 PION_MINSIZE static void pion_scope_drop(void *payload) {
@@ -2846,7 +2850,7 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
     if (!s || !fn) PION_FAIL(spawn);
     /* Reap already-finished worker threads before launching a new one so long-lived
      * daemon scopes hold O(concurrent_live_threads) handles and memory. */
-    pion_scope_reap_done(s);
+    (void)pion_scope_reap_pass(s, 0);
     if (env) {
         pion_rc_freeze(env);
         pion_rc_inc(env);
@@ -2893,14 +2897,7 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
 PION_MINSIZE void pion_scope_end(void *scope_ptr) {
     PionScope *s = (PionScope *)scope_ptr;
     if (!s) return;
-    for (;;) {
-        pion_mu_lock(&s->mu);
-        PionScopeNode *batch = s->head;
-        s->head = NULL;
-        pion_mu_unlock(&s->mu);
-        if (!batch) break;
-        pion_scope_join_list(batch);
-    }
+    while (pion_scope_reap_pass(s, 1)) {}
     pion_rc_dec(s);
 }
 
@@ -3009,57 +3006,45 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
                 c->recv_waiters--;
             }
         } else if (timeout_ms > 0) {
-            int64_t ms = timeout_ms > 315360000000LL ? 315360000000LL : timeout_ms;
+            uint64_t rem_us = (uint64_t)timeout_ms > (UINT64_MAX / 1000ULL)
+                ? UINT64_MAX : (uint64_t)timeout_ms * 1000ULL;
+            int64_t prev_us = pion_clock_monotonic_us();
+            while (c->count == 0 && !c->closed && rem_us > 0) {
+                /* Wait in <= 2^31-1 ms chunks so Windows DWORD and POSIX timespec
+                 * never overflow or exit prematurely on multi-week timeouts. */
+                uint64_t chunk_us = rem_us > 2147483647000ULL ? 2147483647000ULL : rem_us;
+                c->recv_waiters++;
 #ifdef _WIN32
-            ULONGLONG end_ms = GetTickCount64() + (ULONGLONG)ms;
-            while (c->count == 0 && !c->closed) {
-                ULONGLONG now = GetTickCount64();
-                if (now >= end_ms) break;
-                ULONGLONG rem = end_ms - now;
-                DWORD dw = rem > 0x7FFFFFFFULL ? 0x7FFFFFFFU : (DWORD)rem;
-                c->recv_waiters++;
-                BOOL ok = SleepConditionVariableSRW(&c->not_empty, &c->mu, dw, 0);
-                c->recv_waiters--;
-                if (!ok && GetLastError() == ERROR_TIMEOUT) break;
-            }
+                DWORD dw = (DWORD)((chunk_us + 999ULL) / 1000ULL);
+                if (dw == 0) dw = 1;
+                (void)SleepConditionVariableSRW(&c->not_empty, &c->mu, dw, 0);
 #elif defined(__APPLE__)
-            struct timespec now_ts;
-            clock_gettime(CLOCK_MONOTONIC, &now_ts);
-            uint64_t end_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL +
-                              (uint64_t)now_ts.tv_nsec + (uint64_t)ms * 1000000ULL;
-            while (c->count == 0 && !c->closed) {
-                clock_gettime(CLOCK_MONOTONIC, &now_ts);
-                uint64_t cur_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
-                if (cur_ns >= end_ns) break;
-                uint64_t rem = end_ns - cur_ns;
                 struct timespec rel;
-                rel.tv_sec = (time_t)(rem / 1000000000ULL);
-                rel.tv_nsec = (long)(rem % 1000000000ULL);
-                c->recv_waiters++;
-                int rc = pthread_cond_timedwait_relative_np(&c->not_empty, &c->mu, &rel);
-                c->recv_waiters--;
-                if (rc == ETIMEDOUT) break;
-            }
+                rel.tv_sec = (time_t)(chunk_us / 1000000ULL);
+                rel.tv_nsec = (long)((chunk_us % 1000000ULL) * 1000ULL);
+                (void)pthread_cond_timedwait_relative_np(&c->not_empty, &c->mu, &rel);
 #else
-            struct timespec dl;
+                struct timespec dl;
 #if defined(__linux__)
-            clock_gettime(CLOCK_MONOTONIC, &dl);
+                clock_gettime(CLOCK_MONOTONIC, &dl);
 #else
-            clock_gettime(CLOCK_REALTIME, &dl);
+                clock_gettime(CLOCK_REALTIME, &dl);
 #endif
-            dl.tv_sec += (time_t)(ms / 1000);
-            dl.tv_nsec += (long)(ms % 1000) * 1000000L;
-            if (dl.tv_nsec >= 1000000000L) {
-                dl.tv_sec += 1;
-                dl.tv_nsec -= 1000000000L;
-            }
-            while (c->count == 0 && !c->closed) {
-                c->recv_waiters++;
-                int rc = pthread_cond_timedwait(&c->not_empty, &c->mu, &dl);
+                dl.tv_sec += (time_t)(chunk_us / 1000000ULL);
+                dl.tv_nsec += (long)((chunk_us % 1000000ULL) * 1000ULL);
+                if (dl.tv_nsec >= 1000000000L) {
+                    dl.tv_sec += 1;
+                    dl.tv_nsec -= 1000000000L;
+                }
+                (void)pthread_cond_timedwait(&c->not_empty, &c->mu, &dl);
+#endif
                 c->recv_waiters--;
-                if (rc == ETIMEDOUT) break;
+                int64_t now_us = pion_clock_monotonic_us();
+                uint64_t dt = now_us > prev_us ? (uint64_t)(now_us - prev_us) : 0ULL;
+                prev_us = now_us;
+                if (dt >= rem_us) break;
+                rem_us -= dt;
             }
-#endif
         }
     }
     if (__builtin_expect(c->count == 0, 0)) {
@@ -4956,7 +4941,14 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
     }
     SOCKET rfd = accept(lfd, NULL, NULL);
     closesocket(lfd);
-    if (rfd == INVALID_SOCKET || (uint64_t)rfd > 0x7FFFFFFFULL || (uint64_t)wfd > 0x7FFFFFFFULL) {
+    struct sockaddr_in wlocal, rpeer;
+    int wlen = (int)sizeof(wlocal), rlen = (int)sizeof(rpeer);
+    if (rfd == INVALID_SOCKET || (uint64_t)rfd > 0x7FFFFFFFULL || (uint64_t)wfd > 0x7FFFFFFFULL ||
+        getsockname(wfd, (struct sockaddr *)&wlocal, &wlen) != 0 ||
+        getpeername(rfd, (struct sockaddr *)&rpeer, &rlen) != 0 ||
+        wlocal.sin_family != AF_INET || rpeer.sin_family != AF_INET ||
+        wlocal.sin_addr.s_addr != rpeer.sin_addr.s_addr ||
+        wlocal.sin_port != rpeer.sin_port) {
         if (rfd != INVALID_SOCKET) closesocket(rfd);
         closesocket(wfd);
         return -1;

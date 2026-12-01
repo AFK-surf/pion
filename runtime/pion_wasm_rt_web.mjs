@@ -854,9 +854,28 @@ export function createPionRuntime(opts = {}) {
     if (!c || !c.queue.length) { if (op) { sync(); s64(op, 0n); } return 0; }
     const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
   }
-  function pion_chan_recv_timeout(ch, _ms, outP) {
+  const wasmSleepBuf = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  function pion_wasm_wait_ms(ms) {
+    let rem = ms;
+    while (rem > 0) {
+      const chunk = rem > 2147483647 ? 2147483647 : rem;
+      if (wasmSleepBuf && typeof Atomics === "object" && typeof Atomics.wait === "function") {
+        try { Atomics.wait(wasmSleepBuf, 0, 0, chunk); rem -= chunk; continue; } catch (_) {}
+      }
+      const end = performance.now() + chunk;
+      while (performance.now() < end) {}
+      rem -= chunk;
+    }
+  }
+  function pion_chan_recv_timeout(ch, timeoutMs, outP) {
     const c = channels.get(pNum(ch)), op = pNum(outP);
-    if (!c || !c.queue.length) { if (op) { sync(); s64(op, 0n); } return (!c || c.closed) ? 0 : -1; }
+    if (!c || !c.queue.length) {
+      if (op) { sync(); s64(op, 0n); }
+      if (!c || c.closed) return 0;
+      const ms = Number(timeoutMs);
+      if (ms > 0) pion_wasm_wait_ms(ms);
+      return -1;
+    }
     const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
   }
   function pion_chan_close(ch) { const c = channels.get(pNum(ch)); if (c) c.closed = true; }
@@ -992,6 +1011,11 @@ export function createPionRuntime(opts = {}) {
       pion_map_get, pion_map_try_get, pion_map_remove, pion_map_clear, pion_map_copy, pion_map_keys,
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
       pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
+      pion_tcp_shutdown_write: () => -1,
+      pion_poll_wakeup_open: () => -1n,
+      pion_poll_wakeup_signal: () => 0,
+      pion_poll_wakeup_drain: () => -1,
+      pion_poll_wakeup_close: () => {},
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
       pion_world_init: () => pion_alloc(16, TAG_WORLD, 0n),

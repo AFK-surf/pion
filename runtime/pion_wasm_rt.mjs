@@ -2518,12 +2518,32 @@ export function createPionRuntime(options = {}) {
     if (op) { syncViews(); dv.setBigInt64(op, v, true); }
     return 1;
   }
-  function pion_chan_recv_timeout(ch, _timeoutMs, outValPtr) {
+  const wasmSleepBuf = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  function pion_wasm_wait_ms(ms) {
+    let rem = ms;
+    while (rem > 0) {
+      const chunk = rem > 2147483647 ? 2147483647 : rem;
+      if (wasmSleepBuf && typeof Atomics === "object" && typeof Atomics.wait === "function") {
+        try {
+          Atomics.wait(wasmSleepBuf, 0, 0, chunk);
+          rem -= chunk;
+          continue;
+        } catch (_) {}
+      }
+      const end = performance.now() + chunk;
+      while (performance.now() < end) {}
+      rem -= chunk;
+    }
+  }
+  function pion_chan_recv_timeout(ch, timeoutMs, outValPtr) {
     const c = channels.get(pNum(ch));
     const op = pNum(outValPtr);
     if (!c || c.queue.length === 0) {
       if (op) { syncViews(); dv.setBigInt64(op, 0n, true); }
-      return (!c || c.closed) ? 0 : -1;
+      if (!c || c.closed) return 0;
+      const ms = Number(timeoutMs);
+      if (ms > 0) pion_wasm_wait_ms(ms);
+      return -1;
     }
     const v = c.queue.shift();
     if (op) { syncViews(); dv.setBigInt64(op, v, true); }
@@ -2956,6 +2976,11 @@ export function createPionRuntime(options = {}) {
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
       pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
+      pion_tcp_shutdown_write: () => -1,
+      pion_poll_wakeup_open: () => -1n,
+      pion_poll_wakeup_signal: () => 0,
+      pion_poll_wakeup_drain: () => -1,
+      pion_poll_wakeup_close: () => {},
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
 
