@@ -1850,9 +1850,45 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
     stage_b_audit_final_sort_keys_with_deps(gen_files, symtab.dep_method_names, ctx.diags)
   }
 
+  // `Array[String]::sort()` / `FixedArray[String]::sort()` -> `mbt_compat::*_sort_string`: Pion's built-in
+  // sort type-checks on strings (byte order), so no Stage B diagnostic routes it; use the final query types.
+  let mut str_sort_changed = false
+  if run_probes {
+    let mut has_sort = false
+    for gf in gen_files {
+      if str_has(gf.content, ".sort()") {
+        has_sort = true
+        break
+      }
+    }
+    if has_sort {
+      if !final_pkg_qt.ok {
+        let qt_batch : Array[(String, String)] = []
+        for gf in gen_files {
+          qt_batch.push((gf.rel_path, gf.content))
+        }
+        let qt_raw = query_types_cb(qt_batch)
+        if qt_raw.length() > 0 {
+          let parsed_qt = parse_pkg_query_types_json(qt_raw)
+          if parsed_qt.ok {
+            final_pkg_qt = parsed_qt
+          }
+        }
+      }
+      let (ss_files, ss_changed) = stage_b_lower_string_sorts(gen_files, final_pkg_qt)
+      if ss_changed {
+        gen_files = ss_files
+        str_sort_changed = true
+        // The query types describe the files before the rewrite: re-query before any later byte-offset lookup.
+        final_pkg_qt = empty_pkg_query_types()
+      }
+    }
+  }
+
   // Pure `MapKey` lookup lowering before final ABI summary export (also covers packages whose
   // Stage A output already had 0 `pionc check` errors so upstream helpers export `unknown: false`).
   if run_probes {
+    let mut lk_changed = false
     let mut has_map_lk = false
     for gf in gen_files {
       if str_has(gf.content, ".get(") || str_has(gf.content, ".contains(") {
@@ -1875,7 +1911,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
         }
       }
       if final_pkg_qt.ok {
-        let (lk_files, lk_changed) = stage_b_lower_pure_mapkey_lookups_with_rets(
+        let (lk_files, lk_changed1) = stage_b_lower_pure_mapkey_lookups_with_rets(
           gen_files,
           final_pkg_qt,
           symtab.dep_method_names,
@@ -1883,44 +1919,47 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
           cross_pkg_mut_ctx,
           dep_fn_ret_types,
         )
-        if lk_changed {
+        if lk_changed1 {
           gen_files = lk_files
-          let recheck_batch : Array[(String, String)] = []
-          for gf in gen_files {
-            recheck_batch.push((gf.rel_path, gf.content))
-          }
-          let recheck_raw = query_types_cb(recheck_batch)
-          let check_raw = if recheck_raw.length() > 0 {
-            let parsed_qt2 = parse_pkg_query_types_json(recheck_raw)
-            if parsed_qt2.ok {
-              final_pkg_qt = parsed_qt2
-            } else {
-              final_pkg_qt = empty_pkg_query_types()
-            }
-            recheck_raw
-          } else {
-            final_pkg_qt = empty_pkg_query_types()
-            check_fn(recheck_batch)
-          }
-          let pdiags2 = parse_pionc_diagnostics(check_raw)
-          let counts2 : Map[String, Int] = Map()
-          for d in pdiags2 {
-            let c = match counts2.get(d.code) {
-              Some(n) => n + 1
-              None => 1
-            }
-            counts2[d.code] = c
-          }
-          let hist_pairs2 : Array[(String, Int)] = []
-          for k in sorted_map_keys(counts2) {
-            match counts2.get(k) {
-              Some(v) => hist_pairs2.push((k, v))
-              None => ()
-            }
-          }
-          diag_hist = sort_histogram(hist_pairs2)
+          lk_changed = true
         }
       }
+    }
+    if lk_changed || str_sort_changed {
+      let recheck_batch : Array[(String, String)] = []
+      for gf in gen_files {
+        recheck_batch.push((gf.rel_path, gf.content))
+      }
+      let recheck_raw = query_types_cb(recheck_batch)
+      let check_raw = if recheck_raw.length() > 0 {
+        let parsed_qt2 = parse_pkg_query_types_json(recheck_raw)
+        if parsed_qt2.ok {
+          final_pkg_qt = parsed_qt2
+        } else {
+          final_pkg_qt = empty_pkg_query_types()
+        }
+        recheck_raw
+      } else {
+        final_pkg_qt = empty_pkg_query_types()
+        check_fn(recheck_batch)
+      }
+      let pdiags2 = parse_pionc_diagnostics(check_raw)
+      let counts2 : Map[String, Int] = Map()
+      for d in pdiags2 {
+        let c = match counts2.get(d.code) {
+          Some(n) => n + 1
+          None => 1
+        }
+        counts2[d.code] = c
+      }
+      let hist_pairs2 : Array[(String, Int)] = []
+      for k in sorted_map_keys(counts2) {
+        match counts2.get(k) {
+          Some(v) => hist_pairs2.push((k, v))
+          None => ()
+        }
+      }
+      diag_hist = sort_histogram(hist_pairs2)
     }
   }
 

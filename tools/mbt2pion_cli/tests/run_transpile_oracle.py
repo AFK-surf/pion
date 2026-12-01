@@ -16,6 +16,8 @@ Takes ONE public-safe MoonBit source package (`oracle_lib.mbt`) covering:
   - `Ctor(_, ..)` constructor rest pattern
   - `#derive(Eq)` struct containing `Option[Int]` and `Array[Int]`
   - `SourceLoc` across two distinct call sites
+  - `SourceLoc` spans `line:col-end_line:end_col` (columns in scalars), `Array[String]::sort`
+    order, and map / Json object `is` patterns
 
 Runs the SAME MoonBit source on 3 engines:
   1. `moon`        : `moon run --target wasm-gc` directly on `oracle_lib.mbt`
@@ -111,6 +113,7 @@ CASES = {
     "str_repeat_neg_abort": ("panic:abort", 0),
     "cfor_let_mut_shadowing": ("ok", 4),
     "local_fn_escape_block_end": ("ok", 4),
+    "semantic_align": ("ok", 3),
 }
 
 MOON_TRAPS = {
@@ -454,6 +457,73 @@ pub fn noshadow_wrap_roundtrip(v : Int) -> Int {
     Some(w) => @acme.wrap_get(w)
     None => 0
   }
+}
+
+// Semantic alignment: SourceLoc spans, String sort order, map / Json object `is` patterns
+pub struct LocProbe {
+  n : Int
+}
+
+#callsite(autofill(loc))
+pub fn LocProbe::see(self : LocProbe, s : String, loc~ : SourceLoc) -> String {
+  s + "#" + self.n.to_string() + "@" + loc.to_string()
+}
+
+pub fn loc_span_samples() -> Array[String] {
+  let p = LocProbe::{ n: 1 }
+  let out : Array[String] = []
+  out.push(p.see("m"))
+  let s = "中文字"; out.push(p.see(s))
+  out.push(tag_loc("x"))
+  out.push(  tag_loc(
+    "y",
+  ))
+  out.push("😀" + tag_loc("z"))
+  out.push(LocProbe::see(p, "q"))
+  out
+}
+
+pub fn sorted_strs() -> Array[String] {
+  let xs = ["k9", "alpha", "b", "😀", "！！", "aa", "", "Z", "\u{E000}"]
+  xs.sort()
+  let fs : FixedArray[String] = FixedArray::make(3, "")
+  fs[0] = "ccc"
+  fs[1] = "dd"
+  fs[2] = "e"
+  fs.sort()
+  xs.push(fs[0])
+  xs.push(fs[1])
+  xs.push(fs[2])
+  xs
+}
+
+pub fn json_obj_is_samples() -> Array[String] {
+  let j : Json = { "a": false, "b": 1, "c": "s", "d": { "e": [1, 2] } }
+  let out : Array[String] = []
+  out.push((j is { "a": False, .. }).to_string())
+  out.push((j is { "a": True, .. }).to_string())
+  out.push((j is { "b": Number(1, ..), "c": String("s"), .. }).to_string())
+  out.push((j is { "d": { "e": [_, Number(2, ..)] }, .. }).to_string())
+  out.push((j is { "d": { "e": [_] }, .. }).to_string())
+  out.push((j is { "zz": _, .. }).to_string())
+  out.push((j is { "zz"?: None, .. }).to_string())
+  if j is { "c": String(cs), "a": False, .. } && cs.length() == 1 {
+    out.push("bind " + cs)
+  } else {
+    out.push("nobind")
+  }
+  let m : Map[String, Int] = { "x": 1, "y": 5 }
+  if m is { "x": 1, "y": v, .. } {
+    out.push("map " + v.to_string())
+  } else {
+    out.push("nomap")
+  }
+  out.push((m is { "x": 2, .. }).to_string())
+  let k : Json = { "f": 1.5, "g": -1.5, "i": 2, "n": -3 }
+  out.push((k is { "f": 1.5, "g": -1.5, "i": 2, "n": -3, .. }).to_string())
+  out.push((k is { "f": Number(1.5, ..), "g": Number(-1.5, ..), "i": 2.0, .. }).to_string())
+  out.push((k is { "f": 2.5, .. }).to_string())
+  out
 }
 '''
 
@@ -2440,6 +2510,13 @@ pub fn lfe_defer_is_chain_val_guard(opt : Int?, log : Array[Int]) -> Unit {
 '''
 
 MOON_DRIVER_MBT = r'''
+// `<path>/oracle_lib.mbt:<span>@<module>` -> `<span>` (the path and module differ between engines).
+fn loc_tail(s : String) -> String {
+  let parts = s.split("oracle_lib.mbt:").to_array()
+  let tail = parts[parts.length() - 1].to_string()
+  tail.split("@").to_array()[0].to_string()
+}
+
 fn trace(k : String, v : String) -> Unit {
   println("T \{k}=\{v}")
 }
@@ -3147,6 +3224,19 @@ fn main {
     check("lfe.survives_is", seen[0] && sv == 7)
     check("lfe.defer_val_guard_some", log_some.length() == 3 && log_some[0] == 3 && log_some[1] == 2 && log_some[2] == 1)
     check("lfe.defer_val_guard_none", log_none.length() == 1 && log_none[0] == 1)
+  } else if kase == "semantic_align" {
+    let spans : Array[String] = []
+    for l in loc_span_samples() {
+      spans.push(loc_tail(l))
+    }
+    trace("loc", join_strs(spans))
+    let sorted = sorted_strs()
+    trace("sorted", join_strs(sorted))
+    let js = json_obj_is_samples()
+    trace("json", join_strs(js))
+    check("align.loc", spans.length() == 6 && spans[0] != spans[1] && spans[2] != spans[3])
+    check("align.sort", sorted[0] == "" && sorted[1] == "Z" && sorted[8] == "alpha" && sorted[9] == "e" && sorted[11] == "ccc")
+    check("align.json", join_strs(js) == "true|false|true|true|false|false|true|bind s|map 5|false|true|true|false")
   } else {
     abort("unknown case: \{kase}")
   }
@@ -3161,6 +3251,14 @@ import "m12" as m12
 
 fn trace(w : World, k : String, v : String) -> Unit {
   io_println(w, "T " + k + "=" + v)
+}
+
+// `<path>/oracle_lib.mbt:<span>@<module>` -> `<span>` (the path and module differ between engines).
+fn loc_tail(s : String) -> String {
+  let i = s.index_of("oracle_lib.mbt:")
+  let tail = s.slice(i + 15, s.length())
+  let j = tail.index_of("@")
+  if j >= 0 { tail.slice(0, j) } else { tail }
 }
 
 fn check(w : World, id : String, cond : Bool) -> Unit {
@@ -3870,6 +3968,19 @@ pub fn main(w : World) -> Int {
     check(w, "lfe.survives_is", seen[0] && sv == 7)
     check(w, "lfe.defer_val_guard_some", log_some.length() == 3 && log_some[0] == 3 && log_some[1] == 2 && log_some[2] == 1)
     check(w, "lfe.defer_val_guard_none", log_none.length() == 1 && log_none[0] == 1)
+  } else if kase == "semantic_align" {
+    let spans : Array[String] = []
+    for l in loc_span_samples() {
+      spans.push(loc_tail(l))
+    }
+    trace(w, "loc", join_strs(spans))
+    let sorted = sorted_strs()
+    trace(w, "sorted", join_strs(sorted))
+    let js = json_obj_is_samples()
+    trace(w, "json", join_strs(js))
+    check(w, "align.loc", spans.length() == 6 && spans[0] != spans[1] && spans[2] != spans[3])
+    check(w, "align.sort", sorted[0] == "" && sorted[1] == "Z" && sorted[8] == "alpha" && sorted[9] == "e" && sorted[11] == "ccc")
+    check(w, "align.json", join_strs(js) == "true|false|true|true|false|false|true|bind s|map 5|false|true|true|false")
   } else {
     panic("abort: unknown case " + kase)
   }
