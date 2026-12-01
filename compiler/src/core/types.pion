@@ -698,6 +698,11 @@ pub struct TypeChecker {
   trait_names : Array[String]
   impls : Map[String, ImplInfo]
   impl_keys : Array[String]
+  /// Secondary index `target_type -> impl_keys` for O(1) impl method resolution.
+  impls_by_target : Map[String, Array[String]]
+  /// Deterministic complexity counters (read only when PION_SCALE_METRICS_OUT is set).
+  mut scale_impl_steps : Int64
+  mut scale_xpkg_scan_steps : Int64
   consts : Map[String, Ty]
   const_pub : Map[String, Bool]
   scalar_const_exprs : Map[String, Expr]
@@ -2465,8 +2470,7 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
         if ii.pkg_name != ipkg.name {
           // Already normalized when `ipkg` imported it from its own dependency.
           if !tc.impls.contains(k) {
-            tc.impls.set(k, ii)
-            tc.impl_keys.push(k)
+            tc_register_impl(tc, k, ii)
           }
         } else {
           let q_trait = if !has_qual_sep(ii.trait_name) &&
@@ -2496,7 +2500,8 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
               }
               mi = mi + 1
             }
-            tc.impls.set(
+            tc_register_impl(
+              tc,
               qk,
               ImplInfo::{
                 decl: ii.decl,
@@ -2509,7 +2514,6 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
                 method_names: ii.method_names,
               },
             )
-            tc.impl_keys.push(qk)
           }
         }
       None => ()
@@ -13885,26 +13889,48 @@ fn format_method_sig_types(
 }
 
 ///|
+pub fn tc_register_impl(
+  tc : TypeChecker,
+  impl_key : String,
+  info : ImplInfo,
+) -> Unit {
+  if !tc.impls.contains(impl_key) {
+    tc.impl_keys.push(impl_key)
+    match tc.impls_by_target.get(info.target_type) {
+      Some(arr) => arr.push(impl_key)
+      None => tc.impls_by_target.set(info.target_type, [impl_key])
+    }
+  }
+  tc.impls.set(impl_key, info)
+}
+
+///|
 fn find_impl_method(
   tc : TypeChecker,
   recv_ty : Ty,
   method_name : String,
 ) -> Option[FnInfo] {
   let tname = ty_base_name(recv_ty)
-  let mut i = 0
-  while i < tc.impl_keys.length() {
-    let k = tc.impl_keys[i]
-    match tc.impls.get(k) {
-      Some(ii) =>
-        if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
-          match ii.methods.get(method_name) {
-            Some(fi) => return Some(fi)
-            None => ()
-          }
+  tc.scale_impl_steps = tc.scale_impl_steps + 1L
+  match tc.impls_by_target.get(tname) {
+    Some(keys) => {
+      let mut i = 0
+      while i < keys.length() {
+        tc.scale_impl_steps = tc.scale_impl_steps + 1L
+        match tc.impls.get(keys[i]) {
+          Some(ii) =>
+            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
+              match ii.methods.get(method_name) {
+                Some(fi) => return Some(fi)
+                None => ()
+              }
+            }
+          None => ()
         }
-      None => ()
+        i = i + 1
+      }
     }
-    i = i + 1
+    None => ()
   }
   None
 }
@@ -16594,16 +16620,23 @@ fn tc_check_fn_value_no_mut(tc : TypeChecker, fd : FnDecl, name : String, sp : S
 ///|
 fn find_impl_trait_name(tc : TypeChecker, recv_ty : Ty, method_name : String) -> String {
   let tname = ty_base_name(recv_ty)
-  let mut i = 0
-  while i < tc.impl_keys.length() {
-    match tc.impls.get(tc.impl_keys[i]) {
-      Some(ii) =>
-        if ii.target_type == tname && ii.methods.contains(method_name) {
-          return ii.trait_name
+  tc.scale_impl_steps = tc.scale_impl_steps + 1L
+  match tc.impls_by_target.get(tname) {
+    Some(keys) => {
+      let mut i = 0
+      while i < keys.length() {
+        tc.scale_impl_steps = tc.scale_impl_steps + 1L
+        match tc.impls.get(keys[i]) {
+          Some(ii) =>
+            if ii.target_type == tname && ii.methods.contains(method_name) {
+              return ii.trait_name
+            }
+          None => ()
         }
-      None => ()
+        i = i + 1
+      }
     }
-    i = i + 1
+    None => ()
   }
   ""
 }
@@ -27963,6 +27996,9 @@ fn check_package_with_imports_mapped_plan_qt(
     trait_names: [],
     impls: Map([]),
     impl_keys: [],
+    impls_by_target: Map([]),
+    scale_impl_steps: 0L,
+    scale_xpkg_scan_steps: 0L,
     consts: Map([]),
     const_pub: Map([]),
     scalar_const_exprs: Map([]),
@@ -29032,8 +29068,8 @@ fn check_package_with_imports_mapped_plan_qt(
                 }
               }
               if !is_dup_impl {
-                tc.impl_keys.push(impl_key)
-                tc.impls.set(
+                tc_register_impl(
+                  tc,
                   impl_key,
                   ImplInfo::{
                     decl: id,
@@ -29078,10 +29114,8 @@ fn check_package_with_imports_mapped_plan_qt(
             impl_methods.set(md.name, finfo)
             mi = mi + 1
           }
-          if !tc.impls.contains(impl_key) {
-            tc.impl_keys.push(impl_key)
-          }
-          tc.impls.set(
+          tc_register_impl(
+            tc,
             impl_key,
             ImplInfo::{
               decl: id,

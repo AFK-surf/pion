@@ -633,6 +633,8 @@ sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/test_prof_bench.sh" "$PIONC2"
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"
+# Deterministic O(N^2) scaling gate & anti-silent-serial parallel contract gate.
+sh "$ROOT_DIR/tests/e2e/scale_and_parallel_gate/run_e2e.sh" "$PIONC2"
 # CAS runtime pinning + post-run eviction + cstub Direct Mode header deps & compiler version fingerprint.
 sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
