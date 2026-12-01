@@ -934,6 +934,7 @@ pub struct StageAContext {
   mut in_for_header : Bool
   mut direct_owned_slice_arg : Bool
   mut in_interp_top : Bool
+  mut interp_depth : Int
   mut self_pkg_name : String
   mut cur_enclosing_fn : String
   mut cur_fn_ret_ty : String
@@ -1050,6 +1051,7 @@ pub fn stage_a_context_new(
     in_for_header: false,
     direct_owned_slice_arg: false,
     in_interp_top: false,
+    interp_depth: 0,
     self_pkg_name: "",
     cur_enclosing_fn: "top",
     cur_fn_ret_ty: "",
@@ -3374,9 +3376,11 @@ fn lower_interp_string(
       let inner_toks = lex_moonbit(part.text)
       let saved_it = ctx.in_interp_top
       ctx.in_interp_top = true
+      ctx.interp_depth = ctx.interp_depth + 1
       push_expected_type(ctx, "")
       let lowered = lower_expr_range(ctx, inner_toks, 0, inner_toks.length() - 1, file, false).trim()
       pop_expected_type(ctx)
+      ctx.interp_depth = ctx.interp_depth - 1
       ctx.in_interp_top = saved_it
       sb.write_string("\\{")
       sb.write_string(lowered)
@@ -8615,14 +8619,11 @@ fn format_autofill_loc_lit(
   "\"" + rel + ":" + mbt_call_loc_span(ctx, tokens, open_p, close_p, call_line, call_col) + mod_sfx + "\""
 }
 
-fn stage_a_call_has_explicit_loc_and_meta(
+fn stage_a_call_has_explicit_loc(
   tokens : Array[Token],
   open_p : Int,
   close_p : Int,
-) -> (Bool, Int, String) {
-  let mut has_loc = false
-  let mut arity = 0
-  let mut first_arg_prefix = ""
+) -> Bool {
   let mut cur = open_p + 1
   while cur < close_p {
     if tokens[cur].kind == TokenKind::Comma {
@@ -8642,42 +8643,15 @@ fn stage_a_call_has_explicit_loc_and_meta(
       }
       a_end = a_end + 1
     }
-    if a_end > cur {
-      arity = arity + 1
-      if first_arg_prefix.length() == 0 {
-        let sb = StringBuilder()
-        let mut ti = cur
-        let mut taken = 0
-        while ti < a_end && taken < 6 {
-          if taken > 0 { sb.write_string(" ") }
-          sb.write_string(tokens[ti].raw)
-          ti = ti + 1
-          taken = taken + 1
-        }
-        first_arg_prefix = sb.to_string()
-      }
-      if tokens[cur].raw == "loc" && cur + 1 < a_end {
-        let nk = tokens[cur + 1].kind
-        if nk == TokenKind::Tilde || nk == TokenKind::Question || nk == TokenKind::Eq || nk == TokenKind::QuestionEq {
-          has_loc = true
-        }
+    if a_end > cur && tokens[cur].raw == "loc" && cur + 1 < a_end {
+      let nk = tokens[cur + 1].kind
+      if nk == TokenKind::Tilde || nk == TokenKind::Question || nk == TokenKind::Eq || nk == TokenKind::QuestionEq {
+        return true
       }
     }
     cur = a_end + 1
   }
-  (has_loc, arity, first_arg_prefix)
-}
-
-fn stage_a_compact_token_snippet(tokens : Array[Token], start : Int, end : Int) -> String {
-  let sb = StringBuilder()
-  let mut i = start
-  let mut taken = 0
-  while i < end && taken < 12 {
-    sb.write_string(tokens[i].raw)
-    i = i + 1
-    taken = taken + 1
-  }
-  sb.to_string()
+  false
 }
 
 fn lower_call_args(
@@ -15967,37 +15941,37 @@ fn lower_one_token_or_form(
       let dot_needs_loc = dot_fn_key.length() > 0 && ctx.symtab.autofill_loc_fns.contains(dot_fn_key)
       let close_p = find_matching_delim(tokens, next_i)
       // When Stage A could not statically resolve the receiver type for a method name that belongs to
-      // at least one `#callsite(autofill(loc))` method, record its exact MoonBit SourceLoc span in
-      // pre-order so Stage B can backfill `loc=` once `pionc` query types prove the receiver type.
-      if dot_fn_key.length() == 0 && !dot_needs_loc && ctx.symtab.autofill_loc_method_names.contains(t.raw) {
-        let (has_exp_loc, call_arity, first_arg_pfx) = stage_a_call_has_explicit_loc_and_meta(tokens, next_i, close_p)
-        if !has_exp_loc {
+      // at least one `#callsite(autofill(loc))` method, tag the closing `)` with a unique 1:1 comment
+      // sentinel `// __mbt_dl:<id>` so Stage B can backfill exact `loc=` once `pionc` query types prove
+      // the receiver type (and strip the sentinel on all non-autofill calls without heuristic guessing).
+      let mut pending_dl_id = -1
+      if dot_fn_key.length() == 0 && !dot_needs_loc && ctx.interp_depth == 0 &&
+      ctx.symtab.autofill_loc_method_names.contains(t.raw) {
+        if !stage_a_call_has_explicit_loc(tokens, next_i, close_p) {
           let out_f = if ctx.cur_lowering_init {
             if ctx.cur_is_test { "00_init_order_test.pion" } else { "00_init_order.pion" }
           } else {
             ctx.cur_out_rel
           }
-          let r_snip = if resolved_recv_s >= 0 && resolved_recv_s < i - 1 {
-            stage_a_compact_token_snippet(tokens, resolved_recv_s, i - 1)
-          } else {
-            ""
-          }
+          pending_dl_id = ctx.pending_dot_loc_sites.length()
           ctx.pending_dot_loc_sites.push(PendingDotLocSite::{
+            id: pending_dl_id,
             file: out_f,
             method: t.raw,
             loc_lit: format_autofill_loc_lit(ctx, tokens, next_i, close_p, file, t.line, t.col),
-            arity: call_arity,
-            recv_snippet: r_snip,
-            args_prefix: first_arg_pfx,
           })
         }
       }
       let call_str = lower_call_args(ctx, tokens, next_i, close_p, file, t.line, t.col, eff_key, dot_needs_loc, false)
       // Replace `eff_key` prefix back with `name`
-      let args_only = if call_str.starts_with(eff_key) {
+      let mut args_only = if call_str.starts_with(eff_key) {
         call_str.slice(eff_key.length(), call_str.length())
       } else {
         call_str
+      }
+      if pending_dl_id >= 0 && args_only.ends_with(")") {
+        args_only = args_only.slice(0, args_only.length() - 1) +
+        " // __mbt_dl:" + pending_dl_id.to_string() + "\n)"
       }
       return (trivia + name + args_only, close_p + 1)
     }

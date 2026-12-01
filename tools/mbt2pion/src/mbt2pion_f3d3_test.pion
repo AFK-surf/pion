@@ -505,21 +505,30 @@ test "F3d3-7: Astra 5 adversarial regressions (struct update order, shadowed pan
   assert_true(str_has(r_r2.files[0].content, "let (__mbt_sp_user, a) ="), "guard preserves user explicit alias __mbt_sp_user")
 }
 
-test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitution, and Stage B backfill" {
-  // 1. `.mbti` `Self` substitution in method parameter & return types
+test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitution, and exact 1:1 Stage B backfill" {
+  // 1. `.mbti` `Self` substitution (including word-boundary & generic container) + free-fn filtering (REV240-2, REV240-3)
   let mbti_self = "package \"dep/widget\"\n" +
   "pub struct Widget { id : Int }\n" +
+  "pub struct Self_x { v : Int }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn trace(String, loc~ : SourceLoc) -> Unit\n" +
   "#callsite(autofill(loc))\n" +
   "pub fn Widget::box(Self, (Self) -> Unit, loc~ : SourceLoc) -> Self\n" +
   "#callsite(autofill(loc))\n" +
-  "pub fn Widget::words(Self, String, loc~ : SourceLoc) -> Self\n"
+  "pub fn Widget::words(Self, Array[Self], Self_x, loc~ : SourceLoc) -> Self\n"
   let st = empty_symbol_table()
   symtab_load_mbti(st, "widget/pkg.generated.mbti", mbti_self)
   assert_true(st.autofill_loc_fns.contains("widget::Widget::box"), "mbti Widget::box marked autofill_loc")
-  assert_true(st.autofill_loc_method_names.contains("box"), "mbti box indexed in autofill_loc_method_names")
+  assert_true(st.autofill_loc_fns.contains("widget::trace"), "mbti free fn widget::trace marked autofill_loc")
+  assert_true(st.autofill_loc_method_names.contains("box"), "mbti Widget::box indexed in autofill_loc_method_names")
+  assert_true(!st.autofill_loc_method_names.contains("trace"), "package-qualified free fn widget::trace must NOT pollute autofill_loc_method_names")
   match st.fn_param_types.get("widget::Widget::box") {
     Some(pts) => assert_true(pts.length() >= 2 && pts[1].1 == "(widget::Widget) -> Unit", "mbti Self substituted to widget::Widget in closure param")
     None => assert_true(false, "widget::Widget::box params must be loaded")
+  }
+  match st.fn_param_types.get("widget::Widget::words") {
+    Some(pts) => assert_true(pts.length() >= 3 && pts[1].1 == "Array[widget::Widget]" && pts[2].1 == "Self_x", "mbti Self substituted in Array[Self] while preserving Self_x")
+    None => assert_true(false, "widget::Widget::words params must be loaded")
   }
   match st.fn_ret_types.get("widget::Widget::box") {
     Some(rty) => assert_true(rty == "widget::Widget", "mbti Self return type substituted to widget::Widget")
@@ -527,7 +536,9 @@ test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitut
   }
 
   // 2. Stage A block expression & array literal index receivers propagate Widget + inject nested autofill loc=
+  //    Also verify pending sentinel on a Stage-A-unresolved generic field (`wp.item`) is cleanly stripped under noop_check.
   let blk_src = "pub struct Widget { id : Int }\n" +
+  "pub struct Wrap[T] { item : T }\n" +
   "#callsite(autofill(loc))\n" +
   "pub fn Widget::box(self : Widget, make : (Widget) -> Unit, loc~ : SourceLoc) -> Widget { let _ = make; let _ = loc; self }\n" +
   "#callsite(autofill(loc))\n" +
@@ -539,36 +550,49 @@ test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitut
   "    tmp\n" +
   "  }\n" +
   "  bv.box(fn(w) { w.words(\"blk\") |> ignore }) |> ignore\n" +
+  "  let wp = Wrap::{ item: parent }\n" +
+  "  wp.item.box(fn(w) { w.words(\"noop\") |> ignore }) |> ignore\n" +
   "}\n"
   let r_blk = transpile_package([SourceFile::{ rel_path: "blk.mbt", content: blk_src, is_test: false }], empty_api_map(), default_recipes(), [], [], default_options(), [], false, noop_check)
   assert_true(r_blk.diagnostics.length() == 0, "block & array-index receiver transpiles with 0 diags")
   let blk_out = r_blk.files[0].content
-  assert_true(str_has(blk_out, "w.words(\"arr\", loc=\"blk.mbt:7:27-7:41\")"), "array-index receiver propagates closure param & injects nested loc=")
-  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:7:3-7:54\")"), "array-index receiver injects outer .box loc=")
-  assert_true(str_has(blk_out, "w.words(\"blk\", loc=\"blk.mbt:12:18-12:32\")"), "block-expr receiver propagates closure param & injects nested loc=")
-  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:12:3-12:45\")"), "block-expr receiver injects outer .box loc=")
+  assert_true(str_has(blk_out, "w.words(\"arr\", loc=\"blk.mbt:8:27-8:41\")"), "array-index receiver propagates closure param & injects nested loc=")
+  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:8:3-8:54\")"), "array-index receiver injects outer .box loc=")
+  assert_true(str_has(blk_out, "w.words(\"blk\", loc=\"blk.mbt:13:18-13:32\")"), "block-expr receiver propagates closure param & injects nested loc=")
+  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:13:3-13:45\")"), "block-expr receiver injects outer .box loc=")
+  assert_true(!str_has(blk_out, "__mbt_dl:"), "noop_check must strip all pending dot-loc sentinels")
+  assert_true(str_has(blk_out, "wp.item.box(fn(w)") && !str_has(blk_out, "loc=\"blk.mbt:15:3-"), "stripped noop_check call restores outer wp.item.box without loc= or sentinel")
 
-  // 3. Stage B `stage_b_backfill_dot_autofill_loc`:
-  //    interleaved unresolved Ctx::box + resolved Ctx::box + unresolved nested Widget::box/words + 0-arg clip()
-  let gen_src = "pub fn demo(c : ui::Ctx, p : widget::Widget) -> Unit {\n" +
-  "  id(c).box(fn() { }) |> ignore\n" +
-  "  c.box(fn() { }) |> ignore\n" +
-  "  id(p).box(fn(w) { w.words(\"g\") |> ignore }) |> ignore\n" +
-  "  id(p).clip() |> ignore\n" +
+  // 3. Stage B `stage_b_backfill_dot_autofill_loc` exact 1:1 sentinel matching:
+  //    covers REV240-1 (resolved non-autofill `c.box(1)` preceding identical-text pending autofill `c.box(1)`),
+  //    interleaved pending non-autofill, nested calls on one line, 0-arg, trailing comma, and string-literal safety.
+  let gen_src = "pub fn demo(c : ui::Ctx, p : widget::Widget, q : ui::Ctx) -> Unit {\n" +
+  "  c.box(1) |> ignore\n" +
+  "  let s = \"literal // __mbt_dl:0\\n\"\n" +
+  "  let _ = s\n" +
+  "  { let c = id(p); c.box(1 // __mbt_dl:0\n) } |> ignore\n" +
+  "  { let d = id(q); d.box(1 // __mbt_dl:1\n) } |> ignore\n" +
+  "  id(p).box(fn(w) { w.words(\"g\" // __mbt_dl:3\n) |> ignore } // __mbt_dl:2\n) |> ignore\n" +
+  "  id(p).clip( // __mbt_dl:4\n) |> ignore\n" +
+  "  id(p).box(1, // __mbt_dl:5\n) |> ignore\n" +
   "}\n"
-  let p_idc = gen_src.index_of("id(c).box(fn() { })")
-  let p_c = gen_src.index_of("  c.box(fn() { })") + 2
-  let p_idp1 = gen_src.index_of("id(p).box(fn(w) { w.words(\"g\") |> ignore })")
-  let p_w = gen_src.index_of("w.words(\"g\")")
-  let p_idp2 = gen_src.index_of("id(p).clip()")
+  let p_fc = gen_src.index_of("  c.box(1)") + 2
+  let p_gc = gen_src.index_of("c.box(1 // __mbt_dl:0")
+  let p_hd = gen_src.index_of("d.box(1 // __mbt_dl:1")
+  let p_idp1 = gen_src.index_of("id(p).box(fn(w)")
+  let p_w = gen_src.index_of("w.words(\"g\"")
+  let p_idp2 = gen_src.index_of("id(p).clip(")
+  let p_idp3 = gen_src.index_of("id(p).box(1,")
   let qt = parse_pkg_query_types_json(
     cprt_qt_json_for_file(
       "demo.pion",
-      cprt_qt_expr_entry(p_idc + 6, p_idc, p_idc + 19, "ui__aabbccdd::Ctx") + "," +
-      cprt_qt_expr_entry(p_c + 2, p_c, p_c + 15, "ui__aabbccdd::Ctx") + "," +
-      cprt_qt_expr_entry(p_idp1 + 6, p_idp1, p_idp1 + 43, "widget__11223344::Widget") + "," +
-      cprt_qt_expr_entry(p_w + 2, p_w, p_w + 12, "widget__11223344::Widget") + "," +
-      cprt_qt_expr_entry(p_idp2 + 6, p_idp2, p_idp2 + 12, "widget__11223344::Widget"),
+      cprt_qt_expr_entry(p_fc + 2, p_fc, p_fc + 8, "ui__aabbccdd::Ctx") + "," +
+      cprt_qt_expr_entry(p_gc + 2, p_gc, p_gc + 23, "widget__11223344::Widget") + "," +
+      cprt_qt_expr_entry(p_hd + 2, p_hd, p_hd + 23, "ui__aabbccdd::Ctx") + "," +
+      cprt_qt_expr_entry(p_idp1 + 6, p_idp1, p_idp1 + 75, "widget__11223344::Widget") + "," +
+      cprt_qt_expr_entry(p_w + 2, p_w, p_w + 27, "widget__11223344::Widget") + "," +
+      cprt_qt_expr_entry(p_idp2 + 6, p_idp2, p_idp2 + 27, "widget__11223344::Widget") + "," +
+      cprt_qt_expr_entry(p_idp3 + 6, p_idp3, p_idp3 + 28, "widget__11223344::Widget"),
     ),
   )
   assert_true(qt.ok, "synthetic query-types json parsed")
@@ -577,18 +601,23 @@ test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitut
   af["widget::Widget::words"] = true
   af["widget::Widget::clip"] = true
   let pending : Array[PendingDotLocSite] = [
-    PendingDotLocSite::{ file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:2:3-2:22\"", arity: 1, recv_snippet: "id(c)", args_prefix: "fn ( ) {" },
-    PendingDotLocSite::{ file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:4:3-4:46\"", arity: 1, recv_snippet: "id(p)", args_prefix: "fn ( w ) {" },
-    PendingDotLocSite::{ file: "demo.pion", method: "words", loc_lit: "\"demo.mbt:4:21-4:33\"", arity: 1, recv_snippet: "w", args_prefix: "\"g\"" },
-    PendingDotLocSite::{ file: "demo.pion", method: "clip", loc_lit: "\"demo.mbt:5:3-5:15\"", arity: 0, recv_snippet: "id(p)", args_prefix: "" },
+    PendingDotLocSite::{ id: 0, file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:5:20-5:28\"" },
+    PendingDotLocSite::{ id: 1, file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:6:20-6:28\"" },
+    PendingDotLocSite::{ id: 2, file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:7:3-7:46\"" },
+    PendingDotLocSite::{ id: 3, file: "demo.pion", method: "words", loc_lit: "\"demo.mbt:7:21-7:33\"" },
+    PendingDotLocSite::{ id: 4, file: "demo.pion", method: "clip", loc_lit: "\"demo.mbt:8:3-8:15\"" },
+    PendingDotLocSite::{ id: 5, file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:9:3-9:15\"" },
   ]
   let gf = GeneratedFile::{ rel_path: "demo.pion", content: gen_src, source_file: "demo.mbt", anchors: [] }
-  let (bf_files, bf_changed) = stage_b_backfill_dot_autofill_loc([gf], qt, af, pending, "demo")
-  assert_true(bf_changed, "stage_b_backfill_dot_autofill_loc must report change")
+  let (bf_files, bf_loc_inj, bf_txt_chg) = stage_b_backfill_dot_autofill_loc([gf], qt, af, pending, "demo")
+  assert_true(bf_loc_inj && bf_txt_chg, "stage_b_backfill_dot_autofill_loc must report loc injection and text change")
   let bf_out = bf_files[0].content
-  assert_true(str_has(bf_out, "id(c).box(fn() { })"), "unresolved Ctx::box must NOT receive loc=")
-  assert_true(str_has(bf_out, "c.box(fn() { })"), "resolved Ctx::box must NOT receive loc=")
-  assert_true(str_has(bf_out, "w.words(\"g\", loc=\"demo.mbt:4:21-4:33\")"), "nested w.words receives exact loc=")
-  assert_true(str_has(bf_out, "}, loc=\"demo.mbt:4:3-4:46\")"), "unresolved id(p).box receives its own exact loc= (not id(c)'s)")
-  assert_true(str_has(bf_out, "id(p).clip(loc=\"demo.mbt:5:3-5:15\")"), "0-arg id(p).clip() receives loc= without leading comma")
+  assert_true(str_has(bf_out, "  c.box(1) |> ignore"), "resolved non-autofill Ctx::box untouched")
+  assert_true(str_has(bf_out, "let s = \"literal // __mbt_dl:0\\n\""), "string literal containing marker text must stay untouched")
+  assert_true(str_has(bf_out, "{ let c = id(p); c.box(1, loc=\"demo.mbt:5:20-5:28\") }"), "REV240-1: pending autofill c.box(1) gets exact loc= despite earlier resolved c.box(1)")
+  assert_true(str_has(bf_out, "{ let d = id(q); d.box(1) }"), "pending non-autofill d.box(1) stripped back to exact original without loc=")
+  assert_true(str_has(bf_out, "w.words(\"g\", loc=\"demo.mbt:7:21-7:33\")"), "nested w.words receives exact loc=")
+  assert_true(str_has(bf_out, "}, loc=\"demo.mbt:7:3-7:46\")"), "outer id(p).box receives exact loc=")
+  assert_true(str_has(bf_out, "id(p).clip(loc=\"demo.mbt:8:3-8:15\")"), "0-arg id(p).clip() receives loc= without leading comma")
+  assert_true(str_has(bf_out, "id(p).box(1, loc=\"demo.mbt:9:3-9:15\")"), "trailing-comma call receives loc= without duplicate comma")
 }

@@ -3102,7 +3102,95 @@ assert r_sub_bad.returncode != 0 and "E_UNDISCOVERED_SOURCE" in (r_sub_bad.stdou
     f"Plain subdir without moon.pkg* must still fail closed with E_UNDISCOVERED_SOURCE, got rc={r_sub_bad.returncode}\n{r_sub_bad.stdout}\n{r_sub_bad.stderr}"
 )
 
-print("[e2e] PASS: Wave M2-D1 E2E suite (ABI v1 compat, ABI v2 test/wbtest isolation, 4 companion atomic cases + removal cleanup, chained & renamed audit ABI, publishable=false gate, compound assign fail-closed, get().push fail-closed, nested subpkg boundary)")
+# 10. Real Stage A -> pionc query-types -> Stage B 1:1 autofill(loc) backfill E2E (incl. REV240-1 interleaved Ctx::box vs Widget::box)
+dl_dep = os.path.join(d1_root, "wdep")
+dl_src = os.path.join(d1_root, "dl_app_src")
+dl_app = os.path.join(d1_root, "dl_app")
+os.makedirs(os.path.join(dl_dep, "src"), exist_ok=True)
+os.makedirs(dl_src, exist_ok=True)
+os.makedirs(os.path.join(dl_app, "src"), exist_ok=True)
+with open(os.path.join(dl_dep, "pion.toml"), "w") as f:
+    f.write(f'[package]\nname = "wdep"\nversion = "0.1.0"\n\n[dependencies]\nmbt_compat = {{ path = "{compat_dir}" }}\n')
+with open(os.path.join(dl_dep, "src", "lib.pion"), "w") as f:
+    f.write(
+        'pub struct Widget {\n'
+        '  pub log : Array[String]\n'
+        '}\n'
+        'pub struct Ctx {\n'
+        '  pub hits : Array[Int]\n'
+        '}\n'
+        'pub fn new_widget() -> Widget { Widget::{ log: [] } }\n'
+        'pub fn new_ctx() -> Ctx { Ctx::{ hits: [] } }\n'
+        'pub fn Widget::summary(self : Widget) -> String { self.log.join("|") }\n'
+        'pub fn Ctx::count(self : Ctx) -> Int { self.hits.length() }\n'
+        'pub fn Widget::box(self : Widget, make : (Widget) -> Unit, loc~ : String = "") -> Widget {\n'
+        '  self.log.push("box:" + loc)\n'
+        '  make(self)\n'
+        '  self\n'
+        '}\n'
+        'pub fn Widget::words(self : Widget, s : String, loc~ : String = "") -> Widget {\n'
+        '  self.log.push("words:" + s + ":" + loc)\n'
+        '  self\n'
+        '}\n'
+        'pub fn Widget::clip(self : Widget, loc~ : String = "") -> Widget {\n'
+        '  self.log.push("clip:" + loc)\n'
+        '  self\n'
+        '}\n'
+        'pub fn Ctx::box(self : Ctx, make : () -> Unit) -> Ctx {\n'
+        '  self.hits.push(1)\n'
+        '  make()\n'
+        '  self\n'
+        '}\n'
+    )
+with open(os.path.join(dl_src, "moon.pkg.json"), "w") as f:
+    f.write('{"import": ["dep/wdep"]}\n')
+with open(os.path.join(dl_src, "app.mbt"), "w") as f:
+    f.write(
+        'pub struct Wrap[T] { item : T }\n'
+        'pub fn run_demo() -> String {\n'
+        '  let c : @wdep.Ctx = @wdep.new_ctx()\n'
+        '  let p : @wdep.Widget = @wdep.new_widget()\n'
+        '  let wp = Wrap::{ item: p }\n'
+        '  let wc = Wrap::{ item: c }\n'
+        '  c.box(fn() { () }) |> ignore\n'
+        '  { let c = wp.item; c.box(fn(w) { w.words("gen") |> ignore }) } |> ignore\n'
+        '  { let d = wc.item; d.box(fn() { () }) } |> ignore\n'
+        '  wp.item.clip() |> ignore\n'
+        '  [p][0].box(fn(w) { w.words("arr") |> ignore }) |> ignore\n'
+        '  let bv = { let tmp = p; tmp }\n'
+        '  bv.box(fn(w) { w.words("blk") |> ignore }) |> ignore\n'
+        '  p.summary() + "#ctx=" + c.count().to_string()\n'
+        '}\n'
+    )
+r_dl_pub = subprocess.run(
+    [bin_path, "--src", dl_src, "--out", os.path.join(dl_app, "src"),
+     "--dep", f"wdep={dl_dep}", "--mbt-compat", compat_dir,
+     "--target", "native", "--mode", "publish", "--pionc", pionc],
+    capture_output=True, text=True
+)
+assert r_dl_pub.returncode == 0, f"10 dot-autofill-loc publish failed:\n{r_dl_pub.stdout}\n{r_dl_pub.stderr}"
+app_pion = open(os.path.join(dl_app, "src", "app.pion")).read()
+assert "__mbt_dl:" not in app_pion, f"10 leaked sentinel in app.pion:\n{app_pion}"
+with open(os.path.join(dl_app, "pion.toml"), "w") as f:
+    f.write(f'[package]\nname = "dl_app"\nversion = "0.1.0"\n\n[dependencies]\nwdep = {{ path = "{dl_dep}" }}\nmbt_compat = {{ path = "{compat_dir}" }}\n')
+with open(os.path.join(dl_app, "src", "main.pion"), "w") as f:
+    f.write('pub fn main(w : World) -> Int { io_println(w, run_demo()); 0 }\n')
+r_dl_run = subprocess.run([pionc, "run", dl_app], capture_output=True, text=True)
+assert r_dl_run.returncode == 0, f"10 pionc run failed:\n{r_dl_run.stdout}\n{r_dl_run.stderr}"
+dl_got = r_dl_run.stdout.strip()
+assert dl_got.endswith("#ctx=2"), f"10 expected both Ctx::box calls to execute, got: {dl_got}"
+parts = dl_got[:-len("#ctx=2")].split("|")
+assert len(parts) == 7, f"10 expected 7 Widget autofill events, got {len(parts)}: {parts}"
+# Every event must carry a non-empty exact app.mbt:<line>: span (proving Stage B backfilled wp.val/w/clip AND Stage A handled [p][0]/bv)
+assert parts[0].startswith("box:app.mbt:8:"), f"10 bad REV240-1 box span: {parts}"
+assert parts[1].startswith("words:gen:app.mbt:8:"), f"10 bad nested words span: {parts}"
+assert parts[2].startswith("clip:app.mbt:10:"), f"10 bad 0-arg clip span: {parts}"
+assert parts[3].startswith("box:app.mbt:11:"), f"10 bad [p][0].box span: {parts}"
+assert parts[4].startswith("words:arr:app.mbt:11:"), f"10 bad [p][0] nested words span: {parts}"
+assert parts[5].startswith("box:app.mbt:13:"), f"10 bad block bv.box span: {parts}"
+assert parts[6].startswith("words:blk:app.mbt:13:"), f"10 bad block nested words span: {parts}"
+
+print("[e2e] PASS: Wave M2-D1 E2E suite (ABI v1 compat, ABI v2 test/wbtest isolation, 4 companion atomic cases + removal cleanup, chained & renamed audit ABI, publishable=false gate, compound assign fail-closed, get().push fail-closed, nested subpkg boundary, 1:1 Stage B dot autofill_loc backfill)")
 PY
 
 PIONC="$PIONC" python3 "$(dirname "$0")/test_zero_rc_leak.py"
