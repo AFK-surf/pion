@@ -16964,18 +16964,71 @@ fn lower_cascade_chain_typed(
       if !handled {
         let mut eff_key = tmp + "." + mname
         let mut dot_prefix = ""
+        let mut dot_fn_key = ""
+        let has_cas_method_key = fn(k : String) -> Bool {
+          ctx.symtab.fn_param_types.contains(k) || ctx.symtab.autofill_loc_fns.contains(k)
+        }
         if recv_ty.length() > 0 {
           let rbase = strip_type_args_sym(recv_ty)
-          if rbase.length() > 0 && ctx.symtab.fn_param_types.contains(rbase + "::" + raw_m) {
-            dot_prefix = "__dot__::" + rbase + "::" + raw_m
+          if rbase.length() > 0 && has_cas_method_key(rbase + "::" + raw_m) {
+            dot_fn_key = rbase + "::" + raw_m
+            dot_prefix = "__dot__::" + dot_fn_key
             eff_key = dot_prefix
+          } else if rbase.length() > 0 {
+            match ctx.symtab.using_types.get(rbase) {
+              Some(uqual) => {
+                let ubase = strip_type_args_sym(uqual)
+                if ubase.length() > 0 && has_cas_method_key(ubase + "::" + raw_m) {
+                  dot_fn_key = ubase + "::" + raw_m
+                  dot_prefix = "__dot__::" + dot_fn_key
+                  eff_key = dot_prefix
+                }
+              }
+              None => ()
+            }
+            if dot_fn_key.length() == 0 {
+              match ctx.symtab.type_aliases.get(rbase) {
+                Some(aliased) => {
+                  let abase = strip_type_args_sym(aliased)
+                  if abase.length() > 0 && has_cas_method_key(abase + "::" + raw_m) {
+                    dot_fn_key = abase + "::" + raw_m
+                    dot_prefix = "__dot__::" + dot_fn_key
+                    eff_key = dot_prefix
+                  }
+                }
+                None => ()
+              }
+            }
           }
         }
-        let call_str = lower_call_args(ctx, tokens, cur + 2, close_p, file, tokens[cur + 1].line, tokens[cur + 1].col, eff_key, false, false)
-        let emit_call = if dot_prefix.length() > 0 && call_str.starts_with(dot_prefix) {
+        let cas_needs_loc = dot_fn_key.length() > 0 && ctx.symtab.autofill_loc_fns.contains(dot_fn_key)
+        let mut pending_dl_id = -1
+        if dot_fn_key.length() == 0 && !cas_needs_loc && ctx.interp_depth == 0 &&
+        ctx.symtab.autofill_loc_method_names.contains(raw_m) {
+          if !stage_a_call_has_explicit_loc(tokens, cur + 2, close_p) {
+            let out_f = if ctx.cur_lowering_init {
+              if ctx.cur_is_test { "00_init_order_test.pion" } else { "00_init_order.pion" }
+            } else {
+              ctx.cur_out_rel
+            }
+            pending_dl_id = ctx.pending_dot_loc_sites.length()
+            ctx.pending_dot_loc_sites.push(PendingDotLocSite::{
+              id: pending_dl_id,
+              file: out_f,
+              method: raw_m,
+              loc_lit: format_autofill_loc_lit(ctx, tokens, cur + 2, close_p, file, tokens[cur + 1].line, tokens[cur + 1].col),
+            })
+          }
+        }
+        let call_str = lower_call_args(ctx, tokens, cur + 2, close_p, file, tokens[cur + 1].line, tokens[cur + 1].col, eff_key, cas_needs_loc, false)
+        let mut emit_call = if dot_prefix.length() > 0 && call_str.starts_with(dot_prefix) {
           tmp + "." + mname + call_str.slice(dot_prefix.length(), call_str.length())
         } else {
           call_str
+        }
+        if pending_dl_id >= 0 && emit_call.ends_with(")") {
+          emit_call = emit_call.slice(0, emit_call.length() - 1) +
+          " // __mbt_dl:" + pending_dl_id.to_string() + "\n)"
         }
         sb.write_string(emit_call + "; ")
       }
@@ -25311,7 +25364,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: kind_kw + ":" + tname,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,
@@ -25532,7 +25585,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: "struct:" + tname,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,
@@ -25815,7 +25868,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
               source_file: sf.rel_path,
               decl_identity: "impl:" + trait_name + ":" + self_ty,
               normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-              pre_overlay_generated_hash: content_sha256(decl_code),
+              pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
               start_byte: anchor_start,
               end_byte: anchor_end,
               line: decl_line,
@@ -25877,7 +25930,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: "impl:" + trait_name + ":" + self_ty + "::" + mname,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,
@@ -25998,7 +26051,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: "fn:" + fn_name,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,
@@ -26223,7 +26276,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
             source_file: sf.rel_path,
             decl_identity: "fn:" + fn_name,
             normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-            pre_overlay_generated_hash: content_sha256(decl_code),
+            pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
             start_byte: anchor_start,
             end_byte: anchor_end,
             line: decl_line,
@@ -26436,7 +26489,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
             source_file: sf.rel_path,
             decl_identity: "fn:" + fn_name,
             normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-            pre_overlay_generated_hash: content_sha256(decl_code),
+            pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
             start_byte: anchor_start,
             end_byte: anchor_end,
             line: decl_line,
@@ -26603,7 +26656,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: "trait:" + tname,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,
@@ -26667,7 +26720,7 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
           source_file: sf.rel_path,
           decl_identity: "test:" + tname,
           normalized_source_cst_hash: content_sha256(normalize_for_hash(src_slice)),
-          pre_overlay_generated_hash: content_sha256(decl_code),
+          pre_overlay_generated_hash: content_sha256(strip_dot_loc_markers(decl_code)),
           start_byte: anchor_start,
           end_byte: anchor_end,
           line: decl_line,

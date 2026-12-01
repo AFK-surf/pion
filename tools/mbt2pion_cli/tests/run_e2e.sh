@@ -3159,7 +3159,9 @@ with open(os.path.join(dl_src, "app.mbt"), "w") as f:
         '  [p][0].box(fn(w) { w.words("arr") |> ignore }) |> ignore\n'
         '  let bv = { let tmp = p; tmp }\n'
         '  bv.box(fn(w) { w.words("blk") |> ignore }) |> ignore\n'
-        '  p.summary() + "#ctx=" + c.count().to_string()\n'
+        '  let cond_len = wp.item.words("cond").summary().length()\n'
+        '  wp.item..clip()..words("cas") |> ignore\n'
+        '  p.summary() + "#ctx=" + c.count().to_string() + "#len=" + (if cond_len > 0 { "ok" } else { "0" })\n'
         '}\n'
     )
 r_dl_pub = subprocess.run(
@@ -3171,6 +3173,7 @@ r_dl_pub = subprocess.run(
 assert r_dl_pub.returncode == 0, f"10 dot-autofill-loc publish failed:\n{r_dl_pub.stdout}\n{r_dl_pub.stderr}"
 app_pion = open(os.path.join(dl_app, "src", "app.pion")).read()
 assert "__mbt_dl:" not in app_pion, f"10 leaked sentinel in app.pion:\n{app_pion}"
+assert "mbt_compat::utf16_len(" in app_pion, f"10 expected Stage A.5 utf16_len rewrite in app.pion:\n{app_pion}"
 with open(os.path.join(dl_app, "pion.toml"), "w") as f:
     f.write(f'[package]\nname = "dl_app"\nversion = "0.1.0"\n\n[dependencies]\nwdep = {{ path = "{dl_dep}" }}\nmbt_compat = {{ path = "{compat_dir}" }}\n')
 with open(os.path.join(dl_app, "src", "main.pion"), "w") as f:
@@ -3178,10 +3181,10 @@ with open(os.path.join(dl_app, "src", "main.pion"), "w") as f:
 r_dl_run = subprocess.run([pionc, "run", dl_app], capture_output=True, text=True)
 assert r_dl_run.returncode == 0, f"10 pionc run failed:\n{r_dl_run.stdout}\n{r_dl_run.stderr}"
 dl_got = r_dl_run.stdout.strip()
-assert dl_got.endswith("#ctx=2"), f"10 expected both Ctx::box calls to execute, got: {dl_got}"
-parts = dl_got[:-len("#ctx=2")].split("|")
-assert len(parts) == 7, f"10 expected 7 Widget autofill events, got {len(parts)}: {parts}"
-# Every event must carry a non-empty exact app.mbt:<line>: span (proving Stage B backfilled wp.val/w/clip AND Stage A handled [p][0]/bv)
+assert dl_got.endswith("#ctx=2#len=ok"), f"10 expected both Ctx::box calls and utf16_len > 0, got: {dl_got}"
+parts = dl_got[:-len("#ctx=2#len=ok")].split("|")
+assert len(parts) == 10, f"10 expected 10 Widget autofill events, got {len(parts)}: {parts}"
+# Every event must carry a non-empty exact app.mbt:<line>: span (Stage B backfill + Stage A.5 utf16_len + cascade + Stage A [p][0]/bv)
 assert parts[0].startswith("box:app.mbt:8:"), f"10 bad REV240-1 box span: {parts}"
 assert parts[1].startswith("words:gen:app.mbt:8:"), f"10 bad nested words span: {parts}"
 assert parts[2].startswith("clip:app.mbt:10:"), f"10 bad 0-arg clip span: {parts}"
@@ -3189,6 +3192,9 @@ assert parts[3].startswith("box:app.mbt:11:"), f"10 bad [p][0].box span: {parts}
 assert parts[4].startswith("words:arr:app.mbt:11:"), f"10 bad [p][0] nested words span: {parts}"
 assert parts[5].startswith("box:app.mbt:13:"), f"10 bad block bv.box span: {parts}"
 assert parts[6].startswith("words:blk:app.mbt:13:"), f"10 bad block nested words span: {parts}"
+assert parts[7].startswith("words:cond:app.mbt:14:"), f"10 bad Stage A.5 utf16_len-wrapped words span: {parts}"
+assert parts[8].startswith("clip:app.mbt:15:"), f"10 bad cascade ..clip() span: {parts}"
+assert parts[9].startswith("words:cas:app.mbt:15:"), f"10 bad cascade ..words() span: {parts}"
 
 print("[e2e] PASS: Wave M2-D1 E2E suite (ABI v1 compat, ABI v2 test/wbtest isolation, 4 companion atomic cases + removal cleanup, chained & renamed audit ABI, publishable=false gate, compound assign fail-closed, get().push fail-closed, nested subpkg boundary, 1:1 Stage B dot autofill_loc backfill)")
 PY
