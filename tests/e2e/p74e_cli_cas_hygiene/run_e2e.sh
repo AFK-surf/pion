@@ -510,7 +510,7 @@ EOF
   fi
 
   # Verify deterministic archive headers (`mtime`/`uid`/`gid == 0`) on both `libpionrt.a`
-  # and `--emit-staticlib`, plus byte-identical rebuilds across differing timestamps.
+  # and `--emit-staticlib`, and verify two independent cold-CAS staticlib builds match byte-for-byte.
   FP_CAS_ST1="$TMP_DIR/fp_cas_st1"
   FP_CAS_ST2="$TMP_DIR/fp_cas_st2"
   mkdir -p "$FP_CAS_ST1" "$FP_CAS_ST2"
