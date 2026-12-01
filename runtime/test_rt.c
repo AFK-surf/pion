@@ -5013,6 +5013,10 @@ static void test_mt_scope_auto_reap(void) {
      * MUST join and free every prior finished worker before pion_scope_end. */
     uint32_t done0 = atomic_load_explicit(&pion_test_scope_done_total, memory_order_acquire);
     uint32_t reaped0 = atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire);
+#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
+    DWORD handles_before = 0;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0);
+#endif
     const uint32_t N = 32u;
     for (uint32_t i = 0; i < N; i++) {
         void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
@@ -5043,6 +5047,12 @@ static void test_mt_scope_auto_reap(void) {
     uint32_t reaped_before_end =
         (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
     assert(reaped_before_end == N);
+#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
+    DWORD handles_after = 0;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0);
+    DWORD delta = handles_after > handles_before ? (handles_after - handles_before) : 0;
+    assert(delta < 16);
+#endif
     pion_scope_end(sc);
     uint32_t reaped_total =
         (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
@@ -5051,10 +5061,6 @@ static void test_mt_scope_auto_reap(void) {
     printf("[PASS] mt_scope_auto_reap (deterministic hook: %u/%u reaped before scope_end, %u/%u total)\n",
            (unsigned)reaped_before_end, (unsigned)N, (unsigned)reaped_total, (unsigned)(N + 1u));
 #else
-#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
-    DWORD handles_before = 0;
-    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0);
-#endif
     for (int i = 0; i < 160; i++) {
         void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
         pion_rc_inc(ch);
@@ -5064,12 +5070,6 @@ static void test_mt_scope_auto_reap(void) {
         int64_t v = 0;
         assert(pion_chan_recv(ch, &v) == 1 && v == 1);
     }
-#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
-    DWORD handles_after = 0;
-    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0);
-    DWORD delta = handles_after > handles_before ? (handles_after - handles_before) : 0;
-    assert(delta < 40);
-#endif
     pion_scope_end(sc);
     pion_rc_dec(ch);
     printf("[PASS] mt_scope_auto_reap (160 sequential threads in one open scope)\n");
