@@ -14,7 +14,13 @@
 ///| ignoring comments, plain string literals, uppercase type/enum namespaces, `self`/`super`, and
 ///| packages already imported in `content`. Recursively scans `\{...}` inside interpolated strings!
 pub fn collect_referenced_packages(content : String) -> Array[String] {
-  let tokens = lex_moonbit(content)
+  if !str_has(content, "::") {
+    return []
+  }
+  collect_referenced_packages_tokens(lex_moonbit(content))
+}
+
+fn collect_referenced_packages_tokens(tokens : Array[Token]) -> Array[String] {
   let n = tokens.length() - 1
   let already : Map[String, Bool] = Map()
   let found : Map[String, Bool] = Map()
@@ -59,7 +65,10 @@ pub fn collect_referenced_packages(content : String) -> Array[String] {
 
 ///| Render deterministic `import "<pkg>"` block for a generated `.pion` file.
 pub fn render_auto_imports(content : String) -> String {
-  let pkgs = collect_referenced_packages(content)
+  render_auto_imports_from_pkgs(collect_referenced_packages(content))
+}
+
+fn render_auto_imports_from_pkgs(pkgs : Array[String]) -> String {
   if pkgs.length() == 0 {
     return ""
   }
@@ -76,6 +85,7 @@ fn prepend_headers_and_imports(
   gen_files : Array[GeneratedFile],
   opts : TranspileOptions,
   val_probe_sites : Array[ValProbeSite],
+  auto_imports_by_path : Map[String, String],
   diags : Array[Diag],
 ) -> Array[GeneratedFile] {
   let final_files : Array[GeneratedFile] = []
@@ -93,7 +103,10 @@ fn prepend_headers_and_imports(
   }
   for gf in gen_files {
     let hdr = render_platform_neutral_header(opts.header, gf.source_file)
-    let imports = render_auto_imports(gf.content)
+    let imports = match auto_imports_by_path.get(gf.rel_path) {
+      Some(imp) => imp
+      None => render_auto_imports(gf.content)
+    }
     let full = hdr + imports + gf.content
     // Hard gate: check for `MBT2PION_MANUAL` markers
     if str_has(full, "MBT2PION_MANUAL") {
@@ -118,16 +131,25 @@ fn prepend_headers_and_imports(
     // Hard gate (Astra v2 P1-3): 100% of tool-registered `.val` placeholder sites MUST be disposed!
     match reg_placeholders_by_file.get(gf.rel_path) {
       Some(sites) => {
-        let live_idents = collect_ident_tokens_set(full)
+        let mut any_placeholder_sub = false
         for vps in sites {
-          if live_idents.contains(vps.placeholder_ident) {
-            diags.push(diag_error(
-              "MBT2PION_UNDISPOSED_PROBE_SITE",
-              gf.rel_path,
-              vps.line,
-              vps.col,
-              "undisposed registered `.val` placeholder `" + vps.placeholder_ident + "` (site_id=" + vps.site_id.to_string() + ") remained in final output",
-            ))
+          if str_has(full, vps.placeholder_ident) {
+            any_placeholder_sub = true
+            break
+          }
+        }
+        if any_placeholder_sub {
+          let live_idents = collect_ident_tokens_set(full)
+          for vps in sites {
+            if live_idents.contains(vps.placeholder_ident) {
+              diags.push(diag_error(
+                "MBT2PION_UNDISPOSED_PROBE_SITE",
+                gf.rel_path,
+                vps.line,
+                vps.col,
+                "undisposed registered `.val` placeholder `" + vps.placeholder_ident + "` (site_id=" + vps.site_id.to_string() + ") remained in final output",
+              ))
+            }
           }
         }
       }
@@ -1386,6 +1408,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
     Map()
   }
   let selected : Array[SourceFile] = []
+  let orig_source_shas : Map[String, String] = Map()
   for sf in sorted_sources {
     if sf.is_test && !opts.with_tests {
       ctx.dispositions.push(DispositionEntry::{
@@ -1510,6 +1533,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
       }
       None => ()
     }
+    orig_source_shas[sf.rel_path] = sf_sha
     selected.push(sf)
   }
   // Conservation check: every manifest asset entry MUST match an actual source file (catches file swaps!)
@@ -1523,12 +1547,6 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
         "asset manifest entry `" + rule.path + "` did not match any source file in --src",
       ))
     }
-  }
-
-  // Record original source SHA-256 before operator-trait pre-pass
-  let orig_source_shas : Map[String, String] = Map()
-  for sf in selected {
-    orig_source_shas[sf.rel_path] = content_sha256(sf.content)
   }
 
   // Snapshot original `.mbt` extern "C" line:col before pre-passes shift line numbers
@@ -1565,16 +1583,52 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
   let base_err_env = build_external_error_env(symtab, dep_abis, Map())
   let (cat_a_selected, cat_a_rewritten) = preprocess_test_helper_raises_with_env(op_selected, err_cfg, base_err_env, ctx.diags)
   let err_env = build_external_error_env(symtab, dep_abis, cat_a_rewritten)
-  let err_selected = lower_checked_errors_with_env(cat_a_selected, err_cfg, err_env, ctx.diags)
-
-  // Stage A.0: prescan intra-package symbols
-  prescan_package_symbols(ctx, err_selected)
-
-  // Stage A: lower every file
-  let mut gen_files : Array[GeneratedFile] = []
-  for sf in err_selected {
-    gen_files.push(lower_file_stage_a(ctx, sf))
+  let (err_selected, err_tokens) = lower_checked_errors_with_env_and_tokens(cat_a_selected, err_cfg, err_env, ctx.diags)
+  // Fill in tokens only for files modified by checked-error lowering; unmodified files reuse their tokens.
+  let mut eti = 0
+  while eti < err_selected.length() {
+    if eti >= err_tokens.length() {
+      err_tokens.push(lex_moonbit(err_selected[eti].content))
+    } else if err_tokens[eti].length() == 0 {
+      err_tokens[eti] = lex_moonbit(err_selected[eti].content)
+    }
+    eti = eti + 1
   }
+
+  // Stage A.0: prescan intra-package symbols (reusing pre-lexed `err_tokens`)
+  prescan_package_symbols_tokens(ctx, err_selected, err_tokens)
+
+  // Exported ABI structs/values depend only on `err_selected`, `ctx.symtab`, `recipes`,
+  // and `ctx.struct_field_renames` (all finalized by prescan); collect them BEFORE
+  // lowering so `err_tokens[sfi]` can be released file-by-file during Stage A!
+  let exported_abi_structs = collect_exported_abi_structs_tokens(
+    err_selected,
+    err_tokens,
+    ctx.self_pkg_name,
+    ctx.symtab,
+    recipes,
+    ctx.struct_field_renames,
+    opts.target,
+  )
+  let exported_abi_values = collect_exported_abi_values_tokens(
+    err_selected,
+    err_tokens,
+    ctx.self_pkg_name,
+    ctx.symtab,
+    recipes,
+    opts.target,
+  )
+
+  // Stage A: lower every file, releasing each source token array immediately as it finishes
+  let mut gen_files : Array[GeneratedFile] = []
+  let mut sfi = 0
+  while sfi < err_selected.length() {
+    let raw_toks = err_tokens[sfi]
+    err_tokens[sfi] = []
+    gen_files.push(lower_file_stage_a_tokens(ctx, err_selected[sfi], raw_toks))
+    sfi = sfi + 1
+  }
+  err_tokens.clear()
 
   // Stage A: topological declaration reordering into single `00_init_order.pion`
   // Test files' top-level `let`/`fn init` are strictly isolated into `00_init_order_test.pion`
@@ -2210,21 +2264,6 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
   for cf in companion_files {
     abi_comps.push(AbiCompanionFile::{ path: cf.0, sha256: cf.2 })
   }
-  let exported_abi_structs = collect_exported_abi_structs(
-    err_selected,
-    ctx.self_pkg_name,
-    ctx.symtab,
-    recipes,
-    ctx.struct_field_renames,
-    opts.target,
-  )
-  let exported_abi_values = collect_exported_abi_values(
-    err_selected,
-    ctx.self_pkg_name,
-    ctx.symtab,
-    recipes,
-    opts.target,
-  )
   let mut has_lib_pion = false
   for gf in gen_files {
     if is_abi_library_pion(gf.rel_path) {
@@ -2269,7 +2308,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
       None => ()
     }
   }
-  let exported_abi_fn_mutation_summaries = collect_exported_abi_fn_mutation_summaries(
+  let (exported_abi_fn_mutation_summaries, auto_imports_by_path) = collect_exported_abi_fn_mutation_summaries_with_imports(
     gen_files,
     ctx.self_pkg_name,
     ctx.symtab,
@@ -2315,7 +2354,7 @@ pub fn transpile_package_with_query_types_and_dep_dirs(
   }
 
   // Prepend platform-neutral headers + auto-emitted `import "<pkg>"` block to every generated file
-  let final_files = prepend_headers_and_imports(gen_files, opts_with_abi, ctx.val_probe_sites, ctx.diags)
+  let final_files = prepend_headers_and_imports(gen_files, opts_with_abi, ctx.val_probe_sites, auto_imports_by_path, ctx.diags)
 
   // Count blockers: any error diagnostic or unresolved drift entry
   let mut blockers = 0
