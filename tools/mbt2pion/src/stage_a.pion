@@ -22697,6 +22697,9 @@ pub fn collect_orig_labeled_loop_locs(
   target : String,
 ) -> Unit {
   for sf in sources {
+    if !str_has(sf.content, "~") {
+      continue
+    }
     let tokens = lex_moonbit(sf.content)
     let n = tokens.length() - 1
     let mut cfg_excluded = false
@@ -23279,6 +23282,18 @@ fn collect_init_probe_origins(tokens : Array[Token], start : Int, end : Int) -> 
 ///| and migrated functions with optional defaults into `ctx.symtab`.
 ///| Skips declarations excluded by `#cfg(...)` for `ctx.opts.target` (#12a P1-1).
 pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -> Unit {
+  let file_tokens : Array[Array[Token]] = []
+  for sf in files {
+    file_tokens.push(lex_moonbit(sf.content))
+  }
+  prescan_package_symbols_tokens(ctx, files, file_tokens)
+}
+
+pub fn prescan_package_symbols_tokens(
+  ctx : StageAContext,
+  files : Array[SourceFile],
+  file_tokens : Array[Array[Token]],
+) -> Unit {
   let prod_all_decls : Map[String, Bool] = Map()
   let bb_priv_decls : Array[String] = []
   let bb_all_idents : Map[String, Bool] = Map()
@@ -23289,8 +23304,10 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
   // observe the same converged, single-lowered `ctx.symtab.type_aliases`.
   let raw_type_aliases : Map[String, String] = Map()
   let pending_using_types : Array[(String, String)] = []
-  for sf in files {
-    let tokens = lex_moonbit(sf.content)
+  let mut p0_fi = 0
+  while p0_fi < files.length() {
+    let sf = files[p0_fi]
+    let tokens = file_tokens[p0_fi]
     let n = tokens.length() - 1
     let mut pi = 0
     let mut p_cfg_excluded = false
@@ -23396,6 +23413,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       }
       pi = pi + 1
     }
+    p0_fi = p0_fi + 1
   }
   for ut in pending_using_types {
     if !ctx.symtab.local_types.contains(ut.0) {
@@ -23513,12 +23531,14 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       None => ()
     }
   }
-  for sf in files {
+  let mut main_fi = 0
+  while main_fi < files.length() {
+    let sf = files[main_fi]
     ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = if sf.is_test { ctx.self_pkg_name } else { "" }
     ctx.all_source_texts.push(sf.content)
     let is_blackbox = sf.rel_path.ends_with("_test.mbt") && !sf.rel_path.ends_with("_wbtest.mbt")
     let bb_decls : Map[String, Bool] = if is_blackbox { ctx.symtab.blackbox_decls } else { Map() }
-    let tokens = lex_moonbit(sf.content)
+    let tokens = file_tokens[main_fi]
     let n = tokens.length() - 1
     // P0-1(a): Pre-populate `ctx.used_idents` across ALL package files before lowering any file
     // so fresh temps and `.val` placeholders can NEVER collide with any user identifier in any file.
@@ -24454,6 +24474,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       }
       i = i + 1
     }
+    main_fi = main_fi + 1
   }
   ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = ""
   // Compute black-box `*_test.mbt` private top-level collisions against production declarations (P0-1: avoid ALL local idents!)
@@ -24498,8 +24519,8 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
       }
     }
   }
-  prescan_recursive_derive_eq_types(ctx, files)
-  prescan_derive_debug_types(ctx, files)
+  prescan_recursive_derive_eq_types_tokens(ctx, files, file_tokens)
+  prescan_derive_debug_types_tokens(ctx, files, file_tokens)
   build_struct_defaults_index(ctx)
 }
 
@@ -24551,13 +24572,20 @@ fn check_pion_c_abi_params(p_str : String) -> Bool {
 }
 
 pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile {
+  lower_file_stage_a_tokens(ctx, sf, lex_moonbit(sf.content))
+}
+
+pub fn lower_file_stage_a_tokens(
+  ctx : StageAContext,
+  sf : SourceFile,
+  raw_tokens : Array[Token],
+) -> GeneratedFile {
   ctx.lifted_fns.clear()
   ctx.cur_is_test = sf.is_test
   ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = if sf.is_test { ctx.self_pkg_name } else { "" }
   ctx.cur_is_blackbox = sf.rel_path.ends_with("_test.mbt") && !sf.rel_path.ends_with("_wbtest.mbt")
   ctx.cur_src = sf.content
   ctx.cur_src_line_starts = src_line_starts(sf.content)
-  let raw_tokens = lex_moonbit(sf.content)
   let tokens = redact_tokens_comments(raw_tokens, ctx.recipes.comment_replaces)
   let n = tokens.length() - 1
   // Pre-populate `ctx.used_idents` with every source identifier (incl. interpolation holes)
@@ -27062,7 +27090,11 @@ fn is_debug_repr_supported_type(ty : String, known : Map[String, Bool], symtab :
   }
 }
 
-fn prescan_derive_debug_types(ctx : StageAContext, files : Array[SourceFile]) -> Unit {
+fn prescan_derive_debug_types_tokens(
+  ctx : StageAContext,
+  files : Array[SourceFile],
+  file_tokens : Array[Array[Token]],
+) -> Unit {
   for ider in ctx.recipes.ignored_derives {
     if ider == "Debug" {
       return
@@ -27070,8 +27102,10 @@ fn prescan_derive_debug_types(ctx : StageAContext, files : Array[SourceFile]) ->
   }
   let cands : Array[DeriveDebugCandidate] = []
   let seen_cand : Map[String, Bool] = Map()
-  for sf in files {
-    let tokens = lex_moonbit(sf.content)
+  let mut dfi = 0
+  while dfi < files.length() {
+    let sf = files[dfi]
+    let tokens = file_tokens[dfi]
     let n = tokens.length() - 1
     let mut i = 0
     while i < n {
@@ -27226,6 +27260,7 @@ fn prescan_derive_debug_types(ctx : StageAContext, files : Array[SourceFile]) ->
       }
       i = i + 1
     }
+    dfi = dfi + 1
   }
   if cands.length() == 0 {
     return

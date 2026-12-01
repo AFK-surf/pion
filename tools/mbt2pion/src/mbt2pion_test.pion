@@ -3435,3 +3435,55 @@ test "mbt2pion::linear_stage_a_delim_span_and_const_arr_parity" {
   assert_true(!ms.unescaped_const_arrays.contains("esc_arr"), "esc_arr escapes to call")
   assert_true(!ms.unescaped_const_arrays.contains("dup_arr"), "same-name dup_arr mutated in second file")
 }
+
+test "mbt2pion::wave2_token_reuse_and_invalidation_parity" {
+  // 1. `redact_tokens_comments` preserves `tokens_indexed`, `match_delim`, and `outer_brace`.
+  let src_c = "// secret note\npub fn f(x : Int) -> Int {\n  (x + 1)\n}\n"
+  let raw_t = lex_moonbit(src_c)
+  let red_t = redact_tokens_comments(raw_t, [CommentReplaceRule::{ from: "secret", to: "public" }])
+  assert_true(tokens_indexed(red_t), "comment redaction must preserve tokens_indexed")
+  assert_eq(red_t.length(), raw_t.length())
+  let mut ri = 0
+  while ri < raw_t.length() {
+    assert_eq(red_t[ri].match_delim, raw_t[ri].match_delim)
+    assert_eq(red_t[ri].outer_brace, raw_t[ri].outer_brace)
+    ri = ri + 1
+  }
+  assert_true(str_has(tokens_to_source(red_t), "public note"), "comment text redacted")
+
+  // 2. `lower_checked_errors_with_env_and_tokens` reuses tokens for unmodified files
+  //    and invalidates (`[]`) tokens for rewritten files (including prepended files).
+  let f_plain = SourceFile::{ rel_path: "a_plain.mbt", content: "pub fn add(x : Int, y : Int) -> Int { x + y }\n", is_test: false }
+  let f_err = SourceFile::{ rel_path: "b_err.mbt", content: "suberror Boom\npub fn blow() -> Int raise Boom { raise Boom }\n", is_test: false }
+  let diags : Array[Diag] = []
+  let (out_s, out_t) = lower_checked_errors_with_env_and_tokens(
+    [f_plain, f_err],
+    default_error_lower_config(),
+    empty_external_error_env(),
+    diags,
+  )
+  assert_eq(out_s.length(), 2)
+  assert_eq(out_t.length(), 2)
+  assert_true(out_t[0].length() > 0 && tokens_indexed(out_t[0]), "unmodified file reuses indexed tokens")
+  assert_eq(out_t[1].length(), 0)
+
+  // 3. `collect_referenced_packages` fast skip when no `::` is present vs normal path.
+  assert_eq(collect_referenced_packages("pub fn plain(x : Int) -> Int { x + 1 }\n").length(), 0)
+  let pkgs = collect_referenced_packages("pub fn use_dep() -> Int { dep_a::f() + dep_b::g() }\n")
+  assert_eq(pkgs.length(), 2)
+  assert_true(pkgs[0] == "dep_a" && pkgs[1] == "dep_b", "referenced packages collected accurately")
+
+  // 4. `preprocess_op_trait_impls` early exit without `impl` and Pass-2 reuse with `impl`.
+  let (no_impl_s, no_impl_ops) = preprocess_op_trait_impls([f_plain], "p")
+  assert_eq(no_impl_s.length(), 1)
+  assert_eq(no_impl_ops.length(), 0)
+  let f_op = SourceFile::{
+    rel_path: "vec.mbt",
+    content: "pub struct Vec2 { x : Int }\npub impl Add for Vec2 with add(self, o) { Vec2::{ x: self.x + o.x } }\n",
+    is_test: false,
+  }
+  let (with_impl_s, with_impl_ops) = preprocess_op_trait_impls([f_plain, f_op], "p")
+  assert_eq(with_impl_s.length(), 2)
+  assert_eq(with_impl_ops.length(), 1)
+  assert_true(with_impl_s[0].content == f_plain.content, "non-impl file passed through untouched")
+}
