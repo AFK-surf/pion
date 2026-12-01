@@ -767,4 +767,71 @@ for diag in diags:
     assert diag["line"] == 6 and diag["col"] == 28, f"expected base/src/lib.pion:6:28, got {diag}"
 PY
 
+# 6i. Deep serial-chain + side-branch + tiny-leaf fan-out workspace: exercises
+# DAG-width auto-sizing, per-worker cache affinity, cold-worker deferral/wake
+# without deadlock, and byte-identical JSON across --jobs 1/2/4/auto (both clean
+# and with a leaf diagnostic).
+DEEP_WS="$TMP_DIR/deep_affinity_ws"
+python3 - "$DEEP_WS" <<'PY'
+import os, sys
+
+root = sys.argv[1]
+pkgs = [
+    ("d_root", [], 20),
+    ("d_mid", ["d_root"], 30),
+    ("d_heavy", ["d_root", "d_mid"], 180),
+    ("d_tail", ["d_root", "d_mid", "d_heavy"], 35),
+    ("d_side_a", ["d_root"], 25),
+    ("d_side_b", ["d_root", "d_side_a"], 25),
+    ("d_leaf_1", ["d_root", "d_mid", "d_heavy"], 2),
+    ("d_leaf_2", ["d_root", "d_mid", "d_heavy"], 2),
+    ("d_leaf_3", ["d_root", "d_mid", "d_heavy", "d_tail"], 2),
+    ("d_leaf_4", ["d_root", "d_mid", "d_heavy", "d_tail"], 2),
+]
+os.makedirs(root, exist_ok=True)
+with open(os.path.join(root, "pion.toml"), "w") as f:
+    f.write("[workspace]\nmembers = [" + ", ".join(f'"{n}"' for n, _, _ in pkgs) + "]\n")
+for name, deps, nfns in pkgs:
+    pdir = os.path.join(root, name, "src")
+    os.makedirs(pdir, exist_ok=True)
+    with open(os.path.join(root, name, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+        if deps:
+            f.write("\n[dependencies]\n")
+            for d in deps:
+                f.write(f'{d} = {{ path = "../{d}" }}\n')
+    lines = [f'import "{d}"\n' for d in deps]
+    for i in range(nfns):
+        ref = f"{deps[-1]}::f_0(x)" if deps else "x"
+        lines.append(f"pub fn f_{i}(x : Int) -> Int {{ {ref} + {i} }}\n")
+    with open(os.path.join(pdir, "lib.pion"), "w") as f:
+        f.write("".join(lines))
+PY
+DEEP_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_j1" "$PIONC" check --jobs 1 --json "$DEEP_WS")"
+DEEP_J2="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_j2" "$PIONC" check --jobs 2 --json "$DEEP_WS")"
+DEEP_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_j4" "$PIONC" check --jobs 4 --json "$DEEP_WS")"
+DEEP_AUTO="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_auto" "$PIONC" check --json "$DEEP_WS")"
+if [ "$DEEP_J1" != "$DEEP_J2" ] || [ "$DEEP_J1" != "$DEEP_J4" ] || [ "$DEEP_J1" != "$DEEP_AUTO" ]; then
+  echo "FAIL: deep-DAG affinity clean check diverged across jobs" >&2
+  exit 1
+fi
+# Inject a type error into a deferred tiny leaf and confirm exact JSON parity.
+printf '\npub fn bad_leaf() -> Int { "oops" }\n' >> "$DEEP_WS/d_leaf_3/src/lib.pion"
+set +e
+DEEP_ERR_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_e1" "$PIONC" check --jobs 1 --json "$DEEP_WS")"
+DEEP_ERR_J1_RC=$?
+DEEP_ERR_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_e4" "$PIONC" check --jobs 4 --json "$DEEP_WS")"
+DEEP_ERR_J4_RC=$?
+DEEP_ERR_AUTO="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_ea" "$PIONC" check --json "$DEEP_WS")"
+DEEP_ERR_AUTO_RC=$?
+set -e
+if [ "$DEEP_ERR_J1_RC" -eq 0 ] || [ "$DEEP_ERR_J4_RC" -eq 0 ] || [ "$DEEP_ERR_AUTO_RC" -eq 0 ]; then
+  echo "FAIL: deep-DAG error check should fail" >&2
+  exit 1
+fi
+if [ "$DEEP_ERR_J1" != "$DEEP_ERR_J4" ] || [ "$DEEP_ERR_J1" != "$DEEP_ERR_AUTO" ]; then
+  echo "FAIL: deep-DAG affinity error JSON diverged across jobs" >&2
+  exit 1
+fi
+
 echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
