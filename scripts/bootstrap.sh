@@ -83,14 +83,11 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
     [ ! "$PION_RT_LIB" -nt "$PION_RT_CLI_LIB" ]; then
     echo "Using pre-built $PION_RT_CLI_LIB (PION_SKIP_RT_TEST=1)"
   else
-    # libpionrt_cli.a = the verified pion_rt.o + a fresh pion_cli.o built with
-    # canonical host flags from scripts/build-runtime.sh (never rewriting $PION_RT_LIB).
+    # libpionrt_cli.a = the verified pion_rt.o extracted directly from $PION_RT_LIB
+    # (never trusting a loose out/pion_rt.o that another build may have written) +
+    # a fresh pion_cli.o built with canonical host flags from scripts/build-runtime.sh.
     RT_OBJ="$TMP_DIR/pion_rt.o"
-    if [ -f "$OUT_DIR/pion_rt.o" ] && [ ! "$PION_RT_LIB" -nt "$OUT_DIR/pion_rt.o" ]; then
-      cp "$OUT_DIR/pion_rt.o" "$RT_OBJ"
-    else
-      (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o)
-    fi
+    (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o)
     RT_FLAGS="$(CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
     # shellcheck disable=SC2086
     "${CC:-cc}" $RT_FLAGS -Wall -Wextra -Werror -c "$CLI_SRC" -o "$TMP_DIR/pion_cli.o"
