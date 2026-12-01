@@ -487,11 +487,19 @@ EOF
   mkdir -p "$FP_CAS_RT_TEST"
   PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
     "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t1.log" 2>&1
-  grep -q 'MISS' "$TMP_DIR/fp_rt_t1.log"
+  if ! grep -q 'MISS' "$TMP_DIR/fp_rt_t1.log"; then
+    echo "FAIL: expected MISS on cold pionc test run:" >&2
+    cat "$TMP_DIR/fp_rt_t1.log" >&2
+    exit 1
+  fi
 
   PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
     "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t2.log" 2>&1
-  grep -q 'HIT' "$TMP_DIR/fp_rt_t2.log"
+  if ! grep -qE 'testmeta=fp_test_pkg HIT bin=|test=fp_test_pkg HIT' "$TMP_DIR/fp_rt_t2.log"; then
+    echo "FAIL: expected testmeta/testbin HIT on warm pionc test run:" >&2
+    cat "$TMP_DIR/fp_rt_t2.log" >&2
+    exit 1
+  fi
 
   PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_b.a" PION_CAS_TRACE=1 \
     "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t3.log" 2>&1
@@ -500,7 +508,28 @@ EOF
     cat "$TMP_DIR/fp_rt_t3.log" >&2
     exit 1
   fi
+
+  # Verify deterministic archive headers (mtime == 0) on both libpionrt.a and `--emit-staticlib`.
+  PION_CACHE_DIR="$FP_CAS_RT_TEST" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static.a" "$TMP_DIR/fp_test_pkg" >/dev/null
+  python3 - "$REAL_RT" "$TMP_DIR/libfp_static.a" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    assert data[:8] == b"!<arch>\n", f"{path}: bad ar magic"
+    pos = 8
+    count = 0
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos + 60]
+        name = hdr[0:16].decode("latin1").strip()
+        mtime = hdr[16:28].decode("latin1").strip()
+        size = int(hdr[48:58].decode("latin1").strip())
+        if name != "//":
+            assert mtime == "0", f"{path}: non-deterministic ar member {name!r} mtime={mtime!r} at offset {pos}"
+            count += 1
+        pos += 60 + size + (size & 1)
+    assert count >= 1, f"{path}: empty archive"
+PY
 fi
-echo "5. Compiler fingerprint SHA-256 invalidation (same-size qbe / libpionrt.a) -> OK"
+echo "5. Compiler fingerprint SHA-256 invalidation & deterministic ar archives -> OK"
 
 echo "PASS: p74e_cli_cas_hygiene"

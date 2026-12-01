@@ -258,7 +258,7 @@ if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$OUT_DIR/pion_rt.o"
 fi
 rm -f "$OUT_DIR/libpionrt.a"
-ar rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
+ar rcsD "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
 LIB_SIZE="$(wc -c < "$OUT_DIR/libpionrt.a" | tr -d ' ')"
 echo "Linux ${LINUX_ARCH_LABEL} libpionrt.a size: ${LIB_SIZE} bytes"
 if [ "$LIB_SIZE" -ge 65536 ]; then
@@ -267,7 +267,7 @@ if [ "$LIB_SIZE" -ge 65536 ]; then
 fi
 "$CC" -std=c11 "$RT_OPT" $RT_EXTRA -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
 rm -f "$OUT_DIR/libpionrt_cli.a"
-ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+ar rcsD "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
 
 PROF_FP_FLAGS="-fno-omit-frame-pointer"
 if "$CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
@@ -279,8 +279,8 @@ fi
 "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
 "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
 rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
 export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
 export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 
