@@ -155,13 +155,13 @@ case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
     RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
-    RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
+    RT_PROBE_FLAGS="-mno-outline -fno-jump-tables -fno-stack-protector"
     STRIP_MODE="darwin"
     ;;
   Linux:aarch64|Linux:arm64)
     CC="${CC:-cc}"
     RT_FLAGS="-std=c11 -Os -mbranch-protection=none -fno-stack-protector -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
-    RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables"
+    RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="elf"
     ;;
   Linux:*)
@@ -173,7 +173,7 @@ case "$UNAME_S:$UNAME_M" in
   MINGW*:*|MSYS*:*|CYGWIN*:*)
     CC="${CC:-gcc}"
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
-    RT_PROBE_FLAGS=""
+    RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="none"
     ;;
   *)

@@ -2771,7 +2771,7 @@ pion_atomic_u32 pion_test_scope_reaped_total = 0;
 #endif
 
 #ifdef _WIN32
-static unsigned __stdcall pion_spawn_trampoline(void *arg) {
+static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg) {
     PionSpawnTask *task = (PionSpawnTask *)arg;
     void (*fn)(void *) = task->fn;
     void *env = task->env;
