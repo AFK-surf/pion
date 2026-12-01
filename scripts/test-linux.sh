@@ -248,7 +248,7 @@ else
   RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
 fi
 for _rt_flag in $RT_PROBE_FLAGS; do
-  if "$CC" "$_rt_flag" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+  if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
     RT_EXTRA="$RT_EXTRA $_rt_flag"
   fi
 done

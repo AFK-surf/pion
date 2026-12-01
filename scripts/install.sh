@@ -92,7 +92,7 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
       RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     fi
     for _rt_flag in $RT_PROBE_FLAGS; do
-      if "$CC_BIN" "$_rt_flag" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+      if printf 'int x;\n' | "$CC_BIN" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
         RT_LINUX_FLAGS="$RT_LINUX_FLAGS $_rt_flag"
       fi
     done

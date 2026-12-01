@@ -119,7 +119,7 @@ static PION_COLD PION_MINSIZE uint32_t pion_cur_tid_slow(void) {
     return t;
 }
 
-static PION_NOINLINE PION_COLD uint32_t pion_cur_tid_mt(void) {
+static PION_SIZE_SHARED uint32_t pion_cur_tid_mt(void) {
     uint32_t t = tls_tid;
     if (__builtin_expect(t == 0, 0)) {
         return pion_cur_tid_slow();
@@ -1065,7 +1065,7 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*f
     }
 }
 
-PION_NOINLINE PION_MINSIZE void pion_rc_freeze(void *obj) {
+PION_NOINLINE void pion_rc_freeze(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
     if ((hdr->flags & PION_FLAG_IMMORTAL) || hdr->owner_tid == 0) {
@@ -1867,7 +1867,7 @@ static __attribute__((noinline)) PION_MINSIZE void pion_strbuf_grow(PionStrBuf *
     sb->cap = ncap;
 }
 
-static inline PION_HOT void pion_strbuf_reserve(PionStrBuf *sb, int64_t add) {
+static inline void pion_strbuf_reserve(PionStrBuf *sb, int64_t add) {
     int64_t need = sb->len + add + 1;
     if (__builtin_expect(need > sb->cap, 0)) {
         pion_strbuf_grow(sb, need);

@@ -37,7 +37,7 @@ case "$UNAME_S:$UNAME_M" in
     CC="${CC:-cc}"
     RT_FLAGS="-O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     for _rt_flag in -fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1; do
-      if "$CC" "$_rt_flag" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
         RT_FLAGS="$RT_FLAGS $_rt_flag"
       fi
     done
@@ -48,7 +48,7 @@ case "$UNAME_S:$UNAME_M" in
     CC="${CC:-cc}"
     RT_FLAGS="-Os -mbranch-protection=none -fno-stack-protector -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     for _rt_flag in -fno-semantic-interposition -fno-jump-tables; do
-      if "$CC" "$_rt_flag" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
         RT_FLAGS="$RT_FLAGS $_rt_flag"
       fi
     done
