@@ -151,14 +151,12 @@ UNAME_M="$(uname -m)"
 
 STRIP_MODE="elf"
 RT_PROBE_FLAGS=""
-CASE_INSENSITIVE_FS=0
 case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
     RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
     RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
     STRIP_MODE="darwin"
-    CASE_INSENSITIVE_FS=1
     ;;
   Linux:aarch64|Linux:arm64)
     CC="${CC:-cc}"
@@ -177,7 +175,6 @@ case "$UNAME_S:$UNAME_M" in
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS=""
     STRIP_MODE="none"
-    CASE_INSENSITIVE_FS=1
     ;;
   *)
     CC="${CC:-cc}"
@@ -259,48 +256,6 @@ if [ -n "$PUBLISH_OBJ_DIR" ]; then
   fi
 fi
 
-canon_target_key() {
-  _p="$1"
-  _d="$(CDPATH= cd -P -- "$(dirname -- "$_p")" && pwd -P)"
-  _b="$(basename -- "$_p")"
-  if [ "$CASE_INSENSITIVE_FS" -eq 1 ]; then
-    _b="$(printf '%s' "$_b" | tr '[:upper:]' '[:lower:]')"
-  fi
-  printf '%s/%s' "$_d" "$_b"
-}
-
-check_distinct_pair() {
-  _n1="$1"
-  _p1="$2"
-  _k1="$3"
-  _n2="$4"
-  _p2="$5"
-  _k2="$6"
-  if [ "$_k1" = "$_k2" ] || { [ -e "$_p1" ] && [ -e "$_p2" ] && [ "$_p1" -ef "$_p2" ]; }; then
-    echo "error: $_n1 and $_n2 resolve to the same destination: $_p1 / $_p2" >&2
-    exit 2
-  fi
-}
-
-KEY_RT="$(canon_target_key "$RT_LIB")"
-KEY_CLI=""
-KEY_RTO=""
-KEY_CLIO=""
-if [ "$BUILD_CLI" -eq 1 ]; then
-  KEY_CLI="$(canon_target_key "$CLI_LIB")"
-  check_distinct_pair "--rt-lib" "$RT_LIB" "$KEY_RT" "--cli-lib" "$CLI_LIB" "$KEY_CLI"
-fi
-if [ -n "$PUBLISH_OBJ_DIR" ]; then
-  KEY_RTO="$(canon_target_key "$RT_OBJ_OUT")"
-  check_distinct_pair "--rt-lib" "$RT_LIB" "$KEY_RT" "pion_rt.o" "$RT_OBJ_OUT" "$KEY_RTO"
-  if [ "$BUILD_CLI" -eq 1 ]; then
-    KEY_CLIO="$(canon_target_key "$CLI_OBJ_OUT")"
-    check_distinct_pair "--cli-lib" "$CLI_LIB" "$KEY_CLI" "pion_rt.o" "$RT_OBJ_OUT" "$KEY_RTO"
-    check_distinct_pair "--rt-lib" "$RT_LIB" "$KEY_RT" "pion_cli.o" "$CLI_OBJ_OUT" "$KEY_CLIO"
-    check_distinct_pair "--cli-lib" "$CLI_LIB" "$KEY_CLI" "pion_cli.o" "$CLI_OBJ_OUT" "$KEY_CLIO"
-  fi
-fi
-
 # Always compile and archive inside a private per-invocation temp directory so
 # concurrent builds sharing --out-dir never clobber each other's .o inputs, and
 # no destination file is modified until every compile and the size gate pass.
@@ -309,8 +264,16 @@ RT_LIB_TMP=""
 CLI_LIB_TMP=""
 RT_OBJ_TMP=""
 CLI_OBJ_TMP=""
+CLAIM_RT=""
+CLAIM_CLI=""
+CLAIM_RTO=""
+CLAIM_CLIO=""
 cleanup() {
   rm -rf "$WORK_DIR"
+  [ -z "$CLAIM_RT" ] || rmdir "$CLAIM_RT" 2>/dev/null || true
+  [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
+  [ -z "$CLAIM_RTO" ] || rmdir "$CLAIM_RTO" 2>/dev/null || true
+  [ -z "$CLAIM_CLIO" ] || rmdir "$CLAIM_CLIO" 2>/dev/null || true
   [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
   [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
   [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
@@ -319,6 +282,54 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Let the target filesystem decide whether any two final output paths collide
+# (covers symlinks, parent/basename case-insensitivity, Unicode NFC/NFD, etc.)
+# by exclusively claiming a unique sibling marker directory per output, plus
+# `-ef` for already-existing hardlinks/symlinks.
+CLAIM_SUFFIX=".pion-rt-claim.$$"
+claim_target() {
+  _var="$1"
+  _label="$2"
+  _path="$3"
+  _c="${_path}${CLAIM_SUFFIX}"
+  if ! mkdir "$_c" 2>/dev/null; then
+    echo "error: output path collides with another output destination ($_label): $_path" >&2
+    exit 2
+  fi
+  eval "$_var=\"\$_c\""
+}
+
+check_not_same_existing() {
+  _n1="$1"
+  _p1="$2"
+  _n2="$3"
+  _p2="$4"
+  if [ -e "$_p1" ] && [ -e "$_p2" ] && [ "$_p1" -ef "$_p2" ]; then
+    echo "error: $_n1 and $_n2 resolve to the same existing file: $_p1 / $_p2" >&2
+    exit 2
+  fi
+}
+
+claim_target CLAIM_RT "--rt-lib" "$RT_LIB"
+if [ "$BUILD_CLI" -eq 1 ]; then
+  claim_target CLAIM_CLI "--cli-lib" "$CLI_LIB"
+  check_not_same_existing "--rt-lib" "$RT_LIB" "--cli-lib" "$CLI_LIB"
+fi
+if [ -n "$PUBLISH_OBJ_DIR" ]; then
+  claim_target CLAIM_RTO "pion_rt.o" "$RT_OBJ_OUT"
+  check_not_same_existing "--rt-lib" "$RT_LIB" "pion_rt.o" "$RT_OBJ_OUT"
+  if [ "$BUILD_CLI" -eq 1 ]; then
+    claim_target CLAIM_CLIO "pion_cli.o" "$CLI_OBJ_OUT"
+    check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_rt.o" "$RT_OBJ_OUT"
+    check_not_same_existing "--rt-lib" "$RT_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
+    check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
+  fi
+fi
+rmdir "$CLAIM_RT" && CLAIM_RT=""
+[ -z "$CLAIM_CLI" ] || { rmdir "$CLAIM_CLI" && CLAIM_CLI=""; }
+[ -z "$CLAIM_RTO" ] || { rmdir "$CLAIM_RTO" && CLAIM_RTO=""; }
+[ -z "$CLAIM_CLIO" ] || { rmdir "$CLAIM_CLIO" && CLAIM_CLIO=""; }
 
 pion_ar() {
   if [ "$UNAME_S" = "Darwin" ]; then
