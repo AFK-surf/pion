@@ -6069,6 +6069,40 @@ fn tc_err(
 }
 
 ///|
+fn is_builtin_receiver_type(name : String) -> Bool {
+  name == "Int" ||
+  name == "Int64" ||
+  name == "UInt" ||
+  name == "UInt64" ||
+  name == "Double" ||
+  name == "Float" ||
+  name == "Float32" ||
+  name == "Bool" ||
+  name == "Byte" ||
+  name == "Int8" ||
+  name == "Char" ||
+  name == "String" ||
+  name == "Unit" ||
+  name == "Never" ||
+  name == "Ptr" ||
+  name == "StringBuilder" ||
+  name == "Bytes" ||
+  name == "StrView" ||
+  name == "BytesView" ||
+  name == "World" ||
+  name == "Scope" ||
+  name == "AtomicInt" ||
+  name == "Array" ||
+  name == "FixedArray" ||
+  name == "ImmArray" ||
+  name == "Option" ||
+  name == "Result" ||
+  name == "Map" ||
+  name == "Channel" ||
+  name == "Mutex"
+}
+
+///|
 fn resolve_type_expr(
   tc : TypeChecker,
   te : TypeExpr,
@@ -28336,27 +28370,92 @@ fn check_package_with_imports_mapped_plan_qt(
             bi = bi + 1
           }
           if fd.receiver_type != "" {
-            let mk = fd.receiver_type + "::" + fd.name
-            match tc.methods.get(mk) {
-              Some(prev) =>
-                tc_err(
-                  tc,
-                  fd.span,
-                  "E_DUP_DEF",
-                  "duplicate method `" +
-                  mk +
-                  "` (first defined at " +
-                  prev.decl.span.file +
-                  ":" +
-                  prev.decl.span.line.to_string() +
-                  ")",
-                  "unique method name",
-                  mk,
-                  "rename or remove the duplicate method `" + mk + "`",
-                )
-              None => tc.method_names.push(mk)
+            let r = fd.receiver_type
+            let mk = r + "::" + fd.name
+            let is_local_nominal = !has_qual_sep(r) &&
+              (tc.structs.contains(r) || tc.enums.contains(r))
+            let is_pkg_alias = match tc.import_aliases.get(r) {
+              Some(_) => true
+              None => tc.imported_pkgs.contains(r) || dep_map.contains(r)
             }
-            tc.methods.set(mk, finfo)
+            let recv_valid = if is_local_nominal {
+              true
+            } else if is_pkg_alias {
+              tc_err(
+                tc,
+                fd.span,
+                "E_TYPE_MISMATCH",
+                "cannot define method `" + mk + "` on imported package `" + r + "`",
+                "local struct, enum, or built-in type",
+                "imported package `" + r + "`",
+                "remove the `" +
+                r +
+                "::` prefix to define a top-level function in this package, or define `" +
+                fd.name +
+                "` inside package `" +
+                r +
+                "`",
+              )
+              false
+            } else if is_builtin_receiver_type(r) {
+              true
+            } else if !has_qual_sep(r) && tc.traits.contains(r) {
+              tc_err(
+                tc,
+                fd.span,
+                "E_TYPE_MISMATCH",
+                "cannot define inherent method `" + mk + "` on trait `" + r + "`",
+                "local struct, enum, or built-in type",
+                "trait `" + r + "`",
+                "declare `" +
+                fd.name +
+                "` inside `trait " +
+                r +
+                "` or implement it via `impl " +
+                r +
+                " for Type { ... }`",
+              )
+              false
+            } else {
+              tc_err(
+                tc,
+                fd.span,
+                "E_TYPE_MISMATCH",
+                "unknown receiver type `" + r + "` in method `" + mk + "`",
+                "defined local struct, enum, or built-in type",
+                r,
+                "declare `struct " +
+                r +
+                "` or `enum " +
+                r +
+                "` in this package, or remove the `" +
+                r +
+                "::` prefix",
+              )
+              false
+            }
+            if recv_valid {
+              match tc.methods.get(mk) {
+                Some(prev) =>
+                  tc_err(
+                    tc,
+                    fd.span,
+                    "E_DUP_DEF",
+                    "duplicate method `" +
+                    mk +
+                    "` (first defined at " +
+                    prev.decl.span.file +
+                    ":" +
+                    prev.decl.span.line.to_string() +
+                    ")",
+                    "unique method name",
+                    mk,
+                    "rename or remove the duplicate method `" + mk + "`",
+                  )
+                None => tc.method_names.push(mk)
+              }
+              tc.methods.set(mk, finfo)
+            }
           } else {
             match tc.fns.get(fd.name) {
               Some(prev) =>
