@@ -5974,6 +5974,9 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
     }
     let empty_vt : Map[String, String] = Map()
     let empty_forb : Map[String, Bool] = Map()
+    let const_arr_cands : Array[(String, Int, Int)] = []
+    let const_arr_safe : Array[Bool] = []
+    let const_arr_by_name : Map[String, Array[Int]] = Map()
     for cand in top_level_map_cands {
       let c_fi = cand.0
       let c_nm = cand.1
@@ -6007,42 +6010,68 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
           dk = dk - 1
         }
         if !decl_is_pub && decl_ni >= 0 {
-          let cname_set : Map[String, Bool] = Map()
-          cname_set[c_nm] = true
-          let mut all_reads_safe = true
-          let mut fi_u = 0
-          while fi_u < all_tokens.length() && all_reads_safe {
-            let ts_u = all_tokens[fi_u]
-            let nu = ts_u.length() - 1
-            let mut ui = 0
-            while ui < nu && all_reads_safe {
-              let utk = ts_u[ui]
-              if utk.kind == TokenKind::InterpString || utk.kind == TokenKind::InterpMultiline || utk.kind == TokenKind::StringLit {
-                for sub in interp_holes(utk.raw) {
-                  if sub.length() > 1 && span_mentions(sub, 0, sub.length() - 1, cname_set) {
-                    all_reads_safe = false
-                    break
+          let ci = const_arr_cands.length()
+          const_arr_cands.push((c_nm, c_fi, decl_ni))
+          const_arr_safe.push(true)
+          let idxs = match const_arr_by_name.get(c_nm) {
+            Some(xs) => xs
+            None => {
+              let xs : Array[Int] = []
+              const_arr_by_name[c_nm] = xs
+              xs
+            }
+          }
+          idxs.push(ci)
+        }
+      }
+    }
+    // Single O(T) scan over `all_tokens` checking all candidate top-level array constants together
+    // (avoids O(K * T) whole-package rescans and O(K * H) repeated `interp_holes` lexing).
+    if const_arr_cands.length() > 0 {
+      let mut safe_remaining = const_arr_cands.length()
+      let mut fi_u = 0
+      while fi_u < all_tokens.length() && safe_remaining > 0 {
+        let ts_u = all_tokens[fi_u]
+        let nu = ts_u.length() - 1
+        let mut ui = 0
+        while ui < nu && safe_remaining > 0 {
+          let utk = ts_u[ui]
+          if utk.kind == TokenKind::InterpString || utk.kind == TokenKind::InterpMultiline || utk.kind == TokenKind::StringLit {
+            if utk.raw.contains("\\{") {
+              for sub in interp_holes(utk.raw) {
+                let sub_n = sub.length() - 1
+                let mut sk = 0
+                while sk < sub_n {
+                  if sub[sk].kind == TokenKind::Ident &&
+                  !(sk > 0 && (sub[sk - 1].kind == TokenKind::Dot || sub[sk - 1].kind == TokenKind::ColonColon)) {
+                    match const_arr_by_name.get(sub[sk].raw) {
+                      Some(cidxs) => {
+                        for ci in cidxs {
+                          if const_arr_safe[ci] {
+                            const_arr_safe[ci] = false
+                            safe_remaining = safe_remaining - 1
+                          }
+                        }
+                      }
+                      None => ()
+                    }
                   }
+                  sk = sk + 1
                 }
-              } else if utk.kind == TokenKind::Ident && utk.raw == c_nm {
-                if fi_u == c_fi && ui == decl_ni {
-                  ui = ui + 1
-                  continue
-                }
-                // Field/member access `.c_nm` or `::c_nm` is not the global itself.
+              }
+            }
+          } else if utk.kind == TokenKind::Ident {
+            match const_arr_by_name.get(utk.raw) {
+              Some(cidxs) => {
+                // Compute token-local read-only classification once for this occurrence.
+                let mut occ_safe = false
                 if ui > 0 && (ts_u[ui - 1].kind == TokenKind::Dot || ts_u[ui - 1].kind == TokenKind::ColonColon) {
-                  ui = ui + 1
-                  continue
-                }
-                // `for ... in c_nm {`
-                if ui >= 2 && ts_u[ui - 1].kind == TokenKind::Keyword && ts_u[ui - 1].raw == "in" &&
+                  occ_safe = true
+                } else if ui >= 2 && ts_u[ui - 1].kind == TokenKind::Keyword && ts_u[ui - 1].raw == "in" &&
                 ui + 1 < nu && ts_u[ui + 1].kind == TokenKind::LBrace {
-                  ui = ui + 1
-                  continue
+                  occ_safe = true
                 }
-                // Read-only indexing `c_nm[idx]` (never `c_nm[idx] = ...` / `+=` etc.,
-                // and NEVER slice `c_nm[a:b]` which creates an aliasing ArrayView).
-                if ui + 1 < nu && ts_u[ui + 1].kind == TokenKind::LBracket && !ts_u[ui + 1].newline_before {
+                if !occ_safe && ui + 1 < nu && ts_u[ui + 1].kind == TokenKind::LBracket && !ts_u[ui + 1].newline_before {
                   let rb_u = find_matching_delim(ts_u, ui + 1)
                   if rb_u > ui + 1 && rb_u < nu {
                     let mut has_top_colon = false
@@ -6062,62 +6091,67 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
                     let is_assign = after_raw.ends_with("=") && after_raw != "==" &&
                     after_raw != "!=" && after_raw != "<=" && after_raw != ">="
                     if !has_top_colon && !is_assign {
-                      ui = ui + 1
-                      continue
+                      occ_safe = true
                     }
                   }
                 }
-                // Safe read-only method calls: `.length()`, `.is_empty()`, `.get(...)`, `.contains(...)`, `.copy()`
-                // or immediate non-escaping `.iter().(any|all|find_first|count|collect|to_array|head|last|nth)(...)`
-                if ui + 3 < nu && ts_u[ui + 1].kind == TokenKind::Dot &&
+                if !occ_safe && ui + 3 < nu && ts_u[ui + 1].kind == TokenKind::Dot &&
                 ts_u[ui + 2].kind == TokenKind::Ident && ts_u[ui + 3].kind == TokenKind::LParen {
                   let um = ts_u[ui + 2].raw
                   if um == "length" || um == "is_empty" || um == "get" || um == "contains" || um == "copy" {
-                    ui = ui + 1
-                    continue
-                  }
-                  if (um == "iter" || um == "iter2" || um == "rev_iter") &&
+                    occ_safe = true
+                  } else if (um == "iter" || um == "iter2" || um == "rev_iter") &&
                   ui + 7 < nu && find_matching_delim(ts_u, ui + 3) == ui + 4 &&
                   ts_u[ui + 5].kind == TokenKind::Dot && ts_u[ui + 7].kind == TokenKind::LParen {
                     let uc = ts_u[ui + 6].raw
                     if uc == "any" || uc == "all" || uc == "find_first" || uc == "count" ||
                     uc == "collect" || uc == "to_array" || uc == "head" || uc == "last" || uc == "nth" {
-                      ui = ui + 1
-                      continue
+                      occ_safe = true
                     }
                   }
                 }
-                // Already-rewritten `mbt_compat::arr_iter(c_nm).<imm_consumer>(...)` or `mbt_compat::arr_get(c_nm, ...)`
-                if ui >= 4 && ts_u[ui - 1].kind == TokenKind::LParen &&
+                if !occ_safe && ui >= 4 && ts_u[ui - 1].kind == TokenKind::LParen &&
                 ts_u[ui - 2].kind == TokenKind::Ident && ts_u[ui - 3].kind == TokenKind::ColonColon &&
                 ts_u[ui - 4].raw == "mbt_compat" && !pkg.top_level_bindings.contains("mbt_compat") {
                   let mf = ts_u[ui - 2].raw
                   if (mf == "arr_get" || mf == "arr_last" || mf == "arr_contains") &&
                   ui + 1 < nu && (ts_u[ui + 1].kind == TokenKind::Comma || ts_u[ui + 1].kind == TokenKind::RParen) {
-                    ui = ui + 1
-                    continue
-                  }
-                  if (mf == "arr_iter" || mf == "arr_iter2" || mf == "arr_rev_iter") &&
+                    occ_safe = true
+                  } else if (mf == "arr_iter" || mf == "arr_iter2" || mf == "arr_rev_iter") &&
                   ui + 4 < nu && ts_u[ui + 1].kind == TokenKind::RParen &&
                   ts_u[ui + 2].kind == TokenKind::Dot && ts_u[ui + 4].kind == TokenKind::LParen {
                     let uc = ts_u[ui + 3].raw
                     if uc == "any" || uc == "all" || uc == "find_first" || uc == "count" ||
                     uc == "collect" || uc == "to_array" || uc == "head" || uc == "last" || uc == "nth" {
-                      ui = ui + 1
-                      continue
+                      occ_safe = true
                     }
                   }
                 }
-                all_reads_safe = false
+                if !occ_safe {
+                  for ci in cidxs {
+                    if const_arr_safe[ci] {
+                      let cand_info = const_arr_cands[ci]
+                      if !(fi_u == cand_info.1 && ui == cand_info.2) {
+                        const_arr_safe[ci] = false
+                        safe_remaining = safe_remaining - 1
+                      }
+                    }
+                  }
+                }
               }
-              ui = ui + 1
+              None => ()
             }
-            fi_u = fi_u + 1
           }
-          if all_reads_safe {
-            pkg.unescaped_const_arrays[c_nm] = true
-          }
+          ui = ui + 1
         }
+        fi_u = fi_u + 1
+      }
+      let mut ci = 0
+      while ci < const_arr_cands.length() {
+        if const_arr_safe[ci] {
+          pkg.unescaped_const_arrays[const_arr_cands[ci].0] = true
+        }
+        ci = ci + 1
       }
     }
   }
