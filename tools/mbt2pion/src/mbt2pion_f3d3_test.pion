@@ -504,3 +504,91 @@ test "F3d3-7: Astra 5 adversarial regressions (struct update order, shadowed pan
   assert_true(str_has(r_r2.files[0].content, "mbt_compat::MbtJson::Object("), "head_g & keep2(0, _) emit MbtJson::Object")
   assert_true(str_has(r_r2.files[0].content, "let (__mbt_sp_user, a) ="), "guard preserves user explicit alias __mbt_sp_user")
 }
+
+test "F3d3-8: dot_needs_loc on block/array-index receivers, .mbti Self substitution, and Stage B backfill" {
+  // 1. `.mbti` `Self` substitution in method parameter & return types
+  let mbti_self = "package \"dep/view\"\n" +
+  "pub struct View { id : Int }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn View::box(Self, (Self) -> Unit, loc~ : SourceLoc) -> Self\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn View::words(Self, String, loc~ : SourceLoc) -> Self\n"
+  let st = empty_symbol_table()
+  symtab_load_mbti(st, "view/pkg.generated.mbti", mbti_self)
+  assert_true(st.autofill_loc_fns.contains("view::View::box"), "mbti View::box marked autofill_loc")
+  assert_true(st.autofill_loc_method_names.contains("box"), "mbti box indexed in autofill_loc_method_names")
+  match st.fn_param_types.get("view::View::box") {
+    Some(pts) => assert_true(pts.length() >= 2 && pts[1].1 == "(view::View) -> Unit", "mbti Self substituted to view::View in closure param")
+    None => assert_true(false, "view::View::box params must be loaded")
+  }
+  match st.fn_ret_types.get("view::View::box") {
+    Some(rty) => assert_true(rty == "view::View", "mbti Self return type substituted to view::View")
+    None => assert_true(false, "view::View::box ret type must be loaded")
+  }
+
+  // 2. Stage A block expression & array literal index receivers propagate View + inject nested autofill loc=
+  let blk_src = "pub struct View { id : Int }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn View::box(self : View, make : (View) -> Unit, loc~ : SourceLoc) -> View { let _ = make; let _ = loc; self }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn View::words(self : View, s : String, loc~ : SourceLoc) -> View { let _ = s; let _ = loc; self }\n" +
+  "pub fn run(parent : View) -> Unit {\n" +
+  "  [parent][0].box(fn(w) { w.words(\"arr\") |> ignore }) |> ignore\n" +
+  "  let bv = {\n" +
+  "    let tmp = parent\n" +
+  "    tmp\n" +
+  "  }\n" +
+  "  bv.box(fn(w) { w.words(\"blk\") |> ignore }) |> ignore\n" +
+  "}\n"
+  let r_blk = transpile_package([SourceFile::{ rel_path: "blk.mbt", content: blk_src, is_test: false }], empty_api_map(), default_recipes(), [], [], default_options(), [], false, noop_check)
+  assert_true(r_blk.diagnostics.length() == 0, "block & array-index receiver transpiles with 0 diags")
+  let blk_out = r_blk.files[0].content
+  assert_true(str_has(blk_out, "w.words(\"arr\", loc=\"blk.mbt:7:27-7:41\")"), "array-index receiver propagates closure param & injects nested loc=")
+  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:7:3-7:54\")"), "array-index receiver injects outer .box loc=")
+  assert_true(str_has(blk_out, "w.words(\"blk\", loc=\"blk.mbt:12:18-12:32\")"), "block-expr receiver propagates closure param & injects nested loc=")
+  assert_true(str_has(blk_out, "}, loc=\"blk.mbt:12:3-12:45\")"), "block-expr receiver injects outer .box loc=")
+
+  // 3. Stage B `stage_b_backfill_dot_autofill_loc`:
+  //    interleaved unresolved Ctx::box + resolved Ctx::box + unresolved nested View::box/words + 0-arg clip()
+  let gen_src = "pub fn demo(c : ui::Ctx, p : view::View) -> Unit {\n" +
+  "  id(c).box(fn() { }) |> ignore\n" +
+  "  c.box(fn() { }) |> ignore\n" +
+  "  id(p).box(fn(w) { w.words(\"g\") |> ignore }) |> ignore\n" +
+  "  id(p).clip() |> ignore\n" +
+  "}\n"
+  let p_idc = gen_src.index_of("id(c).box(fn() { })")
+  let p_c = gen_src.index_of("  c.box(fn() { })") + 2
+  let p_idp1 = gen_src.index_of("id(p).box(fn(w) { w.words(\"g\") |> ignore })")
+  let p_w = gen_src.index_of("w.words(\"g\")")
+  let p_idp2 = gen_src.index_of("id(p).clip()")
+  let qt = parse_pkg_query_types_json(
+    cprt_qt_json_for_file(
+      "demo.pion",
+      cprt_qt_expr_entry(p_idc + 6, p_idc, p_idc + 19, "ui__aabbccdd::Ctx") + "," +
+      cprt_qt_expr_entry(p_c + 2, p_c, p_c + 15, "ui__aabbccdd::Ctx") + "," +
+      cprt_qt_expr_entry(p_idp1 + 6, p_idp1, p_idp1 + 43, "view__11223344::View") + "," +
+      cprt_qt_expr_entry(p_w + 2, p_w, p_w + 12, "view__11223344::View") + "," +
+      cprt_qt_expr_entry(p_idp2 + 6, p_idp2, p_idp2 + 12, "view__11223344::View"),
+    ),
+  )
+  assert_true(qt.ok, "synthetic query-types json parsed")
+  let af : Map[String, Bool] = Map()
+  af["view::View::box"] = true
+  af["view::View::words"] = true
+  af["view::View::clip"] = true
+  let pending : Array[PendingDotLocSite] = [
+    PendingDotLocSite::{ file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:2:3-2:22\"", arity: 1, recv_snippet: "id(c)", args_prefix: "fn ( ) {" },
+    PendingDotLocSite::{ file: "demo.pion", method: "box", loc_lit: "\"demo.mbt:4:3-4:46\"", arity: 1, recv_snippet: "id(p)", args_prefix: "fn ( w ) {" },
+    PendingDotLocSite::{ file: "demo.pion", method: "words", loc_lit: "\"demo.mbt:4:21-4:33\"", arity: 1, recv_snippet: "w", args_prefix: "\"g\"" },
+    PendingDotLocSite::{ file: "demo.pion", method: "clip", loc_lit: "\"demo.mbt:5:3-5:15\"", arity: 0, recv_snippet: "id(p)", args_prefix: "" },
+  ]
+  let gf = GeneratedFile::{ rel_path: "demo.pion", content: gen_src, source_file: "demo.mbt", anchors: [] }
+  let (bf_files, bf_changed) = stage_b_backfill_dot_autofill_loc([gf], qt, af, pending, "demo")
+  assert_true(bf_changed, "stage_b_backfill_dot_autofill_loc must report change")
+  let bf_out = bf_files[0].content
+  assert_true(str_has(bf_out, "id(c).box(fn() { })"), "unresolved Ctx::box must NOT receive loc=")
+  assert_true(str_has(bf_out, "c.box(fn() { })"), "resolved Ctx::box must NOT receive loc=")
+  assert_true(str_has(bf_out, "w.words(\"g\", loc=\"demo.mbt:4:21-4:33\")"), "nested w.words receives exact loc=")
+  assert_true(str_has(bf_out, "}, loc=\"demo.mbt:4:3-4:46\")"), "unresolved id(p).box receives its own exact loc= (not id(c)'s)")
+  assert_true(str_has(bf_out, "id(p).clip(loc=\"demo.mbt:5:3-5:15\")"), "0-arg id(p).clip() receives loc= without leading comma")
+}

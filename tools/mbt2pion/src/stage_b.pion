@@ -12295,3 +12295,232 @@ pub fn stage_b_lower_string_sorts(cur_files : Array[GeneratedFile], pkg_qt : Pkg
   }
   (out_files, any_changed)
 }
+
+struct ScannedDotLocCall {
+  close_p_byte : Int
+  needs_comma : Bool
+  is_autofill : Bool
+  arity : Int
+  recv_snippet : String
+  args_prefix : String
+}
+
+///| Backfill `#callsite(autofill(loc))` arguments on dot-method calls whose receiver type was
+///| unresolved in Stage A, using `pionc`'s exact query-types (`pkg_qt`).
+///| Only injects `loc=<mbt_span>` when `pionc` proves `rbase + "::" + method` is in
+///| `autofill_loc_fns` and the call has no explicit `loc` argument; non-autofill methods
+///| sharing the same name (e.g. `ui::Ctx::box` vs `view::View::box`) are never modified.
+pub fn stage_b_backfill_dot_autofill_loc(
+  cur_files : Array[GeneratedFile],
+  pkg_qt : PkgQueryTypes,
+  autofill_loc_fns : Map[String, Bool],
+  pending_sites : Array[PendingDotLocSite],
+  self_pkg_name : String,
+) -> (Array[GeneratedFile], Bool) {
+  if !pkg_qt.ok || pending_sites.length() == 0 {
+    return (cur_files, false)
+  }
+  let sites_by_file : Map[String, Map[String, Array[PendingDotLocSite]]] = Map()
+  for ps in pending_sites {
+    let by_m = match sites_by_file.get(ps.file) {
+      Some(m) => m
+      None => {
+        let m : Map[String, Array[PendingDotLocSite]] = Map()
+        sites_by_file[ps.file] = m
+        m
+      }
+    }
+    let arr = match by_m.get(ps.method) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[PendingDotLocSite] = []
+        by_m[ps.method] = xs
+        xs
+      }
+    }
+    arr.push(ps)
+  }
+  let out_files : Array[GeneratedFile] = []
+  let mut any_changed = false
+  for f in cur_files {
+    let by_method = match sites_by_file.get(f.rel_path) {
+      Some(m) => m
+      None => {
+        out_files.push(f)
+        continue
+      }
+    }
+    let qfi = match pkg_qt.files.get(f.rel_path) {
+      Some(q) => q
+      None => {
+        out_files.push(f)
+        continue
+      }
+    }
+    let tokens = lex_moonbit(f.content)
+    let n = tokens.length() - 1
+    let calls_by_method : Map[String, Array[ScannedDotLocCall]] = Map()
+    let mut ti = 1
+    while ti + 2 < n {
+      if tokens[ti].kind == TokenKind::Dot && tokens[ti + 1].kind == TokenKind::Ident &&
+      tokens[ti + 2].kind == TokenKind::LParen && !tokens[ti + 2].newline_before {
+        let mname = tokens[ti + 1].raw
+        if by_method.contains(mname) {
+          let open_p = ti + 2
+          let close_p = find_matching_delim(tokens, open_p)
+          if close_p > open_p && close_p < n {
+            let (has_exp_loc, call_arity, first_arg_pfx) = stage_a_call_has_explicit_loc_and_meta(tokens, open_p, close_p)
+            if !has_exp_loc {
+              let recv_start_ti = find_receiver_start_token(tokens, ti)
+              let mut is_af = false
+              let mut r_snip = ""
+              if recv_start_ti >= 0 && recv_start_ti < ti {
+                r_snip = stage_a_compact_token_snippet(tokens, recv_start_ti, ti)
+                let recv_s_b = tokens[recv_start_ti].start_byte
+                let call_e_b = tokens[close_p].end_byte
+                match qt_lookup_receiver_ty_at_op(qfi, f.content, tokens[ti + 1].start_byte, recv_s_b, call_e_b, true) {
+                  Some(raw_rty) => {
+                    let rbase = strip_type_args_sym(qt_strip_pkg_hash(raw_rty).trim())
+                    if rbase.length() > 0 {
+                      if autofill_loc_fns.contains(rbase + "::" + mname) {
+                        is_af = true
+                      } else if self_pkg_name.length() > 0 && rbase.starts_with(self_pkg_name + "::") {
+                        let local_rbase = rbase.slice(self_pkg_name.length() + 2, rbase.length())
+                        if local_rbase.length() > 0 && autofill_loc_fns.contains(local_rbase + "::" + mname) {
+                          is_af = true
+                        }
+                      }
+                    }
+                  }
+                  None => ()
+                }
+              }
+              let needs_comma = close_p > open_p + 1 && tokens[close_p - 1].kind != TokenKind::Comma
+              let list = match calls_by_method.get(mname) {
+                Some(xs) => xs
+                None => {
+                  let xs : Array[ScannedDotLocCall] = []
+                  calls_by_method[mname] = xs
+                  xs
+                }
+              }
+              list.push(ScannedDotLocCall::{
+                close_p_byte: tokens[close_p].start_byte,
+                needs_comma: needs_comma,
+                is_autofill: is_af,
+                arity: call_arity,
+                recv_snippet: r_snip,
+                args_prefix: first_arg_pfx,
+              })
+            }
+          }
+        }
+      }
+      ti = ti + 1
+    }
+    let edits : Array[(Int, Int, String)] = []
+    for mname in sorted_map_keys(by_method) {
+      let pending = match by_method.get(mname) {
+        Some(xs) => xs
+        None => []
+      }
+      let scanned = match calls_by_method.get(mname) {
+        Some(xs) => xs
+        None => []
+      }
+      if pending.length() == 0 || scanned.length() == 0 {
+        continue
+      }
+      let af_calls : Array[ScannedDotLocCall] = []
+      for sc in scanned {
+        if sc.is_autofill {
+          af_calls.push(sc)
+        }
+      }
+      if af_calls.length() == 0 {
+        continue
+      }
+      // Fast exact 1:1 case: all pending sites correspond directly to the autofill calls in source order.
+      if af_calls.length() == pending.length() {
+        let mut k = 0
+        while k < af_calls.length() {
+          let sc = af_calls[k]
+          let ins = if sc.needs_comma { ", loc=" + pending[k].loc_lit } else { "loc=" + pending[k].loc_lit }
+          edits.push((sc.close_p_byte, sc.close_p_byte, ins))
+          k = k + 1
+        }
+      } else {
+        // General case (e.g. interleaved unresolved non-autofill calls or Stage B stdlib rewrites):
+        // match in forward order using `(arity, recv_snippet, args_prefix)` so a non-autofill call
+        // never steals or shifts another call's MoonBit SourceLoc span.
+        let used : Array[Bool] = []
+        let mut ui = 0
+        while ui < pending.length() {
+          used.push(false)
+          ui = ui + 1
+        }
+        let mut cursor = 0
+        for sc in scanned {
+          let mut hit = -1
+          // Tier 1: exact `(arity, recv_snippet, args_prefix)`
+          let mut j = cursor
+          while j < pending.length() {
+            if !used[j] && pending[j].arity == sc.arity &&
+            pending[j].recv_snippet == sc.recv_snippet && pending[j].args_prefix == sc.args_prefix {
+              hit = j
+              break
+            }
+            j = j + 1
+          }
+          // Tier 2: exact `(arity, recv_snippet)` (tolerates Stage B rewrites inside args)
+          if hit < 0 && sc.recv_snippet.length() > 0 {
+            j = cursor
+            while j < pending.length() {
+              if !used[j] && pending[j].arity == sc.arity && pending[j].recv_snippet == sc.recv_snippet {
+                hit = j
+                break
+              }
+              j = j + 1
+            }
+          }
+          // Tier 3: exact `(arity, args_prefix)` (tolerates Stage B rewrites on receiver; only for proven autofill calls
+          // so a resolved non-autofill call like `c.box(fn() {})` can never consume an unresolved autofill site).
+          if hit < 0 && sc.is_autofill && sc.args_prefix.length() > 0 {
+            j = cursor
+            while j < pending.length() {
+              if !used[j] && pending[j].arity == sc.arity && pending[j].args_prefix == sc.args_prefix {
+                hit = j
+                break
+              }
+              j = j + 1
+            }
+          }
+          if hit >= 0 {
+            used[hit] = true
+            if hit == cursor {
+              while cursor < pending.length() && used[cursor] {
+                cursor = cursor + 1
+              }
+            }
+            if sc.is_autofill {
+              let ins = if sc.needs_comma { ", loc=" + pending[hit].loc_lit } else { "loc=" + pending[hit].loc_lit }
+              edits.push((sc.close_p_byte, sc.close_p_byte, ins))
+            }
+          }
+        }
+      }
+    }
+    if edits.length() > 0 {
+      any_changed = true
+      out_files.push(GeneratedFile::{
+        rel_path: f.rel_path,
+        content: apply_byte_edits(f.content, edits),
+        source_file: f.source_file,
+        anchors: f.anchors,
+      })
+    } else {
+      out_files.push(f)
+    }
+  }
+  (out_files, any_changed)
+}

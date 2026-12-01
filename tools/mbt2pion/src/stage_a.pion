@@ -897,6 +897,7 @@ pub struct StageAContext {
   ufcs_forwarders : Map[String, String]
   all_source_texts : Array[String]
   val_probe_sites : Array[ValProbeSite]
+  pending_dot_loc_sites : Array[PendingDotLocSite]
   exported_abi_enums : Array[AbiEnumSchema]
   exported_abi_struct_vals : Array[AbiStructValRename]
   exported_abi_debug_repr_types : Array[String]
@@ -1012,6 +1013,7 @@ pub fn stage_a_context_new(
     ufcs_forwarders: Map(),
     all_source_texts: [],
     val_probe_sites: [],
+    pending_dot_loc_sites: [],
     exported_abi_enums: [],
     exported_abi_struct_vals: [],
     exported_abi_debug_repr_types: [],
@@ -5084,6 +5086,113 @@ fn lower_cond_with_is_binders(
   sb.to_string()
 }
 
+///| Best-effort static type inference for a block expression `{ stmt1; ...; tail_expr }`.
+///| Temporarily binds block-local `let [mut] x [: T] = rhs` variables so tail expressions
+///| returning a block-local variable (e.g. `let bv = { let tmp = parent; tmp }`) resolve cleanly.
+fn infer_block_expr_type_f3d2(ctx : StageAContext, tokens : Array[Token], lb : Int, rb : Int) -> String {
+  if rb <= lb + 1 {
+    return ""
+  }
+  // Reject struct literals `{ field: val, ... }` or `{ ..base, ... }`.
+  let t1 = tokens[lb + 1]
+  if t1.kind == TokenKind::DotDot {
+    return ""
+  }
+  if lb + 2 < rb && (t1.kind == TokenKind::Ident || t1.kind == TokenKind::StringLit) && tokens[lb + 2].kind == TokenKind::Colon {
+    return ""
+  }
+  let saved_sc = ctx.scope_vars.length()
+  let mut cur = lb + 1
+  let mut last_s = -1
+  let mut last_e = -1
+  while cur < rb {
+    if tokens[cur].kind == TokenKind::Semi {
+      cur = cur + 1
+      continue
+    }
+    let st_s = cur
+    let mut st_e = cur + 1
+    let mut d = 0
+    while st_e < rb {
+      let k = tokens[st_e].kind
+      let prev_k = tokens[st_e - 1].kind
+      if prev_k == TokenKind::LParen || prev_k == TokenKind::LBracket || prev_k == TokenKind::LBrace {
+        d = d + 1
+      } else if prev_k == TokenKind::RParen || prev_k == TokenKind::RBracket || prev_k == TokenKind::RBrace {
+        if d > 0 { d = d - 1 }
+      }
+      if d == 0 {
+        if k == TokenKind::Semi {
+          break
+        }
+        if tokens[st_e].newline_before && k != TokenKind::Dot && k != TokenKind::PipeGt &&
+        k != TokenKind::Plus && k != TokenKind::Minus && k != TokenKind::Star && k != TokenKind::Slash &&
+        k != TokenKind::AmpAmp && k != TokenKind::PipePipe && k != TokenKind::EqEq && k != TokenKind::BangEq &&
+        k != TokenKind::RParen && k != TokenKind::RBracket && k != TokenKind::RBrace &&
+        !(k == TokenKind::Keyword && (tokens[st_e].raw == "else" || tokens[st_e].raw == "catch")) &&
+        prev_k != TokenKind::Eq && prev_k != TokenKind::Comma && prev_k != TokenKind::Dot &&
+        prev_k != TokenKind::PipeGt && prev_k != TokenKind::Plus && prev_k != TokenKind::Minus &&
+        prev_k != TokenKind::AmpAmp && prev_k != TokenKind::PipePipe && prev_k != TokenKind::Arrow &&
+        prev_k != TokenKind::FatArrow {
+          break
+        }
+      }
+      st_e = st_e + 1
+    }
+    if tokens[st_s].kind == TokenKind::Keyword && tokens[st_s].raw == "let" {
+      let mut ni = st_s + 1
+      if ni < st_e && tokens[ni].kind == TokenKind::Keyword && tokens[ni].raw == "mut" {
+        ni = ni + 1
+      }
+      if ni < st_e && tokens[ni].kind == TokenKind::Ident {
+        let vname = rename_keyword_ident(tokens[ni].raw)
+        let mut eq_i = -1
+        let mut col_i = -1
+        let mut kd = 0
+        let mut k = ni + 1
+        while k < st_e {
+          let kk = tokens[k].kind
+          if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace { kd = kd + 1 }
+          else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace { if kd > 0 { kd = kd - 1 } }
+          else if kd == 0 {
+            if kk == TokenKind::Colon && col_i < 0 { col_i = k }
+            else if kk == TokenKind::Eq && eq_i < 0 { eq_i = k; break }
+          }
+          k = k + 1
+        }
+        let mut vty = ""
+        if col_i > ni && eq_i > col_i + 1 {
+          vty = lower_type_tokens(tokens, col_i + 1, eq_i, ctx.symtab, ctx.recipes).trim()
+        } else if eq_i >= 0 && eq_i + 1 < st_e {
+          vty = infer_simple_expr_type(ctx, tokens, eq_i + 1, st_e).trim()
+        }
+        if vty.length() > 0 {
+          ctx.scope_vars.push(ScopeVar::{ name: vname, ty: vty, is_mut: false, is_boxed: false })
+        }
+      }
+      last_s = -1
+      last_e = -1
+    } else {
+      last_s = st_s
+      last_e = st_e
+    }
+    cur = st_e
+  }
+  let res = if last_s >= 0 && last_e > last_s {
+    let lk = tokens[last_s].kind
+    if lk == TokenKind::Keyword && (tokens[last_s].raw == "while" || tokens[last_s].raw == "for" ||
+      tokens[last_s].raw == "return" || tokens[last_s].raw == "break" || tokens[last_s].raw == "continue") {
+      ""
+    } else {
+      infer_simple_expr_type(ctx, tokens, last_s, last_e).trim()
+    }
+  } else {
+    ""
+  }
+  restore_scope_vars(ctx, saved_sc)
+  res
+}
+
 ///| Best-effort static type inference for an unannotated `let [mut] x = <rhs>` initializer
 ///| (literals, bools, struct literals, and outer scope variables). Returns `""` if unknown.
 fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : Int, end : Int) -> String {
@@ -5327,6 +5436,10 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
     match resolved_sname {
       Some(sname) => return sname
       None => ()
+    }
+    let blk_ty = infer_block_expr_type_f3d2(ctx, tokens, start, end - 1)
+    if blk_ty.length() > 0 {
+      return blk_ty
     }
   }
   if t.kind == TokenKind::LParen && find_matching_delim(tokens, start) == end - 1 {
@@ -5639,6 +5752,26 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
   }
   if t.kind == TokenKind::LBracket {
     let cb = find_matching_delim(tokens, start)
+    if cb > start + 1 && cb + 2 < end && tokens[cb + 1].kind == TokenKind::LBracket &&
+    find_matching_delim(tokens, cb + 1) == end - 1 {
+      let mut has_slice_colon = false
+      let mut ci = cb + 2
+      let mut cd = 0
+      while ci < end - 1 {
+        let ck = tokens[ci].kind
+        if ck == TokenKind::LParen || ck == TokenKind::LBracket || ck == TokenKind::LBrace { cd = cd + 1 }
+        else if ck == TokenKind::RParen || ck == TokenKind::RBracket || ck == TokenKind::RBrace { if cd > 0 { cd = cd - 1 } }
+        else if cd == 0 && ck == TokenKind::Colon { has_slice_colon = true; break }
+        ci = ci + 1
+      }
+      if !has_slice_colon {
+        let arr_ty = infer_simple_expr_type(ctx, tokens, start, cb + 1)
+        let ety = extract_container_value_type(arr_ty).trim()
+        if ety.length() > 0 {
+          return ety
+        }
+      }
+    }
     if cb == end - 1 && cb > start + 1 {
       let mut first_end = start + 1
       let mut d = 0
@@ -8463,6 +8596,90 @@ fn mbt_call_loc_span(ctx : StageAContext, tokens : Array[Token], open_p : Int, c
   st.line.to_string() + ":" + sc.to_string() + "-" + en.line.to_string() + ":" + ec.to_string()
 }
 
+fn format_autofill_loc_lit(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  open_p : Int,
+  close_p : Int,
+  file : String,
+  call_line : Int,
+  call_col : Int,
+) -> String {
+  let (sp_path, mod_sfx) = split_src_prefix_module(ctx.opts.src_prefix)
+  let sp_clean = if sp_path.ends_with("/") { sp_path.slice(0, sp_path.length() - 1) } else { sp_path }
+  let rel = if sp_clean.length() > 0 {
+    sp_clean + "/" + file
+  } else {
+    file
+  }
+  "\"" + rel + ":" + mbt_call_loc_span(ctx, tokens, open_p, close_p, call_line, call_col) + mod_sfx + "\""
+}
+
+fn stage_a_call_has_explicit_loc_and_meta(
+  tokens : Array[Token],
+  open_p : Int,
+  close_p : Int,
+) -> (Bool, Int, String) {
+  let mut has_loc = false
+  let mut arity = 0
+  let mut first_arg_prefix = ""
+  let mut cur = open_p + 1
+  while cur < close_p {
+    if tokens[cur].kind == TokenKind::Comma {
+      cur = cur + 1
+      continue
+    }
+    let mut a_end = cur
+    let mut depth = 0
+    while a_end < close_p {
+      let k = tokens[a_end].kind
+      if k == TokenKind::LParen || k == TokenKind::LBrace || k == TokenKind::LBracket {
+        depth = depth + 1
+      } else if k == TokenKind::RParen || k == TokenKind::RBrace || k == TokenKind::RBracket {
+        depth = depth - 1
+      } else if depth == 0 && k == TokenKind::Comma {
+        break
+      }
+      a_end = a_end + 1
+    }
+    if a_end > cur {
+      arity = arity + 1
+      if first_arg_prefix.length() == 0 {
+        let sb = StringBuilder()
+        let mut ti = cur
+        let mut taken = 0
+        while ti < a_end && taken < 6 {
+          if taken > 0 { sb.write_string(" ") }
+          sb.write_string(tokens[ti].raw)
+          ti = ti + 1
+          taken = taken + 1
+        }
+        first_arg_prefix = sb.to_string()
+      }
+      if tokens[cur].raw == "loc" && cur + 1 < a_end {
+        let nk = tokens[cur + 1].kind
+        if nk == TokenKind::Tilde || nk == TokenKind::Question || nk == TokenKind::Eq || nk == TokenKind::QuestionEq {
+          has_loc = true
+        }
+      }
+    }
+    cur = a_end + 1
+  }
+  (has_loc, arity, first_arg_prefix)
+}
+
+fn stage_a_compact_token_snippet(tokens : Array[Token], start : Int, end : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = start
+  let mut taken = 0
+  while i < end && taken < 12 {
+    sb.write_string(tokens[i].raw)
+    i = i + 1
+    taken = taken + 1
+  }
+  sb.to_string()
+}
+
 fn lower_call_args(
   ctx : StageAContext,
   tokens : Array[Token],
@@ -8701,14 +8918,7 @@ fn lower_call_args(
   }
 
   if needs_loc && !has_explicit_loc {
-    let (sp_path, mod_sfx) = split_src_prefix_module(ctx.opts.src_prefix)
-    let sp_clean = if sp_path.ends_with("/") { sp_path.slice(0, sp_path.length() - 1) } else { sp_path }
-    let rel = if sp_clean.length() > 0 {
-      sp_clean + "/" + file
-    } else {
-      file
-    }
-    let loc_lit = "\"" + rel + ":" + mbt_call_loc_span(ctx, tokens, open_p, close_p, call_line, call_col) + mod_sfx + "\""
+    let loc_lit = format_autofill_loc_lit(ctx, tokens, open_p, close_p, file, call_line, call_col)
     lowered_args.push("loc=" + loc_lit)
     arg_labels.push("loc")
     arg_vals.push(loc_lit)
@@ -15676,44 +15886,71 @@ fn lower_one_token_or_form(
     // and ALWAYS lower labeled/optional args (`arg~`, `arg?`, `arg?=expr`) and isolate expected types even when receiver type is unknown.
     if !in_pattern && prev_dot && next_i < end && tokens[next_i].kind == TokenKind::LParen && !tokens[next_i].newline_before {
       let mut method_key = ""
+      let has_method_key = fn(k : String) -> Bool {
+        ctx.symtab.fn_param_types.contains(k) || ctx.symtab.autofill_loc_fns.contains(k)
+      }
       if i >= 2 && tokens[i - 2].kind == TokenKind::Ident {
         match lookup_scope_var(ctx, rename_keyword_ident(tokens[i - 2].raw)) {
           Some(sv) => {
             let rbase = strip_type_args_sym(sv.ty)
-            if rbase.length() > 0 && ctx.symtab.fn_param_types.contains(rbase + "::" + t.raw) {
+            if rbase.length() > 0 && has_method_key(rbase + "::" + t.raw) {
               method_key = "__dot__::" + rbase + "::" + t.raw
             } else if rbase.length() > 0 {
-              match ctx.symtab.type_aliases.get(rbase) {
-                Some(aliased) => {
-                  let abase = strip_type_args_sym(aliased)
-                  if abase.length() > 0 && ctx.symtab.fn_param_types.contains(abase + "::" + t.raw) {
-                    method_key = "__dot__::" + abase + "::" + t.raw
+              match ctx.symtab.using_types.get(rbase) {
+                Some(uqual) => {
+                  let ubase = strip_type_args_sym(uqual)
+                  if ubase.length() > 0 && has_method_key(ubase + "::" + t.raw) {
+                    method_key = "__dot__::" + ubase + "::" + t.raw
                   }
                 }
                 None => ()
+              }
+              if method_key.length() == 0 {
+                match ctx.symtab.type_aliases.get(rbase) {
+                  Some(aliased) => {
+                    let abase = strip_type_args_sym(aliased)
+                    if abase.length() > 0 && has_method_key(abase + "::" + t.raw) {
+                      method_key = "__dot__::" + abase + "::" + t.raw
+                    }
+                  }
+                  None => ()
+                }
               }
             }
           }
           None => ()
         }
       }
+      let mut resolved_recv_s = if i >= 2 { i - 2 } else { -1 }
       if method_key.length() == 0 && i >= 2 &&
       (tokens[i - 2].kind == TokenKind::RParen || tokens[i - 2].kind == TokenKind::RBracket || tokens[i - 2].kind == TokenKind::Ident) {
         let recv_s = find_dot_receiver_start_f3d2(tokens, 0, i - 1)
         if recv_s >= 0 && recv_s < i - 1 {
+          resolved_recv_s = recv_s
           let rty = infer_simple_expr_type(ctx, tokens, recv_s, i - 1)
           let rbase = strip_type_args_sym(rty)
-          if rbase.length() > 0 && ctx.symtab.fn_param_types.contains(rbase + "::" + t.raw) {
+          if rbase.length() > 0 && has_method_key(rbase + "::" + t.raw) {
             method_key = "__dot__::" + rbase + "::" + t.raw
           } else if rbase.length() > 0 {
-            match ctx.symtab.type_aliases.get(rbase) {
-              Some(aliased) => {
-                let abase = strip_type_args_sym(aliased)
-                if abase.length() > 0 && ctx.symtab.fn_param_types.contains(abase + "::" + t.raw) {
-                  method_key = "__dot__::" + abase + "::" + t.raw
+            match ctx.symtab.using_types.get(rbase) {
+              Some(uqual) => {
+                let ubase = strip_type_args_sym(uqual)
+                if ubase.length() > 0 && has_method_key(ubase + "::" + t.raw) {
+                  method_key = "__dot__::" + ubase + "::" + t.raw
                 }
               }
               None => ()
+            }
+            if method_key.length() == 0 {
+              match ctx.symtab.type_aliases.get(rbase) {
+                Some(aliased) => {
+                  let abase = strip_type_args_sym(aliased)
+                  if abase.length() > 0 && has_method_key(abase + "::" + t.raw) {
+                    method_key = "__dot__::" + abase + "::" + t.raw
+                  }
+                }
+                None => ()
+              }
             }
           }
         }
@@ -15729,6 +15966,32 @@ fn lower_one_token_or_form(
       }
       let dot_needs_loc = dot_fn_key.length() > 0 && ctx.symtab.autofill_loc_fns.contains(dot_fn_key)
       let close_p = find_matching_delim(tokens, next_i)
+      // When Stage A could not statically resolve the receiver type for a method name that belongs to
+      // at least one `#callsite(autofill(loc))` method, record its exact MoonBit SourceLoc span in
+      // pre-order so Stage B can backfill `loc=` once `pionc` query types prove the receiver type.
+      if dot_fn_key.length() == 0 && !dot_needs_loc && ctx.symtab.autofill_loc_method_names.contains(t.raw) {
+        let (has_exp_loc, call_arity, first_arg_pfx) = stage_a_call_has_explicit_loc_and_meta(tokens, next_i, close_p)
+        if !has_exp_loc {
+          let out_f = if ctx.cur_lowering_init {
+            if ctx.cur_is_test { "00_init_order_test.pion" } else { "00_init_order.pion" }
+          } else {
+            ctx.cur_out_rel
+          }
+          let r_snip = if resolved_recv_s >= 0 && resolved_recv_s < i - 1 {
+            stage_a_compact_token_snippet(tokens, resolved_recv_s, i - 1)
+          } else {
+            ""
+          }
+          ctx.pending_dot_loc_sites.push(PendingDotLocSite::{
+            file: out_f,
+            method: t.raw,
+            loc_lit: format_autofill_loc_lit(ctx, tokens, next_i, close_p, file, t.line, t.col),
+            arity: call_arity,
+            recv_snippet: r_snip,
+            args_prefix: first_arg_pfx,
+          })
+        }
+      }
       let call_str = lower_call_args(ctx, tokens, next_i, close_p, file, t.line, t.col, eff_key, dot_needs_loc, false)
       // Replace `eff_key` prefix back with `name`
       let args_only = if call_str.starts_with(eff_key) {
@@ -23905,7 +24168,7 @@ pub fn prescan_package_symbols(ctx : StageAContext, files : Array[SourceFile]) -
                 ctx.symtab.fn_param_renames[qual_fn] = p_renames
               }
               if next_autofill {
-                ctx.symtab.autofill_loc_fns[qual_fn] = true
+                symtab_mark_autofill_loc(ctx.symtab, qual_fn)
               }
               let prev_cnt = match method_seen_count.get(mname) {
                 Some(c) => c
