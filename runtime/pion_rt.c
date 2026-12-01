@@ -526,27 +526,6 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32
     free(ptr);
 }
 
-static PION_NOINLINE PION_HOT PionHeader *pion_slab_alloc_mt(uint32_t cls) {
-    PionSlabTLS *s = pion_slab_cur_mt();
-    if (__builtin_expect(s != NULL, 1)) {
-        void *node = s->local_free[cls];
-        if (__builtin_expect(node != NULL, 1)) {
-            s->local_free[cls] = pion_slab_get_next(node);
-            return (PionHeader *)node;
-        }
-        if (__builtin_expect(
-                atomic_load_explicit(&g_slab_remote[cls], memory_order_relaxed) == NULL, 1)) {
-            uint32_t slot_sz = pion_slab_sizes[cls];
-            char *cur = s->chunk_cur;
-            if (__builtin_expect((uintptr_t)s->chunk_end - (uintptr_t)cur >= slot_sz, 1)) {
-                s->chunk_cur = cur + slot_sz;
-                return (PionHeader *)cur;
-            }
-        }
-    }
-    return pion_slab_alloc_slow(s, cls);
-}
-
 #endif /* PION_USE_SLAB */
 
 static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
@@ -557,7 +536,13 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
         if (__builtin_expect(!mt, 1)) {
             return (void *)pion_slab_alloc_slow(&g_main_slab, cls);
         }
-        return (void *)pion_slab_alloc_mt(cls);
+        PionSlabTLS *s = pion_slab_cur_mt();
+        if (s != NULL && s->local_free[cls] != NULL) {
+            void *node = s->local_free[cls];
+            s->local_free[cls] = pion_slab_get_next(node);
+            return node;
+        }
+        return (void *)pion_slab_alloc_slow(s, cls);
     }
     if (bytes <= PION_MED_MAX_BYTES) {
         return pion_med_alloc(pion_med_cls_for(bytes));
@@ -674,7 +659,14 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
 #if PION_USE_SLAB
     if (__builtin_expect(payload_size <= PION_SLAB_MAX_PAYLOAD, 1)) {
         uint32_t cls = pion_slab_cls_for((uint32_t)sizeof(PionHeader) + payload_size);
-        hdr = mt ? pion_slab_alloc_mt(cls) : pion_slab_alloc_slow(&g_main_slab, cls);
+        PionSlabTLS *s = mt ? pion_slab_cur_mt() : &g_main_slab;
+        if (mt && s != NULL && s->local_free[cls] != NULL) {
+            void *node = s->local_free[cls];
+            s->local_free[cls] = pion_slab_get_next(node);
+            hdr = (PionHeader *)node;
+        } else {
+            hdr = pion_slab_alloc_slow(s, cls);
+        }
         flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT));
 #ifdef PION_PROF
         prof_alloc_bytes = (size_t)pion_slab_sizes[cls];

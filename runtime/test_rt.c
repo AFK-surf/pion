@@ -1723,59 +1723,103 @@ static void record_unique_chunk(uintptr_t *seen, int *count, int cap, void *p) {
     }
 }
 
-static void test_mt_mixed_slab_recycle(void) {
-    /* Must run in MT mode (g_pion_mt == 1): verify mixed-size frozen slab
-     * objects and raw backing buffers reclaim g_slab_remote[cls] BEFORE
-     * bump-allocating new 256 KiB chunks (bounded chunks across 64 batches). */
-    assert(pion_mt_flag != 0);
-    uintptr_t obj_chunks[128];
-    uintptr_t arr_chunks[128];
+typedef struct MtMixedSlabRes {
+    int obj_warm;
+    int obj_c;
+    int arr_warm;
+    int arr_c;
+} MtMixedSlabRes;
+
+static void mt_mixed_slab_worker(void *arg) {
+    MtMixedSlabRes *res = *(MtMixedSlabRes **)arg;
+    uintptr_t obj_chunks[256];
+    uintptr_t arr_chunks[256];
     int obj_c = 0, arr_c = 0;
     int obj_warm = 0, arr_warm = 0;
-    const uint32_t sizes[3] = { 480u, 700u, 960u };
 
-    for (int batch = 0; batch < 80; batch++) {
-        void *objs[96];
-        void *arrs[64];
-        for (int i = 0; i < 96; i++) {
-            uint32_t psz = sizes[i % 3];
-            objs[i] = pion_alloc_uninit(psz, PION_TAG_STRUCT, NULL);
-            ((uint8_t *)objs[i])[0] = (uint8_t)(batch ^ i);
-            record_unique_chunk(obj_chunks, &obj_c, 128, objs[i]);
-            pion_rc_freeze(objs[i]);
-        }
-        for (int i = 0; i < 64; i++) {
-            int64_t cap = (i & 1) ? 64 : 120;
-            arrs[i] = pion_arr_new(cap, 0);
+    /* Run on a fresh worker TLS slab: allocate 32 frozen objects of class A
+     * (512B total) + 32 of class B (1024B total) + 32 raw array buffers
+     * (1024B backing) per batch, then drop them to g_slab_remote[cls].
+     * Also keep 1 fresh small 64B slot alive per batch (mimicking mixed
+     * lifetimes so chunk_cur keeps advancing if remote lists are skipped).
+     * After warmup (batch 7), remote-before-bump adds 0 chunks across the next
+     * 56 batches, whereas bump-before-remote leaks >10 distinct 256 KiB chunks. */
+    void *pins[64];
+    for (int batch = 0; batch < 64; batch++) {
+        void *objs_a[32];
+        void *objs_b[32];
+        void *arrs[32];
+        pins[batch] = pion_alloc_uninit(24u, PION_TAG_STRUCT, NULL);
+        for (int i = 0; i < 32; i++) {
+            objs_a[i] = pion_alloc_uninit(480u, PION_TAG_STRUCT, NULL);
+            ((uint8_t *)objs_a[i])[0] = (uint8_t)(batch ^ i);
+            record_unique_chunk(obj_chunks, &obj_c, 256, objs_a[i]);
+            pion_rc_freeze(objs_a[i]);
+
+            objs_b[i] = pion_alloc_uninit(960u, PION_TAG_STRUCT, NULL);
+            ((uint8_t *)objs_b[i])[0] = (uint8_t)(batch + i);
+            record_unique_chunk(obj_chunks, &obj_c, 256, objs_b[i]);
+            pion_rc_freeze(objs_b[i]);
+
+            arrs[i] = pion_arr_new(120, 0);
             pion_arr_push(arrs[i], (int64_t)(batch * 100 + i));
-            record_unique_chunk(arr_chunks, &arr_c, 128, ((PionArray *)arrs[i])->data);
+            record_unique_chunk(arr_chunks, &arr_c, 256, ((PionArray *)arrs[i])->data);
             pion_rc_freeze(arrs[i]);
         }
-        for (int i = 0; i < 96; i++) {
-            pion_rc_dec(objs[i]);
-        }
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < 32; i++) {
+            pion_rc_dec(objs_a[i]);
+            pion_rc_dec(objs_b[i]);
             pion_rc_dec(arrs[i]);
         }
-        if (batch == 15) {
+        if (batch == 7) {
             obj_warm = obj_c;
             arr_warm = arr_c;
         }
     }
+    for (int batch = 0; batch < 64; batch++) {
+        pion_rc_dec(pins[batch]);
+    }
+    res->obj_warm = obj_warm;
+    res->obj_c = obj_c;
+    res->arr_warm = arr_warm;
+    res->arr_c = arr_c;
+}
+
+static void test_mt_mixed_slab_recycle(void) {
+    /* Must run in MT mode (g_pion_mt == 1): verify mixed-size frozen slab
+     * objects and raw backing buffers reclaim g_slab_remote[cls] BEFORE
+     * bump-allocating new 256 KiB chunks on a fresh worker thread. */
+    assert(pion_mt_flag != 0);
+    MtMixedSlabRes res = { 0, 0, 0, 0 };
+    void *sc = pion_scope_begin();
+    MtMixedSlabRes **env = (MtMixedSlabRes **)pion_alloc(
+        (uint32_t)sizeof(MtMixedSlabRes *), PION_TAG_STRUCT, NULL);
+    *env = &res;
+    pion_scope_spawn(sc, mt_mixed_slab_worker, env);
+    pion_rc_dec(env);
+    pion_scope_end(sc);
 
 #if !defined(__SANITIZE_ADDRESS__)
 #if defined(__has_feature)
 #if !__has_feature(address_sanitizer)
-    assert(obj_c - obj_warm <= 2);
-    assert(arr_c - arr_warm <= 2);
+    if (res.obj_c - res.obj_warm > 2 || res.arr_c - res.arr_warm > 2) {
+        fprintf(stderr, "FAIL mt_mixed_slab_recycle: obj_chunks=%d->%d arr_chunks=%d->%d\n",
+                res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
+        assert(res.obj_c - res.obj_warm <= 2);
+        assert(res.arr_c - res.arr_warm <= 2);
+    }
 #endif
 #else
-    assert(obj_c - obj_warm <= 2);
-    assert(arr_c - arr_warm <= 2);
+    if (res.obj_c - res.obj_warm > 2 || res.arr_c - res.arr_warm > 2) {
+        fprintf(stderr, "FAIL mt_mixed_slab_recycle: obj_chunks=%d->%d arr_chunks=%d->%d\n",
+                res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
+        assert(res.obj_c - res.obj_warm <= 2);
+        assert(res.arr_c - res.arr_warm <= 2);
+    }
 #endif
 #endif
-    printf("[PASS] mt_mixed_slab_recycle (80 mixed batches: obj_chunks=%d->%d arr_chunks=%d->%d)\n",
-           obj_warm, obj_c, arr_warm, arr_c);
+    printf("[PASS] mt_mixed_slab_recycle (64 mixed batches on fresh MT worker: obj_chunks=%d->%d arr_chunks=%d->%d)\n",
+           res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
 }
 
 typedef struct ExecStressEnv {

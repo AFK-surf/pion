@@ -24022,24 +24022,57 @@ fn drv_ws_diagnostics_cached_ex(
     }
   }
 
-  let pop_best_miss = fn() -> Int {
-    let mut best_pos = 0
-    let mut best_cb = crit_bytes[ready_misses[0]]
-    let mut mi = 1
-    while mi < ready_misses.length() {
-      let cur = ready_misses[mi]
-      let cb = crit_bytes[cur]
-      if cb > best_cb || (cb == best_cb && cur < ready_misses[best_pos]) {
-        best_cb = cb
-        best_pos = mi
+  let miss_higher = fn(a : Int, b : Int) -> Bool {
+    let ca = crit_bytes[a]
+    let cb = crit_bytes[b]
+    ca > cb || (ca == cb && a < b)
+  }
+  let heap_push_to = fn(h : Array[Int], x : Int) -> Unit {
+    h.push(x)
+    let mut idx = h.length() - 1
+    while idx > 0 {
+      let parent = (idx - 1) / 2
+      if miss_higher(h[idx], h[parent]) {
+        let tmp = h[parent]
+        h[parent] = h[idx]
+        h[idx] = tmp
+        idx = parent
+      } else {
+        break
       }
-      mi = mi + 1
     }
-    let chosen = ready_misses[best_pos]
-    let last_pos = ready_misses.length() - 1
-    ready_misses[best_pos] = ready_misses[last_pos]
-    let _ = ready_misses.pop()
-    chosen
+  }
+  let heap_pop_from = fn(h : Array[Int]) -> Int {
+    let top = h[0]
+    let last_idx = h.length() - 1
+    let last = h[last_idx]
+    let _ = h.pop()
+    if last_idx > 0 {
+      h[0] = last
+      let n_h = h.length()
+      let mut idx = 0
+      while true {
+        let left = idx * 2 + 1
+        if left >= n_h {
+          break
+        }
+        let right = left + 1
+        let best_child = if right < n_h && miss_higher(h[right], h[left]) {
+          right
+        } else {
+          left
+        }
+        if miss_higher(h[best_child], h[idx]) {
+          let tmp = h[idx]
+          h[idx] = h[best_child]
+          h[best_child] = tmp
+          idx = best_child
+        } else {
+          break
+        }
+      }
+    }
+    top
   }
 
   drain_ready()
@@ -24391,152 +24424,283 @@ fn drv_ws_diagnostics_cached_ex(
         wi = wi + 1
       }
       let cur_cov : Array[Bool] = []
+      let dep_rej_pass : Array[Int] = []
       let mut ci2 = 0
       while ci2 < n {
         cur_cov.push(false)
+        dep_rej_pass.push(0)
         ci2 = ci2 + 1
       }
       let worker_warming_pass : Array[Bool] = []
+      let deferred_for_worker : Array[Array[Int]] = []
+      let deferred_max_job : Array[Int64] = []
       let mut wpi = 0
       while wpi < nw {
         worker_warming_pass.push(false)
+        deferred_for_worker.push([])
+        deferred_max_job.push(0L)
         wpi = wpi + 1
       }
-      while ready_misses.length() > 0 || in_flight > 0 {
+      // Binary max-heap for ready misses + per-worker deferred max-heaps keep
+      // dispatch strictly O(L log L) even when hundreds of tiny leaves share
+      // a heavy upstream dependency and stay pinned to warm workers.
+      let ready_heap : Array[Int] = []
+      let mut pending_bytes = 0L
+      let mut deferred_count = 0
+      while ready_misses.length() > 0 {
+        let rm_k = ready_misses[ready_misses.length() - 1]
+        let _ = ready_misses.pop()
+        heap_push_to(ready_heap, rm_k)
+        pending_bytes = pending_bytes + own_bytes[rm_k]
+      }
+      let mut dispatch_pass = 0
+      while ready_heap.length() > 0 || deferred_count > 0 || in_flight > 0 {
+        dispatch_pass = dispatch_pass + 1
         wpi = 0
         while wpi < nw {
           worker_warming_pass[wpi] = false
           wpi = wpi + 1
         }
-        let deferred : Array[Int] = []
-        while ready_misses.length() > 0 && in_flight < nw {
-          let cur = pop_best_miss()
-          let mut best_wi = -1
-          let mut best_cost = 0L
-          let mut wi2 = 0
-          while wi2 < nw {
-            if !worker_busy[wi2] {
-              let c = worker_reparse_cost(wi2, cur)
-              if best_wi < 0 || c < best_cost {
-                best_wi = wi2
-                best_cost = c
+        while in_flight < nw {
+          // Fast-path: check heads of per-worker deferred max-heaps for an idle
+          // worker that is already warm (or the warm worker itself) in O(nw).
+          let mut best_dq = -1
+          let mut best_dw = -1
+          let mut best_dcand = -1
+          let mut qi = 0
+          while qi < nw {
+            let dq = deferred_for_worker[qi]
+            if dq.length() > 0 {
+              let cand = dq[0]
+              let mut target_w = -1
+              if !worker_busy[qi] {
+                target_w = qi
+              } else {
+                let mut iw = 0
+                while iw < nw {
+                  if !worker_busy[iw] && worker_reparse_cost(iw, cand) == 0L {
+                    target_w = iw
+                    break
+                  }
+                  iw = iw + 1
+                }
+              }
+              if target_w >= 0 && (best_dq < 0 || miss_higher(cand, best_dcand)) {
+                best_dq = qi
+                best_dw = target_w
+                best_dcand = cand
               }
             }
-            wi2 = wi2 + 1
+            qi = qi + 1
           }
-          // Cold-worker guard: if one or more busy workers already have strictly
-          // warmer caches for `cur`'s transitive dependencies, defer `cur` unless
-          // warming `best_wi` pays for itself either by amortizing its one-time
-          // stub re-parse (~3x per stub byte vs source bytes) across the parallel
-          // ready wave covered by those dependencies, or by hiding behind a much
-          // larger in-flight job on the warm worker.
+          let mut cur = -1
+          let mut best_wi = -1
           let mut defer_cur = false
+          let mut defer_target_w = -1
+          let mut defer_warm_job = 0L
           let mut woke_cold = false
-          if best_cost > 0L && in_flight > 0 {
-            let mut warm_cost = best_cost
-            let mut warm_job_bytes = 0L
-            let mut n_ready_warm = 0
-            let mut n_warming = 0
-            wi2 = 0
+          if best_dq >= 0 && (ready_heap.length() == 0 || miss_higher(best_dcand, ready_heap[0])) {
+            let cand = heap_pop_from(deferred_for_worker[best_dq])
+            deferred_count = deferred_count - 1
+            if deferred_for_worker[best_dq].length() == 0 {
+              deferred_max_job[best_dq] = 0L
+            }
+            if worker_reparse_cost(best_dw, cand) == 0L {
+              cur = cand
+              best_wi = best_dw
+            } else {
+              // Partially warm worker became idle: re-evaluate through ready_heap.
+              heap_push_to(ready_heap, cand)
+              continue
+            }
+          } else if ready_heap.length() > 0 {
+            cur = heap_pop_from(ready_heap)
+            let mut best_cost = 0L
+            let mut wi2 = 0
             while wi2 < nw {
-              if worker_busy[wi2] {
-                let bc = worker_reparse_cost(wi2, cur)
-                if bc < best_cost {
-                  if worker_warming_pass[wi2] {
-                    n_warming = n_warming + 1
-                  } else {
-                    n_ready_warm = n_ready_warm + 1
-                  }
-                }
-                if bc < warm_cost ||
-                  (bc == warm_cost && warm_cost < best_cost && worker_job_bytes[wi2] < warm_job_bytes) {
-                  warm_cost = bc
-                  warm_job_bytes = worker_job_bytes[wi2]
+              if !worker_busy[wi2] {
+                let c = worker_reparse_cost(wi2, cur)
+                if best_wi < 0 || c < best_cost {
+                  best_wi = wi2
+                  best_cost = c
                 }
               }
               wi2 = wi2 + 1
             }
-            if warm_cost < best_cost {
-              let extra_work = (best_cost - warm_cost) * 3L
-              let hidden_ok = extra_work < warm_job_bytes && extra_work <= crit_bytes[cur] * 2L
-              if hidden_ok {
-                woke_cold = true
-              } else {
-                let has_best = worker_has[best_wi]
-                let cur_deps = trans_dep_topo[cur]
-                let mut cdi = 0
-                while cdi < cur_deps.length() {
-                  cur_cov[cur_deps[cdi]] = true
-                  cdi = cdi + 1
-                }
-                let mut shared_ready_bytes = own_bytes[cur]
-                let mut rmi = 0
-                while rmi < ready_misses.length() {
-                  let m = ready_misses[rmi]
-                  let md = trans_dep_topo[m]
-                  let mut covered = true
-                  let mut needs_cur = false
-                  let mut mdi = 0
-                  while mdi < md.length() {
-                    let u = md[mdi]
-                    if !has_best[u] {
-                      if cur_cov[u] {
-                        needs_cur = true
-                      } else {
-                        covered = false
-                        break
-                      }
+            // Cold-worker guard: if one or more busy workers already have strictly
+            // warmer caches for `cur`'s transitive dependencies, defer `cur` unless
+            // warming `best_wi` pays for itself either by amortizing its one-time
+            // stub re-parse (~3x per stub byte vs source bytes) across the parallel
+            // ready wave covered by those dependencies, or by hiding behind a much
+            // larger in-flight job on the warm worker.
+            if best_cost > 0L && in_flight > 0 {
+              let mut warm_cost = best_cost
+              let mut warm_wi = -1
+              let mut warm_job_bytes = 0L
+              let mut n_ready_warm = 0
+              let mut n_warming = 0
+              wi2 = 0
+              while wi2 < nw {
+                if worker_busy[wi2] {
+                  let bc = worker_reparse_cost(wi2, cur)
+                  if bc < best_cost {
+                    if worker_warming_pass[wi2] {
+                      n_warming = n_warming + 1
+                    } else {
+                      n_ready_warm = n_ready_warm + 1
                     }
-                    mdi = mdi + 1
                   }
-                  if covered && needs_cur {
-                    shared_ready_bytes = shared_ready_bytes + own_bytes[m]
+                  if bc < warm_cost ||
+                    (bc == warm_cost && warm_cost < best_cost && worker_job_bytes[wi2] < warm_job_bytes) {
+                    warm_cost = bc
+                    warm_wi = wi2
+                    warm_job_bytes = worker_job_bytes[wi2]
                   }
-                  rmi = rmi + 1
                 }
-                rmi = 0
-                while rmi < deferred.length() {
-                  let m = deferred[rmi]
-                  let md = trans_dep_topo[m]
-                  let mut covered = true
-                  let mut needs_cur = false
-                  let mut mdi = 0
-                  while mdi < md.length() {
-                    let u = md[mdi]
-                    if !has_best[u] {
-                      if cur_cov[u] {
-                        needs_cur = true
-                      } else {
-                        covered = false
-                        break
-                      }
-                    }
-                    mdi = mdi + 1
-                  }
-                  if covered && needs_cur {
-                    shared_ready_bytes = shared_ready_bytes + own_bytes[m]
-                  }
-                  rmi = rmi + 1
-                }
-                cdi = 0
-                while cdi < cur_deps.length() {
-                  cur_cov[cur_deps[cdi]] = false
-                  cdi = cdi + 1
-                }
-                let eff_ready_warm = if n_ready_warm > 0 { n_ready_warm } else { 1 }
-                let leftover = shared_ready_bytes - eff_ready_warm.to_int64() * extra_work
-                let amortized_ok = leftover * 2L > extra_work * (n_warming + 1).to_int64()
-                if amortized_ok {
+                wi2 = wi2 + 1
+              }
+              if warm_cost < best_cost {
+                let extra_work = (best_cost - warm_cost) * 3L
+                let hidden_ok = extra_work < warm_job_bytes && extra_work <= crit_bytes[cur] * 2L
+                if hidden_ok {
                   woke_cold = true
                 } else {
-                  defer_cur = true
+                  let eff_ready_warm = if n_ready_warm > 0 { n_ready_warm } else { 1 }
+                  let min_needed = eff_ready_warm.to_int64() * extra_work +
+                    (extra_work * (n_warming + 1).to_int64()) / 2L
+                  // Identify the single heaviest missing dep of `cur` on `best_wi`.
+                  let has_best = worker_has[best_wi]
+                  let cur_deps = trans_dep_topo[cur]
+                  let mut heavy_u = -1
+                  let mut heavy_sz = -1L
+                  let mut cdi = 0
+                  while cdi < cur_deps.length() {
+                    let u = cur_deps[cdi]
+                    if !has_best[u] {
+                      let usz = est_stub_bytes(u)
+                      if usz > heavy_sz {
+                        heavy_sz = usz
+                        heavy_u = u
+                      }
+                    }
+                    cdi = cdi + 1
+                  }
+                  if pending_bytes <= min_needed ||
+                    (heavy_u >= 0 && dep_rej_pass[heavy_u] == dispatch_pass) {
+                    // O(1) fast reject: even all pending misses combined cannot
+                    // amortize `extra_work`, or another miss sharing the same
+                    // heaviest missing dep already failed amortization this pass.
+                    defer_cur = true
+                    defer_target_w = warm_wi
+                    defer_warm_job = warm_job_bytes
+                  } else {
+                    cdi = 0
+                    while cdi < cur_deps.length() {
+                      cur_cov[cur_deps[cdi]] = true
+                      cdi = cdi + 1
+                    }
+                    let mut shared_ready_bytes = own_bytes[cur]
+                    let mut rmi = 0
+                    while rmi < ready_heap.length() {
+                      let m = ready_heap[rmi]
+                      let md = trans_dep_topo[m]
+                      let mut covered = true
+                      let mut needs_cur = false
+                      let mut mdi = 0
+                      while mdi < md.length() {
+                        let u = md[mdi]
+                        if !has_best[u] {
+                          if cur_cov[u] {
+                            needs_cur = true
+                          } else {
+                            covered = false
+                            break
+                          }
+                        }
+                        mdi = mdi + 1
+                      }
+                      if covered && needs_cur {
+                        shared_ready_bytes = shared_ready_bytes + own_bytes[m]
+                      }
+                      rmi = rmi + 1
+                    }
+                    let mut dqi = 0
+                    while dqi < nw {
+                      let dq = deferred_for_worker[dqi]
+                      rmi = 0
+                      while rmi < dq.length() {
+                        let m = dq[rmi]
+                        let md = trans_dep_topo[m]
+                        let mut covered = true
+                        let mut needs_cur = false
+                        let mut mdi = 0
+                        while mdi < md.length() {
+                          let u = md[mdi]
+                          if !has_best[u] {
+                            if cur_cov[u] {
+                              needs_cur = true
+                            } else {
+                              covered = false
+                              break
+                            }
+                          }
+                          mdi = mdi + 1
+                        }
+                        if covered && needs_cur {
+                          shared_ready_bytes = shared_ready_bytes + own_bytes[m]
+                        }
+                        rmi = rmi + 1
+                      }
+                      dqi = dqi + 1
+                    }
+                    cdi = 0
+                    while cdi < cur_deps.length() {
+                      cur_cov[cur_deps[cdi]] = false
+                      cdi = cdi + 1
+                    }
+                    let leftover = shared_ready_bytes - eff_ready_warm.to_int64() * extra_work
+                    let amortized_ok = leftover * 2L > extra_work * (n_warming + 1).to_int64()
+                    if amortized_ok {
+                      woke_cold = true
+                    } else {
+                      if heavy_u >= 0 {
+                        dep_rej_pass[heavy_u] = dispatch_pass
+                      }
+                      defer_cur = true
+                      defer_target_w = warm_wi
+                      defer_warm_job = warm_job_bytes
+                    }
+                  }
                 }
               }
             }
+          } else if in_flight == 0 && deferred_count > 0 {
+            // Deadlock-freedom fallback: no worker is busy, so drain all
+            // deferred queues into ready_heap and dispatch immediately.
+            let mut dqi = 0
+            while dqi < nw {
+              let dq = deferred_for_worker[dqi]
+              while dq.length() > 0 {
+                let dk = dq[dq.length() - 1]
+                let _ = dq.pop()
+                heap_push_to(ready_heap, dk)
+              }
+              deferred_max_job[dqi] = 0L
+              dqi = dqi + 1
+            }
+            deferred_count = 0
+            continue
+          } else {
+            break
           }
           if defer_cur {
-            deferred.push(cur)
+            heap_push_to(deferred_for_worker[defer_target_w], cur)
+            deferred_count = deferred_count + 1
+            if defer_warm_job > deferred_max_job[defer_target_w] {
+              deferred_max_job[defer_target_w] = defer_warm_job
+            }
           } else {
+            pending_bytes = pending_bytes - own_bytes[cur]
             let key = miss_keys[cur]
             let node = nodes[topo.order[cur]]
             if trace_cas {
@@ -24568,12 +24732,20 @@ fn drv_ws_diagnostics_cached_ex(
               dep_stub_paths: ImmArray::from_array(dep_sp),
             })
             in_flight = in_flight + 1
+            // If this worker just started a strictly larger job than when items
+            // were deferred behind it, re-admit them so idle workers can check
+            // whether their stub re-parse now hides behind this job.
+            if deferred_for_worker[best_wi].length() > 0 && own_bytes[cur] > deferred_max_job[best_wi] {
+              deferred_max_job[best_wi] = own_bytes[cur]
+              let dq = deferred_for_worker[best_wi]
+              while dq.length() > 0 {
+                let dk = dq[dq.length() - 1]
+                let _ = dq.pop()
+                deferred_count = deferred_count - 1
+                heap_push_to(ready_heap, dk)
+              }
+            }
           }
-        }
-        let mut dfi = 0
-        while dfi < deferred.length() {
-          ready_misses.push(deferred[dfi])
-          dfi = dfi + 1
         }
         if in_flight > 0 {
           match res_ch.recv() {
@@ -24613,6 +24785,12 @@ fn drv_ws_diagnostics_cached_ex(
               }
               unlock_dependents(out.k)
               drain_ready()
+              while ready_misses.length() > 0 {
+                let rm_k = ready_misses[ready_misses.length() - 1]
+                let _ = ready_misses.pop()
+                heap_push_to(ready_heap, rm_k)
+                pending_bytes = pending_bytes + own_bytes[rm_k]
+              }
             }
           }
         }
