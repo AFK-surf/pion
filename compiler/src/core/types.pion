@@ -10304,6 +10304,9 @@ fn check_stmts_ex(
   let mut last_ty = TUnit
   let pending_keys : Array[Int64] = []
   let pending_lets : Array[Stmt] = []
+  let mut ret_scan_state = 0
+  let mut ret_cursor = 0
+  let mut ret_idxs_opt : Option[Array[Int]] = None
   while i < stmts.length() {
     let is_last = i == stmts.length() - 1
     let exp = if !is_last || !tail_used {
@@ -10318,7 +10321,54 @@ fn check_stmts_ex(
       SLet(name, is_mut, TyMissing(tsp), init, sp) =>
         if name != "_" {
           env.in_bench_top = false
-          let hint = infer_let_hint(tc, env, stmts, i, name, expected, tail_used)
+          let kind = infer_empty_kind(init)
+          let mut hint : Option[Ty] = None
+          if kind != 0 || infer_init_can_accept_any_hint(init) {
+            hint = infer_let_tail_hint(tc, stmts, i, name, kind, init, expected, tail_used)
+            let need_ret = match hint {
+              Some(_) => false
+              None => true
+            }
+            if need_ret &&
+              i + 1 < stmts.length() &&
+              !ty_has_unresolved(env.ret_ty) &&
+              !ty_contains_never(env.ret_ty) {
+              if ret_scan_state == 0 {
+                let mut found_opt : Option[Array[Int]] = None
+                let mut rk = i + 1
+                while rk < stmts.length() {
+                  if stmt_has_val_return(stmts[rk]) {
+                    match found_opt {
+                      Some(arr) => arr.push(rk)
+                      None => found_opt = Some([rk])
+                    }
+                  }
+                  rk = rk + 1
+                }
+                match found_opt {
+                  Some(_) => {
+                    ret_idxs_opt = found_opt
+                    ret_cursor = 0
+                    ret_scan_state = 2
+                  }
+                  None => ret_scan_state = 1
+                }
+              }
+              if ret_scan_state == 2 {
+                match ret_idxs_opt {
+                  Some(ridxs) => {
+                    while ret_cursor < ridxs.length() && ridxs[ret_cursor] <= i {
+                      ret_cursor = ret_cursor + 1
+                    }
+                    if ret_cursor < ridxs.length() {
+                      hint = infer_let_return_hint(tc, env, stmts, i, name, kind, init, ridxs, ret_cursor)
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
           last_ty = check_let(tc, env, name, is_mut, TyMissing(tsp), init, sp, hint)
           if tc.infer_pending.length() > 0 {
             let pk = span_idx_lookup_base(tc.span_idx, sp)
@@ -11218,6 +11268,129 @@ fn infer_init_accepts_hint(tc : TypeChecker, init : Expr, t : Ty) -> Bool {
 }
 
 ///|
+/// Fast structural prefilter matching every `init` shape for which
+/// `infer_init_accepts_hint` can ever return `true`. Avoids `O(N^2)` block/return
+/// scanning on scalar literals, identifiers, binary/unary ops, field/index loads.
+fn infer_init_can_accept_any_hint(init : Expr) -> Bool {
+  match init {
+    EStructLit(_, _, _, _)
+    | ECall(_, _, _)
+    | EMethodCall(_, _, _, _)
+    | EDotVariant(_, _, _)
+    | EArrayLit(_, _)
+    | ETuple(_, _) => true
+    EBlock(stmts, _) =>
+      if stmts.length() > 0 {
+        match stmts[stmts.length() - 1] {
+          SExpr(tail, _) => infer_init_can_accept_any_hint(tail)
+          _ => false
+        }
+      } else {
+        false
+      }
+    EIf(_, then_s, else_e, _) => {
+      let then_ok = if then_s.length() > 0 {
+        match then_s[then_s.length() - 1] {
+          SExpr(te, _) => infer_init_can_accept_any_hint(te)
+          _ => false
+        }
+      } else {
+        false
+      }
+      if then_ok {
+        true
+      } else {
+        match else_e {
+          Some(el) => infer_init_can_accept_any_hint(el)
+          None => false
+        }
+      }
+    }
+    EMatch(_, arms, _) => {
+      let mut ai = 0
+      while ai < arms.length() {
+        if infer_init_can_accept_any_hint(arms[ai].body) {
+          return true
+        }
+        ai = ai + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether `stmts` contains any `return <expr>` reachable by
+/// `infer_stmts_return_hint` (descending into the exact same control-flow forms,
+/// stopping at closures).
+fn stmts_have_val_return(stmts : Array[Stmt]) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    if stmt_has_val_return(stmts[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn stmt_has_val_return(st : Stmt) -> Bool {
+  match st {
+    SReturn(Some(_), _) => true
+    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) => expr_has_val_return(init)
+    SAssign(_, rhs, _) | SCompoundAssign(_, _, rhs, _) => expr_has_val_return(rhs)
+    SGuard(c, body, _) => expr_has_val_return(c) || stmts_have_val_return(body)
+    SBenchLoop(body, _) => stmts_have_val_return(body)
+    SWhile(c, body, _) => expr_has_val_return(c) || stmts_have_val_return(body)
+    SFor(init_s, c, step_s, body, _) =>
+      stmt_has_val_return(init_s) ||
+      expr_has_val_return(c) ||
+      stmt_has_val_return(step_s) ||
+      stmts_have_val_return(body)
+    SForRange(_, _, _, _, body, _) => stmts_have_val_return(body)
+    SForIn(_, _, _, body, _) => stmts_have_val_return(body)
+    SExpr(e, _) => expr_has_val_return(e)
+    _ => false
+  }
+}
+
+///|
+fn expr_has_val_return(e : Expr) -> Bool {
+  match e {
+    EBlock(stmts, _) => stmts_have_val_return(stmts)
+    EIf(c, then_s, else_e, _) =>
+      if expr_has_val_return(c) || stmts_have_val_return(then_s) {
+        true
+      } else {
+        match else_e {
+          Some(el) => expr_has_val_return(el)
+          None => false
+        }
+      }
+    EMatch(scrut, arms, _) => {
+      if expr_has_val_return(scrut) {
+        return true
+      }
+      let mut ai = 0
+      while ai < arms.length() {
+        match arms[ai].guard_expr {
+          Some(ge) => if expr_has_val_return(ge) { return true }
+          None => ()
+        }
+        if expr_has_val_return(arms[ai].body) {
+          return true
+        }
+        ai = ai + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn infer_hint_fits(tc : TypeChecker, kind : Int, init : Expr, t : Ty) -> Bool {
   if kind != 0 {
     infer_kind_fits(kind, t)
@@ -11227,40 +11400,75 @@ fn infer_hint_fits(tc : TypeChecker, kind : Int, init : Expr, t : Ty) -> Bool {
 }
 
 ///|
-/// Type an unannotated `let` takes from how it leaves its block: the block's
-/// tail expression (or a struct/tuple/`Some`/`Ok`/`Err` wrapper in it) or a
-/// later `return` expression. Empty collections without a hint are handled
-/// later by refinement on the first `push` / `set`.
-fn infer_let_hint(
+/// Type an unannotated `let` takes from the block's tail expression (or a
+/// struct/tuple/`Some`/`Ok`/`Err` wrapper in it).
+fn infer_let_tail_hint(
   tc : TypeChecker,
-  env : Env,
   stmts : Array[Stmt],
   idx : Int,
   name : String,
+  kind : Int,
+  init : Expr,
   expected : Option[Ty],
   tail_used : Bool,
 ) -> Option[Ty] {
-  let init = match stmts[idx] {
-    SLet(_, _, _, init_e, _) => init_e
-    _ => EUnit(span_empty())
-  }
-  let kind = infer_empty_kind(init)
   let last = stmts.length() - 1
-  if tail_used && last > idx && !infer_stmts_shadow(stmts, idx + 1, last, name) {
+  if tail_used && last > idx {
     match stmts[last] {
       SExpr(te, _) =>
         match infer_expr_binding_hint(tc, te, name, expected) {
-          Some(t) => if infer_hint_fits(tc, kind, init, t) { return Some(t) }
+          Some(t) =>
+            if infer_hint_fits(tc, kind, init, t) &&
+              !infer_stmts_shadow(stmts, idx + 1, last, name) {
+              return Some(t)
+            }
           None => ()
         }
       _ => ()
     }
   }
-  if !ty_has_unresolved(env.ret_ty) && !ty_contains_never(env.ret_ty) {
-    match infer_stmts_return_hint(tc, stmts, idx + 1, name, env.ret_ty) {
-      Some(t) => if infer_hint_fits(tc, kind, init, t) { return Some(t) }
+  None
+}
+
+///|
+/// Type an unannotated `let` takes from a later `return <expr>` statement in
+/// `stmts`, using the pre-collected indices `ret_idxs` of statements containing
+/// value-returns so non-returning statements are never re-walked.
+fn infer_let_return_hint(
+  tc : TypeChecker,
+  env : Env,
+  stmts : Array[Stmt],
+  idx : Int,
+  name : String,
+  kind : Int,
+  init : Expr,
+  ret_idxs : Array[Int],
+  start_ri : Int,
+) -> Option[Ty] {
+  let mut shadow_pos = idx + 1
+  let mut ri = start_ri
+  while ri < ret_idxs.length() {
+    let rk = ret_idxs[ri]
+    while shadow_pos < rk {
+      if infer_stmt_binds(stmts[shadow_pos], name) {
+        return None
+      }
+      shadow_pos = shadow_pos + 1
+    }
+    match infer_stmt_return_hint(tc, stmts[rk], name, env.ret_ty) {
+      Some(t) =>
+        if infer_hint_fits(tc, kind, init, t) {
+          return Some(t)
+        } else {
+          return None
+        }
       None => ()
     }
+    if infer_stmt_binds(stmts[rk], name) {
+      return None
+    }
+    shadow_pos = rk + 1
+    ri = ri + 1
   }
   None
 }
@@ -11294,6 +11502,74 @@ fn infer_stmt_binds(st : Stmt, name : String) -> Bool {
 }
 
 ///|
+fn infer_stmt_return_hint(
+  tc : TypeChecker,
+  st : Stmt,
+  name : String,
+  ret_ty : Ty,
+) -> Option[Ty] {
+  match st {
+    SReturn(Some(re), _) => infer_expr_binding_hint(tc, re, name, Some(ret_ty))
+    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
+      infer_expr_return_hint(tc, init, name, ret_ty)
+    SAssign(_, rhs, _) | SCompoundAssign(_, _, rhs, _) =>
+      infer_expr_return_hint(tc, rhs, name, ret_ty)
+    SGuard(c, body, _) => {
+      match infer_expr_return_hint(tc, c, name, ret_ty) {
+        Some(h) => return Some(h)
+        None => ()
+      }
+      infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+    }
+    SBenchLoop(body, _) => infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+    SWhile(c, body, _) => {
+      match infer_expr_return_hint(tc, c, name, ret_ty) {
+        Some(h) => return Some(h)
+        None => ()
+      }
+      if !infer_cond_binds(c, name) {
+        infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+      } else {
+        None
+      }
+    }
+    SFor(init_s, c, step_s, body, _) => {
+      match infer_stmt_return_hint(tc, init_s, name, ret_ty) {
+        Some(h) => return Some(h)
+        None => ()
+      }
+      if !infer_stmt_binds(init_s, name) {
+        match infer_expr_return_hint(tc, c, name, ret_ty) {
+          Some(h) => return Some(h)
+          None => ()
+        }
+        match infer_stmt_return_hint(tc, step_s, name, ret_ty) {
+          Some(h) => return Some(h)
+          None => ()
+        }
+        infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+      } else {
+        None
+      }
+    }
+    SForRange(v, _, _, _, body, _) =>
+      if v != name {
+        infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+      } else {
+        None
+      }
+    SForIn(k, v, _, body, _) =>
+      if k != name && v != name {
+        infer_stmts_return_hint(tc, body, 0, name, ret_ty)
+      } else {
+        None
+      }
+    SExpr(e, _) => infer_expr_return_hint(tc, e, name, ret_ty)
+    _ => None
+  }
+}
+
+///|
 /// Search `stmts[from..]` for a `return` expression that determines the
 /// expected type of `name` (descending into nested blocks, branches and loops,
 /// not closures; stops at a rebinding).
@@ -11307,89 +11583,9 @@ fn infer_stmts_return_hint(
   let mut i = from
   while i < stmts.length() {
     let st = stmts[i]
-    match st {
-      SReturn(Some(re), _) =>
-        match infer_expr_binding_hint(tc, re, name, Some(ret_ty)) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-        match infer_expr_return_hint(tc, init, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      SAssign(_, rhs, _) | SCompoundAssign(_, _, rhs, _) =>
-        match infer_expr_return_hint(tc, rhs, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      SGuard(c, body, _) => {
-        match infer_expr_return_hint(tc, c, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-        match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      }
-      SBenchLoop(body, _) =>
-        match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      SWhile(c, body, _) => {
-        match infer_expr_return_hint(tc, c, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-        if !infer_cond_binds(c, name) {
-          match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-        }
-      }
-      SFor(init_s, c, step_s, body, _) => {
-        match infer_stmts_return_hint(tc, [init_s], 0, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-        if !infer_stmt_binds(init_s, name) {
-          match infer_expr_return_hint(tc, c, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-          match infer_stmts_return_hint(tc, [step_s], 0, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-          match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-        }
-      }
-      SForRange(v, _, _, _, body, _) =>
-        if v != name {
-          match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-        }
-      SForIn(k, v, _, body, _) =>
-        if k != name && v != name {
-          match infer_stmts_return_hint(tc, body, 0, name, ret_ty) {
-            Some(h) => return Some(h)
-            None => ()
-          }
-        }
-      SExpr(e, _) =>
-        match infer_expr_return_hint(tc, e, name, ret_ty) {
-          Some(h) => return Some(h)
-          None => ()
-        }
-      _ => ()
+    match infer_stmt_return_hint(tc, st, name, ret_ty) {
+      Some(h) => return Some(h)
+      None => ()
     }
     if infer_stmt_binds(st, name) {
       return None

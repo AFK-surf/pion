@@ -3855,21 +3855,79 @@ fn irc_fn_hdr_has_valid_params(fn_hdr : String) -> Bool {
 }
 
 ///|
+/// Zero-allocation slice lookup into a collision-free `%t<1..9 digits>` bucket
+/// table (`bucket_id[id % n] == id`). Rejects leading zeros (`%t01`) and returns
+/// the bucket index `0 <= b < n`, or `-1` if `s[start, end)` is not a uniquely
+/// defined canonical `%tN` temporary.
+fn irc_parse_t_bucket(
+  s : String,
+  start : Int,
+  end : Int,
+  bucket_id : Array[Int],
+  n : Int,
+) -> Int {
+  let len = end - start
+  if n == 0 ||
+    len < 3 ||
+    len > 11 ||
+    s.code_unit_at(start) != 37 ||
+    s.code_unit_at(start + 1) != 116 {
+    return -1
+  }
+  if len > 3 && s.code_unit_at(start + 2) == 48 {
+    return -1
+  }
+  let mut id = 0
+  let mut i = start + 2
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return -1
+    }
+    id = id * 10 + (c - 48)
+    i = i + 1
+  }
+  let b = id % n
+  if bucket_id[b] == id {
+    b
+  } else {
+    -1
+  }
+}
+
+///|
+/// Definition-name census result for canonical `%t<1..9 digits>` functions.
+/// Empty `ends` signals fallback to Map-based counting.
+struct IrcUniqueLhs {
+  ends : Array[Int]
+  bucket_kind : Array[Int]
+  bucket_id : Array[Int]
+}
+
+///|
 /// Definition-name census: for every line of `code` (comment-stripped) that
-/// defines `%t<1..9 digits>` as `%tN =...`, returns `(ends, bucket_kind)` where
-/// `ends[i]` is the end offset of the name (`0` for other lines) and
-/// `bucket_kind[id % n]` classifies the definition (`1` non-silent, `2` `loadl`,
-/// `3` `copy`/`add $..., 24`/`phi`). `n` buckets cannot hold a repeated spelling
-/// twice, so a non-empty result proves every definition unique and distinct from
-/// the parameters. Collisions, longer numbers, or any other spelling return
-/// `([], [])`: the caller falls back to counting names in a Map.
-fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> (Array[Int], Array[Int]) {
+/// defines `%t<1..9 digits>` (no leading zero except `%t0`) as `%tN =...`,
+/// populates flat bucket tables indexed by `id % n`:
+/// - `ends[i]` is the end offset of the name (`0` for other lines),
+/// - `bucket_kind[b]` classifies the definition (`1` non-silent, `2` `loadl`,
+///   `3` `copy`/`add $..., 24`/`phi`),
+/// - `bucket_id[b]` stores `id` (`-1` empty) so RHS lookups never false-match
+///   undefined temps colliding modulo `n`.
+/// Collisions, leading zeros, longer numbers, or any other spelling return an
+/// empty `IrcUniqueLhs`: the caller falls back to counting names in a Map.
+fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
+  let empty = IrcUniqueLhs::{
+    ends: [],
+    bucket_kind: [],
+    bucket_id: [],
+  }
   let n = code.length()
   // The whole header is searched, so a parameter can never share a `%t` name.
   if n == 0 || (fn_hdr.contains("%t") && irc_strip_comment(fn_hdr).contains("%t")) {
-    return ([], [])
+    return empty
   }
   let bucket_kind = Array::make(n, 0)
+  let bucket_id = Array::make(n, -1)
   let ends = Array::make(n, 0)
   let mut i = 0
   while i < n {
@@ -3877,7 +3935,7 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> (Array[Int], Ar
     let end = t.length()
     if end > 0 && t.code_unit_at(0) == 37 {
       if end < 5 || t.code_unit_at(1) != 116 {
-        return ([], [])
+        return empty
       }
       let mut j = 2
       let mut id = 0
@@ -3887,17 +3945,21 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> (Array[Int], Ar
           break
         }
         if j >= 11 {
-          return ([], [])
+          return empty
         }
         id = id * 10 + (c - 48)
         j = j + 1
       }
-      if j == 2 || end - j < 2 || t.code_unit_at(j) != 32 || t.code_unit_at(j + 1) != 61 {
-        return ([], [])
+      if j == 2 ||
+        (j > 3 && t.code_unit_at(2) == 48) ||
+        end - j < 2 ||
+        t.code_unit_at(j) != 32 ||
+        t.code_unit_at(j + 1) != 61 {
+        return empty
       }
       let bucket = id % n
       if bucket_kind[bucket] != 0 {
-        return ([], [])
+        return empty
       }
       let op = irc_silent_op_at(t, j)
       bucket_kind[bucket] = if op == 1 {
@@ -3907,17 +3969,21 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> (Array[Int], Ar
       } else {
         1
       }
+      bucket_id[bucket] = id
       ends[i] = j
     }
     i = i + 1
   }
-  (ends, bucket_kind)
+  IrcUniqueLhs::{
+    ends: ends,
+    bucket_kind: bucket_kind,
+    bucket_id: bucket_id,
+  }
 }
 
 ///|
 fn irc_unique_lhs_ends(code : Array[String], fn_hdr : String) -> Array[Int] {
-  let (ends, _) = irc_unique_lhs_info(code, fn_hdr)
-  ends
+  irc_unique_lhs_info(code, fn_hdr).ends
 }
 
 ///|
@@ -3992,6 +4058,523 @@ fn irc_has_immortal_seed(code : Array[String]) -> Bool {
 }
 
 ///|
+/// Zero-Map dense-indexed fast path for `irc_collect_immortal_regs_code` when
+/// `irc_unique_lhs_info` succeeded: packs dense node IDs (`0..m-1` for candidate
+/// `copy`/`phi`/`add`/`loadl` temps, `m..m+s-1` for surviving private entry
+/// `alloc8 8` slots) right into the upper bits of `bucket_kind[b]`, so graph and
+/// slot arrays scale with `O(m + s)` rather than `O(n)` even on huge functions.
+fn irc_collect_immortal_regs_fast(
+  code : Array[String],
+  info : IrcUniqueLhs,
+) -> Map[String, Bool] {
+  let n = code.length()
+  let ends = info.ends
+  let bucket_kind = info.bucket_kind
+  let bucket_id = info.bucket_id
+
+  // Pass A: mark entry-block `alloc8 8` candidates in-place (`bucket_kind[b] = 4`).
+  let mut usable_slot_count = 0
+  let mut entry_lbl = ""
+  let mut entry_end = n
+  let mut entry_ok = false
+  let mut i = 0
+  while i < n {
+    let t = code[i]
+    let tn = t.length()
+    if tn > 0 {
+      let c0 = t.code_unit_at(0)
+      if c0 == 37 {
+        let j = ends[i]
+        if tn - j == 12 && t.ends_with(" =l alloc8 8") {
+          if entry_ok && entry_end == n {
+            let b = irc_parse_t_bucket(t, 0, j, bucket_id, n)
+            if b >= 0 {
+              bucket_kind[b] = 4
+              usable_slot_count = usable_slot_count + 1
+            }
+          }
+        }
+      } else if c0 == 64 {
+        if entry_lbl == "" {
+          entry_lbl = irc_extract_label_tok(t)
+          entry_ok = true
+        } else if entry_end == n {
+          entry_end = i
+        }
+      } else if c0 == 106 {
+        if entry_ok && entry_lbl.length() > 0 && irc_line_has_at_label(t, entry_lbl) {
+          entry_ok = false
+        }
+      } else if entry_lbl == "" {
+        entry_lbl = "@"
+        entry_ok = false
+      }
+    }
+    i = i + 1
+  }
+
+  // Pass B: drop any candidate slot mentioned outside a whole-word loadl/storel address.
+  if usable_slot_count > 0 {
+    i = 0
+    while i < n && usable_slot_count > 0 {
+      let t = code[i]
+      let tn = t.length()
+      let mut scan_from = 0
+      let mut scan_to = tn
+      if tn > 0 {
+        let c0 = t.code_unit_at(0)
+        if c0 == 37 {
+          scan_from = 1
+          if irc_silent_op_at(t, ends[i]) == 1 {
+            scan_to = 0
+          }
+        } else if c0 == 115 {
+          let sc = irc_store_comma_if_valid(t, false)
+          if sc >= 0 {
+            scan_from = 7
+            scan_to = sc
+          }
+        }
+      }
+      let mut p = scan_from
+      while p < scan_to {
+        if t.code_unit_at(p) == 37 {
+          let mut q = p + 1
+          while q < scan_to {
+            let ch = t.code_unit_at(q)
+            if !((ch >= 48 && ch <= 57) ||
+              (ch >= 97 && ch <= 122) ||
+              ch == 95 ||
+              (ch >= 65 && ch <= 90) ||
+              ch == 46 ||
+              ch == 36) {
+              break
+            }
+            q = q + 1
+          }
+          if q > p + 1 {
+            let b = irc_parse_t_bucket(t, p, q, bucket_id, n)
+            if b >= 0 && bucket_kind[b] == 4 {
+              bucket_kind[b] = 1
+              usable_slot_count = usable_slot_count - 1
+            }
+          }
+          p = q
+        } else {
+          p = p + 1
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  let has_slots = usable_slot_count > 0
+  // Assign dense node IDs into the upper bits of `bucket_kind[b]`:
+  // - candidate temps (`kind == 3`, or `kind == 2` when `has_slots`): `(nid << 3) | kind`, `0 <= nid < m_cnt`
+  // - usable private slots (`kind == 4`): `(sidx << 3) | 4`, `0 <= sidx < s_cnt` (graph node `m_cnt + sidx`)
+  let mut m_cnt = 0
+  let mut s_cnt = 0
+  let mut b = 0
+  while b < n {
+    let k = bucket_kind[b]
+    if k == 3 || (has_slots && k == 2) {
+      bucket_kind[b] = (m_cnt << 3) | k
+      m_cnt = m_cnt + 1
+    } else if has_slots && k == 4 {
+      bucket_kind[b] = (s_cnt << 3) | 4
+      s_cnt = s_cnt + 1
+    }
+    b = b + 1
+  }
+  let num_nodes = m_cnt + s_cnt
+  if num_nodes == 0 {
+    return Map::new()
+  }
+  let node_tid = Array::make(num_nodes, 0)
+  b = 0
+  while b < n {
+    let bk = bucket_kind[b]
+    let k = bk & 7
+    if k == 3 || (has_slots && k == 2) {
+      node_tid[bk >> 3] = bucket_id[b]
+    } else if has_slots && k == 4 {
+      node_tid[m_cnt + (bk >> 3)] = bucket_id[b]
+    }
+    b = b + 1
+  }
+
+  let silent = Array::make(num_nodes, false)
+  let pending = Array::make(num_nodes, -1)
+  let user_head = Array::make(num_nodes, -1)
+  let user_node : Array[Int] = Array::with_capacity(num_nodes + 16)
+  let user_next : Array[Int] = Array::with_capacity(num_nodes + 16)
+  let queue : Array[Int] = Array::with_capacity(if m_cnt < 64 { m_cnt + 8 } else { 64 })
+  // Per-slot dense arrays sized `s_cnt` (typically 5..40, not `n`).
+  // `slot_flags[s]`: bit 0 = entry_init, bit 1 = poisoned (non-silent store seen).
+  let slot_flags : Array[Int] = if s_cnt > 0 { Array::make(s_cnt, 0) } else { [] }
+  let entry_init_list : Array[Int] = []
+  let latest_gen : Array[Int] = if s_cnt > 0 { Array::make(s_cnt, 0) } else { [] }
+  let latest_val : Array[Int] = if s_cnt > 0 { Array::make(s_cnt, -2) } else { [] }
+  let store_head : Array[Int] = if s_cnt > 0 { Array::make(s_cnt, -1) } else { [] }
+  let store_val : Array[Int] = if s_cnt > 0 { Array::with_capacity(s_cnt * 2 + 8) } else { [] }
+  let store_next : Array[Int] = if s_cnt > 0 { Array::with_capacity(s_cnt * 2 + 8) } else { [] }
+  let phi_deps : Array[Int] = []
+  let mut cur_blk_gen = 1
+
+  // Pass C: build dense integer dependency graph with zero Maps or slices.
+  i = 0
+  while i < n {
+    let t = code[i]
+    let tn = t.length()
+    if tn > 0 {
+      let c0 = t.code_unit_at(0)
+      if c0 == 64 {
+        if has_slots {
+          cur_blk_gen = cur_blk_gen + 1
+        }
+      } else if c0 == 115 {
+        if has_slots {
+          let sc = irc_store_comma_if_valid(t, false)
+          if sc >= 0 {
+            let mut as0 = sc + 1
+            while as0 < tn && irc_is_ws(t.code_unit_at(as0)) {
+              as0 = as0 + 1
+            }
+            let mut ae0 = tn
+            while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+              ae0 = ae0 - 1
+            }
+            let ab = irc_parse_t_bucket(t, as0, ae0, bucket_id, n)
+            if ab >= 0 && (bucket_kind[ab] & 7) == 4 {
+              let sidx = bucket_kind[ab] >> 3
+              let mut vs = 7
+              while vs < sc && irc_is_ws(t.code_unit_at(vs)) {
+                vs = vs + 1
+              }
+              let mut ve = sc
+              while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
+                ve = ve - 1
+              }
+              let v_enc = if ve - vs == 1 && t.code_unit_at(vs) == 48 {
+                -1
+              } else {
+                let vb = irc_parse_t_bucket(t, vs, ve, bucket_id, n)
+                if vb >= 0 {
+                  let vbk = bucket_kind[vb]
+                  let vk = vbk & 7
+                  if vk == 3 || vk == 2 { vbk >> 3 } else { -2 }
+                } else {
+                  -2
+                }
+              }
+              latest_gen[sidx] = cur_blk_gen
+              latest_val[sidx] = v_enc
+              if i < entry_end && entry_ok && (slot_flags[sidx] & 1) == 0 {
+                slot_flags[sidx] = slot_flags[sidx] | 1
+                entry_init_list.push(sidx)
+              }
+              if v_enc == -2 {
+                slot_flags[sidx] = slot_flags[sidx] | 2
+              } else if v_enc >= 0 {
+                let eidx = store_val.length()
+                store_val.push(v_enc)
+                store_next.push(store_head[sidx])
+                store_head[sidx] = eidx
+              }
+            }
+          }
+        }
+      } else if c0 == 37 {
+        let j = ends[i]
+        let op = irc_silent_op_at(t, j)
+        if op == 0 || (!has_slots && (op == 1 || op == 5)) {
+          i = i + 1
+          continue
+        }
+        let lb = irc_parse_t_bucket(t, 0, j, bucket_id, n)
+        if lb < 0 {
+          i = i + 1
+          continue
+        }
+        if op == 5 {
+          let lbk = bucket_kind[lb]
+          if (lbk & 7) == 4 {
+            latest_gen[lbk >> 3] = 0
+          }
+        } else if op == 1 {
+          let lnode = bucket_kind[lb] >> 3
+          let mut o = j + 4
+          while o < tn && irc_is_ws(t.code_unit_at(o)) {
+            o = o + 1
+          }
+          let mut as0 = o + 6
+          while as0 < tn && irc_is_ws(t.code_unit_at(as0)) {
+            as0 = as0 + 1
+          }
+          let mut ae0 = tn
+          while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+            ae0 = ae0 - 1
+          }
+          let ab = irc_parse_t_bucket(t, as0, ae0, bucket_id, n)
+          if ab >= 0 && (bucket_kind[ab] & 7) == 4 {
+            let sidx = bucket_kind[ab] >> 3
+            if latest_gen[sidx] == cur_blk_gen {
+              let v_enc = latest_val[sidx]
+              if v_enc == -1 {
+                if !silent[lnode] {
+                  silent[lnode] = true
+                  queue.push(lnode)
+                }
+              } else if v_enc >= 0 {
+                let eidx = user_node.length()
+                user_node.push(lnode)
+                user_next.push(user_head[v_enc])
+                user_head[v_enc] = eidx
+                pending[lnode] = 1
+              }
+            } else if (slot_flags[sidx] & 1) != 0 {
+              let snode = m_cnt + sidx
+              let eidx = user_node.length()
+              user_node.push(lnode)
+              user_next.push(user_head[snode])
+              user_head[snode] = eidx
+              pending[lnode] = 1
+            }
+          }
+        } else if op == 2 {
+          let lnode = bucket_kind[lb] >> 3
+          let mut o = j + 4
+          while o < tn && irc_is_ws(t.code_unit_at(o)) {
+            o = o + 1
+          }
+          let mut vs = o + 5
+          while vs < tn && irc_is_ws(t.code_unit_at(vs)) {
+            vs = vs + 1
+          }
+          let mut ve = tn
+          while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
+            ve = ve - 1
+          }
+          if ve > vs {
+            if ve - vs == 1 && t.code_unit_at(vs) == 48 {
+              if !silent[lnode] {
+                silent[lnode] = true
+                queue.push(lnode)
+              }
+            } else {
+              let vb = irc_parse_t_bucket(t, vs, ve, bucket_id, n)
+              if vb >= 0 {
+                let vbk = bucket_kind[vb]
+                let vk = vbk & 7
+                if vk == 3 || (has_slots && vk == 2) {
+                  let vnode = vbk >> 3
+                  let eidx = user_node.length()
+                  user_node.push(lnode)
+                  user_next.push(user_head[vnode])
+                  user_head[vnode] = eidx
+                  pending[lnode] = 1
+                }
+              }
+            }
+          }
+        } else if op == 3 {
+          let lnode = bucket_kind[lb] >> 3
+          let mut o = j + 4
+          while o < tn && irc_is_ws(t.code_unit_at(o)) {
+            o = o + 1
+          }
+          let mut ss = o + 4
+          while ss < tn - 4 && irc_is_ws(t.code_unit_at(ss)) {
+            ss = ss + 1
+          }
+          let mut se = tn - 4
+          while se > ss && irc_is_ws(t.code_unit_at(se - 1)) {
+            se = se - 1
+          }
+          if se > ss && irc_is_static_immortal_hdr_slice(t, ss, se) {
+            if !silent[lnode] {
+              silent[lnode] = true
+              queue.push(lnode)
+            }
+          }
+        } else if op == 4 {
+          let lnode = bucket_kind[lb] >> 3
+          let mut o = j + 4
+          while o < tn && irc_is_ws(t.code_unit_at(o)) {
+            o = o + 1
+          }
+          if o + 3 < tn && !irc_is_qbe_ident_char(t.code_unit_at(o + 3)) {
+            let mut rs = o + 3
+            while rs < tn && irc_is_ws(t.code_unit_at(rs)) {
+              rs = rs + 1
+            }
+            let mut re = tn
+            while re > rs && irc_is_ws(t.code_unit_at(re - 1)) {
+              re = re - 1
+            }
+            while phi_deps.length() > 0 {
+              let _ = phi_deps.pop()
+            }
+            let mut seg_count = 0
+            let mut phi_ok = true
+            let mut p = rs
+            while p < re {
+              let comma = irc_find_char_unquoted(t, p, 44)
+              let e = if comma < 0 || comma > re { re } else { comma }
+              let mut ps = p
+              while ps < e && irc_is_ws(t.code_unit_at(ps)) {
+                ps = ps + 1
+              }
+              let mut pe = e
+              while pe > ps && irc_is_ws(t.code_unit_at(pe - 1)) {
+                pe = pe - 1
+              }
+              if pe - ps < 2 || t.code_unit_at(ps) != 64 {
+                phi_ok = false
+                break
+              }
+              let mut le = ps + 1
+              while le < pe {
+                let ch = t.code_unit_at(le)
+                if !((ch >= 97 && ch <= 122) ||
+                  (ch >= 65 && ch <= 90) ||
+                  (ch >= 48 && ch <= 57) ||
+                  ch == 95 ||
+                  ch == 46 ||
+                  ch == 36) {
+                  break
+                }
+                le = le + 1
+              }
+              if le - ps < 2 {
+                phi_ok = false
+                break
+              }
+              let mut vs = le
+              while vs < pe && irc_is_ws(t.code_unit_at(vs)) {
+                vs = vs + 1
+              }
+              let mut ve = pe
+              while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
+                ve = ve - 1
+              }
+              if ve <= vs {
+                phi_ok = false
+                break
+              }
+              seg_count = seg_count + 1
+              if !(ve - vs == 1 && t.code_unit_at(vs) == 48) {
+                let vb = irc_parse_t_bucket(t, vs, ve, bucket_id, n)
+                if vb >= 0 {
+                  let vbk = bucket_kind[vb]
+                  let vk = vbk & 7
+                  if vk == 3 || (has_slots && vk == 2) {
+                    phi_deps.push(vbk >> 3)
+                  } else {
+                    phi_ok = false
+                    break
+                  }
+                } else {
+                  phi_ok = false
+                  break
+                }
+              }
+              p = e + 1
+            }
+            if phi_ok && seg_count > 0 {
+              if phi_deps.length() == 0 {
+                if !silent[lnode] {
+                  silent[lnode] = true
+                  queue.push(lnode)
+                }
+              } else {
+                let mut di = 0
+                while di < phi_deps.length() {
+                  let vnode = phi_deps[di]
+                  let eidx = user_node.length()
+                  user_node.push(lnode)
+                  user_next.push(user_head[vnode])
+                  user_head[vnode] = eidx
+                  di = di + 1
+                }
+                pending[lnode] = phi_deps.length()
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  // Cross-block slot nodes: silent once every stored value is silent.
+  if s_cnt > 0 {
+    let mut ei = 0
+    while ei < entry_init_list.length() {
+      let sidx = entry_init_list[ei]
+      if (slot_flags[sidx] & 2) == 0 {
+        let snode = m_cnt + sidx
+        let head = store_head[sidx]
+        if head < 0 {
+          if !silent[snode] {
+            silent[snode] = true
+            queue.push(snode)
+          }
+        } else {
+          let mut open = 0
+          let mut si = head
+          while si >= 0 {
+            let vnode = store_val[si]
+            let eidx = user_node.length()
+            user_node.push(snode)
+            user_next.push(user_head[vnode])
+            user_head[vnode] = eidx
+            open = open + 1
+            si = store_next[si]
+          }
+          pending[snode] = open
+        }
+      }
+      ei = ei + 1
+    }
+  }
+
+  // Least fixpoint over compact dense arrays.
+  let mut qh = 0
+  while qh < queue.length() {
+    let cur = queue[qh]
+    qh = qh + 1
+    let mut ei = user_head[cur]
+    while ei >= 0 {
+      let node = user_node[ei]
+      let open = pending[node]
+      if open > 0 {
+        pending[node] = open - 1
+        if open == 1 && !silent[node] {
+          silent[node] = true
+          queue.push(node)
+        }
+      }
+      ei = user_next[ei]
+    }
+  }
+
+  // Materialize only the proven-silent names into the result Map.
+  let out : Map[String, Bool] = Map::new()
+  let mut qi = 0
+  while qi < queue.length() {
+    let node = queue[qi]
+    if node < m_cnt {
+      out.set("%t" + node_tid[node].to_string(), true)
+    } else {
+      out.set("=%t" + node_tid[node].to_string(), true)
+    }
+    qi = qi + 1
+  }
+  out
+}
+
+///|
 /// Step 2: collection of SSA temporaries proven to be NULL or statically immortal
 /// (`$pion_str_*_hdr`, `$pion_none_hdr`, `$pion_enum_*_hdr`) on every path.
 /// Seeds are literal `0` and `add $<immortal>_hdr, 24`; facts propagate (least
@@ -4011,14 +4594,16 @@ fn irc_collect_immortal_regs_code(
   if !irc_has_immortal_seed(code) {
     return Map::new()
   }
-  let (ends, bucket_kind) = irc_unique_lhs_info(code, fn_hdr)
-  let unique = ends.length() != 0
-  let def_count : Map[String, Int] = Map::new()
-  if unique {
+  let info = irc_unique_lhs_info(code, fn_hdr)
+  if info.ends.length() != 0 {
     if !irc_fn_hdr_has_valid_params(fn_hdr) {
       return Map::new()
     }
-  } else if irc_scan_fn_params(fn_hdr, def_count) < 0 {
+    return irc_collect_immortal_regs_fast(code, info)
+  }
+  let bucket_kind : Array[Int] = []
+  let def_count : Map[String, Int] = Map::new()
+  if irc_scan_fn_params(fn_hdr, def_count) < 0 {
     return Map::new()
   }
   let n = code.length()
@@ -4034,21 +4619,14 @@ fn irc_collect_immortal_regs_code(
     if tn > 0 {
       let c0 = t.code_unit_at(0)
       if c0 == 37 {
-        if unique {
-          let j = ends[i]
-          if tn - j == 12 && t.ends_with(" =l alloc8 8") {
-            slots.set(t.slice(0, j), entry_ok && entry_end == n)
-          }
-        } else {
-          match irc_extract_def_lhs(t) {
-            Some(lhs) => {
-              irc_bump_def(def_count, lhs)
-              if irc_ends_with(t, " =l alloc8 8") && lhs.length() + 12 == tn {
-                slots.set(lhs, entry_ok && entry_end == n)
-              }
+        match irc_extract_def_lhs(t) {
+          Some(lhs) => {
+            irc_bump_def(def_count, lhs)
+            if irc_ends_with(t, " =l alloc8 8") && lhs.length() + 12 == tn {
+              slots.set(lhs, entry_ok && entry_end == n)
             }
-            None => ()
           }
+          None => ()
         }
       } else if c0 == 64 {
         if entry_lbl == "" {
@@ -4088,8 +4666,7 @@ fn irc_collect_immortal_regs_code(
         if t.code_unit_at(0) == 37 {
           // The definition itself is not a use (a second one is caught by `def_count`).
           scan_from = 1
-          let op = if unique { irc_silent_op_at(t, ends[i]) } else { irc_silent_op(t) }
-          if op == 1 {
+          if irc_silent_op(t) == 1 {
             // The only operand is the address.
             scan_to = 0
           }
@@ -4165,7 +4742,7 @@ fn irc_collect_immortal_regs_code(
           let sc = irc_store_comma_if_valid(t, false)
           if sc >= 0 && irc_store_addr_may_be_slot(t, sc, slot_bf) {
             let a = irc_trim_slice(t, sc + 1, tn)
-            if irc_slot_is_usable(slots, def_count, a, unique) {
+            if irc_slot_is_usable(slots, def_count, a, false) {
               let v = irc_trim_slice(t, 7, sc)
               latest.set(a, v)
               if i < entry_end && entry_ok {
@@ -4183,118 +4760,34 @@ fn irc_collect_immortal_regs_code(
           }
         }
       } else if c0 == 37 {
-        let op = if unique { irc_silent_op_at(t, ends[i]) } else { irc_silent_op(t) }
+        let op = irc_silent_op(t)
         if op == 0 || (!has_slots && (op == 1 || op == 5)) {
           i = i + 1
           continue
-        }
-        if unique {
-          let j = ends[i]
-          if op == 5 {
-            // A re-executed `alloc8` yields a new slot.
-            if latest.length() > 0 {
-              latest.remove(t.slice(0, j))
-            }
-            i = i + 1
-            continue
-          }
-          if op == 1 {
-            // Canonical `%tN =l loadl %name`: look the address up only if it may be a slot.
-            let pos = j + 10
-            if tn - j > 11 && irc_slice_starts_with(t, j, tn, " =l loadl %") {
-              let mut k = pos + 1
-              while k < tn {
-                let ch = t.code_unit_at(k)
-                if !((ch >= 48 && ch <= 57) ||
-                  (ch >= 97 && ch <= 122) ||
-                  ch == 95 ||
-                  (ch >= 65 && ch <= 90) ||
-                  ch == 46 ||
-                  ch == 36) {
-                  break
-                }
-                k = k + 1
-              }
-              if k == tn {
-                if irc_bloom_may_contain(slot_bf, t, pos, tn) {
-                  let addr = t.slice(pos, tn)
-                  if irc_slot_is_usable(slots, def_count, addr, true) {
-                    irc_add_slot_load(st, latest, entry_init, t.slice(0, j), addr, bucket_kind, n)
-                  }
-                }
-                i = i + 1
-                continue
-              }
-            }
-          } else if op == 2 {
-            // `%tN =l copy <val>`: zero-alloc when `<val>` cannot be silent.
-            let mut o = j + 4
-            while o < tn && irc_is_ws(t.code_unit_at(o)) {
-              o = o + 1
-            }
-            let mut vs = o + 5
-            while vs < tn && irc_is_ws(t.code_unit_at(vs)) {
-              vs = vs + 1
-            }
-            let mut ve = tn
-            while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
-              ve = ve - 1
-            }
-            if ve > vs {
-              if ve - vs == 1 && t.code_unit_at(vs) == 48 {
-                irc_silent_mark(st, t.slice(0, j))
-              } else if irc_tmp_can_be_silent(t, vs, ve, bucket_kind, n, has_slots) {
-                let lhs = t.slice(0, j)
-                irc_silent_add_edge(st, lhs, t.slice(vs, ve))
-                st.pending.set(lhs, 1)
-              }
-            }
-            i = i + 1
-            continue
-          } else if op == 3 {
-            // `%tN =l add $..., 24`: zero-alloc header check without slicing `$...`.
-            let mut o = j + 4
-            while o < tn && irc_is_ws(t.code_unit_at(o)) {
-              o = o + 1
-            }
-            let mut ss = o + 4
-            while ss < tn - 4 && irc_is_ws(t.code_unit_at(ss)) {
-              ss = ss + 1
-            }
-            let mut se = tn - 4
-            while se > ss && irc_is_ws(t.code_unit_at(se - 1)) {
-              se = se - 1
-            }
-            if se > ss && irc_is_static_immortal_hdr_slice(t, ss, se) {
-              irc_silent_mark(st, t.slice(0, j))
-            }
-            i = i + 1
-            continue
-          }
         }
         match irc_parse_typed_def(t) {
           Some((lhs, ty_c, rhs)) =>
             if ty_c == 108 {
               if op == 1 {
                 let a = irc_trim_slice(rhs, 6, rhs.length())
-                if (unique || irc_def_is_unique(def_count, lhs)) && irc_slot_is_usable(slots, def_count, a, unique) {
+                if irc_def_is_unique(def_count, lhs) && irc_slot_is_usable(slots, def_count, a, false) {
                   irc_add_slot_load(st, latest, entry_init, lhs, a, bucket_kind, n)
                 }
               } else if op == 5 {
                 // A re-executed `alloc8` yields a new slot.
                 latest.remove(lhs)
               } else if op == 2 {
-                if unique || irc_def_is_unique(def_count, lhs) {
+                if irc_def_is_unique(def_count, lhs) {
                   irc_silent_edge1(st, lhs, irc_trim_slice(rhs, 5, rhs.length()), bucket_kind, n, has_slots)
                 }
               } else if op == 3 {
                 let sym = irc_trim_slice(rhs, 4, rhs.length() - 4)
-                if irc_is_static_immortal_hdr(sym) && (unique || irc_def_is_unique(def_count, lhs)) {
+                if irc_is_static_immortal_hdr(sym) && irc_def_is_unique(def_count, lhs) {
                   irc_silent_mark(st, lhs)
                 }
               } else if irc_has_kw_sep(rhs, "phi") {
                 let vals = irc_parse_phi_vals(irc_trim_slice(rhs, 3, rhs.length()))
-                if vals.length() > 0 && (unique || irc_def_is_unique(def_count, lhs)) {
+                if vals.length() > 0 && irc_def_is_unique(def_count, lhs) {
                   irc_silent_node(st, lhs, vals, bucket_kind, n, has_slots)
                 }
               }
@@ -4484,21 +4977,66 @@ fn irc_cancel_xblock_rc_dels(
 
   // Collect private non-escaping stack slots (`alloc8 8` / `alloc4 4` in entry
   // block used only as load/store address) from pre-stripped `code`.
-  let priv_slots : Map[String, Bool] = Map::new()
-  let priv_slot_is_8 : Map[String, Bool] = Map::new()
+  // When `safe_info.unique_seen.length() == n`, pack kind + capped store count
+  // into a single lazy `priv_state[n]` array (`0` non-slot, `1` non-8 slot,
+  // `2` `alloc8 8` 0 stores, `3` `alloc8 8` 1 store, `4` `alloc8 8` >=2 stores).
+  let us = safe_info.unique_seen
+  let use_fast_slots = us.length() == n
+  let mut priv_state : Array[Int] = []
+  let priv_slots_opt : Option[Map[String, Bool]] = if use_fast_slots { None } else { Some(Map::new()) }
+  let priv_slot_is_8_opt : Option[Map[String, Bool]] = if use_fast_slots { None } else { Some(Map::new()) }
+  let slot_store_count_opt : Option[Map[String, Int]] = if use_fast_slots { None } else { Some(Map::new()) }
+  let mut priv_count = 0
   let entry_end = cfg.blk_ends[0]
   let mut li = 0
   while li < entry_end {
     let t = code[li]
     let tn = t.length()
     if tn >= 14 && t.code_unit_at(0) == 37 && t.contains("alloc") {
-      match irc_parse_typed_def(t) {
-        Some((lhs, ty_c, rhs)) =>
-          if ty_c == 108 && irc_safe_def_is_unique(safe_info, lhs) && irc_is_private_alloc_rhs(rhs) {
-            priv_slots.set(lhs, true)
-            priv_slot_is_8.set(lhs, rhs == "alloc8 8")
+      if use_fast_slots {
+        let mut b = -1
+        let mut knd = 0
+        if tn > 14 && t.ends_with(" =l alloc8 8") {
+          b = irc_parse_t_bucket(t, 0, tn - 12, us, n)
+          knd = 2
+        } else if tn > 14 && (t.ends_with(" =l alloc4 4") || t.ends_with(" =l alloc8 4")) {
+          b = irc_parse_t_bucket(t, 0, tn - 12, us, n)
+          knd = 1
+        }
+        if b < 0 {
+          match irc_parse_typed_def(t) {
+            Some((lhs, ty_c, rhs)) =>
+              if ty_c == 108 && irc_is_private_alloc_rhs(rhs) {
+                b = irc_parse_t_bucket(lhs, 0, lhs.length(), us, n)
+                knd = if rhs == "alloc8 8" { 2 } else { 1 }
+              }
+            None => ()
           }
-        None => ()
+        }
+        if b >= 0 {
+          if priv_state.length() == 0 {
+            priv_state = Array::make(n, 0)
+          }
+          if priv_state[b] == 0 {
+            priv_count = priv_count + 1
+          }
+          priv_state[b] = knd
+        }
+      } else {
+        match irc_parse_typed_def(t) {
+          Some((lhs, ty_c, rhs)) =>
+            if ty_c == 108 && irc_safe_def_is_unique(safe_info, lhs) && irc_is_private_alloc_rhs(rhs) {
+              match priv_slots_opt {
+                Some(m) => m.set(lhs, true)
+                None => ()
+              }
+              match priv_slot_is_8_opt {
+                Some(m) => m.set(lhs, rhs == "alloc8 8")
+                None => ()
+              }
+            }
+          None => ()
+        }
       }
     }
     li = li + 1
@@ -4506,64 +5044,137 @@ fn irc_cancel_xblock_rc_dels(
 
   // Drop any candidate slot that appears anywhere other than as the address
   // operand of a load/store (same sound privacy filter as irc_collect_immortal_regs).
-  let slot_store_count : Map[String, Int] = Map::new()
-  if priv_slots.length() > 0 {
-    let priv_bf = irc_bloom_build(priv_slots)
-    li = 0
-    while li < n {
-      let t = code[li]
-      let tn = t.length()
-      let mut scan_from = 0
-      let mut scan_to = tn
-      if tn > 0 {
-        if t.code_unit_at(0) == 37 {
-          scan_from = 1
-          if irc_is_load_tmp_line(t) {
-            scan_to = 0
-          }
-        } else if t.code_unit_at(0) == 115 {
-          let sc = irc_store_comma_if_valid(t, true)
-          if sc >= 0 {
-            if irc_store_addr_may_be_slot(t, sc, priv_bf) {
-              let addr = irc_trim_slice(t, sc + 1, tn)
-              if priv_slots.contains(addr) {
-                let prev = match slot_store_count.get(addr) {
-                  Some(c) => c
-                  None => 0
+  if use_fast_slots {
+    if priv_count > 0 {
+      li = 0
+      while li < n {
+        let t = code[li]
+        let tn = t.length()
+        let mut scan_from = 0
+        let mut scan_to = tn
+        if tn > 0 {
+          let c0 = t.code_unit_at(0)
+          if c0 == 37 {
+            scan_from = 1
+            if irc_is_load_tmp_line(t) {
+              scan_to = 0
+            }
+          } else if c0 == 115 {
+            let sc = irc_store_comma_if_valid(t, true)
+            if sc >= 0 {
+              let mut as0 = sc + 1
+              while as0 < tn && irc_is_ws(t.code_unit_at(as0)) {
+                as0 = as0 + 1
+              }
+              let mut ae0 = tn
+              while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+                ae0 = ae0 - 1
+              }
+              let ab = irc_parse_t_bucket(t, as0, ae0, us, n)
+              if ab >= 0 {
+                let ps = priv_state[ab]
+                if ps == 2 || ps == 3 {
+                  priv_state[ab] = ps + 1
                 }
-                slot_store_count.set(addr, prev + 1)
+              }
+              scan_from = 7
+              scan_to = sc
+            }
+          }
+        }
+        let mut p = scan_from
+        while p < scan_to {
+          if t.code_unit_at(p) == 37 {
+            let mut q = p + 1
+            while q < scan_to {
+              let ch = t.code_unit_at(q)
+              if !((ch >= 48 && ch <= 57) ||
+                (ch >= 97 && ch <= 122) ||
+                ch == 95 ||
+                (ch >= 65 && ch <= 90) ||
+                ch == 46 ||
+                ch == 36) {
+                break
+              }
+              q = q + 1
+            }
+            if q > p + 1 {
+              let b = irc_parse_t_bucket(t, p, q, us, n)
+              if b >= 0 && priv_state[b] > 0 {
+                priv_state[b] = 0
               }
             }
-            scan_from = 7
-            scan_to = sc
+            p = q
+          } else {
+            p = p + 1
           }
         }
+        li = li + 1
       }
-      let mut p = scan_from
-      while p < scan_to {
-        if t.code_unit_at(p) == 37 {
-          let mut q = p + 1
-          while q < scan_to {
-            let ch = t.code_unit_at(q)
-            if !((ch >= 48 && ch <= 57) ||
-              (ch >= 97 && ch <= 122) ||
-              ch == 95 ||
-              (ch >= 65 && ch <= 90) ||
-              ch == 46 ||
-              ch == 36) {
-              break
+    }
+  } else {
+    match (priv_slots_opt, slot_store_count_opt) {
+      (Some(priv_slots), Some(slot_store_count)) =>
+        if priv_slots.length() > 0 {
+          let priv_bf = irc_bloom_build(priv_slots)
+          li = 0
+          while li < n {
+            let t = code[li]
+            let tn = t.length()
+            let mut scan_from = 0
+            let mut scan_to = tn
+            if tn > 0 {
+              if t.code_unit_at(0) == 37 {
+                scan_from = 1
+                if irc_is_load_tmp_line(t) {
+                  scan_to = 0
+                }
+              } else if t.code_unit_at(0) == 115 {
+                let sc = irc_store_comma_if_valid(t, true)
+                if sc >= 0 {
+                  if irc_store_addr_may_be_slot(t, sc, priv_bf) {
+                    let addr = irc_trim_slice(t, sc + 1, tn)
+                    if priv_slots.contains(addr) {
+                      let prev = match slot_store_count.get(addr) {
+                        Some(c) => c
+                        None => 0
+                      }
+                      slot_store_count.set(addr, prev + 1)
+                    }
+                  }
+                  scan_from = 7
+                  scan_to = sc
+                }
+              }
             }
-            q = q + 1
+            let mut p = scan_from
+            while p < scan_to {
+              if t.code_unit_at(p) == 37 {
+                let mut q = p + 1
+                while q < scan_to {
+                  let ch = t.code_unit_at(q)
+                  if !((ch >= 48 && ch <= 57) ||
+                    (ch >= 97 && ch <= 122) ||
+                    ch == 95 ||
+                    (ch >= 65 && ch <= 90) ||
+                    ch == 46 ||
+                    ch == 36) {
+                    break
+                  }
+                  q = q + 1
+                }
+                if q > p + 1 && irc_bloom_may_contain(priv_bf, t, p, q) {
+                  priv_slots.remove(t.slice(p, q))
+                }
+                p = q
+              } else {
+                p = p + 1
+              }
+            }
+            li = li + 1
           }
-          if q > p + 1 && irc_bloom_may_contain(priv_bf, t, p, q) {
-            priv_slots.remove(t.slice(p, q))
-          }
-          p = q
-        } else {
-          p = p + 1
         }
-      }
-      li = li + 1
+      _ => ()
     }
   }
 
@@ -4627,17 +5238,39 @@ fn irc_cancel_xblock_rc_dels(
                       ok = false
                     } else {
                       match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
-                        Some((sv, sa)) =>
-                          if priv_slots.contains(sa) {
-                            let is8 = match priv_slot_is_8.get(sa) {
-                              Some(b) => b
-                              None => false
+                        Some((sv, sa)) => {
+                          let (is_priv, is8_single) = if use_fast_slots {
+                            if priv_state.length() > 0 {
+                              let sb = irc_parse_t_bucket(sa, 0, sa.length(), us, n)
+                              if sb >= 0 && priv_state[sb] > 0 {
+                                (true, priv_state[sb] == 3)
+                              } else {
+                                (false, false)
+                              }
+                            } else {
+                              (false, false)
                             }
-                            let scnt = match slot_store_count.get(sa) {
-                              Some(c) => c
-                              None => 0
+                          } else {
+                            match (priv_slots_opt, priv_slot_is_8_opt, slot_store_count_opt) {
+                              (Some(priv_slots), Some(priv_slot_is_8), Some(slot_store_count)) =>
+                                if priv_slots.contains(sa) {
+                                  let b8 = match priv_slot_is_8.get(sa) {
+                                    Some(b) => b
+                                    None => false
+                                  }
+                                  let cnt = match slot_store_count.get(sa) {
+                                    Some(c) => c
+                                    None => 0
+                                  }
+                                  (true, b8 && cnt == 1)
+                                } else {
+                                  (false, false)
+                                }
+                              _ => (false, false)
                             }
-                            if irc_starts_with(t, "storel ") && is8 && scnt == 1 && irc_small_set_has(alias0, extra_aliases, sv) {
+                          }
+                          if is_priv {
+                            if irc_starts_with(t, "storel ") && is8_single && irc_small_set_has(alias0, extra_aliases, sv) {
                               slot0 = irc_small_set_add(slot0, extra_slots, sa)
                             } else if irc_small_set_has(slot0, extra_slots, sa) || irc_small_set_has(alias0, extra_aliases, sv) {
                               ok = false
@@ -4645,6 +5278,7 @@ fn irc_cancel_xblock_rc_dels(
                           } else {
                             ok = false
                           }
+                        }
                         None =>
                           match irc_parse_typed_def(t) {
                             Some((lhs, ty_c, rhs)) =>
@@ -4778,10 +5412,24 @@ fn irc_cancel_xblock_rc_dels(
                           ok = false
                         } else {
                           match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
-                            Some((sv, sa)) =>
-                              if !priv_slots.contains(sa) || irc_small_set_has(slot0, extra_slots, sa) || irc_small_set_has(alias0, extra_aliases, sv) {
+                            Some((sv, sa)) => {
+                              let sa_priv = if use_fast_slots {
+                                if priv_state.length() > 0 {
+                                  let sb = irc_parse_t_bucket(sa, 0, sa.length(), us, n)
+                                  sb >= 0 && priv_state[sb] > 0
+                                } else {
+                                  false
+                                }
+                              } else {
+                                match priv_slots_opt {
+                                  Some(priv_slots) => priv_slots.contains(sa)
+                                  None => false
+                                }
+                              }
+                              if !sa_priv || irc_small_set_has(slot0, extra_slots, sa) || irc_small_set_has(alias0, extra_aliases, sv) {
                                 ok = false
                               }
+                            }
                             None =>
                               match irc_parse_typed_def(t) {
                                 Some((lhs, ty_c, rhs)) =>

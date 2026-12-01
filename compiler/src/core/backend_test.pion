@@ -24743,3 +24743,148 @@ test "qbe_ty_has_custom_eq and qbe_ty_may_contain_float memoization with cycles 
   assert_eq(qbe_ty_no_eq_ptr_shortcut_resolved(gsd, TStruct("Box", [TStruct("Double", [])])), false)
   assert_eq(qbe_ty_no_eq_ptr_shortcut_resolved(gsd, TStruct("Box", [TDouble])), true)
 }
+
+///|
+test "wave10_qbe_scope_local_idx_and_infer_let_hint" {
+  // 1. QbeScope.local_idx: > 8 locals, same-scope shadowing, and `SGuard` detach/restore.
+  let src =
+    #|pub fn scope_idx_case(opt : Option[Int], cond : Bool) -> Int {
+    #|  let a0 = 1
+    #|  let a1 = 2
+    #|  let a2 = 3
+    #|  let a3 = 4
+    #|  let a4 = 5
+    #|  let a5 = 6
+    #|  let a6 = 7
+    #|  let a7 = 8
+    #|  let a8 = 9
+    #|  let a0 = a0 + 10
+    #|  guard opt is Some(a1) else {
+    #|    // In `else`, `a1` must still resolve to the outer `a1` (= 2), not the detached guard binding.
+    #|    return a0 + a1 + a8
+    #|  }
+    #|  let xs = []
+    #|  let f = fn(k : Int) -> Int { k + 1 }
+    #|  if cond {
+    #|    return f(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8)
+    #|  }
+    #|  xs.push(a1)
+    #|  xs[0] + a0
+    #|}
+    #|pub fn ret_hint_after_closure(flag : Bool) -> Array[Int] {
+    #|  // Closure without `return` nested inside a function WITH `return`:
+    #|  // `out` (after the closure and NOT in tail position) still gets its return hint.
+    #|  let _ = fn(x : Int) -> Int { x + 1 }
+    #|  let out = []
+    #|  let unused = 0
+    #|  let unused2 = unused + 1
+    #|  if flag && unused2 > 0 {
+    #|    return out
+    #|  }
+    #|  [1]
+    #|}
+    #|pub fn ret_hint_in_for(flag : Bool) -> Array[Int] {
+    #|  let out = []
+    #|  for let mut i = 0; i < 1; i = i + 1 {
+    #|    if flag {
+    #|      return out
+    #|    }
+    #|  }
+    #|  [2]
+    #|}
+  let cr = check_source_files_full("w10_scope_hint", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let pkg = parse_package("w10_scope_hint", ["t.pion"], [src])
+  let ssa = emit_qbe_package(pkg, false).ssa
+  assert_true(ssa.contains("scope_idx_case"), "expected scope_idx_case SSA")
+  assert_true(ssa.contains("ret_hint_after_closure"), "expected ret_hint_after_closure SSA")
+  assert_true(ssa.contains("ret_hint_in_for"), "expected ret_hint_in_for SSA")
+
+  // 2. Direct unit check of `qbe_scope_push_local` + `qbe_scope_pop_local` + `qbe_lookup_local`
+  //    across the 8-local threshold, multi-level same-scope shadowing, and O(1) guard pop/restore.
+  let g2 = qbe_new(cr.tc, false, false)
+  qbe_scope_push(g2)
+  let sc = g2.scopes[0]
+  let mut li = 0
+  while li < 10 {
+    qbe_scope_push_local(sc, QbeLocal::{
+      name: "v" + li.to_string(),
+      slot: "%s" + li.to_string(),
+      ty: TInt,
+      owned: false,
+      is_cell: false,
+      counted_len: "",
+      ref_slot: "",
+    })
+    li = li + 1
+  }
+  // Multi-level shadow of `v1` plus a fresh guard binding `v_new` in the same scope.
+  qbe_scope_push_local(sc, QbeLocal::{
+    name: "v1",
+    slot: "%s1_shadow1",
+    ty: TInt,
+    owned: false,
+    is_cell: false,
+    counted_len: "",
+    ref_slot: "",
+  })
+  qbe_scope_push_local(sc, QbeLocal::{
+    name: "v1",
+    slot: "%s1_shadow2",
+    ty: TInt,
+    owned: false,
+    is_cell: false,
+    counted_len: "",
+    ref_slot: "",
+  })
+  qbe_scope_push_local(sc, QbeLocal::{
+    name: "v_new",
+    slot: "%s_new",
+    ty: TInt,
+    owned: false,
+    is_cell: false,
+    counted_len: "",
+    ref_slot: "",
+  })
+  match qbe_lookup_local(g2, "v1") {
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow2")
+    None => assert_true(false, "expected shadow2 v1")
+  }
+  match qbe_lookup_local(g2, "v_new") {
+    Some(loc) => assert_eq(loc.slot, "%s_new")
+    None => assert_true(false, "expected v_new")
+  }
+  // Simulate SGuard detach pops: `v_new` disappears, then `v1` steps back shadow2 -> shadow1 -> outer `%s1`.
+  let pop_new = qbe_scope_pop_local(sc)
+  assert_true(qbe_lookup_local(g2, "v_new") is None, "expected v_new removed after pop")
+  let pop_s2 = qbe_scope_pop_local(sc)
+  match qbe_lookup_local(g2, "v1") {
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow1")
+    None => assert_true(false, "expected shadow1 v1 after pop")
+  }
+  let pop_s1 = qbe_scope_pop_local(sc)
+  match qbe_lookup_local(g2, "v1") {
+    Some(loc) => assert_eq(loc.slot, "%s1")
+    None => assert_true(false, "expected outer v1 after detach")
+  }
+  match pop_s1 {
+    Some(loc) => qbe_scope_push_local(sc, loc)
+    None => ()
+  }
+  match pop_s2 {
+    Some(loc) => qbe_scope_push_local(sc, loc)
+    None => ()
+  }
+  match pop_new {
+    Some(loc) => qbe_scope_push_local(sc, loc)
+    None => ()
+  }
+  match qbe_lookup_local(g2, "v1") {
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow2")
+    None => assert_true(false, "expected restored shadow2 v1")
+  }
+  match qbe_lookup_local(g2, "v_new") {
+    Some(loc) => assert_eq(loc.slot, "%s_new")
+    None => assert_true(false, "expected restored v_new")
+  }
+}

@@ -1477,3 +1477,109 @@ test "irc_w7_cfg_open_table_immortal_pools_and_safe_bloom" {
   assert_eq(sinfo.dp_addr_of.get("%t4"), Some("%t2|1"))
   assert_eq(sinfo.dp_addr_of.contains("%t5"), false)
 }
+
+///|
+test "wave10_immortal_and_xblock_fast_path_parity" {
+  // 1. Leading-zero `%t01` must fall back (never alias `%t1`).
+  assert_eq(irct_ends("function l $f(l %p) {", "@start\n%t01 =l copy 0\nret 0").length(), 0)
+
+  // 2. Canonical `%tN` immortal fast path vs Map fallback parity:
+  //    covers clean cross-block slot, poisoned slot with same-block `0` override,
+  //    escaped slot, duplicate-operand `phi`, and colliding undefined `%t<id+n>`.
+  let hdr_fast = "export function l $f(l %p, w %c) {"
+  let hdr_slow = "export function l $f(l %p, w %c, l %t_force_slow) {"
+  let body =
+    "@start\n" +
+    "  %t0 =l alloc8 8\n" +
+    "  %t1 =l alloc8 8\n" +
+    "  %t2 =l alloc8 8\n" +
+    "  %t3 =l add $pion_str_a_hdr, 24\n" +
+    "  %t4 =l copy %t3\n" +
+    "  %t5 =l copy %t4\n" +
+    "  storel 0, %t0\n" +
+    "  storel %t5, %t0\n" +
+    "  storel %p, %t1\n" +
+    "  storel 0, %t2\n" +
+    "  call $escape(l %t2)\n" +
+    "  jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "  %t6 =l loadl %t0\n" +
+    "  %t7 =l loadl %t1\n" +
+    "  storel 0, %t1\n" +
+    "  %t8 =l loadl %t1\n" +
+    "  %t9 =l loadl %t2\n" +
+    "  %t10 =l copy %t35\n" +
+    "  jmp @exit\n" +
+    "@b2\n" +
+    "  %t11 =l copy 0\n" +
+    "  jmp @exit\n" +
+    "@exit\n" +
+    "  %t12 =l phi @b1 %t6, @b2 %t11\n" +
+    "  %t13 =l phi @b1 %t4, @b2 %t4\n" +
+    "  %t14 =l phi @b1 %t7, @b2 0\n" +
+    "  %t15 =l phi@b1 0, @b2 0\n" +
+    "  call $pion_rc_dec(l %t15)\n" +
+    "  ret %t12\n"
+  let code = irc_split_stripped_lines_range(body, 0, body.length(), false)
+  // Verify `%t35` collides modulo `code.length()` with `%t3` (or another bucket) without false-matching.
+  let info = irc_unique_lhs_info(code, hdr_fast)
+  assert_eq(info.ends.length(), code.length())
+  assert_eq(irc_unique_lhs_info(code, hdr_slow).ends.length(), 0)
+  let fast_m = irc_collect_immortal_regs_code(hdr_fast, code)
+  let slow_m = irc_collect_immortal_regs_code(hdr_slow, code)
+  assert_eq(fast_m.length(), slow_m.length())
+  for k in slow_m.keys() {
+    assert_eq(fast_m.contains(k), true)
+  }
+  assert_eq(fast_m.contains("%t3"), true)
+  assert_eq(fast_m.contains("%t6"), true)
+  assert_eq(fast_m.contains("%t7"), false)
+  assert_eq(fast_m.contains("%t8"), true)
+  assert_eq(fast_m.contains("%t9"), false)
+  assert_eq(fast_m.contains("%t10"), false)
+  assert_eq(fast_m.contains("%t12"), true)
+  assert_eq(fast_m.contains("%t13"), true)
+  assert_eq(fast_m.contains("%t14"), false)
+  assert_eq(fast_m.contains("%t15"), true)
+  // Full pass parity on compact `phi@b1 0, @b2 0` (no space between `phi` and `@`).
+  let fast_ssa = cleanup_native_rc_ssa(hdr_fast + "\n" + body + "}\n")
+  let slow_ssa = cleanup_native_rc_ssa(hdr_slow + "\n" + body + "}\n")
+  assert_eq(fast_ssa.contains("call $pion_rc_dec(l %t15)"), false)
+  assert_eq(slow_ssa.contains("call $pion_rc_dec(l %t15)"), false)
+
+  // 3. Cross-block RC cancellation fast-slot path vs fallback parity.
+  let xb_body =
+    "@start\n" +
+    "  %t0 =l alloc8 8\n" +
+    "  %t1 =l alloc4 4\n" +
+    "  call $pion_rc_inc(l %p)\n" +
+    "  storel %p, %t0\n" +
+    "  storew 1, %t1\n" +
+    "  jnz %c, @left, @right\n" +
+    "@left\n" +
+    "  %t2 =l loadl %t0\n" +
+    "  call $pion_rc_dec(l %t2)\n" +
+    "  ret 1\n" +
+    "@right\n" +
+    "  call $pion_rc_dec(l %p)\n" +
+    "  ret 0\n"
+  let xb_code = irc_split_stripped_lines_range(xb_body, 0, xb_body.length(), false)
+  let xb_cfg = irc_build_cfg_code(xb_code)
+  let s_fast = irc_collect_safe_load_info_code(hdr_fast, xb_code)
+  let s_slow = irc_collect_safe_load_info_code(hdr_slow, xb_code)
+  assert_eq(s_fast.unique_seen.length(), xb_code.length())
+  assert_eq(s_slow.unique_seen.length(), 0)
+  let del_fast = irc_cancel_xblock_rc_dels(xb_code, 0, s_fast, xb_cfg)
+  let del_slow = irc_cancel_xblock_rc_dels(xb_code, 0, s_slow, xb_cfg)
+  assert_eq(del_fast.length(), del_slow.length())
+  let mut di = 0
+  let mut fast_cnt = 0
+  while di < del_fast.length() {
+    assert_eq(del_fast[di], del_slow[di])
+    if del_fast[di] {
+      fast_cnt = fast_cnt + 1
+    }
+    di = di + 1
+  }
+  assert_eq(fast_cnt, 3)
+}
