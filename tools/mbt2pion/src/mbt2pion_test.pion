@@ -3300,3 +3300,138 @@ test "Upper-tier transpiler regressions: .val site-binding, slices, JSON literal
     "StringBuilder::new(capacity|size_hint=...) must lower to side-effect-preserving block: " + sb_out,
   )
 }
+
+test "mbt2pion::linear_stage_a_delim_span_and_const_arr_parity" {
+  // 1. Balanced vs unbalanced delimiter index parity (`find_matching_delim`,
+  //    `enclosing_open` including `0 <= outer_brace < lo`, `outermost_body_open`,
+  //    and synthetic `make_token` array fallback).
+  let src = "fn f(a : Int) -> Int {\n  let xs = [1, (2 + 3)]\n  if a > 0 {\n    let y = xs[0]\n    y\n  } else {\n    0\n  }\n}\n"
+  let toks = lex_moonbit(src)
+  let n = toks.length()
+  assert_eq(toks[n - 1].match_delim, n)
+  assert_true(tokens_to_source(toks) == src, "lossless round-trip with immortal token/trivia strings")
+
+  // Build an unindexed copy (all tokens via `make_token`) to verify exact parity
+  // between the O(1)/jump-back fast path and the linear fallback for every token!
+  let slow_toks : Array[Token] = []
+  for t in toks {
+    slow_toks.push(make_token(t.kind, t.raw, t.leading_trivia, t.newline_before, t.line, t.col, t.start_byte, t.end_byte))
+  }
+  let mut i = 0
+  while i < n {
+    assert_eq(find_matching_delim(toks, i), find_matching_delim(slow_toks, i))
+    assert_eq(outermost_body_open(toks, i), outermost_body_open(slow_toks, i))
+    assert_eq(enclosing_open(toks, i, 0, TokenKind::LParen), enclosing_open(slow_toks, i, 0, TokenKind::LParen))
+    assert_eq(enclosing_open(toks, i, 0, TokenKind::LBracket), enclosing_open(slow_toks, i, 0, TokenKind::LBracket))
+    assert_eq(enclosing_open(toks, i, 0, TokenKind::LBrace), enclosing_open(slow_toks, i, 0, TokenKind::LBrace))
+    if i > 4 {
+      // Test `lo > 0` strictly past `outer_brace` (regression check for nested `{`).
+      let lo = i / 2
+      assert_eq(enclosing_open(toks, i, lo, TokenKind::LParen), enclosing_open(slow_toks, i, lo, TokenKind::LParen))
+      assert_eq(enclosing_open(toks, i, lo, TokenKind::LBracket), enclosing_open(slow_toks, i, lo, TokenKind::LBracket))
+      assert_eq(enclosing_open(toks, i, lo, TokenKind::LBrace), enclosing_open(slow_toks, i, lo, TokenKind::LBrace))
+    }
+    i = i + 1
+  }
+
+  // Non-Eof slice whose last token's original `match_delim` happens to equal
+  // `sub.length()` must NOT be treated as indexed (sentinel collision guard).
+  let coll_full = lex_moonbit("a b c (x) (y)")
+  let coll_sub : Array[Token] = []
+  let mut ci = 3
+  while ci < 9 {
+    coll_sub.push(coll_full[ci])
+    ci = ci + 1
+  }
+  assert_true(!tokens_indexed(coll_sub), "non-Eof slice must never pass tokens_indexed")
+  assert_eq(find_matching_delim(coll_sub, 0), 2)
+
+  // Unbalanced stream must disable the fast path (`match_delim == -1` on Eof)
+  // and match an unindexed `make_token` copy on every query.
+  let unbal = lex_moonbit("fn g() { let x = (1 + 2 }\n")
+  assert_eq(unbal[unbal.length() - 1].match_delim, -1)
+  assert_true(!tokens_indexed(unbal), "unbalanced token stream must disable fast path")
+  let unbal_slow : Array[Token] = []
+  for ut in unbal {
+    unbal_slow.push(make_token(ut.kind, ut.raw, ut.leading_trivia, ut.newline_before, ut.line, ut.col, ut.start_byte, ut.end_byte))
+  }
+  let mut ui = 0
+  while ui < unbal.length() {
+    assert_eq(find_matching_delim(unbal, ui), find_matching_delim(unbal_slow, ui))
+    assert_eq(outermost_body_open(unbal, ui), outermost_body_open(unbal_slow, ui))
+    assert_eq(enclosing_open(unbal, ui, 0, TokenKind::LParen), enclosing_open(unbal_slow, ui, 0, TokenKind::LParen))
+    assert_eq(enclosing_open(unbal, ui, 0, TokenKind::LBrace), enclosing_open(unbal_slow, ui, 0, TokenKind::LBrace))
+    ui = ui + 1
+  }
+
+  // 2. `index_final_decl_spans_in_tokens` + `span_build_line_starts` + `span_line_starts_to_line_col`
+  //    exact parity with `find_final_decl_span_in_tokens` and `byte_offset_to_line_col`.
+  let span_src = "pub struct Boxed {\n  x : Int\n}\nlet top_v = 1\npub fn[T] Boxed::get(self : Boxed) -> Int {\n  let inner = 2\n  self.x + inner\n}\n"
+  let stoks = lex_moonbit(span_src)
+  let lstarts = span_build_line_starts(span_src)
+  let mut off = 0
+  while off <= span_src.length() + 2 {
+    let (l1, c1) = byte_offset_to_line_col(span_src, off)
+    let (l2, c2) = span_line_starts_to_line_col(lstarts, span_src.length(), off)
+    assert_eq(l2, l1)
+    assert_eq(c2, c1)
+    off = off + 1
+  }
+  let wdk : Map[String, Bool] = Map()
+  wdk["struct"] = true
+  wdk["let"] = true
+  wdk["fn"] = true
+  let wk : Map[String, Bool] = Map()
+  wk["struct\nBoxed"] = true
+  wk["let\ntop_v"] = true
+  wk["fn\nBoxed::get"] = true
+  wk["fn\nmissing"] = true
+  let idx_map = index_final_decl_spans_in_tokens(stoks, wdk, wk)
+  let check_keys = [("struct", "Boxed"), ("let", "top_v"), ("fn", "Boxed::get"), ("fn", "missing")]
+  for ck in check_keys {
+    let want = find_final_decl_span_in_tokens(stoks, ck.0, ck.1)
+    let got = idx_map.get(ck.0 + "\n" + ck.1)
+    match (got, want) {
+      (Some((gs, ge)), Some((ws, we))) => {
+        assert_eq(gs, ws)
+        assert_eq(ge, we)
+      }
+      (None, None) => ()
+      _ => assert_true(false, "decl span mismatch for " + ck.0 + ":" + ck.1)
+    }
+  }
+
+  // 3. Single-pass O(T) Pass 1.4 (`unescaped_const_arrays`) parity with multiple candidates:
+  //    - `clean_arr`: read-only indexing, `.length()`, and unrelated `.clean_arr` / `Mod::clean_arr` -> safe
+  //    - `interp_arr`: mentioned inside string interpolation `\{...}` -> unsafe
+  //    - `mut_arr`: indexed assignment `mut_arr[0] = 9` -> unsafe
+  //    - `esc_arr`: passed to external call -> unsafe
+  //    - `dup_arr`: duplicate same-name candidates across two files (second mutates it) -> unsafe
+  let ca_src =
+  "let clean_arr : Array[Int] = [1, 2, 3]\n" +
+  "let interp_arr : Array[Int] = [4, 5]\n" +
+  "let mut_arr : Array[Int] = [6, 7]\n" +
+  "let esc_arr : Array[Int] = [8, 9]\n" +
+  "let dup_arr : Array[Int] = [10, 11]\n" +
+  "pub fn use_arrs(x : Obj) -> Int {\n" +
+  "  let _ = \"\\{interp_arr}\"\n" +
+  "  let _ = x.clean_arr\n" +
+  "  let _ = Mod::clean_arr\n" +
+  "  mut_arr[0] = 99\n" +
+  "  let _ = sink(esc_arr)\n" +
+  "  clean_arr[0] + clean_arr.length() + dup_arr[0]\n" +
+  "}\n"
+  let ca_src_2 =
+  "let dup_arr : Array[Int] = [12, 13]\n" +
+  "pub fn mut_dup() -> Unit {\n" +
+  "  dup_arr.push(14)\n" +
+  "}\n"
+  let ca_toks = lex_moonbit(ca_src)
+  let ca_toks_2 = lex_moonbit(ca_src_2)
+  let ms = collect_pkg_mutation_summary_tokens([ca_toks, ca_toks_2])
+  assert_true(ms.unescaped_const_arrays.contains("clean_arr"), "clean_arr is unescaped const array")
+  assert_true(!ms.unescaped_const_arrays.contains("interp_arr"), "interp_arr escapes via interpolation")
+  assert_true(!ms.unescaped_const_arrays.contains("mut_arr"), "mut_arr is mutated")
+  assert_true(!ms.unescaped_const_arrays.contains("esc_arr"), "esc_arr escapes to call")
+  assert_true(!ms.unescaped_const_arrays.contains("dup_arr"), "same-name dup_arr mutated in second file")
+}
