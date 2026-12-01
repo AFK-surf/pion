@@ -16836,30 +16836,52 @@ fn drv_exec_test_jobs(
   }
   let cache_dir = drv_resolve_cache_dir(world)
   let tb_dir = cache_dir + "/testbin"
-  let _ = fs_mkdir_p(world, tb_dir)
+  let mut all_cached = true
+  let mut cj = 0
+  while cj < jobs_list.length() {
+    if jobs_list[cj].cached_bin.length() == 0 {
+      all_cached = false
+      break
+    }
+    cj = cj + 1
+  }
   let qbe_target = if active_target != "" {
     active_target
   } else {
     drv_resolve_qbe_target(world)
   }
-  let qbe_bin = drv_resolve_qbe_bin(world)
-  let rt_lib = match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
-    Err(e) => {
-      drv_remove_temp_files(world, all_temp_ssa)
-      return Err(e)
+  let mut qbe_bin = ""
+  let mut rt_lib = ""
+  let mut compiler_fp = ""
+  let mut apple_tools = AppleTools::{
+    ok: false,
+    clang_bin: "",
+    ld_bin: "",
+    sdk_path: "",
+    macos_ver: "",
+  }
+  let mut direct_obj = false
+  let mut qbe_macos_ver = "15.0"
+  let mut cc1as_triple = "arm64-apple-macosx15.0.0"
+  if !all_cached {
+    let _ = fs_mkdir_p(world, tb_dir)
+    qbe_bin = drv_resolve_qbe_bin(world)
+    rt_lib = match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
+      Err(e) => {
+        drv_remove_temp_files(world, all_temp_ssa)
+        return Err(e)
+      }
+      Ok(p) => p
     }
-    Ok(p) => p
+    compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "")
+    apple_tools = drv_probe_apple_tools(world, qbe_target)
+    direct_obj = drv_direct_obj_target(world, qbe_target)
+    if apple_tools.macos_ver.length() > 0 {
+      qbe_macos_ver = apple_tools.macos_ver
+    }
+    cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
   }
   let file_hash_memo : Map[String, String] = Map([])
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "")
-  let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-    apple_tools.macos_ver
-  } else {
-    "15.0"
-  }
-  let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
 
@@ -17296,6 +17318,8 @@ fn drv_exec_test_jobs(
     j = j + 1
   }
   let nr = run_lines.length()
+  let mut n_bisects = 0
+  let mut n_inline_fb = 0
   if nr == 1 || nw_max <= 1 {
     let mut ri = 0
     while ri < nr {
@@ -17305,17 +17329,64 @@ fn drv_exec_test_jobs(
       let is_b = f[4] == "1"
       let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json)
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+        let ugis = all_units[ji][ui].gis
         drv_record_test_unit_rc(
           rcs,
           batch_crashed_prior,
           batch_fail_kind,
           cont_batches,
           ji,
-          all_units[ji][ui].gis,
+          ugis,
           is_b,
           false,
           rc,
         )
+        if nw_max <= 1 {
+          // Complete this unit's continuation batches and isolated fallbacks
+          // before starting the next CLI target so `--jobs 1` execution order
+          // strictly follows CLI directory order even after batch failures.
+          while cont_batches.length() > 0 {
+            let next_cont : Array[DrvContBatch] = []
+            let mut pi = 0
+            while pi < cont_batches.length() {
+              let cb = cont_batches[pi]
+              let job = jobs_list[cb.job_idx]
+              let jgi = job_gis[cb.job_idx]
+              let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
+              let crc = drv_exec_test_batch(world, bins[cb.job_idx], c_args, as_json)
+              n_bisects = n_bisects + 1
+              drv_record_test_unit_rc(
+                rcs,
+                batch_crashed_prior,
+                batch_fail_kind,
+                next_cont,
+                cb.job_idx,
+                cb.gis,
+                true,
+                true,
+                crc,
+              )
+              pi = pi + 1
+            }
+            cont_batches = next_cont
+          }
+          let job = jobs_list[ji]
+          let jgi = job_gis[ji]
+          let mut uk = 0
+          while uk < ugis.length() {
+            let gi_cur = ugis[uk]
+            if rcs[gi_cur] == -2 {
+              let local_i = gi_cur - jgi
+              let t_i0 = clock_now_ms(world)
+              let irc = drv_exec_test_child(world, bins[ji], job.run_idx[local_i].to_string(), as_json)
+              let iso_ms = clock_now_ms(world) - t_i0
+              rcs[gi_cur] = if irc == 0 { 0 } else { 1 }
+              fb_ms[gi_cur] = if iso_ms >= 0L { iso_ms } else { 0L }
+              n_inline_fb = n_inline_fb + 1
+            }
+            uk = uk + 1
+          }
+        }
       }
       ri = ri + 1
     }
@@ -17378,7 +17449,6 @@ fn drv_exec_test_jobs(
   // Any batch that crashed/exited early at index `m` already accepted `0..m-1`
   // and queued `m` alone for Phase 3; run only the unexecuted tail `m+1..K-1`
   // in a fresh shared process without re-running any already-passed test.
-  let mut n_bisects = 0
   while cont_batches.length() > 0 {
     let sub_lines : Array[String] = []
     let mut pi = 0
@@ -17614,7 +17684,7 @@ fn drv_exec_test_jobs(
       "ms units=" +
       nr.to_string() +
       " fallbacks=" +
-      nf.to_string() +
+      (nf + n_inline_fb).to_string() +
       " bisects=" +
       n_bisects.to_string(),
     )
@@ -20724,58 +20794,24 @@ fn drv_run_tests_cmd(
         wi = wi + 1
       }
     } else {
-      let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-      if eff_jobs <= 1 && ordered_native_jobs.length() > 1 {
-        let mut ji = 0
-        while ji < ordered_native_jobs.length() {
-          match drv_exec_test_jobs(
-            world,
-            [ordered_native_jobs[ji]],
-            1,
-            as_json,
-            isolate,
-            active_target,
-            release,
-            all_pkgs,
-            all_names,
-            all_oks,
-            pin,
-          ) {
-            Err(e) => {
-              let mut rem_j = ji + 1
-              while rem_j < ordered_native_jobs.length() {
-                if ordered_native_jobs[rem_j].ssa_path.length() > 0 {
-                  let _ = fs_remove(world, ordered_native_jobs[rem_j].ssa_path)
-                }
-                rem_j = rem_j + 1
-              }
-              drv_cas_pin_close(world, pin)
-              return drv_test_fail(world, as_json, e)
-            }
-            Ok(b_err) => if b_err { had_prep_err = true }
-          }
-          ji = ji + 1
+      match drv_exec_test_jobs(
+        world,
+        ordered_native_jobs,
+        jobs,
+        as_json,
+        isolate,
+        active_target,
+        release,
+        all_pkgs,
+        all_names,
+        all_oks,
+        pin,
+      ) {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
         }
-      } else {
-        match drv_exec_test_jobs(
-          world,
-          ordered_native_jobs,
-          jobs,
-          as_json,
-          isolate,
-          active_target,
-          release,
-          all_pkgs,
-          all_names,
-          all_oks,
-          pin,
-        ) {
-          Err(e) => {
-            drv_cas_pin_close(world, pin)
-            return drv_test_fail(world, as_json, e)
-          }
-          Ok(b_err) => if b_err { had_prep_err = true }
-        }
+        Ok(b_err) => if b_err { had_prep_err = true }
       }
     }
     let t_exec1 = clock_now_ms(world)
