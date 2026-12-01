@@ -1713,6 +1713,115 @@ static void test_med_cache_and_mt_frozen(void) {
     printf("[PASS] med_cache_and_mt_frozen (2K..64K 6-tier TLS cache + 10k burst + Array/Map + MT frozen)\n");
 }
 
+static void record_unique_chunk(uintptr_t *seen, int *count, int cap, void *p) {
+    uintptr_t page = (uintptr_t)p >> 18;
+    for (int i = 0; i < *count; i++) {
+        if (seen[i] == page) return;
+    }
+    if (*count < cap) {
+        seen[(*count)++] = page;
+    }
+}
+
+typedef struct MtMixedSlabRes {
+    int obj_warm;
+    int obj_c;
+    int arr_warm;
+    int arr_c;
+} MtMixedSlabRes;
+
+static void mt_mixed_slab_worker(void *arg) {
+    MtMixedSlabRes *res = *(MtMixedSlabRes **)arg;
+    uintptr_t obj_chunks[256];
+    uintptr_t arr_chunks[256];
+    int obj_c = 0, arr_c = 0;
+    int obj_warm = 0, arr_warm = 0;
+
+    /* Run on a fresh worker TLS slab: allocate 32 frozen objects of class A
+     * (512B total) + 32 of class B (1024B total) + 32 raw array buffers
+     * (1024B backing) per batch, then drop them to g_slab_remote[cls].
+     * Also keep 1 fresh small 64B slot alive per batch (mimicking mixed
+     * lifetimes so chunk_cur keeps advancing if remote lists are skipped).
+     * After warmup (batch 7), remote-before-bump adds 0 chunks across the next
+     * 56 batches, whereas bump-before-remote leaks >10 distinct 256 KiB chunks. */
+    void *pins[64];
+    for (int batch = 0; batch < 64; batch++) {
+        void *objs_a[32];
+        void *objs_b[32];
+        void *arrs[32];
+        pins[batch] = pion_alloc_uninit(24u, PION_TAG_STRUCT, NULL);
+        for (int i = 0; i < 32; i++) {
+            objs_a[i] = pion_alloc_uninit(480u, PION_TAG_STRUCT, NULL);
+            ((uint8_t *)objs_a[i])[0] = (uint8_t)(batch ^ i);
+            record_unique_chunk(obj_chunks, &obj_c, 256, objs_a[i]);
+            pion_rc_freeze(objs_a[i]);
+
+            objs_b[i] = pion_alloc_uninit(960u, PION_TAG_STRUCT, NULL);
+            ((uint8_t *)objs_b[i])[0] = (uint8_t)(batch + i);
+            record_unique_chunk(obj_chunks, &obj_c, 256, objs_b[i]);
+            pion_rc_freeze(objs_b[i]);
+
+            arrs[i] = pion_arr_new(120, 0);
+            pion_arr_push(arrs[i], (int64_t)(batch * 100 + i));
+            record_unique_chunk(arr_chunks, &arr_c, 256, ((PionArray *)arrs[i])->data);
+            pion_rc_freeze(arrs[i]);
+        }
+        for (int i = 0; i < 32; i++) {
+            pion_rc_dec(objs_a[i]);
+            pion_rc_dec(objs_b[i]);
+            pion_rc_dec(arrs[i]);
+        }
+        if (batch == 7) {
+            obj_warm = obj_c;
+            arr_warm = arr_c;
+        }
+    }
+    for (int batch = 0; batch < 64; batch++) {
+        pion_rc_dec(pins[batch]);
+    }
+    res->obj_warm = obj_warm;
+    res->obj_c = obj_c;
+    res->arr_warm = arr_warm;
+    res->arr_c = arr_c;
+}
+
+static void test_mt_mixed_slab_recycle(void) {
+    /* Must run in MT mode (g_pion_mt == 1): verify mixed-size frozen slab
+     * objects and raw backing buffers reclaim g_slab_remote[cls] BEFORE
+     * bump-allocating new 256 KiB chunks on a fresh worker thread. */
+    assert(pion_mt_flag != 0);
+    MtMixedSlabRes res = { 0, 0, 0, 0 };
+    void *sc = pion_scope_begin();
+    MtMixedSlabRes **env = (MtMixedSlabRes **)pion_alloc(
+        (uint32_t)sizeof(MtMixedSlabRes *), PION_TAG_STRUCT, NULL);
+    *env = &res;
+    pion_scope_spawn(sc, mt_mixed_slab_worker, env);
+    pion_rc_dec(env);
+    pion_scope_end(sc);
+
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    if (res.obj_c - res.obj_warm > 2 || res.arr_c - res.arr_warm > 2) {
+        fprintf(stderr, "FAIL mt_mixed_slab_recycle: obj_chunks=%d->%d arr_chunks=%d->%d\n",
+                res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
+        assert(res.obj_c - res.obj_warm <= 2);
+        assert(res.arr_c - res.arr_warm <= 2);
+    }
+#endif
+#else
+    if (res.obj_c - res.obj_warm > 2 || res.arr_c - res.arr_warm > 2) {
+        fprintf(stderr, "FAIL mt_mixed_slab_recycle: obj_chunks=%d->%d arr_chunks=%d->%d\n",
+                res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
+        assert(res.obj_c - res.obj_warm <= 2);
+        assert(res.arr_c - res.arr_warm <= 2);
+    }
+#endif
+#endif
+    printf("[PASS] mt_mixed_slab_recycle (64 mixed batches on fresh MT worker: obj_chunks=%d->%d arr_chunks=%d->%d)\n",
+           res.obj_warm, res.obj_c, res.arr_warm, res.arr_c);
+}
+
 typedef struct ExecStressEnv {
     void *world;
     void *done_cnt;
@@ -5282,6 +5391,7 @@ int main(int argc, char **argv) {
     test_mt_cli_next_seq();
     test_mt_slab_stress();
     test_med_cache_and_mt_frozen();
+    test_mt_mixed_slab_recycle();
     test_mt_world_exec(argc, argv);
 #ifndef _WIN32
     test_mt_exec_capture_no_fd_leak(argc, argv);

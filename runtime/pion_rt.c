@@ -337,7 +337,7 @@ static PionSlabTLS g_main_slab;
 static _Thread_local PionSlabTLS *tls_slab = NULL;
 static _Atomic(void *) g_slab_remote[PION_SLAB_CLASSES];
 
-static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_cur_mt(void) {
+static PION_NOINLINE PION_MINSIZE PionSlabTLS *pion_slab_cur_mt(void) {
     return tls_slab;
 }
 
@@ -443,7 +443,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 #endif
         tls_slab = s;
     }
-    if (__builtin_expect(atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0, 0)) {
+    if (__builtin_expect(
+            atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0 &&
+            atomic_load_explicit(&g_slab_remote[cls], memory_order_relaxed) != NULL, 0)) {
         void *remote = atomic_exchange_explicit(&g_slab_remote[cls], NULL, memory_order_acquire);
         if (remote) {
             s->local_free[cls] = pion_slab_get_next(remote);
@@ -526,7 +528,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32
 
 #endif /* PION_USE_SLAB */
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
+static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
 #if PION_USE_SLAB
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     if (bytes <= PION_SLAB_MAX_TOTAL) {
@@ -590,7 +592,7 @@ static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes) {
 #endif
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t bytes, int is_frozen) {
+static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t bytes, int is_frozen) {
 #if PION_USE_SLAB
     if (bytes <= PION_SLAB_MAX_TOTAL) {
         uint32_t cls = pion_slab_cls_for(bytes);
@@ -791,7 +793,7 @@ static PION_COLD PION_NOINLINE PION_MINSIZE void pion_drop_worklist(PionDropTLS 
     td->cap = 0u;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_destroy_free_slow(PionHeader *hdr) {
+static PION_NOINLINE PION_MINSIZE void pion_destroy_free_slow(PionHeader *hdr) {
 #if PION_USE_SLAB
     uint16_t flags = hdr->flags;
     if (__builtin_expect((flags & PION_FLAG_SLAB) != 0, 1)) {
