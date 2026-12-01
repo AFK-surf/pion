@@ -468,6 +468,38 @@ PY
     cat "$TMP_DIR/fp_rt_3.log" >&2
     exit 1
   fi
+
+  # Also cover `pionc test` (`testmeta` + `testbin` `bkey`), which relies on `compiler_fp` for `libpionrt.a`.
+  mkdir -p "$TMP_DIR/fp_test_pkg/src"
+  cat > "$TMP_DIR/fp_test_pkg/pion.toml" <<'EOF'
+[package]
+name = "fp_test_pkg"
+version = "0.1.0"
+EOF
+  cat > "$TMP_DIR/fp_test_pkg/src/lib.pion" <<'EOF'
+pub fn add_one(x : Int) -> Int { x + 1 }
+
+test "fp_rt_testbin" {
+  if add_one(41) != 42 { panic("add_one mismatch") }
+}
+EOF
+  FP_CAS_RT_TEST="$TMP_DIR/fp_cas_rt_test"
+  mkdir -p "$FP_CAS_RT_TEST"
+  PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
+    "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t1.log" 2>&1
+  grep -q 'MISS' "$TMP_DIR/fp_rt_t1.log"
+
+  PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
+    "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t2.log" 2>&1
+  grep -q 'HIT' "$TMP_DIR/fp_rt_t2.log"
+
+  PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_b.a" PION_CAS_TRACE=1 \
+    "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t3.log" 2>&1
+  if grep -qE 'HIT (bin=|cached_bin)|testmeta=.*HIT' "$TMP_DIR/fp_rt_t3.log"; then
+    echo "FAIL: same-size libpionrt.a content change falsely hit pionc test CAS:" >&2
+    cat "$TMP_DIR/fp_rt_t3.log" >&2
+    exit 1
+  fi
 fi
 echo "5. Compiler fingerprint SHA-256 invalidation (same-size qbe / libpionrt.a) -> OK"
 
