@@ -24074,14 +24074,15 @@ fn drv_ws_diagnostics_cached_ex(
   let mut max_workers = if raw_workers > 16 { 16 } else { raw_workers }
   // When using default auto-jobs, size the worker pool to BOTH unchecked source
   // volume (~32 KiB/worker, capped at 8) and effective DAG parallelism
-  // (`ceil(remaining_bytes / max_crit_rem)`): deep serial chains (>83% of bytes
-  // on one critical path) stay single-threaded, and narrow DAGs never spawn
-  // extra workers whose redundant `.pionstub` re-parsing hurts wall time.
+  // (`1` when `remaining_bytes / max_crit_rem < 1.5`, i.e. >2/3 of unchecked
+  // bytes sit on a single serial critical chain, else
+  // `ceil(remaining_bytes / max_crit_rem)`): narrow serial-chain DAGs stay
+  // single-threaded instead of paying MT + diamond-join `.pionstub` overhead.
   if jobs <= 0 && max_workers > 1 {
     let by_bytes = ((remaining_bytes + 32767L) / 32768L).to_int()
     let by_width = if max_crit_rem <= 0L {
       1
-    } else if remaining_bytes * 10L < max_crit_rem * 12L {
+    } else if remaining_bytes * 2L < max_crit_rem * 3L {
       1
     } else {
       ((remaining_bytes + max_crit_rem - 1L) / max_crit_rem).to_int()
@@ -24389,7 +24390,24 @@ fn drv_ws_diagnostics_cached_ex(
         })
         wi = wi + 1
       }
+      let cur_cov : Array[Bool] = []
+      let mut ci2 = 0
+      while ci2 < n {
+        cur_cov.push(false)
+        ci2 = ci2 + 1
+      }
+      let worker_warming_pass : Array[Bool] = []
+      let mut wpi = 0
+      while wpi < nw {
+        worker_warming_pass.push(false)
+        wpi = wpi + 1
+      }
       while ready_misses.length() > 0 || in_flight > 0 {
+        wpi = 0
+        while wpi < nw {
+          worker_warming_pass[wpi] = false
+          wpi = wpi + 1
+        }
         let deferred : Array[Int] = []
         while ready_misses.length() > 0 && in_flight < nw {
           let cur = pop_best_miss()
@@ -24406,18 +24424,30 @@ fn drv_ws_diagnostics_cached_ex(
             }
             wi2 = wi2 + 1
           }
-          // Cold-worker guard: if a busy worker already has strictly warmer
-          // caches for `cur`'s transitive dependencies, wait for that warm
-          // worker unless duplicating the missing stubs is cheaper than both
-          // waiting for that worker's current job AND `cur`'s critical-path work.
+          // Cold-worker guard: if one or more busy workers already have strictly
+          // warmer caches for `cur`'s transitive dependencies, defer `cur` unless
+          // warming `best_wi` pays for itself either by amortizing its one-time
+          // stub re-parse (~3x per stub byte vs source bytes) across the parallel
+          // ready wave covered by those dependencies, or by hiding behind a much
+          // larger in-flight job on the warm worker.
           let mut defer_cur = false
+          let mut woke_cold = false
           if best_cost > 0L && in_flight > 0 {
             let mut warm_cost = best_cost
             let mut warm_job_bytes = 0L
+            let mut n_ready_warm = 0
+            let mut n_warming = 0
             wi2 = 0
             while wi2 < nw {
               if worker_busy[wi2] {
                 let bc = worker_reparse_cost(wi2, cur)
+                if bc < best_cost {
+                  if worker_warming_pass[wi2] {
+                    n_warming = n_warming + 1
+                  } else {
+                    n_ready_warm = n_ready_warm + 1
+                  }
+                }
                 if bc < warm_cost ||
                   (bc == warm_cost && warm_cost < best_cost && worker_job_bytes[wi2] < warm_job_bytes) {
                   warm_cost = bc
@@ -24427,9 +24457,80 @@ fn drv_ws_diagnostics_cached_ex(
               wi2 = wi2 + 1
             }
             if warm_cost < best_cost {
-              let extra_work = (best_cost - warm_cost) * 4L
-              if extra_work >= warm_job_bytes || extra_work > crit_bytes[cur] * 2L {
-                defer_cur = true
+              let extra_work = (best_cost - warm_cost) * 3L
+              let hidden_ok = extra_work < warm_job_bytes && extra_work <= crit_bytes[cur] * 2L
+              if hidden_ok {
+                woke_cold = true
+              } else {
+                let has_best = worker_has[best_wi]
+                let cur_deps = trans_dep_topo[cur]
+                let mut cdi = 0
+                while cdi < cur_deps.length() {
+                  cur_cov[cur_deps[cdi]] = true
+                  cdi = cdi + 1
+                }
+                let mut shared_ready_bytes = own_bytes[cur]
+                let mut rmi = 0
+                while rmi < ready_misses.length() {
+                  let m = ready_misses[rmi]
+                  let md = trans_dep_topo[m]
+                  let mut covered = true
+                  let mut needs_cur = false
+                  let mut mdi = 0
+                  while mdi < md.length() {
+                    let u = md[mdi]
+                    if !has_best[u] {
+                      if cur_cov[u] {
+                        needs_cur = true
+                      } else {
+                        covered = false
+                        break
+                      }
+                    }
+                    mdi = mdi + 1
+                  }
+                  if covered && needs_cur {
+                    shared_ready_bytes = shared_ready_bytes + own_bytes[m]
+                  }
+                  rmi = rmi + 1
+                }
+                rmi = 0
+                while rmi < deferred.length() {
+                  let m = deferred[rmi]
+                  let md = trans_dep_topo[m]
+                  let mut covered = true
+                  let mut needs_cur = false
+                  let mut mdi = 0
+                  while mdi < md.length() {
+                    let u = md[mdi]
+                    if !has_best[u] {
+                      if cur_cov[u] {
+                        needs_cur = true
+                      } else {
+                        covered = false
+                        break
+                      }
+                    }
+                    mdi = mdi + 1
+                  }
+                  if covered && needs_cur {
+                    shared_ready_bytes = shared_ready_bytes + own_bytes[m]
+                  }
+                  rmi = rmi + 1
+                }
+                cdi = 0
+                while cdi < cur_deps.length() {
+                  cur_cov[cur_deps[cdi]] = false
+                  cdi = cdi + 1
+                }
+                let eff_ready_warm = if n_ready_warm > 0 { n_ready_warm } else { 1 }
+                let leftover = shared_ready_bytes - eff_ready_warm.to_int64() * extra_work
+                let amortized_ok = leftover * 2L > extra_work * (n_warming + 1).to_int64()
+                if amortized_ok {
+                  woke_cold = true
+                } else {
+                  defer_cur = true
+                }
               }
             }
           }
@@ -24446,13 +24547,19 @@ fn drv_ws_diagnostics_cached_ex(
             }
             let deps_k = trans_dep_topo[cur]
             let dep_sp : Array[String] = []
+            let has_best = worker_has[best_wi]
             let mut di = 0
             while di < deps_k.length() {
-              dep_sp.push(stub_paths[deps_k[di]])
+              let u = deps_k[di]
+              dep_sp.push(stub_paths[u])
+              has_best[u] = true
               di = di + 1
             }
             worker_busy[best_wi] = true
             worker_job_bytes[best_wi] = own_bytes[cur]
+            if woke_cold {
+              worker_warming_pass[best_wi] = true
+            }
             let _ = worker_chs[best_wi].send(DrvCheckJob::{
               k: cur,
               key: key,

@@ -1713,6 +1713,71 @@ static void test_med_cache_and_mt_frozen(void) {
     printf("[PASS] med_cache_and_mt_frozen (2K..64K 6-tier TLS cache + 10k burst + Array/Map + MT frozen)\n");
 }
 
+static void record_unique_chunk(uintptr_t *seen, int *count, int cap, void *p) {
+    uintptr_t page = (uintptr_t)p >> 18;
+    for (int i = 0; i < *count; i++) {
+        if (seen[i] == page) return;
+    }
+    if (*count < cap) {
+        seen[(*count)++] = page;
+    }
+}
+
+static void test_mt_mixed_slab_recycle(void) {
+    /* Must run in MT mode (g_pion_mt == 1): verify mixed-size frozen slab
+     * objects and raw backing buffers reclaim g_slab_remote[cls] BEFORE
+     * bump-allocating new 256 KiB chunks (bounded chunks across 64 batches). */
+    assert(pion_mt_flag != 0);
+    uintptr_t obj_chunks[128];
+    uintptr_t arr_chunks[128];
+    int obj_c = 0, arr_c = 0;
+    int obj_warm = 0, arr_warm = 0;
+    const uint32_t sizes[3] = { 480u, 700u, 960u };
+
+    for (int batch = 0; batch < 80; batch++) {
+        void *objs[96];
+        void *arrs[64];
+        for (int i = 0; i < 96; i++) {
+            uint32_t psz = sizes[i % 3];
+            objs[i] = pion_alloc_uninit(psz, PION_TAG_STRUCT, NULL);
+            ((uint8_t *)objs[i])[0] = (uint8_t)(batch ^ i);
+            record_unique_chunk(obj_chunks, &obj_c, 128, objs[i]);
+            pion_rc_freeze(objs[i]);
+        }
+        for (int i = 0; i < 64; i++) {
+            int64_t cap = (i & 1) ? 64 : 120;
+            arrs[i] = pion_arr_new(cap, 0);
+            pion_arr_push(arrs[i], (int64_t)(batch * 100 + i));
+            record_unique_chunk(arr_chunks, &arr_c, 128, ((PionArray *)arrs[i])->data);
+            pion_rc_freeze(arrs[i]);
+        }
+        for (int i = 0; i < 96; i++) {
+            pion_rc_dec(objs[i]);
+        }
+        for (int i = 0; i < 64; i++) {
+            pion_rc_dec(arrs[i]);
+        }
+        if (batch == 15) {
+            obj_warm = obj_c;
+            arr_warm = arr_c;
+        }
+    }
+
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    assert(obj_c - obj_warm <= 2);
+    assert(arr_c - arr_warm <= 2);
+#endif
+#else
+    assert(obj_c - obj_warm <= 2);
+    assert(arr_c - arr_warm <= 2);
+#endif
+#endif
+    printf("[PASS] mt_mixed_slab_recycle (80 mixed batches: obj_chunks=%d->%d arr_chunks=%d->%d)\n",
+           obj_warm, obj_c, arr_warm, arr_c);
+}
+
 typedef struct ExecStressEnv {
     void *world;
     void *done_cnt;
@@ -5282,6 +5347,7 @@ int main(int argc, char **argv) {
     test_mt_cli_next_seq();
     test_mt_slab_stress();
     test_med_cache_and_mt_frozen();
+    test_mt_mixed_slab_recycle();
     test_mt_world_exec(argc, argv);
 #ifndef _WIN32
     test_mt_exec_capture_no_fd_leak(argc, argv);

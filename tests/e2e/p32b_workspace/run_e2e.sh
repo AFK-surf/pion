@@ -767,45 +767,73 @@ for diag in diags:
     assert diag["line"] == 6 and diag["col"] == 28, f"expected base/src/lib.pion:6:28, got {diag}"
 PY
 
-# 6i. Deep serial-chain + side-branch + tiny-leaf fan-out workspace: exercises
-# DAG-width auto-sizing, per-worker cache affinity, cold-worker deferral/wake
-# without deadlock, and byte-identical JSON across --jobs 1/2/4/auto (both clean
-# and with a leaf diagnostic).
+# 6i. Deep serial-chain + side-branch + tiny-leaf fan-out + DAG-width boundary
+# (>64 KiB on BOTH sides of the 1.5 effective-width threshold so the 32 KiB
+# volume cap cannot mask DAG-width sizing) + shared-upstream wide fan-out:
+# verifies affinity scheduling, amortized cold-worker wakeup, zero deadlock,
+# and byte-identical JSON across --jobs 1/2/4/auto (both clean and error paths).
 DEEP_WS="$TMP_DIR/deep_affinity_ws"
-python3 - "$DEEP_WS" <<'PY'
+NARROW_WS="$TMP_DIR/narrow_width_ws"
+FANOUT_WS="$TMP_DIR/fanout_width_ws"
+python3 - "$DEEP_WS" "$NARROW_WS" "$FANOUT_WS" <<'PY'
 import os, sys
 
-root = sys.argv[1]
-pkgs = [
-    ("d_root", [], 20),
-    ("d_mid", ["d_root"], 30),
-    ("d_heavy", ["d_root", "d_mid"], 180),
-    ("d_tail", ["d_root", "d_mid", "d_heavy"], 35),
-    ("d_side_a", ["d_root"], 25),
-    ("d_side_b", ["d_root", "d_side_a"], 25),
+def write_ws(root, pkgs):
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, "pion.toml"), "w") as f:
+        f.write("[workspace]\nmembers = [" + ", ".join(f'"{n}"' for n, _, _ in pkgs) + "]\n")
+    total_bytes = 0
+    for name, deps, nfns in pkgs:
+        pdir = os.path.join(root, name, "src")
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(root, name, "pion.toml"), "w") as f:
+            f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+            if deps:
+                f.write("\n[dependencies]\n")
+                for d in deps:
+                    f.write(f'{d} = {{ path = "../{d}" }}\n')
+        lines = [f'import "{d}"\n' for d in deps]
+        for i in range(nfns):
+            ref = f"{deps[-1]}::f_0(x)" if deps else "x"
+            lines.append(f"pub fn f_{i}(x : Int) -> Int {{ let a = {ref} + {i}; let b = a * 3 - {i}; a + b }}\n")
+        body = "".join(lines)
+        total_bytes += len(body.encode())
+        with open(os.path.join(pdir, "lib.pion"), "w") as f:
+            f.write(body)
+    return total_bytes
+
+# 1. Deep chain + side branch + tiny leaves (>70 KiB, width ~1.4)
+deep_bytes = write_ws(sys.argv[1], [
+    ("d_root", [], 40),
+    ("d_mid", ["d_root"], 80),
+    ("d_heavy", ["d_root", "d_mid"], 450),
+    ("d_tail", ["d_root", "d_mid", "d_heavy"], 120),
+    ("d_side_a", ["d_root"], 120),
+    ("d_side_b", ["d_root", "d_side_a"], 120),
     ("d_leaf_1", ["d_root", "d_mid", "d_heavy"], 2),
     ("d_leaf_2", ["d_root", "d_mid", "d_heavy"], 2),
     ("d_leaf_3", ["d_root", "d_mid", "d_heavy", "d_tail"], 2),
     ("d_leaf_4", ["d_root", "d_mid", "d_heavy", "d_tail"], 2),
-]
-os.makedirs(root, exist_ok=True)
-with open(os.path.join(root, "pion.toml"), "w") as f:
-    f.write("[workspace]\nmembers = [" + ", ".join(f'"{n}"' for n, _, _ in pkgs) + "]\n")
-for name, deps, nfns in pkgs:
-    pdir = os.path.join(root, name, "src")
-    os.makedirs(pdir, exist_ok=True)
-    with open(os.path.join(root, name, "pion.toml"), "w") as f:
-        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
-        if deps:
-            f.write("\n[dependencies]\n")
-            for d in deps:
-                f.write(f'{d} = {{ path = "../{d}" }}\n')
-    lines = [f'import "{d}"\n' for d in deps]
-    for i in range(nfns):
-        ref = f"{deps[-1]}::f_0(x)" if deps else "x"
-        lines.append(f"pub fn f_{i}(x : Int) -> Int {{ {ref} + {i} }}\n")
-    with open(os.path.join(pdir, "lib.pion"), "w") as f:
-        f.write("".join(lines))
+])
+assert deep_bytes > 65536, f"deep_ws too small: {deep_bytes}"
+
+# 2. Narrow serial chain (>64 KiB total, 2 independent roots so serial-bottleneck
+# loop enters sizing, effective width ~1.35 < 1.5 -> auto must pick 1 worker).
+narrow_bytes = write_ws(sys.argv[2], [
+    ("n_root", [], 40),
+    ("n_side", [], 220),
+    ("n_mid", ["n_root"], 260),
+    ("n_heavy", ["n_root", "n_mid"], 400),
+])
+assert narrow_bytes > 65536, f"narrow_ws too small: {narrow_bytes}"
+
+# 3. Wide fan-out sharing one heavy upstream (>70 KiB total, width >> 1.2 -> auto
+# must spawn multiple workers and distribute leaves cleanly).
+fanout_pkgs = [("f_base", [], 250), ("f_indie", [], 20)]
+for i in range(24):
+    fanout_pkgs.append((f"f_leaf_{i:02d}", ["f_base"], 40))
+fanout_bytes = write_ws(sys.argv[3], fanout_pkgs)
+assert fanout_bytes > 65536, f"fanout_ws too small: {fanout_bytes}"
 PY
 DEEP_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_j1" "$PIONC" check --jobs 1 --json "$DEEP_WS")"
 DEEP_J2="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_j2" "$PIONC" check --jobs 2 --json "$DEEP_WS")"
@@ -814,6 +842,39 @@ DEEP_AUTO="$(PION_CACHE_DIR="$TMP_DIR/pc_deep_auto" "$PIONC" check --json "$DEEP
 if [ "$DEEP_J1" != "$DEEP_J2" ] || [ "$DEEP_J1" != "$DEEP_J4" ] || [ "$DEEP_J1" != "$DEEP_AUTO" ]; then
   echo "FAIL: deep-DAG affinity clean check diverged across jobs" >&2
   exit 1
+fi
+NARROW_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_narrow_j1" "$PIONC" check --jobs 1 --json "$NARROW_WS")"
+NARROW_AUTO="$(PION_CACHE_DIR="$TMP_DIR/pc_narrow_auto" "$PIONC" check --json "$NARROW_WS")"
+if [ "$NARROW_J1" != "$NARROW_AUTO" ]; then
+  echo "FAIL: narrow-DAG auto check diverged from --jobs 1" >&2
+  exit 1
+fi
+FAN_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_fan_j1" "$PIONC" check --jobs 1 --json "$FANOUT_WS")"
+FAN_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_fan_j4" "$PIONC" check --jobs 4 --json "$FANOUT_WS")"
+FAN_AUTO="$(PION_CACHE_DIR="$TMP_DIR/pc_fan_auto" "$PIONC" check --json "$FANOUT_WS")"
+if [ "$FAN_J1" != "$FAN_J4" ] || [ "$FAN_J1" != "$FAN_AUTO" ]; then
+  echo "FAIL: shared-upstream fan-out check diverged across jobs" >&2
+  exit 1
+fi
+# On Linux with strace + >=2 CPUs, verify the 1.5 DAG-width boundary directly:
+# narrow (>64 KiB, width ~1.35 < 1.5) spawns 0 worker threads, while fanout
+# (>64 KiB, width > 2) spawns >= 2 worker threads.
+if [ "$(uname -s)" = "Linux" ] && command -v strace >/dev/null 2>&1; then
+  NCPU="$(nproc 2>/dev/null || echo 1)"
+  if [ "$NCPU" -ge 2 ]; then
+    PION_CACHE_DIR="$TMP_DIR/pc_narrow_strace" strace -f -e trace=clone,clone3 -o "$TMP_DIR/narrow_strace.log" "$PIONC" check --json "$NARROW_WS" >/dev/null
+    NARROW_THR="$(grep -c "CLONE_THREAD" "$TMP_DIR/narrow_strace.log" || true)"
+    if [ "$NARROW_THR" -ne 0 ]; then
+      echo "FAIL: narrow >64KiB DAG (width < 1.5) spawned $NARROW_THR worker threads (expected 0)" >&2
+      exit 1
+    fi
+    PION_CACHE_DIR="$TMP_DIR/pc_fan_strace" strace -f -e trace=clone,clone3 -o "$TMP_DIR/fan_strace.log" "$PIONC" check --json "$FANOUT_WS" >/dev/null
+    FAN_THR="$(grep -c "CLONE_THREAD" "$TMP_DIR/fan_strace.log" || true)"
+    if [ "$FAN_THR" -lt 2 ]; then
+      echo "FAIL: wide >64KiB fan-out DAG (width > 2) spawned only $FAN_THR worker threads (expected >= 2)" >&2
+      exit 1
+    fi
+  fi
 fi
 # Inject a type error into a deferred tiny leaf and confirm exact JSON parity.
 printf '\npub fn bad_leaf() -> Int { "oops" }\n' >> "$DEEP_WS/d_leaf_3/src/lib.pion"
