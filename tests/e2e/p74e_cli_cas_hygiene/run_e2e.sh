@@ -382,4 +382,93 @@ if command -v node >/dev/null 2>&1; then
 fi
 echo "4. P75-C Float local slot stores (Native + Wasm32 + SSA zero cast/storel) -> OK"
 
+# ----------------------------------------------------------------------------
+# 5. Compiler fingerprint content-hash invalidation (same-size qbe / libpionrt.a)
+# ----------------------------------------------------------------------------
+FP_CAS="$TMP_DIR/fp_cas"
+mkdir -p "$FP_CAS"
+cat > "$TMP_DIR/fp_probe.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, "fp_probe ok")
+  0
+}
+EOF
+
+REAL_QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
+if [ -x "$REAL_QBE" ]; then
+  cat > "$TMP_DIR/qbe_wrap_a.sh" <<EOF
+#!/bin/sh
+# tag=A
+exec "$REAL_QBE" "\$@"
+EOF
+  cat > "$TMP_DIR/qbe_wrap_b.sh" <<EOF
+#!/bin/sh
+# tag=B
+exec "$REAL_QBE" "\$@"
+EOF
+  chmod +x "$TMP_DIR/qbe_wrap_a.sh" "$TMP_DIR/qbe_wrap_b.sh"
+  SZ_QA="$(wc -c < "$TMP_DIR/qbe_wrap_a.sh" | tr -d ' ')"
+  SZ_QB="$(wc -c < "$TMP_DIR/qbe_wrap_b.sh" | tr -d ' ')"
+  [ "$SZ_QA" = "$SZ_QB" ]
+
+  PION_CACHE_DIR="$FP_CAS" PION_QBE="$TMP_DIR/qbe_wrap_a.sh" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_out_1" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_1.log" 2>&1
+  [ "$("$TMP_DIR/fp_out_1")" = "fp_probe ok" ]
+  grep -q 'MISS' "$TMP_DIR/fp_1.log"
+
+  PION_CACHE_DIR="$FP_CAS" PION_QBE="$TMP_DIR/qbe_wrap_a.sh" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_out_2" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_2.log" 2>&1
+  grep -q 'HIT' "$TMP_DIR/fp_2.log"
+
+  PION_CACHE_DIR="$FP_CAS" PION_QBE="$TMP_DIR/qbe_wrap_b.sh" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_out_3" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_3.log" 2>&1
+  [ "$("$TMP_DIR/fp_out_3")" = "fp_probe ok" ]
+  if grep -q 'HIT' "$TMP_DIR/fp_3.log"; then
+    echo "FAIL: same-size qbe content change falsely hit CAS:" >&2
+    cat "$TMP_DIR/fp_3.log" >&2
+    exit 1
+  fi
+fi
+
+REAL_RT="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
+if [ -f "$REAL_RT" ] && command -v python3 >/dev/null 2>&1; then
+  cp "$REAL_RT" "$TMP_DIR/rt_a.a"
+  python3 - "$TMP_DIR/rt_a.a" "$TMP_DIR/rt_b.a" <<'PY'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+assert data[:8] == b"!<arch>\n"
+# Flip one ASCII digit in the first ar member mtime field (bytes 24..35) so the archive stays valid & identical in length.
+idx = 24
+while idx < 36 and not (48 <= data[idx] <= 57):
+    idx += 1
+assert idx < 36
+data[idx] = ord("1") if data[idx] != ord("1") else ord("2")
+open(sys.argv[2], "wb").write(data)
+PY
+  SZ_RA="$(wc -c < "$TMP_DIR/rt_a.a" | tr -d ' ')"
+  SZ_RB="$(wc -c < "$TMP_DIR/rt_b.a" | tr -d ' ')"
+  [ "$SZ_RA" = "$SZ_RB" ]
+
+  FP_CAS_RT="$TMP_DIR/fp_cas_rt"
+  mkdir -p "$FP_CAS_RT"
+  PION_CACHE_DIR="$FP_CAS_RT" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_rt_1" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_rt_1.log" 2>&1
+  [ "$("$TMP_DIR/fp_rt_1")" = "fp_probe ok" ]
+  grep -q 'MISS' "$TMP_DIR/fp_rt_1.log"
+
+  PION_CACHE_DIR="$FP_CAS_RT" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_rt_2" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_rt_2.log" 2>&1
+  grep -q 'HIT' "$TMP_DIR/fp_rt_2.log"
+
+  PION_CACHE_DIR="$FP_CAS_RT" PION_RT_LIB="$TMP_DIR/rt_b.a" PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$TMP_DIR/fp_rt_3" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_rt_3.log" 2>&1
+  [ "$("$TMP_DIR/fp_rt_3")" = "fp_probe ok" ]
+  if grep -q 'HIT' "$TMP_DIR/fp_rt_3.log"; then
+    echo "FAIL: same-size libpionrt.a content change falsely hit CAS:" >&2
+    cat "$TMP_DIR/fp_rt_3.log" >&2
+    exit 1
+  fi
+fi
+echo "5. Compiler fingerprint SHA-256 invalidation (same-size qbe / libpionrt.a) -> OK"
+
 echo "PASS: p74e_cli_cas_hygiene"
