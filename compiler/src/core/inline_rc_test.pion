@@ -1385,3 +1385,95 @@ test "irc_w5_span_stream_at_label_and_inner_csr_parity" {
   assert_eq(gloops.in_loop[1], false)
   assert_eq(gloops.in_loop[14], false)
 }
+
+///|
+test "irc_w7_cfg_open_table_immortal_pools_and_safe_bloom" {
+  // 1. Open-addressed CFG label hash table: growth > 16 blocks, jmp/jnz/jtbl, duplicate/malformed/missing labels.
+  let sb = StringBuilder()
+  sb.write_string("@start\n  jtbl %i, @b0, @b1, @b19\n")
+  let mut k = 0
+  while k < 20 {
+    if k == 19 {
+      sb.write_string("@b19\n  ret 0\n")
+    } else if k % 2 == 0 {
+      sb.write_string("@b" + k.to_string() + "\n  jnz %c, @b" + (k + 1).to_string() + ", @b19\n")
+    } else {
+      sb.write_string("@b" + k.to_string() + "\n  jmp @b" + (k + 1).to_string() + "\n")
+    }
+    k = k + 1
+  }
+  let s1 = sb.to_string()
+  let c1 = irc_split_stripped_lines_range(s1, 0, s1.length(), false)
+  let cfg1 = irc_build_cfg_code(c1)
+  assert_eq(cfg1.disable_cfg, false)
+  assert_eq(cfg1.blk_starts.length(), 21)
+  assert_eq(cfg1.term_kind[0], 3)
+  assert_eq(cfg1.term_kind[1], 2)
+  assert_eq(cfg1.term_cond[1], "%c")
+  assert_eq(cfg1.term_b1[1], 2)
+  assert_eq(cfg1.term_b2[1], 20)
+  assert_eq(cfg1.term_kind[2], 1)
+  assert_eq(cfg1.term_b1[2], 3)
+
+  let dup_s = "@a\n  jmp @a\n@a\n  ret 0\n"
+  let cfg_dup = irc_build_cfg_code(irc_split_stripped_lines_range(dup_s, 0, dup_s.length(), false))
+  assert_eq(cfg_dup.disable_cfg, true)
+
+  let bad_jtbl_s = "@a\n  jtbl %i, @b, not_a_label\n@b\n  ret 0\n"
+  let cfg_bad_jtbl = irc_build_cfg_code(irc_split_stripped_lines_range(bad_jtbl_s, 0, bad_jtbl_s.length(), false))
+  assert_eq(cfg_bad_jtbl.disable_cfg, true)
+  assert_eq(cfg_bad_jtbl.succ_dst.length(), 0)
+
+  // 2. Immortal flat linked-list pools: fan-out users + multi-store private slots (clean vs contaminated).
+  let imm_hdr = "export function l $f(l %p, w %c) {"
+  let imm_body =
+    "@start\n" +
+    "  %s_ok =l alloc8 8\n" +
+    "  %s_bad =l alloc8 8\n" +
+    "  %h0 =l add $pion_str_a_hdr, 24\n" +
+    "  %a =l copy %h0\n" +
+    "  %b =l copy %a\n" +
+    "  %c0 =l copy %a\n" +
+    "  storel 0, %s_ok\n" +
+    "  storel %b, %s_ok\n" +
+    "  storel 0, %s_bad\n" +
+    "  storel %p, %s_bad\n" +
+    "  jnz %c, @next, @exit\n" +
+    "@next\n" +
+    "  %ok_v =l loadl %s_ok\n" +
+    "  %bad_v =l loadl %s_bad\n" +
+    "  jmp @exit\n" +
+    "@exit\n" +
+    "  ret %c0\n"
+  let imm_code = irc_split_stripped_lines_range(imm_body, 0, imm_body.length(), false)
+  let imm = irc_collect_immortal_regs_code(imm_hdr, imm_code)
+  assert_eq(imm.contains("%h0"), true)
+  assert_eq(imm.contains("%a"), true)
+  assert_eq(imm.contains("%b"), true)
+  assert_eq(imm.contains("%c0"), true)
+  assert_eq(imm.contains("%ok_v"), true)
+  assert_eq(imm.contains("%bad_v"), false)
+
+  // 3. Safe-load Bloom-filtered copy/add chain (+16 Bytes / +24 Array data ptrs, never +8 cap).
+  let safe_hdr = "export function l $g(l %t0) {"
+  let safe_body =
+    "@start\n" +
+    "  call $pion_rc_inc(l %t0)\n" +
+    "  %t1 =l copy %t0\n" +
+    "  %t2 =l copy %t1\n" +
+    "  %t3 =l add %t2, 24\n" +
+    "  %t4 =l add %t2, 16\n" +
+    "  %t5 =l add %t2, 8\n" +
+    "  %t6 =l add %t2, %t1\n" +
+    "  ret 0\n"
+  let safe_code = irc_split_stripped_lines_range(safe_body, 0, safe_body.length(), false)
+  let sinfo = irc_collect_safe_load_info_code(safe_hdr, safe_code)
+  assert_eq(sinfo.valid_rc_objs.contains("%t2"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t3"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t4"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t5"), true)
+  assert_eq(sinfo.safe_addrs.contains("%t6"), false)
+  assert_eq(sinfo.dp_addr_of.get("%t3"), Some("%t2|2"))
+  assert_eq(sinfo.dp_addr_of.get("%t4"), Some("%t2|1"))
+  assert_eq(sinfo.dp_addr_of.contains("%t5"), false)
+}
