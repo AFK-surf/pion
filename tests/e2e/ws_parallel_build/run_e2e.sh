@@ -1396,6 +1396,132 @@ if PION_CACHE_DIR="$CAS_QOV_ERR" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build 
   exit 1
 fi
 test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "0"
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error): OK"
+
+# Contract D.4: Overlapped QBE slot-reservation & fail-open progress invariant.
+# Regression for cold-CAS livelock when `maybe_spawn_qbe_workers` reaps the last
+# in-flight pkg worker (`pkg_in_flight == 0`), fills all `max_workers` slots with
+# >256 KiB QBE batches, and an in-process fallback package hits `continue`.
+WS_QOV_LL="$TMP_DIR/ws_qov_livelock"
+python3 - "$WS_QOV_LL" <<'PY'
+import os, sys
+root = sys.argv[1]
+def write_pkg(name, deps, n_fns, compact=False, pad=0):
+    pdir = os.path.join(root, name)
+    os.makedirs(os.path.join(pdir, "src"), exist_ok=True)
+    with open(os.path.join(pdir, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+        if deps:
+            f.write("\n[dependencies]\n")
+            for d in deps:
+                f.write(f'{d} = {{ path = "../{d}" }}\n')
+    with open(os.path.join(pdir, "src", f"{name}.pion"), "w") as f:
+        for d in deps:
+            f.write(f'import "{d}" as {d}\n')
+        if pad > 0:
+            f.write("// " + ("p" * pad) + "\n")
+        for i in range(n_fns):
+            if compact:
+                f.write(
+                    f'pub fn f{i}(x:Int)->Int{{let a=(x+{i+3})&1073741823;'
+                    f'let b=((a*3)^{i*7+1})&1073741823;'
+                    f'let c=if (b&1)==0{{a+b}}else{{a-b}};'
+                    f'let d=if (c&2)==0{{(c*5)^a}}else{{(c*7)^b}};'
+                    f'let e=if (d&4)==0{{(d*11)^c}}else{{(d*13)^b}};'
+                    f'(e+{i})&1073741823}}\n'
+                )
+            else:
+                f.write(f'pub fn f{i}(x : Int) -> Int {{\n')
+                f.write(f'  let a = (x + {i + 3}) & 0x3fffffff\n')
+                f.write(f'  let b = ((a * 3) ^ {i * 7 + 1}) & 0x3fffffff\n')
+                f.write(f'  let c = if (b & 1) == 0 {{ a + b }} else {{ a - b }}\n')
+                f.write(f'  let d = if (c & 2) == 0 {{ (c * 5) ^ a }} else {{ (c * 7) ^ b }}\n')
+                f.write(f'  let e = if (d & 4) == 0 {{ (d * 11) ^ c }} else {{ (d * 13) ^ b }}\n')
+                f.write(f'  (e + {i}) & 0x3fffffff\n')
+                f.write('}\n')
+        call_d = f'{deps[0]}::entry(x)' if deps else 'x'
+        if n_fns > 0:
+            f.write(f'pub fn entry(x : Int) -> Int {{ f{n_fns - 1}({call_d}) }}\n')
+        else:
+            f.write(f'pub fn entry(x : Int) -> Int {{ ({call_d} + 1) & 0x3fffffff }}\n')
+
+write_pkg("g0", [], 145, compact=False, pad=12000)
+write_pkg("g1", [], 155, compact=False, pad=10000)
+write_pkg("fb0", ["g0"], 230, compact=True)
+write_pkg("t0", ["g0"], 0)
+write_pkg("m0", ["g1"], 150, compact=False, pad=12000)
+write_pkg("m1", ["g1"], 150, compact=False, pad=12000)
+
+adir = os.path.join(root, "app")
+os.makedirs(os.path.join(adir, "src"), exist_ok=True)
+with open(os.path.join(adir, "pion.toml"), "w") as f:
+    f.write('[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\n')
+    for d in ("fb0", "t0", "m0", "m1"):
+        f.write(f'{d} = {{ path = "../{d}" }}\n')
+with open(os.path.join(adir, "src", "main.pion"), "w") as f:
+    for d in ("fb0", "t0", "m0", "m1"):
+        f.write(f'import "{d}" as {d}\n')
+    f.write('pub fn main(world : World) -> Int {\n')
+    f.write('  let a = fb0::entry(1) + t0::entry(2) + m0::entry(3) + m1::entry(4)\n')
+    f.write('  io_println(world, (a & 0x3fffffff).to_string())\n  0\n}\n')
+PY
+
+CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
+mkdir -p "$CAS_QOV_LL1"
+PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
+QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
+
+python3 - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
+import json, os, platform, subprocess, sys
+pionc, app_dir, tmp_dir, ref_out = sys.argv[1:5]
+cpus = os.cpu_count() or 1
+sys_name = platform.system()
+mach = platform.machine().lower()
+expect_qbe_overlap = cpus >= 2 and (
+    (sys_name == "Darwin" and mach in ("arm64", "aarch64"))
+    or (sys_name == "Linux" and mach in ("x86_64", "amd64"))
+)
+for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
+    for t in range(1, trials + 1):
+        cas_dir = os.path.join(tmp_dir, f"cas_qov_ll_{tag}_{t}")
+        os.makedirs(cas_dir, exist_ok=True)
+        out_bin = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}")
+        metrics = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}.jsonl")
+        env = dict(os.environ)
+        env["PION_CACHE_DIR"] = cas_dir
+        if cpus >= 2:
+            env["PION_STRICT_PARALLEL"] = "1"
+        env["PION_WS_PAR_MIN_PKG_BYTES"] = "52000"
+        env["PION_WS_QBE_OVERLAP_MIN_BYTES"] = "1"
+        env["PION_SCALE_METRICS_OUT"] = metrics
+        try:
+            proc = subprocess.run(
+                [pionc, "build", "--release", "--jobs", str(jobs), "-o", out_bin, app_dir],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: timed out (DAG/QBE livelock regression)")
+        if proc.returncode != 0:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}")
+        got = subprocess.check_output([out_bin], text=True).strip()
+        if got != ref_out:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: output mismatch {got!r} != {ref_out!r}")
+        with open(metrics, "r", encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        ws_rows = [r for r in rows if r.get("phase") == "ws_dag"]
+        if not ws_rows:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: missing ws_dag metrics row")
+        m = ws_rows[0]
+        if cpus >= 2 and m.get("serial_fallback_reason") != "none":
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: unexpected fallback {m.get('serial_fallback_reason')!r}")
+        if expect_qbe_overlap and m.get("dag_qbe_overlapped", 0) < 2:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_qbe_overlapped >= 2, got {m.get('dag_qbe_overlapped')}")
+PY
+assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
+assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
