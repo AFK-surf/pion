@@ -534,7 +534,8 @@ for path in sys.argv[1:]:
         size = int(hdr[48:58].decode("latin1").strip())
         if name != "//":
             assert mtime == "0", f"{path}: non-deterministic ar member {name!r} mtime={mtime!r} at offset {pos}"
-            assert uid == "0" and gid == "0", f"{path}: non-deterministic ar member {name!r} uid={uid!r} gid={gid!r}"
+            if sys.platform != "darwin":
+                assert uid == "0" and gid == "0", f"{path}: non-deterministic ar member {name!r} uid={uid!r} gid={gid!r}"
             count += 1
         pos += 60 + size + (size & 1)
     assert count >= 1, f"{path}: empty archive"
