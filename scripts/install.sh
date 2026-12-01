@@ -84,14 +84,26 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
   if [ "$UNAME_S" = "Linux" ]; then
     mkdir -p "$OUT_DIR"
     CC_BIN="${CC:-cc}"
-    "$CC_BIN" -std=c11 -O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+    if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+      RT_LINUX_FLAGS="-Os -mbranch-protection=none -fno-stack-protector"
+      RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables"
+    else
+      RT_LINUX_FLAGS="-O2"
+      RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
+    fi
+    for _rt_flag in $RT_PROBE_FLAGS; do
+      if printf 'int x;\n' | "$CC_BIN" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
+        RT_LINUX_FLAGS="$RT_LINUX_FLAGS $_rt_flag"
+      fi
+    done
+    "$CC_BIN" -std=c11 $RT_LINUX_FLAGS -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
       -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
     if command -v strip >/dev/null 2>&1; then
       strip --strip-unneeded "$OUT_DIR/pion_rt.o"
     fi
     rm -f "$OUT_DIR/libpionrt.a"
     ar rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
-    "$CC_BIN" -std=c11 -O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+    "$CC_BIN" -std=c11 $RT_LINUX_FLAGS -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
       -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
     rm -f "$OUT_DIR/libpionrt_cli.a"
     ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
