@@ -6333,13 +6333,16 @@ const bytes = fs.readFileSync(wasmPath);
 
 // 2. Non-isolated browser main thread (no SAB + Atomics.wait throws):
 //    try_recv/buffered/closed succeed; positive timeout on open empty channel
-//    traps immediately without busy-waiting.
+//    traps immediately without polling performance.now() or Date.now().
 const origSAB = globalThis.SharedArrayBuffer;
 const origWait = Atomics.wait;
+const origPerfNow = performance.now.bind(performance);
+const origDateNow = Date.now;
 for (const mode of ["no-sab", "main-thread-throw"]) {
   const errs = [];
   let caught = null;
-  const t0 = performance.now();
+  let perfCalls = 0;
+  let dateCalls = 0;
   try {
     if (mode === "no-sab") {
       globalThis.SharedArrayBuffer = undefined;
@@ -6350,24 +6353,29 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
     const rt = createPionRuntime({ print: () => {}, println: () => {}, eprintln: (s) => errs.push(s) });
     const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
     rt.bindExports(instance.exports);
+    performance.now = () => { perfCalls++; return origPerfNow(); };
+    Date.now = () => { dateCalls++; return origDateNow(); };
     instance.exports.main(0, 0n);
   } catch (e) {
     caught = e;
   } finally {
+    performance.now = origPerfNow;
+    Date.now = origDateNow;
     globalThis.SharedArrayBuffer = origSAB;
     Atomics.wait = origWait;
   }
-  const dt = performance.now() - t0;
   if (!caught || !String(caught.message || caught).includes("Atomics.wait")) {
     console.error("FAIL (" + rtLabel + "/" + mode + "): expected Atomics.wait panic, got:", caught);
     process.exit(1);
   }
-  if (dt >= 50) {
-    console.error("FAIL (" + rtLabel + "/" + mode + "): busy-waited " + dt.toFixed(1) + " ms instead of failing fast");
+  // Only the single clock_monotonic_us() call before recv_timeout(80L) may touch
+  // performance.now(); a busy-wait loop would poll thousands of times.
+  if (perfCalls > 4 || dateCalls > 0) {
+    console.error("FAIL (" + rtLabel + "/" + mode + "): unexpected clock polling (perfCalls=" + perfCalls + ", dateCalls=" + dateCalls + ")");
     process.exit(1);
   }
 }
-console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread fast-fail OK");
+console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread zero-poll reject OK");
 ' "$CHAN_TO_WASM" "$rt_path"
 done
 

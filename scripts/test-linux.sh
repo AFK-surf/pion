@@ -303,6 +303,10 @@ grep -q 'tcp_loopback_mt (4 concurrent TCP clients on 127.0.0.1' "$TMP_DIR/test_
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK
 # (glibc would otherwise size thread stacks from it).
 (ulimit -s 1024 && "$OUT_DIR/test_rt_linux" --spawn-stack)
+# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+"$OUT_DIR/test_rt_reap_linux" --scope-reap
 set +e
 stdbuf -oL "$OUT_DIR/test_rt_linux" --bench
 BENCH_RC=$?

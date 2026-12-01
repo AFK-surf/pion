@@ -215,6 +215,9 @@ bg_start "$TMP_DIR/test_rt.log" sh -euc '
     echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Windows" >&2
     exit 1
   }
+  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lws2_32 -o "$OUT_DIR/test_rt_reap_win.exe"
+  "$OUT_DIR/test_rt_reap_win.exe" --scope-reap
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
 RT_PID="$BG_PID"
 

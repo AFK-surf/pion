@@ -52,8 +52,8 @@ static const char *pion_test_tmpdir(void) {
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#ifdef __linux__
 #include <sched.h>
+#ifdef __linux__
 #include <sys/stat.h>
 #endif
 #include <sys/socket.h>
@@ -4999,10 +4999,58 @@ static void scope_reap_box_drop(void *p) {
 #define PION_TEST_UNDER_SAN 1
 #endif
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern pion_atomic_u32 pion_test_scope_done_total;
+extern pion_atomic_u32 pion_test_scope_reaped_total;
+#endif
+
 static void test_mt_scope_auto_reap(void) {
     void *ch = pion_chan_new(8, 0);
     void *sc = pion_scope_begin();
-    uint32_t reaped0 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* Deterministic synchronization: wait until each worker has published
+     * node->done = 1 before triggering the next spawn, so pion_scope_reap_pass
+     * MUST join and free every prior finished worker before pion_scope_end. */
+    uint32_t done0 = atomic_load_explicit(&pion_test_scope_done_total, memory_order_acquire);
+    uint32_t reaped0 = atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire);
+    const uint32_t N = 32u;
+    for (uint32_t i = 0; i < N; i++) {
+        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
+        pion_rc_inc(ch);
+        *box = ch;
+        pion_scope_spawn(sc, scope_reap_worker, box);
+        pion_rc_dec(box);
+        int64_t v = 0;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
+        while ((uint32_t)(atomic_load_explicit(&pion_test_scope_done_total, memory_order_acquire) - done0) < (i + 1u)) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
+    }
+    /* One more spawn triggers reaping of all N already-done workers while sc is still open. */
+    {
+        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
+        pion_rc_inc(ch);
+        *box = ch;
+        pion_scope_spawn(sc, scope_reap_worker, box);
+        pion_rc_dec(box);
+        int64_t v = 0;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
+    }
+    uint32_t reaped_before_end =
+        (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
+    assert(reaped_before_end == N);
+    pion_scope_end(sc);
+    uint32_t reaped_total =
+        (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
+    assert(reaped_total == N + 1u);
+    pion_rc_dec(ch);
+    printf("[PASS] mt_scope_auto_reap (deterministic hook: %u/%u reaped before scope_end, %u/%u total)\n",
+           (unsigned)reaped_before_end, (unsigned)N, (unsigned)reaped_total, (unsigned)(N + 1u));
+#else
 #if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
     DWORD handles_before = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0);
@@ -5016,12 +5064,6 @@ static void test_mt_scope_auto_reap(void) {
         int64_t v = 0;
         assert(pion_chan_recv(ch, &v) == 1 && v == 1);
     }
-    /* Verify BEFORE pion_scope_end(sc), across -O2, ASan, and TSan:
-     * pion_scope_reaped_total increments only after pthread_join /
-     * CloseHandle + free(node). Without auto-reaping on spawn, reaped1 == reaped0;
-     * with auto-reaping, almost all 160 sequential workers are already joined. */
-    uint32_t reaped1 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
-    assert((uint32_t)(reaped1 - reaped0) >= 120u);
 #if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
     DWORD handles_after = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0);
@@ -5029,11 +5071,9 @@ static void test_mt_scope_auto_reap(void) {
     assert(delta < 40);
 #endif
     pion_scope_end(sc);
-    uint32_t reaped2 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
-    assert((uint32_t)(reaped2 - reaped0) == 160u);
     pion_rc_dec(ch);
-    printf("[PASS] mt_scope_auto_reap (160 sequential threads: %u reaped before scope_end, 160/160 total)\n",
-           (unsigned)(reaped1 - reaped0));
+    printf("[PASS] mt_scope_auto_reap (160 sequential threads in one open scope)\n");
+#endif
 }
 
 typedef struct WakeTestEnv {
@@ -5198,6 +5238,9 @@ int main(int argc, char **argv) {
             /* Run under a small RLIMIT_STACK (`ulimit -s 1024`): spawn
              * workers must still get their explicit 8 MiB stacks. */
             test_mt_spawn_stack_8mib();
+            return 0;
+        } else if (strcmp(argv[i], "--scope-reap") == 0) {
+            test_mt_scope_auto_reap();
             return 0;
         }
     }

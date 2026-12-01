@@ -2763,6 +2763,11 @@ typedef struct PionSpawnTask {
     PionScopeNode *node;
 } PionSpawnTask;
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+pion_atomic_u32 pion_test_scope_done_total = 0;
+pion_atomic_u32 pion_test_scope_reaped_total = 0;
+#endif
+
 #ifdef _WIN32
 static unsigned __stdcall pion_spawn_trampoline(void *arg) {
     PionSpawnTask *task = (PionSpawnTask *)arg;
@@ -2775,6 +2780,9 @@ static unsigned __stdcall pion_spawn_trampoline(void *arg) {
         pion_rc_dec(env);
     }
     atomic_store_explicit(&node->done, 1, memory_order_release);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    atomic_fetch_add_explicit(&pion_test_scope_done_total, 1u, memory_order_release);
+#endif
     return 0;
 }
 #else
@@ -2792,11 +2800,12 @@ static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
         pion_rc_dec(env);
     }
     atomic_store_explicit(&node->done, 1, memory_order_release);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    atomic_fetch_add_explicit(&pion_test_scope_done_total, 1u, memory_order_release);
+#endif
     return NULL;
 }
 #endif
-
-PION_HIDDEN pion_atomic_u32 pion_scope_reaped_total = 0;
 
 static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
     PionScopeNode *reap = NULL;
@@ -2828,7 +2837,9 @@ static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all
         pthread_join(reap->th, NULL);
 #endif
         free(reap);
-        atomic_fetch_add_explicit(&pion_scope_reaped_total, 1u, memory_order_relaxed);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        atomic_fetch_add_explicit(&pion_test_scope_reaped_total, 1u, memory_order_release);
+#endif
         reap = next;
         reaped = 1;
     }
