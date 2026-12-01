@@ -101,12 +101,19 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
     if command -v strip >/dev/null 2>&1; then
       strip --strip-unneeded "$OUT_DIR/pion_rt.o"
     fi
+    pion_ar() {
+      if [ "$(uname -s)" = "Darwin" ]; then
+        ZERO_AR_DATE=1 ar rcs "$@"
+      else
+        ar rcsD "$@"
+      fi
+    }
     rm -f "$OUT_DIR/libpionrt.a"
-    ar rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
+    pion_ar "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
     "$CC_BIN" -std=c11 $RT_LINUX_FLAGS -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
       -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
     rm -f "$OUT_DIR/libpionrt_cli.a"
-    ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+    pion_ar "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
     PROF_FP_FLAGS="-fno-omit-frame-pointer"
     if "$CC_BIN" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
       PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
@@ -121,8 +128,8 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
        "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
         -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
       rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-      ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-      ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+      pion_ar "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+      pion_ar "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
     else
       echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
     fi
@@ -145,9 +152,16 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
          "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
           -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
         rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-        ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-        if [ -f "$OUT_DIR/pion_cli.o" ]; then
-          ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+        if [ "$(uname -s)" = "Darwin" ]; then
+          ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+          if [ -f "$OUT_DIR/pion_cli.o" ]; then
+            ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+          fi
+        else
+          ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+          if [ -f "$OUT_DIR/pion_cli.o" ]; then
+            ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+          fi
         fi
       else
         echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2

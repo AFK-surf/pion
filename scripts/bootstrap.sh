@@ -85,7 +85,11 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
   fi
   "${CC:-cc}" -std=c11 -O2 -fPIC -fno-asynchronous-unwind-tables -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
   rm -f "$PION_RT_CLI_LIB"
-  ar rcs "$PION_RT_CLI_LIB" "$RT_OBJ" "$OUT_DIR/pion_cli.o"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ZERO_AR_DATE=1 ar rcs "$PION_RT_CLI_LIB" "$RT_OBJ" "$OUT_DIR/pion_cli.o"
+  else
+    ar rcsD "$PION_RT_CLI_LIB" "$RT_OBJ" "$OUT_DIR/pion_cli.o"
+  fi
 else
   sh "$ROOT_DIR/scripts/test-runtime.sh"
 fi

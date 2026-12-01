@@ -38,5 +38,10 @@ rm -f "$OUT.probe"
 # the plain runtime builds (test_rt, libpionrt.a) already gate warnings.
 "$CC" -std=c11 -O1 -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
   -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT.o"
-ar rcs "$OUT" "$OUT.o"
+rm -f "$OUT"
+if [ "$(uname -s)" = "Darwin" ]; then
+  ZERO_AR_DATE=1 ar rcs "$OUT" "$OUT.o"
+else
+  ar rcsD "$OUT" "$OUT.o"
+fi
 rm -f "$OUT.o"

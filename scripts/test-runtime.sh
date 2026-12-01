@@ -62,8 +62,15 @@ if command -v strip >/dev/null 2>&1; then
         strip --strip-unneeded "$OUT_DIR/pion_rt.o"
     fi
 fi
+pion_ar() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        ZERO_AR_DATE=1 ar rcs "$@"
+    else
+        ar rcsD "$@"
+    fi
+}
 rm -f "$OUT_DIR/libpionrt.a"
-ar rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
+pion_ar "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
 LIB_SIZE="$(wc -c < "$OUT_DIR/libpionrt.a" | tr -d ' ')"
 echo "libpionrt.a size: $LIB_SIZE bytes"
 if [ "$LIB_SIZE" -ge 65536 ]; then
@@ -72,7 +79,7 @@ if [ "$LIB_SIZE" -ge 65536 ]; then
 fi
 "$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables $RT_EXTRA -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
 rm -f "$OUT_DIR/libpionrt_cli.a"
-ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+pion_ar "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
 
 echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \

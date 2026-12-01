@@ -96,8 +96,15 @@ echo "=== [2/5] libpionrt.a / libpionrt_cli.a ($RT_FLAGS) ==="
 if [ -n "$STRIP_CMD" ]; then
   $STRIP_CMD "$OUT_DIR/pion_rt.o"
 fi
+pion_ar() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ZERO_AR_DATE=1 ar rcs "$@"
+  else
+    ar rcsD "$@"
+  fi
+}
 rm -f "$RT_LIB"
-ar rcs "$RT_LIB" "$OUT_DIR/pion_rt.o"
+pion_ar "$RT_LIB" "$OUT_DIR/pion_rt.o"
 LIB_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
 echo "libpionrt.a: ${LIB_SIZE} bytes"
 if [ "$LIB_SIZE" -ge 65536 ]; then
@@ -107,7 +114,7 @@ fi
 # shellcheck disable=SC2086
 "$CC" -std=c11 $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
 rm -f "$RT_CLI_LIB"
-ar rcs "$RT_CLI_LIB" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+pion_ar "$RT_CLI_LIB" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
 
 echo "=== [3/5] Seed: bootstrap/pionc-seed.ssa.gz -> pionc_seed$EXE ==="
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
