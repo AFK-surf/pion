@@ -4257,6 +4257,46 @@ fn drv_ws_declares_member(
 }
 
 ///|
+fn drv_ws_member_canon_set(
+  world : World,
+  ws_root : String,
+  ws_mf : PackageManifest,
+) -> Map[String, Bool] {
+  let members : Map[String, Bool] = Map([])
+  let norm_root = drv_normalize_path(ws_root)
+  members.set(drv_canon_dir(world, norm_root), true)
+  let mut i = 0
+  while i < ws_mf.workspace_members.length() {
+    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
+    if drv_str_has_star(norm_pat) {
+      let seen : Map[String, Bool] = Map([])
+      let matched : Array[String] = []
+      let pat_segs = drv_split_rel_segs(norm_pat)
+      drv_glob_member_dirs(
+        world,
+        norm_root,
+        "",
+        0,
+        pat_segs,
+        norm_pat,
+        seen,
+        matched,
+      )
+      let mut mi = 0
+      while mi < matched.length() {
+        members.set(drv_canon_dir(world, matched[mi]), true)
+        mi = mi + 1
+      }
+    } else {
+      let cand = drv_resolve_rel_path(norm_root, norm_pat)
+      members.set(drv_canon_dir(world, cand), true)
+    }
+    i = i + 1
+  }
+  members
+}
+
+///|
 fn drv_walk_enclosing_workspace(
   world : World,
   start_cur : String,
@@ -20405,20 +20445,89 @@ fn drv_group_test_manifest_dirs(
 ) -> Array[DrvTestDirGroup] {
   let groups : Array[DrvTestDirGroup] = []
   let by_root_canon : Map[String, Int] = Map([])
+  let ws_dir_cache : Map[String, Option[Map[String, Bool]]] = Map([])
+  let ws_root_canon_cache : Map[String, String] = Map([])
+  let walk_enclosing_cached = fn(start_cur : String, target_canon : String) -> Option[String] {
+    let mut cur = start_cur
+    let mut depth = 0
+    while depth < 16 {
+      let member_set_opt = match ws_dir_cache.get(cur) {
+        Some(cached) => cached
+        None => {
+          let mut computed : Option[Map[String, Bool]] = None
+          let mf_path = drv_join_path(cur, "pion.toml")
+          if fs_exists(world, mf_path) {
+            match fs_read(world, mf_path) {
+              Ok(txt) =>
+                match parse_pion_toml(txt) {
+                  Ok(mf) =>
+                    if mf.is_workspace {
+                      computed = Some(drv_ws_member_canon_set(world, cur, mf))
+                    }
+                  Err(_) => ()
+                }
+              Err(_) => ()
+            }
+          }
+          ws_dir_cache.set(cur, computed)
+          computed
+        }
+      }
+      match member_set_opt {
+        Some(mset) =>
+          if mset.contains(target_canon) {
+            return Some(cur)
+          }
+        None => ()
+      }
+      if cur == "/" || cur == "." || cur.length() == 0 {
+        break
+      }
+      let parent = drv_parent_dir(cur)
+      if parent == cur || parent.length() == 0 {
+        break
+      }
+      cur = parent
+      depth = depth + 1
+    }
+    None
+  }
   let mut i = 0
   while i < manifest_dirs.length() {
     let dir = manifest_dirs[i]
     let mut rdir = dir
-    let mut rcanon = drv_canon_dir(world, dir)
+    let dir_canon = drv_canon_dir(world, dir)
+    let mut rcanon = dir_canon
     let mut is_full_root = true
     let mut member_canon = ""
     if coalesce_enclosing && !drv_dir_is_workspace_root(world, dir) {
-      match drv_find_enclosing_workspace(world, dir) {
-        Some(ews) => {
-          rdir = ews.root_dir
-          rcanon = drv_canon_dir(world, ews.root_dir)
+      let literal_abs = drv_abs_path(world, dir)
+      ws_dir_cache.set(literal_abs, None)
+      if dir_canon != literal_abs {
+        ws_dir_cache.set(dir_canon, None)
+      }
+      let found_ws = match walk_enclosing_cached(literal_abs, dir_canon) {
+        Some(wr) => Some(wr)
+        None =>
+          if dir_canon != literal_abs {
+            walk_enclosing_cached(dir_canon, dir_canon)
+          } else {
+            None
+          }
+      }
+      match found_ws {
+        Some(ws_root) => {
+          rdir = ws_root
+          rcanon = match ws_root_canon_cache.get(ws_root) {
+            Some(c) => c
+            None => {
+              let c = drv_canon_dir(world, ws_root)
+              ws_root_canon_cache.set(ws_root, c)
+              c
+            }
+          }
           is_full_root = false
-          member_canon = drv_canon_dir(world, dir)
+          member_canon = dir_canon
         }
         None => ()
       }
@@ -23537,6 +23646,18 @@ fn drv_imm_to_str_array(xs : ImmArray[String]) -> Array[String] {
 }
 
 ///|
+fn drv_diags_has_code(ds : Array[Diagnostic], code : String) -> Bool {
+  let mut i = 0
+  while i < ds.length() {
+    if ds[i].code == code {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn drv_ws_diagnostics_cached_ex(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -23583,6 +23704,7 @@ fn drv_ws_diagnostics_cached_ex(
   let dependents : Array[Array[Int]] = []
   let stub_paths : Array[String] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
+  let loaded_from_stub : Array[Bool] = []
   let pkg_has_err : Array[Bool] = []
   let pkg_diags : Array[Array[Diagnostic]] = []
   let pkg_done : Array[Bool] = []
@@ -23593,6 +23715,7 @@ fn drv_ws_diagnostics_cached_ex(
     dependents.push([])
     stub_paths.push("")
     loaded_imported.push(None)
+    loaded_from_stub.push(false)
     pkg_has_err.push(false)
     pkg_diags.push([])
     pkg_done.push(!is_needed(k))
@@ -23767,6 +23890,17 @@ fn drv_ws_diagnostics_cached_ex(
     } else {
       None
     }
+    let deps_k = trans_dep_topo[cur]
+    let was_none : Array[Int] = []
+    let mut di = 0
+    while di < deps_k.length() {
+      let u = deps_k[di]
+      match loaded_imported[u] {
+        None => was_none.push(u)
+        Some(_) => ()
+      }
+      di = di + 1
+    }
     let k_imports = drv_ensure_ws_imports_ex(
       world,
       nodes,
@@ -23777,7 +23911,15 @@ fn drv_ws_diagnostics_cached_ex(
       cur,
       diag_sink,
     )
-    let cr = check_source_files_with_imports_mapped(
+    di = 0
+    while di < was_none.length() {
+      let u = was_none[di]
+      if stub_paths[u].length() > 0 {
+        loaded_from_stub[u] = true
+      }
+      di = di + 1
+    }
+    let mut cr = check_source_files_with_imports_mapped(
       node.name,
       node.paths,
       node.sources,
@@ -23787,7 +23929,55 @@ fn drv_ws_diagnostics_cached_ex(
       true,
       false,
     )
+    // Preserve cross-package `E_PRIVATE_SYMBOL` machine-applicable `pub ` edits
+    // identically across cold/warm caches and concurrency levels by reloading
+    // stub-backed dependencies from real source only on the error path.
+    if cr.diagnostics.length() > 0 && drv_diags_has_code(cr.diagnostics, "E_PRIVATE_SYMBOL") {
+      let mut any_stub = false
+      di = 0
+      while di < deps_k.length() {
+        let u = deps_k[di]
+        if loaded_from_stub[u] && nodes[topo.order[u]].paths.length() > 0 {
+          loaded_imported[u] = None
+          loaded_from_stub[u] = false
+          any_stub = true
+        }
+        di = di + 1
+      }
+      if any_stub {
+        let no_stub : Array[Bool] = []
+        let mut ni2 = 0
+        while ni2 < n {
+          no_stub.push(false)
+          ni2 = ni2 + 1
+        }
+        let full_imports = drv_ensure_ws_imports_mode_ex(
+          world,
+          nodes,
+          topo.order,
+          trans_dep_topo,
+          stub_paths,
+          no_stub,
+          loaded_imported,
+          cur,
+          drv_normalize_path(drv_abs_path(world, ".")),
+          None,
+          None,
+        )
+        cr = check_source_files_with_imports_mapped(
+          node.name,
+          node.paths,
+          node.sources,
+          full_imports,
+          node.dep_aliases,
+          node.deps,
+          true,
+          false,
+        )
+      }
+    }
     loaded_imported[cur] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+    loaded_from_stub[cur] = false
     if cr.diagnostics.length() > 0 {
       let mut ei = 0
       while ei < cr.diagnostics.length() {
@@ -23835,6 +24025,17 @@ fn drv_ws_diagnostics_cached_ex(
   }
 
   drain_ready()
+  // Lazily run serial bottlenecks inline: while only 1 miss is ready, no
+  // concurrency is possible (and after it finishes, downstream dependents often
+  // hit CAS via unchanged `.pionsig`), so avoid spawning worker threads until
+  // >= 2 independent misses are actually ready to run in parallel.
+  while ready_misses.length() == 1 {
+    let cur = ready_misses[0]
+    let _ = ready_misses.pop()
+    check_inline(cur, miss_keys[cur], false, true)
+    unlock_dependents(cur)
+    drain_ready()
+  }
   let mut remaining_clean = 0
   let mut remaining_bytes = 0L
   k = 0
@@ -23866,7 +24067,7 @@ fn drv_ws_diagnostics_cached_ex(
     }
   }
 
-  if max_workers <= 1 || remaining_clean <= 1 {
+  if max_workers <= 1 || remaining_clean <= 1 || ready_misses.length() == 0 {
     while ready_misses.length() > 0 {
       // Deterministic topo order when running inline.
       let mut min_pos = 0
@@ -23911,9 +24112,11 @@ fn drv_ws_diagnostics_cached_ex(
       while wi < nw {
         spawn(s, fn() -> Unit {
           let local_loaded : Array[Option[ImportedPkg]] = []
+          let local_from_stub : Array[Bool] = []
           let mut li = 0
           while li < specs.length() {
             local_loaded.push(None)
+            local_from_stub.push(false)
             li = li + 1
           }
           while true {
@@ -23966,8 +24169,12 @@ fn drv_ws_diagnostics_cached_ex(
                         }
                       }
                       let ipkg = match loaded_opt {
-                        Some(v) => v
+                        Some(v) => {
+                          local_from_stub[u] = true
+                          v
+                        }
                         None => {
+                          local_from_stub[u] = false
                           let fcr = check_source_files_with_imports_mapped_dep(
                             uspec.name,
                             drv_imm_to_str_array(uspec.paths),
@@ -23987,7 +24194,7 @@ fn drv_ws_diagnostics_cached_ex(
                   }
                   di = di + 1
                 }
-                let cr = check_source_files_with_imports_mapped(
+                let mut cr = check_source_files_with_imports_mapped(
                   spec.name,
                   drv_imm_to_str_array(spec.paths),
                   drv_imm_to_str_array(spec.sources),
@@ -23997,6 +24204,69 @@ fn drv_ws_diagnostics_cached_ex(
                   true,
                   false,
                 )
+                if cr.diagnostics.length() > 0 &&
+                  drv_diags_has_code(cr.diagnostics, "E_PRIVATE_SYMBOL") {
+                  let mut any_stub = false
+                  di = 0
+                  while di < deps_topo.length() {
+                    let u = deps_topo[di]
+                    if local_from_stub[u] && specs[u].paths.length() > 0 {
+                      any_stub = true
+                      break
+                    }
+                    di = di + 1
+                  }
+                  if any_stub {
+                    let full_imports : Array[ImportedPkg] = []
+                    di = 0
+                    while di < deps_topo.length() {
+                      let u = deps_topo[di]
+                      if local_from_stub[u] && specs[u].paths.length() > 0 {
+                        let uspec = specs[u]
+                        let u_deps = uspec.trans_deps
+                        let u_imports : Array[ImportedPkg] = []
+                        let mut ui = 0
+                        while ui < u_deps.length() {
+                          match local_loaded[u_deps[ui]] {
+                            Some(dep_imp) => u_imports.push(dep_imp)
+                            None => ()
+                          }
+                          ui = ui + 1
+                        }
+                        let fcr = check_source_files_with_imports_mapped_dep(
+                          uspec.name,
+                          drv_imm_to_str_array(uspec.paths),
+                          drv_imm_to_str_array(uspec.sources),
+                          u_imports,
+                          drv_imm_to_str_array(uspec.dep_aliases),
+                          drv_imm_to_str_array(uspec.deps),
+                          true,
+                          false,
+                        )
+                        let fipkg = ImportedPkg::{ name: uspec.name, tc: fcr.tc }
+                        local_loaded[u] = Some(fipkg)
+                        local_from_stub[u] = false
+                        full_imports.push(fipkg)
+                      } else {
+                        match local_loaded[u] {
+                          Some(ipkg) => full_imports.push(ipkg)
+                          None => ()
+                        }
+                      }
+                      di = di + 1
+                    }
+                    cr = check_source_files_with_imports_mapped(
+                      spec.name,
+                      drv_imm_to_str_array(spec.paths),
+                      drv_imm_to_str_array(spec.sources),
+                      full_imports,
+                      drv_imm_to_str_array(spec.dep_aliases),
+                      drv_imm_to_str_array(spec.deps),
+                      true,
+                      false,
+                    )
+                  }
+                }
                 if cr.diagnostics.length() > 0 {
                   let _ = res_ch.send(DrvCheckOut::{
                     k: job.k,
@@ -24009,6 +24279,7 @@ fn drv_ws_diagnostics_cached_ex(
                   })
                 } else {
                   local_loaded[job.k] = Some(ImportedPkg::{ name: spec.name, tc: cr.tc })
+                  local_from_stub[job.k] = false
                   let pionsig = emit_pionsig(cr.pkg)
                   let pionstub = emit_pion_stub(cr.pkg)
                   let ok_sig = drv_write_cas_text_atomic(world, job.sig_path, pionsig)
@@ -24030,7 +24301,7 @@ fn drv_ws_diagnostics_cached_ex(
         wi = wi + 1
       }
       while ready_misses.length() > 0 || in_flight > 0 {
-        while ready_misses.length() > 0 {
+        while ready_misses.length() > 0 && in_flight < nw {
           let cur = pop_best_miss()
           let key = miss_keys[cur]
           let node = nodes[topo.order[cur]]
@@ -25037,6 +25308,33 @@ fn drv_collect_check_diags(
       groups[0].slot_member_canons[0] == "" {
       return Ok(group_flats[0])
     }
+    let mut any_diags = false
+    let group_rem_diags : Array[Int] = []
+    gi = 0
+    while gi < groups.length() {
+      let mut rem = 0
+      if group_flats[gi].length() > 0 {
+        any_diags = true
+        let topo_ord = group_topo_orders[gi]
+        if topo_ord.length() == 0 {
+          rem = 1
+        } else {
+          let pdiags = group_pkg_diags[gi]
+          let mut pk = 0
+          while pk < pdiags.length() {
+            if pdiags[pk].length() > 0 {
+              rem = rem + 1
+            }
+            pk = pk + 1
+          }
+        }
+      }
+      group_rem_diags.push(rem)
+      gi = gi + 1
+    }
+    if !any_diags {
+      return Ok([])
+    }
     // Emit diagnostics in strict CLI target-slot order while deduplicating
     // shared dependencies inside a coalesced workspace.
     let slot_group : Array[Int] = []
@@ -25062,16 +25360,20 @@ fn drv_collect_check_diags(
       gi = gi + 1
     }
     let group_trans : Array[Option[Array[Array[Int]]]] = []
+    let group_canon_ks : Array[Option[Map[String, Array[Int]]]] = []
+    let group_selected : Array[Option[Array[Bool]]] = []
     gi = 0
     while gi < groups.length() {
       group_trans.push(None)
+      group_canon_ks.push(None)
+      group_selected.push(None)
       gi = gi + 1
     }
     let out : Array[Diagnostic] = []
     si = 0
     while si < targets.length() {
       let gidx = slot_group[si]
-      if gidx >= 0 {
+      if gidx >= 0 && group_rem_diags[gidx] > 0 {
         let topo_ord = group_topo_orders[gidx]
         if topo_ord.length() == 0 {
           if !group_flat_emitted[gidx] {
@@ -25082,6 +25384,7 @@ fn drv_collect_check_diags(
               fi = fi + 1
             }
             group_flat_emitted[gidx] = true
+            group_rem_diags[gidx] = 0
           }
         } else {
           let pdiags = group_pkg_diags[gidx]
@@ -25090,7 +25393,7 @@ fn drv_collect_check_diags(
           if mcanon == "" {
             let mut k = 0
             while k < topo_ord.length() {
-              if !em[k] {
+              if !em[k] && pdiags[k].length() > 0 {
                 let ds = pdiags[k]
                 let mut di = 0
                 while di < ds.length() {
@@ -25098,6 +25401,7 @@ fn drv_collect_check_diags(
                   di = di + 1
                 }
                 em[k] = true
+                group_rem_diags[gidx] = group_rem_diags[gidx] - 1
               }
               k = k + 1
             }
@@ -25112,40 +25416,100 @@ fn drv_collect_check_diags(
                     td.topo
                   }
                 }
-                let gn = topo_ord.length()
-                let reach : Array[Bool] = []
-                let mut k = 0
-                while k < gn {
-                  reach.push(false)
-                  k = k + 1
+                let canon_ks = match group_canon_ks[gidx] {
+                  Some(ck) => ck
+                  None => {
+                    let m : Map[String, Array[Int]] = Map([])
+                    let mut k = 0
+                    while k < topo_ord.length() {
+                      let c = drv_canon_dir(world, ws.nodes[topo_ord[k]].dir)
+                      match m.get(c) {
+                        Some(arr) => arr.push(k)
+                        None => m.set(c, [k])
+                      }
+                      k = k + 1
+                    }
+                    group_canon_ks[gidx] = Some(m)
+                    m
+                  }
                 }
-                k = 0
-                while k < gn {
-                  let node = ws.nodes[topo_ord[k]]
-                  if drv_canon_dir(world, node.dir) == mcanon &&
-                    drv_check_pkg_selected(node, only_pkgs, exclude_pkgs) {
-                    reach[k] = true
-                    let deps_k = trans_topo[k]
-                    let mut di = 0
-                    while di < deps_k.length() {
-                      reach[deps_k[di]] = true
-                      di = di + 1
+                let sel_flags = match group_selected[gidx] {
+                  Some(sf) => sf
+                  None => {
+                    let sf : Array[Bool] = []
+                    let mut k = 0
+                    while k < topo_ord.length() {
+                      sf.push(
+                        drv_check_pkg_selected(
+                          ws.nodes[topo_ord[k]],
+                          only_pkgs,
+                          exclude_pkgs,
+                        ),
+                      )
+                      k = k + 1
+                    }
+                    group_selected[gidx] = Some(sf)
+                    sf
+                  }
+                }
+                match canon_ks.get(mcanon) {
+                  Some(ks) => {
+                    let to_emit : Array[Int] = []
+                    let claim_pkg = fn(idx : Int) -> Unit {
+                      if !em[idx] && pdiags[idx].length() > 0 {
+                        drv_ws_insert_sorted(to_emit, idx)
+                      }
+                    }
+                    let mut ki = 0
+                    while ki < ks.length() {
+                      let k = ks[ki]
+                      let deps_k = trans_topo[k]
+                      if sel_flags[k] {
+                        claim_pkg(k)
+                        let mut di = 0
+                        while di < deps_k.length() {
+                          claim_pkg(deps_k[di])
+                          di = di + 1
+                        }
+                      } else {
+                        // When a filter selects a transitive dependency of this
+                        // explicit member (e.g. `-p base` with `ws/aa`), credit
+                        // that selected dependency and its own transitive deps
+                        // to the first CLI slot that reaches it.
+                        let mut di = 0
+                        while di < deps_k.length() {
+                          let d = deps_k[di]
+                          if sel_flags[d] {
+                            claim_pkg(d)
+                            let d_deps = trans_topo[d]
+                            let mut ddi = 0
+                            while ddi < d_deps.length() {
+                              claim_pkg(d_deps[ddi])
+                              ddi = ddi + 1
+                            }
+                          }
+                          di = di + 1
+                        }
+                      }
+                      ki = ki + 1
+                    }
+                    let mut ti2 = 0
+                    while ti2 < to_emit.length() {
+                      let idx = to_emit[ti2]
+                      if !em[idx] {
+                        let ds = pdiags[idx]
+                        let mut di = 0
+                        while di < ds.length() {
+                          out.push(ds[di])
+                          di = di + 1
+                        }
+                        em[idx] = true
+                        group_rem_diags[gidx] = group_rem_diags[gidx] - 1
+                      }
+                      ti2 = ti2 + 1
                     }
                   }
-                  k = k + 1
-                }
-                k = 0
-                while k < gn {
-                  if reach[k] && !em[k] {
-                    let ds = pdiags[k]
-                    let mut di = 0
-                    while di < ds.length() {
-                      out.push(ds[di])
-                      di = di + 1
-                    }
-                    em[k] = true
-                  }
-                  k = k + 1
+                  None => ()
                 }
               }
               None => ()
@@ -25155,25 +25519,26 @@ fn drv_collect_check_diags(
       }
       si = si + 1
     }
-    // Sweep any remaining selected dependency diagnostics (e.g., `-p <dep>` with
-    // explicit downstream member directories).
+    // Sweep any remaining selected dependency diagnostics.
     gi = 0
     while gi < groups.length() {
-      let topo_ord = group_topo_orders[gi]
-      let pdiags = group_pkg_diags[gi]
-      let em = group_emitted[gi]
-      let mut k = 0
-      while k < topo_ord.length() {
-        if !em[k] && pdiags[k].length() > 0 {
-          let ds = pdiags[k]
-          let mut di = 0
-          while di < ds.length() {
-            out.push(ds[di])
-            di = di + 1
+      if group_rem_diags[gi] > 0 {
+        let topo_ord = group_topo_orders[gi]
+        let pdiags = group_pkg_diags[gi]
+        let em = group_emitted[gi]
+        let mut k = 0
+        while k < topo_ord.length() {
+          if !em[k] && pdiags[k].length() > 0 {
+            let ds = pdiags[k]
+            let mut di = 0
+            while di < ds.length() {
+              out.push(ds[di])
+              di = di + 1
+            }
+            em[k] = true
           }
-          em[k] = true
+          k = k + 1
         }
-        k = k + 1
       }
       gi = gi + 1
     }

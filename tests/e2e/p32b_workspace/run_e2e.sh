@@ -505,4 +505,174 @@ FIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_fix" "$PIONC" check --fix --jobs 4 --json
 printf '%s' "$FIX_OUT" | grep -q '"ok":true' || { echo "FAIL: check --fix --jobs 4 failed: $FIX_OUT" >&2; exit 1; }
 printf '%s' "$FIX_OUT" | grep -q '"fixed":1' || { echo "FAIL: check --fix --jobs 4 expected fixed=1: $FIX_OUT" >&2; exit 1; }
 
+# 6f. Cross-package E_PRIVATE_SYMBOL machine-applicable edits & --fix parity across
+# --jobs 1 vs --jobs 4 on both cold and warm caches.
+mk_priv_ws() {
+  local dst="$1"
+  mkdir -p "$dst/base/src" "$dst/c1/src" "$dst/c2/src"
+  cat > "$dst/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "c1", "c2"]
+EOF
+  cat > "$dst/base/pion.toml" <<'EOF'
+[package]
+name = "pbase"
+version = "0.1.0"
+EOF
+  cat > "$dst/base/src/lib.pion" <<'EOF'
+fn hidden() -> Int { 42 }
+pub fn visible() -> Int { hidden() }
+EOF
+  cat > "$dst/c1/pion.toml" <<'EOF'
+[package]
+name = "pc1"
+version = "0.1.0"
+
+[dependencies]
+pbase = { path = "../base" }
+EOF
+  cat > "$dst/c1/src/lib.pion" <<'EOF'
+import "pbase"
+pub fn use1() -> Int { pbase::hidden() }
+EOF
+  cat > "$dst/c2/pion.toml" <<'EOF'
+[package]
+name = "pc2"
+version = "0.1.0"
+
+[dependencies]
+pbase = { path = "../base" }
+EOF
+  cat > "$dst/c2/src/lib.pion" <<'EOF'
+import "pbase"
+pub fn use2() -> Int { pbase::hidden() }
+EOF
+}
+
+PRIV_WS="$TMP_DIR/priv_fix_ws"
+mk_priv_ws "$PRIV_WS"
+set +e
+PRIV_COLD_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j1" "$PIONC" check --jobs 1 --json "$PRIV_WS")"
+PRIV_COLD_J1_RC=$?
+PRIV_COLD_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j4" "$PIONC" check --jobs 4 --json "$PRIV_WS")"
+PRIV_COLD_J4_RC=$?
+# Warm cache: pbase is already cached in pc_priv_cold_j1 / pc_priv_cold_j4!
+PRIV_WARM_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j1" "$PIONC" check --jobs 1 --json "$PRIV_WS")"
+PRIV_WARM_J1_RC=$?
+PRIV_WARM_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j4" "$PIONC" check --jobs 4 --json "$PRIV_WS")"
+PRIV_WARM_J4_RC=$?
+set -e
+if [ "$PRIV_COLD_J1_RC" -eq 0 ] || [ "$PRIV_COLD_J4_RC" -eq 0 ] || [ "$PRIV_WARM_J1_RC" -eq 0 ] || [ "$PRIV_WARM_J4_RC" -eq 0 ]; then
+  echo "FAIL: cross-pkg private symbol check should fail" >&2
+  exit 1
+fi
+if [ "$PRIV_COLD_J1" != "$PRIV_COLD_J4" ] || [ "$PRIV_COLD_J1" != "$PRIV_WARM_J1" ] || [ "$PRIV_COLD_J1" != "$PRIV_WARM_J4" ]; then
+  echo "FAIL: cross-pkg E_PRIVATE_SYMBOL JSON diverged across jobs/cache" >&2
+  echo "cold j1: $PRIV_COLD_J1" >&2
+  echo "cold j4: $PRIV_COLD_J4" >&2
+  echo "warm j1: $PRIV_WARM_J1" >&2
+  echo "warm j4: $PRIV_WARM_J4" >&2
+  exit 1
+fi
+python3 - "$PRIV_COLD_J4" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+diags = d["diagnostics"]
+assert len(diags) == 2, diags
+for diag in diags:
+    assert diag["code"] == "E_PRIVATE_SYMBOL", diag
+    edits = diag.get("edits", [])
+    assert len(edits) == 1, f"missing cross-pkg edit: {diag}"
+    assert edits[0]["replacement"] == "pub ", edits
+    assert edits[0]["file"].endswith("lib.pion") and not edits[0]["file"].endswith(".pionstub"), edits
+PY
+
+PRIV_FIX_J1="$TMP_DIR/priv_fix_j1"
+PRIV_FIX_J4="$TMP_DIR/priv_fix_j4"
+mk_priv_ws "$PRIV_FIX_J1"
+mk_priv_ws "$PRIV_FIX_J4"
+PRIV_FIX_OUT_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j1" "$PIONC" check --fix --jobs 1 --json "$PRIV_FIX_J1")"
+PRIV_FIX_OUT_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j4" "$PIONC" check --fix --jobs 4 --json "$PRIV_FIX_J4")"
+printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 1 failed: $PRIV_FIX_OUT_J1" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 4 failed: $PRIV_FIX_OUT_J4" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 1 expected fixed=1: $PRIV_FIX_OUT_J1" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 4 expected fixed=1: $PRIV_FIX_OUT_J4" >&2; exit 1; }
+diff -u "$PRIV_FIX_J1/base/src/lib.pion" "$PRIV_FIX_J4/base/src/lib.pion" || { echo "FAIL: priv --fix patched file diverged between j1 and j4" >&2; exit 1; }
+
+# 6g. Filtered transitive dependency CLI slot ordering (`-p base -p ext ws/aa ext ws/bb`
+# emits `base` before `ext`; `-p bb -p ext ws/aa ext ws/bb` emits `ext` before `base`).
+FLT_WS="$TMP_DIR/flt_slot_ws"
+FLT_EXT="$TMP_DIR/flt_slot_ext"
+mkdir -p "$FLT_WS/base/src" "$FLT_WS/aa/src" "$FLT_WS/bb/src" "$FLT_EXT/src"
+cat > "$FLT_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "aa", "bb"]
+EOF
+cat > "$FLT_WS/base/pion.toml" <<'EOF'
+[package]
+name = "fbase"
+version = "0.1.0"
+EOF
+cat > "$FLT_WS/base/src/lib.pion" <<'EOF'
+pub fn fbase_bad() -> Int { "broken_fbase" }
+EOF
+cat > "$FLT_WS/aa/pion.toml" <<'EOF'
+[package]
+name = "faa"
+version = "0.1.0"
+
+[dependencies]
+fbase = { path = "../base" }
+EOF
+cat > "$FLT_WS/aa/src/lib.pion" <<'EOF'
+import "fbase"
+pub fn faa_ok() -> Int { fbase::fbase_bad() }
+EOF
+cat > "$FLT_WS/bb/pion.toml" <<'EOF'
+[package]
+name = "fbb"
+version = "0.1.0"
+
+[dependencies]
+fbase = { path = "../base" }
+EOF
+cat > "$FLT_WS/bb/src/lib.pion" <<'EOF'
+import "fbase"
+pub fn fbb_ok() -> Int { fbase::fbase_bad() }
+EOF
+cat > "$FLT_EXT/pion.toml" <<'EOF'
+[package]
+name = "fext"
+version = "0.1.0"
+EOF
+cat > "$FLT_EXT/src/lib.pion" <<'EOF'
+pub fn fext_bad() -> Int { "broken_fext" }
+EOF
+
+set +e
+FLT_SLOT_BASE="$(PION_CACHE_DIR="$TMP_DIR/pc_flt_slot" "$PIONC" check --jobs 4 -p fbase -p fext --json "$FLT_WS/aa" "$FLT_EXT" "$FLT_WS/bb")"
+FLT_SLOT_BASE_RC=$?
+FLT_SLOT_BB="$(PION_CACHE_DIR="$TMP_DIR/pc_flt_slot" "$PIONC" check --jobs 4 -p fbb -p fext --json "$FLT_WS/aa" "$FLT_EXT" "$FLT_WS/bb")"
+FLT_SLOT_BB_RC=$?
+set -e
+if [ "$FLT_SLOT_BASE_RC" -eq 0 ] || [ "$FLT_SLOT_BB_RC" -eq 0 ]; then
+  echo "FAIL: filtered transitive slot order check should fail" >&2
+  exit 1
+fi
+python3 - "$FLT_SLOT_BASE" "$FLT_SLOT_BB" <<'PY'
+import json, sys
+d_base = json.loads(sys.argv[1])
+files_base = [x["file"] for x in d_base["diagnostics"]]
+bi = [i for i, f in enumerate(files_base) if "/base/" in f or "\\base\\" in f]
+ei = [i for i, f in enumerate(files_base) if "flt_slot_ext" in f]
+assert len(bi) == 1 and len(ei) == 1 and bi[0] < ei[0], f"expected fbase before fext: {files_base}"
+
+d_bb = json.loads(sys.argv[2])
+files_bb = [x["file"] for x in d_bb["diagnostics"]]
+bi2 = [i for i, f in enumerate(files_bb) if "/base/" in f or "\\base\\" in f]
+ei2 = [i for i, f in enumerate(files_bb) if "flt_slot_ext" in f]
+assert len(bi2) == 1 and len(ei2) == 1 and ei2[0] < bi2[0], f"expected fext before fbase (reached via fbb): {files_bb}"
+PY
+
 echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
