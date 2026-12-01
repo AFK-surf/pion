@@ -37,6 +37,25 @@ usage: sh scripts/build-runtime.sh [--out-dir <dir>] [--rt-lib <path>] [--cli] [
 EOF
 }
 
+validate_output_file_arg() {
+  _opt="$1"
+  _val="$2"
+  if [ -z "$_val" ]; then
+    echo "error: $_opt path must not be empty" >&2
+    exit 2
+  fi
+  case "$_val" in
+    */|.|..|*/.|*/..)
+      echo "error: $_opt must point to a file, not a directory: $_val" >&2
+      exit 2
+      ;;
+  esac
+  if [ -d "$_val" ]; then
+    echo "error: $_opt points to an existing directory: $_val" >&2
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --out-dir)
@@ -150,33 +169,17 @@ if [ "$PRINT_FLAGS" -eq 1 ]; then
   exit 0
 fi
 
-TMP_OBJ_DIR=""
-RT_LIB_TMP=""
-CLI_LIB_TMP=""
-cleanup() {
-  if [ -n "$TMP_OBJ_DIR" ]; then
-    rm -rf "$TMP_OBJ_DIR"
-  fi
-  if [ -n "$RT_LIB_TMP" ]; then
-    rm -f "$RT_LIB_TMP"
-  fi
-  if [ -n "$CLI_LIB_TMP" ]; then
-    rm -f "$CLI_LIB_TMP"
-  fi
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
+PUBLISH_OBJ_DIR=""
 if [ -n "$OUT_DIR" ]; then
-  mkdir -p "$OUT_DIR"
-  OBJ_DIR="$OUT_DIR"
+  if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
+    echo "error: --out-dir exists and is not a directory: $OUT_DIR" >&2
+    exit 2
+  fi
+  PUBLISH_OBJ_DIR="$OUT_DIR"
   [ -n "$RT_LIB" ] || RT_LIB="$OUT_DIR/libpionrt.a"
   [ -n "$CLI_LIB" ] || CLI_LIB="$OUT_DIR/libpionrt_cli.a"
 elif [ -n "$RT_LIB" ] || [ -n "$CLI_LIB" ]; then
   # Custom archive path without --out-dir: keep the Pion source tree untouched.
-  TMP_OBJ_DIR="$(mktemp -d)"
-  OBJ_DIR="$TMP_OBJ_DIR"
   if [ -z "$RT_LIB" ]; then
     RT_LIB="$(dirname -- "$CLI_LIB")/libpionrt.a"
   fi
@@ -185,16 +188,52 @@ elif [ -n "$RT_LIB" ] || [ -n "$CLI_LIB" ]; then
   fi
 else
   OUT_DIR="$ROOT_DIR/out"
-  mkdir -p "$OUT_DIR"
-  OBJ_DIR="$OUT_DIR"
+  PUBLISH_OBJ_DIR="$OUT_DIR"
   RT_LIB="$OUT_DIR/libpionrt.a"
   CLI_LIB="$OUT_DIR/libpionrt_cli.a"
 fi
 
-mkdir -p "$(dirname -- "$RT_LIB")"
+validate_output_file_arg "--rt-lib" "$RT_LIB"
 if [ "$BUILD_CLI" -eq 1 ]; then
-  mkdir -p "$(dirname -- "$CLI_LIB")"
+  validate_output_file_arg "--cli-lib" "$CLI_LIB"
 fi
+
+RT_DIR_OUT="$(dirname -- "$RT_LIB")"
+mkdir -p "$RT_DIR_OUT"
+CANON_RT="$(CDPATH= cd -- "$RT_DIR_OUT" && pwd)/$(basename -- "$RT_LIB")"
+
+if [ "$BUILD_CLI" -eq 1 ]; then
+  CLI_DIR_OUT="$(dirname -- "$CLI_LIB")"
+  mkdir -p "$CLI_DIR_OUT"
+  CANON_CLI="$(CDPATH= cd -- "$CLI_DIR_OUT" && pwd)/$(basename -- "$CLI_LIB")"
+  if [ "$CANON_RT" = "$CANON_CLI" ]; then
+    echo "error: --rt-lib and --cli-lib must not resolve to the same path: $CANON_RT" >&2
+    exit 2
+  fi
+fi
+
+if [ -n "$PUBLISH_OBJ_DIR" ]; then
+  mkdir -p "$PUBLISH_OBJ_DIR"
+fi
+
+# Always compile and archive inside a private per-invocation temp directory so
+# concurrent builds sharing --out-dir never clobber each other's .o inputs, and
+# no destination file is modified until every compile and the size gate pass.
+WORK_DIR="$(mktemp -d)"
+RT_LIB_TMP=""
+CLI_LIB_TMP=""
+RT_OBJ_TMP=""
+CLI_OBJ_TMP=""
+cleanup() {
+  rm -rf "$WORK_DIR"
+  [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
+  [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
+  [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
+  [ -z "$CLI_OBJ_TMP" ] || rm -f "$CLI_OBJ_TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pion_ar() {
   if [ "$UNAME_S" = "Darwin" ]; then
@@ -204,7 +243,7 @@ pion_ar() {
   fi
 }
 
-RT_OBJ="$OBJ_DIR/pion_rt.o"
+RT_OBJ="$WORK_DIR/pion_rt.o"
 # shellcheck disable=SC2086
 "$CC" $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$RT_OBJ"
 
@@ -214,26 +253,55 @@ elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$RT_OBJ"
 fi
 
+# Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
+# headers are deterministic regardless of the caller's umask, while output files
+# still respect the caller's umask.
+chmod 0644 "$RT_OBJ"
+
 RT_LIB_TMP="${RT_LIB}.tmp.$$"
 rm -f "$RT_LIB_TMP"
 pion_ar "$RT_LIB_TMP" "$RT_OBJ"
-mv -f "$RT_LIB_TMP" "$RT_LIB"
-RT_LIB_TMP=""
 
-LIB_SIZE="$(wc -c < "$RT_LIB" | tr -d ' ')"
+LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
 if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge 65536 ]; then
   echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds 64 KB budget (65536 bytes)" >&2
   exit 1
 fi
 
+CLI_OBJ=""
 if [ "$BUILD_CLI" -eq 1 ]; then
-  CLI_OBJ="$OBJ_DIR/pion_cli.o"
+  CLI_OBJ="$WORK_DIR/pion_cli.o"
   # shellcheck disable=SC2086
   "$CC" $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
+  chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.tmp.$$"
   rm -f "$CLI_LIB_TMP"
   pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$CLI_OBJ"
+fi
+
+# Stage loose .o files for --out-dir callers before atomic publication.
+if [ -n "$PUBLISH_OBJ_DIR" ]; then
+  RT_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_rt.o.tmp.$$"
+  cat "$RT_OBJ" > "$RT_OBJ_TMP"
+  if [ "$BUILD_CLI" -eq 1 ]; then
+    CLI_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_cli.o.tmp.$$"
+    cat "$CLI_OBJ" > "$CLI_OBJ_TMP"
+  fi
+fi
+
+# All compiles and gates passed: atomically publish outputs.
+mv -f "$RT_LIB_TMP" "$RT_LIB"
+RT_LIB_TMP=""
+if [ "$BUILD_CLI" -eq 1 ]; then
   mv -f "$CLI_LIB_TMP" "$CLI_LIB"
   CLI_LIB_TMP=""
+fi
+if [ -n "$PUBLISH_OBJ_DIR" ]; then
+  mv -f "$RT_OBJ_TMP" "$PUBLISH_OBJ_DIR/pion_rt.o"
+  RT_OBJ_TMP=""
+  if [ "$BUILD_CLI" -eq 1 ]; then
+    mv -f "$CLI_OBJ_TMP" "$PUBLISH_OBJ_DIR/pion_cli.o"
+    CLI_OBJ_TMP=""
+  fi
 fi

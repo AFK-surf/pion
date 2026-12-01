@@ -12,13 +12,7 @@ if [ ! -x "$OUT_DIR/qbe" ]; then
   sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 fi
 if [ ! -f "$OUT_DIR/libpionrt.a" ]; then
-  "$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-  rm -f "$OUT_DIR/libpionrt.a"
-  if [ "$(uname -s)" = "Darwin" ]; then
-    ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
-  else
-    ar rcsD "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
-  fi
+  CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR"
 fi
 export PION_QBE="$OUT_DIR/qbe"
 export PION_RT_LIB="$OUT_DIR/libpionrt.a"

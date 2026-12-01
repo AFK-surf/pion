@@ -51,8 +51,7 @@ CC_BIN="${CC:-cc}"
 if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
   RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
   if [ ! -f "$RT_LIB" ]; then
-    "$CC_BIN" -std=c11 -O2 -fPIC -fno-asynchronous-unwind-tables -c "$ROOT_DIR/runtime/pion_rt.c" -o "$TMP_DIR/pion_rt.o"
-    ar rcs "$TMP_DIR/libpionrt.a" "$TMP_DIR/pion_rt.o"
+    CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$TMP_DIR/libpionrt.a"
     RT_LIB="$TMP_DIR/libpionrt.a"
   fi
   "$PIONC" build --release --emit-asm "$TMP_DIR/p32c.s" -o "$TMP_DIR/p32c_dummy" "$SRC"
