@@ -2816,7 +2816,12 @@ fn drv_exec_file_task(world : World, idx : Int, task : DrvFileTask) -> DrvFileTa
       let res : Array[DrvFmtResult] = []
       let mut i = 0
       while i < paths.length() {
-        res.push(drv_fmt_one_file(world, paths[i], idxs[i], check_only))
+        let item = drv_fmt_one_file(world, paths[i], idxs[i], check_only)
+        let failed = item.status == 2
+        res.push(item)
+        if failed {
+          break
+        }
         i = i + 1
       }
       DrvFileTaskOut::{ idx: idx, text: "", fmt_results: res.to_imm() }
@@ -2825,9 +2830,23 @@ fn drv_exec_file_task(world : World, idx : Int, task : DrvFileTask) -> DrvFileTa
 }
 
 ///|
+fn drv_file_task_out_failed(item : DrvFileTaskOut) -> Bool {
+  let fres = item.fmt_results
+  let mut i = 0
+  while i < fres.length() {
+    if fres[i].status == 2 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 /// Shared work-stealing native OS thread pool for ordered file-level tasks
-/// (`prehash`, `fmt`, etc.). Executes inline when `n <= 1 || jobs <= 1` and
-/// always returns results in deterministic input index order.
+/// (`prehash`, `fmt`, etc.). Executes inline when `n <= 1 || jobs <= 1` (stopping
+/// immediately on the first file error in single-worker mode) and always returns
+/// results in deterministic input index order.
 fn drv_parallel_file_tasks(
   world : World,
   tasks : Array[DrvFileTask],
@@ -2848,7 +2867,11 @@ fn drv_parallel_file_tasks(
   if n == 1 || jobs <= 1 {
     let mut i = 0
     while i < n {
-      out[i] = drv_exec_file_task(world, i, tasks[i])
+      let res = drv_exec_file_task(world, i, tasks[i])
+      out[i] = res
+      if drv_file_task_out_failed(res) {
+        break
+      }
       i = i + 1
     }
     return out
@@ -18973,20 +18996,22 @@ fn drv_run_ws_tests_collect_loaded(
   filter : String,
   cli_libs : Array[String],
   explicit_member_dirs : Array[String],
+  slot_indices : Array[Int],
+  slot_member_canons : Array[String],
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
-  already_tested_canon : Map[String, Bool],
   no_deps : Bool,
   jobs : Int,
   isolate : Bool,
   active_target : String,
   release : Bool,
   out_tested : Array[String],
-  out_tested_owners : Array[String],
+  out_tested_slots : Array[Int],
+  out_pkg_test_start : Array[Int],
+  out_pkg_test_len : Array[Int],
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
-  out_test_pkg_pos : Array[Int],
 ) -> Result[Int, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let t_start = clock_now_ms(world)
@@ -19017,6 +19042,53 @@ fn drv_run_ws_tests_collect_loaded(
   }
   let trans = drv_trans_deps(nodes, topo.order)
 
+  let canon_to_node : Map[String, Int] = Map([])
+  let node_first_slot : Array[Int] = []
+  ni = 0
+  while ni < nodes.length() {
+    canon_to_node.set(drv_canon_dir(world, nodes[ni].dir), ni)
+    node_first_slot.push(-1)
+    ni = ni + 1
+  }
+  let reach_deps = only_pkgs.length() > 0 || !no_deps
+  let mut sk = 0
+  while sk < slot_indices.length() {
+    let sli = slot_indices[sk]
+    let mc = slot_member_canons[sk]
+    if mc.length() == 0 {
+      ni = 0
+      while ni < nodes.length() {
+        if node_first_slot[ni] < 0 {
+          node_first_slot[ni] = sli
+        }
+        ni = ni + 1
+      }
+    } else {
+      match canon_to_node.get(mc) {
+        Some(root_ni) => {
+          if node_first_slot[root_ni] < 0 {
+            node_first_slot[root_ni] = sli
+          }
+          if reach_deps {
+            let tk = node_to_topo[root_ni]
+            let td = trans.topo[tk]
+            let mut u = 0
+            while u < td.length() {
+              let dep_ni = topo.order[td[u]]
+              if node_first_slot[dep_ni] < 0 {
+                node_first_slot[dep_ni] = sli
+              }
+              u = u + 1
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    sk = sk + 1
+  }
+  let fallback_slot = if slot_indices.length() > 0 { slot_indices[0] } else { 0 }
+
   let only_set : Map[String, Bool] = Map([])
   let mut opi = 0
   while opi < only_pkgs.length() {
@@ -19031,24 +19103,16 @@ fn drv_run_ws_tests_collect_loaded(
   }
 
   let raw_selected : Array[Int] = []
-  let raw_owners : Array[String] = []
   let mut deps_skipped = 0
   if only_pkgs.length() > 0 {
     ni = 0
     while ni < nodes.length() {
       if drv_pkg_matches_name_set(nodes[ni], only_set) {
         raw_selected.push(ni)
-        raw_owners.push(drv_canon_dir(world, nodes[ni].dir))
       }
       ni = ni + 1
     }
   } else if explicit_member_dirs.length() > 0 {
-    let canon_to_node : Map[String, Int] = Map([])
-    ni = 0
-    while ni < nodes.length() {
-      canon_to_node.set(drv_canon_dir(world, nodes[ni].dir), ni)
-      ni = ni + 1
-    }
     let sel_seen : Map[Int, Bool] = Map([])
     let explicit_nodes : Array[Int] = []
     let mut edi = 0
@@ -19061,7 +19125,6 @@ fn drv_run_ws_tests_collect_loaded(
             if !sel_seen.contains(idx) {
               sel_seen.set(idx, true)
               raw_selected.push(idx)
-              raw_owners.push(edir)
             }
           } else {
             let tk = node_to_topo[idx]
@@ -19073,14 +19136,12 @@ fn drv_run_ws_tests_collect_loaded(
                 !sel_seen.contains(dep_ni) {
                 sel_seen.set(dep_ni, true)
                 raw_selected.push(dep_ni)
-                raw_owners.push(edir)
               }
               u = u + 1
             }
             if !sel_seen.contains(idx) {
               sel_seen.set(idx, true)
               raw_selected.push(idx)
-              raw_owners.push(edir)
             }
           }
         }
@@ -19151,28 +19212,24 @@ fn drv_run_ws_tests_collect_loaded(
         let node_abs = drv_canon_dir(world, nodes[ni].dir)
         if no_deps_dirs.contains(node_abs) {
           raw_selected.push(ni)
-          raw_owners.push("")
         } else if local {
           deps_skipped = deps_skipped + 1
         }
       } else if local {
         raw_selected.push(ni)
-        raw_owners.push("")
       }
       ni = ni + 1
     }
   }
   let selected : Array[Int] = []
-  let selected_owners : Array[String] = []
+  let selected_slots : Array[Int] = []
   let mut ri = 0
   while ri < raw_selected.length() {
     let idx = raw_selected[ri]
-    let pcanon = drv_canon_dir(world, nodes[idx].dir)
-    if (excl_set.length() == 0 || !drv_pkg_matches_name_set(nodes[idx], excl_set)) &&
-      !already_tested_canon.contains(pcanon) {
-      already_tested_canon.set(pcanon, true)
+    if excl_set.length() == 0 || !drv_pkg_matches_name_set(nodes[idx], excl_set) {
       selected.push(idx)
-      selected_owners.push(raw_owners[ri])
+      let os = node_first_slot[idx]
+      selected_slots.push(if os >= 0 { os } else { fallback_slot })
     }
     ri = ri + 1
   }
@@ -19308,13 +19365,12 @@ fn drv_run_ws_tests_collect_loaded(
       }
       cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
       cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-      let pkg_pos = out_tested.length()
       out_tested.push(node.declared_name)
-      out_tested_owners.push(selected_owners[si])
+      out_tested_slots.push(selected_slots[si])
+      let before_n = out_pkgs.length()
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       if run_idx.length() > 0 {
-        let before_n = out_pkgs.length()
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(test_res.ssa, ns_prefix))
@@ -19335,15 +19391,11 @@ fn drv_run_ws_tests_collect_loaded(
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
-          Ok(_) => {
-            let mut pk = before_n
-            while pk < out_pkgs.length() {
-              out_test_pkg_pos.push(pkg_pos)
-              pk = pk + 1
-            }
-          }
+          Ok(_) => ()
         }
       }
+      out_pkg_test_start.push(before_n)
+      out_pkg_test_len.push(out_pkgs.length() - before_n)
       si = si + 1
     }
     drv_cas_post_run_evict(world, cache_dir, pin, [])
@@ -20185,18 +20237,24 @@ fn drv_run_ws_tests_collect_loaded(
     }
   }
   let test_jobs : Array[DrvTestJob] = []
-  let job_pkg_pos : Array[Int] = []
+  let base_tests = out_pkgs.length()
+  let mut cursor = base_tests
   si = 0
   while si < nsel {
-    let pkg_pos = out_tested.length()
     out_tested.push(nodes[selected[si]].declared_name)
-    out_tested_owners.push(selected_owners[si])
+    out_tested_slots.push(selected_slots[si])
     match job_slots[si] {
       Some(job) => {
+        let cnt = job.run_idx.length()
+        out_pkg_test_start.push(cursor)
+        out_pkg_test_len.push(cnt)
+        cursor = cursor + cnt
         test_jobs.push(job)
-        job_pkg_pos.push(pkg_pos)
       }
-      None => ()
+      None => {
+        out_pkg_test_start.push(cursor)
+        out_pkg_test_len.push(0)
+      }
     }
     si = si + 1
   }
@@ -20207,17 +20265,6 @@ fn drv_run_ws_tests_collect_loaded(
       return Err(e)
     }
     Ok(_) => ()
-  }
-  let mut ji_pos = 0
-  while ji_pos < test_jobs.length() {
-    let cnt = test_jobs[ji_pos].run_idx.length()
-    let ppos = job_pkg_pos[ji_pos]
-    let mut rk = 0
-    while rk < cnt {
-      out_test_pkg_pos.push(ppos)
-      rk = rk + 1
-    }
-    ji_pos = ji_pos + 1
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
   if trace {
@@ -20241,22 +20288,13 @@ fn drv_run_ws_tests_collect_loaded(
 ///|
 struct DrvTestDirGroup {
   root_dir : String
+  root_canon : String
   mut all_members : Bool
   explicit_root_dirs : Array[String]
   explicit_member_dirs : Array[String]
   explicit_seen : Map[String, Bool]
-}
-
-///|
-struct DrvTestCliSlot {
-  group_idx : Int
-  member_canon : String
-}
-
-///|
-struct DrvTestGroupPlan {
-  groups : Array[DrvTestDirGroup]
-  slots : Array[DrvTestCliSlot]
+  slot_indices : Array[Int]
+  slot_member_canons : Array[String]
 }
 
 ///|
@@ -20280,14 +20318,18 @@ fn drv_dir_is_workspace_root(world : World, dir : String) -> Bool {
 /// directories belonging to the same enclosing `[workspace]` coalesce into a
 /// single workspace load (restricted to those explicit members' dependency
 /// closures), parallel DAG build, and unified test worker pool while recording
-/// original CLI target slots for order-preserving reporting.
+/// original CLI slot indices for O(S+P+T) order-preserving reporting.
+/// When `merge_non_adjacent` is false (human-readable mode where live test
+/// stdout streams directly), only contiguous same-workspace runs are merged so
+/// interleaved cross-workspace invocations preserve both exact CLI order and
+/// live stdout without buffering.
 fn drv_group_test_manifest_dirs(
   world : World,
   manifest_dirs : Array[String],
   coalesce_enclosing : Bool,
-) -> DrvTestGroupPlan {
+  merge_non_adjacent : Bool,
+) -> Array[DrvTestDirGroup] {
   let groups : Array[DrvTestDirGroup] = []
-  let slots : Array[DrvTestCliSlot] = []
   let by_root_canon : Map[String, Int] = Map([])
   let mut i = 0
   while i < manifest_dirs.length() {
@@ -20307,48 +20349,57 @@ fn drv_group_test_manifest_dirs(
         None => ()
       }
     }
-    match by_root_canon.get(rcanon) {
-      Some(gi) => {
-        let g = groups[gi]
-        if is_full_root {
-          g.all_members = true
-          slots.push(DrvTestCliSlot::{ group_idx: gi, member_canon: "" })
-        } else {
-          if !g.all_members && !g.explicit_seen.contains(member_canon) {
-            g.explicit_seen.set(member_canon, true)
-            g.explicit_root_dirs.push(dir)
-            g.explicit_member_dirs.push(member_canon)
-          }
-          slots.push(DrvTestCliSlot::{ group_idx: gi, member_canon: member_canon })
-        }
+    let mut existing_gi = -1
+    if merge_non_adjacent {
+      match by_root_canon.get(rcanon) {
+        Some(gi) => existing_gi = gi
+        None => ()
       }
-      None => {
-        let gi = groups.length()
-        let eseen : Map[String, Bool] = Map([])
-        let eroot : Array[String] = []
-        let edirs : Array[String] = []
-        if !is_full_root {
-          eseen.set(member_canon, true)
-          eroot.push(dir)
-          edirs.push(member_canon)
+    } else if groups.length() > 0 && groups[groups.length() - 1].root_canon == rcanon {
+      existing_gi = groups.length() - 1
+    }
+    if existing_gi >= 0 {
+      let g = groups[existing_gi]
+      if is_full_root {
+        g.all_members = true
+        g.slot_indices.push(i)
+        g.slot_member_canons.push("")
+      } else {
+        if !g.all_members && !g.explicit_seen.contains(member_canon) {
+          g.explicit_seen.set(member_canon, true)
+          g.explicit_root_dirs.push(dir)
+          g.explicit_member_dirs.push(member_canon)
         }
+        g.slot_indices.push(i)
+        g.slot_member_canons.push(member_canon)
+      }
+    } else {
+      let gi = groups.length()
+      let eseen : Map[String, Bool] = Map([])
+      let eroot : Array[String] = []
+      let edirs : Array[String] = []
+      if !is_full_root {
+        eseen.set(member_canon, true)
+        eroot.push(dir)
+        edirs.push(member_canon)
+      }
+      if merge_non_adjacent {
         by_root_canon.set(rcanon, gi)
-        groups.push(DrvTestDirGroup::{
-          root_dir: rdir,
-          all_members: is_full_root,
-          explicit_root_dirs: eroot,
-          explicit_member_dirs: edirs,
-          explicit_seen: eseen,
-        })
-        slots.push(DrvTestCliSlot::{
-          group_idx: gi,
-          member_canon: if is_full_root { "" } else { member_canon },
-        })
       }
+      groups.push(DrvTestDirGroup::{
+        root_dir: rdir,
+        root_canon: rcanon,
+        all_members: is_full_root,
+        explicit_root_dirs: eroot,
+        explicit_member_dirs: edirs,
+        explicit_seen: eseen,
+        slot_indices: [i],
+        slot_member_canons: [if is_full_root { "" } else { member_canon }],
+      })
     }
     i = i + 1
   }
-  DrvTestGroupPlan::{ groups: groups, slots: slots }
+  groups
 }
 
 ///|
@@ -20416,9 +20467,10 @@ fn drv_run_ws_tests_loaded(
   filter : String,
   cli_libs : Array[String],
   explicit_member_dirs : Array[String],
+  slot_indices : Array[Int],
+  slot_member_canons : Array[String],
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
-  already_tested_canon : Map[String, Bool],
   no_deps : Bool,
   jobs : Int,
   isolate : Bool,
@@ -20426,11 +20478,12 @@ fn drv_run_ws_tests_loaded(
   release : Bool,
 ) -> Int {
   let tested : Array[String] = []
-  let tested_owners : Array[String] = []
+  let tested_slots : Array[Int] = []
+  let pkg_test_start : Array[Int] = []
+  let pkg_test_len : Array[Int] = []
   let out_pkgs : Array[String] = []
   let out_names : Array[String] = []
   let out_oks : Array[Bool] = []
-  let out_test_pkg_pos : Array[Int] = []
   let deps_skipped = match drv_run_ws_tests_collect_loaded(
     world,
     ws,
@@ -20440,20 +20493,22 @@ fn drv_run_ws_tests_loaded(
     filter,
     cli_libs,
     explicit_member_dirs,
+    slot_indices,
+    slot_member_canons,
     only_pkgs,
     exclude_pkgs,
-    already_tested_canon,
     no_deps,
     jobs,
     isolate,
     active_target,
     release,
     tested,
-    tested_owners,
+    tested_slots,
+    pkg_test_start,
+    pkg_test_len,
     out_pkgs,
     out_names,
     out_oks,
-    out_test_pkg_pos,
   ) {
     Err(msg) => return drv_test_fail(world, as_json, msg)
     Ok(ds) => ds
@@ -20555,9 +20610,12 @@ fn drv_run_tests_cmd(
   if n_manifest == targets.length() {
     let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
     let coalesce_enclosing = manifest_dirs.length() > 1
-    let plan = drv_group_test_manifest_dirs(world, manifest_dirs, coalesce_enclosing)
-    let groups = plan.groups
-    let slots = plan.slots
+    let groups = drv_group_test_manifest_dirs(
+      world,
+      manifest_dirs,
+      coalesce_enclosing,
+      as_json,
+    )
     let ws_loads : Array[DrvWsLoad] = []
     let ws_load_mss : Array[Int64] = []
     let mut gi = 0
@@ -20598,7 +20656,6 @@ fn drv_run_tests_cmd(
       Err(msg) => return drv_test_fail(world, as_json, msg)
       Ok(_) => ()
     }
-    let already_tested_canon : Map[String, Bool] = Map([])
     if groups.length() == 1 {
       let g = groups[0]
       let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
@@ -20611,9 +20668,10 @@ fn drv_run_tests_cmd(
         filter,
         cli_libs,
         edirs,
+        g.slot_indices,
+        g.slot_member_canons,
         only_pkgs,
         exclude_pkgs,
-        already_tested_canon,
         no_deps,
         jobs,
         isolate,
@@ -20621,23 +20679,57 @@ fn drv_run_tests_cmd(
         release,
       )
     }
+    if !as_json {
+      let mut overall_rc = 0
+      gi = 0
+      while gi < groups.length() {
+        let g = groups[gi]
+        let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+        let rc = drv_run_ws_tests_loaded(
+          world,
+          ws_loads[gi],
+          g.root_dir,
+          ws_load_mss[gi],
+          false,
+          filter,
+          cli_libs,
+          edirs,
+          g.slot_indices,
+          g.slot_member_canons,
+          only_pkgs,
+          exclude_pkgs,
+          no_deps,
+          jobs,
+          isolate,
+          active_target,
+          release,
+        )
+        if rc != 0 {
+          overall_rc = rc
+        }
+        gi = gi + 1
+      }
+      return overall_rc
+    }
     let g_tested_all : Array[Array[String]] = []
-    let g_owners_all : Array[Array[String]] = []
+    let g_slots_all : Array[Array[Int]] = []
+    let g_starts_all : Array[Array[Int]] = []
+    let g_lens_all : Array[Array[Int]] = []
     let g_pkgs_all : Array[Array[String]] = []
     let g_names_all : Array[Array[String]] = []
     let g_oks_all : Array[Array[Bool]] = []
-    let g_pos_all : Array[Array[Int]] = []
     let mut total_deps_skipped = 0
     gi = 0
     while gi < groups.length() {
       let g = groups[gi]
       let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
       let gt : Array[String] = []
-      let go : Array[String] = []
+      let gsl : Array[Int] = []
+      let gst : Array[Int] = []
+      let gln : Array[Int] = []
       let gp : Array[String] = []
       let gn : Array[String] = []
       let gok : Array[Bool] = []
-      let gpos : Array[Int] = []
       match drv_run_ws_tests_collect_loaded(
         world,
         ws_loads[gi],
@@ -20647,132 +20739,107 @@ fn drv_run_tests_cmd(
         filter,
         cli_libs,
         edirs,
+        g.slot_indices,
+        g.slot_member_canons,
         only_pkgs,
         exclude_pkgs,
-        already_tested_canon,
         no_deps,
         jobs,
         isolate,
         active_target,
         release,
         gt,
-        go,
+        gsl,
+        gst,
+        gln,
         gp,
         gn,
         gok,
-        gpos,
       ) {
-        Err(msg) => return drv_test_fail(world, as_json, msg)
+        Err(msg) => return drv_test_fail(world, true, msg)
         Ok(ds) => total_deps_skipped = total_deps_skipped + ds
       }
       g_tested_all.push(gt)
-      g_owners_all.push(go)
+      g_slots_all.push(gsl)
+      g_starts_all.push(gst)
+      g_lens_all.push(gln)
       g_pkgs_all.push(gp)
       g_names_all.push(gn)
       g_oks_all.push(gok)
-      g_pos_all.push(gpos)
       gi = gi + 1
     }
-    // Reassemble results in original CLI target slot order across workspaces.
-    let emitted : Array[Array[Bool]] = []
+    // O(S + P + T) reassembly in original CLI target slot order across workspaces.
+    let n_slots = manifest_dirs.length()
+    let slot_gs : Array[Array[Int]] = []
+    let slot_ps : Array[Array[Int]] = []
+    let mut si = 0
+    while si < n_slots {
+      slot_gs.push([])
+      slot_ps.push([])
+      si = si + 1
+    }
     gi = 0
     while gi < groups.length() {
-      let flags : Array[Bool] = []
+      let gsl = g_slots_all[gi]
       let mut pi = 0
-      while pi < g_tested_all[gi].length() {
-        flags.push(false)
+      while pi < gsl.length() {
+        let mut sidx = gsl[pi]
+        if sidx < 0 || sidx >= n_slots {
+          sidx = n_slots - 1
+        }
+        slot_gs[sidx].push(gi)
+        slot_ps[sidx].push(pi)
         pi = pi + 1
       }
-      emitted.push(flags)
       gi = gi + 1
     }
     let all_tested : Array[String] = []
     let all_pkgs : Array[String] = []
     let all_names : Array[String] = []
     let all_oks : Array[Bool] = []
-    let emit_pkg = fn(gidx : Int, pidx : Int) -> Unit {
-      if emitted[gidx][pidx] {
-        return
-      }
-      emitted[gidx][pidx] = true
-      all_tested.push(g_tested_all[gidx][pidx])
-      let gp = g_pkgs_all[gidx]
-      let gn = g_names_all[gidx]
-      let gok = g_oks_all[gidx]
-      let gpos = g_pos_all[gidx]
-      let mut k = 0
-      while k < gp.length() {
-        if gpos[k] == pidx {
+    si = 0
+    while si < n_slots {
+      let sgs = slot_gs[si]
+      let sps = slot_ps[si]
+      let mut bi = 0
+      while bi < sgs.length() {
+        let gidx = sgs[bi]
+        let pidx = sps[bi]
+        all_tested.push(g_tested_all[gidx][pidx])
+        let start = g_starts_all[gidx][pidx]
+        let end = start + g_lens_all[gidx][pidx]
+        let gp = g_pkgs_all[gidx]
+        let gn = g_names_all[gidx]
+        let gok = g_oks_all[gidx]
+        let mut k = start
+        while k < end {
           all_pkgs.push(gp[k])
           all_names.push(gn[k])
           all_oks.push(gok[k])
-          if !as_json {
-            let shown = if gp[k].length() > 0 {
-              gp[k] + "::" + gn[k]
-            } else {
-              gn[k]
-            }
-            io_println(world, "test " + shown + " ... " + (if gok[k] { "ok" } else { "FAILED" }))
-          }
+          k = k + 1
         }
-        k = k + 1
+        bi = bi + 1
       }
+      si = si + 1
     }
-    let mut sli = 0
-    while sli < slots.length() {
-      let sl = slots[sli]
-      let gidx = sl.group_idx
-      let gt_len = g_tested_all[gidx].length()
-      let mut pi = 0
-      while pi < gt_len {
-        if !emitted[gidx][pi] {
-          if sl.member_canon.length() == 0 || g_owners_all[gidx][pi] == sl.member_canon {
-            emit_pkg(gidx, pi)
-          }
-        }
-        pi = pi + 1
+    io_println(
+      world,
+      format_workspace_test_report_json(
+        all_tested,
+        all_pkgs,
+        all_names,
+        all_oks,
+        total_deps_skipped,
+      ),
+    )
+    let mut fi = 0
+    while fi < all_oks.length() {
+      if !all_oks[fi] {
+        return 1
       }
-      sli = sli + 1
+      fi = fi + 1
     }
-    gi = 0
-    while gi < groups.length() {
-      let mut pi = 0
-      while pi < g_tested_all[gi].length() {
-        emit_pkg(gi, pi)
-        pi = pi + 1
-      }
-      gi = gi + 1
-    }
-    if as_json {
-      io_println(
-        world,
-        format_workspace_test_report_json(
-          all_tested,
-          all_pkgs,
-          all_names,
-          all_oks,
-          total_deps_skipped,
-        ),
-      )
-      let mut fi = 0
-      while fi < all_oks.length() {
-        if !all_oks[fi] {
-          return 1
-        }
-        fi = fi + 1
-      }
-      return 0
-    }
-    let rc = drv_print_test_summary(world, all_oks)
-    if total_deps_skipped > 0 {
-      io_println(
-        world,
-        "note: skipped " +
-        total_deps_skipped.to_string() +
-        " local path dependency package(s); pass --deps to also test them",
-      )
-    }
-    return rc
+    return 0
   }
   if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
