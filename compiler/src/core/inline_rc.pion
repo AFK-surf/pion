@@ -199,6 +199,24 @@ fn irc_is_static_immortal_hdr(sym : String) -> Bool {
 }
 
 ///|
+/// Zero-allocation slice equivalent of `irc_is_static_immortal_hdr(s.slice(start, end))`.
+fn irc_is_static_immortal_hdr_slice(s : String, start : Int, end : Int) -> Bool {
+  let len = end - start
+  if len < 14 || s.code_unit_at(start) != 36 {
+    return false
+  }
+  if len == 14 && irc_slice_starts_with(s, start, end, "$pion_none_hdr") {
+    return true
+  }
+  if !irc_slice_starts_with(s, end - 4, end, "_hdr") {
+    return false
+  }
+  irc_slice_starts_with(s, start, end, "$pion_str_") ||
+  irc_slice_starts_with(s, start, end, "$pion_enum_") ||
+  irc_slice_starts_with(s, start, end, "$__pion_clo_env_")
+}
+
+///|
 fn irc_is_immortal_arg(arg : String, immortal_regs : Map[String, Bool]) -> Bool {
   match immortal_regs.get(arg) {
     Some(b) => b
@@ -1438,9 +1456,9 @@ fn irc_is_trap_block_code(
   b_start : Int,
   b_end : Int,
   safe_load_addrs : Map[String, Bool],
+  empty_blk : Map[String, Int],
   allow_safe_load : Bool,
 ) -> Bool {
-  let empty_blk : Map[String, Int] = Map::new()
   let mut last_idx = -1
   let mut i = b_end - 1
   while i >= b_start {
@@ -1487,7 +1505,8 @@ struct IrcCfg {
   term_cond : Array[String]
   term_b1 : Array[Int]
   term_b2 : Array[Int]
-  succs : Array[Array[Int]]
+  succ_off : Array[Int]
+  succ_dst : Array[Int]
   disable_cfg : Bool
 }
 
@@ -1503,7 +1522,7 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
   let est_blk = n / 12 + 4
   let blk_starts : Array[Int] = Array::with_capacity(est_blk)
   let blk_ends : Array[Int] = Array::with_capacity(est_blk)
-  let label_to_blk : Map[String, Int] = Map::new()
+  let label_to_blk : Map[String, Int] = Map::with_capacity(est_blk)
   let has_phi : Array[Bool] = Array::with_capacity(est_blk)
   let mut disable_cfg = false
   let mut cur_start = -1
@@ -1548,8 +1567,9 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
   let term_cond : Array[String] = Array::make(nblk, "")
   let term_b1 : Array[Int] = Array::make(nblk, -1)
   let term_b2 : Array[Int] = Array::make(nblk, -1)
-  let succs : Array[Array[Int]] = Array::with_capacity(nblk)
-  let empty_succs : Array[Int] = []
+  let succ_off : Array[Int] = Array::with_capacity(nblk + 1)
+  let succ_dst : Array[Int] = Array::with_capacity(nblk * 2)
+  succ_off.push(0)
   let mut bi = 0
   while bi < nblk {
     let bs = blk_starts[bi]
@@ -1570,7 +1590,6 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
     if last_i >= 0 {
       if lt == "hlt" || lt == "ret" || irc_has_kw_sep(lt, "ret") {
         term_kind[bi] = 0
-        succs.push(empty_succs)
       } else {
         let jtgt = irc_parse_jmp_target(lt)
         if jtgt.length() > 0 {
@@ -1579,48 +1598,30 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             Some(tb) => {
               term_b1[bi] = tb
               pred_count[tb] = pred_count[tb] + 1
-              succs.push([tb])
+              succ_dst.push(tb)
             }
-            None => {
-              disable_cfg = true
-              succs.push(empty_succs)
-            }
+            None => disable_cfg = true
           }
         } else {
           let (jcond, t1, t2) = irc_parse_jnz_full(lt)
           if t1.length() > 0 && t2.length() > 0 {
             term_kind[bi] = 2
             term_cond[bi] = jcond
-            let mut has1 = false
-            let mut tb1_v = -1
             match label_to_blk.get(t1) {
               Some(tb1) => {
                 term_b1[bi] = tb1
                 pred_count[tb1] = pred_count[tb1] + 1
-                has1 = true
-                tb1_v = tb1
+                succ_dst.push(tb1)
               }
               None => disable_cfg = true
             }
-            let mut has2 = false
-            let mut tb2_v = -1
             match label_to_blk.get(t2) {
               Some(tb2) => {
                 term_b2[bi] = tb2
                 pred_count[tb2] = pred_count[tb2] + 1
-                has2 = true
-                tb2_v = tb2
+                succ_dst.push(tb2)
               }
               None => disable_cfg = true
-            }
-            if has1 && has2 {
-              succs.push([tb1_v, tb2_v])
-            } else if has1 {
-              succs.push([tb1_v])
-            } else if has2 {
-              succs.push([tb2_v])
-            } else {
-              succs.push(empty_succs)
             }
           } else if irc_has_kw_sep(lt, "jtbl") {
             term_kind[bi] = 3
@@ -1628,19 +1629,17 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             if jtgts.length() == 0 {
               disable_cfg = true
             }
-            let j_arr : Array[Int] = Array::with_capacity(jtgts.length())
             let mut ji = 0
             while ji < jtgts.length() {
               match label_to_blk.get(jtgts[ji]) {
                 Some(tb) => {
                   pred_count[tb] = pred_count[tb] + 1
-                  j_arr.push(tb)
+                  succ_dst.push(tb)
                 }
                 None => disable_cfg = true
               }
               ji = ji + 1
             }
-            succs.push(j_arr)
           } else {
             // Fallthrough or unknown terminator: conservatively record any `@label`
             // targets plus fallthrough to `bi + 1`, and disable CFG-guided opts
@@ -1653,13 +1652,12 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
               irc_has_kw_sep(lt, "jtbl") {
               disable_cfg = true
             }
-            let f_arr : Array[Int] = Array::with_capacity(unk_lbls.length() + 1)
             let mut ui = 0
             while ui < unk_lbls.length() {
               match label_to_blk.get(unk_lbls[ui]) {
                 Some(tb) => {
                   pred_count[tb] = pred_count[tb] + 1
-                  f_arr.push(tb)
+                  succ_dst.push(tb)
                 }
                 None => ()
               }
@@ -1667,18 +1665,16 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             }
             if bi + 1 < nblk {
               pred_count[bi + 1] = pred_count[bi + 1] + 1
-              f_arr.push(bi + 1)
+              succ_dst.push(bi + 1)
             }
-            succs.push(f_arr)
           }
         }
       }
     } else if bi + 1 < nblk {
       pred_count[bi + 1] = pred_count[bi + 1] + 1
-      succs.push([bi + 1])
-    } else {
-      succs.push(empty_succs)
+      succ_dst.push(bi + 1)
     }
+    succ_off.push(succ_dst.length())
     bi = bi + 1
   }
   IrcCfg::{
@@ -1691,7 +1687,8 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
     term_cond: term_cond,
     term_b1: term_b1,
     term_b2: term_b2,
-    succs: succs,
+    succ_off: succ_off,
+    succ_dst: succ_dst,
     disable_cfg: disable_cfg,
   }
 }
@@ -1744,12 +1741,14 @@ fn irc_new_inner_scratch(nblk : Int) -> IrcInnerScratch {
 /// allowing Tarjan SCC to be skipped completely.
 fn irc_cfg_is_strictly_forward(cfg : IrcCfg) -> Bool {
   let nblk = cfg.blk_starts.length()
+  let succ_off = cfg.succ_off
+  let succ_dst = cfg.succ_dst
   let mut bi = 0
   while bi < nblk {
-    let adj = cfg.succs[bi]
-    let mut ei = 0
-    while ei < adj.length() {
-      if adj[ei] <= bi {
+    let mut ei = succ_off[bi]
+    let e_end = succ_off[bi + 1]
+    while ei < e_end {
+      if succ_dst[ei] <= bi {
         return false
       }
       ei = ei + 1
@@ -1768,14 +1767,16 @@ fn irc_compute_forward_reachable(cfg : IrcCfg) -> Array[Bool] {
   if nblk == 0 {
     return reach
   }
+  let succ_off = cfg.succ_off
+  let succ_dst = cfg.succ_dst
   reach[0] = true
   let mut bi = 0
   while bi < nblk {
     if reach[bi] {
-      let adj = cfg.succs[bi]
-      let mut ei = 0
-      while ei < adj.length() {
-        reach[adj[ei]] = true
+      let mut ei = succ_off[bi]
+      let e_end = succ_off[bi + 1]
+      while ei < e_end {
+        reach[succ_dst[ei]] = true
         ei = ei + 1
       }
     }
@@ -1834,14 +1835,16 @@ fn irc_mark_compact_inner_loops_code(
     si = si + 1
   }
   let cand_hdrs : Array[Int] = []
+  let succ_off = cfg.succ_off
+  let succ_dst = cfg.succ_dst
   si = 0
   while si < scc_len {
     let u = scc[si]
     blk_insts[u] = irc_block_eff_insts_code(code, cfg.blk_starts[u], cfg.blk_ends[u])
-    let adj = cfg.succs[u]
-    let mut ei = 0
-    while ei < adj.length() {
-      let v = adj[ei]
+    let mut ei = succ_off[u]
+    let e_end = succ_off[u + 1]
+    while ei < e_end {
+      let v = succ_dst[ei]
       if in_scc[v] {
         preds_in_scc[v].push(u)
         if u >= v && !has_back_hdr[v] {
@@ -2026,14 +2029,17 @@ fn irc_compute_hot_loops_code(
   on_stack[0] = true
   dfs_node.push(0)
   dfs_edge.push(0)
+  let succ_off = cfg.succ_off
+  let succ_dst = cfg.succ_dst
   while dfs_node.length() > 0 {
     let top = dfs_node.length() - 1
     let v = dfs_node[top]
     let ei = dfs_edge[top]
-    let adj = cfg.succs[v]
-    if ei < adj.length() {
+    let e_start = succ_off[v]
+    let e_deg = succ_off[v + 1] - e_start
+    if ei < e_deg {
       dfs_edge[top] = ei + 1
-      let w = adj[ei]
+      let w = succ_dst[e_start + ei]
       if w == v {
         has_self_loop[v] = true
       }
@@ -2090,7 +2096,8 @@ fn irc_compute_hot_loops_code(
           let mut branch_blks = 0
           let mut si = 0
           while si < scc_len {
-            if cfg.succs[scc[si]].length() > 1 {
+            let sb = scc[si]
+            if succ_off[sb + 1] - succ_off[sb] > 1 {
               branch_blks = branch_blks + 1
             }
             si = si + 1
@@ -2233,6 +2240,7 @@ fn irc_cancel_same_block_rc_code(
   let mut bi = 0
 
   let deleted_idxs : Array[Int] = []
+  let empty_blk : Map[String, Int] = Map::new()
   let entry_open : Map[Int, Map[String, Array[Int]]] = Map::new()
   let entry_checked_pairs : Map[Int, Array[String]] = Map::new()
 
@@ -2326,14 +2334,14 @@ fn irc_cancel_same_block_rc_code(
             if b2 > bi &&
               pred_count[b2] == 1 &&
               !has_phi[b2] &&
-              irc_is_trap_block_code(code, blk_starts[b1], blk_ends[b1], safe_load_addrs, allow_safe_load) {
+              irc_is_trap_block_code(code, blk_starts[b1], blk_ends[b1], safe_load_addrs, empty_blk, allow_safe_load) {
               next_blk = b2
               trap_blk = b1
               trap_is_true_branch = true
             } else if b1 > bi &&
               pred_count[b1] == 1 &&
               !has_phi[b1] &&
-              irc_is_trap_block_code(code, blk_starts[b2], blk_ends[b2], safe_load_addrs, allow_safe_load) {
+              irc_is_trap_block_code(code, blk_starts[b2], blk_ends[b2], safe_load_addrs, empty_blk, allow_safe_load) {
               next_blk = b1
               trap_blk = b2
               trap_is_true_branch = false
@@ -2864,34 +2872,118 @@ fn irc_silent_mark(st : IrcSilent, node : String) -> Unit {
 }
 
 ///|
+fn irc_silent_add_edge(st : IrcSilent, node : String, v : String) -> Unit {
+  match st.users.get(v) {
+    Some(us) => us.push(node)
+    None => {
+      let us : Array[String] = [node]
+      st.users.set(v, us)
+    }
+  }
+}
+
+///|
+/// Returns true iff `s[start, end)` may possibly become silent in the least
+/// fixpoint (`=slot` when `has_slots`, or a `%tN` whose unique definition is a
+/// `copy`/`phi`/`add $..._hdr, 24`, or `loadl` when `has_slots`).
+fn irc_tmp_can_be_silent(
+  s : String,
+  start : Int,
+  end : Int,
+  bucket_kind : Array[Int],
+  n : Int,
+  has_slots : Bool,
+) -> Bool {
+  if end <= start {
+    return false
+  }
+  let c0 = s.code_unit_at(start)
+  if c0 == 61 {
+    return has_slots
+  }
+  if c0 != 37 {
+    return false
+  }
+  if bucket_kind.length() == 0 {
+    return true
+  }
+  let len = end - start
+  if len < 3 || len > 11 || s.code_unit_at(start + 1) != 116 {
+    return false
+  }
+  let mut id = 0
+  let mut k = start + 2
+  while k < end {
+    let c = s.code_unit_at(k)
+    if c < 48 || c > 57 {
+      return false
+    }
+    id = id * 10 + (c - 48)
+    k = k + 1
+  }
+  let bk = bucket_kind[id % n]
+  bk == 3 || (has_slots && bk == 2)
+}
+
+///|
+/// Single-input fast path of `irc_silent_node`: avoids allocating a 1-element
+/// `Array[String]` wrapper and skips inputs that can never become silent.
+fn irc_silent_edge1(
+  st : IrcSilent,
+  node : String,
+  v : String,
+  bucket_kind : Array[Int],
+  n : Int,
+  has_slots : Bool,
+) -> Unit {
+  if v == "0" {
+    irc_silent_mark(st, node)
+  } else if irc_tmp_can_be_silent(v, 0, v.length(), bucket_kind, n, has_slots) {
+    irc_silent_add_edge(st, node, v)
+    st.pending.set(node, 1)
+  }
+}
+
+///|
 /// Declares `node` silent as soon as every value of `inputs` is.
-fn irc_silent_node(st : IrcSilent, node : String, inputs : Array[String]) -> Unit {
+fn irc_silent_node(
+  st : IrcSilent,
+  node : String,
+  inputs : Array[String],
+  bucket_kind : Array[Int],
+  n : Int,
+  has_slots : Bool,
+) -> Unit {
   let mut open = 0
   let mut i = 0
   while i < inputs.length() {
     let v = inputs[i]
     if v != "0" {
-      open = open + 1
-      match st.users.get(v) {
-        Some(us) => us.push(node)
-        None => {
-          let us : Array[String] = [node]
-          st.users.set(v, us)
-        }
+      if !irc_tmp_can_be_silent(v, 0, v.length(), bucket_kind, n, has_slots) {
+        return
       }
+      open = open + 1
     }
     i = i + 1
   }
   if open == 0 {
     irc_silent_mark(st, node)
   } else {
+    i = 0
+    while i < inputs.length() {
+      let v = inputs[i]
+      if v != "0" {
+        irc_silent_add_edge(st, node, v)
+      }
+      i = i + 1
+    }
     st.pending.set(node, open)
   }
 }
 
 ///|
 /// Allocation-free classification of a `%x =l <op>` line this pass cares about:
-/// `1` `loadl`, `2` `copy`, `3` `add ..., 24`, `4` `phi`, `5` `alloc8`; `0` for
+/// `1` `loadl`, `2` `copy`, `3` `add $..., 24`, `4` `phi`, `5` `alloc8`; `0` for
 /// anything else.
 fn irc_silent_op(t : String) -> Int {
   let n = t.length()
@@ -2918,7 +3010,15 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
   } else if irc_slice_starts_with(t, o, n, "copy ") {
     2
   } else if irc_slice_starts_with(t, o, n, "add ") {
-    if irc_ends_with(t, ", 24") { 3 } else { 0 }
+    if irc_ends_with(t, ", 24") {
+      let mut a = o + 4
+      while a < n && irc_is_ws(t.code_unit_at(a)) {
+        a = a + 1
+      }
+      if a < n && t.code_unit_at(a) == 36 { 3 } else { 0 }
+    } else {
+      0
+    }
   } else if irc_slice_starts_with(t, o, n, "phi") {
     4
   } else if irc_slice_starts_with(t, o, n, "alloc8 ") {
@@ -2929,55 +3029,286 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
 }
 
 ///|
-/// Index of `s[start, end)` in the 1024-entry slot name filter.
-fn irc_name_bucket(s : String, start : Int, end : Int) -> Int {
+/// Adaptive 2-hash Bloom filter for stack-slot names:
+/// - `slots.length() <= 24`: 256-bit scalar mask (4 `Int64`s, zero `Array` backing alloc).
+/// - `slots.length() > 24`: 4096-bit `Array[Int64]` (64 words = 512 B) to avoid
+///   saturation on large functions with hundreds of stack slots.
+struct IrcSlotBloom {
+  mut m0 : Int64
+  mut m1 : Int64
+  mut m2 : Int64
+  mut m3 : Int64
+  big : Array[Int64]
+}
+
+///|
+fn irc_bloom_hash1(s : String, start : Int, end : Int, mask : Int) -> Int {
   let mut h = 0
   let mut i = start
   while i < end {
-    h = (h * 31 + s.code_unit_at(i)) & 1023
+    h = (h * 31 + s.code_unit_at(i)) & mask
     i = i + 1
   }
   h
 }
 
 ///|
+fn irc_bloom_hash2(s : String, start : Int, end : Int, mask : Int) -> Int {
+  let mut h = 5381
+  let mut i = start
+  while i < end {
+    h = ((h * 131 + s.code_unit_at(i)) ^ (h >> 5)) & mask
+    i = i + 1
+  }
+  h
+}
+
+///|
+fn irc_bloom_set_bit(bf : IrcSlotBloom, bit : Int) -> Unit {
+  if bf.big.length() > 0 {
+    let w = bit >> 6
+    bf.big[w] = bf.big[w] | (1L << (bit & 63))
+  } else {
+    let w = bit >> 6
+    let b = 1L << (bit & 63)
+    if w == 0 {
+      bf.m0 = bf.m0 | b
+    } else if w == 1 {
+      bf.m1 = bf.m1 | b
+    } else if w == 2 {
+      bf.m2 = bf.m2 | b
+    } else {
+      bf.m3 = bf.m3 | b
+    }
+  }
+}
+
+///|
+fn irc_bloom_test_bit(bf : IrcSlotBloom, bit : Int) -> Bool {
+  if bf.big.length() > 0 {
+    (bf.big[bit >> 6] & (1L << (bit & 63))) != 0L
+  } else {
+    let w = bit >> 6
+    let b = 1L << (bit & 63)
+    if w == 0 {
+      (bf.m0 & b) != 0L
+    } else if w == 1 {
+      (bf.m1 & b) != 0L
+    } else if w == 2 {
+      (bf.m2 & b) != 0L
+    } else {
+      (bf.m3 & b) != 0L
+    }
+  }
+}
+
+///|
+fn irc_bloom_build(slots : Map[String, Bool]) -> IrcSlotBloom {
+  let use_big = slots.length() > 24
+  let mask = if use_big { 4095 } else { 255 }
+  let bf = IrcSlotBloom::{
+    m0: 0L,
+    m1: 0L,
+    m2: 0L,
+    m3: 0L,
+    big: if use_big { Array::make(64, 0L) } else { [] },
+  }
+  for name in slots.keys() {
+    let n = name.length()
+    irc_bloom_set_bit(bf, irc_bloom_hash1(name, 0, n, mask))
+    irc_bloom_set_bit(bf, irc_bloom_hash2(name, 0, n, mask))
+  }
+  bf
+}
+
+///|
+fn irc_bloom_may_contain(bf : IrcSlotBloom, s : String, start : Int, end : Int) -> Bool {
+  let mask = if bf.big.length() > 0 { 4095 } else { 255 }
+  irc_bloom_test_bit(bf, irc_bloom_hash1(s, start, end, mask)) &&
+  irc_bloom_test_bit(bf, irc_bloom_hash2(s, start, end, mask))
+}
+
+///|
+fn irc_is_valid_qbe_tmp_slice(s : String, start : Int, end : Int) -> Bool {
+  if end - start < 2 || s.code_unit_at(start) != 37 {
+    return false
+  }
+  let mut i = start + 1
+  while i < end {
+    let ch = s.code_unit_at(i)
+    if !((ch >= 48 && ch <= 57) ||
+      (ch >= 97 && ch <= 122) ||
+      ch == 95 ||
+      (ch >= 65 && ch <= 90) ||
+      ch == 46 ||
+      ch == 36) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Zero-allocation check matching `irc_parse_storel(t)` (when `!all_widths`) or
+/// `irc_parse_store_private(t)` (when `all_widths`). Returns the comma index if
+/// the line is a valid store to a QBE temp, or `-1` otherwise.
+fn irc_store_comma_if_valid(t : String, all_widths : Bool) -> Int {
+  let ok_prefix = if all_widths {
+    irc_starts_with(t, "storel ") ||
+    irc_starts_with(t, "storew ") ||
+    irc_starts_with(t, "stored ") ||
+    irc_starts_with(t, "stores ") ||
+    irc_starts_with(t, "storeh ") ||
+    irc_starts_with(t, "storeb ")
+  } else {
+    irc_starts_with(t, "storel ")
+  }
+  if !ok_prefix {
+    return -1
+  }
+  let comma = irc_find_char_unquoted(t, 7, 44)
+  if comma < 0 {
+    return -1
+  }
+  let mut vs = 7
+  while vs < comma && irc_is_ws(t.code_unit_at(vs)) {
+    vs = vs + 1
+  }
+  let mut ve = comma
+  while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
+    ve = ve - 1
+  }
+  if ve <= vs {
+    return -1
+  }
+  let n = t.length()
+  let mut as0 = comma + 1
+  while as0 < n && irc_is_ws(t.code_unit_at(as0)) {
+    as0 = as0 + 1
+  }
+  let mut ae0 = n
+  while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+    ae0 = ae0 - 1
+  }
+  if !irc_is_valid_qbe_tmp_slice(t, as0, ae0) {
+    return -1
+  }
+  comma
+}
+
+///|
+/// Zero-allocation check that a valid store's address operand may be in `bf`.
+fn irc_store_addr_may_be_slot(t : String, comma : Int, bf : IrcSlotBloom) -> Bool {
+  let n = t.length()
+  let mut as0 = comma + 1
+  while as0 < n && irc_is_ws(t.code_unit_at(as0)) {
+    as0 = as0 + 1
+  }
+  let mut ae0 = n
+  while ae0 > as0 && irc_is_ws(t.code_unit_at(ae0 - 1)) {
+    ae0 = ae0 - 1
+  }
+  irc_bloom_may_contain(bf, t, as0, ae0)
+}
+
+///|
+/// Zero-allocation check matching `irc_scan_fn_params(fn_hdr, ...) >= 0`.
+fn irc_fn_hdr_has_valid_params(fn_hdr : String) -> Bool {
+  let n = fn_hdr.length()
+  let mut lp = -1
+  let mut rp = -1
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = 0
+  while i < n {
+    let c = fn_hdr.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      break
+    } else if c == 40 && lp < 0 {
+      lp = i
+    } else if c == 41 && lp >= 0 {
+      rp = i
+      break
+    }
+    i = i + 1
+  }
+  !in_quote && lp >= 0 && rp > lp
+}
+
+///|
 /// Definition-name census: for every line of `code` (comment-stripped) that
-/// defines `%t<1..9 digits>` as `%tN =...`, the end offset of the name; `0` for
-/// other lines. `n` buckets cannot hold a repeated spelling twice, so a non-empty
-/// result proves every definition unique and distinct from the parameters. Bucket
-/// collisions, longer numbers and any other spelling return `[]`: the caller then
-/// counts names in a Map.
-fn irc_unique_lhs_ends(code : Array[String], fn_hdr : String) -> Array[Int] {
+/// defines `%t<1..9 digits>` as `%tN =...`, returns `(ends, bucket_kind)` where
+/// `ends[i]` is the end offset of the name (`0` for other lines) and
+/// `bucket_kind[id % n]` classifies the definition (`1` non-silent, `2` `loadl`,
+/// `3` `copy`/`add $..., 24`/`phi`). `n` buckets cannot hold a repeated spelling
+/// twice, so a non-empty result proves every definition unique and distinct from
+/// the parameters. Collisions, longer numbers, or any other spelling return
+/// `([], [])`: the caller falls back to counting names in a Map.
+fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> (Array[Int], Array[Int]) {
   let n = code.length()
   // The whole header is searched, so a parameter can never share a `%t` name.
-  if n == 0 || irc_strip_comment(fn_hdr).contains("%t") { return [] }
-  let seen = Array::make(n, false)
+  if n == 0 || (fn_hdr.contains("%t") && irc_strip_comment(fn_hdr).contains("%t")) {
+    return ([], [])
+  }
+  let bucket_kind = Array::make(n, 0)
   let ends = Array::make(n, 0)
   let mut i = 0
   while i < n {
     let t = code[i]
     let end = t.length()
     if end > 0 && t.code_unit_at(0) == 37 {
-      if end < 5 || t.code_unit_at(1) != 116 { return [] }
+      if end < 5 || t.code_unit_at(1) != 116 {
+        return ([], [])
+      }
       let mut j = 2
       let mut id = 0
       while j < end {
         let c = t.code_unit_at(j)
-        if c < 48 || c > 57 { break }
-        if j >= 11 { return [] }
+        if c < 48 || c > 57 {
+          break
+        }
+        if j >= 11 {
+          return ([], [])
+        }
         id = id * 10 + (c - 48)
         j = j + 1
       }
       if j == 2 || end - j < 2 || t.code_unit_at(j) != 32 || t.code_unit_at(j + 1) != 61 {
-        return []
+        return ([], [])
       }
       let bucket = id % n
-      if seen[bucket] { return [] }
-      seen[bucket] = true
+      if bucket_kind[bucket] != 0 {
+        return ([], [])
+      }
+      let op = irc_silent_op_at(t, j)
+      bucket_kind[bucket] = if op == 1 {
+        2
+      } else if op == 2 || op == 3 || op == 4 {
+        3
+      } else {
+        1
+      }
       ends[i] = j
     }
     i = i + 1
   }
+  (ends, bucket_kind)
+}
+
+///|
+fn irc_unique_lhs_ends(code : Array[String], fn_hdr : String) -> Array[Int] {
+  let (ends, _) = irc_unique_lhs_info(code, fn_hdr)
   ends
 }
 
@@ -2990,10 +3321,16 @@ fn irc_add_slot_load(
   entry_init : Map[String, Bool],
   lhs : String,
   addr : String,
+  bucket_kind : Array[Int],
+  n : Int,
 ) -> Unit {
   match latest.get(addr) {
-    Some(v) => irc_silent_node(st, lhs, [v])
-    None => if entry_init.contains(addr) { irc_silent_node(st, lhs, ["=" + addr]) }
+    Some(v) => irc_silent_edge1(st, lhs, v, bucket_kind, n, true)
+    None =>
+      if entry_init.contains(addr) {
+        irc_silent_add_edge(st, lhs, "=" + addr)
+        st.pending.set(lhs, 1)
+      }
   }
 }
 
@@ -3066,16 +3403,19 @@ fn irc_collect_immortal_regs_code(
   if !irc_has_immortal_seed(code) {
     return Map::new()
   }
+  let (ends, bucket_kind) = irc_unique_lhs_info(code, fn_hdr)
+  let unique = ends.length() != 0
   let def_count : Map[String, Int] = Map::new()
-  if irc_scan_fn_params(fn_hdr, def_count) < 0 {
+  if unique {
+    if !irc_fn_hdr_has_valid_params(fn_hdr) {
+      return Map::new()
+    }
+  } else if irc_scan_fn_params(fn_hdr, def_count) < 0 {
     return Map::new()
   }
   let n = code.length()
   // Pass A: definition counts, candidate slots, entry block.
   let slots : Map[String, Bool] = Map::new()
-  let maybe_slot : Array[Bool] = Array::make(1024, false)
-  let ends = irc_unique_lhs_ends(code, fn_hdr)
-  let unique = ends.length() != 0
   let mut entry_lbl = ""
   let mut entry_end = n
   let mut entry_ok = false
@@ -3090,7 +3430,6 @@ fn irc_collect_immortal_regs_code(
           let j = ends[i]
           if tn - j == 12 && t.ends_with(" =l alloc8 8") {
             slots.set(t.slice(0, j), entry_ok && entry_end == n)
-            maybe_slot[irc_name_bucket(t, 0, j)] = true
           }
         } else {
           match irc_extract_def_lhs(t) {
@@ -3098,7 +3437,6 @@ fn irc_collect_immortal_regs_code(
               irc_bump_def(def_count, lhs)
               if irc_ends_with(t, " =l alloc8 8") && lhs.length() + 12 == tn {
                 slots.set(lhs, entry_ok && entry_end == n)
-                maybe_slot[irc_name_bucket(lhs, 0, lhs.length())] = true
               }
             }
             None => ()
@@ -3127,6 +3465,11 @@ fn irc_collect_immortal_regs_code(
   }
 
   // Pass B: drop every slot with an occurrence that is not a whole-word access.
+  let slot_bf = if slots.length() > 0 {
+    irc_bloom_build(slots)
+  } else {
+    IrcSlotBloom::{ m0: 0L, m1: 0L, m2: 0L, m3: 0L, big: [] }
+  }
   if slots.length() > 0 {
     i = 0
     while i < n {
@@ -3143,14 +3486,12 @@ fn irc_collect_immortal_regs_code(
             // The only operand is the address.
             scan_to = 0
           }
-        } else {
-          match irc_parse_storel(t) {
-            Some(_) => {
-              // Only the stored value can leak a slot address.
-              scan_from = 7
-              scan_to = irc_find_char_unquoted(t, 7, 44)
-            }
-            None => ()
+        } else if t.code_unit_at(0) == 115 {
+          let sc = irc_store_comma_if_valid(t, false)
+          if sc >= 0 {
+            // Only the stored value can leak a slot address.
+            scan_from = 7
+            scan_to = sc
           }
         }
       }
@@ -3170,7 +3511,7 @@ fn irc_collect_immortal_regs_code(
             }
             q = q + 1
           }
-          if q > p + 1 && maybe_slot[irc_name_bucket(t, p, q)] {
+          if q > p + 1 && irc_bloom_may_contain(slot_bf, t, p, q) {
             slots.remove(t.slice(p, q))
           }
           p = q
@@ -3182,6 +3523,7 @@ fn irc_collect_immortal_regs_code(
     }
   }
 
+  let has_slots = slots.length() > 0
   // Pass C: build the dependency graph.
   let st = IrcSilent::{
     silent: Map::new(),
@@ -3196,16 +3538,20 @@ fn irc_collect_immortal_regs_code(
   i = 0
   while i < n {
     let t = code[i]
-    if t.length() > 0 {
+    let tn = t.length()
+    if tn > 0 {
       let c0 = t.code_unit_at(0)
       if c0 == 64 {
-        if latest.length() > 0 {
+        if has_slots && latest.length() > 0 {
           latest = Map::new()
         }
       } else if c0 == 115 {
-        match irc_parse_storel(t) {
-          Some((v, a)) =>
+        if has_slots {
+          let sc = irc_store_comma_if_valid(t, false)
+          if sc >= 0 && irc_store_addr_may_be_slot(t, sc, slot_bf) {
+            let a = irc_trim_slice(t, sc + 1, tn)
             if irc_slot_is_usable(slots, def_count, a, unique) {
+              let v = irc_trim_slice(t, 7, sc)
               latest.set(a, v)
               if i < entry_end && entry_ok {
                 entry_init.set(a, true)
@@ -3218,61 +3564,112 @@ fn irc_collect_immortal_regs_code(
                 }
               }
             }
-          None => ()
+          }
         }
       } else if c0 == 37 {
         let op = if unique { irc_silent_op_at(t, ends[i]) } else { irc_silent_op(t) }
-        if unique && op == 5 {
-          // A re-executed `alloc8` yields a new slot.
-          latest.remove(t.slice(0, ends[i]))
+        if op == 0 || (!has_slots && (op == 1 || op == 5)) {
           i = i + 1
           continue
         }
-        if unique && op == 1 {
-          // Canonical `%tN =l loadl %name`: look the address up only if it may be a slot.
+        if unique {
           let j = ends[i]
-          let pos = j + 10
-          let end = t.length()
-          if end - j > 11 && irc_slice_starts_with(t, j, end, " =l loadl %") {
-            let mut k = pos + 1
-            while k < end {
-              let ch = t.code_unit_at(k)
-              if !((ch >= 48 && ch <= 57) ||
-                (ch >= 97 && ch <= 122) ||
-                ch == 95 ||
-                (ch >= 65 && ch <= 90) ||
-                ch == 46 ||
-                ch == 36) {
-                break
-              }
-              k = k + 1
+          if op == 5 {
+            // A re-executed `alloc8` yields a new slot.
+            if latest.length() > 0 {
+              latest.remove(t.slice(0, j))
             }
-            if k == end {
-              if maybe_slot[irc_name_bucket(t, pos, end)] {
-                let addr = t.slice(pos, end)
-                if irc_slot_is_usable(slots, def_count, addr, true) {
-                  irc_add_slot_load(st, latest, entry_init, t.slice(0, j), addr)
+            i = i + 1
+            continue
+          }
+          if op == 1 {
+            // Canonical `%tN =l loadl %name`: look the address up only if it may be a slot.
+            let pos = j + 10
+            if tn - j > 11 && irc_slice_starts_with(t, j, tn, " =l loadl %") {
+              let mut k = pos + 1
+              while k < tn {
+                let ch = t.code_unit_at(k)
+                if !((ch >= 48 && ch <= 57) ||
+                  (ch >= 97 && ch <= 122) ||
+                  ch == 95 ||
+                  (ch >= 65 && ch <= 90) ||
+                  ch == 46 ||
+                  ch == 36) {
+                  break
                 }
+                k = k + 1
               }
-              i = i + 1
-              continue
+              if k == tn {
+                if irc_bloom_may_contain(slot_bf, t, pos, tn) {
+                  let addr = t.slice(pos, tn)
+                  if irc_slot_is_usable(slots, def_count, addr, true) {
+                    irc_add_slot_load(st, latest, entry_init, t.slice(0, j), addr, bucket_kind, n)
+                  }
+                }
+                i = i + 1
+                continue
+              }
             }
+          } else if op == 2 {
+            // `%tN =l copy <val>`: zero-alloc when `<val>` cannot be silent.
+            let mut o = j + 4
+            while o < tn && irc_is_ws(t.code_unit_at(o)) {
+              o = o + 1
+            }
+            let mut vs = o + 5
+            while vs < tn && irc_is_ws(t.code_unit_at(vs)) {
+              vs = vs + 1
+            }
+            let mut ve = tn
+            while ve > vs && irc_is_ws(t.code_unit_at(ve - 1)) {
+              ve = ve - 1
+            }
+            if ve > vs {
+              if ve - vs == 1 && t.code_unit_at(vs) == 48 {
+                irc_silent_mark(st, t.slice(0, j))
+              } else if irc_tmp_can_be_silent(t, vs, ve, bucket_kind, n, has_slots) {
+                let lhs = t.slice(0, j)
+                irc_silent_add_edge(st, lhs, t.slice(vs, ve))
+                st.pending.set(lhs, 1)
+              }
+            }
+            i = i + 1
+            continue
+          } else if op == 3 {
+            // `%tN =l add $..., 24`: zero-alloc header check without slicing `$...`.
+            let mut o = j + 4
+            while o < tn && irc_is_ws(t.code_unit_at(o)) {
+              o = o + 1
+            }
+            let mut ss = o + 4
+            while ss < tn - 4 && irc_is_ws(t.code_unit_at(ss)) {
+              ss = ss + 1
+            }
+            let mut se = tn - 4
+            while se > ss && irc_is_ws(t.code_unit_at(se - 1)) {
+              se = se - 1
+            }
+            if se > ss && irc_is_static_immortal_hdr_slice(t, ss, se) {
+              irc_silent_mark(st, t.slice(0, j))
+            }
+            i = i + 1
+            continue
           }
         }
-        match if op != 0 { irc_parse_typed_def(t) } else { None } {
+        match irc_parse_typed_def(t) {
           Some((lhs, ty_c, rhs)) =>
             if ty_c == 108 {
               if op == 1 {
                 let a = irc_trim_slice(rhs, 6, rhs.length())
                 if (unique || irc_def_is_unique(def_count, lhs)) && irc_slot_is_usable(slots, def_count, a, unique) {
-                  irc_add_slot_load(st, latest, entry_init, lhs, a)
+                  irc_add_slot_load(st, latest, entry_init, lhs, a, bucket_kind, n)
                 }
               } else if op == 5 {
                 // A re-executed `alloc8` yields a new slot.
                 latest.remove(lhs)
               } else if op == 2 {
                 if unique || irc_def_is_unique(def_count, lhs) {
-                  irc_silent_node(st, lhs, [irc_trim_slice(rhs, 5, rhs.length())])
+                  irc_silent_edge1(st, lhs, irc_trim_slice(rhs, 5, rhs.length()), bucket_kind, n, has_slots)
                 }
               } else if op == 3 {
                 let sym = irc_trim_slice(rhs, 4, rhs.length() - 4)
@@ -3282,7 +3679,7 @@ fn irc_collect_immortal_regs_code(
               } else if irc_has_kw_sep(rhs, "phi") {
                 let vals = irc_parse_phi_vals(irc_trim_slice(rhs, 3, rhs.length()))
                 if vals.length() > 0 && (unique || irc_def_is_unique(def_count, lhs)) {
-                  irc_silent_node(st, lhs, vals)
+                  irc_silent_node(st, lhs, vals, bucket_kind, n, has_slots)
                 }
               }
             }
@@ -3293,19 +3690,21 @@ fn irc_collect_immortal_regs_code(
     i = i + 1
   }
   // A slot read across blocks is silent once all the values ever stored to it are.
-  i = 0
-  while i < n {
-    let t = code[i]
-    if irc_ends_with(t, " =l alloc8 8") {
-      let a = irc_slice(t, 0, t.length() - 12)
-      if entry_init.contains(a) {
-        match stores.get(a) {
-          Some(vs) => irc_silent_node(st, "=" + a, vs)
-          None => ()
+  if entry_init.length() > 0 {
+    i = 0
+    while i < n {
+      let t = code[i]
+      if irc_ends_with(t, " =l alloc8 8") {
+        let a = irc_slice(t, 0, t.length() - 12)
+        if entry_init.contains(a) {
+          match stores.get(a) {
+            Some(vs) => irc_silent_node(st, "=" + a, vs, bucket_kind, n, true)
+            None => ()
+          }
         }
       }
+      i = i + 1
     }
-    i = i + 1
   }
 
   // Least fixpoint.
@@ -3411,6 +3810,22 @@ fn irc_is_private_alloc_rhs(rhs : String) -> Bool {
 ///   an unescaped private stack slot (zero side effects, zero calls outside the
 ///   read-only whitelist, zero negative-offset RC header reads).
 /// Gated by `(disable_mask & 128) == 0`.
+fn irc_small_set_has(first : String, extra : Array[String], s : String) -> Bool {
+  first.length() > 0 && (first == s || (extra.length() > 0 && str_arr_contains(extra, s)))
+}
+
+///|
+fn irc_small_set_add(first : String, extra : Array[String], s : String) -> String {
+  if first.length() == 0 {
+    return s
+  }
+  if first != s && !str_arr_contains(extra, s) {
+    extra.push(s)
+  }
+  first
+}
+
+///|
 fn irc_cancel_xblock_rc_code(
   fn_lines : Array[String],
   code : Array[String],
@@ -3433,7 +3848,6 @@ fn irc_cancel_xblock_rc_code(
   // block used only as load/store address) from pre-stripped `code`.
   let priv_slots : Map[String, Bool] = Map::new()
   let priv_slot_is_8 : Map[String, Bool] = Map::new()
-  let maybe_slot : Array[Bool] = Array::make(1024, false)
   let entry_end = cfg.blk_ends[0]
   let mut li = 0
   while li < entry_end {
@@ -3444,7 +3858,6 @@ fn irc_cancel_xblock_rc_code(
           if ty_c == 108 && irc_safe_def_is_unique(safe_info, lhs) && irc_is_private_alloc_rhs(rhs) {
             priv_slots.set(lhs, true)
             priv_slot_is_8.set(lhs, rhs == "alloc8 8")
-            maybe_slot[irc_name_bucket(lhs, 0, lhs.length())] = true
           }
         None => ()
       }
@@ -3456,6 +3869,7 @@ fn irc_cancel_xblock_rc_code(
   // operand of a load/store (same sound privacy filter as irc_collect_immortal_regs).
   let slot_store_count : Map[String, Int] = Map::new()
   if priv_slots.length() > 0 {
+    let priv_bf = irc_bloom_build(priv_slots)
     li = 0
     while li < n {
       let t = code[li]
@@ -3468,9 +3882,11 @@ fn irc_cancel_xblock_rc_code(
           if irc_is_load_tmp_line(t) {
             scan_to = 0
           }
-        } else {
-          match irc_parse_store_private(t) {
-            Some((_, addr)) => {
+        } else if t.code_unit_at(0) == 115 {
+          let sc = irc_store_comma_if_valid(t, true)
+          if sc >= 0 {
+            if irc_store_addr_may_be_slot(t, sc, priv_bf) {
+              let addr = irc_trim_slice(t, sc + 1, tn)
               if priv_slots.contains(addr) {
                 let prev = match slot_store_count.get(addr) {
                   Some(c) => c
@@ -3478,10 +3894,9 @@ fn irc_cancel_xblock_rc_code(
                 }
                 slot_store_count.set(addr, prev + 1)
               }
-              scan_from = 7
-              scan_to = irc_find_char_unquoted(t, 7, 44)
             }
-            None => ()
+            scan_from = 7
+            scan_to = sc
           }
         }
       }
@@ -3501,7 +3916,7 @@ fn irc_cancel_xblock_rc_code(
             }
             q = q + 1
           }
-          if q > p + 1 && maybe_slot[irc_name_bucket(t, p, q)] {
+          if q > p + 1 && irc_bloom_may_contain(priv_bf, t, p, q) {
             priv_slots.remove(t.slice(p, q))
           }
           p = q
@@ -3517,18 +3932,24 @@ fn irc_cancel_xblock_rc_code(
   let mut any_deleted = false
   let empty_blk : Map[String, Int] = Map::new()
   // Lazy-cached trap-block classification (-1 = unknown, 0 = non-trap, 1 = trap)
-  // and flat stamp-indexed BFS tables so each `inc` allocates zero Maps for CFG traversal.
+  // and flat stamp-indexed BFS tables + reusable scratch arrays so each `inc`
+  // allocates zero Maps and zero Arrays during CFG traversal.
   let trap_blk : Array[Int] = Array::make(nblk, -1)
   let in_preds_arr : Array[Int] = Array::make(nblk, 0)
   let in_preds_stamp : Array[Int] = Array::make(nblk, 0)
   let disc_stamp : Array[Int] = Array::make(nblk, 0)
   let mut cur_stamp = 0
+  let extra_aliases : Array[String] = []
+  let extra_slots : Array[String] = []
+  let pending : Array[Int] = []
+  let matched_decs : Array[Int] = []
+  let succ_off = cfg.succ_off
+  let succ_dst = cfg.succ_dst
 
   // Walk blocks in reverse order so inner RC pairs cancel before outer ones.
   let mut bi = nblk - 1
   while bi >= 0 {
     let bs = cfg.blk_starts[bi]
-    let be = cfg.blk_ends[bi]
     let ti = cfg.term_idx[bi]
     if ti >= bs && (cfg.term_kind[bi] == 1 || cfg.term_kind[bi] == 2) {
       let mut inc_li = ti - 1
@@ -3538,9 +3959,14 @@ fn irc_cancel_xblock_rc_code(
           if inc_t.length() > 0 && inc_t.code_unit_at(0) == 99 && irc_match_rc_call(inc_t) == 1 {
             let x = irc_extract_rc_arg(inc_t)
             if irc_is_valid_qbe_tmp(x) && irc_safe_def_is_unique(safe_info, x) {
-              let aliases_x : Map[String, Bool] = Map::new()
-              aliases_x.set(x, true)
-              let slots_x : Map[String, Bool] = Map::new()
+              let alias0 = x
+              while extra_aliases.length() > 0 {
+                let _ = extra_aliases.pop()
+              }
+              let mut slot0 = ""
+              while extra_slots.length() > 0 {
+                let _ = extra_slots.pop()
+              }
               let mut ok = true
               let mut matched_in_same = -1
               // Scan tail of b_inc after inc_li up to terminator.
@@ -3552,7 +3978,7 @@ fn irc_cancel_xblock_rc_code(
                     let rc_k = if t.code_unit_at(0) == 99 { irc_match_rc_call(t) } else { 0 }
                     if rc_k == 2 {
                       let darg = irc_extract_rc_arg(t)
-                      if aliases_x.contains(darg) {
+                      if irc_small_set_has(alias0, extra_aliases, darg) {
                         matched_in_same = k
                         break
                       } else {
@@ -3572,9 +3998,9 @@ fn irc_cancel_xblock_rc_code(
                               Some(c) => c
                               None => 0
                             }
-                            if irc_starts_with(t, "storel ") && is8 && scnt == 1 && aliases_x.contains(sv) {
-                              slots_x.set(sa, true)
-                            } else if slots_x.contains(sa) || aliases_x.contains(sv) {
+                            if irc_starts_with(t, "storel ") && is8 && scnt == 1 && irc_small_set_has(alias0, extra_aliases, sv) {
+                              slot0 = irc_small_set_add(slot0, extra_slots, sa)
+                            } else if irc_small_set_has(slot0, extra_slots, sa) || irc_small_set_has(alias0, extra_aliases, sv) {
                               ok = false
                             }
                           } else {
@@ -3583,12 +4009,12 @@ fn irc_cancel_xblock_rc_code(
                         None =>
                           match irc_parse_typed_def(t) {
                             Some((lhs, ty_c, rhs)) =>
-                              if aliases_x.contains(lhs) {
+                              if irc_small_set_has(alias0, extra_aliases, lhs) {
                                 ok = false
                               } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
                                 let la = irc_trim_slice(rhs, 6, rhs.length())
-                                if slots_x.contains(la) && irc_safe_def_is_unique(safe_info, lhs) {
-                                  aliases_x.set(lhs, true)
+                                if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
+                                  let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                 } else {
                                   match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
                                     Some(_) => ()
@@ -3597,8 +4023,8 @@ fn irc_cancel_xblock_rc_code(
                                 }
                               } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
                                 let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                if aliases_x.contains(ca) && irc_safe_def_is_unique(safe_info, lhs) {
-                                  aliases_x.set(lhs, true)
+                                if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
+                                  let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                 }
                               } else {
                                 match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
@@ -3626,16 +4052,20 @@ fn irc_cancel_xblock_rc_code(
                 // Explore strictly-forward dominated sub-CFG (<= 32 blocks).
                 cur_stamp = cur_stamp + 1
                 let st = cur_stamp
-                let pending : Array[Int] = []
-                let matched_decs : Array[Int] = []
+                while pending.length() > 0 {
+                  let _ = pending.pop()
+                }
+                while matched_decs.length() > 0 {
+                  let _ = matched_decs.pop()
+                }
                 let mut disc_count = 0
-                let adj0 = cfg.succs[bi]
-                if adj0.length() == 0 {
+                let mut ei0 = succ_off[bi]
+                let e_end0 = succ_off[bi + 1]
+                if ei0 == e_end0 {
                   ok = false
                 }
-                let mut ei0 = 0
-                while ei0 < adj0.length() && ok {
-                  let s = adj0[ei0]
+                while ei0 < e_end0 && ok {
+                  let s = succ_dst[ei0]
                   if s <= bi {
                     ok = false
                   } else {
@@ -3683,7 +4113,7 @@ fn irc_cancel_xblock_rc_code(
                   let ube = cfg.blk_ends[u]
                   let uti = cfg.term_idx[u]
                   if trap_blk[u] < 0 {
-                    trap_blk[u] = if irc_is_trap_block_code(code, ubs, ube, safe_load_addrs, allow_safe_load) { 1 } else { 0 }
+                    trap_blk[u] = if irc_is_trap_block_code(code, ubs, ube, safe_load_addrs, empty_blk, allow_safe_load) { 1 } else { 0 }
                   }
                   if trap_blk[u] == 1 {
                     continue
@@ -3698,7 +4128,7 @@ fn irc_cancel_xblock_rc_code(
                         let rc_k = if t.code_unit_at(0) == 99 { irc_match_rc_call(t) } else { 0 }
                         if rc_k == 2 {
                           let darg = irc_extract_rc_arg(t)
-                          if aliases_x.contains(darg) {
+                          if irc_small_set_has(alias0, extra_aliases, darg) {
                             matched_decs.push(uk)
                             found_dec = true
                             break
@@ -3710,18 +4140,18 @@ fn irc_cancel_xblock_rc_code(
                         } else {
                           match if t.code_unit_at(0) == 115 { irc_parse_store_private(t) } else { None } {
                             Some((sv, sa)) =>
-                              if !priv_slots.contains(sa) || slots_x.contains(sa) || aliases_x.contains(sv) {
+                              if !priv_slots.contains(sa) || irc_small_set_has(slot0, extra_slots, sa) || irc_small_set_has(alias0, extra_aliases, sv) {
                                 ok = false
                               }
                             None =>
                               match irc_parse_typed_def(t) {
                                 Some((lhs, ty_c, rhs)) =>
-                                  if aliases_x.contains(lhs) {
+                                  if irc_small_set_has(alias0, extra_aliases, lhs) {
                                     ok = false
                                   } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
                                     let la = irc_trim_slice(rhs, 6, rhs.length())
-                                    if slots_x.contains(la) && irc_safe_def_is_unique(safe_info, lhs) {
-                                      aliases_x.set(lhs, true)
+                                    if irc_small_set_has(slot0, extra_slots, la) && irc_safe_def_is_unique(safe_info, lhs) {
+                                      let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                     } else {
                                       match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
                                         Some(_) => ()
@@ -3730,8 +4160,8 @@ fn irc_cancel_xblock_rc_code(
                                     }
                                   } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
                                     let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                    if aliases_x.contains(ca) && irc_safe_def_is_unique(safe_info, lhs) {
-                                      aliases_x.set(lhs, true)
+                                    if irc_small_set_has(alias0, extra_aliases, ca) && irc_safe_def_is_unique(safe_info, lhs) {
+                                      let _ = irc_small_set_add(alias0, extra_aliases, lhs)
                                     }
                                   } else if irc_has_kw_sep(rhs, "phi") {
                                     ()
@@ -3761,14 +4191,14 @@ fn irc_cancel_xblock_rc_code(
                       ok = false
                       break
                     }
-                    let uadj = cfg.succs[u]
-                    if uadj.length() == 0 {
+                    let mut uei = succ_off[u]
+                    let ue_end = succ_off[u + 1]
+                    if uei == ue_end {
                       ok = false
                       break
                     }
-                    let mut uei = 0
-                    while uei < uadj.length() {
-                      let s = uadj[uei]
+                    while uei < ue_end {
+                      let s = succ_dst[uei]
                       if s <= u {
                         ok = false
                         break
@@ -3839,7 +4269,8 @@ fn irc_empty_cfg() -> IrcCfg {
     term_cond: [],
     term_b1: [],
     term_b2: [],
-    succs: [],
+    succ_off: [],
+    succ_dst: [],
     disable_cfg: false,
   }
 }
