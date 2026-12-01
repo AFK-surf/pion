@@ -4063,14 +4063,170 @@ fn tc_eq_cache_sync(tc : TypeChecker) -> Unit {
 }
 
 ///|
-/// Fast canonical cache key for `eq_comparable` / `eq_has_expansive_cycle`.
-/// 0-arg `TStruct`/`TEnum` skip `ty_to_string`; `ty_to_string` never contains `|`.
-fn tc_eq_ty_key(t : Ty) -> String {
+fn ty_write_structural_key(sb : StringBuilder, t : Ty) -> Unit {
   match t {
-    TStruct(name, args) => if args.length() == 0 { "S|" + name } else { ty_to_string(t) }
-    TEnum(name, args) => if args.length() == 0 { "E|" + name } else { ty_to_string(t) }
-    _ => ty_to_string(t)
+    TInt => sb.write_string("i")
+    TInt64 => sb.write_string("i64")
+    TUInt => sb.write_string("u")
+    TUInt64 => sb.write_string("u64")
+    TDouble => sb.write_string("d")
+    TFloat => sb.write_string("f")
+    TBool => sb.write_string("b")
+    TByte => sb.write_string("y")
+    TInt8 => sb.write_string("i8")
+    TChar => sb.write_string("c")
+    TString => sb.write_string("s")
+    TUnit => sb.write_string("u0")
+    TPtr => sb.write_string("p")
+    TStringBuilder => sb.write_string("sb")
+    TBytes => sb.write_string("by")
+    TStrView => sb.write_string("sv")
+    TBytesView => sb.write_string("bv")
+    TWorld => sb.write_string("w")
+    TScope => sb.write_string("sc")
+    TAtomicInt => sb.write_string("ai")
+    TArray(e) => {
+      sb.write_string("A(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TFixedArray(e) => {
+      sb.write_string("FA(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TImmArray(e) => {
+      sb.write_string("IA(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TOption(e) => {
+      sb.write_string("O(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TResult(a, b) => {
+      sb.write_string("R(")
+      ty_write_structural_key(sb, a)
+      sb.write_string(",")
+      ty_write_structural_key(sb, b)
+      sb.write_string(")")
+    }
+    TMap(k, v) => {
+      sb.write_string("M(")
+      ty_write_structural_key(sb, k)
+      sb.write_string(",")
+      ty_write_structural_key(sb, v)
+      sb.write_string(")")
+    }
+    TChannel(e) => {
+      sb.write_string("CH(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TMutex(e) => {
+      sb.write_string("MX(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TStruct(name, args) => {
+      sb.write_string("S(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      let mut i = 0
+      while i < args.length() {
+        sb.write_string(",")
+        ty_write_structural_key(sb, args[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TEnum(name, args) => {
+      sb.write_string("E(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      let mut i = 0
+      while i < args.length() {
+        sb.write_string(",")
+        ty_write_structural_key(sb, args[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TFn(ps, ret) => {
+      sb.write_string("FN(")
+      let mut i = 0
+      while i < ps.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        ty_write_structural_key(sb, ps[i])
+        i = i + 1
+      }
+      sb.write_string("->")
+      ty_write_structural_key(sb, ret)
+      sb.write_string(")")
+    }
+    TTuple(es) => {
+      sb.write_string("T(")
+      let mut i = 0
+      while i < es.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        ty_write_structural_key(sb, es[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TDynTrait(name) => {
+      sb.write_string("D(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      sb.write_string(")")
+    }
+    TParam(name) => {
+      sb.write_string("P(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      sb.write_string(")")
+    }
+    TNever => sb.write_string("nv")
+    TError => sb.write_string("err")
   }
+}
+
+///|
+/// Injective structural key for any `Ty`, recursively tagging every constructor
+/// and length-prefixing names so built-ins, `TParam`, `TStruct`, `TEnum`, and
+/// `TDynTrait` sharing a display name can never collide (e.g. `Option[Int]`
+/// built-in `"O(i)"` vs `Option[struct Int]` `"O(S(3:Int))"`).
+/// Top-level 0-arg nominals take a zero-`StringBuilder` fast path (`"S|..."` / `"E|..."`)
+/// disjoint from all recursive encodings.
+pub fn ty_structural_key(t : Ty) -> String {
+  match t {
+    TStruct(name, args) =>
+      if args.length() == 0 {
+        return "S|" + name
+      }
+    TEnum(name, args) =>
+      if args.length() == 0 {
+        return "E|" + name
+      }
+    _ => ()
+  }
+  let sb = StringBuilder()
+  ty_write_structural_key(sb, t)
+  sb.to_string()
+}
+
+///|
+fn tc_eq_ty_key(t : Ty) -> String {
+  ty_structural_key(t)
 }
 
 ///|

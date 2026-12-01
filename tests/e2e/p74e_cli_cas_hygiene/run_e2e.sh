@@ -543,4 +543,24 @@ PY
 fi
 echo "5. Compiler fingerprint SHA-256 invalidation & deterministic ar archives -> OK"
 
+# ----------------------------------------------------------------------------
+# 6. Structural eq/float cache key isolation: builtin vs user nominal with same display name
+# ----------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/shadow_eq"
+cat > "$TMP_DIR/shadow_eq/main.pion" <<'EOF'
+#derive(Eq)
+struct Double { n : Int }
+#derive(Eq)
+struct Box[T] { v : T }
+fn prime() -> Bool { Box::{ v: Double::{ n: 1 } } == Box::{ v: Double::{ n: 2 } } }
+fn scalar(x : Box[Double], y : Box[Double]) -> Bool { x == y }
+pub fn main(world : World) -> Int {
+  let b = Box::{ v: 0.0 / 0.0 }
+  if prime() || scalar(b, b) { 1 } else { 0 }
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/shadow_eq/bin" "$TMP_DIR/shadow_eq/main.pion"
+"$TMP_DIR/shadow_eq/bin"
+echo "6. Native Box[struct Double] vs Box[builtin Double] NaN self-eq isolation -> OK"
+
 echo "PASS: p74e_cli_cas_hygiene"
