@@ -854,6 +854,11 @@ export function createPionRuntime(opts = {}) {
     if (!c || !c.queue.length) { if (op) { sync(); s64(op, 0n); } return 0; }
     const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
   }
+  function pion_chan_recv_timeout(ch, _ms, outP) {
+    const c = channels.get(pNum(ch)), op = pNum(outP);
+    if (!c || !c.queue.length) { if (op) { sync(); s64(op, 0n); } return (!c || c.closed) ? 0 : -1; }
+    const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
+  }
   function pion_chan_close(ch) { const c = channels.get(pNum(ch)); if (c) c.closed = true; }
   function pion_mutex_new(initVal, valIsObj) {
     const o = pion_alloc(16, TAG_MUTEX, 0n), p = pNum(o);
@@ -986,7 +991,7 @@ export function createPionRuntime(opts = {}) {
       pion_map_new, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
       pion_map_get, pion_map_try_get, pion_map_remove, pion_map_clear, pion_map_copy, pion_map_keys,
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
       pion_world_init: () => pion_alloc(16, TAG_WORLD, 0n),

@@ -533,11 +533,12 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 
 **Concurrency (`pthread` backed, race-free):**
 - `void*   pion_scope_begin(void);`
-- `void    pion_scope_spawn(void *scope, void (*fn)(void *env), void *env);` (`env` is frozen & retained before pthread launch, released after `fn` returns; every `spawn` worker thread gets an 8 MiB stack on all platforms, matching the main thread — an explicit `pthread_attr_setstacksize` on every POSIX system (macOS secondary pthreads default to 512 KiB, glibc to `RLIMIT_STACK`, 2 MiB when unlimited; a failing `pthread_attr_init`/`setstacksize`/`pthread_create` is fatal, never a silent smaller stack), and an 8 MiB `_beginthreadex` reservation (`STACK_SIZE_PARAM_IS_A_RESERVATION`) on Windows)
+- `void    pion_scope_spawn(void *scope, void (*fn)(void *env), void *env);` (`env` is frozen & retained before pthread launch, released after `fn` returns; reaps already-finished worker threads before launching new ones so long-lived daemon scopes keep `O(concurrent_live_threads)` handles and memory; every `spawn` worker thread gets an 8 MiB stack on all platforms, matching the main thread — an explicit `pthread_attr_setstacksize` on every POSIX system (macOS secondary pthreads default to 512 KiB, glibc to `RLIMIT_STACK`, 2 MiB when unlimited; a failing `pthread_attr_init`/`setstacksize`/`pthread_create` is fatal, never a silent smaller stack), and an 8 MiB `_beginthreadex` reservation (`STACK_SIZE_PARAM_IS_A_RESERVATION`) on Windows)
 - `void    pion_scope_end(void *scope);` (joins all spawned threads deterministically before returning!)
 - `void*   pion_chan_new(int64_t cap, int32_t elem_is_obj);`
 - `int32_t pion_chan_send(void *ch, int64_t val);` (returns 1 if sent, 0 if closed; freezes obj before enqueue)
 - `int32_t pion_chan_recv(void *ch, int64_t *out_val);` (returns 1 if received, 0 if closed & empty)
+- `int32_t pion_chan_recv_timeout(void *ch, int64_t timeout_ms, int64_t *out_val);` (`Channel::try_recv() -> Result[Option[T], Unit]` passes `timeout_ms = 0`; `Channel::recv_timeout(ms : Int64) -> Result[Option[T], Unit]` waits with a monotonic clock — `CLOCK_MONOTONIC` on Linux/macOS, `GetTickCount64` on Windows — and wakes immediately on `send` or `close`; returns `1` → `Ok(Some(v))`, `0` → `Ok(None)` when closed & empty, `-1` → `Err(())` when open & empty/timed out; `ms <= 0` is non-blocking)
 - `void    pion_chan_close(void *ch);`
 - `void*   pion_mutex_new(int64_t init_val, int32_t val_is_obj);`
 - `int64_t pion_mutex_lock(void *m);`
@@ -628,6 +629,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `int32_t pion_tcp_connect(void *w, void *host, int32_t port);` (`tcp_connect(w, host : String, port : Int) -> Int`)
 - `void*   pion_tcp_read(void *w, int32_t fd, int32_t max_bytes);` (`tcp_read(w, fd : Int, max_bytes : Int) -> String`; `""` at EOF or error)
 - `int32_t pion_tcp_write(void *w, int32_t fd, void *data);` (`tcp_write(w, fd : Int, data : String) -> Int`, bytes written; writes all or returns `-1`)
+- `int32_t pion_tcp_shutdown_write(void *w, int32_t fd);` (`tcp_shutdown_write(w, fd : Int) -> Int`; half-closes the write side with FIN — `SHUT_WR` on POSIX, `SD_SEND` on Windows — returning `0` on success or `-1` on error)
 - `void    pion_tcp_close(void *w, int32_t fd);` (`tcp_close(w, fd : Int) -> Unit`)
 - `void    pion_sleep_ms(void *w, int32_t ms);` (`sleep_ms(w, ms : Int) -> Unit`)
 
@@ -641,6 +643,10 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `int32_t pion_poll_ctl(void *w, int32_t pfd, int32_t op, int32_t fd, int32_t events);` (`poll_ctl(w, pfd : Int, op : Int, fd : Int, events : Int) -> Bool`)
 - `int32_t pion_poll_wait(void *w, int32_t pfd, void *out_fds, void *out_events, int32_t max_events, int32_t timeout_ms);` (`poll_wait(w, pfd : Int, out_fds : Array[Int], out_events : Array[Int], max_events : Int, timeout_ms : Int) -> Int`)
 - `void    pion_poll_close(void *w, int32_t pfd);` (`poll_close(w, pfd : Int) -> Unit`)
+- `int64_t pion_poll_wakeup_open(void *w);` (`poll_wakeup_open(w) -> Int64`; opens a non-blocking cross-thread wakeup pair — `eventfd` on Linux, `AF_UNIX` `socketpair` on macOS, loopback TCP socketpair on Windows — packing `(read_fd << 32) | write_fd`, or `-1` on error; wrapped as `Send` `WakeHandle` in `std/net`)
+- `int32_t pion_poll_wakeup_signal(void *w, int32_t write_fd);` (`poll_wakeup_signal(w, write_fd : Int) -> Bool`; thread-safe non-blocking signal; `EAGAIN` counts as `true` since a wakeup is already pending)
+- `int32_t pion_poll_wakeup_drain(void *w, int32_t read_fd);` (`poll_wakeup_drain(w, read_fd : Int) -> Int`; drains pending wakeups, returning `> 0` if woken, `0` if empty, `-1` on error)
+- `void    pion_poll_wakeup_close(void *w, int32_t read_fd, int32_t write_fd);` (`poll_wakeup_close(w, read_fd : Int, write_fd : Int) -> Unit`)
 
 ### 4.3 Profiler Runtime (`runtime/pion_prof.h`, `runtime/pion_prof.c` → `libpionrt_prof.a`)
 

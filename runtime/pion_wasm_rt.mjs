@@ -2518,6 +2518,17 @@ export function createPionRuntime(options = {}) {
     if (op) { syncViews(); dv.setBigInt64(op, v, true); }
     return 1;
   }
+  function pion_chan_recv_timeout(ch, _timeoutMs, outValPtr) {
+    const c = channels.get(pNum(ch));
+    const op = pNum(outValPtr);
+    if (!c || c.queue.length === 0) {
+      if (op) { syncViews(); dv.setBigInt64(op, 0n, true); }
+      return (!c || c.closed) ? 0 : -1;
+    }
+    const v = c.queue.shift();
+    if (op) { syncViews(); dv.setBigInt64(op, v, true); }
+    return 1;
+  }
   function pion_chan_close(ch) {
     const c = channels.get(pNum(ch));
     if (c) c.closed = true;
@@ -2944,7 +2955,7 @@ export function createPionRuntime(options = {}) {
 
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
 

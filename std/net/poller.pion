@@ -69,6 +69,62 @@ pub fn poller_close(w : World, p : Poller) -> Unit {
   poll_close(w, p.pfd)
 }
 
+/// Cross-thread wakeup handle registered on a `Poller` (eventfd on Linux,
+/// AF_UNIX socketpair on macOS, loopback TCP socketpair on Windows).
+/// Immutable fields only (`Int`, `AtomicInt`), so `WakeHandle` is `Send`.
+pub struct WakeHandle {
+  pub read_fd : Int
+  pub write_fd : Int
+  closed : AtomicInt
+}
+
+/// Opens a wakeup handle and registers its read end on `p` with `EV_READ`.
+pub fn poller_waker_new(w : World, p : Poller) -> Result[WakeHandle, String] {
+  let packed = poll_wakeup_open(w)
+  if packed < 0L {
+    return Err("poll_wakeup_open failed")
+  }
+  let read_fd = ((packed >> 32L) & 0x7FFFFFFFL).to_int()
+  let write_fd = (packed & 0x7FFFFFFFL).to_int()
+  if !poller_add(w, p, read_fd, EV_READ) {
+    poll_wakeup_close(w, read_fd, write_fd)
+    return Err("poller_add wakeup failed")
+  }
+  Ok(WakeHandle::{ read_fd: read_fd, write_fd: write_fd, closed: AtomicInt::new(0) })
+}
+
+/// Signals the poller to wake from `poller_wait` (safe from any thread holding `World`).
+/// Returns `false` if already closed or on OS error.
+pub fn waker_wake(w : World, h : WakeHandle) -> Bool {
+  if h.closed.load() != 0 {
+    return false
+  }
+  poll_wakeup_signal(w, h.write_fd)
+}
+
+/// Drains pending wakeup notifications on the poller thread.
+/// Returns `> 0` if woken, `0` if none pending, or `-1` on error.
+pub fn waker_drain(w : World, h : WakeHandle) -> Int {
+  if h.closed.load() != 0 {
+    return 0
+  }
+  poll_wakeup_drain(w, h.read_fd)
+}
+
+/// Returns the fd registered on the `Poller` (compare against `p.fds[i]`).
+pub fn waker_fd(h : WakeHandle) -> Int {
+  h.read_fd
+}
+
+/// Detaches the wakeup handle from `p` and closes its OS descriptors (idempotent).
+/// Call only after worker threads using `h` have finished or stopped signaling.
+pub fn waker_close(w : World, p : Poller, h : WakeHandle) -> Unit {
+  if h.closed.fetch_add(1) == 0 {
+    let _ = poller_del(w, p, h.read_fd)
+    poll_wakeup_close(w, h.read_fd, h.write_fd)
+  }
+}
+
 /// True when `mask` has every bit of `bit`.
 pub fn has_event(mask : Int, bit : Int) -> Bool {
   (mask & bit) == bit

@@ -240,6 +240,7 @@ void     pion_scope_end(void *scope);
 void*    pion_chan_new(int64_t cap, int32_t elem_is_obj);
 int32_t  pion_chan_send(void *ch, int64_t val);
 int32_t  pion_chan_recv(void *ch, int64_t *out_val);
+int32_t  pion_chan_recv_timeout(void *ch, int64_t timeout_ms, int64_t *out_val);
 void     pion_chan_close(void *ch);
 void*    pion_mutex_new(int64_t init_val, int32_t val_is_obj);
 int64_t  pion_mutex_lock(void *m);
@@ -355,6 +356,7 @@ int32_t  pion_tcp_accept(void *w_ptr, int32_t listen_fd);
 int32_t  pion_tcp_connect(void *w_ptr, void *host_str, int32_t port);
 void*    pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes);
 int32_t  pion_tcp_write(void *w_ptr, int32_t fd, void *data_str);
+int32_t  pion_tcp_shutdown_write(void *w_ptr, int32_t fd);
 void     pion_tcp_close(void *w_ptr, int32_t fd);
 void     pion_sleep_ms(void *w_ptr, int32_t ms);
 
@@ -370,6 +372,10 @@ int32_t  pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t fd, int32_t
 int32_t  pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void *out_events,
                         int32_t max_events, int32_t timeout_ms);
 void     pion_poll_close(void *w_ptr, int32_t pfd);
+int64_t  pion_poll_wakeup_open(void *w_ptr);
+int32_t  pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd);
+int32_t  pion_poll_wakeup_drain(void *w_ptr, int32_t read_fd);
+void     pion_poll_wakeup_close(void *w_ptr, int32_t read_fd, int32_t write_fd);
 
 /* Portable SIMD Vector & Quantized INT8 Matvec Primitives (P75-B, 3-entrypoint ABI) */
 int32_t  pion_simd_i8_dot(void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len);
