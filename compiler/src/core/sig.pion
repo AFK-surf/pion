@@ -819,6 +819,82 @@ struct SigDepCtx {
   field_put_params : Array[String]
   ret_targets : Array[String]
   mut isolated_struct_locals : Map[String, Bool]
+  // Shared immutable empty sentinels (never mutated) and LIFO worklist stacks
+  empty_strs : Array[String]
+  empty_evals : Array[SigLocalLetEval]
+  empty_str_arr_map : Map[String, Array[String]]
+  dep_w_kind : Array[Int]
+  dep_w_expr : Array[Expr]
+  dep_w_binds : Array[Array[String]]
+}
+
+///|
+fn sig_small_int_str(n : Int) -> String {
+  match n {
+    0 => "0"
+    1 => "1"
+    2 => "2"
+    3 => "3"
+    4 => "4"
+    5 => "5"
+    6 => "6"
+    7 => "7"
+    8 => "8"
+    9 => "9"
+    10 => "10"
+    11 => "11"
+    12 => "12"
+    13 => "13"
+    14 => "14"
+    15 => "15"
+    _ => n.to_string()
+  }
+}
+
+///|
+fn sig_is_trivial_value_leaf(e : Expr) -> Bool {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EUnit(_)
+    | EBinary(_, _, _, _)
+    | EUnary(_, _, _)
+    | EIs(_, _, _)
+    | EInterp(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn sig_is_trivial_value_expr(e : Expr) -> Bool {
+  let inner = match e {
+    EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x
+    x => x
+  }
+  sig_is_trivial_value_leaf(inner)
+}
+
+///|
+/// Return a writable array, allocating a fresh `[]` only when `xs` is the
+/// shared read-only empty sentinel (`ctx.empty_strs`), while preserving
+/// reference aliasing for ordinary empty arrays (e.g. repeated payload unpacks).
+fn sig_writable_strs(
+  xs : Array[String],
+  empty_sentinel : Array[String],
+) -> Array[String] {
+  if physical_equal(xs, empty_sentinel) {
+    []
+  } else {
+    xs
+  }
 }
 
 ///|
@@ -879,6 +955,12 @@ fn sig_dep_ctx_new(
     field_put_params: [],
     ret_targets: [],
     isolated_struct_locals: Map([]),
+    empty_strs: [],
+    empty_evals: [],
+    empty_str_arr_map: Map([]),
+    dep_w_kind: [],
+    dep_w_expr: [],
+    dep_w_binds: [],
   }
 }
 
@@ -939,6 +1021,12 @@ fn sig_dep_ctx_child_for_cb(
     field_put_params: parent.field_put_params,
     ret_targets: [],
     isolated_struct_locals: Map([]),
+    empty_strs: parent.empty_strs,
+    empty_evals: parent.empty_evals,
+    empty_str_arr_map: parent.empty_str_arr_map,
+    dep_w_kind: parent.dep_w_kind,
+    dep_w_expr: parent.dep_w_expr,
+    dep_w_binds: parent.dep_w_binds,
   }
 }
 
@@ -1445,7 +1533,7 @@ fn sig_collect_expr_param_srcs_env(
         None => {
           let spidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, src_name)
           if spidx >= 0 {
-            sig_union_str_array(out, [ctx.cur_fn_key + "|" + spidx.to_string()])
+            sig_push_unique_str(out, ctx.cur_fn_key + "|" + sig_small_int_str(spidx))
           } else if sig_is_bound(bound, src_name) {
             match sig_local_callable_get_entry(bound, ctx, src_name) {
               Some(se) => sig_union_str_array(out, sig_entry_all_param_srcs(se, ctx))
@@ -1494,7 +1582,21 @@ fn sig_collect_expr_param_srcs(
   ctx : SigDepCtx,
   out : Array[String],
 ) -> Unit {
-  sig_collect_expr_param_srcs_env(e, bound, ctx, Map([]), out)
+  match e {
+    EIdent(_, _)
+    | EMove(_, _)
+    | EAs(_, _, _)
+    | ETry(_, _)
+    | EMutArg(_, _)
+    | ENamedArg(_, _, _, _)
+    | EIf(_, _, _, _)
+    | EMatch(_, _, _)
+    | EBlock(_, _)
+    | EIndex(_, _, _)
+    | EField(_, _, _) =>
+      sig_collect_expr_param_srcs_env(e, bound, ctx, ctx.empty_str_arr_map, out)
+    _ => ()
+  }
 }
 
 ///|
@@ -1651,6 +1753,24 @@ fn sig_eval_local_let_rhs(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> SigLocalLetEval {
+  let unwrapped = match init_e {
+    EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x
+    x => x
+  }
+  if sig_is_trivial_value_leaf(unwrapped) {
+    return SigLocalLetEval::{
+      targets: ctx.empty_strs,
+      exact: false,
+      cslots: ctx.empty_strs,
+      cslot_unknown: false,
+      param_srcs: ctx.empty_strs,
+      site_key: span_key(expr_span(init_e)),
+      payload_evals: ctx.empty_evals,
+      field_targets: ctx.empty_str_arr_map,
+      field_param_srcs: ctx.empty_str_arr_map,
+      fields_exact: false,
+    }
+  }
   let lt : Array[String] = []
   let lfwd : Array[Int] = []
   let cslots : Array[String] = []
@@ -1660,10 +1780,6 @@ fn sig_eval_local_let_rhs(
   let field_targets : Map[String, Array[String]] = Map([])
   let field_param_srcs : Map[String, Array[String]] = Map([])
   let mut fields_exact = false
-  let unwrapped = match init_e {
-    EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x
-    x => x
-  }
   let is_exact = match unwrapped {
     EArrayLit(xs, sp) => {
       let ck = sig_cslot_for_site(ctx, "lit:" + span_key(sp))
@@ -1931,21 +2047,6 @@ fn sig_eval_local_let_rhs(
         }
         ex
       }
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EUnit(_)
-    | EBinary(_, _, _, _)
-    | EUnary(_, _, _)
-    | EIs(_, _, _)
-    | EInterp(_, _) => false
     _ => {
       sig_collect_expr_param_srcs(init_e, bound, ctx, param_srcs)
       let ex = sig_extract_callable_targets(init_e, bound, ctx, lt, lfwd)
@@ -1990,7 +2091,7 @@ fn sig_commit_local_let(
         Some(existing) => {
           match ctx.mut_slot_targets.get(existing) {
             Some(cur) => sig_union_str_array(cur, ev.targets)
-            None => ctx.mut_slot_targets.set(existing, ev.targets)
+            None => ctx.mut_slot_targets.set(existing, sig_writable_strs(ev.targets, ctx.empty_strs))
           }
           let prev_ex = match ctx.mut_slot_exact.get(existing) {
             Some(b) => b
@@ -2013,7 +2114,7 @@ fn sig_commit_local_let(
           let sk = "$slot_" + ctx.cb_prefix + ctx.cb_counter.to_string()
           ctx.cb_counter = ctx.cb_counter + 1
           ctx.mut_slot_by_site.set(msite, sk)
-          ctx.mut_slot_targets.set(sk, ev.targets)
+          ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
           ctx.mut_slot_exact.set(sk, ev.exact)
           ctx.mut_slot_order.push(sk)
           if ev.param_srcs.length() > 0 {
@@ -2027,7 +2128,7 @@ fn sig_commit_local_let(
     } else {
       let sk = "$slot_" + ctx.cb_prefix + ctx.cb_counter.to_string()
       ctx.cb_counter = ctx.cb_counter + 1
-      ctx.mut_slot_targets.set(sk, ev.targets)
+      ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
       ctx.mut_slot_exact.set(sk, ev.exact)
       ctx.mut_slot_order.push(sk)
       if ev.param_srcs.length() > 0 {
@@ -2037,6 +2138,8 @@ fn sig_commit_local_let(
       }
       sk
     }
+    let entry_cslots = sig_writable_strs(ev.cslots, ctx.empty_strs)
+    let entry_psrcs = sig_writable_strs(ev.param_srcs, ctx.empty_strs)
     sig_local_callable_set_entry(
       bound,
       ctx,
@@ -2046,12 +2149,12 @@ fn sig_commit_local_let(
         targets: [slot_key],
         exact: false,
         slot_key: slot_key,
-        cslots: ev.cslots,
+        cslots: entry_cslots,
         cslot_unknown: ev.cslot_unknown,
-        param_srcs: ev.param_srcs,
-        payload_evals: [],
-        field_targets: Map([]),
-        field_param_srcs: Map([]),
+        param_srcs: entry_psrcs,
+        payload_evals: ctx.empty_evals,
+        field_targets: ctx.empty_str_arr_map,
+        field_param_srcs: ctx.empty_str_arr_map,
         fields_exact: false,
       },
     )
@@ -2061,18 +2164,23 @@ fn sig_commit_local_let(
     ev.param_srcs.length() > 0 ||
     ev.payload_evals.length() > 0 ||
     ev.fields_exact {
+    // Only replace the shared read-only empty sentinel (`ctx.empty_strs`); preserve
+    // ordinary empty array aliasing across repeated destructurings of a boxed payload.
+    let entry_targets = sig_writable_strs(ev.targets, ctx.empty_strs)
+    let entry_cslots = sig_writable_strs(ev.cslots, ctx.empty_strs)
+    let entry_psrcs = sig_writable_strs(ev.param_srcs, ctx.empty_strs)
     sig_local_callable_set_entry(
       bound,
       ctx,
       name,
       SigLocalCallable::{
         depth: d,
-        targets: ev.targets,
+        targets: entry_targets,
         exact: ev.exact,
         slot_key: "",
-        cslots: ev.cslots,
+        cslots: entry_cslots,
         cslot_unknown: ev.cslot_unknown,
-        param_srcs: ev.param_srcs,
+        param_srcs: entry_psrcs,
         payload_evals: ev.payload_evals,
         field_targets: ev.field_targets,
         field_param_srcs: ev.field_param_srcs,
@@ -2090,6 +2198,10 @@ fn sig_bind_local_let(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> Unit {
+  if !is_mut && sig_is_trivial_value_expr(init_e) {
+    sig_bound_push(bound, name)
+    return
+  }
   let ev = sig_eval_local_let_rhs(init_e, bound, ctx)
   sig_commit_local_let(name, is_mut, ev, bound, ctx)
 }
@@ -2118,6 +2230,9 @@ fn sig_assign_local(
 ) -> Unit {
   let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, name)
   if pidx >= 0 {
+    if sig_is_trivial_value_expr(rhs) {
+      return
+    }
     let rt : Array[String] = []
     let rfwd : Array[Int] = []
     let _ = sig_extract_callable_targets(rhs, bound, ctx, rt, rfwd)
@@ -2125,6 +2240,35 @@ fn sig_assign_local(
     return
   }
   if !sig_is_bound(bound, name) {
+    return
+  }
+  if sig_is_trivial_value_expr(rhs) {
+    match sig_local_callable_get_entry(bound, ctx, name) {
+      Some(entry) => {
+        let mut dci = 0
+        while dci < entry.cslots.length() {
+          ctx.cslot_dirty.set(entry.cslots[dci], true)
+          dci = dci + 1
+        }
+        if entry.slot_key != "" {
+          if ctx.cond_depth == 0 {
+            while entry.cslots.length() > 0 {
+              let _ = entry.cslots.pop()
+            }
+            entry.cslot_unknown = true
+          } else {
+            entry.cslot_unknown = true
+          }
+          if !ctx.mut_slot_targets.contains(entry.slot_key) {
+            ctx.mut_slot_targets.set(entry.slot_key, [])
+          }
+          ctx.mut_slot_exact.set(entry.slot_key, false)
+        } else {
+          entry.exact = false
+        }
+      }
+      None => ()
+    }
     return
   }
   let lt : Array[String] = []
@@ -2349,7 +2493,7 @@ fn sig_emit_mut_slot_fdeps(sb : StringBuilder, ctx : SigDepCtx) -> Unit {
       scalls.push(tlist[ti] + "@0")
       ti = ti + 1
     }
-    sb.write_string(sig_format_dep_line("#fdep ", slot_key, [], scalls))
+    sig_write_dep_line(sb, "#fdep ", slot_key, ctx.empty_strs, scalls)
     let is_ex = match ctx.mut_slot_exact.get(slot_key) {
       Some(b) => b
       None => false
@@ -2399,7 +2543,7 @@ fn sig_emit_mut_slot_fdeps(sb : StringBuilder, ctx : SigDepCtx) -> Unit {
     if hi < hub_lens.length() {
       scalls.push(sig_cslot_hub_key(ctx, hub_lens[hi]) + "@0")
     }
-    sb.write_string(sig_format_dep_line("#fdep ", ck, [], scalls))
+    sig_write_dep_line(sb, "#fdep ", ck, ctx.empty_strs, scalls)
     let dirty = ci < ctx.cslot_dirty_prefix_max[0] || sig_cslot_is_dirty(ctx, ck)
     let all_fkeys : Array[String] = []
     match ctx.cslot_fields.get(ck) {
@@ -2433,7 +2577,7 @@ fn sig_emit_mut_slot_fdeps(sb : StringBuilder, ctx : SigDepCtx) -> Unit {
           None => ()
         }
       }
-      sb.write_string(sig_format_dep_line("#fdep ", ck + "$f" + fk, [], fcalls))
+      sig_write_dep_line(sb, "#fdep ", ck + "$f" + fk, ctx.empty_strs, fcalls)
       fi = fi + 1
     }
     ci = ci + 1
@@ -2455,7 +2599,7 @@ fn sig_emit_mut_slot_fdeps(sb : StringBuilder, ctx : SigDepCtx) -> Unit {
     if hr + 1 < hub_lens.length() {
       hcalls.push(sig_cslot_hub_key(ctx, hub_lens[hr + 1]) + "@0")
     }
-    sb.write_string(sig_format_dep_line("#fdep ", hkey, [], hcalls))
+    sig_write_dep_line(sb, "#fdep ", hkey, ctx.empty_strs, hcalls)
     hr = hr + 1
   }
   let mut li = 0
@@ -3121,11 +3265,15 @@ fn sig_scan_param_escape_expr(
     }
     _ => ()
   }
-  let empty_binds : Array[String] = []
-  let w_kind : Array[Int] = [0]
-  let w_expr : Array[Expr] = [e]
-  let w_binds : Array[Array[String]] = [empty_binds]
-  while w_kind.length() > 0 {
+  let empty_binds = ctx.empty_strs
+  let w_kind = ctx.dep_w_kind
+  let w_expr = ctx.dep_w_expr
+  let w_binds = ctx.dep_w_binds
+  let base_depth = w_kind.length()
+  w_kind.push(0)
+  w_expr.push(e)
+  w_binds.push(empty_binds)
+  while w_kind.length() > base_depth {
     let kind = match w_kind.pop() {
       Some(k) => k
       None => break
@@ -3795,7 +3943,7 @@ fn sig_extract_callable_targets(
                 let ev_k = if ni < rhs_ev.payload_evals.length() {
                   rhs_ev.payload_evals[ni]
                 } else {
-                  sig_unpack_fallback_eval(rhs_ev)
+                  sig_unpack_fallback_eval(rhs_ev, ctx)
                 }
                 sig_commit_local_let(names[ni], false, ev_k, bound, ctx)
                 local_binds.push(names[ni])
@@ -4301,17 +4449,20 @@ fn sig_format_call_desc(
   ctx : SigDepCtx,
 ) -> String {
   let mut pos_count = pos_base
-  let named : Array[String] = []
-  let cb_bindings : Array[String] = []
-  let pending_fwd_pidx : Array[Int] = []
-  let pending_fwd_slot : Array[String] = []
+  let mut named_opt : Option[Array[String]] = None
+  let mut cb_bindings_opt : Option[Array[String]] = None
+  let mut pending_fwd_pidx_opt : Option[Array[Int]] = None
+  let mut pending_fwd_slot_opt : Option[Array[String]] = None
   let mut i = 0
   while i < args.length() {
     let mut slot_key = ""
     let mut is_mut_arg = false
     let inner = match args[i] {
       ENamedArg(aname, _, e, _) => {
-        named.push(aname)
+        match named_opt {
+          Some(ns) => ns.push(aname)
+          None => named_opt = Some([aname])
+        }
         slot_key = aname
         match e {
           EMutArg(me, _) => {
@@ -4323,12 +4474,12 @@ fn sig_format_call_desc(
       }
       EMutArg(e, _) => {
         is_mut_arg = true
-        slot_key = pos_count.to_string()
+        slot_key = sig_small_int_str(pos_count)
         pos_count = pos_count + 1
         e
       }
       e => {
-        slot_key = pos_count.to_string()
+        slot_key = sig_small_int_str(pos_count)
         pos_count = pos_count + 1
         e
       }
@@ -4336,14 +4487,15 @@ fn sig_format_call_desc(
     if is_mut_arg {
       sig_mark_mut_place_dirty(inner, bound, ctx)
     }
+    let mut skip_callable_extract = false
     if target != "?" {
       match inner {
         EIdent(aname, _) => {
           let my_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, aname)
           if my_pidx >= 0 {
-            sig_union_str_array(
+            sig_push_unique_str(
               ctx.mut_param_fwds,
-              [my_pidx.to_string() + "|" + target + "|" + slot_key],
+              sig_small_int_str(my_pidx) + "|" + target + "|" + slot_key,
             )
           } else if sig_is_bound(bound, aname) {
             match sig_local_callable_get_entry(bound, ctx, aname) {
@@ -4356,9 +4508,9 @@ fn sig_format_call_desc(
                     let psrc = psrcs[pi2]
                     let sep = sig_find_char(psrc, 124, 0)
                     if sep > 0 && slice_str(psrc, 0, sep) != ctx.cur_fn_key {
-                      sig_union_str_array(
+                      sig_push_unique_str(
                         ctx.cb_param_fwds,
-                        [psrc + "|" + target + "|" + slot_key],
+                        psrc + "|" + target + "|" + slot_key,
                       )
                     }
                     pi2 = pi2 + 1
@@ -4376,120 +4528,168 @@ fn sig_format_call_desc(
                   sig_link_all_cslots_mut(ctx, target, slot_key, false)
                 }
               }
-              None => ()
+              None => skip_callable_extract = true
             }
           }
         }
-        _ => {
-          let rname = sig_mut_place_root(inner)
-          if rname != "" {
-            let r_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname)
-            if r_pidx >= 0 {
-              sig_union_str_array(
-                ctx.mut_param_fwds,
-                [r_pidx.to_string() + "|" + target + "|" + slot_key],
-              )
-            } else if sig_is_bound(bound, rname) {
-              match sig_local_callable_get_entry(bound, ctx, rname) {
-                Some(entry) => {
-                  let psrcs = sig_entry_all_param_srcs(entry, ctx)
-                  if psrcs.length() > 0 {
-                    sig_record_param_srcs_fwd(ctx, psrcs, target, slot_key)
+        _ =>
+          if sig_is_trivial_value_expr(inner) {
+            skip_callable_extract = true
+          } else {
+            let rname = sig_mut_place_root(inner)
+            if rname != "" {
+              let r_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname)
+              if r_pidx >= 0 {
+                sig_push_unique_str(
+                  ctx.mut_param_fwds,
+                  sig_small_int_str(r_pidx) + "|" + target + "|" + slot_key,
+                )
+              } else if sig_is_bound(bound, rname) {
+                match sig_local_callable_get_entry(bound, ctx, rname) {
+                  Some(entry) => {
+                    let psrcs = sig_entry_all_param_srcs(entry, ctx)
+                    if psrcs.length() > 0 {
+                      sig_record_param_srcs_fwd(ctx, psrcs, target, slot_key)
+                    }
+                    if is_mut_arg && entry.slot_key != "" {
+                      sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|" + slot_key)
+                    }
+                    let mut ci2 = 0
+                    while ci2 < entry.cslots.length() {
+                      sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|" + slot_key)
+                      ci2 = ci2 + 1
+                    }
+                    if entry.cslot_unknown {
+                      sig_link_all_cslots_mut(ctx, target, slot_key, false)
+                    }
                   }
-                  if is_mut_arg && entry.slot_key != "" {
-                    sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|" + slot_key)
-                  }
-                  let mut ci2 = 0
-                  while ci2 < entry.cslots.length() {
-                    sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|" + slot_key)
-                    ci2 = ci2 + 1
-                  }
-                  if entry.cslot_unknown {
-                    sig_link_all_cslots_mut(ctx, target, slot_key, false)
-                  }
+                  None => ()
                 }
-                None => ()
+              }
+            } else {
+              let aev = sig_eval_local_let_rhs(inner, bound, ctx)
+              if aev.param_srcs.length() > 0 {
+                sig_record_param_srcs_fwd(ctx, aev.param_srcs, target, slot_key)
+              }
+              let mut ci2 = 0
+              while ci2 < aev.cslots.length() {
+                ctx.cslot_dirty.set(aev.cslots[ci2], true)
+                sig_add_slot_mut_link(ctx, aev.cslots[ci2] + "|" + target + "|" + slot_key)
+                ci2 = ci2 + 1
+              }
+              if aev.cslot_unknown {
+                sig_link_all_cslots_mut(ctx, target, slot_key, true)
               }
             }
-          } else {
-            let aev = sig_eval_local_let_rhs(inner, bound, ctx)
-            if aev.param_srcs.length() > 0 {
-              sig_record_param_srcs_fwd(ctx, aev.param_srcs, target, slot_key)
-            }
-            let mut ci2 = 0
-            while ci2 < aev.cslots.length() {
-              ctx.cslot_dirty.set(aev.cslots[ci2], true)
-              sig_add_slot_mut_link(ctx, aev.cslots[ci2] + "|" + target + "|" + slot_key)
-              ci2 = ci2 + 1
-            }
-            if aev.cslot_unknown {
-              sig_link_all_cslots_mut(ctx, target, slot_key, true)
-            }
           }
+      }
+    } else if sig_is_trivial_value_expr(inner) {
+      skip_callable_extract = true
+    }
+    if !skip_callable_extract {
+      let ctargets : Array[String] = []
+      let cfwd : Array[Int] = []
+      let _ = sig_extract_callable_targets(inner, bound, ctx, ctargets, cfwd)
+      let mut fi = 0
+      while fi < cfwd.length() {
+        match pending_fwd_pidx_opt {
+          Some(ps) => ps.push(cfwd[fi])
+          None => pending_fwd_pidx_opt = Some([cfwd[fi]])
         }
+        match pending_fwd_slot_opt {
+          Some(ss) => ss.push(slot_key)
+          None => pending_fwd_slot_opt = Some([slot_key])
+        }
+        fi = fi + 1
+      }
+      let mut ti = 0
+      while ti < ctargets.length() {
+        let cb_entry = slot_key + "=" + ctargets[ti]
+        match cb_bindings_opt {
+          Some(bs) => bs.push(cb_entry)
+          None => cb_bindings_opt = Some([cb_entry])
+        }
+        ti = ti + 1
       }
     }
-    let ctargets : Array[String] = []
-    let cfwd : Array[Int] = []
-    let _ = sig_extract_callable_targets(inner, bound, ctx, ctargets, cfwd)
-    let mut fi = 0
-    while fi < cfwd.length() {
-      pending_fwd_pidx.push(cfwd[fi])
-      pending_fwd_slot.push(slot_key)
-      fi = fi + 1
+    i = i + 1
+  }
+  let pos_str = sig_small_int_str(pos_count)
+  if named_opt is None && cb_bindings_opt is None && pending_fwd_pidx_opt is None {
+    return target + "@" + pos_str
+  }
+  let call_tail = match named_opt {
+    None => "@" + pos_str
+    Some(named) => {
+      sig_sort_strs(named)
+      let tail_sb = StringBuilder()
+      tail_sb.write_string("@")
+      tail_sb.write_string(pos_str)
+      i = 0
+      while i < named.length() {
+        tail_sb.write_string(";")
+        tail_sb.write_string(named[i])
+        i = i + 1
+      }
+      tail_sb.to_string()
     }
-    let mut ti = 0
-    while ti < ctargets.length() {
-      cb_bindings.push(slot_key + "=" + ctargets[ti])
-      ti = ti + 1
+  }
+  match pending_fwd_pidx_opt {
+    Some(pending_fwd_pidx) =>
+      match pending_fwd_slot_opt {
+        Some(pending_fwd_slot) => {
+          i = 0
+          while i < pending_fwd_pidx.length() {
+            let fk = sig_small_int_str(pending_fwd_pidx[i]) +
+              ">" +
+              target +
+              ">" +
+              pending_fwd_slot[i] +
+              call_tail
+            if !ctx.fwd_callp.contains(fk) {
+              ctx.fwd_callp.set(fk, true)
+              ctx.fwd_callp_list.push(fk)
+            }
+            i = i + 1
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+  match cb_bindings_opt {
+    None => target + call_tail
+    Some(cb_bindings) => {
+      sig_sort_strs(cb_bindings)
+      let sb = StringBuilder()
+      sb.write_string(target)
+      sb.write_string(call_tail)
+      i = 0
+      while i < cb_bindings.length() {
+        sb.write_string("?")
+        sb.write_string(cb_bindings[i])
+        i = i + 1
+      }
+      sb.to_string()
     }
-    i = i + 1
   }
-  sig_sort_strs(named)
-  sig_sort_strs(cb_bindings)
-  let tail_sb = StringBuilder()
-  tail_sb.write_string("@")
-  tail_sb.write_string(pos_count.to_string())
-  i = 0
-  while i < named.length() {
-    tail_sb.write_string(";")
-    tail_sb.write_string(named[i])
-    i = i + 1
-  }
-  let call_tail = tail_sb.to_string()
-  i = 0
-  while i < pending_fwd_pidx.length() {
-    let fk = pending_fwd_pidx[i].to_string() + ">" + target + ">" + pending_fwd_slot[i] + call_tail
-    if !ctx.fwd_callp.contains(fk) {
-      ctx.fwd_callp.set(fk, true)
-      ctx.fwd_callp_list.push(fk)
-    }
-    i = i + 1
-  }
-  let sb = StringBuilder()
-  sb.write_string(target)
-  sb.write_string(call_tail)
-  i = 0
-  while i < cb_bindings.length() {
-    sb.write_string("?")
-    sb.write_string(cb_bindings[i])
-    i = i + 1
-  }
-  sb.to_string()
 }
 
 ///|
 fn sig_entry_may_have_cb(entry : SigLocalCallable, ctx : SigDepCtx) -> Bool {
-  if entry.targets.length() > 0 {
-    return true
+  if entry.targets.length() == 0 ||
+    (entry.targets.length() == 1 &&
+      entry.slot_key != "" &&
+      entry.targets[0] == entry.slot_key) {
+    if entry.slot_key == "" {
+      return false
+    }
+    return match ctx.mut_slot_targets.get(entry.slot_key) {
+      Some(st) => st.length() > 0
+      None => false
+    }
   }
-  if entry.slot_key == "" {
-    return false
-  }
-  match ctx.mut_slot_targets.get(entry.slot_key) {
-    Some(st) => st.length() > 0
-    None => false
-  }
+  true
 }
 
 ///|
@@ -4498,7 +4698,11 @@ fn sig_collect_entry_cb_targets(
   ctx : SigDepCtx,
   out : Array[String],
 ) -> Unit {
-  if entry.targets.length() == 0 {
+  let single_self_slot = entry.targets.length() == 0 ||
+    (entry.targets.length() == 1 &&
+      entry.slot_key != "" &&
+      entry.targets[0] == entry.slot_key)
+  if single_self_slot {
     if entry.slot_key == "" {
       return
     }
@@ -4592,16 +4796,52 @@ fn sig_entry_is_pure_cb_local(entry : SigLocalCallable, ctx : SigDepCtx) -> Bool
   if entry.cslots.length() > 0 || entry.cslot_unknown {
     return false
   }
-  if entry.targets.length() == 0 {
+  let single_self_slot = entry.targets.length() == 0 ||
+    (entry.targets.length() == 1 &&
+      entry.slot_key != "" &&
+      entry.targets[0] == entry.slot_key)
+  if single_self_slot {
     if entry.slot_key == "" {
       return false
     }
     match ctx.mut_slot_targets.get(entry.slot_key) {
-      Some(st) =>
+      None => return false
+      Some(st) => {
         if st.length() == 0 {
           return false
         }
-      None => return false
+        let mut has_nested_slot = false
+        let mut si = 0
+        while si < st.length() {
+          let t = st[si]
+          if starts_with_str(t, "$slot_") {
+            has_nested_slot = true
+            break
+          } else if !starts_with_str(t, "$cb_") {
+            return false
+          }
+          si = si + 1
+        }
+        if !has_nested_slot {
+          return true
+        }
+      }
+    }
+  } else if entry.slot_key == "" {
+    let mut has_nested_slot = false
+    let mut ti = 0
+    while ti < entry.targets.length() {
+      let t = entry.targets[ti]
+      if starts_with_str(t, "$slot_") {
+        has_nested_slot = true
+        break
+      } else if !starts_with_str(t, "$cb_") {
+        return false
+      }
+      ti = ti + 1
+    }
+    if !has_nested_slot {
+      return entry.targets.length() > 0
     }
   }
   let seen : Map[String, Bool] = Map([])
@@ -4742,11 +4982,15 @@ fn sig_collect_expr_deps(
   // Iterative worklist for deep EBinary chains (including left-to-right `&&` `is` bindings);
   // skips bare EClosure bodies (creation != execution; callback closures are tracked at call sites).
   // kind: 0 = visit expr, 1 = push binds, 2 = pop binds
-  let empty_binds : Array[String] = []
-  let w_kind : Array[Int] = [0]
-  let w_expr : Array[Expr] = [e]
-  let w_binds : Array[Array[String]] = [empty_binds]
-  while w_kind.length() > 0 {
+  let empty_binds = ctx.empty_strs
+  let w_kind = ctx.dep_w_kind
+  let w_expr = ctx.dep_w_expr
+  let w_binds = ctx.dep_w_binds
+  let base_depth = w_kind.length()
+  w_kind.push(0)
+  w_expr.push(e)
+  w_binds.push(empty_binds)
+  while w_kind.length() > base_depth {
     let kind = match w_kind.pop() {
       Some(k) => k
       None => break
@@ -5850,7 +6094,7 @@ fn sig_empty_local_let_eval() -> SigLocalLetEval {
 }
 
 ///|
-fn sig_unpack_fallback_eval(ev : SigLocalLetEval) -> SigLocalLetEval {
+fn sig_unpack_fallback_eval(ev : SigLocalLetEval, ctx : SigDepCtx) -> SigLocalLetEval {
   let targets : Array[String] = []
   sig_union_str_array(targets, ev.targets)
   sig_union_str_array(targets, ev.cslots)
@@ -5859,7 +6103,7 @@ fn sig_unpack_fallback_eval(ev : SigLocalLetEval) -> SigLocalLetEval {
     exact: false,
     cslots: [],
     cslot_unknown: true,
-    param_srcs: ev.param_srcs,
+    param_srcs: sig_writable_strs(ev.param_srcs, ctx.empty_strs),
     site_key: ev.site_key,
     payload_evals: [],
     field_targets: Map([]),
@@ -5920,7 +6164,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -5942,7 +6186,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -5969,7 +6213,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -5995,7 +6239,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -6369,7 +6613,7 @@ fn sig_collect_and_eval_tuple_rhs(
         if k < rhs_ev.payload_evals.length() {
           evals.push(rhs_ev.payload_evals[k])
         } else {
-          let fb = sig_unpack_fallback_eval(rhs_ev)
+          let fb = sig_unpack_fallback_eval(rhs_ev, ctx)
           let ps : Array[String] = []
           sig_union_str_array(ps, fb.param_srcs)
           sig_collect_tuple_elem_param_srcs_env(init_e, k, bound, ctx, Map([]), ps)
@@ -6756,15 +7000,19 @@ fn sig_collect_stmts_deps_impl(
 }
 
 ///|
-fn sig_format_dep_line(
+fn sig_write_dep_line(
+  sb : StringBuilder,
   prefix : String,
   name : String,
   idents : Array[String],
   calls : Array[String],
-) -> String {
-  sig_sort_strs(idents)
-  sig_sort_strs(calls)
-  let sb = StringBuilder()
+) -> Unit {
+  if idents.length() > 1 {
+    sig_sort_strs(idents)
+  }
+  if calls.length() > 1 {
+    sig_sort_strs(calls)
+  }
   sb.write_string(prefix)
   sb.write_string(name)
   sb.write_string("|")
@@ -6786,6 +7034,17 @@ fn sig_format_dep_line(
     i = i + 1
   }
   sb.write_string("\n")
+}
+
+///|
+fn sig_format_dep_line(
+  prefix : String,
+  name : String,
+  idents : Array[String],
+  calls : Array[String],
+) -> String {
+  let sb = StringBuilder()
+  sig_write_dep_line(sb, prefix, name, idents, calls)
   sb.to_string()
 }
 
@@ -6797,72 +7056,76 @@ fn sig_emit_fcallp_line(
   ctx : SigDepCtx,
 ) -> Unit {
   // Emit `#fcallp <fn_key>|<pnames_csv>|<direct_pidx_csv>|<fwd_csv>`
-  let cp_sb = StringBuilder()
-  cp_sb.write_string("#fcallp ")
-  cp_sb.write_string(fn_key)
-  cp_sb.write_string("|")
+  sb.write_string("#fcallp ")
+  sb.write_string(fn_key)
+  sb.write_string("|")
   let mut pi = 0
   while pi < pnames.length() {
     if pi > 0 {
-      cp_sb.write_string(",")
+      sb.write_string(",")
     }
-    cp_sb.write_string(pnames[pi])
+    sb.write_string(pnames[pi])
     pi = pi + 1
   }
-  cp_sb.write_string("|")
+  sb.write_string("|")
   let mut first_dc = true
   pi = 0
   while pi < pnames.length() {
     if ctx.direct_callp.contains(pi) {
       if !first_dc {
-        cp_sb.write_string(",")
+        sb.write_string(",")
       }
-      cp_sb.write_string(pi.to_string())
+      sb.write_string(sig_small_int_str(pi))
       first_dc = false
     }
     pi = pi + 1
   }
-  cp_sb.write_string("|")
-  sig_sort_strs(ctx.fwd_callp_list)
+  sb.write_string("|")
+  if ctx.fwd_callp_list.length() > 1 {
+    sig_sort_strs(ctx.fwd_callp_list)
+  }
   let mut fi = 0
   while fi < ctx.fwd_callp_list.length() {
     if fi > 0 {
-      cp_sb.write_string(",")
+      sb.write_string(",")
     }
-    cp_sb.write_string(ctx.fwd_callp_list[fi])
+    sb.write_string(ctx.fwd_callp_list[fi])
     fi = fi + 1
   }
-  cp_sb.write_string("\n")
-  sb.write_string(cp_sb.to_string())
+  sb.write_string("\n")
   // Emit `#fmutw <fn_key>|<pidx>|<t1>,<t2>,...` and `#fmutfwd <fn_key>|<pidx>|<callee>|<callee_slot>`
-  pi = 0
-  while pi < pnames.length() {
-    match ctx.mut_param_writes.get(pi) {
-      Some(wlist) =>
-        if wlist.length() > 0 {
-          sig_sort_strs(wlist)
-          let w_sb = StringBuilder()
-          w_sb.write_string("#fmutw ")
-          w_sb.write_string(fn_key)
-          w_sb.write_string("|")
-          w_sb.write_string(pi.to_string())
-          w_sb.write_string("|")
-          let mut wi = 0
-          while wi < wlist.length() {
-            if wi > 0 {
-              w_sb.write_string(",")
+  if ctx.mut_param_writes.length() > 0 {
+    pi = 0
+    while pi < pnames.length() {
+      match ctx.mut_param_writes.get(pi) {
+        Some(wlist) =>
+          if wlist.length() > 0 {
+            if wlist.length() > 1 {
+              sig_sort_strs(wlist)
             }
-            w_sb.write_string(wlist[wi])
-            wi = wi + 1
+            sb.write_string("#fmutw ")
+            sb.write_string(fn_key)
+            sb.write_string("|")
+            sb.write_string(sig_small_int_str(pi))
+            sb.write_string("|")
+            let mut wi = 0
+            while wi < wlist.length() {
+              if wi > 0 {
+                sb.write_string(",")
+              }
+              sb.write_string(wlist[wi])
+              wi = wi + 1
+            }
+            sb.write_string("\n")
           }
-          w_sb.write_string("\n")
-          sb.write_string(w_sb.to_string())
-        }
-      None => ()
+        None => ()
+      }
+      pi = pi + 1
     }
-    pi = pi + 1
   }
-  sig_sort_strs(ctx.mut_param_fwds)
+  if ctx.mut_param_fwds.length() > 1 {
+    sig_sort_strs(ctx.mut_param_fwds)
+  }
   let mut mfi = 0
   while mfi < ctx.mut_param_fwds.length() {
     sb.write_string("#fmutfwd ")
@@ -6873,37 +7136,43 @@ fn sig_emit_fcallp_line(
     mfi = mfi + 1
   }
   // Emit conditional closure outer-param writes `#fcbw` and forwards `#fcbfwd`
-  let cb_wkeys = ctx.cb_mut_writes.keys()
-  sig_sort_strs(cb_wkeys)
-  let mut cwi = 0
-  while cwi < cb_wkeys.length() {
-    let psrc = cb_wkeys[cwi]
-    match ctx.cb_mut_writes.get(psrc) {
-      Some(wlist) =>
-        if wlist.length() > 0 {
-          sig_sort_strs(wlist)
-          let w_sb = StringBuilder()
-          w_sb.write_string("#fcbw ")
-          w_sb.write_string(fn_key)
-          w_sb.write_string("|")
-          w_sb.write_string(psrc)
-          w_sb.write_string("|")
-          let mut wi = 0
-          while wi < wlist.length() {
-            if wi > 0 {
-              w_sb.write_string(",")
-            }
-            w_sb.write_string(wlist[wi])
-            wi = wi + 1
-          }
-          w_sb.write_string("\n")
-          sb.write_string(w_sb.to_string())
-        }
-      None => ()
+  if ctx.cb_mut_writes.length() > 0 {
+    let cb_wkeys = ctx.cb_mut_writes.keys()
+    if cb_wkeys.length() > 1 {
+      sig_sort_strs(cb_wkeys)
     }
-    cwi = cwi + 1
+    let mut cwi = 0
+    while cwi < cb_wkeys.length() {
+      let psrc = cb_wkeys[cwi]
+      match ctx.cb_mut_writes.get(psrc) {
+        Some(wlist) =>
+          if wlist.length() > 0 {
+            if wlist.length() > 1 {
+              sig_sort_strs(wlist)
+            }
+            sb.write_string("#fcbw ")
+            sb.write_string(fn_key)
+            sb.write_string("|")
+            sb.write_string(psrc)
+            sb.write_string("|")
+            let mut wi = 0
+            while wi < wlist.length() {
+              if wi > 0 {
+                sb.write_string(",")
+              }
+              sb.write_string(wlist[wi])
+              wi = wi + 1
+            }
+            sb.write_string("\n")
+          }
+        None => ()
+      }
+      cwi = cwi + 1
+    }
   }
-  sig_sort_strs(ctx.cb_mut_fwds)
+  if ctx.cb_mut_fwds.length() > 1 {
+    sig_sort_strs(ctx.cb_mut_fwds)
+  }
   let mut cfi = 0
   while cfi < ctx.cb_mut_fwds.length() {
     sb.write_string("#fcbfwd ")
@@ -7112,7 +7381,7 @@ fn sig_emit_fn_dep_line(
     }
     sb.write_string("\n")
   }
-  sb.write_string(sig_format_dep_line("#fdep ", fn_key, ident_list, call_list))
+  sig_write_dep_line(sb, "#fdep ", fn_key, ident_list, call_list)
   let pnames : Array[String] = []
   pi = 0
   while pi < fd.params.length() {
@@ -7143,7 +7412,7 @@ fn sig_emit_const_decl_entries(
     sb.write_string(cctx.extra_fdeps[ei])
     ei = ei + 1
   }
-  sb.write_string(sig_format_dep_line("#cdep ", cd.name, ident_list, call_list))
+  sig_write_dep_line(sb, "#cdep ", cd.name, ident_list, call_list)
   let mut const_rhs = cd.value
   let mut unwrap_more = true
   while unwrap_more {
@@ -7226,16 +7495,16 @@ fn sig_emit_const_decl_entries(
         cpnames.push(cparams[cpi].name)
         cpi = cpi + 1
       }
-      sb.write_string(sig_format_dep_line("#fdep ", cd.name, c_ident_list, c_call_list))
+      sig_write_dep_line(sb, "#fdep ", cd.name, c_ident_list, c_call_list)
       sig_emit_fcallp_line(sb, cd.name, cpnames, fctx)
     }
     EIdent(target, _) => {
-      sb.write_string(sig_format_dep_line("#fdep ", cd.name, [], [target]))
+      sig_write_dep_line(sb, "#fdep ", cd.name, cctx.empty_strs, [target])
       sb.write_string("#falias " + cd.name + "|" + target + "\n")
       sb.write_string("#cfalias " + cd.name + "|" + target + "\n")
     }
     EPath(qual, mem, _) => {
-      sb.write_string(sig_format_dep_line("#fdep ", cd.name, [], [qual + "::" + mem]))
+      sig_write_dep_line(sb, "#fdep ", cd.name, cctx.empty_strs, [qual + "::" + mem])
       sb.write_string("#falias " + cd.name + "|" + qual + "::" + mem + "\n")
     }
     EStructLit(sname, spread_opt, sfields, sp) => {
@@ -7305,7 +7574,7 @@ fn sig_emit_const_decl_entries(
       let cfwd : Array[Int] = []
       let _ = sig_extract_callable_targets(const_rhs, empty_bound, cctx, ct, cfwd)
       if ct.length() > 0 {
-        sb.write_string(sig_format_dep_line("#fdep ", cd.name, [], ct))
+        sig_write_dep_line(sb, "#fdep ", cd.name, [], ct)
         if ct.length() == 1 {
           sb.write_string("#falias " + cd.name + "|" + ct[0] + "\n")
         }

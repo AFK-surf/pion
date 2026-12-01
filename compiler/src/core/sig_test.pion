@@ -1543,3 +1543,167 @@ test "sig_cb_target_fast_paths_and_slot_alias_parity" {
   )
   assert_true(!r_clo.plan.has_cycle, "non-cyclic mut closure slot must preserve demand/full parity")
 }
+
+///|
+test "sig_w4_sentinel_immutability_and_call_desc_parity" {
+  // 1. Shared empty sentinel immutability: mutating a container/tuple-unpacked local
+  //    must NEVER pollute shared empty sentinels used by subsequent trivial locals.
+  let src_sentinel =
+  #|struct Holder { mut f : () -> Int }
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn pair(x : Int) -> (Int, Int) { (x, x + 1) }
+  #|fn helper(flag : Bool) -> Int {
+  #|  let mut acc = 0
+  #|  acc = acc + 1
+  #|  let (p0, p1) = pair(acc)
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  arr[0] = read_a
+  #|  let h = Holder::{ f: ok }
+  #|  if flag {
+  #|    h.f = read_a
+  #|  }
+  #|  let clean_imm = p0 + p1
+  #|  let mut clean_mut = 2 + 3
+  #|  clean_mut = clean_mut + clean_imm
+  #|  clean_mut
+  #|}
+  #|let A : Int = helper(false)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_sentinel",
+    ["sig_w4_sentinel.pion"],
+    [src_sentinel],
+    false,
+  )
+
+  // Also verify `.push` on a non-mut local with empty targets/cslots does not leak into
+  // subsequent trivial `let mut` locals' `$slot_` deps.
+  let src_push_sentinel =
+  #|fn read_p() -> Int { P }
+  #|fn ok_p() -> Int { 1 }
+  #|fn helper_push() -> Int {
+  #|  let arr : Array[() -> Int] = []
+  #|  arr.push(read_p)
+  #|  let mut clean_mut = 1 + 2
+  #|  clean_mut = clean_mut + 4
+  #|  clean_mut + ok_p()
+  #|}
+  #|let P : Int = helper_push()
+  let cr_push = check_source_files_with_imports(
+    "sig_w4_push_sentinel",
+    ["sig_w4_push_sentinel.pion"],
+    [src_push_sentinel],
+    [],
+    false,
+  )
+  assert_true(
+    cr_push.diagnostics.length() == 0,
+    "sig_w4_push_sentinel: unexpected diagnostics",
+  )
+  let sig_push = emit_file_sig_entries(cr_push.pkg.files[0])
+  assert_true(
+    sig_push.contains("#fdep $slot_fn_helper_push_1||\n"),
+    "clean_mut slot must have empty deps after earlier arr.push(read_p); got:\n" + sig_push,
+  )
+
+  // 2. sig_format_call_desc: named args, callback args, forwarded param args,
+  //    trivial args, and non-callable bound idents (both cyclic and non-cyclic).
+  let src_call_ok =
+  #|fn read_b() -> Int { B }
+  #|fn ok_val() -> Int { 7 }
+  #|fn apply(x~ : Int, cb~ : () -> Int, ignore~ : () -> Int) -> Int {
+  #|  let _ = ignore
+  #|  x + cb()
+  #|}
+  #|fn forwarder(f : () -> Int, n : Int) -> Int {
+  #|  let local_num = n + 1
+  #|  apply(ignore=read_b, cb=f, x=local_num)
+  #|}
+  #|let B : Int = forwarder(ok_val, 3)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_call_ok",
+    ["sig_w4_call_ok.pion"],
+    [src_call_ok],
+    false,
+  )
+
+  let src_call_cyc =
+  #|fn read_b() -> Int { B }
+  #|fn ok_val() -> Int { 7 }
+  #|fn apply(x~ : Int, cb~ : () -> Int, ignore~ : () -> Int) -> Int {
+  #|  let _ = ignore
+  #|  x + cb()
+  #|}
+  #|fn forwarder(f : () -> Int, n : Int) -> Int {
+  #|  let local_num = n + 1
+  #|  apply(ignore=ok_val, cb=f, x=local_num)
+  #|}
+  #|let B : Int = forwarder(read_b, 3)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_call_cyc",
+    ["sig_w4_call_cyc.pion"],
+    [src_call_cyc],
+    true,
+  )
+
+  // 3. LIFO dep worklist reuse across nested `&&` + `is` pattern chains & pure-vs-mixed mut cb slots.
+  let src_chain =
+  #|fn read_c() -> Int { C }
+  #|fn ok_c() -> Int { 2 }
+  #|fn run_chain(o1 : Option[Int], o2 : Option[Int], flag : Bool) -> Int {
+  #|  let mut cb = fn() -> Int { 1 }
+  #|  if flag {
+  #|    cb = ok_c
+  #|  }
+  #|  if o1 is Some(a) && o2 is Some(b) && a + b > 0 && cb() > 0 {
+  #|    a + b
+  #|  } else {
+  #|    0
+  #|  }
+  #|}
+  #|let C : Int = run_chain(Some(1), Some(2), true)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_chain",
+    ["sig_w4_chain.pion"],
+    [src_chain],
+    false,
+  )
+
+  // 4. Repeated destructuring of a boxed empty-targets/cslots payload must preserve
+  //    array aliasing between the first and second unpacks (both tuple and Option).
+  let src_tuple_reunpack =
+  #|fn read_a() -> Int { A }
+  #|fn helper(arr : Array[() -> Int]) -> Int {
+  #|  let boxed = (arr, 1)
+  #|  let (first, _) = boxed
+  #|  first.push(read_a)
+  #|  let (second, _) = boxed
+  #|  second[0]()
+  #|}
+  #|let A : Int = helper([])
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_tuple_reunpack_cyc",
+    ["sig_w4_tuple_reunpack_cyc.pion"],
+    [src_tuple_reunpack],
+    true,
+  )
+
+  let src_some_reunpack =
+  #|fn read_a() -> Int { A }
+  #|fn helper(arr : Array[() -> Int]) -> Int {
+  #|  let boxed = Some(arr)
+  #|  if boxed is Some(first) {
+  #|    first.push(read_a)
+  #|  }
+  #|  if boxed is Some(second) {
+  #|    second[0]()
+  #|  } else { 0 }
+  #|}
+  #|let A : Int = helper([])
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_w4_some_reunpack_cyc",
+    ["sig_w4_some_reunpack_cyc.pion"],
+    [src_some_reunpack],
+    true,
+  )
+}
