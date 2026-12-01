@@ -12493,7 +12493,7 @@ fn drv_ws_run_dag_ex(
     }
   }
 
-  let maybe_spawn_qbe_workers = fn(slot_limit : Int) -> Unit {
+  let maybe_spawn_qbe_workers = fn(slot_limit : Int, reserve_pkg_slot : Bool) -> Unit {
     reap_ready_qbe_workers()
     match qbe_overlap_opt {
       None => return
@@ -12504,8 +12504,21 @@ fn drv_ws_run_dag_ex(
         while can_spawn &&
           min_fail_idx == n &&
           qbe_err.length() == 0 &&
-          (pkg_in_flight + qbe_in_flight) < slot_limit &&
           qbe_pending.length() > 0 {
+          // If `reap_ready_qbe_workers()` reaped the last in-flight pkg worker,
+          // keep at least one worker slot free for package compilation so QBE
+          // overlap never fills all `max_workers` slots with `pkg_in_flight == 0`.
+          let eff_limit = if reserve_pkg_slot &&
+            pkg_in_flight == 0 &&
+            slot_limit >= max_workers &&
+            max_workers > 1 {
+            max_workers - 1
+          } else {
+            slot_limit
+          }
+          if (pkg_in_flight + qbe_in_flight) >= eff_limit {
+            break
+          }
           // Avoid spawning a QBE wrapper worker (and creating ws_stage) for tiny workspaces:
           // only dispatch an overlapped QBE batch when pending `.ssa` volume justifies it,
           // OR when an already-emitted package holds a singleflight lock while substantial
@@ -12694,7 +12707,7 @@ fn drv_ws_run_dag_ex(
       }
       if found_bp {
         sf_barrier_fired = true
-        maybe_spawn_qbe_workers(max_workers)
+        maybe_spawn_qbe_workers(max_workers, false)
         while qbe_in_flight > 0 {
           if !reap_one_worker() {
             break
@@ -12711,13 +12724,13 @@ fn drv_ws_run_dag_ex(
       break
     }
     if pkg_in_flight == 0 && (!can_spawn || ready_miss.length() < 2 || count_worth_ready() == 0) {
-      maybe_spawn_qbe_workers(max_workers - 1)
+      maybe_spawn_qbe_workers(max_workers - 1, true)
       let idx = drv_ws_pop_front(ready_miss)
       compile_in_proc(idx)
       continue
     }
     if qbe_in_flight == 0 && qbe_pending.length() > 0 && max_workers > 1 {
-      maybe_spawn_qbe_workers(max_workers - 1)
+      maybe_spawn_qbe_workers(max_workers - 1, true)
     }
     while can_spawn && (pkg_in_flight + qbe_in_flight) < max_workers && ready_miss.length() > 0 {
       if !ensure_stage() {
@@ -12823,10 +12836,18 @@ fn drv_ws_run_dag_ex(
       }
     }
     if pkg_in_flight == 0 {
+      // Fail-open progress invariant: never spin without reaping an in-flight
+      // QBE worker or making forward progress on a ready package.
+      if qbe_in_flight > 0 {
+        let _ = reap_one_worker()
+      } else if can_spawn && ready_miss.length() > 0 {
+        let idx = drv_ws_pop_front(ready_miss)
+        compile_in_proc(idx)
+      }
       continue
     }
     // Fill any remaining idle cores with pending QBE `.ssa -> .o` batches.
-    maybe_spawn_qbe_workers(max_workers)
+    maybe_spawn_qbe_workers(max_workers, true)
     // If any small/fallback package is ready while workers are busy, compile
     // the largest one in-process on the main thread (staying in ST biased-RC mode).
     if ready_miss.length() > 0 {
@@ -12860,7 +12881,12 @@ fn drv_ws_run_dag_ex(
         continue
       }
     }
-    let _ = reap_one_worker()
+    if ready_queue.length() > 0 {
+      continue
+    }
+    if pkg_in_flight > 0 || qbe_in_flight > 0 {
+      let _ = reap_one_worker()
+    }
   }
 
   // Wait for any remaining background QBE workers before publishing or cleaning up.
