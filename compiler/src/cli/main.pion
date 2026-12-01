@@ -3322,6 +3322,75 @@ fn drv_cas_remove_entry(world : World, cache_dir : String, ek : String) -> Unit 
 }
 
 ///|
+/// Sweeps stale `> 1h` singleflight lock files under `$cache_dir/inflight/`
+/// whose keys are no longer indexed in `index.tsv` or actively pinned.
+/// Runs outside `index.tsv.lock`; skips when `force` is false unless at least
+/// 10 minutes have passed since the last sweep (tracked by `.last_sweep`).
+/// Note: between `c_fs_unlock` and `fs_remove`, a narrow race window exists if
+/// a concurrent process re-opens that key's old inode while another creates a
+/// new inode; at worst both compile the same package once (benign redundant
+/// work, never cache corruption or deadlock).
+fn drv_cas_sweep_stale_inflight(
+  world : World,
+  cache_dir : String,
+  kept : Array[CasEntry],
+  protected : Array[String],
+  now_ms : Int64,
+  force : Bool,
+) -> Unit {
+  let sf_dir = cache_dir + "/inflight"
+  if drv_lstat_kind(sf_dir) != 2 {
+    return
+  }
+  let stamp = sf_dir + "/.last_sweep"
+  if !force {
+    let st_mt = fs_mtime_ms(world, stamp)
+    if st_mt > 0L && now_ms - st_mt < 600000L {
+      return
+    }
+  }
+  let stamp_kind = drv_lstat_kind(stamp)
+  if stamp_kind == 0 || stamp_kind == 1 {
+    let _ = fs_write(world, stamp, "")
+  }
+  let live : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < kept.length() {
+    live.set(kept[i].key, true)
+    i = i + 1
+  }
+  i = 0
+  while i < protected.length() {
+    live.set(protected[i], true)
+    i = i + 1
+  }
+  let entries = fs_list_dir(world, sf_dir)
+  i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if drv_starts_with(name, "sf_") &&
+      drv_ends_with(name, ".lock") &&
+      name.length() > 8 {
+      let k = slice_str(name, 3, name.length() - 5)
+      if !live.contains(k) {
+        let lp = sf_dir + "/" + name
+        if drv_lstat_kind(lp) == 1 {
+          let mt = fs_mtime_ms(world, lp)
+          if mt > 0L && now_ms - mt > 3600000L {
+            let tlk = c_fs_trylock(drv_cpath(lp))
+            if tlk >= 0L {
+              c_fs_unlock(tlk)
+              let _ = fs_remove(world, lp)
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
 /// Records `keys` in the CAS index and evicts down to the size budget while
 /// protecting every key in `keys ∪ pin.keys ∪ active_peer_pins` (and refreshing
 /// LRU timestamps of hot HITs).
@@ -3377,6 +3446,9 @@ fn drv_cas_record_batch_and_evict_pinned(
   }
   let _ = drv_write_text_atomic(world, index_path, cas_format_index(ev.kept))
   c_fs_unlock(lk)
+  if ev.evicted.length() > 0 {
+    drv_cas_sweep_stale_inflight(world, cache_dir, ev.kept, protected, now, true)
+  }
 }
 
 ///|
@@ -3487,6 +3559,14 @@ fn drv_cas_post_run_evict(
     let _ = drv_write_text_atomic(world, index_path, cas_format_index(ev.kept))
   }
   c_fs_unlock(lk)
+  drv_cas_sweep_stale_inflight(
+    world,
+    cache_dir,
+    ev.kept,
+    protected,
+    now,
+    ev.evicted.length() > 0,
+  )
 }
 
 ///|
@@ -10697,6 +10777,8 @@ fn drv_scale_append_metrics(
   dag_qbe_overlapped : Int,
   dag_max_concurrent_workers : Int,
   serial_fallback_reason : String,
+  sf_waits : Int,
+  sf_wait_ms : Int64,
 ) -> Unit {
   if out_path.length() == 0 {
     return
@@ -10735,7 +10817,11 @@ fn drv_scale_append_metrics(
     dag_max_concurrent_workers.to_string() +
     ",\"serial_fallback_reason\":\"" +
     serial_fallback_reason +
-    "\"}\n"
+    "\",\"sf_waits\":" +
+    sf_waits.to_string() +
+    ",\"sf_wait_ms\":" +
+    sf_wait_ms.to_string() +
+    "}\n"
   let _ = fs_append(world, out_path, line)
 }
 
@@ -10760,6 +10846,19 @@ struct DrvWsDagOut {
   root_checked : Option[CheckedPackage]
   sig_hashes : Map[String, String]
   stub_hashes : Map[String, String]
+  sf_locks : Array[Int64]
+}
+
+///|
+fn drv_release_sf_locks(locks : Array[Int64]) -> Unit {
+  let mut i = 0
+  while i < locks.length() {
+    if locks[i] >= 0L {
+      c_fs_unlock(locks[i])
+      locks[i] = -1L
+    }
+    i = i + 1
+  }
 }
 
 ///|
@@ -10827,6 +10926,7 @@ fn drv_ws_should_fallback_parent(
   trans_dep_topo : Array[Array[Int]],
   was_preexisting_hit : Array[Bool],
   pkg_topo_idx : Int,
+  max_workers : Int,
 ) -> Bool {
   let deps = trans_dep_topo[pkg_topo_idx]
   let mut miss_anc_bytes : Int64 = 0L
@@ -10847,7 +10947,21 @@ fn drv_ws_should_fallback_parent(
     return miss_anc_bytes > cap
   }
   let self_bytes = drv_ws_pkg_source_bytes(nodes[topo_order[pkg_topo_idx]])
-  miss_anc_bytes > 65536L && miss_anc_bytes > self_bytes * 2L
+  // Worker breaks even against parent serial compile only when (A + S) / W < S,
+  // i.e. A < (W - 1) * S (with IPC/spawn margin: clamp(W / 2, 2, 6) for >= 64 KB pkgs).
+  let max_ratio = if self_bytes >= 65536L {
+    let hw = max_workers / 2
+    if hw > 6 {
+      6L
+    } else if hw > 2 {
+      hw.to_int64()
+    } else {
+      2L
+    }
+  } else {
+    2L
+  }
+  miss_anc_bytes > 65536L && miss_anc_bytes > self_bytes * max_ratio
 }
 
 ///|
@@ -10859,6 +10973,7 @@ fn drv_ws_pkg_worth_worker(
   was_preexisting_hit : Array[Bool],
   min_pkg_bytes : Int64,
   pkg_topo_idx : Int,
+  max_workers : Int,
 ) -> Bool {
   let self_bytes = drv_ws_pkg_source_bytes(nodes[topo_order[pkg_topo_idx]])
   if self_bytes < min_pkg_bytes {
@@ -10871,6 +10986,7 @@ fn drv_ws_pkg_worth_worker(
     trans_dep_topo,
     was_preexisting_hit,
     pkg_topo_idx,
+    max_workers,
   )
 }
 
@@ -11199,7 +11315,32 @@ fn drv_ws_run_dag_ex(
     "none"
   }
   if strict_par && eff_jobs > 1 && !can_spawn {
-    strict_par_err = "PION_STRICT_PARALLEL=1: parallel workspace workers unavailable (spawn_unavailable)"
+    if want_scale {
+      drv_scale_append_metrics(
+        world,
+        scale_out,
+        "ws_dag",
+        0L,
+        0L,
+        0,
+        0,
+        0,
+        0L,
+        0L,
+        n,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        "spawn_unavailable",
+        0,
+        0L,
+      )
+    }
+    return Err("PION_STRICT_PARALLEL=1: parallel workspace workers unavailable (spawn_unavailable)")
   }
   let note_worker_degrade = fn(reason : String) -> Unit {
     if serial_fallback_reason == "none" {
@@ -11211,12 +11352,53 @@ fn drv_ws_run_dag_ex(
         ")"
     }
   }
+  // Singleflight only engages on paths that publish each package's primary CAS
+  // artifact immediately during the DAG (Wasm32 unit `.ssa` or direct-obj Native
+  // overlapped `qbe --obj` with `--jobs >= 2`). On deferred-`.o` paths (`--jobs 1`,
+  // `PION_NO_DIRECT_OBJ=1`, `--emit-asm`, or non-direct-obj targets), `.o` files
+  // are compiled in bulk after the entire DAG finishes, so holding per-package
+  // locks across downstream packages would cause whole-build head-of-line blocking.
+  let has_qbe_overlap = match qbe_overlap_opt {
+    Some(_) => true
+    None => false
+  }
+  let sf_enabled = drv_env_str(world, "PION_CAS_SINGLEFLIGHT") != "0" &&
+    (is_wasm || (can_spawn && has_qbe_overlap))
+  let sf_dir = cache_dir + "/inflight"
+  let mut sf_dir_ready = false
+  let pkg_sf_locks : Array[Int64] = []
+  let mut sf_held_count = 0
+  let mut m_sf_waits = 0
+  let mut m_sf_wait_ms : Int64 = 0L
+  let sf_barrier_dir = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER")
+  let sf_barrier_pkg = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER_PKG")
+  let sf_wait_fifo = drv_env_str(world, "PION_TEST_CAS_SF_WAIT_FIFO")
+  let mut sf_barrier_fired = false
+  let mut sf_wait_fifo_fired = false
+  k = 0
+  while k < n {
+    pkg_sf_locks.push(-1L)
+    k = k + 1
+  }
+  let release_pkg_sf_lock = fn(idx : Int) -> Unit {
+    if idx >= 0 && idx < pkg_sf_locks.length() && pkg_sf_locks[idx] >= 0L {
+      c_fs_unlock(pkg_sf_locks[idx])
+      pkg_sf_locks[idx] = -1L
+      sf_held_count = sf_held_count - 1
+    }
+  }
+  let release_all_sf_locks = fn() -> Unit {
+    let mut si = 0
+    while si < pkg_sf_locks.length() {
+      release_pkg_sf_lock(si)
+      si = si + 1
+    }
+  }
   let qbe_pending : Array[Int] = []
   let qbe_batches_idxs : Array[Array[Int]] = []
   let qbe_batches_tmps : Array[Array[String]] = []
   let qbe_batches_objs : Array[Array[String]] = []
   let qbe_batches_res : Array[String] = []
-  let qbe_done_batches : Array[Int] = []
   let qbe_all_tmps : Array[String] = []
   let mut qbe_err = ""
   let qbe_overlap_env = drv_env_str(world, "PION_WS_QBE_OVERLAP_MIN_BYTES")
@@ -11394,27 +11576,114 @@ fn drv_ws_run_dag_ex(
       pkg_sig_paths[idx] = sig_path
       let mut cas_hit = false
       let primary_path = if is_wasm { ssa_path } else { obj_path }
-      let primary_ok = drv_is_nonempty_regular_file(world, primary_path)
-      if primary_ok &&
-        drv_is_regular_file(sig_path) &&
-        drv_is_regular_file(stub_path) &&
-        drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path]) {
-        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-          (Ok(sig_text), Ok(stub_text)) => {
-            sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-            stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
-            stub_paths[idx] = stub_path
-            was_preexisting_hit[idx] = true
-            cas_hit = true
+      let probe_cas_hit = fn() -> Bool {
+        if drv_is_nonempty_regular_file(world, primary_path) &&
+          drv_is_regular_file(sig_path) &&
+          drv_is_regular_file(stub_path) &&
+          drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path]) {
+          match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+            (Ok(sig_text), Ok(stub_text)) => {
+              sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+              stub_hashes.set(node.name, drv_stub_hash(stub_text, node.sources))
+              stub_paths[idx] = stub_path
+              was_preexisting_hit[idx] = true
+              true
+            }
+            _ => false
+          }
+        } else {
+          false
+        }
+      }
+      if probe_cas_hit() {
+        cas_hit = true
+        if trace_cas {
+          let tag = if is_wasm { "[cas-wasm]" } else { "[cas]" }
+          io_eprintln(
+            world,
+            tag + " pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
+          )
+        }
+      } else if sf_enabled && (is_wasm || can_spawn) {
+        // Deadlock-free per-key CAS singleflight (`inflight/sf_<key>.lock`):
+        // - Active only on prompt-publishing paths (Wasm32 or direct-obj Native with
+        //   `--jobs >= 2`); deferred-`.o` paths skip locking to avoid HOL blocking.
+        // - Exact 1:1 lock file per CAS key eliminates false-sharing across unrelated builds.
+        // - Lock files are never unlinked on release (avoiding release-time inode races);
+        //   stale >1h unindexed locks are swept periodically via `trylock` + `unlock` +
+        //   `remove` outside any lock (any narrow unlock-to-remove race is benign and at
+        //   worst causes one redundant compilation, never corruption or deadlock).
+        // - Strict lock hierarchy proves 0-cycle deadlock freedom:
+        //   1) A process blocks on `c_fs_lock(sf_<key>.lock)` ONLY when `sf_held_count == 0`
+        //      (when holding >= 1 `sf` lock, only non-blocking `c_fs_trylock` is attempted).
+        //   2) While holding `sf` lock(s), a process may briefly acquire `stage.lock`,
+        //      `index.tsv.lock`, or `.gc.lock`, none of which ever wait on any `sf` lock.
+        //   3) Child workers receive O_CLOEXEC / non-inheritable handles and never inherit locks.
+        // - Each package's lock is released immediately after its primary CAS artifact publishes.
+        if !sf_dir_ready {
+          let _ = fs_mkdir_p(world, sf_dir)
+          sf_dir_ready = true
+        }
+        let lock_path = sf_dir + "/sf_" + key + ".lock"
+        if sf_held_count == 0 {
+          let mut lk = c_fs_trylock(drv_cpath(lock_path))
+          if lk >= 0L {
+            pkg_sf_locks[idx] = lk
+            sf_held_count = sf_held_count + 1
+            if sf_barrier_dir.length() > 0 && sf_barrier_pkg.length() == 0 && !sf_barrier_fired {
+              sf_barrier_fired = true
+              let _ = fs_append(world, sf_barrier_dir + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+              let _ = fs_read(world, sf_barrier_dir + "/release.fifo")
+            }
+          } else {
+            m_sf_waits = m_sf_waits + 1
             if trace_cas {
-              let tag = if is_wasm { "[cas-wasm]" } else { "[cas]" }
+              let tag = if is_wasm { "[cas-wasm-sf]" } else { "[cas-sf]" }
               io_eprintln(
                 world,
-                tag + " pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
+                tag + " pkg=" + node.declared_name + " WAIT key=" + drv_prefix16(key),
               )
             }
+            if sf_wait_fifo.length() > 0 && !sf_wait_fifo_fired {
+              sf_wait_fifo_fired = true
+              let _ = fs_append(world, sf_wait_fifo, c_cli_getpid().to_string() + "\n")
+            }
+            let t_sf0 = clock_now_ms(world)
+            lk = c_fs_lock(drv_cpath(lock_path))
+            let dt_sf = clock_now_ms(world) - t_sf0
+            if dt_sf > 0L {
+              m_sf_wait_ms = m_sf_wait_ms + dt_sf
+            }
+            if lk >= 0L {
+              if probe_cas_hit() {
+                c_fs_unlock(lk)
+                cas_hit = true
+                if trace_cas {
+                  let tag = if is_wasm { "[cas-wasm-sf]" } else { "[cas-sf]" }
+                  io_eprintln(
+                    world,
+                    tag + " pkg=" + node.declared_name + " HIT-AFTER-WAIT key=" + drv_prefix16(key),
+                  )
+                }
+              } else {
+                pkg_sf_locks[idx] = lk
+                sf_held_count = sf_held_count + 1
+                if trace_cas {
+                  let tag = if is_wasm { "[cas-wasm-sf]" } else { "[cas-sf]" }
+                  io_eprintln(
+                    world,
+                    tag + " pkg=" + node.declared_name + " MISS-AFTER-WAIT key=" + drv_prefix16(key),
+                  )
+                }
+              }
+            }
           }
-          _ => ()
+        } else if pkg_sf_locks[idx] < 0L {
+          let lk = c_fs_trylock(drv_cpath(lock_path))
+          if lk >= 0L {
+            pkg_sf_locks[idx] = lk
+            sf_held_count = sf_held_count + 1
+          }
         }
       }
       if cas_hit {
@@ -11464,6 +11733,7 @@ fn drv_ws_run_dag_ex(
       false,
     )
     if cr.diagnostics.length() > 0 {
+      release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
       }
@@ -11533,6 +11803,7 @@ fn drv_ws_run_dag_ex(
         trans_dep_topo,
         was_preexisting_hit,
         idx,
+        max_workers,
       ) {
         dag_parent_anc_fallback = dag_parent_anc_fallback + 1
       }
@@ -11557,6 +11828,7 @@ fn drv_ws_run_dag_ex(
       }
     }
     if !drv_write_cas_text_atomic(world, sig_path, pionsig) {
+      release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
       }
@@ -11564,6 +11836,7 @@ fn drv_ws_run_dag_ex(
       return
     }
     if !drv_write_cas_text_atomic(world, stub_path, pionstub) {
+      release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
       }
@@ -11571,6 +11844,7 @@ fn drv_ws_run_dag_ex(
       return
     }
     if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+      release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
       }
@@ -11590,6 +11864,7 @@ fn drv_ws_run_dag_ex(
       pkg_entry_sizes[idx] = (if sig_sz > 0L { sig_sz } else { 0L }) +
         (if stub_sz > 0L { stub_sz } else { 0L }) +
         (if ssa_sz > 0L { ssa_sz } else { 0L })
+      release_pkg_sf_lock(idx)
     } else {
       qbe_enqueue_pkg(idx)
     }
@@ -11656,7 +11931,29 @@ fn drv_ws_run_dag_ex(
           Err(_) => false
         }
         if res_ok {
-          qbe_done_batches.push(bid)
+          if min_fail_idx == n && qbe_err.length() == 0 {
+            let pub_err = drv_publish_unit_objs(world, qbe_batches_tmps[bid], qbe_batches_objs[bid])
+            if pub_err != "" {
+              qbe_err = pub_err
+            } else {
+              let b_idxs = qbe_batches_idxs[bid]
+              let mut ji = 0
+              while ji < b_idxs.length() {
+                let bj = b_idxs[ji]
+                pkg_obj_done[bj] = true
+                release_pkg_sf_lock(bj)
+                ji = ji + 1
+              }
+            }
+          } else {
+            drv_remove_files(world, qbe_batches_tmps[bid], 0)
+            let b_idxs = qbe_batches_idxs[bid]
+            let mut ji = 0
+            while ji < b_idxs.length() {
+              release_pkg_sf_lock(b_idxs[ji])
+              ji = ji + 1
+            }
+          }
         } else {
           can_spawn = false
           drv_remove_files(world, qbe_batches_tmps[bid], 0)
@@ -11737,6 +12034,7 @@ fn drv_ws_run_dag_ex(
                   pkg_was_miss[idx] = true
                   dag_miss_pkgs = dag_miss_pkgs + 1
                   accepted = true
+                  release_pkg_sf_lock(idx)
                   unlock_dependents(idx)
                 }
                 Err(_) => ()
@@ -11794,12 +12092,14 @@ fn drv_ws_run_dag_ex(
       match fs_read(world, res_path) {
         Ok(res_txt) =>
           if drv_starts_with(res_txt, "DIAG\n") {
+            release_pkg_sf_lock(idx)
             if idx < min_fail_idx {
               min_fail_idx = idx
             }
             fail_diag[idx] = slice_str(res_txt, 5, res_txt.length())
             handled_diag_or_err = true
           } else if drv_starts_with(res_txt, "ERR\n") {
+            release_pkg_sf_lock(idx)
             if idx < min_fail_idx {
               min_fail_idx = idx
             }
@@ -11858,16 +12158,31 @@ fn drv_ws_run_dag_ex(
           (pkg_in_flight + qbe_in_flight) < slot_limit &&
           qbe_pending.length() > 0 {
           // Avoid spawning a QBE wrapper worker (and creating ws_stage) for tiny workspaces:
-          // only dispatch an overlapped QBE batch when pending `.ssa` volume justifies it.
+          // only dispatch an overlapped QBE batch when pending `.ssa` volume justifies it,
+          // OR when an already-emitted package holds a singleflight lock while substantial
+          // downstream work remains (so waiting peers get the `.o` immediately).
           let mut total_pend_sz : Int64 = 0L
+          let mut has_locked_pend = false
           let mut tpi = 0
           while tpi < qbe_pending.length() {
-            let sz = fs_size(world, pkg_ssa_paths[qbe_pending[tpi]])
+            let pidx = qbe_pending[tpi]
+            let sz = fs_size(world, pkg_ssa_paths[pidx])
             if sz > 0L {
               total_pend_sz = total_pend_sz + sz
             }
+            if pkg_sf_locks[pidx] >= 0L {
+              has_locked_pend = true
+            }
             tpi = tpi + 1
           }
+          let mut rem_src_bytes : Int64 = 0L
+          let mut rmi = 0
+          while rmi < ready_miss.length() {
+            rem_src_bytes = rem_src_bytes + pkg_src_bytes[ready_miss[rmi]]
+            rmi = rmi + 1
+          }
+          let flush_locked = has_locked_pend &&
+            (sf_barrier_pkg.length() > 0 || rem_src_bytes >= 32768L || pkg_in_flight > 0)
           let min_qbe_bytes = if qbe_overlap_has_env {
             qbe_overlap_env_min
           } else if stage_inited {
@@ -11875,7 +12190,7 @@ fn drv_ws_run_dag_ex(
           } else {
             262144L
           }
-          if total_pend_sz < min_qbe_bytes {
+          if !flush_locked && total_pend_sz < min_qbe_bytes {
             break
           }
           if !ensure_stage() {
@@ -11886,6 +12201,8 @@ fn drv_ws_run_dag_ex(
           let b_objs : Array[String] = []
           let mut b_bytes : Int64 = 0L
           // Pick largest pending `.ssa` first so critical-path giants start QBE immediately.
+          // When packing a giant (>= 256 KB), piggyback any tiny locked pending packages
+          // (< 32 KB) onto the same batch so small ancestors are never starved behind giants.
           while qbe_pending.length() > 0 && b_idxs.length() < 8 {
             let mut best_pos = 0
             let mut best_sz = fs_size(world, pkg_ssa_paths[qbe_pending[0]])
@@ -11910,6 +12227,22 @@ fn drv_ws_run_dag_ex(
             qbe_all_tmps.push(u_tmp)
             b_bytes = b_bytes + (if best_sz > 0L { best_sz } else { 1L })
             if best_sz >= 262144L {
+              let mut li = 0
+              while li < qbe_pending.length() && b_idxs.length() < 8 {
+                let lpidx = qbe_pending[li]
+                let lsz = fs_size(world, pkg_ssa_paths[lpidx])
+                if pkg_sf_locks[lpidx] >= 0L && lsz < 32768L {
+                  let _ = drv_ws_remove_at(qbe_pending, li)
+                  let lu_obj = pkg_obj_paths[lpidx]
+                  let lu_tmp = stage_dir + "/qbe_obj_" + lpidx.to_string() + ".o"
+                  b_idxs.push(lpidx)
+                  b_tmps.push(lu_tmp)
+                  b_objs.push(lu_obj)
+                  qbe_all_tmps.push(lu_tmp)
+                } else {
+                  li = li + 1
+                }
+              }
               break
             }
           }
@@ -11982,6 +12315,7 @@ fn drv_ws_run_dag_ex(
           was_preexisting_hit,
           min_pkg_bytes,
           ridx,
+          max_workers,
         ) {
         cnt = cnt + 1
       }
@@ -11990,24 +12324,53 @@ fn drv_ws_run_dag_ex(
     cnt
   }
 
-  // Unified parent-scheduled DAG loop: dispatches pkg workers when >= 2
-  // worker-worthy MISS packages are ready simultaneously, and overlaps
-  // background QBE `.ssa -> .o` workers onto otherwise-idle cores.
+  // Unified parent-scheduled DAG loop: dispatches pkg workers whenever >= 2
+  // MISS packages are ready and at least 1 is worker-worthy (allowing 2-core
+  // overlap between a worker and the parent), and overlaps background QBE
+  // `.ssa -> .o` workers onto otherwise-idle cores.
   while true {
+    if !is_wasm && !can_spawn && sf_held_count > 0 {
+      release_all_sf_locks()
+    }
     drain_ready()
+    if sf_barrier_dir.length() > 0 && sf_barrier_pkg.length() > 0 && !sf_barrier_fired {
+      let mut found_bp = false
+      let mut bpi = 0
+      while bpi < ready_miss.length() {
+        if nodes[topo_order[ready_miss[bpi]]].declared_name == sf_barrier_pkg {
+          found_bp = true
+          break
+        }
+        bpi = bpi + 1
+      }
+      if found_bp {
+        sf_barrier_fired = true
+        maybe_spawn_qbe_workers(max_workers)
+        while qbe_in_flight > 0 {
+          if !reap_one_worker() {
+            break
+          }
+        }
+        let _ = fs_append(world, sf_barrier_dir + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+        let _ = fs_read(world, sf_barrier_dir + "/release.fifo")
+      }
+    }
     while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
       let _ = ready_miss.pop()
     }
     if pkg_in_flight == 0 && ready_miss.length() == 0 {
       break
     }
-    if pkg_in_flight == 0 && (!can_spawn || count_worth_ready() < 2) {
+    if pkg_in_flight == 0 && (!can_spawn || ready_miss.length() < 2 || count_worth_ready() == 0) {
       maybe_spawn_qbe_workers(max_workers - 1)
       let idx = drv_ws_pop_front(ready_miss)
       compile_in_proc(idx)
       continue
     }
-    while can_spawn && pkg_in_flight < max_workers && ready_miss.length() > 0 {
+    if qbe_in_flight == 0 && qbe_pending.length() > 0 && max_workers > 1 {
+      maybe_spawn_qbe_workers(max_workers - 1)
+    }
+    while can_spawn && (pkg_in_flight + qbe_in_flight) < max_workers && ready_miss.length() > 0 {
       if !ensure_stage() {
         break
       }
@@ -12026,6 +12389,7 @@ fn drv_ws_run_dag_ex(
             was_preexisting_hit,
             min_pkg_bytes,
             cand,
+            max_workers,
           ) {
           let cb = crit_bytes[cand]
           let sz = pkg_src_bytes[cand]
@@ -12131,6 +12495,7 @@ fn drv_ws_run_dag_ex(
             was_preexisting_hit,
             min_pkg_bytes,
             cand,
+            max_workers,
           ) {
           let sz = pkg_src_bytes[cand]
           if sz > fb_bytes {
@@ -12194,6 +12559,7 @@ fn drv_ws_run_dag_ex(
     }
   }
   if min_fail_idx < n {
+    release_all_sf_locks()
     drv_remove_files(world, qbe_all_tmps, 0)
     cleanup_stage_dir()
     cleanup_temp_ssas()
@@ -12202,6 +12568,7 @@ fn drv_ws_run_dag_ex(
   let mut chk = 0
   while chk < n {
     if !pkg_done[chk] {
+      release_all_sf_locks()
       drv_remove_files(world, qbe_all_tmps, 0)
       cleanup_stage_dir()
       cleanup_temp_ssas()
@@ -12213,6 +12580,7 @@ fn drv_ws_run_dag_ex(
     chk = chk + 1
   }
   if qbe_err.length() > 0 {
+    release_all_sf_locks()
     drv_remove_files(world, qbe_all_tmps, 0)
     cleanup_stage_dir()
     cleanup_temp_ssas()
@@ -12240,30 +12608,15 @@ fn drv_ws_run_dag_ex(
         dag_qbe_overlapped,
         dag_max_concurrent_workers,
         serial_fallback_reason,
+        m_sf_waits,
+        m_sf_wait_ms,
       )
     }
+    release_all_sf_locks()
     drv_remove_files(world, qbe_all_tmps, 0)
     cleanup_stage_dir()
     cleanup_temp_ssas()
     return Err(strict_par_err)
-  }
-  let mut qbi = 0
-  while qbi < qbe_done_batches.length() {
-    let bid = qbe_done_batches[qbi]
-    let pub_err = drv_publish_unit_objs(world, qbe_batches_tmps[bid], qbe_batches_objs[bid])
-    if pub_err != "" {
-      drv_remove_files(world, qbe_all_tmps, 0)
-      cleanup_stage_dir()
-      cleanup_temp_ssas()
-      return Err(pub_err)
-    }
-    let b_idxs = qbe_batches_idxs[bid]
-    let mut ji = 0
-    while ji < b_idxs.length() {
-      pkg_obj_done[b_idxs[ji]] = true
-      ji = ji + 1
-    }
-    qbi = qbi + 1
   }
   cleanup_stage_dir()
   if want_scale {
@@ -12287,7 +12640,22 @@ fn drv_ws_run_dag_ex(
       dag_qbe_overlapped,
       dag_max_concurrent_workers,
       serial_fallback_reason,
+      m_sf_waits,
+      m_sf_wait_ms,
     )
+  }
+  if is_wasm {
+    release_all_sf_locks()
+  }
+  let rem_sf_locks : Array[Int64] = []
+  if !is_wasm {
+    let mut rli = 0
+    while rli < pkg_sf_locks.length() {
+      if pkg_sf_locks[rli] >= 0L {
+        rem_sf_locks.push(pkg_sf_locks[rli])
+      }
+      rli = rli + 1
+    }
   }
   Ok(DrvWsDagOut::{
     pkg_keys: pkg_keys,
@@ -12302,6 +12670,7 @@ fn drv_ws_run_dag_ex(
     root_checked: root_checked,
     sig_hashes: sig_hashes,
     stub_hashes: stub_hashes,
+    sf_locks: rem_sf_locks,
   })
 }
 
@@ -12916,6 +13285,7 @@ fn drv_build_nodes_objects_entry(
     jobs,
     false,
   )
+  drv_release_sf_locks(dag.sf_locks)
   if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
     drv_remove_files(world, all_miss_ssa_paths, 0)
   }
@@ -13243,7 +13613,8 @@ fn drv_build_wasm_targets(
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let _ = fs_mkdir_p(world, cache_dir + "/ssa")
   let _ = fs_mkdir_p(world, cache_dir + "/bin")
-  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1"
+  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1" ||
+    drv_env_str(world, "PION_CAS_TRACE") == "1"
   let trace_time = drv_env_str(world, "PION_TRACE_WASM_TIME") == "1"
   let t_wasm_start = if trace_time { clock_now_ms(world) } else { 0L }
   let wopt_bin = if release {
@@ -17132,6 +17503,7 @@ fn drv_build_needed_objects(
     jobs,
     quiet,
   )
+  drv_release_sf_locks(dag.sf_locks)
   if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
     drv_remove_files(world, all_miss_ssa_paths, 0)
   }
@@ -18740,6 +19112,8 @@ fn drv_run_ws_tests_collect(
             0,
             0,
             "none",
+            0,
+            0L,
           )
         }
         let okey = sha256_hex(
@@ -19488,6 +19862,8 @@ fn drv_run_tests_cmd(
           0,
           0,
           "none",
+          0,
+          0L,
         )
       }
       let job_opts = drv_link_opts_from_libs(cli_libs)
@@ -21917,7 +22293,8 @@ fn drv_ws_diagnostics_cached(
   let cache_dir = drv_resolve_cache_dir(world)
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let check_fp = drv_compute_self_fp(world, "check-v1")
-  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1"
+  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1" ||
+    drv_env_str(world, "PION_CAS_TRACE") == "1"
 
   let stub_paths : Array[String] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
@@ -27298,7 +27675,8 @@ fn drv_ws_prepare_upstream(
   let cache_dir = drv_resolve_cache_dir(world)
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let check_fp = drv_compute_self_fp(world, "check-v1")
-  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1"
+  let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1" ||
+    drv_env_str(world, "PION_CAS_TRACE") == "1"
 
   let stub_paths : Array[String] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
