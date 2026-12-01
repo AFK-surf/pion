@@ -234,6 +234,7 @@ void*    pion_map_copy(void *m);
 void*    pion_map_keys(void *m);
 
 /* Concurrency */
+extern PION_HIDDEN pion_atomic_u32 pion_scope_reaped_total;
 void*    pion_scope_begin(void);
 void     pion_scope_spawn(void *scope, void (*fn)(void *env), void *env);
 void     pion_scope_end(void *scope);

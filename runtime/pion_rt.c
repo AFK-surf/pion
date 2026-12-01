@@ -2796,6 +2796,8 @@ static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
 }
 #endif
 
+PION_HIDDEN pion_atomic_u32 pion_scope_reaped_total = 0;
+
 static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
     PionScopeNode *reap = NULL;
     pion_mu_lock(&s->mu);
@@ -2826,6 +2828,7 @@ static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all
         pthread_join(reap->th, NULL);
 #endif
         free(reap);
+        atomic_fetch_add_explicit(&pion_scope_reaped_total, 1u, memory_order_relaxed);
         reap = next;
         reaped = 1;
     }
@@ -3006,13 +3009,15 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
                 c->recv_waiters--;
             }
         } else if (timeout_ms > 0) {
-            uint64_t rem_us = (uint64_t)timeout_ms > (UINT64_MAX / 1000ULL)
-                ? UINT64_MAX : (uint64_t)timeout_ms * 1000ULL;
+            uint64_t rem_ms = (uint64_t)timeout_ms;
+            uint32_t sub_us = 0;
             int64_t prev_us = pion_clock_monotonic_us();
-            while (c->count == 0 && !c->closed && rem_us > 0) {
-                /* Wait in <= 2^31-1 ms chunks so Windows DWORD and POSIX timespec
-                 * never overflow or exit prematurely on multi-week timeouts. */
-                uint64_t chunk_us = rem_us > 2147483647000ULL ? 2147483647000ULL : rem_us;
+            while (c->count == 0 && !c->closed && rem_ms > 0) {
+                /* Wait in <= 2^31-1 ms chunks while keeping rem_ms in ms so
+                 * every positive Int64 up to INT64_MAX never overflows or
+                 * truncates on Linux, macOS, or Windows. */
+                uint64_t chunk_ms = rem_ms > 2147483647ULL ? 2147483647ULL : rem_ms;
+                uint64_t chunk_us = chunk_ms * 1000ULL - (uint64_t)sub_us;
                 c->recv_waiters++;
 #ifdef _WIN32
                 DWORD dw = (DWORD)((chunk_us + 999ULL) / 1000ULL);
@@ -3040,10 +3045,13 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
 #endif
                 c->recv_waiters--;
                 int64_t now_us = pion_clock_monotonic_us();
-                uint64_t dt = now_us > prev_us ? (uint64_t)(now_us - prev_us) : 0ULL;
+                uint64_t dt_us = now_us > prev_us ? (uint64_t)(now_us - prev_us) : 0ULL;
                 prev_us = now_us;
-                if (dt >= rem_us) break;
-                rem_us -= dt;
+                uint64_t total_us = (uint64_t)sub_us + dt_us;
+                uint64_t elapsed_ms = total_us / 1000ULL;
+                sub_us = (uint32_t)(total_us % 1000ULL);
+                if (elapsed_ms >= rem_ms) break;
+                rem_ms -= elapsed_ms;
             }
         }
     }
@@ -4016,7 +4024,9 @@ fail:
 #endif
 }
 
-PION_IO_FN int64_t pion_clock_monotonic_us(void) {
+/* Kept outside .text.pion_io so pion_chan_recv_impl does not retain the IO
+ * section under --gc-sections in programs that never touch filesystem I/O. */
+PION_MINSIZE int64_t pion_clock_monotonic_us(void) {
 #ifdef _WIN32
     LARGE_INTEGER qpc, freq;
     QueryPerformanceFrequency(&freq);

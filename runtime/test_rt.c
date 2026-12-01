@@ -52,7 +52,6 @@ static const char *pion_test_tmpdir(void) {
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <pthread.h>
 #ifdef __linux__
 #include <sched.h>
 #include <sys/stat.h>
@@ -4984,12 +4983,7 @@ static void test_mt_chan_try_and_timeout(void) {
 
 static void scope_reap_worker(void *arg) {
     void **ch_box = (void **)arg;
-#if defined(_WIN32)
-    int64_t tag = 1;
-#else
-    int64_t tag = (int64_t)(uintptr_t)pthread_self();
-#endif
-    assert(pion_chan_send(*ch_box, tag) == 1);
+    assert(pion_chan_send(*ch_box, 1) == 1);
 }
 
 static void scope_reap_box_drop(void *p) {
@@ -5008,23 +5002,10 @@ static void scope_reap_box_drop(void *p) {
 static void test_mt_scope_auto_reap(void) {
     void *ch = pion_chan_new(8, 0);
     void *sc = pion_scope_begin();
-    /* Warm up 4 sequential threads first so allocator / stack cache stabilizes. */
-    for (int i = 0; i < 4; i++) {
-        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
-        pion_rc_inc(ch);
-        *box = ch;
-        pion_scope_spawn(sc, scope_reap_worker, box);
-        pion_rc_dec(box);
-        int64_t v = 0;
-        assert(pion_chan_recv(ch, &v) == 1 && v != 0);
-    }
+    uint32_t reaped0 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
 #if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
     DWORD handles_before = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0);
-#endif
-#if !defined(_WIN32)
-    int64_t seen_tids[160];
-    int uniq_tids = 0;
 #endif
     for (int i = 0; i < 160; i++) {
         void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
@@ -5033,38 +5014,26 @@ static void test_mt_scope_auto_reap(void) {
         pion_scope_spawn(sc, scope_reap_worker, box);
         pion_rc_dec(box);
         int64_t v = 0;
-        assert(pion_chan_recv(ch, &v) == 1 && v != 0);
-#if !defined(_WIN32)
-        int found = 0;
-        for (int j = 0; j < uniq_tids; j++) {
-            if (seen_tids[j] == v) {
-                found = 1;
-                break;
-            }
-        }
-        if (!found) seen_tids[uniq_tids++] = v;
-#endif
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
     }
-    /* Verify BEFORE pion_scope_end(sc):
-     * - On POSIX, an unjoined pthread_t cannot be reused until pthread_join, so
-     *   without finished-thread reaping all 160 sequential threads have distinct
-     *   pthread_self() handles (uniq_tids == 160). With auto-reaping on spawn,
-     *   handles are joined and reused immediately (typically uniq_tids <= 8).
-     * - On Windows, each unjoined thread holds an OS thread HANDLE until
-     *   CloseHandle, so GetProcessHandleCount grows by >= 160 without reaping. */
-#if !defined(PION_TEST_UNDER_SAN)
-#if defined(_WIN32)
+    /* Verify BEFORE pion_scope_end(sc), across -O2, ASan, and TSan:
+     * pion_scope_reaped_total increments only after pthread_join /
+     * CloseHandle + free(node). Without auto-reaping on spawn, reaped1 == reaped0;
+     * with auto-reaping, almost all 160 sequential workers are already joined. */
+    uint32_t reaped1 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
+    assert((uint32_t)(reaped1 - reaped0) >= 120u);
+#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
     DWORD handles_after = 0;
     assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0);
     DWORD delta = handles_after > handles_before ? (handles_after - handles_before) : 0;
     assert(delta < 40);
-#else
-    assert(uniq_tids < 80);
-#endif
 #endif
     pion_scope_end(sc);
+    uint32_t reaped2 = atomic_load_explicit(&pion_scope_reaped_total, memory_order_relaxed);
+    assert((uint32_t)(reaped2 - reaped0) == 160u);
     pion_rc_dec(ch);
-    printf("[PASS] mt_scope_auto_reap (164 sequential threads in one open scope, bounded live handles)\n");
+    printf("[PASS] mt_scope_auto_reap (160 sequential threads: %u reaped before scope_end, 160/160 total)\n",
+           (unsigned)(reaped1 - reaped0));
 }
 
 typedef struct WakeTestEnv {

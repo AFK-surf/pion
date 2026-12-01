@@ -854,17 +854,19 @@ export function createPionRuntime(opts = {}) {
     if (!c || !c.queue.length) { if (op) { sync(); s64(op, 0n); } return 0; }
     const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
   }
-  const wasmSleepBuf = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
-  function pion_wasm_wait_ms(ms) {
-    let rem = ms;
-    while (rem > 0) {
-      const chunk = rem > 2147483647 ? 2147483647 : rem;
-      if (wasmSleepBuf && typeof Atomics === "object" && typeof Atomics.wait === "function") {
-        try { Atomics.wait(wasmSleepBuf, 0, 0, chunk); rem -= chunk; continue; } catch (_) {}
+  let wasmSleepBuf = null;
+  function pion_wasm_wait_ms(msBig) {
+    if (typeof SharedArrayBuffer !== "function" || typeof Atomics !== "object" || typeof Atomics.wait !== "function") {
+      pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (use try_recv() or run in a Worker/Node)");
+    }
+    if (!wasmSleepBuf) wasmSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let rem = msBig;
+    while (rem > 0n) {
+      const chunk = rem > 2147483647n ? 2147483647 : Number(rem);
+      try { Atomics.wait(wasmSleepBuf, 0, 0, chunk); } catch (_) {
+        pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (disallowed on this host thread; use try_recv() or run in a Worker)");
       }
-      const end = performance.now() + chunk;
-      while (performance.now() < end) {}
-      rem -= chunk;
+      rem -= BigInt(chunk);
     }
   }
   function pion_chan_recv_timeout(ch, timeoutMs, outP) {
@@ -872,8 +874,8 @@ export function createPionRuntime(opts = {}) {
     if (!c || !c.queue.length) {
       if (op) { sync(); s64(op, 0n); }
       if (!c || c.closed) return 0;
-      const ms = Number(timeoutMs);
-      if (ms > 0) pion_wasm_wait_ms(ms);
+      const ms = BigInt(timeoutMs);
+      if (ms > 0n) pion_wasm_wait_ms(ms);
       return -1;
     }
     const v = c.queue.shift(); if (op) { sync(); s64(op, v); } return 1;
