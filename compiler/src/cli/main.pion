@@ -16821,9 +16821,9 @@ fn drv_exec_test_jobs(
   out_names : Array[String],
   out_oks : Array[Bool],
   pin : DrvCasPinSession,
-) -> Result[Unit, String] {
+) -> Result[Bool, String] {
   if jobs_list.length() == 0 {
-    return Ok(())
+    return Ok(false)
   }
   let isolate_eff = isolate || drv_env_str(world, "PION_TEST_ISOLATE") == "1"
   let all_temp_ssa : Array[String] = []
@@ -16868,7 +16868,10 @@ fn drv_exec_test_jobs(
   let all_units : Array[Array[DrvTestUnit]] = []
   let job_gis : Array[Int] = []
   let build_lines : Array[String] = []
+  let build_job_idx : Array[Int] = []
+  let build_failed : Array[Bool] = []
   let new_keys : Array[String] = []
+  let new_key_jobs : Array[Int] = []
   let pending_meta_keys : Array[String] = []
   let pending_meta_bkeys : Array[String] = []
   let pending_meta_job_idx : Array[Int] = []
@@ -16883,6 +16886,7 @@ fn drv_exec_test_jobs(
   let mut j = 0
   while j < jobs_list.length() {
     let job = jobs_list[j]
+    build_failed.push(false)
     let job_gi = gi_base
     job_gis.push(job_gi)
     let mut ri = 0
@@ -16983,6 +16987,7 @@ fn drv_exec_test_jobs(
           all_temp_ssa.push(ssa_path)
         }
         new_keys.push(okey + ".o")
+        new_key_jobs.push(j)
       }
       if trace_cas {
         io_eprintln(
@@ -16999,6 +17004,8 @@ fn drv_exec_test_jobs(
       // The real file name (`.exe` on Windows), so size accounting and
       // `testbin:` eviction hit the binary the link produced.
       new_keys.push(bkey_file)
+      new_key_jobs.push(j)
+      build_job_idx.push(j)
       let has_u0 = job_units.length() > 0 && nw_max > 1
       let u0_args = if has_u0 { job_units[0].args_usep } else { "-" }
       let u0_ji = j.to_string()
@@ -17046,6 +17053,7 @@ fn drv_exec_test_jobs(
   // or first test in --isolate mode) right away, so the (macOS: ~150 ms
   // first-exec code-signing assessment of a new) binary overlaps other builds.
   let nb = build_lines.length()
+  let mut had_build_err = false
   if nb > 0 {
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
@@ -17151,6 +17159,12 @@ fn drv_exec_test_jobs(
       }
     }
     drv_remove_temp_files(world, all_temp_ssa)
+    let build_errs : Array[String] = []
+    let mut bi_init = 0
+    while bi_init < nb {
+      build_errs.push("")
+      bi_init = bi_init + 1
+    }
     let mut has_err = false
     let mut first_idx = 0
     let mut first_msg = ""
@@ -17158,38 +17172,60 @@ fn drv_exec_test_jobs(
       match err_ch.recv() {
         Some(msg) => {
           let ei = drv_msg_idx(msg)
+          let payload = drv_msg_payload(msg)
+          if ei >= 0 && ei < nb && build_errs[ei].length() == 0 {
+            build_errs[ei] = payload
+          }
           if !has_err || ei < first_idx {
             has_err = true
             first_idx = ei
-            first_msg = drv_msg_payload(msg)
+            first_msg = payload
           }
         }
         None => break
       }
     }
     if has_err {
-      return Err(first_msg)
+      if as_json {
+        return Err(first_msg)
+      }
+      had_build_err = true
+      let mut ei = 0
+      while ei < nb {
+        if build_errs[ei].length() > 0 {
+          let _ = drv_test_fail(world, false, build_errs[ei])
+          let fj = build_job_idx[ei]
+          if fj >= 0 && fj < build_failed.length() {
+            build_failed[fj] = true
+          }
+        }
+        ei = ei + 1
+      }
     }
     let sizes : Array[Int64] = []
+    let tkeys : Array[String] = []
     let mut ki = 0
     while ki < new_keys.length() {
-      let sz = fs_size(world, tb_dir + "/" + new_keys[ki])
-      sizes.push(if sz > 0L { sz } else { 0L })
+      let kj = new_key_jobs[ki]
+      if kj >= 0 && kj < build_failed.length() && !build_failed[kj] {
+        let p = tb_dir + "/" + new_keys[ki]
+        if fs_exists(world, p) {
+          let sz = fs_size(world, p)
+          tkeys.push("testbin:" + new_keys[ki])
+          sizes.push(if sz > 0L { sz } else { 0L })
+        }
+      }
       ki = ki + 1
     }
-    let tkeys : Array[String] = []
-    ki = 0
-    while ki < new_keys.length() {
-      tkeys.push("testbin:" + new_keys[ki])
-      ki = ki + 1
+    if tkeys.length() > 0 {
+      drv_cas_record_batch_and_evict_pinned(
+        world,
+        cache_dir,
+        tkeys,
+        sizes,
+        pin,
+      )
     }
-    drv_cas_record_batch_and_evict_pinned(
-      world,
-      cache_dir,
-      tkeys,
-      sizes,
-      pin,
-    )
   } else {
     drv_remove_temp_files(world, all_temp_ssa)
     let _ = drv_cas_pin_flush(world, pin)
@@ -17199,16 +17235,19 @@ fn drv_exec_test_jobs(
     let meta_sizes : Array[Int64] = []
     let mut mi = 0
     while mi < pending_meta_keys.length() {
-      drv_write_testmeta_entry(
-        world,
-        cache_dir,
-        pending_meta_keys[mi],
-        pending_meta_bkeys[mi],
-        jobs_list[pending_meta_job_idx[mi]].names,
-        pin,
-        meta_keys,
-        meta_sizes,
-      )
+      let mj = pending_meta_job_idx[mi]
+      if !build_failed[mj] {
+        drv_write_testmeta_entry(
+          world,
+          cache_dir,
+          pending_meta_keys[mi],
+          pending_meta_bkeys[mi],
+          jobs_list[mj].names,
+          pin,
+          meta_keys,
+          meta_sizes,
+        )
+      }
       mi = mi + 1
     }
     if meta_keys.length() > 0 {
@@ -17231,6 +17270,10 @@ fn drv_exec_test_jobs(
   let run_lines : Array[String] = []
   j = 0
   while j < jobs_list.length() {
+    if build_failed[j] {
+      j = j + 1
+      continue
+    }
     let units = all_units[j]
     let mut ui = 0
     while ui < units.length() {
@@ -17580,6 +17623,11 @@ fn drv_exec_test_jobs(
   j = 0
   while j < jobs_list.length() {
     let job = jobs_list[j]
+    if build_failed[j] {
+      gi = gi + job.run_idx.length()
+      j = j + 1
+      continue
+    }
     let mut ri = 0
     while ri < job.run_idx.length() {
       let tname = job.names[job.run_idx[ri]]
@@ -17600,7 +17648,7 @@ fn drv_exec_test_jobs(
     }
     j = j + 1
   }
-  Ok(())
+  Ok(had_build_err)
 }
 
 ///|
@@ -20532,14 +20580,12 @@ fn drv_run_tests_cmd(
       }
       gi = gi + 1
     }
-    if !had_prep_err {
-      match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
-        Err(msg) => {
-          drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, msg)
-        }
-        Ok(_) => ()
+    match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
+      Err(msg) => {
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, msg)
       }
+      Ok(_) => ()
     }
     // Phase 1: prepare every loaded workspace group (dep objects + test SSA /
     // Wasm units) without running tests yet. In `--json` mode any prepare error
@@ -20678,24 +20724,58 @@ fn drv_run_tests_cmd(
         wi = wi + 1
       }
     } else {
-      match drv_exec_test_jobs(
-        world,
-        ordered_native_jobs,
-        jobs,
-        as_json,
-        isolate,
-        active_target,
-        release,
-        all_pkgs,
-        all_names,
-        all_oks,
-        pin,
-      ) {
-        Err(e) => {
-          drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+      let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+      if eff_jobs <= 1 && ordered_native_jobs.length() > 1 {
+        let mut ji = 0
+        while ji < ordered_native_jobs.length() {
+          match drv_exec_test_jobs(
+            world,
+            [ordered_native_jobs[ji]],
+            1,
+            as_json,
+            isolate,
+            active_target,
+            release,
+            all_pkgs,
+            all_names,
+            all_oks,
+            pin,
+          ) {
+            Err(e) => {
+              let mut rem_j = ji + 1
+              while rem_j < ordered_native_jobs.length() {
+                if ordered_native_jobs[rem_j].ssa_path.length() > 0 {
+                  let _ = fs_remove(world, ordered_native_jobs[rem_j].ssa_path)
+                }
+                rem_j = rem_j + 1
+              }
+              drv_cas_pin_close(world, pin)
+              return drv_test_fail(world, as_json, e)
+            }
+            Ok(b_err) => if b_err { had_prep_err = true }
+          }
+          ji = ji + 1
         }
-        Ok(_) => ()
+      } else {
+        match drv_exec_test_jobs(
+          world,
+          ordered_native_jobs,
+          jobs,
+          as_json,
+          isolate,
+          active_target,
+          release,
+          all_pkgs,
+          all_names,
+          all_oks,
+          pin,
+        ) {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(b_err) => if b_err { had_prep_err = true }
+        }
       }
     }
     let t_exec1 = clock_now_ms(world)
@@ -20733,6 +20813,9 @@ fn drv_run_tests_cmd(
         fi = fi + 1
       }
       return if had_prep_err { 1 } else { 0 }
+    }
+    if had_prep_err && all_pkgs.length() == 0 {
+      return 1
     }
     let rc = drv_print_test_summary(world, all_oks)
     if total_deps_skipped > 0 {
@@ -20872,7 +20955,11 @@ fn drv_run_tests_cmd(
         drv_cas_pin_close(world, pin)
         return drv_test_fail(world, as_json, e)
       }
-      Ok(_) => ()
+      Ok(b_err) =>
+        if b_err && !as_json && out_pkgs.length() == 0 {
+          drv_cas_pin_close(world, pin)
+          return 1
+        }
     }
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])

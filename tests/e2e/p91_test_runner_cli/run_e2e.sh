@@ -2329,6 +2329,67 @@ p_mid_json = subprocess.run(
 assert p_mid_json.returncode == 1, (p_mid_json.returncode, p_mid_json.stdout, p_mid_json.stderr)
 d_mid = json.loads(p_mid_json.stdout)
 assert d_mid.get("ok") is False or "diagnostics" in d_mid, d_mid
+
+# (e) Mid-list independent root link failure: text mode still runs & reports c and x (--jobs 1 and --jobs 4), rc=1
+mid_link_bad = os.path.join(ord_root, "broken_link")
+os.makedirs(os.path.join(mid_link_bad, "src"), exist_ok=True)
+open(os.path.join(mid_link_bad, "pion.toml"), "w").write('[package]\nname = "broken_link"\nversion = "0.1.0"\n')
+open(os.path.join(mid_link_bad, "src", "main.pion"), "w").write(
+    'extern "C" fn p91_missing_link_sym_xyz() -> Int = "p91_missing_link_sym_xyz"\n'
+    'test "link_bad" { debug_assert(p91_missing_link_sym_xyz() == 0, "x") }\n'
+)
+for jarg in ("1", "4"):
+    if os.path.exists(ord_log):
+        os.remove(ord_log)
+    p_lk = subprocess.run(
+        [pionc, "test", "--jobs", jarg, "--isolate", os.path.join(ord_w, "c"), mid_link_bad, os.path.join(ord_v, "x")],
+        capture_output=True, text=True, env=ord_env,
+    )
+    assert p_lk.returncode == 1, (jarg, p_lk.returncode, p_lk.stdout, p_lk.stderr)
+    assert "c::c_order ... ok" in p_lk.stdout and "x::x_order ... ok" in p_lk.stdout, (jarg, p_lk.stdout)
+    assert "2 passed; 0 failed" in p_lk.stdout, (jarg, p_lk.stdout)
+    if jarg == "1":
+        assert open(ord_log).read() == "c\nx\n", open(ord_log).read()
+
+# (f) Default batch failure with --jobs 1 must finish cfirst's isolated tail BEFORE running x
+cfirst = os.path.join(ord_root, "cfirst")
+os.makedirs(os.path.join(cfirst, "src"), exist_ok=True)
+open(os.path.join(cfirst, "pion.toml"), "w").write('[package]\nname = "cfirst"\nversion = "0.1.0"\n')
+open(os.path.join(cfirst, "src", "main.pion"), "w").write(
+    'extern "C" fn c_fopen(p : Ptr, m : Ptr) -> Ptr = "fopen"\n'
+    'extern "C" fn c_fputs(s : Ptr, f : Ptr) -> Int = "fputs"\n'
+    'extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"\n'
+    'test "t1_fail" { panic("boom_first") }\n'
+    'test "t2_append" {\n'
+    f'  let f = c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a"))\n'
+    '  let _ = c_fputs(str_data_ptr("c\\n"), f)\n'
+    '  let _ = c_fclose(f)\n'
+    '}\n'
+)
+os.remove(ord_log)
+p_cf = subprocess.run(
+    [pionc, "test", "--jobs", "1", cfirst, os.path.join(ord_v, "x")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_cf.returncode == 1, (p_cf.returncode, p_cf.stdout, p_cf.stderr)
+assert open(ord_log).read() == "c\nx\n", f"default batch fallback ran x before cfirst tail: {open(ord_log).read()!r}"
+
+# (g) Unknown -p/--exclude must still fail BEFORE running tests even when another root fails to load
+bad_load = os.path.join(ord_root, "bad_load")
+os.makedirs(os.path.join(bad_load, "src"), exist_ok=True)
+open(os.path.join(bad_load, "pion.toml"), "w").write(
+    '[package]\nname = "bad_load"\nversion = "0.1.0"\n[dependencies]\nmissing_dep = { path = "../does_not_exist_p91" }\n'
+)
+open(os.path.join(bad_load, "src", "main.pion"), "w").write('pub fn f() -> Int { 1 }\n')
+if os.path.exists(ord_log):
+    os.remove(ord_log)
+p_bl = subprocess.run(
+    [pionc, "test", "--jobs", "1", "--exclude", "typo_pkg_p91", os.path.join(ord_w, "c"), bad_load, os.path.join(ord_v, "x")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_bl.returncode == 1, (p_bl.returncode, p_bl.stdout, p_bl.stderr)
+assert "typo_pkg_p91" in p_bl.stderr, p_bl.stderr
+assert not os.path.exists(ord_log), f"unknown --exclude with bad_load still executed tests: {open(ord_log).read()!r}"
 PYEOF
 echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout/mid-broken) & parallel fmt (symlink-safe/fail-fast) -> OK"
 
