@@ -452,11 +452,13 @@ res_hot = run_pionc(
     ["build", "--release", "--jobs", "2", "-o", g5_bin] + g5_files,
     g5_dir,
     g5_cas,
-    extra_env={"PION_CAS_TRACE": "1"},
+    extra_env={"PION_CAS_TRACE": "1", "PION_SIG_TRACE_DEMAND": "1"},
 )
 if " HIT " not in res_hot.stderr:
     raise AssertionError(f"Gate 5 hot rebuild missed CAS bin cache:\n{res_hot.stderr}")
-# 1-file incremental edit must invalidate pkg sum and rebuild updated result
+if "[sig-demand-sigs] stage=1" not in res_hot.stderr:
+    raise AssertionError(f"Gate 5 hot rebuild regressed off Stage 1 fast path:\n{res_hot.stderr}")
+# 1-file incremental edit must rebuild updated result while staying on Stage 1 fast path
 write_file(
     os.path.join(g5_dir, "main.pion"),
     'fn main(w : World) -> Unit {\n'
@@ -464,10 +466,26 @@ write_file(
     '  io_println(w, v.to_string())\n'
     '}\n',
 )
-run_pionc(["build", "--release", "--jobs", "2", "-o", g5_bin] + g5_files, g5_dir, g5_cas)
+res_inc = run_pionc(
+    ["build", "--release", "--jobs", "2", "-o", g5_bin] + g5_files,
+    g5_dir,
+    g5_cas,
+    extra_env={"PION_SIG_TRACE_DEMAND": "1"},
+)
+if "[sig-demand-sigs] stage=1" not in res_inc.stderr:
+    raise AssertionError(f"Gate 5 incremental rebuild regressed off Stage 1 fast path:\n{res_inc.stderr}")
 out2 = subprocess.run([g5_bin], check=True, capture_output=True, text=True).stdout.strip()
 if out2 != "343":
     raise AssertionError(f"Gate 5 incremental output mismatch: expected 343, got {out2!r}")
-print("  [multifile_hot_inc] cold=342, hot=CAS_HIT, inc=343 PASS")
+# Negative check: PION_SIG_FORCE_FULL=1 must report stage=full (proves trace is live, not hardcoded)
+res_full = run_pionc(
+    ["build", "--release", "--jobs", "2", "-o", g5_bin] + g5_files,
+    g5_dir,
+    g5_cas,
+    extra_env={"PION_SIG_TRACE_DEMAND": "1", "PION_SIG_FORCE_FULL": "1"},
+)
+if "[sig-demand-sigs] stage=full" not in res_full.stderr or "[sig-demand-sigs] stage=1" in res_full.stderr:
+    raise AssertionError(f"Gate 5 force-full probe did not report stage=full:\n{res_full.stderr}")
+print("  [multifile_hot_inc] cold=342, hot=CAS_HIT(stage=1), inc=343(stage=1), force_full=stage=full PASS")
 print("[SUMMARY] scale_and_parallel_gate: 5/5 gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard, multi-file hot/inc)")
 PYEOF

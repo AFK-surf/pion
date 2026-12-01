@@ -14378,132 +14378,6 @@ fn drv_build_targets(
     emit_staticlib_path == "" &&
     emit_cdylib_path == "" {
     let n_units = paths.length()
-    // Fast-path for 100% unchanged multi-file builds: look up compact package summary
-    // (`usig/pkg_<hash>.sum`, ~100 bytes) before reading multi-MB per-file `.sig` files.
-    let pkg_sum_sb = StringBuilder()
-    pkg_sum_sb.write_string("v1\n")
-    pkg_sum_sb.write_string(compiler_fp)
-    pkg_sum_sb.write_string("\n")
-    pkg_sum_sb.write_string(pkg_name)
-    pkg_sum_sb.write_string("\n")
-    pkg_sum_sb.write_string(n_units.to_string())
-    pkg_sum_sb.write_string("\n")
-    let mut psi = 0
-    while psi < n_units {
-      pkg_sum_sb.write_string(paths[psi])
-      pkg_sum_sb.write_string("\t")
-      pkg_sum_sb.write_string(src_hashes[psi])
-      pkg_sum_sb.write_string("\n")
-      psi = psi + 1
-    }
-    let pkg_sum_hash = sha256_hex(pkg_sum_sb.to_string())
-    let pkg_sum_path = cache_dir + "/usig/pkg_" + fp_pre + "_" + drv_prefix16(pkg_sum_hash) + ".sum"
-    let entry_tag_base_fast = if no_main {
-      ":no_main"
-    } else if entry_symbol.length() > 0 && entry_symbol != "main" {
-      ":entry:" + entry_symbol
-    } else {
-      ""
-    }
-    let entry_tag_fast = if no_inline_rc {
-      entry_tag_base_fast + ":no_inline_rc"
-    } else {
-      entry_tag_base_fast
-    }
-    if prof_mask == 0 && !emit_syms && !drv_keep_native_ssa(world) && drv_is_regular_file(pkg_sum_path) {
-      match fs_read(world, pkg_sum_path) {
-        Ok(sum_txt) => {
-          let sum_lines = drv_split_lines(sum_txt)
-          if sum_lines.length() >= 4 &&
-            sum_lines[0] == "v1" &&
-            sum_lines[1] == pkg_sum_hash &&
-            sum_lines[2].length() == 64 &&
-            (sum_lines[3] == "1" || sum_lines[3] == "0") {
-            let fast_sigs_hash = sum_lines[2]
-            let fast_has_main = sum_lines[3] == "1"
-            let fast_unit_sigs_hash = if entry_tag_fast.length() > 0 {
-              sha256_hex(fast_sigs_hash + entry_tag_fast)
-            } else {
-              fast_sigs_hash
-            }
-            let fast_pkg_key_sb = StringBuilder()
-            fast_pkg_key_sb.write_string(compiler_fp)
-            fast_pkg_key_sb.write_string(":")
-            fast_pkg_key_sb.write_string(fast_unit_sigs_hash)
-            let mut fast_all_objs = true
-            let mut fast_first_obj = ""
-            let mut fui = 0
-            while fui < n_units {
-              let fukey = cas_compute_unit_key(
-                pkg_name,
-                fui,
-                paths[fui],
-                src_hashes[fui],
-                fast_unit_sigs_hash,
-                qbe_target,
-                release,
-                compiler_fp,
-              )
-              fast_pkg_key_sb.write_string(":")
-              fast_pkg_key_sb.write_string(fukey)
-              let fuobj = cache_dir + "/obj/" + fukey + ".o"
-              if fui == 0 {
-                fast_first_obj = fuobj
-              }
-              if !drv_is_nonempty_regular_file(world, fuobj) {
-                fast_all_objs = false
-                break
-              }
-              fui = fui + 1
-            }
-            if fast_all_objs {
-              if !fast_has_main && out_bin_arg == "" {
-                drv_cas_pin_close(world, pin)
-                return Ok(fast_first_obj)
-              }
-              let fast_pkg_key = sha256_hex(fast_pkg_key_sb.to_string())
-              let fast_link_key = if prof_mask != 0 {
-                fast_pkg_key + "|prof:" + prof_mask.to_string()
-              } else {
-                fast_pkg_key
-              }
-              let fast_rt_lib = if prof_mask != 0 {
-                match drv_resolve_prof_rt_lib_pinned(world, qbe_target, sysroot, false, pin) {
-                  Err(_) => ""
-                  Ok(p) => p
-                }
-              } else {
-                rt_lib_fp
-              }
-              if fast_rt_lib.length() > 0 {
-                match
-                  drv_try_hit_native_bin(
-                    world,
-                    cache_dir,
-                    qbe_target,
-                    sysroot,
-                    pkg_name,
-                    fast_link_key,
-                    fast_rt_lib,
-                    link_opts,
-                    out_bin_arg,
-                    false,
-                    single_cc_ver_cache,
-                    single_file_hash_memo,
-                    pin,
-                  )
-                {
-                  Some(res) => return res
-                  None => ()
-                }
-              }
-            }
-          }
-        }
-        Err(_) => ()
-      }
-    }
-    let mut pkg_sum_eligible = true
     let has_usig : Array[Bool] = []
     let file_sigs : Array[String] = []
     let mut n_usig_hits = 0
@@ -14561,7 +14435,6 @@ fn drv_build_targets(
       }
       let summary = summarize_file_sigs(pkg_name, file_sigs)
       if summary.const_has_cycle || summary.const_has_ambiguous_method {
-        pkg_sum_eligible = false
         let prep = match cli_prepare_qbe_units(pkg_name, paths, sources) {
           Err(diag_json) => return Err(diag_json)
           Ok(p) => p
@@ -14737,10 +14610,6 @@ fn drv_build_targets(
         )
       {
         Some(res) => {
-          if pkg_sum_eligible && sigs_hash.length() == 64 && !drv_is_regular_file(pkg_sum_path) {
-            let sum_out = "v1\n" + pkg_sum_hash + "\n" + sigs_hash + "\n" + (if has_main { "1\n" } else { "0\n" })
-            let _ = drv_write_cas_text_atomic(world, pkg_sum_path, sum_out)
-          }
           match res {
             Ok(bin_path) =>
               if prof_mask != 0 {
@@ -15202,11 +15071,6 @@ fn drv_build_targets(
       }
     }
     cleanup_unit_ssas()
-
-    if pkg_sum_eligible && sigs_hash.length() == 64 && !drv_is_regular_file(pkg_sum_path) {
-      let sum_out = "v1\n" + pkg_sum_hash + "\n" + sigs_hash + "\n" + (if has_main { "1\n" } else { "0\n" })
-      let _ = drv_write_cas_text_atomic(world, pkg_sum_path, sum_out)
-    }
 
     if !has_main && out_bin_arg == "" {
       drv_cas_pin_close(world, pin)
