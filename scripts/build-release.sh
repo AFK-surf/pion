@@ -30,6 +30,11 @@ case "$UNAME_S:$UNAME_M" in
   Darwin:arm64)
     CC="${CC:-clang}"
     RT_FLAGS="-O2 -fno-asynchronous-unwind-tables"
+    for _rt_flag in -mno-outline -fno-jump-tables; do
+      if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
+        RT_FLAGS="$RT_FLAGS $_rt_flag"
+      fi
+    done
     STRIP_CMD="strip -x"
     QBE_TARGET="arm64_apple"
     ;;

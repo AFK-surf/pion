@@ -45,8 +45,16 @@ elif [ $# -gt 0 ]; then
 fi
 
 step_prep() {
-echo "=== 1. Build libpionrt.a (-O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror) ==="
-"$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
+RT_EXTRA=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    for _rt_flag in -mno-outline -fno-jump-tables; do
+        if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
+            RT_EXTRA="$RT_EXTRA $_rt_flag"
+        fi
+    done
+fi
+echo "=== 1. Build libpionrt.a (-O2 -fno-asynchronous-unwind-tables${RT_EXTRA} -Wall -Wextra -Werror) ==="
+"$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables $RT_EXTRA -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
 if command -v strip >/dev/null 2>&1; then
     if [ "$(uname -s)" = "Darwin" ]; then
         strip -x "$OUT_DIR/pion_rt.o"
@@ -62,7 +70,7 @@ if [ "$LIB_SIZE" -ge 65536 ]; then
     echo "FAIL: libpionrt.a ($LIB_SIZE bytes) exceeds 64 KB budget (65536 bytes)" >&2
     exit 1
 fi
-"$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
+"$CC" -std=c11 -O2 -fno-asynchronous-unwind-tables $RT_EXTRA -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
 rm -f "$OUT_DIR/libpionrt_cli.a"
 ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
 
