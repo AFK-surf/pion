@@ -26,12 +26,13 @@ TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 RT_PID=""
 P98_PID=""
+LINK_TEST_PID=""
 FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
 cleanup() {
-  bg_kill "$RT_PID" "$P98_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -342,6 +343,8 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 # std/tls handshakes; all are joined before the benchmarks.
 bg_start "$TMP_DIR/p98.log" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 P98_PID="$BG_PID"
+bg_start "$TMP_DIR/p_link_test_section.log" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
+LINK_TEST_PID="$BG_PID"
 bg_start "$TMP_DIR/core_test.log" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
 CORE_PID="$BG_PID"
@@ -992,6 +995,8 @@ if [ -n "$FP_ASM_PID" ]; then
 fi
 bg_finish "tests/e2e/p98_section_gc/run_e2e.sh" "$P98_PID" "$TMP_DIR/p98.log"
 P98_PID=""
+bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
+LINK_TEST_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
   bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
   MSVC_CSTUB_PID=""
