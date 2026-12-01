@@ -238,36 +238,8 @@ echo "=== [1/6] Linux ${LINUX_ARCH_LABEL} Environment & QBE (${LINUX_TARGET}) Bu
 uname -a
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 
-if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
-  RT_OPT="-Os"
-  RT_EXTRA="-mbranch-protection=none -fno-stack-protector"
-  RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables"
-else
-  RT_OPT="-O2"
-  RT_EXTRA=""
-  RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
-fi
-for _rt_flag in $RT_PROBE_FLAGS; do
-  if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
-    RT_EXTRA="$RT_EXTRA $_rt_flag"
-  fi
-done
-echo "=== [2/6] Build libpionrt.a (-std=c11 ${RT_OPT} ${RT_EXTRA} -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror) ==="
-"$CC" -std=c11 "$RT_OPT" $RT_EXTRA -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-if command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "$OUT_DIR/pion_rt.o"
-fi
-rm -f "$OUT_DIR/libpionrt.a"
-ar rcsD "$OUT_DIR/libpionrt.a" "$OUT_DIR/pion_rt.o"
-LIB_SIZE="$(wc -c < "$OUT_DIR/libpionrt.a" | tr -d ' ')"
-echo "Linux ${LINUX_ARCH_LABEL} libpionrt.a size: ${LIB_SIZE} bytes"
-if [ "$LIB_SIZE" -ge 65536 ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds 64 KB budget" >&2
-  exit 1
-fi
-"$CC" -std=c11 "$RT_OPT" $RT_EXTRA -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
-rm -f "$OUT_DIR/libpionrt_cli.a"
-ar rcsD "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+echo "=== [2/6] Build libpionrt.a / libpionrt_cli.a ==="
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 
 PROF_FP_FLAGS="-fno-omit-frame-pointer"
 if "$CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then

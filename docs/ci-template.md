@@ -1,5 +1,7 @@
 # Pion Ecosystem CI Standard Template
 
+> **Cold-building `libpionrt.a` in downstream CI:** If a downstream repository cold-builds `libpionrt.a` directly from a pinned Pion checkout (without running `sh scripts/build-release.sh`), invoke `sh <pion>/scripts/build-runtime.sh --rt-lib <out>/libpionrt.a` (or `--out-dir <dir> --cli` when `libpionrt_cli.a` is also needed). Never hand-copy `pion_rt.c` compiler, `strip`, or `ar` flags across repositories.
+
 Every repository that builds or tests with Pion follows a single-job, fast-feedback CI standard:
 
 - **Hard cap**: `timeout-minutes: 3` on every job.
