@@ -24583,3 +24583,76 @@ test "pending tuple/Result inference runtime equality: niche Option::None matche
 
   assert_true(pending_tuple_ret_helper() == (42, None), "forward tail hint tuple")
 }
+
+///|
+test "qbe_ty_has_custom_eq and qbe_ty_may_contain_float memoization with cycles and mono_pkg" {
+  // 1. Mutually recursive float & custom Eq structs: querying A first visits B with A on
+  //    the visited stack; B must NOT be falsely cached as false during A's back-edge!
+  let src =
+    #|struct PlainRec { x : Int, next : Option[PlainRec] }
+    #|struct FloatA { b : Option[FloatB], f : Double }
+    #|struct FloatB { a : Option[FloatA] }
+    #|struct EqLeaf { n : Int }
+    #|impl Eq for EqLeaf {
+    #|  fn equal(self : EqLeaf, other : EqLeaf) -> Bool { self.n == other.n }
+    #|}
+    #|struct EqA { b : Option[EqB], leaf : EqLeaf }
+    #|struct EqB { a : Option[EqA] }
+    #|pub fn keep(a : FloatA, e : EqA, p : PlainRec) -> Int { a.f.to_int() + e.leaf.n + p.x }
+  let cr = check_source_files_full("qbe_eq_memo", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+
+  let plain = TStruct("PlainRec", [])
+  assert_eq(qbe_ty_may_contain_float_cached(g, plain), false)
+  assert_eq(qbe_ty_may_contain_float_cached(g, plain), false)
+  assert_eq(qbe_ty_has_custom_eq_cached(g, plain), false)
+  assert_eq(qbe_ty_has_custom_eq_cached(g, plain), false)
+
+  // Query FloatA first, then FloatB (which only reaches Double through FloatA)
+  let fa = TStruct("FloatA", [])
+  let fb = TStruct("FloatB", [])
+  assert_eq(qbe_ty_may_contain_float_cached(g, fa), true)
+  assert_eq(qbe_ty_may_contain_float_cached(g, fb), true)
+  assert_eq(qbe_ty_may_contain_float_cached(g, TOption(fb)), true)
+
+  // Query EqA first, then EqB (which only reaches EqLeaf through EqA)
+  let ea = TStruct("EqA", [])
+  let eb = TStruct("EqB", [])
+  assert_eq(qbe_ty_has_custom_eq_cached(g, ea), true)
+  assert_eq(qbe_ty_has_custom_eq_cached(g, eb), true)
+  assert_eq(qbe_ty_has_custom_eq_cached(g, TArray(eb)), true)
+
+  // 2. mono_pkg isolation: same unqualified struct name in root vs imported pkg must not collide
+  let dep_cr = check_source_files_with_imports(
+    "dep",
+    ["dep.pion"],
+    [
+      "pub struct Box { v : Double }\n" +
+      "impl Eq for Box { fn equal(self : Box, other : Box) -> Bool { self.v == other.v } }\n",
+    ],
+    [],
+    true,
+  )
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let imp_dep = [ImportedPkg::{ name: "dep", tc: dep_cr.tc }]
+  let root_cr = check_source_files_with_imports(
+    "root",
+    ["root.pion"],
+    ["import \"dep\"\npub struct Box { v : Int }\npub fn ok(x : Box, y : dep::Box) -> Int { x.v + y.v.to_int() }\n"],
+    imp_dep,
+    true,
+  )
+  assert_true(root_cr.diagnostics.length() == 0, check_result_to_json(root_cr.diagnostics))
+  let gm = qbe_new(root_cr.tc, false, false)
+  let unqual_box = TStruct("Box", [])
+  gm.mono_pkg = ""
+  assert_eq(qbe_ty_may_contain_float_cached(gm, unqual_box), false)
+  assert_eq(qbe_ty_has_custom_eq_cached(gm, unqual_box), false)
+  gm.mono_pkg = "dep"
+  assert_eq(qbe_ty_may_contain_float_cached(gm, unqual_box), true)
+  assert_eq(qbe_ty_has_custom_eq_cached(gm, unqual_box), true)
+  gm.mono_pkg = ""
+  assert_eq(qbe_ty_may_contain_float_cached(gm, unqual_box), false)
+  assert_eq(qbe_ty_has_custom_eq_cached(gm, unqual_box), false)
+}
