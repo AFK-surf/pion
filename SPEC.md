@@ -152,6 +152,9 @@ import "pkg_name" [as alias]
 [pub] fn TypeName::method(self : TypeName, p1 : Type1) -> RetType {
   ...
 }
+// `TypeName` must be a `struct` or `enum` declared in the current package, or a built-in type;
+// declaring `fn pkg::name(...)` on an imported package alias, a `trait`, or an undeclared identifier
+// is a compile-time error (`E_TYPE_MISMATCH`).
 
 [#verify | #verify_opaque] [pub] fn name(mut p1 : Type1, p2 : Type2) -> RetType { ... }
 // `mut p : T` (also `mut self : Self`/`mut self : T`): second-class in-out parameter (§3.4);

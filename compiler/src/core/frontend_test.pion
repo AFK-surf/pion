@@ -18277,3 +18277,141 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
     i = i + 1
   }
 }
+
+///|
+test "method receiver validation rejects imported package, trait, and unknown receiver types" {
+  let dep_cr = check_source_files_with_imports(
+    "host_shim",
+    ["lib.pion"],
+    ["pub fn ok_fn(x : Int) -> Int { x + 1 }\n"],
+    [],
+    true,
+  )
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let imp_dep = [ImportedPkg::{ name: "host_shim", tc: dep_cr.tc }]
+
+  // 1. Direct imported package name as method receiver -> rejected
+  let bad_imp = check_source_files_with_imports(
+    "bad_imp_recv",
+    ["lib.pion"],
+    [
+      "import \"host_shim\"\n" +
+      "pub fn host_shim::slice_bytes_range(x : Int) -> Int { x }\n",
+    ],
+    imp_dep,
+    true,
+  )
+  assert_true(
+    bad_imp.diagnostics.length() == 1 &&
+    bad_imp.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    str_contains(bad_imp.diagnostics[0].message, "imported package `host_shim`"),
+    "expected imported package receiver error, got: " + check_result_to_json(bad_imp.diagnostics),
+  )
+
+  // 2. Aliased imported package name as method receiver -> rejected
+  let bad_alias = check_source_files_with_imports(
+    "bad_alias_recv",
+    ["lib.pion"],
+    [
+      "import \"host_shim\" as hs\n" +
+      "pub fn hs::slice_bytes_range(x : Int) -> Int { x }\n",
+    ],
+    imp_dep,
+    true,
+  )
+  assert_true(
+    bad_alias.diagnostics.length() == 1 &&
+    bad_alias.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    str_contains(bad_alias.diagnostics[0].message, "imported package `hs`"),
+    "expected aliased package receiver error, got: " + check_result_to_json(bad_alias.diagnostics),
+  )
+
+  // 3. Unknown receiver type -> rejected
+  let bad_unk = check_source_files(
+    "bad_unk_recv",
+    ["lib.pion"],
+    ["pub fn Ghost::helper(x : Int) -> Int { x }\n"],
+  )
+  assert_true(
+    bad_unk.diagnostics.length() == 1 &&
+    bad_unk.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    str_contains(bad_unk.diagnostics[0].message, "unknown receiver type `Ghost`"),
+    "expected unknown receiver type error, got: " + check_result_to_json(bad_unk.diagnostics),
+  )
+
+  // 4. Trait as inherent method receiver -> rejected
+  let bad_trait = check_source_files(
+    "bad_trait_recv",
+    ["lib.pion"],
+    [
+      "pub trait Show { show(self : Self) -> String }\n" +
+      "pub fn Show::helper(x : Int) -> Int { x }\n",
+    ],
+  )
+  assert_true(
+    bad_trait.diagnostics.length() == 1 &&
+    bad_trait.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    str_contains(bad_trait.diagnostics[0].message, "trait `Show`"),
+    "expected trait receiver error, got: " + check_result_to_json(bad_trait.diagnostics),
+  )
+
+  // 5. Positive controls: local struct, local enum, built-in Int, and local struct matching dep name
+  let ok_recv = check_source_files_with_imports(
+    "ok_recv",
+    ["lib.pion"],
+    [
+      "import \"host_shim\"\n" +
+      "pub struct Box { v : Int }\n" +
+      "pub fn Box::get(self : Box) -> Int { self.v }\n" +
+      "pub enum Color { Red; Blue }\n" +
+      "pub fn Color::is_red(self : Color) -> Bool { match self { Color::Red => true; Color::Blue => false } }\n" +
+      "pub fn Int::double_it(self : Int) -> Int { self + self }\n" +
+      "pub struct host_shim { n : Int }\n" +
+      "pub fn host_shim::num(self : host_shim) -> Int { self.n }\n" +
+      "pub fn use_all() -> Int { let b = Box::{ v: 1 }; let c = Color::Red; let h = host_shim::{ n: 2 }; b.get() + (if c.is_red() { 1 } else { 0 }) + Int::double_it(3) + h.num() }\n",
+    ],
+    imp_dep,
+    true,
+  )
+  assert_true(ok_recv.diagnostics.length() == 0, check_result_to_json(ok_recv.diagnostics))
+
+  // 6. `#into` on invalid receiver emits only E_TYPE_MISMATCH (no cascading E_INVALID_INTO),
+  //    while `#into` on a built-in receiver still emits E_INVALID_INTO.
+  let bad_into_ghost = check_source_files(
+    "bad_into_ghost",
+    ["lib.pion"],
+    ["#into pub fn Ghost::from_int(x : Int) -> Int { x }\n"],
+  )
+  assert_true(
+    bad_into_ghost.diagnostics.length() == 1 &&
+    bad_into_ghost.diagnostics[0].code == "E_TYPE_MISMATCH",
+    "expected single E_TYPE_MISMATCH for #into Ghost::from_int, got: " + check_result_to_json(bad_into_ghost.diagnostics),
+  )
+  let bad_into_builtin = check_source_files(
+    "bad_into_builtin",
+    ["lib.pion"],
+    ["#into pub fn Int::from_str(s : String) -> Int { s.length() }\n"],
+  )
+  assert_true(
+    bad_into_builtin.diagnostics.length() == 1 &&
+    bad_into_builtin.diagnostics[0].code == "E_INVALID_INTO",
+    "expected single E_INVALID_INTO for #into Int::from_str, got: " + check_result_to_json(bad_into_builtin.diagnostics),
+  )
+
+  // 7. Built-in receiver helper covers every built-in scalar & generic container type name
+  let builtins = [
+    "Int", "Int64", "UInt", "UInt64", "Double", "Float", "Float32", "Bool",
+    "Byte", "Int8", "Char", "String", "Unit", "Never", "Ptr", "StringBuilder",
+    "Bytes", "StrView", "BytesView", "World", "Scope", "AtomicInt",
+    "Array", "FixedArray", "ImmArray", "Option", "Result", "Map", "Channel", "Mutex",
+  ]
+  let mut bi = 0
+  while bi < builtins.length() {
+    assert_true(
+      is_builtin_receiver_type(builtins[bi]),
+      "is_builtin_receiver_type should accept " + builtins[bi],
+    )
+    bi = bi + 1
+  }
+  assert_true(!is_builtin_receiver_type("Ghost"), "Ghost is not a built-in receiver")
+}
