@@ -1870,18 +1870,79 @@ pub fn g_val() -> Int { core::base_val() + 3 }
 test "gamma_ok" { if g_val() != 13 { panic() } }
 EOF
 
+# Second workspace for cross-workspace CLI order & broken-sibling isolation tests
+OTHER_WS="$TMP_DIR/other_ws"
+mkdir -p "$OTHER_WS/ext/src"
+cat > "$OTHER_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["ext"]
+EOF
+cat > "$OTHER_WS/ext/pion.toml" <<'EOF'
+[package]
+name = "ext"
+version = "0.1.0"
+EOF
+cat > "$OTHER_WS/ext/src/lib.pion" <<'EOF'
+test "ext_ok" { if 7 != 7 { panic() } }
+EOF
+
+# Third workspace with a broken sibling (missing path dep) to prove coalesced
+# member loading never expands unrelated siblings
+BROKEN_WS="$TMP_DIR/broken_sib_ws"
+mkdir -p "$BROKEN_WS/a/src" "$BROKEN_WS/b/src" "$BROKEN_WS/broken_c/src"
+cat > "$BROKEN_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a", "b", "broken_c"]
+EOF
+cat > "$BROKEN_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+cat > "$BROKEN_WS/a/src/lib.pion" <<'EOF'
+pub fn av() -> Int { 1 }
+test "a_ok" { if av() != 1 { panic() } }
+EOF
+cat > "$BROKEN_WS/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+[dependencies]
+a = { path = "../a" }
+EOF
+cat > "$BROKEN_WS/b/src/lib.pion" <<'EOF'
+import "a"
+test "b_ok" { if a::av() != 1 { panic() } }
+EOF
+cat > "$BROKEN_WS/broken_c/pion.toml" <<'EOF'
+[package]
+name = "broken_c"
+version = "0.1.0"
+[dependencies]
+missing_dep = { path = "../does_not_exist" }
+EOF
+cat > "$BROKEN_WS/broken_c/src/lib.pion" <<'EOF'
+test "c_never" { panic() }
+EOF
+
 CAS_PAR="$TMP_DIR/cas_par_ws"
 mkdir -p "$CAS_PAR"
 # 1. Repeatable -p / --package + --exclude subtraction
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p alpha -p gamma "$PAR_WS" > "$TMP_DIR/par_multi_p.json"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json --exclude beta "$PAR_WS" > "$TMP_DIR/par_excl.json"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p alpha -p beta --exclude beta "$PAR_WS" > "$TMP_DIR/par_p_excl.json"
-# 2. Same-workspace member dir coalescing (reverse CLI order + --jobs 1 vs --jobs 4 parity + single load)
+# 2. Same-workspace member dir coalescing (reverse CLI order + --jobs 1 vs --jobs 4 parity + single [cas-ws] load)
 PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_j4.json" 2> "$TMP_DIR/par_coal_j4.trace"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 1 --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_j1.json"
 cmp "$TMP_DIR/par_coal_j1.json" "$TMP_DIR/par_coal_j4.json"
 # 2b. Coalesced member dirs with --deps includes transitive local deps without unrelated siblings
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --deps --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_deps.json"
+# 2c. Broken sibling isolation (same-workspace pair AND cross-workspace pair) + multi-dir with -p dedup
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$BROKEN_WS/a" "$BROKEN_WS/b" > "$TMP_DIR/par_bsib_ab.json" 2> "$TMP_DIR/par_bsib_ab.trace"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json "$BROKEN_WS/a" "$OTHER_WS/ext" > "$TMP_DIR/par_bsib_cross.json"
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json -p a "$BROKEN_WS/a" "$BROKEN_WS/b" > "$TMP_DIR/par_p_dedup.json" 2> "$TMP_DIR/par_p_dedup.trace"
+# 2d. Cross-workspace interleaved CLI order preservation (w/gamma, other/ext, w/alpha -> gamma, ext, alpha)
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$PAR_WS/gamma" "$OTHER_WS/ext" "$PAR_WS/alpha" > "$TMP_DIR/par_xws_order.json" 2> "$TMP_DIR/par_xws_order.trace"
 # 3. Unknown --exclude / -p fails immediately before building/running
 if PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --json --exclude typo_pkg "$PAR_WS" > "$TMP_DIR/par_bad_excl.json" 2>/dev/null; then
   echo "FAIL: (i) unknown --exclude should fail" >&2
@@ -1907,15 +1968,34 @@ d_coal = json.load(open(os.path.join(td, "par_coal_j4.json")))
 assert d_coal["ok"] is True and d_coal["packages"] == ["gamma", "alpha"] and d_coal["total"] == 2 and d_coal["deps_skipped"] == 1, d_coal
 d_cdeps = json.load(open(os.path.join(td, "par_coal_deps.json")))
 assert d_cdeps["ok"] is True and d_cdeps["packages"] == ["core", "gamma", "alpha"] and d_cdeps["total"] == 3 and d_cdeps["deps_skipped"] == 0, d_cdeps
-trace_lines = [l for l in open(os.path.join(td, "par_coal_j4.trace")) if l.startswith("[test] load=")]
-assert len(trace_lines) == 1, f"expected single coalesced workspace run, got {trace_lines}"
+ws_loads = [l for l in open(os.path.join(td, "par_coal_j4.trace")) if l.startswith("[cas-ws] load=")]
+test_loads = [l for l in open(os.path.join(td, "par_coal_j4.trace")) if l.startswith("[test] load=")]
+assert len(ws_loads) == 1 and len(test_loads) == 1, (ws_loads, test_loads)
+
+d_bsib_ab = json.load(open(os.path.join(td, "par_bsib_ab.json")))
+assert d_bsib_ab["ok"] is True and d_bsib_ab["packages"] == ["a", "b"] and d_bsib_ab["total"] == 2, d_bsib_ab
+bsib_loads = [l for l in open(os.path.join(td, "par_bsib_ab.trace")) if l.startswith("[cas-ws] load=")]
+assert len(bsib_loads) == 1, bsib_loads
+d_bsib_cross = json.load(open(os.path.join(td, "par_bsib_cross.json")))
+assert d_bsib_cross["ok"] is True and d_bsib_cross["packages"] == ["a", "ext"] and d_bsib_cross["total"] == 2, d_bsib_cross
+d_p_dedup = json.load(open(os.path.join(td, "par_p_dedup.json")))
+assert d_p_dedup["ok"] is True and d_p_dedup["packages"] == ["a"] and d_p_dedup["total"] == 1, d_p_dedup
+p_dedup_loads = [l for l in open(os.path.join(td, "par_p_dedup.trace")) if l.startswith("[cas-ws] load=")]
+assert len(p_dedup_loads) == 1, p_dedup_loads
+
+d_xws = json.load(open(os.path.join(td, "par_xws_order.json")))
+assert d_xws["ok"] is True and d_xws["packages"] == ["gamma", "ext", "alpha"], d_xws
+assert [t["pkg"] for t in d_xws["tests"]] == ["gamma", "ext", "alpha"], d_xws
+xws_loads = [l for l in open(os.path.join(td, "par_xws_order.trace")) if l.startswith("[cas-ws] load=")]
+assert len(xws_loads) == 2, f"expected 2 workspace loads (1 per workspace), got {xws_loads}"
+
 d_bad = json.load(open(os.path.join(td, "par_bad_excl.json")))
 assert d_bad["ok"] is False and "typo_pkg" in d_bad["error"], d_bad
 d_bare = json.load(open(os.path.join(td, "par_bare_excl.json")))
 assert d_bare["ok"] is False and "--exclude needs a pion.toml workspace" in d_bare["error"], d_bare
 PYEOF
 
-# 4. Parallel pionc fmt --check & in-place fmt (--jobs 1 vs --jobs 4 deterministic parity)
+# 4. Parallel pionc fmt --check & in-place fmt (--jobs 1 vs --jobs 4 deterministic parity + symlink preservation)
 FMT_DIR="$TMP_DIR/par_fmt"
 mkdir -p "$FMT_DIR"
 for k in 1 2 3 4 5 6 7 8; do
@@ -1938,16 +2018,33 @@ fi
 cmp "$TMP_DIR/fmt_j1.json" "$TMP_DIR/fmt_j4.json"
 "$PIONC" fmt --jobs 4 "$FMT_DIR"
 "$PIONC" fmt --check --json --jobs 4 "$FMT_DIR" > "$TMP_DIR/fmt_clean.json"
-python3 - "$TMP_DIR" "$FMT_DIR" <<'PYEOF'
-import json, os, sys
-td, fd = sys.argv[1:3]
+python3 - "$TMP_DIR" "$FMT_DIR" "$PIONC" <<'PYEOF'
+import json, os, subprocess, sys
+td, fd, pionc = sys.argv[1:4]
 d_dirty = json.load(open(os.path.join(td, "fmt_j4.json")))
 assert d_dirty["ok"] is False and len(d_dirty["unformatted"]) == 4, d_dirty
 d_clean = json.load(open(os.path.join(td, "fmt_clean.json")))
 assert d_clean["ok"] is True and d_clean["unformatted"] == [], d_clean
 leftovers = [f for f in os.listdir(fd) if ".tmp." in f]
 assert leftovers == [], f"unexpected temp files: {leftovers}"
+
+# Symlink preservation under parallel fmt --jobs 4 (target + symlink in same invocation)
+if hasattr(os, "symlink") and sys.platform != "win32":
+    for r in range(5):
+        sdir = os.path.join(td, f"fmt_sym_{r}")
+        os.makedirs(sdir, exist_ok=True)
+        tgt = os.path.join(sdir, "target.pion")
+        lnk = os.path.join(sdir, "link.pion")
+        with open(tgt, "w") as f:
+            f.write("///|\npub fn s(x : Int) -> Int {\n      x + 1\n}\n")
+        os.symlink(tgt, lnk)
+        p = subprocess.run([pionc, "fmt", "--jobs", "4", tgt, lnk], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        assert os.path.islink(lnk), f"round {r}: parallel fmt replaced symlink with regular file!"
+        assert os.path.realpath(lnk) == os.path.realpath(tgt)
+        p2 = subprocess.run([pionc, "fmt", "--check", "--jobs", "4", tgt, lnk], capture_output=True, text=True)
+        assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
 PYEOF
-echo "(i) Multi-package -p/--exclude, same-workspace coalescing & parallel fmt (--jobs 1 == --jobs 4) -> OK"
+echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup) & parallel fmt (symlink-safe) -> OK"
 
 echo "PASS: p91_test_runner_cli"
