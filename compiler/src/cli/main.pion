@@ -5040,6 +5040,13 @@ fn drv_load_workspace_dfs(
     link_android: mf.link_android,
     link_windows: mf.link_windows,
     link_wasm: mf.link_wasm,
+    link_test_common: mf.link_test_common,
+    link_test_macos: mf.link_test_macos,
+    link_test_linux: mf.link_test_linux,
+    link_test_ios: mf.link_test_ios,
+    link_test_android: mf.link_test_android,
+    link_test_windows: mf.link_test_windows,
+    link_test_wasm: mf.link_test_wasm,
     verify_enabled: mf.verify_enabled,
     target_rules: mf.target_rules,
   })
@@ -5739,6 +5746,30 @@ fn drv_collect_node_link_opts(
     drv_collect_link_spec(node.dir, node.link_wasm, is_apple, opts)
   } else {
     drv_collect_link_spec(node.dir, node.link_linux, is_apple, opts)
+  }
+}
+
+///|
+fn drv_collect_node_test_link_opts(
+  node : PkgNodeInput,
+  qbe_target : String,
+  opts : DrvLinkOpts,
+) -> Unit {
+  let is_apple = drv_target_is_apple(qbe_target)
+  let os = drv_target_os(qbe_target)
+  drv_collect_link_spec(node.dir, node.link_test_common, is_apple, opts)
+  if os == "macos" {
+    drv_collect_link_spec(node.dir, node.link_test_macos, is_apple, opts)
+  } else if os == "ios" {
+    drv_collect_link_spec(node.dir, node.link_test_ios, is_apple, opts)
+  } else if os == "android" {
+    drv_collect_link_spec(node.dir, node.link_test_android, is_apple, opts)
+  } else if os == "windows" {
+    drv_collect_link_spec(node.dir, node.link_test_windows, is_apple, opts)
+  } else if os == "wasm" {
+    drv_collect_link_spec(node.dir, node.link_test_wasm, is_apple, opts)
+  } else {
+    drv_collect_link_spec(node.dir, node.link_test_linux, is_apple, opts)
   }
 }
 
@@ -7797,6 +7828,7 @@ fn drv_compile_pkg_rc_sources(
   out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
   quiet : Bool,
+  include_test_link : Bool,
 ) -> Result[Unit, String] {
   if !drv_target_is_windows(qbe_target) {
     return Ok(())
@@ -7817,6 +7849,24 @@ fn drv_compile_pkg_rc_sources(
       drv_resolve_pkg_path(node.dir, node.link_windows.rc_sources[i]),
     )
     i = i + 1
+  }
+  if include_test_link {
+    i = 0
+    while i < node.link_test_common.rc_sources.length() {
+      push_unique_lib(
+        rc_sources,
+        drv_resolve_pkg_path(node.dir, node.link_test_common.rc_sources[i]),
+      )
+      i = i + 1
+    }
+    i = 0
+    while i < node.link_test_windows.rc_sources.length() {
+      push_unique_lib(
+        rc_sources,
+        drv_resolve_pkg_path(node.dir, node.link_test_windows.rc_sources[i]),
+      )
+      i = i + 1
+    }
   }
   if rc_sources.length() == 0 {
     return Ok(())
@@ -13380,6 +13430,7 @@ fn drv_build_nodes_objects_entry(
       cstub_new_sizes,
       pin,
       false,
+      false,
     ) {
       Err(e) => return Err(e)
       Ok(_) => ()
@@ -15797,6 +15848,7 @@ fn drv_collect_test_job_deps(
       job_opts.has_cxx = true
     }
     drv_collect_node_link_opts(dn, qbe_target, job_opts)
+    drv_collect_node_test_link_opts(dn, qbe_target, job_opts)
     let drcs = pkg_rc_objs[tu]
     let mut rci = 0
     while rci < drcs.length() {
@@ -15817,6 +15869,7 @@ fn drv_collect_test_job_deps(
     job_opts.has_cxx = true
   }
   drv_collect_node_link_opts(node, qbe_target, job_opts)
+  drv_collect_node_test_link_opts(node, qbe_target, job_opts)
   let self_rcs = pkg_rc_objs[tk]
   let mut rci = 0
   while rci < self_rcs.length() {
@@ -17953,11 +18006,24 @@ fn drv_compile_ws_c_sources_parallel(
       } else {
         node.link_linux
       }
-      let c_sources : Array[String] = []
+      let plat_test = if os == "macos" {
+        node.link_test_macos
+      } else if os == "ios" {
+        node.link_test_ios
+      } else if os == "android" {
+        node.link_test_android
+      } else if os == "windows" {
+        node.link_test_windows
+      } else if os == "wasm" {
+        node.link_test_wasm
+      } else {
+        node.link_test_linux
+      }
+      let base_c_sources : Array[String] = []
       let mut i = 0
       while i < node.link_common.c_sources.length() {
         push_unique_lib(
-          c_sources,
+          base_c_sources,
           drv_resolve_pkg_path(node.dir, node.link_common.c_sources[i]),
         )
         i = i + 1
@@ -17965,196 +18031,242 @@ fn drv_compile_ws_c_sources_parallel(
       i = 0
       while i < plat.c_sources.length() {
         push_unique_lib(
-          c_sources,
+          base_c_sources,
           drv_resolve_pkg_path(node.dir, plat.c_sources[i]),
         )
         i = i + 1
       }
-      if c_sources.length() > 0 {
+      let test_c_sources : Array[String] = []
+      i = 0
+      while i < node.link_test_common.c_sources.length() {
+        let p = drv_resolve_pkg_path(node.dir, node.link_test_common.c_sources[i])
+        if !drv_str_arr_contains(base_c_sources, p) {
+          push_unique_lib(test_c_sources, p)
+        }
+        i = i + 1
+      }
+      i = 0
+      while i < plat_test.c_sources.length() {
+        let p = drv_resolve_pkg_path(node.dir, plat_test.c_sources[i])
+        if !drv_str_arr_contains(base_c_sources, p) {
+          push_unique_lib(test_c_sources, p)
+        }
+        i = i + 1
+      }
+      if base_c_sources.length() > 0 || test_c_sources.length() > 0 {
         if !made_obj_dir {
           let _ = fs_mkdir_p(world, cache_dir + "/obj")
           made_obj_dir = true
         }
-        let user_cc_flags : Array[String] = []
-        let mut user_has_opt = false
-        i = 0
-        while i < node.link_common.cc_flags.length() {
-          let fl = drv_resolve_cc_flag(node.dir, node.link_common.cc_flags[i])
-          if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
-            user_has_opt = true
-          }
-          user_cc_flags.push(fl)
-          i = i + 1
-        }
-        i = 0
-        while i < plat.cc_flags.length() {
-          let fl = drv_resolve_cc_flag(node.dir, plat.cc_flags[i])
-          if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
-            user_has_opt = true
-          }
-          user_cc_flags.push(fl)
-          i = i + 1
-        }
-        let cc_flags : Array[String] = []
-        i = 0
-        while i < base_cc_flags.length() {
-          cc_flags.push(base_cc_flags[i])
-          i = i + 1
-        }
-        if release && !user_has_opt {
-          cc_flags.push("-O3")
-        }
-        i = 0
-        while i < user_cc_flags.length() {
-          cc_flags.push(user_cc_flags[i])
-          i = i + 1
-        }
         let cstub_objs : Array[String] = []
         let cstub_keys : Array[String] = []
         let mut any_cxx = false
-        let mut si = 0
-        while si < c_sources.length() {
-          let src_path = c_sources[si]
-          if !fs_exists(world, src_path) {
-            return Err("c_source does not exist: " + src_path)
+        let mut grp = 0
+        while grp < 2 {
+          let grp_sources = if grp == 0 { base_c_sources } else { test_c_sources }
+          if grp_sources.length() == 0 {
+            grp = grp + 1
+            continue
           }
-          let is_cxx = drv_is_cxx_source(src_path)
-          if is_cxx {
-            any_cxx = true
+          let user_cc_flags : Array[String] = []
+          let mut user_has_opt = false
+          i = 0
+          while i < node.link_common.cc_flags.length() {
+            let fl = drv_resolve_cc_flag(node.dir, node.link_common.cc_flags[i])
+            if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+              user_has_opt = true
+            }
+            user_cc_flags.push(fl)
+            i = i + 1
           }
-          let compiler = if is_cxx { cxx_bin } else { cc_bin }
-          let cc_ver_fp = drv_cstub_cc_version_fp(
-            world,
-            cache_dir,
-            compiler,
-            cc_ver_cache,
-          )
-          let eff_cc_flags : Array[String] = []
-          let mut efi = 0
-          while efi < cc_flags.length() {
-            eff_cc_flags.push(cc_flags[efi])
-            efi = efi + 1
+          i = 0
+          while i < plat.cc_flags.length() {
+            let fl = drv_resolve_cc_flag(node.dir, plat.cc_flags[i])
+            if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+              user_has_opt = true
+            }
+            user_cc_flags.push(fl)
+            i = i + 1
           }
-          let sec_flags = drv_c_source_section_flags(compiler, qbe_target, user_cc_flags)
-          efi = 0
-          while efi < sec_flags.length() {
-            eff_cc_flags.push(sec_flags[efi])
-            efi = efi + 1
-          }
-          let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
-          let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
-            Some(h) => h
-            None => return Err("failed to read c_source " + src_path)
-          }
-          let norm_src = drv_cstub_canon_path(world, src_path)
-          let search_dirs = drv_cstub_collect_search_dirs(
-            world,
-            src_path,
-            eff_cc_flags,
-            rt_inc_dirs,
-          )
-          let base_key = drv_cstub_base_key(
-            qbe_target,
-            node.name,
-            compiler,
-            cc_ver_fp,
-            eff_cc_flags_joined,
-            rt_inc_dirs_joined,
-            norm_src,
-            src_hash,
-          )
-          let mut hit_final_key = ""
-          match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo) {
-            Some(fk) => {
-              let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-              if drv_cas_pin_and_verify(
-                world,
-                cache_dir,
-                pin,
-                ["cstub_" + fk, "cstub_dep_" + base_key],
-                [obj_path],
-              ) {
-                hit_final_key = fk
+          if grp == 1 {
+            i = 0
+            while i < node.link_test_common.cc_flags.length() {
+              let fl = drv_resolve_cc_flag(node.dir, node.link_test_common.cc_flags[i])
+              if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+                user_has_opt = true
               }
+              user_cc_flags.push(fl)
+              i = i + 1
             }
-            None => ()
+            i = 0
+            while i < plat_test.cc_flags.length() {
+              let fl = drv_resolve_cc_flag(node.dir, plat_test.cc_flags[i])
+              if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+                user_has_opt = true
+              }
+              user_cc_flags.push(fl)
+              i = i + 1
+            }
           }
-          if hit_final_key.length() > 0 {
-            let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
-            if trace_cas {
-              io_eprintln(
-                world,
-                "[cas] cstub=" + src_path + " HIT key=" + drv_prefix16(hit_final_key),
-              )
+          let cc_flags : Array[String] = []
+          i = 0
+          while i < base_cc_flags.length() {
+            cc_flags.push(base_cc_flags[i])
+            i = i + 1
+          }
+          if release && !user_has_opt {
+            cc_flags.push("-O3")
+          }
+          i = 0
+          while i < user_cc_flags.length() {
+            cc_flags.push(user_cc_flags[i])
+            i = i + 1
+          }
+          let mut si = 0
+          while si < grp_sources.length() {
+            let src_path = grp_sources[si]
+            if !fs_exists(world, src_path) {
+              return Err("c_source does not exist: " + src_path)
             }
-            cstub_objs.push(obj_path)
-            cstub_keys.push("cstub_" + hit_final_key)
-          } else {
-            let mi = match seen_miss_base.get(base_key) {
-              Some(idx) => idx
-              None => {
-                // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
-                // uncached src_hash so a directory swap before compile cannot
-                // pair a newly compiled .o with an earlier src_hash.
-                let pre_snap = drv_cstub_snapshot_pre(world, src_path, search_dirs)
-                let compile_pre_hash_ms = clock_now_ms(world)
-                let compile_src_hash = match drv_cas_sha256_file_uncached(src_path) {
-                  Some(h) => h
-                  None => return Err("failed to read c_source " + src_path)
+            let is_cxx = drv_is_cxx_source(src_path)
+            if is_cxx {
+              any_cxx = true
+            }
+            let compiler = if is_cxx { cxx_bin } else { cc_bin }
+            let cc_ver_fp = drv_cstub_cc_version_fp(
+              world,
+              cache_dir,
+              compiler,
+              cc_ver_cache,
+            )
+            let eff_cc_flags : Array[String] = []
+            let mut efi = 0
+            while efi < cc_flags.length() {
+              eff_cc_flags.push(cc_flags[efi])
+              efi = efi + 1
+            }
+            let sec_flags = drv_c_source_section_flags(compiler, qbe_target, user_cc_flags)
+            efi = 0
+            while efi < sec_flags.length() {
+              eff_cc_flags.push(sec_flags[efi])
+              efi = efi + 1
+            }
+            let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
+            let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
+              Some(h) => h
+              None => return Err("failed to read c_source " + src_path)
+            }
+            let norm_src = drv_cstub_canon_path(world, src_path)
+            let search_dirs = drv_cstub_collect_search_dirs(
+              world,
+              src_path,
+              eff_cc_flags,
+              rt_inc_dirs,
+            )
+            let base_key = drv_cstub_base_key(
+              qbe_target,
+              node.name,
+              compiler,
+              cc_ver_fp,
+              eff_cc_flags_joined,
+              rt_inc_dirs_joined,
+              norm_src,
+              src_hash,
+            )
+            let mut hit_final_key = ""
+            match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo) {
+              Some(fk) => {
+                let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+                if drv_cas_pin_and_verify(
+                  world,
+                  cache_dir,
+                  pin,
+                  ["cstub_" + fk, "cstub_dep_" + base_key],
+                  [obj_path],
+                ) {
+                  hit_final_key = fk
                 }
-                let compile_norm_src = drv_cstub_canon_path(world, src_path)
-                let compile_base_key = drv_cstub_base_key(
-                  qbe_target,
-                  node.name,
-                  compiler,
-                  cc_ver_fp,
-                  eff_cc_flags_joined,
-                  rt_inc_dirs_joined,
-                  compile_norm_src,
-                  compile_src_hash,
+              }
+              None => ()
+            }
+            if hit_final_key.length() > 0 {
+              let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
+              if trace_cas {
+                io_eprintln(
+                  world,
+                  "[cas] cstub=" + src_path + " HIT key=" + drv_prefix16(hit_final_key),
                 )
-                let idx = miss_specs.length()
-                seen_miss_base.set(base_key, idx)
-                let argv : Array[String] = [compiler]
-                let mut fi = 0
-                while fi < eff_cc_flags.length() {
-                  argv.push(eff_cc_flags[fi])
-                  fi = fi + 1
-                }
-                let mut ri = 0
-                while ri < rt_inc_dirs.length() {
-                  argv.push("-I" + rt_inc_dirs[ri])
-                  ri = ri + 1
-                }
-                argv.push("-c")
-                argv.push(src_path)
-                let is_cl = drv_is_cl_exe_driver(compiler)
-                miss_specs.push(
-                  drv_pack_str_list([
-                    src_path,
+              }
+              cstub_objs.push(obj_path)
+              cstub_keys.push("cstub_" + hit_final_key)
+            } else {
+              let mi = match seen_miss_base.get(base_key) {
+                Some(idx) => idx
+                None => {
+                  // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
+                  // uncached src_hash so a directory swap before compile cannot
+                  // pair a newly compiled .o with an earlier src_hash.
+                  let pre_snap = drv_cstub_snapshot_pre(world, src_path, search_dirs)
+                  let compile_pre_hash_ms = clock_now_ms(world)
+                  let compile_src_hash = match drv_cas_sha256_file_uncached(src_path) {
+                    Some(h) => h
+                    None => return Err("failed to read c_source " + src_path)
+                  }
+                  let compile_norm_src = drv_cstub_canon_path(world, src_path)
+                  let compile_base_key = drv_cstub_base_key(
+                    qbe_target,
+                    node.name,
                     compiler,
-                    drv_pack_str_list(argv),
-                  ]),
-                )
-                miss_src_paths.push(src_path)
-                miss_norm_srcs.push(compile_norm_src)
-                miss_src_hashes.push(compile_src_hash)
-                miss_pre_hash_ms.push(compile_pre_hash_ms)
-                miss_pre_snaps.push(pre_snap)
-                miss_search_dirs.push(search_dirs)
-                miss_base_keys.push(compile_base_key)
-                miss_is_cl_exe.push(is_cl)
-                idx
+                    cc_ver_fp,
+                    eff_cc_flags_joined,
+                    rt_inc_dirs_joined,
+                    compile_norm_src,
+                    compile_src_hash,
+                  )
+                  let idx = miss_specs.length()
+                  seen_miss_base.set(base_key, idx)
+                  let argv : Array[String] = [compiler]
+                  let mut fi = 0
+                  while fi < eff_cc_flags.length() {
+                    argv.push(eff_cc_flags[fi])
+                    fi = fi + 1
+                  }
+                  let mut ri = 0
+                  while ri < rt_inc_dirs.length() {
+                    argv.push("-I" + rt_inc_dirs[ri])
+                    ri = ri + 1
+                  }
+                  argv.push("-c")
+                  argv.push(src_path)
+                  let is_cl = drv_is_cl_exe_driver(compiler)
+                  miss_specs.push(
+                    drv_pack_str_list([
+                      src_path,
+                      compiler,
+                      drv_pack_str_list(argv),
+                    ]),
+                  )
+                  miss_src_paths.push(src_path)
+                  miss_norm_srcs.push(compile_norm_src)
+                  miss_src_hashes.push(compile_src_hash)
+                  miss_pre_hash_ms.push(compile_pre_hash_ms)
+                  miss_pre_snaps.push(pre_snap)
+                  miss_search_dirs.push(search_dirs)
+                  miss_base_keys.push(compile_base_key)
+                  miss_is_cl_exe.push(is_cl)
+                  idx
+                }
               }
+              let slot = cstub_objs.length()
+              cstub_objs.push("")
+              cstub_keys.push("")
+              bf_pkg.push(k)
+              bf_slot.push(slot)
+              bf_miss.push(mi)
             }
-            let slot = cstub_objs.length()
-            cstub_objs.push("")
-            cstub_keys.push("")
-            bf_pkg.push(k)
-            bf_slot.push(slot)
-            bf_miss.push(mi)
+            si = si + 1
           }
-          si = si + 1
+          grp = grp + 1
         }
         pkg_cstub_objs[k] = cstub_objs
         pkg_cstub_keys[k] = cstub_keys
@@ -18815,6 +18927,7 @@ fn drv_run_ws_tests_collect(
         cstub_new_sizes,
         pin,
         as_json,
+        true,
       ) {
         Err(msg) => {
           if cstub_new_keys.length() > 0 {
