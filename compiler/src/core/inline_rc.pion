@@ -842,43 +842,80 @@ fn irc_collect_safe_load_info_code(
   let mut si = 0
   while si < safe_cand_idxs.length() {
     let t = code[safe_cand_idxs[si]]
-    match irc_parse_typed_def(t) {
-      Some((lhs, ty_c, rhs)) => {
-        if (is_unique_fast || irc_safe_def_is_unique(info, lhs)) && ty_c == 108 {
-          let rn = rhs.length()
-          let mut op_end = 0
-          while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
-            op_end = op_end + 1
+    let tn = t.length()
+    if tn >= 7 && t.code_unit_at(0) == 37 {
+      let mut eq_pos = -1
+      let mut j = 1
+      while j + 3 < tn {
+        let c = t.code_unit_at(j)
+        if c == 32 {
+          if t.code_unit_at(j + 1) == 61 &&
+            t.code_unit_at(j + 2) == 108 &&
+            t.code_unit_at(j + 3) == 32 {
+            eq_pos = j
           }
-          let op = irc_slice(rhs, 0, op_end)
-          let rest = irc_trim_slice(rhs, op_end, rn)
-          if irc_is_alloc_op(op) {
-            safe_addrs.set(lhs, true)
-          } else if op == "copy" {
-            if valid_rc_objs.contains(rest) {
-              valid_rc_objs.set(lhs, true)
+          break
+        }
+        if irc_is_ws(c) {
+          break
+        }
+        j = j + 1
+      }
+      if eq_pos >= 2 {
+        let mut op_start = eq_pos + 4
+        while op_start < tn && irc_is_ws(t.code_unit_at(op_start)) {
+          op_start = op_start + 1
+        }
+        let mut op_end = op_start
+        while op_end < tn && !irc_is_ws(t.code_unit_at(op_end)) {
+          op_end = op_end + 1
+        }
+        let op_len = op_end - op_start
+        let is_alloc = (op_len == 6 && irc_slice_starts_with(t, op_start, op_end, "alloc4")) ||
+          (op_len == 6 && irc_slice_starts_with(t, op_start, op_end, "alloc8")) ||
+          (op_len == 7 && irc_slice_starts_with(t, op_start, op_end, "alloc16"))
+        let is_copy = !is_alloc &&
+          valid_rc_objs.length() > 0 &&
+          op_len == 4 &&
+          irc_slice_starts_with(t, op_start, op_end, "copy")
+        let is_add = !is_alloc &&
+          !is_copy &&
+          valid_rc_objs.length() > 0 &&
+          op_len == 3 &&
+          irc_slice_starts_with(t, op_start, op_end, "add")
+        if is_alloc || is_copy || is_add {
+          let lhs = irc_slice(t, 0, eq_pos)
+          if is_unique_fast || irc_safe_def_is_unique(info, lhs) {
+            if is_alloc {
               safe_addrs.set(lhs, true)
-            }
-          } else if op == "add" {
-            let comma = irc_find_char(rest, 0, 44)
-            if comma > 0 {
-              let a = irc_trim_slice(rest, 0, comma)
-              let b = irc_trim_slice(rest, comma + 1, rest.length())
-              if valid_rc_objs.contains(a) && irc_is_nonneg_int_lit(b) {
+            } else if is_copy {
+              let rest = irc_trim_slice(t, op_end, tn)
+              if valid_rc_objs.contains(rest) {
+                valid_rc_objs.set(lhs, true)
                 safe_addrs.set(lhs, true)
-                // Only true heap data-pointer offsets: PionBytes.data (+16, kind 1)
-                // and PionArray.data (+24, kind 2). Never +8 (`cap`).
-                if b == "16" {
-                  dp_addr_of.set(lhs, a + "|1")
-                } else if b == "24" {
-                  dp_addr_of.set(lhs, a + "|2")
+              }
+            } else {
+              let comma = irc_find_char(t, op_end, 44)
+              if comma > op_end {
+                let a = irc_trim_slice(t, op_end, comma)
+                if valid_rc_objs.contains(a) {
+                  let b = irc_trim_slice(t, comma + 1, tn)
+                  if irc_is_nonneg_int_lit(b) {
+                    safe_addrs.set(lhs, true)
+                    // Only true heap data-pointer offsets: PionBytes.data (+16, kind 1)
+                    // and PionArray.data (+24, kind 2). Never +8 (`cap`).
+                    if b == "16" {
+                      dp_addr_of.set(lhs, a + "|1")
+                    } else if b == "24" {
+                      dp_addr_of.set(lhs, a + "|2")
+                    }
+                  }
                 }
               }
             }
           }
         }
       }
-      None => ()
     }
     si = si + 1
   }
@@ -1180,6 +1217,80 @@ fn irc_split_stripped_lines_range(
 }
 
 ///|
+fn irc_split_body_spans_and_code(
+  s : String,
+  start : Int,
+  end : Int,
+  may_have_hash : Bool,
+) -> (Array[Int], Array[Int], Array[String]) {
+  if start >= end {
+    return ([], [], [])
+  }
+  let est = (end - start) / 28 + 8
+  let raw_starts : Array[Int] = Array::with_capacity(est)
+  let raw_ends : Array[Int] = Array::with_capacity(est)
+  let code : Array[String] = Array::with_capacity(est)
+  let mut cur = start
+  let mut i = start
+  while i <= end {
+    let is_end = i == end
+    if is_end || s.code_unit_at(i) == 10 {
+      if is_end && cur >= end {
+        break
+      }
+      raw_starts.push(cur)
+      raw_ends.push(i)
+      if may_have_hash {
+        code.push(irc_strip_comment_range(s, cur, i))
+      } else {
+        let mut ts = cur
+        while ts < i {
+          let c = s.code_unit_at(ts)
+          if c != 32 && c != 9 && c != 13 {
+            break
+          }
+          ts = ts + 1
+        }
+        let mut te = i
+        while te > ts {
+          let c = s.code_unit_at(te - 1)
+          if c != 32 && c != 9 && c != 13 {
+            break
+          }
+          te = te - 1
+        }
+        if te <= ts {
+          code.push("")
+        } else {
+          code.push(s.slice(ts, te))
+        }
+      }
+      cur = i + 1
+    }
+    i = i + 1
+  }
+  (raw_starts, raw_ends, code)
+}
+
+///|
+/// Zero-alloc range scan for `call` followed by a non-identifier char in `s[start..end)`.
+fn irc_body_has_call_range(s : String, start : Int, end : Int) -> Bool {
+  let limit = end - 4
+  let mut i = start
+  while i < limit {
+    if s.code_unit_at(i) == 99 &&
+      s.code_unit_at(i + 1) == 97 &&
+      s.code_unit_at(i + 2) == 108 &&
+      s.code_unit_at(i + 3) == 108 &&
+      !irc_is_qbe_ident_char(s.code_unit_at(i + 4)) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn irc_split_body_and_code_range(
   s : String,
   start : Int,
@@ -1287,22 +1398,41 @@ fn irc_body_lines(body : String) -> Array[String] {
 }
 
 ///|
-fn irc_parse_jmp_target(t : String) -> String {
-  if irc_has_kw_sep(t, "jmp") {
-    let rest = irc_trim_slice(t, 3, t.length())
-    if rest.length() > 1 && rest.code_unit_at(0) == 64 {
-      let lbl = irc_extract_label_tok(rest)
-      if lbl == rest {
-        return lbl
-      }
+fn irc_trimmed_label_slice(s : String, lo : Int, hi : Int) -> String {
+  let mut first = lo
+  while first < hi && irc_is_ws(s.code_unit_at(first)) {
+    first = first + 1
+  }
+  let mut last = hi
+  while last > first && irc_is_ws(s.code_unit_at(last - 1)) {
+    last = last - 1
+  }
+  if last - first <= 1 || s.code_unit_at(first) != 64 {
+    return ""
+  }
+  let mut k = first + 1
+  while k < last {
+    if !irc_is_label_char(s.code_unit_at(k)) {
+      return ""
     }
+    k = k + 1
+  }
+  s.slice(first, last)
+}
+
+///|
+fn irc_parse_jmp_target(t : String) -> String {
+  let n = t.length()
+  if n >= 5 && t.code_unit_at(0) == 106 && irc_has_kw_sep(t, "jmp") {
+    return irc_trimmed_label_slice(t, 3, n)
   }
   ""
 }
 
 ///|
 fn irc_parse_jnz_full(t : String) -> (String, String, String) {
-  if !irc_has_kw_sep(t, "jnz") {
+  let n = t.length()
+  if n < 9 || t.code_unit_at(0) != 106 || !irc_has_kw_sep(t, "jnz") {
     return ("", "", "")
   }
   let c1 = irc_find_char_unquoted(t, 3, 44)
@@ -1313,20 +1443,16 @@ fn irc_parse_jnz_full(t : String) -> (String, String, String) {
   if c2 < 0 {
     return ("", "", "")
   }
-  let cond = irc_trim_slice(t, 3, c1)
-  let a1 = irc_trim_slice(t, c1 + 1, c2)
-  let a2 = irc_trim_slice(t, c2 + 1, t.length())
-  if a1.length() > 1 &&
-    a1.code_unit_at(0) == 64 &&
-    a2.length() > 1 &&
-    a2.code_unit_at(0) == 64 {
-    let l1 = irc_extract_label_tok(a1)
-    let l2 = irc_extract_label_tok(a2)
-    if l1 == a1 && l2 == a2 {
-      return (cond, l1, l2)
-    }
+  let l1 = irc_trimmed_label_slice(t, c1 + 1, c2)
+  if l1.length() == 0 {
+    return ("", "", "")
   }
-  ("", "", "")
+  let l2 = irc_trimmed_label_slice(t, c2 + 1, n)
+  if l2.length() == 0 {
+    return ("", "", "")
+  }
+  let cond = irc_trim_slice(t, 3, c1)
+  (cond, l1, l2)
 }
 
 ///|
@@ -1387,16 +1513,60 @@ fn irc_collect_at_labels(t : String) -> Array[String] {
     } else if c == 34 {
       in_quote = true
     } else if c == 64 {
-      let lbl = irc_extract_label_tok(irc_slice(t, i, n))
-      if lbl.length() > 1 {
-        out.push(lbl)
-        i = i + lbl.length()
+      let mut j = i + 1
+      while j < n && irc_is_label_char(t.code_unit_at(j)) {
+        j = j + 1
+      }
+      if j > i + 1 {
+        out.push(t.slice(i, j))
+        i = j
         continue
       }
     }
     i = i + 1
   }
   out
+}
+
+///|
+/// Zero-alloc check for whether `t` contains unquoted `@label` token `want`.
+fn irc_line_has_at_label(t : String, want : String) -> Bool {
+  let wn = want.length()
+  if wn < 2 || !t.contains(want) {
+    return false
+  }
+  let n = t.length()
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = 0
+  while i < n {
+    let c = t.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 64 {
+      let mut j = i + 1
+      while j < n && irc_is_label_char(t.code_unit_at(j)) {
+        j = j + 1
+      }
+      if j - i == wn && irc_slice_starts_with(t, i, j, want) {
+        return true
+      }
+      if j > i + 1 {
+        i = j
+        continue
+      }
+    }
+    i = i + 1
+  }
+  false
 }
 
 ///|
@@ -1519,7 +1689,7 @@ struct IrcCfg {
 /// or unparseable jump terminators.
 fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
   let n = code.length()
-  let est_blk = n / 12 + 4
+  let est_blk = n / 6 + 4
   let blk_starts : Array[Int] = Array::with_capacity(est_blk)
   let blk_ends : Array[Int] = Array::with_capacity(est_blk)
   let label_to_blk : Map[String, Int] = Map::with_capacity(est_blk)
@@ -1588,9 +1758,10 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
     }
     term_idx[bi] = last_i
     if last_i >= 0 {
-      if lt == "hlt" || lt == "ret" || irc_has_kw_sep(lt, "ret") {
+      let c0 = lt.code_unit_at(0)
+      if (c0 == 104 && lt == "hlt") || (c0 == 114 && (lt == "ret" || irc_has_kw_sep(lt, "ret"))) {
         term_kind[bi] = 0
-      } else {
+      } else if c0 == 106 {
         let jtgt = irc_parse_jmp_target(lt)
         if jtgt.length() > 0 {
           term_kind[bi] = 1
@@ -1641,11 +1812,8 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
               ji = ji + 1
             }
           } else {
-            // Fallthrough or unknown terminator: conservatively record any `@label`
-            // targets plus fallthrough to `bi + 1`, and disable CFG-guided opts
-            // whenever unparsed labels or jump keywords appear.
             term_kind[bi] = 4
-            let unk_lbls = irc_collect_at_labels(lt)
+            let unk_lbls = if lt.contains("@") { irc_collect_at_labels(lt) } else { [] }
             if unk_lbls.length() > 0 ||
               irc_has_kw_sep(lt, "jmp") ||
               irc_has_kw_sep(lt, "jnz") ||
@@ -1668,6 +1836,31 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
               succ_dst.push(bi + 1)
             }
           }
+        }
+      } else {
+        // Fallthrough or non-jump terminator: conservatively record any `@label`
+        // targets plus fallthrough to `bi + 1`, skipping allocation when `@` is absent.
+        term_kind[bi] = 4
+        if lt.contains("@") {
+          let unk_lbls = irc_collect_at_labels(lt)
+          if unk_lbls.length() > 0 {
+            disable_cfg = true
+            let mut ui = 0
+            while ui < unk_lbls.length() {
+              match label_to_blk.get(unk_lbls[ui]) {
+                Some(tb) => {
+                  pred_count[tb] = pred_count[tb] + 1
+                  succ_dst.push(tb)
+                }
+                None => ()
+              }
+              ui = ui + 1
+            }
+          }
+        }
+        if bi + 1 < nblk {
+          pred_count[bi + 1] = pred_count[bi + 1] + 1
+          succ_dst.push(bi + 1)
         }
       }
     } else if bi + 1 < nblk {
@@ -1708,29 +1901,30 @@ struct IrcLoopInfo {
 /// re-allocation overhead.
 struct IrcInnerScratch {
   in_scc : Array[Bool]
-  preds_in_scc : Array[Array[Int]]
+  pred_count : Array[Int]
+  pred_off : Array[Int]
+  pred_cur : Array[Int]
+  pred_src : Array[Int]
   blk_insts : Array[Int]
   has_back_hdr : Array[Bool]
   visited : Array[Bool]
   is_compact_hdr : Array[Bool]
+  work : Array[Int]
 }
 
 ///|
 fn irc_new_inner_scratch(nblk : Int) -> IrcInnerScratch {
-  let preds_in_scc : Array[Array[Int]] = []
-  let mut bi = 0
-  while bi < nblk {
-    let empty_p : Array[Int] = []
-    preds_in_scc.push(empty_p)
-    bi = bi + 1
-  }
   IrcInnerScratch::{
     in_scc: Array::make(nblk, false),
-    preds_in_scc: preds_in_scc,
+    pred_count: Array::make(nblk, 0),
+    pred_off: Array::make(nblk, 0),
+    pred_cur: Array::make(nblk, 0),
+    pred_src: [],
     blk_insts: Array::make(nblk, 0),
     has_back_hdr: Array::make(nblk, false),
     visited: Array::make(nblk, false),
     is_compact_hdr: Array::make(nblk, false),
+    work: [],
   }
 }
 
@@ -1822,11 +2016,15 @@ fn irc_mark_compact_inner_loops_code(
   scratch : IrcInnerScratch,
 ) -> Unit {
   let in_scc = scratch.in_scc
-  let preds_in_scc = scratch.preds_in_scc
+  let pred_count = scratch.pred_count
+  let pred_off = scratch.pred_off
+  let pred_cur = scratch.pred_cur
+  let pred_src = scratch.pred_src
   let blk_insts = scratch.blk_insts
   let has_back_hdr = scratch.has_back_hdr
   let visited = scratch.visited
   let is_compact_hdr = scratch.is_compact_hdr
+  let work = scratch.work
 
   let scc_len = scc.length()
   let mut si = 0
@@ -1837,6 +2035,8 @@ fn irc_mark_compact_inner_loops_code(
   let cand_hdrs : Array[Int] = []
   let succ_off = cfg.succ_off
   let succ_dst = cfg.succ_dst
+  // Pass 1: count in-SCC predecessors per block & collect candidate headers.
+  let mut total_in_edges = 0
   si = 0
   while si < scc_len {
     let u = scc[si]
@@ -1846,11 +2046,41 @@ fn irc_mark_compact_inner_loops_code(
     while ei < e_end {
       let v = succ_dst[ei]
       if in_scc[v] {
-        preds_in_scc[v].push(u)
+        pred_count[v] = pred_count[v] + 1
+        total_in_edges = total_in_edges + 1
         if u >= v && !has_back_hdr[v] {
           has_back_hdr[v] = true
           cand_hdrs.push(v)
         }
+      }
+      ei = ei + 1
+    }
+    si = si + 1
+  }
+  // Pass 2: build flat CSR over SCC blocks (zero per-block heap arrays).
+  let mut off = 0
+  si = 0
+  while si < scc_len {
+    let u = scc[si]
+    pred_off[u] = off
+    pred_cur[u] = off
+    off = off + pred_count[u]
+    si = si + 1
+  }
+  while pred_src.length() < total_in_edges {
+    pred_src.push(0)
+  }
+  si = 0
+  while si < scc_len {
+    let u = scc[si]
+    let mut ei = succ_off[u]
+    let e_end = succ_off[u + 1]
+    while ei < e_end {
+      let v = succ_dst[ei]
+      if in_scc[v] {
+        let idx = pred_cur[v]
+        pred_src[idx] = u
+        pred_cur[v] = idx + 1
       }
       ei = ei + 1
     }
@@ -1865,12 +2095,14 @@ fn irc_mark_compact_inner_loops_code(
     let loop_blks : Array[Int] = [h]
     visited[h] = true
     let mut total_insts = blk_insts[h]
-    let work : Array[Int] = []
+    while work.length() > 0 {
+      let _ = work.pop()
+    }
     let mut ok = total_insts <= max_inner_insts
-    let h_preds = preds_in_scc[h]
-    let mut pi = 0
-    while pi < h_preds.length() && ok {
-      let latch = h_preds[pi]
+    let mut pi = pred_off[h]
+    let pi_end = pi + pred_count[h]
+    while pi < pi_end && ok {
+      let latch = pred_src[pi]
       if latch > h && !visited[latch] {
         visited[latch] = true
         loop_blks.push(latch)
@@ -1887,10 +2119,10 @@ fn irc_mark_compact_inner_loops_code(
     while wi < work.length() && ok {
       let x = work[wi]
       wi = wi + 1
-      let x_preds = preds_in_scc[x]
-      let mut xpi = 0
-      while xpi < x_preds.length() {
-        let p = x_preds[xpi]
+      let mut xpi = pred_off[x]
+      let xpi_end = xpi + pred_count[x]
+      while xpi < xpi_end {
+        let p = pred_src[xpi]
         if p < h {
           ok = false
           break
@@ -1961,12 +2193,9 @@ fn irc_mark_compact_inner_loops_code(
   while si < scc_len {
     let u = scc[si]
     in_scc[u] = false
+    pred_count[u] = 0
     has_back_hdr[u] = false
     is_compact_hdr[u] = false
-    let ps = preds_in_scc[u]
-    while ps.length() > 0 {
-      let _ = ps.pop()
-    }
     si = si + 1
   }
 }
@@ -2015,9 +2244,11 @@ fn irc_compute_hot_loops_code(
   let has_self_loop = Array::make(nblk, false)
   let mut inner_scratch : Option[IrcInnerScratch] = None
 
-  let tarjan_stack : Array[Int] = []
-  let dfs_node : Array[Int] = []
-  let dfs_edge : Array[Int] = []
+  let stk_cap = if nblk < 64 { nblk } else { 64 }
+  let tarjan_stack : Array[Int] = Array::with_capacity(stk_cap)
+  let dfs_node : Array[Int] = Array::with_capacity(stk_cap)
+  let dfs_edge : Array[Int] = Array::with_capacity(stk_cap)
+  let scc : Array[Int] = []
   let mut next_index = 0
 
   // Start solely from entry block 0 so unreachable dead cycles are never visited.
@@ -2061,77 +2292,90 @@ fn irc_compute_hot_loops_code(
       let _ = dfs_node.pop()
       let _ = dfs_edge.pop()
       if lowlink[v] == index[v] {
-        let scc : Array[Int] = []
-        while tarjan_stack.length() > 0 {
-          match tarjan_stack.pop() {
-            Some(w) => {
-              on_stack[w] = false
-              scc.push(w)
-              if w == v {
-                break
-              }
-            }
-            None => break
-          }
-        }
-        let scc_len = scc.length()
-        if scc_len == 1 {
-          let u = scc[0]
-          if has_self_loop[u] {
-            in_loop[u] = true
-            hot_rank[u] = 1
-          }
-        } else if scc_len <= max_small_scc_blocks {
-          let mut si = 0
-          while si < scc_len {
-            let b = scc[si]
-            in_loop[b] = true
-            let rank = if has_self_loop[b] { 1 } else { scc_len }
-            if hot_rank[b] == 0 || rank < hot_rank[b] {
-              hot_rank[b] = rank
-            }
-            si = si + 1
+        // Zero-alloc fast path for singleton SCCs (the vast majority of blocks).
+        let tlen = tarjan_stack.length()
+        if tlen > 0 && tarjan_stack[tlen - 1] == v {
+          let _ = tarjan_stack.pop()
+          on_stack[v] = false
+          if has_self_loop[v] {
+            in_loop[v] = true
+            hot_rank[v] = 1
           }
         } else {
-          let mut branch_blks = 0
-          let mut si = 0
-          while si < scc_len {
-            let sb = scc[si]
-            if succ_off[sb + 1] - succ_off[sb] > 1 {
-              branch_blks = branch_blks + 1
-            }
-            si = si + 1
+          while scc.length() > 0 {
+            let _ = scc.pop()
           }
-          if scc_len > 24 && branch_blks <= 1 {
-            si = 0
+          while tarjan_stack.length() > 0 {
+            match tarjan_stack.pop() {
+              Some(w) => {
+                on_stack[w] = false
+                scc.push(w)
+                if w == v {
+                  break
+                }
+              }
+              None => break
+            }
+          }
+          let scc_len = scc.length()
+          if scc_len == 1 {
+            let u = scc[0]
+            if has_self_loop[u] {
+              in_loop[u] = true
+              hot_rank[u] = 1
+            }
+          } else if scc_len <= max_small_scc_blocks {
+            let mut si = 0
             while si < scc_len {
               let b = scc[si]
-              block_uncapped[b] = true
               in_loop[b] = true
-              if hot_rank[b] == 0 || scc_len < hot_rank[b] {
-                hot_rank[b] = scc_len
+              let rank = if has_self_loop[b] { 1 } else { scc_len }
+              if hot_rank[b] == 0 || rank < hot_rank[b] {
+                hot_rank[b] = rank
               }
               si = si + 1
             }
           } else {
-            let scratch = match inner_scratch {
-              Some(sc) => sc
-              None => {
-                let sc = irc_new_inner_scratch(nblk)
-                inner_scratch = Some(sc)
-                sc
+            let mut branch_blks = 0
+            let mut si = 0
+            while si < scc_len {
+              let sb = scc[si]
+              if succ_off[sb + 1] - succ_off[sb] > 1 {
+                branch_blks = branch_blks + 1
               }
+              si = si + 1
             }
-            irc_mark_compact_inner_loops_code(
-              code,
-              cfg,
-              scc,
-              in_loop,
-              hot_rank,
-              max_inner_blocks,
-              max_inner_insts,
-              scratch,
-            )
+            if scc_len > 24 && branch_blks <= 1 {
+              si = 0
+              while si < scc_len {
+                let b = scc[si]
+                block_uncapped[b] = true
+                in_loop[b] = true
+                if hot_rank[b] == 0 || scc_len < hot_rank[b] {
+                  hot_rank[b] = scc_len
+                }
+                si = si + 1
+              }
+            } else {
+              let scratch = match inner_scratch {
+                Some(sc) => sc
+                None => {
+                  let sc = irc_new_inner_scratch(nblk)
+                  inner_scratch = Some(sc)
+                  sc
+                }
+              }
+              irc_mark_compact_inner_loops_code(
+                code,
+                cfg,
+                scc,
+                in_loop,
+                hot_rank,
+                max_inner_blocks,
+                max_inner_insts,
+                scratch,
+              )
+            }
           }
         }
       }
@@ -2214,14 +2458,13 @@ fn irc_has_candidate_pair(lines : Array[String]) -> Bool {
 /// - CFG single-predecessor trap-branch penetration across abort-only `$pion_panic*` + `hlt`
 ///   blocks (e.g. bounds checks), with bounds-checked container data-pointer element loads
 ///   enabled strictly inside the dominated `@ok` block.
-fn irc_cancel_same_block_rc_code(
-  fn_lines : Array[String],
+fn irc_cancel_same_block_rc_dels(
   code : Array[String],
   disable_mask : Int,
   safe_info : IrcSafeInfo,
   cfg : IrcCfg,
-) -> (Array[String], Array[String], Bool) {
-  let n = fn_lines.length()
+) -> Array[Bool] {
+  let n = code.length()
   let allow_safe_load = (disable_mask & 4) == 0
   let allow_trap_pen = (disable_mask & 8) == 0
   let safe_load_addrs = safe_info.safe_addrs
@@ -2244,6 +2487,21 @@ fn irc_cancel_same_block_rc_code(
   let entry_open : Map[Int, Map[String, Array[Int]]] = Map::new()
   let entry_checked_pairs : Map[Int, Array[String]] = Map::new()
 
+  // Hoisted per-block scratch maps (cleared only when non-empty; capped at 32 entries).
+  let mut open_scratch : Map[String, Array[Int]] = Map::new()
+  let mut live_checked_pairs : Array[String] = []
+  let mut checked_pairs : Map[String, Int] = Map::new()
+  let mut checked_arr_kind : Map[String, Int] = Map::new()
+  let mut checked_idxs : Map[String, Bool] = Map::new()
+  let mut blk_dp_arr : Map[String, String] = Map::new()
+  let mut blk_dp_kind : Map[String, Int] = Map::new()
+  let mut blk_off_idx : Map[String, String] = Map::new()
+  let mut blk_off_stride : Map[String, Int] = Map::new()
+  let mut blk_safe_loads : Map[String, Int] = Map::new()
+  let mut blk_len_of : Map[String, String] = Map::new()
+  let mut blk_cugel_idx : Map[String, String] = Map::new()
+  let mut blk_cugel_len : Map[String, String] = Map::new()
+
   bi = 0
   while bi < nblk {
     // Without an incoming window or a local inc, this block can neither
@@ -2254,20 +2512,53 @@ fn irc_cancel_same_block_rc_code(
     }
     let mut open_stacks : Map[String, Array[Int]] = match entry_open.get(bi) {
       Some(m) => m
-      None => Map::new()
+      None => {
+        if open_scratch.length() > 0 {
+          if open_scratch.length() <= 32 {
+            open_scratch.clear()
+          } else {
+            open_scratch = Map::new()
+          }
+        }
+        open_scratch
+      }
     }
-    let mut live_checked_pairs : Array[String] = []
-    let mut checked_pairs : Map[String, Int] = Map::new()
-    let mut checked_arr_kind : Map[String, Int] = Map::new()
-    let mut checked_idxs : Map[String, Bool] = Map::new()
-    let mut blk_dp_arr : Map[String, String] = Map::new()
-    let mut blk_dp_kind : Map[String, Int] = Map::new()
-    let mut blk_off_idx : Map[String, String] = Map::new()
-    let mut blk_off_stride : Map[String, Int] = Map::new()
-    let mut blk_safe_loads : Map[String, Int] = Map::new()
-    let mut blk_len_of : Map[String, String] = Map::new()
-    let mut blk_cugel_idx : Map[String, String] = Map::new()
-    let mut blk_cugel_len : Map[String, String] = Map::new()
+    if live_checked_pairs.length() > 0 {
+      live_checked_pairs = []
+    }
+    if checked_pairs.length() > 0 {
+      if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
+    }
+    if checked_arr_kind.length() > 0 {
+      if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
+    }
+    if checked_idxs.length() > 0 {
+      if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
+    }
+    if blk_dp_arr.length() > 0 {
+      if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
+    }
+    if blk_dp_kind.length() > 0 {
+      if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
+    }
+    if blk_off_idx.length() > 0 {
+      if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
+    }
+    if blk_off_stride.length() > 0 {
+      if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
+    }
+    if blk_safe_loads.length() > 0 {
+      if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
+    }
+    if blk_len_of.length() > 0 {
+      if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
+    }
+    if blk_cugel_idx.length() > 0 {
+      if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
+    }
+    if blk_cugel_len.length() > 0 {
+      if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
+    }
     match entry_checked_pairs.get(bi) {
       Some(pairs) => {
         let mut pi = 0
@@ -2348,6 +2639,9 @@ fn irc_cancel_same_block_rc_code(
             }
             if next_blk >= 0 {
               entry_open.set(next_blk, open_stacks)
+              if physical_equal(open_stacks, open_scratch) {
+                open_scratch = Map::new()
+              }
               // Propagate ONLY surviving `live_checked_pairs` plus a live
               // intra-block bounds check proven in THIS block with no intervening
               // side effect (`blk_cugel_*` + `blk_len_of`) and exact container
@@ -2383,10 +2677,21 @@ fn irc_cancel_same_block_rc_code(
               if next_pairs.length() > 0 {
                 entry_checked_pairs.set(next_blk, next_pairs)
               }
+              open_stacks = open_scratch
             }
           }
         }
-        open_stacks = Map::new()
+        if open_stacks.length() > 0 {
+          if open_stacks.length() <= 32 {
+            open_stacks.clear()
+          } else {
+            let was_scratch = physical_equal(open_stacks, open_scratch)
+            open_stacks = Map::new()
+            if was_scratch {
+              open_scratch = open_stacks
+            }
+          }
+        }
         i = i + 1
         continue
       }
@@ -2400,126 +2705,172 @@ fn irc_cancel_same_block_rc_code(
       // Track live intra-block `loadl %rc_obj` (container len) and `cugel %idx, %len`,
       // plus safe data-buffer element addresses inside a bounds-checked `@ok` block.
       if allow_safe_load && c0 == 37 {
-        match irc_parse_typed_def(t) {
-          Some((lhs, ty_c, rhs)) => {
-            if !irc_safe_def_is_unique(safe_info, lhs) {
-              // Redefinition invalidates any stale intra-block fact on `lhs`.
-              blk_len_of.remove(lhs)
-              blk_cugel_idx.remove(lhs)
-              blk_cugel_len.remove(lhs)
-            } else {
-              let rn = rhs.length()
-              let mut op_end = 0
-              while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
-                op_end = op_end + 1
+        let mut eq_pos = -1
+        let mut ty_c = 0
+        if tn >= 7 {
+          let mut j = 1
+          while j + 3 < tn {
+            let c = t.code_unit_at(j)
+            if c == 32 {
+              if t.code_unit_at(j + 1) == 61 && t.code_unit_at(j + 3) == 32 {
+                let kc = t.code_unit_at(j + 2)
+                if kc == 119 || kc == 108 || kc == 115 || kc == 100 {
+                  eq_pos = j
+                  ty_c = kc
+                }
               }
-              let op = irc_slice(rhs, 0, op_end)
-              let rest = irc_trim_slice(rhs, op_end, rn)
-              if ty_c == 108 {
-                if op == "loadl" {
-                  if safe_info.valid_rc_objs.contains(rest) {
-                    blk_len_of.set(lhs, rest)
-                  }
-                  if has_checked {
-                    match safe_info.dp_addr_of.get(rest) {
-                      Some(dp_val) => {
-                        let sep = irc_find_char(dp_val, 0, 124)
-                        if sep > 0 && sep + 1 < dp_val.length() {
-                          let arr_reg = irc_slice(dp_val, 0, sep)
-                          let ks = irc_slice(dp_val, sep + 1, dp_val.length())
-                          let dp_kind = if ks == "2" { 2 } else if ks == "1" { 1 } else { 0 }
-                          if dp_kind > 0 {
-                            match checked_arr_kind.get(arr_reg) {
-                              Some(ck) =>
-                                if ck == dp_kind {
-                                  blk_dp_arr.set(lhs, arr_reg)
-                                  blk_dp_kind.set(lhs, dp_kind)
-                                }
-                              None => ()
-                            }
+              break
+            }
+            if irc_is_ws(c) {
+              break
+            }
+            j = j + 1
+          }
+        }
+        if eq_pos >= 2 {
+          let mut op_start = eq_pos + 4
+          while op_start < tn && irc_is_ws(t.code_unit_at(op_start)) {
+            op_start = op_start + 1
+          }
+          if op_start < tn {
+            let mut op_end = op_start
+            while op_end < tn && !irc_is_ws(t.code_unit_at(op_end)) {
+              op_end = op_end + 1
+            }
+            let op_len = op_end - op_start
+            let is_loadl = ty_c == 108 &&
+              op_len == 5 &&
+              irc_slice_starts_with(t, op_start, op_end, "loadl")
+            let is_shl = !is_loadl &&
+              has_checked &&
+              ty_c == 108 &&
+              op_len == 3 &&
+              irc_slice_starts_with(t, op_start, op_end, "shl")
+            let is_add = !is_loadl &&
+              !is_shl &&
+              has_checked &&
+              ty_c == 108 &&
+              op_len == 3 &&
+              irc_slice_starts_with(t, op_start, op_end, "add")
+            let is_cugel = !is_loadl &&
+              !is_shl &&
+              !is_add &&
+              ty_c == 119 &&
+              blk_len_of.length() > 0 &&
+              op_len == 5 &&
+              irc_slice_starts_with(t, op_start, op_end, "cugel")
+            if is_loadl || is_shl || is_add || is_cugel || has_live_bounds {
+              let lhs = irc_slice(t, 0, eq_pos)
+              if !irc_safe_def_is_unique(safe_info, lhs) {
+                if has_live_bounds {
+                  blk_len_of.remove(lhs)
+                  blk_cugel_idx.remove(lhs)
+                  blk_cugel_len.remove(lhs)
+                }
+              } else if is_loadl {
+                let rest = irc_trim_slice(t, op_end, tn)
+                if safe_info.valid_rc_objs.contains(rest) {
+                  blk_len_of.set(lhs, rest)
+                }
+                if has_checked {
+                  match safe_info.dp_addr_of.get(rest) {
+                    Some(dp_val) => {
+                      let sep = irc_find_char(dp_val, 0, 124)
+                      if sep > 0 && sep + 1 < dp_val.length() {
+                        let arr_reg = irc_slice(dp_val, 0, sep)
+                        let ks = irc_slice(dp_val, sep + 1, dp_val.length())
+                        let dp_kind = if ks == "2" { 2 } else if ks == "1" { 1 } else { 0 }
+                        if dp_kind > 0 {
+                          match checked_arr_kind.get(arr_reg) {
+                            Some(ck) =>
+                              if ck == dp_kind {
+                                blk_dp_arr.set(lhs, arr_reg)
+                                blk_dp_kind.set(lhs, dp_kind)
+                              }
+                            None => ()
                           }
                         }
                       }
-                      None => ()
                     }
+                    None => ()
                   }
-                } else if has_checked && op == "shl" {
-                  let comma = irc_find_char(rest, 0, 44)
-                  if comma > 0 {
-                    let a = irc_trim_slice(rest, 0, comma)
-                    let b = irc_trim_slice(rest, comma + 1, rest.length())
-                    if checked_idxs.contains(a) {
-                      let stride = if b == "1" {
-                        2
-                      } else if b == "2" {
-                        4
-                      } else if b == "3" {
-                        8
-                      } else {
-                        0
-                      }
-                      if stride > 0 {
-                        blk_off_idx.set(lhs, a)
-                        blk_off_stride.set(lhs, stride)
-                      }
+                }
+              } else if is_shl {
+                let comma = irc_find_char(t, op_end, 44)
+                if comma > op_end {
+                  let a = irc_trim_slice(t, op_end, comma)
+                  if checked_idxs.contains(a) {
+                    let b = irc_trim_slice(t, comma + 1, tn)
+                    let stride = if b == "1" {
+                      2
+                    } else if b == "2" {
+                      4
+                    } else if b == "3" {
+                      8
+                    } else {
+                      0
                     }
-                  }
-                } else if has_checked && op == "add" {
-                  let comma = irc_find_char(rest, 0, 44)
-                  if comma > 0 {
-                    let a = irc_trim_slice(rest, 0, comma)
-                    let b = irc_trim_slice(rest, comma + 1, rest.length())
-                    match (blk_dp_arr.get(a), blk_dp_kind.get(a)) {
-                      (Some(arr_reg), Some(dp_kind)) =>
-                        if b == "0" {
-                          blk_safe_loads.set(lhs, 1)
-                        } else {
-                          match (blk_off_idx.get(b), blk_off_stride.get(b)) {
-                            (Some(idx_reg), Some(stride)) =>
-                              match checked_pairs.get(arr_reg + "|" + idx_reg) {
-                                Some(packed) => {
-                                  let pk = packed >> 4
-                                  let pw = packed & 15
-                                  if pk == dp_kind && stride == pw {
-                                    blk_safe_loads.set(lhs, pw)
-                                  }
-                                }
-                                None => ()
-                              }
-                            _ => ()
-                          }
-                        }
-                      _ =>
-                        match (blk_dp_arr.get(b), blk_dp_kind.get(b)) {
-                          (Some(arr_reg), Some(dp_kind)) =>
-                            if a == "0" {
-                              blk_safe_loads.set(lhs, 1)
-                            } else {
-                              match (blk_off_idx.get(a), blk_off_stride.get(a)) {
-                                (Some(idx_reg), Some(stride)) =>
-                                  match checked_pairs.get(arr_reg + "|" + idx_reg) {
-                                    Some(packed) => {
-                                      let pk = packed >> 4
-                                      let pw = packed & 15
-                                      if pk == dp_kind && stride == pw {
-                                        blk_safe_loads.set(lhs, pw)
-                                      }
-                                    }
-                                    None => ()
-                                  }
-                                _ => ()
-                              }
-                            }
-                          _ => ()
-                        }
+                    if stride > 0 {
+                      blk_off_idx.set(lhs, a)
+                      blk_off_stride.set(lhs, stride)
                     }
                   }
                 }
-              } else if ty_c == 119 && op == "cugel" {
-                let comma = irc_find_char(rest, 0, 44)
-                if comma > 0 {
-                  let a = irc_trim_slice(rest, 0, comma)
-                  let b = irc_trim_slice(rest, comma + 1, rest.length())
+              } else if is_add {
+                let comma = irc_find_char(t, op_end, 44)
+                if comma > op_end {
+                  let a = irc_trim_slice(t, op_end, comma)
+                  let b = irc_trim_slice(t, comma + 1, tn)
+                  match (blk_dp_arr.get(a), blk_dp_kind.get(a)) {
+                    (Some(arr_reg), Some(dp_kind)) =>
+                      if b == "0" {
+                        blk_safe_loads.set(lhs, 1)
+                      } else {
+                        match (blk_off_idx.get(b), blk_off_stride.get(b)) {
+                          (Some(idx_reg), Some(stride)) =>
+                            match checked_pairs.get(arr_reg + "|" + idx_reg) {
+                              Some(packed) => {
+                                let pk = packed >> 4
+                                let pw = packed & 15
+                                if pk == dp_kind && stride == pw {
+                                  blk_safe_loads.set(lhs, pw)
+                                }
+                              }
+                              None => ()
+                            }
+                          _ => ()
+                        }
+                      }
+                    _ =>
+                      match (blk_dp_arr.get(b), blk_dp_kind.get(b)) {
+                        (Some(arr_reg), Some(dp_kind)) =>
+                          if a == "0" {
+                            blk_safe_loads.set(lhs, 1)
+                          } else {
+                            match (blk_off_idx.get(a), blk_off_stride.get(a)) {
+                              (Some(idx_reg), Some(stride)) =>
+                                match checked_pairs.get(arr_reg + "|" + idx_reg) {
+                                  Some(packed) => {
+                                    let pk = packed >> 4
+                                    let pw = packed & 15
+                                    if pk == dp_kind && stride == pw {
+                                      blk_safe_loads.set(lhs, pw)
+                                    }
+                                  }
+                                  None => ()
+                                }
+                              _ => ()
+                            }
+                          }
+                        _ => ()
+                      }
+                  }
+                }
+              } else if is_cugel {
+                let comma = irc_find_char(t, op_end, 44)
+                if comma > op_end {
+                  let a = irc_trim_slice(t, op_end, comma)
+                  let b = irc_trim_slice(t, comma + 1, tn)
                   if irc_is_valid_qbe_tmp(a) && blk_len_of.contains(b) {
                     if irc_safe_def_is_unique(safe_info, a) {
                       blk_cugel_idx.set(lhs, a)
@@ -2529,8 +2880,7 @@ fn irc_cancel_same_block_rc_code(
                 }
               }
             }
-          }
-          None =>
+          } else if has_live_bounds {
             match irc_extract_def_lhs(t) {
               Some(lhs) => {
                 blk_len_of.remove(lhs)
@@ -2539,6 +2889,16 @@ fn irc_cancel_same_block_rc_code(
               }
               None => ()
             }
+          }
+        } else if has_live_bounds {
+          match irc_extract_def_lhs(t) {
+            Some(lhs) => {
+              blk_len_of.remove(lhs)
+              blk_cugel_idx.remove(lhs)
+              blk_cugel_len.remove(lhs)
+            }
+            None => ()
+          }
         }
       }
       let kind = if c0 == 99 { irc_match_rc_call(t) } else { 0 }
@@ -2553,20 +2913,44 @@ fn irc_cancel_same_block_rc_code(
             }
           }
         } else {
-          open_stacks = Map::new()
-          blk_len_of = Map::new()
-          blk_cugel_idx = Map::new()
-          blk_cugel_len = Map::new()
+          if open_stacks.length() > 0 {
+            if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
+          }
+          if blk_len_of.length() > 0 {
+            if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
+          }
+          if blk_cugel_idx.length() > 0 {
+            if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
+          }
+          if blk_cugel_len.length() > 0 {
+            if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
+          }
           if has_checked {
             live_checked_pairs = []
-            checked_pairs = Map::new()
-            checked_arr_kind = Map::new()
-            checked_idxs = Map::new()
-            blk_dp_arr = Map::new()
-            blk_dp_kind = Map::new()
-            blk_off_idx = Map::new()
-            blk_off_stride = Map::new()
-            blk_safe_loads = Map::new()
+            if checked_pairs.length() > 0 {
+              if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
+            }
+            if checked_arr_kind.length() > 0 {
+              if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
+            }
+            if checked_idxs.length() > 0 {
+              if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
+            }
+            if blk_dp_arr.length() > 0 {
+              if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
+            }
+            if blk_dp_kind.length() > 0 {
+              if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
+            }
+            if blk_off_idx.length() > 0 {
+              if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
+            }
+            if blk_off_stride.length() > 0 {
+              if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
+            }
+            if blk_safe_loads.length() > 0 {
+              if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
+            }
             has_checked = false
           }
         }
@@ -2590,20 +2974,44 @@ fn irc_cancel_same_block_rc_code(
         if !matched {
           // Unmatched rc_dec may trigger a destructor; terminate all open windows
           // and invalidate all bounds-checked / live intra-block container facts.
-          open_stacks = Map::new()
-          blk_len_of = Map::new()
-          blk_cugel_idx = Map::new()
-          blk_cugel_len = Map::new()
+          if open_stacks.length() > 0 {
+            if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
+          }
+          if blk_len_of.length() > 0 {
+            if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
+          }
+          if blk_cugel_idx.length() > 0 {
+            if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
+          }
+          if blk_cugel_len.length() > 0 {
+            if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
+          }
           if has_checked {
             live_checked_pairs = []
-            checked_pairs = Map::new()
-            checked_arr_kind = Map::new()
-            checked_idxs = Map::new()
-            blk_dp_arr = Map::new()
-            blk_dp_kind = Map::new()
-            blk_off_idx = Map::new()
-            blk_off_stride = Map::new()
-            blk_safe_loads = Map::new()
+            if checked_pairs.length() > 0 {
+              if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
+            }
+            if checked_arr_kind.length() > 0 {
+              if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
+            }
+            if checked_idxs.length() > 0 {
+              if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
+            }
+            if blk_dp_arr.length() > 0 {
+              if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
+            }
+            if blk_dp_kind.length() > 0 {
+              if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
+            }
+            if blk_off_idx.length() > 0 {
+              if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
+            }
+            if blk_off_stride.length() > 0 {
+              if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
+            }
+            if blk_safe_loads.length() > 0 {
+              if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
+            }
             has_checked = false
           }
         }
@@ -2624,20 +3032,44 @@ fn irc_cancel_same_block_rc_code(
             // Side effect (call, store, etc.): close open RC windows AND
             // invalidate all bounds-checked container pairs, derived data
             // pointers, and live intra-block len/cugel facts.
-            open_stacks = Map::new()
-            blk_len_of = Map::new()
-            blk_cugel_idx = Map::new()
-            blk_cugel_len = Map::new()
+            if open_stacks.length() > 0 {
+              if open_stacks.length() <= 32 { open_stacks.clear() } else { open_stacks = Map::new() }
+            }
+            if blk_len_of.length() > 0 {
+              if blk_len_of.length() <= 32 { blk_len_of.clear() } else { blk_len_of = Map::new() }
+            }
+            if blk_cugel_idx.length() > 0 {
+              if blk_cugel_idx.length() <= 32 { blk_cugel_idx.clear() } else { blk_cugel_idx = Map::new() }
+            }
+            if blk_cugel_len.length() > 0 {
+              if blk_cugel_len.length() <= 32 { blk_cugel_len.clear() } else { blk_cugel_len = Map::new() }
+            }
             if has_checked {
               live_checked_pairs = []
-              checked_pairs = Map::new()
-              checked_arr_kind = Map::new()
-              checked_idxs = Map::new()
-              blk_dp_arr = Map::new()
-              blk_dp_kind = Map::new()
-              blk_off_idx = Map::new()
-              blk_off_stride = Map::new()
-              blk_safe_loads = Map::new()
+              if checked_pairs.length() > 0 {
+                if checked_pairs.length() <= 32 { checked_pairs.clear() } else { checked_pairs = Map::new() }
+              }
+              if checked_arr_kind.length() > 0 {
+                if checked_arr_kind.length() <= 32 { checked_arr_kind.clear() } else { checked_arr_kind = Map::new() }
+              }
+              if checked_idxs.length() > 0 {
+                if checked_idxs.length() <= 32 { checked_idxs.clear() } else { checked_idxs = Map::new() }
+              }
+              if blk_dp_arr.length() > 0 {
+                if blk_dp_arr.length() <= 32 { blk_dp_arr.clear() } else { blk_dp_arr = Map::new() }
+              }
+              if blk_dp_kind.length() > 0 {
+                if blk_dp_kind.length() <= 32 { blk_dp_kind.clear() } else { blk_dp_kind = Map::new() }
+              }
+              if blk_off_idx.length() > 0 {
+                if blk_off_idx.length() <= 32 { blk_off_idx.clear() } else { blk_off_idx = Map::new() }
+              }
+              if blk_off_stride.length() > 0 {
+                if blk_off_stride.length() <= 32 { blk_off_stride.clear() } else { blk_off_stride = Map::new() }
+              }
+              if blk_safe_loads.length() > 0 {
+                if blk_safe_loads.length() <= 32 { blk_safe_loads.clear() } else { blk_safe_loads = Map::new() }
+              }
               has_checked = false
             }
           }
@@ -2649,7 +3081,7 @@ fn irc_cancel_same_block_rc_code(
   }
 
   if deleted_idxs.length() == 0 {
-    return (fn_lines, code, false)
+    return []
   }
   let deleted = Array::make(n, false)
   let mut dj = 0
@@ -2657,6 +3089,22 @@ fn irc_cancel_same_block_rc_code(
     deleted[deleted_idxs[dj]] = true
     dj = dj + 1
   }
+  deleted
+}
+
+///|
+fn irc_cancel_same_block_rc_code(
+  fn_lines : Array[String],
+  code : Array[String],
+  disable_mask : Int,
+  safe_info : IrcSafeInfo,
+  cfg : IrcCfg,
+) -> (Array[String], Array[String], Bool) {
+  let deleted = irc_cancel_same_block_rc_dels(code, disable_mask, safe_info, cfg)
+  if deleted.length() == 0 {
+    return (fn_lines, code, false)
+  }
+  let n = fn_lines.length()
   let res : Array[String] = []
   let res_code : Array[String] = []
   let mut k = 0
@@ -3450,9 +3898,8 @@ fn irc_collect_immortal_regs_code(
           entry_end = i
         }
       } else if c0 == 106 {
-        // `jmp` / `jnz` / `jtbl` back to the entry block.
-        let targets = irc_collect_at_labels(t)
-        if str_arr_contains(targets, entry_lbl) {
+        // `jmp` / `jnz` / `jtbl` back to the entry block (zero-alloc check).
+        if entry_ok && entry_lbl.length() > 0 && irc_line_has_at_label(t, entry_lbl) {
           entry_ok = false
         }
       } else if entry_lbl == "" {
@@ -3543,7 +3990,11 @@ fn irc_collect_immortal_regs_code(
       let c0 = t.code_unit_at(0)
       if c0 == 64 {
         if has_slots && latest.length() > 0 {
-          latest = Map::new()
+          if latest.length() <= 32 {
+            latest.clear()
+          } else {
+            latest = Map::new()
+          }
         }
       } else if c0 == 115 {
         if has_slots {
@@ -3826,20 +4277,19 @@ fn irc_small_set_add(first : String, extra : Array[String], s : String) -> Strin
 }
 
 ///|
-fn irc_cancel_xblock_rc_code(
-  fn_lines : Array[String],
+fn irc_cancel_xblock_rc_dels(
   code : Array[String],
   disable_mask : Int,
   safe_info : IrcSafeInfo,
   cfg : IrcCfg,
-) -> (Array[String], Array[String], Bool) {
-  let n = fn_lines.length()
+) -> Array[Bool] {
+  let n = code.length()
   if (disable_mask & 128) != 0 || n == 0 || cfg.disable_cfg {
-    return (fn_lines, code, false)
+    return []
   }
   let nblk = cfg.blk_starts.length()
   if nblk < 2 {
-    return (fn_lines, code, false)
+    return []
   }
   let allow_safe_load = (disable_mask & 4) == 0
   let safe_load_addrs = safe_info.safe_addrs
@@ -4242,8 +4692,24 @@ fn irc_cancel_xblock_rc_code(
   }
 
   if !any_deleted {
+    return []
+  }
+  deleted
+}
+
+///|
+fn irc_cancel_xblock_rc_code(
+  fn_lines : Array[String],
+  code : Array[String],
+  disable_mask : Int,
+  safe_info : IrcSafeInfo,
+  cfg : IrcCfg,
+) -> (Array[String], Array[String], Bool) {
+  let deleted = irc_cancel_xblock_rc_dels(code, disable_mask, safe_info, cfg)
+  if deleted.length() == 0 {
     return (fn_lines, code, false)
   }
+  let n = fn_lines.length()
   let res : Array[String] = []
   let res_code : Array[String] = []
   let mut k = 0
@@ -4281,6 +4747,249 @@ struct IrcCleanupResult {
   code : Array[String]
   cfg : IrcCfg
   has_cfg : Bool
+}
+
+///|
+struct IrcSpanCleanupResult {
+  raw_starts : Array[Int]
+  raw_ends : Array[Int]
+  code : Array[String]
+  cfg : IrcCfg
+  has_cfg : Bool
+}
+
+///|
+fn irc_range_contains_hash(s : String, lo : Int, hi : Int) -> Bool {
+  let mut i = lo
+  while i < hi {
+    if s.code_unit_at(i) == 35 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn irc_collect_immortal_dels_spans(
+  ssa : String,
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  code : Array[String],
+  raw_has_hash : Bool,
+  immortal_regs : Map[String, Bool],
+) -> Array[Int] {
+  let del_idxs : Array[Int] = []
+  let mut i = 0
+  while i < code.length() {
+    let ct = code[i]
+    if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
+      let t = if raw_has_hash && irc_range_contains_hash(ssa, raw_starts[i], raw_ends[i]) {
+        irc_trim_slice(ssa, raw_starts[i], raw_ends[i])
+      } else {
+        ct
+      }
+      let kind = irc_match_rc_call(t)
+      if kind != 0 {
+        let arg = irc_extract_rc_arg(t)
+        if arg == "0" ||
+          (irc_is_valid_qbe_val(arg) && irc_is_immortal_arg(arg, immortal_regs)) {
+          del_idxs.push(i)
+        }
+      }
+    }
+    i = i + 1
+  }
+  del_idxs
+}
+
+///|
+fn irc_filter_deleted_spans_mask(
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  code : Array[String],
+  deleted : Array[Bool],
+) -> (Array[Int], Array[Int], Array[String]) {
+  let n = code.length()
+  let res_starts : Array[Int] = Array::with_capacity(n)
+  let res_ends : Array[Int] = Array::with_capacity(n)
+  let res_code : Array[String] = Array::with_capacity(n)
+  let mut k = 0
+  while k < n {
+    if !deleted[k] {
+      res_starts.push(raw_starts[k])
+      res_ends.push(raw_ends[k])
+      res_code.push(code[k])
+    }
+    k = k + 1
+  }
+  (res_starts, res_ends, res_code)
+}
+
+///|
+fn irc_filter_deleted_spans_idxs(
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  code : Array[String],
+  del_idxs : Array[Int],
+) -> (Array[Int], Array[Int], Array[String]) {
+  let n = code.length()
+  let cap = n - del_idxs.length()
+  let res_starts : Array[Int] = Array::with_capacity(if cap > 0 { cap } else { 0 })
+  let res_ends : Array[Int] = Array::with_capacity(if cap > 0 { cap } else { 0 })
+  let res_code : Array[String] = Array::with_capacity(if cap > 0 { cap } else { 0 })
+  let mut di = 0
+  let mut k = 0
+  while k < n {
+    if di < del_idxs.length() && del_idxs[di] == k {
+      di = di + 1
+    } else {
+      res_starts.push(raw_starts[k])
+      res_ends.push(raw_ends[k])
+      res_code.push(code[k])
+    }
+    k = k + 1
+  }
+  (res_starts, res_ends, res_code)
+}
+
+///|
+fn irc_cleanup_fn_body_spans(
+  ssa : String,
+  fn_hdr : String,
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  fn_code : Array[String],
+  raw_has_hash : Bool,
+  disable_mask : Int,
+) -> IrcSpanCleanupResult {
+  let mut cur_starts = raw_starts
+  let mut cur_ends = raw_ends
+  let mut cur_code = fn_code
+  let mut cur_cfg = irc_empty_cfg()
+  let mut has_cfg = false
+  let mut has_safe = false
+  let mut cur_safe = IrcSafeInfo::{
+    def_count: Map::new(),
+    unique_seen: [],
+    valid_rc_objs: Map::new(),
+    safe_addrs: Map::new(),
+    dp_addr_of: Map::new(),
+  }
+
+  let (has_inc, has_dec) = irc_scan_has_inc_dec(cur_code)
+  let allow_safe_load = (disable_mask & 4) == 0
+  if has_inc && has_dec {
+    let mut same_del = false
+    if irc_has_candidate_pair_code(cur_code) {
+      if allow_safe_load {
+        cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
+      }
+      has_safe = true
+      cur_cfg = irc_build_cfg_code(cur_code)
+      has_cfg = true
+      let del_same = irc_cancel_same_block_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
+      if del_same.length() > 0 {
+        let (ns, ne, nc) = irc_filter_deleted_spans_mask(cur_starts, cur_ends, cur_code, del_same)
+        cur_starts = ns
+        cur_ends = ne
+        cur_code = nc
+        has_cfg = false
+        has_safe = false
+        same_del = true
+      }
+    }
+    if (disable_mask & 128) == 0 && cur_code.length() > 0 {
+      let (x_has_inc, x_has_dec) = if same_del {
+        irc_scan_has_inc_dec(cur_code)
+      } else {
+        (true, true)
+      }
+      if x_has_inc && x_has_dec {
+        if !has_cfg {
+          cur_cfg = irc_build_cfg_code(cur_code)
+          has_cfg = true
+        }
+        if !cur_cfg.disable_cfg && cur_cfg.blk_starts.length() >= 2 {
+          if !has_safe {
+            if allow_safe_load {
+              cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
+            } else {
+              cur_safe = IrcSafeInfo::{
+                def_count: Map::new(),
+                unique_seen: [],
+                valid_rc_objs: Map::new(),
+                safe_addrs: Map::new(),
+                dp_addr_of: Map::new(),
+              }
+            }
+            has_safe = true
+          }
+          let del_x = irc_cancel_xblock_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
+          if del_x.length() > 0 {
+            let (ns, ne, nc) = irc_filter_deleted_spans_mask(cur_starts, cur_ends, cur_code, del_x)
+            cur_starts = ns
+            cur_ends = ne
+            cur_code = nc
+            has_cfg = false
+          }
+        }
+      }
+    }
+  }
+
+  let (has_rc, has_rc_zero) = irc_scan_has_rc_zero(cur_code)
+  if !has_rc {
+    return IrcSpanCleanupResult::{
+      raw_starts: cur_starts,
+      raw_ends: cur_ends,
+      code: cur_code,
+      cfg: cur_cfg,
+      has_cfg: has_cfg,
+    }
+  }
+
+  let immortal_regs = irc_collect_immortal_regs_code(fn_hdr, cur_code)
+  if immortal_regs.length() == 0 && !has_rc_zero {
+    return IrcSpanCleanupResult::{
+      raw_starts: cur_starts,
+      raw_ends: cur_ends,
+      code: cur_code,
+      cfg: cur_cfg,
+      has_cfg: has_cfg,
+    }
+  }
+
+  let del_idxs = irc_collect_immortal_dels_spans(
+    ssa,
+    cur_starts,
+    cur_ends,
+    cur_code,
+    raw_has_hash,
+    immortal_regs,
+  )
+  if del_idxs.length() == 0 {
+    return IrcSpanCleanupResult::{
+      raw_starts: cur_starts,
+      raw_ends: cur_ends,
+      code: cur_code,
+      cfg: cur_cfg,
+      has_cfg: has_cfg,
+    }
+  }
+  let (res_starts, res_ends, res_code) = irc_filter_deleted_spans_idxs(
+    cur_starts,
+    cur_ends,
+    cur_code,
+    del_idxs,
+  )
+  IrcSpanCleanupResult::{
+    raw_starts: res_starts,
+    raw_ends: res_ends,
+    code: res_code,
+    cfg: cur_cfg,
+    has_cfg: false,
+  }
 }
 
 ///|
@@ -4924,6 +5633,181 @@ fn irc_rewrite_phi_line(
 }
 
 ///|
+fn irc_emit_spans(
+  ssa : String,
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  out : StringBuilder,
+) -> Unit {
+  let mut k = 0
+  while k < raw_starts.length() {
+    out.write_substring(ssa, raw_starts[k], raw_ends[k])
+    out.write_char('\n')
+    k = k + 1
+  }
+}
+
+///|
+fn irc_emit_mapped_lbl(
+  lbl : String,
+  has_remap : Bool,
+  tail_map : Map[String, String],
+  out : StringBuilder,
+) -> Unit {
+  if has_remap {
+    match tail_map.get(lbl) {
+      Some(mapped) => {
+        out.write_string(mapped)
+        return
+      }
+      None => ()
+    }
+  }
+  out.write_string(lbl)
+}
+
+///|
+/// Stream-expand selected RC sites directly from `(ssa, raw_starts, raw_ends, code)`
+/// into `out` without allocating an intermediate `out_lines` array or per-instruction
+/// concatenated `String`s.
+fn irc_expand_fn_body_mask_spans(
+  ssa : String,
+  raw_starts : Array[Int],
+  raw_ends : Array[Int],
+  code : Array[String],
+  expand_mask : Array[Bool],
+  out : StringBuilder,
+) -> Unit {
+  let n = code.length()
+  let tail_map : Map[String, String] = Map::new()
+  let mut cur_orig = ""
+  let mut cur_tail = ""
+  let mut rc_id = 0
+
+  // Pass 1: compute block-tail remap table without allocating expanded lines.
+  let mut i = 0
+  while i < n {
+    let t = code[i]
+    if t.length() > 1 && t.code_unit_at(0) == 64 {
+      if cur_orig.length() > 0 && cur_tail != cur_orig {
+        tail_map.set(cur_orig, cur_tail)
+      }
+      let lbl = irc_extract_label_tok(t)
+      cur_orig = lbl
+      cur_tail = lbl
+    } else if i < expand_mask.length() && expand_mask[i] {
+      let kind = irc_match_rc_call(t)
+      if kind != 0 {
+        let arg = irc_extract_rc_arg(t)
+        if irc_is_valid_qbe_val(arg) {
+          let id_s = rc_id.to_string()
+          rc_id = rc_id + 1
+          cur_tail = if kind == 1 { "@_rci_end_" + id_s } else { "@_rcd_end_" + id_s }
+        }
+      }
+    }
+    i = i + 1
+  }
+  if cur_orig.length() > 0 && cur_tail != cur_orig {
+    tail_map.set(cur_orig, cur_tail)
+  }
+
+  // Pass 2: stream original spans (rewriting phi predecessors if needed) and
+  // expanded RC fast paths directly into `out`.
+  let has_remap = tail_map.length() > 0
+  rc_id = 0
+  i = 0
+  while i < n {
+    let t = code[i]
+    if !(t.length() > 1 && t.code_unit_at(0) == 64) &&
+      i < expand_mask.length() &&
+      expand_mask[i] {
+      let kind = irc_match_rc_call(t)
+      if kind != 0 {
+        let arg = irc_extract_rc_arg(t)
+        if irc_is_valid_qbe_val(arg) {
+          let id_s = rc_id.to_string()
+          rc_id = rc_id + 1
+          if kind == 1 {
+            out.write_string("    %_rci_nz_"); out.write_string(id_s); out.write_string(" =w cnel "); out.write_string(arg); out.write_string(", 0\n")
+            out.write_string("    jnz %_rci_nz_"); out.write_string(id_s); out.write_string(", @_rci_nn_"); out.write_string(id_s); out.write_string(", @_rci_end_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rci_nn_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_mt_"); out.write_string(id_s); out.write_string(" =w loaduw $pion_mt_flag\n")
+            out.write_string("    jnz %_rci_mt_"); out.write_string(id_s); out.write_string(", @_rci_slow_"); out.write_string(id_s); out.write_string(", @_rci_st_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rci_st_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_oa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 24\n")
+            out.write_string("    %_rci_ot_"); out.write_string(id_s); out.write_string(" =w loaduw %_rci_oa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_la_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 20\n")
+            out.write_string("    jnz %_rci_ot_"); out.write_string(id_s); out.write_string(", @_rci_fast_"); out.write_string(id_s); out.write_string(", @_rci_imm_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rci_imm_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_fa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 10\n")
+            out.write_string("    %_rci_fl_"); out.write_string(id_s); out.write_string(" =w loaduh %_rci_fa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_im_"); out.write_string(id_s); out.write_string(" =w and %_rci_fl_"); out.write_string(id_s); out.write_string(", 2\n")
+            out.write_string("    %_rci_sa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 16\n")
+            out.write_string("    jnz %_rci_im_"); out.write_string(id_s); out.write_string(", @_rci_end_"); out.write_string(id_s); out.write_string(", @_rci_fast_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rci_fast_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_ra_"); out.write_string(id_s); out.write_string(" =l phi ")
+            irc_emit_mapped_lbl("@_rci_st_" + id_s, has_remap, tail_map, out)
+            out.write_string(" %_rci_la_"); out.write_string(id_s); out.write_string(", ")
+            irc_emit_mapped_lbl("@_rci_imm_" + id_s, has_remap, tail_map, out)
+            out.write_string(" %_rci_sa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_rc_"); out.write_string(id_s); out.write_string(" =w loaduw %_rci_ra_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rci_r1_"); out.write_string(id_s); out.write_string(" =w add %_rci_rc_"); out.write_string(id_s); out.write_string(", 1\n")
+            out.write_string("    storew %_rci_r1_"); out.write_string(id_s); out.write_string(", %_rci_ra_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    jmp @_rci_end_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rci_slow_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    call $pion_rc_inc(l "); out.write_string(arg); out.write_string(")\n")
+            out.write_string("@_rci_end_"); out.write_string(id_s); out.write_char('\n')
+          } else {
+            out.write_string("    %_rcd_nz_"); out.write_string(id_s); out.write_string(" =w cnel "); out.write_string(arg); out.write_string(", 0\n")
+            out.write_string("    jnz %_rcd_nz_"); out.write_string(id_s); out.write_string(", @_rcd_nn_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_nn_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_mt_"); out.write_string(id_s); out.write_string(" =w loaduw $pion_mt_flag\n")
+            out.write_string("    jnz %_rcd_mt_"); out.write_string(id_s); out.write_string(", @_rcd_slow_"); out.write_string(id_s); out.write_string(", @_rcd_st_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_st_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_oa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 24\n")
+            out.write_string("    %_rcd_ot_"); out.write_string(id_s); out.write_string(" =w loaduw %_rcd_oa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_la_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 20\n")
+            out.write_string("    jnz %_rcd_ot_"); out.write_string(id_s); out.write_string(", @_rcd_fast_"); out.write_string(id_s); out.write_string(", @_rcd_imm_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_imm_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_fa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 10\n")
+            out.write_string("    %_rcd_fl_"); out.write_string(id_s); out.write_string(" =w loaduh %_rcd_fa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_im_"); out.write_string(id_s); out.write_string(" =w and %_rcd_fl_"); out.write_string(id_s); out.write_string(", 2\n")
+            out.write_string("    %_rcd_sa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 16\n")
+            out.write_string("    jnz %_rcd_im_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_string(", @_rcd_fast_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_fast_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_ra_"); out.write_string(id_s); out.write_string(" =l phi ")
+            irc_emit_mapped_lbl("@_rcd_st_" + id_s, has_remap, tail_map, out)
+            out.write_string(" %_rcd_la_"); out.write_string(id_s); out.write_string(", ")
+            irc_emit_mapped_lbl("@_rcd_imm_" + id_s, has_remap, tail_map, out)
+            out.write_string(" %_rcd_sa_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_rc_"); out.write_string(id_s); out.write_string(" =w loaduw %_rcd_ra_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    %_rcd_r1_"); out.write_string(id_s); out.write_string(" =w sub %_rcd_rc_"); out.write_string(id_s); out.write_string(", 1\n")
+            out.write_string("    storew %_rcd_r1_"); out.write_string(id_s); out.write_string(", %_rcd_ra_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    jnz %_rcd_r1_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_string(", @_rcd_drop_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_drop_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    call $pion_destroy_obj(l "); out.write_string(arg); out.write_string(")\n")
+            out.write_string("    jmp @_rcd_end_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("@_rcd_slow_"); out.write_string(id_s); out.write_char('\n')
+            out.write_string("    call $pion_rc_dec(l "); out.write_string(arg); out.write_string(")\n")
+            out.write_string("@_rcd_end_"); out.write_string(id_s); out.write_char('\n')
+          }
+          i = i + 1
+          continue
+        }
+      }
+    }
+    if has_remap && t.contains("phi") && irc_find_phi_opcode_end(t, t.length()) >= 0 {
+      irc_rewrite_phi_line(ssa.slice(raw_starts[i], raw_ends[i]), tail_map, out)
+    } else {
+      out.write_substring(ssa, raw_starts[i], raw_ends[i])
+    }
+    out.write_char('\n')
+    i = i + 1
+  }
+}
+
+///|
 fn irc_emit_lines(lines : Array[String], out : StringBuilder) -> Unit {
   let mut k = 0
   while k < lines.length() {
@@ -5104,7 +5988,8 @@ struct IrcModFn {
   fn_end : Int
   fn_hdr : String
   fn_name : String
-  cleaned : Array[String]
+  raw_starts : Array[Int]
+  raw_ends : Array[Int]
   code : Array[String]
   cfg : IrcCfg
   loop_info : IrcLoopInfo
@@ -5348,12 +6233,25 @@ fn irc_process_ssa_metrics(
         let fn_hdr = irc_slice(ssa, line_start, line_end)
         out.write_string(fn_hdr)
         out.write_char('\n')
-        let (body, body_code) = irc_split_body_and_code_range(ssa, body_start, body_end, body_has_hash)
+        let (body_starts, body_ends, body_code) = irc_split_body_spans_and_code(
+          ssa,
+          body_start,
+          body_end,
+          body_has_hash,
+        )
         if track_metrics {
           metrics[1] = metrics[1] + body_code.length().to_int64()
         }
-        let cleaned = irc_cleanup_fn_body_with_code(fn_hdr, body, body_code, body_has_hash, disable_mask).lines
-        irc_emit_lines(cleaned, out)
+        let cleaned = irc_cleanup_fn_body_spans(
+          ssa,
+          fn_hdr,
+          body_starts,
+          body_ends,
+          body_code,
+          body_has_hash,
+          disable_mask,
+        )
+        irc_emit_spans(ssa, cleaned.raw_starts, cleaned.raw_ends, out)
         if body_end < n {
           out.write_substring(ssa, body_end, close_end)
           out.write_char('\n')
@@ -5519,7 +6417,7 @@ fn irc_process_ssa_metrics(
         continue
       }
       let has_rc = body_has_rc
-      if !has_rc && !irc_body_has_call(ssa.slice(body_start, body_end)) {
+      if !has_rc && !irc_body_has_call_range(ssa, body_start, body_end) {
         pos = fn_end
         continue
       }
@@ -5545,12 +6443,24 @@ fn irc_process_ssa_metrics(
         pos = fn_end
         continue
       }
-      let (body, body_code) = irc_split_body_and_code_range(ssa, body_start, body_end, body_has_hash)
+      let (body_starts, body_ends, body_code) = irc_split_body_spans_and_code(
+        ssa,
+        body_start,
+        body_end,
+        body_has_hash,
+      )
       if track_metrics {
         metrics[1] = metrics[1] + body_code.length().to_int64()
       }
-      let clean = irc_cleanup_fn_body_with_code(fn_hdr, body, body_code, body_has_hash, disable_mask)
-      let cleaned = clean.lines
+      let clean = irc_cleanup_fn_body_spans(
+        ssa,
+        fn_hdr,
+        body_starts,
+        body_ends,
+        body_code,
+        body_has_hash,
+        disable_mask,
+      )
       let cleaned_code = clean.code
       let cfg = if clean.has_cfg { clean.cfg } else { irc_build_cfg_code(cleaned_code) }
       let loop_info = irc_compute_hot_loops_code(
@@ -5577,7 +6487,8 @@ fn irc_process_ssa_metrics(
         fn_end: fn_end,
         fn_hdr: fn_hdr,
         fn_name: fn_name,
-        cleaned: cleaned,
+        raw_starts: clean.raw_starts,
+        raw_ends: clean.raw_ends,
         code: cleaned_code,
         cfg: cfg,
         loop_info: loop_info,
@@ -5645,7 +6556,7 @@ fn irc_emit_mod_fns(
     out.write_string(mf.fn_hdr)
     out.write_char('\n')
     if mf.rc_count == 0 || mf.cfg.disable_cfg {
-      irc_emit_lines(mf.cleaned, out)
+      irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
     } else {
       let is_hot = (mf.fn_name.length() > 0 && hot_callees.contains(mf.fn_name)) ||
         (mf.is_self_rec && mf.eff_insts <= 128 && mf.rc_count <= 8)
@@ -5658,9 +6569,9 @@ fn irc_emit_mod_fns(
         large_fn_site_cap,
       )
       if sel_count > 0 && irc_within_inline_budget_mask_code(mf.fn_hdr, mf.code, expand_mask) {
-        irc_expand_fn_body_mask_code(mf.cleaned, mf.code, expand_mask, out)
+        irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, mf.code, expand_mask, out)
       } else {
-        irc_emit_lines(mf.cleaned, out)
+        irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
       }
     }
     if mf.body_end < n {
