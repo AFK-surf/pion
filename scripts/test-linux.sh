@@ -241,10 +241,17 @@ CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
   RT_OPT="-Os"
   RT_EXTRA="-mbranch-protection=none -fno-stack-protector"
+  RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables"
 else
   RT_OPT="-O2"
   RT_EXTRA=""
+  RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
 fi
+for _rt_flag in $RT_PROBE_FLAGS; do
+  if "$CC" "$_rt_flag" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+    RT_EXTRA="$RT_EXTRA $_rt_flag"
+  fi
+done
 echo "=== [2/6] Build libpionrt.a (-std=c11 ${RT_OPT} ${RT_EXTRA} -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror) ==="
 "$CC" -std=c11 "$RT_OPT" $RT_EXTRA -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
 if command -v strip >/dev/null 2>&1; then
