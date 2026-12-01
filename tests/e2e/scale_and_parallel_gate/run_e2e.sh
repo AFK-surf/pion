@@ -239,6 +239,41 @@ def build_xpkg_repeat_ws(root: str, n_calls: int) -> None:
     write_file(os.path.join(root, "main.pion"), "".join(app_lines))
 
 
+def build_xpkg_priv_repeat_ws(root: str, n_calls: int) -> None:
+    write_file(
+        os.path.join(root, "pion.toml"),
+        '[package]\nname = "caller_priv_rep"\nversion = "0.1.0"\n\n[dependencies]\nutil = { path = "util" }\n',
+    )
+    write_file(
+        os.path.join(root, "util", "pion.toml"),
+        '[package]\nname = "util"\nversion = "0.1.0"\n',
+    )
+    util_lines = [
+        "fn priv_leaf(a : Int) -> Option[Int] {\n"
+        "  let p1 = a + 1\n"
+        "  let p2 = p1 + 2\n"
+        "  let p3 = p2 + 3\n"
+        "  let p4 = p3 + 4\n"
+        "  let p5 = p4 + 5\n"
+        "  let p6 = p5 + 6\n"
+        "  let p7 = p6 + 7\n"
+        "  Some(p7 + 8)\n"
+        "}\n"
+        "pub fn gen_hot[T](a : Int, _tag : T) -> Int {\n"
+        "  let mut acc = a\n"
+    ]
+    for _ in range(n_calls):
+        util_lines.append("  match priv_leaf(acc) { Some(v) => acc = v, None => () }\n")
+    util_lines.append("  acc\n}\n")
+    write_file(os.path.join(root, "util", "lib.pion"), "".join(util_lines))
+    write_file(
+        os.path.join(root, "main.pion"),
+        'import "util"\n\nfn main() -> Unit {\n'
+        '  if util::gen_hot(1, 0) < 0 { panic("unreachable") }\n'
+        "}\n",
+    )
+
+
 print("=== Gate 3: Cross-package inlining & priv_methods cache scaling ===")
 ws3_n = os.path.join(TMP, "g3_n")
 ws3_4n = os.path.join(TMP, "g3_4n")
@@ -261,6 +296,17 @@ print(f"  [xpkg_repeat_cache] 300 calls to 8-stmt helper -> xpkg_scan_steps={rep
 if rep_steps <= 0 or rep_steps > 1200:
     raise AssertionError(
         f"XPKG INLINE CACHE REGRESSION: 300 repeated calls took {rep_steps} scan steps (expected 1..1200)"
+    )
+
+ws3_priv_rep = os.path.join(TMP, "g3_priv_rep")
+build_xpkg_priv_repeat_ws(ws3_priv_rep, 200)
+m3_priv_rep = os.path.join(TMP, "m3_priv_rep.jsonl")
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_priv_rep.bin"), "."], ws3_priv_rep, os.path.join(TMP, "cas3_priv_rep"), m3_priv_rep)
+priv_rep_steps = sum_metric(read_metrics(m3_priv_rep), "xpkg_scan_steps")
+print(f"  [xpkg_priv_repeat_cache] 200 calls to 8-stmt priv leaf -> xpkg_scan_steps={priv_rep_steps} (limit<=1600)")
+if priv_rep_steps <= 0 or priv_rep_steps > 1600:
+    raise AssertionError(
+        f"XPKG PRIV INLINE CACHE REGRESSION: 200 repeated calls took {priv_rep_steps} scan steps (expected 1..1600)"
     )
 
 
