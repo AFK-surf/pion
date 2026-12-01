@@ -80,6 +80,9 @@ pub struct QbeEnumLayout {
 pub struct QbeScope {
   locals : Array[QbeLocal]
   pinned_slots : Array[String]
+  /// Lazily materialized `name -> latest index in locals` index for scopes with
+  /// >= 8 locals (None = zero heap allocation for small scopes).
+  mut local_idx : Option[Map[String, Int]]
 }
 
 ///|
@@ -21024,7 +21027,7 @@ fn qbe_emit_inline_closure_call(
   g.tco_loop_lbl = ""
   g.lookup_scope_floor = 0
 
-  g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [] }]
+  g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [], local_idx: None }]
   g.lookup_scope_floor = 0
   g.loop_breaks = []
   g.loop_conts = []
@@ -21306,7 +21309,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   g.tco_loop_lbl = ""
   g.lookup_scope_floor = 0
 
-  g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [] }]
+  g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [], local_idx: None }]
   g.lookup_scope_floor = 0
   g.loop_breaks = []
   g.loop_conts = []
@@ -29433,8 +29436,51 @@ fn qbe_alloc_fn_value(
 
 ///|
 fn qbe_scope_push(g : QbeGen) -> Unit {
-  g.scopes.push(QbeScope::{ locals: [], pinned_slots: [] })
+  g.scopes.push(QbeScope::{ locals: [], pinned_slots: [], local_idx: None })
   qbe_clear_block_caches(g)
+}
+
+///|
+/// Appends `loc` to `sc.locals` and maintains `sc.local_idx` once the scope
+/// reaches 8 locals so `qbe_lookup_local` stays O(1) in large functions while
+/// small scopes pay zero Map allocation.
+fn qbe_scope_push_local(sc : QbeScope, loc : QbeLocal) -> Unit {
+  let idx = sc.locals.length()
+  sc.locals.push(loc)
+  match sc.local_idx {
+    Some(m) => m.set(loc.name, idx)
+    None =>
+      if idx >= 7 {
+        let m : Map[String, Int] = Map([])
+        let mut i = 0
+        while i <= idx {
+          m.set(sc.locals[i].name, i)
+          i = i + 1
+        }
+        sc.local_idx = Some(m)
+      }
+  }
+}
+
+///|
+/// Re-syncs `sc.local_idx` after popping entries from `sc.locals` (e.g. `SGuard`
+/// temporarily detaching guard-bound locals while emitting `else`).
+fn qbe_scope_sync_local_idx(sc : QbeScope) -> Unit {
+  match sc.local_idx {
+    Some(_) =>
+      if sc.locals.length() < 8 {
+        sc.local_idx = None
+      } else {
+        let m : Map[String, Int] = Map([])
+        let mut i = 0
+        while i < sc.locals.length() {
+          m.set(sc.locals[i].name, i)
+          i = i + 1
+        }
+        sc.local_idx = Some(m)
+      }
+    None => ()
+  }
 }
 
 ///|
@@ -29734,7 +29780,7 @@ fn qbe_define_local_ex(
     ref_slot: "",
   }
   let top = g.scopes[g.scopes.length() - 1]
-  top.locals.push(loc)
+  qbe_scope_push_local(top, loc)
   if is_mut {
     g.mut_local_slots.set(slot, true)
   }
@@ -29773,7 +29819,7 @@ fn qbe_define_cell_local(
     ref_slot: "",
   }
   let top = g.scopes[g.scopes.length() - 1]
-  top.locals.push(loc)
+  qbe_scope_push_local(top, loc)
   g.mut_local_slots.set(slot, true)
   g.block_immut_fields = Map([])
   g.w_to_l_ext = Map([])
@@ -29821,7 +29867,7 @@ fn qbe_define_fn_params(g : QbeGen, params : Array[Param], ptys : Array[Ty]) -> 
         ref_slot: preg,
       }
       let top = g.scopes[g.scopes.length() - 1]
-      top.locals.push(loc)
+      qbe_scope_push_local(top, loc)
       g.mut_local_slots.set(slot, true)
       g.block_immut_fields = Map([])
       g.w_to_l_ext = Map([])
@@ -30097,7 +30143,8 @@ fn qbe_guard_val(g : QbeGen, gs : QbeArgGuards, aa : QbeArgVal, is_mut_slot : Bo
   if is_mut_slot {
     g.mut_wb_seq = g.mut_wb_seq + 1
     let top = g.scopes[g.scopes.length() - 1]
-    top.locals.push(
+    qbe_scope_push_local(
+      top,
       QbeLocal::{
         name: "@arg_" + g.mut_wb_seq.to_string(),
         slot: aa.qv.reg,
@@ -30589,7 +30636,8 @@ fn qbe_emit_default_call_arg(
       arg_tys[j]
     }
     if qbe_param_is_mut(params, j) {
-      g.scopes[def_scope_idx].locals.push(
+      qbe_scope_push_local(
+        g.scopes[def_scope_idx],
         QbeLocal::{
           name: pname,
           slot: arg_vals[j],
@@ -31325,12 +31373,21 @@ fn qbe_lookup_local(g : QbeGen, name : String) -> Option[QbeLocal] {
   let mut si = g.scopes.length() - 1
   while si >= g.lookup_scope_floor {
     let sc = g.scopes[si]
-    let mut li = sc.locals.length() - 1
-    while li >= 0 {
-      if sc.locals[li].name == name {
-        return Some(sc.locals[li])
+    match sc.local_idx {
+      Some(m) =>
+        match m.get(name) {
+          Some(li) => return Some(sc.locals[li])
+          None => ()
+        }
+      None => {
+        let mut li = sc.locals.length() - 1
+        while li >= 0 {
+          if sc.locals[li].name == name {
+            return Some(sc.locals[li])
+          }
+          li = li - 1
+        }
       }
-      li = li - 1
     }
     si = si - 1
   }
@@ -62132,7 +62189,7 @@ fn qbe_try_emit_while_field_promoted(
   // Cold alias bailout + unpromoted slow loop
   if has_b2 {
     qbe_emit_lbl(g, l_bail)
-    qbe_release_scope_locals(g, QbeScope::{ locals: bail_locals, pinned_slots: [] })
+    qbe_release_scope_locals(g, QbeScope::{ locals: bail_locals, pinned_slots: [], local_idx: None })
     pi = 0
     while pi < prom_fields.length() {
       let pf = prom_fields[pi]
@@ -66108,6 +66165,9 @@ fn qbe_emit_stmt(
           None => break
         }
       }
+      if new_locals.length() > 0 {
+        qbe_scope_sync_local_idx(cur_sc)
+      }
       let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
       qbe_emit_lbl(g, l_else)
       qbe_scope_push(g)
@@ -66137,7 +66197,7 @@ fn qbe_emit_stmt(
       // Restore newly bound guard locals in original order into enclosing scope
       let mut ni = new_locals.length() - 1
       while ni >= 0 {
-        cur_sc.locals.push(new_locals[ni])
+        qbe_scope_push_local(cur_sc, new_locals[ni])
         ni = ni - 1
       }
       let grd_bound : Map[String, Bool] = Map([])
