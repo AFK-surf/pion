@@ -1941,10 +1941,59 @@ PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --deps --json "$PAR_WS/gamma" "
 PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$BROKEN_WS/a" "$BROKEN_WS/b" > "$TMP_DIR/par_bsib_ab.json" 2> "$TMP_DIR/par_bsib_ab.trace"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json "$BROKEN_WS/a" "$OTHER_WS/ext" > "$TMP_DIR/par_bsib_cross.json"
 PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json -p a "$BROKEN_WS/a" "$BROKEN_WS/b" > "$TMP_DIR/par_p_dedup.json" 2> "$TMP_DIR/par_p_dedup.trace"
-# 2d. Cross-workspace interleaved CLI order preservation (member+member, member+root, and -p dep)
+# 2d. CLI slot order preservation: cross-ws member+member, cross-ws member+root, single-group member+root (JSON & text), and -p dep
 PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$PAR_WS/gamma" "$OTHER_WS/ext" "$PAR_WS/alpha" > "$TMP_DIR/par_xws_order.json" 2> "$TMP_DIR/par_xws_order.trace"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json --exclude beta "$PAR_WS/gamma" "$OTHER_WS/ext" "$PAR_WS" > "$TMP_DIR/par_xws_mix.json"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json --exclude beta "$PAR_WS/gamma" "$PAR_WS" > "$TMP_DIR/par_single_mix.json"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --exclude beta "$PAR_WS/gamma" "$PAR_WS" > "$TMP_DIR/par_single_mix.txt"
 PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p a -p ext "$BROKEN_WS/b" "$OTHER_WS/ext" > "$TMP_DIR/par_xws_pdep.json"
+
+# 2d2. Text vs --json must have identical execution count & exit code on interleaved -p w/a v/x w/b
+ONCE_WS="$TMP_DIR/once_ws"
+mkdir -p "$ONCE_WS/a/src" "$ONCE_WS/b/src"
+cat > "$ONCE_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a", "b"]
+EOF
+cat > "$ONCE_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+cat > "$ONCE_WS/a/src/lib.pion" <<EOF
+extern "C" fn c_fopen(p : Ptr, m : Ptr) -> Ptr = "fopen"
+extern "C" fn c_fputc(c : Int, f : Ptr) -> Int = "fputc"
+extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"
+pub fn a_id() -> Int { 1 }
+test "a_once" {
+  let f = c_fopen("$TMP_DIR/a_once.cnt".as_cstr(), "a".as_cstr())
+  if !ptr_is_null(f) {
+    let _ = c_fputc(88, f)
+    let _ = c_fclose(f)
+  }
+}
+EOF
+cat > "$ONCE_WS/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+[dependencies]
+a = { path = "../a" }
+EOF
+cat > "$ONCE_WS/b/src/lib.pion" <<'EOF'
+import "a"
+test "b_ok" { if a::a_id() != 1 { panic() } }
+EOF
+rm -f "$TMP_DIR/a_once.cnt"
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --isolate --jobs 1 -p a "$ONCE_WS/a" "$OTHER_WS/ext" "$ONCE_WS/b" > "$TMP_DIR/par_once_txt.out" 2> "$TMP_DIR/par_once_txt.trace"
+ONCE_CNT_TXT="$(wc -c < "$TMP_DIR/a_once.cnt" | tr -d ' ')"
+rm -f "$TMP_DIR/a_once.cnt"
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --isolate --jobs 1 --json -p a "$ONCE_WS/a" "$OTHER_WS/ext" "$ONCE_WS/b" > "$TMP_DIR/par_once_json.out" 2> "$TMP_DIR/par_once_json.trace"
+ONCE_CNT_JSON="$(wc -c < "$TMP_DIR/a_once.cnt" | tr -d ' ')"
+if [ "$ONCE_CNT_TXT" != "1" ] || [ "$ONCE_CNT_JSON" != "1" ]; then
+  echo "FAIL: (i) text vs --json execution count diverged! txt=$ONCE_CNT_TXT json=$ONCE_CNT_JSON" >&2
+  exit 1
+fi
 
 # 2e. Cross-root human-readable mode preserves live test stdout
 OUT_PKG="$TMP_DIR/out_stdout_pkg"
@@ -2080,8 +2129,17 @@ assert len(xws_loads) == 2, f"expected 2 workspace loads (1 per workspace), got 
 
 d_mix = json.load(open(os.path.join(td, "par_xws_mix.json")))
 assert d_mix["ok"] is True and d_mix["packages"] == ["gamma", "ext", "core", "alpha"], d_mix
+d_smix = json.load(open(os.path.join(td, "par_single_mix.json")))
+assert d_smix["ok"] is True and d_smix["packages"] == ["gamma", "core", "alpha"], d_smix
+smix_txt = open(os.path.join(td, "par_single_mix.txt")).read()
+assert smix_txt.index("gamma::gamma_ok") < smix_txt.index("core::core_ok") < smix_txt.index("alpha::alpha_ok"), smix_txt
 d_pdep = json.load(open(os.path.join(td, "par_xws_pdep.json")))
 assert d_pdep["ok"] is True and d_pdep["packages"] == ["a", "ext"], d_pdep
+d_once = json.load(open(os.path.join(td, "par_once_json.out")))
+assert d_once["ok"] is True and d_once["packages"] == ["a"] and d_once["total"] == 1, d_once
+once_txt_loads = [l for l in open(os.path.join(td, "par_once_txt.trace")) if l.startswith("[cas-ws] load=")]
+once_json_loads = [l for l in open(os.path.join(td, "par_once_json.trace")) if l.startswith("[cas-ws] load=")]
+assert len(once_txt_loads) == 2 and len(once_json_loads) == 2, (once_txt_loads, once_json_loads)
 
 human_txt = open(os.path.join(td, "par_human_out.txt")).read()
 assert "review-marker-stdout" in human_txt, human_txt
@@ -2153,6 +2211,7 @@ if hasattr(os, "symlink") and sys.platform != "win32":
         assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
 
 # Serial fmt --jobs 1 must stop on first write error without modifying subsequent files
+# (including when arg 1 is a symlink to arg 3 across failing arg 2)
 if sys.platform != "win32":
     ff_dir = os.path.join(td, "fmt_failfast")
     os.makedirs(ff_dir, exist_ok=True)
@@ -2166,6 +2225,21 @@ if sys.platform != "win32":
     p = subprocess.run([pionc, "fmt", "--jobs", "1", long_f, next_f], capture_output=True, text=True)
     assert p.returncode != 0, (p.returncode, p.stdout, p.stderr)
     assert open(next_f).read() == dirty_src, "fmt --jobs 1 modified second file after first write error!"
+
+    if hasattr(os, "symlink"):
+        ff_sym = os.path.join(td, "fmt_failfast_sym")
+        os.makedirs(ff_sym, exist_ok=True)
+        sym_tgt = os.path.join(ff_sym, "target.pion")
+        sym_lnk = os.path.join(ff_sym, "link.pion")
+        sym_long = os.path.join(ff_sym, ("b" * 240) + ".pion")
+        with open(sym_tgt, "w") as f:
+            f.write(dirty_src)
+        with open(sym_long, "w") as f:
+            f.write(dirty_src)
+        os.symlink(sym_tgt, sym_lnk)
+        p2 = subprocess.run([pionc, "fmt", "--jobs", "1", sym_lnk, sym_long, sym_tgt], capture_output=True, text=True)
+        assert p2.returncode != 0, (p2.returncode, p2.stdout, p2.stderr)
+        assert open(sym_tgt).read() == dirty_src, "fmt --jobs 1 reordered target.pion ahead of failing arg 2!"
 PYEOF
 echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout) & parallel fmt (symlink-safe/fail-fast) -> OK"
 

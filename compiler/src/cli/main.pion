@@ -16814,6 +16814,7 @@ fn drv_exec_test_jobs(
   jobs_list : Array[DrvTestJob],
   par : Int,
   as_json : Bool,
+  print_status : Bool,
   isolate : Bool,
   active_target : String,
   release : Bool,
@@ -17587,7 +17588,7 @@ fn drv_exec_test_jobs(
       out_pkgs.push(job.label)
       out_names.push(tname)
       out_oks.push(ok)
-      if !as_json {
+      if print_status {
         let shown = if job.label.length() > 0 {
           job.label + "::" + tname
         } else {
@@ -18888,6 +18889,7 @@ fn drv_exec_wasm_test_units(
   tnames : Array[String],
   run_idx : Array[Int],
   as_json : Bool,
+  print_status : Bool,
   release : Bool,
   out_pkgs : Array[String],
   out_names : Array[String],
@@ -18968,7 +18970,7 @@ fn drv_exec_wasm_test_units(
     out_pkgs.push(label)
     out_names.push(tname)
     out_oks.push(ok)
-    if !as_json {
+    if print_status {
       let prefix = if label.length() > 0 { label + "::" } else { "" }
       if ok {
         io_println(world, "ok   " + prefix + tname)
@@ -19381,6 +19383,7 @@ fn drv_run_ws_tests_collect_loaded(
           tnames,
           run_idx,
           as_json,
+          false,
           release,
           out_pkgs,
           out_names,
@@ -20259,7 +20262,7 @@ fn drv_run_ws_tests_collect_loaded(
     si = si + 1
   }
   let t_checked = clock_now_ms(world)
-  match drv_exec_test_jobs(world, test_jobs, jobs, as_json, isolate, active_target, release, out_pkgs, out_names, out_oks, pin) {
+  match drv_exec_test_jobs(world, test_jobs, jobs, as_json, false, isolate, active_target, release, out_pkgs, out_names, out_oks, pin) {
     Err(e) => {
       drv_cas_pin_close(world, pin)
       return Err(e)
@@ -20319,15 +20322,11 @@ fn drv_dir_is_workspace_root(world : World, dir : String) -> Bool {
 /// single workspace load (restricted to those explicit members' dependency
 /// closures), parallel DAG build, and unified test worker pool while recording
 /// original CLI slot indices for O(S+P+T) order-preserving reporting.
-/// When `merge_non_adjacent` is false (human-readable mode where live test
-/// stdout streams directly), only contiguous same-workspace runs are merged so
-/// interleaved cross-workspace invocations preserve both exact CLI order and
-/// live stdout without buffering.
+/// Grouping and execution are identical in text and `--json` modes.
 fn drv_group_test_manifest_dirs(
   world : World,
   manifest_dirs : Array[String],
   coalesce_enclosing : Bool,
-  merge_non_adjacent : Bool,
 ) -> Array[DrvTestDirGroup] {
   let groups : Array[DrvTestDirGroup] = []
   let by_root_canon : Map[String, Int] = Map([])
@@ -20349,53 +20348,45 @@ fn drv_group_test_manifest_dirs(
         None => ()
       }
     }
-    let mut existing_gi = -1
-    if merge_non_adjacent {
-      match by_root_canon.get(rcanon) {
-        Some(gi) => existing_gi = gi
-        None => ()
-      }
-    } else if groups.length() > 0 && groups[groups.length() - 1].root_canon == rcanon {
-      existing_gi = groups.length() - 1
-    }
-    if existing_gi >= 0 {
-      let g = groups[existing_gi]
-      if is_full_root {
-        g.all_members = true
-        g.slot_indices.push(i)
-        g.slot_member_canons.push("")
-      } else {
-        if !g.all_members && !g.explicit_seen.contains(member_canon) {
-          g.explicit_seen.set(member_canon, true)
-          g.explicit_root_dirs.push(dir)
-          g.explicit_member_dirs.push(member_canon)
+    match by_root_canon.get(rcanon) {
+      Some(gi) => {
+        let g = groups[gi]
+        if is_full_root {
+          g.all_members = true
+          g.slot_indices.push(i)
+          g.slot_member_canons.push("")
+        } else {
+          if !g.all_members && !g.explicit_seen.contains(member_canon) {
+            g.explicit_seen.set(member_canon, true)
+            g.explicit_root_dirs.push(dir)
+            g.explicit_member_dirs.push(member_canon)
+          }
+          g.slot_indices.push(i)
+          g.slot_member_canons.push(member_canon)
         }
-        g.slot_indices.push(i)
-        g.slot_member_canons.push(member_canon)
       }
-    } else {
-      let gi = groups.length()
-      let eseen : Map[String, Bool] = Map([])
-      let eroot : Array[String] = []
-      let edirs : Array[String] = []
-      if !is_full_root {
-        eseen.set(member_canon, true)
-        eroot.push(dir)
-        edirs.push(member_canon)
-      }
-      if merge_non_adjacent {
+      None => {
+        let gi = groups.length()
+        let eseen : Map[String, Bool] = Map([])
+        let eroot : Array[String] = []
+        let edirs : Array[String] = []
+        if !is_full_root {
+          eseen.set(member_canon, true)
+          eroot.push(dir)
+          edirs.push(member_canon)
+        }
         by_root_canon.set(rcanon, gi)
+        groups.push(DrvTestDirGroup::{
+          root_dir: rdir,
+          root_canon: rcanon,
+          all_members: is_full_root,
+          explicit_root_dirs: eroot,
+          explicit_member_dirs: edirs,
+          explicit_seen: eseen,
+          slot_indices: [i],
+          slot_member_canons: [if is_full_root { "" } else { member_canon }],
+        })
       }
-      groups.push(DrvTestDirGroup::{
-        root_dir: rdir,
-        root_canon: rcanon,
-        all_members: is_full_root,
-        explicit_root_dirs: eroot,
-        explicit_member_dirs: edirs,
-        explicit_seen: eseen,
-        slot_indices: [i],
-        slot_member_canons: [if is_full_root { "" } else { member_canon }],
-      })
     }
     i = i + 1
   }
@@ -20455,89 +20446,6 @@ fn drv_validate_test_pkg_filters(
     ei = ei + 1
   }
   Ok(())
-}
-
-///|
-fn drv_run_ws_tests_loaded(
-  world : World,
-  ws : DrvWsLoad,
-  root_dir : String,
-  ws_load_ms : Int64,
-  as_json : Bool,
-  filter : String,
-  cli_libs : Array[String],
-  explicit_member_dirs : Array[String],
-  slot_indices : Array[Int],
-  slot_member_canons : Array[String],
-  only_pkgs : Array[String],
-  exclude_pkgs : Array[String],
-  no_deps : Bool,
-  jobs : Int,
-  isolate : Bool,
-  active_target : String,
-  release : Bool,
-) -> Int {
-  let tested : Array[String] = []
-  let tested_slots : Array[Int] = []
-  let pkg_test_start : Array[Int] = []
-  let pkg_test_len : Array[Int] = []
-  let out_pkgs : Array[String] = []
-  let out_names : Array[String] = []
-  let out_oks : Array[Bool] = []
-  let deps_skipped = match drv_run_ws_tests_collect_loaded(
-    world,
-    ws,
-    root_dir,
-    ws_load_ms,
-    as_json,
-    filter,
-    cli_libs,
-    explicit_member_dirs,
-    slot_indices,
-    slot_member_canons,
-    only_pkgs,
-    exclude_pkgs,
-    no_deps,
-    jobs,
-    isolate,
-    active_target,
-    release,
-    tested,
-    tested_slots,
-    pkg_test_start,
-    pkg_test_len,
-    out_pkgs,
-    out_names,
-    out_oks,
-  ) {
-    Err(msg) => return drv_test_fail(world, as_json, msg)
-    Ok(ds) => ds
-  }
-  if as_json {
-    io_println(
-      world,
-      format_workspace_test_report_json(tested, out_pkgs, out_names, out_oks, deps_skipped),
-    )
-    let mut fi = 0
-    while fi < out_oks.length() {
-      if !out_oks[fi] {
-        return 1
-      }
-      fi = fi + 1
-    }
-    0
-  } else {
-    let rc = drv_print_test_summary(world, out_oks)
-    if deps_skipped > 0 {
-      io_println(
-        world,
-        "note: skipped " +
-        deps_skipped.to_string() +
-        " local path dependency package(s); pass --deps to also test them",
-      )
-    }
-    rc
-  }
 }
 
 ///|
@@ -20614,7 +20522,6 @@ fn drv_run_tests_cmd(
       world,
       manifest_dirs,
       coalesce_enclosing,
-      as_json,
     )
     let ws_loads : Array[DrvWsLoad] = []
     let ws_load_mss : Array[Int64] = []
@@ -20656,61 +20563,6 @@ fn drv_run_tests_cmd(
       Err(msg) => return drv_test_fail(world, as_json, msg)
       Ok(_) => ()
     }
-    if groups.length() == 1 {
-      let g = groups[0]
-      let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
-      return drv_run_ws_tests_loaded(
-        world,
-        ws_loads[0],
-        g.root_dir,
-        ws_load_mss[0],
-        as_json,
-        filter,
-        cli_libs,
-        edirs,
-        g.slot_indices,
-        g.slot_member_canons,
-        only_pkgs,
-        exclude_pkgs,
-        no_deps,
-        jobs,
-        isolate,
-        active_target,
-        release,
-      )
-    }
-    if !as_json {
-      let mut overall_rc = 0
-      gi = 0
-      while gi < groups.length() {
-        let g = groups[gi]
-        let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
-        let rc = drv_run_ws_tests_loaded(
-          world,
-          ws_loads[gi],
-          g.root_dir,
-          ws_load_mss[gi],
-          false,
-          filter,
-          cli_libs,
-          edirs,
-          g.slot_indices,
-          g.slot_member_canons,
-          only_pkgs,
-          exclude_pkgs,
-          no_deps,
-          jobs,
-          isolate,
-          active_target,
-          release,
-        )
-        if rc != 0 {
-          overall_rc = rc
-        }
-        gi = gi + 1
-      }
-      return overall_rc
-    }
     let g_tested_all : Array[Array[String]] = []
     let g_slots_all : Array[Array[Int]] = []
     let g_starts_all : Array[Array[Int]] = []
@@ -20735,7 +20587,7 @@ fn drv_run_tests_cmd(
         ws_loads[gi],
         g.root_dir,
         ws_load_mss[gi],
-        true,
+        as_json,
         filter,
         cli_libs,
         edirs,
@@ -20756,7 +20608,7 @@ fn drv_run_tests_cmd(
         gn,
         gok,
       ) {
-        Err(msg) => return drv_test_fail(world, true, msg)
+        Err(msg) => return drv_test_fail(world, as_json, msg)
         Ok(ds) => total_deps_skipped = total_deps_skipped + ds
       }
       g_tested_all.push(gt)
@@ -20768,7 +20620,8 @@ fn drv_run_tests_cmd(
       g_oks_all.push(gok)
       gi = gi + 1
     }
-    // O(S + P + T) reassembly in original CLI target slot order across workspaces.
+    // Single unified O(S + P + T) reassembly in original CLI target slot order
+    // for both single-group and multi-group runs, and both JSON and text output.
     let n_slots = manifest_dirs.length()
     let slot_gs : Array[Array[Int]] = []
     let slot_ps : Array[Array[Int]] = []
@@ -20793,6 +20646,7 @@ fn drv_run_tests_cmd(
       }
       gi = gi + 1
     }
+    let is_wasm = drv_target_is_wasm(active_target)
     let all_tested : Array[String] = []
     let all_pkgs : Array[String] = []
     let all_names : Array[String] = []
@@ -20813,33 +20667,56 @@ fn drv_run_tests_cmd(
         let gok = g_oks_all[gidx]
         let mut k = start
         while k < end {
-          all_pkgs.push(gp[k])
-          all_names.push(gn[k])
-          all_oks.push(gok[k])
+          let pkg = gp[k]
+          let tname = gn[k]
+          let ok = gok[k]
+          all_pkgs.push(pkg)
+          all_names.push(tname)
+          all_oks.push(ok)
+          if !as_json {
+            let shown = if pkg.length() > 0 { pkg + "::" + tname } else { tname }
+            if is_wasm {
+              io_println(world, (if ok { "ok   " } else { "FAIL " }) + shown)
+            } else {
+              io_println(world, "test " + shown + " ... " + (if ok { "ok" } else { "FAILED" }))
+            }
+          }
           k = k + 1
         }
         bi = bi + 1
       }
       si = si + 1
     }
-    io_println(
-      world,
-      format_workspace_test_report_json(
-        all_tested,
-        all_pkgs,
-        all_names,
-        all_oks,
-        total_deps_skipped,
-      ),
-    )
-    let mut fi = 0
-    while fi < all_oks.length() {
-      if !all_oks[fi] {
-        return 1
+    if as_json {
+      io_println(
+        world,
+        format_workspace_test_report_json(
+          all_tested,
+          all_pkgs,
+          all_names,
+          all_oks,
+          total_deps_skipped,
+        ),
+      )
+      let mut fi = 0
+      while fi < all_oks.length() {
+        if !all_oks[fi] {
+          return 1
+        }
+        fi = fi + 1
       }
-      fi = fi + 1
+      return 0
     }
-    return 0
+    let rc = drv_print_test_summary(world, all_oks)
+    if total_deps_skipped > 0 {
+      io_println(
+        world,
+        "note: skipped " +
+        total_deps_skipped.to_string() +
+        " local path dependency package(s); pass --deps to also test them",
+      )
+    }
+    return rc
   }
   if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
@@ -20883,6 +20760,7 @@ fn drv_run_tests_cmd(
         tnames,
         run_idx,
         as_json,
+        !as_json,
         release,
         out_pkgs,
         out_names,
@@ -20956,6 +20834,7 @@ fn drv_run_tests_cmd(
       test_jobs,
       jobs,
       as_json,
+      !as_json,
       isolate,
       active_target,
       release,
@@ -21104,77 +20983,94 @@ fn drv_run_fmt_cmd(
     }
     t = t + 1
   }
-  // Group paths that resolve to the same physical file (e.g. a symlink and its
-  // target) into a single ordered bucket so one worker processes them in CLI
-  // order without racing or replacing symlinks, matching --jobs 1 exactly.
-  let bucket_paths : Array[Array[String]] = []
-  let bucket_idxs : Array[Array[Int]] = []
-  let phys_to_bucket : Map[String, Int] = Map([])
   let n = files.length()
-  let mut i = 0
-  while i < n {
-    let p = files[i]
-    let phys = drv_cstub_canon_path(world, p)
-    match phys_to_bucket.get(phys) {
-      Some(bi) => {
-        bucket_paths[bi].push(p)
-        bucket_idxs[bi].push(i)
-      }
-      None => {
-        phys_to_bucket.set(phys, bucket_paths.length())
-        bucket_paths.push([p])
-        bucket_idxs.push([i])
-      }
-    }
-    i = i + 1
-  }
-  let tasks : Array[DrvFileTask] = []
-  let mut bi = 0
-  while bi < bucket_paths.length() {
-    tasks.push(
-      DrvFileTask::FmtBucket(
-        bucket_paths[bi].to_imm(),
-        bucket_idxs[bi].to_imm(),
-        check_only,
-      ),
-    )
-    bi = bi + 1
-  }
   let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-  let task_outs = drv_parallel_file_tasks(world, tasks, eff_jobs)
-  let statuses : Array[Int] = []
-  let errs : Array[String] = []
-  let mut k = 0
-  while k < n {
-    statuses.push(0)
-    errs.push("")
-    k = k + 1
-  }
-  let mut oi = 0
-  while oi < task_outs.length() {
-    let fres = task_outs[oi].fmt_results
-    let mut ri = 0
-    while ri < fres.length() {
-      let item = fres[ri]
-      if item.idx >= 0 && item.idx < n {
-        statuses[item.idx] = item.status
-        errs[item.idx] = item.err
-      }
-      ri = ri + 1
-    }
-    oi = oi + 1
-  }
   let unformatted : Array[String] = []
-  i = 0
-  while i < n {
-    if statuses[i] == 2 {
-      io_eprintln(world, errs[i])
-      return 1
+  if n <= 1 || eff_jobs <= 1 {
+    // Single-worker path preserves exact input order and stops immediately on
+    // the first read/write error without touching subsequent files.
+    let mut i = 0
+    while i < n {
+      let item = drv_fmt_one_file(world, files[i], i, check_only)
+      if item.status == 2 {
+        io_eprintln(world, item.err)
+        return 1
+      }
+      if item.status == 1 {
+        unformatted.push(files[i])
+      }
+      i = i + 1
     }
-    if statuses[i] == 1 {
-      unformatted.push(files[i])
+  } else {
+    // Group paths that resolve to the same physical file (e.g. a symlink and its
+    // target) into a single ordered bucket so one worker processes them in CLI
+    // order without racing or replacing symlinks, matching --jobs 1 exactly.
+    let bucket_paths : Array[Array[String]] = []
+    let bucket_idxs : Array[Array[Int]] = []
+    let phys_to_bucket : Map[String, Int] = Map([])
+    let mut i = 0
+    while i < n {
+      let p = files[i]
+      let phys = drv_cstub_canon_path(world, p)
+      match phys_to_bucket.get(phys) {
+        Some(bi) => {
+          bucket_paths[bi].push(p)
+          bucket_idxs[bi].push(i)
+        }
+        None => {
+          phys_to_bucket.set(phys, bucket_paths.length())
+          bucket_paths.push([p])
+          bucket_idxs.push([i])
+        }
+      }
+      i = i + 1
     }
-    i = i + 1
+    let tasks : Array[DrvFileTask] = []
+    let mut bi = 0
+    while bi < bucket_paths.length() {
+      tasks.push(
+        DrvFileTask::FmtBucket(
+          bucket_paths[bi].to_imm(),
+          bucket_idxs[bi].to_imm(),
+          check_only,
+        ),
+      )
+      bi = bi + 1
+    }
+    let task_outs = drv_parallel_file_tasks(world, tasks, eff_jobs)
+    let statuses : Array[Int] = []
+    let errs : Array[String] = []
+    let mut k = 0
+    while k < n {
+      statuses.push(0)
+      errs.push("")
+      k = k + 1
+    }
+    let mut oi = 0
+    while oi < task_outs.length() {
+      let fres = task_outs[oi].fmt_results
+      let mut ri = 0
+      while ri < fres.length() {
+        let item = fres[ri]
+        if item.idx >= 0 && item.idx < n {
+          statuses[item.idx] = item.status
+          errs[item.idx] = item.err
+        }
+        ri = ri + 1
+      }
+      oi = oi + 1
+    }
+    i = 0
+    while i < n {
+      if statuses[i] == 2 {
+        io_eprintln(world, errs[i])
+        return 1
+      }
+      if statuses[i] == 1 {
+        unformatted.push(files[i])
+      }
+      i = i + 1
+    }
   }
   if check_only {
     if as_json {
