@@ -5338,6 +5338,116 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
     printf("[PASS] mt_poll_wakeup_and_tcp_half_close (cross-thread wakeup + TCP FIN half-close)\n");
 }
 
+static void test_w3_rt_refactors(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+
+    /* 1. pion_arr_reverse with flat POD stride > 64 bytes (80 B elements) */
+    {
+        void *a = pion_arr_new(0, 80);
+        for (int i = 0; i < 5; i++) {
+            uint8_t *slot = (uint8_t *)pion_arr_push_flat_grow(a);
+            for (int k = 0; k < 80; k++) slot[k] = (uint8_t)(i * 31 + k);
+            ((PionArray *)a)->len++;
+        }
+        pion_arr_reverse(a);
+        const uint8_t *base = (const uint8_t *)((PionArray *)a)->data;
+        for (int i = 0; i < 5; i++) {
+            int orig = 4 - i;
+            for (int k = 0; k < 80; k++) {
+                assert(base[i * 80 + k] == (uint8_t)(orig * 31 + k));
+            }
+        }
+        pion_rc_dec(a);
+    }
+
+    /* 2. pion_poll_wait with 4-byte compact Array[Int] (elem_stride == 4) merging READ|WRITE */
+    {
+        int32_t pfd = pion_poll_create(w);
+        assert(pfd >= 0);
+        int64_t packed = pion_poll_wakeup_open(w);
+        assert(packed >= 0);
+        int32_t rfd = (int32_t)((packed >> 32) & 0x7FFFFFFF);
+        int32_t wfd = (int32_t)(packed & 0x7FFFFFFF);
+        assert(pion_poll_wakeup_signal(w, wfd) == 1);
+        assert(pion_poll_ctl(w, pfd, 1, rfd, 3) == 1);
+        void *fds4 = pion_arr_new(0, 4);
+        void *evs4 = pion_arr_new(0, 4);
+        int32_t n = pion_poll_wait(w, pfd, fds4, evs4, 16, 1000);
+        assert(n == 1);
+        assert(pion_arr_len(fds4) == 1 && pion_arr_len(evs4) == 1);
+        assert(pion_arr_get(fds4, 0) == (int64_t)rfd);
+        assert((pion_arr_get(evs4, 0) & 1) != 0);
+#if defined(__APPLE__)
+        /* macOS socketpair is simultaneously readable & writable; verify kqueue merges both filters */
+        assert((pion_arr_get(evs4, 0) & 3) == 3);
+        /* Aliased output arrays (out_fds == out_events) must produce [rfd, mask] without corruption */
+        void *both4 = pion_arr_new(0, 4);
+        assert(pion_poll_wait(w, pfd, both4, both4, 16, 1000) == 1);
+        assert(pion_arr_len(both4) == 2);
+        assert(pion_arr_get(both4, 0) == (int64_t)rfd);
+        assert((pion_arr_get(both4, 1) & 3) == 3);
+        pion_rc_dec(both4);
+#endif
+        assert(pion_poll_wakeup_drain(w, rfd) >= 1);
+        assert(pion_poll_ctl(w, pfd, 3, rfd, 0) == 1);
+        pion_poll_wakeup_close(w, rfd, wfd);
+        pion_poll_close(w, pfd);
+        pion_rc_dec(fds4);
+        pion_rc_dec(evs4);
+    }
+
+    /* 3. pion_world_exec_capture / _bytes across multiple PionStrBuf growths (12288 B) */
+    {
+        void *args = pion_arr_new(3, 1);
+        void *sh = pion_str_from_cstr(PION_TEST_SH, -1);
+        void *dash_c = pion_str_from_cstr("-c", -1);
+        void *cmd = pion_str_from_cstr(
+            "s=0123456789abcdef; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; printf '%s%s%s' \"$s\" \"$s\" \"$s\"",
+            -1);
+        pion_arr_push(args, (int64_t)(uintptr_t)sh);
+        pion_arr_push(args, (int64_t)(uintptr_t)dash_c);
+        pion_arr_push(args, (int64_t)(uintptr_t)cmd);
+        int32_t rc = -1;
+        void *out_s = pion_world_exec_capture(w, args, &rc);
+        assert(rc == 0);
+        assert(pion_str_len(out_s) == 12288);
+        assert(pion_str_byte_at(out_s, 0) == '0');
+        assert(pion_str_byte_at(out_s, 4095) == 'f');
+        assert(pion_str_byte_at(out_s, 4096) == '0');
+        assert(pion_str_byte_at(out_s, 12287) == 'f');
+        assert(((PionString *)out_s)->data[12288] == '\0');
+        pion_rc_dec(out_s);
+
+        rc = -1;
+        void *out_b = pion_world_exec_capture_bytes(w, args, &rc);
+        assert(rc == 0);
+        assert(pion_bytes_len(out_b) == 12288);
+        assert(pion_bytes_get(out_b, 0) == '0');
+        assert(pion_bytes_get(out_b, 12287) == 'f');
+        pion_rc_dec(out_b);
+
+        /* Short 1-byte capture must return tight backing capacity (not an 8 KiB scratch buffer) */
+        void *cmd1 = pion_str_from_cstr("printf x", -1);
+        pion_arr_set(args, 2, (int64_t)(uintptr_t)cmd1);
+        rc = -1;
+        void *out_b1 = pion_world_exec_capture_bytes(w, args, &rc);
+        assert(rc == 0);
+        assert(pion_bytes_len(out_b1) == 1);
+        assert(pion_bytes_get(out_b1, 0) == 'x');
+        assert(((PionBytes *)out_b1)->cap == 1);
+        pion_rc_dec(out_b1);
+        pion_rc_dec(cmd1);
+
+        pion_rc_dec(sh);
+        pion_rc_dec(dash_c);
+        pion_rc_dec(cmd);
+        pion_rc_dec(args);
+    }
+
+    pion_rc_dec(w);
+    printf("[PASS] w3_rt_refactors (flat-stride reverse, 4B Array[Int] poll merge, 12 KiB exec capture)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -5401,6 +5511,7 @@ int main(int argc, char **argv) {
     test_mt_chan_try_and_timeout();
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
+    test_w3_rt_refactors(argc, argv);
 
     if (run_bench) {
         run_slab_bench();
