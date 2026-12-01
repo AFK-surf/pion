@@ -16,7 +16,9 @@ pub struct Parser {
   mut pending_gt_span : Span
   bin_is_paren : Array[Bool]
   bin_lhs : Array[Expr]
-  bin_op : Array[Token]
+  bin_op_is_pipe : Array[Bool]
+  bin_op_raw : Array[String]
+  bin_op_span : Array[Span]
   bin_min_prec : Array[Int]
 }
 
@@ -33,7 +35,9 @@ fn parser_new(tokens : Array[Token], diags : Array[Diagnostic]) -> Parser {
     pending_gt_span: span_empty(),
     bin_is_paren: [],
     bin_lhs: [],
-    bin_op: [],
+    bin_op_is_pipe: [],
+    bin_op_raw: [],
+    bin_op_span: [],
     bin_min_prec: [],
   }
 }
@@ -57,6 +61,33 @@ fn p_peek_kind(p : Parser) -> TokenKind {
 }
 
 ///|
+fn p_peek_span(p : Parser) -> Span {
+  if p.pos < p.tokens.length() {
+    p.tokens[p.pos].span
+  } else {
+    p.tokens[p.tokens.length() - 1].span
+  }
+}
+
+///|
+fn p_peek_nl(p : Parser) -> Bool {
+  if p.pos < p.tokens.length() {
+    p.tokens[p.pos].newline_before
+  } else {
+    p.tokens[p.tokens.length() - 1].newline_before
+  }
+}
+
+///|
+fn p_peek_raw(p : Parser) -> String {
+  if p.pos < p.tokens.length() {
+    p.tokens[p.pos].raw
+  } else {
+    p.tokens[p.tokens.length() - 1].raw
+  }
+}
+
+///|
 fn p_peek_at(p : Parser, offset : Int) -> Token {
   let idx = p.pos + offset
   if idx >= 0 && idx < p.tokens.length() {
@@ -64,6 +95,42 @@ fn p_peek_at(p : Parser, offset : Int) -> Token {
   } else {
     p.tokens[p.tokens.length() - 1]
   }
+}
+
+///|
+fn p_peek_kind_at(p : Parser, offset : Int) -> TokenKind {
+  let idx = p.pos + offset
+  if idx >= 0 && idx < p.tokens.length() {
+    p.tokens[idx].kind
+  } else {
+    p.tokens[p.tokens.length() - 1].kind
+  }
+}
+
+///|
+fn p_peek_nl_at(p : Parser, offset : Int) -> Bool {
+  let idx = p.pos + offset
+  if idx >= 0 && idx < p.tokens.length() {
+    p.tokens[idx].newline_before
+  } else {
+    p.tokens[p.tokens.length() - 1].newline_before
+  }
+}
+
+///|
+fn p_skip(p : Parser) -> Unit {
+  if p.pos < p.tokens.length() - 1 {
+    p.pos = p.pos + 1
+  }
+}
+
+///|
+fn p_advance_span(p : Parser) -> Span {
+  let sp = p_peek_span(p)
+  if p.pos < p.tokens.length() - 1 {
+    p.pos = p.pos + 1
+  }
+  sp
 }
 
 ///|
@@ -120,7 +187,7 @@ fn p_skip_semis(p : Parser) -> Unit {
   while true {
     match p_peek_kind(p) {
       Semi => {
-        let _ = p_advance(p)
+        p_skip(p)
       }
       _ => break
     }
@@ -134,7 +201,7 @@ fn p_sync_top(p : Parser) -> Unit {
       KwPub | KwFn | KwStruct | KwEnum | KwVal | KwLet | KwType | KwImport | KwExtern | KwTrait | KwImpl =>
         break
       _ => {
-        let _ = p_advance(p)
+        p_skip(p)
       }
     }
   }
@@ -143,34 +210,32 @@ fn p_sync_top(p : Parser) -> Unit {
 ///|
 fn p_sync_stmt(p : Parser) -> Unit {
   while !p_is_eof(p) {
-    let tok = p_peek(p)
-    if tok.newline_before {
+    if p_peek_nl(p) {
       break
     }
-    match tok.kind {
+    match p_peek_kind(p) {
       RBrace | Semi => break
-      _ => {
-        let _ = p_advance(p)
-      }
+      _ => p_skip(p)
     }
   }
 }
 
 ///|
 fn p_expect_ident(p : Parser, what : String) -> String {
-  let tok = p_peek(p)
-  match tok.kind {
+  match p_peek_kind(p) {
     Ident(name) => {
-      let _ = p_advance(p)
+      p_skip(p)
       name
     }
     _ => {
+      let sp = p_peek_span(p)
+      let raw = p_peek_raw(p)
       p_err(
         p,
-        tok.span,
-        "expected " + what + ", found `" + tok.raw + "`",
+        sp,
+        "expected " + what + ", found `" + raw + "`",
         what,
-        tok.raw,
+        raw,
         "provide a valid " + what,
       )
       "<error>"
@@ -182,7 +247,7 @@ fn p_expect_ident(p : Parser, what : String) -> String {
 fn p_match_kind_lbrace(p : Parser) -> Bool {
   match p_peek_kind(p) {
     LBrace => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -193,7 +258,7 @@ fn p_match_kind_lbrace(p : Parser) -> Bool {
 fn p_match_kind_rbrace(p : Parser) -> Bool {
   match p_peek_kind(p) {
     RBrace => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -204,7 +269,7 @@ fn p_match_kind_rbrace(p : Parser) -> Bool {
 fn p_match_kind_lparen(p : Parser) -> Bool {
   match p_peek_kind(p) {
     LParen => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -215,7 +280,7 @@ fn p_match_kind_lparen(p : Parser) -> Bool {
 fn p_match_kind_rparen(p : Parser) -> Bool {
   match p_peek_kind(p) {
     RParen => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -226,7 +291,7 @@ fn p_match_kind_rparen(p : Parser) -> Bool {
 fn p_match_kind_lbracket(p : Parser) -> Bool {
   match p_peek_kind(p) {
     LBracket => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -237,7 +302,7 @@ fn p_match_kind_lbracket(p : Parser) -> Bool {
 fn p_match_kind_rbracket(p : Parser) -> Bool {
   match p_peek_kind(p) {
     RBracket => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -248,7 +313,7 @@ fn p_match_kind_rbracket(p : Parser) -> Bool {
 fn p_match_kind_comma(p : Parser) -> Bool {
   match p_peek_kind(p) {
     Comma => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -259,7 +324,7 @@ fn p_match_kind_comma(p : Parser) -> Bool {
 fn p_match_kind_colon(p : Parser) -> Bool {
   match p_peek_kind(p) {
     Colon => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -270,7 +335,7 @@ fn p_match_kind_colon(p : Parser) -> Bool {
 fn p_match_kind_coloncolon(p : Parser) -> Bool {
   match p_peek_kind(p) {
     ColonColon => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -281,7 +346,7 @@ fn p_match_kind_coloncolon(p : Parser) -> Bool {
 fn p_match_kind_arrow(p : Parser) -> Bool {
   match p_peek_kind(p) {
     Arrow => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -292,7 +357,7 @@ fn p_match_kind_arrow(p : Parser) -> Bool {
 fn p_match_kind_fatarrow(p : Parser) -> Bool {
   match p_peek_kind(p) {
     FatArrow => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -303,7 +368,7 @@ fn p_match_kind_fatarrow(p : Parser) -> Bool {
 fn p_match_kind_eq(p : Parser) -> Bool {
   match p_peek_kind(p) {
     Eq => {
-      let _ = p_advance(p)
+      p_skip(p)
       true
     }
     _ => false
@@ -377,9 +442,9 @@ fn p_match_angle_close(p : Parser) -> Option[Span] {
     return Some(p.pending_gt_span)
   }
   match p_peek_kind(p) {
-    Gt => Some(p_advance(p).span)
+    Gt => Some(p_advance_span(p))
     GtGt => {
-      let sp = p_advance(p).span
+      let sp = p_advance_span(p)
       p.pending_gt = true
       p.pending_gt_span = span_new(sp.file, sp.line, sp.col + 1)
       Some(sp)
@@ -390,26 +455,24 @@ fn p_match_angle_close(p : Parser) -> Option[Span] {
 
 ///|
 fn p_looks_like_angle_type_args(p : Parser) -> Bool {
-  let lt_tok = p_peek(p)
-  if lt_tok.newline_before {
+  if p_peek_nl(p) {
     return false
   }
-  match lt_tok.kind {
+  match p_peek_kind(p) {
     Lt => ()
     _ => return false
   }
   // Require the first token inside `<...>` to be a type-like start (uppercase
   // ident, pkg::Type, or `(`) so `x as Int < y` never triggers a false positive.
-  let first = p_peek_at(p, 1)
-  if first.newline_before {
+  if p_peek_nl_at(p, 1) {
     return false
   }
-  let valid_first = match first.kind {
+  let valid_first = match p_peek_kind_at(p, 1) {
     Ident(s) =>
       if is_upper_start(s) {
         true
       } else {
-        match p_peek_at(p, 2).kind {
+        match p_peek_kind_at(p, 2) {
           ColonColon => true
           _ => false
         }
@@ -424,11 +487,10 @@ fn p_looks_like_angle_type_args(p : Parser) -> Bool {
   let mut depth = 1
   let mut saw_token = false
   while depth > 0 && off < 64 {
-    let t = p_peek_at(p, off)
-    if t.newline_before {
+    if p_peek_nl_at(p, off) {
       return false
     }
-    match t.kind {
+    match p_peek_kind_at(p, off) {
       Lt => {
         depth = depth + 1
         if depth > 8 {
@@ -458,12 +520,12 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
   if !p_match_kind_lbracket(p) {
     match p_peek_kind(p) {
       Lt => {
-        let lt_sp = p_advance(p).span
+        let lt_sp = p_advance_span(p)
         let mut gt_sp = span_empty()
         while !p_is_eof(p) {
           match p_peek_kind(p) {
             Gt => {
-              gt_sp = p_advance(p).span
+              gt_sp = p_advance_span(p)
               break
             }
             _ => {
@@ -471,7 +533,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
               params.push(name)
               if !p_match_kind_comma(p) {
                 match p_peek_kind(p) {
-                  Gt => gt_sp = p_advance(p).span
+                  Gt => gt_sp = p_advance_span(p)
                   _ => ()
                 }
                 break
@@ -522,7 +584,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       RBracket => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
@@ -550,10 +612,10 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
 
 ///|
 fn p_parse_type_expr(p : Parser) -> TypeExpr {
-  let tok = p_peek(p)
-  match tok.kind {
+  let tok_span = p_peek_span(p)
+  match p_peek_kind(p) {
     LParen => {
-      let _ = p_advance(p)
+      p_skip(p)
       let elems : Array[TypeExpr] = []
       if !p_match_kind_rparen(p) {
         while !p_is_eof(p) {
@@ -564,7 +626,7 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
           }
           match p_peek_kind(p) {
             RParen => {
-              let _ = p_advance(p)
+              p_skip(p)
               break
             }
             _ => ()
@@ -573,29 +635,29 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
       }
       if p_match_kind_arrow(p) {
         let ret = p_parse_type_expr(p)
-        TyFn(elems, ret, tok.span)
+        TyFn(elems, ret, tok_span)
       } else if elems.length() == 1 {
         elems[0]
       } else {
-        TyTuple(elems, tok.span)
+        TyTuple(elems, tok_span)
       }
     }
     Ident(name) => {
       if name == "dyn" {
-        match p_peek_at(p, 1).kind {
+        match p_peek_kind_at(p, 1) {
           Ident(_) => {
-            let _ = p_advance(p)
+            p_skip(p)
             let mut tname = p_expect_ident(p, "trait name after `dyn`")
             if p_match_kind_coloncolon(p) {
               let mem = p_expect_ident(p, "trait name after `::`")
               tname = tname + "::" + mem
             }
-            return TyDynTrait(tname, tok.span)
+            return TyDynTrait(tname, tok_span)
           }
           _ => ()
         }
       }
-      let _ = p_advance(p)
+      p_skip(p)
       let mut full_name = name
       if p_match_kind_coloncolon(p) {
         let mem = p_expect_ident(p, "type name after `::`")
@@ -606,7 +668,7 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
         while !p_is_eof(p) {
           match p_peek_kind(p) {
             RBracket => {
-              let _ = p_advance(p)
+              p_skip(p)
               break
             }
             _ => {
@@ -629,7 +691,7 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
           }
         }
       } else if p_looks_like_angle_type_args(p) {
-        let lt_sp = p_advance(p).span
+        let lt_sp = p_advance_span(p)
         let mut gt_sp = span_empty()
         while !p_is_eof(p) {
           match p_match_angle_close(p) {
@@ -687,20 +749,20 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
           )
         }
       }
-      TyName(full_name, args, tok.span)
+      TyName(full_name, args, tok_span)
     }
     Amp => {
-      let _ = p_advance(p)
+      p_skip(p)
       let is_mut = match p_peek_kind(p) {
         KwMut => {
-          let _ = p_advance(p)
+          p_skip(p)
           true
         }
         _ => false
       }
       p_err_code(
         p,
-        tok.span,
+        tok_span,
         "E_HABIT_RUST_REF",
         "Pion has no Rust-style reference types (`&T` / `&mut T`); pass values directly or use `mut param : T` for in-out parameters",
         "type expression (or `mut param : T`)",
@@ -714,15 +776,16 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
       p_parse_type_expr(p)
     }
     _ => {
+      let raw = p_peek_raw(p)
       p_err(
         p,
-        tok.span,
-        "expected type, found `" + tok.raw + "`",
+        tok_span,
+        "expected type, found `" + raw + "`",
         "type expression",
-        tok.raw,
+        raw,
         "write a valid type name",
       )
-      TyMissing(tok.span)
+      TyMissing(tok_span)
     }
   }
 }
@@ -735,7 +798,7 @@ fn p_parse_struct_decl(
   derive_eq : Bool,
   start_span : Span,
 ) -> Decl {
-  let _ = p_advance(p) // consume 'struct'
+  p_skip(p) // consume 'struct'
   let name = p_expect_ident(p, "struct name")
   let tparams = p_parse_type_params(p)
   p_expect_lbrace(p)
@@ -746,16 +809,16 @@ fn p_parse_struct_decl(
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        end_span = p_advance(p).span
+        end_span = p_advance_span(p)
         break
       }
       _ => {
-        let fspan = p_peek(p).span
+        let fspan = p_peek_span(p)
         // `pub` on a field is accepted for MoonBit compatibility: the fields of a
         // `pub struct` are always visible to importers unless marked `priv`.
         match p_peek_kind(p) {
           KwPub => {
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => ()
         }
@@ -763,11 +826,11 @@ fn p_parse_struct_decl(
         match p_peek_kind(p) {
           Ident(s) =>
             if s == "priv" {
-              match p_peek_at(p, 1).kind {
+              match p_peek_kind_at(p, 1) {
                 Colon => ()
                 _ => {
                   is_priv = true
-                  let _ = p_advance(p)
+                  p_skip(p)
                 }
               }
             }
@@ -777,7 +840,7 @@ fn p_parse_struct_decl(
         match p_peek_kind(p) {
           KwMut => {
             is_mut = true
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => ()
         }
@@ -808,7 +871,7 @@ fn p_parse_struct_decl(
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   DStruct(StructDecl::{
@@ -830,7 +893,7 @@ fn p_parse_enum_decl(
   derive_eq : Bool,
   start_span : Span,
 ) -> Decl {
-  let _ = p_advance(p) // consume 'enum'
+  p_skip(p) // consume 'enum'
   let name = p_expect_ident(p, "enum name")
   let tparams = p_parse_type_params(p)
   p_expect_lbrace(p)
@@ -841,11 +904,11 @@ fn p_parse_enum_decl(
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        end_span = p_advance(p).span
+        end_span = p_advance_span(p)
         break
       }
       _ => {
-        let vspan = p_peek(p).span
+        let vspan = p_peek_span(p)
         let vname = p_expect_ident(p, "variant name")
         let vfields : Array[TypeExpr] = []
         if p_match_kind_lparen(p) {
@@ -853,7 +916,7 @@ fn p_parse_enum_decl(
             let inner_before = p.pos
             match p_peek_kind(p) {
               RParen => {
-                let _ = p_advance(p)
+                p_skip(p)
                 break
               }
               _ => {
@@ -865,7 +928,7 @@ fn p_parse_enum_decl(
               }
             }
             if p.pos == inner_before {
-              let _ = p_advance(p)
+              p_skip(p)
             }
           }
         }
@@ -879,7 +942,7 @@ fn p_parse_enum_decl(
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   DEnum(EnumDecl::{
@@ -901,21 +964,21 @@ fn p_parse_params(p : Parser) -> Array[Param] {
     let before_pos = p.pos
     match p_peek_kind(p) {
       RParen => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
-        let pspan = p_peek(p).span
+        let pspan = p_peek_span(p)
         let mut is_mut = false
         let mut is_into = false
         match p_peek_kind(p) {
           KwMut => {
             is_mut = true
-            let _ = p_advance(p)
+            p_skip(p)
             let next_is_into_mod = match p_peek_kind(p) {
               Ident(s) =>
                 if s == "into" {
-                  match p_peek_at(p, 1).kind {
+                  match p_peek_kind_at(p, 1) {
                     Ident(_) => true
                     _ => false
                   }
@@ -925,8 +988,8 @@ fn p_parse_params(p : Parser) -> Array[Param] {
               _ => false
             }
             if next_is_into_mod {
-              let isp = p_peek(p).span
-              let _ = p_advance(p)
+              let isp = p_peek_span(p)
+              p_skip(p)
               is_into = true
               p_err(
                 p,
@@ -940,18 +1003,18 @@ fn p_parse_params(p : Parser) -> Array[Param] {
           }
           Ident(s) =>
             if s == "into" {
-              let next_is_mod = match p_peek_at(p, 1).kind {
+              let next_is_mod = match p_peek_kind_at(p, 1) {
                 Ident(_) | KwMut => true
                 _ => false
               }
               if next_is_mod {
                 is_into = true
-                let _ = p_advance(p)
+                p_skip(p)
                 match p_peek_kind(p) {
                   KwMut => {
-                    let msp = p_peek(p).span
+                    let msp = p_peek_span(p)
                     is_mut = true
-                    let _ = p_advance(p)
+                    p_skip(p)
                     p_err(
                       p,
                       msp,
@@ -970,11 +1033,11 @@ fn p_parse_params(p : Parser) -> Array[Param] {
         let pname = p_expect_ident(p, "parameter name")
         let label_kind = match p_peek_kind(p) {
           Tilde => {
-            let _ = p_advance(p)
+            p_skip(p)
             1
           }
           Question => {
-            let _ = p_advance(p)
+            p_skip(p)
             2
           }
           _ => 0
@@ -986,7 +1049,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
         }
         let default_expr : Option[Expr] = match p_peek_kind(p) {
           Eq => {
-            let _ = p_advance(p)
+            p_skip(p)
             Some(p_parse_expr(p))
           }
           _ => None
@@ -1029,7 +1092,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   params
@@ -1048,12 +1111,12 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
   if !p_match_kind_lbracket(p) {
     match p_peek_kind(p) {
       Lt => {
-        let lt_sp = p_advance(p).span
+        let lt_sp = p_advance_span(p)
         let mut gt_sp = span_empty()
         while !p_is_eof(p) {
           match p_peek_kind(p) {
             Gt => {
-              gt_sp = p_advance(p).span
+              gt_sp = p_advance_span(p)
               break
             }
             _ => {
@@ -1070,7 +1133,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
                   trs.push(tname)
                   match p_peek_kind(p) {
                     Plus => {
-                      let _ = p_advance(p)
+                      p_skip(p)
                     }
                     _ => break
                   }
@@ -1081,7 +1144,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
               }
               if !p_match_kind_comma(p) {
                 match p_peek_kind(p) {
-                  Gt => gt_sp = p_advance(p).span
+                  Gt => gt_sp = p_advance_span(p)
                   _ => ()
                 }
                 break
@@ -1132,7 +1195,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       RBracket => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
@@ -1149,7 +1212,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
             trs.push(tname)
             match p_peek_kind(p) {
               Plus => {
-                let _ = p_advance(p)
+                p_skip(p)
               }
               _ => break
             }
@@ -1185,7 +1248,7 @@ fn p_parse_fn_decl(
   attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
-  let _ = p_advance(p) // consume 'fn'
+  p_skip(p) // consume 'fn'
   let mut tp = p_parse_fn_type_params(p)
   let first = p_expect_ident(p, "function name")
   let mut recv_ty = ""
@@ -1197,12 +1260,12 @@ fn p_parse_fn_decl(
   if tp.names.length() == 0 {
     tp = p_parse_fn_type_params(p)
   }
-  let lparen_span = p_peek(p).span
+  let lparen_span = p_peek_span(p)
   let params = p_parse_params(p)
   let ret_ty = if p_match_kind_arrow(p) {
     p_parse_type_expr(p)
   } else {
-    TyMissing(p_peek(p).span)
+    TyMissing(p_peek_span(p))
   }
   let body = p_parse_block_stmts(p)
   DFn(FnDecl::{
@@ -1238,12 +1301,12 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
     let before_pos = p.pos
     match p_peek_kind(p) {
       RParen => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       Ellipsis => {
-        let esp = p_peek(p).span
-        let _ = p_advance(p)
+        let esp = p_peek_span(p)
+        p_skip(p)
         if vararg_from >= 0 {
           p_err(
             p,
@@ -1271,7 +1334,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
         }
       }
       _ => {
-        let pspan = p_peek(p).span
+        let pspan = p_peek_span(p)
         match p_peek_kind(p) {
           KwMut => {
             p_err(
@@ -1282,11 +1345,11 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
               "mut",
               "remove `mut`: C ABI parameters are passed by value",
             )
-            let _ = p_advance(p)
+            p_skip(p)
           }
           Ident(s) =>
             if s == "into" {
-              let next_is_mod = match p_peek_at(p, 1).kind {
+              let next_is_mod = match p_peek_kind_at(p, 1) {
                 Ident(_) | KwMut => true
                 _ => false
               }
@@ -1299,7 +1362,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
                   "into",
                   "remove `into`: C ABI parameters do not perform implicit conversions",
                 )
-                let _ = p_advance(p)
+                p_skip(p)
               }
             }
           _ => ()
@@ -1326,7 +1389,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   ParsedExternParams::{ params: params, vararg_from: vararg_from }
@@ -1334,11 +1397,11 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
 
 ///|
 fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
-  let _ = p_advance(p) // consume 'extern'
+  p_skip(p) // consume 'extern'
   let abi_tok = p_peek(p)
   let abi = match abi_tok.kind {
     StringLit(s) => {
-      let _ = p_advance(p)
+      p_skip(p)
       if s != "C" {
         p_err(
           p,
@@ -1365,7 +1428,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
   }
   match p_peek_kind(p) {
     KwFn => {
-      let _ = p_advance(p)
+      p_skip(p)
     }
     _ => {
       let t = p_peek(p)
@@ -1384,14 +1447,14 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
   let ret_ty = if p_match_kind_arrow(p) {
     p_parse_type_expr(p)
   } else {
-    TyMissing(p_peek(p).span)
+    TyMissing(p_peek_span(p))
   }
   let mut c_symbol = name
   if p_match_kind_eq(p) {
     let sym_tok = p_peek(p)
     match sym_tok.kind {
       StringLit(s) => {
-        let _ = p_advance(p)
+        p_skip(p)
         c_symbol = s
       }
       _ =>
@@ -1413,7 +1476,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
       if eparams.vararg_from >= 0 {
         p_err(
           p,
-          p_peek(p).span,
+          p_peek_span(p),
           "exported `extern \"C\" fn` with body cannot be variadic (`...`)",
           "fixed parameters",
           "...",
@@ -1440,7 +1503,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
 
 ///|
 fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
-  let _ = p_advance(p) // consume 'trait'
+  p_skip(p) // consume 'trait'
   let name = p_expect_ident(p, "trait name")
   p_expect_lbrace(p)
   let methods : Array[TraitMethodDecl] = []
@@ -1449,14 +1512,14 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
-        let mspan = p_peek(p).span
+        let mspan = p_peek_span(p)
         match p_peek_kind(p) {
           KwFn => {
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => ()
         }
@@ -1465,7 +1528,7 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
         let mret = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {
-          TyMissing(p_peek(p).span)
+          TyMissing(p_peek_span(p))
         }
         methods.push(TraitMethodDecl::{
           name: mname,
@@ -1477,7 +1540,7 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   DTrait(TraitDecl::{
@@ -1495,7 +1558,7 @@ fn p_parse_impl_decl(
   impl_verify : Bool,
   start_span : Span,
 ) -> Decl {
-  let _ = p_advance(p) // consume 'impl'
+  p_skip(p) // consume 'impl'
   let tp = p_parse_fn_type_params(p)
   let mut trait_name = p_expect_ident(p, "trait name")
   if p_match_kind_coloncolon(p) {
@@ -1504,7 +1567,7 @@ fn p_parse_impl_decl(
   }
   match p_peek_kind(p) {
     KwFor => {
-      let _ = p_advance(p)
+      p_skip(p)
     }
     _ => {
       let t = p_peek(p)
@@ -1528,7 +1591,7 @@ fn p_parse_impl_decl(
     while !p_is_eof(p) {
       match p_peek_kind(p) {
         RBracket => {
-          let _ = p_advance(p)
+          p_skip(p)
           break
         }
         _ => {
@@ -1558,21 +1621,21 @@ fn p_parse_impl_decl(
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
         let m_attrs = p_parse_decl_attrs(p)
-        let mspan = p_peek(p).span
+        let mspan = p_peek_span(p)
         match p_peek_kind(p) {
           KwPub => {
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => ()
         }
         match p_peek_kind(p) {
           KwFn => {
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => {
             let t = p_peek(p)
@@ -1588,12 +1651,12 @@ fn p_parse_impl_decl(
         }
         let mname = p_expect_ident(p, "impl method name")
         let mtp = p_parse_fn_type_params(p)
-        let mlp_span = p_peek(p).span
+        let mlp_span = p_peek_span(p)
         let mparams = p_parse_params(p)
         let mret = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {
-          TyMissing(p_peek(p).span)
+          TyMissing(p_peek_span(p))
         }
         let mbody = p_parse_block_stmts(p)
         methods.push(FnDecl::{
@@ -1616,7 +1679,7 @@ fn p_parse_impl_decl(
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   DImpl(ImplDecl::{
@@ -1634,7 +1697,7 @@ fn p_parse_impl_decl(
 
 ///|
 fn p_parse_const_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
-  let _ = p_advance(p) // consume 'let'
+  p_skip(p) // consume 'let'
   let name = p_expect_ident(p, "constant name")
   let cty = if p_match_kind_colon(p) {
     p_parse_type_expr(p)
@@ -1670,7 +1733,7 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
@@ -1679,7 +1742,7 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
         stmts.push(st)
         p_skip_semis(p)
         if p.pos == prev_pos {
-          let _ = p_advance(p)
+          p_skip(p)
         }
       }
     }
@@ -1689,18 +1752,19 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
 
 ///|
 fn p_parse_stmt(p : Parser) -> Stmt {
-  let tok = p_peek(p)
-  match tok.kind {
+  let tok_span = p_peek_span(p)
+  let tok_kind = p_peek_kind(p)
+  match tok_kind {
     KwLet => {
-      let _ = p_advance(p)
+      p_skip(p)
       match p_peek_kind(p) {
         LParen => {
-          let _ = p_advance(p)
+          p_skip(p)
           let names : Array[String] = []
           while !p_is_eof(p) {
             match p_peek_kind(p) {
               RParen => {
-                let _ = p_advance(p)
+                p_skip(p)
                 break
               }
               _ => {
@@ -1716,7 +1780,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           let vty = if p_match_kind_colon(p) {
             p_parse_type_expr(p)
           } else {
-            TyMissing(tok.span)
+            TyMissing(tok_span)
           }
           if !p_match_kind_eq(p) {
             let t2 = p_peek(p)
@@ -1729,10 +1793,10 @@ fn p_parse_stmt(p : Parser) -> Stmt {
               "initialize tuple bindings with `= <expr>`",
             )
             p_sync_stmt(p)
-            return SLetTuple(names, vty, EUnit(tok.span), tok.span)
+            return SLetTuple(names, vty, EUnit(tok_span), tok_span)
           }
           let init = p_parse_expr(p)
-          return SLetTuple(names, vty, init, tok.span)
+          return SLetTuple(names, vty, init, tok_span)
         }
         _ => ()
       }
@@ -1740,7 +1804,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       match p_peek_kind(p) {
         KwMut => {
           is_mut = true
-          let _ = p_advance(p)
+          p_skip(p)
         }
         _ => ()
       }
@@ -1748,7 +1812,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       let vty = if p_match_kind_colon(p) {
         p_parse_type_expr(p)
       } else {
-        TyMissing(tok.span)
+        TyMissing(tok_span)
       }
       if !p_match_kind_eq(p) {
         let t2 = p_peek(p)
@@ -1761,17 +1825,17 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           "initialize `" + name + "` with `= <expr>`",
         )
         p_sync_stmt(p)
-        return SLet(name, is_mut, vty, EUnit(tok.span), tok.span)
+        return SLet(name, is_mut, vty, EUnit(tok_span), tok_span)
       }
       let init = p_parse_expr(p)
-      SLet(name, is_mut, vty, init, tok.span)
+      SLet(name, is_mut, vty, init, tok_span)
     }
     KwGuard => {
-      let _ = p_advance(p)
+      p_skip(p)
       let cond = p_parse_expr(p)
       match p_peek_kind(p) {
         KwElse => {
-          let _ = p_advance(p)
+          p_skip(p)
         }
         _ => {
           let t2 = p_peek(p)
@@ -1786,23 +1850,23 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         }
       }
       let else_body = p_parse_block_stmts(p)
-      SGuard(cond, else_body, tok.span)
+      SGuard(cond, else_body, tok_span)
     }
     KwWhile => {
-      let _ = p_advance(p)
+      p_skip(p)
       let cond = p_parse_cond_expr(p)
       let body = p_parse_block_stmts(p)
-      SWhile(cond, body, tok.span)
+      SWhile(cond, body, tok_span)
     }
     KwFor => {
-      let _ = p_advance(p)
+      p_skip(p)
       let is_for_idx_in = match p_peek_kind(p) {
         Ident(_) =>
-          match p_peek_at(p, 1).kind {
+          match p_peek_kind_at(p, 1) {
             Comma =>
-              match p_peek_at(p, 2).kind {
+              match p_peek_kind_at(p, 2) {
                 Ident(_) =>
-                  match p_peek_at(p, 3).kind {
+                  match p_peek_kind_at(p, 3) {
                     KwIn => true
                     _ => false
                   }
@@ -1814,7 +1878,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       }
       let is_for_in = match p_peek_kind(p) {
         Ident(_) =>
-          match p_peek_at(p, 1).kind {
+          match p_peek_kind_at(p, 1) {
             KwIn => true
             _ => false
           }
@@ -1822,15 +1886,15 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       }
       if is_for_idx_in {
         let idx_name = p_expect_ident(p, "index variable")
-        let _ = p_advance(p) // consume ','
+        p_skip(p) // consume ','
         let var_name = p_expect_ident(p, "loop variable")
-        let _ = p_advance(p) // consume 'in'
+        p_skip(p) // consume 'in'
         let iter_expr = p_parse_expr(p)
         let body = p_parse_block_stmts(p)
-        SForIn(idx_name, var_name, iter_expr, body, tok.span)
+        SForIn(idx_name, var_name, iter_expr, body, tok_span)
       } else if is_for_in {
         let var_name = p_expect_ident(p, "loop variable")
-        let _ = p_advance(p) // consume 'in'
+        p_skip(p) // consume 'in'
         let first_expr = p_parse_expr(p)
         let range_mode = match p_peek_kind(p) {
           DotDot | DotDotLt => 1
@@ -1838,13 +1902,13 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           _ => 0
         }
         if range_mode > 0 {
-          let _ = p_advance(p) // consume '..', '..<', or '..='
+          p_skip(p) // consume '..', '..<', or '..='
           let end_expr = p_parse_expr(p)
           let body = p_parse_block_stmts(p)
-          SForRange(var_name, first_expr, end_expr, range_mode == 2, body, tok.span)
+          SForRange(var_name, first_expr, end_expr, range_mode == 2, body, tok_span)
         } else {
           let body = p_parse_block_stmts(p)
-          SForIn("", var_name, first_expr, body, tok.span)
+          SForIn("", var_name, first_expr, body, tok_span)
         }
       } else {
         let init_stmt = p_parse_for_init_stmt(p)
@@ -1853,39 +1917,38 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         p_skip_semis(p)
         let step_stmt = p_parse_for_clause_stmt(p)
         let body = p_parse_block_stmts(p)
-        SFor(init_stmt, cond, step_stmt, body, tok.span)
+        SFor(init_stmt, cond, step_stmt, body, tok_span)
       }
     }
     KwReturn => {
-      let _ = p_advance(p)
-      let next = p_peek(p)
-      let is_term = match next.kind {
+      p_skip(p)
+      let is_term = match p_peek_kind(p) {
         RBrace | Semi | Eof => true
         _ => false
       }
-      let no_expr = next.newline_before || is_term
+      let no_expr = p_peek_nl(p) || is_term
       if no_expr {
-        SReturn(None, tok.span)
+        SReturn(None, tok_span)
       } else {
         let e = p_parse_expr(p)
-        SReturn(Some(e), tok.span)
+        SReturn(Some(e), tok_span)
       }
     }
     KwBreak => {
-      let _ = p_advance(p)
-      SBreak(tok.span)
+      p_skip(p)
+      SBreak(tok_span)
     }
     KwContinue => {
-      let _ = p_advance(p)
-      SContinue(tok.span)
+      p_skip(p)
+      SContinue(tok_span)
     }
     KwDebugAssert => {
-      let _ = p_advance(p)
+      p_skip(p)
       p_expect_lparen(p)
       let cond = p_parse_expr(p)
       let msg = if p_match_kind_comma(p) {
         match p_peek_kind(p) {
-          RParen => EString("assertion failed", tok.span)
+          RParen => EString("assertion failed", tok_span)
           _ => {
             let m = p_parse_expr(p)
             let _ = p_match_kind_comma(p)
@@ -1893,91 +1956,92 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           }
         }
       } else {
-        EString("assertion failed", tok.span)
+        EString("assertion failed", tok_span)
       }
       p_expect_rparen(p)
-      SDebugAssert(cond, msg, tok.span)
+      SDebugAssert(cond, msg, tok_span)
     }
     _ => {
-      match tok.kind {
+      match tok_kind {
         Ident(kw) => {
-          let next1 = p_peek_at(p, 1)
           if kw == "bench_loop" {
-            let next1_is_lbrace = match next1.kind {
-              LBrace => !next1.newline_before
+            let next1_is_lbrace = match p_peek_kind_at(p, 1) {
+              LBrace => !p_peek_nl_at(p, 1)
               _ => false
             }
             if next1_is_lbrace {
-              let _ = p_advance(p)
+              p_skip(p)
               let body = p_parse_block_stmts(p)
-              return SBenchLoop(body, tok.span)
+              return SBenchLoop(body, tok_span)
             }
           }
-          let next1_is_ident = match next1.kind {
-            Ident(_) => !next1.newline_before
-            _ => false
-          }
-          if kw == "const" && next1_is_ident {
-            let _ = p_advance(p)
-            p_err_code(
-              p,
-              tok.span,
-              "E_HABIT_JS_CONST",
-              "Pion uses `let` (not `const`) for immutable bindings",
-              "`let`",
-              "`const`",
-              "replace `const` with `let`",
-            )
-            p_add_edit(
-              p,
-              text_edit_replace(
-                tok.span.file,
-                tok.span.line,
-                tok.span.col,
-                tok.span.line,
-                tok.span.col + 5,
-                "let",
-                "machine",
-              ),
-            )
-            let name = p_expect_ident(p, "variable name")
-            let vty = if p_match_kind_colon(p) {
-              p_parse_type_expr(p)
-            } else {
-              TyMissing(tok.span)
+          if kw == "const" || kw == "function" {
+            let next1_is_ident = match p_peek_kind_at(p, 1) {
+              Ident(_) => !p_peek_nl_at(p, 1)
+              _ => false
             }
-            if !p_match_kind_eq(p) {
+            if kw == "const" && next1_is_ident {
+              p_skip(p)
+              p_err_code(
+                p,
+                tok_span,
+                "E_HABIT_JS_CONST",
+                "Pion uses `let` (not `const`) for immutable bindings",
+                "`let`",
+                "`const`",
+                "replace `const` with `let`",
+              )
+              p_add_edit(
+                p,
+                text_edit_replace(
+                  tok_span.file,
+                  tok_span.line,
+                  tok_span.col,
+                  tok_span.line,
+                  tok_span.col + 5,
+                  "let",
+                  "machine",
+                ),
+              )
+              let name = p_expect_ident(p, "variable name")
+              let vty = if p_match_kind_colon(p) {
+                p_parse_type_expr(p)
+              } else {
+                TyMissing(tok_span)
+              }
+              if !p_match_kind_eq(p) {
+                p_sync_stmt(p)
+                return SLet(name, false, vty, EUnit(tok_span), tok_span)
+              }
+              let init = p_parse_expr(p)
+              return SLet(name, false, vty, init, tok_span)
+            }
+            if kw == "function" && next1_is_ident {
+              p_skip(p)
+              p_err_code(
+                p,
+                tok_span,
+                "E_HABIT_JS_FUNCTION",
+                "Pion uses `fn` (not `function`) to declare functions",
+                "`fn`",
+                "`function`",
+                "replace `function` with `fn`",
+              )
+              p_add_edit(
+                p,
+                text_edit_replace(
+                  tok_span.file,
+                  tok_span.line,
+                  tok_span.col,
+                  tok_span.line,
+                  tok_span.col + 8,
+                  "fn",
+                  "machine",
+                ),
+              )
               p_sync_stmt(p)
-              return SLet(name, false, vty, EUnit(tok.span), tok.span)
+              return SExpr(EUnit(tok_span), tok_span)
             }
-            let init = p_parse_expr(p)
-            return SLet(name, false, vty, init, tok.span)
-          }
-          if kw == "function" && next1_is_ident {
-            let _ = p_advance(p)
-            p_err_code(
-              p,
-              tok.span,
-              "E_HABIT_JS_FUNCTION",
-              "Pion uses `fn` (not `function`) to declare functions",
-              "`fn`",
-              "`function`",
-              "replace `function` with `fn`",
-            )
-            p_add_edit(
-              p,
-              text_edit_replace(
-                tok.span.file,
-                tok.span.line,
-                tok.span.col,
-                tok.span.line,
-                tok.span.col + 8,
-                "fn",
-                "machine",
-              ),
-            )
-            p_sync_stmt(p)
-            return SExpr(EUnit(tok.span), tok.span)
           }
         }
         _ => ()
@@ -1985,14 +2049,14 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       let lhs = p_parse_expr(p)
       if p_match_kind_eq(p) {
         let rhs = p_parse_expr(p)
-        SAssign(lhs, rhs, tok.span)
+        SAssign(lhs, rhs, tok_span)
       } else {
         let cop = p_match_compound_assign_op(p)
         if cop != "" {
           let rhs = p_parse_expr(p)
-          SCompoundAssign(cop, lhs, rhs, tok.span)
+          SCompoundAssign(cop, lhs, rhs, tok_span)
         } else {
-          SExpr(lhs, tok.span)
+          SExpr(lhs, tok_span)
         }
       }
     }
@@ -2015,16 +2079,16 @@ fn p_match_compound_assign_op(p : Parser) -> String {
     _ => ""
   }
   if op != "" {
-    let _ = p_advance(p)
+    p_skip(p)
   }
   op
 }
 
 ///|
 fn p_parse_for_init_stmt(p : Parser) -> Stmt {
-  let tok = p_peek(p)
+  let tok_kind = p_peek_kind(p)
   let stmt = p_parse_for_clause_stmt(p)
-  match (tok.kind, stmt) {
+  match (tok_kind, stmt) {
     (Ident(_), SAssign(EIdent(name, id_sp), rhs, _)) =>
       SLet(name, true, TyMissing(id_sp), rhs, id_sp)
     _ => stmt
@@ -2033,21 +2097,21 @@ fn p_parse_for_init_stmt(p : Parser) -> Stmt {
 
 ///|
 fn p_parse_for_clause_stmt(p : Parser) -> Stmt {
-  let tok = p_peek(p)
-  match tok.kind {
+  let tok_span = p_peek_span(p)
+  match p_peek_kind(p) {
     KwLet => p_parse_stmt(p)
     _ => {
       let lhs = p_parse_expr(p)
       if p_match_kind_eq(p) {
         let rhs = p_parse_expr(p)
-        SAssign(lhs, rhs, tok.span)
+        SAssign(lhs, rhs, tok_span)
       } else {
         let cop = p_match_compound_assign_op(p)
         if cop != "" {
           let rhs = p_parse_expr(p)
-          SCompoundAssign(cop, lhs, rhs, tok.span)
+          SCompoundAssign(cop, lhs, rhs, tok_span)
         } else {
-          SExpr(lhs, tok.span)
+          SExpr(lhs, tok_span)
         }
       }
     }
@@ -2081,10 +2145,12 @@ fn p_parse_expr(p : Parser) -> Expr {
 fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
   // Explicit stack for iterative binary-op & parenthesized sub-expression parsing
   // so 4,000+ deep left-chained or right-nested `1 + (1 + (...))` never overflows the stack.
-  // Reuse per-Parser stacks from `base_depth` to avoid 4 Array + 1 EUnit allocs per expression.
+  // Reuse per-Parser flat stacks from `base_depth` without boxing `Token` values.
   let f_is_paren = p.bin_is_paren
   let f_lhs = p.bin_lhs
-  let f_op = p.bin_op
+  let f_op_is_pipe = p.bin_op_is_pipe
+  let f_op_raw = p.bin_op_raw
+  let f_op_span = p.bin_op_span
   let f_min_prec = p.bin_min_prec
   let base_depth = f_is_paren.length()
   let mut cur_min_prec = init_min_prec
@@ -2093,7 +2159,7 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
     _ => false
   }
   let mut lhs = if first_is_lparen {
-    EUnit(p_peek(p).span)
+    EUnit(p_peek_span(p))
   } else {
     p_parse_unary_expr(p)
   }
@@ -2104,15 +2170,17 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
       let mut pushed_paren = false
       match p_peek_kind(p) {
         LParen => {
-          let next_rparen = match p_peek_at(p, 1).kind {
+          let next_rparen = match p_peek_kind_at(p, 1) {
             RParen => true
             _ => false
           }
           if !next_rparen && !p_looks_like_arrow_fn(p) {
-            let ltok = p_advance(p)
+            let lspan = p_advance_span(p)
             f_is_paren.push(true)
-            f_lhs.push(EUnit(ltok.span))
-            f_op.push(ltok)
+            f_lhs.push(EUnit(lspan))
+            f_op_is_pipe.push(false)
+            f_op_raw.push("")
+            f_op_span.push(lspan)
             f_min_prec.push(cur_min_prec)
             cur_min_prec = 1
             pushed_paren = true
@@ -2126,22 +2194,22 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
       lhs = p_parse_unary_expr(p)
       need_operand = false
     }
-    let tok = p_peek(p)
+    let kind = p_peek_kind(p)
     // Handle `expr as Type` at high precedence and `expr is Pattern` at comparison precedence
     let mut handled_kw = false
-    match tok.kind {
+    match kind {
       KwAs =>
         if cur_min_prec <= 12 {
-          let _ = p_advance(p)
+          let sp = p_advance_span(p)
           let target = p_parse_type_expr(p)
-          lhs = EAs(lhs, target, tok.span)
+          lhs = EAs(lhs, target, sp)
           handled_kw = true
         }
       KwIs =>
         if cur_min_prec <= 7 {
-          let _ = p_advance(p)
+          let sp = p_advance_span(p)
           let pat = p_parse_pattern(p)
-          lhs = EIs(lhs, pat, tok.span)
+          lhs = EIs(lhs, pat, sp)
           handled_kw = true
         }
       _ => ()
@@ -2149,14 +2217,14 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
     if handled_kw {
       continue
     }
-    let prec = bin_prec(tok.kind)
+    let prec = bin_prec(kind)
     let mut take_bin = prec > 0 && prec >= cur_min_prec
     // Avoid treating a leading unary `-` or JSX `<Tag` / `<>` / `</` on a new line as binary op
-    if take_bin && tok.newline_before {
-      match tok.kind {
+    if take_bin && p_peek_nl(p) {
+      match kind {
         Minus => take_bin = false
         Lt =>
-          match p_peek_at(p, 1).kind {
+          match p_peek_kind_at(p, 1) {
             Ident(_) | Gt | Slash => take_bin = false
             _ => ()
           }
@@ -2164,10 +2232,17 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
       }
     }
     if take_bin {
-      let op_tok = p_advance(p)
+      let op_is_pipe = match kind {
+        PipeGt => true
+        _ => false
+      }
+      let op_raw = p_peek_raw(p)
+      let op_span = p_advance_span(p)
       f_is_paren.push(false)
       f_lhs.push(lhs)
-      f_op.push(op_tok)
+      f_op_is_pipe.push(op_is_pipe)
+      f_op_raw.push(op_raw)
+      f_op_span.push(op_span)
       f_min_prec.push(cur_min_prec)
       cur_min_prec = prec + 1
       need_operand = true
@@ -2180,11 +2255,15 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
     let idx = f_is_paren.length() - 1
     let is_paren = f_is_paren[idx]
     let saved_lhs = f_lhs[idx]
-    let op_tok = f_op[idx]
+    let op_is_pipe = f_op_is_pipe[idx]
+    let op_raw = f_op_raw[idx]
+    let op_span = f_op_span[idx]
     let saved_min_prec = f_min_prec[idx]
     let _ = f_is_paren.pop()
     let _ = f_lhs.pop()
-    let _ = f_op.pop()
+    let _ = f_op_is_pipe.pop()
+    let _ = f_op_raw.pop()
+    let _ = f_op_span.pop()
     let _ = f_min_prec.pop()
     cur_min_prec = saved_min_prec
     if is_paren {
@@ -2193,7 +2272,7 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
         while !p_is_eof(p) {
           match p_peek_kind(p) {
             RParen => {
-              let _ = p_advance(p)
+              p_skip(p)
               break
             }
             _ => {
@@ -2205,28 +2284,26 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
             }
           }
         }
-        lhs = ETuple(elems, op_tok.span)
+        lhs = ETuple(elems, op_span)
       } else {
         p_expect_rparen(p)
       }
       lhs = p_parse_postfix_tail(p, lhs)
-    } else {
-      match op_tok.kind {
-        PipeGt =>
-          match lhs {
-            ECall(callee, args, sp) => {
-              let new_args : Array[Expr] = [saved_lhs]
-              let mut ai = 0
-              while ai < args.length() {
-                new_args.push(args[ai])
-                ai = ai + 1
-              }
-              lhs = ECall(callee, new_args, sp)
-            }
-            _ => lhs = ECall(lhs, [saved_lhs], op_tok.span)
+    } else if op_is_pipe {
+      match lhs {
+        ECall(callee, args, sp) => {
+          let new_args : Array[Expr] = [saved_lhs]
+          let mut ai = 0
+          while ai < args.length() {
+            new_args.push(args[ai])
+            ai = ai + 1
           }
-        _ => lhs = EBinary(op_tok.raw, saved_lhs, lhs, op_tok.span)
+          lhs = ECall(callee, new_args, sp)
+        }
+        _ => lhs = ECall(lhs, [saved_lhs], op_span)
       }
+    } else {
+      lhs = EBinary(op_raw, saved_lhs, lhs, op_span)
     }
   }
   lhs
@@ -2234,37 +2311,36 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
 
 ///|
 fn p_parse_unary_expr(p : Parser) -> Expr {
-  let tok = p_peek(p)
-  match tok.kind {
+  match p_peek_kind(p) {
     Minus => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       let inner = p_parse_unary_expr(p)
-      EUnary("-", inner, tok.span)
+      EUnary("-", inner, sp)
     }
     Bang => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       let inner = p_parse_unary_expr(p)
-      EUnary("!", inner, tok.span)
+      EUnary("!", inner, sp)
     }
     KwMove => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       if p_match_kind_lparen(p) {
         let inner = p_parse_expr(p)
         p_expect_rparen(p)
-        EMove(inner, tok.span)
+        EMove(inner, sp)
       } else {
         let inner = p_parse_unary_expr(p)
-        EMove(inner, tok.span)
+        EMove(inner, sp)
       }
     }
     Amp => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       match p_peek_kind(p) {
         KwMut => {
-          let _ = p_advance(p)
+          p_skip(p)
           p_err_code(
             p,
-            tok.span,
+            sp,
             "E_HABIT_RUST_REF",
             "Pion has no `&mut` borrow expression; pass in-out arguments as `mut x`",
             "`mut <place>`",
@@ -2274,22 +2350,22 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
           p_add_edit(
             p,
             text_edit_replace(
-              tok.span.file,
-              tok.span.line,
-              tok.span.col,
-              tok.span.line,
-              tok.span.col + 1,
+              sp.file,
+              sp.line,
+              sp.col,
+              sp.line,
+              sp.col + 1,
               "",
               "machine",
             ),
           )
           let inner = p_parse_unary_expr(p)
-          EMutArg(inner, tok.span)
+          EMutArg(inner, sp)
         }
         _ => {
           p_err_code(
             p,
-            tok.span,
+            sp,
             "E_HABIT_RUST_REF",
             "Pion has no `&` borrow expression; pass values directly or use `mut x` for in-out parameters",
             "plain expression or `mut <place>`",
@@ -2299,11 +2375,11 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
           p_add_edit(
             p,
             text_edit_replace(
-              tok.span.file,
-              tok.span.line,
-              tok.span.col,
-              tok.span.line,
-              tok.span.col + 1,
+              sp.file,
+              sp.line,
+              sp.col,
+              sp.line,
+              sp.col + 1,
               "",
               "maybe",
             ),
@@ -2321,55 +2397,53 @@ fn p_parse_arg_list(p : Parser) -> Array[Expr] {
   let args : Array[Expr] = []
   p_expect_lparen(p)
   while !p_is_eof(p) {
-    match p_peek_kind(p) {
+    let cur_kind = p_peek_kind(p)
+    match cur_kind {
       RParen => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
-        let cur = p_peek(p)
-        let parsed_named = match cur.kind {
-          Ident(arg_name) => {
-            let next1 = p_peek_at(p, 1)
-            match next1.kind {
+        let parsed_named = match cur_kind {
+          Ident(arg_name) =>
+            match p_peek_kind_at(p, 1) {
               Eq => {
-                let _ = p_advance(p)
-                let _ = p_advance(p)
+                let sp = p_advance_span(p)
+                p_skip(p)
                 let arg_val = p_parse_expr(p)
-                args.push(ENamedArg(arg_name, false, arg_val, cur.span))
+                args.push(ENamedArg(arg_name, false, arg_val, sp))
                 true
               }
               Tilde => {
-                let _ = p_advance(p)
-                let _ = p_advance(p)
+                let sp = p_advance_span(p)
+                p_skip(p)
                 args.push(
-                  ENamedArg(arg_name, false, EIdent(arg_name, cur.span), cur.span),
+                  ENamedArg(arg_name, false, EIdent(arg_name, sp), sp),
                 )
                 true
               }
               Question =>
-                match p_peek_at(p, 2).kind {
+                match p_peek_kind_at(p, 2) {
                   Eq => {
-                    let _ = p_advance(p)
-                    let _ = p_advance(p)
-                    let _ = p_advance(p)
+                    let sp = p_advance_span(p)
+                    p_skip(p)
+                    p_skip(p)
                     let arg_val = p_parse_expr(p)
-                    args.push(ENamedArg(arg_name, true, arg_val, cur.span))
+                    args.push(ENamedArg(arg_name, true, arg_val, sp))
                     true
                   }
                   _ => false
                 }
               _ => false
             }
-          }
           _ => false
         }
         if !parsed_named {
-          match cur.kind {
+          match cur_kind {
             KwMut => {
-              let _ = p_advance(p)
+              let sp = p_advance_span(p)
               let inner = p_parse_expr(p)
-              args.push(EMutArg(inner, cur.span))
+              args.push(EMutArg(inner, sp))
             }
             _ => args.push(p_parse_expr(p))
           }
@@ -2392,12 +2466,11 @@ fn p_parse_postfix_expr(p : Parser) -> Expr {
 ///|
 fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
   let mut expr = init_expr
-  while !p_is_eof(p) {
-    let tok = p_peek(p)
-    match tok.kind {
+  while true {
+    match p_peek_kind(p) {
       Dot => {
-        if tok.newline_before {
-          match p_peek_at(p, 1).kind {
+        if p_peek_nl(p) {
+          match p_peek_kind_at(p, 1) {
             Ident(m) =>
               if is_upper_start(m) {
                 break
@@ -2405,61 +2478,60 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
             _ => ()
           }
         }
-        let _ = p_advance(p)
+        let sp = p_advance_span(p)
         match p_peek_kind(p) {
           IntLit(idx_str) => {
-            let _ = p_advance(p)
-            expr = EField(expr, idx_str, tok.span)
+            p_skip(p)
+            expr = EField(expr, idx_str, sp)
           }
           _ => {
             let mem = p_expect_ident(p, "field or method name")
-            let next = p_peek(p)
-            let next_lparen = match next.kind {
+            let next_lparen = match p_peek_kind(p) {
               LParen => true
               _ => false
             }
-            let is_call = !next.newline_before && next_lparen
+            let is_call = next_lparen && !p_peek_nl(p)
             if is_call {
               let args = p_parse_arg_list(p)
-              expr = EMethodCall(expr, mem, args, tok.span)
+              expr = EMethodCall(expr, mem, args, sp)
             } else {
-              expr = EField(expr, mem, tok.span)
+              expr = EField(expr, mem, sp)
             }
           }
         }
       }
       LParen => {
-        if tok.newline_before {
+        if p_peek_nl(p) {
           break
         }
+        let sp = p_peek_span(p)
         let args = p_parse_arg_list(p)
-        expr = ECall(expr, args, tok.span)
+        expr = ECall(expr, args, sp)
       }
       LBracket => {
-        if tok.newline_before {
+        if p_peek_nl(p) {
           break
         }
-        let _ = p_advance(p)
+        let sp = p_advance_span(p)
         let idx = p_parse_expr(p)
         if !p_match_kind_rbracket(p) {
-          let t2 = p_peek(p)
           p_err(
             p,
-            t2.span,
+            p_peek_span(p),
             "expected `]` after index expression",
             "`]`",
-            t2.raw,
+            p_peek_raw(p),
             "close index with `]`",
           )
         }
-        expr = EIndex(expr, idx, tok.span)
+        expr = EIndex(expr, idx, sp)
       }
       Question => {
-        if tok.newline_before {
+        if p_peek_nl(p) {
           break
         }
-        let _ = p_advance(p)
-        expr = ETry(expr, tok.span)
+        let sp = p_advance_span(p)
+        expr = ETry(expr, sp)
       }
       _ => break
     }
@@ -2479,7 +2551,7 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
   let mut spread : Option[Expr] = None
   match p_peek_kind(p) {
     DotDot => {
-      let _ = p_advance(p)
+      p_skip(p)
       let base = p_parse_expr(p)
       spread = Some(base)
       let _ = p_match_kind_comma(p)
@@ -2491,11 +2563,11 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
     let before_pos = p.pos
     match p_peek_kind(p) {
       RBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
-        let fspan = p_peek(p).span
+        let fspan = p_peek_span(p)
         let fname = p_expect_ident(p, "field name")
         let fval = if p_match_kind_colon(p) {
           p_parse_expr(p)
@@ -2510,7 +2582,7 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
       }
     }
     if p.pos == before_pos {
-      let _ = p_advance(p)
+      p_skip(p)
     }
   }
   StructLitParsed::{ spread: spread, fields: fields }
@@ -2518,10 +2590,10 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
 
 ///|
 fn p_looks_like_struct_lit(p : Parser) -> Bool {
-  match p_peek_at(p, 1).kind {
+  match p_peek_kind_at(p, 1) {
     DotDot => true
     Ident(_) =>
-      match p_peek_at(p, 2).kind {
+      match p_peek_kind_at(p, 2) {
         Colon => true
         _ => false
       }
@@ -2534,7 +2606,7 @@ fn p_looks_like_struct_lit(p : Parser) -> Bool {
 fn p_parse_cond_expr(p : Parser) -> Expr {
   match p_peek_kind(p) {
     KwLet => {
-      let let_tok = p_advance(p)
+      let let_span = p_advance_span(p)
       let pat = p_parse_pattern(p)
       if !p_match_kind_eq(p) {
         let eq_tok = p_peek(p)
@@ -2553,7 +2625,7 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
       while true {
         match p_peek_kind(p) {
           PipeGt => {
-            let op_tok = p_advance(p)
+            let op_span = p_advance_span(p)
             let rhs = p_parse_bin_expr(p, 4)
             match rhs {
               ECall(callee, args, sp) => {
@@ -2565,24 +2637,24 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
                 }
                 scrut = ECall(callee, new_args, sp)
               }
-              _ => scrut = ECall(rhs, [scrut], op_tok.span)
+              _ => scrut = ECall(rhs, [scrut], op_span)
             }
           }
           _ => break
         }
       }
-      let mut lhs = EIs(scrut, pat, let_tok.span)
+      let mut lhs = EIs(scrut, pat, let_span)
       while true {
         match p_peek_kind(p) {
           AmpAmp => {
-            let op_tok = p_advance(p)
+            let op_span = p_advance_span(p)
             let rhs = p_parse_bin_expr(p, 4)
-            lhs = EBinary("&&", lhs, rhs, op_tok.span)
+            lhs = EBinary("&&", lhs, rhs, op_span)
           }
           PipePipe => {
-            let op_tok = p_advance(p)
+            let op_span = p_advance_span(p)
             let rhs = p_parse_bin_expr(p, 3)
-            lhs = EBinary("||", lhs, rhs, op_tok.span)
+            lhs = EBinary("||", lhs, rhs, op_span)
           }
           _ => break
         }
@@ -2595,16 +2667,16 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
 
 ///|
 fn p_parse_if_expr(p : Parser) -> Expr {
-  let tok = p_advance(p) // consume 'if'
+  let tok_span = p_advance_span(p) // consume 'if'
   let cond = p_parse_cond_expr(p)
   let then_stmts = p_parse_block_stmts(p)
   let else_opt : Option[Expr] = match p_peek_kind(p) {
     KwElse => {
-      let _ = p_advance(p)
+      p_skip(p)
       match p_peek_kind(p) {
         KwIf => Some(p_parse_if_expr(p))
         _ => {
-          let else_span = p_peek(p).span
+          let else_span = p_peek_span(p)
           let else_stmts = p_parse_block_stmts(p)
           Some(EBlock(else_stmts, else_span))
         }
@@ -2612,7 +2684,7 @@ fn p_parse_if_expr(p : Parser) -> Expr {
     }
     _ => None
   }
-  EIf(cond, then_stmts, else_opt, tok.span)
+  EIf(cond, then_stmts, else_opt, tok_span)
 }
 
 ///|
@@ -2627,25 +2699,25 @@ fn is_upper_start(s : String) -> Bool {
 
 ///|
 fn p_parse_pattern(p : Parser) -> Pattern {
-  let tok = p_peek(p)
-  match tok.kind {
+  let tok_span = p_peek_span(p)
+  match p_peek_kind(p) {
     BoolLit(b) => {
-      let _ = p_advance(p)
-      PBool(b, tok.span)
+      p_skip(p)
+      PBool(b, tok_span)
     }
     IntLit(s) => {
-      let _ = p_advance(p)
-      PInt(s, tok.span)
+      p_skip(p)
+      PInt(s, tok_span)
     }
     Minus => {
-      let _ = p_advance(p)
-      let t2 = p_peek(p)
-      match t2.kind {
+      p_skip(p)
+      match p_peek_kind(p) {
         IntLit(s) => {
-          let _ = p_advance(p)
-          PInt("-" + s, tok.span)
+          p_skip(p)
+          PInt("-" + s, tok_span)
         }
         _ => {
+          let t2 = p_peek(p)
           p_err(
             p,
             t2.span,
@@ -2654,31 +2726,31 @@ fn p_parse_pattern(p : Parser) -> Pattern {
             t2.raw,
             "write an integer literal",
           )
-          PWild(tok.span)
+          PWild(tok_span)
         }
       }
     }
     StringLit(s) => {
-      let _ = p_advance(p)
-      PString(s, tok.span)
+      p_skip(p)
+      PString(s, tok_span)
     }
     CharLit(s) => {
-      let _ = p_advance(p)
-      PChar(s, tok.span)
+      p_skip(p)
+      PChar(s, tok_span)
     }
     Dot => {
-      let _ = p_advance(p)
+      p_skip(p)
       let vname = p_expect_ident(p, "variant name after `.`")
       let sub = p_parse_pattern_args(p)
-      PVariant("", vname, sub, true, tok.span)
+      PVariant("", vname, sub, true, tok_span)
     }
     LParen => {
-      let _ = p_advance(p)
+      p_skip(p)
       let pats : Array[Pattern] = []
       while !p_is_eof(p) {
         match p_peek_kind(p) {
           RParen => {
-            let _ = p_advance(p)
+            p_skip(p)
             break
           }
           _ => {
@@ -2690,53 +2762,54 @@ fn p_parse_pattern(p : Parser) -> Pattern {
           }
         }
       }
-      PTuple(pats, tok.span)
+      PTuple(pats, tok_span)
     }
     Ident(name) => {
-      let _ = p_advance(p)
+      p_skip(p)
       if name == "_" {
-        return PWild(tok.span)
+        return PWild(tok_span)
       }
       if p_match_kind_coloncolon(p) {
         let vname = p_expect_ident(p, "variant name")
         if p_match_kind_coloncolon(p) {
           let vname2 = p_expect_ident(p, "variant name")
           let sub = p_parse_pattern_args(p)
-          PVariant(name + "::" + vname, vname2, sub, true, tok.span)
+          PVariant(name + "::" + vname, vname2, sub, true, tok_span)
         } else {
           let has_lparen = match p_peek_kind(p) {
             LParen => true
             _ => false
           }
           let sub = p_parse_pattern_args(p)
-          PVariant(name, vname, sub, has_lparen, tok.span)
+          PVariant(name, vname, sub, has_lparen, tok_span)
         }
       } else {
         match p_peek_kind(p) {
           LParen => {
             let sub = p_parse_pattern_args(p)
-            PVariant("", name, sub, true, tok.span)
+            PVariant("", name, sub, true, tok_span)
           }
           _ =>
             if is_upper_start(name) {
-              PVariant("", name, [], false, tok.span)
+              PVariant("", name, [], false, tok_span)
             } else {
-              PIdent(name, tok.span)
+              PIdent(name, tok_span)
             }
         }
       }
     }
     _ => {
+      let raw = p_peek_raw(p)
       p_err(
         p,
-        tok.span,
-        "expected pattern, found `" + tok.raw + "`",
+        tok_span,
+        "expected pattern, found `" + raw + "`",
         "pattern",
-        tok.raw,
+        raw,
         "write a valid pattern or `_`",
       )
-      let _ = p_advance(p)
-      PWild(tok.span)
+      p_skip(p)
+      PWild(tok_span)
     }
   }
 }
@@ -2750,7 +2823,7 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       RParen => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
@@ -2767,7 +2840,7 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
 
 ///|
 fn p_parse_match_expr(p : Parser) -> Expr {
-  let tok = p_advance(p) // consume 'match'
+  let tok_span = p_advance_span(p) // consume 'match'
   let scrut = p_parse_expr(p)
   p_expect_lbrace(p)
   let arms : Array[MatchArm] = []
@@ -2775,18 +2848,18 @@ fn p_parse_match_expr(p : Parser) -> Expr {
     p_skip_semis(p)
     match p_peek_kind(p) {
       RBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         break
       }
       _ => {
-        let arm_span = p_peek(p).span
+        let arm_span = p_peek_span(p)
         // Support `Pat1 | Pat2 => body` by expanding into separate arms
         let pats : Array[Pattern] = []
         pats.push(p_parse_pattern(p))
         while true {
           match p_peek_kind(p) {
             Pipe => {
-              let _ = p_advance(p)
+              p_skip(p)
               pats.push(p_parse_pattern(p))
             }
             _ => break
@@ -2794,7 +2867,7 @@ fn p_parse_match_expr(p : Parser) -> Expr {
         }
         let guard_expr : Option[Expr] = match p_peek_kind(p) {
           KwIf => {
-            let _ = p_advance(p)
+            p_skip(p)
             let prev_guard = p.in_match_guard
             p.in_match_guard = true
             let ge = p_parse_expr(p)
@@ -2847,7 +2920,7 @@ fn p_parse_match_expr(p : Parser) -> Expr {
       }
     }
   }
-  EMatch(scrut, arms, tok.span)
+  EMatch(scrut, arms, tok_span)
 }
 
 ///|
@@ -2880,17 +2953,17 @@ fn p_jsx_restore_stack(p : Parser, saved : Array[String]) -> Unit {
 fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
   let stmts : Array[Stmt] = []
   while !p_is_eof(p) {
-    let ctok = p_peek(p)
-    match ctok.kind {
+    match p_peek_kind(p) {
       Lt =>
-        match p_peek_at(p, 1).kind {
+        match p_peek_kind_at(p, 1) {
           Slash => break
           _ => {
+            let cspan = p_peek_span(p)
             let prev_pos = p.pos
             let e = p_parse_primary_expr(p)
-            stmts.push(SExpr(e, ctok.span))
+            stmts.push(SExpr(e, cspan))
             if p.pos == prev_pos {
-              let _ = p_advance(p)
+              p_skip(p)
             }
           }
         }
@@ -2900,16 +2973,16 @@ fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
         stmts.push(st)
         p_skip_semis(p)
         if p.pos == prev_pos {
-          let _ = p_advance(p)
+          p_skip(p)
         }
       }
       LBrace => {
-        let _ = p_advance(p)
+        p_skip(p)
         while !p_is_eof(p) {
           p_skip_semis(p)
           match p_peek_kind(p) {
             RBrace => {
-              let _ = p_advance(p)
+              p_skip(p)
               break
             }
             _ => {
@@ -2918,16 +2991,17 @@ fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
               stmts.push(st)
               p_skip_semis(p)
               if p.pos == prev_pos {
-                let _ = p_advance(p)
+                p_skip(p)
               }
             }
           }
         }
       }
       Semi => {
-        let _ = p_advance(p)
+        p_skip(p)
       }
       _ => {
+        let ctok = p_peek(p)
         p_err(
           p,
           ctok.span,
@@ -2936,7 +3010,7 @@ fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
           ctok.raw,
           "wrap expressions in `{ ... }` or close the JSX element",
         )
-        let _ = p_advance(p)
+        p_skip(p)
       }
     }
   }
@@ -2945,19 +3019,19 @@ fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
 
 ///|
 fn p_parse_jsx_fragment(p : Parser, start_span : Span) -> Expr {
-  let _ = p_advance(p) // consume '<'
-  let _ = p_advance(p) // consume '>'
+  p_skip(p) // consume '<'
+  p_skip(p) // consume '>'
   let child_stmts = p_parse_jsx_children(p)
   let mut closed_ok = false
   match p_peek_kind(p) {
     Lt =>
-      match p_peek_at(p, 1).kind {
+      match p_peek_kind_at(p, 1) {
         Slash => {
-          let _ = p_advance(p)
-          let _ = p_advance(p)
+          p_skip(p)
+          p_skip(p)
           match p_peek_kind(p) {
             Gt => {
-              let _ = p_advance(p)
+              p_skip(p)
               closed_ok = true
             }
             _ => ()
@@ -2983,41 +3057,43 @@ fn p_parse_jsx_fragment(p : Parser, start_span : Span) -> Expr {
 
 ///|
 fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
-  let _ = p_advance(p) // consume '<'
-  let a_tok = p_advance(p)
-  let a_name = match a_tok.kind {
+  p_skip(p) // consume '<'
+  let a_span = p_peek_span(p)
+  let a_name = match p_peek_kind(p) {
     Ident(s) => s
     _ => ""
   }
+  p_skip(p)
   let mut tag_name = a_name
-  let mut callee = EIdent(a_name, a_tok.span)
+  let mut callee = EIdent(a_name, a_span)
   if p_match_kind_coloncolon(p) {
     let b_name = p_expect_ident(p, "component name after `::`")
     tag_name = a_name + "::" + b_name
-    callee = EPath(a_name, b_name, a_tok.span)
+    callee = EPath(a_name, b_name, a_span)
   }
 
   let mut explicit_parent : Option[Expr] = None
   let named_args : Array[Expr] = []
   while !p_is_eof(p) {
-    let atok = p_peek(p)
-    match atok.kind {
+    let akind = p_peek_kind(p)
+    match akind {
       Gt | Slash => break
       Ident(_) | KwIn => {
-        let _ = p_advance(p)
-        let aname = match atok.kind {
+        let aspan = p_peek_span(p)
+        p_skip(p)
+        let aname = match akind {
           Ident(s) => s
           KwIn => "in"
           _ => ""
         }
         let aval = match p_peek_kind(p) {
           Eq => {
-            let _ = p_advance(p)
+            p_skip(p)
             let saved = p_jsx_save_and_clear_stack(p)
             let v = match p_peek_kind(p) {
               StringLit(_) | InterpStart(_) => p_parse_primary_expr(p)
               LBrace => {
-                let _ = p_advance(p)
+                p_skip(p)
                 let inner = p_parse_expr(p)
                 p_expect_rbrace(p)
                 inner
@@ -3039,12 +3115,12 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
             v
           }
           FatArrow => {
-            let _ = p_advance(p)
+            p_skip(p)
             let saved = p_jsx_save_and_clear_stack(p)
             let v = match p_peek_kind(p) {
               LBrace => {
                 let body_stmts = p_parse_block_stmts(p)
-                EClosure([], TyMissing(atok.span), body_stmts, atok.span)
+                EClosure([], TyMissing(aspan), body_stmts, aspan)
               }
               _ => {
                 let bad = p_peek(p)
@@ -3062,14 +3138,14 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
             p_jsx_restore_stack(p, saved)
             v
           }
-          _ => EBool(true, atok.span)
+          _ => EBool(true, aspan)
         }
         if aname == "in" {
           match explicit_parent {
             Some(_) =>
               p_err(
                 p,
-                atok.span,
+                aspan,
                 "duplicate `in` attribute on JSX element `<" + tag_name + ">`",
                 "single `in` attribute",
                 "duplicate `in`",
@@ -3078,10 +3154,11 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
             None => explicit_parent = Some(aval)
           }
         } else {
-          named_args.push(ENamedArg(aname, false, aval, atok.span))
+          named_args.push(ENamedArg(aname, false, aval, aspan))
         }
       }
       _ => {
+        let atok = p_peek(p)
         p_err(
           p,
           atok.span,
@@ -3090,7 +3167,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
           atok.raw,
           "close the JSX tag with `>` or `/>`",
         )
-        let _ = p_advance(p)
+        p_skip(p)
       }
     }
   }
@@ -3112,10 +3189,10 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
 
   match p_peek_kind(p) {
     Slash => {
-      let _ = p_advance(p)
+      p_skip(p)
       match p_peek_kind(p) {
         Gt => {
-          let _ = p_advance(p)
+          p_skip(p)
         }
         _ => {
           let t = p_peek(p)
@@ -3132,7 +3209,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
       ECall(callee, call_args, start_span)
     }
     Gt => {
-      let _ = p_advance(p)
+      p_skip(p)
       let pname = "__jsx_p_" + p.jsx_next_id.to_string()
       p.jsx_next_id = p.jsx_next_id + 1
       p.jsx_parent_stack.push(pname)
@@ -3142,10 +3219,10 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
       let mut closed_header = false
       match p_peek_kind(p) {
         Lt =>
-          match p_peek_at(p, 1).kind {
+          match p_peek_kind_at(p, 1) {
             Slash => {
-              let _ = p_advance(p)
-              let _ = p_advance(p)
+              p_skip(p)
+              p_skip(p)
               closed_header = true
             }
             _ => ()
@@ -3163,7 +3240,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
         if close_name != tag_name {
           p_err(
             p,
-            p_peek(p).span,
+            p_peek_span(p),
             "mismatched JSX closing tag: expected `</" + tag_name + ">`, found `</" + close_name + ">`",
             "`</" + tag_name + ">`",
             "`</" + close_name + ">`",
@@ -3172,7 +3249,7 @@ fn p_parse_jsx_element(p : Parser, start_span : Span) -> Expr {
         }
         match p_peek_kind(p) {
           Gt => {
-            let _ = p_advance(p)
+            p_skip(p)
           }
           _ => {
             let t = p_peek(p)
@@ -3247,8 +3324,7 @@ fn p_looks_like_arrow_fn(p : Parser) -> Bool {
   let mut depth = 1
   let mut brk = 0
   while depth > 0 && off < 128 {
-    let t = p_peek_at(p, off)
-    match t.kind {
+    match p_peek_kind_at(p, off) {
       Eof => return false
       LParen => depth = depth + 1
       RParen => depth = depth - 1
@@ -3265,7 +3341,7 @@ fn p_looks_like_arrow_fn(p : Parser) -> Bool {
   if depth != 0 {
     return false
   }
-  match p_peek_at(p, off).kind {
+  match p_peek_kind_at(p, off) {
     FatArrow => true
     _ => false
   }
@@ -3273,14 +3349,14 @@ fn p_looks_like_arrow_fn(p : Parser) -> Bool {
 
 ///|
 fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
-  match p_peek_at(p, 1).kind {
+  match p_peek_kind_at(p, 1) {
     LParen => ()
     _ => return false
   }
   let mut off = 2
   let mut depth = 1
   while depth > 0 && off < 128 {
-    match p_peek_at(p, off).kind {
+    match p_peek_kind_at(p, off) {
       Eof => return false
       LParen => depth = depth + 1
       RParen => depth = depth - 1
@@ -3291,7 +3367,7 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
   if depth != 0 {
     return false
   }
-  match p_peek_at(p, off).kind {
+  match p_peek_kind_at(p, off) {
     LBrace | Arrow => true
     _ => false
   }
@@ -3299,95 +3375,64 @@ fn p_looks_like_js_fn_expr(p : Parser) -> Bool {
 
 ///|
 fn p_parse_primary_expr(p : Parser) -> Expr {
-  let tok = p_peek(p)
-  match tok.kind {
-    IntLit(s) => {
-      let _ = p_advance(p)
-      EInt(s, tok.span)
-    }
-    Int64Lit(s) => {
-      let _ = p_advance(p)
-      EInt64(s, tok.span)
-    }
-    UIntLit(s) => {
-      let _ = p_advance(p)
-      EUInt(s, tok.span)
-    }
-    UInt64Lit(s) => {
-      let _ = p_advance(p)
-      EUInt64(s, tok.span)
-    }
-    DoubleLit(s) => {
-      let _ = p_advance(p)
-      EDouble(s, tok.span)
-    }
-    FloatLit(s) => {
-      let _ = p_advance(p)
-      EFloat(s, tok.span)
-    }
-    BoolLit(b) => {
-      let _ = p_advance(p)
-      EBool(b, tok.span)
-    }
-    ByteLit(s) => {
-      let _ = p_advance(p)
-      EByte(s, tok.span)
-    }
-    CharLit(s) => {
-      let _ = p_advance(p)
-      EChar(s, tok.span)
-    }
-    StringLit(s) => {
-      let _ = p_advance(p)
-      EString(s, tok.span)
-    }
+  match p_peek_kind(p) {
+    IntLit(s) => EInt(s, p_advance_span(p))
+    Int64Lit(s) => EInt64(s, p_advance_span(p))
+    UIntLit(s) => EUInt(s, p_advance_span(p))
+    UInt64Lit(s) => EUInt64(s, p_advance_span(p))
+    DoubleLit(s) => EDouble(s, p_advance_span(p))
+    FloatLit(s) => EFloat(s, p_advance_span(p))
+    BoolLit(b) => EBool(b, p_advance_span(p))
+    ByteLit(s) => EByte(s, p_advance_span(p))
+    CharLit(s) => EChar(s, p_advance_span(p))
+    StringLit(s) => EString(s, p_advance_span(p))
     InterpStart(prefix) => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       let parts : Array[Expr] = []
       if prefix.length() > 0 {
-        parts.push(EString(prefix, tok.span))
+        parts.push(EString(prefix, sp))
       }
       while !p_is_eof(p) {
         parts.push(p_parse_expr(p))
-        let nt = p_peek(p)
-        match nt.kind {
+        match p_peek_kind(p) {
           InterpMid(mid) => {
-            let _ = p_advance(p)
+            let nsp = p_advance_span(p)
             if mid.length() > 0 {
-              parts.push(EString(mid, nt.span))
+              parts.push(EString(mid, nsp))
             }
           }
           InterpEnd(suffix) => {
-            let _ = p_advance(p)
+            let nsp = p_advance_span(p)
             if suffix.length() > 0 {
-              parts.push(EString(suffix, nt.span))
+              parts.push(EString(suffix, nsp))
             }
             break
           }
           _ => {
             p_err(
               p,
-              nt.span,
+              p_peek_span(p),
               "expected `}` to close string interpolation",
               "`}`",
-              nt.raw,
+              p_peek_raw(p),
               "close the interpolation expression with `}`",
             )
             break
           }
         }
       }
-      EInterp(parts, tok.span)
+      EInterp(parts, sp)
     }
     KwIf => p_parse_if_expr(p)
     KwMatch => p_parse_match_expr(p)
     // `debug_assert(cond, msg)` in expression position is a `Unit` block.
     KwDebugAssert => {
+      let sp = p_peek_span(p)
       let st = p_parse_stmt(p)
-      EBlock([st], tok.span)
+      EBlock([st], sp)
     }
     KwFn => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       let params = p_parse_params(p)
       let mut cpi = 0
       while cpi < params.length() {
@@ -3416,36 +3461,37 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       let ret_ty = if p_match_kind_arrow(p) {
         p_parse_type_expr(p)
       } else {
-        TyMissing(p_peek(p).span)
+        TyMissing(p_peek_span(p))
       }
       let body = p_parse_block_stmts(p)
-      EClosure(params, ret_ty, body, tok.span)
+      EClosure(params, ret_ty, body, sp)
     }
     KwScope => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       p_expect_lparen(p)
       let w = p_parse_expr(p)
       let _ = p_match_kind_comma(p)
       let f = p_parse_expr(p)
       p_expect_rparen(p)
-      EScope(w, f, tok.span)
+      EScope(w, f, sp)
     }
     KwSpawn => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       p_expect_lparen(p)
       let s = p_parse_expr(p)
       let _ = p_match_kind_comma(p)
       let f = p_parse_expr(p)
       p_expect_rparen(p)
-      ESpawn(s, f, tok.span)
+      ESpawn(s, f, sp)
     }
     LParen => {
+      let sp = p_peek_span(p)
       if p_looks_like_arrow_fn(p) {
         let params = p_parse_params(p)
-        let arrow_tok = p_advance(p) // consume '=>'
+        let arrow_sp = p_advance_span(p) // consume '=>'
         p_err_code(
           p,
-          tok.span,
+          sp,
           "E_HABIT_ARROW_FN",
           "Pion uses `fn(...) { ... }` for closures, not arrow syntax `(...) => ...`",
           "`fn(...) { ... }`",
@@ -3454,36 +3500,36 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         )
         match p_peek_kind(p) {
           LBrace => {
-            p_add_edit(p, text_edit_insert(tok.span, 0, "fn"))
+            p_add_edit(p, text_edit_insert(sp, 0, "fn"))
             p_add_edit(
               p,
               text_edit_replace(
-                arrow_tok.span.file,
-                arrow_tok.span.line,
-                arrow_tok.span.col,
-                arrow_tok.span.line,
-                arrow_tok.span.col + 2,
+                arrow_sp.file,
+                arrow_sp.line,
+                arrow_sp.col,
+                arrow_sp.line,
+                arrow_sp.col + 2,
                 "",
                 "machine",
               ),
             )
             let body = p_parse_block_stmts(p)
-            return EClosure(params, TyMissing(tok.span), body, tok.span)
+            return EClosure(params, TyMissing(sp), body, sp)
           }
           _ => {
             let body_e = p_parse_expr(p)
             return EClosure(
               params,
-              TyMissing(tok.span),
-              [SExpr(body_e, arrow_tok.span)],
-              tok.span,
+              TyMissing(sp),
+              [SExpr(body_e, arrow_sp)],
+              sp,
             )
           }
         }
       }
-      let _ = p_advance(p)
+      p_skip(p)
       if p_match_kind_rparen(p) {
-        return EUnit(tok.span)
+        return EUnit(sp)
       }
       let first = p_parse_expr(p)
       if p_match_kind_comma(p) {
@@ -3491,7 +3537,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         while !p_is_eof(p) {
           match p_peek_kind(p) {
             RParen => {
-              let _ = p_advance(p)
+              p_skip(p)
               break
             }
             _ => {
@@ -3503,32 +3549,31 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             }
           }
         }
-        ETuple(elems, tok.span)
+        ETuple(elems, sp)
       } else {
         p_expect_rparen(p)
         first
       }
     }
     LBracket => {
-      let _ = p_advance(p)
+      let sp = p_advance_span(p)
       let elems : Array[Expr] = []
       while !p_is_eof(p) {
         match p_peek_kind(p) {
           RBracket => {
-            let _ = p_advance(p)
+            p_skip(p)
             break
           }
           _ => {
             elems.push(p_parse_expr(p))
             if !p_match_kind_comma(p) {
               if !p_match_kind_rbracket(p) {
-                let t2 = p_peek(p)
                 p_err(
                   p,
-                  t2.span,
+                  p_peek_span(p),
                   "expected `,` or `]` in array literal",
                   "`,` or `]`",
-                  t2.raw,
+                  p_peek_raw(p),
                   "close array literal with `]`",
                 )
               }
@@ -3537,66 +3582,74 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
           }
         }
       }
-      EArrayLit(elems, tok.span)
+      EArrayLit(elems, sp)
     }
-    LBrace =>
+    LBrace => {
+      let sp = p_peek_span(p)
       if p_looks_like_struct_lit(p) {
         let sp_f = p_parse_struct_lit_fields(p)
-        EStructLit("", sp_f.spread, sp_f.fields, tok.span)
+        EStructLit("", sp_f.spread, sp_f.fields, sp)
       } else {
         let stmts = p_parse_block_stmts(p)
-        EBlock(stmts, tok.span)
+        EBlock(stmts, sp)
       }
-    Dot =>
-      match p_peek_at(p, 1).kind {
+    }
+    Dot => {
+      let sp = p_peek_span(p)
+      match p_peek_kind_at(p, 1) {
         Ident(vname) => {
-          let _ = p_advance(p)
-          let _ = p_advance(p)
+          p_skip(p)
+          p_skip(p)
           let args = match p_peek_kind(p) {
             LParen => p_parse_arg_list(p)
             _ => []
           }
-          EDotVariant(vname, args, tok.span)
+          EDotVariant(vname, args, sp)
         }
         _ => {
           let next_tok = p_peek_at(p, 1)
           p_err(
             p,
-            tok.span,
+            sp,
             "expected variant name after `.`",
             "variant identifier",
             next_tok.raw,
             "write `.Variant` or `.Variant(args...)`",
           )
-          let _ = p_advance(p)
-          EUnit(tok.span)
+          p_skip(p)
+          EUnit(sp)
         }
       }
-    Lt =>
-      match p_peek_at(p, 1).kind {
-        Gt => p_parse_jsx_fragment(p, tok.span)
-        Ident(_) => p_parse_jsx_element(p, tok.span)
+    }
+    Lt => {
+      let sp = p_peek_span(p)
+      match p_peek_kind_at(p, 1) {
+        Gt => p_parse_jsx_fragment(p, sp)
+        Ident(_) => p_parse_jsx_element(p, sp)
         _ => {
+          let raw = p_peek_raw(p)
           p_err(
             p,
-            tok.span,
-            "expected expression, found `" + tok.raw + "`",
+            sp,
+            "expected expression, found `" + raw + "`",
             "expression",
-            tok.raw,
+            raw,
             "provide a valid expression",
           )
           if !p_is_eof(p) {
-            let _ = p_advance(p)
+            p_skip(p)
           }
-          EUnit(tok.span)
+          EUnit(sp)
         }
       }
+    }
     Ident(name) => {
+      let sp = p_peek_span(p)
       if name == "function" && p_looks_like_js_fn_expr(p) {
-        let _ = p_advance(p)
+        p_skip(p)
         p_err_code(
           p,
-          tok.span,
+          sp,
           "E_HABIT_JS_FUNCTION",
           "Pion uses `fn` (not `function`) for closures",
           "`fn(...) { ... }`",
@@ -3606,11 +3659,11 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         p_add_edit(
           p,
           text_edit_replace(
-            tok.span.file,
-            tok.span.line,
-            tok.span.col,
-            tok.span.line,
-            tok.span.col + 8,
+            sp.file,
+            sp.line,
+            sp.col,
+            sp.line,
+            sp.col + 8,
             "fn",
             "machine",
           ),
@@ -3619,19 +3672,19 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         let ret_ty = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {
-          TyMissing(p_peek(p).span)
+          TyMissing(p_peek_span(p))
         }
         let body = p_parse_block_stmts(p)
-        return EClosure(params, ret_ty, body, tok.span)
+        return EClosure(params, ret_ty, body, sp)
       }
       if !p.in_match_guard {
-        match p_peek_at(p, 1).kind {
+        match p_peek_kind_at(p, 1) {
           FatArrow => {
-            let _ = p_advance(p)
-            let arrow_tok = p_advance(p)
+            p_skip(p)
+            let arrow_sp = p_advance_span(p)
             p_err_code(
               p,
-              tok.span,
+              sp,
               "E_HABIT_ARROW_FN",
               "Pion uses `fn(" + name + ") { ... }` for closures, not arrow syntax `" + name + " => ...`",
               "`fn(" + name + ") { ... }`",
@@ -3643,24 +3696,24 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
                 name: name,
                 is_mut: false,
                 is_into: false,
-                ty: TyMissing(tok.span),
+                ty: TyMissing(sp),
                 label_kind: 0,
                 default_expr: None,
-                span: tok.span,
+                span: sp,
               },
             ]
             match p_peek_kind(p) {
               LBrace => {
                 let body = p_parse_block_stmts(p)
-                return EClosure(ps, TyMissing(tok.span), body, tok.span)
+                return EClosure(ps, TyMissing(sp), body, sp)
               }
               _ => {
                 let body_e = p_parse_expr(p)
                 return EClosure(
                   ps,
-                  TyMissing(tok.span),
-                  [SExpr(body_e, arrow_tok.span)],
-                  tok.span,
+                  TyMissing(sp),
+                  [SExpr(body_e, arrow_sp)],
+                  sp,
                 )
               }
             }
@@ -3668,12 +3721,12 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
           _ => ()
         }
       }
-      let _ = p_advance(p)
+      p_skip(p)
       if p_match_kind_coloncolon(p) {
         match p_peek_kind(p) {
           LBrace => {
             let sp_f = p_parse_struct_lit_fields(p)
-            EStructLit(name, sp_f.spread, sp_f.fields, tok.span)
+            EStructLit(name, sp_f.spread, sp_f.fields, sp)
           }
           _ => {
             let mem = p_expect_ident(p, "member name after `::`")
@@ -3681,35 +3734,37 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
               match p_peek_kind(p) {
                 LBrace => {
                   let sp_f = p_parse_struct_lit_fields(p)
-                  EStructLit(name + "::" + mem, sp_f.spread, sp_f.fields, tok.span)
+                  EStructLit(name + "::" + mem, sp_f.spread, sp_f.fields, sp)
                 }
                 _ => {
                   let mem2 = p_expect_ident(p, "member name after `::`")
-                  EPath(name + "::" + mem, mem2, tok.span)
+                  EPath(name + "::" + mem, mem2, sp)
                 }
               }
             } else {
-              EPath(name, mem, tok.span)
+              EPath(name, mem, sp)
             }
           }
         }
       } else {
-        EIdent(name, tok.span)
+        EIdent(name, sp)
       }
     }
     _ => {
+      let sp = p_peek_span(p)
+      let raw = p_peek_raw(p)
       p_err(
         p,
-        tok.span,
-        "expected expression, found `" + tok.raw + "`",
+        sp,
+        "expected expression, found `" + raw + "`",
         "expression",
-        tok.raw,
+        raw,
         "provide a valid expression",
       )
       if !p_is_eof(p) {
-        let _ = p_advance(p)
+        p_skip(p)
       }
-      EUnit(tok.span)
+      EUnit(sp)
     }
   }
 }
@@ -3734,14 +3789,14 @@ pub fn default_import_alias(pkg_path : String) -> String {
 
 ///|
 fn p_parse_import_decl(p : Parser, start_span : Span) -> ImportDecl {
-  let _ = p_advance(p) // consume 'import'
-  let path_tok = p_peek(p)
-  let pkg_path = match path_tok.kind {
+  p_skip(p) // consume 'import'
+  let pkg_path = match p_peek_kind(p) {
     StringLit(s) => {
-      let _ = p_advance(p)
+      p_skip(p)
       s
     }
     _ => {
+      let path_tok = p_peek(p)
       p_err(
         p,
         path_tok.span,
@@ -3755,7 +3810,7 @@ fn p_parse_import_decl(p : Parser, start_span : Span) -> ImportDecl {
   }
   let alias_name = match p_peek_kind(p) {
     KwAs => {
-      let _ = p_advance(p)
+      p_skip(p)
       p_expect_ident(p, "import alias")
     }
     _ => default_import_alias(pkg_path)
@@ -3765,15 +3820,15 @@ fn p_parse_import_decl(p : Parser, start_span : Span) -> ImportDecl {
 
 ///|
 fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
-  let _ = p_advance(p) // consume contextual 'test' or 'bench'
+  p_skip(p) // consume contextual 'test' or 'bench'
   let kw = if is_bench { "bench" } else { "test" }
-  let name_tok = p_peek(p)
-  let tname = match name_tok.kind {
+  let tname = match p_peek_kind(p) {
     StringLit(s) => {
-      let _ = p_advance(p)
+      p_skip(p)
       s
     }
     _ => {
+      let name_tok = p_peek(p)
       p_err(
         p,
         name_tok.span,
@@ -3812,10 +3867,10 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       Hash => {
-        let hash_sp = p_advance(p).span
+        let hash_sp = p_advance_span(p)
         let is_inner = match p_peek_kind(p) {
           Bang => {
-            let _ = p_advance(p)
+            p_skip(p)
             true
           }
           _ => false
@@ -3823,7 +3878,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
         let has_bracket = p_match_kind_lbracket(p)
         let attr_name = match p_peek_kind(p) {
           Ident(s) => {
-            let _ = p_advance(p)
+            p_skip(p)
             s
           }
           _ => ""
@@ -3840,26 +3895,26 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             let before = p.pos
             match p_peek_kind(p) {
               LParen => {
-                let _ = p_advance(p)
+                p_skip(p)
                 pdepth = pdepth + 1
               }
               RParen => {
-                let _ = p_advance(p)
+                p_skip(p)
                 pdepth = pdepth - 1
               }
               Ident(tr) => {
-                let _ = p_advance(p)
+                p_skip(p)
                 if pdepth == 1 && attr_name == "derive" && tr == "Eq" {
                   derive_eq = true
                 }
                 let _ = p_match_kind_comma(p)
               }
               _ => {
-                let _ = p_advance(p)
+                p_skip(p)
               }
             }
             if p.pos == before {
-              let _ = p_advance(p)
+              p_skip(p)
             }
           }
         } else if attr_name == "no_io" || attr_name == "render_thread" {
@@ -3896,11 +3951,11 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           while !p_is_eof(p) {
             match p_peek_kind(p) {
               RBracket => {
-                let _ = p_advance(p)
+                p_skip(p)
                 break
               }
               _ => {
-                let _ = p_advance(p)
+                p_skip(p)
               }
             }
           }
@@ -3966,7 +4021,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     if p_is_eof(p) {
       break
     }
-    let start_span = p_peek(p).span
+    let start_span = p_peek_span(p)
     match p_peek_kind(p) {
       KwImport => {
         imports.push(p_parse_import_decl(p, start_span))
@@ -3978,7 +4033,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     match p_peek_kind(p) {
       KwPub => {
         is_pub = true
-        let _ = p_advance(p)
+        p_skip(p)
       }
       _ => ()
     }
@@ -3986,12 +4041,11 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     match p_peek_kind(p) {
       KwVal => {
         is_val = true
-        let _ = p_advance(p)
+        p_skip(p)
       }
       _ => ()
     }
-    let tok = p_peek(p)
-    match tok.kind {
+    match p_peek_kind(p) {
       KwStruct =>
         decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, start_span))
       KwEnum => {
@@ -4013,16 +4067,17 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       KwImpl => decls.push(p_parse_impl_decl(p, is_pub, attrs.verify, start_span))
       KwLet => decls.push(p_parse_const_decl(p, is_pub, start_span))
       Ident(kw) => {
-        let next_is_str = match p_peek_at(p, 1).kind {
+        let next_is_str = match p_peek_kind_at(p, 1) {
           StringLit(_) => true
           _ => false
         }
         if !is_pub && !is_val && (kw == "test" || kw == "bench") && next_is_str {
           decls.push(p_parse_test_decl(p, start_span, kw == "bench"))
         } else if !is_val && kw == "const" {
+          let tok_span = p_peek_span(p)
           p_err_code(
             p,
-            tok.span,
+            tok_span,
             "E_HABIT_JS_CONST",
             "Pion uses `let` (not `const`) for immutable bindings and top-level constants",
             "`let`",
@@ -4032,20 +4087,21 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           p_add_edit(
             p,
             text_edit_replace(
-              tok.span.file,
-              tok.span.line,
-              tok.span.col,
-              tok.span.line,
-              tok.span.col + 5,
+              tok_span.file,
+              tok_span.line,
+              tok_span.col,
+              tok_span.line,
+              tok_span.col + 5,
               "let",
               "machine",
             ),
           )
           decls.push(p_parse_const_decl(p, is_pub, start_span))
         } else if !is_val && kw == "function" {
+          let tok_span = p_peek_span(p)
           p_err_code(
             p,
-            tok.span,
+            tok_span,
             "E_HABIT_JS_FUNCTION",
             "Pion uses `fn` (not `function`) to declare functions",
             "`fn`",
@@ -4055,17 +4111,18 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           p_add_edit(
             p,
             text_edit_replace(
-              tok.span.file,
-              tok.span.line,
-              tok.span.col,
-              tok.span.line,
-              tok.span.col + 8,
+              tok_span.file,
+              tok_span.line,
+              tok_span.col,
+              tok_span.line,
+              tok_span.col + 8,
               "fn",
               "machine",
             ),
           )
           decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span))
         } else {
+          let tok = p_peek(p)
           p_err(
             p,
             tok.span,
@@ -4076,11 +4133,12 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
             tok.raw,
             "start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`",
           )
-          let _ = p_advance(p)
+          p_skip(p)
           p_sync_top(p)
         }
       }
       _ => {
+        let tok = p_peek(p)
         p_err(
           p,
           tok.span,
@@ -4091,7 +4149,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           tok.raw,
           "start a declaration with `import`, `fn`, `struct`, `enum`, `let`, or `test`",
         )
-        let _ = p_advance(p)
+        p_skip(p)
         p_sync_top(p)
       }
     }

@@ -18426,7 +18426,9 @@ test "p_parse_bin_expr nested reusable stacks unwind cleanly and preserve preced
   assert_eq(diags.length(), 0)
   assert_eq(p.bin_is_paren.length(), 0)
   assert_eq(p.bin_lhs.length(), 0)
-  assert_eq(p.bin_op.length(), 0)
+  assert_eq(p.bin_op_is_pipe.length(), 0)
+  assert_eq(p.bin_op_raw.length(), 0)
+  assert_eq(p.bin_op_span.length(), 0)
   assert_eq(p.bin_min_prec.length(), 0)
 
   let src =
@@ -18572,4 +18574,96 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
     "expected E_TYPE_MISMATCH for Option[struct Int] even after Option[builtin Int], got: " +
     check_result_to_json(cr_si.diagnostics),
   )
+}
+
+///|
+test "lexer_w6_fast_paths_keywords_digits_punct_and_strings" {
+  // 1. All 30 keywords + `_` + prefix-colliding identifiers match exact kinds, raw strings, and spans.
+  let kw_src = "fn if is in as pub let mut for val enum else true move type impl match guard while break false scope spawn trait struct return import extern continue debug_assert _ fn1 let_x true0"
+  let kw_ls = lex_with_spans("kw.pion", kw_src)
+  assert_eq(kw_ls.diagnostics.length(), 0)
+  // 34 tokens + Eof
+  assert_eq(kw_ls.tokens.length(), 35)
+  assert_eq(kw_ls.tokens[0].raw, "fn")
+  assert_eq(kw_ls.tokens[6].raw, "let")
+  assert_eq(kw_ls.tokens[12].raw, "true")
+  assert_eq(kw_ls.tokens[20].raw, "false")
+  assert_eq(kw_ls.tokens[28].raw, "continue")
+  assert_eq(kw_ls.tokens[29].raw, "debug_assert")
+  assert_eq(kw_ls.tokens[30].raw, "_")
+  assert_eq(kw_ls.tokens[31].raw, "fn1")
+  assert_eq(kw_ls.tokens[32].raw, "let_x")
+  assert_eq(kw_ls.tokens[33].raw, "true0")
+  let kw_kinds_ok = match (
+    kw_ls.tokens[0].kind,
+    kw_ls.tokens[12].kind,
+    kw_ls.tokens[20].kind,
+    kw_ls.tokens[29].kind,
+    kw_ls.tokens[30].kind,
+    kw_ls.tokens[31].kind,
+  ) {
+    (KwFn, BoolLit(true), BoolLit(false), KwDebugAssert, Ident("_"), Ident("fn1")) => true
+    _ => false
+  }
+  assert_true(kw_kinds_ok, "keyword / ident fast-path token kinds mismatch")
+  let mut ki = 0
+  while ki < 34 {
+    assert_eq(kw_ls.tokens[ki].raw, kw_src.slice(kw_ls.starts[ki], kw_ls.ends[ki]))
+    ki = ki + 1
+  }
+
+  // 2. Single-digit 0..9 immortal fast path + multi-digit / suffixed literals.
+  let num_src = "0 1 2 3 4 5 6 7 8 9 10 0L 1U 2UL 3.5"
+  let num_lr = lex("num.pion", num_src)
+  assert_eq(num_lr.diagnostics.length(), 0)
+  assert_eq(num_lr.tokens.length(), 16)
+  let mut di = 0
+  while di < 10 {
+    assert_eq(num_lr.tokens[di].raw, di.to_string())
+    let ok_d = match num_lr.tokens[di].kind {
+      IntLit(s) => s == di.to_string()
+      _ => false
+    }
+    assert_true(ok_d, "digit literal mismatch at " + di.to_string())
+    di = di + 1
+  }
+  assert_eq(num_lr.tokens[10].raw, "10")
+  assert_eq(num_lr.tokens[11].raw, "0L")
+  assert_eq(num_lr.tokens[12].raw, "1U")
+  assert_eq(num_lr.tokens[13].raw, "2UL")
+  assert_eq(num_lr.tokens[14].raw, "3.5")
+
+  // 3. Single-char punctuation immortal raw strings + unexpected non-ASCII fallback.
+  let p_src = "( ) { } [ ] , ; : . ? ~ # + - * / % = < > ! & | ^"
+  let p_ls = lex_with_spans("punct.pion", p_src)
+  assert_eq(p_ls.diagnostics.length(), 0)
+  assert_eq(p_ls.tokens.length(), 26)
+  let mut pi = 0
+  while pi < 25 {
+    assert_eq(p_ls.tokens[pi].raw, p_src.slice(p_ls.starts[pi], p_ls.ends[pi]))
+    pi = pi + 1
+  }
+  let bad_p = lex("bad_p.pion", "§")
+  assert_eq(bad_p.diagnostics.length(), 1)
+  assert_eq(bad_p.tokens[0].raw, "§")
+
+  // 4. Plain ASCII string literal fast path vs escape / interp / non-ASCII UTF-8 / unterminated fallback.
+  let str_src = "\"\" \"hello\" \"a\\nb\" \"hi中文\" \"pre\\{1}post\"\n\"unterm"
+  let str_lr = lex("str.pion", str_src)
+  assert_eq(str_lr.diagnostics.length(), 1)
+  assert_eq(str_lr.tokens[0].raw, "\"\"")
+  assert_eq(str_lr.tokens[1].raw, "\"hello\"")
+  assert_eq(str_lr.tokens[2].raw, "\"a\\nb\"")
+  assert_eq(str_lr.tokens[3].raw, "\"hi中文\"")
+  let str_ok = match (
+    str_lr.tokens[0].kind,
+    str_lr.tokens[1].kind,
+    str_lr.tokens[2].kind,
+    str_lr.tokens[3].kind,
+    str_lr.tokens[4].kind,
+  ) {
+    (StringLit(""), StringLit("hello"), StringLit("a\nb"), StringLit("hi中文"), InterpStart("pre")) => true
+    _ => false
+  }
+  assert_true(str_ok, "string literal fast-path / fallback mismatch")
 }
