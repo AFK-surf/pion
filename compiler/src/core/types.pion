@@ -989,16 +989,20 @@ fn env_pop(env : Env) -> Unit {
             i = i + 1
           }
         }
-        if popped_scope.length() > 0 {
-          popped_scope.clear()
+        let slen = popped_scope.length()
+        if slen <= 32 && env.scope_pool.length() < 16 {
+          if slen > 0 {
+            popped_scope.clear()
+          }
+          env.scope_pool.push(popped_scope)
         }
-        env.scope_pool.push(popped_scope)
       }
       None => ()
     }
     match env.moved_shadow_stack.pop() {
       Some(popped_shadows) => {
-        if popped_shadows.length() > 0 {
+        let mlen = popped_shadows.length()
+        if mlen > 0 {
           let sks = popped_shadows.keys()
           let mut i = 0
           while i < sks.length() {
@@ -1009,9 +1013,13 @@ fn env_pop(env : Env) -> Unit {
             }
             i = i + 1
           }
-          popped_shadows.clear()
+          if mlen <= 32 && env.moved_shadow_pool.length() < 16 {
+            popped_shadows.clear()
+            env.moved_shadow_pool.push(popped_shadows)
+          }
+        } else if env.moved_shadow_pool.length() < 16 {
+          env.moved_shadow_pool.push(popped_shadows)
         }
-        env.moved_shadow_pool.push(popped_shadows)
       }
       None => ()
     }
@@ -4078,11 +4086,15 @@ fn eq_has_expansive_cycle(
   if !ty_has_nominal(root_ty) {
     return false
   }
-  tc_eq_cache_sync(tc)
-  let ckey = (if only_derive_eq { "1|" } else { "0|" }) + tc_eq_ty_key(root_ty)
-  match tc.eq_expansive_cache.get(ckey) {
-    Some(cached) => return cached
-    None => ()
+  let use_cache = !ty_has_tparam(root_ty)
+  let mut ckey = ""
+  if use_cache {
+    tc_eq_cache_sync(tc)
+    ckey = (if only_derive_eq { "1|" } else { "0|" }) + tc_eq_ty_key(root_ty)
+    match tc.eq_expansive_cache.get(ckey) {
+      Some(cached) => return cached
+      None => ()
+    }
   }
   // Phase 1: Load closure of candidate nominal definitions reachable syntactically from root_ty.
   let def_ids : Map[String, Int] = Map([])
@@ -4190,7 +4202,9 @@ fn eq_has_expansive_cycle(
   }
   let num_defs = def_names.length()
   if num_defs == 0 || !any_tparam {
-    tc.eq_expansive_cache.set(ckey, false)
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
 
@@ -4255,7 +4269,9 @@ fn eq_has_expansive_cycle(
     bi = bi + 1
   }
   if total_v == 0 {
-    tc.eq_expansive_cache.set(ckey, false)
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
   let edge_u : Array[Int] = []
@@ -4285,7 +4301,9 @@ fn eq_has_expansive_cycle(
     gd = gd + 1
   }
   if edge_u.length() == 0 {
-    tc.eq_expansive_cache.set(ckey, false)
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
   let dist : Array[Int] = []
@@ -4309,16 +4327,22 @@ fn eq_has_expansive_cycle(
       ei = ei + 1
     }
     if !any_relaxed {
-      tc.eq_expansive_cache.set(ckey, false)
+      if use_cache {
+        tc.eq_expansive_cache.set(ckey, false)
+      }
       return false
     }
     if round == total_v - 1 {
-      tc.eq_expansive_cache.set(ckey, true)
+      if use_cache {
+        tc.eq_expansive_cache.set(ckey, true)
+      }
       return true
     }
     round = round + 1
   }
-  tc.eq_expansive_cache.set(ckey, false)
+  if use_cache {
+    tc.eq_expansive_cache.set(ckey, false)
+  }
   false
 }
 
@@ -11553,6 +11577,13 @@ fn eq_comparable(tc : TypeChecker, t : Ty) -> Bool {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TPtr | TUnit | TParam(_) | TNever | TError =>
       return true
     _ => ()
+  }
+  if ty_has_tparam(t) {
+    return if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, true) {
+      false
+    } else {
+      eq_comparable_path(tc, t, 0, [], [], Map([]), [999999])
+    }
   }
   tc_eq_cache_sync(tc)
   let ckey = tc_eq_ty_key(t)

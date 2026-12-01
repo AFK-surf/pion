@@ -35351,8 +35351,12 @@ fn qbe_emit_strview_eq_raw(
 }
 
 ///|
-fn qbe_nominal_cache_key(g : QbeGen, name : String, args : Array[Ty], rty : Ty) -> String {
-  let base = if args.length() == 0 { name } else { ty_to_string(rty) }
+fn qbe_ty_prop_cache_key(g : QbeGen, rty : Ty) -> String {
+  let base = match rty {
+    TStruct(name, args) => if args.length() == 0 { "S|" + name } else { ty_to_string(rty) }
+    TEnum(name, args) => if args.length() == 0 { "E|" + name } else { ty_to_string(rty) }
+    _ => ty_to_string(rty)
+  }
   if g.mono_pkg == "" {
     base
   } else {
@@ -35361,126 +35365,26 @@ fn qbe_nominal_cache_key(g : QbeGen, name : String, args : Array[Ty], rty : Ty) 
 }
 
 ///|
-/// Internal walk returning 0 = false, 1 = definite true, 2 = conservative true via depth > 64 cap.
 fn qbe_ty_may_contain_float_walk(
   g : QbeGen,
   rty : Ty,
   visited : Map[String, Bool],
   depth : Int,
-) -> Int {
-  if depth > 64 {
-    return 2
-  }
-  match rty {
-    TDouble | TFloat | TParam(_) => 1
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_may_contain_float_walk(g, e, visited, depth + 1)
-    TResult(a, b) => {
-      let ra = qbe_ty_may_contain_float_walk(g, a, visited, depth + 1)
-      if ra != 0 {
-        ra
-      } else {
-        qbe_ty_may_contain_float_walk(g, b, visited, depth + 1)
-      }
-    }
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        let ri = qbe_ty_may_contain_float_walk(g, es[i], visited, depth + 1)
-        if ri != 0 {
-          return ri
-        }
-        i = i + 1
-      }
-      0
-    }
-    TStruct(sname, sargs) => {
-      let ckey = qbe_nominal_cache_key(g, sname, sargs, rty)
-      match g.may_float_cache.get(ckey) {
-        Some(v) => return if v { 1 } else { 0 }
-        None => ()
-      }
-      if visited.contains(ckey) {
-        return 0
-      }
-      visited.set(ckey, true)
-      match qbe_lookup_struct_info(g, sname) {
-        None => 1
-        Some(sinfo) => {
-          let subst = make_subst(sinfo.decl.type_params, sargs)
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            let rf = qbe_ty_may_contain_float_walk(
-              g,
-              subst_ty(sinfo.field_tys[fi], subst),
-              visited,
-              depth + 1,
-            )
-            if rf != 0 {
-              return rf
-            }
-            fi = fi + 1
-          }
-          0
-        }
-      }
-    }
-    TEnum(ename, eargs) => {
-      let ckey = qbe_nominal_cache_key(g, ename, eargs, rty)
-      match g.may_float_cache.get(ckey) {
-        Some(v) => return if v { 1 } else { 0 }
-        None => ()
-      }
-      if visited.contains(ckey) {
-        return 0
-      }
-      visited.set(ckey, true)
-      match qbe_lookup_enum_info(g, ename) {
-        None => 1
-        Some(einfo) => {
-          let subst = make_subst(einfo.decl.type_params, eargs)
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              let rf = qbe_ty_may_contain_float_walk(
-                g,
-                subst_ty(v.field_tys[fi], subst),
-                visited,
-                depth + 1,
-              )
-              if rf != 0 {
-                return rf
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          0
-        }
-      }
-    }
-    _ => 0
-  }
-}
-
-///|
-fn qbe_ty_may_contain_float_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+) -> Bool {
   if depth > 64 {
     return true
   }
   match rty {
     TDouble | TFloat | TParam(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_may_contain_float_fast(g, e, depth + 1)
+      qbe_ty_may_contain_float_walk(g, e, visited, depth + 1)
     TResult(a, b) =>
-      qbe_ty_may_contain_float_fast(g, a, depth + 1) ||
-      qbe_ty_may_contain_float_fast(g, b, depth + 1)
+      qbe_ty_may_contain_float_walk(g, a, visited, depth + 1) ||
+      qbe_ty_may_contain_float_walk(g, b, visited, depth + 1)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if qbe_ty_may_contain_float_fast(g, es[i], depth + 1) {
+        if qbe_ty_may_contain_float_walk(g, es[i], visited, depth + 1) {
           return true
         }
         i = i + 1
@@ -35488,39 +35392,95 @@ fn qbe_ty_may_contain_float_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
       false
     }
     TStruct(sname, sargs) => {
-      let ckey = qbe_nominal_cache_key(g, sname, sargs, rty)
-      match g.may_float_cache.get(ckey) {
-        Some(v) => v
-        None => {
-          let code = qbe_ty_may_contain_float_walk(g, rty, Map([]), depth)
-          if code == 0 {
-            g.may_float_cache.set(ckey, false)
-            false
-          } else {
-            if code == 1 || depth == 0 {
-              g.may_float_cache.set(ckey, true)
+      let key = ty_to_string(rty)
+      if visited.contains(key) {
+        return false
+      }
+      visited.set(key, true)
+      match qbe_lookup_struct_info(g, sname) {
+        None => true
+        Some(sinfo) => {
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut fi = 0
+          while fi < sinfo.field_tys.length() {
+            if qbe_ty_may_contain_float_walk(
+              g,
+              subst_ty(sinfo.field_tys[fi], subst),
+              visited,
+              depth + 1,
+            ) {
+              return true
             }
-            true
+            fi = fi + 1
           }
+          false
         }
       }
     }
     TEnum(ename, eargs) => {
-      let ckey = qbe_nominal_cache_key(g, ename, eargs, rty)
-      match g.may_float_cache.get(ckey) {
-        Some(v) => v
-        None => {
-          let code = qbe_ty_may_contain_float_walk(g, rty, Map([]), depth)
-          if code == 0 {
-            g.may_float_cache.set(ckey, false)
-            false
-          } else {
-            if code == 1 || depth == 0 {
-              g.may_float_cache.set(ckey, true)
+      let key = ty_to_string(rty)
+      if visited.contains(key) {
+        return false
+      }
+      visited.set(key, true)
+      match qbe_lookup_enum_info(g, ename) {
+        None => true
+        Some(einfo) => {
+          let subst = make_subst(einfo.decl.type_params, eargs)
+          let mut vi = 0
+          while vi < einfo.variants.length() {
+            let v = einfo.variants[vi]
+            let mut fi = 0
+            while fi < v.field_tys.length() {
+              if qbe_ty_may_contain_float_walk(
+                g,
+                subst_ty(v.field_tys[fi], subst),
+                visited,
+                depth + 1,
+              ) {
+                return true
+              }
+              fi = fi + 1
             }
-            true
+            vi = vi + 1
           }
+          false
         }
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
+/// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
+/// mutual-recursion semantics remain 100% identical to unmemoized traversal.
+fn qbe_ty_may_contain_float_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+  if depth > 64 {
+    return true
+  }
+  match rty {
+    TDouble | TFloat | TParam(_) => true
+    TArray(_)
+    | TFixedArray(_)
+    | TImmArray(_)
+    | TOption(_)
+    | TResult(_, _)
+    | TTuple(_)
+    | TStruct(_, _)
+    | TEnum(_, _) => {
+      if depth == 0 && !qbe_ty_has_param(rty) {
+        let ckey = qbe_ty_prop_cache_key(g, rty)
+        match g.may_float_cache.get(ckey) {
+          Some(v) => return v
+          None => ()
+        }
+        let res = qbe_ty_may_contain_float_walk(g, rty, Map([]), 0)
+        g.may_float_cache.set(ckey, res)
+        res
+      } else {
+        qbe_ty_may_contain_float_walk(g, rty, Map([]), depth)
       }
     }
     _ => false
@@ -35537,7 +35497,7 @@ fn qbe_ty_may_contain_float_resolved(
   if visited.length() == 0 {
     qbe_ty_may_contain_float_fast(g, rty, depth)
   } else {
-    qbe_ty_may_contain_float_walk(g, rty, visited, depth) != 0
+    qbe_ty_may_contain_float_walk(g, rty, visited, depth)
   }
 }
 
@@ -35547,139 +35507,31 @@ fn qbe_ty_may_contain_float(g : QbeGen, ty : Ty, visited : Map[String, Bool]) ->
   if visited.length() == 0 {
     qbe_ty_may_contain_float_fast(g, rty, 0)
   } else {
-    qbe_ty_may_contain_float_walk(g, rty, visited, 0) != 0
+    qbe_ty_may_contain_float_walk(g, rty, visited, 0)
   }
 }
 
 ///|
-/// Internal walk returning 0 = false, 1 = definite true, 2 = conservative true via depth > 64 cap.
 fn qbe_ty_has_custom_eq_walk(
   g : QbeGen,
   rty : Ty,
   visited : Map[String, Bool],
   depth : Int,
-) -> Int {
-  if depth > 64 {
-    return 2
-  }
-  match rty {
-    TParam(_) => 1
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_has_custom_eq_walk(g, e, visited, depth + 1)
-    TResult(a, b) => {
-      let ra = qbe_ty_has_custom_eq_walk(g, a, visited, depth + 1)
-      if ra != 0 {
-        ra
-      } else {
-        qbe_ty_has_custom_eq_walk(g, b, visited, depth + 1)
-      }
-    }
-    TTuple(es) => {
-      let mut i = 0
-      while i < es.length() {
-        let ri = qbe_ty_has_custom_eq_walk(g, es[i], visited, depth + 1)
-        if ri != 0 {
-          return ri
-        }
-        i = i + 1
-      }
-      0
-    }
-    TStruct(sname, sargs) => {
-      let ckey = qbe_nominal_cache_key(g, sname, sargs, rty)
-      match g.custom_eq_cache.get(ckey) {
-        Some(v) => return if v { 1 } else { 0 }
-        None => ()
-      }
-      match qbe_lookup_builtin_eq_impl(g, rty) {
-        Some(_) => return 1
-        None => ()
-      }
-      if visited.contains(ckey) {
-        return 0
-      }
-      visited.set(ckey, true)
-      match qbe_lookup_struct_info(g, sname) {
-        None => 1
-        Some(sinfo) => {
-          let subst = make_subst(sinfo.decl.type_params, sargs)
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            let rf = qbe_ty_has_custom_eq_walk(
-              g,
-              subst_ty(sinfo.field_tys[fi], subst),
-              visited,
-              depth + 1,
-            )
-            if rf != 0 {
-              return rf
-            }
-            fi = fi + 1
-          }
-          0
-        }
-      }
-    }
-    TEnum(ename, eargs) => {
-      let ckey = qbe_nominal_cache_key(g, ename, eargs, rty)
-      match g.custom_eq_cache.get(ckey) {
-        Some(v) => return if v { 1 } else { 0 }
-        None => ()
-      }
-      match qbe_lookup_builtin_eq_impl(g, rty) {
-        Some(_) => return 1
-        None => ()
-      }
-      if visited.contains(ckey) {
-        return 0
-      }
-      visited.set(ckey, true)
-      match qbe_lookup_enum_info(g, ename) {
-        None => 1
-        Some(einfo) => {
-          let subst = make_subst(einfo.decl.type_params, eargs)
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              let rf = qbe_ty_has_custom_eq_walk(
-                g,
-                subst_ty(v.field_tys[fi], subst),
-                visited,
-                depth + 1,
-              )
-              if rf != 0 {
-                return rf
-              }
-              fi = fi + 1
-            }
-            vi = vi + 1
-          }
-          0
-        }
-      }
-    }
-    _ => 0
-  }
-}
-
-///|
-fn qbe_ty_has_custom_eq_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+) -> Bool {
   if depth > 64 {
     return true
   }
   match rty {
     TParam(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_has_custom_eq_fast(g, e, depth + 1)
+      qbe_ty_has_custom_eq_walk(g, e, visited, depth + 1)
     TResult(a, b) =>
-      qbe_ty_has_custom_eq_fast(g, a, depth + 1) ||
-      qbe_ty_has_custom_eq_fast(g, b, depth + 1)
+      qbe_ty_has_custom_eq_walk(g, a, visited, depth + 1) ||
+      qbe_ty_has_custom_eq_walk(g, b, visited, depth + 1)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if qbe_ty_has_custom_eq_fast(g, es[i], depth + 1) {
+        if qbe_ty_has_custom_eq_walk(g, es[i], visited, depth + 1) {
           return true
         }
         i = i + 1
@@ -35687,39 +35539,103 @@ fn qbe_ty_has_custom_eq_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
       false
     }
     TStruct(sname, sargs) => {
-      let ckey = qbe_nominal_cache_key(g, sname, sargs, rty)
-      match g.custom_eq_cache.get(ckey) {
-        Some(v) => v
-        None => {
-          let code = qbe_ty_has_custom_eq_walk(g, rty, Map([]), depth)
-          if code == 0 {
-            g.custom_eq_cache.set(ckey, false)
-            false
-          } else {
-            if code == 1 || depth == 0 {
-              g.custom_eq_cache.set(ckey, true)
+      match qbe_lookup_builtin_eq_impl(g, rty) {
+        Some(_) => return true
+        None => ()
+      }
+      let key = ty_to_string(rty)
+      if visited.contains(key) {
+        return false
+      }
+      visited.set(key, true)
+      match qbe_lookup_struct_info(g, sname) {
+        None => true
+        Some(sinfo) => {
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut fi = 0
+          while fi < sinfo.field_tys.length() {
+            if qbe_ty_has_custom_eq_walk(
+              g,
+              subst_ty(sinfo.field_tys[fi], subst),
+              visited,
+              depth + 1,
+            ) {
+              return true
             }
-            true
+            fi = fi + 1
           }
+          false
         }
       }
     }
     TEnum(ename, eargs) => {
-      let ckey = qbe_nominal_cache_key(g, ename, eargs, rty)
-      match g.custom_eq_cache.get(ckey) {
-        Some(v) => v
-        None => {
-          let code = qbe_ty_has_custom_eq_walk(g, rty, Map([]), depth)
-          if code == 0 {
-            g.custom_eq_cache.set(ckey, false)
-            false
-          } else {
-            if code == 1 || depth == 0 {
-              g.custom_eq_cache.set(ckey, true)
+      match qbe_lookup_builtin_eq_impl(g, rty) {
+        Some(_) => return true
+        None => ()
+      }
+      let key = ty_to_string(rty)
+      if visited.contains(key) {
+        return false
+      }
+      visited.set(key, true)
+      match qbe_lookup_enum_info(g, ename) {
+        None => true
+        Some(einfo) => {
+          let subst = make_subst(einfo.decl.type_params, eargs)
+          let mut vi = 0
+          while vi < einfo.variants.length() {
+            let v = einfo.variants[vi]
+            let mut fi = 0
+            while fi < v.field_tys.length() {
+              if qbe_ty_has_custom_eq_walk(
+                g,
+                subst_ty(v.field_tys[fi], subst),
+                visited,
+                depth + 1,
+              ) {
+                return true
+              }
+              fi = fi + 1
             }
-            true
+            vi = vi + 1
           }
+          false
         }
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
+/// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
+/// mutual-recursion semantics remain 100% identical to unmemoized traversal.
+fn qbe_ty_has_custom_eq_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+  if depth > 64 {
+    return true
+  }
+  match rty {
+    TParam(_) => true
+    TArray(_)
+    | TFixedArray(_)
+    | TImmArray(_)
+    | TOption(_)
+    | TResult(_, _)
+    | TTuple(_)
+    | TStruct(_, _)
+    | TEnum(_, _) => {
+      if depth == 0 && !qbe_ty_has_param(rty) {
+        let ckey = qbe_ty_prop_cache_key(g, rty)
+        match g.custom_eq_cache.get(ckey) {
+          Some(v) => return v
+          None => ()
+        }
+        let res = qbe_ty_has_custom_eq_walk(g, rty, Map([]), 0)
+        g.custom_eq_cache.set(ckey, res)
+        res
+      } else {
+        qbe_ty_has_custom_eq_walk(g, rty, Map([]), depth)
       }
     }
     _ => false
@@ -35736,7 +35652,7 @@ fn qbe_ty_has_custom_eq_resolved(
   if visited.length() == 0 {
     qbe_ty_has_custom_eq_fast(g, rty, depth)
   } else {
-    qbe_ty_has_custom_eq_walk(g, rty, visited, depth) != 0
+    qbe_ty_has_custom_eq_walk(g, rty, visited, depth)
   }
 }
 
@@ -35746,7 +35662,7 @@ fn qbe_ty_has_custom_eq(g : QbeGen, ty : Ty, visited : Map[String, Bool]) -> Boo
   if visited.length() == 0 {
     qbe_ty_has_custom_eq_fast(g, rty, 0)
   } else {
-    qbe_ty_has_custom_eq_walk(g, rty, visited, 0) != 0
+    qbe_ty_has_custom_eq_walk(g, rty, visited, 0)
   }
 }
 
