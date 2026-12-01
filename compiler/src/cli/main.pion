@@ -16814,7 +16814,6 @@ fn drv_exec_test_jobs(
   jobs_list : Array[DrvTestJob],
   par : Int,
   as_json : Bool,
-  print_status : Bool,
   isolate : Bool,
   active_target : String,
   release : Bool,
@@ -17000,7 +16999,7 @@ fn drv_exec_test_jobs(
       // The real file name (`.exe` on Windows), so size accounting and
       // `testbin:` eviction hit the binary the link produced.
       new_keys.push(bkey_file)
-      let has_u0 = job_units.length() > 0
+      let has_u0 = job_units.length() > 0 && nw_max > 1
       let u0_args = if has_u0 { job_units[0].args_usep } else { "-" }
       let u0_ji = j.to_string()
       let u0_ui = "0"
@@ -17588,7 +17587,7 @@ fn drv_exec_test_jobs(
       out_pkgs.push(job.label)
       out_names.push(tname)
       out_oks.push(ok)
-      if print_status {
+      if !as_json {
         let shown = if job.label.length() > 0 {
           job.label + "::" + tname
         } else {
@@ -18882,6 +18881,14 @@ fn drv_test_fail(world : World, as_json : Bool, msg : String) -> Int {
 }
 
 ///|
+struct DrvWasmTestJob {
+  label : String
+  ssa_units : Array[String]
+  names : Array[String]
+  run_idx : Array[Int]
+}
+
+///|
 fn drv_exec_wasm_test_units(
   world : World,
   label : String,
@@ -18889,7 +18896,6 @@ fn drv_exec_wasm_test_units(
   tnames : Array[String],
   run_idx : Array[Int],
   as_json : Bool,
-  print_status : Bool,
   release : Bool,
   out_pkgs : Array[String],
   out_names : Array[String],
@@ -18970,7 +18976,7 @@ fn drv_exec_wasm_test_units(
     out_pkgs.push(label)
     out_names.push(tname)
     out_oks.push(ok)
-    if print_status {
+    if !as_json {
       let prefix = if label.length() > 0 { label + "::" } else { "" }
       if ok {
         io_println(world, "ok   " + prefix + tname)
@@ -18989,11 +18995,10 @@ fn drv_pkg_matches_name_set(node : PkgNodeInput, names : Map[String, Bool]) -> B
 }
 
 ///|
-fn drv_run_ws_tests_collect_loaded(
+fn drv_prepare_ws_tests_loaded(
   world : World,
   ws : DrvWsLoad,
   root_dir : String,
-  ws_load_ms : Int64,
   as_json : Bool,
   filter : String,
   cli_libs : Array[String],
@@ -19004,16 +19009,15 @@ fn drv_run_ws_tests_collect_loaded(
   exclude_pkgs : Array[String],
   no_deps : Bool,
   jobs : Int,
-  isolate : Bool,
   active_target : String,
   release : Bool,
+  pin : DrvCasPinSession,
   out_tested : Array[String],
   out_tested_slots : Array[Int],
-  out_pkg_test_start : Array[Int],
-  out_pkg_test_len : Array[Int],
-  out_pkgs : Array[String],
-  out_names : Array[String],
-  out_oks : Array[Bool],
+  out_native_jobs : Array[Option[DrvTestJob]],
+  out_wasm_jobs : Array[Option[DrvWasmTestJob]],
+  out_temp_ssas : Array[String],
+  out_trace_ms : Array[Int64],
 ) -> Result[Int, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let t_start = clock_now_ms(world)
@@ -19257,7 +19261,6 @@ fn drv_run_ws_tests_collect_loaded(
   }
   let cache_dir = drv_resolve_cache_dir(world)
   let j2_mask = drv_j2_disable_mask(world)
-  let pin = drv_cas_pin_open(world, cache_dir)
   if drv_target_is_wasm(active_target) {
     let dep_imported : Array[Option[ImportedPkg]] = []
     let dep_ssas : Array[String] = []
@@ -19314,6 +19317,9 @@ fn drv_run_ws_tests_collect_loaded(
       }
       k = k + 1
     }
+    let local_tested : Array[String] = []
+    let local_slots : Array[Int] = []
+    let local_wasm : Array[Option[DrvWasmTestJob]] = []
     si = 0
     while si < selected.length() {
       let node = nodes[selected[si]]
@@ -19367,58 +19373,44 @@ fn drv_run_ws_tests_collect_loaded(
       }
       cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
       cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-      out_tested.push(node.declared_name)
-      out_tested_slots.push(selected_slots[si])
-      let before_n = out_pkgs.length()
+      local_tested.push(node.declared_name)
+      local_slots.push(selected_slots[si])
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       if run_idx.length() > 0 {
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(test_res.ssa, ns_prefix))
-        match drv_exec_wasm_test_units(
-          world,
-          node.declared_name,
-          ssa_units,
-          tnames,
-          run_idx,
-          as_json,
-          false,
-          release,
-          out_pkgs,
-          out_names,
-          out_oks,
-          pin,
-        ) {
-          Err(e) => {
-            drv_cas_pin_close(world, pin)
-            return Err(e)
-          }
-          Ok(_) => ()
-        }
+        local_wasm.push(Some(DrvWasmTestJob::{
+          label: node.declared_name,
+          ssa_units: ssa_units,
+          names: tnames,
+          run_idx: run_idx,
+        }))
+      } else {
+        local_wasm.push(None)
       }
-      out_pkg_test_start.push(before_n)
-      out_pkg_test_len.push(out_pkgs.length() - before_n)
       si = si + 1
     }
-    drv_cas_post_run_evict(world, cache_dir, pin, [])
+    si = 0
+    while si < local_tested.length() {
+      out_tested.push(local_tested[si])
+      out_tested_slots.push(local_slots[si])
+      out_native_jobs.push(None)
+      out_wasm_jobs.push(local_wasm[si])
+      si = si + 1
+    }
     return Ok(deps_skipped)
   }
   let t_loaded = clock_now_ms(world)
   let built = match drv_build_needed_objects(world, nodes, topo.order, trans, need, jobs, as_json, active_target, release, pin) {
-    Err(msg) => {
-      drv_cas_pin_close(world, pin)
-      return Err(msg)
-    }
+    Err(msg) => return Err(msg)
     Ok(v) => v
   }
   let t_built = clock_now_ms(world)
   let qbe_target = active_target
   let rt_lib = match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
-    Err(msg) => {
-      drv_cas_pin_close(world, pin)
-      return Err(msg)
-    }
+    Err(msg) => return Err(msg)
     Ok(p) => p
   }
   let need_cstub : Array[Bool] = []
@@ -19489,7 +19481,6 @@ fn drv_run_ws_tests_collect_loaded(
           pin,
         )
       }
-      drv_cas_pin_close(world, pin)
       return Err(msg)
     }
     Ok(_) => ()
@@ -19524,7 +19515,6 @@ fn drv_run_ws_tests_collect_loaded(
               pin,
             )
           }
-          drv_cas_pin_close(world, pin)
           return Err(msg)
         }
         Ok(_) => pkg_rc_objs[k] = rc_objs
@@ -19557,7 +19547,6 @@ fn drv_run_ws_tests_collect_loaded(
                 pin,
               )
             }
-            drv_cas_pin_close(world, pin)
             return Err(msg)
           }
           Ok(_) => pkg_test_rc_objs[k] = trc_objs
@@ -19623,10 +19612,7 @@ fn drv_run_ws_tests_collect_loaded(
       tpaths,
       tsources,
     ) {
-      Err(msg) => {
-        drv_cas_pin_close(world, pin)
-        return Err(msg)
-      }
+      Err(msg) => return Err(msg)
       Ok(_) => ()
     }
     let deps = drv_collect_test_job_deps(
@@ -19767,6 +19753,7 @@ fn drv_run_ws_tests_collect_loaded(
   let nw_max = if jobs > 0 { jobs } else { drv_default_jobs(world) }
   let nmiss = miss_si.length()
   let ssa_stamp = drv_tmp_tag(world, "test_ssa")
+  let created_ssas : Array[String] = []
   if nmiss > 0 && (nmiss <= 1 || nw_max <= 1) {
     // Use a fresh empty cache so serial and parallel branches share identical
     // stub-first dependency loading and produce identical test SSA / testobj keys.
@@ -19776,7 +19763,6 @@ fn drv_run_ws_tests_collect_loaded(
       serial_loaded.push(None)
       k = k + 1
     }
-    let created_ssas : Array[String] = []
     let mut mi = 0
     while mi < nmiss {
       let cur_si = miss_si[mi]
@@ -19805,7 +19791,6 @@ fn drv_run_ws_tests_collect_loaded(
       )
       if cr.diagnostics.length() > 0 {
         drv_remove_temp_files(world, created_ssas)
-        drv_cas_pin_close(world, pin)
         return Err(check_result_to_json(cr.diagnostics))
       }
       cr.tc.pkg_root = miss_pkg_roots[mi]
@@ -19864,7 +19849,6 @@ fn drv_run_ws_tests_collect_loaded(
         let spath = tb_dir + "/" + okey + ".ssa.tmp." + ssa_stamp + "_" + cur_si.to_string()
         if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
           drv_remove_temp_files(world, created_ssas)
-          drv_cas_pin_close(world, pin)
           return Err("failed to write test ssa: " + spath)
         }
         created_ssas.push(spath)
@@ -20179,7 +20163,6 @@ fn drv_run_ws_tests_collect_loaded(
         }
         mi = mi + 1
       }
-      drv_cas_pin_close(world, pin)
       return Err(first_err)
     }
     mi = 0
@@ -20195,6 +20178,7 @@ fn drv_run_ws_tests_collect_loaded(
         let okey = rf[4]
         let spath = rf[5]
         let deps = miss_deps[mi]
+        created_ssas.push(spath)
         job_slots[cur_si] = Some(DrvTestJob::{
           label: node.declared_name,
           ssa: "",
@@ -20239,51 +20223,24 @@ fn drv_run_ws_tests_collect_loaded(
       )
     }
   }
-  let test_jobs : Array[DrvTestJob] = []
-  let base_tests = out_pkgs.length()
-  let mut cursor = base_tests
+  let mut ci = 0
+  while ci < created_ssas.length() {
+    out_temp_ssas.push(created_ssas[ci])
+    ci = ci + 1
+  }
   si = 0
   while si < nsel {
     out_tested.push(nodes[selected[si]].declared_name)
     out_tested_slots.push(selected_slots[si])
-    match job_slots[si] {
-      Some(job) => {
-        let cnt = job.run_idx.length()
-        out_pkg_test_start.push(cursor)
-        out_pkg_test_len.push(cnt)
-        cursor = cursor + cnt
-        test_jobs.push(job)
-      }
-      None => {
-        out_pkg_test_start.push(cursor)
-        out_pkg_test_len.push(0)
-      }
-    }
+    out_native_jobs.push(job_slots[si])
+    out_wasm_jobs.push(None)
     si = si + 1
   }
   let t_checked = clock_now_ms(world)
-  match drv_exec_test_jobs(world, test_jobs, jobs, as_json, false, isolate, active_target, release, out_pkgs, out_names, out_oks, pin) {
-    Err(e) => {
-      drv_cas_pin_close(world, pin)
-      return Err(e)
-    }
-    Ok(_) => ()
-  }
-  drv_cas_post_run_evict(world, cache_dir, pin, [])
-  if trace {
-    let t_end = clock_now_ms(world)
-    io_eprintln(
-      world,
-      "[test] load=" +
-      (ws_load_ms + (t_loaded - t_start)).to_string() +
-      "ms objs=" +
-      (t_built - t_loaded).to_string() +
-      "ms check+emit=" +
-      (t_checked - t_built).to_string() +
-      "ms bins+run=" +
-      (t_end - t_checked).to_string() +
-      "ms",
-    )
+  if out_trace_ms.length() >= 3 {
+    out_trace_ms[0] = out_trace_ms[0] + (t_loaded - t_start)
+    out_trace_ms[1] = out_trace_ms[1] + (t_built - t_loaded)
+    out_trace_ms[2] = out_trace_ms[2] + (t_checked - t_built)
   }
   Ok(deps_skipped)
 }
@@ -20396,7 +20353,7 @@ fn drv_group_test_manifest_dirs(
 ///|
 fn drv_validate_test_pkg_filters(
   groups : Array[DrvTestDirGroup],
-  ws_loads : Array[DrvWsLoad],
+  ws_loads : Array[Option[DrvWsLoad]],
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
 ) -> Result[Unit, String] {
@@ -20406,12 +20363,17 @@ fn drv_validate_test_pkg_filters(
   let known : Map[String, Bool] = Map([])
   let mut gi = 0
   while gi < ws_loads.length() {
-    let nodes = ws_loads[gi].nodes
-    let mut ni = 0
-    while ni < nodes.length() {
-      known.set(nodes[ni].declared_name, true)
-      known.set(nodes[ni].name, true)
-      ni = ni + 1
+    match ws_loads[gi] {
+      Some(ws) => {
+        let nodes = ws.nodes
+        let mut ni = 0
+        while ni < nodes.length() {
+          known.set(nodes[ni].declared_name, true)
+          known.set(nodes[ni].name, true)
+          ni = ni + 1
+        }
+      }
+      None => ()
     }
     gi = gi + 1
   }
@@ -20523,8 +20485,11 @@ fn drv_run_tests_cmd(
       manifest_dirs,
       coalesce_enclosing,
     )
-    let ws_loads : Array[DrvWsLoad] = []
-    let ws_load_mss : Array[Int64] = []
+    let cache_dir = drv_resolve_cache_dir(world)
+    let pin = drv_cas_pin_open(world, cache_dir)
+    let ws_loads : Array[Option[DrvWsLoad]] = []
+    let trace_ms : Array[Int64] = [0L, 0L, 0L]
+    let mut had_prep_err = false
     let mut gi = 0
     while gi < groups.length() {
       let g = groups[gi]
@@ -20539,9 +20504,18 @@ fn drv_run_tests_cmd(
         "",
         active_target,
       ) {
-        Err(msg) => return drv_test_fail(world, as_json, msg)
+        Err(msg) => {
+          if as_json {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, true, msg)
+          }
+          let _ = drv_test_fail(world, false, msg)
+          had_prep_err = true
+          ws_loads.push(None)
+        }
         Ok(ws) => {
           let lms = clock_now_ms(world) - t_load0
+          trace_ms[0] = trace_ms[0] + lms
           if trace {
             io_eprintln(
               world,
@@ -20553,139 +20527,192 @@ fn drv_run_tests_cmd(
               ws.nodes.length().to_string(),
             )
           }
-          ws_loads.push(ws)
-          ws_load_mss.push(lms)
+          ws_loads.push(Some(ws))
         }
       }
       gi = gi + 1
     }
-    match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
-      Err(msg) => return drv_test_fail(world, as_json, msg)
-      Ok(_) => ()
+    if !had_prep_err {
+      match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
+        Err(msg) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, msg)
+        }
+        Ok(_) => ()
+      }
     }
-    let g_tested_all : Array[Array[String]] = []
-    let g_slots_all : Array[Array[Int]] = []
-    let g_starts_all : Array[Array[Int]] = []
-    let g_lens_all : Array[Array[Int]] = []
-    let g_pkgs_all : Array[Array[String]] = []
-    let g_names_all : Array[Array[String]] = []
-    let g_oks_all : Array[Array[Bool]] = []
+    // Phase 1: prepare every loaded workspace group (dep objects + test SSA /
+    // Wasm units) without running tests yet. In `--json` mode any prepare error
+    // preserves the single-document error contract; in text mode independent
+    // roots continue so passing roots still run and report.
+    let prep_tested : Array[String] = []
+    let prep_slots : Array[Int] = []
+    let prep_native_jobs : Array[Option[DrvTestJob]] = []
+    let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
+    let prep_temp_ssas : Array[String] = []
     let mut total_deps_skipped = 0
     gi = 0
     while gi < groups.length() {
-      let g = groups[gi]
-      let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
-      let gt : Array[String] = []
-      let gsl : Array[Int] = []
-      let gst : Array[Int] = []
-      let gln : Array[Int] = []
-      let gp : Array[String] = []
-      let gn : Array[String] = []
-      let gok : Array[Bool] = []
-      match drv_run_ws_tests_collect_loaded(
-        world,
-        ws_loads[gi],
-        g.root_dir,
-        ws_load_mss[gi],
-        as_json,
-        filter,
-        cli_libs,
-        edirs,
-        g.slot_indices,
-        g.slot_member_canons,
-        only_pkgs,
-        exclude_pkgs,
-        no_deps,
-        jobs,
-        isolate,
-        active_target,
-        release,
-        gt,
-        gsl,
-        gst,
-        gln,
-        gp,
-        gn,
-        gok,
-      ) {
-        Err(msg) => return drv_test_fail(world, as_json, msg)
-        Ok(ds) => total_deps_skipped = total_deps_skipped + ds
+      match ws_loads[gi] {
+        Some(ws) => {
+          let g = groups[gi]
+          let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+          match drv_prepare_ws_tests_loaded(
+            world,
+            ws,
+            g.root_dir,
+            as_json,
+            filter,
+            cli_libs,
+            edirs,
+            g.slot_indices,
+            g.slot_member_canons,
+            only_pkgs,
+            exclude_pkgs,
+            no_deps,
+            jobs,
+            active_target,
+            release,
+            pin,
+            prep_tested,
+            prep_slots,
+            prep_native_jobs,
+            prep_wasm_jobs,
+            prep_temp_ssas,
+            trace_ms,
+          ) {
+            Err(msg) => {
+              if as_json {
+                drv_remove_temp_files(world, prep_temp_ssas)
+                drv_cas_pin_close(world, pin)
+                return drv_test_fail(world, true, msg)
+              }
+              let _ = drv_test_fail(world, false, msg)
+              had_prep_err = true
+            }
+            Ok(ds) => total_deps_skipped = total_deps_skipped + ds
+          }
+        }
+        None => ()
       }
-      g_tested_all.push(gt)
-      g_slots_all.push(gsl)
-      g_starts_all.push(gst)
-      g_lens_all.push(gln)
-      g_pkgs_all.push(gp)
-      g_names_all.push(gn)
-      g_oks_all.push(gok)
       gi = gi + 1
     }
-    // Single unified O(S + P + T) reassembly in original CLI target slot order
-    // for both single-group and multi-group runs, and both JSON and text output.
+    if prep_tested.length() == 0 && had_prep_err {
+      drv_remove_temp_files(world, prep_temp_ssas)
+      drv_cas_pin_close(world, pin)
+      return 1
+    }
+    // Phase 2: bucket all prepared packages in O(S + P) by original CLI target
+    // slot before starting any test execution, so both `--jobs 1` execution
+    // order and text / `--json` reporting strictly follow the CLI argument order.
     let n_slots = manifest_dirs.length()
-    let slot_gs : Array[Array[Int]] = []
-    let slot_ps : Array[Array[Int]] = []
+    let slot_items : Array[Array[Int]] = []
     let mut si = 0
     while si < n_slots {
-      slot_gs.push([])
-      slot_ps.push([])
+      slot_items.push([])
       si = si + 1
     }
-    gi = 0
-    while gi < groups.length() {
-      let gsl = g_slots_all[gi]
-      let mut pi = 0
-      while pi < gsl.length() {
-        let mut sidx = gsl[pi]
-        if sidx < 0 || sidx >= n_slots {
-          sidx = n_slots - 1
-        }
-        slot_gs[sidx].push(gi)
-        slot_ps[sidx].push(pi)
-        pi = pi + 1
+    let mut pi = 0
+    while pi < prep_slots.length() {
+      let mut sidx = prep_slots[pi]
+      if sidx < 0 || sidx >= n_slots {
+        sidx = n_slots - 1
       }
-      gi = gi + 1
+      slot_items[sidx].push(pi)
+      pi = pi + 1
     }
-    let is_wasm = drv_target_is_wasm(active_target)
     let all_tested : Array[String] = []
-    let all_pkgs : Array[String] = []
-    let all_names : Array[String] = []
-    let all_oks : Array[Bool] = []
+    let ordered_native_jobs : Array[DrvTestJob] = []
+    let ordered_wasm_jobs : Array[DrvWasmTestJob] = []
     si = 0
     while si < n_slots {
-      let sgs = slot_gs[si]
-      let sps = slot_ps[si]
+      let bucket = slot_items[si]
       let mut bi = 0
-      while bi < sgs.length() {
-        let gidx = sgs[bi]
-        let pidx = sps[bi]
-        all_tested.push(g_tested_all[gidx][pidx])
-        let start = g_starts_all[gidx][pidx]
-        let end = start + g_lens_all[gidx][pidx]
-        let gp = g_pkgs_all[gidx]
-        let gn = g_names_all[gidx]
-        let gok = g_oks_all[gidx]
-        let mut k = start
-        while k < end {
-          let pkg = gp[k]
-          let tname = gn[k]
-          let ok = gok[k]
-          all_pkgs.push(pkg)
-          all_names.push(tname)
-          all_oks.push(ok)
-          if !as_json {
-            let shown = if pkg.length() > 0 { pkg + "::" + tname } else { tname }
-            if is_wasm {
-              io_println(world, (if ok { "ok   " } else { "FAIL " }) + shown)
-            } else {
-              io_println(world, "test " + shown + " ... " + (if ok { "ok" } else { "FAILED" }))
-            }
-          }
-          k = k + 1
+      while bi < bucket.length() {
+        let idx = bucket[bi]
+        all_tested.push(prep_tested[idx])
+        match prep_native_jobs[idx] {
+          Some(job) => ordered_native_jobs.push(job)
+          None => ()
+        }
+        match prep_wasm_jobs[idx] {
+          Some(wjob) => ordered_wasm_jobs.push(wjob)
+          None => ()
         }
         bi = bi + 1
       }
       si = si + 1
+    }
+    let is_wasm = drv_target_is_wasm(active_target)
+    let all_pkgs : Array[String] = []
+    let all_names : Array[String] = []
+    let all_oks : Array[Bool] = []
+    let t_exec0 = clock_now_ms(world)
+    if is_wasm {
+      let mut wi = 0
+      while wi < ordered_wasm_jobs.length() {
+        let wjob = ordered_wasm_jobs[wi]
+        match drv_exec_wasm_test_units(
+          world,
+          wjob.label,
+          wjob.ssa_units,
+          wjob.names,
+          wjob.run_idx,
+          as_json,
+          release,
+          all_pkgs,
+          all_names,
+          all_oks,
+          pin,
+        ) {
+          Err(e) => {
+            if as_json {
+              drv_cas_pin_close(world, pin)
+              return drv_test_fail(world, true, e)
+            }
+            let _ = drv_test_fail(world, false, e)
+            had_prep_err = true
+          }
+          Ok(_) => ()
+        }
+        wi = wi + 1
+      }
+    } else {
+      match drv_exec_test_jobs(
+        world,
+        ordered_native_jobs,
+        jobs,
+        as_json,
+        isolate,
+        active_target,
+        release,
+        all_pkgs,
+        all_names,
+        all_oks,
+        pin,
+      ) {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+    }
+    let t_exec1 = clock_now_ms(world)
+    drv_cas_post_run_evict(world, cache_dir, pin, [])
+    if trace && !is_wasm {
+      io_eprintln(
+        world,
+        "[test] load=" +
+        trace_ms[0].to_string() +
+        "ms objs=" +
+        trace_ms[1].to_string() +
+        "ms check+emit=" +
+        trace_ms[2].to_string() +
+        "ms bins+run=" +
+        (t_exec1 - t_exec0).to_string() +
+        "ms",
+      )
     }
     if as_json {
       io_println(
@@ -20705,7 +20732,7 @@ fn drv_run_tests_cmd(
         }
         fi = fi + 1
       }
-      return 0
+      return if had_prep_err { 1 } else { 0 }
     }
     let rc = drv_print_test_summary(world, all_oks)
     if total_deps_skipped > 0 {
@@ -20716,7 +20743,7 @@ fn drv_run_tests_cmd(
         " local path dependency package(s); pass --deps to also test them",
       )
     }
-    return rc
+    return if had_prep_err { 1 } else { rc }
   }
   if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
@@ -20760,7 +20787,6 @@ fn drv_run_tests_cmd(
         tnames,
         run_idx,
         as_json,
-        !as_json,
         release,
         out_pkgs,
         out_names,
@@ -20834,7 +20860,6 @@ fn drv_run_tests_cmd(
       test_jobs,
       jobs,
       as_json,
-      !as_json,
       isolate,
       active_target,
       release,

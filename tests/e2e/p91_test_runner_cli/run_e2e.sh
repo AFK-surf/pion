@@ -2240,7 +2240,96 @@ if sys.platform != "win32":
         p2 = subprocess.run([pionc, "fmt", "--jobs", "1", sym_lnk, sym_long, sym_tgt], capture_output=True, text=True)
         assert p2.returncode != 0, (p2.returncode, p2.stdout, p2.stderr)
         assert open(sym_tgt).read() == dirty_src, "fmt --jobs 1 reordered target.pion ahead of failing arg 2!"
+
+# 5. --jobs 1 actual execution order across interleaved workspaces (cold, warm, mixed CAS hit/miss)
+#    and text-mode continuation vs JSON single-doc error on mid-list compile failure
+ord_root = os.path.join(td, "par_exec_order")
+ord_w = os.path.join(ord_root, "w")
+ord_v = os.path.join(ord_root, "v")
+ord_log = os.path.join(ord_root, "exec.log").replace("\\", "/")
+os.makedirs(os.path.join(ord_w, "a", "src"), exist_ok=True)
+os.makedirs(os.path.join(ord_w, "c", "src"), exist_ok=True)
+os.makedirs(os.path.join(ord_v, "x", "src"), exist_ok=True)
+open(os.path.join(ord_w, "pion.toml"), "w").write('[workspace]\nmembers = ["a", "c"]\n')
+open(os.path.join(ord_v, "pion.toml"), "w").write('[workspace]\nmembers = ["x"]\n')
+def write_order_pkg(pdir, name, tag, extra=""):
+    open(os.path.join(pdir, "pion.toml"), "w").write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    open(os.path.join(pdir, "src", "main.pion"), "w").write(
+        'extern "C" fn c_fopen(p : Ptr, m : Ptr) -> Ptr = "fopen"\n'
+        'extern "C" fn c_fputs(s : Ptr, f : Ptr) -> Int = "fputs"\n'
+        'extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"\n'
+        f'test "{name}_order" {{\n'
+        f'  let f = c_fopen(str_data_ptr("{ord_log}"), str_data_ptr("a"))\n'
+        f'  let _ = c_fputs(str_data_ptr("{tag}\\n"), f)\n'
+        '  let _ = c_fclose(f)\n'
+        f'  {extra}debug_assert(true, "ok")\n'
+        '}\n'
+    )
+write_order_pkg(os.path.join(ord_w, "c"), "c", "c")
+write_order_pkg(os.path.join(ord_v, "x"), "x", "x")
+write_order_pkg(os.path.join(ord_w, "a"), "a", "a")
+
+ord_cas = os.path.join(td, "cas_par_order")
+os.makedirs(ord_cas, exist_ok=True)
+ord_env = dict(os.environ, PION_CACHE_DIR=ord_cas)
+
+# (a) Cold text mode: actual execution order must be c, x, a
+if os.path.exists(ord_log):
+    os.remove(ord_log)
+p_cold = subprocess.run(
+    [pionc, "test", "--jobs", "1", "--isolate", os.path.join(ord_w, "c"), os.path.join(ord_v, "x"), os.path.join(ord_w, "a")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_cold.returncode == 0, (p_cold.returncode, p_cold.stdout, p_cold.stderr)
+assert open(ord_log).read() == "c\nx\na\n", f"cold text exec order wrong: {open(ord_log).read()!r}"
+assert p_cold.stdout.index("c::c_order") < p_cold.stdout.index("x::x_order") < p_cold.stdout.index("a::a_order"), p_cold.stdout
+
+# (b) Warm JSON mode: actual execution order must still be c, x, a
+os.remove(ord_log)
+p_warm = subprocess.run(
+    [pionc, "test", "--json", "--jobs", "1", "--isolate", os.path.join(ord_w, "c"), os.path.join(ord_v, "x"), os.path.join(ord_w, "a")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_warm.returncode == 0, (p_warm.returncode, p_warm.stdout, p_warm.stderr)
+assert open(ord_log).read() == "c\nx\na\n", f"warm json exec order wrong: {open(ord_log).read()!r}"
+d_warm = json.loads(p_warm.stdout)
+assert d_warm["ok"] is True and d_warm["packages"] == ["c", "x", "a"], d_warm
+
+# (c) Mixed CAS hit/miss (c & a HIT, x MISS): --jobs 1 must NOT run x ahead of c
+write_order_pkg(os.path.join(ord_v, "x"), "x", "x", "let _n = 1 + 1\n  ")
+os.remove(ord_log)
+p_mix = subprocess.run(
+    [pionc, "test", "--jobs", "1", "--isolate", os.path.join(ord_w, "c"), os.path.join(ord_v, "x"), os.path.join(ord_w, "a")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_mix.returncode == 0, (p_mix.returncode, p_mix.stdout, p_mix.stderr)
+assert open(ord_log).read() == "c\nx\na\n", f"mixed hit/miss exec order wrong: {open(ord_log).read()!r}"
+
+# (d) Mid-list independent root compile failure: text mode runs & reports c and x, rc=1; JSON emits single error doc, rc=1
+mid_bad = os.path.join(ord_root, "broken")
+os.makedirs(os.path.join(mid_bad, "src"), exist_ok=True)
+open(os.path.join(mid_bad, "pion.toml"), "w").write('[package]\nname = "broken"\nversion = "0.1.0"\n')
+open(os.path.join(mid_bad, "src", "main.pion"), "w").write('test "bad" { let _ = no_such_symbol_p91() }\n')
+
+os.remove(ord_log)
+p_mid_txt = subprocess.run(
+    [pionc, "test", "--jobs", "1", "--isolate", os.path.join(ord_w, "c"), mid_bad, os.path.join(ord_v, "x")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_mid_txt.returncode == 1, (p_mid_txt.returncode, p_mid_txt.stdout, p_mid_txt.stderr)
+assert open(ord_log).read() == "c\nx\n", f"mid-broken text exec order wrong: {open(ord_log).read()!r}"
+assert "c::c_order ... ok" in p_mid_txt.stdout and "x::x_order ... ok" in p_mid_txt.stdout, p_mid_txt.stdout
+assert "2 passed; 0 failed" in p_mid_txt.stdout, p_mid_txt.stdout
+assert "no_such_symbol_p91" in p_mid_txt.stderr, p_mid_txt.stderr
+
+p_mid_json = subprocess.run(
+    [pionc, "test", "--json", "--jobs", "1", "--isolate", os.path.join(ord_w, "c"), mid_bad, os.path.join(ord_v, "x")],
+    capture_output=True, text=True, env=ord_env,
+)
+assert p_mid_json.returncode == 1, (p_mid_json.returncode, p_mid_json.stdout, p_mid_json.stderr)
+d_mid = json.loads(p_mid_json.stdout)
+assert d_mid.get("ok") is False or "diagnostics" in d_mid, d_mid
 PYEOF
-echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout) & parallel fmt (symlink-safe/fail-fast) -> OK"
+echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout/mid-broken) & parallel fmt (symlink-safe/fail-fast) -> OK"
 
 echo "PASS: p91_test_runner_cli"
