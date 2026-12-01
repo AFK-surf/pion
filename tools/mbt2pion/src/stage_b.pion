@@ -85,6 +85,7 @@ pub fn lookup_missing_method_helper(receiver_ty : String, method_name : String) 
     if method_name == "sort" && receiver_ty == "FixedArray[UInt64]" { return Some("mbt_compat::fixed_array_sort_uint64") }
     if method_name == "sort" && receiver_ty == "FixedArray[Byte]" { return Some("mbt_compat::fixed_array_sort_byte") }
     if method_name == "sort" && receiver_ty == "FixedArray[Char]" { return Some("mbt_compat::fixed_array_sort_char") }
+    if method_name == "sort" && receiver_ty == "FixedArray[String]" { return Some("mbt_compat::fixed_array_sort_string") }
     if method_name == "iter" { return Some("mbt_compat::fixed_array_iter") }
     if method_name == "map" { return Some("mbt_compat::fixed_array_map") }
     if method_name == "fold" { return Some("mbt_compat::fixed_array_fold") }
@@ -12210,4 +12211,87 @@ fn stage_b_infer_closure_param_from_qfi(
     li = li + 1
   }
   (-1, "")
+}
+
+///| `mbt_compat` sort helper for a zero-argument `.sort()` whose receiver `pionc` typed as `rty`
+///| (package hashes stripped), when Pion's built-in sort would order the elements differently from
+///| MoonBit. MoonBit `String::compare` is shortest-UTF-16-length first, then UTF-16 code units; Pion
+///| `Array[String]::sort` is byte order, and it type-checks, so no diagnostic ever routes it.
+fn stage_b_string_sort_helper(rty : String) -> String {
+  let t = rty.trim()
+  if t == "Array[String]" {
+    "mbt_compat::arr_sort_string"
+  } else if t == "FixedArray[String]" {
+    "mbt_compat::fixed_array_sort_string"
+  } else {
+    ""
+  }
+}
+
+///| Rewrite every `<recv>.sort()` whose receiver `pionc` typed as `Array[String]` / `FixedArray[String]`
+///| to `mbt_compat::arr_sort_string(<recv>)` / `mbt_compat::fixed_array_sort_string(<recv>)`, using the
+///| query types of the current files (`pkg_qt` must describe exactly `cur_files`). Receivers whose type is
+///| not proven (missing or ambiguous query types) are left unchanged.
+pub fn stage_b_lower_string_sorts(cur_files : Array[GeneratedFile], pkg_qt : PkgQueryTypes) -> (Array[GeneratedFile], Bool) {
+  if !pkg_qt.ok {
+    return (cur_files, false)
+  }
+  let out_files : Array[GeneratedFile] = []
+  let mut any_changed = false
+  for f in cur_files {
+    if !str_has(f.content, "sort") {
+      out_files.push(f)
+      continue
+    }
+    let qfi = match pkg_qt.files.get(f.rel_path) {
+      Some(q) => q
+      None => {
+        out_files.push(f)
+        continue
+      }
+    }
+    let tokens = lex_moonbit(f.content)
+    let n = tokens.length() - 1
+    let edits : Array[(Int, Int, String)] = []
+    let mut last_end = -1
+    let mut ti = 1
+    while ti + 3 <= n {
+      if tokens[ti].kind == TokenKind::Dot && tokens[ti + 1].kind == TokenKind::Ident && tokens[ti + 1].raw == "sort" &&
+      tokens[ti + 2].kind == TokenKind::LParen && !tokens[ti + 2].newline_before && tokens[ti + 3].kind == TokenKind::RParen {
+        let recv_start_ti = find_receiver_start_token(tokens, ti)
+        if recv_start_ti >= 0 && recv_start_ti < ti {
+          let recv_s_b = tokens[recv_start_ti].start_byte
+          let recv_e_b = tokens[ti - 1].end_byte
+          let call_e_b = tokens[ti + 3].end_byte
+          let body_open = outermost_body_open(tokens, ti)
+          let shadowed = body_open >= 0 && stage_b_is_ident_shadowed_in_fn(tokens, body_open, "mbt_compat")
+          if !shadowed && recv_s_b >= last_end {
+            match qt_lookup_receiver_ty_at_op(qfi, f.content, tokens[ti + 1].start_byte, recv_s_b, call_e_b, true) {
+              Some(raw_rty) => {
+                let helper = stage_b_string_sort_helper(qt_strip_pkg_hash(raw_rty))
+                if helper.length() > 0 {
+                  edits.push((recv_s_b, call_e_b, helper + "(" + f.content.slice(recv_s_b, recv_e_b) + ")"))
+                  last_end = call_e_b
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      ti = ti + 1
+    }
+    if edits.length() > 0 {
+      any_changed = true
+      out_files.push(GeneratedFile::{
+        rel_path: f.rel_path,
+        content: apply_byte_edits(f.content, edits),
+        source_file: f.source_file,
+        anchors: f.anchors,
+      })
+    } else {
+      out_files.push(f)
+    }
+  }
+  (out_files, any_changed)
 }

@@ -1,0 +1,181 @@
+///| MoonBit semantic alignment regressions (expected values are `moon run --target wasm-gc` output):
+///| - `SourceLoc` autofill spans `<file>:<line>:<col>-<end_line>:<end_col>[@<module>]` covering the whole call
+///|   (receiver / `@pkg` included, scalar columns, end just past `)`), and blackbox `@self.T::new(..).m(..)`;
+///| - `is { "k": pat, .. }` map / JSON object patterns in `is` expressions and `is`-chains;
+///| - `Array[String]::sort()` / `FixedArray[String]::sort()` routed to `String::compare` order.
+
+fn sa_has(haystack : String, needle : String) -> Bool {
+  haystack.index_of(needle) >= 0
+}
+
+fn sa_transpile(rel : String, src : String, is_test : Bool, src_prefix : String) -> TranspileResult {
+  let opts = TranspileOptions::{ ..default_options(), with_tests: is_test, src_prefix: src_prefix }
+  transpile_package(
+    [SourceFile::{ rel_path: rel, content: src, is_test: is_test }],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+}
+
+test "semantic align: SourceLoc spans cover the whole call in scalar columns" {
+  let src =
+  "pub struct Box { n : Int }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn Box::see(self : Box, s : String, loc~ : SourceLoc) -> String { s + loc.to_string() }\n" +
+  "#callsite(autofill(loc))\n" +
+  "fn here(x : Int, loc~ : SourceLoc) -> String { x.to_string() + loc.to_string() }\n" +
+  "fn run(f : Box, fs : Array[Box]) -> Array[String] {\n" +
+  "  let out : Array[String] = []\n" +
+  "  out.push(f.see(\"abc\"))\n" +
+  "  let s = \"中文字\"; out.push(f.see(s))\n" +
+  "  out.push(here(1))\n" +
+  "  out.push(  here(\n" +
+  "    2,\n" +
+  "  ))\n" +
+  "  out.push(1 |> here())\n" +
+  "  out.push(Box::see(f, \"qual\"))\n" +
+  "  out.push((f).see(\"paren\"))\n" +
+  "  out.push(fs[0].see(\"idx\"))\n" +
+  "  out.push(\"😀\" + here(3))\n" +
+  "  out\n" +
+  "}\n"
+  let res = sa_transpile("app.mbt", src, false, "app@probe")
+  assert_true(res.blockers == 0, "SourceLoc span sample must transpile")
+  let out = res.files[0].content
+  // `  out.push(f.see("abc"))` -> MoonBit `app/app.mbt:8:12-8:24@probe`
+  assert_true(sa_has(out, "loc=\"app/app.mbt:8:12-8:24@probe\""), "method call span starts at the receiver: " + out)
+  // 3 CJK scalars before the call: scalar columns (byte columns would be 33..41)
+  assert_true(sa_has(out, "loc=\"app/app.mbt:9:27-9:35@probe\""), "scalar columns after non-ASCII text")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:10:12-10:19@probe\""), "free call span")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:11:14-13:4@probe\""), "multi-line call ends just past `)`")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:14:17-14:23@probe\""), "`x |> f()` spans the callee call only")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:15:12-15:31@probe\""), "`Type::method(..)` starts at the type")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:16:12-16:28@probe\""), "parenthesized receiver")
+  assert_true(sa_has(out, "loc=\"app/app.mbt:17:12-17:28@probe\""), "indexed receiver")
+  // `"😀"` is one column for `moon` (one scalar; 2 UTF-16 units, 4 UTF-8 bytes)
+  assert_true(sa_has(out, "loc=\"app/app.mbt:18:18-18:25@probe\""), "a non-BMP scalar counts as 1 column: " + out)
+}
+
+test "semantic align: blackbox test of the same package autofills loc on @self.T::new(..).m(..)" {
+  let lib =
+  "pub struct Box { n : Int }\n" +
+  "pub fn Box::new(n : Int) -> Box { { n, } }\n" +
+  "#callsite(autofill(loc))\n" +
+  "pub fn Box::see(self : Box, s : String, loc~ : SourceLoc) -> String { s + self.n.to_string() + loc.to_string() }\n"
+  let bb = "test \"bb\" {\n  let s = @ui.Box::new(1).see(\"q\")\n  inspect(s.length() > 0, content=\"true\")\n}\n"
+  let opts = TranspileOptions::{ ..default_options(), with_tests: true, src_prefix: "ui" }
+  let res = transpile_package(
+    [
+      SourceFile::{ rel_path: "ui.mbt", content: lib, is_test: false },
+      SourceFile::{ rel_path: "ui_test.mbt", content: bb, is_test: true },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    noop_check,
+  )
+  assert_true(res.blockers == 0, "blackbox sample must transpile")
+  let mut found = false
+  for f in res.files {
+    if sa_has(f.content, ".see(\"q\", loc=\"ui/ui_test.mbt:2:11-2:35\")") {
+      found = true
+    }
+  }
+  let mut all = ""
+  for f in res.files {
+    all = all + f.content
+  }
+  assert_true(found, "blackbox `@ui.Box::new(1).see(\"q\")` must receive loc: " + all)
+}
+
+test "semantic align: `is` with a JSON object pattern no longer degrades to false" {
+  let src =
+  "fn probe(j : Json) -> Array[Bool] {\n" +
+  "  [\n" +
+  "    j is { \"a\": False, .. },\n" +
+  "    j is { \"b\": Number(1, ..), \"c\": String(\"s\"), .. },\n" +
+  "    j is { \"d\": { \"e\": [_, Number(2, ..)] }, .. },\n" +
+  "    j is { \"zz\": _, .. },\n" +
+  "    j is { \"q\"?: None, .. },\n" +
+  "    j is { \"f\": 1.5, \"g\": -1.5, \"i\": 2, \"n\": -3, .. },\n" +
+  "    j is { \"f\": Number(1.5, ..), \"g\": Number(-1.5, _), .. },\n" +
+  "  ]\n" +
+  "}\n" +
+  "fn bind(j : Json) -> String {\n" +
+  "  if j is { \"c\": String(cs), \"a\": False, .. } && cs.length() > 0 { cs } else { \"none\" }\n" +
+  "}\n" +
+  "fn on_map(m : Map[String, Int]) -> Int {\n" +
+  "  if m is { \"x\": 1, \"y\": v, .. } { v } else { -1 }\n" +
+  "}\n"
+  let res = sa_transpile("obj.mbt", src, false, "")
+  let msg = if res.diagnostics.length() > 0 { res.diagnostics[0].message } else { "" }
+  assert_true(res.blockers == 0, "object patterns must lower without blockers: " + msg)
+  let out = res.files[0].content
+  assert_true(!sa_has(out, "if (false)"), "no `if (false)` fallback: " + out)
+  assert_true(sa_has(out, "mbt_compat::MbtJson::Object("), "Json scrutinee unwrapped to its object map")
+  assert_true(sa_has(out, ".get(\"a\") { Some(") && sa_has(out, "mbt_compat::MbtJson::False =>"), "`\"a\": False` checks the key's value")
+  assert_true(sa_has(out, "mbt_compat::MbtJson::Array("), "nested Json array pattern")
+  assert_true(sa_has(out, ".length() == 2"), "array pattern without `..` checks the exact length")
+  assert_true(sa_has(out, "mbt_compat::MbtJson::String(cs)"), "binder in a Json value pattern")
+  assert_true(
+    sa_has(out, ".get(\"q\") { None =>") || sa_has(out, ".get(\"q\") { Option::None =>"),
+    "optional key matches the lookup itself: " + out,
+  )
+  assert_true(
+    sa_has(out, " == 1.5 =>") && sa_has(out, " == -1.5 =>") && sa_has(out, " == 2.0 =>") && sa_has(out, " == -3.0 =>"),
+    "bare and `Number(..)` Json number literals compare the Double payload: " + out,
+  )
+  assert_true(!sa_has(out, "__mbt_fpat"), "no Double guard against a Json value")
+  assert_true(sa_has(out, ".get(\"x\") { Some(") && sa_has(out, " 1 =>"), "Map[String, Int] entry with a literal")
+}
+
+test "semantic align: JSON object pattern shapes Pion cannot express fail closed" {
+  let src = "fn f(j : Json) -> Bool {\n  j is { \"a\": [_, ..rest], .. }\n}\n"
+  let res = sa_transpile("bad.mbt", src, false, "")
+  assert_true(res.blockers > 0, "a bound array rest inside a Json object pattern must fail closed")
+}
+
+test "semantic align: Array[String]::sort() is routed to String::compare order" {
+  let rel = "main.pion"
+  let src = "fn sorts(xs : Array[String], ys : Array[Int], fs : FixedArray[String]) -> Unit {\n  xs.sort()\n  ys.sort()\n  fs.sort()\n}\n"
+  let entry = fn(needle : String, rty : String) -> String {
+    let off = src.index_of(needle)
+    "{\"start_byte\":" + off.to_string() + ",\"end_byte\":" + (off + needle.length()).to_string() +
+    ",\"op_byte\":" + (off + 3).to_string() + ",\"ty\":\"Unit\",\"receiver_ty\":\"" + rty + "\"}"
+  }
+  let qt_json = "{\"id\":1,\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"src/" + rel + "\",\"expr_tys\":[" +
+  entry("xs.sort()", "Array[String]") + "," + entry("ys.sort()", "Array[Int]") + "," + entry("fs.sort()", "FixedArray[String]") +
+  "],\"call_targets\":[]}]}"
+  let qt = parse_pkg_query_types_json(qt_json)
+  assert_true(qt.ok, "query types parse")
+  let files = [GeneratedFile::{ rel_path: rel, content: src, source_file: "main.mbt", anchors: [] }]
+  let (out, changed) = stage_b_lower_string_sorts(files, qt)
+  assert_true(changed, "string sorts rewritten")
+  let c = out[0].content
+  assert_true(sa_has(c, "mbt_compat::arr_sort_string(xs)"), "Array[String]::sort -> arr_sort_string: " + c)
+  assert_true(sa_has(c, "mbt_compat::fixed_array_sort_string(fs)"), "FixedArray[String]::sort -> fixed_array_sort_string")
+  assert_true(sa_has(c, "ys.sort()"), "Array[Int]::sort keeps Pion's built-in sort")
+  // Without query types nothing is guessed.
+  let (out2, changed2) = stage_b_lower_string_sorts(files, empty_pkg_query_types())
+  assert_true(!changed2 && out2[0].content == src, "unknown receiver types stay unchanged")
+  assert_true(
+    lookup_missing_method_helper("FixedArray[String]", "sort") == Some("mbt_compat::fixed_array_sort_string"),
+    "FixedArray[String]::sort diagnostic route",
+  )
+  let mut_src = "fn s(xs : Array[String]) -> Unit {\n  mbt_compat::arr_sort_string(xs)\n}\n"
+  let pkg = collect_pkg_mutation_summary_tokens([lex_moonbit(mut_src)])
+  match lookup_fn_mutation_summary(pkg, "s") {
+    Some(sm) => assert_true(summary_may_mutate_array(sm, "String"), "arr_sort_string mutates its array")
+    None => assert_true(false, "summary for s")
+  }
+}

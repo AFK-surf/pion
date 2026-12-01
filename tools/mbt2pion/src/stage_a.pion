@@ -17,7 +17,7 @@
 ///| - `pub(all)` / `pub(open)` / `priv`, `(a) => e`, local `fn`, `impl T for X with m(self)`
 ///| - `b"..."` -> `"\x...".to_bytes()`, `xs[a:b]`, Map literals, rest patterns `Ctor(_, ..)`
 ///| - Keyword identifier renaming (`val`/`in`/`scope`/`move`/`spawn`/`import`)
-///| - Real `SourceLoc` injection (`loc="<rel>.mbt:<line>:<col>"`)
+///| - Real `SourceLoc` injection (`loc="<rel>.mbt:<line>:<col>-<end_line>:<end_col>[@<module>]"`, MoonBit spans)
 ///| - Strict `#derive(...)` allowlist + declarative `--recipes` synthesis
 ///| - Lossless CST <-> output span map + per-declaration CST hashes
 
@@ -922,6 +922,8 @@ pub struct StageAContext {
   orig_extern_c_locs : Map[String, (Int, Int)]
   mut cur_is_test : Bool
   mut cur_is_blackbox : Bool
+  mut cur_src : String
+  mut cur_src_line_starts : Array[Int]
   mut cur_out_rel : String
   mut cur_lowering_init : Bool
   mut cur_in_test_block : Bool
@@ -1035,6 +1037,8 @@ pub fn stage_a_context_new(
     orig_extern_c_locs: Map(),
     cur_is_test: false,
     cur_is_blackbox: false,
+    cur_src: "",
+    cur_src_line_starts: [],
     cur_out_rel: "",
     cur_lowering_init: false,
     cur_in_test_block: false,
@@ -5263,7 +5267,14 @@ fn infer_simple_expr_type(ctx : StageAContext, tokens : Array[Token], start : In
   tokens[start + 5].kind == TokenKind::LParen && find_matching_delim(tokens, start + 5) == end - 1 {
     let raw_pkg = t.raw.slice(1, t.raw.length())
     let mapped_pkg = resolve_pkg_ref_alias(ctx.symtab, raw_pkg)
-    let pkg_cands = if mapped_pkg == raw_pkg { [mapped_pkg] } else { [mapped_pkg, raw_pkg] }
+    // In a test of package `p`, `@p.T::f(..)` is this package's own `T::f`.
+    let pkg_cands = if ctx.cur_is_test && ctx.self_pkg_name.length() > 0 && raw_pkg == ctx.self_pkg_name {
+      []
+    } else if mapped_pkg == raw_pkg {
+      [mapped_pkg]
+    } else {
+      [mapped_pkg, raw_pkg]
+    }
     let rt = lookup_static_method_concrete_ret_type(ctx, pkg_cands, tokens[start + 2].raw, tokens[start + 4].raw)
     if rt.length() > 0 {
       return rt
@@ -8340,7 +8351,7 @@ fn emit_ext_opt_branches(
 ///| Lower a call argument list `(arg1, x~, y?, ...)` handling:
 ///| - `x~` -> `x=x`
 ///| - `x?` -> `x?=x` (or external call-site branching when `is_external_tilde`)
-///| - `SourceLoc` autofill injection `loc="<rel>.mbt:<line>:<col>"` when `needs_loc` and no explicit `loc=`
+///| - `SourceLoc` autofill injection `loc="<rel>.mbt:<line>:<col>-<end_line>:<end_col>"` when `needs_loc` and no explicit `loc=`
 fn is_expected_mbt_json_for_lit(
   ctx : StageAContext,
   tokens : Array[Token],
@@ -8354,6 +8365,102 @@ fn is_expected_mbt_json_for_lit(
     !ctx.active_generics.contains("Json")
   }
   is_expected_mbt_json(ctx) && !next_tok_breaks_json_lit(tokens, lit_end, end)
+}
+
+///| Byte offset of the start of every line of `src` (index 0 = line 1).
+fn src_line_starts(src : String) -> Array[Int] {
+  let out : Array[Int] = [0]
+  let mut i = 0
+  while i < src.length() {
+    if src.code_unit_at(i) == 10 {
+      out.push(i + 1)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///| MoonBit column (1-based, in Unicode scalars) of the 1-based byte column `byte_col` on `line` of the file
+///| being lowered. Falls back to `byte_col` when the position is not inside that file.
+fn mbt_scalar_col(ctx : StageAContext, line : Int, byte_col : Int) -> Int {
+  if line < 1 || line > ctx.cur_src_line_starts.length() || byte_col < 1 {
+    return byte_col
+  }
+  let ls = ctx.cur_src_line_starts[line - 1]
+  let le = if line < ctx.cur_src_line_starts.length() { ctx.cur_src_line_starts[line] } else { ctx.cur_src.length() }
+  let target = ls + byte_col - 1
+  if target > le {
+    return byte_col
+  }
+  let mut cols = 0
+  let mut i = ls
+  while i < target {
+    let b = ctx.cur_src.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      // A scalar starts here (MoonBit counts one column per scalar, a surrogate pair included).
+      cols = cols + 1
+    }
+    i = i + 1
+  }
+  cols + 1
+}
+
+///| Index of the first token of the postfix expression ending at token `end_idx` (`a.b(c)[d]`,
+///| `@pkg.Type::f`, `(x).m`), not crossing a newline before `(` / `[`. Returns `end_idx` when unsure.
+fn mbt_postfix_expr_start(tokens : Array[Token], end_idx : Int) -> Int {
+  let mut cur = end_idx
+  while cur >= 0 {
+    let k = tokens[cur].kind
+    if k == TokenKind::Question && cur > 0 && !tokens[cur].newline_before {
+      cur = cur - 1
+      continue
+    }
+    if k == TokenKind::RParen || k == TokenKind::RBracket {
+      let j = find_matching_open_delim(tokens, cur)
+      if j < 0 {
+        return end_idx
+      }
+      cur = j
+      if j > 0 && !tokens[j].newline_before {
+        let pk = tokens[j - 1].kind
+        if pk == TokenKind::Ident || pk == TokenKind::UpperIdent || pk == TokenKind::RParen || pk == TokenKind::RBracket {
+          cur = j - 1
+          continue
+        }
+      }
+      if cur >= 2 && (tokens[cur - 1].kind == TokenKind::Dot || tokens[cur - 1].kind == TokenKind::ColonColon) {
+        cur = cur - 2
+        continue
+      }
+      return cur
+    }
+    if k == TokenKind::Ident || k == TokenKind::UpperIdent || k == TokenKind::PkgRef || is_literal_expr_token(k) ||
+    (k == TokenKind::Keyword && tokens[cur].raw == "self") {
+      if cur >= 2 && (tokens[cur - 1].kind == TokenKind::Dot || tokens[cur - 1].kind == TokenKind::ColonColon) {
+        cur = cur - 2
+        continue
+      }
+      return cur
+    }
+    return if cur == end_idx { end_idx } else { cur + 2 }
+  }
+  end_idx
+}
+
+///| MoonBit `SourceLoc` span `line:col-end_line:end_col` of the call whose argument list is
+///| `tokens[open_p..=close_p]`: from the first token of the whole call expression (receiver of a method
+///| call, `@pkg` of a qualified call; the callee itself on the right of `|>`) to just past `)`,
+///| columns counted in Unicode scalars as `moon` prints them.
+fn mbt_call_loc_span(ctx : StageAContext, tokens : Array[Token], open_p : Int, close_p : Int, call_line : Int, call_col : Int) -> String {
+  if open_p < 1 || close_p <= open_p || close_p >= tokens.length() || tokens[close_p].kind != TokenKind::RParen {
+    return call_line.to_string() + ":" + call_col.to_string()
+  }
+  let s_i = mbt_postfix_expr_start(tokens, open_p - 1)
+  let st = tokens[s_i]
+  let en = tokens[close_p]
+  let sc = mbt_scalar_col(ctx, st.line, st.col)
+  let ec = mbt_scalar_col(ctx, en.line, en.col) + 1
+  st.line.to_string() + ":" + sc.to_string() + "-" + en.line.to_string() + ":" + ec.to_string()
 }
 
 fn lower_call_args(
@@ -8601,7 +8708,7 @@ fn lower_call_args(
     } else {
       file
     }
-    let loc_lit = "\"" + rel + ":" + call_line.to_string() + ":" + call_col.to_string() + mod_sfx + "\""
+    let loc_lit = "\"" + rel + ":" + mbt_call_loc_span(ctx, tokens, open_p, close_p, call_line, call_col) + mod_sfx + "\""
     lowered_args.push("loc=" + loc_lit)
     arg_labels.push("loc")
     arg_vals.push(loc_lit)
@@ -9451,6 +9558,21 @@ fn try_lower_or_is_expr(
     return None
   }
   let lhs_str = lower_expr_range(ctx, tokens, i, is_idx, file, false).trim()
+  if has_struct_pat {
+    // `<lhs> is { "k": pat, .. }` on a Json / `Map[String, V]` value.
+    let obj_ty = infer_simple_expr_type(ctx, tokens, i, is_idx)
+    let saved_sc = ctx.scope_vars.length()
+    let saved_rn = ctx.ident_renames.length()
+    let obj_bound : Array[String] = []
+    let obj_seen : Map[String, Bool] = Map()
+    let obj_res = try_lower_obj_is_pat(ctx, tokens, is_idx + 1, pat_end, lhs_str, obj_ty, file, fn() { "true" }, "false", obj_bound, obj_seen)
+    restore_scope_vars(ctx, saved_sc)
+    restore_ident_renames(ctx, saved_rn)
+    match obj_res {
+      Some(code) => return Some((tokens[i].leading_trivia + "(" + (if code.length() > 0 { code } else { "false" }) + ")", pat_end))
+      None => ()
+    }
+  }
   if has_float_pat {
     if pattern_has_b2d_disallowed_tok(tokens, is_idx + 1, pat_end) {
       ctx.diags.push(diag_error(
@@ -24130,6 +24252,8 @@ pub fn lower_file_stage_a(ctx : StageAContext, sf : SourceFile) -> GeneratedFile
   ctx.cur_is_test = sf.is_test
   ctx.symtab.pkg_aliases["__mbt_cur_test_self_pkg__"] = if sf.is_test { ctx.self_pkg_name } else { "" }
   ctx.cur_is_blackbox = sf.rel_path.ends_with("_test.mbt") && !sf.rel_path.ends_with("_wbtest.mbt")
+  ctx.cur_src = sf.content
+  ctx.cur_src_line_starts = src_line_starts(sf.content)
   let raw_tokens = lex_moonbit(sf.content)
   let tokens = redact_tokens_comments(raw_tokens, ctx.recipes.comment_replaces)
   let n = tokens.length() - 1
