@@ -285,4 +285,486 @@ printf '%s' "$BAD_ERR" | grep -q "not found in \[workspace.dependencies\]" || {
   exit 1
 }
 
-echo "p32b_workspace: ALL PASSED (fetch, check, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
+# 6. Parallel `pionc check` DAG determinism, `-p`/`--exclude`, multi-dir coalescing,
+#    strict CLI slot order, `--fix --jobs 4`, and CLI flag validation.
+PWS="$TMP_DIR/par_check_ws"
+mkdir -p "$PWS/base/src" "$PWS/mid1/src" "$PWS/mid2/src" "$PWS/mid3/src" "$PWS/app1/src" "$PWS/app2/src"
+cat > "$PWS/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "mid1", "mid2", "mid3", "app1", "app2"]
+EOF
+cat > "$PWS/base/pion.toml" <<'EOF'
+[package]
+name = "base"
+version = "0.1.0"
+EOF
+cat > "$PWS/base/src/lib.pion" <<'EOF'
+pub fn base_val(x : Int) -> Int {
+  x + 1
+}
+EOF
+for m in mid1 mid2 mid3; do
+  cat > "$PWS/$m/pion.toml" <<EOF
+[package]
+name = "$m"
+version = "0.1.0"
+[dependencies]
+base = { path = "../base" }
+EOF
+  cat > "$PWS/$m/src/lib.pion" <<EOF
+import "base"
+pub fn ${m}_val(x : Int) -> Int {
+  base::base_val(x) + 10
+}
+EOF
+done
+cat > "$PWS/app1/pion.toml" <<'EOF'
+[package]
+name = "app1"
+version = "0.1.0"
+[dependencies]
+mid1 = { path = "../mid1" }
+mid2 = { path = "../mid2" }
+EOF
+cat > "$PWS/app1/src/lib.pion" <<'EOF'
+import "mid1"
+import "mid2"
+pub fn app1_val(x : Int) -> Int {
+  mid1::mid1_val(x) + mid2::mid2_val(x)
+}
+EOF
+cat > "$PWS/app2/pion.toml" <<'EOF'
+[package]
+name = "app2"
+version = "0.1.0"
+[dependencies]
+mid3 = { path = "../mid3" }
+EOF
+cat > "$PWS/app2/src/lib.pion" <<'EOF'
+import "mid3"
+pub fn app2_val(x : Int) -> Int {
+  mid3::mid3_val(x) + 1
+}
+EOF
+
+# 6a. Clean cold --jobs 1 vs --jobs 4 vs warm --jobs 4 byte-identical.
+C_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_cas_j1" "$PIONC" check --jobs 1 --json "$PWS")"
+C_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_cas_j4" "$PIONC" check --jobs 4 --json "$PWS")"
+C_WARM="$(PION_CACHE_DIR="$TMP_DIR/pc_cas_j4" "$PIONC" check --jobs 4 --json "$PWS")"
+if [ "$C_J1" != '{"ok":true,"diagnostics":[]}' ] || [ "$C_J4" != "$C_J1" ] || [ "$C_WARM" != "$C_J1" ]; then
+  echo "FAIL: clean parallel check mismatch: j1=$C_J1 j4=$C_J4 warm=$C_WARM" >&2
+  exit 1
+fi
+
+# 6b. Upstream + sibling + cascading errors: --jobs 1 == --jobs 4 byte-for-byte.
+cat > "$PWS/base/src/lib.pion" <<'EOF'
+pub fn base_val(x : Int) -> Int {
+  let _ = x
+  "broken_base"
+}
+EOF
+cat > "$PWS/mid2/src/lib.pion" <<'EOF'
+import "base"
+pub fn mid2_val(x : Int) -> Int {
+  let _ = base::base_val(x)
+  "broken_mid2"
+}
+EOF
+cat > "$PWS/app1/src/lib.pion" <<'EOF'
+import "mid1"
+import "mid2"
+pub fn app1_val(x : Int) -> Int {
+  let _ = mid1::mid1_val(x) + mid2::mid2_val(x)
+  "broken_app1"
+}
+EOF
+set +e
+ERR_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_err_j1" "$PIONC" check --jobs 1 --json "$PWS")"
+RC_J1=$?
+ERR_J4A="$(PION_CACHE_DIR="$TMP_DIR/pc_err_j4a" "$PIONC" check --jobs 4 --json "$PWS")"
+RC_J4A=$?
+ERR_J4B="$(PION_CACHE_DIR="$TMP_DIR/pc_err_j4b" "$PIONC" check --jobs 4 --json "$PWS")"
+RC_J4B=$?
+set -e
+if [ "$RC_J1" -eq 0 ] || [ "$RC_J4A" -eq 0 ] || [ "$ERR_J1" != "$ERR_J4A" ] || [ "$ERR_J1" != "$ERR_J4B" ]; then
+  echo "FAIL: cascading error check --jobs 1 vs --jobs 4 diverged:" >&2
+  echo "  j1 ($RC_J1):  $ERR_J1" >&2
+  echo "  j4a ($RC_J4A): $ERR_J4A" >&2
+  echo "  j4b ($RC_J4B): $ERR_J4B" >&2
+  exit 1
+fi
+
+# 6c. Partial failure isolation (fix base; keep mid2 & app1 broken):
+#     clean pkgs hit CAS on 2nd run, broken pkgs miss; -p / --exclude skip broken pkgs.
+cat > "$PWS/base/src/lib.pion" <<'EOF'
+pub fn base_val(x : Int) -> Int {
+  x + 1
+}
+EOF
+set +e
+PART_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j1" "$PIONC" check --jobs 1 --json "$PWS")"
+PART_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j4" "$PIONC" check --jobs 4 --json "$PWS")"
+PART_TRACE="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j4" PION_TRACE_CAS=1 "$PIONC" check --jobs 4 --json "$PWS" 2>&1 >/dev/null)"
+set -e
+if [ "$PART_J1" != "$PART_J4" ]; then
+  echo "FAIL: partial failure --jobs 1 vs --jobs 4 mismatch" >&2
+  exit 1
+fi
+printf '%s' "$PART_TRACE" | grep -q '\[cas-check\] pkg=base HIT' || { echo "FAIL: base did not HIT CAS: $PART_TRACE" >&2; exit 1; }
+printf '%s' "$PART_TRACE" | grep -q '\[cas-check\] pkg=mid1 HIT' || { echo "FAIL: mid1 did not HIT CAS: $PART_TRACE" >&2; exit 1; }
+printf '%s' "$PART_TRACE" | grep -q '\[cas-check\] pkg=app2 HIT' || { echo "FAIL: app2 did not HIT CAS: $PART_TRACE" >&2; exit 1; }
+printf '%s' "$PART_TRACE" | grep -q '\[cas-check\] pkg=mid2 MISS' || { echo "FAIL: broken mid2 should MISS CAS: $PART_TRACE" >&2; exit 1; }
+
+# Repeatable -p and --exclude select only healthy packages.
+FLT_P="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j4" "$PIONC" check -p mid1 -p app2 --json "$PWS")"
+FLT_EX="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j4" "$PIONC" check --exclude mid2 --exclude app1 --json "$PWS")"
+if [ "$FLT_P" != '{"ok":true,"diagnostics":[]}' ] || [ "$FLT_EX" != '{"ok":true,"diagnostics":[]}' ]; then
+  echo "FAIL: -p/--exclude check filtering failed: p=$FLT_P ex=$FLT_EX" >&2
+  exit 1
+fi
+
+# Unknown -p / --exclude must fail.
+set +e
+UNK_P="$("$PIONC" check -p does_not_exist --json "$PWS" 2>&1)"
+UNK_P_RC=$?
+UNK_EX="$("$PIONC" check --exclude does_not_exist --json "$PWS" 2>&1)"
+UNK_EX_RC=$?
+set -e
+if [ "$UNK_P_RC" -eq 0 ] || [ "$UNK_EX_RC" -eq 0 ]; then
+  echo "FAIL: unknown -p/--exclude should fail (rc=$UNK_P_RC,$UNK_EX_RC)" >&2
+  exit 1
+fi
+printf '%s' "$UNK_P" | grep -q 'no package `does_not_exist`' || { echo "FAIL: bad unknown -p error: $UNK_P" >&2; exit 1; }
+printf '%s' "$UNK_EX" | grep -q 'no package `does_not_exist`' || { echo "FAIL: bad unknown --exclude error: $UNK_EX" >&2; exit 1; }
+
+# 6d. Multi-dir coalescing (ignores broken sibling mid2) + interleaved CLI slot order + dedup.
+COALESCE_OK="$(PION_CACHE_DIR="$TMP_DIR/pc_part_j4" "$PIONC" check --jobs 4 --json "$PWS/mid1" "$PWS/app2")"
+if [ "$COALESCE_OK" != '{"ok":true,"diagnostics":[]}' ]; then
+  echo "FAIL: coalesced healthy dirs failed: $COALESCE_OK" >&2
+  exit 1
+fi
+
+PWS2="$TMP_DIR/par_check_ws2"
+mkdir -p "$PWS2/src"
+cat > "$PWS2/pion.toml" <<'EOF'
+[package]
+name = "ws2_x"
+version = "0.1.0"
+EOF
+cat > "$PWS2/src/lib.pion" <<'EOF'
+pub fn ws2_bad() -> Int {
+  "broken_ws2"
+}
+EOF
+set +e
+INTER_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_inter" "$PIONC" check --jobs 4 --json "$PWS/mid2" "$PWS2" "$PWS/app1")"
+INTER_RC=$?
+set -e
+if [ "$INTER_RC" -eq 0 ]; then
+  echo "FAIL: interleaved broken check should fail" >&2
+  exit 1
+fi
+python3 - "$INTER_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+files = [x["file"] for x in d["diagnostics"]]
+mid2_idxs = [i for i, f in enumerate(files) if "/mid2/" in f or "\\mid2\\" in f]
+ws2_idxs = [i for i, f in enumerate(files) if "par_check_ws2" in f]
+app1_idxs = [i for i, f in enumerate(files) if "/app1/" in f or "\\app1\\" in f]
+assert len(mid2_idxs) == 1, f"expected deduped mid2 diagnostic once, got {files}"
+assert len(ws2_idxs) == 1, f"expected ws2 diagnostic once, got {files}"
+assert len(app1_idxs) == 1, f"expected app1 diagnostic once, got {files}"
+assert mid2_idxs[0] < ws2_idxs[0] < app1_idxs[0], f"wrong CLI slot order: {files}"
+PY
+
+# 6e. Mixed manifest dir + bare .pion file, --package on bare file, invalid --jobs, --fix --jobs 4.
+BARE_F="$TMP_DIR/bare_check.pion"
+cat > "$BARE_F" <<'EOF'
+pub fn ok_bare() -> Int { 1 }
+EOF
+set +e
+MIX_OUT="$("$PIONC" check --json "$PWS/mid1" "$BARE_F" 2>&1)"
+MIX_RC=$?
+BARE_P_OUT="$("$PIONC" check -p mid1 --json "$BARE_F" 2>&1)"
+BARE_P_RC=$?
+BAD_J_OUT="$("$PIONC" check --jobs 0 --json "$PWS/mid1" 2>&1)"
+BAD_J_RC=$?
+SRV_EX_OUT="$("$PIONC" check --server --exclude mid1 "$PWS" 2>&1)"
+SRV_EX_RC=$?
+set -e
+if [ "$MIX_RC" -eq 0 ] || [ "$BARE_P_RC" -eq 0 ] || [ "$BAD_J_RC" -eq 0 ] || [ "$SRV_EX_RC" -eq 0 ]; then
+  echo "FAIL: expected negative CLI check guards to fail ($MIX_RC,$BARE_P_RC,$BAD_J_RC,$SRV_EX_RC)" >&2
+  exit 1
+fi
+printf '%s' "$MIX_OUT" | grep -q 'cannot mix pion.toml' || { echo "FAIL: unexpected mix error: $MIX_OUT" >&2; exit 1; }
+printf '%s' "$BARE_P_OUT" | grep -q -- '--package needs a pion.toml' || { echo "FAIL: unexpected bare -p error: $BARE_P_OUT" >&2; exit 1; }
+printf '%s' "$BAD_J_OUT" | grep -q -- '--jobs requires a positive integer' || { echo "FAIL: unexpected --jobs 0 error: $BAD_J_OUT" >&2; exit 1; }
+
+FIX_OUT="$(PION_CACHE_DIR="$TMP_DIR/pc_fix" "$PIONC" check --fix --jobs 4 --json "$PWS2")"
+printf '%s' "$FIX_OUT" | grep -q '"ok":true' || { echo "FAIL: check --fix --jobs 4 failed: $FIX_OUT" >&2; exit 1; }
+printf '%s' "$FIX_OUT" | grep -q '"fixed":1' || { echo "FAIL: check --fix --jobs 4 expected fixed=1: $FIX_OUT" >&2; exit 1; }
+
+# 6f. Cross-package E_PRIVATE_SYMBOL machine-applicable edits & --fix parity across
+# --jobs 1 vs --jobs 4 on both cold and warm caches.
+mk_priv_ws() {
+  local dst="$1"
+  mkdir -p "$dst/base/src" "$dst/c1/src" "$dst/c2/src"
+  cat > "$dst/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "c1", "c2"]
+EOF
+  cat > "$dst/base/pion.toml" <<'EOF'
+[package]
+name = "pbase"
+version = "0.1.0"
+EOF
+  cat > "$dst/base/src/lib.pion" <<'EOF'
+fn hidden() -> Int { 42 }
+pub fn visible() -> Int { hidden() }
+EOF
+  cat > "$dst/c1/pion.toml" <<'EOF'
+[package]
+name = "pc1"
+version = "0.1.0"
+
+[dependencies]
+pbase = { path = "../base" }
+EOF
+  cat > "$dst/c1/src/lib.pion" <<'EOF'
+import "pbase"
+pub fn use1() -> Int { pbase::hidden() }
+EOF
+  cat > "$dst/c2/pion.toml" <<'EOF'
+[package]
+name = "pc2"
+version = "0.1.0"
+
+[dependencies]
+pbase = { path = "../base" }
+EOF
+  cat > "$dst/c2/src/lib.pion" <<'EOF'
+import "pbase"
+pub fn use2() -> Int { pbase::hidden() }
+EOF
+}
+
+PRIV_WS="$TMP_DIR/priv_fix_ws"
+mk_priv_ws "$PRIV_WS"
+set +e
+PRIV_COLD_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j1" "$PIONC" check --jobs 1 --json "$PRIV_WS")"
+PRIV_COLD_J1_RC=$?
+PRIV_COLD_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j4" "$PIONC" check --jobs 4 --json "$PRIV_WS")"
+PRIV_COLD_J4_RC=$?
+# Warm cache: pbase is already cached in pc_priv_cold_j1 / pc_priv_cold_j4!
+PRIV_WARM_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j1" "$PIONC" check --jobs 1 --json "$PRIV_WS")"
+PRIV_WARM_J1_RC=$?
+PRIV_WARM_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_cold_j4" "$PIONC" check --jobs 4 --json "$PRIV_WS")"
+PRIV_WARM_J4_RC=$?
+set -e
+if [ "$PRIV_COLD_J1_RC" -eq 0 ] || [ "$PRIV_COLD_J4_RC" -eq 0 ] || [ "$PRIV_WARM_J1_RC" -eq 0 ] || [ "$PRIV_WARM_J4_RC" -eq 0 ]; then
+  echo "FAIL: cross-pkg private symbol check should fail" >&2
+  exit 1
+fi
+if [ "$PRIV_COLD_J1" != "$PRIV_COLD_J4" ] || [ "$PRIV_COLD_J1" != "$PRIV_WARM_J1" ] || [ "$PRIV_COLD_J1" != "$PRIV_WARM_J4" ]; then
+  echo "FAIL: cross-pkg E_PRIVATE_SYMBOL JSON diverged across jobs/cache" >&2
+  echo "cold j1: $PRIV_COLD_J1" >&2
+  echo "cold j4: $PRIV_COLD_J4" >&2
+  echo "warm j1: $PRIV_WARM_J1" >&2
+  echo "warm j4: $PRIV_WARM_J4" >&2
+  exit 1
+fi
+python3 - "$PRIV_COLD_J4" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+diags = d["diagnostics"]
+assert len(diags) == 2, diags
+for diag in diags:
+    assert diag["code"] == "E_PRIVATE_SYMBOL", diag
+    edits = diag.get("edits", [])
+    assert len(edits) == 1, f"missing cross-pkg edit: {diag}"
+    assert edits[0]["replacement"] == "pub ", edits
+    assert edits[0]["file"].endswith("lib.pion") and not edits[0]["file"].endswith(".pionstub"), edits
+PY
+
+PRIV_FIX_J1="$TMP_DIR/priv_fix_j1"
+PRIV_FIX_J4="$TMP_DIR/priv_fix_j4"
+mk_priv_ws "$PRIV_FIX_J1"
+mk_priv_ws "$PRIV_FIX_J4"
+PRIV_FIX_OUT_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j1" "$PIONC" check --fix --jobs 1 --json "$PRIV_FIX_J1")"
+PRIV_FIX_OUT_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_priv_fix_j4" "$PIONC" check --fix --jobs 4 --json "$PRIV_FIX_J4")"
+printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 1 failed: $PRIV_FIX_OUT_J1" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"ok":true' || { echo "FAIL: priv --fix --jobs 4 failed: $PRIV_FIX_OUT_J4" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J1" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 1 expected fixed=1: $PRIV_FIX_OUT_J1" >&2; exit 1; }
+printf '%s' "$PRIV_FIX_OUT_J4" | grep -q '"fixed":1' || { echo "FAIL: priv --fix --jobs 4 expected fixed=1: $PRIV_FIX_OUT_J4" >&2; exit 1; }
+diff -u "$PRIV_FIX_J1/base/src/lib.pion" "$PRIV_FIX_J4/base/src/lib.pion" || { echo "FAIL: priv --fix patched file diverged between j1 and j4" >&2; exit 1; }
+
+# 6g. Filtered transitive dependency CLI slot ordering (`-p base -p ext ws/aa ext ws/bb`
+# emits `base` before `ext`; `-p bb -p ext ws/aa ext ws/bb` emits `ext` before `base`).
+FLT_WS="$TMP_DIR/flt_slot_ws"
+FLT_EXT="$TMP_DIR/flt_slot_ext"
+mkdir -p "$FLT_WS/base/src" "$FLT_WS/aa/src" "$FLT_WS/bb/src" "$FLT_EXT/src"
+cat > "$FLT_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "aa", "bb"]
+EOF
+cat > "$FLT_WS/base/pion.toml" <<'EOF'
+[package]
+name = "fbase"
+version = "0.1.0"
+EOF
+cat > "$FLT_WS/base/src/lib.pion" <<'EOF'
+pub fn fbase_bad() -> Int { "broken_fbase" }
+EOF
+cat > "$FLT_WS/aa/pion.toml" <<'EOF'
+[package]
+name = "faa"
+version = "0.1.0"
+
+[dependencies]
+fbase = { path = "../base" }
+EOF
+cat > "$FLT_WS/aa/src/lib.pion" <<'EOF'
+import "fbase"
+pub fn faa_ok() -> Int { fbase::fbase_bad() }
+EOF
+cat > "$FLT_WS/bb/pion.toml" <<'EOF'
+[package]
+name = "fbb"
+version = "0.1.0"
+
+[dependencies]
+fbase = { path = "../base" }
+EOF
+cat > "$FLT_WS/bb/src/lib.pion" <<'EOF'
+import "fbase"
+pub fn fbb_ok() -> Int { fbase::fbase_bad() }
+EOF
+cat > "$FLT_EXT/pion.toml" <<'EOF'
+[package]
+name = "fext"
+version = "0.1.0"
+EOF
+cat > "$FLT_EXT/src/lib.pion" <<'EOF'
+pub fn fext_bad() -> Int { "broken_fext" }
+EOF
+
+set +e
+FLT_SLOT_BASE="$(PION_CACHE_DIR="$TMP_DIR/pc_flt_slot" "$PIONC" check --jobs 4 -p fbase -p fext --json "$FLT_WS/aa" "$FLT_EXT" "$FLT_WS/bb")"
+FLT_SLOT_BASE_RC=$?
+FLT_SLOT_BB="$(PION_CACHE_DIR="$TMP_DIR/pc_flt_slot" "$PIONC" check --jobs 4 -p fbb -p fext --json "$FLT_WS/aa" "$FLT_EXT" "$FLT_WS/bb")"
+FLT_SLOT_BB_RC=$?
+set -e
+if [ "$FLT_SLOT_BASE_RC" -eq 0 ] || [ "$FLT_SLOT_BB_RC" -eq 0 ]; then
+  echo "FAIL: filtered transitive slot order check should fail" >&2
+  exit 1
+fi
+python3 - "$FLT_SLOT_BASE" "$FLT_SLOT_BB" <<'PY'
+import json, sys
+d_base = json.loads(sys.argv[1])
+files_base = [x["file"] for x in d_base["diagnostics"]]
+bi = [i for i, f in enumerate(files_base) if "/base/" in f or "\\base\\" in f]
+ei = [i for i, f in enumerate(files_base) if "flt_slot_ext" in f]
+assert len(bi) == 1 and len(ei) == 1 and bi[0] < ei[0], f"expected fbase before fext: {files_base}"
+
+d_bb = json.loads(sys.argv[2])
+files_bb = [x["file"] for x in d_bb["diagnostics"]]
+bi2 = [i for i, f in enumerate(files_bb) if "/base/" in f or "\\base\\" in f]
+ei2 = [i for i, f in enumerate(files_bb) if "flt_slot_ext" in f]
+assert len(bi2) == 1 and len(ei2) == 1 and ei2[0] < bi2[0], f"expected fext before fbase (reached via fbb): {files_bb}"
+PY
+
+# 6h. Cross-package default-arg diagnostics (`#verify` calling `#verify_opaque`
+# fn with default arg calling unverified fn) must preserve real source file/line/col
+# identically across cold/warm caches and --jobs 1 vs --jobs 4 (never `.pionstub`).
+VDEF_WS="$TMP_DIR/vdef_ws"
+mkdir -p "$VDEF_WS/base/src" "$VDEF_WS/c1/src" "$VDEF_WS/c2/src"
+cat > "$VDEF_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "c1", "c2"]
+EOF
+cat > "$VDEF_WS/base/pion.toml" <<'EOF'
+[package]
+name = "vdbase"
+version = "0.1.0"
+EOF
+cat > "$VDEF_WS/base/src/lib.pion" <<'EOF'
+pub fn plain() -> Int {
+  1
+}
+
+#verify_opaque
+pub fn pick(x : Int = plain()) -> Int {
+  x
+}
+EOF
+cat > "$VDEF_WS/c1/pion.toml" <<'EOF'
+[package]
+name = "vdc1"
+version = "0.1.0"
+
+[dependencies]
+vdbase = { path = "../base" }
+EOF
+cat > "$VDEF_WS/c1/src/lib.pion" <<'EOF'
+import "vdbase"
+
+#verify
+pub fn use1() -> Int {
+  vdbase::pick()
+}
+EOF
+cat > "$VDEF_WS/c2/pion.toml" <<'EOF'
+[package]
+name = "vdc2"
+version = "0.1.0"
+
+[dependencies]
+vdbase = { path = "../base" }
+EOF
+cat > "$VDEF_WS/c2/src/lib.pion" <<'EOF'
+import "vdbase"
+
+#verify
+pub fn use2() -> Int {
+  vdbase::pick()
+}
+EOF
+
+set +e
+VD_COLD_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j1" "$PIONC" check --jobs 1 --json "$VDEF_WS")"
+VD_COLD_J1_RC=$?
+VD_COLD_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j4" "$PIONC" check --jobs 4 --json "$VDEF_WS")"
+VD_COLD_J4_RC=$?
+VD_WARM_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j1" "$PIONC" check --jobs 1 --json "$VDEF_WS")"
+VD_WARM_J1_RC=$?
+VD_WARM_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j4" "$PIONC" check --jobs 4 --json "$VDEF_WS")"
+VD_WARM_J4_RC=$?
+set -e
+if [ "$VD_COLD_J1_RC" -eq 0 ] || [ "$VD_COLD_J4_RC" -eq 0 ] || [ "$VD_WARM_J1_RC" -eq 0 ] || [ "$VD_WARM_J4_RC" -eq 0 ]; then
+  echo "FAIL: cross-pkg default-arg verify check should fail" >&2
+  exit 1
+fi
+if [ "$VD_COLD_J1" != "$VD_COLD_J4" ] || [ "$VD_COLD_J1" != "$VD_WARM_J1" ] || [ "$VD_COLD_J1" != "$VD_WARM_J4" ]; then
+  echo "FAIL: cross-pkg default-arg diagnostic JSON diverged across jobs/cache" >&2
+  echo "cold j1: $VD_COLD_J1" >&2
+  echo "cold j4: $VD_COLD_J4" >&2
+  echo "warm j1: $VD_WARM_J1" >&2
+  echo "warm j4: $VD_WARM_J4" >&2
+  exit 1
+fi
+python3 - "$VD_COLD_J4" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+diags = d["diagnostics"]
+assert len(diags) == 2, diags
+for diag in diags:
+    assert diag["code"] == "E_VERIFY_UNVERIFIED_CALLEE", diag
+    assert not diag["file"].endswith(".pionstub"), f"leaked stub path: {diag}"
+    assert diag["file"].endswith("lib.pion") and ("/base/" in diag["file"] or "\\base\\" in diag["file"]), diag
+    assert diag["line"] == 6 and diag["col"] == 28, f"expected base/src/lib.pion:6:28, got {diag}"
+PY
+
+echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
