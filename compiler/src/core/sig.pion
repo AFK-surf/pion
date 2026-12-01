@@ -883,6 +883,21 @@ fn sig_is_trivial_value_expr(e : Expr) -> Bool {
 }
 
 ///|
+/// Return a writable array, allocating a fresh `[]` only when `xs` is the
+/// shared read-only empty sentinel (`ctx.empty_strs`), while preserving
+/// reference aliasing for ordinary empty arrays (e.g. repeated payload unpacks).
+fn sig_writable_strs(
+  xs : Array[String],
+  empty_sentinel : Array[String],
+) -> Array[String] {
+  if physical_equal(xs, empty_sentinel) {
+    []
+  } else {
+    xs
+  }
+}
+
+///|
 fn sig_dep_ctx_new(
   resolved_methods : Map[String, String],
   has_tc : Bool,
@@ -2076,11 +2091,7 @@ fn sig_commit_local_let(
         Some(existing) => {
           match ctx.mut_slot_targets.get(existing) {
             Some(cur) => sig_union_str_array(cur, ev.targets)
-            None => {
-              let nt : Array[String] = []
-              sig_union_str_array(nt, ev.targets)
-              ctx.mut_slot_targets.set(existing, nt)
-            }
+            None => ctx.mut_slot_targets.set(existing, sig_writable_strs(ev.targets, ctx.empty_strs))
           }
           let prev_ex = match ctx.mut_slot_exact.get(existing) {
             Some(b) => b
@@ -2103,8 +2114,7 @@ fn sig_commit_local_let(
           let sk = "$slot_" + ctx.cb_prefix + ctx.cb_counter.to_string()
           ctx.cb_counter = ctx.cb_counter + 1
           ctx.mut_slot_by_site.set(msite, sk)
-          let nt : Array[String] = if ev.targets.length() == 0 { [] } else { ev.targets }
-          ctx.mut_slot_targets.set(sk, nt)
+          ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
           ctx.mut_slot_exact.set(sk, ev.exact)
           ctx.mut_slot_order.push(sk)
           if ev.param_srcs.length() > 0 {
@@ -2118,8 +2128,7 @@ fn sig_commit_local_let(
     } else {
       let sk = "$slot_" + ctx.cb_prefix + ctx.cb_counter.to_string()
       ctx.cb_counter = ctx.cb_counter + 1
-      let nt : Array[String] = if ev.targets.length() == 0 { [] } else { ev.targets }
-      ctx.mut_slot_targets.set(sk, nt)
+      ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
       ctx.mut_slot_exact.set(sk, ev.exact)
       ctx.mut_slot_order.push(sk)
       if ev.param_srcs.length() > 0 {
@@ -2129,8 +2138,8 @@ fn sig_commit_local_let(
       }
       sk
     }
-    let entry_cslots : Array[String] = if ev.cslots.length() == 0 { [] } else { ev.cslots }
-    let entry_psrcs : Array[String] = if ev.param_srcs.length() == 0 { [] } else { ev.param_srcs }
+    let entry_cslots = sig_writable_strs(ev.cslots, ctx.empty_strs)
+    let entry_psrcs = sig_writable_strs(ev.param_srcs, ctx.empty_strs)
     sig_local_callable_set_entry(
       bound,
       ctx,
@@ -2155,10 +2164,11 @@ fn sig_commit_local_let(
     ev.param_srcs.length() > 0 ||
     ev.payload_evals.length() > 0 ||
     ev.fields_exact {
-    // Never store shared empty sentinels (`ctx.empty_strs`) in mutable entry arrays.
-    let entry_targets : Array[String] = if ev.targets.length() == 0 { [] } else { ev.targets }
-    let entry_cslots : Array[String] = if ev.cslots.length() == 0 { [] } else { ev.cslots }
-    let entry_psrcs : Array[String] = if ev.param_srcs.length() == 0 { [] } else { ev.param_srcs }
+    // Only replace the shared read-only empty sentinel (`ctx.empty_strs`); preserve
+    // ordinary empty array aliasing across repeated destructurings of a boxed payload.
+    let entry_targets = sig_writable_strs(ev.targets, ctx.empty_strs)
+    let entry_cslots = sig_writable_strs(ev.cslots, ctx.empty_strs)
+    let entry_psrcs = sig_writable_strs(ev.param_srcs, ctx.empty_strs)
     sig_local_callable_set_entry(
       bound,
       ctx,
@@ -3933,7 +3943,7 @@ fn sig_extract_callable_targets(
                 let ev_k = if ni < rhs_ev.payload_evals.length() {
                   rhs_ev.payload_evals[ni]
                 } else {
-                  sig_unpack_fallback_eval(rhs_ev)
+                  sig_unpack_fallback_eval(rhs_ev, ctx)
                 }
                 sig_commit_local_let(names[ni], false, ev_k, bound, ctx)
                 local_binds.push(names[ni])
@@ -6084,18 +6094,16 @@ fn sig_empty_local_let_eval() -> SigLocalLetEval {
 }
 
 ///|
-fn sig_unpack_fallback_eval(ev : SigLocalLetEval) -> SigLocalLetEval {
+fn sig_unpack_fallback_eval(ev : SigLocalLetEval, ctx : SigDepCtx) -> SigLocalLetEval {
   let targets : Array[String] = []
   sig_union_str_array(targets, ev.targets)
   sig_union_str_array(targets, ev.cslots)
-  let param_srcs : Array[String] = []
-  sig_union_str_array(param_srcs, ev.param_srcs)
   SigLocalLetEval::{
     targets: targets,
     exact: false,
     cslots: [],
     cslot_unknown: true,
-    param_srcs: param_srcs,
+    param_srcs: sig_writable_strs(ev.param_srcs, ctx.empty_strs),
     site_key: ev.site_key,
     payload_evals: [],
     field_targets: Map([]),
@@ -6156,7 +6164,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -6178,7 +6186,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -6205,7 +6213,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -6231,7 +6239,7 @@ fn sig_collect_pat_bindings(
               sig_collect_pat_bindings(
                 subs[i],
                 opaque_scrut,
-                sig_unpack_fallback_eval(scrut_eval),
+                sig_unpack_fallback_eval(scrut_eval, ctx),
                 bound,
                 ctx,
                 out_names,
@@ -6605,7 +6613,7 @@ fn sig_collect_and_eval_tuple_rhs(
         if k < rhs_ev.payload_evals.length() {
           evals.push(rhs_ev.payload_evals[k])
         } else {
-          let fb = sig_unpack_fallback_eval(rhs_ev)
+          let fb = sig_unpack_fallback_eval(rhs_ev, ctx)
           let ps : Array[String] = []
           sig_union_str_array(ps, fb.param_srcs)
           sig_collect_tuple_elem_param_srcs_env(init_e, k, bound, ctx, Map([]), ps)
