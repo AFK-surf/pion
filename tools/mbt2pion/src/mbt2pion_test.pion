@@ -3486,4 +3486,82 @@ test "mbt2pion::wave2_token_reuse_and_invalidation_parity" {
   assert_eq(with_impl_s.length(), 2)
   assert_eq(with_impl_ops.length(), 1)
   assert_true(with_impl_s[0].content == f_plain.content, "non-impl file passed through untouched")
+
+  // 5. `lower_checked_errors_with_env_and_tokens` invalidates (`[]`) a file that
+  //    has NO direct edits of its own, when error-enum definitions are prepended
+  //    onto the first library file.
+  let f_first = SourceFile::{
+    rel_path: "a_first.mbt",
+    content: "pub fn clean(x : Int) -> Int { x + 1 }\n",
+    is_test: false,
+  }
+  let f_second = SourceFile::{
+    rel_path: "b_raise.mbt",
+    content: "fn fail_it() -> Int raise Failure { raise Failure(\"boom\") }\n",
+    is_test: false,
+  }
+  let diags_p : Array[Diag] = []
+  let (out_sp, out_tp) = lower_checked_errors_with_env_and_tokens(
+    [f_first, f_second],
+    default_error_lower_config(),
+    empty_external_error_env(),
+    diags_p,
+  )
+  assert_eq(out_sp.length(), 2)
+  assert_eq(out_tp.length(), 2)
+  assert_true(out_sp[0].content != f_first.content, "first file receives prepended error enum")
+  assert_eq(out_tp[0].length(), 0)
+  assert_eq(out_tp[1].length(), 0)
+
+  // 6. Early ABI collection occurs with `__mbt_cur_test_self_pkg__` cleared even
+  //    when the last sorted file is `*_test.mbt` (so `@mypkg.Other` in a library
+  //    struct field is lowered as `mypkg::Other`, not stripped to `Other`), and
+  //    ambiguous dependency import diagnostics are emitted in deterministic
+  //    sorted alias order.
+  let opts_det = TranspileOptions::{
+    target: "native",
+    mode: "audit",
+    with_tests: true,
+    src_prefix: "mypkg/",
+    moon_pkg_content: "import {\n  \"org_a/dup\" @z_dup,\n  \"org_b/dup\" @a_dup,\n  \"org_c/dup\" @m_dup,\n}\n",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let noop_check = fn(_fs : Array[(String, String)]) -> String { "{\"ok\":true,\"diagnostics\":[]}" }
+  let res_det = transpile_package(
+    [
+      SourceFile::{ rel_path: "a_lib.mbt", content: "pub struct Item { v : @mypkg.Other }\npub let g : Int = 1\n", is_test: false },
+      SourceFile::{ rel_path: "z_check_test.mbt", content: "test \"t\" { let _ = @mypkg.g }\n", is_test: true },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts_det,
+    [],
+    true,
+    noop_check,
+  )
+  let amb_msgs : Array[String] = []
+  for d in res_det.diagnostics {
+    if d.code == "MBT2PION_DEP_ABI_ERROR" && str_has(d.message, "ambiguous dependency import") {
+      amb_msgs.push(d.message)
+    }
+  }
+  assert_eq(amb_msgs.length(), 3)
+  assert_true(str_has(amb_msgs[0], "@a_dup"), "first ambiguous diag is @a_dup: " + amb_msgs[0])
+  assert_true(str_has(amb_msgs[1], "@m_dup"), "second ambiguous diag is @m_dup: " + amb_msgs[1])
+  assert_true(str_has(amb_msgs[2], "@z_dup"), "third ambiguous diag is @z_dup: " + amb_msgs[2])
+  match res_det.abi.structs {
+    Some(ss) => {
+      assert_eq(ss.length(), 1)
+      assert_eq(ss[0].fields.length(), 1)
+      assert_true(
+        ss[0].fields[0].ty == "mypkg::Other",
+        "expected mypkg::Other with __mbt_cur_test_self_pkg__ cleared, got: " + ss[0].fields[0].ty,
+      )
+    }
+    None => assert_true(false, "expected exported abi structs")
+  }
+  assert_eq(res_det.abi.values.length(), 1)
 }
