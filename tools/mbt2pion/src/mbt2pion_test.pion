@@ -3334,13 +3334,33 @@ test "mbt2pion::linear_stage_a_delim_span_and_const_arr_parity" {
     i = i + 1
   }
 
-  // Unbalanced stream must disable the fast path (`match_delim == -1` on Eof) and still work.
+  // Non-Eof slice whose last token's original `match_delim` happens to equal
+  // `sub.length()` must NOT be treated as indexed (sentinel collision guard).
+  let coll_full = lex_moonbit("a b c (x) (y)")
+  let coll_sub : Array[Token] = []
+  let mut ci = 3
+  while ci < 9 {
+    coll_sub.push(coll_full[ci])
+    ci = ci + 1
+  }
+  assert_true(!tokens_indexed(coll_sub), "non-Eof slice must never pass tokens_indexed")
+  assert_eq(find_matching_delim(coll_sub, 0), 2)
+
+  // Unbalanced stream must disable the fast path (`match_delim == -1` on Eof)
+  // and match an unindexed `make_token` copy on every query.
   let unbal = lex_moonbit("fn g() { let x = (1 + 2 }\n")
   assert_eq(unbal[unbal.length() - 1].match_delim, -1)
+  assert_true(!tokens_indexed(unbal), "unbalanced token stream must disable fast path")
+  let unbal_slow : Array[Token] = []
+  for ut in unbal {
+    unbal_slow.push(make_token(ut.kind, ut.raw, ut.leading_trivia, ut.newline_before, ut.line, ut.col, ut.start_byte, ut.end_byte))
+  }
   let mut ui = 0
   while ui < unbal.length() {
-    let _ = find_matching_delim(unbal, ui)
-    let _ = outermost_body_open(unbal, ui)
+    assert_eq(find_matching_delim(unbal, ui), find_matching_delim(unbal_slow, ui))
+    assert_eq(outermost_body_open(unbal, ui), outermost_body_open(unbal_slow, ui))
+    assert_eq(enclosing_open(unbal, ui, 0, TokenKind::LParen), enclosing_open(unbal_slow, ui, 0, TokenKind::LParen))
+    assert_eq(enclosing_open(unbal, ui, 0, TokenKind::LBrace), enclosing_open(unbal_slow, ui, 0, TokenKind::LBrace))
     ui = ui + 1
   }
 
@@ -3382,25 +3402,36 @@ test "mbt2pion::linear_stage_a_delim_span_and_const_arr_parity" {
   }
 
   // 3. Single-pass O(T) Pass 1.4 (`unescaped_const_arrays`) parity with multiple candidates:
-  //    - `clean_arr`: read-only indexing & `.length()` -> safe
+  //    - `clean_arr`: read-only indexing, `.length()`, and unrelated `.clean_arr` / `Mod::clean_arr` -> safe
   //    - `interp_arr`: mentioned inside string interpolation `\{...}` -> unsafe
   //    - `mut_arr`: indexed assignment `mut_arr[0] = 9` -> unsafe
   //    - `esc_arr`: passed to external call -> unsafe
+  //    - `dup_arr`: duplicate same-name candidates across two files (second mutates it) -> unsafe
   let ca_src =
   "let clean_arr : Array[Int] = [1, 2, 3]\n" +
   "let interp_arr : Array[Int] = [4, 5]\n" +
   "let mut_arr : Array[Int] = [6, 7]\n" +
   "let esc_arr : Array[Int] = [8, 9]\n" +
-  "pub fn use_arrs() -> Int {\n" +
+  "let dup_arr : Array[Int] = [10, 11]\n" +
+  "pub fn use_arrs(x : Obj) -> Int {\n" +
   "  let _ = \"\\{interp_arr}\"\n" +
+  "  let _ = x.clean_arr\n" +
+  "  let _ = Mod::clean_arr\n" +
   "  mut_arr[0] = 99\n" +
   "  let _ = sink(esc_arr)\n" +
-  "  clean_arr[0] + clean_arr.length()\n" +
+  "  clean_arr[0] + clean_arr.length() + dup_arr[0]\n" +
+  "}\n"
+  let ca_src_2 =
+  "let dup_arr : Array[Int] = [12, 13]\n" +
+  "pub fn mut_dup() -> Unit {\n" +
+  "  dup_arr.push(14)\n" +
   "}\n"
   let ca_toks = lex_moonbit(ca_src)
-  let ms = collect_pkg_mutation_summary_tokens([ca_toks])
+  let ca_toks_2 = lex_moonbit(ca_src_2)
+  let ms = collect_pkg_mutation_summary_tokens([ca_toks, ca_toks_2])
   assert_true(ms.unescaped_const_arrays.contains("clean_arr"), "clean_arr is unescaped const array")
   assert_true(!ms.unescaped_const_arrays.contains("interp_arr"), "interp_arr escapes via interpolation")
   assert_true(!ms.unescaped_const_arrays.contains("mut_arr"), "mut_arr is mutated")
   assert_true(!ms.unescaped_const_arrays.contains("esc_arr"), "esc_arr escapes to call")
+  assert_true(!ms.unescaped_const_arrays.contains("dup_arr"), "same-name dup_arr mutated in second file")
 }
