@@ -5380,6 +5380,13 @@ static void test_w3_rt_refactors(int argc, char **argv) {
 #if defined(__APPLE__)
         /* macOS socketpair is simultaneously readable & writable; verify kqueue merges both filters */
         assert((pion_arr_get(evs4, 0) & 3) == 3);
+        /* Aliased output arrays (out_fds == out_events) must produce [rfd, mask] without corruption */
+        void *both4 = pion_arr_new(0, 4);
+        assert(pion_poll_wait(w, pfd, both4, both4, 16, 1000) == 1);
+        assert(pion_arr_len(both4) == 2);
+        assert(pion_arr_get(both4, 0) == (int64_t)rfd);
+        assert((pion_arr_get(both4, 1) & 3) == 3);
+        pion_rc_dec(both4);
 #endif
         assert(pion_poll_wakeup_drain(w, rfd) >= 1);
         assert(pion_poll_ctl(w, pfd, 3, rfd, 0) == 1);
@@ -5418,6 +5425,18 @@ static void test_w3_rt_refactors(int argc, char **argv) {
         assert(pion_bytes_get(out_b, 0) == '0');
         assert(pion_bytes_get(out_b, 12287) == 'f');
         pion_rc_dec(out_b);
+
+        /* Short 1-byte capture must return tight backing capacity (not an 8 KiB scratch buffer) */
+        void *cmd1 = pion_str_from_cstr("printf x", -1);
+        pion_arr_set(args, 2, (int64_t)(uintptr_t)cmd1);
+        rc = -1;
+        void *out_b1 = pion_world_exec_capture_bytes(w, args, &rc);
+        assert(rc == 0);
+        assert(pion_bytes_len(out_b1) == 1);
+        assert(pion_bytes_get(out_b1, 0) == 'x');
+        assert(((PionBytes *)out_b1)->cap == 1);
+        pion_rc_dec(out_b1);
+        pion_rc_dec(cmd1);
 
         pion_rc_dec(sh);
         pion_rc_dec(dash_c);
