@@ -2590,7 +2590,7 @@ fn drv_is_nonempty_regular_file(world : World, path : String) -> Bool {
 /// Writes `content` to the user-named `path` atomically (temp + rename); false
 /// when it could not be replaced, even if an older `path` exists.
 fn drv_write_text_atomic(world : World, path : String, content : String) -> Bool {
-  let tmp = path + ".tmp." + drv_tmp_tag(world, path)
+  let tmp = path + ".tmp." + drv_tmp_tag(world, path + "|" + c_cli_next_seq().to_string())
   match fs_write(world, tmp, content) {
     Err(_) => {
       let _ = fs_remove(world, tmp)
@@ -2757,8 +2757,15 @@ fn drv_load_targets_with_snaps(
 }
 
 ///|
-/// Parallel per-file SHA-256 pre-hash using Pion native OS threads (scope + spawn + Channel + AtomicInt).
-/// Results are always reassembled in deterministic input index order.
+struct DrvHashItem {
+  idx : Int
+  hash : String
+}
+
+///|
+/// Parallel per-file SHA-256 pre-hash using Pion native OS threads (work-stealing
+/// AtomicInt cursor + ImmArray + Channel). Results are reassembled in deterministic
+/// input index order without batch-straggler stalls.
 fn drv_parallel_prehash(
   world : World,
   sources : Array[String],
@@ -2779,64 +2786,34 @@ fn drv_parallel_prehash(
     }
     return out
   }
-  let mut base = 0
-  while base < n {
-    let mut batch = n - base
-    if batch > jobs {
-      batch = jobs
-    }
-    let ch : Channel[String] = Channel::new(batch + 1)
-    let done = AtomicInt::new(0)
-    scope(world, fn(s : Scope) -> Unit {
-      let mut off = 0
-      while off < batch {
-        let idx = base + off
-        let src = sources[idx]
-        spawn(s, fn() -> Unit {
-          let h = sha256_hex(src)
-          let _ = ch.send(idx.to_string() + ":" + h)
-          let _ = done.fetch_add(1)
-        })
-        off = off + 1
-      }
-    })
-    ch.close()
-    while true {
-      match ch.recv() {
-        Some(msg) => {
-          let mut colon = -1
-          let mut j = 0
-          while j < msg.length() {
-            if str_code_at(msg, j) == 58 {
-              colon = j
-              break
-            }
-            j = j + 1
+  let nw = if jobs < n { jobs } else { n }
+  let src_imm = sources.to_imm()
+  let next_idx = AtomicInt::new(0)
+  let ch : Channel[DrvHashItem] = Channel::new(n + 1)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < nw {
+      spawn(s, fn() -> Unit {
+        while true {
+          let idx = next_idx.fetch_add(1)
+          if idx >= n {
+            break
           }
-          if colon > 0 {
-            let idx_sb = StringBuilder()
-            let mut a = 0
-            while a < colon {
-              idx_sb.write_char(str_code_at(msg, a).unsafe_to_char())
-              a = a + 1
-            }
-            let h_sb = StringBuilder()
-            let mut b = colon + 1
-            while b < msg.length() {
-              h_sb.write_char(str_code_at(msg, b).unsafe_to_char())
-              b = b + 1
-            }
-            let idx = drv_parse_pos_int64(idx_sb.to_string(), 0L).to_int()
-            if idx >= 0 && idx < n {
-              out[idx] = h_sb.to_string()
-            }
-          }
+          let _ = ch.send(DrvHashItem::{ idx: idx, hash: sha256_hex(src_imm[idx]) })
         }
-        None => break
-      }
+      })
+      wi = wi + 1
     }
-    let _ = done.load()
-    base = base + batch
+  })
+  ch.close()
+  while true {
+    match ch.recv() {
+      Some(item) =>
+        if item.idx >= 0 && item.idx < n {
+          out[item.idx] = item.hash
+        }
+      None => break
+    }
   }
   out
 }
@@ -18779,18 +18756,24 @@ fn drv_exec_wasm_test_units(
 }
 
 ///|
-fn drv_run_ws_tests_collect(
+fn drv_pkg_matches_name_set(node : PkgNodeInput, names : Map[String, Bool]) -> Bool {
+  names.contains(node.declared_name) || names.contains(node.name)
+}
+
+///|
+fn drv_run_ws_tests_collect_loaded(
   world : World,
+  ws : DrvWsLoad,
   root_dir : String,
   as_json : Bool,
   filter : String,
   cli_libs : Array[String],
-  only_pkg : String,
+  explicit_member_dirs : Array[String],
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
   no_deps : Bool,
   jobs : Int,
   isolate : Bool,
-  locked : Bool,
-  offline : Bool,
   active_target : String,
   release : Bool,
   out_tested : Array[String],
@@ -18800,17 +18783,6 @@ fn drv_run_ws_tests_collect(
 ) -> Result[Int, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let t_start = clock_now_ms(world)
-  let ws = match drv_load_workspace_opts_target(
-    world,
-    root_dir,
-    locked,
-    offline,
-    "",
-    active_target,
-  ) {
-    Err(msg) => return Err(msg)
-    Ok(v) => v
-  }
   let nodes = ws.nodes
   let names : Array[String] = []
   let dep_lists : Array[Array[String]] = []
@@ -18823,65 +18795,6 @@ fn drv_run_ws_tests_collect(
   let topo = topo_sort_packages(names, dep_lists)
   if topo.diagnostics.length() > 0 {
     return Err(check_result_to_json(topo.diagnostics))
-  }
-  let no_deps_dirs : Map[String, Bool] = Map([])
-  if no_deps {
-    let root_abs = drv_canon_dir(world, root_dir)
-    let root_mf_path = drv_join_path(root_abs, "pion.toml")
-    let mut is_virtual_ws = false
-    if fs_exists(world, root_mf_path) {
-      match fs_read(world, root_mf_path) {
-        Ok(mf_txt) =>
-        match parse_pion_toml(mf_txt) {
-          Ok(mf) =>
-          if mf.is_workspace {
-            is_virtual_ws = true
-            match drv_expand_workspace_members(world, root_abs, mf) {
-              Ok(ms) => {
-                let mut mi = 0
-                while mi < ms.length() {
-                  no_deps_dirs.set(
-                    drv_canon_dir(world, ms[mi]),
-                    true,
-                  )
-                  mi = mi + 1
-                }
-              }
-              Err(_) => ()
-            }
-          }
-          Err(_) => ()
-        }
-        Err(_) => ()
-      }
-    }
-    if !is_virtual_ws {
-      no_deps_dirs.set(root_abs, true)
-    }
-  }
-  let selected : Array[Int] = []
-  let mut deps_skipped = 0
-  ni = 0
-  while ni < nodes.length() {
-    let local = !drv_is_external_pkg(ws.git_root, nodes[ni].dir)
-    if only_pkg.length() > 0 {
-      if nodes[ni].declared_name == only_pkg || nodes[ni].name == only_pkg {
-        selected.push(ni)
-      }
-    } else if no_deps {
-      let node_abs = drv_canon_dir(world, nodes[ni].dir)
-      if no_deps_dirs.contains(node_abs) {
-        selected.push(ni)
-      } else if local {
-        deps_skipped = deps_skipped + 1
-      }
-    } else if local {
-      selected.push(ni)
-    }
-    ni = ni + 1
-  }
-  if only_pkg.length() > 0 && selected.length() == 0 {
-    return Err("no package `" + only_pkg + "` in workspace " + root_dir)
   }
   let n = topo.order.length()
   let node_to_topo : Array[Int] = []
@@ -18896,6 +18809,152 @@ fn drv_run_ws_tests_collect(
     k = k + 1
   }
   let trans = drv_trans_deps(nodes, topo.order)
+
+  let only_set : Map[String, Bool] = Map([])
+  let mut opi = 0
+  while opi < only_pkgs.length() {
+    only_set.set(only_pkgs[opi], true)
+    opi = opi + 1
+  }
+  let excl_set : Map[String, Bool] = Map([])
+  let mut exi = 0
+  while exi < exclude_pkgs.length() {
+    excl_set.set(exclude_pkgs[exi], true)
+    exi = exi + 1
+  }
+
+  let raw_selected : Array[Int] = []
+  let mut deps_skipped = 0
+  if explicit_member_dirs.length() > 0 {
+    let canon_to_node : Map[String, Int] = Map([])
+    ni = 0
+    while ni < nodes.length() {
+      canon_to_node.set(drv_canon_dir(world, nodes[ni].dir), ni)
+      ni = ni + 1
+    }
+    let sel_seen : Map[Int, Bool] = Map([])
+    let explicit_nodes : Array[Int] = []
+    let mut edi = 0
+    while edi < explicit_member_dirs.length() {
+      match canon_to_node.get(explicit_member_dirs[edi]) {
+        Some(idx) => {
+          explicit_nodes.push(idx)
+          if no_deps {
+            if !sel_seen.contains(idx) {
+              sel_seen.set(idx, true)
+              raw_selected.push(idx)
+            }
+          } else {
+            let tk = node_to_topo[idx]
+            let td = trans.topo[tk]
+            let mut u = 0
+            while u < td.length() {
+              let dep_ni = topo.order[td[u]]
+              if !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) &&
+                !sel_seen.contains(dep_ni) {
+                sel_seen.set(dep_ni, true)
+                raw_selected.push(dep_ni)
+              }
+              u = u + 1
+            }
+            if !sel_seen.contains(idx) {
+              sel_seen.set(idx, true)
+              raw_selected.push(idx)
+            }
+          }
+        }
+        None => ()
+      }
+      edi = edi + 1
+    }
+    if no_deps {
+      let skipped_seen : Map[Int, Bool] = Map([])
+      let mut ei = 0
+      while ei < explicit_nodes.length() {
+        let tk = node_to_topo[explicit_nodes[ei]]
+        let td = trans.topo[tk]
+        let mut u = 0
+        while u < td.length() {
+          let dep_ni = topo.order[td[u]]
+          if !sel_seen.contains(dep_ni) &&
+            !skipped_seen.contains(dep_ni) &&
+            !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) {
+            skipped_seen.set(dep_ni, true)
+            deps_skipped = deps_skipped + 1
+          }
+          u = u + 1
+        }
+        ei = ei + 1
+      }
+    }
+  } else {
+    let no_deps_dirs : Map[String, Bool] = Map([])
+    if no_deps && only_pkgs.length() == 0 {
+      let root_abs = drv_canon_dir(world, root_dir)
+      let root_mf_path = drv_join_path(root_abs, "pion.toml")
+      let mut is_virtual_ws = false
+      if fs_exists(world, root_mf_path) {
+        match fs_read(world, root_mf_path) {
+          Ok(mf_txt) =>
+            match parse_pion_toml(mf_txt) {
+              Ok(mf) =>
+                if mf.is_workspace {
+                  is_virtual_ws = true
+                  match drv_expand_workspace_members(world, root_abs, mf) {
+                    Ok(ms) => {
+                      let mut mi = 0
+                      while mi < ms.length() {
+                        no_deps_dirs.set(
+                          drv_canon_dir(world, ms[mi]),
+                          true,
+                        )
+                        mi = mi + 1
+                      }
+                    }
+                    Err(_) => ()
+                  }
+                }
+              Err(_) => ()
+            }
+          Err(_) => ()
+        }
+      }
+      if !is_virtual_ws {
+        no_deps_dirs.set(root_abs, true)
+      }
+    }
+    ni = 0
+    while ni < nodes.length() {
+      let local = !drv_is_external_pkg(ws.git_root, nodes[ni].dir)
+      if only_pkgs.length() > 0 {
+        if drv_pkg_matches_name_set(nodes[ni], only_set) {
+          raw_selected.push(ni)
+        }
+      } else if no_deps {
+        let node_abs = drv_canon_dir(world, nodes[ni].dir)
+        if no_deps_dirs.contains(node_abs) {
+          raw_selected.push(ni)
+        } else if local {
+          deps_skipped = deps_skipped + 1
+        }
+      } else if local {
+        raw_selected.push(ni)
+      }
+      ni = ni + 1
+    }
+  }
+  let selected : Array[Int] = []
+  let mut ri = 0
+  while ri < raw_selected.length() {
+    let idx = raw_selected[ri]
+    if excl_set.length() == 0 || !drv_pkg_matches_name_set(nodes[idx], excl_set) {
+      selected.push(idx)
+    }
+    ri = ri + 1
+  }
+  if selected.length() == 0 {
+    return Ok(deps_skipped)
+  }
   let need : Array[Bool] = []
   k = 0
   while k < n {
@@ -19930,18 +19989,158 @@ fn drv_run_ws_tests_collect(
 }
 
 ///|
-fn drv_run_ws_tests(
+struct DrvTestDirGroup {
+  root_dir : String
+  mut all_members : Bool
+  explicit_member_dirs : Array[String]
+  explicit_seen : Map[String, Bool]
+}
+
+///|
+fn drv_dir_is_workspace_root(world : World, dir : String) -> Bool {
+  let mf_path = drv_join_path(drv_normalize_path(dir), "pion.toml")
+  if !fs_exists(world, mf_path) {
+    return false
+  }
+  match fs_read(world, mf_path) {
+    Ok(txt) =>
+      match parse_pion_toml(txt) {
+        Ok(mf) => mf.is_workspace
+        Err(_) => false
+      }
+    Err(_) => false
+  }
+}
+
+///|
+/// Groups manifest directory targets by canonical root so multiple member
+/// directories belonging to the same enclosing `[workspace]` coalesce into a
+/// single workspace load, parallel DAG build, and unified test worker pool.
+fn drv_group_test_manifest_dirs(
   world : World,
+  manifest_dirs : Array[String],
+  coalesce_enclosing : Bool,
+) -> Array[DrvTestDirGroup] {
+  let groups : Array[DrvTestDirGroup] = []
+  let by_root_canon : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < manifest_dirs.length() {
+    let dir = manifest_dirs[i]
+    let mut rdir = dir
+    let mut rcanon = drv_canon_dir(world, dir)
+    let mut is_full_root = true
+    let mut member_canon = ""
+    if coalesce_enclosing && !drv_dir_is_workspace_root(world, dir) {
+      match drv_find_enclosing_workspace(world, dir) {
+        Some(ews) => {
+          rdir = ews.root_dir
+          rcanon = drv_canon_dir(world, ews.root_dir)
+          is_full_root = false
+          member_canon = drv_canon_dir(world, dir)
+        }
+        None => ()
+      }
+    }
+    match by_root_canon.get(rcanon) {
+      Some(gi) => {
+        let g = groups[gi]
+        if is_full_root {
+          g.all_members = true
+        } else if !g.all_members && !g.explicit_seen.contains(member_canon) {
+          g.explicit_seen.set(member_canon, true)
+          g.explicit_member_dirs.push(member_canon)
+        }
+      }
+      None => {
+        let eseen : Map[String, Bool] = Map([])
+        let edirs : Array[String] = []
+        if !is_full_root {
+          eseen.set(member_canon, true)
+          edirs.push(member_canon)
+        }
+        by_root_canon.set(rcanon, groups.length())
+        groups.push(DrvTestDirGroup::{
+          root_dir: rdir,
+          all_members: is_full_root,
+          explicit_member_dirs: edirs,
+          explicit_seen: eseen,
+        })
+      }
+    }
+    i = i + 1
+  }
+  groups
+}
+
+///|
+fn drv_validate_test_pkg_filters(
+  groups : Array[DrvTestDirGroup],
+  ws_loads : Array[DrvWsLoad],
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
+) -> Result[Unit, String] {
+  if only_pkgs.length() == 0 && exclude_pkgs.length() == 0 {
+    return Ok(())
+  }
+  let known : Map[String, Bool] = Map([])
+  let mut gi = 0
+  while gi < ws_loads.length() {
+    let nodes = ws_loads[gi].nodes
+    let mut ni = 0
+    while ni < nodes.length() {
+      known.set(nodes[ni].declared_name, true)
+      known.set(nodes[ni].name, true)
+      ni = ni + 1
+    }
+    gi = gi + 1
+  }
+  let scope_label = if groups.length() == 1 {
+    groups[0].root_dir
+  } else {
+    let sb = StringBuilder()
+    let mut si = 0
+    while si < groups.length() {
+      if si > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string(groups[si].root_dir)
+      si = si + 1
+    }
+    sb.to_string()
+  }
+  let mut pi = 0
+  while pi < only_pkgs.length() {
+    let p = only_pkgs[pi]
+    if !known.contains(p) {
+      return Err("no package `" + p + "` in workspace " + scope_label)
+    }
+    pi = pi + 1
+  }
+  let mut ei = 0
+  while ei < exclude_pkgs.length() {
+    let ex = exclude_pkgs[ei]
+    if !known.contains(ex) {
+      return Err("no package `" + ex + "` in workspace " + scope_label)
+    }
+    ei = ei + 1
+  }
+  Ok(())
+}
+
+///|
+fn drv_run_ws_tests_loaded(
+  world : World,
+  ws : DrvWsLoad,
   root_dir : String,
   as_json : Bool,
   filter : String,
   cli_libs : Array[String],
-  only_pkg : String,
+  explicit_member_dirs : Array[String],
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
   no_deps : Bool,
   jobs : Int,
   isolate : Bool,
-  locked : Bool,
-  offline : Bool,
   active_target : String,
   release : Bool,
 ) -> Int {
@@ -19949,18 +20148,19 @@ fn drv_run_ws_tests(
   let out_pkgs : Array[String] = []
   let out_names : Array[String] = []
   let out_oks : Array[Bool] = []
-  let deps_skipped = match drv_run_ws_tests_collect(
+  let deps_skipped = match drv_run_ws_tests_collect_loaded(
     world,
+    ws,
     root_dir,
     as_json,
     filter,
     cli_libs,
-    only_pkg,
+    explicit_member_dirs,
+    only_pkgs,
+    exclude_pkgs,
     no_deps,
     jobs,
     isolate,
-    locked,
-    offline,
     active_target,
     release,
     tested,
@@ -20005,7 +20205,8 @@ fn drv_run_tests_cmd(
   as_json : Bool,
   filter : String,
   cli_libs : Array[String],
-  only_pkg : String,
+  only_pkgs : Array[String],
+  exclude_pkgs : Array[String],
   no_deps : Bool,
   jobs : Int,
   isolate : Bool,
@@ -20038,133 +20239,162 @@ fn drv_run_tests_cmd(
       "` and `wasm32` can be executed by `pionc test`)",
     )
   }
-  if targets.length() == 1 {
-    match drv_detect_manifest_dir(world, targets[0]) {
-      Some(root_dir) =>
-        return drv_run_ws_tests(
-          world,
-          root_dir,
-          as_json,
-          filter,
-          cli_libs,
-          only_pkg,
-          no_deps,
-          jobs,
-          isolate,
-          locked,
-          offline,
-          active_target,
-          release,
-        )
-      None => ()
-    }
-  } else if targets.length() > 1 {
-    let manifest_dirs : Array[String] = []
-    let seen_dirs : Map[String, Bool] = Map([])
-    let mut n_manifest = 0
-    let mut n_plain = 0
-    let mut ti = 0
-    while ti < targets.length() {
-      match drv_detect_manifest_dir(world, targets[ti]) {
-        Some(root_dir) => {
-          n_manifest = n_manifest + 1
-          let norm = drv_normalize_path(root_dir)
-          if !seen_dirs.contains(norm) {
-            seen_dirs.set(norm, true)
-            manifest_dirs.push(root_dir)
-          }
+  let manifest_dirs : Array[String] = []
+  let seen_dirs : Map[String, Bool] = Map([])
+  let mut n_manifest = 0
+  let mut n_plain = 0
+  let mut ti = 0
+  while ti < targets.length() {
+    match drv_detect_manifest_dir(world, targets[ti]) {
+      Some(root_dir) => {
+        n_manifest = n_manifest + 1
+        let norm = drv_normalize_path(root_dir)
+        if !seen_dirs.contains(norm) {
+          seen_dirs.set(norm, true)
+          manifest_dirs.push(root_dir)
         }
-        None => n_plain = n_plain + 1
       }
-      ti = ti + 1
+      None => n_plain = n_plain + 1
     }
-    if n_manifest > 0 && n_plain > 0 {
-      return drv_test_fail(
+    ti = ti + 1
+  }
+  if n_manifest > 0 && n_plain > 0 {
+    return drv_test_fail(
+      world,
+      as_json,
+      "cannot mix pion.toml package directories with bare .pion files in `pionc test`",
+    )
+  }
+  if n_manifest == targets.length() {
+    let coalesce_enclosing = manifest_dirs.length() > 1 && only_pkgs.length() == 0
+    let groups = drv_group_test_manifest_dirs(world, manifest_dirs, coalesce_enclosing)
+    let ws_loads : Array[DrvWsLoad] = []
+    let mut gi = 0
+    while gi < groups.length() {
+      match drv_load_workspace_opts_target(
         world,
+        groups[gi].root_dir,
+        locked,
+        offline,
+        "",
+        active_target,
+      ) {
+        Err(msg) => return drv_test_fail(world, as_json, msg)
+        Ok(ws) => ws_loads.push(ws)
+      }
+      gi = gi + 1
+    }
+    match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
+      Err(msg) => return drv_test_fail(world, as_json, msg)
+      Ok(_) => ()
+    }
+    if groups.length() == 1 {
+      let g = groups[0]
+      let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+      return drv_run_ws_tests_loaded(
+        world,
+        ws_loads[0],
+        g.root_dir,
         as_json,
-        "cannot mix pion.toml package directories with bare .pion files in `pionc test`",
+        filter,
+        cli_libs,
+        edirs,
+        only_pkgs,
+        exclude_pkgs,
+        no_deps,
+        jobs,
+        isolate,
+        active_target,
+        release,
       )
     }
-    if n_manifest == targets.length() {
-      if as_json {
-        let all_tested : Array[String] = []
-        let all_pkgs : Array[String] = []
-        let all_names : Array[String] = []
-        let all_oks : Array[Bool] = []
-        let mut total_deps_skipped = 0
-        let mut mi = 0
-        while mi < manifest_dirs.length() {
-          match drv_run_ws_tests_collect(
-            world,
-            manifest_dirs[mi],
-            true,
-            filter,
-            cli_libs,
-            only_pkg,
-            no_deps,
-            jobs,
-            isolate,
-            locked,
-            offline,
-            active_target,
-            release,
-            all_tested,
-            all_pkgs,
-            all_names,
-            all_oks,
-          ) {
-            Err(msg) => return drv_test_fail(world, true, msg)
-            Ok(ds) => total_deps_skipped = total_deps_skipped + ds
-          }
-          mi = mi + 1
-        }
-        io_println(
+    if as_json {
+      let all_tested : Array[String] = []
+      let all_pkgs : Array[String] = []
+      let all_names : Array[String] = []
+      let all_oks : Array[Bool] = []
+      let mut total_deps_skipped = 0
+      gi = 0
+      while gi < groups.length() {
+        let g = groups[gi]
+        let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+        match drv_run_ws_tests_collect_loaded(
           world,
-          format_workspace_test_report_json(
-            all_tested,
-            all_pkgs,
-            all_names,
-            all_oks,
-            total_deps_skipped,
-          ),
-        )
-        let mut fi = 0
-        while fi < all_oks.length() {
-          if !all_oks[fi] {
-            return 1
-          }
-          fi = fi + 1
-        }
-        return 0
-      }
-      let mut overall_rc = 0
-      let mut mi = 0
-      while mi < manifest_dirs.length() {
-        let rc = drv_run_ws_tests(
-          world,
-          manifest_dirs[mi],
-          false,
+          ws_loads[gi],
+          g.root_dir,
+          true,
           filter,
           cli_libs,
-          only_pkg,
+          edirs,
+          only_pkgs,
+          exclude_pkgs,
           no_deps,
           jobs,
           isolate,
-          locked,
-          offline,
           active_target,
           release,
-        )
-        if rc != 0 {
-          overall_rc = rc
+          all_tested,
+          all_pkgs,
+          all_names,
+          all_oks,
+        ) {
+          Err(msg) => return drv_test_fail(world, true, msg)
+          Ok(ds) => total_deps_skipped = total_deps_skipped + ds
         }
-        mi = mi + 1
+        gi = gi + 1
       }
-      return overall_rc
+      io_println(
+        world,
+        format_workspace_test_report_json(
+          all_tested,
+          all_pkgs,
+          all_names,
+          all_oks,
+          total_deps_skipped,
+        ),
+      )
+      let mut fi = 0
+      while fi < all_oks.length() {
+        if !all_oks[fi] {
+          return 1
+        }
+        fi = fi + 1
+      }
+      return 0
     }
+    let mut overall_rc = 0
+    gi = 0
+    while gi < groups.length() {
+      let g = groups[gi]
+      let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+      let rc = drv_run_ws_tests_loaded(
+        world,
+        ws_loads[gi],
+        g.root_dir,
+        false,
+        filter,
+        cli_libs,
+        edirs,
+        only_pkgs,
+        exclude_pkgs,
+        no_deps,
+        jobs,
+        isolate,
+        active_target,
+        release,
+      )
+      if rc != 0 {
+        overall_rc = rc
+      }
+      gi = gi + 1
+    }
+    return overall_rc
   }
-  if only_pkg.length() > 0 {
+  if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
+  }
+  if exclude_pkgs.length() > 0 {
+    return drv_test_fail(world, as_json, "--exclude needs a pion.toml workspace")
   }
   let loaded = match drv_load_targets(world, targets) {
     Err(msg) => return drv_test_fail(world, as_json, msg)
@@ -20342,11 +20572,19 @@ fn drv_collect_fmt_files_dir(
 }
 
 ///|
+struct DrvFmtItem {
+  idx : Int
+  status : Int
+  err : String
+}
+
+///|
 fn drv_run_fmt_cmd(
   world : World,
   targets : Array[String],
   check_only : Bool,
   as_json : Bool,
+  jobs : Int,
 ) -> Int {
   let files : Array[String] = []
   let seen_files : Map[String, Bool] = Map([])
@@ -20423,28 +20661,113 @@ fn drv_run_fmt_cmd(
     t = t + 1
   }
   let unformatted : Array[String] = []
-  let mut i = 0
-  while i < files.length() {
-    let path = files[i]
-    let src = match fs_read(world, path) {
-      Err(msg) => {
-        io_eprintln(world, "error: failed to read " + path + ": " + msg)
-        return 1
-      }
-      Ok(s) => s
-    }
-    let formatted = format_source(src)
-    if formatted != src {
-      if check_only {
-        unformatted.push(path)
-      } else {
-        if !drv_write_text_atomic(world, path, formatted) {
-          io_eprintln(world, "error: failed to write " + path)
+  let n = files.length()
+  let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  if n <= 1 || eff_jobs <= 1 {
+    let mut i = 0
+    while i < n {
+      let path = files[i]
+      let src = match fs_read(world, path) {
+        Err(msg) => {
+          io_eprintln(world, "error: failed to read " + path + ": " + msg)
           return 1
         }
+        Ok(s) => s
+      }
+      let formatted = format_source(src)
+      if formatted != src {
+        if check_only {
+          unformatted.push(path)
+        } else {
+          if !drv_write_text_atomic(world, path, formatted) {
+            io_eprintln(world, "error: failed to write " + path)
+            return 1
+          }
+        }
+      }
+      i = i + 1
+    }
+  } else {
+    let nw = if eff_jobs < n { eff_jobs } else { n }
+    let files_imm = files.to_imm()
+    let next_idx = AtomicInt::new(0)
+    let ch : Channel[DrvFmtItem] = Channel::new(n + 1)
+    scope(world, fn(s : Scope) -> Unit {
+      let mut wi = 0
+      while wi < nw {
+        spawn(s, fn() -> Unit {
+          while true {
+            let idx = next_idx.fetch_add(1)
+            if idx >= n {
+              break
+            }
+            let path = files_imm[idx]
+            match fs_read(world, path) {
+              Err(msg) => {
+                let _ = ch.send(
+                  DrvFmtItem::{
+                    idx: idx,
+                    status: 2,
+                    err: "error: failed to read " + path + ": " + msg,
+                  },
+                )
+              }
+              Ok(src) => {
+                let formatted = format_source(src)
+                if formatted != src {
+                  if check_only {
+                    let _ = ch.send(DrvFmtItem::{ idx: idx, status: 1, err: "" })
+                  } else if !drv_write_text_atomic(world, path, formatted) {
+                    let _ = ch.send(
+                      DrvFmtItem::{
+                        idx: idx,
+                        status: 2,
+                        err: "error: failed to write " + path,
+                      },
+                    )
+                  } else {
+                    let _ = ch.send(DrvFmtItem::{ idx: idx, status: 0, err: "" })
+                  }
+                } else {
+                  let _ = ch.send(DrvFmtItem::{ idx: idx, status: 0, err: "" })
+                }
+              }
+            }
+          }
+        })
+        wi = wi + 1
+      }
+    })
+    ch.close()
+    let statuses : Array[Int] = []
+    let errs : Array[String] = []
+    let mut k = 0
+    while k < n {
+      statuses.push(0)
+      errs.push("")
+      k = k + 1
+    }
+    while true {
+      match ch.recv() {
+        Some(item) =>
+          if item.idx >= 0 && item.idx < n {
+            statuses[item.idx] = item.status
+            errs[item.idx] = item.err
+          }
+        None => break
       }
     }
-    i = i + 1
+    let mut i = 0
+    while i < n {
+      if statuses[i] == 2 {
+        io_eprintln(world, errs[i])
+        return 1
+      }
+      if statuses[i] == 1 {
+        unformatted.push(files[i])
+      }
+      i = i + 1
+    }
   }
   if check_only {
     if as_json {
@@ -26197,8 +26520,8 @@ fn drv_usage_text() -> String {
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [input] [-- args...]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
-  "  pionc fmt [--check] [--json] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>] [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input]\n" +
+  "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input1 ...]\n" +
   "  pionc doc [--target <target>] [--json] [input1 ...]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
@@ -27429,7 +27752,15 @@ fn drv_main_dispatch(world : World) -> Int {
   } else if cmd == "fmt" {
     let mut check_only = false
     let mut as_json = false
+    let mut jobs = drv_default_jobs(world)
     let targets : Array[String] = []
+    let mut ji = 2
+    while ji < args.length() {
+      if args[ji] == "--json" {
+        as_json = true
+      }
+      ji = ji + 1
+    }
     let mut i = 2
     while i < args.length() {
       let a = args[i]
@@ -27437,6 +27768,31 @@ fn drv_main_dispatch(world : World) -> Int {
         check_only = true
       } else if a == "--json" {
         as_json = true
+      } else if a == "--jobs" {
+        if i + 1 >= args.length() {
+          return drv_cmd_fail(world, as_json, "--jobs requires a positive integer")
+        }
+        let jv = drv_parse_pos_int(args[i + 1], -1)
+        if jv < 1 {
+          return drv_cmd_fail(
+            world,
+            as_json,
+            "--jobs requires a positive integer, got `" + args[i + 1] + "`",
+          )
+        }
+        jobs = jv
+        i = i + 1
+      } else if drv_starts_with(a, "--jobs=") {
+        let raw_j = slice_str(a, 7, a.length())
+        let jv = drv_parse_pos_int(raw_j, -1)
+        if jv < 1 {
+          return drv_cmd_fail(
+            world,
+            as_json,
+            "--jobs requires a positive integer, got `" + raw_j + "`",
+          )
+        }
+        jobs = jv
       } else {
         targets.push(a)
       }
@@ -27453,7 +27809,7 @@ fn drv_main_dispatch(world : World) -> Int {
         )
       }
     }
-    return drv_run_fmt_cmd(world, targets, check_only, as_json)
+    return drv_run_fmt_cmd(world, targets, check_only, as_json, jobs)
   } else if cmd == "test" {
     let mut as_json = false
     let mut ji = 2
@@ -27464,7 +27820,10 @@ fn drv_main_dispatch(world : World) -> Int {
       ji = ji + 1
     }
     let mut filter = ""
-    let mut only_pkg = ""
+    let only_pkgs : Array[String] = []
+    let only_pkg_seen : Map[String, Bool] = Map([])
+    let exclude_pkgs : Array[String] = []
+    let exclude_pkg_seen : Map[String, Bool] = Map([])
     let mut target_override = ""
     let mut explicit_no_deps = false
     let mut explicit_deps = false
@@ -27510,10 +27869,46 @@ fn drv_main_dispatch(world : World) -> Int {
         if i + 1 >= args.length() {
           return drv_cmd_fail(world, as_json, "--package requires a package name")
         }
-        only_pkg = args[i + 1]
+        let pname = args[i + 1]
+        if pname.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--package requires a package name")
+        }
+        if !only_pkg_seen.contains(pname) {
+          only_pkg_seen.set(pname, true)
+          only_pkgs.push(pname)
+        }
         i = i + 1
       } else if drv_starts_with(a, "--package=") {
-        only_pkg = slice_str(a, 10, a.length())
+        let pname = slice_str(a, 10, a.length())
+        if pname.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--package requires a package name")
+        }
+        if !only_pkg_seen.contains(pname) {
+          only_pkg_seen.set(pname, true)
+          only_pkgs.push(pname)
+        }
+      } else if a == "--exclude" {
+        if i + 1 >= args.length() {
+          return drv_cmd_fail(world, as_json, "--exclude requires a package name")
+        }
+        let ename = args[i + 1]
+        if ename.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--exclude requires a package name")
+        }
+        if !exclude_pkg_seen.contains(ename) {
+          exclude_pkg_seen.set(ename, true)
+          exclude_pkgs.push(ename)
+        }
+        i = i + 1
+      } else if drv_starts_with(a, "--exclude=") {
+        let ename = slice_str(a, 10, a.length())
+        if ename.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--exclude requires a package name")
+        }
+        if !exclude_pkg_seen.contains(ename) {
+          exclude_pkg_seen.set(ename, true)
+          exclude_pkgs.push(ename)
+        }
       } else if a == "--target" {
         if i + 1 >= args.length() {
           return drv_test_fail(world, as_json, "--target requires a value")
@@ -27568,14 +27963,14 @@ fn drv_main_dispatch(world : World) -> Int {
         "--deps and --no-deps are mutually exclusive",
       )
     }
-    if explicit_no_deps && only_pkg.length() > 0 {
+    if explicit_no_deps && only_pkgs.length() > 0 {
       return drv_cmd_fail(
         world,
         as_json,
         "--no-deps and --package are mutually exclusive",
       )
     }
-    if explicit_deps && only_pkg.length() > 0 {
+    if explicit_deps && only_pkgs.length() > 0 {
       return drv_cmd_fail(
         world,
         as_json,
@@ -27600,7 +27995,8 @@ fn drv_main_dispatch(world : World) -> Int {
       as_json,
       filter,
       libs,
-      only_pkg,
+      only_pkgs,
+      exclude_pkgs,
       no_deps,
       jobs,
       isolate,

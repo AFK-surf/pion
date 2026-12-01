@@ -1815,4 +1815,139 @@ assert failed == ["case_64_boom"], failed
 PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
 
+# ---------------------------------------------------------------------------
+# (i) Multi-package -p / --exclude, same-workspace dir coalescing, parallel fmt
+# ---------------------------------------------------------------------------
+PAR_WS="$TMP_DIR/par_ws"
+mkdir -p "$PAR_WS/core/src" "$PAR_WS/alpha/src" "$PAR_WS/beta/src" "$PAR_WS/gamma/src"
+cat > "$PAR_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["core", "alpha", "beta", "gamma"]
+EOF
+cat > "$PAR_WS/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$PAR_WS/core/src/lib.pion" <<'EOF'
+pub fn base_val() -> Int { 10 }
+test "core_ok" { if base_val() != 10 { panic() } }
+EOF
+cat > "$PAR_WS/alpha/pion.toml" <<'EOF'
+[package]
+name = "alpha"
+version = "0.1.0"
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$PAR_WS/alpha/src/lib.pion" <<'EOF'
+import "core"
+pub fn a_val() -> Int { core::base_val() + 1 }
+test "alpha_ok" { if a_val() != 11 { panic() } }
+EOF
+cat > "$PAR_WS/beta/pion.toml" <<'EOF'
+[package]
+name = "beta"
+version = "0.1.0"
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$PAR_WS/beta/src/lib.pion" <<'EOF'
+import "core"
+pub fn b_val() -> Int { core::base_val() + 2 }
+test "beta_boom" { panic("beta must not run when excluded") }
+EOF
+cat > "$PAR_WS/gamma/pion.toml" <<'EOF'
+[package]
+name = "gamma"
+version = "0.1.0"
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$PAR_WS/gamma/src/lib.pion" <<'EOF'
+import "core"
+pub fn g_val() -> Int { core::base_val() + 3 }
+test "gamma_ok" { if g_val() != 13 { panic() } }
+EOF
+
+CAS_PAR="$TMP_DIR/cas_par_ws"
+mkdir -p "$CAS_PAR"
+# 1. Repeatable -p / --package + --exclude subtraction
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p alpha -p gamma "$PAR_WS" > "$TMP_DIR/par_multi_p.json"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json --exclude beta "$PAR_WS" > "$TMP_DIR/par_excl.json"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p alpha -p beta --exclude beta "$PAR_WS" > "$TMP_DIR/par_p_excl.json"
+# 2. Same-workspace member dir coalescing (reverse CLI order + --jobs 1 vs --jobs 4 parity + single load)
+PION_CACHE_DIR="$CAS_PAR" PION_CAS_TRACE=1 "$PIONC" test --jobs 4 --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_j4.json" 2> "$TMP_DIR/par_coal_j4.trace"
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 1 --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_j1.json"
+cmp "$TMP_DIR/par_coal_j1.json" "$TMP_DIR/par_coal_j4.json"
+# 2b. Coalesced member dirs with --deps includes transitive local deps without unrelated siblings
+PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --deps --json "$PAR_WS/gamma" "$PAR_WS/alpha" > "$TMP_DIR/par_coal_deps.json"
+# 3. Unknown --exclude / -p fails immediately before building/running
+if PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --json --exclude typo_pkg "$PAR_WS" > "$TMP_DIR/par_bad_excl.json" 2>/dev/null; then
+  echo "FAIL: (i) unknown --exclude should fail" >&2
+  exit 1
+fi
+cat > "$TMP_DIR/bare_excl.pion" <<'EOF'
+test "bare_ok" { if 1 != 1 { panic() } }
+EOF
+if "$PIONC" test --json --exclude core "$TMP_DIR/bare_excl.pion" > "$TMP_DIR/par_bare_excl.json" 2>/dev/null; then
+  echo "FAIL: (i) --exclude on bare .pion should fail" >&2
+  exit 1
+fi
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, os, sys
+td = sys.argv[1]
+d_mp = json.load(open(os.path.join(td, "par_multi_p.json")))
+assert d_mp["ok"] is True and d_mp["packages"] == ["alpha", "gamma"] and d_mp["total"] == 2 and d_mp["deps_skipped"] == 0, d_mp
+d_ex = json.load(open(os.path.join(td, "par_excl.json")))
+assert d_ex["ok"] is True and d_ex["packages"] == ["core", "alpha", "gamma"] and d_ex["total"] == 3, d_ex
+d_pe = json.load(open(os.path.join(td, "par_p_excl.json")))
+assert d_pe["ok"] is True and d_pe["packages"] == ["alpha"] and d_pe["total"] == 1, d_pe
+d_coal = json.load(open(os.path.join(td, "par_coal_j4.json")))
+assert d_coal["ok"] is True and d_coal["packages"] == ["gamma", "alpha"] and d_coal["total"] == 2 and d_coal["deps_skipped"] == 1, d_coal
+d_cdeps = json.load(open(os.path.join(td, "par_coal_deps.json")))
+assert d_cdeps["ok"] is True and d_cdeps["packages"] == ["core", "gamma", "alpha"] and d_cdeps["total"] == 3 and d_cdeps["deps_skipped"] == 0, d_cdeps
+trace_lines = [l for l in open(os.path.join(td, "par_coal_j4.trace")) if l.startswith("[test] load=")]
+assert len(trace_lines) == 1, f"expected single coalesced workspace run, got {trace_lines}"
+d_bad = json.load(open(os.path.join(td, "par_bad_excl.json")))
+assert d_bad["ok"] is False and "typo_pkg" in d_bad["error"], d_bad
+d_bare = json.load(open(os.path.join(td, "par_bare_excl.json")))
+assert d_bare["ok"] is False and "--exclude needs a pion.toml workspace" in d_bare["error"], d_bare
+PYEOF
+
+# 4. Parallel pionc fmt --check & in-place fmt (--jobs 1 vs --jobs 4 deterministic parity)
+FMT_DIR="$TMP_DIR/par_fmt"
+mkdir -p "$FMT_DIR"
+for k in 1 2 3 4 5 6 7 8; do
+  if [ $((k % 2)) -eq 0 ]; then
+    printf '///|\npub fn f0%s(x : Int) -> Int {\n      x + 1\n}\n' "$k" > "$FMT_DIR/f0$k.pion"
+  else
+    printf '///|\npub fn f0%s(x : Int) -> Int {\n  x + 1\n}\n' "$k" > "$FMT_DIR/f0$k.pion"
+  fi
+done
+set +e
+"$PIONC" fmt --check --json --jobs 1 "$FMT_DIR" > "$TMP_DIR/fmt_j1.json"
+RC_FMT1=$?
+"$PIONC" fmt --check --json --jobs 4 "$FMT_DIR" > "$TMP_DIR/fmt_j4.json"
+RC_FMT4=$?
+set -e
+if [ "$RC_FMT1" -ne 1 ] || [ "$RC_FMT4" -ne 1 ]; then
+  echo "FAIL: (i) expected fmt --check rc=1, got j1=$RC_FMT1 j4=$RC_FMT4" >&2
+  exit 1
+fi
+cmp "$TMP_DIR/fmt_j1.json" "$TMP_DIR/fmt_j4.json"
+"$PIONC" fmt --jobs 4 "$FMT_DIR"
+"$PIONC" fmt --check --json --jobs 4 "$FMT_DIR" > "$TMP_DIR/fmt_clean.json"
+python3 - "$TMP_DIR" "$FMT_DIR" <<'PYEOF'
+import json, os, sys
+td, fd = sys.argv[1:3]
+d_dirty = json.load(open(os.path.join(td, "fmt_j4.json")))
+assert d_dirty["ok"] is False and len(d_dirty["unformatted"]) == 4, d_dirty
+d_clean = json.load(open(os.path.join(td, "fmt_clean.json")))
+assert d_clean["ok"] is True and d_clean["unformatted"] == [], d_clean
+leftovers = [f for f in os.listdir(fd) if ".tmp." in f]
+assert leftovers == [], f"unexpected temp files: {leftovers}"
+PYEOF
+echo "(i) Multi-package -p/--exclude, same-workspace coalescing & parallel fmt (--jobs 1 == --jobs 4) -> OK"
+
 echo "PASS: p91_test_runner_cli"
