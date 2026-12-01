@@ -29,7 +29,12 @@ echo "open files limit: $(ulimit -n)"
 
 if [ "${ASAN:-0}" = "1" ]; then
   "$CC" -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address -c "$ROOT/runtime/pion_rt.c" -o "$TMP/pion_rt_asan.o"
-  ar rcs "$TMP/libpionrt_asan.a" "$TMP/pion_rt_asan.o"
+  rm -f "$TMP/libpionrt_asan.a"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ZERO_AR_DATE=1 ar rcs "$TMP/libpionrt_asan.a" "$TMP/pion_rt_asan.o"
+  else
+    ar rcsD "$TMP/libpionrt_asan.a" "$TMP/pion_rt_asan.o"
+  fi
   printf '#!/bin/sh\nexec %s -fsanitize=address "$@"\n' "$CC" > "$TMP/cc_asan"
   chmod +x "$TMP/cc_asan"
   export PION_RT_LIB="$TMP/libpionrt_asan.a"

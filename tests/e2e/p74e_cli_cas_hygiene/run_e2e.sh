@@ -509,9 +509,16 @@ EOF
     exit 1
   fi
 
-  # Verify deterministic archive headers (mtime == 0) on both libpionrt.a and `--emit-staticlib`.
-  PION_CACHE_DIR="$FP_CAS_RT_TEST" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static.a" "$TMP_DIR/fp_test_pkg" >/dev/null
-  python3 - "$REAL_RT" "$TMP_DIR/libfp_static.a" <<'PY'
+  # Verify deterministic archive headers (`mtime`/`uid`/`gid == 0`) on both `libpionrt.a`
+  # and `--emit-staticlib`, plus byte-identical rebuilds across differing timestamps.
+  FP_CAS_ST1="$TMP_DIR/fp_cas_st1"
+  FP_CAS_ST2="$TMP_DIR/fp_cas_st2"
+  mkdir -p "$FP_CAS_ST1" "$FP_CAS_ST2"
+  PION_CACHE_DIR="$FP_CAS_ST1" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static_1.a" "$TMP_DIR/fp_test_pkg" >/dev/null
+  python3 -c 'import os, sys; os.utime(sys.argv[1], (1700000000, 1700000000))' "$TMP_DIR/fp_test_pkg/src/lib.pion"
+  PION_CACHE_DIR="$FP_CAS_ST2" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libfp_static_2.a" "$TMP_DIR/fp_test_pkg" >/dev/null
+  cmp "$TMP_DIR/libfp_static_1.a" "$TMP_DIR/libfp_static_2.a"
+  python3 - "$REAL_RT" "$TMP_DIR/libfp_static_1.a" <<'PY'
 import sys
 for path in sys.argv[1:]:
     data = open(path, "rb").read()
@@ -522,9 +529,12 @@ for path in sys.argv[1:]:
         hdr = data[pos:pos + 60]
         name = hdr[0:16].decode("latin1").strip()
         mtime = hdr[16:28].decode("latin1").strip()
+        uid = hdr[28:34].decode("latin1").strip()
+        gid = hdr[34:40].decode("latin1").strip()
         size = int(hdr[48:58].decode("latin1").strip())
         if name != "//":
             assert mtime == "0", f"{path}: non-deterministic ar member {name!r} mtime={mtime!r} at offset {pos}"
+            assert uid == "0" and gid == "0", f"{path}: non-deterministic ar member {name!r} uid={uid!r} gid={gid!r}"
             count += 1
         pos += 60 + size + (size & 1)
     assert count >= 1, f"{path}: empty archive"

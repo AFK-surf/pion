@@ -44,7 +44,12 @@ if [ -n "${PION_ASAN_RT_LIB:-}" ] && [ -f "${PION_ASAN_RT_LIB:-}" ]; then
   ASAN_LIB="$PION_ASAN_RT_LIB"
 elif printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address -o "$TMP_DIR/asan_probe" 2>/dev/null \
   && "$CC_BIN" -std=c11 -O1 -fsanitize=address -fno-omit-frame-pointer -c "$ROOT_DIR/runtime/pion_rt.c" -o "$TMP_DIR/pion_rt_asan.o" 2>/dev/null; then
-  ar rcs "$TMP_DIR/libpionrt_asan.a" "$TMP_DIR/pion_rt_asan.o"
+  rm -f "$TMP_DIR/libpionrt_asan.a"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ZERO_AR_DATE=1 ar rcs "$TMP_DIR/libpionrt_asan.a" "$TMP_DIR/pion_rt_asan.o"
+  else
+    ar rcsD "$TMP_DIR/libpionrt_asan.a" "$TMP_DIR/pion_rt_asan.o"
+  fi
   ASAN_LIB="$TMP_DIR/libpionrt_asan.a"
 else
   ASAN_LIB=""
