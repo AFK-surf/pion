@@ -9270,6 +9270,16 @@ fn drv_resolve_ar_tool(world : World, qbe_target : String) -> String {
 }
 
 ///|
+fn drv_ar_append_objs(argv : Array[String], obj_paths : Array[String]) -> Array[String] {
+  let mut i = 0
+  while i < obj_paths.length() {
+    argv.push(obj_paths[i])
+    i = i + 1
+  }
+  argv
+}
+
+///|
 fn drv_archive_static_lib(
   world : World,
   qbe_target : String,
@@ -9285,25 +9295,34 @@ fn drv_archive_static_lib(
   let ar_base = drv_path_basename(ar_bin)
   let is_darwin_host = drv_target_is_apple(drv_host_native_target(world))
   let is_llvm_ar = drv_find_substr(ar_base, "llvm-ar", 0) >= 0
-  let is_apple_cross_ar = !is_llvm_ar &&
-    (drv_find_substr(ar_base, "apple-darwin", 0) >= 0 || drv_find_substr(ar_base, "darwin", 0) >= 0)
-  let supports_d_on_darwin = is_llvm_ar ||
-    ar_base == "gar" ||
-    ((drv_ends_with(ar_base, "-ar") || drv_ends_with(ar_base, "-ar.exe")) && !is_apple_cross_ar)
-  let argv : Array[String] = if is_darwin_host {
-    let flags = if supports_d_on_darwin { "rcsD" } else { "rcs" }
-    ["env", "ZERO_AR_DATE=1", ar_bin, flags, out_path]
+  let is_apple_cross_ar = !is_llvm_ar && drv_find_substr(ar_base, "darwin", 0) >= 0
+  let rc = if is_darwin_host {
+    if ar_base == "ar" || is_apple_cross_ar {
+      let argv = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
+      drv_exec_quiet(world, argv, quiet)
+    } else {
+      // Non-standard archiver on macOS (llvm-ar, gar, cross-ar, or wrapper):
+      // try GNU/LLVM deterministic `rcsD` first; if rejected (e.g. a wrapper
+      // around Apple `ar`), fall back silently to `ZERO_AR_DATE=1 ... rcs`.
+      let argv_d = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcsD", out_path], obj_paths)
+      match proc_exec_capture(world, argv_d) {
+        Ok(_) => 0
+        Err(_) => {
+          if fs_exists(world, out_path) {
+            let _ = fs_remove(world, out_path)
+          }
+          let argv_rcs = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
+          drv_exec_quiet(world, argv_rcs, quiet)
+        }
+      }
+    }
   } else if is_apple_cross_ar {
-    ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path]
+    let argv = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
+    drv_exec_quiet(world, argv, quiet)
   } else {
-    [ar_bin, "rcsD", out_path]
+    let argv = drv_ar_append_objs([ar_bin, "rcsD", out_path], obj_paths)
+    drv_exec_quiet(world, argv, quiet)
   }
-  let mut i = 0
-  while i < obj_paths.length() {
-    argv.push(obj_paths[i])
-    i = i + 1
-  }
-  let rc = drv_exec_quiet(world, argv, quiet)
   if rc != 0 {
     Err(ar_bin + " failed with exit code " + rc.to_string())
   } else {
