@@ -1291,3 +1291,97 @@ test "irc_bloom_and_zero_alloc_helpers_parity" {
   assert_eq(irc_small_set_has(s0, extra, "%t2"), true)
   assert_eq(irc_small_set_has(s0, extra, "%t3"), false)
 }
+
+///|
+test "irc_w5_span_stream_at_label_and_inner_csr_parity" {
+  // 1. `irc_line_has_at_label` matches `str_arr_contains(irc_collect_at_labels(t), want)`
+  //    across exact labels, prefix collisions, quoted strings, and jtbl.
+  let lbl_cases : Array[(String, String, Bool)] = [
+    ("jmp @start", "@start", true),
+    ("jmp @start_2", "@start", false),
+    ("jnz %c, @start_2, @start", "@start", true),
+    ("jnz %c, @a, @b", "@start", false),
+    ("jtbl %i, @d, @t0, @start", "@start", true),
+    ("call $f(l \"@start\")", "@start", false),
+    ("call $f(l \"\\\"\") @start", "@start", true),
+  ]
+  for pair in lbl_cases {
+    let (line, want, expect) = pair
+    assert_eq(irc_line_has_at_label(line, want), expect)
+    assert_eq(str_arr_contains(irc_collect_at_labels(line), want), expect)
+  }
+
+  // 2. Span-based cleanup + streaming RC expansion matches legacy line-based expansion
+  //    byte-for-byte, including `#` comments on phi lines and immortal-slot reuse across blocks.
+  let ssa =
+    "export function l $f(l %p, w %c) {\n" +
+    "@start\n" +
+    "    %s =l alloc8 8\n" +
+    "    storel 0, %s\n" +
+    "    %z =l loadl %s\n" +
+    "    call $pion_rc_inc(l %z)\n" +
+    "    call $pion_rc_inc(l %z) # keep commented\n" +
+    "    jnz %c, @loop, @exit\n" +
+    "@loop\n" +
+    "    %v =l phi @start %p, @loop %v # keep comment\n" +
+    "    call $pion_rc_inc(l %v)\n" +
+    "    call $pion_rc_dec(l %v)\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    call $ext(l %v)\n" +
+    "    call $pion_rc_dec(l %p)\n" +
+    "    storel %p, %s\n" +
+    "    %live =l loadl %s\n" +
+    "    call $pion_rc_dec(l %live)\n" +
+    "    jnz %c, @loop, @exit\n" +
+    "@exit\n" +
+    "    %r =l phi @start %p, @loop %v # remap @loop\n" +
+    "    ret %r\n" +
+    "}\n"
+  let out_rel = inline_native_rc_ssa(ssa)
+  assert_true(!out_rel.contains("call $pion_rc_inc(l %z)\n"), "uncommented immortal RC must be deleted")
+  assert_true(out_rel.contains("# keep commented"), "commented RC line must be preserved like baseline")
+  assert_true(out_rel.contains("call $pion_rc_dec(l %live)"), "post-overwrite slot load must stay live")
+  assert_true(out_rel.contains("# remap @loop"), "trailing comment on rewritten phi must be preserved")
+  assert_true(out_rel.contains("@_rcd_end_"), "loop RC must be expanded via span streaming")
+
+  // Verify direct byte-for-byte parity between `irc_expand_fn_body_mask_spans` and `irc_expand_fn_body_mask_code`.
+  let bstart = ssa.index_of("@start")
+  let bend = ssa.index_of("}\n")
+  let (raw_s, raw_e, code) = irc_split_body_spans_and_code(ssa, bstart, bend, true)
+  let (lines, code2) = irc_split_body_and_code_range(ssa, bstart, bend, true)
+  assert_eq(code.length(), code2.length())
+  let mask = Array::make(code.length(), false)
+  let mut mi = 0
+  while mi < code.length() {
+    if irc_match_rc_call(code[mi]) != 0 {
+      mask[mi] = true
+    }
+    mi = mi + 1
+  }
+  let sb_span = StringBuilder()
+  irc_expand_fn_body_mask_spans(ssa, raw_s, raw_e, code, mask, sb_span)
+  let sb_line = StringBuilder()
+  irc_expand_fn_body_mask_code(lines, code2, mask, sb_line)
+  assert_eq(sb_span.to_string(), sb_line.to_string())
+
+  // 4. Flat CSR `IrcInnerScratch` inside a branched giant SCC (> 12 blocks)
+  //    must mark the compact inner loop (@inner -> @inner_b -> @inner) hot
+  //    while leaving outer non-compact blocks unexpanded.
+  let gs = StringBuilder()
+  gs.write_string("@b0\n  jnz %c, @b1, @b14\n")
+  let mut bi = 1
+  while bi <= 11 {
+    gs.write_string("@b" + bi.to_string() + "\n  %t" + bi.to_string() + " =w add %c, 1\n  jmp @b" + (bi + 1).to_string() + "\n")
+    bi = bi + 1
+  }
+  gs.write_string("@b12\n  %t12 =w add %c, 1\n  jnz %c, @b13, @b0\n")
+  gs.write_string("@b13\n  %t13 =w add %c, 1\n  jnz %c, @b12, @b0\n")
+  gs.write_string("@b14\n  ret 0\n")
+  let gcode = irc_split_stripped_lines_range(gs.to_string(), 0, gs.to_string().length(), false)
+  let gcfg = irc_build_cfg_code(gcode)
+  let gloops = irc_compute_hot_loops_code(gcode, gcfg, 12, 8, 40)
+  assert_eq(gloops.in_loop[12], true)
+  assert_eq(gloops.in_loop[13], true)
+  assert_eq(gloops.in_loop[1], false)
+  assert_eq(gloops.in_loop[14], false)
+}
