@@ -2746,28 +2746,43 @@ typedef pthread_t pion_thread_t;
 #define pion_cv_broadcast(c) pthread_cond_broadcast(c)
 #endif
 
+typedef struct PionScopeNode {
+    struct PionScopeNode *next;
+    pion_thread_t th;
+    _Atomic int32_t done;
+} PionScopeNode;
+
 typedef struct PionScope {
     pion_mu_t mu;
-    pion_thread_t *threads;
-    size_t len;
-    size_t cap;
+    PionScopeNode *head;
 } PionScope;
 
 typedef struct PionSpawnTask {
     void (*fn)(void *env);
     void *env;
+    PionScopeNode *node;
 } PionSpawnTask;
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+pion_atomic_u32 pion_test_scope_done_total = 0;
+pion_atomic_u32 pion_test_scope_reaped_total = 0;
+#endif
 
 #ifdef _WIN32
 static unsigned __stdcall pion_spawn_trampoline(void *arg) {
     PionSpawnTask *task = (PionSpawnTask *)arg;
     void (*fn)(void *) = task->fn;
     void *env = task->env;
+    PionScopeNode *node = task->node;
     free(task);
     fn(env);
     if (env) {
         pion_rc_dec(env);
     }
+    atomic_store_explicit(&node->done, 1, memory_order_release);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    atomic_fetch_add_explicit(&pion_test_scope_done_total, 1u, memory_order_release);
+#endif
     return 0;
 }
 #else
@@ -2778,20 +2793,62 @@ static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
     PionSpawnTask *task = (PionSpawnTask *)arg;
     void (*fn)(void *) = task->fn;
     void *env = task->env;
+    PionScopeNode *node = task->node;
     free(task);
     fn(env);
     if (env) {
         pion_rc_dec(env);
     }
+    atomic_store_explicit(&node->done, 1, memory_order_release);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    atomic_fetch_add_explicit(&pion_test_scope_done_total, 1u, memory_order_release);
+#endif
     return NULL;
 }
 #endif
 
+static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
+    PionScopeNode *reap = NULL;
+    pion_mu_lock(&s->mu);
+    if (all) {
+        reap = s->head;
+        s->head = NULL;
+    } else {
+        PionScopeNode **pp = &s->head;
+        while (*pp) {
+            PionScopeNode *cur = *pp;
+            if (atomic_load_explicit(&cur->done, memory_order_acquire)) {
+                *pp = cur->next;
+                cur->next = reap;
+                reap = cur;
+            } else {
+                pp = &cur->next;
+            }
+        }
+    }
+    pion_mu_unlock(&s->mu);
+    int reaped = 0;
+    while (reap) {
+        PionScopeNode *next = reap->next;
+#ifdef _WIN32
+        WaitForSingleObject(reap->th, INFINITE);
+        CloseHandle(reap->th);
+#else
+        pthread_join(reap->th, NULL);
+#endif
+        free(reap);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        atomic_fetch_add_explicit(&pion_test_scope_reaped_total, 1u, memory_order_release);
+#endif
+        reap = next;
+        reaped = 1;
+    }
+    return reaped;
+}
+
 PION_MINSIZE static void pion_scope_drop(void *payload) {
     PionScope *s = (PionScope *)payload;
     pion_mu_destroy(&s->mu);
-    free(s->threads);
-    s->threads = NULL;
 }
 
 PION_MINSIZE void *pion_scope_begin(void) {
@@ -2805,14 +2862,21 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
     pion_enter_mt();
     PionScope *s = (PionScope *)scope_ptr;
     if (!s || !fn) PION_FAIL(spawn);
+    /* Reap already-finished worker threads before launching a new one so long-lived
+     * daemon scopes hold O(concurrent_live_threads) handles and memory. */
+    (void)pion_scope_reap_pass(s, 0);
     if (env) {
         pion_rc_freeze(env);
         pion_rc_inc(env);
     }
+    PionScopeNode *node = (PionScopeNode *)malloc(sizeof(PionScopeNode));
     PionSpawnTask *task = (PionSpawnTask *)malloc(sizeof(PionSpawnTask));
-    if (!task) pion_oom();
+    if (!node || !task) pion_oom();
+    node->next = NULL;
+    atomic_init(&node->done, 0);
     task->fn = fn;
     task->env = env;
+    task->node = node;
 
     pion_thread_t th;
 #ifdef _WIN32
@@ -2837,43 +2901,17 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
     if (rc != 0) PION_FAIL(spawn_failed);
 #endif
 
+    node->th = th;
     pion_mu_lock(&s->mu);
-    if (s->len == s->cap) {
-        size_t ncap = s->cap > 0 ? s->cap * 2 : 8;
-        pion_thread_t *nt = (pion_thread_t *)realloc(s->threads, ncap * sizeof(pion_thread_t));
-        if (!nt) pion_oom();
-        s->threads = nt;
-        s->cap = ncap;
-    }
-    s->threads[s->len++] = th;
+    node->next = s->head;
+    s->head = node;
     pion_mu_unlock(&s->mu);
 }
 
 PION_MINSIZE void pion_scope_end(void *scope_ptr) {
     PionScope *s = (PionScope *)scope_ptr;
     if (!s) return;
-    for (;;) {
-        pion_mu_lock(&s->mu);
-        if (s->len == 0) {
-            pion_mu_unlock(&s->mu);
-            break;
-        }
-        pion_thread_t *batch = s->threads;
-        size_t n = s->len;
-        s->threads = NULL;
-        s->len = 0;
-        s->cap = 0;
-        pion_mu_unlock(&s->mu);
-        for (size_t i = 0; i < n; i++) {
-#ifdef _WIN32
-            WaitForSingleObject(batch[i], INFINITE);
-            CloseHandle(batch[i]);
-#else
-            pthread_join(batch[i], NULL);
-#endif
-        }
-        free(batch);
-    }
+    while (pion_scope_reap_pass(s, 1)) {}
     pion_rc_dec(s);
 }
 
@@ -2910,7 +2948,15 @@ PION_MINSIZE static void pion_chan_drop(void *payload) {
 PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     PionChannel *c = (PionChannel *)pion_alloc((uint32_t)sizeof(PionChannel), PION_TAG_CHANNEL, pion_chan_drop);
     pion_mu_init(&c->mu);
+#if defined(__linux__)
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&c->not_empty, &attr);
+    pthread_condattr_destroy(&attr);
+#else
     pion_cv_init(&c->not_empty);
+#endif
     pion_cv_init(&c->not_full);
     c->bounded = cap > 0 ? 1 : 0;
     c->cap = cap > 0 ? cap : 16;
@@ -2962,17 +3008,68 @@ PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     return 1;
 }
 
-PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
+static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
+    void *ch_ptr, int64_t timeout_ms, int wait_forever, int64_t *out_val) {
     PionChannel *c = (PionChannel *)ch_ptr;
     pion_mu_lock(&c->mu);
-    while (c->count == 0 && !c->closed) {
-        c->recv_waiters++;
-        pion_cv_wait(&c->not_empty, &c->mu);
-        c->recv_waiters--;
+    if (c->count == 0 && !c->closed) {
+        if (wait_forever) {
+            while (c->count == 0 && !c->closed) {
+                c->recv_waiters++;
+                pion_cv_wait(&c->not_empty, &c->mu);
+                c->recv_waiters--;
+            }
+        } else if (timeout_ms > 0) {
+            uint64_t rem_ms = (uint64_t)timeout_ms;
+            uint32_t sub_us = 0;
+            int64_t prev_us = pion_clock_monotonic_us();
+            while (c->count == 0 && !c->closed && rem_ms > 0) {
+                /* Wait in <= 2^31-1 ms chunks while keeping rem_ms in ms so
+                 * every positive Int64 up to INT64_MAX never overflows or
+                 * truncates on Linux, macOS, or Windows. */
+                uint64_t chunk_ms = rem_ms > 2147483647ULL ? 2147483647ULL : rem_ms;
+                uint64_t chunk_us = chunk_ms * 1000ULL - (uint64_t)sub_us;
+                c->recv_waiters++;
+#ifdef _WIN32
+                DWORD dw = (DWORD)((chunk_us + 999ULL) / 1000ULL);
+                if (dw == 0) dw = 1;
+                (void)SleepConditionVariableSRW(&c->not_empty, &c->mu, dw, 0);
+#elif defined(__APPLE__)
+                struct timespec rel;
+                rel.tv_sec = (time_t)(chunk_us / 1000000ULL);
+                rel.tv_nsec = (long)((chunk_us % 1000000ULL) * 1000ULL);
+                (void)pthread_cond_timedwait_relative_np(&c->not_empty, &c->mu, &rel);
+#else
+                struct timespec dl;
+#if defined(__linux__)
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+#else
+                clock_gettime(CLOCK_REALTIME, &dl);
+#endif
+                dl.tv_sec += (time_t)(chunk_us / 1000000ULL);
+                dl.tv_nsec += (long)((chunk_us % 1000000ULL) * 1000ULL);
+                if (dl.tv_nsec >= 1000000000L) {
+                    dl.tv_sec += 1;
+                    dl.tv_nsec -= 1000000000L;
+                }
+                (void)pthread_cond_timedwait(&c->not_empty, &c->mu, &dl);
+#endif
+                c->recv_waiters--;
+                int64_t now_us = pion_clock_monotonic_us();
+                uint64_t dt_us = now_us > prev_us ? (uint64_t)(now_us - prev_us) : 0ULL;
+                prev_us = now_us;
+                uint64_t total_us = (uint64_t)sub_us + dt_us;
+                uint64_t elapsed_ms = total_us / 1000ULL;
+                sub_us = (uint32_t)(total_us % 1000ULL);
+                if (elapsed_ms >= rem_ms) break;
+                rem_ms -= elapsed_ms;
+            }
+        }
     }
-    if (__builtin_expect(c->count == 0 && c->closed, 0)) {
+    if (__builtin_expect(c->count == 0, 0)) {
+        int32_t res = c->closed ? 0 : -1;
         pion_mu_unlock(&c->mu);
-        return 0;
+        return res;
     }
     int64_t v = c->buf[c->head];
     if (++c->head == c->cap) c->head = 0;
@@ -2983,6 +3080,14 @@ PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
     pion_mu_unlock(&c->mu);
     if (out_val) *out_val = v;
     return 1;
+}
+
+PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
+    return pion_chan_recv_impl(ch_ptr, 0, 1, out_val);
+}
+
+PION_COLD PION_MINSIZE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
+    return pion_chan_recv_impl(ch_ptr, timeout_ms, 0, out_val);
 }
 
 PION_MINSIZE void pion_chan_close(void *ch_ptr) {
@@ -3930,7 +4035,9 @@ fail:
 #endif
 }
 
-PION_IO_FN int64_t pion_clock_monotonic_us(void) {
+/* Kept outside .text.pion_io so pion_chan_recv_impl does not retain the IO
+ * section under --gc-sections in programs that never touch filesystem I/O. */
+PION_MINSIZE int64_t pion_clock_monotonic_us(void) {
 #ifdef _WIN32
     LARGE_INTEGER qpc, freq;
     QueryPerformanceFrequency(&freq);
@@ -4621,6 +4728,11 @@ PION_IO_FN int32_t pion_tcp_write(void *w_ptr, int32_t fd, void *data_str) {
     return (int32_t)sent;
 }
 
+PION_IO_FN int32_t pion_tcp_shutdown_write(void *w_ptr, int32_t fd) {
+    (void)w_ptr;
+    return (fd >= 0 && shutdown(pion_to_sock(fd), SD_SEND) == 0) ? 0 : -1;
+}
+
 PION_IO_FN void pion_tcp_close(void *w_ptr, int32_t fd) {
     (void)w_ptr;
     if (fd >= 0) closesocket(pion_to_sock(fd));
@@ -4825,6 +4937,95 @@ PION_IO_FN void pion_poll_close(void *w_ptr, int32_t pfd) {
     ReleaseSRWLockExclusive(&g_win_poll_mu);
 }
 
+PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
+    (void)w_ptr;
+    pion_net_init();
+    SOCKET lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (lfd == INVALID_SOCKET) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int slen = (int)sizeof(addr);
+    if (bind(lfd, (struct sockaddr *)&addr, slen) != 0 ||
+        listen(lfd, 1) != 0 ||
+        getsockname(lfd, (struct sockaddr *)&addr, &slen) != 0) {
+        closesocket(lfd);
+        return -1;
+    }
+    SOCKET wfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (wfd == INVALID_SOCKET || connect(wfd, (struct sockaddr *)&addr, slen) != 0) {
+        if (wfd != INVALID_SOCKET) closesocket(wfd);
+        closesocket(lfd);
+        return -1;
+    }
+    SOCKET rfd = accept(lfd, NULL, NULL);
+    closesocket(lfd);
+    struct sockaddr_in wlocal, rpeer;
+    int wlen = (int)sizeof(wlocal), rlen = (int)sizeof(rpeer);
+    if (rfd == INVALID_SOCKET || (uint64_t)rfd > 0x7FFFFFFFULL || (uint64_t)wfd > 0x7FFFFFFFULL ||
+        getsockname(wfd, (struct sockaddr *)&wlocal, &wlen) != 0 ||
+        getpeername(rfd, (struct sockaddr *)&rpeer, &rlen) != 0 ||
+        wlocal.sin_family != AF_INET || rpeer.sin_family != AF_INET ||
+        wlocal.sin_addr.s_addr != rpeer.sin_addr.s_addr ||
+        wlocal.sin_port != rpeer.sin_port) {
+        if (rfd != INVALID_SOCKET) closesocket(rfd);
+        closesocket(wfd);
+        return -1;
+    }
+    int yes = 1;
+    (void)setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
+    (void)setsockopt(wfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
+    if (!pion_fd_set_nonblock((int32_t)rfd, 1) || !pion_fd_set_nonblock((int32_t)wfd, 1)) {
+        closesocket(rfd);
+        closesocket(wfd);
+        return -1;
+    }
+    return ((int64_t)(uint32_t)rfd << 32) | (int64_t)(uint32_t)wfd;
+}
+
+PION_IO_FN int32_t pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd) {
+    (void)w_ptr;
+    if (write_fd < 0) return 0;
+    char b = 1;
+    int n;
+    do {
+        n = send(pion_to_sock(write_fd), &b, 1, 0);
+    } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+    return n == 1 || (n == SOCKET_ERROR && pion_io_would_block());
+}
+
+PION_IO_FN int32_t pion_poll_wakeup_drain(void *w_ptr, int32_t read_fd) {
+    (void)w_ptr;
+    if (read_fd < 0) return -1;
+    char buf[256];
+    int64_t total = 0;
+    for (;;) {
+        int n;
+        do {
+            n = recv(pion_to_sock(read_fd), buf, (int)sizeof(buf), 0);
+        } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+        if (n > 0) {
+            total += n;
+            if (n < (int)sizeof(buf)) break;
+        } else if (n == 0) {
+            break;
+        } else if (pion_io_would_block()) {
+            break;
+        } else {
+            return total > 0 ? (total > INT32_MAX ? INT32_MAX : (int32_t)total) : -1;
+        }
+    }
+    return total > INT32_MAX ? INT32_MAX : (int32_t)total;
+}
+
+PION_IO_FN void pion_poll_wakeup_close(void *w_ptr, int32_t read_fd, int32_t write_fd) {
+    (void)w_ptr;
+    if (read_fd >= 0) closesocket(pion_to_sock(read_fd));
+    if (write_fd >= 0 && write_fd != read_fd) closesocket(pion_to_sock(write_fd));
+}
+
 PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
     (void)w_ptr;
     if (ms <= 0) return;
@@ -4961,6 +5162,11 @@ PION_IO_FN int32_t pion_tcp_write(void *w_ptr, int32_t fd, void *data_str) {
         sent += n;
     }
     return sent;
+}
+
+PION_IO_FN int32_t pion_tcp_shutdown_write(void *w_ptr, int32_t fd) {
+    (void)w_ptr;
+    return (fd >= 0 && shutdown(fd, SHUT_WR) == 0) ? 0 : -1;
 }
 
 PION_IO_FN void pion_tcp_close(void *w_ptr, int32_t fd) {
@@ -5171,6 +5377,101 @@ PION_IO_FN int32_t pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void 
 
 PION_IO_FN void pion_poll_close(void *w_ptr, int32_t pfd) {
     pion_tcp_close(w_ptr, pfd);
+}
+
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
+
+PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
+    (void)w_ptr;
+#if defined(__linux__)
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) return -1;
+    return ((int64_t)(uint32_t)fd << 32) | (int64_t)(uint32_t)fd;
+#else
+    /* macOS kqueue registers both EVFILT_READ and EVFILT_WRITE in pion_poll_ctl;
+     * AF_UNIX socketpair accepts both filters (unlike a pipe read end). */
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0) return -1;
+    int yes = 1;
+    for (int i = 0; i < 2; i++) {
+        (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        (void)setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
+#endif
+        if (!pion_fd_set_nonblock(fds[i], 1)) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+    }
+    return ((int64_t)(uint32_t)fds[0] << 32) | (int64_t)(uint32_t)fds[1];
+#endif
+}
+
+PION_IO_FN int32_t pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd) {
+    (void)w_ptr;
+    if (write_fd < 0) return 0;
+#if defined(__linux__)
+    uint64_t one = 1;
+    ssize_t n;
+    do {
+        n = write(write_fd, &one, sizeof(one));
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(one) || (n < 0 && pion_io_would_block());
+#else
+    unsigned char b = 1;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t n;
+    do {
+        n = send(write_fd, &b, 1, flags);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 || (n < 0 && pion_io_would_block());
+#endif
+}
+
+PION_IO_FN int32_t pion_poll_wakeup_drain(void *w_ptr, int32_t read_fd) {
+    (void)w_ptr;
+    if (read_fd < 0) return -1;
+#if defined(__linux__)
+    uint64_t val = 0;
+    ssize_t n;
+    do {
+        n = read(read_fd, &val, sizeof(val));
+    } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)sizeof(val)) return val > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)val;
+    return (n < 0 && pion_io_would_block()) ? 0 : -1;
+#else
+    char buf[256];
+    int64_t total = 0;
+    for (;;) {
+        ssize_t n;
+        do {
+            n = recv(read_fd, buf, sizeof(buf), 0);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            total += n;
+            if ((size_t)n < sizeof(buf)) break;
+        } else if (n == 0) {
+            break;
+        } else if (pion_io_would_block()) {
+            break;
+        } else {
+            return total > 0 ? (total > INT32_MAX ? INT32_MAX : (int32_t)total) : -1;
+        }
+    }
+    return total > INT32_MAX ? INT32_MAX : (int32_t)total;
+#endif
+}
+
+PION_IO_FN void pion_poll_wakeup_close(void *w_ptr, int32_t read_fd, int32_t write_fd) {
+    (void)w_ptr;
+    if (read_fd >= 0) close(read_fd);
+    if (write_fd >= 0 && write_fd != read_fd) close(write_fd);
 }
 
 PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {

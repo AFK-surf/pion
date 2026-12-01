@@ -1757,6 +1757,55 @@ test "p18: event-loop primitives lower to direct C calls with the World first" {
 }
 
 ///|
+test "p94: Channel::try_recv/recv_timeout, tcp_shutdown_write, poll_wakeup_* typecheck & QBE lowering" {
+  let src =
+    #|fn drain_generic[T](ch : Channel[T]) -> Result[Option[T], Unit] {
+    #|  ch.try_recv()
+    #|}
+    #|pub fn entry(world : World) -> Int {
+    #|  let ch : Channel[String] = Channel::new(4)
+    #|  let _ = drain_generic(ch)
+    #|  let _ = ch.recv_timeout(50L)
+    #|  let packed = poll_wakeup_open(world)
+    #|  let rfd = ((packed >> 32L) & 0x7FFFFFFFL).to_int()
+    #|  let wfd = (packed & 0x7FFFFFFFL).to_int()
+    #|  let ok = poll_wakeup_signal(world, wfd)
+    #|  let n = poll_wakeup_drain(world, rfd)
+    #|  poll_wakeup_close(world, rfd, wfd)
+    #|  let rc = tcp_shutdown_write(world, rfd)
+    #|  if ok { n + rc } else { rc }
+    #|}
+  let cr = check_source_files_full("p94_cg", ["p94_cg.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa.contains("=w call $pion_chan_recv_timeout(l "), ssa)
+  assert_true(ssa.contains("=l call $pion_poll_wakeup_open(l "), ssa)
+  assert_true(ssa.contains("=w call $pion_poll_wakeup_signal(l "), ssa)
+  assert_true(ssa.contains("=w call $pion_poll_wakeup_drain(l "), ssa)
+  assert_true(ssa.contains("call $pion_poll_wakeup_close(l "), ssa)
+  assert_true(ssa.contains("=w call $pion_tcp_shutdown_write(l "), ssa)
+
+  // Arity & type validation for Channel::try_recv / recv_timeout
+  let bad_arity =
+    #|pub fn f() -> Unit {
+    #|  let ch : Channel[Int] = Channel::new(1)
+    #|  let _ = ch.recv_timeout()
+    #|}
+  let cr_ba = check_source_files_full("p94_ba", ["p94_ba.pion"], [bad_arity])
+  assert_true(cr_ba.diagnostics.length() > 0, "expected arity error")
+  assert_eq(cr_ba.diagnostics[0].code, "E_ARITY_MISMATCH")
+
+  let bad_ty =
+    #|pub fn f() -> Unit {
+    #|  let ch : Channel[Int] = Channel::new(1)
+    #|  let _ = ch.recv_timeout("50")
+    #|}
+  let cr_bt = check_source_files_full("p94_bt", ["p94_bt.pion"], [bad_ty])
+  assert_true(cr_bt.diagnostics.length() > 0, "expected type mismatch")
+  assert_eq(cr_bt.diagnostics[0].code, "E_TYPE_MISMATCH")
+}
+
+///|
 test "p19b: 24B header, null-niche Option[Ref], Bool enum singleton, N-way concat, chained borrow, struct String BCE, sb.length" {
   let src =
     #|pub struct Pair {

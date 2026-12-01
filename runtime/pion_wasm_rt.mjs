@@ -2518,6 +2518,37 @@ export function createPionRuntime(options = {}) {
     if (op) { syncViews(); dv.setBigInt64(op, v, true); }
     return 1;
   }
+  let wasmSleepBuf = null;
+  function pion_wasm_wait_ms(msBig) {
+    if (typeof SharedArrayBuffer !== "function" || typeof Atomics !== "object" || typeof Atomics.wait !== "function") {
+      pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (use try_recv() or run in a Worker/Node)");
+    }
+    if (!wasmSleepBuf) wasmSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let rem = msBig;
+    while (rem > 0n) {
+      const chunk = rem > 2147483647n ? 2147483647 : Number(rem);
+      try {
+        Atomics.wait(wasmSleepBuf, 0, 0, chunk);
+      } catch (_) {
+        pionDie("Channel::recv_timeout with positive timeout requires synchronous Atomics.wait (disallowed on this host thread; use try_recv() or run in a Worker)");
+      }
+      rem -= BigInt(chunk);
+    }
+  }
+  function pion_chan_recv_timeout(ch, timeoutMs, outValPtr) {
+    const c = channels.get(pNum(ch));
+    const op = pNum(outValPtr);
+    if (!c || c.queue.length === 0) {
+      if (op) { syncViews(); dv.setBigInt64(op, 0n, true); }
+      if (!c || c.closed) return 0;
+      const ms = BigInt(timeoutMs);
+      if (ms > 0n) pion_wasm_wait_ms(ms);
+      return -1;
+    }
+    const v = c.queue.shift();
+    if (op) { syncViews(); dv.setBigInt64(op, v, true); }
+    return 1;
+  }
   function pion_chan_close(ch) {
     const c = channels.get(pNum(ch));
     if (c) c.closed = true;
@@ -2944,7 +2975,12 @@ export function createPionRuntime(options = {}) {
 
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
+      pion_tcp_shutdown_write: () => -1,
+      pion_poll_wakeup_open: () => -1n,
+      pion_poll_wakeup_signal: () => 0,
+      pion_poll_wakeup_drain: () => -1,
+      pion_poll_wakeup_close: () => {},
       pion_mutex_new, pion_mutex_lock, pion_mutex_set, pion_mutex_set_and_unlock, pion_mutex_unlock,
       pion_atomic_new, pion_atomic_load, pion_atomic_store, pion_atomic_fetch_add,
 

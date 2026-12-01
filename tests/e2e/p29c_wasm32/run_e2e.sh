@@ -6267,4 +6267,116 @@ console.log("  fflush_stub (" + rtLabel + "): " + out);
 ' "$FFLUSH_WASM" "$rt_path"
 done
 
+cat > "$WOPT_DIR/chan_timeout_rt.pion" << 'EOF'
+pub fn main(world : World) -> Int {
+  let ch : Channel[Int] = Channel::new(2)
+  match ch.try_recv() {
+    Err(_) => ()
+    _ => return 1
+  }
+  let _ = ch.send(42)
+  match ch.recv_timeout(80L) {
+    Ok(Some(v)) => if v != 42 { return 2 }
+    _ => return 3
+  }
+  let c2 : Channel[Int] = Channel::new(2)
+  c2.close()
+  match c2.recv_timeout(80L) {
+    Ok(None) => ()
+    _ => return 4
+  }
+  if tcp_shutdown_write(world, 0) != -1 { return 5 }
+  if poll_wakeup_open(world) != -1L { return 6 }
+  if poll_wakeup_signal(world, 0) { return 7 }
+  if poll_wakeup_drain(world, 0) != -1 { return 8 }
+  poll_wakeup_close(world, 0, 0)
+  let t0 = clock_monotonic_us()
+  match ch.recv_timeout(80L) {
+    Err(_) => ()
+    _ => return 9
+  }
+  let dt = clock_monotonic_us() - t0
+  if dt < 50000L {
+    io_println(world, "SHORT_WAIT:" + dt.to_string())
+    return 10
+  }
+  io_println(world, "chan_timeout_ok")
+  0
+}
+EOF
+CHAN_TO_WASM="$WOPT_DIR/chan_timeout_rt.wasm"
+"$PIONC" build --target wasm32 -o "$CHAN_TO_WASM" "$WOPT_DIR/chan_timeout_rt.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const wasmPath = process.argv[1];
+const rtPath = process.argv[2];
+const rtLabel = path.basename(rtPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const bytes = fs.readFileSync(wasmPath);
+
+// 1. Host with Atomics.wait: full 3-state + real wait + native-only stubs.
+{
+  const lines = [];
+  const rt = createPionRuntime({ print: (s) => lines.push(s), println: (s) => lines.push(s + "\n") });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  const out = lines.join("").trim();
+  if ((rc | 0) !== 0 || out !== "chan_timeout_ok") {
+    console.error("FAIL (" + rtLabel + "): chan_timeout normal mismatch: rc=" + rc + " out=" + JSON.stringify(out));
+    process.exit(1);
+  }
+}
+
+// 2. Non-isolated browser main thread (no SAB + Atomics.wait throws):
+//    try_recv/buffered/closed succeed; positive timeout on open empty channel
+//    traps immediately without polling performance.now() or Date.now().
+const origSAB = globalThis.SharedArrayBuffer;
+const origWait = Atomics.wait;
+const origPerfNow = performance.now.bind(performance);
+const origDateNow = Date.now;
+for (const mode of ["no-sab", "main-thread-throw"]) {
+  const errs = [];
+  let caught = null;
+  let perfCalls = 0;
+  let dateCalls = 0;
+  try {
+    if (mode === "no-sab") {
+      globalThis.SharedArrayBuffer = undefined;
+    } else {
+      globalThis.SharedArrayBuffer = origSAB;
+      Atomics.wait = () => { throw new TypeError("Atomics.wait cannot be called in this context"); };
+    }
+    const rt = createPionRuntime({ print: () => {}, println: () => {}, eprintln: (s) => errs.push(s) });
+    const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+    rt.bindExports(instance.exports);
+    performance.now = () => { perfCalls++; return origPerfNow(); };
+    Date.now = () => { dateCalls++; return origDateNow(); };
+    instance.exports.main(0, 0n);
+  } catch (e) {
+    caught = e;
+  } finally {
+    performance.now = origPerfNow;
+    Date.now = origDateNow;
+    globalThis.SharedArrayBuffer = origSAB;
+    Atomics.wait = origWait;
+  }
+  if (!caught || !String(caught.message || caught).includes("Atomics.wait")) {
+    console.error("FAIL (" + rtLabel + "/" + mode + "): expected Atomics.wait panic, got:", caught);
+    process.exit(1);
+  }
+  // Only the single clock_monotonic_us() call before recv_timeout(80L) may touch
+  // performance.now(); a busy-wait loop would poll thousands of times.
+  if (perfCalls > 4 || dateCalls > 0) {
+    console.error("FAIL (" + rtLabel + "/" + mode + "): unexpected clock polling (perfCalls=" + perfCalls + ", dateCalls=" + dateCalls + ")");
+    process.exit(1);
+  }
+}
+console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread zero-poll reject OK");
+' "$CHAN_TO_WASM" "$rt_path"
+done
+
 echo "p29c_wasm32 E2E: OK"

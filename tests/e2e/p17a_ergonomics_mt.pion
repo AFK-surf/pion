@@ -88,6 +88,149 @@ fn check_generic_eq() -> Int {
   bad
 }
 
+fn try_recv_generic[T](ch : Channel[T]) -> Result[Option[T], Unit] {
+  ch.try_recv()
+}
+
+fn check_station_rt_prims(world : World) -> Int {
+  let mut bad = 0
+  // 1. Channel::try_recv & Channel::recv_timeout (Int, String, generic T, timeout, send/close wakeup)
+  let ich : Channel[Int] = Channel::new(4)
+  match ich.try_recv() {
+    Err(_) => ()
+    Ok(_) => bad = bad + 2048
+  }
+  let _ = ich.send(99)
+  match try_recv_generic(ich) {
+    Ok(Some(v)) => if v != 99 { bad = bad + 4096 }
+    _ => bad = bad + 4096
+  }
+  match ich.recv_timeout(15L) {
+    Err(_) => ()
+    Ok(_) => bad = bad + 8192
+  }
+  ich.close()
+  match ich.try_recv() {
+    Ok(None) => ()
+    _ => bad = bad + 16384
+  }
+
+  // Cross-thread send + close wakeup with String payload
+  let sch : Channel[String] = Channel::new(2)
+  let gate : Channel[Int] = Channel::new(1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = gate.recv()
+      let _ = sch.send("hello-" + "timeout")
+      let _ = gate.recv()
+      sch.close()
+    })
+    let _ = gate.send(1)
+    match sch.recv_timeout(5000L) {
+      Ok(Some(msg)) => if msg != "hello-timeout" { bad = bad + 32768 }
+      _ => bad = bad + 32768
+    }
+    let _ = gate.send(2)
+    match sch.recv_timeout(5000L) {
+      Ok(None) => ()
+      _ => bad = bad + 65536
+    }
+  })
+
+  // 2. Scope auto-reaping of finished sequential threads
+  let rch : Channel[Int] = Channel::new(4)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 64 {
+      spawn(s, fn() -> Unit {
+        let _ = rch.send(1)
+      })
+      match rch.recv() {
+        Some(v) => if v != 1 { bad = bad + 131072 }
+        None => bad = bad + 131072
+      }
+      k = k + 1
+    }
+  })
+
+  // 3. Poller wakeup bridge + TCP write half-close (FIN)
+  let pfd = poll_create(world)
+  let packed = poll_wakeup_open(world)
+  if pfd < 0 || packed < 0L {
+    bad = bad + 262144
+  } else {
+    let rfd = ((packed >> 32L) & 0x7FFFFFFFL).to_int()
+    let wfd = (packed & 0x7FFFFFFFL).to_int()
+    if !poll_ctl(world, pfd, 1, rfd, 1) {
+      bad = bad + 262144
+    } else {
+      let fds : Array[Int] = []
+      let evs : Array[Int] = []
+      let wgate : Channel[Int] = Channel::new(1)
+      scope(world, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let _ = wgate.recv()
+          let _ = poll_wakeup_signal(world, wfd)
+        })
+        let _ = wgate.send(1)
+        let n = poll_wait(world, pfd, fds, evs, 16, 5000)
+        if n != 1 || fds[0] != rfd || (evs[0] & 1) == 0 {
+          bad = bad + 262144
+        }
+      })
+      if poll_wakeup_drain(world, rfd) < 1 || poll_wakeup_drain(world, rfd) != 0 {
+        bad = bad + 262144
+      }
+      let _ = poll_ctl(world, pfd, 3, rfd, 0)
+    }
+    poll_wakeup_close(world, rfd, wfd)
+    poll_close(world, pfd)
+  }
+
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, lfd)
+  if lfd < 0 || port <= 0 {
+    bad = bad + 524288
+  } else {
+    scope(world, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let sfd = tcp_accept(world, lfd)
+        let sb = StringBuilder()
+        while true {
+          let chunk = tcp_read(world, sfd, 64)
+          if chunk.length() == 0 {
+            break
+          }
+          sb.write_string(chunk)
+        }
+        if sb.to_string() == "req-fin" {
+          let _ = tcp_write(world, sfd, "resp-ok")
+        }
+        tcp_close(world, sfd)
+      })
+      let cfd = tcp_connect(world, "127.0.0.1", port)
+      let _ = tcp_write(world, cfd, "req-fin")
+      if tcp_shutdown_write(world, cfd) != 0 {
+        bad = bad + 524288
+      }
+      let rsb = StringBuilder()
+      while true {
+        let chunk = tcp_read(world, cfd, 64)
+        if chunk.length() == 0 {
+          break
+        }
+        rsb.write_string(chunk)
+      }
+      if rsb.to_string() != "resp-ok" {
+        bad = bad + 524288
+      }
+      tcp_close(world, cfd)
+    })
+    tcp_close(world, lfd)
+  }
+  bad
+}
+
 pub fn main(world : World) -> Int {
   let workers = 8
   let per = 400
@@ -168,7 +311,7 @@ pub fn main(world : World) -> Int {
 
   let total = workers * per
   let pops = popped.load()
-  let bad = check_parsing() + check_generic_eq()
+  let bad = check_parsing() + check_generic_eq() + check_station_rt_prims(world)
   let ok = pops == total / 4 &&
   log_len == 1 + total - pops &&
   recs_len == total &&

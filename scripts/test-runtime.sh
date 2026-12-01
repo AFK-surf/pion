@@ -92,18 +92,22 @@ else
 fi
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
 (ulimit -s 1024 && "$OUT_DIR/test_rt_o2" --spawn-stack)
+# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+"$OUT_DIR/test_rt_reap" --scope-reap
 }
 
 step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
-"$CC" -std=c11 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan"
 }
 
 step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
-"$CC" -std=c11 -O1 -g -fsanitize=address -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan"
 }

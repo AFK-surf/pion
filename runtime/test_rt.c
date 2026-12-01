@@ -52,8 +52,8 @@ static const char *pion_test_tmpdir(void) {
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#ifdef __linux__
 #include <sched.h>
+#ifdef __linux__
 #include <sys/stat.h>
 #endif
 #include <sys/socket.h>
@@ -4887,6 +4887,348 @@ static void test_rc_batch_mask_phase(const char *label) {
     printf("[PASS] rc_batch_mask (%s)\n", label);
 }
 
+typedef struct ChanTimeoutEnv {
+    void *ch;
+    void *gate;
+    int close_instead;
+} ChanTimeoutEnv;
+
+static void chan_timeout_env_drop(void *p) {
+    ChanTimeoutEnv *e = (ChanTimeoutEnv *)p;
+    pion_rc_dec(e->ch);
+    pion_rc_dec(e->gate);
+}
+
+static void chan_timeout_worker(void *arg) {
+    ChanTimeoutEnv *e = (ChanTimeoutEnv *)arg;
+    int64_t go = 0;
+    assert(pion_chan_recv(e->gate, &go) == 1);
+    if (e->close_instead) {
+        pion_chan_close(e->ch);
+    } else {
+        void *s = pion_str_from_cstr("woke-payload", -1);
+        assert(pion_chan_send(e->ch, (int64_t)(uintptr_t)s) == 1);
+        pion_rc_dec(s);
+    }
+}
+
+static void test_mt_chan_try_and_timeout(void) {
+    /* 1. Non-blocking try_recv (ms=0 and ms=-5) on empty, buffered, and closed channels */
+    void *ch = pion_chan_new(4, 0);
+    int64_t out = 999;
+    assert(pion_chan_recv_timeout(ch, 0, &out) == -1);
+    assert(pion_chan_recv_timeout(ch, -5, &out) == -1);
+    assert(pion_chan_send(ch, 42) == 1);
+    assert(pion_chan_recv_timeout(ch, 0, &out) == 1 && out == 42);
+    assert(pion_chan_recv_timeout(ch, 0, &out) == -1);
+
+    /* Real timeout on empty open channel */
+    int64_t t0 = pion_clock_monotonic_us();
+    assert(pion_chan_recv_timeout(ch, 25, &out) == -1);
+    int64_t dt_us = pion_clock_monotonic_us() - t0;
+    assert(dt_us >= 15000 && dt_us < 5000000);
+
+    /* Close drains buffered item first, then returns 0 (closed) */
+    assert(pion_chan_send(ch, 77) == 1);
+    pion_chan_close(ch);
+    assert(pion_chan_recv_timeout(ch, 0, &out) == 1 && out == 77);
+    assert(pion_chan_recv_timeout(ch, 0, &out) == 0);
+    assert(pion_chan_recv_timeout(ch, 5000, &out) == 0);
+    pion_rc_dec(ch);
+
+    /* 2. Cross-thread wakeup on send (heap String RC integrity) */
+    void *obj_ch = pion_chan_new(2, 1);
+    void *gate1 = pion_chan_new(1, 0);
+    void *sc = pion_scope_begin();
+    ChanTimeoutEnv *e1 = (ChanTimeoutEnv *)pion_alloc(sizeof(ChanTimeoutEnv), PION_TAG_STRUCT, chan_timeout_env_drop);
+    pion_rc_inc(obj_ch);
+    pion_rc_inc(gate1);
+    e1->ch = obj_ch;
+    e1->gate = gate1;
+    e1->close_instead = 0;
+    pion_scope_spawn(sc, chan_timeout_worker, e1);
+    pion_rc_dec(e1);
+    assert(pion_chan_send(gate1, 1) == 1);
+    int64_t val = 0;
+    assert(pion_chan_recv_timeout(obj_ch, 5000, &val) == 1);
+    void *exp = pion_str_from_cstr("woke-payload", -1);
+    assert(pion_str_eq((void *)(uintptr_t)val, exp) == 1);
+    pion_rc_dec((void *)(uintptr_t)val);
+    pion_rc_dec(exp);
+    pion_scope_end(sc);
+    pion_rc_dec(gate1);
+    pion_rc_dec(obj_ch);
+
+    /* 3. Cross-thread immediate wakeup on close */
+    void *c_ch = pion_chan_new(2, 0);
+    void *gate2 = pion_chan_new(1, 0);
+    void *sc2 = pion_scope_begin();
+    ChanTimeoutEnv *e2 = (ChanTimeoutEnv *)pion_alloc(sizeof(ChanTimeoutEnv), PION_TAG_STRUCT, chan_timeout_env_drop);
+    pion_rc_inc(c_ch);
+    pion_rc_inc(gate2);
+    e2->ch = c_ch;
+    e2->gate = gate2;
+    e2->close_instead = 1;
+    pion_scope_spawn(sc2, chan_timeout_worker, e2);
+    pion_rc_dec(e2);
+    assert(pion_chan_send(gate2, 1) == 1);
+    int64_t t_close0 = pion_clock_monotonic_us();
+    assert(pion_chan_recv_timeout(c_ch, 10000, &out) == 0);
+    assert(pion_clock_monotonic_us() - t_close0 < 5000000);
+    pion_scope_end(sc2);
+    pion_rc_dec(gate2);
+    pion_rc_dec(c_ch);
+    printf("[PASS] mt_chan_try_and_timeout (try_recv, real timeout, send/close wakeup)\n");
+}
+
+static void scope_reap_worker(void *arg) {
+    void **ch_box = (void **)arg;
+    assert(pion_chan_send(*ch_box, 1) == 1);
+}
+
+static void scope_reap_box_drop(void *p) {
+    pion_rc_dec(*(void **)p);
+}
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define PION_TEST_UNDER_SAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PION_TEST_UNDER_SAN 1
+#endif
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern pion_atomic_u32 pion_test_scope_done_total;
+extern pion_atomic_u32 pion_test_scope_reaped_total;
+#endif
+
+static void test_mt_scope_auto_reap(void) {
+    void *ch = pion_chan_new(8, 0);
+    void *sc = pion_scope_begin();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* Deterministic synchronization: wait until each worker has published
+     * node->done = 1 before triggering the next spawn, so pion_scope_reap_pass
+     * MUST join and free every prior finished worker before pion_scope_end. */
+    uint32_t done0 = atomic_load_explicit(&pion_test_scope_done_total, memory_order_acquire);
+    uint32_t reaped0 = atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire);
+#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
+    DWORD handles_before = 0;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_before) != 0);
+#endif
+    const uint32_t N = 32u;
+    for (uint32_t i = 0; i < N; i++) {
+        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
+        pion_rc_inc(ch);
+        *box = ch;
+        pion_scope_spawn(sc, scope_reap_worker, box);
+        pion_rc_dec(box);
+        int64_t v = 0;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
+        while ((uint32_t)(atomic_load_explicit(&pion_test_scope_done_total, memory_order_acquire) - done0) < (i + 1u)) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
+    }
+    /* One more spawn triggers reaping of all N already-done workers while sc is still open. */
+    {
+        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
+        pion_rc_inc(ch);
+        *box = ch;
+        pion_scope_spawn(sc, scope_reap_worker, box);
+        pion_rc_dec(box);
+        int64_t v = 0;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
+    }
+    uint32_t reaped_before_end =
+        (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
+    assert(reaped_before_end == N);
+#if defined(_WIN32) && !defined(PION_TEST_UNDER_SAN)
+    DWORD handles_after = 0;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after) != 0);
+    DWORD delta = handles_after > handles_before ? (handles_after - handles_before) : 0;
+    assert(delta < 16);
+#endif
+    pion_scope_end(sc);
+    uint32_t reaped_total =
+        (uint32_t)(atomic_load_explicit(&pion_test_scope_reaped_total, memory_order_acquire) - reaped0);
+    assert(reaped_total == N + 1u);
+    pion_rc_dec(ch);
+    printf("[PASS] mt_scope_auto_reap (deterministic hook: %u/%u reaped before scope_end, %u/%u total)\n",
+           (unsigned)reaped_before_end, (unsigned)N, (unsigned)reaped_total, (unsigned)(N + 1u));
+#else
+    for (int i = 0; i < 160; i++) {
+        void **box = (void **)pion_alloc(sizeof(void *), PION_TAG_STRUCT, scope_reap_box_drop);
+        pion_rc_inc(ch);
+        *box = ch;
+        pion_scope_spawn(sc, scope_reap_worker, box);
+        pion_rc_dec(box);
+        int64_t v = 0;
+        assert(pion_chan_recv(ch, &v) == 1 && v == 1);
+    }
+    pion_scope_end(sc);
+    pion_rc_dec(ch);
+    printf("[PASS] mt_scope_auto_reap (160 sequential threads in one open scope)\n");
+#endif
+}
+
+typedef struct WakeTestEnv {
+    void *world;
+    void *gate;
+    int32_t write_fd;
+    int count;
+} WakeTestEnv;
+
+static void wake_test_env_drop(void *p) {
+    WakeTestEnv *e = (WakeTestEnv *)p;
+    pion_rc_dec(e->world);
+    pion_rc_dec(e->gate);
+}
+
+static void wake_test_worker(void *arg) {
+    WakeTestEnv *e = (WakeTestEnv *)arg;
+    int64_t go = 0;
+    assert(pion_chan_recv(e->gate, &go) == 1);
+    for (int i = 0; i < e->count; i++) {
+        assert(pion_poll_wakeup_signal(e->world, e->write_fd) == 1);
+    }
+}
+
+typedef struct HalfCloseEnv {
+    void *world;
+    int32_t lfd;
+} HalfCloseEnv;
+
+static void half_close_env_drop(void *p) {
+    HalfCloseEnv *e = (HalfCloseEnv *)p;
+    pion_rc_dec(e->world);
+}
+
+static void half_close_server(void *arg) {
+    HalfCloseEnv *e = (HalfCloseEnv *)arg;
+    int32_t cfd = pion_tcp_accept(e->world, e->lfd);
+    assert(cfd >= 0);
+    void *sb = pion_strbuf_new(0);
+    for (;;) {
+        void *chunk = pion_tcp_read(e->world, cfd, 128);
+        int64_t len = pion_str_len(chunk);
+        if (len == 0) {
+            pion_rc_dec(chunk);
+            break;
+        }
+        pion_strbuf_push_str(sb, chunk);
+        pion_rc_dec(chunk);
+    }
+    void *got = pion_strbuf_to_str(sb);
+    void *exp = pion_str_from_cstr("ping-half", -1);
+    assert(pion_str_eq(got, exp) == 1);
+    pion_rc_dec(got);
+    pion_rc_dec(exp);
+    pion_rc_dec(sb);
+
+    /* Peer already half-closed its write side; server can still write response! */
+    void *resp = pion_str_from_cstr("pong-after-fin", -1);
+    assert(pion_tcp_write(e->world, cfd, resp) == 14);
+    pion_rc_dec(resp);
+    pion_tcp_close(e->world, cfd);
+}
+
+static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+
+    /* 1. Cross-thread poller wakeup bridge */
+    int32_t pfd = pion_poll_create(w);
+    assert(pfd >= 0);
+    int64_t packed = pion_poll_wakeup_open(w);
+    assert(packed >= 0);
+    int32_t rfd = (int32_t)((packed >> 32) & 0x7FFFFFFF);
+    int32_t wfd = (int32_t)(packed & 0x7FFFFFFF);
+    assert(rfd >= 0 && wfd >= 0);
+    assert(pion_poll_ctl(w, pfd, 1, rfd, 1) == 1);
+    assert(pion_poll_wakeup_drain(w, rfd) == 0);
+
+    void *fds = pion_arr_new(0, 0);
+    void *evs = pion_arr_new(0, 0);
+    assert(pion_poll_wait(w, pfd, fds, evs, 16, 0) == 0);
+
+    void *gate = pion_chan_new(1, 0);
+    void *sc = pion_scope_begin();
+    WakeTestEnv *we = (WakeTestEnv *)pion_alloc(sizeof(WakeTestEnv), PION_TAG_STRUCT, wake_test_env_drop);
+    pion_rc_inc(w);
+    pion_rc_inc(gate);
+    we->world = w;
+    we->gate = gate;
+    we->write_fd = wfd;
+    we->count = 5;
+    pion_scope_spawn(sc, wake_test_worker, we);
+    pion_rc_dec(we);
+
+    assert(pion_chan_send(gate, 1) == 1);
+    int32_t n = pion_poll_wait(w, pfd, fds, evs, 16, 5000);
+    assert(n == 1);
+    assert(pion_arr_get(fds, 0) == (int64_t)rfd);
+    assert((pion_arr_get(evs, 0) & 1) != 0);
+    pion_scope_end(sc);
+    assert(pion_poll_wakeup_drain(w, rfd) >= 1);
+    assert(pion_poll_wakeup_drain(w, rfd) == 0);
+    assert(pion_poll_wait(w, pfd, fds, evs, 16, 0) == 0);
+
+    assert(pion_poll_ctl(w, pfd, 3, rfd, 0) == 1);
+    pion_poll_wakeup_close(w, rfd, wfd);
+    pion_poll_close(w, pfd);
+    pion_rc_dec(gate);
+    pion_rc_dec(fds);
+    pion_rc_dec(evs);
+
+    /* 2. TCP write half-close (FIN) */
+    void *host = pion_str_from_cstr("127.0.0.1", -1);
+    int32_t lfd = pion_tcp_listen(w, host, 0);
+    assert(lfd >= 0);
+    int32_t port = pion_tcp_local_port(w, lfd);
+    assert(port > 0);
+    void *sc2 = pion_scope_begin();
+    HalfCloseEnv *he = (HalfCloseEnv *)pion_alloc(sizeof(HalfCloseEnv), PION_TAG_STRUCT, half_close_env_drop);
+    pion_rc_inc(w);
+    he->world = w;
+    he->lfd = lfd;
+    pion_scope_spawn(sc2, half_close_server, he);
+    pion_rc_dec(he);
+
+    int32_t cfd = pion_tcp_connect(w, host, port);
+    assert(cfd >= 0);
+    void *req = pion_str_from_cstr("ping-half", -1);
+    assert(pion_tcp_write(w, cfd, req) == 9);
+    pion_rc_dec(req);
+    assert(pion_tcp_shutdown_write(w, cfd) == 0);
+
+    void *rsb = pion_strbuf_new(0);
+    for (;;) {
+        void *chunk = pion_tcp_read(w, cfd, 128);
+        if (pion_str_len(chunk) == 0) {
+            pion_rc_dec(chunk);
+            break;
+        }
+        pion_strbuf_push_str(rsb, chunk);
+        pion_rc_dec(chunk);
+    }
+    void *resp = pion_strbuf_to_str(rsb);
+    void *exp_resp = pion_str_from_cstr("pong-after-fin", -1);
+    assert(pion_str_eq(resp, exp_resp) == 1);
+    pion_rc_dec(resp);
+    pion_rc_dec(exp_resp);
+    pion_rc_dec(rsb);
+    pion_tcp_close(w, cfd);
+    pion_scope_end(sc2);
+    pion_tcp_close(w, lfd);
+    pion_rc_dec(host);
+    pion_rc_dec(w);
+    printf("[PASS] mt_poll_wakeup_and_tcp_half_close (cross-thread wakeup + TCP FIN half-close)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -4896,6 +5238,9 @@ int main(int argc, char **argv) {
             /* Run under a small RLIMIT_STACK (`ulimit -s 1024`): spawn
              * workers must still get their explicit 8 MiB stacks. */
             test_mt_spawn_stack_8mib();
+            return 0;
+        } else if (strcmp(argv[i], "--scope-reap") == 0) {
+            test_mt_scope_auto_reap();
             return 0;
         }
     }
@@ -4943,6 +5288,9 @@ int main(int argc, char **argv) {
 #endif
     test_tcp_loopback_mt(argc, argv);
     test_event_loop_nb(argc, argv);
+    test_mt_chan_try_and_timeout();
+    test_mt_scope_auto_reap();
+    test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
 
     if (run_bench) {
         run_slab_bench();

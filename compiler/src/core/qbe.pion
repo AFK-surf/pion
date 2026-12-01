@@ -43429,6 +43429,56 @@ fn qbe_emit_method_call_dispatch(
         qbe_emit(g, r + " =l loadl " + res_slot)
         return qval(r, TOption(elem))
       }
+      if method_name == "try_recv" || method_name == "recv_timeout" {
+        let ms_l = if method_name == "recv_timeout" && args.length() >= 1 {
+          let ma = qbe_emit_arg_maybe_borrow(g, args[0], Some(TInt64), args_pure)
+          qbe_as_l(g, ma.qv)
+        } else {
+          "0"
+        }
+        let out_slot = qbe_alloc_slot(g)
+        let rc_w = qbe_tmp(g)
+        qbe_emit(
+          g,
+          rc_w + " =w call $pion_chan_recv_timeout(l " + obj_val + ", l " + ms_l + ", l " + out_slot + ")",
+        )
+        let res_slot = qbe_alloc_slot(g)
+        let is_some = qbe_tmp(g)
+        let is_closed = qbe_tmp(g)
+        let l_some = qbe_lbl(g, "ctry_some")
+        let l_not_some = qbe_lbl(g, "ctry_notsome")
+        let l_closed = qbe_lbl(g, "ctry_closed")
+        let l_empty = qbe_lbl(g, "ctry_empty")
+        let l_end = qbe_lbl(g, "ctry_end")
+        qbe_emit(g, is_some + " =w csgtw " + rc_w + ", 0")
+        qbe_emit_term(g, "jnz " + is_some + ", " + l_some + ", " + l_not_some)
+        qbe_emit_lbl(g, l_some)
+        let rv = qbe_tmp(g)
+        qbe_emit(g, rv + " =l loadl " + out_slot)
+        let some_obj = qbe_emit_some(g, rv, elem)
+        let ok_some = qbe_emit_result(g, 0, some_obj, TOption(elem), TUnit)
+        qbe_emit(g, "storel " + ok_some + ", " + res_slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_not_some)
+        qbe_emit(g, is_closed + " =w ceqw " + rc_w + ", 0")
+        qbe_emit_term(g, "jnz " + is_closed + ", " + l_closed + ", " + l_empty)
+        qbe_emit_lbl(g, l_closed)
+        let none_obj = qbe_emit_none(g, elem)
+        let ok_none = qbe_emit_result(g, 0, none_obj, TOption(elem), TUnit)
+        qbe_emit(g, "storel " + ok_none + ", " + res_slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_empty)
+        let err_obj = qbe_emit_result(g, 1, "0", TOption(elem), TUnit)
+        qbe_emit(g, "storel " + err_obj + ", " + res_slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        if !obj_borrowed {
+          qbe_emit(g, "call $pion_rc_dec(l " + obj_val + ")")
+        }
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + res_slot)
+        return qval(r, TResult(TOption(elem), TUnit))
+      }
       if method_name == "close" {
         qbe_emit(g, "call $pion_chan_close(l " + obj_val + ")")
         if !obj_borrowed {
