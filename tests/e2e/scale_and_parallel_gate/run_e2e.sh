@@ -163,10 +163,15 @@ check_linear_ratio("irc_fn_lines", sum_metric(r2_n, "irc_fn_lines"), sum_metric(
 
 
 # ---------------------------------------------------------------------------
-# Gate 3: Cross-package inlining memoization scaling (N=60 vs 4N=240 call sites
-# into a dependency with 120 functions/methods)
+# Gate 3: Cross-package inlining & `xpkg_priv_methods` cache scaling
+#   3A: Scales BOTH dependency methods/impls and pub inlineable helpers (each
+#       calling a method `b.get()`, which hits `xpkg_sym_has_priv_method`) from
+#       N=40 to 4N=160. Disabling `xpkg_priv_methods_ready` causes O(N^2) ~16x.
+#   3B: Calls the same 8-stmt pub helper 300 times to verify `xpkg_pub_inl_cache`
+#       and `xpkg_inl_cost_cache` amortize to O(1) per repeated call site
+#       (disabling those caches spikes steps > 5,000 vs <= 1,200 cached).
 # ---------------------------------------------------------------------------
-def build_xpkg_ws(root: str, n_calls: int) -> None:
+def build_xpkg_scale_ws(root: str, n: int) -> None:
     write_file(
         os.path.join(root, "pion.toml"),
         '[package]\nname = "caller"\nversion = "0.1.0"\n\n[dependencies]\nutil = { path = "util" }\n',
@@ -175,30 +180,88 @@ def build_xpkg_ws(root: str, n_calls: int) -> None:
         os.path.join(root, "util", "pion.toml"),
         '[package]\nname = "util"\nversion = "0.1.0"\n',
     )
-    util_lines = ["pub struct Boxed { x : Int }\n"]
-    for i in range(60):
-        util_lines.append(f"pub fn f{i}(a : Int) -> Int {{ a + {i} }}\n")
-        util_lines.append(f"fn priv_m{i}(self : Boxed) -> Int {{ self.x + {i} }}\n")
+    util_lines = [
+        "pub struct Boxed { x : Int }\n"
+        "pub fn Boxed::get(self : Boxed) -> Int { self.x }\n"
+        "pub trait Tag {\n  fn tag(self : Self) -> Int\n}\n"
+    ]
+    for i in range(n):
+        util_lines.append(
+            f"pub struct T{i} {{ v : Int }}\n"
+            f"impl Tag for T{i} {{ fn tag(self : T{i}) -> Int {{ self.v + {i} }} }}\n"
+            f"fn priv_m{i}(self : Boxed) -> Int {{ self.x + {i} }}\n"
+            f"pub fn f{i}(b : Boxed) -> Int {{ b.get() + {i} }}\n"
+        )
     write_file(os.path.join(root, "util", "lib.pion"), "".join(util_lines))
-    app_lines = ['import "util"\n\nfn main() -> Unit {\n  let mut acc = 0\n']
-    for i in range(n_calls):
-        app_lines.append(f"  acc = acc + util::f{i % 60}(acc)\n")
+    app_lines = [
+        'import "util"\n\nfn main() -> Unit {\n'
+        "  let b = util::Boxed::{ x: 7 }\n"
+        "  let mut acc = 0\n"
+    ]
+    for i in range(n):
+        app_lines.append(f"  acc = acc + util::f{i}(b)\n")
     app_lines.append('  if acc < 0 { panic("unreachable") }\n}\n')
     write_file(os.path.join(root, "main.pion"), "".join(app_lines))
 
 
-print("=== Gate 3: Cross-package inlining cache scaling (N=60 vs 4N=240 calls) ===")
+def build_xpkg_repeat_ws(root: str, n_calls: int) -> None:
+    write_file(
+        os.path.join(root, "pion.toml"),
+        '[package]\nname = "caller_rep"\nversion = "0.1.0"\n\n[dependencies]\nutil = { path = "util" }\n',
+    )
+    write_file(
+        os.path.join(root, "util", "pion.toml"),
+        '[package]\nname = "util"\nversion = "0.1.0"\n',
+    )
+    write_file(
+        os.path.join(root, "util", "lib.pion"),
+        "pub struct Boxed { x : Int }\n"
+        "pub fn Boxed::get(self : Boxed) -> Int { self.x }\n"
+        "pub fn hot(b : Boxed, a : Int) -> Int {\n"
+        "  let v1 = b.get() + a\n"
+        "  let v2 = v1 + 1\n"
+        "  let v3 = v2 + 2\n"
+        "  let v4 = v3 + 3\n"
+        "  let v5 = v4 + 4\n"
+        "  let v6 = v5 + 5\n"
+        "  let v7 = v6 + 6\n"
+        "  v7 + 7\n"
+        "}\n",
+    )
+    app_lines = [
+        'import "util"\n\nfn main() -> Unit {\n'
+        "  let b = util::Boxed::{ x: 3 }\n"
+        "  let mut acc = 0\n"
+    ]
+    for _ in range(n_calls):
+        app_lines.append("  acc = util::hot(b, acc)\n")
+    app_lines.append('  if acc < 0 { panic("unreachable") }\n}\n')
+    write_file(os.path.join(root, "main.pion"), "".join(app_lines))
+
+
+print("=== Gate 3: Cross-package inlining & priv_methods cache scaling ===")
 ws3_n = os.path.join(TMP, "g3_n")
 ws3_4n = os.path.join(TMP, "g3_4n")
-build_xpkg_ws(ws3_n, 60)
-build_xpkg_ws(ws3_4n, 240)
+build_xpkg_scale_ws(ws3_n, 40)
+build_xpkg_scale_ws(ws3_4n, 160)
 m3_n = os.path.join(TMP, "m3_n.jsonl")
 m3_4n = os.path.join(TMP, "m3_4n.jsonl")
 run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_n.bin"), "."], ws3_n, os.path.join(TMP, "cas3_n"), m3_n)
 run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_4n.bin"), "."], ws3_4n, os.path.join(TMP, "cas3_4n"), m3_4n)
 r3_n = read_metrics(m3_n)
 r3_4n = read_metrics(m3_4n)
-check_linear_ratio("xpkg_scan_steps", sum_metric(r3_n, "xpkg_scan_steps"), sum_metric(r3_4n, "xpkg_scan_steps"), 6.0)
+check_linear_ratio("xpkg_priv_methods_and_inl", sum_metric(r3_n, "xpkg_scan_steps"), sum_metric(r3_4n, "xpkg_scan_steps"), 6.0)
+
+ws3_rep = os.path.join(TMP, "g3_rep")
+build_xpkg_repeat_ws(ws3_rep, 300)
+m3_rep = os.path.join(TMP, "m3_rep.jsonl")
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_rep.bin"), "."], ws3_rep, os.path.join(TMP, "cas3_rep"), m3_rep)
+rep_steps = sum_metric(read_metrics(m3_rep), "xpkg_scan_steps")
+print(f"  [xpkg_repeat_cache] 300 calls to 8-stmt helper -> xpkg_scan_steps={rep_steps} (limit<=1200)")
+if rep_steps <= 0 or rep_steps > 1200:
+    raise AssertionError(
+        f"XPKG INLINE CACHE REGRESSION: 300 repeated calls took {rep_steps} scan steps (expected 1..1200)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +336,8 @@ for cmd_name, cmd_args in (
     )
     if r["serial_fallback_reason"] != "none":
         raise AssertionError(f"{cmd_name}: unexpected serial fallback: {r['serial_fallback_reason']}")
+    if r["dag_parent_anc_fallback"] != 0:
+        raise AssertionError(f"{cmd_name}: unexpected ancestor parent fallback: {r['dag_parent_anc_fallback']}")
     if r["dag_worker_dispatched"] < 4:
         raise AssertionError(f"{cmd_name}: expected >= 4 worker-dispatched sibling pkgs, got {r['dag_worker_dispatched']}")
     if r["dag_max_concurrent_workers"] < 2:

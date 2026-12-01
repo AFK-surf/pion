@@ -14,16 +14,18 @@ import re
 import sys
 import tempfile
 
-# Explicitly justified one-time-per-package `impl_keys` traversals.
-# Adding any new hot-path linear scan over `impl_keys` MUST be rejected;
-# use `tc.impls_by_target` instead.
-ALLOWED_IMPL_KEYS_LOOPS = frozenset({
+# Explicitly justified one-time-per-package `.impl_keys` accesses.
+# Any new `.impl_keys` read (including aliased `let ks = tc.impl_keys`) in
+# `compiler/src/core/` MUST be rejected; index via `tc.impls_by_target` instead.
+ALLOWED_IMPL_KEYS_ACCESS = frozenset({
+    ("compiler/src/core/types.pion", "import_pkg_into_tc"),
+    ("compiler/src/core/types.pion", "tc_register_impl"),
     ("compiler/src/core/qbe.pion", "qbe_collect_ret_default_methods"),
     ("compiler/src/core/sig.pion", "xpkg_sym_has_priv_method"),
 })
 
 FN_DECL_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-IMPL_KEYS_LOOP_RE = re.compile(r"\bwhile\b.*\bimpl_keys\.length\(\)")
+IMPL_KEYS_ACCESS_RE = re.compile(r"\.impl_keys\b")
 
 BANNED_QBE_RE = re.compile(
     r"\b(?:slp_vectorize|auto_vectorize|LLVMCreate|llvm_config|Kvec|Ksimd)\b"
@@ -64,10 +66,15 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         cur_fn = m.group(1)
                     if not is_test_file and BANNED_COMPILER_DEP_RE.search(line):
                         errors.append(f"[no-llvm] banned dependency reference at {rel}:{idx}")
-                    if not is_test_file and IMPL_KEYS_LOOP_RE.search(line):
-                        if (rel, cur_fn) not in ALLOWED_IMPL_KEYS_LOOPS:
+                    stripped_c = line.lstrip()
+                    if (
+                        not is_test_file
+                        and not stripped_c.startswith("//")
+                        and IMPL_KEYS_ACCESS_RE.search(line)
+                    ):
+                        if (rel, cur_fn) not in ALLOWED_IMPL_KEYS_ACCESS:
                             errors.append(
-                                f"[no-quadratic-scan] unindexed linear scan over `impl_keys` in "
+                                f"[no-quadratic-scan] unindexed `.impl_keys` access in "
                                 f"{rel}:{idx} (fn `{cur_fn}`); index via `tc.impls_by_target` instead"
                             )
 
@@ -98,23 +105,32 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         f"[rt-layering] compiler-only CLI helper leaked into runtime/pion_rt.c:{idx}: {line.strip()}"
                     )
 
-    # 4. Optional built artifact size checks.
+    # 4. Optional built artifact size checks (fail-closed if expected artifacts are missing).
     if out_dir:
         rt_lib = os.path.join(out_dir, "libpionrt.a")
-        if os.path.isfile(rt_lib):
+        if not os.path.isfile(rt_lib):
+            errors.append(f"[size-budget] required artifact missing: {rt_lib}")
+        else:
             sz = os.path.getsize(rt_lib)
             if sz >= MAX_LIBPIONRT_BYTES:
                 errors.append(
                     f"[size-budget] {rt_lib} is {sz} bytes (limit < {MAX_LIBPIONRT_BYTES} bytes / 64 KB)"
                 )
-        for cand in ("pionc", "pionc2", "pionc_stage4"):
+        found_compiler = False
+        for cand in ("pionc", "pionc2", "pionc_linux", "pionc_stage4"):
             p = os.path.join(out_dir, cand)
             if os.path.isfile(p):
+                found_compiler = True
                 sz = os.path.getsize(p)
                 if sz >= MAX_PIONC_BYTES:
                     errors.append(
                         f"[size-budget] {p} is {sz} bytes (limit < {MAX_PIONC_BYTES} bytes)"
                     )
+        if not found_compiler:
+            errors.append(
+                f"[size-budget] no compiler binary found in {out_dir} "
+                f"(expected one of pionc, pionc2, pionc_linux, pionc_stage4)"
+            )
 
     return errors
 
@@ -137,20 +153,22 @@ def run_self_test() -> int:
             f.write("int pion_rt_ok(void) { return 0; }\n")
         with open(os.path.join(tmp, "out", "libpionrt.a"), "wb") as f:
             f.write(b"\0" * 50000)
+        with open(os.path.join(tmp, "out", "pionc_linux"), "wb") as f:
+            f.write(b"\0" * 100000)
 
         errs = check_repo(tmp, os.path.join(tmp, "out"))
         if errs:
             print("FAIL self-test: clean repo had errors:", errs, file=sys.stderr)
             return 1
 
-        # Case 1: new unindexed impl_keys loop must fail.
+        # Case 1: aliased `.impl_keys` access outside allowlist must fail.
         with open(os.path.join(tmp, "compiler", "src", "core", "qbe.pion"), "a") as f:
             f.write("fn bad_lookup(tc : TypeChecker) -> Unit {\n")
-            f.write("  while i < tc.impl_keys.length() { i = i + 1 }\n")
+            f.write("  let ks = tc.impl_keys\n")
             f.write("}\n")
         errs = check_repo(tmp)
         if not any("[no-quadratic-scan]" in e for e in errs):
-            print("FAIL self-test: failed to catch unindexed impl_keys loop", file=sys.stderr)
+            print("FAIL self-test: failed to catch aliased .impl_keys access", file=sys.stderr)
             return 1
 
         # Case 2: banned QBE auto-vectorization symbol must fail.
@@ -185,7 +203,14 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch oversized libpionrt.a", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 5 violation gates)")
+        # Case 6: missing compiler binary in --out-dir must fail closed.
+        os.unlink(os.path.join(tmp, "out", "pionc_linux"))
+        errs = check_repo(tmp, os.path.join(tmp, "out"))
+        if not any("no compiler binary found" in e for e in errs):
+            print("FAIL self-test: failed to catch missing compiler binary", file=sys.stderr)
+            return 1
+
+    print("[PASS] check-invariants.sh --self-test (clean + 6 violation gates)")
     return 0
 
 
