@@ -24800,8 +24800,8 @@ test "wave10_qbe_scope_local_idx_and_infer_let_hint" {
   assert_true(ssa.contains("ret_hint_after_closure"), "expected ret_hint_after_closure SSA")
   assert_true(ssa.contains("ret_hint_in_for"), "expected ret_hint_in_for SSA")
 
-  // 2. Direct unit check of `qbe_scope_push_local` + `qbe_scope_sync_local_idx` + `qbe_lookup_local`
-  //    across the 8-local threshold, same-scope shadowing, and guard pop/restore.
+  // 2. Direct unit check of `qbe_scope_push_local` + `qbe_scope_pop_local` + `qbe_lookup_local`
+  //    across the 8-local threshold, multi-level same-scope shadowing, and O(1) guard pop/restore.
   let g2 = qbe_new(cr.tc, false, false)
   qbe_scope_push(g2)
   let sc = g2.scopes[0]
@@ -24818,10 +24818,28 @@ test "wave10_qbe_scope_local_idx_and_infer_let_hint" {
     })
     li = li + 1
   }
-  // Shadow `v1` in the same scope and verify lookup returns the newer slot.
+  // Multi-level shadow of `v1` plus a fresh guard binding `v_new` in the same scope.
   qbe_scope_push_local(sc, QbeLocal::{
     name: "v1",
-    slot: "%s1_shadow",
+    slot: "%s1_shadow1",
+    ty: TInt,
+    owned: false,
+    is_cell: false,
+    counted_len: "",
+    ref_slot: "",
+  })
+  qbe_scope_push_local(sc, QbeLocal::{
+    name: "v1",
+    slot: "%s1_shadow2",
+    ty: TInt,
+    owned: false,
+    is_cell: false,
+    counted_len: "",
+    ref_slot: "",
+  })
+  qbe_scope_push_local(sc, QbeLocal::{
+    name: "v_new",
+    slot: "%s_new",
     ty: TInt,
     owned: false,
     is_cell: false,
@@ -24829,22 +24847,44 @@ test "wave10_qbe_scope_local_idx_and_infer_let_hint" {
     ref_slot: "",
   })
   match qbe_lookup_local(g2, "v1") {
-    Some(loc) => assert_eq(loc.slot, "%s1_shadow")
-    None => assert_true(false, "expected shadowed v1")
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow2")
+    None => assert_true(false, "expected shadow2 v1")
   }
-  // Simulate SGuard detach pop + sync: lookup must revert to outer `%s1`.
-  let popped = sc.locals.pop()
-  qbe_scope_sync_local_idx(sc)
+  match qbe_lookup_local(g2, "v_new") {
+    Some(loc) => assert_eq(loc.slot, "%s_new")
+    None => assert_true(false, "expected v_new")
+  }
+  // Simulate SGuard detach pops: `v_new` disappears, then `v1` steps back shadow2 -> shadow1 -> outer `%s1`.
+  let pop_new = qbe_scope_pop_local(sc)
+  assert_true(qbe_lookup_local(g2, "v_new") is None, "expected v_new removed after pop")
+  let pop_s2 = qbe_scope_pop_local(sc)
+  match qbe_lookup_local(g2, "v1") {
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow1")
+    None => assert_true(false, "expected shadow1 v1 after pop")
+  }
+  let pop_s1 = qbe_scope_pop_local(sc)
   match qbe_lookup_local(g2, "v1") {
     Some(loc) => assert_eq(loc.slot, "%s1")
     None => assert_true(false, "expected outer v1 after detach")
   }
-  match popped {
+  match pop_s1 {
+    Some(loc) => qbe_scope_push_local(sc, loc)
+    None => ()
+  }
+  match pop_s2 {
+    Some(loc) => qbe_scope_push_local(sc, loc)
+    None => ()
+  }
+  match pop_new {
     Some(loc) => qbe_scope_push_local(sc, loc)
     None => ()
   }
   match qbe_lookup_local(g2, "v1") {
-    Some(loc) => assert_eq(loc.slot, "%s1_shadow")
-    None => assert_true(false, "expected restored shadowed v1")
+    Some(loc) => assert_eq(loc.slot, "%s1_shadow2")
+    None => assert_true(false, "expected restored shadow2 v1")
+  }
+  match qbe_lookup_local(g2, "v_new") {
+    Some(loc) => assert_eq(loc.slot, "%s_new")
+    None => assert_true(false, "expected restored v_new")
   }
 }
