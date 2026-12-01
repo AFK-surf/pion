@@ -1137,3 +1137,70 @@ test "irc_is_load_tmp_line_and_immortal_seed_fast_path" {
   let out_hash_str = cleanup_native_rc_ssa(ssa_hash_str)
   assert_eq(out_hash_str.contains("pion_rc_dec"), false)
 }
+
+///|
+test "irc_unique_lhs_seen_and_safe_def_is_unique_parity" {
+  // 1. Canonical `%t<id>` parser: accepts `%t0` and up to 9 digits without leading zeros.
+  assert_eq(irc_parse_t_id("%t0"), 0)
+  assert_eq(irc_parse_t_id("%t42"), 42)
+  assert_eq(irc_parse_t_id("%t999999999"), 999999999)
+  assert_eq(irc_parse_t_id("%t01"), -1)
+  assert_eq(irc_parse_t_id("%t"), -1)
+  assert_eq(irc_parse_t_id("%t1000000000"), -1)
+  assert_eq(irc_parse_t_id("%x1"), -1)
+  assert_eq(irc_parse_t_id("%t1a"), -1)
+
+  // 2. Fast-path census succeeds for canonical unique `%tN` bodies and reports
+  //    exact membership for defined temporaries, undefined temporaries, and params.
+  let hdr = "export function w $f(l %p0, l %p1) {"
+  let code_fast = [
+    "@start",
+    "%t0 =l alloc8 8",
+    "%t1 =l copy %p0",
+    "call $pion_rc_inc(l %t1)",
+    "%t2 =l add %t1, 16",
+    "ret 0",
+  ]
+  let seen_fast = irc_unique_lhs_seen(code_fast, hdr)
+  assert_eq(seen_fast.length(), code_fast.length())
+  let info_fast = irc_collect_safe_load_info_code(hdr, code_fast)
+  assert_eq(info_fast.unique_seen.length(), code_fast.length())
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t0"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t1"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t2"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t3"), false)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%t6"), false)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p0"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p1"), true)
+  assert_eq(irc_safe_def_is_unique(info_fast, "%p2"), false)
+  assert_eq(info_fast.safe_addrs.contains("%t0"), true)
+  assert_eq(info_fast.safe_addrs.contains("%t1"), true)
+  assert_eq(info_fast.safe_addrs.contains("%t2"), true)
+  assert_eq(info_fast.valid_rc_objs.contains("%t1"), true)
+  assert_eq(info_fast.dp_addr_of.get("%t2"), Some("%t1|1"))
+
+  // 3. Fallback triggers on leading zero (`%t01`), duplicate def, bucket collision,
+  //    non-`%t` temporary, and `%t` parameter — preserving exact semantics.
+  assert_eq(irc_unique_lhs_seen(["@s", "%t01 =l alloc8 8"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%t1 =l alloc8 8", "%t1 =l copy %p0"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%t1 =l alloc8 8", "%t4 =l copy %p0"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(["@s", "%x =l alloc8 8"], hdr).length(), 0)
+  assert_eq(irc_unique_lhs_seen(code_fast, "export function w $f(l %t9) {").length(), 0)
+
+  // 4. Duplicate definition fallback properly marks `%t1` non-unique and keeps `%t0` unique.
+  let code_dup = [
+    "@start",
+    "%t0 =l alloc8 8",
+    "%t1 =l copy %p0",
+    "%t1 =l copy %p1",
+    "call $pion_rc_inc(l %t1)",
+    "ret 0",
+  ]
+  let info_dup = irc_collect_safe_load_info_code(hdr, code_dup)
+  assert_eq(info_dup.unique_seen.length(), 0)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%t0"), true)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%t1"), false)
+  assert_eq(irc_safe_def_is_unique(info_dup, "%p0"), true)
+  assert_eq(info_dup.safe_addrs.contains("%t0"), true)
+  assert_eq(info_dup.valid_rc_objs.contains("%t1"), false)
+}

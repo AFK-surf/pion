@@ -619,10 +619,105 @@ fn irc_line_has_phi(raw : String) -> Bool {
 
 ///|
 struct IrcSafeInfo {
+  /// Parameter defs plus full fallback counts when `unique_seen` is empty.
+  /// Always query uniqueness via `irc_safe_def_is_unique`, never `def_count` directly.
   def_count : Map[String, Int]
+  unique_seen : Array[Int]
   valid_rc_objs : Map[String, Bool]
   safe_addrs : Map[String, Bool]
   dp_addr_of : Map[String, String]
+}
+
+///|
+/// Parse a canonical `%t<non-neg 1..9 digits>` temporary name (no leading zero
+/// except `%t0`) into its non-negative integer ID, or `-1` otherwise.
+fn irc_parse_t_id(name : String) -> Int {
+  let n = name.length()
+  if n < 3 || n > 11 || name.code_unit_at(0) != 37 || name.code_unit_at(1) != 116 {
+    return -1
+  }
+  if n > 3 && name.code_unit_at(2) == 48 {
+    return -1
+  }
+  let mut id = 0
+  let mut i = 2
+  while i < n {
+    let c = name.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return -1
+    }
+    id = id * 10 + (c - 48)
+    i = i + 1
+  }
+  id
+}
+
+///|
+/// O(1) uniqueness check matching `def_count.get(name) == Some(1)`:
+/// when `unique_seen` is populated, every `%t<canonical>` defined in `code` is
+/// recorded directly in `unique_seen[id % n] == id` (with zero `%t` parameters),
+/// while function parameters live in `def_count`.
+fn irc_safe_def_is_unique(safe_info : IrcSafeInfo, name : String) -> Bool {
+  let us = safe_info.unique_seen
+  let n = us.length()
+  if n > 0 {
+    let id = irc_parse_t_id(name)
+    if id >= 0 {
+      return us[id % n] == id
+    }
+  }
+  match safe_info.def_count.get(name) {
+    Some(c) => c == 1
+    None => false
+  }
+}
+
+///|
+/// Fast O(N) uniqueness census for `irc_collect_safe_load_info_code`:
+/// verifies every `%...` line in `code` defines a canonical `%t<1..9 digits>`
+/// with `" ="` and zero bucket collisions modulo `n`, and no parameter contains
+/// `%t`. Returns `seen_id` (`seen_id[id % n] = id`, `-1` empty) on success, or
+/// `[]` to fall back to the full `def_count` Map.
+fn irc_unique_lhs_seen(code : Array[String], fn_hdr : String) -> Array[Int] {
+  let n = code.length()
+  if n == 0 || irc_strip_comment(fn_hdr).contains("%t") {
+    return []
+  }
+  let seen_id = Array::make(n, -1)
+  let mut i = 0
+  while i < n {
+    let t = code[i]
+    let end = t.length()
+    if end > 0 && t.code_unit_at(0) == 37 {
+      if end < 5 || t.code_unit_at(1) != 116 {
+        return []
+      }
+      let mut j = 2
+      let mut id = 0
+      while j < end {
+        let c = t.code_unit_at(j)
+        if c < 48 || c > 57 {
+          break
+        }
+        if j >= 11 {
+          return []
+        }
+        id = id * 10 + (c - 48)
+        j = j + 1
+      }
+      if j == 2 || (j > 3 && t.code_unit_at(2) == 48) ||
+        end - j < 2 || t.code_unit_at(j) != 32 || t.code_unit_at(j + 1) != 61 {
+        return []
+      }
+      let bucket = id % n
+      if seen_id[bucket] >= 0 {
+        return []
+      }
+      seen_id[bucket] = id
+    }
+    i = i + 1
+  }
+  seen_id
 }
 
 ///|
@@ -668,12 +763,15 @@ fn irc_collect_safe_load_info_code(
   if irc_scan_fn_params(fn_hdr, def_count) < 0 {
     return IrcSafeInfo::{
       def_count: def_count,
+      unique_seen: [],
       valid_rc_objs: Map::new(),
       safe_addrs: Map::new(),
       dp_addr_of: Map::new(),
     }
   }
   let n = code.length()
+  let unique_seen = irc_unique_lhs_seen(code, fn_hdr)
+  let is_unique_fast = unique_seen.length() > 0
   let inc_args : Array[String] = []
   let safe_cand_idxs : Array[Int] = []
   let mut i = 0
@@ -683,9 +781,11 @@ fn irc_collect_safe_load_info_code(
     if tn > 0 {
       let c0 = t.code_unit_at(0)
       if c0 == 37 {
-        match irc_extract_def_lhs(t) {
-          Some(lhs) => irc_bump_def(def_count, lhs)
-          None => ()
+        if !is_unique_fast {
+          match irc_extract_def_lhs(t) {
+            Some(lhs) => irc_bump_def(def_count, lhs)
+            None => ()
+          }
         }
         if irc_may_define_safe(t) {
           safe_cand_idxs.push(i)
@@ -703,15 +803,18 @@ fn irc_collect_safe_load_info_code(
   let safe_addrs : Map[String, Bool] = Map::new()
   let valid_rc_objs : Map[String, Bool] = Map::new()
   let dp_addr_of : Map[String, String] = Map::new()
+  let info = IrcSafeInfo::{
+    def_count: def_count,
+    unique_seen: unique_seen,
+    valid_rc_objs: valid_rc_objs,
+    safe_addrs: safe_addrs,
+    dp_addr_of: dp_addr_of,
+  }
 
   let mut ia = 0
   while ia < inc_args.length() {
     let arg = inc_args[ia]
-    let is_u = match def_count.get(arg) {
-      Some(c) => c == 1
-      None => false
-    }
-    if is_u {
+    if irc_safe_def_is_unique(info, arg) {
       valid_rc_objs.set(arg, true)
       safe_addrs.set(arg, true)
     }
@@ -723,11 +826,7 @@ fn irc_collect_safe_load_info_code(
     let t = code[safe_cand_idxs[si]]
     match irc_parse_typed_def(t) {
       Some((lhs, ty_c, rhs)) => {
-        let is_u = match def_count.get(lhs) {
-          Some(c) => c == 1
-          None => false
-        }
-        if is_u && ty_c == 108 {
+        if (is_unique_fast || irc_safe_def_is_unique(info, lhs)) && ty_c == 108 {
           let rn = rhs.length()
           let mut op_end = 0
           while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
@@ -765,12 +864,7 @@ fn irc_collect_safe_load_info_code(
     }
     si = si + 1
   }
-  IrcSafeInfo::{
-    def_count: def_count,
-    valid_rc_objs: valid_rc_objs,
-    safe_addrs: safe_addrs,
-    dp_addr_of: dp_addr_of,
-  }
+  info
 }
 
 ///|
@@ -1039,10 +1133,11 @@ fn irc_split_stripped_lines_range(
   end : Int,
   may_have_hash : Bool,
 ) -> Array[String] {
-  let code : Array[String] = []
   if start >= end {
-    return code
+    return []
   }
+  let est = (end - start) / 28 + 8
+  let code : Array[String] = Array::with_capacity(est)
   let mut cur = start
   let mut i = start
   while i < end {
@@ -1073,11 +1168,12 @@ fn irc_split_body_and_code_range(
   end : Int,
   may_have_hash : Bool,
 ) -> (Array[String], Array[String]) {
-  let lines : Array[String] = []
-  let code : Array[String] = []
   if start >= end {
-    return (lines, code)
+    return ([], [])
   }
+  let est = (end - start) / 28 + 8
+  let lines : Array[String] = Array::with_capacity(est)
+  let code : Array[String] = Array::with_capacity(est)
   let mut cur = start
   let mut i = start
   while i <= end {
@@ -1404,10 +1500,11 @@ struct IrcCfg {
 /// or unparseable jump terminators.
 fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
   let n = code.length()
-  let blk_starts : Array[Int] = []
-  let blk_ends : Array[Int] = []
+  let est_blk = n / 12 + 4
+  let blk_starts : Array[Int] = Array::with_capacity(est_blk)
+  let blk_ends : Array[Int] = Array::with_capacity(est_blk)
   let label_to_blk : Map[String, Int] = Map::new()
-  let has_phi : Array[Bool] = []
+  let has_phi : Array[Bool] = Array::with_capacity(est_blk)
   let mut disable_cfg = false
   let mut cur_start = -1
   let mut cur_has_phi = false
@@ -1445,26 +1542,15 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
     has_phi.push(cur_has_phi)
   }
   let nblk = blk_starts.length()
-  let pred_count : Array[Int] = []
-  let term_idx : Array[Int] = []
-  let term_kind : Array[Int] = []
-  let term_cond : Array[String] = []
-  let term_b1 : Array[Int] = []
-  let term_b2 : Array[Int] = []
-  let succs : Array[Array[Int]] = []
+  let pred_count : Array[Int] = Array::make(nblk, 0)
+  let term_idx : Array[Int] = Array::make(nblk, -1)
+  let term_kind : Array[Int] = Array::make(nblk, 0)
+  let term_cond : Array[String] = Array::make(nblk, "")
+  let term_b1 : Array[Int] = Array::make(nblk, -1)
+  let term_b2 : Array[Int] = Array::make(nblk, -1)
+  let succs : Array[Array[Int]] = Array::with_capacity(nblk)
+  let empty_succs : Array[Int] = []
   let mut bi = 0
-  while bi < nblk {
-    pred_count.push(0)
-    term_idx.push(-1)
-    term_kind.push(0)
-    term_cond.push("")
-    term_b1.push(-1)
-    term_b2.push(-1)
-    let empty_s : Array[Int] = []
-    succs.push(empty_s)
-    bi = bi + 1
-  }
-  bi = 0
   while bi < nblk {
     let bs = blk_starts[bi]
     let be = blk_ends[bi]
@@ -1484,6 +1570,7 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
     if last_i >= 0 {
       if lt == "hlt" || lt == "ret" || irc_has_kw_sep(lt, "ret") {
         term_kind[bi] = 0
+        succs.push(empty_succs)
       } else {
         let jtgt = irc_parse_jmp_target(lt)
         if jtgt.length() > 0 {
@@ -1492,30 +1579,48 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             Some(tb) => {
               term_b1[bi] = tb
               pred_count[tb] = pred_count[tb] + 1
-              succs[bi].push(tb)
+              succs.push([tb])
             }
-            None => disable_cfg = true
+            None => {
+              disable_cfg = true
+              succs.push(empty_succs)
+            }
           }
         } else {
           let (jcond, t1, t2) = irc_parse_jnz_full(lt)
           if t1.length() > 0 && t2.length() > 0 {
             term_kind[bi] = 2
             term_cond[bi] = jcond
+            let mut has1 = false
+            let mut tb1_v = -1
             match label_to_blk.get(t1) {
               Some(tb1) => {
                 term_b1[bi] = tb1
                 pred_count[tb1] = pred_count[tb1] + 1
-                succs[bi].push(tb1)
+                has1 = true
+                tb1_v = tb1
               }
               None => disable_cfg = true
             }
+            let mut has2 = false
+            let mut tb2_v = -1
             match label_to_blk.get(t2) {
               Some(tb2) => {
                 term_b2[bi] = tb2
                 pred_count[tb2] = pred_count[tb2] + 1
-                succs[bi].push(tb2)
+                has2 = true
+                tb2_v = tb2
               }
               None => disable_cfg = true
+            }
+            if has1 && has2 {
+              succs.push([tb1_v, tb2_v])
+            } else if has1 {
+              succs.push([tb1_v])
+            } else if has2 {
+              succs.push([tb2_v])
+            } else {
+              succs.push(empty_succs)
             }
           } else if irc_has_kw_sep(lt, "jtbl") {
             term_kind[bi] = 3
@@ -1523,17 +1628,19 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             if jtgts.length() == 0 {
               disable_cfg = true
             }
+            let j_arr : Array[Int] = Array::with_capacity(jtgts.length())
             let mut ji = 0
             while ji < jtgts.length() {
               match label_to_blk.get(jtgts[ji]) {
                 Some(tb) => {
                   pred_count[tb] = pred_count[tb] + 1
-                  succs[bi].push(tb)
+                  j_arr.push(tb)
                 }
                 None => disable_cfg = true
               }
               ji = ji + 1
             }
+            succs.push(j_arr)
           } else {
             // Fallthrough or unknown terminator: conservatively record any `@label`
             // targets plus fallthrough to `bi + 1`, and disable CFG-guided opts
@@ -1546,12 +1653,13 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
               irc_has_kw_sep(lt, "jtbl") {
               disable_cfg = true
             }
+            let f_arr : Array[Int] = Array::with_capacity(unk_lbls.length() + 1)
             let mut ui = 0
             while ui < unk_lbls.length() {
               match label_to_blk.get(unk_lbls[ui]) {
                 Some(tb) => {
                   pred_count[tb] = pred_count[tb] + 1
-                  succs[bi].push(tb)
+                  f_arr.push(tb)
                 }
                 None => ()
               }
@@ -1559,14 +1667,17 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
             }
             if bi + 1 < nblk {
               pred_count[bi + 1] = pred_count[bi + 1] + 1
-              succs[bi].push(bi + 1)
+              f_arr.push(bi + 1)
             }
+            succs.push(f_arr)
           }
         }
       }
     } else if bi + 1 < nblk {
       pred_count[bi + 1] = pred_count[bi + 1] + 1
-      succs[bi].push(bi + 1)
+      succs.push([bi + 1])
+    } else {
+      succs.push(empty_succs)
     }
     bi = bi + 1
   }
@@ -2283,11 +2394,7 @@ fn irc_cancel_same_block_rc_code(
       if allow_safe_load && c0 == 37 {
         match irc_parse_typed_def(t) {
           Some((lhs, ty_c, rhs)) => {
-            let is_u = match safe_info.def_count.get(lhs) {
-              Some(c) => c == 1
-              None => false
-            }
-            if !is_u {
+            if !irc_safe_def_is_unique(safe_info, lhs) {
               // Redefinition invalidates any stale intra-block fact on `lhs`.
               blk_len_of.remove(lhs)
               blk_cugel_idx.remove(lhs)
@@ -2406,11 +2513,7 @@ fn irc_cancel_same_block_rc_code(
                   let a = irc_trim_slice(rest, 0, comma)
                   let b = irc_trim_slice(rest, comma + 1, rest.length())
                   if irc_is_valid_qbe_tmp(a) && blk_len_of.contains(b) {
-                    let a_u = match safe_info.def_count.get(a) {
-                      Some(c) => c == 1
-                      None => false
-                    }
-                    if a_u {
+                    if irc_safe_def_is_unique(safe_info, a) {
                       blk_cugel_idx.set(lhs, a)
                       blk_cugel_len.set(lhs, b)
                     }
@@ -2575,6 +2678,7 @@ fn irc_cancel_same_block_rc(
   } else {
     IrcSafeInfo::{
       def_count: Map::new(),
+      unique_seen: [],
       valid_rc_objs: Map::new(),
       safe_addrs: Map::new(),
       dp_addr_of: Map::new(),
@@ -3323,7 +3427,6 @@ fn irc_cancel_xblock_rc_code(
     return (fn_lines, code, false)
   }
   let allow_safe_load = (disable_mask & 4) == 0
-  let def_count = safe_info.def_count
   let safe_load_addrs = safe_info.safe_addrs
 
   // Collect private non-escaping stack slots (`alloc8 8` / `alloc4 4` in entry
@@ -3338,7 +3441,7 @@ fn irc_cancel_xblock_rc_code(
     if t.length() > 0 && t.code_unit_at(0) == 37 {
       match irc_parse_typed_def(t) {
         Some((lhs, ty_c, rhs)) =>
-          if ty_c == 108 && irc_def_is_unique(def_count, lhs) && irc_is_private_alloc_rhs(rhs) {
+          if ty_c == 108 && irc_safe_def_is_unique(safe_info, lhs) && irc_is_private_alloc_rhs(rhs) {
             priv_slots.set(lhs, true)
             priv_slot_is_8.set(lhs, rhs == "alloc8 8")
             maybe_slot[irc_name_bucket(lhs, 0, lhs.length())] = true
@@ -3434,7 +3537,7 @@ fn irc_cancel_xblock_rc_code(
           let inc_t = code[inc_li]
           if inc_t.length() > 0 && inc_t.code_unit_at(0) == 99 && irc_match_rc_call(inc_t) == 1 {
             let x = irc_extract_rc_arg(inc_t)
-            if irc_is_valid_qbe_tmp(x) && irc_def_is_unique(def_count, x) {
+            if irc_is_valid_qbe_tmp(x) && irc_safe_def_is_unique(safe_info, x) {
               let aliases_x : Map[String, Bool] = Map::new()
               aliases_x.set(x, true)
               let slots_x : Map[String, Bool] = Map::new()
@@ -3484,7 +3587,7 @@ fn irc_cancel_xblock_rc_code(
                                 ok = false
                               } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
                                 let la = irc_trim_slice(rhs, 6, rhs.length())
-                                if slots_x.contains(la) && irc_def_is_unique(def_count, lhs) {
+                                if slots_x.contains(la) && irc_safe_def_is_unique(safe_info, lhs) {
                                   aliases_x.set(lhs, true)
                                 } else {
                                   match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
@@ -3494,7 +3597,7 @@ fn irc_cancel_xblock_rc_code(
                                 }
                               } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
                                 let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                if aliases_x.contains(ca) && irc_def_is_unique(def_count, lhs) {
+                                if aliases_x.contains(ca) && irc_safe_def_is_unique(safe_info, lhs) {
                                   aliases_x.set(lhs, true)
                                 }
                               } else {
@@ -3617,7 +3720,7 @@ fn irc_cancel_xblock_rc_code(
                                     ok = false
                                   } else if ty_c == 108 && irc_starts_with(rhs, "loadl ") {
                                     let la = irc_trim_slice(rhs, 6, rhs.length())
-                                    if slots_x.contains(la) && irc_def_is_unique(def_count, lhs) {
+                                    if slots_x.contains(la) && irc_safe_def_is_unique(safe_info, lhs) {
                                       aliases_x.set(lhs, true)
                                     } else {
                                       match irc_whitelist_def_lhs_ex(t, safe_load_addrs, empty_blk, allow_safe_load) {
@@ -3627,7 +3730,7 @@ fn irc_cancel_xblock_rc_code(
                                     }
                                   } else if ty_c == 108 && irc_starts_with(rhs, "copy ") {
                                     let ca = irc_trim_slice(rhs, 5, rhs.length())
-                                    if aliases_x.contains(ca) && irc_def_is_unique(def_count, lhs) {
+                                    if aliases_x.contains(ca) && irc_safe_def_is_unique(safe_info, lhs) {
                                       aliases_x.set(lhs, true)
                                     }
                                   } else if irc_has_kw_sep(rhs, "phi") {
@@ -3858,6 +3961,7 @@ fn irc_cleanup_fn_body_with_code(
   let mut has_safe = false
   let mut cur_safe = IrcSafeInfo::{
     def_count: Map::new(),
+    unique_seen: [],
     valid_rc_objs: Map::new(),
     safe_addrs: Map::new(),
     dp_addr_of: Map::new(),
@@ -3907,6 +4011,7 @@ fn irc_cleanup_fn_body_with_code(
             } else {
               cur_safe = IrcSafeInfo::{
                 def_count: Map::new(),
+                unique_seen: [],
                 valid_rc_objs: Map::new(),
                 safe_addrs: Map::new(),
                 dp_addr_of: Map::new(),
