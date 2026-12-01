@@ -14,6 +14,10 @@ pub struct Parser {
   mut in_match_guard : Bool
   mut pending_gt : Bool
   mut pending_gt_span : Span
+  bin_is_paren : Array[Bool]
+  bin_lhs : Array[Expr]
+  bin_op : Array[Token]
+  bin_min_prec : Array[Int]
 }
 
 ///|
@@ -27,6 +31,10 @@ fn parser_new(tokens : Array[Token], diags : Array[Diagnostic]) -> Parser {
     in_match_guard: false,
     pending_gt: false,
     pending_gt_span: span_empty(),
+    bin_is_paren: [],
+    bin_lhs: [],
+    bin_op: [],
+    bin_min_prec: [],
   }
 }
 
@@ -2073,13 +2081,23 @@ fn p_parse_expr(p : Parser) -> Expr {
 fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
   // Explicit stack for iterative binary-op & parenthesized sub-expression parsing
   // so 4,000+ deep left-chained or right-nested `1 + (1 + (...))` never overflows the stack.
-  let f_is_paren : Array[Bool] = []
-  let f_lhs : Array[Expr] = []
-  let f_op : Array[Token] = []
-  let f_min_prec : Array[Int] = []
+  // Reuse per-Parser stacks from `base_depth` to avoid 4 Array + 1 EUnit allocs per expression.
+  let f_is_paren = p.bin_is_paren
+  let f_lhs = p.bin_lhs
+  let f_op = p.bin_op
+  let f_min_prec = p.bin_min_prec
+  let base_depth = f_is_paren.length()
   let mut cur_min_prec = init_min_prec
-  let mut lhs = EUnit(p_peek(p).span)
-  let mut need_operand = true
+  let first_is_lparen = match p_peek_kind(p) {
+    LParen => true
+    _ => false
+  }
+  let mut lhs = if first_is_lparen {
+    EUnit(p_peek(p).span)
+  } else {
+    p_parse_unary_expr(p)
+  }
+  let mut need_operand = first_is_lparen
   while true {
     if need_operand {
       // Intercept plain `(` (not `()` and not `(...) => ...`) iteratively.
@@ -2156,7 +2174,7 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
       continue
     }
     // Current precedence level finished; pop enclosing frame if any.
-    if f_is_paren.length() == 0 {
+    if f_is_paren.length() == base_depth {
       return lhs
     }
     let idx = f_is_paren.length() - 1

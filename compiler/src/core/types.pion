@@ -571,6 +571,9 @@ pub struct Env {
   mut_params : Map[String, Bool]
   /// Outer moved bindings shadowed by each lexical scope (1:1 with `scopes`).
   moved_shadow_stack : Array[Map[String, Span]]
+  /// Reusable cleared scope maps popped by `env_pop` (avoids per-block Map alloc/grow).
+  scope_pool : Array[Map[String, VarBinding]]
+  moved_shadow_pool : Array[Map[String, Span]]
 }
 
 ///|
@@ -834,6 +837,11 @@ pub struct TypeChecker {
   xpkg_pub_inl_cache : Map[String, Bool]
   xpkg_priv_inl_cache : Map[String, Bool]
   xpkg_inl_cost_cache : Map[String, Int]
+  /// Package-wide memo caches for `eq_comparable` / `eq_has_expansive_cycle`,
+  /// auto-invalidated if nominal/impl/import tables change.
+  mut eq_cache_stamp : Int
+  eq_comparable_cache : Map[String, Bool]
+  eq_expansive_cache : Map[String, Bool]
 }
 
 ///|
@@ -890,6 +898,8 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     verify_fn_name: "",
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
+    scope_pool: [],
+    moved_shadow_pool: [],
   }
 }
 
@@ -954,15 +964,23 @@ fn env_for_default_arg_callee(
 
 ///|
 fn env_push(env : Env) -> Unit {
-  env.scopes.push(Map([]))
-  env.moved_shadow_stack.push(Map([]))
+  let sc = match env.scope_pool.pop() {
+    Some(m) => m
+    None => Map([])
+  }
+  let sh = match env.moved_shadow_pool.pop() {
+    Some(m) => m
+    None => Map([])
+  }
+  env.scopes.push(sc)
+  env.moved_shadow_stack.push(sh)
 }
 
 ///|
 fn env_pop(env : Env) -> Unit {
   if env.scopes.length() > 1 {
     match env.scopes.pop() {
-      Some(popped_scope) =>
+      Some(popped_scope) => {
         if env.moved.length() > 0 && popped_scope.length() > 0 {
           let ks = popped_scope.keys()
           let mut i = 0
@@ -971,11 +989,20 @@ fn env_pop(env : Env) -> Unit {
             i = i + 1
           }
         }
+        let slen = popped_scope.length()
+        if slen <= 32 && env.scope_pool.length() < 16 {
+          if slen > 0 {
+            popped_scope.clear()
+          }
+          env.scope_pool.push(popped_scope)
+        }
+      }
       None => ()
     }
     match env.moved_shadow_stack.pop() {
-      Some(popped_shadows) =>
-        if popped_shadows.length() > 0 {
+      Some(popped_shadows) => {
+        let mlen = popped_shadows.length()
+        if mlen > 0 {
           let sks = popped_shadows.keys()
           let mut i = 0
           while i < sks.length() {
@@ -986,7 +1013,14 @@ fn env_pop(env : Env) -> Unit {
             }
             i = i + 1
           }
+          if mlen <= 32 && env.moved_shadow_pool.length() < 16 {
+            popped_shadows.clear()
+            env.moved_shadow_pool.push(popped_shadows)
+          }
+        } else if env.moved_shadow_pool.length() < 16 {
+          env.moved_shadow_pool.push(popped_shadows)
         }
+      }
       None => ()
     }
   }
@@ -4019,6 +4053,183 @@ fn eq_add_param_edges(
 }
 
 ///|
+fn tc_eq_cache_sync(tc : TypeChecker) -> Unit {
+  let stamp = tc.structs.length() + tc.enums.length() + tc.impls.length() + tc.all_imported_pkgs.length()
+  if tc.eq_cache_stamp != stamp {
+    tc.eq_comparable_cache.clear()
+    tc.eq_expansive_cache.clear()
+    tc.eq_cache_stamp = stamp
+  }
+}
+
+///|
+fn ty_write_structural_key(sb : StringBuilder, t : Ty) -> Unit {
+  match t {
+    TInt => sb.write_string("i")
+    TInt64 => sb.write_string("i64")
+    TUInt => sb.write_string("u")
+    TUInt64 => sb.write_string("u64")
+    TDouble => sb.write_string("d")
+    TFloat => sb.write_string("f")
+    TBool => sb.write_string("b")
+    TByte => sb.write_string("y")
+    TInt8 => sb.write_string("i8")
+    TChar => sb.write_string("c")
+    TString => sb.write_string("s")
+    TUnit => sb.write_string("u0")
+    TPtr => sb.write_string("p")
+    TStringBuilder => sb.write_string("sb")
+    TBytes => sb.write_string("by")
+    TStrView => sb.write_string("sv")
+    TBytesView => sb.write_string("bv")
+    TWorld => sb.write_string("w")
+    TScope => sb.write_string("sc")
+    TAtomicInt => sb.write_string("ai")
+    TArray(e) => {
+      sb.write_string("A(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TFixedArray(e) => {
+      sb.write_string("FA(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TImmArray(e) => {
+      sb.write_string("IA(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TOption(e) => {
+      sb.write_string("O(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TResult(a, b) => {
+      sb.write_string("R(")
+      ty_write_structural_key(sb, a)
+      sb.write_string(",")
+      ty_write_structural_key(sb, b)
+      sb.write_string(")")
+    }
+    TMap(k, v) => {
+      sb.write_string("M(")
+      ty_write_structural_key(sb, k)
+      sb.write_string(",")
+      ty_write_structural_key(sb, v)
+      sb.write_string(")")
+    }
+    TChannel(e) => {
+      sb.write_string("CH(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TMutex(e) => {
+      sb.write_string("MX(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TStruct(name, args) => {
+      sb.write_string("S(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      let mut i = 0
+      while i < args.length() {
+        sb.write_string(",")
+        ty_write_structural_key(sb, args[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TEnum(name, args) => {
+      sb.write_string("E(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      let mut i = 0
+      while i < args.length() {
+        sb.write_string(",")
+        ty_write_structural_key(sb, args[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TFn(ps, ret) => {
+      sb.write_string("FN(")
+      let mut i = 0
+      while i < ps.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        ty_write_structural_key(sb, ps[i])
+        i = i + 1
+      }
+      sb.write_string("->")
+      ty_write_structural_key(sb, ret)
+      sb.write_string(")")
+    }
+    TTuple(es) => {
+      sb.write_string("T(")
+      let mut i = 0
+      while i < es.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        ty_write_structural_key(sb, es[i])
+        i = i + 1
+      }
+      sb.write_string(")")
+    }
+    TDynTrait(name) => {
+      sb.write_string("D(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      sb.write_string(")")
+    }
+    TParam(name) => {
+      sb.write_string("P(")
+      sb.write_string(name.length().to_string())
+      sb.write_string(":")
+      sb.write_string(name)
+      sb.write_string(")")
+    }
+    TNever => sb.write_string("nv")
+    TError => sb.write_string("err")
+  }
+}
+
+///|
+/// Injective structural key for any `Ty`, recursively tagging every constructor
+/// and length-prefixing names so built-ins, `TParam`, `TStruct`, `TEnum`, and
+/// `TDynTrait` sharing a display name can never collide (e.g. `Option[Int]`
+/// built-in `"O(i)"` vs `Option[struct Int]` `"O(S(3:Int))"`).
+/// Top-level 0-arg nominals take a zero-`StringBuilder` fast path (`"S|..."` / `"E|..."`)
+/// disjoint from all recursive encodings.
+pub fn ty_structural_key(t : Ty) -> String {
+  match t {
+    TStruct(name, args) =>
+      if args.length() == 0 {
+        return "S|" + name
+      }
+    TEnum(name, args) =>
+      if args.length() == 0 {
+        return "E|" + name
+      }
+    _ => ()
+  }
+  let sb = StringBuilder()
+  ty_write_structural_key(sb, t)
+  sb.to_string()
+}
+
+///|
+fn tc_eq_ty_key(t : Ty) -> String {
+  ty_structural_key(t)
+}
+
+///|
 /// Decides whether expanding structural equality from `root_ty` hits an
 /// expansive (non-regular) polymorphic recursion cycle that would require
 /// infinitely many distinct monomorphized instantiations.
@@ -4028,12 +4239,26 @@ fn eq_has_expansive_cycle(
   root_ty : Ty,
   only_derive_eq : Bool,
 ) -> Bool {
+  if !ty_has_nominal(root_ty) {
+    return false
+  }
+  let use_cache = !ty_has_tparam(root_ty)
+  let mut ckey = ""
+  if use_cache {
+    tc_eq_cache_sync(tc)
+    ckey = (if only_derive_eq { "1|" } else { "0|" }) + tc_eq_ty_key(root_ty)
+    match tc.eq_expansive_cache.get(ckey) {
+      Some(cached) => return cached
+      None => ()
+    }
+  }
   // Phase 1: Load closure of candidate nominal definitions reachable syntactically from root_ty.
   let def_ids : Map[String, Int] = Map([])
   let def_is_struct : Array[Bool] = []
   let def_names : Array[String] = []
   let def_tparams : Array[Array[String]] = []
   let def_fields : Array[Array[Ty]] = []
+  let mut any_tparam = false
   eq_enqueue_nominals_in_ty(tc, root_ty, def_ids, def_is_struct, def_names)
   let mut qi = 0
   while qi < def_names.length() {
@@ -4042,6 +4267,9 @@ fn eq_has_expansive_cycle(
     if is_st {
       match tc_lookup_builtin_eq_impl(tc, dname) {
         Some(iinfo) => {
+          if iinfo.target_param_names.length() > 0 {
+            any_tparam = true
+          }
           def_tparams.push(iinfo.target_param_names)
           let flds : Array[Ty] = []
           let mut pi = 0
@@ -4057,6 +4285,9 @@ fn eq_has_expansive_cycle(
           match tc_lookup_struct_info(tc, dname) {
             Some(sinfo) =>
               if !only_derive_eq || sinfo.decl.derive_eq {
+                if sinfo.decl.type_params.length() > 0 {
+                  any_tparam = true
+                }
                 def_tparams.push(sinfo.decl.type_params)
                 def_fields.push(sinfo.field_tys)
                 let mut fi = 0
@@ -4077,6 +4308,9 @@ fn eq_has_expansive_cycle(
     } else {
       match tc_lookup_builtin_eq_impl(tc, dname) {
         Some(iinfo) => {
+          if iinfo.target_param_names.length() > 0 {
+            any_tparam = true
+          }
           def_tparams.push(iinfo.target_param_names)
           let flds : Array[Ty] = []
           let mut pi = 0
@@ -4092,6 +4326,9 @@ fn eq_has_expansive_cycle(
           match tc_lookup_enum_info_qualified(tc, dname) {
             Some(einfo) =>
               if !only_derive_eq || einfo.decl.derive_eq {
+                if einfo.decl.type_params.length() > 0 {
+                  any_tparam = true
+                }
                 def_tparams.push(einfo.decl.type_params)
                 let flds : Array[Ty] = []
                 let mut vi = 0
@@ -4120,7 +4357,10 @@ fn eq_has_expansive_cycle(
     qi = qi + 1
   }
   let num_defs = def_names.length()
-  if num_defs == 0 {
+  if num_defs == 0 || !any_tparam {
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
 
@@ -4185,6 +4425,9 @@ fn eq_has_expansive_cycle(
     bi = bi + 1
   }
   if total_v == 0 {
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
   let edge_u : Array[Int] = []
@@ -4214,6 +4457,9 @@ fn eq_has_expansive_cycle(
     gd = gd + 1
   }
   if edge_u.length() == 0 {
+    if use_cache {
+      tc.eq_expansive_cache.set(ckey, false)
+    }
     return false
   }
   let dist : Array[Int] = []
@@ -4237,12 +4483,21 @@ fn eq_has_expansive_cycle(
       ei = ei + 1
     }
     if !any_relaxed {
+      if use_cache {
+        tc.eq_expansive_cache.set(ckey, false)
+      }
       return false
     }
     if round == total_v - 1 {
+      if use_cache {
+        tc.eq_expansive_cache.set(ckey, true)
+      }
       return true
     }
     round = round + 1
+  }
+  if use_cache {
+    tc.eq_expansive_cache.set(ckey, false)
   }
   false
 }
@@ -4362,6 +4617,9 @@ fn collect_eq_tparams_in_ty(
   out : Array[String],
   visited : Map[String, Bool],
 ) -> Unit {
+  if !ty_has_tparam(t) {
+    return
+  }
   if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, false) {
     ty_collect_tparams(t, out)
     return
@@ -5327,7 +5585,7 @@ fn collect_eq_trait_obligations_rec(
 
 ///|
 fn record_eq_trait_obligations(tc : TypeChecker, fn_key : String, t : Ty) -> Bool {
-  if fn_key == "" {
+  if fn_key == "" || !ty_has_tparam(t) {
     return false
   }
   if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, true) {
@@ -11471,10 +11729,31 @@ fn eq_comparable_path(
 
 ///|
 fn eq_comparable(tc : TypeChecker, t : Ty) -> Bool {
-  if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, true) {
-    return false
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TPtr | TUnit | TParam(_) | TNever | TError =>
+      return true
+    _ => ()
   }
-  eq_comparable_path(tc, t, 0, [], [], Map([]), [999999])
+  if ty_has_tparam(t) {
+    return if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, true) {
+      false
+    } else {
+      eq_comparable_path(tc, t, 0, [], [], Map([]), [999999])
+    }
+  }
+  tc_eq_cache_sync(tc)
+  let ckey = tc_eq_ty_key(t)
+  match tc.eq_comparable_cache.get(ckey) {
+    Some(cached) => return cached
+    None => ()
+  }
+  let res = if ty_has_nominal(t) && eq_has_expansive_cycle(tc, t, true) {
+    false
+  } else {
+    eq_comparable_path(tc, t, 0, [], [], Map([]), [999999])
+  }
+  tc.eq_comparable_cache.set(ckey, res)
+  res
 }
 
 ///|
@@ -17075,6 +17354,8 @@ fn make_default_arg_env(
     verify_fn_name: env.verify_fn_name,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
+    scope_pool: [],
+    moved_shadow_pool: [],
   }
 }
 
@@ -21402,12 +21683,12 @@ fn check_method_call(
         return TImmArray(elem)
       }
       if method_name == "contains" {
-        if !ty_has_unresolved(elem) {
+        if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
           let mut cti = 0
           while cti < tps.length() {
-            if env.fn_key != "" && str_arr_contains(env.type_params, tps[cti]) {
+            if str_arr_contains(env.type_params, tps[cti]) {
               let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
               if env.in_verify {
                 let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
@@ -21434,19 +21715,21 @@ fn check_method_call(
           if ty_has_unresolved(elem) &&
             !ty_has_unresolved(aty) &&
             !ty_contains_never(aty) {
-            let tps : Array[String] = []
-            collect_eq_tparams_in_ty(tc, aty, tps, Map([]))
-            let mut cti = 0
-            while cti < tps.length() {
-              if env.fn_key != "" && str_arr_contains(env.type_params, tps[cti]) {
-                let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-                if env.in_verify {
-                  let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
+            if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(aty) {
+              let tps : Array[String] = []
+              collect_eq_tparams_in_ty(tc, aty, tps, Map([]))
+              let mut cti = 0
+              while cti < tps.length() {
+                if str_arr_contains(env.type_params, tps[cti]) {
+                  let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
+                  if env.in_verify {
+                    let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
+                  }
                 }
+                cti = cti + 1
               }
-              cti = cti + 1
+              let _ = record_eq_trait_obligations(tc, env.fn_key, aty)
             }
-            let _ = record_eq_trait_obligations(tc, env.fn_key, aty)
             tc.infer_hit.clear()
             tc.infer_hit.push(aty)
           }
@@ -21519,19 +21802,21 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "contains" {
-        let tps : Array[String] = []
-        collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
-        let mut cti = 0
-        while cti < tps.length() {
-          if env.fn_key != "" && str_arr_contains(env.type_params, tps[cti]) {
-            let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
-            if env.in_verify {
-              let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
+        if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
+          let tps : Array[String] = []
+          collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
+          let mut cti = 0
+          while cti < tps.length() {
+            if str_arr_contains(env.type_params, tps[cti]) {
+              let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
+              if env.in_verify {
+                let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
+              }
             }
+            cti = cti + 1
           }
-          cti = cti + 1
+          let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
         }
-        let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
         if args.length() >= 1 {
           let aty = check_expr(tc, env, args[0], Some(elem))
           if !ty_compat(elem, aty) {
@@ -22696,21 +22981,27 @@ fn check_binary_combine(
         TError | TNever => ()
         _ => tc.let_infer.set(span_key(sp) + "#eq_op", op_ty)
       }
-      let tps : Array[String] = []
-      collect_eq_tparams_in_ty(tc, lty, tps, Map([]))
-      collect_eq_tparams_in_ty(tc, rty, tps, Map([]))
-      let mut ti = 0
-      while ti < tps.length() {
-        if env.fn_key != "" && str_arr_contains(env.type_params, tps[ti]) {
-          let _ = eq_tparams_add(tc, env.fn_key, tps[ti])
-          if env.in_verify {
-            let _ = verify_eq_tparams_add(tc, env.fn_key, tps[ti])
-          }
+      if env.fn_key != "" && env.type_params.length() > 0 && (ty_has_tparam(lty) || ty_has_tparam(rty)) {
+        let tps : Array[String] = []
+        if ty_has_tparam(lty) {
+          collect_eq_tparams_in_ty(tc, lty, tps, Map([]))
         }
-        ti = ti + 1
+        if ty_has_tparam(rty) {
+          collect_eq_tparams_in_ty(tc, rty, tps, Map([]))
+        }
+        let mut ti = 0
+        while ti < tps.length() {
+          if str_arr_contains(env.type_params, tps[ti]) {
+            let _ = eq_tparams_add(tc, env.fn_key, tps[ti])
+            if env.in_verify {
+              let _ = verify_eq_tparams_add(tc, env.fn_key, tps[ti])
+            }
+          }
+          ti = ti + 1
+        }
+        let _ = record_eq_trait_obligations(tc, env.fn_key, lty)
+        let _ = record_eq_trait_obligations(tc, env.fn_key, rty)
       }
-      let _ = record_eq_trait_obligations(tc, env.fn_key, lty)
-      let _ = record_eq_trait_obligations(tc, env.fn_key, rty)
     } else {
       op_tparams_record(tc, env, "ord", lty)
       op_tparams_record(tc, env, "ord", rty)
@@ -28090,6 +28381,9 @@ fn check_package_with_imports_mapped_plan_qt(
     xpkg_pub_inl_cache: Map([]),
     xpkg_priv_inl_cache: Map([]),
     xpkg_inl_cost_cache: Map([]),
+    eq_cache_stamp: -1,
+    eq_comparable_cache: Map([]),
+    eq_expansive_cache: Map([]),
   }
 
   let mut ipi = 0

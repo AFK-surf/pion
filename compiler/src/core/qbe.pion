@@ -338,6 +338,8 @@ pub struct QbeGen {
   mut mut_local_slots : Map[String, Bool]
   mut j2_disable_mask : Int
   pod_borrow_cache : Map[String, Bool]
+  custom_eq_cache : Map[String, Bool]
+  may_float_cache : Map[String, Bool]
   enum_layout_cache : Map[String, QbeEnumLayout]
   default_enum_layout : QbeEnumLayout
   mut assign_idx_arr : String
@@ -15294,7 +15296,7 @@ fn qbe_scan_fw_expr(
               raw_eq_ty
             }
             if !qbe_ty_has_error(eq_ty) && !qbe_ty_has_param(eq_ty) {
-              eq_may_custom = qbe_ty_has_custom_eq_resolved(g, eq_ty, Map([]), 0)
+              eq_may_custom = qbe_ty_has_custom_eq_fast(g, eq_ty, 0)
             }
           }
           None => ()
@@ -28456,6 +28458,8 @@ fn qbe_new_for_target_name(
     mut_local_slots: Map([]),
     j2_disable_mask: 0,
     pod_borrow_cache: Map([]),
+    custom_eq_cache: Map([]),
+    may_float_cache: Map([]),
     enum_layout_cache: Map([]),
     default_enum_layout: QbeEnumLayout::{
       is_unit_only: false,
@@ -35347,7 +35351,17 @@ fn qbe_emit_strview_eq_raw(
 }
 
 ///|
-fn qbe_ty_may_contain_float_resolved(
+fn qbe_ty_prop_cache_key(g : QbeGen, rty : Ty) -> String {
+  let base = ty_structural_key(rty)
+  if g.mono_pkg == "" {
+    base
+  } else {
+    "M" + g.mono_pkg.length().to_string() + ":" + g.mono_pkg + "|" + base
+  }
+}
+
+///|
+fn qbe_ty_may_contain_float_walk(
   g : QbeGen,
   rty : Ty,
   visited : Map[String, Bool],
@@ -35359,14 +35373,14 @@ fn qbe_ty_may_contain_float_resolved(
   match rty {
     TDouble | TFloat | TParam(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_may_contain_float_resolved(g, e, visited, depth + 1)
+      qbe_ty_may_contain_float_walk(g, e, visited, depth + 1)
     TResult(a, b) =>
-      qbe_ty_may_contain_float_resolved(g, a, visited, depth + 1) ||
-      qbe_ty_may_contain_float_resolved(g, b, visited, depth + 1)
+      qbe_ty_may_contain_float_walk(g, a, visited, depth + 1) ||
+      qbe_ty_may_contain_float_walk(g, b, visited, depth + 1)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if qbe_ty_may_contain_float_resolved(g, es[i], visited, depth + 1) {
+        if qbe_ty_may_contain_float_walk(g, es[i], visited, depth + 1) {
           return true
         }
         i = i + 1
@@ -35385,7 +35399,7 @@ fn qbe_ty_may_contain_float_resolved(
           let subst = make_subst(sinfo.decl.type_params, sargs)
           let mut fi = 0
           while fi < sinfo.field_tys.length() {
-            if qbe_ty_may_contain_float_resolved(
+            if qbe_ty_may_contain_float_walk(
               g,
               subst_ty(sinfo.field_tys[fi], subst),
               visited,
@@ -35414,7 +35428,7 @@ fn qbe_ty_may_contain_float_resolved(
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
-              if qbe_ty_may_contain_float_resolved(
+              if qbe_ty_may_contain_float_walk(
                 g,
                 subst_ty(v.field_tys[fi], subst),
                 visited,
@@ -35435,13 +35449,66 @@ fn qbe_ty_may_contain_float_resolved(
 }
 
 ///|
-fn qbe_ty_may_contain_float(g : QbeGen, ty : Ty, visited : Map[String, Bool]) -> Bool {
-  let rty = subst_ty(ty, g.cur_type_subst)
-  qbe_ty_may_contain_float_resolved(g, rty, visited, 0)
+/// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
+/// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
+/// mutual-recursion semantics remain 100% identical to unmemoized traversal.
+fn qbe_ty_may_contain_float_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+  if depth > 64 {
+    return true
+  }
+  match rty {
+    TDouble | TFloat | TParam(_) => true
+    TArray(_)
+    | TFixedArray(_)
+    | TImmArray(_)
+    | TOption(_)
+    | TResult(_, _)
+    | TTuple(_)
+    | TStruct(_, _)
+    | TEnum(_, _) => {
+      if depth == 0 && !qbe_ty_has_param(rty) {
+        let ckey = qbe_ty_prop_cache_key(g, rty)
+        match g.may_float_cache.get(ckey) {
+          Some(v) => return v
+          None => ()
+        }
+        let res = qbe_ty_may_contain_float_walk(g, rty, Map([]), 0)
+        g.may_float_cache.set(ckey, res)
+        res
+      } else {
+        qbe_ty_may_contain_float_walk(g, rty, Map([]), depth)
+      }
+    }
+    _ => false
+  }
 }
 
 ///|
-fn qbe_ty_has_custom_eq_resolved(
+fn qbe_ty_may_contain_float_resolved(
+  g : QbeGen,
+  rty : Ty,
+  visited : Map[String, Bool],
+  depth : Int,
+) -> Bool {
+  if visited.length() == 0 {
+    qbe_ty_may_contain_float_fast(g, rty, depth)
+  } else {
+    qbe_ty_may_contain_float_walk(g, rty, visited, depth)
+  }
+}
+
+///|
+fn qbe_ty_may_contain_float(g : QbeGen, ty : Ty, visited : Map[String, Bool]) -> Bool {
+  let rty = subst_ty(ty, g.cur_type_subst)
+  if visited.length() == 0 {
+    qbe_ty_may_contain_float_fast(g, rty, 0)
+  } else {
+    qbe_ty_may_contain_float_walk(g, rty, visited, 0)
+  }
+}
+
+///|
+fn qbe_ty_has_custom_eq_walk(
   g : QbeGen,
   rty : Ty,
   visited : Map[String, Bool],
@@ -35453,14 +35520,14 @@ fn qbe_ty_has_custom_eq_resolved(
   match rty {
     TParam(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
-      qbe_ty_has_custom_eq_resolved(g, e, visited, depth + 1)
+      qbe_ty_has_custom_eq_walk(g, e, visited, depth + 1)
     TResult(a, b) =>
-      qbe_ty_has_custom_eq_resolved(g, a, visited, depth + 1) ||
-      qbe_ty_has_custom_eq_resolved(g, b, visited, depth + 1)
+      qbe_ty_has_custom_eq_walk(g, a, visited, depth + 1) ||
+      qbe_ty_has_custom_eq_walk(g, b, visited, depth + 1)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if qbe_ty_has_custom_eq_resolved(g, es[i], visited, depth + 1) {
+        if qbe_ty_has_custom_eq_walk(g, es[i], visited, depth + 1) {
           return true
         }
         i = i + 1
@@ -35483,7 +35550,7 @@ fn qbe_ty_has_custom_eq_resolved(
           let subst = make_subst(sinfo.decl.type_params, sargs)
           let mut fi = 0
           while fi < sinfo.field_tys.length() {
-            if qbe_ty_has_custom_eq_resolved(
+            if qbe_ty_has_custom_eq_walk(
               g,
               subst_ty(sinfo.field_tys[fi], subst),
               visited,
@@ -35516,7 +35583,7 @@ fn qbe_ty_has_custom_eq_resolved(
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
-              if qbe_ty_has_custom_eq_resolved(
+              if qbe_ty_has_custom_eq_walk(
                 g,
                 subst_ty(v.field_tys[fi], subst),
                 visited,
@@ -35537,9 +35604,72 @@ fn qbe_ty_has_custom_eq_resolved(
 }
 
 ///|
+/// Depth-0 memoized entry point. Only caches whole depth-0 queries for concrete
+/// (non-TParam) composite/nominal types so nested depth > 64 cutoffs and
+/// mutual-recursion semantics remain 100% identical to unmemoized traversal.
+fn qbe_ty_has_custom_eq_fast(g : QbeGen, rty : Ty, depth : Int) -> Bool {
+  if depth > 64 {
+    return true
+  }
+  match rty {
+    TParam(_) => true
+    TArray(_)
+    | TFixedArray(_)
+    | TImmArray(_)
+    | TOption(_)
+    | TResult(_, _)
+    | TTuple(_)
+    | TStruct(_, _)
+    | TEnum(_, _) => {
+      if depth == 0 && !qbe_ty_has_param(rty) {
+        let ckey = qbe_ty_prop_cache_key(g, rty)
+        match g.custom_eq_cache.get(ckey) {
+          Some(v) => return v
+          None => ()
+        }
+        let res = qbe_ty_has_custom_eq_walk(g, rty, Map([]), 0)
+        g.custom_eq_cache.set(ckey, res)
+        res
+      } else {
+        qbe_ty_has_custom_eq_walk(g, rty, Map([]), depth)
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_ty_has_custom_eq_resolved(
+  g : QbeGen,
+  rty : Ty,
+  visited : Map[String, Bool],
+  depth : Int,
+) -> Bool {
+  if visited.length() == 0 {
+    qbe_ty_has_custom_eq_fast(g, rty, depth)
+  } else {
+    qbe_ty_has_custom_eq_walk(g, rty, visited, depth)
+  }
+}
+
+///|
 fn qbe_ty_has_custom_eq(g : QbeGen, ty : Ty, visited : Map[String, Bool]) -> Bool {
   let rty = subst_ty(ty, g.cur_type_subst)
-  qbe_ty_has_custom_eq_resolved(g, rty, visited, 0)
+  if visited.length() == 0 {
+    qbe_ty_has_custom_eq_fast(g, rty, 0)
+  } else {
+    qbe_ty_has_custom_eq_walk(g, rty, visited, 0)
+  }
+}
+
+///|
+fn qbe_ty_has_custom_eq_cached(g : QbeGen, ty : Ty) -> Bool {
+  qbe_ty_has_custom_eq_fast(g, subst_ty(ty, g.cur_type_subst), 0)
+}
+
+///|
+fn qbe_ty_may_contain_float_cached(g : QbeGen, ty : Ty) -> Bool {
+  qbe_ty_may_contain_float_fast(g, subst_ty(ty, g.cur_type_subst), 0)
 }
 
 ///|
@@ -35556,7 +35686,7 @@ fn qbe_eq_op_may_call_custom(
     Some(lt) =>
       if !qbe_ty_has_error(lt) {
         checked = true
-        if qbe_ty_has_custom_eq(g, lt, Map([])) {
+        if qbe_ty_has_custom_eq_cached(g, lt) {
           return true
         }
       }
@@ -35566,7 +35696,7 @@ fn qbe_eq_op_may_call_custom(
     Some(rt) =>
       if !qbe_ty_has_error(rt) {
         checked = true
-        if qbe_ty_has_custom_eq(g, rt, Map([])) {
+        if qbe_ty_has_custom_eq_cached(g, rt) {
           return true
         }
       }
@@ -35585,7 +35715,7 @@ fn qbe_contains_may_call_custom(
     Some(raw_ty) =>
       match subst_ty(raw_ty, g.cur_type_subst) {
         TArray(el) | TFixedArray(el) | TImmArray(el) =>
-          qbe_ty_has_error(el) || qbe_ty_has_custom_eq(g, el, Map([]))
+          qbe_ty_has_error(el) || qbe_ty_has_custom_eq_fast(g, el, 0)
         TString | TStrView | TBytes | TBytesView => false
         _ => true
       }
@@ -35595,13 +35725,15 @@ fn qbe_contains_may_call_custom(
 
 ///|
 fn qbe_ty_no_eq_ptr_shortcut_resolved(g : QbeGen, rty : Ty) -> Bool {
-  qbe_ty_may_contain_float_resolved(g, rty, Map([]), 0) ||
-  qbe_ty_has_custom_eq_resolved(g, rty, Map([]), 0)
+  qbe_ty_may_contain_float_fast(g, rty, 0) ||
+  qbe_ty_has_custom_eq_fast(g, rty, 0)
 }
 
 ///|
 fn qbe_ty_no_eq_ptr_shortcut(g : QbeGen, ty : Ty) -> Bool {
-  qbe_ty_may_contain_float(g, ty, Map([])) || qbe_ty_has_custom_eq(g, ty, Map([]))
+  let rty = subst_ty(ty, g.cur_type_subst)
+  qbe_ty_may_contain_float_fast(g, rty, 0) ||
+  qbe_ty_has_custom_eq_fast(g, rty, 0)
 }
 
 ///|
@@ -35716,7 +35848,7 @@ fn qbe_emit_eq_field_cmp_ptrs(
       sb.write_string("    %bv_" + pfx + " =l loadl " + bp + "\n")
       if qbe_type_needs_eq_fn(g, rfty) {
         let child_sym = qbe_ensure_eq_fn_resolved(g, rfty)
-        let pin_rc = qbe_is_obj_ty(g, rfty) && qbe_ty_has_custom_eq_resolved(g, rfty, Map([]), 0)
+        let pin_rc = qbe_is_obj_ty(g, rfty) && qbe_ty_has_custom_eq_fast(g, rfty, 0)
         let is_niche_opt = match rfty {
           TOption(inner) => qbe_is_niche_opt_inner(g, inner) && !qbe_is_unboxed_unit_enum(g, inner)
           TEnum(_, _) => qbe_enum_layout(g, rfty).is_niche
@@ -35878,7 +36010,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
   g.eq_fn_seen.set(fn_sym, true)
   match rty {
     TImmArray(elem) | TArray(elem) | TFixedArray(elem) => {
-      let has_custom = qbe_ty_has_custom_eq_resolved(g, elem, Map([]), 0)
+      let has_custom = qbe_ty_has_custom_eq_fast(g, elem, 0)
       let sb = StringBuilder()
       sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
       sb.write_string("    %i_slot =l alloc8 8\n")
@@ -35925,7 +36057,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
             let stride = ftys.length() * 8
             sb.write_string("    %off =l mul %i, " + stride.to_string() + "\n")
             sb.write_string("    %ea =l add %dpa, %off\n    %eb =l add %dpb, %off\n")
-            if qbe_ty_has_custom_eq_resolved(g, elem, Map([]), 0) {
+            if qbe_ty_has_custom_eq_fast(g, elem, 0) {
               let obj_slots : Array[Int] = []
               let mut osi = 0
               while osi < ftys.length() {
@@ -36925,7 +37057,7 @@ fn qbe_emit_arr_contains(
   args_pure : Bool,
 ) -> QbeVal {
   let elem = subst_ty(raw_elem, g.cur_type_subst)
-  let has_custom = qbe_ty_has_custom_eq(g, elem, Map([]))
+  let has_custom = qbe_ty_has_custom_eq_fast(g, elem, 0)
   let va = qbe_emit_arg_maybe_borrow(g, arg, Some(elem), args_pure && !has_custom)
   let tv = va.qv
   let target_reg = qbe_coerce_val(g, tv, elem)
@@ -46168,7 +46300,7 @@ fn qbe_emit_cond_branch_leaf(
               let eq_sym = qbe_ensure_eq_fn(g, cmp_ty)
               let eq = qbe_tmp(g)
               qbe_emit(g, eq + " =w call " + eq_sym + "(l " + lv.reg + ", l " + rv.reg + ")")
-              if qbe_ty_has_custom_eq(g, cmp_ty, Map([])) {
+              if qbe_ty_has_custom_eq_cached(g, cmp_ty) {
                 qbe_invalidate_aliased_min_lens(g)
               }
               if !la.borrowed {
@@ -49509,7 +49641,7 @@ fn qbe_emit_binary_combine(
         let eq_sym = qbe_ensure_eq_fn(g, cmp_ty)
         let eq = qbe_tmp(g)
         qbe_emit(g, eq + " =w call " + eq_sym + "(l " + lv.reg + ", l " + rv.reg + ")")
-        if qbe_ty_has_custom_eq(g, cmp_ty, Map([])) {
+        if qbe_ty_has_custom_eq_cached(g, cmp_ty) {
           qbe_invalidate_aliased_min_lens(g)
         }
         if !la.borrowed {
@@ -56096,7 +56228,7 @@ fn qbe_expr_has_any_mut_call(g : QbeGen, e : Expr) -> Bool {
             let sub_eq = subst_ty(eq_ty, g.cur_type_subst)
             if !qbe_ty_has_error(sub_eq) && !qbe_ty_has_param(sub_eq) {
               resolved_eq = true
-              may_c = qbe_ty_has_custom_eq_resolved(g, sub_eq, Map([]), 0)
+              may_c = qbe_ty_has_custom_eq_fast(g, sub_eq, 0)
             }
           }
           None => ()
@@ -70590,6 +70722,9 @@ fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
     xpkg_pub_inl_cache: Map([]),
     xpkg_priv_inl_cache: Map([]),
     xpkg_inl_cost_cache: Map([]),
+    eq_cache_stamp: -1,
+    eq_comparable_cache: Map([]),
+    eq_expansive_cache: Map([]),
   }
   let mut fi = 0
   while fi < pkg.files.length() {
