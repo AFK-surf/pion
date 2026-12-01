@@ -189,16 +189,26 @@ if f"{SF_TAG} pkg=base WAIT" not in err2:
     raise AssertionError(f"expected P2 to log {SF_TAG} pkg=base WAIT; stderr2:\n{err2}")
 if f"{SF_TAG} pkg=base HIT-AFTER-WAIT" not in err2:
     raise AssertionError(f"expected P2 to hit base after singleflight wait; stderr2:\n{err2}")
-if f"{CAS_TAG} pkg=mid HIT" not in err2 and f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" not in err2:
-    raise AssertionError(f"expected P2 to hit mid in CAS after P1 published; stderr2:\n{err2}")
-if f"{CAS_TAG} pkg=mid MISS" in err2:
-    raise AssertionError(f"P2 duplicated compilation of mid; stderr2:\n{err2}")
+# After P1 immediately unlocks `base`, P1 and P2 race symmetrically for `mid`:
+# exactly one process must compile `mid` (MISS) and the other must reuse it
+# (HIT or HIT-AFTER-WAIT), proving zero duplicate compilation of `mid`.
+p1_mid_miss = f"{CAS_TAG} pkg=mid MISS" in err1
+p2_mid_miss = f"{CAS_TAG} pkg=mid MISS" in err2
+p1_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err1) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err1)
+p2_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err2) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err2)
+if (int(p1_mid_miss) + int(p2_mid_miss)) != 1 or (int(p1_mid_hit) + int(p2_mid_hit)) != 1:
+    raise AssertionError(
+        f"expected exactly 1 MISS and 1 HIT/HIT-AFTER-WAIT on mid across (P1, P2); "
+        f"p1_miss={p1_mid_miss} p2_miss={p2_mid_miss} p1_hit={p1_mid_hit} p2_hit={p2_mid_hit}\n"
+        f"--- stderr1 ---\n{err1}\n--- stderr2 ---\n{err2}"
+    )
 p2_rows = [json.loads(ln) for ln in open(m1_p2, encoding="utf-8") if ln.strip()]
 p2_dag = [r for r in p2_rows if r.get("phase") == "ws_dag"]
 assert p2_dag and p2_dag[0]["sf_waits"] >= 1, f"expected sf_waits >= 1 in P2 metrics, got {p2_rows}"
+mid_leader = "P1" if p1_mid_miss else "P2"
 print(
     f"  Test 1 PASS: P2 waited on base lock (sf_waits={p2_dag[0]['sf_waits']}, "
-    f"sf_wait_ms={p2_dag[0]['sf_wait_ms']}), got HIT-AFTER-WAIT on base + reused mid"
+    f"sf_wait_ms={p2_dag[0]['sf_wait_ms']}), got HIT-AFTER-WAIT on base + zero duplicate mid ({mid_leader} led)"
 )
 
 
