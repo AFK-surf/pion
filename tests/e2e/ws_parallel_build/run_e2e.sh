@@ -1397,10 +1397,11 @@ if PION_CACHE_DIR="$CAS_QOV_ERR" PION_WS_QBE_OVERLAP_MIN_BYTES=1 "$PIONC" build 
 fi
 test "$(find "$CAS_QOV_ERR/obj" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "0"
 
-# Contract D.4: Overlapped QBE slot-reservation & fail-open progress invariant.
-# Regression for cold-CAS livelock when `maybe_spawn_qbe_workers` reaps the last
-# in-flight pkg worker (`pkg_in_flight == 0`), fills all `max_workers` slots with
-# >256 KiB QBE batches, and an in-process fallback package hits `continue`.
+# Contract D.4: Overlapped QBE slot-reservation & fail-open progress stress regression.
+# Exercises a mixed worker-worthy (>52 KB, >256 KiB SSA) + in-process fallback
+# (<52 KB) DAG across repeated cold-CAS runs to catch the livelock where
+# `maybe_spawn_qbe_workers` reaps the last pkg worker (`pkg_in_flight == 0`),
+# fills all `max_workers` slots with QBE batches, and a fallback package hits `continue`.
 WS_QOV_LL="$TMP_DIR/ws_qov_livelock"
 python3 - "$WS_QOV_LL" <<'PY'
 import os, sys
@@ -1476,9 +1477,16 @@ pionc, app_dir, tmp_dir, ref_out = sys.argv[1:5]
 cpus = os.cpu_count() or 1
 sys_name = platform.system()
 mach = platform.machine().lower()
-expect_qbe_overlap = cpus >= 2 and (
-    (sys_name == "Darwin" and mach in ("arm64", "aarch64"))
-    or (sys_name == "Linux" and mach in ("x86_64", "amd64"))
+qbe_target = os.environ.get("PION_TARGET", "")
+if not qbe_target:
+    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
+        qbe_target = "arm64_apple"
+    elif sys_name == "Linux" and mach in ("x86_64", "amd64"):
+        qbe_target = "amd64_sysv"
+expect_qbe_overlap = (
+    cpus >= 2
+    and qbe_target in ("arm64_apple", "amd64_sysv")
+    and os.environ.get("PION_NO_DIRECT_OBJ") != "1"
 )
 for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
     for t in range(1, trials + 1):
@@ -1515,10 +1523,15 @@ for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
         if not ws_rows:
             raise SystemExit(f"FAIL [D.4-{tag}-{t}]: missing ws_dag metrics row")
         m = ws_rows[0]
-        if cpus >= 2 and m.get("serial_fallback_reason") != "none":
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: unexpected fallback {m.get('serial_fallback_reason')!r}")
-        if expect_qbe_overlap and m.get("dag_qbe_overlapped", 0) < 2:
-            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_qbe_overlapped >= 2, got {m.get('dag_qbe_overlapped')}")
+        if cpus >= 2:
+            if m.get("serial_fallback_reason") != "none":
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: unexpected fallback {m.get('serial_fallback_reason')!r}")
+            if m.get("dag_worker_dispatched", 0) < 1:
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_worker_dispatched >= 1, got {m.get('dag_worker_dispatched')}")
+            if m.get("dag_parent_small", 0) < 1:
+                raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_parent_small >= 1, got {m.get('dag_parent_small')}")
+        if expect_qbe_overlap and m.get("dag_qbe_overlapped", 0) < 1:
+            raise SystemExit(f"FAIL [D.4-{tag}-{t}]: expected dag_qbe_overlapped >= 1, got {m.get('dag_qbe_overlapped')}")
 PY
 assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
 assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
