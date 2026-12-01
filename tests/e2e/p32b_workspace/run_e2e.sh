@@ -675,4 +675,96 @@ ei2 = [i for i, f in enumerate(files_bb) if "flt_slot_ext" in f]
 assert len(bi2) == 1 and len(ei2) == 1 and ei2[0] < bi2[0], f"expected fext before fbase (reached via fbb): {files_bb}"
 PY
 
+# 6h. Cross-package default-arg diagnostics (`#verify` calling `#verify_opaque`
+# fn with default arg calling unverified fn) must preserve real source file/line/col
+# identically across cold/warm caches and --jobs 1 vs --jobs 4 (never `.pionstub`).
+VDEF_WS="$TMP_DIR/vdef_ws"
+mkdir -p "$VDEF_WS/base/src" "$VDEF_WS/c1/src" "$VDEF_WS/c2/src"
+cat > "$VDEF_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["base", "c1", "c2"]
+EOF
+cat > "$VDEF_WS/base/pion.toml" <<'EOF'
+[package]
+name = "vdbase"
+version = "0.1.0"
+EOF
+cat > "$VDEF_WS/base/src/lib.pion" <<'EOF'
+pub fn plain() -> Int {
+  1
+}
+
+#verify_opaque
+pub fn pick(x : Int = plain()) -> Int {
+  x
+}
+EOF
+cat > "$VDEF_WS/c1/pion.toml" <<'EOF'
+[package]
+name = "vdc1"
+version = "0.1.0"
+
+[dependencies]
+vdbase = { path = "../base" }
+EOF
+cat > "$VDEF_WS/c1/src/lib.pion" <<'EOF'
+import "vdbase"
+
+#verify
+pub fn use1() -> Int {
+  vdbase::pick()
+}
+EOF
+cat > "$VDEF_WS/c2/pion.toml" <<'EOF'
+[package]
+name = "vdc2"
+version = "0.1.0"
+
+[dependencies]
+vdbase = { path = "../base" }
+EOF
+cat > "$VDEF_WS/c2/src/lib.pion" <<'EOF'
+import "vdbase"
+
+#verify
+pub fn use2() -> Int {
+  vdbase::pick()
+}
+EOF
+
+set +e
+VD_COLD_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j1" "$PIONC" check --jobs 1 --json "$VDEF_WS")"
+VD_COLD_J1_RC=$?
+VD_COLD_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j4" "$PIONC" check --jobs 4 --json "$VDEF_WS")"
+VD_COLD_J4_RC=$?
+VD_WARM_J1="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j1" "$PIONC" check --jobs 1 --json "$VDEF_WS")"
+VD_WARM_J1_RC=$?
+VD_WARM_J4="$(PION_CACHE_DIR="$TMP_DIR/pc_vd_j4" "$PIONC" check --jobs 4 --json "$VDEF_WS")"
+VD_WARM_J4_RC=$?
+set -e
+if [ "$VD_COLD_J1_RC" -eq 0 ] || [ "$VD_COLD_J4_RC" -eq 0 ] || [ "$VD_WARM_J1_RC" -eq 0 ] || [ "$VD_WARM_J4_RC" -eq 0 ]; then
+  echo "FAIL: cross-pkg default-arg verify check should fail" >&2
+  exit 1
+fi
+if [ "$VD_COLD_J1" != "$VD_COLD_J4" ] || [ "$VD_COLD_J1" != "$VD_WARM_J1" ] || [ "$VD_COLD_J1" != "$VD_WARM_J4" ]; then
+  echo "FAIL: cross-pkg default-arg diagnostic JSON diverged across jobs/cache" >&2
+  echo "cold j1: $VD_COLD_J1" >&2
+  echo "cold j4: $VD_COLD_J4" >&2
+  echo "warm j1: $VD_WARM_J1" >&2
+  echo "warm j4: $VD_WARM_J4" >&2
+  exit 1
+fi
+python3 - "$VD_COLD_J4" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+diags = d["diagnostics"]
+assert len(diags) == 2, diags
+for diag in diags:
+    assert diag["code"] == "E_VERIFY_UNVERIFIED_CALLEE", diag
+    assert not diag["file"].endswith(".pionstub"), f"leaked stub path: {diag}"
+    assert diag["file"].endswith("lib.pion") and ("/base/" in diag["file"] or "\\base\\" in diag["file"]), diag
+    assert diag["line"] == 6 and diag["col"] == 28, f"expected base/src/lib.pion:6:28, got {diag}"
+PY
+
 echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
