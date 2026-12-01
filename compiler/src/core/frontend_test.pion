@@ -18667,3 +18667,95 @@ test "lexer_w6_fast_paths_keywords_digits_punct_and_strings" {
   }
   assert_true(str_ok, "string literal fast-path / fallback mismatch")
 }
+
+///|
+test "span_index: inline bit-packing, tag isolation, overflow fallback, and read-only lookup" {
+  let idx = span_index_new()
+  // Read-only lookup on empty index must return -1L without mutating maps.
+  let sp_a = Span::{ file: "a.pion", line: 12, col: 34 }
+  assert_eq(span_idx_lookup_base(idx, sp_a), -1L)
+  assert_eq(idx.file_ids.length(), 0)
+  assert_eq(idx.overflow_ids.length(), 0)
+
+  // Intern normal spans across multiple files and verify distinct non-negative 4-bit-aligned bases.
+  let sp_b = Span::{ file: "b.pion", line: 12, col: 34 }
+  let sp_a_copy = Span::{ file: "a" + ".pion", line: 12, col: 34 }
+  let base_a = span_idx_intern_base(idx, sp_a)
+  let base_b = span_idx_intern_base(idx, sp_b)
+  assert_true(base_a >= 0L, "inline base_a must be non-negative")
+  assert_true(base_b >= 0L, "inline base_b must be non-negative")
+  assert_true(base_a != base_b, "same line/col in different files must not collide")
+  assert_eq(base_a & 15L, 0L)
+  assert_eq(base_b & 15L, 0L)
+  // Value-equal freshly allocated file string resolves to the exact same base.
+  assert_eq(span_idx_lookup_base(idx, sp_a_copy), base_a)
+  assert_eq(span_idx_lookup_fid_base(idx, 0, sp_a_copy), base_a)
+
+  // Unseen file read-only lookup returns -1L and does NOT mutate `file_ids` or `overflow_ids`.
+  let sp_unseen = Span::{ file: "never.pion", line: 1, col: 1 }
+  let f_before = idx.file_ids.length()
+  let o_before = idx.overflow_ids.length()
+  assert_eq(span_idx_lookup_base(idx, sp_unseen), -1L)
+  assert_eq(span_idx_lookup_fid_base(idx, -1, sp_unseen), -1L)
+  assert_eq(idx.file_ids.length(), f_before)
+  assert_eq(idx.overflow_ids.length(), o_before)
+
+  // Boundary max inline coordinates (line = 4194303, col = 524287) stay inline (bit 62 == 0).
+  let sp_max_inline = Span::{ file: "a.pion", line: 4194303, col: 524287 }
+  let base_max = span_idx_intern_base(idx, sp_max_inline)
+  assert_true(base_max >= 0L, "max inline base must stay non-negative")
+  assert_eq(base_max & 4611686018427387904L, 0L)
+  assert_eq(span_idx_lookup_base(idx, sp_max_inline), base_max)
+  assert_eq(idx.overflow_ids.length(), 0)
+
+  // Overflow coordinates (col >= 524288, line >= 4194304, negative line/col) use bit 62 fallback
+  // and never collide with inline keys or each other.
+  let sp_ov_col = Span::{ file: "a.pion", line: 12, col: 524288 }
+  let sp_ov_line = Span::{ file: "a.pion", line: 4194304, col: 1 }
+  let sp_ov_neg = Span::{ file: "a.pion", line: -1, col: -1 }
+  let sp_ov_miss = Span::{ file: "a.pion", line: 12, col: 999999 }
+  // Read-only miss on overflow path before any overflow entry exists.
+  assert_eq(span_idx_lookup_base(idx, sp_ov_miss), -1L)
+  assert_eq(idx.overflow_ids.length(), 0)
+
+  let ov_col = span_idx_intern_base(idx, sp_ov_col)
+  let ov_line = span_idx_intern_base(idx, sp_ov_line)
+  let ov_neg = span_idx_intern_base(idx, sp_ov_neg)
+  assert_true(ov_col > 0L && (ov_col & 4611686018427387904L) != 0L, "ov_col sets bit 62")
+  assert_true(ov_line > 0L && (ov_line & 4611686018427387904L) != 0L, "ov_line sets bit 62")
+  assert_true(ov_neg > 0L && (ov_neg & 4611686018427387904L) != 0L, "ov_neg sets bit 62")
+  assert_true(ov_col != ov_line && ov_col != ov_neg && ov_line != ov_neg, "overflow keys must be distinct")
+  assert_eq(span_idx_lookup_base(idx, sp_ov_col), ov_col)
+  assert_eq(span_idx_lookup_fid_base(idx, 0, sp_ov_line), ov_line)
+  assert_eq(span_idx_lookup_base(idx, sp_ov_neg), ov_neg)
+  // Read-only miss on unseen overflow key must not mutate overflow_ids.
+  let ov_before = idx.overflow_ids.length()
+  assert_eq(span_idx_lookup_base(idx, sp_ov_miss), -1L)
+  assert_eq(span_idx_lookup_fid_base(idx, 0, sp_ov_miss), -1L)
+  assert_eq(idx.overflow_ids.length(), ov_before)
+
+  // ResolvedMethodMap isolates all 7 RM_TAG_* namespaces on both inline and overflow spans.
+  let rm = resolved_method_map_new(idx)
+  rm_set(rm, sp_a, RM_TAG_BARE, "Foo::bar")
+  rm_set(rm, sp_a, RM_TAG_CTOR, "Foo::new")
+  rm_set(rm, sp_a, RM_TAG_CALL_PKG, "pkg_x")
+  rm_set(rm, sp_a, RM_TAG_CALL_NONLOCAL, "1")
+  rm_set(rm, sp_a, RM_TAG_ST, "Foo")
+  rm_set(rm, sp_a, RM_TAG_FW, "Foo")
+  rm_set(rm, sp_a, RM_TAG_PAT_CONST, "K_ONE")
+  rm_set(rm, sp_ov_col, RM_TAG_BARE, "Ov::m")
+  rm_set(rm, sp_ov_col, RM_TAG_ST, "Ov")
+  assert_eq(rm_get(rm, sp_a, RM_TAG_BARE), Some("Foo::bar"))
+  assert_eq(rm_get(rm, sp_a, RM_TAG_CTOR), Some("Foo::new"))
+  assert_eq(rm_get(rm, sp_a, RM_TAG_CALL_PKG), Some("pkg_x"))
+  assert_true(rm_contains(rm, sp_a, RM_TAG_CALL_NONLOCAL), "call_nonlocal tag hit")
+  assert_eq(rm_get(rm, sp_a, RM_TAG_ST), Some("Foo"))
+  assert_eq(rm_get(rm, sp_a, RM_TAG_FW), Some("Foo"))
+  assert_eq(rm_get(rm, sp_a, RM_TAG_PAT_CONST), Some("K_ONE"))
+  assert_eq(rm_get(rm, sp_b, RM_TAG_BARE), None)
+  assert_eq(rm_get(rm, sp_ov_col, RM_TAG_BARE), Some("Ov::m"))
+  assert_eq(rm_get(rm, sp_ov_col, RM_TAG_ST), Some("Ov"))
+  assert_eq(rm_get(rm, sp_ov_col, RM_TAG_CTOR), None)
+  assert_eq(rm_get_base(rm, -1L, RM_TAG_BARE), None)
+  assert_true(!rm_contains_base(rm, -1L, RM_TAG_BARE), "miss sentinel returns false")
+}

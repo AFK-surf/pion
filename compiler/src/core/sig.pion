@@ -711,7 +711,7 @@ fn sig_collect_pat_const_deps(
         }
       } else if !explicit_ctor {
         if ctx.has_tc {
-          match ctx.resolved_methods.get("pat_const:" + span_key(sp)) {
+          match sig_rm_get(ctx, sp, RM_TAG_PAT_CONST) {
             Some(ckey) =>
               if !has_qual_sep(ckey) && !idents.contains(ckey) {
                 idents.set(ckey, true)
@@ -770,7 +770,9 @@ struct SigCbState {
 
 ///|
 struct SigDepCtx {
-  resolved_methods : Map[String, String]
+  resolved_methods : ResolvedMethodMap
+  mut last_rm_file : String
+  mut last_rm_fid : Int
   has_tc : Bool
   extra_fdeps : Array[String]
   mut cb_counter : Int
@@ -826,6 +828,44 @@ struct SigDepCtx {
   dep_w_kind : Array[Int]
   dep_w_expr : Array[Expr]
   dep_w_binds : Array[Array[String]]
+}
+
+///|
+fn sig_rm_base(ctx : SigDepCtx, sp : Span) -> Int64 {
+  let idx = ctx.resolved_methods.idx
+  if idx.file_ids.length() == 0 {
+    return -1L
+  }
+  let fid = if ctx.last_rm_fid >= -1 && physical_equal(sp.file, ctx.last_rm_file) {
+    ctx.last_rm_fid
+  } else {
+    let id = match idx.file_ids.get(sp.file) {
+      Some(v) => v
+      None => -1
+    }
+    ctx.last_rm_file = sp.file
+    ctx.last_rm_fid = id
+    id
+  }
+  span_idx_lookup_fid_base(idx, fid, sp)
+}
+
+///|
+fn sig_rm_get(ctx : SigDepCtx, sp : Span, tag : Int64) -> Option[String] {
+  if ctx.resolved_methods.entries.length() == 0 {
+    return None
+  }
+  let base = sig_rm_base(ctx, sp)
+  if base < 0L { None } else { ctx.resolved_methods.entries.get(base | tag) }
+}
+
+///|
+fn sig_rm_contains(ctx : SigDepCtx, sp : Span, tag : Int64) -> Bool {
+  if ctx.resolved_methods.entries.length() == 0 {
+    return false
+  }
+  let base = sig_rm_base(ctx, sp)
+  base >= 0L && ctx.resolved_methods.entries.contains(base | tag)
 }
 
 ///|
@@ -899,7 +939,7 @@ fn sig_writable_strs(
 
 ///|
 fn sig_dep_ctx_new(
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   has_tc : Bool,
   cb_prefix : String,
   cur_fn_key : String,
@@ -907,6 +947,8 @@ fn sig_dep_ctx_new(
 ) -> SigDepCtx {
   SigDepCtx::{
     resolved_methods: resolved_methods,
+    last_rm_file: "",
+    last_rm_fid: -2,
     has_tc: has_tc,
     extra_fdeps: [],
     cb_counter: 0,
@@ -973,6 +1015,8 @@ fn sig_dep_ctx_child_for_cb(
 ) -> SigDepCtx {
   SigDepCtx::{
     resolved_methods: parent.resolved_methods,
+    last_rm_file: parent.last_rm_file,
+    last_rm_fid: parent.last_rm_fid,
     has_tc: parent.has_tc,
     extra_fdeps: parent.extra_fdeps,
     cb_counter: 0,
@@ -1708,7 +1752,7 @@ fn sig_is_ctor_call(
   ctx : SigDepCtx,
 ) -> Bool {
   if ctx.has_tc {
-    return ctx.resolved_methods.contains("ctor:" + span_key(sp))
+    return sig_rm_contains(ctx, sp, RM_TAG_CTOR)
   }
   match callee {
     EIdent(cname, _) =>
@@ -2749,7 +2793,7 @@ fn sig_collect_ret_expr_targets(
 fn sig_scan_isolated_workstack(
   root_stmts : Array[Stmt],
   candidates : Map[String, Bool],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
 ) -> Unit {
   let e_stack : Array[Expr] = []
   let e_clo : Array[Bool] = []
@@ -2790,7 +2834,7 @@ fn sig_scan_isolated_workstack(
           let allow_recv = if !in_closure {
             match recv {
               EIdent(_, _) =>
-                match resolved_methods.get(span_key(sp)) {
+                match rm_get(resolved_methods, sp, RM_TAG_BARE) {
                   Some(rk) => starts_with_str(rk, "@field::")
                   None => false
                 }
@@ -3092,7 +3136,7 @@ fn sig_scan_isolated_workstack(
 fn sig_collect_isolated_struct_locals(
   stmts : Array[Stmt],
   param_idx : Map[String, Int],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
 ) -> Map[String, Bool] {
   let candidates : Map[String, Bool] = Map([])
   let seen_decl : Map[String, Bool] = Map([])
@@ -4065,10 +4109,10 @@ fn sig_extract_callable_targets(
             let mut add_pkg_ret = false
             let mut stop_after_pkg = false
             if ctx.has_tc {
-              if ctx.resolved_methods.contains("call_pkg:" + span_key(sp)) {
+              if sig_rm_contains(ctx, sp, RM_TAG_CALL_PKG) {
                 add_pkg_ret = true
                 stop_after_pkg = true
-              } else if ctx.resolved_methods.contains("call_nonlocal:" + span_key(sp)) {
+              } else if sig_rm_contains(ctx, sp, RM_TAG_CALL_NONLOCAL) {
                 return false
               }
             } else {
@@ -4281,7 +4325,7 @@ fn sig_extract_callable_targets(
       false
     }
     EMethodCall(recv, mname, _args, sp) => {
-      match ctx.resolved_methods.get(span_key(sp)) {
+      match sig_rm_get(ctx, sp, RM_TAG_BARE) {
         Some(rk) =>
           if starts_with_str(rk, "@field::") {
             let mut field_tf_key = mname
@@ -5153,7 +5197,7 @@ fn sig_collect_expr_deps(
         }
       }
       EStructLit(sname, spread_opt, fields, sp) => {
-        let st_name = match ctx.resolved_methods.get("st:" + span_key(sp)) {
+        let st_name = match sig_rm_get(ctx, sp, RM_TAG_ST) {
           Some(rn) => rn
           None => sname
         }
@@ -5244,10 +5288,10 @@ fn sig_collect_expr_deps(
         match callee {
           EIdent(cname, _) => {
             let tc_pkg_call = ctx.has_tc &&
-              ctx.resolved_methods.contains("call_pkg:" + span_key(sp))
+              sig_rm_contains(ctx, sp, RM_TAG_CALL_PKG)
             let tc_nonlocal_builtin = ctx.has_tc &&
               !tc_pkg_call &&
-              ctx.resolved_methods.contains("call_nonlocal:" + span_key(sp))
+              sig_rm_contains(ctx, sp, RM_TAG_CALL_NONLOCAL)
             let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, cname)
             if tc_pkg_call {
               has_known_target = true
@@ -5434,7 +5478,7 @@ fn sig_collect_expr_deps(
       EMethodCall(recv, mname, args, sp) => {
         let mut is_field_call = false
         let mut field_tf_key = mname
-        let target = match ctx.resolved_methods.get(span_key(sp)) {
+        let target = match sig_rm_get(ctx, sp, RM_TAG_BARE) {
           Some(rk) =>
             if starts_with_str(rk, "@field::") {
               is_field_call = true
@@ -5454,7 +5498,7 @@ fn sig_collect_expr_deps(
           None => "." + mname
         }
         let is_builtin_ro = is_field_call || ((mname == "length" || mname == "is_empty" || mname == "get" || mname == "contains") &&
-          match ctx.resolved_methods.get(span_key(sp)) {
+          match sig_rm_get(ctx, sp, RM_TAG_BARE) {
             None => false
             Some(rk) => starts_with_str(rk, "__builtin__::")
           })
@@ -6778,7 +6822,7 @@ fn sig_collect_stmts_deps_impl(
               _ => false
             }
             if !is_isolated_write {
-              let tf_key = match ctx.resolved_methods.get("fw:" + span_key(lsp)) {
+              let tf_key = match sig_rm_get(ctx, lsp, RM_TAG_FW) {
                 Some(sname) => sname + "." + fname
                 None => fname
               }
@@ -7249,7 +7293,7 @@ fn sig_emit_fn_dep_line(
   sb : StringBuilder,
   fn_key : String,
   fd : FnDecl,
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   has_tc : Bool,
 ) -> Unit {
   let bound : Map[String, Int] = Map([])
@@ -7395,7 +7439,7 @@ fn sig_emit_fn_dep_line(
 fn sig_emit_const_decl_entries(
   sb : StringBuilder,
   cd : ConstDecl,
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   has_tc : Bool,
 ) -> Unit {
   sb.write_string(format_const_sig(cd))
@@ -7508,7 +7552,7 @@ fn sig_emit_const_decl_entries(
       sb.write_string("#falias " + cd.name + "|" + qual + "::" + mem + "\n")
     }
     EStructLit(sname, spread_opt, sfields, sp) => {
-      let st_name = match resolved_methods.get("st:" + span_key(sp)) {
+      let st_name = match rm_get(resolved_methods, sp, RM_TAG_ST) {
         Some(rn) => rn
         None => sname
       }
@@ -8654,7 +8698,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
 
 fn emit_file_sig_entries_impl(
   f : SourceFile,
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   has_tc : Bool,
 ) -> String {
   let sb = StringBuilder()
@@ -8722,7 +8766,7 @@ fn emit_file_sig_entries_impl(
 /// with optional type-resolved instance method call targets (`span_key -> "Type::method"`).
 pub fn emit_file_sig_entries_resolved(
   f : SourceFile,
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
 ) -> String {
   emit_file_sig_entries_impl(f, resolved_methods, true)
 }
@@ -8731,7 +8775,7 @@ pub fn emit_file_sig_entries_resolved(
 /// Emit canonical per-file declaration signatures (one per line, no header)
 /// for incremental unit-level CAS hashing without re-parsing unchanged files.
 pub fn emit_file_sig_entries(f : SourceFile) -> String {
-  emit_file_sig_entries_impl(f, Map([]), false)
+  emit_file_sig_entries_impl(f, resolved_method_map_empty(), false)
 }
 
 ///|
@@ -16828,7 +16872,7 @@ fn sig_demand_scan_fn_idx(
   fn_decl_arr : Array[FnDecl],
   visited_fn : Array[Bool],
   fn_sig_cache : Array[String],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   bfs_lines : Array[String],
   scanned_ref : Array[Int],
   fdef_all_active_fns : Map[String, Bool],
@@ -16910,7 +16954,7 @@ fn sig_demand_activate_key(
   fn_decl_arr : Array[FnDecl],
   visited_fn : Array[Bool],
   fn_sig_cache : Array[String],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   bfs_lines : Array[String],
   scanned_ref : Array[Int],
   fdef_all_active_fns : Map[String, Bool],
@@ -17041,7 +17085,7 @@ fn sig_demand_enqueue_tok(
   fn_decl_arr : Array[FnDecl],
   visited_fn : Array[Bool],
   fn_sig_cache : Array[String],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   bfs_lines : Array[String],
   scanned_ref : Array[Int],
   fallback_ref : Array[String],
@@ -17116,7 +17160,7 @@ fn sig_demand_enqueue_call_desc(
   fn_decl_arr : Array[FnDecl],
   visited_fn : Array[Bool],
   fn_sig_cache : Array[String],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   bfs_lines : Array[String],
   scanned_ref : Array[Int],
   fallback_ref : Array[String],
@@ -17429,7 +17473,7 @@ fn sig_demand_enqueue_fwd_edges(
   fn_decl_arr : Array[FnDecl],
   visited_fn : Array[Bool],
   fn_sig_cache : Array[String],
-  resolved_methods : Map[String, String],
+  resolved_methods : ResolvedMethodMap,
   bfs_lines : Array[String],
   scanned_ref : Array[Int],
   fallback_ref : Array[String],

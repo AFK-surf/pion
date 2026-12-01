@@ -387,7 +387,7 @@ fn check_field_assign_target(
           let mut fi = 0
           while fi < sinfo.field_names.length() {
             if sinfo.field_names[fi] == fname {
-              tc.resolved_method_calls.set("fw:" + span_key(lsp), sname)
+              rm_set(tc.resolved_method_calls, lsp, RM_TAG_FW, sname)
               if has_qual_sep(sname) &&
                 !env.in_default_arg &&
                 fi < sinfo.field_privs.length() &&
@@ -745,33 +745,37 @@ pub struct TypeChecker {
   expansive_defs : Map[String, Bool]
   expansive_params : Map[String, Bool]
   eq_uses : Array[EqUse]
-  /// `span_key` of a method call on a `TParam` with trait bounds -> canonical bound trait name.
-  resolved_trait_methods : Map[String, String]
+  /// Shared compact Int64 encoder for `(Span, tag)` side-table keys.
+  span_idx : SpanIndex
+  /// `span_idx` of a method call on a `TParam` with trait bounds -> canonical bound trait name.
+  resolved_trait_methods : Map[Int64, String]
   /// Dedup keys of machine-applicable edits already attached.
   edit_keys : Map[String, Bool]
-  /// `span_key` of an unannotated `let x = []` / `Map([])` -> the collection
-  /// type inferred for it (read by codegen, which shares this checker).
-  let_infer : Map[String, Ty]
-  /// `span_key` of a shift `EBinary("<<" | ">>", ...)` -> inferred RHS shift-count type.
-  shift_rhs_infer : Map[String, Ty]
-  /// `span_key` of a closure expression -> its inferred `TFn(params, ret)` type.
-  closure_infer : Map[String, Ty]
-  /// `span_key` of a leading-dot `.Variant` expression -> canonical enum name.
-  dot_variant_resolve : Map[String, String]
-  /// `span_key`s of such `let`s whose element type is still unknown.
-  infer_pending : Map[String, Bool]
+  /// `span_idx | LI_TAG_*` of an unannotated `let` / inferred expression -> inferred type
+  /// (read by codegen, which shares this checker).
+  let_infer : Map[Int64, Ty]
+  /// `span_key(sp) + "#targs:" + fn_name` for generic calls with named/default arguments.
+  let_infer_targs : Map[String, Ty]
+  /// `span_idx` of a shift `EBinary("<<" | ">>", ...)` -> inferred RHS shift-count type.
+  shift_rhs_infer : Map[Int64, Ty]
+  /// `span_idx` of a closure expression -> its inferred `TFn(params, ret)` type.
+  closure_infer : Map[Int64, Ty]
+  /// `span_idx` of a leading-dot `.Variant` expression -> canonical enum name.
+  dot_variant_resolve : Map[Int64, String]
+  /// `span_idx`s of such `let`s whose element type is still unknown.
+  infer_pending : Map[Int64, Bool]
   /// Initializer expressions of pending generic `let` bindings for deferred
   /// relay refinement (`tc_refine_fn_values`) once concrete type args are known.
-  infer_pending_inits : Map[String, Expr]
-  /// Span keys of unannotated closure parameters whose inferred type contains
+  infer_pending_inits : Map[Int64, Expr]
+  /// `span_idx` keys of unannotated closure parameters whose inferred type contains
   /// unresolved `TError` holes and may be refined from body usages.
-  closure_param_refine : Map[String, Ty]
+  closure_param_refine : Map[Int64, Ty]
   /// Generic calls that left one or more type parameters unbound at check time;
   /// verified fail-closed after all deferred refinements complete.
   pending_gcalls : Array[PendingGCall]
-  /// Span key of an `EIdent` currently allowed to read an `infer_pending`
-  /// binding without a concrete expected type (method or index receiver only).
-  mut allow_pending_ident_span : String
+  /// `span_idx` key (`-1L` when none) of an `EIdent` currently allowed to read an
+  /// `infer_pending` binding without a concrete expected type (method or index receiver only).
+  mut allow_pending_ident_span : Int64
   /// Argument types of the `push` / `set` just checked on a collection with an
   /// unknown element type (consumed by the enclosing method call).
   infer_hit : Array[Ty]
@@ -787,9 +791,9 @@ pub struct TypeChecker {
   /// `span_key(call span)` -> for each resolved parameter slot, the index of
   /// the written argument that fills it (-1: default value / implicit `None`).
   call_arg_order : Map[String, Array[Int]]
-  /// `span_key(method-call span)` of every `recv.m(...)` whose method takes
+  /// `span_idx(method-call span)` of every `recv.m(...)` whose method takes
   /// `mut self` (codegen passes `recv` as an in-out place).
-  mut_recv_calls : Map[String, Bool]
+  mut_recv_calls : Map[Int64, Bool]
   /// True only during `pionc query analyze`: records `call_targets` for every
   /// function/method/closure and captures for every `EClosure`.
   record_analyze : Bool
@@ -797,12 +801,12 @@ pub struct TypeChecker {
   analyze_closure_captures : Map[String, Array[AnalyzeCapture]]
   /// `span_key(call span) + "#" + raw_arg_index` -> `#into` conversion for that argument.
   call_into_convs : Map[String, IntoConv]
-  /// `span_key(ETry span)` -> `#into` error conversion for `?`.
-  try_into_convs : Map[String, IntoConv]
-  /// `span_key(EMethodCall span)` -> exact `"RecvType::method"` when receiver is concrete.
-  resolved_method_calls : Map[String, String]
-  /// `span_key(ECall/EMethodCall span)` -> true when the call statically diverges (`-> Never` or uninhabited unconstrained `TParam`).
-  never_calls : Map[String, Bool]
+  /// `span_idx(ETry span)` -> `#into` error conversion for `?`.
+  try_into_convs : Map[Int64, IntoConv]
+  /// `span_idx(EMethodCall span) | RM_TAG_*` -> exact resolved symbol (`RecvType::method`, ctor, st, fw, pat_const, etc.).
+  resolved_method_calls : ResolvedMethodMap
+  /// `span_idx(ECall/EMethodCall span)` -> true when the call statically diverges (`-> Never` or uninhabited unconstrained `TParam`).
+  never_calls : Map[Int64, Bool]
   /// True while checking a callee's expanded default argument at a call site.
   mut in_default_arg_expansion : Bool
   /// True while checking an imported callee's expanded default argument (canonical pkg names must not be hijacked by caller aliases).
@@ -826,8 +830,8 @@ pub struct TypeChecker {
   qt_bindings : Map[String, QtBindRec]
   /// Nesting depth of active generic-callback two-pass closure checks that may retry.
   mut closure_retry_depth : Int
-  /// Memoized outer capture names per closure `span_key`.
-  closure_capture_names : Map[String, Array[String]]
+  /// Memoized outer capture names per closure `span_idx`.
+  closure_capture_names : Map[Int64, Array[String]]
   /// Checked closure result cache keyed by `span_key + "\n" + signature/capture fingerprint`.
   closure_check_cache : Map[String, ClosureCheckCacheEntry]
   /// Lazily built set of private/generic method & impl method names for cross-package inlining.
@@ -1667,7 +1671,7 @@ fn qualify_imported_pat(ipkg : ImportedPkg, pat : Pattern) -> Pattern {
         i = i + 1
       }
       if !explicit_ctor && subs.length() == 0 {
-        match ipkg.tc.resolved_method_calls.get("pat_const:" + span_key(sp)) {
+        match rm_get(ipkg.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) {
           Some(ckey) =>
             if has_qual_sep(ckey) {
               let qp = split_qual_name(ckey)
@@ -1806,10 +1810,10 @@ fn qualify_imported_expr(
             ipkg.tc.extern_fns.contains(cname) ||
             is_pkg_const_fn
           if has_pkg_callable &&
-            (ipkg.tc.resolved_method_calls.contains("call_pkg:" + span_key(sp)) ||
+            (rm_contains(ipkg.tc.resolved_method_calls, sp, RM_TAG_CALL_PKG) ||
               !str_arr_contains(bound, cname)) {
             EPath("@canon:" + ipkg.name, cname, csp)
-          } else if ipkg.tc.resolved_method_calls.contains("ctor:" + span_key(sp)) &&
+          } else if rm_contains(ipkg.tc.resolved_method_calls, sp, RM_TAG_CTOR) &&
             cname != "Some" &&
             cname != "Ok" &&
             cname != "Err" &&
@@ -2757,18 +2761,315 @@ fn tc_find_diag(tc : TypeChecker, code : String, sp : Span) -> Int {
 }
 
 ///|
+/// Compact Int64 encoder for `(Span, tag)` side-table keys:
+///   bit 62 = 0 (inline): bits 45..61 = file_id (<131072), 23..44 = line (<4194304),
+///                        bits 4..22 = col (<524288), bits 0..3 = tag (0..15).
+///   bit 62 = 1 (overflow): bits 4..61 = interned overflow_id, bits 0..3 = tag.
+/// Bit 63 is always 0, so `-1L` is reserved as the read-only miss sentinel.
+pub struct SpanIndex {
+  file_ids : Map[String, Int]
+  mut last_file : String
+  mut last_fid : Int
+  overflow_ids : Map[String, Int]
+}
+
+///|
+pub fn span_index_new() -> SpanIndex {
+  SpanIndex::{
+    file_ids: Map([]),
+    last_file: "",
+    last_fid: -1,
+    overflow_ids: Map([]),
+  }
+}
+
+///|
+pub struct ResolvedMethodMap {
+  idx : SpanIndex
+  entries : Map[Int64, String]
+}
+
+///|
+pub fn resolved_method_map_new(idx : SpanIndex) -> ResolvedMethodMap {
+  ResolvedMethodMap::{ idx: idx, entries: Map([]) }
+}
+
+///|
+pub fn resolved_method_map_empty() -> ResolvedMethodMap {
+  ResolvedMethodMap::{ idx: span_index_new(), entries: Map([]) }
+}
+
+///|
+pub let RM_TAG_BARE : Int64 = 0L
+
+///|
+pub let RM_TAG_CTOR : Int64 = 1L
+
+///|
+pub let RM_TAG_CALL_PKG : Int64 = 2L
+
+///|
+pub let RM_TAG_CALL_NONLOCAL : Int64 = 3L
+
+///|
+pub let RM_TAG_ST : Int64 = 4L
+
+///|
+pub let RM_TAG_FW : Int64 = 5L
+
+///|
+pub let RM_TAG_PAT_CONST : Int64 = 6L
+
+///|
+pub let LI_TAG_BARE : Int64 = 0L
+
+///|
+pub let LI_TAG_MAP : Int64 = 1L
+
+///|
+pub let LI_TAG_GCALL : Int64 = 2L
+
+///|
+pub let LI_TAG_GCALL_ERR : Int64 = 3L
+
+///|
+pub let LI_TAG_GMETH : Int64 = 4L
+
+///|
+pub let LI_TAG_FNREF : Int64 = 5L
+
+///|
+pub let LI_TAG_FNVAL : Int64 = 6L
+
+///|
+pub let LI_TAG_ARR_ELEM : Int64 = 7L
+
+///|
+pub let LI_TAG_IF_TY : Int64 = 8L
+
+///|
+pub let LI_TAG_MATCH_TY : Int64 = 9L
+
+///|
+pub let LI_TAG_EQ_OP : Int64 = 10L
+
+///|
+pub let LI_TAG_IDX_OBJ : Int64 = 11L
+
+///|
+let SPAN_IDX_OVERFLOW_BIT : Int64 = 4611686018427387904L
+
+///|
+fn span_idx_pack_base(fid : Int, line : Int, col : Int) -> Int64 {
+  (fid.to_int64() << 45) | (line.to_int64() << 23) | (col.to_int64() << 4)
+}
+
+///|
+pub fn span_idx_intern_base(idx : SpanIndex, sp : Span) -> Int64 {
+  let fid = if idx.last_fid >= 0 && physical_equal(sp.file, idx.last_file) {
+    idx.last_fid
+  } else {
+    match idx.file_ids.get(sp.file) {
+      Some(id) => {
+        idx.last_file = sp.file
+        idx.last_fid = id
+        id
+      }
+      None => {
+        let id = idx.file_ids.length()
+        idx.file_ids.set(sp.file, id)
+        idx.last_file = sp.file
+        idx.last_fid = id
+        id
+      }
+    }
+  }
+  if fid < 131072 && sp.line >= 0 && sp.line < 4194304 && sp.col >= 0 && sp.col < 524288 {
+    span_idx_pack_base(fid, sp.line, sp.col)
+  } else {
+    let sk = span_key(sp)
+    let oid = match idx.overflow_ids.get(sk) {
+      Some(id) => id
+      None => {
+        let id = idx.overflow_ids.length()
+        idx.overflow_ids.set(sk, id)
+        id
+      }
+    }
+    SPAN_IDX_OVERFLOW_BIT | (oid.to_int64() << 4)
+  }
+}
+
+///|
+/// Read-only lookup safe on frozen imported `TypeChecker`s shared across threads.
+pub fn span_idx_lookup_base(idx : SpanIndex, sp : Span) -> Int64 {
+  if idx.file_ids.length() == 0 {
+    return -1L
+  }
+  let fid = if idx.last_fid >= 0 && physical_equal(sp.file, idx.last_file) {
+    idx.last_fid
+  } else {
+    match idx.file_ids.get(sp.file) {
+      Some(id) => id
+      None => return -1L
+    }
+  }
+  if fid < 131072 && sp.line >= 0 && sp.line < 4194304 && sp.col >= 0 && sp.col < 524288 {
+    span_idx_pack_base(fid, sp.line, sp.col)
+  } else if idx.overflow_ids.length() == 0 {
+    -1L
+  } else {
+    match idx.overflow_ids.get(span_key(sp)) {
+      Some(oid) => SPAN_IDX_OVERFLOW_BIT | (oid.to_int64() << 4)
+      None => -1L
+    }
+  }
+}
+
+///|
+/// Read-only lookup given a caller-cached `file_id` (`-1` means file absent).
+pub fn span_idx_lookup_fid_base(idx : SpanIndex, fid : Int, sp : Span) -> Int64 {
+  if fid < 0 {
+    return -1L
+  }
+  if fid < 131072 && sp.line >= 0 && sp.line < 4194304 && sp.col >= 0 && sp.col < 524288 {
+    span_idx_pack_base(fid, sp.line, sp.col)
+  } else if idx.overflow_ids.length() == 0 {
+    -1L
+  } else {
+    match idx.overflow_ids.get(span_key(sp)) {
+      Some(oid) => SPAN_IDX_OVERFLOW_BIT | (oid.to_int64() << 4)
+      None => -1L
+    }
+  }
+}
+
+///|
+pub fn rm_set(rm : ResolvedMethodMap, sp : Span, tag : Int64, v : String) -> Unit {
+  rm.entries.set(span_idx_intern_base(rm.idx, sp) | tag, v)
+}
+
+///|
+pub fn rm_get(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Option[String] {
+  if rm.entries.length() == 0 {
+    return None
+  }
+  let base = span_idx_lookup_base(rm.idx, sp)
+  if base < 0L { None } else { rm.entries.get(base | tag) }
+}
+
+///|
+pub fn rm_contains(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Bool {
+  if rm.entries.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(rm.idx, sp)
+  base >= 0L && rm.entries.contains(base | tag)
+}
+
+///|
+pub fn rm_get_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Option[String] {
+  if base < 0L || rm.entries.length() == 0 {
+    None
+  } else {
+    rm.entries.get(base | tag)
+  }
+}
+
+///|
+pub fn rm_contains_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Bool {
+  base >= 0L && rm.entries.length() > 0 && rm.entries.contains(base | tag)
+}
+
+///|
+fn tc_let_infer_set(tc : TypeChecker, sp : Span, tag : Int64, ty : Ty) -> Unit {
+  tc.let_infer.set(span_idx_intern_base(tc.span_idx, sp) | tag, ty)
+}
+
+///|
+pub fn tc_let_infer_get(tc : TypeChecker, sp : Span, tag : Int64) -> Option[Ty] {
+  if tc.let_infer.length() == 0 {
+    return None
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { None } else { tc.let_infer.get(base | tag) }
+}
+
+///|
+pub fn tc_let_infer_contains(tc : TypeChecker, sp : Span, tag : Int64) -> Bool {
+  if tc.let_infer.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.let_infer.contains(base | tag)
+}
+
+///|
+pub fn tc_mut_recv_contains(tc : TypeChecker, sp : Span) -> Bool {
+  if tc.mut_recv_calls.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.mut_recv_calls.contains(base)
+}
+
+///|
+pub fn tc_closure_infer_get(tc : TypeChecker, sp : Span) -> Option[Ty] {
+  if tc.closure_infer.length() == 0 {
+    return None
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { None } else { tc.closure_infer.get(base) }
+}
+
+///|
+pub fn tc_try_into_get(tc : TypeChecker, sp : Span) -> Option[IntoConv] {
+  if tc.try_into_convs.length() == 0 {
+    return None
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { None } else { tc.try_into_convs.get(base) }
+}
+
+///|
+pub fn tc_try_into_contains(tc : TypeChecker, sp : Span) -> Bool {
+  if tc.try_into_convs.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.try_into_convs.contains(base)
+}
+
+///|
+pub fn tc_dot_variant_get(tc : TypeChecker, sp : Span) -> Option[String] {
+  if tc.dot_variant_resolve.length() == 0 {
+    return None
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { None } else { tc.dot_variant_resolve.get(base) }
+}
+
+///|
+pub fn tc_is_never_call(tc : TypeChecker, sp : Span) -> Bool {
+  if tc.never_calls.length() == 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.never_calls.contains(base)
+}
+
+///|
 pub fn span_key(sp : Span) -> String {
   sp.file + ":" + sp.line.to_string() + ":" + sp.col.to_string()
 }
 
 ///|
 fn tc_is_infer_pending(tc : TypeChecker, sp : Span) -> Bool {
-  tc.infer_pending.length() > 0 && sp.line > 0 && tc.infer_pending.contains(span_key(sp))
-}
-
-///|
-fn tc_is_never_call(tc : TypeChecker, sp : Span) -> Bool {
-  tc.never_calls.length() > 0 && tc.never_calls.contains(span_key(sp))
+  if tc.infer_pending.length() == 0 || sp.line <= 0 {
+    return false
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  base >= 0L && tc.infer_pending.contains(base)
 }
 
 ///|
@@ -8870,7 +9171,7 @@ fn pat_matrix_specialize(
     } else if kind == 2 {
       match cell {
         PVariant(pat_enum, vn, sub, _, sp2) =>
-          if !tc.resolved_method_calls.contains("pat_const:" + span_key(sp2)) {
+          if !rm_contains(tc.resolved_method_calls, sp2, RM_TAG_PAT_CONST) {
             let pat_ok = if pat_enum == "" || want_enum == "" {
               true
             } else {
@@ -9302,7 +9603,7 @@ fn check_match_exhaustiveness(
               while i < unguarded.length() {
                 match unguarded[i] {
                   PVariant(_, vn, sub, _, sp2) =>
-                    if !tc.resolved_method_calls.contains("pat_const:" + span_key(sp2)) &&
+                    if !rm_contains(tc.resolved_method_calls, sp2, RM_TAG_PAT_CONST) &&
                       vn == v.name &&
                       sub.length() == 0 {
                       hit = true
@@ -9319,7 +9620,7 @@ fn check_match_exhaustiveness(
               while i < unguarded.length() {
                 match unguarded[i] {
                   PVariant(_, vn, sub, _, sp2) =>
-                    if !tc.resolved_method_calls.contains("pat_const:" + span_key(sp2)) &&
+                    if !rm_contains(tc.resolved_method_calls, sp2, RM_TAG_PAT_CONST) &&
                       vn == v.name &&
                       sub.length() == 1 {
                       subs.push(sub[0])
@@ -9341,7 +9642,7 @@ fn check_match_exhaustiveness(
               while i < unguarded.length() {
                 match unguarded[i] {
                   PVariant(_, vn, sub, _, sp2) =>
-                    if !tc.resolved_method_calls.contains("pat_const:" + span_key(sp2)) &&
+                    if !rm_contains(tc.resolved_method_calls, sp2, RM_TAG_PAT_CONST) &&
                       vn == v.name &&
                       sub.length() == nf {
                       subs.push(PTuple(sub, sp2))
@@ -9790,7 +10091,7 @@ fn bind_pattern(
                     const_pat_fix,
                   )
                 } else {
-                  tc.resolved_method_calls.set("pat_const:" + span_key(sp), canon_key)
+                  rm_set(tc.resolved_method_calls, sp, RM_TAG_PAT_CONST, canon_key)
                 }
                 return
               }
@@ -9862,7 +10163,7 @@ fn bind_pattern(
                         const_pat_fix,
                       )
                     } else {
-                      tc.resolved_method_calls.set("pat_const:" + span_key(sp), canon_key)
+                      rm_set(tc.resolved_method_calls, sp, RM_TAG_PAT_CONST, canon_key)
                     }
                 }
               None =>
@@ -10010,7 +10311,7 @@ fn check_stmts_ex(
   env.in_bench_top = false
   let mut i = 0
   let mut last_ty = TUnit
-  let pending_keys : Array[String] = []
+  let pending_keys : Array[Int64] = []
   let pending_lets : Array[Stmt] = []
   while i < stmts.length() {
     let is_last = i == stmts.length() - 1
@@ -10028,9 +10329,12 @@ fn check_stmts_ex(
           env.in_bench_top = false
           let hint = infer_let_hint(tc, env, stmts, i, name, expected, tail_used)
           last_ty = check_let(tc, env, name, is_mut, TyMissing(tsp), init, sp, hint)
-          if tc.infer_pending.length() > 0 && tc.infer_pending.contains(span_key(sp)) {
-            pending_keys.push(span_key(sp))
-            pending_lets.push(stmts[i])
+          if tc.infer_pending.length() > 0 {
+            let pk = span_idx_lookup_base(tc.span_idx, sp)
+            if pk >= 0L && tc.infer_pending.contains(pk) {
+              pending_keys.push(pk)
+              pending_lets.push(stmts[i])
+            }
           }
         } else {
           env.in_bench_top = is_bench_top_list
@@ -10093,7 +10397,7 @@ fn check_map_init(
   let t = check_map_init_ty(tc, env, args, expected, sp)
   if args.length() == 1 {
     // Codegen picks the runtime map from this type.
-    tc.let_infer.set(span_key(sp) + "#map", t)
+    tc_let_infer_set(tc, sp, LI_TAG_MAP, t)
   }
   t
 }
@@ -10356,7 +10660,7 @@ fn tc_subst_has_unbound(type_params : Array[String], subst : Map[String, Ty]) ->
 fn tc_mark_gcall_err(tc : TypeChecker, e : Expr) -> Unit {
   match e {
     ECall(_, _, sp) | EMethodCall(_, _, _, sp) =>
-      tc.let_infer.set(span_key(sp) + "#gcall_err", TError)
+      tc_let_infer_set(tc, sp, LI_TAG_GCALL_ERR, TError)
     EBlock(stmts, _) =>
       if stmts.length() > 0 {
         match stmts[stmts.length() - 1] {
@@ -10392,9 +10696,9 @@ fn resolve_pending_gcalls(tc : TypeChecker) -> Unit {
   let mut i = 0
   while i < tc.pending_gcalls.length() {
     let pg = tc.pending_gcalls[i]
-    let sk = span_key(pg.span)
-    if !tc.let_infer.contains(sk + "#gcall_err") {
-      match tc.let_infer.get(sk + "#gcall") {
+    let sk = span_idx_intern_base(tc.span_idx, pg.span)
+    if !tc.let_infer.contains(sk | LI_TAG_GCALL_ERR) {
+      match tc.let_infer.get(sk | LI_TAG_GCALL) {
         Some(TTuple(targs)) => {
           let missing : Array[String] = []
           let mut k = 0
@@ -10416,7 +10720,7 @@ fn resolve_pending_gcalls(tc : TypeChecker) -> Unit {
             k = k + 1
           }
           if missing.length() > 0 {
-            tc.let_infer.set(sk + "#gcall_err", TError)
+            tc.let_infer.set(sk | LI_TAG_GCALL_ERR, TError)
             let mstr = join_strs(missing, ", ")
             tc_err(
               tc,
@@ -11266,8 +11570,8 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
   while i >= 0 {
     match env.scopes[i].get(name) {
       Some(b) => {
-        let key = span_key(b.decl_span)
-        if b.decl_span.line > 0 && tc.infer_pending.contains(key) {
+        let key = span_idx_lookup_base(tc.span_idx, b.decl_span)
+        if b.decl_span.line > 0 && key >= 0L && tc.infer_pending.contains(key) {
           tc.infer_pending.remove(key)
           tc.let_infer.set(key, new_ty)
           env.scopes[i].set(name, VarBinding::{
@@ -11350,7 +11654,7 @@ fn check_is_scrut(
   match scrut {
     EIdent(oname, osp) =>
       if infer_opt_pending(tc, env, oname) && pat_is_pending_opt_tag_check(pat) {
-        tc.allow_pending_ident_span = span_key(osp)
+        tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
       }
     _ => ()
   }
@@ -11398,8 +11702,8 @@ fn infer_non_indexable_pending(
 fn infer_clear_pending_for_err(tc : TypeChecker, env : Env, name : String) -> Unit {
   match env_lookup(env, name) {
     Some(b) => {
-      let dk = span_key(b.decl_span)
-      tc.infer_pending.remove(dk)
+      let dk = span_idx_lookup_base(tc.span_idx, b.decl_span)
+      if dk >= 0L { tc.infer_pending.remove(dk) }
       match tc.infer_pending_inits.get(dk) {
         Some(init_expr) => {
           tc.infer_pending_inits.remove(dk)
@@ -11946,9 +12250,9 @@ fn check_let(
         let kind = infer_empty_kind(init)
         if kind != 0 {
           if !ty_has_unresolved(final_ty) {
-            tc.let_infer.set(span_key(sp), final_ty)
+            tc_let_infer_set(tc, sp, LI_TAG_BARE, final_ty)
           } else {
-            tc.infer_pending.set(span_key(sp), true)
+            tc.infer_pending.set(span_idx_intern_base(tc.span_idx, sp), true)
             final_ty = if kind == 2 {
               TMap(TError, TError)
             } else if kind == 3 {
@@ -11960,13 +12264,14 @@ fn check_let(
             }
           }
         } else if !init_had_err && ty_is_pending_generic(final_ty) {
-          tc.infer_pending.set(span_key(sp), true)
-          tc.infer_pending_inits.set(span_key(sp), init)
+          let pk = span_idx_intern_base(tc.span_idx, sp)
+          tc.infer_pending.set(pk, true)
+          tc.infer_pending_inits.set(pk, init)
         } else {
           match hint {
             Some(_) =>
               if !init_had_err && !ty_has_unresolved(final_ty) {
-                tc.let_infer.set(span_key(sp), final_ty)
+                tc_let_infer_set(tc, sp, LI_TAG_BARE, final_ty)
               }
             None => ()
           }
@@ -12616,7 +12921,7 @@ fn check_stmt(
                 )
               } else if is_pending {
                 infer_refine_binding(tc, env, name, rty)
-                let dk = span_key(b.decl_span)
+                let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
                 if tc.infer_pending.contains(dk) {
                   tc.infer_pending.remove(dk)
                   match tc.infer_pending_inits.get(dk) {
@@ -12692,7 +12997,7 @@ fn check_stmt(
           if infer_map_pending(tc, env, mname) {
             match env_lookup(env, mname) {
               Some(b) => {
-                let dk = span_key(b.decl_span)
+                let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
                 tc.infer_pending.remove(dk)
                 match tc.infer_pending_inits.get(dk) {
                   Some(init_expr) => {
@@ -12740,7 +13045,7 @@ fn check_stmt(
           if infer_arr_pending(tc, env, aname) {
             match env_lookup(env, aname) {
               Some(b) => {
-                let dk = span_key(b.decl_span)
+                let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
                 tc.infer_pending.remove(dk)
                 match tc.infer_pending_inits.get(dk) {
                   Some(init_expr) => {
@@ -12798,7 +13103,7 @@ fn check_stmt(
                               )
                               let _ = check_expr(tc, env, rhs, None)
                             } else {
-                              tc.resolved_method_calls.set("fw:" + span_key(lsp), st_name)
+                              rm_set(tc.resolved_method_calls, lsp, RM_TAG_FW, st_name)
                               if has_qual_sep(st_name) &&
                                 !env.in_default_arg &&
                                 found_fi < sinfo.field_privs.length() &&
@@ -12880,7 +13185,7 @@ fn check_stmt(
                                   )
                                 }
                               } else {
-                                let dk = span_key(b.decl_span)
+                                let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
                                 tc.infer_pending.remove(dk)
                                 match tc.infer_pending_inits.get(dk) {
                                   Some(init_expr) => {
@@ -12949,7 +13254,7 @@ fn check_stmt(
             EIdent(oname, osp) =>
               if infer_non_indexable_pending(tc, env, oname, true) {
                 non_idx_pending_name = oname
-                tc.allow_pending_ident_span = span_key(osp)
+                tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
               }
             _ => ()
           }
@@ -13119,7 +13424,7 @@ fn check_stmt(
             EIdent(oname, osp) =>
               if infer_non_indexable_pending(tc, env, oname, true) {
                 non_idx_pending_name = oname
-                tc.allow_pending_ident_span = span_key(osp)
+                tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
               }
             _ => ()
           }
@@ -13646,7 +13951,7 @@ fn check_variant_ctor(
   sp : Span,
 ) -> Ty {
   if sp.line > 0 {
-    tc.resolved_method_calls.set("ctor:" + span_key(sp), "1")
+    rm_set(tc.resolved_method_calls, sp, RM_TAG_CTOR, "1")
   }
   if enum_name == "Option" || (enum_name == "" && (vname == "Some" || vname == "None")) {
     if vname != "Some" && vname != "None" {
@@ -16108,7 +16413,7 @@ fn tc_record_named_targs(
     }
     i = i + 1
   }
-  tc.let_infer.set(span_key(sp) + "#targs:" + fd.name, TTuple(targs))
+  tc.let_infer_targs.set(span_key(sp) + "#targs:" + fd.name, TTuple(targs))
 }
 
 ///|
@@ -16198,7 +16503,7 @@ fn tc_fn_value_ty(
   }
   // This occurrence resolved to the generic fn (not a local of that name):
   // only marked occurrences are refined once their call's types are final.
-  tc.let_infer.set(span_key(sp) + "#fnref", TUnit)
+  tc_let_infer_set(tc, sp, LI_TAG_FNREF, TUnit)
   match expected {
     Some(TFn(eps, _)) =>
       if eps.length() == ptys.length() {
@@ -16271,7 +16576,7 @@ fn tc_inst_fn_value(
   // A default argument is checked against the callee's own type params:
   // codegen instantiates it per call from the expected type instead.
   if !env.in_default_arg {
-    tc.let_infer.set(span_key(sp) + "#fnval", ty)
+    tc_let_infer_set(tc, sp, LI_TAG_FNVAL, ty)
   }
   TcFnValInst::{ ty: ty, bound: bound }
 }
@@ -16470,7 +16775,7 @@ fn tc_refine_fn_values(
   exp : Ty,
   label : String,
 ) -> Unit {
-  let fnref = match tc.let_infer.get(span_key(expr_span(e)) + "#fnref") {
+  let fnref = match tc_let_infer_get(tc, expr_span(e), LI_TAG_FNREF) {
     Some(_) => tc_generic_fn_ref(tc, env, e)
     None => None
   }
@@ -16486,7 +16791,7 @@ fn tc_refine_fn_values(
             let already : Array[String] = []
             let merged : Map[String, Ty] = Map([])
             unify_tparams(fn_ty, exp, merged)
-            match tc.let_infer.get(span_key(sp) + "#fnval") {
+            match tc_let_infer_get(tc, sp, LI_TAG_FNVAL) {
               Some(prev) => {
                 let ps : Map[String, Ty] = Map([])
                 unify_tparams(fn_ty, prev, ps)
@@ -16557,7 +16862,7 @@ fn tc_refine_fn_values(
       match exp {
         TArray(et) | TFixedArray(et) | TImmArray(et) => {
           if !ty_has_unresolved(et) && !ty_contains_never(et) {
-            tc.let_infer.set(span_key(asp) + "#arr_elem", et)
+            tc_let_infer_set(tc, asp, LI_TAG_ARR_ELEM, et)
           }
           let mut i = 0
           while i < es.length() {
@@ -16628,7 +16933,7 @@ fn tc_refine_fn_values(
       }
       // A generic call relaying a value (`pass(id)`, `keep(Holder::{ f: id })`):
       // its result has type `exp`, which fixes more of its type params.
-      match tc.let_infer.get(span_key(call_sp) + "#gcall") {
+      match tc_let_infer_get(tc, call_sp, LI_TAG_GCALL) {
         Some(_) => {
           let callee_fi : Option[FnInfo] = match callee {
             EIdent(n, _) =>
@@ -16648,7 +16953,7 @@ fn tc_refine_fn_values(
       }
     }
     EMethodCall(_, mname, args, call_sp) =>
-      match tc.let_infer.get(span_key(call_sp) + "#gmeth") {
+      match tc_let_infer_get(tc, call_sp, LI_TAG_GMETH) {
         Some(TStruct(sname, _)) =>
           match tc.methods.get(sname + "::" + mname) {
             Some(mi) => tc_refine_relay(tc, env, mi, 1, args, exp, call_sp, label)
@@ -16662,7 +16967,7 @@ fn tc_refine_fn_values(
       match else_opt {
         Some(el) => {
           if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
-            tc.let_infer.set(span_key(isp) + "#if_ty", exp)
+            tc_let_infer_set(tc, isp, LI_TAG_IF_TY, exp)
           }
           tc_refine_fn_values(tc, env, el, exp, label)
         }
@@ -16671,7 +16976,7 @@ fn tc_refine_fn_values(
     }
     EMatch(_, arms, msp) => {
       if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
-        tc.let_infer.set(span_key(msp) + "#match_ty", exp)
+        tc_let_infer_set(tc, msp, LI_TAG_MATCH_TY, exp)
       }
       let mut i = 0
       while i < arms.length() {
@@ -16704,7 +17009,7 @@ fn tc_refine_relay(
   if tps.length() == 0 {
     return
   }
-  let key = span_key(call_sp) + "#gcall"
+  let key = span_idx_intern_base(tc.span_idx, call_sp) | LI_TAG_GCALL
   let cs : Map[String, Ty] = Map([])
   match tc.let_infer.get(key) {
     Some(TTuple(targs)) => {
@@ -16787,7 +17092,7 @@ fn tc_record_gcall(tc : TypeChecker, fd : FnDecl, subst : Map[String, Ty], sp : 
     }
     k = k + 1
   }
-  tc.let_infer.set(span_key(sp) + "#gcall", TTuple(targs))
+  tc_let_infer_set(tc, sp, LI_TAG_GCALL, TTuple(targs))
 }
 
 ///|
@@ -19272,8 +19577,8 @@ fn tc_check_moves_in_expr(
     ECall(callee, args, csp) => {
       let skip_callee = match callee {
         EIdent(_, _) =>
-          tc.resolved_method_calls.contains("call_nonlocal:" + span_key(csp)) ||
-          tc.resolved_method_calls.contains("call_pkg:" + span_key(csp))
+          rm_contains(tc.resolved_method_calls, csp, RM_TAG_CALL_NONLOCAL) ||
+          rm_contains(tc.resolved_method_calls, csp, RM_TAG_CALL_PKG)
         _ => false
       }
       if !skip_callee {
@@ -19284,7 +19589,7 @@ fn tc_check_moves_in_expr(
         tc_check_moves_in_expr(tc, ms, args[i])
         i = i + 1
       }
-      if tc.never_calls.contains(span_key(csp)) {
+      if tc_is_never_call(tc, csp) {
         ms.diverged = true
       }
     }
@@ -19295,7 +19600,7 @@ fn tc_check_moves_in_expr(
         tc_check_moves_in_expr(tc, ms, args[i])
         i = i + 1
       }
-      if tc.never_calls.contains(span_key(msp)) {
+      if tc_is_never_call(tc, msp) {
         ms.diverged = true
       }
     }
@@ -19731,7 +20036,7 @@ fn check_fn_call(
       tc_record_arg_order(tc, env, sp, args, args)
     }
     if fn_statically_diverges(finfo) {
-      tc.never_calls.set(span_key(sp), true)
+      tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
     }
     if tc.record_types {
       qt_record_call(tc, env, sp, "ECall", target, "pkg_fn", [], finfo.param_tys, finfo.ret_ty)
@@ -20130,7 +20435,7 @@ fn check_fn_call(
   tc_record_gcall(tc, finfo.decl, subst, sp)
   let diverges = fn_statically_diverges(finfo)
   if diverges {
-    tc.never_calls.set(span_key(sp), true)
+    tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
   }
   if !diverges && !tc_has_err_since(tc, call_diag_mark) {
     tc_record_pending_gcall(
@@ -22565,10 +22870,10 @@ fn check_method_call(
             false,
           )
           tc_check_type_bounds(tc, env, minfo.decl, subst, sp, minfo.is_imported)
-          tc.resolved_method_calls.set(span_key(sp), sname + "::" + method_name)
+          rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, sname + "::" + method_name)
           let mdiverges = fn_statically_diverges(minfo)
           if mdiverges {
-            tc.never_calls.set(span_key(sp), true)
+            tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
           }
           let mtarget = tc_qualify_local_name(tc, sname) + "::" + method_name
           tc_check_verify_callee(tc, env, minfo.decl, mtarget, sp)
@@ -22580,7 +22885,7 @@ fn check_method_call(
           tc_push_eq_uses(tc, env, minfo.decl, key, subst, sp)
           if minfo.decl.type_params.length() > 0 {
             tc_record_gcall(tc, minfo.decl, subst, sp)
-            tc.let_infer.set(span_key(sp) + "#gmeth", TStruct(sname, []))
+            tc_let_infer_set(tc, sp, LI_TAG_GMETH, TStruct(sname, []))
             if !mdiverges && !tc_has_err_since(tc, call_diag_mark) {
               tc_record_pending_gcall(
                 tc,
@@ -22713,10 +23018,10 @@ fn check_method_call(
                         ai = ai + 1
                       }
                       match rty {
-                        TNever => tc.never_calls.set(span_key(sp), true)
+                        TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                         _ => ()
                       }
-                      tc.resolved_method_calls.set(span_key(sp), "@field::" + sname + "::" + method_name)
+                      rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, "@field::" + sname + "::" + method_name)
                       if tc.record_types {
                         qt_record_call(tc, env, sp, "EMethodCall", sname + "." + method_name, "closure_field", [], ptys, rty)
                       }
@@ -22791,7 +23096,7 @@ fn check_method_call(
                 ai = ai + 1
               }
               match tm.ret_ty {
-                TNever => tc.never_calls.set(span_key(sp), true)
+                TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                 _ => ()
               }
               if tc.record_types {
@@ -22865,7 +23170,7 @@ fn check_method_call(
                       ai = ai + 1
                     }
                     tc.resolved_trait_methods.set(
-                      span_key(sp),
+                      span_idx_intern_base(tc.span_idx, sp),
                       canon_trait_name(tc, bound_traits[bi]),
                     )
                     if env.in_verify || tc.record_analyze {
@@ -22876,7 +23181,7 @@ fn check_method_call(
                     }
                     let subst_rt = subst_ty(tm.ret_ty, self_subst)
                     match subst_rt {
-                      TNever => tc.never_calls.set(span_key(sp), true)
+                      TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                       _ => ()
                     }
                     if tc.record_types {
@@ -22953,9 +23258,9 @@ fn check_method_call(
         }
         i = i + 1
       }
-      tc.resolved_method_calls.set(span_key(sp), ty_base_name(recv_ty) + "::" + method_name)
+      rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ty_base_name(recv_ty) + "::" + method_name)
       if fn_statically_diverges(minfo) {
-        tc.never_calls.set(span_key(sp), true)
+        tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
       }
       tc_check_verify_callee(tc, env, minfo.decl, itarget, sp)
       if env.in_verify || tc.record_analyze {
@@ -23023,7 +23328,7 @@ fn check_binary_combine(
       }
       match op_ty {
         TError | TNever => ()
-        _ => tc.let_infer.set(span_key(sp) + "#eq_op", op_ty)
+        _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, op_ty)
       }
       if env.fn_key != "" && env.type_params.length() > 0 && (ty_has_tparam(lty) || ty_has_tparam(rty)) {
         let tps : Array[String] = []
@@ -23323,7 +23628,7 @@ fn check_binary_chain(
       if op == "<<" || op == ">>" {
         match rty {
           TError => ()
-          _ => tc.shift_rhs_infer.set(span_key(sp), rty)
+          _ => tc.shift_rhs_infer.set(span_idx_intern_base(tc.span_idx, sp), rty)
         }
       }
       cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
@@ -23503,7 +23808,7 @@ fn closure_cached_capture_names(
   params : Array[Param],
   body : Array[Stmt],
 ) -> Array[String] {
-  let sk = span_key(sp)
+  let sk = span_idx_intern_base(tc.span_idx, sp)
   match tc.closure_capture_names.get(sk) {
     Some(names) => names
     None => {
@@ -23600,7 +23905,7 @@ fn closure_build_cache_key(
           return None
         }
         if b.is_param && b.decl_span.line > 0 {
-          match tc.closure_param_refine.get(span_key(b.decl_span)) {
+          match (if tc.closure_param_refine.length() == 0 { None } else { tc.closure_param_refine.get(span_idx_lookup_base(tc.span_idx, b.decl_span)) }) {
             Some(rty) =>
               if ty_has_unresolved(rty) {
                 return None
@@ -23665,7 +23970,7 @@ fn closure_replay_cache_entry(
     tc.op_keys.push(entry.op_keys[ki])
     ki = ki + 1
   }
-  tc.closure_infer.set(span_key(sp), entry.clo_ty)
+  tc.closure_infer.set(span_idx_intern_base(tc.span_idx, sp), entry.clo_ty)
   entry.clo_ty
 }
 
@@ -24027,8 +24332,8 @@ fn check_expr_inner(
                 }
               None => ()
             }
-            if span_key(sp) != tc.allow_pending_ident_span {
-              let dk = span_key(b.decl_span)
+            if tc.allow_pending_ident_span < 0L || span_idx_lookup_base(tc.span_idx, sp) != tc.allow_pending_ident_span {
+              let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
               tc.infer_pending.remove(dk)
               match tc.infer_pending_inits.get(dk) {
                 Some(init_expr) => {
@@ -24052,8 +24357,8 @@ fn check_expr_inner(
               qt_add_pending_ref(tc, b.decl_span, span_key(sp) + "#EIdent")
             }
           }
-          if b.is_param && b.decl_span.line > 0 {
-            let rk = span_key(b.decl_span)
+          if tc.closure_param_refine.length() > 0 && b.is_param && b.decl_span.line > 0 {
+            let rk = span_idx_lookup_base(tc.span_idx, b.decl_span)
             match tc.closure_param_refine.get(rk) {
               Some(cur_ty) =>
                 if ty_has_unresolved(cur_ty) {
@@ -24344,7 +24649,7 @@ fn check_expr_inner(
                 }
                 return TError
               }
-              tc.dot_variant_resolve.set(span_key(sp), ename)
+              tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), ename)
               if tc.record_analyze {
                 tc.call_targets.set(
                   span_key(sp),
@@ -24442,7 +24747,7 @@ fn check_expr_inner(
                 "write `.None` with no arguments",
               )
             }
-            tc.dot_variant_resolve.set(span_key(sp), "Option")
+            tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Option")
             TOption(inner)
           } else if vname == "Some" {
             if args.length() != 1 {
@@ -24455,10 +24760,10 @@ fn check_expr_inner(
                 args.length().to_string() + " args",
                 "write `.Some(value)`",
               )
-              tc.dot_variant_resolve.set(span_key(sp), "Option")
+              tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Option")
               return TOption(inner)
             }
-            tc.dot_variant_resolve.set(span_key(sp), "Option")
+            tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Option")
             let aty = check_expr(tc, env, args[0], Some(inner))
             if !ty_compat(inner, aty) {
               tc_err(
@@ -24496,10 +24801,10 @@ fn check_expr_inner(
                 args.length().to_string() + " args",
                 "write `.Ok(value)`",
               )
-              tc.dot_variant_resolve.set(span_key(sp), "Result")
+              tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
               return TResult(ok_t, err_t)
             }
-            tc.dot_variant_resolve.set(span_key(sp), "Result")
+            tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
             let aty = check_expr(tc, env, args[0], Some(ok_t))
             if !ty_compat(ok_t, aty) {
               tc_err(
@@ -24524,10 +24829,10 @@ fn check_expr_inner(
                 args.length().to_string() + " args",
                 "write `.Err(error)`",
               )
-              tc.dot_variant_resolve.set(span_key(sp), "Result")
+              tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
               return TResult(ok_t, err_t)
             }
-            tc.dot_variant_resolve.set(span_key(sp), "Result")
+            tc.dot_variant_resolve.set(span_idx_intern_base(tc.span_idx, sp), "Result")
             let aty = check_expr(tc, env, args[0], Some(err_t))
             if !ty_compat(err_t, aty) {
               tc_err(
@@ -24665,7 +24970,7 @@ fn check_expr_inner(
             // Invariant: generic bodies and default_exprs are checked under unsubstituted
             // `TParam`s before monomorphization, so a call-site span has identical
             // local-vs-nonlocal resolution across all contexts.
-            tc.resolved_method_calls.set("call_nonlocal:" + span_key(sp), name)
+            rm_set(tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL, name)
           }
           let has_const_fn = match tc.consts.get(name) {
             Some(TFn(_, _)) => true
@@ -25232,7 +25537,7 @@ fn check_expr_inner(
             }
             match op_ty {
               TError | TNever => ()
-              _ => tc.let_infer.set(span_key(sp) + "#eq_op", op_ty)
+              _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, op_ty)
             }
             if !ty_compat(ta, tb) {
               tc_err(
@@ -25344,7 +25649,7 @@ fn check_expr_inner(
               let _ = check_expr(tc, env, args[i], None)
               i = i + 1
             }
-            tc.never_calls.set(span_key(sp), true)
+            tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
             return TNever
           }
           }
@@ -25372,8 +25677,8 @@ fn check_expr_inner(
                   // `TError` holes (tracked in `tc.closure_param_refine`) is refined in
                   // place from the concrete argument types and the expected result type
                   // of a direct call, e.g. `rt.fork(fn(k) { k(Exit::Succeeded(())) })`.
-                  let refine_key : Option[String] = if b.is_param && b.decl_span.line > 0 {
-                    let rk = span_key(b.decl_span)
+                  let refine_key : Option[Int64] = if tc.closure_param_refine.length() > 0 && b.is_param && b.decl_span.line > 0 {
+                    let rk = span_idx_lookup_base(tc.span_idx, b.decl_span)
                     match tc.closure_param_refine.get(rk) {
                       Some(cur_ty) => if ty_has_unresolved(cur_ty) { Some(rk) } else { None }
                       None => None
@@ -25479,7 +25784,7 @@ fn check_expr_inner(
                     None => ()
                   }
                   match cur_rty {
-                    TNever => tc.never_calls.set(span_key(sp), true)
+                    TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                     _ => ()
                   }
                   if tc.record_types {
@@ -25495,7 +25800,7 @@ fn check_expr_inner(
           if !tc.in_imported_default_arg {
             match tc.consts.get(name) {
               Some(TFn(ptys, rty)) => {
-                tc.resolved_method_calls.set("call_pkg:" + span_key(sp), name)
+                rm_set(tc.resolved_method_calls, sp, RM_TAG_CALL_PKG, name)
                 if args.length() != ptys.length() {
                   tc_err(
                     tc,
@@ -25534,7 +25839,7 @@ fn check_expr_inner(
                   i = i + 1
                 }
                 match rty {
-                  TNever => tc.never_calls.set(span_key(sp), true)
+                  TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                   _ => ()
                 }
                 if tc.record_types {
@@ -25554,7 +25859,7 @@ fn check_expr_inner(
           if !tc.in_imported_default_arg {
             match tc.fns.get(name) {
               Some(finfo) => {
-                tc.resolved_method_calls.set("call_pkg:" + span_key(sp), name)
+                rm_set(tc.resolved_method_calls, sp, RM_TAG_CALL_PKG, name)
                 return check_fn_call(
                   tc,
                   env,
@@ -25569,7 +25874,7 @@ fn check_expr_inner(
             }
             match tc.extern_fns.get(name) {
               Some(einfo) => {
-                tc.resolved_method_calls.set("call_pkg:" + span_key(sp), name)
+                rm_set(tc.resolved_method_calls, sp, RM_TAG_CALL_PKG, name)
                 let etarget = tc_qualify_local_name(tc, name)
                 if tc.record_analyze {
                   tc.call_targets.set(span_key(sp), etarget)
@@ -26385,7 +26690,7 @@ fn check_expr_inner(
                         i = i + 1
                       }
                       match rty {
-                        TNever => tc.never_calls.set(span_key(sp), true)
+                        TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                         _ => ()
                       }
                       if tc.record_types {
@@ -26491,7 +26796,7 @@ fn check_expr_inner(
                 i = i + 1
               }
               match rty {
-                TNever => tc.never_calls.set(span_key(sp), true)
+                TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                 _ => ()
               }
               if tc.record_types {
@@ -26629,16 +26934,16 @@ fn check_expr_inner(
     }
     EMethodCall(obj, method_name, args, sp) => {
       let mut pending_recv_name = ""
-      let mut pending_recv_key = ""
+      let mut pending_recv_key = -1L
       let saved_allow = tc.allow_pending_ident_span
       match obj {
         EIdent(oname, osp) => {
-          tc.allow_pending_ident_span = span_key(osp)
+          tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
           match env_lookup(env, oname) {
             Some(b) =>
               if tc_is_infer_pending(tc, b.decl_span) {
                 pending_recv_name = oname
-                pending_recv_key = span_key(b.decl_span)
+                pending_recv_key = span_idx_intern_base(tc.span_idx, b.decl_span)
               }
             None => ()
           }
@@ -26706,14 +27011,14 @@ fn check_expr_inner(
           }
         }
       }
-      if !tc.resolved_method_calls.contains(span_key(sp)) {
+      if !rm_contains(tc.resolved_method_calls, sp, RM_TAG_BARE) {
         match oty {
           TStruct(_, _) | TEnum(_, _) | TDynTrait(_) | TParam(_) | TError => ()
-          _ => tc.resolved_method_calls.set(span_key(sp), "__builtin__::" + method_name)
+          _ => rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, "__builtin__::" + method_name)
         }
       }
       infer_refine_call(tc, env, obj, oty, method_name)
-      if pending_recv_key != "" && tc.infer_pending.contains(pending_recv_key) {
+      if pending_recv_key >= 0L && tc.infer_pending.contains(pending_recv_key) {
         let is_builtin_collection_query = match oty {
           TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
             args.length() == 0 &&
@@ -26732,7 +27037,7 @@ fn check_expr_inner(
             }
             None => ()
           }
-          tc.let_infer.set(span_key(sp) + "#gcall_err", TError)
+          tc_let_infer_set(tc, sp, LI_TAG_GCALL_ERR, TError)
           if tc.diagnostics.length() == m_err_mark {
             tc_err(
               tc,
@@ -26756,7 +27061,7 @@ fn check_expr_inner(
               if mps.length() > 0 && mps[0].is_mut {
                 recv_mut = true
                 let _ = check_mut_place(tc, env, obj, false)
-                tc.mut_recv_calls.set(span_key(sp), true)
+                tc.mut_recv_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
               }
             None => ()
           }
@@ -26794,10 +27099,10 @@ fn check_expr_inner(
         EIdent(oname, osp) =>
           if infer_arr_pending(tc, env, oname) {
             pending_arr_name = oname
-            tc.allow_pending_ident_span = span_key(osp)
+            tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
           } else if infer_non_indexable_pending(tc, env, oname, false) {
             non_idx_pending_name = oname
-            tc.allow_pending_ident_span = span_key(osp)
+            tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
           }
         _ => ()
       }
@@ -26823,14 +27128,14 @@ fn check_expr_inner(
           Some(et) =>
             if !ty_has_unresolved(et) && !ty_contains_never(et) {
               infer_refine_binding(tc, env, pending_arr_name, TArray(et))
-              tc.let_infer.set(span_key(sp) + "#idx_obj", TArray(et))
+              tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, TArray(et))
               return et
             }
           None => ()
         }
         match env_lookup(env, pending_arr_name) {
           Some(b) => {
-            let dk = span_key(b.decl_span)
+            let dk = span_idx_intern_base(tc.span_idx, b.decl_span)
             tc.infer_pending.remove(dk)
             match tc.infer_pending_inits.get(dk) {
               Some(init_expr) => {
@@ -26859,7 +27164,7 @@ fn check_expr_inner(
           TError
         }
         TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
-          tc.let_infer.set(span_key(sp) + "#idx_obj", oty)
+          tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
           let ity = check_expr(tc, env, idx, Some(TInt))
           if !ty_compat(TInt, ity) {
             tc_err(
@@ -26890,12 +27195,12 @@ fn check_expr_inner(
           vty
         }
         TString | TStrView => {
-          tc.let_infer.set(span_key(sp) + "#idx_obj", oty)
+          tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
           let _ = check_expr(tc, env, idx, Some(TInt))
           TInt
         }
         TBytes | TBytesView => {
-          tc.let_infer.set(span_key(sp) + "#idx_obj", oty)
+          tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
           let _ = check_expr(tc, env, idx, Some(TInt))
           TByte
         }
@@ -26967,7 +27272,7 @@ fn check_expr_inner(
               tc_refine_fn_values(tc, env, elems[k], target_elem, "in array literal")
               k = k + 1
             }
-            tc.let_infer.set(span_key(sp) + "#arr_elem", target_elem)
+            tc_let_infer_set(tc, sp, LI_TAG_ARR_ELEM, target_elem)
           }
         }
         i = i + 1
@@ -27118,7 +27423,7 @@ fn check_expr_inner(
             let qp_p = split_qual_name(resolved_name)
             emit_private_err(tc, sp, "struct", qp_p.prefix, qp_p.name)
           }
-          tc.resolved_method_calls.set("st:" + span_key(sp), resolved_name)
+          rm_set(tc.resolved_method_calls, sp, RM_TAG_ST, resolved_name)
           if has_qual_sep(resolved_name) && !env.in_default_arg && !is_canon_struct {
             let mut has_priv = false
             let mut pi = 0
@@ -27414,7 +27719,7 @@ fn check_expr_inner(
               refined = true
             }
             if refined {
-              tc.let_infer.set(span_key(sp) + "#if_ty", res_if)
+              tc_let_infer_set(tc, sp, LI_TAG_IF_TY, res_if)
             }
           }
           res_if
@@ -27443,7 +27748,7 @@ fn check_expr_inner(
               ai = ai + 1
             }
             if all_tag {
-              tc.allow_pending_ident_span = span_key(osp)
+              tc.allow_pending_ident_span = span_idx_intern_base(tc.span_idx, osp)
             }
           }
         _ => ()
@@ -27520,7 +27825,7 @@ fn check_expr_inner(
                   tc_refine_fn_values(tc, env, arms[rk].body, merged, "in `match` arm")
                   rk = rk + 1
                 }
-                tc.let_infer.set(span_key(sp) + "#match_ty", merged)
+                tc_let_infer_set(tc, sp, LI_TAG_MATCH_TY, merged)
               }
             } else {
               match bty {
@@ -27630,7 +27935,7 @@ fn check_expr_inner(
       env.in_default_expr = false
       env_push(env)
       let refine_param_idxs : Array[Int] = []
-      let refine_param_keys : Array[String] = []
+      let refine_param_keys : Array[Int64] = []
       let mut j = 0
       while j < params.length() {
         let mut pty_def = ptys[j]
@@ -27662,7 +27967,7 @@ fn check_expr_inner(
             _ => false
           }
         if track_refine {
-          let rk = span_key(params[j].span)
+          let rk = span_idx_intern_base(tc.span_idx, params[j].span)
           env_define_param_at(env, params[j].name, pty_def, false, params[j].span)
           tc.closure_param_refine.set(rk, pty_def)
           refine_param_idxs.push(j)
@@ -27828,7 +28133,7 @@ fn check_expr_inner(
         None => eff_body_ty
       }
       let clo_ty = TFn(ptys, final_ret)
-      tc.closure_infer.set(span_key(sp), clo_ty)
+      tc.closure_infer.set(span_idx_intern_base(tc.span_idx, sp), clo_ty)
       match cl_cache_key {
         Some(ck) =>
           // Invariant: `tc.infer_pending` removals only occur in `infer_refine_binding`
@@ -28109,7 +28414,7 @@ fn check_expr_inner(
               if !ty_compat(fn_err_ty, err_ty) {
                 let ir = resolve_into_conversion(tc, env, err_ty, fn_err_ty, sp)
                 match ir.conv {
-                  Some(conv) => tc.try_into_convs.set(span_key(sp), conv)
+                  Some(conv) => tc.try_into_convs.set(span_idx_intern_base(tc.span_idx, sp), conv)
                   None =>
                     if !ir.errored {
                       tc_err(
@@ -28324,6 +28629,7 @@ fn check_package_with_imports_mapped_plan_qt(
     dep_map.set(dep_aliases[dmi], dep_targets[dmi])
     dmi = dmi + 1
   }
+  let span_idx = span_index_new()
   let tc = TypeChecker::{
     pkg_name: pkg.name,
     pkg_root: "",
@@ -28379,9 +28685,11 @@ fn check_package_with_imports_mapped_plan_qt(
     expansive_defs: Map([]),
     expansive_params: Map([]),
     eq_uses: [],
+    span_idx: span_idx,
     resolved_trait_methods: Map([]),
     edit_keys: Map([]),
     let_infer: Map([]),
+    let_infer_targs: Map([]),
     shift_rhs_infer: Map([]),
     closure_infer: Map([]),
     dot_variant_resolve: Map([]),
@@ -28389,7 +28697,7 @@ fn check_package_with_imports_mapped_plan_qt(
     infer_pending_inits: Map([]),
     closure_param_refine: Map([]),
     pending_gcalls: [],
-    allow_pending_ident_span: "",
+    allow_pending_ident_span: -1L,
     infer_hit: [],
     expr_tys: Map([]),
     call_targets: Map([]),
@@ -28400,7 +28708,7 @@ fn check_package_with_imports_mapped_plan_qt(
     analyze_closure_captures: Map([]),
     call_into_convs: Map([]),
     try_into_convs: Map([]),
-    resolved_method_calls: Map([]),
+    resolved_method_calls: resolved_method_map_new(span_idx),
     never_calls: Map([]),
     in_default_arg_expansion: false,
     in_imported_default_arg: false,

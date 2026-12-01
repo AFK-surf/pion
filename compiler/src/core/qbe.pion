@@ -200,6 +200,9 @@ struct QbeCleanupNode {
 ///|
 pub struct QbeGen {
   tc : TypeChecker
+  mut last_sp_tc : TypeChecker
+  mut last_sp_file : String
+  mut last_sp_fid : Int
   release : Bool
   unit_mode : Bool
   target_wasm : Bool
@@ -358,6 +361,8 @@ pub struct QbeGen {
   mut fn_cleanup_nodes : Array[QbeCleanupNode]
   mut fn_allocs : StringBuilder
   mut fn_body : StringBuilder
+  fn_buf_pool_allocs : Array[StringBuilder]
+  fn_buf_pool_body : Array[StringBuilder]
   mut scopes : Array[QbeScope]
   /// Minimum scope index visible to `qbe_lookup_local`; new per-local maps added to `QbeGen` must also be isolated in `qbe_emit_call_arg_def_subst` (`qbe_emit_call_arg_ex`).
   mut loop_breaks : Array[String]
@@ -1718,22 +1723,28 @@ fn qbe_same_arr_pure_expr(cur_tc : TypeChecker, e : Expr) -> Bool {
     | EChar(_, _)
     | EIdent(_, _) => true
     EUnary(op, inner, sp) => {
-      let sk = span_key(sp)
+      let sk = if cur_tc.resolved_trait_methods.length() == 0 && cur_tc.resolved_method_calls.entries.length() == 0 {
+        -1L
+      } else {
+        span_idx_lookup_base(cur_tc.span_idx, sp)
+      }
       (op == "-" || op == "~" || op == "!") &&
-      !cur_tc.resolved_trait_methods.contains(sk) &&
-      !cur_tc.resolved_method_calls.contains(sk) &&
+      !(sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.entries.contains(sk))) &&
       qbe_same_arr_pure_expr(cur_tc, inner)
     }
     EAs(inner, _, _) | EField(inner, _, _) =>
       qbe_same_arr_pure_expr(cur_tc, inner)
     EBinary(op, l, r, sp) => {
-      let sk = span_key(sp)
+      let sk = if cur_tc.resolved_trait_methods.length() == 0 && cur_tc.resolved_method_calls.entries.length() == 0 {
+        -1L
+      } else {
+        span_idx_lookup_base(cur_tc.span_idx, sp)
+      }
       op != "==" &&
       op != "!=" &&
       op != "&&" &&
       op != "||" &&
-      !cur_tc.resolved_trait_methods.contains(sk) &&
-      !cur_tc.resolved_method_calls.contains(sk) &&
+      !(sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.entries.contains(sk))) &&
       qbe_same_arr_pure_expr(cur_tc, l) &&
       qbe_same_arr_pure_expr(cur_tc, r)
     }
@@ -2258,7 +2269,7 @@ fn qbe_scan_expr_canon_unsafe(
     }
     EMethodCall(obj, mname, args, sp) => {
       let mut resolved_user = false
-      match cur_tc.resolved_method_calls.get(span_key(sp)) {
+      match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
         Some(mk) => {
           resolved_user = qbe_canon_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
         }
@@ -2935,34 +2946,71 @@ fn qbe_resolve_type(g : QbeGen, te : TypeExpr) -> Ty {
 }
 
 ///|
+/// Read-only cached `SpanIndex` base lookup on `cur_tc` (safe on frozen imported `TypeChecker`s).
+fn qbe_span_base(g : QbeGen, cur_tc : TypeChecker, sp : Span) -> Int64 {
+  let idx = cur_tc.span_idx
+  if idx.file_ids.length() == 0 {
+    return -1L
+  }
+  let fid = if g.last_sp_fid >= -1 &&
+    physical_equal(cur_tc, g.last_sp_tc) &&
+    physical_equal(sp.file, g.last_sp_file) {
+    g.last_sp_fid
+  } else {
+    let id = match idx.file_ids.get(sp.file) {
+      Some(v) => v
+      None => -1
+    }
+    g.last_sp_tc = cur_tc
+    g.last_sp_file = sp.file
+    g.last_sp_fid = id
+    id
+  }
+  span_idx_lookup_fid_base(idx, fid, sp)
+}
+
+///|
 /// Type the checker inferred for an unannotated empty collection `let`
 /// (`let out = []` + `out.push(..)`), mirroring `qbe_resolve_type`'s package
 /// and type-parameter handling.
-fn qbe_let_infer(g : QbeGen, sp : Span) -> Option[Ty] {
+fn qbe_let_infer_tag(g : QbeGen, sp : Span, tag : Int64) -> Option[Ty] {
   if g.mono_pkg == "" && g.tc.let_infer.length() == 0 {
     return None
   }
-  let key = span_key(sp)
   let raw = if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
         if ipkg.tc.let_infer.length() == 0 {
           None
         } else {
-          match ipkg.tc.let_infer.get(key) {
-            Some(t) => Some(qualify_imported_ty(ipkg.name, t))
-            None => None
+          let base = qbe_span_base(g, ipkg.tc, sp)
+          if base < 0L {
+            None
+          } else {
+            match ipkg.tc.let_infer.get(base | tag) {
+              Some(t) => Some(qualify_imported_ty(ipkg.name, t))
+              None => None
+            }
           }
         }
-      None => g.tc.let_infer.get(key)
+      None => {
+        let base = qbe_span_base(g, g.tc, sp)
+        if base < 0L { None } else { g.tc.let_infer.get(base | tag) }
+      }
     }
   } else {
-    g.tc.let_infer.get(key)
+    let base = qbe_span_base(g, g.tc, sp)
+    if base < 0L { None } else { g.tc.let_infer.get(base | tag) }
   }
   match raw {
     Some(t) => Some(subst_ty(t, g.lexical_type_subst))
     None => None
   }
+}
+
+///|
+fn qbe_let_infer(g : QbeGen, sp : Span) -> Option[Ty] {
+  qbe_let_infer_tag(g, sp, LI_TAG_BARE)
 }
 
 ///|
@@ -2989,25 +3037,46 @@ fn qbe_eq_op_hint(g : QbeGen, sp : Span, rhs : Expr) -> Option[Ty] {
 /// named / default arguments, `#gcall`: final instantiated type arguments of a
 /// generic call, `#arr_elem` / `#if_ty` / `#match_ty`: deferred expression type).
 fn qbe_call_infer(g : QbeGen, sp : Span, tag : String) -> Option[Ty] {
-  if g.mono_pkg == "" && g.tc.let_infer.length() == 0 {
+  if tag == "#eq_op" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_EQ_OP)
+  }
+  if tag == "#gcall" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_GCALL)
+  }
+  if tag == "#arr_elem" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_ARR_ELEM)
+  }
+  if tag == "#if_ty" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_IF_TY)
+  }
+  if tag == "#match_ty" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_MATCH_TY)
+  }
+  if tag == "#fnval" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_FNVAL)
+  }
+  if tag == "#map" {
+    return qbe_let_infer_tag(g, sp, LI_TAG_MAP)
+  }
+  if g.mono_pkg == "" && g.tc.let_infer_targs.length() == 0 {
     return None
   }
   let key = span_key(sp) + tag
   let raw = if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
-        if ipkg.tc.let_infer.length() == 0 {
+        if ipkg.tc.let_infer_targs.length() == 0 {
           None
         } else {
-          match ipkg.tc.let_infer.get(key) {
+          match ipkg.tc.let_infer_targs.get(key) {
             Some(t) => Some(qualify_imported_ty(ipkg.name, t))
             None => None
           }
         }
-      None => g.tc.let_infer.get(key)
+      None => g.tc.let_infer_targs.get(key)
     }
   } else {
-    g.tc.let_infer.get(key)
+    g.tc.let_infer_targs.get(key)
   }
   match raw {
     Some(t) => Some(subst_ty(t, g.lexical_type_subst))
@@ -3094,22 +3163,30 @@ fn qbe_shift_rhs_infer(g : QbeGen, sp : Span) -> Option[Ty] {
   if g.mono_pkg == "" && g.tc.shift_rhs_infer.length() == 0 {
     return None
   }
-  let key = span_key(sp)
   let raw = if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
         if ipkg.tc.shift_rhs_infer.length() == 0 {
           None
         } else {
-          match ipkg.tc.shift_rhs_infer.get(key) {
-            Some(t) => Some(qualify_imported_ty(ipkg.name, t))
-            None => None
+          let key = qbe_span_base(g, ipkg.tc, sp)
+          if key < 0L {
+            None
+          } else {
+            match ipkg.tc.shift_rhs_infer.get(key) {
+              Some(t) => Some(qualify_imported_ty(ipkg.name, t))
+              None => None
+            }
           }
         }
-      None => g.tc.shift_rhs_infer.get(key)
+      None => {
+        let key = qbe_span_base(g, g.tc, sp)
+        if key < 0L { None } else { g.tc.shift_rhs_infer.get(key) }
+      }
     }
   } else {
-    g.tc.shift_rhs_infer.get(key)
+    let key = qbe_span_base(g, g.tc, sp)
+    if key < 0L { None } else { g.tc.shift_rhs_infer.get(key) }
   }
   match raw {
     Some(t) => Some(subst_ty(t, g.lexical_type_subst))
@@ -3199,18 +3276,27 @@ fn qbe_closure_infer(g : QbeGen, sp : Span) -> Option[Ty] {
   if g.mono_pkg == "" && g.tc.closure_infer.length() == 0 {
     return None
   }
-  let key = span_key(sp)
   let raw = if g.mono_pkg != "" {
     match g.tc.imported_pkgs.get(g.mono_pkg) {
-      Some(ipkg) =>
-        match ipkg.tc.closure_infer.get(key) {
-          Some(t) => Some(qualify_imported_ty(ipkg.name, t))
-          None => None
+      Some(ipkg) => {
+        let key = qbe_span_base(g, ipkg.tc, sp)
+        if key < 0L {
+          None
+        } else {
+          match ipkg.tc.closure_infer.get(key) {
+            Some(t) => Some(qualify_imported_ty(ipkg.name, t))
+            None => None
+          }
         }
-      None => g.tc.closure_infer.get(key)
+      }
+      None => {
+        let key = qbe_span_base(g, g.tc, sp)
+        if key < 0L { None } else { g.tc.closure_infer.get(key) }
+      }
     }
   } else {
-    g.tc.closure_infer.get(key)
+    let key = qbe_span_base(g, g.tc, sp)
+    if key < 0L { None } else { g.tc.closure_infer.get(key) }
   }
   match raw {
     Some(t) => Some(subst_ty(t, g.lexical_type_subst))
@@ -4196,7 +4282,7 @@ fn qbe_scan_expr_eq_arith(
       qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, obj, acc)
       qbe_scan_exprs_eq_arith(g, norm_pkg, cur_tc, args, acc)
       let mut resolved = false
-      match cur_tc.resolved_method_calls.get(span_key(sp)) {
+      match rm_get_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_BARE) {
         Some(mk) => resolved = qbe_generic_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
         None => ()
       }
@@ -9989,7 +10075,7 @@ fn qbe_expr_mutates_ident_tc(cur_tc : TypeChecker, e : Expr, name : String) -> B
       false
     }
     EMethodCall(obj, _, args, msp) => {
-      if cur_tc.mut_recv_calls.contains(span_key(msp)) && qbe_mut_place_root(obj) == name {
+      if tc_mut_recv_contains(cur_tc, msp) && qbe_mut_place_root(obj) == name {
         return true
       }
       if qbe_expr_mutates_ident_tc(cur_tc, obj, name) {
@@ -11965,8 +12051,7 @@ fn qbe_no_aliasing_calls_expr(
       if !callee_ok && !g.inline_closures.contains(fname) {
         let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
         let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
-        let sk = span_key(call_sp)
-        if !qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) &&
+        if !qbe_fw_call_has_into_conv(cur_tc, call_sp, args.length()) &&
           !cur_tc.consts.contains(fname) &&
           !cur_tc.extern_fns.contains(fname) {
           match cur_tc.fns.get(fname) {
@@ -12009,8 +12094,7 @@ fn qbe_no_aliasing_calls_expr(
       if !path_ok {
         let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
         let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
-        let sk = span_key(call_sp)
-        if !qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+        if !qbe_fw_call_has_into_conv(cur_tc, call_sp, args.length()) {
           match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
             Some(ipkg) =>
               if !ipkg.tc.consts.contains(mem) && !ipkg.tc.extern_fns.contains(mem) {
@@ -12106,12 +12190,12 @@ fn qbe_no_aliasing_calls_expr(
       }
       let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
       let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
-      let sk = span_key(msp)
-      if cur_tc.resolved_trait_methods.contains(sk) ||
-        qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+      let sk = qbe_span_base(g, cur_tc, msp)
+      if (sk >= 0L && cur_tc.resolved_trait_methods.contains(sk)) ||
+        qbe_fw_call_has_into_conv(cur_tc, msp, args.length()) {
         return false
       }
-      let mut_recv_ok = if cur_tc.mut_recv_calls.contains(sk) {
+      let mut_recv_ok = if sk >= 0L && cur_tc.mut_recv_calls.contains(sk) {
         match obj {
           EIdent(oname, _) => oname != aname
           _ => !qbe_place_has_index(obj)
@@ -12122,7 +12206,7 @@ fn qbe_no_aliasing_calls_expr(
       if !mut_recv_ok {
         return false
       }
-      match cur_tc.resolved_method_calls.get(sk) {
+      match rm_get_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE) {
         Some(mk) =>
           if starts_with_str(mk, "__builtin__::") || starts_with_str(mk, "@field::") {
             false
@@ -12258,7 +12342,7 @@ fn qbe_no_aliasing_calls_expr(
     ETry(inner, sp) => {
       let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
       let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
-      !cur_tc.try_into_convs.contains(span_key(sp)) &&
+      !tc_try_into_contains(cur_tc, sp) &&
       qbe_no_aliasing_calls_expr(g, inner, aname, hints)
     }
     EBinary(op, l, r, _) => {
@@ -15127,10 +15211,11 @@ fn qbe_fw_resolve_method_key(
 }
 
 ///|
-fn qbe_fw_call_has_into_conv(cur_tc : TypeChecker, sk : String, nargs : Int) -> Bool {
+fn qbe_fw_call_has_into_conv(cur_tc : TypeChecker, sp : Span, nargs : Int) -> Bool {
   if cur_tc.call_into_convs.length() == 0 {
     return false
   }
+  let sk = span_key(sp)
   let mut i = 0
   while i < nargs {
     if cur_tc.call_into_convs.contains(sk + "#" + i.to_string()) {
@@ -15258,8 +15343,8 @@ fn qbe_scan_fw_expr(
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
     }
     EUnary(_, inner, sp) => {
-      let sk = span_key(sp)
-      if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
+      let sk = qbe_span_base(g, cur_tc, sp)
+      if sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || rm_contains_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE)) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -15269,7 +15354,7 @@ fn qbe_scan_fw_expr(
     EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ENamedArg(_, _, inner, _) =>
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
     ETry(inner, sp) => {
-      if cur_tc.try_into_convs.contains(span_key(sp)) {
+      if tc_try_into_contains(cur_tc, sp) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -15277,8 +15362,8 @@ fn qbe_scan_fw_expr(
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, inner, bound_names, is_cur_fn, acc)
     }
     EBinary(op, l, r, sp) => {
-      let sk = span_key(sp)
-      if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
+      let sk = qbe_span_base(g, cur_tc, sp)
+      if sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || rm_contains_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE)) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -15288,7 +15373,7 @@ fn qbe_scan_fw_expr(
         !qbe_is_primitive_or_str_lit(r) &&
         qbe_has_any_custom_eq(g) {
         let mut eq_may_custom = true
-        match cur_tc.let_infer.get(sk + "#eq_op") {
+        match (if sk < 0L { None } else { cur_tc.let_infer.get(sk | LI_TAG_EQ_OP) }) {
           Some(raw_eq_ty) => {
             let eq_ty = if norm_pkg != "" {
               qualify_imported_ty(norm_pkg, raw_eq_ty)
@@ -15337,14 +15422,14 @@ fn qbe_scan_fw_expr(
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, r, r_bounds, is_cur_fn, acc)
     }
     EIndex(l, r, sp) => {
-      let sk = span_key(sp)
-      if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
+      let sk = qbe_span_base(g, cur_tc, sp)
+      if sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || rm_contains_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE)) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
       }
       if qbe_has_any_custom_eq(g) {
-        let mut index_safe = match cur_tc.let_infer.get(sk + "#idx_obj") {
+        let mut index_safe = match (if sk < 0L { None } else { cur_tc.let_infer.get(sk | LI_TAG_IDX_OBJ) }) {
           Some(raw_ty) =>
             match raw_ty {
               TArray(_)
@@ -15399,13 +15484,12 @@ fn qbe_scan_fw_expr(
         }
         i = i + 1
       }
-      let sk = span_key(sp)
-      if qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+      if qbe_fw_call_has_into_conv(cur_tc, sp, args.length()) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
       }
-      if cur_tc.resolved_method_calls.contains("ctor:" + sk) {
+      if rm_contains_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_CTOR) {
         return
       }
       match callee {
@@ -15470,8 +15554,8 @@ fn qbe_scan_fw_expr(
       }
     }
     EMethodCall(obj, mname, args, sp) => {
-      let sk = span_key(sp)
-      if cur_tc.mut_recv_calls.contains(sk) {
+      let sk = qbe_span_base(g, cur_tc, sp)
+      if sk >= 0L && cur_tc.mut_recv_calls.contains(sk) {
         qbe_mut_place_fields(obj, acc.fields)
         if qbe_place_has_index(obj) {
           acc.mutates_any_array = true
@@ -15489,13 +15573,13 @@ fn qbe_scan_fw_expr(
         }
         i = i + 1
       }
-      if cur_tc.resolved_trait_methods.contains(sk) ||
-        qbe_fw_call_has_into_conv(cur_tc, sk, args.length()) {
+      if (sk >= 0L && cur_tc.resolved_trait_methods.contains(sk)) ||
+        qbe_fw_call_has_into_conv(cur_tc, sp, args.length()) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
       }
-      match cur_tc.resolved_method_calls.get(sk) {
+      match rm_get_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE) {
         Some(mk) =>
           if starts_with_str(mk, "__builtin__::") {
             if !qbe_is_no_field_write_builtin_method(mname) {
@@ -15660,8 +15744,8 @@ fn qbe_scan_fw_stmt(
       qbe_scan_fw_expr(g, norm_pkg, cur_tc, rhs, bound_names, is_cur_fn, acc)
     }
     SCompoundAssign(_, lhs, rhs, sp) => {
-      let sk = span_key(sp)
-      if cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.contains(sk) {
+      let sk = qbe_span_base(g, cur_tc, sp)
+      if sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || rm_contains_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE)) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -16102,13 +16186,12 @@ fn qbe_method_call_cannot_write_field(
 ) -> Bool {
   let norm_pkg = qbe_norm_mono_pkg(g, g.mono_pkg)
   let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
-  let sk = span_key(sp)
-  if cur_tc.mut_recv_calls.contains(sk) ||
-    cur_tc.resolved_trait_methods.contains(sk) ||
-    qbe_fw_call_has_into_conv(cur_tc, sk, nargs) {
+  let sk = qbe_span_base(g, cur_tc, sp)
+  if (sk >= 0L && (cur_tc.mut_recv_calls.contains(sk) || cur_tc.resolved_trait_methods.contains(sk))) ||
+    qbe_fw_call_has_into_conv(cur_tc, sp, nargs) {
     return false
   }
-  match cur_tc.resolved_method_calls.get(sk) {
+  match rm_get_base(cur_tc.resolved_method_calls, sk, RM_TAG_BARE) {
     Some(mk) =>
       if starts_with_str(mk, "__builtin__::") {
         qbe_is_no_field_write_builtin_method(mname)
@@ -23228,7 +23311,7 @@ fn qbe_resolve_pod_enum_ctor(
           g.tc
         }
         if def_tc.consts.contains(vn) ||
-          !def_tc.resolved_method_calls.contains("ctor:" + span_key(sp)) {
+          !rm_contains(def_tc.resolved_method_calls, sp, RM_TAG_CTOR) {
           return None
         }
       }
@@ -28324,6 +28407,9 @@ fn qbe_new_for_target_name(
 ) -> QbeGen {
   QbeGen::{
     tc: tc,
+    last_sp_tc: tc,
+    last_sp_file: "",
+    last_sp_fid: -2,
     release: release,
     unit_mode: unit_mode,
     target_wasm: target_wasm,
@@ -28486,6 +28572,8 @@ fn qbe_new_for_target_name(
     fn_cleanup_nodes: [],
     fn_allocs: StringBuilder(),
     fn_body: StringBuilder(),
+    fn_buf_pool_allocs: [],
+    fn_buf_pool_body: [],
     scopes: [],
     loop_breaks: [],
     loop_conts: [],
@@ -30611,15 +30699,15 @@ fn qbe_emit_mut_writebacks(g : QbeGen, wbs : Array[QbeMutWb]) -> Unit {
 ///|
 /// `mut_recv_calls` maps of this package and of every imported package
 /// that has any (spans carry their file, so keys never collide).
-fn qbe_mut_recv_keys(g : QbeGen) -> Array[Map[String, Bool]] {
-  let out : Array[Map[String, Bool]] = []
+fn qbe_mut_recv_keys(g : QbeGen) -> Array[TypeChecker] {
+  let out : Array[TypeChecker] = []
   if g.tc.mut_recv_calls.length() > 0 {
-    out.push(g.tc.mut_recv_calls)
+    out.push(g.tc)
   }
   let mut ii = 0
   while ii < g.tc.all_imported_pkg_names.length() {
     match g.tc.all_imported_pkgs.get(g.tc.all_imported_pkg_names[ii]) {
-      Some(ip) => if ip.tc.mut_recv_calls.length() > 0 { out.push(ip.tc.mut_recv_calls) }
+      Some(ip) => if ip.tc.mut_recv_calls.length() > 0 { out.push(ip.tc) }
       None => ()
     }
     ii = ii + 1
@@ -31257,20 +31345,19 @@ fn qbe_call_is_nonlocal(g : QbeGen, sp : Span) -> Bool {
   if sp.line <= 0 {
     return false
   }
-  if g.mono_pkg == "" && g.tc.resolved_method_calls.length() == 0 {
+  if g.mono_pkg == "" && g.tc.resolved_method_calls.entries.length() == 0 {
     return false
   }
-  let k = "call_nonlocal:" + span_key(sp)
   if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
-        if ipkg.tc.resolved_method_calls.contains(k) {
+        if rm_contains_base(ipkg.tc.resolved_method_calls, qbe_span_base(g, ipkg.tc, sp), RM_TAG_CALL_NONLOCAL) {
           return true
         }
       None => ()
     }
   }
-  g.tc.resolved_method_calls.contains(k)
+  rm_contains_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_CALL_NONLOCAL)
 }
 
 ///|
@@ -38729,8 +38816,14 @@ fn qbe_emit_closure_obj(
   g.tco_loop_lbl = ""
   g.lookup_scope_floor = 0
 
-  g.fn_allocs = StringBuilder()
-  g.fn_body = StringBuilder()
+  g.fn_allocs = match g.fn_buf_pool_allocs.pop() {
+    Some(sb) => sb
+    None => StringBuilder()
+  }
+  g.fn_body = match g.fn_buf_pool_body.pop() {
+    Some(sb) => sb
+    None => StringBuilder()
+  }
   g.fn_start_tmp = g.next_tmp
   g.fn_start_lbl = g.next_lbl
   g.fn_inlined_cost = 0
@@ -38901,11 +38994,15 @@ fn qbe_emit_closure_obj(
     }
     hdr.write_string(") {\n@start\n")
   }
-  hdr.write_string(g.fn_allocs.to_string())
-  hdr.write_string(g.fn_body.to_string())
+  hdr.write_builder(g.fn_allocs)
+  hdr.write_builder(g.fn_body)
   hdr.write_string("}\n\n")
   g.extra_fns.push(hdr.to_string())
 
+  g.fn_allocs.reset()
+  g.fn_body.reset()
+  g.fn_buf_pool_allocs.push(g.fn_allocs)
+  g.fn_buf_pool_body.push(g.fn_body)
   g.fn_allocs = saved_allocs
   g.fn_body = saved_body
   g.fn_start_tmp = saved_fn_start_tmp + (g.next_tmp - clo_before_tmp)
@@ -39150,27 +39247,42 @@ fn qbe_emit_str_parse(
 
 ///|
 fn qbe_lookup_expected_trait(g : QbeGen, sp : Span) -> Option[String] {
-  let sk = span_key(sp)
   if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
-        match ipkg.tc.resolved_trait_methods.get(sk) {
-          Some(raw_tr) => {
-            let qtr = if has_qual_sep(raw_tr) {
-              raw_tr
-            } else {
-              ipkg.name + "::" + raw_tr
+        if ipkg.tc.resolved_trait_methods.length() == 0 {
+          None
+        } else {
+          let sk = qbe_span_base(g, ipkg.tc, sp)
+          if sk < 0L {
+            None
+          } else {
+            match ipkg.tc.resolved_trait_methods.get(sk) {
+              Some(raw_tr) => {
+                let qtr = if has_qual_sep(raw_tr) {
+                  raw_tr
+                } else {
+                  ipkg.name + "::" + raw_tr
+                }
+                Some(canon_trait_name(g.tc, qtr))
+              }
+              None => None
             }
-            Some(canon_trait_name(g.tc, qtr))
           }
-          None => None
         }
       None => None
     }
+  } else if g.tc.resolved_trait_methods.length() == 0 {
+    None
   } else {
-    match g.tc.resolved_trait_methods.get(sk) {
-      Some(tr) => Some(canon_trait_name(g.tc, tr))
-      None => None
+    let sk = qbe_span_base(g, g.tc, sp)
+    if sk < 0L {
+      None
+    } else {
+      match g.tc.resolved_trait_methods.get(sk) {
+        Some(tr) => Some(canon_trait_name(g.tc, tr))
+        None => None
+      }
     }
   }
 }
@@ -43989,11 +44101,10 @@ fn qbe_resolve_pat_const_sym(
       None => None
     }
   }
-  let key = "pat_const:" + span_key(sp)
   if g.mono_pkg != "" {
     match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) => {
-        match ipkg.tc.resolved_method_calls.get(key) {
+        match rm_get_base(ipkg.tc.resolved_method_calls, qbe_span_base(g, ipkg.tc, sp), RM_TAG_PAT_CONST) {
           Some(ckey) =>
             if has_qual_sep(ckey) {
               let qp = split_qual_name(ckey)
@@ -44065,7 +44176,7 @@ fn qbe_resolve_pat_const_sym(
       None => return None
     }
   }
-  match g.tc.resolved_method_calls.get(key) {
+  match rm_get_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_PAT_CONST) {
     Some(ckey) =>
       if has_qual_sep(ckey) {
         let qp = split_qual_name(ckey)
@@ -46909,7 +47020,7 @@ fn qbe_probe_expr_ty_with(
       }
     }
     EDotVariant(_, _, sp) =>
-      match g.tc.dot_variant_resolve.get(span_key(sp)) {
+      match tc_dot_variant_get(g.tc, sp) {
         Some(ename) =>
           if ename == "Option" || ename == "Result" {
             None
@@ -46984,11 +47095,11 @@ fn qbe_probe_expr_ty_with(
     }
     EStructLit(sname, spread_opt, _, sp) => {
       let tc_st_opt : Option[String] = if g.mono_pkg == "" {
-        g.tc.resolved_method_calls.get("st:" + span_key(sp))
+        rm_get_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_ST)
       } else {
         match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
           Some(mipkg) =>
-            match mipkg.tc.resolved_method_calls.get("st:" + span_key(sp)) {
+            match rm_get_base(mipkg.tc.resolved_method_calls, qbe_span_base(g, mipkg.tc, sp), RM_TAG_ST) {
               Some(rn) =>
                 Some(if has_qual_sep(rn) { rn } else { g.mono_pkg + "::" + rn })
               None => None
@@ -51382,7 +51493,7 @@ fn qbe_emit_expr_inner(
       qbe_fail_unresolved(g, "qualified_value", qual, mem, id_sp)
     }
     EDotVariant(vname, args, sp) => {
-      let ename = match g.tc.dot_variant_resolve.get(span_key(sp)) {
+      let ename = match tc_dot_variant_get(g.tc, sp) {
         Some(en) => en
         None =>
           match expected {
@@ -53882,11 +53993,11 @@ fn qbe_emit_expr_inner(
         None => None
       }
       let tc_st_opt : Option[String] = if g.mono_pkg == "" {
-        g.tc.resolved_method_calls.get("st:" + span_key(sp))
+        rm_get_base(g.tc.resolved_method_calls, qbe_span_base(g, g.tc, sp), RM_TAG_ST)
       } else {
         match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
           Some(mipkg) =>
-            match mipkg.tc.resolved_method_calls.get("st:" + span_key(sp)) {
+            match rm_get_base(mipkg.tc.resolved_method_calls, qbe_span_base(g, mipkg.tc, sp), RM_TAG_ST) {
               Some(rn) =>
                 Some(if has_qual_sep(rn) { rn } else { g.mono_pkg + "::" + rn })
               None => None
@@ -56268,7 +56379,7 @@ fn qbe_expr_has_any_mut_call(g : QbeGen, e : Expr) -> Bool {
         let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
         let mut resolved_eq = false
         let mut may_c = true
-        match cur_tc.let_infer.get(span_key(bin_sp) + "#eq_op") {
+        match tc_let_infer_get(cur_tc, bin_sp, LI_TAG_EQ_OP) {
           Some(raw_eq_ty) => {
             let eq_ty = if norm_pkg != "" {
               qualify_imported_ty(norm_pkg, raw_eq_ty)
@@ -56686,8 +56797,7 @@ fn qbe_field_base_is_stable_stmts(
 
 ///|
 fn qbe_lookup_try_into_conv(g : QbeGen, sp : Span) -> Option[IntoConv] {
-  let k = span_key(sp)
-  match g.tc.try_into_convs.get(k) {
+  match tc_try_into_get(g.tc, sp) {
     Some(c) => return Some(c)
     None => ()
   }
@@ -56695,7 +56805,7 @@ fn qbe_lookup_try_into_conv(g : QbeGen, sp : Span) -> Option[IntoConv] {
   while ii < g.tc.all_imported_pkg_names.length() {
     match g.tc.all_imported_pkgs.get(g.tc.all_imported_pkg_names[ii]) {
       Some(ip) =>
-        match ip.tc.try_into_convs.get(k) {
+        match tc_try_into_get(ip.tc, sp) {
           Some(c) => return Some(c)
           None => ()
         }
@@ -67695,6 +67805,71 @@ fn qbe_plain_data_byte(c : Int) -> Bool {
 }
 
 ///|
+fn qbe_write_byte_dec(sb : StringBuilder, c : Int) -> Unit {
+  if c >= 100 {
+    let h = c / 100
+    let rem = c - h * 100
+    let t = rem / 10
+    sb.write_char((48 + h).unsafe_to_char())
+    sb.write_char((48 + t).unsafe_to_char())
+    sb.write_char((48 + (rem - t * 10)).unsafe_to_char())
+  } else if c >= 10 {
+    let t = c / 10
+    sb.write_char((48 + t).unsafe_to_char())
+    sb.write_char((48 + (c - t * 10)).unsafe_to_char())
+  } else {
+    sb.write_char((48 + c).unsafe_to_char())
+  }
+}
+
+///|
+fn qbe_str_is_ascii(s : String) -> Bool {
+  let len = s.length()
+  let mut i = 0
+  while i < len {
+    if s.code_unit_at(i) >= 0x80 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn qbe_emit_ascii_bytes_data(sb : StringBuilder, s : String) -> Unit {
+  let len = s.length()
+  let mut i = 0
+  while i < len {
+    sb.write_string("b ")
+    let c = s.code_unit_at(i)
+    if qbe_plain_data_byte(c) && i + 1 < len && qbe_plain_data_byte(s.code_unit_at(i + 1)) {
+      let start = i
+      i = i + 2
+      while i < len && qbe_plain_data_byte(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      sb.write_char('"')
+      sb.write_substring(s, start, i)
+      sb.write_char('"')
+    } else {
+      qbe_write_byte_dec(sb, c)
+      i = i + 1
+    }
+    sb.write_string(", ")
+  }
+  sb.write_string("b 0")
+}
+
+///|
+fn qbe_emit_str_bytes_data(sb : StringBuilder, s : String) -> Unit {
+  if qbe_str_is_ascii(s) {
+    qbe_emit_ascii_bytes_data(sb, s)
+  } else {
+    qbe_emit_bytes_data(sb, str_to_utf8_ints(s))
+  }
+}
+
+///|
 fn qbe_emit_bytes_data(sb : StringBuilder, bytes : Array[Int]) -> Unit {
   let mut i = 0
   while i < bytes.length() {
@@ -67710,7 +67885,7 @@ fn qbe_emit_bytes_data(sb : StringBuilder, bytes : Array[Int]) -> Unit {
       }
       sb.write_char('"')
     } else {
-      sb.write_string(c.to_string())
+      qbe_write_byte_dec(sb, c)
       i = i + 1
     }
     sb.write_string(", ")
@@ -69268,8 +69443,8 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
   match finfo_opt {
     None => ()
     Some(finfo) => {
-      g.fn_allocs = StringBuilder()
-      g.fn_body = StringBuilder()
+      g.fn_allocs.reset()
+      g.fn_body.reset()
       g.fn_start_tmp = g.next_tmp
       g.fn_start_lbl = g.next_lbl
       g.fn_inlined_cost = 0
@@ -69410,8 +69585,8 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
         tpi = tpi + 1
       }
       out.write_string(") {\n@start\n")
-      out.write_string(g.fn_allocs.to_string())
-      out.write_string(g.fn_body.to_string())
+      out.write_builder(g.fn_allocs)
+      out.write_builder(g.fn_body)
       out.write_string("}\n\n")
     }
   }
@@ -69443,8 +69618,8 @@ fn qbe_emit_extern_fn_decl(
       } else {
         einfo.ret_ty
       }
-      g.fn_allocs = StringBuilder()
-      g.fn_body = StringBuilder()
+      g.fn_allocs.reset()
+      g.fn_body.reset()
       g.fn_start_tmp = g.next_tmp
       g.fn_start_lbl = g.next_lbl
       g.fn_inlined_cost = 0
@@ -69594,8 +69769,8 @@ fn qbe_emit_extern_fn_decl(
         pi = pi + 1
       }
       out.write_string(") {\n@start\n")
-      out.write_string(g.fn_allocs.to_string())
-      out.write_string(g.fn_body.to_string())
+      out.write_builder(g.fn_allocs)
+      out.write_builder(g.fn_body)
       out.write_string("}\n\n")
     }
   }
@@ -69615,8 +69790,8 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
       match iinfo.methods.get(md.name) {
         None => ()
         Some(finfo) => {
-          g.fn_allocs = StringBuilder()
-          g.fn_body = StringBuilder()
+          g.fn_allocs.reset()
+          g.fn_body.reset()
           g.fn_start_tmp = g.next_tmp
           g.fn_start_lbl = g.next_lbl
           g.fn_inlined_cost = 0
@@ -69697,8 +69872,8 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
             pi = pi + 1
           }
           out.write_string(") {\n@start\n")
-          out.write_string(g.fn_allocs.to_string())
-          out.write_string(g.fn_body.to_string())
+          out.write_builder(g.fn_allocs)
+          out.write_builder(g.fn_body)
           out.write_string("}\n\n")
         }
       }
@@ -69718,8 +69893,8 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
   }
   let concrete_ret = subst_ty(req.finfo.ret_ty, req.subst)
 
-  g.fn_allocs = StringBuilder()
-  g.fn_body = StringBuilder()
+  g.fn_allocs.reset()
+  g.fn_body.reset()
   g.fn_start_tmp = g.next_tmp
   g.fn_start_lbl = g.next_lbl
   g.fn_inlined_cost = 0
@@ -69805,8 +69980,8 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
     pi = pi + 1
   }
   out.write_string(") {\n@start\n")
-  out.write_string(g.fn_allocs.to_string())
-  out.write_string(g.fn_body.to_string())
+  out.write_builder(g.fn_allocs)
+  out.write_builder(g.fn_body)
   out.write_string("}\n\n")
 }
 
@@ -70671,6 +70846,7 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
 
 ///|
 fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
+  let dummy_span_idx = span_index_new()
   let tc = TypeChecker::{
     pkg_name: pkg.name,
     pkg_root: "",
@@ -70726,9 +70902,11 @@ fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
     expansive_defs: Map([]),
     expansive_params: Map([]),
     eq_uses: [],
+    span_idx: dummy_span_idx,
     resolved_trait_methods: Map([]),
     edit_keys: Map([]),
     let_infer: Map([]),
+    let_infer_targs: Map([]),
     shift_rhs_infer: Map([]),
     closure_infer: Map([]),
     dot_variant_resolve: Map([]),
@@ -70736,7 +70914,7 @@ fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
     infer_pending_inits: Map([]),
     closure_param_refine: Map([]),
     pending_gcalls: [],
-    allow_pending_ident_span: "",
+    allow_pending_ident_span: -1L,
     infer_hit: [],
     expr_tys: Map([]),
     call_targets: Map([]),
@@ -70747,7 +70925,7 @@ fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
     analyze_closure_captures: Map([]),
     call_into_convs: Map([]),
     try_into_convs: Map([]),
-    resolved_method_calls: Map([]),
+    resolved_method_calls: resolved_method_map_new(dummy_span_idx),
     never_calls: Map([]),
     in_default_arg_expansion: false,
     in_imported_default_arg: false,
@@ -71138,8 +71316,8 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let has_init = const_decls.length() > 0 || tc.multi_pkg
   let mut init_consts_code = ""
   if has_init {
-    g.fn_allocs = StringBuilder()
-    g.fn_body = StringBuilder()
+    g.fn_allocs.reset()
+    g.fn_body.reset()
     g.fn_start_tmp = g.next_tmp
     g.fn_start_lbl = g.next_lbl
     g.fn_inlined_cost = 0
@@ -71198,8 +71376,8 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       csb.write_string("function ")
       csb.write_string(body_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_allocs)
+      csb.write_builder(g.fn_body)
       csb.write_string("}\n\n")
       if tc.multi_pkg {
         csb.write_string("export ")
@@ -71218,13 +71396,13 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       csb.write_string("function ")
       csb.write_string(init_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
+      csb.write_builder(g.fn_allocs)
       csb.write_string("    %_ic_done =w loaduw ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n")
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_body)
       csb.write_string("@_ic_ret\n    ret\n}\n\n")
     }
     init_consts_code = csb.to_string()
@@ -71292,13 +71470,19 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let mut si = 0
   while si < g.strings.length() {
     let s = g.strings[si]
-    let bytes = str_to_utf8_ints(s)
     out.write_string("section \".rodata\" data $pion_str_")
     out.write_string(si.to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    out.write_string(bytes.length().to_string())
-    out.write_string(", ")
-    qbe_emit_bytes_data(out, bytes)
+    if qbe_str_is_ascii(s) {
+      out.write_string(s.length().to_string())
+      out.write_string(", ")
+      qbe_emit_ascii_bytes_data(out, s)
+    } else {
+      let bytes = str_to_utf8_ints(s)
+      out.write_string(bytes.length().to_string())
+      out.write_string(", ")
+      qbe_emit_bytes_data(out, bytes)
+    }
     out.write_string(" }\n")
     si = si + 1
   }
@@ -71308,7 +71492,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
     out.write_string("section \".rodata\" data $pion_cstr_")
     out.write_string(csi.to_string())
     out.write_string(" = { ")
-    qbe_emit_bytes_data(out, str_to_utf8_ints(g.cstrings[csi]))
+    qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
     csi = csi + 1
   }
@@ -71348,7 +71532,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   }
 
   out.write_string(init_consts_code)
-  out.write_string(fns_buf.to_string())
+  out.write_builder(fns_buf)
 
   let mut has_main = false
   if is_entry && !no_main {
@@ -71766,8 +71950,8 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     let mut ci = 0
     while ci < const_decls.length() {
       let cd = const_decls[ci]
-      g.fn_allocs = StringBuilder()
-      g.fn_body = StringBuilder()
+      g.fn_allocs.reset()
+      g.fn_body.reset()
       g.fn_start_tmp = g.next_tmp
       g.fn_start_lbl = g.next_lbl
       g.fn_inlined_cost = 0
@@ -71804,8 +71988,8 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       csb.write_string("export function $pion_init_const_")
       csb.write_string(cd.name)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_allocs)
+      csb.write_builder(g.fn_body)
       csb.write_string("}\n\n")
       ci = ci + 1
     }
@@ -71882,13 +72066,19 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   let mut si = 0
   while si < g.strings.length() {
     let s = g.strings[si]
-    let bytes = str_to_utf8_ints(s)
     out.write_string("section \".rodata\" data $pion_str_")
     out.write_string(si.to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    out.write_string(bytes.length().to_string())
-    out.write_string(", ")
-    qbe_emit_bytes_data(out, bytes)
+    if qbe_str_is_ascii(s) {
+      out.write_string(s.length().to_string())
+      out.write_string(", ")
+      qbe_emit_ascii_bytes_data(out, s)
+    } else {
+      let bytes = str_to_utf8_ints(s)
+      out.write_string(bytes.length().to_string())
+      out.write_string(", ")
+      qbe_emit_bytes_data(out, bytes)
+    }
     out.write_string(" }\n")
     si = si + 1
   }
@@ -71898,7 +72088,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     out.write_string("section \".rodata\" data $pion_cstr_")
     out.write_string(csi.to_string())
     out.write_string(" = { ")
-    qbe_emit_bytes_data(out, str_to_utf8_ints(g.cstrings[csi]))
+    qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
     csi = csi + 1
   }
@@ -71972,7 +72162,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       out.write_string("@_ic_ret\n    ret\n}\n\n")
     }
   }
-  out.write_string(fns_buf.to_string())
+  out.write_builder(fns_buf)
 
   if unit_has_main && !no_main {
     match tc.fns.get("main") {
@@ -72182,8 +72372,8 @@ pub fn emit_qbe_test_package_target_release_opts(
   let has_init = const_decls.length() > 0 || tc.multi_pkg
   let mut init_consts_code = ""
   if has_init {
-    g.fn_allocs = StringBuilder()
-    g.fn_body = StringBuilder()
+    g.fn_allocs.reset()
+    g.fn_body.reset()
     g.fn_start_tmp = g.next_tmp
     g.fn_start_lbl = g.next_lbl
     g.fn_inlined_cost = 0
@@ -72242,8 +72432,8 @@ pub fn emit_qbe_test_package_target_release_opts(
       csb.write_string("function ")
       csb.write_string(body_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_allocs)
+      csb.write_builder(g.fn_body)
       csb.write_string("}\n\nfunction ")
       csb.write_string(init_sym)
       csb.write_string("() {\n@start\n    call $pion_once_call(l ")
@@ -72255,13 +72445,13 @@ pub fn emit_qbe_test_package_target_release_opts(
       csb.write_string("function ")
       csb.write_string(init_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
+      csb.write_builder(g.fn_allocs)
       csb.write_string("    %_ic_done =w loaduw ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n")
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_body)
       csb.write_string("@_ic_ret\n    ret\n}\n\n")
     }
     init_consts_code = csb.to_string()
@@ -72302,8 +72492,8 @@ pub fn emit_qbe_test_package_target_release_opts(
   let mut ti = 0
   while ti < test_decls.length() {
     let td = test_decls[ti]
-    g.fn_allocs = StringBuilder()
-    g.fn_body = StringBuilder()
+    g.fn_allocs.reset()
+    g.fn_body.reset()
     g.fn_start_tmp = g.next_tmp
     g.fn_start_lbl = g.next_lbl
     g.fn_inlined_cost = 0
@@ -72321,16 +72511,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     g.cur_ret_abi_ty = TUnit
     g.cur_fn_void = true
     g.block_term = false
-    g.immortal_regs = Map([])
-    g.immortal_slots = Map([])
     g.cur_lbl = "@start"
-    g.hoisted_arr_len = Map([])
-    g.hoisted_arr_dp = Map([])
-    g.hoisted_str_len = Map([])
-    g.hoisted_str_dp = Map([])
-    g.hoisted_bytes_len = Map([])
-    g.hoisted_bytes_dp = Map([])
-    g.inline_closures = Map([])
     g.inline_ret_lbl = ""
     g.inline_ret_tag_slot = ""
     g.inline_ret_err_slot = ""
@@ -72338,27 +72519,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     g.inline_ret_tuple_slots = []
     g.inline_ret_tuple_tys = []
     qbe_reset_tco(g)
-    g.hoisted_fields = Map([])
-    g.block_immut_fields = Map([])
-    g.len_aliases = Map([])
-    g.len_alias_keys = []
-    g.nonneg_vars = Map([])
-    g.u8_range_vars = Map([])
-    g.known_min_len_arrs = Map([])
-    g.known_writable_bytes = Map([])
-    g.bce_safe_indices = Map([])
-    g.bce_safe_exprs = Map([])
-    g.bce_safe_push_arrs = Map([])
-    g.sq_reuse_slot = Map([])
-    g.sq_reuse_state = Map([])
-    g.promoted_fields = Map([])
-    g.promoted_field_tys = Map([])
-    g.promoted_push_len = Map([])
-    g.promoted_push_cap = Map([])
-    g.promoted_push_dp = Map([])
-    g.w_to_l_ext = Map([])
-    g.local_w_to_l_ext = Map([])
-    g.unfrozen_local_arrs = Map([])
+    qbe_reset_fn_state_maps(g)
     let body = qbe_fn_body(g, td.body)
     g.boxed_mut_vars = qbe_collect_boxed_mut_vars(body)
     qbe_scope_push(g)
@@ -72373,8 +72534,8 @@ pub fn emit_qbe_test_package_target_release_opts(
     tests_buf.write_string("function $pion_test_fn_")
     tests_buf.write_string(ti.to_string())
     tests_buf.write_string("() {\n@start\n")
-    tests_buf.write_string(g.fn_allocs.to_string())
-    tests_buf.write_string(g.fn_body.to_string())
+    tests_buf.write_builder(g.fn_allocs)
+    tests_buf.write_builder(g.fn_body)
     tests_buf.write_string("}\n\n")
     ti = ti + 1
   }
@@ -72411,13 +72572,19 @@ pub fn emit_qbe_test_package_target_release_opts(
   let mut si = 0
   while si < g.strings.length() {
     let s = g.strings[si]
-    let bytes = str_to_utf8_ints(s)
     out.write_string("section \".rodata\" data $pion_str_")
     out.write_string(si.to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    out.write_string(bytes.length().to_string())
-    out.write_string(", ")
-    qbe_emit_bytes_data(out, bytes)
+    if qbe_str_is_ascii(s) {
+      out.write_string(s.length().to_string())
+      out.write_string(", ")
+      qbe_emit_ascii_bytes_data(out, s)
+    } else {
+      let bytes = str_to_utf8_ints(s)
+      out.write_string(bytes.length().to_string())
+      out.write_string(", ")
+      qbe_emit_bytes_data(out, bytes)
+    }
     out.write_string(" }\n")
     si = si + 1
   }
@@ -72427,7 +72594,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     out.write_string("section \".rodata\" data $pion_cstr_")
     out.write_string(csi.to_string())
     out.write_string(" = { ")
-    qbe_emit_bytes_data(out, str_to_utf8_ints(g.cstrings[csi]))
+    qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
     csi = csi + 1
   }
@@ -72459,8 +72626,8 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
 
   out.write_string(init_consts_code)
-  out.write_string(fns_buf.to_string())
-  out.write_string(tests_buf.to_string())
+  out.write_builder(fns_buf)
+  out.write_builder(tests_buf)
 
   if test_decls.length() > 0 {
     out.write_string("data $__pion_test_fns = align 8 {\n")
@@ -72687,8 +72854,8 @@ pub fn emit_qbe_benches_target(
   let has_init = const_decls.length() > 0 || tc.multi_pkg
   let mut init_consts_code = ""
   if has_init {
-    g.fn_allocs = StringBuilder()
-    g.fn_body = StringBuilder()
+    g.fn_allocs.reset()
+    g.fn_body.reset()
     g.fn_start_tmp = g.next_tmp
     g.fn_start_lbl = g.next_lbl
     g.fn_inlined_cost = 0
@@ -72747,8 +72914,8 @@ pub fn emit_qbe_benches_target(
       csb.write_string("function ")
       csb.write_string(body_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_allocs)
+      csb.write_builder(g.fn_body)
       csb.write_string("}\n\nfunction ")
       csb.write_string(init_sym)
       csb.write_string("() {\n@start\n    call $pion_once_call(l ")
@@ -72760,13 +72927,13 @@ pub fn emit_qbe_benches_target(
       csb.write_string("function ")
       csb.write_string(init_sym)
       csb.write_string("() {\n@start\n")
-      csb.write_string(g.fn_allocs.to_string())
+      csb.write_builder(g.fn_allocs)
       csb.write_string("    %_ic_done =w loaduw ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n    jnz %_ic_done, @_ic_ret, @_ic_run\n@_ic_run\n    storew 1, ")
       csb.write_string(init_guard_sym)
       csb.write_string("\n")
-      csb.write_string(g.fn_body.to_string())
+      csb.write_builder(g.fn_body)
       csb.write_string("@_ic_ret\n    ret\n}\n\n")
     }
     init_consts_code = csb.to_string()
@@ -72809,8 +72976,8 @@ pub fn emit_qbe_benches_target(
     let td = bench_decls[bi]
     let bsym = "$__pion_bench_run_" + bi.to_string()
     qbe_record_sym(g, bsym, "bench " + td.name, "bench", td.span.file, td.span.line)
-    g.fn_allocs = StringBuilder()
-    g.fn_body = StringBuilder()
+    g.fn_allocs.reset()
+    g.fn_body.reset()
     g.fn_start_tmp = g.next_tmp
     g.fn_start_lbl = g.next_lbl
     g.fn_inlined_cost = 0
@@ -72828,16 +72995,7 @@ pub fn emit_qbe_benches_target(
     g.cur_ret_abi_ty = TInt
     g.cur_fn_void = false
     g.block_term = false
-    g.immortal_regs = Map([])
-    g.immortal_slots = Map([])
     g.cur_lbl = "@start"
-    g.hoisted_arr_len = Map([])
-    g.hoisted_arr_dp = Map([])
-    g.hoisted_str_len = Map([])
-    g.hoisted_str_dp = Map([])
-    g.hoisted_bytes_len = Map([])
-    g.hoisted_bytes_dp = Map([])
-    g.inline_closures = Map([])
     g.inline_ret_lbl = ""
     g.inline_ret_tag_slot = ""
     g.inline_ret_err_slot = ""
@@ -72845,27 +73003,7 @@ pub fn emit_qbe_benches_target(
     g.inline_ret_tuple_slots = []
     g.inline_ret_tuple_tys = []
     qbe_reset_tco(g)
-    g.hoisted_fields = Map([])
-    g.block_immut_fields = Map([])
-    g.len_aliases = Map([])
-    g.len_alias_keys = []
-    g.nonneg_vars = Map([])
-    g.u8_range_vars = Map([])
-    g.known_min_len_arrs = Map([])
-    g.known_writable_bytes = Map([])
-    g.bce_safe_indices = Map([])
-    g.bce_safe_exprs = Map([])
-    g.bce_safe_push_arrs = Map([])
-    g.sq_reuse_slot = Map([])
-    g.sq_reuse_state = Map([])
-    g.promoted_fields = Map([])
-    g.promoted_field_tys = Map([])
-    g.promoted_push_len = Map([])
-    g.promoted_push_cap = Map([])
-    g.promoted_push_dp = Map([])
-    g.w_to_l_ext = Map([])
-    g.local_w_to_l_ext = Map([])
-    g.unfrozen_local_arrs = Map([])
+    qbe_reset_fn_state_maps(g)
     let body = qbe_fn_body(g, td.body)
     g.boxed_mut_vars = qbe_collect_boxed_mut_vars(body)
 
@@ -72901,8 +73039,8 @@ pub fn emit_qbe_benches_target(
     benches_buf.write_string("function w ")
     benches_buf.write_string(bsym)
     benches_buf.write_string("(l %iters, w %prof_win) {\n@start\n")
-    benches_buf.write_string(g.fn_allocs.to_string())
-    benches_buf.write_string(g.fn_body.to_string())
+    benches_buf.write_builder(g.fn_allocs)
+    benches_buf.write_builder(g.fn_body)
     benches_buf.write_string("}\n\n")
     bi = bi + 1
   }
@@ -72950,13 +73088,19 @@ pub fn emit_qbe_benches_target(
   let mut si = 0
   while si < g.strings.length() {
     let s = g.strings[si]
-    let bytes = str_to_utf8_ints(s)
     out.write_string("section \".rodata\" data $pion_str_")
     out.write_string(si.to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    out.write_string(bytes.length().to_string())
-    out.write_string(", ")
-    qbe_emit_bytes_data(out, bytes)
+    if qbe_str_is_ascii(s) {
+      out.write_string(s.length().to_string())
+      out.write_string(", ")
+      qbe_emit_ascii_bytes_data(out, s)
+    } else {
+      let bytes = str_to_utf8_ints(s)
+      out.write_string(bytes.length().to_string())
+      out.write_string(", ")
+      qbe_emit_bytes_data(out, bytes)
+    }
     out.write_string(" }\n")
     si = si + 1
   }
@@ -72966,7 +73110,7 @@ pub fn emit_qbe_benches_target(
     out.write_string("section \".rodata\" data $pion_cstr_")
     out.write_string(csi.to_string())
     out.write_string(" = { ")
-    qbe_emit_bytes_data(out, str_to_utf8_ints(g.cstrings[csi]))
+    qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
     csi = csi + 1
   }
@@ -72998,8 +73142,8 @@ pub fn emit_qbe_benches_target(
   }
 
   out.write_string(init_consts_code)
-  out.write_string(fns_buf.to_string())
-  out.write_string(benches_buf.to_string())
+  out.write_builder(fns_buf)
+  out.write_builder(benches_buf)
 
   out.write_string("export function w $main(w %argc, l %argv) {\n@start\n")
   out.write_string("    %ok_slot =l alloc4 4\n")
