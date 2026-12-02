@@ -290,6 +290,7 @@ pub struct PkgMutationSummary {
   using_value_targets : Map[String, String]
   using_type_targets : Map[String, String]
   pkg_aliases : Map[String, String]
+  import_pkg_paths : Map[String, String]
   type_alias_names : Map[String, Bool]
   type_aliases : Map[String, String]
 }
@@ -337,6 +338,7 @@ pub fn PkgMutationSummary::empty() -> PkgMutationSummary {
     using_value_targets: Map(),
     using_type_targets: Map(),
     pkg_aliases: Map(),
+    import_pkg_paths: Map(),
     type_alias_names: Map(),
     type_aliases: Map(),
   }
@@ -686,8 +688,12 @@ fn ms_is_fresh_builtin_iter_expr(
     return is_builtin_base && ms_is_unshadowed_builtin_head(pkg, base_ty, bh, tokens[lp - 1].raw, active_generics)
   }
   // Form B: `mbt_compat::<iter_ctor>(...)`
-  if lp >= 3 && tokens[lp - 2].kind == TokenKind::ColonColon && tokens[lp - 3].raw == "mbt_compat" {
+  if lp >= 3 && tokens[lp - 2].kind == TokenKind::ColonColon && tokens[lp - 3].raw == "mbt_compat" &&
+  ms_is_mbt_compat_unshadowed(pkg, local_var_types) {
     let nm = tokens[lp - 1].raw
+    if pkg.fn_keys.contains("mbt_compat::" + nm) {
+      return false
+    }
     return nm == "arr_iter" || nm == "arr_iter2" || nm == "arr_rev_iter" ||
     nm == "fixed_array_iter" || nm == "array_view_iter" ||
     nm == "str_iter" || nm == "str_rev_iter" ||
@@ -742,10 +748,12 @@ fn ms_is_pure_static_method(q : String, name : String) -> Bool {
     name == "not_a_number" || name == "from_char" || name == "from_code_unit" ||
     name == "reinterpret_as_int" || name == "reinterpret_as_uint" || name == "reinterpret_as_double"
   }
-  if q == "String" || q == "StringBuilder" || q == "ImmArray" {
+  if q == "StringBuilder" {
+    return name == "new" || name == "with_capacity"
+  }
+  if q == "String" || q == "ImmArray" {
     return name == "new" || name == "default" || name == "from_array" || name == "of" ||
-    name == "make" || name == "length" || name == "is_empty" || name == "get" ||
-    name == "size_hint"
+    name == "make" || name == "length" || name == "is_empty" || name == "get"
   }
   false
 }
@@ -1302,6 +1310,10 @@ fn ms_is_mbt_compat_unshadowed(pkg : PkgMutationSummary, local_var_types : Map[S
   pkg.using_types.contains("mbt_compat") ||
   local_var_types.contains("mbt_compat") {
     return false
+  }
+  match pkg.import_pkg_paths.get("mbt_compat") {
+    Some(p) => if p != "mbt_compat" { return false }
+    None => ()
   }
   match pkg.pkg_aliases.get("mbt_compat") {
     Some(target) => target == "mbt_compat"
@@ -2331,7 +2343,12 @@ fn ms_infer_expr_ty(
           }
         } else if lp >= 3 && tokens[lp - 2].kind == TokenKind::ColonColon {
           let q = tokens[lp - 3].raw
-          if q == "mbt_compat" {
+          match pkg.fn_ret_types.get(q + "::" + callee.raw) {
+            Some(rt) => return rt
+            None => ()
+          }
+          if q == "mbt_compat" && ms_is_mbt_compat_unshadowed(pkg, local_var_types) &&
+          !pkg.fn_keys.contains("mbt_compat::" + callee.raw) {
             if callee.raw == "arr_iter" || callee.raw == "arr_rev_iter" || callee.raw == "fixed_array_iter" || callee.raw == "array_view_iter" {
               let cargs = ms_split_call_args(tokens, lp, end_i)
               let elem = if cargs.length() >= 1 {
@@ -2449,10 +2466,6 @@ fn ms_infer_expr_ty(
             if callee.raw == "char_to_uint" || callee.raw == "byte_to_uint" || callee.raw == "double_to_uint" {
               return "UInt"
             }
-          }
-          match pkg.fn_ret_types.get(q + "::" + callee.raw) {
-            Some(rt) => return rt
-            None => ()
           }
           if q == "StringBuilder" && (callee.raw == "new" || callee.raw == "with_capacity") &&
           !pkg.fn_keys.contains(q + "::" + callee.raw) &&
@@ -2743,7 +2756,107 @@ fn ms_infer_simple_block_tail_ty(
   if rb <= lb + 1 {
     return ""
   }
-  ms_infer_grouped_expr_ty(pkg, tokens, lb + 1, rb - 1, content, qfi_opt, local_var_types)
+  let mut cur_vars = local_var_types
+  let mut cloned = false
+  let mut st = lb + 1
+  let mut last_s = -1
+  let mut last_e = -1
+  while st < rb {
+    if tokens[st].kind == TokenKind::Semi {
+      st = st + 1
+      continue
+    }
+    let se = statement_end(tokens, st, rb)
+    if se <= st {
+      return ""
+    }
+    let mut nxt = se
+    while nxt < rb && tokens[nxt].kind == TokenKind::Semi {
+      nxt = nxt + 1
+    }
+    if nxt < rb {
+      if tokens[st].kind != TokenKind::Keyword || tokens[st].raw != "let" {
+        return ""
+      }
+      let mut p = st + 1
+      if p < se && tokens[p].kind == TokenKind::Keyword && tokens[p].raw == "mut" {
+        p = p + 1
+      }
+      if p >= se || tokens[p].kind != TokenKind::Ident {
+        return ""
+      }
+      let vname = tokens[p].raw
+      p = p + 1
+      let mut eq_i = -1
+      let mut ann_ty = ""
+      if p < se && tokens[p].kind == TokenKind::Colon {
+        let mut q = p + 1
+        let mut td = 0
+        while q < se {
+          let kk = tokens[q].kind
+          if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace { td = td + 1 }
+          else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace { if td > 0 { td = td - 1 } }
+          else if td == 0 && kk == TokenKind::Eq { eq_i = q; break }
+          q = q + 1
+        }
+        if eq_i <= p + 1 {
+          return ""
+        }
+        let tsb = StringBuilder()
+        let mut ti = p + 1
+        while ti < eq_i {
+          tsb.write_string(tokens[ti].raw)
+          ti = ti + 1
+        }
+        ann_ty = tsb.to_string().trim()
+      } else if p < se && tokens[p].kind == TokenKind::Eq {
+        eq_i = p
+      } else {
+        return ""
+      }
+      let rhs_s = eq_i + 1
+      let mut rhs_e = se - 1
+      while rhs_e >= rhs_s && tokens[rhs_e].kind == TokenKind::Semi {
+        rhs_e = rhs_e - 1
+      }
+      if rhs_s > rhs_e {
+        return ""
+      }
+      let vty = if ann_ty.length() > 0 {
+        ann_ty
+      } else {
+        ms_infer_grouped_expr_ty(pkg, tokens, rhs_s, rhs_e, content, qfi_opt, cur_vars)
+      }
+      if !cloned {
+        let copy_m : Map[String, String] = Map()
+        for k in cur_vars.keys() {
+          match cur_vars.get(k) {
+            Some(v) => copy_m[k] = v
+            None => ()
+          }
+        }
+        cur_vars = copy_m
+        cloned = true
+      }
+      if vty.length() > 0 {
+        cur_vars[vname] = vty
+      } else {
+        cur_vars.remove(vname)
+      }
+      st = nxt
+    } else {
+      last_s = st
+      last_e = se - 1
+      while last_e >= last_s && tokens[last_e].kind == TokenKind::Semi {
+        last_e = last_e - 1
+      }
+      break
+    }
+  }
+  if last_s < 0 || last_e < last_s {
+    return ""
+  }
+  ms_infer_grouped_expr_ty(pkg, tokens, last_s, last_e, content, qfi_opt, cur_vars)
 }
 
 fn ms_infer_if_expr_ty(
@@ -2926,7 +3039,8 @@ fn ms_is_pure_map_ctor_expr(
   if lp == expr_s + 5 && tokens[expr_s].raw == "mbt_compat" &&
   tokens[expr_s + 1].kind == TokenKind::ColonColon &&
   (tokens[expr_s + 2].raw == "OrderedMap" || tokens[expr_s + 2].raw == "OrderedSet") &&
-  tokens[expr_s + 3].kind == TokenKind::ColonColon && tokens[expr_s + 4].kind == TokenKind::Ident {
+  tokens[expr_s + 3].kind == TokenKind::ColonColon && tokens[expr_s + 4].kind == TokenKind::Ident &&
+  ms_is_mbt_compat_unshadowed(pkg, local_var_types) {
     let nm = tokens[expr_s + 4].raw
     if nm == "new" || nm == "from_array" || nm == "of" || nm == "from_iter" {
       return true
@@ -2934,7 +3048,9 @@ fn ms_is_pure_map_ctor_expr(
   }
   // `mbt_compat::<ctor>(...)`
   if lp == expr_s + 3 && tokens[expr_s].raw == "mbt_compat" &&
-  tokens[expr_s + 1].kind == TokenKind::ColonColon && tokens[expr_s + 2].kind == TokenKind::Ident {
+  tokens[expr_s + 1].kind == TokenKind::ColonColon && tokens[expr_s + 2].kind == TokenKind::Ident &&
+  ms_is_mbt_compat_unshadowed(pkg, local_var_types) &&
+  !pkg.fn_keys.contains("mbt_compat::" + tokens[expr_s + 2].raw) {
     return ms_is_pure_mbt_compat_map_ctor(tokens[expr_s + 2].raw)
   }
   // Unshadowed `Map::new(...)` / `OrderedMap::new(...)` / `OrderedSet::new(...)` / `from_array` / `of` / `from_iter`
@@ -5321,8 +5437,9 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
         i = i + 1
         continue
       }
-      // Top-level `import "<path>" [as <alias>]` records alias -> package target so shadowed aliases
-      // (e.g. `import "ext" as mbt_compat`) never trigger built-in `mbt_compat` whitelists.
+      // Top-level `import "<path>" [as <alias>]` records alias -> full import path (and resolved
+      // canonical dep target when known) so shadowed/prefixed imports like `import "ext" as mbt_compat`
+      // or `import "org/mbt_compat"` never trigger built-in `mbt_compat` whitelists.
       if tk.raw == "import" && i + 1 < n && ts[i + 1].kind == TokenKind::StringLit {
         let raw_p = ts[i + 1].raw
         let path_s = if raw_p.length() >= 2 && raw_p.starts_with("\"") && raw_p.ends_with("\"") {
@@ -5338,22 +5455,32 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
           }
           si = si + 1
         }
-        let target = if last_sl >= 0 && last_sl + 1 < path_s.length() {
+        let default_al = if last_sl >= 0 && last_sl + 1 < path_s.length() {
           path_s.slice(last_sl + 1, path_s.length())
         } else {
           path_s
         }
-        let mut al = target
+        let mut al = default_al
         let mut next_i = i + 2
         if i + 3 < n && ts[i + 2].raw == "as" &&
         (ts[i + 3].kind == TokenKind::Ident || ts[i + 3].kind == TokenKind::UpperIdent) {
           al = ts[i + 3].raw
           next_i = i + 4
         }
-        if al.length() > 0 && target.length() > 0 {
-          match pkg.pkg_aliases.get(al) {
-            Some(prev) => if prev != target { pkg.pkg_aliases[al] = "__AMBIG__" }
-            None => pkg.pkg_aliases[al] = target
+        if al.length() > 0 && path_s.length() > 0 {
+          match pkg.import_pkg_paths.get(al) {
+            Some(prev) => if prev != path_s { pkg.import_pkg_paths[al] = "__AMBIG__" }
+            None => pkg.import_pkg_paths[al] = path_s
+          }
+          let resolved_target = match dep_canon_by_alias.get(path_s) {
+            Some(cp) => cp
+            None => path_s
+          }
+          if resolved_target.length() > 0 && !str_has(resolved_target, "/") && resolved_target != al {
+            match pkg.pkg_aliases.get(al) {
+              Some(prev) => if prev != resolved_target { pkg.pkg_aliases[al] = "__AMBIG__" }
+              None => pkg.pkg_aliases[al] = resolved_target
+            }
           }
         }
         i = next_i
@@ -6133,9 +6260,7 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
   // Fixed-point purity check for local non-generic `derive(Eq)` types without custom `impl Eq`.
   let empty_gen : Map[String, Bool] = Map()
   // `mbt_compat::MbtJson` is a sealed built-in enum with pure structural `==`/`!=` (no user `Eq` side effects).
-  if !pkg.declared_types.contains("mbt_compat") &&
-  !pkg.top_level_value_bindings.contains("mbt_compat") &&
-  !pkg.using_types.contains("mbt_compat") {
+  if ms_is_mbt_compat_unshadowed(pkg, Map()) {
     pkg.pure_eq_types["mbt_compat::MbtJson"] = true
   }
   for tn in derive_eq_field_types.keys() {
@@ -6345,7 +6470,8 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
                 }
                 if !occ_safe && ui >= 4 && ts_u[ui - 1].kind == TokenKind::LParen &&
                 ts_u[ui - 2].kind == TokenKind::Ident && ts_u[ui - 3].kind == TokenKind::ColonColon &&
-                ts_u[ui - 4].raw == "mbt_compat" && !pkg.top_level_bindings.contains("mbt_compat") {
+                ts_u[ui - 4].raw == "mbt_compat" && ms_is_mbt_compat_unshadowed(pkg, Map()) &&
+                !pkg.fn_keys.contains("mbt_compat::" + ts_u[ui - 2].raw) {
                   let mf = ts_u[ui - 2].raw
                   if (mf == "arr_get" || mf == "arr_last" || mf == "arr_contains") &&
                   ui + 1 < nu && (ts_u[ui + 1].kind == TokenKind::Comma || ts_u[ui + 1].kind == TokenKind::RParen) {

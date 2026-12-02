@@ -128,7 +128,7 @@ fn ds_ms_summary_key_ex(src : String, fn_name : String, dep_methods : Map[String
       sb.write_string(",sh=")
       sb.write_string(s.reaches_shrink.to_string())
       sb.write_string(",fresh=")
-      sb.write_string(pkg.fresh_array_ret_fns.contains(fn_name).to_string())
+      sb.write_string(s.returns_fresh_array.to_string())
       sb.write_string(",elems=[")
       let mut i = 0
       while i < elems.length() {
@@ -152,10 +152,13 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   #|pub fn f_str(a : String, b : String, k : Bool) -> Bool {
   #|  let sb = StringBuilder()
   #|  sb.write_string(a)
-  #|  let s = mbt_compat::str_to_owned(sb.to_string())
+  #|  let sb2 = StringBuilder::with_capacity(8)
+  #|  sb2.write_string(b)
+  #|  let s = mbt_compat::str_to_owned(sb.to_string() + sb2.to_string())
   #|  let p1 = mbt_compat::str_has_prefix(a + b, "x")
   #|  let p2 = mbt_compat::str_has_prefix(if k { a + b } else { b }, "x")
-  #|  p1 && p2 && mbt_compat::str_has_suffix(s, "y")
+  #|  let p3 = mbt_compat::str_has_prefix(if k { let t = a + "!"; t } else { b }, "x")
+  #|  p1 && p2 && p3 && mbt_compat::str_has_suffix(s, "y")
   #|}
   #|pub fn f_abort(ok : Bool, msg : String) -> Int {
   #|  mbt_compat::assert_true(ok, "a.mbt:1")
@@ -293,4 +296,86 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
     ds_ms_summary_key(src_mismatch_if, "bad_if"),
     "u=true,any=false,sh=false,fresh=false,elems=[]",
   )
+
+  // Adversarial R2 P1-1: `import "org/mbt_compat"` (path with slash) must NOT be truncated to `"mbt_compat"`
+  // and must NOT treat `mbt_compat::fail` as unconditionally diverging or pure.
+  let src_slash_mbt_compat =
+  #|import "org/mbt_compat"
+  #|pub fn call_slash_fail(xs : Array[Int]) -> Unit {
+  #|  xs.clear()
+  #|  mbt_compat::fail("ok", "L")
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_slash_mbt_compat, "call_slash_fail"),
+    "u=true,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+  let (ds_slash_out, ds_slash_n) = deshell_compat_content(src_slash_mbt_compat, true)
+  assert_eq(ds_slash_n, 0)
+  ds_eq(ds_slash_out, src_slash_mbt_compat)
+
+  // Adversarial R2 P1-2: local `fn mbt_compat::str_to_owned(xs) -> Out` must resolve to `Out` in BOTH
+  // direct chained call AND let-bound call, never hitting the compat String return-type whitelist.
+  let src_local_str_to_owned =
+  #|struct Out { xs : Array[Int] }
+  #|fn Out::starts_with(self : Out, _p : String) -> Bool { self.xs.clear(); true }
+  #|fn mbt_compat::str_to_owned(xs : Array[Int]) -> Out { Out::{ xs: xs } }
+  #|pub fn call_chained(xs : Array[Int]) -> Bool {
+  #|  mbt_compat::str_to_owned(xs).starts_with("a")
+  #|}
+  #|pub fn call_bound(xs : Array[Int]) -> Bool {
+  #|  let o = mbt_compat::str_to_owned(xs)
+  #|  o.starts_with("a")
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_local_str_to_owned, "call_chained"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+  ds_eq(
+    ds_ms_summary_key(src_local_str_to_owned, "call_bound"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+  let (ds_local_out, ds_local_n) = deshell_compat_content(src_local_str_to_owned, true)
+  assert_eq(ds_local_n, 0)
+  ds_eq(ds_local_out, src_local_str_to_owned)
+
+  // Adversarial R2 P1-3: `deshell_compat_files` must NOT rewrite 2-arg `mbt_compat::fail("ok", "L")`
+  // when `import "ext" as mbt_compat` aliases another package, keeping summary & exported ABI identical.
+  let src_alias_fail2 =
+  #|import "ext" as mbt_compat
+  #|pub fn call_alias_fail2(xs : Array[Int]) -> Unit {
+  #|  xs.clear()
+  #|  mbt_compat::fail("ok", "L")
+  #|}
+  let gf_alias = GeneratedFile::{
+    rel_path: "a.pion",
+    content: src_alias_fail2,
+    source_file: "a.mbt",
+    anchors: [],
+  }
+  let (ds_alias_files, ds_alias_n) = deshell_compat_files([gf_alias])
+  assert_eq(ds_alias_n, 0)
+  ds_eq(ds_alias_files[0].content, src_alias_fail2)
+  let (abi_before, _) = collect_exported_abi_fn_mutation_summaries_with_imports(
+    [gf_alias],
+    "app",
+    empty_symbol_table(),
+    Map(),
+    CrossPkgMutationContext::empty(),
+    empty_pkg_query_types(),
+  )
+  let (abi_after, _) = collect_exported_abi_fn_mutation_summaries_with_imports(
+    ds_alias_files,
+    "app",
+    empty_symbol_table(),
+    Map(),
+    CrossPkgMutationContext::empty(),
+    empty_pkg_query_types(),
+  )
+  assert_eq(abi_before.length(), 1)
+  assert_eq(abi_after.length(), 1)
+  assert_true(abi_before[0].unknown && abi_after[0].unknown, "aliased mbt_compat::fail stays unknown in exported ABI")
+  assert_eq(abi_before[0].mutated_elem_types.length(), 1)
+  assert_eq(abi_after[0].mutated_elem_types.length(), 1)
+  ds_eq(abi_before[0].mutated_elem_types[0], "Int")
+  ds_eq(abi_after[0].mutated_elem_types[0], "Int")
 }

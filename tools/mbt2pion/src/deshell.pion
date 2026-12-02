@@ -66,9 +66,98 @@ pub fn deshell_panic_is_builtin(files : Array[GeneratedFile]) -> Bool {
   true
 }
 
+///| True iff `mbt_compat` in `toks` can only refer to the built-in `mbt_compat` package:
+///| no top-level `import "<other>" [as mbt_compat]` / `import "org/mbt_compat"` alias, no local
+///| `struct`/`enum`/`type`/`trait`/`fn`/`let`/`const` declaration named `mbt_compat`, and no
+///| non-qualified identifier binding or reference to `mbt_compat`.
+fn deshell_mbt_compat_is_builtin_tokens(toks : Array[Token]) -> Bool {
+  let n = toks.length()
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    let t = toks[i]
+    let k = t.kind
+    if k == TokenKind::LBrace || k == TokenKind::LParen || k == TokenKind::LBracket {
+      depth = depth + 1
+      i = i + 1
+      continue
+    }
+    if k == TokenKind::RBrace || k == TokenKind::RParen || k == TokenKind::RBracket {
+      if depth > 0 {
+        depth = depth - 1
+      }
+      i = i + 1
+      continue
+    }
+    if depth == 0 && t.raw == "import" && i + 1 < n && toks[i + 1].kind == TokenKind::StringLit {
+      let raw_p = toks[i + 1].raw
+      let path_s = if raw_p.length() >= 2 && raw_p.starts_with("\"") && raw_p.ends_with("\"") {
+        raw_p.slice(1, raw_p.length() - 1)
+      } else {
+        raw_p
+      }
+      let mut last_sl = -1
+      let mut si = 0
+      while si < path_s.length() {
+        if path_s.code_unit_at(si) == 47 {
+          last_sl = si
+        }
+        si = si + 1
+      }
+      let mut al = if last_sl >= 0 && last_sl + 1 < path_s.length() {
+        path_s.slice(last_sl + 1, path_s.length())
+      } else {
+        path_s
+      }
+      let mut next_i = i + 2
+      if i + 3 < n && toks[i + 2].raw == "as" &&
+      (toks[i + 3].kind == TokenKind::Ident || toks[i + 3].kind == TokenKind::UpperIdent) {
+        al = toks[i + 3].raw
+        next_i = i + 4
+      }
+      if al == "mbt_compat" && path_s != "mbt_compat" {
+        return false
+      }
+      i = next_i
+      continue
+    }
+    if (k == TokenKind::Ident || k == TokenKind::UpperIdent) && t.raw == "mbt_compat" {
+      let pk = if i > 0 { toks[i - 1].kind } else { TokenKind::Eof }
+      let pr = if i > 0 { toks[i - 1].raw } else { "" }
+      if pk != TokenKind::Dot && pk != TokenKind::ColonColon {
+        if pr == "fn" || pr == "struct" || pr == "enum" || pr == "type" ||
+        pr == "trait" || pr == "let" || pr == "mut" || pr == "const" {
+          return false
+        }
+        if i + 1 >= n || toks[i + 1].kind != TokenKind::ColonColon {
+          return false
+        }
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| True iff `mbt_compat` across all package files can only refer to the built-in `mbt_compat` package.
+pub fn deshell_mbt_compat_is_builtin(files : Array[GeneratedFile]) -> Bool {
+  for gf in files {
+    if !str_has(gf.content, "mbt_compat") {
+      continue
+    }
+    if !deshell_mbt_compat_is_builtin_tokens(lex_moonbit(gf.content)) {
+      return false
+    }
+  }
+  true
+}
+
 ///| Rewrite the A-class `mbt_compat` calls of every file (see the table above). Returns the files and the number of
 ///| calls rewritten.
 pub fn deshell_compat_files(files : Array[GeneratedFile]) -> (Array[GeneratedFile], Int) {
+  if !deshell_mbt_compat_is_builtin(files) {
+    return (files, 0)
+  }
   let panic_ok = deshell_panic_is_builtin(files)
   let out : Array[GeneratedFile] = Array::with_capacity(files.length())
   let mut total = 0
@@ -92,6 +181,9 @@ pub fn deshell_compat_content(content : String, panic_ok : Bool) -> (String, Int
   }
   let tokens = lex_moonbit(content)
   if !tokens_indexed(tokens) {
+    return (content, 0)
+  }
+  if !deshell_mbt_compat_is_builtin_tokens(tokens) {
     return (content, 0)
   }
   let n = tokens.length() - 1
