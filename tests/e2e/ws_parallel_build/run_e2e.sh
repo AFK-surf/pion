@@ -1598,11 +1598,11 @@ PY
   mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
   env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
     "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
-  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
     "$PIONC" build --release -o "$TMP_DIR/mac_p1351_cc" "$MAC_SF"
-  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
     "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_hot" "$MAC_SF"
-  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
     "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_cold" "$MAC_SF"
   for pair in "$TMP_DIR/mac_p1351_ld:13.5.1" "$TMP_DIR/mac_p1351_cc:13.5.1" "$TMP_DIR/mac_p1352_cc_hot:13.5.2" "$TMP_DIR/mac_p1352_cc_cold:13.5.2"; do
     bin="${pair%:*}"
