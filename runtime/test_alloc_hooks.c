@@ -133,27 +133,32 @@ int main(int argc, char **argv) {
     pion_rc_dec(med_obj);
     pion_rc_dec(large_obj);
 
-    /* 2. Array and StringBuilder growth past PION_MED_MAX_BYTES (256 KiB -> PION_RT_REALLOC) */
+    /* 2. Array and StringBuilder growth past PION_MED_MAX_BYTES (256 KiB -> 512 KiB -> 1 MiB PION_RT_REALLOC) */
+    uint64_t r_arr_before = atomic_load(&g_hook_realloc_cnt);
     void *arr = pion_arr_new(8, 0);
-    for (int64_t i = 0; i < 40000; i++) {
+    for (int64_t i = 0; i < 65537; i++) {
         pion_arr_push(arr, i);
     }
-    assert(pion_arr_len(arr) == 40000);
-    assert(pion_arr_get(arr, 39999) == 39999);
+    assert(pion_arr_len(arr) == 65537);
+    assert(pion_arr_get(arr, 65536) == 65536);
+    assert(atomic_load(&g_hook_realloc_cnt) > r_arr_before);
     pion_rc_dec(arr);
 
+    uint64_t r_sb_before = atomic_load(&g_hook_realloc_cnt);
     void *sb = pion_strbuf_new(32);
     void *chunk = pion_str_from_cstr("0123456789abcdef", 16);
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < 40000; i++) {
         pion_strbuf_push_str(sb, chunk);
     }
     void *big_str = pion_strbuf_to_str(sb);
-    assert(pion_str_len(big_str) == 320000);
+    assert(pion_str_len(big_str) == 640000);
+    assert(atomic_load(&g_hook_realloc_cnt) > r_sb_before);
     pion_rc_dec(big_str);
     pion_rc_dec(chunk);
     pion_rc_dec(sb);
 
     /* 3. Deep drop queue (>64 depth -> pion_drop_worklist PION_RT_REALLOC + PION_RT_FREE) */
+    uint64_t r_drop_before = atomic_load(&g_hook_realloc_cnt);
     void *head = NULL;
     for (int i = 0; i < 256; i++) {
         HookNode *n = (HookNode *)pion_alloc(sizeof(HookNode), PION_TAG_STRUCT, hook_node_drop);
@@ -161,6 +166,7 @@ int main(int argc, char **argv) {
         head = n;
     }
     pion_rc_dec(head);
+    assert(atomic_load(&g_hook_realloc_cnt) > r_drop_before);
 
     /* 4. Map allocation, rehash, and drop */
     void *m = pion_map_new(0);
