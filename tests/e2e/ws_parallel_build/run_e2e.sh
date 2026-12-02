@@ -1537,6 +1537,16 @@ for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
 PY
 assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
 assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
+  CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
+  mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
+  env -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N1" \
+    "$PIONC" build --release --jobs 1 -o "$TMP_DIR/mac_nodir_1" "$WS_QOV_LL/app"
+  env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
+    "$PIONC" build --release --jobs 2 -o "$TMP_DIR/mac_nodir_2" "$WS_QOV_LL/app"
+  assert_cas_parity "D.4-macos-nodir-deploy-target-libpath" "$CAS_MAC_N1" "$CAS_MAC_N2"
+fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

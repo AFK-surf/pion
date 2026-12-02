@@ -103,10 +103,14 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
 }
 
 ///|
-/// Reads the host macOS `ProductVersion` from `SystemVersion.plist` (fallback `"15.0"`),
-/// independent of `CC` / `LIBRARY_PATH` so `qbe --obj --macos-ver` and `.o` CAS keys stay
-/// identical across `/bin/sh`, Xcode `python3` shims (which inject `LIBRARY_PATH`), and custom `CC`.
+/// Effective macOS deployment version for `arm64_apple`: honors `MACOSX_DEPLOYMENT_TARGET`
+/// when set, else host `SystemVersion.plist`, else `"15.0"`. Independent of `CC` and
+/// `LIBRARY_PATH` so `qbe --obj --macos-ver`, `clang -cc1as`, and `cc -c` stay aligned.
 fn drv_detect_macos_ver(world : World) -> String {
+  let env_ver = drv_trim_ws(drv_env_str(world, "MACOSX_DEPLOYMENT_TARGET"))
+  if env_ver.length() > 0 {
+    return env_ver
+  }
   match fs_read(world, "/System/Library/CoreServices/SystemVersion.plist") {
     Ok(txt) => drv_parse_macos_ver_from_plist(txt)
     Err(_) => "15.0"
@@ -115,7 +119,9 @@ fn drv_detect_macos_ver(world : World) -> String {
 
 ///|
 /// Pure filesystem probe (0 subprocesses, <0.2ms) for real clang (-cc1as), ld, and MacOSX.sdk
-/// on macOS arm64_apple when CC is not overridden.
+/// on macOS arm64_apple. `clang_bin` stays populated even when `LIBRARY_PATH` is set (since
+/// `LIBRARY_PATH` only affects linking, never `.s -> .o` assembly); `ok` becomes `false` when
+/// `CC` or `LIBRARY_PATH` is set so linking falls back to `$CC`.
 fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
   let empty = AppleTools::{
     ok: false,
@@ -128,8 +134,9 @@ fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
     return empty
   }
   let macos_ver = drv_detect_macos_ver(world)
-  if drv_env_str(world, "CC").length() > 0 ||
-    drv_env_str(world, "LIBRARY_PATH").length() > 0 {
+  let cc_overridden = drv_env_str(world, "CC").length() > 0
+  let lib_path_set = drv_env_str(world, "LIBRARY_PATH").length() > 0
+  if cc_overridden {
     return AppleTools::{
       ok: false,
       clang_bin: "",
@@ -179,7 +186,7 @@ fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
     }
   }
   AppleTools::{
-    ok: true,
+    ok: !lib_path_set,
     clang_bin: clang_bin,
     ld_bin: ld_bin,
     sdk_path: sdk_path,
@@ -2315,6 +2322,9 @@ fn drv_target_as_flags(
   driver : String,
 ) -> Array[String] {
   let flags = drv_target_cc_flags(world, qbe_target, sysroot)
+  if qbe_target == "arm64_apple" {
+    flags.push("-mmacosx-version-min=" + drv_detect_macos_ver(world))
+  }
   if qbe_target == "amd64_win" && !drv_is_clang_cl_driver(driver) {
     flags.push("-Wa,-mbig-obj")
   }
@@ -2344,7 +2354,7 @@ fn drv_assemble_file(
   obj_tmp : String,
   quiet : Bool,
 ) -> Int {
-  if apple_tools.ok && qbe_target == "arm64_apple" && sysroot.length() == 0 {
+  if apple_tools.clang_bin.length() > 0 && qbe_target == "arm64_apple" && sysroot.length() == 0 {
     drv_exec_quiet(
       world,
       [
@@ -3737,9 +3747,20 @@ fn drv_compute_compiler_fp(
   } else {
     ""
   }
+  let no_dir_tag = if drv_env_str(world, "PION_NO_DIRECT_OBJ") == "1" {
+    let sdk_tag = if qbe_target == "arm64_apple" && drv_env_str(world, "CC").length() > 0 {
+      "|sdk:" + drv_env_str(world, "SDKROOT")
+    } else {
+      ""
+    }
+    "|nodir:1|ascc:" + as_driver + sdk_tag
+  } else {
+    ""
+  }
   let obj_pol = "|objpol:k1a-v6|as:" +
     drv_join_char(as_flags, ",") +
     macos_ver_tag +
+    no_dir_tag +
     (if drv_win_seh(world, qbe_target) { "|seh" } else { "" }) +
     q_hash +
     r_hash
@@ -4075,6 +4096,65 @@ fn drv_git_err_mark() -> String {
   sb.to_string()
 }
 
+fn drv_setenv_checked(name : String, value : String) -> Bool {
+  let n = name
+  let v = value
+  c_cli_setenv(drv_cpath(n), drv_cpath(v)) == 0
+}
+
+///|
+fn drv_is_abs_path_dir(d : String, win : Bool) -> Bool {
+  let n = d.length()
+  if n == 0 {
+    return false
+  }
+  if win {
+    // Drive-rooted (`C:\...` or `C:/...`) or UNC (`\\...`), never relative or `.`.
+    if n >= 3 && str_code_at(d, 1) == 58 {
+      let c0 = str_code_at(d, 0)
+      let c2 = str_code_at(d, 2)
+      let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+      return is_alpha && (c2 == 92 || c2 == 47)
+    }
+    n >= 2 && str_code_at(d, 0) == 92 && str_code_at(d, 1) == 92
+  } else {
+    str_code_at(d, 0) == 47
+  }
+}
+
+///|
+/// Resolves `bin_name` strictly from absolute directories on `PATH` (never CWD
+/// or relative entries), avoiding Windows `CreateProcessA(NULL, ...)` CWD hijacking.
+fn drv_find_in_abs_path(world : World, bin_name : String) -> String {
+  let path_env = drv_env_str(world, "PATH")
+  if path_env.length() == 0 {
+    return ""
+  }
+  let win = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  let sep = if win || drv_find_substr(path_env, ";", 0) >= 0 { 59 } else { 58 }
+  let dirs = drv_split_char(path_env, sep)
+  let mut i = 0
+  while i < dirs.length() {
+    let raw_d = drv_trim_ws(dirs[i])
+    let d = if win && raw_d.length() >= 2 &&
+      str_code_at(raw_d, 0) == 34 &&
+      str_code_at(raw_d, raw_d.length() - 1) == 34 {
+      slice_str(raw_d, 1, raw_d.length() - 1)
+    } else {
+      raw_d
+    }
+    if drv_is_abs_path_dir(d, win) {
+      let cand = drv_join_path(d, bin_name)
+      if fs_exists(world, cand) && !fs_is_dir(world, cand) {
+        return cand
+      }
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
 fn drv_restore_env(name : String, prev : Option[String]) -> Unit {
   match prev {
     Some(v) =>
@@ -4091,29 +4171,41 @@ fn drv_restore_env(name : String, prev : Option[String]) -> Unit {
 /// Runs `git <args>` like `drv_git` but returns stdout byte for byte (no
 /// trimming; NUL bytes kept). git's stderr never reaches the terminal raw: on
 /// POSIX it is captured and, on failure, appended to the error with every
-/// control character neutralized (`drv_term_safe`); on Windows `git` is invoked
-/// directly (never via MSYS `env.exe`, which otherwise globs `<rev>^{commit}`
-/// into `<rev>^commit`) with `GIT_TERMINAL_PROMPT=0`,
-/// `GIT_ALLOW_PROTOCOL=file:http:https:ssh`, and `MSYS=noglob` applied in the
-/// child environment and restored immediately afterward.
+/// control character neutralized (`drv_term_safe`); on Windows `git.exe` is
+/// resolved strictly from absolute `PATH` entries (never CWD and never via MSYS
+/// `env.exe`, which otherwise globs `<rev>^{commit}` into `<rev>^commit`) with
+/// `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=file:http:https:ssh`, and
+/// `MSYS=noglob` checked and restored immediately afterward.
 fn drv_git_raw(world : World, args : Array[String]) -> Result[String, String] {
   let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
   let r = if windows {
+    let git_exe = drv_find_in_abs_path(world, "git.exe")
+    if git_exe.length() == 0 {
+      return Err("git.exe not found in absolute PATH entries")
+    }
     let prev_prompt = env_get(world, "GIT_TERMINAL_PROMPT")
     let prev_proto = env_get(world, "GIT_ALLOW_PROTOCOL")
     let prev_msys = env_get(world, "MSYS")
-    drv_setenv("GIT_TERMINAL_PROMPT", "0")
-    drv_setenv("GIT_ALLOW_PROTOCOL", "file:http:https:ssh")
-    match prev_msys {
+    let msys_target = match prev_msys {
       Some(v) =>
         if v.length() == 0 {
-          drv_setenv("MSYS", "noglob")
+          "noglob"
         } else if !v.contains("noglob") {
-          drv_setenv("MSYS", v + " noglob")
+          v + " noglob"
+        } else {
+          v
         }
-      None => drv_setenv("MSYS", "noglob")
+      None => "noglob"
     }
-    let argv : Array[String] = ["git"]
+    if !drv_setenv_checked("GIT_TERMINAL_PROMPT", "0") ||
+      !drv_setenv_checked("GIT_ALLOW_PROTOCOL", "file:http:https:ssh") ||
+      !drv_setenv_checked("MSYS", msys_target) {
+      drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
+      drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
+      drv_restore_env("MSYS", prev_msys)
+      return Err("failed to configure git child environment on Windows")
+    }
+    let argv : Array[String] = [git_exe]
     let mut i = 0
     while i < args.length() {
       argv.push(args[i])
@@ -4209,20 +4301,27 @@ fn drv_rm_rf_native(world : World, path : String) -> Unit {
 ///|
 /// Recursively marks regular files under `path` read-only via native runtime
 /// file APIs without following symlinks/junctions (avoids invoking Windows
-/// `System32\find.exe` when `find ... -exec chmod` runs on Windows).
-fn drv_set_tree_readonly_native(world : World, path : String) -> Unit {
+/// `System32\find.exe` when `find ... -exec chmod` runs on Windows). Returns
+/// `false` if any regular file cannot be marked read-only.
+fn drv_set_tree_readonly_native(world : World, path : String) -> Bool {
   let p = path
   let kind = c_fs_lstat_kind(drv_cpath(p))
+  if kind < 0 {
+    return false
+  }
   if kind == 1 {
-    let _ = fs_chmod(world, path, 292)
+    return fs_chmod(world, path, 292)
   } else if kind == 2 {
     let entries = fs_list_dir(world, path)
     let mut i = 0
     while i < entries.length() {
-      drv_set_tree_readonly_native(world, drv_join_path(path, entries[i]))
+      if !drv_set_tree_readonly_native(world, drv_join_path(path, entries[i])) {
+        return false
+      }
       i = i + 1
     }
   }
+  true
 }
 
 ///|
@@ -4788,13 +4887,13 @@ fn drv_git_resolve_rev(
   dep : ManifestDep,
 ) -> Result[String, String] {
   let spec = if dep.tag.length() > 0 {
-    "refs/tags/" + dep.tag + "^{commit}"
+    "refs/tags/" + dep.tag + "^0"
   } else if dep.rev.length() > 0 {
-    dep.rev + "^{commit}"
+    dep.rev + "^0"
   } else if dep.branch.length() > 0 {
-    "refs/heads/" + dep.branch + "^{commit}"
+    "refs/heads/" + dep.branch + "^0"
   } else {
-    "HEAD^{commit}"
+    "HEAD^0"
   }
   if drv_starts_with(spec, "-") {
     return Err("refusing git revision `" + spec + "`: it must not start with `-`")
@@ -4804,7 +4903,7 @@ fn drv_git_resolve_rev(
 
 ///|
 fn drv_git_has_commit(world : World, repo : String, rev : String) -> Bool {
-  match drv_git(world, ["--git-dir", repo, "cat-file", "-e", rev + "^{commit}"]) {
+  match drv_git(world, ["--git-dir", repo, "cat-file", "-e", rev + "^0"]) {
     Ok(_) => true
     Err(_) => false
   }
@@ -4887,17 +4986,30 @@ fn drv_git_checkout(
     Ok(_) => ()
   }
   drv_rm_rf(world, tmp + "/.git")
+  if fs_exists(world, tmp + "/.git") {
+    drv_rm_rf(world, tmp)
+    return Err("failed to remove .git metadata from git checkout " + tmp)
+  }
+  if c_cli_is_windows() != 0 {
+    if !drv_set_tree_readonly_native(world, tmp) {
+      drv_rm_rf(world, tmp)
+      return Err("failed to mark git checkout read-only: " + tmp)
+    }
+  } else {
+    match proc_exec_capture(world, ["find", tmp, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"]) {
+      Ok(_) => ()
+      Err(e) => {
+        drv_rm_rf(world, tmp)
+        return Err("failed to mark git checkout read-only: " + e)
+      }
+    }
+  }
   if !fs_rename(world, tmp, co) {
     drv_rm_rf(world, tmp)
     if !fs_is_dir(world, co) {
       return Err("failed to move git checkout into " + co)
     }
     return Ok(co)
-  }
-  if c_cli_is_windows() != 0 {
-    drv_set_tree_readonly_native(world, co)
-  } else {
-    let _ = proc_exec_capture(world, ["find", co, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"])
   }
   Ok(co)
 }
@@ -21962,7 +22074,7 @@ fn drv_registry_mirror_oid(world : World, repo : String) -> String {
   if !drv_registry_has_mirror(world, repo) {
     return ""
   }
-  match drv_git(world, ["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+  match drv_git(world, ["--git-dir", repo, "rev-parse", "--verify", "--quiet", "HEAD^0"]) {
     Ok(o) => o
     Err(_) => ""
   }

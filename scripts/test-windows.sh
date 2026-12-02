@@ -1023,10 +1023,30 @@ p = sys.argv[1]
 attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
 assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_READONLY on {p}, attrs={hex(attrs)}"
 PY
-env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" build --locked -o "$TMP_DIR/win_gapp.exe" "$WIN_GIT_APP" 2>"$TMP_DIR/win_git_build.err"
+# Build --locked against a BRAND-NEW EMPTY second CAS so we actually exercise the cold
+# locked-commit mirror clone + `drv_git_has_commit` + atomic read-only checkout path (#266/#268).
+WIN_GIT_CAS2="$WIN_GIT_DIR/cas2"
+mkdir -p "$WIN_GIT_CAS2"
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS2" "$PIONC" build --locked -o "$TMP_DIR/win_gapp.exe" "$WIN_GIT_APP" 2>"$TMP_DIR/win_git_build.err"
+if grep -qi "FIND:\|Parameter format" "$TMP_DIR/win_git_build.err"; then
+  echo "FAIL: Windows locked git build invoked System32 find.exe:" >&2
+  cat "$TMP_DIR/win_git_build.err" >&2
+  exit 1
+fi
+WIN_CO_FILE2="$WIN_GIT_CAS2/git/checkouts/$WIN_GIT_REV/src/lib.pion"
+if [ ! -f "$WIN_CO_FILE2" ] || [ -e "$WIN_GIT_CAS2/git/checkouts/$WIN_GIT_REV/.git" ]; then
+  echo "FAIL: expected clean read-only checkout in second CAS $WIN_CO_FILE2" >&2
+  exit 1
+fi
+python3 - "$(cygpath -w "$WIN_CO_FILE2")" <<'PY'
+import ctypes, sys
+p = sys.argv[1]
+attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
+assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_READONLY on {p}, attrs={hex(attrs)}"
+PY
 WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
-echo "[PASS] Windows locked git dependency without MSYS=noglob & native read-only checkout (no find.exe)"
+echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 
 verify_bench() {
   name="$1"
