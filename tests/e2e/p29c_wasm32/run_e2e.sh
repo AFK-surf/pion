@@ -9228,8 +9228,11 @@ for (const [lbl, wp] of [["rc", rcP], ["alloc", allocP]]) {
 console.log("  wave_p2_fnptr_group_a (normal imports=0 + --profile=rc + --profile=alloc + indirect invoke): OK");
 ' "$P2_DIR/fnptr_norm.wasm" "$P2_DIR/fnptr_rc.wasm" "$P2_DIR/fnptr_alloc.wasm" "$PION_WASM_RT"
 
-# 2. Native vs normal Wasm vs --profile=alloc Wasm (Node & Web) parity on fused SIMD dst==b & to_int64 whitespace
+# 2. Native vs normal Wasm vs --profile=alloc Wasm (Node & Web) parity on fused SIMD dst==b & to_int64 whitespace/BOM/VT/FF
 cat > "$P2_DIR/p2_parity.pion" <<'EOF'
+fn parse_or(s : String, fallback : Int) -> Int {
+  match s.to_int64() { Some(v) => v.to_int(), None => fallback }
+}
 pub fn main(world : World) -> Int {
   let d1 : Array[Float] = [2.0f]
   let a1 : Array[Float] = [3.0f]
@@ -9237,10 +9240,15 @@ pub fn main(world : World) -> Int {
   let d2 : Array[Float] = [2.0f]
   let a2 : Array[Float] = [3.0f]
   let r2 = simd_axpy_dot_f32(d2, 0, a2, 0, 1.0f, d2, 0, 1).to_int()
-  let p_ok = match "-42".to_int64() { Some(v) => v.to_int(), None => 99 }
-  let p_sp = match " 42 ".to_int64() { Some(v) => v.to_int(), None => -1 }
-  let p_nb = match "\u{00A0}42\u{00A0}".to_int64() { Some(v) => v.to_int(), None => -2 }
-  io_println(world, r1.to_string() + ":" + r2.to_string() + ":" + p_ok.to_string() + ":" + p_sp.to_string() + ":" + p_nb.to_string())
+  let p_ok = parse_or("-42", 99)
+  let p_z = parse_or("0000000000000000000000000000000000042", 99)
+  let p_sp = parse_or(" 42 ", -1)
+  let p_nb = parse_or("\u{00A0}42\u{00A0}", -2)
+  let p_vt = parse_or("\u{000B}42", -3)
+  let p_ff = parse_or("\u{000C}42", -4)
+  let p_bom = parse_or("\u{FEFF}42", -5)
+  let p_nl = parse_or("42\n", -6)
+  io_println(world, r1.to_string() + ":" + r2.to_string() + ":" + p_ok.to_string() + ":" + p_z.to_string() + ":" + p_sp.to_string() + ":" + p_nb.to_string() + ":" + p_vt.to_string() + ":" + p_ff.to_string() + ":" + p_bom.to_string() + ":" + p_nl.to_string())
   0
 }
 EOF
@@ -9248,7 +9256,7 @@ PION_CACHE_DIR="$P2_DIR/cas_par_n" "$PIONC" build "$P2_DIR/p2_parity.pion" -o "$
 PION_CACHE_DIR="$P2_DIR/cas_par_w" "$PIONC" build --release --target wasm32 "$P2_DIR/p2_parity.pion" -o "$P2_DIR/p2_parity_wasm.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_par_p" "$PIONC" build --target wasm32 --profile=alloc "$P2_DIR/p2_parity.pion" -o "$P2_DIR/p2_parity_prof.wasm"
 NAT_PAR=$("$P2_DIR/p2_parity_nat")
-if [ "$NAT_PAR" != "36:25:-42:-1:-2" ]; then
+if [ "$NAT_PAR" != "36:25:-42:42:-1:-2:-3:-4:-5:-6" ]; then
   echo "FAIL Wave P2 native parity: got '$NAT_PAR'" >&2
   exit 1
 fi
@@ -9273,5 +9281,69 @@ process.stdout.write(out.join("").trim());
   done
 done
 echo "  wave_p2_simd_and_parse_int_parity (native == wasm == prof-alloc Node+Web = $NAT_PAR): OK"
+
+# 3. Full public Wave P2 template c_fn_ptr matrix under normal, --profile=cpu, --profile=rc, --profile=alloc
+node -e '
+const fs = require("fs");
+const tmpl = fs.readFileSync(process.argv[1], "utf8");
+const re = /#\|function (?:([wlsd]) )?\$(pion_[a-z_0-9]+)\(([^)]*)\)/g;
+const tyMap = { w: "Int", l: "Int64", s: "Float", d: "Double", "": "Unit" };
+const defs = [];
+let m;
+while ((m = re.exec(tmpl)) !== null) {
+  const ret = tyMap[m[1] || ""];
+  const name = m[2];
+  const args = m[3].split(",").map((s) => s.trim()).filter(Boolean).map((a, i) => "p" + i + " : " + tyMap[a[0]]).join(", ");
+  defs.push(`extern "C" fn ext_${name}(${args}) -> ${ret} = "${name}"`);
+  defs.push(`pub extern "C" fn fp_${name}() -> Ptr = "fp_${name}" { c_fn_ptr(ext_${name}) }`);
+}
+if (defs.length < 100) { console.error("FAIL expected >=50 public Wave P2 templates, got", defs.length / 2); process.exit(1); }
+fs.writeFileSync(process.argv[2], defs.join("\n") + "\n");
+' "$ROOT_DIR/compiler/src/core/wasm_rt_ssa.pion" "$P2_DIR/p2_all_fp.pion"
+
+PION_CACHE_DIR="$P2_DIR/cas_af0" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_norm.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_af1" "$PIONC" build --target wasm32 --no-main --profile=cpu "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_cpu.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_af2" "$PIONC" build --target wasm32 --no-main --profile=rc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_rc.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_af3" "$PIONC" build --target wasm32 --no-main --profile=alloc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_alloc.wasm"
+
+node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [normP, cpuP, rcP, allocP, rtPath] = process.argv.slice(1);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", allocP]]) {
+  const b = fs.readFileSync(wp);
+  if (!WebAssembly.validate(b)) { console.error("FAIL p2_all_fp_" + lbl + " invalid wasm"); process.exit(1); }
+  const rt = createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(b, rt.imports);
+  rt.bindExports(instance.exports);
+  const fps = Object.keys(instance.exports).filter((k) => k.startsWith("fp_"));
+  let nz = 0;
+  for (const k of fps) {
+    if (Number(instance.exports[k]()) > 0) nz++;
+  }
+  if (nz !== fps.length) {
+    console.error("FAIL p2_all_fp_" + lbl + ": only " + nz + "/" + fps.length + " non-zero");
+    process.exit(1);
+  }
+  const tbl = instance.exports.__indirect_function_table;
+  const arrLenFn = tbl.get(Number(instance.exports.fp_pion_arr_len()));
+  const atomNewFn = tbl.get(Number(instance.exports.fp_pion_atomic_new()));
+  const atomLoadFn = tbl.get(Number(instance.exports.fp_pion_atomic_load()));
+  const shaFn = tbl.get(Number(instance.exports.fp_pion_sha256_hex()));
+  if (arrLenFn(0n) !== 0n) { console.error("FAIL p2_all_fp_" + lbl + " arr_len(0)"); process.exit(1); }
+  const at = atomNewFn(81n);
+  if (atomLoadFn(at) !== 81n) { console.error("FAIL p2_all_fp_" + lbl + " atomic_load"); process.exit(1); }
+  const hi = instance.exports.memory.buffer.byteLength - 128;
+  const dv = new DataView(instance.exports.memory.buffer);
+  dv.setUint32(hi + 0, 0, true); dv.setUint32(hi + 4, 1, true); dv.setUint32(hi + 8, 0, true);
+  dv.setUint16(hi + 12, 1, true); dv.setUint16(hi + 14, 2, true); dv.setBigUint64(hi + 16, 0n, true);
+  dv.setBigInt64(hi + 24, 0n, true);
+  const dig = shaFn(BigInt(hi + 24));
+  const dv2 = new DataView(instance.exports.memory.buffer);
+  if (dv2.getBigInt64(Number(dig), true) !== 64n) { console.error("FAIL p2_all_fp_" + lbl + " sha256 len"); process.exit(1); }
+}
+console.log("  wave_p2_all_53_template_fnptrs (norm/cpu/rc/alloc 53/53 non-zero + indirect invoke): OK");
+' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$PION_WASM_RT"
 
 echo "p29c_wasm32 E2E: OK"

@@ -1438,7 +1438,9 @@ static inline int pion_is_ascii_ws(char c) {
 PION_MINSIZE int64_t pion_str_to_int(void *s, int32_t *ok_out) {
     if (ok_out) *ok_out = 0;
     PionString *str = (PionString *)s;
-    if (!str || str->len <= 0 || pion_is_ascii_ws(str->data[0])) return 0;
+    if (!str || str->len <= 0) return 0;
+    char c0 = str->data[0];
+    if (!((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+')) return 0;
     errno = 0;
     char *end = NULL;
     long long v = strtoll(str->data, &end, 10);
