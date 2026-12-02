@@ -17012,7 +17012,11 @@ fn wasm_parse_custom_imports(units : Array[String], errs : Array[String]) -> Map
                   },
                 )
             }
+          } else {
+            errs.push("malformed # pion_wasm_import directive for $" + sym)
           }
+        } else {
+          errs.push("malformed # pion_wasm_import directive: missing symbol")
         }
       }
       pos = next_pos
@@ -17050,7 +17054,20 @@ fn wasm_record_ext_call_sym(
     }
     None => ()
   }
-  if plugin_abi && (sym == "pion_plugin_alloc" || sym == "pion_plugin_free") {
+  if plugin_abi && sym == "pion_plugin_alloc" {
+    if !wasm_tys_equal(arg_tys, [WASM_TY_I32]) || (dst_ty != WASM_TY_VOID && dst_ty != WASM_TY_I32) {
+      if u.err.length() == 0 {
+        u.err = "invalid call signature for canonical pion_plugin_alloc: expected (i32) -> i32"
+      }
+    }
+    return
+  }
+  if plugin_abi && sym == "pion_plugin_free" {
+    if !wasm_tys_equal(arg_tys, [WASM_TY_I32]) || dst_ty != WASM_TY_VOID {
+      if u.err.length() == 0 {
+        u.err = "invalid call signature for canonical pion_plugin_free: expected (i32) -> ()"
+      }
+    }
     return
   }
   if trap_panic {
@@ -19280,8 +19297,10 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I32], WASM_TY_VOID))
     def_func_names.push("pion_panic")
   }
+  let mut trap_panic_oob_internal_idx = -1
   if uses_trap_panic_oob {
     let idx = num_imports + internal_sig_idxs.length()
+    trap_panic_oob_internal_idx = idx
     ctx.internal_map.set("pion_panic_oob", idx)
     ctx.internal_ret_tys.set("pion_panic_oob", WASM_TY_VOID)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID))
@@ -19318,6 +19337,20 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     packed_start_fn_idx = num_imports + internal_sig_idxs.length()
     internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
     def_func_names.push("__pion_wasm_start")
+  }
+  // Ensure built-in helpers emitted solely for internal transitive dependencies
+  // (e.g. Map's internal `str_eq`) never shadow explicit user `#wasm_import` bindings
+  // on direct calls or `c_fn_ptr(...)` lookups (internal helpers call via local `*_internal_idx`).
+  if custom_imports.length() > 0 {
+    let mut ci_rm = 0
+    while ci_rm < ctx.import_names.length() {
+      let csym = ctx.import_names[ci_rm]
+      if custom_imports.contains(csym) && !internal_def_set.contains(csym) {
+        ctx.internal_map.remove(csym)
+        ctx.internal_ret_tys.remove(csym)
+      }
+      ci_rm = ci_rm + 1
+    }
   }
   let user_fn_base = num_imports + internal_sig_idxs.length()
   fi = 0
@@ -19572,13 +19605,17 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     )
   }
   if uses_arr_set {
-    let panic_oob_idx = match ctx.internal_map.get("pion_panic_oob") {
-      Some(k) => k
-      None =>
-        match ctx.import_map.get("pion_panic_oob") {
-          Some(k) => k
-          None => 0
-        }
+    let panic_oob_idx = if trap_panic_oob_internal_idx >= 0 {
+      trap_panic_oob_internal_idx
+    } else {
+      match ctx.internal_map.get("pion_panic_oob") {
+        Some(k) => k
+        None =>
+          match ctx.import_map.get("pion_panic_oob") {
+            Some(k) => k
+            None => 0
+          }
+      }
     }
     code_bodies.push(
       wasm_build_arr_set_body(
@@ -19589,13 +19626,17 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     )
   }
   if uses_arr_pop {
-    let panic_oob_idx = match ctx.internal_map.get("pion_panic_oob") {
-      Some(k) => k
-      None =>
-        match ctx.import_map.get("pion_panic_oob") {
-          Some(k) => k
-          None => 0
-        }
+    let panic_oob_idx = if trap_panic_oob_internal_idx >= 0 {
+      trap_panic_oob_internal_idx
+    } else {
+      match ctx.internal_map.get("pion_panic_oob") {
+        Some(k) => k
+        None =>
+          match ctx.import_map.get("pion_panic_oob") {
+            Some(k) => k
+            None => 0
+          }
+      }
     }
     code_bodies.push(wasm_build_arr_pop_body(panic_oob_idx))
   }

@@ -9590,6 +9590,99 @@ if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "
   exit 1
 fi
 
+# R3 regression 1 (P1-1): explicit #wasm_import("custom", "equal") on "pion_str_eq" MUST NOT be shadowed by Map's transitive internal str_eq across dev/release/rc/alloc
+cat > "$P3_DIR/str_eq_map_coexist.pion" <<'EOF'
+#wasm_import("custom", "equal")
+extern "C" fn custom_eq(a : Int64, b : Int64) -> Int = "pion_str_eq"
+
+extern "C" fn raw_map_has(m : Int64, k : Int64) -> Int = "pion_map_has"
+
+pub extern "C" fn call_custom_eq() -> Int = "call_custom_eq" {
+  custom_eq(1L, 1L)
+}
+
+pub extern "C" fn get_custom_eq_fp() -> Ptr = "get_custom_eq_fp" {
+  c_fn_ptr(custom_eq)
+}
+
+pub extern "C" fn get_map_has_fp() -> Ptr = "get_map_has_fp" {
+  c_fn_ptr(raw_map_has)
+}
+
+pub extern "C" fn check_map(k : Int) -> Int = "check_map" {
+  let m : Map[String, String] = Map::new()
+  m.set("alpha", "1")
+  let want = if k == 1 { "alpha" } else { "beta" }
+  if m.contains(want) { 1 } else { 0 }
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_dev.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_rel.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=rc "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_rc.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_alloc.wasm"
+
+# R3 regression 2 (P2-2): mixed #wasm_import + plain extern ABI mismatch fails cleanly with exit 1 (NO SIGABRT) across build, test, and bench!
+cat > "$P3_DIR/bad_mixed_abi.pion" <<'EOF'
+#wasm_import("host", "f")
+extern "C" fn f_i(x : Int) -> Int = "mixed_abi_c"
+extern "C" fn f_d(x : Double) -> Double = "mixed_abi_c"
+pub fn main() -> Int { f_i(1) + f_d(1.0).to_int() }
+test "mixed abi" { assert_eq(f_i(1) + f_d(1.0).to_int(), 0) }
+bench "mixed abi" { let _ = f_i(1) + f_d(1.0).to_int() }
+EOF
+for subcmd in build test bench; do
+  set +e
+  if [ "$subcmd" = "build" ]; then
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 "$P3_DIR/bad_mixed_abi.pion" -o "$P3_DIR/bad_mix.wasm" 2>&1)
+  elif [ "$subcmd" = "test" ]; then
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" test --target wasm32 "$P3_DIR/bad_mixed_abi.pion" 2>&1)
+  else
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" bench --target wasm32 --iters 1 --samples 1 "$P3_DIR/bad_mixed_abi.pion" 2>&1)
+  fi
+  MIX_RC=$?
+  set -e
+  if [ "$MIX_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: pionc $subcmd --target wasm32 should fail cleanly with exit 1 (not SIGABRT), got rc=$MIX_RC out=$MIX_OUT" >&2
+    exit 1
+  fi
+done
+
+# R3 regression 3 (P2-3): wrong-signature call to compiler-generated pion_plugin_alloc / pion_plugin_free must fail with exit 1
+cat > "$P3_DIR/bad_plugin_call_sig.pion" <<'EOF'
+extern "C" fn my_alloc(n : Int) -> Ptr = "pion_plugin_alloc"
+extern "C" fn my_free(p : Ptr) -> Unit = "pion_plugin_free"
+pub extern "C" fn run() -> Int = "run" {
+  let p = my_alloc(16)
+  my_free(p)
+  0
+}
+EOF
+set +e
+BAD_CSIG_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_plugin_call_sig.pion" -o "$P3_DIR/bad_csig.wasm" 2>&1)
+BAD_CSIG_RC=$?
+set -e
+if [ "$BAD_CSIG_RC" -ne 1 ] || ! printf '%s' "$BAD_CSIG_OUT" | grep -q "pion_plugin_alloc"; then
+  echo "FAIL [Wave P3]: wrong-signature call to pion_plugin_alloc should fail cleanly with exit 1, got rc=$BAD_CSIG_RC out=$BAD_CSIG_OUT" >&2
+  exit 1
+fi
+
+# R3 regression 4 (P2-4): hyphen in C symbol rejected cleanly; hyphen in #wasm_import field name works cleanly
+cat > "$P3_DIR/bad_hyphen_csym.pion" <<'EOF'
+#wasm_import("acme", "size")
+extern "C" fn host_size() -> Int = "host-size"
+pub extern "C" fn run() -> Int = "run" { host_size() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_hyphen_csym.pion" -o "$P3_DIR/bad_h.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: hyphenated C symbol with #wasm_import should fail cleanly at parse time" >&2
+  exit 1
+fi
+cat > "$P3_DIR/good_hyphen_field.pion" <<'EOF'
+#wasm_import("acme", "host-size")
+extern "C" fn host_size() -> Int
+pub extern "C" fn run() -> Int = "run" { host_size() }
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/good_hyphen_field.pion" -o "$P3_DIR/good_hyphen_field.wasm"
+
 node --input-type=module -e '
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -9598,7 +9691,8 @@ import { pathToFileURL } from "node:url";
 const [
   wsDevP, wsRelP, wsDefP, wsNoMainP, wsEntryP, wsProfP,
   sfDefP, sfNoMainP, sfTrapP, sfNoMainTrapP, sfPlugP, userOvP,
-  customAllocDevP, customAllocRelP, abiColP, rtPath
+  customAllocDevP, customAllocRelP, abiColP,
+  coexistDevP, coexistRelP, coexistRcP, coexistAllocP, goodHyphenP, rtPath
 ] = process.argv.slice(1);
 
 function assert(cond, msg) {
@@ -9804,7 +9898,47 @@ const abiColInst = new WebAssembly.Instance(abiColMod, {
 rt2.bindExports(abiColInst.exports);
 assert(abiColInst.exports.ping() === 42, "abi_sym_collision ping mismatch");
 
-console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2): OK");
-' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$PION_WASM_RT"
+// H. R3 regression (P1-1): explicit #wasm_import("custom","equal") for "pion_str_eq" survives Map transitive str_eq across all 4 modes
+for (const [label, wp, needsRt] of [
+  ["coexist_dev", coexistDevP, false],
+  ["coexist_rel", coexistRelP, false],
+  ["coexist_rc", coexistRcP, true],
+  ["coexist_alloc", coexistAllocP, true],
+]) {
+  const bytes = fs.readFileSync(wp);
+  assert(WebAssembly.validate(bytes), `${label} invalid wasm`);
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod).map((x) => `${x.module}.${x.name}`);
+  assert(imps.includes("custom.equal"), `${label} missing custom.equal import`);
+  let eqHits = 0;
+  let importsObj = { custom: { equal: (_a, _b) => { eqHits++; return 99; } } };
+  let rtInst = null;
+  if (needsRt) {
+    rtInst = createPionRuntime({});
+    importsObj = { ...rtInst.imports, ...importsObj };
+  }
+  const inst = new WebAssembly.Instance(mod, importsObj);
+  if (rtInst) rtInst.bindExports(inst.exports);
+  assert(inst.exports.call_custom_eq() === 99, `${label} direct call_custom_eq shadowed by internal str_eq`);
+  const eqFp = Number(inst.exports.get_custom_eq_fp());
+  assert(eqFp > 0, `${label} get_custom_eq_fp returned 0`);
+  assert(inst.exports.__indirect_function_table.get(eqFp)(2n, 3n) === 99, `${label} indirect c_fn_ptr(custom_eq) shadowed`);
+  assert(eqHits === 2, `${label} expected 2 custom.equal host calls, got ${eqHits}`);
+  assert(inst.exports.check_map(1) === 1 && inst.exports.check_map(0) === 0, `${label} Map.contains broken`);
+  assert(eqHits === 2, `${label} Map.contains must use internal str_eq, not user custom.equal`);
+  assert(Number(inst.exports.get_map_has_fp()) > 0, `${label} get_map_has_fp returned 0`);
+}
+
+// I. R3 regression (P2-4): hyphenated Wasm field name in #wasm_import("acme", "host-size")
+const ghBytes = fs.readFileSync(goodHyphenP);
+assert(WebAssembly.validate(ghBytes), "good_hyphen_field invalid wasm");
+const ghMod = new WebAssembly.Module(ghBytes);
+const ghImps = WebAssembly.Module.imports(ghMod).map((x) => `${x.module}.${x.name}`);
+assert(JSON.stringify(ghImps) === JSON.stringify(["acme.host-size"]), `good_hyphen_field imports mismatch: ${JSON.stringify(ghImps)}`);
+const ghInst = new WebAssembly.Instance(ghMod, { acme: { "host-size": () => 314 } });
+assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
+
+console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
+' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
 
 echo "p29c_wasm32 E2E: OK"
