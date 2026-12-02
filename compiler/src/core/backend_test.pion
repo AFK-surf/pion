@@ -2444,6 +2444,146 @@ test "p26b_generic_method_option_mono_and_cross_pkg_export_internals" {
   let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["wlib"]).ssa
   assert_true(app_ssa.contains("__mono__ZO("), app_ssa)
   assert_true(app_ssa.contains("__mono_Int("), app_ssa)
+  assert_true(!app_ssa.contains("hash_int__mono"), app_ssa)
+  assert_true(app_ssa.contains("call $pion_pkg_wlib_fn_hash_int("), app_ssa)
+}
+
+///|
+test "xpkg_priv_helper_dedup_export_internals_direct_transitive_stub_and_neg" {
+  // 1. Upstream package with >= 4 non-generic fns + a pub generic fn:
+  //    `exports_internals == true` AND emits a non-empty `.pionstub`.
+  let core_src =
+    #|struct PrivState { base : Int }
+    #|fn PrivState::priv_step(x : Int) -> Int {
+    #|  let mut a = x * 3 + 7
+    #|  let mut i = 0
+    #|  while i < 6 {
+    #|    a = (a ^ (i * 17 + 5)) + 11
+    #|    i = i + 1
+    #|  }
+    #|  a
+    #|}
+    #|fn priv_b(x : Int) -> Int {
+    #|  let mut s = PrivState::priv_step(x)
+    #|  let mut i = 0
+    #|  while i < 5 {
+    #|    s = s + (x * i) + 3
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|fn priv_a(x : Int) -> Int {
+    #|  let a = priv_b(x + 1)
+    #|  let b = priv_b(x + 2)
+    #|  (a ^ b) + 1
+    #|}
+    #|pub fn filler_pub(x : Int) -> Int { x + 1 }
+    #|pub fn generic_entry[T](x : T, y : T, seed : Int) -> Int {
+    #|  let bonus = if x == y { 100 } else { 0 }
+    #|  priv_a(seed) + PrivState::priv_step(seed) + bonus
+    #|}
+  let core_cr = check_source_files_with_imports("corelib", ["lib.pion"], [core_src], [], true)
+  assert_true(core_cr.diagnostics.length() == 0, check_result_to_json(core_cr.diagnostics))
+  assert_true(core_cr.tc.exports_internals, "corelib must set exports_internals")
+  let core_ssa = emit_qbe_package_multi(core_cr.pkg, core_cr.tc, true, false, []).ssa
+  assert_true(core_ssa.contains("export function w $pion_pkg_corelib_fn_priv_a("), core_ssa)
+  assert_true(core_ssa.contains("export function w $pion_pkg_corelib_fn_priv_b("), core_ssa)
+  assert_true(core_ssa.contains("export function w $pion_pkg_corelib_m_PrivState__priv_step("), core_ssa)
+
+  // Verify `.pionstub` round-trip preserves `exports_internals == true`.
+  let core_stub = emit_pion_stub(core_cr.pkg)
+  assert_true(core_stub.length() > 0, "corelib should emit a non-empty .pionstub")
+  let core_stub_cr = check_source_files_with_imports("corelib", ["corelib.pionstub"], [core_stub], [], true)
+  assert_true(core_stub_cr.diagnostics.length() == 0, check_result_to_json(core_stub_cr.diagnostics))
+  assert_true(core_stub_cr.tc.exports_internals, "stub-loaded corelib must preserve exports_internals")
+
+  // 2. Negative control: package with `exports_internals == false` whose small
+  //    inlined `Option`-returning `pub fn` calls a non-exported private leaf
+  //    helper once caller reaches `inline_depth == 3` (must still fall back to `__mono`).
+  let leaf_src =
+    #|fn leaf_priv(x : Int) -> Option[Int] {
+    #|  if x > 0 { Some(x + 19) } else { None }
+    #|}
+    #|pub fn leaf_pub(x : Int) -> Option[Int] {
+    #|  match leaf_priv(x) { Some(v) => Some(v + 1); None => None }
+    #|}
+  let leaf_cr = check_source_files_with_imports("leaflib", ["lib.pion"], [leaf_src], [], true)
+  assert_true(leaf_cr.diagnostics.length() == 0, check_result_to_json(leaf_cr.diagnostics))
+  assert_true(!leaf_cr.tc.exports_internals, "leaflib must NOT set exports_internals")
+  let leaf_ssa = emit_qbe_package_multi(leaf_cr.pkg, leaf_cr.tc, true, false, []).ssa
+  assert_true(!leaf_ssa.contains("export function l $pion_pkg_leaflib_fn_leaf_priv("), leaf_ssa)
+
+  // 3. Direct downstream consumer (both source-loaded and `.pionstub`-loaded corelib)
+  //    must call corelib's exported private helpers directly with ZERO `*__mono` copies,
+  //    while non-exporting leaflib's private helper still falls back to `__mono`.
+  let mid_src =
+    #|import "corelib"
+    #|import "leaflib"
+    #|fn mid_d2(seed : Int) -> Int {
+    #|  match leaflib::leaf_pub(seed) { Some(v) => v; None => 0 }
+    #|}
+    #|fn mid_d1(seed : Int) -> Int {
+    #|  mid_d2(seed) + 1
+    #|}
+    #|pub fn mid_wrap[T](x : T, y : T, seed : Int) -> Int {
+    #|  corelib::generic_entry(x, y, seed) + mid_d1(seed)
+    #|}
+    #|pub fn mid_run(seed : Int) -> Int {
+    #|  corelib::generic_entry(1, 1, seed) + corelib::generic_entry("a", "a", seed + 1) + mid_d1(seed)
+    #|}
+  let mid_cr_src = check_source_files_with_imports(
+    "midlib",
+    ["lib.pion"],
+    [mid_src],
+    [imported_pkg_new("corelib", core_cr.tc), imported_pkg_new("leaflib", leaf_cr.tc)],
+    true,
+  )
+  assert_true(mid_cr_src.diagnostics.length() == 0, check_result_to_json(mid_cr_src.diagnostics))
+  let mid_ssa_src = emit_qbe_package_multi(mid_cr_src.pkg, mid_cr_src.tc, true, false, ["corelib", "leaflib"]).ssa
+  assert_true(!mid_ssa_src.contains("priv_a__mono"), mid_ssa_src)
+  assert_true(!mid_ssa_src.contains("priv_b__mono"), mid_ssa_src)
+  assert_true(!mid_ssa_src.contains("priv_step__mono"), mid_ssa_src)
+  assert_true(mid_ssa_src.contains("call $pion_pkg_corelib_fn_priv_a("), mid_ssa_src)
+  assert_true(mid_ssa_src.contains("call $pion_pkg_corelib_m_PrivState__priv_step("), mid_ssa_src)
+  assert_true(mid_ssa_src.contains("leaf_priv__mono"), mid_ssa_src)
+
+  let mid_cr_stub = check_source_files_with_imports(
+    "midlib",
+    ["lib.pion"],
+    [mid_src],
+    [imported_pkg_new("corelib", core_stub_cr.tc), imported_pkg_new("leaflib", leaf_cr.tc)],
+    true,
+  )
+  assert_true(mid_cr_stub.diagnostics.length() == 0, check_result_to_json(mid_cr_stub.diagnostics))
+  let mid_ssa_stub = emit_qbe_package_multi(mid_cr_stub.pkg, mid_cr_stub.tc, true, false, ["corelib", "leaflib"]).ssa
+  assert_true(!mid_ssa_stub.contains("priv_a__mono"), mid_ssa_stub)
+  assert_true(!mid_ssa_stub.contains("priv_b__mono"), mid_ssa_stub)
+  assert_true(!mid_ssa_stub.contains("priv_step__mono"), mid_ssa_stub)
+  assert_true(mid_ssa_stub.contains("call $pion_pkg_corelib_fn_priv_a("), mid_ssa_stub)
+  assert_true(mid_ssa_stub.contains("call $pion_pkg_corelib_m_PrivState__priv_step("), mid_ssa_stub)
+  assert_true(mid_ssa_stub.contains("leaf_priv__mono"), mid_ssa_stub)
+
+  // 4. 3-hop transitive consumer `app_pkg -> midlib -> corelib` (app_pkg does NOT import corelib):
+  //    must still resolve `corelib`'s `exports_internals` AND `PrivState::priv_step` transitively.
+  let app_src =
+    #|import "midlib"
+    #|pub fn run_app(seed : Int) -> Int {
+    #|  midlib::mid_wrap(true, false, seed)
+    #|}
+  let app_cr = check_source_files_with_imports(
+    "apppkg",
+    ["main.pion"],
+    [app_src],
+    [imported_pkg_new("midlib", mid_cr_stub.tc)],
+    true,
+  )
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, true, false, ["midlib"]).ssa
+  assert_true(!app_ssa.contains("priv_a__mono"), app_ssa)
+  assert_true(!app_ssa.contains("priv_b__mono"), app_ssa)
+  assert_true(!app_ssa.contains("priv_step__mono"), app_ssa)
+  assert_true(app_ssa.contains("call $pion_pkg_corelib_fn_priv_a("), app_ssa)
+  assert_true(app_ssa.contains("call $pion_pkg_corelib_m_PrivState__priv_step("), app_ssa)
 }
 
 ///|
