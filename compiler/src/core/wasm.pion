@@ -16867,15 +16867,29 @@ pub fn emit_wasm_from_ssa_units_prof(
   let num_imports = imp_order.length()
 
   // Finalize internal function indices num_imports..
+  // Emit hot pure-Wasm runtime helpers FIRST (immediately after imports) so their
+  // Wasm function indices stay in the shortest LEB128 range (1-2 bytes instead of
+  // 3 bytes at the end of a 50k+ function module), while keeping all user functions
+  // in their original package-local order for optimal brotli compression locality.
   let internal_sig_idxs : Array[Int] = []
   let def_func_names : Array[String] = []
-  fi = 0
-  while fi < n_funcs {
-    let fname = stream.f_names[fi]
-    ctx.internal_map.set(fname, num_imports + fi)
-    internal_sig_idxs.push(wasm_intern_sig(ctx, stream.f_param_tys[fi], stream.f_ret_tys[fi]))
-    def_func_names.push(fname)
-    fi = fi + 1
+  let mut raw_free_slab_internal_idx = -1
+  let mut drop_s2_internal_idx = -1
+  let mut rc_dec_slow_inner_idx = -1
+  let mut rc_dec_slow_internal_idx = -1
+  let mut rc_dec_internal_idx = -1
+  let mut drop_sig_idx = -1
+  let emit_rc_dec_slow_internal = uses_rc_dec && !prof_alloc
+  let mut rc_dec_void_i64_sig = -1
+  if uses_rc_dec {
+    rc_dec_void_i64_sig = wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID)
+    drop_sig_idx = rc_dec_void_i64_sig
+    let dec_idx = num_imports + internal_sig_idxs.length()
+    rc_dec_internal_idx = dec_idx
+    ctx.internal_map.set("pion_rc_dec", dec_idx)
+    ctx.internal_ret_tys.set("pion_rc_dec", WASM_TY_VOID)
+    internal_sig_idxs.push(rc_dec_void_i64_sig)
+    def_func_names.push("pion_rc_dec")
   }
   let mut rc_inc_internal_idx = -1
   if uses_rc_inc {
@@ -16885,54 +16899,6 @@ pub fn emit_wasm_from_ssa_units_prof(
     ctx.internal_ret_tys.set("pion_rc_inc", WASM_TY_VOID)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID))
     def_func_names.push("pion_rc_inc")
-  }
-  let mut raw_free_slab_internal_idx = -1
-  let mut drop_s2_internal_idx = -1
-  let mut rc_dec_slow_inner_idx = -1
-  let mut rc_dec_slow_internal_idx = -1
-  let mut rc_dec_internal_idx = -1
-  let mut drop_sig_idx = -1
-  let emit_rc_dec_slow_internal = uses_rc_dec && !prof_alloc
-  if uses_rc_dec {
-    let void_i64_sig = wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID)
-    drop_sig_idx = void_i64_sig
-    if emit_rc_dec_slow_internal {
-      let raw_free_idx = num_imports + internal_sig_idxs.length()
-      raw_free_slab_internal_idx = raw_free_idx
-      internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_I32))
-      def_func_names.push("__pion_raw_free_slab")
-      let drop_s2_idx = num_imports + internal_sig_idxs.length()
-      drop_s2_internal_idx = drop_s2_idx
-      internal_sig_idxs.push(
-        wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID),
-      )
-      def_func_names.push("__pion_drop_s2")
-      let slow_inner_idx = num_imports + internal_sig_idxs.length()
-      rc_dec_slow_inner_idx = slow_inner_idx
-      internal_sig_idxs.push(void_i64_sig)
-      def_func_names.push("__pion_rc_dec_slow_inner")
-      let slow_int_idx = num_imports + internal_sig_idxs.length()
-      rc_dec_slow_internal_idx = slow_int_idx
-      ctx.internal_map.set("pion_rc_dec_slow", slow_int_idx)
-      ctx.internal_ret_tys.set("pion_rc_dec_slow", WASM_TY_VOID)
-      internal_sig_idxs.push(void_i64_sig)
-      def_func_names.push("pion_rc_dec_slow")
-    }
-    let dec_idx = num_imports + internal_sig_idxs.length()
-    rc_dec_internal_idx = dec_idx
-    ctx.internal_map.set("pion_rc_dec", dec_idx)
-    ctx.internal_ret_tys.set("pion_rc_dec", WASM_TY_VOID)
-    internal_sig_idxs.push(void_i64_sig)
-    def_func_names.push("pion_rc_dec")
-  }
-  if uses_alloc {
-    let alloc_idx = num_imports + internal_sig_idxs.length()
-    ctx.internal_map.set("pion_alloc", alloc_idx)
-    ctx.internal_ret_tys.set("pion_alloc", WASM_TY_I64)
-    internal_sig_idxs.push(
-      wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I32, WASM_TY_I64], WASM_TY_I64),
-    )
-    def_func_names.push("pion_alloc")
   }
   let mut alloc_uninit_internal_idx = -1
   if uses_alloc_uninit {
@@ -16945,6 +16911,15 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
     def_func_names.push("pion_alloc_uninit")
   }
+  if uses_alloc {
+    let alloc_idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_alloc", alloc_idx)
+    ctx.internal_ret_tys.set("pion_alloc", WASM_TY_I64)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I32, WASM_TY_I64], WASM_TY_I64),
+    )
+    def_func_names.push("pion_alloc")
+  }
   let mut str_eq_internal_idx = -1
   if uses_str_eq {
     let idx = num_imports + internal_sig_idxs.length()
@@ -16956,12 +16931,36 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
     def_func_names.push("pion_str_eq")
   }
-  if uses_int_to_str {
+  if uses_arr_push {
     let idx = num_imports + internal_sig_idxs.length()
-    ctx.internal_map.set("pion_int_to_str", idx)
-    ctx.internal_ret_tys.set("pion_int_to_str", WASM_TY_I64)
-    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I64))
-    def_func_names.push("pion_int_to_str")
+    ctx.internal_map.set("pion_arr_push", idx)
+    ctx.internal_ret_tys.set("pion_arr_push", WASM_TY_VOID)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID),
+    )
+    def_func_names.push("pion_arr_push")
+  }
+  let mut arr_push_owned_internal_idx = -1
+  if uses_arr_push_owned {
+    let idx = num_imports + internal_sig_idxs.length()
+    arr_push_owned_internal_idx = idx
+    ctx.internal_map.set("pion_arr_push_owned", idx)
+    ctx.internal_ret_tys.set("pion_arr_push_owned", WASM_TY_VOID)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID),
+    )
+    def_func_names.push("pion_arr_push_owned")
+  }
+  let mut arr_new_internal_idx = -1
+  if uses_arr_new {
+    let idx = num_imports + internal_sig_idxs.length()
+    arr_new_internal_idx = idx
+    ctx.internal_map.set("pion_arr_new", idx)
+    ctx.internal_ret_tys.set("pion_arr_new", WASM_TY_I64)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32], WASM_TY_I64),
+    )
+    def_func_names.push("pion_arr_new")
   }
   if uses_str_concat {
     let idx = num_imports + internal_sig_idxs.length()
@@ -16980,6 +16979,35 @@ pub fn emit_wasm_from_ssa_units_prof(
       wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_I64),
     )
     def_func_names.push("pion_str_concat_n")
+  }
+  if uses_rc_dec && emit_rc_dec_slow_internal {
+    let raw_free_idx = num_imports + internal_sig_idxs.length()
+    raw_free_slab_internal_idx = raw_free_idx
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_I32))
+    def_func_names.push("__pion_raw_free_slab")
+    let drop_s2_idx = num_imports + internal_sig_idxs.length()
+    drop_s2_internal_idx = drop_s2_idx
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID),
+    )
+    def_func_names.push("__pion_drop_s2")
+    let slow_inner_idx = num_imports + internal_sig_idxs.length()
+    rc_dec_slow_inner_idx = slow_inner_idx
+    internal_sig_idxs.push(rc_dec_void_i64_sig)
+    def_func_names.push("__pion_rc_dec_slow_inner")
+    let slow_int_idx = num_imports + internal_sig_idxs.length()
+    rc_dec_slow_internal_idx = slow_int_idx
+    ctx.internal_map.set("pion_rc_dec_slow", slow_int_idx)
+    ctx.internal_ret_tys.set("pion_rc_dec_slow", WASM_TY_VOID)
+    internal_sig_idxs.push(rc_dec_void_i64_sig)
+    def_func_names.push("pion_rc_dec_slow")
+  }
+  if uses_int_to_str {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_int_to_str", idx)
+    ctx.internal_ret_tys.set("pion_int_to_str", WASM_TY_I64)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I64))
+    def_func_names.push("pion_int_to_str")
   }
   let mut wymix_internal_idx = -1
   if uses_wymix {
@@ -17041,37 +17069,6 @@ pub fn emit_wasm_from_ssa_units_prof(
     ctx.internal_ret_tys.set("pion_map_keys", WASM_TY_I64)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I64))
     def_func_names.push("pion_map_keys")
-  }
-  let mut arr_new_internal_idx = -1
-  if uses_arr_new {
-    let idx = num_imports + internal_sig_idxs.length()
-    arr_new_internal_idx = idx
-    ctx.internal_map.set("pion_arr_new", idx)
-    ctx.internal_ret_tys.set("pion_arr_new", WASM_TY_I64)
-    internal_sig_idxs.push(
-      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32], WASM_TY_I64),
-    )
-    def_func_names.push("pion_arr_new")
-  }
-  if uses_arr_push {
-    let idx = num_imports + internal_sig_idxs.length()
-    ctx.internal_map.set("pion_arr_push", idx)
-    ctx.internal_ret_tys.set("pion_arr_push", WASM_TY_VOID)
-    internal_sig_idxs.push(
-      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID),
-    )
-    def_func_names.push("pion_arr_push")
-  }
-  let mut arr_push_owned_internal_idx = -1
-  if uses_arr_push_owned {
-    let idx = num_imports + internal_sig_idxs.length()
-    arr_push_owned_internal_idx = idx
-    ctx.internal_map.set("pion_arr_push_owned", idx)
-    ctx.internal_ret_tys.set("pion_arr_push_owned", WASM_TY_VOID)
-    internal_sig_idxs.push(
-      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID),
-    )
-    def_func_names.push("pion_arr_push_owned")
   }
   if uses_arr_set {
     let idx = num_imports + internal_sig_idxs.length()
@@ -17411,6 +17408,17 @@ pub fn emit_wasm_from_ssa_units_prof(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
     def_func_names.push("__pion_wasm_start")
   }
+  let user_fn_base = num_imports + internal_sig_idxs.length()
+  fi = 0
+  while fi < n_funcs {
+    let fname = stream.f_names[fi]
+    if !ctx.internal_map.contains(fname) {
+      ctx.internal_map.set(fname, user_fn_base + fi)
+    }
+    internal_sig_idxs.push(wasm_intern_sig(ctx, stream.f_param_tys[fi], stream.f_ret_tys[fi]))
+    def_func_names.push(fname)
+    fi = fi + 1
+  }
 
   // 4. Discover address-taken internal functions (in data sections & non-direct-callee operands)
   di = 0
@@ -17503,41 +17511,19 @@ pub fn emit_wasm_from_ssa_units_prof(
       None => -1
     }
   }
-  if uses_rc_inc {
-    code_bodies.push(wasm_build_rc_inc_body())
+  let rc_dec_slow_imp_idx = match ctx.import_map.get("pion_rc_dec_slow") {
+    Some(k) => k
+    None => 0
   }
   if uses_rc_dec {
-    let slow_imp_idx = match ctx.import_map.get("pion_rc_dec_slow") {
-      Some(k) => k
-      None => 0
-    }
     if emit_rc_dec_slow_internal {
-      code_bodies.push(wasm_build_raw_free_slab_body())
-      code_bodies.push(wasm_build_drop_s2_body(drop_s2_internal_idx, rc_dec_internal_idx))
-      code_bodies.push(
-        wasm_build_rc_dec_slow_body(
-          slow_imp_idx,
-          drop_sig_idx,
-          rc_dec_internal_idx,
-          raw_free_slab_internal_idx,
-          rc_dec_slow_internal_idx,
-          drop_s2_internal_idx,
-        ),
-      )
-      code_bodies.push(
-        wasm_build_rc_dec_slow_entry_body(slow_imp_idx, rc_dec_slow_inner_idx),
-      )
       code_bodies.push(wasm_build_rc_dec_body(rc_dec_slow_internal_idx))
     } else {
-      code_bodies.push(wasm_build_rc_dec_body(slow_imp_idx))
+      code_bodies.push(wasm_build_rc_dec_body(rc_dec_slow_imp_idx))
     }
   }
-  if uses_alloc {
-    let alloc_imp_idx = match ctx.import_map.get("pion_alloc") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(wasm_build_alloc_body(alloc_imp_idx, true))
+  if uses_rc_inc {
+    code_bodies.push(wasm_build_rc_inc_body())
   }
   if uses_alloc_uninit {
     let alloc_u_imp_idx = match ctx.import_map.get("pion_alloc_uninit") {
@@ -17546,11 +17532,40 @@ pub fn emit_wasm_from_ssa_units_prof(
     }
     code_bodies.push(wasm_build_alloc_body(alloc_u_imp_idx, false))
   }
+  if uses_alloc {
+    let alloc_imp_idx = match ctx.import_map.get("pion_alloc") {
+      Some(k) => k
+      None => 0
+    }
+    code_bodies.push(wasm_build_alloc_body(alloc_imp_idx, true))
+  }
   if uses_str_eq {
     code_bodies.push(wasm_build_str_eq_body())
   }
-  if uses_int_to_str {
-    code_bodies.push(wasm_build_int_to_str_body(alloc_uninit_internal_idx))
+  if uses_arr_push {
+    let arr_push_imp_idx = match ctx.import_map.get("pion_arr_push") {
+      Some(k) => k
+      None => 0
+    }
+    code_bodies.push(
+      wasm_build_arr_push_body(arr_push_imp_idx, rc_inc_call_idx),
+    )
+  }
+  if uses_arr_push_owned {
+    let arr_po_imp_idx = match ctx.import_map.get("pion_arr_push_owned") {
+      Some(k) => k
+      None => 0
+    }
+    code_bodies.push(wasm_build_arr_push_body(arr_po_imp_idx, -1))
+  }
+  if uses_arr_new {
+    let arr_new_imp_idx = match ctx.import_map.get("pion_arr_new") {
+      Some(k) => k
+      None => 0
+    }
+    code_bodies.push(
+      wasm_build_arr_new_body(alloc_uninit_internal_idx, arr_new_imp_idx),
+    )
   }
   if uses_str_concat {
     code_bodies.push(wasm_build_str_concat_body(alloc_uninit_internal_idx))
@@ -17563,6 +17578,26 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(
       wasm_build_str_concat_n_body(alloc_uninit_internal_idx, concat_n_imp_idx),
     )
+  }
+  if uses_rc_dec && emit_rc_dec_slow_internal {
+    code_bodies.push(wasm_build_raw_free_slab_body())
+    code_bodies.push(wasm_build_drop_s2_body(drop_s2_internal_idx, rc_dec_internal_idx))
+    code_bodies.push(
+      wasm_build_rc_dec_slow_body(
+        rc_dec_slow_imp_idx,
+        drop_sig_idx,
+        rc_dec_internal_idx,
+        raw_free_slab_internal_idx,
+        rc_dec_slow_internal_idx,
+        drop_s2_internal_idx,
+      ),
+    )
+    code_bodies.push(
+      wasm_build_rc_dec_slow_entry_body(rc_dec_slow_imp_idx, rc_dec_slow_inner_idx),
+    )
+  }
+  if uses_int_to_str {
+    code_bodies.push(wasm_build_int_to_str_body(alloc_uninit_internal_idx))
   }
   if uses_wymix {
     code_bodies.push(wasm_build_wymix_body())
@@ -17600,31 +17635,6 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(
       wasm_build_map_keys_body(arr_new_internal_idx, rc_inc_call_idx),
     )
-  }
-  if uses_arr_new {
-    let arr_new_imp_idx = match ctx.import_map.get("pion_arr_new") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(
-      wasm_build_arr_new_body(alloc_uninit_internal_idx, arr_new_imp_idx),
-    )
-  }
-  if uses_arr_push {
-    let arr_push_imp_idx = match ctx.import_map.get("pion_arr_push") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(
-      wasm_build_arr_push_body(arr_push_imp_idx, rc_inc_call_idx),
-    )
-  }
-  if uses_arr_push_owned {
-    let arr_po_imp_idx = match ctx.import_map.get("pion_arr_push_owned") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(wasm_build_arr_push_body(arr_po_imp_idx, -1))
   }
   if uses_arr_set {
     let panic_oob_idx = match ctx.import_map.get("pion_panic_oob") {
@@ -18013,7 +18023,7 @@ pub fn emit_wasm_from_ssa_units_prof(
     if wasm_is_export_root_name(stream.f_names[fi], stream.f_exps[fi], has_explicit_roots) {
       exp_names.push(stream.f_names[fi])
       exp_kinds.push(0x00)
-      exp_idxs.push(num_imports + fi)
+      exp_idxs.push(user_fn_base + fi)
     }
     fi = fi + 1
   }
@@ -18070,14 +18080,14 @@ pub fn emit_wasm_from_ssa_units_prof(
   if total_code_bodies > 0 {
     sec10_payload_len = wasm_u32_len(total_code_bodies)
     fi = 0
-    while fi < user_code_bodies.length() {
-      let blen = user_code_bodies[fi].length()
+    while fi < code_bodies.length() {
+      let blen = code_bodies[fi].length()
       sec10_payload_len = sec10_payload_len + wasm_u32_len(blen) + blen
       fi = fi + 1
     }
     fi = 0
-    while fi < code_bodies.length() {
-      let blen = code_bodies[fi].length()
+    while fi < user_code_bodies.length() {
+      let blen = user_code_bodies[fi].length()
       sec10_payload_len = sec10_payload_len + wasm_u32_len(blen) + blen
       fi = fi + 1
     }
@@ -18131,17 +18141,17 @@ pub fn emit_wasm_from_ssa_units_prof(
     woff = wasm_ptr_write_u32(p, woff, sec10_payload_len)
     woff = wasm_ptr_write_u32(p, woff, total_code_bodies)
     fi = 0
-    while fi < user_code_bodies.length() {
-      let body = user_code_bodies[fi]
-      woff = wasm_ptr_write_u32(p, woff, body.length())
-      woff = wasm_ptr_write_bytes(p, woff, body)
-      fi = fi + 1
-    }
-    fi = 0
     while fi < code_bodies.length() {
       let body = code_bodies[fi]
       woff = wasm_ptr_write_u32(p, woff, body.length())
       woff = wasm_ptr_write_arr(p, woff, body)
+      fi = fi + 1
+    }
+    fi = 0
+    while fi < user_code_bodies.length() {
+      let body = user_code_bodies[fi]
+      woff = wasm_ptr_write_u32(p, woff, body.length())
+      woff = wasm_ptr_write_bytes(p, woff, body)
       fi = fi + 1
     }
   }
