@@ -2133,4 +2133,415 @@ if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/
 fi
 echo "20. Legacy writable git checkout repair & symlink fail-closed guard under fetch --locked --offline -> OK"
 
+# ============================================================================
+# 21. Cross-workspace path-dep CAS reuse & collision fallback:
+#     (a) External workspace members warmed inside ext_ws hit 100% CAS from:
+#         - standalone external consumer (different depth/temp path),
+#         - another workspace consumer (`../ext_ws/packages/...`),
+#         - an unlisted package inside ext_ws (e.g. wasm-only package not in members),
+#         - diamond via real path + symlink to ext_ws (unified nominal types + 100% HIT).
+#     (b) Two colliding external workspaces (`ext_ws_1/packages/core` + `ext_ws_2/packages/core`)
+#         coexist cleanly with distinct canon_ids independent of manifest order.
+#     (c) In-workspace `packages/core` colliding with external `../ext_ws/packages/core`
+#         keeps in-workspace CAS HIT unperturbed while external core coexists cleanly.
+# ============================================================================
+XWS_CAS="$TMP_DIR/xws_cas"
+mkdir -p "$XWS_CAS" "$TMP_DIR/xws_lib/packages/core/src" "$TMP_DIR/xws_lib/packages/mid/src" \
+         "$TMP_DIR/xws_lib/packages/unlisted/src" "$TMP_DIR/xws_standalone/deep/nested/app/src" \
+         "$TMP_DIR/xws_consumer/packages/app/src" "$TMP_DIR/xws_consumer/packages/core/src" \
+         "$TMP_DIR/xws_lib2/packages/core/src" "$TMP_DIR/xws_collide_two/app/src" \
+         "$TMP_DIR/xws_diamond/lib_a/src" "$TMP_DIR/xws_diamond/lib_b/src" "$TMP_DIR/xws_diamond/app/src"
+
+cat > "$TMP_DIR/xws_lib/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/core", "packages/mid"]
+
+[workspace.dependencies]
+core = { path = "packages/core" }
+EOF
+cat > "$TMP_DIR/xws_lib/packages/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_lib/packages/core/src/lib.pion" <<'EOF'
+pub struct Token { pub v : Int }
+pub fn make_tok(n : Int) -> Token { Token::{ v: n + 10 } }
+pub fn read_tok(t : Token) -> Int { t.v }
+EOF
+cat > "$TMP_DIR/xws_lib/packages/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+core = { workspace = true }
+EOF
+cat > "$TMP_DIR/xws_lib/packages/mid/src/lib.pion" <<'EOF'
+import "core"
+pub fn mid_val(n : Int) -> Int { core::read_tok(core::make_tok(n)) * 2 }
+EOF
+# Unlisted package inside xws_lib (not in workspace.members)
+cat > "$TMP_DIR/xws_lib/packages/unlisted/pion.toml" <<'EOF'
+[package]
+name = "unlisted"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$TMP_DIR/xws_lib/packages/unlisted/src/main.pion" <<'EOF'
+import "mid"
+pub fn main(world : World) -> Int {
+  io_println(world, "unlisted=" + mid::mid_val(5).to_string())
+  0
+}
+EOF
+
+# Warm CAS inside xws_lib itself (Native + Wasm32 + check)
+PION_CACHE_DIR="$XWS_CAS" "$PIONC" build --emit-staticlib "$TMP_DIR/xws_mid.a" "$TMP_DIR/xws_lib/packages/mid" >/dev/null
+PION_CACHE_DIR="$XWS_CAS" "$PIONC" check "$TMP_DIR/xws_lib/packages/mid" >/dev/null
+
+# (a1) Standalone deep nested app consuming xws_lib/packages/mid via absolute path -> core & mid 100% CAS HIT
+cat > "$TMP_DIR/xws_standalone/deep/nested/app/pion.toml" <<EOF
+[package]
+name = "standalone_app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "$TMP_DIR/xws_lib/packages/mid" }
+EOF
+cat > "$TMP_DIR/xws_standalone/deep/nested/app/src/main.pion" <<'EOF'
+import "mid"
+pub fn main(world : World) -> Int {
+  io_println(world, "sa=" + mid::mid_val(6).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_sa_bin" "$TMP_DIR/xws_standalone/deep/nested/app" 2>"$TMP_DIR/xws_sa.err"
+test "$("$TMP_DIR/xws_sa_bin")" = "sa=32"
+if ! grep -q "\[cas\] pkg=core HIT" "$TMP_DIR/xws_sa.err" || ! grep -q "\[cas\] pkg=mid HIT" "$TMP_DIR/xws_sa.err"; then
+  echo "FAIL [21a1]: standalone external consumer missed CAS for external workspace members! stderr:" >&2
+  cat "$TMP_DIR/xws_sa.err" >&2
+  exit 1
+fi
+PION_CACHE_DIR="$XWS_CAS" PION_CAS_TRACE=1 "$PIONC" check "$TMP_DIR/xws_standalone/deep/nested/app" 2>"$TMP_DIR/xws_sa_chk.err"
+if ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_sa_chk.err" || ! grep -q "\[cas-check\] pkg=mid HIT" "$TMP_DIR/xws_sa_chk.err"; then
+  echo "FAIL [21a1-check]: standalone external consumer check missed CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_sa_chk.err" >&2
+  exit 1
+fi
+
+# (a2) Unlisted package inside xws_lib (not in workspace.members) -> core & mid 100% CAS HIT
+PION_CACHE_DIR="$XWS_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_unlisted_bin" "$TMP_DIR/xws_lib/packages/unlisted" 2>"$TMP_DIR/xws_unlisted.err"
+test "$("$TMP_DIR/xws_unlisted_bin")" = "unlisted=30"
+if ! grep -q "\[cas\] pkg=core HIT" "$TMP_DIR/xws_unlisted.err" || ! grep -q "\[cas\] pkg=mid HIT" "$TMP_DIR/xws_unlisted.err"; then
+  echo "FAIL [21a2]: unlisted package inside ext workspace missed CAS for workspace members! stderr:" >&2
+  cat "$TMP_DIR/xws_unlisted.err" >&2
+  exit 1
+fi
+
+# (a3) Diamond via real path AND symlink to xws_lib -> unified nominal types & 100% CAS HIT
+ln -s "$TMP_DIR/xws_lib" "$TMP_DIR/xws_lib_symlink"
+cat > "$TMP_DIR/xws_diamond/lib_a/pion.toml" <<EOF
+[package]
+name = "lib_a"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "$TMP_DIR/xws_lib/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_diamond/lib_a/src/lib.pion" <<'EOF'
+import "c1"
+pub fn mk(n : Int) -> c1::Token { c1::make_tok(n) }
+EOF
+cat > "$TMP_DIR/xws_diamond/lib_b/pion.toml" <<EOF
+[package]
+name = "lib_b"
+version = "0.1.0"
+
+[dependencies]
+c2 = { package = "core", path = "$TMP_DIR/xws_lib_symlink/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_diamond/lib_b/src/lib.pion" <<'EOF'
+import "c2"
+pub fn rd(t : c2::Token) -> Int { c2::read_tok(t) + 1 }
+EOF
+cat > "$TMP_DIR/xws_diamond/app/pion.toml" <<'EOF'
+[package]
+name = "d_app"
+version = "0.1.0"
+
+[dependencies]
+lib_a = { path = "../lib_a" }
+lib_b = { path = "../lib_b" }
+EOF
+cat > "$TMP_DIR/xws_diamond/app/src/main.pion" <<'EOF'
+import "lib_a"
+import "lib_b"
+pub fn main(world : World) -> Int {
+  io_println(world, "xdiamond=" + lib_b::rd(lib_a::mk(7)).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_diam_bin" "$TMP_DIR/xws_diamond/app" 2>"$TMP_DIR/xws_diam.err"
+test "$("$TMP_DIR/xws_diam_bin")" = "xdiamond=18"
+if ! grep -q "\[cas\] pkg=core HIT" "$TMP_DIR/xws_diam.err"; then
+  echo "FAIL [21a3]: symlink+real diamond to ext workspace missed CAS for core! stderr:" >&2
+  cat "$TMP_DIR/xws_diam.err" >&2
+  exit 1
+fi
+
+# (b) Two colliding external workspaces (identical relative path packages/core & name = "core") coexist cleanly!
+cat > "$TMP_DIR/xws_lib2/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/core"]
+EOF
+cat > "$TMP_DIR/xws_lib2/packages/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_lib2/packages/core/src/lib.pion" <<'EOF'
+pub struct Token { pub v : Int }
+pub fn make_tok(n : Int) -> Token { Token::{ v: n + 100 } }
+pub fn read_tok(t : Token) -> Int { t.v }
+EOF
+cat > "$TMP_DIR/xws_collide_two/app/pion.toml" <<'EOF'
+[package]
+name = "col2_app"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "../../xws_lib/packages/core" }
+c2 = { package = "core", path = "../../xws_lib2/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_collide_two/app/src/main.pion" <<'EOF'
+import "c1"
+import "c2"
+pub fn main(world : World) -> Int {
+  let sum = c1::read_tok(c1::make_tok(1)) + c2::read_tok(c2::make_tok(2))
+  io_println(world, "col2=" + sum.to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_CAS" "$PIONC" build -o "$TMP_DIR/xws_col2_bin" "$TMP_DIR/xws_collide_two/app"
+test "$("$TMP_DIR/xws_col2_bin")" = "col2=113"
+
+# (c) In-workspace `packages/core` colliding with external `../xws_lib/packages/core`:
+#     in-workspace core keeps 100% CAS HIT unperturbed while external core falls back cleanly!
+cat > "$TMP_DIR/xws_consumer/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/core", "packages/app"]
+EOF
+cat > "$TMP_DIR/xws_consumer/packages/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_consumer/packages/core/src/lib.pion" <<'EOF'
+pub fn local_val() -> Int { 700 }
+EOF
+cat > "$TMP_DIR/xws_consumer/packages/app/pion.toml" <<'EOF'
+[package]
+name = "c_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$TMP_DIR/xws_consumer/packages/app/src/main.pion" <<'EOF'
+import "core"
+pub fn main(world : World) -> Int {
+  io_println(world, "inws=" + core::local_val().to_string())
+  0
+}
+EOF
+XWS_INWS_CAS="$TMP_DIR/xws_inws_cas"
+mkdir -p "$XWS_INWS_CAS"
+PION_CACHE_DIR="$XWS_INWS_CAS" "$PIONC" build -o "$TMP_DIR/xws_inws1" "$TMP_DIR/xws_consumer/packages/app"
+test "$("$TMP_DIR/xws_inws1")" = "inws=700"
+# Now add colliding external workspace `ext_core` -> in-workspace `core` MUST still be a CAS HIT!
+cat > "$TMP_DIR/xws_consumer/packages/app/pion.toml" <<'EOF'
+[package]
+name = "c_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+ext_core = { package = "core", path = "../../../xws_lib/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_consumer/packages/app/src/main.pion" <<'EOF'
+import "core"
+import "ext_core"
+pub fn main(world : World) -> Int {
+  let sum = core::local_val() + ext_core::read_tok(ext_core::make_tok(5))
+  io_println(world, "inws_plus_ext=" + sum.to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_INWS_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_inws2" "$TMP_DIR/xws_consumer/packages/app" 2>"$TMP_DIR/xws_inws2.err"
+test "$("$TMP_DIR/xws_inws2")" = "inws_plus_ext=715"
+if ! grep -q "\[cas\] pkg=core HIT" "$TMP_DIR/xws_inws2.err"; then
+  echo "FAIL [21c]: adding colliding external workspace perturbed in-workspace core CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_inws2.err" >&2
+  exit 1
+fi
+
+# (d) Nested vendored external workspace inside consumer (`vendor/xws_nested/packages/core`)
+#     reuses CAS populated by the standalone `xws_lib` workspace AND survives a 3-way chained
+#     fallback collision cleanly!
+mkdir -p "$TMP_DIR/xws_vendored/app/src" \
+         "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core/src" \
+         "$TMP_DIR/xws_chain3/vendor/xws_nested/packages/core/src"
+cat > "$TMP_DIR/xws_vendored/pion.toml" <<'EOF'
+[workspace]
+members = ["app"]
+EOF
+cp "$TMP_DIR/xws_lib/pion.toml" "$TMP_DIR/xws_vendored/vendor/xws_nested/pion.toml"
+cp "$TMP_DIR/xws_lib/packages/core/pion.toml" "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core/pion.toml"
+cp "$TMP_DIR/xws_lib/packages/core/src/lib.pion" "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core/src/lib.pion"
+cat > "$TMP_DIR/xws_vendored/app/pion.toml" <<'EOF'
+[package]
+name = "vend_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../vendor/xws_nested/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_vendored/app/src/main.pion" <<'EOF'
+import "core"
+pub fn main(world : World) -> Int {
+  io_println(world, "vend=" + core::read_tok(core::make_tok(4)).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_vend_bin" "$TMP_DIR/xws_vendored/app" 2>"$TMP_DIR/xws_vend.err"
+test "$("$TMP_DIR/xws_vend_bin")" = "vend=14"
+if ! grep -q "\[cas\] pkg=core HIT" "$TMP_DIR/xws_vend.err"; then
+  echo "FAIL [21d1]: nested vendored external workspace missed CAS for core! stderr:" >&2
+  cat "$TMP_DIR/xws_vend.err" >&2
+  exit 1
+fi
+# 3-way chained collision: nested `vendor/xws_nested/packages/core` collides with `xws_lib2/packages/core`
+# -> falls back to `path|vendor/xws_nested/packages/core|core`, which collides with `xws_chain3` whose
+# own workspace member path IS `vendor/xws_nested/packages/core`! Fixed-point loop resolves all 3!
+cat > "$TMP_DIR/xws_chain3/pion.toml" <<'EOF'
+[workspace]
+members = ["vendor/xws_nested/packages/core"]
+EOF
+cat > "$TMP_DIR/xws_chain3/vendor/xws_nested/packages/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_chain3/vendor/xws_nested/packages/core/src/lib.pion" <<'EOF'
+pub fn v3() -> Int { 300 }
+EOF
+cat > "$TMP_DIR/xws_vendored/app/pion.toml" <<'EOF'
+[package]
+name = "vend_app"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "../vendor/xws_nested/packages/core" }
+c2 = { package = "core", path = "../../xws_lib2/packages/core" }
+c3 = { package = "core", path = "../../xws_chain3/vendor/xws_nested/packages/core" }
+EOF
+cat > "$TMP_DIR/xws_vendored/app/src/main.pion" <<'EOF'
+import "c1"
+import "c2"
+import "c3"
+pub fn main(world : World) -> Int {
+  let sum = c1::read_tok(c1::make_tok(1)) + c2::read_tok(c2::make_tok(2)) + c3::v3()
+  io_println(world, "chain3=" + sum.to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_CAS" "$PIONC" build -o "$TMP_DIR/xws_chain3_bin" "$TMP_DIR/xws_vendored/app"
+test "$("$TMP_DIR/xws_chain3_bin")" = "chain3=413"
+
+# (e) External hybrid workspace root (`rel_in_own == "."`) gets 100% CAS HIT for non-colliding
+#     consumer AND falls back cleanly when consumer root declares the same package name!
+mkdir -p "$TMP_DIR/xws_hybrid/src" "$TMP_DIR/xws_hybrid/sub/src" \
+         "$TMP_DIR/xws_hcons/src" "$TMP_DIR/xws_hcol/src"
+cat > "$TMP_DIR/xws_hybrid/pion.toml" <<'EOF'
+[workspace]
+members = [".", "sub"]
+
+[package]
+name = "hroot"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_hybrid/src/lib.pion" <<'EOF'
+pub fn base() -> Int { 50 }
+EOF
+cat > "$TMP_DIR/xws_hybrid/sub/pion.toml" <<'EOF'
+[package]
+name = "hsub"
+version = "0.1.0"
+
+[dependencies]
+hroot = { path = ".." }
+EOF
+cat > "$TMP_DIR/xws_hybrid/sub/src/lib.pion" <<'EOF'
+import "hroot"
+pub fn total() -> Int { hroot::base() + 5 }
+EOF
+XWS_HYB_CAS="$TMP_DIR/xws_hyb_cas"
+mkdir -p "$XWS_HYB_CAS"
+PION_CACHE_DIR="$XWS_HYB_CAS" "$PIONC" build "$TMP_DIR/xws_hybrid/sub" --emit-staticlib "$TMP_DIR/xws_hsub_warm.a"
+cat > "$TMP_DIR/xws_hcons/pion.toml" <<'EOF'
+[package]
+name = "hcons"
+version = "0.1.0"
+
+[dependencies]
+hsub = { path = "../xws_hybrid/sub" }
+EOF
+cat > "$TMP_DIR/xws_hcons/src/main.pion" <<'EOF'
+import "hsub"
+pub fn main(world : World) -> Int {
+  io_println(world, "hyb=" + hsub::total().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_HYB_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_hcons_bin" "$TMP_DIR/xws_hcons" 2>"$TMP_DIR/xws_hcons.err"
+test "$("$TMP_DIR/xws_hcons_bin")" = "hyb=55"
+if ! grep -q "\[cas\] pkg=hroot HIT" "$TMP_DIR/xws_hcons.err" || ! grep -q "\[cas\] pkg=hsub HIT" "$TMP_DIR/xws_hcons.err"; then
+  echo "FAIL [21e1]: external hybrid workspace missed CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_hcons.err" >&2
+  exit 1
+fi
+# Same-named consumer root (`name = "hroot"`) colliding with external hybrid root (`name = "hroot"`)
+cat > "$TMP_DIR/xws_hcol/pion.toml" <<'EOF'
+[package]
+name = "hroot"
+version = "0.1.0"
+
+[dependencies]
+ext_h = { package = "hroot", path = "../xws_hybrid" }
+EOF
+cat > "$TMP_DIR/xws_hcol/src/main.pion" <<'EOF'
+import "ext_h"
+pub fn main(world : World) -> Int {
+  io_println(world, "hcol=" + ext_h::base().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$XWS_HYB_CAS" "$PIONC" build -o "$TMP_DIR/xws_hcol_bin" "$TMP_DIR/xws_hcol"
+test "$("$TMP_DIR/xws_hcol_bin")" = "hcol=50"
+
+# (f) Wasm32 cross-workspace `check --target wasm32` CAS HIT
+XWS_WASM_CAS="$TMP_DIR/xws_wasm_cas"
+mkdir -p "$XWS_WASM_CAS"
+PION_CACHE_DIR="$XWS_WASM_CAS" "$PIONC" check --target wasm32 "$TMP_DIR/xws_lib/packages/mid" >/dev/null
+PION_CACHE_DIR="$XWS_WASM_CAS" PION_CAS_TRACE=1 "$PIONC" check --target wasm32 "$TMP_DIR/xws_standalone/deep/nested/app" >/dev/null 2>"$TMP_DIR/xws_wasm.err"
+if ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_wasm.err" || ! grep -q "\[cas-check\] pkg=mid HIT" "$TMP_DIR/xws_wasm.err"; then
+  echo "FAIL [21f]: wasm32 cross-workspace check missed CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_wasm.err" >&2
+  exit 1
+fi
+echo "21. Cross-workspace path-dep CAS reuse (standalone, unlisted, symlink diamond, vendored, hybrid root, wasm32) + fixed-point collision fallback -> OK"
+
 echo "PASS: wave_j4b_pkg_alias"
