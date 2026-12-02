@@ -1528,7 +1528,7 @@ export function createPionRuntime(options = {}) {
   }
 
   function pion_str_to_int(s, okOut) {
-    const txt = readPionStr(s).trim();
+    const txt = readPionStr(s);
     const okP = pNum(okOut);
     syncViews();
     if (!/^[+-]?\d+$/.test(txt)) {

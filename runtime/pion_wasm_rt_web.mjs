@@ -466,7 +466,7 @@ export function createPionRuntime(opts = {}) {
   }
   const pion_float_to_str = (v) => mkStr(fmtG(Math.fround(v), 7));
   function pion_str_to_int(s, ok) {
-    const t = readStr(s).trim(), op = pNum(ok); sync();
+    const t = readStr(s), op = pNum(ok); sync();
     if (/^[+-]?\d+$/.test(t)) {
       try { const v = BigInt(t); if (v >= -9223372036854775808n && v <= 9223372036854775807n) { if (op) s32(op, 1); return v; } } catch {}
     }

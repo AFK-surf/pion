@@ -8875,7 +8875,7 @@ pub extern "C" fn p2_test_strings_strbuf_bytes() -> Int = "p2_test_strings_strbu
   if "a::b::c".split("::").length() != 3 { ok = 0 }
   if "abc".split("").length() != 1 { ok = 0 }
 
-  match "  -9223372036854775808\t".to_int64() {
+  match "-9223372036854775808".to_int64() {
     Some(v1) => if v1 != (-9223372036854775807L - 1L) { ok = 0 }
     None => ok = 0
   }
@@ -8883,6 +8883,10 @@ pub extern "C" fn p2_test_strings_strbuf_bytes() -> Int = "p2_test_strings_strbu
     Some(v2) => if v2 != 9223372036854775807L { ok = 0 }
     None => ok = 0
   }
+  // Strict native-parity whitespace rejection (ASCII space & Unicode NBSP U+00A0)
+  if " 42 ".to_int64() is Some(_) { ok = 0 }
+  if "\u{00A0}42\u{00A0}".to_int64() is Some(_) { ok = 0 }
+  if "  -9223372036854775808\t".to_int64() is Some(_) { ok = 0 }
   if "9223372036854775808".to_int64() is Some(_) { ok = 0 }
   if "-9223372036854775809".to_int64() is Some(_) { ok = 0 }
   if "12a".to_int64() is Some(_) { ok = 0 }
@@ -8986,6 +8990,13 @@ pub extern "C" fn p2_simd_check() -> Int = "p2_simd_check" {
   let fsum : Array[Float] = [0.0f, 0.0f, 0.0f, 0.0f]
   simd_add_f32(fsum, 0, fa, 0, fb, 0, 4) // [3, 5, 7, 9]
   simd_scale_f32(fsum, 0, fsum, 0, 2.0f, 4) // [6, 10, 14, 18]
+  // Fused ops 5 & 6 with dst == b aliasing (SPEC §4.2: write dst[i] before reading b[i])
+  let md_dst : Array[Float] = [2.0f]
+  let md_a : Array[Float] = [3.0f]
+  let md_r = simd_mul_dot_f32(md_dst, 0, md_a, 0, md_dst, 0, 1) // dst[0]=6, dot=6*6=36
+  let ad_dst : Array[Float] = [2.0f]
+  let ad_a : Array[Float] = [3.0f]
+  let ad_r = simd_axpy_dot_f32(ad_dst, 0, ad_a, 0, 1.0f, ad_dst, 0, 1) // dst[0]=5, dot=5*5=25
   // Mutable Bytes set + overlap-safe blit + bounds-checked bytes_copy_to_ptr
   let bs = "abcdef".to_bytes()
   bs[0] = b'Z'
@@ -8995,7 +9006,7 @@ pub extern "C" fn p2_simd_check() -> Int = "p2_simd_check" {
   ptr_write_u8(rawp, 6L, 0)
   let copied_ok = cstr_to_str(rawp) == "ZbZbcd"
   ptr_free(rawp)
-  if d == -9 && mv_out[0].to_int() == 3 && mv_out[1].to_int() == -38 && fdot.to_int() == 40 && fsum[3].to_int() == 18 && bs.to_string() == "ZbZbcd" && copied_ok { 1 } else { 0 }
+  if d == -9 && mv_out[0].to_int() == 3 && mv_out[1].to_int() == -38 && fdot.to_int() == 40 && fsum[3].to_int() == 18 && md_r.to_int() == 36 && ad_r.to_int() == 25 && bs.to_string() == "ZbZbcd" && copied_ok { 1 } else { 0 }
 }
 
 pub extern "C" fn p2_bytes_copy_oob() -> Int = "p2_bytes_copy_oob" {
@@ -9128,7 +9139,139 @@ const mod = new WebAssembly.Module(bytes);
 if (WebAssembly.Module.imports(mod).length !== 0) { console.error("FAIL Wave P2 shadow imports"); process.exit(1); }
 const inst = new WebAssembly.Instance(mod, {});
 if (inst.exports.run_shadow_p2() !== 1) { console.error("FAIL Wave P2 shadow result"); process.exit(1); }
-console.log("  wave_p2_user_shadow (imports=0 custom sha256_hex): OK");
+console.log("  wave_p2_user_shadow (imports=0 custom pion_atomic_load): OK");
 ' "$P2_DIR/shadow_p2.wasm"
+
+# Wave P2 R2 regressions:
+# 1. Address-taken-only Group-A helpers (pion_str_split / pion_strbuf_push_byte / pion_strbuf_push_str)
+#    under normal, --profile=rc, and --profile=alloc must produce valid Wasm and non-zero callable slots.
+cat > "$P2_DIR/fnptr_prof.pion" <<'EOF'
+extern "C" fn ext_split(s : Ptr, sep : Ptr) -> Ptr = "pion_str_split"
+extern "C" fn ext_sb_byte(sb : Ptr, b : Int) -> Unit = "pion_strbuf_push_byte"
+extern "C" fn ext_sb_str(sb : Ptr, s : Ptr) -> Unit = "pion_strbuf_push_str"
+
+pub extern "C" fn get_split_fp() -> Ptr = "get_split_fp" { c_fn_ptr(ext_split) }
+pub extern "C" fn get_sbb_fp() -> Ptr = "get_sbb_fp" { c_fn_ptr(ext_sb_byte) }
+pub extern "C" fn get_sbs_fp() -> Ptr = "get_sbs_fp" { c_fn_ptr(ext_sb_str) }
+EOF
+
+PION_CACHE_DIR="$P2_DIR/cas_fp0" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/fnptr_prof.pion" -o "$P2_DIR/fnptr_norm.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_fp1" "$PIONC" build --target wasm32 --no-main --profile=rc "$P2_DIR/fnptr_prof.pion" -o "$P2_DIR/fnptr_rc.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_fp2" "$PIONC" build --target wasm32 --no-main --profile=alloc "$P2_DIR/fnptr_prof.pion" -o "$P2_DIR/fnptr_alloc.wasm"
+
+node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [normP, rcP, allocP, rtPath] = process.argv.slice(1);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+// Helper: place an immortal PionString in high scratch memory (far above heap_ptr) and return payload ptr
+function writeImmortalStr(mem, base, text) {
+  const enc = new TextEncoder().encode(text);
+  const dv = new DataView(mem.buffer);
+  const u8 = new Uint8Array(mem.buffer);
+  // 24B PionHeader: owner_tid=0, local_rc=1, shared_rc=0, tag=1(STRING), flags=2(IMMORTAL), drop=0
+  dv.setUint32(base + 0, 0, true);
+  dv.setUint32(base + 4, 1, true);
+  dv.setUint32(base + 8, 0, true);
+  dv.setUint16(base + 12, 1, true);
+  dv.setUint16(base + 14, 2, true);
+  dv.setBigUint64(base + 16, 0n, true);
+  const payload = base + 24;
+  dv.setBigInt64(payload, BigInt(enc.length), true);
+  u8.set(enc, payload + 8);
+  u8[payload + 8 + enc.length] = 0;
+  return BigInt(payload);
+}
+// Normal mode: 0 imports, all 3 fn ptrs non-zero AND invoking split slow path returns 2 parts!
+{
+  const b = fs.readFileSync(normP);
+  if (!WebAssembly.validate(b)) { console.error("FAIL fnptr_norm invalid"); process.exit(1); }
+  const mod = new WebAssembly.Module(b);
+  if (WebAssembly.Module.imports(mod).length !== 0) { console.error("FAIL fnptr_norm imports:", WebAssembly.Module.imports(mod)); process.exit(1); }
+  const inst = new WebAssembly.Instance(mod, {});
+  const spIdx = Number(inst.exports.get_split_fp()), sbIdx = Number(inst.exports.get_sbb_fp()), ssIdx = Number(inst.exports.get_sbs_fp());
+  if (spIdx <= 0 || sbIdx <= 0 || ssIdx <= 0) { console.error("FAIL fnptr_norm zero slot:", spIdx, sbIdx, ssIdx); process.exit(1); }
+  const tbl = inst.exports.__indirect_function_table;
+  const hi = inst.exports.memory.buffer.byteLength - 256;
+  const s1 = writeImmortalStr(inst.exports.memory, hi, "a::b");
+  const sep = writeImmortalStr(inst.exports.memory, hi + 64, "::");
+  const arr = tbl.get(spIdx)(s1, sep);
+  const dv = new DataView(inst.exports.memory.buffer);
+  const arrLen = dv.getBigInt64(Number(arr), true);
+  if (arrLen !== 2n) { console.error("FAIL fnptr_norm indirect split len:", arrLen); process.exit(1); }
+}
+// --profile=rc & --profile=alloc: valid Wasm, instantiates with JS rt, non-zero callable fn ptrs
+for (const [lbl, wp] of [["rc", rcP], ["alloc", allocP]]) {
+  const b = fs.readFileSync(wp);
+  if (!WebAssembly.validate(b)) { console.error("FAIL fnptr_" + lbl + " invalid"); process.exit(1); }
+  const rt = createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(b, rt.imports);
+  rt.bindExports(instance.exports);
+  const spIdx = Number(instance.exports.get_split_fp());
+  const sbIdx = Number(instance.exports.get_sbb_fp());
+  const ssIdx = Number(instance.exports.get_sbs_fp());
+  if (spIdx <= 0 || sbIdx <= 0 || ssIdx <= 0) { console.error("FAIL fnptr_" + lbl + " zero slot:", spIdx, sbIdx, ssIdx); process.exit(1); }
+  const tbl = instance.exports.__indirect_function_table;
+  const hi = instance.exports.memory.buffer.byteLength - 256;
+  const s1 = writeImmortalStr(instance.exports.memory, hi, "a::b");
+  const sep = writeImmortalStr(instance.exports.memory, hi + 64, "::");
+  const arr = tbl.get(spIdx)(s1, sep);
+  const dv = new DataView(instance.exports.memory.buffer);
+  if (dv.getBigInt64(Number(arr), true) !== 2n) { console.error("FAIL fnptr_" + lbl + " indirect split len"); process.exit(1); }
+  const sb = rt.imports.pion_rt.pion_strbuf_new(0n);
+  tbl.get(sbIdx)(sb, 65);
+  tbl.get(ssIdx)(sb, sep);
+  const sbStr = rt.imports.pion_rt.pion_strbuf_to_str(sb);
+  const dv2 = new DataView(instance.exports.memory.buffer);
+  if (dv2.getBigInt64(Number(sbStr), true) !== 3n) { console.error("FAIL fnptr_" + lbl + " indirect strbuf len"); process.exit(1); }
+}
+console.log("  wave_p2_fnptr_group_a (normal imports=0 + --profile=rc + --profile=alloc + indirect invoke): OK");
+' "$P2_DIR/fnptr_norm.wasm" "$P2_DIR/fnptr_rc.wasm" "$P2_DIR/fnptr_alloc.wasm" "$PION_WASM_RT"
+
+# 2. Native vs normal Wasm vs --profile=alloc Wasm (Node & Web) parity on fused SIMD dst==b & to_int64 whitespace
+cat > "$P2_DIR/p2_parity.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let d1 : Array[Float] = [2.0f]
+  let a1 : Array[Float] = [3.0f]
+  let r1 = simd_mul_dot_f32(d1, 0, a1, 0, d1, 0, 1).to_int()
+  let d2 : Array[Float] = [2.0f]
+  let a2 : Array[Float] = [3.0f]
+  let r2 = simd_axpy_dot_f32(d2, 0, a2, 0, 1.0f, d2, 0, 1).to_int()
+  let p_ok = match "-42".to_int64() { Some(v) => v.to_int(), None => 99 }
+  let p_sp = match " 42 ".to_int64() { Some(v) => v.to_int(), None => -1 }
+  let p_nb = match "\u{00A0}42\u{00A0}".to_int64() { Some(v) => v.to_int(), None => -2 }
+  io_println(world, r1.to_string() + ":" + r2.to_string() + ":" + p_ok.to_string() + ":" + p_sp.to_string() + ":" + p_nb.to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$P2_DIR/cas_par_n" "$PIONC" build "$P2_DIR/p2_parity.pion" -o "$P2_DIR/p2_parity_nat"
+PION_CACHE_DIR="$P2_DIR/cas_par_w" "$PIONC" build --release --target wasm32 "$P2_DIR/p2_parity.pion" -o "$P2_DIR/p2_parity_wasm.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_par_p" "$PIONC" build --target wasm32 --profile=alloc "$P2_DIR/p2_parity.pion" -o "$P2_DIR/p2_parity_prof.wasm"
+NAT_PAR=$("$P2_DIR/p2_parity_nat")
+if [ "$NAT_PAR" != "36:25:-42:-1:-2" ]; then
+  echo "FAIL Wave P2 native parity: got '$NAT_PAR'" >&2
+  exit 1
+fi
+for wp in "$P2_DIR/p2_parity_wasm.wasm" "$P2_DIR/p2_parity_prof.wasm"; do
+  for rtp in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+    WPAR=$(node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [wp, rtp] = process.argv.slice(1);
+const { createPionRuntime } = await import(pathToFileURL(rtp).href);
+const out = [];
+const rt = createPionRuntime({ print: (s) => out.push(s), println: (s) => out.push(s) });
+const { instance } = await WebAssembly.instantiate(fs.readFileSync(wp), rt.imports);
+rt.bindExports(instance.exports);
+instance.exports.main(0, 0n);
+process.stdout.write(out.join("").trim());
+' "$wp" "$rtp")
+    if [ "$WPAR" != "$NAT_PAR" ]; then
+      echo "FAIL Wave P2 parity ($wp / $rtp): got '$WPAR' want '$NAT_PAR'" >&2
+      exit 1
+    fi
+  done
+done
+echo "  wave_p2_simd_and_parse_int_parity (native == wasm == prof-alloc Node+Web = $NAT_PAR): OK"
 
 echo "p29c_wasm32 E2E: OK"
