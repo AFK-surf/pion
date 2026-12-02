@@ -1589,6 +1589,36 @@ PY
       exit 1
     fi
   done
+
+  # R3 P1: Patch-level MACOSX_DEPLOYMENT_TARGET (13.5.1 vs 13.5.2) must be preserved
+  # across direct ld, CC cold build, and CC hot build with distinct bin/ CAS keys.
+  CAS_MAC_PATCH_LD="$TMP_DIR/cas_mac_patch_ld"
+  CAS_MAC_PATCH_CC="$TMP_DIR/cas_mac_patch_cc"
+  CAS_MAC_PATCH_CC_COLD="$TMP_DIR/cas_mac_patch_cc_cold"
+  mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
+  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
+  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_cc" "$MAC_SF"
+  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_hot" "$MAC_SF"
+  env CC=/usr/bin/cc -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_cold" "$MAC_SF"
+  for pair in "$TMP_DIR/mac_p1351_ld:13.5.1" "$TMP_DIR/mac_p1351_cc:13.5.1" "$TMP_DIR/mac_p1352_cc_hot:13.5.2" "$TMP_DIR/mac_p1352_cc_cold:13.5.2"; do
+    bin="${pair%:*}"
+    want="${pair#*:}"
+    if ! otool -l "$bin" | grep -q "minos $want"; then
+      echo "FAIL [D.4-macos-patch-minos]: expected minos $want in $bin" >&2
+      otool -l "$bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
+  python3 - "$CAS_MAC_PATCH_CC" <<'PY'
+import glob, os, sys
+bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "bin", "*")))
+if len(bins) != 2:
+    raise SystemExit(f"FAIL [D.4-macos-patch-bin-keys]: expected 2 distinct bin/ keys for 13.5.1 vs 13.5.2, got {bins}")
+PY
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 

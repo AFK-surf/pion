@@ -81,7 +81,7 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
     let c = str_code_at(plist, i)
     if c == 46 {
       dots = dots + 1
-      if dots >= 2 {
+      if dots >= 3 {
         break
       }
       sb.write_char('.')
@@ -103,9 +103,10 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
 }
 
 ///|
-/// Normalizes a macOS version string (`"13"`, `"13.0"`, `"13.5.1"`, `"10.15"`) into
-/// `major.minor` for `arm64_apple`, clamping below Apple Silicon's `11.0` floor so
-/// `qbe --obj --macos-ver`, `clang -cc1as`, `cc -mmacosx-version-min`, and `ld` agree.
+/// Normalizes a macOS version string (`"13"`, `"13.5"`, `"13.5.1"`, `"10.15"`) into
+/// canonical `major.minor` or `major.minor.patch` (preserving non-zero patch numbers)
+/// for `arm64_apple`, clamping below Apple Silicon's `11.0` floor so `qbe --obj --macos-ver`,
+/// `clang -cc1as`, `cc -mmacosx-version-min` (compile & link), and direct `ld` agree.
 fn drv_normalize_arm64_macos_ver(raw : String) -> String {
   let s = drv_trim_ws(raw)
   let n = s.length()
@@ -130,25 +131,63 @@ fn drv_normalize_arm64_macos_ver(raw : String) -> String {
   if major < 11 {
     return "11.0"
   }
-  let mut minor_str = "0"
+  let mut minor = 0
   if i < n && str_code_at(s, i) == 46 {
-    let msb = StringBuilder()
-    let mut j = i + 1
-    while j < n {
-      let c = str_code_at(s, j)
+    i = i + 1
+    while i < n {
+      let c = str_code_at(s, i)
       if c >= 48 && c <= 57 {
-        msb.write_char(c.unsafe_to_char())
-        j = j + 1
+        if minor < 1000 {
+          minor = minor * 10 + (c - 48)
+        }
+        i = i + 1
       } else {
         break
       }
     }
-    let m = msb.to_string()
-    if m.length() > 0 {
-      minor_str = m
+  }
+  let mut patch = 0
+  if i < n && str_code_at(s, i) == 46 {
+    i = i + 1
+    while i < n {
+      let c = str_code_at(s, i)
+      if c >= 48 && c <= 57 {
+        if patch < 1000 {
+          patch = patch * 10 + (c - 48)
+        }
+        i = i + 1
+      } else {
+        break
+      }
     }
   }
-  major.to_string() + "." + minor_str
+  if patch > 0 {
+    major.to_string() + "." + minor.to_string() + "." + patch.to_string()
+  } else {
+    major.to_string() + "." + minor.to_string()
+  }
+}
+
+///|
+/// Formats a normalized macOS version as 3-component `major.minor.patch` for
+/// `clang -cc1as -triple arm64-apple-macosx<ver>` and `ld -platform_version`.
+fn drv_macos_ver_3part(ver : String) -> String {
+  let n = ver.length()
+  let mut dots = 0
+  let mut i = 0
+  while i < n {
+    if str_code_at(ver, i) == 46 {
+      dots = dots + 1
+    }
+    i = i + 1
+  }
+  if dots >= 2 {
+    ver
+  } else if dots == 1 {
+    ver + ".0"
+  } else {
+    ver + ".0.0"
+  }
 }
 
 ///|
@@ -2312,6 +2351,7 @@ fn drv_target_cc_flags(
       flags.push(sysroot)
     }
   } else if qbe_target == "arm64_apple" {
+    flags.push("-mmacosx-version-min=" + drv_detect_macos_ver(world))
     if sysroot.length() > 0 {
       flags.push("-isysroot")
       flags.push(sysroot)
@@ -2372,9 +2412,6 @@ fn drv_target_as_flags(
   driver : String,
 ) -> Array[String] {
   let flags = drv_target_cc_flags(world, qbe_target, sysroot)
-  if qbe_target == "arm64_apple" {
-    flags.push("-mmacosx-version-min=" + drv_detect_macos_ver(world))
-  }
   if qbe_target == "amd64_win" && !drv_is_clang_cl_driver(driver) {
     flags.push("-Wa,-mbig-obj")
   }
@@ -5024,13 +5061,20 @@ fn drv_git_make_tree_readonly(world : World, dir : String) -> Result[Unit, Strin
 /// and recorded via an adjacent `<rev>.ro` marker so normal hot hits take a single stat
 /// while pre-upgrade writable checkouts are repaired once in-place (even under `--offline`).
 fn drv_git_ensure_co_sealed(world : World, co : String) -> Result[Unit, String] {
+  if drv_lstat_kind(co) != 2 {
+    return Err("refusing non-directory git checkout " + co)
+  }
   let marker = co + ".ro"
-  if fs_exists(world, marker) {
+  let mkind = drv_lstat_kind(marker)
+  if mkind == 1 {
     return Ok(())
   }
-  if fs_exists(world, co + "/.git") {
+  if mkind != 0 {
+    return Err("refusing non-regular git checkout seal marker " + marker)
+  }
+  if drv_lstat_kind(co + "/.git") != 0 {
     drv_rm_rf(world, co + "/.git")
-    if fs_exists(world, co + "/.git") {
+    if drv_lstat_kind(co + "/.git") != 0 {
       return Err("failed to remove .git metadata from legacy git checkout " + co)
     }
   }
@@ -5057,11 +5101,15 @@ fn drv_git_checkout(
     return Err("refusing git revision `" + rev + "`: not a full hex commit id")
   }
   let co = ctx.git_root + "/checkouts/" + rev
-  if fs_is_dir(world, co) {
+  let co_kind = drv_lstat_kind(co)
+  if co_kind == 2 {
     match drv_git_ensure_co_sealed(world, co) {
       Err(e) => return Err(e)
       Ok(_) => return Ok(co)
     }
+  }
+  if co_kind != 0 {
+    return Err("refusing non-directory git checkout " + co)
   }
   let _ = fs_mkdir_p(world, ctx.git_root + "/checkouts")
   let tmp = co + ".tmp." + drv_tmp_tag(world, co)
@@ -5093,7 +5141,7 @@ fn drv_git_checkout(
   }
   if !fs_rename(world, tmp, co) {
     drv_rm_rf(world, tmp)
-    if !fs_is_dir(world, co) {
+    if drv_lstat_kind(co) != 2 {
       return Err("failed to move git checkout into " + co)
     }
     match drv_git_ensure_co_sealed(world, co) {
@@ -5155,12 +5203,14 @@ fn drv_git_dep_dir(
     )
   }
   let co_path = ctx.git_root + "/checkouts/" + rev
-  let co_ready = rev.length() > 0 && fs_is_dir(world, co_path)
-  if co_ready {
+  let co_kind = if rev.length() > 0 { drv_lstat_kind(co_path) } else { 0 }
+  if co_kind == 2 {
     match drv_git_ensure_co_sealed(world, co_path) {
       Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
       Ok(_) => ()
     }
+  } else if co_kind != 0 {
+    return Err("git dependency `" + dep.name + "`: refusing non-directory git checkout " + co_path)
   } else {
     if rev.length() > 0 {
       // Locked, but this machine has no checkout yet: make sure the commit is local.
@@ -13895,7 +13945,7 @@ fn drv_build_nodes_objects_entry(
   } else {
     "15.0"
   }
-  let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
+  let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
 
   let n = topo.order.length()
@@ -15027,7 +15077,7 @@ fn drv_build_targets(
         } else {
           "15.0"
         }
-        let ld_ver = qbe_macos_ver + ".0"
+        let ld_ver = drv_macos_ver_3part(qbe_macos_ver)
         let ws_link_key = if prof_mask != 0 {
           built.link_key + "|prof:" + prof_mask.to_string()
         } else {
@@ -15116,8 +15166,8 @@ fn drv_build_targets(
   } else {
     "15.0"
   }
-  let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
-  let ld_ver = qbe_macos_ver + ".0"
+  let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
+  let ld_ver = drv_macos_ver_3part(qbe_macos_ver)
   let single_cc_ver_cache : Map[String, String] = Map([])
   let single_file_hash_memo : Map[String, String] = Map([])
 
@@ -16843,7 +16893,7 @@ fn drv_build_test_bin(
     world,
     qbe_target,
     apple_tools,
-    qbe_macos_ver + ".0",
+    drv_macos_ver_3part(qbe_macos_ver),
     "",
     objs,
     rt_lib,
@@ -17333,7 +17383,7 @@ fn drv_exec_test_jobs(
     if apple_tools.macos_ver.length() > 0 {
       qbe_macos_ver = apple_tools.macos_ver
     }
-    cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
+    cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   }
   let file_hash_memo : Map[String, String] = Map([])
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
@@ -18322,7 +18372,7 @@ fn drv_build_needed_objects(
   } else {
     "15.0"
   }
-  let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
+  let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let keep_native_ssa = drv_keep_native_ssa(world)
   let needed_ssa_stage = if keep_native_ssa {
@@ -32570,7 +32620,7 @@ fn drv_prof_build_modes_obj(
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 { apple_tools.macos_ver } else { "15.0" }
-  let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
+  let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let stamp = drv_tmp_tag(world, obj_path)
   let ssa_tmp = obj_path + ".ssa." + stamp
   let ssa = "export data $pion_prof_build_modes = align 4 { w " + bm.to_string() + " }\n"
@@ -33888,7 +33938,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let apple_tools = drv_probe_apple_tools(world, qbe_target)
     let direct_obj = drv_direct_obj_target(world, qbe_target)
     let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 { apple_tools.macos_ver } else { "15.0" }
-    let cc1as_triple = "arm64-apple-macosx" + qbe_macos_ver + ".0"
+    let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
 
     let mut dep_objs : Array[String] = []
     let mut dep_syms : Array[String] = []
