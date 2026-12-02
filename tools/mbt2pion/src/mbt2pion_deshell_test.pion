@@ -113,26 +113,49 @@ test "deshell: a package that can shadow panic keeps panic-based helpers" {
   ds_eq(files2[0].content, "fn g() -> Unit {\n  x.panic()\n  panic(\"x\")\n  panic(\"y\")\n  s\n}\n")
 }
 
-fn ds_ms_summary_key(src : String, fn_name : String) -> String {
+fn ds_ms_summary_key_ex(src : String, fn_name : String, dep_methods : Map[String, Bool]) -> String {
   let toks = lex_moonbit(src)
-  let pkg = collect_pkg_mutation_summary_tokens([toks])
+  let pkg = collect_pkg_mutation_summary([toks], [], [], empty_pkg_query_types(), dep_methods, Map())
   match lookup_fn_mutation_summary(pkg, fn_name) {
-    Some(s) =>
-    "u=" + s.unknown.to_string() +
-    ",any=" + s.mutates_any_array.to_string() +
-    ",sh=" + s.reaches_shrink.to_string() +
-    ",n=" + s.mutated_elem_types.length().to_string()
+    Some(s) => {
+      let elems = s.mutated_elem_types.keys()
+      elems.sort()
+      let sb = StringBuilder()
+      sb.write_string("u=")
+      sb.write_string(s.unknown.to_string())
+      sb.write_string(",any=")
+      sb.write_string(s.mutates_any_array.to_string())
+      sb.write_string(",sh=")
+      sb.write_string(s.reaches_shrink.to_string())
+      sb.write_string(",fresh=")
+      sb.write_string(pkg.fresh_array_ret_fns.contains(fn_name).to_string())
+      sb.write_string(",elems=[")
+      let mut i = 0
+      while i < elems.length() {
+        if i > 0 { sb.write_char(',') }
+        sb.write_string(elems[i])
+        i = i + 1
+      }
+      sb.write_char(']')
+      sb.to_string()
+    }
     None => "NONE"
   }
 }
 
+fn ds_ms_summary_key(src : String, fn_name : String) -> String {
+  ds_ms_summary_key_ex(src, fn_name, Map())
+}
+
 test "deshell: mutation_summary parity across all A-class native vs compat forms" {
   let src_wrapped =
-  #|pub fn f_str(a : String, b : String) -> Bool {
+  #|pub fn f_str(a : String, b : String, k : Bool) -> Bool {
   #|  let sb = StringBuilder()
   #|  sb.write_string(a)
   #|  let s = mbt_compat::str_to_owned(sb.to_string())
-  #|  mbt_compat::str_has_prefix(a + b, "x") && mbt_compat::str_has_suffix(s, "y")
+  #|  let p1 = mbt_compat::str_has_prefix(a + b, "x")
+  #|  let p2 = mbt_compat::str_has_prefix(if k { a + b } else { b }, "x")
+  #|  p1 && p2 && mbt_compat::str_has_suffix(s, "y")
   #|}
   #|pub fn f_abort(ok : Bool, msg : String) -> Int {
   #|  mbt_compat::assert_true(ok, "a.mbt:1")
@@ -145,6 +168,14 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   #|  }
   #|  1
   #|}
+  #|pub fn f_diverge_tail(xs : Array[Int], msg : String) -> Int {
+  #|  xs.clear()
+  #|  mbt_compat::fail(msg, "a.mbt:4")
+  #|}
+  #|pub fn f_mut_preserve(xs : Array[Int], ok : Bool) -> Unit {
+  #|  mbt_compat::assert_true(ok, "a.mbt:5")
+  #|  xs.push(1)
+  #|}
   #|pub fn f_json(b : Bool, s : String, d : Double) -> String {
   #|  let j0 = mbt_compat::MbtJson::null()
   #|  let j1 = mbt_compat::MbtJson::boolean(b)
@@ -154,13 +185,86 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   #|  if eq { j1.stringify() } else { j3.stringify() }
   #|}
   let (src_native, rewrites) = deshell_compat_content(src_wrapped, true)
-  assert_true(rewrites >= 10, "expected >= 10 A-class rewrites, got " + rewrites.to_string())
-  for name in ["f_str", "f_abort", "f_json"] {
+  assert_true(rewrites >= 12, "expected >= 12 A-class rewrites, got " + rewrites.to_string())
+  for name in ["f_str", "f_abort", "f_diverge_tail", "f_json"] {
     let w_sum = ds_ms_summary_key(src_wrapped, name)
     let n_sum = ds_ms_summary_key(src_native, name)
-    ds_eq(name + "/w:" + w_sum, name + "/w:u=false,any=false,sh=false,n=0")
-    ds_eq(name + "/n:" + n_sum, name + "/n:u=false,any=false,sh=false,n=0")
+    ds_eq(name + "/w:" + w_sum, name + "/w:u=false,any=false,sh=false,fresh=false,elems=[]")
+    ds_eq(name + "/n:" + n_sum, name + "/n:u=false,any=false,sh=false,fresh=false,elems=[]")
   }
+  // Non-empty array mutation summary must match identically across wrapped and native forms.
+  ds_eq(
+    ds_ms_summary_key(src_wrapped, "f_mut_preserve"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+  ds_eq(
+    ds_ms_summary_key(src_native, "f_mut_preserve"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+
+  // Adversarial P1-1: local type `mbt_compat` + method `mbt_compat::assert_true` mutating array must NOT hit compat whitelist.
+  let src_local_mbt_compat =
+  #|struct mbt_compat { v : Int }
+  #|fn mbt_compat::assert_true(xs : Array[Int]) -> Unit { xs.clear() }
+  #|pub fn call_local_compat(xs : Array[Int]) -> Unit {
+  #|  mbt_compat::assert_true(xs)
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_local_mbt_compat, "call_local_compat"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+
+  // Adversarial P1-2: `import "ext" as mbt_compat` aliasing another package must NOT treat `mbt_compat::fail` as diverging or pure.
+  let src_alias_mbt_compat =
+  #|import "ext" as mbt_compat
+  #|pub fn call_ext_fail(xs : Array[Int]) -> Unit {
+  #|  xs.clear()
+  #|  mbt_compat::fail(xs)
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_alias_mbt_compat, "call_ext_fail"),
+    "u=true,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+
+  // Adversarial P1-3: user-defined `StringBuilder::size_hint` returning `Out` must take precedence over builtin StringBuilder ctor.
+  let src_user_size_hint =
+  #|struct Out { xs : Array[Int] }
+  #|fn Out::reset(self : Out) -> Unit { self.xs.clear() }
+  #|fn StringBuilder::size_hint(xs : Array[Int]) -> Out { Out::{ xs: xs } }
+  #|pub fn call_user_size_hint(xs : Array[Int]) -> Unit {
+  #|  StringBuilder::size_hint(xs).reset()
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_user_size_hint, "call_user_size_hint"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+
+  // Adversarial P1-4: previous line ending in fn ident returning StringBuilder must NOT be treated as callee of next-line `(obj).reset()`.
+  let src_newline_paren =
+  #|struct Out { xs : Array[Int] }
+  #|fn Out::reset(self : Out) -> Unit { self.xs.clear() }
+  #|fn previous() -> StringBuilder { StringBuilder() }
+  #|pub fn call_newline_paren(obj : Out) -> Unit {
+  #|  let _f = previous
+  #|  (obj).reset()
+  #|}
+  ds_eq(
+    ds_ms_summary_key(src_newline_paren, "call_newline_paren"),
+    "u=false,any=false,sh=false,fresh=false,elems=[Int]",
+  )
+
+  // Adversarial P1-5: non-builtin `write_view` on StringBuilder must go through dep_methods fail-closed resolution.
+  let src_write_view =
+  #|pub fn call_write_view(xs : Array[Int]) -> Unit {
+  #|  let b = StringBuilder()
+  #|  b.write_view(xs)
+  #|}
+  let dep_m : Map[String, Bool] = Map()
+  dep_m["write_view"] = true
+  ds_eq(
+    ds_ms_summary_key_ex(src_write_view, "call_write_view", dep_m),
+    "u=true,any=false,sh=false,fresh=false,elems=[]",
+  )
 
   // Adversarial negative: top-level `let panic = ...` shadowing builtin `panic` must fail closed (`unknown=true`).
   let src_shadow_panic =
@@ -169,7 +273,10 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   #|pub fn calls_shadowed_panic() -> Unit {
   #|  panic("boom")
   #|}
-  ds_eq(ds_ms_summary_key(src_shadow_panic, "calls_shadowed_panic"), "u=true,any=false,sh=false,n=0")
+  ds_eq(
+    ds_ms_summary_key(src_shadow_panic, "calls_shadowed_panic"),
+    "u=true,any=false,sh=false,fresh=false,elems=[]",
+  )
 
   // Adversarial negative: `if` with mismatched branch types must not mis-infer a built-in type.
   let src_mismatch_if =
@@ -182,5 +289,8 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   #|pub fn bad_if(b : Bool, c : Custom) -> Bool {
   #|  (if b { "ok" } else { c }).starts_with("x")
   #|}
-  ds_eq(ds_ms_summary_key(src_mismatch_if, "bad_if"), "u=true,any=false,sh=false,n=0")
+  ds_eq(
+    ds_ms_summary_key(src_mismatch_if, "bad_if"),
+    "u=true,any=false,sh=false,fresh=false,elems=[]",
+  )
 }
