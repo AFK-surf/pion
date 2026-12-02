@@ -428,7 +428,8 @@ fn ms_is_mbt_compat_pure_ro(m : String) -> Bool {
   m == "ordered_map_is_custom_by" || m == "ordered_set_is_custom_by" ||
   m == "__mbt_slice_owned" || m == "__mbt_slice_borrow" ||
   m == "__mbt_slice_ro_join" || m == "__mbt_slice_ro_show" ||
-  m == "__mbt_debug_fmt" || m == "__mbt_debug_inspect_fmt" || m == "__mbt_repr_fmt"
+  m == "__mbt_debug_fmt" || m == "__mbt_debug_inspect_fmt" || m == "__mbt_repr_fmt" ||
+  m == "mbt_abort" || m == "fail" || m == "assert_true" || m == "assert_false"
 }
 
 fn ms_is_mbt_compat_hof_ro(m : String) -> Bool {
@@ -2077,6 +2078,12 @@ fn ms_infer_expr_ty(
         ms_is_mbt_compat_unshadowed(pkg, local_var_types) {
           return "mbt_compat::MbtJson"
         }
+        if callee.raw == "StringBuilder" &&
+        !pkg.declared_types.contains("StringBuilder") && !pkg.using_types.contains("StringBuilder") &&
+        !local_var_types.contains("StringBuilder") &&
+        !(lp >= 2 && (tokens[lp - 2].kind == TokenKind::ColonColon || tokens[lp - 2].kind == TokenKind::Dot)) {
+          return "StringBuilder"
+        }
         let is_opt_some = callee.raw == "Some" &&
         !pkg.declared_types.contains("Option") && !pkg.using_types.contains("Option") &&
         !pkg.declared_types.contains("Some") && !pkg.using_types.contains("Some") &&
@@ -2185,7 +2192,7 @@ fn ms_infer_expr_ty(
             return ""
           }
           if m == "to_string" {
-            if ms_is_builtin_scalar_ty(recv_ty) { return "String" }
+            if ms_is_builtin_scalar_ty(recv_ty) || rh == "StringBuilder" { return "String" }
             return ""
           }
           if m == "exact_view" || m == "view" || m == "view_from" || m == "as_view" || m == "clamped_view" {
@@ -2431,6 +2438,11 @@ fn ms_infer_expr_ty(
               return "UInt"
             }
           }
+          if q == "StringBuilder" && (callee.raw == "new" || callee.raw == "size_hint") &&
+          !pkg.declared_types.contains("StringBuilder") && !pkg.using_types.contains("StringBuilder") &&
+          !local_var_types.contains("StringBuilder") {
+            return "StringBuilder"
+          }
           match pkg.fn_ret_types.get(q + "::" + callee.raw) {
             Some(rt) => return rt
             None => ()
@@ -2505,14 +2517,20 @@ fn ms_infer_expr_ty(
         }
       }
     }
-    // Parenthesized grouping `(a + b - c)` / `(r.4 & 0xFFi64)` (not a call and not a tuple):
-    // infer numeric type from operands. Guard against call expressions (`fns[0](1)`, `mk()(1)`,
-    // `f[T](1)`, `f(1)`) by requiring that `tokens[lp - 1]` cannot end an expression, and reject
-    // any non-arithmetic/bitwise operator at depth 0.
-    let lp_prev_ends_expr = lp > 0 && ms_tok_can_end_expr(tokens[lp - 1])
+    // Parenthesized grouping `(a + b - c)` / `(s1 + s2)` / `(e)` / `(if c { a } else { b })`
+    // (not a call and not a tuple): guard against call expressions (`fns[0](1)`, `mk()(1)`,
+    // `f[T](1)`, `f(1)`) by requiring that `tokens[lp - 1]` cannot end an expression.
+    let lp_prev_ends_expr = lp > 0 && !tokens[lp].newline_before && ms_tok_can_end_expr(tokens[lp - 1])
     if lp >= 0 && !lp_prev_ends_expr {
+      if lp + 1 < end_i && tokens[lp + 1].kind == TokenKind::Keyword && tokens[lp + 1].raw == "if" {
+        let if_ty = ms_infer_if_expr_ty(pkg, tokens, lp + 1, end_i - 1, content, qfi_opt, local_var_types)
+        if if_ty.length() > 0 {
+          return if_ty
+        }
+      }
       let mut has_comma = false
       let mut has_arith = false
+      let mut only_plus = true
       let mut arith_ty = ""
       let mut arith_ok = true
       let mut prev_was_shift = false
@@ -2538,8 +2556,22 @@ fn ms_infer_expr_ty(
           }
           if !is_end {
             has_arith = true
+            if pkind != TokenKind::Plus {
+              only_plus = false
+              if arith_ty == "String" {
+                arith_ok = false
+              }
+            }
           }
           if pk > seg_start {
+            if is_end && !has_arith && seg_start == lp + 1 {
+              if ms_path_expr_start_token(tokens, pk - 1) == lp + 1 {
+                let single_ty = ms_infer_expr_ty(pkg, tokens, pk - 1, content, qfi_opt, local_var_types)
+                if single_ty.length() > 0 {
+                  return single_ty
+                }
+              }
+            }
             let sub_ty = ms_infer_expr_ty(pkg, tokens, pk - 1, content, qfi_opt, local_var_types)
             if sub_ty == "Double" || sub_ty == "Float" || sub_ty == "Int" || sub_ty == "Int64" || sub_ty == "UInt" || sub_ty == "UInt64" {
               if arith_ty.length() == 0 {
@@ -2547,6 +2579,12 @@ fn ms_infer_expr_ty(
               } else if prev_was_shift && (sub_ty == "Int" || sub_ty == "UInt") {
                 ()
               } else if arith_ty != sub_ty {
+                arith_ok = false
+              }
+            } else if sub_ty == "String" && only_plus {
+              if arith_ty.length() == 0 {
+                arith_ty = "String"
+              } else if arith_ty != "String" {
                 arith_ok = false
               }
             } else {
@@ -2608,6 +2646,119 @@ fn ms_infer_expr_ty(
     }
   }
   ""
+}
+
+fn ms_path_expr_start_token(tokens : Array[Token], end_idx : Int) -> Int {
+  if end_idx < 0 {
+    return -1
+  }
+  let mut h = end_idx
+  while h > 0 {
+    if tokens[h].kind == TokenKind::Question && !tokens[h].newline_before {
+      h = h - 1
+      continue
+    }
+    if tokens[h].kind == TokenKind::RBracket || tokens[h].kind == TokenKind::RParen {
+      let lb = find_open_before(tokens, h, 0)
+      if lb > 0 && (
+        tokens[lb - 1].kind == TokenKind::Ident || tokens[lb - 1].kind == TokenKind::UpperIdent ||
+        tokens[lb - 1].kind == TokenKind::RBracket || tokens[lb - 1].kind == TokenKind::RParen ||
+        tokens[lb - 1].kind == TokenKind::Question
+      ) {
+        h = lb - 1
+        continue
+      }
+      if lb >= 0 {
+        h = lb
+      }
+      break
+    }
+    if h >= 2 && tokens[h - 1].kind == TokenKind::Dot && (
+      tokens[h - 2].kind == TokenKind::Ident || tokens[h - 2].kind == TokenKind::UpperIdent ||
+      tokens[h - 2].kind == TokenKind::RBracket || tokens[h - 2].kind == TokenKind::RParen ||
+      tokens[h - 2].kind == TokenKind::Question
+    ) {
+      h = h - 2
+      continue
+    }
+    if h >= 2 && tokens[h - 1].kind == TokenKind::ColonColon && (
+      tokens[h - 2].kind == TokenKind::Ident || tokens[h - 2].kind == TokenKind::UpperIdent
+    ) {
+      h = h - 2
+      continue
+    }
+    break
+  }
+  h
+}
+
+fn ms_infer_simple_block_tail_ty(
+  pkg : PkgMutationSummary,
+  tokens : Array[Token],
+  lb : Int,
+  rb : Int,
+  content : String,
+  qfi_opt : Option[QtFileIndex],
+  local_var_types : Map[String, String],
+) -> String {
+  if rb <= lb + 1 {
+    return ""
+  }
+  if ms_path_expr_start_token(tokens, rb - 1) != lb + 1 {
+    return ""
+  }
+  ms_infer_expr_ty(pkg, tokens, rb - 1, content, qfi_opt, local_var_types)
+}
+
+fn ms_infer_if_expr_ty(
+  pkg : PkgMutationSummary,
+  tokens : Array[Token],
+  if_i : Int,
+  end_i : Int,
+  content : String,
+  qfi_opt : Option[QtFileIndex],
+  local_var_types : Map[String, String],
+) -> String {
+  if if_i < 0 || if_i >= end_i || tokens[if_i].kind != TokenKind::Keyword || tokens[if_i].raw != "if" {
+    return ""
+  }
+  let mut lb1 = -1
+  let mut d = 0
+  let mut k = if_i + 1
+  while k <= end_i {
+    let kk = tokens[k].kind
+    if kk == TokenKind::LParen || kk == TokenKind::LBracket {
+      d = d + 1
+    } else if kk == TokenKind::RParen || kk == TokenKind::RBracket {
+      if d > 0 { d = d - 1 }
+    } else if d == 0 && kk == TokenKind::LBrace {
+      lb1 = k
+      break
+    }
+    k = k + 1
+  }
+  if lb1 < 0 {
+    return ""
+  }
+  let rb1 = find_matching_delim(tokens, lb1)
+  if rb1 <= lb1 || rb1 + 2 > end_i {
+    return ""
+  }
+  if tokens[rb1 + 1].kind != TokenKind::Keyword || tokens[rb1 + 1].raw != "else" {
+    return ""
+  }
+  let t1 = ms_infer_simple_block_tail_ty(pkg, tokens, lb1, rb1, content, qfi_opt, local_var_types)
+  if t1.length() == 0 {
+    return ""
+  }
+  let t2 = if tokens[rb1 + 2].kind == TokenKind::LBrace && find_matching_delim(tokens, rb1 + 2) == end_i {
+    ms_infer_simple_block_tail_ty(pkg, tokens, rb1 + 2, end_i, content, qfi_opt, local_var_types)
+  } else if tokens[rb1 + 2].kind == TokenKind::Keyword && tokens[rb1 + 2].raw == "if" {
+    ms_infer_if_expr_ty(pkg, tokens, rb1 + 2, end_i, content, qfi_opt, local_var_types)
+  } else {
+    ""
+  }
+  if t1 == t2 { t1 } else { "" }
 }
 
 fn ms_parse_nonneg_int(s : String) -> Int {
@@ -4145,6 +4296,7 @@ fn ms_scan_span(
               } else if ms_is_qualified_external_ty(recv_ty) || pkg.using_types.contains(recv_head) {
                 ms_resolve_cross_pkg_method_call(pkg, m, recv_ty, recv_head, sum)
               } else if ms_is_builtin_scalar_ty(recv_ty) ||
+              (m == "to_string" && recv_head == "StringBuilder" && ms_is_unshadowed_builtin_head(pkg, recv_ty, recv_head, m, active_generics)) ||
               (m == "equal" && ms_ty_is_pure_eq(recv_ty, pkg.pure_eq_types, active_generics) && !pkg.fn_keys.contains(recv_head + "::" + m)) {
                 ()
               } else if recv_head.length() > 0 && pkg.fn_keys.contains(recv_head + "::" + m) {
@@ -4153,6 +4305,10 @@ fn ms_scan_span(
                 // Class 1: derive-generated or external Show/Compare/Eq/Hash method -> fail-closed!
                 sum.unknown = true
               }
+            } else if recv_head == "StringBuilder" &&
+            ms_is_unshadowed_builtin_head(pkg, recv_ty, recv_head, m, active_generics) &&
+            (m == "write_string" || m == "write_char" || m == "write_byte" || m == "write_substring" || m == "write_view" || m == "reset") {
+              ()
             } else if m == "contains" && (recv_ty == "String" || recv_head == "StrView" || recv_head == "StringView") &&
             ms_is_unshadowed_builtin_head(pkg, recv_ty, recv_head, m, active_generics) {
               ()
@@ -4496,8 +4652,9 @@ fn ms_scan_span(
               sum.unknown = true
             } else if pkg.fn_keys.contains(name) {
               ms_add_call_effect(pkg, name, sum, callees_out, collect_edges)
-            } else if name == "panic" || name == "abort" ||
-            (name == "physical_equal" && !pkg.top_level_bindings.contains(name) && !local_var_types.contains(name)) {
+            } else if (name == "panic" || name == "abort" || name == "physical_equal") &&
+            !pkg.top_level_bindings.contains(name) && !pkg.using_value_targets.contains(name) &&
+            !local_var_types.contains(name) {
               ()
             } else if !pkg.top_level_value_bindings.contains(name) && pkg.using_value_targets.contains(name) {
               match ms_lookup_using_value_summary(pkg, name) {
@@ -8216,7 +8373,8 @@ fn ms_fn_unconditionally_diverges(
     }
     if etk.kind == TokenKind::Question ||
     (etk.kind == TokenKind::Keyword && (etk.raw == "raise" || etk.raw == "try")) ||
-    (etk.kind == TokenKind::Ident && etk.raw == "fail" && ek + 1 < body_close && tokens[ek + 1].kind == TokenKind::LParen) {
+    (etk.kind == TokenKind::Ident && etk.raw == "fail" && ek + 1 < body_close && tokens[ek + 1].kind == TokenKind::LParen &&
+      !(ek >= 2 && tokens[ek - 1].kind == TokenKind::ColonColon && tokens[ek - 2].raw == "mbt_compat")) {
       return false
     }
     ek = ek + 1
@@ -8263,9 +8421,10 @@ fn ms_fn_unconditionally_diverges(
       return true
     }
   }
-  // 2. Direct `mbt_compat::mbt_abort(...)`
+  // 2. Direct `mbt_compat::mbt_abort(...)` or `mbt_compat::fail(...)`
   if last_s + 4 < last_e && tokens[last_s].kind == TokenKind::Ident && tokens[last_s].raw == "mbt_compat" &&
-  tokens[last_s + 1].kind == TokenKind::ColonColon && tokens[last_s + 2].raw == "mbt_abort" &&
+  tokens[last_s + 1].kind == TokenKind::ColonColon &&
+  (tokens[last_s + 2].raw == "mbt_abort" || tokens[last_s + 2].raw == "fail") &&
   tokens[last_s + 3].kind == TokenKind::LParen &&
   find_matching_delim(tokens, last_s + 3) == last_e - 1 &&
   ms_is_mbt_compat_unshadowed(pkg, vt) {

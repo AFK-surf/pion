@@ -112,3 +112,75 @@ test "deshell: a package that can shadow panic keeps panic-based helpers" {
   assert_eq(n2, 2)
   ds_eq(files2[0].content, "fn g() -> Unit {\n  x.panic()\n  panic(\"x\")\n  panic(\"y\")\n  s\n}\n")
 }
+
+fn ds_ms_summary_key(src : String, fn_name : String) -> String {
+  let toks = lex_moonbit(src)
+  let pkg = collect_pkg_mutation_summary_tokens([toks])
+  match lookup_fn_mutation_summary(pkg, fn_name) {
+    Some(s) =>
+    "u=" + s.unknown.to_string() +
+    ",any=" + s.mutates_any_array.to_string() +
+    ",sh=" + s.reaches_shrink.to_string() +
+    ",n=" + s.mutated_elem_types.length().to_string()
+    None => "NONE"
+  }
+}
+
+test "deshell: mutation_summary parity across all A-class native vs compat forms" {
+  let src_wrapped =
+  #|pub fn f_str(a : String, b : String) -> Bool {
+  #|  let sb = StringBuilder()
+  #|  sb.write_string(a)
+  #|  let s = mbt_compat::str_to_owned(sb.to_string())
+  #|  mbt_compat::str_has_prefix(a + b, "x") && mbt_compat::str_has_suffix(s, "y")
+  #|}
+  #|pub fn f_abort(ok : Bool, msg : String) -> Int {
+  #|  mbt_compat::assert_true(ok, "a.mbt:1")
+  #|  mbt_compat::assert_false(!ok, "a.mbt:2")
+  #|  if !ok {
+  #|    mbt_compat::fail(msg, "a.mbt:3")
+  #|  }
+  #|  if msg == "" {
+  #|    mbt_compat::mbt_abort("empty")
+  #|  }
+  #|  1
+  #|}
+  #|pub fn f_json(b : Bool, s : String, d : Double) -> String {
+  #|  let j0 = mbt_compat::MbtJson::null()
+  #|  let j1 = mbt_compat::MbtJson::boolean(b)
+  #|  let j2 = mbt_compat::MbtJson::number(d)
+  #|  let j3 = mbt_compat::MbtJson::string(s)
+  #|  let eq = j0 == j1 && j2 == j3
+  #|  if eq { j1.stringify() } else { j3.stringify() }
+  #|}
+  let (src_native, rewrites) = deshell_compat_content(src_wrapped, true)
+  assert_true(rewrites >= 10, "expected >= 10 A-class rewrites, got " + rewrites.to_string())
+  for name in ["f_str", "f_abort", "f_json"] {
+    let w_sum = ds_ms_summary_key(src_wrapped, name)
+    let n_sum = ds_ms_summary_key(src_native, name)
+    ds_eq(name + "/w:" + w_sum, name + "/w:u=false,any=false,sh=false,n=0")
+    ds_eq(name + "/n:" + n_sum, name + "/n:u=false,any=false,sh=false,n=0")
+  }
+
+  // Adversarial negative: top-level `let panic = ...` shadowing builtin `panic` must fail closed (`unknown=true`).
+  let src_shadow_panic =
+  #|fn mut_arr(xs : Array[Int]) -> Unit { xs.push(1) }
+  #|let panic : (String) -> Unit = fn(_m) { () }
+  #|pub fn calls_shadowed_panic() -> Unit {
+  #|  panic("boom")
+  #|}
+  ds_eq(ds_ms_summary_key(src_shadow_panic, "calls_shadowed_panic"), "u=true,any=false,sh=false,n=0")
+
+  // Adversarial negative: `if` with mismatched branch types must not mis-infer a built-in type.
+  let src_mismatch_if =
+  #|struct Custom { x : Int }
+  #|pub fn Custom::starts_with(self : Custom, p : String) -> Bool {
+  #|  let _ = self
+  #|  let _ = p
+  #|  true
+  #|}
+  #|pub fn bad_if(b : Bool, c : Custom) -> Bool {
+  #|  (if b { "ok" } else { c }).starts_with("x")
+  #|}
+  ds_eq(ds_ms_summary_key(src_mismatch_if, "bad_if"), "u=true,any=false,sh=false,n=0")
+}
