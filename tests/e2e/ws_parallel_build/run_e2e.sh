@@ -1799,8 +1799,8 @@ PION_CACHE_DIR="$CAS_HERM_COLD" PION_NO_WASM_OPT=1 \
   "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_COLD" \
   "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app" >/dev/null
-env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_COLD" \
-  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/prof_app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_COLD" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/prof_app" >/dev/null)
 
 # Now warm CAS with `base` (extra present in [dependencies]), then switch back to `head`
 cat > "$HERM_WS/app/pion.toml" <<'EOF'
@@ -1816,8 +1816,8 @@ PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
   "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_WARM" \
   "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app" >/dev/null
-env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
-  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/prof_app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/prof_app" >/dev/null)
 
 cat > "$HERM_WS/app/pion.toml" <<'EOF'
 [package]
@@ -1831,8 +1831,8 @@ PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
   "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_WARM" \
   "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app" >/dev/null
-env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
-  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/prof_app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/prof_app" >/dev/null)
 
 if ! cmp -s "$TMP_DIR/d5_cold/app.wasm" "$TMP_DIR/d5_warm/app.wasm"; then
   echo "FAIL [D.5-xpkg-cas-hermetic-wasm]: warm-CAS wasm32 diverged from cold-CAS wasm32" >&2
