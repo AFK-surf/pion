@@ -7109,11 +7109,18 @@ let c1 : ui::Style = ui::css("a1")
 let c2 : ui::Style = ui::css("a2")
 let c3 : ui::Style = ui::css("a3")
 let c4 : ui::Style = ui::css("a4")
+let c5 : ui::Style = ui::css("a5")
+let c6 : ui::Style = ui::css("a6")
+let c7 : ui::Style = ui::css("a7")
 let mid : ui::Style = ui::alt("m0")
 let d0 : ui::Style = ui::css("b0")
 let d1 : ui::Style = ui::css("b1")
 let d2 : ui::Style = ui::css("b2")
 let d3 : ui::Style = ui::css("b3")
+let d4 : ui::Style = ui::css("b4")
+let d5 : ui::Style = ui::css("b5")
+let d6 : ui::Style = ui::css("b6")
+let d7 : ui::Style = ui::css("b7")
 
 pub let PAIRS : Array[(String, String)] = [
   ("en.ok", "OK"),
@@ -7121,6 +7128,9 @@ pub let PAIRS : Array[(String, String)] = [
   ("en.save", "Save"),
   ("en.quit", "Quit"),
   ("en.help", "Help"),
+  ("en.open", "Open"),
+  ("en.edit", "Edit"),
+  ("en.view", "View"),
 ]
 
 fn make_rows() -> Array[Row] {
@@ -7129,6 +7139,10 @@ fn make_rows() -> Array[Row] {
     Row::{ k: "k1", v: "v1", n: 0, f: 0.25f, ok: false, opt: Option::None },
     Row::{ k: "k2", v: "v2", n: 42, f: 2.5f, ok: true, opt: None },
     Row::{ k: "k3", v: "v3", n: 99, f: 3.75f, ok: false, opt: None },
+    Row::{ k: "k4", v: "v4", n: 10, f: 1.0f, ok: true, opt: None },
+    Row::{ k: "k5", v: "v5", n: 20, f: 2.0f, ok: false, opt: None },
+    Row::{ k: "k6", v: "v6", n: 30, f: 3.0f, ok: true, opt: None },
+    Row::{ k: "k7", v: "v7", n: 40, f: 4.0f, ok: false, opt: None },
   ]
 }
 
@@ -7138,6 +7152,10 @@ fn make_muts() -> Array[MutItem] {
     MutItem::{ name: "m1", tag: None, id: 20 },
     MutItem::{ name: "m2", tag: None, id: 30 },
     MutItem::{ name: "m3", tag: None, id: 40 },
+    MutItem::{ name: "m4", tag: None, id: 50 },
+    MutItem::{ name: "m5", tag: None, id: 60 },
+    MutItem::{ name: "m6", tag: None, id: 70 },
+    MutItem::{ name: "m7", tag: None, id: 80 },
   ]
 }
 
@@ -7152,7 +7170,7 @@ fn exercise_temp(iter : Int) -> Int {
   if !(b[1].tag is None) {
     panic("fresh opt field aliased")
   }
-  a[0].name.length() + b[3].id
+  a[0].name.length() + b[7].id
 }
 
 pub extern "C" fn w3a_temp_probe(n : Int) -> Int = "w3a_temp_probe" {
@@ -7160,20 +7178,20 @@ pub extern "C" fn w3a_temp_probe(n : Int) -> Int = "w3a_temp_probe" {
   let mut i = 0
   while i < n {
     let rs = make_rows()
-    acc = acc + rs[i % 4].n + exercise_temp(i)
+    acc = acc + rs[i % 8].n + exercise_temp(i)
     i = i + 1
   }
   acc
 }
 
 pub fn main(world : World) -> Int {
-  if c0.seq != 1 || c4.seq != 5 || mid.seq != 15 || d0.seq != 16 || d3.seq != 19 {
+  if c0.seq != 1 || c7.seq != 8 || mid.seq != 18 || d0.seq != 19 || d7.seq != 26 {
     panic("bad str1 batch init order")
   }
-  if c0.raw != "a0" || mid.raw != "m0" || d3.raw != "b3" {
+  if c0.raw != "a0" || mid.raw != "m0" || d7.raw != "b7" {
     panic("bad str1 batch payload")
   }
-  if PAIRS.length() != 5 || PAIRS[0].0 != "en.ok" || PAIRS[4].1 != "Help" {
+  if PAIRS.length() != 8 || PAIRS[0].0 != "en.ok" || PAIRS[7].1 != "View" {
     panic("bad tuple table")
   }
   let rows = make_rows()
@@ -7189,7 +7207,7 @@ pub fn main(world : World) -> Int {
     acc = acc + exercise_temp(i)
     i = i + 1
   }
-  io_println(world, "w3a_ok:" + d3.seq.to_string() + ":" + acc.to_string())
+  io_println(world, "w3a_ok:" + d7.seq.to_string() + ":" + acc.to_string())
   0
 }
 EOF
@@ -7212,7 +7230,7 @@ const { pathToFileURL } = require("url");
   const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
   rt.bindExports(instance.exports);
   const rc = instance.exports.main(0, 0n);
-  if (rc !== 0 || out.trim() !== natOut.trim() || !out.trim().startsWith("w3a_ok:19:")) {
+  if (rc !== 0 || out.trim() !== natOut.trim() || !out.trim().startsWith("w3a_ok:26:")) {
     console.error("FAIL w3a parity:", rc, JSON.stringify(out), JSON.stringify(natOut));
     process.exit(1);
   }
@@ -7237,16 +7255,61 @@ const { pathToFileURL } = require("url");
     }
     return live;
   };
-  // Only the 5 tuple elements + 1 backing buffer owned by immortal global PAIRS remain live.
+  // Only the 8 tuple elements + 1 backing buffer owned by immortal global PAIRS remain live.
   const baseLive = countNonImmortal();
   const probe1 = instance.exports.w3a_temp_probe(20);
   const afterLive = countNonImmortal();
-  if (baseLive !== 6 || afterLive !== baseLive || probe1 <= 0) {
+  if (baseLive !== 9 || afterLive !== baseLive || probe1 <= 0) {
     console.error("FAIL w3a leak check: baseLive=" + baseLive + " afterLive=" + afterLive + " probe1=" + probe1);
     process.exit(1);
   }
   console.log("  wasm_size_opts (Wave 3A tuple/struct tables + str1 batch + delta_leaked=0): OK (" + out.trim() + ")");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3a_rel.wasm" "$PION_WASM_RT" "$W3A_NAT_OUT"
+
+# Regression 8b (Wave 3A P1): extern "C" exports colliding with __pion_const_obj_arr / __pion_const_ptr32_obj_arr.
+cat > "$WSZ_DIR/w3a_clash.pion" <<'EOF'
+pub extern "C" fn user_h1(x : Int) -> Int = "__pion_const_obj_arr" { x + 1 }
+pub extern "C" fn user_h2(x : Int) -> Int = "__pion_const_ptr32_obj_arr" { x + 2 }
+
+pub fn pairs() -> Array[(String, String)] {
+  [
+    ("k0", "v0"), ("k1", "v1"), ("k2", "v2"), ("k3", "v3"),
+    ("k4", "v4"), ("k5", "v5"), ("k6", "v6"), ("k7", "v7"),
+  ]
+}
+
+pub fn main(world : World) -> Int {
+  let ps = pairs()
+  io_println(world, (user_h1(40) + user_h2(0)).to_string() + ":" + ps.length().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3a_clash_nat" "$PIONC" build "$WSZ_DIR/w3a_clash.pion" -o "$WSZ_DIR/w3a_clash_nat"
+W3A_CLASH_NAT="$("$WSZ_DIR/w3a_clash_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3a_clash_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3a_clash.pion" -o "$WSZ_DIR/w3a_clash.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) {
+    console.error("FAIL w3a_clash: invalid wasm");
+    process.exit(1);
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "43:8" || natOut.trim() !== "43:8") {
+    console.error("FAIL w3a_clash:", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3A extern C helper clash nat=43:8 wasm=43:8): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3a_clash.wasm" "$PION_WASM_RT" "$W3A_CLASH_NAT"
 
 echo "p29c_wasm32 E2E: OK"

@@ -395,6 +395,8 @@ pub struct QbeGen {
   mut need_drop_dyn : Bool
   mut need_const_obj_arr : Bool
   mut need_const_ptr32_obj_arr : Bool
+  mut const_obj_arr_sym : String
+  mut const_ptr32_obj_arr_sym : String
   mut need_bb_w : Bool
   mut need_bb_l : Bool
   mut need_bb_s : Bool
@@ -28619,6 +28621,8 @@ fn qbe_new_for_target_name(
     need_drop_dyn: false,
     need_const_obj_arr: false,
     need_const_ptr32_obj_arr: false,
+    const_obj_arr_sym: "",
+    const_ptr32_obj_arr_sym: "",
     need_bb_w: false,
     need_bb_l: false,
     need_bb_s: false,
@@ -51023,6 +51027,36 @@ fn qbe_write_const_slot_item(
 }
 
 ///|
+/// Collision-free internal helper symbol for composite constant array tables:
+/// avoids every user `extern "C"` symbol and any custom `--entry-symbol`.
+fn qbe_const_arr_helper_sym(g : QbeGen, ptr32 : Bool) -> String {
+  if ptr32 {
+    if g.const_ptr32_obj_arr_sym.length() > 0 {
+      return g.const_ptr32_obj_arr_sym
+    }
+  } else if g.const_obj_arr_sym.length() > 0 {
+    return g.const_obj_arr_sym
+  }
+  let taken = qbe_extern_c_syms(g)
+  let base = "__pion_" +
+    g.pkg_prefix +
+    (if ptr32 { "const_ptr32_obj_arr" } else { "const_obj_arr" })
+  let mut cand = base
+  let mut suffix = 1
+  while taken.contains(cand) {
+    cand = base + "_" + suffix.to_string()
+    suffix = suffix + 1
+  }
+  let sym = "$" + cand
+  if ptr32 {
+    g.const_ptr32_obj_arr_sym = sym
+  } else {
+    g.const_obj_arr_sym = sym
+  }
+  sym
+}
+
+///|
 fn qbe_const_composite_array_table(
   g : QbeGen,
   elems : Array[Expr],
@@ -51030,13 +51064,13 @@ fn qbe_const_composite_array_table(
   resolved_elem : Ty,
 ) -> Option[QbeVal] {
   let n_elems = elems.length()
-  if n_elems < 4 {
+  if n_elems < 8 {
     return None
   }
   match resolved_elem {
     TTuple(ftys) => {
       let nf = ftys.length()
-      if nf < 1 || nf > 16 {
+      if nf < 1 || nf > 16 || n_elems * nf < 16 {
         return None
       }
       let mut all_str = true
@@ -51103,10 +51137,10 @@ fn qbe_const_composite_array_table(
       g.i32_literal_tables.push(data.to_string())
       let hsym = if use_ptr32 {
         g.need_const_ptr32_obj_arr = true
-        "$__pion_" + g.pkg_prefix + "const_ptr32_obj_arr"
+        qbe_const_arr_helper_sym(g, true)
       } else {
         g.need_const_obj_arr = true
-        "$__pion_" + g.pkg_prefix + "const_obj_arr"
+        qbe_const_arr_helper_sym(g, false)
       }
       let arr = qbe_tmp(g)
       qbe_emit(
@@ -51136,7 +51170,7 @@ fn qbe_const_composite_array_table(
         return None
       }
       let nf = sinfo.field_names.length()
-      if nf < 1 || nf > 16 {
+      if nf < 1 || nf > 16 || n_elems * nf < 16 {
         return None
       }
       let mut all_str = true
@@ -51233,10 +51267,10 @@ fn qbe_const_composite_array_table(
       }
       let hsym = if use_ptr32 {
         g.need_const_ptr32_obj_arr = true
-        "$__pion_" + g.pkg_prefix + "const_ptr32_obj_arr"
+        qbe_const_arr_helper_sym(g, true)
       } else {
         g.need_const_obj_arr = true
-        "$__pion_" + g.pkg_prefix + "const_obj_arr"
+        qbe_const_arr_helper_sym(g, false)
       }
       let arr = qbe_tmp(g)
       qbe_emit(
@@ -54374,7 +54408,7 @@ fn qbe_emit_expr_inner(
         sp,
         "#arr_elem",
       )
-      if elems.length() >= 4 {
+      if elems.length() >= 8 {
         let lit_elem_opt = match exp_elem {
           Some(ee) =>
             if !ty_has_unresolved(ee) && !qbe_ty_has_param(subst_ty(ee, g.cur_type_subst)) {
@@ -71053,7 +71087,7 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     )
   }
   if g.need_const_obj_arr {
-    let hsym = "$__pion_" + g.pkg_prefix + "const_obj_arr"
+    let hsym = qbe_const_arr_helper_sym(g, false)
     qbe_record_sym(g, hsym, "const_obj_arr", "helper", "", 0)
     out.write_string(
       "function l " + hsym + "(l %tbl, l %n, w %nfields, w %tag, l %drop_fn) {\n@start\n" +
@@ -71076,7 +71110,7 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     )
   }
   if g.need_const_ptr32_obj_arr {
-    let hsym = "$__pion_" + g.pkg_prefix + "const_ptr32_obj_arr"
+    let hsym = qbe_const_arr_helper_sym(g, true)
     qbe_record_sym(g, hsym, "const_ptr32_obj_arr", "helper", "", 0)
     out.write_string(
       "function l " + hsym + "(l %tbl, l %n, w %nfields, w %tag, l %drop_fn) {\n@start\n" +
@@ -72675,7 +72709,7 @@ fn qbe_emit_str1_const_batch(
 }
 
 ///|
-/// Scans a consecutive run of `>= 4` impure top-level const initializers calling
+/// Scans a consecutive run of `>= 8` impure top-level const initializers calling
 /// the same 1-`String`-param Pion function and emits a single table-driven loop.
 /// Returns the last consumed index `>= ri` when batched, or `-1` otherwise.
 fn qbe_try_emit_str1_const_batch(
@@ -72708,7 +72742,7 @@ fn qbe_try_emit_str1_const_batch(
           None => break
         }
       }
-      if b_names.length() >= 4 {
+      if b_names.length() >= 8 {
         qbe_emit_str1_const_batch(g, bsym, b_names, b_strs)
         bj - 1
       } else {
