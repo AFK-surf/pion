@@ -135,7 +135,7 @@ function hashI64(k, seed1, seed2) {
 
 export function createPionRuntime(opts = {}) {
   let memory = opts.memory || null, exp = opts.exports || null, buf = null, dv = null, u8 = null;
-  let heapBase = 0, heapPtr = 0, heapEnd = 0, slabCtl = 0, hashSeed = 0n, hashSeed2 = 0n;
+  let heapBase = 0, heapPtr = 0, heapEnd = 0, slabCtl = 0, hasSharedLargeFree = false, hashSeed = 0n, hashSeed2 = 0n;
   const free = FREE_CLASSES.map(() => []);
   const largeFree = new Map();
   const channels = new Map();
@@ -185,10 +185,13 @@ export function createPionRuntime(opts = {}) {
       hashSeed2 = splitmix64(hashSeed ^ 0x9e3779b97f4a7c15n);
     }
     if (slabCtl > 0) {
-      u8.fill(0, slabCtl, slabCtl + 96);
+      hasSharedLargeFree = slabCtl + 112 <= heapBase;
+      u8.fill(0, slabCtl, slabCtl + (hasSharedLargeFree ? 112 : 96));
       su32(slabCtl + 36, heapPtr); su32(slabCtl + 40, heapEnd); su32(slabCtl + 44, heapBase);
       dv.setBigUint64(slabCtl + 64, hashSeed, true);
       dv.setBigUint64(slabCtl + 72, hashSeed2, true);
+    } else {
+      hasSharedLargeFree = false;
     }
     for (let i = 0; i < free.length; i++) free[i].length = 0;
     largeFree.clear();
@@ -214,16 +217,26 @@ export function createPionRuntime(opts = {}) {
     if (!Number.isFinite(sz) || sz < 0 || sz > 0x7FFFFFE8) pionDie("allocation size exceeds wasm32 limit");
     sync();
     const need = Math.ceil(sz / 8) * 8 + 8, c = clsIdx(need);
-    if (c >= 0) {
-      if (slabCtl > 0 && c < 9) {
-        const so = slabCtl + c * 4, h = gu32(so);
-        if (h !== 0) { su32(so, gu32(h + 8)); su32(h, FREE_CLASSES[c]); su32(h + 4, ALLOC_MAGIC); return h + 8; }
-      } else if (free[c].length) {
-        const b = free[c].pop(); su32(b, FREE_CLASSES[c]); su32(b + 4, ALLOC_MAGIC); return b + 8;
-      }
+    if (c >= 0 && c < 9 && slabCtl > 0) {
+      const so = slabCtl + c * 4, h = gu32(so);
+      if (h !== 0) { su32(so, gu32(h + 8)); su32(h, FREE_CLASSES[c]); su32(h + 4, ALLOC_MAGIC); return h + 8; }
+    } else if (c >= 0 && !hasSharedLargeFree && free[c].length) {
+      const b = free[c].pop(); su32(b, FREE_CLASSES[c]); su32(b + 4, ALLOC_MAGIC); return b + 8;
     }
     const asz = c >= 0 ? FREE_CLASSES[c] : roundLarge(need);
-    if (c < 0) {
+    if (need > 512 && hasSharedLargeFree) {
+      const limit = asz >= 0x80000000 ? 0xFFFFFFFF : asz + (asz >>> 2), hpSnap = getHp();
+      let prev = 0, cur = gu32(slabCtl + 96);
+      for (let steps = 0; cur !== 0 && steps < 64; steps++) {
+        if (cur >= hpSnap) { su32(slabCtl + 96, 0); break; }
+        const bsz = gu32(cur), nxt = gu32(cur + 8);
+        if (bsz >= need && bsz <= limit) {
+          if (prev === 0) su32(slabCtl + 96, nxt); else su32(prev + 8, nxt);
+          su32(cur + 4, ALLOC_MAGIC); return cur + 8;
+        }
+        prev = cur; cur = nxt;
+      }
+    } else if (c < 0) {
       const bk = largeFree.get(asz);
       if (bk && bk.length) { const b = bk.pop(); su32(b, asz); su32(b + 4, ALLOC_MAGIC); return b + 8; }
     }
@@ -253,9 +266,12 @@ export function createPionRuntime(opts = {}) {
     su32(b + 4, FREE_MAGIC);
     if (b + asz === hp) { setHp(b); return; }
     const c = FREE_CLASS_IDX.get(asz);
-    if (c !== undefined) {
-      if (slabCtl > 0 && c < 9) { const so = slabCtl + c * 4; su32(b + 8, gu32(so)); su32(so, b); }
-      else free[c].push(b);
+    if (c !== undefined && c < 9 && slabCtl > 0) {
+      const so = slabCtl + c * 4; su32(b + 8, gu32(so)); su32(so, b);
+    } else if (hasSharedLargeFree) {
+      su32(b + 8, gu32(slabCtl + 96)); su32(slabCtl + 96, b);
+    } else if (c !== undefined) {
+      free[c].push(b);
     } else { let bk = largeFree.get(asz); if (!bk) { bk = []; largeFree.set(asz, bk); } bk.push(b); }
   }
 

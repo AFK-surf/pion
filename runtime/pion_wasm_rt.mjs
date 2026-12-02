@@ -798,6 +798,7 @@ export function createPionRuntime(options = {}) {
   let heapPtr = 0;
   let heapEnd = 0;
   let slabCtl = 0;
+  let hasSharedLargeFree = false;
   let hashSeed = 0n;
   let hashSeed2 = 0n;
   let freeLists = null;
@@ -885,12 +886,15 @@ export function createPionRuntime(options = {}) {
       hashSeed2 = splitmix64(hashSeed ^ 0x9e3779b97f4a7c15n);
     }
     if (slabCtl > 0) {
-      u8.fill(0, slabCtl, slabCtl + 96);
+      hasSharedLargeFree = slabCtl + 112 <= heapBase;
+      u8.fill(0, slabCtl, slabCtl + (hasSharedLargeFree ? 112 : 96));
       dv.setUint32(slabCtl + 36, heapPtr >>> 0, true);
       dv.setUint32(slabCtl + 40, heapEnd >>> 0, true);
       dv.setUint32(slabCtl + 44, heapBase >>> 0, true);
       dv.setBigUint64(slabCtl + 64, hashSeed, true);
       dv.setBigUint64(slabCtl + 72, hashSeed2, true);
+    } else {
+      hasSharedLargeFree = false;
     }
     if (freeLists) {
       for (let i = 0; i < freeLists.length; i++) {
@@ -934,30 +938,50 @@ export function createPionRuntime(options = {}) {
     syncViews();
     const need = Math.ceil(size / 8) * 8 + 8;
     const cls = sizeClassIndex(need);
-    if (cls >= 0) {
-      if (slabCtl > 0 && cls < 9) {
-        const slotOff = slabCtl + cls * 4;
-        const head = dv.getUint32(slotOff, true);
-        if (head !== 0) {
-          const next = dv.getUint32(head + 8, true);
-          dv.setUint32(slotOff, next, true);
-          const allocSz = FREE_CLASSES[cls];
-          dv.setUint32(head, allocSz, true);
-          dv.setUint32(head + 4, ALLOC_MAGIC, true);
-          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
-          return head + 8;
-        }
-      } else if (freeLists && freeLists[cls] && freeLists[cls].length > 0) {
-        const base = freeLists[cls].pop();
+    if (cls >= 0 && cls < 9 && slabCtl > 0) {
+      const slotOff = slabCtl + cls * 4;
+      const head = dv.getUint32(slotOff, true);
+      if (head !== 0) {
+        const next = dv.getUint32(head + 8, true);
+        dv.setUint32(slotOff, next, true);
         const allocSz = FREE_CLASSES[cls];
-        dv.setUint32(base, allocSz, true);
-        dv.setUint32(base + 4, ALLOC_MAGIC, true);
+        dv.setUint32(head, allocSz, true);
+        dv.setUint32(head + 4, ALLOC_MAGIC, true);
         if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
-        return base + 8;
+        return head + 8;
       }
+    } else if (cls >= 0 && !hasSharedLargeFree && freeLists && freeLists[cls] && freeLists[cls].length > 0) {
+      const base = freeLists[cls].pop();
+      const allocSz = FREE_CLASSES[cls];
+      dv.setUint32(base, allocSz, true);
+      dv.setUint32(base + 4, ALLOC_MAGIC, true);
+      if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+      return base + 8;
     }
     const allocSz = cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need);
-    if (cls < 0) {
+    if (need > 512 && hasSharedLargeFree) {
+      const limit = allocSz >= 0x80000000 ? 0xFFFFFFFF : allocSz + (allocSz >>> 2);
+      const hpSnap = getHeapPtr();
+      let prev = 0;
+      let cur = dv.getUint32(slabCtl + 96, true);
+      for (let steps = 0; cur !== 0 && steps < 64; steps++) {
+        if (cur >= hpSnap) {
+          dv.setUint32(slabCtl + 96, 0, true);
+          break;
+        }
+        const blkSz = dv.getUint32(cur, true);
+        const next = dv.getUint32(cur + 8, true);
+        if (blkSz >= need && blkSz <= limit) {
+          if (prev === 0) dv.setUint32(slabCtl + 96, next, true);
+          else dv.setUint32(prev + 8, next, true);
+          dv.setUint32(cur + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(blkSz, backingTag);
+          return cur + 8;
+        }
+        prev = cur;
+        cur = next;
+      }
+    } else if (cls < 0) {
       const bucket = largeFree.get(allocSz);
       if (bucket && bucket.length > 0) {
         const base = bucket.pop();
@@ -1013,18 +1037,20 @@ export function createPionRuntime(options = {}) {
       return;
     }
     const cls = getFreeClassIdx(allocSz);
-    if (cls !== undefined) {
-      if (slabCtl > 0 && cls < 9) {
-        const slotOff = slabCtl + cls * 4;
-        const head = dv.getUint32(slotOff, true);
-        dv.setUint32(base + 8, head, true);
-        dv.setUint32(slotOff, base >>> 0, true);
-      } else {
-        if (!freeLists) freeLists = new Array(FREE_CLASSES.length);
-        let fl = freeLists[cls];
-        if (!fl) fl = freeLists[cls] = [];
-        fl.push(base);
-      }
+    if (cls !== undefined && cls < 9 && slabCtl > 0) {
+      const slotOff = slabCtl + cls * 4;
+      const head = dv.getUint32(slotOff, true);
+      dv.setUint32(base + 8, head, true);
+      dv.setUint32(slotOff, base >>> 0, true);
+    } else if (hasSharedLargeFree) {
+      const head = dv.getUint32(slabCtl + 96, true);
+      dv.setUint32(base + 8, head, true);
+      dv.setUint32(slabCtl + 96, base >>> 0, true);
+    } else if (cls !== undefined) {
+      if (!freeLists) freeLists = new Array(FREE_CLASSES.length);
+      let fl = freeLists[cls];
+      if (!fl) fl = freeLists[cls] = [];
+      fl.push(base);
     } else {
       let bucket = largeFree.get(allocSz);
       if (!bucket) {
