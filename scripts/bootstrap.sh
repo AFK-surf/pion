@@ -89,8 +89,10 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
     RT_OBJ="$TMP_DIR/pion_rt.o"
     (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o)
     RT_FLAGS="$(CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
+    set -f
     # shellcheck disable=SC2086
     "${CC:-cc}" $RT_FLAGS -Wall -Wextra -Werror -c "$CLI_SRC" -o "$TMP_DIR/pion_cli.o"
+    set +f
     chmod 0644 "$RT_OBJ" "$TMP_DIR/pion_cli.o"
     cat "$TMP_DIR/pion_cli.o" > "$OUT_DIR/pion_cli.o.tmp.$$"
     mv -f "$OUT_DIR/pion_cli.o.tmp.$$" "$OUT_DIR/pion_cli.o"

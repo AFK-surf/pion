@@ -213,6 +213,12 @@ bg_start "$TMP_DIR/test_rt.log" sh -euc '
     -DPION_RT_FREE=pion_test_hook_free \
     "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lws2_32 -o "$OUT_DIR/test_alloc_hooks_win.exe"
   "$OUT_DIR/test_alloc_hooks_win.exe"
+  _EXTRA_HOOK_FLAGS='\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'\''
+  CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
+    sh "$RT_DIR/../scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_win.a" --no-size-gate
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_win.a" -lm -lws2_32 -o "$OUT_DIR/test_alloc_hooks_archive_win.exe"
+  "$OUT_DIR/test_alloc_hooks_archive_win.exe"
   if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1

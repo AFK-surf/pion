@@ -87,6 +87,23 @@ CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
 "$OUT_DIR/test_alloc_hooks_archive"
+# Verify globbing stays disabled for both build-runtime.sh and --print-flags consumers (e.g. bootstrap.sh).
+_GLOB_DIR="$OUT_DIR/rt_extra_glob_test"
+rm -rf "$_GLOB_DIR"
+mkdir -p "$_GLOB_DIR"
+printf '/* ok */\n' > "$_GLOB_DIR/hooks[1].h"
+printf '#error glob expanded hooks[1].h to hooks1.h\n' > "$_GLOB_DIR/hooks1.h"
+(
+    cd "$_GLOB_DIR"
+    CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
+        sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_GLOB_DIR/libpionrt_glob.a" --no-size-gate
+    _PF_GLOB="$(CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" $_PF_GLOB -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$_GLOB_DIR/pion_cli_glob.o"
+    set +f
+)
+rm -rf "$_GLOB_DIR"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1

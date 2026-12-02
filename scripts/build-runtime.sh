@@ -20,7 +20,9 @@
 # Environment:
 #   CC                    C compiler override (default: clang on Darwin, gcc on Windows, cc on Linux)
 #   PION_RT_EXTRA_CFLAGS  Optional extra C compiler flags appended after canonical RT_FLAGS
-#                         (e.g. -I<dir> -DPION_RT_ALLOC_HEADER='"alloc.h"' -DPION_RT_MALLOC=...)
+#                         (whitespace-split with globbing disabled; quotes inside the value do not
+#                         escape spaces). Example:
+#                           PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=my_malloc ...'
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
