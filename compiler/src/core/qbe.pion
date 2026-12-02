@@ -6949,12 +6949,84 @@ fn qbe_type_expr_has_sync_or_container(
 }
 
 ///|
+fn qbe_sync_method_key_uses(
+  g : QbeGen,
+  cur_tc : TypeChecker,
+  mk : String,
+  include_read_arr : Bool,
+  call_depth : Int,
+  visited : Map[String, Bool],
+) -> Bool {
+  let qp1 = split_qual_name(mk)
+  if qp1.prefix != "" && has_qual_sep(qp1.name) {
+    let pkg_qual = qp1.prefix
+    let sub_mk = qp1.name
+    if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
+      match g.tc.methods.get(sub_mk) {
+        Some(mi) =>
+          if mi.decl.type_params.length() > 0 &&
+            qbe_fn_uses_sync_or_container_inner(
+              g, mi, "", include_read_arr, call_depth + 1, visited,
+            ) {
+            return true
+          }
+        None => ()
+      }
+    }
+    let ipkg_opt = match resolve_alias_pkg(cur_tc, pkg_qual) {
+      Some(ip) => Some(ip)
+      None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
+    }
+    match ipkg_opt {
+      Some(ipkg) => {
+        let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
+        match ipkg.tc.methods.get(sub_mk) {
+          Some(mi) =>
+            if mi.decl.type_params.length() > 0 &&
+              qbe_fn_uses_sync_or_container_inner(
+                g, mi, callee_pkg, include_read_arr, call_depth + 1, visited,
+              ) {
+              return true
+            }
+          None => ()
+        }
+        match cur_tc.methods.get(mk) {
+          Some(mi) =>
+            if mi.decl.type_params.length() > 0 &&
+              qbe_fn_uses_sync_or_container_inner(
+                g, mi, callee_pkg, include_read_arr, call_depth + 1, visited,
+              ) {
+              return true
+            }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    return false
+  }
+  match cur_tc.methods.get(mk) {
+    Some(mi) =>
+      mi.decl.type_params.length() > 0 &&
+      qbe_fn_uses_sync_or_container_inner(
+        g, mi, g.mono_pkg, include_read_arr, call_depth + 1, visited,
+      )
+    None => false
+  }
+}
+
+///|
 fn qbe_expr_has_sync_or_container(
   g : QbeGen,
   depth : Int,
   e : Expr,
   include_read_arr : Bool,
+  call_depth : Int,
+  visited : Map[String, Bool],
 ) -> Bool {
+  if call_depth > 8 {
+    return true
+  }
   if depth > 16 {
     return false
   }
@@ -6978,49 +7050,121 @@ fn qbe_expr_has_sync_or_container(
     | ETry(inner, _)
     | EField(inner, _, _)
     | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr, call_depth, visited)
     EAs(inner, ty, _) =>
       qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr, call_depth, visited)
     EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr, call_depth, visited) ||
+      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr, call_depth, visited)
     ECall(callee, args, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, callee, include_read_arr) {
+      if qbe_expr_has_sync_or_container(g, depth + 1, callee, include_read_arr, call_depth, visited) {
         return true
       }
       let mut i = 0
       while i < args.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr) {
+        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr, call_depth, visited) {
           return true
         }
         i = i + 1
       }
+      let cur_tc = if g.mono_pkg != "" {
+        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+          Some(ipkg) => ipkg.tc
+          None => g.tc
+        }
+      } else {
+        g.tc
+      }
+      match callee {
+        EIdent(cname, _) =>
+          match cur_tc.fns.get(cname) {
+            Some(cf) =>
+              if cf.decl.type_params.length() > 0 &&
+                qbe_fn_uses_sync_or_container_inner(
+                  g, cf, g.mono_pkg, include_read_arr, call_depth + 1, visited,
+                ) {
+                return true
+              }
+            None => ()
+          }
+        EPath(qual, mem, _) => {
+          let mut cf_opt : Option[FnInfo] = None
+          let mut cf_pkg = g.mono_pkg
+          let mkey = qual + "::" + mem
+          match cur_tc.methods.get(mkey) {
+            Some(mi) => cf_opt = Some(mi)
+            None =>
+              match resolve_alias_pkg(cur_tc, qual) {
+                Some(ipkg) =>
+                  match ipkg.tc.fns.get(mem) {
+                    Some(fi) => {
+                      cf_opt = Some(fi)
+                      cf_pkg = ipkg.name
+                    }
+                    None => ()
+                  }
+                None => ()
+              }
+          }
+          match cf_opt {
+            Some(cf) =>
+              if cf.decl.type_params.length() > 0 &&
+                qbe_fn_uses_sync_or_container_inner(
+                  g, cf, cf_pkg, include_read_arr, call_depth + 1, visited,
+                ) {
+                return true
+              }
+            None =>
+              if qbe_sync_method_key_uses(
+                g, cur_tc, mkey, include_read_arr, call_depth, visited,
+              ) {
+                return true
+              }
+          }
+        }
+        _ => ()
+      }
       false
     }
-    EMethodCall(obj, mname, args, _) => {
+    EMethodCall(obj, mname, args, sp) => {
       if mname == "push" ||
         mname == "set" ||
         mname == "send" ||
         mname == "with_lock" {
         return true
       }
-      if qbe_expr_has_sync_or_container(g, depth + 1, obj, include_read_arr) {
+      if qbe_expr_has_sync_or_container(g, depth + 1, obj, include_read_arr, call_depth, visited) {
         return true
       }
       let mut i = 0
       while i < args.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr) {
+        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr, call_depth, visited) {
           return true
         }
         i = i + 1
+      }
+      let cur_tc = if g.mono_pkg != "" {
+        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+          Some(ipkg) => ipkg.tc
+          None => g.tc
+        }
+      } else {
+        g.tc
+      }
+      match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+        Some(mk) =>
+          if qbe_sync_method_key_uses(g, cur_tc, mk, include_read_arr, call_depth, visited) {
+            return true
+          }
+        None => ()
       }
       false
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
       let mut i = 0
       while i < elems.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, elems[i], include_read_arr) {
+        if qbe_expr_has_sync_or_container(g, depth + 1, elems[i], include_read_arr, call_depth, visited) {
           return true
         }
         i = i + 1
@@ -7030,46 +7174,48 @@ fn qbe_expr_has_sync_or_container(
     EStructLit(_, spread_opt, fields, _) => {
       match spread_opt {
         Some(b) =>
-          if qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr) {
+          if qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr, call_depth, visited) {
             return true
           }
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, fields[i].value, include_read_arr) {
+        if qbe_expr_has_sync_or_container(g, depth + 1, fields[i].value, include_read_arr, call_depth, visited) {
           return true
         }
         i = i + 1
       }
       false
     }
-    EBlock(stmts, _) => qbe_stmts_have_sync_or_container(g, depth + 1, stmts, include_read_arr)
+    EBlock(stmts, _) =>
+      qbe_stmts_have_sync_or_container(g, depth + 1, stmts, include_read_arr, call_depth, visited)
     EIf(cond, then_s, else_opt, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, cond, include_read_arr) ||
-        qbe_stmts_have_sync_or_container(g, depth + 1, then_s, include_read_arr) {
+      if qbe_expr_has_sync_or_container(g, depth + 1, cond, include_read_arr, call_depth, visited) ||
+        qbe_stmts_have_sync_or_container(g, depth + 1, then_s, include_read_arr, call_depth, visited) {
         return true
       }
       match else_opt {
-        Some(ee) => qbe_expr_has_sync_or_container(g, depth + 1, ee, include_read_arr)
+        Some(ee) => qbe_expr_has_sync_or_container(g, depth + 1, ee, include_read_arr, call_depth, visited)
         None => false
       }
     }
-    EIs(scrut, _, _) => qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr)
+    EIs(scrut, _, _) =>
+      qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr, call_depth, visited)
     EMatch(scrut, arms, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr) {
+      if qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr, call_depth, visited) {
         return true
       }
       let mut i = 0
       while i < arms.length() {
         match arms[i].guard_expr {
           Some(ge) =>
-            if qbe_expr_has_sync_or_container(g, depth + 1, ge, include_read_arr) {
+            if qbe_expr_has_sync_or_container(g, depth + 1, ge, include_read_arr, call_depth, visited) {
               return true
             }
           None => ()
         }
-        if qbe_expr_has_sync_or_container(g, depth + 1, arms[i].body, include_read_arr) {
+        if qbe_expr_has_sync_or_container(g, depth + 1, arms[i].body, include_read_arr, call_depth, visited) {
           return true
         }
         i = i + 1
@@ -7077,7 +7223,8 @@ fn qbe_expr_has_sync_or_container(
       false
     }
     EClosure(_, _, body, _) =>
-      !g.target_wasm || qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
+      !g.target_wasm ||
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
   }
 }
 
@@ -7087,43 +7234,51 @@ fn qbe_stmt_has_sync_or_container(
   depth : Int,
   st : Stmt,
   include_read_arr : Bool,
+  call_depth : Int,
+  visited : Map[String, Bool],
 ) -> Bool {
+  if call_depth > 8 {
+    return true
+  }
   if depth > 16 {
     return false
   }
   match st {
     SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
       qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, init, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, init, include_read_arr, call_depth, visited)
     SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr, call_depth, visited) ||
+      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr, call_depth, visited)
     SWhile(c, body, _) | SGuard(c, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
-    SBenchLoop(body, _) => qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
+    SBenchLoop(body, _) =>
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
     SFor(init, c, step, body, _) =>
-      qbe_stmt_has_sync_or_container(g, depth + 1, init, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr) ||
-      qbe_stmt_has_sync_or_container(g, depth + 1, step, include_read_arr) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
+      qbe_stmt_has_sync_or_container(g, depth + 1, init, include_read_arr, call_depth, visited) ||
+      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
+      qbe_stmt_has_sync_or_container(g, depth + 1, step, include_read_arr, call_depth, visited) ||
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
     SForRange(_, a, b, _, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, a, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, a, include_read_arr, call_depth, visited) ||
+      qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr, call_depth, visited) ||
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
     SForIn(_, _, it, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, it, include_read_arr) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, it, include_read_arr, call_depth, visited) ||
+      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
     SReturn(ro, _) =>
       match ro {
-        Some(re) => qbe_expr_has_sync_or_container(g, depth + 1, re, include_read_arr)
+        Some(re) =>
+          qbe_expr_has_sync_or_container(g, depth + 1, re, include_read_arr, call_depth, visited)
         None => false
       }
     SBreak(_) | SContinue(_) => false
     SDebugAssert(c, m, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, m, include_read_arr)
-    SExpr(e, _) => qbe_expr_has_sync_or_container(g, depth + 1, e, include_read_arr)
+      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
+      qbe_expr_has_sync_or_container(g, depth + 1, m, include_read_arr, call_depth, visited)
+    SExpr(e, _) =>
+      qbe_expr_has_sync_or_container(g, depth + 1, e, include_read_arr, call_depth, visited)
   }
 }
 
@@ -7133,10 +7288,12 @@ fn qbe_stmts_have_sync_or_container(
   depth : Int,
   stmts : Array[Stmt],
   include_read_arr : Bool,
+  call_depth : Int,
+  visited : Map[String, Bool],
 ) -> Bool {
   let mut i = 0
   while i < stmts.length() {
-    if qbe_stmt_has_sync_or_container(g, depth, stmts[i], include_read_arr) {
+    if qbe_stmt_has_sync_or_container(g, depth, stmts[i], include_read_arr, call_depth, visited) {
       return true
     }
     i = i + 1
@@ -7145,15 +7302,26 @@ fn qbe_stmts_have_sync_or_container(
 }
 
 ///|
-fn qbe_fn_uses_sync_or_container(
+fn qbe_fn_uses_sync_or_container_inner(
   g : QbeGen,
   finfo : FnInfo,
   mpkg : String,
   include_read_arr : Bool,
+  call_depth : Int,
+  visited : Map[String, Bool],
 ) -> Bool {
+  if call_depth > 8 {
+    return true
+  }
   let fd = finfo.decl
+  let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
+  let vkey = norm_pkg + "::" + fd.receiver_type + "::" + fd.name
+  if visited.contains(vkey) {
+    return false
+  }
+  visited.set(vkey, true)
   let saved_pkg = g.mono_pkg
-  g.mono_pkg = qbe_norm_mono_pkg(g, mpkg)
+  g.mono_pkg = norm_pkg
   if qbe_ty_has_sync_or_container(g, finfo.ret_ty, 0, include_read_arr) ||
     qbe_type_expr_has_sync_or_container(g, fd.ret_ty, 0, include_read_arr) {
     g.mono_pkg = saved_pkg
@@ -7175,9 +7343,22 @@ fn qbe_fn_uses_sync_or_container(
     }
     i = i + 1
   }
-  let body_has = qbe_stmts_have_sync_or_container(g, 0, fd.body, include_read_arr)
+  let body_has = qbe_stmts_have_sync_or_container(
+    g, 0, fd.body, include_read_arr, call_depth, visited,
+  )
   g.mono_pkg = saved_pkg
   body_has
+}
+
+///|
+fn qbe_fn_uses_sync_or_container(
+  g : QbeGen,
+  finfo : FnInfo,
+  mpkg : String,
+  include_read_arr : Bool,
+) -> Bool {
+  let visited : Map[String, Bool] = Map([])
+  qbe_fn_uses_sync_or_container_inner(g, finfo, mpkg, include_read_arr, 0, visited)
 }
 
 ///|

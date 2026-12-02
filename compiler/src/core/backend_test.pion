@@ -3012,6 +3012,85 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   assert_true(!wasm_ssa.contains(", 16384"), wasm_ssa)
   assert_true(!wasm_ssa.contains("make_generic_clo__mono_"), wasm_ssa)
   assert_true(!wasm_ssa.contains("wrap_parcel_clo__mono_"), wasm_ssa)
+
+  // Transitive generic forwarding (multi-hop function & method) with NO direct call
+  // to the inner closure-creating helper: the forwarded entry's own closure hook
+  // must call the concrete recursive Parcel[String] freeze helper (never shallow freeze).
+  let fwd_src =
+    #|struct Parcel[T] { item : T }
+    #|fn enqueue[T](p : Parcel[T]) -> Int {
+    #|  let ch : Channel[() -> Int] = Channel::new(2)
+    #|  let f = fn() -> Int {
+    #|    let _ = p
+    #|    1
+    #|  }
+    #|  let _ = ch.send(move f)
+    #|  1
+    #|}
+    #|fn submit[T](p : Parcel[T]) -> Int {
+    #|  enqueue(p)
+    #|}
+    #|fn relay[T](p : Parcel[T]) -> Int {
+    #|  submit(p)
+    #|}
+    #|fn Parcel::send_clo[T](self : Parcel[T]) -> Int {
+    #|  let ch : Channel[() -> Int] = Channel::new(2)
+    #|  let f = fn() -> Int {
+    #|    let _ = self
+    #|    2
+    #|  }
+    #|  let _ = ch.send(move f)
+    #|  2
+    #|}
+    #|fn forward_method[T](p : Parcel[T]) -> Int {
+    #|  p.send_clo()
+    #|}
+    #|pub fn run_fwd(s : String) -> Int {
+    #|  let p1 = Parcel::{ item: s }
+    #|  let p2 = Parcel::{ item: s }
+    #|  relay(p1) + forward_method(p2)
+    #|}
+  let fcr = check_source_files_full("p141_fwd", ["p141_fwd.pion"], [fwd_src])
+  assert_true(fcr.diagnostics.length() == 0, check_result_to_json(fcr.diagnostics))
+  let fwd_nat = emit_qbe_package_with_tc(fcr.pkg, fcr.tc, false).ssa
+  assert_true(!fwd_nat.contains("__mono__Z"), fwd_nat)
+  assert_true(fwd_nat.contains("function w $pion_fn_relay__mono_"), fwd_nat)
+  assert_true(fwd_nat.contains("function w $pion_fn_submit__mono_"), fwd_nat)
+  assert_true(fwd_nat.contains("function w $pion_fn_enqueue__mono_"), fwd_nat)
+  assert_true(fwd_nat.contains("function w $pion_fn_forward_method__mono_"), fwd_nat)
+  assert_true(fwd_nat.contains("function $pion_freeze_st_0N6_Parcel"), fwd_nat)
+  // Verify the exact freeze hook stored by enqueue__mono_ and Parcel::send_clo__mono_
+  // invokes the recursive Parcel[String] freeze helper rather than shallow $pion_rc_freeze.
+  let enq_pos = p18_find_from(fwd_nat, "function w $pion_fn_enqueue__mono_", 0)
+  let enq_end = p18_find_from(fwd_nat, "\n}", enq_pos)
+  assert_true(enq_pos >= 0 && enq_end > enq_pos, fwd_nat)
+  let enq_body = slice_str(fwd_nat, enq_pos, enq_end)
+  let enq_hook_at = p18_find_from(enq_body, "storel $pion_freeze_clo_", 0)
+  assert_true(enq_hook_at >= 0, enq_body)
+  let enq_hook_comma = p18_find_from(enq_body, ",", enq_hook_at)
+  assert_true(enq_hook_comma > enq_hook_at + 7, enq_body)
+  let enq_hook_sym = slice_str(enq_body, enq_hook_at + 7, enq_hook_comma)
+  let hook_fn_pos = p18_find_from(fwd_nat, "function " + enq_hook_sym + "(l %p)", 0)
+  let hook_fn_end = p18_find_from(fwd_nat, "\n}", hook_fn_pos)
+  assert_true(hook_fn_pos >= 0 && hook_fn_end > hook_fn_pos, fwd_nat)
+  let hook_fn_body = slice_str(fwd_nat, hook_fn_pos, hook_fn_end)
+  assert_true(hook_fn_body.contains("call $pion_freeze_st_0N6_Parcel"), hook_fn_body)
+  let mth_pos = p18_find_from(fwd_nat, "function w $pion_fn_forward_method__mono_", 0)
+  let mth_end = p18_find_from(fwd_nat, "\n}", mth_pos)
+  assert_true(mth_pos >= 0 && mth_end > mth_pos, fwd_nat)
+  let mth_body = slice_str(fwd_nat, mth_pos, mth_end)
+  assert_true(mth_body.contains("__mono_"), mth_body)
+  assert_true(
+    p30b_count_in_range(fwd_nat, "storel " + enq_hook_sym + ",", 0, fwd_nat.length()) == 2,
+    fwd_nat,
+  )
+  // Wasm32 remains unaffected for the transitive forwarding snippet as well.
+  let fwd_wasm = emit_qbe_package_with_tc_target(fcr.pkg, fcr.tc, false, "wasm32").ssa
+  assert_true(!fwd_wasm.contains("$pion_freeze_clo_"), fwd_wasm)
+  assert_true(!fwd_wasm.contains("relay__mono_"), fwd_wasm)
+  assert_true(!fwd_wasm.contains("submit__mono_"), fwd_wasm)
+  assert_true(!fwd_wasm.contains("enqueue__mono_"), fwd_wasm)
+  assert_true(!fwd_wasm.contains("forward_method__mono_"), fwd_wasm)
 }
 
 ///|

@@ -11,6 +11,7 @@
 #   9. Generic struct `Parcel[T]` captured with `T = String` (both `wrap_parcel[T]` and `make_generic_getter[Parcel[String]]`)
 #  10. `StrView` captured in generic closure + module-level dynamic `StrView` const (underlying owner frozen)
 #  11. `BytesView` captured in direct/move closure + generic closure + module-level dynamic `BytesView` const
+#  12. Transitive generic forwarding (`relay` -> `submit` -> `enqueue` & generic method forwarder) with NO direct call
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -99,6 +100,70 @@ fn wrap_generic_getter[T](x : T) -> () -> T {
 
 fn wrap_parcel_getter[T](p : Parcel[T]) -> () -> T {
   fn() -> T { p.item }
+}
+
+fn enqueue_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
+  let f = fn() -> Int {
+    let copy_p = p
+    let _ = copy_p.item
+    43
+  }
+  let out : Channel[Int] = Channel::new(2)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f
+      let ch2 : Channel[() -> Int] = Channel::new(2)
+      let _ = ch2.send(move g)
+      match ch2.try_recv() {
+        Ok(Some(g2)) => {
+          let _ = out.send(g2())
+        }
+        _ => ()
+      }
+    })
+  })
+  match out.try_recv() {
+    Ok(Some(v)) => v
+    _ => panic("t12a empty")
+  }
+}
+
+fn submit_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
+  enqueue_forwarded_parcel(w, p)
+}
+
+fn relay_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
+  submit_forwarded_parcel(w, p)
+}
+
+fn Parcel::send_via_worker[T](self : Parcel[T], w : World) -> Int {
+  let f = fn() -> Int {
+    let copy_p = self
+    let _ = copy_p.item
+    47
+  }
+  let out : Channel[Int] = Channel::new(2)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f
+      let ch2 : Channel[() -> Int] = Channel::new(2)
+      let _ = ch2.send(move g)
+      match ch2.try_recv() {
+        Ok(Some(g2)) => {
+          let _ = out.send(g2())
+        }
+        _ => ()
+      }
+    })
+  })
+  match out.try_recv() {
+    Ok(Some(v)) => v
+    _ => panic("t12b empty")
+  }
+}
+
+fn forward_method_parcel[T](w : World, p : Parcel[T]) -> Int {
+  p.send_via_worker(w)
 }
 
 fn make_const_clo(s : String) -> () -> String {
@@ -451,6 +516,19 @@ fn main(w : World) -> Unit {
     panic("t11 counts bad")
   }
 
+  // 12. Transitive generic forwarding (2-hop function & method) with NO direct call
+  //     to the inner closure-creating helper: worker extracts p.item and re-sends it.
+  let p12a = Parcel::{ item: "fwd12a_" + (21 + 22).to_string() }
+  let p12b = Parcel::{ item: "fwd12b_" + (23 + 24).to_string() }
+  let r12a = relay_forwarded_parcel(w, p12a)
+  if r12a != 43 {
+    panic("t12a bad: " + r12a.to_string())
+  }
+  let r12b = forward_method_parcel(w, p12b)
+  if r12b != 47 {
+    panic("t12b bad: " + r12b.to_string())
+  }
+
   io_println(w, "P141_CLOSURE_DEEP_FREEZE_PASS")
 }
 EOF
@@ -469,4 +547,4 @@ if [ "$OUT_REL" != "P141_CLOSURE_DEEP_FREEZE_PASS" ]; then
   exit 1
 fi
 
-echo "PASS: p141_closure_deep_freeze (dev + release, 11/11 cross-thread closure scenarios)"
+echo "PASS: p141_closure_deep_freeze (dev + release, 12/12 cross-thread closure scenarios)"
