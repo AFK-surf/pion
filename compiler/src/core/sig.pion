@@ -10846,7 +10846,11 @@ fn emit_file_stub_with_syms(
             sb.write_string("::")
           }
           sb.write_string(fd.name)
-          sb.write_string("() -> Unit { panic() }\n")
+          if fd.receiver_type != "" && qbe_params_have_ret_default(fd.params) {
+            sb.write_string("(_p~ : Int = panic()) -> Unit { panic() }\n")
+          } else {
+            sb.write_string("() -> Unit { panic() }\n")
+          }
           di = di + 1
           continue
         }
@@ -11597,8 +11601,143 @@ pub struct StubEncapInfo {
 }
 
 ///|
-/// Parse a `.pionstub` once using the real frontend parser and extract its exact
-/// AST-referenced package aliases, imported paths, and global-effect flag.
+fn stub_encap_parse_uint(s : String, i_in : Int, end_i : Int) -> (Int, Int) {
+  let mut i = i_in
+  if i >= end_i {
+    return (-1, i)
+  }
+  let mut v = 0
+  let mut any = false
+  while i < end_i {
+    let ch = str_code_at(s, i)
+    if ch < 48 || ch > 57 {
+      break
+    }
+    any = true
+    v = v * 10 + (ch - 48)
+    i = i + 1
+  }
+  if !any { (-1, i) } else { (v, i) }
+}
+
+///|
+/// Try O(1) parse of the canonical line-1 `// @pion-encap v1 ...` summary comment written by
+/// `emit_pion_stub_ex` so warm CAS hits avoid re-parsing the full `.pionstub`.
+fn stub_try_parse_encap_header(stub_text : String) -> Option[StubEncapInfo] {
+  let prefix = "// @pion-encap v1 "
+  if !starts_with_str(stub_text, prefix) {
+    return None
+  }
+  let n = stub_text.length()
+  let mut le = prefix.length()
+  while le < n && str_code_at(stub_text, le) != 10 && str_code_at(stub_text, le) != 13 {
+    le = le + 1
+  }
+  let mut i = prefix.length()
+  if i + 4 > le || slice_str(stub_text, i, i + 2) != "g=" {
+    return None
+  }
+  let g_ch = str_code_at(stub_text, i + 2)
+  if (g_ch != 48 && g_ch != 49) || str_code_at(stub_text, i + 3) != 32 {
+    return None
+  }
+  let has_global = g_ch == 49
+  i = i + 4
+  if i + 2 > le || slice_str(stub_text, i, i + 2) != "r=" {
+    return None
+  }
+  let (rcnt, i1) = stub_encap_parse_uint(stub_text, i + 2, le)
+  if rcnt < 0 {
+    return None
+  }
+  i = i1
+  let ref_aliases : Map[String, Bool] = Map([])
+  let mut ri = 0
+  while ri < rcnt {
+    if i >= le || str_code_at(stub_text, i) != 32 {
+      return None
+    }
+    let (slen, i2) = stub_encap_parse_uint(stub_text, i + 1, le)
+    if slen < 0 || i2 >= le || str_code_at(stub_text, i2) != 58 || i2 + 1 + slen > le {
+      return None
+    }
+    ref_aliases.set(slice_str(stub_text, i2 + 1, i2 + 1 + slen), true)
+    i = i2 + 1 + slen
+    ri = ri + 1
+  }
+  if i + 3 > le || slice_str(stub_text, i, i + 3) != " i=" {
+    return None
+  }
+  let (icnt, i3) = stub_encap_parse_uint(stub_text, i + 3, le)
+  if icnt < 0 {
+    return None
+  }
+  i = i3
+  let imported_paths : Array[String] = []
+  let mut ii = 0
+  while ii < icnt {
+    if i >= le || str_code_at(stub_text, i) != 32 {
+      return None
+    }
+    let (slen, i4) = stub_encap_parse_uint(stub_text, i + 1, le)
+    if slen < 0 || i4 >= le || str_code_at(stub_text, i4) != 58 || i4 + 1 + slen > le {
+      return None
+    }
+    imported_paths.push(slice_str(stub_text, i4 + 1, i4 + 1 + slen))
+    i = i4 + 1 + slen
+    ii = ii + 1
+  }
+  if i != le {
+    return None
+  }
+  Some(StubEncapInfo::{
+    parse_ok: true,
+    has_global_effect: has_global,
+    imported_paths: imported_paths,
+    ref_aliases: ref_aliases,
+  })
+}
+
+///|
+fn stub_write_encap_header(
+  sb : StringBuilder,
+  has_global : Bool,
+  ref_aliases : Map[String, Bool],
+  imported_paths : Array[String],
+) -> Unit {
+  let rkeys = ref_aliases.keys()
+  sig_sort_strs(rkeys)
+  sb.write_string("// @pion-encap v1 g=")
+  sb.write_string(if has_global { "1" } else { "0" })
+  sb.write_string(" r=")
+  sb.write_string(rkeys.length().to_string())
+  let mut i = 0
+  while i < rkeys.length() {
+    let k = rkeys[i]
+    sb.write_char(' ')
+    sb.write_string(k.length().to_string())
+    sb.write_char(':')
+    sb.write_string(k)
+    i = i + 1
+  }
+  sb.write_string(" i=")
+  sb.write_string(imported_paths.length().to_string())
+  i = 0
+  while i < imported_paths.length() {
+    let p = imported_paths[i]
+    sb.write_char(' ')
+    sb.write_string(p.length().to_string())
+    sb.write_char(':')
+    sb.write_string(p)
+    i = i + 1
+  }
+  sb.write_char('\n')
+}
+
+///|
+/// Extract a `.pionstub`'s encapsulation summary (referenced aliases, imported paths,
+/// global-effect flag). Reads the O(1) `// @pion-encap v1` header emitted by
+/// `emit_pion_stub_ex` when present, falling back to `parse_source` + AST walk.
 /// Fails closed (`parse_ok = false, has_global_effect = true`) on empty or invalid stubs.
 pub fn stub_analyze_encap(stub_text : String) -> StubEncapInfo {
   let ref_aliases : Map[String, Bool] = Map([])
@@ -11610,6 +11749,10 @@ pub fn stub_analyze_encap(stub_text : String) -> StubEncapInfo {
       imported_paths: imported_paths,
       ref_aliases: ref_aliases,
     }
+  }
+  match stub_try_parse_encap_header(stub_text) {
+    Some(info) => return info
+    None => ()
   }
   let pr = parse_source("encap.pionstub", stub_text)
   if pr.diagnostics.length() > 0 {
@@ -11676,14 +11819,17 @@ pub fn emit_pion_stub_ex(
   }
   let body_txt = body_sb.to_string()
   let ref_aliases : Map[String, Bool] = Map([])
+  let mut has_global = false
   if body_txt.length() > 0 {
     let body_pr = parse_source(pkg.name + ".pionstub", body_txt)
     if body_pr.diagnostics.length() > 0 {
       return ""
     }
     stub_collect_file_aliases(body_pr.file, ref_aliases)
+    has_global = stub_file_has_global_effect(body_pr.file)
   }
-  let sb = StringBuilder()
+  let imp_sb = StringBuilder()
+  let emitted_imp_paths : Array[String] = []
   let seen_imports : Map[String, Bool] = Map([])
   let mut emitted_imports = false
   fi = 0
@@ -11697,17 +11843,23 @@ pub fn emit_pion_stub_ex(
         if !seen_imports.contains(key) {
           seen_imports.set(key, true)
           emitted_imports = true
-          sb.write_string("import ")
-          sb.write_string(json_quote(imp.path))
-          sb.write_string(" as ")
-          sb.write_string(imp.alias_name)
-          sb.write_string("\n")
+          emitted_imp_paths.push(imp.path)
+          imp_sb.write_string("import ")
+          imp_sb.write_string(json_quote(imp.path))
+          imp_sb.write_string(" as ")
+          imp_sb.write_string(imp.alias_name)
+          imp_sb.write_string("\n")
         }
       }
       ii = ii + 1
     }
     fi = fi + 1
   }
+  let sb = StringBuilder()
+  if body_txt.length() > 0 || emitted_imports {
+    stub_write_encap_header(sb, has_global, ref_aliases, emitted_imp_paths)
+  }
+  sb.write_string(imp_sb.to_string())
   sb.write_string(body_txt)
   let stub_txt = sb.to_string()
   if emitted_imports && stub_txt.length() > 0 {

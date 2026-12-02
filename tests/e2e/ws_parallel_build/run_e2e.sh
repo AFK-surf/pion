@@ -2188,16 +2188,16 @@ if ! cmp -s "$TMP_DIR/d6e_warm/app" "$TMP_DIR/d6e_cold/app" || [ "$("$TMP_DIR/d6
   exit 1
 fi
 
-# 6f. Adversarial regression: parallel worker (`--jobs 2`) must preserve transitive global extern "C" across pruned hidden hop
+# 6f. Adversarial regression (R1-red -> R3-green): parallel worker (`--jobs 2`) must preserve transitive global extern "C" across pruned hidden hop
+# Uses >=8-element Int literal table so QBE allocates `pion_<pkg>_i32_literal_0` and probes exact symbol name dynamically.
 D6F_WS="$TMP_DIR/ws_d6f_worker"
-mkdir -p "$D6F_WS/leaf/src" "$D6F_WS/hidden/src" "$D6F_WS/mid/src" "$D6F_WS/words/src" "$D6F_WS/peer/src" "$D6F_WS/top/src" "$TMP_DIR/d6f_warm" "$TMP_DIR/d6f_cold"
+mkdir -p "$D6F_WS/leaf/src" "$D6F_WS/hidden/src" "$D6F_WS/mid/src" "$D6F_WS/words/src" "$D6F_WS/peer/src" "$D6F_WS/top/src" "$TMP_DIR/d6f_warm" "$TMP_DIR/d6f_cold" "$TMP_DIR/cas_d6f_probe"
 cat > "$D6F_WS/leaf/pion.toml" <<'EOF'
 [package]
 name = "leaf"
 version = "0.1.0"
 EOF
 cat > "$D6F_WS/leaf/src/lib.pion" <<'EOF'
-extern "C" fn ext_lit() -> Int = "i32_literal_0"
 pub fn l1() -> Int { 1 }
 pub fn l2() -> Int { 2 }
 pub fn l3() -> Int { 3 }
@@ -2244,8 +2244,8 @@ EOF
 cat > "$D6F_WS/words/src/lib.pion" <<'EOF'
 import "mid" as m
 pub fn sum_words() -> Int {
-  let arr = [10, 20, 30, 40]
-  arr[0] + arr[1] + arr[2] + arr[3] + m::m1()
+  let arr = [10, 20, 30, 40, 50, 60, 70, 80]
+  arr[0] + arr[7] + m::m1()
 }
 pub fn w1() -> Int { 1 }
 pub fn w2() -> Int { 2 }
@@ -2285,20 +2285,32 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
+# Pad words & peer past 64 KB worker dispatch threshold and probe exact `words` i32_literal_0 symbol
+awk 'BEGIN { for (i = 0; i < 2200; i++) print "// worker_pad_line_" i "_0123456789abcdef" }' >> "$D6F_WS/words/src/lib.pion"
+awk 'BEGIN { for (i = 0; i < 2200; i++) print "// worker_pad_line_" i "_0123456789abcdef" }' >> "$D6F_WS/peer/src/lib.pion"
+PION_CACHE_DIR="$TMP_DIR/cas_d6f_probe" PION_KEEP_NATIVE_SSA=1 "$PIONC" build --release --jobs 1 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/probe" >/dev/null
+D6F_SYM=$(grep -h -m1 -oE 'pion_[A-Za-z0-9_]*i32_literal_0' "$TMP_DIR/cas_d6f_probe"/ssa/*.ssa | head -n 1 || true)
+if [ -z "$D6F_SYM" ]; then
+  echo "FAIL [D.6f-probe]: failed to locate words i32_literal_0 symbol in probe SSA" >&2
+  exit 1
+fi
+printf '\nextern "C" fn ext_lit() -> Int = "%s"\n' "$D6F_SYM" >> "$D6F_WS/leaf/src/lib.pion"
 CAS_D6F_WARM="$TMP_DIR/cas_d6f_warm"
 CAS_D6F_COLD="$TMP_DIR/cas_d6f_cold"
 mkdir -p "$CAS_D6F_WARM" "$CAS_D6F_COLD"
 PION_CACHE_DIR="$CAS_D6F_WARM" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/top0" >/dev/null
 printf '\n// touch words\n' >> "$D6F_WS/words/src/lib.pion"
 printf '\n// touch peer\n' >> "$D6F_WS/peer/src/lib.pion"
-PION_CACHE_DIR="$CAS_D6F_WARM" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/top" >/dev/null
+PION_CACHE_DIR="$CAS_D6F_WARM" PION_STRICT_PARALLEL=1 "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/top" >/dev/null
 PION_CACHE_DIR="$CAS_D6F_COLD" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_cold/top" >/dev/null
-if ! cmp -s "$TMP_DIR/d6f_warm/top" "$TMP_DIR/d6f_cold/top" || [ "$("$TMP_DIR/d6f_warm/top")" != "108" ]; then
+if ! cmp -s "$TMP_DIR/d6f_warm/top" "$TMP_DIR/d6f_cold/top" || [ "$("$TMP_DIR/d6f_warm/top")" != "98" ]; then
   echo "FAIL [D.6f-worker-global-extern]: warm parallel worker != cold or bad output '$("$TMP_DIR/d6f_warm/top")'" >&2
   exit 1
 fi
 
-# 6g. Adversarial regression: default-param ordinary call (`x~ : Int = helper()`) in private dep must stay globally visible
+# 6g. Adversarial regression (R1-red for pub, R2-red for priv -> R3-green):
+# default-param ordinary call (`x~ : Int = helper()`) in private dep (both pub and priv methods)
+# with live RC temp argument before same-named method call in app -> Wasm32 cold==warm byte-identical.
 D6G_WS="$TMP_DIR/ws_d6g_default_call"
 mkdir -p "$D6G_WS/core/src" "$D6G_WS/mid/src" "$D6G_WS/app/src" "$TMP_DIR/d6g_warm" "$TMP_DIR/d6g_cold"
 cat > "$D6G_WS/core/pion.toml" <<'EOF'
@@ -2310,7 +2322,8 @@ cat > "$D6G_WS/core/src/lib.pion" <<'EOF'
 pub fn helper() -> Int { 7 }
 pub struct S { pub v : Int }
 pub fn S::compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
-pub fn c1() -> Int { 1 }
+fn S::priv_compute(self : S, x~ : Int = 8) -> Int { self.v + x }
+pub fn c1() -> Int { S::{ v: 1 }.priv_compute() }
 pub fn c2() -> Int { 2 }
 pub fn c3() -> Int { 3 }
 pub fn c4() -> Int { 4 }
@@ -2325,7 +2338,7 @@ core = { path = "../core" }
 EOF
 cat > "$D6G_WS/mid/src/lib.pion" <<'EOF'
 import "core" as c
-pub fn m1() -> Int { c::S::{ v: 1 }.compute() }
+pub fn m1() -> Int { c::S::{ v: 1 }.compute() + c::c1() }
 pub fn m2() -> Int { 2 }
 pub fn m3() -> Int { 3 }
 pub fn m4() -> Int { 4 }
@@ -2341,10 +2354,13 @@ EOF
 cat > "$D6G_WS/app/src/main.pion" <<'EOF'
 import "mid" as m
 struct Local { v : Int }
-fn Local::compute(self : Local, x : Int) -> Int { self.v + x }
+fn Local::compute(self : Local, s : String) -> Int { self.v + s.length() }
+fn Local::priv_compute(self : Local, s : String) -> Int { self.v + s.length() }
+fn mk_s(n : Int) -> String { "x" + n.to_string() }
 pub fn main(world : World) -> Int {
   let l = Local::{ v: m::m1() }
-  io_println(world, l.compute(2).to_string())
+  let a = l.compute(mk_s(1) + "a") + l.priv_compute(mk_s(2) + "b")
+  io_println(world, a.to_string())
   0
 }
 EOF
@@ -2356,11 +2372,33 @@ printf '\n// touch app\n' >> "$D6G_WS/app/src/main.pion"
 PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_D6G_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_cold/app.wasm" >/dev/null
 if ! cmp -s "$TMP_DIR/d6g_warm/app.wasm" "$TMP_DIR/d6g_cold/app.wasm"; then
-  echo "FAIL [D.6g-default-call]: Wasm32 warm != cold for default-param ordinary call" >&2
+  echo "FAIL [D.6g-pub-default-call]: Wasm32 warm != cold for pub default-param ordinary call" >&2
+  exit 1
+fi
+# Now mutate private method S::priv_compute default from literal `8` to `helper()` + add unrelated pub fn
+cat > "$D6G_WS/core/src/lib.pion" <<'EOF'
+pub fn helper() -> Int { 7 }
+pub struct S { pub v : Int }
+pub fn S::compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
+fn S::priv_compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
+pub fn c1() -> Int { S::{ v: 1 }.priv_compute() }
+pub fn c2() -> Int { 2 }
+pub fn c3() -> Int { 3 }
+pub fn c4() -> Int { 4 }
+pub fn c5_added() -> Int { 5 }
+EOF
+CAS_D6G_COLD2="$TMP_DIR/cas_d6g_cold2"
+mkdir -p "$CAS_D6G_COLD2"
+PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app_priv.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_D6G_COLD2" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_cold/app_priv.wasm" >/dev/null
+if ! cmp -s "$TMP_DIR/d6g_warm/app_priv.wasm" "$TMP_DIR/d6g_cold/app_priv.wasm"; then
+  echo "FAIL [D.6g-priv-default-call]: Wasm32 warm != cold for private default-param ordinary call" >&2
   exit 1
 fi
 
-# 6h. Adversarial regression: package alias colliding with private dep base name must keep identical diagnostics
+# 6h. Adversarial regression (R1-red & R2-red -> R3-green):
+# `import  "origin" as ghost` (two spaces) colliding with private dep `ghost` must produce
+# byte-identical JSON diagnostics on BOTH `check --json` and `build --json`.
 D6H_WS="$TMP_DIR/ws_d6h_alias_diag"
 mkdir -p "$D6H_WS/origin/src" "$D6H_WS/ghost/src" "$D6H_WS/mid/src" "$D6H_WS/app/src"
 cat > "$D6H_WS/origin/pion.toml" <<'EOF'
@@ -2412,7 +2450,7 @@ origin = { path = "../origin" }
 mid = { path = "../mid" }
 EOF
 cat > "$D6H_WS/app/src/main.pion" <<'EOF'
-import "origin" as ghost
+import  "origin" as ghost
 import "mid" as m
 pub fn main() -> Int {
   let _ = m::m1()
@@ -2422,19 +2460,92 @@ EOF
 CAS_D6H_WARM="$TMP_DIR/cas_d6h_warm"
 CAS_D6H_COLD="$TMP_DIR/cas_d6h_cold"
 mkdir -p "$CAS_D6H_WARM" "$CAS_D6H_COLD"
+PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h_ok" >/dev/null
 PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --jobs 2 "$D6H_WS/app" >/dev/null
 cat > "$D6H_WS/app/src/main.pion" <<'EOF'
-import "origin" as ghost
+import  "origin" as ghost
 import "mid" as m
 pub fn main() -> Int {
   let _ = m::m1()
   ghost::take_item(123)
 }
 EOF
-D6H_WARM_JSON=$(PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
-D6H_COLD_JSON=$(PION_CACHE_DIR="$CAS_D6H_COLD" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
-if [ "$D6H_WARM_JSON" != "$D6H_COLD_JSON" ] || ! printf '%s\n' "$D6H_WARM_JSON" | grep -q 'E_TYPE_MISMATCH'; then
-  echo "FAIL [D.6h-alias-diag]: warm vs cold JSON diagnostics diverged:\nWARM=$D6H_WARM_JSON\nCOLD=$D6H_COLD_JSON" >&2
+D6H_CHK_WARM=$(PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
+D6H_CHK_COLD=$(PION_CACHE_DIR="$CAS_D6H_COLD" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
+if [ "$D6H_CHK_WARM" != "$D6H_CHK_COLD" ] || ! printf '%s\n' "$D6H_CHK_WARM" | grep -q 'E_TYPE_MISMATCH'; then
+  echo "FAIL [D.6h-check-alias-diag]: warm vs cold check JSON diagnostics diverged:\nWARM=$D6H_CHK_WARM\nCOLD=$D6H_CHK_COLD" >&2
+  exit 1
+fi
+D6H_BLD_WARM=$(PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h_err_w" 2>&1 || true)
+D6H_BLD_COLD=$(PION_CACHE_DIR="$CAS_D6H_COLD" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h_err_c" 2>&1 || true)
+if [ "$D6H_BLD_WARM" != "$D6H_BLD_COLD" ] || ! printf '%s\n' "$D6H_BLD_WARM" | grep -q 'E_TYPE_MISMATCH'; then
+  echo "FAIL [D.6h-build-alias-diag]: warm vs cold build JSON diagnostics diverged:\nWARM=$D6H_BLD_WARM\nCOLD=$D6H_BLD_COLD" >&2
+  exit 1
+fi
+
+# 6i. Adversarial regression (R2-red -> R3-green): valid 0-byte empty stub (generic-only leaf)
+# MUST NOT trigger worker exit-86 fallback under PION_STRICT_PARALLEL=1 with 2 >64 KB sibling MISSes.
+D6I_WS="$TMP_DIR/ws_d6i_empty_stub"
+mkdir -p "$D6I_WS/leaf/src" "$D6I_WS/sib1/src" "$D6I_WS/sib2/src" "$D6I_WS/top/src" "$TMP_DIR/d6i_out"
+cat > "$D6I_WS/leaf/pion.toml" <<'EOF'
+[package]
+name = "leaf"
+version = "0.1.0"
+EOF
+cat > "$D6I_WS/leaf/src/lib.pion" <<'EOF'
+pub fn id[T](x : T) -> T { x }
+EOF
+cat > "$D6I_WS/sib1/pion.toml" <<'EOF'
+[package]
+name = "sib1"
+version = "0.1.0"
+
+[dependencies]
+leaf = { path = "../leaf" }
+EOF
+cat > "$D6I_WS/sib1/src/lib.pion" <<'EOF'
+import "leaf" as l
+pub fn v1() -> Int { l::id(11) }
+EOF
+cat > "$D6I_WS/sib2/pion.toml" <<'EOF'
+[package]
+name = "sib2"
+version = "0.1.0"
+
+[dependencies]
+leaf = { path = "../leaf" }
+EOF
+cat > "$D6I_WS/sib2/src/lib.pion" <<'EOF'
+import "leaf" as l
+pub fn v2() -> Int { l::id(22) }
+EOF
+cat > "$D6I_WS/top/pion.toml" <<'EOF'
+[package]
+name = "top"
+version = "0.1.0"
+
+[dependencies]
+sib1 = { path = "../sib1" }
+sib2 = { path = "../sib2" }
+EOF
+cat > "$D6I_WS/top/src/main.pion" <<'EOF'
+import "sib1" as s1
+import "sib2" as s2
+pub fn main(world : World) -> Int {
+  io_println(world, (s1::v1() + s2::v2()).to_string())
+  0
+}
+EOF
+awk 'BEGIN { for (i = 0; i < 2200; i++) print "// empty_stub_pad_" i "_0123456789abcdef" }' >> "$D6I_WS/sib1/src/lib.pion"
+awk 'BEGIN { for (i = 0; i < 2200; i++) print "// empty_stub_pad_" i "_0123456789abcdef" }' >> "$D6I_WS/sib2/src/lib.pion"
+CAS_D6I="$TMP_DIR/cas_d6i"
+mkdir -p "$CAS_D6I"
+PION_CACHE_DIR="$CAS_D6I" "$PIONC" build --release --jobs 2 "$D6I_WS/top" -o "$TMP_DIR/d6i_out/top0" >/dev/null
+printf '\n// touch sib1\n' >> "$D6I_WS/sib1/src/lib.pion"
+printf '\n// touch sib2\n' >> "$D6I_WS/sib2/src/lib.pion"
+PION_CACHE_DIR="$CAS_D6I" PION_STRICT_PARALLEL=1 "$PIONC" build --release --jobs 2 "$D6I_WS/top" -o "$TMP_DIR/d6i_out/top" >/dev/null
+if [ "$("$TMP_DIR/d6i_out/top")" != "33" ]; then
+  echo "FAIL [D.6i-empty-stub-strict-parallel]: unexpected output '$("$TMP_DIR/d6i_out/top")'" >&2
   exit 1
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + encapsulation early-cutoff): OK"

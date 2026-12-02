@@ -10643,8 +10643,30 @@ fn drv_encap_add_closure(
 }
 
 ///|
-/// Collect package aliases declared in `dep_aliases` plus `import "..." [as <alias>]` lines
-/// in `sources` so `drv_encap_eff_deps` matches `tc_build_canon_display_map` alias collisions.
+/// Skip ASCII whitespace and `//` line comments starting at `i`.
+fn drv_encap_skip_ws_comments(src : String, i_in : Int) -> Int {
+  let n = src.length()
+  let mut i = i_in
+  while i < n {
+    let ch = str_code_at(src, i)
+    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+      i = i + 1
+    } else if ch == 47 && i + 1 < n && str_code_at(src, i + 1) == 47 {
+      i = i + 2
+      while i < n && str_code_at(src, i) != 10 {
+        i = i + 1
+      }
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+/// Collect package aliases declared in `dep_aliases` plus leading `import "..." [as <alias>]`
+/// declarations in `sources` (accepting arbitrary whitespace/comments matching `parser.pion`)
+/// so `drv_encap_eff_deps` matches `tc_build_canon_display_map` alias collisions.
 fn drv_encap_collect_import_aliases(
   sources : Array[String],
   dep_aliases : Array[String],
@@ -10661,62 +10683,73 @@ fn drv_encap_collect_import_aliases(
   while si < sources.length() {
     let src = sources[si]
     let n = src.length()
-    let mut i = 0
+    let mut i = drv_encap_skip_ws_comments(src, 0)
     while i < n {
-      let mut ls = i
-      while ls < n && (str_code_at(src, ls) == 32 || str_code_at(src, ls) == 9) {
-        ls = ls + 1
+      if i + 6 > n || slice_str(src, i, i + 6) != "import" {
+        break
       }
-      let mut le = ls
-      while le < n && str_code_at(src, le) != 10 && str_code_at(src, le) != 13 {
-        le = le + 1
-      }
-      if le - ls >= 8 && slice_str(src, ls, ls + 8) == "import \"" {
-        let mut q = ls + 8
-        let mut last_slash = q - 1
-        while q < le {
-          let c = str_code_at(src, q)
-          if c == 92 {
-            q = q + 2
-          } else if c == 34 {
-            break
-          } else {
-            if c == 47 {
-              last_slash = q
-            }
-            q = q + 1
-          }
-        }
-        if q < le && str_code_at(src, q) == 34 {
-          let mut p = q + 1
-          while p < le && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
-            p = p + 1
-          }
-          if p + 3 <= le && slice_str(src, p, p + 2) == "as" &&
-          (str_code_at(src, p + 2) == 32 || str_code_at(src, p + 2) == 9) {
-            p = p + 3
-            while p < le && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
-              p = p + 1
-            }
-            let al_s = p
-            while p < le {
-              let ch = str_code_at(src, p)
-              let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
-                (ch >= 48 && ch <= 57) || ch == 95
-              if !ok {
-                break
-              }
-              p = p + 1
-            }
-            if p > al_s {
-              out.set(slice_str(src, al_s, p), true)
-            }
-          } else if last_slash + 1 < q {
-            out.set(slice_str(src, last_slash + 1, q), true)
-          }
+      if i + 6 < n {
+        let nc = str_code_at(src, i + 6)
+        let is_id = (nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) ||
+          (nc >= 48 && nc <= 57) || nc == 95
+        if is_id {
+          break
         }
       }
-      i = le + 1
+      let p0 = drv_encap_skip_ws_comments(src, i + 6)
+      if p0 >= n || str_code_at(src, p0) != 34 {
+        break
+      }
+      let mut q = p0 + 1
+      let mut last_slash = p0
+      while q < n {
+        let c = str_code_at(src, q)
+        if c == 92 {
+          q = q + 2
+        } else if c == 34 {
+          break
+        } else {
+          if c == 47 {
+            last_slash = q
+          }
+          q = q + 1
+        }
+      }
+      if q >= n || str_code_at(src, q) != 34 {
+        break
+      }
+      let mut p = drv_encap_skip_ws_comments(src, q + 1)
+      let mut has_as = false
+      if p + 2 <= n && slice_str(src, p, p + 2) == "as" {
+        let ok_end = if p + 2 < n {
+          let ac = str_code_at(src, p + 2)
+          !((ac >= 65 && ac <= 90) || (ac >= 97 && ac <= 122) || (ac >= 48 && ac <= 57) || ac == 95)
+        } else {
+          true
+        }
+        if ok_end {
+          let al_s = drv_encap_skip_ws_comments(src, p + 2)
+          let mut al_e = al_s
+          while al_e < n {
+            let ch = str_code_at(src, al_e)
+            let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+              (ch >= 48 && ch <= 57) || ch == 95
+            if !ok {
+              break
+            }
+            al_e = al_e + 1
+          }
+          if al_e > al_s {
+            out.set(slice_str(src, al_s, al_e), true)
+            has_as = true
+            p = al_e
+          }
+        }
+      }
+      if !has_as && last_slash + 1 < q {
+        out.set(slice_str(src, last_slash + 1, q), true)
+      }
+      i = drv_encap_skip_ws_comments(src, p)
     }
     si = si + 1
   }
@@ -10925,6 +10958,7 @@ fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
 
 ///|
 fn drv_encap_can_prune_imports_in_proc(
+  world : World,
   eff_deps : Array[Int],
   was_preexisting_hit : Array[Bool],
   stub_paths : Array[String],
@@ -10935,7 +10969,10 @@ fn drv_encap_can_prune_imports_in_proc(
     let u = eff_deps[i]
     let ready = match loaded_imported[u] {
       Some(_) => true
-      None => was_preexisting_hit[u] && stub_paths[u].length() > 0
+      None =>
+        was_preexisting_hit[u] &&
+        stub_paths[u].length() > 0 &&
+        drv_is_nonempty_regular_file(world, stub_paths[u])
     }
     if !ready {
       return false
@@ -10947,6 +10984,7 @@ fn drv_encap_can_prune_imports_in_proc(
 
 ///|
 fn drv_encap_can_prune_imports_worker(
+  world : World,
   eff_deps : Array[Int],
   was_preexisting_hit : Array[Bool],
   stub_paths : Array[String],
@@ -10954,7 +10992,9 @@ fn drv_encap_can_prune_imports_worker(
   let mut i = 0
   while i < eff_deps.length() {
     let u = eff_deps[i]
-    if !was_preexisting_hit[u] || stub_paths[u].length() == 0 {
+    if !was_preexisting_hit[u] ||
+      stub_paths[u].length() == 0 ||
+      !drv_is_nonempty_regular_file(world, stub_paths[u]) {
       return false
     }
     i = i + 1
@@ -11024,6 +11064,7 @@ fn drv_ensure_ws_imports_mode(
     pkg_cwd,
     None,
     None,
+    false,
   )
 }
 
@@ -11057,6 +11098,7 @@ fn drv_ensure_ws_imports_ex(
     pkg_cwd,
     diag_out,
     None,
+    false,
   )
 }
 
@@ -11073,6 +11115,7 @@ fn drv_ensure_ws_imports_mode_ex(
   pkg_cwd : String,
   diag_out : Option[Array[Diagnostic]],
   stub_fail_out : Option[Array[Bool]],
+  abort_on_stub_fail : Bool,
 ) -> Array[ImportedPkg] {
   let deps_topo = trans_dep_topo[pkg_topo_idx]
   let out : Array[ImportedPkg] = []
@@ -11123,17 +11166,27 @@ fn drv_ensure_ws_imports_mode_ex(
           Some(v) => v
           None => {
             if allow_stub && sp.length() > 0 {
-              if unode.paths.length() > 0 {
+              if unode.paths.length() == 0 {
+                match stub_fail_out {
+                  Some(flag) => {
+                    flag.push(true)
+                    return out
+                  }
+                  None => ()
+                }
+              } else {
                 // Clear unusable stub path so downstream phases (e.g. parallel test
                 // collection) pack fallback sources instead of retrying a broken stub.
                 stub_paths[u] = ""
-              }
-              match stub_fail_out {
-                Some(flag) => {
-                  flag.push(true)
-                  return out
+                if abort_on_stub_fail {
+                  match stub_fail_out {
+                    Some(flag) => {
+                      flag.push(true)
+                      return out
+                    }
+                    None => ()
+                  }
                 }
-                None => ()
               }
             }
             let fcr = check_source_files_with_imports_mapped_dep(
@@ -11925,6 +11978,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     pkg_cwd,
     None,
     Some(stub_fail),
+    false,
   )
   if stub_fail.length() > 0 {
     // Ancestor stub failed to load and FILE snapshots were omitted; exit 86
@@ -13053,6 +13107,7 @@ fn drv_ws_run_dag_ex(
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let eff_deps = encap.eff_dep_topo[idx]
     let can_prune = drv_encap_can_prune_imports_in_proc(
+      world,
       eff_deps,
       was_preexisting_hit,
       stub_paths,
@@ -13078,6 +13133,7 @@ fn drv_ws_run_dag_ex(
         pkg_cwd,
         None,
         Some(stub_fail),
+        true,
       )
       if stub_fail.length() > 0 {
         drv_ensure_ws_imports_mode(
@@ -13819,6 +13875,7 @@ fn drv_ws_run_dag_ex(
         ""
       }
       let can_prune_worker = drv_encap_can_prune_imports_worker(
+        world,
         encap.eff_dep_topo[idx],
         was_preexisting_hit,
         stub_paths,
@@ -25300,23 +25357,35 @@ fn drv_ws_diagnostics_cached_ex(
       let stub_path = cache_dir + "/sig/" + key + ".pionstub"
       let mut cas_hit = false
       if drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
-        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-          (Ok(sig_text), Ok(stub_text)) => {
-            sig_hashes.set(
-              node.name,
-              drv_encap_record(encap, cur, sig_text, stub_text, sig_hashes),
+        if dependents[cur].length() == 0 {
+          stub_paths[cur] = stub_path
+          drv_cas_pin_add(pin, key)
+          cas_hit = true
+          if trace_cas {
+            io_eprintln(
+              world,
+              "[cas-check] pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
             )
-            stub_paths[cur] = stub_path
-            drv_cas_pin_add(pin, key)
-            cas_hit = true
-            if trace_cas {
-              io_eprintln(
-                world,
-                "[cas-check] pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
-              )
-            }
           }
-          _ => ()
+        } else {
+          match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+            (Ok(sig_text), Ok(stub_text)) => {
+              sig_hashes.set(
+                node.name,
+                drv_encap_record(encap, cur, sig_text, stub_text, sig_hashes),
+              )
+              stub_paths[cur] = stub_path
+              drv_cas_pin_add(pin, key)
+              cas_hit = true
+              if trace_cas {
+                io_eprintln(
+                  world,
+                  "[cas-check] pkg=" + node.declared_name + " HIT key=" + drv_prefix16(key),
+                )
+              }
+            }
+            _ => ()
+          }
         }
       }
       if cas_hit {
@@ -25415,6 +25484,7 @@ fn drv_ws_diagnostics_cached_ex(
           drv_normalize_path(drv_abs_path(world, ".")),
           None,
           None,
+          false,
         )
         cr = check_source_files_with_imports_mapped(
           node.name,
