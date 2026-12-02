@@ -2653,6 +2653,236 @@ if ! grep -q "\[cas-check\] pkg=core HIT key=$KEY_U1" "$TMP_DIR/xws_un2.err"; th
   cat "$TMP_DIR/xws_un2.err" >&2
   exit 1
 fi
-echo "21. Named [workspace] cross-workspace CAS reuse (standalone, unlisted, symlink diamond, vendored, hybrid root, wasm32) + native entry/lib CAS isolation + strict §1 (3) invariance -> OK"
+
+# (f) Consumer-independent nearest-owning named workspace:
+#     (1) outer workspace listing a nested named hybrid workspace `vend/core` (name="xws_inner")
+#         must give the exact same canon_id & CAS HIT as fetching `vend/core` directly or from standalone,
+#         and adding a second `xws_inner` root must fail consistently from both outer app & standalone!
+#     (2) outer workspace listing a symlink `link_core -> owner/core` where `owner` is a named workspace
+#         must give `owner`'s canon_id & CAS HIT regardless of whether loaded via `owner` or `outer/app`!
+#     (3) default `build --emit-staticlib lib.a lib` (WITHOUT `--no-main`) on a no-`main` library
+#         must retain 100% CAS HIT when a downstream executable depends on `lib`!
+#     (4) depth-16 named workspace member gets identical canon_id & CAS HIT from root, member dir, and external consumer!
+mkdir -p "$TMP_DIR/xws_nest_outer/app/src" "$TMP_DIR/xws_nest_outer/vend/core/src" \
+         "$TMP_DIR/xws_nest_dup/src" "$TMP_DIR/xws_nest_stand/src"
+cat > "$TMP_DIR/xws_nest_outer/pion.toml" <<'EOF'
+[workspace]
+name = "xws_outer"
+members = ["app", "vend/core"]
+EOF
+cat > "$TMP_DIR/xws_nest_outer/vend/core/pion.toml" <<'EOF'
+[workspace]
+name = "xws_inner"
+members = ["."]
+
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_nest_outer/vend/core/src/lib.pion" <<'EOF'
+pub fn inner_v() -> Int { 31 }
+EOF
+cat > "$TMP_DIR/xws_nest_outer/app/pion.toml" <<'EOF'
+[package]
+name = "outer_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../vend/core" }
+EOF
+cat > "$TMP_DIR/xws_nest_outer/app/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int { core::inner_v() }
+EOF
+cat > "$TMP_DIR/xws_nest_stand/pion.toml" <<'EOF'
+[package]
+name = "stand_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../xws_nest_outer/vend/core" }
+EOF
+cat > "$TMP_DIR/xws_nest_stand/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int { core::inner_v() }
+EOF
+XWS_NEST_CAS="$TMP_DIR/xws_nest_cas"
+mkdir -p "$XWS_NEST_CAS"
+F_INNER_DIR="$("$PIONC" fetch --json "$TMP_DIR/xws_nest_outer/vend/core")"
+F_OUTER_APP="$("$PIONC" fetch --json "$TMP_DIR/xws_nest_outer/app")"
+F_STAND_APP="$("$PIONC" fetch --json "$TMP_DIR/xws_nest_stand")"
+PION_CACHE_DIR="$XWS_NEST_CAS" "$PIONC" check "$TMP_DIR/xws_nest_outer/vend/core" >/dev/null
+PION_CACHE_DIR="$XWS_NEST_CAS" PION_CAS_TRACE=1 "$PIONC" check "$TMP_DIR/xws_nest_outer/app" >/dev/null 2>"$TMP_DIR/xws_nest_outer.err"
+if ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_nest_outer.err"; then
+  echo "FAIL [21f1]: nested named hybrid missed check CAS from outer/app! stderr:" >&2
+  cat "$TMP_DIR/xws_nest_outer.err" >&2
+  exit 1
+fi
+# Adding a second `xws_inner` root must fail consistently from outer/app too
+cat > "$TMP_DIR/xws_nest_dup/pion.toml" <<'EOF'
+[workspace]
+name = "xws_inner"
+members = ["."]
+
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_nest_dup/src/lib.pion" <<'EOF'
+pub fn inner_v() -> Int { 32 }
+EOF
+cat > "$TMP_DIR/xws_nest_outer/app/pion.toml" <<'EOF'
+[package]
+name = "outer_app"
+version = "0.1.0"
+
+[dependencies]
+c1 = { package = "core", path = "../vend/core" }
+c2 = { package = "core", path = "../../xws_nest_dup" }
+EOF
+set +e
+NEST_DUP_ERR="$("$PIONC" fetch "$TMP_DIR/xws_nest_outer/app" 2>&1)"
+NEST_DUP_RC=$?
+set -e
+if [ "$NEST_DUP_RC" -eq 0 ] || ! printf '%s' "$NEST_DUP_ERR" | grep -q "duplicate canonical package id"; then
+  echo "FAIL [21f1-dup]: outer/app did not reject duplicate nested named hybrid root: rc=$NEST_DUP_RC out=$NEST_DUP_ERR" >&2
+  exit 1
+fi
+
+# (f2) Symlink member inside outer workspace pointing to another named workspace's member
+mkdir -p "$TMP_DIR/xws_sym_owner/core/src" "$TMP_DIR/xws_sym_cons/app/src"
+cat > "$TMP_DIR/xws_sym_owner/pion.toml" <<'EOF'
+[workspace]
+name = "xws_sym_owner"
+members = ["core"]
+EOF
+cat > "$TMP_DIR/xws_sym_owner/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_sym_owner/core/src/lib.pion" <<'EOF'
+pub fn sv() -> Int { 44 }
+EOF
+ln -s "$TMP_DIR/xws_sym_owner/core" "$TMP_DIR/xws_sym_cons/link_core"
+cat > "$TMP_DIR/xws_sym_cons/pion.toml" <<'EOF'
+[workspace]
+name = "xws_sym_cons"
+members = ["app", "link_core"]
+EOF
+cat > "$TMP_DIR/xws_sym_cons/app/pion.toml" <<'EOF'
+[package]
+name = "sym_app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../link_core" }
+EOF
+cat > "$TMP_DIR/xws_sym_cons/app/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int { core::sv() }
+EOF
+F_SYM_OWNER="$("$PIONC" fetch --json "$TMP_DIR/xws_sym_owner/core")"
+F_SYM_CONS="$("$PIONC" fetch --json "$TMP_DIR/xws_sym_cons/app")"
+
+# (f3) Default `build --emit-staticlib` (NO `--no-main`) on a no-`main` lib keeps 100% CAS HIT
+mkdir -p "$TMP_DIR/xws_slib_ws/lib/src" "$TMP_DIR/xws_slib_ws/prog/src"
+cat > "$TMP_DIR/xws_slib_ws/pion.toml" <<'EOF'
+[workspace]
+members = ["lib", "prog"]
+EOF
+cat > "$TMP_DIR/xws_slib_ws/lib/pion.toml" <<'EOF'
+[package]
+name = "slib"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_slib_ws/lib/src/lib.pion" <<'EOF'
+pub fn slib_val() -> Int { 88 }
+EOF
+cat > "$TMP_DIR/xws_slib_ws/prog/pion.toml" <<'EOF'
+[package]
+name = "prog"
+version = "0.1.0"
+
+[dependencies]
+slib = { path = "../lib" }
+EOF
+cat > "$TMP_DIR/xws_slib_ws/prog/src/main.pion" <<'EOF'
+import "slib"
+pub fn main(world : World) -> Int {
+  io_println(world, "slib=" + slib::slib_val().to_string())
+  0
+}
+EOF
+XWS_SLIB_CAS="$TMP_DIR/xws_slib_cas"
+mkdir -p "$XWS_SLIB_CAS"
+PION_CACHE_DIR="$XWS_SLIB_CAS" "$PIONC" build --emit-staticlib "$TMP_DIR/xws_slib.a" "$TMP_DIR/xws_slib_ws/lib" >/dev/null
+PION_CACHE_DIR="$XWS_SLIB_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_slib_prog" "$TMP_DIR/xws_slib_ws/prog" 2>"$TMP_DIR/xws_slib.err"
+test "$("$TMP_DIR/xws_slib_prog")" = "slib=88"
+if ! grep -q "\[cas\] pkg=slib HIT" "$TMP_DIR/xws_slib.err"; then
+  echo "FAIL [21f3]: default --emit-staticlib without --no-main on no-main lib missed CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_slib.err" >&2
+  exit 1
+fi
+
+# (f4) Depth-16 named workspace member gets identical canon_id & CAS HIT from root, member dir, and external consumer
+DEEP16_REL="d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16"
+mkdir -p "$TMP_DIR/xws_deep16/$DEEP16_REL/src" "$TMP_DIR/xws_deep16_ext/src"
+cat > "$TMP_DIR/xws_deep16/pion.toml" <<EOF
+[workspace]
+name = "xws_deep16"
+members = ["$DEEP16_REL"]
+EOF
+cat > "$TMP_DIR/xws_deep16/$DEEP16_REL/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_deep16/$DEEP16_REL/src/lib.pion" <<'EOF'
+pub fn deep_v() -> Int { 16 }
+EOF
+cat > "$TMP_DIR/xws_deep16_ext/pion.toml" <<EOF
+[package]
+name = "deep_ext"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../xws_deep16/$DEEP16_REL" }
+EOF
+cat > "$TMP_DIR/xws_deep16_ext/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int { core::deep_v() }
+EOF
+XWS_D16_CAS="$TMP_DIR/xws_d16_cas"
+mkdir -p "$XWS_D16_CAS"
+F_D16_ROOT="$("$PIONC" fetch --json "$TMP_DIR/xws_deep16")"
+F_D16_MEM="$("$PIONC" fetch --json "$TMP_DIR/xws_deep16/$DEEP16_REL")"
+F_D16_EXT="$("$PIONC" fetch --json "$TMP_DIR/xws_deep16_ext")"
+PION_CACHE_DIR="$XWS_D16_CAS" "$PIONC" check "$TMP_DIR/xws_deep16" >/dev/null
+PION_CACHE_DIR="$XWS_D16_CAS" PION_CAS_TRACE=1 "$PIONC" check "$TMP_DIR/xws_deep16/$DEEP16_REL" >/dev/null 2>"$TMP_DIR/xws_d16_mem.err"
+PION_CACHE_DIR="$XWS_D16_CAS" PION_CAS_TRACE=1 "$PIONC" check "$TMP_DIR/xws_deep16_ext" >/dev/null 2>"$TMP_DIR/xws_d16_ext.err"
+if ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_d16_mem.err" || ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_d16_ext.err"; then
+  echo "FAIL [21f4]: depth-16 named workspace member missed CAS!" >&2
+  cat "$TMP_DIR/xws_d16_mem.err" "$TMP_DIR/xws_d16_ext.err" >&2
+  exit 1
+fi
+python3 - "$F_INNER_DIR" "$F_OUTER_APP" "$F_STAND_APP" "$TMP_DIR/xws_nest_outer/vend/core" \
+          "$F_SYM_OWNER" "$F_SYM_CONS" "$TMP_DIR/xws_sym_owner/core" \
+          "$F_D16_ROOT" "$F_D16_MEM" "$F_D16_EXT" "$TMP_DIR/xws_deep16/$DEEP16_REL" <<'PYEOF'
+import json, os, sys
+def cid(raw, target_dir):
+    real_t = os.path.realpath(target_dir)
+    for p in json.loads(raw)["packages"]:
+        if os.path.realpath(p["dir"]) == real_t:
+            return p["canon_id"]
+    raise AssertionError(f"missing {real_t} in {raw}")
+c_in, c_out, c_st = cid(sys.argv[1], sys.argv[4]), cid(sys.argv[2], sys.argv[4]), cid(sys.argv[3], sys.argv[4])
+assert c_in == c_out == c_st, f"nested hybrid canon_id drifted: {c_in} vs {c_out} vs {c_st}"
+s_own, s_con = cid(sys.argv[5], sys.argv[7]), cid(sys.argv[6], sys.argv[7])
+assert s_own == s_con, f"symlink member canon_id drifted: {s_own} vs {s_con}"
+d_r, d_m, d_e = cid(sys.argv[8], sys.argv[11]), cid(sys.argv[9], sys.argv[11]), cid(sys.argv[10], sys.argv[11])
+assert d_r == d_m == d_e and "__" in d_r, f"depth-16 canon_id drifted: {d_r} vs {d_m} vs {d_e}"
+PYEOF
+echo "21. Named [workspace] cross-workspace CAS reuse (standalone, unlisted, symlink diamond, vendored, hybrid, nested, depth-16, wasm32) + native entry/lib & default staticlib CAS + strict §1 (3) invariance -> OK"
 
 echo "PASS: wave_j4b_pkg_alias"

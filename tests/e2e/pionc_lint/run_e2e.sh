@@ -1091,6 +1091,52 @@ run_case(
     lambda: open(ext_ws_mf, "w", encoding="utf-8").write('[workspace]\nname = "anc_ext"\nmembers = ["packages/core"]\n'),
     "create-absent-ancestor-manifest",
 )
+
+# Case 3: root package itself starts unlisted in an upper workspace, then upper manifest adds it while locked
+root_ws = os.path.join(root, "root_ws")
+root_pkg = os.path.join(root_ws, "pkg")
+os.makedirs(os.path.join(root_pkg, "src"), exist_ok=True)
+root_ws_mf = os.path.join(root_ws, "pion.toml")
+open(root_ws_mf, "w", encoding="utf-8").write('[workspace]\nname = "anc_root"\nmembers = []\n')
+open(os.path.join(root_pkg, "pion.toml"), "w", encoding="utf-8").write('[package]\nname = "rpkg"\nversion = "0.1.0"\n')
+root_src_f = os.path.join(root_pkg, "src", "main.pion")
+root_orig = 'pub fn main() -> Int {\n  let unused_root_var = 1\n  0\n}\n'
+open(root_src_f, "w", encoding="utf-8").write(root_orig)
+os.makedirs(os.path.join(root, "cache3"), exist_ok=True)
+app_dir_saved, src_f_saved, orig_f_saved = app_dir, src_f, orig_f
+app_dir, src_f, orig_f = root_pkg, root_src_f, root_orig
+run_case(
+    os.path.join(root, "cache3"),
+    lambda: open(root_ws_mf, "w", encoding="utf-8").write('[workspace]\nname = "anc_root"\nmembers = ["pkg"]\n'),
+    "root-unlisted-added-to-upper-ws",
+)
+app_dir, src_f, orig_f = app_dir_saved, src_f_saved, orig_f_saved
+
+# Case 4: external workspace declares `members = ["listed"]` where `listed` is a symlink;
+#         retargeting `listed` to another directory while locked must abort `lint --fix`!
+sym_ws = os.path.join(root, "sym_ws")
+sym_other = os.path.join(sym_ws, "other")
+os.makedirs(sym_other, exist_ok=True)
+os.makedirs(os.path.join(sym_ws, "real_core", "src"), exist_ok=True)
+open(os.path.join(sym_ws, "pion.toml"), "w", encoding="utf-8").write('[workspace]\nname = "anc_sym"\nmembers = ["listed"]\n')
+open(os.path.join(sym_ws, "real_core", "pion.toml"), "w", encoding="utf-8").write('[package]\nname = "core"\nversion = "0.1.0"\n')
+open(os.path.join(sym_ws, "real_core", "src", "lib.pion"), "w", encoding="utf-8").write('pub fn v() -> Int { 7 }\n')
+sym_listed = os.path.join(sym_ws, "listed")
+os.symlink(os.path.join(sym_ws, "real_core"), sym_listed)
+sym_app = os.path.join(root, "sym_app")
+os.makedirs(os.path.join(sym_app, "src"), exist_ok=True)
+open(os.path.join(sym_app, "pion.toml"), "w", encoding="utf-8").write(
+    '[package]\nname = "sym_lint_app"\nversion = "0.1.0"\n\n[dependencies]\ncore = { path = "../sym_ws/real_core" }\n'
+)
+sym_src_f = os.path.join(sym_app, "src", "main.pion")
+sym_orig = 'import "core"\npub fn main() -> Int {\n  let unused_sym = 1\n  core::v()\n}\n'
+open(sym_src_f, "w", encoding="utf-8").write(sym_orig)
+os.makedirs(os.path.join(root, "cache4"), exist_ok=True)
+def retarget_listed():
+    os.unlink(sym_listed)
+    os.symlink(sym_other, sym_listed)
+app_dir, src_f, orig_f = sym_app, sym_src_f, sym_orig
+run_case(os.path.join(root, "cache4"), retarget_listed, "retarget-ext-ws-member-symlink")
 PYEOF
 
 # 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly

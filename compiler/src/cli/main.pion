@@ -4452,6 +4452,8 @@ struct DrvGitCtx {
   dir_no_ws_up : Map[String, Bool]
   absent_manifests : Array[String]
   absent_manifest_seen : Map[String, Bool]
+  canon_paths : Array[String]
+  canon_snapshots : Map[String, String]
   root_pins : Map[String, String]
   root_pin_origins : Map[String, DrvGitOrigin]
   root_pin_ambiguous : Map[String, Bool]
@@ -4601,14 +4603,99 @@ fn drv_ws_declares_member(
 }
 
 ///|
-fn drv_ws_member_canon_set(
+fn drv_ws_glob_member_snap(world : World, norm_root : String, norm_pat : String) -> String {
+  let seen : Map[String, Bool] = Map([])
+  let matched : Array[String] = []
+  let pat_segs = drv_split_rel_segs(norm_pat)
+  drv_glob_member_dirs(
+    world,
+    norm_root,
+    "",
+    0,
+    pat_segs,
+    norm_pat,
+    seen,
+    matched,
+  )
+  let lines : Array[String] = []
+  let mut mi = 0
+  while mi < matched.length() {
+    lines.push(matched[mi] + "=" + drv_canon_dir(world, matched[mi]))
+    mi = mi + 1
+  }
+  drv_sort_strings(lines)
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < lines.length() {
+    if i > 0 {
+      sb.write_char('\n')
+    }
+    sb.write_string(lines[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn drv_record_canon_snap(
+  canon_paths : Array[String],
+  canon_snapshots : Map[String, String],
+  key : String,
+  snap : String,
+) -> Unit {
+  if !canon_snapshots.contains(key) {
+    canon_paths.push(key)
+    canon_snapshots.set(key, snap)
+  }
+}
+
+///|
+fn drv_record_ws_member_snaps(
   world : World,
   ws_root : String,
   ws_mf : PackageManifest,
+  canon_paths : Array[String],
+  canon_snapshots : Map[String, String],
+) -> Unit {
+  let norm_root = drv_normalize_path(ws_root)
+  drv_record_canon_snap(canon_paths, canon_snapshots, norm_root, drv_canon_dir(world, norm_root))
+  let mut i = 0
+  while i < ws_mf.workspace_members.length() {
+    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
+    if drv_str_has_star(norm_pat) {
+      let key = "glob|" + norm_root.length().to_string() + ":" + norm_root + norm_pat
+      if !canon_snapshots.contains(key) {
+        drv_record_canon_snap(
+          canon_paths,
+          canon_snapshots,
+          key,
+          drv_ws_glob_member_snap(world, norm_root, norm_pat),
+        )
+      }
+    } else {
+      let cand = drv_resolve_rel_path(norm_root, norm_pat)
+      drv_record_canon_snap(canon_paths, canon_snapshots, cand, drv_canon_dir(world, cand))
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn drv_ws_member_canon_set_ex(
+  world : World,
+  ws_root : String,
+  ws_mf : PackageManifest,
+  canon_paths : Array[String],
+  canon_snapshots : Map[String, String],
+  capture_snaps : Bool,
 ) -> Map[String, Bool] {
   let members : Map[String, Bool] = Map([])
   let norm_root = drv_normalize_path(ws_root)
-  members.set(drv_canon_dir(world, norm_root), true)
+  let root_canon = drv_canon_dir(world, norm_root)
+  members.set(root_canon, true)
+  if capture_snaps {
+    drv_record_canon_snap(canon_paths, canon_snapshots, norm_root, root_canon)
+  }
   let mut i = 0
   while i < ws_mf.workspace_members.length() {
     let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
@@ -4626,14 +4713,39 @@ fn drv_ws_member_canon_set(
         seen,
         matched,
       )
+      let snap_lines : Array[String] = []
       let mut mi = 0
       while mi < matched.length() {
-        members.set(drv_canon_dir(world, matched[mi]), true)
+        let mc = drv_canon_dir(world, matched[mi])
+        members.set(mc, true)
+        if capture_snaps {
+          snap_lines.push(matched[mi] + "=" + mc)
+        }
         mi = mi + 1
+      }
+      if capture_snaps {
+        let key = "glob|" + norm_root.length().to_string() + ":" + norm_root + norm_pat
+        if !canon_snapshots.contains(key) {
+          drv_sort_strings(snap_lines)
+          let sb = StringBuilder()
+          let mut si = 0
+          while si < snap_lines.length() {
+            if si > 0 {
+              sb.write_char('\n')
+            }
+            sb.write_string(snap_lines[si])
+            si = si + 1
+          }
+          drv_record_canon_snap(canon_paths, canon_snapshots, key, sb.to_string())
+        }
       }
     } else {
       let cand = drv_resolve_rel_path(norm_root, norm_pat)
-      members.set(drv_canon_dir(world, cand), true)
+      let cc = drv_canon_dir(world, cand)
+      members.set(cc, true)
+      if capture_snaps {
+        drv_record_canon_snap(canon_paths, canon_snapshots, cand, cc)
+      }
     }
     i = i + 1
   }
@@ -4641,28 +4753,56 @@ fn drv_ws_member_canon_set(
 }
 
 ///|
-fn drv_walk_enclosing_workspace(
+fn drv_ws_member_canon_set(
+  world : World,
+  ws_root : String,
+  ws_mf : PackageManifest,
+) -> Map[String, Bool] {
+  drv_ws_member_canon_set_ex(world, ws_root, ws_mf, [], Map([]), false)
+}
+
+///|
+fn drv_walk_enclosing_workspace_ex(
   world : World,
   start_cur : String,
   target_canon : String,
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+  absent_manifests : Array[String],
+  absent_manifest_seen : Map[String, Bool],
+  canon_paths : Array[String],
+  canon_snapshots : Map[String, String],
+  capture_snaps : Bool,
 ) -> Option[DrvEnclosingWs] {
   let mut cur = start_cur
   let mut depth = 0
-  while depth < 16 {
+  while depth < 256 {
     let mf_path = drv_join_path(cur, "pion.toml")
     if fs_exists(world, mf_path) {
       match fs_read(world, mf_path) {
-        Ok(txt) =>
+        Ok(txt) => {
+          if capture_snaps && !manifest_texts.contains(mf_path) {
+            manifest_paths.push(mf_path)
+            manifest_texts.set(mf_path, txt)
+          }
           match parse_pion_toml(txt) {
             Ok(mf) =>
-              if mf.is_workspace &&
-                drv_ws_declares_member(world, cur, mf, target_canon) {
-                return Some(DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt })
+              if mf.is_workspace {
+                if capture_snaps {
+                  drv_record_ws_member_snaps(world, cur, mf, canon_paths, canon_snapshots)
+                }
+                if drv_ws_declares_member(world, cur, mf, target_canon) {
+                  return Some(DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt })
+                }
               }
             Err(_) => ()
           }
+        }
         Err(_) => ()
       }
+    } else if capture_snaps && !absent_manifest_seen.contains(mf_path) {
+      absent_manifest_seen.set(mf_path, true)
+      absent_manifests.push(mf_path)
     }
     if cur == "/" || cur == "." || cur.length() == 0 {
       break
@@ -4678,27 +4818,77 @@ fn drv_walk_enclosing_workspace(
 }
 
 ///|
-/// Walks upward from `start_dir` (up to 16 parent levels) to find the nearest
+/// Walks upward from `start_dir` to the filesystem root to find the nearest
 /// enclosing directory whose `pion.toml` declares `[workspace]` and explicitly
 /// includes `start_dir` (matched by canonical physical directory). Checks
 /// literal ancestors first (preserving caller path spelling and supporting
 /// outward member symlinks like `ws/ma -> /external/ma`), then falls back to
 /// physical ancestors (supporting inward symlinks like `view/ma -> ws/ma`).
-fn drv_find_enclosing_workspace(
+fn drv_find_enclosing_workspace_ex(
   world : World,
   start_dir : String,
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+  absent_manifests : Array[String],
+  absent_manifest_seen : Map[String, Bool],
+  canon_paths : Array[String],
+  canon_snapshots : Map[String, String],
+  capture_snaps : Bool,
 ) -> Option[DrvEnclosingWs] {
   let target_canon = drv_canon_dir(world, start_dir)
   let literal_abs = drv_abs_path(world, start_dir)
-  match drv_walk_enclosing_workspace(world, literal_abs, target_canon) {
+  if capture_snaps {
+    drv_record_canon_snap(canon_paths, canon_snapshots, literal_abs, target_canon)
+  }
+  match drv_walk_enclosing_workspace_ex(
+    world,
+    literal_abs,
+    target_canon,
+    manifest_paths,
+    manifest_texts,
+    absent_manifests,
+    absent_manifest_seen,
+    canon_paths,
+    canon_snapshots,
+    capture_snaps,
+  ) {
     Some(ws) => Some(ws)
     None =>
       if target_canon != literal_abs {
-        drv_walk_enclosing_workspace(world, target_canon, target_canon)
+        drv_walk_enclosing_workspace_ex(
+          world,
+          target_canon,
+          target_canon,
+          manifest_paths,
+          manifest_texts,
+          absent_manifests,
+          absent_manifest_seen,
+          canon_paths,
+          canon_snapshots,
+          capture_snaps,
+        )
       } else {
         None
       }
   }
+}
+
+///|
+fn drv_find_enclosing_workspace(
+  world : World,
+  start_dir : String,
+) -> Option[DrvEnclosingWs] {
+  drv_find_enclosing_workspace_ex(
+    world,
+    start_dir,
+    [],
+    Map([]),
+    [],
+    Map([]),
+    [],
+    Map([]),
+    false,
+  )
 }
 
 ///|
@@ -4842,6 +5032,44 @@ fn drv_expand_workspace_members(
 }
 
 ///|
+fn drv_sources_have_main(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Bool {
+  let mut may_have = false
+  let mut si = 0
+  while si < sources.length() {
+    if sources[si].contains("main") {
+      may_have = true
+      break
+    }
+    si = si + 1
+  }
+  if !may_have {
+    return false
+  }
+  let pkg = parse_package(pkg_name, paths, sources)
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) =>
+          if fd.name == "main" {
+            return true
+          }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  false
+}
+
+///|
 fn drv_pkg_dir_has_main(
   world : World,
   pkg_dir : String,
@@ -4851,26 +5079,7 @@ fn drv_pkg_dir_has_main(
 ) -> Bool {
   match drv_load_pkg_dir_sources_for(world, pkg_dir, target_rules, active_target, false) {
     Err(_) => false
-    Ok(loaded) => {
-      let pkg = parse_package(pkg_name, loaded.paths, loaded.sources)
-      let mut fi = 0
-      while fi < pkg.files.length() {
-        let f = pkg.files[fi]
-        let mut di = 0
-        while di < f.decls.length() {
-          match f.decls[di] {
-            DFn(fd) =>
-              if fd.name == "main" {
-                return true
-              }
-            _ => ()
-          }
-          di = di + 1
-        }
-        fi = fi + 1
-      }
-      false
-    }
+    Ok(loaded) => drv_sources_have_main(pkg_name, loaded.paths, loaded.sources)
   }
 }
 
@@ -5378,7 +5587,17 @@ fn drv_load_dep_edges(
       pkg_ws = if ctx.ws_member_canon.contains(norm_dir) {
         ctx.ws_root
       } else {
-        drv_find_enclosing_workspace(world, display_dir)
+        drv_find_enclosing_workspace_ex(
+          world,
+          display_dir,
+          manifest_paths,
+          manifest_texts,
+          ctx.absent_manifests,
+          ctx.absent_manifest_seen,
+          ctx.canon_paths,
+          ctx.canon_snapshots,
+          capture_snaps,
+        )
       }
       match pkg_ws {
         Some(ws) => {
@@ -5505,12 +5724,12 @@ fn drv_rel_escapes_root(rel_loc : String) -> Bool {
 
 ///|
 /// Nearest enclosing `[workspace]` lookup for `norm_dir` starting at its parent
-/// directory (depth 1..15; depth 0 is already parsed by the caller as `mf`),
-/// memoized per ancestor directory so sibling packages read each ancestor's
-/// `pion.toml` and expand its member set at most once. When `capture_snaps` is
-/// true (`lint --fix`), every probed existing or absent ancestor `pion.toml` is
-/// recorded in the transaction read/absent sets so concurrent workspace edits
-/// abort stale writes cleanly.
+/// directory up to the filesystem root (depth 0 is already parsed by the caller
+/// as `mf`), memoized per ancestor directory so sibling packages read each
+/// ancestor's `pion.toml` and expand its member set at most once. When
+/// `capture_snaps` is true (`lint --fix`), every probed existing or absent
+/// ancestor `pion.toml` and workspace member path/glob resolution is recorded
+/// in the transaction snapshot so concurrent workspace edits abort cleanly.
 fn drv_find_ext_ws_cached(
   world : World,
   ctx : DrvGitCtx,
@@ -5532,7 +5751,7 @@ fn drv_find_ext_ws_cached(
   let start_parent = cur
   let mut saw_any_ws = false
   let mut depth = 1
-  while depth < 16 {
+  while depth < 256 {
     if ctx.dir_no_ws_up.contains(cur) {
       break
     }
@@ -5551,7 +5770,14 @@ fn drv_find_ext_ws_cached(
                 Ok(mf) =>
                   if mf.is_workspace {
                     let ws_canon = drv_canon_dir(world, cur)
-                    let members = drv_ws_member_canon_set(world, cur, mf)
+                    let members = drv_ws_member_canon_set_ex(
+                      world,
+                      cur,
+                      mf,
+                      ctx.canon_paths,
+                      ctx.canon_snapshots,
+                      capture_snaps,
+                    )
                     Some(DrvExtWsCache::{
                       root_canon: ws_canon,
                       ws: DrvEnclosingWs::{ root_dir: cur, manifest: mf, manifest_text: txt },
@@ -5595,7 +5821,7 @@ fn drv_find_ext_ws_cached(
     cur = parent
     depth = depth + 1
   }
-  if !saw_any_ws && depth < 16 {
+  if !saw_any_ws && depth < 256 {
     ctx.dir_no_ws_up.set(start_parent, true)
   }
   None
@@ -5657,23 +5883,11 @@ fn drv_load_workspace_dfs(
     None => {
       let vkey = "dir|" + norm_dir
       let rel_loc = pkg_rebase_rel_path(ctx.anchor_root, norm_dir)
-      if ctx.ws_member_canon.contains(norm_dir) {
-        let ws_name = match ctx.ws_root {
-          Some(ws) => ws.manifest.workspace_name
-          None => ""
-        }
-        if ws_name.length() > 0 && !drv_rel_escapes_root(rel_loc) {
-          (vkey, pkg_source_id_ws(ws_name, rel_loc, mf.name), false)
-        } else {
-          (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
-        }
-      } else if rel_loc == "." {
-        (vkey, pkg_source_id_path(".", mf.name), true)
-      } else if mf.is_workspace {
+      if mf.is_workspace {
         if mf.workspace_name.length() > 0 {
           (vkey, pkg_source_id_ws(mf.workspace_name, ".", mf.name), false)
         } else {
-          (vkey, pkg_source_id_path(rel_loc, mf.name), false)
+          (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
         }
       } else {
         match drv_find_ext_ws_cached(
@@ -5696,13 +5910,13 @@ fn drv_load_workspace_dfs(
               if !drv_rel_escapes_root(rel_in_own) {
                 (vkey, pkg_source_id_ws(own_name, rel_in_own, mf.name), false)
               } else {
-                (vkey, pkg_source_id_path(rel_loc, mf.name), false)
+                (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
               }
             } else {
-              (vkey, pkg_source_id_path(rel_loc, mf.name), false)
+              (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
             }
           }
-          None => (vkey, pkg_source_id_path(rel_loc, mf.name), false)
+          None => (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
         }
       }
     }
@@ -5865,6 +6079,8 @@ struct DrvWsLoad {
   manifest_paths : Array[String]
   manifest_texts : Map[String, String]
   absent_manifests : Array[String]
+  canon_paths : Array[String]
+  canon_snapshots : Map[String, String]
   scanned_dirs : Array[String]
   dir_snapshots : Map[String, String]
 }
@@ -6118,24 +6334,42 @@ fn drv_load_workspace_core_ex(
     Err(e) => return Err(e)
     Ok(m) => m
   }
+  let manifest_paths : Array[String] = [root_mf_path]
+  let manifest_texts : Map[String, String] = Map([])
+  let init_absent_manifests : Array[String] = []
+  let init_absent_seen : Map[String, Bool] = Map([])
+  let init_canon_paths : Array[String] = []
+  let init_canon_snaps : Map[String, String] = Map([])
+  let scanned_dirs : Array[String] = []
+  let dir_snapshots : Map[String, String] = Map([])
+  manifest_texts.set(root_mf_path, root_mf_txt)
   let enclosing_ws = if root_mf.is_workspace {
+    let ws_abs = drv_abs_path(world, root_dir)
+    if no_write_lock {
+      drv_record_ws_member_snaps(world, ws_abs, root_mf, init_canon_paths, init_canon_snaps)
+    }
     Some(DrvEnclosingWs::{
-      root_dir: drv_abs_path(world, root_dir),
+      root_dir: ws_abs,
       manifest: root_mf,
       manifest_text: root_mf_txt,
     })
   } else {
-    drv_find_enclosing_workspace(world, root_dir)
+    drv_find_enclosing_workspace_ex(
+      world,
+      root_dir,
+      manifest_paths,
+      manifest_texts,
+      init_absent_manifests,
+      init_absent_seen,
+      init_canon_paths,
+      init_canon_snaps,
+      no_write_lock,
+    )
   }
-  let manifest_paths : Array[String] = [root_mf_path]
-  let manifest_texts : Map[String, String] = Map([])
-  let scanned_dirs : Array[String] = []
-  let dir_snapshots : Map[String, String] = Map([])
-  manifest_texts.set(root_mf_path, root_mf_txt)
   match enclosing_ws {
     Some(ws) => {
       let ws_mf_path = drv_join_path(ws.root_dir, "pion.toml")
-      if ws_mf_path != root_mf_path {
+      if !manifest_texts.contains(ws_mf_path) {
         manifest_paths.push(ws_mf_path)
         manifest_texts.set(ws_mf_path, ws.manifest_text)
       }
@@ -6202,8 +6436,10 @@ fn drv_load_workspace_core_ex(
     anchor_root: anchor_root,
     dir_ws_cache: Map([]),
     dir_no_ws_up: Map([]),
-    absent_manifests: [],
-    absent_manifest_seen: Map([]),
+    absent_manifests: init_absent_manifests,
+    absent_manifest_seen: init_absent_seen,
+    canon_paths: init_canon_paths,
+    canon_snapshots: init_canon_snaps,
     root_pins: Map([]),
     root_pin_origins: Map([]),
     root_pin_ambiguous: Map([]),
@@ -6220,7 +6456,8 @@ fn drv_load_workspace_core_ex(
   // unique chosen version without folding explicitly aliased or multi-source deps.
   match enclosing_ws {
     Some(ws) => {
-      ctx.ws_member_canon.set(drv_canon_dir(world, ws.root_dir), true)
+      let ws_root_canon = drv_canon_dir(world, ws.root_dir)
+      ctx.ws_member_canon.set(ws_root_canon, true)
       match drv_expand_workspace_members(world, ws.root_dir, ws.manifest) {
         Ok(ws_members) => {
           let mut wmi = 0
@@ -6249,6 +6486,14 @@ fn drv_load_workspace_core_ex(
         }
         Err(_) => ()
       }
+      ctx.dir_ws_cache.set(
+        ws_root_canon,
+        Some(DrvExtWsCache::{
+          root_canon: ws_root_canon,
+          ws: ws,
+          members: ctx.ws_member_canon,
+        }),
+      )
       let mut wdi = 0
       while wdi < ws.manifest.workspace_deps.length() {
         let wdep = ws.manifest.workspace_deps[wdi]
@@ -6562,6 +6807,8 @@ fn drv_load_workspace_core_ex(
     manifest_paths: manifest_paths,
     manifest_texts: manifest_texts,
     absent_manifests: ctx.absent_manifests,
+    canon_paths: ctx.canon_paths,
+    canon_snapshots: ctx.canon_snapshots,
     scanned_dirs: scanned_dirs,
     dir_snapshots: dir_snapshots,
   })
@@ -12575,8 +12822,11 @@ fn drv_ws_run_dag_ex(
       }
     } else {
       if is_entry && !no_main {
-        let eff_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
-        upstream_sigs.push("__pion_entry__:" + eff_entry)
+        if entry_symbol.length() > 0 {
+          upstream_sigs.push("__pion_entry__:" + entry_symbol)
+        } else if drv_sources_have_main(node.name, node.paths, node.sources) {
+          upstream_sigs.push("__pion_entry__:main")
+        }
       }
       if no_inline_rc {
         upstream_sigs.push("__pion_no_inline_rc__:1")
@@ -16337,8 +16587,11 @@ fn drv_build_targets(
   }
   let single_upstream : Array[String] = []
   if !no_main {
-    let eff_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
-    single_upstream.push("__pion_entry__:" + eff_entry)
+    if entry_symbol.length() > 0 {
+      single_upstream.push("__pion_entry__:" + entry_symbol)
+    } else if drv_sources_have_main(pkg_name, paths, sources) {
+      single_upstream.push("__pion_entry__:main")
+    }
   }
   if no_inline_rc {
     single_upstream.push("__pion_no_inline_rc__:1")
@@ -21609,7 +21862,7 @@ fn drv_group_test_manifest_dirs(
   let walk_enclosing_cached = fn(start_cur : String, target_canon : String) -> Option[String] {
     let mut cur = start_cur
     let mut depth = 0
-    while depth < 16 {
+    while depth < 256 {
       let member_set_opt = match ws_dir_cache.get(cur) {
         Some(cached) => cached
         None => {
@@ -27435,6 +27688,9 @@ struct DrvLintEval {
   dir_snapshots : Map[String, String]
   /// Ordered list of scanned source directories.
   scanned_dirs : Array[String]
+  /// Snapshot of workspace member symlink/path canonical resolutions and globs.
+  canon_paths : Array[String]
+  canon_snapshots : Map[String, String]
 }
 
 ///|
@@ -27811,6 +28067,8 @@ fn drv_lint_eval(
   let absent_paths : Array[String] = []
   let dir_snapshots : Map[String, String] = Map([])
   let scanned_dirs : Array[String] = []
+  let canon_paths : Array[String] = []
+  let canon_snapshots : Map[String, String] = Map([])
   if targets.length() > 1 {
     let mut ti = 0
     while ti < targets.length() {
@@ -27859,6 +28117,15 @@ fn drv_lint_eval(
         while ami < ws.absent_manifests.length() {
           drv_lint_record_absent(absent_paths, ws.absent_manifests[ami])
           ami = ami + 1
+        }
+        let mut cpi = 0
+        while cpi < ws.canon_paths.length() {
+          let cp = ws.canon_paths[cpi]
+          match ws.canon_snapshots.get(cp) {
+            Some(cv) => drv_record_canon_snap(canon_paths, canon_snapshots, cp, cv)
+            None => ()
+          }
+          cpi = cpi + 1
         }
         let lock_p = if ws.lock_path.length() > 0 {
           ws.lock_path
@@ -27914,6 +28181,8 @@ fn drv_lint_eval(
             absent_paths: absent_paths,
             dir_snapshots: dir_snapshots,
             scanned_dirs: scanned_dirs,
+            canon_paths: canon_paths,
+            canon_snapshots: canon_snapshots,
           })
         }
         let selected_dirs = drv_lint_select_pkg_dirs(world, root_dir)
@@ -28318,6 +28587,8 @@ fn drv_lint_eval(
             absent_paths: absent_paths,
             dir_snapshots: dir_snapshots,
             scanned_dirs: scanned_dirs,
+            canon_paths: canon_paths,
+            canon_snapshots: canon_snapshots,
           })
         }
         if total_selected_files == 0 {
@@ -28403,6 +28674,8 @@ fn drv_lint_eval(
           absent_paths: absent_paths,
           dir_snapshots: dir_snapshots,
           scanned_dirs: scanned_dirs,
+          canon_paths: canon_paths,
+          canon_snapshots: canon_snapshots,
         })
       }
       None => ()
@@ -28465,6 +28738,8 @@ fn drv_lint_eval(
       absent_paths: absent_paths,
       dir_snapshots: dir_snapshots,
       scanned_dirs: scanned_dirs,
+      canon_paths: canon_paths,
+      canon_snapshots: canon_snapshots,
     })
   }
   let lds = drv_lint_strip_disallowed_edits(
@@ -28483,6 +28758,8 @@ fn drv_lint_eval(
     absent_paths: absent_paths,
     dir_snapshots: dir_snapshots,
     scanned_dirs: scanned_dirs,
+    canon_paths: canon_paths,
+    canon_snapshots: canon_snapshots,
   })
 }
 
@@ -28566,6 +28843,29 @@ fn drv_lint_print_fix_result(
 }
 
 ///|
+fn drv_lint_verify_canon_entry(world : World, key : String) -> String {
+  if drv_starts_with(key, "glob|") {
+    let n = key.length()
+    let mut colon = 5
+    let mut root_len = 0
+    while colon < n && str_code_at(key, colon) != 58 {
+      let c = str_code_at(key, colon)
+      if c >= 48 && c <= 57 {
+        root_len = root_len * 10 + (c - 48)
+      }
+      colon = colon + 1
+    }
+    if colon < n && colon + 1 + root_len <= n {
+      let norm_root = slice_str(key, colon + 1, colon + 1 + root_len)
+      let norm_pat = slice_str(key, colon + 1 + root_len, n)
+      return drv_ws_glob_member_snap(world, norm_root, norm_pat)
+    }
+    return ""
+  }
+  drv_canon_dir(world, key)
+}
+
+///|
 fn drv_lint_merge_read_set(
   ev : DrvLintEval,
   initial_read_paths : Array[String],
@@ -28574,6 +28874,8 @@ fn drv_lint_merge_read_set(
   initial_absent : Array[String],
   initial_dirs : Array[String],
   initial_dir_snaps : Map[String, String],
+  initial_canon_paths : Array[String],
+  initial_canon_snaps : Map[String, String],
   initial_owned_pkg_dir : Map[String, String],
   initial_owned_pkg_canon : Map[String, String],
   initial_all_pkg_canon_dirs : Array[String],
@@ -28625,6 +28927,25 @@ fn drv_lint_merge_read_set(
     }
     i = i + 1
   }
+  i = 0
+  while i < ev.canon_paths.length() {
+    let cp = ev.canon_paths[i]
+    match ev.canon_snapshots.get(cp) {
+      Some(cs) =>
+        match initial_canon_snaps.get(cp) {
+          Some(prev) =>
+            if prev != cs {
+              return Err("workspace member target changed during `pionc lint --fix`: " + cp)
+            }
+          None => {
+            initial_canon_paths.push(cp)
+            initial_canon_snaps.set(cp, cs)
+          }
+        }
+      None => ()
+    }
+    i = i + 1
+  }
   let op_keys = ev.owned_pkg_dir.keys()
   i = 0
   while i < op_keys.length() {
@@ -28669,6 +28990,8 @@ fn drv_run_lint_fix_cmd(
   let initial_absent : Array[String] = []
   let initial_dirs : Array[String] = []
   let initial_dir_snaps : Map[String, String] = Map([])
+  let initial_canon_paths : Array[String] = []
+  let initial_canon_snaps : Map[String, String] = Map([])
   let initial_owned_pkg_dir : Map[String, String] = Map([])
   let initial_owned_pkg_canon : Map[String, String] = Map([])
   let initial_all_pkg_canon_dirs : Array[String] = []
@@ -28694,6 +29017,8 @@ fn drv_run_lint_fix_cmd(
       initial_absent,
       initial_dirs,
       initial_dir_snaps,
+      initial_canon_paths,
+      initial_canon_snaps,
       initial_owned_pkg_dir,
       initial_owned_pkg_canon,
       initial_all_pkg_canon_dirs,
@@ -28836,6 +29161,8 @@ fn drv_run_lint_fix_cmd(
     initial_absent,
     initial_dirs,
     initial_dir_snaps,
+    initial_canon_paths,
+    initial_canon_snaps,
     initial_owned_pkg_dir,
     initial_owned_pkg_canon,
     initial_all_pkg_canon_dirs,
@@ -28923,6 +29250,24 @@ fn drv_run_lint_fix_cmd(
           world,
           as_json,
           "directory contents changed during `pionc lint --fix`: " + sd,
+        )
+      }
+      ri = ri + 1
+    }
+    // 3.2. Verify workspace member symlink/path canonical resolutions and globs.
+    ri = 0
+    while ri < initial_canon_paths.length() {
+      let cp = initial_canon_paths[ri]
+      let exp_canon = match initial_canon_snaps.get(cp) {
+        Some(s) => s
+        None => ""
+      }
+      if drv_lint_verify_canon_entry(world, cp) != exp_canon {
+        drv_lint_fix_unlock(lock_h)
+        return drv_lint_fix_fail(
+          world,
+          as_json,
+          "workspace member target changed during `pionc lint --fix`: " + cp,
         )
       }
       ri = ri + 1
