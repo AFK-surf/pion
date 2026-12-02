@@ -25787,3 +25787,140 @@ test "p130 wasm32 compact box and closure helpers with extern C collision avoida
   assert_eq(dm_dis_user.category, "user")
   assert_eq(dm_dis_user.pretty, "app_c")
 }
+
+///|
+test "p130 wasm32 compact array index/OOB helpers, 1B exhaustive match trap, and extern C clash" {
+  let src =
+    #|val struct VPt { x : Int; y : Double }
+    #|enum Color { R(Int); G(String); B }
+    #|fn get_at[T](xs : Array[T], i : Int) -> T { xs[i] }
+    #|fn bce_sum(xs : Array[Int]) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    s = s + xs[i]
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|fn test_all(
+    #|  ai : Array[Int],
+    #|  au : Array[UInt],
+    #|  ab : Array[Byte],
+    #|  af : Array[Float],
+    #|  ad : Array[Double],
+    #|  ac : Array[Char],
+    #|  as_ : Array[String],
+    #|  av : Array[VPt],
+    #|  k : Int,
+    #|  c : Color,
+    #|) -> Int {
+    #|  ab[k] = 7.to_byte()
+    #|  ai[k] = ai[k] + 1
+    #|  af[k] = 2.5f
+    #|  ad[k] = 3.5
+    #|  as_[k] = "hi"
+    #|  av[k] = VPt::{ x: 9, y: 1.25 }
+    #|  let g_d = get_at(ad, k)
+    #|  let g_f = get_at(af, k)
+    #|  let g_c = get_at(ac, k)
+    #|  let g_b = get_at(ab, k)
+    #|  let g_i = get_at(ai, k)
+    #|  let g_u = get_at(au, k)
+    #|  let g_s = get_at(as_, k)
+    #|  let vp = av[k]
+    #|  let mc = match c {
+    #|    R(n) => n
+    #|    G(s) => s.length()
+    #|    B => 0
+    #|  }
+    #|  g_i + g_u.to_int() + g_b.to_int() + g_c.to_int() + g_f.to_int() + g_d.to_int() + g_s.length() + vp.x + mc + bce_sum(ai)
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  test_all([1, 2], [3U, 4U], [1.to_byte(), 2.to_byte()], [1.0f, 2.0f], [1.0, 2.0], ['a', 'b'], ["x", "y"], [VPt::{ x: 1, y: 0.0 }, VPt::{ x: 2, y: 0.0 }], 0, R(5))
+    #|}
+  let cr = check_source_files_with_imports("w3c", ["w3c.pion"], [src], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  let nat = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, true, [], false, "main", false).ssa
+  assert_true(!nat.contains("w_arr_ep"), nat)
+  assert_true(!nat.contains("w_arr_get"), nat)
+  assert_true(nat.contains("\"non-exhaustive match\""), "native must retain non-exhaustive match panic string")
+
+  let wres = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg,
+    cr.tc,
+    true,
+    true,
+    [],
+    true,
+    "wasm32",
+    "main",
+    false,
+    0,
+    true,
+  )
+  let wssa = wres.ssa
+  assert_true(wssa.contains("function l $__pion_pkg_w3c_w_arr_ep1("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3c_w_arr_ep4("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3c_w_arr_ep8("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3c_w_arr_epn("), wssa)
+  assert_true(wssa.contains("function w $__pion_pkg_w3c_w_arr_get4("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3c_w_arr_get8("), wssa)
+  assert_true(!wssa.contains("\"non-exhaustive match\""), "wasm32 exhaustive match must emit 1B hlt without panic string")
+  // Hot BCE loop `bce_sum` must remain inline (no `w_arr_*` call).
+  let bce_pos = match t_str_find(wssa, "function w $pion_pkg_w3c_fn_bce_sum(") {
+    Some(i) => i
+    None => -1
+  }
+  assert_true(bce_pos >= 0, "missing bce_sum")
+  let bce_tail = slice_str(wssa, bce_pos, wssa.length())
+  let bce_end = match t_str_find(bce_tail, "\n}\n") {
+    Some(i) => i
+    None => bce_tail.length()
+  }
+  let bce_fn = slice_str(bce_tail, 0, bce_end)
+  assert_true(!bce_fn.contains("w_arr_"), "BCE loop must not call w_arr_* helper:\n" + bce_fn)
+  let wbytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(wssa, 0))
+  assert_true(wbytes.length() > 64, "expected valid wasm module for Wave 3C")
+  // Profiler sidecar classifies all 6 helpers as `runtime_std`.
+  let sc = prof_parse_sidecar_syms(wres.syms_sidecar)
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_ep1", sc).category, "runtime_std")
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_ep4", sc).category, "runtime_std")
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_ep8", sc).category, "runtime_std")
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_epn", sc).category, "runtime_std")
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_get4", sc).category, "runtime_std")
+  assert_eq(demangle_symbol_with_sidecar("__pion_pkg_w3c_w_arr_get8", sc).category, "runtime_std")
+
+  // Collision avoidance with user `extern "C"` and `--entry-symbol`
+  let clash_src =
+    #|pub extern "C" fn u1(x : Int) -> Int = "__pion_w_arr_get4" { x + 1 }
+    #|pub extern "C" fn u2(x : Int) -> Int = "__pion_w_arr_ep8" { x + 2 }
+    #|pub extern "C" fn u3(x : Int) -> Int = "__pion_pkg_w3cc_w_arr_get4" { x + 3 }
+    #|fn work(xs : Array[Int], ds : Array[Double], i : Int) -> Int {
+    #|  ds[i] = 2.0
+    #|  xs[i] + ds[i].to_int()
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  u1(10) + u2(20) + u3(30) + work([5, 6], [1.0, 2.0], 0)
+    #|}
+  let cprep = match cli_prepare_qbe_units("w3cc", ["w3cc.pion"], [clash_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let c_wasm = emit_qbe_unit_entry_target(cprep, 0, true, "wasm32", "__pion_w_arr_get4_1", false)
+  assert_true(c_wasm.contains("export function w $__pion_w_arr_get4(w "), c_wasm)
+  assert_true(c_wasm.contains("export function w $__pion_w_arr_get4_1("), c_wasm)
+  assert_true(c_wasm.contains("function w $__pion_w_arr_get4_2("), c_wasm)
+  assert_true(c_wasm.contains("export function w $__pion_w_arr_ep8(w "), c_wasm)
+  assert_true(c_wasm.contains("function l $__pion_w_arr_ep8_1("), c_wasm)
+  let cw_bytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(c_wasm, 0))
+  assert_true(cw_bytes.length() > 64, "expected valid wasm module on w_arr_* clash")
+  let ccr_mp = check_source_files_with_imports("w3cc", ["w3cc.pion"], [clash_src], [], true)
+  assert_eq(ccr_mp.diagnostics.length(), 0)
+  let c_mp = emit_qbe_package_multi_entry(ccr_mp.pkg, ccr_mp.tc, true, true, [], true, "main", false).ssa
+  assert_true(c_mp.contains("export function w $__pion_pkg_w3cc_w_arr_get4(w "), c_mp)
+  assert_true(c_mp.contains("function w $__pion_pkg_w3cc_w_arr_get4_1("), c_mp)
+}
