@@ -11541,7 +11541,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
   let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
   let final_ssa = if is_wasm {
-    let res = emit_qbe_package_multi_entry_target_opts(
+    let want_syms = syms_path.length() > 0
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
       cr.pkg,
       cr.tc,
       release,
@@ -11552,9 +11553,18 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       "main",
       false,
       j2_mask,
+      want_syms,
     )
     let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-    wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
+    let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
+      cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
+      res.syms_sidecar,
+      ns_prefix,
+    )
+    if want_syms {
+      let _ = drv_write_cas_text_atomic(world, syms_path, ns_syms)
+    }
+    ns_ssa
   } else {
     let want_syms = syms_path.length() > 0
     let res = emit_qbe_package_multi_entry_target_opts_syms(
@@ -12497,6 +12507,7 @@ fn drv_ws_run_dag_ex(
         if drv_is_nonempty_regular_file(world, primary_path) &&
           drv_is_regular_file(sig_path) &&
           drv_is_regular_file(stub_path) &&
+          (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
           drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path]) {
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
@@ -12669,7 +12680,7 @@ fn drv_ws_run_dag_ex(
     let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
     let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
     let final_ssa = if is_wasm {
-      let res = emit_qbe_package_multi_entry_target_opts(
+      let res = emit_qbe_package_multi_entry_target_opts_syms(
         cr.pkg,
         cr.tc,
         release,
@@ -12680,9 +12691,18 @@ fn drv_ws_run_dag_ex(
         "main",
         false,
         j2_mask,
+        emit_syms,
       )
       let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-      wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
+      let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
+        cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
+        res.syms_sidecar,
+        ns_prefix,
+      )
+      if emit_syms {
+        let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", ns_syms)
+      }
+      ns_ssa
     } else {
       let res = emit_qbe_package_multi_entry_target_opts_syms(
         cr.pkg,
@@ -13342,7 +13362,7 @@ fn drv_ws_run_dag_ex(
       let ssa_path = pkg_ssa_paths[idx]
       let spec_path = stage_dir + "/spec_" + idx.to_string() + ".txt"
       let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
-      let syms_path = if !is_wasm && emit_syms {
+      let syms_path = if emit_syms {
         cache_dir + "/ssa/" + key + ".syms"
       } else {
         ""
@@ -14653,7 +14673,7 @@ fn drv_build_wasm_targets(
           pin,
           "",
           false,
-          false,
+          prof_mask != 0,
           None,
         ) {
           Err(e) => {
@@ -14666,6 +14686,7 @@ fn drv_build_wasm_targets(
         let pkg_ssa_mem = dag.pkg_ssa_mem
         let new_keys : Array[String] = []
         let new_sizes : Array[Int64] = []
+        let wasm_syms_paths : Array[String] = []
         let link_key_sb = StringBuilder()
         let mut k = 0
         while k < n {
@@ -14673,6 +14694,9 @@ fn drv_build_wasm_targets(
           if dag.pkg_was_miss[k] {
             new_keys.push(dag.pkg_keys[k])
             new_sizes.push(dag.pkg_entry_sizes[k])
+          }
+          if prof_mask != 0 && dag.pkg_keys[k].length() > 0 {
+            wasm_syms_paths.push(cache_dir + "/ssa/" + dag.pkg_keys[k] + ".syms")
           }
           link_key_sb.write_string(":")
           link_key_sb.write_string(dag.pkg_keys[k])
@@ -14713,8 +14737,17 @@ fn drv_build_wasm_targets(
           }
           if out_bin_arg != "" {
             let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
+            if prof_mask != 0 {
+              match copied {
+                Ok(p) => drv_write_merged_syms_sidecar(world, p, wasm_syms_paths)
+                Err(_) => ()
+              }
+            }
             drv_cas_post_run_evict(world, cache_dir, pin, [])
             return copied
+          }
+          if prof_mask != 0 {
+            drv_write_merged_syms_sidecar(world, cached_wasm, wasm_syms_paths)
           }
           drv_cas_post_run_evict(world, cache_dir, pin, [wasm_cas_key])
           return Ok(cached_wasm)
@@ -14845,8 +14878,17 @@ fn drv_build_wasm_targets(
           )
           if out_bin_arg != "" {
             let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
+            if prof_mask != 0 {
+              match copied {
+                Ok(p) => drv_write_merged_syms_sidecar(world, p, wasm_syms_paths)
+                Err(_) => ()
+              }
+            }
             drv_cas_post_run_evict(world, cache_dir, pin, [])
             return copied
+          }
+          if prof_mask != 0 {
+            drv_write_merged_syms_sidecar(world, cached_wasm, wasm_syms_paths)
           }
           drv_cas_post_run_evict(world, cache_dir, pin, [wasm_cas_key])
           return Ok(cached_wasm)
@@ -14854,8 +14896,17 @@ fn drv_build_wasm_targets(
           if out_bin_arg != "" {
             let copied = drv_copy_file(world, tmp_bin, out_bin_arg)
             let _ = fs_remove(world, tmp_bin)
+            if prof_mask != 0 {
+              match copied {
+                Ok(p) => drv_write_merged_syms_sidecar(world, p, wasm_syms_paths)
+                Err(_) => ()
+              }
+            }
             drv_cas_post_run_evict(world, cache_dir, pin, [])
             return copied
+          }
+          if prof_mask != 0 {
+            drv_write_merged_syms_sidecar(world, tmp_bin, wasm_syms_paths)
           }
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return Ok(tmp_bin)
@@ -14864,6 +14915,7 @@ fn drv_build_wasm_targets(
       None => ()
     }
   }
+  let mut compiled_syms = ""
   if !handled_ws {
     let loaded = match drv_load_targets(world, targets) {
       Err(msg) => return Err(msg)
@@ -14885,11 +14937,13 @@ fn drv_build_wasm_targets(
       "main",
       false,
       drv_j2_disable_mask(world),
+      emit_syms=prof_mask != 0,
     ) {
       Err(diag_json) => return Err(diag_json)
       Ok(c) => c
     }
-    all_ssa = cleanup_native_rc_ssa_opts(compiled.ssa, drv_j2_disable_mask(world))
+    compiled_syms = compiled.syms_sidecar
+    all_ssa = cleanup_wasm32_rc_ssa_opts(compiled.ssa, drv_j2_disable_mask(world))
   }
 
   if emit_ssa_path != "" {
@@ -14923,14 +14977,22 @@ fn drv_build_wasm_targets(
   if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
   }
-  drv_write_wasm_out(
+  match drv_write_wasm_out(
     world,
     final_wasm,
     wasm_bytes,
     wopt_bin,
     effective_wasm_names,
     out_bin_arg == "",
-  )
+  ) {
+    Ok(p) => {
+      if prof_mask != 0 && compiled_syms.length() > 0 {
+        let _ = drv_write_cas_text_atomic(world, p + ".syms", compiled_syms)
+      }
+      Ok(p)
+    }
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -20402,7 +20464,7 @@ fn drv_prepare_ws_tests_loaded(
           j2_mask,
         )
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-        dep_ssas[k] = wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
+        dep_ssas[k] = wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
         dep_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
       }
       k = k + 1
@@ -20475,7 +20537,7 @@ fn drv_prepare_ws_tests_loaded(
       if run_idx.length() > 0 {
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-        ssa_units.push(wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask), ns_prefix))
+        ssa_units.push(wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask), ns_prefix))
         local_wasm.push(Some(DrvWasmTestJob::{
           label: node.declared_name,
           ssa_units: ssa_units,
@@ -21998,7 +22060,7 @@ fn drv_run_tests_cmd(
       match drv_exec_wasm_test_units(
         world,
         "",
-        [cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)],
+        [cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask)],
         tnames,
         run_idx,
         as_json,
@@ -33582,7 +33644,7 @@ fn drv_run_profiled_exec(
   } else {
     None
   }
-  let sidecar : Map[String, ProfSidecarSym] = if !is_wasm && syms_path.length() > 0 && fs_exists(world, syms_path) {
+  let sidecar : Map[String, ProfSidecarSym] = if syms_path.length() > 0 && fs_exists(world, syms_path) {
     match fs_read(world, syms_path) {
       Ok(t) => prof_parse_sidecar_syms(t)
       Err(_) => Map([])
@@ -34371,6 +34433,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     }
     let wopt_tag = drv_wasm_opt_cas_tag(world, wopt_bin)
     let pkg_ssas : Array[String] = []
+    let wasm_bench_syms = StringBuilder()
     let mut bench_res = qbe_bench_emit_empty()
     let mut pkg_name = "bench"
     if is_ws {
@@ -34432,7 +34495,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
         if k < n - 1 {
-          let r = emit_qbe_package_multi_entry_target_opts(
+          let r = emit_qbe_package_multi_entry_target_opts_syms(
             cr.pkg,
             cr.tc,
             true,
@@ -34443,9 +34506,18 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             "main",
             false,
             j2_mask,
+            prof_mask != 0,
           )
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-          pkg_ssas.push(wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(r.ssa, j2_mask), ns_prefix))
+          let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
+            cleanup_wasm32_rc_ssa_opts(r.ssa, j2_mask),
+            r.syms_sidecar,
+            ns_prefix,
+          )
+          pkg_ssas.push(ns_ssa)
+          if prof_mask != 0 && ns_syms.length() > 0 {
+            wasm_bench_syms.write_string(ns_syms)
+          }
         } else {
           pkg_name = node.name
           bench_res = emit_qbe_benches_target(
@@ -34455,10 +34527,18 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             "wasm32",
             true,
             prof_mask != 0,
-            false,
+            prof_mask != 0,
           )
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
-          pkg_ssas.push(wasm_namespace_local_ssa(cleanup_native_rc_ssa_opts(bench_res.ssa, j2_mask), ns_prefix))
+          let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
+            cleanup_wasm32_rc_ssa_opts(bench_res.ssa, j2_mask),
+            bench_res.syms_sidecar,
+            ns_prefix,
+          )
+          pkg_ssas.push(ns_ssa)
+          if prof_mask != 0 && ns_syms.length() > 0 {
+            wasm_bench_syms.write_string(ns_syms)
+          }
         }
         k = k + 1
       }
@@ -34483,9 +34563,12 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         "wasm32",
         true,
         prof_mask != 0,
-        false,
+        prof_mask != 0,
       )
-      pkg_ssas.push(cleanup_native_rc_ssa_opts(bench_res.ssa, drv_j2_disable_mask(world)))
+      pkg_ssas.push(cleanup_wasm32_rc_ssa_opts(bench_res.ssa, drv_j2_disable_mask(world)))
+      if prof_mask != 0 && bench_res.syms_sidecar.length() > 0 {
+        wasm_bench_syms.write_string(bench_res.syms_sidecar)
+      }
     }
     let wasm_fp = drv_compute_self_fp(world, "wasm32-v3")
     let key_sb = StringBuilder()
@@ -34517,6 +34600,13 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           return drv_cmd_fail(world, as_json, e)
         }
         Ok(_) => ()
+      }
+    }
+    if prof_mask != 0 {
+      let syms_txt = wasm_bench_syms.to_string()
+      if syms_txt.length() > 0 {
+        let _ = drv_write_cas_text_atomic(world, cached_wasm + ".syms", syms_txt)
+        bench_syms_path = cached_wasm + ".syms"
       }
     }
     bench_bin_path = cached_wasm

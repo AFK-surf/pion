@@ -7543,4 +7543,141 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3b_clash.wasm" "$PION_WASM_RT" "$W3B_CLASH_NAT"
 
+# Regression 9b: Wasm32 --profile=alloc,rc classifies compiler w_clo*/w_box* helpers
+# as `runtime_mem` (never `external`) while preserving same-named user `extern "C"` exports,
+# across both single-file and multi-package (including pre-warmed non-profiled CAS).
+cat > "$WSZ_DIR/w3b_prof.pion" <<'EOF'
+pub extern "C" fn user_c2(x : Int) -> Int = "__pion_w_clo2" {
+  let s = "u" + x.to_string()
+  s.length() + 7
+}
+
+fn make_clo(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    acc = acc + user_c2(i)
+    let f = make_clo("aa" + i.to_string(), "bb" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+W3B_PROF_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_prof.pion")"
+mkdir -p "$WSZ_DIR/w3b_mp_prof/lib" "$WSZ_DIR/w3b_mp_prof/app"
+cat > "$WSZ_DIR/w3b_mp_prof/pion.toml" <<'EOF'
+[workspace]
+members = ["lib", "app"]
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/lib/pion.toml" <<'EOF'
+[package]
+name = "w3b_lib"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/lib/lib.pion" <<'EOF'
+pub fn make_clo2(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/app/pion.toml" <<'EOF'
+[package]
+name = "w3b_app"
+version = "0.1.0"
+
+[dependencies]
+w3b_lib = { path = "../lib" }
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/app/main.pion" <<'EOF'
+import "w3b_lib"
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    let f = w3b_lib::make_clo2("x" + i.to_string(), "y" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+# Pre-warm CAS with a normal (non-profiled) build first to verify CAS-hit .syms backfill.
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_mp_prof.wasm" "$WSZ_DIR/w3b_mp_prof/app"
+W3B_MP_PROF_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
+python3 - "$W3B_PROF_JSON" "$W3B_MP_PROF_JSON" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+funcs = rep.get("top_functions", [])
+wclo_helper = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2_1"]
+user_c2 = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2"]
+assert len(wclo_helper) == 1, f"expected __pion_w_clo2_1 frame in wasm32 profile report: {funcs}"
+assert wclo_helper[0]["category"] == "runtime_mem", f"w_clo2 helper must be runtime_mem, got: {wclo_helper[0]}"
+assert len(user_c2) == 1, f"expected user extern C __pion_w_clo2 frame in wasm32 profile report: {funcs}"
+assert user_c2[0]["category"] == "user" and user_c2[0]["name"] == "user_c2", f"user extern C must keep user/extern identity, got: {user_c2[0]}"
+
+mrep = json.loads(sys.argv[2])
+mfuncs = mrep.get("top_functions", [])
+mwclo = [f for f in mfuncs if "w_clo2" in f.get("raw_sym", "") or "w_clo2" in f.get("name", "")]
+assert len(mwclo) > 0, f"expected multi-pkg w_clo2 frame in wasm32 profile report: {mfuncs}"
+for f in mwclo:
+    assert f["category"] == "runtime_mem", f"multi-pkg w_clo2 helper must be runtime_mem, got: {f}"
+print(f"  wasm_size_opts (Wave 3B wasm32 --profile=alloc,rc single={wclo_helper[0]['raw_sym']}:{wclo_helper[0]['category']} user={user_c2[0]['name']}:{user_c2[0]['category']} mp={mwclo[0]['raw_sym']}:{mwclo[0]['category']}): OK")
+PY
+
+# Regression 9c: Wasm32 panic-branch RC barrier + instance re-entry after OOB exception.
+cat > "$WSZ_DIR/w3b_oob_reentry.pion" <<'EOF'
+fn touch_oob(xs : Array[Int], idx : Int, s : String) -> Int {
+  let v = xs[idx]
+  v + s.length()
+}
+
+pub extern "C" fn trigger_oob(idx : Int) -> Int = "trigger_oob" {
+  let xs = [10, 20, 30]
+  let s = "re" + "entry"
+  touch_oob(xs, idx, s)
+}
+
+pub extern "C" fn ping() -> Int = "ping" {
+  let a = "ok" + "!"
+  34 + a.length()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, ping().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_oob" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_oob.wasm" "$WSZ_DIR/w3b_oob_reentry.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({ print: () => {}, println: () => {} });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const ok1 = instance.exports.trigger_oob(1);
+  let trapped = false;
+  try { instance.exports.trigger_oob(99); } catch (_) { trapped = true; }
+  const p1 = instance.exports.ping();
+  const p2 = instance.exports.ping();
+  if (ok1 !== 27 || !trapped || p1 !== 37 || p2 !== 37) {
+    console.error("FAIL w3b_oob_reentry:", { ok1, trapped, p1, p2 });
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B OOB panic re-entry " + rtPath.split("/").pop() + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_oob.wasm" "$rt_path"
+done
+
 echo "p29c_wasm32 E2E: OK"
