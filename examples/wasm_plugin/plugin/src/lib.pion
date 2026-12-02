@@ -1,0 +1,125 @@
+///| Reference zero-JS-glue Wasm32 plugin (`SPEC.md` §4.4).
+///| Built with:
+///|   pionc build --release --target wasm32 --wasm-plugin examples/wasm_plugin/plugin -o plugin.wasm
+///|
+///| Exports:
+///|   - `memory`, `pion_plugin_alloc(i32) -> i32`, `pion_plugin_free(i32)` (compiler-emitted)
+///|   - `process_request(in_ptr: Ptr, in_len: Int) -> Ptr`
+///|   - `trigger_oob(idx: Int) -> Int`
+///|   - `trigger_panic() -> Int`
+///|   - `spin_sum(n: Int) -> Int` (for host fuel-metering verification)
+
+#wasm_import("host", "log")
+extern "C" fn host_log(ptr : Ptr, len : Int) -> Unit
+
+#wasm_import("host", "kv_get")
+extern "C" fn host_kv_get(key_ptr : Ptr, key_len : Int, out_len_ptr : Ptr) -> Ptr
+
+// Runtime top-level constant initialized idempotently on first exported call.
+let PLUGIN_HEADER : String = "pion-plugin-v" + (1 + 2).to_string()
+let CALL_COUNTER : AtomicInt = AtomicInt::new(0)
+
+fn log_str(msg : String) -> Unit {
+  let bs = msg.to_bytes()
+  let n = bs.length()
+  let p = ptr_alloc(n.to_int64())
+  bytes_copy_to_ptr(bs, 0, p, n)
+  host_log(p, n)
+  ptr_free(p)
+}
+
+fn fetch_host_kv(key : String) -> String {
+  let kb = key.to_bytes()
+  let kn = kb.length()
+  let kp = ptr_alloc(kn.to_int64())
+  bytes_copy_to_ptr(kb, 0, kp, kn)
+  let out_len_ptr = ptr_alloc(8L)
+  let vp = host_kv_get(kp, kn, out_len_ptr)
+  let vlen = ptr_read_i32(out_len_ptr, 0L)
+  ptr_free(kp)
+  ptr_free(out_len_ptr)
+  if vp == ptr_null() || vlen <= 0 {
+    if vp != ptr_null() {
+      ptr_free(vp)
+    }
+    return "missing"
+  }
+  let vb = bytes_from_ptr(vp, vlen)
+  ptr_free(vp)
+  vb.to_string()
+}
+
+///| Request/response ABI:
+///| - Host allocates `in_len` bytes via `pion_plugin_alloc`, writes UTF-8 payload,
+///|   and calls `process_request(in_ptr, in_len)`.
+///| - Plugin takes ownership of `in_ptr` (frees it with `ptr_free`), builds a
+///|   response using containers, Map, StringBuilder, SHA-256, SIMD, AtomicInt,
+///|   and host `#wasm_import` callbacks, allocates `[i32 len][utf8 bytes]` via
+///|   `ptr_alloc`, and returns `out_ptr`.
+///| - Host reads `[i32 len][utf8 bytes]` from linear memory and frees `out_ptr`
+///|   with `pion_plugin_free(out_ptr)`.
+pub extern "C" fn process_request(in_ptr : Ptr, in_len : Int) -> Ptr = "process_request" {
+  let req = bytes_from_ptr(in_ptr, in_len).to_string()
+  ptr_free(in_ptr)
+  let seq = CALL_COUNTER.fetch_add(1) + 1
+
+  let parts = req.split(":")
+  let tag = if parts.length() > 0 { parts[0] } else { "" }
+  let body = if parts.length() > 1 { parts[1] } else { req }
+
+  let env_mode = fetch_host_kv("mode")
+  let kv : Map[String, String] = Map([])
+  kv.set("hdr", PLUGIN_HEADER)
+  kv.set("mode", env_mode)
+  kv.set("tag", tag)
+
+  let a : Array[Float] = [1.0f, 2.0f, 3.0f, 4.0f]
+  let b : Array[Float] = [4.0f, 3.0f, 2.0f, 1.0f]
+  let dot = simd_dot_f32(a, 0, b, 0, 4).to_int()
+
+  let sb = StringBuilder::new()
+  sb.write_string(kv["hdr"])
+  sb.write_string("|")
+  sb.write_string(kv["mode"])
+  sb.write_string("|")
+  sb.write_string(seq.to_string())
+  sb.write_string("|")
+  sb.write_string(kv["tag"])
+  sb.write_string("|")
+  sb.write_string(body)
+  sb.write_string("|dot=")
+  sb.write_string(dot.to_string())
+  let summary = sb.to_string()
+  let dig = sha256_hex(summary).slice(0, 12)
+  let resp = summary + "|sha=" + dig
+  if seq == 1 || seq == 1000 {
+    log_str("req#" + seq.to_string() + ":" + dig)
+  }
+
+  let out_bytes = resp.to_bytes()
+  let n = out_bytes.length()
+  let out_ptr = ptr_alloc((4 + n).to_int64())
+  ptr_write_i32(out_ptr, 0L, n)
+  bytes_copy_to_ptr(out_bytes, 0, ptr_offset(out_ptr, 4L), n)
+  out_ptr
+}
+
+pub extern "C" fn trigger_oob(idx : Int) -> Int = "trigger_oob" {
+  let xs : Array[Int] = [10, 20, 30]
+  xs[idx]
+}
+
+pub extern "C" fn trigger_panic() -> Int = "trigger_panic" {
+  panic("plugin deliberate trap")
+  0
+}
+
+pub extern "C" fn spin_sum(n : Int) -> Int = "spin_sum" {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + (i & 7)
+    i = i + 1
+  }
+  acc
+}
