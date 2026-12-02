@@ -1,5 +1,5 @@
 // Pion WebAssembly (wasm32) Minimal Browser Runtime (Zero Node.js Dependencies)
-export const PION_WASM_RT_ABI = 2;
+export const PION_WASM_RT_ABI = 3;
 const TAG_STRING = 1, TAG_BYTES = 2, TAG_ARRAY = 3, TAG_MAP = 7, TAG_CHANNEL = 8, TAG_MUTEX = 9, TAG_ATOMIC = 10, TAG_STRBUF = 11, TAG_SCOPE = 12, TAG_WORLD = 13;
 const FLAG_FROZEN = 1, FLAG_IMMORTAL = 2, HDR = 24, PAGE = 65536;
 const FREE_CLASSES = (() => {
@@ -222,10 +222,10 @@ export function createPionRuntime(opts = {}) {
       const b = free[c].pop(); su32(b, FREE_CLASSES[c]); su32(b + 4, ALLOC_MAGIC); return b + 8;
     }
     const asz = need > 512 && hasSharedLargeFree
-      ? (() => { let p = 1024; while (p < need && p < 0x80000000) p *= 2; const tq = (p >>> 1) + (p >>> 2); return need <= tq ? tq : p; })()
+      ? (() => { const t = need - 16; let p = 512; while (p < t && p < 0x80000000) p *= 2; const tq = (p >>> 1) + (p >>> 2); return (t <= tq ? tq : p) + 16; })()
       : (c >= 0 ? FREE_CLASSES[c] : roundLarge(need));
     if (need > 512 && hasSharedLargeFree) {
-      const msb = 31 - Math.clz32(asz >>> 0), bucket = ((msb - 9) << 1) | ((asz >>> (msb - 1)) & 1);
+      const cp = (asz - 16) >>> 0, msb = 31 - Math.clz32(cp), bucket = ((msb - 9) << 1) | ((cp >>> (msb - 1)) & 1);
       const so = slabCtl + 96 + (bucket << 2), cur = gu32(so);
       if (cur !== 0) { su32(so, gu32(cur + 8)); su32(cur + 4, ALLOC_MAGIC); return cur + 8; }
     } else if (c < 0) {
@@ -260,8 +260,8 @@ export function createPionRuntime(opts = {}) {
     const c = FREE_CLASS_IDX.get(asz);
     if (c !== undefined && c < 9 && slabCtl > 0) {
       const so = slabCtl + c * 4; su32(b + 8, gu32(so)); su32(so, b);
-    } else if (hasSharedLargeFree && asz > 512) {
-      const msb = 31 - Math.clz32(asz >>> 0), bucket = ((msb - 9) << 1) | ((asz >>> (msb - 1)) & 1);
+    } else if (hasSharedLargeFree && asz >= 528) {
+      const cp = (asz - 16) >>> 0, msb = 31 - Math.clz32(cp), bucket = ((msb - 9) << 1) | ((cp >>> (msb - 1)) & 1);
       const so = slabCtl + 96 + (bucket << 2); su32(b + 8, gu32(so)); su32(so, b);
     } else if (c !== undefined) {
       free[c].push(b);
@@ -862,8 +862,6 @@ export function createPionRuntime(opts = {}) {
   function pion_chan_send(ch, val) {
     const p = pNum(ch); if (!p) return 0; sync();
     if (g32(p + 20) !== 0) return 0;
-    if (g32(p + 12) && val !== 0n) pion_rc_inc(val);
-    sync();
     const len = gu32(p); let bc = gu32(p + 4), hd = gu32(p + 8), bp = gu32(p + 16);
     if (len >= bc) {
       const nc = bc === 0 ? 8 : bc * 2, nb = rawAlloc(nc * 8); sync();
@@ -874,6 +872,7 @@ export function createPionRuntime(opts = {}) {
       }
       bp = nb; bc = nc; hd = 0; su32(p + 4, bc); su32(p + 8, 0); su32(p + 16, bp);
     }
+    if (g32(p + 12) && val !== 0n) { pion_rc_inc(val); sync(); }
     s64(bp + (((hd + len) & (bc - 1)) << 3), BigInt(val)); su32(p, len + 1);
     return 1;
   }
@@ -1009,7 +1008,7 @@ export function createPionRuntime(opts = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v2: () => {},
+      __pion_rt_abi_v3: () => {},
       pion_cur_tid: () => 1n, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_panic, pion_panic_oob, pion_debug_assert,

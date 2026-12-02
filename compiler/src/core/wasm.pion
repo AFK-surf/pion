@@ -11,7 +11,7 @@ let WASM_TY_F64 : Int = 4
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
 // Wasm32 runtime ABI version (v2: 96B __pion_slab_ctl + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
-pub let WASM_RT_ABI_VERSION : Int = 2
+pub let WASM_RT_ABI_VERSION : Int = 3
 
 // Wasm32 profiler mode bitmask (CPU=1, ALLOC=2, RC=4)
 pub let WASM_PROF_CPU : Int = 1
@@ -9114,9 +9114,12 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 5); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
   body.push(0x0F)
   body.push(0x0B)
-  body.push(0x05) // else (need > 512): O(1) exact size-class bucket pop at __pion_slab_ctl+96..275 (45 buckets)
-  body.push(0x41); wasm_push_s32(body, 1024); body.push(0x21); wasm_push_u32(body, 3) // alloc_sz = 1024
-  body.push(0x03); body.push(0x40) // loop: while (alloc_sz <u need && alloc_sz <u 0x80000000) alloc_sz <<= 1
+  body.push(0x05) // else (need > 512): O(1) exact size-class bucket pop at __pion_slab_ctl+96..275 (45 buckets, cls_pay + 16 slack)
+  // target (1) = need - 16 (>= 504); cls_pay (3) = 512
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 1)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x21); wasm_push_u32(body, 3) // cls_pay = 512
+  body.push(0x03); body.push(0x40) // loop: while (cls_pay <u target && cls_pay <u 0x80000000) cls_pay <<= 1
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x20); wasm_push_u32(body, 1); body.push(0x49)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, -2147483648); body.push(0x49)
   body.push(0x71)
@@ -9125,7 +9128,7 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x0C); wasm_push_u32(body, 1)
   body.push(0x0B)
   body.push(0x0B)
-  // tq (10) = (alloc_sz >>> 1) + (alloc_sz >>> 2); if (need <=u tq) alloc_sz = tq
+  // tq (10) = (cls_pay >>> 1) + (cls_pay >>> 2); if (target <=u tq) cls_pay = tq
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 1); body.push(0x76)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 2); body.push(0x76)
   body.push(0x6A); body.push(0x21); wasm_push_u32(body, 10)
@@ -9133,7 +9136,7 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 10); body.push(0x21); wasm_push_u32(body, 3)
   body.push(0x0B)
-  // msb (10) = 31 - clz(alloc_sz); bucket = ((msb - 9) << 1) | ((alloc_sz >>> (msb - 1)) & 1) in [1..44]
+  // msb (10) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1) in [0..44]
   body.push(0x41); wasm_push_s32(body, 31)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
   body.push(0x6B) // i32.sub
@@ -9150,6 +9153,9 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 4); body.push(0x6A)
   body.push(0x41); wasm_push_s32(body, 96); body.push(0x6A)
   body.push(0x22); wasm_push_u32(body, 6) // slot
+  // alloc_sz (3) = cls_pay + 16 (keeps 16B alignment & avoids +50% blowup on power-of-two buffers)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 3)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
   body.push(0x22); wasm_push_u32(body, 7) // cur
   body.push(0x04); body.push(0x40)
@@ -9658,9 +9664,11 @@ fn wasm_build_raw_free_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
   body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 512); body.push(0x4B) // alloc_sz >u 512
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 528); body.push(0x4F) // alloc_sz >=u 528 (cls_pay >= 512)
   body.push(0x04); body.push(0x40)
-  // msb (7) = 31 - clz(alloc_sz); bucket = ((msb - 9) << 1) | ((alloc_sz >>> (msb - 1)) & 1)
+  // cls_pay (3) = alloc_sz - 16; msb (7) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 3)
   body.push(0x41); wasm_push_s32(body, 31)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
   body.push(0x6B)
@@ -19125,7 +19133,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   wasm_push_section(out, 7, sec_exp)
 
-  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v2` and unpack packed strings when used)
+  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v3` and unpack packed strings when used)
   let start_fn_idx = if packed_start_fn_idx >= 0 { packed_start_fn_idx } else { abi_imp_idx }
   if start_fn_idx >= 0 {
     let sec_start : Array[Int] = []

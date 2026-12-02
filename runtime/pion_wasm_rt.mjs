@@ -9,7 +9,7 @@
 //   PionMap     (32B):    len:i64@0, cap:i64@8, val_is_obj:i32@16, key_is_int:i32@20, entries_ptr:i64@24
 //   PionMapEntry(32B):    key:i64@0, hash:u64@8, val:i64@16, state:u8@24
 
-export const PION_WASM_RT_ABI = 2;
+export const PION_WASM_RT_ABI = 3;
 
 const TAG_STRING  = 1;
 const TAG_BYTES   = 2;
@@ -960,15 +960,17 @@ export function createPionRuntime(options = {}) {
     }
     const allocSz = need > 512 && hasSharedLargeFree
       ? (() => {
-          let p = 1024;
-          while (p < need && p < 0x80000000) p *= 2;
+          const target = need - 16;
+          let p = 512;
+          while (p < target && p < 0x80000000) p *= 2;
           const tq = (p >>> 1) + (p >>> 2);
-          return need <= tq ? tq : p;
+          return (target <= tq ? tq : p) + 16;
         })()
       : (cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need));
     if (need > 512 && hasSharedLargeFree) {
-      const msb = 31 - Math.clz32(allocSz >>> 0);
-      const bucket = ((msb - 9) << 1) | ((allocSz >>> (msb - 1)) & 1);
+      const clsPay = (allocSz - 16) >>> 0;
+      const msb = 31 - Math.clz32(clsPay);
+      const bucket = ((msb - 9) << 1) | ((clsPay >>> (msb - 1)) & 1);
       const slotOff = slabCtl + 96 + (bucket << 2);
       const cur = dv.getUint32(slotOff, true);
       if (cur !== 0) {
@@ -1038,9 +1040,10 @@ export function createPionRuntime(options = {}) {
       const head = dv.getUint32(slotOff, true);
       dv.setUint32(base + 8, head, true);
       dv.setUint32(slotOff, base >>> 0, true);
-    } else if (hasSharedLargeFree && allocSz > 512) {
-      const msb = 31 - Math.clz32(allocSz >>> 0);
-      const bucket = ((msb - 9) << 1) | ((allocSz >>> (msb - 1)) & 1);
+    } else if (hasSharedLargeFree && allocSz >= 528) {
+      const clsPay = (allocSz - 16) >>> 0;
+      const msb = 31 - Math.clz32(clsPay);
+      const bucket = ((msb - 9) << 1) | ((clsPay >>> (msb - 1)) & 1);
       const slotOff = slabCtl + 96 + (bucket << 2);
       const head = dv.getUint32(slotOff, true);
       dv.setUint32(base + 8, head, true);
@@ -2549,8 +2552,6 @@ export function createPionRuntime(options = {}) {
     syncViews();
     if (dv.getInt32(p + 20, true) !== 0) return 0;
     const elemIsObj = dv.getInt32(p + 12, true);
-    if (elemIsObj && val !== 0n) pion_rc_inc(val);
-    syncViews();
     const len = dv.getUint32(p + 0, true);
     let bufCap = dv.getUint32(p + 4, true);
     let head = dv.getUint32(p + 8, true);
@@ -2573,6 +2574,10 @@ export function createPionRuntime(options = {}) {
       dv.setUint32(p + 4, bufCap >>> 0, true);
       dv.setUint32(p + 8, 0, true);
       dv.setUint32(p + 16, bufPtr >>> 0, true);
+    }
+    if (elemIsObj && val !== 0n) {
+      pion_rc_inc(val);
+      syncViews();
     }
     const tail = (head + len) & (bufCap - 1);
     dv.setBigInt64(bufPtr + (tail << 3), BigInt(val), true);
@@ -2997,7 +3002,7 @@ export function createPionRuntime(options = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v2: () => {},
+      __pion_rt_abi_v3: () => {},
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_panic, pion_panic_oob, pion_debug_assert,

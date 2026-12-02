@@ -5702,7 +5702,7 @@ SEG_PIDS=""
 # Reuses the full_features program built by section [4/5].
 FULL_WASM="$TMP_DIR/full_features.wasm"
 
-echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 2, dev + --release) ==="
+echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 3, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
 for mode_wasm in "dev:$FULL_WASM" "release:$FULL_REL_WASM"; do
@@ -5717,8 +5717,8 @@ const [wasmPath, rtPath, modeLabel] = process.argv.slice(1);
 const rtLabel = path.basename(rtPath) + "/" + modeLabel;
 const mod = await import(pathToFileURL(rtPath).href);
 const { createPionRuntime, PION_WASM_RT_ABI } = mod;
-if (PION_WASM_RT_ABI !== 2) {
-  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 2, got", PION_WASM_RT_ABI);
+if (PION_WASM_RT_ABI !== 3) {
+  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 3, got", PION_WASM_RT_ABI);
   process.exit(1);
 }
 const bytes = fs.readFileSync(wasmPath);
@@ -5731,8 +5731,8 @@ const rt = createPionRuntime({
 });
 const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
 const abiExp = instance.exports.__pion_wasm_rt_abi;
-if (!abiExp || abiExp.value !== 2) {
-  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 2, got", abiExp);
+if (!abiExp || abiExp.value !== 3) {
+  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 3, got", abiExp);
   process.exit(1);
 }
 rt.bindExports(instance.exports);
@@ -5742,10 +5742,10 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   process.exit(1);
 }
 
-// 2a. Forward guard: forged mismatched ABI version (v1) must throw in bindExports
-{
+// 2a. Forward guard: forged mismatched ABI versions (v1 and v2) must throw in bindExports
+for (const badVer of [1, 2]) {
   const rtBad = createPionRuntime();
-  const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: 1 } };
+  const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: badVer } };
   let threw = false;
   try {
     rtBad.bindExports(forged);
@@ -5753,7 +5753,7 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
     threw = String(err && err.message ? err.message : err).includes("Pion Wasm runtime ABI mismatch");
   }
   if (!threw) {
-    console.error("FAIL (" + rtLabel + "): bindExports did not throw ABI mismatch for forged v1");
+    console.error("FAIL (" + rtLabel + "): bindExports did not throw ABI mismatch for forged v" + badVer);
     process.exit(1);
   }
 }
@@ -5775,19 +5775,42 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   }
 }
 
-// 3. Reverse guard: stale runtime missing __pion_rt_abi_v2 must fail instantiate with WebAssembly.LinkError
+// 3a. Reverse guard (v3 module + stale v2 host): missing __pion_rt_abi_v3 must fail instantiate with WebAssembly.LinkError
 {
   const rtStale = createPionRuntime();
-  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt } };
-  delete staleImports.pion_rt.__pion_rt_abi_v2;
+  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v2: () => {} } };
+  delete staleImports.pion_rt.__pion_rt_abi_v3;
   let okLinkErr = false;
   try {
     await WebAssembly.instantiate(bytes, staleImports);
   } catch (err) {
-    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v2");
+    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v3");
   }
   if (!okLinkErr) {
-    console.error("FAIL (" + rtLabel + "): stale runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v2");
+    console.error("FAIL (" + rtLabel + "): stale v2 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v3");
+    process.exit(1);
+  }
+}
+
+// 3b. Cross-direction guard (legacy v2 module + v3 host): module importing pion_rt.__pion_rt_abi_v2 must fail with WebAssembly.LinkError
+{
+  const v2ModBytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x1c, 0x01,
+      0x07, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74,
+      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x32,
+      0x00, 0x00,
+  ]);
+  const rtNew = createPionRuntime();
+  let okV2LinkErr = false;
+  try {
+    await WebAssembly.instantiate(v2ModBytes, rtNew.imports);
+  } catch (err) {
+    okV2LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v2");
+  }
+  if (!okV2LinkErr) {
+    console.error("FAIL (" + rtLabel + "): v3 runtime did not reject legacy v2 module with WebAssembly.LinkError");
     process.exit(1);
   }
 }
@@ -5806,7 +5829,7 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   }
 }
 
-console.log("  p82c ABI handshake (" + rtLabel + "): v2 ok + forward v1/missing guard + reverse LinkError + P82-E overflow guard OK");
+console.log("  p82c ABI handshake (" + rtLabel + "): v3 ok + forward v1/v2/missing guard + reverse/v2 LinkError + P82-E overflow guard OK");
 ' "$wasm_file" "$rt_path" "$mode_label"
   done
 done
@@ -8273,6 +8296,34 @@ pub extern "C" fn p1_clear_channels(items : Array[Channel[String]]) -> Int = "p1
   items.clear()
   items.length()
 }
+
+pub extern "C" fn p1_block_size(sz : Int64) -> Int = "p1_block_size" {
+  let p = ptr_alloc(sz)
+  let bsz = ptr_read_i32(p, -8L)
+  ptr_free(p)
+  bsz
+}
+
+pub extern "C" fn p1_live_64k_peak(count : Int) -> Int = "p1_live_64k_peak" {
+  let ptrs = ptr_alloc((count * 8).to_int64())
+  let mut i = 0
+  while i < count {
+    let b = ptr_alloc(65536L)
+    ptr_write_i32(b, 0L, i + 1)
+    ptr_write_ptr(ptrs, (i * 8).to_int64(), b)
+    i = i + 1
+  }
+  let mut sum = 0
+  i = 0
+  while i < count {
+    let b = ptr_read_ptr(ptrs, (i * 8).to_int64())
+    sum = sum + ptr_read_i32(b, 0L)
+    ptr_free(b)
+    i = i + 1
+  }
+  ptr_free(ptrs)
+  sum
+}
 EOF
 
 cat > "$P1_DIR/shadow_math.pion" <<'EOF'
@@ -8431,11 +8482,28 @@ const availOrig = dvOrig.getUint32(ctlOrig + 40, true) - dvOrig.getUint32(ctlOri
 const reqFirst = availOrig + 1024;
 const roundLarge = (bytes) => {
   const need = ((bytes + 7) & ~7) + 8;
-  let sz = 1024;
-  while (sz < need) sz *= 2;
+  const target = need - 16;
+  let sz = 512;
+  while (sz < target) sz *= 2;
   const tq = (sz >>> 1) + (sz >>> 2);
-  return need <= tq ? tq : sz;
+  return (target <= tq ? tq : sz) + 16;
 };
+// 4b. Power-of-two large-block sizing (no +50% header blowup) + 14 simultaneous 64 KiB live buffers inside 19-page cap
+if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || exp.p1_block_size(524288n) !== 524304) {
+  console.error("FAIL Wave P1 pow2 block sizes:", exp.p1_block_size(4096n), exp.p1_block_size(65536n), exp.p1_block_size(524288n));
+  process.exit(1);
+}
+{
+  const initPagesPeak = pe.memory.buffer.byteLength >>> 16;
+  const targetMaxPages = Math.max(initPagesPeak, 19);
+  const { bytes: peakBytes } = patchMemoryMax(bytes, targetMaxPages - initPagesPeak);
+  const peakInst = new WebAssembly.Instance(new WebAssembly.Module(peakBytes), {});
+  const peakSum = peakInst.exports.p1_live_64k_peak(14);
+  if (peakSum !== 105) {
+    console.error("FAIL Wave P1 14x64KiB live peak under 19-page cap:", peakSum);
+    process.exit(1);
+  }
+}
 const needPages = Math.ceil((roundLarge(reqFirst) - availOrig) / 65536);
 if (needPages < 1 || needPages >= 16) {
   console.error("FAIL Wave P1 unexpected needPages for min_grow fallback test:", needPages);
@@ -8500,7 +8568,59 @@ const { pathToFileURL } = require("url");
   if (rcAfter !== 1) { console.error("FAIL p1_clear_channels expected RC=1 after clear, got:", rcAfter); process.exit(1); }
   prt.pion_rc_dec(arr);
   prt.pion_rc_dec(s);
-  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1): OK");
+  // 6b. Channel grow OOM must NOT leak RC on the unsent value
+  {
+    const patchMaxZero = (buf) => {
+      const out = [];
+      const pushU32 = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); };
+      let p = 8;
+      for (let i = 0; i < 8; i++) out.push(buf[i]);
+      while (p < buf.length) {
+        const id = buf[p++];
+        let sz = 0, sh = 0;
+        while (true) { const b = buf[p++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }
+        const end = p + sz;
+        if (id === 5) {
+          let q = p, cnt = 0, csh = 0;
+          while (true) { const b = buf[q++]; cnt |= (b & 0x7f) << csh; if ((b & 0x80) === 0) break; csh += 7; }
+          q++; // flags
+          let init = 0, ish = 0;
+          while (true) { const b = buf[q++]; init |= (b & 0x7f) << ish; if ((b & 0x80) === 0) break; ish += 7; }
+          const sec = [];
+          const pushS = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; sec.push(b); } while (v); };
+          pushS(cnt); sec.push(0x01); pushS(init); pushS(init);
+          out.push(5); pushU32(sec.length); for (const x of sec) out.push(x);
+        } else {
+          out.push(id); pushU32(sz); for (let i = p; i < end; i++) out.push(buf[i]);
+        }
+        p = end;
+      }
+      return new Uint8Array(out);
+    };
+    const rtOom = mod.createPionRuntime({});
+    const { instance: instOom } = await WebAssembly.instantiate(patchMaxZero(bytes), rtOom.imports);
+    rtOom.bindExports(instOom.exports);
+    const prtO = rtOom.imports.pion_rt;
+    const chO = prtO.pion_chan_new(4n, 1);
+    const probe = rtOom.mkStr ? rtOom.mkStr("oom-rc-probe") : prtO.pion_str_concat(prtO.pion_int_to_str(1n), prtO.pion_int_to_str(2n));
+    for (let k = 0; k < 8; k++) prtO.pion_chan_send(chO, probe);
+    // Exhaust remaining free space inside fixed initial pages so next 128B ring-buffer grow triggers OOM!
+    const ctlO = instOom.exports.__pion_slab_ctl.value >>> 0;
+    const dvO = new DataView(instOom.exports.memory.buffer);
+    while (dvO.getUint32(ctlO + 40, true) - dvO.getUint32(ctlO + 36, true) >= 128) {
+      prtO.pion_ptr_alloc(112n);
+    }
+    const probeAddr = Number(probe);
+    const rcPre = dvO.getUint32(probeAddr - 20, true) + dvO.getUint32(probeAddr - 16, true);
+    let oomThrew = false;
+    try { prtO.pion_chan_send(chO, probe); } catch (e) { oomThrew = true; }
+    const rcPost = dvO.getUint32(probeAddr - 20, true) + dvO.getUint32(probeAddr - 16, true);
+    if (!oomThrew || rcPost !== rcPre) {
+      console.error("FAIL p1_chan_grow_oom_rc:", { oomThrew, rcPre, rcPost });
+      process.exit(1);
+    }
+  }
+  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok): OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$P1_DIR/pure_plugin_rel.wasm" "$rt_path"
 done

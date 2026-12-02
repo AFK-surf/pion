@@ -1049,15 +1049,16 @@ fi
 grep -qi 'collides' "$HOP_ERR" || { echo "FAIL: hop collision error missing 'collides': $(cat "$HOP_ERR")" >&2; exit 1; }
 cmp "$TMP_DIR/hop_case/real/out.mjs" "$TMP_DIR/hop_case/out.mjs.orig" || { echo "FAIL: real/out.mjs sentinel was modified!" >&2; exit 1; }
 
-# (d) Top-statement ABI checks: = 20, = 2e1, // comment + 99, block comment only, block comment + 99, and continuation expressions must ALL be rejected
-sed 's/PION_WASM_RT_ABI = 2;/PION_WASM_RT_ABI = 20;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi20_rt.mjs"
-sed 's/PION_WASM_RT_ABI = 2;/PION_WASM_RT_ABI = 2e1;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi2e1_rt.mjs"
-sed 's/export const PION_WASM_RT_ABI = 2;/\/\/ export const PION_WASM_RT_ABI = 2;\nexport const PION_WASM_RT_ABI = 99;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi_comment_rt.mjs"
-printf '/*\nexport const PION_WASM_RT_ABI = 2;\n*/\n' > "$TMP_DIR/bad_abi_blk_only.mjs"
-printf '/*\nexport const PION_WASM_RT_ABI = 2;\n*/\nexport const PION_WASM_RT_ABI = 99;\n' > "$TMP_DIR/bad_abi_blk_99.mjs"
-printf 'export const PION_WASM_RT_ABI = 2 /* offset */ + 1;\n' > "$TMP_DIR/bad_abi_cont_blk.mjs"
-printf 'export const PION_WASM_RT_ABI = 2\n+ 1;\n' > "$TMP_DIR/bad_abi_cont_nl.mjs"
-for BAD_RT in "$TMP_DIR/bad_abi20_rt.mjs" "$TMP_DIR/bad_abi2e1_rt.mjs" "$TMP_DIR/bad_abi_comment_rt.mjs" "$TMP_DIR/bad_abi_blk_only.mjs" "$TMP_DIR/bad_abi_blk_99.mjs" "$TMP_DIR/bad_abi_cont_blk.mjs" "$TMP_DIR/bad_abi_cont_nl.mjs"; do
+# (d) Top-statement ABI checks: stale v2, = 30, = 3e1, // comment + 99, block comment only, block comment + 99, and continuation expressions must ALL be rejected
+sed 's/PION_WASM_RT_ABI = 3;/PION_WASM_RT_ABI = 2;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi2_rt.mjs"
+sed 's/PION_WASM_RT_ABI = 3;/PION_WASM_RT_ABI = 30;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi30_rt.mjs"
+sed 's/PION_WASM_RT_ABI = 3;/PION_WASM_RT_ABI = 3e1;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi3e1_rt.mjs"
+sed 's/export const PION_WASM_RT_ABI = 3;/\/\/ export const PION_WASM_RT_ABI = 3;\nexport const PION_WASM_RT_ABI = 99;/' "$WASM_RT_WEB" > "$TMP_DIR/bad_abi_comment_rt.mjs"
+printf '/*\nexport const PION_WASM_RT_ABI = 3;\n*/\n' > "$TMP_DIR/bad_abi_blk_only.mjs"
+printf '/*\nexport const PION_WASM_RT_ABI = 3;\n*/\nexport const PION_WASM_RT_ABI = 99;\n' > "$TMP_DIR/bad_abi_blk_99.mjs"
+printf 'export const PION_WASM_RT_ABI = 3 /* offset */ + 1;\n' > "$TMP_DIR/bad_abi_cont_blk.mjs"
+printf 'export const PION_WASM_RT_ABI = 3\n+ 1;\n' > "$TMP_DIR/bad_abi_cont_nl.mjs"
+for BAD_RT in "$TMP_DIR/bad_abi2_rt.mjs" "$TMP_DIR/bad_abi30_rt.mjs" "$TMP_DIR/bad_abi3e1_rt.mjs" "$TMP_DIR/bad_abi_comment_rt.mjs" "$TMP_DIR/bad_abi_blk_only.mjs" "$TMP_DIR/bad_abi_blk_99.mjs" "$TMP_DIR/bad_abi_cont_blk.mjs" "$TMP_DIR/bad_abi_cont_nl.mjs"; do
   rm -f "$TMP_DIR/should_not_exist.mjs"
   if PION_WASM_WEB_RT="$BAD_RT" "$PIONC" build --target wasm32 --emit-web-rt "$TMP_DIR/should_not_exist.mjs" -o "$TMP_DIR/bad_abi.wasm" "$TMP_DIR/web_bridge.pion" 2>/dev/null; then
     echo "FAIL: --emit-web-rt accepted invalid ABI file $BAD_RT" >&2
@@ -1085,12 +1086,12 @@ node --input-type=module -e '
   const wasmBytes = fs.readFileSync(process.argv[1]);
   const mod = await import(pathToFileURL(process.argv[2]).href);
   const { createPionRuntime, PION_WASM_RT_ABI } = mod;
-  if (PION_WASM_RT_ABI !== 2) throw new Error(`unexpected ABI ${PION_WASM_RT_ABI}`);
+  if (PION_WASM_RT_ABI !== 3) throw new Error(`unexpected ABI ${PION_WASM_RT_ABI}`);
 
   // (a) extraImports overriding pion_rt must throw
   let threwPionRt = false;
   try {
-    createPionRuntime({ extraImports: { pion_rt: { __pion_rt_abi_v2: () => {} } } });
+    createPionRuntime({ extraImports: { pion_rt: { __pion_rt_abi_v3: () => {} } } });
   } catch (e) {
     threwPionRt = true;
   }
