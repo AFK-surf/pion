@@ -18,6 +18,10 @@
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  */*) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
+esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 
