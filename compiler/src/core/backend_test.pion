@@ -16383,13 +16383,14 @@ test "qbe_w1_string_spans_scalar_map_entry_and_string_send" {
     assert_true(push.contains("call $pion_chan_send("), push)
     assert_true(!push.contains("$pion_rc_freeze"), push)
   }
-  // Wasm32 keeps the ordinary lowering, including the String deep freeze.
+  // Wasm32 keeps the ordinary lowering (no native span/scalar-entry helpers) and
+  // elides single-threaded freeze calls.
   let wasm = t_w1_ssa(src, false, "wasm32")
   assert_true(!wasm.contains("$pion_str_concat_spans"), "wasm32 must not use spans")
   assert_true(!wasm.contains("$pion_str_slice_data"), "wasm32 must not use slice spans")
   assert_true(!wasm.contains("$pion_map_scalar_entry"), "wasm32 must not use scalar entries")
   let wpush = t_w1_fn(wasm, "push")
-  assert_true(wpush.contains("call $pion_rc_freeze("), wpush)
+  assert_true(!wpush.contains("call $pion_rc_freeze("), wpush)
   assert_true(wpush.contains("$pion_chan_send("), wpush)
 }
 
@@ -24887,4 +24888,62 @@ test "wave10_qbe_scope_local_idx_and_infer_let_hint" {
     Some(loc) => assert_eq(loc.slot, "%s_new")
     None => assert_true(false, "expected restored v_new")
   }
+}
+
+///|
+test "wasm32_static_consts_pure_dce_freeze_elision_and_packed_strings" {
+  let src =
+    #|struct Pair {
+    #|  a : String
+    #|  b : Int
+    #|}
+    #|let DEAD_LIT : String = "DEAD_LITERAL_SENTINEL_9911"
+    #|let LIVE_LIT : String = "LIVE_LIT"
+    #|let NEG_I32 : Int = -42
+    #|let ZERO_I64 : Int64 = 0L
+    #|let POS_F64 : Double = 3.5
+    #|let DEAD_PURE_PAIR : Pair = Pair::{ a: "DEAD_PURE_STRUCT_SENTINEL_8822", b: 7 }
+    #|let LIVE_PURE_PAIR : Pair = Pair::{ a: LIVE_LIT, b: 9 }
+    #|fn push_box[T](xs : Array[T], v : T) -> Int {
+    #|  xs.push(v)
+    #|  xs.length()
+    #|}
+    #|pub fn main() -> Int {
+    #|  let xs : Array[Pair] = []
+    #|  let n = push_box(xs, LIVE_PURE_PAIR)
+    #|  n + NEG_I32 + ZERO_I64.to_int() + POS_F64.to_int() + LIVE_PURE_PAIR.b
+    #|}
+  let nat_ssa = t_w1_ssa(src, true, "")
+  let wasm_ssa = t_w1_ssa(src, true, "wasm32")
+  // 1. Top-level literal consts emit static data directly on both Native & Wasm32
+  assert_true(nat_ssa.contains("data $pion_const_DEAD_LIT = align 8 { l $pion_str_"), nat_ssa)
+  assert_true(nat_ssa.contains("data $pion_const_NEG_I32 = align 8 { l -42 }"), nat_ssa)
+  assert_true(nat_ssa.contains("data $pion_const_ZERO_I64 = align 8 { z 8 }"), nat_ssa)
+  assert_true(nat_ssa.contains("data $pion_const_POS_F64 = align 8 { d d_3.5 }"), nat_ssa)
+  // 2. Wasm32 splits pure non-static consts into `$pion_icp_*` helpers and elides freeze code
+  assert_true(wasm_ssa.contains("function $pion_icp_const_DEAD_PURE_PAIR()"), wasm_ssa)
+  assert_true(wasm_ssa.contains("function $pion_icp_const_LIVE_PURE_PAIR()"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("pion_freeze_"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("adopt_fz"), wasm_ssa)
+  // 3. Wasm32 Pass 2 DCE drops unread static literal AND unread pure struct const sentinels
+  let wasm_bytes = emit_wasm_from_ssa_units_opts([wasm_ssa], false, fn(_s : String) -> Unit { () })
+  let has_ascii = fn(needle : String) -> Bool {
+    let n = wasm_bytes.length()
+    let m = needle.length()
+    let mut i = 0
+    while i + m <= n {
+      let mut j = 0
+      while j < m && wasm_bytes[i + j].to_int() == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+      i = i + 1
+    }
+    false
+  }
+  assert_true(!has_ascii("DEAD_LITERAL_SENTINEL_9911"), "dead static literal leaked into wasm")
+  assert_true(!has_ascii("DEAD_PURE_STRUCT_SENTINEL_8822"), "dead pure const leaked into wasm")
+  assert_true(has_ascii("LIVE_LIT"), "live literal missing from wasm")
 }
