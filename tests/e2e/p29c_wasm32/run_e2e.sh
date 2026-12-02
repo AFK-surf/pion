@@ -9527,6 +9527,69 @@ pub extern "C" fn pion_plugin_free(p : Int) -> Unit = "pion_plugin_free" { let _
 EOF
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/user_override.pion" -o "$P3_DIR/user_override.wasm"
 
+# R2 regression 1 (P1-1): explicit #wasm_import binding on pion_ptr_alloc/pion_ptr_free must be honored by BOTH pion_plugin_alloc/free and direct user calls in dev & release
+cat > "$P3_DIR/custom_alloc_bind.pion" <<'EOF'
+#wasm_import("host", "my_alloc")
+extern "C" fn host_alloc(n : Int64) -> Int64 = "pion_ptr_alloc"
+
+#wasm_import("host", "my_free")
+extern "C" fn host_free(p : Int64) -> Unit = "pion_ptr_free"
+
+pub extern "C" fn call_direct(n : Int64) -> Int64 = "call_direct" {
+  let p = host_alloc(n)
+  host_free(p)
+  p
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_dev.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_rel.wasm"
+
+# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v3" must NOT drop pion_rt.__pion_rt_abi_v3 handshake
+cat > "$P3_DIR/abi_sym_collision.pion" <<'EOF'
+#wasm_import("host", "abi_hook")
+extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v3"
+
+pub extern "C" fn ping() -> Int = "ping" {
+  abi_hook()
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc "$P3_DIR/abi_sym_collision.pion" -o "$P3_DIR/abi_sym_collision.wasm"
+
+# R2 regression 3 (P1-3, P2-1, P2-3): invalid ABI conflicts, wrong-sig overrides, and non-UTF-8 import names MUST fail build
+cat > "$P3_DIR/bad_sig_conflict.pion" <<'EOF'
+#wasm_import("host", "dup")
+extern "C" fn d1(x : Int) -> Int = "dup_c"
+#wasm_import("host", "dup")
+extern "C" fn d2(x : Double) -> Double = "dup_c"
+pub extern "C" fn run(x : Int) -> Int = "run" { d1(x) + d2(1.0).to_int() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_sig_conflict.pion" -o "$P3_DIR/bad1.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: conflicting #wasm_import ABI signatures should have failed build" >&2
+  exit 1
+fi
+
+cat > "$P3_DIR/bad_plugin_override.pion" <<'EOF'
+pub extern "C" fn pion_plugin_alloc() -> Double = "pion_plugin_alloc" { 1.5 }
+EOF
+set +e
+BAD2_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/bad_plugin_override.pion" -o "$P3_DIR/bad2.wasm" 2>&1)
+BAD2_RC=$?
+set -e
+if [ "$BAD2_RC" -ne 1 ] || ! printf '%s' "$BAD2_OUT" | grep -q "pion_plugin_alloc"; then
+  echo "FAIL [Wave P3]: wrong-signature pion_plugin_alloc override should fail cleanly with exit 1 (got rc=$BAD2_RC out=$BAD2_OUT)" >&2
+  exit 1
+fi
+
+cat > "$P3_DIR/bad_utf8_import.pion" <<'EOF'
+#wasm_import("\xff", "f")
+extern "C" fn bad_f() -> Unit
+pub extern "C" fn run() -> Unit = "run" { bad_f() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_utf8_import.pion" -o "$P3_DIR/bad3.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: non-UTF-8 #wasm_import module name should have failed build" >&2
+  exit 1
+fi
+
 node --input-type=module -e '
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -9534,7 +9597,8 @@ import { pathToFileURL } from "node:url";
 
 const [
   wsDevP, wsRelP, wsDefP, wsNoMainP, wsEntryP, wsProfP,
-  sfDefP, sfNoMainP, sfTrapP, sfNoMainTrapP, sfPlugP, userOvP, rtPath
+  sfDefP, sfNoMainP, sfTrapP, sfNoMainTrapP, sfPlugP, userOvP,
+  customAllocDevP, customAllocRelP, abiColP, rtPath
 ] = process.argv.slice(1);
 
 function assert(cond, msg) {
@@ -9579,9 +9643,10 @@ for (const [label, wp, isDev] of [["ws_dev", wsDevP, true], ["ws_rel", wsRelP, f
   try { e.pion_plugin_alloc(0x7FFFFFF0); } catch (_) { overflowTrapped = true; }
   assert(overflowTrapped, `${label} alloc(0x7FFFFFF0) must trap`);
 
-  // Round-trip host<->plugin buffer ownership & zero memory leak over 1000 rounds
-  const memBefore = e.memory.buffer.byteLength;
-  for (let r = 0; r < 1000; r++) {
+  // Round-trip host<->plugin buffer ownership & exact 0-byte steady-state growth over 1000 rounds
+  let memWarm = 0;
+  for (let r = 0; r < 1010; r++) {
+    if (r === 10) memWarm = e.memory.buffer.byteLength;
     const payload = `msg-${r}`;
     const pbytes = Buffer.from(payload, "utf8");
     const inPtr = e.pion_plugin_alloc(pbytes.length);
@@ -9593,7 +9658,7 @@ for (const [label, wp, isDev] of [["ws_dev", wsDevP, true], ["ws_rel", wsRelP, f
     const outLen = dv.getInt32(outPtr, true);
     const outStr = Buffer.from(new Uint8Array(e.memory.buffer, outPtr + 4, outLen)).toString("utf8");
     e.pion_plugin_free(outPtr);
-    if (r === 0 || r === 999) {
+    if (r === 0 || r === 1009) {
       const inner = `dep-42/p3:dep-42:${payload}`;
       const wantHex = crypto.createHash("sha256").update(inner).digest("hex").slice(0, 8);
       const wantOut = `${inner}#${wantHex}`;
@@ -9601,8 +9666,8 @@ for (const [label, wp, isDev] of [["ws_dev", wsDevP, true], ["ws_rel", wsRelP, f
     }
   }
   const memAfter = e.memory.buffer.byteLength;
-  assert(logs.length === 1000 && logs[0] === 5 && logs[999] === 7, `${label} host.log_u32 calls mismatch`);
-  assert(memAfter - memBefore <= 256 * 1024, `${label} memory leaked across 1000 plugin rounds: ${memBefore} -> ${memAfter}`);
+  assert(logs.length === 1010 && logs[0] === 5 && logs[1009] === 8, `${label} host.log_u32 calls mismatch`);
+  assert(memAfter === memWarm, `${label} steady-state memory grew across 1000 plugin rounds: ${memWarm} -> ${memAfter}`);
 
   // Custom #wasm_import("env") + #wasm_import("host", "sin") + c_fn_ptr on address-taken-only import
   assert(e.test_env_and_sin(6, 7, 3.0) === 72, `${label} env_mul + custom sin mismatch`);
@@ -9703,7 +9768,43 @@ const outP = Number(profInst.exports.transform(BigInt(p), 4));
 assert(outP > 0, "profiled transform returned 0");
 profInst.exports.pion_plugin_free(outP);
 
-console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports): OK");
-' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$PION_WASM_RT"
+// F. R2 regression (P1-1): explicit #wasm_import on pion_ptr_alloc / pion_ptr_free honored by BOTH pion_plugin_alloc/free and user calls
+for (const [label, wp] of [["custom_alloc_dev", customAllocDevP], ["custom_alloc_rel", customAllocRelP]]) {
+  const bytes = fs.readFileSync(wp);
+  assert(WebAssembly.validate(bytes), `${label} invalid wasm`);
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod).map((x) => `${x.module}.${x.name}`).sort();
+  assert(JSON.stringify(imps) === JSON.stringify(["host.my_alloc", "host.my_free"]), `${label} imports mismatch: ${JSON.stringify(imps)}`);
+  let allocCalls = 0;
+  let freeCalls = 0;
+  const inst = new WebAssembly.Instance(mod, {
+    host: {
+      my_alloc: (_n) => { allocCalls++; return 1024n; },
+      my_free: (p) => { if (p === 1024n) freeCalls++; },
+    },
+  });
+  assert(inst.exports.pion_plugin_alloc(16) === 1024, `${label} pion_plugin_alloc did not call host.my_alloc`);
+  inst.exports.pion_plugin_free(1024);
+  assert(inst.exports.call_direct(16n) === 1024n, `${label} call_direct did not call host.my_alloc`);
+  assert(allocCalls === 2 && freeCalls === 2, `${label} host counts mismatch: alloc=${allocCalls} free=${freeCalls}`);
+}
+
+// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v3" keeps pion_rt.__pion_rt_abi_v3 handshake intact
+const abiColBytes = fs.readFileSync(abiColP);
+assert(WebAssembly.validate(abiColBytes), "abi_sym_collision invalid wasm");
+const abiColMod = new WebAssembly.Module(abiColBytes);
+const abiColImps = WebAssembly.Module.imports(abiColMod).map((x) => `${x.module}.${x.name}`);
+assert(abiColImps.includes("host.abi_hook"), "abi_sym_collision missing host.abi_hook");
+assert(abiColImps.includes("pion_rt.__pion_rt_abi_v3"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v3");
+const rt2 = createPionRuntime({});
+const abiColInst = new WebAssembly.Instance(abiColMod, {
+  ...rt2.imports,
+  host: { abi_hook: () => 42 },
+});
+rt2.bindExports(abiColInst.exports);
+assert(abiColInst.exports.ping() === 42, "abi_sym_collision ping mismatch");
+
+console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2): OK");
+' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$PION_WASM_RT"
 
 echo "p29c_wasm32 E2E: OK"

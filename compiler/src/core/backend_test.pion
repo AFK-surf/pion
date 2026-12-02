@@ -26322,13 +26322,16 @@ test "wasm32 wave P3: --wasm-trap-panic, --wasm-plugin, and #wasm_import" {
     "#wasm_import(\"host\")\nextern \"C\" fn bodied() -> Int { 1 }\n",
     "#wasm_import(\"host\")\nextern \"C\" fn variadic(x : Int, ...) -> Int\n",
     "#wasm_import(\"host\")\n#wasm_import(\"env\")\nextern \"C\" fn dup() -> Unit\n",
+    "#wasm_import(\"\\xff\", \"f\")\nextern \"C\" fn bad_utf8_mod() -> Unit\n",
+    "#wasm_import(\"host\", \"\\xff\")\nextern \"C\" fn bad_utf8_field() -> Unit\n",
+    "#wasm_import(\"host\")\nextern \"C\" fn bad_utf8_csym() -> Unit = \"\\xff\"\n",
   ]
   for bc in bad_cases {
     let pr = parse_source("bad_wi.pion", bc)
     assert_true(pr.diagnostics.length() > 0, "expected parse error for: " + bc)
   }
 
-  // Conflicting #wasm_import bindings on same C symbol -> E_WASM_IMPORT_CONFLICT
+  // Conflicting #wasm_import bindings on same C symbol (different target OR different ABI sig) -> E_WASM_IMPORT_CONFLICT
   let conflict_src =
   #|#wasm_import("host", "a")
   #|extern "C" fn f1(x : Int) -> Int = "same_c"
@@ -26344,6 +26347,22 @@ test "wasm32 wave P3: --wasm-trap-panic, --wasm-plugin, and #wasm_import" {
     }
   }
   assert_true(saw_conflict, "expected E_WASM_IMPORT_CONFLICT for mismatched bindings on same C symbol")
+
+  let sig_conflict_src =
+  #|#wasm_import("host", "same_f")
+  #|extern "C" fn g1(x : Int) -> Int = "same_sig_c"
+  #|#wasm_import("host", "same_f")
+  #|extern "C" fn g2(x : Double) -> Double = "same_sig_c"
+  let scpr = parse_source("sig_conflict_wi.pion", sig_conflict_src)
+  assert_eq(scpr.diagnostics.length(), 0)
+  let sctc = check_package(Package::{ name: "scwi", files: [scpr.file] })
+  let mut saw_sig_conflict = false
+  for d in sctc.diagnostics {
+    if d.code == "E_WASM_IMPORT_CONFLICT" {
+      saw_sig_conflict = true
+    }
+  }
+  assert_true(saw_sig_conflict, "expected E_WASM_IMPORT_CONFLICT for mismatched ABI signatures on same C symbol")
 
   // 2. #wasm_import persists in .pionsig & .pionstub, and produces 0-byte diff on native QBE SSA
   let wi_src =
@@ -26392,12 +26411,61 @@ test "wasm32 wave P3: --wasm-trap-panic, --wasm-plugin, and #wasm_import" {
   let sig_txt = emit_pionsig(pkg_wi)
   assert_true(sig_txt.contains("#wasm_import(\"host\", \"log_i32\")"), "expected #wasm_import in .pionsig")
   assert_true(sig_txt.contains("#wasm_import(\"env\")"), "expected 1-arg #wasm_import in .pionsig")
+  // Real .pionsig round-trip via parse_pionsig (verifying kind, name, and signature)
+  match parse_pionsig(sig_txt) {
+    Ok(psig) => {
+      let mut found_log = false
+      let mut found_add = false
+      let mut found_cb = false
+      for ent in psig.entries {
+        if ent.kind == "extern_fn" && ent.name == "host_log" && ent.signature.contains("#wasm_import(\"host\", \"log_i32\")") {
+          found_log = true
+        }
+        if ent.kind == "extern_fn" && ent.name == "env_add" && ent.signature.contains("#wasm_import(\"env\")") {
+          found_add = true
+        }
+        if ent.kind == "extern_fn" && ent.name == "host_cb" && ent.signature.contains("#wasm_import(\"host\", \"cb_only\")") {
+          found_cb = true
+        }
+      }
+      assert_true(found_log && found_add && found_cb, "parse_pionsig round-trip missed extern_fn entries")
+    }
+    Err(msg) => assert_true(false, "parse_pionsig failed on #wasm_import: " + msg)
+  }
   let chk_wi = check_package_full(pkg_wi)
   assert_true(chk_wi.diagnostics.length() == 0, "chk_wi check diags=" + chk_wi.diagnostics.length().to_string())
   let stub_txt = emit_pion_stub(pkg_wi)
   assert_true(stub_txt.contains("#wasm_import(\"host\", \"log_i32\")"), "expected #wasm_import in .pionstub")
   let pr_stub = parse_source("wipkg.pionstub", stub_txt)
   assert_true(pr_stub.diagnostics.length() == 0, "pr_stub parse diags=" + pr_stub.diagnostics.length().to_string())
+
+  // Control characters & tricky punctuation in #wasm_import round-trip through BOTH .pionsig AND .pionstub!
+  let ctrl_src = "#wasm_import(\"h \\\"a)b\\\"\", \"f\\x01g\")\npub extern \"C\" fn ctrl_imp(x : Int) -> Int = \"c_ctrl\"\n"
+  let pr_ctrl = parse_source("ctrl_wi.pion", ctrl_src)
+  assert_true(pr_ctrl.diagnostics.length() == 0, "ctrl_wi parse failed")
+  let pkg_ctrl = Package::{ name: "ctrlpkg", files: [pr_ctrl.file] }
+  let ctrl_sig = emit_pionsig(pkg_ctrl)
+  match parse_pionsig(ctrl_sig) {
+    Ok(psig) => {
+      assert_eq(psig.entries.length(), 1)
+      assert_eq(psig.entries[0].kind, "extern_fn")
+      assert_eq(psig.entries[0].name, "ctrl_imp")
+    }
+    Err(msg) => assert_true(false, "parse_pionsig failed on tricky #wasm_import: " + msg)
+  }
+  let ctrl_stub = emit_pion_stub(pkg_ctrl)
+  assert_true(ctrl_stub.length() > 0, "emit_pion_stub must not degrade to empty string on control char")
+  let pr_ctrl_stub = parse_source("ctrlpkg.pionstub", ctrl_stub)
+  assert_true(pr_ctrl_stub.diagnostics.length() == 0, "ctrl_stub parse failed")
+  assert_eq(pr_ctrl_stub.file.decls.length(), 1)
+  match pr_ctrl_stub.file.decls[0] {
+    DExternFn(ed) => {
+      assert_eq(ed.wasm_import_mod, "h \"a)b\"")
+      assert_eq(ed.wasm_import_name.length(), 3)
+      assert_eq(ed.wasm_import_name.code_unit_at(1), 1)
+    }
+    _ => assert_true(false, "expected DExternFn in ctrl_stub")
+  }
 
   // Native QBE SSA must be byte-identical with or without #wasm_import
   let nat_wi = emit_qbe_package_with_tc_target(pkg_wi, chk_wi.tc, false, "amd64_sysv").ssa
