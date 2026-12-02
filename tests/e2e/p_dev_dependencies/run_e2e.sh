@@ -15,8 +15,15 @@
 #      `test --locked --offline` resolves them from the lock.
 #   6. A name in both `[dependencies]` and `[dev-dependencies]` is rejected.
 #   7. `pionc add --dev` / `update` / `remove` edit `[dev-dependencies]` in place,
-#      `pionc lint` and `pionc test --deps` see the dev-dependencies of the
-#      packages whose tests they compile.
+#      `pionc lint`, `pionc test --deps` and `pionc test -p <dep>` see the
+#      dev-dependencies of the packages whose tests they compile.
+#   8. Production files never reach a dev-dependency under `pionc test` either:
+#      not through an alias a test file imported, nor through a package only a
+#      dev-dependency depends on.
+#   9. A dev-dependency's own `[dev-dependencies]` are never resolved, and a
+#      package reached only through a dev edge is never tested by `--deps`.
+#  10. Multi-member workspace: m1's dev-dependency never leaks into m2 (m2 -> m1):
+#      m2 cannot import it and m2's test binary does not link it.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -44,7 +51,7 @@ run_fail() { # run_fail <cmd...>: the command must fail; prints stdout+stderr
 }
 
 W="$TMP/w"
-mkdir -p "$W/core_lib/src" "$W/helper_test_only/src" "$W/app/src" "$W/host/src"
+mkdir -p "$W/core_lib/src" "$W/deep_fix/src" "$W/helper_test_only/src" "$W/app/src" "$W/host/src"
 
 cat > "$W/core_lib/pion.toml" <<'EOF'
 [package]
@@ -64,14 +71,34 @@ version = "0.1.0"
 
 [dependencies]
 core_lib = { path = "../core_lib" }
+deep_fix = { path = "../deep_fix" }
+
+# Never resolved: only dev-dependencies of production-reachable local packages are.
+[dev-dependencies]
+missing_helper_dev = { path = "../does_not_exist" }
 EOF
 cat > "$W/helper_test_only/src/lib.pion" <<'EOF'
 import "core_lib"
+import "deep_fix"
 
 pub fn dev_only_fixture_marker_fn() -> Int {
-  core_lib::base() + 2
+  core_lib::base() + deep_fix::two()
 }
 EOF
+# Would fail if `--deps` ever tested a package reached only through a dev edge.
+cat > "$W/helper_test_only/src/lib_test.pion" <<'EOF'
+import "missing_helper_dev"
+
+test "never run" {
+  panic("helper_test_only must not be tested")
+}
+EOF
+cat > "$W/deep_fix/pion.toml" <<'EOF'
+[package]
+name = "deep_fix"
+version = "0.1.0"
+EOF
+printf 'pub fn two() -> Int {\n  2\n}\n' > "$W/deep_fix/src/lib.pion"
 
 # Git dev-dependency: a bare repo served over file://.
 mkdir -p "$TMP/src/gitfix/src"
@@ -203,11 +230,30 @@ printf '%s' "$OUT" | grep -q 'E_DEV_DEPENDENCY_IMPORT' || fail "test: expected E
 printf '%s' "$OUT" | grep -q 'main.pion' || fail "test: error should point at main.pion: $OUT"
 cp "$TMP/main.pion.bak" "$W/app/src/main.pion"
 
+# --- 8. no leak through an alias imported by a test file or a dev-only transitive
+# Leak B: main.pion uses `helper_test_only::` without importing it (main_test.pion does).
+sed 's/core_lib::base() + 2/helper_test_only::dev_only_fixture_marker_fn()/' "$TMP/main.pion.bak" > "$W/app/src/main.pion"
+grep -q 'helper_test_only::' "$W/app/src/main.pion" || fail "leak B fixture edit"
+OUT=$(run_fail "$PIONC" test --json "$W/app")
+printf '%s' "$OUT" | grep -q 'main.pion' || fail "leak B: error should point at main.pion: $OUT"
+OUT=$(run_fail "$PIONC" lint --json "$W/app")
+printf '%s' "$OUT" | grep -q 'main.pion' || fail "leak B (lint): error should point at main.pion: $OUT"
+# Leak A: main.pion imports `deep_fix`, a production dependency of the dev-dependency only.
+{ printf 'import "deep_fix"\n\n'; sed 's/core_lib::base() + 2/core_lib::base() + deep_fix::two()/' "$TMP/main.pion.bak"; } > "$W/app/src/main.pion"
+OUT=$(run_fail "$PIONC" test --json "$W/app")
+printf '%s' "$OUT" | grep -q 'E_UNKNOWN_PACKAGE' || fail "leak A: expected E_UNKNOWN_PACKAGE: $OUT"
+printf '%s' "$OUT" | grep -q 'deep_fix' || fail "leak A: error should name deep_fix: $OUT"
+OUT=$(run_fail "$PIONC" lint --json "$W/app")
+printf '%s' "$OUT" | grep -q 'deep_fix' || fail "leak A (lint): $OUT"
+cp "$TMP/main.pion.bak" "$W/app/src/main.pion"
+
 # --- 7. add --dev / update / remove, lint, test --deps ------------------------
 OUT=$("$PIONC" lint --json "$W/app" 2>&1) || fail "pionc lint app: $OUT"
 if printf '%s' "$OUT" | grep -q 'E_UNKNOWN_PACKAGE\|E_DEV_DEPENDENCY_IMPORT'; then fail "lint: $OUT"; fi
 OUT=$("$PIONC" test --json --deps "$W/host") || fail "pionc test --deps host: $OUT"
 printf '%s' "$OUT" | grep -q '"passed":2' || fail "test --deps host should run app's test too: $OUT"
+OUT=$("$PIONC" test --json -p app "$W/host") || fail "pionc test -p app host: $OUT"
+printf '%s' "$OUT" | grep -q '"passed":1' || fail "test -p app host should run app's test: $OUT"
 OUT=$(run_fail "$PIONC" add --json core_lib --dev --path ../core_lib "$W/app")
 printf '%s' "$OUT" | grep -q 'already in \[dependencies\]' || fail "add --dev of a [dependencies] entry: $OUT"
 OUT=$("$PIONC" add --json --dev gitfix --git "$GIT_URL" --branch main "$W/app") || fail "add --dev git: $OUT"
@@ -274,6 +320,74 @@ printf '%s' "$OUT" | grep -q '"passed":1' || fail "workspace test did not pass: 
 mv "$WS/tools/fixture" "$TMP/fixture_moved"
 "$PIONC" check "$WS" >/dev/null || fail "workspace check loaded a dev-dependency"
 mv "$TMP/fixture_moved" "$WS/tools/fixture"
+
+# --- 10. m2 -> m1 (m1 has the dev-dependency): nothing leaks into m2 ---------
+mkdir -p "$WS/members/m2/src"
+cat > "$WS/members/m2/pion.toml" <<'EOF'
+[package]
+name = "m2"
+version = "0.1.0"
+
+[dependencies]
+m1 = { path = "../m1" }
+EOF
+cat > "$WS/members/m2/src/lib.pion" <<'EOF'
+import "m1"
+
+pub fn m2_unique_marker_fn() -> Int {
+  m1::one() + 1
+}
+EOF
+cat > "$WS/members/m2/src/lib_test.pion" <<'EOF'
+test "m2 test" {
+  if m2_unique_marker_fn() != 2 {
+    panic("m2")
+  }
+}
+EOF
+rm -rf "$PION_CACHE_DIR/testbin" "$PION_CACHE_DIR/testmeta"
+OUT=$("$PIONC" test --json "$WS") || fail "workspace m1+m2 test: $OUT"
+printf '%s' "$OUT" | grep -q '"passed":2' || fail "workspace m1+m2 did not pass 2 tests: $OUT"
+"$PIONC" lint --json "$WS" >/dev/null 2>&1 || fail "workspace m1+m2 lint: $("$PIONC" lint --json "$WS" 2>&1)"
+# Exactly two test binaries (m1, m2); only m1's links fixture::seven, and m2's
+# test object neither defines nor references it.
+FOUND_M2=0
+N_BIN=0
+N_SEVEN=0
+for B in "$PION_CACHE_DIR"/testbin/*; do
+  [ -f "$B" ] || continue
+  BSYMS=$(nm "$B" 2>/dev/null) || continue
+  case "$B" in
+    *.o)
+      if printf '%s' "$BSYMS" | grep -q 'T .*m2_unique_marker_fn'; then
+        FOUND_M2=1
+        if printf '%s' "$BSYMS" | grep -q 'fixture.*seven'; then
+          fail "m2's test object references m1's dev-dependency fixture"
+        fi
+      fi
+      ;;
+    *)
+      [ -x "$B" ] || continue
+      N_BIN=$((N_BIN + 1))
+      if printf '%s' "$BSYMS" | grep -q 'fixture.*seven'; then N_SEVEN=$((N_SEVEN + 1)); fi
+      ;;
+  esac
+done
+[ "$FOUND_M2" = 1 ] || fail "positive control: m2's test object not found in testbin"
+[ "$N_BIN" = 2 ] || fail "expected 2 test binaries (m1, m2), found $N_BIN"
+[ "$N_SEVEN" = 1 ] || fail "fixture::seven linked into $N_SEVEN test binaries (only m1's may link it)"
+cat > "$WS/members/m2/src/lib_test.pion" <<'EOF'
+import "fixture"
+
+test "m2 test" {
+  if m2_unique_marker_fn() + fixture::seven() != 9 {
+    panic("m2")
+  }
+}
+EOF
+OUT=$(run_fail "$PIONC" test --json "$WS")
+printf '%s' "$OUT" | grep -q 'E_UNKNOWN_PACKAGE' || fail "m2 test file importing m1's dev-dependency: $OUT"
+printf '%s' "$OUT" | grep -q 'lib_test.pion' || fail "m2: error should point at its test file: $OUT"
 
 # --- a dev-dependency depending back on the tested package is a cycle ---------
 mkdir -p "$TMP/cyc/a/src" "$TMP/cyc/b/src"
