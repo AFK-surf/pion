@@ -2096,4 +2096,22 @@ if [ "$MISS_SIB_RC" -eq 0 ] || \
 fi
 echo "19. Virtual ws root add guard + inward/outward symlink member add + symlinked add --path + missing sibling guard -> OK"
 
+# 20. Legacy pre-upgrade writable git checkout is repaired once in-place (even under --locked --offline)
+LEG_CO="$PION_CACHE_DIR/git/checkouts/$REV_V1"
+LEG_RO="$LEG_CO.ro"
+LEG_FILE="$LEG_CO/packages/json/src/lib.pion"
+if [ ! -f "$LEG_RO" ] || [ ! -f "$LEG_FILE" ]; then
+  echo "FAIL: expected sealed checkout $LEG_CO and marker $LEG_RO" >&2
+  exit 1
+fi
+rm -f "$LEG_RO"
+chmod 0644 "$LEG_FILE"
+"$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" >/dev/null
+if [ ! -f "$LEG_RO" ] || [ -w "$LEG_FILE" ]; then
+  echo "FAIL: legacy writable checkout was not re-sealed under fetch --locked --offline!" >&2
+  ls -la "$LEG_CO" "$LEG_FILE" >&2 || true
+  exit 1
+fi
+echo "20. Legacy writable git checkout repair under fetch --locked --offline -> OK"
+
 echo "PASS: wave_j4b_pkg_alias"

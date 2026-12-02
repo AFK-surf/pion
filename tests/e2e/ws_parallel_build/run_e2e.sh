@@ -1546,6 +1546,49 @@ if [ "$(uname -s)" = "Darwin" ]; then
   env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
     "$PIONC" build --release --jobs 2 -o "$TMP_DIR/mac_nodir_2" "$WS_QOV_LL/app"
   assert_cas_parity "D.4-macos-nodir-deploy-target-libpath" "$CAS_MAC_N1" "$CAS_MAC_N2"
+
+  # R2 P1: `--emit-obj` (direct QBE) vs `--emit-asm --emit-obj` (assembler) must use distinct CAS keys
+  # and cross hot-hit into the assembler CAS must still emit the direct QBE object byte-for-byte.
+  MAC_SF="$TMP_DIR/mac_obj_mode.pion"
+  cat > "$MAC_SF" <<'EOF'
+pub fn main() -> Int { 42 }
+EOF
+  CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
+  CAS_MAC_OBJ_ASM="$TMP_DIR/cas_mac_obj_asm"
+  mkdir -p "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_DIR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_dir.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-asm "$TMP_DIR/mac_asm.s" --emit-obj "$TMP_DIR/mac_asm.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_cross.o" "$MAC_SF"
+  python3 - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
+import glob, hashlib, os, sys
+c_dir, c_asm, o_dir, o_cross = sys.argv[1:5]
+k_dir = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_dir, "obj", "*.o")))
+k_asm = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_asm, "obj", "*.o")))
+if len(k_dir) != 1 or len(k_asm) != 2 or k_dir[0] not in k_asm:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cas-key]: expected 1 direct key and 2 distinct keys in shared CAS, got dir={k_dir} asm={k_asm}")
+h_dir = hashlib.sha256(open(o_dir, "rb").read()).hexdigest()
+h_cross = hashlib.sha256(open(o_cross, "rb").read()).hexdigest()
+if h_dir != h_cross:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cross-hit]: {h_dir} != {h_cross}")
+PY
+
+  # R2 P2: MACOSX_DEPLOYMENT_TARGET < 11.0 clamps uniformly to 11.0 on arm64_apple across QBE and cc1as/cc.
+  CAS_MAC_FLOOR="$TMP_DIR/cas_mac_floor"
+  mkdir -p "$CAS_MAC_FLOOR"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_qbe.o" "$MAC_SF"
+  env PION_NO_DIRECT_OBJ=1 MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_as.o" "$MAC_SF"
+  for obj in "$TMP_DIR/mac_floor_qbe.o" "$TMP_DIR/mac_floor_as.o"; do
+    if ! otool -l "$obj" | grep -q "minos 11.0"; then
+      echo "FAIL [D.4-macos-arm64-floor]: expected minos 11.0 in $obj" >&2
+      otool -l "$obj" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 

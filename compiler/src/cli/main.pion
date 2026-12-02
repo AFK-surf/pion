@@ -103,16 +103,66 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
 }
 
 ///|
+/// Normalizes a macOS version string (`"13"`, `"13.0"`, `"13.5.1"`, `"10.15"`) into
+/// `major.minor` for `arm64_apple`, clamping below Apple Silicon's `11.0` floor so
+/// `qbe --obj --macos-ver`, `clang -cc1as`, `cc -mmacosx-version-min`, and `ld` agree.
+fn drv_normalize_arm64_macos_ver(raw : String) -> String {
+  let s = drv_trim_ws(raw)
+  let n = s.length()
+  let mut i = 0
+  let mut major = 0
+  let mut has_major = false
+  while i < n {
+    let c = str_code_at(s, i)
+    if c >= 48 && c <= 57 {
+      has_major = true
+      if major < 1000 {
+        major = major * 10 + (c - 48)
+      }
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if !has_major {
+    return "15.0"
+  }
+  if major < 11 {
+    return "11.0"
+  }
+  let mut minor_str = "0"
+  if i < n && str_code_at(s, i) == 46 {
+    let msb = StringBuilder()
+    let mut j = i + 1
+    while j < n {
+      let c = str_code_at(s, j)
+      if c >= 48 && c <= 57 {
+        msb.write_char(c.unsafe_to_char())
+        j = j + 1
+      } else {
+        break
+      }
+    }
+    let m = msb.to_string()
+    if m.length() > 0 {
+      minor_str = m
+    }
+  }
+  major.to_string() + "." + minor_str
+}
+
+///|
 /// Effective macOS deployment version for `arm64_apple`: honors `MACOSX_DEPLOYMENT_TARGET`
-/// when set, else host `SystemVersion.plist`, else `"15.0"`. Independent of `CC` and
-/// `LIBRARY_PATH` so `qbe --obj --macos-ver`, `clang -cc1as`, and `cc -c` stay aligned.
+/// when set, else host `SystemVersion.plist`, else `"15.0"`, normalized to `major.minor`
+/// and clamped at ARM64's `11.0` floor. Independent of `CC` and `LIBRARY_PATH` so
+/// `qbe --obj --macos-ver`, `clang -cc1as`, `cc -c`, and `ld` stay aligned.
 fn drv_detect_macos_ver(world : World) -> String {
   let env_ver = drv_trim_ws(drv_env_str(world, "MACOSX_DEPLOYMENT_TARGET"))
   if env_ver.length() > 0 {
-    return env_ver
+    return drv_normalize_arm64_macos_ver(env_ver)
   }
   match fs_read(world, "/System/Library/CoreServices/SystemVersion.plist") {
-    Ok(txt) => drv_parse_macos_ver_from_plist(txt)
+    Ok(txt) => drv_normalize_arm64_macos_ver(drv_parse_macos_ver_from_plist(txt))
     Err(_) => "15.0"
   }
 }
@@ -3714,6 +3764,7 @@ fn drv_compute_compiler_fp(
   rt_lib : String,
   qbe_target : String,
   sysroot : String,
+  use_direct_obj : Bool,
 ) -> String {
   let qsz = fs_size(world, qbe_bin)
   let rsz = fs_size(world, rt_lib)
@@ -3747,7 +3798,7 @@ fn drv_compute_compiler_fp(
   } else {
     ""
   }
-  let no_dir_tag = if drv_env_str(world, "PION_NO_DIRECT_OBJ") == "1" {
+  let no_dir_tag = if !use_direct_obj {
     let sdk_tag = if qbe_target == "arm64_apple" && drv_env_str(world, "CC").length() > 0 {
       "|sdk:" + drv_env_str(world, "SDKROOT")
     } else {
@@ -4954,6 +5005,46 @@ fn drv_git_fetch_once(
 }
 
 ///|
+fn drv_git_make_tree_readonly(world : World, dir : String) -> Result[Unit, String] {
+  if c_cli_is_windows() != 0 {
+    if !drv_set_tree_readonly_native(world, dir) {
+      return Err("failed to mark git checkout read-only: " + dir)
+    }
+    Ok(())
+  } else {
+    match proc_exec_capture(world, ["find", dir, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"]) {
+      Ok(_) => Ok(())
+      Err(e) => Err("failed to mark git checkout read-only: " + e)
+    }
+  }
+}
+
+///|
+/// Ensures an existing checkout directory is sealed (`.git` removed, files read-only)
+/// and recorded via an adjacent `<rev>.ro` marker so normal hot hits take a single stat
+/// while pre-upgrade writable checkouts are repaired once in-place (even under `--offline`).
+fn drv_git_ensure_co_sealed(world : World, co : String) -> Result[Unit, String] {
+  let marker = co + ".ro"
+  if fs_exists(world, marker) {
+    return Ok(())
+  }
+  if fs_exists(world, co + "/.git") {
+    drv_rm_rf(world, co + "/.git")
+    if fs_exists(world, co + "/.git") {
+      return Err("failed to remove .git metadata from legacy git checkout " + co)
+    }
+  }
+  match drv_git_make_tree_readonly(world, co) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  if !drv_write_cas_text_atomic(world, marker, "1\n") {
+    return Err("failed to seal git checkout marker " + marker)
+  }
+  Ok(())
+}
+
+///|
 /// Materializes `rev` once into the shared `checkouts/<rev>` tree (files made
 /// read-only, no `.git`), atomically via rename.
 fn drv_git_checkout(
@@ -4967,7 +5058,10 @@ fn drv_git_checkout(
   }
   let co = ctx.git_root + "/checkouts/" + rev
   if fs_is_dir(world, co) {
-    return Ok(co)
+    match drv_git_ensure_co_sealed(world, co) {
+      Err(e) => return Err(e)
+      Ok(_) => return Ok(co)
+    }
   }
   let _ = fs_mkdir_p(world, ctx.git_root + "/checkouts")
   let tmp = co + ".tmp." + drv_tmp_tag(world, co)
@@ -4990,26 +5084,25 @@ fn drv_git_checkout(
     drv_rm_rf(world, tmp)
     return Err("failed to remove .git metadata from git checkout " + tmp)
   }
-  if c_cli_is_windows() != 0 {
-    if !drv_set_tree_readonly_native(world, tmp) {
+  match drv_git_make_tree_readonly(world, tmp) {
+    Err(e) => {
       drv_rm_rf(world, tmp)
-      return Err("failed to mark git checkout read-only: " + tmp)
+      return Err(e)
     }
-  } else {
-    match proc_exec_capture(world, ["find", tmp, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"]) {
-      Ok(_) => ()
-      Err(e) => {
-        drv_rm_rf(world, tmp)
-        return Err("failed to mark git checkout read-only: " + e)
-      }
-    }
+    Ok(_) => ()
   }
   if !fs_rename(world, tmp, co) {
     drv_rm_rf(world, tmp)
     if !fs_is_dir(world, co) {
       return Err("failed to move git checkout into " + co)
     }
-    return Ok(co)
+    match drv_git_ensure_co_sealed(world, co) {
+      Err(e) => return Err(e)
+      Ok(_) => return Ok(co)
+    }
+  }
+  if !drv_write_cas_text_atomic(world, co + ".ro", "1\n") {
+    return Err("failed to seal git checkout marker " + co + ".ro")
   }
   Ok(co)
 }
@@ -5061,9 +5154,14 @@ fn drv_git_dep_dir(
       "git dependency `" + dep.name + "`: locked rev `" + rev + "` is not a full hex commit id",
     )
   }
-  let co_ready = rev.length() > 0 &&
-    fs_is_dir(world, ctx.git_root + "/checkouts/" + rev)
-  if !co_ready {
+  let co_path = ctx.git_root + "/checkouts/" + rev
+  let co_ready = rev.length() > 0 && fs_is_dir(world, co_path)
+  if co_ready {
+    match drv_git_ensure_co_sealed(world, co_path) {
+      Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+      Ok(_) => ()
+    }
+  } else {
     if rev.length() > 0 {
       // Locked, but this machine has no checkout yet: make sure the commit is local.
       let mut have = fs_is_dir(world, repo) && drv_git_has_commit(world, repo, rev)
@@ -13789,9 +13887,9 @@ fn drv_build_nodes_objects_entry(
     Err(e) => return Err(e)
     Ok(p) => p
   }
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot)
-  let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj)
+  let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
     apple_tools.macos_ver
   } else {
@@ -14958,10 +15056,10 @@ fn drv_build_targets(
       Ok(p) => p
     }
   }
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib_fp, qbe_target, sysroot)
+  let direct_obj = drv_direct_obj_target(world, qbe_target) && emit_asm_path == ""
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj)
   let fp_pre = drv_prefix16(compiler_fp)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let direct_obj = drv_direct_obj_target(world, qbe_target) && emit_asm_path == ""
   let link_opts = drv_link_opts_from_libs(cli_libs)
   let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
     apple_tools.macos_ver
@@ -17179,9 +17277,9 @@ fn drv_exec_test_jobs(
       }
       Ok(p) => p
     }
-    compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "")
-    apple_tools = drv_probe_apple_tools(world, qbe_target)
     direct_obj = drv_direct_obj_target(world, qbe_target)
+    compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
+    apple_tools = drv_probe_apple_tools(world, qbe_target)
     if apple_tools.macos_ver.length() > 0 {
       qbe_macos_ver = apple_tools.macos_ver
     }
@@ -18166,9 +18264,9 @@ fn drv_build_needed_objects(
     Err(e) => return Err(e)
     Ok(p) => p
   }
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "")
-  let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
+  let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
     apple_tools.macos_ver
   } else {
@@ -19990,7 +20088,8 @@ fn drv_prepare_ws_tests_loaded(
     )
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "")
+  let direct_obj = drv_direct_obj_target(world, qbe_target)
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
     apple_tools.macos_ver
