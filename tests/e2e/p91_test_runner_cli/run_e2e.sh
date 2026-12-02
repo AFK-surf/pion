@@ -17,8 +17,37 @@ PIONC="${1:?usage: run_e2e.sh <pionc-bin>}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "=== P91 E2E: pionc test single-pkg default / deps_skipped / parallel build / --version abi_rev ==="
+SHARD_IDX=0
+SHARD_CNT=1
+if [ -n "${PION_SHARD:-}" ]; then
+  case "$PION_SHARD" in
+    */*)
+      SHARD_IDX="${PION_SHARD%%/*}"
+      SHARD_CNT="${PION_SHARD#*/}"
+      ;;
+    *)
+      echo "FAIL: p91 invalid PION_SHARD=$PION_SHARD (expected i/N)" >&2
+      exit 2
+      ;;
+  esac
+  case "$SHARD_IDX" in ""|*[!0-9]*|0?*) echo "FAIL: p91 invalid PION_SHARD=$PION_SHARD" >&2; exit 2 ;; esac
+  case "$SHARD_CNT" in ""|*[!0-9]*|0*) echo "FAIL: p91 invalid PION_SHARD=$PION_SHARD" >&2; exit 2 ;; esac
+  if [ "${#SHARD_IDX}" -gt 9 ] || [ "${#SHARD_CNT}" -gt 9 ]; then
+    echo "FAIL: p91 out-of-range PION_SHARD=$PION_SHARD (exceeds 9 digits)" >&2
+    exit 2
+  fi
+  if [ "$SHARD_CNT" -lt 1 ] || [ "$SHARD_IDX" -ge "$SHARD_CNT" ]; then
+    echo "FAIL: p91 out-of-range PION_SHARD=$PION_SHARD (need 0 <= i < N, N >= 1)" >&2
+    exit 2
+  fi
+fi
+shard_has() {
+  [ "$SHARD_CNT" -le 1 ] || [ $(( $1 % SHARD_CNT )) -eq "$SHARD_IDX" ]
+}
 
+echo "=== P91 E2E: pionc test single-pkg default / deps_skipped / parallel build / --version abi_rev (shard ${SHARD_IDX}/${SHARD_CNT}) ==="
+
+if shard_has 0; then
 # ----------------------------------------------------------------------------
 # (g) pionc --version and pionc --version --json expose version, target, abi_rev
 # ----------------------------------------------------------------------------
@@ -291,7 +320,9 @@ names = [t["name"] for t in d["tests"]]
 assert all("shared_tag" in n for n in names), names
 PYEOF
 echo "(c)-(e) workspace default, --filter, --jobs 1 vs 4 byte-identical -> OK"
+fi
 
+if shard_has 1; then
 # ----------------------------------------------------------------------------
 # (f) Multi-package parallel C stub compilation:
 #     1) colliding `csrc/stub.c` filenames across packages, deterministic link order
@@ -921,7 +952,9 @@ finally:
     fa_err.close()
 PYEOF
 echo "(f) parallel C stub FIFO overlap + timeout + link order + lstat + no-rm PATH + same-key race -> OK"
+fi
 
+if shard_has 2; then
 # ----------------------------------------------------------------------------
 # (h) Wave 3 PR G: single-process batch runner + crash/panic isolated fallback
 #     1) Multi-test all-pass package (>10 tests, stdout output, filtered subset):
@@ -1324,7 +1357,9 @@ for bad in (["-2"], ["-2", "tok"], ["-2", "tok", "-1", "0"], ["-2", "tok", "2", 
     assert r.returncode != 0, f"expected non-zero for {bad}, got 0"
 PYEOF
 echo "(h) batch runner (interleaved-16/determinism/token-guard/direct CLI) + panic/SIGABRT/exit42/_Exit(0) isolated fallback -> OK"
+fi
 
+if shard_has 3; then
 # (h6) Deterministic interleaved 16-test batching + O(1) per-test progress token localization:
 #      (h6a) 64 tests -> 4 batches of 16; in batch 0 (i % 4 == 0), i == 4 (pos 1)
 #            mutates global state and i == 48 (pos 12) asserts clean state:
@@ -1814,7 +1849,9 @@ failed = [t["name"] for t in d["tests"] if not t["ok"]]
 assert failed == ["case_64_boom"], failed
 PYEOF
 echo "(h7) O(1) \$__pion_test_fns dispatch table (64 tests, -1, token, OOB, fail) -> OK"
+fi
 
+if shard_has 4; then
 # ---------------------------------------------------------------------------
 # (i) Multi-package -p / --exclude, same-workspace dir coalescing, parallel fmt
 # ---------------------------------------------------------------------------
@@ -2392,5 +2429,6 @@ assert "typo_pkg_p91" in p_bl.stderr, p_bl.stderr
 assert not os.path.exists(ord_log), f"unknown --exclude with bad_load still executed tests: {open(ord_log).read()!r}"
 PYEOF
 echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout/mid-broken) & parallel fmt (symlink-safe/fail-fast) -> OK"
+fi
 
 echo "PASS: p91_test_runner_cli"

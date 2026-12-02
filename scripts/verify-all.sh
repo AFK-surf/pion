@@ -451,6 +451,13 @@ PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# Wave I1 / p91_test_runner_cli (5 shards) + cas_pin_and_cstub_deps hoisted to top of pool.
+PION_SHARD=0/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
+PION_SHARD=1/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
+PION_SHARD=2/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
+PION_SHARD=3/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
+PION_SHARD=4/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"
@@ -484,8 +491,6 @@ sh "$ROOT_DIR/tests/e2e/p76_value_key_map/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p77_views_and_lib_os/run_e2e.sh" "$PIONC2"
 # P30-H: cross-pkg generic Mutex[Array[Ev]] / Channel[Cmd] deep-freeze under real OS threads (release + ASan + TSan).
 sh "$ROOT_DIR/tests/e2e/p30h_crosspkg_mt_deep_freeze/run_e2e.sh" "$PIONC2"
-# Wave I1: pionc test single-pkg default + deps_skipped + parallel check+emit & c_sources + --version abi_rev.
-sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
 # P96: stack-promoted POD structs & StrView/BytesView carry 24B immortal PionHeader across multi-hop RC calls.
 sh "$ROOT_DIR/tests/e2e/p96_pod_stack_rc_soundness/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC2"
@@ -645,8 +650,6 @@ sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/scale_and_parallel_gate/run_e2e.sh" "$PIONC2"
 # Cross-process CAS flock singleflight & large-ancestor parallel sibling dispatch.
 sh "$ROOT_DIR/tests/e2e/cas_singleflight/run_e2e.sh" "$PIONC2"
-# CAS runtime pinning + post-run eviction + cstub Direct Mode header deps & compiler version fingerprint.
-sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --release` / `--dev` (debug_assert stripping, RC inlining, -O3 c_sources, CAS sharing & isolation).

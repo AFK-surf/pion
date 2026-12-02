@@ -26,13 +26,14 @@ TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 RT_PID=""
 P98_PID=""
+P120_PID=""
 LINK_TEST_PID=""
 FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
 cleanup() {
-  bg_kill "$RT_PID" "$P98_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -347,10 +348,20 @@ fi
 
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
 # The long, independent steps (each with its own CAS) overlap the rest of [5/5]:
-# p98 (two >65,279-section COFF big-obj assemblies), the core unit tests and the
-# std/tls handshakes; all are joined before the benchmarks.
+# p98 (two >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI +
+# COFF unwind + seed frame validation), the core unit tests and the std/tls
+# handshakes; all are joined before the benchmarks.
 bg_start "$TMP_DIR/p98.log" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 P98_PID="$BG_PID"
+mkdir -p "$TMP_DIR/p120_tmp"
+if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
+    sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
+else
+  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" \
+    sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
+fi
+P120_PID="$BG_PID"
 bg_start "$TMP_DIR/p_link_test_section.log" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
 LINK_TEST_PID="$BG_PID"
 bg_start "$TMP_DIR/core_test.log" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
@@ -661,12 +672,6 @@ if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then
 fi
 
 sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC"
-# P120: Win64 nonvolatile xmm6..xmm15 save/restore, executed natively (harness.S + driver.c).
-if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
-  PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
-else
-  sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
-fi
 
 # Windows directory junction collision regression for --emit-web-rt
 JUNC_BASE="$TMP_DIR/junc_web_rt"
@@ -1094,6 +1099,8 @@ if [ -n "$FP_ASM_PID" ]; then
 fi
 bg_finish "tests/e2e/p98_section_gc/run_e2e.sh" "$P98_PID" "$TMP_DIR/p98.log"
 P98_PID=""
+bg_finish "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$P120_PID" "$TMP_DIR/p120.log"
+P120_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
 LINK_TEST_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
