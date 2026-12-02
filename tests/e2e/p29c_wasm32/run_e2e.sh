@@ -9305,15 +9305,19 @@ PION_CACHE_DIR="$P2_DIR/cas_af0" "$PIONC" build --release --target wasm32 --no-m
 PION_CACHE_DIR="$P2_DIR/cas_af1" "$PIONC" build --target wasm32 --no-main --profile=cpu "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_cpu.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_af2" "$PIONC" build --target wasm32 --no-main --profile=rc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_rc.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_af3" "$PIONC" build --target wasm32 --no-main --profile=alloc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_alloc.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_af4" "$PIONC" build --target wasm32 --no-main --profile=alloc,rc "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_ar.wasm"
 
+for rtp in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
 node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const [normP, cpuP, rcP, allocP, rtPath] = process.argv.slice(1);
+const [normP, cpuP, rcP, allocP, arP, rtPath] = process.argv.slice(1);
+const rtName = rtPath.split("/").pop();
 const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
-for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", allocP]]) {
+const wantAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", allocP], ["alloc+rc", arP]]) {
   const b = fs.readFileSync(wp);
-  if (!WebAssembly.validate(b)) { console.error("FAIL p2_all_fp_" + lbl + " invalid wasm"); process.exit(1); }
+  if (!WebAssembly.validate(b)) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") invalid wasm"); process.exit(1); }
   const rt = createPionRuntime({});
   const { instance } = await WebAssembly.instantiate(b, rt.imports);
   rt.bindExports(instance.exports);
@@ -9323,7 +9327,7 @@ for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", 
     if (Number(instance.exports[k]()) > 0) nz++;
   }
   if (nz !== fps.length) {
-    console.error("FAIL p2_all_fp_" + lbl + ": only " + nz + "/" + fps.length + " non-zero");
+    console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + "): only " + nz + "/" + fps.length + " non-zero");
     process.exit(1);
   }
   const tbl = instance.exports.__indirect_function_table;
@@ -9331,19 +9335,25 @@ for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", 
   const atomNewFn = tbl.get(Number(instance.exports.fp_pion_atomic_new()));
   const atomLoadFn = tbl.get(Number(instance.exports.fp_pion_atomic_load()));
   const shaFn = tbl.get(Number(instance.exports.fp_pion_sha256_hex()));
-  if (arrLenFn(0n) !== 0n) { console.error("FAIL p2_all_fp_" + lbl + " arr_len(0)"); process.exit(1); }
+  if (arrLenFn(0n) !== 0n) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") arr_len(0)"); process.exit(1); }
   const at = atomNewFn(81n);
-  if (atomLoadFn(at) !== 81n) { console.error("FAIL p2_all_fp_" + lbl + " atomic_load"); process.exit(1); }
+  if (atomLoadFn(at) !== 81n) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") atomic_load"); process.exit(1); }
   const hi = instance.exports.memory.buffer.byteLength - 128;
   const dv = new DataView(instance.exports.memory.buffer);
+  const u8 = new Uint8Array(instance.exports.memory.buffer);
   dv.setUint32(hi + 0, 0, true); dv.setUint32(hi + 4, 1, true); dv.setUint32(hi + 8, 0, true);
   dv.setUint16(hi + 12, 1, true); dv.setUint16(hi + 14, 2, true); dv.setBigUint64(hi + 16, 0n, true);
-  dv.setBigInt64(hi + 24, 0n, true);
-  const dig = shaFn(BigInt(hi + 24));
+  dv.setBigInt64(hi + 24, 3n, true);
+  u8[hi + 32] = 97; u8[hi + 33] = 98; u8[hi + 34] = 99; u8[hi + 35] = 0;
+  const dig = Number(shaFn(BigInt(hi + 24)));
   const dv2 = new DataView(instance.exports.memory.buffer);
-  if (dv2.getBigInt64(Number(dig), true) !== 64n) { console.error("FAIL p2_all_fp_" + lbl + " sha256 len"); process.exit(1); }
+  const u8_2 = new Uint8Array(instance.exports.memory.buffer);
+  const digLen = Number(dv2.getBigInt64(dig, true));
+  const digHex = Buffer.from(u8_2.subarray(dig + 8, dig + 8 + digLen)).toString("utf8");
+  if (digHex !== wantAbc) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") sha256(abc)=", digHex); process.exit(1); }
 }
-console.log("  wave_p2_all_53_template_fnptrs (norm/cpu/rc/alloc 53/53 non-zero + indirect invoke): OK");
-' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$PION_WASM_RT"
+console.log("  wave_p2_all_53_template_fnptrs (" + rtName + " norm/cpu/rc/alloc/alloc+rc 53/53 + sha256(abc) exact): OK");
+' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" "$rtp"
+done
 
 echo "p29c_wasm32 E2E: OK"

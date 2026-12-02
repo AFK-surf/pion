@@ -17687,17 +17687,20 @@ pub fn emit_wasm_from_ssa_units_prof(
   // Wave P2: On-demand pure-Wasm QBE SSA templates for cold container/string/bytes/map/strbuf/sync/hash/SIMD helpers.
   // Transitively resolves referenced symbols and fast-path slow helpers when `!prof_alloc && !prof_rc`,
   // preserving user `extern "C"` definitions in `internal_def_set` and 0-byte overhead when unused.
+  // `pion_sha256_hex` (and its compute helper) is always lowered in pure Wasm even under `--profile=alloc,rc`
+  // because its only heap operation is `$pion_alloc_uninit` (automatically routed to the profiler host import
+  // when `prof_alloc` is active) and browser hosts (`pion_wasm_rt_web.mjs`) have no synchronous SHA-256 API.
   let use_w2_ssa = !prof_alloc && !prof_rc
-  if use_w2_ssa {
-    let w2_injected : Map[String, Bool] = Map([])
-    let mut w2_changed = true
-    while w2_changed {
-      w2_changed = false
+  let w2_injected : Map[String, Bool] = Map([])
+  let mut w2_changed = true
+  while w2_changed {
+    w2_changed = false
+    let w2_cands : Array[String] = []
+    if use_w2_ssa {
       if u.str_split {
         u.arr_new = true
         u.arr_push_owned = true
       }
-      let w2_cands : Array[String] = []
       if u.arr_push { w2_cands.push("__pion_rtw2_arr_push_slow") }
       if u.arr_push_owned { w2_cands.push("__pion_rtw2_arr_push_owned_slow") }
       if u.map_set { w2_cands.push("__pion_rtw2_map_set_slow") }
@@ -17709,62 +17712,70 @@ pub fn emit_wasm_from_ssa_units_prof(
       if u.strbuf_push_buf { w2_cands.push("__pion_rtw2_sb_push_buf_slow") }
       if u.str_concat_n { w2_cands.push("__pion_rtw2_str_concat_n_slow") }
       if u.str_split { w2_cands.push("__pion_rtw2_str_split_slow") }
-      let mut ci = 0
-      while ci < imp_order.length() {
-        w2_cands.push(imp_order[ci])
-        ci = ci + 1
+    }
+    let mut ci = 0
+    while ci < imp_order.length() {
+      let s = imp_order[ci]
+      if use_w2_ssa || s == "pion_sha256_hex" || s == "__pion_rtw2_sha256_compress" {
+        w2_cands.push(s)
       }
-      ci = 0
-      while ci < addr_taken_syms.length() {
-        w2_cands.push(addr_taken_syms[ci])
-        ci = ci + 1
+      ci = ci + 1
+    }
+    ci = 0
+    while ci < addr_taken_syms.length() {
+      let s = addr_taken_syms[ci]
+      if use_w2_ssa || s == "pion_sha256_hex" || s == "__pion_rtw2_sha256_compress" {
+        w2_cands.push(s)
       }
-      ci = 0
-      while ci < w2_cands.length() {
-        let sym = w2_cands[ci]
-        if !w2_injected.contains(sym) && !internal_def_set.contains(sym) {
-          let tmpl = wasm_rt_ssa_template(sym)
-          if tmpl.length() > 0 {
-            w2_injected.set(sym, true)
-            let parsed_w2 = wasm_parse_ssa(tmpl)
-            let mut pfi = 0
-            while pfi < parsed_w2.funcs.length() {
-              let wf = parsed_w2.funcs[pfi]
-              if !internal_def_set.contains(wf.name) {
-                let er = stream.extra_funcs.length()
-                stream.extra_funcs.push(wf)
-                let fi_new = stream.f_names.length()
-                stream.f_names.push(wf.name)
-                stream.f_exps.push(false)
-                stream.f_param_tys.push(wf.param_tys)
-                stream.f_ret_tys.push(wf.ret_ty)
-                stream.slot_is_extra.push(true)
-                stream.slot_ref.push(er)
-                internal_def_set.set(wf.name, fi_new)
-                ctx.internal_ret_tys.set(wf.name, wf.ret_ty)
-                wasm_scan_func_imports_and_addrs(
-                  wf,
-                  internal_def_set,
-                  prof_rc,
-                  prof_alloc,
-                  imp_order,
-                  imp_param_tys,
-                  imp_ret_ty,
-                  ind_call_arg_tys,
-                  ind_call_dst_tys,
-                  addr_taken_syms,
-                  addr_taken_seen,
-                  u,
-                )
-                w2_changed = true
-              }
-              pfi = pfi + 1
+      ci = ci + 1
+    }
+    ci = 0
+    while ci < w2_cands.length() {
+      let sym = w2_cands[ci]
+      if !w2_injected.contains(sym) && !internal_def_set.contains(sym) {
+        let tmpl = wasm_rt_ssa_template(sym)
+        if tmpl.length() > 0 {
+          w2_injected.set(sym, true)
+          let parsed_w2 = wasm_parse_ssa(tmpl)
+          let mut pfi = 0
+          while pfi < parsed_w2.funcs.length() {
+            let wf = parsed_w2.funcs[pfi]
+            if !internal_def_set.contains(wf.name) {
+              let er = stream.extra_funcs.length()
+              stream.extra_funcs.push(wf)
+              let fi_new = stream.f_names.length()
+              stream.f_names.push(wf.name)
+              stream.f_exps.push(false)
+              stream.f_param_tys.push(wf.param_tys)
+              stream.f_ret_tys.push(wf.ret_ty)
+              stream.slot_is_extra.push(true)
+              stream.slot_ref.push(er)
+              internal_def_set.set(wf.name, fi_new)
+              ctx.internal_ret_tys.set(wf.name, wf.ret_ty)
+              wasm_scan_func_imports_and_addrs(
+                wf,
+                internal_def_set,
+                prof_rc,
+                prof_alloc,
+                imp_order,
+                imp_param_tys,
+                imp_ret_ty,
+                ind_call_arg_tys,
+                ind_call_dst_tys,
+                addr_taken_syms,
+                addr_taken_seen,
+                u,
+              )
+              w2_changed = true
             }
+            pfi = pfi + 1
           }
         }
-        ci = ci + 1
       }
+      ci = ci + 1
     }
+  }
+  if w2_injected.length() > 0 {
     n_funcs = stream.f_names.length()
     let filtered_imp : Array[String] = []
     let mut fi_imp = 0
@@ -17784,10 +17795,11 @@ pub fn emit_wasm_from_ssa_units_prof(
       imp_order.push(filtered_imp[fi_imp])
       fi_imp = fi_imp + 1
     }
-  } else {
-    // Under --profile=alloc / --profile=rc, Wave P2 templates are skipped so calls route through
-    // host imports; register host imports for any address-taken public Wave P2 template symbol
-    // using the template header as the single signature source of truth.
+  }
+  if !use_w2_ssa {
+    // Under --profile=alloc / --profile=rc, non-SHA256 Wave P2 templates route through host imports;
+    // register host imports for any address-taken public Wave P2 template symbol using the template
+    // header as the single signature source of truth.
     let mut ai_w2 = 0
     while ai_w2 < addr_taken_syms.length() {
       let sym = addr_taken_syms[ai_w2]
