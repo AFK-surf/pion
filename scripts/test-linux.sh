@@ -714,6 +714,9 @@ if [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null;
 else
   echo "NOTE: OpenSSL development files not found; skipping std/tls + examples/https_server tests and client/server e2e handshakes"
 fi
+if [ "${PION_SKIP_WASM_PLUGIN_JS_E2E:-0}" != "1" ]; then
+  printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/examples/wasm_plugin/run_e2e.sh" --js-only "$PIONC"' >> "$E2E_CMDS"
+fi
 cat >> "$E2E_CMDS" <<'E2E'
 sh "$ROOT_DIR/scripts/test-linux.sh" --group mbt_tests
 sh "$ROOT_DIR/scripts/test-linux.sh" --group std_tests
