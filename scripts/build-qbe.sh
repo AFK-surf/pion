@@ -33,8 +33,17 @@ printf '#define Deftgt %s\n' "$DEFTGT" > "$BUILD_DIR/config.h"
 
 if [ -z "${CC:-}" ]; then
     case "$OS" in
+        *Darwin*) CC="clang" ;;
         *MINGW*|*MSYS*|*CYGWIN*) CC="gcc" ;;
-        *) CC="clang" ;;
+        *)
+            if command -v cc >/dev/null 2>&1; then
+                CC="cc"
+            elif command -v clang >/dev/null 2>&1; then
+                CC="clang"
+            else
+                CC="gcc"
+            fi
+            ;;
     esac
 fi
 T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
