@@ -1651,10 +1651,12 @@ EOF
   fi
   # Padded / multiline MACOSX_DEPLOYMENT_TARGET must produce byte-identical archive
   # to clean value (proving whole-string normalization and normalized flag probes).
+  # Use real /usr/bin/clang (without clearing MACOSX_DEPLOYMENT_TARGET) so this
+  # catches any unnormalized env leak into compiler flag probes as well.
   RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
   RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
-  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_A" >/dev/null
-  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_B" >/dev/null
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_A" >/dev/null
+  CC=/usr/bin/clang MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_B" >/dev/null
   if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
     echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
     ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
