@@ -8233,6 +8233,46 @@ pub extern "C" fn p1_oom_alloc(bytes : Int64) -> Int = "p1_oom_alloc" {
   ptr_free(p)
   1
 }
+
+extern "C" fn ext_fabs(x : Double) -> Double = "fabs"
+extern "C" fn ext_round(x : Double) -> Double = "round"
+
+pub extern "C" fn p1_direct_fabs(x : Double) -> Double = "p1_direct_fabs" {
+  ext_fabs(x)
+}
+
+pub extern "C" fn p1_fabs_ptr() -> Ptr = "p1_fabs_ptr" {
+  c_fn_ptr(ext_fabs)
+}
+
+pub extern "C" fn p1_round_ptr() -> Ptr = "p1_round_ptr" {
+  c_fn_ptr(ext_round)
+}
+
+pub extern "C" fn p1_steady_mixed_alloc_round() -> Int = "p1_steady_mixed_alloc_round" {
+  // 80 x 1000B + 80 x 4000B + 1 x 32B allocated then freed in allocation order:
+  // O(1) size-class buckets must reuse all blocks with zero linear heap growth across rounds.
+  let ptrs = ptr_alloc(161L * 8L)
+  let mut i = 0
+  while i < 80 {
+    ptr_write_ptr(ptrs, (i * 8).to_int64(), ptr_alloc(1000L))
+    ptr_write_ptr(ptrs, ((80 + i) * 8).to_int64(), ptr_alloc(4000L))
+    i = i + 1
+  }
+  ptr_write_ptr(ptrs, 160L * 8L, ptr_alloc(32L))
+  i = 0
+  while i < 161 {
+    ptr_free(ptr_read_ptr(ptrs, (i * 8).to_int64()))
+    i = i + 1
+  }
+  ptr_free(ptrs)
+  161
+}
+
+pub extern "C" fn p1_clear_channels(items : Array[Channel[String]]) -> Int = "p1_clear_channels" {
+  items.clear()
+  items.length()
+}
 EOF
 
 cat > "$P1_DIR/shadow_math.pion" <<'EOF'
@@ -8248,7 +8288,7 @@ pub extern "C" fn grow_and_drop(iters : Int) -> Int = "grow_and_drop" {
   let mut acc = 0
   let mut i = 0
   while i < iters {
-    // Array grows past 512B via JS pion_arr_push (rawAlloc), then drops in pure-Wasm (__pion_raw_free -> slabCtl+96)
+    // Array grows past 512B via JS pion_arr_push (rawAlloc), then drops in pure-Wasm (__pion_raw_free -> slabCtl+96..275)
     let a : Array[Int64] = []
     let mut j = 0
     while j < 256 {
@@ -8301,6 +8341,18 @@ const countLive = () => {
   return live;
 };
 if (exp.p1_math_check() !== 1) { console.error("FAIL Wave P1 math check"); process.exit(1); }
+// 1. Address-taken native float math (`c_fn_ptr(fabs)` & `c_fn_ptr(round)`) + direct call in same zero-import module
+if (exp.p1_direct_fabs(-3.5) !== 3.5) { console.error("FAIL Wave P1 direct_fabs"); process.exit(1); }
+const fabsSlot = Number(exp.p1_fabs_ptr());
+const roundSlot = Number(exp.p1_round_ptr());
+if (fabsSlot <= 0 || roundSlot <= 0) { console.error("FAIL Wave P1 fn ptr slots:", fabsSlot, roundSlot); process.exit(1); }
+const fabsFn = exp.__indirect_function_table.get(fabsSlot);
+const roundFn = exp.__indirect_function_table.get(roundSlot);
+if (!fabsFn || fabsFn(-3.5) !== 3.5 || !roundFn || roundFn(2.5) !== 3.0) {
+  console.error("FAIL Wave P1 indirect math call:", fabsFn && fabsFn(-3.5), roundFn && roundFn(2.5));
+  process.exit(1);
+}
+// 2. Deep drop (>64) & large recycle
 const baseLive = countLive();
 const dRes = exp.p1_deep_drop(2000);
 if (dRes !== 2003) { console.error("FAIL Wave P1 deep_drop:", dRes); process.exit(1); }
@@ -8308,19 +8360,149 @@ if (countLive() !== baseLive) { console.error("FAIL Wave P1 deep_drop leak:", co
 const cRes = exp.p1_large_cycle(200);
 if (cRes !== 1600) { console.error("FAIL Wave P1 large_cycle:", cRes); process.exit(1); }
 if (countLive() !== baseLive) { console.error("FAIL Wave P1 large_cycle leak:", countLive(), baseLive); process.exit(1); }
-if (exp.memory.buffer.byteLength > 2 * 1024 * 1024) {
-  console.error("FAIL Wave P1 large_cycle memory grew too large:", exp.memory.buffer.byteLength);
+// 3. Steady-state 12-round mixed large alloc/free (80x1000B + 80x4000B + 1x32B): heap_ptr must stay flat after round 1
+const getHeapUsed = () => {
+  const dv = new DataView(exp.memory.buffer);
+  const ctl = exp.__pion_slab_ctl.value >>> 0;
+  return dv.getUint32(ctl + 36, true) - dv.getUint32(ctl + 44, true);
+};
+exp.p1_steady_mixed_alloc_round();
+const heapAfterR1 = getHeapUsed();
+for (let r = 2; r <= 12; r++) {
+  if (exp.p1_steady_mixed_alloc_round() !== 161) { console.error("FAIL Wave P1 steady round", r); process.exit(1); }
+}
+const heapAfterR12 = getHeapUsed();
+if (heapAfterR12 !== heapAfterR1 || countLive() !== baseLive) {
+  console.error("FAIL Wave P1 steady-state heap grew:", heapAfterR1, "->", heapAfterR12, "live:", countLive());
   process.exit(1);
 }
-// OOM & overflow trap checks + post-trap survival
+// 4. Entry overflow guard (>0x7FFFFFE8)
 for (const badBytes of [2147483640n, 4294900000n]) {
   let trapped = false;
   try { exp.p1_oom_alloc(badBytes); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
   if (!trapped) { console.error("FAIL Wave P1 expected RuntimeError trap for", badBytes); process.exit(1); }
 }
-if (exp.p1_math_check() !== 1) { console.error("FAIL Wave P1 post-trap re-entry"); process.exit(1); }
-console.log("  wave_p1_pure_zero_glue (" + wasmPath.split("/").pop() + " imports=0 mem=" + exp.memory.buffer.byteLength + "B leaked=0): OK");
+if (exp.p1_math_check() !== 1) { console.error("FAIL Wave P1 post-overflow re-entry"); process.exit(1); }
+
+// 5. Real memory.grow == -1 OOM test: patch Section 5 memory limits to (min=init, max=init+1),
+//    verify exact min_grow=1 succeeds, next legal request traps on memory.grow == -1, and subsequent small alloc works.
+function patchMemoryMax(buf, deltaMax) {
+  const out = [];
+  const pushU32 = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); };
+  let p = 8;
+  for (let i = 0; i < 8; i++) out.push(buf[i]);
+  let patchedInit = -1;
+  while (p < buf.length) {
+    const id = buf[p++];
+    let sz = 0, sh = 0;
+    while (true) { const b = buf[p++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }
+    const end = p + sz;
+    if (id === 5) {
+      let q = p;
+      let cnt = 0, csh = 0;
+      while (true) { const b = buf[q++]; cnt |= (b & 0x7f) << csh; if ((b & 0x80) === 0) break; csh += 7; }
+      const flags = buf[q++];
+      let init = 0, ish = 0;
+      while (true) { const b = buf[q++]; init |= (b & 0x7f) << ish; if ((b & 0x80) === 0) break; ish += 7; }
+      patchedInit = init;
+      const sec = [];
+      const pushS = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; sec.push(b); } while (v); };
+      pushS(cnt);
+      sec.push(0x01); // limits: has max
+      pushS(init);
+      pushS(init + deltaMax);
+      out.push(5);
+      pushU32(sec.length);
+      for (const x of sec) out.push(x);
+    } else {
+      out.push(id);
+      pushU32(sz);
+      for (let i = p; i < end; i++) out.push(buf[i]);
+    }
+    p = end;
+  }
+  return { bytes: new Uint8Array(out), initPages: patchedInit };
+}
+const probeInst = new WebAssembly.Instance(mod, {});
+const pe = probeInst.exports;
+const dvOrig = new DataView(pe.memory.buffer);
+const ctlOrig = pe.__pion_slab_ctl.value >>> 0;
+const availOrig = dvOrig.getUint32(ctlOrig + 40, true) - dvOrig.getUint32(ctlOrig + 36, true);
+const reqFirst = availOrig + 1024;
+const roundLarge = (bytes) => {
+  const need = ((bytes + 7) & ~7) + 8;
+  let sz = 1024;
+  while (sz < need) sz *= 2;
+  const tq = (sz >>> 1) + (sz >>> 2);
+  return need <= tq ? tq : sz;
+};
+const needPages = Math.ceil((roundLarge(reqFirst) - availOrig) / 65536);
+if (needPages < 1 || needPages >= 16) {
+  console.error("FAIL Wave P1 unexpected needPages for min_grow fallback test:", needPages);
+  process.exit(1);
+}
+const { bytes: cappedBytes, initPages } = patchMemoryMax(bytes, needPages);
+const cappedInst = new WebAssembly.Instance(new WebAssembly.Module(cappedBytes), {});
+const ce = cappedInst.exports;
+const cdv0 = new DataView(ce.memory.buffer);
+const cctl = ce.__pion_slab_ctl.value >>> 0;
+const avail0 = cdv0.getUint32(cctl + 40, true) - cdv0.getUint32(cctl + 36, true);
+const req0 = avail0 + 1024;
+// Request just over remaining space in initial pages so exponential grow (16 pages) fails,
+// falling back to exact min_grow = needPages (reaching max = initPages + needPages)!
+if (ce.p1_oom_alloc(BigInt(req0)) !== 1) { console.error("FAIL Wave P1 min_grow fallback"); process.exit(1); }
+if (ce.memory.buffer.byteLength !== (initPages + needPages) * 65536) {
+  console.error("FAIL Wave P1 expected exact max pages:", ce.memory.buffer.byteLength, (initPages + needPages) * 65536);
+  process.exit(1);
+}
+// Next legal request (> remaining page capacity, well below 0x7FFFFFE8) must trap on memory.grow == -1!
+const cdv1 = new DataView(ce.memory.buffer);
+const avail1 = cdv1.getUint32(cctl + 40, true) - cdv1.getUint32(cctl + 36, true);
+let growTrapped = false;
+try { ce.p1_oom_alloc(BigInt(avail1 + 1024)); } catch (e) { growTrapped = e instanceof WebAssembly.RuntimeError; }
+if (!growTrapped) { console.error("FAIL Wave P1 legal memory.grow OOM did not trap"); process.exit(1); }
+// Subsequent small alloc/free and math call must succeed cleanly after OOM trap!
+if (ce.p1_oom_alloc(128n) !== 1 || ce.p1_math_check() !== 1) {
+  console.error("FAIL Wave P1 post-OOM-trap recovery failed");
+  process.exit(1);
+}
+console.log("  wave_p1_pure_zero_glue (" + wasmPath.split("/").pop() + " imports=0 fn_ptr=ok steady=" + heapAfterR1 + "B oom_grow_trap=ok leaked=0): OK");
 ' "$wp"
+done
+
+# 6. Host-created Array[Channel[String]] passed into zero-import plugin `p1_clear_channels` (both Node & Web runtimes):
+#    queued String RC must drop 2 -> 1 and channel ring buffer must be freed with leaked=0!
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const prt = rt.imports.pion_rt;
+  const s = rt.mkStr ? rt.mkStr("host-channel-payload") : prt.pion_str_concat(prt.pion_int_to_str(42n), prt.pion_int_to_str(99n));
+  const ch = prt.pion_chan_new(4n, 1);
+  if (prt.pion_chan_send(ch, s) !== 1) { console.error("FAIL p1_clear_channels send"); process.exit(1); }
+  const arr = prt.pion_arr_new(1n, 1);
+  prt.pion_arr_push_owned(arr, ch);
+  const dvBefore = new DataView(instance.exports.memory.buffer);
+  const sAddr = Number(s);
+  const rcBefore = dvBefore.getUint32(sAddr - 20, true) + dvBefore.getUint32(sAddr - 16, true);
+  if (rcBefore !== 2) { console.error("FAIL p1_clear_channels expected RC=2 before clear, got:", rcBefore); process.exit(1); }
+  const remLen = instance.exports.p1_clear_channels(arr);
+  if (remLen !== 0) { console.error("FAIL p1_clear_channels len:", remLen); process.exit(1); }
+  const dvAfter = new DataView(instance.exports.memory.buffer);
+  const rcAfter = dvAfter.getUint32(sAddr - 20, true) + dvAfter.getUint32(sAddr - 16, true);
+  if (rcAfter !== 1) { console.error("FAIL p1_clear_channels expected RC=1 after clear, got:", rcAfter); process.exit(1); }
+  prt.pion_rc_dec(arr);
+  prt.pion_rc_dec(s);
+  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$P1_DIR/pure_plugin_rel.wasm" "$rt_path"
 done
 
 node -e '
