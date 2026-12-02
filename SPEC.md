@@ -1059,7 +1059,7 @@ The profiler is a **separate runtime archive**: `libpionrt_prof.a` = `pion_rt.c`
 - **Profiler & bench CAS isolation (§4.3, §5.8, §5.9)**:
   - Native `.ssa` / `.o` keys add `NO_INLINE_RC=1` **only** when `(prof_mask & PION_PROF_RC) != 0` (also forwarded to workspace worker specs). `--profile=cpu` and `--profile=alloc` reuse the regular `--release` `.ssa` / `.o` entries byte-for-byte and only relink against `libpionrt_prof.a`.
   - Linked binary keys (`nativebin:` for `pionc build|run --profile`, `benchbin:` for `pionc bench` runners) include `prof_mask` and the content SHA-256 of the linked `libpionrt_prof.a` (never its size alone). The per-unit `syms` sidecar (§5.9) is cached next to its unit.
-  - Wasm32 keys (workspace and single-file) include `wasm_names`, `prof_mask` and the `wasm-opt` tag.
+  - Wasm32 keys (workspace, single-file, and `bench --target wasm32`) include the compiler fingerprint (`wasm_fp`), `wasm_names`, `prof_mask`, and the `wasm-opt` tag.
   - On-demand profile runtime builds live in `$PION_CACHE_DIR/rt/`, keyed by `rt_prof_v1:<target>:<cc_ver>:<sysroot>:<flags>:<sha256 of pion_rt.{c,h} and pion_prof.{c,h}>`, always compiled with `-DPION_PROF=1 -fno-omit-frame-pointer` (plus `-mno-omit-leaf-frame-pointer` where supported).
   - The default `libpionrt.a` never contains profiler code (0-byte delta), and no profile or bench artefact is ever written into the source worktree.
 - **Invariant**: Running `pionc check`, `pionc build`, or `pionc test` MUST leave `git status --ignored` completely clean inside the source worktree (except an explicitly requested `-o <out>` output binary path).

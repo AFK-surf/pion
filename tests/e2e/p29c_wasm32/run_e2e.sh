@@ -5957,15 +5957,16 @@ grep -q "good-fallback-v1" "$WOPT_LOG" || {
   echo "FAIL: auto-discovery did not skip dir/noexec to reach trailing good wasm-opt" >&2
   exit 1
 }
-# 6b. When only dir + non-exec exist on PATH and no HOME fallback, gracefully degrades to raw with exit 0
-#     and emits an explicit stderr warning (silenced when PION_NO_WASM_OPT=1).
-DEGRADE_ERR=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2:/usr/bin:/bin" PION_WASM_OPT="" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
+# 6b. When only dir + non-exec exist on a controlled PATH (excluding system dirs where
+#     a real `/usr/bin/wasm-opt` might be installed) and no HOME fallback, gracefully
+#     degrades to raw with exit 0 and emits an explicit stderr warning (silenced by PION_NO_WASM_OPT=1).
+DEGRADE_ERR=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2" PION_WASM_OPT="" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
   "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_degrade.wasm" "$WOPT_DIR/pkg" 2>&1 >/dev/null)
 printf '%s' "$DEGRADE_ERR" | grep -q "wasm-opt not found" || {
   echo "FAIL: missing wasm-opt in --release --target wasm32 did not emit stderr warning: $DEGRADE_ERR" >&2
   exit 1
 }
-DEGRADE_SILENT=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2:/usr/bin:/bin" PION_WASM_OPT="" PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WOPT_CAS" \
+DEGRADE_SILENT=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2" PION_WASM_OPT="" PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WOPT_CAS" \
   "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_degrade_silent.wasm" "$WOPT_DIR/pkg" 2>&1 >/dev/null)
 if printf '%s' "$DEGRADE_SILENT" | grep -q "wasm-opt not found"; then
   echo "FAIL: PION_NO_WASM_OPT=1 still emitted missing wasm-opt warning: $DEGRADE_SILENT" >&2
@@ -6675,14 +6676,14 @@ if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) { process.exit(1); 
 console.log("  wasm_size_opts (legacy stderr-only wasm-opt fallback): OK");
 ' "$WSZ_DIR/app_legacy.wasm"
 
-# Mid-era Binaryen (v98..v116): supports --one-caller-inline-max-function-size
-# but lacks --skip-pass; pionc must preserve ocimfs=100 while dropping only --skip-pass.
+# Mid-era Binaryen (v98..v111): supports --one-caller-inline-max-function-size
+# but lacks --skip-pass (added in v112); pionc must preserve ocimfs=100 while dropping only --skip-pass.
 MID_WOPT="$WSZ_DIR/mid-wasm-opt"
 MID_WOPT_ARGS="$WSZ_DIR/mid-wasm-opt.args"
 cat > "$MID_WOPT" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "--version" ]; then
-  echo "wasm-opt version 112"
+  echo "wasm-opt version 111"
   exit 0
 fi
 if [ "\${1:-}" = "--help" ]; then
@@ -6799,6 +6800,56 @@ if (!(rcDec >= numImp && rcDec < mainFn && rcInc < mainFn && allocU < mainFn && 
 }
 console.log("  wasm_size_opts (skip memory-packing + mid fallback + hot-first helpers @" + rcDec + "," + rcInc + "," + allocU + " < main@" + mainFn + "): OK");
 ' "$WSZ_DIR/app_modern.wasm"
+
+# Regression: user `extern "C"` export sharing a runtime helper name (e.g. `pion_alloc_uninit`)
+# must NOT clobber internal helper call resolution, while keeping its own exported function!
+cat > "$WSZ_DIR/helper_name_clash.pion" <<'EOF'
+pub extern "C" fn custom(x : Int) -> Int = "pion_alloc_uninit" {
+  x + 7
+}
+
+pub extern "C" fn other(x : Int) -> Int {
+  let a : Array[Int] = [x, x + 1]
+  (a[0].to_string() + a[1].to_string()).length()
+}
+
+struct Pair {
+  x : Int
+  y : Int
+}
+fn mk(x : Int) -> Pair {
+  Pair::{ x: x, y: x + 1 }
+}
+pub extern "C" fn get_pair(x : Int) -> Int {
+  mk(x).y
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/clash" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/helper_name_clash.pion" -o "$WSZ_DIR/clash_raw.wasm"
+PION_CACHE_DIR="$WSZ_CAS/clash" \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/helper_name_clash.pion" -o "$WSZ_DIR/clash_opt.wasm"
+for clash_w in "$WSZ_DIR/clash_raw.wasm" "$WSZ_DIR/clash_opt.wasm"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  if (!WebAssembly.validate(bytes)) { console.error("invalid clash wasm:", process.argv[1]); process.exit(1); }
+  const mod = await import(pathToFileURL(process.argv[2]).href);
+  const rt = mod.createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const c = instance.exports.pion_alloc_uninit(5);
+  const o = instance.exports.other(5);
+  const g = instance.exports.get_pair(5);
+  if (c !== 12 || o !== 2 || g !== 6) {
+    console.error("FAIL: clash exports mismatch:", { file: process.argv[1], c, o, g });
+    process.exit(1);
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$clash_w" "$PION_WASM_RT"
+done
+echo "  wasm_size_opts (extern C runtime helper name clash raw+opt: 12/2/6): OK"
 
 # Long strings (> 256 B) stay unpacked so crossing 7 -> 8 strings never inflates initial memory pages.
 python3 - "$WSZ_DIR" <<'PY'
