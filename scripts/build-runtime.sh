@@ -155,6 +155,32 @@ case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
     RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
+    _mac_env="$(printf '%s' "${MACOSX_DEPLOYMENT_TARGET:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    _mac_raw=""
+    _mac_keep_patch=0
+    if [ -n "$_mac_env" ]; then
+      _mac_raw="$_mac_env"
+      _mac_keep_patch=1
+    else
+      _mac_raw="$(sw_vers -productVersion 2>/dev/null || true)"
+    fi
+    _mac_ver="$(printf '%s' "$_mac_raw" | awk -v keep_patch="$_mac_keep_patch" -v arch="$UNAME_M" '
+      {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+        if ($0 !~ /^[0-9]+(\.[0-9]+(\.[0-9]+)?)?/) { print "15.0"; exit }
+        match($0, /^[0-9]+(\.[0-9]+(\.[0-9]+)?)?/)
+        s = substr($0, RSTART, RLENGTH)
+        n = split(s, a, ".")
+        maj = a[1] + 0
+        min = (n >= 2 ? a[2] + 0 : 0)
+        pat = (keep_patch && n >= 3 ? a[3] + 0 : 0)
+        if ((arch == "arm64" || arch == "aarch64") && maj < 11) { print "11.0"; exit }
+        if (pat > 0) printf "%d.%d.%d\n", maj, min, pat
+        else printf "%d.%d\n", maj, min
+      }
+    ')"
+    [ -n "$_mac_ver" ] || _mac_ver="15.0"
+    RT_FLAGS="$RT_FLAGS -mmacosx-version-min=$_mac_ver"
     RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
     STRIP_MODE="darwin"
     ;;

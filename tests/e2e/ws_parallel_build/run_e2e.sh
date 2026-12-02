@@ -1619,6 +1619,37 @@ bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "
 if len(bins) != 2:
     raise SystemExit(f"FAIL [D.4-macos-patch-bin-keys]: expected 2 distinct bin/ keys for 13.5.1 vs 13.5.2, got {bins}")
 PY
+
+  # Default host-derived deployment target (unset MACOSX_DEPLOYMENT_TARGET) must
+  # truncate host patch version to `major.minor`, and `scripts/build-runtime.sh`
+  # must honor `MACOSX_DEPLOYMENT_TARGET` without `ld` version mismatch warnings.
+  HOST_MIN_VER="$(sw_vers -productVersion | awk -F. '{maj=$1+0; min=($2==""?0:$2+0); if (maj < 11) print "11.0"; else printf "%d.%d\n", maj, min}')"
+  CAS_MAC_DEF="$TMP_DIR/cas_mac_default"
+  mkdir -p "$CAS_MAC_DEF"
+  env -u MACOSX_DEPLOYMENT_TARGET -u CC -u LIBRARY_PATH PION_CACHE_DIR="$CAS_MAC_DEF" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_default_bin" "$MAC_SF"
+  if ! otool -l "$TMP_DIR/mac_default_bin" | grep -Eq "minos ${HOST_MIN_VER}($|[[:space:]])"; then
+    echo "FAIL [D.4-macos-default-major-minor]: expected minos ${HOST_MIN_VER} in $TMP_DIR/mac_default_bin" >&2
+    otool -l "$TMP_DIR/mac_default_bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
+    exit 1
+  fi
+  RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
+  MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC14" >/dev/null
+  if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
+    echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
+    otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
+    exit 1
+  fi
+  CAS_MAC14_RT="$TMP_DIR/cas_mac14_rt"
+  mkdir -p "$CAS_MAC14_RT"
+  MAC14_WARN_LOG="$TMP_DIR/mac14_link.log"
+  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=14.0 PION_RT_LIB="$RT_MAC14" PION_CACHE_DIR="$CAS_MAC14_RT" \
+    "$PIONC" build --release -o "$TMP_DIR/mac14_rt_bin" "$MAC_SF" >"$MAC14_WARN_LOG" 2>&1
+  if grep -q "built for newer" "$MAC14_WARN_LOG"; then
+    echo "FAIL [D.4-macos-rt-no-ld-warn]: unexpected ld macOS version mismatch warning" >&2
+    cat "$MAC14_WARN_LOG" >&2
+    exit 1
+  fi
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 
