@@ -18,7 +18,11 @@
 #   -h, --help         Show this help
 #
 # Environment:
-#   CC                 C compiler override (default: clang on Darwin, gcc on Windows, cc on Linux)
+#   CC                    C compiler override (default: clang on Darwin, gcc on Windows, cc on Linux)
+#   PION_RT_EXTRA_CFLAGS  Optional extra C compiler flags appended after canonical RT_FLAGS
+#                         (whitespace-split with globbing disabled; quotes inside the value do not
+#                         escape spaces). Example:
+#                           PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=my_malloc ...'
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -228,8 +232,13 @@ for _rt_flag in $RT_PROBE_FLAGS; do
   fi
 done
 
+PION_RT_EXTRA_CFLAGS="${PION_RT_EXTRA_CFLAGS:-}"
 if [ "$PRINT_FLAGS" -eq 1 ]; then
-  printf '%s\n' "$RT_FLAGS"
+  if [ -n "$PION_RT_EXTRA_CFLAGS" ]; then
+    printf '%s %s\n' "$RT_FLAGS" "$PION_RT_EXTRA_CFLAGS"
+  else
+    printf '%s\n' "$RT_FLAGS"
+  fi
   exit 0
 fi
 
@@ -378,8 +387,10 @@ pion_ar() {
 }
 
 RT_OBJ="$WORK_DIR/pion_rt.o"
+set -f
 # shellcheck disable=SC2086
-"$CC" $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$RT_OBJ"
+"$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$RT_OBJ"
+set +f
 
 if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
   strip -x "$RT_OBJ"
@@ -406,8 +417,10 @@ fi
 CLI_OBJ=""
 if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_OBJ="$WORK_DIR/pion_cli.o"
+  set -f
   # shellcheck disable=SC2086
-  "$CC" $RT_FLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
+  "$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
+  set +f
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"

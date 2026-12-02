@@ -72,6 +72,50 @@ fi
     -DPION_RT_FREE=pion_test_hook_free \
     "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
 "$OUT_DIR/test_alloc_hooks"
+# Verify single-entrypoint `build-runtime.sh` PION_RT_EXTRA_CFLAGS pass-through.
+_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
+_PF_EXTRA="$(CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
+case "$_PF_EXTRA" in
+    *"-DPION_RT_MALLOC=pion_test_hook_malloc"*) ;;
+    *)
+        echo "FAIL: build-runtime.sh --print-flags did not include PION_RT_EXTRA_CFLAGS" >&2
+        exit 1
+        ;;
+esac
+CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
+    sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
+"$OUT_DIR/test_alloc_hooks_archive"
+# Verify globbing stays disabled for both build-runtime.sh and the real bootstrap.sh CLI rebuild path.
+_GLOB_DIR="$OUT_DIR/rt_extra_glob_test"
+rm -rf "$_GLOB_DIR"
+mkdir -p "$_GLOB_DIR/repo/scripts" "$_GLOB_DIR/repo/out"
+printf '/* ok */\n' > "$_GLOB_DIR/hooks[1].h"
+printf '#error glob expanded hooks[1].h to hooks1.h\n' > "$_GLOB_DIR/hooks1.h"
+ln -s "$ROOT_DIR/scripts/bootstrap.sh" "$_GLOB_DIR/repo/scripts/bootstrap.sh"
+ln -s "$ROOT_DIR/scripts/build-runtime.sh" "$_GLOB_DIR/repo/scripts/build-runtime.sh"
+ln -s "$ROOT_DIR/runtime" "$_GLOB_DIR/repo/runtime"
+printf '#!/bin/sh\nexit 0\n' > "$_GLOB_DIR/repo/out/qbe"
+printf '#!/bin/sh\nexit 99\n' > "$_GLOB_DIR/fake_stage0"
+chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
+(
+    cd "$_GLOB_DIR"
+    CC="$CC" PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
+        sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_GLOB_DIR/repo/out/libpionrt.a" --no-size-gate
+    set +e
+    CC="$CC" PION_SKIP_QBE_BUILD=1 PION_SKIP_RT_TEST=1 \
+        PION_STAGE0_BIN="$_GLOB_DIR/fake_stage0" \
+        PION_RT_EXTRA_CFLAGS='-I. -include hooks[1].h' \
+        sh "$_GLOB_DIR/repo/scripts/bootstrap.sh" >/dev/null 2>&1
+    _BS_RC=$?
+    set -e
+    if [ ! -f "$_GLOB_DIR/repo/out/libpionrt_cli.a" ]; then
+        echo "FAIL: bootstrap.sh CLI rebuild failed under glob-sensitive PION_RT_EXTRA_CFLAGS (rc=$_BS_RC)" >&2
+        exit 1
+    fi
+)
+rm -rf "$_GLOB_DIR"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1
