@@ -10,7 +10,7 @@ let WASM_TY_F64 : Int = 4
 
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
-// Wasm32 runtime ABI version (v2: 96B __pion_slab_ctl + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
+// Wasm32 runtime ABI version (v3: 288B __pion_slab_ctl w/ 45 O(1) large buckets + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
 pub let WASM_RT_ABI_VERSION : Int = 3
 
 // Wasm32 profiler mode bitmask (CPU=1, ALLOC=2, RC=4)
@@ -9017,7 +9017,7 @@ fn wasm_build_rc_mark_body(self_idx : Int, is_immortal : Bool) -> Array[Int] {
 ///|
 /// Pure-Wasm internal `__pion_raw_alloc(sz: i32) -> i32`.
 /// Handles all block sizes (<=512B shared slab freelists at `__pion_slab_ctl+0..32`,
-/// >512B shared intrusive freelist at `__pion_slab_ctl+96`, and bump allocation with
+/// >512B 45 O(1) exact size-class buckets (`cls_pay+16`) at `__pion_slab_ctl+96..275`, and bump allocation with
 /// exponential Wasm `memory.grow` + `min_grow` fallback before trapping cleanly on OOM/overflow).
 /// Zero JS host imports.
 fn wasm_build_raw_alloc_body() -> Array[Int] {
@@ -12859,6 +12859,18 @@ fn wasm_build_memset_body() -> Array[Int] {
 }
 
 ///|
+/// Wave P2: Pure-Wasm internal `__pion_memcpy(dst: i32, src: i32, n: i32) -> void` via `memory.copy` (overlap-safe).
+fn wasm_build_memcpy_body() -> Array[Int] {
+  [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0A, 0x00, 0x00, 0x0B]
+}
+
+///|
+/// Wave P2: Pure-Wasm internal `__pion_slab_ctl_ptr() -> i32` returning `global.get 2`.
+fn wasm_build_slab_ctl_ptr_body() -> Array[Int] {
+  [0x00, 0x23, 0x02, 0x0B]
+}
+
+///|
 /// Pure-Wasm internal `pion_arr_new(cap: i64, flags: i32) -> i64` (100% pure Wasm, 0 JS imports).
 /// flags: 0 = 8B scalar, 1 = 8B RC obj, 2 = 1B compact Bool/Byte, >2 = flat struct ((mask<<8)|stride).
 /// Allocates <= 480B raw data buffers inline from shared `__pion_slab_ctl`, > 480B or grow via
@@ -14400,10 +14412,14 @@ fn wasm_build_arr_clear_body(rc_dec_idx : Int) -> Array[Int] {
 fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, raw_alloc_idx : Int, slow_imp_idx : Int) -> Array[Int] {
   // 8 i32 locals (1=n, 2=cap, 3=need/new_hp, 4=cls, 5=alloc_sz, 6=base/p, 7=ctl, 8=dp/slot) + 1 i64 local (9=obj)
   let body : Array[Int] = [0x02, 0x08, 0x7F, 0x01, 0x7E]
-  // if (u64(len) > 0x7FFFFFE8uL) return slow_imp(len) (handles len < 0 trap and overflow)
+  // if (u64(len) > 0x7FFFFFE8uL): delegate to slow_imp when present (preserves negative-length panic), else trap
   body.push(0x20); wasm_push_u32(body, 0); body.push(0x42); wasm_push_s64(body, 2147483624L); body.push(0x56) // i64.gt_u
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0); body.push(0x10); wasm_push_u32(body, slow_imp_idx); body.push(0x0F)
+  if slow_imp_idx >= 0 {
+    body.push(0x20); wasm_push_u32(body, 0); body.push(0x10); wasm_push_u32(body, slow_imp_idx); body.push(0x0F)
+  } else {
+    body.push(0x00) // unreachable
+  }
   body.push(0x0B)
   // n = i32.wrap_i64(len)
   body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7)
@@ -16730,6 +16746,11 @@ struct WasmBuiltinUses {
   mut fflush : Bool
   mut math_round : Bool
   mut math_roundf : Bool
+  mut w2_raw_alloc : Bool
+  mut w2_raw_free : Bool
+  mut w2_memcpy : Bool
+  mut w2_slab_ctl_ptr : Bool
+  mut w2_map_find : Bool
 }
 
 ///|
@@ -16922,33 +16943,57 @@ fn wasm_record_ext_call_sym(
     u.bb_s = true
   } else if sym == "__pion_bb_d" {
     u.bb_d = true
+  } else if sym == "__pion_raw_alloc" {
+    u.w2_raw_alloc = true
+  } else if sym == "__pion_raw_free" {
+    u.w2_raw_free = true
+  } else if sym == "__pion_memcpy" {
+    u.w2_memcpy = true
+  } else if sym == "__pion_slab_ctl_ptr" {
+    u.w2_slab_ctl_ptr = true
+  } else if sym == "__pion_map_find" {
+    u.w2_map_find = true
+  } else if sym == "__pion_bytes_new_unchecked" {
+    u.bytes_new = true
   } else {
+    let use_w2_slow = !prof_alloc && !prof_rc
+    let mut skip_imp = false
     if sym == "pion_str_concat_n" {
       if !prof_alloc {
         u.str_concat_n = true
+        if use_w2_slow { skip_imp = true }
       }
     } else if sym == "pion_map_set" {
       u.map_set = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_arr_push" {
       if !prof_alloc {
         u.arr_push = true
+        if use_w2_slow { skip_imp = true }
       }
     } else if sym == "pion_arr_push_owned" {
       if !prof_alloc {
         u.arr_push_owned = true
+        if use_w2_slow { skip_imp = true }
       }
     } else if sym == "pion_strbuf_push_byte" {
       u.strbuf_push_byte = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_strbuf_push_char" {
       u.strbuf_push_char = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_strbuf_push_str" {
       u.strbuf_push_str = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_strbuf_push_slice" {
       u.strbuf_push_slice = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_strbuf_push_int" {
       u.strbuf_push_int = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_strbuf_push_buf" {
       u.strbuf_push_buf = true
+      if use_w2_slow { skip_imp = true }
     } else if sym == "pion_bytes_new" {
       if !prof_alloc {
         u.bytes_new = true
@@ -16956,9 +17001,12 @@ fn wasm_record_ext_call_sym(
     } else if sym == "pion_str_split" {
       if !prof_alloc {
         u.str_split = true
+        if use_w2_slow { skip_imp = true }
       }
     }
-    wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, arg_tys, dst_ty)
+    if !skip_imp {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, arg_tys, dst_ty)
+    }
   }
 }
 
@@ -17245,7 +17293,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   let mut idx_live = wasm_index_live_units(safe_units, on_stage)
   let stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage)
   let slot_drop_masks = stream.slot_drop_masks
-  let n_funcs = stream.f_names.length()
+  let mut n_funcs = stream.f_names.length()
   let empty_tys : Array[Int] = []
   // Partition data into:
   // 1) regular non-zero defs (emitted directly),
@@ -17472,6 +17520,11 @@ pub fn emit_wasm_from_ssa_units_prof(
     fflush: false,
     math_round: false,
     math_roundf: false,
+    w2_raw_alloc: false,
+    w2_raw_free: false,
+    w2_memcpy: false,
+    w2_slab_ctl_ptr: false,
+    w2_map_find: false,
   }
   let ind_call_arg_tys : Array[Array[Int]] = []
   let ind_call_dst_tys : Array[Int] = []
@@ -17603,10 +17656,122 @@ pub fn emit_wasm_from_ssa_units_prof(
           u.ptr_free = true
         } else if sym == "pion_arr_new" && !prof_alloc {
           u.arr_new = true
+        } else if sym == "pion_arr_push" && !prof_alloc {
+          u.arr_push = true
+        } else if sym == "pion_arr_push_owned" && !prof_alloc {
+          u.arr_push_owned = true
+        } else if sym == "pion_map_set" && !prof_alloc && !prof_rc {
+          u.map_set = true
+        } else if sym == "pion_str_concat_n" && !prof_alloc {
+          u.str_concat_n = true
+        } else if sym == "pion_str_split" && !prof_alloc {
+          u.str_split = true
         }
       }
     }
     am_i = am_i + 1
+  }
+
+  // Wave P2: On-demand pure-Wasm QBE SSA templates for cold container/string/bytes/map/strbuf/sync/hash/SIMD helpers.
+  // Transitively resolves referenced symbols and fast-path slow helpers when `!prof_alloc && !prof_rc`,
+  // preserving user `extern "C"` definitions in `internal_def_set` and 0-byte overhead when unused.
+  let use_w2_ssa = !prof_alloc && !prof_rc
+  if use_w2_ssa {
+    let w2_injected : Map[String, Bool] = Map([])
+    let mut w2_changed = true
+    while w2_changed {
+      w2_changed = false
+      if u.str_split {
+        u.arr_new = true
+        u.arr_push_owned = true
+      }
+      let w2_cands : Array[String] = []
+      if u.arr_push { w2_cands.push("__pion_rtw2_arr_push_slow") }
+      if u.arr_push_owned { w2_cands.push("__pion_rtw2_arr_push_owned_slow") }
+      if u.map_set { w2_cands.push("__pion_rtw2_map_set_slow") }
+      if u.strbuf_push_byte { w2_cands.push("__pion_rtw2_sb_push_byte_slow") }
+      if u.strbuf_push_char { w2_cands.push("__pion_rtw2_sb_push_char_slow") }
+      if u.strbuf_push_str { w2_cands.push("__pion_rtw2_sb_push_str_slow") }
+      if u.strbuf_push_slice { w2_cands.push("__pion_rtw2_sb_push_slice_slow") }
+      if u.strbuf_push_int { w2_cands.push("__pion_rtw2_sb_push_int_slow") }
+      if u.strbuf_push_buf { w2_cands.push("__pion_rtw2_sb_push_buf_slow") }
+      if u.str_concat_n { w2_cands.push("__pion_rtw2_str_concat_n_slow") }
+      if u.str_split { w2_cands.push("__pion_rtw2_str_split_slow") }
+      let mut ci = 0
+      while ci < imp_order.length() {
+        w2_cands.push(imp_order[ci])
+        ci = ci + 1
+      }
+      ci = 0
+      while ci < addr_taken_syms.length() {
+        w2_cands.push(addr_taken_syms[ci])
+        ci = ci + 1
+      }
+      ci = 0
+      while ci < w2_cands.length() {
+        let sym = w2_cands[ci]
+        if !w2_injected.contains(sym) && !internal_def_set.contains(sym) {
+          let tmpl = wasm_rt_ssa_template(sym)
+          if tmpl.length() > 0 {
+            w2_injected.set(sym, true)
+            let parsed_w2 = wasm_parse_ssa(tmpl)
+            let mut pfi = 0
+            while pfi < parsed_w2.funcs.length() {
+              let wf = parsed_w2.funcs[pfi]
+              if !internal_def_set.contains(wf.name) {
+                let er = stream.extra_funcs.length()
+                stream.extra_funcs.push(wf)
+                let fi_new = stream.f_names.length()
+                stream.f_names.push(wf.name)
+                stream.f_exps.push(false)
+                stream.f_param_tys.push(wf.param_tys)
+                stream.f_ret_tys.push(wf.ret_ty)
+                stream.slot_is_extra.push(true)
+                stream.slot_ref.push(er)
+                internal_def_set.set(wf.name, fi_new)
+                ctx.internal_ret_tys.set(wf.name, wf.ret_ty)
+                wasm_scan_func_imports_and_addrs(
+                  wf,
+                  internal_def_set,
+                  prof_rc,
+                  prof_alloc,
+                  imp_order,
+                  imp_param_tys,
+                  imp_ret_ty,
+                  ind_call_arg_tys,
+                  ind_call_dst_tys,
+                  addr_taken_syms,
+                  addr_taken_seen,
+                  u,
+                )
+                w2_changed = true
+              }
+              pfi = pfi + 1
+            }
+          }
+        }
+        ci = ci + 1
+      }
+    }
+    n_funcs = stream.f_names.length()
+    let filtered_imp : Array[String] = []
+    let mut fi_imp = 0
+    while fi_imp < imp_order.length() {
+      let sym = imp_order[fi_imp]
+      if !internal_def_set.contains(sym) {
+        filtered_imp.push(sym)
+      } else {
+        imp_param_tys.remove(sym)
+        imp_ret_ty.remove(sym)
+      }
+      fi_imp = fi_imp + 1
+    }
+    imp_order.clear()
+    fi_imp = 0
+    while fi_imp < filtered_imp.length() {
+      imp_order.push(filtered_imp[fi_imp])
+      fi_imp = fi_imp + 1
+    }
   }
   let mut uses_rc_inc = u.rc_inc
   let mut uses_rc_dec = u.rc_dec
@@ -17668,9 +17833,14 @@ pub fn emit_wasm_from_ssa_units_prof(
   let uses_fflush = u.fflush
   let uses_math_round = u.math_round
   let uses_math_roundf = u.math_roundf
+  let uses_w2_raw_alloc = u.w2_raw_alloc
+  let uses_w2_raw_free = u.w2_raw_free
+  let uses_w2_memcpy = u.w2_memcpy
+  let uses_w2_slab_ctl_ptr = u.w2_slab_ctl_ptr
+  let uses_w2_map_find = u.w2_map_find
 
   // Dependency propagation for pure-Wasm String, HashMap, Array & StringBuilder fast paths
-  let uses_map_find = uses_map_has || uses_map_get
+  let uses_map_find = uses_map_has || uses_map_get || uses_w2_map_find
   let uses_wymix = uses_map_find || uses_map_set || uses_map_try_get
   if uses_wymix {
     uses_str_eq = true
@@ -17728,14 +17898,16 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   if uses_bytes_slice || uses_str_to_bytes || uses_strbuf_to_bytes || uses_strbuf_take_bytes {
     uses_bytes_new = true
-    wasm_add_import(
-      imp_order,
-      imp_param_tys,
-      imp_ret_ty,
-      "pion_bytes_new",
-      [WASM_TY_I64],
-      WASM_TY_I64,
-    )
+    if !use_w2_ssa {
+      wasm_add_import(
+        imp_order,
+        imp_param_tys,
+        imp_ret_ty,
+        "pion_bytes_new",
+        [WASM_TY_I64],
+        WASM_TY_I64,
+      )
+    }
   }
   if uses_arr_set || uses_arr_pop {
     wasm_add_import(
@@ -17765,13 +17937,15 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_str_split {
     uses_arr_new = true
     uses_arr_push_owned = true
-    match imp_param_tys.get("pion_arr_push_owned") {
-      None => {
-        imp_order.push("pion_arr_push_owned")
-        imp_param_tys.set("pion_arr_push_owned", [WASM_TY_I64, WASM_TY_I64])
-        imp_ret_ty.set("pion_arr_push_owned", WASM_TY_VOID)
+    if !use_w2_ssa {
+      match imp_param_tys.get("pion_arr_push_owned") {
+        None => {
+          imp_order.push("pion_arr_push_owned")
+          imp_param_tys.set("pion_arr_push_owned", [WASM_TY_I64, WASM_TY_I64])
+          imp_ret_ty.set("pion_arr_push_owned", WASM_TY_VOID)
+        }
+        Some(_) => ()
       }
-      Some(_) => ()
     }
   }
   if uses_int_to_str ||
@@ -17845,10 +18019,10 @@ pub fn emit_wasm_from_ssa_units_prof(
   let mut rc_dec_slow_internal_idx = -1
   let mut rc_dec_internal_idx = -1
   let mut drop_sig_idx = -1
-  let needs_raw_alloc = uses_alloc || uses_alloc_uninit || uses_ptr_alloc || uses_arr_new || uses_bytes_new
-  let needs_raw_free = (uses_rc_dec && emit_rc_dec_slow_internal) || uses_ptr_free
+  let needs_raw_alloc = uses_alloc || uses_alloc_uninit || uses_ptr_alloc || uses_arr_new || uses_bytes_new || uses_w2_raw_alloc
+  let needs_raw_free = (uses_rc_dec && emit_rc_dec_slow_internal) || uses_ptr_free || uses_w2_raw_free
   let needs_wasm_defer_glob = uses_rc_dec && emit_rc_dec_slow_internal
-  let needs_slab_init = needs_raw_alloc || needs_raw_free || uses_rc_dec || uses_wymix
+  let needs_slab_init = needs_raw_alloc || needs_raw_free || uses_rc_dec || uses_wymix || uses_w2_slab_ctl_ptr
   let mut next_glob_idx = if prof_mask != 0 { 5 } else { 4 }
   let g_wasm_defer_idx = if needs_wasm_defer_glob {
     let gi = next_glob_idx
@@ -17960,12 +18134,20 @@ pub fn emit_wasm_from_ssa_units_prof(
   if needs_raw_alloc {
     let idx = num_imports + internal_sig_idxs.length()
     raw_alloc_internal_idx = idx
+    if uses_w2_raw_alloc {
+      ctx.internal_map.set("__pion_raw_alloc", idx)
+      ctx.internal_ret_tys.set("__pion_raw_alloc", WASM_TY_I32)
+    }
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_I32))
     def_func_names.push("__pion_raw_alloc")
   }
   if needs_raw_free {
     let idx = num_imports + internal_sig_idxs.length()
     raw_free_internal_idx = idx
+    if uses_w2_raw_free {
+      ctx.internal_map.set("__pion_raw_free", idx)
+      ctx.internal_ret_tys.set("__pion_raw_free", WASM_TY_VOID)
+    }
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_VOID))
     def_func_names.push("__pion_raw_free")
   }
@@ -18007,6 +18189,10 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_map_find {
     let idx = num_imports + internal_sig_idxs.length()
     map_find_internal_idx = idx
+    if uses_w2_map_find {
+      ctx.internal_map.set("__pion_map_find", idx)
+      ctx.internal_ret_tys.set("__pion_map_find", WASM_TY_I32)
+    }
     internal_sig_idxs.push(
       wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I64], WASM_TY_I32),
     )
@@ -18084,6 +18270,8 @@ pub fn emit_wasm_from_ssa_units_prof(
     bytes_new_internal_idx = idx
     ctx.internal_map.set("pion_bytes_new", idx)
     ctx.internal_ret_tys.set("pion_bytes_new", WASM_TY_I64)
+    ctx.internal_map.set("__pion_bytes_new_unchecked", idx)
+    ctx.internal_ret_tys.set("__pion_bytes_new_unchecked", WASM_TY_I64)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I64))
     def_func_names.push("pion_bytes_new")
   }
@@ -18359,6 +18547,22 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
     def_func_names.push("memset")
   }
+  if uses_w2_memcpy {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("__pion_memcpy", idx)
+    ctx.internal_ret_tys.set("__pion_memcpy", WASM_TY_VOID)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID),
+    )
+    def_func_names.push("__pion_memcpy")
+  }
+  if uses_w2_slab_ctl_ptr {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("__pion_slab_ctl_ptr", idx)
+    ctx.internal_ret_tys.set("__pion_slab_ctl_ptr", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_I32))
+    def_func_names.push("__pion_slab_ctl_ptr")
+  }
   if uses_bb_w {
     let idx = num_imports + internal_sig_idxs.length()
     ctx.internal_map.set("__pion_bb_w", idx)
@@ -18592,18 +18796,32 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_str_eq_body())
   }
   if uses_arr_push {
-    let arr_push_imp_idx = match ctx.import_map.get("pion_arr_push") {
-      Some(k) => k
-      None => 0
+    let arr_push_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_arr_push_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_arr_push") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(
       wasm_build_arr_push_body(arr_push_imp_idx, rc_inc_call_idx),
     )
   }
   if uses_arr_push_owned {
-    let arr_po_imp_idx = match ctx.import_map.get("pion_arr_push_owned") {
-      Some(k) => k
-      None => 0
+    let arr_po_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_arr_push_owned_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_arr_push_owned") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_arr_push_body(arr_po_imp_idx, -1))
   }
@@ -18616,9 +18834,16 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_str_concat_body(alloc_uninit_internal_idx))
   }
   if uses_str_concat_n {
-    let concat_n_imp_idx = match ctx.import_map.get("pion_str_concat_n") {
-      Some(k) => k
-      None => 0
+    let concat_n_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_str_concat_n_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_str_concat_n") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(
       wasm_build_str_concat_n_body(alloc_uninit_internal_idx, concat_n_imp_idx),
@@ -18670,9 +18895,16 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_map_try_get_body(wymix_internal_idx, str_eq_internal_idx))
   }
   if uses_map_set {
-    let map_set_imp_idx = match ctx.import_map.get("pion_map_set") {
-      Some(k) => k
-      None => 0
+    let map_set_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_map_set_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_map_set") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(
       wasm_build_map_set_body(
@@ -18715,7 +18947,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_bytes_new {
     let bytes_new_imp_idx = match ctx.import_map.get("pion_bytes_new") {
       Some(k) => k
-      None => 0
+      None => -1
     }
     code_bodies.push(
       wasm_build_bytes_new_body(alloc_uninit_internal_idx, raw_alloc_internal_idx, bytes_new_imp_idx),
@@ -18731,37 +18963,72 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_str_to_bytes_body(bytes_new_internal_idx))
   }
   if uses_strbuf_push_byte {
-    let sb_pb_imp_idx = match ctx.import_map.get("pion_strbuf_push_byte") {
-      Some(k) => k
-      None => 0
+    let sb_pb_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_byte_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_byte") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_byte_body(sb_pb_imp_idx, false))
   }
   if uses_strbuf_push_char {
-    let sb_pc_imp_idx = match ctx.import_map.get("pion_strbuf_push_char") {
-      Some(k) => k
-      None => 0
+    let sb_pc_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_char_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_char") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_byte_body(sb_pc_imp_idx, true))
   }
   if uses_strbuf_push_str {
-    let sb_ps_imp_idx = match ctx.import_map.get("pion_strbuf_push_str") {
-      Some(k) => k
-      None => 0
+    let sb_ps_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_str_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_str") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_str_body(sb_ps_imp_idx))
   }
   if uses_strbuf_push_slice {
-    let sb_psl_imp_idx = match ctx.import_map.get("pion_strbuf_push_slice") {
-      Some(k) => k
-      None => 0
+    let sb_psl_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_slice_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_slice") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_slice_body(sb_psl_imp_idx))
   }
   if uses_strbuf_push_int {
-    let sb_pi_imp_idx = match ctx.import_map.get("pion_strbuf_push_int") {
-      Some(k) => k
-      None => 0
+    let sb_pi_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_int_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_int") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_int_body(sb_pi_imp_idx))
   }
@@ -18782,9 +19049,16 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
   }
   if uses_strbuf_push_buf {
-    let sb_pb_buf_imp_idx = match ctx.import_map.get("pion_strbuf_push_buf") {
-      Some(k) => k
-      None => 0
+    let sb_pb_buf_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_sb_push_buf_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_strbuf_push_buf") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_strbuf_push_buf_body(sb_pb_buf_imp_idx))
   }
@@ -18801,9 +19075,16 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_str_affix_body(true))
   }
   if uses_str_split {
-    let str_split_imp_idx = match ctx.import_map.get("pion_str_split") {
-      Some(k) => k
-      None => 0
+    let str_split_imp_idx = if use_w2_ssa {
+      match ctx.internal_map.get("__pion_rtw2_str_split_slow") {
+        Some(k) => k
+        None => 0
+      }
+    } else {
+      match ctx.import_map.get("pion_str_split") {
+        Some(k) => k
+        None => 0
+      }
     }
     code_bodies.push(wasm_build_str_split1_count_body())
     code_bodies.push(wasm_build_str_split1_emit_body(alloc_uninit_internal_idx))
@@ -18847,6 +19128,12 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   if uses_memset {
     code_bodies.push(wasm_build_memset_body())
+  }
+  if uses_w2_memcpy {
+    code_bodies.push(wasm_build_memcpy_body())
+  }
+  if uses_w2_slab_ctl_ptr {
+    code_bodies.push(wasm_build_slab_ctl_ptr_body())
   }
   if uses_bb_w {
     code_bodies.push(wasm_build_black_box_body(WASM_TY_I32))

@@ -8659,4 +8659,476 @@ const { pathToFileURL } = require("url");
 ' "$P1_DIR/cross_alloc_js.wasm" "$rt_path"
 done
 
+echo "=== Track P Wave P2: Zero-Import Full Container/String/Map/StrBuf/Sync/SHA256/SIMD Plugin ==="
+P2_DIR="$TMP_DIR/wave_p2"
+mkdir -p "$P2_DIR"
+cat > "$P2_DIR/full_plugin.pion" <<'EOF'
+struct FlatPair {
+  id : Int64
+  name : String
+}
+
+extern "C" fn ext_arr_len(a : Ptr) -> Int64 = "pion_arr_len"
+
+pub extern "C" fn p2_test_arrays() -> Int = "p2_test_arrays" {
+  // 1. Array[Int] (stride 4) grow past 0->8->16->64, copy, sort (incl. INT32_MIN/MAX), reverse, truncate
+  let ai : Array[Int] = []
+  ai.push(42)
+  ai.push(-2147483648)
+  ai.push(2147483647)
+  ai.push(0)
+  ai.push(-1)
+  let mut k = 0
+  while k < 30 {
+    ai.push(100 - k)
+    k = k + 1
+  }
+  let ai_cp = ai.copy()
+  ai_cp.sort()
+  ai_cp.reverse()
+  ai_cp.truncate(5)
+  // Expected top 5 descending: [2147483647, 100, 99, 98, 97]; pop() yields reverse order
+  let mut ok = if ai.length() == 35 && ai_cp.length() == 5 { 1 } else { 0 }
+  let sb_ai = StringBuilder()
+  while ai_cp.length() > 0 {
+    match ai_cp.pop() {
+      Some(x) => {
+        sb_ai.write_string(x.to_string())
+        sb_ai.write_string(",")
+      }
+      None => ()
+    }
+  }
+  if sb_ai.to_string() != "97,98,99,100,2147483647," { ok = 0 }
+
+  // 2. Array[Byte] (stride 1) push + reverse with unsigned >127 values -> [255, 128, 1, 0]
+  let ab : Array[Byte] = []
+  ab.push(b'\x00')
+  ab.push(b'\x01')
+  ab.push(b'\x80')
+  ab.push(b'\xff')
+  ab.reverse()
+  if ab.length() != 4 { ok = 0 }
+  let sb_ab = StringBuilder()
+  while ab.length() > 0 {
+    match ab.pop() {
+      Some(x) => {
+        sb_ab.write_string(x.to_int().to_string())
+        sb_ab.write_string(",")
+      }
+      None => ()
+    }
+  }
+  if sb_ab.to_string() != "0,1,128,255," { ok = 0 }
+
+  // 3. Array[Int64] (stride 8) sort with INT64_MIN/MAX -> [INT64_MIN, -5, 0, INT64_MAX]
+  let al : Array[Int64] = []
+  al.push(0L)
+  al.push(-9223372036854775807L - 1L)
+  al.push(9223372036854775807L)
+  al.push(-5L)
+  al.sort()
+  if al.length() != 4 { ok = 0 }
+  let sb_al = StringBuilder()
+  while al.length() > 0 {
+    match al.pop() {
+      Some(x) => {
+        sb_al.write_string(x.to_string())
+        sb_al.write_string(",")
+      }
+      None => ()
+    }
+  }
+  if sb_al.to_string() != "9223372036854775807,0,-5,-9223372036854775808," { ok = 0 }
+
+  // 4. Flat struct Array with RC String field: push past grow, copy, reverse (stride > 8), truncate
+  let fp : Array[FlatPair] = []
+  k = 0
+  while k < 12 {
+    fp.push(FlatPair::{ id: k.to_int64(), name: "item_" + k.to_string() })
+    k = k + 1
+  }
+  let fp_cp = fp.copy()
+  fp_cp.reverse()
+  fp_cp.truncate(3)
+  if fp.length() != 12 || fp_cp.length() != 3 { ok = 0 }
+  // Reversed top 3: [11, 10, 9] -> pop() yields 9, 10, 11
+  let sb_fp = StringBuilder()
+  while fp_cp.length() > 0 {
+    match fp_cp.pop() {
+      Some(rec) => {
+        sb_fp.write_string(rec.id.to_string())
+        sb_fp.write_string(":")
+        sb_fp.write_string(rec.name)
+        sb_fp.write_string(",")
+      }
+      None => ()
+    }
+  }
+  if sb_fp.to_string() != "9:item_9,10:item_10,11:item_11," { ok = 0 }
+
+  // 5. Array[String] sort & join
+  let astr : Array[String] = []
+  astr.push("pear")
+  astr.push("apple")
+  astr.push("banana")
+  astr.sort()
+  let joined = astr.join("|")
+  if joined != "apple|banana|pear" { ok = 0 }
+  ok
+}
+
+pub extern "C" fn p2_test_maps() -> Int = "p2_test_maps" {
+  let m : Map[String, String] = Map([])
+  let mut i = 0
+  while i < 80 {
+    m.set("key_" + i.to_string(), "val_" + i.to_string())
+    i = i + 1
+  }
+  // map_hint hit + overwrite + backward-shift remove + copy + keys + clear
+  let mut ok = if m.length() == 80 { 1 } else { 0 }
+  match m.get("key_17") {
+    Some(v) => if v != "val_17" { ok = 0 }
+    None => ok = 0
+  }
+  m.set("key_17", "updated_17")
+  match m.get("key_17") {
+    Some(v) => if v != "updated_17" { ok = 0 }
+    None => ok = 0
+  }
+  i = 0
+  while i < 40 {
+    m.remove("key_" + (i * 2).to_string())
+    i = i + 1
+  }
+  m.remove("nonexistent")
+  if m.length() != 40 { ok = 0 }
+  if m.contains("key_0") || !m.contains("key_17") { ok = 0 }
+  let cp = m.copy()
+  if cp.length() != 40 { ok = 0 }
+  let ks = cp.keys()
+  if ks.length() != 40 { ok = 0 }
+  cp.clear()
+  if cp.length() != 0 { ok = 0 }
+  // Int-keyed map
+  let im : Map[Int, Int] = Map([])
+  i = 0
+  while i < 50 {
+    im.set(i, i * 3)
+    i = i + 1
+  }
+  im.remove(10)
+  if im.length() != 49 || im.contains(10) { ok = 0 }
+  match im.get(11) {
+    Some(v) => if v != 33 { ok = 0 }
+    None => ok = 0
+  }
+  ok
+}
+
+pub extern "C" fn p2_test_strings_strbuf_bytes() -> Int = "p2_test_strings_strbuf_bytes" {
+  let mut ok = 1
+  // StringBuilder grow across byte, UTF-8 char (1B/2B/3B/4B + invalid ignored), str, slice, int, self-append
+  let sb = StringBuilder()
+  sb.write_byte(b'A')
+  sb.write_char('\u{00E9}')
+  sb.write_char('中')
+  sb.write_char('🚀')
+  sb.write_string((-9223372036854775807L - 1L).to_string())
+  sb.write_string("::")
+  sb.write_substring("0123456789abcdef", 2, 10)
+  let mut i = 0
+  while i < 8 {
+    sb.write_string("0123456789")
+    i = i + 1
+  }
+  let s1 = sb.to_string()
+  if !s1.starts_with("A\u{00E9}中🚀-9223372036854775808::23456789") { ok = 0 }
+  // Self-append sb.write_builder(sb)
+  let sb2 = StringBuilder()
+  sb2.write_string("abc12345678901234567890")
+  sb2.write_builder(sb2)
+  if sb2.to_string() != "abc12345678901234567890abc12345678901234567890" { ok = 0 }
+  // take_bytes + to_bytes + slice + concat + bytes_from_ptr (incl. null/neg empty parity) + cstr_to_str
+  let tb = sb2.take_bytes()
+  if tb.length() != 46 || sb2.to_string() != "" { ok = 0 }
+  let sl = tb.slice(0, 6)
+  let bc = sl.concat("XYZ".to_bytes())
+  if bc.to_string() != "abc123XYZ" { ok = 0 }
+  let rawp = ptr_alloc(16L)
+  ptr_write_u8(rawp, 0L, 65)
+  ptr_write_u8(rawp, 1L, 66)
+  ptr_write_u8(rawp, 2L, 67)
+  ptr_write_u8(rawp, 3L, 0)
+  if cstr_to_str(rawp) != "ABC" { ok = 0 }
+  if bytes_from_ptr(rawp, 3).to_string() != "ABC" { ok = 0 }
+  if bytes_from_ptr(ptr_null(), 8).length() != 0 || bytes_from_ptr(rawp, -3).length() != 0 { ok = 0 }
+  ptr_free(rawp)
+
+  // String index_of, contains, trim, split (0, 1, >1), replace, to_int64, UInt64::to_string
+  let t = " \t\nhello::world::hello\r\n ".trim()
+  if t != "hello::world::hello" { ok = 0 }
+  if t.index_of("world") != 7 || t.index_of("zzz") != -1 || !t.contains("::") { ok = 0 }
+  if t.replace("hello", "hi") != "hi::world::hi" { ok = 0 }
+  if "aaa".replace("aa", "b") != "ba" { ok = 0 }
+  if "abc".replace("", "X") != "abc" { ok = 0 }
+  if "a::b::c".split("::").length() != 3 { ok = 0 }
+  if "abc".split("").length() != 1 { ok = 0 }
+
+  match "  -9223372036854775808\t".to_int64() {
+    Some(v1) => if v1 != (-9223372036854775807L - 1L) { ok = 0 }
+    None => ok = 0
+  }
+  match "+9223372036854775807".to_int64() {
+    Some(v2) => if v2 != 9223372036854775807L { ok = 0 }
+    None => ok = 0
+  }
+  if "9223372036854775808".to_int64() is Some(_) { ok = 0 }
+  if "-9223372036854775809".to_int64() is Some(_) { ok = 0 }
+  if "12a".to_int64() is Some(_) { ok = 0 }
+  if "".to_int64() is Some(_) { ok = 0 }
+  if "   \t\n".to_int64() is Some(_) { ok = 0 }
+  if (0UL).to_string() != "0" || (18446744073709551615UL).to_string() != "18446744073709551615" { ok = 0 }
+  ok
+}
+
+pub extern "C" fn p2_test_sync_and_sha256() -> Int = "p2_test_sync_and_sha256" {
+  let mut ok = 1
+  // Mutex + AtomicInt + Channel (ring grow 0->8->16->32 + wraparound + unread RC drop)
+  let mu = Mutex::new("alpha")
+  let cur = mu.lock()
+  if cur != "alpha" { ok = 0 }
+  mu.set("beta")
+  mu.unlock()
+  if mu.lock() != "beta" { ok = 0 }
+  mu.unlock()
+
+  let at = AtomicInt::new(100)
+  let prev = at.fetch_add(23)
+  if prev != 100 || at.load() != 123 { ok = 0 }
+  at.store(7)
+  if at.load() != 7 { ok = 0 }
+
+  let ch : Channel[String] = Channel::new(4)
+  let mut i = 0
+  while i < 6 {
+    let _ = ch.send("m_" + i.to_string())
+    i = i + 1
+  }
+  // Pop 4 to advance head, then send 18 more so ring wraps AND grows 8->16->32!
+  i = 0
+  while i < 4 {
+    match ch.recv() {
+      Some(s) => if s != "m_" + i.to_string() { ok = 0 }
+      None => ok = 0
+    }
+    i = i + 1
+  }
+  i = 6
+  while i < 24 {
+    let _ = ch.send("m_" + i.to_string())
+    i = i + 1
+  }
+  match ch.recv() {
+    Some(s) => if s != "m_4" { ok = 0 }
+    None => ok = 0
+  }
+  ch.close()
+  if ch.send("after_close") { ok = 0 }
+
+  // Pure-Wasm FIPS 180-4 SHA-256 (empty, "abc", 55B, 56B 2-block boundary, 64B)
+  if sha256_hex("") != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" { ok = 0 }
+  if sha256_hex("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { ok = 0 }
+  if sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") != "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" { ok = 0 }
+  ok
+}
+
+pub extern "C" fn p2_arr_len_ptr() -> Ptr = "p2_arr_len_ptr" {
+  c_fn_ptr(ext_arr_len)
+}
+
+pub extern "C" fn p2_test_arr_len_indirect() -> Int = "p2_test_arr_len_indirect" {
+  if ext_arr_len(ptr_null()) == 0L { 1 } else { 0 }
+}
+EOF
+
+cat > "$P2_DIR/scope_plugin.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let at = AtomicInt::new(0)
+  scope(world, fn(s) {
+    spawn(s, fn() {
+      let _ = at.fetch_add(10)
+    })
+    let task : () -> Unit = fn() {
+      let _ = at.fetch_add(32)
+    }
+    spawn(s, task)
+  })
+  at.load()
+}
+EOF
+
+cat > "$P2_DIR/simd_and_bytes_plugin.pion" <<'EOF'
+pub extern "C" fn p2_simd_check() -> Int = "p2_simd_check" {
+  let a : Array[Int8] = [(2).to_int8(), (-3).to_int8(), (4).to_int8(), (5).to_int8()]
+  let b : Array[Int8] = [(3).to_int8(), (4).to_int8(), (-2).to_int8(), (1).to_int8()]
+  // 2*3 + (-3)*4 + 4*(-2) + 5*1 = 6 - 12 - 8 + 5 = -9
+  let d = simd_dot_i8(a, 0, b, 0, 4)
+  // 2x2 i8 matvec: [[1, 2], [-3, 4]] * [5, -1] * [1.0, 2.0] * 1.0 = [3.0, -38.0]
+  let mat : Array[Int8] = [(1).to_int8(), (2).to_int8(), (-3).to_int8(), (4).to_int8()]
+  let vec : Array[Int8] = [(5).to_int8(), (-1).to_int8()]
+  let sc : Array[Float] = [1.0f, 2.0f]
+  let mv_out : Array[Float] = [0.0f, 0.0f]
+  simd_matvec_i8_f32(mv_out, 0, mat, 0, vec, 0, sc, 0, 1.0f, 2, 2)
+  let fa : Array[Float] = [1.0f, 2.0f, 3.0f, 4.0f]
+  let fb : Array[Float] = [2.0f, 3.0f, 4.0f, 5.0f]
+  let fdot = simd_dot_f32(fa, 0, fb, 0, 4) // 2+6+12+20 = 40.0
+  let fsum : Array[Float] = [0.0f, 0.0f, 0.0f, 0.0f]
+  simd_add_f32(fsum, 0, fa, 0, fb, 0, 4) // [3, 5, 7, 9]
+  simd_scale_f32(fsum, 0, fsum, 0, 2.0f, 4) // [6, 10, 14, 18]
+  // Mutable Bytes set + overlap-safe blit + bounds-checked bytes_copy_to_ptr
+  let bs = "abcdef".to_bytes()
+  bs[0] = b'Z'
+  bs.blit_to(bs, 0, 2, 4) // "ZbZbcd"
+  let rawp = ptr_alloc(16L)
+  bytes_copy_to_ptr(bs, 0, rawp, 6)
+  ptr_write_u8(rawp, 6L, 0)
+  let copied_ok = cstr_to_str(rawp) == "ZbZbcd"
+  ptr_free(rawp)
+  if d == -9 && mv_out[0].to_int() == 3 && mv_out[1].to_int() == -38 && fdot.to_int() == 40 && fsum[3].to_int() == 18 && bs.to_string() == "ZbZbcd" && copied_ok { 1 } else { 0 }
+}
+
+pub extern "C" fn p2_bytes_copy_oob() -> Int = "p2_bytes_copy_oob" {
+  let bs = "abcd".to_bytes()
+  let rawp = ptr_alloc(16L)
+  bytes_copy_to_ptr(bs, 2, rawp, 5)
+  ptr_free(rawp)
+  0
+}
+EOF
+
+cat > "$P2_DIR/shadow_p2.pion" <<'EOF'
+pub extern "C" fn my_aload(a : Ptr) -> Int64 = "pion_atomic_load" {
+  let _ = a
+  999L
+}
+pub extern "C" fn run_shadow_p2() -> Int = "run_shadow_p2" {
+  if AtomicInt::new(1).load() == 999 { 1 } else { 0 }
+}
+EOF
+
+PION_CACHE_DIR="$P2_DIR/cas_dev" "$PIONC" build --target wasm32 --no-main "$P2_DIR/full_plugin.pion" -o "$P2_DIR/full_plugin_dev.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_rel" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/full_plugin.pion" -o "$P2_DIR/full_plugin_rel.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_sc" "$PIONC" build --release --target wasm32 "$P2_DIR/scope_plugin.pion" -o "$P2_DIR/scope_plugin.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_simd" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/simd_and_bytes_plugin.pion" -o "$P2_DIR/simd_and_bytes_plugin.wasm"
+PION_CACHE_DIR="$P2_DIR/cas_sh" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/shadow_p2.pion" -o "$P2_DIR/shadow_p2.wasm"
+
+for wp in "$P2_DIR/full_plugin_dev.wasm" "$P2_DIR/full_plugin_rel.wasm"; do
+node -e '
+const fs = require("fs");
+const [wasmPath] = process.argv.slice(1);
+const bytes = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(bytes)) { console.error("FAIL Wave P2: invalid wasm", wasmPath); process.exit(1); }
+const mod = new WebAssembly.Module(bytes);
+const imps = WebAssembly.Module.imports(mod);
+if (imps.length !== 0) {
+  console.error("FAIL Wave P2: expected 0 imports for full container/map/strbuf/sync/sha256 plugin, got:", imps);
+  process.exit(1);
+}
+const inst = new WebAssembly.Instance(mod, {});
+const exp = inst.exports;
+const countLive = () => {
+  const dv = new DataView(exp.memory.buffer);
+  const ctl = exp.__pion_slab_ctl.value >>> 0;
+  const hp = dv.getUint32(ctl + 36, true);
+  const hb = dv.getUint32(ctl + 44, true);
+  let cur = hb, live = 0;
+  while (cur + 8 <= hp) {
+    const sz = dv.getUint32(cur, true);
+    const magic = dv.getUint32(cur + 4, true);
+    if (sz < 16 || cur + sz > hp) { console.error("FAIL Wave P2 heap corrupt", cur, sz, hp); process.exit(1); }
+    if (magic === 0x50494f4e) {
+      const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+      if ((flags & 2) === 0) live++;
+    }
+    cur += sz;
+  }
+  return live;
+};
+const baseLive = countLive();
+if (exp.p2_test_arrays() !== 1) { console.error("FAIL Wave P2 arrays"); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P2 arrays leak:", countLive(), baseLive); process.exit(1); }
+if (exp.p2_test_maps() !== 1) { console.error("FAIL Wave P2 maps"); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P2 maps leak:", countLive(), baseLive); process.exit(1); }
+if (exp.p2_test_strings_strbuf_bytes() !== 1) { console.error("FAIL Wave P2 strings/strbuf/bytes"); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P2 strings/strbuf/bytes leak:", countLive(), baseLive); process.exit(1); }
+if (exp.p2_test_sync_and_sha256() !== 1) { console.error("FAIL Wave P2 sync/sha256"); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P2 sync/sha256 leak:", countLive(), baseLive); process.exit(1); }
+if (exp.p2_test_arr_len_indirect() !== 1 || Number(exp.p2_arr_len_ptr()) <= 0) {
+  console.error("FAIL Wave P2 arr_len fn ptr");
+  process.exit(1);
+}
+if (countLive() !== baseLive) { console.error("FAIL Wave P2 arr_len leak:", countLive(), baseLive); process.exit(1); }
+console.log("  wave_p2_full_zero_glue (" + wasmPath.split("/").pop() + " imports=0 size=" + bytes.length + "B leaked=0): OK");
+' "$wp"
+done
+
+node -e '
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const mod = new WebAssembly.Module(bytes);
+const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
+const allowed = new Set(["pion_rt.__pion_rt_abi_v3", "pion_rt.pion_world_init"]);
+for (const n of impNames) {
+  if (!allowed.has(n)) {
+    console.error("FAIL Wave P2 scope unexpected import:", impNames);
+    process.exit(1);
+  }
+}
+const inst = new WebAssembly.Instance(mod, impNames.length ? {
+  pion_rt: {
+    __pion_rt_abi_v3: () => {},
+    pion_world_init: () => 0n,
+  },
+} : {});
+if (inst.exports.main(0, 0n) !== 42) { console.error("FAIL Wave P2 scope result"); process.exit(1); }
+console.log("  wave_p2_scope_spawn (inline+closure-var imports=[" + impNames.join(",") + "]): OK");
+' "$P2_DIR/scope_plugin.wasm"
+
+node -e '
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const mod = new WebAssembly.Module(bytes);
+const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
+const allowed = new Set(["pion_rt.__pion_rt_abi_v3", "pion_rt.pion_panic", "pion_rt.pion_panic_oob"]);
+for (const n of impNames) {
+  if (!allowed.has(n)) {
+    console.error("FAIL Wave P2 simd/bytes unexpected import:", impNames);
+    process.exit(1);
+  }
+}
+const inst = new WebAssembly.Instance(mod, {
+  pion_rt: {
+    __pion_rt_abi_v3: () => {},
+    pion_panic: () => { throw new Error("panic"); },
+    pion_panic_oob: () => { throw new Error("oob"); },
+  },
+});
+if (inst.exports.p2_simd_check() !== 1) { console.error("FAIL Wave P2 simd/bytes check"); process.exit(1); }
+let oobCaught = false;
+try { inst.exports.p2_bytes_copy_oob(); } catch (e) { oobCaught = String(e).includes("oob"); }
+if (!oobCaught) { console.error("FAIL Wave P2 bytes_copy_to_ptr OOB did not call pion_panic_oob"); process.exit(1); }
+console.log("  wave_p2_simd_bytes (imports=[" + impNames.join(",") + "] no-js-rt oob=ok): OK");
+' "$P2_DIR/simd_and_bytes_plugin.wasm"
+
+node -e '
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const mod = new WebAssembly.Module(bytes);
+if (WebAssembly.Module.imports(mod).length !== 0) { console.error("FAIL Wave P2 shadow imports"); process.exit(1); }
+const inst = new WebAssembly.Instance(mod, {});
+if (inst.exports.run_shadow_p2() !== 1) { console.error("FAIL Wave P2 shadow result"); process.exit(1); }
+console.log("  wave_p2_user_shadow (imports=0 custom sha256_hex): OK");
+' "$P2_DIR/shadow_p2.wasm"
+
 echo "p29c_wasm32 E2E: OK"
