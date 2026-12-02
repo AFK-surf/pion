@@ -1583,3 +1583,123 @@ test "wave10_immortal_and_xblock_fast_path_parity" {
   }
   assert_eq(fast_cnt, 3)
 }
+
+///|
+test "cleanup_wasm32_rc_ssa_opts treats panic/trap branches as RC barriers" {
+  // 1. Same-block forward trap branch: native cancels (process abort), Wasm32 MUST keep.
+  let same_trap =
+    "function l $f_same_trap(l %x, w %c) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @ok, @oob\n" +
+    "@oob\n" +
+    "    call $pion_panic(l 0)\n" +
+    "    hlt\n" +
+    "@ok\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret %x\n" +
+    "}\n"
+  let nat_same = cleanup_native_rc_ssa_opts(same_trap, 0)
+  let w32_same = cleanup_wasm32_rc_ssa_opts(same_trap, 0)
+  assert_eq(nat_same.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(nat_same.contains("call $pion_rc_dec(l %x)"), false)
+  assert_eq(w32_same.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(w32_same.contains("call $pion_rc_dec(l %x)"), true)
+
+  // 2. Cross-block diamond with trap branch: native cancels, Wasm32 (and mask=8 / 3b) MUST keep.
+  let xb_trap =
+    "function l $f_xb_trap(l %x, w %c, w %d) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @left, @right\n" +
+    "@left\n" +
+    "    jnz %d, @oob, @ok\n" +
+    "@oob\n" +
+    "    call $pion_panic_oob(l 0, l 0)\n" +
+    "    hlt\n" +
+    "@ok\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 1\n" +
+    "@right\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 0\n" +
+    "}\n"
+  let nat_xb = cleanup_native_rc_ssa_opts(xb_trap, 0)
+  let nat_xb_3b = cleanup_native_rc_ssa_opts(xb_trap, 8)
+  let w32_xb = cleanup_wasm32_rc_ssa_opts(xb_trap, 0)
+  assert_eq(nat_xb.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(nat_xb.contains("call $pion_rc_dec(l %x)"), false)
+  assert_eq(nat_xb_3b.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(nat_xb_3b.contains("call $pion_rc_dec(l %x)"), true)
+  assert_eq(w32_xb.contains("call $pion_rc_inc(l %x)"), true)
+  assert_eq(w32_xb.contains("call $pion_rc_dec(l %x)"), true)
+
+  // 3. Safe non-trap optimizations still run on Wasm32: adjacent same-block pair,
+  // non-trap cross-block diamond (all paths release), and immortal RC elimination.
+  let safe_ssa =
+    "function l $f_safe(l %x, w %c) {\n" +
+    "@start\n" +
+    "    %h =l add $pion_str_1_hdr, 24\n" +
+    "    call $pion_rc_inc(l %h)\n" +
+    "    call $pion_rc_dec(l %h)\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    jnz %c, @left, @right\n" +
+    "@left\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 1\n" +
+    "@right\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret 0\n" +
+    "}\n"
+  let w32_safe = cleanup_wasm32_rc_ssa_opts(safe_ssa, 0)
+  assert_eq(w32_safe.contains("call $pion_rc_inc("), false)
+  assert_eq(w32_safe.contains("call $pion_rc_dec("), false)
+
+  // 4. Trapping integer div/udiv/rem/urem MUST act as RC barriers on Wasm32
+  // (both same-block and cross-block), while non-trapping float `=d div` still cancels.
+  let ops = ["=w div 20, %n", "=w udiv 20, %n", "=w rem 20, %n", "=w urem 20, %n", "=l div 20, %nl", "=l rem 20, %nl"]
+  let mut oi = 0
+  while oi < ops.length() {
+    let same_div =
+      "function l $f_div(l %x, w %n, l %nl) {\n" +
+      "@start\n" +
+      "    call $pion_rc_inc(l %x)\n" +
+      "    %q " + ops[oi] + "\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret %x\n" +
+      "}\n"
+    let w32_div = cleanup_wasm32_rc_ssa_opts(same_div, 0)
+    assert_eq(w32_div.contains("call $pion_rc_inc(l %x)"), true)
+    assert_eq(w32_div.contains("call $pion_rc_dec(l %x)"), true)
+    let xb_div =
+      "function l $f_xb_div(l %x, w %c, w %n, l %nl) {\n" +
+      "@start\n" +
+      "    call $pion_rc_inc(l %x)\n" +
+      "    jnz %c, @left, @right\n" +
+      "@left\n" +
+      "    %q " + ops[oi] + "\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret 1\n" +
+      "@right\n" +
+      "    call $pion_rc_dec(l %x)\n" +
+      "    ret 0\n" +
+      "}\n"
+    let w32_xb_div = cleanup_wasm32_rc_ssa_opts(xb_div, 0)
+    assert_eq(w32_xb_div.contains("call $pion_rc_inc(l %x)"), true)
+    assert_eq(w32_xb_div.contains("call $pion_rc_dec(l %x)"), true)
+    oi = oi + 1
+  }
+  let fp_div =
+    "function l $f_fdiv(l %x, d %a, d %b) {\n" +
+    "@start\n" +
+    "    call $pion_rc_inc(l %x)\n" +
+    "    %q =d div %a, %b\n" +
+    "    call $pion_rc_dec(l %x)\n" +
+    "    ret %x\n" +
+    "}\n"
+  let w32_fp = cleanup_wasm32_rc_ssa_opts(fp_div, 0)
+  assert_eq(w32_fp.contains("call $pion_rc_inc(l %x)"), false)
+  assert_eq(w32_fp.contains("call $pion_rc_dec(l %x)"), false)
+}

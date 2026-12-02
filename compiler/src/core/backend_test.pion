@@ -25636,3 +25636,154 @@ test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   let ssa_dbg_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, false).ssa
   assert_true(ssa_dbg_src == ssa_dbg_stub, "dbg src != stub (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_stub.length().to_string() + ")")
 }
+
+///|
+test "p130 wasm32 compact box and closure helpers with extern C collision avoidance" {
+  let src =
+    #|pub enum Tagged {
+    #|  Empty
+    #|  One(String)
+    #|  Two(Int, Float)
+    #|  Three(String, Double, Bool)
+    #|}
+    #|pub enum Niche2 {
+    #|  Nil
+    #|  Pair(String, Int)
+    #|}
+    #|pub struct S2 { a : String, b : Int }
+    #|pub struct S3 { a : Int, b : Float, c : Double }
+    #|pub struct S4 { a : String, b : Int, c : Bool, d : String }
+    #|pub fn mk_boxes(s : String, n : Int) -> Int {
+    #|  let o : Option[Int] = Some(n)
+    #|  let r1 : Result[String, Int] = Ok(s)
+    #|  let r2 : Result[String, Int] = Err(n)
+    #|  let t1 = Tagged::One(s)
+    #|  let t2 = Tagged::Two(n, 1.5f)
+    #|  let t3 = Tagged::Three(s, 2.25, true)
+    #|  let n2 = Niche2::Pair(s, n)
+    #|  let s2 = S2::{ a: s, b: n }
+    #|  let s3 = S3::{ a: n, b: -1.5f, c: 3.5 }
+    #|  let s4 = S4::{ a: s, b: n, c: true, d: "z" }
+    #|  let tp2 = (s, n)
+    #|  let tp3 = (n, 1.0f, s)
+    #|  let tp4 = (s, n, true, 2.0)
+    #|  let c_scalar = fn(x : Int) -> Int { x + n }
+    #|  let c_rc1 = fn(x : Int) -> Int { x + s.length() }
+    #|  let mut acc = 0
+    #|  let c_rc2 = fn(x : Int) -> Int { acc = acc + x + s.length(); acc }
+    #|  let c_rc3 = fn(x : Int) -> Int { x + n + s.length() + s2.b }
+    #|  let c_rc4 = fn(x : Int) -> Int { x + n + s.length() + s2.b + s4.d.length() }
+    #|  let mut tot = c_scalar(1) + c_rc1(2) + c_rc2(3) + c_rc3(4) + c_rc4(5)
+    #|  tot = tot + s3.a + tp2.1 + tp3.0 + tp4.1
+    #|  match o { Some(v) => tot = tot + v; None => () }
+    #|  match r1 { Ok(v) => tot = tot + v.length(); Err(e) => tot = tot + e }
+    #|  match r2 { Ok(v) => tot = tot + v.length(); Err(e) => tot = tot + e }
+    #|  match t1 { Tagged::One(v) => tot = tot + v.length(); _ => () }
+    #|  match t2 { Tagged::Two(a, _) => tot = tot + a; _ => () }
+    #|  match t3 { Tagged::Three(v, _, _) => tot = tot + v.length(); _ => () }
+    #|  match n2 { Niche2::Pair(v, a) => tot = tot + v.length() + a; Niche2::Nil => () }
+    #|  tot
+    #|}
+  let cr = check_source_files_with_imports("w3b", ["w3b.pion"], [src], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  // Native must never emit Wasm32 compact allocation/closure helpers.
+  let nat = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(!nat.contains("w_box2"), nat)
+  assert_true(!nat.contains("w_clo1"), nat)
+  // Wasm32 emits all 7 compact helpers and produces a valid Wasm module.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_box2("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_box3("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_box4("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_clo1(l %fn, l %c0, l %drop)"), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_clo2("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_clo3("), wssa)
+  assert_true(wssa.contains("function l $__pion_pkg_w3b_w_clo4("), wssa)
+  let wb = emit_wasm_from_ssa(cleanup_native_rc_ssa_opts(wssa, 0))
+  assert_true(wb.length() > 64, "expected valid wasm module for Wave 3B helpers")
+
+  // User `extern "C"` exports and custom `--entry-symbol` colliding with
+  // `__pion_w_box2` / `__pion_w_clo1` must cleanly disambiguate.
+  let clash_src =
+    #|pub extern "C" fn u1(x : Int) -> Int = "__pion_w_box2" { x + 1 }
+    #|pub extern "C" fn u2(x : Int) -> Int = "__pion_w_clo1" { x + 2 }
+    #|pub extern "C" fn u3(x : Int) -> Int = "__pion_pkg_w3bc_w_box2" { x + 3 }
+    #|pub fn run_clo(s : String) -> Int {
+    #|  let o : Option[Int] = Some(7)
+    #|  let f = fn(y : Int) -> Int { y + s.length() }
+    #|  let v = match o { Some(k) => k; None => 0 }
+    #|  f(v)
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  u1(10) + u2(20) + u3(30) + run_clo("hi")
+    #|}
+  let cprep = match cli_prepare_qbe_units("w3bc", ["w3bc.pion"], [clash_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let c_wasm = emit_qbe_unit_entry_target(cprep, 0, true, "wasm32", "__pion_w_box2_1", false)
+  assert_true(c_wasm.contains("export function w $__pion_w_box2(w "), c_wasm)
+  assert_true(c_wasm.contains("export function w $__pion_w_box2_1("), c_wasm)
+  assert_true(c_wasm.contains("function l $__pion_w_box2_2("), c_wasm)
+  assert_true(c_wasm.contains("call $__pion_w_box2_2("), c_wasm)
+  assert_true(c_wasm.contains("export function w $__pion_w_clo1(w "), c_wasm)
+  assert_true(c_wasm.contains("function l $__pion_w_clo1_1("), c_wasm)
+  assert_true(c_wasm.contains("call $__pion_w_clo1_1("), c_wasm)
+  let cw_bytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(c_wasm, 0))
+  assert_true(cw_bytes.length() > 64, "expected valid wasm module on extern C helper clash")
+  let ccr_mp = check_source_files_with_imports("w3bc", ["w3bc.pion"], [clash_src], [], true)
+  assert_eq(ccr_mp.diagnostics.length(), 0)
+  let c_mp_res = emit_qbe_package_multi_entry_target_opts_syms(
+    ccr_mp.pkg,
+    ccr_mp.tc,
+    true,
+    true,
+    [],
+    true,
+    "wasm32",
+    "main",
+    false,
+    0,
+    true,
+  )
+  let c_mp = c_mp_res.ssa
+  assert_true(c_mp.contains("export function w $__pion_pkg_w3bc_w_box2(w "), c_mp)
+  assert_true(c_mp.contains("function l $__pion_pkg_w3bc_w_box2_1("), c_mp)
+  assert_true(c_mp.contains("call $__pion_pkg_w3bc_w_box2_1("), c_mp)
+  // Profiler sidecar identity: compiler helpers classify as `runtime_mem` (surviving
+  // multi-pkg namespace remap), while user `extern "C"` exports keep their user/extern
+  // identity and unrecorded host imports remain `external`.
+  let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(c_mp, c_mp_res.syms_sidecar, "p_w3bc__")
+  assert_true(ns_ssa.contains("function l $p_w3bc____pion_pkg_w3bc_w_box2_1("), ns_ssa)
+  let sc = prof_parse_sidecar_syms(ns_syms)
+  let dm_helper = demangle_symbol_with_sidecar("p_w3bc____pion_pkg_w3bc_w_box2_1", sc)
+  assert_eq(dm_helper.category, "runtime_mem")
+  assert_eq(dm_helper.pretty, "__pion_w_box2")
+  let dm_user_c = demangle_symbol_with_sidecar("__pion_pkg_w3bc_w_box2", sc)
+  assert_eq(dm_user_c.category, "user")
+  assert_eq(dm_user_c.kind, "extern")
+  assert_eq(dm_user_c.pretty, "u3")
+  let dm_host_c = demangle_symbol_with_sidecar("__pion_w_clo2", sc)
+  assert_eq(dm_host_c.category, "external")
+  // Cross-unit final disambiguation (`__u0_1`) must also remap unit sidecars so
+  // a cross-package colliding `extern "C"` export preserves user identity while
+  // the disambiguated helper remains `runtime_mem`.
+  let u1_ssa =
+    "export function w $p_w3bc____pion_pkg_w3bc_w_box2_1(w %x) {\n@start\n    ret %x\n}\n"
+  let u1_syms = "p_w3bc____pion_pkg_w3bc_w_box2_1\tapp_c\textern\tapp\tapp.pion\t1\n"
+  let (dis_ssas, dis_syms) = wasm_disambiguate_unit_locals_with_syms(
+    [ns_ssa, u1_ssa],
+    [ns_syms, u1_syms],
+  )
+  assert_true(dis_ssas[0].contains("function l $p_w3bc____pion_pkg_w3bc_w_box2_1__u0_1("), dis_ssas[0])
+  let sc_dis = prof_parse_sidecar_syms(dis_syms[0] + "\n" + dis_syms[1])
+  let dm_dis_helper = demangle_symbol_with_sidecar("p_w3bc____pion_pkg_w3bc_w_box2_1__u0_1", sc_dis)
+  assert_eq(dm_dis_helper.category, "runtime_mem")
+  assert_eq(dm_dis_helper.pretty, "__pion_w_box2")
+  let dm_dis_user = demangle_symbol_with_sidecar("p_w3bc____pion_pkg_w3bc_w_box2_1", sc_dis)
+  assert_eq(dm_dis_user.category, "user")
+  assert_eq(dm_dis_user.pretty, "app_c")
+}

@@ -1327,6 +1327,8 @@ m = re.search(r"function [^\n]*\$[A-Za-z0-9_]*aa3app[A-Za-z0-9_]*main\(.*?\n\}",
 assert m, "aa3app main not found"
 body = m.group(0)
 allocs = re.findall(r"\$pion_alloc_uninit\(w (\d+), w (\d+), l ([^)]+)\)", body)
+for k, tag, drop in re.findall(r"__pion_[A-Za-z0-9_]*w_box([234])\(w (\d+), l ([^,)]+),", body):
+    allocs.append((str(int(k) * 8), tag, drop))
 drops = sorted(set(a[2] for a in allocs))
 print("aa3app main alloc drop operands:", drops)
 # Wasm32 namespaces file-local symbols per package (`pion_drop_slots_<pkg>__<key>`).

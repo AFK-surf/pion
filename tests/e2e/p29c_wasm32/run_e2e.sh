@@ -7378,4 +7378,478 @@ const { pathToFileURL } = require("url");
 done
 echo "  wasm_size_opts (Wave 3A Mutex alias shadow N=7,8 nat=0 wasm=0): OK"
 
+# Regression 9 (Wave 3B): compact w_box2..4 & w_clo1..4 helpers + Wasm32 RC cleanup
+# parity across native & Wasm32 (Node + Web), 0 slab leaks, and extern "C" clash safety.
+cat > "$WSZ_DIR/w3b_helpers.pion" <<'EOF'
+enum Tagged {
+  Empty
+  One(String)
+  Two(Int, Float)
+  Three(String, Double, Bool)
+}
+
+enum Niche2 {
+  Nil
+  Pair(String, Int)
+}
+
+struct Box2 { a : String, b : Int }
+struct Box3 { a : Int, b : Float, c : Double }
+struct Box4 { a : String, b : Int, c : UInt, d : String }
+
+fn run_once(k : Int) -> String {
+  let s = "item_" + k.to_string()
+  let s2 = "tag_" + (k + 1).to_string()
+  let o_int : Option[Int] = Some(-k)
+  let r_ok : Result[String, Int] = Ok(s)
+  let r_err : Result[String, Int] = Err(k + 10)
+  let t1 = Tagged::One(s)
+  let t2 = Tagged::Two(-7, -1.5f)
+  let t3 = Tagged::Three(s2, 2.25, k % 2 == 0)
+  let n2 = Niche2::Pair(s, k * 3)
+  let b2 = Box2::{ a: s, b: -k }
+  let b3 = Box3::{ a: k, b: 0.25f, c: -3.5 }
+  let b4 = Box4::{ a: s, b: k, c: 4000000000U, d: s2 }
+  let b4_sp = Box4::{ ..b4, b: k + 5 }
+  let tp2 = (s, -11)
+  let tp3 = (k, -0.5f, s2)
+  let tp4 = (s, k, true, 1.5)
+  let c0 = fn(x : Int) -> Int { x + k }
+  let c1 = fn(x : Int) -> Int { x + s.length() }
+  let mut cell = k
+  let c2 = fn(x : Int) -> Int { cell = cell + x + s.length(); cell }
+  let c3 = fn(x : Int) -> Int { x + k + s.length() + b2.b }
+  let c4 = fn(x : Int) -> Int { x + k + s.length() + b2.b + b4_sp.d.length() }
+  let mut sum = c0(1) + c1(2) + c2(3) + c2(4) + c3(5) + c4(6)
+  sum = sum + b3.a + tp2.1 + tp3.0 + tp4.1 + b4_sp.b
+  let mut fsum = 0.0
+  match o_int { Some(v) => sum = sum + v; None => () }
+  match r_ok { Ok(v) => sum = sum + v.length(); Err(e) => sum = sum + e }
+  match r_err { Ok(v) => sum = sum + v.length(); Err(e) => sum = sum + e }
+  match t1 { Tagged::One(v) => sum = sum + v.length(); _ => () }
+  match t2 { Tagged::Two(a, f) => { sum = sum + a; fsum = fsum + f.to_double() }; _ => () }
+  match t3 { Tagged::Three(v, d, b) => { sum = sum + v.length() + (if b { 1 } else { 0 }); fsum = fsum + d }; _ => () }
+  match n2 { Niche2::Pair(v, a) => sum = sum + v.length() + a; Niche2::Nil => () }
+  fsum = fsum + b3.b.to_double() + b3.c + tp3.1.to_double() + tp4.3
+  sum.to_string() + ":" + b4_sp.c.to_string() + ":" + fsum.to_string() + ":" + cell.to_string()
+}
+
+pub extern "C" fn w3b_probe(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + run_once(i).length()
+    i = i + 1
+  }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, run_once(3) + "|" + run_once(4))
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_nat" "$PIONC" build "$WSZ_DIR/w3b_helpers.pion" -o "$WSZ_DIR/w3b_helpers_nat"
+W3B_NAT_OUT="$("$WSZ_DIR/w3b_helpers_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3b_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3b_helpers.pion" -o "$WSZ_DIR/w3b_helpers.wasm"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL w3b_helpers: invalid wasm"); process.exit(1); }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== natOut.trim()) {
+    console.error("FAIL w3b_helpers parity:", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+  const countNonImmortal = () => {
+    const dv = new DataView(instance.exports.memory.buffer);
+    const ctl = instance.exports.__pion_slab_ctl.value >>> 0;
+    const hp = dv.getUint32(ctl + 36, true);
+    const hb = dv.getUint32(ctl + 44, true);
+    let cur = hb, live = 0;
+    while (cur + 8 <= hp) {
+      const sz = dv.getUint32(cur, true);
+      const magic = dv.getUint32(cur + 4, true);
+      if (sz < 16 || cur + sz > hp) {
+        console.error("FAIL w3b heap corrupt at", cur, sz);
+        process.exit(1);
+      }
+      if (magic === 0x50494f4e) {
+        const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+        if ((flags & 2) === 0) live++;
+      }
+      cur += sz;
+    }
+    return live;
+  };
+  const baseLive = countNonImmortal();
+  const p = instance.exports.w3b_probe(20);
+  const afterLive = countNonImmortal();
+  if (p <= 0 || baseLive !== 0 || afterLive !== 0) {
+    console.error("FAIL w3b_helpers leak: baseLive=" + baseLive + " afterLive=" + afterLive + " p=" + p);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B w_box2..4 + w_clo1..4 + RC cleanup " + rtPath.split("/").pop() + " leaked=0): OK (" + out.trim() + ")");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_helpers.wasm" "$rt_path" "$W3B_NAT_OUT"
+done
+
+cat > "$WSZ_DIR/w3b_clash.pion" <<'EOF'
+pub extern "C" fn user_b2(x : Int) -> Int = "__pion_w_box2" { x + 1 }
+pub extern "C" fn user_c1(x : Int) -> Int = "__pion_w_clo1" { x + 2 }
+
+fn run_clo(s : String) -> Int {
+  let o : Option[Int] = Some(5)
+  let f = fn(y : Int) -> Int { y + s.length() }
+  let v = match o { Some(k) => k; None => 0 }
+  f(v)
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, (user_b2(10) + user_c1(20) + run_clo("he" + "llo")).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_clash_nat" "$PIONC" build "$WSZ_DIR/w3b_clash.pion" -o "$WSZ_DIR/w3b_clash_nat"
+W3B_CLASH_NAT="$("$WSZ_DIR/w3b_clash_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3b_clash_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3b_clash.pion" -o "$WSZ_DIR/w3b_clash.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL w3b_clash: invalid wasm"); process.exit(1); }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "43" || natOut.trim() !== "43") {
+    console.error("FAIL w3b_clash:", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B extern C helper clash nat=43 wasm=43): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_clash.wasm" "$PION_WASM_RT" "$W3B_CLASH_NAT"
+
+# Regression 9b: Wasm32 --profile=alloc,rc classifies compiler w_clo*/w_box* helpers
+# as `runtime_mem` (never `external`) while preserving same-named user `extern "C"` exports,
+# across both single-file and multi-package (including pre-warmed non-profiled CAS).
+cat > "$WSZ_DIR/w3b_prof.pion" <<'EOF'
+pub extern "C" fn user_c2(x : Int) -> Int = "__pion_w_clo2" {
+  let s = "u" + x.to_string()
+  s.length() + 7
+}
+
+fn make_clo(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    acc = acc + user_c2(i)
+    let f = make_clo("aa" + i.to_string(), "bb" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+W3B_PROF_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_prof.pion")"
+mkdir -p "$WSZ_DIR/w3b_mp_prof/lib" "$WSZ_DIR/w3b_mp_prof/app"
+cat > "$WSZ_DIR/w3b_mp_prof/pion.toml" <<'EOF'
+[workspace]
+members = ["lib", "app"]
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/lib/pion.toml" <<'EOF'
+[package]
+name = "w3b_lib"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/lib/lib.pion" <<'EOF'
+pub fn make_clo2(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/app/pion.toml" <<'EOF'
+[package]
+name = "w3b_app"
+version = "0.1.0"
+
+[dependencies]
+w3b_lib = { path = "../lib" }
+EOF
+cat > "$WSZ_DIR/w3b_mp_prof/app/main.pion" <<'EOF'
+import "w3b_lib"
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    let f = w3b_lib::make_clo2("x" + i.to_string(), "y" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+# Pre-warm CAS with a normal (non-profiled) build first to verify CAS-hit .syms backfill.
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_mp_prof.wasm" "$WSZ_DIR/w3b_mp_prof/app"
+W3B_MP_PROF_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
+python3 - "$W3B_PROF_JSON" "$W3B_MP_PROF_JSON" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+funcs = rep.get("top_functions", [])
+wclo_helper = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2_1"]
+user_c2 = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2"]
+assert len(wclo_helper) == 1, f"expected __pion_w_clo2_1 frame in wasm32 profile report: {funcs}"
+assert wclo_helper[0]["category"] == "runtime_mem", f"w_clo2 helper must be runtime_mem, got: {wclo_helper[0]}"
+assert len(user_c2) == 1, f"expected user extern C __pion_w_clo2 frame in wasm32 profile report: {funcs}"
+assert user_c2[0]["category"] == "user" and user_c2[0]["name"] == "user_c2", f"user extern C must keep user/extern identity, got: {user_c2[0]}"
+
+mrep = json.loads(sys.argv[2])
+mfuncs = mrep.get("top_functions", [])
+mwclo = [f for f in mfuncs if "w_clo2" in f.get("raw_sym", "") or "w_clo2" in f.get("name", "")]
+assert len(mwclo) > 0, f"expected multi-pkg w_clo2 frame in wasm32 profile report: {mfuncs}"
+for f in mwclo:
+    assert f["category"] == "runtime_mem", f"multi-pkg w_clo2 helper must be runtime_mem, got: {f}"
+print(f"  wasm_size_opts (Wave 3B wasm32 --profile=alloc,rc single={wclo_helper[0]['raw_sym']}:{wclo_helper[0]['category']} user={user_c2[0]['name']}:{user_c2[0]['category']} mp={mwclo[0]['raw_sym']}:{mwclo[0]['category']}): OK")
+PY
+
+# Regression 9c: Wasm32 panic-branch RC barrier + instance re-entry after OOB exception.
+cat > "$WSZ_DIR/w3b_oob_reentry.pion" <<'EOF'
+fn touch_oob(xs : Array[Int], idx : Int, s : String) -> Int {
+  let v = xs[idx]
+  v + s.length()
+}
+
+pub extern "C" fn trigger_oob(idx : Int) -> Int = "trigger_oob" {
+  let xs = [10, 20, 30]
+  let s = "re" + "entry"
+  touch_oob(xs, idx, s)
+}
+
+pub extern "C" fn ping() -> Int = "ping" {
+  let a = "ok" + "!"
+  34 + a.length()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, ping().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_oob" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_oob.wasm" "$WSZ_DIR/w3b_oob_reentry.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({ print: () => {}, println: () => {} });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const ok1 = instance.exports.trigger_oob(1);
+  let trapped = false;
+  try { instance.exports.trigger_oob(99); } catch (_) { trapped = true; }
+  const p1 = instance.exports.ping();
+  const p2 = instance.exports.ping();
+  if (ok1 !== 27 || !trapped || p1 !== 37 || p2 !== 37) {
+    console.error("FAIL w3b_oob_reentry:", { ok1, trapped, p1, p2 });
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B OOB panic re-entry " + rtPath.split("/").pop() + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_oob.wasm" "$rt_path"
+done
+
+# Regression 9d: Integer divide-by-zero Wasm32 trap barrier + instance re-entry,
+# cross-package `__u0_1` sidecar remap, same-filename different-line single-file
+# profile isolation, and CAS eviction removing all Wasm `.syms`/`.wasm.syms`.
+cat > "$WSZ_DIR/w3b_div_reentry.pion" <<'EOF'
+fn div_with_rc(n : Int, s : String) -> Int {
+  let q = 20 / n
+  q + s.length()
+}
+
+pub extern "C" fn trigger_div(n : Int) -> Int = "trigger_div" {
+  let s = "re" + "entry"
+  div_with_rc(n, s)
+}
+
+pub extern "C" fn ping() -> Int = "ping" {
+  let a = "ok" + "!"
+  34 + a.length()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, ping().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_div" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_div.wasm" "$WSZ_DIR/w3b_div_reentry.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({ print: () => {}, println: () => {} });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const ok1 = instance.exports.trigger_div(2);
+  let trapped = false;
+  try { instance.exports.trigger_div(0); } catch (_) { trapped = true; }
+  const p1 = instance.exports.ping();
+  const p2 = instance.exports.ping();
+  if (ok1 !== 17 || !trapped || p1 !== 37 || p2 !== 37) {
+    console.error("FAIL w3b_div_reentry:", { ok1, trapped, p1, p2 });
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B div-by-zero re-entry " + rtPath.split("/").pop() + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_div.wasm" "$rt_path"
+done
+
+# Cross-package `__u0_1` collision: discover dependency's namespaced `w_clo2` symbol,
+# export a user C function with that exact name in app, and verify profile keeps both
+# `user` (app C export) and `runtime_mem` (disambiguated `__u0_1` helper).
+W3B_DEP_SYM="$(python3 - "$W3B_MP_PROF_JSON" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+for f in rep.get("top_functions", []):
+    if "w_clo2" in f.get("raw_sym", ""):
+        print(f["raw_sym"])
+        break
+PY
+)"
+cat > "$WSZ_DIR/w3b_mp_prof/app/main.pion" <<EOF
+import "w3b_lib"
+
+pub extern "C" fn app_clash(x : Int) -> Int = "${W3B_DEP_SYM}" {
+  let s = "c" + x.to_string()
+  s.length() + 5
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    acc = acc + app_clash(i)
+    let f = w3b_lib::make_clo2("x" + i.to_string(), "y" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+W3B_MP_CLASH_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
+python3 - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+dep_sym = sys.argv[2]
+funcs = rep.get("top_functions", [])
+user_f = [f for f in funcs if f.get("raw_sym") == dep_sym]
+dis_f = [f for f in funcs if f.get("raw_sym", "").startswith(dep_sym + "__u")]
+assert len(user_f) == 1 and user_f[0]["category"] == "user" and user_f[0]["name"] == "app_clash", f"expected user app_clash at {dep_sym}, got: {funcs}"
+assert len(dis_f) == 1 and dis_f[0]["category"] == "runtime_mem", f"expected disambiguated __u*_1 helper as runtime_mem, got: {funcs}"
+print(f"  wasm_size_opts (Wave 3B cross-pkg __u0_1 profile remap helper={dis_f[0]['raw_sym']}:runtime_mem user={user_f[0]['name']}:user): OK")
+PY
+
+# Same-filename different-line single-file profile isolation (distinct CAS .wasm/.syms keys)
+mkdir -p "$WSZ_DIR/w3b_line1" "$WSZ_DIR/w3b_line16"
+cat > "$WSZ_DIR/w3b_line1/a.pion" <<'EOF'
+fn factory(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+pub fn main(world : World) -> Int {
+  let f = factory("p" + "q", "r" + "s")
+  io_println(world, f(1).to_string())
+  0
+}
+EOF
+printf '\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' > "$WSZ_DIR/w3b_line16/a.pion"
+cat "$WSZ_DIR/w3b_line1/a.pion" >> "$WSZ_DIR/w3b_line16/a.pion"
+W3B_L1_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line1/a.pion")"
+W3B_L16_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line16/a.pion")"
+python3 - "$W3B_L1_JSON" "$W3B_L16_JSON" "$WSZ_CAS/w3b_iso/bin" <<'PY'
+import glob, json, os, sys
+r1 = json.loads(sys.argv[1])
+r16 = json.loads(sys.argv[2])
+f1 = [f for f in r1.get("top_functions", []) if f.get("name") == "factory"]
+f16 = [f for f in r16.get("top_functions", []) if f.get("name") == "factory"]
+assert len(f1) == 1 and f1[0]["line"] == 1 and "w3b_line1" in f1[0]["file"], f"line1 mismatch: {f1}"
+assert len(f16) == 1 and f16[0]["line"] == 16 and "w3b_line16" in f16[0]["file"], f"line16 mismatch: {f16}"
+syms = glob.glob(os.path.join(sys.argv[3], "*.wasm.syms"))
+assert len(syms) >= 2, f"expected distinct .wasm.syms per file/line, got {syms}"
+print(f"  wasm_size_opts (Wave 3B single-file profile .syms isolation line1={f1[0]['line']} line16={f16[0]['line']} files={len(syms)}): OK")
+PY
+
+# Cross-worktree shared-CAS multi-pkg Wasm32 profile isolation: copying the same
+# 2-pkg workspace to `wsa` and `wsb` sharing one CAS must report `wsb` paths on `wsb`
+# (both normal CAS hit and `--emit-ssa` forced relink), never stale `wsa` paths.
+cp -R "$WSZ_DIR/w3b_mp_prof" "$WSZ_DIR/w3b_wsa"
+cp -R "$WSZ_DIR/w3b_mp_prof" "$WSZ_DIR/w3b_wsb"
+W3B_WSA_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsa/app")"
+W3B_WSB_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsb/app")"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" build --release --target wasm32 --profile=alloc,rc --emit-ssa "$WSZ_DIR/w3b_wsb_relink.ssa" -o "$WSZ_DIR/w3b_wsb_relink.wasm" "$WSZ_DIR/w3b_wsb/app"
+python3 - "$W3B_WSA_JSON" "$W3B_WSB_JSON" "$WSZ_DIR/w3b_wsb_relink.wasm.syms" <<'PY'
+import json, sys
+ra = json.loads(sys.argv[1])
+rb = json.loads(sys.argv[2])
+fa = [f for f in ra.get("top_functions", []) if f.get("file")]
+fb = [f for f in rb.get("top_functions", []) if f.get("file")]
+assert len(fa) > 0 and all("w3b_wsa" in f["file"] and "w3b_wsb" not in f["file"] for f in fa), f"wsa paths wrong: {fa}"
+assert len(fb) > 0 and all("w3b_wsb" in f["file"] and "w3b_wsa" not in f["file"] for f in fb), f"wsb paths leaked wsa: {fb}"
+relink_syms = open(sys.argv[3]).read()
+assert "w3b_wsb" in relink_syms and "w3b_wsa" not in relink_syms, f"relink .syms leaked wsa:\n{relink_syms}"
+print(f"  wasm_size_opts (Wave 3B cross-worktree shared-CAS profile paths wsa={len(fa)} wsb={len(fb)} relink=clean): OK")
+PY
+
+# CAS eviction must also delete Wasm package `.syms` and module `.wasm.syms`
+mkdir -p "$WSZ_DIR/w3b_evict_other/app"
+cat > "$WSZ_DIR/w3b_evict_other/pion.toml" <<'EOF'
+[workspace]
+members = ["app"]
+EOF
+cat > "$WSZ_DIR/w3b_evict_other/app/pion.toml" <<'EOF'
+[package]
+name = "w3b_ev_other"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/w3b_evict_other/app/main.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, "evict")
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" PION_CACHE_MAX_KB=1 "$PIONC" build --target wasm32 -o "$WSZ_DIR/w3b_ev_other.wasm" "$WSZ_DIR/w3b_evict_other/app"
+LEFT_SYMS="$(find "$WSZ_CAS/w3b_mp_prof" -name '*.syms' -type f | wc -l | tr -d ' ')"
+if [ "$LEFT_SYMS" != "0" ]; then
+  echo "FAIL w3b CAS eviction left $LEFT_SYMS .syms files:" >&2
+  find "$WSZ_CAS/w3b_mp_prof" -name '*.syms' -type f >&2
+  exit 1
+fi
+echo "  wasm_size_opts (Wave 3B CAS eviction cleans Wasm .syms/.wasm.syms: remaining=0): OK"
+
 echo "p29c_wasm32 E2E: OK"
