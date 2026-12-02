@@ -9666,6 +9666,64 @@ if [ "$BAD_CSIG_RC" -ne 1 ] || ! printf '%s' "$BAD_CSIG_OUT" | grep -q "pion_plu
   exit 1
 fi
 
+# R4 regression 1 (P2-1): wrong-signature extern alias calling a valid user-overridden pion_plugin_free must fail with exit 1 across all modes
+cat > "$P3_DIR/bad_override_call_sig.pion" <<'EOF'
+pub extern "C" fn pion_plugin_free(p : Int) -> Unit = "pion_plugin_free" { let _ = p; () }
+extern "C" fn release(p : Ptr) -> Unit = "pion_plugin_free"
+pub extern "C" fn run(p : Ptr) -> Unit = "run" { release(p) }
+EOF
+for ov_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+  set +e
+  OV_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $ov_flags --target wasm32 --wasm-plugin "$P3_DIR/bad_override_call_sig.pion" -o "$P3_DIR/bad_ov_call.wasm" 2>&1)
+  OV_RC=$?
+  set -e
+  if [ "$OV_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: wrong-signature call to user-overridden pion_plugin_free ($ov_flags) should fail with exit 1, got rc=$OV_RC out=$OV_OUT" >&2
+    exit 1
+  fi
+done
+
+# R4 regression 2 (P2-2): implicit helper import (pion_arr_pop -> pion_panic_oob) must reject incompatible #wasm_import signature, and accept matching signature
+cat > "$P3_DIR/bad_helper_imp_sig.pion" <<'EOF'
+#wasm_import("host", "callback")
+extern "C" fn cb(x : Int) -> Int = "pion_panic_oob"
+
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+
+pub extern "C" fn use_cb(x : Int) -> Int = "use_cb" { cb(x) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+for hp_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+  set +e
+  HP_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $hp_flags --target wasm32 --no-main "$P3_DIR/bad_helper_imp_sig.pion" -o "$P3_DIR/bad_hp.wasm" 2>&1)
+  HP_RC=$?
+  set -e
+  if [ "$HP_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: incompatible #wasm_import on pion_panic_oob with pion_arr_pop ($hp_flags) should fail with exit 1, got rc=$HP_RC out=$HP_OUT" >&2
+    exit 1
+  fi
+done
+cat > "$P3_DIR/good_helper_imp_sig.pion" <<'EOF'
+#wasm_import("host", "callback")
+extern "C" fn cb(idx : Int64, len : Int64) -> Unit = "pion_panic_oob"
+
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+
+pub extern "C" fn use_cb(idx : Int64, len : Int64) -> Unit = "use_cb" { cb(idx, len) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --no-main "$P3_DIR/good_helper_imp_sig.pion" -o "$P3_DIR/good_hp_dev.wasm"
+node --input-type=module -e '
+import fs from "node:fs";
+const b = fs.readFileSync(process.argv[1]);
+if (!WebAssembly.validate(b)) { console.error("FAIL: good_helper_imp_sig invalid wasm"); process.exit(1); }
+const imps = WebAssembly.Module.imports(new WebAssembly.Module(b)).map((x) => `${x.module}.${x.name}`);
+if (JSON.stringify(imps) !== JSON.stringify(["host.callback"])) {
+  console.error("FAIL: good_helper_imp_sig imports mismatch:", imps);
+  process.exit(1);
+}
+' "$P3_DIR/good_hp_dev.wasm"
+
 # R3 regression 4 (P2-4): hyphen in C symbol rejected cleanly; hyphen in #wasm_import field name works cleanly
 cat > "$P3_DIR/bad_hyphen_csym.pion" <<'EOF'
 #wasm_import("acme", "size")
