@@ -2308,42 +2308,47 @@ if ! cmp -s "$TMP_DIR/d6f_warm/top" "$TMP_DIR/d6f_cold/top" || [ "$("$TMP_DIR/d6
   exit 1
 fi
 
-# 6g. Adversarial regression (R1-red for pub, R2-red for priv -> R3-green):
-# default-param ordinary call (`x~ : Int = helper()`) in private dep (both pub and priv methods)
-# with live RC temp argument before same-named method call in app -> Wasm32 cold==warm byte-identical.
-D6G_WS="$TMP_DIR/ws_d6g_default_call"
-mkdir -p "$D6G_WS/core/src" "$D6G_WS/mid/src" "$D6G_WS/app/src" "$TMP_DIR/d6g_warm" "$TMP_DIR/d6g_cold"
-cat > "$D6G_WS/core/pion.toml" <<'EOF'
+# 6g. Adversarial regressions (split workspaces so pub does not mask priv):
+#   - 6g-pub (R1-red -> R2/R3/R4-green): pub method default-param ordinary call (`x~ : Int = helper()`)
+#   - 6g-priv (R1/R2-red -> R3/R4-green): private method default-param mutated `8 -> helper()`
+# Both use `sink([1, 2, 3], l.same())` so a live RC temp precedes the same-named method call.
+for D6G_MODE in pub priv; do
+  D6G_WS="$TMP_DIR/ws_d6g_${D6G_MODE}"
+  mkdir -p "$D6G_WS/leaf/src" "$D6G_WS/mid/src" "$D6G_WS/app/src" "$TMP_DIR/d6g_${D6G_MODE}_warm" "$TMP_DIR/d6g_${D6G_MODE}_cold"
+  cat > "$D6G_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["leaf", "mid", "app"]
+EOF
+  cat > "$D6G_WS/leaf/pion.toml" <<'EOF'
 [package]
-name = "core"
+name = "leaf"
 version = "0.1.0"
 EOF
-cat > "$D6G_WS/core/src/lib.pion" <<'EOF'
-pub fn helper() -> Int { 7 }
-pub struct S { pub v : Int }
-pub fn S::compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
-fn S::priv_compute(self : S, x~ : Int = 8) -> Int { self.v + x }
-pub fn c1() -> Int { S::{ v: 1 }.priv_compute() }
-pub fn c2() -> Int { 2 }
-pub fn c3() -> Int { 3 }
-pub fn c4() -> Int { 4 }
+  if [ "$D6G_MODE" = "pub" ]; then
+    cat > "$D6G_WS/leaf/src/lib.pion" <<'EOF'
+pub struct D { pub v : Int }
+pub fn helper() -> Int { 8 }
+pub fn D::same(self : D, x~ : Int = helper()) -> Int { self.v + x }
 EOF
-cat > "$D6G_WS/mid/pion.toml" <<'EOF'
+  else
+    cat > "$D6G_WS/leaf/src/lib.pion" <<'EOF'
+pub struct D { pub v : Int }
+pub fn helper() -> Int { 8 }
+fn D::same(self : D, x~ : Int = 8) -> Int { self.v + x }
+EOF
+  fi
+  cat > "$D6G_WS/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
 version = "0.1.0"
 
 [dependencies]
-core = { path = "../core" }
+leaf = { path = "../leaf" }
 EOF
-cat > "$D6G_WS/mid/src/lib.pion" <<'EOF'
-import "core" as c
-pub fn m1() -> Int { c::S::{ v: 1 }.compute() + c::c1() }
-pub fn m2() -> Int { 2 }
-pub fn m3() -> Int { 3 }
-pub fn m4() -> Int { 4 }
+  cat > "$D6G_WS/mid/src/lib.pion" <<'EOF'
+pub fn mid() -> Int { 3 }
 EOF
-cat > "$D6G_WS/app/pion.toml" <<'EOF'
+  cat > "$D6G_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -2351,54 +2356,42 @@ version = "0.1.0"
 [dependencies]
 mid = { path = "../mid" }
 EOF
-cat > "$D6G_WS/app/src/main.pion" <<'EOF'
-import "mid" as m
-struct Local { v : Int }
-fn Local::compute(self : Local, s : String) -> Int { self.v + s.length() }
-fn Local::priv_compute(self : Local, s : String) -> Int { self.v + s.length() }
-fn mk_s(n : Int) -> String { "x" + n.to_string() }
+  cat > "$D6G_WS/app/src/lib.pion" <<'EOF'
+import "mid"
+struct L { v : Int }
+fn L::same(self : L) -> Int { self.v }
+fn sink(a : Array[Int], b : Int) -> Int { a[0] + b }
 pub fn main(world : World) -> Int {
-  let l = Local::{ v: m::m1() }
-  let a = l.compute(mk_s(1) + "a") + l.priv_compute(mk_s(2) + "b")
-  io_println(world, a.to_string())
+  let l = L::{ v: mid::mid() }
+  io_println(world, sink([1, 2, 3], l.same()).to_string())
   0
 }
 EOF
-CAS_D6G_WARM="$TMP_DIR/cas_d6g_warm"
-CAS_D6G_COLD="$TMP_DIR/cas_d6g_cold"
-mkdir -p "$CAS_D6G_WARM" "$CAS_D6G_COLD"
-PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app0.wasm" >/dev/null
-printf '\n// touch app\n' >> "$D6G_WS/app/src/main.pion"
-PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app.wasm" >/dev/null
-PION_CACHE_DIR="$CAS_D6G_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_cold/app.wasm" >/dev/null
-if ! cmp -s "$TMP_DIR/d6g_warm/app.wasm" "$TMP_DIR/d6g_cold/app.wasm"; then
-  echo "FAIL [D.6g-pub-default-call]: Wasm32 warm != cold for pub default-param ordinary call" >&2
-  exit 1
-fi
-# Now mutate private method S::priv_compute default from literal `8` to `helper()` + add unrelated pub fn
-cat > "$D6G_WS/core/src/lib.pion" <<'EOF'
-pub fn helper() -> Int { 7 }
-pub struct S { pub v : Int }
-pub fn S::compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
-fn S::priv_compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
-pub fn c1() -> Int { S::{ v: 1 }.priv_compute() }
-pub fn c2() -> Int { 2 }
-pub fn c3() -> Int { 3 }
-pub fn c4() -> Int { 4 }
-pub fn c5_added() -> Int { 5 }
+  CAS_D6G_WARM="$TMP_DIR/cas_d6g_${D6G_MODE}_warm"
+  CAS_D6G_COLD="$TMP_DIR/cas_d6g_${D6G_MODE}_cold"
+  mkdir -p "$CAS_D6G_WARM" "$CAS_D6G_COLD"
+  PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 1 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_${D6G_MODE}_warm/init.wasm" >/dev/null
+  if [ "$D6G_MODE" = "pub" ]; then
+    printf '\n// app edit\n' >> "$D6G_WS/app/src/lib.pion"
+  else
+    cat > "$D6G_WS/leaf/src/lib.pion" <<'EOF'
+pub struct D { pub v : Int }
+pub fn helper() -> Int { 8 }
+fn D::same(self : D, x~ : Int = helper()) -> Int { self.v + x }
+pub fn unrelated_public() -> Int { 5 }
 EOF
-CAS_D6G_COLD2="$TMP_DIR/cas_d6g_cold2"
-mkdir -p "$CAS_D6G_COLD2"
-PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app_priv.wasm" >/dev/null
-PION_CACHE_DIR="$CAS_D6G_COLD2" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_cold/app_priv.wasm" >/dev/null
-if ! cmp -s "$TMP_DIR/d6g_warm/app_priv.wasm" "$TMP_DIR/d6g_cold/app_priv.wasm"; then
-  echo "FAIL [D.6g-priv-default-call]: Wasm32 warm != cold for private default-param ordinary call" >&2
-  exit 1
-fi
+  fi
+  PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 1 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_${D6G_MODE}_warm/app.wasm" >/dev/null
+  PION_CACHE_DIR="$CAS_D6G_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 1 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_${D6G_MODE}_cold/app.wasm" >/dev/null
+  if ! cmp -s "$TMP_DIR/d6g_${D6G_MODE}_warm/app.wasm" "$TMP_DIR/d6g_${D6G_MODE}_cold/app.wasm"; then
+    echo "FAIL [D.6g-${D6G_MODE}-default-call]: Wasm32 warm != cold for ${D6G_MODE} default-param ordinary call" >&2
+    exit 1
+  fi
+done
 
-# 6h. Adversarial regression (R1-red & R2-red -> R3-green):
-# `import  "origin" as ghost` (two spaces) colliding with private dep `ghost` must produce
-# byte-identical JSON diagnostics on BOTH `check --json` and `build --json`.
+# 6h. Adversarial regression (R1/R2/R3-red -> R4-green):
+# post-declaration + multi-space `import  "origin" as ghost` colliding with private dep `ghost`
+# must produce byte-identical JSON diagnostics & fixits on BOTH `check --json` and `build`.
 D6H_WS="$TMP_DIR/ws_d6h_alias_diag"
 mkdir -p "$D6H_WS/origin/src" "$D6H_WS/ghost/src" "$D6H_WS/mid/src" "$D6H_WS/app/src"
 cat > "$D6H_WS/origin/pion.toml" <<'EOF'
@@ -2450,10 +2443,11 @@ origin = { path = "../origin" }
 mid = { path = "../mid" }
 EOF
 cat > "$D6H_WS/app/src/main.pion" <<'EOF'
+fn marker() -> Int { 0 }
 import  "origin" as ghost
 import "mid" as m
 pub fn main() -> Int {
-  let _ = m::m1()
+  let _ = marker() + m::m1()
   ghost::take_item(ghost::Item::{ v: 1 })
 }
 EOF
@@ -2463,10 +2457,11 @@ mkdir -p "$CAS_D6H_WARM" "$CAS_D6H_COLD"
 PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h_ok" >/dev/null
 PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --jobs 2 "$D6H_WS/app" >/dev/null
 cat > "$D6H_WS/app/src/main.pion" <<'EOF'
+fn marker() -> Int { 0 }
 import  "origin" as ghost
 import "mid" as m
 pub fn main() -> Int {
-  let _ = m::m1()
+  let _ = marker() + m::m1()
   ghost::take_item(123)
 }
 EOF

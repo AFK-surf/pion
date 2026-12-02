@@ -10598,30 +10598,6 @@ fn drv_encap_new(
 }
 
 ///|
-fn drv_encap_is_lower_hex(ch : Int) -> Bool {
-  (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)
-}
-
-///|
-fn drv_encap_strip_canon_hash(s : String) -> String {
-  let n = s.length()
-  if n <= 10 {
-    return s
-  }
-  if str_code_at(s, n - 10) != 95 || str_code_at(s, n - 9) != 95 {
-    return s
-  }
-  let mut i = n - 8
-  while i < n {
-    if !drv_encap_is_lower_hex(str_code_at(s, i)) {
-      return s
-    }
-    i = i + 1
-  }
-  slice_str(s, 0, n - 10)
-}
-
-///|
 fn drv_encap_add_closure(
   st : DrvEncapState,
   seen : Map[Int, Bool],
@@ -10643,117 +10619,36 @@ fn drv_encap_add_closure(
 }
 
 ///|
-/// Skip ASCII whitespace and `//` line comments starting at `i`.
-fn drv_encap_skip_ws_comments(src : String, i_in : Int) -> Int {
-  let n = src.length()
-  let mut i = i_in
-  while i < n {
-    let ch = str_code_at(src, i)
-    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
-      i = i + 1
-    } else if ch == 47 && i + 1 < n && str_code_at(src, i + 1) == 47 {
-      i = i + 2
-      while i < n && str_code_at(src, i) != 10 {
-        i = i + 1
-      }
-    } else {
-      break
-    }
-  }
-  i
-}
-
-///|
-/// Collect package aliases declared in `dep_aliases` plus leading `import "..." [as <alias>]`
-/// declarations in `sources` (accepting arbitrary whitespace/comments matching `parser.pion`)
-/// so `drv_encap_eff_deps` matches `tc_build_canon_display_map` alias collisions.
-fn drv_encap_collect_import_aliases(
-  sources : Array[String],
+/// Append full transitive canonical package names using `manifest_display_dep_alias_prefix`
+/// so `tc_build_canon_display_map` produces identical collision-free diagnostic names
+/// even when encapsulation early-cutoff prunes private transitive dependencies.
+fn drv_with_display_dep_aliases(
   dep_aliases : Array[String],
-) -> Map[String, Bool] {
-  let out : Map[String, Bool] = Map([])
-  let mut di = 0
-  while di < dep_aliases.length() {
-    if dep_aliases[di].length() > 0 {
-      out.set(dep_aliases[di], true)
-    }
-    di = di + 1
+  dep_targets : Array[String],
+  all_trans_names : Array[String],
+) -> (Array[String], Array[String]) {
+  if all_trans_names.length() == 0 {
+    return (dep_aliases, dep_targets)
   }
-  let mut si = 0
-  while si < sources.length() {
-    let src = sources[si]
-    let n = src.length()
-    let mut i = drv_encap_skip_ws_comments(src, 0)
-    while i < n {
-      if i + 6 > n || slice_str(src, i, i + 6) != "import" {
-        break
-      }
-      if i + 6 < n {
-        let nc = str_code_at(src, i + 6)
-        let is_id = (nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) ||
-          (nc >= 48 && nc <= 57) || nc == 95
-        if is_id {
-          break
-        }
-      }
-      let p0 = drv_encap_skip_ws_comments(src, i + 6)
-      if p0 >= n || str_code_at(src, p0) != 34 {
-        break
-      }
-      let mut q = p0 + 1
-      let mut last_slash = p0
-      while q < n {
-        let c = str_code_at(src, q)
-        if c == 92 {
-          q = q + 2
-        } else if c == 34 {
-          break
-        } else {
-          if c == 47 {
-            last_slash = q
-          }
-          q = q + 1
-        }
-      }
-      if q >= n || str_code_at(src, q) != 34 {
-        break
-      }
-      let mut p = drv_encap_skip_ws_comments(src, q + 1)
-      let mut has_as = false
-      if p + 2 <= n && slice_str(src, p, p + 2) == "as" {
-        let ok_end = if p + 2 < n {
-          let ac = str_code_at(src, p + 2)
-          !((ac >= 65 && ac <= 90) || (ac >= 97 && ac <= 122) || (ac >= 48 && ac <= 57) || ac == 95)
-        } else {
-          true
-        }
-        if ok_end {
-          let al_s = drv_encap_skip_ws_comments(src, p + 2)
-          let mut al_e = al_s
-          while al_e < n {
-            let ch = str_code_at(src, al_e)
-            let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
-              (ch >= 48 && ch <= 57) || ch == 95
-            if !ok {
-              break
-            }
-            al_e = al_e + 1
-          }
-          if al_e > al_s {
-            out.set(slice_str(src, al_s, al_e), true)
-            has_as = true
-            p = al_e
-          }
-        }
-      }
-      if !has_as && last_slash + 1 < q {
-        out.set(slice_str(src, last_slash + 1, q), true)
-      }
-      i = drv_encap_skip_ws_comments(src, p)
-    }
-    si = si + 1
+  let disp_pre = manifest_display_dep_alias_prefix()
+  let out_a : Array[String] = []
+  let out_t : Array[String] = []
+  let mut i = 0
+  while i < dep_aliases.length() && i < dep_targets.length() {
+    out_a.push(dep_aliases[i])
+    out_t.push(dep_targets[i])
+    i = i + 1
   }
-  out
+  i = 0
+  while i < all_trans_names.length() {
+    let cn = all_trans_names[i]
+    if cn.length() > 0 {
+      out_a.push(disp_pre)
+      out_t.push(cn)
+    }
+    i = i + 1
+  }
+  (out_a, out_t)
 }
 
 ///|
@@ -10902,8 +10797,7 @@ fn drv_encap_record(
 
 ///|
 /// Compute the sound effective upstream dependency closure for `idx` (in ascending topo order):
-/// direct deps + their upward-closed `pub_exports` + any transitive dep whose stripped base
-/// name collides with another package base name or any direct import alias in `tc_build_canon_display_map`.
+/// direct deps + their upward-closed `pub_exports`.
 fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
   let node = st.nodes[st.topo_order[idx]]
   let need_set : Map[Int, Bool] = Map([])
@@ -10916,33 +10810,6 @@ fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
     di = di + 1
   }
   let all_u = st.trans_dep_topo[idx]
-  if all_u.length() > 1 {
-    let base_counts : Map[String, Int] = Map([])
-    let mut ai = 0
-    while ai < all_u.length() {
-      let base = drv_encap_strip_canon_hash(st.nodes[st.topo_order[all_u[ai]]].name)
-      let prev = match base_counts.get(base) {
-        Some(c) => c
-        None => 0
-      }
-      base_counts.set(base, prev + 1)
-      ai = ai + 1
-    }
-    let direct_aliases = drv_encap_collect_import_aliases(node.sources, node.dep_aliases)
-    ai = 0
-    while ai < all_u.length() {
-      let u = all_u[ai]
-      let base = drv_encap_strip_canon_hash(st.nodes[st.topo_order[u]].name)
-      let base_collide = match base_counts.get(base) {
-        Some(c) => c >= 2
-        None => false
-      }
-      if base_collide || direct_aliases.contains(base) {
-        drv_encap_add_closure(st, need_set, u)
-      }
-      ai = ai + 1
-    }
-  }
   let eff : Array[Int] = []
   let mut ai = 0
   while ai < all_u.length() {
@@ -11985,13 +11852,18 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     // without writing DIAG/ERR so parent falls back deterministically with full sources.
     return 86
   }
+  let (worker_dep_aliases, worker_dep_targets) = drv_with_display_dep_aliases(
+    node.dep_aliases,
+    node.deps,
+    topo_dep_names,
+  )
   let cr = check_source_files_with_imports_mapped(
     node.name,
     node.paths,
     node.sources,
     k_imports,
-    node.dep_aliases,
-    node.deps,
+    worker_dep_aliases,
+    worker_dep_targets,
     true,
     false,
   )
@@ -13163,13 +13035,18 @@ fn drv_ws_run_dag_ex(
         pkg_cwd,
       )
     }
+    let (check_dep_aliases, check_dep_targets) = drv_with_display_dep_aliases(
+      node.dep_aliases,
+      node.deps,
+      trans.topo_names[idx],
+    )
     let cr = check_source_files_with_imports_mapped(
       node.name,
       node.paths,
       node.sources,
       k_imports,
-      node.dep_aliases,
-      node.deps,
+      check_dep_aliases,
+      check_dep_targets,
       true,
       false,
     )
