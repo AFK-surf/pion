@@ -240,7 +240,18 @@ int main(int argc, char **argv) {
      * Note: under ASan, PION_USE_SLAB is 0 so PionSlabTLS (the POSIX PION_RT_CALLOC site)
      * is compiled out; assert calloc on slab-enabled builds. */
     assert(m0 > 0);
-#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+#if defined(__SANITIZE_ADDRESS__)
+#define PION_TEST_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PION_TEST_HAS_ASAN 1
+#else
+#define PION_TEST_HAS_ASAN 0
+#endif
+#else
+#define PION_TEST_HAS_ASAN 0
+#endif
+#if !PION_TEST_HAS_ASAN
     assert(c0 > 0);
 #endif
     assert(r0 > 0);
