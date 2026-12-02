@@ -4440,14 +4440,6 @@ struct DrvExtWsCache {
 }
 
 ///|
-struct DrvNodeCanonMeta {
-  cand_sid : String
-  cand_cid : String
-  fallback_sid : String
-  is_ext_ws : Bool
-}
-
-///|
 struct DrvGitCtx {
   git_root : String
   old_lock : Array[LockEntry]
@@ -4457,7 +4449,9 @@ struct DrvGitCtx {
   ws_member_canon : Map[String, Bool]
   anchor_root : String
   dir_ws_cache : Map[String, Option[DrvExtWsCache]]
-  node_meta : Map[String, DrvNodeCanonMeta]
+  dir_no_ws_up : Map[String, Bool]
+  absent_manifests : Array[String]
+  absent_manifest_seen : Map[String, Bool]
   root_pins : Map[String, String]
   root_pin_origins : Map[String, DrvGitOrigin]
   root_pin_ambiguous : Map[String, Bool]
@@ -5510,25 +5504,49 @@ fn drv_rel_escapes_root(rel_loc : String) -> Bool {
 }
 
 ///|
-/// Nearest enclosing `[workspace]` lookup for `norm_dir` (exact parity with
-/// `drv_walk_enclosing_workspace` up to 16 parent levels), memoized per ancestor
-/// directory so sibling packages in an external workspace read its root `pion.toml`
-/// and expand its member set only once, independent of DFS traversal order.
+/// Nearest enclosing `[workspace]` lookup for `norm_dir` starting at its parent
+/// directory (depth 1..15; depth 0 is already parsed by the caller as `mf`),
+/// memoized per ancestor directory so sibling packages read each ancestor's
+/// `pion.toml` and expand its member set at most once. When `capture_snaps` is
+/// true (`lint --fix`), every probed existing or absent ancestor `pion.toml` is
+/// recorded in the transaction read/absent sets so concurrent workspace edits
+/// abort stale writes cleanly.
 fn drv_find_ext_ws_cached(
   world : World,
   ctx : DrvGitCtx,
   norm_dir : String,
+  manifest_paths : Array[String],
+  manifest_texts : Map[String, String],
+  capture_snaps : Bool,
 ) -> Option[(String, DrvEnclosingWs)] {
-  let mut cur = norm_dir
-  let mut depth = 0
+  if norm_dir == "/" || norm_dir == "." || norm_dir.length() == 0 {
+    return None
+  }
+  let mut cur = drv_parent_dir(norm_dir)
+  if cur == norm_dir || cur.length() == 0 {
+    return None
+  }
+  if ctx.dir_no_ws_up.contains(cur) {
+    return None
+  }
+  let start_parent = cur
+  let mut saw_any_ws = false
+  let mut depth = 1
   while depth < 16 {
+    if ctx.dir_no_ws_up.contains(cur) {
+      break
+    }
     let cached = match ctx.dir_ws_cache.get(cur) {
       Some(opt) => opt
       None => {
         let mf_path = drv_join_path(cur, "pion.toml")
         let entry : Option[DrvExtWsCache] = if fs_exists(world, mf_path) {
           match fs_read(world, mf_path) {
-            Ok(txt) =>
+            Ok(txt) => {
+              if capture_snaps && !manifest_texts.contains(mf_path) {
+                manifest_paths.push(mf_path)
+                manifest_texts.set(mf_path, txt)
+              }
               match parse_pion_toml(txt) {
                 Ok(mf) =>
                   if mf.is_workspace {
@@ -5544,9 +5562,14 @@ fn drv_find_ext_ws_cached(
                   }
                 Err(_) => None
               }
+            }
             Err(_) => None
           }
         } else {
+          if capture_snaps && !ctx.absent_manifest_seen.contains(mf_path) {
+            ctx.absent_manifest_seen.set(mf_path, true)
+            ctx.absent_manifests.push(mf_path)
+          }
           None
         }
         ctx.dir_ws_cache.set(cur, entry)
@@ -5554,10 +5577,12 @@ fn drv_find_ext_ws_cached(
       }
     }
     match cached {
-      Some(ent) =>
+      Some(ent) => {
+        saw_any_ws = true
         if ent.members.contains(norm_dir) {
           return Some((ent.root_canon, ent.ws))
         }
+      }
       None => ()
     }
     if cur == "/" || cur == "." || cur.length() == 0 {
@@ -5570,130 +5595,10 @@ fn drv_find_ext_ws_cached(
     cur = parent
     depth = depth + 1
   }
+  if !saw_any_ws && depth < 16 {
+    ctx.dir_no_ws_up.set(start_parent, true)
+  }
   None
-}
-
-///|
-/// Finalizes provisional DFS node keys (`out[i].name`, `deps`, `dev_deps`, `source_id`)
-/// into deterministic `canon_id`s: external-workspace-anchored packages keep their
-/// own-workspace `canon_id` whenever unique across the loaded graph, and fall back
-/// deterministically to consumer-anchor-relative `fallback_sid` on any collision
-/// (never perturbing in-workspace or git packages).
-fn drv_finalize_workspace_canon_ids(
-  out : Array[PkgNodeInput],
-  node_meta : Map[String, DrvNodeCanonMeta],
-) -> Unit {
-  let n = out.length()
-  let use_fallback : Array[Bool] = []
-  let mut i = 0
-  while i < n {
-    use_fallback.push(false)
-    i = i + 1
-  }
-  // Monotonic fixed-point loop: each `is_ext_ws` node can flip from its
-  // external-workspace candidate to its consumer-anchor-relative fallback at
-  // most once, guaranteeing convergence even across chained fallback collisions.
-  let mut changed = true
-  while changed {
-    changed = false
-    let cid_counts : Map[String, Int] = Map([])
-    i = 0
-    while i < n {
-      let node = out[i]
-      let cur_cid = match node_meta.get(node.name) {
-        Some(m) =>
-          if use_fallback[i] && m.fallback_sid.length() > 0 {
-            pkg_canon_id(node.declared_name, m.fallback_sid, false)
-          } else {
-            m.cand_cid
-          }
-        None => node.name
-      }
-      let prev = match cid_counts.get(cur_cid) {
-        Some(c) => c
-        None => 0
-      }
-      cid_counts.set(cur_cid, prev + 1)
-      i = i + 1
-    }
-    i = 0
-    while i < n {
-      if !use_fallback[i] {
-        let node = out[i]
-        match node_meta.get(node.name) {
-          Some(m) =>
-            if m.is_ext_ws && m.fallback_sid.length() > 0 {
-              let cnt = match cid_counts.get(m.cand_cid) {
-                Some(c) => c
-                None => 0
-              }
-              if cnt >= 2 {
-                use_fallback[i] = true
-                changed = true
-              }
-            }
-          None => ()
-        }
-      }
-      i = i + 1
-    }
-  }
-  let prov_to_cid : Map[String, String] = Map([])
-  let prov_to_sid : Map[String, String] = Map([])
-  i = 0
-  while i < n {
-    let node = out[i]
-    let prov = node.name
-    match node_meta.get(prov) {
-      Some(m) =>
-        if use_fallback[i] && m.fallback_sid.length() > 0 {
-          let fb_cid = pkg_canon_id(node.declared_name, m.fallback_sid, false)
-          prov_to_cid.set(prov, fb_cid)
-          prov_to_sid.set(prov, m.fallback_sid)
-        } else {
-          prov_to_cid.set(prov, m.cand_cid)
-          prov_to_sid.set(prov, m.cand_sid)
-        }
-      None => {
-        prov_to_cid.set(prov, prov)
-        prov_to_sid.set(prov, node.source_id)
-      }
-    }
-    i = i + 1
-  }
-  i = 0
-  while i < n {
-    let node = out[i]
-    let prov = node.name
-    let final_cid = match prov_to_cid.get(prov) {
-      Some(c) => c
-      None => prov
-    }
-    let final_sid = match prov_to_sid.get(prov) {
-      Some(s) => s
-      None => node.source_id
-    }
-    let mut di = 0
-    while di < node.deps.length() {
-      let dp = node.deps[di]
-      match prov_to_cid.get(dp) {
-        Some(fc) => node.deps[di] = fc
-        None => ()
-      }
-      di = di + 1
-    }
-    let mut dvi = 0
-    while dvi < node.dev_deps.length() {
-      let dvp = node.dev_deps[dvi]
-      match prov_to_cid.get(dvp) {
-        Some(fc) => node.dev_deps[dvi] = fc
-        None => ()
-      }
-      dvi = dvi + 1
-    }
-    out[i] = PkgNodeInput::{ ..node, name: final_cid, source_id: final_sid }
-    i = i + 1
-  }
 }
 
 ///|
@@ -5741,24 +5646,47 @@ fn drv_load_workspace_dfs(
       "\"`)",
     )
   }
-  let (visit_key, cand_sid, cand_cid, fallback_sid, is_ext_ws) = match git_origin {
+  let (visit_key, source_id, is_root_anchor) = match git_origin {
     Some(go) => {
       let co_canon = drv_canon_dir(world, go.checkout_root)
       let co_rel = pkg_rebase_rel_path(co_canon, norm_dir)
       let sub = if co_rel == "." { "" } else { co_rel }
       let sid = pkg_source_id_git(go.git_url, go.rev, sub, mf.name)
-      (sid, sid, pkg_canon_id(mf.name, sid, false), "", false)
+      (sid, sid, false)
     }
     None => {
       let vkey = "dir|" + norm_dir
       let rel_loc = pkg_rebase_rel_path(ctx.anchor_root, norm_dir)
-      let anchor_sid = pkg_source_id_path(rel_loc, mf.name)
-      if rel_loc == "." || ctx.ws_member_canon.contains(norm_dir) {
-        (vkey, anchor_sid, pkg_canon_id(mf.name, anchor_sid, rel_loc == "."), "", false)
+      if ctx.ws_member_canon.contains(norm_dir) {
+        let ws_name = match ctx.ws_root {
+          Some(ws) => ws.manifest.workspace_name
+          None => ""
+        }
+        if ws_name.length() > 0 && !drv_rel_escapes_root(rel_loc) {
+          (vkey, pkg_source_id_ws(ws_name, rel_loc, mf.name), false)
+        } else {
+          (vkey, pkg_source_id_path(rel_loc, mf.name), rel_loc == ".")
+        }
+      } else if rel_loc == "." {
+        (vkey, pkg_source_id_path(".", mf.name), true)
+      } else if mf.is_workspace {
+        if mf.workspace_name.length() > 0 {
+          (vkey, pkg_source_id_ws(mf.workspace_name, ".", mf.name), false)
+        } else {
+          (vkey, pkg_source_id_path(rel_loc, mf.name), false)
+        }
       } else {
-        match drv_find_ext_ws_cached(world, ctx, norm_dir) {
+        match drv_find_ext_ws_cached(
+          world,
+          ctx,
+          norm_dir,
+          manifest_paths,
+          manifest_texts,
+          capture_snaps,
+        ) {
           Some((own_ws_canon, own_ws)) => {
-            if own_ws_canon != ctx.anchor_root {
+            let own_name = own_ws.manifest.workspace_name
+            if own_name.length() > 0 {
               let ws_mf_path = drv_join_path(own_ws.root_dir, "pion.toml")
               if !manifest_texts.contains(ws_mf_path) {
                 manifest_paths.push(ws_mf_path)
@@ -5766,22 +5694,15 @@ fn drv_load_workspace_dfs(
               }
               let rel_in_own = pkg_rebase_rel_path(own_ws_canon, norm_dir)
               if !drv_rel_escapes_root(rel_in_own) {
-                let ext_sid = pkg_source_id_path(rel_in_own, mf.name)
-                (
-                  vkey,
-                  ext_sid,
-                  pkg_canon_id(mf.name, ext_sid, rel_in_own == "."),
-                  anchor_sid,
-                  true,
-                )
+                (vkey, pkg_source_id_ws(own_name, rel_in_own, mf.name), false)
               } else {
-                (vkey, anchor_sid, pkg_canon_id(mf.name, anchor_sid, false), "", false)
+                (vkey, pkg_source_id_path(rel_loc, mf.name), false)
               }
             } else {
-              (vkey, anchor_sid, pkg_canon_id(mf.name, anchor_sid, false), "", false)
+              (vkey, pkg_source_id_path(rel_loc, mf.name), false)
             }
           }
-          None => (vkey, anchor_sid, pkg_canon_id(mf.name, anchor_sid, false), "", false)
+          None => (vkey, pkg_source_id_path(rel_loc, mf.name), false)
         }
       }
     }
@@ -5813,17 +5734,7 @@ fn drv_load_workspace_dfs(
   }
   manifest_paths.push(mf_path)
   manifest_texts.set(mf_path, mf_txt)
-  let source_id = cand_sid
-  let canon_id = visit_key
-  ctx.node_meta.set(
-    visit_key,
-    DrvNodeCanonMeta::{
-      cand_sid: cand_sid,
-      cand_cid: cand_cid,
-      fallback_sid: fallback_sid,
-      is_ext_ws: is_ext_ws,
-    },
-  )
+  let canon_id = pkg_canon_id(mf.name, source_id, is_root_anchor)
   visited_canon.set(visit_key, canon_id)
   visited_declared.set(visit_key, mf.name)
   let dep_targets : Array[String] = []
@@ -5953,6 +5864,7 @@ struct DrvWsLoad {
   git_root : String
   manifest_paths : Array[String]
   manifest_texts : Map[String, String]
+  absent_manifests : Array[String]
   scanned_dirs : Array[String]
   dir_snapshots : Map[String, String]
 }
@@ -6289,7 +6201,9 @@ fn drv_load_workspace_core_ex(
     ws_member_canon: Map([]),
     anchor_root: anchor_root,
     dir_ws_cache: Map([]),
-    node_meta: Map([]),
+    dir_no_ws_up: Map([]),
+    absent_manifests: [],
+    absent_manifest_seen: Map([]),
     root_pins: Map([]),
     root_pin_origins: Map([]),
     root_pin_ambiguous: Map([]),
@@ -6539,27 +6453,32 @@ fn drv_load_workspace_core_ex(
     }
     dpi = dpi + 1
   }
-  // Finalize provisional DFS keys into deterministic canonical IDs (resolving
-  // any external-workspace candidate collisions cleanly before collision check).
-  drv_finalize_workspace_canon_ids(out, ctx.node_meta)
-  // Guard against canonical ID collisions across distinct source identities.
-  let seen_canon_src : Map[String, String] = Map([])
+  // Guard against canonical ID collisions across distinct sources/physical directories.
+  // Every entry in `out` has a unique visit key (`git|...` or `dir|<canon_dir>`), so
+  // any repeated `node.name` is guaranteed to be a genuine collision (e.g. two distinct
+  // workspaces claiming the same `[workspace] name` and member path).
+  let seen_canon_idx : Map[String, Int] = Map([])
   let mut dup_i = 0
   while dup_i < out.length() {
     let node = out[dup_i]
-    match seen_canon_src.get(node.name) {
-      Some(prev_src) =>
-        if prev_src != node.source_id {
-          return Err(
-            "duplicate canonical package id '" +
-            node.name +
-            "' resolved from multiple sources:\n  1) " +
-            prev_src +
-            "\n  2) " +
-            node.source_id,
-          )
-        }
-      None => seen_canon_src.set(node.name, node.source_id)
+    match seen_canon_idx.get(node.name) {
+      Some(prev_idx) => {
+        let prev = out[prev_idx]
+        return Err(
+          "duplicate canonical package id '" +
+          node.name +
+          "' resolved from multiple sources:\n  1) " +
+          prev.source_id +
+          " (" +
+          prev.dir +
+          ")\n  2) " +
+          node.source_id +
+          " (" +
+          node.dir +
+          ")",
+        )
+      }
+      None => seen_canon_idx.set(node.name, dup_i)
     }
     dup_i = dup_i + 1
   }
@@ -6642,6 +6561,7 @@ fn drv_load_workspace_core_ex(
     git_root: ctx.git_root,
     manifest_paths: manifest_paths,
     manifest_texts: manifest_texts,
+    absent_manifests: ctx.absent_manifests,
     scanned_dirs: scanned_dirs,
     dir_snapshots: dir_snapshots,
   })
@@ -12654,12 +12574,9 @@ fn drv_ws_run_dag_ex(
         "wasm32"
       }
     } else {
-      if is_entry {
-        if no_main {
-          upstream_sigs.push("__pion_entry__:no_main")
-        } else if entry_symbol.length() > 0 && entry_symbol != "main" {
-          upstream_sigs.push("__pion_entry__:" + entry_symbol)
-        }
+      if is_entry && !no_main {
+        let eff_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
+        upstream_sigs.push("__pion_entry__:" + eff_entry)
       }
       if no_inline_rc {
         upstream_sigs.push("__pion_no_inline_rc__:1")
@@ -16419,10 +16336,9 @@ fn drv_build_targets(
     }
   }
   let single_upstream : Array[String] = []
-  if no_main {
-    single_upstream.push("__pion_entry__:no_main")
-  } else if entry_symbol.length() > 0 && entry_symbol != "main" {
-    single_upstream.push("__pion_entry__:" + entry_symbol)
+  if !no_main {
+    let eff_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
+    single_upstream.push("__pion_entry__:" + eff_entry)
   }
   if no_inline_rc {
     single_upstream.push("__pion_no_inline_rc__:1")
@@ -27938,6 +27854,11 @@ fn drv_lint_eval(
               }
           }
           mpi = mpi + 1
+        }
+        let mut ami = 0
+        while ami < ws.absent_manifests.length() {
+          drv_lint_record_absent(absent_paths, ws.absent_manifests[ami])
+          ami = ami + 1
         }
         let lock_p = if ws.lock_path.length() > 0 {
           ws.lock_path

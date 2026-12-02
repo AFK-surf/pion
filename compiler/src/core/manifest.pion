@@ -149,6 +149,7 @@ pub struct PackageManifest {
   link_test_wasm : LinkSpec
   registry : String
   is_workspace : Bool
+  workspace_name : String
   workspace_members : Array[String]
   workspace_deps : Array[ManifestDep]
   /// `[verify] enabled = true`: every fn / method / impl method of the
@@ -445,6 +446,43 @@ pub fn pkg_source_id_path(
 ) -> String {
   let norm_loc = mf_normalize_path(rel_locator)
   "path|" + norm_loc + "|" + declared_name
+}
+
+///|
+/// Canonical source identity for a package belonging to an explicitly named
+/// `[workspace]` (`name = "<ws_name>"`), independent of host paths, worktree
+/// directory names, or consumer anchor location.
+pub fn pkg_source_id_ws(
+  ws_name : String,
+  rel_locator : String,
+  declared_name : String,
+) -> String {
+  let norm_loc = mf_normalize_path(rel_locator)
+  "ws|" + ws_name + "|" + norm_loc + "|" + declared_name
+}
+
+///|
+fn toml_is_valid_workspace_name(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    let is_alnum = (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122)
+    let is_sep = c == 95 || c == 45 // '_' or '-'
+    if i == 0 && !is_alnum {
+      return false
+    }
+    if !is_alnum && !is_sep {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 ///|
@@ -1294,6 +1332,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let mut verify_enabled = false
   let target_rules : Map[String, Array[String]] = Map([])
   let mut is_workspace = false
+  let mut workspace_name = ""
   let workspace_members : Array[String] = []
   let workspace_deps : Array[ManifestDep] = []
   let mut i = 0
@@ -1382,7 +1421,30 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
         Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
       }
     } else if section == "workspace" {
-      if key == "members" || key == "member" {
+      if key == "name" {
+        if workspace_name.length() > 0 {
+          return Err(
+            "pion.toml line " +
+            start_line.to_string() +
+            ": duplicate key `name` in [workspace]",
+          )
+        }
+        match toml_unquote(raw_val) {
+          Ok(v) =>
+            if !toml_is_valid_workspace_name(v) {
+              return Err(
+                "pion.toml line " +
+                start_line.to_string() +
+                ": invalid [workspace] name `" +
+                v +
+                "` (must be non-empty ASCII [A-Za-z0-9_-] starting with an alphanumeric character)",
+              )
+            } else {
+              workspace_name = v
+            }
+          Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+        }
+      } else if key == "members" || key == "member" {
         match toml_parse_str_array(raw_val) {
           Ok(vs) => {
             let mut vi = 0
@@ -1632,6 +1694,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     link_test_wasm: link_test_wasm,
     registry: registry,
     is_workspace: is_workspace,
+    workspace_name: workspace_name,
     workspace_members: workspace_members,
     workspace_deps: workspace_deps,
     verify_enabled: verify_enabled,

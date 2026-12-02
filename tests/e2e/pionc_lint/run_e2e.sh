@@ -972,6 +972,127 @@ finally:
     os.close(lock_fd)
 PYEOF
 
+# (c) Deterministic lock-synchronized concurrent ancestor `[workspace]` manifest mutation
+#     (both editing an existing ancestor `pion.toml` from `members = []` -> `members = ["packages/core"]`
+#     and creating a new ancestor `pion.toml` where none existed) must abort `lint --fix` cleanly!
+ANC_LOCK_ROOT="$TMP_DIR/anc_lock_test"
+mkdir -p "$ANC_LOCK_ROOT/ext_ws/packages/core/src" "$ANC_LOCK_ROOT/app/src" "$ANC_LOCK_ROOT/cache1" "$ANC_LOCK_ROOT/cache2"
+cat > "$ANC_LOCK_ROOT/ext_ws/pion.toml" <<'EOF'
+[workspace]
+name = "anc_ext"
+members = []
+EOF
+cat > "$ANC_LOCK_ROOT/ext_ws/packages/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$ANC_LOCK_ROOT/ext_ws/packages/core/src/lib.pion" <<'EOF'
+pub fn k() -> Int { 7 }
+EOF
+cat > "$ANC_LOCK_ROOT/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../ext_ws/packages/core" }
+EOF
+cat > "$ANC_LOCK_ROOT/app/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int {
+  let unused_x = 1
+  core::k()
+}
+EOF
+python3 - "$PIONC" "$ANC_LOCK_ROOT" <<'PYEOF'
+import fcntl, json, os, subprocess, sys, time
+
+pionc, root = sys.argv[1], sys.argv[2]
+app_dir = os.path.join(root, "app")
+src_f = os.path.join(app_dir, "src", "main.pion")
+orig_f = open(src_f, "r", encoding="utf-8").read()
+ext_ws_mf = os.path.join(root, "ext_ws", "pion.toml")
+
+def proc_has_lock_open(pid, target_path):
+    real_target = os.path.realpath(target_path)
+    fd_dir = f"/proc/{pid}/fd"
+    if os.path.isdir(fd_dir):
+        try:
+            for name in os.listdir(fd_dir):
+                try:
+                    if os.path.realpath(os.readlink(os.path.join(fd_dir, name))) == real_target:
+                        return True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return False
+    try:
+        res = subprocess.run(["lsof", "-Fn", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+        return os.path.basename(target_path) in res.stdout
+    except Exception:
+        return False
+
+def run_case(cache_dir, mutate_fn, label):
+    lock_path = os.path.join(cache_dir, "lint-fix.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    proc = None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        env = os.environ.copy()
+        env["PION_CACHE_DIR"] = cache_dir
+        proc = subprocess.Popen(
+            [pionc, "lint", "--fix", "--json", app_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        deadline = time.monotonic() + 30.0
+        opened = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise AssertionError(f"[{label}] exited early: rc={proc.returncode} out={out} err={err}")
+            if proc_has_lock_open(proc.pid, lock_path):
+                opened = True
+                break
+            time.sleep(0.01)
+        assert opened, f"[{label}] timed out waiting on lint-fix.lock"
+        mutate_fn()
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 1, f"[{label}] expected exit 1, got {proc.returncode}: out={out} err={err}"
+        d = json.loads(out)
+        assert d.get("ok") is False and d.get("fixed") == 0, f"[{label}] expected abort: {d}"
+        assert open(src_f, "r", encoding="utf-8").read() == orig_f, f"[{label}] source mutated on stale ancestor manifest!"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+# Case 1: existing ancestor pion.toml edited from members=[] -> members=["packages/core"]
+run_case(
+    os.path.join(root, "cache1"),
+    lambda: open(ext_ws_mf, "w", encoding="utf-8").write('[workspace]\nname = "anc_ext"\nmembers = ["packages/core"]\n'),
+    "edit-existing-ancestor-manifest",
+)
+
+# Case 2: absent ancestor pion.toml created concurrently during lint --fix
+os.remove(ext_ws_mf)
+run_case(
+    os.path.join(root, "cache2"),
+    lambda: open(ext_ws_mf, "w", encoding="utf-8").write('[workspace]\nname = "anc_ext"\nmembers = ["packages/core"]\n'),
+    "create-absent-ancestor-manifest",
+)
+PYEOF
+
 # 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly
 #     including all `compiler/src/core/*.pion` (including `lint*_test.pion`).
 for EX in examples/text_stats examples/http_loopback; do
