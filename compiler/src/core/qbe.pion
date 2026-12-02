@@ -405,6 +405,12 @@ pub struct QbeGen {
   mut need_w_clo2 : Bool
   mut need_w_clo3 : Bool
   mut need_w_clo4 : Bool
+  mut need_w_arr_ep1 : Bool
+  mut need_w_arr_ep4 : Bool
+  mut need_w_arr_ep8 : Bool
+  mut need_w_arr_epn : Bool
+  mut need_w_arr_get4 : Bool
+  mut need_w_arr_get8 : Bool
   w_helper_syms : Map[String, String]
   mut need_bb_w : Bool
   mut need_bb_l : Bool
@@ -9205,7 +9211,20 @@ fn qbe_try_emit_borrowed_arr_elem(
           }
           let iv = qbe_emit_expr(g, idx_expr, Some(TInt))
           let il = qbe_as_l(g, iv)
-          if is_const_arr || !qbe_bce_expr_is_safe(g, aname, idx_expr) {
+          let need_oob = is_const_arr || !qbe_bce_expr_is_safe(g, aname, idx_expr)
+          let flat_stride = qbe_flat_pod_stride(g, elem)
+          if g.target_wasm &&
+            need_oob &&
+            (is_const_arr || (!g.hoisted_arr_len.contains(aname) && !g.hoisted_arr_dp.contains(aname))) {
+            if flat_stride > 0 {
+              let ep = qbe_emit_wasm_arr_ep(g, arr_p, il, elem, flat_stride)
+              return Some(qval(ep, elem))
+            } else {
+              let ev = qbe_emit_wasm_arr_get(g, arr_p, il, elem)
+              return Some(qval(ev, elem))
+            }
+          }
+          if need_oob {
             let alen = if !is_const_arr {
               match g.hoisted_arr_len.get(aname) {
                 Some(hlen) => hlen
@@ -9248,7 +9267,6 @@ fn qbe_try_emit_borrowed_arr_elem(
             qbe_emit(g, t + " =l loadl " + dp_p)
             t
           }
-          let flat_stride = qbe_flat_pod_stride(g, elem)
           if flat_stride > 0 {
             let ep = qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
             Some(qval(ep, elem))
@@ -25060,19 +25078,7 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
         qbe_emit_lbl(g, l_next)
         i = i + 1
       }
-      let (file_id, p_line) = qbe_panic_loc(g, sp)
-      let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-      qbe_emit(
-        g,
-        "call $pion_panic(l $pion_cstr_" +
-        msg_id.to_string() +
-        ", l $pion_cstr_" +
-        file_id.to_string() +
-        ", w " +
-        p_line.to_string() +
-        ")",
-      )
-      qbe_emit_term(g, "hlt")
+      qbe_emit_non_exhaustive_trap(g, sp)
       if all_term {
         g.known_min_len_arrs = Map([])
         let _ = g.scopes.pop()
@@ -26565,19 +26571,7 @@ fn qbe_emit_tail_tuple_expr_into_slots(
         qbe_emit_lbl(g, l_next)
         i = i + 1
       }
-      let (file_id, p_line) = qbe_panic_loc(g, sp)
-      let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-      qbe_emit(
-        g,
-        "call $pion_panic(l $pion_cstr_" +
-        msg_id.to_string() +
-        ", l $pion_cstr_" +
-        file_id.to_string() +
-        ", w " +
-        p_line.to_string() +
-        ")",
-      )
-      qbe_emit_term(g, "hlt")
+      qbe_emit_non_exhaustive_trap(g, sp)
       if all_term {
         g.known_min_len_arrs = Map([])
         let _ = g.scopes.pop()
@@ -27400,19 +27394,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     g.block_immut_fields = Map([])
     oi = oi + 1
   }
-  let (f_id, f_line) = qbe_panic_loc(g, arms[0].span)
-  let m_id = qbe_intern_cstring(g, "non-exhaustive match")
-  qbe_emit(
-    g,
-    "call $pion_panic(l $pion_cstr_" +
-    m_id.to_string() +
-    ", l $pion_cstr_" +
-    f_id.to_string() +
-    ", w " +
-    f_line.to_string() +
-    ")",
-  )
-  qbe_emit_term(g, "hlt")
+  qbe_emit_non_exhaustive_trap(g, arms[0].span)
   if ok_all_term {
     let _ = g.scopes.pop()
   } else {
@@ -27511,17 +27493,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     g.block_immut_fields = Map([])
     ei = ei + 1
   }
-  qbe_emit(
-    g,
-    "call $pion_panic(l $pion_cstr_" +
-    m_id.to_string() +
-    ", l $pion_cstr_" +
-    f_id.to_string() +
-    ", w " +
-    f_line.to_string() +
-    ")",
-  )
-  qbe_emit_term(g, "hlt")
+  qbe_emit_non_exhaustive_trap(g, arms[0].span)
   if err_all_term {
     let _ = g.scopes.pop()
   } else {
@@ -28639,6 +28611,12 @@ fn qbe_new_for_target_name(
     need_w_clo2: false,
     need_w_clo3: false,
     need_w_clo4: false,
+    need_w_arr_ep1: false,
+    need_w_arr_ep4: false,
+    need_w_arr_ep8: false,
+    need_w_arr_epn: false,
+    need_w_arr_get4: false,
+    need_w_arr_get8: false,
     w_helper_syms: Map([]),
     need_bb_w: false,
     need_bb_l: false,
@@ -37191,19 +37169,7 @@ fn qbe_emit_int_dispatch(
     }
     None =>
       if is_match_no_default {
-        let (file_id, p_line) = qbe_panic_loc(g, sp)
-        let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-        qbe_emit(
-          g,
-          "call $pion_panic(l $pion_cstr_" +
-          msg_id.to_string() +
-          ", l $pion_cstr_" +
-          file_id.to_string() +
-          ", w " +
-          p_line.to_string() +
-          ")",
-        )
-        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_non_exhaustive_trap(g, sp)
       } else {
         all_term = false
         merged_kml = match merged_kml {
@@ -37672,6 +37638,104 @@ fn qbe_emit_wasm_box_call(
       obj + " =l call " + hsym + "(w " + tag.to_string() + ", l " + drop_sym + ", l " + lslots[0] + ", l " + lslots[1] + ", l " + lslots[2] + ", l " + lslots[3] + ")",
     )
   }
+}
+
+///|
+/// Emits a compact Wasm32 bounds-checked array element-pointer call (`w_arr_ep*`),
+/// preserving exact `$pion_panic_oob(idx, len)` trap semantics.
+fn qbe_emit_wasm_arr_ep(
+  g : QbeGen,
+  arr_reg : String,
+  il : String,
+  elem : Ty,
+  flat_stride : Int,
+) -> String {
+  let ep = qbe_tmp(g)
+  if flat_stride > 0 {
+    g.need_w_arr_epn = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_epn")
+    qbe_emit(g, ep + " =l call " + hsym + "(l " + arr_reg + ", l " + il + ", l " + flat_stride.to_string() + ")")
+  } else if qbe_is_u8_array_elem(g, elem) {
+    g.need_w_arr_ep1 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep1")
+    qbe_emit(g, ep + " =l call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+  } else if qbe_is_4b_array_elem(g, elem) {
+    g.need_w_arr_ep4 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep4")
+    qbe_emit(g, ep + " =l call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+  } else {
+    g.need_w_arr_ep8 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep8")
+    qbe_emit(g, ep + " =l call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+  }
+  ep
+}
+
+///|
+/// Emits a compact Wasm32 bounds-checked array element load (`w_arr_get8` /
+/// `w_arr_get4`, or `w_arr_ep*` + `qbe_load_arr_elem` for float/double/char/1B).
+fn qbe_emit_wasm_arr_get(
+  g : QbeGen,
+  arr_reg : String,
+  il : String,
+  elem : Ty,
+) -> String {
+  let st = subst_ty(elem, g.cur_type_subst)
+  if qbe_is_i32_array_elem(g, st) {
+    g.need_w_arr_get4 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_get4")
+    let r = qbe_tmp(g)
+    qbe_emit(g, r + " =w call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+    return r
+  }
+  if qbe_is_u32_array_elem(g, st) {
+    match st {
+      TChar => ()
+      _ => {
+        g.need_w_arr_get4 = true
+        let hsym = qbe_wasm_helper_sym(g, "w_arr_get4")
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =w call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+        return r
+      }
+    }
+  }
+  if !qbe_is_u8_array_elem(g, st) &&
+    !qbe_is_4b_array_elem(g, st) &&
+    !qbe_is_double_ty(st) &&
+    !qbe_is_float_ty(st) &&
+    !qbe_is_int32_ty(st) &&
+    !qbe_is_uint32_ty(st) {
+    g.need_w_arr_get8 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_get8")
+    let r = qbe_tmp(g)
+    qbe_emit(g, r + " =l call " + hsym + "(l " + arr_reg + ", l " + il + ")")
+    return r
+  }
+  let ep = qbe_emit_wasm_arr_ep(g, arr_reg, il, st, 0)
+  qbe_load_arr_elem(g, ep, st)
+}
+
+///|
+/// Emits the fallback trap for statically exhaustive `match` expressions:
+/// native preserves the full `$pion_panic("non-exhaustive match", file, line)`
+/// call + `hlt`; Wasm32 emits a 1-byte `unreachable` (`hlt`).
+fn qbe_emit_non_exhaustive_trap(g : QbeGen, sp : Span) -> Unit {
+  if !g.target_wasm {
+    let (file_id, p_line) = qbe_panic_loc(g, sp)
+    let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
+    qbe_emit(
+      g,
+      "call $pion_panic(l $pion_cstr_" +
+      msg_id.to_string() +
+      ", l $pion_cstr_" +
+      file_id.to_string() +
+      ", w " +
+      p_line.to_string() +
+      ")",
+    )
+  }
+  qbe_emit_term(g, "hlt")
 }
 
 ///|
@@ -56265,19 +56329,7 @@ fn qbe_emit_expr_inner(
               qbe_emit_lbl(g, l_next)
               i = grp_end
             }
-            let (file_id, p_line) = qbe_panic_loc(g, sp)
-            let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-            qbe_emit(
-              g,
-              "call $pion_panic(l $pion_cstr_" +
-              msg_id.to_string() +
-              ", l $pion_cstr_" +
-              file_id.to_string() +
-              ", w " +
-              p_line.to_string() +
-              ")",
-            )
-            qbe_emit_term(g, "hlt")
+            qbe_emit_non_exhaustive_trap(g, sp)
             qbe_emit_lbl(g, l_end)
             qbe_scope_pop(g)
             let final_ty = match res_ty {
@@ -56923,19 +56975,7 @@ fn qbe_emit_expr_inner(
                     }
                     qbe_emit_term(g, "jmp " + l_end)
                   } else {
-                    let (file_id, p_line) = qbe_panic_loc(g, sp)
-                    let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-                    qbe_emit(
-                      g,
-                      "call $pion_panic(l $pion_cstr_" +
-                      msg_id.to_string() +
-                      ", l $pion_cstr_" +
-                      file_id.to_string() +
-                      ", w " +
-                      p_line.to_string() +
-                      ")",
-                    )
-                    qbe_emit_term(g, "hlt")
+                    qbe_emit_non_exhaustive_trap(g, sp)
                   }
                   qbe_emit_lbl(g, l_end)
                   g.known_min_len_arrs = match merged_kml {
@@ -57090,19 +57130,7 @@ fn qbe_emit_expr_inner(
         i = grp_end
       }
       if !exhaustive {
-        let (file_id, p_line) = qbe_panic_loc(g, sp)
-        let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-        qbe_emit(
-          g,
-          "call $pion_panic(l $pion_cstr_" +
-          msg_id.to_string() +
-          ", l $pion_cstr_" +
-          file_id.to_string() +
-          ", w " +
-          p_line.to_string() +
-          ")",
-        )
-        qbe_emit_term(g, "hlt")
+        qbe_emit_non_exhaustive_trap(g, sp)
       }
       qbe_emit_lbl(g, l_end)
       g.known_min_len_arrs = match merged_kml {
@@ -59177,43 +59205,54 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
               let iv = qbe_emit_expr(g, idx_expr, Some(TInt))
               let il = qbe_as_l(g, iv)
               let bce_safe = qbe_bce_expr_is_safe(g, aname, idx_expr)
-              if !bce_safe {
-                let alen = match g.hoisted_arr_len.get(aname) {
-                  Some(hlen) => hlen
+              let r = if g.target_wasm &&
+                !bce_safe &&
+                !g.hoisted_arr_len.contains(aname) &&
+                !g.hoisted_arr_dp.contains(aname) {
+                if flat_stride > 0 {
+                  qbe_emit_wasm_arr_ep(g, arr_reg, il, elem, flat_stride)
+                } else {
+                  qbe_emit_wasm_arr_get(g, arr_reg, il, elem)
+                }
+              } else {
+                if !bce_safe {
+                  let alen = match g.hoisted_arr_len.get(aname) {
+                    Some(hlen) => hlen
+                    None => {
+                      let t = qbe_tmp(g)
+                      qbe_emit(g, t + " =l loadl " + arr_reg)
+                      t
+                    }
+                  }
+                  let oob = qbe_tmp(g)
+                  let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
+                  let l_ok = qbe_lbl(g, "arr_ok")
+                  qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                  qbe_emit_lbl(g, l_oob)
+                  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                  qbe_emit_term(g, "hlt")
+                  qbe_emit_lbl(g, l_ok)
+                }
+                let dp = match g.hoisted_arr_dp.get(aname) {
+                  Some(hdp) => hdp
                   None => {
+                    let dp_p = qbe_tmp(g)
                     let t = qbe_tmp(g)
-                    qbe_emit(g, t + " =l loadl " + arr_reg)
+                    qbe_emit(g, dp_p + " =l add " + arr_reg + ", 24")
+                    qbe_emit(g, t + " =l loadl " + dp_p)
                     t
                   }
                 }
-                let oob = qbe_tmp(g)
-                let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
-                let l_ok = qbe_lbl(g, "arr_ok")
-                qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-                qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-                qbe_emit_lbl(g, l_oob)
-                qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-                qbe_emit_term(g, "hlt")
-                qbe_emit_lbl(g, l_ok)
-              }
-              let dp = match g.hoisted_arr_dp.get(aname) {
-                Some(hdp) => hdp
-                None => {
-                  let dp_p = qbe_tmp(g)
-                  let t = qbe_tmp(g)
-                  qbe_emit(g, dp_p + " =l add " + arr_reg + ", 24")
-                  qbe_emit(g, t + " =l loadl " + dp_p)
-                  t
+                if flat_stride > 0 {
+                  qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+                } else {
+                  let off = qbe_tmp(g)
+                  let ep = qbe_tmp(g)
+                  qbe_emit(g, off + " =l shl " + il + ", 3")
+                  qbe_emit(g, ep + " =l add " + dp + ", " + off)
+                  qbe_load_heap_slot(g, ep, elem)
                 }
-              }
-              let r = if flat_stride > 0 {
-                qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
-              } else {
-                let off = qbe_tmp(g)
-                let ep = qbe_tmp(g)
-                qbe_emit(g, off + " =l shl " + il + ", 3")
-                qbe_emit(g, ep + " =l add " + dp + ", " + off)
-                qbe_load_heap_slot(g, ep, elem)
               }
               let loc = qbe_define_local(g, bname, final_ty, false)
               qbe_store_local_slot(g, qbe_coerce_val(g, qval(r, elem), final_ty), loc.slot, final_ty)
@@ -59360,29 +59399,37 @@ fn qbe_try_emit_borrowed_arr_elem_let_owner(
                           }
                           let iv = qbe_emit_expr(g, idx_expr, Some(TInt))
                           let il = qbe_as_l(g, iv)
-                          let alen = qbe_tmp(g)
-                          qbe_emit(g, alen + " =l loadl " + arr_reg)
-                          let oob = qbe_tmp(g)
-                          let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
-                          let l_ok = qbe_lbl(g, "arr_ok")
-                          qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-                          qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-                          qbe_emit_lbl(g, l_oob)
-                          qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-                          qbe_emit_term(g, "hlt")
-                          qbe_emit_lbl(g, l_ok)
-                          let dp_p = qbe_tmp(g)
-                          let dp = qbe_tmp(g)
-                          qbe_emit(g, dp_p + " =l add " + arr_reg + ", 24")
-                          qbe_emit(g, dp + " =l loadl " + dp_p)
-                          let r = if flat_stride > 0 {
-                            qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+                          let r = if g.target_wasm {
+                            if flat_stride > 0 {
+                              qbe_emit_wasm_arr_ep(g, arr_reg, il, elem, flat_stride)
+                            } else {
+                              qbe_emit_wasm_arr_get(g, arr_reg, il, elem)
+                            }
                           } else {
-                            let off = qbe_tmp(g)
-                            let ep = qbe_tmp(g)
-                            qbe_emit(g, off + " =l shl " + il + ", 3")
-                            qbe_emit(g, ep + " =l add " + dp + ", " + off)
-                            qbe_load_heap_slot(g, ep, elem)
+                            let alen = qbe_tmp(g)
+                            qbe_emit(g, alen + " =l loadl " + arr_reg)
+                            let oob = qbe_tmp(g)
+                            let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
+                            let l_ok = qbe_lbl(g, "arr_ok")
+                            qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                            qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                            qbe_emit_lbl(g, l_oob)
+                            qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                            qbe_emit_term(g, "hlt")
+                            qbe_emit_lbl(g, l_ok)
+                            let dp_p = qbe_tmp(g)
+                            let dp = qbe_tmp(g)
+                            qbe_emit(g, dp_p + " =l add " + arr_reg + ", 24")
+                            qbe_emit(g, dp + " =l loadl " + dp_p)
+                            if flat_stride > 0 {
+                              qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+                            } else {
+                              let off = qbe_tmp(g)
+                              let ep = qbe_tmp(g)
+                              qbe_emit(g, off + " =l shl " + il + ", 3")
+                              qbe_emit(g, ep + " =l add " + dp + ", " + off)
+                              qbe_load_heap_slot(g, ep, elem)
+                            }
                           }
                           let loc = qbe_define_local(g, bname, final_ty, false)
                           qbe_store_local_slot(g, qbe_coerce_val(g, qval(r, elem), final_ty), loc.slot, final_ty)
@@ -66236,32 +66283,39 @@ fn qbe_emit_stmt(
                   } else {
                     false
                   }
-                  if !bce_safe {
-                    let alen = match g.hoisted_arr_len.get(arr_local_name) {
-                      Some(hlen) => hlen
-                      None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                  let ep = if g.target_wasm &&
+                    !bce_safe &&
+                    !g.hoisted_arr_len.contains(arr_local_name) &&
+                    !g.hoisted_arr_dp.contains(arr_local_name) {
+                    qbe_emit_wasm_arr_ep(g, ov.reg, il, elem, stride)
+                  } else {
+                    if !bce_safe {
+                      let alen = match g.hoisted_arr_len.get(arr_local_name) {
+                        Some(hlen) => hlen
+                        None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                      }
+                      let oob = qbe_tmp(g)
+                      let l_oob = qbe_lbl(g, "arr_oob")
+                      let l_ok = qbe_lbl(g, "arr_ok")
+                      qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                      qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                      qbe_emit_lbl(g, l_oob)
+                      qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                      qbe_emit_term(g, "hlt")
+                      qbe_emit_lbl(g, l_ok)
                     }
-                    let oob = qbe_tmp(g)
-                    let l_oob = qbe_lbl(g, "arr_oob")
-                    let l_ok = qbe_lbl(g, "arr_ok")
-                    qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-                    qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-                    qbe_emit_lbl(g, l_oob)
-                    qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-                    qbe_emit_term(g, "hlt")
-                    qbe_emit_lbl(g, l_ok)
-                  }
-                  let dp = match g.hoisted_arr_dp.get(arr_local_name) {
-                    Some(hdp) => hdp
-                    None => {
-                      let dp_p = qbe_tmp(g)
-                      let t = qbe_tmp(g)
-                      qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
-                      qbe_emit(g, t + " =l loadl " + dp_p)
-                      t
+                    let dp = match g.hoisted_arr_dp.get(arr_local_name) {
+                      Some(hdp) => hdp
+                      None => {
+                        let dp_p = qbe_tmp(g)
+                        let t = qbe_tmp(g)
+                        qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
+                        qbe_emit(g, t + " =l loadl " + dp_p)
+                        t
+                      }
                     }
+                    qbe_emit_arr_elem_addr(g, dp, il, stride)
                   }
-                  let ep = qbe_emit_arr_elem_addr(g, dp, il, stride)
                   let is_unfrozen_local = arr_local_name != "" &&
                     g.unfrozen_local_arrs.contains(arr_local_name)
                   let adopt_arr = if is_unfrozen_local || ov.reg == "0" { "" } else { ov.reg }
@@ -66359,32 +66413,39 @@ fn qbe_emit_stmt(
                   } else {
                     false
                   }
-                  if !bce_safe {
-                    let alen = match g.hoisted_arr_len.get(arr_local_name) {
-                      Some(hlen) => hlen
-                      None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                  let ep = if g.target_wasm &&
+                    !bce_safe &&
+                    !g.hoisted_arr_len.contains(arr_local_name) &&
+                    !g.hoisted_arr_dp.contains(arr_local_name) {
+                    qbe_emit_wasm_arr_ep(g, ov.reg, il, elem, 0)
+                  } else {
+                    if !bce_safe {
+                      let alen = match g.hoisted_arr_len.get(arr_local_name) {
+                        Some(hlen) => hlen
+                        None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                      }
+                      let oob = qbe_tmp(g)
+                      let l_oob = qbe_lbl(g, "arr_oob")
+                      let l_ok = qbe_lbl(g, "arr_ok")
+                      qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                      qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                      qbe_emit_lbl(g, l_oob)
+                      qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                      qbe_emit_term(g, "hlt")
+                      qbe_emit_lbl(g, l_ok)
                     }
-                    let oob = qbe_tmp(g)
-                    let l_oob = qbe_lbl(g, "arr_oob")
-                    let l_ok = qbe_lbl(g, "arr_ok")
-                    qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-                    qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-                    qbe_emit_lbl(g, l_oob)
-                    qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-                    qbe_emit_term(g, "hlt")
-                    qbe_emit_lbl(g, l_ok)
-                  }
-                  let dp = match g.hoisted_arr_dp.get(arr_local_name) {
-                    Some(hdp) => hdp
-                    None => {
-                      let dp_p = qbe_tmp(g)
-                      let t = qbe_tmp(g)
-                      qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
-                      qbe_emit(g, t + " =l loadl " + dp_p)
-                      t
+                    let dp = match g.hoisted_arr_dp.get(arr_local_name) {
+                      Some(hdp) => hdp
+                      None => {
+                        let dp_p = qbe_tmp(g)
+                        let t = qbe_tmp(g)
+                        qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
+                        qbe_emit(g, t + " =l loadl " + dp_p)
+                        t
+                      }
                     }
+                    qbe_emit_arr_ep_ty(g, dp, il, elem)
                   }
-                  let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
                   if is_byte_elem {
                     qbe_emit(g, "storeb " + byte_vw + ", " + ep)
                   } else {
@@ -66730,32 +66791,39 @@ fn qbe_emit_stmt(
               } else {
                 false
               }
-              if !bce_safe {
-                let alen = match g.hoisted_arr_len.get(arr_local_name) {
-                  Some(hlen) => hlen
-                  None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+              let ep = if g.target_wasm &&
+                !bce_safe &&
+                !g.hoisted_arr_len.contains(arr_local_name) &&
+                !g.hoisted_arr_dp.contains(arr_local_name) {
+                qbe_emit_wasm_arr_ep(g, ov.reg, il, elem, 0)
+              } else {
+                if !bce_safe {
+                  let alen = match g.hoisted_arr_len.get(arr_local_name) {
+                    Some(hlen) => hlen
+                    None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                  }
+                  let oob = qbe_tmp(g)
+                  let l_oob = qbe_lbl(g, "arr_oob")
+                  let l_ok = qbe_lbl(g, "arr_ok")
+                  qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                  qbe_emit_lbl(g, l_oob)
+                  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                  qbe_emit_term(g, "hlt")
+                  qbe_emit_lbl(g, l_ok)
                 }
-                let oob = qbe_tmp(g)
-                let l_oob = qbe_lbl(g, "arr_oob")
-                let l_ok = qbe_lbl(g, "arr_ok")
-                qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-                qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-                qbe_emit_lbl(g, l_oob)
-                qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-                qbe_emit_term(g, "hlt")
-                qbe_emit_lbl(g, l_ok)
-              }
-              let dp = match g.hoisted_arr_dp.get(arr_local_name) {
-                Some(hdp) => hdp
-                None => {
-                  let dp_p = qbe_tmp(g)
-                  let t = qbe_tmp(g)
-                  qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
-                  qbe_emit(g, t + " =l loadl " + dp_p)
-                  t
+                let dp = match g.hoisted_arr_dp.get(arr_local_name) {
+                  Some(hdp) => hdp
+                  None => {
+                    let dp_p = qbe_tmp(g)
+                    let t = qbe_tmp(g)
+                    qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
+                    qbe_emit(g, t + " =l loadl " + dp_p)
+                    t
+                  }
                 }
+                qbe_emit_arr_ep_ty(g, dp, il, elem)
               }
-              let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
               let old_v = qbe_load_arr_elem(g, ep, elem)
               let hold_old_obj = !rhs_pure && qbe_is_obj_ty(g, elem)
               if hold_old_obj {
@@ -70241,19 +70309,7 @@ fn qbe_emit_tco_return(
         qbe_emit_lbl(g, l_next)
         i = grp_end
       }
-      let (file_id, p_line) = qbe_panic_loc(g, sp)
-      let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-      qbe_emit(
-        g,
-        "call $pion_panic(l $pion_cstr_" +
-        msg_id.to_string() +
-        ", l $pion_cstr_" +
-        file_id.to_string() +
-        ", w " +
-        p_line.to_string() +
-        ")",
-      )
-      qbe_emit_term(g, "hlt")
+      qbe_emit_non_exhaustive_trap(g, sp)
       let _ = g.scopes.pop()
       g.block_term = true
     }
@@ -71497,6 +71553,66 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
       "    call $pion_rc_inc(l %c3)\n" +
       "@done\n" +
       "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_arr_ep1 {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep1")
+    qbe_record_sym(g, hsym, "__pion_w_arr_ep1", "runtime_std", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %arr, l %idx) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %ep =l add %dp, %idx\n    ret %ep\n}\n\n",
+    )
+  }
+  if g.need_w_arr_ep4 {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep4")
+    qbe_record_sym(g, hsym, "__pion_w_arr_ep4", "runtime_std", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %arr, l %idx) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %off =l shl %idx, 2\n    %ep =l add %dp, %off\n    ret %ep\n}\n\n",
+    )
+  }
+  if g.need_w_arr_ep8 {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_ep8")
+    qbe_record_sym(g, hsym, "__pion_w_arr_ep8", "runtime_std", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %arr, l %idx) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %off =l shl %idx, 3\n    %ep =l add %dp, %off\n    ret %ep\n}\n\n",
+    )
+  }
+  if g.need_w_arr_epn {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_epn")
+    qbe_record_sym(g, hsym, "__pion_w_arr_epn", "runtime_std", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %arr, l %idx, l %stride) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %off =l mul %idx, %stride\n    %ep =l add %dp, %off\n    ret %ep\n}\n\n",
+    )
+  }
+  if g.need_w_arr_get4 {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_get4")
+    qbe_record_sym(g, hsym, "__pion_w_arr_get4", "runtime_std", "", 0)
+    out.write_string(
+      "function w " + hsym + "(l %arr, l %idx) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %off =l shl %idx, 2\n    %ep =l add %dp, %off\n    %v =w loadsw %ep\n    ret %v\n}\n\n",
+    )
+  }
+  if g.need_w_arr_get8 {
+    let hsym = qbe_wasm_helper_sym(g, "w_arr_get8")
+    qbe_record_sym(g, hsym, "__pion_w_arr_get8", "runtime_std", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %arr, l %idx) {\n@start\n" +
+      "    %len =l loadl %arr\n    %oob =w cugel %idx, %len\n    jnz %oob, @oob, @ok\n" +
+      "@oob\n    call $pion_panic_oob(l %idx, l %len)\n    hlt\n" +
+      "@ok\n    %dp_p =l add %arr, 24\n    %dp =l loadl %dp_p\n    %off =l shl %idx, 3\n    %ep =l add %dp, %off\n    %v =l loadl %ep\n    ret %v\n}\n\n",
     )
   }
   let mut ti = 0
@@ -75411,35 +75527,43 @@ fn qbe_emit_index_on(
           } else {
             false
           }
-          if !bce_safe {
-            let alen = match g.hoisted_arr_len.get(arr_local_name) {
-              Some(hlen) => hlen
-              None => qbe_array_length_operand(g, arr_local_name, ov.reg)
-            }
-            let oob = qbe_tmp(g)
-            let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
-            let l_ok = qbe_lbl(g, "arr_ok")
-            qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
-            qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-            qbe_emit_lbl(g, l_oob)
-            qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
-            qbe_emit_term(g, "hlt")
-            qbe_emit_lbl(g, l_ok)
-          }
-          let dp = match g.hoisted_arr_dp.get(arr_local_name) {
-            Some(hdp) => hdp
-            None => {
-              let dp_p = qbe_tmp(g)
-              let t = qbe_tmp(g)
-              qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
-              qbe_emit(g, t + " =l loadl " + dp_p)
-              t
-            }
-          }
+          let use_wasm_arr = g.target_wasm &&
+            !bce_safe &&
+            !g.hoisted_arr_len.contains(arr_local_name) &&
+            !g.hoisted_arr_dp.contains(arr_local_name)
           match qbe_flat_pod_struct_info(g, elem) {
             Some(sinfo) => {
               let flat_stride = sinfo.field_names.length() * 8
-              let ep = qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+              let ep = if use_wasm_arr {
+                qbe_emit_wasm_arr_ep(g, ov.reg, il, elem, flat_stride)
+              } else {
+                if !bce_safe {
+                  let alen = match g.hoisted_arr_len.get(arr_local_name) {
+                    Some(hlen) => hlen
+                    None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+                  }
+                  let oob = qbe_tmp(g)
+                  let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
+                  let l_ok = qbe_lbl(g, "arr_ok")
+                  qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+                  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+                  qbe_emit_lbl(g, l_oob)
+                  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+                  qbe_emit_term(g, "hlt")
+                  qbe_emit_lbl(g, l_ok)
+                }
+                let dp = match g.hoisted_arr_dp.get(arr_local_name) {
+                  Some(hdp) => hdp
+                  None => {
+                    let dp_p = qbe_tmp(g)
+                    let t = qbe_tmp(g)
+                    qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
+                    qbe_emit(g, t + " =l loadl " + dp_p)
+                    t
+                  }
+                }
+                qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+              }
               if field != "" {
                 let mut i = 0
                 while i < sinfo.field_names.length() {
@@ -75464,8 +75588,37 @@ fn qbe_emit_index_on(
             }
             None => ()
           }
-          let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
-          let r = qbe_load_arr_elem(g, ep, elem)
+          let r = if use_wasm_arr {
+            qbe_emit_wasm_arr_get(g, ov.reg, il, elem)
+          } else {
+            if !bce_safe {
+              let alen = match g.hoisted_arr_len.get(arr_local_name) {
+                Some(hlen) => hlen
+                None => qbe_array_length_operand(g, arr_local_name, ov.reg)
+              }
+              let oob = qbe_tmp(g)
+              let l_oob = qbe_lbl(g, qbe_arr_oob_lbl_prefix(g, elem))
+              let l_ok = qbe_lbl(g, "arr_ok")
+              qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+              qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+              qbe_emit_lbl(g, l_oob)
+              qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+              qbe_emit_term(g, "hlt")
+              qbe_emit_lbl(g, l_ok)
+            }
+            let dp = match g.hoisted_arr_dp.get(arr_local_name) {
+              Some(hdp) => hdp
+              None => {
+                let dp_p = qbe_tmp(g)
+                let t = qbe_tmp(g)
+                qbe_emit(g, dp_p + " =l add " + ov.reg + ", 24")
+                qbe_emit(g, t + " =l loadl " + dp_p)
+                t
+              }
+            }
+            let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
+            qbe_load_arr_elem(g, ep, elem)
+          }
           if field != "" {
             match subst_ty(elem, g.cur_type_subst) {
               TStruct(sname, sargs) =>

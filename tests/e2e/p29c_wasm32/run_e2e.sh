@@ -7852,4 +7852,278 @@ if [ "$LEFT_SYMS" != "0" ]; then
 fi
 echo "  wasm_size_opts (Wave 3B CAS eviction cleans Wasm .syms/.wasm.syms: remaining=0): OK"
 
+# Regression 10: Wave 3C compact Wasm32 array index/OOB helpers (`w_arr_ep{1,4,8,n}`,
+# `w_arr_get{4,8}`) + 1-byte exhaustive match trap: all element widths & generic
+# `Array[T]` parity, zero RC leaks, exact OOB traps + instance re-entry, and
+# `extern "C"` name-collision isolation.
+cat > "$WSZ_DIR/w3c_arr.pion" <<'EOF'
+val struct VPt {
+  x : Int
+  y : Double
+}
+
+enum Kind {
+  KInt(Int)
+  KStr(String)
+  KEmpty
+}
+
+fn get_at[T](xs : Array[T], i : Int) -> T {
+  xs[i]
+}
+
+fn run_once(k : Int) -> String {
+  let ai : Array[Int] = [-7, 42, 99]
+  let au : Array[UInt] = [1U, 4000000000U]
+  let al : Array[Int64] = [-9876543210L, 1234567890123L]
+  let ab : Array[Byte] = [5.to_byte(), 250.to_byte()]
+  let ai8 : Array[Int8] = [(-42).to_int8(), 17.to_int8()]
+  let abo : Array[Bool] = [false, true]
+  let af : Array[Float] = [-1.5f, 2.25f]
+  let ad : Array[Double] = [-3.25, 6.5]
+  let ac : Array[Char] = ['A', '中']
+  let as_ : Array[String] = ["a" + "1", "b" + "2"]
+  let av : Array[VPt] = [VPt::{ x: 10, y: 1.5 }, VPt::{ x: 20, y: 2.5 }]
+  let fx : FixedArray[Int] = FixedArray::make(2, 11)
+  fx[k] = fx[k] + 5
+  ai[k] += 10
+  ab[k] = 200.to_byte()
+  as_[k] = "ok" + k.to_string()
+  av[k] = VPt::{ x: 33, y: 4.5 }
+  let g_i = get_at(ai, k)
+  let g_u = get_at(au, 1)
+  let g_l = get_at(al, k)
+  let g_b = get_at(ab, k)
+  let g_i8 = get_at(ai8, 0)
+  let g_bo = get_at(abo, 1)
+  let g_f = get_at(af, 0)
+  let g_d = get_at(ad, 1)
+  let g_c = get_at(ac, 1)
+  let g_s = get_at(as_, k)
+  let vp = av[k]
+  let vpx = av[k].x
+  let kd = if k == 0 { KInt(g_i) } else { KStr(g_s) }
+  let mv = match kd {
+    KInt(v) => v + 1
+    KStr(s) => s.length()
+    KEmpty => 0
+  }
+  g_i.to_string() + ":" + g_u.to_string() + ":" + g_l.to_string() + ":" +
+    g_b.to_int().to_string() + ":" + g_i8.to_int().to_string() + ":" +
+    (if g_bo { "1" } else { "0" }) + ":" + g_f.to_string() + ":" +
+    g_d.to_string() + ":" + g_c.to_int().to_string() + ":" + g_s + ":" +
+    vp.x.to_string() + ":" + vpx.to_string() + ":" + fx[k].to_string() + ":" + mv.to_string()
+}
+
+pub extern "C" fn w3c_probe(n : Int) -> Int = "w3c_probe" {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let s = run_once(i % 2)
+    acc = acc + s.length()
+    i = i + 1
+  }
+  acc
+}
+
+pub extern "C" fn oob_get4(i : Int) -> Int = "oob_get4" {
+  let xs = [10, 20, 30]
+  xs[i]
+}
+
+pub extern "C" fn oob_get8(i : Int) -> Int = "oob_get8" {
+  let xs = ["a" + "b", "c" + "d"]
+  xs[i].length()
+}
+
+pub extern "C" fn oob_ep1(i : Int) -> Int = "oob_ep1" {
+  let xs : Array[Byte] = [1.to_byte(), 2.to_byte()]
+  xs[i] = 9.to_byte()
+  xs[0].to_int()
+}
+
+pub extern "C" fn oob_ep4(i : Int) -> Int = "oob_ep4" {
+  let xs : Array[Float] = [1.0f, 2.0f]
+  xs[i] = 3.0f
+  xs[0].to_int()
+}
+
+pub extern "C" fn oob_ep8(i : Int) -> Int = "oob_ep8" {
+  let xs : Array[Double] = [1.0, 2.0]
+  xs[i] = 3.0
+  xs[0].to_int()
+}
+
+pub extern "C" fn oob_epn(i : Int) -> Int = "oob_epn" {
+  let xs = [VPt::{ x: 1, y: 1.0 }, VPt::{ x: 2, y: 2.0 }]
+  xs[i] = VPt::{ x: 7, y: 7.0 }
+  xs[0].x
+}
+
+struct W3CHold { mut s : String }
+let W3C_HOLD : W3CHold = W3CHold::{ s: "" }
+
+pub extern "C" fn w3c_hold_one() -> Int = "w3c_hold_one" {
+  W3C_HOLD.s = "sens" + "itivity"
+  W3C_HOLD.s.length()
+}
+
+pub extern "C" fn w3c_clear_hold() -> Int = "w3c_clear_hold" {
+  W3C_HOLD.s = ""
+  W3C_HOLD.s.length()
+}
+
+pub extern "C" fn w3c_ping() -> Int = "w3c_ping" {
+  let s = "p" + "ing"
+  33 + s.length()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, run_once(0) + "|" + run_once(1))
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3c_nat" "$PIONC" build "$WSZ_DIR/w3c_arr.pion" -o "$WSZ_DIR/w3c_arr_nat"
+W3C_NAT_OUT="$("$WSZ_DIR/w3c_arr_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3c_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3c_arr.pion" -o "$WSZ_DIR/w3c_arr.wasm"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL w3c_arr: invalid wasm"); process.exit(1); }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== natOut.trim()) {
+    console.error("FAIL w3c_arr parity:", rc, JSON.stringify(out), "vs", JSON.stringify(natOut));
+    process.exit(1);
+  }
+  const countNonImmortal = () => {
+    const dv = new DataView(instance.exports.memory.buffer);
+    const ctl = instance.exports.__pion_slab_ctl.value >>> 0;
+    const hp = dv.getUint32(ctl + 36, true);
+    const hb = dv.getUint32(ctl + 44, true);
+    let cur = hb, live = 0;
+    while (cur + 8 <= hp) {
+      const sz = dv.getUint32(cur, true);
+      const magic = dv.getUint32(cur + 4, true);
+      if (sz < 16 || cur + sz > hp) {
+        console.error("FAIL w3c_arr heap corrupt at", cur, sz);
+        process.exit(1);
+      }
+      if (magic === 0x50494f4e) {
+        const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+        if ((flags & 2) === 0) live++;
+      }
+      cur += sz;
+    }
+    return live;
+  };
+  const baseLive = countNonImmortal();
+  // Positive control (both Node & Web runtimes): holding a dynamic String bumps live count by +1, clearing returns to baseLive.
+  if (instance.exports.w3c_hold_one() !== 11) {
+    console.error("FAIL w3c_arr hold_one");
+    process.exit(1);
+  }
+  const heldLive = countNonImmortal();
+  if (instance.exports.w3c_clear_hold() !== 0) {
+    console.error("FAIL w3c_arr clear_hold");
+    process.exit(1);
+  }
+  const releasedLive = countNonImmortal();
+  if (heldLive !== baseLive + 1 || releasedLive !== baseLive) {
+    console.error("FAIL w3c_arr leak counter sensitivity:", { baseLive, heldLive, releasedLive });
+    process.exit(1);
+  }
+  if (typeof rt.mkStr === "function" && typeof rt.rcDec === "function") {
+    const sens = rt.mkStr("sensitivity check");
+    const webHeld = countNonImmortal();
+    rt.rcDec(sens);
+    const webReleased = countNonImmortal();
+    if (webHeld !== baseLive + 1 || webReleased !== baseLive) {
+      console.error("FAIL w3c_arr web mkStr sensitivity:", { baseLive, webHeld, webReleased });
+      process.exit(1);
+    }
+  }
+  const p = instance.exports.w3c_probe(20);
+  const afterLive = countNonImmortal();
+  if (p <= 0 || baseLive !== 0 || afterLive !== 0) {
+    console.error("FAIL w3c_arr leak:", { baseLive, afterLive, p });
+    process.exit(1);
+  }
+  // Exact OOB traps across all 6 w_arr_* helpers + negative/boundary indices + instance re-entry.
+  const isWeb = rtPath.endsWith("pion_wasm_rt_web.mjs");
+  const oobCases = [
+    ["oob_get4", -1, 3],
+    ["oob_get4", 3, 3],
+    ["oob_get8", -1, 2],
+    ["oob_get8", 2, 2],
+    ["oob_ep1", 2, 2],
+    ["oob_ep4", -1, 2],
+    ["oob_ep8", 5, 2],
+    ["oob_epn", 2, 2],
+  ];
+  for (const [fn, idx, len] of oobCases) {
+    let msg = "";
+    try { instance.exports[fn](idx); } catch (e) { msg = String(e && e.message ? e.message : e); }
+    const expect = isWeb ? ("oob idx=" + idx + " len=" + len) : ("out of bounds: idx=" + idx + ", len=" + len);
+    if (!msg.includes(expect)) {
+      console.error("FAIL w3c_arr OOB:", fn, idx, "expected:", expect, "got:", msg);
+      process.exit(1);
+    }
+    const ping = instance.exports.w3c_ping();
+    if (ping !== 37) {
+      console.error("FAIL w3c_arr re-entry after", fn, ping);
+      process.exit(1);
+    }
+  }
+  console.log("  wasm_size_opts (Wave 3C w_arr_* widths+generic+OOB+reentry " + rtPath.split("/").pop() + " leaked=0): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3c_arr.wasm" "$rt_path" "$W3C_NAT_OUT"
+done
+
+cat > "$WSZ_DIR/w3c_clash.pion" <<'EOF'
+pub extern "C" fn user_g4(x : Int) -> Int = "__pion_w_arr_get4" { x + 1 }
+pub extern "C" fn user_e8(x : Int) -> Int = "__pion_w_arr_ep8" { x + 2 }
+
+fn work(xs : Array[Int], ds : Array[Double], i : Int) -> Int {
+  ds[i] = 4.0
+  xs[i] + ds[i].to_int()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, (user_g4(10) + user_e8(20) + work([6, 7], [1.0, 2.0], 0)).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3c_clash_nat" "$PIONC" build "$WSZ_DIR/w3c_clash.pion" -o "$WSZ_DIR/w3c_clash_nat"
+W3C_CLASH_NAT="$("$WSZ_DIR/w3c_clash_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3c_clash_wasm" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3c_clash.pion" -o "$WSZ_DIR/w3c_clash.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL w3c_clash: invalid wasm"); process.exit(1); }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "43" || natOut.trim() !== "43") {
+    console.error("FAIL w3c_clash:", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3C extern C helper clash nat=43 wasm=43): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3c_clash.wasm" "$PION_WASM_RT" "$W3C_CLASH_NAT"
+
 echo "p29c_wasm32 E2E: OK"
