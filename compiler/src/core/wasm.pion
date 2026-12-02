@@ -1105,6 +1105,32 @@ fn wasm_parse_inst_span(s : String, a0 : Int, b0 : Int, empty_tys : Array[Int]) 
 }
 
 ///|
+fn wasm_find_icp_marker(name : String) -> Int {
+  if name.starts_with("pion_icp_") {
+    return 0
+  }
+  let n = name.length()
+  let mut i = 0
+  while i + 11 <= n {
+    if str_code_at(name, i) == 95 &&
+      str_code_at(name, i + 1) == 95 &&
+      str_code_at(name, i + 2) == 112 &&
+      str_code_at(name, i + 3) == 105 &&
+      str_code_at(name, i + 4) == 111 &&
+      str_code_at(name, i + 5) == 110 &&
+      str_code_at(name, i + 6) == 95 &&
+      str_code_at(name, i + 7) == 105 &&
+      str_code_at(name, i + 8) == 99 &&
+      str_code_at(name, i + 9) == 112 &&
+      str_code_at(name, i + 10) == 95 {
+      return i + 2
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
 fn wasm_scan_raw_sym_refs(
   ssa : String,
   from : Int,
@@ -1115,6 +1141,8 @@ fn wasm_scan_raw_sym_refs(
   live_datas : Array[Bool],
   func_q : Array[Int],
   data_q : Array[Int],
+  icp_target_data : Array[Int],
+  data_to_icp : Array[Int],
 ) -> Unit {
   let mut in_str = false
   let mut esc = false
@@ -1150,10 +1178,21 @@ fn wasm_scan_raw_sym_refs(
       if j > i + 1 {
         let sym = slice_str(ssa, i + 1, j)
         match func_by_name.get(sym) {
-          Some(tfi) =>
-          if !live_funcs[tfi] {
-            live_funcs[tfi] = true
-            func_q.push(tfi)
+          Some(tfi) => {
+            let icp_di = icp_target_data[tfi]
+            if icp_di >= 0 {
+              if live_datas[icp_di] {
+                if !live_funcs[tfi] {
+                  live_funcs[tfi] = true
+                  func_q.push(tfi)
+                }
+              } else {
+                data_to_icp[icp_di] = tfi
+              }
+            } else if !live_funcs[tfi] {
+              live_funcs[tfi] = true
+              func_q.push(tfi)
+            }
           }
           None =>
           match data_by_name.get(sym) {
@@ -1161,6 +1200,11 @@ fn wasm_scan_raw_sym_refs(
             if !live_datas[tdi] {
               live_datas[tdi] = true
               data_q.push(tdi)
+              let icp_fi = data_to_icp[tdi]
+              if icp_fi >= 0 && !live_funcs[icp_fi] {
+                live_funcs[icp_fi] = true
+                func_q.push(icp_fi)
+              }
             }
             None => ()
           }
@@ -1422,15 +1466,38 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
     fi = fi + 1
   }
   let live_funcs : Array[Bool] = []
+  let icp_target_data : Array[Int] = []
   fi = 0
   while fi < nf {
     live_funcs.push(false)
+    let fname = raw_f_name[fi]
+    let mut target_di = -1
+    if !raw_f_exp[fi] {
+      let icp_pos = wasm_find_icp_marker(fname)
+      if icp_pos >= 0 {
+        let exp_dsym = "pion_" + slice_str(fname, icp_pos + 9, fname.length())
+        match data_by_name.get(exp_dsym) {
+          Some(tdi) => target_di = tdi
+          None =>
+            if icp_pos > 0 {
+              let priv_dsym = slice_str(fname, 0, icp_pos) + exp_dsym
+              match data_by_name.get(priv_dsym) {
+                Some(tdi) => target_di = tdi
+                None => ()
+              }
+            }
+        }
+      }
+    }
+    icp_target_data.push(target_di)
     fi = fi + 1
   }
   let live_datas : Array[Bool] = []
+  let data_to_icp : Array[Int] = []
   let mut di = 0
   while di < nd {
     live_datas.push(false)
+    data_to_icp.push(-1)
     di = di + 1
   }
   let func_q : Array[Int] = []
@@ -1474,6 +1541,8 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
           live_datas,
           func_q,
           data_q,
+          icp_target_data,
+          data_to_icp,
         )
       }
       while dq_head < data_q.length() {
@@ -1492,6 +1561,8 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
             live_datas,
             func_q,
             data_q,
+            icp_target_data,
+            data_to_icp,
           )
         }
       }
@@ -1624,22 +1695,66 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
   }
 
   let empty_tys : Array[Int] = []
+  let mut has_dead_icp = false
+  fi = 0
+  while fi < nf {
+    if icp_target_data[fi] >= 0 && !live_funcs[fi] {
+      has_dead_icp = true
+      break
+    }
+    fi = fi + 1
+  }
   let funcs : Array[WasmFunc] = []
   fi = 0
   while fi < nf {
     if live_funcs[fi] {
-      funcs.push(
-        wasm_parse_one_func(
-          units[raw_f_unit[fi]],
-          raw_f_name[fi],
-          raw_f_exp[fi],
-          raw_f_ha[fi],
-          raw_f_hb[fi],
-          raw_f_ba[fi],
-          raw_f_bb[fi],
-          empty_tys,
-        ),
+      let f = wasm_parse_one_func(
+        units[raw_f_unit[fi]],
+        raw_f_name[fi],
+        raw_f_exp[fi],
+        raw_f_ha[fi],
+        raw_f_hb[fi],
+        raw_f_ba[fi],
+        raw_f_bb[fi],
+        empty_tys,
       )
+      if has_dead_icp && f.name.ends_with("init_consts") {
+        let mut bi = 0
+        while bi < f.blocks.length() {
+          let blk = f.blocks[bi]
+          let insts = blk.insts
+          let mut dropped = false
+          let kept : Array[WasmInst] = []
+          let mut ii = 0
+          while ii < insts.length() {
+            let inst = insts[ii]
+            let mut drop_it = false
+            if inst.op == "call" && inst.args.length() == 1 && str_code_at(inst.args[0], 0) == 36 {
+              let csym = slice_str(inst.args[0], 1, inst.args[0].length())
+              if wasm_find_icp_marker(csym) >= 0 {
+                match func_by_name.get(csym) {
+                  Some(tfi) =>
+                    if icp_target_data[tfi] >= 0 && !live_funcs[tfi] {
+                      drop_it = true
+                    }
+                  None => ()
+                }
+              }
+            }
+            if drop_it {
+              dropped = true
+            } else {
+              kept.push(inst)
+            }
+            ii = ii + 1
+          }
+          if dropped {
+            f.blocks[bi] = WasmBlock::{ label: blk.label, insts: kept }
+          }
+          bi = bi + 1
+        }
+      }
+      funcs.push(f)
     }
     fi = fi + 1
   }
@@ -14474,25 +14589,163 @@ pub fn emit_wasm_from_ssa_units_opts(
 }
 
 ///|
-pub fn emit_wasm_from_ssa_units_prof(
+///|
+/// Recognizes standard immutable `pion_str_*_hdr` static string definitions
+/// (`align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l <len>, b ..., b 0 }`) purely by
+/// content so they can be packed without repeated 24B headers / 8B lengths /
+/// NUL / alignment padding and unpacked at module `start`.
+fn wasm_try_extract_packed_str(dd : WasmDataDef) -> Option[Array[Int]] {
+  if dd.align != 8 || dd.items.length() < 8 {
+    return None
+  }
+  let i0 = dd.items[0]
+  let i1 = dd.items[1]
+  let i2 = dd.items[2]
+  let i3 = dd.items[3]
+  let i4 = dd.items[4]
+  let i5 = dd.items[5]
+  let i6 = dd.items[6]
+  if i0.kind != "w" || i0.raw != "0" ||
+    i1.kind != "w" || i1.raw != "0" ||
+    i2.kind != "w" || i2.raw != "1" ||
+    i3.kind != "h" || i3.raw != "1" ||
+    i4.kind != "h" || i4.raw != "3" ||
+    i5.kind != "l" || i5.raw != "0" ||
+    i6.kind != "l" || i6.raw.length() == 0 || str_code_at(i6.raw, 0) == 36 {
+    return None
+  }
+  let slen64 = wasm_parse_int64(i6.raw)
+  if slen64 < 0L || slen64 > 1073741824L {
+    return None
+  }
+  let slen = slen64.to_int()
+  let raw_bytes : Array[Int] = []
+  let mut ii = 7
+  while ii < dd.items.length() {
+    let it = dd.items[ii]
+    if it.kind != "b" {
+      return None
+    }
+    if it.raw.length() > 0 && str_code_at(it.raw, 0) == 34 {
+      let bs = wasm_unescape_qbe_str(it.raw)
+      wasm_push_bytes(raw_bytes, bs)
+    } else if it.raw.length() > 0 && str_code_at(it.raw, 0) != 36 {
+      raw_bytes.push(wasm_parse_int64(it.raw).to_int() & 0xFF)
+    } else {
+      return None
+    }
+    ii = ii + 1
+  }
+  if raw_bytes.length() != slen + 1 || raw_bytes[slen] != 0 {
+    return None
+  }
+  let _ = raw_bytes.pop()
+  Some(raw_bytes)
+}
+
+///|
+/// Builds the `start` function body that invokes `abi_imp_idx` (if present) and
+/// unpacks the compact `[uleb128 len, utf8_bytes...]` table at `table_addr..table_end`
+/// into 8-byte-aligned `PionHeader + len + utf8 + NUL` records starting at `dst_base`.
+fn wasm_build_packed_str_start_body(
+  abi_imp_idx : Int,
+  table_addr : Int,
+  table_end : Int,
+  dst_base : Int,
+) -> Array[Int] {
+  let body : Array[Int] = []
+  // 6 i32 locals: 0=src, 1=dst, 2=len, 3=shift, 4=byte, 5=end
+  body.push(0x01)
+  body.push(0x06)
+  body.push(0x7F)
+  if abi_imp_idx >= 0 {
+    body.push(0x10)
+    wasm_push_u32(body, abi_imp_idx)
+  }
+  body.push(0x41); wasm_push_s32(body, table_addr); body.push(0x21); body.push(0x00)
+  body.push(0x41); wasm_push_s32(body, dst_base); body.push(0x21); body.push(0x01)
+  body.push(0x41); wasm_push_s32(body, table_end); body.push(0x21); body.push(0x05)
+  // outer loop
+  body.push(0x03); body.push(0x40)
+  // if (src <u end)
+  body.push(0x20); body.push(0x00)
+  body.push(0x20); body.push(0x05)
+  body.push(0x49)
+  body.push(0x04); body.push(0x40)
+  // len = 0; shift = 0
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x02)
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x03)
+  // inner ULEB128 loop
+  body.push(0x03); body.push(0x40)
+  body.push(0x20); body.push(0x00); body.push(0x2D); body.push(0x00); body.push(0x00); body.push(0x21); body.push(0x04)
+  body.push(0x20); body.push(0x00); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); body.push(0x00)
+  body.push(0x20); body.push(0x02)
+  body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 127); body.push(0x71)
+  body.push(0x20); body.push(0x03); body.push(0x74)
+  body.push(0x72); body.push(0x21); body.push(0x02)
+  body.push(0x20); body.push(0x03); body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A); body.push(0x21); body.push(0x03)
+  body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 128); body.push(0x71); body.push(0x0D); body.push(0x00)
+  body.push(0x0B) // end inner loop
+  // *(i64*)(dst + 8) = 0x0003_0001_0000_0001 (shared_rc=1, tag=1, flags=3)
+  body.push(0x20); body.push(0x01)
+  body.push(0x42); wasm_push_s64(body, 844429225099265L)
+  body.push(0x37); body.push(0x03); body.push(0x08)
+  // *(i32*)(dst + 24) = len (upper 32 bits already zero)
+  body.push(0x20); body.push(0x01)
+  body.push(0x20); body.push(0x02)
+  body.push(0x36); body.push(0x02); body.push(0x18)
+  // memory.copy(dst + 32, src, len) (trailing NUL already zero)
+  body.push(0x20); body.push(0x01); body.push(0x41); wasm_push_s32(body, 32); body.push(0x6A)
+  body.push(0x20); body.push(0x00)
+  body.push(0x20); body.push(0x02)
+  body.push(0xFC); body.push(0x0A); body.push(0x00); body.push(0x00)
+  // src += len
+  body.push(0x20); body.push(0x00); body.push(0x20); body.push(0x02); body.push(0x6A); body.push(0x21); body.push(0x00)
+  // dst = (dst + len + 40) & -8
+  body.push(0x20); body.push(0x01); body.push(0x20); body.push(0x02); body.push(0x6A)
+  body.push(0x41); wasm_push_s32(body, 40); body.push(0x6A)
+  body.push(0x41); wasm_push_s32(body, -8); body.push(0x71)
+  body.push(0x21); body.push(0x01)
+  // br outer loop (depth 1)
+  body.push(0x0C); body.push(0x01)
+  body.push(0x0B) // end if
+  body.push(0x0B) // end outer loop
+  body.push(0x0B) // end func
+  body
+}
+
+///|
+fn wasm_parse_and_dedup_stage(
   units : Array[String],
-  emit_names : Bool,
-  prof_mask : Int,
   on_stage : (String) -> Unit,
-) -> Bytes {
-  let effective_emit_names = emit_names || prof_mask != 0
-  let prof_alloc = (prof_mask & WASM_PROF_ALLOC) != 0
-  let prof_rc = (prof_mask & WASM_PROF_RC) != 0
+) -> WasmModuleParsed {
+  let p1 = wasm_parse_stage(units, on_stage)
+  let parsed_dedup = wasm_dedup_module(p1)
+  on_stage("wasm_dedup_module(funcs=" + parsed_dedup.funcs.length().to_string() + ",datas=" + parsed_dedup.datas.length().to_string() + ")")
+  parsed_dedup
+}
+
+///|
+fn wasm_parse_stage(
+  units : Array[String],
+  on_stage : (String) -> Unit,
+) -> WasmModuleParsed {
   let safe_units = wasm_disambiguate_unit_locals(units)
   on_stage("disambiguate(units=" + safe_units.length().to_string() + ")")
   let p1 = wasm_parse_ssa_live_units(safe_units, on_stage)
   wasm_verify_strict_jnz(p1.funcs)
   on_stage("parse_p3_live_funcs(funcs=" + p1.funcs.length().to_string() + ",datas=" + p1.datas.length().to_string() + ")")
-  let parsed_dedup = wasm_dedup_module(p1)
-  on_stage("wasm_dedup_module(funcs=" + parsed_dedup.funcs.length().to_string() + ",datas=" + parsed_dedup.datas.length().to_string() + ")")
-  let cfg_cache : Map[String, Array[Int]] = Map([])
-  let outlined_funcs = wasm_outline_nested_loops_cached(parsed_dedup.funcs, cfg_cache)
-  on_stage("wasm_outline(outlined=" + (outlined_funcs.length() - parsed_dedup.funcs.length()).to_string() + ")")
+  p1
+}
+
+///|
+fn wasm_prepare_funcs_stage(
+  dedup_funcs : Array[WasmFunc],
+  cfg_cache : Map[String, Array[Int]],
+  on_stage : (String) -> Unit,
+) -> (Array[WasmFunc], Map[String, Int64]) {
+  let outlined_funcs = wasm_outline_nested_loops_cached(dedup_funcs, cfg_cache)
+  on_stage("wasm_outline(outlined=" + (outlined_funcs.length() - dedup_funcs.length()).to_string() + ")")
   // P47-A: Drop non-exported, non-directly-called `pion_drop_slots_*` functions since their
   // addresses are encoded directly as tagged 31-bit slot-mask immediates (zero fn_table / call_indirect).
   let direct_called : Map[String, Bool] = Map([])
@@ -14535,8 +14788,105 @@ pub fn emit_wasm_from_ssa_units_prof(
     filtered_funcs.push(df)
     dci = dci + 1
   }
-  let parsed = WasmModuleParsed::{ funcs: filtered_funcs, datas: parsed_dedup.datas }
-  on_stage("wasm_slot_masks(masks=" + slot_drop_masks.length().to_string() + ",funcs=" + parsed.funcs.length().to_string() + ")")
+  (filtered_funcs, slot_drop_masks)
+}
+
+///|
+pub fn emit_wasm_from_ssa_units_prof(
+  units : Array[String],
+  emit_names : Bool,
+  prof_mask : Int,
+  on_stage : (String) -> Unit,
+) -> Bytes {
+  let effective_emit_names = emit_names || prof_mask != 0
+  let prof_alloc = (prof_mask & WASM_PROF_ALLOC) != 0
+  let prof_rc = (prof_mask & WASM_PROF_RC) != 0
+  let mut parsed_dedup = wasm_parse_and_dedup_stage(units, on_stage)
+  let cfg_cache : Map[String, Array[Int]] = Map([])
+  let (filtered_funcs, slot_drop_masks) = wasm_prepare_funcs_stage(parsed_dedup.funcs, cfg_cache, on_stage)
+  // Partition data into:
+  // 1) regular non-zero defs (emitted directly),
+  // 2) packed immutable `pion_str_*_hdr` defs (>= 8 strings -> compact ULEB128 blob unpacked in `start`),
+  // 3) all-zero `.bss` defs (trailing in linear memory -> 0 bytes in `.wasm`).
+  let regular_datas : Array[WasmDataDef] = []
+  let packed_str_defs : Array[WasmDataDef] = []
+  let non_zero_datas : Array[WasmDataDef] = []
+  let packed_str_bytes : Array[Array[Int]] = []
+  let zero_datas : Array[WasmDataDef] = []
+  let mut pdi = 0
+  while pdi < parsed_dedup.datas.length() {
+    let dd = parsed_dedup.datas[pdi]
+    let mut all_zero = true
+    let mut pii = 0
+    while pii < dd.items.length() {
+      let it = dd.items[pii]
+      if it.kind == "z" {
+        ()
+      } else if (it.kind == "b" || it.kind == "h" || it.kind == "w" || it.kind == "l") &&
+        it.raw == "0" {
+        ()
+      } else {
+        all_zero = false
+        break
+      }
+      pii = pii + 1
+    }
+    if all_zero {
+      zero_datas.push(dd)
+    } else {
+      non_zero_datas.push(dd)
+      match wasm_try_extract_packed_str(dd) {
+        Some(bs) => {
+          packed_str_defs.push(dd)
+          packed_str_bytes.push(bs)
+        }
+        None => regular_datas.push(dd)
+      }
+    }
+    pdi = pdi + 1
+  }
+  parsed_dedup = WasmModuleParsed::{ funcs: [], datas: [] }
+  let use_packed_strs = packed_str_defs.length() >= 8
+  if !use_packed_strs {
+    regular_datas.clear()
+    pdi = 0
+    while pdi < non_zero_datas.length() {
+      regular_datas.push(non_zero_datas[pdi])
+      pdi = pdi + 1
+    }
+    packed_str_defs.clear()
+    packed_str_bytes.clear()
+  }
+  non_zero_datas.clear()
+  let packed_table_blob : Array[Int] = []
+  if use_packed_strs {
+    pdi = 0
+    while pdi < packed_str_bytes.length() {
+      let bs = packed_str_bytes[pdi]
+      wasm_push_u32(packed_table_blob, bs.length())
+      wasm_push_bytes(packed_table_blob, bs)
+      pdi = pdi + 1
+    }
+  }
+  let regular_data_count = regular_datas.length()
+  let ordered_datas : Array[WasmDataDef] = []
+  pdi = 0
+  while pdi < regular_datas.length() {
+    ordered_datas.push(regular_datas[pdi])
+    pdi = pdi + 1
+  }
+  pdi = 0
+  while pdi < packed_str_defs.length() {
+    ordered_datas.push(packed_str_defs[pdi])
+    pdi = pdi + 1
+  }
+  pdi = 0
+  while pdi < zero_datas.length() {
+    ordered_datas.push(zero_datas[pdi])
+    pdi = pdi + 1
+  }
+  let parsed = WasmModuleParsed::{ funcs: filtered_funcs, datas: ordered_datas }
+  on_stage("wasm_slot_masks(masks=" + slot_drop_masks.length().to_string() + ",funcs=" + parsed.funcs.length().to_string() + ",packed_strs=" + packed_str_defs.length().to_string() + ")")
 
   let ctx = WasmModCtx::{
     sigs: [],
@@ -14553,10 +14903,11 @@ pub fn emit_wasm_from_ssa_units_prof(
     slot_drop_masks: slot_drop_masks,
   }
 
-  // 1. Lay out static data starting at WASM_DATA_BASE
+  // 1. Lay out static data starting at WASM_DATA_BASE:
+  //    [regular_datas] [packed_table_blob] [align 8: packed_str_defs] [zero_datas (.bss)]
   let mut cur_addr = WASM_DATA_BASE
   let mut di = 0
-  while di < parsed.datas.length() {
+  while di < regular_data_count {
     let dd = parsed.datas[di]
     cur_addr = wasm_align_up(cur_addr, dd.align)
     dd.addr = cur_addr
@@ -14567,6 +14918,35 @@ pub fn emit_wasm_from_ssa_units_prof(
       ii = ii + 1
     }
     di = di + 1
+  }
+  let packed_table_addr = cur_addr
+  cur_addr = cur_addr + packed_table_blob.length()
+  let packed_table_end = cur_addr
+  let packed_str_dst_base = wasm_align_up(cur_addr, 8)
+  if use_packed_strs {
+    cur_addr = packed_str_dst_base
+    let mut pi = 0
+    while pi < packed_str_defs.length() {
+      let dd = packed_str_defs[pi]
+      dd.addr = cur_addr
+      ctx.data_addrs.set(dd.name, cur_addr)
+      cur_addr = wasm_align_up(cur_addr + 32 + packed_str_bytes[pi].length() + 1, 8)
+      pi = pi + 1
+    }
+    packed_str_bytes.clear()
+  }
+  let mut zi = 0
+  while zi < zero_datas.length() {
+    let dd = zero_datas[zi]
+    cur_addr = wasm_align_up(cur_addr, dd.align)
+    dd.addr = cur_addr
+    ctx.data_addrs.set(dd.name, cur_addr)
+    let mut ii = 0
+    while ii < dd.items.length() {
+      cur_addr = cur_addr + wasm_data_item_size(dd.items[ii])
+      ii = ii + 1
+    }
+    zi = zi + 1
   }
   let static_end = cur_addr
   let slab_ctl_addr = wasm_align_up(static_end, 16)
@@ -15669,6 +16049,14 @@ pub fn emit_wasm_from_ssa_units_prof(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_F64], WASM_TY_F64))
     def_func_names.push("__pion_bb_d")
   }
+  let mut packed_start_fn_idx = -1
+  if use_packed_strs {
+    packed_start_fn_idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("__pion_wasm_start", packed_start_fn_idx)
+    ctx.internal_ret_tys.set("__pion_wasm_start", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
+    def_func_names.push("__pion_wasm_start")
+  }
 
   // 4. Discover address-taken internal functions (in data sections & non-direct-callee operands)
   di = 0
@@ -15731,6 +16119,14 @@ pub fn emit_wasm_from_ssa_units_prof(
       code_bodies.push(wasm_build_black_box_body(bb_ty))
     } else {
       code_bodies.push(wasm_compile_func(ctx, f, cfg_cache.get(f.name)))
+    }
+    parsed.funcs[fi] = WasmFunc::{
+      name: f.name,
+      exported: f.exported,
+      ret_ty: f.ret_ty,
+      param_names: [],
+      param_tys: [],
+      blocks: [],
     }
     fi = fi + 1
   }
@@ -16046,14 +16442,27 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_bb_d {
     code_bodies.push(wasm_build_black_box_body(WASM_TY_F64))
   }
+  if use_packed_strs {
+    code_bodies.push(
+      wasm_build_packed_str_start_body(
+        abi_imp_idx,
+        packed_table_addr,
+        packed_table_end,
+        packed_str_dst_base,
+      ),
+    )
+  }
+  cfg_cache.clear()
   on_stage("wasm_builtins(n=" + (code_bodies.length() - n_user_bodies).to_string() + ")")
 
-  // 6. Materialize static data bytes
+  // 6. Materialize static data bytes:
+  //    [regular_datas] + [packed_table_blob]; packed_str_defs (unpacked at start) and
+  //    trailing all-zero .bss defs emit 0 bytes into the .wasm file.
   let data_bytes : Array[Int] = []
-  if static_end > WASM_DATA_BASE {
+  if regular_data_count > 0 || packed_table_blob.length() > 0 {
     let mut pos = WASM_DATA_BASE
     di = 0
-    while di < parsed.datas.length() {
+    while di < regular_data_count {
       let dd = parsed.datas[di]
       while pos < dd.addr {
         data_bytes.push(0)
@@ -16114,6 +16523,14 @@ pub fn emit_wasm_from_ssa_units_prof(
         ii = ii + 1
       }
       di = di + 1
+    }
+    if packed_table_blob.length() > 0 {
+      while pos < packed_table_addr {
+        data_bytes.push(0)
+        pos = pos + 1
+      }
+      wasm_push_bytes(data_bytes, packed_table_blob)
+      pos = pos + packed_table_blob.length()
     }
   }
 
@@ -16258,10 +16675,11 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   wasm_push_section(out, 7, sec_exp)
 
-  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v2` so `wasm-opt -Oz` never strips it)
-  if abi_imp_idx >= 0 {
+  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v2` and unpack packed strings when used)
+  let start_fn_idx = if packed_start_fn_idx >= 0 { packed_start_fn_idx } else { abi_imp_idx }
+  if start_fn_idx >= 0 {
     let sec_start : Array[Int] = []
-    wasm_push_u32(sec_start, abi_imp_idx)
+    wasm_push_u32(sec_start, start_fn_idx)
     wasm_push_section(out, 8, sec_start)
   }
 

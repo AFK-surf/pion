@@ -6379,4 +6379,219 @@ console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thr
 ' "$CHAN_TO_WASM" "$rt_path"
 done
 
+echo "=== Wasm32 Size & Memory Opts: Static Consts, Demand Pure-Const DCE, Chunked Init, Packed Strings & Freeze Elision ==="
+WSZ_DIR="$TMP_DIR/wasm_size_opts"
+WSZ_CAS="$WSZ_DIR/cas"
+mkdir -p "$WSZ_CAS" "$WSZ_DIR/ws/packages/lib_data/src" "$WSZ_DIR/ws/packages/app/src"
+cat > "$WSZ_DIR/ws/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/lib_data", "packages/app"]
+EOF
+cat > "$WSZ_DIR/ws/packages/lib_data/pion.toml" <<'EOF'
+[package]
+name = "lib_data"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/ws/packages/lib_data/src/lib.pion" <<'EOF'
+pub struct Row {
+  tag : String
+  n : Int
+}
+
+// Completely unread static string + unread pure struct/array/closure constants:
+// must be 100% eliminated from the compiled Wasm32 module.
+pub let UNREAD_BIG_STR : String = "SENTINEL_UNREAD_STATIC_STRING_ALPHA_999"
+pub let UNREAD_PURE_ROW : Row = Row::{ tag: "SENTINEL_UNREAD_PURE_STRUCT_BETA_888", n: 99 }
+pub let UNREAD_PURE_ARR : Array[String] = ["SENTINEL_UNREAD_PURE_ARR_GAMMA_777"]
+pub let UNREAD_PURE_CLO : (Int) -> String = fn(_x : Int) -> String { "SENTINEL_UNREAD_PURE_CLO_DELTA_666" }
+let UNREAD_PRIV_PURE : Row = Row::{ tag: "SENTINEL_UNREAD_PRIV_PURE_EPSILON_555", n: 55 }
+
+// Live static literals across scalar & string types
+pub let LIVE_STR : String = "hello-utf8-你好"
+pub let LIVE_EMPTY : String = ""
+pub let LIVE_LONG : String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_TAIL"
+pub let LIVE_I32 : Int = -12345
+pub let LIVE_I64 : Int64 = -9876543210L
+pub let LIVE_U32 : UInt = 4000000000U
+pub let LIVE_F64 : Double = -2.25
+pub let LIVE_F32 : Float = 1.5
+pub let LIVE_BOOL : Bool = true
+pub let LIVE_ZERO : Int = 0
+pub let LIVE_BYTE : Byte = b'Z'
+pub let LIVE_CHAR : Char = 'λ'
+
+// Live transitive pure const chain
+pub let CHAIN_A : Row = Row::{ tag: LIVE_STR, n: 10 }
+pub let CHAIN_B : Row = Row::{ tag: CHAIN_A.tag + "!", n: CHAIN_A.n + 5 }
+
+// Impure const (must NOT be pruned even if its global is unread!)
+pub let SIDE_FX_LOG : Array[String] = []
+fn record_fx(tag : String) -> Int {
+  SIDE_FX_LOG.push(tag)
+  SIDE_FX_LOG.length()
+}
+pub let IMPURE_1 : Int = record_fx("fx1:" + CHAIN_A.n.to_string())
+pub let IMPURE_2 : Int = record_fx("fx2:" + CHAIN_B.n.to_string())
+
+// >16 runtime consts to exercise chunked init_consts + packed string table (>= 8 strings)
+pub let S01 : String = "pack_str_01"
+pub let S02 : String = "pack_str_02"
+pub let S03 : String = "pack_str_03"
+pub let S04 : String = "pack_str_04"
+pub let S05 : String = "pack_str_05"
+pub let S06 : String = "pack_str_06"
+pub let S07 : String = "pack_str_07"
+pub let S08 : String = "pack_str_08"
+pub let S09 : String = "pack_str_09"
+pub let S10 : String = "pack_str_10"
+pub let R01 : Int = record_fx("c01")
+pub let R02 : Int = record_fx("c02")
+pub let R03 : Int = record_fx("c03")
+pub let R04 : Int = record_fx("c04")
+pub let R05 : Int = record_fx("c05")
+pub let R06 : Int = record_fx("c06")
+pub let R07 : Int = record_fx("c07")
+pub let R08 : Int = record_fx("c08")
+pub let R09 : Int = record_fx("c09")
+pub let R10 : Int = record_fx("c10")
+pub let R11 : Int = record_fx("c11")
+pub let R12 : Int = record_fx("c12")
+pub let R13 : Int = record_fx("c13")
+pub let R14 : Int = record_fx("c14")
+pub let R15 : Int = record_fx("c15")
+pub let R16 : Int = record_fx("c16")
+pub let R17 : Int = record_fx("c17")
+pub let R18 : Int = record_fx("c18")
+EOF
+cat > "$WSZ_DIR/ws/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+lib_data = { path = "../lib_data" }
+EOF
+cat > "$WSZ_DIR/ws/packages/app/src/main.pion" <<'EOF'
+import "lib_data"
+
+struct Boxed {
+  s : String
+}
+
+fn push_and_set[T](xs : Array[T], a : T, b : T) -> Int {
+  xs.push(a)
+  xs[0] = b
+  xs.length()
+}
+
+pub fn main(world : World) -> Int {
+  let packed = [
+    lib_data::LIVE_EMPTY,
+    lib_data::LIVE_STR,
+    lib_data::LIVE_LONG,
+    lib_data::S01, lib_data::S02, lib_data::S03, lib_data::S04, lib_data::S05,
+    lib_data::S06, lib_data::S07, lib_data::S08, lib_data::S09, lib_data::S10,
+  ]
+  let mut tot_len = 0
+  let mut i = 0
+  while i < packed.length() {
+    tot_len = tot_len + packed[i].length()
+    i = i + 1
+  }
+  let bs : Array[Boxed] = []
+  let rs : Array[lib_data::Row] = []
+  let c1 = push_and_set(bs, Boxed::{ s: "a" }, Boxed::{ s: "b" })
+  let c2 = push_and_set(rs, lib_data::CHAIN_A, lib_data::CHAIN_B)
+  let fx_n = lib_data::SIDE_FX_LOG.length()
+  let fx_first = if fx_n > 0 { lib_data::SIDE_FX_LOG[0] } else { "" }
+  let fx_last = if fx_n > 0 { lib_data::SIDE_FX_LOG[fx_n - 1] } else { "" }
+  io_println(
+    world,
+    "ok:" +
+    tot_len.to_string() + ":" +
+    lib_data::LIVE_LONG.slice(128, lib_data::LIVE_LONG.length()) + ":" +
+    lib_data::LIVE_I32.to_string() + ":" +
+    lib_data::LIVE_I64.to_string() + ":" +
+    lib_data::LIVE_U32.to_string() + ":" +
+    lib_data::LIVE_F64.to_string() + ":" +
+    lib_data::LIVE_F32.to_string() + ":" +
+    lib_data::LIVE_BOOL.to_string() + ":" +
+    lib_data::LIVE_ZERO.to_string() + ":" +
+    lib_data::LIVE_BYTE.to_int().to_string() + ":" +
+    lib_data::LIVE_CHAR.to_int().to_string() + ":" +
+    lib_data::CHAIN_B.tag + ":" +
+    lib_data::CHAIN_B.n.to_string() + ":" +
+    fx_n.to_string() + ":" +
+    fx_first + ":" +
+    fx_last + ":" +
+    c1.to_string() + ":" +
+    c2.to_string() + ":" +
+    bs[0].s + ":" +
+    rs[0].tag,
+  )
+  0
+}
+EOF
+
+WSZ_NAT="$WSZ_DIR/app_nat"
+WSZ_WASM="$WSZ_DIR/app.wasm"
+WSZ_WASM_NAMES="$WSZ_DIR/app_names.wasm"
+PION_CACHE_DIR="$WSZ_CAS" "$PIONC" build --release "$WSZ_DIR/ws/packages/app" -o "$WSZ_NAT"
+NAT_OUT=$("$WSZ_NAT")
+PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 PION_VERIFY_MONO_CANON=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/ws/packages/app" -o "$WSZ_WASM"
+PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 --wasm-names "$WSZ_DIR/ws/packages/app" -o "$WSZ_WASM_NAMES"
+
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, namesPath, rtPath, expected] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL: invalid wasm"); process.exit(1); }
+  const txt = bytes.toString("latin1");
+  for (const dead of [
+    "SENTINEL_UNREAD_STATIC_STRING_ALPHA_999",
+    "SENTINEL_UNREAD_PURE_STRUCT_BETA_888",
+    "SENTINEL_UNREAD_PURE_ARR_GAMMA_777",
+    "SENTINEL_UNREAD_PURE_CLO_DELTA_666",
+    "SENTINEL_UNREAD_PRIV_PURE_EPSILON_555",
+  ]) {
+    if (txt.includes(dead)) {
+      console.error("FAIL: unread const sentinel leaked into wasm:", dead);
+      process.exit(1);
+    }
+  }
+  const namesTxt = fs.readFileSync(namesPath).toString("latin1");
+  if (!namesTxt.includes("__pion_wasm_start")) {
+    console.error("FAIL: expected packed-string __pion_wasm_start function");
+    process.exit(1);
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({
+    print: (s) => { out += s; },
+    println: (s) => { out += s + "\n"; },
+  });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0) { console.error("FAIL: rc=", rc); process.exit(1); }
+  const got = out.trim();
+  if (got !== expected.trim()) {
+    console.error("FAIL: output mismatch\n  expected:", expected.trim(), "\n  got:     ", got);
+    process.exit(1);
+  }
+  const st = rt.getStats ? rt.getStats() : null;
+  if (st && st.leaked !== 0) {
+    console.error("FAIL: leaked=", st.leaked);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (" + rtPath.split("/").pop() + "): " + got + " leaked=0 OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_WASM" "$WSZ_WASM_NAMES" "$rt_path" "$NAT_OUT"
+done
+
 echo "p29c_wasm32 E2E: OK"
