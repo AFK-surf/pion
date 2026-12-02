@@ -1,0 +1,302 @@
+#!/bin/sh
+# End-to-end verification for global CAS orphan GC, full bucket indexing, and 30% binary sub-quota:
+#   1. All CAS write sites are indexed and cleaned cleanly:
+#      - Multi-file directory build indexes `usig:*`, unit `obj/<key>.o`, and `nativebin:*`
+#      - `pionc bench` indexes `benchbin:*`, counted by `cache stats`, removed by `clean`
+#      - Single-file Wasm32 build without `-o` indexes `nativebin:<pkg>_<hash>.wasm`
+#      - `pionc check --fix` on a multi-package workspace indexes `sig/` entries
+#   2. `pionc cache prune --json` sweeps stale unindexed orphan files (`mtime < now - 60s`)
+#      across all 9 CAS buckets + stale `.pion_ld.*` / `cstub_stage*` dirs, while preserving:
+#      - fresh unindexed files (`mtime == now`, inside the 60s grace window)
+#      - symlinks & external symlink targets (never followed or deleted)
+#      - active peer-pinned artifacts (even when unindexed and older than 2 hours)
+#   3. Automatic post-run orphan sweep on normal `pionc build` removes `> 10 min` orphans
+#      while keeping fresh unindexed files untouched.
+#   4. 30% final-binary sub-quota (`bin/` + `testbin/` + `benchbin/`) evicts older binaries
+#      before touching older high-reuse `sig/` / `obj/` artifacts.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+PIONC="${1:-$ROOT_DIR/out/pionc}"
+if [ ! -x "$PIONC" ]; then
+  echo "missing pionc binary: $PIONC" >&2
+  exit 1
+fi
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$PWD/$PIONC" ;;
+esac
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "=== E2E: cas_orphan_gc_and_quota ==="
+
+# ---------------------------------------------------------------------------
+# 1. Verify all write sites index their artifacts (multi-file unit build,
+#    pionc bench, single-file wasm32, and check --fix on multi-pkg workspace)
+# ---------------------------------------------------------------------------
+CAS1="$TMP_DIR/cas1"
+mkdir -p "$TMP_DIR/mfile"
+cat > "$TMP_DIR/mfile/a.pion" <<'EOF'
+fn helper(x : Int) -> Int { x + 41 }
+EOF
+cat > "$TMP_DIR/mfile/b.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, helper(1).to_string())
+}
+EOF
+
+OUT_M="$(PION_CACHE_DIR="$CAS1" "$PIONC" run "$TMP_DIR/mfile")"
+[ "$OUT_M" = "42" ] || { echo "FAIL mfile run: $OUT_M" >&2; exit 1; }
+python3 - "$CAS1" <<'PY'
+import os, sys
+cas = sys.argv[1]
+idx = open(os.path.join(cas, "index.tsv")).read().splitlines()
+keys = [line.split("\t")[0] for line in idx if line.strip()]
+assert any(k.startswith("usig:") for k in keys), f"missing usig: key in {keys}"
+assert any(k.startswith("nativebin:") for k in keys), f"missing nativebin: key in {keys}"
+# Every .o in obj/ must be indexed!
+objs = [f[:-2] for f in os.listdir(os.path.join(cas, "obj")) if f.endswith(".o")]
+assert len(objs) >= 2, f"expected >=2 unit .o files, got {objs}"
+key_set = set(keys)
+for ok in objs:
+    assert ok in key_set, f"unindexed unit .o key {ok} not in {keys}"
+PY
+
+# Single-file Wasm32 without -o indexes nativebin:*.wasm
+cat > "$TMP_DIR/w1.pion" <<'EOF'
+fn main(_w : World) -> Unit { () }
+EOF
+PION_CACHE_DIR="$CAS1" "$PIONC" build --target wasm32 "$TMP_DIR/w1.pion" > /dev/null
+python3 - "$CAS1" <<'PY'
+import os, sys
+cas = sys.argv[1]
+keys = {line.split("\t")[0] for line in open(os.path.join(cas, "index.tsv")) if line.strip()}
+wasms = [f for f in os.listdir(os.path.join(cas, "bin")) if f.endswith(".wasm")]
+assert len(wasms) >= 1, "expected cached .wasm in bin/"
+for wf in wasms:
+    assert f"nativebin:{wf}" in keys, f"unindexed single-file wasm {wf}"
+PY
+
+# pionc bench indexes benchbin:* and `pionc clean` clears benchbin/
+CAS_BENCH="$TMP_DIR/cas_bench"
+cat > "$TMP_DIR/b.pion" <<'EOF'
+bench "add_one" {
+  let mut s = 0
+  let mut i = 0
+  while i < 10 {
+    s = s + i
+    i = i + 1
+  }
+  let _ = s
+}
+EOF
+PION_CACHE_DIR="$CAS_BENCH" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b.pion" > /dev/null
+STATS_B1="$(PION_CACHE_DIR="$CAS_BENCH" "$PIONC" cache stats --json)"
+PION_CACHE_DIR="$CAS_BENCH" "$PIONC" clean --json > /dev/null
+STATS_B2="$(PION_CACHE_DIR="$CAS_BENCH" "$PIONC" cache stats --json)"
+python3 - "$CAS_BENCH" "$STATS_B1" "$STATS_B2" <<'PY'
+import json, os, sys
+cas, s1_raw, s2_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+s1, s2 = json.loads(s1_raw), json.loads(s2_raw)
+assert s1["bin"]["files"] >= 1, f"benchbin not counted in stats: {s1}"
+assert s2["total_files"] == 0, f"clean left files behind: {s2}"
+bb = os.path.join(cas, "benchbin")
+if os.path.isdir(bb):
+    assert os.listdir(bb) == [], f"clean left benchbin files: {os.listdir(bb)}"
+PY
+
+# Multi-pkg workspace `pionc check --fix` indexes sig/ entries
+CAS_LINT="$TMP_DIR/cas_lint"
+mkdir -p "$TMP_DIR/lws/dep/src" "$TMP_DIR/lws/app/src"
+cat > "$TMP_DIR/lws/pion.toml" <<'EOF'
+[workspace]
+members = ["dep", "app"]
+EOF
+cat > "$TMP_DIR/lws/dep/pion.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/lws/dep/src/lib.pion" <<'EOF'
+pub fn answer() -> Int { 7 }
+EOF
+cat > "$TMP_DIR/lws/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+dep = { path = "../dep" }
+EOF
+cat > "$TMP_DIR/lws/app/src/main.pion" <<'EOF'
+import "dep"
+fn main(w : World) -> Unit {
+  io_println(w, dep::answer().to_string())
+}
+EOF
+PION_CACHE_DIR="$CAS_LINT" "$PIONC" check --fix "$TMP_DIR/lws/app" > /dev/null
+python3 - "$CAS_LINT" <<'PY'
+import os, sys
+cas = sys.argv[1]
+idx_p = os.path.join(cas, "index.tsv")
+assert os.path.isfile(idx_p), "lint did not create index.tsv"
+keys = {line.split("\t")[0] for line in open(idx_p) if line.strip()}
+sigs = [f[:-8] for f in os.listdir(os.path.join(cas, "sig")) if f.endswith(".pionsig")]
+assert len(sigs) >= 1, "expected dep .pionsig"
+for sk in sigs:
+    assert sk in keys, f"unindexed lint sig key {sk} not in {keys}"
+PY
+echo "(1) all CAS write sites indexed (usig, unit obj, wasm bin, benchbin, lint sig) -> OK"
+
+# ---------------------------------------------------------------------------
+# 2. `pionc cache prune --json` orphan sweep + grace window + symlink safety
+#    + active peer pin protection
+# ---------------------------------------------------------------------------
+CAS2="$TMP_DIR/cas2"
+OUTSIDE_TARGET="$TMP_DIR/outside_secret.txt"
+printf 'keep-me\n' > "$OUTSIDE_TARGET"
+
+# Seed a valid build first so index.tsv exists
+PION_CACHE_DIR="$CAS2" "$PIONC" build "$TMP_DIR/mfile" -o "$TMP_DIR/mfile_bin" > /dev/null
+
+python3 - "$CAS2" "$OUTSIDE_TARGET" "$PIONC" <<'PY'
+import fcntl, json, os, subprocess, sys, time
+
+cas, outside, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
+now = time.time()
+old_t = now - 7200  # 2 hours ago
+
+stale_orphans = [
+    ("sig", "deadbeef01.pionsig"),
+    ("ssa", "deadbeef02.ssa"),
+    ("obj", "deadbeef03.o"),
+    ("bin", "orphan_bin_04"),
+    ("testbin", "orphan_tb_05"),
+    ("testmeta", "orphan_tm_06.tsv"),
+    ("usig", "deadbeef07.sig"),
+    ("rt", "pion_rt_prof_orphan08.a"),
+    ("benchbin", "orphan_bb_09"),
+]
+for b, name in stale_orphans:
+    d = os.path.join(cas, b)
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, name)
+    with open(p, "wb") as f:
+        f.write(b"X" * 2048)
+    os.utime(p, (old_t, old_t))
+
+# Stale crashed staging dirs
+stale_dirs = [
+    os.path.join(cas, "obj", "cstub_stage_99999"),
+    os.path.join(cas, "bin", ".pion_ld.99999.1"),
+]
+for sd in stale_dirs:
+    os.makedirs(sd, exist_ok=True)
+    inner = os.path.join(sd, "junk.tmp")
+    with open(inner, "wb") as f:
+        f.write(b"Y" * 512)
+    os.utime(inner, (old_t, old_t))
+    os.utime(sd, (old_t, old_t))
+
+# Fresh unindexed file (mtime == now): MUST survive the 60s grace window
+fresh_p = os.path.join(cas, "obj", "fresh_inflight_00.o")
+with open(fresh_p, "wb") as f:
+    f.write(b"F" * 1024)
+
+# Symlink to outside file with old mtime: MUST NOT be followed or delete target
+sym_p = os.path.join(cas, "obj", "evil_symlink.o")
+os.symlink(outside, sym_p)
+
+# Active peer-pinned file (even though unindexed and 2 hours old!): MUST survive!
+peer_key = "peerpin_live_abc123"
+peer_obj = os.path.join(cas, "obj", peer_key + ".o")
+with open(peer_obj, "wb") as f:
+    f.write(b"P" * 1024)
+os.utime(peer_obj, (old_t, old_t))
+
+pins_dir = os.path.join(cas, "pins")
+os.makedirs(pins_dir, exist_ok=True)
+pin_lock_p = os.path.join(pins_dir, "test_peer.pin.lock")
+pin_data_p = os.path.join(pins_dir, "test_peer.pin")
+with open(pin_data_p, "w") as f:
+    f.write(peer_key + "\n")
+lk_fd = os.open(pin_lock_p, os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(lk_fd, fcntl.LOCK_EX)
+try:
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cas
+    res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+    info = json.loads(res.stdout)
+    assert info["ok"] is True, info
+    assert info["orphans_removed"] >= 11, f"expected >=11 orphans removed, got {info}"
+    assert info["orphan_bytes_removed"] >= 9 * 2048, f"expected >=18432 orphan bytes, got {info}"
+    for b, name in stale_orphans:
+        assert not os.path.exists(os.path.join(cas, b, name)), f"stale orphan survived: {b}/{name}"
+    for sd in stale_dirs:
+        assert not os.path.exists(sd), f"stale staging dir survived: {sd}"
+    assert os.path.isfile(fresh_p), "fresh unindexed file was prematurely swept!"
+    assert os.path.islink(sym_p), "symlink should not be removed by regular-file sweep"
+    assert os.path.isfile(outside) and open(outside).read() == "keep-me\n", "outside symlink target modified!"
+    assert os.path.isfile(peer_obj), "active peer-pinned artifact was swept!"
+finally:
+    fcntl.flock(lk_fd, fcntl.LOCK_UN)
+    os.close(lk_fd)
+PY
+echo "(2) cache prune orphan sweep + grace window + symlink safety + peer pin -> OK"
+
+# ---------------------------------------------------------------------------
+# 3. Automatic post-run orphan sweep on normal `pionc build`
+# ---------------------------------------------------------------------------
+CAS3="$TMP_DIR/cas3"
+mkdir -p "$CAS3/obj"
+python3 - "$CAS3" <<'PY'
+import os, sys, time
+cas = sys.argv[1]
+old_t = time.time() - 7200
+old_p = os.path.join(cas, "obj", "auto_stale_orphan.o")
+with open(old_p, "wb") as f:
+    f.write(b"A" * 4096)
+os.utime(old_p, (old_t, old_t))
+fresh_p = os.path.join(cas, "obj", "auto_fresh_orphan.o")
+with open(fresh_p, "wb") as f:
+    f.write(b"B" * 4096)
+PY
+PION_CACHE_DIR="$CAS3" "$PIONC" build "$TMP_DIR/mfile" -o "$TMP_DIR/mfile_bin3" > /dev/null
+[ ! -e "$CAS3/obj/auto_stale_orphan.o" ] || { echo "FAIL: auto post-run sweep missed stale orphan" >&2; exit 1; }
+[ -f "$CAS3/obj/auto_fresh_orphan.o" ] || { echo "FAIL: auto post-run sweep deleted fresh file" >&2; exit 1; }
+echo "(3) automatic post-run orphan sweep on normal build -> OK"
+
+# ---------------------------------------------------------------------------
+# 4. 30% binary sub-quota evicts older binaries before reusable obj/sig
+# ---------------------------------------------------------------------------
+CAS4="$TMP_DIR/cas4"
+mkdir -p "$CAS4/obj" "$CAS4/bin"
+python3 - "$CAS4" "$PIONC" <<'PY'
+import json, os, subprocess, sys
+cas, pionc = sys.argv[1], sys.argv[2]
+# Create 1 older reusable obj (30 KB, ts=100) and 2 newer binaries (20 KB each, ts=200 & ts=300).
+# Total = 70 KB <= 100 KB max, but bin = 40 KB > 30 KB (30% sub-quota, watermark = 24 KB).
+obj_p = os.path.join(cas, "obj", "reusable_obj_1.o")
+bin1_p = os.path.join(cas, "bin", "old_bin_1")
+bin2_p = os.path.join(cas, "bin", "new_bin_2")
+for p, sz in [(obj_p, 30 * 1024), (bin1_p, 20 * 1024), (bin2_p, 20 * 1024)]:
+    with open(p, "wb") as f:
+        f.write(b"Z" * sz)
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write(f"reusable_obj_1\t{30*1024}\t100\n")
+    f.write(f"nativebin:old_bin_1\t{20*1024}\t200\n")
+    f.write(f"nativebin:new_bin_2\t{20*1024}\t300\n")
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+env["PION_CACHE_MAX_KB"] = "100"
+res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+info = json.loads(res.stdout)
+assert info["ok"] is True and info["evicted"] == 1, f"expected 1 binary evicted, got {info}"
+assert os.path.isfile(obj_p), "older reusable obj was evicted instead of binary!"
+assert not os.path.exists(bin1_p), "oldest binary was not evicted under 30% sub-quota!"
+assert os.path.isfile(bin2_p), "newer binary within 24% watermark should survive!"
+PY
+echo "(4) 30% binary sub-quota protects reusable obj/sig -> OK"
+
+echo "PASS: cas_orphan_gc_and_quota"

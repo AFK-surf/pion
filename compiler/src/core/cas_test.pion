@@ -10,6 +10,8 @@ test "cas_is_safe_key_whitelist_and_index_filtering" {
   assert_true(cas_is_safe_key("wasmbin:0123456789abcdef"), "wasmbin key")
   assert_true(cas_is_safe_key("nativebin:app_0123456789abcdef"), "nativebin key")
   assert_true(cas_is_safe_key("nativebin:app_0123456789abcdef.exe"), "nativebin exe key")
+  assert_true(cas_is_safe_key("benchbin:bench_0123456789abcdef.wasm"), "benchbin key")
+  assert_true(cas_is_safe_key("usig:abcdef0123456789_deadbeef"), "usig key")
   assert_true(!cas_is_safe_key(""), "empty rejected")
   assert_true(!cas_is_safe_key("."), "dot rejected")
   assert_true(!cas_is_safe_key(".."), "dotdot rejected")
@@ -24,19 +26,25 @@ test "cas_is_safe_key_whitelist_and_index_filtering" {
   assert_true(!cas_is_safe_key("nativebin:a..b"), "nativebin dotdot rejected")
   assert_true(!cas_is_safe_key("nativebin:."), "nativebin dot rejected")
   assert_true(!cas_is_safe_key("nativebin:"), "empty nativebin body rejected")
+  assert_true(!cas_is_safe_key("benchbin:../evil"), "benchbin traversal rejected")
+  assert_true(!cas_is_safe_key("benchbin:"), "empty benchbin body rejected")
+  assert_true(!cas_is_safe_key("usig:../evil"), "usig traversal rejected")
+  assert_true(!cas_is_safe_key("usig:"), "empty usig body rejected")
   assert_true(!cas_is_safe_key("a\\b"), "backslash rejected")
   assert_true(!cas_is_safe_key("testbin:"), "empty body after prefix rejected")
   assert_true(!cas_is_safe_key("bad:key"), "unknown colon rejected")
 
   // cas_parse_index drops unsafe keys silently
   let parsed = cas_parse_index(
-    "good_key\t100\t10\n../escape\t200\t20\ntestbin:ok.exe\t300\t30\ntestbin:../x\t400\t40\ntestmeta:abcd.tsv\t450\t45\ntestmeta:../x\t460\t46\nnativebin:app_0123456789abcdef\t500\t50\nnativebin:../x\t600\t60\n",
+    "good_key\t100\t10\n../escape\t200\t20\ntestbin:ok.exe\t300\t30\ntestbin:../x\t400\t40\ntestmeta:abcd.tsv\t450\t45\ntestmeta:../x\t460\t46\nnativebin:app_0123456789abcdef\t500\t50\nnativebin:../x\t600\t60\nbenchbin:b_01.exe\t550\t55\nbenchbin:../x\t560\t56\nusig:fp_hash\t650\t65\nusig:../x\t660\t66\n",
   )
-  assert_eq(parsed.length(), 4)
+  assert_eq(parsed.length(), 6)
   assert_eq(parsed[0].key, "good_key")
   assert_eq(parsed[1].key, "testbin:ok.exe")
   assert_eq(parsed[2].key, "testmeta:abcd.tsv")
   assert_eq(parsed[3].key, "nativebin:app_0123456789abcdef")
+  assert_eq(parsed[4].key, "benchbin:b_01.exe")
+  assert_eq(parsed[5].key, "usig:fp_hash")
 }
 
 ///|
@@ -222,6 +230,44 @@ test "cas_evict_post_run_refreshes_lru_and_protects_peer_and_keep_keys" {
     assert_eq(res.kept[i].last_access_ms, 2000L)
     i = i + 1
   }
+}
+
+///|
+test "cas_bin_subquota_evicts_large_binaries_before_reusable_obj_and_respects_pins" {
+  assert_true(cas_is_bin_entry_key("nativebin:app_1"), "nativebin is bin")
+  assert_true(cas_is_bin_entry_key("wasmbin:abcd"), "wasmbin is bin")
+  assert_true(cas_is_bin_entry_key("testbin:tb_1"), "testbin is bin")
+  assert_true(cas_is_bin_entry_key("benchbin:bb_1"), "benchbin is bin")
+  assert_true(!cas_is_bin_entry_key("obj_hash"), "obj hash is not bin")
+  assert_true(!cas_is_bin_entry_key("usig:fp_h"), "usig is not bin")
+  assert_true(!cas_is_bin_entry_key("testmeta:m.tsv"), "testmeta is not bin")
+  assert_eq(cas_bin_subquota_bytes(1000L), 300L)
+  assert_eq(cas_bin_subquota_bytes(0L), 0L)
+
+  // Total = 800 <= max_bytes (1000), but bin_total = 450 > bin_max (300, watermark 240).
+  // Even though obj_old (ts=1) is older than nativebin:b1 (ts=10), Pass 1 must trim
+  // unpinned binaries down to <= 240 while preserving obj_old AND pinned nativebin:b3!
+  let entries = cas_parse_index(
+    "obj_old\t350\t1\nnativebin:b1\t150\t10\ntestbin:b2\t150\t20\nbenchbin:b3\t150\t30\n",
+  )
+  let res = cas_evict_post_run(entries, 100L, 1000L, [], ["benchbin:b3"])
+  assert_eq(res.evicted.length(), 2)
+  assert_eq(res.evicted[0], "nativebin:b1")
+  assert_eq(res.evicted[1], "testbin:b2")
+  assert_eq(res.kept.length(), 2)
+  assert_eq(res.kept[0].key, "obj_old")
+  assert_eq(res.kept[1].key, "benchbin:b3")
+
+  // Two-pass eviction: total = 1250 > max_bytes (1000), bin_total = 450 > 300.
+  // Evicting wasmbin:w1 (250) drops bin_total to 200 <= 240 AND total to 1000 <= 1000,
+  // so Pass 2 does NOT touch reusable obj1/obj2!
+  let entries2 = cas_parse_index(
+    "obj1\t400\t5\nobj2\t400\t6\nwasmbin:w1\t250\t20\nnativebin:n1\t200\t30\n",
+  )
+  let res2 = cas_evict_post_run(entries2, 200L, 1000L, [], ["nativebin:n1"])
+  assert_eq(res2.evicted.length(), 1)
+  assert_eq(res2.evicted[0], "wasmbin:w1")
+  assert_eq(res2.kept.length(), 3)
 }
 
 ///|

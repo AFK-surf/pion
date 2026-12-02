@@ -3607,12 +3607,9 @@ fn drv_cas_remove_entry(world : World, cache_dir : String, ek : String) -> Unit 
     return
   }
   if drv_starts_with(ek, "nativebin:") {
-    drv_cas_remove_in_bucket(
-      world,
-      cache_dir,
-      "bin",
-      slice_str(ek, 10, ek.length()),
-    )
+    let bname = slice_str(ek, 10, ek.length())
+    drv_cas_remove_in_bucket(world, cache_dir, "bin", bname)
+    drv_cas_remove_in_bucket(world, cache_dir, "bin", bname + ".syms")
     return
   }
   if drv_starts_with(ek, "testbin:") {
@@ -3639,6 +3636,19 @@ fn drv_cas_remove_entry(world : World, cache_dir : String, ek : String) -> Unit 
     drv_cas_remove_in_bucket(world, cache_dir, "bin", wname + ".syms")
     return
   }
+  if drv_starts_with(ek, "usig:") {
+    let uname = slice_str(ek, 5, ek.length())
+    drv_cas_remove_in_bucket(world, cache_dir, "usig", uname + ".sig")
+    drv_cas_remove_in_bucket(world, cache_dir, "usig", uname + ".stub")
+    return
+  }
+  if drv_starts_with(ek, "benchbin:") {
+    let bname = slice_str(ek, 9, ek.length())
+    drv_cas_remove_in_bucket(world, cache_dir, "benchbin", bname)
+    drv_cas_remove_in_bucket(world, cache_dir, "benchbin", bname + ".syms")
+    drv_cas_remove_in_bucket(world, cache_dir, "benchbin", bname + ".root.syms")
+    return
+  }
   drv_cas_remove_in_bucket(world, cache_dir, "sig", ek + ".pionsig")
   drv_cas_remove_in_bucket(world, cache_dir, "sig", ek + ".pionstub")
   drv_cas_remove_in_bucket(world, cache_dir, "ssa", ek + ".ssa")
@@ -3647,9 +3657,174 @@ fn drv_cas_remove_entry(world : World, cache_dir : String, ek : String) -> Unit 
   drv_cas_remove_in_bucket(world, cache_dir, "obj", ek + ".a")
   drv_cas_remove_in_bucket(world, cache_dir, "obj", ek + ".res")
   drv_cas_remove_in_bucket(world, cache_dir, "obj", ek + ".deps")
+  drv_cas_remove_in_bucket(world, cache_dir, "rt", ek + ".a")
   drv_cas_remove_in_bucket(world, cache_dir, "bin", ek)
   drv_cas_remove_in_bucket(world, cache_dir, "bin", "wasm_" + ek + ".wasm")
   drv_cas_remove_in_bucket(world, cache_dir, "bin", "wasm_" + ek + ".wasm.syms")
+}
+
+///|
+/// Marks every on-disk relative path (`bucket/filename`) belonging to one live
+/// CAS key `ek`. Exact structural mirror of `drv_cas_remove_entry` so
+/// `drv_cas_sweep_orphans` never mis-classifies an indexed or pinned artifact.
+fn drv_cas_mark_live_entry(live : Map[String, Bool], ek : String) -> Unit {
+  if !cas_is_safe_key(ek) {
+    return
+  }
+  if drv_starts_with(ek, "nativebin:") {
+    let bname = slice_str(ek, 10, ek.length())
+    live.set("bin/" + bname, true)
+    live.set("bin/" + bname + ".syms", true)
+    return
+  }
+  if drv_starts_with(ek, "testbin:") {
+    live.set("testbin/" + slice_str(ek, 8, ek.length()), true)
+    return
+  }
+  if drv_starts_with(ek, "testmeta:") {
+    live.set("testmeta/" + slice_str(ek, 9, ek.length()), true)
+    return
+  }
+  if drv_starts_with(ek, "wasmbin:") {
+    let wname = "wasm_" + slice_str(ek, 8, ek.length()) + ".wasm"
+    live.set("bin/" + wname, true)
+    live.set("bin/" + wname + ".syms", true)
+    return
+  }
+  if drv_starts_with(ek, "usig:") {
+    let uname = slice_str(ek, 5, ek.length())
+    live.set("usig/" + uname + ".sig", true)
+    live.set("usig/" + uname + ".stub", true)
+    return
+  }
+  if drv_starts_with(ek, "benchbin:") {
+    let bname = slice_str(ek, 9, ek.length())
+    live.set("benchbin/" + bname, true)
+    live.set("benchbin/" + bname + ".syms", true)
+    live.set("benchbin/" + bname + ".root.syms", true)
+    return
+  }
+  live.set("sig/" + ek + ".pionsig", true)
+  live.set("sig/" + ek + ".pionstub", true)
+  live.set("ssa/" + ek + ".ssa", true)
+  live.set("ssa/" + ek + ".syms", true)
+  live.set("obj/" + ek + ".o", true)
+  live.set("obj/" + ek + ".a", true)
+  live.set("obj/" + ek + ".res", true)
+  live.set("obj/" + ek + ".deps", true)
+  live.set("rt/" + ek + ".a", true)
+  live.set("bin/" + ek, true)
+  live.set("bin/wasm_" + ek + ".wasm", true)
+  live.set("bin/wasm_" + ek + ".wasm.syms", true)
+}
+
+///|
+struct DrvCasSweepStats {
+  removed_files : Int
+  removed_bytes : Int64
+}
+
+///|
+/// Sweeps unindexed orphan regular files (and crashed `.pion_ld.*` /
+/// `cstub_stage*` staging directories) older than `grace_ms` across all CAS
+/// artifact buckets, outside `index.tsv.lock`.
+/// `kept` and `protected` MUST come from a snapshot taken under `index.tsv.lock`
+/// at `now_ms`. Any file newer than `now_ms - grace_ms` is preserved so
+/// concurrent processes in the publish-to-index window are never disturbed, and
+/// symlinks are never followed (`drv_lstat_kind`).
+fn drv_cas_sweep_orphans(
+  world : World,
+  cache_dir : String,
+  kept : Array[CasEntry],
+  protected : Array[String],
+  now_ms : Int64,
+  min_interval_ms : Int64,
+  grace_ms : Int64,
+) -> DrvCasSweepStats {
+  let zero = DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
+  if drv_lstat_kind(cache_dir) != 2 {
+    return zero
+  }
+  let stamp = cache_dir + "/.last_orphan_sweep"
+  if min_interval_ms > 0L {
+    let st_mt = fs_mtime_ms(world, stamp)
+    if st_mt > 0L && now_ms - st_mt < min_interval_ms {
+      return zero
+    }
+  }
+  let stamp_kind = drv_lstat_kind(stamp)
+  if stamp_kind == 0 || stamp_kind == 1 {
+    let _ = fs_write(world, stamp, "")
+  }
+  let live : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < kept.length() {
+    drv_cas_mark_live_entry(live, kept[i].key)
+    i = i + 1
+  }
+  i = 0
+  while i < protected.length() {
+    drv_cas_mark_live_entry(live, protected[i])
+    i = i + 1
+  }
+  let buckets : Array[String] = [
+    "sig",
+    "ssa",
+    "obj",
+    "bin",
+    "testbin",
+    "testmeta",
+    "usig",
+    "rt",
+    "benchbin",
+  ]
+  let mut removed_files = 0
+  let mut removed_bytes = 0L
+  let mut bi = 0
+  while bi < buckets.length() {
+    let bucket = buckets[bi]
+    let bdir = cache_dir + "/" + bucket
+    if drv_lstat_kind(bdir) == 2 {
+      let entries = fs_list_dir(world, bdir)
+      let mut ei = 0
+      while ei < entries.length() {
+        let name = entries[ei]
+        if name != "." && name != ".." && !drv_starts_with(name, ".last_") {
+          let fp = bdir + "/" + name
+          let kind = drv_lstat_kind(fp)
+          if kind == 1 {
+            if !live.contains(bucket + "/" + name) {
+              let mt = fs_mtime_ms(world, fp)
+              if mt > 0L && now_ms - mt >= grace_ms {
+                let sz = fs_size(world, fp)
+                if fs_remove(world, fp) {
+                  removed_files = removed_files + 1
+                  if sz > 0L {
+                    removed_bytes = removed_bytes + sz
+                  }
+                }
+              }
+            }
+          } else if kind == 2 &&
+          (drv_starts_with(name, ".pion_ld.") ||
+            drv_starts_with(name, "cstub_stage")) {
+            let mt = fs_mtime_ms(world, fp)
+            if mt > 0L && now_ms - mt >= grace_ms {
+              if drv_remove_tree_nofollow(world, fp) {
+                removed_files = removed_files + 1
+              }
+            }
+          }
+        }
+        ei = ei + 1
+      }
+    }
+    bi = bi + 1
+  }
+  DrvCasSweepStats::{
+    removed_files: removed_files,
+    removed_bytes: removed_bytes,
+  }
 }
 
 ///|
@@ -3897,6 +4072,15 @@ fn drv_cas_post_run_evict(
     protected,
     now,
     ev.evicted.length() > 0,
+  )
+  let _ = drv_cas_sweep_orphans(
+    world,
+    cache_dir,
+    ev.kept,
+    protected,
+    now,
+    if ev.evicted.length() > 0 { 60000L } else { 600000L },
+    600000L,
   )
 }
 
@@ -10064,7 +10248,28 @@ fn drv_link_native_bin_cached(
     out_bin_arg == "",
     false,
   )
-  drv_cas_post_run_evict(world, cache_dir, pin, [])
+  let uncached_keep : Array[String] = []
+  if out_bin_arg == "" {
+    match res {
+      Ok(out_p) => {
+        let (_, bname) = drv_split_dir_base(world, out_p)
+        let ukey = "nativebin:" + bname
+        if cas_is_safe_key(ukey) {
+          let sz = fs_size(world, out_p)
+          drv_cas_record_and_evict_pinned(
+            world,
+            cache_dir,
+            ukey,
+            if sz > 0L { sz } else { 0L },
+            pin,
+          )
+          uncached_keep.push(ukey)
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  drv_cas_post_run_evict(world, cache_dir, pin, uncached_keep)
   res
 }
 
@@ -15199,6 +15404,20 @@ fn drv_build_wasm_targets(
       if prof_mask != 0 && compiled_syms.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, p + ".syms", compiled_syms)
       }
+      if out_bin_arg == "" {
+        let wkey = "nativebin:" + pkg_name + "_" + ssa_key + ".wasm"
+        if cas_is_safe_key(wkey) {
+          let sz_w = fs_size(world, p)
+          let sz_s = if prof_mask != 0 && compiled_syms.length() > 0 {
+            fs_size(world, p + ".syms")
+          } else {
+            0L
+          }
+          let total_sz = (if sz_w > 0L { sz_w } else { 0L }) +
+            (if sz_s > 0L { sz_s } else { 0L })
+          drv_cas_record_and_evict(world, cache_dir, wkey, total_sz)
+        }
+      }
       Ok(p)
     }
     Err(e) => Err(e)
@@ -15703,14 +15922,19 @@ fn drv_build_targets(
     emit_staticlib_path == "" &&
     emit_cdylib_path == "" {
     let n_units = paths.length()
+    let unit_new_keys : Array[String] = []
+    let unit_new_sizes : Array[Int64] = []
     let has_usig : Array[Bool] = []
     let file_sigs : Array[String] = []
     let mut n_usig_hits = 0
     let mut ui = 0
     while ui < n_units {
-      let usig_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".sig"
-      let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
-      if drv_is_regular_file(usig_p) && drv_is_regular_file(ustub_p) {
+      let usig_base = fp_pre + "_" + src_hashes[ui]
+      let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
+      let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
+      let usig_key = "usig:" + usig_base
+      if drv_is_regular_file(usig_p) && drv_is_regular_file(ustub_p) &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, [usig_key], [usig_p, ustub_p]) {
         match fs_read(world, usig_p) {
           Ok(sig_txt) => {
             has_usig.push(true)
@@ -15791,13 +16015,27 @@ fn drv_build_targets(
       // Populate global CAS per-file .sig and .stub for subsequent incremental builds
       ui = 0
       while ui < n_units {
-        let usig_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".sig"
-        let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
+        let usig_base = fp_pre + "_" + src_hashes[ui]
+        let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
+        let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
+        let mut wrote_u = false
         if !drv_is_regular_file(usig_p) {
-          let _ = drv_write_cas_text_atomic(world, usig_p, emit_file_sig_entries(prep.pkg.files[ui]))
+          if drv_write_cas_text_atomic(world, usig_p, emit_file_sig_entries(prep.pkg.files[ui])) {
+            wrote_u = true
+          }
         }
         if !drv_is_regular_file(ustub_p) {
-          let _ = drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(prep.pkg.files[ui]))
+          if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(prep.pkg.files[ui])) {
+            wrote_u = true
+          }
+        }
+        if wrote_u {
+          let usig_key = "usig:" + usig_base
+          drv_cas_pin_add(pin, usig_key)
+          let s1 = fs_size(world, usig_p)
+          let s2 = fs_size(world, ustub_p)
+          unit_new_keys.push(usig_key)
+          unit_new_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
         }
         ui = ui + 1
       }
@@ -15845,11 +16083,13 @@ fn drv_build_targets(
       pkg_key_sb.write_string(ukey)
       let uobj = cache_dir + "/obj/" + ukey + ".o"
       obj_paths.push(uobj)
-      if !drv_is_nonempty_regular_file(world, uobj) {
+      if drv_is_nonempty_regular_file(world, uobj) &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, [ukey], [uobj]) {
+        is_miss.push(false)
+      } else {
+        drv_cas_pin_add(pin, ukey)
         miss_indices.push(ui)
         is_miss.push(true)
-      } else {
-        is_miss.push(false)
       }
       ui = ui + 1
     }
@@ -16025,13 +16265,27 @@ fn drv_build_targets(
           ui = 0
           while ui < n_units {
             if !has_usig[ui] {
-              let usig_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".sig"
-              let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
+              let usig_base = fp_pre + "_" + src_hashes[ui]
+              let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
+              let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
+              let mut wrote_u = false
               if !drv_is_regular_file(usig_p) {
-                let _ = drv_write_cas_text_atomic(world, usig_p, file_sigs[ui])
+                if drv_write_cas_text_atomic(world, usig_p, file_sigs[ui]) {
+                  wrote_u = true
+                }
               }
               if !drv_is_regular_file(ustub_p) {
-                let _ = drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(sel.pkg.files[ui]))
+                if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(sel.pkg.files[ui])) {
+                  wrote_u = true
+                }
+              }
+              if wrote_u {
+                let usig_key = "usig:" + usig_base
+                drv_cas_pin_add(pin, usig_key)
+                let s1 = fs_size(world, usig_p)
+                let s2 = fs_size(world, ustub_p)
+                unit_new_keys.push(usig_key)
+                unit_new_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
               }
             }
             ui = ui + 1
@@ -16397,8 +16651,33 @@ fn drv_build_targets(
     }
     cleanup_unit_ssas()
 
+    let mut rmi = 0
+    while rmi < miss_indices.length() {
+      let idx = miss_indices[rmi]
+      let ukey = unit_keys[idx]
+      let sz_o = fs_size(world, obj_paths[idx])
+      let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
+      let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
+      unit_new_keys.push(ukey)
+      unit_new_sizes.push(
+        (if sz_o > 0L { sz_o } else { 0L }) +
+        (if sz_s > 0L { sz_s } else { 0L }) +
+        (if sz_y > 0L { sz_y } else { 0L }),
+      )
+      rmi = rmi + 1
+    }
+    if unit_new_keys.length() > 0 {
+      drv_cas_record_batch_and_evict_pinned(
+        world,
+        cache_dir,
+        unit_new_keys,
+        unit_new_sizes,
+        pin,
+      )
+    }
+
     if !has_main && out_bin_arg == "" {
-      drv_cas_pin_close(world, pin)
+      drv_cas_post_run_evict(world, cache_dir, pin, [unit_keys[0]])
       return Ok(obj_paths[0])
     }
 
@@ -16681,8 +16960,17 @@ fn drv_build_targets(
       }
     }
     if ssa_only {
-      let _ = drv_cas_publish_file_pinned(world, cache_dir, pin, [key], ssa_tmp, ssa_path)
-      drv_cas_pin_close(world, pin)
+      if drv_cas_publish_file_pinned(world, cache_dir, pin, [key], ssa_tmp, ssa_path) {
+        let sz = fs_size(world, ssa_path)
+        drv_cas_record_and_evict_pinned(
+          world,
+          cache_dir,
+          key,
+          if sz > 0L { sz } else { 0L },
+          pin,
+        )
+      }
+      drv_cas_post_run_evict(world, cache_dir, pin, [])
       return Ok(emit_ssa_path)
     }
     if asm_only {
@@ -16697,8 +16985,17 @@ fn drv_build_targets(
           "qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_tmp,
         )
       }
-      let _ = drv_cas_publish_file_pinned(world, cache_dir, pin, [key], ssa_tmp, ssa_path)
-      drv_cas_pin_close(world, pin)
+      if drv_cas_publish_file_pinned(world, cache_dir, pin, [key], ssa_tmp, ssa_path) {
+        let sz = fs_size(world, ssa_path)
+        drv_cas_record_and_evict_pinned(
+          world,
+          cache_dir,
+          key,
+          if sz > 0L { sz } else { 0L },
+          pin,
+        )
+      }
+      drv_cas_post_run_evict(world, cache_dir, pin, [])
       return Ok(emit_asm_path)
     }
 
@@ -28026,6 +28323,9 @@ fn drv_lint_eval(
         let trans_dep_names = trans.names
         let cache_dir = drv_resolve_cache_dir(world)
         let _ = fs_mkdir_p(world, cache_dir + "/sig")
+        let lint_pin = drv_cas_pin_open(world, cache_dir)
+        let lint_cas_keys : Array[String] = []
+        let lint_cas_sizes : Array[Int64] = []
         let check_fp = drv_compute_self_fp(world, "check-v1")
 
         let stub_paths : Array[String] = []
@@ -28093,7 +28393,10 @@ fn drv_lint_eval(
             let sig_path = cache_dir + "/sig/" + key + ".pionsig"
             let stub_path = cache_dir + "/sig/" + key + ".pionstub"
             let mut cas_hit = false
-            if !any_dep_err && drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
+            if !any_dep_err &&
+              drv_is_regular_file(sig_path) &&
+              drv_is_regular_file(stub_path) &&
+              drv_cas_pin_and_verify(world, cache_dir, lint_pin, [key], [sig_path, stub_path]) {
               match fs_read(world, sig_path) {
                 Ok(sig_text) => {
                   sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
@@ -28138,8 +28441,15 @@ fn drv_lint_eval(
                   let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
                   let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
                   let pionstub = emit_pion_stub_ex(cr.pkg, p_root, p_cwd)
-                  let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
-                  let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
+                  let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
+                  let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
+                  if ok_sig || ok_stub {
+                    drv_cas_pin_add(lint_pin, key)
+                    let s1 = fs_size(world, sig_path)
+                    let s2 = fs_size(world, stub_path)
+                    lint_cas_keys.push(key)
+                    lint_cas_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
+                  }
                 }
               }
             }
@@ -28244,7 +28554,10 @@ fn drv_lint_eval(
                 scanned_dirs,
                 dir_snapshots,
               ) {
-                Err(msg) => return Err(msg)
+                Err(msg) => {
+                  drv_cas_pin_close(world, lint_pin)
+                  return Err(msg)
+                }
                 Ok(_) => ()
               }
               let all_paths : Array[String] = []
@@ -28367,7 +28680,10 @@ fn drv_lint_eval(
                   scanned_dirs,
                   dir_snapshots,
                 ) {
-                  Err(msg) => return Err(msg)
+                  Err(msg) => {
+                    drv_cas_pin_close(world, lint_pin)
+                    return Err(msg)
+                  }
                   Ok(v) => v
                 }
                 let mut efi = 0
@@ -28404,6 +28720,16 @@ fn drv_lint_eval(
           }
           k = k + 1
         }
+        if lint_cas_keys.length() > 0 {
+          drv_cas_record_batch_and_evict_pinned(
+            world,
+            cache_dir,
+            lint_cas_keys,
+            lint_cas_sizes,
+            lint_pin,
+          )
+        }
+        drv_cas_post_run_evict(world, cache_dir, lint_pin, [])
         // Fail fast before running lint on any package if any `E_*` exists.
         if err_diags.length() > 0 {
           return Ok(DrvLintEval::{
@@ -29224,26 +29550,36 @@ fn drv_cache_clear_impl(
     }
   }
   let s_obj = drv_clear_dir_files(world, drv_join_path(cache_dir, "obj"))
+  let s_rt = drv_clear_dir_files(world, drv_join_path(cache_dir, "rt"))
   let s_bin = drv_clear_dir_files(world, drv_join_path(cache_dir, "bin"))
   let s_tbin = drv_clear_dir_files(world, drv_join_path(cache_dir, "testbin"))
+  let s_bbin = drv_clear_dir_files(world, drv_join_path(cache_dir, "benchbin"))
   let s_tmeta = drv_clear_dir_files(world, drv_join_path(cache_dir, "testmeta"))
   let s_sig = drv_clear_dir_files(world, drv_join_path(cache_dir, "sig"))
   let s_ssa = drv_clear_dir_files(world, drv_join_path(cache_dir, "ssa"))
   let s_usig = drv_clear_dir_files(world, drv_join_path(cache_dir, "usig"))
   let s_ccver = drv_clear_dir_files(world, drv_join_path(cache_dir, "ccver"))
+  let orphan_stamp = drv_join_path(cache_dir, ".last_orphan_sweep")
+  if drv_lstat_kind(orphan_stamp) == 1 {
+    let _ = fs_remove(world, orphan_stamp)
+  }
   let stale_pins : Array[String] = []
   drv_cas_collect_peer_pins(world, cache_dir, "", stale_pins)
   let mut removed_files = s_obj.files +
+  s_rt.files +
   s_bin.files +
   s_tbin.files +
+  s_bbin.files +
   s_tmeta.files +
   s_sig.files +
   s_ssa.files +
   s_usig.files +
   s_ccver.files
   let mut removed_bytes = s_obj.bytes +
+  s_rt.bytes +
   s_bin.bytes +
   s_tbin.bytes +
+  s_bbin.bytes +
   s_tmeta.bytes +
   s_sig.bytes +
   s_ssa.bytes +
@@ -29334,17 +29670,23 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
   let max_bytes = drv_resolve_cache_max_bytes(world)
   let max_mb = max_bytes / (1024L * 1024L)
   if sub == "stats" {
-    let s_obj = drv_dir_stats(world, drv_join_path(cache_dir, "obj"))
+    let s_obj1 = drv_dir_stats(world, drv_join_path(cache_dir, "obj"))
+    let s_rt = drv_dir_stats(world, drv_join_path(cache_dir, "rt"))
+    let s_obj = DrvDirStats::{
+      files: s_obj1.files + s_rt.files,
+      bytes: s_obj1.bytes + s_rt.bytes,
+    }
     let s_bin1 = drv_dir_stats(world, drv_join_path(cache_dir, "bin"))
     let s_bin2 = drv_dir_stats(world, drv_join_path(cache_dir, "testbin"))
+    let s_bin3 = drv_dir_stats(world, drv_join_path(cache_dir, "benchbin"))
     let s_tmeta = drv_dir_stats(world, drv_join_path(cache_dir, "testmeta"))
     let s_sig1 = drv_dir_stats(world, drv_join_path(cache_dir, "sig"))
     let s_sig2 = drv_dir_stats(world, drv_join_path(cache_dir, "usig"))
     let s_sig3 = drv_dir_stats(world, drv_join_path(cache_dir, "ssa"))
     let s_ccver = drv_dir_stats(world, drv_join_path(cache_dir, "ccver"))
     let s_git = drv_dir_stats(world, drv_git_cache_root(world))
-    let bin_files = s_bin1.files + s_bin2.files + s_tmeta.files
-    let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_tmeta.bytes
+    let bin_files = s_bin1.files + s_bin2.files + s_bin3.files + s_tmeta.files
+    let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_bin3.bytes + s_tmeta.bytes
     let sig_files = s_sig1.files + s_sig2.files + s_sig3.files
     let sig_bytes = s_sig1.bytes + s_sig2.bytes + s_sig3.bytes
     let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_git.files
@@ -29455,11 +29797,12 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     let protected : Array[String] = []
     drv_cas_collect_peer_pins(world, cache_dir, "", protected)
+    let now = clock_now_ms(world)
     let ev = cas_touch_and_evict_pinned(
       entries,
       "__prune_sentinel__",
       0L,
-      clock_now_ms(world),
+      now,
       max_bytes,
       protected,
     )
@@ -29484,6 +29827,16 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       return drv_cmd_fail(world, as_json, "failed to write CAS index " + index_path)
     }
     c_fs_unlock(lk)
+    drv_cas_sweep_stale_inflight(world, cache_dir, kept, protected, now, true)
+    let orph = drv_cas_sweep_orphans(
+      world,
+      cache_dir,
+      kept,
+      protected,
+      now,
+      0L,
+      60000L,
+    )
     if as_json {
       let sb = StringBuilder()
       sb.write_string("{\"ok\":true,\"action\":\"prune\",\"cache_dir\":")
@@ -29496,9 +29849,22 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       sb.write_string(after_bytes.to_string())
       sb.write_string(",\"max_bytes\":")
       sb.write_string(max_bytes.to_string())
+      sb.write_string(",\"orphans_removed\":")
+      sb.write_string(orph.removed_files.to_string())
+      sb.write_string(",\"orphan_bytes_removed\":")
+      sb.write_string(orph.removed_bytes.to_string())
       sb.write_string("}")
       io_println(world, sb.to_string())
     } else {
+      let orph_note = if orph.removed_files > 0 {
+        ", swept " +
+        orph.removed_files.to_string() +
+        " orphan(s) (" +
+        orph.removed_bytes.to_string() +
+        " bytes)"
+      } else {
+        ""
+      }
       io_println(
         world,
         "pruned " +
@@ -29509,7 +29875,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
         after_bytes.to_string() +
         " bytes (limit " +
         max_bytes.to_string() +
-        " bytes)",
+        " bytes)" +
+        orph_note,
       )
     }
     return 0
@@ -29622,24 +29989,30 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let cache_dir = drv_resolve_cache_dir(world)
   let cache_max_mb = drv_resolve_cache_max_bytes(world) / (1024L * 1024L)
   let st_obj = drv_dir_stats(world, drv_join_path(cache_dir, "obj"))
+  let st_rt = drv_dir_stats(world, drv_join_path(cache_dir, "rt"))
   let st_bin = drv_dir_stats(world, drv_join_path(cache_dir, "bin"))
   let st_tbin = drv_dir_stats(world, drv_join_path(cache_dir, "testbin"))
+  let st_bbin = drv_dir_stats(world, drv_join_path(cache_dir, "benchbin"))
   let st_tmeta = drv_dir_stats(world, drv_join_path(cache_dir, "testmeta"))
   let st_sig = drv_dir_stats(world, drv_join_path(cache_dir, "sig"))
   let st_usig = drv_dir_stats(world, drv_join_path(cache_dir, "usig"))
   let st_ssa = drv_dir_stats(world, drv_join_path(cache_dir, "ssa"))
   let st_git = drv_dir_stats(world, drv_git_cache_root(world))
   let cache_files = st_obj.files +
+  st_rt.files +
   st_bin.files +
   st_tbin.files +
+  st_bbin.files +
   st_tmeta.files +
   st_sig.files +
   st_usig.files +
   st_ssa.files +
   st_git.files
   let cache_bytes = st_obj.bytes +
+  st_rt.bytes +
   st_bin.bytes +
   st_tbin.bytes +
+  st_bbin.bytes +
   st_tmeta.bytes +
   st_sig.bytes +
   st_usig.bytes +
@@ -34668,6 +35041,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
 
   let mut bench_bin_path = ""
   let mut bench_syms_path = ""
+  let bench_keep_keys : Array[String] = []
   let j2_mask = drv_j2_disable_mask(world)
   let file_hash_memo : Map[String, String] = Map([])
 
@@ -34847,8 +35221,12 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       si = si + 1
     }
     let wkey = drv_prefix16(sha256_hex(key_sb.to_string()))
-    let cached_wasm = bb_dir + "/" + pkg_name + "_" + wkey + ".wasm"
-    if !drv_is_nonempty_regular_file(world, cached_wasm) {
+    let wname = pkg_name + "_" + wkey + ".wasm"
+    let cached_wasm = bb_dir + "/" + wname
+    let w_cas_key = "benchbin:" + wname
+    let wasm_hit = drv_is_nonempty_regular_file(world, cached_wasm) &&
+      drv_cas_pin_and_verify(world, cache_dir, pin, [w_cas_key], [cached_wasm])
+    if !wasm_hit {
       let eff_names = prof_mask != 0
       let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked(
         bench_emit_ssas,
@@ -34874,6 +35252,24 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     if prof_mask != 0 && bench_syms_txt.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cached_wasm + ".syms", bench_syms_txt)
       bench_syms_path = cached_wasm + ".syms"
+    }
+    if cas_is_safe_key(w_cas_key) {
+      let sz_w = fs_size(world, cached_wasm)
+      let sz_s = if prof_mask != 0 && bench_syms_txt.length() > 0 {
+        fs_size(world, cached_wasm + ".syms")
+      } else {
+        0L
+      }
+      if !wasm_hit {
+        drv_cas_record_and_evict_pinned(
+          world,
+          cache_dir,
+          w_cas_key,
+          (if sz_w > 0L { sz_w } else { 0L }) + (if sz_s > 0L { sz_s } else { 0L }),
+          pin,
+        )
+      }
+      bench_keep_keys.push(w_cas_key)
     }
     bench_bin_path = cached_wasm
   } else {
@@ -35032,8 +35428,13 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     )
     let bin_name = drv_linked_exe_path(qbe_target, pkg_name + "_" + bkey)
     let cached_bin = bb_dir + "/" + bin_name
-    let obj_path = bb_dir + "/" + pkg_name + "_" + bkey + ".o"
-    if !drv_is_nonempty_regular_file(world, cached_bin) {
+    let obj_name = pkg_name + "_" + bkey + ".o"
+    let obj_path = bb_dir + "/" + obj_name
+    let bin_cas_key = "benchbin:" + bin_name
+    let obj_cas_key = "benchbin:" + obj_name
+    let nat_hit = drv_is_nonempty_regular_file(world, cached_bin) &&
+      drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
+    if !nat_hit {
       let stamp = drv_tmp_tag(world, cached_bin)
       let ssa_tmp = bb_dir + "/" + pkg_name + "_" + bkey + ".ssa." + stamp
       if !drv_write_text_atomic(world, ssa_tmp, final_ssa) {
@@ -35085,8 +35486,34 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       drv_write_merged_syms_sidecar(world, cached_bin, all_syms)
       bench_syms_path = cached_bin + ".syms"
     }
+    if !nat_hit {
+      let bkeys : Array[String] = []
+      let bsizes : Array[Int64] = []
+      if cas_is_safe_key(bin_cas_key) && fs_exists(world, cached_bin) {
+        let s_b = fs_size(world, cached_bin)
+        let s_m = if prof_mask != 0 { fs_size(world, cached_bin + ".syms") } else { 0L }
+        let s_r = if prof_mask != 0 { fs_size(world, cached_bin + ".root.syms") } else { 0L }
+        bkeys.push(bin_cas_key)
+        bsizes.push(
+          (if s_b > 0L { s_b } else { 0L }) +
+          (if s_m > 0L { s_m } else { 0L }) +
+          (if s_r > 0L { s_r } else { 0L }),
+        )
+      }
+      if cas_is_safe_key(obj_cas_key) && fs_exists(world, obj_path) {
+        let s_o = fs_size(world, obj_path)
+        bkeys.push(obj_cas_key)
+        bsizes.push(if s_o > 0L { s_o } else { 0L })
+      }
+      if bkeys.length() > 0 {
+        drv_cas_record_batch_and_evict_pinned(world, cache_dir, bkeys, bsizes, pin)
+      }
+    }
+    if cas_is_safe_key(bin_cas_key) {
+      bench_keep_keys.push(bin_cas_key)
+    }
   }
-  drv_cas_pin_close(world, pin)
+  drv_cas_post_run_evict(world, cache_dir, pin, bench_keep_keys)
 
   // Discover benches via `--list`
   let rt_mjs = if is_wasm { drv_resolve_wasm_rt(world) } else { "" }
