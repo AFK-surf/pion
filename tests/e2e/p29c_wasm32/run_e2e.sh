@@ -7680,4 +7680,155 @@ const { pathToFileURL } = require("url");
 ' "$WSZ_DIR/w3b_oob.wasm" "$rt_path"
 done
 
+# Regression 9d: Integer divide-by-zero Wasm32 trap barrier + instance re-entry,
+# cross-package `__u0_1` sidecar remap, same-filename different-line single-file
+# profile isolation, and CAS eviction removing all Wasm `.syms`/`.wasm.syms`.
+cat > "$WSZ_DIR/w3b_div_reentry.pion" <<'EOF'
+fn div_with_rc(n : Int, s : String) -> Int {
+  let q = 20 / n
+  q + s.length()
+}
+
+pub extern "C" fn trigger_div(n : Int) -> Int = "trigger_div" {
+  let s = "re" + "entry"
+  div_with_rc(n, s)
+}
+
+pub extern "C" fn ping() -> Int = "ping" {
+  let a = "ok" + "!"
+  34 + a.length()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, ping().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_div" "$PIONC" build --release --target wasm32 -o "$WSZ_DIR/w3b_div.wasm" "$WSZ_DIR/w3b_div_reentry.pion"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({ print: () => {}, println: () => {} });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const ok1 = instance.exports.trigger_div(2);
+  let trapped = false;
+  try { instance.exports.trigger_div(0); } catch (_) { trapped = true; }
+  const p1 = instance.exports.ping();
+  const p2 = instance.exports.ping();
+  if (ok1 !== 17 || !trapped || p1 !== 37 || p2 !== 37) {
+    console.error("FAIL w3b_div_reentry:", { ok1, trapped, p1, p2 });
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3B div-by-zero re-entry " + rtPath.split("/").pop() + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_div.wasm" "$rt_path"
+done
+
+# Cross-package `__u0_1` collision: discover dependency's namespaced `w_clo2` symbol,
+# export a user C function with that exact name in app, and verify profile keeps both
+# `user` (app C export) and `runtime_mem` (disambiguated `__u0_1` helper).
+W3B_DEP_SYM="$(python3 - "$W3B_MP_PROF_JSON" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+for f in rep.get("top_functions", []):
+    if "w_clo2" in f.get("raw_sym", ""):
+        print(f["raw_sym"])
+        break
+PY
+)"
+cat > "$WSZ_DIR/w3b_mp_prof/app/main.pion" <<EOF
+import "w3b_lib"
+
+pub extern "C" fn app_clash(x : Int) -> Int = "${W3B_DEP_SYM}" {
+  let s = "c" + x.to_string()
+  s.length() + 5
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 16 {
+    acc = acc + app_clash(i)
+    let f = w3b_lib::make_clo2("x" + i.to_string(), "y" + i.to_string())
+    acc = acc + f(i)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+W3B_MP_CLASH_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
+python3 - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" <<'PY'
+import json, sys
+rep = json.loads(sys.argv[1])
+dep_sym = sys.argv[2]
+funcs = rep.get("top_functions", [])
+user_f = [f for f in funcs if f.get("raw_sym") == dep_sym]
+dis_f = [f for f in funcs if f.get("raw_sym", "").startswith(dep_sym + "__u")]
+assert len(user_f) == 1 and user_f[0]["category"] == "user" and user_f[0]["name"] == "app_clash", f"expected user app_clash at {dep_sym}, got: {funcs}"
+assert len(dis_f) == 1 and dis_f[0]["category"] == "runtime_mem", f"expected disambiguated __u*_1 helper as runtime_mem, got: {funcs}"
+print(f"  wasm_size_opts (Wave 3B cross-pkg __u0_1 profile remap helper={dis_f[0]['raw_sym']}:runtime_mem user={user_f[0]['name']}:user): OK")
+PY
+
+# Same-filename different-line single-file profile isolation (distinct CAS .wasm/.syms keys)
+mkdir -p "$WSZ_DIR/w3b_line1" "$WSZ_DIR/w3b_line16"
+cat > "$WSZ_DIR/w3b_line1/a.pion" <<'EOF'
+fn factory(a : String, b : String) -> (Int) -> Int {
+  fn(x : Int) -> Int { x + a.length() + b.length() }
+}
+pub fn main(world : World) -> Int {
+  let f = factory("p" + "q", "r" + "s")
+  io_println(world, f(1).to_string())
+  0
+}
+EOF
+printf '\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' > "$WSZ_DIR/w3b_line16/a.pion"
+cat "$WSZ_DIR/w3b_line1/a.pion" >> "$WSZ_DIR/w3b_line16/a.pion"
+W3B_L1_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line1/a.pion")"
+W3B_L16_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_iso" "$PIONC" run --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_line16/a.pion")"
+python3 - "$W3B_L1_JSON" "$W3B_L16_JSON" "$WSZ_CAS/w3b_iso/bin" <<'PY'
+import glob, json, os, sys
+r1 = json.loads(sys.argv[1])
+r16 = json.loads(sys.argv[2])
+f1 = [f for f in r1.get("top_functions", []) if f.get("name") == "factory"]
+f16 = [f for f in r16.get("top_functions", []) if f.get("name") == "factory"]
+assert len(f1) == 1 and f1[0]["line"] == 1 and "w3b_line1" in f1[0]["file"], f"line1 mismatch: {f1}"
+assert len(f16) == 1 and f16[0]["line"] == 16 and "w3b_line16" in f16[0]["file"], f"line16 mismatch: {f16}"
+syms = glob.glob(os.path.join(sys.argv[3], "*.wasm.syms"))
+assert len(syms) >= 2, f"expected distinct .wasm.syms per file/line, got {syms}"
+print(f"  wasm_size_opts (Wave 3B single-file profile .syms isolation line1={f1[0]['line']} line16={f16[0]['line']} files={len(syms)}): OK")
+PY
+
+# CAS eviction must also delete Wasm package `.syms` and module `.wasm.syms`
+mkdir -p "$WSZ_DIR/w3b_evict_other/app"
+cat > "$WSZ_DIR/w3b_evict_other/pion.toml" <<'EOF'
+[workspace]
+members = ["app"]
+EOF
+cat > "$WSZ_DIR/w3b_evict_other/app/pion.toml" <<'EOF'
+[package]
+name = "w3b_ev_other"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/w3b_evict_other/app/main.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, "evict")
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" PION_CACHE_MAX_KB=1 "$PIONC" build --target wasm32 -o "$WSZ_DIR/w3b_ev_other.wasm" "$WSZ_DIR/w3b_evict_other/app"
+LEFT_SYMS="$(find "$WSZ_CAS/w3b_mp_prof" -name '*.syms' -type f | wc -l | tr -d ' ')"
+if [ "$LEFT_SYMS" != "0" ]; then
+  echo "FAIL w3b CAS eviction left $LEFT_SYMS .syms files:" >&2
+  find "$WSZ_CAS/w3b_mp_prof" -name '*.syms' -type f >&2
+  exit 1
+fi
+echo "  wasm_size_opts (Wave 3B CAS eviction cleans Wasm .syms/.wasm.syms: remaining=0): OK"
+
 echo "p29c_wasm32 E2E: OK"
