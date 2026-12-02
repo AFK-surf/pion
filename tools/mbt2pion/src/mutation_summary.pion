@@ -1160,18 +1160,18 @@ fn ms_lookup_cross_pkg_summary(pkg : PkgMutationSummary, q : String, name : Stri
   if q.length() == 0 || name.length() == 0 {
     return None
   }
-  match pkg.cross_pkg_summaries.get(q + "::" + name) {
-    Some(s) => return Some(s)
-    None => ()
-  }
   match pkg.pkg_aliases.get(q) {
-    Some(target) =>
-    if target.length() > 0 && target != q {
-      return pkg.cross_pkg_summaries.get(target + "::" + name)
+    Some(target) => {
+      if target.length() == 0 || target == "__AMBIG__" {
+        return None
+      }
+      if target != q {
+        return pkg.cross_pkg_summaries.get(target + "::" + name)
+      }
     }
     None => ()
   }
-  None
+  pkg.cross_pkg_summaries.get(q + "::" + name)
 }
 
 fn ms_lookup_using_value_summary(pkg : PkgMutationSummary, name : String) -> Option[FnMutationSummary] {
@@ -1273,21 +1273,24 @@ fn ms_lookup_cross_pkg_fn_ret_type(pkg : PkgMutationSummary, q : String, name : 
   if q.length() == 0 || name.length() == 0 {
     return ""
   }
-  match pkg.cross_pkg_fn_ret_types.get(q + "::" + name) {
-    Some(rt) => return if rt == "__AMBIG__" { "" } else { rt }
-    None => ()
-  }
   match pkg.pkg_aliases.get(q) {
-    Some(target) =>
-    if target.length() > 0 && target != "__AMBIG__" && target != q {
-      match pkg.cross_pkg_fn_ret_types.get(target + "::" + name) {
-        Some(rt) => return if rt == "__AMBIG__" { "" } else { rt }
-        None => ()
+    Some(target) => {
+      if target.length() == 0 || target == "__AMBIG__" {
+        return ""
+      }
+      if target != q {
+        return match pkg.cross_pkg_fn_ret_types.get(target + "::" + name) {
+          Some(rt) => if rt == "__AMBIG__" { "" } else { rt }
+          None => ""
+        }
       }
     }
     None => ()
   }
-  ""
+  match pkg.cross_pkg_fn_ret_types.get(q + "::" + name) {
+    Some(rt) => if rt == "__AMBIG__" { "" } else { rt }
+    None => ""
+  }
 }
 
 fn ms_extract_option_elem_ty(pkg : PkgMutationSummary, ty : String) -> String {
@@ -2802,13 +2805,7 @@ fn ms_infer_simple_block_tail_ty(
         if eq_i <= p + 1 {
           return ""
         }
-        let tsb = StringBuilder()
-        let mut ti = p + 1
-        while ti < eq_i {
-          tsb.write_string(tokens[ti].raw)
-          ti = ti + 1
-        }
-        ann_ty = tsb.to_string().trim()
+        ann_ty = ms_join_token_slice(tokens, p + 1, eq_i)
       } else if p < se && tokens[p].kind == TokenKind::Eq {
         eq_i = p
       } else {
@@ -2841,7 +2838,7 @@ fn ms_infer_simple_block_tail_ty(
       if vty.length() > 0 {
         cur_vars[vname] = vty
       } else {
-        cur_vars.remove(vname)
+        cur_vars[vname] = "__AMBIG__"
       }
       st = nxt
     } else {
@@ -5441,45 +5438,52 @@ pub fn collect_pkg_mutation_summary_with_cross_pkg_and_rets(
       // canonical dep target when known) so shadowed/prefixed imports like `import "ext" as mbt_compat`
       // or `import "org/mbt_compat"` never trigger built-in `mbt_compat` whitelists.
       if tk.raw == "import" && i + 1 < n && ts[i + 1].kind == TokenKind::StringLit {
-        let raw_p = ts[i + 1].raw
-        let path_s = if raw_p.length() >= 2 && raw_p.starts_with("\"") && raw_p.ends_with("\"") {
-          raw_p.slice(1, raw_p.length() - 1)
-        } else {
-          raw_p
-        }
-        let mut last_sl = -1
-        let mut si = 0
-        while si < path_s.length() {
-          if path_s.code_unit_at(si) == 47 {
-            last_sl = si
-          }
-          si = si + 1
-        }
-        let default_al = if last_sl >= 0 && last_sl + 1 < path_s.length() {
-          path_s.slice(last_sl + 1, path_s.length())
-        } else {
-          path_s
-        }
-        let mut al = default_al
         let mut next_i = i + 2
+        let mut explicit_al = ""
         if i + 3 < n && ts[i + 2].raw == "as" &&
         (ts[i + 3].kind == TokenKind::Ident || ts[i + 3].kind == TokenKind::UpperIdent) {
-          al = ts[i + 3].raw
+          explicit_al = ts[i + 3].raw
           next_i = i + 4
         }
-        if al.length() > 0 && path_s.length() > 0 {
-          match pkg.import_pkg_paths.get(al) {
-            Some(prev) => if prev != path_s { pkg.import_pkg_paths[al] = "__AMBIG__" }
-            None => pkg.import_pkg_paths[al] = path_s
+        match deshell_decode_import_path(ts[i + 1].raw) {
+          Some(path_s) => {
+            let mut last_sl = -1
+            let mut si = 0
+            while si < path_s.length() {
+              if path_s.code_unit_at(si) == 47 {
+                last_sl = si
+              }
+              si = si + 1
+            }
+            let default_al = if last_sl >= 0 && last_sl + 1 < path_s.length() {
+              path_s.slice(last_sl + 1, path_s.length())
+            } else {
+              path_s
+            }
+            let al = if explicit_al.length() > 0 { explicit_al } else { default_al }
+            if al.length() > 0 && path_s.length() > 0 {
+              match pkg.import_pkg_paths.get(al) {
+                Some(prev) => if prev != path_s { pkg.import_pkg_paths[al] = "__AMBIG__" }
+                None => pkg.import_pkg_paths[al] = path_s
+              }
+              let resolved_target = match dep_canon_by_alias.get(path_s) {
+                Some(cp) => cp
+                None => path_s
+              }
+              if resolved_target.length() > 0 && !str_has(resolved_target, "/") && resolved_target != al {
+                match pkg.pkg_aliases.get(al) {
+                  Some(prev) => if prev != resolved_target { pkg.pkg_aliases[al] = "__AMBIG__" }
+                  None => pkg.pkg_aliases[al] = resolved_target
+                }
+              }
+            }
           }
-          let resolved_target = match dep_canon_by_alias.get(path_s) {
-            Some(cp) => cp
-            None => path_s
-          }
-          if resolved_target.length() > 0 && !str_has(resolved_target, "/") && resolved_target != al {
-            match pkg.pkg_aliases.get(al) {
-              Some(prev) => if prev != resolved_target { pkg.pkg_aliases[al] = "__AMBIG__" }
-              None => pkg.pkg_aliases[al] = resolved_target
+          None => {
+            // Undecodable import string literal: fail closed for mbt_compat and any explicit alias.
+            pkg.import_pkg_paths["mbt_compat"] = "__AMBIG__"
+            if explicit_al.length() > 0 {
+              pkg.import_pkg_paths[explicit_al] = "__AMBIG__"
+              pkg.pkg_aliases[explicit_al] = "__AMBIG__"
             }
           }
         }

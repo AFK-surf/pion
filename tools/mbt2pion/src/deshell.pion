@@ -37,6 +37,29 @@ struct DeshellFile {
   mut rewritten : Int
 }
 
+///| True iff `panic` in `toks` can only be the builtin: every bare `panic` token is a call (`panic(`) that does
+///| not define a function (`fn panic`). Qualified (`x::panic`) and method (`.panic`) uses never shadow it.
+fn deshell_panic_is_builtin_tokens(toks : Array[Token]) -> Bool {
+  let n = toks.length()
+  let mut i = 0
+  while i < n {
+    let t = toks[i]
+    if t.kind == TokenKind::Ident && t.raw == "panic" {
+      let pk = if i > 0 { toks[i - 1].kind } else { TokenKind::Eof }
+      if pk != TokenKind::Dot && pk != TokenKind::ColonColon {
+        if pk == TokenKind::Keyword && toks[i - 1].raw == "fn" {
+          return false
+        }
+        if i + 1 >= n || toks[i + 1].kind != TokenKind::LParen {
+          return false
+        }
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
 ///| True iff `panic` in these files can only be the builtin: every bare `panic` token is a call (`panic(`) that does
 ///| not define a function (`fn panic`). Qualified (`x::panic`) and method (`.panic`) uses never shadow it.
 pub fn deshell_panic_is_builtin(files : Array[GeneratedFile]) -> Bool {
@@ -44,32 +67,125 @@ pub fn deshell_panic_is_builtin(files : Array[GeneratedFile]) -> Bool {
     if !str_has(gf.content, "panic") {
       continue
     }
-    let toks = lex_moonbit(gf.content)
-    let n = toks.length()
-    let mut i = 0
-    while i < n {
-      let t = toks[i]
-      if t.kind == TokenKind::Ident && t.raw == "panic" {
-        let pk = if i > 0 { toks[i - 1].kind } else { TokenKind::Eof }
-        if pk != TokenKind::Dot && pk != TokenKind::ColonColon {
-          if pk == TokenKind::Keyword && toks[i - 1].raw == "fn" {
-            return false
-          }
-          if i + 1 >= n || toks[i + 1].kind != TokenKind::LParen {
-            return false
-          }
-        }
-      }
-      i = i + 1
+    if !deshell_panic_is_builtin_tokens(lex_moonbit(gf.content)) {
+      return false
     }
   }
   true
 }
 
+fn ds_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+///| Decode a Pion double-quoted string literal (`import "<path>"`) matching `compiler/src/core/lexer.pion`.
+///| Returns `None` on invalid/unrecognized escapes so callers fail closed.
+pub fn deshell_decode_import_path(raw_lit : String) -> Option[String] {
+  let n = raw_lit.length()
+  if n < 2 || raw_lit.code_unit_at(0) != 34 || raw_lit.code_unit_at(n - 1) != 34 {
+    return None
+  }
+  let end_i = n - 1
+  if !str_has(raw_lit, "\\") {
+    return Some(raw_lit.slice(1, end_i))
+  }
+  let sb = StringBuilder()
+  let mut seg_s = 1
+  let mut i = 1
+  while i < end_i {
+    if raw_lit.code_unit_at(i) != 92 {
+      i = i + 1
+      continue
+    }
+    if i > seg_s {
+      sb.write_string(raw_lit.slice(seg_s, i))
+    }
+    if i + 1 >= end_i {
+      return None
+    }
+    let nc = raw_lit.code_unit_at(i + 1)
+    if nc == 110 {
+      sb.write_char('\n')
+      i = i + 2
+    } else if nc == 114 {
+      sb.write_char('\r')
+      i = i + 2
+    } else if nc == 116 {
+      sb.write_char('\t')
+      i = i + 2
+    } else if nc == 92 {
+      sb.write_char('\\')
+      i = i + 2
+    } else if nc == 34 {
+      sb.write_char('"')
+      i = i + 2
+    } else if nc == 39 {
+      sb.write_char('\'')
+      i = i + 2
+    } else if nc == 48 {
+      let z = 0
+      sb.write_char(z.unsafe_to_char())
+      i = i + 2
+    } else if nc == 120 {
+      if i + 3 >= end_i {
+        return None
+      }
+      let hi = ds_hex_val(raw_lit.code_unit_at(i + 2))
+      let lo = ds_hex_val(raw_lit.code_unit_at(i + 3))
+      if hi < 0 || lo < 0 {
+        return None
+      }
+      let bv = hi * 16 + lo
+      if bv >= 0x80 {
+        return None
+      }
+      sb.write_char(bv.unsafe_to_char())
+      i = i + 4
+    } else if nc == 117 {
+      if i + 3 >= end_i || raw_lit.code_unit_at(i + 2) != 123 {
+        return None
+      }
+      let mut j = i + 3
+      let mut cp = 0
+      let mut digits = 0
+      while j < end_i && raw_lit.code_unit_at(j) != 125 {
+        let hv = ds_hex_val(raw_lit.code_unit_at(j))
+        if hv < 0 || digits >= 6 {
+          return None
+        }
+        cp = cp * 16 + hv
+        digits = digits + 1
+        j = j + 1
+      }
+      if digits == 0 || j >= end_i || raw_lit.code_unit_at(j) != 125 || cp > 0x10FFFF ||
+      (cp >= 0xD800 && cp <= 0xDFFF) {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i = j + 1
+    } else {
+      return None
+    }
+    seg_s = i
+  }
+  if end_i > seg_s {
+    sb.write_string(raw_lit.slice(seg_s, end_i))
+  }
+  Some(sb.to_string())
+}
+
 ///| True iff `mbt_compat` in `toks` can only refer to the built-in `mbt_compat` package:
-///| no top-level `import "<other>" [as mbt_compat]` / `import "org/mbt_compat"` alias, no local
-///| `struct`/`enum`/`type`/`trait`/`fn`/`let`/`const` declaration named `mbt_compat`, and no
-///| non-qualified identifier binding or reference to `mbt_compat`.
+///| no top-level `import "<other>" [as mbt_compat]` / `import "org/mbt_compat"` alias (including escaped
+///| string literals), no undecodable import path, no local `struct`/`enum`/`type`/`trait`/`fn`/`let`/`const`
+///| declaration named `mbt_compat`, and no non-qualified identifier binding or reference to `mbt_compat`.
 fn deshell_mbt_compat_is_builtin_tokens(toks : Array[Token]) -> Bool {
   let n = toks.length()
   let mut depth = 0
@@ -90,11 +206,9 @@ fn deshell_mbt_compat_is_builtin_tokens(toks : Array[Token]) -> Bool {
       continue
     }
     if depth == 0 && t.raw == "import" && i + 1 < n && toks[i + 1].kind == TokenKind::StringLit {
-      let raw_p = toks[i + 1].raw
-      let path_s = if raw_p.length() >= 2 && raw_p.starts_with("\"") && raw_p.ends_with("\"") {
-        raw_p.slice(1, raw_p.length() - 1)
-      } else {
-        raw_p
+      let path_s = match deshell_decode_import_path(toks[i + 1].raw) {
+        Some(p) => p
+        None => return false
       }
       let mut last_sl = -1
       let mut si = 0
@@ -142,7 +256,7 @@ fn deshell_mbt_compat_is_builtin_tokens(toks : Array[Token]) -> Bool {
 ///| True iff `mbt_compat` across all package files can only refer to the built-in `mbt_compat` package.
 pub fn deshell_mbt_compat_is_builtin(files : Array[GeneratedFile]) -> Bool {
   for gf in files {
-    if !str_has(gf.content, "mbt_compat") {
+    if !str_has(gf.content, "mbt_compat") && !str_has(gf.content, "import") {
       continue
     }
     if !deshell_mbt_compat_is_builtin_tokens(lex_moonbit(gf.content)) {
@@ -152,38 +266,9 @@ pub fn deshell_mbt_compat_is_builtin(files : Array[GeneratedFile]) -> Bool {
   true
 }
 
-///| Rewrite the A-class `mbt_compat` calls of every file (see the table above). Returns the files and the number of
-///| calls rewritten.
-pub fn deshell_compat_files(files : Array[GeneratedFile]) -> (Array[GeneratedFile], Int) {
-  if !deshell_mbt_compat_is_builtin(files) {
-    return (files, 0)
-  }
-  let panic_ok = deshell_panic_is_builtin(files)
-  let out : Array[GeneratedFile] = Array::with_capacity(files.length())
-  let mut total = 0
-  for gf in files {
-    let (content, n) = deshell_compat_content(gf.content, panic_ok)
-    total = total + n
-    out.push(GeneratedFile::{
-      rel_path: gf.rel_path,
-      content: content,
-      source_file: gf.source_file,
-      anchors: gf.anchors,
-    })
-  }
-  (out, total)
-}
-
-///| Rewrite the A-class `mbt_compat` calls of one file. `panic_ok` says the package's `panic` is the builtin.
-pub fn deshell_compat_content(content : String, panic_ok : Bool) -> (String, Int) {
-  if !str_has(content, "mbt_compat::") {
-    return (content, 0)
-  }
-  let tokens = lex_moonbit(content)
+///| Rewrite the A-class `mbt_compat` calls of one pre-lexed file (after `mbt_compat` identity check).
+fn deshell_compat_tokens(content : String, tokens : Array[Token], panic_ok : Bool) -> (String, Int) {
   if !tokens_indexed(tokens) {
-    return (content, 0)
-  }
-  if !deshell_mbt_compat_is_builtin_tokens(tokens) {
     return (content, 0)
   }
   let n = tokens.length() - 1
@@ -198,6 +283,63 @@ pub fn deshell_compat_content(content : String, panic_ok : Bool) -> (String, Int
   let head = content.slice(0, tokens[0].start_byte)
   let tail = content.slice(tokens[n - 1].end_byte, content.length())
   (head + body + tail, st.rewritten)
+}
+
+///| Rewrite the A-class `mbt_compat` calls of every file (see the table above). Returns the files and the number of
+///| calls rewritten, lexing each relevant file at most once.
+pub fn deshell_compat_files(files : Array[GeneratedFile]) -> (Array[GeneratedFile], Int) {
+  let tok_cache : Array[Option[Array[Token]]] = Array::with_capacity(files.length())
+  let mut panic_ok = true
+  for gf in files {
+    let need_lex = str_has(gf.content, "mbt_compat") || str_has(gf.content, "import") || str_has(gf.content, "panic")
+    if !need_lex {
+      tok_cache.push(None)
+      continue
+    }
+    let toks = lex_moonbit(gf.content)
+    if !deshell_mbt_compat_is_builtin_tokens(toks) {
+      return (files, 0)
+    }
+    if panic_ok && str_has(gf.content, "panic") && !deshell_panic_is_builtin_tokens(toks) {
+      panic_ok = false
+    }
+    tok_cache.push(Some(toks))
+  }
+  let out : Array[GeneratedFile] = Array::with_capacity(files.length())
+  let mut total = 0
+  let mut idx = 0
+  while idx < files.length() {
+    let gf = files[idx]
+    let (content, n) = if str_has(gf.content, "mbt_compat::") {
+      match tok_cache[idx] {
+        Some(toks) => deshell_compat_tokens(gf.content, toks, panic_ok)
+        None => deshell_compat_content(gf.content, panic_ok)
+      }
+    } else {
+      (gf.content, 0)
+    }
+    total = total + n
+    out.push(GeneratedFile::{
+      rel_path: gf.rel_path,
+      content: content,
+      source_file: gf.source_file,
+      anchors: gf.anchors,
+    })
+    idx = idx + 1
+  }
+  (out, total)
+}
+
+///| Rewrite the A-class `mbt_compat` calls of one file. `panic_ok` says the package's `panic` is the builtin.
+pub fn deshell_compat_content(content : String, panic_ok : Bool) -> (String, Int) {
+  if !str_has(content, "mbt_compat::") {
+    return (content, 0)
+  }
+  let tokens = lex_moonbit(content)
+  if !deshell_mbt_compat_is_builtin_tokens(tokens) {
+    return (content, 0)
+  }
+  deshell_compat_tokens(content, tokens, panic_ok)
 }
 
 ///| Source text of tokens `[lo, hi)` (with the trivia between them) with every matching call rewritten.

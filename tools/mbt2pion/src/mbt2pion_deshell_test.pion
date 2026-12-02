@@ -378,4 +378,109 @@ test "deshell: mutation_summary parity across all A-class native vs compat forms
   assert_eq(abi_after[0].mutated_elem_types.length(), 1)
   ds_eq(abi_before[0].mutated_elem_types[0], "Int")
   ds_eq(abi_after[0].mutated_elem_types[0], "Int")
+
+  // Adversarial R3 P1-1: unknown block-local binding must shadow top-level `let v : String` with `__AMBIG__`,
+  // never falling back to top-level `String`.
+  let src_shadow_global =
+  #|struct Out { xs : Array[Int] }
+  #|let v : String = "outer"
+  #|fn Out::starts_with(self : Out, needle : String) -> Bool { self.xs.clear(); true }
+  #|pub fn f(xs : Array[Int], k : Bool) -> Bool {
+  #|  (if k { let v = Out::{ xs: xs }; v } else { let v = Out::{ xs: xs }; v }).starts_with("x")
+  #|}
+  let abi_sg = collect_exported_abi_fn_mutation_summaries(
+    [GeneratedFile::{ rel_path: "sg.pion", content: src_shadow_global, source_file: "sg.mbt", anchors: [] }],
+    "app",
+    empty_symbol_table(),
+    Map(),
+    CrossPkgMutationContext::empty(),
+    empty_pkg_query_types(),
+  )
+  assert_eq(abi_sg.length(), 1)
+  assert_true(
+    abi_sg[0].unknown || abi_sg[0].mutates_any_array || abi_sg[0].mutated_elem_types.contains("Int"),
+    "R3 P1-1: unknown block binding must not expose top-level String",
+  )
+
+  // Adversarial R3 P1-2: `let x : dyn Touch = ...` must preserve whitespace (`dyn Touch`, never `dynTouch`).
+  let src_dyn_ann =
+  #|trait Touch { apply(self : Self) -> Unit }
+  #|struct Boxed { xs : Array[Int] }
+  #|impl Touch for Boxed { fn apply(self : Boxed) -> Unit { self.xs.clear() } }
+  #|struct dynTouch { tag : Int }
+  #|fn dynTouch::apply(self : dynTouch) -> Unit { () }
+  #|pub fn f(xs : Array[Int], k : Bool) -> Unit {
+  #|  (if k { let x : dyn Touch = Boxed::{ xs: xs }; x } else { let x : dyn Touch = Boxed::{ xs: xs }; x }).apply()
+  #|}
+  let abi_dyn = collect_exported_abi_fn_mutation_summaries(
+    [GeneratedFile::{ rel_path: "dyn.pion", content: src_dyn_ann, source_file: "dyn.mbt", anchors: [] }],
+    "app",
+    empty_symbol_table(),
+    Map(),
+    CrossPkgMutationContext::empty(),
+    empty_pkg_query_types(),
+  )
+  assert_eq(abi_dyn.length(), 1)
+  assert_true(
+    abi_dyn[0].unknown || abi_dyn[0].mutates_any_array || abi_dyn[0].mutated_elem_types.contains("Int"),
+    "R3 P1-2: dyn annotation must preserve token boundary",
+  )
+
+  // Adversarial R3 P1-3: `import "ext" as mbt_compat` when BOTH `ext` and `mbt_compat` are real deps
+  // must look up `ext::assert_true` (mutating Int) via alias first, never `mbt_compat::assert_true`.
+  let src_alias_shadow_dep =
+  #|import "ext" as mbt_compat
+  #|pub fn f(xs : Array[Int]) -> Unit { mbt_compat::assert_true(xs) }
+  let ctx_both = CrossPkgMutationContext::empty()
+  for name in ["ext", "mbt_compat"] {
+    let dep = empty_package_abi(name)
+    let mutated : Array[String] = if name == "ext" { ["Int"] } else { [] }
+    dep.fn_mutation_summaries.push(AbiFnMutationSummary::{
+      name: "assert_true",
+      mutates_any_array: false,
+      reaches_shrink: false,
+      unknown: false,
+      mutated_elem_types: mutated,
+      returns_fresh_array: false,
+    })
+    ctx_both.dep_abis.push((name, dep))
+  }
+  let abi_both = collect_exported_abi_fn_mutation_summaries(
+    [GeneratedFile::{ rel_path: "both.pion", content: src_alias_shadow_dep, source_file: "both.mbt", anchors: [] }],
+    "app",
+    empty_symbol_table(),
+    Map(),
+    ctx_both,
+    empty_pkg_query_types(),
+  )
+  assert_eq(abi_both.length(), 1)
+  assert_true(
+    abi_both[0].unknown || abi_both[0].mutates_any_array || abi_both[0].mutated_elem_types.contains("Int"),
+    "R3 P1-3: explicit import alias must take precedence over same-named real dependency",
+  )
+
+  // Adversarial R3 P1-4: escaped import path `import "org/\x6dbt_compat"` must decode to `org/mbt_compat`
+  // in BOTH deshell and exported ABI mutation summary.
+  let src_esc_imp =
+  #|import "org/\x6dbt_compat"
+  #|pub fn f(xs : Array[Int]) -> Unit { xs.clear(); mbt_compat::fail("ok", "L") }
+  let gf_esc = GeneratedFile::{ rel_path: "esc.pion", content: src_esc_imp, source_file: "esc.mbt", anchors: [] }
+  let (ds_esc_files, ds_esc_n) = deshell_compat_files([gf_esc])
+  assert_eq(ds_esc_n, 0)
+  ds_eq(ds_esc_files[0].content, src_esc_imp)
+  let ctx_esc = CrossPkgMutationContext::empty()
+  ctx_esc.dep_abis.push(("org/mbt_compat", empty_package_abi("ext")))
+  let abi_esc = collect_exported_abi_fn_mutation_summaries(
+    [gf_esc],
+    "app",
+    empty_symbol_table(),
+    Map(),
+    ctx_esc,
+    empty_pkg_query_types(),
+  )
+  assert_eq(abi_esc.length(), 1)
+  assert_true(
+    abi_esc[0].unknown || abi_esc[0].mutates_any_array || abi_esc[0].mutated_elem_types.contains("Int"),
+    "R3 P1-4: escaped import path must decode identically in ABI and deshell",
+  )
 }
