@@ -7960,6 +7960,19 @@ pub extern "C" fn oob_epn(i : Int) -> Int = "oob_epn" {
   xs[0].x
 }
 
+struct W3CHold { mut s : String }
+let W3C_HOLD : W3CHold = W3CHold::{ s: "" }
+
+pub extern "C" fn w3c_hold_one() -> Int = "w3c_hold_one" {
+  W3C_HOLD.s = "sens" + "itivity"
+  W3C_HOLD.s.length()
+}
+
+pub extern "C" fn w3c_clear_hold() -> Int = "w3c_clear_hold" {
+  W3C_HOLD.s = ""
+  W3C_HOLD.s.length()
+}
+
 pub extern "C" fn w3c_ping() -> Int = "w3c_ping" {
   let s = "p" + "ing"
   33 + s.length()
@@ -7991,31 +8004,53 @@ const { pathToFileURL } = require("url");
     console.error("FAIL w3c_arr parity:", rc, JSON.stringify(out), "vs", JSON.stringify(natOut));
     process.exit(1);
   }
-  const mem = instance.exports.memory;
-  const ctlOff = instance.exports.__pion_slab_ctl.value;
   const countNonImmortal = () => {
-    const dv = new DataView(mem.buffer);
-    let live = 0;
-    const freeSet = new Set();
-    for (let cls = 0; cls < 8; cls++) {
-      let p = dv.getUint32(ctlOff + cls * 4, true);
-      while (p !== 0) { freeSet.add(p); p = dv.getUint32(p, true); }
-    }
-    const base = dv.getUint32(ctlOff + 32, true);
-    const bump = dv.getUint32(ctlOff + 36, true);
-    let cur = base;
-    while (cur < bump) {
-      const sz = dv.getUint32(cur + 16, true) + 24;
-      if (sz <= 24 || cur + sz > bump) break;
-      const flags = dv.getUint16(cur + 14, true);
-      const rcLocal = dv.getUint32(cur + 4, true);
-      const rcShared = dv.getUint32(cur + 8, true);
-      if (!freeSet.has(cur) && (flags & 2) === 0 && (rcLocal + rcShared) > 0) live++;
+    const dv = new DataView(instance.exports.memory.buffer);
+    const ctl = instance.exports.__pion_slab_ctl.value >>> 0;
+    const hp = dv.getUint32(ctl + 36, true);
+    const hb = dv.getUint32(ctl + 44, true);
+    let cur = hb, live = 0;
+    while (cur + 8 <= hp) {
+      const sz = dv.getUint32(cur, true);
+      const magic = dv.getUint32(cur + 4, true);
+      if (sz < 16 || cur + sz > hp) {
+        console.error("FAIL w3c_arr heap corrupt at", cur, sz);
+        process.exit(1);
+      }
+      if (magic === 0x50494f4e) {
+        const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+        if ((flags & 2) === 0) live++;
+      }
       cur += sz;
     }
     return live;
   };
   const baseLive = countNonImmortal();
+  // Positive control (both Node & Web runtimes): holding a dynamic String bumps live count by +1, clearing returns to baseLive.
+  if (instance.exports.w3c_hold_one() !== 11) {
+    console.error("FAIL w3c_arr hold_one");
+    process.exit(1);
+  }
+  const heldLive = countNonImmortal();
+  if (instance.exports.w3c_clear_hold() !== 0) {
+    console.error("FAIL w3c_arr clear_hold");
+    process.exit(1);
+  }
+  const releasedLive = countNonImmortal();
+  if (heldLive !== baseLive + 1 || releasedLive !== baseLive) {
+    console.error("FAIL w3c_arr leak counter sensitivity:", { baseLive, heldLive, releasedLive });
+    process.exit(1);
+  }
+  if (typeof rt.mkStr === "function" && typeof rt.rcDec === "function") {
+    const sens = rt.mkStr("sensitivity check");
+    const webHeld = countNonImmortal();
+    rt.rcDec(sens);
+    const webReleased = countNonImmortal();
+    if (webHeld !== baseLive + 1 || webReleased !== baseLive) {
+      console.error("FAIL w3c_arr web mkStr sensitivity:", { baseLive, webHeld, webReleased });
+      process.exit(1);
+    }
+  }
   const p = instance.exports.w3c_probe(20);
   const afterLive = countNonImmortal();
   if (p <= 0 || baseLive !== 0 || afterLive !== 0) {
