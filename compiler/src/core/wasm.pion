@@ -18,6 +18,10 @@ pub let WASM_PROF_CPU : Int = 1
 pub let WASM_PROF_ALLOC : Int = 2
 pub let WASM_PROF_RC : Int = 4
 
+// Wasm32 emission feature flags
+pub let WASM_FLAG_TRAP_PANIC : Int = 1
+pub let WASM_FLAG_PLUGIN_ABI : Int = 2
+
 ///|
 fn wasm_valtype_byte(ty : Int) -> Int {
   if ty == WASM_TY_I32 {
@@ -2412,6 +2416,8 @@ struct WasmModCtx {
   sigs : Array[WasmSig]
   sig_map : Map[String, Int]
   import_names : Array[String]
+  import_mods : Array[String]
+  import_fields : Array[String]
   import_sigs : Array[Int]
   import_ret_tys : Array[Int]
   import_map : Map[String, Int]
@@ -8813,6 +8819,48 @@ fn wasm_build_ptr_free_body(raw_free_idx : Int) -> Array[Int] {
 }
 
 ///|
+/// Canonical Wasm32 Plugin ABI allocator export: `pion_plugin_alloc(size: i32) -> i32`.
+/// Returns 0 for `size <= 0`; otherwise returns a zero-initialized 8-byte-aligned linear-memory
+/// buffer backed by Pion's unified allocator (`pion_ptr_alloc`), trapping on OOM or overflow.
+fn wasm_build_plugin_alloc_body(ptr_alloc_idx : Int) -> Array[Int] {
+  let body : Array[Int] = [0x00]
+  // if (size <= 0) return 0
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x4C) // i32.le_s
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x0F) // return
+  body.push(0x0B)
+  // return i32.wrap_i64(pion_ptr_alloc(i64.extend_i32_s(size)))
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0xAC) // i64.extend_i32_s
+  body.push(0x10); wasm_push_u32(body, ptr_alloc_idx)
+  body.push(0xA7) // i32.wrap_i64
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Canonical Wasm32 Plugin ABI deallocator export: `pion_plugin_free(ptr: i32)`.
+/// No-op on `ptr == 0`; otherwise frees a buffer allocated by `pion_plugin_alloc` or `ptr_alloc`.
+fn wasm_build_plugin_free_body(ptr_free_idx : Int) -> Array[Int] {
+  let body : Array[Int] = [0x00]
+  // if (ptr == 0) return
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x45) // i32.eqz
+  body.push(0x04); body.push(0x40)
+  body.push(0x0F) // return
+  body.push(0x0B)
+  // pion_ptr_free(i64.extend_i32_u(ptr))
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0xAD) // i64.extend_i32_u
+  body.push(0x10); wasm_push_u32(body, ptr_free_idx)
+  body.push(0x0B)
+  body
+}
+
+///|
 /// Pure-Wasm `pion_rc_freeze(obj: i64)` / `pion_rc_immortalize(obj: i64)` matching `pion_rt.c`,
 /// including recursive traversal of `TAG_ARRAY` (standard + flat RC-bitmask) and `TAG_MAP`.
 fn wasm_build_rc_mark_body(self_idx : Int, is_immortal : Bool) -> Array[Int] {
@@ -14730,10 +14778,27 @@ pub fn emit_wasm_from_ssa_prof(
   emit_names : Bool,
   prof_mask : Int,
 ) -> Bytes {
-  emit_wasm_from_ssa_units_prof(
+  emit_wasm_from_ssa_units_prof_flags(
     [ssa],
     emit_names,
     prof_mask,
+    0,
+    fn(_s : String) -> Unit { () },
+  )
+}
+
+///|
+pub fn emit_wasm_from_ssa_prof_flags(
+  ssa : String,
+  emit_names : Bool,
+  prof_mask : Int,
+  wasm_flags : Int,
+) -> Bytes {
+  emit_wasm_from_ssa_units_prof_flags(
+    [ssa],
+    emit_names,
+    prof_mask,
+    wasm_flags,
     fn(_s : String) -> Unit { () },
   )
 }
@@ -16751,6 +16816,191 @@ struct WasmBuiltinUses {
   mut w2_memcpy : Bool
   mut w2_slab_ctl_ptr : Bool
   mut w2_map_find : Bool
+  mut trap_panic : Bool
+  mut trap_panic_oob : Bool
+  mut trap_debug_assert : Bool
+}
+
+///|
+struct WasmCustomImport {
+  mod_name : String
+  field_name : String
+  param_tys : Array[Int]
+  ret_ty : Int
+}
+
+///|
+fn wasm_hex_digit_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+///|
+fn wasm_parse_json_str_at(s : String, pos : Int, end : Int) -> (Bool, String, Int) {
+  if pos >= end || str_code_at(s, pos) != 34 {
+    return (false, "", pos)
+  }
+  let sb = StringBuilder()
+  let mut i = pos + 1
+  let mut seg_start = i
+  while i < end {
+    let c = str_code_at(s, i)
+    if c == 34 {
+      if i > seg_start {
+        sb_write_range(sb, s, seg_start, i)
+      }
+      return (true, sb.to_string(), i + 1)
+    }
+    if c == 92 {
+      if i > seg_start {
+        sb_write_range(sb, s, seg_start, i)
+      }
+      if i + 1 >= end {
+        return (false, "", i)
+      }
+      let nx = str_code_at(s, i + 1)
+      if nx == 34 {
+        sb.write_char('"')
+        i = i + 2
+      } else if nx == 92 {
+        sb.write_char('\\')
+        i = i + 2
+      } else if nx == 47 {
+        sb.write_char('/')
+        i = i + 2
+      } else if nx == 110 {
+        sb.write_char('\n')
+        i = i + 2
+      } else if nx == 114 {
+        sb.write_char('\r')
+        i = i + 2
+      } else if nx == 116 {
+        sb.write_char('\t')
+        i = i + 2
+      } else if nx == 98 {
+        sb.write_char((8).unsafe_to_char())
+        i = i + 2
+      } else if nx == 102 {
+        sb.write_char((12).unsafe_to_char())
+        i = i + 2
+      } else if nx == 117 && i + 5 < end {
+        let d0 = wasm_hex_digit_val(str_code_at(s, i + 2))
+        let d1 = wasm_hex_digit_val(str_code_at(s, i + 3))
+        let d2 = wasm_hex_digit_val(str_code_at(s, i + 4))
+        let d3 = wasm_hex_digit_val(str_code_at(s, i + 5))
+        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+          return (false, "", i)
+        }
+        sb.write_char(((d0 << 12) | (d1 << 8) | (d2 << 4) | d3).unsafe_to_char())
+        i = i + 6
+      } else {
+        return (false, "", i)
+      }
+      seg_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  (false, "", end)
+}
+
+///|
+/// Scans all QBE SSA units for `# pion_wasm_import $<sym> "<mod>" "<name>" (<params>) -> <ret>`
+/// directives emitted by `qbe.pion` for `#wasm_import` declarations.
+fn wasm_parse_custom_imports(units : Array[String]) -> Map[String, WasmCustomImport] {
+  let out : Map[String, WasmCustomImport] = Map([])
+  let mut ui = 0
+  while ui < units.length() {
+    let ssa = units[ui]
+    let n = ssa.length()
+    let mut pos = 0
+    while pos < n {
+      let mut eol = pos
+      while eol < n && str_code_at(ssa, eol) != 10 {
+        eol = eol + 1
+      }
+      let next_pos = if eol < n { eol + 1 } else { n }
+      let la = wasm_skip_ws_range(ssa, pos, eol)
+      let lb = wasm_rtrim_ws_range(ssa, la, eol)
+      if wasm_starts_with_at(ssa, la, lb, "# pion_wasm_import $") {
+        let sym_a = la + 20
+        let mut sym_b = sym_a
+        while sym_b < lb && wasm_is_qbe_ident_char(str_code_at(ssa, sym_b)) {
+          sym_b = sym_b + 1
+        }
+        if sym_b > sym_a {
+          let sym = slice_str(ssa, sym_a, sym_b)
+          let p1 = wasm_skip_ws_range(ssa, sym_b, lb)
+          let (ok1, mod_name, p2) = wasm_parse_json_str_at(ssa, p1, lb)
+          let p3 = wasm_skip_ws_range(ssa, p2, lb)
+          let (ok2, field_name, p4) = wasm_parse_json_str_at(ssa, p3, lb)
+          if ok1 && ok2 && mod_name.length() > 0 && field_name.length() > 0 {
+            let ptys : Array[Int] = []
+            let mut rty = WASM_TY_VOID
+            let lp = wasm_find_char_range(ssa, 40, p4, lb)
+            let rp = if lp >= 0 { wasm_find_char_range(ssa, 41, lp + 1, lb) } else { -1 }
+            if lp >= 0 && rp > lp {
+              let mut q = lp + 1
+              while q < rp {
+                let qa = wasm_skip_ws_range(ssa, q, rp)
+                let comma = wasm_find_char_range(ssa, 44, qa, rp)
+                let qb = wasm_rtrim_ws_range(ssa, qa, if comma >= 0 { comma } else { rp })
+                if qb > qa {
+                  ptys.push(wasm_parse_qbe_ty_span(ssa, qa, qb))
+                }
+                q = if comma >= 0 { comma + 1 } else { rp }
+              }
+              let arrow = wasm_find_char_range(ssa, 62, rp + 1, lb)
+              if arrow >= 0 {
+                let ra = wasm_skip_ws_range(ssa, arrow + 1, lb)
+                let rb = wasm_rtrim_ws_range(ssa, ra, lb)
+                if rb > ra && !(rb == ra + 1 && str_code_at(ssa, ra) == 118) {
+                  rty = wasm_parse_qbe_ty_span(ssa, ra, rb)
+                }
+              }
+            }
+            match out.get(sym) {
+              Some(prev) =>
+                if prev.mod_name != mod_name || prev.field_name != field_name {
+                  abort(
+                    "conflicting #wasm_import bindings for $" +
+                    sym +
+                    ": " +
+                    prev.mod_name +
+                    "." +
+                    prev.field_name +
+                    " vs " +
+                    mod_name +
+                    "." +
+                    field_name,
+                  )
+                }
+              None =>
+                out.set(
+                  sym,
+                  WasmCustomImport::{
+                    mod_name: mod_name,
+                    field_name: field_name,
+                    param_tys: ptys,
+                    ret_ty: rty,
+                  },
+                )
+            }
+          }
+        }
+      }
+      pos = next_pos
+    }
+    ui = ui + 1
+  }
+  out
 }
 
 ///|
@@ -16760,11 +17010,35 @@ fn wasm_record_ext_call_sym(
   dst_ty : Int,
   prof_rc : Bool,
   prof_alloc : Bool,
+  trap_panic : Bool,
+  plugin_abi : Bool,
+  custom_imports : Map[String, WasmCustomImport],
   imp_order : Array[String],
   imp_param_tys : Map[String, Array[Int]],
   imp_ret_ty : Map[String, Int],
   u : WasmBuiltinUses,
 ) -> Unit {
+  if custom_imports.contains(sym) {
+    wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, arg_tys, dst_ty)
+    return
+  }
+  if plugin_abi && (sym == "pion_plugin_alloc" || sym == "pion_plugin_free") {
+    return
+  }
+  if trap_panic {
+    if sym == "pion_panic" {
+      u.trap_panic = true
+      return
+    }
+    if sym == "pion_panic_oob" {
+      u.trap_panic_oob = true
+      return
+    }
+    if sym == "pion_debug_assert" {
+      u.trap_debug_assert = true
+      return
+    }
+  }
   let (math_op, math_ty) = wasm_native_float_math_op(sym)
   if math_op != 0 && arg_tys.length() == 1 && arg_tys[0] == math_ty && dst_ty == math_ty {
     return
@@ -16997,6 +17271,7 @@ fn wasm_record_ext_call_sym(
     } else if sym == "pion_bytes_new" {
       if !prof_alloc {
         u.bytes_new = true
+        if trap_panic { skip_imp = true }
       }
     } else if sym == "pion_str_split" {
       if !prof_alloc {
@@ -17055,6 +17330,9 @@ fn wasm_scan_func_imports_and_addrs(
   internal_def_set : Map[String, Int],
   prof_rc : Bool,
   prof_alloc : Bool,
+  trap_panic : Bool,
+  plugin_abi : Bool,
+  custom_imports : Map[String, WasmCustomImport],
   imp_order : Array[String],
   imp_param_tys : Map[String, Array[Int]],
   imp_ret_ty : Map[String, Int],
@@ -17086,6 +17364,9 @@ fn wasm_scan_func_imports_and_addrs(
                 inst.dst_ty,
                 prof_rc,
                 prof_alloc,
+                trap_panic,
+                plugin_abi,
+                custom_imports,
                 imp_order,
                 imp_param_tys,
                 imp_ret_ty,
@@ -17127,6 +17408,9 @@ fn wasm_scan_span_imports_and_addrs(
   internal_def_set : Map[String, Int],
   prof_rc : Bool,
   prof_alloc : Bool,
+  trap_panic : Bool,
+  plugin_abi : Bool,
+  custom_imports : Map[String, WasmCustomImport],
   imp_order : Array[String],
   imp_param_tys : Map[String, Array[Int]],
   imp_ret_ty : Map[String, Int],
@@ -17223,6 +17507,9 @@ fn wasm_scan_span_imports_and_addrs(
                       call_dst_ty,
                       prof_rc,
                       prof_alloc,
+                      trap_panic,
+                      plugin_abi,
+                      custom_imports,
                       imp_order,
                       imp_param_tys,
                       imp_ret_ty,
@@ -17285,10 +17572,24 @@ pub fn emit_wasm_from_ssa_units_prof(
   prof_mask : Int,
   on_stage : (String) -> Unit,
 ) -> Bytes {
+  emit_wasm_from_ssa_units_prof_flags(units, emit_names, prof_mask, 0, on_stage)
+}
+
+///|
+pub fn emit_wasm_from_ssa_units_prof_flags(
+  units : Array[String],
+  emit_names : Bool,
+  prof_mask : Int,
+  wasm_flags : Int,
+  on_stage : (String) -> Unit,
+) -> Bytes {
   let effective_emit_names = emit_names || prof_mask != 0
   let prof_alloc = (prof_mask & WASM_PROF_ALLOC) != 0
   let prof_rc = (prof_mask & WASM_PROF_RC) != 0
+  let trap_panic = (wasm_flags & WASM_FLAG_TRAP_PANIC) != 0
+  let plugin_abi = (wasm_flags & WASM_FLAG_PLUGIN_ABI) != 0
   let mut safe_units = wasm_disambiguate_unit_locals(units)
+  let custom_imports = wasm_parse_custom_imports(safe_units)
   on_stage("disambiguate(units=" + safe_units.length().to_string() + ")")
   let mut idx_live = wasm_index_live_units(safe_units, on_stage)
   let stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage)
@@ -17383,6 +17684,8 @@ pub fn emit_wasm_from_ssa_units_prof(
     sigs: [],
     sig_map: Map([]),
     import_names: [],
+    import_mods: [],
+    import_fields: [],
     import_sigs: [],
     import_ret_tys: [],
     import_map: Map([]),
@@ -17525,6 +17828,9 @@ pub fn emit_wasm_from_ssa_units_prof(
     w2_memcpy: false,
     w2_slab_ctl_ptr: false,
     w2_map_find: false,
+    trap_panic: false,
+    trap_panic_oob: false,
+    trap_debug_assert: false,
   }
   let ind_call_arg_tys : Array[Array[Int]] = []
   let ind_call_dst_tys : Array[Int] = []
@@ -17539,6 +17845,9 @@ pub fn emit_wasm_from_ssa_units_prof(
         internal_def_set,
         prof_rc,
         prof_alloc,
+        trap_panic,
+        plugin_abi,
+        custom_imports,
         imp_order,
         imp_param_tys,
         imp_ret_ty,
@@ -17556,6 +17865,9 @@ pub fn emit_wasm_from_ssa_units_prof(
             internal_def_set,
             prof_rc,
             prof_alloc,
+            trap_panic,
+            plugin_abi,
+            custom_imports,
             imp_order,
             imp_param_tys,
             imp_ret_ty,
@@ -17576,6 +17888,9 @@ pub fn emit_wasm_from_ssa_units_prof(
             internal_def_set,
             prof_rc,
             prof_alloc,
+            trap_panic,
+            plugin_abi,
+            custom_imports,
             imp_order,
             imp_param_tys,
             imp_ret_ty,
@@ -17629,57 +17944,78 @@ pub fn emit_wasm_from_ssa_units_prof(
     let sym = addr_taken_syms[am_i]
     match internal_def_set.get(sym) {
       Some(_) => ()
-      None => {
-        let (mop, mty) = wasm_native_float_math_op(sym)
-        if mop != 0 {
-          if !ctx.native_math_wrappers.contains(sym) {
-            ctx.native_math_wrappers.set(sym, true)
-            native_math_wrap_names.push(sym)
-            native_math_wrap_ops.push(mop)
-            native_math_wrap_tys.push(mty)
-          }
-        } else if sym == "round" {
-          u.math_round = true
-        } else if sym == "roundf" {
-          u.math_roundf = true
-        } else if sym == "fflush" {
-          u.fflush = true
-        } else if sym == "pion_cur_tid" {
-          u.cur_tid = true
-        } else if sym == "pion_rc_freeze" {
-          u.rc_freeze = true
-        } else if sym == "pion_rc_immortalize" {
-          u.rc_immortalize = true
-        } else if sym == "pion_ptr_alloc" {
-          if !prof_alloc { u.ptr_alloc = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64], WASM_TY_I64) }
-        } else if sym == "pion_ptr_free" {
-          if !prof_alloc { u.ptr_free = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64], WASM_TY_VOID) }
-        } else if sym == "pion_arr_new" {
-          if !prof_alloc { u.arr_new = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I32], WASM_TY_I64) }
-        } else if sym == "pion_arr_push" {
-          if !prof_alloc { u.arr_push = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
-        } else if sym == "pion_arr_push_owned" {
-          if !prof_alloc { u.arr_push_owned = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
-        } else if sym == "pion_map_set" {
-          if !prof_alloc && !prof_rc { u.map_set = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
-        } else if sym == "pion_strbuf_push_byte" {
-          u.strbuf_push_byte = true
-        } else if sym == "pion_strbuf_push_char" {
-          u.strbuf_push_char = true
-        } else if sym == "pion_strbuf_push_str" {
-          u.strbuf_push_str = true
-        } else if sym == "pion_strbuf_push_slice" {
-          u.strbuf_push_slice = true
-        } else if sym == "pion_strbuf_push_int" {
-          u.strbuf_push_int = true
-        } else if sym == "pion_strbuf_push_buf" {
-          u.strbuf_push_buf = true
-        } else if sym == "pion_str_concat_n" {
-          if !prof_alloc { u.str_concat_n = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_I64) }
-        } else if sym == "pion_str_split" {
-          if !prof_alloc { u.str_split = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_I64) }
+      None =>
+        match custom_imports.get(sym) {
+          Some(ci) =>
+            wasm_add_import(
+              imp_order,
+              imp_param_tys,
+              imp_ret_ty,
+              sym,
+              ci.param_tys,
+              ci.ret_ty,
+            )
+          None =>
+            if plugin_abi && (sym == "pion_plugin_alloc" || sym == "pion_plugin_free") {
+              ()
+            } else if trap_panic && sym == "pion_panic" {
+              u.trap_panic = true
+            } else if trap_panic && sym == "pion_panic_oob" {
+              u.trap_panic_oob = true
+            } else if trap_panic && sym == "pion_debug_assert" {
+              u.trap_debug_assert = true
+            } else {
+              let (mop, mty) = wasm_native_float_math_op(sym)
+              if mop != 0 {
+                if !ctx.native_math_wrappers.contains(sym) {
+                  ctx.native_math_wrappers.set(sym, true)
+                  native_math_wrap_names.push(sym)
+                  native_math_wrap_ops.push(mop)
+                  native_math_wrap_tys.push(mty)
+                }
+              } else if sym == "round" {
+                u.math_round = true
+              } else if sym == "roundf" {
+                u.math_roundf = true
+              } else if sym == "fflush" {
+                u.fflush = true
+              } else if sym == "pion_cur_tid" {
+                u.cur_tid = true
+              } else if sym == "pion_rc_freeze" {
+                u.rc_freeze = true
+              } else if sym == "pion_rc_immortalize" {
+                u.rc_immortalize = true
+              } else if sym == "pion_ptr_alloc" {
+                if !prof_alloc { u.ptr_alloc = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64], WASM_TY_I64) }
+              } else if sym == "pion_ptr_free" {
+                if !prof_alloc { u.ptr_free = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64], WASM_TY_VOID) }
+              } else if sym == "pion_arr_new" {
+                if !prof_alloc { u.arr_new = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I32], WASM_TY_I64) }
+              } else if sym == "pion_arr_push" {
+                if !prof_alloc { u.arr_push = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
+              } else if sym == "pion_arr_push_owned" {
+                if !prof_alloc { u.arr_push_owned = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
+              } else if sym == "pion_map_set" {
+                if !prof_alloc && !prof_rc { u.map_set = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID) }
+              } else if sym == "pion_strbuf_push_byte" {
+                u.strbuf_push_byte = true
+              } else if sym == "pion_strbuf_push_char" {
+                u.strbuf_push_char = true
+              } else if sym == "pion_strbuf_push_str" {
+                u.strbuf_push_str = true
+              } else if sym == "pion_strbuf_push_slice" {
+                u.strbuf_push_slice = true
+              } else if sym == "pion_strbuf_push_int" {
+                u.strbuf_push_int = true
+              } else if sym == "pion_strbuf_push_buf" {
+                u.strbuf_push_buf = true
+              } else if sym == "pion_str_concat_n" {
+                if !prof_alloc { u.str_concat_n = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_I64) }
+              } else if sym == "pion_str_split" {
+                if !prof_alloc { u.str_split = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, sym, [WASM_TY_I64, WASM_TY_I64], WASM_TY_I64) }
+              }
+            }
         }
-      }
     }
     am_i = am_i + 1
   }
@@ -17732,7 +18068,7 @@ pub fn emit_wasm_from_ssa_units_prof(
     ci = 0
     while ci < w2_cands.length() {
       let sym = w2_cands[ci]
-      if !w2_injected.contains(sym) && !internal_def_set.contains(sym) {
+      if !w2_injected.contains(sym) && !internal_def_set.contains(sym) && !custom_imports.contains(sym) {
         let tmpl = wasm_rt_ssa_template(sym)
         if tmpl.length() > 0 {
           w2_injected.set(sym, true)
@@ -17757,6 +18093,9 @@ pub fn emit_wasm_from_ssa_units_prof(
                 internal_def_set,
                 prof_rc,
                 prof_alloc,
+                trap_panic,
+                plugin_abi,
+                custom_imports,
                 imp_order,
                 imp_param_tys,
                 imp_ret_ty,
@@ -17803,7 +18142,7 @@ pub fn emit_wasm_from_ssa_units_prof(
     let mut ai_w2 = 0
     while ai_w2 < addr_taken_syms.length() {
       let sym = addr_taken_syms[ai_w2]
-      if !internal_def_set.contains(sym) && !sym.starts_with("__pion_rtw2_") {
+      if !internal_def_set.contains(sym) && !custom_imports.contains(sym) && !sym.starts_with("__pion_rtw2_") {
         let tmpl = wasm_rt_ssa_template(sym)
         if tmpl.length() > 0 {
           let parsed_w2 = wasm_parse_ssa(tmpl)
@@ -17879,8 +18218,8 @@ pub fn emit_wasm_from_ssa_units_prof(
   let uses_bb_l = u.bb_l
   let uses_bb_s = u.bb_s
   let uses_bb_d = u.bb_d
-  let uses_ptr_alloc = u.ptr_alloc
-  let uses_ptr_free = u.ptr_free
+  let mut uses_ptr_alloc = u.ptr_alloc
+  let mut uses_ptr_free = u.ptr_free
   let uses_rc_freeze = u.rc_freeze
   let uses_rc_immortalize = u.rc_immortalize
   let uses_cur_tid = u.cur_tid
@@ -17892,6 +18231,39 @@ pub fn emit_wasm_from_ssa_units_prof(
   let uses_w2_memcpy = u.w2_memcpy
   let uses_w2_slab_ctl_ptr = u.w2_slab_ctl_ptr
   let uses_w2_map_find = u.w2_map_find
+  let uses_trap_panic = u.trap_panic
+  let mut uses_trap_panic_oob = u.trap_panic_oob
+  let uses_trap_debug_assert = u.trap_debug_assert
+  let emit_plugin_alloc = plugin_abi && !internal_def_set.contains("pion_plugin_alloc")
+  let emit_plugin_free = plugin_abi && !internal_def_set.contains("pion_plugin_free")
+  if emit_plugin_alloc && !internal_def_set.contains("pion_ptr_alloc") {
+    if !prof_alloc {
+      uses_ptr_alloc = true
+    } else {
+      wasm_add_import(
+        imp_order,
+        imp_param_tys,
+        imp_ret_ty,
+        "pion_ptr_alloc",
+        [WASM_TY_I64],
+        WASM_TY_I64,
+      )
+    }
+  }
+  if emit_plugin_free && !internal_def_set.contains("pion_ptr_free") {
+    if !prof_alloc {
+      uses_ptr_free = true
+    } else {
+      wasm_add_import(
+        imp_order,
+        imp_param_tys,
+        imp_ret_ty,
+        "pion_ptr_free",
+        [WASM_TY_I64],
+        WASM_TY_VOID,
+      )
+    }
+  }
 
   // Dependency propagation for pure-Wasm String, HashMap, Array & StringBuilder fast paths
   let uses_map_find = uses_map_has || uses_map_get || uses_w2_map_find
@@ -17952,7 +18324,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   if uses_bytes_slice || uses_str_to_bytes || uses_strbuf_to_bytes || uses_strbuf_take_bytes {
     uses_bytes_new = true
-    if !use_w2_ssa {
+    if !use_w2_ssa && !(trap_panic && !prof_alloc) {
       wasm_add_import(
         imp_order,
         imp_param_tys,
@@ -17964,14 +18336,18 @@ pub fn emit_wasm_from_ssa_units_prof(
     }
   }
   if uses_arr_set || uses_arr_pop {
-    wasm_add_import(
-      imp_order,
-      imp_param_tys,
-      imp_ret_ty,
-      "pion_panic_oob",
-      [WASM_TY_I64, WASM_TY_I64],
-      WASM_TY_VOID,
-    )
+    if trap_panic && !internal_def_set.contains("pion_panic_oob") && !custom_imports.contains("pion_panic_oob") {
+      uses_trap_panic_oob = true
+    } else if !internal_def_set.contains("pion_panic_oob") {
+      wasm_add_import(
+        imp_order,
+        imp_param_tys,
+        imp_ret_ty,
+        "pion_panic_oob",
+        [WASM_TY_I64, WASM_TY_I64],
+        WASM_TY_VOID,
+      )
+    }
   }
   if uses_map_keys {
     uses_arr_new = true
@@ -18051,8 +18427,21 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
   }
 
+  let mut has_pion_rt_imp = false
+  let mut hri = 0
+  while hri < imp_order.length() {
+    let rmod = match custom_imports.get(imp_order[hri]) {
+      Some(ci) => ci.mod_name
+      None => "pion_rt"
+    }
+    if rmod == "pion_rt" {
+      has_pion_rt_imp = true
+      break
+    }
+    hri = hri + 1
+  }
   let mut abi_imp_idx : Int = -1
-  if imp_order.length() > 0 {
+  if has_pion_rt_imp {
     let abi_imp_sym = "__pion_rt_abi_v" + WASM_RT_ABI_VERSION.to_string()
     match imp_param_tys.get(abi_imp_sym) {
       None => {
@@ -18077,9 +18466,15 @@ pub fn emit_wasm_from_ssa_units_prof(
       Some(r) => r
       None => WASM_TY_VOID
     }
+    let (imod, ifield) = match custom_imports.get(sym) {
+      Some(ci) => (ci.mod_name, ci.field_name)
+      None => ("pion_rt", sym)
+    }
     let sidx = wasm_intern_sig(ctx, ptys, rty)
     ctx.import_map.set(sym, imi)
     ctx.import_names.push(sym)
+    ctx.import_mods.push(imod)
+    ctx.import_fields.push(ifield)
     ctx.import_sigs.push(sidx)
     ctx.import_ret_tys.push(rty)
     imi = imi + 1
@@ -18103,7 +18498,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   let needs_raw_alloc = uses_alloc || uses_alloc_uninit || uses_ptr_alloc || uses_arr_new || uses_bytes_new || uses_w2_raw_alloc
   let needs_raw_free = (uses_rc_dec && emit_rc_dec_slow_internal) || uses_ptr_free || uses_w2_raw_free
   let needs_wasm_defer_glob = uses_rc_dec && emit_rc_dec_slow_internal
-  let needs_slab_init = needs_raw_alloc || needs_raw_free || uses_rc_dec || uses_wymix || uses_w2_slab_ctl_ptr
+  let needs_slab_init = needs_raw_alloc || needs_raw_free || uses_rc_dec || uses_wymix || uses_w2_slab_ctl_ptr || plugin_abi
   let mut next_glob_idx = if prof_mask != 0 { 5 } else { 4 }
   let g_wasm_defer_idx = if needs_wasm_defer_glob {
     let gi = next_glob_idx
@@ -18743,6 +19138,45 @@ pub fn emit_wasm_from_ssa_units_prof(
     def_func_names.push(sym)
     nmwi = nmwi + 1
   }
+  if uses_trap_panic {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_panic", idx)
+    ctx.internal_ret_tys.set("pion_panic", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("pion_panic")
+  }
+  if uses_trap_panic_oob {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_panic_oob", idx)
+    ctx.internal_ret_tys.set("pion_panic_oob", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("pion_panic_oob")
+  }
+  if uses_trap_debug_assert {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_debug_assert", idx)
+    ctx.internal_ret_tys.set("pion_debug_assert", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32, WASM_TY_I64, WASM_TY_I64, WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("pion_debug_assert")
+  }
+  let mut plugin_alloc_internal_idx = -1
+  if emit_plugin_alloc {
+    let idx = num_imports + internal_sig_idxs.length()
+    plugin_alloc_internal_idx = idx
+    ctx.internal_map.set("pion_plugin_alloc", idx)
+    ctx.internal_ret_tys.set("pion_plugin_alloc", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_I32))
+    def_func_names.push("pion_plugin_alloc")
+  }
+  let mut plugin_free_internal_idx = -1
+  if emit_plugin_free {
+    let idx = num_imports + internal_sig_idxs.length()
+    plugin_free_internal_idx = idx
+    ctx.internal_map.set("pion_plugin_free", idx)
+    ctx.internal_ret_tys.set("pion_plugin_free", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("pion_plugin_free")
+  }
   let need_wasm_start_fn = use_packed_strs || needs_slab_init
   let mut packed_start_fn_idx = -1
   if need_wasm_start_fn {
@@ -19003,9 +19437,13 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
   }
   if uses_arr_set {
-    let panic_oob_idx = match ctx.import_map.get("pion_panic_oob") {
+    let panic_oob_idx = match ctx.internal_map.get("pion_panic_oob") {
       Some(k) => k
-      None => 0
+      None =>
+        match ctx.import_map.get("pion_panic_oob") {
+          Some(k) => k
+          None => 0
+        }
     }
     code_bodies.push(
       wasm_build_arr_set_body(
@@ -19016,9 +19454,13 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
   }
   if uses_arr_pop {
-    let panic_oob_idx = match ctx.import_map.get("pion_panic_oob") {
+    let panic_oob_idx = match ctx.internal_map.get("pion_panic_oob") {
       Some(k) => k
-      None => 0
+      None =>
+        match ctx.import_map.get("pion_panic_oob") {
+          Some(k) => k
+          None => 0
+        }
     }
     code_bodies.push(wasm_build_arr_pop_body(panic_oob_idx))
   }
@@ -19026,9 +19468,13 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_arr_clear_body(rc_dec_call_idx))
   }
   if uses_bytes_new {
-    let bytes_new_imp_idx = match ctx.import_map.get("pion_bytes_new") {
-      Some(k) => k
-      None => -1
+    let bytes_new_imp_idx = if trap_panic && !prof_alloc {
+      -1
+    } else {
+      match ctx.import_map.get("pion_bytes_new") {
+        Some(k) => k
+        None => -1
+      }
     }
     code_bodies.push(
       wasm_build_bytes_new_body(alloc_uninit_internal_idx, raw_alloc_internal_idx, bytes_new_imp_idx),
@@ -19257,6 +19703,37 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push([0x00, 0x20, 0x00, native_math_wrap_ops[nmwi], 0x0B])
     nmwi = nmwi + 1
   }
+  if uses_trap_panic {
+    code_bodies.push([0x00, 0x00, 0x0B])
+  }
+  if uses_trap_panic_oob {
+    code_bodies.push([0x00, 0x00, 0x0B])
+  }
+  if uses_trap_debug_assert {
+    code_bodies.push([0x00, 0x20, 0x00, 0x45, 0x04, 0x40, 0x00, 0x0B, 0x0B])
+  }
+  if emit_plugin_alloc {
+    let pa_idx = match ctx.internal_map.get("pion_ptr_alloc") {
+      Some(k) => k
+      None =>
+        match ctx.import_map.get("pion_ptr_alloc") {
+          Some(k) => k
+          None => 0
+        }
+    }
+    code_bodies.push(wasm_build_plugin_alloc_body(pa_idx))
+  }
+  if emit_plugin_free {
+    let pf_idx = match ctx.internal_map.get("pion_ptr_free") {
+      Some(k) => k
+      None =>
+        match ctx.import_map.get("pion_ptr_free") {
+          Some(k) => k
+          None => 0
+        }
+    }
+    code_bodies.push(wasm_build_plugin_free_body(pf_idx))
+  }
   if need_wasm_start_fn {
     code_bodies.push(
       wasm_build_start_body(
@@ -19386,8 +19863,8 @@ pub fn emit_wasm_from_ssa_units_prof(
     wasm_push_u32(sec_imp, ctx.import_names.length())
     imi = 0
     while imi < ctx.import_names.length() {
-      wasm_push_str(sec_imp, "pion_rt")
-      wasm_push_str(sec_imp, ctx.import_names[imi])
+      wasm_push_str(sec_imp, ctx.import_mods[imi])
+      wasm_push_str(sec_imp, ctx.import_fields[imi])
       sec_imp.push(0x00) // func import
       wasm_push_u32(sec_imp, ctx.import_sigs[imi])
       imi = imi + 1
@@ -19479,6 +19956,16 @@ pub fn emit_wasm_from_ssa_units_prof(
     exp_names.push("__pion_prof_build_modes")
     exp_kinds.push(0x03)
     exp_idxs.push(4)
+  }
+  if plugin_alloc_internal_idx >= 0 {
+    exp_names.push("pion_plugin_alloc")
+    exp_kinds.push(0x00)
+    exp_idxs.push(plugin_alloc_internal_idx)
+  }
+  if plugin_free_internal_idx >= 0 {
+    exp_names.push("pion_plugin_free")
+    exp_kinds.push(0x00)
+    exp_idxs.push(plugin_free_internal_idx)
   }
   let has_explicit_roots = stream.has_explicit_roots
   fi = 0
