@@ -11671,8 +11671,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       topo_dep_names,
       true,
       "wasm32",
-      "main",
-      false,
+      entry_symbol,
+      no_main,
       j2_mask,
       want_syms,
     )
@@ -12519,6 +12519,13 @@ fn drv_ws_run_dag_ex(
       u = u + 1
     }
     drv_append_dep_alias_sigs(upstream_sigs, node)
+    if is_entry {
+      if no_main {
+        upstream_sigs.push("__pion_entry__:no_main")
+      } else if entry_symbol.length() > 0 && entry_symbol != "main" {
+        upstream_sigs.push("__pion_entry__:" + entry_symbol)
+      }
+    }
     let target_key = if is_wasm {
       let t_topo_names = trans.topo_names[idx]
       if is_entry {
@@ -12529,13 +12536,6 @@ fn drv_ws_run_dag_ex(
         "wasm32"
       }
     } else {
-      if is_entry {
-        if no_main {
-          upstream_sigs.push("__pion_entry__:no_main")
-        } else if entry_symbol.length() > 0 && entry_symbol != "main" {
-          upstream_sigs.push("__pion_entry__:" + entry_symbol)
-        }
-      }
       if no_inline_rc {
         upstream_sigs.push("__pion_no_inline_rc__:1")
       }
@@ -12810,8 +12810,8 @@ fn drv_ws_run_dag_ex(
         trans.topo_names[idx],
         true,
         "wasm32",
-        "main",
-        false,
+        entry_symbol,
+        no_main,
         j2_mask,
         emit_syms,
       )
@@ -14719,11 +14719,15 @@ fn drv_build_wasm_targets(
   out_bin_arg : String,
   jobs : Int,
   wasm_names : Bool,
+  entry_symbol : String,
+  no_main : Bool,
+  wasm_flags : Int,
   web_rt_dst : String,
   locked : Bool,
   offline : Bool,
   prof_mask : Int,
 ) -> Result[String, String] {
+  let effective_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
   let effective_wasm_names = wasm_names || prof_mask != 0
   let cache_dir = drv_resolve_cache_dir(world)
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
@@ -14800,8 +14804,8 @@ fn drv_build_wasm_targets(
           release,
           true,
           "wasm32",
-          "main",
-          false,
+          effective_entry,
+          no_main,
           wasm_fp,
           jobs,
           trace_cas,
@@ -14849,6 +14853,8 @@ fn drv_build_wasm_targets(
           (if release { "rel" } else { "dbg" }) +
           "|" +
           (if effective_wasm_names { "names" } else { "nonames" }) +
+          (if no_main { "|nomain" } else if effective_entry != "main" { "|entry:" + effective_entry } else { "" }) +
+          (if wasm_flags != 0 { "|wflags:" + wasm_flags.to_string() } else { "" }) +
           (if prof_mask != 0 {
             "|prof:" + prof_mask.to_string() + "|roots:" + sha256_hex(wasm_roots_sb.to_string())
           } else {
@@ -14995,14 +15001,21 @@ fn drv_build_wasm_targets(
           merged_wasm_syms = msb.to_string()
         }
         let t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
-        let mut wasm_bytes = if trace_time {
-          emit_wasm_from_ssa_units_prof(emit_ssas, effective_wasm_names, prof_mask, fn(label : String) -> Unit {
+        let wasm_res = if trace_time {
+          emit_wasm_from_ssa_units_prof_flags_checked(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
             let now = clock_now_ms(world)
             io_eprintln(world, "[wasm-time] " + label + "=" + (now - t_stage[0]).to_string() + "ms")
             t_stage[0] = now
           })
         } else {
-          emit_wasm_from_ssa_units_prof(emit_ssas, effective_wasm_names, prof_mask, fn(_s : String) -> Unit { () })
+          emit_wasm_from_ssa_units_prof_flags_checked(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () })
+        }
+        let mut wasm_bytes = match wasm_res {
+          Ok(b) => b
+          Err(msg) => {
+            drv_cas_pin_close(world, pin)
+            return Err(msg)
+          }
         }
         pkg_ssas.clear()
         emit_ssas = []
@@ -15123,8 +15136,8 @@ fn drv_build_wasm_targets(
       loaded.sources,
       release,
       true,
-      "main",
-      false,
+      effective_entry,
+      no_main,
       drv_j2_disable_mask(world),
       emit_syms=prof_mask != 0,
     ) {
@@ -15142,7 +15155,10 @@ fn drv_build_wasm_targets(
     }
   }
 
-  let wasm_bytes = emit_wasm_from_ssa_prof(all_ssa, effective_wasm_names, prof_mask)
+  let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }) {
+    Ok(b) => b
+    Err(msg) => return Err(msg)
+  }
   // Include the compiler fingerprint (`wasm_fp`) alongside `wopt_tag` so upgrading
   // the Wasm32 backend never collides with cached single-file `.wasm` outputs even
   // when `PION_NO_WASM_OPT=1` and the QBE SSA text is unchanged.
@@ -15152,6 +15168,7 @@ fn drv_build_wasm_targets(
       wasm_fp +
       "|" +
       (if effective_wasm_names { "names|" } else { "" }) +
+      (if wasm_flags != 0 { "wflags:" + wasm_flags.to_string() + "|" } else { "" }) +
       (if prof_mask != 0 {
         "prof:" + prof_mask.to_string() + "|syms:" + sha256_hex(compiled_syms) + "|"
       } else {
@@ -15419,6 +15436,7 @@ fn drv_build_targets(
   sysroot : String,
   cli_libs : Array[String],
   wasm_names : Bool,
+  wasm_flags : Int,
   entry_symbol : String,
   no_main : Bool,
   web_rt_dst : String,
@@ -15435,6 +15453,9 @@ fn drv_build_targets(
       out_bin_arg,
       jobs,
       wasm_names,
+      entry_symbol,
+      no_main,
+      wasm_flags,
       web_rt_dst,
       locked,
       offline,
@@ -20263,11 +20284,16 @@ fn drv_exec_wasm_test_units(
   let wasm_hit = drv_is_nonempty_regular_file(world, wasm_path) &&
     drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_tkey], [wasm_path])
   if !wasm_hit {
-    let wasm_bytes = emit_wasm_from_ssa_units_opts(
+    let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked(
       ssa_units,
       false,
+      0,
+      0,
       fn(_s : String) -> Unit { () },
-    )
+    ) {
+      Ok(b) => b
+      Err(msg) => return Err(msg)
+    }
     let tmp_path = wasm_path + ".tmp." + drv_tmp_tag(world, wkey)
     match fs_write_bytes(world, tmp_path, wasm_bytes) {
       Err(e) => {
@@ -29977,7 +30003,7 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
+  "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [input] [-- args...]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
@@ -30799,6 +30825,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut sysroot = ""
     let mut only_pkg = ""
     let mut wasm_names = false
+    let mut wasm_trap_panic = false
+    let mut wasm_plugin = false
     let mut emit_web_rt = false
     let mut emit_web_rt_path = ""
     let mut entry_symbol = ""
@@ -30838,6 +30866,10 @@ fn drv_main_dispatch(world : World) -> Int {
         offline = true
       } else if a == "--wasm-names" {
         wasm_names = true
+      } else if a == "--wasm-trap-panic" {
+        wasm_trap_panic = true
+      } else if a == "--wasm-plugin" {
+        wasm_plugin = true
       } else if a == "--emit-web-rt" {
         emit_web_rt = true
         if i + 1 < args.length() {
@@ -30965,6 +30997,23 @@ fn drv_main_dispatch(world : World) -> Int {
       io_eprintln(world, "error: --package needs a single pion.toml workspace")
       return 1
     }
+    if (wasm_trap_panic || wasm_plugin) && !drv_target_is_wasm(build_resolve_target) {
+      io_eprintln(
+        world,
+        "error: --wasm-plugin / --wasm-trap-panic requires --target wasm32",
+      )
+      return 1
+    }
+    if wasm_plugin && entry_symbol != "" {
+      io_eprintln(
+        world,
+        "error: --wasm-plugin and --entry-symbol are mutually exclusive",
+      )
+      return 1
+    }
+    let effective_no_main = no_main || wasm_plugin
+    let wasm_flags = (if wasm_trap_panic || wasm_plugin { WASM_FLAG_TRAP_PANIC } else { 0 }) |
+      (if wasm_plugin { WASM_FLAG_PLUGIN_ABI } else { 0 })
     if no_main && entry_symbol != "" {
       io_eprintln(
         world,
@@ -31021,8 +31070,9 @@ fn drv_main_dispatch(world : World) -> Int {
       sysroot,
       libs,
       wasm_names,
+      wasm_flags,
       entry_symbol,
-      no_main,
+      effective_no_main,
       web_rt_dst,
       locked,
       offline,
@@ -31237,6 +31287,7 @@ fn drv_main_dispatch(world : World) -> Int {
       "",
       libs,
       wasm_names,
+      0,
       "",
       false,
       "",
@@ -34799,12 +34850,19 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let cached_wasm = bb_dir + "/" + pkg_name + "_" + wkey + ".wasm"
     if !drv_is_nonempty_regular_file(world, cached_wasm) {
       let eff_names = prof_mask != 0
-      let wasm_bytes = emit_wasm_from_ssa_units_prof(
+      let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked(
         bench_emit_ssas,
         eff_names,
         prof_mask,
+        0,
         fn(_s : String) -> Unit { () },
-      )
+      ) {
+        Ok(b) => b
+        Err(msg) => {
+          drv_cas_pin_close(world, pin)
+          return drv_cmd_fail(world, as_json, msg)
+        }
+      }
       match drv_write_wasm_out(world, cached_wasm, wasm_bytes, wopt_bin, eff_names, true) {
         Err(e) => {
           drv_cas_pin_close(world, pin)

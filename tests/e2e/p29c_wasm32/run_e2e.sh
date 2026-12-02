@@ -9356,4 +9356,679 @@ console.log("  wave_p2_all_53_template_fnptrs (" + rtName + " norm/cpu/rc/alloc/
 ' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" "$rtp"
 done
 
+# =============================================================================
+# Wave P3: Wasm32 Plugin ABI (--wasm-plugin, --wasm-trap-panic, #wasm_import,
+#          --no-main / --entry-symbol pass-through, multi-pkg .pionstub, CAS)
+# =============================================================================
+echo "  [Wave P3] Wasm32 Plugin ABI, --wasm-trap-panic, #wasm_import & CAS matrix..."
+P3_DIR="$TMP_DIR/wave_p3"
+mkdir -p "$P3_DIR/ws/hostlib/src" "$P3_DIR/ws/plugin/src"
+
+# 1. CLI fail-closed checks
+if "$PIONC" build --wasm-plugin "$P2_DIR/p2_all_fp.pion" -o "$P3_DIR/bad_nat.out" >/dev/null 2>&1; then
+  echo "FAIL: --wasm-plugin without --target wasm32 must fail" >&2
+  exit 1
+fi
+if "$PIONC" build --wasm-trap-panic "$P2_DIR/p2_all_fp.pion" -o "$P3_DIR/bad_nat2.out" >/dev/null 2>&1; then
+  echo "FAIL: --wasm-trap-panic without --target wasm32 must fail" >&2
+  exit 1
+fi
+if "$PIONC" build --target wasm32 --wasm-plugin --entry-symbol custom_main "$P2_DIR/p2_all_fp.pion" -o "$P3_DIR/bad_entry.wasm" >/dev/null 2>&1; then
+  echo "FAIL: --wasm-plugin + --entry-symbol must fail" >&2
+  exit 1
+fi
+
+# 2. Multi-package workspace with cross-package #wasm_import (.pionstub), runtime consts,
+#    --wasm-plugin (zero pion_rt imports), pion_plugin_alloc/free host<->plugin interop,
+#    debug_assert true/false, panic/OOB/Bytes::new(-1) traps, post-trap re-entry, c_fn_ptr
+cat > "$P3_DIR/ws/pion.toml" <<'EOF'
+[workspace]
+members = ["hostlib", "plugin"]
+EOF
+
+cat > "$P3_DIR/ws/hostlib/pion.toml" <<'EOF'
+[package]
+name = "hostlib"
+version = "0.1.0"
+EOF
+
+cat > "$P3_DIR/ws/hostlib/src/lib.pion" <<'EOF'
+#wasm_import("host", "log_u32")
+pub extern "C" fn host_log(v : Int) -> Unit = "c_host_log"
+
+#wasm_import("env")
+pub extern "C" fn env_mul(a : Int, b : Int) -> Int
+
+#wasm_import("host", "cb_bonus")
+pub extern "C" fn host_cb_bonus(x : Int) -> Int
+
+#wasm_import("host", "sin")
+pub extern "C" fn host_custom_sin(x : Double) -> Double = "sin"
+
+pub let DEP_TAG : String = "dep-" + (20 + 22).to_string()
+
+pub fn dep_cb_ptr() -> Ptr {
+  c_fn_ptr(host_cb_bonus)
+}
+
+pub fn dep_format_and_log(s : String) -> String {
+  host_log(s.length())
+  DEP_TAG + ":" + s
+}
+EOF
+
+cat > "$P3_DIR/ws/plugin/pion.toml" <<'EOF'
+[package]
+name = "plugin"
+version = "0.1.0"
+
+[dependencies]
+hostlib = { path = "../hostlib" }
+EOF
+
+cat > "$P3_DIR/ws/plugin/src/main.pion" <<'EOF'
+import "hostlib"
+
+let PLUGIN_PREFIX : String = hostlib::DEP_TAG + "/p3:"
+
+pub fn main() -> Int {
+  0
+}
+
+// Host allocates input via pion_plugin_alloc(len), writes UTF-8 bytes, calls transform(ptr, len).
+// Plugin reads via bytes_from_ptr, transforms with containers/SHA-256/custom host imports,
+// writes [u32 len][utf8 bytes] into a ptr_alloc buffer, frees input via ptr_free, and returns ptr.
+pub extern "C" fn transform(in_ptr : Ptr, in_len : Int) -> Ptr = "transform" {
+  debug_assert(in_len >= 0, "in_len must be non-negative")
+  let raw = bytes_from_ptr(in_ptr, in_len)
+  ptr_free(in_ptr)
+  let s = raw.to_string()
+  let formatted = hostlib::dep_format_and_log(s)
+  let digest = sha256_hex(PLUGIN_PREFIX + formatted)
+  let out_str = PLUGIN_PREFIX + formatted + "#" + digest.slice(0, 8)
+  let out_bytes = out_str.to_bytes()
+  let n = out_bytes.length()
+  let out_ptr = ptr_alloc((4 + n).to_int64())
+  ptr_write_i32(out_ptr, 0L, n)
+  bytes_copy_to_ptr(out_bytes, 0, ptr_offset(out_ptr, 4L), n)
+  out_ptr
+}
+
+pub extern "C" fn test_env_and_sin(a : Int, b : Int, x : Double) -> Int = "test_env_and_sin" {
+  let m = hostlib::env_mul(a, b)
+  let s = hostlib::host_custom_sin(x)
+  m + s.to_int()
+}
+
+pub extern "C" fn get_host_cb_fp() -> Ptr = "get_host_cb_fp" {
+  hostlib::dep_cb_ptr()
+}
+
+pub extern "C" fn trigger_oob(idx : Int) -> Int = "trigger_oob" {
+  let arr : Array[Int] = [11, 22, 33]
+  arr[idx]
+}
+
+pub extern "C" fn trigger_oob_write(idx : Int) -> Int = "trigger_oob_write" {
+  let arr : Array[String] = ["a", "b"]
+  arr[idx] = "z"
+  arr.length()
+}
+
+pub extern "C" fn trigger_panic() -> Int = "trigger_panic" {
+  panic("explicit trap")
+  0
+}
+
+pub extern "C" fn trigger_debug_assert(ok : Int) -> Int = "trigger_debug_assert" {
+  debug_assert(ok != 0, "debug_assert trap")
+  77
+}
+
+pub extern "C" fn trigger_bad_bytes(n : Int) -> Int = "trigger_bad_bytes" {
+  let b = Bytes::new(n)
+  b.length()
+}
+EOF
+
+# Verify pionc fmt --check preserves #wasm_import cleanly
+"$PIONC" fmt --check "$P3_DIR/ws/hostlib/src/lib.pion" "$P3_DIR/ws/plugin/src/main.pion"
+
+# Build workspace in shared CAS across: (a) --wasm-plugin dev, (b) --wasm-plugin release,
+# (c) default (with main + pion_rt imports), (d) --no-main (no main, still pion_rt panics),
+# (e) --entry-symbol custom_main, (f) --wasm-plugin --profile=alloc
+P3_CAS="$P3_DIR/shared_cas"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_plugin_dev.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_plugin_rel.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_default.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --no-main -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_nomain.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --entry-symbol custom_main -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_entry.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc -p plugin "$P3_DIR/ws" -o "$P3_DIR/ws_plugin_prof.wasm"
+
+# Single-file CAS isolation test (same source, toggling default / --no-main / --wasm-trap-panic / --wasm-plugin)
+cat > "$P3_DIR/sf_plugin.pion" <<'EOF'
+pub fn main() -> Int { 0 }
+pub extern "C" fn idx_at(i : Int) -> Int = "idx_at" {
+  let xs : Array[Int] = [5, 6, 7]
+  if i == -99 { panic("sf_panic") }
+  xs[i]
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 "$P3_DIR/sf_plugin.pion" -o "$P3_DIR/sf_default.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --no-main "$P3_DIR/sf_plugin.pion" -o "$P3_DIR/sf_nomain.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-trap-panic "$P3_DIR/sf_plugin.pion" -o "$P3_DIR/sf_trap.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --no-main --wasm-trap-panic "$P3_DIR/sf_plugin.pion" -o "$P3_DIR/sf_nomain_trap.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/sf_plugin.pion" -o "$P3_DIR/sf_plugin.wasm"
+
+# User override of pion_plugin_alloc/pion_plugin_free must compile cleanly with no duplicate exports
+cat > "$P3_DIR/user_override.pion" <<'EOF'
+pub extern "C" fn pion_plugin_alloc(n : Int) -> Int = "pion_plugin_alloc" { n + 1000 }
+pub extern "C" fn pion_plugin_free(p : Int) -> Unit = "pion_plugin_free" { let _ = p; () }
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/user_override.pion" -o "$P3_DIR/user_override.wasm"
+
+# R2 regression 1 (P1-1): explicit #wasm_import binding on pion_ptr_alloc/pion_ptr_free must be honored by BOTH pion_plugin_alloc/free and direct user calls in dev & release
+cat > "$P3_DIR/custom_alloc_bind.pion" <<'EOF'
+#wasm_import("host", "my_alloc")
+extern "C" fn host_alloc(n : Int64) -> Int64 = "pion_ptr_alloc"
+
+#wasm_import("host", "my_free")
+extern "C" fn host_free(p : Int64) -> Unit = "pion_ptr_free"
+
+pub extern "C" fn call_direct(n : Int64) -> Int64 = "call_direct" {
+  let p = host_alloc(n)
+  host_free(p)
+  p
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_dev.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_rel.wasm"
+
+# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v3" must NOT drop pion_rt.__pion_rt_abi_v3 handshake
+cat > "$P3_DIR/abi_sym_collision.pion" <<'EOF'
+#wasm_import("host", "abi_hook")
+extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v3"
+
+pub extern "C" fn ping() -> Int = "ping" {
+  abi_hook()
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc "$P3_DIR/abi_sym_collision.pion" -o "$P3_DIR/abi_sym_collision.wasm"
+
+# R2 regression 3 (P1-3, P2-1, P2-3): invalid ABI conflicts, wrong-sig overrides, and non-UTF-8 import names MUST fail build
+cat > "$P3_DIR/bad_sig_conflict.pion" <<'EOF'
+#wasm_import("host", "dup")
+extern "C" fn d1(x : Int) -> Int = "dup_c"
+#wasm_import("host", "dup")
+extern "C" fn d2(x : Double) -> Double = "dup_c"
+pub extern "C" fn run(x : Int) -> Int = "run" { d1(x) + d2(1.0).to_int() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_sig_conflict.pion" -o "$P3_DIR/bad1.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: conflicting #wasm_import ABI signatures should have failed build" >&2
+  exit 1
+fi
+
+cat > "$P3_DIR/bad_plugin_override.pion" <<'EOF'
+pub extern "C" fn pion_plugin_alloc() -> Double = "pion_plugin_alloc" { 1.5 }
+EOF
+set +e
+BAD2_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/bad_plugin_override.pion" -o "$P3_DIR/bad2.wasm" 2>&1)
+BAD2_RC=$?
+set -e
+if [ "$BAD2_RC" -ne 1 ] || ! printf '%s' "$BAD2_OUT" | grep -q "pion_plugin_alloc"; then
+  echo "FAIL [Wave P3]: wrong-signature pion_plugin_alloc override should fail cleanly with exit 1 (got rc=$BAD2_RC out=$BAD2_OUT)" >&2
+  exit 1
+fi
+
+cat > "$P3_DIR/bad_utf8_import.pion" <<'EOF'
+#wasm_import("\xff", "f")
+extern "C" fn bad_f() -> Unit
+pub extern "C" fn run() -> Unit = "run" { bad_f() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_utf8_import.pion" -o "$P3_DIR/bad3.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: non-UTF-8 #wasm_import module name should have failed build" >&2
+  exit 1
+fi
+
+# R3 regression 1 (P1-1): explicit #wasm_import("custom", "equal") on "pion_str_eq" MUST NOT be shadowed by Map's transitive internal str_eq across dev/release/rc/alloc
+cat > "$P3_DIR/str_eq_map_coexist.pion" <<'EOF'
+#wasm_import("custom", "equal")
+extern "C" fn custom_eq(a : Int64, b : Int64) -> Int = "pion_str_eq"
+
+extern "C" fn raw_map_has(m : Int64, k : Int64) -> Int = "pion_map_has"
+
+pub extern "C" fn call_custom_eq() -> Int = "call_custom_eq" {
+  custom_eq(1L, 1L)
+}
+
+pub extern "C" fn get_custom_eq_fp() -> Ptr = "get_custom_eq_fp" {
+  c_fn_ptr(custom_eq)
+}
+
+pub extern "C" fn get_map_has_fp() -> Ptr = "get_map_has_fp" {
+  c_fn_ptr(raw_map_has)
+}
+
+pub extern "C" fn check_map(k : Int) -> Int = "check_map" {
+  let m : Map[String, String] = Map::new()
+  m.set("alpha", "1")
+  let want = if k == 1 { "alpha" } else { "beta" }
+  if m.contains(want) { 1 } else { 0 }
+}
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_dev.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_rel.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=rc "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_rc.wasm"
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin --profile=alloc "$P3_DIR/str_eq_map_coexist.pion" -o "$P3_DIR/coexist_alloc.wasm"
+
+# R3 regression 2 (P2-2): mixed #wasm_import + plain extern ABI mismatch fails cleanly with exit 1 (NO SIGABRT) across build, test, and bench!
+cat > "$P3_DIR/bad_mixed_abi.pion" <<'EOF'
+#wasm_import("host", "f")
+extern "C" fn f_i(x : Int) -> Int = "mixed_abi_c"
+extern "C" fn f_d(x : Double) -> Double = "mixed_abi_c"
+pub fn main() -> Int { f_i(1) + f_d(1.0).to_int() }
+test "mixed abi" { assert_eq(f_i(1) + f_d(1.0).to_int(), 0) }
+bench "mixed abi" { let _ = f_i(1) + f_d(1.0).to_int() }
+EOF
+for subcmd in build test bench; do
+  set +e
+  if [ "$subcmd" = "build" ]; then
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 "$P3_DIR/bad_mixed_abi.pion" -o "$P3_DIR/bad_mix.wasm" 2>&1)
+  elif [ "$subcmd" = "test" ]; then
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" test --target wasm32 "$P3_DIR/bad_mixed_abi.pion" 2>&1)
+  else
+    MIX_OUT=$(PION_CACHE_DIR="$P3_CAS" "$PIONC" bench --target wasm32 --iters 1 --samples 1 "$P3_DIR/bad_mixed_abi.pion" 2>&1)
+  fi
+  MIX_RC=$?
+  set -e
+  if [ "$MIX_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: pionc $subcmd --target wasm32 should fail cleanly with exit 1 (not SIGABRT), got rc=$MIX_RC out=$MIX_OUT" >&2
+    exit 1
+  fi
+done
+
+# R3 regression 3 (P2-3): wrong-signature call to compiler-generated pion_plugin_alloc / pion_plugin_free must fail with exit 1
+cat > "$P3_DIR/bad_plugin_call_sig.pion" <<'EOF'
+extern "C" fn my_alloc(n : Int) -> Ptr = "pion_plugin_alloc"
+extern "C" fn my_free(p : Ptr) -> Unit = "pion_plugin_free"
+pub extern "C" fn run() -> Int = "run" {
+  let p = my_alloc(16)
+  my_free(p)
+  0
+}
+EOF
+set +e
+BAD_CSIG_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_plugin_call_sig.pion" -o "$P3_DIR/bad_csig.wasm" 2>&1)
+BAD_CSIG_RC=$?
+set -e
+if [ "$BAD_CSIG_RC" -ne 1 ] || ! printf '%s' "$BAD_CSIG_OUT" | grep -q "pion_plugin_alloc"; then
+  echo "FAIL [Wave P3]: wrong-signature call to pion_plugin_alloc should fail cleanly with exit 1, got rc=$BAD_CSIG_RC out=$BAD_CSIG_OUT" >&2
+  exit 1
+fi
+
+# R4 regression 1 (P2-1): wrong-signature extern alias calling a valid user-overridden pion_plugin_free must fail with exit 1 across all modes
+cat > "$P3_DIR/bad_override_call_sig.pion" <<'EOF'
+pub extern "C" fn pion_plugin_free(p : Int) -> Unit = "pion_plugin_free" { let _ = p; () }
+extern "C" fn release(p : Ptr) -> Unit = "pion_plugin_free"
+pub extern "C" fn run(p : Ptr) -> Unit = "run" { release(p) }
+EOF
+for ov_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+  set +e
+  OV_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $ov_flags --target wasm32 --wasm-plugin "$P3_DIR/bad_override_call_sig.pion" -o "$P3_DIR/bad_ov_call.wasm" 2>&1)
+  OV_RC=$?
+  set -e
+  if [ "$OV_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: wrong-signature call to user-overridden pion_plugin_free ($ov_flags) should fail with exit 1, got rc=$OV_RC out=$OV_OUT" >&2
+    exit 1
+  fi
+done
+
+# R4 regression 2 (P2-2): implicit helper import (pion_arr_pop -> pion_panic_oob) must reject incompatible #wasm_import signature, and accept matching signature
+cat > "$P3_DIR/bad_helper_imp_sig.pion" <<'EOF'
+#wasm_import("host", "callback")
+extern "C" fn cb(x : Int) -> Int = "pion_panic_oob"
+
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+
+pub extern "C" fn use_cb(x : Int) -> Int = "use_cb" { cb(x) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+for hp_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+  set +e
+  HP_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $hp_flags --target wasm32 --no-main "$P3_DIR/bad_helper_imp_sig.pion" -o "$P3_DIR/bad_hp.wasm" 2>&1)
+  HP_RC=$?
+  set -e
+  if [ "$HP_RC" -ne 1 ]; then
+    echo "FAIL [Wave P3]: incompatible #wasm_import on pion_panic_oob with pion_arr_pop ($hp_flags) should fail with exit 1, got rc=$HP_RC out=$HP_OUT" >&2
+    exit 1
+  fi
+done
+cat > "$P3_DIR/good_helper_imp_sig.pion" <<'EOF'
+#wasm_import("host", "callback")
+extern "C" fn cb(idx : Int64, len : Int64) -> Unit = "pion_panic_oob"
+
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+
+pub extern "C" fn use_cb(idx : Int64, len : Int64) -> Unit = "use_cb" { cb(idx, len) }
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --no-main "$P3_DIR/good_helper_imp_sig.pion" -o "$P3_DIR/good_hp_dev.wasm"
+node --input-type=module -e '
+import fs from "node:fs";
+const b = fs.readFileSync(process.argv[1]);
+if (!WebAssembly.validate(b)) { console.error("FAIL: good_helper_imp_sig invalid wasm"); process.exit(1); }
+const imps = WebAssembly.Module.imports(new WebAssembly.Module(b)).map((x) => `${x.module}.${x.name}`);
+if (JSON.stringify(imps) !== JSON.stringify(["host.callback"])) {
+  console.error("FAIL: good_helper_imp_sig imports mismatch:", imps);
+  process.exit(1);
+}
+' "$P3_DIR/good_hp_dev.wasm"
+
+# R5 regression (P2): internal bodied extern "C" override of pion_panic_oob with wrong sig + pion_arr_pop/set must fail with exit 1; matching (Int64, Int64)->Unit passes
+cat > "$P3_DIR/bad_oob_override.pion" <<'EOF'
+pub extern "C" fn my_oob(x : Int) -> Int = "pion_panic_oob" { x + 1 }
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+for oob_mode in "--wasm-plugin" "--no-main"; do
+  for oob_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+    set +e
+    OOB_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $oob_flags --target wasm32 $oob_mode "$P3_DIR/bad_oob_override.pion" -o "$P3_DIR/bad_oob_ov.wasm" 2>&1)
+    OOB_RC=$?
+    set -e
+    if [ "$OOB_RC" -ne 1 ]; then
+      echo "FAIL [Wave P3]: wrong-sig internal pion_panic_oob override ($oob_mode $oob_flags) should fail with exit 1, got rc=$OOB_RC out=$OOB_OUT" >&2
+      exit 1
+    fi
+  done
+done
+cat > "$P3_DIR/good_oob_override.pion" <<'EOF'
+pub extern "C" fn my_oob(idx : Int64, len : Int64) -> Unit = "pion_panic_oob" { let _ = idx; let _ = len; () }
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/good_oob_override.pion" -o "$P3_DIR/good_oob_ov.wasm"
+node --input-type=module -e '
+import fs from "node:fs";
+if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) {
+  console.error("FAIL: good_oob_override invalid wasm");
+  process.exit(1);
+}
+' "$P3_DIR/good_oob_ov.wasm"
+
+# R3 regression 4 (P2-4): hyphen in C symbol rejected cleanly; hyphen in #wasm_import field name works cleanly
+cat > "$P3_DIR/bad_hyphen_csym.pion" <<'EOF'
+#wasm_import("acme", "size")
+extern "C" fn host_size() -> Int = "host-size"
+pub extern "C" fn run() -> Int = "run" { host_size() }
+EOF
+if PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/bad_hyphen_csym.pion" -o "$P3_DIR/bad_h.wasm" >/dev/null 2>&1; then
+  echo "FAIL [Wave P3]: hyphenated C symbol with #wasm_import should fail cleanly at parse time" >&2
+  exit 1
+fi
+cat > "$P3_DIR/good_hyphen_field.pion" <<'EOF'
+#wasm_import("acme", "host-size")
+extern "C" fn host_size() -> Int
+pub extern "C" fn run() -> Int = "run" { host_size() }
+EOF
+PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/good_hyphen_field.pion" -o "$P3_DIR/good_hyphen_field.wasm"
+
+node --input-type=module -e '
+import fs from "node:fs";
+import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+const [
+  wsDevP, wsRelP, wsDefP, wsNoMainP, wsEntryP, wsProfP,
+  sfDefP, sfNoMainP, sfTrapP, sfNoMainTrapP, sfPlugP, userOvP,
+  customAllocDevP, customAllocRelP, abiColP,
+  coexistDevP, coexistRelP, coexistRcP, coexistAllocP, goodHyphenP, rtPath
+] = process.argv.slice(1);
+
+function assert(cond, msg) {
+  if (!cond) { console.error("FAIL [Wave P3]:", msg); process.exit(1); }
+}
+
+// A. Validate multi-package --wasm-plugin dev & release with ZERO pion_wasm_rt*.mjs!
+for (const [label, wp, isDev] of [["ws_dev", wsDevP, true], ["ws_rel", wsRelP, false]]) {
+  const bytes = fs.readFileSync(wp);
+  assert(WebAssembly.validate(bytes), label + " failed WebAssembly.validate()");
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod).map((x) => `${x.module}.${x.name}`).sort();
+  const wantImps = ["env.env_mul", "host.cb_bonus", "host.log_u32", "host.sin"];
+  assert(JSON.stringify(imps) === JSON.stringify(wantImps), `${label} imports mismatch: got ${JSON.stringify(imps)} want ${JSON.stringify(wantImps)}`);
+  const exps = new Set(WebAssembly.Module.exports(mod).map((x) => x.name));
+  assert(!exps.has("main"), `${label} must NOT export main (--wasm-plugin implies --no-main)`);
+  assert(exps.has("memory"), `${label} must export memory`);
+  assert(exps.has("pion_plugin_alloc"), `${label} must export pion_plugin_alloc`);
+  assert(exps.has("pion_plugin_free"), `${label} must export pion_plugin_free`);
+  assert(exps.has("transform"), `${label} must export transform`);
+
+  const logs = [];
+  const inst = new WebAssembly.Instance(mod, {
+    host: {
+      log_u32: (v) => logs.push(v | 0),
+      cb_bonus: (x) => (x | 0) + 1000,
+      sin: (x) => x * 10.0, // proves custom #wasm_import("host", "sin") beats native f64.sin!
+    },
+    env: {
+      env_mul: (a, b) => Math.imul(a | 0, b | 0),
+    },
+  });
+  const e = inst.exports;
+
+  // pion_plugin_alloc edge cases: size <= 0 -> 0; pion_plugin_free(0) -> no-op
+  assert(e.pion_plugin_alloc(0) === 0, `${label} alloc(0) != 0`);
+  assert(e.pion_plugin_alloc(-16) === 0, `${label} alloc(-16) != 0`);
+  e.pion_plugin_free(0);
+
+  // OOM / overflow size traps cleanly
+  let overflowTrapped = false;
+  try { e.pion_plugin_alloc(0x7FFFFFF0); } catch (_) { overflowTrapped = true; }
+  assert(overflowTrapped, `${label} alloc(0x7FFFFFF0) must trap`);
+
+  // Round-trip host<->plugin buffer ownership & exact 0-byte steady-state growth over 1000 rounds
+  let memWarm = 0;
+  for (let r = 0; r < 1010; r++) {
+    if (r === 10) memWarm = e.memory.buffer.byteLength;
+    const payload = `msg-${r}`;
+    const pbytes = Buffer.from(payload, "utf8");
+    const inPtr = e.pion_plugin_alloc(pbytes.length);
+    assert(inPtr > 0 && (inPtr & 7) === 0, `${label} inPtr unaligned/zero: ${inPtr}`);
+    new Uint8Array(e.memory.buffer, inPtr, pbytes.length).set(pbytes);
+    const outPtr = Number(e.transform(BigInt(inPtr), pbytes.length));
+    assert(outPtr > 0, `${label} outPtr zero`);
+    const dv = new DataView(e.memory.buffer);
+    const outLen = dv.getInt32(outPtr, true);
+    const outStr = Buffer.from(new Uint8Array(e.memory.buffer, outPtr + 4, outLen)).toString("utf8");
+    e.pion_plugin_free(outPtr);
+    if (r === 0 || r === 1009) {
+      const inner = `dep-42/p3:dep-42:${payload}`;
+      const wantHex = crypto.createHash("sha256").update(inner).digest("hex").slice(0, 8);
+      const wantOut = `${inner}#${wantHex}`;
+      assert(outStr === wantOut, `${label} round ${r} mismatch: got ${outStr} want ${wantOut}`);
+    }
+  }
+  const memAfter = e.memory.buffer.byteLength;
+  assert(logs.length === 1010 && logs[0] === 5 && logs[1009] === 8, `${label} host.log_u32 calls mismatch`);
+  assert(memAfter === memWarm, `${label} steady-state memory grew across 1000 plugin rounds: ${memWarm} -> ${memAfter}`);
+
+  // Custom #wasm_import("env") + #wasm_import("host", "sin") + c_fn_ptr on address-taken-only import
+  assert(e.test_env_and_sin(6, 7, 3.0) === 72, `${label} env_mul + custom sin mismatch`);
+  const cbSlot = Number(e.get_host_cb_fp());
+  assert(cbSlot > 0, `${label} get_host_cb_fp returned 0`);
+  const cbFn = e.__indirect_function_table.get(cbSlot);
+  assert(cbFn(23) === 1023, `${label} indirect call to #wasm_import("host", "cb_bonus") mismatch`);
+
+  // Trap checks + post-trap re-entry
+  assert(e.trigger_oob(1) === 22, `${label} trigger_oob(1) != 22`);
+  let oobTrapped = false;
+  try { e.trigger_oob(9); } catch (_) { oobTrapped = true; }
+  assert(oobTrapped, `${label} trigger_oob(9) must trap`);
+  assert(e.trigger_oob(2) === 33, `${label} post-OOB-trap re-entry failed`);
+
+  let oobWriteTrapped = (() => {
+    try { e.trigger_oob_write(5); return false; } catch (_) { return true; }
+  })();
+  assert(oobWriteTrapped, `${label} trigger_oob_write(5) must trap`);
+
+  let panicTrapped = false;
+  try { e.trigger_panic(); } catch (_) { panicTrapped = true; }
+  assert(panicTrapped, `${label} trigger_panic must trap`);
+
+  let bnTrapped = false;
+  try { e.trigger_bad_bytes(-1); } catch (_) { bnTrapped = true; }
+  assert(bnTrapped, `${label} trigger_bad_bytes(-1) must trap`);
+  assert(e.trigger_bad_bytes(5) === 5, `${label} trigger_bad_bytes(5) != 5`);
+
+  // debug_assert(true) MUST NOT trap; debug_assert(false) traps in dev, stripped in release
+  assert(e.trigger_debug_assert(1) === 77, `${label} debug_assert(true) must pass`);
+  let daTrapped = false;
+  try { e.trigger_debug_assert(0); } catch (_) { daTrapped = true; }
+  if (isDev) {
+    assert(daTrapped, `${label} debug_assert(false) must trap in dev`);
+  } else {
+    assert(!daTrapped, `${label} debug_assert(false) must be stripped in release`);
+  }
+}
+
+// B. Verify --no-main & --entry-symbol pass-through on workspace wasm32
+const defExps = new Set(WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(wsDefP))).map((x) => x.name));
+const nmExps = new Set(WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(wsNoMainP))).map((x) => x.name));
+const entExps = new Set(WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(wsEntryP))).map((x) => x.name));
+assert(defExps.has("main"), "ws_default must export main");
+assert(!nmExps.has("main"), "ws_nomain must NOT export main");
+assert(!entExps.has("main") && entExps.has("custom_main"), "ws_entry must export custom_main instead of main");
+
+// C. Verify single-file CAS isolation across default / --no-main / --wasm-trap-panic / --no-main --wasm-trap-panic / --wasm-plugin
+const sfDefM = new WebAssembly.Module(fs.readFileSync(sfDefP));
+const sfNmM = new WebAssembly.Module(fs.readFileSync(sfNoMainP));
+const sfTrapM = new WebAssembly.Module(fs.readFileSync(sfTrapP));
+const sfNmTrapM = new WebAssembly.Module(fs.readFileSync(sfNoMainTrapP));
+const sfPlugM = new WebAssembly.Module(fs.readFileSync(sfPlugP));
+assert(WebAssembly.Module.exports(sfDefM).some((x) => x.name === "main"), "sf_default must export main");
+assert(!WebAssembly.Module.exports(sfNmM).some((x) => x.name === "main"), "sf_nomain must NOT export main");
+assert(WebAssembly.Module.imports(sfDefM).some((x) => x.name === "pion_panic" || x.name === "pion_panic_oob"), "sf_default must import pion_panic*");
+assert(!WebAssembly.Module.imports(sfTrapM).some((x) => x.name === "pion_panic" || x.name === "pion_panic_oob"), "sf_trap must not import pion_panic*");
+assert(WebAssembly.Module.exports(sfTrapM).some((x) => x.name === "main"), "sf_trap must still export main");
+assert(!WebAssembly.Module.exports(sfTrapM).some((x) => x.name === "pion_plugin_alloc"), "sf_trap must not export pion_plugin_alloc");
+assert(WebAssembly.Module.imports(sfNmTrapM).length === 0, "sf_nomain_trap must have 0 imports");
+assert(!WebAssembly.Module.exports(sfNmTrapM).some((x) => x.name === "main"), "sf_nomain_trap must NOT export main");
+assert(!WebAssembly.Module.exports(sfNmTrapM).some((x) => x.name === "pion_plugin_alloc"), "sf_nomain_trap must NOT export pion_plugin_alloc");
+assert(WebAssembly.Module.imports(sfPlugM).length === 0, "sf_plugin must have 0 imports");
+assert(!WebAssembly.Module.exports(sfPlugM).some((x) => x.name === "main"), "sf_plugin must NOT export main");
+assert(WebAssembly.Module.exports(sfPlugM).some((x) => x.name === "pion_plugin_alloc"), "sf_plugin must export pion_plugin_alloc");
+const sfPlugInst = new WebAssembly.Instance(sfPlugM, {});
+assert(sfPlugInst.exports.idx_at(2) === 7, "sf_plugin idx_at(2) != 7");
+let sfTrapped = false;
+try { sfPlugInst.exports.idx_at(9); } catch (_) { sfTrapped = true; }
+assert(sfTrapped, "sf_plugin idx_at(9) must trap");
+
+// D. User override of pion_plugin_alloc / pion_plugin_free
+const uoM = new WebAssembly.Module(fs.readFileSync(userOvP));
+assert(WebAssembly.Module.imports(uoM).length === 0, "user_override must have 0 imports");
+const uoInst = new WebAssembly.Instance(uoM, {});
+assert(uoInst.exports.pion_plugin_alloc(23) === 1023, "user_override pion_plugin_alloc mismatch");
+
+// E. --wasm-plugin --profile=alloc works cleanly with pion_wasm_rt.mjs + custom imports
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const profBytes = fs.readFileSync(wsProfP);
+assert(WebAssembly.validate(profBytes), "ws_plugin_prof invalid wasm");
+const profMod = new WebAssembly.Module(profBytes);
+const profImps = WebAssembly.Module.imports(profMod).map((x) => `${x.module}.${x.name}`);
+assert(profImps.includes("pion_rt.__pion_rt_abi_v3"), "profiled plugin must include pion_rt.__pion_rt_abi_v3");
+assert(profImps.includes("pion_rt.pion_ptr_alloc"), "profiled plugin must route pion_plugin_alloc through pion_rt.pion_ptr_alloc");
+const rt = createPionRuntime({});
+const profInst = new WebAssembly.Instance(profMod, {
+  ...rt.imports,
+  host: { log_u32: () => {}, cb_bonus: (x) => (x | 0) + 1, sin: (x) => x },
+  env: { env_mul: (a, b) => Math.imul(a | 0, b | 0) },
+});
+rt.bindExports(profInst.exports);
+const p = profInst.exports.pion_plugin_alloc(16);
+assert(p > 0, "profiled pion_plugin_alloc returned 0");
+new Uint8Array(profInst.exports.memory.buffer, p, 4).set(Buffer.from("prof"));
+const outP = Number(profInst.exports.transform(BigInt(p), 4));
+assert(outP > 0, "profiled transform returned 0");
+profInst.exports.pion_plugin_free(outP);
+
+// F. R2 regression (P1-1): explicit #wasm_import on pion_ptr_alloc / pion_ptr_free honored by BOTH pion_plugin_alloc/free and user calls
+for (const [label, wp] of [["custom_alloc_dev", customAllocDevP], ["custom_alloc_rel", customAllocRelP]]) {
+  const bytes = fs.readFileSync(wp);
+  assert(WebAssembly.validate(bytes), `${label} invalid wasm`);
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod).map((x) => `${x.module}.${x.name}`).sort();
+  assert(JSON.stringify(imps) === JSON.stringify(["host.my_alloc", "host.my_free"]), `${label} imports mismatch: ${JSON.stringify(imps)}`);
+  let allocCalls = 0;
+  let freeCalls = 0;
+  const inst = new WebAssembly.Instance(mod, {
+    host: {
+      my_alloc: (_n) => { allocCalls++; return 1024n; },
+      my_free: (p) => { if (p === 1024n) freeCalls++; },
+    },
+  });
+  assert(inst.exports.pion_plugin_alloc(16) === 1024, `${label} pion_plugin_alloc did not call host.my_alloc`);
+  inst.exports.pion_plugin_free(1024);
+  assert(inst.exports.call_direct(16n) === 1024n, `${label} call_direct did not call host.my_alloc`);
+  assert(allocCalls === 2 && freeCalls === 2, `${label} host counts mismatch: alloc=${allocCalls} free=${freeCalls}`);
+}
+
+// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v3" keeps pion_rt.__pion_rt_abi_v3 handshake intact
+const abiColBytes = fs.readFileSync(abiColP);
+assert(WebAssembly.validate(abiColBytes), "abi_sym_collision invalid wasm");
+const abiColMod = new WebAssembly.Module(abiColBytes);
+const abiColImps = WebAssembly.Module.imports(abiColMod).map((x) => `${x.module}.${x.name}`);
+assert(abiColImps.includes("host.abi_hook"), "abi_sym_collision missing host.abi_hook");
+assert(abiColImps.includes("pion_rt.__pion_rt_abi_v3"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v3");
+const rt2 = createPionRuntime({});
+const abiColInst = new WebAssembly.Instance(abiColMod, {
+  ...rt2.imports,
+  host: { abi_hook: () => 42 },
+});
+rt2.bindExports(abiColInst.exports);
+assert(abiColInst.exports.ping() === 42, "abi_sym_collision ping mismatch");
+
+// H. R3 regression (P1-1): explicit #wasm_import("custom","equal") for "pion_str_eq" survives Map transitive str_eq across all 4 modes
+for (const [label, wp, needsRt] of [
+  ["coexist_dev", coexistDevP, false],
+  ["coexist_rel", coexistRelP, false],
+  ["coexist_rc", coexistRcP, true],
+  ["coexist_alloc", coexistAllocP, true],
+]) {
+  const bytes = fs.readFileSync(wp);
+  assert(WebAssembly.validate(bytes), `${label} invalid wasm`);
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod).map((x) => `${x.module}.${x.name}`);
+  assert(imps.includes("custom.equal"), `${label} missing custom.equal import`);
+  let eqHits = 0;
+  let importsObj = { custom: { equal: (_a, _b) => { eqHits++; return 99; } } };
+  let rtInst = null;
+  if (needsRt) {
+    rtInst = createPionRuntime({});
+    importsObj = { ...rtInst.imports, ...importsObj };
+  }
+  const inst = new WebAssembly.Instance(mod, importsObj);
+  if (rtInst) rtInst.bindExports(inst.exports);
+  assert(inst.exports.call_custom_eq() === 99, `${label} direct call_custom_eq shadowed by internal str_eq`);
+  const eqFp = Number(inst.exports.get_custom_eq_fp());
+  assert(eqFp > 0, `${label} get_custom_eq_fp returned 0`);
+  assert(inst.exports.__indirect_function_table.get(eqFp)(2n, 3n) === 99, `${label} indirect c_fn_ptr(custom_eq) shadowed`);
+  assert(eqHits === 2, `${label} expected 2 custom.equal host calls, got ${eqHits}`);
+  assert(inst.exports.check_map(1) === 1 && inst.exports.check_map(0) === 0, `${label} Map.contains broken`);
+  assert(eqHits === 2, `${label} Map.contains must use internal str_eq, not user custom.equal`);
+  assert(Number(inst.exports.get_map_has_fp()) > 0, `${label} get_map_has_fp returned 0`);
+}
+
+// I. R3 regression (P2-4): hyphenated Wasm field name in #wasm_import("acme", "host-size")
+const ghBytes = fs.readFileSync(goodHyphenP);
+assert(WebAssembly.validate(ghBytes), "good_hyphen_field invalid wasm");
+const ghMod = new WebAssembly.Module(ghBytes);
+const ghImps = WebAssembly.Module.imports(ghMod).map((x) => `${x.module}.${x.name}`);
+assert(JSON.stringify(ghImps) === JSON.stringify(["acme.host-size"]), `good_hyphen_field imports mismatch: ${JSON.stringify(ghImps)}`);
+const ghInst = new WebAssembly.Instance(ghMod, { acme: { "host-size": () => 314 } });
+assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
+
+console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
+' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
+
 echo "p29c_wasm32 E2E: OK"

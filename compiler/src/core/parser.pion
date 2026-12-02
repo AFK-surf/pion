@@ -1396,7 +1396,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
 }
 
 ///|
-fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
+fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_span : Span) -> Decl {
   p_skip(p) // consume 'extern'
   let abi_tok = p_peek(p)
   let abi = match abi_tok.kind {
@@ -1450,12 +1450,14 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
     TyMissing(p_peek_span(p))
   }
   let mut c_symbol = name
+  let mut c_sym_span = start_span
   if p_match_kind_eq(p) {
     let sym_tok = p_peek(p)
     match sym_tok.kind {
       StringLit(s) => {
         p_skip(p)
         c_symbol = s
+        c_sym_span = sym_tok.span
       }
       _ =>
         p_err(
@@ -1483,15 +1485,60 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl 
           "remove `...` from exported `extern \"C\" fn` definition",
         )
       }
+      if attrs.has_wasm_import {
+        p_err(
+          p,
+          attrs.wasm_import_span,
+          "`#wasm_import` cannot be used on an exported `extern \"C\" fn` with a body",
+          "imported `extern \"C\" fn` declaration without body",
+          "`#wasm_import` on bodied `extern \"C\" fn`",
+          "remove `#wasm_import(...)` from the exported definition or remove the function body",
+        )
+      }
       body = p_parse_block_stmts(p)
     }
     _ => ()
+  }
+  if attrs.has_wasm_import && !has_body && eparams.vararg_from >= 0 {
+    p_err(
+      p,
+      attrs.wasm_import_span,
+      "`#wasm_import` cannot be used on a variadic `extern \"C\" fn`",
+      "fixed parameters",
+      "...",
+      "remove `...` from `#wasm_import` `extern \"C\" fn` declaration",
+    )
+  }
+  if attrs.has_wasm_import && !has_body {
+    if !p_is_qbe_ident_str(c_symbol) {
+      p_err(
+        p,
+        c_sym_span,
+        "`#wasm_import` C symbol `" +
+        c_symbol +
+        "` must be a non-empty QBE/C identifier (`[A-Za-z0-9_.$]`)",
+        "QBE/C identifier (`[A-Za-z0-9_.$]+`)",
+        "`" + c_symbol + "`",
+        "use a valid C identifier for `= \"...\"` and put arbitrary Wasm names (e.g. hyphens) in `#wasm_import(\"mod\", \"name\")`",
+      )
+    } else if attrs.wasm_import_name.length() == 0 && !p_is_valid_utf8_str(c_symbol) {
+      p_err(
+        p,
+        c_sym_span,
+        "`#wasm_import` effective field name must be a non-empty valid UTF-8 string",
+        "non-empty valid UTF-8 string",
+        "`" + c_symbol + "`",
+        "provide a valid UTF-8 C symbol or explicit `#wasm_import(\"mod\", \"name\")`",
+      )
+    }
   }
   DExternFn(ExternFnDecl::{
     is_pub: is_pub,
     abi: abi,
     name: name,
     c_symbol: c_symbol,
+    wasm_import_mod: if !has_body { attrs.wasm_import_mod } else { "" },
+    wasm_import_name: if !has_body { attrs.wasm_import_name } else { "" },
     params: eparams.params,
     vararg_from: eparams.vararg_from,
     ret_ty: ret_ty,
@@ -3845,6 +3892,119 @@ fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
 }
 
 ///|
+fn p_is_qbe_ident_str(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c == 95 ||
+      c == 46 ||
+      c == 36
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn p_is_valid_utf8_str(s : String) -> Bool {
+  let bs = str_to_utf8_ints(s)
+  let n = bs.length()
+  let mut i = 0
+  while i < n {
+    let b0 = bs[i]
+    if b0 < 0 || b0 > 0xFF {
+      return false
+    }
+    if b0 < 0x80 {
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      if b1 < 0x80 || b1 > 0xBF {
+        return false
+      }
+      i = i + 2
+    } else if b0 == 0xE0 {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if b0 == 0xED {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if b0 == 0xF0 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      let b3 = bs[i + 3]
+      if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else if b0 >= 0xF1 && b0 <= 0xF3 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      let b3 = bs[i + 3]
+      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else if b0 == 0xF4 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = bs[i + 1]
+      let b2 = bs[i + 2]
+      let b3 = bs[i + 3]
+      if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
 ///|
 pub struct DeclAttrs {
   derive_eq : Bool
@@ -3854,6 +4014,10 @@ pub struct DeclAttrs {
   verify_opaque : Bool
   /// File-level inner attribute `#![verify]`.
   file_verify : Bool
+  has_wasm_import : Bool
+  wasm_import_mod : String
+  wasm_import_name : String
+  wasm_import_span : Span
 }
 
 ///|
@@ -3864,6 +4028,10 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut verify = false
   let mut verify_opaque = false
   let mut file_verify = false
+  let mut has_wasm_import = false
+  let mut wasm_import_mod = ""
+  let mut wasm_import_name = ""
+  let mut wasm_import_span = EMPTY_SPAN
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       Hash => {
@@ -3888,8 +4056,132 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "render_thread" ||
           attr_name == "into" ||
           attr_name == "verify" ||
-          attr_name == "verify_opaque"
-        if p_match_kind_lparen(p) {
+          attr_name == "verify_opaque" ||
+          attr_name == "wasm_import"
+        if attr_name == "wasm_import" {
+          if is_inner {
+            p_err(
+              p,
+              hash_sp,
+              "inner attribute `#![wasm_import]` is not supported; use `#wasm_import(\"mod\"[, \"name\"])` on an `extern \"C\" fn` declaration",
+              "`#wasm_import(\"mod\"[, \"name\"])`",
+              "`#![wasm_import]`",
+              "replace `#![wasm_import(...)]` with `#wasm_import(...)` above an `extern \"C\" fn`",
+            )
+          }
+          if has_wasm_import {
+            p_err(
+              p,
+              hash_sp,
+              "duplicate `#wasm_import` attribute on the same declaration",
+              "single `#wasm_import(...)` attribute",
+              "duplicate `#wasm_import`",
+              "remove the duplicate `#wasm_import(...)` attribute",
+            )
+          }
+          if p_match_kind_lparen(p) {
+            let wi_args : Array[String] = []
+            let mut wi_bad = false
+            let mut wi_empty_reported = false
+            let mut expect_arg = true
+            let mut pdepth = 1
+            while !p_is_eof(p) && pdepth > 0 {
+              let before = p.pos
+              match p_peek_kind(p) {
+                LParen => {
+                  wi_bad = true
+                  p_skip(p)
+                  pdepth = pdepth + 1
+                }
+                RParen => {
+                  p_skip(p)
+                  pdepth = pdepth - 1
+                }
+                StringLit(s) => {
+                  let sp_arg = p_peek_span(p)
+                  p_skip(p)
+                  if pdepth == 1 {
+                    if !expect_arg {
+                      wi_bad = true
+                    } else if s.length() == 0 {
+                      wi_bad = true
+                      wi_empty_reported = true
+                      p_err(
+                        p,
+                        sp_arg,
+                        "`#wasm_import` module and field names must be non-empty string literals",
+                        "non-empty string literal",
+                        "`\"\"`",
+                        "provide a non-empty Wasm import module/field name",
+                      )
+                    } else if !p_is_valid_utf8_str(s) {
+                      wi_bad = true
+                      wi_empty_reported = true
+                      p_err(
+                        p,
+                        sp_arg,
+                        "`#wasm_import` module and field names must be valid UTF-8",
+                        "valid UTF-8 string literal",
+                        "non-UTF-8 string literal",
+                        "remove raw non-UTF-8 byte escapes from `#wasm_import(...)`",
+                      )
+                    } else {
+                      wi_args.push(s)
+                    }
+                    expect_arg = false
+                  }
+                }
+                Comma => {
+                  p_skip(p)
+                  if pdepth == 1 {
+                    if expect_arg {
+                      wi_bad = true
+                    } else {
+                      expect_arg = true
+                    }
+                  }
+                }
+                _ => {
+                  if pdepth == 1 {
+                    wi_bad = true
+                  }
+                  p_skip(p)
+                }
+              }
+              if p.pos == before {
+                p_skip(p)
+              }
+            }
+            if expect_arg && wi_args.length() > 0 {
+              // Trailing comma not allowed to keep syntax canonical
+              wi_bad = true
+            }
+            if (wi_bad && !wi_empty_reported) || (!wi_empty_reported && (wi_args.length() == 0 || wi_args.length() > 2)) {
+              p_err(
+                p,
+                hash_sp,
+                "invalid `#wasm_import` arguments; expected `#wasm_import(\"mod\")` or `#wasm_import(\"mod\", \"name\")`",
+                "`#wasm_import(\"mod\")` or `#wasm_import(\"mod\", \"name\")`",
+                "`#wasm_import(...)`",
+                "pass 1 or 2 non-empty string literal arguments: `#wasm_import(\"mod\", \"name\")`",
+              )
+            } else if !wi_bad && !is_inner && !has_wasm_import {
+              has_wasm_import = true
+              wasm_import_span = hash_sp
+              wasm_import_mod = wi_args[0]
+              wasm_import_name = if wi_args.length() == 2 { wi_args[1] } else { "" }
+            }
+          } else {
+            p_err(
+              p,
+              hash_sp,
+              "`#wasm_import` requires module name argument: `#wasm_import(\"mod\")` or `#wasm_import(\"mod\", \"name\")`",
+              "`#wasm_import(\"mod\"[, \"name\"])`",
+              "`#wasm_import`",
+              "add `(\"mod\")` or `(\"mod\", \"name\")` after `#wasm_import`",
+            )
+          }
+        } else if p_match_kind_lparen(p) {
           let mut pdepth = 1
           while !p_is_eof(p) && pdepth > 0 {
             let before = p.pos
@@ -3938,7 +4230,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`",
+              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -3972,6 +4264,10 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     verify: verify,
     verify_opaque: verify_opaque,
     file_verify: file_verify,
+    has_wasm_import: has_wasm_import,
+    wasm_import_mod: wasm_import_mod,
+    wasm_import_name: wasm_import_name,
+    wasm_import_span: wasm_import_span,
   }
 }
 
@@ -4019,11 +4315,31 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       file_verify = true
     }
     if p_is_eof(p) {
+      if attrs.has_wasm_import {
+        p_err(
+          p,
+          attrs.wasm_import_span,
+          "`#wasm_import` must be followed by an imported `extern \"C\" fn` declaration",
+          "`extern \"C\" fn`",
+          "end of file",
+          "add an imported `extern \"C\" fn` declaration after `#wasm_import(...)`",
+        )
+      }
       break
     }
     let start_span = p_peek_span(p)
     match p_peek_kind(p) {
       KwImport => {
+        if attrs.has_wasm_import {
+          p_err(
+            p,
+            attrs.wasm_import_span,
+            "`#wasm_import` is only allowed on imported `extern \"C\" fn` declarations",
+            "`extern \"C\" fn`",
+            "`import`",
+            "move `#wasm_import(...)` directly above an imported `extern \"C\" fn` declaration",
+          )
+        }
         imports.push(p_parse_import_decl(p, start_span))
         continue
       }
@@ -4045,6 +4361,30 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       }
       _ => ()
     }
+    if attrs.has_wasm_import {
+      match p_peek_kind(p) {
+        KwExtern =>
+          if is_val {
+            p_err(
+              p,
+              start_span,
+              "`val` modifier is only allowed on `struct` declarations",
+              "`struct`",
+              "`extern`",
+              "remove `val` before `extern`",
+            )
+          }
+        _ =>
+          p_err(
+            p,
+            attrs.wasm_import_span,
+            "`#wasm_import` is only allowed on imported `extern \"C\" fn` declarations",
+            "`extern \"C\" fn`",
+            "`" + p_peek(p).raw + "`",
+            "move `#wasm_import(...)` directly above an imported `extern \"C\" fn` declaration",
+          )
+      }
+    }
     match p_peek_kind(p) {
       KwStruct =>
         decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, start_span))
@@ -4062,7 +4402,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
         decls.push(p_parse_enum_decl(p, is_pub, derive_eq, start_span))
       }
       KwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span))
-      KwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, start_span))
+      KwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span))
       KwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
       KwImpl => decls.push(p_parse_impl_decl(p, is_pub, attrs.verify, start_span))
       KwLet => decls.push(p_parse_const_decl(p, is_pub, start_span))
