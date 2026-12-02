@@ -6714,4 +6714,145 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/long7.wasm" "$WSZ_DIR/long8.wasm" "$PION_WASM_RT"
 
+# Regression 6 (R2 P1): enum variant shadowed by `extern "C" fn` and top-level closure must NEVER be treated as pure.
+cat > "$WSZ_DIR/shadow_ctor_extern.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+enum Ev {
+  Hit(Int)
+}
+
+pub extern "C" fn Hit(x : Int) -> Int {
+  LOG.push(x)
+  x
+}
+
+let UNUSED : Int = Hit(1)
+
+pub fn main(world : World) -> Int {
+  io_println(world, LOG.length().to_string())
+  0
+}
+EOF
+cat > "$WSZ_DIR/shadow_ctor_closure.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+enum Ev {
+  Hit(Int)
+}
+
+let Hit : (Int) -> Int = fn(x : Int) -> Int {
+  LOG.push(x)
+  x
+}
+
+let UNUSED : Int = Hit(1)
+
+pub fn main(world : World) -> Int {
+  io_println(world, LOG.length().to_string())
+  0
+}
+EOF
+for sc in shadow_ctor_extern shadow_ctor_closure; do
+  PION_CACHE_DIR="$WSZ_CAS/$sc" "$PIONC" build --release "$WSZ_DIR/$sc.pion" -o "$WSZ_DIR/${sc}_nat"
+  SC_NAT=$("$WSZ_DIR/${sc}_nat")
+  PION_CACHE_DIR="$WSZ_CAS/$sc" PION_NO_WASM_OPT=1 \
+    "$PIONC" build --release --target wasm32 "$WSZ_DIR/$sc.pion" -o "$WSZ_DIR/$sc.wasm"
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, expected, label] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "1" || expected.trim() !== "1") {
+    console.error("FAIL " + label + ": nat=" + expected.trim() + " wasm=" + out.trim() + " rc=" + rc);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (" + label + " nat=1 wasm=1): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/$sc.wasm" "$PION_WASM_RT" "$SC_NAT" "$sc"
+done
+
+# Regression 7 (R2 P2): packages whose names contain `_fn_` or `_m_` must still prune unread pure consts.
+MFN_DIR="$WSZ_DIR/ws_fn_pkg"
+mkdir -p "$MFN_DIR/packages/math_fn_ops" "$MFN_DIR/packages/math_m_ops" "$MFN_DIR/packages/app"
+cat > "$MFN_DIR/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/math_fn_ops", "packages/math_m_ops", "packages/app"]
+EOF
+cat > "$MFN_DIR/packages/math_fn_ops/pion.toml" <<'EOF'
+[package]
+name = "math_fn_ops"
+version = "0.1.0"
+EOF
+cat > "$MFN_DIR/packages/math_fn_ops/lib.pion" <<'EOF'
+pub let UNREAD_FN_PKG_ARR : Array[String] = ["SENTINEL_MATH_FN_OPS_UNREAD_111"]
+let PRIV_FN_PKG_ARR : Array[String] = ["SENTINEL_MATH_FN_OPS_PRIV_222"]
+pub fn live_fn_val() -> Int { 41 }
+EOF
+cat > "$MFN_DIR/packages/math_m_ops/pion.toml" <<'EOF'
+[package]
+name = "math_m_ops"
+version = "0.1.0"
+EOF
+cat > "$MFN_DIR/packages/math_m_ops/lib.pion" <<'EOF'
+pub let UNREAD_M_PKG_ARR : Array[String] = ["SENTINEL_MATH_M_OPS_UNREAD_333"]
+pub fn live_m_val() -> Int { 1 }
+EOF
+cat > "$MFN_DIR/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+math_fn_ops = { path = "../math_fn_ops" }
+math_m_ops = { path = "../math_m_ops" }
+EOF
+cat > "$MFN_DIR/packages/app/main.pion" <<'EOF'
+import "math_fn_ops"
+import "math_m_ops"
+
+pub fn main(world : World) -> Int {
+  io_println(world, (math_fn_ops::live_fn_val() + math_m_ops::live_m_val()).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/fn_pkg" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$MFN_DIR/packages/app" -o "$WSZ_DIR/fn_pkg.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const txt = bytes.toString("latin1");
+  for (const dead of [
+    "SENTINEL_MATH_FN_OPS_UNREAD_111",
+    "SENTINEL_MATH_FN_OPS_PRIV_222",
+    "SENTINEL_MATH_M_OPS_UNREAD_333",
+  ]) {
+    if (txt.includes(dead)) {
+      console.error("FAIL: unread const sentinel survived in _fn_/_m_ package:", dead);
+      process.exit(1);
+    }
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "42") {
+    console.error("FAIL fn_pkg:", rc, out);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (_fn_/_m_ package name pure const DCE): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/fn_pkg.wasm" "$PION_WASM_RT"
+
 echo "p29c_wasm32 E2E: OK"

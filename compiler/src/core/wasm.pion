@@ -1105,40 +1105,55 @@ fn wasm_parse_inst_span(s : String, a0 : Int, b0 : Int, empty_tys : Array[Int]) 
 }
 
 ///|
-/// Recognizes compiler-emitted `$pion_icp_<pkg>const_<name>` helpers (either bare
-/// `pion_icp_*` or package-namespaced `p_<pkg>__<8hex>__pion_icp_*`), rejecting user
-/// functions (`pion_fn_*` / `*_fn_*`) whose user identifier happens to contain `__pion_icp_`.
-fn wasm_find_icp_marker(name : String) -> Int {
-  if name.starts_with("pion_icp_") {
-    return 0
-  }
-  if !name.starts_with("p_") {
+/// Resolves a compiler-emitted `$pion_icp_*` helper name to its target const data
+/// symbol index in `data_by_name`, or `-1` if `fname` is not a compiler ICP helper.
+/// User functions always mangle under `pion_[pkg_...]fn_` / `pion_[pkg_...]m_` (or
+/// `p_<ns>__...` after `wasm_namespace_local_ssa`), whereas `wasm_namespace_local_ssa`
+/// preserves the leading `pion_icp_` prefix with a length-delimited namespace tag
+/// `pion_icp_u<len>_<prefix><rest>`, making matching exact for every package name.
+fn wasm_resolve_icp_target_data(
+  fname : String,
+  data_by_name : Map[String, Int],
+) -> Int {
+  if !fname.starts_with("pion_icp_") {
     return -1
   }
-  let n = name.length()
-  let mut i = 2
-  while i + 11 <= n {
-    if str_code_at(name, i) == 95 &&
-      str_code_at(name, i + 1) == 95 &&
-      str_code_at(name, i + 2) == 112 &&
-      str_code_at(name, i + 3) == 105 &&
-      str_code_at(name, i + 4) == 111 &&
-      str_code_at(name, i + 5) == 110 &&
-      str_code_at(name, i + 6) == 95 &&
-      str_code_at(name, i + 7) == 105 &&
-      str_code_at(name, i + 8) == 99 &&
-      str_code_at(name, i + 9) == 112 &&
-      str_code_at(name, i + 10) == 95 {
-      // Prefix before `__pion_icp_` is `p_<pkg>__<8hex>`; never contains `_fn_` or `_m_`.
-      let pfx = slice_str(name, 0, i)
-      if pfx.contains("_fn_") || pfx.contains("_m_") {
-        return -1
+  let n = fname.length()
+  if n > 11 && str_code_at(fname, 9) == 117 {
+    // `pion_icp_u<len>_<prefix><rest>`
+    let mut p = 10
+    let mut plen = 0
+    while p < n {
+      let c = str_code_at(fname, p)
+      if c >= 48 && c <= 57 {
+        plen = plen * 10 + (c - 48)
+        p = p + 1
+      } else {
+        break
       }
-      return i + 2
     }
-    i = i + 1
+    if p > 10 && p < n && str_code_at(fname, p) == 95 && plen > 0 && p + 1 + plen < n {
+      let pfx_start = p + 1
+      let rest_start = pfx_start + plen
+      let rest = slice_str(fname, rest_start, n)
+      let exp_dsym = "pion_" + rest
+      match data_by_name.get(exp_dsym) {
+        Some(tdi) => return tdi
+        None => {
+          let priv_dsym = slice_str(fname, pfx_start, rest_start) + exp_dsym
+          match data_by_name.get(priv_dsym) {
+            Some(tdi) => return tdi
+            None => return -1
+          }
+        }
+      }
+    }
   }
-  -1
+  let exp_dsym = "pion_" + slice_str(fname, 9, n)
+  match data_by_name.get(exp_dsym) {
+    Some(tdi) => tdi
+    None => -1
+  }
 }
 
 ///|
@@ -1485,21 +1500,7 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
     let fname = raw_f_name[fi]
     let mut target_di = -1
     if !raw_f_exp[fi] {
-      let icp_pos = wasm_find_icp_marker(fname)
-      if icp_pos >= 0 {
-        let exp_dsym = "pion_" + slice_str(fname, icp_pos + 9, fname.length())
-        match data_by_name.get(exp_dsym) {
-          Some(tdi) => target_di = tdi
-          None =>
-            if icp_pos > 0 {
-              let priv_dsym = slice_str(fname, 0, icp_pos) + exp_dsym
-              match data_by_name.get(priv_dsym) {
-                Some(tdi) => target_di = tdi
-                None => ()
-              }
-            }
-        }
-      }
+      target_di = wasm_resolve_icp_target_data(fname, data_by_name)
     }
     icp_target_data.push(target_di)
     fi = fi + 1
@@ -1745,7 +1746,7 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
             let mut drop_it = false
             if inst.op == "call" && inst.args.length() == 1 && str_code_at(inst.args[0], 0) == 36 {
               let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-              if wasm_find_icp_marker(csym) >= 0 {
+              if csym.starts_with("pion_icp_") {
                 match func_by_name.get(csym) {
                   Some(tfi) =>
                     if icp_target_data[tfi] >= 0 && !live_funcs[tfi] {
@@ -7699,6 +7700,8 @@ pub fn wasm_namespace_local_ssa(ssa : String, prefix : String) -> String {
         "pion_drop_enum_" + prefix + slice_str(sym, 15, sym.length())
       } else if sym.starts_with("pion_drop_clo_") {
         "pion_drop_clo_" + prefix + slice_str(sym, 14, sym.length())
+      } else if sym.starts_with("pion_icp_") {
+        "pion_icp_u" + prefix.length().to_string() + "_" + prefix + slice_str(sym, 9, sym.length())
       } else {
         prefix + sym
       }
