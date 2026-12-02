@@ -1199,7 +1199,7 @@ fn wasm_scan_raw_sym_refs(
       i = i + 1
     } else if c == 36 {
       let mut j = i + 1
-      while j < to && wasm_is_sym_char(str_code_at(ssa, j)) {
+      while j < to && wasm_is_qbe_ident_char(str_code_at(ssa, j)) {
         j = j + 1
       }
       if j > i + 1 {
@@ -1382,7 +1382,10 @@ fn wasm_rewrite_func_sym_aliases(f : WasmFunc, aliases : Map[String, String]) ->
       while ai < args.length() {
         let a = args[ai]
         if a.length() > 1 && str_code_at(a, 0) == 36 {
-          args[ai] = wasm_rewrite_sym_ref(a, aliases)
+          let nr = wasm_rewrite_sym_ref(a, aliases)
+          if nr != a {
+            args[ai] = nr
+          }
         }
         ai = ai + 1
       }
@@ -1489,7 +1492,7 @@ fn wasm_span_refs_any_sym_bool(
       i = i + 1
     } else if c == 36 {
       let mut j = i + 1
-      while j < bb && wasm_is_sym_char(str_code_at(ssa, j)) {
+      while j < bb && wasm_is_qbe_ident_char(str_code_at(ssa, j)) {
         j = j + 1
       }
       if j > i + 1 && targets.contains(slice_str(ssa, i + 1, j)) {
@@ -1540,7 +1543,7 @@ fn wasm_scan_ol_names_span(
     } else if c == 36 {
       if i + 11 <= bb && wasm_starts_with_at(ssa, i + 1, bb, "__pion_ol_") {
         let mut j = i + 11
-        while j < bb && wasm_is_sym_char(str_code_at(ssa, j)) {
+        while j < bb && wasm_is_qbe_ident_char(str_code_at(ssa, j)) {
           j = j + 1
         }
         existing_names.set(slice_str(ssa, i + 1, j), true)
@@ -1557,6 +1560,8 @@ fn wasm_scan_ol_names_span(
 ///|
 /// Records all direct `call $sym` targets inside raw SSA body `[ba..bb)` after applying `aliases`
 /// (filtered to `cand_drop_masks` so `direct_called` only stores relevant candidates).
+/// Uses the exact same `(` callee delimiter as `wasm_parse_inst_span` so QBE symbols containing
+/// `.` or `$` (e.g. `$pion_drop_slots_0.v1`) are matched verbatim.
 fn wasm_scan_direct_calls_span(
   ssa : String,
   ba : Int,
@@ -1599,11 +1604,9 @@ fn wasm_scan_direct_calls_span(
         }
         if wasm_starts_with_at(ssa, ca, ce, "call ") {
           let sa = wasm_skip_ws_range(ssa, ca + 5, ce)
-          if sa < ce && str_code_at(ssa, sa) == 36 {
-            let mut sb = sa + 1
-            while sb < ce && wasm_is_sym_char(str_code_at(ssa, sb)) {
-              sb = sb + 1
-            }
+          let lp = wasm_find_char_range(ssa, 40, sa, ce)
+          if lp > sa && str_code_at(ssa, sa) == 36 {
+            let sb = wasm_rtrim_ws_range(ssa, sa, lp)
             if sb > sa + 1 {
               let raw_sym = slice_str(ssa, sa + 1, sb)
               let eff_sym = match aliases.get(raw_sym) {
@@ -1623,10 +1626,14 @@ fn wasm_scan_direct_calls_span(
 }
 
 ///|
-/// Computes `(hot_loop_callees, has_nested_loop, has_ol_ref)` for a materialized `WasmFunc`
-/// in a single CFG pass during Round 0, eliminating redundant full-function re-parsing in
-/// Steps 3 and 4 of `wasm_stream_dedup_and_prepare`.
-fn wasm_func_loop_meta(f : WasmFunc, empty_strs : Array[String]) -> (Array[String], Bool, Bool) {
+/// Computes `(hot_loop_callees, has_nested_loop, has_ol_ref, cfg_loop_end)` for a materialized
+/// `WasmFunc` in a single CFG pass during Round 0, eliminating redundant full-function re-parsing
+/// in Steps 3 and 4 and avoiding recomputing structured CFG analysis during outlining and Pass 5.
+fn wasm_func_loop_meta(
+  f : WasmFunc,
+  empty_strs : Array[String],
+  empty_ints : Array[Int],
+) -> (Array[String], Bool, Bool, Array[Int]) {
   let nb = f.blocks.length()
   let mut has_ol_ref = false
   let mut has_backedge = false
@@ -1693,11 +1700,11 @@ fn wasm_func_loop_meta(f : WasmFunc, empty_strs : Array[String]) -> (Array[Strin
     bi = bi + 1
   }
   if !has_backedge {
-    return (empty_strs, false, has_ol_ref)
+    return (empty_strs, false, has_ol_ref, empty_ints)
   }
   let ple = wasm_analyze_structured_cfg(f, bidx)
   if ple.length() != nb {
-    return (empty_strs, false, has_ol_ref)
+    return (empty_strs, false, has_ol_ref, empty_ints)
   }
   let in_hot_loop : Array[Bool] = []
   let mut pbi = 0
@@ -1756,7 +1763,7 @@ fn wasm_func_loop_meta(f : WasmFunc, empty_strs : Array[String]) -> (Array[Strin
     }
     pbi = pbi + 1
   }
-  (if callees.length() > 0 { callees } else { empty_strs }, has_nested_loop, has_ol_ref)
+  (if callees.length() > 0 { callees } else { empty_strs }, has_nested_loop, has_ol_ref, ple)
 }
 
 ///|
@@ -2059,7 +2066,7 @@ fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> 
           if dssa.code_unit_at(p) == 36 {
             let s0 = p + 1
             let mut s1 = s0
-            while s1 < end_p && wasm_is_sym_char(dssa.code_unit_at(s1)) {
+            while s1 < end_p && wasm_is_qbe_ident_char(dssa.code_unit_at(s1)) {
               s1 = s1 + 1
             }
             if s1 > s0 {
@@ -7446,6 +7453,24 @@ fn wasm_func_bucket_key(f : WasmFunc) -> Int {
       let c1 = if oplen > 1 { str_code_at(inst.op, oplen - 1) } else { 0 }
       let sig = (inst.dst_ty << 20) | (inst.args.length() << 14) | (oplen << 10) | ((c0 & 31) << 5) | (c1 & 31)
       h = (h ^ sig.to_int64()) * 1099511628211L
+      // Mix alpha-invariant and alias-invariant numeric constant operands so
+      // same-shape functions with distinct constants do not collide into the same bucket.
+      let mut ai = 0
+      while ai < inst.args.length() {
+        let a = inst.args[ai]
+        let alen = a.length()
+        if alen > 0 {
+          let ac0 = str_code_at(a, 0)
+          if (ac0 >= 48 && ac0 <= 57) || ac0 == 45 {
+            let mut k = 0
+            while k < alen {
+              h = (h ^ str_code_at(a, k).to_int64()) * 1099511628211L
+              k = k + 1
+            }
+          }
+        }
+        ai = ai + 1
+      }
       ii = ii + 1
     }
     bi = bi + 1
@@ -7927,6 +7952,13 @@ fn wasm_dce_module(parsed : WasmModuleParsed) -> WasmModuleParsed {
 ///|
 fn wasm_is_sym_char(c : Int) -> Bool {
   (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+/// QBE identifier characters accepted inside `$sym` names (`vendor/qbe/parse.c:355`):
+/// ASCII letters, digits, `_`, `.`, and `$`.
+fn wasm_is_qbe_ident_char(c : Int) -> Bool {
+  wasm_is_sym_char(c) || c == 46 || c == 36
 }
 
 ///|
@@ -15274,6 +15306,7 @@ struct WasmStreamReady {
   f_param_tys : Array[Array[Int]]
   outlined_overrides : Map[Int, WasmFunc]
   extra_funcs : Array[WasmFunc]
+  cfg_cache : Map[String, Array[Int]]
   has_explicit_roots : Bool
 }
 
@@ -15419,6 +15452,8 @@ fn wasm_stream_dedup_and_prepare(
   }
 
   // 2. Streaming multi-round identical-function dedup (up to 6 rounds) + strict-jnz check on round 0
+  let cfg_cache : Map[String, Array[Int]] = Map([])
+  let mut prev_bucket_cnt : Map[Int, Int] = Map([])
   let mut changed_raw_syms : Map[String, Bool] = Map([])
   let mut round = 0
   while round < 6 {
@@ -15432,10 +15467,13 @@ fn wasm_stream_dedup_and_prepare(
         wasm_verify_strict_jnz_one(f)
         live_ret_tys[li] = f.ret_ty
         live_param_tys[li] = f.param_tys
-        let (lcallees, has_nested, has_ol) = wasm_func_loop_meta(f, empty_strs)
+        let (lcallees, has_nested, has_ol, ple) = wasm_func_loop_meta(f, empty_strs, empty_tys)
         live_loop_callees[li] = lcallees
         live_has_nested_loop[li] = has_nested
         live_has_ol_ref[li] = has_ol
+        if ple.length() > 0 {
+          cfg_cache.set(f.name, ple)
+        }
         if !f_is_root[ai] {
           let bk = wasm_func_bucket_key(f)
           f_bkeys[ai] = bk
@@ -15447,30 +15485,37 @@ fn wasm_stream_dedup_and_prepare(
           bucket_dirty.set(bk, true)
         }
       } else {
-        let is_dirty = wasm_span_refs_any_sym_bool(
-          units[idx_live.f_unit[li]],
-          idx_live.f_ba[li],
-          idx_live.f_bb[li],
-          changed_raw_syms,
-        )
         if !f_is_root[ai] {
-          if is_dirty {
-            let f = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
-            f_bkeys[ai] = wasm_func_bucket_key(f)
-          }
+          // `wasm_func_bucket_key` depends only on signature, CFG/instruction shape,
+          // opcodes, and numeric literals (alpha- & alias-invariant), so rewriting
+          // `$sym` aliases never changes `f_bkeys[ai]` and singleton buckets (`prev <= 1`)
+          // can never collide on later rounds.
           let bk = f_bkeys[ai]
-          let prev = match bucket_cnt.get(bk) {
+          let prev_bcnt = match prev_bucket_cnt.get(bk) {
             Some(c) => c
             None => 0
           }
-          bucket_cnt.set(bk, prev + 1)
-          if is_dirty {
-            bucket_dirty.set(bk, true)
+          if prev_bcnt > 1 {
+            let prev = match bucket_cnt.get(bk) {
+              Some(c) => c
+              None => 0
+            }
+            bucket_cnt.set(bk, prev + 1)
+            if !bucket_dirty.contains(bk) &&
+              wasm_span_refs_any_sym_bool(
+                units[idx_live.f_unit[li]],
+                idx_live.f_ba[li],
+                idx_live.f_bb[li],
+                changed_raw_syms,
+              ) {
+              bucket_dirty.set(bk, true)
+            }
           }
         }
       }
       ai = ai + 1
     }
+    prev_bucket_cnt = bucket_cnt
 
     let fn_aliases : Map[String, String] = Map([])
     let fn_alias_keys : Array[String] = []
@@ -15621,10 +15666,11 @@ fn wasm_stream_dedup_and_prepare(
           existing_names,
           ol_seq_box,
           extra_funcs,
-          None,
+          Some(cfg_cache),
         )
         if did_ol {
           outlined_overrides.set(li, nf)
+          cfg_cache.remove(fname)
         }
         nf
       } else {
@@ -15759,6 +15805,7 @@ fn wasm_stream_dedup_and_prepare(
     f_param_tys: f_param_tys,
     outlined_overrides: outlined_overrides,
     extra_funcs: extra_funcs,
+    cfg_cache: cfg_cache,
     has_explicit_roots: has_explicit_roots,
   }
 }
@@ -17415,10 +17462,11 @@ pub fn emit_wasm_from_ssa_units_prof(
       user_code_bodies.push(wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
     } else {
       let f = wasm_stream_get_func(safe_units, idx_live, stream, fi, empty_tys)
-      user_code_bodies.push(wasm_int_array_to_bytes(wasm_compile_func(ctx, f, None)))
+      user_code_bodies.push(wasm_int_array_to_bytes(wasm_compile_func(ctx, f, stream.cfg_cache.get(fname))))
     }
     fi = fi + 1
   }
+  stream.cfg_cache.clear()
   stream.outlined_overrides.clear()
   stream.extra_funcs.clear()
   stream.aliases.clear()

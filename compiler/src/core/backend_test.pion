@@ -25090,60 +25090,123 @@ test "wasm32_static_consts_pure_dce_freeze_elision_and_packed_strings" {
 
 ///|
 test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
-  // Exercises all streaming Wasm32 pipeline phases on a multi-unit module:
+  // Exercises all streaming Wasm32 pipeline phases across 2 units:
   // 1) multi-round transitive identical-function dedup (`leaf_a`/`leaf_b` -> `mid_a`/`mid_b`),
-  // 2) nested-loop outlining (`outer_nested`) with hot-loop callee protection (`hot_callee`),
-  // 3) slot-drop mask extraction & dead-icp stripping,
-  // 4) exact determinism across raw and `--wasm-names` emission.
+  // 2) depth-2 nested-loop outlining (`main` -> `__pion_ol_0`) AND hot-loop callee protection
+  //    (`hot_callee` also contains a depth-2 nested loop, so no `__pion_ol_1` may be emitted),
+  // 3) slot-drop mask stripping (`$pion_drop_slots_1` stripped when only address-taken) vs
+  //    directly-called dotted QBE symbol (`$pion_drop_slots_0.v1` kept & never a host import),
+  // 4) dead pure-const `$pion_icp_*` stripping from `$pion_init_consts` & data,
+  // 5) exact byte determinism across raw and `--wasm-names` emission.
   let unit_a =
-    #|function w $leaf_a(w %x) {
+    #|data $pion_const_dead = align 8 { b "DEAD_ICP_SENTINEL_7733\0" }
+    #|function $pion_icp_const_dead() {
+    #|@start
+    #|  storel 0, $pion_const_dead
+    #|  ret
+    #|}
+    #|export function $pion_init_consts() {
+    #|@start
+    #|  call $pion_icp_const_dead()
+    #|  ret
+    #|}
+    #|export function w $pion_fn_u0__leaf_a(w %x) {
     #|@start
     #|  %r =w add %x, 7
     #|  ret %r
     #|}
-    #|function w $leaf_b(w %y) {
+    #|export function w $pion_fn_u0__leaf_b(w %y) {
     #|@start
     #|  %r =w add %y, 7
     #|  ret %r
     #|}
-    #|function w $mid_a(w %x) {
+    #|export function w $pion_fn_u0__mid_a(w %x) {
     #|@start
-    #|  %r =w call $leaf_a(w %x)
+    #|  %r =w call $pion_fn_u0__leaf_a(w %x)
     #|  ret %r
     #|}
-    #|function w $mid_b(w %x) {
+    #|export function w $pion_fn_u0__mid_b(w %x) {
     #|@start
-    #|  %r =w call $leaf_b(w %x)
+    #|  %r =w call $pion_fn_u0__leaf_b(w %x)
     #|  ret %r
     #|}
-    #|function w $hot_callee(w %x) {
+  let unit_b =
+    #|data $pion_drop_tbl = align 8 { l $pion_drop_slots_1 }
+    #|function $pion_drop_slots_1(l %p) {
     #|@start
-    #|  %r =w mul %x, 3
-    #|  ret %r
+    #|  %p1 =l add %p, 8
+    #|  %v =l loadl %p1
+    #|  call $pion_rc_dec(l %v)
+    #|  ret
     #|}
-    #|export function w $main() {
+    #|function $pion_drop_slots_0.v1(l %p) {
+    #|@start
+    #|  %v =l loadl %p
+    #|  call $pion_rc_dec(l %v)
+    #|  ret
+    #|}
+    #|function w $hot_callee(w %n) {
     #|@start
     #|  %s =l alloc4 4
-    #|  storew 0, %s
     #|  %i =l alloc4 4
+    #|  %j =l alloc4 4
+    #|  storew 0, %s
+    #|  storew 0, %i
+    #|  jmp @houter
+    #|@houter
+    #|  %iv =w loadw %i
+    #|  %oc =w csltw %iv, %n
+    #|  jnz %oc, @hobody, @hoend
+    #|@hobody
+    #|  storew 0, %j
+    #|  jmp @hinner
+    #|@hinner
+    #|  %jv =w loadw %j
+    #|  %ic =w csltw %jv, %n
+    #|  jnz %ic, @hibody, @hiend
+    #|@hibody
+    #|  %sv =w loadw %s
+    #|  %pr =w mul %jv, 3
+    #|  %ns =w add %sv, %pr
+    #|  storew %ns, %s
+    #|  %nj =w add %jv, 1
+    #|  storew %nj, %j
+    #|  jmp @hinner
+    #|@hiend
+    #|  %ni =w add %iv, 1
+    #|  storew %ni, %i
+    #|  jmp @houter
+    #|@hoend
+    #|  %res =w loadw %s
+    #|  ret %res
+    #|}
+    #|export function w $main(w %n, l %p) {
+    #|@start
+    #|  call $pion_init_consts()
+    #|  call $pion_drop_slots_0.v1(l %p)
+    #|  %tref =l loadl $pion_drop_tbl
+    #|  %s =l alloc4 4
+    #|  %i =l alloc4 4
+    #|  %j =l alloc4 4
+    #|  storew 0, %s
     #|  storew 0, %i
     #|  jmp @outer
     #|@outer
     #|  %iv =w loadw %i
-    #|  %oc =w csltw %iv, 4
+    #|  %oc =w csltw %iv, %n
     #|  jnz %oc, @obody, @oend
     #|@obody
-    #|  %j =l alloc4 4
     #|  storew 0, %j
     #|  jmp @inner
     #|@inner
     #|  %jv =w loadw %j
-    #|  %ic =w csltw %jv, 4
+    #|  %ic =w csltw %jv, %n
     #|  jnz %ic, @ibody, @iend
     #|@ibody
     #|  %hc =w call $hot_callee(w %jv)
+    #|  %pr =w mul %hc, 3
     #|  %sv =w loadw %s
-    #|  %ns =w add %sv, %hc
+    #|  %ns =w add %sv, %pr
     #|  storew %ns, %s
     #|  %nj =w add %jv, 1
     #|  storew %nj, %j
@@ -25153,17 +25216,18 @@ test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
     #|  storew %ni, %i
     #|  jmp @outer
     #|@oend
-    #|  %a =w call $mid_a(w 10)
-    #|  %b =w call $mid_b(w 20)
+    #|  %a =w call $pion_fn_u0__mid_a(w 10)
+    #|  %b =w call $pion_fn_u0__mid_b(w 20)
     #|  %sv2 =w loadw %s
     #|  %t1 =w add %a, %b
     #|  %t2 =w add %t1, %sv2
-    #|  ret %t2
+    #|  %t3 =w add %t2, %tref
+    #|  ret %t3
     #|}
   let stages : Array[String] = []
-  let w1 = emit_wasm_from_ssa_units_opts([unit_a], false, fn(s : String) -> Unit { stages.push(s) })
-  let w2 = emit_wasm_from_ssa_units_opts([unit_a], false, fn(_s : String) -> Unit { () })
-  let wn = emit_wasm_from_ssa_units_opts([unit_a], true, fn(_s : String) -> Unit { () })
+  let w1 = emit_wasm_from_ssa_units_opts([unit_a, unit_b], false, fn(s : String) -> Unit { stages.push(s) })
+  let w2 = emit_wasm_from_ssa_units_opts([unit_a, unit_b], false, fn(_s : String) -> Unit { () })
+  let wn = emit_wasm_from_ssa_units_opts([unit_a, unit_b], true, fn(_s : String) -> Unit { () })
   assert_true(w1.length() > 32, "wasm output too small")
   assert_eq(w1.length(), w2.length())
   let mut bi = 0
@@ -25188,8 +25252,42 @@ test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
     }
     false
   }
-  // `mid_b` must fold into `mid_a` on round 2 after `leaf_b` folds into `leaf_a` on round 1.
-  assert_true(has_ascii(wn, "mid_a"), "canonical mid_a missing")
-  assert_true(!has_ascii(wn, "mid_b"), "duplicate mid_b must be deduped transitively")
+  // 1) Multi-round transitive dedup across units
+  assert_true(has_ascii(wn, "pion_fn_u0__mid_a"), "canonical mid_a missing")
+  assert_true(!has_ascii(wn, "pion_fn_u0__mid_b"), "duplicate mid_b must be deduped transitively")
+  assert_true(!has_ascii(wn, "pion_fn_u0__leaf_b"), "duplicate leaf_b must be deduped")
+  // 2) Outlining ran for `main` (`__pion_ol_0`) and skipped `hot_callee` (no `__pion_ol_1`)
+  assert_true(has_ascii(wn, "__pion_ol_0"), "expected outlined nested loop helper __pion_ol_0")
+  assert_true(!has_ascii(wn, "__pion_ol_1"), "hot_callee nested loop must not be outlined")
   assert_true(has_ascii(wn, "hot_callee"), "hot_callee missing")
+  // 3) Uncalled slot-drop stripped, directly-called dotted slot-drop preserved & not imported
+  assert_true(!has_ascii(wn, "pion_drop_slots_1"), "uncalled slot-drop should be stripped by slot_drop_masks")
+  assert_true(has_ascii(wn, "pion_drop_slots_0.v1"), "directly-called dotted destructor must be kept")
+  let imps = test_aa1_extract_import_names(w1)
+  for sym in imps {
+    assert_true(sym != "pion_drop_slots_0.v1", "dotted local destructor became host import")
+    assert_true(sym != "pion_fn_u0__mid_a", "local cross-unit mid_a became host import")
+    assert_true(sym != "pion_fn_u0__mid_b", "local cross-unit mid_b became host import")
+  }
+  // 4) Dead pure-const ICP helper and sentinel data stripped
+  assert_true(!has_ascii(wn, "pion_icp_const_dead"), "dead icp helper leaked into wasm")
+  assert_true(!has_ascii(w1, "DEAD_ICP_SENTINEL_7733"), "dead icp sentinel leaked into wasm")
+
+  // Standalone dotted slot-drop differential regression (no explicit exports)
+  let dotted_ssa =
+    #|function $pion_drop_slots_0.v1(l %p) {
+    #|@begin
+    #|  %v =l loadl %p
+    #|  call $pion_rc_dec(l %v)
+    #|  ret
+    #|}
+    #|function $use(l %p) {
+    #|@begin
+    #|  call $pion_drop_slots_0.v1(l %p)
+    #|  ret
+    #|}
+  let dotted_imps = test_aa1_extract_import_names(emit_wasm_from_ssa(dotted_ssa))
+  for sym in dotted_imps {
+    assert_true(sym != "pion_drop_slots_0.v1", "local destructor became host import")
+  }
 }
