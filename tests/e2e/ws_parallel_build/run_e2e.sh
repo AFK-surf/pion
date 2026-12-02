@@ -2477,6 +2477,95 @@ if [ "$D6H_BLD_WARM" != "$D6H_BLD_COLD" ] || ! printf '%s\n' "$D6H_BLD_WARM" | g
   echo "FAIL [D.6h-build-alias-diag]: warm vs cold build JSON diagnostics diverged:\nWARM=$D6H_BLD_WARM\nCOLD=$D6H_BLD_COLD" >&2
   exit 1
 fi
+# 6h-2 (R4-red -> R5-green): alias equal to another transitive package's canonical id (`ghost__<8hex>`)
+# must NOT be rewritten a second time by sequential display-map replacement.
+GHOST_CID=$(printf 'path|../ghost|ghost' | python3 -c 'import hashlib,sys; print("ghost__" + hashlib.sha256(sys.stdin.read().encode()).hexdigest()[:8])')
+cat > "$D6H_WS/app/src/main.pion" <<EOF
+import "origin" as ${GHOST_CID}
+import "mid" as m
+pub fn main() -> Int {
+  let _ = m::m1()
+  ${GHOST_CID}::take_item(123)
+}
+EOF
+D6H2_WARM=$(PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h2_err_w" 2>&1 || true)
+D6H2_COLD=$(PION_CACHE_DIR="$CAS_D6H_COLD" "$PIONC" build --jobs 2 "$D6H_WS/app" -o "$TMP_DIR/d6h2_err_c" 2>&1 || true)
+if [ "$D6H2_WARM" != "$D6H2_COLD" ] || ! printf '%s\n' "$D6H2_WARM" | grep -q "${GHOST_CID}::Item"; then
+  echo "FAIL [D.6h-canon-alias-diag]: warm vs cold canon-id alias diagnostics diverged:\nWARM=$D6H2_WARM\nCOLD=$D6H2_COLD" >&2
+  exit 1
+fi
+
+# 6j (R4-red -> R5-green): backward-compatible undeclared transitive `import "leaf"` (app -> mid -> leaf
+# where mid does not expose leaf) must build cleanly AND invalidate app's CAS check/build when leaf's signature changes.
+D6J_WS="$TMP_DIR/ws_d6j_trans_import"
+mkdir -p "$D6J_WS/leaf/src" "$D6J_WS/mid/src" "$D6J_WS/app/src" "$TMP_DIR/d6j_out"
+cat > "$D6J_WS/leaf/pion.toml" <<'EOF'
+[package]
+name = "leaf"
+version = "0.1.0"
+EOF
+cat > "$D6J_WS/leaf/src/lib.pion" <<'EOF'
+pub fn answer() -> Int { 42 }
+pub fn l2() -> Int { 2 }
+pub fn l3() -> Int { 3 }
+pub fn l4() -> Int { 4 }
+EOF
+cat > "$D6J_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+leaf = { path = "../leaf" }
+EOF
+cat > "$D6J_WS/mid/src/lib.pion" <<'EOF'
+import "leaf"
+pub fn m1() -> Int { leaf::l2() }
+pub fn m2() -> Int { 2 }
+pub fn m3() -> Int { 3 }
+pub fn m4() -> Int { 4 }
+EOF
+cat > "$D6J_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$D6J_WS/app/src/main.pion" <<'EOF'
+import "mid"
+import "leaf"
+pub fn main(world : World) -> Int {
+  io_println(world, (mid::m1() + leaf::answer()).to_string())
+  0
+}
+EOF
+CAS_D6J_WARM="$TMP_DIR/cas_d6j_warm"
+CAS_D6J_COLD="$TMP_DIR/cas_d6j_cold"
+mkdir -p "$CAS_D6J_WARM" "$CAS_D6J_COLD"
+PION_CACHE_DIR="$CAS_D6J_WARM" "$PIONC" check --jobs 2 "$D6J_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6J_WARM" "$PIONC" build --jobs 2 "$D6J_WS/app" -o "$TMP_DIR/d6j_out/app1" >/dev/null
+if [ "$("$TMP_DIR/d6j_out/app1")" != "44" ]; then
+  echo "FAIL [D.6j-trans-import]: initial output != 44" >&2
+  exit 1
+fi
+cat > "$D6J_WS/leaf/src/lib.pion" <<'EOF'
+pub fn answer(n : Int) -> Int { 42 + n }
+pub fn l2() -> Int { 2 }
+pub fn l3() -> Int { 3 }
+pub fn l4() -> Int { 4 }
+EOF
+set +e
+PION_CACHE_DIR="$CAS_D6J_WARM" "$PIONC" check --jobs 2 "$D6J_WS/app" >/dev/null 2>&1
+D6J_CHK_RC=$?
+PION_CACHE_DIR="$CAS_D6J_WARM" "$PIONC" build --jobs 2 "$D6J_WS/app" -o "$TMP_DIR/d6j_out/app2" >/dev/null 2>&1
+D6J_BLD_RC=$?
+set -e
+if [ "$D6J_CHK_RC" -eq 0 ] || [ "$D6J_BLD_RC" -eq 0 ]; then
+  echo "FAIL [D.6j-trans-import-inval]: expected warm check & build to fail after leaf sig break (chk=$D6J_CHK_RC bld=$D6J_BLD_RC)" >&2
+  exit 1
+fi
 
 # 6i. Adversarial regression (R2-red -> R3-green): valid 0-byte empty stub (generic-only leaf)
 # MUST NOT trigger worker exit-86 fallback under PION_STRICT_PARALLEL=1 with 2 >64 KB sibling MISSes.
