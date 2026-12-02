@@ -2096,4 +2096,41 @@ if [ "$MISS_SIB_RC" -eq 0 ] || \
 fi
 echo "19. Virtual ws root add guard + inward/outward symlink member add + symlinked add --path + missing sibling guard -> OK"
 
+# 20. Legacy pre-upgrade writable git checkout is repaired once in-place (even under --locked --offline),
+#     and a symlinked checkout entry is rejected fail-closed without touching the target directory.
+LEG_CO="$PION_CACHE_DIR/git/checkouts/$REV_V1"
+LEG_RO="$LEG_CO.ro"
+LEG_FILE="$LEG_CO/packages/json/src/lib.pion"
+if [ ! -f "$LEG_RO" ] || [ ! -f "$LEG_FILE" ]; then
+  echo "FAIL: expected sealed checkout $LEG_CO and marker $LEG_RO" >&2
+  exit 1
+fi
+rm -f "$LEG_RO"
+chmod 0644 "$LEG_FILE"
+"$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" >/dev/null
+if [ ! -f "$LEG_RO" ] || ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o222) == 0 else 1)' "$LEG_FILE"; then
+  echo "FAIL: legacy writable checkout was not re-sealed under fetch --locked --offline!" >&2
+  ls -la "$LEG_CO" "$LEG_FILE" >&2 || true
+  exit 1
+fi
+# Symlink guard: replacing checkouts/<rev> with a symlink must fail closed and leave target .git & files untouched.
+SYM_CAS="$TMP_DIR/cas_sym_co_guard"
+mkdir -p "$SYM_CAS/git/checkouts"
+SYM_TARGET="$TMP_DIR/sym_co_target"
+mkdir -p "$SYM_TARGET/.git"
+printf 'ref: refs/heads/main\n' > "$SYM_TARGET/.git/HEAD"
+printf 'keep\n' > "$SYM_TARGET/sentinel.txt"
+chmod 0644 "$SYM_TARGET/sentinel.txt"
+ln -s "$SYM_TARGET" "$SYM_CAS/git/checkouts/$REV_V1"
+set +e
+SYM_CO_OUT="$(PION_CACHE_DIR="$SYM_CAS" "$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" 2>&1)"
+SYM_CO_RC=$?
+set -e
+if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/git/checkouts/$REV_V1.ro" ] || \
+   ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o200) != 0 else 1)' "$SYM_TARGET/sentinel.txt"; then
+  echo "FAIL: symlinked checkout was not rejected fail-closed or modified symlink target! rc=$SYM_CO_RC out=$SYM_CO_OUT" >&2
+  exit 1
+fi
+echo "20. Legacy writable git checkout repair & symlink fail-closed guard under fetch --locked --offline -> OK"
+
 echo "PASS: wave_j4b_pkg_alias"

@@ -1468,7 +1468,7 @@ PY
 
 CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
 mkdir -p "$CAS_QOV_LL1"
-PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
+env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
 QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
 
 python3 - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
@@ -1496,6 +1496,8 @@ for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
         metrics = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}.jsonl")
         env = dict(os.environ)
         env["PION_CACHE_DIR"] = cas_dir
+        if sys_name == "Darwin" and tag == "j2" and t == 1:
+            env["LIBRARY_PATH"] = "/usr/local/lib"
         if cpus >= 2:
             env["PION_STRICT_PARALLEL"] = "1"
         env["PION_WS_PAR_MIN_PKG_BYTES"] = "52000"
@@ -1535,6 +1537,89 @@ for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
 PY
 assert_cas_parity "D.4-qbe-overlap-livelock-j2" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j2_1"
 assert_cas_parity "D.4-qbe-overlap-livelock-j4" "$CAS_QOV_LL1" "$TMP_DIR/cas_qov_ll_j4_1"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CAS_MAC_N1="$TMP_DIR/cas_mac_nodir_nolib"
+  CAS_MAC_N2="$TMP_DIR/cas_mac_nodir_lib"
+  mkdir -p "$CAS_MAC_N1" "$CAS_MAC_N2"
+  env -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N1" \
+    "$PIONC" build --release --jobs 1 -o "$TMP_DIR/mac_nodir_1" "$WS_QOV_LL/app"
+  env LIBRARY_PATH=/usr/local/lib MACOSX_DEPLOYMENT_TARGET=13.0 PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$CAS_MAC_N2" \
+    "$PIONC" build --release --jobs 2 -o "$TMP_DIR/mac_nodir_2" "$WS_QOV_LL/app"
+  assert_cas_parity "D.4-macos-nodir-deploy-target-libpath" "$CAS_MAC_N1" "$CAS_MAC_N2"
+
+  # R2 P1: `--emit-obj` (direct QBE) vs `--emit-asm --emit-obj` (assembler) must use distinct CAS keys
+  # and cross hot-hit into the assembler CAS must still emit the direct QBE object byte-for-byte.
+  MAC_SF="$TMP_DIR/mac_obj_mode.pion"
+  cat > "$MAC_SF" <<'EOF'
+pub fn main() -> Int { 42 }
+EOF
+  CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
+  CAS_MAC_OBJ_ASM="$TMP_DIR/cas_mac_obj_asm"
+  mkdir -p "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_DIR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_dir.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-asm "$TMP_DIR/mac_asm.s" --emit-obj "$TMP_DIR/mac_asm.o" "$MAC_SF"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=13.0 PION_CACHE_DIR="$CAS_MAC_OBJ_ASM" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_cross.o" "$MAC_SF"
+  python3 - "$CAS_MAC_OBJ_DIR" "$CAS_MAC_OBJ_ASM" "$TMP_DIR/mac_dir.o" "$TMP_DIR/mac_cross.o" <<'PY'
+import glob, hashlib, os, sys
+c_dir, c_asm, o_dir, o_cross = sys.argv[1:5]
+k_dir = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_dir, "obj", "*.o")))
+k_asm = sorted(os.path.basename(p) for p in glob.glob(os.path.join(c_asm, "obj", "*.o")))
+if len(k_dir) != 1 or len(k_asm) != 2 or k_dir[0] not in k_asm:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cas-key]: expected 1 direct key and 2 distinct keys in shared CAS, got dir={k_dir} asm={k_asm}")
+h_dir = hashlib.sha256(open(o_dir, "rb").read()).hexdigest()
+h_cross = hashlib.sha256(open(o_cross, "rb").read()).hexdigest()
+if h_dir != h_cross:
+    raise SystemExit(f"FAIL [D.4-macos-emit-asm-cross-hit]: {h_dir} != {h_cross}")
+PY
+
+  # R2 P2: MACOSX_DEPLOYMENT_TARGET < 11.0 clamps uniformly to 11.0 on arm64_apple across QBE and cc1as/cc.
+  CAS_MAC_FLOOR="$TMP_DIR/cas_mac_floor"
+  mkdir -p "$CAS_MAC_FLOOR"
+  env -u PION_NO_DIRECT_OBJ MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_qbe.o" "$MAC_SF"
+  env PION_NO_DIRECT_OBJ=1 MACOSX_DEPLOYMENT_TARGET=10.15 PION_CACHE_DIR="$CAS_MAC_FLOOR" \
+    "$PIONC" build --release --emit-obj "$TMP_DIR/mac_floor_as.o" "$MAC_SF"
+  for obj in "$TMP_DIR/mac_floor_qbe.o" "$TMP_DIR/mac_floor_as.o"; do
+    if ! otool -l "$obj" | grep -q "minos 11.0"; then
+      echo "FAIL [D.4-macos-arm64-floor]: expected minos 11.0 in $obj" >&2
+      otool -l "$obj" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
+
+  # R3 P1: Patch-level MACOSX_DEPLOYMENT_TARGET (13.5.1 vs 13.5.2) must be preserved
+  # across direct ld, CC cold build, and CC hot build with distinct bin/ CAS keys.
+  CAS_MAC_PATCH_LD="$TMP_DIR/cas_mac_patch_ld"
+  CAS_MAC_PATCH_CC="$TMP_DIR/cas_mac_patch_cc"
+  CAS_MAC_PATCH_CC_COLD="$TMP_DIR/cas_mac_patch_cc_cold"
+  mkdir -p "$CAS_MAC_PATCH_LD" "$CAS_MAC_PATCH_CC" "$CAS_MAC_PATCH_CC_COLD"
+  env -u CC -u LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_LD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_ld" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.1 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1351_cc" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_hot" "$MAC_SF"
+  env -u LIBRARY_PATH CC=/usr/bin/cc MACOSX_DEPLOYMENT_TARGET=13.5.2 PION_CACHE_DIR="$CAS_MAC_PATCH_CC_COLD" \
+    "$PIONC" build --release -o "$TMP_DIR/mac_p1352_cc_cold" "$MAC_SF"
+  for pair in "$TMP_DIR/mac_p1351_ld:13.5.1" "$TMP_DIR/mac_p1351_cc:13.5.1" "$TMP_DIR/mac_p1352_cc_hot:13.5.2" "$TMP_DIR/mac_p1352_cc_cold:13.5.2"; do
+    bin="${pair%:*}"
+    want="${pair#*:}"
+    if ! otool -l "$bin" | grep -q "minos $want"; then
+      echo "FAIL [D.4-macos-patch-minos]: expected minos $want in $bin" >&2
+      otool -l "$bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
+      exit 1
+    fi
+  done
+  python3 - "$CAS_MAC_PATCH_CC" <<'PY'
+import glob, os, sys
+bins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sys.argv[1], "bin", "*")))
+if len(bins) != 2:
+    raise SystemExit(f"FAIL [D.4-macos-patch-bin-keys]: expected 2 distinct bin/ keys for 13.5.1 vs 13.5.2, got {bins}")
+PY
+fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

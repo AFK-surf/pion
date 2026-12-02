@@ -263,6 +263,71 @@ EOF
   OUT_SH="$("$TMP_DIR/t4_shared/dl_host" "$TMP_DIR/t4_shared/libp71a.so")"
   echo "T4b/4c -shared (no -Bsymbolic) dlopen -> $OUT_SH"
   [ "$OUT_SH" = "shared=4,4" ]
+
+  # T4d: --emit-cdylib with an exported `extern "C"` function whose raw C pointer
+  # is taken via `c_fn_ptr(...)` inside Pion (issue #267: emits a PC-relative
+  # relocation R_AARCH64_ADR_PREL_PG_HI21 / R_X86_64_PC32 against DEFAULT-visibility
+  # `cdylib_cb`, requiring -Wl,-Bsymbolic on ELF cdylibs). Also checks that a same-named
+  # host definition does not interpose the DSO's internal call (-Wl,-Bsymbolic ABI).
+  mkdir -p "$TMP_DIR/t4d_cdylib/src"
+  cat > "$TMP_DIR/t4d_cdylib/cb_call.c" <<'EOF'
+typedef int (*cb_t)(int);
+int t4d_invoke_c_cb(void *fp, int x) {
+  return ((cb_t)fp)(x);
+}
+EOF
+  cat > "$TMP_DIR/t4d_cdylib/pion.toml" <<'EOF'
+[package]
+name = "t4d_cdylib"
+version = "0.1.0"
+
+[link]
+c_sources = ["cb_call.c"]
+EOF
+  cat > "$TMP_DIR/t4d_cdylib/src/lib.pion" <<'EOF'
+extern "C" fn t4d_invoke_c_cb(fp : Ptr, x : Int) -> Int
+
+pub extern "C" fn cdylib_cb(x : Int) -> Int {
+  x * 3 + 1
+}
+
+pub extern "C" fn cdylib_entry(v : Int) -> Int {
+  t4d_invoke_c_cb(c_fn_ptr(cdylib_cb), v) + cdylib_cb(2)
+}
+EOF
+  "$PIONC" build --release --target android_arm64 --emit-asm "$TMP_DIR/t4d_cdylib/libt4d_arm64.s" "$TMP_DIR/t4d_cdylib/src/lib.pion"
+  grep -E "adrp[[:space:]]+[^,]+,[[:space:]]*cdylib_cb" "$TMP_DIR/t4d_cdylib/libt4d_arm64.s" >/dev/null
+  "$PIONC" build --release --emit-staticlib "$TMP_DIR/t4d_cdylib/libt4d.a" "$TMP_DIR/t4d_cdylib"
+  if command -v readelf >/dev/null 2>&1; then
+    readelf -rW "$TMP_DIR/t4d_cdylib/libt4d.a" | grep -E "(R_AARCH64_ADR_PREL_PG_HI21|R_X86_64_PC32|R_X86_64_REX_GOTPCRELX|R_X86_64_GOTPCREL).*cdylib_cb" >/dev/null
+  fi
+  "$PIONC" build --release --emit-cdylib "$TMP_DIR/t4d_cdylib/libt4d.so" "$TMP_DIR/t4d_cdylib"
+  if command -v readelf >/dev/null 2>&1; then
+    readelf -d "$TMP_DIR/t4d_cdylib/libt4d.so" | grep -E "SYMBOLIC" >/dev/null
+    DYN_T4D="$(readelf --dyn-syms -W "$TMP_DIR/t4d_cdylib/libt4d.so")"
+    echo "$DYN_T4D" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+cdylib_entry$" >/dev/null
+    echo "$DYN_T4D" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+cdylib_cb$" >/dev/null
+  fi
+  cat > "$TMP_DIR/t4d_cdylib/dl_cdylib.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+/* Same-named host symbol must NOT interpose cdylib's internal -Wl,-Bsymbolic call. */
+int cdylib_cb(int x) { return -999 - x; }
+int main(int argc, char **argv) {
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+  int (*fn)(int) = (int (*)(int))dlsym(h, "cdylib_entry");
+  if (!fn) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 3; }
+  int r = fn(10);
+  printf("cdylib=%d host=%d\n", r, cdylib_cb(1));
+  dlclose(h);
+  return (r == 38 && cdylib_cb(1) == -1000) ? 0 : 1;
+}
+EOF
+  "$CC_BIN" -rdynamic "$TMP_DIR/t4d_cdylib/dl_cdylib.c" -ldl -o "$TMP_DIR/t4d_cdylib/dl_cdylib"
+  OUT_CDYLIB="$("$TMP_DIR/t4d_cdylib/dl_cdylib" "$TMP_DIR/t4d_cdylib/libt4d.so")"
+  echo "T4d --emit-cdylib (-Wl,-Bsymbolic + c_fn_ptr extern C + host same-name isolation) -> $OUT_CDYLIB"
+  [ "$OUT_CDYLIB" = "cdylib=38 host=-1000" ]
 fi
 
 # ----------------------------------------------------------------------------
