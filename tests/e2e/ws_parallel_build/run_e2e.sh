@@ -1633,11 +1633,31 @@ PY
     otool -l "$TMP_DIR/mac_default_bin" | grep -A 4 LC_BUILD_VERSION >&2 || true
     exit 1
   fi
+  # Use a CC wrapper that clears MACOSX_DEPLOYMENT_TARGET in the child compiler
+  # so this check genuinely catches omitting `-mmacosx-version-min` in build-runtime.sh.
+  CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
+  cat > "$CC_NO_ENV" <<'EOF'
+#!/bin/sh
+unset MACOSX_DEPLOYMENT_TARGET
+exec /usr/bin/clang "$@"
+EOF
+  chmod +x "$CC_NO_ENV"
   RT_MAC14="$TMP_DIR/libpionrt_mac14.a"
-  MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC14" >/dev/null
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET=14.0 sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC14" >/dev/null
   if ! otool -l "$RT_MAC14" | grep -Eq "minos 14\.0($|[[:space:]])"; then
     echo "FAIL [D.4-macos-rt-deploy-target]: expected minos 14.0 in $RT_MAC14" >&2
     otool -l "$RT_MAC14" | grep -A 4 LC_BUILD_VERSION >&2 || true
+    exit 1
+  fi
+  # Padded / multiline MACOSX_DEPLOYMENT_TARGET must produce byte-identical archive
+  # to clean value (proving whole-string normalization and normalized flag probes).
+  RT_MAC1351_A="$TMP_DIR/libpionrt_mac1351_a.a"
+  RT_MAC1351_B="$TMP_DIR/libpionrt_mac1351_b.a"
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET="13.5.1" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_A" >/dev/null
+  CC="$CC_NO_ENV" MACOSX_DEPLOYMENT_TARGET="$(printf '\n 13.5.1 \n14.0')" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$RT_MAC1351_B" >/dev/null
+  if ! cmp -s "$RT_MAC1351_A" "$RT_MAC1351_B"; then
+    echo "FAIL [D.4-macos-rt-ws-parity]: padded/multiline MACOSX_DEPLOYMENT_TARGET diverged from clean 13.5.1" >&2
+    ls -l "$RT_MAC1351_A" "$RT_MAC1351_B" >&2
     exit 1
   fi
   CAS_MAC14_RT="$TMP_DIR/cas_mac14_rt"
