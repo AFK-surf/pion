@@ -8,6 +8,9 @@
 #   6. Module-level `let` composite struct & closure constants accessed concurrently from workers
 #   7. Named top-level function value stored in struct, captured by closure, invoked across threads
 #   8. Closure pushed into an already-frozen `Array` inside `Mutex` (`pion_adopt`), invoked on worker
+#   9. Generic struct `Parcel[T]` captured with `T = String` (both `wrap_parcel[T]` and `make_generic_getter[Parcel[String]]`)
+#  10. `StrView` captured in generic closure + module-level dynamic `StrView` const (underlying owner frozen)
+#  11. `BytesView` captured in direct/move closure + generic closure + module-level dynamic `BytesView` const
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -82,12 +85,20 @@ fn make_routes(prefix : String, suffix : String) -> Routes {
   }
 }
 
+struct Parcel[T] {
+  item : T
+}
+
 fn make_generic_getter[T](x : T) -> () -> T {
   fn() -> T { x }
 }
 
 fn wrap_generic_getter[T](x : T) -> () -> T {
   make_generic_getter(x)
+}
+
+fn wrap_parcel_getter[T](p : Parcel[T]) -> () -> T {
+  fn() -> T { p.item }
 }
 
 fn make_const_clo(s : String) -> () -> String {
@@ -101,6 +112,10 @@ let CONST_INNER : Inner = Inner::{
 }
 
 let CONST_CLO : () -> String = make_const_clo("k_" + (5 + 6).to_string())
+
+let CONST_SV : StrView = ("const_sv_" + (7 + 8).to_string()).as_view()
+
+let CONST_BV : BytesView = ("const_bv_" + (9 + 10).to_string()).to_bytes().as_view()
 
 fn main(w : World) -> Unit {
   // 1. Struct -> closure -> nested closure -> struct -> String across 2 hops of spawn
@@ -310,6 +325,132 @@ fn main(w : World) -> Unit {
     _ => panic("t8 empty")
   }
 
+  // 9. Generic struct Parcel[T] captured with T = String (both wrap_parcel_getter[String] & make_generic_getter[Parcel[String]])
+  let p9a = Parcel::{ item: "p9a_" + (11 + 12).to_string() }
+  let p9b = Parcel::{ item: "p9b_" + (13 + 14).to_string() }
+  let f9a = wrap_parcel_getter(p9a)
+  let f9b = make_generic_getter(p9b)
+  let ch9a : Channel[String] = Channel::new(4)
+  let ch9b : Channel[String] = Channel::new(4)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f9a
+      let _ = ch9a.send(g())
+    })
+    spawn(sc, fn() -> Unit {
+      let g = move f9b
+      let _ = ch9b.send(g().item)
+    })
+  })
+  match ch9a.try_recv() {
+    Ok(Some(v)) =>
+      if v != "p9a_23" {
+        panic("t9a bad: " + v)
+      }
+    _ => panic("t9a empty")
+  }
+  match ch9b.try_recv() {
+    Ok(Some(v)) =>
+      if v != "p9b_27" {
+        panic("t9b bad: " + v)
+      }
+    _ => panic("t9b empty")
+  }
+
+  // 10. StrView captured in generic closure + module-level dynamic StrView const (underlying String owner frozen)
+  let dyn_s10 = "sv10_" + (15 + 16).to_string()
+  let sv10 = dyn_s10.as_view()
+  let f10 = make_generic_getter(sv10)
+  let ch10 : Channel[StrView] = Channel::new(8)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f10
+      let got_sv = g()
+      let _ = ch10.send(got_sv)
+    })
+    let mut k10 = 0
+    while k10 < 4 {
+      spawn(sc, fn() -> Unit {
+        let _ = ch10.send(CONST_SV)
+      })
+      k10 = k10 + 1
+    }
+  })
+  let mut got10_gen = 0
+  let mut got10_const = 0
+  let mut c10 = 0
+  while c10 < 5 {
+    match ch10.try_recv() {
+      Ok(Some(v)) => {
+        let s = v.to_string()
+        if s == "sv10_31" {
+          got10_gen = got10_gen + 1
+        } else if s == "const_sv_15" {
+          got10_const = got10_const + 1
+        } else {
+          panic("t10 bad: " + s)
+        }
+        c10 = c10 + 1
+      }
+      _ => panic("t10 short")
+    }
+  }
+  if got10_gen != 1 || got10_const != 4 {
+    panic("t10 counts bad")
+  }
+
+  // 11. BytesView captured in direct closure + generic closure + module-level dynamic BytesView const
+  let dyn_b11 = ("bv11_" + (17 + 18).to_string()).to_bytes()
+  let bv11a = dyn_b11.as_view()
+  let bv11b = ("bv11g_" + (19 + 20).to_string()).to_bytes().as_view()
+  let f11a = fn() -> BytesView { bv11a }
+  let f11b = make_generic_getter(bv11b)
+  let ch11 : Channel[String] = Channel::new(8)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f11a
+      let v = g()
+      let _ = ch11.send(v.to_bytes().to_string())
+    })
+    spawn(sc, fn() -> Unit {
+      let g = move f11b
+      let v = g()
+      let _ = ch11.send(v.to_bytes().to_string())
+    })
+    let mut k11 = 0
+    while k11 < 4 {
+      spawn(sc, fn() -> Unit {
+        let v = CONST_BV
+        let _ = ch11.send(v.to_bytes().to_string())
+      })
+      k11 = k11 + 1
+    }
+  })
+  let mut got11_a = 0
+  let mut got11_b = 0
+  let mut got11_const = 0
+  let mut c11 = 0
+  while c11 < 6 {
+    match ch11.try_recv() {
+      Ok(Some(s)) => {
+        if s == "bv11_35" {
+          got11_a = got11_a + 1
+        } else if s == "bv11g_39" {
+          got11_b = got11_b + 1
+        } else if s == "const_bv_19" {
+          got11_const = got11_const + 1
+        } else {
+          panic("t11 bad: " + s)
+        }
+        c11 = c11 + 1
+      }
+      _ => panic("t11 short")
+    }
+  }
+  if got11_a != 1 || got11_b != 1 || got11_const != 4 {
+    panic("t11 counts bad")
+  }
+
   io_println(w, "P141_CLOSURE_DEEP_FREEZE_PASS")
 }
 EOF
@@ -328,4 +469,4 @@ if [ "$OUT_REL" != "P141_CLOSURE_DEEP_FREEZE_PASS" ]; then
   exit 1
 fi
 
-echo "PASS: p141_closure_deep_freeze (dev + release, 8/8 cross-thread closure scenarios)"
+echo "PASS: p141_closure_deep_freeze (dev + release, 11/11 cross-thread closure scenarios)"

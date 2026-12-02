@@ -6675,7 +6675,7 @@ fn qbe_ty_needs_deep_freeze_resolved(g : QbeGen, ty : Ty, depth : Int) -> Bool {
     return false
   }
   match ty {
-    TDynTrait(_) => true
+    TDynTrait(_) | TStrView | TBytesView => true
     TOption(inner) =>
       if qbe_is_niche_opt_inner(g, inner) {
         qbe_ty_needs_deep_freeze_resolved(g, inner, depth + 1)
@@ -6747,7 +6747,20 @@ fn qbe_ty_has_sync_or_container(g : QbeGen, ty : Ty, depth : Int) -> Bool {
     return false
   }
   match ty {
-    TMutex(_) | TChannel(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TFn(_, _) => true
+    TMutex(_) | TChannel(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) => true
+    TFn(ps, ret) => {
+      if !g.target_wasm {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_ty_has_sync_or_container(g, ps[i], depth + 1) {
+          return true
+        }
+        i = i + 1
+      }
+      qbe_ty_has_sync_or_container(g, ret, depth + 1)
+    }
     TOption(e) => qbe_ty_has_sync_or_container(g, e, depth + 1)
     TResult(a, b) =>
       qbe_ty_has_sync_or_container(g, a, depth + 1) ||
@@ -6910,7 +6923,19 @@ fn qbe_type_expr_has_sync_or_container(
       }
       false
     }
-    TyFn(_, _, _) => true
+    TyFn(ps, ret, _) => {
+      if !g.target_wasm {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_type_expr_has_sync_or_container(g, ps[i], depth + 1) {
+          return true
+        }
+        i = i + 1
+      }
+      qbe_type_expr_has_sync_or_container(g, ret, depth + 1)
+    }
     _ => false
   }
 }
@@ -7038,7 +7063,8 @@ fn qbe_expr_has_sync_or_container(g : QbeGen, depth : Int, e : Expr) -> Bool {
       }
       false
     }
-    EClosure(_, _, _, _) => true
+    EClosure(_, _, body, _) =>
+      !g.target_wasm || qbe_stmts_have_sync_or_container(g, depth + 1, body)
   }
 }
 
@@ -8598,7 +8624,8 @@ fn qbe_call_needs_mono(
         if qbe_is_4b_int_array_elem(g, t) {
           has_4b_int = true
         }
-        if qbe_ty_needs_deep_freeze(g, t, 0) {
+        if !g.target_wasm &&
+          (qbe_ty_needs_deep_freeze(g, t, 0) || qbe_is_obj_ty(g, t)) {
           has_deep = true
         }
       }
@@ -34833,7 +34860,7 @@ fn qbe_ensure_freeze_fn(g : QbeGen, ty : Ty) -> String {
       g.extra_fns.push(sb.to_string())
       fn_sym
     }
-    TStrView => {
+    TStrView | TBytesView => {
       let fn_sym = "$pion_freeze_strview"
       if g.freeze_fn_seen.contains(fn_sym) {
         return fn_sym

@@ -2915,6 +2915,7 @@ test "p30a_bug14_large_closure_40_slots_drop" {
 test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let src =
     #|struct Box { s : String }
+    #|struct Parcel[T] { item : T }
     #|pub fn make_rc_clo_a(a : String, b : Box) -> () -> String {
     #|  fn() -> String { a + b.s }
     #|}
@@ -2935,11 +2936,26 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
     #|pub fn make_generic_clo[T](x : T) -> () -> T {
     #|  fn() -> T { x }
     #|}
-    #|pub fn call_generic(b : Box) -> () -> Box {
-    #|  make_generic_clo(b)
+    #|pub fn wrap_parcel_clo[T](p : Parcel[T]) -> () -> T {
+    #|  fn() -> T { p.item }
+    #|}
+    #|pub fn make_bview_clo(bv : BytesView) -> () -> Int {
+    #|  fn() -> Int { bv.length() }
+    #|}
+    #|pub fn call_generic(b : Box, s : String, sv : StrView, bv : BytesView) -> Int {
+    #|  let f1 = make_generic_clo(b)
+    #|  let p = Parcel::{ item: s }
+    #|  let f2 = wrap_parcel_clo(p)
+    #|  let f3 = make_generic_clo(p)
+    #|  let f4 = make_generic_clo(sv)
+    #|  let f5 = make_generic_clo(bv)
+    #|  let f6 = make_bview_clo(bv)
+    #|  f1().s.length() + f2().length() + f3().item.length() + f4().length() + f5().length() + f6()
     #|}
     #|let TOP_BOX : Box = Box::{ s: "top_" + (1 + 2).to_string() }
-    #|pub fn read_top() -> String { TOP_BOX.s }
+    #|let TOP_SV : StrView = ("sv_" + (3 + 4).to_string()).as_view()
+    #|let TOP_BV : BytesView = ("bv_" + (5 + 6).to_string()).to_bytes().as_view()
+    #|pub fn read_top() -> Int { TOP_BOX.s.length() + TOP_SV.length() + TOP_BV.length() }
   let cr = check_source_files_full("p141_clo_fz", ["p141_clo_fz.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let nat_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
@@ -2958,11 +2974,29 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let sc_body = slice_str(nat_ssa, sc_pos, sc_end)
   assert_true(sc_body.contains("call $pion_alloc_uninit(w 16, w 6, l 0)"), sc_body)
   assert_true(!sc_body.contains(", 16384"), sc_body)
-  // Generic closure for Box (deep-freeze struct) must emit concrete Box freeze (not canonicalized).
+  // Generic closures for Box, Parcel[T=String], StrView, BytesView must specialize
+  // concretely on native (not canonicalized) and emit recursive field/owner freeze helpers.
   let gc_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_generic_clo__mono_", 0)
   assert_true(gc_pos >= 0, nat_ssa)
   assert_true(!nat_ssa.contains("make_generic_clo__mono__Z"), nat_ssa)
-  // Module-level const struct with String field deep-freezes before immortalize.
+  assert_true(nat_ssa.contains("function l $pion_fn_wrap_parcel_clo__mono_"), nat_ssa)
+  assert_true(!nat_ssa.contains("wrap_parcel_clo__mono__Z"), nat_ssa)
+  assert_true(nat_ssa.contains("function $pion_freeze_st_0N6_Parcel"), nat_ssa)
+  assert_true(nat_ssa.contains("call $pion_freeze_strview(l "), nat_ssa)
+  // Both wrap_parcel_clo(Parcel[String]) and make_generic_clo(Parcel[String]) share the
+  // recursive Parcel[String] freeze helper (not shallow $pion_rc_freeze on Parcel).
+  let wp_pos = p18_find_from(nat_ssa, "function l $pion_fn_wrap_parcel_clo__mono_", 0)
+  let wp_end = p18_find_from(nat_ssa, "\n}", wp_pos)
+  assert_true(wp_pos >= 0 && wp_end > wp_pos, nat_ssa)
+  let wp_body = slice_str(nat_ssa, wp_pos, wp_end)
+  assert_true(wp_body.contains("storel $pion_freeze_clo_"), wp_body)
+  // Direct BytesView closure must freeze the view owner via $pion_freeze_strview.
+  let bv_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_bview_clo(", 0)
+  let bv_end = p18_find_from(nat_ssa, "\n}", bv_pos)
+  assert_true(bv_pos >= 0 && bv_end > bv_pos, nat_ssa)
+  let bv_body = slice_str(nat_ssa, bv_pos, bv_end)
+  assert_true(bv_body.contains(", 16384"), bv_body)
+  // Module-level const struct, StrView, and BytesView all deep-freeze before immortalize.
   let init_pos = p18_find_from(nat_ssa, "function $pion_init_consts__body()", 0)
   let init_end = p18_find_from(nat_ssa, "\n}", init_pos)
   assert_true(init_pos >= 0 && init_end > init_pos, nat_ssa)
@@ -2970,10 +3004,14 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let fz_in_init = p18_find_from(init_body, "call $pion_freeze_", 0)
   let imm_in_init = p18_find_from(init_body, "call $pion_rc_immortalize(", 0)
   assert_true(fz_in_init >= 0 && imm_in_init > fz_in_init, init_body)
-  // Wasm32 single-threaded closures never emit $pion_freeze_clo_ or 16384 flag.
+  assert_eq(p30b_count_in_range(init_body, "call $pion_freeze_strview(l ", 0, init_body.length()), 2)
+  // Wasm32 single-threaded closures never emit $pion_freeze_clo_, 16384 flag, or extra
+  // native-only closure monomorphizations (zero Wasm code-size overhead).
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   assert_true(!wasm_ssa.contains("$pion_freeze_clo_"), wasm_ssa)
   assert_true(!wasm_ssa.contains(", 16384"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("make_generic_clo__mono_"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("wrap_parcel_clo__mono_"), wasm_ssa)
 }
 
 ///|
