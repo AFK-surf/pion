@@ -86,8 +86,11 @@ assert(
 const logs = [];
 let logBytes = 0;
 let reentrancyDepth = 0;
-const hostKv = new Map([["mode", "sandbox"]]);
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const hostKv = new Map([
+  ["mode", "sandbox"],
+  ["\uFEFFmode", "bom-ok"],
+]);
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 let exportsRef = null;
 
 const inst = new WebAssembly.Instance(mod, {
@@ -182,7 +185,10 @@ const wantLastSummary = "pion-plugin-v3|sandbox|1000|item|payload-999|dot=20";
 const wantLastDig = crypto.createHash("sha256").update(wantLastSummary).digest("hex").slice(0, 12);
 assert(firstResp === `${wantFirstSummary}|sha=${wantFirstDig}`, `first mismatch: ${firstResp}`);
 assert(lastResp === `${wantLastSummary}|sha=${wantLastDig}`, `last mismatch: ${lastResp}`);
-assert(logs.length === 2 && logs[0] === `req#1:${wantFirstDig}` && logs[1] === `req#1000:${wantLastDig}`, `logs mismatch: ${JSON.stringify(logs)}`);
+assert(
+  logs.length === 2 && logs[0] === `req#1:${wantFirstDig}:bom-ok` && logs[1] === `req#1000:${wantLastDig}`,
+  `logs mismatch: ${JSON.stringify(logs)}`,
+);
 
 // 4. Trap + post-trap re-entry (strict WebAssembly.RuntimeError check)
 assert(exportsRef.trigger_oob(1) === 20, "trigger_oob(1) != 20");

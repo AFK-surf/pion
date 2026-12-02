@@ -34,7 +34,12 @@ if [ "$REQUIRE_WASMI" = "1" ] && [ "$JS_ONLY" = "1" ]; then
   exit 2
 fi
 
-PIONC="${1:?usage: sh examples/wasm_plugin/run_e2e.sh [--require-wasmi | --js-only] <pionc>}"
+if [ $# -ne 1 ]; then
+  echo "FAIL [wasm_plugin]: expected exactly one <pionc> path (usage: sh examples/wasm_plugin/run_e2e.sh [--require-wasmi | --js-only] <pionc>)" >&2
+  exit 2
+fi
+
+PIONC="$1"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PLUGIN_DIR="$SCRIPT_DIR/plugin"
 JS_HOST="$SCRIPT_DIR/hosts/js/run.mjs"

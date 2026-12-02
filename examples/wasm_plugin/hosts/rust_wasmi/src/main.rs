@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
 use std::process;
@@ -116,9 +117,14 @@ fn json_escape(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -181,6 +187,7 @@ fn main() {
 
     let mut kv = BTreeMap::new();
     kv.insert("mode".to_string(), "sandbox".to_string());
+    kv.insert("\u{FEFF}mode".to_string(), "bom-ok".to_string());
     let state = HostState {
         limits: StoreLimitsBuilder::new()
             .memory_size(4 * 1024 * 1024) // hard 4 MiB linear memory ceiling
@@ -508,5 +515,17 @@ mod tests {
         let big = "a".repeat(MAX_LOG_BYTES);
         st2.push_log(&big).unwrap();
         assert!(st2.push_log("b").is_err());
+    }
+
+    #[test]
+    fn json_escape_matches_js_control_char_encoding_and_preserves_bom() {
+        assert_eq!(
+            json_escape("\u{0000}\u{0008}\u{000C}\n\r\t\u{001F}\"\\"),
+            "\"\\u0000\\b\\f\\n\\r\\t\\u001f\\\"\\\\\""
+        );
+        let bom_bytes = "\u{FEFF}mode".as_bytes();
+        let decoded = read_guest_utf8(bom_bytes, 0, bom_bytes.len() as i32).unwrap();
+        assert_eq!(decoded, "\u{FEFF}mode");
+        assert_ne!(decoded, "mode");
     }
 }
