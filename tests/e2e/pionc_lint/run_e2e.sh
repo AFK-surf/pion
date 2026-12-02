@@ -1137,6 +1137,33 @@ def retarget_listed():
     os.symlink(sym_other, sym_listed)
 app_dir, src_f, orig_f = sym_app, sym_src_f, sym_orig
 run_case(os.path.join(root, "cache4"), retarget_listed, "retarget-ext-ws-member-symlink")
+
+# Case 5: `[dependencies] lib.path` traverses a directory symlink whose target is atomically
+#         switched to an identically-contented library in a different named workspace while locked!
+dlink_ws1 = os.path.join(root, "dlink_ws1")
+dlink_ws2 = os.path.join(root, "dlink_ws2")
+for ws_d, ws_n in [(dlink_ws1, "dlink_one"), (dlink_ws2, "dlink_two")]:
+    os.makedirs(os.path.join(ws_d, "lib", "src"), exist_ok=True)
+    open(os.path.join(ws_d, "pion.toml"), "w", encoding="utf-8").write(f'[workspace]\nname = "{ws_n}"\nmembers = ["lib"]\n')
+    open(os.path.join(ws_d, "lib", "pion.toml"), "w", encoding="utf-8").write('[package]\nname = "lib"\nversion = "0.1.0"\n')
+    open(os.path.join(ws_d, "lib", "src", "lib.pion"), "w", encoding="utf-8").write('pub fn val_num() -> Int { 5 }\n')
+dlink_app = os.path.join(root, "dlink_app")
+os.makedirs(os.path.join(dlink_app, "src"), exist_ok=True)
+dlink_sym = os.path.join(root, "dlink_dep")
+os.symlink(os.path.join(dlink_ws1, "lib"), dlink_sym)
+open(os.path.join(dlink_app, "pion.toml"), "w", encoding="utf-8").write(
+    '[package]\nname = "dlink_app"\nversion = "0.1.0"\n\n[dependencies]\nlib = { path = "../dlink_dep" }\n'
+)
+dlink_src_f = os.path.join(dlink_app, "src", "main.pion")
+dlink_orig = 'import "lib"\npub fn main() -> Int {\n  let unused_dlink = 1\n  lib::val_num()\n}\n'
+open(dlink_src_f, "w", encoding="utf-8").write(dlink_orig)
+os.makedirs(os.path.join(root, "cache5"), exist_ok=True)
+def retarget_dep_link():
+    tmp_sym = dlink_sym + ".tmp"
+    os.symlink(os.path.join(dlink_ws2, "lib"), tmp_sym)
+    os.replace(tmp_sym, dlink_sym)
+app_dir, src_f, orig_f = dlink_app, dlink_src_f, dlink_orig
+run_case(os.path.join(root, "cache5"), retarget_dep_link, "retarget-dep-path-symlink")
 PYEOF
 
 # 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly

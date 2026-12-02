@@ -2883,6 +2883,202 @@ assert s_own == s_con, f"symlink member canon_id drifted: {s_own} vs {s_con}"
 d_r, d_m, d_e = cid(sys.argv[8], sys.argv[11]), cid(sys.argv[9], sys.argv[11]), cid(sys.argv[10], sys.argv[11])
 assert d_r == d_m == d_e and "__" in d_r, f"depth-16 canon_id drifted: {d_r} vs {d_m} vs {d_e}"
 PYEOF
-echo "21. Named [workspace] cross-workspace CAS reuse (standalone, unlisted, symlink diamond, vendored, hybrid, nested, depth-16, wasm32) + native entry/lib & default staticlib CAS + strict §1 (3) invariance -> OK"
+
+# (f5) Partial vendored workspace (missing unrelated sibling member `mid`):
+#      direct `fetch` & `check` on `vendor/xws_nested/packages/core` MUST match `xws_vendored/app` (100% CAS HIT)!
+XWS_PARTIAL_CAS="$TMP_DIR/xws_partial_cas"
+mkdir -p "$XWS_PARTIAL_CAS"
+F_VEND_DIR="$("$PIONC" fetch --json "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core")"
+F_VEND_APP="$("$PIONC" fetch --json "$TMP_DIR/xws_vendored/app")"
+PION_CACHE_DIR="$XWS_PARTIAL_CAS" "$PIONC" check "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core" >/dev/null
+PION_CACHE_DIR="$XWS_PARTIAL_CAS" PION_CAS_TRACE=1 "$PIONC" check "$TMP_DIR/xws_vendored/app" >/dev/null 2>"$TMP_DIR/xws_partial_vend.err"
+if ! grep -q "\[cas-check\] pkg=core HIT" "$TMP_DIR/xws_partial_vend.err"; then
+  echo "FAIL [21f5]: partial vendored workspace direct->app missed check CAS! stderr:" >&2
+  cat "$TMP_DIR/xws_partial_vend.err" >&2
+  exit 1
+fi
+python3 - "$F_VEND_DIR" "$F_VEND_APP" "$TMP_DIR/xws_vendored/vendor/xws_nested/packages/core" <<'PYEOF'
+import json, os, sys
+def cid(raw, target_dir):
+    rt = os.path.realpath(target_dir)
+    for p in json.loads(raw)["packages"]:
+        if os.path.realpath(p["dir"]) == rt:
+            return p["canon_id"]
+    raise AssertionError(f"missing {rt}")
+c1, c2 = cid(sys.argv[1], sys.argv[3]), cid(sys.argv[2], sys.argv[3])
+assert c1 == c2 and "__" in c1, f"partial vendored canon_id drifted: {c1} vs {c2}"
+PYEOF
+
+# (f6) Nested hybrid workspace `[workspace.dependencies]` inheritance (`workspace = true`):
+#      outer & inner both declare `flavor`, inner hybrid root inherits `flavor = { workspace = true }` ->
+#      BOTH outer app and standalone app MUST resolve inner's `flavor` (7, never outer's 41)!
+mkdir -p "$TMP_DIR/xws_inh_outer/app/src" "$TMP_DIR/xws_inh_outer/outer_flavor/src" \
+         "$TMP_DIR/xws_inh_outer/vend/nested/src" "$TMP_DIR/xws_inh_outer/vend/nested/inner_flavor/src" \
+         "$TMP_DIR/xws_inh_stand/src"
+cat > "$TMP_DIR/xws_inh_outer/pion.toml" <<'EOF'
+[workspace]
+name = "xws_inh_outer"
+members = ["app", "vend/nested"]
+
+[workspace.dependencies]
+flavor = { path = "outer_flavor" }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/outer_flavor/pion.toml" <<'EOF'
+[package]
+name = "flavor"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_inh_outer/outer_flavor/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 41 }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/vend/nested/pion.toml" <<'EOF'
+[workspace]
+name = "xws_inh_inner"
+members = ["."]
+
+[workspace.dependencies]
+flavor = { path = "inner_flavor" }
+
+[package]
+name = "nested"
+version = "0.1.0"
+
+[dependencies]
+flavor = { workspace = true }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/vend/nested/inner_flavor/pion.toml" <<'EOF'
+[package]
+name = "flavor"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_inh_outer/vend/nested/inner_flavor/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 7 }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/vend/nested/src/lib.pion" <<'EOF'
+import "flavor"
+pub fn get() -> Int { flavor::num() }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/app/pion.toml" <<'EOF'
+[package]
+name = "inh_outer_app"
+version = "0.1.0"
+
+[dependencies]
+nested = { path = "../vend/nested" }
+EOF
+cat > "$TMP_DIR/xws_inh_outer/app/src/main.pion" <<'EOF'
+import "nested"
+pub fn main(world : World) -> Int {
+  io_println(world, "flavor=" + nested::get().to_string())
+  0
+}
+EOF
+cat > "$TMP_DIR/xws_inh_stand/pion.toml" <<'EOF'
+[package]
+name = "inh_stand_app"
+version = "0.1.0"
+
+[dependencies]
+nested = { path = "../xws_inh_outer/vend/nested" }
+EOF
+cat > "$TMP_DIR/xws_inh_stand/src/main.pion" <<'EOF'
+import "nested"
+pub fn main(world : World) -> Int {
+  io_println(world, "flavor=" + nested::get().to_string())
+  0
+}
+EOF
+XWS_INH_CAS="$TMP_DIR/xws_inh_cas"
+mkdir -p "$XWS_INH_CAS"
+PION_CACHE_DIR="$XWS_INH_CAS" "$PIONC" build -o "$TMP_DIR/xws_inh_outer_bin" "$TMP_DIR/xws_inh_outer/app"
+PION_CACHE_DIR="$XWS_INH_CAS" "$PIONC" build -o "$TMP_DIR/xws_inh_stand_bin" "$TMP_DIR/xws_inh_stand"
+test "$("$TMP_DIR/xws_inh_outer_bin")" = "flavor=7"
+test "$("$TMP_DIR/xws_inh_stand_bin")" = "flavor=7"
+
+# (f7) Method named `Thing::main` is NOT program entry `main`: default `--emit-staticlib` retains 100% CAS HIT!
+mkdir -p "$TMP_DIR/xws_meth_main/lib/src" "$TMP_DIR/xws_meth_main/app/src"
+cat > "$TMP_DIR/xws_meth_main/pion.toml" <<'EOF'
+[workspace]
+members = ["lib", "app"]
+EOF
+cat > "$TMP_DIR/xws_meth_main/lib/pion.toml" <<'EOF'
+[package]
+name = "mlib"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_meth_main/lib/src/lib.pion" <<'EOF'
+pub struct Thing { pub x : Int }
+pub fn Thing::main(self : Thing) -> Int { self.x + 1 }
+pub fn make(x : Int) -> Thing { Thing::{ x: x } }
+EOF
+cat > "$TMP_DIR/xws_meth_main/app/pion.toml" <<'EOF'
+[package]
+name = "mapp"
+version = "0.1.0"
+
+[dependencies]
+mlib = { path = "../lib" }
+EOF
+cat > "$TMP_DIR/xws_meth_main/app/src/main.pion" <<'EOF'
+import "mlib"
+pub fn main(world : World) -> Int {
+  io_println(world, "m=" + mlib::make(9).main().to_string())
+  0
+}
+EOF
+XWS_MM_CAS="$TMP_DIR/xws_mm_cas"
+mkdir -p "$XWS_MM_CAS"
+PION_CACHE_DIR="$XWS_MM_CAS" "$PIONC" build --emit-staticlib "$TMP_DIR/xws_mlib.a" "$TMP_DIR/xws_meth_main/lib" >/dev/null
+PION_CACHE_DIR="$XWS_MM_CAS" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/xws_mapp_bin" "$TMP_DIR/xws_meth_main/app" 2>"$TMP_DIR/xws_mapp.err"
+test "$("$TMP_DIR/xws_mapp_bin")" = "m=10"
+if ! grep -q "\[cas\] pkg=mlib HIT" "$TMP_DIR/xws_mapp.err"; then
+  echo "FAIL [21f7]: method Thing::main was misclassified as entry main! stderr:" >&2
+  cat "$TMP_DIR/xws_mapp.err" >&2
+  exit 1
+fi
+
+# (f8) Depth-260 named workspace member (walks all the way to filesystem root, zero arbitrary cap!)
+DEEP260_REL="$(python3 -c 'print("/".join(["a"]*260))')"
+mkdir -p "$TMP_DIR/xws_d260/$DEEP260_REL/src" "$TMP_DIR/xws_d260_ext/src"
+cat > "$TMP_DIR/xws_d260/pion.toml" <<EOF
+[workspace]
+name = "xws_d260"
+members = ["$DEEP260_REL"]
+EOF
+cat > "$TMP_DIR/xws_d260/$DEEP260_REL/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/xws_d260/$DEEP260_REL/src/lib.pion" <<'EOF'
+pub fn v260() -> Int { 260 }
+EOF
+cat > "$TMP_DIR/xws_d260_ext/pion.toml" <<EOF
+[package]
+name = "d260_ext"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../xws_d260/$DEEP260_REL" }
+EOF
+cat > "$TMP_DIR/xws_d260_ext/src/main.pion" <<'EOF'
+import "core"
+pub fn main() -> Int { core::v260() }
+EOF
+F_D260_R="$("$PIONC" fetch --json "$TMP_DIR/xws_d260")"
+F_D260_M="$("$PIONC" fetch --json "$TMP_DIR/xws_d260/$DEEP260_REL")"
+F_D260_E="$("$PIONC" fetch --json "$TMP_DIR/xws_d260_ext")"
+python3 - "$F_D260_R" "$F_D260_M" "$F_D260_E" "$TMP_DIR/xws_d260/$DEEP260_REL" <<'PYEOF'
+import json, os, sys
+def cid(raw, target_dir):
+    rt = os.path.realpath(target_dir)
+    for p in json.loads(raw)["packages"]:
+        if os.path.realpath(p["dir"]) == rt:
+            return p["canon_id"]
+    raise AssertionError(f"missing {rt}")
+r, m, e = cid(sys.argv[1], sys.argv[4]), cid(sys.argv[2], sys.argv[4]), cid(sys.argv[3], sys.argv[4])
+assert r == m == e and "__" in r, f"depth-260 canon_id drifted: {r} vs {m} vs {e}"
+PYEOF
+echo "21. Named [workspace] cross-workspace CAS reuse (standalone, unlisted, symlink diamond, partial vendored, hybrid, nested inheritance, depth-260, wasm32) + native entry/lib & Thing::main staticlib CAS + strict §1 (3) invariance -> OK"
 
 echo "PASS: wave_j4b_pkg_alias"

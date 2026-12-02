@@ -4480,6 +4480,7 @@ struct DrvDevPending {
   deps : Array[ManifestDep]
   display_dir : String
   norm_dir : String
+  owning_ws : Option[DrvEnclosingWs]
   targets : Array[String]
   aliases : Array[String]
 }
@@ -4775,8 +4776,7 @@ fn drv_walk_enclosing_workspace_ex(
   capture_snaps : Bool,
 ) -> Option[DrvEnclosingWs] {
   let mut cur = start_cur
-  let mut depth = 0
-  while depth < 256 {
+  while true {
     let mf_path = drv_join_path(cur, "pion.toml")
     if fs_exists(world, mf_path) {
       match fs_read(world, mf_path) {
@@ -4812,7 +4812,6 @@ fn drv_walk_enclosing_workspace_ex(
       break
     }
     cur = parent
-    depth = depth + 1
   }
   None
 }
@@ -5057,7 +5056,7 @@ fn drv_sources_have_main(
     while di < f.decls.length() {
       match f.decls[di] {
         DFn(fd) =>
-          if fd.name == "main" {
+          if fd.receiver_type == "" && fd.name == "main" {
             return true
           }
         _ => ()
@@ -5067,6 +5066,33 @@ fn drv_sources_have_main(
     fi = fi + 1
   }
   false
+}
+
+///|
+fn drv_sources_have_main_cached(
+  world : World,
+  cache_dir : String,
+  base_key : String,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Bool {
+  let hm_path = cache_dir + "/sig/" + base_key + ".hasmain"
+  if fs_exists(world, hm_path) {
+    match fs_read(world, hm_path) {
+      Ok(s) =>
+        if s == "1" {
+          return true
+        } else if s == "0" {
+          return false
+        }
+      Err(_) => ()
+    }
+  }
+  let res = drv_sources_have_main(pkg_name, paths, sources)
+  let _ = fs_mkdir_p(world, cache_dir + "/sig")
+  let _ = drv_write_text_atomic(world, hm_path, if res { "1" } else { "0" })
+  res
 }
 
 ///|
@@ -5559,6 +5585,7 @@ fn drv_load_dep_edges(
   deps : Array[ManifestDep],
   display_dir : String,
   norm_dir : String,
+  owning_ws : Option[DrvEnclosingWs],
   git_origin : Option[DrvGitOrigin],
   dep_targets : Array[String],
   dep_aliases : Array[String],
@@ -5572,11 +5599,10 @@ fn drv_load_dep_edges(
   capture_snaps : Bool,
   via_dev : Bool,
 ) -> Result[Unit, String] {
-  // `{ workspace = true }` inherits from the workspace that encloses *this*
-  // package, not the consumer's: an external path/git package belonging to its
-  // own `[workspace]` resolves against that one, and a package no workspace
-  // declares as a member gets an error. Members of the consumer's workspace
-  // reuse `ctx.ws_root` (no extra I/O); others are looked up lazily, once.
+  // `{ workspace = true }` inherits from the nearest workspace that owns *this*
+  // package (unified with package identity via `owning_ws`), falling back to
+  // literal-ancestor enclosing workspace lookup only when `owning_ws` is None
+  // (e.g. outward symlink members or git checkout packages).
   let mut pkg_ws_looked_up = false
   let mut pkg_ws : Option[DrvEnclosingWs] = None
   let mut i = 0
@@ -5584,20 +5610,20 @@ fn drv_load_dep_edges(
     let raw_dep = deps[i]
     if raw_dep.workspace && !pkg_ws_looked_up {
       pkg_ws_looked_up = true
-      pkg_ws = if ctx.ws_member_canon.contains(norm_dir) {
-        ctx.ws_root
-      } else {
-        drv_find_enclosing_workspace_ex(
-          world,
-          display_dir,
-          manifest_paths,
-          manifest_texts,
-          ctx.absent_manifests,
-          ctx.absent_manifest_seen,
-          ctx.canon_paths,
-          ctx.canon_snapshots,
-          capture_snaps,
-        )
+      pkg_ws = match owning_ws {
+        Some(ws) => Some(ws)
+        None =>
+          drv_find_enclosing_workspace_ex(
+            world,
+            display_dir,
+            manifest_paths,
+            manifest_texts,
+            ctx.absent_manifests,
+            ctx.absent_manifest_seen,
+            ctx.canon_paths,
+            ctx.canon_snapshots,
+            capture_snaps,
+          )
       }
       match pkg_ws {
         Some(ws) => {
@@ -5750,8 +5776,7 @@ fn drv_find_ext_ws_cached(
   }
   let start_parent = cur
   let mut saw_any_ws = false
-  let mut depth = 1
-  while depth < 256 {
+  while true {
     if ctx.dir_no_ws_up.contains(cur) {
       break
     }
@@ -5819,9 +5844,8 @@ fn drv_find_ext_ws_cached(
       break
     }
     cur = parent
-    depth = depth + 1
   }
-  if !saw_any_ws && depth < 256 {
+  if !saw_any_ws {
     ctx.dir_no_ws_up.set(start_parent, true)
   }
   None
@@ -5847,6 +5871,9 @@ fn drv_load_workspace_dfs(
 ) -> Result[String, String] {
   let display_dir = drv_normalize_path(drv_abs_path(world, pkg_dir))
   let norm_dir = drv_canon_dir(world, pkg_dir)
+  if capture_snaps {
+    drv_record_canon_snap(ctx.canon_paths, ctx.canon_snapshots, display_dir, norm_dir)
+  }
   let mf_path = drv_join_path(display_dir, "pion.toml")
   if !fs_exists(world, mf_path) {
     return Err("missing pion.toml in " + display_dir)
@@ -5872,6 +5899,7 @@ fn drv_load_workspace_dfs(
       "\"`)",
     )
   }
+  let mut owning_ws : Option[DrvEnclosingWs] = None
   let (visit_key, source_id, is_root_anchor) = match git_origin {
     Some(go) => {
       let co_canon = drv_canon_dir(world, go.checkout_root)
@@ -5884,6 +5912,11 @@ fn drv_load_workspace_dfs(
       let vkey = "dir|" + norm_dir
       let rel_loc = pkg_rebase_rel_path(ctx.anchor_root, norm_dir)
       if mf.is_workspace {
+        owning_ws = Some(DrvEnclosingWs::{
+          root_dir: display_dir,
+          manifest: mf,
+          manifest_text: mf_txt,
+        })
         if mf.workspace_name.length() > 0 {
           (vkey, pkg_source_id_ws(mf.workspace_name, ".", mf.name), false)
         } else {
@@ -5899,6 +5932,7 @@ fn drv_load_workspace_dfs(
           capture_snaps,
         ) {
           Some((own_ws_canon, own_ws)) => {
+            owning_ws = Some(own_ws)
             let own_name = own_ws.manifest.workspace_name
             if own_name.length() > 0 {
               let ws_mf_path = drv_join_path(own_ws.root_dir, "pion.toml")
@@ -5959,6 +5993,7 @@ fn drv_load_workspace_dfs(
     mf.deps,
     display_dir,
     norm_dir,
+    owning_ws,
     git_origin,
     dep_targets,
     dep_aliases,
@@ -5993,6 +6028,7 @@ fn drv_load_workspace_dfs(
         deps: mf.dev_deps,
         display_dir: display_dir,
         norm_dir: norm_dir,
+        owning_ws: owning_ws,
         targets: dev_targets,
         aliases: dev_aliases,
       })
@@ -6483,17 +6519,17 @@ fn drv_load_workspace_core_ex(
             }
             wmi = wmi + 1
           }
+          ctx.dir_ws_cache.set(
+            ws_root_canon,
+            Some(DrvExtWsCache::{
+              root_canon: ws_root_canon,
+              ws: ws,
+              members: ctx.ws_member_canon,
+            }),
+          )
         }
         Err(_) => ()
       }
-      ctx.dir_ws_cache.set(
-        ws_root_canon,
-        Some(DrvExtWsCache::{
-          root_canon: ws_root_canon,
-          ws: ws,
-          members: ctx.ws_member_canon,
-        }),
-      )
       let mut wdi = 0
       while wdi < ws.manifest.workspace_deps.length() {
         let wdep = ws.manifest.workspace_deps[wdi]
@@ -6680,6 +6716,7 @@ fn drv_load_workspace_core_ex(
       pend.deps,
       pend.display_dir,
       pend.norm_dir,
+      pend.owning_ws,
       None,
       pend.targets,
       pend.aliases,
@@ -12821,27 +12858,46 @@ fn drv_ws_run_dag_ex(
         "wasm32"
       }
     } else {
-      if is_entry && !no_main {
-        if entry_symbol.length() > 0 {
-          upstream_sigs.push("__pion_entry__:" + entry_symbol)
-        } else if drv_sources_have_main(node.name, node.paths, node.sources) {
-          upstream_sigs.push("__pion_entry__:main")
-        }
+      if is_entry && !no_main && entry_symbol.length() > 0 {
+        upstream_sigs.push("__pion_entry__:" + entry_symbol)
       }
       if no_inline_rc {
         upstream_sigs.push("__pion_no_inline_rc__:1")
       }
       qbe_target
     }
-    cas_compute_key(
+    let rel_paths = drv_cas_rel_paths(node)
+    let base_key = cas_compute_key(
       node.name,
-      drv_cas_rel_paths(node),
+      rel_paths,
       node.sources,
       upstream_sigs,
       target_key,
       release,
       compiler_fp,
     )
+    if !is_wasm && is_entry && !no_main && entry_symbol.length() == 0 {
+      if drv_sources_have_main_cached(
+        world,
+        cache_dir,
+        base_key,
+        node.name,
+        node.paths,
+        node.sources,
+      ) {
+        upstream_sigs.push("__pion_entry__:main")
+        return cas_compute_key(
+          node.name,
+          rel_paths,
+          node.sources,
+          upstream_sigs,
+          target_key,
+          release,
+          compiler_fp,
+        )
+      }
+    }
+    base_key
   }
 
   let unlock_dependents = fn(idx : Int) -> Unit {
@@ -16586,17 +16642,13 @@ fn drv_build_targets(
     }
   }
   let single_upstream : Array[String] = []
-  if !no_main {
-    if entry_symbol.length() > 0 {
-      single_upstream.push("__pion_entry__:" + entry_symbol)
-    } else if drv_sources_have_main(pkg_name, paths, sources) {
-      single_upstream.push("__pion_entry__:main")
-    }
+  if !no_main && entry_symbol.length() > 0 {
+    single_upstream.push("__pion_entry__:" + entry_symbol)
   }
   if no_inline_rc {
     single_upstream.push("__pion_no_inline_rc__:1")
   }
-  let key = cas_compute_key(
+  let base_single_key = cas_compute_key(
     pkg_name,
     paths,
     sources,
@@ -16605,6 +16657,29 @@ fn drv_build_targets(
     release,
     compiler_fp,
   )
+  let key = if !no_main &&
+    entry_symbol.length() == 0 &&
+    drv_sources_have_main_cached(
+      world,
+      cache_dir,
+      base_single_key,
+      pkg_name,
+      paths,
+      sources,
+    ) {
+    single_upstream.push("__pion_entry__:main")
+    cas_compute_key(
+      pkg_name,
+      paths,
+      sources,
+      single_upstream,
+      qbe_target,
+      release,
+      compiler_fp,
+    )
+  } else {
+    base_single_key
+  }
   let sig_path = cache_dir + "/sig/" + key + ".pionsig"
   let ssa_path = cache_dir + "/ssa/" + key + ".ssa"
   let syms_path = cache_dir + "/ssa/" + key + ".syms"
@@ -21861,8 +21936,7 @@ fn drv_group_test_manifest_dirs(
   let ws_root_canon_cache : Map[String, String] = Map([])
   let walk_enclosing_cached = fn(start_cur : String, target_canon : String) -> Option[String] {
     let mut cur = start_cur
-    let mut depth = 0
-    while depth < 256 {
+    while true {
       let member_set_opt = match ws_dir_cache.get(cur) {
         Some(cached) => cached
         None => {
@@ -21900,7 +21974,6 @@ fn drv_group_test_manifest_dirs(
         break
       }
       cur = parent
-      depth = depth + 1
     }
     None
   }
