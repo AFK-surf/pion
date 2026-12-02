@@ -974,12 +974,21 @@ EOF
 cat > "$WIN_GIT_REPO/src/lib.pion" <<'EOF'
 pub fn answer() -> Int { 77 }
 EOF
-git -C "$WIN_GIT_REPO" init -q
-git -C "$WIN_GIT_REPO" config user.name "Pion CI"
-git -C "$WIN_GIT_REPO" config user.email "ci@example.com"
-git -C "$WIN_GIT_REPO" add -A
-git -C "$WIN_GIT_REPO" commit -q -m "init win_gdep"
-WIN_GIT_REV="$(git -C "$WIN_GIT_REPO" rev-parse HEAD)"
+WIN_GIT_PATH="$PATH"
+if [ -d "/c/Program Files/Git/cmd" ]; then
+  WIN_GIT_PATH="/c/Program Files/Git/cmd:$WIN_GIT_PATH"
+fi
+if [ -d "/c/Program Files/Git/usr/bin" ]; then
+  # Put Git for Windows' MSYS usr/bin (with MSYS env.exe) on PATH too so this test
+  # proves pionc invokes git directly and never triggers MSYS env.exe globbing.
+  WIN_GIT_PATH="$WIN_GIT_PATH:/c/Program Files/Git/usr/bin"
+fi
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" init -q
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" config user.name "Pion CI"
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" config user.email "ci@example.com"
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" add -A
+PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" commit -q -m "init win_gdep"
+WIN_GIT_REV="$(PATH="$WIN_GIT_PATH" git -C "$WIN_GIT_REPO" rev-parse HEAD)"
 WIN_GIT_URL="file:///$(cygpath -m "$WIN_GIT_REPO")"
 cat > "$WIN_GIT_APP/pion.toml" <<EOF
 [package]
@@ -997,7 +1006,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 # Explicitly unset MSYS so any regression back to MSYS env.exe globbing fails here.
-env -u MSYS PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" fetch "$WIN_GIT_APP" >"$TMP_DIR/win_git_fetch.out" 2>"$TMP_DIR/win_git_fetch.err"
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" fetch "$WIN_GIT_APP" >"$TMP_DIR/win_git_fetch.out" 2>"$TMP_DIR/win_git_fetch.err"
 if grep -qi "FIND:\|Parameter format" "$TMP_DIR/win_git_fetch.err"; then
   echo "FAIL: Windows git checkout invoked System32 find.exe:" >&2
   cat "$TMP_DIR/win_git_fetch.err" >&2
@@ -1014,7 +1023,7 @@ p = sys.argv[1]
 attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
 assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_READONLY on {p}, attrs={hex(attrs)}"
 PY
-env -u MSYS PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" build --locked -o "$TMP_DIR/win_gapp.exe" "$WIN_GIT_APP" 2>"$TMP_DIR/win_git_build.err"
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" build --locked -o "$TMP_DIR/win_gapp.exe" "$WIN_GIT_APP" 2>"$TMP_DIR/win_git_build.err"
 WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
 echo "[PASS] Windows locked git dependency without MSYS=noglob & native read-only checkout (no find.exe)"
