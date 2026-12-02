@@ -6433,6 +6433,30 @@ fn record_fx(tag : String) -> Int {
 pub let IMPURE_1 : Int = record_fx("fx1:" + CHAIN_A.n.to_string())
 pub let IMPURE_2 : Int = record_fx("fx2:" + CHAIN_B.n.to_string())
 
+// Enum static method with side effect must NOT be misclassified as a pure variant constructor!
+pub enum FxEnum {
+  Ready
+}
+pub fn FxEnum::record_enum_fx() -> FxEnum {
+  SIDE_FX_LOG.push("enum_fx")
+  FxEnum::Ready
+}
+pub let UNREAD_ENUM_FX : FxEnum = FxEnum::record_enum_fx()
+
+// User private function whose name contains `__pion_icp_` must never be pruned as an icp helper.
+let TOKEN : Int = 7
+fn real__pion_icp_const_TOKEN(n : Int) -> Int {
+  if n <= 0 { 0 } else { 1 + real__pion_icp_const_TOKEN(n - 1) }
+}
+pub fn call_tricky_priv() -> Int {
+  real__pion_icp_const_TOKEN(5) + (TOKEN - TOKEN)
+}
+
+// User extern "C" function named `__pion_wasm_start` must not collide with packed-string start fn.
+pub extern "C" fn __pion_wasm_start(x : Int) -> Int {
+  x + 2
+}
+
 // >16 runtime consts to exercise chunked init_consts + packed string table (>= 8 strings)
 pub let S01 : String = "pack_str_01"
 pub let S02 : String = "pack_str_02"
@@ -6527,7 +6551,9 @@ pub fn main(world : World) -> Int {
     c1.to_string() + ":" +
     c2.to_string() + ":" +
     bs[0].s + ":" +
-    rs[0].tag,
+    rs[0].tag + ":" +
+    lib_data::call_tricky_priv().to_string() + ":" +
+    lib_data::__pion_wasm_start(8).to_string(),
   )
   0
 }
@@ -6593,5 +6619,99 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_WASM" "$WSZ_WASM_NAMES" "$rt_path" "$NAT_OUT"
 done
+
+# Legacy Binaryen (< v98) stderr-only fallback: stub rejects --one-caller-inline-max-function-size
+# on stderr (stdout empty) and omits it from --help; pionc must retry cleanly without the flag.
+LEGACY_WOPT="$WSZ_DIR/legacy-wasm-opt"
+cat > "$LEGACY_WOPT" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo "wasm-opt version 80"
+  exit 0
+fi
+if [ "${1:-}" = "--help" ]; then
+  echo "wasm-opt options: -Oz --enable-bulk-memory"
+  exit 0
+fi
+out=""
+in=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    --one-caller-inline-max-function-size=*)
+      echo "Unknown option: $a" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$prev" = "-o" ]; then
+    out="$a"
+    prev=""
+  elif [ "$a" = "-o" ]; then
+    prev="-o"
+  else
+    in="$a"
+  fi
+done
+cp "$in" "$out"
+EOF
+chmod +x "$LEGACY_WOPT"
+PION_CACHE_DIR="$WSZ_CAS/legacy" PION_WASM_OPT="$LEGACY_WOPT" \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/ws/packages/app" -o "$WSZ_DIR/app_legacy.wasm"
+node -e '
+const fs = require("fs");
+if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) { process.exit(1); }
+console.log("  wasm_size_opts (legacy stderr-only wasm-opt fallback): OK");
+' "$WSZ_DIR/app_legacy.wasm"
+
+# Long strings (> 256 B) stay unpacked so crossing 7 -> 8 strings never inflates initial memory pages.
+python3 - "$WSZ_DIR" <<'PY'
+import os, sys
+root = sys.argv[1]
+for n in (7, 8):
+    chunk_len = 65536 // n
+    rem = 65536 - chunk_len * n
+    lines = ["pub fn main(world : World) -> Int {", "  let mut s = 0"]
+    for i in range(n):
+        L = chunk_len + (rem if i == n - 1 else 0)
+        ch = chr(ord("a") + i)
+        lines.append(f'  s = s + "{ch * L}".length()')
+    lines.append('  io_println(world, s.to_string())')
+    lines.append("  0")
+    lines.append("}")
+    with open(os.path.join(root, f"long_str_{n}.pion"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+PY
+PION_CACHE_DIR="$WSZ_CAS/long7" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/long_str_7.pion" -o "$WSZ_DIR/long7.wasm"
+PION_CACHE_DIR="$WSZ_CAS/long8" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/long_str_8.pion" -o "$WSZ_DIR/long8.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [w7, w8, rtPath] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const run = async (p) => {
+    let out = "";
+    const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+    const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), rt.imports);
+    rt.bindExports(instance.exports);
+    const initPages = instance.exports.memory.buffer.byteLength / 65536;
+    const rc = instance.exports.main(0, 0n);
+    if (rc !== 0 || out.trim() !== "65536") {
+      console.error("FAIL long_str:", p, rc, out);
+      process.exit(1);
+    }
+    return initPages;
+  };
+  const p7 = await run(w7);
+  const p8 = await run(w8);
+  if (p8 > p7) {
+    console.error("FAIL: >256B strings inflated initial memory pages:", p7, "->", p8);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (long >256B string memory pages 7=" + p7 + " vs 8=" + p8 + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/long7.wasm" "$WSZ_DIR/long8.wasm" "$PION_WASM_RT"
 
 echo "p29c_wasm32 E2E: OK"

@@ -1105,12 +1105,18 @@ fn wasm_parse_inst_span(s : String, a0 : Int, b0 : Int, empty_tys : Array[Int]) 
 }
 
 ///|
+/// Recognizes compiler-emitted `$pion_icp_<pkg>const_<name>` helpers (either bare
+/// `pion_icp_*` or package-namespaced `p_<pkg>__<8hex>__pion_icp_*`), rejecting user
+/// functions (`pion_fn_*` / `*_fn_*`) whose user identifier happens to contain `__pion_icp_`.
 fn wasm_find_icp_marker(name : String) -> Int {
   if name.starts_with("pion_icp_") {
     return 0
   }
+  if !name.starts_with("p_") {
+    return -1
+  }
   let n = name.length()
-  let mut i = 0
+  let mut i = 2
   while i + 11 <= n {
     if str_code_at(name, i) == 95 &&
       str_code_at(name, i + 1) == 95 &&
@@ -1123,6 +1129,11 @@ fn wasm_find_icp_marker(name : String) -> Int {
       str_code_at(name, i + 8) == 99 &&
       str_code_at(name, i + 9) == 112 &&
       str_code_at(name, i + 10) == 95 {
+      // Prefix before `__pion_icp_` is `p_<pkg>__<8hex>`; never contains `_fn_` or `_m_`.
+      let pfx = slice_str(name, 0, i)
+      if pfx.contains("_fn_") || pfx.contains("_m_") {
+        return -1
+      }
       return i + 2
     }
     i = i + 1
@@ -1143,6 +1154,7 @@ fn wasm_scan_raw_sym_refs(
   data_q : Array[Int],
   icp_target_data : Array[Int],
   data_to_icp : Array[Int],
+  defer_icp_calls : Bool,
 ) -> Unit {
   let mut in_str = false
   let mut esc = false
@@ -1179,7 +1191,7 @@ fn wasm_scan_raw_sym_refs(
         let sym = slice_str(ssa, i + 1, j)
         match func_by_name.get(sym) {
           Some(tfi) => {
-            let icp_di = icp_target_data[tfi]
+            let icp_di = if defer_icp_calls { icp_target_data[tfi] } else { -1 }
             if icp_di >= 0 {
               if live_datas[icp_di] {
                 if !live_funcs[tfi] {
@@ -1543,6 +1555,7 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
           data_q,
           icp_target_data,
           data_to_icp,
+          raw_f_name[cur_fi].ends_with("init_consts"),
         )
       }
       while dq_head < data_q.length() {
@@ -1563,6 +1576,7 @@ fn wasm_parse_ssa_live_units(units : Array[String], on_stage : (String) -> Unit)
             data_q,
             icp_target_data,
             data_to_icp,
+            false,
           )
         }
       }
@@ -14615,7 +14629,10 @@ fn wasm_try_extract_packed_str(dd : WasmDataDef) -> Option[Array[Int]] {
     return None
   }
   let slen64 = wasm_parse_int64(i6.raw)
-  if slen64 < 0L || slen64 > 1073741824L {
+  // Only pack short/medium strings (<= 256 B): packing saves ~35 B of header/NUL/alignment
+  // per string in `.wasm` while duplicating payload bytes in static linear memory before
+  // `__heap_base`, so skipping > 256 B blobs avoids inflating initial Wasm memory pages.
+  if slen64 < 0L || slen64 > 256L {
     return None
   }
   let slen = slen64.to_int()
@@ -16052,8 +16069,6 @@ pub fn emit_wasm_from_ssa_units_prof(
   let mut packed_start_fn_idx = -1
   if use_packed_strs {
     packed_start_fn_idx = num_imports + internal_sig_idxs.length()
-    ctx.internal_map.set("__pion_wasm_start", packed_start_fn_idx)
-    ctx.internal_ret_tys.set("__pion_wasm_start", WASM_TY_VOID)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
     def_func_names.push("__pion_wasm_start")
   }
