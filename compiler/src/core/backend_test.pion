@@ -26019,3 +26019,125 @@ test "wasm_plugin_p1_zero_imports_and_math" {
   let swbytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(sssa, 0))
   assert_eq(test_aa1_extract_import_names(swbytes).length(), 0)
 }
+
+///|
+test "wasm_plugin_p2_zero_imports_full_containers" {
+  // Wave P2: rich pure-logic plugin using Array (grow/copy/truncate/reverse/join/sort),
+  // Map (new/set/grow/remove/copy/keys/clear), StringBuilder (new/grow/UTF-8/int/buf/to_bytes/take_bytes),
+  // String (index_of/contains/trim/split/replace/to_int/uint64_to_str/cstr_to_str),
+  // checked Bytes (to_bytes/slice/concat/copy_to_ptr), Mutex/Atomic/Channel/scope, and sha256_hex
+  // must emit ZERO pion_rt.* imports!
+  let src =
+  #|struct FlatRec {
+  #|  id : Int64
+  #|  tag : String
+  #|}
+  #|
+  #|extern "C" fn ext_arr_len(a : Ptr) -> Int64 = "pion_arr_len"
+  #|
+  #|pub extern "C" fn p2_run(n : Int) -> Int = "p2_run" {
+  #|  let xs : Array[Int] = []
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    xs.push(n - i)
+  #|    i = i + 1
+  #|  }
+  #|  let cp = xs.copy()
+  #|  cp.sort()
+  #|  cp.reverse()
+  #|  cp.truncate(4)
+  #|  let flat : Array[FlatRec] = []
+  #|  flat.push(FlatRec::{ id: 1L, tag: "a" })
+  #|  flat.push(FlatRec::{ id: 2L, tag: "b" })
+  #|  let fcp = flat.copy()
+  #|  fcp.reverse()
+  #|  let m : Map[String, String] = Map([])
+  #|  i = 0
+  #|  while i < 20 {
+  #|    let k = "k" + i.to_string()
+  #|    m.set(k, "v" + i.to_string())
+  #|    i = i + 1
+  #|  }
+  #|  m.remove("k3")
+  #|  let m2 = m.copy()
+  #|  let ks = m2.keys()
+  #|  ks.sort()
+  #|  let joined = ks.join(",")
+  #|  m2.clear()
+  #|  let sb = StringBuilder()
+  #|  sb.write_string("  hello::world  ")
+  #|  sb.write_byte(b'!')
+  #|  sb.write_char('中')
+  #|  sb.write_string((-42L).to_string())
+  #|  sb.write_substring(joined, 0, 4)
+  #|  let sb2 = StringBuilder()
+  #|  sb2.write_builder(sb)
+  #|  let raw_s = sb2.to_string().trim().replace("hello", "hi")
+  #|  let parts = raw_s.split("::")
+  #|  let parts0 = raw_s.split("")
+  #|  let idx = raw_s.index_of("hi")
+  #|  let has = raw_s.contains("world")
+  #|  let parsed = match "-123".to_int64() { Some(v) => v.to_int(), None => 0 }
+  #|  let u64s = (42UL).to_string()
+  #|  let b1 = raw_s.to_bytes()
+  #|  let b2 = b1.slice(0, 4)
+  #|  let b3 = b2.concat(sb.take_bytes())
+  #|  let h = sha256_hex("abc")
+  #|  let mu = Mutex::new("init")
+  #|  let _ = mu.lock()
+  #|  mu.set("next")
+  #|  mu.unlock()
+  #|  let at = AtomicInt::new(10)
+  #|  let _ = at.fetch_add(5)
+  #|  let ch : Channel[String] = Channel::new(4)
+  #|  let _ = ch.send("msg")
+  #|  ch.close()
+  #|  let fp = c_fn_ptr(ext_arr_len)
+  #|  cp.length() + fcp.length() + parts.length() + parts0.length() + b3.length() + h.length() + u64s.length() + idx + parsed + (if has && fp != ptr_null() { 1 } else { 0 })
+  #|}
+  let prep = match cli_prepare_qbe_units("p2z", ["p2z.pion"], [src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let ssa = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let clean = cleanup_wasm32_rc_ssa_opts(ssa, 0)
+  let wbytes = emit_wasm_from_ssa(clean)
+  assert_true(wbytes.length() > 256, "expected valid wasm module for Wave P2 zero-import test")
+  let imps = test_aa1_extract_import_names(wbytes)
+  assert_eq(imps.length(), 0)
+
+  // Profiler mode (--profile=alloc,rc) must still route alloc & RC through pion_rt.* imports.
+  let prof_bytes = emit_wasm_from_ssa_units_prof(
+    [clean],
+    false,
+    WASM_PROF_ALLOC | WASM_PROF_RC,
+    fn(_s : String) -> Unit { () },
+  )
+  let prof_imps = test_aa1_extract_import_names(prof_bytes)
+  let mut has_alloc = false
+  let mut has_rc_dec = false
+  for sym in prof_imps {
+    if sym == "pion_alloc" || sym == "pion_alloc_uninit" { has_alloc = true }
+    if sym == "pion_rc_dec" { has_rc_dec = true }
+  }
+  assert_true(has_alloc, "Wave P2 profiled wasm must still import pion_alloc/pion_alloc_uninit")
+  assert_true(has_rc_dec, "Wave P2 profiled wasm must still import pion_rc_dec")
+
+  // User extern "C" shadow of a Wave P2 template must take precedence with 0 imports.
+  let sh_src =
+  #|pub extern "C" fn my_aload(a : Ptr) -> Int64 = "pion_atomic_load" { let _ = a; 999L }
+  #|pub extern "C" fn call_aload() -> Int = "call_aload" { AtomicInt::new(1).load() }
+  let sh_prep = match cli_prepare_qbe_units("p2sh", ["p2sh.pion"], [sh_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let sh_ssa = emit_qbe_unit_entry_target(sh_prep, 0, true, "wasm32", "main", false)
+  let sh_wasm = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(sh_ssa, 0))
+  assert_eq(test_aa1_extract_import_names(sh_wasm).length(), 0)
+}

@@ -1,0 +1,3062 @@
+///|
+/// Wave P2: On-demand pure-Wasm QBE SSA templates for cold container, String,
+/// Bytes, HashMap, StringBuilder, single-threaded sync/Channel/Scope, SHA-256,
+/// and portable SIMD runtime helpers.
+///
+/// Only symbols transitively referenced by the module (and not shadowed by user
+/// `extern "C"` definitions, and not running under `--profile=alloc,rc`) are
+/// parsed and compiled by `wasm.pion`, keeping unused modules (such as
+/// `hello.wasm`) at 0 bytes overhead while eliminating container/memory host
+/// imports for self-contained Wasm32 plugins.
+pub fn wasm_rt_ssa_template(sym : String) -> String {
+  match sym {
+    // --- Array ---
+    "__pion_rtw2_arr_ensure" =>
+      #|function $__pion_rtw2_arr_ensure(l %a, l %need) {
+      #|@start
+      #|    %cap_p =l add %a, 8
+      #|    %cap =l loadl %cap_p
+      #|    %ok =w cslel %need, %cap
+      #|    jnz %ok, @done, @check_max
+      #|@check_max
+      #|    %too_big =w cugtl %need, 2147483631
+      #|    jnz %too_big, @trap, @calc_init
+      #|@calc_init
+      #|    %lt8 =w csltl %cap, 8
+      #|    jnz %lt8, @cap_8, @cap_dbl
+      #|@cap_8
+      #|    %nc0 =l copy 8
+      #|    jmp @grow_loop
+      #|@cap_dbl
+      #|    %nc1 =l shl %cap, 1
+      #|    jmp @grow_loop
+      #|@grow_loop
+      #|    %nc =l phi @cap_8 %nc0, @cap_dbl %nc1, @grow_step %nc2
+      #|    %small =w csltl %nc, %need
+      #|    jnz %small, @grow_step, @clamp_nc
+      #|@grow_step
+      #|    %nc2 =l shl %nc, 1
+      #|    jmp @grow_loop
+      #|@clamp_nc
+      #|    %over =w cugtl %nc, 2147483631
+      #|    jnz %over, @use_need, @got_nc
+      #|@use_need
+      #|    jmp @got_nc
+      #|@got_nc
+      #|    %new_cap =l phi @clamp_nc %nc, @use_need %need
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %sr_pos =w csgtw %sr, 0
+      #|    jnz %sr_pos, @esz_sr, @esz_8
+      #|@esz_sr
+      #|    %esz_a =l extuw %sr
+      #|    jmp @esz_done
+      #|@esz_8
+      #|    %esz_b =l copy 8
+      #|    jmp @esz_done
+      #|@esz_done
+      #|    %esz =l phi @esz_sr %esz_a, @esz_8 %esz_b
+      #|    %new_bytes =l mul %new_cap, %esz
+      #|    %b_over =w cugtl %new_bytes, 2147483624
+      #|    jnz %b_over, @trap, @do_alloc
+      #|@do_alloc
+      #|    %nb32 =w copy %new_bytes
+      #|    %new_dp32 =w call $__pion_raw_alloc(w %nb32)
+      #|    %new_dp =l extuw %new_dp32
+      #|    %len =l loadl %a
+      #|    %dp_p =l add %a, 24
+      #|    %old_dp =l loadl %dp_p
+      #|    %has_len =w csgtl %len, 0
+      #|    jnz %has_len, @chk_old, @chk_free
+      #|@chk_old
+      #|    %has_old =w cnel %old_dp, 0
+      #|    jnz %has_old, @do_copy, @chk_free
+      #|@do_copy
+      #|    %cbytes =l mul %len, %esz
+      #|    %cb32 =w copy %cbytes
+      #|    %odp32 =w copy %old_dp
+      #|    call $__pion_memcpy(w %new_dp32, w %odp32, w %cb32)
+      #|    jmp @chk_free
+      #|@chk_free
+      #|    %need_free =w cnel %old_dp, 0
+      #|    jnz %need_free, @do_free, @store
+      #|@do_free
+      #|    %f32 =w copy %old_dp
+      #|    call $__pion_raw_free(w %f32)
+      #|    jmp @store
+      #|@store
+      #|    storel %new_cap, %cap_p
+      #|    storel %new_dp, %dp_p
+      #|    jmp @done
+      #|@trap
+      #|    hlt
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_arr_push_slow" =>
+      #|function $__pion_rtw2_arr_push_slow(l %a, l %val) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %need =l add %len, 1
+      #|    call $__pion_rtw2_arr_ensure(l %a, l %need)
+      #|    call $pion_arr_push(l %a, l %val)
+      #|    ret
+      #|}
+    "__pion_rtw2_arr_push_owned_slow" =>
+      #|function $__pion_rtw2_arr_push_owned_slow(l %a, l %val) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %need =l add %len, 1
+      #|    call $__pion_rtw2_arr_ensure(l %a, l %need)
+      #|    call $pion_arr_push_owned(l %a, l %val)
+      #|    ret
+      #|}
+    "pion_arr_push_flat_grow" =>
+      #|function l $pion_arr_push_flat_grow(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %need =l add %len, 1
+      #|    call $__pion_rtw2_arr_ensure(l %a, l %need)
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %sr_pos =w csgtw %sr, 0
+      #|    jnz %sr_pos, @esz_sr, @esz_8
+      #|@esz_sr
+      #|    %esz_a =l extuw %sr
+      #|    jmp @ret_ptr
+      #|@esz_8
+      #|    %esz_b =l copy 8
+      #|    jmp @ret_ptr
+      #|@ret_ptr
+      #|    %esz =l phi @esz_sr %esz_a, @esz_8 %esz_b
+      #|    %off =l mul %len, %esz
+      #|    %res =l add %dp, %off
+      #|    ret %res
+      #|}
+    "pion_arr_len" =>
+      #|function l $pion_arr_len(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    ret %len
+      #|}
+    "pion_arr_get" =>
+      #|function l $pion_arr_get(l %a, l %idx) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %neg =w csltl %idx, 0
+      #|    jnz %neg, @oob, @chk_hi
+      #|@chk_hi
+      #|    %ge =w csgel %idx, %len
+      #|    jnz %ge, @oob, @inb
+      #|@oob
+      #|    call $pion_panic_oob(l %idx, l %len)
+      #|    hlt
+      #|@inb
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %is1 =w ceqw %sr, 1
+      #|    jnz %is1, @s1, @chk4
+      #|@s1
+      #|    %p1 =l add %dp, %idx
+      #|    %b1 =w loadub %p1
+      #|    %r1 =l extuw %b1
+      #|    ret %r1
+      #|@chk4
+      #|    %is4 =w ceqw %sr, 4
+      #|    jnz %is4, @s4, @s8
+      #|@s4
+      #|    %off4 =l shl %idx, 2
+      #|    %p4 =l add %dp, %off4
+      #|    %w4 =w loadw %p4
+      #|    %r4 =l extuw %w4
+      #|    ret %r4
+      #|@s8
+      #|    %off8 =l shl %idx, 3
+      #|    %p8 =l add %dp, %off8
+      #|    %r8 =l loadl %p8
+      #|    ret %r8
+      #|}
+    "__pion_rtw2_arr_rc_all" =>
+      #|function $__pion_rtw2_arr_rc_all(l %dp, l %len, w %eio, w %stride, w %is_inc) {
+      #|@start
+      #|    %z_eio =w ceqw %eio, 0
+      #|    jnz %z_eio, @done, @chk_dp
+      #|@chk_dp
+      #|    %z_dp =w ceql %dp, 0
+      #|    jnz %z_dp, @done, @chk_len
+      #|@chk_len
+      #|    %z_len =w cslel %len, 0
+      #|    jnz %z_len, @done, @mode
+      #|@mode
+      #|    %flat =w csgtw %stride, 8
+      #|    jnz %flat, @flat_init, @ptr_init
+      #|@ptr_init
+      #|    jmp @ptr_loop
+      #|@ptr_loop
+      #|    %i =l phi @ptr_init 0, @ptr_next %i1
+      #|    %cmp =w csltl %i, %len
+      #|    jnz %cmp, @ptr_body, @done
+      #|@ptr_body
+      #|    %off =l shl %i, 3
+      #|    %ep =l add %dp, %off
+      #|    %ev =l loadl %ep
+      #|    %nz =w cnel %ev, 0
+      #|    jnz %nz, @ptr_rc, @ptr_next
+      #|@ptr_rc
+      #|    jnz %is_inc, @ptr_inc, @ptr_dec
+      #|@ptr_inc
+      #|    call $pion_rc_inc(l %ev)
+      #|    jmp @ptr_next
+      #|@ptr_dec
+      #|    call $pion_rc_dec(l %ev)
+      #|    jmp @ptr_next
+      #|@ptr_next
+      #|    %i1 =l add %i, 1
+      #|    jmp @ptr_loop
+      #|@flat_init
+      #|    %st64 =l extuw %stride
+      #|    jmp @flat_outer
+      #|@flat_outer
+      #|    %fi =l phi @flat_init 0, @flat_outer_next %fi1
+      #|    %fcmp =w csltl %fi, %len
+      #|    jnz %fcmp, @flat_row, @done
+      #|@flat_row
+      #|    %foff =l mul %fi, %st64
+      #|    %base =l add %dp, %foff
+      #|    jmp @flat_inner
+      #|@flat_inner
+      #|    %m =w phi @flat_row %eio, @flat_inner_next %m1
+      #|    %k =l phi @flat_row 0, @flat_inner_next %k1
+      #|    %mnz =w cnew %m, 0
+      #|    jnz %mnz, @flat_bit, @flat_outer_next
+      #|@flat_bit
+      #|    %bit =w and %m, 1
+      #|    jnz %bit, @flat_load, @flat_inner_next
+      #|@flat_load
+      #|    %koff =l shl %k, 3
+      #|    %fp =l add %base, %koff
+      #|    %fev =l loadl %fp
+      #|    %fnz =w cnel %fev, 0
+      #|    jnz %fnz, @flat_rc, @flat_inner_next
+      #|@flat_rc
+      #|    jnz %is_inc, @flat_inc, @flat_dec
+      #|@flat_inc
+      #|    call $pion_rc_inc(l %fev)
+      #|    jmp @flat_inner_next
+      #|@flat_dec
+      #|    call $pion_rc_dec(l %fev)
+      #|    jmp @flat_inner_next
+      #|@flat_inner_next
+      #|    %m1 =w shr %m, 1
+      #|    %k1 =l add %k, 1
+      #|    jmp @flat_inner
+      #|@flat_outer_next
+      #|    %fi1 =l add %fi, 1
+      #|    jmp @flat_outer
+      #|@done
+      #|    ret
+      #|}
+    "pion_arr_copy" =>
+      #|function l $pion_arr_copy(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %eio_p =l add %a, 16
+      #|    %eio =w loadw %eio_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %gt1 =w csgtw %sr, 1
+      #|    jnz %gt1, @f_flat, @f_chk1
+      #|@f_flat
+      #|    %eio_sh =w shl %eio, 8
+      #|    %fl0 =w or %sr, %eio_sh
+      #|    jmp @f_done
+      #|@f_chk1
+      #|    %eq1 =w ceqw %sr, 1
+      #|    jnz %eq1, @f_byte, @f_def
+      #|@f_byte
+      #|    %fl1 =w copy 2
+      #|    jmp @f_done
+      #|@f_def
+      #|    %fl2 =w copy %eio
+      #|    jmp @f_done
+      #|@f_done
+      #|    %flags =w phi @f_flat %fl0, @f_byte %fl1, @f_def %fl2
+      #|    %out =l call $pion_arr_new(l %len, w %flags)
+      #|    %has =w csgtl %len, 0
+      #|    jnz %has, @do_copy, @finish
+      #|@do_copy
+      #|    %sr_pos =w csgtw %sr, 0
+      #|    jnz %sr_pos, @esz_s, @esz_8
+      #|@esz_s
+      #|    %ea =l extuw %sr
+      #|    jmp @esz_d
+      #|@esz_8
+      #|    %eb =l copy 8
+      #|    jmp @esz_d
+      #|@esz_d
+      #|    %esz =l phi @esz_s %ea, @esz_8 %eb
+      #|    %src_p =l add %a, 24
+      #|    %src =l loadl %src_p
+      #|    %dst_p =l add %out, 24
+      #|    %dst =l loadl %dst_p
+      #|    %nbytes =l mul %len, %esz
+      #|    %d32 =w copy %dst
+      #|    %s32 =w copy %src
+      #|    %n32 =w copy %nbytes
+      #|    call $__pion_memcpy(w %d32, w %s32, w %n32)
+      #|    call $__pion_rtw2_arr_rc_all(l %dst, l %len, w %eio, w %sr, w 1)
+      #|    jmp @finish
+      #|@finish
+      #|    storel %len, %out
+      #|    ret %out
+      #|}
+    "pion_arr_truncate" =>
+      #|function $pion_arr_truncate(l %a, l %new_len) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %neg =w csltl %new_len, 0
+      #|    jnz %neg, @clamp0, @keep_n
+      #|@clamp0
+      #|    %n0 =l copy 0
+      #|    jmp @got_n
+      #|@keep_n
+      #|    %n1 =l copy %new_len
+      #|    jmp @got_n
+      #|@got_n
+      #|    %n =l phi @clamp0 %n0, @keep_n %n1
+      #|    %noop =w csgel %n, %len
+      #|    jnz %noop, @done, @shrink
+      #|@shrink
+      #|    %eio_p =l add %a, 16
+      #|    %eio =w loadw %eio_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    storel %n, %a
+      #|    %nz =w cnew %eio, 0
+      #|    jnz %nz, @do_dec, @done
+      #|@do_dec
+      #|    %sr_pos =w csgtw %sr, 0
+      #|    jnz %sr_pos, @esz_s, @esz_8
+      #|@esz_s
+      #|    %ea =l extuw %sr
+      #|    jmp @esz_d
+      #|@esz_8
+      #|    %eb =l copy 8
+      #|    jmp @esz_d
+      #|@esz_d
+      #|    %esz =l phi @esz_s %ea, @esz_8 %eb
+      #|    %off =l mul %n, %esz
+      #|    %start_p =l add %dp, %off
+      #|    %cnt =l sub %len, %n
+      #|    call $__pion_rtw2_arr_rc_all(l %start_p, l %cnt, w %eio, w %sr, w 0)
+      #|    jmp @done
+      #|@done
+      #|    ret
+      #|}
+    "pion_arr_reverse" =>
+      #|function $pion_arr_reverse(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %short =w cslel %len, 1
+      #|    jnz %short, @done, @prep
+      #|@prep
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %sr_pos =w csgtw %sr, 0
+      #|    jnz %sr_pos, @esz_s, @esz_8
+      #|@esz_s
+      #|    %ea =l extuw %sr
+      #|    jmp @esz_d
+      #|@esz_8
+      #|    %eb =l copy 8
+      #|    jmp @esz_d
+      #|@esz_d
+      #|    %esz =l phi @esz_s %ea, @esz_8 %eb
+      #|    %j0 =l sub %len, 1
+      #|    %is8 =w ceql %esz, 8
+      #|    jnz %is8, @loop8, @loop_gen
+      #|@loop8
+      #|    %i8 =l phi @esz_d 0, @step8 %i8_n
+      #|    %j8 =l phi @esz_d %j0, @step8 %j8_n
+      #|    %c8 =w csltl %i8, %j8
+      #|    jnz %c8, @step8, @done
+      #|@step8
+      #|    %oi8 =l shl %i8, 3
+      #|    %oj8 =l shl %j8, 3
+      #|    %pi8 =l add %dp, %oi8
+      #|    %pj8 =l add %dp, %oj8
+      #|    %va =l loadl %pi8
+      #|    %vb =l loadl %pj8
+      #|    storel %vb, %pi8
+      #|    storel %va, %pj8
+      #|    %i8_n =l add %i8, 1
+      #|    %j8_n =l sub %j8, 1
+      #|    jmp @loop8
+      #|@loop_gen
+      #|    %ig =l phi @esz_d 0, @gen_next %ig_n
+      #|    %jg =l phi @esz_d %j0, @gen_next %jg_n
+      #|    %cg =w csltl %ig, %jg
+      #|    jnz %cg, @gen_row, @done
+      #|@gen_row
+      #|    %oig =l mul %ig, %esz
+      #|    %ojg =l mul %jg, %esz
+      #|    %pig =l add %dp, %oig
+      #|    %pjg =l add %dp, %ojg
+      #|    jmp @byte_loop
+      #|@byte_loop
+      #|    %k =l phi @gen_row 0, @byte_step %k1
+      #|    %ck =w csltl %k, %esz
+      #|    jnz %ck, @byte_step, @gen_next
+      #|@byte_step
+      #|    %pa =l add %pig, %k
+      #|    %pb =l add %pjg, %k
+      #|    %ba =w loadub %pa
+      #|    %bb =w loadub %pb
+      #|    storeb %bb, %pa
+      #|    storeb %ba, %pb
+      #|    %k1 =l add %k, 1
+      #|    jmp @byte_loop
+      #|@gen_next
+      #|    %ig_n =l add %ig, 1
+      #|    %jg_n =l sub %jg, 1
+      #|    jmp @loop_gen
+      #|@done
+      #|    ret
+      #|}
+    "pion_arr_join" =>
+      #|function l $pion_arr_join(l %a, l %sep) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %seplen =l loadl %sep
+      #|    %gt1 =w csgtl %len, 1
+      #|    jnz %gt1, @init_sep, @init_0
+      #|@init_sep
+      #|    %lm1 =l sub %len, 1
+      #|    %t_sep =l mul %lm1, %seplen
+      #|    %ov0 =w cugtl %t_sep, 2147483615
+      #|    jnz %ov0, @trap, @p1_loop
+      #|@init_0
+      #|    %t_0 =l copy 0
+      #|    jmp @p1_loop
+      #|@p1_loop
+      #|    %i =l phi @init_sep 0, @init_0 0, @p1_cont %i1
+      #|    %tot =l phi @init_sep %t_sep, @init_0 %t_0, @p1_cont %tot1
+      #|    %c1 =w csltl %i, %len
+      #|    jnz %c1, @p1_step, @alloc
+      #|@p1_step
+      #|    %off =l shl %i, 3
+      #|    %ep =l add %dp, %off
+      #|    %s =l loadl %ep
+      #|    %sl =l loadl %s
+      #|    %tot1 =l add %tot, %sl
+      #|    %ov1 =w cugtl %tot1, 2147483615
+      #|    jnz %ov1, @trap, @p1_cont
+      #|@p1_cont
+      #|    %i1 =l add %i, 1
+      #|    jmp @p1_loop
+      #|@alloc
+      #|    %alloc_n =l add %tot, 9
+      #|    %an32 =w copy %alloc_n
+      #|    %out =l call $pion_alloc_uninit(w %an32, w 1, l 0)
+      #|    storel %tot, %out
+      #|    %dst0 =l add %out, 8
+      #|    %sep_data =l add %sep, 8
+      #|    jmp @p2_loop
+      #|@p2_loop
+      #|    %j =l phi @alloc 0, @p2_next %j1
+      #|    %cur =l phi @alloc %dst0, @p2_next %cur2
+      #|    %c2 =w csltl %j, %len
+      #|    jnz %c2, @p2_chk_sep, @finish
+      #|@p2_chk_sep
+      #|    %need_sep =w csgtl %j, 0
+      #|    jnz %need_sep, @p2_chk_slen, @p2_copy_elem
+      #|@p2_chk_slen
+      #|    %has_sep =w csgtl %seplen, 0
+      #|    jnz %has_sep, @p2_copy_sep, @p2_copy_elem
+      #|@p2_copy_sep
+      #|    %c32 =w copy %cur
+      #|    %sd32 =w copy %sep_data
+      #|    %sl32 =w copy %seplen
+      #|    call $__pion_memcpy(w %c32, w %sd32, w %sl32)
+      #|    %cur_s =l add %cur, %seplen
+      #|    jmp @p2_copy_elem
+      #|@p2_copy_elem
+      #|    %cur1 =l phi @p2_chk_sep %cur, @p2_chk_slen %cur, @p2_copy_sep %cur_s
+      #|    %eoff =l shl %j, 3
+      #|    %eep =l add %dp, %eoff
+      #|    %es =l loadl %eep
+      #|    %esl =l loadl %es
+      #|    %has_esl =w csgtl %esl, 0
+      #|    jnz %has_esl, @p2_do_elem, @p2_next
+      #|@p2_do_elem
+      #|    %d32 =w copy %cur1
+      #|    %es_data =l add %es, 8
+      #|    %esd32 =w copy %es_data
+      #|    %esl32 =w copy %esl
+      #|    call $__pion_memcpy(w %d32, w %esd32, w %esl32)
+      #|    %cur_e =l add %cur1, %esl
+      #|    jmp @p2_next
+      #|@p2_next
+      #|    %cur2 =l phi @p2_copy_elem %cur1, @p2_do_elem %cur_e
+      #|    %j1 =l add %j, 1
+      #|    jmp @p2_loop
+      #|@finish
+      #|    storeb 0, %cur
+      #|    ret %out
+      #|@trap
+      #|    hlt
+      #|}
+    "__pion_rtw2_sift_i64" =>
+      #|function $__pion_rtw2_sift_i64(l %dp, l %start, l %end) {
+      #|@start
+      #|    jmp @loop
+      #|@loop
+      #|    %root =l phi @start %start, @swap %child_best
+      #|    %r2 =l shl %root, 1
+      #|    %left =l add %r2, 1
+      #|    %inb =w csltl %left, %end
+      #|    jnz %inb, @body, @done
+      #|@body
+      #|    %ro =l shl %root, 3
+      #|    %rp =l add %dp, %ro
+      #|    %rv =l loadl %rp
+      #|    %lo =l shl %left, 3
+      #|    %lp =l add %dp, %lo
+      #|    %lv =l loadl %lp
+      #|    %l_gt =w csgtl %lv, %rv
+      #|    jnz %l_gt, @pick_l, @pick_r
+      #|@pick_l
+      #|    jmp @chk_right
+      #|@pick_r
+      #|    jmp @chk_right
+      #|@chk_right
+      #|    %best0 =l phi @pick_l %left, @pick_r %root
+      #|    %bv0 =l phi @pick_l %lv, @pick_r %rv
+      #|    %right =l add %left, 1
+      #|    %rinb =w csltl %right, %end
+      #|    jnz %rinb, @load_right, @chk_swap
+      #|@load_right
+      #|    %rgo =l shl %right, 3
+      #|    %rgp =l add %dp, %rgo
+      #|    %rgv =l loadl %rgp
+      #|    %rg_gt =w csgtl %rgv, %bv0
+      #|    jnz %rg_gt, @pick_rg, @chk_swap
+      #|@pick_rg
+      #|    jmp @chk_swap
+      #|@chk_swap
+      #|    %child_best =l phi @chk_right %best0, @load_right %best0, @pick_rg %right
+      #|    %bv1 =l phi @chk_right %bv0, @load_right %bv0, @pick_rg %rgv
+      #|    %same =w ceql %child_best, %root
+      #|    jnz %same, @done, @swap
+      #|@swap
+      #|    %bo =l shl %child_best, 3
+      #|    %bp =l add %dp, %bo
+      #|    storel %bv1, %rp
+      #|    storel %rv, %bp
+      #|    jmp @loop
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sift_i32" =>
+      #|function $__pion_rtw2_sift_i32(l %dp, l %start, l %end) {
+      #|@start
+      #|    jmp @loop
+      #|@loop
+      #|    %root =l phi @start %start, @swap %child_best
+      #|    %r2 =l shl %root, 1
+      #|    %left =l add %r2, 1
+      #|    %inb =w csltl %left, %end
+      #|    jnz %inb, @body, @done
+      #|@body
+      #|    %ro =l shl %root, 2
+      #|    %rp =l add %dp, %ro
+      #|    %rv =w loadw %rp
+      #|    %lo =l shl %left, 2
+      #|    %lp =l add %dp, %lo
+      #|    %lv =w loadw %lp
+      #|    %l_gt =w csgtw %lv, %rv
+      #|    jnz %l_gt, @pick_l, @pick_r
+      #|@pick_l
+      #|    jmp @chk_right
+      #|@pick_r
+      #|    jmp @chk_right
+      #|@chk_right
+      #|    %best0 =l phi @pick_l %left, @pick_r %root
+      #|    %bv0 =w phi @pick_l %lv, @pick_r %rv
+      #|    %right =l add %left, 1
+      #|    %rinb =w csltl %right, %end
+      #|    jnz %rinb, @load_right, @chk_swap
+      #|@load_right
+      #|    %rgo =l shl %right, 2
+      #|    %rgp =l add %dp, %rgo
+      #|    %rgv =w loadw %rgp
+      #|    %rg_gt =w csgtw %rgv, %bv0
+      #|    jnz %rg_gt, @pick_rg, @chk_swap
+      #|@pick_rg
+      #|    jmp @chk_swap
+      #|@chk_swap
+      #|    %child_best =l phi @chk_right %best0, @load_right %best0, @pick_rg %right
+      #|    %bv1 =w phi @chk_right %bv0, @load_right %bv0, @pick_rg %rgv
+      #|    %same =w ceql %child_best, %root
+      #|    jnz %same, @done, @swap
+      #|@swap
+      #|    %bo =l shl %child_best, 2
+      #|    %bp =l add %dp, %bo
+      #|    storew %bv1, %rp
+      #|    storew %rv, %bp
+      #|    jmp @loop
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sift_u8" =>
+      #|function $__pion_rtw2_sift_u8(l %dp, l %start, l %end) {
+      #|@start
+      #|    jmp @loop
+      #|@loop
+      #|    %root =l phi @start %start, @swap %child_best
+      #|    %r2 =l shl %root, 1
+      #|    %left =l add %r2, 1
+      #|    %inb =w csltl %left, %end
+      #|    jnz %inb, @body, @done
+      #|@body
+      #|    %rp =l add %dp, %root
+      #|    %rv =w loadub %rp
+      #|    %lp =l add %dp, %left
+      #|    %lv =w loadub %lp
+      #|    %l_gt =w csgtw %lv, %rv
+      #|    jnz %l_gt, @pick_l, @pick_r
+      #|@pick_l
+      #|    jmp @chk_right
+      #|@pick_r
+      #|    jmp @chk_right
+      #|@chk_right
+      #|    %best0 =l phi @pick_l %left, @pick_r %root
+      #|    %bv0 =w phi @pick_l %lv, @pick_r %rv
+      #|    %right =l add %left, 1
+      #|    %rinb =w csltl %right, %end
+      #|    jnz %rinb, @load_right, @chk_swap
+      #|@load_right
+      #|    %rgp =l add %dp, %right
+      #|    %rgv =w loadub %rgp
+      #|    %rg_gt =w csgtw %rgv, %bv0
+      #|    jnz %rg_gt, @pick_rg, @chk_swap
+      #|@pick_rg
+      #|    jmp @chk_swap
+      #|@chk_swap
+      #|    %child_best =l phi @chk_right %best0, @load_right %best0, @pick_rg %right
+      #|    %bv1 =w phi @chk_right %bv0, @load_right %bv0, @pick_rg %rgv
+      #|    %same =w ceql %child_best, %root
+      #|    jnz %same, @done, @swap
+      #|@swap
+      #|    %bp =l add %dp, %child_best
+      #|    storeb %bv1, %rp
+      #|    storeb %rv, %bp
+      #|    jmp @loop
+      #|@done
+      #|    ret
+      #|}
+    "pion_arr_sort_int" =>
+      #|function $pion_arr_sort_int(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %short =w cslel %len, 1
+      #|    jnz %short, @done, @dispatch
+      #|@dispatch
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %sr_p =l add %a, 20
+      #|    %sr =w loadw %sr_p
+      #|    %half =l shr %len, 1
+      #|    %is1 =w ceqw %sr, 1
+      #|    jnz %is1, @b1, @chk4
+      #|@b1
+      #|    %i1 =l phi @dispatch %half, @b1_step %i1_n
+      #|    %c1 =w csgtl %i1, 0
+      #|    jnz %c1, @b1_step, @s1_init
+      #|@b1_step
+      #|    %i1_n =l sub %i1, 1
+      #|    call $__pion_rtw2_sift_u8(l %dp, l %i1_n, l %len)
+      #|    jmp @b1
+      #|@s1_init
+      #|    %e1_0 =l sub %len, 1
+      #|    jmp @s1
+      #|@s1
+      #|    %e1 =l phi @s1_init %e1_0, @s1_step %e1_n
+      #|    %sc1 =w csgtl %e1, 0
+      #|    jnz %sc1, @s1_step, @done
+      #|@s1_step
+      #|    %pe1 =l add %dp, %e1
+      #|    %v0_1 =w loadub %dp
+      #|    %ve_1 =w loadub %pe1
+      #|    storeb %ve_1, %dp
+      #|    storeb %v0_1, %pe1
+      #|    call $__pion_rtw2_sift_u8(l %dp, l 0, l %e1)
+      #|    %e1_n =l sub %e1, 1
+      #|    jmp @s1
+      #|@chk4
+      #|    %is4 =w ceqw %sr, 4
+      #|    jnz %is4, @b4, @b8
+      #|@b4
+      #|    %i4 =l phi @chk4 %half, @b4_step %i4_n
+      #|    %c4 =w csgtl %i4, 0
+      #|    jnz %c4, @b4_step, @s4_init
+      #|@b4_step
+      #|    %i4_n =l sub %i4, 1
+      #|    call $__pion_rtw2_sift_i32(l %dp, l %i4_n, l %len)
+      #|    jmp @b4
+      #|@s4_init
+      #|    %e4_0 =l sub %len, 1
+      #|    jmp @s4
+      #|@s4
+      #|    %e4 =l phi @s4_init %e4_0, @s4_step %e4_n
+      #|    %sc4 =w csgtl %e4, 0
+      #|    jnz %sc4, @s4_step, @done
+      #|@s4_step
+      #|    %o4 =l shl %e4, 2
+      #|    %pe4 =l add %dp, %o4
+      #|    %v0_4 =w loadw %dp
+      #|    %ve_4 =w loadw %pe4
+      #|    storew %ve_4, %dp
+      #|    storew %v0_4, %pe4
+      #|    call $__pion_rtw2_sift_i32(l %dp, l 0, l %e4)
+      #|    %e4_n =l sub %e4, 1
+      #|    jmp @s4
+      #|@b8
+      #|    %i8 =l phi @chk4 %half, @b8_step %i8_n
+      #|    %c8 =w csgtl %i8, 0
+      #|    jnz %c8, @b8_step, @s8_init
+      #|@b8_step
+      #|    %i8_n =l sub %i8, 1
+      #|    call $__pion_rtw2_sift_i64(l %dp, l %i8_n, l %len)
+      #|    jmp @b8
+      #|@s8_init
+      #|    %e8_0 =l sub %len, 1
+      #|    jmp @s8
+      #|@s8
+      #|    %e8 =l phi @s8_init %e8_0, @s8_step %e8_n
+      #|    %sc8 =w csgtl %e8, 0
+      #|    jnz %sc8, @s8_step, @done
+      #|@s8_step
+      #|    %o8 =l shl %e8, 3
+      #|    %pe8 =l add %dp, %o8
+      #|    %v0_8 =l loadl %dp
+      #|    %ve_8 =l loadl %pe8
+      #|    storel %ve_8, %dp
+      #|    storel %v0_8, %pe8
+      #|    call $__pion_rtw2_sift_i64(l %dp, l 0, l %e8)
+      #|    %e8_n =l sub %e8, 1
+      #|    jmp @s8
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sift_str" =>
+      #|function $__pion_rtw2_sift_str(l %dp, l %start, l %end) {
+      #|@start
+      #|    jmp @loop
+      #|@loop
+      #|    %root =l phi @start %start, @swap %child_best
+      #|    %r2 =l shl %root, 1
+      #|    %left =l add %r2, 1
+      #|    %inb =w csltl %left, %end
+      #|    jnz %inb, @body, @done
+      #|@body
+      #|    %ro =l shl %root, 3
+      #|    %rp =l add %dp, %ro
+      #|    %rv =l loadl %rp
+      #|    %lo =l shl %left, 3
+      #|    %lp =l add %dp, %lo
+      #|    %lv =l loadl %lp
+      #|    %lc =w call $pion_str_cmp(l %lv, l %rv)
+      #|    %l_gt =w csgtw %lc, 0
+      #|    jnz %l_gt, @pick_l, @pick_r
+      #|@pick_l
+      #|    jmp @chk_right
+      #|@pick_r
+      #|    jmp @chk_right
+      #|@chk_right
+      #|    %best0 =l phi @pick_l %left, @pick_r %root
+      #|    %bv0 =l phi @pick_l %lv, @pick_r %rv
+      #|    %right =l add %left, 1
+      #|    %rinb =w csltl %right, %end
+      #|    jnz %rinb, @load_right, @chk_swap
+      #|@load_right
+      #|    %rgo =l shl %right, 3
+      #|    %rgp =l add %dp, %rgo
+      #|    %rgv =l loadl %rgp
+      #|    %rc =w call $pion_str_cmp(l %rgv, l %bv0)
+      #|    %rg_gt =w csgtw %rc, 0
+      #|    jnz %rg_gt, @pick_rg, @chk_swap
+      #|@pick_rg
+      #|    jmp @chk_swap
+      #|@chk_swap
+      #|    %child_best =l phi @chk_right %best0, @load_right %best0, @pick_rg %right
+      #|    %bv1 =l phi @chk_right %bv0, @load_right %bv0, @pick_rg %rgv
+      #|    %same =w ceql %child_best, %root
+      #|    jnz %same, @done, @swap
+      #|@swap
+      #|    %bo =l shl %child_best, 3
+      #|    %bp =l add %dp, %bo
+      #|    storel %bv1, %rp
+      #|    storel %rv, %bp
+      #|    jmp @loop
+      #|@done
+      #|    ret
+      #|}
+    "pion_arr_sort_str" =>
+      #|function $pion_arr_sort_str(l %a) {
+      #|@start
+      #|    %len =l loadl %a
+      #|    %short =w cslel %len, 1
+      #|    jnz %short, @done, @prep
+      #|@prep
+      #|    %dp_p =l add %a, 24
+      #|    %dp =l loadl %dp_p
+      #|    %half =l shr %len, 1
+      #|    jmp @build
+      #|@build
+      #|    %i =l phi @prep %half, @bstep %i1
+      #|    %c =w csgtl %i, 0
+      #|    jnz %c, @bstep, @sinit
+      #|@bstep
+      #|    %i1 =l sub %i, 1
+      #|    call $__pion_rtw2_sift_str(l %dp, l %i1, l %len)
+      #|    jmp @build
+      #|@sinit
+      #|    %e0 =l sub %len, 1
+      #|    jmp @sloop
+      #|@sloop
+      #|    %e =l phi @sinit %e0, @sstep %e1
+      #|    %sc =w csgtl %e, 0
+      #|    jnz %sc, @sstep, @done
+      #|@sstep
+      #|    %o =l shl %e, 3
+      #|    %pe =l add %dp, %o
+      #|    %v0 =l loadl %dp
+      #|    %ve =l loadl %pe
+      #|    storel %ve, %dp
+      #|    storel %v0, %pe
+      #|    call $__pion_rtw2_sift_str(l %dp, l 0, l %e)
+      #|    %e1 =l sub %e, 1
+      #|    jmp @sloop
+      #|@done
+      #|    ret
+      #|}
+
+    // --- HashMap ---
+    "__pion_rtw2_map_new_common" =>
+      #|function l $__pion_rtw2_map_new_common(w %val_is_obj, w %key_is_int) {
+      #|@start
+      #|    %obj =l call $pion_alloc_uninit(w 32, w 7, l 0)
+      #|    %e32 =w call $__pion_raw_alloc(w 512)
+      #|    %entries =l extuw %e32
+      #|    call $memset(l %entries, w 0, l 512)
+      #|    storel 0, %obj
+      #|    %p8 =l add %obj, 8
+      #|    storel 16, %p8
+      #|    %p16 =l add %obj, 16
+      #|    storew %val_is_obj, %p16
+      #|    %p20 =l add %obj, 20
+      #|    storew %key_is_int, %p20
+      #|    %p24 =l add %obj, 24
+      #|    storel %entries, %p24
+      #|    ret %obj
+      #|}
+    "pion_map_new" =>
+      #|function l $pion_map_new(w %val_is_obj) {
+      #|@start
+      #|    %m =l call $__pion_rtw2_map_new_common(w %val_is_obj, w 0)
+      #|    ret %m
+      #|}
+    "pion_map_new_int" =>
+      #|function l $pion_map_new_int(w %val_is_obj) {
+      #|@start
+      #|    %m =l call $__pion_rtw2_map_new_common(w %val_is_obj, w 1)
+      #|    ret %m
+      #|}
+    "pion_map_len" =>
+      #|function l $pion_map_len(l %m) {
+      #|@start
+      #|    %len =l loadl %m
+      #|    ret %len
+      #|}
+    "__pion_rtw2_map_grow" =>
+      #|function $__pion_rtw2_map_grow(l %m) {
+      #|@start
+      #|    %cap_p =l add %m, 8
+      #|    %old_cap =l loadl %cap_p
+      #|    %ent_p =l add %m, 24
+      #|    %old_ent =l loadl %ent_p
+      #|    %lt16 =w csltl %old_cap, 16
+      #|    jnz %lt16, @c16, @cdbl
+      #|@c16
+      #|    %nc0 =l copy 16
+      #|    jmp @got_nc
+      #|@cdbl
+      #|    %nc1 =l shl %old_cap, 1
+      #|    jmp @got_nc
+      #|@got_nc
+      #|    %new_cap =l phi @c16 %nc0, @cdbl %nc1
+      #|    %new_bytes =l shl %new_cap, 5
+      #|    %ov =w cugtl %new_bytes, 2147483624
+      #|    jnz %ov, @trap, @alloc
+      #|@alloc
+      #|    %nb32 =w copy %new_bytes
+      #|    %ne32 =w call $__pion_raw_alloc(w %nb32)
+      #|    %new_ent =l extuw %ne32
+      #|    call $memset(l %new_ent, w 0, l %new_bytes)
+      #|    %mask =l sub %new_cap, 1
+      #|    jmp @rehash_loop
+      #|@rehash_loop
+      #|    %i =l phi @alloc 0, @rehash_next %i1
+      #|    %ci =w csltl %i, %old_cap
+      #|    jnz %ci, @rehash_chk, @finish
+      #|@rehash_chk
+      #|    %ooff =l shl %i, 5
+      #|    %oe =l add %old_ent, %ooff
+      #|    %osp =l add %oe, 24
+      #|    %st =w loadub %osp
+      #|    %occ =w ceqw %st, 1
+      #|    jnz %occ, @probe_init, @rehash_next
+      #|@probe_init
+      #|    %oh_p =l add %oe, 8
+      #|    %oh =l loadl %oh_p
+      #|    %idx0 =l and %oh, %mask
+      #|    jmp @probe
+      #|@probe
+      #|    %idx =l phi @probe_init %idx0, @probe_step %idx1
+      #|    %noff =l shl %idx, 5
+      #|    %ne =l add %new_ent, %noff
+      #|    %nsp =l add %ne, 24
+      #|    %nst =w loadub %nsp
+      #|    %nocc =w ceqw %nst, 1
+      #|    jnz %nocc, @probe_step, @place
+      #|@probe_step
+      #|    %idx_p1 =l add %idx, 1
+      #|    %idx1 =l and %idx_p1, %mask
+      #|    jmp @probe
+      #|@place
+      #|    %ok =l loadl %oe
+      #|    %ov_p =l add %oe, 16
+      #|    %oval =l loadl %ov_p
+      #|    storel %ok, %ne
+      #|    %nh_p =l add %ne, 8
+      #|    storel %oh, %nh_p
+      #|    %nv_p =l add %ne, 16
+      #|    storel %oval, %nv_p
+      #|    storeb 1, %nsp
+      #|    jmp @rehash_next
+      #|@rehash_next
+      #|    %i1 =l add %i, 1
+      #|    jmp @rehash_loop
+      #|@finish
+      #|    %has_old =w cnel %old_ent, 0
+      #|    jnz %has_old, @free_old, @inv_hint
+      #|@free_old
+      #|    %fo32 =w copy %old_ent
+      #|    call $__pion_raw_free(w %fo32)
+      #|    jmp @inv_hint
+      #|@inv_hint
+      #|    %ctl32 =w call $__pion_slab_ctl_ptr()
+      #|    %has_ctl =w cnew %ctl32, 0
+      #|    jnz %has_ctl, @zero_hint, @store
+      #|@zero_hint
+      #|    %ctl =l extuw %ctl32
+      #|    %hp =l add %ctl, 48
+      #|    storew 0, %hp
+      #|    jmp @store
+      #|@store
+      #|    storel %new_cap, %cap_p
+      #|    storel %new_ent, %ent_p
+      #|    ret
+      #|@trap
+      #|    hlt
+      #|}
+    "__pion_rtw2_map_set_slow" =>
+      #|function $__pion_rtw2_map_set_slow(l %m, l %key, l %val) {
+      #|@start
+      #|    call $__pion_rtw2_map_grow(l %m)
+      #|    call $pion_map_set(l %m, l %key, l %val)
+      #|    ret
+      #|}
+    "pion_map_remove" =>
+      #|function $pion_map_remove(l %m, l %key) {
+      #|@start
+      #|    %m32 =w copy %m
+      #|    %e32 =w call $__pion_map_find(w %m32, l %key)
+      #|    %found =w cnew %e32, 0
+      #|    jnz %found, @do_rem, @done
+      #|@do_rem
+      #|    %ctl32 =w call $__pion_slab_ctl_ptr()
+      #|    %has_ctl =w cnew %ctl32, 0
+      #|    jnz %has_ctl, @zero_hint, @load_meta
+      #|@zero_hint
+      #|    %ctl =l extuw %ctl32
+      #|    %hp =l add %ctl, 48
+      #|    storew 0, %hp
+      #|    jmp @load_meta
+      #|@load_meta
+      #|    %cap_p =l add %m, 8
+      #|    %cap =l loadl %cap_p
+      #|    %vio_p =l add %m, 16
+      #|    %vio =w loadw %vio_p
+      #|    %kii_p =l add %m, 20
+      #|    %kii =w loadw %kii_p
+      #|    %ent_p =l add %m, 24
+      #|    %ent =l loadl %ent_p
+      #|    %mask =l sub %cap, 1
+      #|    %e0 =l extuw %e32
+      #|    %diff0 =l sub %e0, %ent
+      #|    %slot =l shr %diff0, 5
+      #|    %old_key =l loadl %e0
+      #|    %ovp =l add %e0, 16
+      #|    %old_val =l loadl %ovp
+      #|    %sp0 =l add %e0, 24
+      #|    storeb 0, %sp0
+      #|    %cur_p1 =l add %slot, 1
+      #|    %cur0 =l and %cur_p1, %mask
+      #|    jmp @bshift
+      #|@bshift
+      #|    %hole =l phi @load_meta %slot, @bshift_next %hole1
+      #|    %cur =l phi @load_meta %cur0, @bshift_next %cur1
+      #|    %coff =l shl %cur, 5
+      #|    %ce =l add %ent, %coff
+      #|    %csp =l add %ce, 24
+      #|    %cst =w loadub %csp
+      #|    %cocc =w ceqw %cst, 1
+      #|    jnz %cocc, @bshift_chk, @after_shift
+      #|@bshift_chk
+      #|    %chp =l add %ce, 8
+      #|    %ch =l loadl %chp
+      #|    %nat =l and %ch, %mask
+      #|    %dc_raw =l sub %cur, %nat
+      #|    %dc =l and %dc_raw, %mask
+      #|    %dh_raw =l sub %hole, %nat
+      #|    %dh =l and %dh_raw, %mask
+      #|    %move =w csltl %dh, %dc
+      #|    jnz %move, @bshift_move, @bshift_keep
+      #|@bshift_move
+      #|    %hoff =l shl %hole, 5
+      #|    %he =l add %ent, %hoff
+      #|    %ck =l loadl %ce
+      #|    %cvp =l add %ce, 16
+      #|    %cv =l loadl %cvp
+      #|    storel %ck, %he
+      #|    %hhp =l add %he, 8
+      #|    storel %ch, %hhp
+      #|    %hvp =l add %he, 16
+      #|    storel %cv, %hvp
+      #|    %hsp =l add %he, 24
+      #|    storeb 1, %hsp
+      #|    storeb 0, %csp
+      #|    jmp @bshift_next
+      #|@bshift_keep
+      #|    jmp @bshift_next
+      #|@bshift_next
+      #|    %hole1 =l phi @bshift_move %cur, @bshift_keep %hole
+      #|    %cur_n =l add %cur, 1
+      #|    %cur1 =l and %cur_n, %mask
+      #|    jmp @bshift
+      #|@after_shift
+      #|    %len =l loadl %m
+      #|    %len1 =l sub %len, 1
+      #|    storel %len1, %m
+      #|    %k_obj =w ceqw %kii, 0
+      #|    jnz %k_obj, @chk_k, @chk_v_flag
+      #|@chk_k
+      #|    %knz =w cnel %old_key, 0
+      #|    jnz %knz, @dec_k, @chk_v_flag
+      #|@dec_k
+      #|    call $pion_rc_dec(l %old_key)
+      #|    jmp @chk_v_flag
+      #|@chk_v_flag
+      #|    %v_obj =w cnew %vio, 0
+      #|    jnz %v_obj, @chk_v, @done
+      #|@chk_v
+      #|    %vnz =w cnel %old_val, 0
+      #|    jnz %vnz, @dec_v, @done
+      #|@dec_v
+      #|    call $pion_rc_dec(l %old_val)
+      #|    jmp @done
+      #|@done
+      #|    ret
+      #|}
+    "pion_map_clear" =>
+      #|function $pion_map_clear(l %m) {
+      #|@start
+      #|    %ctl32 =w call $__pion_slab_ctl_ptr()
+      #|    %has_ctl =w cnew %ctl32, 0
+      #|    jnz %has_ctl, @zero_hint, @load_meta
+      #|@zero_hint
+      #|    %ctl =l extuw %ctl32
+      #|    %hp =l add %ctl, 48
+      #|    storew 0, %hp
+      #|    jmp @load_meta
+      #|@load_meta
+      #|    %cap_p =l add %m, 8
+      #|    %cap =l loadl %cap_p
+      #|    %vio_p =l add %m, 16
+      #|    %vio =w loadw %vio_p
+      #|    %kii_p =l add %m, 20
+      #|    %kii =w loadw %kii_p
+      #|    %ent_p =l add %m, 24
+      #|    %ent =l loadl %ent_p
+      #|    storel 0, %m
+      #|    %has_ent =w cnel %ent, 0
+      #|    jnz %has_ent, @loop, @done
+      #|@loop
+      #|    %i =l phi @load_meta 0, @next %i1
+      #|    %ci =w csltl %i, %cap
+      #|    jnz %ci, @body, @done
+      #|@body
+      #|    %off =l shl %i, 5
+      #|    %e =l add %ent, %off
+      #|    %sp =l add %e, 24
+      #|    %st =w loadub %sp
+      #|    %occ =w ceqw %st, 1
+      #|    jnz %occ, @clear_slot, @next
+      #|@clear_slot
+      #|    %k =l loadl %e
+      #|    %vp =l add %e, 16
+      #|    %v =l loadl %vp
+      #|    storeb 0, %sp
+      #|    %k_obj =w ceqw %kii, 0
+      #|    jnz %k_obj, @chk_k, @chk_vf
+      #|@chk_k
+      #|    %knz =w cnel %k, 0
+      #|    jnz %knz, @dec_k, @chk_vf
+      #|@dec_k
+      #|    call $pion_rc_dec(l %k)
+      #|    jmp @chk_vf
+      #|@chk_vf
+      #|    %v_obj =w cnew %vio, 0
+      #|    jnz %v_obj, @chk_v, @next
+      #|@chk_v
+      #|    %vnz =w cnel %v, 0
+      #|    jnz %vnz, @dec_v, @next
+      #|@dec_v
+      #|    call $pion_rc_dec(l %v)
+      #|    jmp @next
+      #|@next
+      #|    %i1 =l add %i, 1
+      #|    jmp @loop
+      #|@done
+      #|    ret
+      #|}
+    "pion_map_copy" =>
+      #|function l $pion_map_copy(l %m) {
+      #|@start
+      #|    %cap_p =l add %m, 8
+      #|    %cap =l loadl %cap_p
+      #|    %vio_p =l add %m, 16
+      #|    %vio =w loadw %vio_p
+      #|    %kii_p =l add %m, 20
+      #|    %kii =w loadw %kii_p
+      #|    %ent_p =l add %m, 24
+      #|    %ent =l loadl %ent_p
+      #|    %out =l call $__pion_rtw2_map_new_common(w %vio, w %kii)
+      #|    %has_ent =w cnel %ent, 0
+      #|    jnz %has_ent, @loop, @done
+      #|@loop
+      #|    %i =l phi @start 0, @next %i1
+      #|    %ci =w csltl %i, %cap
+      #|    jnz %ci, @body, @done
+      #|@body
+      #|    %off =l shl %i, 5
+      #|    %e =l add %ent, %off
+      #|    %sp =l add %e, 24
+      #|    %st =w loadub %sp
+      #|    %occ =w ceqw %st, 1
+      #|    jnz %occ, @ins, @next
+      #|@ins
+      #|    %k =l loadl %e
+      #|    %vp =l add %e, 16
+      #|    %v =l loadl %vp
+      #|    call $pion_map_set(l %out, l %k, l %v)
+      #|    jmp @next
+      #|@next
+      #|    %i1 =l add %i, 1
+      #|    jmp @loop
+      #|@done
+      #|    ret %out
+      #|}
+
+    // --- StringBuilder ---
+    "pion_strbuf_new" =>
+      #|function l $pion_strbuf_new(l %cap) {
+      #|@start
+      #|    %lt32 =w csltl %cap, 32
+      #|    jnz %lt32, @c32, @ckeep
+      #|@c32
+      #|    %c0 =l copy 32
+      #|    jmp @got_c
+      #|@ckeep
+      #|    %c1 =l copy %cap
+      #|    jmp @got_c
+      #|@got_c
+      #|    %c =l phi @c32 %c0, @ckeep %c1
+      #|    %ov =w cugtl %c, 2147483624
+      #|    jnz %ov, @trap, @alloc
+      #|@alloc
+      #|    %obj =l call $pion_alloc_uninit(w 24, w 11, l 0)
+      #|    %c32w =w copy %c
+      #|    %dp32 =w call $__pion_raw_alloc(w %c32w)
+      #|    %dp =l extuw %dp32
+      #|    storel 0, %obj
+      #|    %p8 =l add %obj, 8
+      #|    storel %c, %p8
+      #|    %p16 =l add %obj, 16
+      #|    storel %dp, %p16
+      #|    ret %obj
+      #|@trap
+      #|    hlt
+      #|}
+    "__pion_rtw2_sb_ensure" =>
+      #|function $__pion_rtw2_sb_ensure(l %sb, l %extra) {
+      #|@start
+      #|    %noop =w cslel %extra, 0
+      #|    jnz %noop, @done, @chk_ov
+      #|@chk_ov
+      #|    %len =l loadl %sb
+      #|    %cap_p =l add %sb, 8
+      #|    %cap =l loadl %cap_p
+      #|    %ov1 =w cugtl %extra, 2147483624
+      #|    jnz %ov1, @trap, @chk_ov2
+      #|@chk_ov2
+      #|    %rem =l sub 2147483624, %extra
+      #|    %ov2 =w cugtl %len, %rem
+      #|    jnz %ov2, @trap, @chk_cap
+      #|@chk_cap
+      #|    %need =l add %len, %extra
+      #|    %fits =w cslel %need, %cap
+      #|    jnz %fits, @done, @calc_nc
+      #|@calc_nc
+      #|    %dbl =l shl %cap, 1
+      #|    %need_hi =w cugtl %need, 2147483592
+      #|    jnz %need_hi, @n_max, @n_p32
+      #|@n_max
+      #|    %np0 =l copy 2147483624
+      #|    jmp @pick_nc
+      #|@n_p32
+      #|    %np1 =l add %need, 32
+      #|    jmp @pick_nc
+      #|@pick_nc
+      #|    %np =l phi @n_max %np0, @n_p32 %np1
+      #|    %use_dbl =w csgtl %dbl, %np
+      #|    jnz %use_dbl, @take_dbl, @take_np
+      #|@take_dbl
+      #|    jmp @clamp
+      #|@take_np
+      #|    jmp @clamp
+      #|@clamp
+      #|    %nc0 =l phi @take_dbl %dbl, @take_np %np
+      #|    %c_over =w cugtl %nc0, 2147483624
+      #|    jnz %c_over, @c_max, @do_grow
+      #|@c_max
+      #|    jmp @do_grow
+      #|@do_grow
+      #|    %new_cap =l phi @clamp %nc0, @c_max 2147483624
+      #|    %dp_p =l add %sb, 16
+      #|    %old_dp =l loadl %dp_p
+      #|    %nc32 =w copy %new_cap
+      #|    %ndp32 =w call $__pion_raw_alloc(w %nc32)
+      #|    %new_dp =l extuw %ndp32
+      #|    %has_len =w csgtl %len, 0
+      #|    jnz %has_len, @chk_old, @chk_free
+      #|@chk_old
+      #|    %has_old =w cnel %old_dp, 0
+      #|    jnz %has_old, @do_copy, @chk_free
+      #|@do_copy
+      #|    %odp32 =w copy %old_dp
+      #|    %l32 =w copy %len
+      #|    call $__pion_memcpy(w %ndp32, w %odp32, w %l32)
+      #|    jmp @chk_free
+      #|@chk_free
+      #|    %need_free =w cnel %old_dp, 0
+      #|    jnz %need_free, @do_free, @store
+      #|@do_free
+      #|    %f32 =w copy %old_dp
+      #|    call $__pion_raw_free(w %f32)
+      #|    jmp @store
+      #|@store
+      #|    storel %new_cap, %cap_p
+      #|    storel %new_dp, %dp_p
+      #|    jmp @done
+      #|@trap
+      #|    hlt
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_byte_slow" =>
+      #|function $__pion_rtw2_sb_push_byte_slow(l %sb, w %b) {
+      #|@start
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 1)
+      #|    call $pion_strbuf_push_byte(l %sb, w %b)
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_char_slow" =>
+      #|function $__pion_rtw2_sb_push_char_slow(l %sb, w %cp) {
+      #|@start
+      #|    %z =w ceql %sb, 0
+      #|    jnz %z, @done, @chk_ascii
+      #|@chk_ascii
+      #|    %is_ascii =w cultw %cp, 128
+      #|    jnz %is_ascii, @do_ascii, @chk_range
+      #|@do_ascii
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 1)
+      #|    call $pion_strbuf_push_byte(l %sb, w %cp)
+      #|    ret
+      #|@chk_range
+      #|    %bad =w cugtw %cp, 1114111
+      #|    jnz %bad, @done, @chk_2b
+      #|@chk_2b
+      #|    %is2 =w cultw %cp, 2048
+      #|    jnz %is2, @do2, @chk_3b
+      #|@do2
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 2)
+      #|    %len2 =l loadl %sb
+      #|    %dp2_p =l add %sb, 16
+      #|    %dp2 =l loadl %dp2_p
+      #|    %p2 =l add %dp2, %len2
+      #|    %sh2 =w shr %cp, 6
+      #|    %b2_0 =w or %sh2, 192
+      #|    %lo2 =w and %cp, 63
+      #|    %b2_1 =w or %lo2, 128
+      #|    storeb %b2_0, %p2
+      #|    %p2_1 =l add %p2, 1
+      #|    storeb %b2_1, %p2_1
+      #|    %nl2 =l add %len2, 2
+      #|    storel %nl2, %sb
+      #|    ret
+      #|@chk_3b
+      #|    %is3 =w cultw %cp, 65536
+      #|    jnz %is3, @do3, @do4
+      #|@do3
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 3)
+      #|    %len3 =l loadl %sb
+      #|    %dp3_p =l add %sb, 16
+      #|    %dp3 =l loadl %dp3_p
+      #|    %p3 =l add %dp3, %len3
+      #|    %sh3_0 =w shr %cp, 12
+      #|    %b3_0 =w or %sh3_0, 224
+      #|    %sh3_1 =w shr %cp, 6
+      #|    %m3_1 =w and %sh3_1, 63
+      #|    %b3_1 =w or %m3_1, 128
+      #|    %m3_2 =w and %cp, 63
+      #|    %b3_2 =w or %m3_2, 128
+      #|    storeb %b3_0, %p3
+      #|    %p3_1 =l add %p3, 1
+      #|    storeb %b3_1, %p3_1
+      #|    %p3_2 =l add %p3, 2
+      #|    storeb %b3_2, %p3_2
+      #|    %nl3 =l add %len3, 3
+      #|    storel %nl3, %sb
+      #|    ret
+      #|@do4
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 4)
+      #|    %len4 =l loadl %sb
+      #|    %dp4_p =l add %sb, 16
+      #|    %dp4 =l loadl %dp4_p
+      #|    %p4 =l add %dp4, %len4
+      #|    %sh4_0 =w shr %cp, 18
+      #|    %b4_0 =w or %sh4_0, 240
+      #|    %sh4_1 =w shr %cp, 12
+      #|    %m4_1 =w and %sh4_1, 63
+      #|    %b4_1 =w or %m4_1, 128
+      #|    %sh4_2 =w shr %cp, 6
+      #|    %m4_2 =w and %sh4_2, 63
+      #|    %b4_2 =w or %m4_2, 128
+      #|    %m4_3 =w and %cp, 63
+      #|    %b4_3 =w or %m4_3, 128
+      #|    storeb %b4_0, %p4
+      #|    %p4_1 =l add %p4, 1
+      #|    storeb %b4_1, %p4_1
+      #|    %p4_2 =l add %p4, 2
+      #|    storeb %b4_2, %p4_2
+      #|    %p4_3 =l add %p4, 3
+      #|    storeb %b4_3, %p4_3
+      #|    %nl4 =l add %len4, 4
+      #|    storel %nl4, %sb
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_str_slow" =>
+      #|function $__pion_rtw2_sb_push_str_slow(l %sb, l %s) {
+      #|@start
+      #|    %slen =l loadl %s
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l %slen)
+      #|    call $pion_strbuf_push_str(l %sb, l %s)
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_slice_slow" =>
+      #|function $__pion_rtw2_sb_push_slice_slow(l %sb, l %s, l %start, l %end) {
+      #|@start
+      #|    %slen =l loadl %s
+      #|    %neg =w csltl %start, 0
+      #|    jnz %neg, @a0, @a1
+      #|@a0
+      #|    jmp @got_a
+      #|@a1
+      #|    jmp @got_a
+      #|@got_a
+      #|    %a =l phi @a0 0, @a1 %start
+      #|    %hi =w csgtl %end, %slen
+      #|    jnz %hi, @b0, @b1
+      #|@b0
+      #|    jmp @got_b
+      #|@b1
+      #|    jmp @got_b
+      #|@got_b
+      #|    %b =l phi @b0 %slen, @b1 %end
+      #|    %n =l sub %b, %a
+      #|    %pos =w csgtl %n, 0
+      #|    jnz %pos, @grow, @done
+      #|@grow
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l %n)
+      #|    call $pion_strbuf_push_slice(l %sb, l %s, l %start, l %end)
+      #|@done
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_int_slow" =>
+      #|function $__pion_rtw2_sb_push_int_slow(l %sb, l %v) {
+      #|@start
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l 24)
+      #|    call $pion_strbuf_push_int(l %sb, l %v)
+      #|    ret
+      #|}
+    "__pion_rtw2_sb_push_buf_slow" =>
+      #|function $__pion_rtw2_sb_push_buf_slow(l %sb, l %other) {
+      #|@start
+      #|    %olen =l loadl %other
+      #|    call $__pion_rtw2_sb_ensure(l %sb, l %olen)
+      #|    call $pion_strbuf_push_buf(l %sb, l %other)
+      #|    ret
+      #|}
+
+    // --- String ---
+    "pion_str_from_cstr" =>
+      #|function l $pion_str_from_cstr(l %cstr, l %len) {
+      #|@start
+      #|    %neg =w csltl %len, 0
+      #|    jnz %neg, @n0, @n1
+      #|@n0
+      #|    jmp @got_n
+      #|@n1
+      #|    jmp @got_n
+      #|@got_n
+      #|    %n =l phi @n0 0, @n1 %len
+      #|    %ov =w cugtl %n, 2147483615
+      #|    jnz %ov, @trap, @alloc
+      #|@alloc
+      #|    %asz =l add %n, 9
+      #|    %asz32 =w copy %asz
+      #|    %obj =l call $pion_alloc_uninit(w %asz32, w 1, l 0)
+      #|    storel %n, %obj
+      #|    %dst =l add %obj, 8
+      #|    %has_n =w csgtl %n, 0
+      #|    jnz %has_n, @chk_src, @nul
+      #|@chk_src
+      #|    %has_src =w cnel %cstr, 0
+      #|    jnz %has_src, @do_copy, @nul
+      #|@do_copy
+      #|    %d32 =w copy %dst
+      #|    %s32 =w copy %cstr
+      #|    %n32 =w copy %n
+      #|    call $__pion_memcpy(w %d32, w %s32, w %n32)
+      #|    jmp @nul
+      #|@nul
+      #|    %end_p =l add %dst, %n
+      #|    storeb 0, %end_p
+      #|    ret %obj
+      #|@trap
+      #|    hlt
+      #|}
+    "pion_cstr_to_str" =>
+      #|function l $pion_cstr_to_str(l %cstr) {
+      #|@start
+      #|    %z =w ceql %cstr, 0
+      #|    jnz %z, @empty, @scan
+      #|@empty
+      #|    %e =l call $pion_str_from_cstr(l 0, l 0)
+      #|    ret %e
+      #|@scan
+      #|    %n =l phi @start 0, @step %n1
+      #|    %p =l add %cstr, %n
+      #|    %b =w loadub %p
+      #|    %nz =w cnew %b, 0
+      #|    jnz %nz, @step, @done
+      #|@step
+      #|    %n1 =l add %n, 1
+      #|    jmp @scan
+      #|@done
+      #|    %res =l call $pion_str_from_cstr(l %cstr, l %n)
+      #|    ret %res
+      #|}
+    "pion_str_len" =>
+      #|function l $pion_str_len(l %s) {
+      #|@start
+      #|    %z =w ceql %s, 0
+      #|    jnz %z, @ret0, @ld
+      #|@ret0
+      #|    ret 0
+      #|@ld
+      #|    %len =l loadl %s
+      #|    ret %len
+      #|}
+    "pion_str_byte_at" =>
+      #|function w $pion_str_byte_at(l %s, l %idx) {
+      #|@start
+      #|    %len =l loadl %s
+      #|    %neg =w csltl %idx, 0
+      #|    jnz %neg, @oob, @chk_hi
+      #|@chk_hi
+      #|    %ge =w csgel %idx, %len
+      #|    jnz %ge, @oob, @inb
+      #|@oob
+      #|    call $pion_panic_oob(l %idx, l %len)
+      #|    hlt
+      #|@inb
+      #|    %base =l add %s, 8
+      #|    %p =l add %base, %idx
+      #|    %b =w loadub %p
+      #|    ret %b
+      #|}
+    "pion_uint64_to_str" =>
+      #|function l $pion_uint64_to_str(l %v) {
+      #|@start
+      #|    %buf =l alloc4 24
+      #|    %end =l add %buf, 24
+      #|    %z =w ceql %v, 0
+      #|    jnz %z, @zero, @loop
+      #|@zero
+      #|    %p0 =l sub %end, 1
+      #|    storeb 48, %p0
+      #|    %r0 =l call $pion_str_from_cstr(l %p0, l 1)
+      #|    ret %r0
+      #|@loop
+      #|    %cur =l phi @start %v, @step %q
+      #|    %pos =l phi @start %end, @step %pos1
+      #|    %nz =w cnel %cur, 0
+      #|    jnz %nz, @step, @finish
+      #|@step
+      #|    %q =l udiv %cur, 10
+      #|    %rem =l urem %cur, 10
+      #|    %d =w copy %rem
+      #|    %ch =w add %d, 48
+      #|    %pos1 =l sub %pos, 1
+      #|    storeb %ch, %pos1
+      #|    jmp @loop
+      #|@finish
+      #|    %n =l sub %end, %pos
+      #|    %res =l call $pion_str_from_cstr(l %pos, l %n)
+      #|    ret %res
+      #|}
+    "pion_str_to_int" =>
+      #|function l $pion_str_to_int(l %s, l %ok_out) {
+      #|@start
+      #|    %zs =w ceql %s, 0
+      #|    jnz %zs, @fail, @ld
+      #|@ld
+      #|    %len =l loadl %s
+      #|    %data =l add %s, 8
+      #|    %empty =w cslel %len, 0
+      #|    jnz %empty, @fail, @chk_sign
+      #|@chk_sign
+      #|    %c0 =w loadub %data
+      #|    %is_neg =w ceqw %c0, 45
+      #|    jnz %is_neg, @neg_s, @chk_plus
+      #|@neg_s
+      #|    jmp @got_sign
+      #|@chk_plus
+      #|    %is_pos =w ceqw %c0, 43
+      #|    jnz %is_pos, @pos_s, @no_s
+      #|@pos_s
+      #|    jmp @got_sign
+      #|@no_s
+      #|    jmp @got_sign
+      #|@got_sign
+      #|    %i0 =l phi @neg_s 1, @pos_s 1, @no_s 0
+      #|    %neg =w phi @neg_s 1, @pos_s 0, @no_s 0
+      #|    %lim =l phi @neg_s -9223372036854775808, @pos_s 9223372036854775807, @no_s 9223372036854775807
+      #|    %no_dig =w csgel %i0, %len
+      #|    jnz %no_dig, @fail, @loop
+      #|@loop
+      #|    %i =l phi @got_sign %i0, @acc_upd %i1
+      #|    %acc =l phi @got_sign 0, @acc_upd %acc1
+      #|    %ci =w csltl %i, %len
+      #|    jnz %ci, @dig_chk, @ok
+      #|@dig_chk
+      #|    %pi =l add %data, %i
+      #|    %ch =w loadub %pi
+      #|    %dw =w sub %ch, 48
+      #|    %bad_d =w cugtw %dw, 9
+      #|    jnz %bad_d, @fail, @step
+      #|@step
+      #|    %d =l extuw %dw
+      #|    %rem_lim =l sub %lim, %d
+      #|    %max_acc =l udiv %rem_lim, 10
+      #|    %ov =w cugtl %acc, %max_acc
+      #|    jnz %ov, @fail, @acc_upd
+      #|@acc_upd
+      #|    %acc10 =l mul %acc, 10
+      #|    %acc1 =l add %acc10, %d
+      #|    %i1 =l add %i, 1
+      #|    jmp @loop
+      #|@ok
+      #|    %has_ok =w cnel %ok_out, 0
+      #|    jnz %has_ok, @st_ok, @ret_val
+      #|@st_ok
+      #|    storew 1, %ok_out
+      #|    jmp @ret_val
+      #|@ret_val
+      #|    jnz %neg, @ret_neg, @ret_pos
+      #|@ret_neg
+      #|    %nv =l sub 0, %acc
+      #|    ret %nv
+      #|@ret_pos
+      #|    ret %acc
+      #|@fail
+      #|    %has_f =w cnel %ok_out, 0
+      #|    jnz %has_f, @st_fail, @ret_fail
+      #|@st_fail
+      #|    storew 0, %ok_out
+      #|@ret_fail
+      #|    ret 0
+      #|}
+    "pion_str_index_of" =>
+      #|function l $pion_str_index_of(l %s, l %needle) {
+      #|@start
+      #|    %ls =l loadl %s
+      #|    %ln =l loadl %needle
+      #|    %zn =w ceql %ln, 0
+      #|    jnz %zn, @ret0, @chk_len
+      #|@ret0
+      #|    ret 0
+      #|@chk_len
+      #|    %gt =w csgtl %ln, %ls
+      #|    jnz %gt, @not_found, @prep
+      #|@prep
+      #|    %ds =l add %s, 8
+      #|    %dn =l add %needle, 8
+      #|    %b0 =w loadub %dn
+      #|    %lim =l sub %ls, %ln
+      #|    jmp @outer
+      #|@outer
+      #|    %i =l phi @prep 0, @outer_next %i1
+      #|    %co =w cslel %i, %lim
+      #|    jnz %co, @chk0, @not_found
+      #|@chk0
+      #|    %ps0 =l add %ds, %i
+      #|    %c0 =w loadub %ps0
+      #|    %m0 =w ceqw %c0, %b0
+      #|    jnz %m0, @inner, @outer_next
+      #|@inner
+      #|    %j =l phi @chk0 1, @inner_next %j1
+      #|    %ci =w csltl %j, %ln
+      #|    jnz %ci, @cmp_b, @found
+      #|@cmp_b
+      #|    %psj =l add %ps0, %j
+      #|    %pnj =l add %dn, %j
+      #|    %bs =w loadub %psj
+      #|    %bn =w loadub %pnj
+      #|    %eq =w ceqw %bs, %bn
+      #|    jnz %eq, @inner_next, @outer_next
+      #|@inner_next
+      #|    %j1 =l add %j, 1
+      #|    jmp @inner
+      #|@outer_next
+      #|    %i1 =l add %i, 1
+      #|    jmp @outer
+      #|@found
+      #|    ret %i
+      #|@not_found
+      #|    ret -1
+      #|}
+    "pion_str_contains" =>
+      #|function w $pion_str_contains(l %s, l %needle) {
+      #|@start
+      #|    %idx =l call $pion_str_index_of(l %s, l %needle)
+      #|    %ok =w csgel %idx, 0
+      #|    ret %ok
+      #|}
+    "pion_str_trim" =>
+      #|function l $pion_str_trim(l %s) {
+      #|@start
+      #|    %len =l loadl %s
+      #|    %data =l add %s, 8
+      #|    jmp @trim_l
+      #|@trim_l
+      #|    %a =l phi @start 0, @tl_inc %a1
+      #|    %ca =w csltl %a, %len
+      #|    jnz %ca, @tl_chk, @trim_r
+      #|@tl_chk
+      #|    %pa =l add %data, %a
+      #|    %ba =w loadub %pa
+      #|    %w1 =w ceqw %ba, 32
+      #|    jnz %w1, @tl_inc, @tl_chk2
+      #|@tl_chk2
+      #|    %w2 =w ceqw %ba, 9
+      #|    jnz %w2, @tl_inc, @tl_chk3
+      #|@tl_chk3
+      #|    %w3 =w ceqw %ba, 10
+      #|    jnz %w3, @tl_inc, @tl_chk4
+      #|@tl_chk4
+      #|    %w4 =w ceqw %ba, 13
+      #|    jnz %w4, @tl_inc, @trim_r
+      #|@tl_inc
+      #|    %a1 =l add %a, 1
+      #|    jmp @trim_l
+      #|@trim_r
+      #|    %b =l phi @trim_l %len, @tl_chk4 %len, @tr_dec %b1
+      #|    %cb =w csgtl %b, %a
+      #|    jnz %cb, @tr_chk, @slice
+      #|@tr_chk
+      #|    %bm1 =l sub %b, 1
+      #|    %pb =l add %data, %bm1
+      #|    %bb =w loadub %pb
+      #|    %r1 =w ceqw %bb, 32
+      #|    jnz %r1, @tr_dec, @tr_chk2
+      #|@tr_chk2
+      #|    %r2 =w ceqw %bb, 9
+      #|    jnz %r2, @tr_dec, @tr_chk3
+      #|@tr_chk3
+      #|    %r3 =w ceqw %bb, 10
+      #|    jnz %r3, @tr_dec, @tr_chk4
+      #|@tr_chk4
+      #|    %r4 =w ceqw %bb, 13
+      #|    jnz %r4, @tr_dec, @slice
+      #|@tr_dec
+      #|    %b1 =l sub %b, 1
+      #|    jmp @trim_r
+      #|@slice
+      #|    %res =l call $pion_str_slice(l %s, l %a, l %b)
+      #|    ret %res
+      #|}
+    "__pion_rtw2_str_concat_n_slow" =>
+      #|function l $__pion_rtw2_str_concat_n_slow(l %n, l %pp) {
+      #|@start
+      #|    %empty =w cslel %n, 0
+      #|    jnz %empty, @ret_empty, @p1
+      #|@ret_empty
+      #|    %e =l call $pion_str_from_cstr(l 0, l 0)
+      #|    ret %e
+      #|@p1
+      #|    %i =l phi @start 0, @p1_next %i1
+      #|    %tot =l phi @start 0, @p1_next %tot1
+      #|    %c1 =w csltl %i, %n
+      #|    jnz %c1, @p1_body, @alloc
+      #|@p1_body
+      #|    %off =l shl %i, 3
+      #|    %ep =l add %pp, %off
+      #|    %sp =l loadl %ep
+      #|    %nz =w cnel %sp, 0
+      #|    jnz %nz, @p1_add, @p1_keep
+      #|@p1_add
+      #|    %sl =l loadl %sp
+      #|    %t_a =l add %tot, %sl
+      #|    %ov =w cugtl %t_a, 2147483615
+      #|    jnz %ov, @trap, @p1_next
+      #|@p1_keep
+      #|    jmp @p1_next
+      #|@p1_next
+      #|    %tot1 =l phi @p1_add %t_a, @p1_keep %tot
+      #|    %i1 =l add %i, 1
+      #|    jmp @p1
+      #|@alloc
+      #|    %asz =l add %tot, 9
+      #|    %asz32 =w copy %asz
+      #|    %out =l call $pion_alloc_uninit(w %asz32, w 1, l 0)
+      #|    storel %tot, %out
+      #|    %dst0 =l add %out, 8
+      #|    jmp @p2
+      #|@p2
+      #|    %j =l phi @alloc 0, @p2_next %j1
+      #|    %cur =l phi @alloc %dst0, @p2_next %cur1
+      #|    %c2 =w csltl %j, %n
+      #|    jnz %c2, @p2_body, @finish
+      #|@p2_body
+      #|    %joff =l shl %j, 3
+      #|    %jep =l add %pp, %joff
+      #|    %jsp =l loadl %jep
+      #|    %jnz =w cnel %jsp, 0
+      #|    jnz %jnz, @p2_len, @p2_keep
+      #|@p2_len
+      #|    %jsl =l loadl %jsp
+      #|    %has =w csgtl %jsl, 0
+      #|    jnz %has, @p2_copy, @p2_keep
+      #|@p2_copy
+      #|    %d32 =w copy %cur
+      #|    %sd =l add %jsp, 8
+      #|    %s32 =w copy %sd
+      #|    %l32 =w copy %jsl
+      #|    call $__pion_memcpy(w %d32, w %s32, w %l32)
+      #|    %cur_a =l add %cur, %jsl
+      #|    jmp @p2_next
+      #|@p2_keep
+      #|    jmp @p2_next
+      #|@p2_next
+      #|    %cur1 =l phi @p2_copy %cur_a, @p2_keep %cur
+      #|    %j1 =l add %j, 1
+      #|    jmp @p2
+      #|@finish
+      #|    storeb 0, %cur
+      #|    ret %out
+      #|@trap
+      #|    hlt
+      #|}
+    "__pion_rtw2_str_split_slow" =>
+      #|function l $__pion_rtw2_str_split_slow(l %s, l %sep) {
+      #|@start
+      #|    %arr =l call $pion_arr_new(l 1, w 1)
+      #|    %zs =w ceql %s, 0
+      #|    jnz %zs, @mk_empty, @mk_copy
+      #|@mk_empty
+      #|    %e0 =l call $pion_str_from_cstr(l 0, l 0)
+      #|    jmp @push_it
+      #|@mk_copy
+      #|    %slen =l loadl %s
+      #|    %sd =l add %s, 8
+      #|    %e1 =l call $pion_str_from_cstr(l %sd, l %slen)
+      #|    jmp @push_it
+      #|@push_it
+      #|    %elem =l phi @mk_empty %e0, @mk_copy %e1
+      #|    call $pion_arr_push_owned(l %arr, l %elem)
+      #|    ret %arr
+      #|}
+    "pion_str_replace" =>
+      #|function l $pion_str_replace(l %s, l %from, l %to) {
+      #|@start
+      #|    %ls =l loadl %s
+      #|    %lf =l loadl %from
+      #|    %sd =l add %s, 8
+      #|    %zf =w ceql %lf, 0
+      #|    jnz %zf, @ret_copy, @chk_gt
+      #|@chk_gt
+      #|    %gt =w csgtl %lf, %ls
+      #|    jnz %gt, @ret_copy, @prep
+      #|@ret_copy
+      #|    %cp =l call $pion_str_from_cstr(l %sd, l %ls)
+      #|    ret %cp
+      #|@prep
+      #|    %sb =l call $pion_strbuf_new(l %ls)
+      #|    %fd =l add %from, 8
+      #|    %b0 =w loadub %fd
+      #|    %lim =l sub %ls, %lf
+      #|    jmp @outer
+      #|@outer
+      #|    %i =l phi @prep 0, @step_nomatch %i_nm, @step_match %i_m
+      #|    %seg =l phi @prep 0, @step_nomatch %seg, @step_match %i_m
+      #|    %co =w cslel %i, %lim
+      #|    jnz %co, @chk0, @finish
+      #|@chk0
+      #|    %ps0 =l add %sd, %i
+      #|    %c0 =w loadub %ps0
+      #|    %m0 =w ceqw %c0, %b0
+      #|    jnz %m0, @inner, @step_nomatch
+      #|@inner
+      #|    %j =l phi @chk0 1, @inner_next %j1
+      #|    %ci =w csltl %j, %lf
+      #|    jnz %ci, @cmp_b, @step_match
+      #|@cmp_b
+      #|    %psj =l add %ps0, %j
+      #|    %pfj =l add %fd, %j
+      #|    %bs =w loadub %psj
+      #|    %bf =w loadub %pfj
+      #|    %eq =w ceqw %bs, %bf
+      #|    jnz %eq, @inner_next, @step_nomatch
+      #|@inner_next
+      #|    %j1 =l add %j, 1
+      #|    jmp @inner
+      #|@step_match
+      #|    call $pion_strbuf_push_slice(l %sb, l %s, l %seg, l %i)
+      #|    call $pion_strbuf_push_str(l %sb, l %to)
+      #|    %i_m =l add %i, %lf
+      #|    jmp @outer
+      #|@step_nomatch
+      #|    %i_nm =l add %i, 1
+      #|    jmp @outer
+      #|@finish
+      #|    call $pion_strbuf_push_slice(l %sb, l %s, l %seg, l %ls)
+      #|    %res =l call $pion_strbuf_to_str(l %sb)
+      #|    call $pion_rc_dec(l %sb)
+      #|    ret %res
+      #|}
+
+    // --- Bytes ---
+    "pion_bytes_len" =>
+      #|function l $pion_bytes_len(l %b) {
+      #|@start
+      #|    %len =l loadl %b
+      #|    ret %len
+      #|}
+    "pion_bytes_get" =>
+      #|function w $pion_bytes_get(l %b, l %idx) {
+      #|@start
+      #|    %len =l loadl %b
+      #|    %neg =w csltl %idx, 0
+      #|    jnz %neg, @oob, @chk_hi
+      #|@chk_hi
+      #|    %ge =w csgel %idx, %len
+      #|    jnz %ge, @oob, @inb
+      #|@oob
+      #|    call $pion_panic_oob(l %idx, l %len)
+      #|    hlt
+      #|@inb
+      #|    %dp_p =l add %b, 16
+      #|    %dp =l loadl %dp_p
+      #|    %p =l add %dp, %idx
+      #|    %v =w loadub %p
+      #|    ret %v
+      #|}
+    "pion_bytes_set" =>
+      #|function $pion_bytes_set(l %b, l %idx, w %val) {
+      #|@start
+      #|    %len =l loadl %b
+      #|    %neg =w csltl %idx, 0
+      #|    jnz %neg, @oob, @chk_hi
+      #|@chk_hi
+      #|    %ge =w csgel %idx, %len
+      #|    jnz %ge, @oob, @chk_ro
+      #|@oob
+      #|    call $pion_panic_oob(l %idx, l %len)
+      #|    hlt
+      #|@chk_ro
+      #|    %cap_p =l add %b, 8
+      #|    %cap =l loadl %cap_p
+      #|    %ro =w csltl %cap, 0
+      #|    jnz %ro, @trap, @write
+      #|@trap
+      #|    hlt
+      #|@write
+      #|    %dp_p =l add %b, 16
+      #|    %dp =l loadl %dp_p
+      #|    %p =l add %dp, %idx
+      #|    storeb %val, %p
+      #|    ret
+      #|}
+    "pion_bytes_concat" =>
+      #|function l $pion_bytes_concat(l %a, l %b) {
+      #|@start
+      #|    %la =l loadl %a
+      #|    %lb =l loadl %b
+      #|    %ov1 =w cugtl %la, 2147483624
+      #|    jnz %ov1, @trap, @chk2
+      #|@chk2
+      #|    %rem =l sub 2147483624, %la
+      #|    %ov2 =w cugtl %lb, %rem
+      #|    jnz %ov2, @trap, @alloc
+      #|@alloc
+      #|    %tot =l add %la, %lb
+      #|    %out =l call $__pion_bytes_new_unchecked(l %tot)
+      #|    %da_p =l add %a, 16
+      #|    %da =l loadl %da_p
+      #|    %db_p =l add %b, 16
+      #|    %db =l loadl %db_p
+      #|    %do_p =l add %out, 16
+      #|    %dst =l loadl %do_p
+      #|    %has_a =w csgtl %la, 0
+      #|    jnz %has_a, @cp_a, @chk_b
+      #|@cp_a
+      #|    %d32 =w copy %dst
+      #|    %sa32 =w copy %da
+      #|    %la32 =w copy %la
+      #|    call $__pion_memcpy(w %d32, w %sa32, w %la32)
+      #|    jmp @chk_b
+      #|@chk_b
+      #|    %has_b =w csgtl %lb, 0
+      #|    jnz %has_b, @cp_b, @done
+      #|@cp_b
+      #|    %dst_b =l add %dst, %la
+      #|    %db32 =w copy %dst_b
+      #|    %sb32 =w copy %db
+      #|    %lb32 =w copy %lb
+      #|    call $__pion_memcpy(w %db32, w %sb32, w %lb32)
+      #|@done
+      #|    ret %out
+      #|@trap
+      #|    hlt
+      #|}
+    "pion_bytes_from_ptr" =>
+      #|function l $pion_bytes_from_ptr(l %ptr, l %len) {
+      #|@start
+      #|    %pos =w csgtl %len, 0
+      #|    jnz %pos, @chk_src, @empty
+      #|@chk_src
+      #|    %nz =w cnel %ptr, 0
+      #|    jnz %nz, @do_copy, @empty
+      #|@empty
+      #|    %e =l call $__pion_bytes_new_unchecked(l 0)
+      #|    ret %e
+      #|@do_copy
+      #|    %out =l call $__pion_bytes_new_unchecked(l %len)
+      #|    %dp_p =l add %out, 16
+      #|    %dst =l loadl %dp_p
+      #|    %d32 =w copy %dst
+      #|    %s32 =w copy %ptr
+      #|    %n32 =w copy %len
+      #|    call $__pion_memcpy(w %d32, w %s32, w %n32)
+      #|    ret %out
+      #|}
+    "pion_bytes_copy_to_ptr" =>
+      #|function $pion_bytes_copy_to_ptr(l %b, l %src_off, l %dst_ptr, l %len) {
+      #|@start
+      #|    %bnz =w cnel %b, 0
+      #|    jnz %bnz, @ld_blen, @z_blen
+      #|@ld_blen
+      #|    %bl1 =l loadl %b
+      #|    jmp @chk
+      #|@z_blen
+      #|    jmp @chk
+      #|@chk
+      #|    %blen =l phi @ld_blen %bl1, @z_blen 0
+      #|    %neg_o =w csltl %src_off, 0
+      #|    jnz %neg_o, @oob, @chk_l
+      #|@chk_l
+      #|    %neg_l =w csltl %len, 0
+      #|    jnz %neg_l, @oob, @chk_hi
+      #|@chk_hi
+      #|    %o_gt =w csgtl %src_off, %blen
+      #|    jnz %o_gt, @oob, @chk_rem
+      #|@chk_rem
+      #|    %rem =l sub %blen, %src_off
+      #|    %l_gt =w csgtl %len, %rem
+      #|    jnz %l_gt, @oob, @chk_pos
+      #|@oob
+      #|    %bad =l add %src_off, %len
+      #|    call $pion_panic_oob(l %bad, l %blen)
+      #|    hlt
+      #|@chk_pos
+      #|    %pos =w csgtl %len, 0
+      #|    jnz %pos, @chk_dst, @done
+      #|@chk_dst
+      #|    %nz =w cnel %dst_ptr, 0
+      #|    jnz %nz, @copy, @null_dst
+      #|@null_dst
+      #|    hlt
+      #|@copy
+      #|    %sp_p =l add %b, 16
+      #|    %src =l loadl %sp_p
+      #|    %s =l add %src, %src_off
+      #|    %d32 =w copy %dst_ptr
+      #|    %s32 =w copy %s
+      #|    %n32 =w copy %len
+      #|    call $__pion_memcpy(w %d32, w %s32, w %n32)
+      #|@done
+      #|    ret
+      #|}
+    "pion_bytes_blit" =>
+      #|function $pion_bytes_blit(l %src_data, l %src_len, l %src_off, l %dst_obj, l %dst_off, l %len) {
+      #|@start
+      #|    %ln =w csltl %len, 0
+      #|    jnz %ln, @oob_src_n, @chk_so
+      #|@chk_so
+      #|    %sn =w csltl %src_off, 0
+      #|    jnz %sn, @oob_src_o, @chk_so_hi
+      #|@chk_so_hi
+      #|    %sgt =w csgtl %src_off, %src_len
+      #|    jnz %sgt, @oob_src_sum, @chk_sn
+      #|@chk_sn
+      #|    %srem =l sub %src_len, %src_off
+      #|    %sno =w csgtl %len, %srem
+      #|    jnz %sno, @oob_src_sum, @chk_dst
+      #|@oob_src_n
+      #|    call $pion_panic_oob(l %len, l %src_len)
+      #|    hlt
+      #|@oob_src_o
+      #|    call $pion_panic_oob(l %src_off, l %src_len)
+      #|    hlt
+      #|@oob_src_sum
+      #|    %ssum =l add %src_off, %len
+      #|    call $pion_panic_oob(l %ssum, l %src_len)
+      #|    hlt
+      #|@chk_dst
+      #|    %zd =w ceql %dst_obj, 0
+      #|    jnz %zd, @oob_d0, @ld_dl
+      #|@oob_d0
+      #|    call $pion_panic_oob(l %dst_off, l 0)
+      #|    hlt
+      #|@ld_dl
+      #|    %dl =l loadl %dst_obj
+      #|    %dn =w csltl %dst_off, 0
+      #|    jnz %dn, @oob_do, @chk_do_hi
+      #|@chk_do_hi
+      #|    %dgt =w csgtl %dst_off, %dl
+      #|    jnz %dgt, @oob_dsum, @chk_dn
+      #|@chk_dn
+      #|    %drem =l sub %dl, %dst_off
+      #|    %dno =w csgtl %len, %drem
+      #|    jnz %dno, @oob_dsum, @chk_ro
+      #|@oob_do
+      #|    call $pion_panic_oob(l %dst_off, l %dl)
+      #|    hlt
+      #|@oob_dsum
+      #|    %dsum =l add %dst_off, %len
+      #|    call $pion_panic_oob(l %dsum, l %dl)
+      #|    hlt
+      #|@chk_ro
+      #|    %cap_p =l add %dst_obj, 8
+      #|    %cap =l loadl %cap_p
+      #|    %ro =w csltl %cap, 0
+      #|    jnz %ro, @trap, @chk_pos
+      #|@trap
+      #|    hlt
+      #|@chk_pos
+      #|    %pos =w csgtl %len, 0
+      #|    jnz %pos, @do_copy, @done
+      #|@do_copy
+      #|    %dp_p =l add %dst_obj, 16
+      #|    %dst =l loadl %dp_p
+      #|    %d =l add %dst, %dst_off
+      #|    %s =l add %src_data, %src_off
+      #|    %d32 =w copy %d
+      #|    %s32 =w copy %s
+      #|    %n32 =w copy %len
+      #|    call $__pion_memcpy(w %d32, w %s32, w %n32)
+      #|@done
+      #|    ret
+      #|}
+
+    // --- Single-threaded Sync, Channel & Scope ---
+    "pion_mutex_new" =>
+      #|function l $pion_mutex_new(l %init_val, w %val_is_obj) {
+      #|@start
+      #|    %obj =l call $pion_alloc(w 16, w 9, l 0)
+      #|    %io =w cnew %val_is_obj, 0
+      #|    jnz %io, @chk_nz, @store
+      #|@chk_nz
+      #|    %nz =w cnel %init_val, 0
+      #|    jnz %nz, @inc, @store
+      #|@inc
+      #|    call $pion_rc_inc(l %init_val)
+      #|@store
+      #|    storel %init_val, %obj
+      #|    %p8 =l add %obj, 8
+      #|    storew %val_is_obj, %p8
+      #|    ret %obj
+      #|}
+    "pion_mutex_lock" =>
+      #|function l $pion_mutex_lock(l %m) {
+      #|@start
+      #|    %v =l loadl %m
+      #|    ret %v
+      #|}
+    "pion_mutex_set" =>
+      #|function $pion_mutex_set(l %m, l %new_val) {
+      #|@start
+      #|    %p8 =l add %m, 8
+      #|    %io =w loadw %p8
+      #|    %old =l loadl %m
+      #|    %is_obj =w cnew %io, 0
+      #|    jnz %is_obj, @chk_inc, @store_only
+      #|@chk_inc
+      #|    %nnz =w cnel %new_val, 0
+      #|    jnz %nnz, @do_inc, @store_obj
+      #|@do_inc
+      #|    call $pion_rc_inc(l %new_val)
+      #|@store_obj
+      #|    storel %new_val, %m
+      #|    %onz =w cnel %old, 0
+      #|    jnz %onz, @do_dec, @done
+      #|@do_dec
+      #|    call $pion_rc_dec(l %old)
+      #|    ret
+      #|@store_only
+      #|    storel %new_val, %m
+      #|@done
+      #|    ret
+      #|}
+    "pion_mutex_set_and_unlock" =>
+      #|function $pion_mutex_set_and_unlock(l %m, l %new_val) {
+      #|@start
+      #|    call $pion_mutex_set(l %m, l %new_val)
+      #|    ret
+      #|}
+    "pion_mutex_unlock" =>
+      #|function $pion_mutex_unlock(l %m) {
+      #|@start
+      #|    ret
+      #|}
+    "pion_atomic_new" =>
+      #|function l $pion_atomic_new(l %init_val) {
+      #|@start
+      #|    %obj =l call $pion_alloc(w 8, w 10, l 0)
+      #|    storel %init_val, %obj
+      #|    ret %obj
+      #|}
+    "pion_atomic_load" =>
+      #|function l $pion_atomic_load(l %a) {
+      #|@start
+      #|    %v =l loadl %a
+      #|    ret %v
+      #|}
+    "pion_atomic_store" =>
+      #|function $pion_atomic_store(l %a, l %val) {
+      #|@start
+      #|    storel %val, %a
+      #|    ret
+      #|}
+    "pion_atomic_fetch_add" =>
+      #|function l $pion_atomic_fetch_add(l %a, l %delta) {
+      #|@start
+      #|    %old =l loadl %a
+      #|    %nv =l add %old, %delta
+      #|    storel %nv, %a
+      #|    ret %old
+      #|}
+    "pion_scope_begin" =>
+      #|function l $pion_scope_begin() {
+      #|@start
+      #|    %s =l call $pion_alloc(w 8, w 12, l 0)
+      #|    ret %s
+      #|}
+    "pion_scope_spawn" =>
+      #|function $pion_scope_spawn(l %scope, l %fn_idx, l %env) {
+      #|@start
+      #|    %nz =w cnel %fn_idx, 0
+      #|    jnz %nz, @run, @done
+      #|@run
+      #|    call %fn_idx(l %env)
+      #|@done
+      #|    ret
+      #|}
+    "pion_scope_end" =>
+      #|function $pion_scope_end(l %scope) {
+      #|@start
+      #|    call $pion_rc_dec(l %scope)
+      #|    ret
+      #|}
+    "pion_chan_new" =>
+      #|function l $pion_chan_new(l %cap, w %elem_is_obj) {
+      #|@start
+      #|    %obj =l call $pion_alloc(w 32, w 8, l 0)
+      #|    %p12 =l add %obj, 12
+      #|    storew %elem_is_obj, %p12
+      #|    %p24 =l add %obj, 24
+      #|    storel %cap, %p24
+      #|    ret %obj
+      #|}
+    "pion_chan_send" =>
+      #|function w $pion_chan_send(l %ch, l %val) {
+      #|@start
+      #|    %z =w ceql %ch, 0
+      #|    jnz %z, @ret0, @chk_closed
+      #|@chk_closed
+      #|    %p20 =l add %ch, 20
+      #|    %cl =w loadw %p20
+      #|    %is_cl =w cnew %cl, 0
+      #|    jnz %is_cl, @ret0, @load_ring
+      #|@load_ring
+      #|    %len =w loadw %ch
+      #|    %p4 =l add %ch, 4
+      #|    %bc =w loadw %p4
+      #|    %p8 =l add %ch, 8
+      #|    %hd =w loadw %p8
+      #|    %p16 =l add %ch, 16
+      #|    %bp =w loadw %p16
+      #|    %full =w cugew %len, %bc
+      #|    jnz %full, @grow, @enq
+      #|@grow
+      #|    %bc_z =w ceqw %bc, 0
+      #|    jnz %bc_z, @nc8, @nc2
+      #|@nc8
+      #|    jmp @alloc_ring
+      #|@nc2
+      #|    %bc_hi =w cugtw %bc, 134217728
+      #|    jnz %bc_hi, @trap, @nc2_ok
+      #|@nc2_ok
+      #|    %nc_dbl =w shl %bc, 1
+      #|    jmp @alloc_ring
+      #|@alloc_ring
+      #|    %nc =w phi @nc8 8, @nc2_ok %nc_dbl
+      #|    %nbytes =w shl %nc, 3
+      #|    %nb =w call $__pion_raw_alloc(w %nbytes)
+      #|    %has_len =w cnew %len, 0
+      #|    jnz %has_len, @chk_old, @store_ring
+      #|@chk_old
+      #|    %has_bp =w cnew %bp, 0
+      #|    jnz %has_bp, @copy_init, @store_ring
+      #|@copy_init
+      #|    %msk =w sub %bc, 1
+      #|    %nb64 =l extuw %nb
+      #|    %bp64 =l extuw %bp
+      #|    jmp @copy_loop
+      #|@copy_loop
+      #|    %i =w phi @copy_init 0, @copy_step %i1
+      #|    %ci =w cultw %i, %len
+      #|    jnz %ci, @copy_step, @free_old
+      #|@copy_step
+      #|    %hi =w add %hd, %i
+      #|    %si =w and %hi, %msk
+      #|    %si64 =l extuw %si
+      #|    %soff =l shl %si64, 3
+      #|    %sp =l add %bp64, %soff
+      #|    %sv =l loadl %sp
+      #|    %i64 =l extuw %i
+      #|    %doff =l shl %i64, 3
+      #|    %dp =l add %nb64, %doff
+      #|    storel %sv, %dp
+      #|    %i1 =w add %i, 1
+      #|    jmp @copy_loop
+      #|@free_old
+      #|    call $__pion_raw_free(w %bp)
+      #|    jmp @store_ring
+      #|@store_ring
+      #|    storew %nc, %p4
+      #|    storew 0, %p8
+      #|    storew %nb, %p16
+      #|    jmp @enq
+      #|@enq
+      #|    %bc_f =w phi @load_ring %bc, @store_ring %nc
+      #|    %hd_f =w phi @load_ring %hd, @store_ring 0
+      #|    %bp_f =w phi @load_ring %bp, @store_ring %nb
+      #|    %p12 =l add %ch, 12
+      #|    %eio =w loadw %p12
+      #|    %is_obj =w cnew %eio, 0
+      #|    jnz %is_obj, @chk_val, @write_slot
+      #|@chk_val
+      #|    %vnz =w cnel %val, 0
+      #|    jnz %vnz, @do_inc, @write_slot
+      #|@do_inc
+      #|    call $pion_rc_inc(l %val)
+      #|@write_slot
+      #|    %t_raw =w add %hd_f, %len
+      #|    %m_f =w sub %bc_f, 1
+      #|    %tail =w and %t_raw, %m_f
+      #|    %t64 =l extuw %tail
+      #|    %toff =l shl %t64, 3
+      #|    %bp_f64 =l extuw %bp_f
+      #|    %tp =l add %bp_f64, %toff
+      #|    storel %val, %tp
+      #|    %len1 =w add %len, 1
+      #|    storew %len1, %ch
+      #|    ret 1
+      #|@ret0
+      #|    ret 0
+      #|@trap
+      #|    hlt
+      #|}
+    "pion_chan_recv" =>
+      #|function w $pion_chan_recv(l %ch, l %out_p) {
+      #|@start
+      #|    %z =w ceql %ch, 0
+      #|    jnz %z, @empty, @ld_len
+      #|@ld_len
+      #|    %len =w loadw %ch
+      #|    %zl =w ceqw %len, 0
+      #|    jnz %zl, @empty, @pop
+      #|@empty
+      #|    %has_o =w cnel %out_p, 0
+      #|    jnz %has_o, @st_z, @ret0
+      #|@st_z
+      #|    storel 0, %out_p
+      #|@ret0
+      #|    ret 0
+      #|@pop
+      #|    %p4 =l add %ch, 4
+      #|    %bc =w loadw %p4
+      #|    %p8 =l add %ch, 8
+      #|    %hd =w loadw %p8
+      #|    %p16 =l add %ch, 16
+      #|    %bp =w loadw %p16
+      #|    %bp64 =l extuw %bp
+      #|    %hd64 =l extuw %hd
+      #|    %hoff =l shl %hd64, 3
+      #|    %vp =l add %bp64, %hoff
+      #|    %v =l loadl %vp
+      #|    %hd1_r =w add %hd, 1
+      #|    %msk =w sub %bc, 1
+      #|    %hd1 =w and %hd1_r, %msk
+      #|    storew %hd1, %p8
+      #|    %len1 =w sub %len, 1
+      #|    storew %len1, %ch
+      #|    %has_out =w cnel %out_p, 0
+      #|    jnz %has_out, @st_v, @ret1
+      #|@st_v
+      #|    storel %v, %out_p
+      #|@ret1
+      #|    ret 1
+      #|}
+    "pion_chan_close" =>
+      #|function $pion_chan_close(l %ch) {
+      #|@start
+      #|    %nz =w cnel %ch, 0
+      #|    jnz %nz, @close, @done
+      #|@close
+      #|    %p20 =l add %ch, 20
+      #|    storew 1, %p20
+      #|@done
+      #|    ret
+      #|}
+
+    // --- Pure-Wasm FIPS 180-4 SHA-256 ---
+    "__pion_rtw2_sha256_compress" =>
+      #|function $__pion_rtw2_sha256_compress(l %h_ptr, l %blk, l %k_ptr, l %w_ptr) {
+      #|@start
+      #|    jmp @load_w
+      #|@load_w
+      #|    %i =l phi @start 0, @lw_step %i1
+      #|    %c0 =w csltl %i, 16
+      #|    jnz %c0, @lw_step, @exp_w
+      #|@lw_step
+      #|    %bo =l shl %i, 2
+      #|    %p0 =l add %blk, %bo
+      #|    %p1 =l add %p0, 1
+      #|    %p2 =l add %p0, 2
+      #|    %p3 =l add %p0, 3
+      #|    %b0 =w loadub %p0
+      #|    %b1 =w loadub %p1
+      #|    %b2 =w loadub %p2
+      #|    %b3 =w loadub %p3
+      #|    %s0 =w shl %b0, 24
+      #|    %s1 =w shl %b1, 16
+      #|    %s2 =w shl %b2, 8
+      #|    %t0 =w or %s0, %s1
+      #|    %t1 =w or %t0, %s2
+      #|    %word =w or %t1, %b3
+      #|    %wp =l add %w_ptr, %bo
+      #|    storew %word, %wp
+      #|    %i1 =l add %i, 1
+      #|    jmp @load_w
+      #|@exp_w
+      #|    %j =l phi @load_w 16, @ew_step %j1
+      #|    %c1 =w csltl %j, 64
+      #|    jnz %c1, @ew_step, @rounds_init
+      #|@ew_step
+      #|    %jm15 =l sub %j, 15
+      #|    %o15 =l shl %jm15, 2
+      #|    %p15 =l add %w_ptr, %o15
+      #|    %w15 =w loadw %p15
+      #|    %r7a =w shr %w15, 7
+      #|    %r7b =w shl %w15, 25
+      #|    %r7 =w or %r7a, %r7b
+      #|    %r18a =w shr %w15, 18
+      #|    %r18b =w shl %w15, 14
+      #|    %r18 =w or %r18a, %r18b
+      #|    %r3 =w shr %w15, 3
+      #|    %s0_a =w xor %r7, %r18
+      #|    %sig0 =w xor %s0_a, %r3
+      #|    %jm2 =l sub %j, 2
+      #|    %o2 =l shl %jm2, 2
+      #|    %p2x =l add %w_ptr, %o2
+      #|    %w2 =w loadw %p2x
+      #|    %q17a =w shr %w2, 17
+      #|    %q17b =w shl %w2, 15
+      #|    %q17 =w or %q17a, %q17b
+      #|    %q19a =w shr %w2, 19
+      #|    %q19b =w shl %w2, 13
+      #|    %q19 =w or %q19a, %q19b
+      #|    %q10 =w shr %w2, 10
+      #|    %s1_a =w xor %q17, %q19
+      #|    %sig1 =w xor %s1_a, %q10
+      #|    %jm16 =l sub %j, 16
+      #|    %o16 =l shl %jm16, 2
+      #|    %p16 =l add %w_ptr, %o16
+      #|    %w16 =w loadw %p16
+      #|    %jm7 =l sub %j, 7
+      #|    %o7 =l shl %jm7, 2
+      #|    %p7 =l add %w_ptr, %o7
+      #|    %w7 =w loadw %p7
+      #|    %sum0 =w add %w16, %sig0
+      #|    %sum1 =w add %sum0, %w7
+      #|    %wj =w add %sum1, %sig1
+      #|    %oj =l shl %j, 2
+      #|    %pj =l add %w_ptr, %oj
+      #|    storew %wj, %pj
+      #|    %j1 =l add %j, 1
+      #|    jmp @exp_w
+      #|@rounds_init
+      #|    %a0 =w loadw %h_ptr
+      #|    %hp1 =l add %h_ptr, 4
+      #|    %b0r =w loadw %hp1
+      #|    %hp2 =l add %h_ptr, 8
+      #|    %c0r =w loadw %hp2
+      #|    %hp3 =l add %h_ptr, 12
+      #|    %d0r =w loadw %hp3
+      #|    %hp4 =l add %h_ptr, 16
+      #|    %e0r =w loadw %hp4
+      #|    %hp5 =l add %h_ptr, 20
+      #|    %f0r =w loadw %hp5
+      #|    %hp6 =l add %h_ptr, 24
+      #|    %g0r =w loadw %hp6
+      #|    %hp7 =l add %h_ptr, 28
+      #|    %h0r =w loadw %hp7
+      #|    jmp @rloop
+      #|@rloop
+      #|    %r =l phi @rounds_init 0, @rstep %r1
+      #|    %a =w phi @rounds_init %a0, @rstep %a_n
+      #|    %b =w phi @rounds_init %b0r, @rstep %a
+      #|    %c =w phi @rounds_init %c0r, @rstep %b
+      #|    %d =w phi @rounds_init %d0r, @rstep %c
+      #|    %e =w phi @rounds_init %e0r, @rstep %e_n
+      #|    %f =w phi @rounds_init %f0r, @rstep %e
+      #|    %g =w phi @rounds_init %g0r, @rstep %f
+      #|    %h =w phi @rounds_init %h0r, @rstep %g
+      #|    %cr =w csltl %r, 64
+      #|    jnz %cr, @rstep, @rfinish
+      #|@rstep
+      #|    %e6a =w shr %e, 6
+      #|    %e6b =w shl %e, 26
+      #|    %e6 =w or %e6a, %e6b
+      #|    %e11a =w shr %e, 11
+      #|    %e11b =w shl %e, 21
+      #|    %e11 =w or %e11a, %e11b
+      #|    %e25a =w shr %e, 25
+      #|    %e25b =w shl %e, 7
+      #|    %e25 =w or %e25a, %e25b
+      #|    %S1_a =w xor %e6, %e11
+      #|    %S1 =w xor %S1_a, %e25
+      #|    %ef =w and %e, %f
+      #|    %ne =w xor %e, -1
+      #|    %neg =w and %ne, %g
+      #|    %ch =w xor %ef, %neg
+      #|    %ro =l shl %r, 2
+      #|    %kp =l add %k_ptr, %ro
+      #|    %kr =w loadw %kp
+      #|    %wrp =l add %w_ptr, %ro
+      #|    %wr =w loadw %wrp
+      #|    %t1_0 =w add %h, %S1
+      #|    %t1_1 =w add %t1_0, %ch
+      #|    %t1_2 =w add %t1_1, %kr
+      #|    %temp1 =w add %t1_2, %wr
+      #|    %a2a =w shr %a, 2
+      #|    %a2b =w shl %a, 30
+      #|    %a2 =w or %a2a, %a2b
+      #|    %a13a =w shr %a, 13
+      #|    %a13b =w shl %a, 19
+      #|    %a13 =w or %a13a, %a13b
+      #|    %a22a =w shr %a, 22
+      #|    %a22b =w shl %a, 10
+      #|    %a22 =w or %a22a, %a22b
+      #|    %S0_a =w xor %a2, %a13
+      #|    %S0 =w xor %S0_a, %a22
+      #|    %ab =w and %a, %b
+      #|    %ac =w and %a, %c
+      #|    %bc =w and %b, %c
+      #|    %m_a =w xor %ab, %ac
+      #|    %maj =w xor %m_a, %bc
+      #|    %temp2 =w add %S0, %maj
+      #|    %e_n =w add %d, %temp1
+      #|    %a_n =w add %temp1, %temp2
+      #|    %r1 =l add %r, 1
+      #|    jmp @rloop
+      #|@rfinish
+      #|    %na =w add %a0, %a
+      #|    storew %na, %h_ptr
+      #|    %nb =w add %b0r, %b
+      #|    storew %nb, %hp1
+      #|    %nc =w add %c0r, %c
+      #|    storew %nc, %hp2
+      #|    %nd =w add %d0r, %d
+      #|    storew %nd, %hp3
+      #|    %ne_f =w add %e0r, %e
+      #|    storew %ne_f, %hp4
+      #|    %nf =w add %f0r, %f
+      #|    storew %nf, %hp5
+      #|    %ng =w add %g0r, %g
+      #|    storew %ng, %hp6
+      #|    %nh =w add %h0r, %h
+      #|    storew %nh, %hp7
+      #|    ret
+      #|}
+    "pion_sha256_hex" =>
+      #|function l $pion_sha256_hex(l %s) {
+      #|@start
+      #|    %h =l alloc4 32
+      #|    %k =l alloc4 256
+      #|    %w =l alloc4 256
+      #|    %blk =l alloc4 64
+      #|    storew 1779033703, %h
+      #|    %h1 =l add %h, 4
+      #|    storew -1150833019, %h1
+      #|    %h2 =l add %h, 8
+      #|    storew 1013904242, %h2
+      #|    %h3 =l add %h, 12
+      #|    storew -1521486534, %h3
+      #|    %h4 =l add %h, 16
+      #|    storew 1359893119, %h4
+      #|    %h5 =l add %h, 20
+      #|    storew -1694144372, %h5
+      #|    %h6 =l add %h, 24
+      #|    storew 528734635, %h6
+      #|    %h7 =l add %h, 28
+      #|    storew 1541459225, %h7
+      #|    storew 1116352408, %k
+      #|    %k1 =l add %k, 4
+      #|    storew 1899447441, %k1
+      #|    %k2 =l add %k, 8
+      #|    storew -1245643825, %k2
+      #|    %k3 =l add %k, 12
+      #|    storew -373957723, %k3
+      #|    %k4 =l add %k, 16
+      #|    storew 961987163, %k4
+      #|    %k5 =l add %k, 20
+      #|    storew 1508970993, %k5
+      #|    %k6 =l add %k, 24
+      #|    storew -1841331548, %k6
+      #|    %k7 =l add %k, 28
+      #|    storew -1424204075, %k7
+      #|    %k8 =l add %k, 32
+      #|    storew -670586216, %k8
+      #|    %k9 =l add %k, 36
+      #|    storew 310598401, %k9
+      #|    %k10 =l add %k, 40
+      #|    storew 607225278, %k10
+      #|    %k11 =l add %k, 44
+      #|    storew 1426881987, %k11
+      #|    %k12 =l add %k, 48
+      #|    storew 1925078388, %k12
+      #|    %k13 =l add %k, 52
+      #|    storew -2132889090, %k13
+      #|    %k14 =l add %k, 56
+      #|    storew -1680079193, %k14
+      #|    %k15 =l add %k, 60
+      #|    storew -1046744716, %k15
+      #|    %k16 =l add %k, 64
+      #|    storew -459576895, %k16
+      #|    %k17 =l add %k, 68
+      #|    storew -272742522, %k17
+      #|    %k18 =l add %k, 72
+      #|    storew 264347078, %k18
+      #|    %k19 =l add %k, 76
+      #|    storew 604807628, %k19
+      #|    %k20 =l add %k, 80
+      #|    storew 770255983, %k20
+      #|    %k21 =l add %k, 84
+      #|    storew 1249150122, %k21
+      #|    %k22 =l add %k, 88
+      #|    storew 1555081692, %k22
+      #|    %k23 =l add %k, 92
+      #|    storew 1996064986, %k23
+      #|    %k24 =l add %k, 96
+      #|    storew -1740746414, %k24
+      #|    %k25 =l add %k, 100
+      #|    storew -1473132947, %k25
+      #|    %k26 =l add %k, 104
+      #|    storew -1341970488, %k26
+      #|    %k27 =l add %k, 108
+      #|    storew -1084653625, %k27
+      #|    %k28 =l add %k, 112
+      #|    storew -958395405, %k28
+      #|    %k29 =l add %k, 116
+      #|    storew -710438585, %k29
+      #|    %k30 =l add %k, 120
+      #|    storew 113926993, %k30
+      #|    %k31 =l add %k, 124
+      #|    storew 338241895, %k31
+      #|    %k32 =l add %k, 128
+      #|    storew 666307205, %k32
+      #|    %k33 =l add %k, 132
+      #|    storew 773529912, %k33
+      #|    %k34 =l add %k, 136
+      #|    storew 1294757372, %k34
+      #|    %k35 =l add %k, 140
+      #|    storew 1396182291, %k35
+      #|    %k36 =l add %k, 144
+      #|    storew 1695183700, %k36
+      #|    %k37 =l add %k, 148
+      #|    storew 1986661051, %k37
+      #|    %k38 =l add %k, 152
+      #|    storew -2117940946, %k38
+      #|    %k39 =l add %k, 156
+      #|    storew -1838011259, %k39
+      #|    %k40 =l add %k, 160
+      #|    storew -1564481375, %k40
+      #|    %k41 =l add %k, 164
+      #|    storew -1474664885, %k41
+      #|    %k42 =l add %k, 168
+      #|    storew -1035236496, %k42
+      #|    %k43 =l add %k, 172
+      #|    storew -949202525, %k43
+      #|    %k44 =l add %k, 176
+      #|    storew -778901479, %k44
+      #|    %k45 =l add %k, 180
+      #|    storew -694614492, %k45
+      #|    %k46 =l add %k, 184
+      #|    storew -200395387, %k46
+      #|    %k47 =l add %k, 188
+      #|    storew 275423344, %k47
+      #|    %k48 =l add %k, 192
+      #|    storew 430227734, %k48
+      #|    %k49 =l add %k, 196
+      #|    storew 506948616, %k49
+      #|    %k50 =l add %k, 200
+      #|    storew 659060556, %k50
+      #|    %k51 =l add %k, 204
+      #|    storew 883997877, %k51
+      #|    %k52 =l add %k, 208
+      #|    storew 958139571, %k52
+      #|    %k53 =l add %k, 212
+      #|    storew 1322822218, %k53
+      #|    %k54 =l add %k, 216
+      #|    storew 1537002063, %k54
+      #|    %k55 =l add %k, 220
+      #|    storew 1747873779, %k55
+      #|    %k56 =l add %k, 224
+      #|    storew 1955562222, %k56
+      #|    %k57 =l add %k, 228
+      #|    storew 2024104815, %k57
+      #|    %k58 =l add %k, 232
+      #|    storew -2067236844, %k58
+      #|    %k59 =l add %k, 236
+      #|    storew -1933114872, %k59
+      #|    %k60 =l add %k, 240
+      #|    storew -1866530822, %k60
+      #|    %k61 =l add %k, 244
+      #|    storew -1538233109, %k61
+      #|    %k62 =l add %k, 248
+      #|    storew -1090935817, %k62
+      #|    %k63 =l add %k, 252
+      #|    storew -965641998, %k63
+      #|    %len =l loadl %s
+      #|    %data =l add %s, 8
+      #|    jmp @full_blks
+      #|@full_blks
+      #|    %off =l phi @start 0, @fb_step %off1
+      #|    %rem =l sub %len, %off
+      #|    %has64 =w csgel %rem, 64
+      #|    jnz %has64, @fb_step, @pad_blk
+      #|@fb_step
+      #|    %bp =l add %data, %off
+      #|    call $__pion_rtw2_sha256_compress(l %h, l %bp, l %k, l %w)
+      #|    %off1 =l add %off, 64
+      #|    jmp @full_blks
+      #|@pad_blk
+      #|    call $memset(l %blk, w 0, l 64)
+      #|    %has_rem =w csgtl %rem, 0
+      #|    jnz %has_rem, @cp_rem, @put_80
+      #|@cp_rem
+      #|    %b32 =w copy %blk
+      #|    %src_r =l add %data, %off
+      #|    %sr32 =w copy %src_r
+      #|    %r32 =w copy %rem
+      #|    call $__pion_memcpy(w %b32, w %sr32, w %r32)
+      #|@put_80
+      #|    %p80 =l add %blk, %rem
+      #|    storeb 128, %p80
+      #|    %need2 =w csgel %rem, 56
+      #|    jnz %need2, @two_blks, @put_len
+      #|@two_blks
+      #|    call $__pion_rtw2_sha256_compress(l %h, l %blk, l %k, l %w)
+      #|    call $memset(l %blk, w 0, l 64)
+      #|@put_len
+      #|    %bits =l shl %len, 3
+      #|    %b56 =l shr %bits, 56
+      #|    %b56w =w copy %b56
+      #|    %p56 =l add %blk, 56
+      #|    storeb %b56w, %p56
+      #|    %b48 =l shr %bits, 48
+      #|    %b48w =w copy %b48
+      #|    %p57 =l add %blk, 57
+      #|    storeb %b48w, %p57
+      #|    %b40 =l shr %bits, 40
+      #|    %b40w =w copy %b40
+      #|    %p58 =l add %blk, 58
+      #|    storeb %b40w, %p58
+      #|    %b32_l =l shr %bits, 32
+      #|    %b32w =w copy %b32_l
+      #|    %p59 =l add %blk, 59
+      #|    storeb %b32w, %p59
+      #|    %b24 =l shr %bits, 24
+      #|    %b24w =w copy %b24
+      #|    %p60 =l add %blk, 60
+      #|    storeb %b24w, %p60
+      #|    %b16 =l shr %bits, 16
+      #|    %b16w =w copy %b16
+      #|    %p61 =l add %blk, 61
+      #|    storeb %b16w, %p61
+      #|    %b8 =l shr %bits, 8
+      #|    %b8w =w copy %b8
+      #|    %p62 =l add %blk, 62
+      #|    storeb %b8w, %p62
+      #|    %b0w =w copy %bits
+      #|    %p63 =l add %blk, 63
+      #|    storeb %b0w, %p63
+      #|    call $__pion_rtw2_sha256_compress(l %h, l %blk, l %k, l %w)
+      #|    %out =l call $pion_alloc_uninit(w 73, w 1, l 0)
+      #|    storel 64, %out
+      #|    %dst =l add %out, 8
+      #|    jmp @hex_loop
+      #|@hex_loop
+      #|    %hi =l phi @put_len 0, @hex_next %hi1
+      #|    %ch =w csltl %hi, 8
+      #|    jnz %ch, @hex_word, @hex_done
+      #|@hex_word
+      #|    %ho =l shl %hi, 2
+      #|    %hp =l add %h, %ho
+      #|    %hv =w loadw %hp
+      #|    %do0 =l shl %hi, 3
+      #|    %dp0 =l add %dst, %do0
+      #|    jmp @nib_loop
+      #|@nib_loop
+      #|    %ni =l phi @hex_word 0, @nib_store %ni1
+      #|    %cn =w csltl %ni, 8
+      #|    jnz %cn, @nib_body, @hex_next
+      #|@nib_body
+      #|    %ni4 =l shl %ni, 2
+      #|    %sh =l sub 28, %ni4
+      #|    %shw =w copy %sh
+      #|    %shr_v =w shr %hv, %shw
+      #|    %nib =w and %shr_v, 15
+      #|    %lt10 =w cultw %nib, 10
+      #|    jnz %lt10, @dig, @let
+      #|@dig
+      #|    %cd =w add %nib, 48
+      #|    jmp @nib_store
+      #|@let
+      #|    %cl =w add %nib, 87
+      #|    jmp @nib_store
+      #|@nib_store
+      #|    %ch_out =w phi @dig %cd, @let %cl
+      #|    %np =l add %dp0, %ni
+      #|    storeb %ch_out, %np
+      #|    %ni1 =l add %ni, 1
+      #|    jmp @nib_loop
+      #|@hex_next
+      #|    %hi1 =l add %hi, 1
+      #|    jmp @hex_loop
+      #|@hex_done
+      #|    %end_p =l add %dst, 64
+      #|    storeb 0, %end_p
+      #|    ret %out
+      #|}
+
+    // --- Portable SIMD Primitives ---
+    "__pion_rtw2_simd_slice" =>
+      #|function l $__pion_rtw2_simd_slice(l %obj, w %is_bytes, w %stride, w %off, l %need) {
+      #|@start
+      #|    %off64 =l extsw %off
+      #|    %z =w ceql %obj, 0
+      #|    jnz %z, @oob_null, @ld_len
+      #|@oob_null
+      #|    %bad0 =l add %off64, %need
+      #|    call $pion_panic_oob(l %bad0, l 0)
+      #|    hlt
+      #|@ld_len
+      #|    %len =l loadl %obj
+      #|    %isb =w cnew %is_bytes, 0
+      #|    jnz %isb, @b_dp, @a_chk
+      #|@b_dp
+      #|    %bp =l add %obj, 16
+      #|    %dp_b =l loadl %bp
+      #|    jmp @chk_bounds
+      #|@a_chk
+      #|    %sp =l add %obj, 20
+      #|    %as =w loadw %sp
+      #|    %ok_s =w ceqw %as, %stride
+      #|    jnz %ok_s, @a_dp, @oob_st
+      #|@oob_st
+      #|    call $pion_panic_oob(l -1, l %len)
+      #|    hlt
+      #|@a_dp
+      #|    %ap =l add %obj, 24
+      #|    %dp_a =l loadl %ap
+      #|    jmp @chk_bounds
+      #|@chk_bounds
+      #|    %dp =l phi @b_dp %dp_b, @a_dp %dp_a
+      #|    %on =w csltl %off64, 0
+      #|    jnz %on, @oob_rng, @chk_nn
+      #|@chk_nn
+      #|    %nn =w csltl %need, 0
+      #|    jnz %nn, @oob_rng, @chk_ohi
+      #|@chk_ohi
+      #|    %ohi =w csgtl %off64, %len
+      #|    jnz %ohi, @oob_rng, @chk_rem
+      #|@chk_rem
+      #|    %rem =l sub %len, %off64
+      #|    %nhi =w csgtl %need, %rem
+      #|    jnz %nhi, @oob_rng, @ok
+      #|@oob_rng
+      #|    %bad1 =l add %off64, %need
+      #|    call $pion_panic_oob(l %bad1, l %len)
+      #|    hlt
+      #|@ok
+      #|    %zn =w ceql %need, 0
+      #|    jnz %zn, @ret0, @ret_ptr
+      #|@ret0
+      #|    ret 0
+      #|@ret_ptr
+      #|    %st64 =l extuw %stride
+      #|    %boff =l mul %off64, %st64
+      #|    %res =l add %dp, %boff
+      #|    ret %res
+      #|}
+    "pion_simd_i8_dot" =>
+      #|function w $pion_simd_i8_dot(l %a, w %is_bytes, w %a_off, l %b, w %b_off, w %len) {
+      #|@start
+      #|    %n64 =l extsw %len
+      #|    %pa =l call $__pion_rtw2_simd_slice(l %a, w %is_bytes, w 1, w %a_off, l %n64)
+      #|    %pb =l call $__pion_rtw2_simd_slice(l %b, w 0, w 1, w %b_off, l %n64)
+      #|    jmp @loop
+      #|@loop
+      #|    %k =l phi @start 0, @step %k1
+      #|    %sum =w phi @start 0, @step %sum1
+      #|    %c =w csltl %k, %n64
+      #|    jnz %c, @step, @done
+      #|@step
+      #|    %ak =l add %pa, %k
+      #|    %bk =l add %pb, %k
+      #|    %va =w loadsb %ak
+      #|    %vb =w loadsb %bk
+      #|    %p =w mul %va, %vb
+      #|    %sum1 =w add %sum, %p
+      #|    %k1 =l add %k, 1
+      #|    jmp @loop
+      #|@done
+      #|    ret %sum
+      #|}
+    "pion_simd_i8_mv" =>
+      #|function $pion_simd_i8_mv(l %out, w %out_off, l %w_obj, w %is_bytes, w %w_off, l %x, w %x_off, l %sc, w %s_off, s %x_scale, w %rows, w %cols) {
+      #|@start
+      #|    %r64 =l extsw %rows
+      #|    %c64 =l extsw %cols
+      #|    %rc64 =l mul %r64, %c64
+      #|    %po =l call $__pion_rtw2_simd_slice(l %out, w 0, w 4, w %out_off, l %r64)
+      #|    %px =l call $__pion_rtw2_simd_slice(l %x, w 0, w 1, w %x_off, l %c64)
+      #|    %pw =l call $__pion_rtw2_simd_slice(l %w_obj, w %is_bytes, w 1, w %w_off, l %rc64)
+      #|    %ps =l call $__pion_rtw2_simd_slice(l %sc, w 0, w 4, w %s_off, l %r64)
+      #|    jmp @rloop
+      #|@rloop
+      #|    %r =l phi @start 0, @rnext %r1
+      #|    %cr =w csltl %r, %r64
+      #|    jnz %cr, @row, @done
+      #|@row
+      #|    %rco =l mul %r, %c64
+      #|    %wr =l add %pw, %rco
+      #|    jmp @kloop
+      #|@kloop
+      #|    %k =l phi @row 0, @kstep %k1
+      #|    %sum =w phi @row 0, @kstep %sum1
+      #|    %ck =w csltl %k, %c64
+      #|    jnz %ck, @kstep, @rnext
+      #|@kstep
+      #|    %wk =l add %wr, %k
+      #|    %xk =l add %px, %k
+      #|    %vw =w loadsb %wk
+      #|    %vx =w loadsb %xk
+      #|    %prod =w mul %vw, %vx
+      #|    %sum1 =w add %sum, %prod
+      #|    %k1 =l add %k, 1
+      #|    jmp @kloop
+      #|@rnext
+      #|    %ro4 =l shl %r, 2
+      #|    %psp =l add %ps, %ro4
+      #|    %sv =s loads %psp
+      #|    %sf =s mul %sv, %x_scale
+      #|    %sumf =s swtof %sum
+      #|    %res =s mul %sumf, %sf
+      #|    %pop =l add %po, %ro4
+      #|    stores %res, %pop
+      #|    %r1 =l add %r, 1
+      #|    jmp @rloop
+      #|@done
+      #|    ret
+      #|}
+    "pion_simd_f32" =>
+      #|function s $pion_simd_f32(w %op, l %dst, w %d_off, l %a, w %a_off, l %b, w %b_off, s %alpha, w %len) {
+      #|@start
+      #|    %n64 =l extsw %len
+      #|    %pd =l call $__pion_rtw2_simd_slice(l %dst, w 0, w 4, w %d_off, l %n64)
+      #|    %pa =l call $__pion_rtw2_simd_slice(l %a, w 0, w 4, w %a_off, l %n64)
+      #|    %nb2 =w ceqw %op, 2
+      #|    jnz %nb2, @load_b, @chk_b3
+      #|@chk_b3
+      #|    %nb3 =w ceqw %op, 3
+      #|    jnz %nb3, @load_b, @chk_b5
+      #|@chk_b5
+      #|    %nb5 =w csgew %op, 5
+      #|    jnz %nb5, @load_b, @no_b
+      #|@load_b
+      #|    %pb_y =l call $__pion_rtw2_simd_slice(l %b, w 0, w 4, w %b_off, l %n64)
+      #|    jmp @loop
+      #|@no_b
+      #|    jmp @loop
+      #|@loop
+      #|    %pb =l phi @load_b %pb_y, @no_b 0, @step_done %pb
+      #|    %i =l phi @load_b 0, @no_b 0, @step_done %i1
+      #|    %sum =s phi @load_b s_0.0, @no_b s_0.0, @step_done %sum1
+      #|    %ci =w csltl %i, %n64
+      #|    jnz %ci, @body, @done
+      #|@body
+      #|    %o =l shl %i, 2
+      #|    %od =l add %pd, %o
+      #|    %oa =l add %pa, %o
+      #|    %va =s loads %oa
+      #|    %is0 =w ceqw %op, 0
+      #|    jnz %is0, @op0, @chk1
+      #|@op0
+      #|    %vd0 =s loads %od
+      #|    %p0 =s mul %vd0, %va
+      #|    %s0 =s add %sum, %p0
+      #|    jmp @step_done
+      #|@chk1
+      #|    %is1 =w ceqw %op, 1
+      #|    jnz %is1, @op1, @chk2
+      #|@op1
+      #|    %vd1 =s loads %od
+      #|    %p1 =s mul %alpha, %va
+      #|    %r1 =s add %vd1, %p1
+      #|    stores %r1, %od
+      #|    jmp @step_done
+      #|@chk2
+      #|    %is2 =w ceqw %op, 2
+      #|    jnz %is2, @op2, @chk3
+      #|@op2
+      #|    %ob2 =l add %pb, %o
+      #|    %vb2 =s loads %ob2
+      #|    %r2 =s mul %va, %vb2
+      #|    stores %r2, %od
+      #|    jmp @step_done
+      #|@chk3
+      #|    %is3 =w ceqw %op, 3
+      #|    jnz %is3, @op3, @chk4
+      #|@op3
+      #|    %ob3 =l add %pb, %o
+      #|    %vb3 =s loads %ob3
+      #|    %r3 =s add %va, %vb3
+      #|    stores %r3, %od
+      #|    jmp @step_done
+      #|@chk4
+      #|    %is4 =w ceqw %op, 4
+      #|    jnz %is4, @op4, @op56
+      #|@op4
+      #|    %r4 =s mul %va, %alpha
+      #|    stores %r4, %od
+      #|    jmp @step_done
+      #|@op56
+      #|    %vd5 =s loads %od
+      #|    %is5 =w ceqw %op, 5
+      #|    jnz %is5, @op5, @op6
+      #|@op5
+      #|    %v5 =s mul %vd5, %va
+      #|    jmp @op56_fin
+      #|@op6
+      #|    %a6 =s mul %alpha, %va
+      #|    %v6 =s add %vd5, %a6
+      #|    jmp @op56_fin
+      #|@op56_fin
+      #|    %v56 =s phi @op5 %v5, @op6 %v6
+      #|    stores %v56, %od
+      #|    %ob5 =l add %pb, %o
+      #|    %vb5 =s loads %ob5
+      #|    %p56 =s mul %v56, %vb5
+      #|    %s56 =s add %sum, %p56
+      #|    jmp @step_done
+      #|@step_done
+      #|    %sum1 =s phi @op0 %s0, @op1 %sum, @op2 %sum, @op3 %sum, @op4 %sum, @op56_fin %s56
+      #|    %i1 =l add %i, 1
+      #|    jmp @loop
+      #|@done
+      #|    ret %sum
+      #|}
+    _ => ""
+  }
+}

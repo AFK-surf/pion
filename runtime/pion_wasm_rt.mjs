@@ -1528,25 +1528,33 @@ export function createPionRuntime(options = {}) {
   }
 
   function pion_str_to_int(s, okOut) {
-    const txt = readPionStr(s).trim();
+    const ps = pNum(s);
     const okP = pNum(okOut);
     syncViews();
-    if (!/^[+-]?\d+$/.test(txt)) {
-      if (okP) dv.setInt32(okP, 0, true);
-      return 0n;
-    }
-    try {
-      const v = BigInt(txt);
-      if (v < -9223372036854775808n || v > 9223372036854775807n) {
-        if (okP) dv.setInt32(okP, 0, true);
-        return 0n;
+    const len = ps ? Number(dv.getBigInt64(ps, true)) : 0;
+    if (len > 0) {
+      const base = ps + 8;
+      const c0 = u8[base];
+      const i0 = (c0 === 43 || c0 === 45) ? 1 : 0;
+      if (i0 < len) {
+        let valid = true;
+        for (let k = i0; k < len; k++) {
+          const b = u8[base + k];
+          if (b < 48 || b > 57) { valid = false; break; }
+        }
+        if (valid) {
+          let txt = c0 === 45 ? "-" : "";
+          for (let k = i0; k < len; k++) txt += String.fromCharCode(u8[base + k]);
+          const v = BigInt(txt);
+          if (v >= -9223372036854775808n && v <= 9223372036854775807n) {
+            if (okP) dv.setInt32(okP, 1, true);
+            return v;
+          }
+        }
       }
-      if (okP) dv.setInt32(okP, 1, true);
-      return v;
-    } catch {
-      if (okP) dv.setInt32(okP, 0, true);
-      return 0n;
     }
+    if (okP) dv.setInt32(okP, 0, true);
+    return 0n;
   }
 
   function pion_str_to_double(s, okOut) {
