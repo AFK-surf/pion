@@ -397,6 +397,14 @@ pub struct QbeGen {
   mut need_const_ptr32_obj_arr : Bool
   mut const_obj_arr_sym : String
   mut const_ptr32_obj_arr_sym : String
+  mut need_w_box2 : Bool
+  mut need_w_box3 : Bool
+  mut need_w_box4 : Bool
+  mut need_w_clo1 : Bool
+  mut need_w_clo2 : Bool
+  mut need_w_clo3 : Bool
+  mut need_w_clo4 : Bool
+  w_helper_syms : Map[String, String]
   mut need_bb_w : Bool
   mut need_bb_l : Bool
   mut need_bb_s : Bool
@@ -28623,6 +28631,14 @@ fn qbe_new_for_target_name(
     need_const_ptr32_obj_arr: false,
     const_obj_arr_sym: "",
     const_ptr32_obj_arr_sym: "",
+    need_w_box2: false,
+    need_w_box3: false,
+    need_w_box4: false,
+    need_w_clo1: false,
+    need_w_clo2: false,
+    need_w_clo3: false,
+    need_w_clo4: false,
+    w_helper_syms: Map([]),
     need_bb_w: false,
     need_bb_l: false,
     need_bb_s: false,
@@ -37604,6 +37620,60 @@ fn qbe_emit_dynamic_slot_drop(
 }
 
 ///|
+/// Collision-free Wasm32 compact allocation/closure helper symbol name.
+fn qbe_wasm_helper_sym(g : QbeGen, base : String) -> String {
+  match g.w_helper_syms.get(base) {
+    Some(s) => s
+    None => {
+      let taken = qbe_extern_c_syms(g)
+      let stem = "__pion_" + g.pkg_prefix + base
+      let mut cand = stem
+      let mut suf = 1
+      while taken.contains(cand) {
+        cand = stem + "_" + suf.to_string()
+        suf = suf + 1
+      }
+      let sym = "$" + cand
+      g.w_helper_syms.set(base, sym)
+      sym
+    }
+  }
+}
+
+///|
+fn qbe_emit_wasm_box_call(
+  g : QbeGen,
+  obj : String,
+  tag : Int,
+  drop_sym : String,
+  lslots : Array[String],
+) -> Unit {
+  let n = lslots.length()
+  if n == 2 {
+    g.need_w_box2 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_box2")
+    qbe_emit(
+      g,
+      obj + " =l call " + hsym + "(w " + tag.to_string() + ", l " + drop_sym + ", l " + lslots[0] + ", l " + lslots[1] + ")",
+    )
+  } else if n == 3 {
+    g.need_w_box3 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_box3")
+    qbe_emit(
+      g,
+      obj + " =l call " + hsym + "(w " + tag.to_string() + ", l " + drop_sym + ", l " + lslots[0] + ", l " + lslots[1] + ", l " + lslots[2] + ")",
+    )
+  } else {
+    g.need_w_box4 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_box4")
+    qbe_emit(
+      g,
+      obj + " =l call " + hsym + "(w " + tag.to_string() + ", l " + drop_sym + ", l " + lslots[0] + ", l " + lslots[1] + ", l " + lslots[2] + ", l " + lslots[3] + ")",
+    )
+  }
+}
+
+///|
 fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
   let inner_ty = subst_ty(raw_inner_ty, g.cur_type_subst)
   if qbe_is_niche_opt_inner(g, inner_ty) {
@@ -37626,6 +37696,12 @@ fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
       }
   }
   let obj = qbe_tmp(g)
+  if g.target_wasm {
+    g.need_w_box2 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_box2")
+    qbe_emit(g, obj + " =l call " + hsym + "(w 5, l " + drop_sym + ", l 1, l " + vreg + ")")
+    return obj
+  }
   qbe_emit(g, obj + " =l call $pion_alloc_uninit(w 16, w 5, l " + drop_sym + ")")
   qbe_emit(g, "storel 1, " + obj)
   let p1 = qbe_tmp(g)
@@ -37673,6 +37749,15 @@ fn qbe_emit_result(
       }
   }
   let obj = qbe_tmp(g)
+  if g.target_wasm {
+    g.need_w_box2 = true
+    let hsym = qbe_wasm_helper_sym(g, "w_box2")
+    qbe_emit(
+      g,
+      obj + " =l call " + hsym + "(w 5, l " + drop_sym + ", l " + tag.to_string() + ", l " + vreg + ")",
+    )
+    return obj
+  }
   qbe_emit(g, obj + " =l call $pion_alloc_uninit(w 16, w 5, l " + drop_sym + ")")
   qbe_emit(g, "storel " + tag.to_string() + ", " + obj)
   let p1 = qbe_tmp(g)
@@ -38582,40 +38667,66 @@ fn qbe_emit_variant_ctor(
         qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
       }
       let obj = qbe_tmp(g)
-      qbe_emit(
-        g,
-        obj +
-        " =l call $pion_alloc_uninit(w " +
-        payload_sz.to_string() +
-        ", w 5, l " +
-        drop_sym +
-        ")",
-      )
-      if !layout.is_niche {
-        qbe_emit(g, "storel " + tag.to_string() + ", " + obj)
-      }
-      let mut fi = 0
-      while fi < arg_vals.length() {
-        let off = layout.payload_offset + fi * 8
-        let p = if off == 0 {
-          obj
-        } else {
-          let pt = qbe_tmp(g)
-          qbe_emit(g, pt + " =l add " + obj + ", " + off.to_string())
-          pt
+      let total_slots = (if layout.is_niche { 0 } else { 1 }) + arg_vals.length()
+      if g.target_wasm &&
+        payload_sz == total_slots * 8 &&
+        (total_slots == 2 || total_slots == 3 || total_slots == 4) {
+        let lslots : Array[String] = []
+        if !layout.is_niche {
+          lslots.push(tag.to_string())
         }
-        let store_ty = if fi < matched_field_tys.length() {
-          let cty = subst_ty(
-            subst_ty(matched_field_tys[fi], subst),
-            g.cur_type_subst,
-          )
-          if ty_has_unresolved(cty) { arg_tys[fi] } else { cty }
-        } else {
-          arg_tys[fi]
+        let mut fi = 0
+        while fi < arg_vals.length() {
+          let store_ty = if fi < matched_field_tys.length() {
+            let cty = subst_ty(
+              subst_ty(matched_field_tys[fi], subst),
+              g.cur_type_subst,
+            )
+            if ty_has_unresolved(cty) { arg_tys[fi] } else { cty }
+          } else {
+            arg_tys[fi]
+          }
+          let coerced = qbe_coerce_val(g, qval(arg_vals[fi], arg_tys[fi]), store_ty)
+          lslots.push(qbe_as_l(g, qval(coerced, store_ty)))
+          fi = fi + 1
         }
-        let coerced = qbe_coerce_val(g, qval(arg_vals[fi], arg_tys[fi]), store_ty)
-        qbe_store_heap_slot(g, coerced, p, store_ty)
-        fi = fi + 1
+        qbe_emit_wasm_box_call(g, obj, 5, drop_sym, lslots)
+      } else {
+        qbe_emit(
+          g,
+          obj +
+          " =l call $pion_alloc_uninit(w " +
+          payload_sz.to_string() +
+          ", w 5, l " +
+          drop_sym +
+          ")",
+        )
+        if !layout.is_niche {
+          qbe_emit(g, "storel " + tag.to_string() + ", " + obj)
+        }
+        let mut fi = 0
+        while fi < arg_vals.length() {
+          let off = layout.payload_offset + fi * 8
+          let p = if off == 0 {
+            obj
+          } else {
+            let pt = qbe_tmp(g)
+            qbe_emit(g, pt + " =l add " + obj + ", " + off.to_string())
+            pt
+          }
+          let store_ty = if fi < matched_field_tys.length() {
+            let cty = subst_ty(
+              subst_ty(matched_field_tys[fi], subst),
+              g.cur_type_subst,
+            )
+            if ty_has_unresolved(cty) { arg_tys[fi] } else { cty }
+          } else {
+            arg_tys[fi]
+          }
+          let coerced = qbe_coerce_val(g, qval(arg_vals[fi], arg_tys[fi]), store_ty)
+          qbe_store_heap_slot(g, coerced, p, store_ty)
+          fi = fi + 1
+        }
       }
       let targs : Array[Ty] = []
       let mut ti = 0
@@ -38857,46 +38968,115 @@ fn qbe_emit_closure_obj(
     } else {
       qbe_register_slot_drop(g, drop_slots)
     }
-    qbe_emit(
-      g,
-      env_obj +
-      " =l call $pion_alloc_uninit(w " +
-      (n_slots * 8).to_string() +
-      ", w 6, l " +
-      drop_sym +
-      ")",
-    )
-    qbe_emit(g, "storel " + fn_sym + ", " + env_obj)
-    ki = 0
-    while ki < cap_locals.length() {
-      let loc = cap_locals[ki]
-      let v = if loc.is_cell {
-        let cell_p = qbe_tmp(g)
-        qbe_emit(g, cell_p + " =l loadl " + loc.slot)
-        qbe_emit(g, "call $pion_rc_inc(l " + cell_p + ")")
-        cell_p
-      } else {
-        let dv = qbe_load_local_slot(g, loc.slot, loc.ty)
-        let lv = qbe_as_l(g, qval(dv, loc.ty))
-        if is_spawn {
-          qbe_emit_deep_freeze(g, lv, loc.ty)
+    if g.target_wasm &&
+      !is_spawn &&
+      cap_tparams.length() == 0 &&
+      !has_tparam_cap &&
+      cap_locals.length() >= 1 &&
+      cap_locals.length() <= 4 {
+      let cap_vals : Array[String] = []
+      let mut rc_mask = 0
+      ki = 0
+      while ki < cap_locals.length() {
+        let loc = cap_locals[ki]
+        if loc.is_cell {
+          let cell_p = qbe_tmp(g)
+          qbe_emit(g, cell_p + " =l loadl " + loc.slot)
+          cap_vals.push(cell_p)
+          rc_mask = rc_mask | (1 << ki)
+        } else {
+          let dv = qbe_load_local_slot(g, loc.slot, loc.ty)
+          let lv = qbe_as_l(g, qval(dv, loc.ty))
+          cap_vals.push(lv)
+          let cty = subst_ty(loc.ty, g.cur_type_subst)
+          if lv != "0" &&
+            !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(lv)) &&
+            qbe_is_obj_ty(g, cty) {
+            rc_mask = rc_mask | (1 << ki)
+          }
         }
-        qbe_rc_inc(g, lv, loc.ty)
-        lv
+        ki = ki + 1
       }
-      let off = (ki + 1) * 8
-      let p = qbe_tmp(g)
-      qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
-      qbe_emit(g, "storel " + v + ", " + p)
-      ki = ki + 1
-    }
-    tpi = 0
-    while tpi < cap_tparams.length() {
-      let off = (1 + cap_locals.length() + tpi) * 8
-      let p = qbe_tmp(g)
-      qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
-      qbe_emit(g, "storel %tp_" + cap_tparams[tpi] + ", " + p)
-      tpi = tpi + 1
+      let nc = cap_vals.length()
+      if rc_mask == 0 && nc <= 3 {
+        let lslots : Array[String] = [fn_sym]
+        let mut si = 0
+        while si < nc {
+          lslots.push(cap_vals[si])
+          si = si + 1
+        }
+        qbe_emit_wasm_box_call(g, env_obj, 6, drop_sym, lslots)
+      } else if nc == 1 {
+        g.need_w_clo1 = true
+        let hsym = qbe_wasm_helper_sym(g, "w_clo1")
+        qbe_emit(
+          g,
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_sym + ")",
+        )
+      } else if nc == 2 {
+        g.need_w_clo2 = true
+        let hsym = qbe_wasm_helper_sym(g, "w_clo2")
+        qbe_emit(
+          g,
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+        )
+      } else if nc == 3 {
+        g.need_w_clo3 = true
+        let hsym = qbe_wasm_helper_sym(g, "w_clo3")
+        qbe_emit(
+          g,
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+        )
+      } else {
+        g.need_w_clo4 = true
+        let hsym = qbe_wasm_helper_sym(g, "w_clo4")
+        qbe_emit(
+          g,
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+        )
+      }
+    } else {
+      qbe_emit(
+        g,
+        env_obj +
+        " =l call $pion_alloc_uninit(w " +
+        (n_slots * 8).to_string() +
+        ", w 6, l " +
+        drop_sym +
+        ")",
+      )
+      qbe_emit(g, "storel " + fn_sym + ", " + env_obj)
+      ki = 0
+      while ki < cap_locals.length() {
+        let loc = cap_locals[ki]
+        let v = if loc.is_cell {
+          let cell_p = qbe_tmp(g)
+          qbe_emit(g, cell_p + " =l loadl " + loc.slot)
+          qbe_emit(g, "call $pion_rc_inc(l " + cell_p + ")")
+          cell_p
+        } else {
+          let dv = qbe_load_local_slot(g, loc.slot, loc.ty)
+          let lv = qbe_as_l(g, qval(dv, loc.ty))
+          if is_spawn {
+            qbe_emit_deep_freeze(g, lv, loc.ty)
+          }
+          qbe_rc_inc(g, lv, loc.ty)
+          lv
+        }
+        let off = (ki + 1) * 8
+        let p = qbe_tmp(g)
+        qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
+        qbe_emit(g, "storel " + v + ", " + p)
+        ki = ki + 1
+      }
+      tpi = 0
+      while tpi < cap_tparams.length() {
+        let off = (1 + cap_locals.length() + tpi) * 8
+        let p = qbe_tmp(g)
+        qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
+        qbe_emit(g, "storel %tp_" + cap_tparams[tpi] + ", " + p)
+        tpi = tpi + 1
+      }
     }
   }
 
@@ -55284,37 +55464,59 @@ fn qbe_emit_expr_inner(
             }
           }
           let obj = qbe_tmp(g)
-          let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
-          qbe_emit(
-            g,
-            obj +
-            " =l call " +
-            alloc_fn +
-            "(w " +
-            payload_sz.to_string() +
-            ", w 4, l " +
-            drop_sym +
-            ")",
-          )
-          let mut k = 0
-          while k < n_fields {
-            let p = qbe_tmp(g)
-            qbe_emit(g, p + " =l add " + obj + ", " + (k * 8).to_string())
-            let concrete_ty = subst_ty(
-              subst_ty(sinfo.field_tys[k], subst),
-              g.cur_type_subst,
-            )
-            let store_ty = if ty_has_unresolved(concrete_ty) {
-              slot_tys[k]
-            } else {
-              concrete_ty
+          if g.target_wasm &&
+            (n_fields == 2 || n_fields == 3 || n_fields == 4) &&
+            deferred_rc_slots.length() == 0 {
+            let lslots : Array[String] = []
+            let mut k = 0
+            while k < n_fields {
+              let concrete_ty = subst_ty(
+                subst_ty(sinfo.field_tys[k], subst),
+                g.cur_type_subst,
+              )
+              let store_ty = if ty_has_unresolved(concrete_ty) {
+                slot_tys[k]
+              } else {
+                concrete_ty
+              }
+              let coerced = qbe_coerce_val(g, qval(slot_vals[k], slot_tys[k]), store_ty)
+              lslots.push(qbe_as_l(g, qval(coerced, store_ty)))
+              k = k + 1
             }
-            let coerced = qbe_coerce_val(g, qval(slot_vals[k], slot_tys[k]), store_ty)
-            qbe_store_heap_slot(g, coerced, p, store_ty)
-            k = k + 1
-          }
-          if deferred_rc_slots.length() > 0 {
-            qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_rc_slots, slot_vals, slot_tys)
+            qbe_emit_wasm_box_call(g, obj, 4, drop_sym, lslots)
+          } else {
+            let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
+            qbe_emit(
+              g,
+              obj +
+              " =l call " +
+              alloc_fn +
+              "(w " +
+              payload_sz.to_string() +
+              ", w 4, l " +
+              drop_sym +
+              ")",
+            )
+            let mut k = 0
+            while k < n_fields {
+              let p = qbe_tmp(g)
+              qbe_emit(g, p + " =l add " + obj + ", " + (k * 8).to_string())
+              let concrete_ty = subst_ty(
+                subst_ty(sinfo.field_tys[k], subst),
+                g.cur_type_subst,
+              )
+              let store_ty = if ty_has_unresolved(concrete_ty) {
+                slot_tys[k]
+              } else {
+                concrete_ty
+              }
+              let coerced = qbe_coerce_val(g, qval(slot_vals[k], slot_tys[k]), store_ty)
+              qbe_store_heap_slot(g, coerced, p, store_ty)
+              k = k + 1
+            }
+            if deferred_rc_slots.length() > 0 {
+              qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_rc_slots, slot_vals, slot_tys)
+            }
           }
           let targs : Array[Ty] = []
           let mut ti = 0
@@ -55381,16 +55583,31 @@ fn qbe_emit_expr_inner(
       let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
       let drop_sym = qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
       let obj = qbe_tmp(g)
-      let alloc_fn = if elems.length() > 0 {
-        "$pion_alloc_uninit"
-      } else {
-        "$pion_alloc"
-      }
       if destructure && obj_slots.length() == 0 && tp_names.length() == 0 {
         // The only consumer loads scalar fields immediately. No header is observed.
         g.fn_allocs.write_string("    " + obj + " =l alloc8 " + sz.to_string() + "\n")
         g.immortal_regs.set(obj, true)
+        i = 0
+        while i < vals.length() {
+          let p = qbe_tmp(g)
+          qbe_emit(g, p + " =l add " + obj + ", " + (i * 8).to_string())
+          qbe_store_heap_slot(g, vals[i], p, tys[i])
+          i = i + 1
+        }
+      } else if g.target_wasm && (vals.length() == 2 || vals.length() == 3 || vals.length() == 4) {
+        let lslots : Array[String] = []
+        i = 0
+        while i < vals.length() {
+          lslots.push(qbe_as_l(g, qval(vals[i], tys[i])))
+          i = i + 1
+        }
+        qbe_emit_wasm_box_call(g, obj, 4, drop_sym, lslots)
       } else {
+        let alloc_fn = if elems.length() > 0 {
+          "$pion_alloc_uninit"
+        } else {
+          "$pion_alloc"
+        }
         qbe_emit(
           g,
           obj +
@@ -55402,13 +55619,13 @@ fn qbe_emit_expr_inner(
           drop_sym +
           ")",
         )
-      }
-      i = 0
-      while i < vals.length() {
-        let p = qbe_tmp(g)
-        qbe_emit(g, p + " =l add " + obj + ", " + (i * 8).to_string())
-        qbe_store_heap_slot(g, vals[i], p, tys[i])
-        i = i + 1
+        i = 0
+        while i < vals.length() {
+          let p = qbe_tmp(g)
+          qbe_emit(g, p + " =l add " + obj + ", " + (i * 8).to_string())
+          qbe_store_heap_slot(g, vals[i], p, tys[i])
+          i = i + 1
+        }
       }
       qval(obj, TTuple(tys))
     }
@@ -71131,6 +71348,154 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
       "@fdone\n    %doff =l shl %i, 3\n    %ap =l add %dp, %doff\n    storel %obj, %ap\n" +
       "    %in =l add %i, 1\n    storel %in, %is\n    jmp @cond\n" +
       "@done\n    storel %n, %arr\n    ret %arr\n}\n\n",
+    )
+  }
+  if g.need_w_box2 {
+    let hsym = qbe_wasm_helper_sym(g, "w_box2")
+    qbe_record_sym(g, hsym, "w_box2", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(w %tag, l %drop, l %v0, l %v1) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 16, w %tag, l %drop)\n" +
+      "    storel %v0, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %v1, %p1\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_box3 {
+    let hsym = qbe_wasm_helper_sym(g, "w_box3")
+    qbe_record_sym(g, hsym, "w_box3", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(w %tag, l %drop, l %v0, l %v1, l %v2) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 24, w %tag, l %drop)\n" +
+      "    storel %v0, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %v1, %p1\n" +
+      "    %p2 =l add %p, 16\n" +
+      "    storel %v2, %p2\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_box4 {
+    let hsym = qbe_wasm_helper_sym(g, "w_box4")
+    qbe_record_sym(g, hsym, "w_box4", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(w %tag, l %drop, l %v0, l %v1, l %v2, l %v3) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 32, w %tag, l %drop)\n" +
+      "    storel %v0, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %v1, %p1\n" +
+      "    %p2 =l add %p, 16\n" +
+      "    storel %v2, %p2\n" +
+      "    %p3 =l add %p, 24\n" +
+      "    storel %v3, %p3\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_clo1 {
+    let hsym = qbe_wasm_helper_sym(g, "w_clo1")
+    qbe_record_sym(g, hsym, "w_clo1", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %fn, l %c0, l %drop) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 16, w 6, l %drop)\n" +
+      "    storel %fn, %p\n" +
+      "    call $pion_rc_inc(l %c0)\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %c0, %p1\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_clo2 {
+    let hsym = qbe_wasm_helper_sym(g, "w_clo2")
+    qbe_record_sym(g, hsym, "w_clo2", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %fn, l %c0, l %c1, l %drop, w %mask) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 24, w 6, l %drop)\n" +
+      "    storel %fn, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %c0, %p1\n" +
+      "    %p2 =l add %p, 16\n" +
+      "    storel %c1, %p2\n" +
+      "    %b0 =w and %mask, 1\n" +
+      "    jnz %b0, @i0, @c1\n" +
+      "@i0\n" +
+      "    call $pion_rc_inc(l %c0)\n" +
+      "@c1\n" +
+      "    %b1 =w and %mask, 2\n" +
+      "    jnz %b1, @i1, @done\n" +
+      "@i1\n" +
+      "    call $pion_rc_inc(l %c1)\n" +
+      "@done\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_clo3 {
+    let hsym = qbe_wasm_helper_sym(g, "w_clo3")
+    qbe_record_sym(g, hsym, "w_clo3", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %fn, l %c0, l %c1, l %c2, l %drop, w %mask) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 32, w 6, l %drop)\n" +
+      "    storel %fn, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %c0, %p1\n" +
+      "    %p2 =l add %p, 16\n" +
+      "    storel %c1, %p2\n" +
+      "    %p3 =l add %p, 24\n" +
+      "    storel %c2, %p3\n" +
+      "    %b0 =w and %mask, 1\n" +
+      "    jnz %b0, @i0, @c1\n" +
+      "@i0\n" +
+      "    call $pion_rc_inc(l %c0)\n" +
+      "@c1\n" +
+      "    %b1 =w and %mask, 2\n" +
+      "    jnz %b1, @i1, @c2\n" +
+      "@i1\n" +
+      "    call $pion_rc_inc(l %c1)\n" +
+      "@c2\n" +
+      "    %b2 =w and %mask, 4\n" +
+      "    jnz %b2, @i2, @done\n" +
+      "@i2\n" +
+      "    call $pion_rc_inc(l %c2)\n" +
+      "@done\n" +
+      "    ret %p\n}\n\n",
+    )
+  }
+  if g.need_w_clo4 {
+    let hsym = qbe_wasm_helper_sym(g, "w_clo4")
+    qbe_record_sym(g, hsym, "w_clo4", "helper", "", 0)
+    out.write_string(
+      "function l " + hsym + "(l %fn, l %c0, l %c1, l %c2, l %c3, l %drop, w %mask) {\n@start\n" +
+      "    %p =l call $pion_alloc_uninit(w 40, w 6, l %drop)\n" +
+      "    storel %fn, %p\n" +
+      "    %p1 =l add %p, 8\n" +
+      "    storel %c0, %p1\n" +
+      "    %p2 =l add %p, 16\n" +
+      "    storel %c1, %p2\n" +
+      "    %p3 =l add %p, 24\n" +
+      "    storel %c2, %p3\n" +
+      "    %p4 =l add %p, 32\n" +
+      "    storel %c3, %p4\n" +
+      "    %b0 =w and %mask, 1\n" +
+      "    jnz %b0, @i0, @c1\n" +
+      "@i0\n" +
+      "    call $pion_rc_inc(l %c0)\n" +
+      "@c1\n" +
+      "    %b1 =w and %mask, 2\n" +
+      "    jnz %b1, @i1, @c2\n" +
+      "@i1\n" +
+      "    call $pion_rc_inc(l %c1)\n" +
+      "@c2\n" +
+      "    %b2 =w and %mask, 4\n" +
+      "    jnz %b2, @i2, @c3\n" +
+      "@i2\n" +
+      "    call $pion_rc_inc(l %c2)\n" +
+      "@c3\n" +
+      "    %b3 =w and %mask, 8\n" +
+      "    jnz %b3, @i3, @done\n" +
+      "@i3\n" +
+      "    call $pion_rc_inc(l %c3)\n" +
+      "@done\n" +
+      "    ret %p\n}\n\n",
     )
   }
   let mut ti = 0
