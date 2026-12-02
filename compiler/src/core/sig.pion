@@ -10099,9 +10099,23 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       let mut i = 0
       while i < arms.length() {
         let arm = arms[i]
+        let mut grp_end = i + 1
+        while grp_end < arms.length() &&
+        arm.span.file == arms[grp_end].span.file &&
+        arm.span.line == arms[grp_end].span.line &&
+        arm.span.col == arms[grp_end].span.col {
+          grp_end = grp_end + 1
+        }
         sb.write_string("  ")
         stub_write_loc(sb, loc, arm.span)
-        stub_write_pat(sb, arm.pat)
+        let mut gi = i
+        while gi < grp_end {
+          if gi > i {
+            sb.write_string(" | ")
+          }
+          stub_write_pat(sb, arms[gi].pat)
+          gi = gi + 1
+        }
         match arm.guard_expr {
           Some(ge) => {
             sb.write_string(" if ")
@@ -10112,7 +10126,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
         sb.write_string(" => ")
         stub_write_expr_loc(sb, loc, arm.body)
         sb.write_string("\n")
-        i = i + 1
+        i = grp_end
       }
       sb.write_string("}")
     }
@@ -11176,6 +11190,353 @@ fn pkg_non_generic_fn_count(pkg : Package) -> Int {
 }
 
 ///|
+fn stub_is_ident_start(ch : Int) -> Bool {
+  (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+///|
+fn stub_is_ident_cont(ch : Int) -> Bool {
+  stub_is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+///|
+/// Advance past a comment or string/char/raw-string literal starting at `i` in `s`.
+/// Returns the new index if skipped, or `-1` if `s[i]` does not start trivia/literal.
+fn stub_skip_trivia_or_lit(s : String, i : Int) -> Int {
+  let n = s.length()
+  let ch = str_code_at(s, i)
+  // Line comment //...\n
+  if ch == 47 && i + 1 < n && str_code_at(s, i + 1) == 47 {
+    let mut j = i + 2
+    while j < n && str_code_at(s, j) != 10 {
+      j = j + 1
+    }
+    return j
+  }
+  // Block comment /* ... */
+  if ch == 47 && i + 1 < n && str_code_at(s, i + 1) == 42 {
+    let mut j = i + 2
+    while j + 1 < n {
+      if str_code_at(s, j) == 42 && str_code_at(s, j + 1) == 47 {
+        return j + 2
+      }
+      j = j + 1
+    }
+    return n
+  }
+  // Multiline raw string line #|...\n
+  if ch == 35 && i + 1 < n && str_code_at(s, i + 1) == 124 {
+    let mut j = i + 2
+    while j < n && str_code_at(s, j) != 10 {
+      j = j + 1
+    }
+    return j
+  }
+  // Double-quoted string literal or char literal
+  if ch == 34 || ch == 39 {
+    let quote = ch
+    let mut j = i + 1
+    while j < n {
+      let c = str_code_at(s, j)
+      if c == 92 {
+        j = j + 2
+      } else if c == quote {
+        return j + 1
+      } else {
+        j = j + 1
+      }
+    }
+    return n
+  }
+  -1
+}
+
+///|
+/// Collect all `<alias>::` package qualifiers referenced outside comments and literals.
+pub fn stub_collect_referenced_aliases(code : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let n = code.length()
+  let mut i = 0
+  while i < n {
+    let skipped = stub_skip_trivia_or_lit(code, i)
+    if skipped >= 0 {
+      i = skipped
+      continue
+    }
+    let ch = str_code_at(code, i)
+    if stub_is_ident_start(ch) {
+      let mut j = i + 1
+      while j < n && stub_is_ident_cont(str_code_at(code, j)) {
+        j = j + 1
+      }
+      // Exclude member segments preceded by `.` or `::`
+      let mut p = i - 1
+      while p >= 0 && (str_code_at(code, p) == 32 || str_code_at(code, p) == 9) {
+        p = p - 1
+      }
+      let preceded_by_sep = if p >= 0 {
+        let pc = str_code_at(code, p)
+        pc == 46 || (pc == 58 && p >= 1 && str_code_at(code, p - 1) == 58)
+      } else {
+        false
+      }
+      if !preceded_by_sep {
+        let mut k = j
+        while k < n && (str_code_at(code, k) == 32 || str_code_at(code, k) == 9) {
+          k = k + 1
+        }
+        if k + 1 < n && str_code_at(code, k) == 58 && str_code_at(code, k + 1) == 58 {
+          out.set(slice_str(code, i, j), true)
+        }
+      }
+      i = j
+      continue
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Parse leading `import "<path>" as <alias>` header lines emitted by `emit_pion_stub_ex`.
+/// Returns `(paths, has_malformed_import)`.
+pub fn stub_collect_imported_paths(stub_text : String) -> (Array[String], Bool) {
+  let paths : Array[String] = []
+  let n = stub_text.length()
+  let mut i = 0
+  while i < n {
+    while i < n && (str_code_at(stub_text, i) == 10 || str_code_at(stub_text, i) == 13) {
+      i = i + 1
+    }
+    if i >= n {
+      break
+    }
+    let mut line_end = i
+    while line_end < n && str_code_at(stub_text, line_end) != 10 {
+      line_end = line_end + 1
+    }
+    let line = slice_str(stub_text, i, line_end)
+    if !starts_with_str(line, "import \"") {
+      break
+    }
+    let sb = StringBuilder()
+    let mut j = 8
+    let ln = line.length()
+    let mut closed = false
+    while j < ln {
+      let c = str_code_at(line, j)
+      if c == 34 {
+        closed = true
+        break
+      }
+      if c == 92 {
+        if j + 1 >= ln {
+          return (paths, true)
+        }
+        let esc = str_code_at(line, j + 1)
+        if esc == 34 {
+          sb.write_char('"')
+          j = j + 2
+        } else if esc == 92 {
+          sb.write_char('\\')
+          j = j + 2
+        } else if esc == 110 {
+          sb.write_char('\n')
+          j = j + 2
+        } else if esc == 114 {
+          sb.write_char('\r')
+          j = j + 2
+        } else if esc == 116 {
+          sb.write_char('\t')
+          j = j + 2
+        } else {
+          return (paths, true)
+        }
+      } else {
+        sb.write_byte(c.to_byte())
+        j = j + 1
+      }
+    }
+    if !closed {
+      return (paths, true)
+    }
+    paths.push(sb.to_string())
+    i = line_end + 1
+  }
+  (paths, false)
+}
+
+///|
+/// Scan a `fn` parameter list starting at `(` (`start_i`) for any default parameter expression
+/// that could trigger `qbe_params_have_ret_default` (`return`, `?`, or `{...}` block).
+/// Returns `(has_ret_default, next_index_after_rparen)`.
+fn stub_fn_params_have_ret_default(s : String, start_i : Int) -> (Bool, Int) {
+  let n = s.length()
+  let mut i = start_i + 1
+  let mut pdepth = 1
+  let mut in_default = false
+  while i < n && pdepth > 0 {
+    let skipped = stub_skip_trivia_or_lit(s, i)
+    if skipped >= 0 {
+      i = skipped
+      continue
+    }
+    let ch = str_code_at(s, i)
+    if ch == 40 {
+      pdepth = pdepth + 1
+      i = i + 1
+      continue
+    }
+    if ch == 41 {
+      pdepth = pdepth - 1
+      if pdepth == 0 {
+        return (false, i + 1)
+      }
+      i = i + 1
+      continue
+    }
+    if pdepth == 1 && ch == 44 {
+      in_default = false
+      i = i + 1
+      continue
+    }
+    if pdepth == 1 && !in_default && ch == 61 {
+      let next_c = if i + 1 < n { str_code_at(s, i + 1) } else { 0 }
+      let prev_c = if i > 0 { str_code_at(s, i - 1) } else { 0 }
+      if next_c != 61 && next_c != 62 && prev_c != 33 && prev_c != 60 && prev_c != 62 && prev_c != 61 {
+        in_default = true
+        i = i + 1
+        continue
+      }
+    }
+    if in_default {
+      if ch == 63 || ch == 123 {
+        return (true, i + 1)
+      }
+      if stub_is_ident_start(ch) {
+        let mut j = i + 1
+        while j < n && stub_is_ident_cont(str_code_at(s, j)) {
+          j = j + 1
+        }
+        if slice_str(s, i, j) == "return" {
+          return (true, j)
+        }
+        i = j
+        continue
+      }
+    }
+    i = i + 1
+  }
+  (false, i)
+}
+
+///|
+/// Return true if a package's `.pionstub` can exert any global/ambient compiler effect on
+/// downstream packages that do not reference it (empty stub, `#into`, `#export*`, `impl`,
+/// `extern`, or a method/fn with a `return`/`?`-capable default parameter expression).
+pub fn stub_has_global_effect(stub_text : String) -> Bool {
+  let n = stub_text.length()
+  if n == 0 {
+    return true
+  }
+  let mut i = 0
+  let mut bdepth = 0
+  let mut in_trait_block = false
+  while i < n {
+    let skipped = stub_skip_trivia_or_lit(stub_text, i)
+    if skipped >= 0 {
+      i = skipped
+      continue
+    }
+    let ch = str_code_at(stub_text, i)
+    if ch == 123 {
+      bdepth = bdepth + 1
+      i = i + 1
+      continue
+    }
+    if ch == 125 {
+      if bdepth > 0 {
+        bdepth = bdepth - 1
+      }
+      if bdepth == 0 {
+        in_trait_block = false
+      }
+      i = i + 1
+      continue
+    }
+    if bdepth == 0 && ch == 35 {
+      // Attribute #...
+      let mut j = i + 1
+      while j < n && stub_is_ident_cont(str_code_at(stub_text, j)) {
+        j = j + 1
+      }
+      let attr = slice_str(stub_text, i + 1, j)
+      if attr == "into" || starts_with_str(attr, "export") {
+        return true
+      }
+      i = j
+      continue
+    }
+    if (bdepth == 0 || (bdepth == 1 && in_trait_block)) && stub_is_ident_start(ch) {
+      let mut j = i + 1
+      while j < n && stub_is_ident_cont(str_code_at(stub_text, j)) {
+        j = j + 1
+      }
+      let kw = slice_str(stub_text, i, j)
+      if bdepth == 0 {
+        if kw == "impl" || kw == "extern" {
+          return true
+        }
+        if kw == "trait" {
+          in_trait_block = true
+          i = j
+          continue
+        }
+      }
+      if kw == "fn" {
+        // Skip fn name (incl. Receiver::method) and optional [type_params] until `(`
+        let mut k = j
+        let mut br_depth = 0
+        while k < n {
+          let sk = stub_skip_trivia_or_lit(stub_text, k)
+          if sk >= 0 {
+            k = sk
+            continue
+          }
+          let kc = str_code_at(stub_text, k)
+          if kc == 91 {
+            br_depth = br_depth + 1
+            k = k + 1
+          } else if kc == 93 {
+            if br_depth > 0 {
+              br_depth = br_depth - 1
+            }
+            k = k + 1
+          } else if br_depth == 0 && kc == 40 {
+            let (has_rd, after_p) = stub_fn_params_have_ret_default(stub_text, k)
+            if has_rd {
+              return true
+            }
+            k = after_p
+            break
+          } else if br_depth == 0 && (kc == 123 || kc == 10) {
+            break
+          } else {
+            k = k + 1
+          }
+        }
+        i = k
+        continue
+      }
+      i = j
+      continue
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 pub fn emit_pion_stub(pkg : Package) -> String {
   emit_pion_stub_ex(pkg, "", "")
 }
@@ -11194,27 +11555,6 @@ pub fn emit_pion_stub_ex(
   pkg_non_generic_fn_count(pkg) < 4 {
     return ""
   }
-  let sb = StringBuilder()
-  let seen_imports : Map[String, Bool] = Map([])
-  let mut fi = 0
-  while fi < pkg.files.length() {
-    let f = pkg.files[fi]
-    let mut ii = 0
-    while ii < f.imports.length() {
-      let imp = f.imports[ii]
-      let key = imp.path + "\n" + imp.alias_name
-      if !seen_imports.contains(key) {
-        seen_imports.set(key, true)
-        sb.write_string("import ")
-        sb.write_string(json_quote(imp.path))
-        sb.write_string(" as ")
-        sb.write_string(imp.alias_name)
-        sb.write_string("\n")
-      }
-      ii = ii + 1
-    }
-    fi = fi + 1
-  }
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
   let loc = StubLocCtx::{
@@ -11224,11 +11564,38 @@ pub fn emit_pion_stub_ex(
     pkg_cwd: pkg_cwd,
     cur_file: "",
   }
-  fi = 0
+  let body_sb = StringBuilder()
+  let mut fi = 0
   while fi < pkg.files.length() {
-    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
+    body_sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
     fi = fi + 1
   }
+  let body_txt = body_sb.to_string()
+  let ref_aliases = stub_collect_referenced_aliases(body_txt)
+  let sb = StringBuilder()
+  let seen_imports : Map[String, Bool] = Map([])
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      if ref_aliases.contains(imp.alias_name) {
+        let key = imp.path + "\n" + imp.alias_name
+        if !seen_imports.contains(key) {
+          seen_imports.set(key, true)
+          sb.write_string("import ")
+          sb.write_string(json_quote(imp.path))
+          sb.write_string(" as ")
+          sb.write_string(imp.alias_name)
+          sb.write_string("\n")
+        }
+      }
+      ii = ii + 1
+    }
+    fi = fi + 1
+  }
+  sb.write_string(body_txt)
   let stub_txt = sb.to_string()
   if stub_txt.length() > 0 {
     let pr = parse_source(pkg.name + ".pionstub", stub_txt)

@@ -10558,33 +10558,326 @@ fn drv_link_objects_to(
 }
 
 ///|
-fn drv_effective_sig_hash(
+struct DrvEncapState {
+  nodes : Array[PkgNodeInput]
+  topo_order : Array[Int]
+  trans_dep_topo : Array[Array[Int]]
+  name_to_topo : Map[String, Int]
+  self_global : Array[Bool]
+  pub_exports : Array[Array[Int]]
+  eff_dep_topo : Array[Array[Int]]
+}
+
+///|
+fn drv_encap_new(
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  trans_dep_topo : Array[Array[Int]],
+  name_to_topo : Map[String, Int],
+) -> DrvEncapState {
+  let n = topo_order.length()
+  let self_global : Array[Bool] = []
+  let pub_exports : Array[Array[Int]] = []
+  let eff_dep_topo : Array[Array[Int]] = []
+  let mut i = 0
+  while i < n {
+    self_global.push(false)
+    pub_exports.push([])
+    eff_dep_topo.push([])
+    i = i + 1
+  }
+  DrvEncapState::{
+    nodes: nodes,
+    topo_order: topo_order,
+    trans_dep_topo: trans_dep_topo,
+    name_to_topo: name_to_topo,
+    self_global: self_global,
+    pub_exports: pub_exports,
+    eff_dep_topo: eff_dep_topo,
+  }
+}
+
+///|
+fn drv_encap_is_lower_hex(ch : Int) -> Bool {
+  (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)
+}
+
+///|
+fn drv_encap_strip_canon_hash(s : String) -> String {
+  let n = s.length()
+  if n <= 10 {
+    return s
+  }
+  if str_code_at(s, n - 10) != 95 || str_code_at(s, n - 9) != 95 {
+    return s
+  }
+  let mut i = n - 8
+  while i < n {
+    if !drv_encap_is_lower_hex(str_code_at(s, i)) {
+      return s
+    }
+    i = i + 1
+  }
+  slice_str(s, 0, n - 10)
+}
+
+///|
+fn drv_encap_add_closure(
+  st : DrvEncapState,
+  seen : Map[Int, Bool],
+  u : Int,
+) -> Unit {
+  if seen.contains(u) {
+    return
+  }
+  seen.set(u, true)
+  let pe = st.pub_exports[u]
+  let mut i = 0
+  while i < pe.length() {
+    let v = pe[i]
+    if !seen.contains(v) {
+      seen.set(v, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Record a completed package's public-encapsulation exports and global-effect flag from
+/// `(sig_text, stub_text)` and return its sound effective signature hash.
+/// Direct dependencies that are neither referenced by `.pionsig`/`.pionstub` nor transitively
+/// carrying global effects (`#into`, `impl`, `extern`, `ret_default`, empty stub) are cut off
+/// so private-dependency signature edits do not cascade past encapsulating library boundaries.
+fn drv_encap_record(
+  st : DrvEncapState,
+  idx : Int,
   sig_text : String,
-  node : PkgNodeInput,
+  stub_text : String,
   sig_hashes : Map[String, String],
 ) -> String {
+  let node = st.nodes[st.topo_order[idx]]
+  let exp_set : Map[Int, Bool] = Map([])
+  let mut is_global = false
+  if stub_text.length() == 0 {
+    is_global = true
+    let all_u = st.trans_dep_topo[idx]
+    let mut ai = 0
+    while ai < all_u.length() {
+      exp_set.set(all_u[ai], true)
+      ai = ai + 1
+    }
+    st.self_global[idx] = true
+    st.pub_exports[idx] = all_u
+  } else {
+    is_global = stub_has_global_effect(stub_text)
+    st.self_global[idx] = is_global
+    let ref_aliases = stub_collect_referenced_aliases(stub_text)
+    let sig_aliases = stub_collect_referenced_aliases(sig_text)
+    let (imp_paths, imp_bad) = stub_collect_imported_paths(stub_text)
+    let imp_path_set : Map[String, Bool] = Map([])
+    let direct_match_set : Map[String, Bool] = Map([])
+    let mut di = 0
+    while di < node.deps.length() {
+      direct_match_set.set(node.deps[di], true)
+      if di < node.dep_aliases.length() {
+        direct_match_set.set(node.dep_aliases[di], true)
+      }
+      di = di + 1
+    }
+    let mut force_all_direct = imp_bad
+    let mut pi = 0
+    while pi < imp_paths.length() {
+      let p = imp_paths[pi]
+      imp_path_set.set(p, true)
+      if !direct_match_set.contains(p) {
+        force_all_direct = true
+      }
+      pi = pi + 1
+    }
+    di = 0
+    while di < node.deps.length() {
+      let cn = node.deps[di]
+      let al = if di < node.dep_aliases.length() { node.dep_aliases[di] } else { cn }
+      match st.name_to_topo.get(cn) {
+        Some(didx) => {
+          let exposed = force_all_direct ||
+            ref_aliases.contains(al) ||
+            ref_aliases.contains(cn) ||
+            sig_aliases.contains(al) ||
+            sig_aliases.contains(cn) ||
+            imp_path_set.contains(al) ||
+            imp_path_set.contains(cn)
+          if exposed {
+            drv_encap_add_closure(st, exp_set, didx)
+          } else {
+            if st.self_global[didx] {
+              drv_encap_add_closure(st, exp_set, didx)
+            }
+            let dpe = st.pub_exports[didx]
+            let mut ui = 0
+            while ui < dpe.length() {
+              let u = dpe[ui]
+              if st.self_global[u] {
+                drv_encap_add_closure(st, exp_set, u)
+              }
+              ui = ui + 1
+            }
+          }
+        }
+        None => ()
+      }
+      di = di + 1
+    }
+    let ordered : Array[Int] = []
+    let all_u = st.trans_dep_topo[idx]
+    let mut ai = 0
+    while ai < all_u.length() {
+      let u = all_u[ai]
+      if exp_set.contains(u) {
+        ordered.push(u)
+      }
+      ai = ai + 1
+    }
+    st.pub_exports[idx] = ordered
+  }
+
   let sb = StringBuilder()
-  sb.write_string("esig-v1|")
+  sb.write_string("esig-v2|")
   sb.write_string(sha256_hex(sig_text))
-  let pairs : Array[String] = []
-  let mut i = 0
-  while i < node.dep_aliases.length() && i < node.deps.length() {
-    let target = node.deps[i]
-    let dep_h = match sig_hashes.get(target) {
+  sb.write_string(if is_global { "|g:1" } else { "|g:0" })
+  let pe = st.pub_exports[idx]
+  let mut ei = 0
+  while ei < pe.length() {
+    let uname = st.nodes[st.topo_order[pe[ei]]].name
+    let uh = match sig_hashes.get(uname) {
       Some(h) => h
       None => ""
     }
-    pairs.push(node.dep_aliases[i] + "=" + target + ":" + dep_h)
-    i = i + 1
+    sb.write_string("|p:")
+    sb.write_string(uname)
+    sb.write_string("=")
+    sb.write_string(uh)
+    ei = ei + 1
+  }
+  let pairs : Array[String] = []
+  let mut di = 0
+  while di < node.dep_aliases.length() && di < node.deps.length() {
+    let target = node.deps[di]
+    let include_dep = match st.name_to_topo.get(target) {
+      Some(didx) => exp_set.contains(didx)
+      None => true
+    }
+    if include_dep {
+      let dep_h = match sig_hashes.get(target) {
+        Some(h) => h
+        None => ""
+      }
+      pairs.push(node.dep_aliases[di] + "=" + target + ":" + dep_h)
+    }
+    di = di + 1
   }
   drv_sort_strings(pairs)
-  i = 0
-  while i < pairs.length() {
+  di = 0
+  while di < pairs.length() {
     sb.write_string("|")
-    sb.write_string(pairs[i])
-    i = i + 1
+    sb.write_string(pairs[di])
+    di = di + 1
   }
   sha256_hex(sb.to_string())
+}
+
+///|
+/// Compute the sound effective upstream dependency closure for `idx` (in ascending topo order):
+/// direct deps + their upward-closed `pub_exports` + any transitive dep whose stripped base
+/// name collides in `tc_build_canon_display_map`.
+fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
+  let node = st.nodes[st.topo_order[idx]]
+  let need_set : Map[Int, Bool] = Map([])
+  let mut di = 0
+  while di < node.deps.length() {
+    match st.name_to_topo.get(node.deps[di]) {
+      Some(didx) => drv_encap_add_closure(st, need_set, didx)
+      None => ()
+    }
+    di = di + 1
+  }
+  let all_u = st.trans_dep_topo[idx]
+  if all_u.length() > 1 {
+    let base_counts : Map[String, Int] = Map([])
+    let mut ai = 0
+    while ai < all_u.length() {
+      let base = drv_encap_strip_canon_hash(st.nodes[st.topo_order[all_u[ai]]].name)
+      let prev = match base_counts.get(base) {
+        Some(c) => c
+        None => 0
+      }
+      base_counts.set(base, prev + 1)
+      ai = ai + 1
+    }
+    ai = 0
+    while ai < all_u.length() {
+      let u = all_u[ai]
+      let base = drv_encap_strip_canon_hash(st.nodes[st.topo_order[u]].name)
+      match base_counts.get(base) {
+        Some(c) =>
+          if c >= 2 {
+            drv_encap_add_closure(st, need_set, u)
+          }
+        None => ()
+      }
+      ai = ai + 1
+    }
+  }
+  let eff : Array[Int] = []
+  let mut ai = 0
+  while ai < all_u.length() {
+    let u = all_u[ai]
+    if need_set.contains(u) {
+      eff.push(u)
+    }
+    ai = ai + 1
+  }
+  st.eff_dep_topo[idx] = eff
+  eff
+}
+
+///|
+fn drv_encap_can_prune_imports_in_proc(
+  eff_deps : Array[Int],
+  was_preexisting_hit : Array[Bool],
+  stub_paths : Array[String],
+  loaded_imported : Array[Option[ImportedPkg]],
+) -> Bool {
+  let mut i = 0
+  while i < eff_deps.length() {
+    let u = eff_deps[i]
+    let ready = match loaded_imported[u] {
+      Some(_) => true
+      None => was_preexisting_hit[u] && stub_paths[u].length() > 0
+    }
+    if !ready {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_encap_can_prune_imports_worker(
+  eff_deps : Array[Int],
+  was_preexisting_hit : Array[Bool],
+  stub_paths : Array[String],
+) -> Bool {
+  let mut i = 0
+  while i < eff_deps.length() {
+    let u = eff_deps[i]
+    if !was_preexisting_hit[u] || stub_paths[u].length() == 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 ///|
@@ -12118,6 +12411,7 @@ fn drv_ws_run_dag_ex(
 
   let sig_hashes : Map[String, String] = Map([])
   let stub_hashes : Map[String, String] = Map([])
+  let encap = drv_encap_new(nodes, topo_order, trans_dep_topo, name_to_topo)
   let stub_paths : Array[String] = []
   let was_preexisting_hit : Array[Bool] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
@@ -12371,10 +12665,10 @@ fn drv_ws_run_dag_ex(
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
     let upstream_sigs : Array[String] = []
-    let t_names = trans_dep_names[idx]
+    let eff_deps = drv_encap_eff_deps(encap, idx)
     let mut u = 0
-    while u < t_names.length() {
-      let un = t_names[u]
+    while u < eff_deps.length() {
+      let un = nodes[topo_order[eff_deps[u]]].name
       let sh = match sig_hashes.get(un) {
         Some(h) => h
         None => ""
@@ -12387,8 +12681,8 @@ fn drv_ws_run_dag_ex(
       u = u + 1
     }
     drv_append_dep_alias_sigs(upstream_sigs, node)
+    let t_topo_names = trans.topo_names[idx]
     let target_key = if is_wasm {
-      let t_topo_names = trans.topo_names[idx]
       if is_entry {
         "wasm32_entry:" + drv_join_comma(t_topo_names)
       } else if t_topo_names.length() > 0 {
@@ -12397,6 +12691,9 @@ fn drv_ws_run_dag_ex(
         "wasm32"
       }
     } else {
+      if t_topo_names.length() > 0 {
+        upstream_sigs.push("init_deps:" + drv_join_comma(t_topo_names))
+      }
       if is_entry {
         if no_main {
           upstream_sigs.push("__pion_entry__:no_main")
@@ -12500,7 +12797,10 @@ fn drv_ws_run_dag_ex(
           drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path]) {
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
-              sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+              sig_hashes.set(
+                node.name,
+                drv_encap_record(encap, idx, sig_text, stub_text, sig_hashes),
+              )
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
               was_preexisting_hit[idx] = true
@@ -12628,11 +12928,22 @@ fn drv_ws_run_dag_ex(
     let ssa_path = pkg_ssa_paths[idx]
     let sig_path = pkg_sig_paths[idx]
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    let eff_deps = encap.eff_dep_topo[idx]
+    let import_topo = if drv_encap_can_prune_imports_in_proc(
+      eff_deps,
+      was_preexisting_hit,
+      stub_paths,
+      loaded_imported,
+    ) {
+      encap.eff_dep_topo
+    } else {
+      trans_dep_topo
+    }
     let k_imports = drv_ensure_ws_imports_mode(
       world,
       nodes,
       topo_order,
-      trans_dep_topo,
+      import_topo,
       stub_paths,
       was_preexisting_hit,
       loaded_imported,
@@ -12660,8 +12971,11 @@ fn drv_ws_run_dag_ex(
     cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     cr.tc.pkg_cwd = pkg_cwd
     let pionsig = emit_pionsig(cr.pkg)
-    sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
     let pionstub = emit_pion_stub_ex(cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd)
+    sig_hashes.set(
+      node.name,
+      drv_encap_record(encap, idx, pionsig, pionstub, sig_hashes),
+    )
     stub_hashes.set(node.name, drv_stub_hash(pionstub, node))
     if !stub_first || pionstub.length() == 0 {
       loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
@@ -12943,7 +13257,7 @@ fn drv_ws_run_dag_ex(
                     (if ssa_sz > 0L { ssa_sz } else { 0L })
                   sig_hashes.set(
                     node.name,
-                    drv_effective_sig_hash(sig_text, node, sig_hashes),
+                    drv_encap_record(encap, idx, sig_text, stub_text, sig_hashes),
                   )
                   stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
                   stub_paths[idx] = stub_path
@@ -12959,7 +13273,7 @@ fn drv_ws_run_dag_ex(
             } else {
               sig_hashes.set(
                 node.name,
-                drv_effective_sig_hash(sig_text, node, sig_hashes),
+                drv_encap_record(encap, idx, sig_text, stub_text, sig_hashes),
               )
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
@@ -13347,6 +13661,15 @@ fn drv_ws_run_dag_ex(
       } else {
         ""
       }
+      let spec_dep_topo = if drv_encap_can_prune_imports_worker(
+        encap.eff_dep_topo[idx],
+        was_preexisting_hit,
+        stub_paths,
+      ) {
+        encap.eff_dep_topo
+      } else {
+        trans_dep_topo
+      }
       match drv_ws_write_pkg_spec(
         world,
         stage_dir,
@@ -13366,7 +13689,7 @@ fn drv_ws_run_dag_ex(
         ssa_path,
         nodes,
         topo_order,
-        trans_dep_topo,
+        spec_dep_topo,
         trans.topo_names[idx],
         stub_paths,
         was_preexisting_hit,
@@ -24722,6 +25045,7 @@ fn drv_ws_diagnostics_cached_ex(
   }
 
   let sig_hashes : Map[String, String] = Map([])
+  let encap = drv_encap_new(nodes, topo.order, trans_dep_topo, name_to_topo)
   let pin = drv_cas_pin_open(world, cache_dir)
   let new_keys : Array[String] = []
   let new_sizes : Array[Int64] = []
@@ -24753,10 +25077,10 @@ fn drv_ws_diagnostics_cached_ex(
   let compute_check_key = fn(idx : Int) -> String {
     let node = nodes[topo.order[idx]]
     let upstream_sigs : Array[String] = []
-    let t_names = trans_dep_names[idx]
+    let eff_deps = drv_encap_eff_deps(encap, idx)
     let mut u = 0
-    while u < t_names.length() {
-      let un = t_names[u]
+    while u < eff_deps.length() {
+      let un = nodes[topo.order[eff_deps[u]]].name
       let sh = match sig_hashes.get(un) {
         Some(h) => h
         None => ""
@@ -24812,9 +25136,12 @@ fn drv_ws_diagnostics_cached_ex(
       let stub_path = cache_dir + "/sig/" + key + ".pionstub"
       let mut cas_hit = false
       if drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
-        match fs_read(world, sig_path) {
-          Ok(sig_text) => {
-            sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+        match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+          (Ok(sig_text), Ok(stub_text)) => {
+            sig_hashes.set(
+              node.name,
+              drv_encap_record(encap, cur, sig_text, stub_text, sig_hashes),
+            )
             stub_paths[cur] = stub_path
             drv_cas_pin_add(pin, key)
             cas_hit = true
@@ -24825,7 +25152,7 @@ fn drv_ws_diagnostics_cached_ex(
               )
             }
           }
-          Err(_) => ()
+          _ => ()
         }
       }
       if cas_hit {
@@ -24948,11 +25275,14 @@ fn drv_ws_diagnostics_cached_ex(
       pkg_has_err[cur] = true
     } else {
       let pionsig = emit_pionsig(cr.pkg)
-      sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
       if !any_dep_err {
         let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
         let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
         let pionstub = emit_pion_stub_ex(cr.pkg, p_root, p_cwd)
+        sig_hashes.set(
+          node.name,
+          drv_encap_record(encap, cur, pionsig, pionstub, sig_hashes),
+        )
         let sig_path = cache_dir + "/sig/" + key + ".pionsig"
         let stub_path = cache_dir + "/sig/" + key + ".pionstub"
         let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
@@ -24964,6 +25294,11 @@ fn drv_ws_diagnostics_cached_ex(
           new_keys.push(key)
           new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
         }
+      } else {
+        sig_hashes.set(
+          node.name,
+          drv_encap_record(encap, cur, pionsig, "", sig_hashes),
+        )
       }
     }
   }
@@ -25729,7 +26064,18 @@ fn drv_ws_diagnostics_cached_ex(
                 if out.stub_size > 0L {
                   stub_bytes[out.k] = out.stub_size
                 }
-                sig_hashes.set(node.name, drv_effective_sig_hash(out.pionsig, node, sig_hashes))
+                let out_stub_text = if out.stub_path.length() > 0 {
+                  match fs_read(world, out.stub_path) {
+                    Ok(t) => t
+                    Err(_) => ""
+                  }
+                } else {
+                  ""
+                }
+                sig_hashes.set(
+                  node.name,
+                  drv_encap_record(encap, out.k, out.pionsig, out_stub_text, sig_hashes),
+                )
                 if out.stub_path.length() > 0 {
                   stub_paths[out.k] = out.stub_path
                   drv_cas_pin_add(pin, out.key)
@@ -27712,7 +28058,14 @@ fn drv_lint_eval(
           pkg_has_err.push(false)
           k = k + 1
         }
+        let name_to_topo : Map[String, Int] = Map([])
+        k = 0
+        while k < n {
+          name_to_topo.set(nodes[topo.order[k]].name, k)
+          k = k + 1
+        }
         let sig_hashes : Map[String, String] = Map([])
+        let encap = drv_encap_new(nodes, topo.order, trans_dep_topo, name_to_topo)
         let err_diags : Array[Diagnostic] = []
         let checked_pkgs : Array[DrvLintCheckedPkg] = []
         let mut total_selected_files = 0
@@ -27743,10 +28096,10 @@ fn drv_lint_eval(
               dpi = dpi + 1
             }
             let upstream_sigs : Array[String] = []
-            let t_names = trans_dep_names[k]
+            let eff_deps = drv_encap_eff_deps(encap, k)
             let mut u = 0
-            while u < t_names.length() {
-              let un = t_names[u]
+            while u < eff_deps.length() {
+              let un = nodes[topo.order[eff_deps[u]]].name
               let sh = match sig_hashes.get(un) {
                 Some(h) => h
                 None => ""
@@ -27768,13 +28121,16 @@ fn drv_lint_eval(
             let stub_path = cache_dir + "/sig/" + key + ".pionstub"
             let mut cas_hit = false
             if !any_dep_err && drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
-              match fs_read(world, sig_path) {
-                Ok(sig_text) => {
-                  sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+              match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+                (Ok(sig_text), Ok(stub_text)) => {
+                  sig_hashes.set(
+                    node.name,
+                    drv_encap_record(encap, k, sig_text, stub_text, sig_hashes),
+                  )
                   stub_paths[k] = stub_path
                   cas_hit = true
                 }
-                Err(_) => ()
+                _ => ()
               }
             }
             if !cas_hit {
@@ -27807,13 +28163,21 @@ fn drv_lint_eval(
                 pkg_has_err[k] = true
               } else {
                 let pionsig = emit_pionsig(cr.pkg)
-                sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
                 if !any_dep_err {
                   let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
                   let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
                   let pionstub = emit_pion_stub_ex(cr.pkg, p_root, p_cwd)
+                  sig_hashes.set(
+                    node.name,
+                    drv_encap_record(encap, k, pionsig, pionstub, sig_hashes),
+                  )
                   let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
                   let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
+                } else {
+                  sig_hashes.set(
+                    node.name,
+                    drv_encap_record(encap, k, pionsig, "", sig_hashes),
+                  )
                 }
               }
             }
@@ -27905,7 +28269,13 @@ fn drv_lint_eval(
               pkg_has_err[k] = true
             } else {
               let pionsig = emit_pionsig(cr_prod.pkg)
-              sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
+              let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
+              let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
+              let pionstub = emit_pion_stub_ex(cr_prod.pkg, p_root, p_cwd)
+              sig_hashes.set(
+                node.name,
+                drv_encap_record(encap, k, pionsig, pionstub, sig_hashes),
+              )
               let raw_test_paths : Array[String] = []
               let raw_test_disk_sources : Array[String] = []
               match drv_append_test_sources_for_snap(
@@ -31714,7 +32084,14 @@ fn drv_ws_prepare_upstream(
     pkg_has_err.push(false)
     k = k + 1
   }
+  let name_to_topo : Map[String, Int] = Map([])
+  k = 0
+  while k < n {
+    name_to_topo.set(nodes[topo.order[k]].name, k)
+    k = k + 1
+  }
   let sig_hashes : Map[String, String] = Map([])
+  let encap = drv_encap_new(nodes, topo.order, trans_dep_topo, name_to_topo)
   let pin = drv_cas_pin_open(world, cache_dir)
   let new_keys : Array[String] = []
   let new_sizes : Array[Int64] = []
@@ -31738,10 +32115,10 @@ fn drv_ws_prepare_upstream(
       di = di + 1
     }
     let upstream_sigs : Array[String] = []
-    let t_names = trans_dep_names[k]
+    let eff_deps = drv_encap_eff_deps(encap, k)
     let mut u = 0
-    while u < t_names.length() {
-      let un = t_names[u]
+    while u < eff_deps.length() {
+      let un = nodes[topo.order[eff_deps[u]]].name
       let sh = match sig_hashes.get(un) {
         Some(h) => h
         None => ""
@@ -31763,9 +32140,12 @@ fn drv_ws_prepare_upstream(
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let mut cas_hit = false
     if !any_dep_err && drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
-      match fs_read(world, sig_path) {
-        Ok(sig_text) => {
-          sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+      match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+        (Ok(sig_text), Ok(stub_text)) => {
+          sig_hashes.set(
+            node.name,
+            drv_encap_record(encap, k, sig_text, stub_text, sig_hashes),
+          )
           stub_paths[k] = stub_path
           drv_cas_pin_add(pin, key)
           cas_hit = true
@@ -31776,7 +32156,7 @@ fn drv_ws_prepare_upstream(
             )
           }
         }
-        Err(_) => ()
+        _ => ()
       }
     }
     if !cas_hit {
@@ -31818,15 +32198,23 @@ fn drv_ws_prepare_upstream(
         pkg_has_err[k] = true
       } else {
         let pionsig = emit_pionsig(cr.pkg)
-        sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
         if !any_dep_err {
           let pionstub = emit_pion_stub_ex(cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd)
+          sig_hashes.set(
+            node.name,
+            drv_encap_record(encap, k, pionsig, pionstub, sig_hashes),
+          )
           let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
           let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
           stub_paths[k] = stub_path
           drv_cas_pin_add(pin, key)
           new_keys.push(key)
           new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
+        } else {
+          sig_hashes.set(
+            node.name,
+            drv_encap_record(encap, k, pionsig, "", sig_hashes),
+          )
         }
       }
     }

@@ -1949,6 +1949,163 @@ if ! cmp -s "$TMP_DIR/d5_ren_cold/app" "$TMP_DIR/d5_ren_warm/app" || [ "$D5_REN_
   echo "FAIL [D.5-empty-stub-rename]: expected tiny/src/new.pion:1: cold='$D5_REN_COLD_PANIC' warm='$D5_REN_WARM_PANIC'" >&2
   exit 1
 fi
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity): OK"
+
+# Contract D.6: Sound cross-package encapsulation early-cutoff (positive + adversarial negative + or-pattern cold==warm parity)
+ENCAP_WS="$TMP_DIR/ws_encap_d6"
+mkdir -p "$ENCAP_WS/core/src" "$ENCAP_WS/core2/src" "$ENCAP_WS/mid/src" "$ENCAP_WS/app/src"
+cat > "$ENCAP_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["core", "core2", "mid", "app"]
+EOF
+cat > "$ENCAP_WS/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$ENCAP_WS/core/src/lib.pion" <<'EOF'
+pub struct Boxed { pub v : Int }
+pub fn f1(x : Int) -> Int { x + 1 }
+pub fn f2(x : Int) -> Int { x + 2 }
+pub fn f3(x : Int) -> Int { x + 3 }
+pub fn f4(x : Int) -> Int { x + 4 }
+pub fn compute(x : Int) -> Int { f1(x) + f2(x) }
+EOF
+cat > "$ENCAP_WS/core2/pion.toml" <<'EOF'
+[package]
+name = "core2"
+version = "0.1.0"
+EOF
+cat > "$ENCAP_WS/core2/src/lib.pion" <<'EOF'
+pub let BONUS : Int = { let a = [40, 2]; a[0] + a[1] }
+pub fn compute(x : Int) -> Int { x + BONUS }
+EOF
+cat > "$ENCAP_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$ENCAP_WS/mid/src/lib.pion" <<'EOF'
+import "core" as c
+pub enum Mode { A, B, C }
+pub fn m1(x : Int) -> Int { c::compute(x) }
+pub fn m2(x : Int) -> Int { x * 2 }
+pub fn m3(x : Int) -> Int { x * 3 }
+pub fn m4(x : Int) -> Int { x * 4 }
+pub fn pick_or[T](m : Mode, _v : T) -> Int {
+  match m {
+    Mode::A | Mode::B => 7
+    Mode::C => 9
+  }
+}
+EOF
+cat > "$ENCAP_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$ENCAP_WS/app/src/main.pion" <<'EOF'
+import "mid" as m
+pub fn main(world : World) -> Int {
+  let v = m::m1(10) + m::pick_or(m::Mode::B, 1)
+  io_println(world, v.to_string())
+  0
+}
+EOF
+
+CAS_D6_WARM="$TMP_DIR/cas_d6_warm"
+CAS_D6_COLD="$TMP_DIR/cas_d6_cold"
+mkdir -p "$CAS_D6_WARM" "$CAS_D6_COLD"
+# 6a. Positive encapsulation early-cutoff (Native + check + Wasm32) + cold==warm 0-byte parity (incl. or-pattern generic)
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_0" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" check --jobs 2 "$ENCAP_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_0.wasm" >/dev/null
+printf '\npub fn added_pub_sig(x : Int, y : Int) -> Int { x + y }\n' >> "$ENCAP_WS/core/src/lib.pion"
+D6_NAT_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_warm" 2>&1)
+if ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=core MISS' || ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=mid MISS' || ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=app HIT'; then
+  echo "FAIL [D.6-pos-native]: expected core=MISS mid=MISS app=HIT, got:\n$D6_NAT_TRACE" >&2
+  exit 1
+fi
+PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_cold" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_nat_warm" "$TMP_DIR/d6_nat_cold" || [ "$("$TMP_DIR/d6_nat_warm")" != "30" ]; then
+  echo "FAIL [D.6-pos-native-parity]: warm early-cutoff != cold or bad output" >&2
+  exit 1
+fi
+D6_CHK_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" check --jobs 2 "$ENCAP_WS/app" 2>&1)
+if ! printf '%s\n' "$D6_CHK_TRACE" | grep -q 'pkg=core MISS' || ! printf '%s\n' "$D6_CHK_TRACE" | grep -q 'pkg=mid MISS' || ! printf '%s\n' "$D6_CHK_TRACE" | grep -q 'pkg=app HIT'; then
+  echo "FAIL [D.6-pos-check]: expected core=MISS mid=MISS app=HIT, got:\n$D6_CHK_TRACE" >&2
+  exit 1
+fi
+D6_WASM_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_warm.wasm" 2>&1)
+if ! printf '%s\n' "$D6_WASM_TRACE" | grep -q 'pkg=app HIT'; then
+  echo "FAIL [D.6-pos-wasm]: expected app=HIT on Wasm32, got:\n$D6_WASM_TRACE" >&2
+  exit 1
+fi
+PION_CACHE_DIR="$CAS_D6_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_cold.wasm" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_wasm_warm.wasm" "$TMP_DIR/d6_wasm_cold.wasm"; then
+  echo "FAIL [D.6-pos-wasm-parity]: Wasm32 warm early-cutoff != cold" >&2
+  exit 1
+fi
+
+# 6b. Adversarial negative: adding global effect (impl Eq) in private core MUST invalidate app
+printf '\nimpl Eq for Boxed {\n  fn equal(self : Boxed, other : Boxed) -> Bool { self.v == other.v }\n}\n' >> "$ENCAP_WS/core/src/lib.pion"
+D6_EQ_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_eq_warm" 2>&1)
+if ! printf '%s\n' "$D6_EQ_TRACE" | grep -q 'pkg=app MISS'; then
+  echo "FAIL [D.6-neg-impl]: adding impl Eq in encapsulated core must invalidate app, got:\n$D6_EQ_TRACE" >&2
+  exit 1
+fi
+
+# 6c. Adversarial negative: re-exporting core::Boxed in mid pub API MUST propagate future core sig edits to app
+cat > "$ENCAP_WS/core/src/lib.pion" <<'EOF'
+pub struct Boxed { pub v : Int }
+pub fn f1(x : Int) -> Int { x + 1 }
+pub fn f2(x : Int) -> Int { x + 2 }
+pub fn f3(x : Int) -> Int { x + 3 }
+pub fn f4(x : Int) -> Int { x + 4 }
+pub fn compute(x : Int) -> Int { f1(x) + f2(x) }
+EOF
+printf '\npub fn expose_box(b : c::Boxed) -> Int { b.v }\n' >> "$ENCAP_WS/mid/src/lib.pion"
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_reexp_0" >/dev/null
+printf '\npub fn another_pub(x : Int) -> Int { x }\n' >> "$ENCAP_WS/core/src/lib.pion"
+D6_REEXP_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_reexp_1" 2>&1)
+if ! printf '%s\n' "$D6_REEXP_TRACE" | grep -q 'pkg=app MISS'; then
+  echo "FAIL [D.6-neg-reexport]: editing re-exported core must invalidate app, got:\n$D6_REEXP_TRACE" >&2
+  exit 1
+fi
+
+# 6d. Adversarial negative: privately swapping core -> core2 (same mid pub API) MUST invalidate app's init_consts
+cat > "$ENCAP_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+core2 = { path = "../core2" }
+EOF
+cat > "$ENCAP_WS/mid/src/lib.pion" <<'EOF'
+import "core2" as c
+pub enum Mode { A, B, C }
+pub fn m1(x : Int) -> Int { c::compute(x) }
+pub fn m2(x : Int) -> Int { x * 2 }
+pub fn m3(x : Int) -> Int { x * 3 }
+pub fn m4(x : Int) -> Int { x * 4 }
+pub fn pick_or[T](m : Mode, _v : T) -> Int {
+  match m {
+    Mode::A | Mode::B => 7
+    Mode::C => 9
+  }
+}
+EOF
+D6_SWAP_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_swap_warm" 2>&1)
+if ! printf '%s\n' "$D6_SWAP_TRACE" | grep -q 'pkg=app MISS' || [ "$("$TMP_DIR/d6_swap_warm")" != "59" ]; then
+  echo "FAIL [D.6-neg-dep-swap]: swapping private dep core->core2 must rebuild app init_consts and output 59, got out='$("$TMP_DIR/d6_swap_warm")'\n$D6_SWAP_TRACE" >&2
+  exit 1
+fi
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + encapsulation early-cutoff): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

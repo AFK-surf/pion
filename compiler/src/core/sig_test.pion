@@ -1707,3 +1707,76 @@ test "sig_w4_sentinel_immutability_and_call_desc_parity" {
     true,
   )
 }
+
+///|
+test "sig: stub import pruning, global-effect detection, and or-pattern round-trip" {
+  // 1. Encapsulated dependency import is pruned from .pionstub while exposed alias is kept.
+  let src_encap =
+  #|import "priv_core" as pc
+  #|import "pub_types" as pt
+  #|pub fn f1(x : pt::Item) -> Int { let _ = pc::secret(x.v); 1 }
+  #|pub fn f2() -> Int { pc::secret(2) }
+  #|pub fn f3() -> Int { 3 }
+  #|pub fn f4() -> Int { 4 }
+  let pr_e = parse_source("encap.pion", src_encap)
+  assert_true(pr_e.diagnostics.length() == 0, "parse encap")
+  let stub_e = emit_pion_stub(Package::{ name: "encap", files: [pr_e.file] })
+  assert_true(stub_e.length() > 0, "non-empty encap stub")
+  assert_true(!str_contains(stub_e, "priv_core"), "unused private import must be pruned from stub: " + stub_e)
+  assert_true(str_contains(stub_e, "import \"pub_types\" as pt"), "exposed import must be kept in stub: " + stub_e)
+  assert_true(!stub_has_global_effect(stub_e), "plain stub has no global effect")
+
+  // 2. Comments, strings, and raw strings mentioning `foo::bar` or `impl`/`extern`/`#into` must not trigger false matches.
+  let src_tricky =
+  #|import "ghost" as gh
+  #|pub fn g1() -> String { "gh::nope impl extern #into" }
+  #|pub fn g2(x~ : Int = 0) -> Int { x }
+  #|pub fn g3() -> Int { 3 }
+  #|pub fn g3b() -> Int { 30 }
+  #|pub fn g4[T](v : T) -> T {
+  #|  let _s = "gh::in_str impl Eq for X extern \"C\" fn f()"
+  #|  // gh::in_comment impl extern #into
+  #|  v
+  #|}
+  let pr_t = parse_source("tricky.pion", src_tricky)
+  assert_true(pr_t.diagnostics.length() == 0, "parse tricky")
+  let stub_t = emit_pion_stub(Package::{ name: "tricky", files: [pr_t.file] })
+  assert_true(stub_t.length() > 0, "non-empty tricky stub")
+  assert_true(!str_contains(stub_t, "ghost"), "comment/string alias mention must not keep unused import: " + stub_t)
+  assert_true(!stub_has_global_effect(stub_t), "strings/comments/plain default arg must not trigger global effect")
+  assert_true(!stub_collect_referenced_aliases("/*@loc 1 \"gh::x\"*/ pub fn f() -> Int { 1 }\n").contains("gh"), "loc directive must not add alias ref")
+  assert_true(!stub_has_global_effect("/*@loc 1 \"impl extern #into\"*/ pub fn f() -> Int { 1 }\n"), "loc directive must not trigger global effect")
+
+  // 3. Global-effect detectors: empty stub, #into, impl, extern "C", and return-capable default param.
+  assert_true(stub_has_global_effect(""), "empty stub is conservatively global")
+  assert_true(stub_has_global_effect("#into\npub fn to_i(x : String) -> Int { panic() }\n"), "#into is global")
+  assert_true(stub_has_global_effect("impl Eq for Foo {\n  fn eq(self : Foo, other : Foo) -> Bool { panic() }\n}\n"), "impl is global")
+  assert_true(stub_has_global_effect("extern \"C\" fn c_foo() -> Int\n"), "extern is global")
+  assert_true(stub_has_global_effect("pub fn m(x~ : Int = return 1) -> Int { panic() }\n"), "return default is global")
+  assert_true(stub_has_global_effect("pub fn m(x~ : Int = f()?) -> Int { panic() }\n"), "try default is global")
+  assert_true(!stub_has_global_effect("pub fn m(x~ : Int = 42, f : (Int) -> Int) -> Int { panic() }\n"), "literal default is not global")
+
+  // 4. stub_collect_imported_paths round-trips escaped paths and rejects malformed imports fail-closed.
+  let (imps, bad) = stub_collect_imported_paths(stub_e)
+  assert_true(!bad && imps.length() == 1 && imps[0] == "pub_types", "imported path extracted cleanly")
+  let (_, bad2) = stub_collect_imported_paths("import \"unterminated\npub fn f() -> Int { panic() }\n")
+  assert_true(bad2, "malformed import must fail closed")
+
+  // 5. EMatch or-patterns in generic functions round-trip as `A | B => body` (preserving shared arm span).
+  let src_or =
+  #|pub enum Dir { A, B, C }
+  #|pub fn f1() -> Int { 1 }
+  #|pub fn f2() -> Int { 2 }
+  #|pub fn f3() -> Int { 3 }
+  #|pub fn f4() -> Int { 4 }
+  #|pub fn pick[T](d : Dir, v : T) -> Int {
+  #|  match d {
+  #|    Dir::A | Dir::B => 10
+  #|    Dir::C => 20
+  #|  }
+  #|}
+  let pr_or = parse_source("or_pat.pion", src_or)
+  assert_true(pr_or.diagnostics.length() == 0, "parse or_pat")
+  let stub_or = emit_pion_stub(Package::{ name: "or_pat", files: [pr_or.file] })
+  assert_true(str_contains(stub_or, "Dir::A | Dir::B => 10"), "or-pattern must stay coalesced in .pionstub: " + stub_or)
+}
