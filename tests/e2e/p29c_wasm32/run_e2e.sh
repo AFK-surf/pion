@@ -9724,6 +9724,38 @@ if (JSON.stringify(imps) !== JSON.stringify(["host.callback"])) {
 }
 ' "$P3_DIR/good_hp_dev.wasm"
 
+# R5 regression (P2): internal bodied extern "C" override of pion_panic_oob with wrong sig + pion_arr_pop/set must fail with exit 1; matching (Int64, Int64)->Unit passes
+cat > "$P3_DIR/bad_oob_override.pion" <<'EOF'
+pub extern "C" fn my_oob(x : Int) -> Int = "pion_panic_oob" { x + 1 }
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+for oob_mode in "--wasm-plugin" "--no-main"; do
+  for oob_flags in "--dev" "--release" "--release --profile=rc" "--release --profile=alloc"; do
+    set +e
+    OOB_OUT=$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build $oob_flags --target wasm32 $oob_mode "$P3_DIR/bad_oob_override.pion" -o "$P3_DIR/bad_oob_ov.wasm" 2>&1)
+    OOB_RC=$?
+    set -e
+    if [ "$OOB_RC" -ne 1 ]; then
+      echo "FAIL [Wave P3]: wrong-sig internal pion_panic_oob override ($oob_mode $oob_flags) should fail with exit 1, got rc=$OOB_RC out=$OOB_OUT" >&2
+      exit 1
+    fi
+  done
+done
+cat > "$P3_DIR/good_oob_override.pion" <<'EOF'
+pub extern "C" fn my_oob(idx : Int64, len : Int64) -> Unit = "pion_panic_oob" { let _ = idx; let _ = len; () }
+extern "C" fn raw_arr_pop(a : Ptr) -> Int64 = "pion_arr_pop"
+pub extern "C" fn use_pop(a : Ptr) -> Int64 = "use_pop" { raw_arr_pop(a) }
+EOF
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/good_oob_override.pion" -o "$P3_DIR/good_oob_ov.wasm"
+node --input-type=module -e '
+import fs from "node:fs";
+if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) {
+  console.error("FAIL: good_oob_override invalid wasm");
+  process.exit(1);
+}
+' "$P3_DIR/good_oob_ov.wasm"
+
 # R3 regression 4 (P2-4): hyphen in C symbol rejected cleanly; hyphen in #wasm_import field name works cleanly
 cat > "$P3_DIR/bad_hyphen_csym.pion" <<'EOF'
 #wasm_import("acme", "size")

@@ -16979,6 +16979,29 @@ fn wasm_tys_equal(a : Array[Int], b : Array[Int]) -> Bool {
 }
 
 ///|
+fn wasm_check_helper_callee_sig(
+  ctx : WasmModCtx,
+  fidx : Int,
+  sym : String,
+  want_ptys : Array[Int],
+  want_rty : Int,
+) -> Int {
+  if fidx < 0 || fidx >= ctx.func_sig_idxs.length() {
+    if ctx.err.length() == 0 {
+      ctx.err = "missing Wasm callee for $" + sym
+    }
+    return 0
+  }
+  let sig = ctx.sigs[ctx.func_sig_idxs[fidx]]
+  if !wasm_tys_equal(sig.param_tys, want_ptys) || sig.ret_ty != want_rty {
+    if ctx.err.length() == 0 {
+      ctx.err = "conflicting Wasm ABI signature for $" + sym
+    }
+  }
+  fidx
+}
+
+///|
 /// Scans all QBE SSA units for `# pion_wasm_import $<sym> "<mod>" "<name>" (<params>) -> <ret>`
 /// directives emitted by `qbe.pion` for `#wasm_import` declarations.
 fn wasm_parse_custom_imports(units : Array[String], errs : Array[String]) -> Map[String, WasmCustomImport] {
@@ -19703,8 +19726,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
       wasm_build_map_keys_body(arr_new_internal_idx, rc_inc_call_idx),
     )
   }
-  if uses_arr_set {
-    let panic_oob_idx = if trap_panic_oob_internal_idx >= 0 {
+  let mut arr_panic_oob_idx = -1
+  if uses_arr_set || uses_arr_pop {
+    let raw_oob_idx = if trap_panic_oob_internal_idx >= 0 {
       trap_panic_oob_internal_idx
     } else {
       match ctx.internal_map.get("pion_panic_oob") {
@@ -19712,32 +19736,29 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
         None =>
           match ctx.import_map.get("pion_panic_oob") {
             Some(k) => k
-            None => 0
+            None => -1
           }
       }
     }
+    arr_panic_oob_idx = wasm_check_helper_callee_sig(
+      ctx,
+      raw_oob_idx,
+      "pion_panic_oob",
+      [WASM_TY_I64, WASM_TY_I64],
+      WASM_TY_VOID,
+    )
+  }
+  if uses_arr_set {
     code_bodies.push(
       wasm_build_arr_set_body(
-        panic_oob_idx,
+        arr_panic_oob_idx,
         rc_inc_call_idx,
         rc_dec_call_idx,
       ),
     )
   }
   if uses_arr_pop {
-    let panic_oob_idx = if trap_panic_oob_internal_idx >= 0 {
-      trap_panic_oob_internal_idx
-    } else {
-      match ctx.internal_map.get("pion_panic_oob") {
-        Some(k) => k
-        None =>
-          match ctx.import_map.get("pion_panic_oob") {
-            Some(k) => k
-            None => 0
-          }
-      }
-    }
-    code_bodies.push(wasm_build_arr_pop_body(panic_oob_idx))
+    code_bodies.push(wasm_build_arr_pop_body(arr_panic_oob_idx))
   }
   if uses_arr_clear {
     code_bodies.push(wasm_build_arr_clear_body(rc_dec_call_idx))
@@ -19988,26 +20009,43 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     code_bodies.push([0x00, 0x20, 0x00, 0x45, 0x04, 0x40, 0x00, 0x0B, 0x0B])
   }
   if emit_plugin_alloc {
-    let pa_idx = match ctx.internal_map.get("pion_ptr_alloc") {
+    let raw_pa_idx = match ctx.internal_map.get("pion_ptr_alloc") {
       Some(k) => k
       None =>
         match ctx.import_map.get("pion_ptr_alloc") {
           Some(k) => k
-          None => 0
+          None => -1
         }
     }
+    let pa_idx = wasm_check_helper_callee_sig(
+      ctx,
+      raw_pa_idx,
+      "pion_ptr_alloc",
+      [WASM_TY_I64],
+      WASM_TY_I64,
+    )
     code_bodies.push(wasm_build_plugin_alloc_body(pa_idx))
   }
   if emit_plugin_free {
-    let pf_idx = match ctx.internal_map.get("pion_ptr_free") {
+    let raw_pf_idx = match ctx.internal_map.get("pion_ptr_free") {
       Some(k) => k
       None =>
         match ctx.import_map.get("pion_ptr_free") {
           Some(k) => k
-          None => 0
+          None => -1
         }
     }
+    let pf_idx = wasm_check_helper_callee_sig(
+      ctx,
+      raw_pf_idx,
+      "pion_ptr_free",
+      [WASM_TY_I64],
+      WASM_TY_VOID,
+    )
     code_bodies.push(wasm_build_plugin_free_body(pf_idx))
+  }
+  if ctx.err.length() > 0 {
+    return Err(ctx.err)
   }
   if need_wasm_start_fn {
     code_bodies.push(
