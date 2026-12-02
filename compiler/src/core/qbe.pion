@@ -11912,6 +11912,20 @@ fn qbe_fn_is_stub_body(stmts : Array[Stmt]) -> Bool {
 }
 
 ///|
+/// Cross-package CAS hermeticity: returns true when `finfo`'s body must be
+/// treated as opaque so cold-CAS full-source loading and warm-CAS `.pionstub`
+/// loading emit byte-identical SSA (and body-only edits in an upstream package
+/// cannot invalidate inter-procedural borrow/aliasing assumptions cached in
+/// downstream artifacts).
+fn qbe_is_opaque_xpkg_body(
+  g : QbeGen,
+  target_pkg : String,
+  finfo : FnInfo,
+) -> Bool {
+  qbe_norm_mono_pkg(g, target_pkg) != "" || qbe_fn_is_stub_body(finfo.decl.body)
+}
+
+///|
 /// P74-C: Returns true when `fname` is a static non-generic top-level function taking ONLY
 /// immutable primitive scalar parameters (no refs/structs/arrays/World/Ptr/closures). Because
 /// Pion has no mutable globals, such a call cannot reach or mutate any caller array.
@@ -11944,7 +11958,7 @@ fn qbe_callee_cannot_mutate_arrays(g : QbeGen, fname : String) -> Bool {
   }
   match finfo_opt {
     Some(finfo) => {
-      if finfo.decl.type_params.length() != 0 || qbe_fn_is_stub_body(finfo.decl.body) {
+      if finfo.decl.type_params.length() != 0 || qbe_is_opaque_xpkg_body(g, g.mono_pkg, finfo) {
         return false
       }
       let mut i = 0
@@ -15986,7 +16000,7 @@ fn qbe_get_direct_field_writes(
       return acc
     }
   }
-  if qbe_fn_is_stub_body(finfo.decl.body) {
+  if qbe_is_opaque_xpkg_body(g, norm_pkg, finfo) {
     acc.writes_any = true
     acc.mutates_any_array = true
     g.direct_field_writes.set(key, acc)
@@ -25033,7 +25047,7 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
         qbe_emit_lbl(g, l_next)
         i = i + 1
       }
-      let file_id = qbe_intern_source_path(g, sp.file)
+      let (file_id, p_line) = qbe_panic_loc(g, sp)
       let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
       qbe_emit(
         g,
@@ -25042,7 +25056,7 @@ fn qbe_emit_tail_opt_res_expr_into_slots(
         ", l $pion_cstr_" +
         file_id.to_string() +
         ", w " +
-        sp.line.to_string() +
+        p_line.to_string() +
         ")",
       )
       qbe_emit_term(g, "hlt")
@@ -26538,7 +26552,7 @@ fn qbe_emit_tail_tuple_expr_into_slots(
         qbe_emit_lbl(g, l_next)
         i = i + 1
       }
-      let file_id = qbe_intern_source_path(g, sp.file)
+      let (file_id, p_line) = qbe_panic_loc(g, sp)
       let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
       qbe_emit(
         g,
@@ -26547,7 +26561,7 @@ fn qbe_emit_tail_tuple_expr_into_slots(
         ", l $pion_cstr_" +
         file_id.to_string() +
         ", w " +
-        sp.line.to_string() +
+        p_line.to_string() +
         ")",
       )
       qbe_emit_term(g, "hlt")
@@ -27373,7 +27387,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     g.block_immut_fields = Map([])
     oi = oi + 1
   }
-  let f_id = qbe_intern_source_path(g, arms[0].span.file)
+  let (f_id, f_line) = qbe_panic_loc(g, arms[0].span)
   let m_id = qbe_intern_cstring(g, "non-exhaustive match")
   qbe_emit(
     g,
@@ -27382,7 +27396,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     ", l $pion_cstr_" +
     f_id.to_string() +
     ", w " +
-    arms[0].span.line.to_string() +
+    f_line.to_string() +
     ")",
   )
   qbe_emit_term(g, "hlt")
@@ -27491,7 +27505,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     ", l $pion_cstr_" +
     f_id.to_string() +
     ", w " +
-    arms[0].span.line.to_string() +
+    f_line.to_string() +
     ")",
   )
   qbe_emit_term(g, "hlt")
@@ -28984,31 +28998,13 @@ fn qbe_strip_canon_hash(pkg_name : String) -> String {
 }
 
 ///|
-fn qbe_sanitize_source_path(g : QbeGen, raw_path : String) -> String {
-  let mut pkg_name = g.tc.pkg_name
-  let mut pkg_root = g.tc.pkg_root
-  let mut pkg_cwd = g.tc.pkg_cwd
-  let mut is_pkg = g.tc.multi_pkg || pkg_root.length() > 0
-  if g.mono_pkg.length() > 0 {
-    match g.tc.all_imported_pkgs.get(g.mono_pkg) {
-      Some(ipkg) => {
-        pkg_name = ipkg.name
-        pkg_root = ipkg.tc.pkg_root
-        pkg_cwd = ipkg.tc.pkg_cwd
-        is_pkg = true
-      }
-      None =>
-        match g.tc.imported_pkgs.get(g.mono_pkg) {
-          Some(ipkg) => {
-            pkg_name = ipkg.name
-            pkg_root = ipkg.tc.pkg_root
-            pkg_cwd = ipkg.tc.pkg_cwd
-            is_pkg = true
-          }
-          None => ()
-        }
-    }
-  }
+fn qbe_sanitize_source_path_raw(
+  raw_path : String,
+  pkg_name : String,
+  pkg_root : String,
+  pkg_cwd : String,
+  is_pkg : Bool,
+) -> String {
   let display_pkg = qbe_strip_canon_hash(pkg_name)
   let mut p = qbe_norm_path_components(raw_path)
   let mut is_abs = (p.length() > 0 && p.code_unit_at(0) == 47) ||
@@ -29041,23 +29037,23 @@ fn qbe_sanitize_source_path(g : QbeGen, raw_path : String) -> String {
     let src_idx = qbe_find_last_substr(p, "/src/")
     if src_idx >= 0 {
       let rel = p.slice(src_idx + 1, p.length())
-      if pkg_name.length() > 0 {
-        return pkg_name + "/" + rel
+      if display_pkg.length() > 0 {
+        return display_pkg + "/" + rel
       }
       return rel
     }
     let tests_idx = qbe_find_last_substr(p, "/tests/")
     if tests_idx >= 0 {
       let rel = p.slice(tests_idx + 1, p.length())
-      if pkg_name.length() > 0 {
-        return pkg_name + "/" + rel
+      if display_pkg.length() > 0 {
+        return display_pkg + "/" + rel
       }
       return rel
     }
     let last_sl = qbe_find_last_substr(p, "/")
     let base = if last_sl >= 0 { p.slice(last_sl + 1, p.length()) } else { p }
-    if pkg_name.length() > 0 {
-      return pkg_name + "/" + base
+    if display_pkg.length() > 0 {
+      return display_pkg + "/" + base
     }
     return base
   }
@@ -29065,15 +29061,76 @@ fn qbe_sanitize_source_path(g : QbeGen, raw_path : String) -> String {
   while rel.starts_with("../") {
     rel = rel.slice(3, rel.length())
   }
-  if pkg_name.length() > 0 && !rel.starts_with(pkg_name + "/") {
-    return pkg_name + "/" + rel
+  if display_pkg.length() > 0 && !rel.starts_with(display_pkg + "/") {
+    return display_pkg + "/" + rel
   }
   rel
 }
 
 ///|
-fn qbe_intern_source_path(g : QbeGen, raw_path : String) -> Int {
-  qbe_intern_cstring(g, qbe_sanitize_source_path(g, raw_path))
+fn qbe_sanitize_source_path(g : QbeGen, raw_path : String) -> String {
+  let mut pkg_name = g.tc.pkg_name
+  let mut pkg_root = g.tc.pkg_root
+  let mut pkg_cwd = g.tc.pkg_cwd
+  let mut is_pkg = g.tc.multi_pkg || pkg_root.length() > 0
+  if g.mono_pkg.length() > 0 {
+    match g.tc.all_imported_pkgs.get(g.mono_pkg) {
+      Some(ipkg) => {
+        pkg_name = ipkg.name
+        if ipkg.tc.from_stub {
+          pkg_root = ""
+          pkg_cwd = ""
+        } else {
+          pkg_root = ipkg.tc.pkg_root
+          pkg_cwd = ipkg.tc.pkg_cwd
+        }
+        is_pkg = true
+      }
+      None =>
+        match g.tc.imported_pkgs.get(g.mono_pkg) {
+          Some(ipkg) => {
+            pkg_name = ipkg.name
+            if ipkg.tc.from_stub {
+              pkg_root = ""
+              pkg_cwd = ""
+            } else {
+              pkg_root = ipkg.tc.pkg_root
+              pkg_cwd = ipkg.tc.pkg_cwd
+            }
+            is_pkg = true
+          }
+          None => ()
+        }
+    }
+  }
+  qbe_sanitize_source_path_raw(raw_path, pkg_name, pkg_root, pkg_cwd, is_pkg)
+}
+
+///|
+fn qbe_resolve_loc(g : QbeGen, sp : Span) -> (String, Int) {
+  if g.mono_pkg.length() > 0 {
+    let ipkg_opt = match g.tc.all_imported_pkgs.get(g.mono_pkg) {
+      Some(ipkg) => Some(ipkg)
+      None => g.tc.imported_pkgs.get(g.mono_pkg)
+    }
+    match ipkg_opt {
+      Some(ipkg) =>
+        if ipkg.tc.from_stub {
+          match ipkg.tc.stub_locs.get(stub_loc_key(sp.line, sp.col)) {
+            Some(sl) => return (sl.file, sl.line)
+            None => ()
+          }
+        }
+      None => ()
+    }
+  }
+  (qbe_sanitize_source_path(g, sp.file), sp.line)
+}
+
+///|
+fn qbe_panic_loc(g : QbeGen, sp : Span) -> (Int, Int) {
+  let (file, line) = qbe_resolve_loc(g, sp)
+  (qbe_intern_cstring(g, file), line)
 }
 
 ///|
@@ -30898,7 +30955,7 @@ fn qbe_emit_verify_arith_check(
       Some(sh) => if sh >= 0L && sh < limit { return }
       None => ()
     }
-    let file_id = qbe_intern_source_path(g, sp.file)
+    let (file_id, p_line) = qbe_panic_loc(g, sp)
     let bits = if is_b { "8" } else if is_w { "32" } else { "64" }
     let bad = qbe_tmp(g)
     let l_bad = qbe_lbl(g, "vsh_bad")
@@ -30909,7 +30966,7 @@ fn qbe_emit_verify_arith_check(
     let msg_id = qbe_intern_cstring(g, "shift amount out of range")
     qbe_emit(
       g,
-      "call $pion_panic(l $pion_cstr_" + msg_id.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + sp.line.to_string() + ")",
+      "call $pion_panic(l $pion_cstr_" + msg_id.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + p_line.to_string() + ")",
     )
     qbe_emit_term(g, "hlt")
     qbe_emit_lbl(g, l_ok)
@@ -30955,7 +31012,7 @@ fn qbe_emit_verify_arith_check(
         }
       }
   }
-  let file_id = qbe_intern_source_path(g, sp.file)
+  let (file_id, p_line) = qbe_panic_loc(g, sp)
   let lr = qbe_coerce_val(g, lv, ty)
   let z = qbe_tmp(g)
   let l_zero = qbe_lbl(g, "vdiv_zero")
@@ -30966,7 +31023,7 @@ fn qbe_emit_verify_arith_check(
   let zmsg = qbe_intern_cstring(g, "division by zero")
   qbe_emit(
     g,
-    "call $pion_panic(l $pion_cstr_" + zmsg.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + sp.line.to_string() + ")",
+    "call $pion_panic(l $pion_cstr_" + zmsg.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + p_line.to_string() + ")",
   )
   qbe_emit_term(g, "hlt")
   qbe_emit_lbl(g, l_nz)
@@ -30985,7 +31042,7 @@ fn qbe_emit_verify_arith_check(
     let omsg = qbe_intern_cstring(g, "integer overflow in division")
     qbe_emit(
       g,
-      "call $pion_panic(l $pion_cstr_" + omsg.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + sp.line.to_string() + ")",
+      "call $pion_panic(l $pion_cstr_" + omsg.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + p_line.to_string() + ")",
     )
     qbe_emit_term(g, "hlt")
     qbe_emit_lbl(g, l_ok)
@@ -32873,7 +32930,7 @@ fn qbe_fn_param_is_pod_borrow(
     Some(v) => return v
     None => ()
   }
-  if qbe_fn_is_stub_body(finfo.decl.body) {
+  if qbe_is_opaque_xpkg_body(g, target_pkg, finfo) {
     if depth == 0 {
       g.pod_borrow_cache.set(ckey, false)
     }
@@ -33473,7 +33530,7 @@ fn qbe_fn_param_is_view_borrow(
     Some(v) => return v
     None => ()
   }
-  if qbe_fn_is_stub_body(finfo.decl.body) {
+  if qbe_is_opaque_xpkg_body(g, target_pkg, finfo) {
     if depth == 0 {
       g.pod_borrow_cache.set(ckey, false)
     }
@@ -37109,7 +37166,7 @@ fn qbe_emit_int_dispatch(
     }
     None =>
       if is_match_no_default {
-        let file_id = qbe_intern_source_path(g, sp.file)
+        let (file_id, p_line) = qbe_panic_loc(g, sp)
         let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
         qbe_emit(
           g,
@@ -37118,7 +37175,7 @@ fn qbe_emit_int_dispatch(
           ", l $pion_cstr_" +
           file_id.to_string() +
           ", w " +
-          sp.line.to_string() +
+          p_line.to_string() +
           ")",
         )
         qbe_emit_term(g, "jmp " + l_end)
@@ -38609,13 +38666,12 @@ fn qbe_emit_closure_obj(
   } else {
     "$pion_clo_" + clo_id.to_string()
   }
-  qbe_record_sym(
+  qbe_record_sym_span(
     g,
     fn_sym,
     (if is_spawn { "spawn#" } else { "closure#" }) + clo_id.to_string(),
     "closure",
-    sp.file,
-    sp.line,
+    sp,
   )
 
   let inf_ty = qbe_closure_infer(g, sp)
@@ -38739,7 +38795,13 @@ fn qbe_emit_closure_obj(
     }
     let drop_sym = if has_tparam_cap {
       let dsym = "$pion_drop_clo_" + clo_id.to_string()
-      qbe_record_sym(g, dsym, "drop(closure#" + clo_id.to_string() + ")", "drop", sp.file, sp.line)
+      qbe_record_sym_span(
+        g,
+        dsym,
+        "drop(closure#" + clo_id.to_string() + ")",
+        "drop",
+        sp,
+      )
       let dsb = StringBuilder()
       dsb.write_string("function " + dsym + "(l %p) {\n@start\n")
       let mut di = 0
@@ -52624,7 +52686,7 @@ fn qbe_emit_expr_inner(
             return qbe_emit_world_builtin(g, name, args)
           }
           if name == "abort" || name == "panic" {
-            let file_id = qbe_intern_source_path(g, sp.file)
+            let (file_id, p_line) = qbe_panic_loc(g, sp)
             let msg_arg = if args.length() >= 1 {
               let mv = qbe_emit_expr(g, args[0], Some(TString))
               match mv.ty {
@@ -52649,7 +52711,7 @@ fn qbe_emit_expr_inner(
               ", l $pion_cstr_" +
               file_id.to_string() +
               ", w " +
-              sp.line.to_string() +
+              p_line.to_string() +
               ")",
             )
             return qval("0", TNever)
@@ -55477,7 +55539,7 @@ fn qbe_emit_expr_inner(
               qbe_emit_lbl(g, l_next)
               i = grp_end
             }
-            let file_id = qbe_intern_source_path(g, sp.file)
+            let (file_id, p_line) = qbe_panic_loc(g, sp)
             let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
             qbe_emit(
               g,
@@ -55486,7 +55548,7 @@ fn qbe_emit_expr_inner(
               ", l $pion_cstr_" +
               file_id.to_string() +
               ", w " +
-              sp.line.to_string() +
+              p_line.to_string() +
               ")",
             )
             qbe_emit_term(g, "hlt")
@@ -56135,7 +56197,7 @@ fn qbe_emit_expr_inner(
                     }
                     qbe_emit_term(g, "jmp " + l_end)
                   } else {
-                    let file_id = qbe_intern_source_path(g, sp.file)
+                    let (file_id, p_line) = qbe_panic_loc(g, sp)
                     let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
                     qbe_emit(
                       g,
@@ -56144,7 +56206,7 @@ fn qbe_emit_expr_inner(
                       ", l $pion_cstr_" +
                       file_id.to_string() +
                       ", w " +
-                      sp.line.to_string() +
+                      p_line.to_string() +
                       ")",
                     )
                     qbe_emit_term(g, "hlt")
@@ -56302,7 +56364,7 @@ fn qbe_emit_expr_inner(
         i = grp_end
       }
       if !exhaustive {
-        let file_id = qbe_intern_source_path(g, sp.file)
+        let (file_id, p_line) = qbe_panic_loc(g, sp)
         let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
         qbe_emit(
           g,
@@ -56311,7 +56373,7 @@ fn qbe_emit_expr_inner(
           ", l $pion_cstr_" +
           file_id.to_string() +
           ", w " +
-          sp.line.to_string() +
+          p_line.to_string() +
           ")",
         )
         qbe_emit_term(g, "hlt")
@@ -57507,7 +57569,7 @@ fn qbe_try_emit_stack_pod_let(
               }
               if mname == "unwrap" {
                 let msg_id = qbe_intern_cstring(g, "unwrap called on None/Err")
-                let file_id = qbe_intern_source_path(g, msp.file)
+                let (file_id, p_line) = qbe_panic_loc(g, msp)
                 qbe_emit(
                   g,
                   "call $pion_panic(l $pion_cstr_" +
@@ -57515,7 +57577,7 @@ fn qbe_try_emit_stack_pod_let(
                   ", l $pion_cstr_" +
                   file_id.to_string() +
                   ", w " +
-                  msp.line.to_string() +
+                  p_line.to_string() +
                   ")",
                 )
                 qbe_emit_term(g, "hlt")
@@ -66223,7 +66285,7 @@ fn qbe_emit_stmt(
       qbe_scope_pop(g)
       if !g.block_term {
         let msg_id = qbe_intern_cstring(g, "guard else did not diverge")
-        let file_id = qbe_intern_source_path(g, sp.file)
+        let (file_id, p_line) = qbe_panic_loc(g, sp)
         qbe_emit(
           g,
           "call $pion_panic(l $pion_cstr_" +
@@ -66231,7 +66293,7 @@ fn qbe_emit_stmt(
           ", l $pion_cstr_" +
           file_id.to_string() +
           ", w " +
-          sp.line.to_string() +
+          p_line.to_string() +
           ")",
         )
         qbe_emit_term(g, "hlt")
@@ -67837,7 +67899,7 @@ fn qbe_emit_stmt(
         let mv = qbe_emit_expr(g, msg, Some(TString))
         let cw = qbe_tmp(g)
         qbe_emit(g, cw + " =w copy " + cv.reg)
-        let file_id = qbe_intern_source_path(g, sp.file)
+        let (file_id, p_line) = qbe_panic_loc(g, sp)
         qbe_emit(
           g,
           "call $pion_debug_assert(w " +
@@ -67847,7 +67909,7 @@ fn qbe_emit_stmt(
           ", l $pion_cstr_" +
           file_id.to_string() +
           ", w " +
-          sp.line.to_string() +
+          p_line.to_string() +
           ")",
         )
         qbe_rc_dec(g, mv.reg, mv.ty)
@@ -69453,7 +69515,7 @@ fn qbe_emit_tco_return(
         qbe_emit_lbl(g, l_next)
         i = grp_end
       }
-      let file_id = qbe_intern_source_path(g, sp.file)
+      let (file_id, p_line) = qbe_panic_loc(g, sp)
       let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
       qbe_emit(
         g,
@@ -69462,7 +69524,7 @@ fn qbe_emit_tco_return(
         ", l $pion_cstr_" +
         file_id.to_string() +
         ", w " +
-        sp.line.to_string() +
+        p_line.to_string() +
         ")",
       )
       qbe_emit_term(g, "hlt")
@@ -70057,16 +70119,14 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
   g.lexical_type_subst = Map([])
   g.cur_tparams = []
   g.live_tparams = []
-  g.mono_pkg = saved_mono_pkg
-
-  qbe_record_sym(
+  qbe_record_sym_span(
     g,
     req.sym,
     if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name },
     "mono",
-    fd.span.file,
-    fd.span.line,
+    fd.span,
   )
+  g.mono_pkg = saved_mono_pkg
   out.write_string("function ")
   out.write_string(qbe_abi_ty(concrete_ret))
   out.write_string(" ")
@@ -70422,6 +70482,25 @@ fn qbe_record_sym(
   g.syms_sidecar.write_string("\t")
   g.syms_sidecar.write_string(line.to_string())
   g.syms_sidecar.write_string("\n")
+}
+
+///|
+fn qbe_record_sym_span(
+  g : QbeGen,
+  raw_sym : String,
+  pretty : String,
+  kind : String,
+  sp : Span,
+) -> Unit {
+  if !g.collect_syms {
+    return
+  }
+  if g.mono_pkg.length() > 0 {
+    let (rfile, rline) = qbe_resolve_loc(g, sp)
+    qbe_record_sym(g, raw_sym, pretty, kind, rfile, rline)
+  } else {
+    qbe_record_sym(g, raw_sym, pretty, kind, sp.file, sp.line)
+  }
 }
 
 ///|
@@ -70957,6 +71036,8 @@ fn build_typechecker_for_codegen(pkg : Package) -> TypeChecker {
     pkg_cwd: "",
     multi_pkg: false,
     exports_internals: false,
+    from_stub: false,
+    stub_locs: Map([]),
     structs: Map([]),
     struct_names: [],
     enums: Map([]),

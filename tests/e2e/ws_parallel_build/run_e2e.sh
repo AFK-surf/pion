@@ -18,6 +18,10 @@
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  */*) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
+esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 
@@ -1673,6 +1677,278 @@ EOF
     exit 1
   fi
 fi
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
+
+# Contract D.5: Cold-CAS vs Warm-CAS byte-identical determinism after a dependency-graph edit.
+# Building `base` (app -> ulib, extra) warms `ulib` (.pionstub hit) before building `head`
+# (app -> ulib only); `head` built on the warm CAS must be byte-identical to `head` built on
+# a clean cold CAS (both native and wasm32).
+HERM_WS="$TMP_DIR/ws_hermetic_cas"
+mkdir -p "$HERM_WS/ulib/src" "$HERM_WS/extra/src" "$HERM_WS/app/src"
+cat > "$HERM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["ulib", "extra", "app"]
+EOF
+cat > "$HERM_WS/ulib/pion.toml" <<'EOF'
+[package]
+name = "ulib"
+version = "0.1.0"
+EOF
+cat > "$HERM_WS/ulib/src/lib.pion" <<'EOF'
+pub struct Pod2 { x : Int, y : Int }
+pub struct Boxed { tag : Int, label : String }
+pub fn read_pod(p : Pod2) -> Int {
+  let mut a = p.x + p.y
+  let mut i = 0
+  while i < 4 { a = a + (p.x ^ i); i = i + 1 }
+  a
+}
+pub fn read_view(v : StrView) -> Int {
+  let mut n = v.length()
+  let mut i = 0
+  while i < 4 { n = n + i * 3 + 1; i = i + 1 }
+  n
+}
+pub fn touch_box(b : Boxed) -> Int {
+  let mut s = b.tag + b.label.length()
+  let mut i = 0
+  while i < 4 { s = s + (b.tag ^ i); i = i + 1 }
+  s
+}
+pub fn pure_scalar(x : Int) -> Int {
+  let mut s = x
+  let mut i = 0
+  while i < 4 { s = s * 3 + i; i = i + 1 }
+  s
+}
+pub fn generic_check[T](opt : Option[T], arr : Array[Boxed], k : Int) -> T {
+  let mut i = 0
+  let mut acc = 0
+  while i < arr.length() {
+    acc = acc + pure_scalar(arr[i].tag + k)
+    i = i + 1
+  }
+  if acc < -1000000 { panic("unreachable") }
+  match opt {
+    Some(v) => v
+    None => panic("missing")
+  }
+}
+pub fn one_line_int[T](t : T) -> Int { let f = 3; let b = []; b.push(f); b[0] }
+pub fn one_line_dbl[T](t : T) -> Double { let a = []; a.push(5.5); a[0] }
+#verify
+pub fn verify_cdiv[T](t : T, d : Int) -> Int {
+  let mut n = 55
+
+
+
+  n /= d
+  for let mut k = 10; k > 0; k /= d {
+    n = n + k
+  }
+  n
+}
+EOF
+cat > "$HERM_WS/extra/pion.toml" <<'EOF'
+[package]
+name = "extra"
+version = "0.1.0"
+EOF
+cat > "$HERM_WS/extra/src/lib.pion" <<'EOF'
+pub fn unused_dep() -> Int { 7 }
+EOF
+cat > "$HERM_WS/app/src/main.pion" <<'EOF'
+import "ulib"
+pub fn main(world : World) -> Int {
+  let items = [ulib::Boxed::{ tag: 3, label: "ab" }, ulib::Boxed::{ tag: 5, label: "cde" }]
+  let s = "hello_hermetic"
+  let mut total = 0
+  let mut i = 0
+  while i < items.length() {
+    let b = items[i]
+    total = total + ulib::touch_box(b)
+    total = total + ulib::read_pod(ulib::Pod2::{ x: b.tag, y: i })
+    total = total + ulib::read_view(s.as_view())
+    i = i + 1
+  }
+  let args = args_get(world)
+  if args.length() > 1 && args[1] == "panic" {
+    let none_opt : Option[Int] = None
+    let _ = ulib::generic_check(none_opt, items, 2)
+  }
+  if args.length() > 1 && args[1] == "cdiv" {
+    let _ = ulib::verify_cdiv(total, 0)
+  }
+  let res = ulib::generic_check(Some(total), items, 2)
+  let oi = ulib::one_line_int(res)
+  let od = ulib::one_line_dbl(res)
+  let cv = ulib::verify_cdiv(res, 2)
+  io_println(world, (res + oi + (od as Int) + cv).to_string())
+  0
+}
+EOF
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+EOF
+CAS_HERM_COLD="$TMP_DIR/cas_herm_cold"
+CAS_HERM_WARM="$TMP_DIR/cas_herm_warm"
+CAS_PROF_COLD="$TMP_DIR/cas_prof_cold"
+CAS_PROF_WARM="$TMP_DIR/cas_prof_warm"
+mkdir -p "$CAS_HERM_COLD" "$CAS_HERM_WARM" "$CAS_PROF_COLD" "$CAS_PROF_WARM" "$TMP_DIR/d5_cold" "$TMP_DIR/d5_base" "$TMP_DIR/d5_warm" "$TMP_DIR/d5_shift_cold" "$TMP_DIR/d5_shift_warm"
+PION_CACHE_DIR="$CAS_HERM_COLD" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_COLD" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_COLD" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/prof_app" >/dev/null)
+
+# Now warm CAS with `base` (extra present in [dependencies]), then switch back to `head`
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+extra = { path = "../extra" }
+EOF
+PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/prof_app" >/dev/null)
+
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+EOF
+PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app" >/dev/null
+(cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/prof_app" >/dev/null)
+
+if ! cmp -s "$TMP_DIR/d5_cold/app.wasm" "$TMP_DIR/d5_warm/app.wasm"; then
+  echo "FAIL [D.5-xpkg-cas-hermetic-wasm]: warm-CAS wasm32 diverged from cold-CAS wasm32" >&2
+  ls -l "$TMP_DIR/d5_cold/app.wasm" "$TMP_DIR/d5_warm/app.wasm" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app"; then
+  echo "FAIL [D.5-xpkg-cas-hermetic-native]: warm-CAS native binary diverged from cold-CAS native binary" >&2
+  ls -l "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app" >&2
+  exit 1
+fi
+# Verify cross-package generic panic & `#verify` compound-assign preserve exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
+WANT_PANIC_LINE=$(grep -n 'panic("missing")' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+WANT_CDIV_LINE=$(grep -n 'n /= d' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+WANT_DECL_LINE=$(grep -n 'pub fn generic_check' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+set +e
+D5_COLD_PANIC=$("$TMP_DIR/d5_cold/app" panic 2>&1)
+D5_WARM_PANIC=$("$TMP_DIR/d5_warm/app" panic 2>&1)
+D5_COLD_CDIV=$("$TMP_DIR/d5_cold/app" cdiv 2>&1)
+D5_WARM_CDIV=$("$TMP_DIR/d5_warm/app" cdiv 2>&1)
+set -e
+if [ "$D5_COLD_PANIC" != "$D5_WARM_PANIC" ] || ! printf '%s' "$D5_WARM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
+  echo "FAIL [D.5-xpkg-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: cold='$D5_COLD_PANIC' warm='$D5_WARM_PANIC'" >&2
+  exit 1
+fi
+if [ "$D5_COLD_CDIV" != "$D5_WARM_CDIV" ] || ! printf '%s' "$D5_WARM_CDIV" | grep -q "ulib/src/lib.pion:${WANT_CDIV_LINE}:"; then
+  echo "FAIL [D.5-xpkg-cdiv-loc]: expected ulib/src/lib.pion:${WANT_CDIV_LINE}: cold='$D5_COLD_CDIV' warm='$D5_WARM_CDIV'" >&2
+  exit 1
+fi
+D5_COLD_RUN=$("$TMP_DIR/d5_cold/app")
+D5_WARM_RUN=$("$TMP_DIR/d5_warm/app")
+if [ "$D5_COLD_RUN" != "$D5_WARM_RUN" ]; then
+  echo "FAIL [D.5-xpkg-run-parity]: cold='$D5_COLD_RUN' warm='$D5_WARM_RUN'" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  set +e
+  D5_WASM_PANIC=$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/d5_warm/app.wasm" panic 2>&1)
+  set -e
+  if ! printf '%s' "$D5_WASM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
+    echo "FAIL [D.5-xpkg-wasm-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: got '$D5_WASM_PANIC'" >&2
+    exit 1
+  fi
+fi
+# Verify profiler `.syms` sidecar matches cold == warm for cross-pkg generic mono (no `.pionstub` leak)
+D5_COLD_SYM=$(grep 'generic_check__mono_Int' "$TMP_DIR/d5_cold/prof_app.syms" || true)
+D5_WARM_SYM=$(grep 'generic_check__mono_Int' "$TMP_DIR/d5_warm/prof_app.syms" || true)
+if [ -z "$D5_COLD_SYM" ] || [ "$D5_COLD_SYM" != "$D5_WARM_SYM" ] || ! printf '%s' "$D5_WARM_SYM" | grep -q "ulib/src/lib.pion	${WANT_DECL_LINE}$"; then
+  echo "FAIL [D.5-xpkg-syms-loc]: cold='$D5_COLD_SYM' warm='$D5_WARM_SYM' want line=${WANT_DECL_LINE}" >&2
+  exit 1
+fi
+# Shift `ulib/src/lib.pion` down by 4 lines: warm CAS must invalidate via `.pionstub` and match fresh cold CAS
+printf '\n\n\n\n' | cat - "$HERM_WS/ulib/src/lib.pion" > "$HERM_WS/ulib/src/lib.pion.shifted"
+mv "$HERM_WS/ulib/src/lib.pion.shifted" "$HERM_WS/ulib/src/lib.pion"
+CAS_HERM_SHIFT_COLD="$TMP_DIR/cas_herm_shift_cold"
+mkdir -p "$CAS_HERM_SHIFT_COLD"
+PION_CACHE_DIR="$CAS_HERM_SHIFT_COLD" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_cold/app" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_warm/app" >/dev/null
+SHIFT_LINE=$((WANT_PANIC_LINE + 4))
+set +e
+D5_SHIFT_PANIC=$("$TMP_DIR/d5_shift_warm/app" panic 2>&1)
+set -e
+if ! cmp -s "$TMP_DIR/d5_shift_cold/app" "$TMP_DIR/d5_shift_warm/app" || ! printf '%s' "$D5_SHIFT_PANIC" | grep -q "ulib/src/lib.pion:${SHIFT_LINE}:"; then
+  echo "FAIL [D.5-xpkg-shift-loc]: expected ulib/src/lib.pion:${SHIFT_LINE}: got '$D5_SHIFT_PANIC'" >&2
+  exit 1
+fi
+# Empty-stub generic-only dependency file rename must invalidate downstream CAS
+RENAME_WS="$TMP_DIR/ws_empty_stub_rename"
+mkdir -p "$RENAME_WS/tiny/src" "$RENAME_WS/app/src" "$TMP_DIR/d5_ren_cold" "$TMP_DIR/d5_ren_warm"
+cat > "$RENAME_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["tiny", "app"]
+EOF
+cat > "$RENAME_WS/tiny/pion.toml" <<'EOF'
+[package]
+name = "tiny"
+version = "0.1.0"
+EOF
+cat > "$RENAME_WS/tiny/src/old.pion" <<'EOF'
+pub fn get[T](opt : Option[T]) -> T { match opt { Some(v) => v, None => panic("missing") } }
+EOF
+cat > "$RENAME_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+tiny = { path = "../tiny" }
+EOF
+cat > "$RENAME_WS/app/src/main.pion" <<'EOF'
+import "tiny"
+pub fn main(world : World) -> Int {
+  let _ = world
+  let none_opt : Option[Int] = None
+  tiny::get(none_opt)
+}
+EOF
+CAS_REN_WARM="$TMP_DIR/cas_ren_warm"
+CAS_REN_COLD="$TMP_DIR/cas_ren_cold"
+mkdir -p "$CAS_REN_WARM" "$CAS_REN_COLD"
+PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
+mv "$RENAME_WS/tiny/src/old.pion" "$RENAME_WS/tiny/src/new.pion"
+PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
+PION_CACHE_DIR="$CAS_REN_COLD" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_cold/app" >/dev/null
+set +e
+D5_REN_COLD_PANIC=$("$TMP_DIR/d5_ren_cold/app" 2>&1)
+D5_REN_WARM_PANIC=$("$TMP_DIR/d5_ren_warm/app" 2>&1)
+set -e
+if ! cmp -s "$TMP_DIR/d5_ren_cold/app" "$TMP_DIR/d5_ren_warm/app" || [ "$D5_REN_COLD_PANIC" != "$D5_REN_WARM_PANIC" ] || ! printf '%s' "$D5_REN_WARM_PANIC" | grep -q "tiny/src/new.pion:1:"; then
+  echo "FAIL [D.5-empty-stub-rename]: expected tiny/src/new.pion:1: cold='$D5_REN_COLD_PANIC' warm='$D5_REN_WARM_PANIC'" >&2
+  exit 1
+fi
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
