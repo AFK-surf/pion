@@ -5702,7 +5702,7 @@ SEG_PIDS=""
 # Reuses the full_features program built by section [4/5].
 FULL_WASM="$TMP_DIR/full_features.wasm"
 
-echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 2, dev + --release) ==="
+echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 3, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
 for mode_wasm in "dev:$FULL_WASM" "release:$FULL_REL_WASM"; do
@@ -5717,8 +5717,8 @@ const [wasmPath, rtPath, modeLabel] = process.argv.slice(1);
 const rtLabel = path.basename(rtPath) + "/" + modeLabel;
 const mod = await import(pathToFileURL(rtPath).href);
 const { createPionRuntime, PION_WASM_RT_ABI } = mod;
-if (PION_WASM_RT_ABI !== 2) {
-  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 2, got", PION_WASM_RT_ABI);
+if (PION_WASM_RT_ABI !== 3) {
+  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 3, got", PION_WASM_RT_ABI);
   process.exit(1);
 }
 const bytes = fs.readFileSync(wasmPath);
@@ -5731,8 +5731,8 @@ const rt = createPionRuntime({
 });
 const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
 const abiExp = instance.exports.__pion_wasm_rt_abi;
-if (!abiExp || abiExp.value !== 2) {
-  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 2, got", abiExp);
+if (!abiExp || abiExp.value !== 3) {
+  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 3, got", abiExp);
   process.exit(1);
 }
 rt.bindExports(instance.exports);
@@ -5742,10 +5742,10 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   process.exit(1);
 }
 
-// 2a. Forward guard: forged mismatched ABI version (v1) must throw in bindExports
-{
+// 2a. Forward guard: forged mismatched ABI versions (v1 and v2) must throw in bindExports
+for (const badVer of [1, 2]) {
   const rtBad = createPionRuntime();
-  const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: 1 } };
+  const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: badVer } };
   let threw = false;
   try {
     rtBad.bindExports(forged);
@@ -5753,7 +5753,7 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
     threw = String(err && err.message ? err.message : err).includes("Pion Wasm runtime ABI mismatch");
   }
   if (!threw) {
-    console.error("FAIL (" + rtLabel + "): bindExports did not throw ABI mismatch for forged v1");
+    console.error("FAIL (" + rtLabel + "): bindExports did not throw ABI mismatch for forged v" + badVer);
     process.exit(1);
   }
 }
@@ -5775,19 +5775,42 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   }
 }
 
-// 3. Reverse guard: stale runtime missing __pion_rt_abi_v2 must fail instantiate with WebAssembly.LinkError
+// 3a. Reverse guard (v3 module + stale v2 host): missing __pion_rt_abi_v3 must fail instantiate with WebAssembly.LinkError
 {
   const rtStale = createPionRuntime();
-  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt } };
-  delete staleImports.pion_rt.__pion_rt_abi_v2;
+  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v2: () => {} } };
+  delete staleImports.pion_rt.__pion_rt_abi_v3;
   let okLinkErr = false;
   try {
     await WebAssembly.instantiate(bytes, staleImports);
   } catch (err) {
-    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v2");
+    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v3");
   }
   if (!okLinkErr) {
-    console.error("FAIL (" + rtLabel + "): stale runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v2");
+    console.error("FAIL (" + rtLabel + "): stale v2 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v3");
+    process.exit(1);
+  }
+}
+
+// 3b. Cross-direction guard (legacy v2 module + v3 host): module importing pion_rt.__pion_rt_abi_v2 must fail with WebAssembly.LinkError
+{
+  const v2ModBytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x1c, 0x01,
+      0x07, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74,
+      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x32,
+      0x00, 0x00,
+  ]);
+  const rtNew = createPionRuntime();
+  let okV2LinkErr = false;
+  try {
+    await WebAssembly.instantiate(v2ModBytes, rtNew.imports);
+  } catch (err) {
+    okV2LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v2");
+  }
+  if (!okV2LinkErr) {
+    console.error("FAIL (" + rtLabel + "): v3 runtime did not reject legacy v2 module with WebAssembly.LinkError");
     process.exit(1);
   }
 }
@@ -5806,7 +5829,7 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   }
 }
 
-console.log("  p82c ABI handshake (" + rtLabel + "): v2 ok + forward v1/missing guard + reverse LinkError + P82-E overflow guard OK");
+console.log("  p82c ABI handshake (" + rtLabel + "): v3 ok + forward v1/v2/missing guard + reverse/v2 LinkError + P82-E overflow guard OK");
 ' "$wasm_file" "$rt_path" "$mode_label"
   done
 done
@@ -7255,11 +7278,12 @@ const { pathToFileURL } = require("url");
     }
     return live;
   };
-  // Only the 8 tuple elements + 1 backing buffer owned by immortal global PAIRS remain live.
+  // Pure-Wasm pion_rc_immortalize matches C pion_rt.c recursive Array/Map immortalization,
+  // marking all 8 tuple elements immortal so only the 1 raw backing buffer owned by PAIRS stays non-immortal.
   const baseLive = countNonImmortal();
   const probe1 = instance.exports.w3a_temp_probe(20);
   const afterLive = countNonImmortal();
-  if (baseLive !== 9 || afterLive !== baseLive || probe1 <= 0) {
+  if (baseLive !== 1 || afterLive !== baseLive || probe1 <= 0) {
     console.error("FAIL w3a leak check: baseLive=" + baseLive + " afterLive=" + afterLive + " probe1=" + probe1);
     process.exit(1);
   }
@@ -8125,5 +8149,514 @@ const { pathToFileURL } = require("url");
   console.log("  wasm_size_opts (Wave 3C extern C helper clash nat=43 wasm=43): OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3c_clash.wasm" "$PION_WASM_RT" "$W3C_CLASH_NAT"
+
+echo "=== Track P Wave P1: Zero-Import Pure-Wasm Instantiation, Native Math, Deep Drop, Large Recycle & OOM Trap ==="
+P1_DIR="$TMP_DIR/wave_p1"
+mkdir -p "$P1_DIR"
+cat > "$P1_DIR/pure_plugin.pion" <<'EOF'
+enum Chain {
+  Nil
+  Cons(Int, Chain)
+}
+
+struct BigBox {
+  a : Int64
+  b : Int64
+  c : Int64
+  d : Int64
+}
+
+let IMM_NUMS : Array[Int] = [10, 20, 30, 40]
+
+extern "C" fn c_fflush(p : Ptr) -> Int = "fflush"
+
+fn bit_eq_f64(a : Double, b : Double) -> Bool {
+  a.to_bits() == b.to_bits()
+}
+
+fn bit_eq_f32(a : Float, b : Float) -> Bool {
+  a.to_bits() == b.to_bits()
+}
+
+pub extern "C" fn p1_math_check() -> Int = "p1_math_check" {
+  let nz : Double = -0.0
+  let pz : Double = 0.0
+  let mut ok = true
+  if !bit_eq_f64(math_abs(-3.25), 3.25) { ok = false }
+  if !bit_eq_f64(math_abs(nz), pz) { ok = false }
+  if !bit_eq_f64(math_floor(-1.2), -2.0) { ok = false }
+  if !bit_eq_f64(math_ceil(1.2), 2.0) { ok = false }
+  if !bit_eq_f64(math_trunc(-1.9), -1.0) { ok = false }
+  if !bit_eq_f64(math_sqrt(9.0), 3.0) { ok = false }
+  // C99 round tie-away-from-zero + -0.0 sign preservation + sub-half precision edge
+  if !bit_eq_f64(math_round(0.5), 1.0) { ok = false }
+  if !bit_eq_f64(math_round(-0.5), -1.0) { ok = false }
+  if !bit_eq_f64(math_round(2.5), 3.0) { ok = false }
+  if !bit_eq_f64(math_round(-2.5), -3.0) { ok = false }
+  if !bit_eq_f64(math_round(0.49999999999999994), 0.0) { ok = false }
+  if !bit_eq_f64(math_round(-0.49999999999999994), -0.0) { ok = false }
+  if !bit_eq_f64(math_round(nz), nz) { ok = false }
+  if !bit_eq_f64(math_round(4503599627370496.0), 4503599627370496.0) { ok = false }
+  if !(math_round(0.0 / 0.0)).is_nan() { ok = false }
+  if !(math_round(1.0 / 0.0)).is_inf() { ok = false }
+  // f32 native ops + roundf
+  let f_half : Float = 0.5f
+  let f_nhalf : Float = -0.5f
+  let f_sub : Float = 0.49999997f
+  let f_nsub : Float = -0.49999997f
+  let f_nz : Float = -0.0f
+  if !bit_eq_f32((-3.5f).abs(), 3.5f) { ok = false }
+  if !bit_eq_f32((-1.2f).floor(), -2.0f) { ok = false }
+  if !bit_eq_f32((1.2f).ceil(), 2.0f) { ok = false }
+  if !bit_eq_f32((-1.9f).trunc(), -1.0f) { ok = false }
+  if !bit_eq_f32((16.0f).sqrt(), 4.0f) { ok = false }
+  if !bit_eq_f32(f_half.round(), 1.0f) { ok = false }
+  if !bit_eq_f32(f_nhalf.round(), -1.0f) { ok = false }
+  if !bit_eq_f32(f_sub.round(), 0.0f) { ok = false }
+  if !bit_eq_f32(f_nsub.round(), f_nz) { ok = false }
+  if !bit_eq_f32(f_nz.round(), f_nz) { ok = false }
+  if c_fflush(ptr_null()) != 0 { ok = false }
+  if ok { 1 } else { 0 }
+}
+
+pub extern "C" fn p1_deep_drop(depth : Int) -> Int = "p1_deep_drop" {
+  let mut cur : Chain = Chain::Nil
+  let mut i = 0
+  while i < depth {
+    cur = Chain::Cons(i, cur)
+    i = i + 1
+  }
+  let head_val = match cur {
+    Chain::Cons(v, _) => v
+    Chain::Nil => -1
+  }
+  // cur drops on return via pure-Wasm zero-alloc intrusive defer stack (> 64 depth)
+  head_val + IMM_NUMS.length()
+}
+
+pub extern "C" fn p1_large_cycle(iters : Int) -> Int = "p1_large_cycle" {
+  let mut acc = 0
+  let mut i = 0
+  while i < iters {
+    let a : Array[Int64] = Array::with_capacity(512)
+    let p = ptr_alloc(4096L)
+    ptr_write_i64(p, 0L, (i + 7).to_int64())
+    let v = ptr_read_i64(p, 0L).to_int()
+    ptr_free(p)
+    let b = BigBox::{ a: v.to_int64(), b: 1L, c: 2L, d: a.length().to_int64() }
+    let f = fn(k : Int) -> Int { k + b.a.to_int() }
+    acc = acc + f(1) - i
+    i = i + 1
+  }
+  acc
+}
+
+pub extern "C" fn p1_oom_alloc(bytes : Int64) -> Int = "p1_oom_alloc" {
+  let p = ptr_alloc(bytes)
+  ptr_free(p)
+  1
+}
+
+extern "C" fn ext_fabs(x : Double) -> Double = "fabs"
+extern "C" fn ext_round(x : Double) -> Double = "round"
+
+pub extern "C" fn p1_direct_fabs(x : Double) -> Double = "p1_direct_fabs" {
+  ext_fabs(x)
+}
+
+pub extern "C" fn p1_fabs_ptr() -> Ptr = "p1_fabs_ptr" {
+  c_fn_ptr(ext_fabs)
+}
+
+pub extern "C" fn p1_round_ptr() -> Ptr = "p1_round_ptr" {
+  c_fn_ptr(ext_round)
+}
+
+pub extern "C" fn p1_steady_mixed_alloc_round() -> Int = "p1_steady_mixed_alloc_round" {
+  // 80 x 1000B + 80 x 4000B + 1 x 32B allocated then freed in allocation order:
+  // O(1) size-class buckets must reuse all blocks with zero linear heap growth across rounds.
+  let ptrs = ptr_alloc(161L * 8L)
+  let mut i = 0
+  while i < 80 {
+    ptr_write_ptr(ptrs, (i * 8).to_int64(), ptr_alloc(1000L))
+    ptr_write_ptr(ptrs, ((80 + i) * 8).to_int64(), ptr_alloc(4000L))
+    i = i + 1
+  }
+  ptr_write_ptr(ptrs, 160L * 8L, ptr_alloc(32L))
+  i = 0
+  while i < 161 {
+    ptr_free(ptr_read_ptr(ptrs, (i * 8).to_int64()))
+    i = i + 1
+  }
+  ptr_free(ptrs)
+  161
+}
+
+pub extern "C" fn p1_clear_channels(items : Array[Channel[String]]) -> Int = "p1_clear_channels" {
+  items.clear()
+  items.length()
+}
+
+pub extern "C" fn p1_block_size(sz : Int64) -> Int = "p1_block_size" {
+  let p = ptr_alloc(sz)
+  let bsz = ptr_read_i32(p, -8L)
+  ptr_free(p)
+  bsz
+}
+
+pub extern "C" fn p1_live_64k_peak(count : Int) -> Int = "p1_live_64k_peak" {
+  let ptrs = ptr_alloc((count * 8).to_int64())
+  let mut i = 0
+  while i < count {
+    let b = ptr_alloc(65536L)
+    ptr_write_i32(b, 0L, i + 1)
+    ptr_write_ptr(ptrs, (i * 8).to_int64(), b)
+    i = i + 1
+  }
+  let mut sum = 0
+  i = 0
+  while i < count {
+    let b = ptr_read_ptr(ptrs, (i * 8).to_int64())
+    sum = sum + ptr_read_i32(b, 0L)
+    ptr_free(b)
+    i = i + 1
+  }
+  ptr_free(ptrs)
+  sum
+}
+EOF
+
+cat > "$P1_DIR/shadow_math.pion" <<'EOF'
+pub extern "C" fn my_fabs(x : Double) -> Double = "fabs" { x + 100.0 }
+pub extern "C" fn my_round(x : Double) -> Double = "round" { x + 200.0 }
+pub extern "C" fn run_shadow(x : Double) -> Double = "run_shadow" {
+  my_fabs(x) + my_round(x)
+}
+EOF
+
+cat > "$P1_DIR/cross_alloc_js.pion" <<'EOF'
+pub extern "C" fn grow_and_drop(iters : Int) -> Int = "grow_and_drop" {
+  let mut acc = 0
+  let mut i = 0
+  while i < iters {
+    // Array grows past 512B via JS pion_arr_push (rawAlloc), then drops in pure-Wasm (__pion_raw_free -> slabCtl+96..275)
+    let a : Array[Int64] = []
+    let mut j = 0
+    while j < 256 {
+      a.push((i + j).to_int64())
+      j = j + 1
+    }
+    acc = acc + a[255].to_int() - i
+    i = i + 1
+  }
+  acc
+}
+EOF
+
+PION_CACHE_DIR="$P1_DIR/cas_dev" "$PIONC" build --target wasm32 --no-main "$P1_DIR/pure_plugin.pion" -o "$P1_DIR/pure_plugin_dev.wasm"
+PION_CACHE_DIR="$P1_DIR/cas_rel" "$PIONC" build --release --target wasm32 --no-main "$P1_DIR/pure_plugin.pion" -o "$P1_DIR/pure_plugin_rel.wasm"
+PION_CACHE_DIR="$P1_DIR/cas_sh" "$PIONC" build --release --target wasm32 --no-main "$P1_DIR/shadow_math.pion" -o "$P1_DIR/shadow_math.wasm"
+PION_CACHE_DIR="$P1_DIR/cas_xalloc" "$PIONC" build --release --target wasm32 --no-main "$P1_DIR/cross_alloc_js.pion" -o "$P1_DIR/cross_alloc_js.wasm"
+
+for wp in "$P1_DIR/pure_plugin_dev.wasm" "$P1_DIR/pure_plugin_rel.wasm"; do
+node -e '
+const fs = require("fs");
+const [wasmPath] = process.argv.slice(1);
+const bytes = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(bytes)) { console.error("FAIL Wave P1: invalid wasm", wasmPath); process.exit(1); }
+const mod = new WebAssembly.Module(bytes);
+const imps = WebAssembly.Module.imports(mod);
+if (imps.length !== 0) {
+  console.error("FAIL Wave P1: expected 0 imports for pure plugin, got:", imps);
+  process.exit(1);
+}
+// Instantiate with ZERO JS glue and empty imports object!
+const inst = new WebAssembly.Instance(mod, {});
+const exp = inst.exports;
+const countLive = () => {
+  const dv = new DataView(exp.memory.buffer);
+  const ctl = exp.__pion_slab_ctl.value >>> 0;
+  const hp = dv.getUint32(ctl + 36, true);
+  const hb = dv.getUint32(ctl + 44, true);
+  let cur = hb, live = 0;
+  while (cur + 8 <= hp) {
+    const sz = dv.getUint32(cur, true);
+    const magic = dv.getUint32(cur + 4, true);
+    if (sz < 16 || cur + sz > hp) { console.error("FAIL Wave P1 heap corrupt", cur, sz, hp); process.exit(1); }
+    if (magic === 0x50494f4e) {
+      const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+      if ((flags & 2) === 0) live++;
+    }
+    cur += sz;
+  }
+  return live;
+};
+if (exp.p1_math_check() !== 1) { console.error("FAIL Wave P1 math check"); process.exit(1); }
+// 1. Address-taken native float math (`c_fn_ptr(fabs)` & `c_fn_ptr(round)`) + direct call in same zero-import module
+if (exp.p1_direct_fabs(-3.5) !== 3.5) { console.error("FAIL Wave P1 direct_fabs"); process.exit(1); }
+const fabsSlot = Number(exp.p1_fabs_ptr());
+const roundSlot = Number(exp.p1_round_ptr());
+if (fabsSlot <= 0 || roundSlot <= 0) { console.error("FAIL Wave P1 fn ptr slots:", fabsSlot, roundSlot); process.exit(1); }
+const fabsFn = exp.__indirect_function_table.get(fabsSlot);
+const roundFn = exp.__indirect_function_table.get(roundSlot);
+if (!fabsFn || fabsFn(-3.5) !== 3.5 || !roundFn || roundFn(2.5) !== 3.0) {
+  console.error("FAIL Wave P1 indirect math call:", fabsFn && fabsFn(-3.5), roundFn && roundFn(2.5));
+  process.exit(1);
+}
+// 2. Deep drop (>64) & large recycle
+const baseLive = countLive();
+const dRes = exp.p1_deep_drop(2000);
+if (dRes !== 2003) { console.error("FAIL Wave P1 deep_drop:", dRes); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P1 deep_drop leak:", countLive(), baseLive); process.exit(1); }
+const cRes = exp.p1_large_cycle(200);
+if (cRes !== 1600) { console.error("FAIL Wave P1 large_cycle:", cRes); process.exit(1); }
+if (countLive() !== baseLive) { console.error("FAIL Wave P1 large_cycle leak:", countLive(), baseLive); process.exit(1); }
+// 3. Steady-state 12-round mixed large alloc/free (80x1000B + 80x4000B + 1x32B): heap_ptr must stay flat after round 1
+const getHeapUsed = () => {
+  const dv = new DataView(exp.memory.buffer);
+  const ctl = exp.__pion_slab_ctl.value >>> 0;
+  return dv.getUint32(ctl + 36, true) - dv.getUint32(ctl + 44, true);
+};
+exp.p1_steady_mixed_alloc_round();
+const heapAfterR1 = getHeapUsed();
+for (let r = 2; r <= 12; r++) {
+  if (exp.p1_steady_mixed_alloc_round() !== 161) { console.error("FAIL Wave P1 steady round", r); process.exit(1); }
+}
+const heapAfterR12 = getHeapUsed();
+if (heapAfterR12 !== heapAfterR1 || countLive() !== baseLive) {
+  console.error("FAIL Wave P1 steady-state heap grew:", heapAfterR1, "->", heapAfterR12, "live:", countLive());
+  process.exit(1);
+}
+// 4. Entry overflow guard (>0x7FFFFFE8)
+for (const badBytes of [2147483640n, 4294900000n]) {
+  let trapped = false;
+  try { exp.p1_oom_alloc(badBytes); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
+  if (!trapped) { console.error("FAIL Wave P1 expected RuntimeError trap for", badBytes); process.exit(1); }
+}
+if (exp.p1_math_check() !== 1) { console.error("FAIL Wave P1 post-overflow re-entry"); process.exit(1); }
+
+// 5. Real memory.grow == -1 OOM test: patch Section 5 memory limits to (min=init, max=init+1),
+//    verify exact min_grow=1 succeeds, next legal request traps on memory.grow == -1, and subsequent small alloc works.
+function patchMemoryMax(buf, deltaMax) {
+  const out = [];
+  const pushU32 = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); };
+  let p = 8;
+  for (let i = 0; i < 8; i++) out.push(buf[i]);
+  let patchedInit = -1;
+  while (p < buf.length) {
+    const id = buf[p++];
+    let sz = 0, sh = 0;
+    while (true) { const b = buf[p++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }
+    const end = p + sz;
+    if (id === 5) {
+      let q = p;
+      let cnt = 0, csh = 0;
+      while (true) { const b = buf[q++]; cnt |= (b & 0x7f) << csh; if ((b & 0x80) === 0) break; csh += 7; }
+      const flags = buf[q++];
+      let init = 0, ish = 0;
+      while (true) { const b = buf[q++]; init |= (b & 0x7f) << ish; if ((b & 0x80) === 0) break; ish += 7; }
+      patchedInit = init;
+      const sec = [];
+      const pushS = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; sec.push(b); } while (v); };
+      pushS(cnt);
+      sec.push(0x01); // limits: has max
+      pushS(init);
+      pushS(init + deltaMax);
+      out.push(5);
+      pushU32(sec.length);
+      for (const x of sec) out.push(x);
+    } else {
+      out.push(id);
+      pushU32(sz);
+      for (let i = p; i < end; i++) out.push(buf[i]);
+    }
+    p = end;
+  }
+  return { bytes: new Uint8Array(out), initPages: patchedInit };
+}
+const probeInst = new WebAssembly.Instance(mod, {});
+const pe = probeInst.exports;
+const dvOrig = new DataView(pe.memory.buffer);
+const ctlOrig = pe.__pion_slab_ctl.value >>> 0;
+const availOrig = dvOrig.getUint32(ctlOrig + 40, true) - dvOrig.getUint32(ctlOrig + 36, true);
+const reqFirst = availOrig + 1024;
+const roundLarge = (bytes) => {
+  const need = ((bytes + 7) & ~7) + 8;
+  const target = need - 16;
+  let sz = 512;
+  while (sz < target) sz *= 2;
+  const tq = (sz >>> 1) + (sz >>> 2);
+  return (target <= tq ? tq : sz) + 16;
+};
+// 4b. Power-of-two large-block sizing (no +50% header blowup) + 14 simultaneous 64 KiB live buffers inside 19-page cap
+if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || exp.p1_block_size(524288n) !== 524304) {
+  console.error("FAIL Wave P1 pow2 block sizes:", exp.p1_block_size(4096n), exp.p1_block_size(65536n), exp.p1_block_size(524288n));
+  process.exit(1);
+}
+{
+  const initPagesPeak = pe.memory.buffer.byteLength >>> 16;
+  const targetMaxPages = Math.max(initPagesPeak, 19);
+  const { bytes: peakBytes } = patchMemoryMax(bytes, targetMaxPages - initPagesPeak);
+  const peakInst = new WebAssembly.Instance(new WebAssembly.Module(peakBytes), {});
+  const peakSum = peakInst.exports.p1_live_64k_peak(14);
+  if (peakSum !== 105) {
+    console.error("FAIL Wave P1 14x64KiB live peak under 19-page cap:", peakSum);
+    process.exit(1);
+  }
+}
+const needPages = Math.ceil((roundLarge(reqFirst) - availOrig) / 65536);
+if (needPages < 1 || needPages >= 16) {
+  console.error("FAIL Wave P1 unexpected needPages for min_grow fallback test:", needPages);
+  process.exit(1);
+}
+const { bytes: cappedBytes, initPages } = patchMemoryMax(bytes, needPages);
+const cappedInst = new WebAssembly.Instance(new WebAssembly.Module(cappedBytes), {});
+const ce = cappedInst.exports;
+const cdv0 = new DataView(ce.memory.buffer);
+const cctl = ce.__pion_slab_ctl.value >>> 0;
+const avail0 = cdv0.getUint32(cctl + 40, true) - cdv0.getUint32(cctl + 36, true);
+const req0 = avail0 + 1024;
+// Request just over remaining space in initial pages so exponential grow (16 pages) fails,
+// falling back to exact min_grow = needPages (reaching max = initPages + needPages)!
+if (ce.p1_oom_alloc(BigInt(req0)) !== 1) { console.error("FAIL Wave P1 min_grow fallback"); process.exit(1); }
+if (ce.memory.buffer.byteLength !== (initPages + needPages) * 65536) {
+  console.error("FAIL Wave P1 expected exact max pages:", ce.memory.buffer.byteLength, (initPages + needPages) * 65536);
+  process.exit(1);
+}
+// Next legal request (> remaining page capacity, well below 0x7FFFFFE8) must trap on memory.grow == -1!
+const cdv1 = new DataView(ce.memory.buffer);
+const avail1 = cdv1.getUint32(cctl + 40, true) - cdv1.getUint32(cctl + 36, true);
+let growTrapped = false;
+try { ce.p1_oom_alloc(BigInt(avail1 + 1024)); } catch (e) { growTrapped = e instanceof WebAssembly.RuntimeError; }
+if (!growTrapped) { console.error("FAIL Wave P1 legal memory.grow OOM did not trap"); process.exit(1); }
+// Subsequent small alloc/free and math call must succeed cleanly after OOM trap!
+if (ce.p1_oom_alloc(128n) !== 1 || ce.p1_math_check() !== 1) {
+  console.error("FAIL Wave P1 post-OOM-trap recovery failed");
+  process.exit(1);
+}
+console.log("  wave_p1_pure_zero_glue (" + wasmPath.split("/").pop() + " imports=0 fn_ptr=ok steady=" + heapAfterR1 + "B oom_grow_trap=ok leaked=0): OK");
+' "$wp"
+done
+
+# 6. Host-created Array[Channel[String]] passed into zero-import plugin `p1_clear_channels` (both Node & Web runtimes):
+#    queued String RC must drop 2 -> 1 and channel ring buffer must be freed with leaked=0!
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const prt = rt.imports.pion_rt;
+  const s = rt.mkStr ? rt.mkStr("host-channel-payload") : prt.pion_str_concat(prt.pion_int_to_str(42n), prt.pion_int_to_str(99n));
+  const ch = prt.pion_chan_new(4n, 1);
+  if (prt.pion_chan_send(ch, s) !== 1) { console.error("FAIL p1_clear_channels send"); process.exit(1); }
+  const arr = prt.pion_arr_new(1n, 1);
+  prt.pion_arr_push_owned(arr, ch);
+  const dvBefore = new DataView(instance.exports.memory.buffer);
+  const sAddr = Number(s);
+  const rcBefore = dvBefore.getUint32(sAddr - 20, true) + dvBefore.getUint32(sAddr - 16, true);
+  if (rcBefore !== 2) { console.error("FAIL p1_clear_channels expected RC=2 before clear, got:", rcBefore); process.exit(1); }
+  const remLen = instance.exports.p1_clear_channels(arr);
+  if (remLen !== 0) { console.error("FAIL p1_clear_channels len:", remLen); process.exit(1); }
+  const dvAfter = new DataView(instance.exports.memory.buffer);
+  const rcAfter = dvAfter.getUint32(sAddr - 20, true) + dvAfter.getUint32(sAddr - 16, true);
+  if (rcAfter !== 1) { console.error("FAIL p1_clear_channels expected RC=1 after clear, got:", rcAfter); process.exit(1); }
+  prt.pion_rc_dec(arr);
+  prt.pion_rc_dec(s);
+  // 6b. Channel grow OOM must NOT leak RC on the unsent value
+  {
+    const patchMaxZero = (buf) => {
+      const out = [];
+      const pushU32 = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v); };
+      let p = 8;
+      for (let i = 0; i < 8; i++) out.push(buf[i]);
+      while (p < buf.length) {
+        const id = buf[p++];
+        let sz = 0, sh = 0;
+        while (true) { const b = buf[p++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }
+        const end = p + sz;
+        if (id === 5) {
+          let q = p, cnt = 0, csh = 0;
+          while (true) { const b = buf[q++]; cnt |= (b & 0x7f) << csh; if ((b & 0x80) === 0) break; csh += 7; }
+          q++; // flags
+          let init = 0, ish = 0;
+          while (true) { const b = buf[q++]; init |= (b & 0x7f) << ish; if ((b & 0x80) === 0) break; ish += 7; }
+          const sec = [];
+          const pushS = (v) => { do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; sec.push(b); } while (v); };
+          pushS(cnt); sec.push(0x01); pushS(init); pushS(init);
+          out.push(5); pushU32(sec.length); for (const x of sec) out.push(x);
+        } else {
+          out.push(id); pushU32(sz); for (let i = p; i < end; i++) out.push(buf[i]);
+        }
+        p = end;
+      }
+      return new Uint8Array(out);
+    };
+    const rtOom = mod.createPionRuntime({});
+    const { instance: instOom } = await WebAssembly.instantiate(patchMaxZero(bytes), rtOom.imports);
+    rtOom.bindExports(instOom.exports);
+    const prtO = rtOom.imports.pion_rt;
+    const chO = prtO.pion_chan_new(4n, 1);
+    const probe = rtOom.mkStr ? rtOom.mkStr("oom-rc-probe") : prtO.pion_str_concat(prtO.pion_int_to_str(1n), prtO.pion_int_to_str(2n));
+    for (let k = 0; k < 8; k++) prtO.pion_chan_send(chO, probe);
+    // Exhaust remaining free space inside fixed initial pages so next 128B ring-buffer grow triggers OOM!
+    const ctlO = instOom.exports.__pion_slab_ctl.value >>> 0;
+    const dvO = new DataView(instOom.exports.memory.buffer);
+    while (dvO.getUint32(ctlO + 40, true) - dvO.getUint32(ctlO + 36, true) >= 128) {
+      prtO.pion_ptr_alloc(112n);
+    }
+    const probeAddr = Number(probe);
+    const rcPre = dvO.getUint32(probeAddr - 20, true) + dvO.getUint32(probeAddr - 16, true);
+    let oomThrew = false;
+    try { prtO.pion_chan_send(chO, probe); } catch (e) { oomThrew = true; }
+    const rcPost = dvO.getUint32(probeAddr - 20, true) + dvO.getUint32(probeAddr - 16, true);
+    if (!oomThrew || rcPost !== rcPre) {
+      console.error("FAIL p1_chan_grow_oom_rc:", { oomThrew, rcPre, rcPost });
+      process.exit(1);
+    }
+  }
+  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$P1_DIR/pure_plugin_rel.wasm" "$rt_path"
+done
+
+node -e '
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const mod = new WebAssembly.Module(bytes);
+if (WebAssembly.Module.imports(mod).length !== 0) { console.error("FAIL shadow_math imports"); process.exit(1); }
+const inst = new WebAssembly.Instance(mod, {});
+const r = inst.exports.run_shadow(-3.5);
+if (r !== 293.0) { console.error("FAIL shadow_math expected 293.0 got", r); process.exit(1); }
+console.log("  wave_p1_shadow_math (imports=0 run_shadow(-3.5)=293.0): OK");
+' "$P1_DIR/shadow_math.wasm"
+
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const rt = mod.createPionRuntime({});
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const r = instance.exports.grow_and_drop(300);
+  if (r !== 300 * 255) { console.error("FAIL cross_alloc_js result:", r); process.exit(1); }
+  const memBytes = instance.exports.memory.buffer.byteLength;
+  if (memBytes > 2 * 1024 * 1024) {
+    console.error("FAIL cross_alloc_js memory grew too large (JS alloc / Wasm free split!):", memBytes);
+    process.exit(1);
+  }
+  console.log("  wave_p1_cross_alloc_recycle (" + rtPath.split("/").pop() + " mem=" + memBytes + "B): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$P1_DIR/cross_alloc_js.wasm" "$rt_path"
+done
 
 echo "p29c_wasm32 E2E: OK"

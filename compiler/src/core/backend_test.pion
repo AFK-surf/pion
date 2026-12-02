@@ -20566,6 +20566,7 @@ test "wave2_pr_e_wasm_size_opts_unit_checks" {
     fn_table_idx: Map([]),
     fn_table_list: [],
     slot_drop_masks: Map([]),
+    native_math_wrappers: Map([]),
   }
   let body_f64 = wasm_compile_func(ctx_cast, parsed_cast.funcs[0], None)
   let body_f32 = wasm_compile_func(ctx_cast, parsed_cast.funcs[1], None)
@@ -25923,4 +25924,98 @@ test "p130 wasm32 compact array index/OOB helpers, 1B exhaustive match trap, and
   let c_mp = emit_qbe_package_multi_entry(ccr_mp.pkg, ccr_mp.tc, true, true, [], true, "main", false).ssa
   assert_true(c_mp.contains("export function w $__pion_pkg_w3cc_w_arr_get4(w "), c_mp)
   assert_true(c_mp.contains("function w $__pion_pkg_w3cc_w_arr_get4_1("), c_mp)
+}
+
+///|
+test "wasm_plugin_p1_zero_imports_and_math" {
+  // Wave P1: pure-logic module using structs, closures, deep RC drop, large Array::with_capacity,
+  // ptr_alloc/ptr_free, immortal globals, fflush, and f64/f32 abs/floor/ceil/trunc/sqrt/round
+  // must emit ZERO pion_rt.* imports (not even __pion_rt_abi_v3).
+  let src =
+  #|enum Node {
+  #|  Nil
+  #|  Cons(Int, Node)
+  #|}
+  #|
+  #|struct Boxed {
+  #|  a : Int64
+  #|  b : Int64
+  #|}
+  #|
+  #|let INIT_ARR : Array[Int] = [1, 2, 3, 4]
+  #|
+  #|extern "C" fn c_fflush(p : Ptr) -> Int = "fflush"
+  #|extern "C" fn c_fabs(x : Double) -> Double = "fabs"
+  #|
+  #|pub extern "C" fn p1_run(x : Double, y : Float) -> Int = "p1_run" {
+  #|  let m = math_abs(x) + math_floor(x) + math_ceil(x) + math_trunc(x) + math_sqrt(4.0) + math_round(x)
+  #|  let mf = y.abs() + y.floor() + y.ceil() + y.trunc() + y.sqrt() + y.round()
+  #|  let fp = c_fn_ptr(c_fabs)
+  #|  let mut list : Node = Node::Nil
+  #|  let mut i = 0
+  #|  while i < 80 {
+  #|    list = Node::Cons(i, list)
+  #|    i = i + 1
+  #|  }
+  #|  let big : Array[Int64] = Array::with_capacity(512)
+  #|  let p = ptr_alloc(128L)
+  #|  ptr_write_i64(p, 0L, 42L)
+  #|  let v = ptr_read_i64(p, 0L)
+  #|  ptr_free(p)
+  #|  let b = Boxed::{ a: v, b: big.length().to_int64() }
+  #|  let f = fn(k : Int) -> Int { k + b.a.to_int() + INIT_ARR.length() + (if fp != ptr_null() { 1 } else { 0 }) }
+  #|  let _ = c_fflush(ptr_null())
+  #|  f(m.to_int() + mf.to_int())
+  #|}
+  let prep = match cli_prepare_qbe_units("p1z", ["p1z.pion"], [src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let ssa = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let clean = cleanup_wasm32_rc_ssa_opts(ssa, 0)
+  let wbytes = emit_wasm_from_ssa(clean)
+  assert_true(wbytes.length() > 64, "expected valid wasm module for Wave P1 zero-import test")
+  let imps = test_aa1_extract_import_names(wbytes)
+  assert_eq(imps.length(), 0)
+
+  // Profiler mode (--profile=alloc,rc) must still route alloc & RC through pion_rt.* imports.
+  let prof_bytes = emit_wasm_from_ssa_units_prof(
+    [clean],
+    false,
+    WASM_PROF_ALLOC | WASM_PROF_RC,
+    fn(_s : String) -> Unit { () },
+  )
+  let prof_imps = test_aa1_extract_import_names(prof_bytes)
+  let mut has_abi = false
+  let mut has_alloc = false
+  let mut has_rc_dec = false
+  for sym in prof_imps {
+    if sym == "__pion_rt_abi_v" + WASM_RT_ABI_VERSION.to_string() { has_abi = true }
+    if sym == "pion_alloc" || sym == "pion_alloc_uninit" { has_alloc = true }
+    if sym == "pion_rc_dec" { has_rc_dec = true }
+  }
+  assert_true(has_abi, "profiled wasm must still import __pion_rt_abi_v3")
+  assert_true(has_alloc, "profiled wasm must still import pion_alloc/pion_alloc_uninit")
+  assert_true(has_rc_dec, "profiled wasm must still import pion_rc_dec")
+
+  // User-defined extern "C" symbols named "fabs" / "round" must take precedence over native lowering.
+  let shadow_src =
+  #|pub extern "C" fn my_fabs(x : Double) -> Double = "fabs" { x + 100.0 }
+  #|pub extern "C" fn my_round(x : Double) -> Double = "round" { x + 200.0 }
+  #|pub extern "C" fn call_shadows(x : Double) -> Double = "call_shadows" {
+  #|  my_fabs(x) + my_round(x)
+  #|}
+  let sprep = match cli_prepare_qbe_units("p1sh", ["p1sh.pion"], [shadow_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let sssa = emit_qbe_unit_entry_target(sprep, 0, true, "wasm32", "main", false)
+  let swbytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(sssa, 0))
+  assert_eq(test_aa1_extract_import_names(swbytes).length(), 0)
 }

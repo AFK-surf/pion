@@ -11,7 +11,7 @@ let WASM_TY_F64 : Int = 4
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
 // Wasm32 runtime ABI version (v2: 96B __pion_slab_ctl + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
-pub let WASM_RT_ABI_VERSION : Int = 2
+pub let WASM_RT_ABI_VERSION : Int = 3
 
 // Wasm32 profiler mode bitmask (CPU=1, ALLOC=2, RC=4)
 pub let WASM_PROF_CPU : Int = 1
@@ -2417,6 +2417,7 @@ struct WasmModCtx {
   import_map : Map[String, Int]
   internal_map : Map[String, Int]
   internal_ret_tys : Map[String, Int]
+  native_math_wrappers : Map[String, Bool]
   data_addrs : Map[String, Int]
   fn_table_idx : Map[String, Int]
   fn_table_list : Array[String]
@@ -4178,23 +4179,42 @@ fn wasm_emit_inst(
     let mut actual_ret = inst.dst_ty
     if str_code_at(callee, 0) == 36 {
       let sym = slice_str(callee, 1, callee.length())
-      match ctx.internal_map.get(sym) {
-        Some(fidx) => {
-          code.push(0x10) // call
-          wasm_push_u32(code, fidx)
-          actual_ret = match ctx.internal_ret_tys.get(sym) {
-            Some(rt) => rt
-            None => WASM_TY_VOID
-          }
+      let mut emitted_native_math = false
+      if ctx.native_math_wrappers.contains(sym) {
+        let (math_op, math_ty) = wasm_native_float_math_op(sym)
+        if math_op != 0 && inst.arg_tys.length() == 1 && inst.arg_tys[0] == math_ty && inst.dst_ty == math_ty {
+          code.push(math_op)
+          actual_ret = math_ty
+          emitted_native_math = true
         }
-        None =>
-        match ctx.import_map.get(sym) {
-          Some(iidx) => {
+      }
+      if !emitted_native_math {
+        match ctx.internal_map.get(sym) {
+          Some(fidx) => {
             code.push(0x10) // call
-            wasm_push_u32(code, iidx)
-            actual_ret = ctx.import_ret_tys[iidx]
+            wasm_push_u32(code, fidx)
+            actual_ret = match ctx.internal_ret_tys.get(sym) {
+              Some(rt) => rt
+              None => WASM_TY_VOID
+            }
           }
-          None => code.push(0x00) // unreachable
+          None =>
+          match ctx.import_map.get(sym) {
+            Some(iidx) => {
+              code.push(0x10) // call
+              wasm_push_u32(code, iidx)
+              actual_ret = ctx.import_ret_tys[iidx]
+            }
+            None => {
+              let (math_op, math_ty) = wasm_native_float_math_op(sym)
+              if math_op != 0 && inst.arg_tys.length() == 1 && inst.arg_tys[0] == math_ty && inst.dst_ty == math_ty {
+                code.push(math_op)
+                actual_ret = math_ty
+              } else {
+                code.push(0x00) // unreachable
+              }
+            }
+          }
         }
       }
     } else {
@@ -8656,24 +8676,642 @@ fn wasm_build_rc_dec_body(slow_imp_idx : Int) -> Array[Int] {
 }
 
 ///|
-/// Pure-Wasm internal `pion_alloc` / `pion_alloc_uninit` fast path (<= 512B slab + bump in linear memory).
-/// Falls back to JS import `slow_imp_idx` when payload_sz > 480 or heap_ptr + alloc_sz > heap_end.
+/// Return `(wasm_opcode, wasm_valtype)` when a direct external call `$sym(x)` maps
+/// 1:1 to a native 1-byte IEEE-754 Wasm float instruction, or `(0, 0)` otherwise.
+/// Note: `round`/`roundf` use C99 tie-away-from-zero (NOT Wasm `nearest` round-to-even)
+/// and are lowered via dedicated pure-Wasm helpers (`wasm_build_round_body`).
+fn wasm_native_float_math_op(sym : String) -> (Int, Int) {
+  if sym == "pion_math_abs" || sym == "fabs" {
+    (0x99, WASM_TY_F64) // f64.abs
+  } else if sym == "pion_math_ceil" || sym == "ceil" {
+    (0x9B, WASM_TY_F64) // f64.ceil
+  } else if sym == "pion_math_floor" || sym == "floor" {
+    (0x9C, WASM_TY_F64) // f64.floor
+  } else if sym == "trunc" {
+    (0x9D, WASM_TY_F64) // f64.trunc
+  } else if sym == "pion_math_sqrt" || sym == "sqrt" {
+    (0x9F, WASM_TY_F64) // f64.sqrt
+  } else if sym == "fabsf" {
+    (0x8B, WASM_TY_F32) // f32.abs
+  } else if sym == "ceilf" {
+    (0x8D, WASM_TY_F32) // f32.ceil
+  } else if sym == "floorf" {
+    (0x8E, WASM_TY_F32) // f32.floor
+  } else if sym == "truncf" {
+    (0x8F, WASM_TY_F32) // f32.trunc
+  } else if sym == "sqrtf" {
+    (0x91, WASM_TY_F32) // f32.sqrt
+  } else {
+    (0, 0)
+  }
+}
+
+///|
+/// Pure-Wasm C99 `round(x: f64) -> f64` / `roundf(x: f32) -> f32` (tie away from zero).
+/// Preserves exact IEEE-754 signed zeros (`-0.0`), `±Inf`, `NaN`, and sub-half boundaries.
+fn wasm_build_round_body(is_f32 : Bool) -> Array[Int] {
+  let ty_b = if is_f32 { 0x7D } else { 0x7C }
+  // 2 locals: 1=ax, 2=fl
+  let body : Array[Int] = [0x01, 0x02, ty_b]
+  // ax = abs(x)
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(if is_f32 { 0x8B } else { 0x99 })
+  body.push(0x22); wasm_push_u32(body, 1) // local.tee 1 (ax)
+  // fl = floor(ax)
+  body.push(if is_f32 { 0x8E } else { 0x9C })
+  body.push(0x22); wasm_push_u32(body, 2) // local.tee 2 (fl)
+  // val1 = fl + 1.0
+  if is_f32 {
+    body.push(0x43); body.push(0x00); body.push(0x00); body.push(0x80); body.push(0x3F)
+    body.push(0x92) // f32.add
+  } else {
+    body.push(0x44); body.push(0x00); body.push(0x00); body.push(0x00); body.push(0x00)
+    body.push(0x00); body.push(0x00); body.push(0xF0); body.push(0x3F)
+    body.push(0xA0) // f64.add
+  }
+  // val2 = fl
+  body.push(0x20); wasm_push_u32(body, 2)
+  // cond = (ax - fl) >= 0.5  (false for NaN / Inf-Inf)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 2)
+  if is_f32 {
+    body.push(0x93) // f32.sub
+    body.push(0x43); body.push(0x00); body.push(0x00); body.push(0x00); body.push(0x3F) // 0.5f
+    body.push(0x60) // f32.ge
+  } else {
+    body.push(0xA1) // f64.sub
+    body.push(0x44); body.push(0x00); body.push(0x00); body.push(0x00); body.push(0x00)
+    body.push(0x00); body.push(0x00); body.push(0xE0); body.push(0x3F) // 0.5
+    body.push(0x66) // f64.ge
+  }
+  body.push(0x1B) // select(fl + 1.0, fl, cond)
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(if is_f32 { 0x98 } else { 0xA6 }) // copysign(res, x)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm `pion_cur_tid() -> i64`: single-threaded Wasm32 always runs on tid 1.
+fn wasm_build_cur_tid_body() -> Array[Int] {
+  let body : Array[Int] = [0x00, 0x42]
+  wasm_push_s64(body, 1L)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm `fflush(stream: i64) -> i32`: no-op returning 0.
+fn wasm_build_fflush_body() -> Array[Int] {
+  let body : Array[Int] = [0x00, 0x41]
+  wasm_push_s32(body, 0)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm `pion_ptr_alloc(bytes: i64) -> i64`: zero-filled raw heap allocation.
+fn wasm_build_ptr_alloc_body(raw_alloc_idx : Int) -> Array[Int] {
+  // 2 i32 locals: 1=sz, 2=p
+  let body : Array[Int] = [0x01, 0x02, 0x7F]
+  // Guard: bytes < 0L || bytes > 0x7FFFFFE8L -> unreachable
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x42); wasm_push_s64(body, 2147483624L) // 0x7FFFFFE8
+  body.push(0x56) // i64.gt_u (catches negative AND > 0x7FFFFFE8 in one op!)
+  body.push(0x04); body.push(0x40)
+  body.push(0x00) // unreachable
+  body.push(0x0B)
+  // sz = i32.wrap_i64(bytes); p = __pion_raw_alloc(sz)
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0xA7)
+  body.push(0x22); wasm_push_u32(body, 1) // local.tee 1 (sz)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx)
+  body.push(0x22); wasm_push_u32(body, 2) // local.tee 2 (p)
+  // if (sz != 0) memory.fill(p, 0, sz)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0xFC); wasm_push_u32(body, 11); body.push(0x00) // memory.fill
+  body.push(0x0B)
+  // return i64.extend_i32_u(p) (p is still on stack from local.tee 2!)
+  body.push(0xAD)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm `pion_ptr_free(ptr: i64) -> void`.
+fn wasm_build_ptr_free_body(raw_free_idx : Int) -> Array[Int] {
+  let body : Array[Int] = [0x00]
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0xA7) // i32.wrap_i64
+  body.push(0x10); wasm_push_u32(body, raw_free_idx)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm `pion_rc_freeze(obj: i64)` / `pion_rc_immortalize(obj: i64)` matching `pion_rt.c`,
+/// including recursive traversal of `TAG_ARRAY` (standard + flat RC-bitmask) and `TAG_MAP`.
+fn wasm_build_rc_mark_body(self_idx : Int, is_immortal : Bool) -> Array[Int] {
+  // 10 i32 locals (1=p, 2=hdr, 3=flags, 4=tag, 5=dp/es/lrc, 6=len/cap/end, 7=i/elem_ptr, 8=stride/key_is_int, 9=mask/val_is_obj/entry, 10=m/bit)
+  // + 1 i64 local (11=ev)
+  let body : Array[Int] = [0x02, 0x0A, 0x7F, 0x01, 0x7E]
+  // p = i32.wrap_i64(obj); if (p == 0) return
+  body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7)
+  body.push(0x22); wasm_push_u32(body, 1)
+  body.push(0x45)
+  body.push(0x04); body.push(0x40)
+  body.push(0x0F)
+  body.push(0x0B)
+  // hdr = p - 24
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x41); wasm_push_s32(body, 24); body.push(0x6B)
+  body.push(0x22); wasm_push_u32(body, 2)
+  // flags = i32.load16_u(hdr + 14)
+  body.push(0x2F); wasm_push_u32(body, 1); wasm_push_u32(body, 14)
+  body.push(0x22); wasm_push_u32(body, 3)
+  if is_immortal {
+    // if ((flags & FLAG_IMMORTAL(2)) != 0) return
+    body.push(0x41); wasm_push_s32(body, 2); body.push(0x71)
+    body.push(0x04); body.push(0x40)
+    body.push(0x0F)
+    body.push(0x0B)
+    // owner_tid = 0, local_rc = 0 (single i64.store at hdr+0)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x42); wasm_push_s64(body, 0L)
+    body.push(0x37); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+    // flags |= FLAG_FROZEN(1) | FLAG_IMMORTAL(2)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x20); wasm_push_u32(body, 3)
+    body.push(0x41); wasm_push_s32(body, 3); body.push(0x72)
+    body.push(0x3B); wasm_push_u32(body, 1); wasm_push_u32(body, 14)
+  } else {
+    // if ((flags & FLAG_IMMORTAL(2)) != 0 || owner_tid == 0) return
+    body.push(0x41); wasm_push_s32(body, 2); body.push(0x71)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+    body.push(0x45) // owner_tid == 0
+    body.push(0x72) // or
+    body.push(0x04); body.push(0x40)
+    body.push(0x0F)
+    body.push(0x0B)
+    // lrc (5) = local_rc; shared_rc += lrc; owner_tid = 0; local_rc = 0; flags |= FLAG_FROZEN(1)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+    body.push(0x21); wasm_push_u32(body, 5)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+    body.push(0x20); wasm_push_u32(body, 5)
+    body.push(0x6A) // shared_rc + lrc
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x42); wasm_push_s64(body, 0L)
+    body.push(0x37); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+    body.push(0x20); wasm_push_u32(body, 2)
+    body.push(0x20); wasm_push_u32(body, 3)
+    body.push(0x41); wasm_push_s32(body, 1); body.push(0x72)
+    body.push(0x3B); wasm_push_u32(body, 1); wasm_push_u32(body, 14)
+  }
+  // tag = i32.load16_u(hdr + 12)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x2F); wasm_push_u32(body, 1); wasm_push_u32(body, 12)
+  body.push(0x22); wasm_push_u32(body, 4)
+  // if (tag == TAG_ARRAY(3))
+  body.push(0x41); wasm_push_s32(body, 3); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 24); body.push(0xA7)
+  body.push(0x22); wasm_push_u32(body, 5) // dp
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x47)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
+  body.push(0x22); wasm_push_u32(body, 9) // mask/elem_is_obj
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x47)
+  body.push(0x71) // dp != 0 && mask != 0
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0); body.push(0xA7)
+  body.push(0x21); wasm_push_u32(body, 6) // len
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 20)
+  body.push(0x22); wasm_push_u32(body, 8) // stride
+  body.push(0x41); wasm_push_s32(body, 8); body.push(0x4C) // stride <=s 8
+  body.push(0x04); body.push(0x40)
+  // standard 8B-element array loop
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); wasm_push_u32(body, 7)
+  body.push(0x02); body.push(0x40)
+  body.push(0x03); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 6); body.push(0x4E)
+  body.push(0x0D); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 3); body.push(0x74); body.push(0x6A)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 11)
+  body.push(0x42); wasm_push_s64(body, 0L); body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x10); wasm_push_u32(body, self_idx)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); wasm_push_u32(body, 7)
+  body.push(0x0C); wasm_push_u32(body, 0)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x05) // else: stride > 8 flat struct RC-bitmask loop
+  body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 8); body.push(0x6C); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 6) // end_ptr
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x21); wasm_push_u32(body, 7) // elem_ptr
+  body.push(0x02); body.push(0x40)
+  body.push(0x03); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 6); body.push(0x4F)
+  body.push(0x0D); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 9); body.push(0x21); wasm_push_u32(body, 10) // m = mask
+  body.push(0x02); body.push(0x40)
+  body.push(0x03); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x45); body.push(0x0D); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 7)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x68) // ctz(m)
+  body.push(0x41); wasm_push_s32(body, 3); body.push(0x74); body.push(0x6A)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x21); wasm_push_u32(body, 11)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B); body.push(0x71)
+  body.push(0x21); wasm_push_u32(body, 10) // m &= m - 1
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x42); wasm_push_s64(body, 0L); body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x10); wasm_push_u32(body, self_idx)
+  body.push(0x0B)
+  body.push(0x0C); wasm_push_u32(body, 0)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 8); body.push(0x6A); body.push(0x21); wasm_push_u32(body, 7)
+  body.push(0x0C); wasm_push_u32(body, 0)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x0B) // end stride <= 8
+  body.push(0x0B) // end dp != 0 && mask != 0
+  body.push(0x05) // else if (tag == TAG_MAP(7))
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x41); wasm_push_s32(body, 7); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 24); body.push(0xA7)
+  body.push(0x22); wasm_push_u32(body, 5) // es
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
+  body.push(0x22); wasm_push_u32(body, 9) // val_is_obj
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x47)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 20)
+  body.push(0x22); wasm_push_u32(body, 8) // key_is_int
+  body.push(0x45) // key_is_int == 0
+  body.push(0x72)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 8); body.push(0xA7)
+  body.push(0x21); wasm_push_u32(body, 6) // cap
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); wasm_push_u32(body, 7) // i = 0
+  body.push(0x02); body.push(0x40)
+  body.push(0x03); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 6); body.push(0x4E)
+  body.push(0x0D); wasm_push_u32(body, 1)
+  // entry (10) = es + (i << 5)
+  body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 5); body.push(0x74); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 10)
+  body.push(0x2D); wasm_push_u32(body, 0); wasm_push_u32(body, 24)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  // if (key_is_int == 0)
+  body.push(0x20); wasm_push_u32(body, 8); body.push(0x45)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 11)
+  body.push(0x42); wasm_push_s64(body, 0L); body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x10); wasm_push_u32(body, self_idx)
+  body.push(0x0B); body.push(0x0B)
+  // if (val_is_obj != 0)
+  body.push(0x20); wasm_push_u32(body, 9)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
+  body.push(0x22); wasm_push_u32(body, 11)
+  body.push(0x42); wasm_push_s64(body, 0L); body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x10); wasm_push_u32(body, self_idx)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x0B) // end state == 1
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); wasm_push_u32(body, 7)
+  body.push(0x0C); wasm_push_u32(body, 0)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x0B) // end need_walk
+  body.push(0x0B) // end es != 0
+  body.push(0x0B) // end tag == 7
+  body.push(0x0B) // end tag == 3
+  body.push(0x0B) // end func
+  body
+}
+
+///|
+/// Pure-Wasm internal `__pion_raw_alloc(sz: i32) -> i32`.
+/// Handles all block sizes (<=512B shared slab freelists at `__pion_slab_ctl+0..32`,
+/// >512B shared intrusive freelist at `__pion_slab_ctl+96`, and bump allocation with
+/// exponential Wasm `memory.grow` + `min_grow` fallback before trapping cleanly on OOM/overflow).
+/// Zero JS host imports.
+fn wasm_build_raw_alloc_body() -> Array[Int] {
+  // 12 i32 locals: 1=need, 2=cls, 3=alloc_sz, 4=ctl, 5=base, 6=slot/prev/max_allowed,
+  // 7=hp/cur, 8=new_hp/blk_sz, 9=heap_end/steps, 10=cur_pages/tq/limit, 11=min_grow, 12=grow_pages
+  let body : Array[Int] = [0x01, 0x0C, 0x7F]
+
+  // Guard: sz >u 0x7FFFFFE8 -> unreachable
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x41); wasm_push_s32(body, 2147483624)
+  body.push(0x4B) // i32.gt_u
+  body.push(0x04); body.push(0x40)
+  body.push(0x00) // unreachable
+  body.push(0x0B)
+
+  // need = ((sz + 7) & -8) + 8
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A)
+  body.push(0x41); wasm_push_s32(body, -8); body.push(0x71)
+  body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 1) // local.tee 1 (need)
+
+  // ctl = global.get 2
+  body.push(0x23); wasm_push_u32(body, 2)
+  body.push(0x21); wasm_push_u32(body, 4)
+
+  // if (need <=u 512): slab class [32, 48, 64, 96, 128, 192, 256, 384, 512]
+  body.push(0x41); wasm_push_s32(body, 512)
+  body.push(0x4D) // i32.le_u
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x41); wasm_push_s32(body, 48); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 32); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 32); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 48); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0B)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 128); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 64); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 2); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 64); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 96); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 3); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 96); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, 4); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 128); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0B); body.push(0x0B)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 256); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 192); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 5); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 192); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, 6); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 256); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0B)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 384); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 7); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 384); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, 8); body.push(0x21); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B)
+
+  // Try slab freelist pop: slot = ctl + (cls << 2)
+  body.push(0x20); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x41); wasm_push_s32(body, 2); body.push(0x74); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 6) // slot
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 5) // base
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 6)
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x0F)
+  body.push(0x0B)
+  body.push(0x05) // else (need > 512): O(1) exact size-class bucket pop at __pion_slab_ctl+96..275 (45 buckets, cls_pay + 16 slack)
+  // target (1) = need - 16 (>= 504); cls_pay (3) = 512
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 1)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x21); wasm_push_u32(body, 3) // cls_pay = 512
+  body.push(0x03); body.push(0x40) // loop: while (cls_pay <u target && cls_pay <u 0x80000000) cls_pay <<= 1
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x20); wasm_push_u32(body, 1); body.push(0x49)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, -2147483648); body.push(0x49)
+  body.push(0x71)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 1); body.push(0x74); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0C); wasm_push_u32(body, 1)
+  body.push(0x0B)
+  body.push(0x0B)
+  // tq (10) = (cls_pay >>> 1) + (cls_pay >>> 2); if (target <=u tq) cls_pay = tq
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 1); body.push(0x76)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 2); body.push(0x76)
+  body.push(0x6A); body.push(0x21); wasm_push_u32(body, 10)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x20); wasm_push_u32(body, 10); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x0B)
+  // msb (10) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1) in [0..44]
+  body.push(0x41); wasm_push_s32(body, 31)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
+  body.push(0x6B) // i32.sub
+  body.push(0x22); wasm_push_u32(body, 10) // msb
+  body.push(0x41); wasm_push_s32(body, 9); body.push(0x6B)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x74)
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B)
+  body.push(0x76) // i32.shr_u
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x71)
+  body.push(0x72) // bucket
+  // slot (6) = ctl + 96 + (bucket << 2)
+  body.push(0x41); wasm_push_s32(body, 2); body.push(0x74)
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x6A)
+  body.push(0x41); wasm_push_s32(body, 96); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 6) // slot
+  // alloc_sz (3) = cls_pay + 16 (keeps 16B alignment & avoids +50% blowup on power-of-two buffers)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 7) // cur
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 6)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x0F)
+  body.push(0x0B)
+  body.push(0x0B) // end if (need <= 512)
+
+  // Bump allocate + Wasm memory.grow
+  // hp (7) = i32.load(ctl + 36)
+  body.push(0x20); wasm_push_u32(body, 4)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
+  body.push(0x22); wasm_push_u32(body, 7)
+  // OOM / 0xFFFF0000 cap guard: hp >=u 0xFFFF0000 || alloc_sz >u (0xFFFF0000 - hp) -> unreachable
+  body.push(0x41); wasm_push_s32(body, -65536); body.push(0x4F) // hp >=u 0xFFFF0000
+  body.push(0x04); body.push(0x40)
+  body.push(0x00)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x41); wasm_push_s32(body, -65536); body.push(0x20); wasm_push_u32(body, 7); body.push(0x6B)
+  body.push(0x4B) // alloc_sz >u (0xFFFF0000 - hp)
+  body.push(0x04); body.push(0x40)
+  body.push(0x00)
+  body.push(0x0B)
+
+  // new_hp (8) = hp + alloc_sz; heap_end (9) = i32.load(ctl + 40)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 3); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 8)
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+  body.push(0x22); wasm_push_u32(body, 9)
+  body.push(0x4B) // i32.gt_u(new_hp, heap_end)
+  body.push(0x04); body.push(0x40)
+  // Refresh heap_end from memory.size in case host grew memory externally
+  body.push(0x3F); body.push(0x00) // memory.size
+  body.push(0x22); wasm_push_u32(body, 10) // cur_pages
+  body.push(0x41); wasm_push_s32(body, 65536); body.push(0x49) // cur_pages <u 65536
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 16); body.push(0x74)
+  body.push(0x21); wasm_push_u32(body, 9)
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x20); wasm_push_u32(body, 9)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, -65536); body.push(0x21); wasm_push_u32(body, 9)
+  body.push(0x0B)
+  // Still need to grow?
+  body.push(0x20); wasm_push_u32(body, 8); body.push(0x20); wasm_push_u32(body, 9); body.push(0x4B)
+  body.push(0x04); body.push(0x40)
+  // min_grow (11) = (((new_hp - heap_end) - 1) >>> 16) + 1
+  body.push(0x20); wasm_push_u32(body, 8); body.push(0x20); wasm_push_u32(body, 9); body.push(0x6B)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B)
+  body.push(0x41); wasm_push_s32(body, 16); body.push(0x76)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 11)
+  // grow_pages (12) = max(16, min_grow, min(cur_pages >>> 1, 512))
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 1); body.push(0x76)
+  body.push(0x22); wasm_push_u32(body, 12)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x4B)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 512); body.push(0x21); wasm_push_u32(body, 12)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 12); body.push(0x41); wasm_push_s32(body, 16); body.push(0x49)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 16); body.push(0x21); wasm_push_u32(body, 12)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 12); body.push(0x20); wasm_push_u32(body, 11); body.push(0x49)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x21); wasm_push_u32(body, 12)
+  body.push(0x0B)
+  // Clamp grow_pages to 65535 - cur_pages when min_grow fits
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 65535); body.push(0x49)
+  body.push(0x04); body.push(0x40)
+  body.push(0x41); wasm_push_s32(body, 65535); body.push(0x20); wasm_push_u32(body, 10); body.push(0x6B)
+  body.push(0x22); wasm_push_u32(body, 6) // max_allowed
+  body.push(0x20); wasm_push_u32(body, 11); body.push(0x4F) // max_allowed >=u min_grow
+  body.push(0x20); wasm_push_u32(body, 12); body.push(0x20); wasm_push_u32(body, 6); body.push(0x4B) // grow_pages >u max_allowed
+  body.push(0x71)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x21); wasm_push_u32(body, 12)
+  body.push(0x0B)
+  body.push(0x0B)
+  // Execute memory.grow(grow_pages); if -1, fall back to exact memory.grow(min_grow) before OOM trap
+  body.push(0x20); wasm_push_u32(body, 12)
+  body.push(0x40); body.push(0x00) // memory.grow
+  body.push(0x41); wasm_push_s32(body, -1); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 12); body.push(0x20); wasm_push_u32(body, 11); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x00) // unreachable (OOM)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 11)
+  body.push(0x40); body.push(0x00) // memory.grow(min_grow)
+  body.push(0x41); wasm_push_s32(body, -1); body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x00) // unreachable (OOM)
+  body.push(0x0B)
+  body.push(0x0B)
+  // Sync ctl+40 = min(memory.size << 16, 0xFFFF0000)
+  body.push(0x3F); body.push(0x00)
+  body.push(0x22); wasm_push_u32(body, 10)
+  body.push(0x41); wasm_push_s32(body, 65536); body.push(0x49)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 16); body.push(0x74)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 4)
+  body.push(0x41); wasm_push_s32(body, -65536)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+  body.push(0x0B)
+  body.push(0x0B) // end still need grow
+  body.push(0x0B) // end new_hp > heap_end
+
+  // Commit bump: ctl+36 = new_hp; [alloc_sz, ALLOC_MAGIC] @ hp; return hp + 8
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x20); wasm_push_u32(body, 8)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x0B)
+  body
+}
+
+///|
+/// Pure-Wasm internal `pion_alloc` / `pion_alloc_uninit` (<= 512B slab + bump fast path,
+/// and pure-Wasm `__pion_raw_alloc` slow path for > 480B payloads or `memory.grow`).
 /// Signature: (param 0: payload_sz i32, param 1: type_tag i32, param 2: drop_fn i64) -> i64
-fn wasm_build_alloc_body(slow_imp_idx : Int, zero_payload : Bool) -> Array[Int] {
-  // 6 i32 locals: 3=need, 4=cls, 5=alloc_sz, 6=base, 7=ctl, 8=slot
+fn wasm_build_alloc_body(raw_alloc_idx : Int, zero_payload : Bool) -> Array[Int] {
+  // 6 i32 locals: 3=need, 4=cls (-1 if >480B), 5=alloc_sz, 6=base, 7=ctl, 8=slot
   let body : Array[Int] = [0x01, 0x06, 0x7F]
 
-  // if (i32.gt_u(payload_sz, 480)) return call slow_imp_idx(payload_sz, type_tag, drop_fn)
+  // if (i32.gt_u(payload_sz, 480)): large allocation via __pion_raw_alloc(payload_sz + 24)
   body.push(0x20); wasm_push_u32(body, 0)
   body.push(0x41); wasm_push_s32(body, 480)
   body.push(0x4B) // i32.gt_u
   body.push(0x04); body.push(0x40)
+  // Guard: payload_sz >u 0x7FFFFFD0 -> unreachable
   body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x20); wasm_push_u32(body, 2)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
+  body.push(0x41); wasm_push_s32(body, 2147483600)
+  body.push(0x4B)
+  body.push(0x04); body.push(0x40)
+  body.push(0x00)
   body.push(0x0B)
+  body.push(0x41); wasm_push_s32(body, -1); body.push(0x21); wasm_push_u32(body, 4) // cls = -1
+  body.push(0x20); wasm_push_u32(body, 0)
+  body.push(0x41); wasm_push_s32(body, 24); body.push(0x6A)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx) // hdr = base + 8
+  body.push(0x41); wasm_push_s32(body, 8); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 6) // base
+  body.push(0x05) // else (payload_sz <= 480): fast slab/bump path
 
   // need = ((payload_sz + 31) & -8) + 8  (in [32, 512])
   body.push(0x20); wasm_push_u32(body, 0)
@@ -8778,45 +9416,48 @@ fn wasm_build_alloc_body(slow_imp_idx : Int, zero_payload : Bool) -> Array[Int] 
   body.push(0x20); wasm_push_u32(body, 6)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x05) // else: bump allocate
+  // Block header: [alloc_sz @ base+0, ALLOC_MAGIC @ base+4]
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x05) // else: bump allocate (or grow via __pion_raw_alloc)
   // base = i32.load(ctl + 36)  (heap_ptr)
   body.push(0x20); wasm_push_u32(body, 7)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
   body.push(0x22); wasm_push_u32(body, 6) // local.tee 6 (base)
-  // need = base + alloc_sz (reuse local 3 as new_hp)
+  // new_hp (3) = base + alloc_sz
   body.push(0x20); wasm_push_u32(body, 5)
   body.push(0x6A)
   body.push(0x22); wasm_push_u32(body, 3) // local.tee 3 (new_hp)
-  // if (i32.gt_u(new_hp, i32.load(ctl + 40))) return slow path
+  // if (i32.gt_u(new_hp, i32.load(ctl + 40))) grow via __pion_raw_alloc(payload_sz + 24)
   body.push(0x20); wasm_push_u32(body, 7)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
   body.push(0x4B) // i32.gt_u
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x20); wasm_push_u32(body, 2)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
-  // i32.store(ctl + 36, new_hp)
+  body.push(0x41); wasm_push_s32(body, 24); body.push(0x6A)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx) // returns base + 8 with [alloc_sz, ALLOC_MAGIC] already written
+  body.push(0x41); wasm_push_s32(body, 8); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 6) // base
+  body.push(0x05)
+  // i32.store(ctl + 36, new_hp) + [alloc_sz, ALLOC_MAGIC] @ base
   body.push(0x20); wasm_push_u32(body, 7)
   body.push(0x20); wasm_push_u32(body, 3)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
-  body.push(0x0B) // end if (freelist vs bump)
-
-  // Block header: [alloc_sz @ base+0, ALLOC_MAGIC(0x50494F4E) @ base+4]
-  body.push(0x20); wasm_push_u32(body, 6)
-  body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x20); wasm_push_u32(body, 6)
-  body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x0B)
+  body.push(0x0B) // end if (freelist vs bump)
+  body.push(0x0B) // end if (payload_sz > 480)
 
   // PionHeader @ base+8 (24B):
   //   base+8:  owner_tid = 1
   //   base+12: local_rc = 1
   //   base+16: shared_rc = 0
-  //   base+20: type_tag:u16 | ((FLAG_SLAB(0x10) | (cls << 8)) << 16)
+  //   base+20: type_tag:u16 | (cls >= 0 ? ((FLAG_SLAB(0x10) | (cls << 8)) << 16) : 0)
   //   base+24: drop_fn:i64
   body.push(0x20); wasm_push_u32(body, 6)
   body.push(0x41); wasm_push_s32(body, 1)
@@ -8830,12 +9471,19 @@ fn wasm_build_alloc_body(slow_imp_idx : Int, zero_payload : Bool) -> Array[Int] 
   body.push(0x20); wasm_push_u32(body, 6)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x41); wasm_push_s32(body, 0xFFFF)
-  body.push(0x71) // i32.and
+  body.push(0x71) // type_tag & 0xFFFF
+  body.push(0x20); wasm_push_u32(body, 4) // cls
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x4E) // i32.ge_s (cls >= 0)
+  body.push(0x04); body.push(0x7F) // if -> i32
   body.push(0x41); wasm_push_s32(body, 0x100000) // FLAG_SLAB(0x10) << 16
-  body.push(0x72) // i32.or
   body.push(0x20); wasm_push_u32(body, 4) // cls
   body.push(0x41); wasm_push_s32(body, 24)
-  body.push(0x74) // i32.shl
+  body.push(0x74) // cls << 24
+  body.push(0x72)
+  body.push(0x05)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x0B)
   body.push(0x72) // i32.or
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 20)
   body.push(0x20); wasm_push_u32(body, 6)
@@ -8863,18 +9511,17 @@ fn wasm_build_alloc_body(slow_imp_idx : Int, zero_payload : Bool) -> Array[Int] 
 }
 
 ///|
-/// Pure-Wasm internal `__pion_raw_free_slab(ptr: i32) -> i32`.
-/// Returns 1 if `ptr` was freed (null/guard/heap-top shrink/<=512B slab),
-/// or 0 if `ptr` is a valid >512B non-heap-top block that must fall back to JS `rawFree`.
-fn wasm_build_raw_free_slab_body() -> Array[Int] {
-  // 7 i32 locals: 1=base, 2=ctl, 3=alloc_sz, 4=cls, 5=hp, 6=slot/hb, 7=rem
+/// Pure-Wasm internal `__pion_raw_free(ptr: i32) -> void`.
+/// Handles null/guard, heap-top LIFO shrink, <=512B shared slab classes, AND >512B
+/// large blocks (pushed to shared intrusive freelist at `__pion_slab_ctl+96`). Zero JS fallback.
+fn wasm_build_raw_free_body() -> Array[Int] {
+  // 7 i32 locals: 1=base, 2=ctl, 3=alloc_sz, 4=cls (-1 if large), 5=hp, 6=slot/hb, 7=rem
   let body : Array[Int] = [0x01, 0x07, 0x7F]
 
-  // if (ptr == 0) return 1
+  // if (ptr == 0) return
   body.push(0x20); wasm_push_u32(body, 0)
   body.push(0x45)
   body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 1)
   body.push(0x0F)
   body.push(0x0B)
 
@@ -8891,7 +9538,7 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 44)
   body.push(0x21); wasm_push_u32(body, 6)
 
-  // P58-A: Combined range + alignment guard: ((base - hb) >=_u (hp - hb)) | (base & 7) -> return 1
+  // P58-A: Combined range + alignment guard: ((base - hb) >=_u (hp - hb)) | (base & 7) -> return
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x20); wasm_push_u32(body, 6)
   body.push(0x6B) // base - hb
@@ -8904,21 +9551,19 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x71) // base & 7
   body.push(0x72) // i32.or
   body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 1)
   body.push(0x0F)
   body.push(0x0B)
 
-  // if (i32.load(base + 4) != ALLOC_MAGIC(0x50494F4E)) return 1 (double-free / corrupt guard)
+  // if (i32.load(base + 4) != ALLOC_MAGIC(0x50494F4E)) return (double-free / corrupt guard)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
   body.push(0x41); wasm_push_s32(body, 0x50494F4E)
   body.push(0x47) // i32.ne
   body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 1)
   body.push(0x0F)
   body.push(0x0B)
 
-  // P58-A: Overflow-free size guard using rem = hp - base: if (alloc_sz < 16 || alloc_sz > rem) return 1
+  // P58-A: Overflow-free size guard using rem = hp - base: if (alloc_sz < 16 || alloc_sz > rem) return
   body.push(0x20); wasm_push_u32(body, 5)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x6B) // hp - base
@@ -8933,34 +9578,34 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x4B) // i32.gt_u
   body.push(0x72)
   body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 1)
   body.push(0x0F)
   body.push(0x0B)
 
-  // Heap-top LIFO shrink: if (alloc_sz == rem) { magic=FREE_MAGIC; heap_ptr=base; return 1 }
+  // Mark FREE_MAGIC immediately
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x41); wasm_push_s32(body, 0x46524545)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+
+  // Heap-top LIFO shrink: if (alloc_sz == rem) { heap_ptr = base; return }
   body.push(0x20); wasm_push_u32(body, 3)
   body.push(0x20); wasm_push_u32(body, 7)
   body.push(0x46) // i32.eq
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x41); wasm_push_s32(body, 0x46524545)
-  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
   body.push(0x20); wasm_push_u32(body, 2)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
-  body.push(0x41); wasm_push_s32(body, 1)
   body.push(0x0F)
   body.push(0x0B)
 
-  // P58-A: Hot-first exact match alloc_sz -> cls in [0..8] ([32, 48, 64, 96] first, else [128..512]), else return 0
+  // Match alloc_sz -> cls in [0..8] ([32..512]), or cls = -1 for large/non-slab blocks
+  body.push(0x41); wasm_push_s32(body, -1); body.push(0x21); wasm_push_u32(body, 4)
   body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 96)
-  body.push(0x4D) // i32.le_u
+  body.push(0x41); wasm_push_s32(body, 512)
+  body.push(0x4D) // alloc_sz <=u 512
   body.push(0x04); body.push(0x40)
-  // <= 96: [32, 48] vs [64, 96]
-  body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 48)
-  body.push(0x4D)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 96); body.push(0x4D)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 48); body.push(0x4D)
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 32); body.push(0x46)
   body.push(0x04); body.push(0x40)
@@ -8969,10 +9614,7 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 48); body.push(0x46)
   body.push(0x04); body.push(0x40)
   body.push(0x41); wasm_push_s32(body, 1); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x0F)
-  body.push(0x0B)
-  body.push(0x0B)
+  body.push(0x0B); body.push(0x0B)
   body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 64); body.push(0x46)
   body.push(0x04); body.push(0x40)
@@ -8981,22 +9623,9 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 96); body.push(0x46)
   body.push(0x04); body.push(0x40)
   body.push(0x41); wasm_push_s32(body, 3); body.push(0x21); wasm_push_u32(body, 4)
+  body.push(0x0B); body.push(0x0B); body.push(0x0B)
   body.push(0x05)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x0F)
-  body.push(0x0B)
-  body.push(0x0B)
-  body.push(0x0B)
-  body.push(0x05)
-  // > 96: check <= 512 first, then [128, 192, 256] vs [384, 512]
-  body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 512)
-  body.push(0x4B) // i32.gt_u
-  body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x0F)
-  body.push(0x0B)
-  body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 256)
-  body.push(0x4D)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 256); body.push(0x4D)
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 128); body.push(0x46)
   body.push(0x04); body.push(0x40)
@@ -9009,11 +9638,7 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 256); body.push(0x46)
   body.push(0x04); body.push(0x40)
   body.push(0x41); wasm_push_s32(body, 6); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x0F)
-  body.push(0x0B)
-  body.push(0x0B)
-  body.push(0x0B)
+  body.push(0x0B); body.push(0x0B); body.push(0x0B)
   body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 384); body.push(0x46)
   body.push(0x04); body.push(0x40)
@@ -9022,37 +9647,50 @@ fn wasm_build_raw_free_slab_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 512); body.push(0x46)
   body.push(0x04); body.push(0x40)
   body.push(0x41); wasm_push_s32(body, 8); body.push(0x21); wasm_push_u32(body, 4)
-  body.push(0x05)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x0F)
-  body.push(0x0B)
-  body.push(0x0B)
-  body.push(0x0B)
-  body.push(0x0B)
+  body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B)
 
-  // slot = ctl + (cls << 2)
+  // if (cls >= 0): push onto slab[cls], else if (alloc_sz >u 512) push onto O(1) size-class bucket at __pion_slab_ctl+96..275
+  body.push(0x20); wasm_push_u32(body, 4)
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x4E) // cls >=s 0
+  body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 2)
   body.push(0x20); wasm_push_u32(body, 4)
-  body.push(0x41); wasm_push_s32(body, 2)
-  body.push(0x74)
-  body.push(0x6A)
-  body.push(0x21); wasm_push_u32(body, 6)
-
-  // i32.store(base + 4, FREE_MAGIC(0x46524545))
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x41); wasm_push_s32(body, 0x46524545)
-  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
-
-  // i32.store(base + 8, i32.load(slot))
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x20); wasm_push_u32(body, 6)
+  body.push(0x41); wasm_push_s32(body, 2); body.push(0x74); body.push(0x6A)
+  body.push(0x22); wasm_push_u32(body, 6) // slot
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x21); wasm_push_u32(body, 7) // old_head
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x20); wasm_push_u32(body, 7)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
-
-  // i32.store(slot, base); return 1
-  body.push(0x20); wasm_push_u32(body, 6)
-  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
-  body.push(0x41); wasm_push_s32(body, 1)
+  body.push(0x05)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 528); body.push(0x4F) // alloc_sz >=u 528 (cls_pay >= 512)
+  body.push(0x04); body.push(0x40)
+  // cls_pay (3) = alloc_sz - 16; msb (7) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x41); wasm_push_s32(body, 16); body.push(0x6B)
+  body.push(0x21); wasm_push_u32(body, 3)
+  body.push(0x41); wasm_push_s32(body, 31)
+  body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
+  body.push(0x6B)
+  body.push(0x22); wasm_push_u32(body, 7) // msb
+  body.push(0x41); wasm_push_s32(body, 9); body.push(0x6B)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x74)
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B)
+  body.push(0x76)
+  body.push(0x41); wasm_push_s32(body, 1); body.push(0x71)
+  body.push(0x72) // bucket
+  body.push(0x41); wasm_push_s32(body, 2); body.push(0x74)
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0x6A)
+  body.push(0x41); wasm_push_s32(body, 96); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 6) // slot
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x0B)
+  body.push(0x0B)
   body.push(0x0B) // end func
   body
 }
@@ -9443,31 +10081,47 @@ fn wasm_build_drop_s2_body(self_idx : Int, rc_dec_idx : Int) -> Array[Int] {
 /// and recycles buffers & headers via `__pion_raw_free_slab` with zero JS boundary crossings
 /// (falling back to JS `pion_rc_dec_slow` only once for >512B non-top backing buffers).
 ///|
-/// P73: Thin depth-bounded wrapper around `__pion_rc_dec_slow_inner`.
-/// Shares `drop_depth` (`slab_ctl + 80`) and `defer_pending` (`slab_ctl + 84`) with JS runtime:
-/// when `d >= 64`, defers `obj` to JS `pion_rc_dec_slow(obj)` and unwinds immediately;
-/// when outermost `d == 0` finishes with `defer_pending != 0`, triggers JS `pion_rc_dec_slow(0L)` drain.
+/// P73 + Track P Wave P1: Thin depth-bounded wrapper around `__pion_rc_dec_slow_inner`.
+/// Shares `drop_depth` (`slab_ctl + 80`) and uses a zero-allocation intrusive defer stack
+/// (`$g_wasm_defer_idx`, linking dead `owner_tid` @ `obj - 24`) when `d >= 64`, draining
+/// iteratively at `d == 0` with zero JS host calls. When `slow_imp_idx >= 0` (channel/JS
+/// interop), also drains any JS-queued deferrals if `slab_ctl + 84 != 0`.
 fn wasm_build_rc_dec_slow_entry_body(
   slow_imp_idx : Int,
   inner_idx : Int,
+  g_wasm_defer_idx : Int,
 ) -> Array[Int] {
-  let body : Array[Int] = [0x01, 0x01, 0x7F] // 1 local: d (i32)
-  // if (obj == 0L) return
+  // 2 i32 locals: 1=d, 2=cur
+  let body : Array[Int] = [0x01, 0x02, 0x7F]
+  // if (obj == 0L) { if (slow_imp_idx >= 0 && defer_pending != 0) call slow_imp_idx(0L); return }
   body.push(0x20); wasm_push_u32(body, 0)
   body.push(0x50) // i64.eqz
   body.push(0x04); body.push(0x40)
+  if slow_imp_idx >= 0 {
+    body.push(0x23); wasm_push_u32(body, 2)
+    body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 84)
+    body.push(0x04); body.push(0x40)
+    body.push(0x42); wasm_push_s64(body, 0L)
+    body.push(0x10); wasm_push_u32(body, slow_imp_idx)
+    body.push(0x0B)
+  }
   body.push(0x0F)
   body.push(0x0B)
   // d = i32.load(slab_ctl + 80)
   body.push(0x23); wasm_push_u32(body, 2)
   body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
   body.push(0x22); wasm_push_u32(body, 1) // local.tee 1 (d)
-  // if (d >=u 64) { call slow_imp_idx(obj); return }
+  // if (d >=u 64): push p onto intrusive defer stack $g_wasm_defer_idx using dead hdr+0 (p - 24)
   body.push(0x41); wasm_push_s32(body, 64)
   body.push(0x4F) // i32.ge_u
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
+  body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7)
+  body.push(0x22); wasm_push_u32(body, 2) // cur = i32(obj)
+  body.push(0x41); wasm_push_s32(body, 24); body.push(0x6B) // cur - 24
+  body.push(0x23); wasm_push_u32(body, g_wasm_defer_idx)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x24); wasm_push_u32(body, g_wasm_defer_idx)
   body.push(0x0F)
   body.push(0x0B)
   // i32.store(slab_ctl + 80, d + 1)
@@ -9479,20 +10133,51 @@ fn wasm_build_rc_dec_slow_entry_body(
   // call inner_idx(obj)
   body.push(0x20); wasm_push_u32(body, 0)
   body.push(0x10); wasm_push_u32(body, inner_idx)
-  // i32.store(slab_ctl + 80, d)
-  body.push(0x23); wasm_push_u32(body, 2)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
-  // if (d == 0 && i32.load(slab_ctl + 84) != 0) { call slow_imp_idx(0L) }
+  // if (d == 0): iteratively drain intrusive defer stack (and JS defer queue when slow_imp_idx >= 0)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x45) // i32.eqz
   body.push(0x04); body.push(0x40)
+  body.push(0x03); body.push(0x40) // loop $drain
+  body.push(0x23); wasm_push_u32(body, g_wasm_defer_idx)
+  body.push(0x22); wasm_push_u32(body, 2) // cur
+  body.push(0x04); body.push(0x40) // if (cur != 0)
+  // g_wasm_defer_idx = i32.load(cur - 24); i32.store(cur - 24, 0)
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0x41); wasm_push_s32(body, 24); body.push(0x6B)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x24); wasm_push_u32(body, g_wasm_defer_idx)
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0x41); wasm_push_s32(body, 24); body.push(0x6B)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  // call inner_idx(i64.extend_i32_u(cur))
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0xAD)
+  body.push(0x10); wasm_push_u32(body, inner_idx)
+  body.push(0x0C); wasm_push_u32(body, 1) // br $drain
+  body.push(0x0B) // end if (cur != 0)
+  if slow_imp_idx >= 0 {
+    // Also drain any JS-queued deferrals (e.g. TAG_CHANNEL) and re-check Wasm defer stack.
+    body.push(0x23); wasm_push_u32(body, 2)
+    body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 84)
+    body.push(0x04); body.push(0x40)
+    body.push(0x23); wasm_push_u32(body, 2)
+    body.push(0x41); wasm_push_s32(body, 0)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
+    body.push(0x42); wasm_push_s64(body, 0L)
+    body.push(0x10); wasm_push_u32(body, slow_imp_idx)
+    body.push(0x23); wasm_push_u32(body, 2)
+    body.push(0x41); wasm_push_s32(body, 1)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
+    body.push(0x0C); wasm_push_u32(body, 1) // br $drain
+    body.push(0x0B)
+  }
+  body.push(0x0B) // end loop $drain
+  // i32.store(slab_ctl + 80, 0)
   body.push(0x23); wasm_push_u32(body, 2)
-  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 84)
-  body.push(0x04); body.push(0x40)
-  body.push(0x42); wasm_push_s64(body, 0L)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0B)
+  body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
+  body.push(0x05) // else (d != 0): restore depth = d
+  body.push(0x23); wasm_push_u32(body, 2)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 80)
   body.push(0x0B)
   body.push(0x0B) // end func
   body
@@ -9500,10 +10185,9 @@ fn wasm_build_rc_dec_slow_entry_body(
 
 ///|
 fn wasm_build_rc_dec_slow_body(
-  slow_imp_idx : Int,
   drop_sig_idx : Int,
   rc_dec_internal_idx : Int,
-  raw_free_slab_idx : Int,
+  raw_free_idx : Int,
   rc_dec_slow_internal_idx : Int,
   drop_s2_internal_idx : Int,
 ) -> Array[Int] {
@@ -9533,23 +10217,7 @@ fn wasm_build_rc_dec_slow_body(
 
   // tag = i32.load16_u(hdr + 12)
   body.push(0x2F); wasm_push_u32(body, 1); wasm_push_u32(body, 12)
-  body.push(0x22); wasm_push_u32(body, 3) // local.tee 3 (tag)
-
-  // is_fast_tag = i32.le_u(tag - 1, 6) | (tag == 11)  (tags 1..7 and TAG_STRBUF=11)
-  body.push(0x41); wasm_push_s32(body, 1)
-  body.push(0x6B) // i32.sub
-  body.push(0x41); wasm_push_s32(body, 6)
-  body.push(0x4D) // i32.le_u
-  body.push(0x20); wasm_push_u32(body, 3)
-  body.push(0x41); wasm_push_s32(body, 11)
-  body.push(0x46) // i32.eq
-  body.push(0x72) // i32.or
-  body.push(0x45) // i32.eqz -> not fast tag (e.g. MUTEX=8, CHANNEL=9)
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
+  body.push(0x21); wasm_push_u32(body, 3) // local.set 3 (tag)
 
   // drop_idx = i32.wrap_i64(i64.load(hdr + 16))
   body.push(0x20); wasm_push_u32(body, 2)
@@ -10015,18 +10683,12 @@ fn wasm_build_rc_dec_slow_body(
   body.push(0x0B) // end outer block
   body.push(0x0B) // end if (stride <= 8)
   body.push(0x0B) // end if (mask != 0)
-  // Try freeing dp in Wasm; if 0 (>512B non-top), hand off to JS slow path (len is already 0)
+  // Free dp directly in pure Wasm (handles both <=512B slab and >512B large blocks)
   body.push(0x20); wasm_push_u32(body, 5)
-  body.push(0x10); wasm_push_u32(body, raw_free_slab_idx)
-  body.push(0x04); body.push(0x40)
+  body.push(0x10); wasm_push_u32(body, raw_free_idx)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x42); wasm_push_s64(body, 0L)
   body.push(0x37); wasm_push_u32(body, 2); wasm_push_u32(body, 24)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
   body.push(0x0B) // end if (dp != 0)
   body.push(0x05) // else (tag != 3)
 
@@ -10130,18 +10792,12 @@ fn wasm_build_rc_dec_slow_body(
   body.push(0x0B) // end loop
   body.push(0x0B) // end block
   body.push(0x0B) // end if (need_drop_entries)
-  // Try freeing es in Wasm; if 0 (>512B non-top), hand off to JS slow path (cap is already 0)
+  // Free es directly in pure Wasm (handles both <=512B slab and >512B large blocks)
   body.push(0x20); wasm_push_u32(body, 5)
-  body.push(0x10); wasm_push_u32(body, raw_free_slab_idx)
-  body.push(0x04); body.push(0x40)
+  body.push(0x10); wasm_push_u32(body, raw_free_idx)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x42); wasm_push_s64(body, 0L)
   body.push(0x37); wasm_push_u32(body, 2); wasm_push_u32(body, 24)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
   body.push(0x0B) // end if (es != 0)
   body.push(0x05) // else (tag != 7)
 
@@ -10161,17 +10817,75 @@ fn wasm_build_rc_dec_slow_body(
   body.push(0x22); wasm_push_u32(body, 5)
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 5)
-  body.push(0x10); wasm_push_u32(body, raw_free_slab_idx)
-  body.push(0x04); body.push(0x40)
+  body.push(0x10); wasm_push_u32(body, raw_free_idx)
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x42); wasm_push_s64(body, 0L)
   body.push(0x37); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
-  body.push(0x05)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
   body.push(0x0B) // end if (dp != 0)
+  body.push(0x05) // else if (tag == 9) { // TAG_MUTEX: drop boxed inner RC value if val_is_obj != 0
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x41); wasm_push_s32(body, 9)
+  body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 10)
+  body.push(0x42); wasm_push_s64(body, 0L)
+  body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x10); wasm_push_u32(body, rc_dec_internal_idx)
+  body.push(0x0B)
+  body.push(0x0B)
+  body.push(0x05) // else if (tag == 8) { // TAG_CHANNEL: drain linear-memory ring buffer & free backing
+  body.push(0x20); wasm_push_u32(body, 3)
+  body.push(0x41); wasm_push_s32(body, 8)
+  body.push(0x46)
+  body.push(0x04); body.push(0x40)
+  // buf_ptr (5) = i32.load(p + 16); if (buf_ptr != 0)
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
+  body.push(0x22); wasm_push_u32(body, 5)
+  body.push(0x04); body.push(0x40)
+  // if (i32.load(p + 12) != 0) { // elem_is_obj
+  body.push(0x20); wasm_push_u32(body, 1)
+  body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 12)
+  body.push(0x04); body.push(0x40)
+  // len (6) = i32.load(p + 0); buf_cap (7) = i32.load(p + 4); head (8) = i32.load(p + 8)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 0); body.push(0x21); wasm_push_u32(body, 6)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 4); body.push(0x22); wasm_push_u32(body, 7)
+  body.push(0x04); body.push(0x40) // if (buf_cap != 0)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8); body.push(0x21); wasm_push_u32(body, 8)
+  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); wasm_push_u32(body, 4) // i = 0
+  body.push(0x02); body.push(0x40) // block
+  body.push(0x03); body.push(0x40) // loop
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x20); wasm_push_u32(body, 6); body.push(0x4F) // i >=u len
+  body.push(0x0D); wasm_push_u32(body, 1)
+  // idx = (head + i) & (buf_cap - 1)
+  body.push(0x20); wasm_push_u32(body, 8); body.push(0x20); wasm_push_u32(body, 4); body.push(0x6A)
+  body.push(0x20); wasm_push_u32(body, 7); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6B); body.push(0x71)
+  body.push(0x41); wasm_push_s32(body, 3); body.push(0x74); body.push(0x20); wasm_push_u32(body, 5); body.push(0x6A)
+  body.push(0x29); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x22); wasm_push_u32(body, 10)
+  body.push(0x42); wasm_push_s64(body, 0L); body.push(0x52)
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 10); body.push(0x10); wasm_push_u32(body, rc_dec_internal_idx)
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 4); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); wasm_push_u32(body, 4)
+  body.push(0x0C); wasm_push_u32(body, 0)
+  body.push(0x0B) // end loop
+  body.push(0x0B) // end block
+  body.push(0x0B) // end if (buf_cap != 0)
+  body.push(0x0B) // end if (elem_is_obj)
+  body.push(0x20); wasm_push_u32(body, 5); body.push(0x10); wasm_push_u32(body, raw_free_idx)
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 0)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 16)
+  body.push(0x0B) // end if (buf_ptr != 0)
+  body.push(0x0B) // end if (tag == 8)
+  body.push(0x0B) // end if (tag == 9)
   body.push(0x0B) // end if (tag == 2 || tag == 11)
   body.push(0x0B) // end if (tag == 7)
   body.push(0x0B) // end if (tag == 3)
@@ -10216,14 +10930,9 @@ fn wasm_build_rc_dec_slow_body(
   body.push(0x0F)
   body.push(0x0B)
 
-  // Free non-slab object header via __pion_raw_free_slab(hdr); fallback to JS only if >512B non-top
+  // Free non-slab object header directly via pure-Wasm __pion_raw_free(hdr)
   body.push(0x20); wasm_push_u32(body, 2)
-  body.push(0x10); wasm_push_u32(body, raw_free_slab_idx)
-  body.push(0x45) // i32.eqz
-  body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0B)
+  body.push(0x10); wasm_push_u32(body, raw_free_idx)
 
   body.push(0x0B) // end loop $tail
   body.push(0x0B) // end func
@@ -12150,21 +12859,19 @@ fn wasm_build_memset_body() -> Array[Int] {
 }
 
 ///|
-/// Pure-Wasm internal `pion_arr_new(cap: i64, flags: i32) -> i64` fast path.
+/// Pure-Wasm internal `pion_arr_new(cap: i64, flags: i32) -> i64` (100% pure Wasm, 0 JS imports).
 /// flags: 0 = 8B scalar, 1 = 8B RC obj, 2 = 1B compact Bool/Byte, >2 = flat struct ((mask<<8)|stride).
-/// Allocates <= 480B raw data buffer from shared `__pion_slab_ctl` and `PionArray` via `pion_alloc_uninit`.
-fn wasm_build_arr_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[Int] {
-  // 12 i32 locals (2=c, 3=need, 4=cls, 5=alloc_sz, 6=base, 7=ctl, 8=dp, 9=p, 10=byte_len, 11=elem_is_obj, 12=elem_stride, 13=esz) + 1 i64 local (14=obj)
-  let body : Array[Int] = [0x02, 0x0C, 0x7F, 0x01, 0x7E]
-  // if (u64(cap) > 480uL) -> JS slow path (handles cap < 0 trap and cap > 480)
+/// Allocates <= 480B raw data buffers inline from shared `__pion_slab_ctl`, > 480B or grow via
+/// pure-Wasm `__pion_raw_alloc`, and `PionArray` via 64B slab / `pion_alloc_uninit`.
+fn wasm_build_arr_new_body(alloc_uninit_idx : Int, raw_alloc_idx : Int) -> Array[Int] {
+  // 12 i32 locals (2=c, 3=need, 4=cls, 5=alloc_sz, 6=base, 7=ctl, 8=dp, 9=p, 10=byte_len, 11=elem_is_obj, 12=elem_stride, 13=esz) + 2 i64 locals (14=obj, 15=byte_len_64)
+  let body : Array[Int] = [0x02, 0x0C, 0x7F, 0x02, 0x7E]
+  // if (cap >s 0x7FFFFFEFL) -> trap (container length exceeds maximum)
   body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x42); wasm_push_s64(body, 480L)
-  body.push(0x56) // i64.gt_u
+  body.push(0x42); wasm_push_s64(body, 2147483631L)
+  body.push(0x55) // i64.gt_s
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
+  body.push(0x00) // unreachable
   body.push(0x0B)
   // elem_is_obj = (flags > 2) ? (flags >>> 8) : (flags == 1 ? 1 : 0)
   body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 2); body.push(0x4A) // i32.gt_s
@@ -12205,20 +12912,25 @@ fn wasm_build_arr_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[
   body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7)
   body.push(0x0B)
   body.push(0x22); wasm_push_u32(body, 2) // local.tee 2 (c)
-  // if (c > 0): allocate raw zeroed buffer of byte_len bytes from slab before allocating PionArray
+  // if (c > 0): allocate raw data buffer (inline slab for <= 480B, __pion_raw_alloc for > 480B / grow)
   body.push(0x04); body.push(0x40)
-  // byte_len = c * esz; if (i32.gt_u(byte_len, 480)) -> JS slow path
-  body.push(0x20); wasm_push_u32(body, 2)
-  body.push(0x20); wasm_push_u32(body, 13)
-  body.push(0x6C) // i32.mul
+  // byte_len_64 = u64(c) * u64(esz); if (byte_len_64 >u 0x7FFFFFE8uL) -> trap
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0xAD)
+  body.push(0x20); wasm_push_u32(body, 13); body.push(0xAD)
+  body.push(0x7E) // i64.mul
+  body.push(0x22); wasm_push_u32(body, 15) // byte_len_64
+  body.push(0x42); wasm_push_s64(body, 2147483624L); body.push(0x56) // i64.gt_u
+  body.push(0x04); body.push(0x40)
+  body.push(0x00) // unreachable
+  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 15); body.push(0xA7)
   body.push(0x22); wasm_push_u32(body, 10) // local.tee 10 (byte_len)
   body.push(0x41); wasm_push_s32(body, 480); body.push(0x4B) // i32.gt_u
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0)
-  body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x05) // else (byte_len <= 480): inline slab fast path
   // need = ((byte_len + 7) & ~7) + 8  (in [16, 488])
   body.push(0x20); wasm_push_u32(body, 10)
   body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A)
@@ -12276,7 +12988,7 @@ fn wasm_build_arr_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[
   body.push(0x0B)
   body.push(0x0B)
   body.push(0x0B)
-  // Pop slab freelist or bump from __pion_slab_ctl
+  // Pop slab freelist or bump from __pion_slab_ctl; grow via pure-Wasm __pion_raw_alloc
   body.push(0x23); wasm_push_u32(body, 2); body.push(0x22); wasm_push_u32(body, 7) // ctl
   body.push(0x20); wasm_push_u32(body, 4); body.push(0x41); wasm_push_s32(body, 2); body.push(0x74); body.push(0x6A)
   body.push(0x22); wasm_push_u32(body, 9) // reuse local 9 as slot
@@ -12286,6 +12998,12 @@ fn wasm_build_arr_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[
   body.push(0x20); wasm_push_u32(body, 9)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
   body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
   body.push(0x22); wasm_push_u32(body, 6) // base = heap_ptr
@@ -12294,20 +13012,21 @@ fn wasm_build_arr_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
   body.push(0x4B) // i32.gt_u
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0); body.push(0x20); wasm_push_u32(body, 1)
-  body.push(0x10); wasm_push_u32(body, slow_imp_idx)
-  body.push(0x0F)
-  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 10)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 3)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
-  body.push(0x0B)
-  // Write 8B raw block header (P56-A: skip dead memory.fill; len=0 guards uninit slots, matching pion_rt.c)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
   body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x0B)
+  body.push(0x0B)
+  body.push(0x0B) // end if (byte_len > 480)
   body.push(0x0B) // end if (c > 0)
   // P52-A: Inline cls=2 (64B) Slab freelist/bump for PionArray(32B, TAG_ARRAY=3) header
   body.push(0x23); wasm_push_u32(body, 2); body.push(0x22); wasm_push_u32(body, 7) // ctl
@@ -13674,22 +14393,20 @@ fn wasm_build_arr_clear_body(rc_dec_idx : Int) -> Array[Int] {
 }
 
 ///|
-/// Pure-Wasm internal `pion_bytes_new(len: i64) -> i64` (fast path for len <= 496 via shared slab).
-fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Array[Int] {
+/// Pure-Wasm internal `pion_bytes_new(len: i64) -> i64`.
+/// Handles all valid lengths 0..0x7FFFFFE8 purely in Wasm (<=496B inline slab, >496B/grow via
+/// `__pion_raw_alloc`); only invalid negative/overflow lengths delegate to `slow_imp_idx` for
+/// diagnostic error messages.
+fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, raw_alloc_idx : Int, slow_imp_idx : Int) -> Array[Int] {
   // 8 i32 locals (1=n, 2=cap, 3=need/new_hp, 4=cls, 5=alloc_sz, 6=base/p, 7=ctl, 8=dp/slot) + 1 i64 local (9=obj)
   let body : Array[Int] = [0x02, 0x08, 0x7F, 0x01, 0x7E]
-  // if (u64(len) > 496uL) return slow_imp(len) (handles len < 0 trap and len > 496)
-  body.push(0x20); wasm_push_u32(body, 0); body.push(0x42); wasm_push_s64(body, 496L); body.push(0x56) // i64.gt_u
+  // if (u64(len) > 0x7FFFFFE8uL) return slow_imp(len) (handles len < 0 trap and overflow)
+  body.push(0x20); wasm_push_u32(body, 0); body.push(0x42); wasm_push_s64(body, 2147483624L); body.push(0x56) // i64.gt_u
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 0); body.push(0x10); wasm_push_u32(body, slow_imp_idx); body.push(0x0F)
   body.push(0x0B)
-  // n = len > 0L ? i32.wrap_i64(len) : 0
-  body.push(0x20); wasm_push_u32(body, 0); body.push(0x42); wasm_push_s64(body, 0L); body.push(0x55)
-  body.push(0x04); body.push(0x7F)
+  // n = i32.wrap_i64(len)
   body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7)
-  body.push(0x05)
-  body.push(0x41); wasm_push_s32(body, 0)
-  body.push(0x0B)
   body.push(0x22); wasm_push_u32(body, 1) // n
   // cap = n < 16 ? 16 : n
   body.push(0x41); wasm_push_s32(body, 16); body.push(0x48) // i32.lt_s
@@ -13699,7 +14416,14 @@ fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Arra
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x0B)
   body.push(0x22); wasm_push_u32(body, 2) // cap
+  body.push(0x41); wasm_push_s32(body, 496); body.push(0x4B) // cap >u 496
+  body.push(0x04); body.push(0x40)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x05)
   // need = ((cap + 7) & -8) + 8
+  body.push(0x20); wasm_push_u32(body, 2)
   body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A)
   body.push(0x41); wasm_push_s32(body, -8); body.push(0x71)
   body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
@@ -13755,7 +14479,7 @@ fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Arra
   body.push(0x0B)
   body.push(0x0B)
   body.push(0x0B)
-  // Pop slab freelist or bump from __pion_slab_ctl
+  // Pop slab freelist or bump from __pion_slab_ctl; grow via pure-Wasm __pion_raw_alloc
   body.push(0x23); wasm_push_u32(body, 2); body.push(0x22); wasm_push_u32(body, 7) // ctl
   body.push(0x20); wasm_push_u32(body, 4); body.push(0x41); wasm_push_s32(body, 2); body.push(0x74); body.push(0x6A)
   body.push(0x22); wasm_push_u32(body, 8) // slot
@@ -13765,6 +14489,12 @@ fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Arra
   body.push(0x20); wasm_push_u32(body, 8)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 8)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
+  body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
+  body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
   body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
   body.push(0x22); wasm_push_u32(body, 6) // base = heap_ptr
@@ -13773,18 +14503,23 @@ fn wasm_build_bytes_new_body(alloc_uninit_idx : Int, slow_imp_idx : Int) -> Arra
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x28); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
   body.push(0x4B) // i32.gt_u
   body.push(0x04); body.push(0x40)
-  body.push(0x20); wasm_push_u32(body, 0); body.push(0x10); wasm_push_u32(body, slow_imp_idx); body.push(0x0F)
-  body.push(0x0B)
+  body.push(0x20); wasm_push_u32(body, 2)
+  body.push(0x10); wasm_push_u32(body, raw_alloc_idx)
+  body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 7); body.push(0x20); wasm_push_u32(body, 3)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
-  body.push(0x0B)
-  // Write 8B raw block header + zero cap bytes
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x20); wasm_push_u32(body, 5)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 0)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 0x50494F4E)
   body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 4)
   body.push(0x20); wasm_push_u32(body, 6); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
-  body.push(0x22); wasm_push_u32(body, 8) // dp
+  body.push(0x21); wasm_push_u32(body, 8) // dp
+  body.push(0x0B)
+  body.push(0x0B)
+  body.push(0x0B) // end if (cap > 496)
+  // Zero cap bytes
+  body.push(0x20); wasm_push_u32(body, 8) // dp
   body.push(0x41); wasm_push_s32(body, 0)
   body.push(0x20); wasm_push_u32(body, 2)
   body.push(0xFC); wasm_push_u32(body, 11); body.push(0x00) // memory.fill(dp, 0, cap)
@@ -15297,72 +16032,121 @@ fn wasm_try_extract_packed_str(dd : WasmDataDef) -> Option[Array[Int]] {
 }
 
 ///|
-/// Builds the `start` function body that invokes `abi_imp_idx` (if present) and
-/// unpacks the compact `[uleb128 len, utf8_bytes...]` table at `table_addr..table_end`
-/// into 8-byte-aligned `PionHeader + len + utf8 + NUL` records starting at `dst_base`.
-fn wasm_build_packed_str_start_body(
+/// Builds the Section 8 `__pion_wasm_start` body:
+/// 1. Invokes `abi_imp_idx` (if any `pion_rt` host imports exist),
+/// 2. Self-initializes `__pion_slab_ctl` (`heap_ptr`, `heap_end`, `heap_base`, default hash seeds)
+///    when `init_slab` is true so zero-JS-glue / non-JS Wasm plugin hosts work without `bindExports()`,
+///    while remaining 100% compatible with `bindExports()` (which resets `slab_ctl` with random seeds),
+/// 3. Unpacks the compact `[uleb128 len, utf8_bytes...]` table at `table_addr..table_end`
+///    into 8-byte-aligned `PionHeader + len + utf8 + NUL` records when `unpack_strs` is true.
+fn wasm_build_start_body(
   abi_imp_idx : Int,
+  init_slab : Bool,
+  unpack_strs : Bool,
   table_addr : Int,
   table_end : Int,
   dst_base : Int,
 ) -> Array[Int] {
   let body : Array[Int] = []
-  // 6 i32 locals: 0=src, 1=dst, 2=len, 3=shift, 4=byte, 5=end
-  body.push(0x01)
-  body.push(0x06)
-  body.push(0x7F)
+  if unpack_strs {
+    // 6 i32 locals: 0=src/ctl, 1=dst/pages, 2=len, 3=shift, 4=byte, 5=end
+    body.push(0x01)
+    body.push(0x06)
+    body.push(0x7F)
+  } else if init_slab {
+    // 2 i32 locals: 0=ctl, 1=pages
+    body.push(0x01)
+    body.push(0x02)
+    body.push(0x7F)
+  } else {
+    body.push(0x00)
+  }
   if abi_imp_idx >= 0 {
     body.push(0x10)
     wasm_push_u32(body, abi_imp_idx)
   }
-  body.push(0x41); wasm_push_s32(body, table_addr); body.push(0x21); body.push(0x00)
-  body.push(0x41); wasm_push_s32(body, dst_base); body.push(0x21); body.push(0x01)
-  body.push(0x41); wasm_push_s32(body, table_end); body.push(0x21); body.push(0x05)
-  // outer loop
-  body.push(0x03); body.push(0x40)
-  // if (src <u end)
-  body.push(0x20); body.push(0x00)
-  body.push(0x20); body.push(0x05)
-  body.push(0x49)
-  body.push(0x04); body.push(0x40)
-  // len = 0; shift = 0
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x02)
-  body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x03)
-  // inner ULEB128 loop
-  body.push(0x03); body.push(0x40)
-  body.push(0x20); body.push(0x00); body.push(0x2D); body.push(0x00); body.push(0x00); body.push(0x21); body.push(0x04)
-  body.push(0x20); body.push(0x00); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); body.push(0x00)
-  body.push(0x20); body.push(0x02)
-  body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 127); body.push(0x71)
-  body.push(0x20); body.push(0x03); body.push(0x74)
-  body.push(0x72); body.push(0x21); body.push(0x02)
-  body.push(0x20); body.push(0x03); body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A); body.push(0x21); body.push(0x03)
-  body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 128); body.push(0x71); body.push(0x0D); body.push(0x00)
-  body.push(0x0B) // end inner loop
-  // *(i64*)(dst + 8) = 0x0003_0001_0000_0001 (shared_rc=1, tag=1, flags=3)
-  body.push(0x20); body.push(0x01)
-  body.push(0x42); wasm_push_s64(body, 844429225099265L)
-  body.push(0x37); body.push(0x03); body.push(0x08)
-  // *(i32*)(dst + 24) = len (upper 32 bits already zero)
-  body.push(0x20); body.push(0x01)
-  body.push(0x20); body.push(0x02)
-  body.push(0x36); body.push(0x02); body.push(0x18)
-  // memory.copy(dst + 32, src, len) (trailing NUL already zero)
-  body.push(0x20); body.push(0x01); body.push(0x41); wasm_push_s32(body, 32); body.push(0x6A)
-  body.push(0x20); body.push(0x00)
-  body.push(0x20); body.push(0x02)
-  body.push(0xFC); body.push(0x0A); body.push(0x00); body.push(0x00)
-  // src += len
-  body.push(0x20); body.push(0x00); body.push(0x20); body.push(0x02); body.push(0x6A); body.push(0x21); body.push(0x00)
-  // dst = (dst + len + 40) & -8
-  body.push(0x20); body.push(0x01); body.push(0x20); body.push(0x02); body.push(0x6A)
-  body.push(0x41); wasm_push_s32(body, 40); body.push(0x6A)
-  body.push(0x41); wasm_push_s32(body, -8); body.push(0x71)
-  body.push(0x21); body.push(0x01)
-  // br outer loop (depth 1)
-  body.push(0x0C); body.push(0x01)
-  body.push(0x0B) // end if
-  body.push(0x0B) // end outer loop
+  if init_slab {
+    // ctl (0) = global.get 2
+    body.push(0x23); wasm_push_u32(body, 2)
+    body.push(0x22); wasm_push_u32(body, 0)
+    // ctl + 36 = heap_ptr = global.get 1 (__heap_base)
+    body.push(0x23); wasm_push_u32(body, 1)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 36)
+    // ctl + 44 = heap_base = global.get 1
+    body.push(0x20); wasm_push_u32(body, 0)
+    body.push(0x23); wasm_push_u32(body, 1)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 44)
+    // ctl + 40 = heap_end = min(memory.size << 16, 0xFFFF0000)
+    body.push(0x3F); body.push(0x00)
+    body.push(0x22); wasm_push_u32(body, 1)
+    body.push(0x41); wasm_push_s32(body, 65536); body.push(0x49)
+    body.push(0x04); body.push(0x40)
+    body.push(0x20); wasm_push_u32(body, 0)
+    body.push(0x20); wasm_push_u32(body, 1); body.push(0x41); wasm_push_s32(body, 16); body.push(0x74)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+    body.push(0x05)
+    body.push(0x20); wasm_push_u32(body, 0)
+    body.push(0x41); wasm_push_s32(body, -65536)
+    body.push(0x36); wasm_push_u32(body, 2); wasm_push_u32(body, 40)
+    body.push(0x0B)
+    // ctl + 64 / + 72 = default non-zero hashSeed / hashSeed2
+    body.push(0x20); wasm_push_u32(body, 0)
+    body.push(0x42); wasm_push_s64(body, -7046029254386353131L)
+    body.push(0x37); wasm_push_u32(body, 3); wasm_push_u32(body, 64)
+    body.push(0x20); wasm_push_u32(body, 0)
+    body.push(0x42); wasm_push_s64(body, -4658895280553007687L)
+    body.push(0x37); wasm_push_u32(body, 3); wasm_push_u32(body, 72)
+  }
+  if unpack_strs {
+    body.push(0x41); wasm_push_s32(body, table_addr); body.push(0x21); body.push(0x00)
+    body.push(0x41); wasm_push_s32(body, dst_base); body.push(0x21); body.push(0x01)
+    body.push(0x41); wasm_push_s32(body, table_end); body.push(0x21); body.push(0x05)
+    // outer loop
+    body.push(0x03); body.push(0x40)
+    // if (src <u end)
+    body.push(0x20); body.push(0x00)
+    body.push(0x20); body.push(0x05)
+    body.push(0x49)
+    body.push(0x04); body.push(0x40)
+    // len = 0; shift = 0
+    body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x02)
+    body.push(0x41); wasm_push_s32(body, 0); body.push(0x21); body.push(0x03)
+    // inner ULEB128 loop
+    body.push(0x03); body.push(0x40)
+    body.push(0x20); body.push(0x00); body.push(0x2D); body.push(0x00); body.push(0x00); body.push(0x21); body.push(0x04)
+    body.push(0x20); body.push(0x00); body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A); body.push(0x21); body.push(0x00)
+    body.push(0x20); body.push(0x02)
+    body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 127); body.push(0x71)
+    body.push(0x20); body.push(0x03); body.push(0x74)
+    body.push(0x72); body.push(0x21); body.push(0x02)
+    body.push(0x20); body.push(0x03); body.push(0x41); wasm_push_s32(body, 7); body.push(0x6A); body.push(0x21); body.push(0x03)
+    body.push(0x20); body.push(0x04); body.push(0x41); wasm_push_s32(body, 128); body.push(0x71); body.push(0x0D); body.push(0x00)
+    body.push(0x0B) // end inner loop
+    // *(i64*)(dst + 8) = 0x0003_0001_0000_0001 (shared_rc=1, tag=1, flags=3)
+    body.push(0x20); body.push(0x01)
+    body.push(0x42); wasm_push_s64(body, 844429225099265L)
+    body.push(0x37); body.push(0x03); body.push(0x08)
+    // *(i32*)(dst + 24) = len (upper 32 bits already zero)
+    body.push(0x20); body.push(0x01)
+    body.push(0x20); body.push(0x02)
+    body.push(0x36); body.push(0x02); body.push(0x18)
+    // memory.copy(dst + 32, src, len) (trailing NUL already zero)
+    body.push(0x20); body.push(0x01); body.push(0x41); wasm_push_s32(body, 32); body.push(0x6A)
+    body.push(0x20); body.push(0x00)
+    body.push(0x20); body.push(0x02)
+    body.push(0xFC); body.push(0x0A); body.push(0x00); body.push(0x00)
+    // src += len
+    body.push(0x20); body.push(0x00); body.push(0x20); body.push(0x02); body.push(0x6A); body.push(0x21); body.push(0x00)
+    // dst = (dst + len + 40) & -8
+    body.push(0x20); body.push(0x01); body.push(0x20); body.push(0x02); body.push(0x6A)
+    body.push(0x41); wasm_push_s32(body, 40); body.push(0x6A)
+    body.push(0x41); wasm_push_s32(body, -8); body.push(0x71)
+    body.push(0x21); body.push(0x01)
+    // br outer loop (depth 1)
+    body.push(0x0C); body.push(0x01)
+    body.push(0x0B) // end if
+    body.push(0x0B) // end outer loop
+  }
   body.push(0x0B) // end func
   body
 }
@@ -15938,6 +16722,14 @@ struct WasmBuiltinUses {
   mut bb_l : Bool
   mut bb_s : Bool
   mut bb_d : Bool
+  mut ptr_alloc : Bool
+  mut ptr_free : Bool
+  mut rc_freeze : Bool
+  mut rc_immortalize : Bool
+  mut cur_tid : Bool
+  mut fflush : Bool
+  mut math_round : Bool
+  mut math_roundf : Bool
 }
 
 ///|
@@ -15952,6 +16744,18 @@ fn wasm_record_ext_call_sym(
   imp_ret_ty : Map[String, Int],
   u : WasmBuiltinUses,
 ) -> Unit {
+  let (math_op, math_ty) = wasm_native_float_math_op(sym)
+  if math_op != 0 && arg_tys.length() == 1 && arg_tys[0] == math_ty && dst_ty == math_ty {
+    return
+  }
+  if sym == "round" && arg_tys.length() == 1 && arg_tys[0] == WASM_TY_F64 && dst_ty == WASM_TY_F64 {
+    u.math_round = true
+    return
+  }
+  if sym == "roundf" && arg_tys.length() == 1 && arg_tys[0] == WASM_TY_F32 && dst_ty == WASM_TY_F32 {
+    u.math_roundf = true
+    return
+  }
   if sym == "pion_rc_inc" {
     if !prof_rc {
       u.rc_inc = true
@@ -15961,10 +16765,47 @@ fn wasm_record_ext_call_sym(
   } else if sym == "pion_rc_dec" {
     if !prof_rc {
       u.rc_dec = true
-      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_rc_dec_slow", [WASM_TY_I64], WASM_TY_VOID)
     } else {
       wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_rc_dec", [WASM_TY_I64], WASM_TY_VOID)
     }
+  } else if sym == "pion_rc_dec_slow" {
+    if !prof_rc && !prof_alloc {
+      u.rc_dec = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_rc_dec_slow", [WASM_TY_I64], WASM_TY_VOID)
+    }
+  } else if sym == "pion_alloc" {
+    if !prof_alloc {
+      u.alloc = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_alloc", arg_tys, dst_ty)
+    }
+  } else if sym == "pion_alloc_uninit" {
+    if !prof_alloc {
+      u.alloc_uninit = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_alloc_uninit", arg_tys, dst_ty)
+    }
+  } else if sym == "pion_ptr_alloc" {
+    if !prof_alloc {
+      u.ptr_alloc = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_ptr_alloc", arg_tys, dst_ty)
+    }
+  } else if sym == "pion_ptr_free" {
+    if !prof_alloc {
+      u.ptr_free = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_ptr_free", arg_tys, dst_ty)
+    }
+  } else if sym == "pion_rc_freeze" {
+    u.rc_freeze = true
+  } else if sym == "pion_rc_immortalize" {
+    u.rc_immortalize = true
+  } else if sym == "pion_cur_tid" {
+    u.cur_tid = true
+  } else if sym == "fflush" {
+    u.fflush = true
   } else if sym == "pion_str_eq" {
     u.str_eq = true
   } else if sym == "pion_int_to_str" {
@@ -15990,6 +16831,12 @@ fn wasm_record_ext_call_sym(
       u.map_keys = true
     } else {
       wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_map_keys", [WASM_TY_I64], WASM_TY_I64)
+    }
+  } else if sym == "pion_arr_new" {
+    if !prof_alloc {
+      u.arr_new = true
+    } else {
+      wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, "pion_arr_new", [WASM_TY_I64, WASM_TY_I32], WASM_TY_I64)
     }
   } else if sym == "pion_arr_set" {
     u.arr_set = true
@@ -16076,24 +16923,12 @@ fn wasm_record_ext_call_sym(
   } else if sym == "__pion_bb_d" {
     u.bb_d = true
   } else {
-    if sym == "pion_alloc" {
-      if !prof_alloc {
-        u.alloc = true
-      }
-    } else if sym == "pion_alloc_uninit" {
-      if !prof_alloc {
-        u.alloc_uninit = true
-      }
-    } else if sym == "pion_str_concat_n" {
+    if sym == "pion_str_concat_n" {
       if !prof_alloc {
         u.str_concat_n = true
       }
     } else if sym == "pion_map_set" {
       u.map_set = true
-    } else if sym == "pion_arr_new" {
-      if !prof_alloc {
-        u.arr_new = true
-      }
     } else if sym == "pion_arr_push" {
       if !prof_alloc {
         u.arr_push = true
@@ -16505,6 +17340,7 @@ pub fn emit_wasm_from_ssa_units_prof(
     import_map: Map([]),
     internal_map: Map([]),
     internal_ret_tys: Map([]),
+    native_math_wrappers: Map([]),
     data_addrs: Map([]),
     fn_table_idx: Map([]),
     fn_table_list: [],
@@ -16558,7 +17394,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   let static_end = cur_addr
   let slab_ctl_addr = wasm_align_up(static_end, 16)
-  let heap_base = slab_ctl_addr + 96
+  let heap_base = slab_ctl_addr + 288
 
   // 2. Register internal function names (indices will be shifted after imports are known)
   let internal_def_set : Map[String, Int] = Map([])
@@ -16628,6 +17464,14 @@ pub fn emit_wasm_from_ssa_units_prof(
     bb_l: false,
     bb_s: false,
     bb_d: false,
+    ptr_alloc: false,
+    ptr_free: false,
+    rc_freeze: false,
+    rc_immortalize: false,
+    cur_tid: false,
+    fflush: false,
+    math_round: false,
+    math_roundf: false,
   }
   let ind_call_arg_tys : Array[Array[Int]] = []
   let ind_call_dst_tys : Array[Int] = []
@@ -16692,7 +17536,78 @@ pub fn emit_wasm_from_ssa_units_prof(
     }
     fi = fi + 1
   }
+  // Also gather data-section `$sym` references into `addr_taken_syms` before finalizing
+  // internal helpers, so address-taken pure-Wasm helpers / native math wrappers get emitted.
+  di = 0
+  while di < parsed.datas.length() {
+    let dd = parsed.datas[di]
+    let mut ii = 0
+    while ii < dd.items.length() {
+      let item = dd.items[ii]
+      if (item.kind == "l" || item.kind == "w") && item.raw.length() > 1 && str_code_at(item.raw, 0) == 36 {
+        let s = wasm_trim(item.raw)
+        let plus = wasm_find_char(s, 43, 1)
+        let minus = wasm_find_char(s, 45, 1)
+        let sym = if plus > 0 {
+          wasm_trim(slice_str(s, 1, plus))
+        } else if minus > 0 {
+          wasm_trim(slice_str(s, 1, minus))
+        } else {
+          slice_str(s, 1, s.length())
+        }
+        if !addr_taken_seen.contains(sym) {
+          addr_taken_seen.set(sym, true)
+          addr_taken_syms.push(sym)
+        }
+      }
+      ii = ii + 1
+    }
+    di = di + 1
+  }
   addr_taken_seen.clear()
+  // Emit tiny pure-Wasm wrappers ONLY for native float math symbols whose address is actually taken
+  // (direct calls still lower to 1-byte native Wasm float instructions), and enable internal helpers
+  // for any address-taken pure-Wasm runtime symbol.
+  let native_math_wrap_names : Array[String] = []
+  let native_math_wrap_ops : Array[Int] = []
+  let native_math_wrap_tys : Array[Int] = []
+  let mut am_i = 0
+  while am_i < addr_taken_syms.length() {
+    let sym = addr_taken_syms[am_i]
+    match internal_def_set.get(sym) {
+      Some(_) => ()
+      None => {
+        let (mop, mty) = wasm_native_float_math_op(sym)
+        if mop != 0 {
+          if !ctx.native_math_wrappers.contains(sym) {
+            ctx.native_math_wrappers.set(sym, true)
+            native_math_wrap_names.push(sym)
+            native_math_wrap_ops.push(mop)
+            native_math_wrap_tys.push(mty)
+          }
+        } else if sym == "round" {
+          u.math_round = true
+        } else if sym == "roundf" {
+          u.math_roundf = true
+        } else if sym == "fflush" {
+          u.fflush = true
+        } else if sym == "pion_cur_tid" {
+          u.cur_tid = true
+        } else if sym == "pion_rc_freeze" {
+          u.rc_freeze = true
+        } else if sym == "pion_rc_immortalize" {
+          u.rc_immortalize = true
+        } else if sym == "pion_ptr_alloc" && !prof_alloc {
+          u.ptr_alloc = true
+        } else if sym == "pion_ptr_free" && !prof_alloc {
+          u.ptr_free = true
+        } else if sym == "pion_arr_new" && !prof_alloc {
+          u.arr_new = true
+        }
+      }
+    }
+    am_i = am_i + 1
+  }
   let mut uses_rc_inc = u.rc_inc
   let mut uses_rc_dec = u.rc_dec
   let uses_alloc = u.alloc
@@ -16745,6 +17660,14 @@ pub fn emit_wasm_from_ssa_units_prof(
   let uses_bb_l = u.bb_l
   let uses_bb_s = u.bb_s
   let uses_bb_d = u.bb_d
+  let uses_ptr_alloc = u.ptr_alloc
+  let uses_ptr_free = u.ptr_free
+  let uses_rc_freeze = u.rc_freeze
+  let uses_rc_immortalize = u.rc_immortalize
+  let uses_cur_tid = u.cur_tid
+  let uses_fflush = u.fflush
+  let uses_math_round = u.math_round
+  let uses_math_roundf = u.math_roundf
 
   // Dependency propagation for pure-Wasm String, HashMap, Array & StringBuilder fast paths
   let uses_map_find = uses_map_has || uses_map_get
@@ -16770,14 +17693,6 @@ pub fn emit_wasm_from_ssa_units_prof(
     if !prof_rc {
       uses_rc_inc = true
       uses_rc_dec = true
-      wasm_add_import(
-        imp_order,
-        imp_param_tys,
-        imp_ret_ty,
-        "pion_rc_dec_slow",
-        [WASM_TY_I64],
-        WASM_TY_VOID,
-      )
     } else {
       wasm_add_import(
         imp_order,
@@ -16800,14 +17715,6 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_arr_clear {
     if !prof_rc {
       uses_rc_dec = true
-      wasm_add_import(
-        imp_order,
-        imp_param_tys,
-        imp_ret_ty,
-        "pion_rc_dec_slow",
-        [WASM_TY_I64],
-        WASM_TY_VOID,
-      )
     } else {
       wasm_add_import(
         imp_order,
@@ -16854,26 +17761,10 @@ pub fn emit_wasm_from_ssa_units_prof(
         WASM_TY_VOID,
       )
     }
-    wasm_add_import(
-      imp_order,
-      imp_param_tys,
-      imp_ret_ty,
-      "pion_arr_new",
-      [WASM_TY_I64, WASM_TY_I32],
-      WASM_TY_I64,
-    )
   }
   if uses_str_split {
     uses_arr_new = true
     uses_arr_push_owned = true
-    match imp_param_tys.get("pion_arr_new") {
-      None => {
-        imp_order.push("pion_arr_new")
-        imp_param_tys.set("pion_arr_new", [WASM_TY_I64, WASM_TY_I32])
-        imp_ret_ty.set("pion_arr_new", WASM_TY_I64)
-      }
-      Some(_) => ()
-    }
     match imp_param_tys.get("pion_arr_push_owned") {
       None => {
         imp_order.push("pion_arr_push_owned")
@@ -16892,17 +17783,17 @@ pub fn emit_wasm_from_ssa_units_prof(
   uses_strbuf_to_str ||
   uses_str_slice {
     uses_alloc_uninit = true
-    match imp_param_tys.get("pion_alloc_uninit") {
-      None => {
-        imp_order.push("pion_alloc_uninit")
-        imp_param_tys.set(
-          "pion_alloc_uninit",
-          [WASM_TY_I32, WASM_TY_I32, WASM_TY_I64],
-        )
-        imp_ret_ty.set("pion_alloc_uninit", WASM_TY_I64)
-      }
-      Some(_) => ()
-    }
+  }
+  let emit_rc_dec_slow_internal = uses_rc_dec && !prof_alloc
+  if uses_rc_dec && !emit_rc_dec_slow_internal {
+    wasm_add_import(
+      imp_order,
+      imp_param_tys,
+      imp_ret_ty,
+      "pion_rc_dec_slow",
+      [WASM_TY_I64],
+      WASM_TY_VOID,
+    )
   }
 
   let mut abi_imp_idx : Int = -1
@@ -16947,13 +17838,25 @@ pub fn emit_wasm_from_ssa_units_prof(
   // in their original package-local order for optimal brotli compression locality.
   let internal_sig_idxs : Array[Int] = []
   let def_func_names : Array[String] = []
-  let mut raw_free_slab_internal_idx = -1
+  let mut raw_alloc_internal_idx = -1
+  let mut raw_free_internal_idx = -1
   let mut drop_s2_internal_idx = -1
   let mut rc_dec_slow_inner_idx = -1
   let mut rc_dec_slow_internal_idx = -1
   let mut rc_dec_internal_idx = -1
   let mut drop_sig_idx = -1
-  let emit_rc_dec_slow_internal = uses_rc_dec && !prof_alloc
+  let needs_raw_alloc = uses_alloc || uses_alloc_uninit || uses_ptr_alloc || uses_arr_new || uses_bytes_new
+  let needs_raw_free = (uses_rc_dec && emit_rc_dec_slow_internal) || uses_ptr_free
+  let needs_wasm_defer_glob = uses_rc_dec && emit_rc_dec_slow_internal
+  let needs_slab_init = needs_raw_alloc || needs_raw_free || uses_rc_dec || uses_wymix
+  let mut next_glob_idx = if prof_mask != 0 { 5 } else { 4 }
+  let g_wasm_defer_idx = if needs_wasm_defer_glob {
+    let gi = next_glob_idx
+    next_glob_idx = next_glob_idx + 1
+    gi
+  } else {
+    -1
+  }
   let mut rc_dec_void_i64_sig = -1
   if uses_rc_dec {
     rc_dec_void_i64_sig = wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID)
@@ -17054,11 +17957,19 @@ pub fn emit_wasm_from_ssa_units_prof(
     )
     def_func_names.push("pion_str_concat_n")
   }
-  if uses_rc_dec && emit_rc_dec_slow_internal {
-    let raw_free_idx = num_imports + internal_sig_idxs.length()
-    raw_free_slab_internal_idx = raw_free_idx
+  if needs_raw_alloc {
+    let idx = num_imports + internal_sig_idxs.length()
+    raw_alloc_internal_idx = idx
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_I32))
-    def_func_names.push("__pion_raw_free_slab")
+    def_func_names.push("__pion_raw_alloc")
+  }
+  if needs_raw_free {
+    let idx = num_imports + internal_sig_idxs.length()
+    raw_free_internal_idx = idx
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("__pion_raw_free")
+  }
+  if uses_rc_dec && emit_rc_dec_slow_internal {
     let drop_s2_idx = num_imports + internal_sig_idxs.length()
     drop_s2_internal_idx = drop_s2_idx
     internal_sig_idxs.push(
@@ -17476,8 +18387,80 @@ pub fn emit_wasm_from_ssa_units_prof(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_F64], WASM_TY_F64))
     def_func_names.push("__pion_bb_d")
   }
+  if uses_ptr_alloc {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_ptr_alloc", idx)
+    ctx.internal_ret_tys.set("pion_ptr_alloc", WASM_TY_I64)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I64))
+    def_func_names.push("pion_ptr_alloc")
+  }
+  if uses_ptr_free {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_ptr_free", idx)
+    ctx.internal_ret_tys.set("pion_ptr_free", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("pion_ptr_free")
+  }
+  let mut rc_freeze_internal_idx = -1
+  if uses_rc_freeze {
+    let idx = num_imports + internal_sig_idxs.length()
+    rc_freeze_internal_idx = idx
+    ctx.internal_map.set("pion_rc_freeze", idx)
+    ctx.internal_ret_tys.set("pion_rc_freeze", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("pion_rc_freeze")
+  }
+  let mut rc_immortalize_internal_idx = -1
+  if uses_rc_immortalize {
+    let idx = num_imports + internal_sig_idxs.length()
+    rc_immortalize_internal_idx = idx
+    ctx.internal_map.set("pion_rc_immortalize", idx)
+    ctx.internal_ret_tys.set("pion_rc_immortalize", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_VOID))
+    def_func_names.push("pion_rc_immortalize")
+  }
+  if uses_cur_tid {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_cur_tid", idx)
+    ctx.internal_ret_tys.set("pion_cur_tid", WASM_TY_I64)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_I64))
+    def_func_names.push("pion_cur_tid")
+  }
+  if uses_fflush {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("fflush", idx)
+    ctx.internal_ret_tys.set("fflush", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I32))
+    def_func_names.push("fflush")
+  }
+  if uses_math_round {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("round", idx)
+    ctx.internal_ret_tys.set("round", WASM_TY_F64)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_F64], WASM_TY_F64))
+    def_func_names.push("round")
+  }
+  if uses_math_roundf {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("roundf", idx)
+    ctx.internal_ret_tys.set("roundf", WASM_TY_F32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_F32], WASM_TY_F32))
+    def_func_names.push("roundf")
+  }
+  let mut nmwi = 0
+  while nmwi < native_math_wrap_names.length() {
+    let sym = native_math_wrap_names[nmwi]
+    let mty = native_math_wrap_tys[nmwi]
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set(sym, idx)
+    ctx.internal_ret_tys.set(sym, mty)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [mty], mty))
+    def_func_names.push(sym)
+    nmwi = nmwi + 1
+  }
+  let need_wasm_start_fn = use_packed_strs || needs_slab_init
   let mut packed_start_fn_idx = -1
-  if use_packed_strs {
+  if need_wasm_start_fn {
     packed_start_fn_idx = num_imports + internal_sig_idxs.length()
     internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
     def_func_names.push("__pion_wasm_start")
@@ -17587,7 +18570,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   let rc_dec_slow_imp_idx = match ctx.import_map.get("pion_rc_dec_slow") {
     Some(k) => k
-    None => 0
+    None => -1
   }
   if uses_rc_dec {
     if emit_rc_dec_slow_internal {
@@ -17600,18 +18583,10 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_rc_inc_body())
   }
   if uses_alloc_uninit {
-    let alloc_u_imp_idx = match ctx.import_map.get("pion_alloc_uninit") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(wasm_build_alloc_body(alloc_u_imp_idx, false))
+    code_bodies.push(wasm_build_alloc_body(raw_alloc_internal_idx, false))
   }
   if uses_alloc {
-    let alloc_imp_idx = match ctx.import_map.get("pion_alloc") {
-      Some(k) => k
-      None => 0
-    }
-    code_bodies.push(wasm_build_alloc_body(alloc_imp_idx, true))
+    code_bodies.push(wasm_build_alloc_body(raw_alloc_internal_idx, true))
   }
   if uses_str_eq {
     code_bodies.push(wasm_build_str_eq_body())
@@ -17633,12 +18608,8 @@ pub fn emit_wasm_from_ssa_units_prof(
     code_bodies.push(wasm_build_arr_push_body(arr_po_imp_idx, -1))
   }
   if uses_arr_new {
-    let arr_new_imp_idx = match ctx.import_map.get("pion_arr_new") {
-      Some(k) => k
-      None => 0
-    }
     code_bodies.push(
-      wasm_build_arr_new_body(alloc_uninit_internal_idx, arr_new_imp_idx),
+      wasm_build_arr_new_body(alloc_uninit_internal_idx, raw_alloc_internal_idx),
     )
   }
   if uses_str_concat {
@@ -17653,21 +18624,29 @@ pub fn emit_wasm_from_ssa_units_prof(
       wasm_build_str_concat_n_body(alloc_uninit_internal_idx, concat_n_imp_idx),
     )
   }
+  if needs_raw_alloc {
+    code_bodies.push(wasm_build_raw_alloc_body())
+  }
+  if needs_raw_free {
+    code_bodies.push(wasm_build_raw_free_body())
+  }
   if uses_rc_dec && emit_rc_dec_slow_internal {
-    code_bodies.push(wasm_build_raw_free_slab_body())
     code_bodies.push(wasm_build_drop_s2_body(drop_s2_internal_idx, rc_dec_internal_idx))
     code_bodies.push(
       wasm_build_rc_dec_slow_body(
-        rc_dec_slow_imp_idx,
         drop_sig_idx,
         rc_dec_internal_idx,
-        raw_free_slab_internal_idx,
+        raw_free_internal_idx,
         rc_dec_slow_internal_idx,
         drop_s2_internal_idx,
       ),
     )
     code_bodies.push(
-      wasm_build_rc_dec_slow_entry_body(rc_dec_slow_imp_idx, rc_dec_slow_inner_idx),
+      wasm_build_rc_dec_slow_entry_body(
+        rc_dec_slow_imp_idx,
+        rc_dec_slow_inner_idx,
+        g_wasm_defer_idx,
+      ),
     )
   }
   if uses_int_to_str {
@@ -17739,7 +18718,7 @@ pub fn emit_wasm_from_ssa_units_prof(
       None => 0
     }
     code_bodies.push(
-      wasm_build_bytes_new_body(alloc_uninit_internal_idx, bytes_new_imp_idx),
+      wasm_build_bytes_new_body(alloc_uninit_internal_idx, raw_alloc_internal_idx, bytes_new_imp_idx),
     )
   }
   if uses_bytes_slice {
@@ -17881,10 +18860,41 @@ pub fn emit_wasm_from_ssa_units_prof(
   if uses_bb_d {
     code_bodies.push(wasm_build_black_box_body(WASM_TY_F64))
   }
-  if use_packed_strs {
+  if uses_ptr_alloc {
+    code_bodies.push(wasm_build_ptr_alloc_body(raw_alloc_internal_idx))
+  }
+  if uses_ptr_free {
+    code_bodies.push(wasm_build_ptr_free_body(raw_free_internal_idx))
+  }
+  if uses_rc_freeze {
+    code_bodies.push(wasm_build_rc_mark_body(rc_freeze_internal_idx, false))
+  }
+  if uses_rc_immortalize {
+    code_bodies.push(wasm_build_rc_mark_body(rc_immortalize_internal_idx, true))
+  }
+  if uses_cur_tid {
+    code_bodies.push(wasm_build_cur_tid_body())
+  }
+  if uses_fflush {
+    code_bodies.push(wasm_build_fflush_body())
+  }
+  if uses_math_round {
+    code_bodies.push(wasm_build_round_body(false))
+  }
+  if uses_math_roundf {
+    code_bodies.push(wasm_build_round_body(true))
+  }
+  nmwi = 0
+  while nmwi < native_math_wrap_ops.length() {
+    code_bodies.push([0x00, 0x20, 0x00, native_math_wrap_ops[nmwi], 0x0B])
+    nmwi = nmwi + 1
+  }
+  if need_wasm_start_fn {
     code_bodies.push(
-      wasm_build_packed_str_start_body(
+      wasm_build_start_body(
         abi_imp_idx,
+        needs_slab_init,
+        use_packed_strs,
         packed_table_addr,
         packed_table_end,
         packed_str_dst_base,
@@ -18047,9 +19057,9 @@ pub fn emit_wasm_from_ssa_units_prof(
   wasm_push_u32(sec_mem, min_pages)
   wasm_push_section(out, 5, sec_mem)
 
-  // Section 6: Global Section (global 0 = __pion_stack_ptr mut i32, global 1 = __heap_base const i32, global 2 = __pion_slab_ctl const i32, global 3 = __pion_wasm_rt_abi const i32[, global 4 = __pion_prof_build_modes const i32])
+  // Section 6: Global Section (global 0 = __pion_stack_ptr mut i32, global 1 = __heap_base const i32, global 2 = __pion_slab_ctl const i32, global 3 = __pion_wasm_rt_abi const i32[, global 4 = __pion_prof_build_modes const i32][, private mut i32 heap/defer heads])
   let sec_glob : Array[Int] = []
-  let num_globs = if prof_mask != 0 { 5 } else { 4 }
+  let num_globs = next_glob_idx
   wasm_push_u32(sec_glob, num_globs)
   sec_glob.push(0x7F) // i32
   sec_glob.push(0x01) // mut
@@ -18076,6 +19086,13 @@ pub fn emit_wasm_from_ssa_units_prof(
     sec_glob.push(0x00) // const
     sec_glob.push(0x41) // i32.const
     wasm_push_s32(sec_glob, prof_mask)
+    sec_glob.push(0x0B)
+  }
+  if needs_wasm_defer_glob {
+    sec_glob.push(0x7F) // i32
+    sec_glob.push(0x01) // mut
+    sec_glob.push(0x41) // i32.const 0
+    wasm_push_s32(sec_glob, 0)
     sec_glob.push(0x0B)
   }
   wasm_push_section(out, 6, sec_glob)
@@ -18116,7 +19133,7 @@ pub fn emit_wasm_from_ssa_units_prof(
   }
   wasm_push_section(out, 7, sec_exp)
 
-  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v2` and unpack packed strings when used)
+  // Section 8: Start Section (pin `pion_rt.__pion_rt_abi_v3` and unpack packed strings when used)
   let start_fn_idx = if packed_start_fn_idx >= 0 { packed_start_fn_idx } else { abi_imp_idx }
   if start_fn_idx >= 0 {
     let sec_start : Array[Int] = []
