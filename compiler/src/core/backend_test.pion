@@ -18513,6 +18513,40 @@ test "p130 composite const tuple/struct array tables and str1 const batching" {
   assert_true(c_mp.contains("export function w $__pion_pkg_clash_const_obj_arr(w "), c_mp)
   assert_true(c_mp.contains("function l $__pion_pkg_clash_const_obj_arr_1("), c_mp)
   assert_true(c_mp.contains("call $__pion_pkg_clash_const_obj_arr_1("), c_mp)
+  // Builtin static constructors (`Mutex::new`, etc.) take precedence over an
+  // imported package aliased to the same name and must never be rerouted by
+  // str1 const batching at the >=8 threshold.
+  let shadow_src =
+    #|pub fn new(s : String) -> Mutex[String] { Mutex::new(s) }
+  let app_shadow_src =
+    #|import "shadow" as Mutex
+    #|let m0 : Mutex[String] = Mutex::new("s0")
+    #|let m1 : Mutex[String] = Mutex::new("s1")
+    #|let m2 : Mutex[String] = Mutex::new("s2")
+    #|let m3 : Mutex[String] = Mutex::new("s3")
+    #|let m4 : Mutex[String] = Mutex::new("s4")
+    #|let m5 : Mutex[String] = Mutex::new("s5")
+    #|let m6 : Mutex[String] = Mutex::new("s6")
+    #|let m7 : Mutex[String] = Mutex::new("s7")
+    #|pub fn use_m() -> Int { m0.lock().length() + m7.lock().length() }
+  let sh_cr = check_source_files_with_imports("shadow", ["shadow.pion"], [shadow_src], [], true)
+  assert_eq(sh_cr.diagnostics.length(), 0)
+  let app_sh_cr = check_source_files_with_imports(
+    "app_sh",
+    ["main.pion"],
+    [app_shadow_src],
+    [ImportedPkg::{ name: "shadow", tc: sh_cr.tc }],
+    true,
+  )
+  assert_eq(app_sh_cr.diagnostics.length(), 0)
+  let sh_nat = emit_qbe_package_multi(app_sh_cr.pkg, app_sh_cr.tc, true, false, ["shadow"]).ssa
+  assert_true(sh_nat.contains("call $pion_mutex_new("), sh_nat)
+  assert_true(!sh_nat.contains("$pion_pkg_shadow_fn_new"), sh_nat)
+  assert_true(!sh_nat.contains("@icb_body"), sh_nat)
+  let sh_wasm = emit_qbe_package_multi_entry(app_sh_cr.pkg, app_sh_cr.tc, true, false, ["shadow"], true, "", false).ssa
+  assert_true(sh_wasm.contains("call $pion_mutex_new("), sh_wasm)
+  assert_true(!sh_wasm.contains("$pion_pkg_shadow_fn_new"), sh_wasm)
+  assert_true(!sh_wasm.contains("@icb_body"), sh_wasm)
 }
 
 ///|

@@ -7312,4 +7312,70 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3a_clash.wasm" "$PION_WASM_RT" "$W3A_CLASH_NAT"
 
+# Regression 8c (Wave 3A R2 P1): package alias `Mutex` must NOT be rerouted by
+# str1 const batching at 7 or 8 consecutive `Mutex::new("...")` consts (native & wasm32).
+mkdir -p "$WSZ_DIR/w3a_mutex_ws/shadow" "$WSZ_DIR/w3a_mutex_ws/app7" "$WSZ_DIR/w3a_mutex_ws/app8"
+cat > "$WSZ_DIR/w3a_mutex_ws/pion.toml" <<'EOF'
+[workspace]
+members = ["shadow", "app7", "app8"]
+EOF
+cat > "$WSZ_DIR/w3a_mutex_ws/shadow/pion.toml" <<'EOF'
+[package]
+name = "shadow"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/w3a_mutex_ws/shadow/shadow.pion" <<'EOF'
+let hits : Array[Int] = [0]
+pub fn new(s : String) -> Mutex[String] {
+  hits[0] = hits[0] + 1
+  Mutex::new(s)
+}
+pub fn count() -> Int { hits[0] }
+EOF
+for N in 7 8; do
+  cat > "$WSZ_DIR/w3a_mutex_ws/app${N}/pion.toml" <<EOF
+[package]
+name = "app${N}"
+version = "0.1.0"
+
+[dependencies]
+shadow = { path = "../shadow" }
+EOF
+  {
+    echo 'import "shadow" as Mutex'
+    i=0
+    while [ "$i" -lt "$N" ]; do
+      echo "let m${i} : Mutex[String] = Mutex::new(\"s${i}\")"
+      i=$((i + 1))
+    done
+    echo 'pub fn main(world : World) -> Int {'
+    echo '  let _ = m0.lock()'
+    echo '  io_println(world, Mutex::count().to_string())'
+    echo '  0'
+    echo '}'
+  } > "$WSZ_DIR/w3a_mutex_ws/app${N}/main.pion"
+  PION_CACHE_DIR="$WSZ_CAS/w3a_mx_nat_${N}" "$PIONC" build "$WSZ_DIR/w3a_mutex_ws/app${N}" -o "$WSZ_DIR/w3a_mx_nat_${N}"
+  MX_NAT="$("$WSZ_DIR/w3a_mx_nat_${N}")"
+  PION_CACHE_DIR="$WSZ_CAS/w3a_mx_wasm_${N}" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3a_mutex_ws/app${N}" -o "$WSZ_DIR/w3a_mx_${N}.wasm"
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut, n] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "0" || natOut.trim() !== "0") {
+    console.error("FAIL w3a_mutex_shadow N=" + n + ":", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3a_mx_${N}.wasm" "$PION_WASM_RT" "$MX_NAT" "$N"
+done
+echo "  wasm_size_opts (Wave 3A Mutex alias shadow N=7,8 nat=0 wasm=0): OK"
+
 echo "p29c_wasm32 E2E: OK"

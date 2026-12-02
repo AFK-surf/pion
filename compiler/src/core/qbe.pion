@@ -72520,6 +72520,26 @@ fn qbe_ty_is_plain_obj(g : QbeGen, ty : Ty) -> Bool {
 }
 
 ///|
+/// Matches the built-in `Type::member` static paths that `ECall(EPath(...))`
+/// intercepts before resolving an imported package alias.
+fn qbe_is_builtin_static_path(qual : String, mem : String) -> Bool {
+  qual == "Option" ||
+  qual == "Result" ||
+  (qual == "Double" && mem == "from_bits") ||
+  ((qual == "Float" || qual == "Float32") &&
+    (mem == "from_double" || mem == "from_int" || mem == "from_bits")) ||
+  (qual == "StringBuilder" && (mem == "new" || mem == "with_capacity")) ||
+  (qual == "Bytes" && mem == "new") ||
+  (qual == "Map" && (mem == "new" || mem == "with_capacity")) ||
+  ((qual == "Array" || qual == "ImmArray") && mem == "new") ||
+  (qual == "Array" && mem == "with_capacity") ||
+  ((qual == "Array" || qual == "FixedArray" || qual == "ImmArray") && mem == "make") ||
+  (qual == "FixedArray" && mem == "makei") ||
+  ((qual == "FixedArray" || qual == "ImmArray") && mem == "from_array") ||
+  ((qual == "Channel" || qual == "Mutex" || qual == "AtomicInt") && mem == "new")
+}
+
+///|
 /// Recognizes a top-level const initializer of the exact form `callee("str_lit")`
 /// calling a non-generic 1-`String`-param Pion function returning a plain boxed
 /// object (e.g. `ui::css("...")`), returning `Some((callee_sym, str_lit))`.
@@ -72554,25 +72574,44 @@ fn qbe_match_direct_str1_const_init(
       }
       let (finfo_opt, sym) = match callee {
         EPath(mod_alias, fn_name, _) =>
-          match qbe_resolve_pkg_in_scope(g, mod_alias) {
-            Some(ipkg) =>
-              if ipkg.tc.extern_fns.contains(fn_name) {
-                (None, "")
-              } else {
-                match ipkg.tc.fns.get(fn_name) {
-                  Some(fi) =>
-                    if fi.is_imported {
-                      (None, "")
-                    } else {
-                      (Some(qualify_fn_info(ipkg, fi)), qbe_ext_fn_sym(ipkg.name, fn_name))
+          if qbe_is_builtin_static_path(mod_alias, fn_name) || has_qual_sep(mod_alias) {
+            (None, "")
+          } else {
+            let local_enum_shadow = !tc_is_imported_pkg_alias(g.tc, mod_alias) &&
+              (match g.tc.enums.get(mod_alias) {
+                Some(ei) => enum_info_has_variant(ei, fn_name)
+                None => false
+              })
+            if local_enum_shadow {
+              (None, "")
+            } else {
+              match qbe_resolve_pkg_in_scope(g, mod_alias) {
+                Some(ipkg) =>
+                  if ipkg.tc.extern_fns.contains(fn_name) {
+                    (None, "")
+                  } else {
+                    match ipkg.tc.fns.get(fn_name) {
+                      Some(fi) =>
+                        if fi.is_imported {
+                          (None, "")
+                        } else {
+                          (Some(qualify_fn_info(ipkg, fi)), qbe_ext_fn_sym(ipkg.name, fn_name))
+                        }
+                      None => (None, "")
                     }
-                  None => (None, "")
-                }
+                  }
+                None => (None, "")
               }
-            None => (None, "")
+            }
           }
         EIdent(fn_name, _) =>
-          if tc.extern_fns.contains(fn_name) || tc.consts.contains(fn_name) {
+          if fn_name == "StringBuilder" ||
+            fn_name == "Map" ||
+            fn_name == "Some" ||
+            fn_name == "Ok" ||
+            fn_name == "Err" ||
+            tc.extern_fns.contains(fn_name) ||
+            tc.consts.contains(fn_name) {
             (None, "")
           } else {
             match tc.fns.get(fn_name) {
