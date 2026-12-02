@@ -7043,4 +7043,210 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/fn_pkg.wasm" "$PION_WASM_RT"
 
+# Regression 8 (Wave 3A): 4-byte `w $sym` const tuple/struct tables + cross-pkg str1 const batching
+# Verify exact runtime values, mutable-field drop (delta_leaked=0), fresh copies per call, and init order.
+W3A_DIR="$WSZ_DIR/w3a_pkg"
+mkdir -p "$W3A_DIR/packages/ui" "$W3A_DIR/packages/app"
+cat > "$W3A_DIR/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/ui", "packages/app"]
+EOF
+cat > "$W3A_DIR/packages/ui/pion.toml" <<'EOF'
+[package]
+name = "ui"
+version = "0.1.0"
+EOF
+cat > "$W3A_DIR/packages/ui/lib.pion" <<'EOF'
+pub struct Style {
+  pub raw : String
+  pub seq : Int
+}
+
+pub struct Counter {
+  pub mut n : Int
+}
+
+pub let SEQ : Counter = Counter::{ n: 0 }
+
+pub fn css(s : String) -> Style {
+  SEQ.n = SEQ.n + 1
+  Style::{ raw: s, seq: SEQ.n }
+}
+
+pub fn alt(s : String) -> Style {
+  SEQ.n = SEQ.n + 10
+  Style::{ raw: s, seq: SEQ.n }
+}
+EOF
+cat > "$W3A_DIR/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ui = { path = "../ui" }
+EOF
+cat > "$W3A_DIR/packages/app/main.pion" <<'EOF'
+import "ui"
+
+struct Row {
+  k : String
+  v : String
+  n : Int
+  f : Float
+  ok : Bool
+  opt : Option[String]
+}
+
+struct MutItem {
+  mut name : String
+  mut tag : Option[String]
+  id : Int
+}
+
+let c0 : ui::Style = ui::css("a0")
+let c1 : ui::Style = ui::css("a1")
+let c2 : ui::Style = ui::css("a2")
+let c3 : ui::Style = ui::css("a3")
+let c4 : ui::Style = ui::css("a4")
+let mid : ui::Style = ui::alt("m0")
+let d0 : ui::Style = ui::css("b0")
+let d1 : ui::Style = ui::css("b1")
+let d2 : ui::Style = ui::css("b2")
+let d3 : ui::Style = ui::css("b3")
+
+pub let PAIRS : Array[(String, String)] = [
+  ("en.ok", "OK"),
+  ("en.cancel", "Cancel"),
+  ("en.save", "Save"),
+  ("en.quit", "Quit"),
+  ("en.help", "Help"),
+]
+
+fn make_rows() -> Array[Row] {
+  [
+    Row::{ v: "v0", k: "k0", n: -7, f: -1.5f, ok: true, opt: None },
+    Row::{ k: "k1", v: "v1", n: 0, f: 0.25f, ok: false, opt: Option::None },
+    Row::{ k: "k2", v: "v2", n: 42, f: 2.5f, ok: true, opt: None },
+    Row::{ k: "k3", v: "v3", n: 99, f: 3.75f, ok: false, opt: None },
+  ]
+}
+
+fn make_muts() -> Array[MutItem] {
+  [
+    MutItem::{ name: "m0", tag: None, id: 10 },
+    MutItem::{ name: "m1", tag: None, id: 20 },
+    MutItem::{ name: "m2", tag: None, id: 30 },
+    MutItem::{ name: "m3", tag: None, id: 40 },
+  ]
+}
+
+fn exercise_temp(iter : Int) -> Int {
+  let a = make_muts()
+  let b = make_muts()
+  a[0].name = "heap_" + iter.to_string()
+  a[1].tag = Some("tag_" + iter.to_string())
+  if b[0].name != "m0" {
+    panic("fresh struct array aliased")
+  }
+  if !(b[1].tag is None) {
+    panic("fresh opt field aliased")
+  }
+  a[0].name.length() + b[3].id
+}
+
+pub extern "C" fn w3a_temp_probe(n : Int) -> Int = "w3a_temp_probe" {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let rs = make_rows()
+    acc = acc + rs[i % 4].n + exercise_temp(i)
+    i = i + 1
+  }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  if c0.seq != 1 || c4.seq != 5 || mid.seq != 15 || d0.seq != 16 || d3.seq != 19 {
+    panic("bad str1 batch init order")
+  }
+  if c0.raw != "a0" || mid.raw != "m0" || d3.raw != "b3" {
+    panic("bad str1 batch payload")
+  }
+  if PAIRS.length() != 5 || PAIRS[0].0 != "en.ok" || PAIRS[4].1 != "Help" {
+    panic("bad tuple table")
+  }
+  let rows = make_rows()
+  if rows[0].k != "k0" || rows[0].v != "v0" || rows[0].n != -7 || rows[0].f != -1.5f || !rows[0].ok || !(rows[0].opt is None) {
+    panic("bad row[0]")
+  }
+  if rows[3].n != 99 || rows[3].f != 3.75f || rows[3].ok {
+    panic("bad row[3]")
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < 8 {
+    acc = acc + exercise_temp(i)
+    i = i + 1
+  }
+  io_println(world, "w3a_ok:" + d3.seq.to_string() + ":" + acc.to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3a_nat" "$PIONC" build "$W3A_DIR/packages/app" -o "$WSZ_DIR/w3a_nat"
+W3A_NAT_OUT="$("$WSZ_DIR/w3a_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3a_wasm" "$PIONC" build --release --target wasm32 "$W3A_DIR/packages/app" -o "$WSZ_DIR/w3a_rel.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, natOut] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) {
+    console.error("FAIL w3a: invalid wasm");
+    process.exit(1);
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== natOut.trim() || !out.trim().startsWith("w3a_ok:19:")) {
+    console.error("FAIL w3a parity:", rc, JSON.stringify(out), JSON.stringify(natOut));
+    process.exit(1);
+  }
+  const countNonImmortal = () => {
+    const dv = new DataView(instance.exports.memory.buffer);
+    const ctl = instance.exports.__pion_slab_ctl.value >>> 0;
+    const hp = dv.getUint32(ctl + 36, true);
+    const hb = dv.getUint32(ctl + 44, true);
+    let cur = hb, live = 0;
+    while (cur + 8 <= hp) {
+      const sz = dv.getUint32(cur, true);
+      const magic = dv.getUint32(cur + 4, true);
+      if (sz < 16 || cur + sz > hp) {
+        console.error("FAIL w3a heap corrupt at", cur, sz);
+        process.exit(1);
+      }
+      if (magic === 0x50494f4e) {
+        const flags = cur + 24 <= hp ? dv.getUint16(cur + 22, true) : 0;
+        if ((flags & 2) === 0) live++;
+      }
+      cur += sz;
+    }
+    return live;
+  };
+  // Only the 5 tuple elements + 1 backing buffer owned by immortal global PAIRS remain live.
+  const baseLive = countNonImmortal();
+  const probe1 = instance.exports.w3a_temp_probe(20);
+  const afterLive = countNonImmortal();
+  if (baseLive !== 6 || afterLive !== baseLive || probe1 <= 0) {
+    console.error("FAIL w3a leak check: baseLive=" + baseLive + " afterLive=" + afterLive + " probe1=" + probe1);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (Wave 3A tuple/struct tables + str1 batch + delta_leaked=0): OK (" + out.trim() + ")");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3a_rel.wasm" "$PION_WASM_RT" "$W3A_NAT_OUT"
+
 echo "p29c_wasm32 E2E: OK"

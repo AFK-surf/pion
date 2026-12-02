@@ -18348,11 +18348,11 @@ test "p130 large Int literal arrays copy a private word table, other arrays keep
     let lib = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, true, [], false, sym, true).ssa
     assert_true(lib.contains("call $pion_arr_copy(l $pion_pkg_words_i32_literal_0)"), lib)
   }
-  // Fewer than 8 elements, a dynamic element, and a non-scalar/non-String element type keep stores.
+  // Fewer than 8 scalar elements, a dynamic element, and a dynamic struct field keep stores.
   let fallbacks = [
     "pub fn make(x : Int) -> Array[Int] { let a : Array[Int] = [0, 1, 2, 3, 4, 5, 6]; a }",
     "pub fn make(x : Int) -> Array[Int] { let a : Array[Int] = [" + lits + "1, 2, x]; a }",
-    "struct Box { v : Int }\npub fn make(x : Int) -> Array[Box] { let a : Array[Box] = [Box::{ v: 0 }, Box::{ v: 1 }, Box::{ v: 2 }, Box::{ v: 3 }, Box::{ v: 4 }, Box::{ v: 5 }, Box::{ v: 6 }, Box::{ v: 7 }]; a }",
+    "struct Box { v : Int }\npub fn make(x : Int) -> Array[Box] { let a : Array[Box] = [Box::{ v: 0 }, Box::{ v: 1 }, Box::{ v: 2 }, Box::{ v: 3 }, Box::{ v: 4 }, Box::{ v: 5 }, Box::{ v: 6 }, Box::{ v: x }]; a }",
   ]
   for src in fallbacks {
     let ssa = p130_ssa(src)
@@ -18388,6 +18388,77 @@ test "p130 generalized scalar and string literal array tables and inferred eleme
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   let wasm_bytes = emit_wasm_from_ssa(wssa)
   assert_true(wasm_bytes.length() > 64, "expected valid wasm module for generalized literal tables")
+}
+
+///|
+test "p130 composite const tuple/struct array tables and str1 const batching" {
+  let src =
+    #|pub struct Row { k : String, v : String, n : Int, ok : Bool, opt : Option[String] }
+    #|pub struct MutRow { mut label : String, count : Int }
+    #|pub val struct FlatPair { a : String, b : String }
+    #|pub struct Style { raw : String, n : Int }
+    #|pub fn css(s : String) -> Style { Style::{ raw: s, n: s.length() } }
+    #|pub fn css_opt(s : String, pad : Int = 0) -> Style { Style::{ raw: s, n: s.length() + pad } }
+    #|pub fn pairs_inferred() -> Array[(String, String)] {
+    #|  [("k0", "v0"), ("k1", "v1"), ("k2", "v2"), ("k3", "v3")]
+    #|}
+    #|pub fn rows() -> Array[Row] {
+    #|  [
+    #|    Row::{ v: "v0", k: "k0", n: -1, ok: true, opt: None },
+    #|    Row::{ k: "k1", v: "v1", n: 2, ok: false, opt: Option::None },
+    #|    Row::{ k: "k2", v: "v2", n: 3, ok: true, opt: None },
+    #|    Row::{ k: "k3", v: "v3", n: 4, ok: false, opt: None },
+    #|  ]
+    #|}
+    #|pub fn mut_rows() -> Array[MutRow] {
+    #|  [
+    #|    MutRow::{ label: "a", count: 1 },
+    #|    MutRow::{ label: "b", count: 2 },
+    #|    MutRow::{ label: "c", count: 3 },
+    #|    MutRow::{ label: "d", count: 4 },
+    #|  ]
+    #|}
+    #|pub fn flat_pairs() -> Array[FlatPair] {
+    #|  [
+    #|    FlatPair::{ a: "a0", b: "b0" },
+    #|    FlatPair::{ a: "a1", b: "b1" },
+    #|    FlatPair::{ a: "a2", b: "b2" },
+    #|    FlatPair::{ a: "a3", b: "b3" },
+    #|  ]
+    #|}
+    #|let s0 : Style = css("row0")
+    #|let s1 : Style = css("row1")
+    #|let s2 : Style = css("row2")
+    #|let s3 : Style = css("row3")
+    #|let o0 : Style = css_opt("opt0")
+    #|let o1 : Style = css_opt("opt1")
+    #|let o2 : Style = css_opt("opt2")
+    #|let o3 : Style = css_opt("opt3")
+    #|pub fn use_styles() -> Int { s0.n + s3.n + o0.n + o3.n }
+  let cr = check_source_files_with_imports("words", ["words.pion"], [src], [], true)
+  assert_eq(cr.diagnostics.length(), 0)
+  // Native: 8-byte tables for str1 batch + tuples/structs; immutable struct uses drop_fn=0,
+  // mutable struct uses $pion_drop_slots_0, flat val struct keeps flat path, default-param callee does not batch.
+  let nat = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(nat.contains("function l $__pion_pkg_words_const_obj_arr("), nat)
+  assert_true(!nat.contains("const_ptr32_obj_arr"), nat)
+  // Literal table 0 = str1 batch (init_consts runs before functions), 1 = pairs_inferred, 2 = rows, 3 = mut_rows.
+  assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_1_words, l 4, w 2, w 4, l 0)"), nat)
+  assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_2_words, l 4, w 5, w 4, l 0)"), nat)
+  assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_3_words, l 4, w 2, w 4, l $pion_drop_slots_1)"), nat)
+  // FlatPair must NOT use const_obj_arr (it uses flat array storage flags != 1).
+  assert_true(!nat.contains("i32_literal_4_words"), nat)
+  // s0..s3 batch into a single loop in init_consts; o0..o3 (default param) stay individual calls.
+  assert_true(nat.contains("@icb_body"), nat)
+  assert_true(nat.contains("l $pion_pkg_words_const_s0, l $pion_str_"), nat)
+  assert_true(!nat.contains("l $pion_pkg_words_const_o0, l $pion_str_"), nat)
+  // Wasm32: all-String tuples & str1 batch use 4-byte `w $sym` pointer tables and emit valid Wasm.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(wssa.contains("function l $__pion_pkg_words_const_ptr32_obj_arr("), wssa)
+  assert_true(wssa.contains("align 4 { w $pion_str_"), wssa)
+  assert_true(wssa.contains("w $pion_pkg_words_const_s0, w $pion_str_"), wssa)
+  let wasm_bytes = emit_wasm_from_ssa(wssa)
+  assert_true(wasm_bytes.length() > 64, "expected valid wasm module for composite tables + str1 batch")
 }
 
 ///|
