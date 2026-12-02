@@ -957,6 +957,68 @@ if [ "$WIN_PAR_CS_HITS_T" != "5" ] || grep -q '\[cas\] cstub=.* MISS ' "$TMP_DIR
 fi
 echo "[PASS] Windows parallel cstub CAS (MSYS2 --jobs 2: 2 .c + 2 .cpp + app .c, cold -> warm build HIT -> warm test HIT)"
 
+# Regression for issues #266 and #268: locked git dependency resolution on Windows
+# must work WITHOUT MSYS=noglob in the caller environment (direct `git` invocation,
+# no MSYS `env.exe` brace-globbing `<rev>^{commit}`), and checkout read-only marking
+# must use native file APIs (zero System32 `find.exe` error noise, files genuinely RO).
+WIN_GIT_DIR="$TMP_DIR/win_git_dep"
+WIN_GIT_REPO="$WIN_GIT_DIR/repo"
+WIN_GIT_APP="$WIN_GIT_DIR/app"
+WIN_GIT_CAS="$WIN_GIT_DIR/cas"
+mkdir -p "$WIN_GIT_REPO/src" "$WIN_GIT_APP/src" "$WIN_GIT_CAS"
+cat > "$WIN_GIT_REPO/pion.toml" <<'EOF'
+[package]
+name = "win_gdep"
+version = "0.1.0"
+EOF
+cat > "$WIN_GIT_REPO/src/lib.pion" <<'EOF'
+pub fn answer() -> Int { 77 }
+EOF
+git -C "$WIN_GIT_REPO" init -q
+git -C "$WIN_GIT_REPO" config user.name "Pion CI"
+git -C "$WIN_GIT_REPO" config user.email "ci@example.com"
+git -C "$WIN_GIT_REPO" add -A
+git -C "$WIN_GIT_REPO" commit -q -m "init win_gdep"
+WIN_GIT_REV="$(git -C "$WIN_GIT_REPO" rev-parse HEAD)"
+WIN_GIT_URL="file:///$(cygpath -m "$WIN_GIT_REPO")"
+cat > "$WIN_GIT_APP/pion.toml" <<EOF
+[package]
+name = "win_gapp"
+version = "0.1.0"
+
+[dependencies]
+win_gdep = { git = "$WIN_GIT_URL", rev = "$WIN_GIT_REV" }
+EOF
+cat > "$WIN_GIT_APP/src/main.pion" <<'EOF'
+import "win_gdep"
+pub fn main(world : World) -> Int {
+  io_println(world, "wingit=" + win_gdep::answer().to_string())
+  0
+}
+EOF
+# Explicitly unset MSYS so any regression back to MSYS env.exe globbing fails here.
+env -u MSYS PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" fetch "$WIN_GIT_APP" >"$TMP_DIR/win_git_fetch.out" 2>"$TMP_DIR/win_git_fetch.err"
+if grep -qi "FIND:\|Parameter format" "$TMP_DIR/win_git_fetch.err"; then
+  echo "FAIL: Windows git checkout invoked System32 find.exe:" >&2
+  cat "$TMP_DIR/win_git_fetch.err" >&2
+  exit 1
+fi
+WIN_CO_FILE="$WIN_GIT_CAS/git/checkouts/$WIN_GIT_REV/src/lib.pion"
+if [ ! -f "$WIN_CO_FILE" ]; then
+  echo "FAIL: expected checked-out git dependency file $WIN_CO_FILE" >&2
+  exit 1
+fi
+python3 - "$(cygpath -w "$WIN_CO_FILE")" <<'PY'
+import ctypes, sys
+p = sys.argv[1]
+attrs = ctypes.windll.kernel32.GetFileAttributesW(p)
+assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_READONLY on {p}, attrs={hex(attrs)}"
+PY
+env -u MSYS PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" build --locked -o "$TMP_DIR/win_gapp.exe" "$WIN_GIT_APP" 2>"$TMP_DIR/win_git_build.err"
+WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
+[ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
+echo "[PASS] Windows locked git dependency without MSYS=noglob & native read-only checkout (no find.exe)"
+
 verify_bench() {
   name="$1"
   expected="$2"

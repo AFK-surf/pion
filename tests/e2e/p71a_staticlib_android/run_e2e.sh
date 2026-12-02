@@ -263,6 +263,55 @@ EOF
   OUT_SH="$("$TMP_DIR/t4_shared/dl_host" "$TMP_DIR/t4_shared/libp71a.so")"
   echo "T4b/4c -shared (no -Bsymbolic) dlopen -> $OUT_SH"
   [ "$OUT_SH" = "shared=4,4" ]
+
+  # T4d: --emit-cdylib with an exported `extern "C"` function whose address is
+  # also taken inside Pion code (issues #267: PC-relative relocations against
+  # DEFAULT-visibility exported symbols require -Wl,-Bsymbolic on ELF cdylibs).
+  mkdir -p "$TMP_DIR/t4d_cdylib/src"
+  cat > "$TMP_DIR/t4d_cdylib/pion.toml" <<'EOF'
+[package]
+name = "t4d_cdylib"
+version = "0.1.0"
+EOF
+  cat > "$TMP_DIR/t4d_cdylib/src/lib.pion" <<'EOF'
+pub extern "C" fn cdylib_cb(x : Int) -> Int {
+  x * 3 + 1
+}
+
+fn invoke_cb(f : (Int) -> Int, v : Int) -> Int {
+  f(v)
+}
+
+pub extern "C" fn cdylib_entry(v : Int) -> Int {
+  let cb : (Int) -> Int = cdylib_cb
+  invoke_cb(cb, v) + cdylib_cb(2)
+}
+EOF
+  "$PIONC" build --release --emit-cdylib "$TMP_DIR/t4d_cdylib/libt4d.so" "$TMP_DIR/t4d_cdylib"
+  if command -v readelf >/dev/null 2>&1; then
+    readelf -d "$TMP_DIR/t4d_cdylib/libt4d.so" | grep -E "SYMBOLIC" >/dev/null
+    DYN_T4D="$(readelf --dyn-syms -W "$TMP_DIR/t4d_cdylib/libt4d.so")"
+    echo "$DYN_T4D" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+cdylib_entry$" >/dev/null
+    echo "$DYN_T4D" | grep -E "DEFAULT[[:space:]]+[0-9]+[[:space:]]+cdylib_cb$" >/dev/null
+  fi
+  cat > "$TMP_DIR/t4d_cdylib/dl_cdylib.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+  void *h = dlopen(argv[1], RTLD_NOW);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+  int (*fn)(int) = (int (*)(int))dlsym(h, "cdylib_entry");
+  if (!fn) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 3; }
+  int r = fn(10);
+  printf("cdylib=%d\n", r);
+  dlclose(h);
+  return (r == 38) ? 0 : 1;
+}
+EOF
+  "$CC_BIN" "$TMP_DIR/t4d_cdylib/dl_cdylib.c" -ldl -o "$TMP_DIR/t4d_cdylib/dl_cdylib"
+  OUT_CDYLIB="$("$TMP_DIR/t4d_cdylib/dl_cdylib" "$TMP_DIR/t4d_cdylib/libt4d.so")"
+  echo "T4d --emit-cdylib (-Wl,-Bsymbolic + addr-taken extern C) -> $OUT_CDYLIB"
+  [ "$OUT_CDYLIB" = "cdylib=38" ]
 fi
 
 # ----------------------------------------------------------------------------

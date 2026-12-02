@@ -103,6 +103,17 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
 }
 
 ///|
+/// Reads the host macOS `ProductVersion` from `SystemVersion.plist` (fallback `"15.0"`),
+/// independent of `CC` / `LIBRARY_PATH` so `qbe --obj --macos-ver` and `.o` CAS keys stay
+/// identical across `/bin/sh`, Xcode `python3` shims (which inject `LIBRARY_PATH`), and custom `CC`.
+fn drv_detect_macos_ver(world : World) -> String {
+  match fs_read(world, "/System/Library/CoreServices/SystemVersion.plist") {
+    Ok(txt) => drv_parse_macos_ver_from_plist(txt)
+    Err(_) => "15.0"
+  }
+}
+
+///|
 /// Pure filesystem probe (0 subprocesses, <0.2ms) for real clang (-cc1as), ld, and MacOSX.sdk
 /// on macOS arm64_apple when CC is not overridden.
 fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
@@ -116,9 +127,16 @@ fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
   if qbe_target != "arm64_apple" {
     return empty
   }
+  let macos_ver = drv_detect_macos_ver(world)
   if drv_env_str(world, "CC").length() > 0 ||
     drv_env_str(world, "LIBRARY_PATH").length() > 0 {
-    return empty
+    return AppleTools::{
+      ok: false,
+      clang_bin: "",
+      ld_bin: "",
+      sdk_path: "",
+      macos_ver: macos_ver,
+    }
   }
   let mut clang_bin = ""
   let mut ld_bin = ""
@@ -152,11 +170,13 @@ fn drv_probe_apple_tools(world : World, qbe_target : String) -> AppleTools {
     }
   }
   if clang_bin == "" {
-    return empty
-  }
-  let macos_ver = match fs_read(world, "/System/Library/CoreServices/SystemVersion.plist") {
-    Ok(txt) => drv_parse_macos_ver_from_plist(txt)
-    Err(_) => "15.0"
+    return AppleTools::{
+      ok: false,
+      clang_bin: "",
+      ld_bin: "",
+      sdk_path: "",
+      macos_ver: macos_ver,
+    }
   }
   AppleTools::{
     ok: true,
@@ -3712,8 +3732,14 @@ fn drv_compute_compiler_fp(
   }
   let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
   let as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver)
+  let macos_ver_tag = if qbe_target == "arm64_apple" {
+    "|mver:" + drv_detect_macos_ver(world)
+  } else {
+    ""
+  }
   let obj_pol = "|objpol:k1a-v6|as:" +
     drv_join_char(as_flags, ",") +
+    macos_ver_tag +
     (if drv_win_seh(world, qbe_target) { "|seh" } else { "" }) +
     q_hash +
     r_hash
@@ -4049,33 +4075,74 @@ fn drv_git_err_mark() -> String {
   sb.to_string()
 }
 
+fn drv_restore_env(name : String, prev : Option[String]) -> Unit {
+  match prev {
+    Some(v) =>
+      if v.length() > 0 {
+        drv_setenv(name, v)
+      } else {
+        drv_unsetenv(name)
+      }
+    None => drv_unsetenv(name)
+  }
+}
+
 ///|
 /// Runs `git <args>` like `drv_git` but returns stdout byte for byte (no
 /// trimming; NUL bytes kept). git's stderr never reaches the terminal raw: on
 /// POSIX it is captured and, on failure, appended to the error with every
-/// control character neutralized (`drv_term_safe`); on Windows it is dropped.
+/// control character neutralized (`drv_term_safe`); on Windows `git` is invoked
+/// directly (never via MSYS `env.exe`, which otherwise globs `<rev>^{commit}`
+/// into `<rev>^commit`) with `GIT_TERMINAL_PROMPT=0`,
+/// `GIT_ALLOW_PROTOCOL=file:http:https:ssh`, and `MSYS=noglob` applied in the
+/// child environment and restored immediately afterward.
 fn drv_git_raw(world : World, args : Array[String]) -> Result[String, String] {
-  let windows = drv_env_str(world, "OS") == "Windows_NT"
-  let argv : Array[String] = if windows {
-    []
-  } else {
-    ["sh", "-c", drv_git_sh_wrap("\"$@\""), "pionc-git"]
-  }
-  argv.push("env")
-  argv.push("GIT_TERMINAL_PROMPT=0")
-  argv.push("GIT_ALLOW_PROTOCOL=file:http:https:ssh")
-  argv.push("git")
-  let mut i = 0
-  while i < args.length() {
-    argv.push(args[i])
-    i = i + 1
-  }
+  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
   let r = if windows {
-    match proc_exec_capture_bytes(world, argv) {
+    let prev_prompt = env_get(world, "GIT_TERMINAL_PROMPT")
+    let prev_proto = env_get(world, "GIT_ALLOW_PROTOCOL")
+    let prev_msys = env_get(world, "MSYS")
+    drv_setenv("GIT_TERMINAL_PROMPT", "0")
+    drv_setenv("GIT_ALLOW_PROTOCOL", "file:http:https:ssh")
+    match prev_msys {
+      Some(v) =>
+        if v.length() == 0 {
+          drv_setenv("MSYS", "noglob")
+        } else if !v.contains("noglob") {
+          drv_setenv("MSYS", v + " noglob")
+        }
+      None => drv_setenv("MSYS", "noglob")
+    }
+    let argv : Array[String] = ["git"]
+    let mut i = 0
+    while i < args.length() {
+      argv.push(args[i])
+      i = i + 1
+    }
+    let res = match proc_exec_capture_bytes(world, argv) {
       Ok(b) => Ok(b.to_string())
       Err(e) => Err(e)
     }
+    drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
+    drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
+    drv_restore_env("MSYS", prev_msys)
+    res
   } else {
+    let argv : Array[String] = [
+      "sh",
+      "-c",
+      drv_git_sh_wrap("\"$@\""),
+      "pionc-git",
+      "env",
+      "GIT_TERMINAL_PROMPT=0",
+      "GIT_ALLOW_PROTOCOL=file:http:https:ssh",
+      "git",
+    ]
+    let mut i = 0
+    while i < args.length() {
+      argv.push(args[i])
+      i = i + 1
+    }
     proc_exec_capture(world, argv)
   }
   match r {
@@ -4109,9 +4176,63 @@ fn drv_git_err_text(e : String) -> String {
 }
 
 ///|
+/// Recursively clears read-only attributes and removes `path` using native
+/// runtime file APIs without following symlinks/junctions (avoids Unix `chmod`/`rm`
+/// subprocesses on Windows).
+fn drv_rm_rf_native(world : World, path : String) -> Unit {
+  let p = path
+  let kind = c_fs_lstat_kind(drv_cpath(p))
+  if kind == 0 || kind < 0 {
+    return
+  }
+  if kind == 2 {
+    let _ = fs_chmod(world, path, 448)
+    let entries = fs_list_dir(world, path)
+    let mut i = 0
+    while i < entries.length() {
+      drv_rm_rf_native(world, drv_join_path(path, entries[i]))
+      i = i + 1
+    }
+    let dir_local = path
+    let _ = c_fs_rmdir(drv_cpath(dir_local))
+  } else {
+    if kind == 1 {
+      let _ = fs_chmod(world, path, 438)
+    }
+    if !fs_remove(world, path) && kind == 3 {
+      let dir_local = path
+      let _ = c_fs_rmdir(drv_cpath(dir_local))
+    }
+  }
+}
+
+///|
+/// Recursively marks regular files under `path` read-only via native runtime
+/// file APIs without following symlinks/junctions (avoids invoking Windows
+/// `System32\find.exe` when `find ... -exec chmod` runs on Windows).
+fn drv_set_tree_readonly_native(world : World, path : String) -> Unit {
+  let p = path
+  let kind = c_fs_lstat_kind(drv_cpath(p))
+  if kind == 1 {
+    let _ = fs_chmod(world, path, 292)
+  } else if kind == 2 {
+    let entries = fs_list_dir(world, path)
+    let mut i = 0
+    while i < entries.length() {
+      drv_set_tree_readonly_native(world, drv_join_path(path, entries[i]))
+      i = i + 1
+    }
+  }
+}
+
+///|
 fn drv_rm_rf(world : World, path : String) -> Unit {
-  let _ = proc_exec_capture(world, ["chmod", "-R", "u+w", path])
-  let _ = proc_exec_capture(world, ["rm", "-rf", path])
+  if c_cli_is_windows() != 0 {
+    drv_rm_rf_native(world, path)
+  } else {
+    let _ = proc_exec_capture(world, ["chmod", "-R", "u+w", path])
+    let _ = proc_exec_capture(world, ["rm", "-rf", path])
+  }
 }
 
 ///|
@@ -4773,7 +4894,11 @@ fn drv_git_checkout(
     }
     return Ok(co)
   }
-  let _ = proc_exec_capture(world, ["find", co, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"])
+  if c_cli_is_windows() != 0 {
+    drv_set_tree_readonly_native(world, co)
+  } else {
+    let _ = proc_exec_capture(world, ["find", co, "-type", "f", "-exec", "chmod", "a-w", "{}", "+"])
+  }
   Ok(co)
 }
 
@@ -9596,6 +9721,9 @@ fn drv_link_shared_lib(
     ld_argv.push("-dynamiclib")
   } else {
     ld_argv.push("-shared")
+    if !drv_target_is_windows(qbe_target) {
+      ld_argv.push("-Wl,-Bsymbolic")
+    }
   }
   let mut oi = 0
   while oi < obj_paths.length() {

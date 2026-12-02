@@ -1468,7 +1468,7 @@ PY
 
 CAS_QOV_LL1="$TMP_DIR/cas_qov_ll1"
 mkdir -p "$CAS_QOV_LL1"
-PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
+env -u LIBRARY_PATH PION_CACHE_DIR="$CAS_QOV_LL1" PION_WS_PAR_MIN_PKG_BYTES=52000 "$PIONC" build --release --jobs 1 -o "$TMP_DIR/qov_ll_j1" "$WS_QOV_LL/app"
 QOV_LL_REF="$("$TMP_DIR/qov_ll_j1")"
 
 python3 - "$PIONC" "$WS_QOV_LL/app" "$TMP_DIR" "$QOV_LL_REF" <<'PY'
@@ -1496,6 +1496,8 @@ for tag, jobs, trials in (("j2", 2, 3), ("j4", 4, 2)):
         metrics = os.path.join(tmp_dir, f"qov_ll_{tag}_{t}.jsonl")
         env = dict(os.environ)
         env["PION_CACHE_DIR"] = cas_dir
+        if sys_name == "Darwin" and tag == "j2" and t == 1:
+            env["LIBRARY_PATH"] = "/usr/local/lib"
         if cpus >= 2:
             env["PION_STRICT_PARALLEL"] = "1"
         env["PION_WS_PAR_MIN_PKG_BYTES"] = "52000"
