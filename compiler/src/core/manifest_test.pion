@@ -1352,3 +1352,62 @@ test "manifest: [link.test] and [link.test.<os>] parsing and unknown-key rejecti
     si = si + 1
   }
 }
+
+///|
+test "dev-dependencies: [dev-dependencies] parsing, validation and in-place edits" {
+  let toml =
+    "[package]\n" +
+    "name = \"app\"\n" +
+    "[dependencies]\n" +
+    "core = { path = \"../core\" }\n" +
+    "[dev-dependencies]\n" +
+    "fixture = { path = \"../fixture\" }\n" +
+    "remote = { git = \"https://example.com/r.git\", tag = \"v1\" }\n" +
+    "shared = { workspace = true }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 1 && m.deps[0].name == "core", "prod deps")
+      mf_check(m.dev_deps.length() == 3, "3 dev deps")
+      mf_check(m.dev_deps[0].name == "fixture" && m.dev_deps[0].path == "../fixture", "path dev dep")
+      mf_check(manifest_dep_is_git(m.dev_deps[1]) && manifest_dep_ref(m.dev_deps[1]) == "tag:v1", "git dev dep")
+      mf_check(m.dev_deps[2].workspace, "workspace dev dep")
+    }
+    Err(e) => abort("parse_pion_toml failed: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[dev-dependencies]\nx = { version = \"1\" }\n") {
+    Ok(_) => abort("expected an error for a dev dependency without a source")
+    Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "dev dep error names the line: " + e)
+  }
+  match parse_pion_toml(
+    "[package]\nname = \"a\"\n[dependencies]\nx = { path = \"x\" }\n[dev-dependencies]\nx = { path = \"x\" }\n",
+  ) {
+    Ok(_) => abort("expected an error for a name in both tables")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 6") &&
+        mf_has(e, "both [dependencies] and [dev-dependencies]"),
+        "both tables: " + e,
+      )
+  }
+  match parse_pion_toml(
+    "[package]\nname = \"a\"\n[dev-dependencies]\nx = { path = \"x\" }\nx = { path = \"y\" }\n",
+  ) {
+    Ok(_) => abort("expected an error for a duplicate dev dependency")
+    Err(e) => mf_check(mf_has(e, "duplicate [dev-dependencies] entry `x`"), "duplicate: " + e)
+  }
+  let base = "[package]\nname = \"a\"\n\n[dependencies]\ncore = { path = \"../core\" }\n"
+  let added = manifest_set_dev_dependency(base, manifest_dep_new("fixture", "../fixture", "", "", "", "", ""))
+  mf_check(
+    added == base + "\n[dev-dependencies]\nfixture = { path = \"../fixture\" }\n",
+    "creates [dev-dependencies]: " + added,
+  )
+  let again = manifest_set_dev_dependency(added, manifest_dep_new("fixture", "../fixture", "", "", "", "", ""))
+  mf_check(again == added, "idempotent")
+  let replaced = manifest_set_dev_dependency(added, manifest_dep_new("fixture", "../fx2", "", "", "", "", ""))
+  mf_check(
+    replaced == base + "\n[dev-dependencies]\nfixture = { path = \"../fx2\" }\n",
+    "replaced in place: " + replaced,
+  )
+  mf_check(manifest_dev_dep_alias("fixture") == "dev:fixture", "dev alias marker")
+  mf_check(!manifest_valid_dep_name(manifest_dev_dep_alias("fixture")), "marker is never a valid dep name")
+}

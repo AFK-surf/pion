@@ -57,6 +57,21 @@ pub fn manifest_dep_new(
 }
 
 ///|
+/// Prefix that marks a `[dev-dependencies]` edge alias in the dependency
+/// aliases a package's own test compilation is checked with (never a valid
+/// dependency name, which starts with an ASCII letter or `_`; never stored in
+/// `PkgNodeInput.dep_aliases`). The type checker strips the prefix and accepts
+/// `import "<alias>"` of it only from `*_test.pion` files (`E_DEV_DEPENDENCY_IMPORT`).
+pub fn manifest_dev_dep_alias_prefix() -> String {
+  "dev:"
+}
+
+///|
+pub fn manifest_dev_dep_alias(alias : String) -> String {
+  manifest_dev_dep_alias_prefix() + alias
+}
+
+///|
 pub fn manifest_dep_is_git(dep : ManifestDep) -> Bool {
   dep.git.length() > 0
 }
@@ -113,6 +128,10 @@ pub struct PackageManifest {
   name : String
   version : String
   deps : Array[ManifestDep]
+  /// `[dev-dependencies]`: same syntax as `[dependencies]`, resolved only for
+  /// the packages `pionc test` / `pionc lint` compile `*_test.pion` files of,
+  /// visible only to those test files, and never loaded by `build`/`run`/`check`.
+  dev_deps : Array[ManifestDep]
   link_libs : Array[String]
   link_common : LinkSpec
   link_macos : LinkSpec
@@ -148,6 +167,12 @@ pub struct PkgNodeInput {
   dir : String
   deps : Array[String]
   dep_aliases : Array[String]
+  /// `[dev-dependencies]` edges (canonical ids / aliases), resolved only by
+  /// `pionc test` / `pionc lint` loads; never part of `deps` (production graph).
+  dev_deps : Array[String]
+  dev_dep_aliases : Array[String]
+  /// Reached only through another package's `[dev-dependencies]` edge.
+  test_only : Bool
   paths : Array[String]
   sources : Array[String]
   link_libs : Array[String]
@@ -184,6 +209,9 @@ pub fn pkg_node_input_new(
     dir: dir,
     deps: deps,
     dep_aliases: deps,
+    dev_deps: [],
+    dev_dep_aliases: [],
+    test_only: false,
     paths: paths,
     sources: sources,
     link_libs: [],
@@ -1246,6 +1274,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let mut pkg_name = ""
   let mut version = "0.1.0"
   let deps : Array[ManifestDep] = []
+  let dev_deps : Array[ManifestDep] = []
+  let dev_dep_lines : Array[Int] = []
   let link_common = link_spec_empty()
   let link_macos = link_spec_empty()
   let link_linux = link_spec_empty()
@@ -1341,6 +1371,14 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     } else if section == "dependencies" {
       match toml_parse_dep(key, raw_val, true) {
         Ok(d) => deps.push(d)
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if section == "dev-dependencies" {
+      match toml_parse_dep(key, raw_val, true) {
+        Ok(d) => {
+          dev_deps.push(d)
+          dev_dep_lines.push(start_line)
+        }
         Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
       }
     } else if section == "workspace" {
@@ -1541,10 +1579,42 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   if pkg_name.length() == 0 && !is_workspace {
     return Err("pion.toml: missing `[package]` `name = \"...\"`")
   }
+  let mut ddi = 0
+  while ddi < dev_deps.length() {
+    let dname = dev_deps[ddi].name
+    let mut pdi = 0
+    while pdi < deps.length() {
+      if deps[pdi].name == dname {
+        return Err(
+          "pion.toml line " +
+          dev_dep_lines[ddi].to_string() +
+          ": `" +
+          dname +
+          "` is declared in both [dependencies] and [dev-dependencies] (keep it only in [dependencies])",
+        )
+      }
+      pdi = pdi + 1
+    }
+    let mut odi = 0
+    while odi < ddi {
+      if dev_deps[odi].name == dname {
+        return Err(
+          "pion.toml line " +
+          dev_dep_lines[ddi].to_string() +
+          ": duplicate [dev-dependencies] entry `" +
+          dname +
+          "`",
+        )
+      }
+      odi = odi + 1
+    }
+    ddi = ddi + 1
+  }
   Ok(PackageManifest::{
     name: pkg_name,
     version: version,
     deps: deps,
+    dev_deps: dev_deps,
     link_libs: link_common.libs,
     link_common: link_common,
     link_macos: link_macos,
@@ -2552,6 +2622,13 @@ fn manifest_set_dependency_in_section(
 /// again returns the text unchanged.
 pub fn manifest_set_dependency(text : String, dep : ManifestDep) -> String {
   manifest_set_dependency_in_section(text, "dependencies", dep)
+}
+
+///|
+/// Sets `dep` in the `[dev-dependencies]` table of a `pion.toml` text (same
+/// in-place rules as `manifest_set_dependency`).
+pub fn manifest_set_dev_dependency(text : String, dep : ManifestDep) -> String {
+  manifest_set_dependency_in_section(text, "dev-dependencies", dep)
 }
 
 ///|

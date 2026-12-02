@@ -713,6 +713,9 @@ pub struct TypeChecker {
   import_aliases : Map[String, String]
   file_import_aliases : Map[String, Map[String, String]]
   dep_map : Map[String, String]
+  /// `dep_map` aliases of `[dev-dependencies]` edges: visible to `*_test.pion`
+  /// files only (`manifest_dev_dep_alias`).
+  dev_only_aliases : Map[String, Bool]
   canon_display_keys : Array[String]
   canon_display_vals : Array[String]
   exported_c_syms : Map[String, String]
@@ -3592,8 +3595,13 @@ fn add_missing_impl_edit(
         let mut dep_key = ""
         let dep_keys = tc.dep_map.keys()
         let mut di = 0
+        let in_test_file = irc_ends_with(insert_span.file, "_test.pion")
         while di < dep_keys.length() {
           let al = dep_keys[di]
+          if !in_test_file && tc.dev_only_aliases.contains(al) {
+            di = di + 1
+            continue
+          }
           match tc.dep_map.get(al) {
             Some(t) =>
               if t == tpkg {
@@ -28811,9 +28819,20 @@ fn check_package_with_imports_mapped_plan_qt(
   skip_const_plan : Bool,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
+  // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
+  // `dev:` alias prefix: importable from `*_test.pion` files only.
+  let dev_only : Map[String, Bool] = Map([])
+  let dev_pre = manifest_dev_dep_alias_prefix()
   let mut dmi = 0
   while dmi < dep_aliases.length() && dmi < dep_targets.length() {
-    dep_map.set(dep_aliases[dmi], dep_targets[dmi])
+    let al = dep_aliases[dmi]
+    if starts_with_str(al, dev_pre) {
+      let plain = slice_str(al, dev_pre.length(), al.length())
+      dep_map.set(plain, dep_targets[dmi])
+      dev_only.set(plain, true)
+    } else {
+      dep_map.set(al, dep_targets[dmi])
+    }
     dmi = dmi + 1
   }
   let span_idx = span_index_new()
@@ -28846,6 +28865,7 @@ fn check_package_with_imports_mapped_plan_qt(
     import_aliases: Map([]),
     file_import_aliases: Map([]),
     dep_map: dep_map,
+    dev_only_aliases: dev_only,
     canon_display_keys: [],
     canon_display_vals: [],
     exported_c_syms: Map([]),
@@ -28945,6 +28965,21 @@ fn check_package_with_imports_mapped_plan_qt(
     let mut ii = 0
     while ii < f.imports.length() {
       let imp = f.imports[ii]
+      if tc.dev_only_aliases.contains(imp.path) && !irc_ends_with(f.path, "_test.pion") {
+        tc_err(
+          tc,
+          imp.span,
+          "E_DEV_DEPENDENCY_IMPORT",
+          "package `" +
+          imp.path +
+          "` is a [dev-dependencies] entry and can only be imported from `*_test.pion` files",
+          "import from a `*_test.pion` file, or a [dependencies] entry",
+          imp.path,
+          "move `" + imp.path + "` from `[dev-dependencies]` to `[dependencies]` in `pion.toml`",
+        )
+        ii = ii + 1
+        continue
+      }
       let resolved_canon = match tc.dep_map.get(imp.path) {
         Some(canon) =>
           if tc.imported_pkgs.contains(canon) {
