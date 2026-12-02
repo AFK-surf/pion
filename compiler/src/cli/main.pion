@@ -13967,7 +13967,7 @@ fn drv_wasm_opt_cas_tag(world : World, wopt_bin : String) -> String {
   }
   "wopt:" +
   sha256_hex(
-    canon + "\n" + sz.to_string() + "\n" + chg.to_string() + "\n" + ver,
+    canon + "\n" + sz.to_string() + "\n" + chg.to_string() + "\n" + ver + "\nocimfs=100",
   )
 }
 
@@ -14157,6 +14157,7 @@ fn drv_build_wasm_targets(
           pkg_ssas.push(pkg_ssa)
           k = k + 1
         }
+        pkg_ssa_mem.clear()
         if new_keys.length() > 0 {
           drv_cas_record_batch_and_evict_pinned(
             world,
@@ -14189,7 +14190,7 @@ fn drv_build_wasm_targets(
           }
         }
         let t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
-        let wasm_bytes = if trace_time {
+        let mut wasm_bytes = if trace_time {
           emit_wasm_from_ssa_units_prof(pkg_ssas, effective_wasm_names, prof_mask, fn(label : String) -> Unit {
             let now = clock_now_ms(world)
             io_eprintln(world, "[wasm-time] " + label + "=" + (now - t_stage[0]).to_string() + "ms")
@@ -14198,6 +14199,8 @@ fn drv_build_wasm_targets(
         } else {
           emit_wasm_from_ssa_units_prof(pkg_ssas, effective_wasm_names, prof_mask, fn(_s : String) -> Unit { () })
         }
+        pkg_ssas.clear()
+        all_ssa = ""
         let wasm_tag = drv_tmp_tag(world, cached_wasm)
         let tmp_bin = cached_wasm + ".tmp." + wasm_tag
         if wopt_bin != "" {
@@ -14210,21 +14213,14 @@ fn drv_build_wasm_targets(
             }
             Ok(_) => ()
           }
-          let wopt_args : Array[String] = [
+          wasm_bytes = Bytes::new(0)
+          let opt_res = drv_exec_wasm_opt(
+            world,
             wopt_bin,
-            "-Oz",
-            "--enable-bulk-memory",
-            "--enable-sign-ext",
-            "--enable-mutable-globals",
-            "--enable-nontrapping-float-to-int",
-          ]
-          if effective_wasm_names {
-            wopt_args.push("-g")
-          }
-          wopt_args.push(tmp_raw)
-          wopt_args.push("-o")
-          wopt_args.push(tmp_bin)
-          let opt_res = proc_exec_capture(world, wopt_args)
+            effective_wasm_names,
+            tmp_raw,
+            tmp_bin,
+          )
           let _ = fs_remove(world, tmp_raw)
           match opt_res {
             Ok(_) => ()
@@ -14390,6 +14386,74 @@ fn drv_write_wasm_out(
 }
 
 ///|
+/// Runs `wasm-opt -Oz` with `--one-caller-inline-max-function-size=100` to cap
+/// unbounded single-caller inlining on large Wasm modules (preventing super-linear
+/// Binaryen LocalGraph/CoalesceLocals peak RAM blowups while preserving `-Oz` size),
+/// falling back cleanly without that flag on ancient Binaryen (< v98) builds.
+fn drv_exec_wasm_opt(
+  world : World,
+  wopt_bin : String,
+  wasm_names : Bool,
+  tmp_raw : String,
+  tmp_wasm : String,
+) -> Result[Unit, String] {
+  let wopt_args : Array[String] = [
+    wopt_bin,
+    "-Oz",
+    "--one-caller-inline-max-function-size=100",
+    "--enable-bulk-memory",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-nontrapping-float-to-int",
+  ]
+  if wasm_names {
+    wopt_args.push("-g")
+  }
+  wopt_args.push(tmp_raw)
+  wopt_args.push("-o")
+  wopt_args.push(tmp_wasm)
+  match proc_exec_capture(world, wopt_args) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let mut retry_without_ocimfs = e.contains("one-caller-inline-max-function-size")
+      if !retry_without_ocimfs {
+        // Binaryen < v98 writes unknown-option errors to stderr (not captured by
+        // `proc_exec_capture`), whereas `--help` lists supported options on stdout.
+        match proc_exec_capture(world, [wopt_bin, "--help"]) {
+          Ok(help_txt) =>
+            if !help_txt.contains("one-caller-inline-max-function-size") {
+              retry_without_ocimfs = true
+            }
+          Err(_) => ()
+        }
+      }
+      if retry_without_ocimfs {
+        let fb_args : Array[String] = [
+          wopt_bin,
+          "-Oz",
+          "--enable-bulk-memory",
+          "--enable-sign-ext",
+          "--enable-mutable-globals",
+          "--enable-nontrapping-float-to-int",
+        ]
+        if wasm_names {
+          fb_args.push("-g")
+        }
+        fb_args.push(tmp_raw)
+        fb_args.push("-o")
+        fb_args.push(tmp_wasm)
+        match proc_exec_capture(world, fb_args) {
+          Ok(_) => Ok(())
+          Err(e2) => Err(e2)
+        }
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+///|
 /// Writes `wasm_bytes` to `tmp_raw` and runs `wasm-opt -Oz` from it into
 /// `tmp_wasm` (both inside private staging directories).
 fn drv_run_wasm_opt(
@@ -14404,21 +14468,7 @@ fn drv_run_wasm_opt(
     Err(e) => return Err("failed to write raw wasm file " + tmp_raw + ": " + e)
     Ok(_) => ()
   }
-  let wopt_args : Array[String] = [
-    wopt_bin,
-    "-Oz",
-    "--enable-bulk-memory",
-    "--enable-sign-ext",
-    "--enable-mutable-globals",
-    "--enable-nontrapping-float-to-int",
-  ]
-  if wasm_names {
-    wopt_args.push("-g")
-  }
-  wopt_args.push(tmp_raw)
-  wopt_args.push("-o")
-  wopt_args.push(tmp_wasm)
-  match proc_exec_capture(world, wopt_args) {
+  match drv_exec_wasm_opt(world, wopt_bin, wasm_names, tmp_raw, tmp_wasm) {
     Ok(_) => Ok(())
     Err(e) => Err("wasm-opt failed on " + tmp_wasm + ": " + e)
   }

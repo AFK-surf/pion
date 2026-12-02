@@ -6379,4 +6379,480 @@ console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thr
 ' "$CHAN_TO_WASM" "$rt_path"
 done
 
+echo "=== Wasm32 Size & Memory Opts: Static Consts, Demand Pure-Const DCE, Chunked Init, Packed Strings & Freeze Elision ==="
+WSZ_DIR="$TMP_DIR/wasm_size_opts"
+WSZ_CAS="$WSZ_DIR/cas"
+mkdir -p "$WSZ_CAS" "$WSZ_DIR/ws/packages/lib_data/src" "$WSZ_DIR/ws/packages/app/src"
+cat > "$WSZ_DIR/ws/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/lib_data", "packages/app"]
+EOF
+cat > "$WSZ_DIR/ws/packages/lib_data/pion.toml" <<'EOF'
+[package]
+name = "lib_data"
+version = "0.1.0"
+EOF
+cat > "$WSZ_DIR/ws/packages/lib_data/src/lib.pion" <<'EOF'
+pub struct Row {
+  tag : String
+  n : Int
+}
+
+// Completely unread static string + unread pure struct/array/closure constants:
+// must be 100% eliminated from the compiled Wasm32 module.
+pub let UNREAD_BIG_STR : String = "SENTINEL_UNREAD_STATIC_STRING_ALPHA_999"
+pub let UNREAD_PURE_ROW : Row = Row::{ tag: "SENTINEL_UNREAD_PURE_STRUCT_BETA_888", n: 99 }
+pub let UNREAD_PURE_ARR : Array[String] = ["SENTINEL_UNREAD_PURE_ARR_GAMMA_777"]
+pub let UNREAD_PURE_CLO : (Int) -> String = fn(_x : Int) -> String { "SENTINEL_UNREAD_PURE_CLO_DELTA_666" }
+let UNREAD_PRIV_PURE : Row = Row::{ tag: "SENTINEL_UNREAD_PRIV_PURE_EPSILON_555", n: 55 }
+
+// Live static literals across scalar & string types
+pub let LIVE_STR : String = "hello-utf8-你好"
+pub let LIVE_EMPTY : String = ""
+pub let LIVE_LONG : String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_TAIL"
+pub let LIVE_I32 : Int = -12345
+pub let LIVE_I64 : Int64 = -9876543210L
+pub let LIVE_U32 : UInt = 4000000000U
+pub let LIVE_F64 : Double = -2.25
+pub let LIVE_F32 : Float = 1.5
+pub let LIVE_BOOL : Bool = true
+pub let LIVE_ZERO : Int = 0
+pub let LIVE_BYTE : Byte = b'Z'
+pub let LIVE_CHAR : Char = 'λ'
+
+// Live transitive pure const chain
+pub let CHAIN_A : Row = Row::{ tag: LIVE_STR, n: 10 }
+pub let CHAIN_B : Row = Row::{ tag: CHAIN_A.tag + "!", n: CHAIN_A.n + 5 }
+
+// Impure const (must NOT be pruned even if its global is unread!)
+pub let SIDE_FX_LOG : Array[String] = []
+fn record_fx(tag : String) -> Int {
+  SIDE_FX_LOG.push(tag)
+  SIDE_FX_LOG.length()
+}
+pub let IMPURE_1 : Int = record_fx("fx1:" + CHAIN_A.n.to_string())
+pub let IMPURE_2 : Int = record_fx("fx2:" + CHAIN_B.n.to_string())
+
+// Enum static method with side effect must NOT be misclassified as a pure variant constructor!
+pub enum FxEnum {
+  Ready
+}
+pub fn FxEnum::record_enum_fx() -> FxEnum {
+  SIDE_FX_LOG.push("enum_fx")
+  FxEnum::Ready
+}
+pub let UNREAD_ENUM_FX : FxEnum = FxEnum::record_enum_fx()
+
+// User private function whose name contains `__pion_icp_` must never be pruned as an icp helper.
+let TOKEN : Int = 7
+fn real__pion_icp_const_TOKEN(n : Int) -> Int {
+  if n <= 0 { 0 } else { 1 + real__pion_icp_const_TOKEN(n - 1) }
+}
+pub fn call_tricky_priv() -> Int {
+  real__pion_icp_const_TOKEN(5) + (TOKEN - TOKEN)
+}
+
+// User extern "C" function named `__pion_wasm_start` must not collide with packed-string start fn.
+pub extern "C" fn __pion_wasm_start(x : Int) -> Int {
+  x + 2
+}
+
+// >16 runtime consts to exercise chunked init_consts + packed string table (>= 8 strings)
+pub let S01 : String = "pack_str_01"
+pub let S02 : String = "pack_str_02"
+pub let S03 : String = "pack_str_03"
+pub let S04 : String = "pack_str_04"
+pub let S05 : String = "pack_str_05"
+pub let S06 : String = "pack_str_06"
+pub let S07 : String = "pack_str_07"
+pub let S08 : String = "pack_str_08"
+pub let S09 : String = "pack_str_09"
+pub let S10 : String = "pack_str_10"
+pub let R01 : Int = record_fx("c01")
+pub let R02 : Int = record_fx("c02")
+pub let R03 : Int = record_fx("c03")
+pub let R04 : Int = record_fx("c04")
+pub let R05 : Int = record_fx("c05")
+pub let R06 : Int = record_fx("c06")
+pub let R07 : Int = record_fx("c07")
+pub let R08 : Int = record_fx("c08")
+pub let R09 : Int = record_fx("c09")
+pub let R10 : Int = record_fx("c10")
+pub let R11 : Int = record_fx("c11")
+pub let R12 : Int = record_fx("c12")
+pub let R13 : Int = record_fx("c13")
+pub let R14 : Int = record_fx("c14")
+pub let R15 : Int = record_fx("c15")
+pub let R16 : Int = record_fx("c16")
+pub let R17 : Int = record_fx("c17")
+pub let R18 : Int = record_fx("c18")
+EOF
+cat > "$WSZ_DIR/ws/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+lib_data = { path = "../lib_data" }
+EOF
+cat > "$WSZ_DIR/ws/packages/app/src/main.pion" <<'EOF'
+import "lib_data"
+
+struct Boxed {
+  s : String
+}
+
+fn push_and_set[T](xs : Array[T], a : T, b : T) -> Int {
+  xs.push(a)
+  xs[0] = b
+  xs.length()
+}
+
+pub fn main(world : World) -> Int {
+  let packed = [
+    lib_data::LIVE_EMPTY,
+    lib_data::LIVE_STR,
+    lib_data::LIVE_LONG,
+    lib_data::S01, lib_data::S02, lib_data::S03, lib_data::S04, lib_data::S05,
+    lib_data::S06, lib_data::S07, lib_data::S08, lib_data::S09, lib_data::S10,
+  ]
+  let mut tot_len = 0
+  let mut i = 0
+  while i < packed.length() {
+    tot_len = tot_len + packed[i].length()
+    i = i + 1
+  }
+  let bs : Array[Boxed] = []
+  let rs : Array[lib_data::Row] = []
+  let c1 = push_and_set(bs, Boxed::{ s: "a" }, Boxed::{ s: "b" })
+  let c2 = push_and_set(rs, lib_data::CHAIN_A, lib_data::CHAIN_B)
+  let fx_n = lib_data::SIDE_FX_LOG.length()
+  let fx_first = if fx_n > 0 { lib_data::SIDE_FX_LOG[0] } else { "" }
+  let fx_last = if fx_n > 0 { lib_data::SIDE_FX_LOG[fx_n - 1] } else { "" }
+  io_println(
+    world,
+    "ok:" +
+    tot_len.to_string() + ":" +
+    lib_data::LIVE_LONG.slice(128, lib_data::LIVE_LONG.length()) + ":" +
+    lib_data::LIVE_I32.to_string() + ":" +
+    lib_data::LIVE_I64.to_string() + ":" +
+    lib_data::LIVE_U32.to_string() + ":" +
+    lib_data::LIVE_F64.to_string() + ":" +
+    lib_data::LIVE_F32.to_string() + ":" +
+    lib_data::LIVE_BOOL.to_string() + ":" +
+    lib_data::LIVE_ZERO.to_string() + ":" +
+    lib_data::LIVE_BYTE.to_int().to_string() + ":" +
+    lib_data::LIVE_CHAR.to_int().to_string() + ":" +
+    lib_data::CHAIN_B.tag + ":" +
+    lib_data::CHAIN_B.n.to_string() + ":" +
+    fx_n.to_string() + ":" +
+    fx_first + ":" +
+    fx_last + ":" +
+    c1.to_string() + ":" +
+    c2.to_string() + ":" +
+    bs[0].s + ":" +
+    rs[0].tag + ":" +
+    lib_data::call_tricky_priv().to_string() + ":" +
+    lib_data::__pion_wasm_start(8).to_string(),
+  )
+  0
+}
+EOF
+
+WSZ_NAT="$WSZ_DIR/app_nat"
+WSZ_WASM="$WSZ_DIR/app.wasm"
+WSZ_WASM_NAMES="$WSZ_DIR/app_names.wasm"
+PION_CACHE_DIR="$WSZ_CAS" "$PIONC" build --release "$WSZ_DIR/ws/packages/app" -o "$WSZ_NAT"
+NAT_OUT=$("$WSZ_NAT")
+PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 PION_VERIFY_MONO_CANON=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/ws/packages/app" -o "$WSZ_WASM"
+PION_CACHE_DIR="$WSZ_CAS" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 --wasm-names "$WSZ_DIR/ws/packages/app" -o "$WSZ_WASM_NAMES"
+
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, namesPath, rtPath, expected] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  if (!WebAssembly.validate(bytes)) { console.error("FAIL: invalid wasm"); process.exit(1); }
+  const txt = bytes.toString("latin1");
+  for (const dead of [
+    "SENTINEL_UNREAD_STATIC_STRING_ALPHA_999",
+    "SENTINEL_UNREAD_PURE_STRUCT_BETA_888",
+    "SENTINEL_UNREAD_PURE_ARR_GAMMA_777",
+    "SENTINEL_UNREAD_PURE_CLO_DELTA_666",
+    "SENTINEL_UNREAD_PRIV_PURE_EPSILON_555",
+  ]) {
+    if (txt.includes(dead)) {
+      console.error("FAIL: unread const sentinel leaked into wasm:", dead);
+      process.exit(1);
+    }
+  }
+  const namesTxt = fs.readFileSync(namesPath).toString("latin1");
+  if (!namesTxt.includes("__pion_wasm_start")) {
+    console.error("FAIL: expected packed-string __pion_wasm_start function");
+    process.exit(1);
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({
+    print: (s) => { out += s; },
+    println: (s) => { out += s + "\n"; },
+  });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0) { console.error("FAIL: rc=", rc); process.exit(1); }
+  const got = out.trim();
+  if (got !== expected.trim()) {
+    console.error("FAIL: output mismatch\n  expected:", expected.trim(), "\n  got:     ", got);
+    process.exit(1);
+  }
+  const st = rt.getStats ? rt.getStats() : null;
+  if (st && st.leaked !== 0) {
+    console.error("FAIL: leaked=", st.leaked);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (" + rtPath.split("/").pop() + "): " + got + " leaked=0 OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_WASM" "$WSZ_WASM_NAMES" "$rt_path" "$NAT_OUT"
+done
+
+# Legacy Binaryen (< v98) stderr-only fallback: stub rejects --one-caller-inline-max-function-size
+# on stderr (stdout empty) and omits it from --help; pionc must retry cleanly without the flag.
+LEGACY_WOPT="$WSZ_DIR/legacy-wasm-opt"
+cat > "$LEGACY_WOPT" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  echo "wasm-opt version 80"
+  exit 0
+fi
+if [ "${1:-}" = "--help" ]; then
+  echo "wasm-opt options: -Oz --enable-bulk-memory"
+  exit 0
+fi
+out=""
+in=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    --one-caller-inline-max-function-size=*)
+      echo "Unknown option: $a" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$prev" = "-o" ]; then
+    out="$a"
+    prev=""
+  elif [ "$a" = "-o" ]; then
+    prev="-o"
+  else
+    in="$a"
+  fi
+done
+cp "$in" "$out"
+EOF
+chmod +x "$LEGACY_WOPT"
+PION_CACHE_DIR="$WSZ_CAS/legacy" PION_WASM_OPT="$LEGACY_WOPT" \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/ws/packages/app" -o "$WSZ_DIR/app_legacy.wasm"
+node -e '
+const fs = require("fs");
+if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) { process.exit(1); }
+console.log("  wasm_size_opts (legacy stderr-only wasm-opt fallback): OK");
+' "$WSZ_DIR/app_legacy.wasm"
+
+# Long strings (> 256 B) stay unpacked so crossing 7 -> 8 strings never inflates initial memory pages.
+python3 - "$WSZ_DIR" <<'PY'
+import os, sys
+root = sys.argv[1]
+for n in (7, 8):
+    chunk_len = 65536 // n
+    rem = 65536 - chunk_len * n
+    lines = ["pub fn main(world : World) -> Int {", "  let mut s = 0"]
+    for i in range(n):
+        L = chunk_len + (rem if i == n - 1 else 0)
+        ch = chr(ord("a") + i)
+        lines.append(f'  s = s + "{ch * L}".length()')
+    lines.append('  io_println(world, s.to_string())')
+    lines.append("  0")
+    lines.append("}")
+    with open(os.path.join(root, f"long_str_{n}.pion"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+PY
+PION_CACHE_DIR="$WSZ_CAS/long7" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/long_str_7.pion" -o "$WSZ_DIR/long7.wasm"
+PION_CACHE_DIR="$WSZ_CAS/long8" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/long_str_8.pion" -o "$WSZ_DIR/long8.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [w7, w8, rtPath] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  const run = async (p) => {
+    let out = "";
+    const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+    const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), rt.imports);
+    rt.bindExports(instance.exports);
+    const initPages = instance.exports.memory.buffer.byteLength / 65536;
+    const rc = instance.exports.main(0, 0n);
+    if (rc !== 0 || out.trim() !== "65536") {
+      console.error("FAIL long_str:", p, rc, out);
+      process.exit(1);
+    }
+    return initPages;
+  };
+  const p7 = await run(w7);
+  const p8 = await run(w8);
+  if (p8 > p7) {
+    console.error("FAIL: >256B strings inflated initial memory pages:", p7, "->", p8);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (long >256B string memory pages 7=" + p7 + " vs 8=" + p8 + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/long7.wasm" "$WSZ_DIR/long8.wasm" "$PION_WASM_RT"
+
+# Regression 6 (R2 P1): enum variant shadowed by `extern "C" fn` and top-level closure must NEVER be treated as pure.
+cat > "$WSZ_DIR/shadow_ctor_extern.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+enum Ev {
+  Hit(Int)
+}
+
+pub extern "C" fn Hit(x : Int) -> Int {
+  LOG.push(x)
+  x
+}
+
+let UNUSED : Int = Hit(1)
+
+pub fn main(world : World) -> Int {
+  io_println(world, LOG.length().to_string())
+  0
+}
+EOF
+cat > "$WSZ_DIR/shadow_ctor_closure.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+enum Ev {
+  Hit(Int)
+}
+
+let Hit : (Int) -> Int = fn(x : Int) -> Int {
+  LOG.push(x)
+  x
+}
+
+let UNUSED : Int = Hit(1)
+
+pub fn main(world : World) -> Int {
+  io_println(world, LOG.length().to_string())
+  0
+}
+EOF
+for sc in shadow_ctor_extern shadow_ctor_closure; do
+  PION_CACHE_DIR="$WSZ_CAS/$sc" "$PIONC" build --release "$WSZ_DIR/$sc.pion" -o "$WSZ_DIR/${sc}_nat"
+  SC_NAT=$("$WSZ_DIR/${sc}_nat")
+  PION_CACHE_DIR="$WSZ_CAS/$sc" PION_NO_WASM_OPT=1 \
+    "$PIONC" build --release --target wasm32 "$WSZ_DIR/$sc.pion" -o "$WSZ_DIR/$sc.wasm"
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath, expected, label] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "1" || expected.trim() !== "1") {
+    console.error("FAIL " + label + ": nat=" + expected.trim() + " wasm=" + out.trim() + " rc=" + rc);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (" + label + " nat=1 wasm=1): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/$sc.wasm" "$PION_WASM_RT" "$SC_NAT" "$sc"
+done
+
+# Regression 7 (R2 P2): packages whose names contain `_fn_` or `_m_` must still prune unread pure consts.
+MFN_DIR="$WSZ_DIR/ws_fn_pkg"
+mkdir -p "$MFN_DIR/packages/math_fn_ops" "$MFN_DIR/packages/math_m_ops" "$MFN_DIR/packages/app"
+cat > "$MFN_DIR/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/math_fn_ops", "packages/math_m_ops", "packages/app"]
+EOF
+cat > "$MFN_DIR/packages/math_fn_ops/pion.toml" <<'EOF'
+[package]
+name = "math_fn_ops"
+version = "0.1.0"
+EOF
+cat > "$MFN_DIR/packages/math_fn_ops/lib.pion" <<'EOF'
+pub let UNREAD_FN_PKG_ARR : Array[String] = ["SENTINEL_MATH_FN_OPS_UNREAD_111"]
+let PRIV_FN_PKG_ARR : Array[String] = ["SENTINEL_MATH_FN_OPS_PRIV_222"]
+pub fn live_fn_val() -> Int { 41 }
+EOF
+cat > "$MFN_DIR/packages/math_m_ops/pion.toml" <<'EOF'
+[package]
+name = "math_m_ops"
+version = "0.1.0"
+EOF
+cat > "$MFN_DIR/packages/math_m_ops/lib.pion" <<'EOF'
+pub let UNREAD_M_PKG_ARR : Array[String] = ["SENTINEL_MATH_M_OPS_UNREAD_333"]
+pub fn live_m_val() -> Int { 1 }
+EOF
+cat > "$MFN_DIR/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+math_fn_ops = { path = "../math_fn_ops" }
+math_m_ops = { path = "../math_m_ops" }
+EOF
+cat > "$MFN_DIR/packages/app/main.pion" <<'EOF'
+import "math_fn_ops"
+import "math_m_ops"
+
+pub fn main(world : World) -> Int {
+  io_println(world, (math_fn_ops::live_fn_val() + math_m_ops::live_m_val()).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/fn_pkg" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --target wasm32 "$MFN_DIR/packages/app" -o "$WSZ_DIR/fn_pkg.wasm"
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const bytes = fs.readFileSync(wasmPath);
+  const txt = bytes.toString("latin1");
+  for (const dead of [
+    "SENTINEL_MATH_FN_OPS_UNREAD_111",
+    "SENTINEL_MATH_FN_OPS_PRIV_222",
+    "SENTINEL_MATH_M_OPS_UNREAD_333",
+  ]) {
+    if (txt.includes(dead)) {
+      console.error("FAIL: unread const sentinel survived in _fn_/_m_ package:", dead);
+      process.exit(1);
+    }
+  }
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "42") {
+    console.error("FAIL fn_pkg:", rc, out);
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (_fn_/_m_ package name pure const DCE): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/fn_pkg.wasm" "$PION_WASM_RT"
+
 echo "p29c_wasm32 E2E: OK"
