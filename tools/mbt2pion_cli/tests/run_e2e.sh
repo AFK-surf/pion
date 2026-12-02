@@ -2054,8 +2054,9 @@ r10q2d = run_cli(["--src", s10q2d, "--out", o10q2d, "--target", "native", "--mod
                   "--mbt-compat", compat_dir, "--pionc", pionc])
 assert r10q2d.returncode == 0, f"10q-2d publish failed: {r10q2d.returncode}\n{r10q2d.stdout}\n{r10q2d.stderr}"
 btest_txt = open(os.path.join(o10q2d, "b_test.pion")).read()
-assert "mbt_compat::assert_true" not in btest_txt, f"10q-2d prod pub assert_true must not be rewritten:\n{btest_txt}"
-assert "mbt_compat::assert_false" in btest_txt, f"10q-2d prod priv assert_false must fall through to builtin:\n{btest_txt}"
+assert "mbt_compat::assert_true" not in btest_txt and ": expected true\")" not in btest_txt, f"10q-2d prod pub assert_true must not be rewritten:\n{btest_txt}"
+# The builtin `assert_false` lowers through `mbt_compat::assert_false`, which the final de-shelling pass inlines.
+assert "assertion failed at b_test.mbt:2: expected false\")" in btest_txt, f"10q-2d prod priv assert_false must fall through to builtin:\n{btest_txt}"
 pkg10q2d = os.path.join(root, "pkg10q2d")
 os.makedirs(os.path.join(pkg10q2d, "src"), exist_ok=True)
 for fn in os.listdir(o10q2d):
@@ -2100,8 +2101,8 @@ with open(os.path.join(s10q2e, "w_wbtest.mbt"), "w") as f:
 r10q2e = run_cli(["--src", s10q2e, "--out", o10q2e, "--target", "native", "--mode", "publish", "--with-tests",
                   "--mbt-compat", compat_dir, "--pionc", pionc])
 assert r10q2e.returncode == 0, f"10q-2e publish failed: {r10q2e.returncode}\n{r10q2e.stdout}\n{r10q2e.stderr}"
-assert "mbt_compat::assert_true" in open(os.path.join(o10q2e, "b_test.pion")).read(), "10q-2e b_test.pion must call builtin assert_true"
-assert "mbt_compat::assert_false" in open(os.path.join(o10q2e, "w_wbtest_test.pion")).read(), "10q-2e w_wbtest_test.pion must call builtin assert_false"
+assert ": expected true\")" in open(os.path.join(o10q2e, "b_test.pion")).read(), "10q-2e b_test.pion must call builtin assert_true"
+assert ": expected false\")" in open(os.path.join(o10q2e, "w_wbtest_test.pion")).read(), "10q-2e w_wbtest_test.pion must call builtin assert_false"
 pkg10q2e = os.path.join(root, "pkg10q2e")
 os.makedirs(os.path.join(pkg10q2e, "src"), exist_ok=True)
 for fn in os.listdir(o10q2e):
