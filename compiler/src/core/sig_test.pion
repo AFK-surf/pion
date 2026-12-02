@@ -1744,23 +1744,41 @@ test "sig: stub import pruning, global-effect detection, and or-pattern round-tr
   assert_true(stub_t.length() > 0, "non-empty tricky stub")
   assert_true(!str_contains(stub_t, "ghost"), "comment/string alias mention must not keep unused import: " + stub_t)
   assert_true(!stub_has_global_effect(stub_t), "strings/comments/plain default arg must not trigger global effect")
-  assert_true(!stub_collect_referenced_aliases("/*@loc 1 \"gh::x\"*/ pub fn f() -> Int { 1 }\n").contains("gh"), "loc directive must not add alias ref")
+  let info_loc = stub_analyze_encap("/*@loc 1 \"gh::x\"*/ pub fn f() -> Int { 1 }\n")
+  assert_true(info_loc.parse_ok && !info_loc.ref_aliases.contains("gh"), "loc directive must not add alias ref")
   assert_true(!stub_has_global_effect("/*@loc 1 \"impl extern #into\"*/ pub fn f() -> Int { 1 }\n"), "loc directive must not trigger global effect")
 
-  // 3. Global-effect detectors: empty stub, #into, impl, extern "C", and return-capable default param.
+  // 2b. Generic string interpolation (`EInterp`) referencing `c::answer()` MUST keep `import "interp_core" as c`.
+  let src_interp =
+  #|import "interp_core" as c
+  #|pub fn i1() -> Int { 1 }
+  #|pub fn i2() -> Int { 2 }
+  #|pub fn i3() -> Int { 3 }
+  #|pub fn i4() -> Int { 4 }
+  #|pub fn fmt_ans[T](_v : T) -> String { "answer \{c::answer()}" }
+  let pr_i = parse_source("interp.pion", src_interp)
+  assert_true(pr_i.diagnostics.length() == 0, "parse interp")
+  let stub_i = emit_pion_stub(Package::{ name: "interp", files: [pr_i.file] })
+  assert_true(str_contains(stub_i, "import \"interp_core\" as c"), "EInterp alias must keep import in stub: " + stub_i)
+  let info_i = stub_analyze_encap(stub_i)
+  assert_true(info_i.parse_ok && info_i.ref_aliases.contains("c") && info_i.imported_paths.length() == 1 && info_i.imported_paths[0] == "interp_core", "stub_analyze_encap must detect EInterp alias")
+
+  // 3. Global-effect detectors: empty stub, #into, impl, extern "C", and any qbe_params_have_ret_default (incl. ordinary & method calls).
   assert_true(stub_has_global_effect(""), "empty stub is conservatively global")
   assert_true(stub_has_global_effect("#into\npub fn to_i(x : String) -> Int { panic() }\n"), "#into is global")
   assert_true(stub_has_global_effect("impl Eq for Foo {\n  fn eq(self : Foo, other : Foo) -> Bool { panic() }\n}\n"), "impl is global")
   assert_true(stub_has_global_effect("extern \"C\" fn c_foo() -> Int\n"), "extern is global")
   assert_true(stub_has_global_effect("pub fn m(x~ : Int = return 1) -> Int { panic() }\n"), "return default is global")
   assert_true(stub_has_global_effect("pub fn m(x~ : Int = f()?) -> Int { panic() }\n"), "try default is global")
+  assert_true(stub_has_global_effect("pub fn m(x~ : Int = helper()) -> Int { panic() }\n"), "ordinary call default is global")
+  assert_true(stub_has_global_effect("pub fn S::m(self : S, x~ : Int = self.calc()) -> Int { panic() }\n"), "method call default is global")
   assert_true(!stub_has_global_effect("pub fn m(x~ : Int = 42, f : (Int) -> Int) -> Int { panic() }\n"), "literal default is not global")
 
-  // 4. stub_collect_imported_paths round-trips escaped paths and rejects malformed imports fail-closed.
-  let (imps, bad) = stub_collect_imported_paths(stub_e)
-  assert_true(!bad && imps.length() == 1 && imps[0] == "pub_types", "imported path extracted cleanly")
-  let (_, bad2) = stub_collect_imported_paths("import \"unterminated\npub fn f() -> Int { panic() }\n")
-  assert_true(bad2, "malformed import must fail closed")
+  // 4. stub_analyze_encap round-trips imported paths and fails closed on malformed stubs.
+  let info_e = stub_analyze_encap(stub_e)
+  assert_true(info_e.parse_ok && info_e.imported_paths.length() == 1 && info_e.imported_paths[0] == "pub_types", "imported path extracted cleanly")
+  let info_bad = stub_analyze_encap("import \"unterminated\npub fn f() -> Int { panic() }\n")
+  assert_true(!info_bad.parse_ok && info_bad.has_global_effect, "malformed stub must fail closed")
 
   // 5. EMatch or-patterns in generic functions round-trip as `A | B => body` (preserving shared arm span).
   let src_or =

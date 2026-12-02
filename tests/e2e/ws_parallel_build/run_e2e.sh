@@ -2016,23 +2016,31 @@ pub fn main(world : World) -> Int {
   io_println(world, v.to_string())
   0
 }
+test "encap_app_smoke" {
+  if m::m1(10) + m::pick_or(m::Mode::B, 1) != 30 {
+    panic("encap_app_smoke mismatch")
+  }
+}
 EOF
 
 CAS_D6_WARM="$TMP_DIR/cas_d6_warm"
 CAS_D6_COLD="$TMP_DIR/cas_d6_cold"
-mkdir -p "$CAS_D6_WARM" "$CAS_D6_COLD"
-# 6a. Positive encapsulation early-cutoff (Native + check + Wasm32) + cold==warm 0-byte parity (incl. or-pattern generic)
-PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_0" >/dev/null
+mkdir -p "$CAS_D6_WARM" "$CAS_D6_COLD" "$TMP_DIR/d6_warm" "$TMP_DIR/d6_cold"
+# 6a. Positive encapsulation early-cutoff (Native + check + Wasm32) + cold==warm 0-byte parity (same basename for Mach-O codesign)
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_warm/app0" >/dev/null
 PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" check --jobs 2 "$ENCAP_WS/app" >/dev/null
-PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_0.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" test --jobs 2 "$ENCAP_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" lint --json "$ENCAP_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" query defs --json "$ENCAP_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_warm/app0.wasm" >/dev/null
 printf '\npub fn added_pub_sig(x : Int, y : Int) -> Int { x + y }\n' >> "$ENCAP_WS/core/src/lib.pion"
-D6_NAT_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_warm" 2>&1)
+D6_NAT_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_warm/app" 2>&1)
 if ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=core MISS' || ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=mid MISS' || ! printf '%s\n' "$D6_NAT_TRACE" | grep -q 'pkg=app HIT'; then
   echo "FAIL [D.6-pos-native]: expected core=MISS mid=MISS app=HIT, got:\n$D6_NAT_TRACE" >&2
   exit 1
 fi
-PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_nat_cold" >/dev/null
-if ! cmp -s "$TMP_DIR/d6_nat_warm" "$TMP_DIR/d6_nat_cold" || [ "$("$TMP_DIR/d6_nat_warm")" != "30" ]; then
+PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_cold/app" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_warm/app" "$TMP_DIR/d6_cold/app" || [ "$("$TMP_DIR/d6_warm/app")" != "30" ]; then
   echo "FAIL [D.6-pos-native-parity]: warm early-cutoff != cold or bad output" >&2
   exit 1
 fi
@@ -2041,13 +2049,28 @@ if ! printf '%s\n' "$D6_CHK_TRACE" | grep -q 'pkg=core MISS' || ! printf '%s\n' 
   echo "FAIL [D.6-pos-check]: expected core=MISS mid=MISS app=HIT, got:\n$D6_CHK_TRACE" >&2
   exit 1
 fi
-D6_WASM_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_warm.wasm" 2>&1)
+# 6a-extra. test / lint / query cold==warm parity after upstream encapsulated sig edit
+PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" test --jobs 2 "$ENCAP_WS/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" test --jobs 2 "$ENCAP_WS/app" >/dev/null
+D6_LINT_WARM=$(PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" lint --json "$ENCAP_WS/app")
+D6_LINT_COLD=$(PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" lint --json "$ENCAP_WS/app")
+if [ "$D6_LINT_WARM" != "$D6_LINT_COLD" ]; then
+  echo "FAIL [D.6-pos-lint-parity]: warm lint != cold lint" >&2
+  exit 1
+fi
+D6_QRY_WARM=$(PION_CACHE_DIR="$CAS_D6_WARM" "$PIONC" query defs --json "$ENCAP_WS/app")
+D6_QRY_COLD=$(PION_CACHE_DIR="$CAS_D6_COLD" "$PIONC" query defs --json "$ENCAP_WS/app")
+if [ "$D6_QRY_WARM" != "$D6_QRY_COLD" ]; then
+  echo "FAIL [D.6-pos-query-parity]: warm query != cold query" >&2
+  exit 1
+fi
+D6_WASM_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_NO_WASM_OPT=1 PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_warm/app.wasm" 2>&1)
 if ! printf '%s\n' "$D6_WASM_TRACE" | grep -q 'pkg=app HIT'; then
   echo "FAIL [D.6-pos-wasm]: expected app=HIT on Wasm32, got:\n$D6_WASM_TRACE" >&2
   exit 1
 fi
-PION_CACHE_DIR="$CAS_D6_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_wasm_cold.wasm" >/dev/null
-if ! cmp -s "$TMP_DIR/d6_wasm_warm.wasm" "$TMP_DIR/d6_wasm_cold.wasm"; then
+PION_CACHE_DIR="$CAS_D6_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$ENCAP_WS/app" -o "$TMP_DIR/d6_cold/app.wasm" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_warm/app.wasm" "$TMP_DIR/d6_cold/app.wasm"; then
   echo "FAIL [D.6-pos-wasm-parity]: Wasm32 warm early-cutoff != cold" >&2
   exit 1
 fi
@@ -2104,6 +2127,314 @@ EOF
 D6_SWAP_TRACE=$(PION_CACHE_DIR="$CAS_D6_WARM" PION_CAS_TRACE=1 "$PIONC" build --release --jobs 2 "$ENCAP_WS/app" -o "$TMP_DIR/d6_swap_warm" 2>&1)
 if ! printf '%s\n' "$D6_SWAP_TRACE" | grep -q 'pkg=app MISS' || [ "$("$TMP_DIR/d6_swap_warm")" != "59" ]; then
   echo "FAIL [D.6-neg-dep-swap]: swapping private dep core->core2 must rebuild app init_consts and output 59, got out='$("$TMP_DIR/d6_swap_warm")'\n$D6_SWAP_TRACE" >&2
+  exit 1
+fi
+
+# 6e. Adversarial regression: generic string interpolation (`EInterp`) referencing `c::answer()` must retain import in stub
+D6E_WS="$TMP_DIR/ws_d6e_interp"
+mkdir -p "$D6E_WS/core/src" "$D6E_WS/mid/src" "$D6E_WS/app/src" "$TMP_DIR/d6e_warm" "$TMP_DIR/d6e_cold"
+cat > "$D6E_WS/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$D6E_WS/core/src/lib.pion" <<'EOF'
+pub fn answer() -> Int { 42 }
+pub fn c1() -> Int { 1 }
+pub fn c2() -> Int { 2 }
+pub fn c3() -> Int { 3 }
+pub fn c4() -> Int { 4 }
+EOF
+cat > "$D6E_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$D6E_WS/mid/src/lib.pion" <<'EOF'
+import "core" as c
+pub fn m1() -> Int { 1 }
+pub fn m2() -> Int { 2 }
+pub fn m3() -> Int { 3 }
+pub fn m4() -> Int { 4 }
+pub fn fmt_ans[T](_v : T) -> String { "answer \{c::answer()}" }
+EOF
+cat > "$D6E_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$D6E_WS/app/src/main.pion" <<'EOF'
+import "mid" as m
+pub fn main(world : World) -> Int {
+  io_println(world, m::fmt_ans(1))
+  0
+}
+EOF
+CAS_D6E_WARM="$TMP_DIR/cas_d6e_warm"
+CAS_D6E_COLD="$TMP_DIR/cas_d6e_cold"
+mkdir -p "$CAS_D6E_WARM" "$CAS_D6E_COLD"
+PION_CACHE_DIR="$CAS_D6E_WARM" "$PIONC" build --release --jobs 2 "$D6E_WS/app" -o "$TMP_DIR/d6e_warm/app0" >/dev/null
+printf '\n// comment edit\n' >> "$D6E_WS/app/src/main.pion"
+PION_CACHE_DIR="$CAS_D6E_WARM" "$PIONC" build --release --jobs 2 "$D6E_WS/app" -o "$TMP_DIR/d6e_warm/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6E_COLD" "$PIONC" build --release --jobs 2 "$D6E_WS/app" -o "$TMP_DIR/d6e_cold/app" >/dev/null
+if ! cmp -s "$TMP_DIR/d6e_warm/app" "$TMP_DIR/d6e_cold/app" || [ "$("$TMP_DIR/d6e_warm/app")" != "answer 42" ]; then
+  echo "FAIL [D.6e-interp]: warm != cold or wrong output '$("$TMP_DIR/d6e_warm/app")'" >&2
+  exit 1
+fi
+
+# 6f. Adversarial regression: parallel worker (`--jobs 2`) must preserve transitive global extern "C" across pruned hidden hop
+D6F_WS="$TMP_DIR/ws_d6f_worker"
+mkdir -p "$D6F_WS/leaf/src" "$D6F_WS/hidden/src" "$D6F_WS/mid/src" "$D6F_WS/words/src" "$D6F_WS/peer/src" "$D6F_WS/top/src" "$TMP_DIR/d6f_warm" "$TMP_DIR/d6f_cold"
+cat > "$D6F_WS/leaf/pion.toml" <<'EOF'
+[package]
+name = "leaf"
+version = "0.1.0"
+EOF
+cat > "$D6F_WS/leaf/src/lib.pion" <<'EOF'
+extern "C" fn ext_lit() -> Int = "i32_literal_0"
+pub fn l1() -> Int { 1 }
+pub fn l2() -> Int { 2 }
+pub fn l3() -> Int { 3 }
+pub fn l4() -> Int { 4 }
+EOF
+cat > "$D6F_WS/hidden/pion.toml" <<'EOF'
+[package]
+name = "hidden"
+version = "0.1.0"
+
+[dependencies]
+leaf = { path = "../leaf" }
+EOF
+cat > "$D6F_WS/hidden/src/lib.pion" <<'EOF'
+import "leaf" as l
+pub fn h1() -> Int { l::l1() }
+pub fn h2() -> Int { 2 }
+pub fn h3() -> Int { 3 }
+pub fn h4() -> Int { 4 }
+EOF
+cat > "$D6F_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+hidden = { path = "../hidden" }
+EOF
+cat > "$D6F_WS/mid/src/lib.pion" <<'EOF'
+import "hidden" as h
+pub fn m1() -> Int { h::h1() }
+pub fn m2() -> Int { 2 }
+pub fn m3() -> Int { 3 }
+pub fn m4() -> Int { 4 }
+EOF
+cat > "$D6F_WS/words/pion.toml" <<'EOF'
+[package]
+name = "words"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$D6F_WS/words/src/lib.pion" <<'EOF'
+import "mid" as m
+pub fn sum_words() -> Int {
+  let arr = [10, 20, 30, 40]
+  arr[0] + arr[1] + arr[2] + arr[3] + m::m1()
+}
+pub fn w1() -> Int { 1 }
+pub fn w2() -> Int { 2 }
+pub fn w3() -> Int { 3 }
+pub fn w4() -> Int { 4 }
+EOF
+cat > "$D6F_WS/peer/pion.toml" <<'EOF'
+[package]
+name = "peer"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$D6F_WS/peer/src/lib.pion" <<'EOF'
+import "mid" as m
+pub fn peer_val() -> Int { m::m2() + 5 }
+pub fn p1() -> Int { 1 }
+pub fn p2() -> Int { 2 }
+pub fn p3() -> Int { 3 }
+pub fn p4() -> Int { 4 }
+EOF
+cat > "$D6F_WS/top/pion.toml" <<'EOF'
+[package]
+name = "top"
+version = "0.1.0"
+
+[dependencies]
+words = { path = "../words" }
+peer = { path = "../peer" }
+EOF
+cat > "$D6F_WS/top/src/main.pion" <<'EOF'
+import "words" as w
+import "peer" as p
+pub fn main(world : World) -> Int {
+  io_println(world, (w::sum_words() + p::peer_val()).to_string())
+  0
+}
+EOF
+CAS_D6F_WARM="$TMP_DIR/cas_d6f_warm"
+CAS_D6F_COLD="$TMP_DIR/cas_d6f_cold"
+mkdir -p "$CAS_D6F_WARM" "$CAS_D6F_COLD"
+PION_CACHE_DIR="$CAS_D6F_WARM" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/top0" >/dev/null
+printf '\n// touch words\n' >> "$D6F_WS/words/src/lib.pion"
+printf '\n// touch peer\n' >> "$D6F_WS/peer/src/lib.pion"
+PION_CACHE_DIR="$CAS_D6F_WARM" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_warm/top" >/dev/null
+PION_CACHE_DIR="$CAS_D6F_COLD" "$PIONC" build --release --jobs 2 "$D6F_WS/top" -o "$TMP_DIR/d6f_cold/top" >/dev/null
+if ! cmp -s "$TMP_DIR/d6f_warm/top" "$TMP_DIR/d6f_cold/top" || [ "$("$TMP_DIR/d6f_warm/top")" != "108" ]; then
+  echo "FAIL [D.6f-worker-global-extern]: warm parallel worker != cold or bad output '$("$TMP_DIR/d6f_warm/top")'" >&2
+  exit 1
+fi
+
+# 6g. Adversarial regression: default-param ordinary call (`x~ : Int = helper()`) in private dep must stay globally visible
+D6G_WS="$TMP_DIR/ws_d6g_default_call"
+mkdir -p "$D6G_WS/core/src" "$D6G_WS/mid/src" "$D6G_WS/app/src" "$TMP_DIR/d6g_warm" "$TMP_DIR/d6g_cold"
+cat > "$D6G_WS/core/pion.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.1.0"
+EOF
+cat > "$D6G_WS/core/src/lib.pion" <<'EOF'
+pub fn helper() -> Int { 7 }
+pub struct S { pub v : Int }
+pub fn S::compute(self : S, x~ : Int = helper()) -> Int { self.v + x }
+pub fn c1() -> Int { 1 }
+pub fn c2() -> Int { 2 }
+pub fn c3() -> Int { 3 }
+pub fn c4() -> Int { 4 }
+EOF
+cat > "$D6G_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+EOF
+cat > "$D6G_WS/mid/src/lib.pion" <<'EOF'
+import "core" as c
+pub fn m1() -> Int { c::S::{ v: 1 }.compute() }
+pub fn m2() -> Int { 2 }
+pub fn m3() -> Int { 3 }
+pub fn m4() -> Int { 4 }
+EOF
+cat > "$D6G_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+EOF
+cat > "$D6G_WS/app/src/main.pion" <<'EOF'
+import "mid" as m
+struct Local { v : Int }
+fn Local::compute(self : Local, x : Int) -> Int { self.v + x }
+pub fn main(world : World) -> Int {
+  let l = Local::{ v: m::m1() }
+  io_println(world, l.compute(2).to_string())
+  0
+}
+EOF
+CAS_D6G_WARM="$TMP_DIR/cas_d6g_warm"
+CAS_D6G_COLD="$TMP_DIR/cas_d6g_cold"
+mkdir -p "$CAS_D6G_WARM" "$CAS_D6G_COLD"
+PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app0.wasm" >/dev/null
+printf '\n// touch app\n' >> "$D6G_WS/app/src/main.pion"
+PION_CACHE_DIR="$CAS_D6G_WARM" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_warm/app.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_D6G_COLD" PION_NO_WASM_OPT=1 "$PIONC" build --release --jobs 2 --target wasm32 "$D6G_WS/app" -o "$TMP_DIR/d6g_cold/app.wasm" >/dev/null
+if ! cmp -s "$TMP_DIR/d6g_warm/app.wasm" "$TMP_DIR/d6g_cold/app.wasm"; then
+  echo "FAIL [D.6g-default-call]: Wasm32 warm != cold for default-param ordinary call" >&2
+  exit 1
+fi
+
+# 6h. Adversarial regression: package alias colliding with private dep base name must keep identical diagnostics
+D6H_WS="$TMP_DIR/ws_d6h_alias_diag"
+mkdir -p "$D6H_WS/origin/src" "$D6H_WS/ghost/src" "$D6H_WS/mid/src" "$D6H_WS/app/src"
+cat > "$D6H_WS/origin/pion.toml" <<'EOF'
+[package]
+name = "origin"
+version = "0.1.0"
+EOF
+cat > "$D6H_WS/origin/src/lib.pion" <<'EOF'
+pub struct Item { pub v : Int }
+pub fn take_item(x : Item) -> Int { x.v }
+pub fn o1() -> Int { 1 }
+pub fn o2() -> Int { 2 }
+pub fn o3() -> Int { 3 }
+pub fn o4() -> Int { 4 }
+EOF
+cat > "$D6H_WS/ghost/pion.toml" <<'EOF'
+[package]
+name = "ghost"
+version = "0.1.0"
+EOF
+cat > "$D6H_WS/ghost/src/lib.pion" <<'EOF'
+pub fn g1() -> Int { 1 }
+pub fn g2() -> Int { 2 }
+pub fn g3() -> Int { 3 }
+pub fn g4() -> Int { 4 }
+EOF
+cat > "$D6H_WS/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+ghost = { path = "../ghost" }
+EOF
+cat > "$D6H_WS/mid/src/lib.pion" <<'EOF'
+import "ghost" as g
+pub fn m1() -> Int { g::g1() }
+pub fn m2() -> Int { 2 }
+pub fn m3() -> Int { 3 }
+pub fn m4() -> Int { 4 }
+EOF
+cat > "$D6H_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+origin = { path = "../origin" }
+mid = { path = "../mid" }
+EOF
+cat > "$D6H_WS/app/src/main.pion" <<'EOF'
+import "origin" as ghost
+import "mid" as m
+pub fn main() -> Int {
+  let _ = m::m1()
+  ghost::take_item(ghost::Item::{ v: 1 })
+}
+EOF
+CAS_D6H_WARM="$TMP_DIR/cas_d6h_warm"
+CAS_D6H_COLD="$TMP_DIR/cas_d6h_cold"
+mkdir -p "$CAS_D6H_WARM" "$CAS_D6H_COLD"
+PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --jobs 2 "$D6H_WS/app" >/dev/null
+cat > "$D6H_WS/app/src/main.pion" <<'EOF'
+import "origin" as ghost
+import "mid" as m
+pub fn main() -> Int {
+  let _ = m::m1()
+  ghost::take_item(123)
+}
+EOF
+D6H_WARM_JSON=$(PION_CACHE_DIR="$CAS_D6H_WARM" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
+D6H_COLD_JSON=$(PION_CACHE_DIR="$CAS_D6H_COLD" "$PIONC" check --json --jobs 2 "$D6H_WS/app" 2>&1 || true)
+if [ "$D6H_WARM_JSON" != "$D6H_COLD_JSON" ] || ! printf '%s\n' "$D6H_WARM_JSON" | grep -q 'E_TYPE_MISMATCH'; then
+  echo "FAIL [D.6h-alias-diag]: warm vs cold JSON diagnostics diverged:\nWARM=$D6H_WARM_JSON\nCOLD=$D6H_COLD_JSON" >&2
   exit 1
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + encapsulation early-cutoff): OK"

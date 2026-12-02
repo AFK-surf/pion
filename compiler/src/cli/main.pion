@@ -10643,11 +10643,92 @@ fn drv_encap_add_closure(
 }
 
 ///|
+/// Collect package aliases declared in `dep_aliases` plus `import "..." [as <alias>]` lines
+/// in `sources` so `drv_encap_eff_deps` matches `tc_build_canon_display_map` alias collisions.
+fn drv_encap_collect_import_aliases(
+  sources : Array[String],
+  dep_aliases : Array[String],
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let mut di = 0
+  while di < dep_aliases.length() {
+    if dep_aliases[di].length() > 0 {
+      out.set(dep_aliases[di], true)
+    }
+    di = di + 1
+  }
+  let mut si = 0
+  while si < sources.length() {
+    let src = sources[si]
+    let n = src.length()
+    let mut i = 0
+    while i < n {
+      let mut ls = i
+      while ls < n && (str_code_at(src, ls) == 32 || str_code_at(src, ls) == 9) {
+        ls = ls + 1
+      }
+      let mut le = ls
+      while le < n && str_code_at(src, le) != 10 && str_code_at(src, le) != 13 {
+        le = le + 1
+      }
+      if le - ls >= 8 && slice_str(src, ls, ls + 8) == "import \"" {
+        let mut q = ls + 8
+        let mut last_slash = q - 1
+        while q < le {
+          let c = str_code_at(src, q)
+          if c == 92 {
+            q = q + 2
+          } else if c == 34 {
+            break
+          } else {
+            if c == 47 {
+              last_slash = q
+            }
+            q = q + 1
+          }
+        }
+        if q < le && str_code_at(src, q) == 34 {
+          let mut p = q + 1
+          while p < le && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
+            p = p + 1
+          }
+          if p + 3 <= le && slice_str(src, p, p + 2) == "as" &&
+          (str_code_at(src, p + 2) == 32 || str_code_at(src, p + 2) == 9) {
+            p = p + 3
+            while p < le && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
+              p = p + 1
+            }
+            let al_s = p
+            while p < le {
+              let ch = str_code_at(src, p)
+              let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+                (ch >= 48 && ch <= 57) || ch == 95
+              if !ok {
+                break
+              }
+              p = p + 1
+            }
+            if p > al_s {
+              out.set(slice_str(src, al_s, p), true)
+            }
+          } else if last_slash + 1 < q {
+            out.set(slice_str(src, last_slash + 1, q), true)
+          }
+        }
+      }
+      i = le + 1
+    }
+    si = si + 1
+  }
+  out
+}
+
+///|
 /// Record a completed package's public-encapsulation exports and global-effect flag from
 /// `(sig_text, stub_text)` and return its sound effective signature hash.
 /// Direct dependencies that are neither referenced by `.pionsig`/`.pionstub` nor transitively
-/// carrying global effects (`#into`, `impl`, `extern`, `ret_default`, empty stub) are cut off
-/// so private-dependency signature edits do not cascade past encapsulating library boundaries.
+/// carrying global effects (`#into`, `impl`, `extern`, `ret_default`, empty/unparseable stub)
+/// are cut off so private-dependency signature edits do not cascade past encapsulating boundaries.
 fn drv_encap_record(
   st : DrvEncapState,
   idx : Int,
@@ -10657,8 +10738,9 @@ fn drv_encap_record(
 ) -> String {
   let node = st.nodes[st.topo_order[idx]]
   let exp_set : Map[Int, Bool] = Map([])
-  let mut is_global = false
-  if stub_text.length() == 0 {
+  let info = stub_analyze_encap(stub_text)
+  let mut is_global = info.has_global_effect
+  if !info.parse_ok {
     is_global = true
     let all_u = st.trans_dep_topo[idx]
     let mut ai = 0
@@ -10669,11 +10751,10 @@ fn drv_encap_record(
     st.self_global[idx] = true
     st.pub_exports[idx] = all_u
   } else {
-    is_global = stub_has_global_effect(stub_text)
     st.self_global[idx] = is_global
-    let ref_aliases = stub_collect_referenced_aliases(stub_text)
-    let sig_aliases = stub_collect_referenced_aliases(sig_text)
-    let (imp_paths, imp_bad) = stub_collect_imported_paths(stub_text)
+    let ref_aliases = info.ref_aliases
+    let sig_aliases = stub_collect_sig_aliases(sig_text)
+    let imp_paths = info.imported_paths
     let imp_path_set : Map[String, Bool] = Map([])
     let direct_match_set : Map[String, Bool] = Map([])
     let mut di = 0
@@ -10684,7 +10765,7 @@ fn drv_encap_record(
       }
       di = di + 1
     }
-    let mut force_all_direct = imp_bad
+    let mut force_all_direct = false
     let mut pi = 0
     while pi < imp_paths.length() {
       let p = imp_paths[pi]
@@ -10789,7 +10870,7 @@ fn drv_encap_record(
 ///|
 /// Compute the sound effective upstream dependency closure for `idx` (in ascending topo order):
 /// direct deps + their upward-closed `pub_exports` + any transitive dep whose stripped base
-/// name collides in `tc_build_canon_display_map`.
+/// name collides with another package base name or any direct import alias in `tc_build_canon_display_map`.
 fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
   let node = st.nodes[st.topo_order[idx]]
   let need_set : Map[Int, Bool] = Map([])
@@ -10814,16 +10895,17 @@ fn drv_encap_eff_deps(st : DrvEncapState, idx : Int) -> Array[Int] {
       base_counts.set(base, prev + 1)
       ai = ai + 1
     }
+    let direct_aliases = drv_encap_collect_import_aliases(node.sources, node.dep_aliases)
     ai = 0
     while ai < all_u.length() {
       let u = all_u[ai]
       let base = drv_encap_strip_canon_hash(st.nodes[st.topo_order[u]].name)
-      match base_counts.get(base) {
-        Some(c) =>
-          if c >= 2 {
-            drv_encap_add_closure(st, need_set, u)
-          }
-        None => ()
+      let base_collide = match base_counts.get(base) {
+        Some(c) => c >= 2
+        None => false
+      }
+      if base_collide || direct_aliases.contains(base) {
+        drv_encap_add_closure(st, need_set, u)
       }
       ai = ai + 1
     }
@@ -11041,18 +11123,17 @@ fn drv_ensure_ws_imports_mode_ex(
           Some(v) => v
           None => {
             if allow_stub && sp.length() > 0 {
-              if unode.paths.length() == 0 {
-                match stub_fail_out {
-                  Some(flag) => {
-                    flag.push(true)
-                    return out
-                  }
-                  None => ()
-                }
-              } else {
+              if unode.paths.length() > 0 {
                 // Clear unusable stub path so downstream phases (e.g. parallel test
                 // collection) pack fallback sources instead of retrying a broken stub.
                 stub_paths[u] = ""
+              }
+              match stub_fail_out {
+                Some(flag) => {
+                  flag.push(true)
+                  return out
+                }
+                None => ()
               }
             }
             let fcr = check_source_files_with_imports_mapped_dep(
@@ -11390,7 +11471,8 @@ fn drv_ws_write_pkg_spec(
   ssa_path : String,
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
-  trans_dep_topo : Array[Array[Int]],
+  target_deps : Array[Int],
+  upstream_dep_topo : Array[Array[Int]],
   topo_dep_names : Array[String],
   stub_paths : Array[String],
   was_preexisting_hit : Array[Bool],
@@ -11399,12 +11481,15 @@ fn drv_ws_write_pkg_spec(
   pkg_topo_idx : Int,
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
-  let deps_t = trans_dep_topo[pkg_topo_idx]
+  let orig_to_local : Map[Int, Int] = Map([])
   let mut di = 0
-  while di < deps_t.length() {
-    pkg_indices.push(deps_t[di])
+  while di < target_deps.length() {
+    let uidx = target_deps[di]
+    orig_to_local.set(uidx, pkg_indices.length())
+    pkg_indices.push(uidx)
     di = di + 1
   }
+  orig_to_local.set(pkg_topo_idx, pkg_indices.length())
   pkg_indices.push(pkg_topo_idx)
   let pkg_skip_files : Array[Bool] = []
   let mut si = 0
@@ -11473,6 +11558,7 @@ fn drv_ws_write_pkg_spec(
   sb.write_string("SSA_PATH\t")
   sb.write_string(drv_ws_spec_escape(ssa_path))
   sb.write_char('\n')
+  sb.write_string("HAS_SPEC_DEPS\t1\n")
   let mut ti = 0
   while ti < topo_dep_names.length() {
     sb.write_string("TOPO_NAME\t")
@@ -11497,6 +11583,30 @@ fn drv_ws_write_pkg_spec(
     sb.write_string("STUB_FILE\t")
     sb.write_string(drv_ws_spec_escape(stub_paths[idx]))
     sb.write_char('\n')
+    if pi == pkg_indices.length() - 1 {
+      let mut sj = 0
+      while sj < pi {
+        sb.write_string("SPEC_DEP\t")
+        sb.write_string(sj.to_string())
+        sb.write_char('\n')
+        sj = sj + 1
+      }
+    } else {
+      let udeps = upstream_dep_topo[idx]
+      let mut sj = 0
+      while sj < udeps.length() {
+        match orig_to_local.get(udeps[sj]) {
+          Some(lj) =>
+            if lj < pi {
+              sb.write_string("SPEC_DEP\t")
+              sb.write_string(lj.to_string())
+              sb.write_char('\n')
+            }
+          None => ()
+        }
+        sj = sj + 1
+      }
+    }
     let mut dep_i = 0
     while dep_i < nd.deps.length() {
       let alias_name = if dep_i < nd.dep_aliases.length() {
@@ -11670,10 +11780,12 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut sig_path = ""
   let mut stub_path = ""
   let mut ssa_path = ""
+  let mut has_spec_deps = false
   let topo_dep_names : Array[String] = []
   let nodes : Array[PkgNodeInput] = []
   let stub_paths : Array[String] = []
   let was_preexisting_hit : Array[Bool] = []
+  let spec_dep_topo : Array[Array[Int]] = []
 
   let mut in_pkg = false
   let mut cur_name = ""
@@ -11682,6 +11794,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut cur_stub = ""
   let mut cur_deps : Array[String] = []
   let mut cur_aliases : Array[String] = []
+  let mut cur_spec_deps : Array[Int] = []
   let mut cur_paths : Array[String] = []
   let mut cur_sources : Array[String] = []
 
@@ -11722,6 +11835,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         stub_path = drv_ws_spec_unescape(parts[1])
       } else if tag == "SSA_PATH" && parts.length() >= 2 {
         ssa_path = drv_ws_spec_unescape(parts[1])
+      } else if tag == "HAS_SPEC_DEPS" && parts.length() >= 2 {
+        has_spec_deps = parts[1] == "1"
       } else if tag == "TOPO_NAME" && parts.length() >= 2 {
         topo_dep_names.push(drv_ws_spec_unescape(parts[1]))
       } else if tag == "PKG_BEGIN" {
@@ -11732,6 +11847,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         cur_stub = ""
         cur_deps = []
         cur_aliases = []
+        cur_spec_deps = []
         cur_paths = []
         cur_sources = []
       }
@@ -11743,6 +11859,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       cur_hit = parts[1] == "1"
     } else if tag == "STUB_FILE" && parts.length() >= 2 {
       cur_stub = drv_ws_spec_unescape(parts[1])
+    } else if tag == "SPEC_DEP" && parts.length() >= 2 {
+      cur_spec_deps.push(drv_parse_nonneg_int64(parts[1], 0L).to_int())
     } else if tag == "DEP" && parts.length() >= 3 {
       cur_aliases.push(drv_ws_spec_unescape(parts[1]))
       cur_deps.push(drv_ws_spec_unescape(parts[2]))
@@ -11768,6 +11886,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       nodes.push(PkgNodeInput::{ ..base_node, dep_aliases: cur_aliases })
       stub_paths.push(cur_stub)
       was_preexisting_hit.push(cur_hit)
+      spec_dep_topo.push(cur_spec_deps)
       in_pkg = false
     }
     li = li + 1
@@ -11786,7 +11905,11 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     loaded_imported.push(None)
     idx = idx + 1
   }
-  let trans = drv_trans_deps(nodes, order)
+  let worker_dep_topo = if has_spec_deps {
+    spec_dep_topo
+  } else {
+    drv_trans_deps(nodes, order).topo
+  }
   let target_idx = m - 1
   let node = nodes[target_idx]
   let stub_fail : Array[Bool] = []
@@ -11794,7 +11917,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     world,
     nodes,
     order,
-    trans.topo,
+    worker_dep_topo,
     stub_paths,
     was_preexisting_hit,
     loaded_imported,
@@ -12929,27 +13052,61 @@ fn drv_ws_run_dag_ex(
     let sig_path = pkg_sig_paths[idx]
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let eff_deps = encap.eff_dep_topo[idx]
-    let import_topo = if drv_encap_can_prune_imports_in_proc(
+    let can_prune = drv_encap_can_prune_imports_in_proc(
       eff_deps,
       was_preexisting_hit,
       stub_paths,
       loaded_imported,
-    ) {
-      encap.eff_dep_topo
-    } else {
-      trans_dep_topo
-    }
-    let k_imports = drv_ensure_ws_imports_mode(
-      world,
-      nodes,
-      topo_order,
-      import_topo,
-      stub_paths,
-      was_preexisting_hit,
-      loaded_imported,
-      idx,
-      pkg_cwd,
     )
+    let k_imports = if can_prune {
+      let in_proc_topo : Array[Array[Int]] = []
+      let mut ti = 0
+      while ti < n {
+        in_proc_topo.push(if ti == idx { eff_deps } else { encap.pub_exports[ti] })
+        ti = ti + 1
+      }
+      let stub_fail : Array[Bool] = []
+      let pruned_imports = drv_ensure_ws_imports_mode_ex(
+        world,
+        nodes,
+        topo_order,
+        in_proc_topo,
+        stub_paths,
+        was_preexisting_hit,
+        loaded_imported,
+        idx,
+        pkg_cwd,
+        None,
+        Some(stub_fail),
+      )
+      if stub_fail.length() > 0 {
+        drv_ensure_ws_imports_mode(
+          world,
+          nodes,
+          topo_order,
+          trans_dep_topo,
+          stub_paths,
+          was_preexisting_hit,
+          loaded_imported,
+          idx,
+          pkg_cwd,
+        )
+      } else {
+        pruned_imports
+      }
+    } else {
+      drv_ensure_ws_imports_mode(
+        world,
+        nodes,
+        topo_order,
+        trans_dep_topo,
+        stub_paths,
+        was_preexisting_hit,
+        loaded_imported,
+        idx,
+        pkg_cwd,
+      )
+    }
     let cr = check_source_files_with_imports_mapped(
       node.name,
       node.paths,
@@ -13661,12 +13818,18 @@ fn drv_ws_run_dag_ex(
       } else {
         ""
       }
-      let spec_dep_topo = if drv_encap_can_prune_imports_worker(
+      let can_prune_worker = drv_encap_can_prune_imports_worker(
         encap.eff_dep_topo[idx],
         was_preexisting_hit,
         stub_paths,
-      ) {
-        encap.eff_dep_topo
+      )
+      let target_deps = if can_prune_worker {
+        encap.eff_dep_topo[idx]
+      } else {
+        trans_dep_topo[idx]
+      }
+      let upstream_dep_topo = if can_prune_worker {
+        encap.pub_exports
       } else {
         trans_dep_topo
       }
@@ -13689,7 +13852,8 @@ fn drv_ws_run_dag_ex(
         ssa_path,
         nodes,
         topo_order,
-        spec_dep_topo,
+        target_deps,
+        upstream_dep_topo,
         trans.topo_names[idx],
         stub_paths,
         was_preexisting_hit,
