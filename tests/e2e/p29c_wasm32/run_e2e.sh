@@ -7805,6 +7805,27 @@ assert len(syms) >= 2, f"expected distinct .wasm.syms per file/line, got {syms}"
 print(f"  wasm_size_opts (Wave 3B single-file profile .syms isolation line1={f1[0]['line']} line16={f16[0]['line']} files={len(syms)}): OK")
 PY
 
+# Cross-worktree shared-CAS multi-pkg Wasm32 profile isolation: copying the same
+# 2-pkg workspace to `wsa` and `wsb` sharing one CAS must report `wsb` paths on `wsb`
+# (both normal CAS hit and `--emit-ssa` forced relink), never stale `wsa` paths.
+cp -R "$WSZ_DIR/w3b_mp_prof" "$WSZ_DIR/w3b_wsa"
+cp -R "$WSZ_DIR/w3b_mp_prof" "$WSZ_DIR/w3b_wsb"
+W3B_WSA_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsa/app")"
+W3B_WSB_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_wsb/app")"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_xwt" "$PIONC" build --release --target wasm32 --profile=alloc,rc --emit-ssa "$WSZ_DIR/w3b_wsb_relink.ssa" -o "$WSZ_DIR/w3b_wsb_relink.wasm" "$WSZ_DIR/w3b_wsb/app"
+python3 - "$W3B_WSA_JSON" "$W3B_WSB_JSON" "$WSZ_DIR/w3b_wsb_relink.wasm.syms" <<'PY'
+import json, sys
+ra = json.loads(sys.argv[1])
+rb = json.loads(sys.argv[2])
+fa = [f for f in ra.get("top_functions", []) if f.get("file")]
+fb = [f for f in rb.get("top_functions", []) if f.get("file")]
+assert len(fa) > 0 and all("w3b_wsa" in f["file"] and "w3b_wsb" not in f["file"] for f in fa), f"wsa paths wrong: {fa}"
+assert len(fb) > 0 and all("w3b_wsb" in f["file"] and "w3b_wsa" not in f["file"] for f in fb), f"wsb paths leaked wsa: {fb}"
+relink_syms = open(sys.argv[3]).read()
+assert "w3b_wsb" in relink_syms and "w3b_wsa" not in relink_syms, f"relink .syms leaked wsa:\n{relink_syms}"
+print(f"  wasm_size_opts (Wave 3B cross-worktree shared-CAS profile paths wsa={len(fa)} wsb={len(fb)} relink=clean): OK")
+PY
+
 # CAS eviction must also delete Wasm package `.syms` and module `.wasm.syms`
 mkdir -p "$WSZ_DIR/w3b_evict_other/app"
 cat > "$WSZ_DIR/w3b_evict_other/pion.toml" <<'EOF'

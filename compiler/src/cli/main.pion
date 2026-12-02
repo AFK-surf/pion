@@ -1393,6 +1393,128 @@ fn drv_ensure_syms_from_sources(
 }
 
 ///|
+/// Rewrites package-owned source file paths in a `.syms` sidecar to worktree-
+/// independent `@pkg/<rel>` entries before persisting in shared CAS.
+fn drv_relativize_syms_sidecar(
+  world : World,
+  syms : String,
+  pkg_dir : String,
+  pkg_paths : Array[String],
+) -> String {
+  if syms.length() == 0 || pkg_paths.length() == 0 {
+    return syms
+  }
+  let path_map : Map[String, String] = Map([])
+  let mut pi = 0
+  while pi < pkg_paths.length() {
+    let raw_p = pkg_paths[pi]
+    let rel = "@pkg/" + pkg_rebase_rel_path(pkg_dir, raw_p)
+    path_map.set(raw_p, rel)
+    path_map.set(drv_normalize_path(raw_p), rel)
+    path_map.set(drv_normalize_path(drv_abs_path(world, raw_p)), rel)
+    pi = pi + 1
+  }
+  let sb = StringBuilder()
+  let n = syms.length()
+  let mut pos = 0
+  while pos < n {
+    let mut nl = pos
+    while nl < n && syms.code_unit_at(nl) != 10 {
+      nl = nl + 1
+    }
+    let mut t4 = -1
+    let mut t5 = -1
+    let mut tabs = 0
+    let mut i = pos
+    while i < nl {
+      if syms.code_unit_at(i) == 9 {
+        tabs = tabs + 1
+        if tabs == 4 {
+          t4 = i
+        } else if tabs == 5 {
+          t5 = i
+          break
+        }
+      }
+      i = i + 1
+    }
+    if t4 >= 0 && t5 > t4 + 1 {
+      let f = slice_str(syms, t4 + 1, t5)
+      let hit = match path_map.get(f) {
+        Some(r) => Some(r)
+        None => path_map.get(drv_normalize_path(f))
+      }
+      match hit {
+        Some(r) => {
+          sb.write_substring(syms, pos, t4 + 1)
+          sb.write_string(r)
+          sb.write_substring(syms, t5, nl)
+        }
+        None => sb.write_substring(syms, pos, nl)
+      }
+    } else {
+      sb.write_substring(syms, pos, nl)
+    }
+    if nl < n {
+      sb.write_char('\n')
+      pos = nl + 1
+    } else {
+      pos = n
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Expands worktree-independent `@pkg/<rel>` entries in a CAS `.syms` sidecar
+/// back to the current workspace package's `pkg_dir`.
+fn drv_resolve_syms_sidecar(syms : String, pkg_dir : String) -> String {
+  if syms.length() == 0 || !syms.contains("@pkg/") {
+    return syms
+  }
+  let sb = StringBuilder()
+  let n = syms.length()
+  let mut pos = 0
+  while pos < n {
+    let mut nl = pos
+    while nl < n && syms.code_unit_at(nl) != 10 {
+      nl = nl + 1
+    }
+    let mut t4 = -1
+    let mut t5 = -1
+    let mut tabs = 0
+    let mut i = pos
+    while i < nl {
+      if syms.code_unit_at(i) == 9 {
+        tabs = tabs + 1
+        if tabs == 4 {
+          t4 = i
+        } else if tabs == 5 {
+          t5 = i
+          break
+        }
+      }
+      i = i + 1
+    }
+    if t4 >= 0 && t5 > t4 + 6 && slice_str(syms, t4 + 1, t4 + 6) == "@pkg/" {
+      let rel = slice_str(syms, t4 + 6, t5)
+      sb.write_substring(syms, pos, t4 + 1)
+      sb.write_string(drv_join_path(pkg_dir, rel))
+      sb.write_substring(syms, t5, nl)
+    } else {
+      sb.write_substring(syms, pos, nl)
+    }
+    if nl < n {
+      sb.write_char('\n')
+      pos = nl + 1
+    } else {
+      pos = n
+    }
+  }
+  sb.to_string()
+}
+
+///|
 /// Concatenates available per-package/unit `.syms` sidecar files into
 /// `<bin_path>.syms` alongside a profiled binary (best-effort; never fails build).
 fn drv_write_merged_syms_sidecar(
@@ -11561,7 +11683,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       ns_prefix,
     )
     if want_syms {
-      let _ = drv_write_cas_text_atomic(world, syms_path, ns_syms)
+      let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
+      let _ = drv_write_cas_text_atomic(world, syms_path, rel_syms)
     }
     ns_ssa
   } else {
@@ -12699,7 +12822,8 @@ fn drv_ws_run_dag_ex(
         ns_prefix,
       )
       if emit_syms {
-        let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", ns_syms)
+        let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
+        let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", rel_syms)
       }
       ns_ssa
     } else {
@@ -14698,6 +14822,7 @@ fn drv_build_wasm_targets(
         let new_keys : Array[String] = []
         let new_sizes : Array[Int64] = []
         let wasm_syms_paths : Array[String] = []
+        let wasm_roots_sb = StringBuilder()
         let link_key_sb = StringBuilder()
         let mut k = 0
         while k < n {
@@ -14708,6 +14833,10 @@ fn drv_build_wasm_targets(
           }
           if prof_mask != 0 && dag.pkg_keys[k].length() > 0 {
             wasm_syms_paths.push(cache_dir + "/ssa/" + dag.pkg_keys[k] + ".syms")
+          }
+          if prof_mask != 0 {
+            wasm_roots_sb.write_char('|')
+            wasm_roots_sb.write_string(nodes[topo.order[k]].dir)
           }
           link_key_sb.write_string(":")
           link_key_sb.write_string(dag.pkg_keys[k])
@@ -14720,7 +14849,11 @@ fn drv_build_wasm_targets(
           (if release { "rel" } else { "dbg" }) +
           "|" +
           (if effective_wasm_names { "names" } else { "nonames" }) +
-          (if prof_mask != 0 { "|prof:" + prof_mask.to_string() } else { "" }) +
+          (if prof_mask != 0 {
+            "|prof:" + prof_mask.to_string() + "|roots:" + sha256_hex(wasm_roots_sb.to_string())
+          } else {
+            ""
+          }) +
           "|" +
           wopt_tag +
           "|" +
@@ -14836,7 +14969,7 @@ fn drv_build_wasm_targets(
             let sp = if k < wasm_syms_paths.length() { wasm_syms_paths[k] } else { "" }
             let stxt = if sp.length() > 0 {
               match fs_read(world, sp) {
-                Ok(t) => t
+                Ok(t) => drv_resolve_syms_sidecar(t, nodes[topo.order[k]].dir)
                 Err(_) => ""
               }
             } else {
