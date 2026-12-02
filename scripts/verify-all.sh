@@ -652,6 +652,8 @@ sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC2"
 # E2E: `[link.test]` / `[link.test.<os>]` test-only native link sections (direct + transitive, isolated from `pionc build`).
 sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC2"
+# E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
+sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC2"
 # E2E: native bitmask batch RC (`pion_rc_inc_mask` / `pion_rc_dec_mask`) for slot drops & struct literals/updates.
 sh "$ROOT_DIR/tests/e2e/p136_rc_batch_mask/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p137_rc_crossblock_borrow/run_e2e.sh" "$PIONC2"

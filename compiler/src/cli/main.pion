@@ -4444,6 +4444,15 @@ struct DrvGitCtx {
   locked : Bool
   offline : Bool
   active_target : String
+  /// `[dev-dependencies]` loading: 0 = never (`build`/`run`/`check`/...),
+  /// 1 = only for the packages in `dev_roots` (the roots `pionc test` /
+  /// `pionc lint` compile tests of), 2 = every local (non-git) package
+  /// (`pionc test --deps`, `fetch`, `add`, `update`, `remove`).
+  dev_mode : Int
+  dev_roots : Map[String, Bool]
+  /// A local package declared `[dev-dependencies]` this load did not resolve:
+  /// keep the existing `pion.lock` entries instead of pruning them.
+  mut dev_skipped : Bool
 }
 
 ///|
@@ -5398,9 +5407,36 @@ fn drv_load_workspace_dfs(
   // reuse `ctx.ws_root` (no extra I/O); others are looked up lazily, once.
   let mut pkg_ws_looked_up = false
   let mut pkg_ws : Option[DrvEnclosingWs] = None
+  // `[dev-dependencies]` only for local packages selected by `ctx.dev_mode`;
+  // git packages' dev-dependencies are never resolved.
+  let n_prod_deps = mf.deps.length()
+  let mut all_deps = mf.deps
+  if mf.dev_deps.length() > 0 &&
+    (match git_origin {
+      Some(_) => false
+      None => true
+    }) &&
+    !drv_is_external_pkg(ctx.git_root, norm_dir) {
+    if ctx.dev_mode == 2 || (ctx.dev_mode == 1 && ctx.dev_roots.contains(norm_dir)) {
+      let merged : Array[ManifestDep] = []
+      let mut mdi = 0
+      while mdi < mf.deps.length() {
+        merged.push(mf.deps[mdi])
+        mdi = mdi + 1
+      }
+      mdi = 0
+      while mdi < mf.dev_deps.length() {
+        merged.push(mf.dev_deps[mdi])
+        mdi = mdi + 1
+      }
+      all_deps = merged
+    } else {
+      ctx.dev_skipped = true
+    }
+  }
   let mut i = 0
-  while i < mf.deps.length() {
-    let raw_dep = mf.deps[i]
+  while i < all_deps.length() {
+    let raw_dep = all_deps[i]
     if raw_dep.workspace && !pkg_ws_looked_up {
       pkg_ws_looked_up = true
       pkg_ws = if ctx.ws_member_canon.contains(norm_dir) {
@@ -5519,7 +5555,13 @@ fn drv_load_workspace_dfs(
       Ok(cid) => cid
     }
     dep_targets.push(child_canon)
-    dep_aliases.push(dep.name)
+    dep_aliases.push(
+      if i < n_prod_deps {
+        dep.name
+      } else {
+        manifest_dev_dep_alias(dep.name)
+      },
+    )
     i = i + 1
   }
   match drv_validate_manifest_target_files(world, display_dir, mf.target_rules) {
@@ -5605,10 +5647,13 @@ struct DrvWsLoad {
 /// first, root last), fetching git dependencies into the shared cache and
 /// rewriting `<root>/pion.lock` only when its content changes.
 fn drv_load_workspace(world : World, root_dir : String) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, false, "", None, "", false, false, "", false)
+  drv_load_workspace_core(world, root_dir, false, "", None, "", false, false, "", false, 0)
 }
 
 ///|
+/// `pionc fetch`: resolves the whole graph, every local package's
+/// `[dev-dependencies]` included, so a later `--offline` / `--locked`
+/// `pionc test` finds them in `pion.lock` and the git cache.
 fn drv_load_workspace_opts(
   world : World,
   root_dir : String,
@@ -5616,7 +5661,7 @@ fn drv_load_workspace_opts(
   offline : Bool,
   web_rt_dst : String,
 ) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, false, "", None, web_rt_dst, locked, offline, "", false)
+  drv_load_workspace_core(world, root_dir, false, "", None, web_rt_dst, locked, offline, "", false, 2)
 }
 
 ///|
@@ -5639,6 +5684,7 @@ fn drv_load_workspace_opts_target(
     offline,
     active_target,
     false,
+    0,
   )
 }
 
@@ -5662,6 +5708,7 @@ fn drv_load_workspace_opts_target_ro(
     offline,
     active_target,
     true,
+    1,
   )
 }
 
@@ -5671,7 +5718,7 @@ fn drv_load_workspace_with_guard(
   root_dir : String,
   web_rt_dst : String,
 ) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, false, "", None, web_rt_dst, false, false, "", false)
+  drv_load_workspace_core(world, root_dir, false, "", None, web_rt_dst, false, false, "", false, 0)
 }
 
 ///|
@@ -5684,7 +5731,7 @@ fn drv_load_workspace_ex(
   unlock_all : Bool,
   unlock_name : String,
 ) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, unlock_all, unlock_name, None, "", false, false, "", false)
+  drv_load_workspace_core(world, root_dir, unlock_all, unlock_name, None, "", false, false, "", false, 2)
 }
 
 ///|
@@ -5694,7 +5741,7 @@ fn drv_load_workspace_unlock_dep(
   unlock_all : Bool,
   unlock_dep : Option[ManifestDep],
 ) -> Result[DrvWsLoad, String] {
-  drv_load_workspace_core(world, root_dir, unlock_all, "", unlock_dep, "", false, false, "", false)
+  drv_load_workspace_core(world, root_dir, unlock_all, "", unlock_dep, "", false, false, "", false, 2)
 }
 
 ///|
@@ -5706,6 +5753,7 @@ fn drv_load_workspace_roots_target(
   offline : Bool,
   web_rt_dst : String,
   active_target : String,
+  dev_mode : Int,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -5719,6 +5767,7 @@ fn drv_load_workspace_roots_target(
     offline,
     active_target,
     false,
+    dev_mode,
   )
 }
 
@@ -5734,6 +5783,7 @@ fn drv_load_workspace_core(
   offline : Bool,
   active_target_in : String,
   no_write_lock : Bool,
+  dev_mode : Int,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -5747,6 +5797,7 @@ fn drv_load_workspace_core(
     offline,
     active_target_in,
     no_write_lock,
+    dev_mode,
   )
 }
 
@@ -5826,6 +5877,7 @@ fn drv_load_workspace_core_ex(
   offline : Bool,
   active_target_in : String,
   no_write_lock : Bool,
+  dev_mode : Int,
 ) -> Result[DrvWsLoad, String] {
   let root_mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
   if !fs_exists(world, root_mf_path) {
@@ -5927,6 +5979,9 @@ fn drv_load_workspace_core_ex(
     locked: locked,
     offline: offline,
     active_target: active_target,
+    dev_mode: dev_mode,
+    dev_roots: Map([]),
+    dev_skipped: false,
   }
   // Collect explicit unaliased root/workspace package pins before DFS so external
   // git-cached packages unify unaliased relative `../<dep>` paths onto the root's
@@ -6014,6 +6069,33 @@ fn drv_load_workspace_core_ex(
     match drv_record_member_root_pins(world, ctx, root_dir, root_mf) {
       Err(e) => return Err(e)
       Ok(_) => ()
+    }
+  }
+  if dev_mode == 1 {
+    // The packages whose `*_test.pion` files this load compiles: the explicit
+    // roots, every member of a workspace root (and a hybrid root itself), or
+    // the root package.
+    if explicit_roots.length() > 0 {
+      let mut dri = 0
+      while dri < explicit_roots.length() {
+        ctx.dev_roots.set(drv_canon_dir(world, explicit_roots[dri]), true)
+        dri = dri + 1
+      }
+    } else if root_mf.is_workspace {
+      let ws_abs = drv_abs_path(world, root_dir)
+      ctx.dev_roots.set(drv_canon_dir(world, ws_abs), true)
+      match drv_expand_workspace_members(world, ws_abs, root_mf) {
+        Ok(ms) => {
+          let mut dri = 0
+          while dri < ms.length() {
+            ctx.dev_roots.set(drv_canon_dir(world, ms[dri]), true)
+            dri = dri + 1
+          }
+        }
+        Err(_) => ()
+      }
+    } else {
+      ctx.dev_roots.set(drv_canon_dir(world, root_dir), true)
     }
   }
   let visited_canon : Map[String, String] = Map([])
@@ -6134,6 +6216,7 @@ fn drv_load_workspace_core_ex(
     nl_i = nl_i + 1
   }
   let partial_member_load = explicit_roots.length() > 0 ||
+    ctx.dev_skipped ||
     (!root_mf.is_workspace &&
       (match enclosing_ws {
         Some(_) => true
@@ -21195,6 +21278,7 @@ fn drv_run_tests_cmd(
         offline,
         "",
         active_target,
+        if no_deps { 1 } else { 2 },
       ) {
         Err(msg) => {
           if as_json {
@@ -25340,7 +25424,7 @@ fn drv_ws_diagnostics_cached(
 }
 
 ///|
-/// `pionc add [--json] <name> (--path <p> | --git <url> [--tag|--rev|--branch <r>]
+/// `pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag|--rev|--branch <r>]
 /// [--subdir <s>] | [--registry <url_or_path>]) [dir]`: sets the dependency in
 /// `pion.toml` (in place, idempotent), resolves it into the shared cache and
 /// `pion.lock`; both files are restored when resolution fails.
@@ -25356,12 +25440,15 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   let mut subdir = ""
   let mut registry = ""
   let mut registry_set = false
+  let mut dev = false
   let mut i = 2
   while i < args.length() {
     let a = args[i]
     let has_val = i + 1 < args.length()
     if a == "--json" {
       as_json = true
+    } else if a == "--dev" {
+      dev = true
     } else if a == "--path" && has_val {
       path = args[i + 1]
       i = i + 1
@@ -25399,7 +25486,7 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
     return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "--registry needs a non-empty URL or path")
   }
   if name.length() == 0 {
-    return drv_cmd_fail(world, as_json, "usage: pionc add [--json] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]")
+    return drv_cmd_fail(world, as_json, "usage: pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]")
   }
   if !manifest_valid_dep_name(name) {
     return drv_cmd_fail(world, as_json, "invalid package name `" + name + "`")
@@ -25450,6 +25537,26 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   if mf.name == name {
     return drv_cmd_fail(world, as_json, "package `" + name + "` cannot depend on itself")
   }
+  let other_table = if dev { mf.deps } else { mf.dev_deps }
+  let mut oti = 0
+  while oti < other_table.length() {
+    if other_table[oti].name == name {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "`" +
+        name +
+        "` is already in " +
+        (if dev { "[dependencies]" } else { "[dev-dependencies]" }) +
+        " of " +
+        mf_path +
+        "; run `pionc remove " +
+        name +
+        "` first",
+      )
+    }
+    oti = oti + 1
+  }
   let fetched : Map[String, Bool] = Map([])
   let mut source = ""
   let mut location = ""
@@ -25483,7 +25590,11 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
       Ok(d) => d
     }
   }
-  let new_text = manifest_set_dependency(text, dep)
+  let new_text = if dev {
+    manifest_set_dev_dependency(text, dep)
+  } else {
+    manifest_set_dependency(text, dep)
+  }
   match parse_pion_toml(new_text) {
     Err(e) => return drv_cmd_fail(world, as_json, "rewritten pion.toml does not parse: " + e)
     Ok(_) => ()
@@ -25534,13 +25645,14 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
     Ok(v) => v
   }
   let root_canon = drv_canon_dir(world, root_dir)
+  let want_alias = if dev { manifest_dev_dep_alias(name) } else { name }
   let mut found = false
   let mut ni = 0
   while ni < ws.nodes.length() {
     if drv_canon_dir(world, ws.nodes[ni].dir) == root_canon {
       let mut ai = 0
       while ai < ws.nodes[ni].dep_aliases.length() {
-        if ws.nodes[ni].dep_aliases[ai] == name {
+        if ws.nodes[ni].dep_aliases[ai] == want_alias {
           found = true
           break
         }
@@ -25583,6 +25695,8 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
     sb.write_string(json_quote(dep.version))
     sb.write_string(",\"rev\":")
     sb.write_string(json_quote(locked))
+    sb.write_string(",\"dev\":")
+    sb.write_string(if dev { "true" } else { "false" })
     sb.write_string(",\"changed\":")
     sb.write_string(if changed { "true" } else { "false" })
     sb.write_string("}")
@@ -25657,29 +25771,42 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
   } else {
     drv_find_enclosing_workspace(world, root_dir)
   }
+  // `[dependencies]` then `[dev-dependencies]` (a name is in at most one table).
+  let upd_deps : Array[ManifestDep] = []
+  let mut udi = 0
+  while udi < mf.deps.length() {
+    upd_deps.push(mf.deps[udi])
+    udi = udi + 1
+  }
+  let n_upd_prod = upd_deps.length()
+  udi = 0
+  while udi < mf.dev_deps.length() {
+    upd_deps.push(mf.dev_deps[udi])
+    udi = udi + 1
+  }
   let mut target_dep_before : Option[ManifestDep] = None
   let mut target_ws_dep_name = ""
   if pkg.length() > 0 {
     let mut known = false
     let mut di = 0
-    while di < mf.deps.length() {
-      if mf.deps[di].name == pkg {
+    while di < upd_deps.length() {
+      if upd_deps[di].name == pkg {
         known = true
-        let resolved_d = if mf.deps[di].workspace {
+        let resolved_d = if upd_deps[di].workspace {
           match enclosing_ws {
             Some(ws) => {
               let mut wdi = 0
               while wdi < ws.manifest.workspace_deps.length() {
-                if ws.manifest.workspace_deps[wdi].name == mf.deps[di].name {
+                if ws.manifest.workspace_deps[wdi].name == upd_deps[di].name {
                   target_ws_dep_name = ws.manifest.workspace_deps[wdi].name
                   break
                 }
                 wdi = wdi + 1
               }
-              if target_ws_dep_name.length() == 0 && mf.deps[di].package.length() > 0 {
+              if target_ws_dep_name.length() == 0 && upd_deps[di].package.length() > 0 {
                 wdi = 0
                 while wdi < ws.manifest.workspace_deps.length() {
-                  if ws.manifest.workspace_deps[wdi].name == mf.deps[di].package {
+                  if ws.manifest.workspace_deps[wdi].name == upd_deps[di].package {
                     target_ws_dep_name = ws.manifest.workspace_deps[wdi].name
                     break
                   }
@@ -25687,7 +25814,7 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
                 }
               }
               match manifest_resolve_ws_dep(
-                mf.deps[di],
+                upd_deps[di],
                 ws.root_dir,
                 drv_abs_path(world, root_dir),
                 ws.manifest.workspace_deps,
@@ -25706,7 +25833,7 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
               )
           }
         } else {
-          mf.deps[di]
+          upd_deps[di]
         }
         if !manifest_dep_is_git(resolved_d) {
           return drv_cmd_fail(world, as_json, "`" + pkg + "` is a path dependency; nothing to update")
@@ -25754,8 +25881,8 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
   let reg_old_deps : Array[ManifestDep] = []
   let reg_new_deps : Array[ManifestDep] = []
   let mut di = 0
-  while di < mf.deps.length() {
-    let d = mf.deps[di]
+  while di < upd_deps.length() {
+    let d = upd_deps[di]
     if !d.workspace && d.registry.length() > 0 && (pkg.length() == 0 || d.name == pkg) {
       let real_pkg = manifest_dep_pkg_name(d)
       match drv_registry_lookup(world, d.registry, real_pkg, fetched) {
@@ -25774,7 +25901,11 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
             version: nd.version,
             workspace: false,
           }
-          new_text = manifest_set_dependency(new_text, kept_nd)
+          new_text = if di < n_upd_prod {
+            manifest_set_dependency(new_text, kept_nd)
+          } else {
+            manifest_set_dev_dependency(new_text, kept_nd)
+          }
           reg_old_deps.push(d)
           reg_new_deps.push(kept_nd)
           if pkg.length() > 0 && d.name == pkg {
@@ -26125,6 +26256,7 @@ fn drv_collect_check_diags(
         offline,
         "",
         active_target,
+        0,
       ) {
         Err(msg) => return Err(msg)
         Ok(ws) => ws_loads.push(Some(ws))
@@ -28946,7 +29078,7 @@ fn drv_manifest_remove_dependency(text : String, dep_name : String) -> String {
       if str_code_at(clean, 0) == 91 &&
         str_code_at(clean, clean.length() - 1) == 93 {
         section = drv_trim_ws(slice_str(clean, 1, clean.length() - 1))
-      } else if section == "dependencies" {
+      } else if section == "dependencies" || section == "dev-dependencies" {
         let eq = drv_find_substr(clean, "=", 0)
         if eq > 0 && drv_trim_ws(slice_str(clean, 0, eq)) == dep_name {
           skip = true
@@ -29019,6 +29151,13 @@ fn drv_run_remove_cmd(world : World, args : Array[String]) -> Int {
     if mf.deps[di].name == name {
       found = true
       break
+    }
+    di = di + 1
+  }
+  di = 0
+  while !found && di < mf.dev_deps.length() {
+    if mf.dev_deps[di].name == name {
+      found = true
     }
     di = di + 1
   }
@@ -29126,7 +29265,7 @@ fn drv_usage_text() -> String {
   "  pionc extract-lean --out <dir> [--pkg <name>] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
   "  pionc fetch [--locked] [--offline] [--json] [dir]\n" +
-  "  pionc add [--json] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
+  "  pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
   "  pionc remove [--json] <name> [dir]\n" +
   "  pionc update [--json] [pkg] [dir]\n" +
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
