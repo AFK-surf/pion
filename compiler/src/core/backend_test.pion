@@ -25321,3 +25321,112 @@ test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
   assert_true(has_host_dot, "cross-unit dotted local captured external host.fn import")
   assert_true(has_host_dollar, "cross-unit $-named local captured external host$alt import")
 }
+
+///|
+test "xpkg_source_vs_pionstub_ssa_hermeticity" {
+  // Cold CAS loads upstream dependencies from full source while warm CAS loads
+  // preexisting hits from `.pionstub`. Downstream QBE SSA must be 100%
+  // bit-identical across full source, `.pionstub`, and line-shifted full source
+  // (no cross-pkg body peeking in borrow/aliasing/field-write analyses, and no
+  // raw source-vs-stub file/line leakage in cross-pkg panic spans).
+  let ulib_src =
+    #|pub struct Pod2 { x : Int, y : Int }
+    #|pub struct Boxed { tag : Int, label : String }
+    #|pub fn read_pod(p : Pod2) -> Int {
+    #|  let mut a = p.x + p.y
+    #|  let mut i = 0
+    #|  while i < 4 {
+    #|    a = a + (p.x ^ i) + (p.y + i)
+    #|    i = i + 1
+    #|  }
+    #|  a
+    #|}
+    #|pub fn read_view(v : StrView) -> Int {
+    #|  let mut n = v.length()
+    #|  let mut i = 0
+    #|  while i < 4 {
+    #|    n = n + (i * 3 + 1)
+    #|    i = i + 1
+    #|  }
+    #|  n
+    #|}
+    #|pub fn touch_box(b : Boxed) -> Int {
+    #|  let mut s = b.tag + b.label.length()
+    #|  let mut i = 0
+    #|  while i < 4 {
+    #|    s = s + (b.tag ^ i)
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn pure_scalar(x : Int) -> Int {
+    #|  let mut s = x
+    #|  let mut i = 0
+    #|  while i < 4 {
+    #|    s = s * 3 + i
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn generic_check[T](opt : Option[T], arr : Array[Boxed], k : Int) -> T {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < arr.length() {
+    #|    acc = acc + pure_scalar(arr[i].tag + k)
+    #|    i = i + 1
+    #|  }
+    #|  if acc < -1000000 {
+    #|    panic("unreachable")
+    #|  }
+    #|  match opt {
+    #|    Some(v) => v
+    #|    None => panic("missing")
+    #|  }
+    #|}
+  let app_src =
+    #|import "ulib"
+    #|pub fn run_all(items : Array[ulib::Boxed], s : String, k : Int) -> Int {
+    #|  let mut total = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let b = items[i]
+    #|    total = total + ulib::touch_box(b)
+    #|    total = total + ulib::read_pod(ulib::Pod2::{ x: b.tag, y: k })
+    #|    total = total + ulib::read_view(s.as_view())
+    #|    i = i + 1
+    #|  }
+    #|  let picked = ulib::generic_check(Some(total), items, k)
+    #|  picked
+    #|}
+  let u_cr = check_source_files_with_imports("ulib", ["ulib/src/lib.pion"], [ulib_src], [], true)
+  assert_true(u_cr.diagnostics.length() == 0, "u_cr: " + check_result_to_json(u_cr.diagnostics))
+  let u_stub = emit_pion_stub(u_cr.pkg)
+  assert_true(u_stub.length() > 0, "ulib must emit a non-empty .pionstub")
+  let u_stub_cr = check_source_files_with_imports("ulib", ["ulib.pionstub"], [u_stub], [], true)
+  assert_true(u_stub_cr.diagnostics.length() == 0, "u_stub_cr: " + check_result_to_json(u_stub_cr.diagnostics))
+  let shifted_src = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n" + ulib_src
+  let u_shift_cr = check_source_files_with_imports("ulib", ["ulib/src/lib.pion"], [shifted_src], [], true)
+  assert_true(u_shift_cr.diagnostics.length() == 0, "u_shift_cr: " + check_result_to_json(u_shift_cr.diagnostics))
+
+  let imp_src = ImportedPkg::{ name: "ulib", tc: u_cr.tc }
+  let imp_stub = ImportedPkg::{ name: "ulib", tc: u_stub_cr.tc }
+  let imp_shift = ImportedPkg::{ name: "ulib", tc: u_shift_cr.tc }
+  let a_src = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_src], true)
+  let a_stub = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_stub], true)
+  let a_shift = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_shift], true)
+  assert_true(a_src.diagnostics.length() == 0, "a_src: " + check_result_to_json(a_src.diagnostics))
+  assert_true(a_stub.diagnostics.length() == 0, "a_stub: " + check_result_to_json(a_stub.diagnostics))
+  assert_true(a_shift.diagnostics.length() == 0, "a_shift: " + check_result_to_json(a_shift.diagnostics))
+
+  let ssa_rel_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, true).ssa
+  let ssa_rel_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, true).ssa
+  let ssa_rel_shift = emit_qbe_package_with_tc(a_shift.pkg, a_shift.tc, true).ssa
+  assert_true(ssa_rel_src == ssa_rel_stub, "rel src != stub (" + ssa_rel_src.length().to_string() + " vs " + ssa_rel_stub.length().to_string() + ")")
+  assert_true(ssa_rel_src == ssa_rel_shift, "rel src != shift (" + ssa_rel_src.length().to_string() + " vs " + ssa_rel_shift.length().to_string() + ")")
+
+  let ssa_dbg_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, false).ssa
+  let ssa_dbg_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, false).ssa
+  let ssa_dbg_shift = emit_qbe_package_with_tc(a_shift.pkg, a_shift.tc, false).ssa
+  assert_true(ssa_dbg_src == ssa_dbg_stub, "dbg src != stub (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_stub.length().to_string() + ")")
+  assert_true(ssa_dbg_src == ssa_dbg_shift, "dbg src != shift (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_shift.length().to_string() + ")")
+}

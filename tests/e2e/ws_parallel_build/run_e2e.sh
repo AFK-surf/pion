@@ -1673,6 +1673,144 @@ EOF
     exit 1
   fi
 fi
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock regression): OK"
+
+# Contract D.5: Cold-CAS vs Warm-CAS byte-identical determinism after a dependency-graph edit.
+# Building `base` (app -> ulib, extra) warms `ulib` (.pionstub hit) before building `head`
+# (app -> ulib only); `head` built on the warm CAS must be byte-identical to `head` built on
+# a clean cold CAS (both native and wasm32).
+HERM_WS="$TMP_DIR/ws_hermetic_cas"
+mkdir -p "$HERM_WS/ulib/src" "$HERM_WS/extra/src" "$HERM_WS/app/src"
+cat > "$HERM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["ulib", "extra", "app"]
+EOF
+cat > "$HERM_WS/ulib/pion.toml" <<'EOF'
+[package]
+name = "ulib"
+version = "0.1.0"
+EOF
+cat > "$HERM_WS/ulib/src/lib.pion" <<'EOF'
+pub struct Pod2 { x : Int, y : Int }
+pub struct Boxed { tag : Int, label : String }
+pub fn read_pod(p : Pod2) -> Int {
+  let mut a = p.x + p.y
+  let mut i = 0
+  while i < 4 { a = a + (p.x ^ i); i = i + 1 }
+  a
+}
+pub fn read_view(v : StrView) -> Int {
+  let mut n = v.length()
+  let mut i = 0
+  while i < 4 { n = n + i * 3 + 1; i = i + 1 }
+  n
+}
+pub fn touch_box(b : Boxed) -> Int {
+  let mut s = b.tag + b.label.length()
+  let mut i = 0
+  while i < 4 { s = s + (b.tag ^ i); i = i + 1 }
+  s
+}
+pub fn pure_scalar(x : Int) -> Int {
+  let mut s = x
+  let mut i = 0
+  while i < 4 { s = s * 3 + i; i = i + 1 }
+  s
+}
+pub fn generic_check[T](opt : Option[T], arr : Array[Boxed], k : Int) -> T {
+  let mut i = 0
+  let mut acc = 0
+  while i < arr.length() {
+    acc = acc + pure_scalar(arr[i].tag + k)
+    i = i + 1
+  }
+  if acc < -1000000 { panic("unreachable") }
+  match opt {
+    Some(v) => v
+    None => panic("missing")
+  }
+}
+EOF
+cat > "$HERM_WS/extra/pion.toml" <<'EOF'
+[package]
+name = "extra"
+version = "0.1.0"
+EOF
+cat > "$HERM_WS/extra/src/lib.pion" <<'EOF'
+pub fn unused_dep() -> Int { 7 }
+EOF
+cat > "$HERM_WS/app/src/main.pion" <<'EOF'
+import "ulib"
+pub fn main(world : World) -> Int {
+  let items = [ulib::Boxed::{ tag: 3, label: "ab" }, ulib::Boxed::{ tag: 5, label: "cde" }]
+  let s = "hello_hermetic"
+  let mut total = 0
+  let mut i = 0
+  while i < items.length() {
+    let b = items[i]
+    total = total + ulib::touch_box(b)
+    total = total + ulib::read_pod(ulib::Pod2::{ x: b.tag, y: i })
+    total = total + ulib::read_view(s.as_view())
+    i = i + 1
+  }
+  let res = ulib::generic_check(Some(total), items, 2)
+  io_println(world, res.to_string())
+  0
+}
+EOF
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+EOF
+CAS_HERM_COLD="$TMP_DIR/cas_herm_cold"
+CAS_HERM_WARM="$TMP_DIR/cas_herm_warm"
+mkdir -p "$CAS_HERM_COLD" "$CAS_HERM_WARM"
+PION_CACHE_DIR="$CAS_HERM_COLD" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_cold.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_COLD" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_cold_nat" >/dev/null
+
+# Now warm CAS with `base` (extra present in [dependencies]), then switch back to `head`
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+extra = { path = "../extra" }
+EOF
+PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_base.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_base_nat" >/dev/null
+
+cat > "$HERM_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ulib = { path = "../ulib" }
+EOF
+PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_warm.wasm" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" \
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_warm_nat" >/dev/null
+
+if ! cmp -s "$TMP_DIR/herm_cold.wasm" "$TMP_DIR/herm_warm.wasm"; then
+  echo "FAIL [D.5-xpkg-cas-hermetic-wasm]: warm-CAS wasm32 diverged from cold-CAS wasm32" >&2
+  ls -l "$TMP_DIR/herm_cold.wasm" "$TMP_DIR/herm_warm.wasm" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/herm_cold_nat" "$TMP_DIR/herm_warm_nat"; then
+  echo "FAIL [D.5-xpkg-cas-hermetic-native]: warm-CAS native binary diverged from cold-CAS native binary" >&2
+  ls -l "$TMP_DIR/herm_cold_nat" "$TMP_DIR/herm_warm_nat" >&2
+  exit 1
+fi
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
