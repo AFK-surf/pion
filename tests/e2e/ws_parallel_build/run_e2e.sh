@@ -1729,6 +1729,20 @@ pub fn generic_check[T](opt : Option[T], arr : Array[Boxed], k : Int) -> T {
     None => panic("missing")
   }
 }
+pub fn one_line_int[T](t : T) -> Int { let f = 3; let b = []; b.push(f); b[0] }
+pub fn one_line_dbl[T](t : T) -> Double { let a = []; a.push(5.5); a[0] }
+#verify
+pub fn verify_cdiv[T](t : T, d : Int) -> Int {
+  let mut n = 55
+
+
+
+  n /= d
+  for let mut k = 10; k > 0; k /= d {
+    n = n + k
+  }
+  n
+}
 EOF
 cat > "$HERM_WS/extra/pion.toml" <<'EOF'
 [package]
@@ -1757,8 +1771,14 @@ pub fn main(world : World) -> Int {
     let none_opt : Option[Int] = None
     let _ = ulib::generic_check(none_opt, items, 2)
   }
+  if args.length() > 1 && args[1] == "cdiv" {
+    let _ = ulib::verify_cdiv(total, 0)
+  }
   let res = ulib::generic_check(Some(total), items, 2)
-  io_println(world, res.to_string())
+  let oi = ulib::one_line_int(res)
+  let od = ulib::one_line_dbl(res)
+  let cv = ulib::verify_cdiv(res, 2)
+  io_println(world, (res + oi + (od as Int) + cv).to_string())
   0
 }
 EOF
@@ -1824,15 +1844,28 @@ if ! cmp -s "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app"; then
   ls -l "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app" >&2
   exit 1
 fi
-# Verify cross-package generic panic preserves exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
+# Verify cross-package generic panic & `#verify` compound-assign preserve exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
 WANT_PANIC_LINE=$(grep -n 'panic("missing")' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+WANT_CDIV_LINE=$(grep -n 'n /= d' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
 WANT_DECL_LINE=$(grep -n 'pub fn generic_check' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
 set +e
 D5_COLD_PANIC=$("$TMP_DIR/d5_cold/app" panic 2>&1)
 D5_WARM_PANIC=$("$TMP_DIR/d5_warm/app" panic 2>&1)
+D5_COLD_CDIV=$("$TMP_DIR/d5_cold/app" cdiv 2>&1)
+D5_WARM_CDIV=$("$TMP_DIR/d5_warm/app" cdiv 2>&1)
 set -e
 if [ "$D5_COLD_PANIC" != "$D5_WARM_PANIC" ] || ! printf '%s' "$D5_WARM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
   echo "FAIL [D.5-xpkg-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: cold='$D5_COLD_PANIC' warm='$D5_WARM_PANIC'" >&2
+  exit 1
+fi
+if [ "$D5_COLD_CDIV" != "$D5_WARM_CDIV" ] || ! printf '%s' "$D5_WARM_CDIV" | grep -q "ulib/src/lib.pion:${WANT_CDIV_LINE}:"; then
+  echo "FAIL [D.5-xpkg-cdiv-loc]: expected ulib/src/lib.pion:${WANT_CDIV_LINE}: cold='$D5_COLD_CDIV' warm='$D5_WARM_CDIV'" >&2
+  exit 1
+fi
+D5_COLD_RUN=$("$TMP_DIR/d5_cold/app")
+D5_WARM_RUN=$("$TMP_DIR/d5_warm/app")
+if [ "$D5_COLD_RUN" != "$D5_WARM_RUN" ]; then
+  echo "FAIL [D.5-xpkg-run-parity]: cold='$D5_COLD_RUN' warm='$D5_WARM_RUN'" >&2
   exit 1
 fi
 if command -v node >/dev/null 2>&1; then
@@ -1864,6 +1897,52 @@ D5_SHIFT_PANIC=$("$TMP_DIR/d5_shift_warm/app" panic 2>&1)
 set -e
 if ! cmp -s "$TMP_DIR/d5_shift_cold/app" "$TMP_DIR/d5_shift_warm/app" || ! printf '%s' "$D5_SHIFT_PANIC" | grep -q "ulib/src/lib.pion:${SHIFT_LINE}:"; then
   echo "FAIL [D.5-xpkg-shift-loc]: expected ulib/src/lib.pion:${SHIFT_LINE}: got '$D5_SHIFT_PANIC'" >&2
+  exit 1
+fi
+# Empty-stub generic-only dependency file rename must invalidate downstream CAS
+RENAME_WS="$TMP_DIR/ws_empty_stub_rename"
+mkdir -p "$RENAME_WS/tiny/src" "$RENAME_WS/app/src" "$TMP_DIR/d5_ren_cold" "$TMP_DIR/d5_ren_warm"
+cat > "$RENAME_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["tiny", "app"]
+EOF
+cat > "$RENAME_WS/tiny/pion.toml" <<'EOF'
+[package]
+name = "tiny"
+version = "0.1.0"
+EOF
+cat > "$RENAME_WS/tiny/src/old.pion" <<'EOF'
+pub fn get[T](opt : Option[T]) -> T { match opt { Some(v) => v, None => panic("missing") } }
+EOF
+cat > "$RENAME_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+tiny = { path = "../tiny" }
+EOF
+cat > "$RENAME_WS/app/src/main.pion" <<'EOF'
+import "tiny"
+pub fn main(world : World) -> Int {
+  let _ = world
+  let none_opt : Option[Int] = None
+  tiny::get(none_opt)
+}
+EOF
+CAS_REN_WARM="$TMP_DIR/cas_ren_warm"
+CAS_REN_COLD="$TMP_DIR/cas_ren_cold"
+mkdir -p "$CAS_REN_WARM" "$CAS_REN_COLD"
+PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
+mv "$RENAME_WS/tiny/src/old.pion" "$RENAME_WS/tiny/src/new.pion"
+PION_CACHE_DIR="$CAS_REN_WARM" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_warm/app" >/dev/null
+PION_CACHE_DIR="$CAS_REN_COLD" "$PIONC" build --release --jobs 2 "$RENAME_WS/app" -o "$TMP_DIR/d5_ren_cold/app" >/dev/null
+set +e
+D5_REN_COLD_PANIC=$("$TMP_DIR/d5_ren_cold/app" 2>&1)
+D5_REN_WARM_PANIC=$("$TMP_DIR/d5_ren_warm/app" 2>&1)
+set -e
+if ! cmp -s "$TMP_DIR/d5_ren_cold/app" "$TMP_DIR/d5_ren_warm/app" || [ "$D5_REN_COLD_PANIC" != "$D5_REN_WARM_PANIC" ] || ! printf '%s' "$D5_REN_WARM_PANIC" | grep -q "tiny/src/new.pion:1:"; then
+  echo "FAIL [D.5-empty-stub-rename]: expected tiny/src/new.pion:1: cold='$D5_REN_COLD_PANIC' warm='$D5_REN_WARM_PANIC'" >&2
   exit 1
 fi
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity): OK"

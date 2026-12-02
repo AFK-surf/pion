@@ -109,6 +109,7 @@ pub val struct Token {
 pub struct LexResult {
   tokens : Array[Token]
   diagnostics : Array[Diagnostic]
+  stub_locs : Map[Int64, StubLoc]
 }
 
 ///|
@@ -117,6 +118,7 @@ pub struct LexSpans {
   starts : Array[Int]
   ends : Array[Int]
   diagnostics : Array[Diagnostic]
+  stub_locs : Map[Int64, StubLoc]
 }
 
 ///|
@@ -391,7 +393,11 @@ fn slice_str(s : String, start : Int, end_pos : Int) -> String {
 ///|
 pub fn lex(file : String, source : String) -> LexResult {
   let ls = lex_impl(file, source, false)
-  LexResult::{ tokens: ls.tokens, diagnostics: ls.diagnostics }
+  LexResult::{
+    tokens: ls.tokens,
+    diagnostics: ls.diagnostics,
+    stub_locs: ls.stub_locs,
+  }
 }
 
 ///|
@@ -400,10 +406,12 @@ pub fn lex_with_spans(file : String, source : String) -> LexSpans {
 }
 
 ///|
-fn lex_impl(orig_file : String, source : String, record_spans : Bool) -> LexSpans {
+fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
   let utf8 = host_str_is_utf8()
-  let is_stub = orig_file.ends_with(".pionstub")
-  let mut file = orig_file
+  let is_stub = file.ends_with(".pionstub")
+  let stub_locs : Map[Int64, StubLoc] = Map([])
+  let mut stub_cur_file = ""
+  let mut stub_pending_line = 0
   let len = source.length()
   let est_toks = len / 4 + 16
   let tokens : Array[Token] = Array::with_capacity(est_toks)
@@ -551,14 +559,12 @@ fn lex_impl(orig_file : String, source : String, record_spans : Bool) -> LexSpan
           source.code_unit_at(p2) == 42 &&
           source.code_unit_at(p2 + 1) == 47 {
           p2 = p2 + 2
-          if parsed_line == 0 {
-            file = orig_file
-          } else {
-            line = parsed_line
+          if parsed_line > 0 {
             match parsed_file {
-              Some(pf) => file = pf
+              Some(pf) => stub_cur_file = pf
               None => ()
             }
+            stub_pending_line = parsed_line
           }
           col = col + (p2 - pos)
           pos = p2
@@ -572,6 +578,13 @@ fn lex_impl(orig_file : String, source : String, record_spans : Bool) -> LexSpan
     let start_pos = pos
     let nl = saw_newline
     saw_newline = false
+    if is_stub && stub_pending_line > 0 && stub_cur_file.length() > 0 {
+      stub_locs.set(
+        stub_loc_key(start_line, start_col),
+        StubLoc::{ file: stub_cur_file, line: stub_pending_line },
+      )
+      stub_pending_line = 0
+    }
 
     // Multi-line raw string literal: #|...
     if ch == 35 && pos + 1 < len && source.code_unit_at(pos + 1) == 124 {
@@ -1660,5 +1673,11 @@ fn lex_impl(orig_file : String, source : String, record_spans : Bool) -> LexSpan
     pos,
     pos,
   )
-  LexSpans::{ tokens: tokens, starts: starts, ends: ends, diagnostics: diags }
+  LexSpans::{
+    tokens: tokens,
+    starts: starts,
+    ends: ends,
+    diagnostics: diags,
+    stub_locs: stub_locs,
+  }
 }
