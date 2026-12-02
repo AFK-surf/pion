@@ -241,6 +241,8 @@ pub struct QbeGen {
   fn_wrappers : Array[QbeFnWrapper]
   fn_wrapper_seen : Map[String, Bool]
   fn_val_hdr_seen : Map[String, Bool]
+  clo_freeze_seen : Map[String, String]
+  mut clo_freeze_next_id : Int
   dyn_vtable_seen : Map[String, Bool]
   i32_literal_tables : Array[String]
   mut i32_literal_next_id : Int
@@ -2427,6 +2429,9 @@ fn qbe_scan_expr_canon_unsafe(
       acc.shadowed_locals = base_shad
     }
     EClosure(ps, rty, body, _) => {
+      if !g.target_wasm {
+        acc.local_unsafe = true
+      }
       let outer_prim = acc.prim_arrs
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       acc.fresh_arrs = Map([])
@@ -6742,7 +6747,7 @@ fn qbe_ty_has_sync_or_container(g : QbeGen, ty : Ty, depth : Int) -> Bool {
     return false
   }
   match ty {
-    TMutex(_) | TChannel(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) => true
+    TMutex(_) | TChannel(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TFn(_, _) => true
     TOption(e) => qbe_ty_has_sync_or_container(g, e, depth + 1)
     TResult(a, b) =>
       qbe_ty_has_sync_or_container(g, a, depth + 1) ||
@@ -6751,19 +6756,6 @@ fn qbe_ty_has_sync_or_container(g : QbeGen, ty : Ty, depth : Int) -> Bool {
       let mut i = 0
       while i < elems.length() {
         if qbe_ty_has_sync_or_container(g, elems[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    TFn(ps, r) => {
-      if qbe_ty_has_sync_or_container(g, r, depth + 1) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_ty_has_sync_or_container(g, ps[i], depth + 1) {
           return true
         }
         i = i + 1
@@ -6918,19 +6910,7 @@ fn qbe_type_expr_has_sync_or_container(
       }
       false
     }
-    TyFn(ps, r, _) => {
-      if qbe_type_expr_has_sync_or_container(g, r, depth + 1) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_sync_or_container(g, ps[i], depth + 1) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
+    TyFn(_, _, _) => true
     _ => false
   }
 }
@@ -7058,19 +7038,7 @@ fn qbe_expr_has_sync_or_container(g : QbeGen, depth : Int, e : Expr) -> Bool {
       }
       false
     }
-    EClosure(ps, rty, body, _) => {
-      if qbe_type_expr_has_sync_or_container(g, rty, 0) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_sync_or_container(g, ps[i].ty, 0) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_stmts_have_sync_or_container(g, depth + 1, body)
-    }
+    EClosure(_, _, _, _) => true
   }
 }
 
@@ -28444,6 +28412,8 @@ fn qbe_new_for_target_name(
     fn_wrappers: [],
     fn_wrapper_seen: Map([]),
     fn_val_hdr_seen: Map([]),
+    clo_freeze_seen: Map([]),
+    clo_freeze_next_id: 0,
     dyn_vtable_seen: Map([]),
     i32_literal_tables: [],
     i32_literal_next_id: 0,
@@ -38943,6 +38913,7 @@ fn qbe_emit_closure_obj(
   }
 
   let env_obj = qbe_tmp(g)
+  let mut body_cap_base = 1
   let mut ki = 0
   if cap_locals.length() == 0 && cap_tparams.length() == 0 && !is_spawn {
     let env_sym = "$__pion_clo_env_" +
@@ -38959,13 +38930,36 @@ fn qbe_emit_closure_obj(
     qbe_emit(g, env_obj + " =l add " + env_sym + ", 24")
     g.immortal_regs.set(env_obj, true)
   } else {
-    let n_slots = 1 + cap_locals.length() + cap_tparams.length()
+    let mut has_freeze_cap = false
+    if !g.target_wasm && !is_spawn {
+      let mut fci = 0
+      while fci < cap_locals.length() {
+        let loc = cap_locals[fci]
+        let cty = subst_ty(loc.ty, g.cur_type_subst)
+        if loc.is_cell || qbe_is_obj_ty(g, cty) {
+          has_freeze_cap = true
+          break
+        }
+        match cty {
+          TParam(tn) =>
+            if str_arr_contains(cap_tparams, tn) {
+              has_freeze_cap = true
+              break
+            }
+          _ => ()
+        }
+        fci = fci + 1
+      }
+    }
+    let cap_base = if has_freeze_cap { 2 } else { 1 }
+    body_cap_base = cap_base
+    let n_slots = cap_base + cap_locals.length() + cap_tparams.length()
     let drop_slots : Array[Int] = []
     let mut has_tparam_cap = false
     let mut mi = 0
     while mi < cap_locals.length() {
       if cap_locals[mi].is_cell || qbe_is_obj_ty(g, cap_locals[mi].ty) {
-        drop_slots.push(mi + 1)
+        drop_slots.push(mi + cap_base)
       } else {
         match cap_locals[mi].ty {
           TParam(tn) =>
@@ -38991,7 +38985,7 @@ fn qbe_emit_closure_obj(
       let mut di = 0
       while di < cap_locals.length() {
         let cty = cap_locals[di].ty
-        let off = (di + 1) * 8
+        let off = (di + cap_base) * 8
         if cap_locals[di].is_cell || qbe_is_obj_ty(g, cty) {
           dsb.write_string("    %a" + di.to_string() + " =l add %p, " + off.to_string() + "\n")
           dsb.write_string("    %v" + di.to_string() + " =l loadl %a" + di.to_string() + "\n")
@@ -39009,7 +39003,7 @@ fn qbe_emit_closure_obj(
                 tj = tj + 1
               }
               if found_ti >= 0 {
-                let tp_off = (1 + cap_locals.length() + found_ti) * 8
+                let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
                 dsb.write_string("    %tp_a" + di.to_string() + " =l add %p, " + tp_off.to_string() + "\n")
                 dsb.write_string("    %tp_f" + di.to_string() + " =l loadl %tp_a" + di.to_string() + "\n")
                 dsb.write_string("    %tp_fw" + di.to_string() + " =w cnel %tp_f" + di.to_string() + ", 0\n")
@@ -39032,6 +39026,141 @@ fn qbe_emit_closure_obj(
       dsym
     } else {
       qbe_register_slot_drop(g, drop_slots)
+    }
+    let freeze_sym = if !has_freeze_cap {
+      "0"
+    } else {
+      let fkey_sb = StringBuilder()
+      let fbody_sb = StringBuilder()
+      let mut has_freeze_op = false
+      let mut fi = 0
+      while fi < cap_locals.length() {
+        let loc = cap_locals[fi]
+        let cty = subst_ty(loc.ty, g.cur_type_subst)
+        let off = (fi + cap_base) * 8
+        let fs = fi.to_string()
+        if loc.is_cell {
+          has_freeze_op = true
+          fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
+          fbody_sb.write_string("    %c" + fs + " =l loadl %a" + fs + "\n")
+          fbody_sb.write_string("    call $pion_rc_freeze(l %c" + fs + ")\n")
+          if qbe_is_obj_ty(g, cty) {
+            let child_fz = qbe_ensure_freeze_fn(g, cty)
+            if g.canon_mono_rep_tys.length() > 0 &&
+              child_fz != "$pion_rc_freeze" &&
+              qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
+              panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete closure cell freeze " + child_fz)
+            }
+            fkey_sb.write_string("CO" + off.to_string() + ":" + child_fz + ";")
+            fbody_sb.write_string("    %v" + fs + " =l loadl %c" + fs + "\n")
+            fbody_sb.write_string("    call " + child_fz + "(l %v" + fs + ")\n")
+          } else {
+            let mut found_ti = -1
+            match cty {
+              TParam(tn) => {
+                let mut tj = 0
+                while tj < cap_tparams.length() {
+                  if cap_tparams[tj] == tn {
+                    found_ti = tj
+                    break
+                  }
+                  tj = tj + 1
+                }
+              }
+              _ => ()
+            }
+            if found_ti >= 0 {
+              let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
+              fkey_sb.write_string("CT" + off.to_string() + ":" + tp_off.to_string() + ";")
+              fbody_sb.write_string("    %tp_a" + fs + " =l add %p, " + tp_off.to_string() + "\n")
+              fbody_sb.write_string("    %tp_f" + fs + " =l loadl %tp_a" + fs + "\n")
+              fbody_sb.write_string("    %tp_fw" + fs + " =w cnel %tp_f" + fs + ", 0\n")
+              fbody_sb.write_string("    jnz %tp_fw" + fs + ", @fdo_" + fs + ", @fsk_" + fs + "\n")
+              fbody_sb.write_string("@fdo_" + fs + "\n")
+              fbody_sb.write_string("    %v" + fs + " =l loadl %c" + fs + "\n")
+              fbody_sb.write_string("    call $pion_rc_freeze(l %v" + fs + ")\n")
+              fbody_sb.write_string("    jmp @fsk_" + fs + "\n")
+              fbody_sb.write_string("@fsk_" + fs + "\n")
+            } else {
+              fkey_sb.write_string("CS" + off.to_string() + ";")
+            }
+          }
+        } else if qbe_is_obj_ty(g, cty) {
+          let child_fz = qbe_ensure_freeze_fn(g, cty)
+          if child_fz != "" {
+            if g.canon_mono_rep_tys.length() > 0 &&
+              child_fz != "$pion_rc_freeze" &&
+              qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
+              panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete closure freeze " + child_fz)
+            }
+            has_freeze_op = true
+            fkey_sb.write_string("D" + off.to_string() + ":" + child_fz + ";")
+            fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
+            fbody_sb.write_string("    %v" + fs + " =l loadl %a" + fs + "\n")
+            fbody_sb.write_string("    call " + child_fz + "(l %v" + fs + ")\n")
+          }
+        } else {
+          match cty {
+            TParam(tn) => {
+              let mut found_ti = -1
+              let mut tj = 0
+              while tj < cap_tparams.length() {
+                if cap_tparams[tj] == tn {
+                  found_ti = tj
+                  break
+                }
+                tj = tj + 1
+              }
+              if found_ti >= 0 {
+                has_freeze_op = true
+                let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
+                fkey_sb.write_string("T" + off.to_string() + ":" + tp_off.to_string() + ";")
+                fbody_sb.write_string("    %tp_a" + fs + " =l add %p, " + tp_off.to_string() + "\n")
+                fbody_sb.write_string("    %tp_f" + fs + " =l loadl %tp_a" + fs + "\n")
+                fbody_sb.write_string("    %tp_fw" + fs + " =w cnel %tp_f" + fs + ", 0\n")
+                fbody_sb.write_string("    jnz %tp_fw" + fs + ", @fdo_" + fs + ", @fsk_" + fs + "\n")
+                fbody_sb.write_string("@fdo_" + fs + "\n")
+                fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
+                fbody_sb.write_string("    %v" + fs + " =l loadl %a" + fs + "\n")
+                fbody_sb.write_string("    call $pion_rc_freeze(l %v" + fs + ")\n")
+                fbody_sb.write_string("    jmp @fsk_" + fs + "\n")
+                fbody_sb.write_string("@fsk_" + fs + "\n")
+              }
+            }
+            _ => ()
+          }
+        }
+        fi = fi + 1
+      }
+      if !has_freeze_op {
+        "0"
+      } else {
+        let fkey = fkey_sb.to_string()
+        match g.clo_freeze_seen.get(fkey) {
+          Some(existing) => existing
+          None => {
+            let fz_id = g.clo_freeze_next_id
+            g.clo_freeze_next_id = fz_id + 1
+            let fz_sym = "$pion_freeze_clo_" + fz_id.to_string()
+            if !g.verify_mono_in_progress {
+              g.clo_freeze_seen.set(fkey, fz_sym)
+            }
+            qbe_record_sym_span(
+              g,
+              fz_sym,
+              "freeze(closure#" + fz_id.to_string() + ")",
+              "freeze",
+              sp,
+            )
+            let fsb = StringBuilder()
+            fsb.write_string("function " + fz_sym + "(l %p) {\n@start\n")
+            fsb.write_builder(fbody_sb)
+            fsb.write_string("    ret\n}\n\n")
+            g.extra_fns.push(fsb.to_string())
+            fz_sym
+          }
+        }
+      }
     }
     if g.target_wasm &&
       !is_spawn &&
@@ -39111,12 +39240,29 @@ fn qbe_emit_closure_obj(
         ")",
       )
       qbe_emit(g, "storel " + fn_sym + ", " + env_obj)
+      if has_freeze_cap && freeze_sym != "0" {
+        let pfz = qbe_tmp(g)
+        qbe_emit(g, pfz + " =l add " + env_obj + ", 8")
+        qbe_emit(g, "storel " + freeze_sym + ", " + pfz)
+        let fhp = qbe_tmp(g)
+        let ffl = qbe_tmp(g)
+        let fnfl = qbe_tmp(g)
+        qbe_emit(g, fhp + " =l sub " + env_obj + ", 10")
+        qbe_emit(g, ffl + " =w loaduh " + fhp)
+        qbe_emit(g, fnfl + " =w or " + ffl + ", 16384")
+        qbe_emit(g, "storeh " + fnfl + ", " + fhp)
+      }
       ki = 0
       while ki < cap_locals.length() {
         let loc = cap_locals[ki]
         let v = if loc.is_cell {
           let cell_p = qbe_tmp(g)
           qbe_emit(g, cell_p + " =l loadl " + loc.slot)
+          if is_spawn {
+            qbe_emit(g, "call $pion_rc_freeze(l " + cell_p + ")")
+            let cval = qbe_load_heap_slot(g, cell_p, loc.ty)
+            qbe_emit_deep_freeze(g, qbe_as_l(g, qval(cval, loc.ty)), loc.ty)
+          }
           qbe_emit(g, "call $pion_rc_inc(l " + cell_p + ")")
           cell_p
         } else {
@@ -39128,7 +39274,7 @@ fn qbe_emit_closure_obj(
           qbe_rc_inc(g, lv, loc.ty)
           lv
         }
-        let off = (ki + 1) * 8
+        let off = (ki + cap_base) * 8
         let p = qbe_tmp(g)
         qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
         qbe_emit(g, "storel " + v + ", " + p)
@@ -39136,7 +39282,7 @@ fn qbe_emit_closure_obj(
       }
       tpi = 0
       while tpi < cap_tparams.length() {
-        let off = (1 + cap_locals.length() + tpi) * 8
+        let off = (cap_base + cap_locals.length() + tpi) * 8
         let p = qbe_tmp(g)
         qbe_emit(g, p + " =l add " + env_obj + ", " + off.to_string())
         qbe_emit(g, "storel %tp_" + cap_tparams[tpi] + ", " + p)
@@ -39306,7 +39452,7 @@ fn qbe_emit_closure_obj(
   qbe_scope_push(g)
   tpi = 0
   while tpi < cap_tparams.length() {
-    let off = (1 + cap_locals.length() + tpi) * 8
+    let off = (body_cap_base + cap_locals.length() + tpi) * 8
     let p = qbe_tmp(g)
     qbe_emit(g, p + " =l add %env, " + off.to_string())
     qbe_emit(g, "%tp_" + cap_tparams[tpi] + " =l loadl " + p)
@@ -39315,7 +39461,7 @@ fn qbe_emit_closure_obj(
   ki = 0
   while ki < cap_locals.length() {
     let cap = cap_locals[ki]
-    let off = (ki + 1) * 8
+    let off = (ki + body_cap_base) * 8
     let p = qbe_tmp(g)
     qbe_emit(g, p + " =l add %env, " + off.to_string())
     if cap.is_cell {
@@ -65782,6 +65928,29 @@ fn qbe_emit_stmt(
                   _ => qbe_is_obj_ty(g, loc.ty)
                 }
                 if need_cell_dec {
+                  let rval_l = qbe_as_l(g, qval(rval_reg, loc.ty))
+                  match subst_ty(loc.ty, g.cur_type_subst) {
+                    TParam(tn) =>
+                      if !g.target_wasm && qbe_tp_live(g, tn) {
+                        let hp = qbe_tmp(g)
+                        let tid = qbe_tmp(g)
+                        let fz = qbe_tmp(g)
+                        let l_chk = qbe_lbl(g, "cell_fz_tp")
+                        let l_do = qbe_lbl(g, "cell_fz_do")
+                        let l_sk = qbe_lbl(g, "cell_fz_sk")
+                        qbe_emit(g, hp + " =l sub " + cell_p + ", 24")
+                        qbe_emit(g, tid + " =w loaduw " + hp)
+                        qbe_emit(g, fz + " =w ceqw " + tid + ", 0")
+                        qbe_emit_term(g, "jnz " + fz + ", " + l_chk + ", " + l_sk)
+                        qbe_emit_lbl(g, l_chk)
+                        qbe_emit_jnz_l(g, "%tp_" + tn, l_do, l_sk)
+                        qbe_emit_lbl(g, l_do)
+                        qbe_emit(g, "call $pion_rc_freeze(l " + rval_l + ")")
+                        qbe_emit_term(g, "jmp " + l_sk)
+                        qbe_emit_lbl(g, l_sk)
+                      }
+                    _ => qbe_emit_adopt_if_frozen(g, cell_p, rval_l, loc.ty, false)
+                  }
                   let old = qbe_tmp(g)
                   qbe_emit(g, old + " =l loadl " + cell_p)
                   qbe_store_heap_slot(g, rval_reg, cell_p, loc.ty)
@@ -73395,6 +73564,9 @@ fn qbe_emit_one_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl) -> Unit
   let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
   let cv_reg = qbe_coerce_val(g, cv, cty)
   if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
+    if !g.target_wasm && qbe_ty_needs_deep_freeze(g, cty, 0) {
+      qbe_emit_deep_freeze(g, cv_reg, cty)
+    }
     qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
   }
   qbe_store_heap_slot(

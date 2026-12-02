@@ -5448,6 +5448,81 @@ static void test_w3_rt_refactors(int argc, char **argv) {
     printf("[PASS] w3_rt_refactors (flat-stride reverse, 4B Array[Int] poll merge, 12 KiB exec capture)\n");
 }
 
+static int g_test_clo_freeze_calls = 0;
+
+static void test_clo_freeze_hook(void *clo) {
+    g_test_clo_freeze_calls++;
+    void **slots = (void **)clo;
+    /* Freeze captured child at slot 2 and self-reference at slot 3 (cycle check). */
+    if (slots[2]) pion_rc_freeze(slots[2]);
+    if (slots[3]) pion_rc_freeze(slots[3]);
+}
+
+static void test_clo_freeze_drop(void *clo) {
+    void **slots = (void **)clo;
+    if (slots[2]) pion_rc_dec(slots[2]);
+}
+
+static inline PionHeader *test_clo_hdr(void *p) {
+    return ((PionHeader *)p) - 1;
+}
+
+static void test_closure_freeze_and_immortalize(void) {
+    g_test_clo_freeze_calls = 0;
+    /* 1. Heap closure with PION_FLAG_CLO_FREEZE invokes slot-1 freeze_fn once,
+     *    recursively freezes captured child, and terminates cleanly on self-cycle. */
+    void *child = pion_str_from_cstr("clo_child", 9);
+    void **clo = (void **)pion_alloc(32, PION_TAG_CLOSURE, test_clo_freeze_drop);
+    test_clo_hdr(clo)->flags |= PION_FLAG_CLO_FREEZE;
+    clo[0] = (void *)(uintptr_t)0x1234;
+    clo[1] = (void *)(uintptr_t)test_clo_freeze_hook;
+    clo[2] = child;
+    clo[3] = clo; /* intentional cycle */
+    assert(test_clo_hdr(child)->owner_tid != 0);
+    pion_rc_freeze(clo);
+    assert(g_test_clo_freeze_calls == 1);
+    assert(test_clo_hdr(clo)->owner_tid == 0);
+    assert(test_clo_hdr(child)->owner_tid == 0);
+    /* Second freeze is idempotent and must not re-invoke freeze_fn. */
+    pion_rc_freeze(clo);
+    assert(g_test_clo_freeze_calls == 1);
+    pion_rc_dec(clo);
+
+    /* 2. Heap closure without PION_FLAG_CLO_FREEZE must NOT read slot 1 as a fn ptr. */
+    void **plain = (void **)pion_alloc(16, PION_TAG_CLOSURE, NULL);
+    plain[0] = (void *)(uintptr_t)0x5678;
+    plain[1] = (void *)(uintptr_t)0xdeadbeef; /* non-callable scalar payload */
+    pion_rc_freeze(plain);
+    assert(test_clo_hdr(plain)->owner_tid == 0);
+    assert(g_test_clo_freeze_calls == 1);
+    pion_rc_dec(plain);
+
+    /* 3. pion_rc_immortalize on a PION_FLAG_CLO_FREEZE closure invokes freeze_fn once
+     *    to freeze its captures while marking the closure IMMORTAL. */
+    void *c2 = pion_str_from_cstr("imm_child", 9);
+    void **iclo = (void **)pion_alloc(32, PION_TAG_CLOSURE, test_clo_freeze_drop);
+    test_clo_hdr(iclo)->flags |= PION_FLAG_CLO_FREEZE;
+    iclo[0] = (void *)(uintptr_t)0x1234;
+    iclo[1] = (void *)(uintptr_t)test_clo_freeze_hook;
+    iclo[2] = c2;
+    iclo[3] = iclo;
+    assert(test_clo_hdr(c2)->owner_tid != 0);
+    pion_rc_immortalize(iclo);
+    assert(g_test_clo_freeze_calls == 2);
+    assert((test_clo_hdr(iclo)->flags & PION_FLAG_IMMORTAL) != 0);
+    assert(test_clo_hdr(c2)->owner_tid == 0);
+    /* Re-immortalize and freeze on immortal closure are no-ops. */
+    pion_rc_immortalize(iclo);
+    pion_rc_freeze(iclo);
+    assert(g_test_clo_freeze_calls == 2);
+    /* Clean up iclo's child explicitly for LSan/ASan hygiene (iclo itself is immortal). */
+    pion_rc_dec(c2);
+    test_clo_hdr(iclo)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    iclo[2] = NULL;
+    atomic_store_explicit(&test_clo_hdr(iclo)->shared_rc, 1u, memory_order_relaxed);
+    pion_rc_dec(iclo);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -5488,6 +5563,7 @@ int main(int argc, char **argv) {
     test_p71c_hashdos_bit63_noncollision();
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
+    test_closure_freeze_and_immortalize();
 
     test_st_frozen_slab_recycle();
     test_mt_shared_rc();

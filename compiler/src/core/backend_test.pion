@@ -2900,14 +2900,80 @@ test "p30a_bug14_large_closure_40_slots_drop" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
   // Never emit a negative signed-32-bit slot drop mask symbol.
   assert_true(p18_find_from(ssa, "$pion_drop_slots_-", 0) < 0, ssa)
-  // Must emit an unsigned hex-chunked slot drop function covering slots 1..40
-  // (batched into $pion_rc_dec_mask with bitmask (1 << 41) - 2 = 2199023255550).
+  // Must emit an unsigned hex-chunked slot drop function covering slots 2..41
+  // (slot 0 = fn_ptr, slot 1 = freeze_fn; batched into $pion_rc_dec_mask with
+  // bitmask (1 << 42) - 4 = 4398046511100).
   let drop_pos = p18_find_from(ssa, "function $pion_drop_slots_x_", 0)
   assert_true(drop_pos >= 0, ssa)
   let drop_end = p18_find_from(ssa, "\n}", drop_pos)
   assert_true(drop_end > drop_pos, ssa)
-  let mask40 = p18_find_from(ssa, "call $pion_rc_dec_mask(l %p, l 2199023255550)", drop_pos)
+  let mask40 = p18_find_from(ssa, "call $pion_rc_dec_mask(l %p, l 4398046511100)", drop_pos)
   assert_true(mask40 > drop_pos && mask40 < drop_end, ssa)
+}
+
+///|
+test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
+  let src =
+    #|struct Box { s : String }
+    #|pub fn make_rc_clo_a(a : String, b : Box) -> () -> String {
+    #|  fn() -> String { a + b.s }
+    #|}
+    #|pub fn make_rc_clo_b(x : String, y : Box) -> () -> String {
+    #|  fn() -> String { x + y.s }
+    #|}
+    #|pub fn make_scalar_clo(n : Int) -> (Int) -> Int {
+    #|  fn(x : Int) -> Int { x + n }
+    #|}
+    #|pub fn make_mut_cell_clo(init : String) -> (String) -> String {
+    #|  let mut cur = init
+    #|  fn(next : String) -> String {
+    #|    let prev = cur
+    #|    cur = next
+    #|    prev
+    #|  }
+    #|}
+    #|pub fn make_generic_clo[T](x : T) -> () -> T {
+    #|  fn() -> T { x }
+    #|}
+    #|pub fn call_generic(b : Box) -> () -> Box {
+    #|  make_generic_clo(b)
+    #|}
+    #|let TOP_BOX : Box = Box::{ s: "top_" + (1 + 2).to_string() }
+    #|pub fn read_top() -> String { TOP_BOX.s }
+  let cr = check_source_files_full("p141_clo_fz", ["p141_clo_fz.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  // Native RC-capturing closures allocate (2 + N)*8 bytes, store freeze_fn at +8,
+  // set PION_FLAG_CLO_FREEZE (16384), and deduplicate identical freeze helpers.
+  assert_true(nat_ssa.contains("function $pion_freeze_clo_0(l %p)"), nat_ssa)
+  assert_true(nat_ssa.contains("Box(l "), nat_ssa)
+  assert_true(nat_ssa.contains("or %t"), nat_ssa)
+  assert_true(nat_ssa.contains(", 16384"), nat_ssa)
+  // make_rc_clo_a and make_rc_clo_b share the exact same freeze helper (deduped).
+  assert_eq(p30b_count_in_range(nat_ssa, "storel $pion_freeze_clo_0,", 0, nat_ssa.length()), 2)
+  // Scalar-only closure has no PION_FLAG_CLO_FREEZE and allocates 16 bytes (fn_ptr + n).
+  let sc_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_scalar_clo(", 0)
+  let sc_end = p18_find_from(nat_ssa, "\n}", sc_pos)
+  assert_true(sc_pos >= 0 && sc_end > sc_pos, nat_ssa)
+  let sc_body = slice_str(nat_ssa, sc_pos, sc_end)
+  assert_true(sc_body.contains("call $pion_alloc_uninit(w 16, w 6, l 0)"), sc_body)
+  assert_true(!sc_body.contains(", 16384"), sc_body)
+  // Generic closure for Box (deep-freeze struct) must emit concrete Box freeze (not canonicalized).
+  let gc_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_generic_clo__mono_", 0)
+  assert_true(gc_pos >= 0, nat_ssa)
+  assert_true(!nat_ssa.contains("make_generic_clo__mono__Z"), nat_ssa)
+  // Module-level const struct with String field deep-freezes before immortalize.
+  let init_pos = p18_find_from(nat_ssa, "function $pion_init_consts__body()", 0)
+  let init_end = p18_find_from(nat_ssa, "\n}", init_pos)
+  assert_true(init_pos >= 0 && init_end > init_pos, nat_ssa)
+  let init_body = slice_str(nat_ssa, init_pos, init_end)
+  let fz_in_init = p18_find_from(init_body, "call $pion_freeze_", 0)
+  let imm_in_init = p18_find_from(init_body, "call $pion_rc_immortalize(", 0)
+  assert_true(fz_in_init >= 0 && imm_in_init > fz_in_init, init_body)
+  // Wasm32 single-threaded closures never emit $pion_freeze_clo_ or 16384 flag.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("$pion_freeze_clo_"), wasm_ssa)
+  assert_true(!wasm_ssa.contains(", 16384"), wasm_ssa)
 }
 
 ///|

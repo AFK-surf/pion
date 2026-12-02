@@ -1118,6 +1118,8 @@ PION_NOINLINE void pion_rc_freeze(void *obj) {
         pion_map_foreach_obj((PionMap *)obj, pion_rc_freeze);
     } else if (hdr->type_tag == PION_TAG_ARRAY) {
         pion_arr_foreach_obj((PionArray *)obj, pion_rc_freeze);
+    } else if (hdr->flags & PION_FLAG_CLO_FREEZE) {
+        ((PionDropFn *)obj)[1](obj);
     }
 }
 
@@ -1132,6 +1134,8 @@ PION_MINSIZE void pion_rc_immortalize(void *obj) {
         pion_arr_foreach_obj((PionArray *)obj, pion_rc_immortalize);
     } else if (hdr->type_tag == PION_TAG_MAP) {
         pion_map_foreach_obj((PionMap *)obj, pion_rc_immortalize);
+    } else if (hdr->flags & PION_FLAG_CLO_FREEZE) {
+        ((PionDropFn *)obj)[1](obj);
     }
 }
 
