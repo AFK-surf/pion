@@ -353,11 +353,12 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 # handshakes; all are joined before the benchmarks.
 bg_start "$TMP_DIR/p98.log" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 P98_PID="$BG_PID"
+mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
-  bg_start "$TMP_DIR/p120.log" env PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
+  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 else
-  bg_start "$TMP_DIR/p120.log" \
+  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" \
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 fi
 P120_PID="$BG_PID"

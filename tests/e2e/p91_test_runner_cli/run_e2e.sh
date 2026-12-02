@@ -32,6 +32,10 @@ if [ -n "${PION_SHARD:-}" ]; then
   esac
   case "$SHARD_IDX" in ""|*[!0-9]*|0?*) echo "FAIL: p91 invalid PION_SHARD=$PION_SHARD" >&2; exit 2 ;; esac
   case "$SHARD_CNT" in ""|*[!0-9]*|0*) echo "FAIL: p91 invalid PION_SHARD=$PION_SHARD" >&2; exit 2 ;; esac
+  if [ "${#SHARD_IDX}" -gt 9 ] || [ "${#SHARD_CNT}" -gt 9 ]; then
+    echo "FAIL: p91 out-of-range PION_SHARD=$PION_SHARD (exceeds 9 digits)" >&2
+    exit 2
+  fi
   if [ "$SHARD_CNT" -lt 1 ] || [ "$SHARD_IDX" -ge "$SHARD_CNT" ]; then
     echo "FAIL: p91 out-of-range PION_SHARD=$PION_SHARD (need 0 <= i < N, N >= 1)" >&2
     exit 2
