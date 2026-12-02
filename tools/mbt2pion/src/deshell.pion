@@ -24,8 +24,9 @@
 ///| Every argument is evaluated exactly once and in the same order as before, and every panic message is
 ///| byte-identical to the helper's. A call is left as it was when its shape is not exactly the one above (labelled
 ///| or extra arguments, explicit type arguments, a function value without a call, a call inside an interpolated
-///| string), when an `assert_*` call is not a whole statement, or when the package could bind `panic` to anything
-///| but the builtin (`fn panic`, a `panic` binding or import). `Ref`/`ref_new` are not identities (a `Ref` carries
+///| string, `x |> f(..)`), when the `loc` of `fail`/`assert_*` is not a plain string literal (its evaluation order
+///| and count would change), when an `assert_*` call is not a whole statement, or when the package could bind
+///| `panic` to anything but the builtin (`fn panic`, a `panic` binding or import). `Ref`/`ref_new` are not identities (a `Ref` carries
 ///| a `physical_equal` id) and are never touched.
 
 ///| Shared read-only state of one file's rewrite.
@@ -148,7 +149,7 @@ fn ds_call_args(toks : Array[Token], open : Int, close : Int) -> Option[Array[(I
         }
       } else {
         if toks[s].kind == TokenKind::Ident && s + 1 < k &&
-        (toks[s + 1].kind == TokenKind::Eq || toks[s + 1].kind == TokenKind::Tilde) {
+        (toks[s + 1].kind == TokenKind::Eq || toks[s + 1].kind == TokenKind::Tilde || toks[s + 1].kind == TokenKind::QuestionEq) {
           return None
         }
         args.push((s, k))
@@ -227,24 +228,41 @@ fn ds_plain_literal_body(toks : Array[Token], s : Int, e : Int) -> Option[String
   Some(raw.slice(1, raw.length() - 1))
 }
 
-///| A string expression equal to `prefix + <loc> + suffix` where `<loc>` is the argument `[s, e)`.
-fn ds_loc_message(st : DeshellFile, prefix : String, s : Int, e : Int, suffix : String) -> String {
-  match ds_plain_literal_body(st.tokens, s, e) {
-    Some(body) => "\"" + prefix + body + suffix + "\""
-    None => "\"" + prefix + "\" + " + ds_operand(st, s, e) + " + \"" + suffix + "\""
-  }
-}
-
 ///| True iff the call `[i, close]` is a whole statement: it starts a statement (after `{`, `;`, `=>` or a line
 ///| break) and ends one (before `}`, `;` or a line break).
 fn ds_is_statement(toks : Array[Token], i : Int, close : Int) -> Bool {
-  let starts = i == 0 || toks[i].newline_before || toks[i - 1].kind == TokenKind::LBrace ||
-  toks[i - 1].kind == TokenKind::Semi || toks[i - 1].kind == TokenKind::FatArrow
+  let starts = i == 0 || toks[i - 1].kind == TokenKind::LBrace || toks[i - 1].kind == TokenKind::Semi ||
+  toks[i - 1].kind == TokenKind::FatArrow || (toks[i].newline_before && ds_ends_expr(toks[i - 1]))
   if !starts {
     return false
   }
-  let nk = toks[close + 1].kind
-  nk == TokenKind::RBrace || nk == TokenKind::Semi || nk == TokenKind::Eof || toks[close + 1].newline_before
+  let n = toks[close + 1]
+  n.kind == TokenKind::RBrace || n.kind == TokenKind::Semi || n.kind == TokenKind::Eof ||
+  (n.newline_before && ds_starts_statement(n))
+}
+
+///| True iff `t` can end a complete expression, so a line break after it ends the statement (not `=`, an operator,
+///| an opening delimiter, `,`, `|>`, `.`, `::` or a keyword such as `return`/`else`).
+fn ds_ends_expr(t : Token) -> Bool {
+  let k = t.kind
+  k == TokenKind::RBrace || k == TokenKind::RParen || k == TokenKind::RBracket || k == TokenKind::Ident ||
+  k == TokenKind::UpperIdent || k == TokenKind::StringLit || k == TokenKind::InterpString ||
+  k == TokenKind::RawMultiline || k == TokenKind::InterpMultiline || k == TokenKind::IntLit ||
+  k == TokenKind::FloatLit || k == TokenKind::CharLit ||
+  (k == TokenKind::Keyword && (t.raw == "true" || t.raw == "false"))
+}
+
+///| True iff `t` can only begin a new statement after a line break (an identifier, a path, a literal or a
+///| statement keyword), never continue the previous expression (`.`, `|>`, `::`, an operator, `(`, `[`, `,`, `)`,
+///| `]` or a keyword such as `else`/`is`/`as`).
+fn ds_starts_statement(t : Token) -> Bool {
+  let k = t.kind
+  if k == TokenKind::Keyword {
+    return t.raw == "let" || t.raw == "if" || t.raw == "match" || t.raw == "for" || t.raw == "while" ||
+    t.raw == "loop" || t.raw == "return" || t.raw == "break" || t.raw == "continue" || t.raw == "guard"
+  }
+  k == TokenKind::Ident || k == TokenKind::UpperIdent || k == TokenKind::StringLit || k == TokenKind::IntLit ||
+  k == TokenKind::FloatLit || k == TokenKind::CharLit
 }
 
 ///| If an A-class call starts at token `i` (inside `[.., hi)`), its closing `)` and the replacement text.
@@ -257,7 +275,8 @@ fn ds_try_call(st : DeshellFile, i : Int, hi : Int) -> Option[(Int, String)] {
   if toks[i + 1].kind != TokenKind::ColonColon {
     return None
   }
-  if i > 0 && (toks[i - 1].kind == TokenKind::Dot || toks[i - 1].kind == TokenKind::ColonColon) {
+  // `x |> f(y)` passes `x` as the first argument: the call's own argument list is not the helper's.
+  if i > 0 && (toks[i - 1].kind == TokenKind::Dot || toks[i - 1].kind == TokenKind::ColonColon || toks[i - 1].kind == TokenKind::PipeGt) {
     return None
   }
   let is_json = toks[i + 2].kind == TokenKind::UpperIdent && toks[i + 2].raw == "MbtJson"
@@ -323,18 +342,23 @@ fn ds_try_call(st : DeshellFile, i : Int, hi : Int) -> Option[(Int, String)] {
   if name == "fail" && argc == 2 {
     let (s0, e0) = args[0]
     let (s1, e1) = args[1]
-    let msg = ds_operand(st, s0, e0)
-    let head = match ds_plain_literal_body(toks, s1, e1) {
-      Some(body) => "\"abort: fail at " + body + ": \""
-      None => "\"abort: fail at \" + " + ds_operand(st, s1, e1) + " + \": \""
+    // Only a plain literal `loc` keeps the helper's evaluation order (`msg` before `loc`) without a temporary.
+    let body = match ds_plain_literal_body(toks, s1, e1) {
+      Some(b) => b
+      None => return None
     }
-    return Some((close, "panic(" + head + " + " + msg + ")"))
+    return Some((close, "panic(\"abort: fail at " + body + ": \" + " + ds_operand(st, s0, e0) + ")"))
   }
   if (name == "assert_true" || name == "assert_false") && argc == 2 && ds_is_statement(toks, i, close) {
     let (s0, e0) = args[0]
     let (s1, e1) = args[1]
     let want = if name == "assert_true" { "true" } else { "false" }
-    let msg = ds_loc_message(st, "assertion failed at ", s1, e1, ": expected " + want)
+    // Only a plain literal `loc` is safe to evaluate lazily (the helper evaluates it even when `c` holds).
+    let body = match ds_plain_literal_body(toks, s1, e1) {
+      Some(b) => b
+      None => return None
+    }
+    let msg = "\"assertion failed at " + body + ": expected " + want + "\""
     let cond = if name == "assert_true" {
       "!(" + ds_rewrite(st, s0, e0) + ")"
     } else {
