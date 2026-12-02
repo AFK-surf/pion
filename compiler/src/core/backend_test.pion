@@ -25087,3 +25087,109 @@ test "wasm32_static_consts_pure_dce_freeze_elision_and_packed_strings" {
   assert_true(!has_ascii("DEAD_PURE_STRUCT_SENTINEL_8822"), "dead pure const leaked into wasm")
   assert_true(has_ascii("LIVE_LIT"), "live literal missing from wasm")
 }
+
+///|
+test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
+  // Exercises all streaming Wasm32 pipeline phases on a multi-unit module:
+  // 1) multi-round transitive identical-function dedup (`leaf_a`/`leaf_b` -> `mid_a`/`mid_b`),
+  // 2) nested-loop outlining (`outer_nested`) with hot-loop callee protection (`hot_callee`),
+  // 3) slot-drop mask extraction & dead-icp stripping,
+  // 4) exact determinism across raw and `--wasm-names` emission.
+  let unit_a =
+    #|function w $leaf_a(w %x) {
+    #|@start
+    #|  %r =w add %x, 7
+    #|  ret %r
+    #|}
+    #|function w $leaf_b(w %y) {
+    #|@start
+    #|  %r =w add %y, 7
+    #|  ret %r
+    #|}
+    #|function w $mid_a(w %x) {
+    #|@start
+    #|  %r =w call $leaf_a(w %x)
+    #|  ret %r
+    #|}
+    #|function w $mid_b(w %x) {
+    #|@start
+    #|  %r =w call $leaf_b(w %x)
+    #|  ret %r
+    #|}
+    #|function w $hot_callee(w %x) {
+    #|@start
+    #|  %r =w mul %x, 3
+    #|  ret %r
+    #|}
+    #|export function w $main() {
+    #|@start
+    #|  %s =l alloc4 4
+    #|  storew 0, %s
+    #|  %i =l alloc4 4
+    #|  storew 0, %i
+    #|  jmp @outer
+    #|@outer
+    #|  %iv =w loadw %i
+    #|  %oc =w csltw %iv, 4
+    #|  jnz %oc, @obody, @oend
+    #|@obody
+    #|  %j =l alloc4 4
+    #|  storew 0, %j
+    #|  jmp @inner
+    #|@inner
+    #|  %jv =w loadw %j
+    #|  %ic =w csltw %jv, 4
+    #|  jnz %ic, @ibody, @iend
+    #|@ibody
+    #|  %hc =w call $hot_callee(w %jv)
+    #|  %sv =w loadw %s
+    #|  %ns =w add %sv, %hc
+    #|  storew %ns, %s
+    #|  %nj =w add %jv, 1
+    #|  storew %nj, %j
+    #|  jmp @inner
+    #|@iend
+    #|  %ni =w add %iv, 1
+    #|  storew %ni, %i
+    #|  jmp @outer
+    #|@oend
+    #|  %a =w call $mid_a(w 10)
+    #|  %b =w call $mid_b(w 20)
+    #|  %sv2 =w loadw %s
+    #|  %t1 =w add %a, %b
+    #|  %t2 =w add %t1, %sv2
+    #|  ret %t2
+    #|}
+  let stages : Array[String] = []
+  let w1 = emit_wasm_from_ssa_units_opts([unit_a], false, fn(s : String) -> Unit { stages.push(s) })
+  let w2 = emit_wasm_from_ssa_units_opts([unit_a], false, fn(_s : String) -> Unit { () })
+  let wn = emit_wasm_from_ssa_units_opts([unit_a], true, fn(_s : String) -> Unit { () })
+  assert_true(w1.length() > 32, "wasm output too small")
+  assert_eq(w1.length(), w2.length())
+  let mut bi = 0
+  while bi < w1.length() {
+    assert_eq(w1[bi], w2[bi])
+    bi = bi + 1
+  }
+  assert_true(wn.length() > w1.length(), "expected --wasm-names section to append function names")
+  let has_ascii = fn(bs : Bytes, needle : String) -> Bool {
+    let n = bs.length()
+    let m = needle.length()
+    let mut i = 0
+    while i + m <= n {
+      let mut j = 0
+      while j < m && bs[i + j].to_int() == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+      i = i + 1
+    }
+    false
+  }
+  // `mid_b` must fold into `mid_a` on round 2 after `leaf_b` folds into `leaf_a` on round 1.
+  assert_true(has_ascii(wn, "mid_a"), "canonical mid_a missing")
+  assert_true(!has_ascii(wn, "mid_b"), "duplicate mid_b must be deduped transitively")
+  assert_true(has_ascii(wn, "hot_callee"), "hot_callee missing")
+}
