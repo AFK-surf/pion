@@ -14545,7 +14545,14 @@ fn drv_wasm_opt_cas_tag(world : World, wopt_bin : String) -> String {
   }
   "wopt:" +
   sha256_hex(
-    canon + "\n" + sz.to_string() + "\n" + chg.to_string() + "\n" + ver + "\nocimfs=100",
+    canon +
+    "\n" +
+    sz.to_string() +
+    "\n" +
+    chg.to_string() +
+    "\n" +
+    ver +
+    "\nocimfs=100\nskip=memory-packing",
   )
 }
 
@@ -14571,9 +14578,18 @@ fn drv_build_wasm_targets(
     drv_env_str(world, "PION_CAS_TRACE") == "1"
   let trace_time = drv_env_str(world, "PION_TRACE_WASM_TIME") == "1"
   let t_wasm_start = if trace_time { clock_now_ms(world) } else { 0L }
+  let no_wasm_opt = drv_env_str(world, "PION_NO_WASM_OPT") == "1"
   let wopt_bin = if release {
     match drv_resolve_wasm_opt(world) {
-      Ok(p) => p
+      Ok(p) => {
+        if p == "" && !no_wasm_opt {
+          io_eprintln(
+            world,
+            "warning: --release --target wasm32: wasm-opt not found; emitting unoptimized .wasm (install Binaryen wasm-opt, set PION_WASM_OPT, or set PION_NO_WASM_OPT=1 to silence)",
+          )
+        }
+        p
+      }
       Err(e) => return Err(e)
     }
   } else {
@@ -14964,10 +14980,42 @@ fn drv_write_wasm_out(
 }
 
 ///|
-/// Runs `wasm-opt -Oz` with `--one-caller-inline-max-function-size=100` to cap
-/// unbounded single-caller inlining on large Wasm modules (preventing super-linear
-/// Binaryen LocalGraph/CoalesceLocals peak RAM blowups while preserving `-Oz` size),
-/// falling back cleanly without that flag on ancient Binaryen (< v98) builds.
+fn drv_build_wasm_opt_args(
+  wopt_bin : String,
+  wasm_names : Bool,
+  use_ocimfs : Bool,
+  skip_mem_packing : Bool,
+  tmp_raw : String,
+  tmp_wasm : String,
+) -> Array[String] {
+  let args : Array[String] = [wopt_bin, "-Oz"]
+  if use_ocimfs {
+    args.push("--one-caller-inline-max-function-size=100")
+  }
+  if skip_mem_packing {
+    args.push("--skip-pass=memory-packing")
+  }
+  args.push("--enable-bulk-memory")
+  args.push("--enable-sign-ext")
+  args.push("--enable-mutable-globals")
+  args.push("--enable-nontrapping-float-to-int")
+  if wasm_names {
+    args.push("-g")
+  }
+  args.push(tmp_raw)
+  args.push("-o")
+  args.push(tmp_wasm)
+  args
+}
+
+///|
+/// Runs `wasm-opt -Oz` with `--one-caller-inline-max-function-size=100` (caps
+/// unbounded single-caller inlining on large Wasm modules to prevent Binaryen
+/// LocalGraph/CoalesceLocals peak RAM blowups) and `--skip-pass=memory-packing`
+/// (prevents Binaryen from fragmenting static data on tiny zero runs into tens of
+/// thousands of active segment headers that bloat brotli output; `wasm.pion`
+/// already strips long zero runs and `.bss` tails). Falls back cleanly per-flag
+/// on older Binaryen builds lacking either option.
 fn drv_exec_wasm_opt(
   world : World,
   wopt_bin : String,
@@ -14975,51 +15023,44 @@ fn drv_exec_wasm_opt(
   tmp_raw : String,
   tmp_wasm : String,
 ) -> Result[Unit, String] {
-  let wopt_args : Array[String] = [
+  let wopt_args = drv_build_wasm_opt_args(
     wopt_bin,
-    "-Oz",
-    "--one-caller-inline-max-function-size=100",
-    "--enable-bulk-memory",
-    "--enable-sign-ext",
-    "--enable-mutable-globals",
-    "--enable-nontrapping-float-to-int",
-  ]
-  if wasm_names {
-    wopt_args.push("-g")
-  }
-  wopt_args.push(tmp_raw)
-  wopt_args.push("-o")
-  wopt_args.push(tmp_wasm)
+    wasm_names,
+    true,
+    true,
+    tmp_raw,
+    tmp_wasm,
+  )
   match proc_exec_capture(world, wopt_args) {
     Ok(_) => Ok(())
     Err(e) => {
-      let mut retry_without_ocimfs = e.contains("one-caller-inline-max-function-size")
-      if !retry_without_ocimfs {
-        // Binaryen < v98 writes unknown-option errors to stderr (not captured by
-        // `proc_exec_capture`), whereas `--help` lists supported options on stdout.
+      let mut use_ocimfs = !e.contains("one-caller-inline-max-function-size")
+      let mut skip_mp = !e.contains("skip-pass") && !e.contains("memory-packing")
+      if use_ocimfs || skip_mp {
+        // Older Binaryen builds write unknown-option errors to stderr (not
+        // captured by `proc_exec_capture`), whereas `--help` lists supported
+        // options on stdout.
         match proc_exec_capture(world, [wopt_bin, "--help"]) {
-          Ok(help_txt) =>
-            if !help_txt.contains("one-caller-inline-max-function-size") {
-              retry_without_ocimfs = true
+          Ok(help_txt) => {
+            if use_ocimfs && !help_txt.contains("one-caller-inline-max-function-size") {
+              use_ocimfs = false
             }
+            if skip_mp && !help_txt.contains("skip-pass") {
+              skip_mp = false
+            }
+          }
           Err(_) => ()
         }
       }
-      if retry_without_ocimfs {
-        let fb_args : Array[String] = [
+      if !use_ocimfs || !skip_mp {
+        let fb_args = drv_build_wasm_opt_args(
           wopt_bin,
-          "-Oz",
-          "--enable-bulk-memory",
-          "--enable-sign-ext",
-          "--enable-mutable-globals",
-          "--enable-nontrapping-float-to-int",
-        ]
-        if wasm_names {
-          fb_args.push("-g")
-        }
-        fb_args.push(tmp_raw)
-        fb_args.push("-o")
-        fb_args.push(tmp_wasm)
+          wasm_names,
+          use_ocimfs,
+          skip_mp,
+          tmp_raw,
+          tmp_wasm,
+        )
         match proc_exec_capture(world, fb_args) {
           Ok(_) => Ok(())
           Err(e2) => Err(e2)

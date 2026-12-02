@@ -5958,14 +5958,25 @@ grep -q "good-fallback-v1" "$WOPT_LOG" || {
   exit 1
 }
 # 6b. When only dir + non-exec exist on PATH and no HOME fallback, gracefully degrades to raw with exit 0
-HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2:/usr/bin:/bin" PION_WASM_OPT="" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
-  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_degrade.wasm" "$WOPT_DIR/pkg" >/dev/null 2>&1
+#     and emits an explicit stderr warning (silenced when PION_NO_WASM_OPT=1).
+DEGRADE_ERR=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2:/usr/bin:/bin" PION_WASM_OPT="" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_degrade.wasm" "$WOPT_DIR/pkg" 2>&1 >/dev/null)
+printf '%s' "$DEGRADE_ERR" | grep -q "wasm-opt not found" || {
+  echo "FAIL: missing wasm-opt in --release --target wasm32 did not emit stderr warning: $DEGRADE_ERR" >&2
+  exit 1
+}
+DEGRADE_SILENT=$(HOME="$EMPTY_HOME" PATH="$BAD_DIR1:$BAD_DIR2:/usr/bin:/bin" PION_WASM_OPT="" PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WOPT_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_degrade_silent.wasm" "$WOPT_DIR/pkg" 2>&1 >/dev/null)
+if printf '%s' "$DEGRADE_SILENT" | grep -q "wasm-opt not found"; then
+  echo "FAIL: PION_NO_WASM_OPT=1 still emitted missing wasm-opt warning: $DEGRADE_SILENT" >&2
+  exit 1
+fi
 OUT_DEGRADE=$(node "$PION_WASM_RT" "$WOPT_DIR/out_degrade.wasm")
 [ "$OUT_DEGRADE" = "wopt_probe_ok" ] || {
   echo "FAIL: degraded raw wasm output mismatch: $OUT_DEGRADE" >&2
   exit 1
 }
-echo "  wasm-opt discovery (PION_WASM_OPT fail-closed / dir+noexec skip / PATH / HOME fallback / CAS version key / doctor): OK"
+echo "  wasm-opt discovery (PION_WASM_OPT fail-closed / dir+noexec skip / PATH / HOME fallback / CAS version key / missing-opt warning / doctor): OK"
 
 # 7. Wave 2 PR-E execution regression: cast bit-pattern const folding (-0.0, neg, NaN, subnormal),
 #    non-const cast forwarding, phi jnz/jtbl, nested loop break, forward jump to loop header,
@@ -6620,8 +6631,9 @@ const { pathToFileURL } = require("url");
 ' "$WSZ_WASM" "$WSZ_WASM_NAMES" "$rt_path" "$NAT_OUT"
 done
 
-# Legacy Binaryen (< v98) stderr-only fallback: stub rejects --one-caller-inline-max-function-size
-# on stderr (stdout empty) and omits it from --help; pionc must retry cleanly without the flag.
+# Legacy Binaryen (< v98) stderr-only fallback: stub rejects both
+# --one-caller-inline-max-function-size and --skip-pass on stderr (stdout empty)
+# and omits them from --help; pionc must retry cleanly without either flag.
 LEGACY_WOPT="$WSZ_DIR/legacy-wasm-opt"
 cat > "$LEGACY_WOPT" <<'EOF'
 #!/bin/sh
@@ -6638,7 +6650,7 @@ in=""
 prev=""
 for a in "$@"; do
   case "$a" in
-    --one-caller-inline-max-function-size=*)
+    --one-caller-inline-max-function-size=*|--skip-pass=*)
       echo "Unknown option: $a" >&2
       exit 1
       ;;
@@ -6662,6 +6674,131 @@ const fs = require("fs");
 if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) { process.exit(1); }
 console.log("  wasm_size_opts (legacy stderr-only wasm-opt fallback): OK");
 ' "$WSZ_DIR/app_legacy.wasm"
+
+# Mid-era Binaryen (v98..v116): supports --one-caller-inline-max-function-size
+# but lacks --skip-pass; pionc must preserve ocimfs=100 while dropping only --skip-pass.
+MID_WOPT="$WSZ_DIR/mid-wasm-opt"
+MID_WOPT_ARGS="$WSZ_DIR/mid-wasm-opt.args"
+cat > "$MID_WOPT" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  echo "wasm-opt version 112"
+  exit 0
+fi
+if [ "\${1:-}" = "--help" ]; then
+  echo "wasm-opt options: -Oz --one-caller-inline-max-function-size --enable-bulk-memory"
+  exit 0
+fi
+out=""
+in=""
+prev=""
+for a in "\$@"; do
+  case "\$a" in
+    --skip-pass=*)
+      echo "Unknown option: \$a" >&2
+      exit 1
+      ;;
+  esac
+  if [ "\$prev" = "-o" ]; then
+    out="\$a"
+    prev=""
+  elif [ "\$a" = "-o" ]; then
+    prev="-o"
+  else
+    in="\$a"
+  fi
+done
+printf '%s\n' "\$*" > "$MID_WOPT_ARGS"
+cp "\$in" "\$out"
+EOF
+chmod +x "$MID_WOPT"
+PION_CACHE_DIR="$WSZ_CAS/mid" PION_WASM_OPT="$MID_WOPT" \
+  "$PIONC" build --release --target wasm32 "$WSZ_DIR/ws/packages/app" -o "$WSZ_DIR/app_mid.wasm"
+grep -q -- "--one-caller-inline-max-function-size=100" "$MID_WOPT_ARGS" || {
+  echo "FAIL: mid-era Binaryen fallback dropped --one-caller-inline-max-function-size=100: $(cat "$MID_WOPT_ARGS")" >&2
+  exit 1
+}
+if grep -q -- "--skip-pass=" "$MID_WOPT_ARGS"; then
+  echo "FAIL: mid-era Binaryen fallback kept --skip-pass: $(cat "$MID_WOPT_ARGS")" >&2
+  exit 1
+fi
+# Modern Binaryen: verify --skip-pass=memory-packing is passed AND hot runtime helpers
+# (pion_rc_dec, pion_rc_inc, pion_alloc_uninit) precede user functions in the Wasm function table.
+MOD_WOPT="$WSZ_DIR/modern-wasm-opt"
+MOD_WOPT_ARGS="$WSZ_DIR/modern-wasm-opt.args"
+cat > "$MOD_WOPT" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  echo "wasm-opt version 123"
+  exit 0
+fi
+if [ "\${1:-}" = "--help" ]; then
+  echo "wasm-opt options: -Oz --one-caller-inline-max-function-size --skip-pass --enable-bulk-memory"
+  exit 0
+fi
+out=""
+in=""
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-o" ]; then
+    out="\$a"
+    prev=""
+  elif [ "\$a" = "-o" ]; then
+    prev="-o"
+  else
+    in="\$a"
+  fi
+done
+printf '%s\n' "\$*" > "$MOD_WOPT_ARGS"
+cp "\$in" "\$out"
+EOF
+chmod +x "$MOD_WOPT"
+PION_CACHE_DIR="$WSZ_CAS/modern" PION_WASM_OPT="$MOD_WOPT" \
+  "$PIONC" build --release --target wasm32 --wasm-names "$WSZ_DIR/ws/packages/app" -o "$WSZ_DIR/app_modern.wasm"
+grep -q -- "--skip-pass=memory-packing" "$MOD_WOPT_ARGS" || {
+  echo "FAIL: modern wasm-opt invocation missing --skip-pass=memory-packing: $(cat "$MOD_WOPT_ARGS")" >&2
+  exit 1
+}
+node -e '
+const fs = require("fs");
+const b = fs.readFileSync(process.argv[1]);
+if (!WebAssembly.validate(b)) { console.error("invalid wasm"); process.exit(1); }
+const leb = (p) => { let v = 0, s = 0; while (true) { const x = b[p++]; v |= (x & 127) << s; if (!(x & 128)) return [v, p]; s += 7; } };
+let p = 8, numImp = 0, names = new Map();
+while (p < b.length) {
+  const id = b[p++]; let sz; [sz, p] = leb(p); const end = p + sz;
+  if (id === 2) { [numImp] = leb(p); }
+  else if (id === 0) {
+    let nlen; [nlen, p] = leb(p);
+    const sname = b.subarray(p, p + nlen).toString("utf8"); p += nlen;
+    if (sname === "name") {
+      while (p < end) {
+        const sid = b[p++]; let ssz; [ssz, p] = leb(p); const send = p + ssz;
+        if (sid === 1) {
+          let cnt; [cnt, p] = leb(p);
+          for (let i = 0; i < cnt; i++) {
+            let fi, fl; [fi, p] = leb(p); [fl, p] = leb(p);
+            names.set(b.subarray(p, p + fl).toString("utf8"), fi); p += fl;
+          }
+        }
+        p = send;
+      }
+    }
+  }
+  p = end;
+}
+const rcDec = names.get("pion_rc_dec");
+const rcInc = names.get("pion_rc_inc");
+const allocU = names.get("pion_alloc_uninit");
+const mainFn = names.get("main");
+if (rcDec === undefined || rcInc === undefined || allocU === undefined || mainFn === undefined) {
+  console.error("FAIL: missing expected function names", { rcDec, rcInc, allocU, mainFn }); process.exit(1);
+}
+if (!(rcDec >= numImp && rcDec < mainFn && rcInc < mainFn && allocU < mainFn && rcDec < rcInc && rcInc < allocU)) {
+  console.error("FAIL: hot runtime helpers not placed at front of defined function table", { numImp, rcDec, rcInc, allocU, mainFn }); process.exit(1);
+}
+console.log("  wasm_size_opts (skip memory-packing + mid fallback + hot-first helpers @" + rcDec + "," + rcInc + "," + allocU + " < main@" + mainFn + "): OK");
+' "$WSZ_DIR/app_modern.wasm"
 
 # Long strings (> 256 B) stay unpacked so crossing 7 -> 8 strings never inflates initial memory pages.
 python3 - "$WSZ_DIR" <<'PY'
