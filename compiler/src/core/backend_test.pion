@@ -25325,10 +25325,11 @@ test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
 ///|
 test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   // Cold CAS loads upstream dependencies from full source while warm CAS loads
-  // preexisting hits from `.pionstub`. Downstream QBE SSA must be 100%
-  // bit-identical across full source, `.pionstub`, and line-shifted full source
-  // (no cross-pkg body peeking in borrow/aliasing/field-write analyses, and no
-  // raw source-vs-stub file/line leakage in cross-pkg panic spans).
+  // preexisting hits from `.pionstub`. Downstream QBE SSA and profiler `.syms`
+  // must be 100% bit-identical across full source and `.pionstub` while
+  // preserving exact sanitized upstream source file & line numbers (`SPEC.md:46`),
+  // and shifting lines above a generic fn must update `.pionstub` (invalidating
+  // CAS) and move both source and stub SSA to the new line in lockstep.
   let ulib_src =
     #|pub struct Pod2 { x : Int, y : Int }
     #|pub struct Boxed { tag : Int, label : String }
@@ -25398,35 +25399,55 @@ test "xpkg_source_vs_pionstub_ssa_hermeticity" {
     #|  let picked = ulib::generic_check(Some(total), items, k)
     #|  picked
     #|}
-  let u_cr = check_source_files_with_imports("ulib", ["ulib/src/lib.pion"], [ulib_src], [], true)
+  let u_cr = check_source_files_with_imports("ulib", ["/host/ws/ulib/src/lib.pion"], [ulib_src], [], true)
   assert_true(u_cr.diagnostics.length() == 0, "u_cr: " + check_result_to_json(u_cr.diagnostics))
-  let u_stub = emit_pion_stub(u_cr.pkg)
+  u_cr.tc.pkg_root = "/host/ws/ulib"
+  let u_stub = emit_pion_stub_ex(u_cr.pkg, "/host/ws/ulib", "")
   assert_true(u_stub.length() > 0, "ulib must emit a non-empty .pionstub")
+  assert_true(!str_contains(u_stub, "/host/ws"), "stub must never embed host root: " + u_stub)
   let u_stub_cr = check_source_files_with_imports("ulib", ["ulib.pionstub"], [u_stub], [], true)
   assert_true(u_stub_cr.diagnostics.length() == 0, "u_stub_cr: " + check_result_to_json(u_stub_cr.diagnostics))
-  let shifted_src = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n" + ulib_src
-  let u_shift_cr = check_source_files_with_imports("ulib", ["ulib/src/lib.pion"], [shifted_src], [], true)
+  u_stub_cr.tc.pkg_root = "/host/ws/ulib"
+
+  let shifted_src = "\n\n\n\n\n" + ulib_src
+  let u_shift_cr = check_source_files_with_imports("ulib", ["/host/ws/ulib/src/lib.pion"], [shifted_src], [], true)
   assert_true(u_shift_cr.diagnostics.length() == 0, "u_shift_cr: " + check_result_to_json(u_shift_cr.diagnostics))
+  u_shift_cr.tc.pkg_root = "/host/ws/ulib"
+  let u_shift_stub = emit_pion_stub_ex(u_shift_cr.pkg, "/host/ws/ulib", "")
+  assert_true(u_shift_stub != u_stub, "shifting generic_check lines must change .pionstub to invalidate CAS")
+  let u_shift_stub_cr = check_source_files_with_imports("ulib", ["ulib.pionstub"], [u_shift_stub], [], true)
+  assert_true(u_shift_stub_cr.diagnostics.length() == 0, "u_shift_stub_cr: " + check_result_to_json(u_shift_stub_cr.diagnostics))
+  u_shift_stub_cr.tc.pkg_root = "/host/ws/ulib"
 
   let imp_src = ImportedPkg::{ name: "ulib", tc: u_cr.tc }
   let imp_stub = ImportedPkg::{ name: "ulib", tc: u_stub_cr.tc }
   let imp_shift = ImportedPkg::{ name: "ulib", tc: u_shift_cr.tc }
+  let imp_shift_stub = ImportedPkg::{ name: "ulib", tc: u_shift_stub_cr.tc }
   let a_src = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_src], true)
   let a_stub = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_stub], true)
   let a_shift = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_shift], true)
+  let a_shift_stub = check_source_files_with_imports("app", ["app/src/main.pion"], [app_src], [imp_shift_stub], true)
   assert_true(a_src.diagnostics.length() == 0, "a_src: " + check_result_to_json(a_src.diagnostics))
   assert_true(a_stub.diagnostics.length() == 0, "a_stub: " + check_result_to_json(a_stub.diagnostics))
   assert_true(a_shift.diagnostics.length() == 0, "a_shift: " + check_result_to_json(a_shift.diagnostics))
+  assert_true(a_shift_stub.diagnostics.length() == 0, "a_shift_stub: " + check_result_to_json(a_shift_stub.diagnostics))
 
-  let ssa_rel_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, true).ssa
-  let ssa_rel_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, true).ssa
-  let ssa_rel_shift = emit_qbe_package_with_tc(a_shift.pkg, a_shift.tc, true).ssa
-  assert_true(ssa_rel_src == ssa_rel_stub, "rel src != stub (" + ssa_rel_src.length().to_string() + " vs " + ssa_rel_stub.length().to_string() + ")")
-  assert_true(ssa_rel_src == ssa_rel_shift, "rel src != shift (" + ssa_rel_src.length().to_string() + " vs " + ssa_rel_shift.length().to_string() + ")")
+  let res_rel_src = emit_qbe_package_multi_entry_target_opts_syms(a_src.pkg, a_src.tc, true, false, [], false, "", "main", false, 0, true)
+  let res_rel_stub = emit_qbe_package_multi_entry_target_opts_syms(a_stub.pkg, a_stub.tc, true, false, [], false, "", "main", false, 0, true)
+  assert_true(res_rel_src.ssa == res_rel_stub.ssa, "rel src != stub (" + res_rel_src.ssa.length().to_string() + " vs " + res_rel_stub.ssa.length().to_string() + ")")
+  assert_true(str_contains(res_rel_src.ssa, "\"ulib/src/lib.pion\""), "rel SSA must keep sanitized ulib/src/lib.pion")
+  assert_true(str_contains(res_rel_src.ssa, ", w 51)"), "rel SSA must keep exact panic line 51")
+  assert_true(res_rel_src.syms_sidecar == res_rel_stub.syms_sidecar, "rel syms src != stub:\n" + res_rel_src.syms_sidecar + "\n---\n" + res_rel_stub.syms_sidecar)
+  assert_true(str_contains(res_rel_src.syms_sidecar, "\tulib/src/lib.pion\t39\n"), "syms must record exact sanitized decl loc ulib/src/lib.pion:39: " + res_rel_src.syms_sidecar)
+
+  let res_shift_src = emit_qbe_package_multi_entry_target_opts_syms(a_shift.pkg, a_shift.tc, true, false, [], false, "", "main", false, 0, true)
+  let res_shift_stub = emit_qbe_package_multi_entry_target_opts_syms(a_shift_stub.pkg, a_shift_stub.tc, true, false, [], false, "", "main", false, 0, true)
+  assert_true(res_shift_src.ssa == res_shift_stub.ssa, "shifted rel src != stub")
+  assert_true(str_contains(res_shift_src.ssa, ", w 56)"), "shifted rel SSA must track panic line 56")
+  assert_true(res_shift_src.syms_sidecar == res_shift_stub.syms_sidecar, "shifted syms src != stub")
+  assert_true(str_contains(res_shift_src.syms_sidecar, "\tulib/src/lib.pion\t44\n"), "shifted syms must track decl line 44")
 
   let ssa_dbg_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, false).ssa
   let ssa_dbg_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, false).ssa
-  let ssa_dbg_shift = emit_qbe_package_with_tc(a_shift.pkg, a_shift.tc, false).ssa
   assert_true(ssa_dbg_src == ssa_dbg_stub, "dbg src != stub (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_stub.length().to_string() + ")")
-  assert_true(ssa_dbg_src == ssa_dbg_shift, "dbg src != shift (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_shift.length().to_string() + ")")
 }

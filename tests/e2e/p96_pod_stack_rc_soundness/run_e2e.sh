@@ -572,7 +572,35 @@ done
 cat <<'P5' > "$TMP_DIR/c5/app1/src/main.pion"
 import "dep_views"
 
+struct LocalReader { tag : Int }
+struct LocalKeeper { tag : Int }
+
+fn LocalReader::pick(v : StrView) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < v.length() {
+    acc = acc + v.code_unit_at(i).to_int()
+    i += 1
+  }
+  acc + v.length()
+}
+
+fn LocalKeeper::pick(v : StrView) -> StrView {
+  let mut acc = 0
+  let mut i = 0
+  while i < v.length() {
+    acc = acc + v.code_unit_at(i).to_int()
+    i += 1
+  }
+  if acc < 0 {
+    return "".as_view()
+  }
+  v
+}
+
 fn keep_view(s : String) -> StrView {
+  let _ = LocalReader::pick(s.as_view())
+  let _ = LocalKeeper::pick(s.as_view())
   let _ = dep_views::Reader::pick(s.as_view())
   dep_views::Keeper::pick(s.as_view())
 }
@@ -594,7 +622,35 @@ P5
 cat <<'P5' > "$TMP_DIR/c5/app2/src/main.pion"
 import "dep_views"
 
+struct LocalReader { tag : Int }
+struct LocalKeeper { tag : Int }
+
+fn LocalReader::pick(v : StrView) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < v.length() {
+    acc = acc + v.code_unit_at(i).to_int()
+    i += 1
+  }
+  acc + v.length()
+}
+
+fn LocalKeeper::pick(v : StrView) -> StrView {
+  let mut acc = 0
+  let mut i = 0
+  while i < v.length() {
+    acc = acc + v.code_unit_at(i).to_int()
+    i += 1
+  }
+  if acc < 0 {
+    return "".as_view()
+  }
+  v
+}
+
 fn keep_view(s : String) -> StrView {
+  let _ = LocalKeeper::pick(s.as_view())
+  let _ = LocalReader::pick(s.as_view())
   let v = dep_views::Keeper::pick(s.as_view())
   let _ = dep_views::Reader::pick(s.as_view())
   v
@@ -659,8 +715,12 @@ def trace_origin(fn_body, callee_substr, arg_idx):
             for v in stores.get(loads[cur], ()): work.append(v)
     return "unknown"
 
-assert trace_origin(body, "Keeper__pick", 0) == "heap", "Keeper::pick arg0 MUST trace to heap:\n" + body
-assert trace_origin(body, "Reader__pick", 0) == "stack", "Reader::pick arg0 should trace to stack:\n" + body
+# Same-package disambiguation: LocalReader::pick=stack, LocalKeeper::pick=heap in both orders.
+assert trace_origin(body, "LocalKeeper__pick", 0) == "heap", "LocalKeeper::pick arg0 MUST trace to heap:\n" + body
+assert trace_origin(body, "LocalReader__pick", 0) == "stack", "LocalReader::pick arg0 should trace to stack:\n" + body
+# Cross-package calls are opaque for cold/warm CAS hermeticity: both trace to heap.
+assert trace_origin(body, "_m_Keeper__pick", 0) == "heap", "dep Keeper::pick arg0 MUST trace to heap:\n" + body
+assert trace_origin(body, "_m_Reader__pick", 0) == "heap", "dep Reader::pick arg0 MUST trace to heap for CAS hermeticity:\n" + body
 PY5
   if command -v node >/dev/null 2>&1; then
     PION_CACHE_DIR="$CAS_C5" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/c5_${ORD}.wasm" "$TMP_DIR/c5/app${ORD}"
@@ -668,7 +728,7 @@ PY5
     test "$WASM_C5" = "c5_${ORD}=hello-keeper-123"
   fi
 done
-echo "p96 Case 5 OK (Reader::pick=stack vs Keeper::pick=heap verified by exact arg origin in both orders)"
+echo "p96 Case 5 OK (same-pkg LocalReader=stack/LocalKeeper=heap + cross-pkg hermetic heap verified in both orders)"
 
 # --- Case 6: Cross-package dependency alias collision (`app` `x -> safe_helper`, `bridge` `x -> keep_helper`) ---
 # Verified on BOTH cold build (real source bodies in memory) AND hot CAS rebuild (bridge loaded from `.pionstub` `{ panic() }`).
@@ -803,13 +863,13 @@ PY6
 }
 CAS_C6="$TMP_DIR/cas_c6"
 mkdir -p "$CAS_C6"
-# Cold CAS build (all deps parsed from real source -> recursive alias resolution in `bridge::forward`)
+# Cold CAS build (cross-pkg calls stay conservatively heap for cold/warm CAS hermeticity)
 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C6" "$PIONC" build --release -o "$TMP_DIR/c6_cold" "$TMP_DIR/c6/app"
 OUT_C6_COLD=$("$TMP_DIR/c6_cold")
 echo "p96 Case 6 cold CAS -> $OUT_C6_COLD"
 test "$OUT_C6_COLD" = "c6=alias-bridge-999"
 C6_COLD_SSA=$(ls -t $(grep -l "fn_run_fwd(" "$CAS_C6"/ssa/*.ssa) | head -n 1)
-check_c6_ssa "$C6_COLD_SSA" "cold-source" "stack"
+check_c6_ssa "$C6_COLD_SSA" "cold-source" "heap"
 # Verify both bridge's and safe_helper's `.pionstub` files exist with `{ panic() }` placeholders
 BRIDGE_STUB=$(grep -l "pub fn forward(v : StrView)" "$CAS_C6"/sig/*.pionstub | head -n 1)
 test -n "$BRIDGE_STUB"
@@ -817,7 +877,7 @@ grep -q "panic()" "$BRIDGE_STUB"
 SAFE_STUB=$(grep -l "pub fn inspect(v : StrView) -> Int" "$CAS_C6"/sig/*.pionstub | head -n 1)
 test -n "$SAFE_STUB"
 grep -q "panic()" "$SAFE_STUB"
-# Hot CAS rebuild (app re-emits against cached `.pionstub`s: both `bridge::forward` & stubbed `safe_helper::inspect` must be heap)
+# Hot CAS rebuild (app re-emits against cached `.pionstub`s: matches cold CAS byte-for-byte!)
 printf '// hot rebuild\n' >> "$TMP_DIR/c6/app/src/main.pion"
 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C6" "$PIONC" build --release -o "$TMP_DIR/c6_hot" "$TMP_DIR/c6/app"
 OUT_C6_HOT=$("$TMP_DIR/c6_hot")
@@ -826,12 +886,13 @@ test "$OUT_C6_HOT" = "c6=alias-bridge-999"
 C6_HOT_SSA=$(ls -t $(grep -l "fn_run_fwd(" "$CAS_C6"/ssa/*.ssa) | head -n 1)
 test "$C6_HOT_SSA" != "$C6_COLD_SSA"
 check_c6_ssa "$C6_HOT_SSA" "hot-stub" "heap"
+cmp -s "$C6_COLD_SSA" "$C6_HOT_SSA" || { echo "FAIL: Case 6 cold SSA != hot SSA"; exit 1; }
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$CAS_C6" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/c6.wasm" "$TMP_DIR/c6/app"
   WASM_C6=$(node "$WASM_RT" "$TMP_DIR/c6.wasm")
   test "$WASM_C6" = "c6=alias-bridge-999"
 fi
-echo "p96 Case 6 OK (cold real-source stack/heap + hot stub conservative heap verified by exact arg origin)"
+echo "p96 Case 6 OK (cold & hot CAS hermetic conservative heap + identical SSA verified)"
 
 # --- Case 7: Enum variant constructor vs same-name static method, local enum == import alias, AND Option/Result == import alias ---
 mkdir -p "$TMP_DIR/c7/dep/src" "$TMP_DIR/c7/shadow_dep/src" "$TMP_DIR/c7/opt_shadow/src" "$TMP_DIR/c7/res_shadow/src" "$TMP_DIR/c7/app/src"
@@ -1000,6 +1061,15 @@ pub fn check_ext_peek_p(k : Int) -> Int {
   dep_ev::Ev::peek_p(p)
 }
 
+pub fn check_local_peek_v(s : String) -> Int {
+  LocalEv::peek_v(s.as_view())
+}
+
+pub fn check_local_peek_p(k : Int) -> Int {
+  let p = dep_ev::Pod2::{ a: k, b: k * 10 }
+  LocalEv::peek_p(p)
+}
+
 pub fn make_local_v(s : String) -> LocalEv {
   let v = s.as_view()
   LocalEv::WrapV(v)
@@ -1055,6 +1125,8 @@ fn clobber(x : Int) -> Int {
 pub fn main(w : World) -> Int {
   let s = "enum-var-" + "ok"
   let pk = check_ext_peek_p(2)
+  let _ = check_local_peek_v(s)
+  let _ = check_local_peek_p(2)
   let lv = make_local_v(s)
   let lp = make_local_p(3)
   let ev = make_ext_v(s)
@@ -1183,7 +1255,7 @@ assert po_lv == "heap24", f"make_local_v enum payload MUST trace to heap24, got 
 b_ev = fn_b("make_ext_v")
 po_ev, _, pko_ev = trace_enum_payload_and_peek(b_ev, "peek_v")
 assert po_ev == "heap24", f"make_ext_v enum payload MUST trace to heap24, got {po_ev}:\n" + b_ev
-assert pko_ev == "stack", f"make_ext_v dep_ev::Ev::peek_v arg0 should trace to stack, got {pko_ev}:\n" + b_ev
+assert pko_ev == "heap24", f"make_ext_v dep_ev::Ev::peek_v arg0 must trace to heap24 for CAS hermeticity, got {pko_ev}:\n" + b_ev
 
 for fn in ("make_local_p", "make_ext_p", "make_res_p", "make_unqual_ok_p", "make_unqual_err_p"):
     b = fn_b(fn)
@@ -1197,10 +1269,19 @@ for fn in ("make_opt_v", "make_unqual_some_v"):
     _, ro, _ = trace_enum_payload_and_peek(b, None)
     assert ro == "heap24", f"{fn} null-niche Option::Some ret MUST trace to heap24, got {ro}:\n" + b
 
-# Positive POD borrow check in its own isolated unambiguous function (dep_ev::Ev::peek_p)
+# Positive same-package View & POD borrow checks (LocalEv::peek_v / LocalEv::peek_p)
+b_lpv = fn_b("check_local_peek_v")
+_, _, lpv_orig = trace_enum_payload_and_peek(b_lpv, "peek_v")
+assert lpv_orig == "stack", f"check_local_peek_v LocalEv::peek_v arg0 should trace to stack, got {lpv_orig}:\n" + b_lpv
+
+b_lpp = fn_b("check_local_peek_p")
+_, _, lpp_orig = trace_enum_payload_and_peek(b_lpp, "peek_p")
+assert lpp_orig == "stack", f"check_local_peek_p LocalEv::peek_p arg0 should trace to stack, got {lpp_orig}:\n" + b_lpp
+
+# Cross-package dep_ev::Ev::peek_p stays hermetic heap16
 b_pk = fn_b("check_ext_peek_p")
 _, _, pk_orig = trace_enum_payload_and_peek(b_pk, "peek_p")
-assert pk_orig == "stack", f"check_ext_peek_p dep_ev::Ev::peek_p arg0 should trace to stack, got {pk_orig}:\n" + b_pk
+assert pk_orig == "heap16", f"check_ext_peek_p dep_ev::Ev::peek_p arg0 must trace to heap16 for CAS hermeticity, got {pk_orig}:\n" + b_pk
 PY7
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$CAS_C7" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/c7.wasm" "$TMP_DIR/c7/app"

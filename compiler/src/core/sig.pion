@@ -169,12 +169,23 @@ fn format_simple_default_expr(e : Expr) -> Option[String] {
 
 ///|
 fn write_param_sig(sb : StringBuilder, param : Param, spaced_colon : Bool) -> Unit {
-  write_param_sig_ex(sb, param, spaced_colon, false)
+  write_param_sig_loc(sb, stub_loc_disabled(), param, spaced_colon, false)
 }
 
 ///|
 fn write_param_sig_ex(
   sb : StringBuilder,
+  param : Param,
+  spaced_colon : Bool,
+  emit_stub_default : Bool,
+) -> Unit {
+  write_param_sig_loc(sb, stub_loc_disabled(), param, spaced_colon, emit_stub_default)
+}
+
+///|
+fn write_param_sig_loc(
+  sb : StringBuilder,
+  loc : StubLocCtx,
   param : Param,
   spaced_colon : Bool,
   emit_stub_default : Bool,
@@ -208,7 +219,7 @@ fn write_param_sig_ex(
     Some(def) => {
       sb.write_string(" = ")
       if emit_stub_default {
-        stub_write_expr(sb, def)
+        stub_write_expr_loc(sb, loc, def)
       } else {
         match format_simple_default_expr(def) {
           Some(s) => sb.write_string(s)
@@ -9824,7 +9835,63 @@ fn stub_write_pat(sb : StringBuilder, pat : Pattern) -> Unit {
 }
 
 ///|
+struct StubLocCtx {
+  enabled : Bool
+  pkg_name : String
+  pkg_root : String
+  pkg_cwd : String
+  mut cur_file : String
+  mut active : Bool
+}
+
+///|
+fn stub_loc_disabled() -> StubLocCtx {
+  StubLocCtx::{
+    enabled: false,
+    pkg_name: "",
+    pkg_root: "",
+    pkg_cwd: "",
+    cur_file: "",
+    active: false,
+  }
+}
+
+///|
+fn stub_write_loc(sb : StringBuilder, ctx : StubLocCtx, sp : Span) -> Unit {
+  if !ctx.enabled || sp.line <= 0 || sp.file.length() == 0 {
+    return
+  }
+  let san = qbe_sanitize_source_path_raw(sp.file, ctx.pkg_name, ctx.pkg_root, ctx.pkg_cwd, true)
+  if san.length() == 0 {
+    return
+  }
+  sb.write_string("/*@loc ")
+  sb.write_string(sp.line.to_string())
+  if !ctx.active || san != ctx.cur_file {
+    sb.write_string(" ")
+    stub_write_str_lit(sb, san)
+    ctx.cur_file = san
+    ctx.active = true
+  }
+  sb.write_string("*/")
+}
+
+///|
+fn stub_reset_loc(sb : StringBuilder, ctx : StubLocCtx) -> Unit {
+  if ctx.active {
+    sb.write_string("/*@loc 0*/\n")
+    ctx.cur_file = ""
+    ctx.active = false
+  }
+}
+
+///|
 fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
+  stub_write_expr_loc(sb, stub_loc_disabled(), e)
+}
+
+///|
+fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
   match e {
     EInt(s, _) => sb.write_string(s)
     EInt64(s, _) => {
@@ -9873,7 +9940,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
           if i > 0 {
             sb.write_string(", ")
           }
-          stub_write_expr(sb, args[i])
+          stub_write_expr_loc(sb, loc, args[i])
           i = i + 1
         }
         sb.write_string(")")
@@ -9882,34 +9949,37 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
     EUnary(op, inner, _) => {
       sb.write_string("(")
       sb.write_string(op)
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
       sb.write_string(")")
     }
-    EBinary(op, lhs, rhs, _) => {
+    EBinary(op, lhs, rhs, sp) => {
       sb.write_string("(")
-      stub_write_expr(sb, lhs)
+      stub_write_expr_loc(sb, loc, lhs)
       sb.write_string(" ")
+      if op == "/" || op == "%" || op == "<<" || op == ">>" {
+        stub_write_loc(sb, loc, sp)
+      }
       sb.write_string(op)
       sb.write_string(" ")
-      stub_write_expr(sb, rhs)
+      stub_write_expr_loc(sb, loc, rhs)
       sb.write_string(")")
     }
     EAs(inner, ty, _) => {
       sb.write_string("(")
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
       sb.write_string(" as ")
       sb.write_string(type_expr_to_string(ty))
       sb.write_string(")")
     }
     EField(obj, fld, _) => {
-      stub_write_expr(sb, obj)
+      stub_write_expr_loc(sb, loc, obj)
       sb.write_string(".")
       sb.write_string(fld)
     }
     EIndex(obj, idx, _) => {
-      stub_write_expr(sb, obj)
+      stub_write_expr_loc(sb, loc, obj)
       sb.write_string("[")
-      stub_write_expr(sb, idx)
+      stub_write_expr_loc(sb, loc, idx)
       sb.write_string("]")
     }
     EArrayLit(elems, _) => {
@@ -9919,7 +9989,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         if i > 0 {
           sb.write_string(", ")
         }
-        stub_write_expr(sb, elems[i])
+        stub_write_expr_loc(sb, loc, elems[i])
         i = i + 1
       }
       sb.write_string("]")
@@ -9931,7 +10001,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         if i > 0 {
           sb.write_string(", ")
         }
-        stub_write_expr(sb, elems[i])
+        stub_write_expr_loc(sb, loc, elems[i])
         i = i + 1
       }
       sb.write_string(")")
@@ -9943,7 +10013,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
       match spread_opt {
         Some(base) => {
           sb.write_string("..")
-          stub_write_expr(sb, base)
+          stub_write_expr_loc(sb, loc, base)
           need_comma = true
         }
         None => ()
@@ -9956,22 +10026,29 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         need_comma = true
         sb.write_string(fields[i].name)
         sb.write_string(": ")
-        stub_write_expr(sb, fields[i].value)
+        stub_write_expr_loc(sb, loc, fields[i].value)
         i = i + 1
       }
       sb.write_string(" }")
     }
-    ECall(callee, args, _) => {
+    ECall(callee, args, sp) => {
       let need_paren = match callee {
         EIdent(_, _) | EPath(_, _, _) => false
         _ => true
       }
       if need_paren {
         sb.write_string("(")
-        stub_write_expr(sb, callee)
+        stub_write_expr_loc(sb, loc, callee)
         sb.write_string(")")
       } else {
-        stub_write_expr(sb, callee)
+        stub_write_expr_loc(sb, loc, callee)
+      }
+      match callee {
+        EIdent(cname, _) =>
+          if cname == "panic" || cname == "abort" {
+            stub_write_loc(sb, loc, sp)
+          }
+        _ => ()
       }
       sb.write_string("(")
       let mut i = 0
@@ -9979,13 +10056,16 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         if i > 0 {
           sb.write_string(", ")
         }
-        stub_write_expr(sb, args[i])
+        stub_write_expr_loc(sb, loc, args[i])
         i = i + 1
       }
       sb.write_string(")")
     }
-    EMethodCall(recv, mname, args, _) => {
-      stub_write_expr(sb, recv)
+    EMethodCall(recv, mname, args, sp) => {
+      stub_write_expr_loc(sb, loc, recv)
+      if mname == "unwrap" {
+        stub_write_loc(sb, loc, sp)
+      }
       sb.write_string(".")
       sb.write_string(mname)
       sb.write_string("(")
@@ -9994,53 +10074,55 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         if i > 0 {
           sb.write_string(", ")
         }
-        stub_write_expr(sb, args[i])
+        stub_write_expr_loc(sb, loc, args[i])
         i = i + 1
       }
       sb.write_string(")")
     }
     EBlock(stmts, _) => {
       sb.write_string("{\n")
-      stub_write_stmts(sb, stmts)
+      stub_write_stmts_loc(sb, loc, stmts)
       sb.write_string("}")
     }
     EIf(cond, then_stmts, else_opt, _) => {
       sb.write_string("if ")
-      stub_write_expr(sb, cond)
+      stub_write_expr_loc(sb, loc, cond)
       sb.write_string(" {\n")
-      stub_write_stmts(sb, then_stmts)
+      stub_write_stmts_loc(sb, loc, then_stmts)
       sb.write_string("}")
       match else_opt {
         None => ()
         Some(el) => {
           sb.write_string(" else ")
-          stub_write_expr(sb, el)
+          stub_write_expr_loc(sb, loc, el)
         }
       }
     }
     ETry(inner, _) => {
       sb.write_string("(")
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
       sb.write_string(")?")
     }
-    EMatch(scrut, arms, _) => {
+    EMatch(scrut, arms, sp) => {
+      stub_write_loc(sb, loc, sp)
       sb.write_string("match ")
-      stub_write_expr(sb, scrut)
+      stub_write_expr_loc(sb, loc, scrut)
       sb.write_string(" {\n")
       let mut i = 0
       while i < arms.length() {
         let arm = arms[i]
         sb.write_string("  ")
+        stub_write_loc(sb, loc, arm.span)
         stub_write_pat(sb, arm.pat)
         match arm.guard_expr {
           Some(ge) => {
             sb.write_string(" if ")
-            stub_write_expr(sb, ge)
+            stub_write_expr_loc(sb, loc, ge)
           }
           None => ()
         }
         sb.write_string(" => ")
-        stub_write_expr(sb, arm.body)
+        stub_write_expr_loc(sb, loc, arm.body)
         sb.write_string("\n")
         i = i + 1
       }
@@ -10053,24 +10135,25 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
       } else {
         sb.write_string("=")
       }
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
     }
     EMutArg(inner, _) => {
       sb.write_string("mut ")
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
     }
     EMove(inner, _) => {
       sb.write_string("move ")
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
     }
     EIs(inner, pat, _) => {
       sb.write_string("(")
-      stub_write_expr(sb, inner)
+      stub_write_expr_loc(sb, loc, inner)
       sb.write_string(" is ")
       stub_write_pat(sb, pat)
       sb.write_string(")")
     }
-    EClosure(params, ret_ty, body, _) => {
+    EClosure(params, ret_ty, body, sp) => {
+      stub_write_loc(sb, loc, sp)
       sb.write_string("fn(")
       let mut i = 0
       while i < params.length() {
@@ -10099,21 +10182,21 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
         }
       }
       sb.write_string(" {\n")
-      stub_write_stmts(sb, body)
+      stub_write_stmts_loc(sb, loc, body)
       sb.write_string("}")
     }
     EScope(world_e, body_e, _) => {
       sb.write_string("scope(")
-      stub_write_expr(sb, world_e)
+      stub_write_expr_loc(sb, loc, world_e)
       sb.write_string(", ")
-      stub_write_expr(sb, body_e)
+      stub_write_expr_loc(sb, loc, body_e)
       sb.write_string(")")
     }
     ESpawn(scope_e, body_e, _) => {
       sb.write_string("spawn(")
-      stub_write_expr(sb, scope_e)
+      stub_write_expr_loc(sb, loc, scope_e)
       sb.write_string(", ")
-      stub_write_expr(sb, body_e)
+      stub_write_expr_loc(sb, loc, body_e)
       sb.write_string(")")
     }
     EInterp(parts, _) => {
@@ -10124,7 +10207,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
           EString(s, _) => stub_write_str_escaped(sb, s)
           other => {
             sb.write_string("\\{")
-            stub_write_expr(sb, other)
+            stub_write_expr_loc(sb, loc, other)
             sb.write_string("}")
           }
         }
@@ -10136,7 +10219,7 @@ fn stub_write_expr(sb : StringBuilder, e : Expr) -> Unit {
 }
 
 ///|
-fn stub_write_stmt_inline(sb : StringBuilder, st : Stmt) -> Unit {
+fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -> Unit {
   match st {
     SLet(name, is_mut, ty, init, _) => {
       sb.write_string("let ")
@@ -10152,7 +10235,7 @@ fn stub_write_stmt_inline(sb : StringBuilder, st : Stmt) -> Unit {
         }
       }
       sb.write_string(" = ")
-      stub_write_expr(sb, init)
+      stub_write_expr_loc(sb, loc, init)
     }
     SLetTuple(names, ty, init, _) => {
       sb.write_string("let (")
@@ -10173,27 +10256,30 @@ fn stub_write_stmt_inline(sb : StringBuilder, st : Stmt) -> Unit {
         }
       }
       sb.write_string(" = ")
-      stub_write_expr(sb, init)
+      stub_write_expr_loc(sb, loc, init)
     }
     SAssign(lhs, rhs, _) => {
-      stub_write_expr(sb, lhs)
+      stub_write_expr_loc(sb, loc, lhs)
       sb.write_string(" = ")
-      stub_write_expr(sb, rhs)
+      stub_write_expr_loc(sb, loc, rhs)
     }
-    SCompoundAssign(op, lhs, rhs, _) => {
-      stub_write_expr(sb, lhs)
+    SCompoundAssign(op, lhs, rhs, sp) => {
+      stub_write_expr_loc(sb, loc, lhs)
       sb.write_string(" ")
+      if op == "/" || op == "%" || op == "<<" || op == ">>" {
+        stub_write_loc(sb, loc, sp)
+      }
       sb.write_string(op)
       sb.write_string("= ")
-      stub_write_expr(sb, rhs)
+      stub_write_expr_loc(sb, loc, rhs)
     }
-    SExpr(e, _) => stub_write_expr(sb, e)
+    SExpr(e, _) => stub_write_expr_loc(sb, loc, e)
     _ => sb.write_string("panic()")
   }
 }
 
 ///|
-fn stub_write_stmts(sb : StringBuilder, stmts : Array[Stmt]) -> Unit {
+fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt]) -> Unit {
   let mut i = 0
   while i < stmts.length() {
     sb.write_string("  ")
@@ -10212,7 +10298,7 @@ fn stub_write_stmts(sb : StringBuilder, stmts : Array[Stmt]) -> Unit {
           }
         }
         sb.write_string(" = ")
-        stub_write_expr(sb, init)
+        stub_write_expr_loc(sb, loc, init)
       }
       SLetTuple(names, ty, init, _) => {
         sb.write_string("let (")
@@ -10233,26 +10319,30 @@ fn stub_write_stmts(sb : StringBuilder, stmts : Array[Stmt]) -> Unit {
           }
         }
         sb.write_string(" = ")
-        stub_write_expr(sb, init)
+        stub_write_expr_loc(sb, loc, init)
       }
       SAssign(lhs, rhs, _) => {
-        stub_write_expr(sb, lhs)
+        stub_write_expr_loc(sb, loc, lhs)
         sb.write_string(" = ")
-        stub_write_expr(sb, rhs)
+        stub_write_expr_loc(sb, loc, rhs)
       }
-      SCompoundAssign(op, lhs, rhs, _) => {
-        stub_write_expr(sb, lhs)
+      SCompoundAssign(op, lhs, rhs, sp) => {
+        stub_write_expr_loc(sb, loc, lhs)
         sb.write_string(" ")
+        if op == "/" || op == "%" || op == "<<" || op == ">>" {
+          stub_write_loc(sb, loc, sp)
+        }
         sb.write_string(op)
         sb.write_string("= ")
-        stub_write_expr(sb, rhs)
+        stub_write_expr_loc(sb, loc, rhs)
       }
-      SExpr(e, _) => stub_write_expr(sb, e)
-      SGuard(cond, body, _) => {
+      SExpr(e, _) => stub_write_expr_loc(sb, loc, e)
+      SGuard(cond, body, sp) => {
+        stub_write_loc(sb, loc, sp)
         sb.write_string("guard ")
-        stub_write_expr(sb, cond)
+        stub_write_expr_loc(sb, loc, cond)
         sb.write_string(" else {\n")
-        stub_write_stmts(sb, body)
+        stub_write_stmts_loc(sb, loc, body)
         sb.write_string("  }")
       }
       SReturn(opt, _) =>
@@ -10260,41 +10350,41 @@ fn stub_write_stmts(sb : StringBuilder, stmts : Array[Stmt]) -> Unit {
           None => sb.write_string("return")
           Some(e) => {
             sb.write_string("return ")
-            stub_write_expr(sb, e)
+            stub_write_expr_loc(sb, loc, e)
           }
         }
       SWhile(wcond, wbody, _) => {
         sb.write_string("while ")
-        stub_write_expr(sb, wcond)
+        stub_write_expr_loc(sb, loc, wcond)
         sb.write_string(" {\n")
-        stub_write_stmts(sb, wbody)
+        stub_write_stmts_loc(sb, loc, wbody)
         sb.write_string("  }")
       }
       SBenchLoop(bbody, _) => {
         sb.write_string("bench_loop {\n")
-        stub_write_stmts(sb, bbody)
+        stub_write_stmts_loc(sb, loc, bbody)
         sb.write_string("  }")
       }
       SFor(init_st, cond_e, step_st, fbody, _) => {
         sb.write_string("for ")
-        stub_write_stmt_inline(sb, init_st)
+        stub_write_stmt_inline_loc(sb, loc, init_st)
         sb.write_string("; ")
-        stub_write_expr(sb, cond_e)
+        stub_write_expr_loc(sb, loc, cond_e)
         sb.write_string("; ")
-        stub_write_stmt_inline(sb, step_st)
+        stub_write_stmt_inline_loc(sb, loc, step_st)
         sb.write_string(" {\n")
-        stub_write_stmts(sb, fbody)
+        stub_write_stmts_loc(sb, loc, fbody)
         sb.write_string("  }")
       }
       SForRange(vname, start_e, end_e, inclusive, fbody, _) => {
         sb.write_string("for ")
         sb.write_string(vname)
         sb.write_string(" in ")
-        stub_write_expr(sb, start_e)
+        stub_write_expr_loc(sb, loc, start_e)
         sb.write_string(if inclusive { "..=" } else { "..<" })
-        stub_write_expr(sb, end_e)
+        stub_write_expr_loc(sb, loc, end_e)
         sb.write_string(" {\n")
-        stub_write_stmts(sb, fbody)
+        stub_write_stmts_loc(sb, loc, fbody)
         sb.write_string("  }")
       }
       SForIn(kname, vname, iter_e, fbody, _) => {
@@ -10309,16 +10399,17 @@ fn stub_write_stmts(sb : StringBuilder, stmts : Array[Stmt]) -> Unit {
           sb.write_string(kname)
         }
         sb.write_string(" in ")
-        stub_write_expr(sb, iter_e)
+        stub_write_expr_loc(sb, loc, iter_e)
         sb.write_string(" {\n")
-        stub_write_stmts(sb, fbody)
+        stub_write_stmts_loc(sb, loc, fbody)
         sb.write_string("  }")
       }
-      SDebugAssert(cond_e, msg_e, _) => {
+      SDebugAssert(cond_e, msg_e, sp) => {
+        stub_write_loc(sb, loc, sp)
         sb.write_string("debug_assert(")
-        stub_write_expr(sb, cond_e)
+        stub_write_expr_loc(sb, loc, cond_e)
         sb.write_string(", ")
-        stub_write_expr(sb, msg_e)
+        stub_write_expr_loc(sb, loc, msg_e)
         sb.write_string(")")
       }
       SBreak(_) => sb.write_string("break")
@@ -10662,7 +10753,7 @@ fn stub_collect_reachable_priv_deps(
 /// Emit a minimal parseable `.pion` stub containing only top-level declarations
 /// (structs, enums, const types, and fn signatures with `{ panic() }` bodies).
 pub fn emit_file_stub(f : SourceFile) -> String {
-  emit_file_stub_with_syms(f, None, Map([]), Map([]), false)
+  emit_file_stub_with_syms(f, None, Map([]), Map([]), false, stub_loc_disabled())
 }
 
 ///|
@@ -10672,6 +10763,7 @@ fn emit_file_stub_with_syms(
   keep_priv_fns : Map[String, Bool],
   keep_priv_consts : Map[String, Bool],
   prune_priv : Bool,
+  loc : StubLocCtx,
 ) -> String {
   let sb = StringBuilder()
   let mut di = 0
@@ -10764,6 +10856,17 @@ fn emit_file_stub_with_syms(
         } else if fd.is_verify {
           sb.write_string("#verify\n")
         }
+        let emit_body = fd.type_params.length() > 0 ||
+          keep_priv_fns.contains(stub_fn_key(fd)) ||
+          match xpkg_syms {
+            Some(syms) =>
+              xpkg_fn_is_inlinable(syms, fd) ||
+              xpkg_fn_is_inlinable_priv_leaf(syms, fd)
+            None => false
+          }
+        if emit_body {
+          stub_write_loc(sb, loc, fd.span)
+        }
         if fd.is_pub {
           sb.write_string("pub ")
         }
@@ -10780,26 +10883,19 @@ fn emit_file_stub_with_syms(
           if i > 0 {
             sb.write_string(", ")
           }
-          write_param_sig_ex(sb, fd.params[i], true, true)
+          write_param_sig_loc(sb, loc, fd.params[i], true, true)
           i = i + 1
         }
         sb.write_string(") -> ")
         sb.write_string(type_expr_to_string(fd.ret_ty))
-        let emit_body = fd.type_params.length() > 0 ||
-          keep_priv_fns.contains(stub_fn_key(fd)) ||
-          match xpkg_syms {
-            Some(syms) =>
-              xpkg_fn_is_inlinable(syms, fd) ||
-              xpkg_fn_is_inlinable_priv_leaf(syms, fd)
-            None => false
-          }
         if emit_body {
           sb.write_string(" {\n")
-          stub_write_stmts(sb, fd.body)
+          stub_write_stmts_loc(sb, loc, fd.body)
           sb.write_string("}\n")
         } else {
           sb.write_string(" { panic() }\n")
         }
+        stub_reset_loc(sb, loc)
       }
       DExternFn(ed) => {
         if ed.is_pub {
@@ -10901,7 +10997,12 @@ fn emit_file_stub_with_syms(
           } else if m.is_verify {
             sb.write_string("  #verify\n")
           }
-          sb.write_string("  fn ")
+          let emit_mbody = id.type_params.length() > 0 || m.type_params.length() > 0
+          sb.write_string("  ")
+          if emit_mbody {
+            stub_write_loc(sb, loc, m.span)
+          }
+          sb.write_string("fn ")
           sb.write_string(m.name)
           sb.write_string(format_type_params_with_bounds(m.type_params, m.type_bounds))
           sb.write_string("(")
@@ -10910,18 +11011,19 @@ fn emit_file_stub_with_syms(
             if j > 0 {
               sb.write_string(", ")
             }
-            write_param_sig_ex(sb, m.params[j], true, true)
+            write_param_sig_loc(sb, loc, m.params[j], true, true)
             j = j + 1
           }
           sb.write_string(") -> ")
           sb.write_string(type_expr_to_string(m.ret_ty))
-          if id.type_params.length() > 0 || m.type_params.length() > 0 {
+          if emit_mbody {
             sb.write_string(" {\n")
-            stub_write_stmts(sb, m.body)
+            stub_write_stmts_loc(sb, loc, m.body)
             sb.write_string("  }\n")
           } else {
             sb.write_string(" { panic() }\n")
           }
+          stub_reset_loc(sb, loc)
           i = i + 1
         }
         sb.write_string("}\n")
@@ -10948,8 +11050,9 @@ fn emit_file_stub_with_syms(
           }
         if emit_const_val {
           sb.write_string(" = ")
-          stub_write_expr(sb, cd.value)
+          stub_write_expr_loc(sb, loc, cd.value)
           sb.write_string("\n")
+          stub_reset_loc(sb, loc)
         } else {
           sb.write_string(" = panic()\n")
         }
@@ -11089,6 +11192,15 @@ fn pkg_non_generic_fn_count(pkg : Package) -> Int {
 
 ///|
 pub fn emit_pion_stub(pkg : Package) -> String {
+  emit_pion_stub_ex(pkg, "", "")
+}
+
+///|
+pub fn emit_pion_stub_ex(
+  pkg : Package,
+  pkg_root : String,
+  pkg_cwd : String,
+) -> String {
   // Emit real bodies for generic fns / generic impls and real default-arg
   // expressions while folding non-generic bodies to `{ panic() }`. For tiny
   // generic-only packages (< 4 non-generic fns), stubbing saves nothing over
@@ -11120,9 +11232,17 @@ pub fn emit_pion_stub(pkg : Package) -> String {
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
+  let loc = StubLocCtx::{
+    enabled: true,
+    pkg_name: pkg.name,
+    pkg_root: pkg_root,
+    pkg_cwd: pkg_cwd,
+    cur_file: "",
+    active: false,
+  }
   fi = 0
   while fi < pkg.files.length() {
-    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true))
+    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
     fi = fi + 1
   }
   let stub_txt = sb.to_string()

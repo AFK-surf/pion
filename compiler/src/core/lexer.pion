@@ -400,8 +400,10 @@ pub fn lex_with_spans(file : String, source : String) -> LexSpans {
 }
 
 ///|
-fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
+fn lex_impl(orig_file : String, source : String, record_spans : Bool) -> LexSpans {
   let utf8 = host_str_is_utf8()
+  let is_stub = orig_file.ends_with(".pionstub")
+  let mut file = orig_file
   let len = source.length()
   let est_toks = len / 4 + 16
   let tokens : Array[Token] = Array::with_capacity(est_toks)
@@ -440,6 +442,129 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         col = col + 1
       }
       continue
+    }
+
+    // Stub-only source location directive: `/*@loc <line> ["<file>"]*/`
+    // Preserves sanitized upstream source file/line across `.pionstub` round-trips
+    // without inserting newlines (safe mid-expression) or affecting normal `.pion` files.
+    if is_stub &&
+      ch == 47 &&
+      pos + 7 < len &&
+      source.code_unit_at(pos + 1) == 42 &&
+      lex_eq_at(source, pos, "/*@loc ") {
+      let mut p2 = pos + 7
+      let mut parsed_line = 0
+      let mut saw_digit = false
+      while p2 < len {
+        let dc = source.code_unit_at(p2)
+        if dc >= 48 && dc <= 57 {
+          parsed_line = parsed_line * 10 + (dc - 48)
+          saw_digit = true
+          p2 = p2 + 1
+        } else {
+          break
+        }
+      }
+      if saw_digit {
+        let mut parsed_file : Option[String] = None
+        let mut ok_loc = true
+        if p2 + 1 < len &&
+          source.code_unit_at(p2) == 32 &&
+          source.code_unit_at(p2 + 1) == 34 {
+          p2 = p2 + 2
+          let fsb = StringBuilder()
+          let mut closed_q = false
+          while p2 < len {
+            let fc = source.code_unit_at(p2)
+            if fc == 34 {
+              p2 = p2 + 1
+              closed_q = true
+              break
+            }
+            if fc == 92 && p2 + 1 < len {
+              let nc = source.code_unit_at(p2 + 1)
+              if nc == 34 {
+                fsb.write_byte(b'"')
+                p2 = p2 + 2
+              } else if nc == 92 {
+                fsb.write_byte(b'\\')
+                p2 = p2 + 2
+              } else if nc == 110 {
+                fsb.write_byte(b'\n')
+                p2 = p2 + 2
+              } else if nc == 114 {
+                fsb.write_byte(b'\r')
+                p2 = p2 + 2
+              } else if nc == 116 {
+                fsb.write_byte(b'\t')
+                p2 = p2 + 2
+              } else if nc == 48 {
+                fsb.write_byte(b'\0')
+                p2 = p2 + 2
+              } else if nc == 117 && p2 + 2 < len && source.code_unit_at(p2 + 2) == 123 {
+                let mut uq = p2 + 3
+                let mut uval = 0
+                let mut udig = 0
+                while uq < len && source.code_unit_at(uq) != 125 {
+                  let hc = source.code_unit_at(uq)
+                  let hd = if hc >= 48 && hc <= 57 {
+                    hc - 48
+                  } else if hc >= 97 && hc <= 102 {
+                    hc - 87
+                  } else if hc >= 65 && hc <= 70 {
+                    hc - 55
+                  } else {
+                    -1
+                  }
+                  if hd < 0 {
+                    udig = 0
+                    break
+                  }
+                  uval = uval * 16 + hd
+                  udig = udig + 1
+                  uq = uq + 1
+                }
+                if udig > 0 && uq < len && source.code_unit_at(uq) == 125 {
+                  fsb.write_byte((uval & 255).to_byte())
+                  p2 = uq + 1
+                } else {
+                  ok_loc = false
+                  break
+                }
+              } else {
+                fsb.write_byte(nc.to_byte())
+                p2 = p2 + 2
+              }
+            } else {
+              fsb.write_byte(fc.to_byte())
+              p2 = p2 + 1
+            }
+          }
+          if closed_q && ok_loc {
+            parsed_file = Some(fsb.to_string())
+          } else {
+            ok_loc = false
+          }
+        }
+        if ok_loc &&
+          p2 + 1 < len &&
+          source.code_unit_at(p2) == 42 &&
+          source.code_unit_at(p2 + 1) == 47 {
+          p2 = p2 + 2
+          if parsed_line == 0 {
+            file = orig_file
+          } else {
+            line = parsed_line
+            match parsed_file {
+              Some(pf) => file = pf
+              None => ()
+            }
+          }
+          col = col + (p2 - pos)
+          pos = p2
+          continue
+        }
+      }
     }
 
     let start_line = line

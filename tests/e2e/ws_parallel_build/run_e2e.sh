@@ -1752,6 +1752,11 @@ pub fn main(world : World) -> Int {
     total = total + ulib::read_view(s.as_view())
     i = i + 1
   }
+  let args = args_get(world)
+  if args.length() > 1 && args[1] == "panic" {
+    let none_opt : Option[Int] = None
+    let _ = ulib::generic_check(none_opt, items, 2)
+  }
   let res = ulib::generic_check(Some(total), items, 2)
   io_println(world, res.to_string())
   0
@@ -1767,11 +1772,15 @@ ulib = { path = "../ulib" }
 EOF
 CAS_HERM_COLD="$TMP_DIR/cas_herm_cold"
 CAS_HERM_WARM="$TMP_DIR/cas_herm_warm"
-mkdir -p "$CAS_HERM_COLD" "$CAS_HERM_WARM"
+CAS_PROF_COLD="$TMP_DIR/cas_prof_cold"
+CAS_PROF_WARM="$TMP_DIR/cas_prof_warm"
+mkdir -p "$CAS_HERM_COLD" "$CAS_HERM_WARM" "$CAS_PROF_COLD" "$CAS_PROF_WARM" "$TMP_DIR/d5_cold" "$TMP_DIR/d5_base" "$TMP_DIR/d5_warm" "$TMP_DIR/d5_shift_cold" "$TMP_DIR/d5_shift_warm"
 PION_CACHE_DIR="$CAS_HERM_COLD" PION_NO_WASM_OPT=1 \
-  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_cold.wasm" >/dev/null
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_COLD" \
-  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_cold_nat" >/dev/null
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/app" >/dev/null
+env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_COLD" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/prof_app" >/dev/null
 
 # Now warm CAS with `base` (extra present in [dependencies]), then switch back to `head`
 cat > "$HERM_WS/app/pion.toml" <<'EOF'
@@ -1784,9 +1793,11 @@ ulib = { path = "../ulib" }
 extra = { path = "../extra" }
 EOF
 PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
-  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_base.wasm" >/dev/null
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_WARM" \
-  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_base_nat" >/dev/null
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/app" >/dev/null
+env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/prof_app" >/dev/null
 
 cat > "$HERM_WS/app/pion.toml" <<'EOF'
 [package]
@@ -1797,20 +1808,64 @@ version = "0.1.0"
 ulib = { path = "../ulib" }
 EOF
 PION_CACHE_DIR="$CAS_HERM_WARM" PION_NO_WASM_OPT=1 \
-  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/herm_warm.wasm" >/dev/null
+  "$PIONC" build --release --jobs 2 --target wasm32 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app.wasm" >/dev/null
 PION_CACHE_DIR="$CAS_HERM_WARM" \
-  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/herm_warm_nat" >/dev/null
+  "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/app" >/dev/null
+env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
+  "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_warm/prof_app" >/dev/null
 
-if ! cmp -s "$TMP_DIR/herm_cold.wasm" "$TMP_DIR/herm_warm.wasm"; then
+if ! cmp -s "$TMP_DIR/d5_cold/app.wasm" "$TMP_DIR/d5_warm/app.wasm"; then
   echo "FAIL [D.5-xpkg-cas-hermetic-wasm]: warm-CAS wasm32 diverged from cold-CAS wasm32" >&2
-  ls -l "$TMP_DIR/herm_cold.wasm" "$TMP_DIR/herm_warm.wasm" >&2
+  ls -l "$TMP_DIR/d5_cold/app.wasm" "$TMP_DIR/d5_warm/app.wasm" >&2
   exit 1
 fi
-if ! cmp -s "$TMP_DIR/herm_cold_nat" "$TMP_DIR/herm_warm_nat"; then
+if ! cmp -s "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app"; then
   echo "FAIL [D.5-xpkg-cas-hermetic-native]: warm-CAS native binary diverged from cold-CAS native binary" >&2
-  ls -l "$TMP_DIR/herm_cold_nat" "$TMP_DIR/herm_warm_nat" >&2
+  ls -l "$TMP_DIR/d5_cold/app" "$TMP_DIR/d5_warm/app" >&2
   exit 1
 fi
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity): OK"
+# Verify cross-package generic panic preserves exact sanitized file:line (`SPEC.md:46`) on BOTH cold & warm
+WANT_PANIC_LINE=$(grep -n 'panic("missing")' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+WANT_DECL_LINE=$(grep -n 'pub fn generic_check' "$HERM_WS/ulib/src/lib.pion" | head -n 1 | cut -d: -f1)
+set +e
+D5_COLD_PANIC=$("$TMP_DIR/d5_cold/app" panic 2>&1)
+D5_WARM_PANIC=$("$TMP_DIR/d5_warm/app" panic 2>&1)
+set -e
+if [ "$D5_COLD_PANIC" != "$D5_WARM_PANIC" ] || ! printf '%s' "$D5_WARM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
+  echo "FAIL [D.5-xpkg-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: cold='$D5_COLD_PANIC' warm='$D5_WARM_PANIC'" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  set +e
+  D5_WASM_PANIC=$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/d5_warm/app.wasm" panic 2>&1)
+  set -e
+  if ! printf '%s' "$D5_WASM_PANIC" | grep -q "ulib/src/lib.pion:${WANT_PANIC_LINE}:"; then
+    echo "FAIL [D.5-xpkg-wasm-panic-loc]: expected ulib/src/lib.pion:${WANT_PANIC_LINE}: got '$D5_WASM_PANIC'" >&2
+    exit 1
+  fi
+fi
+# Verify profiler `.syms` sidecar matches cold == warm for cross-pkg generic mono (no `.pionstub` leak)
+D5_COLD_SYM=$(grep 'generic_check__mono_Int' "$TMP_DIR/d5_cold/prof_app.syms" || true)
+D5_WARM_SYM=$(grep 'generic_check__mono_Int' "$TMP_DIR/d5_warm/prof_app.syms" || true)
+if [ -z "$D5_COLD_SYM" ] || [ "$D5_COLD_SYM" != "$D5_WARM_SYM" ] || ! printf '%s' "$D5_WARM_SYM" | grep -q "ulib/src/lib.pion	${WANT_DECL_LINE}$"; then
+  echo "FAIL [D.5-xpkg-syms-loc]: cold='$D5_COLD_SYM' warm='$D5_WARM_SYM' want line=${WANT_DECL_LINE}" >&2
+  exit 1
+fi
+# Shift `ulib/src/lib.pion` down by 4 lines: warm CAS must invalidate via `.pionstub` and match fresh cold CAS
+printf '\n\n\n\n' | cat - "$HERM_WS/ulib/src/lib.pion" > "$HERM_WS/ulib/src/lib.pion.shifted"
+mv "$HERM_WS/ulib/src/lib.pion.shifted" "$HERM_WS/ulib/src/lib.pion"
+CAS_HERM_SHIFT_COLD="$TMP_DIR/cas_herm_shift_cold"
+mkdir -p "$CAS_HERM_SHIFT_COLD"
+PION_CACHE_DIR="$CAS_HERM_SHIFT_COLD" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_cold/app" >/dev/null
+PION_CACHE_DIR="$CAS_HERM_WARM" "$PIONC" build --release --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_shift_warm/app" >/dev/null
+SHIFT_LINE=$((WANT_PANIC_LINE + 4))
+set +e
+D5_SHIFT_PANIC=$("$TMP_DIR/d5_shift_warm/app" panic 2>&1)
+set -e
+if ! cmp -s "$TMP_DIR/d5_shift_cold/app" "$TMP_DIR/d5_shift_warm/app" || ! printf '%s' "$D5_SHIFT_PANIC" | grep -q "ulib/src/lib.pion:${SHIFT_LINE}:"; then
+  echo "FAIL [D.5-xpkg-shift-loc]: expected ulib/src/lib.pion:${SHIFT_LINE}: got '$D5_SHIFT_PANIC'" >&2
+  exit 1
+fi
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
