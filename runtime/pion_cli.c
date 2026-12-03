@@ -2335,26 +2335,36 @@ static void pion_cli_win_dir_stats_w(const wchar_t *dir, int depth, int64_t *fil
     FindClose(h);
 }
 
-char *pion_cli_cas_dir_stats_nofollow(const char *dir) {
-    if (!dir || !dir[0]) return NULL;
-    wchar_t *wd = pion_cli_utf8_to_wide(dir, strlen(dir));
-    if (!wd) return NULL;
+char *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir) {
+    if (!root_dir || !root_dir[0]) return NULL;
     int64_t files = 0, bytes = 0;
-    /* Follow symlink/junction on the configured root `dir`, then refuse reparse points below. */
-    HANDLE hr = CreateFileW(
-        wd, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    free(wd);
-    if (hr != INVALID_HANDLE_VALUE) {
-        BY_HANDLE_FILE_INFORMATION ri;
-        wchar_t *rf = pion_cli_win_final_path_w(hr);
-        if (GetFileInformationByHandle(hr, &ri) &&
-            (ri.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && rf) {
-            pion_cli_win_dir_stats_w(rf, 0, &files, &bytes);
+    if (subdir && subdir[0]) {
+        /* Follow symlink/junction on `root_dir`, strictly refuse reparse point on `subdir` and below. */
+        wchar_t *bfinal = NULL;
+        HANDLE hb = pion_cli_win_open_bucket_handle(root_dir, subdir, &bfinal, NULL, NULL);
+        if (hb != INVALID_HANDLE_VALUE) {
+            if (bfinal) pion_cli_win_dir_stats_w(bfinal, 0, &files, &bytes);
+            free(bfinal);
+            CloseHandle(hb);
         }
-        free(rf);
-        CloseHandle(hr);
+    } else {
+        wchar_t *wd = pion_cli_utf8_to_wide(root_dir, strlen(root_dir));
+        if (!wd) return NULL;
+        HANDLE hr = CreateFileW(
+            wd, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        free(wd);
+        if (hr != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION ri;
+            wchar_t *rf = pion_cli_win_final_path_w(hr);
+            if (GetFileInformationByHandle(hr, &ri) &&
+                (ri.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && rf) {
+                pion_cli_win_dir_stats_w(rf, 0, &files, &bytes);
+            }
+            free(rf);
+            CloseHandle(hr);
+        }
     }
     char *out = (char *)malloc(64);
     if (!out) return NULL;
@@ -2488,11 +2498,12 @@ static void pion_cli_posix_dir_stats_fd(int dfd, int depth, int64_t *files, int6
     closedir(dp);
 }
 
-char *pion_cli_cas_dir_stats_nofollow(const char *dir) {
-    if (!dir || !dir[0]) return NULL;
+char *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir) {
+    if (!root_dir || !root_dir[0]) return NULL;
     int64_t files = 0, bytes = 0;
-    /* Follow symlinks on the configured root `dir`, then refuse symlinks below. */
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd = (subdir && subdir[0])
+        ? pion_cli_open_bucket_fd(root_dir, subdir)
+        : open(root_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
         pion_cli_posix_dir_stats_fd(dfd, 0, &files, &bytes);
     }
