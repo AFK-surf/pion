@@ -13204,7 +13204,35 @@ fn lower_one_token_or_form(
         return (res_s, next_i)
       }
     }
-    if is_expected_mbt_json(ctx) && !prev_tok_breaks_json_lit(tokens, i) && !next_tok_breaks_json_lit(tokens, close_br + 1, end) {
+    let arr_has_cascade = close_br + 2 < end &&
+    tokens[close_br + 1].kind == TokenKind::DotDot &&
+    tokens[close_br + 2].kind == TokenKind::Ident
+    let mut has_spread = false
+    if close_br > i + 1 {
+      let mut sk = i + 1
+      let mut sd = 0
+      let mut at_elem_start = true
+      while sk < close_br {
+        let skk = tokens[sk].kind
+        if skk == TokenKind::LParen || skk == TokenKind::LBracket || skk == TokenKind::LBrace {
+          sd = sd + 1
+          at_elem_start = false
+        } else if skk == TokenKind::RParen || skk == TokenKind::RBracket || skk == TokenKind::RBrace {
+          sd = sd - 1
+          at_elem_start = false
+        } else if sd == 0 && skk == TokenKind::Comma {
+          at_elem_start = true
+        } else if sd == 0 && at_elem_start && skk == TokenKind::DotDot {
+          has_spread = true
+          break
+        } else {
+          at_elem_start = false
+        }
+        sk = sk + 1
+      }
+    }
+    let json_arr_lit = is_expected_mbt_json(ctx) && !prev_tok_breaks_json_lit(tokens, i) && !next_tok_breaks_json_lit(tokens, close_br + 1, end)
+    if json_arr_lit && !has_spread {
       let sb = StringBuilder()
       sb.write_string("mbt_compat::MbtJson::Array([")
       let mut ai = i + 1
@@ -13234,39 +13262,20 @@ fn lower_one_token_or_form(
       sb.write_string("])")
       return (trivia + sb.to_string(), close_br + 1)
     }
-    let arr_has_cascade = close_br + 2 < end &&
-    tokens[close_br + 1].kind == TokenKind::DotDot &&
-    tokens[close_br + 2].kind == TokenKind::Ident
     if close_br > i + 1 {
-      let mut has_spread = false
-      let mut sk = i + 1
-      let mut sd = 0
-      let mut at_elem_start = true
-      while sk < close_br {
-        let skk = tokens[sk].kind
-        if skk == TokenKind::LParen || skk == TokenKind::LBracket || skk == TokenKind::LBrace {
-          sd = sd + 1
-          at_elem_start = false
-        } else if skk == TokenKind::RParen || skk == TokenKind::RBracket || skk == TokenKind::RBrace {
-          sd = sd - 1
-          at_elem_start = false
-        } else if sd == 0 && skk == TokenKind::Comma {
-          at_elem_start = true
-        } else if sd == 0 && at_elem_start && skk == TokenKind::DotDot {
-          has_spread = true
-          break
-        } else {
-          at_elem_start = false
-        }
-        sk = sk + 1
-      }
       if has_spread {
         let sp_suffix_changes_ty = close_br + 1 < end && {
           let nk = tokens[close_br + 1].kind
           nk == TokenKind::Dot || nk == TokenKind::PipeGt ||
           (!tokens[close_br + 1].newline_before && nk == TokenKind::LBracket)
         }
-        let exp_sp = if sp_suffix_changes_ty { "" } else { current_expected_type(ctx).trim() }
+        let exp_sp = if json_arr_lit {
+          "Array[mbt_compat::MbtJson]"
+        } else if sp_suffix_changes_ty {
+          ""
+        } else {
+          current_expected_type(ctx).trim()
+        }
         let sp_elem_ty = if exp_sp.starts_with("Array[") && exp_sp.ends_with("]") {
           exp_sp.slice(6, exp_sp.length() - 1).trim()
         } else {
@@ -13298,7 +13307,9 @@ fn lower_one_token_or_form(
             push_expected_type(ctx, if sp_elem_ty.length() > 0 { exp_sp } else { "" })
             let spread_e = lower_expr_range(ctx, tokens, ai + 1, ae, file, false).trim()
             restore_expected_type_stack(ctx, saved_sp)
-            let sp_first = tokens[ai + 1]
+            let mut sp_k = ai + 1
+            while sp_k < ae && tokens[sp_k].kind == TokenKind::LParen { sp_k = sp_k + 1 }
+            let sp_first = if sp_k < ae { tokens[sp_k] } else { tokens[ai + 1] }
             let spread_needs_typed_temp = sp_ty_ann.length() > 0 && (
               (sp_first.kind == TokenKind::Keyword && (sp_first.raw == "if" || sp_first.raw == "match")) ||
               sp_first.kind == TokenKind::LBrace ||
@@ -13314,14 +13325,22 @@ fn lower_one_token_or_form(
           } else if ae > ai {
             let saved_sp = ctx.expected_type_stack.length()
             push_expected_type(ctx, sp_elem_ty)
-            let item_e = lower_expr_range(ctx, tokens, ai, ae, file, false).trim()
+            let item_e_raw = lower_expr_range(ctx, tokens, ai, ae, file, false).trim()
             restore_expected_type_stack(ctx, saved_sp)
+            let item_e = if sp_elem_ty == "mbt_compat::MbtJson" || sp_elem_ty == "MbtJson" || sp_elem_ty == "Json" {
+              maybe_wrap_mbt_json_expr(ctx, tokens, ai, ae, item_e_raw)
+            } else {
+              item_e_raw
+            }
             sb.write_string(arr_tmp + ".push(" + item_e + "); ")
           }
           ai = ae + 1
         }
         sb.write_string(arr_tmp + " })")
         let arr_s = sb.to_string()
+        if json_arr_lit {
+          return (trivia + "mbt_compat::MbtJson::Array(" + arr_s + ")", close_br + 1)
+        }
         if arr_has_cascade {
           return lower_cascade_chain(ctx, trivia, arr_s, tokens, close_br + 1, end, file)
         }
@@ -13389,8 +13408,14 @@ fn lower_one_token_or_form(
               Some(bl) => sb.write_string(bl)
               None => {
                 push_expected_type(ctx, arr_elem_ty)
-                sb.write_string(lower_expr_range(ctx, tokens, ai, ae, file, false).trim())
+                let item_e_raw = lower_expr_range(ctx, tokens, ai, ae, file, false).trim()
                 pop_expected_type(ctx)
+                let item_e = if arr_elem_ty == "mbt_compat::MbtJson" || arr_elem_ty == "MbtJson" || arr_elem_ty == "Json" {
+                  maybe_wrap_mbt_json_expr(ctx, tokens, ai, ae, item_e_raw)
+                } else {
+                  item_e_raw
+                }
+                sb.write_string(item_e)
               }
             }
           }
