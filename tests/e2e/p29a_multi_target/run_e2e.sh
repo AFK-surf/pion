@@ -634,4 +634,109 @@ assert vis.get('pion_fn_main') == (1, 2), f"expected global HIDDEN pion_fn_main,
 PYEOF
 echo "  [direct COFF/ELF64 OK] amd64_win (mingw 0 .pdata, msvc .pdata+.xdata) & android_x64 (EM_X86_64) with CC=/nonexistent"
 
+# Verify x86-64 direct encoder branch relaxation inside loop+jump-table functions (both ELF64 & COFF)
+# and updated `qbe -h` target listing.
+"$QBE_BIN" -h 2>&1 | grep -q 'amd64_win' || {
+  echo "FAIL: qbe -h missing amd64_win in --obj description" >&2
+  exit 1
+}
+cat > "$TMP_DIR/x64_jtbl_loop.pion" <<'EOF'
+pub extern "C" fn x64_jtbl_loop(n : Int) -> Int = "x64_jtbl_loop" {
+  let mut acc : Int = 0
+  let mut i : Int = 0
+  while i < n {
+    let k : Int = i % 10
+    acc = match k {
+      0 => acc + 11 + i
+      1 => acc + 23 + i
+      2 => acc + 37 + i
+      3 => acc + 41 + i
+      4 => acc + 53 + i
+      5 => acc + 67 + i
+      6 => acc + 71 + i
+      7 => acc + 83 + i
+      _ => acc + 97 + i
+    }
+    i = i + 1
+  }
+  acc
+}
+pub fn main(world : World) -> Int { 0 }
+EOF
+X64_JT_ELF="$TMP_DIR/x64_jtbl_loop.o"
+X64_JT_WIN="$TMP_DIR/x64_jtbl_loop.obj"
+CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target amd64_sysv --emit-obj "$X64_JT_ELF" "$TMP_DIR/x64_jtbl_loop.pion"
+PION_WIN_ABI=msvc CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target amd64_win --emit-obj "$X64_JT_WIN" "$TMP_DIR/x64_jtbl_loop.pion"
+python3 - "$X64_JT_ELF" "$X64_JT_WIN" <<'PYEOF'
+import struct, sys
+
+def verify_relaxed_jtbl(code, label):
+    # Look for short `jae rel8` (0x73 <disp8>) immediately followed by `leaq disp32(%rip), %r11` (4c 8d 1d <disp32>)
+    idx = code.find(b'\x4c\x8d\x1d')
+    assert idx >= 2, f"{label}: missing inline jtbl leaq (%rip), %r11"
+    assert code[idx - 2] == 0x73, f"{label}: expected relaxed short jae (0x73) before jtbl leaq, got 0x{code[idx-2]:02x}"
+    disp = struct.unpack_from('<i', code, idx + 3)[0]
+    tbl_base = idx + 7 + disp
+    assert tbl_base % 4 == 0 and tbl_base + 8 * 4 <= len(code), f"{label}: bad tbl_base={tbl_base} len={len(code)}"
+    for k in range(8):
+        off = struct.unpack_from('<i', code, tbl_base + k * 4)[0]
+        tgt = tbl_base + off
+        assert 0 <= tgt < len(code), f"{label}: jtbl[{k}] target {tgt} out of bounds [0, {len(code)})"
+
+# Extract x64_jtbl_loop .text from ELF64
+buf = open(sys.argv[1], 'rb').read()
+e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+shdrs = [struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + i*e_shentsize) for i in range(e_shnum)]
+shstr = buf[shdrs[e_shstrndx][4]:shdrs[e_shstrndx][4]+shdrs[e_shstrndx][5]]
+def rstr(tab, off): return tab[off:tab.index(b'\x00', off)].decode()
+elf_code = None
+for s in shdrs:
+    if rstr(shstr, s[0]) == '.text.x64_jtbl_loop':
+        elf_code = buf[s[4]:s[4]+s[5]]
+assert elf_code is not None, "ELF missing .text.x64_jtbl_loop"
+verify_relaxed_jtbl(elf_code, "amd64_sysv")
+
+# Extract x64_jtbl_loop .text from COFF
+cbuf = open(sys.argv[2], 'rb').read()
+mach, nsecs, _, symoff, nsyms, opt_sz, _ = struct.unpack_from('<HHIIIHH', cbuf, 0)
+strtab_off = symoff + nsyms * 18
+def coff_name(b8):
+    if b8[:4] == b'\0\0\0\0':
+        o = struct.unpack_from('<I', b8, 4)[0]
+        return cbuf[strtab_off+o:cbuf.index(b'\0', strtab_off+o)].decode('latin1')
+    return b8.rstrip(b'\0').decode('latin1')
+secs = [struct.unpack_from('<IIIIHHI', cbuf, 20 + opt_sz + i * 40 + 16) for i in range(nsecs)]
+coff_code = None
+i = 0
+while i < nsyms:
+    o = symoff + i * 18
+    nm = coff_name(cbuf[o:o+8])
+    val, snum, _, cls, naux = struct.unpack_from('<IhHBB', cbuf, o + 8)
+    if nm == 'x64_jtbl_loop' and snum > 0:
+        sz, raw = secs[snum - 1][0], secs[snum - 1][1]
+        coff_code = cbuf[raw:raw+sz]
+        break
+    i += 1 + naux
+assert coff_code is not None, "COFF missing x64_jtbl_loop"
+verify_relaxed_jtbl(coff_code, "amd64_win")
+PYEOF
+if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+  cat > "$TMP_DIR/x64_jtbl_main.c" <<'EOF'
+#include <stdio.h>
+extern int x64_jtbl_loop(int n);
+int main(void) {
+    /* sum_{i=0..19} (arm(i%10) + i) = 2*(11+23+37+41+53+67+71+83+97+97) + 190 = 1160 + 190 = 1350 */
+    int r = x64_jtbl_loop(20);
+    printf("x64_jtbl_loop(20)=%d\n", r);
+    return r == 1350 ? 0 : 1;
+}
+EOF
+  "$CC_BIN" -O2 "$TMP_DIR/x64_jtbl_main.c" "$X64_JT_ELF" -o "$TMP_DIR/x64_jtbl_bin"
+  "$TMP_DIR/x64_jtbl_bin"
+fi
+echo "  [x86-64 compact/jtbl relax OK] relaxed short jae + aligned inline jtbl verified on ELF64 & COFF"
+
 echo "p29a_multi_target E2E: OK"

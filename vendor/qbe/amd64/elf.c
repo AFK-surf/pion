@@ -1861,7 +1861,13 @@ emitins(Ins i, EF *e)
 		} else {
 			RmOp a = ref_to_rm(i.arg[0], 0, e);
 			RmOp b = ref_to_rm(i.arg[1], 0, e);
-			if (!a.is_mem)
+			if (!a.is_mem && !b.is_mem && a.reg != b.reg && (a.reg == 0 || b.reg == 0)) {
+				/* Short 90+rd form for xchg %rax/%eax, r (other != 0 avoids 0x90 NOP). */
+				uint8_t other = (a.reg == 0) ? b.reg : a.reg;
+				if (is64 || other >= 8)
+					emit_u8((uint8_t)(0x40u | (is64 ? 0x08u : 0u) | (other >= 8 ? 0x01u : 0u)));
+				emit_u8((uint8_t)(0x90u | (other & 7u)));
+			} else if (!a.is_mem)
 				emit_modrm(0, is64, 0, 0x87, -1, a.reg, b, 0, 0);
 			else {
 				assert(!b.is_mem);
@@ -1985,8 +1991,20 @@ emitins(Ins i, EF *e)
 
 /* ---- Inline PIC Jump Table ---- */
 
+typedef struct {
+	uint32_t before, start, end, new_start;
+	size_t first, limit;
+	int aligned;
+	int has_jtbl;
+	uint32_t jtbl_lea_off;
+	uint32_t jtbl_tail_end;
+	uint32_t jtbl_njtbl;
+	uint32_t jtbl_new_base;
+	size_t jt_first, jt_limit;
+} LayoutBlock;
+
 static void
-emitjtbl(Blk *b, EF *e)
+emitjtbl(Blk *b, EF *e, LayoutBlock *l)
 {
 	uint8_t idx_hw;
 
@@ -2043,6 +2061,8 @@ emitjtbl(Blk *b, EF *e)
 	/* jmpq *%r11 */
 	emit_modrm(0, 0, 0, 0xff, -1, 4, rm_reg(r11), 0, 0);
 
+	uint32_t tail_end = text_pos();
+
 	/* Align inline 32-bit offset table to 4 bytes */
 	sec_align(E0.cur_text_sec, 4);
 	uint32_t tbl_base_off = text_pos();
@@ -2051,11 +2071,17 @@ emitjtbl(Blk *b, EF *e)
 	patch_u32(text_buf()->data + lea_disp_off,
 		(uint32_t)(int32_t)(tbl_base_off - lea_next_pc));
 
+	l->has_jtbl = 1;
+	l->jtbl_lea_off = lea_disp_off;
+	l->jtbl_tail_end = tail_end;
+	l->jtbl_njtbl = b->njtbl;
+	l->jt_first = e->njtfixups;
 	for (uint32_t jk = 0; jk < b->njtbl; jk++) {
 		uint32_t entry_off = text_pos();
 		ef_add_jtfixup(e, entry_off, tbl_base_off, b->jtbl[jk]->id);
 		emit_u32(0);
 	}
+	l->jt_limit = e->njtfixups;
 }
 
 /* ---- Function emission ---- */
@@ -2430,14 +2456,10 @@ coff_emit_fn_seh(EF *e, int text_sec, uint64_t fn_start, uint64_t fn_size)
 	buf_put_u32(pb, (uint32_t)xdata_off);
 }
 
-typedef struct {
-	uint32_t before, start, end, new_start;
-	size_t first, limit;
-	int aligned;
-} LayoutBlock;
-
-/* Branches are a contiguous suffix of each non-jump-table block.  Start
- * short and only widen.  Recompute alignment even at original zero pads. */
+/* Unified branch relaxation for exclusive function sections (with or without
+ * 16-byte loop alignment and/or inline jump tables).  Start all branches short
+ * and monotonically widen until fixed point; recompute 16-byte block alignment
+ * and 4-byte jump-table alignment at every iteration. */
 static void
 relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 {
@@ -2457,15 +2479,25 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			if (l->aligned)
 				pc = (uint32_t)align_up(pc, 16);
 			l->new_start = pc;
-			pc += l->end - l->start;
-			uint32_t shrink = 0;
-			for (size_t k = l->first; k < l->limit; k++) {
-				BrFixup *f = e->fixups + k;
-				if (!wide[k])
-					shrink += f->is_cond ? 4u : 3u;
-				next[k] = l->new_start + (f->next_pc - l->start) - shrink;
+			if (l->has_jtbl) {
+				assert(l->limit == l->first + 1);
+				BrFixup *f = e->fixups + l->first;
+				uint32_t shrink = wide[l->first] ? 0u : 4u;
+				next[l->first] = l->new_start + (f->next_pc - l->start) - shrink;
+				pc = next[l->first] + (l->jtbl_tail_end - f->next_pc);
+				l->jtbl_new_base = (uint32_t)align_up(pc, 4);
+				pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
+			} else {
+				pc += l->end - l->start;
+				uint32_t shrink = 0;
+				for (size_t k = l->first; k < l->limit; k++) {
+					BrFixup *f = e->fixups + k;
+					if (!wide[k])
+						shrink += f->is_cond ? 4u : 3u;
+					next[k] = l->new_start + (f->next_pc - l->start) - shrink;
+				}
+				pc -= shrink;
 			}
-			pc -= shrink;
 		}
 		for (size_t k = 0; k < nf; k++) {
 			int64_t d = (int64_t)blocks[e->fixups[k].target_bid].new_start - (int64_t)next[k];
@@ -2475,6 +2507,7 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			}
 		}
 	} while (changed);
+	assert(blocks[fn->start->id].new_start == blocks[fn->start->id].start);
 	buf_put(&out, sec->buf.data, blocks[fn->start->id].before);
 	while (r < sec->nrelocs && sec->relocs[r].offset < out.len)
 		r++;
@@ -2511,7 +2544,26 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			}
 			assert(out.len == next[k]);
 		}
-		assert(stop == l->end);
+		if (l->has_jtbl) {
+			BrFixup *f = e->fixups + l->first;
+			uint32_t tail_start = (uint32_t)out.len;
+			uint32_t tail_len = l->jtbl_tail_end - f->next_pc;
+			buf_put(&out, sec->buf.data + f->next_pc, tail_len);
+			uint32_t lea_disp_new = tail_start + (l->jtbl_lea_off - f->next_pc);
+			patch_u32(out.data + lea_disp_new,
+				(uint32_t)(int32_t)((int64_t)l->jtbl_new_base - (int64_t)(lea_disp_new + 4u)));
+			while (out.len < l->jtbl_new_base)
+				buf_put_u8(&out, 0x00);
+			for (size_t jk = l->jt_first; jk < l->jt_limit; jk++) {
+				int64_t d = (int64_t)blocks[e->jtfixups[jk].target_bid].new_start
+					- (int64_t)l->jtbl_new_base;
+				if (!fits_i32(d))
+					die("elf: jtbl offset out of range in %s", fn->name);
+				buf_put_u32(&out, (uint32_t)(int32_t)d);
+			}
+		} else {
+			assert(stop == l->end);
+		}
 	}
 	assert(r == sec->nrelocs && out.len <= sec->buf.len);
 	free(sec->buf.data);
@@ -2558,8 +2610,6 @@ amd64_elf_fn(Fn *fn)
 		&& (E0.is_coff || E0.cur_text_sec != SEC_TEXT)
 		&& fn_start == 0 && E0.secs[E0.cur_text_sec].nrelocs == 0);
 	LayoutBlock *layout = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *layout);
-	int has_inner_align = 0;
-	int has_jtbl = 0;
 	uint32_t fn_sym = sym_define(fn->name, E0.cur_text_sec, fn_start, fn->lnk.export, STT_FUNC);
 	if (is_coff_comdat)
 		E0.secs[E0.cur_text_sec].coff_comdat_sym = (int)fn_sym;
@@ -2618,7 +2668,7 @@ amd64_elf_fn(Fn *fn)
 
 	for (Blk *b = fn->start; b; b = b->link) {
 		LayoutBlock *l = layout + b->id;
-		l->aligned = 0;
+		memset(l, 0, sizeof *l);
 		l->before = text_pos();
 		l->first = e.nfixups;
 		if (!E0.is_coff && (lbl || b->npred > 1)) {
@@ -2627,7 +2677,7 @@ amd64_elf_fn(Fn *fn)
 				if (b->pred[p]->id >= b->id)
 					break;
 			if (p != b->npred) {
-				l->aligned = has_inner_align = 1;
+				l->aligned = 1;
 				sec_align(E0.cur_text_sec, 16);
 			}
 		}
@@ -2703,8 +2753,7 @@ amd64_elf_fn(Fn *fn)
 			break;
 
 		case Jjtbl:
-			has_jtbl = 1;
-			emitjtbl(b, &e);
+			emitjtbl(b, &e, l);
 			break;
 
 		default: {
@@ -2734,118 +2783,10 @@ amd64_elf_fn(Fn *fn)
 		l->end = text_pos();
 	}
 
-	uint8_t *code = text_buf()->data;
-
-	if (exclusive_sec && has_inner_align && !has_jtbl && e.nfixups > 0) {
+	if (exclusive_sec && e.nfixups > 0) {
 		relaxloops(fn, &e, layout);
-		code = text_buf()->data;
-	} else if (exclusive_sec && !has_inner_align && !has_jtbl && e.nfixups > 0) {
-		size_t nf = e.nfixups;
-		uint32_t orig_len = text_pos();
-		uint8_t *is_short = calloc(nf, 1);
-		uint32_t *pref = emalloc((nf + 1) * sizeof *pref);
-		uint32_t *new_blk = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *new_blk);
-		uint32_t *new_next = emalloc(nf * sizeof *new_next);
-		if (!is_short)
-			die("elf: out of memory");
-
-		int changed = 1;
-		while (changed) {
-			changed = 0;
-			pref[0] = 0;
-			for (size_t k = 0; k < nf; k++) {
-				uint32_t sh = is_short[k] ? (e.fixups[k].is_cond ? 4u : 3u) : 0u;
-				pref[k + 1] = pref[k] + sh;
-				new_next[k] = e.fixups[k].next_pc - pref[k + 1];
-			}
-			for (uint32_t bid = 0; bid < fn->nblk; bid++) {
-				uint32_t orig = blk_off[bid];
-				size_t lo = 0, hi = nf;
-				while (lo < hi) {
-					size_t mid = lo + (hi - lo) / 2;
-					if (e.fixups[mid].next_pc <= orig)
-						lo = mid + 1;
-					else
-						hi = mid;
-				}
-				new_blk[bid] = orig - pref[lo];
-			}
-			for (size_t k = 0; k < nf; k++) {
-				int64_t diff = (int64_t)new_blk[e.fixups[k].target_bid] - (int64_t)new_next[k];
-				if (!is_short[k] && fits_i8(diff)) {
-					is_short[k] = 1;
-					changed = 1;
-				} else if (is_short[k] && !fits_i8(diff)) {
-					is_short[k] = 0;
-					changed = 1;
-				}
-			}
-		}
-
-		if (pref[nf] > 0) {
-			uint8_t *dst = code;
-			uint32_t src_pos = 0;
-			for (size_t k = 0; k < nf; k++) {
-				BrFixup *f = &e.fixups[k];
-				uint32_t op_off = f->disp_off - (f->is_cond ? 2u : 1u);
-				size_t chunk = (size_t)(op_off - src_pos);
-				if (chunk)
-					memmove(dst, code + src_pos, chunk);
-				dst += chunk;
-				int64_t diff = (int64_t)new_blk[f->target_bid] - (int64_t)new_next[k];
-				if (is_short[k]) {
-					assert(fits_i8(diff));
-					*dst++ = f->is_cond ? (uint8_t)(0x70u | f->cc) : 0xeb;
-					*dst++ = (uint8_t)(int8_t)diff;
-				} else {
-					if (!fits_i32(diff))
-						die("elf: branch out of 2GB range in %s", fn->name);
-					if (f->is_cond) {
-						*dst++ = 0x0f;
-						*dst++ = (uint8_t)(0x80u | f->cc);
-					} else {
-						*dst++ = 0xe9;
-					}
-					patch_u32(dst, (uint32_t)(int32_t)diff);
-					dst += 4;
-				}
-				assert((uint32_t)(dst - code) == new_next[k]);
-				src_pos = f->next_pc;
-			}
-			size_t tail = (size_t)(orig_len - src_pos);
-			if (tail)
-				memmove(dst, code + src_pos, tail);
-			dst += tail;
-			text_buf()->len = (size_t)(dst - code);
-
-			Sec *sec = &E0.secs[E0.cur_text_sec];
-			for (size_t r = 0; r < sec->nrelocs; r++) {
-				uint64_t roff = sec->relocs[r].offset;
-				size_t lo = 0, hi = nf;
-				while (lo < hi) {
-					size_t mid = lo + (hi - lo) / 2;
-					if ((uint64_t)e.fixups[mid].next_pc <= roff)
-						lo = mid + 1;
-					else
-						hi = mid;
-				}
-				sec->relocs[r].offset = roff - pref[lo];
-			}
-		} else {
-			for (size_t k = 0; k < nf; k++) {
-				BrFixup *f = &e.fixups[k];
-				int64_t diff = (int64_t)blk_off[f->target_bid] - (int64_t)f->next_pc;
-				if (!fits_i32(diff))
-					die("elf: branch out of 2GB range in %s", fn->name);
-				patch_u32(code + f->disp_off, (uint32_t)(int32_t)diff);
-			}
-		}
-
-		free(is_short);
-		free(pref);
-		free(new_blk);
-		free(new_next);
 	} else {
+		uint8_t *code = text_buf()->data;
 		/* Patch branch rel32 displacements */
 		for (size_t k = 0; k < e.nfixups; k++) {
 			BrFixup *f = &e.fixups[k];
@@ -2854,15 +2795,14 @@ amd64_elf_fn(Fn *fn)
 				die("elf: branch out of 2GB range in %s", fn->name);
 			patch_u32(code + f->disp_off, (uint32_t)(int32_t)diff);
 		}
-	}
-
-	/* Patch inline jump table entries */
-	for (size_t k = 0; k < e.njtfixups; k++) {
-		JtblFixup *jf = &e.jtfixups[k];
-		int64_t diff = (int64_t)blk_off[jf->target_bid] - (int64_t)jf->tbl_base_off;
-		if (!fits_i32(diff))
-			die("elf: jtbl offset out of range in %s", fn->name);
-		patch_u32(code + jf->entry_off, (uint32_t)(int32_t)diff);
+		/* Patch inline jump table entries */
+		for (size_t k = 0; k < e.njtfixups; k++) {
+			JtblFixup *jf = &e.jtfixups[k];
+			int64_t diff = (int64_t)blk_off[jf->target_bid] - (int64_t)jf->tbl_base_off;
+			if (!fits_i32(diff))
+				die("elf: jtbl offset out of range in %s", fn->name);
+			patch_u32(code + jf->entry_off, (uint32_t)(int32_t)diff);
+		}
 	}
 
 	uint64_t fn_size = sec_size(&E0.secs[E0.cur_text_sec]) - fn_start;
