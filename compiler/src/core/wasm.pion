@@ -1400,6 +1400,492 @@ fn wasm_rewrite_func_sym_aliases(f : WasmFunc, aliases : Map[String, String]) ->
 }
 
 ///|
+pub struct WasmFMapInt {
+  blob : String
+  offs : ImmArray[Int]
+  lens : ImmArray[Int]
+  vals : ImmArray[Int]
+  mask : Int
+}
+
+///|
+pub struct WasmFMapI64 {
+  blob : String
+  offs : ImmArray[Int]
+  lens : ImmArray[Int]
+  vals : ImmArray[Int64]
+  mask : Int
+}
+
+///|
+pub struct WasmFMapStr {
+  k_blob : String
+  k_offs : ImmArray[Int]
+  k_lens : ImmArray[Int]
+  v_blob : String
+  v_offs : ImmArray[Int]
+  v_lens : ImmArray[Int]
+  mask : Int
+}
+
+///|
+fn wasm_fmap_hash(s : String) -> Int {
+  let n = s.length()
+  let mut h : Int64 = -3750763034362895579L
+  let mut i = 0
+  while i < n {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  (h ^ (h >> 32)).to_int()
+}
+
+///|
+fn wasm_fmap_pow2_cap(n : Int) -> Int {
+  let mut cap = 8
+  let target = n * 2
+  while cap < target {
+    cap = cap * 2
+  }
+  cap
+}
+
+///|
+fn wasm_fmap_int_empty() -> WasmFMapInt {
+  WasmFMapInt::{
+    blob: "",
+    offs: ImmArray::new(),
+    lens: ImmArray::new(),
+    vals: ImmArray::new(),
+    mask: -1,
+  }
+}
+
+///|
+fn wasm_fmap_int_from_int_map(m : Map[String, Int]) -> WasmFMapInt {
+  let ks = m.keys()
+  let n = ks.length()
+  if n == 0 {
+    return wasm_fmap_int_empty()
+  }
+  let cap = wasm_fmap_pow2_cap(n)
+  let mask = cap - 1
+  let offs : Array[Int] = Array::make(cap, -1)
+  let lens : Array[Int] = Array::make(cap, 0)
+  let vals : Array[Int] = Array::make(cap, 0)
+  let sb = StringBuilder()
+  let mut boff = 0
+  let mut i = 0
+  while i < n {
+    let k = ks[i]
+    let klen = k.length()
+    let v = match m.get(k) {
+      Some(x) => x
+      None => 0
+    }
+    let mut slot = wasm_fmap_hash(k) & mask
+    while offs[slot] >= 0 {
+      slot = (slot + 1) & mask
+    }
+    offs[slot] = boff
+    lens[slot] = klen
+    vals[slot] = v
+    sb.write_string(k)
+    boff = boff + klen
+    i = i + 1
+  }
+  WasmFMapInt::{
+    blob: sb.to_string(),
+    offs: ImmArray::from_array(offs),
+    lens: ImmArray::from_array(lens),
+    vals: ImmArray::from_array(vals),
+    mask: mask,
+  }
+}
+
+///|
+fn wasm_fmap_int_from_bool_map(m : Map[String, Bool]) -> WasmFMapInt {
+  let ks = m.keys()
+  let n = ks.length()
+  if n == 0 {
+    return wasm_fmap_int_empty()
+  }
+  let cap = wasm_fmap_pow2_cap(n)
+  let mask = cap - 1
+  let offs : Array[Int] = Array::make(cap, -1)
+  let lens : Array[Int] = Array::make(cap, 0)
+  let vals : Array[Int] = Array::make(cap, 0)
+  let sb = StringBuilder()
+  let mut boff = 0
+  let mut i = 0
+  while i < n {
+    let k = ks[i]
+    let klen = k.length()
+    let mut slot = wasm_fmap_hash(k) & mask
+    while offs[slot] >= 0 {
+      slot = (slot + 1) & mask
+    }
+    offs[slot] = boff
+    lens[slot] = klen
+    vals[slot] = 1
+    sb.write_string(k)
+    boff = boff + klen
+    i = i + 1
+  }
+  WasmFMapInt::{
+    blob: sb.to_string(),
+    offs: ImmArray::from_array(offs),
+    lens: ImmArray::from_array(lens),
+    vals: ImmArray::from_array(vals),
+    mask: mask,
+  }
+}
+
+///|
+fn wasm_fmap_int_get(fm : WasmFMapInt, key : String) -> Option[Int] {
+  if fm.mask < 0 {
+    return None
+  }
+  let mask = fm.mask
+  let klen = key.length()
+  let mut slot = wasm_fmap_hash(key) & mask
+  while true {
+    let off = fm.offs[slot]
+    if off < 0 {
+      return None
+    }
+    if fm.lens[slot] == klen {
+      let mut eq = true
+      let mut j = 0
+      while j < klen {
+        if fm.blob.code_unit_at(off + j) != key.code_unit_at(j) {
+          eq = false
+          break
+        }
+        j = j + 1
+      }
+      if eq {
+        return Some(fm.vals[slot])
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  None
+}
+
+///|
+fn wasm_fmap_int_contains(fm : WasmFMapInt, key : String) -> Bool {
+  match wasm_fmap_int_get(fm, key) {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+fn wasm_fmap_i64_from_map(m : Map[String, Int64]) -> WasmFMapI64 {
+  let ks = m.keys()
+  let n = ks.length()
+  if n == 0 {
+    return WasmFMapI64::{
+      blob: "",
+      offs: ImmArray::new(),
+      lens: ImmArray::new(),
+      vals: ImmArray::new(),
+      mask: -1,
+    }
+  }
+  let cap = wasm_fmap_pow2_cap(n)
+  let mask = cap - 1
+  let offs : Array[Int] = Array::make(cap, -1)
+  let lens : Array[Int] = Array::make(cap, 0)
+  let vals : Array[Int64] = Array::make(cap, 0L)
+  let sb = StringBuilder()
+  let mut boff = 0
+  let mut i = 0
+  while i < n {
+    let k = ks[i]
+    let klen = k.length()
+    let v = match m.get(k) {
+      Some(x) => x
+      None => 0L
+    }
+    let mut slot = wasm_fmap_hash(k) & mask
+    while offs[slot] >= 0 {
+      slot = (slot + 1) & mask
+    }
+    offs[slot] = boff
+    lens[slot] = klen
+    vals[slot] = v
+    sb.write_string(k)
+    boff = boff + klen
+    i = i + 1
+  }
+  WasmFMapI64::{
+    blob: sb.to_string(),
+    offs: ImmArray::from_array(offs),
+    lens: ImmArray::from_array(lens),
+    vals: ImmArray::from_array(vals),
+    mask: mask,
+  }
+}
+
+///|
+fn wasm_fmap_i64_get(fm : WasmFMapI64, key : String) -> Option[Int64] {
+  if fm.mask < 0 {
+    return None
+  }
+  let mask = fm.mask
+  let klen = key.length()
+  let mut slot = wasm_fmap_hash(key) & mask
+  while true {
+    let off = fm.offs[slot]
+    if off < 0 {
+      return None
+    }
+    if fm.lens[slot] == klen {
+      let mut eq = true
+      let mut j = 0
+      while j < klen {
+        if fm.blob.code_unit_at(off + j) != key.code_unit_at(j) {
+          eq = false
+          break
+        }
+        j = j + 1
+      }
+      if eq {
+        return Some(fm.vals[slot])
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  None
+}
+
+///|
+fn wasm_fmap_str_empty() -> WasmFMapStr {
+  WasmFMapStr::{
+    k_blob: "",
+    k_offs: ImmArray::new(),
+    k_lens: ImmArray::new(),
+    v_blob: "",
+    v_offs: ImmArray::new(),
+    v_lens: ImmArray::new(),
+    mask: -1,
+  }
+}
+
+///|
+fn wasm_fmap_str_from_map(m : Map[String, String]) -> WasmFMapStr {
+  let ks = m.keys()
+  let n = ks.length()
+  if n == 0 {
+    return wasm_fmap_str_empty()
+  }
+  let cap = wasm_fmap_pow2_cap(n)
+  let mask = cap - 1
+  let k_offs : Array[Int] = Array::make(cap, -1)
+  let k_lens : Array[Int] = Array::make(cap, 0)
+  let v_offs : Array[Int] = Array::make(cap, 0)
+  let v_lens : Array[Int] = Array::make(cap, 0)
+  let ksb = StringBuilder()
+  let vsb = StringBuilder()
+  let mut kboff = 0
+  let mut vboff = 0
+  let mut i = 0
+  while i < n {
+    let k = ks[i]
+    let klen = k.length()
+    let v = match m.get(k) {
+      Some(s) => s
+      None => ""
+    }
+    let vlen = v.length()
+    let mut slot = wasm_fmap_hash(k) & mask
+    while k_offs[slot] >= 0 {
+      slot = (slot + 1) & mask
+    }
+    k_offs[slot] = kboff
+    k_lens[slot] = klen
+    v_offs[slot] = vboff
+    v_lens[slot] = vlen
+    ksb.write_string(k)
+    vsb.write_string(v)
+    kboff = kboff + klen
+    vboff = vboff + vlen
+    i = i + 1
+  }
+  WasmFMapStr::{
+    k_blob: ksb.to_string(),
+    k_offs: ImmArray::from_array(k_offs),
+    k_lens: ImmArray::from_array(k_lens),
+    v_blob: vsb.to_string(),
+    v_offs: ImmArray::from_array(v_offs),
+    v_lens: ImmArray::from_array(v_lens),
+    mask: mask,
+  }
+}
+
+///|
+fn wasm_fmap_str_get(fm : WasmFMapStr, key : String) -> Option[String] {
+  if fm.mask < 0 {
+    return None
+  }
+  let mask = fm.mask
+  let klen = key.length()
+  let mut slot = wasm_fmap_hash(key) & mask
+  while true {
+    let off = fm.k_offs[slot]
+    if off < 0 {
+      return None
+    }
+    if fm.k_lens[slot] == klen {
+      let mut eq = true
+      let mut j = 0
+      while j < klen {
+        if fm.k_blob.code_unit_at(off + j) != key.code_unit_at(j) {
+          eq = false
+          break
+        }
+        j = j + 1
+      }
+      if eq {
+        let vo = fm.v_offs[slot]
+        return Some(slice_str(fm.v_blob, vo, vo + fm.v_lens[slot]))
+      }
+    }
+    slot = (slot + 1) & mask
+  }
+  None
+}
+
+///|
+fn wasm_strip_dead_icp_calls_fmap(f : WasmFunc, dead_icp : WasmFMapInt) -> Unit {
+  if dead_icp.mask < 0 || !f.name.ends_with("init_consts") {
+    return
+  }
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    let blk = f.blocks[bi]
+    let insts = blk.insts
+    let mut dropped = false
+    let kept : Array[WasmInst] = []
+    let mut ii = 0
+    while ii < insts.length() {
+      let inst = insts[ii]
+      let mut drop_it = false
+      if inst.op == "call" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
+        let csym = slice_str(inst.args[0], 1, inst.args[0].length())
+        if csym.starts_with("pion_icp_") && wasm_fmap_int_contains(dead_icp, csym) {
+          drop_it = true
+        }
+      }
+      if drop_it {
+        dropped = true
+      } else {
+        kept.push(inst)
+      }
+      ii = ii + 1
+    }
+    if dropped {
+      f.blocks[bi] = WasmBlock::{ label: blk.label, insts: kept }
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+fn wasm_rewrite_sym_ref_fmap(raw : String, aliases : WasmFMapStr) -> String {
+  if raw.length() <= 1 || raw.code_unit_at(0) != 36 {
+    return raw
+  }
+  let s = wasm_trim(raw)
+  let plus = wasm_find_char(s, 43, 1)
+  let minus = wasm_find_char(s, 45, 1)
+  if plus > 0 {
+    let sym = wasm_trim(slice_str(s, 1, plus))
+    match wasm_fmap_str_get(aliases, sym) {
+      Some(canon) => "$" + canon + slice_str(s, plus, s.length())
+      None => raw
+    }
+  } else if minus > 0 {
+    let sym = wasm_trim(slice_str(s, 1, minus))
+    match wasm_fmap_str_get(aliases, sym) {
+      Some(canon) => "$" + canon + slice_str(s, minus, s.length())
+      None => raw
+    }
+  } else {
+    let sym = slice_str(s, 1, s.length())
+    match wasm_fmap_str_get(aliases, sym) {
+      Some(canon) => "$" + canon
+      None => raw
+    }
+  }
+}
+
+///|
+fn wasm_rewrite_func_sym_aliases_fmap(f : WasmFunc, aliases : WasmFMapStr) -> Unit {
+  if aliases.mask < 0 {
+    return
+  }
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    let insts = f.blocks[bi].insts
+    let mut ii = 0
+    while ii < insts.length() {
+      let args = insts[ii].args
+      let mut ai = 0
+      while ai < args.length() {
+        let a = args[ai]
+        if a.length() > 1 && a.code_unit_at(0) == 36 {
+          let nr = wasm_rewrite_sym_ref_fmap(a, aliases)
+          if nr != a {
+            args[ai] = nr
+          }
+        }
+        ai = ai + 1
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+pub struct WasmLiveFuncIdx {
+  f_unit : ImmArray[Int]
+  f_name : ImmArray[String]
+  f_exp : ImmArray[Bool]
+  f_ha : ImmArray[Int]
+  f_hb : ImmArray[Int]
+  f_ba : ImmArray[Int]
+  f_bb : ImmArray[Int]
+  dead_icp : WasmFMapInt
+}
+
+///|
+fn wasm_materialize_live_func_idx(
+  units : ImmArray[String],
+  fidx : WasmLiveFuncIdx,
+  i : Int,
+  aliases : WasmFMapStr,
+  empty_tys : Array[Int],
+) -> WasmFunc {
+  let f = wasm_parse_one_func(
+    units[fidx.f_unit[i]],
+    fidx.f_name[i],
+    fidx.f_exp[i],
+    fidx.f_ha[i],
+    fidx.f_hb[i],
+    fidx.f_ba[i],
+    fidx.f_bb[i],
+    empty_tys,
+  )
+  wasm_strip_dead_icp_calls_fmap(f, fidx.dead_icp)
+  wasm_rewrite_func_sym_aliases_fmap(f, aliases)
+  f
+}
+
+///|
 fn wasm_materialize_live_func(
   units : Array[String],
   idx_live : WasmIndexedLive,
@@ -2412,7 +2898,7 @@ fn wasm_align_up(n0 : Int, align : Int) -> Int {
 }
 
 ///|
-struct WasmModCtx {
+pub struct WasmModCtx {
   sigs : Array[WasmSig]
   sig_map : Map[String, Int]
   import_names : Array[String]
@@ -2430,7 +2916,71 @@ struct WasmModCtx {
   slot_drop_masks : Map[String, Int64]
   func_sig_idxs : Array[Int]
   plugin_abi : Bool
-  mut err : String
+  frozen : Option[WasmModCtxSend]
+}
+
+///|
+fn wasm_ctx_data_addr(ctx : WasmModCtx, sym : String) -> Option[Int] {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_int_get(fs.data_addrs, sym)
+    None => ctx.data_addrs.get(sym)
+  }
+}
+
+///|
+fn wasm_ctx_fn_table_idx(ctx : WasmModCtx, sym : String) -> Option[Int] {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_int_get(fs.fn_table_idx, sym)
+    None => ctx.fn_table_idx.get(sym)
+  }
+}
+
+///|
+fn wasm_ctx_slot_drop_mask(ctx : WasmModCtx, sym : String) -> Option[Int64] {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_i64_get(fs.slot_drop_masks, sym)
+    None => ctx.slot_drop_masks.get(sym)
+  }
+}
+
+///|
+fn wasm_ctx_internal_get(ctx : WasmModCtx, sym : String) -> Option[Int] {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_int_get(fs.internal_map, sym)
+    None => ctx.internal_map.get(sym)
+  }
+}
+
+///|
+fn wasm_ctx_import_get(ctx : WasmModCtx, sym : String) -> Option[Int] {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_int_get(fs.import_map, sym)
+    None => ctx.import_map.get(sym)
+  }
+}
+
+///|
+fn wasm_ctx_import_ret_ty(ctx : WasmModCtx, iidx : Int) -> Int {
+  match ctx.frozen {
+    Some(fs) => fs.import_ret_tys[iidx]
+    None => ctx.import_ret_tys[iidx]
+  }
+}
+
+///|
+fn wasm_ctx_has_native_math(ctx : WasmModCtx, sym : String) -> Bool {
+  match ctx.frozen {
+    Some(fs) => wasm_fmap_int_contains(fs.native_math, sym)
+    None => ctx.native_math_wrappers.contains(sym)
+  }
+}
+
+///|
+fn wasm_ctx_func_sig_idx(ctx : WasmModCtx, fidx : Int) -> Int {
+  match ctx.frozen {
+    Some(fs) => if fidx >= 0 && fidx < fs.func_sig_idxs.length() { fs.func_sig_idxs[fidx] } else { -1 }
+    None => if fidx >= 0 && fidx < ctx.func_sig_idxs.length() { ctx.func_sig_idxs[fidx] } else { -1 }
+  }
 }
 
 ///|
@@ -2451,7 +3001,11 @@ fn wasm_intern_sig(ctx : WasmModCtx, param_tys : Array[Int], ret_ty : Int) -> In
 /// Read-only signature lookup (safe for parallel wasm_compile_func after pre-interning).
 fn wasm_lookup_sig(ctx : WasmModCtx, param_tys : Array[Int], ret_ty : Int) -> Int {
   let key = wasm_sig_key(param_tys, ret_ty)
-  match ctx.sig_map.get(key) {
+  let res = match ctx.frozen {
+    Some(fs) => wasm_fmap_int_get(fs.sig_map, key)
+    None => ctx.sig_map.get(key)
+  }
+  match res {
     Some(idx) => idx
     None => 0
   }
@@ -2664,16 +3218,16 @@ fn wasm_eval_data_sym_expr(ctx : WasmModCtx, raw : String) -> Int64 {
       sym = wasm_trim(slice_str(s, 1, minus))
       off = 0L - wasm_parse_int64(slice_str(s, minus + 1, s.length()))
     }
-    match ctx.data_addrs.get(sym) {
+    match wasm_ctx_data_addr(ctx, sym) {
       Some(addr) => return addr.to_int64() + off
       None => ()
     }
-    match ctx.fn_table_idx.get(sym) {
+    match wasm_ctx_fn_table_idx(ctx, sym) {
       Some(slot) => return slot.to_int64() + off
       None => ()
     }
     if off == 0L {
-      match ctx.slot_drop_masks.get(sym) {
+      match wasm_ctx_slot_drop_mask(ctx, sym) {
         Some(sm) => return sm
         None => ()
       }
@@ -2739,6 +3293,7 @@ struct WasmFnCtx {
   mut last_set_promoted : Bool
   mut last_ext_pos : Int
   mut last_ret_pos : Int
+  mut err : String
 }
 
 ///|
@@ -3595,13 +4150,13 @@ fn wasm_emit_operand(
   if c0 == 36 {
     let sym = slice_str(s, 1, s.length())
     let mut addr : Int64 = 0L
-    match ctx.data_addrs.get(sym) {
+    match wasm_ctx_data_addr(ctx, sym) {
       Some(a) => addr = a.to_int64()
       None =>
-      match ctx.fn_table_idx.get(sym) {
+      match wasm_ctx_fn_table_idx(ctx, sym) {
         Some(slot) => addr = slot.to_int64()
         None =>
-        match ctx.slot_drop_masks.get(sym) {
+        match wasm_ctx_slot_drop_mask(ctx, sym) {
           Some(sm) => addr = sm
           None => {
             let sm = wasm_try_parse_slot_drop_mask(sym)
@@ -4011,7 +4566,7 @@ fn wasm_emit_inst(
     // P45-A/P53-A: Inline cls=0..3 (<= 96B) free-list/bump fast path for small-constant pion_alloc_uninit at hot sites only
     // (automatically disabled when PROF_ALLOC is set since pion_alloc_uninit is omitted from ctx.internal_map)
     if is_hot_site && callee == "$pion_alloc_uninit" && inst.args.length() >= 4 && inst.dst.length() > 0 && inst.dst_ty == WASM_TY_I64 {
-      match ctx.internal_map.get("pion_alloc_uninit") {
+      match wasm_ctx_internal_get(ctx, "pion_alloc_uninit") {
         Some(alloc_u_fidx) => {
           let raw_sz = wasm_trim(inst.args[1])
           let sz_str = match fctx.const_copies.get(raw_sz) { Some(c) => c; None => raw_sz }
@@ -4128,7 +4683,7 @@ fn wasm_emit_inst(
     }
     // P52-A/P53-A/P82-A: Inline `len < cap && stride == 0` fast path for `pion_arr_push_owned(arr, val)` at hot sites only
     if is_hot_site && callee == "$pion_arr_push_owned" && inst.args.length() >= 3 && inst.dst.length() == 0 {
-      match ctx.internal_map.get("pion_arr_push_owned") {
+      match wasm_ctx_internal_get(ctx, "pion_arr_push_owned") {
         Some(arr_po_fidx) => {
           let p_lidx = if fctx.alloc_tmp_i32 >= 0 {
             fctx.alloc_tmp_i32
@@ -4189,7 +4744,7 @@ fn wasm_emit_inst(
     if callee.code_unit_at(0) == 36 {
       let sym = slice_str(callee, 1, callee.length())
       let mut emitted_native_math = false
-      if ctx.native_math_wrappers.contains(sym) {
+      if wasm_ctx_has_native_math(ctx, sym) {
         let (math_op, math_ty) = wasm_native_float_math_op(sym)
         if math_op != 0 && inst.arg_tys.length() == 1 && inst.arg_tys[0] == math_ty && inst.dst_ty == math_ty {
           code.push(math_op)
@@ -4199,23 +4754,28 @@ fn wasm_emit_inst(
       }
       if !emitted_native_math {
         let mut called_fidx = -1
-        match ctx.internal_map.get(sym) {
+        match wasm_ctx_internal_get(ctx, sym) {
           Some(fidx) => {
             called_fidx = fidx
             code.push(0x10) // call
             wasm_push_u32(code, fidx)
-            actual_ret = match ctx.internal_ret_tys.get(sym) {
-              Some(rt) => rt
-              None => WASM_TY_VOID
+            let sidx = wasm_ctx_func_sig_idx(ctx, fidx)
+            if sidx >= 0 {
+              actual_ret = ctx.sigs[sidx].ret_ty
+            } else {
+              actual_ret = match ctx.internal_ret_tys.get(sym) {
+                Some(rt) => rt
+                None => WASM_TY_VOID
+              }
             }
           }
           None =>
-          match ctx.import_map.get(sym) {
+          match wasm_ctx_import_get(ctx, sym) {
             Some(iidx) => {
               called_fidx = iidx
               code.push(0x10) // call
               wasm_push_u32(code, iidx)
-              actual_ret = ctx.import_ret_tys[iidx]
+              actual_ret = wasm_ctx_import_ret_ty(ctx, iidx)
             }
             None => {
               let (math_op, math_ty) = wasm_native_float_math_op(sym)
@@ -4228,26 +4788,27 @@ fn wasm_emit_inst(
             }
           }
         }
-        if called_fidx >= 0 && called_fidx < ctx.func_sig_idxs.length() {
-          let target_sig = ctx.sigs[ctx.func_sig_idxs[called_fidx]]
+        let called_sidx = wasm_ctx_func_sig_idx(ctx, called_fidx)
+        if called_sidx >= 0 {
+          let target_sig = ctx.sigs[called_sidx]
           if !wasm_tys_equal(inst.arg_tys, target_sig.param_tys) {
-            if ctx.err.length() == 0 {
-              ctx.err = "conflicting Wasm ABI call signature for $" + sym
+            if fctx.err.length() == 0 {
+              fctx.err = "conflicting Wasm ABI call signature for $" + sym
             }
           } else if ctx.plugin_abi &&
             (sym == "pion_plugin_alloc" || sym == "pion_plugin_free") &&
             inst.dst_ty != WASM_TY_VOID &&
             inst.dst_ty != target_sig.ret_ty {
-            if ctx.err.length() == 0 {
-              ctx.err = "invalid call signature for canonical " + sym
+            if fctx.err.length() == 0 {
+              fctx.err = "invalid call signature for canonical " + sym
             }
           } else if inst.dst_ty != WASM_TY_VOID &&
             target_sig.ret_ty != WASM_TY_VOID &&
             inst.dst_ty != target_sig.ret_ty {
             let i32_i64_conv = (target_sig.ret_ty == WASM_TY_I64 && inst.dst_ty == WASM_TY_I32) ||
               (target_sig.ret_ty == WASM_TY_I32 && inst.dst_ty == WASM_TY_I64)
-            if !i32_i64_conv && ctx.err.length() == 0 {
-              ctx.err = "conflicting Wasm ABI return type for $" + sym
+            if !i32_i64_conv && fctx.err.length() == 0 {
+              fctx.err = "conflicting Wasm ABI return type for $" + sym
             }
           }
         }
@@ -6309,6 +6870,16 @@ fn wasm_compile_func(
   f : WasmFunc,
   cached_loop_end : Option[Array[Int]],
 ) -> Array[Int] {
+  let (body, _) = wasm_compile_func_checked(ctx, f, cached_loop_end)
+  body
+}
+
+///|
+fn wasm_compile_func_checked(
+  ctx : WasmModCtx,
+  f : WasmFunc,
+  cached_loop_end : Option[Array[Int]],
+) -> (Array[Int], String) {
   let local_idx : Map[String, Int] = Map([])
   let local_ty : Map[String, Int] = Map([])
   let extra_local_tys : Array[Int] = []
@@ -7100,6 +7671,7 @@ fn wasm_compile_func(
     last_set_promoted: false,
     last_ext_pos: -1,
     last_ret_pos: -1,
+    err: "",
   }
 
   let code : Array[Int] = []
@@ -7230,7 +7802,7 @@ fn wasm_compile_func(
     i = i + 1
   }
   wasm_push_bytes(body, code)
-  body
+  (body, fctx.err)
 }
 
 ///|
@@ -16401,6 +16973,354 @@ fn wasm_stream_get_func(
 }
 
 ///|
+pub struct WasmDedupR0Input {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases : WasmFMapStr
+  f_is_root : ImmArray[Bool]
+}
+
+///|
+pub struct WasmDedupR0Chunk {
+  worker : Int
+  stride : Int
+  ret_tys : ImmArray[Int]
+  param_tys_flat : ImmArray[Int]
+  param_tys_lens : ImmArray[Int]
+  loop_callees_flat : ImmArray[String]
+  loop_callees_lens : ImmArray[Int]
+  has_nested : ImmArray[Bool]
+  has_ol : ImmArray[Bool]
+  cfg_names : ImmArray[String]
+  cfg_ples_flat : ImmArray[Int]
+  cfg_ples_lens : ImmArray[Int]
+  bkeys : ImmArray[Int]
+  jnz_err_ai : Int
+  jnz_err : String
+}
+
+///|
+pub struct WasmDedupFpInput {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases : WasmFMapStr
+  cand_lis : ImmArray[Int]
+}
+
+///|
+pub struct WasmModCtxSend {
+  sig_param_flat : ImmArray[Int]
+  sig_param_lens : ImmArray[Int]
+  sig_ret_tys : ImmArray[Int]
+  sig_map : WasmFMapInt
+  import_ret_tys : ImmArray[Int]
+  import_map : WasmFMapInt
+  internal_map : WasmFMapInt
+  native_math : WasmFMapInt
+  data_addrs : WasmFMapInt
+  fn_table_idx : WasmFMapInt
+  slot_drop_masks : WasmFMapI64
+  func_sig_idxs : ImmArray[Int]
+  plugin_abi : Bool
+}
+
+///|
+pub struct WasmCompileInput {
+  ctx_send : WasmModCtxSend
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases : WasmFMapStr
+  par_fis : ImmArray[Int]
+  par_refs : ImmArray[Int]
+  par_cfg_offs : ImmArray[Int]
+  par_cfg_lens : ImmArray[Int]
+  par_cfg_flat : ImmArray[Int]
+  has_direct : Bool
+}
+
+///|
+pub struct WasmCompileChunk {
+  worker : Int
+  stride : Int
+  raw_bytes : ImmArray[Byte]
+  body_lens : ImmArray[Int]
+  err_fi : Int
+  err : String
+}
+
+///|
+pub struct WasmParHooks {
+  parallel : Bool
+  run_r0 : (WasmDedupR0Input) -> Array[WasmDedupR0Chunk]
+  run_fp : (WasmDedupFpInput) -> Array[ImmArray[String]]
+  run_compile : (WasmCompileInput, () -> Unit) -> Array[WasmCompileChunk]
+}
+
+///|
+fn wasm_snapshot_ctx(ctx : WasmModCtx) -> WasmModCtxSend {
+  let sig_param_flat : Array[Int] = []
+  let sig_param_lens : Array[Int] = []
+  let sig_ret_tys : Array[Int] = []
+  let mut si = 0
+  while si < ctx.sigs.length() {
+    let sg = ctx.sigs[si]
+    sig_ret_tys.push(sg.ret_ty)
+    sig_param_lens.push(sg.param_tys.length())
+    let mut pi = 0
+    while pi < sg.param_tys.length() {
+      sig_param_flat.push(sg.param_tys[pi])
+      pi = pi + 1
+    }
+    si = si + 1
+  }
+  WasmModCtxSend::{
+    sig_param_flat: ImmArray::from_array(sig_param_flat),
+    sig_param_lens: ImmArray::from_array(sig_param_lens),
+    sig_ret_tys: ImmArray::from_array(sig_ret_tys),
+    sig_map: wasm_fmap_int_from_int_map(ctx.sig_map),
+    import_ret_tys: ImmArray::from_array(ctx.import_ret_tys),
+    import_map: wasm_fmap_int_from_int_map(ctx.import_map),
+    internal_map: wasm_fmap_int_from_int_map(ctx.internal_map),
+    native_math: wasm_fmap_int_from_bool_map(ctx.native_math_wrappers),
+    data_addrs: wasm_fmap_int_from_int_map(ctx.data_addrs),
+    fn_table_idx: wasm_fmap_int_from_int_map(ctx.fn_table_idx),
+    slot_drop_masks: wasm_fmap_i64_from_map(ctx.slot_drop_masks),
+    func_sig_idxs: ImmArray::from_array(ctx.func_sig_idxs),
+    plugin_abi: ctx.plugin_abi,
+  }
+}
+
+///|
+fn wasm_rebuild_ctx(s : WasmModCtxSend) -> WasmModCtx {
+  let sigs : Array[WasmSig] = []
+  let mut p_off = 0
+  let mut si = 0
+  while si < s.sig_ret_tys.length() {
+    let plen = s.sig_param_lens[si]
+    let ptys : Array[Int] = []
+    let mut pi = 0
+    while pi < plen {
+      ptys.push(s.sig_param_flat[p_off + pi])
+      pi = pi + 1
+    }
+    p_off = p_off + plen
+    sigs.push(WasmSig::{ param_tys: ptys, ret_ty: s.sig_ret_tys[si] })
+    si = si + 1
+  }
+  WasmModCtx::{
+    sigs: sigs,
+    sig_map: Map([]),
+    import_names: [],
+    import_mods: [],
+    import_fields: [],
+    import_sigs: [],
+    import_ret_tys: [],
+    import_map: Map([]),
+    internal_map: Map([]),
+    internal_ret_tys: Map([]),
+    native_math_wrappers: Map([]),
+    data_addrs: Map([]),
+    fn_table_idx: Map([]),
+    fn_table_list: [],
+    slot_drop_masks: Map([]),
+    func_sig_idxs: [],
+    plugin_abi: s.plugin_abi,
+    frozen: Some(s),
+  }
+}
+
+///|
+fn wasm_imm_bytes_slice_to_bytes(raw : ImmArray[Byte], off : Int, len : Int) -> Bytes {
+  if len <= 0 {
+    return Bytes::new(0)
+  }
+  let p = ptr_alloc(len.to_int64())
+  let mut i = 0
+  while i < len {
+    ptr_write_u8(p, i.to_int64(), raw[off + i].to_int() & 0xFF)
+    i = i + 1
+  }
+  let b = bytes_from_ptr(p, len)
+  ptr_free(p)
+  b
+}
+
+///|
+pub fn wasm_dedup_r0_stride(
+  inp : WasmDedupR0Input,
+  worker : Int,
+  stride : Int,
+) -> WasmDedupR0Chunk {
+  let n_live = inp.fidx.f_name.length()
+  let empty_tys : Array[Int] = []
+  let empty_strs : Array[String] = []
+  let ret_tys : Array[Int] = []
+  let param_tys_flat : Array[Int] = []
+  let param_tys_lens : Array[Int] = []
+  let loop_callees_flat : Array[String] = []
+  let loop_callees_lens : Array[Int] = []
+  let has_nested : Array[Bool] = []
+  let has_ol : Array[Bool] = []
+  let cfg_names : Array[String] = []
+  let cfg_ples_flat : Array[Int] = []
+  let cfg_ples_lens : Array[Int] = []
+  let bkeys : Array[Int] = []
+  let mut jnz_err_ai = -1
+  let mut jnz_err = ""
+  let mut ai = worker
+  while ai < n_live {
+    let f = wasm_materialize_live_func_idx(inp.units, inp.fidx, ai, inp.aliases, empty_tys)
+    if jnz_err.length() == 0 {
+      match wasm_check_strict_jnz_one(f) {
+        Ok(_) => ()
+        Err(msg) => {
+          jnz_err_ai = ai
+          jnz_err = msg
+        }
+      }
+    }
+    ret_tys.push(f.ret_ty)
+    param_tys_lens.push(f.param_tys.length())
+    let mut pi = 0
+    while pi < f.param_tys.length() {
+      param_tys_flat.push(f.param_tys[pi])
+      pi = pi + 1
+    }
+    let (lcallees, h_nested, h_ol, ple) = wasm_func_loop_meta(f, empty_strs, empty_tys)
+    loop_callees_lens.push(lcallees.length())
+    let mut li = 0
+    while li < lcallees.length() {
+      loop_callees_flat.push(lcallees[li])
+      li = li + 1
+    }
+    has_nested.push(h_nested)
+    has_ol.push(h_ol)
+    if ple.length() > 0 {
+      cfg_names.push(f.name)
+      cfg_ples_lens.push(ple.length())
+      let mut ci = 0
+      while ci < ple.length() {
+        cfg_ples_flat.push(ple[ci])
+        ci = ci + 1
+      }
+    }
+    if !inp.f_is_root[ai] {
+      bkeys.push(wasm_func_bucket_key(f))
+    } else {
+      bkeys.push(0)
+    }
+    ai = ai + stride
+  }
+  WasmDedupR0Chunk::{
+    worker: worker,
+    stride: stride,
+    ret_tys: ImmArray::from_array(ret_tys),
+    param_tys_flat: ImmArray::from_array(param_tys_flat),
+    param_tys_lens: ImmArray::from_array(param_tys_lens),
+    loop_callees_flat: ImmArray::from_array(loop_callees_flat),
+    loop_callees_lens: ImmArray::from_array(loop_callees_lens),
+    has_nested: ImmArray::from_array(has_nested),
+    has_ol: ImmArray::from_array(has_ol),
+    cfg_names: ImmArray::from_array(cfg_names),
+    cfg_ples_flat: ImmArray::from_array(cfg_ples_flat),
+    cfg_ples_lens: ImmArray::from_array(cfg_ples_lens),
+    bkeys: ImmArray::from_array(bkeys),
+    jnz_err_ai: jnz_err_ai,
+    jnz_err: jnz_err,
+  }
+}
+
+///|
+pub fn wasm_dedup_fp_stride(
+  inp : WasmDedupFpInput,
+  worker : Int,
+  stride : Int,
+) -> ImmArray[String] {
+  let n_cands = inp.cand_lis.length()
+  let empty_tys : Array[Int] = []
+  let out : Array[String] = []
+  let mut ci = worker
+  while ci < n_cands {
+    let li = inp.cand_lis[ci]
+    let f = wasm_materialize_live_func_idx(inp.units, inp.fidx, li, inp.aliases, empty_tys)
+    out.push(wasm_func_fingerprint(f))
+    ci = ci + stride
+  }
+  ImmArray::from_array(out)
+}
+
+///|
+pub fn wasm_compile_stride(
+  inp : WasmCompileInput,
+  worker : Int,
+  stride : Int,
+) -> WasmCompileChunk {
+  let ctx = wasm_rebuild_ctx(inp.ctx_send)
+  let n_par = inp.par_fis.length()
+  let empty_tys : Array[Int] = []
+  let raw_bytes : Array[Byte] = []
+  let body_lens : Array[Int] = []
+  let mut err_fi = -1
+  let mut err = ""
+  let mut pi = worker
+  while pi < n_par {
+    let fi = inp.par_fis[pi]
+    let r = inp.par_refs[pi]
+    let f = wasm_materialize_live_func_idx(inp.units, inp.fidx, r, inp.aliases, empty_tys)
+    let clen = inp.par_cfg_lens[pi]
+    let cached_ple : Option[Array[Int]] = if clen > 0 {
+      let coff = inp.par_cfg_offs[pi]
+      let ple : Array[Int] = []
+      let mut cj = 0
+      while cj < clen {
+        ple.push(inp.par_cfg_flat[coff + cj])
+        cj = cj + 1
+      }
+      Some(ple)
+    } else {
+      None
+    }
+    let (raw_body, fn_err) = wasm_compile_func_checked(ctx, f, cached_ple)
+    if fn_err.length() > 0 && err.length() == 0 {
+      err_fi = fi
+      err = fn_err
+    }
+    body_lens.push(raw_body.length())
+    let mut bi = 0
+    while bi < raw_body.length() {
+      raw_bytes.push((raw_body[bi] & 0xFF).to_byte())
+      bi = bi + 1
+    }
+    pi = pi + stride
+  }
+  WasmCompileChunk::{
+    worker: worker,
+    stride: stride,
+    raw_bytes: ImmArray::from_array(raw_bytes),
+    body_lens: ImmArray::from_array(body_lens),
+    err_fi: err_fi,
+    err: err,
+  }
+}
+
+///|
+pub fn wasm_par_hooks_serial() -> WasmParHooks {
+  WasmParHooks::{
+    parallel: false,
+    run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
+      [wasm_dedup_r0_stride(inp, 0, 1)]
+    },
+    run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
+      [wasm_dedup_fp_stride(inp, 0, 1)]
+    },
+    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
+      on_main()
+      [wasm_compile_stride(inp, 0, 1)]
+    },
+  }
+}
+
+///|
 /// Streaming zero-materialization equivalent of `wasm_parse_ssa_live_units` +
 /// `wasm_verify_strict_jnz` + `wasm_dedup_module` + `wasm_outline_nested_loops_cached` +
 /// `slot_drop_masks`: keeps at most ONE `WasmFunc` live in memory at a time (plus the
@@ -16410,9 +17330,10 @@ fn wasm_stream_dedup_and_prepare(
   units : Array[String],
   idx_live : WasmIndexedLive,
   on_stage : (String) -> Unit,
+  par_hooks : WasmParHooks,
 ) -> WasmStreamReady {
   let empty_tys : Array[Int] = []
-  let aliases : Map[String, String] = Map([])
+  let mut aliases : Map[String, String] = Map([])
   let alias_keys : Array[String] = []
   let mut aki = 0
   while aki < idx_live.raw_fn_alias_keys.length() {
@@ -16523,39 +17444,158 @@ fn wasm_stream_dedup_and_prepare(
   }
 
   // 2. Streaming multi-round identical-function dedup (up to 6 rounds) + strict-jnz check on round 0
+  let use_par_dedup = par_hooks.parallel && n_live >= 64
+  let units_imm = if use_par_dedup { ImmArray::from_array(units) } else { ImmArray::new() }
+  let fidx = if use_par_dedup {
+    WasmLiveFuncIdx::{
+      f_unit: ImmArray::from_array(idx_live.f_unit),
+      f_name: ImmArray::from_array(idx_live.f_name),
+      f_exp: ImmArray::from_array(idx_live.f_exp),
+      f_ha: ImmArray::from_array(idx_live.f_ha),
+      f_hb: ImmArray::from_array(idx_live.f_hb),
+      f_ba: ImmArray::from_array(idx_live.f_ba),
+      f_bb: ImmArray::from_array(idx_live.f_bb),
+      dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+    }
+  } else {
+    WasmLiveFuncIdx::{
+      f_unit: ImmArray::new(),
+      f_name: ImmArray::new(),
+      f_exp: ImmArray::new(),
+      f_ha: ImmArray::new(),
+      f_hb: ImmArray::new(),
+      f_ba: ImmArray::new(),
+      f_bb: ImmArray::new(),
+      dead_icp: wasm_fmap_int_empty(),
+    }
+  }
   let cfg_cache : Map[String, Array[Int]] = Map([])
   let mut prev_bucket_cnt : Map[Int, Int] = Map([])
   let mut changed_raw_syms : Map[String, Bool] = Map([])
+  let mut r0_aliases_fmap = wasm_fmap_str_empty()
   let mut round = 0
   while round < 6 {
     let bucket_cnt : Map[Int, Int] = Map([])
     let bucket_dirty : Map[Int, Bool] = Map([])
-    let mut ai = 0
-    while ai < active.length() {
-      let li = active[ai]
-      if round == 0 {
-        let f = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
-        wasm_verify_strict_jnz_one(f)
-        live_ret_tys[li] = f.ret_ty
-        live_param_tys[li] = f.param_tys
-        let (lcallees, has_nested, has_ol, ple) = wasm_func_loop_meta(f, empty_strs, empty_tys)
-        live_loop_callees[li] = lcallees
-        live_has_nested_loop[li] = has_nested
-        live_has_ol_ref[li] = has_ol
-        if ple.length() > 0 {
-          cfg_cache.set(f.name, ple)
-        }
-        if !f_is_root[ai] {
-          let bk = wasm_func_bucket_key(f)
-          f_bkeys[ai] = bk
-          let prev = match bucket_cnt.get(bk) {
-            Some(c) => c
-            None => 0
+    if round == 0 {
+      if use_par_dedup {
+        r0_aliases_fmap = wasm_fmap_str_from_map(aliases)
+        let r0_chunks = (par_hooks.run_r0)(
+          WasmDedupR0Input::{
+            units: units_imm,
+            fidx: fidx,
+            aliases: r0_aliases_fmap,
+            f_is_root: ImmArray::from_array(f_is_root),
+          },
+        )
+        let mut best_jnz_ai = -1
+        let mut best_jnz_err = ""
+        let mut ci = 0
+        while ci < r0_chunks.length() {
+          let ch = r0_chunks[ci]
+          if ch.jnz_err.length() > 0 && (best_jnz_ai < 0 || ch.jnz_err_ai < best_jnz_ai) {
+            best_jnz_ai = ch.jnz_err_ai
+            best_jnz_err = ch.jnz_err
           }
-          bucket_cnt.set(bk, prev + 1)
-          bucket_dirty.set(bk, true)
+          let mut k = 0
+          let mut p_off = 0
+          let mut l_off = 0
+          let mut ai = ch.worker
+          let st = ch.stride
+          while k < ch.ret_tys.length() {
+            live_ret_tys[ai] = ch.ret_tys[k]
+            let plen = ch.param_tys_lens[k]
+            if plen > 0 {
+              let ptys : Array[Int] = []
+              let mut pi = 0
+              while pi < plen {
+                ptys.push(ch.param_tys_flat[p_off + pi])
+                pi = pi + 1
+              }
+              live_param_tys[ai] = ptys
+              p_off = p_off + plen
+            }
+            let llen = ch.loop_callees_lens[k]
+            if llen > 0 {
+              let lcs : Array[String] = []
+              let mut lci = 0
+              while lci < llen {
+                lcs.push(ch.loop_callees_flat[l_off + lci])
+                lci = lci + 1
+              }
+              live_loop_callees[ai] = lcs
+              l_off = l_off + llen
+            }
+            live_has_nested_loop[ai] = ch.has_nested[k]
+            live_has_ol_ref[ai] = ch.has_ol[k]
+            f_bkeys[ai] = ch.bkeys[k]
+            ai = ai + st
+            k = k + 1
+          }
+          let mut c_off = 0
+          k = 0
+          while k < ch.cfg_names.length() {
+            let clen = ch.cfg_ples_lens[k]
+            let ple : Array[Int] = []
+            let mut cj = 0
+            while cj < clen {
+              ple.push(ch.cfg_ples_flat[c_off + cj])
+              cj = cj + 1
+            }
+            c_off = c_off + clen
+            cfg_cache.set(ch.cfg_names[k], ple)
+            k = k + 1
+          }
+          ci = ci + 1
+        }
+        if best_jnz_err.length() > 0 {
+          abort(best_jnz_err)
+        }
+        let mut ai = 0
+        while ai < active.length() {
+          if !f_is_root[ai] {
+            let bk = f_bkeys[ai]
+            let prev = match bucket_cnt.get(bk) {
+              Some(c) => c
+              None => 0
+            }
+            bucket_cnt.set(bk, prev + 1)
+            bucket_dirty.set(bk, true)
+          }
+          ai = ai + 1
         }
       } else {
+        let mut ai = 0
+        while ai < active.length() {
+          let li = active[ai]
+          let f = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
+          wasm_verify_strict_jnz_one(f)
+          live_ret_tys[li] = f.ret_ty
+          live_param_tys[li] = f.param_tys
+          let (lcallees, has_nested, has_ol, ple) = wasm_func_loop_meta(f, empty_strs, empty_tys)
+          live_loop_callees[li] = lcallees
+          live_has_nested_loop[li] = has_nested
+          live_has_ol_ref[li] = has_ol
+          if ple.length() > 0 {
+            cfg_cache.set(f.name, ple)
+          }
+          if !f_is_root[ai] {
+            let bk = wasm_func_bucket_key(f)
+            f_bkeys[ai] = bk
+            let prev = match bucket_cnt.get(bk) {
+              Some(c) => c
+              None => 0
+            }
+            bucket_cnt.set(bk, prev + 1)
+            bucket_dirty.set(bk, true)
+          }
+          ai = ai + 1
+        }
+      }
+    } else {
+      let mut ai = 0
+      while ai < active.length() {
+        let li = active[ai]
         if !f_is_root[ai] {
           // `wasm_func_bucket_key` depends only on signature, CFG/instruction shape,
           // opcodes, and numeric literals (alpha- & alias-invariant), so rewriting
@@ -16583,10 +17623,42 @@ fn wasm_stream_dedup_and_prepare(
             }
           }
         }
+        ai = ai + 1
+      }
+    }
+    prev_bucket_cnt = bucket_cnt
+
+    let cand_lis : Array[Int] = []
+    let mut ai = 0
+    while ai < active.length() {
+      let li = active[ai]
+      if !f_is_root[ai] {
+        let bk = f_bkeys[ai]
+        let bcnt = match bucket_cnt.get(bk) {
+          Some(c) => c
+          None => 0
+        }
+        if bcnt > 1 && bucket_dirty.contains(bk) {
+          cand_lis.push(li)
+        }
       }
       ai = ai + 1
     }
-    prev_bucket_cnt = bucket_cnt
+    let use_par_fp = use_par_dedup && cand_lis.length() >= 64
+    let fp_chunks = if use_par_fp {
+      let fp_aliases = if round == 0 { r0_aliases_fmap } else { wasm_fmap_str_from_map(aliases) }
+      (par_hooks.run_fp)(
+        WasmDedupFpInput::{
+          units: units_imm,
+          fidx: fidx,
+          aliases: fp_aliases,
+          cand_lis: ImmArray::from_array(cand_lis),
+        },
+      )
+    } else {
+      []
+    }
+    let fp_nw = fp_chunks.length()
 
     let fn_aliases : Map[String, String] = Map([])
     let fn_alias_keys : Array[String] = []
@@ -16595,6 +17667,7 @@ fn wasm_stream_dedup_and_prepare(
     let next_bkeys : Array[Int] = []
     let next_is_root : Array[Bool] = []
     let mut merged = 0
+    let mut fp_ci = 0
     ai = 0
     while ai < active.length() {
       let li = active[ai]
@@ -16606,16 +17679,23 @@ fn wasm_stream_dedup_and_prepare(
           None => 0
         }
         if bcnt > 1 && bucket_dirty.contains(bk) {
-          let f = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
-          let fp = wasm_func_fingerprint(f)
+          let fp = if use_par_fp {
+            let s = fp_chunks[fp_ci % fp_nw][fp_ci / fp_nw]
+            fp_ci = fp_ci + 1
+            s
+          } else {
+            let f = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
+            wasm_func_fingerprint(f)
+          }
+          let fname = idx_live.f_name[li]
           match seen_fp.get(fp) {
             Some(canon) => {
-              fn_aliases.set(f.name, canon)
-              fn_alias_keys.push(f.name)
+              fn_aliases.set(fname, canon)
+              fn_alias_keys.push(fname)
               merged = merged + 1
               kept = false
             }
-            None => seen_fp.set(fp, f.name)
+            None => seen_fp.set(fp, fname)
           }
         }
       }
@@ -17066,17 +18146,18 @@ fn wasm_check_helper_callee_sig(
   sym : String,
   want_ptys : Array[Int],
   want_rty : Int,
+  errs : Array[String],
 ) -> Int {
   if fidx < 0 || fidx >= ctx.func_sig_idxs.length() {
-    if ctx.err.length() == 0 {
-      ctx.err = "missing Wasm callee for $" + sym
+    if errs.length() == 0 {
+      errs.push("missing Wasm callee for $" + sym)
     }
     return 0
   }
   let sig = ctx.sigs[ctx.func_sig_idxs[fidx]]
   if !wasm_tys_equal(sig.param_tys, want_ptys) || sig.ret_ty != want_rty {
-    if ctx.err.length() == 0 {
-      ctx.err = "conflicting Wasm ABI signature for $" + sym
+    if errs.length() == 0 {
+      errs.push("conflicting Wasm ABI signature for $" + sym)
     }
   }
   fidx
@@ -17797,6 +18878,25 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
   wasm_flags : Int,
   on_stage : (String) -> Unit,
 ) -> Result[Bytes, String] {
+  emit_wasm_from_ssa_units_prof_flags_checked_par(
+    units,
+    emit_names,
+    prof_mask,
+    wasm_flags,
+    on_stage,
+    wasm_par_hooks_serial(),
+  )
+}
+
+///|
+pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
+  units : Array[String],
+  emit_names : Bool,
+  prof_mask : Int,
+  wasm_flags : Int,
+  on_stage : (String) -> Unit,
+  par_hooks : WasmParHooks,
+) -> Result[Bytes, String] {
   let effective_emit_names = emit_names || prof_mask != 0
   let prof_alloc = (prof_mask & WASM_PROF_ALLOC) != 0
   let prof_rc = (prof_mask & WASM_PROF_RC) != 0
@@ -17810,7 +18910,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
   }
   on_stage("disambiguate(units=" + safe_units.length().to_string() + ")")
   let mut idx_live = wasm_index_live_units(safe_units, on_stage)
-  let stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage)
+  let mut stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage, par_hooks)
   let slot_drop_masks = stream.slot_drop_masks
   let mut n_funcs = stream.f_names.length()
   let empty_tys : Array[Int] = []
@@ -17916,7 +19016,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     slot_drop_masks: slot_drop_masks,
     func_sig_idxs: [],
     plugin_abi: plugin_abi,
-    err: "",
+    frozen: None,
   }
 
   // 1. Lay out static data starting at WASM_DATA_BASE:
@@ -19606,25 +20706,174 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
   on_stage("wasm_layout_imports")
   let user_code_bodies : Array[Bytes] = []
   let code_bodies : Array[Array[Int]] = []
-  fi = 0
-  while fi < n_funcs {
-    let fname = stream.f_names[fi]
-    let bb_ty = wasm_black_box_ty(fname)
-    if bb_ty != WASM_TY_VOID && stream.f_param_tys[fi].length() == 1 && stream.f_ret_tys[fi] == bb_ty {
-      user_code_bodies.push(wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
-    } else {
-      let f = wasm_stream_get_func(safe_units, idx_live, stream, fi, empty_tys)
-      user_code_bodies.push(wasm_int_array_to_bytes(wasm_compile_func(ctx, f, stream.cfg_cache.get(fname))))
+  let mut best_err_fi = -1
+  let mut best_err = ""
+  if par_hooks.parallel && n_funcs >= 64 {
+    let direct_bodies : Map[Int, Bytes] = Map([])
+    let direct_fis : Array[Int] = []
+    let par_fis : Array[Int] = []
+    let par_refs : Array[Int] = []
+    let par_cfg_offs : Array[Int] = []
+    let par_cfg_lens : Array[Int] = []
+    let par_cfg_flat : Array[Int] = []
+    fi = 0
+    while fi < n_funcs {
+      let fname = stream.f_names[fi]
+      let bb_ty = wasm_black_box_ty(fname)
+      if bb_ty != WASM_TY_VOID && stream.f_param_tys[fi].length() == 1 && stream.f_ret_tys[fi] == bb_ty {
+        direct_bodies.set(fi, wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
+      } else {
+        let r = stream.slot_ref[fi]
+        let is_direct = stream.slot_is_extra[fi] || stream.outlined_overrides.contains(r)
+        if is_direct {
+          direct_fis.push(fi)
+        } else {
+          par_fis.push(fi)
+          par_refs.push(r)
+          match stream.cfg_cache.get(fname) {
+            Some(ple) => {
+              par_cfg_offs.push(par_cfg_flat.length())
+              par_cfg_lens.push(ple.length())
+              let mut cj = 0
+              while cj < ple.length() {
+                par_cfg_flat.push(ple[cj])
+                cj = cj + 1
+              }
+            }
+            None => {
+              par_cfg_offs.push(0)
+              par_cfg_lens.push(0)
+            }
+          }
+        }
+      }
+      fi = fi + 1
     }
-    fi = fi + 1
+    let compile_direct = fn() -> Unit {
+      let mut di = 0
+      while di < direct_fis.length() {
+        let dfi = direct_fis[di]
+        let fname = stream.f_names[dfi]
+        let f = wasm_stream_get_func(safe_units, idx_live, stream, dfi, empty_tys)
+        let (raw_body, fn_err) = wasm_compile_func_checked(ctx, f, stream.cfg_cache.get(fname))
+        if fn_err.length() > 0 && best_err.length() == 0 {
+          best_err_fi = dfi
+          best_err = fn_err
+        }
+        direct_bodies.set(dfi, wasm_int_array_to_bytes(raw_body))
+        di = di + 1
+      }
+    }
+    let mut c_chunks = if par_fis.length() > 0 {
+      let compile_fidx = WasmLiveFuncIdx::{
+        f_unit: ImmArray::from_array(idx_live.f_unit),
+        f_name: ImmArray::from_array(idx_live.f_name),
+        f_exp: ImmArray::from_array(idx_live.f_exp),
+        f_ha: ImmArray::from_array(idx_live.f_ha),
+        f_hb: ImmArray::from_array(idx_live.f_hb),
+        f_ba: ImmArray::from_array(idx_live.f_ba),
+        f_bb: ImmArray::from_array(idx_live.f_bb),
+        dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+      }
+      (par_hooks.run_compile)(
+        WasmCompileInput::{
+          ctx_send: wasm_snapshot_ctx(ctx),
+          units: ImmArray::from_array(safe_units),
+          fidx: compile_fidx,
+          aliases: wasm_fmap_str_from_map(stream.aliases),
+          par_fis: ImmArray::from_array(par_fis),
+          par_refs: ImmArray::from_array(par_refs),
+          par_cfg_offs: ImmArray::from_array(par_cfg_offs),
+          par_cfg_lens: ImmArray::from_array(par_cfg_lens),
+          par_cfg_flat: ImmArray::from_array(par_cfg_flat),
+          has_direct: direct_fis.length() >= 32,
+        },
+        compile_direct,
+      )
+    } else {
+      compile_direct()
+      []
+    }
+    let mut cci = 0
+    while cci < c_chunks.length() {
+      let ch = c_chunks[cci]
+      if ch.err.length() > 0 && (best_err_fi < 0 || ch.err_fi < best_err_fi) {
+        best_err_fi = ch.err_fi
+        best_err = ch.err
+      }
+      cci = cci + 1
+    }
+    if best_err.length() > 0 {
+      return Err(best_err)
+    }
+    let c_nw = c_chunks.length()
+    let chunk_offs : Array[Int] = []
+    let chunk_idx : Array[Int] = []
+    cci = 0
+    while cci < c_nw {
+      chunk_offs.push(0)
+      chunk_idx.push(0)
+      cci = cci + 1
+    }
+    let mut par_ci = 0
+    fi = 0
+    while fi < n_funcs {
+      match direct_bodies.get(fi) {
+        Some(b) => user_code_bodies.push(b)
+        None => {
+          let w = par_ci % c_nw
+          let k = chunk_idx[w]
+          let off = chunk_offs[w]
+          let blen = c_chunks[w].body_lens[k]
+          user_code_bodies.push(wasm_imm_bytes_slice_to_bytes(c_chunks[w].raw_bytes, off, blen))
+          chunk_offs[w] = off + blen
+          chunk_idx[w] = k + 1
+          par_ci = par_ci + 1
+        }
+      }
+      fi = fi + 1
+    }
+    c_chunks = []
+  } else {
+    fi = 0
+    while fi < n_funcs {
+      let fname = stream.f_names[fi]
+      let bb_ty = wasm_black_box_ty(fname)
+      if bb_ty != WASM_TY_VOID && stream.f_param_tys[fi].length() == 1 && stream.f_ret_tys[fi] == bb_ty {
+        user_code_bodies.push(wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
+      } else {
+        let f = wasm_stream_get_func(safe_units, idx_live, stream, fi, empty_tys)
+        let (raw_body, fn_err) = wasm_compile_func_checked(ctx, f, stream.cfg_cache.get(fname))
+        if fn_err.length() > 0 && best_err.length() == 0 {
+          best_err_fi = fi
+          best_err = fn_err
+        }
+        user_code_bodies.push(wasm_int_array_to_bytes(raw_body))
+      }
+      fi = fi + 1
+    }
+    if best_err.length() > 0 {
+      return Err(best_err)
+    }
   }
-  if ctx.err.length() > 0 {
-    return Err(ctx.err)
+  let stream_f_names = stream.f_names
+  let stream_f_exps = stream.f_exps
+  let stream_has_explicit_roots = stream.has_explicit_roots
+  stream = WasmStreamReady::{
+    datas: [],
+    aliases: Map([]),
+    slot_drop_masks: Map([]),
+    slot_is_extra: [],
+    slot_ref: [],
+    f_names: [],
+    f_exps: [],
+    f_ret_tys: [],
+    f_param_tys: [],
+    outlined_overrides: Map([]),
+    extra_funcs: [],
+    cfg_cache: Map([]),
+    has_explicit_roots: false,
   }
-  stream.cfg_cache.clear()
-  stream.outlined_overrides.clear()
-  stream.extra_funcs.clear()
-  stream.aliases.clear()
   safe_units = []
   idx_live = WasmIndexedLive::{
     datas: [],
@@ -19641,6 +20890,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     has_explicit_roots: false,
   }
   on_stage("wasm_compile_func(n=" + user_code_bodies.length().to_string() + ")")
+  let helper_errs : Array[String] = []
   let n_user_bodies = user_code_bodies.length()
   let rc_inc_call_idx = if rc_inc_internal_idx >= 0 {
     rc_inc_internal_idx
@@ -19827,6 +21077,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
       "pion_panic_oob",
       [WASM_TY_I64, WASM_TY_I64],
       WASM_TY_VOID,
+      helper_errs,
     )
   }
   if uses_arr_set {
@@ -20104,6 +21355,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
       "pion_ptr_alloc",
       [WASM_TY_I64],
       WASM_TY_I64,
+      helper_errs,
     )
     code_bodies.push(wasm_build_plugin_alloc_body(pa_idx))
   }
@@ -20122,11 +21374,12 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
       "pion_ptr_free",
       [WASM_TY_I64],
       WASM_TY_VOID,
+      helper_errs,
     )
     code_bodies.push(wasm_build_plugin_free_body(pf_idx))
   }
-  if ctx.err.length() > 0 {
-    return Err(ctx.err)
+  if helper_errs.length() > 0 {
+    return Err(helper_errs[0])
   }
   if need_wasm_start_fn {
     code_bodies.push(
@@ -20361,11 +21614,11 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked(
     exp_kinds.push(0x00)
     exp_idxs.push(plugin_free_internal_idx)
   }
-  let has_explicit_roots = stream.has_explicit_roots
+  let has_explicit_roots = stream_has_explicit_roots
   fi = 0
   while fi < n_funcs {
-    if wasm_is_export_root_name(stream.f_names[fi], stream.f_exps[fi], has_explicit_roots) {
-      exp_names.push(stream.f_names[fi])
+    if wasm_is_export_root_name(stream_f_names[fi], stream_f_exps[fi], has_explicit_roots) {
+      exp_names.push(stream_f_names[fi])
       exp_kinds.push(0x00)
       exp_idxs.push(user_fn_base + fi)
     }
