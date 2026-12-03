@@ -1848,15 +1848,47 @@ test "t_app" {
   if l0::val_l0() + la::val_la() + lb::val_lb() + lc::val_lc() + ld::val_ld() != 40 { panic("bad") }
 }
 EOF
+p_wait_fifo() {
+  python3 - "$1" "$2" <<'PYEOF'
+import errno, os, select, sys, time
+fifo, pid = sys.argv[1], int(sys.argv[2])
+rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+buf = b""
+deadline = time.monotonic() + 30.0
+try:
+    while b"\n" not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise SystemExit(f"timed out waiting on {fifo}")
+        r, _, _ = select.select([rfd], [], [], min(0.1, rem))
+        if r:
+            try:
+                chunk = os.read(rfd, 256)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            if chunk:
+                buf += chunk
+                continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            raise SystemExit(f"process {pid} exited before signaling {fifo}")
+finally:
+    os.close(rfd)
+PYEOF
+}
 P_BAR1="$TMP_DIR/p_bar1"
 mkdir -p "$P_BAR1"
 mkfifo "$P_BAR1/ready.fifo" "$P_BAR1/release.fifo"
 PION_TEST_CAS_BATCH_PIN_BARRIER="$P_BAR1" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" \
   "$PIONC" build --jobs 4 -o "$TMP_DIR/p_bin3" "$WS_P/app" 2>"$TMP_DIR/p_b3.trace" &
 P_B3_PID=$!
-read -r _ < "$P_BAR1/ready.fifo"
+p_wait_fifo "$P_BAR1/ready.fifo" "$P_B3_PID" || fail "Scenario P build barrier wait failed"
 rm -f "$CAS_P/obj/${LB_PREFIX}"*.o
-printf 'go\n' > "$P_BAR1/release.fifo"
+# Open-and-close with 0 bytes so `pion_world_fs_read`'s `fopen` unblocks without SIGPIPE
+: > "$P_BAR1/release.fifo"
 wait "$P_B3_PID" || fail "Scenario P concurrent-evict build failed"
 [ "$("$TMP_DIR/p_bin3")" = "41" ] || fail "Scenario P partial-evict build expected 41"
 grep -q "\[cas\] pkg=lb MISS key=" "$TMP_DIR/p_b3.trace" || fail "Scenario P expected lb MISS after mid-batch .o eviction"
@@ -1880,9 +1912,9 @@ PION_TEST_CAS_BATCH_PIN_BARRIER="$P_BAR2" PION_TEST_CAS_BATCH_PIN_PREFIX="testme
   PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" \
   "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t3.trace" &
 P_T3_PID=$!
-read -r _ < "$P_BAR2/ready.fifo"
+p_wait_fifo "$P_BAR2/ready.fifo" "$P_T3_PID" || fail "Scenario P test barrier wait failed"
 rm -f "$ONE_TB"
-printf 'go\n' > "$P_BAR2/release.fifo"
+: > "$P_BAR2/release.fifo"
 wait "$P_T3_PID" || fail "Scenario P concurrent-evict test failed"
 T3_HITS="$(grep -c "testmeta=.* HIT " "$TMP_DIR/p_t3.trace" || true)"
 T3_MISS="$(grep -c "testmeta=.* MISS " "$TMP_DIR/p_t3.trace" || true)"
