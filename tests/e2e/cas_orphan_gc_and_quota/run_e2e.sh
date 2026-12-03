@@ -186,7 +186,7 @@ for b, name in stale_orphans:
         f.write(b"X" * 2048)
     os.utime(p, (old_t, old_t))
 
-# Stale crashed staging dirs (one lockless legacy, one with unlocked stale `.lock`)
+# Stale crashed staging dirs (one lockless legacy >2h, one with unlocked stale sibling `.lock` >2h)
 stale_dirs = [
     os.path.join(cas, "obj", "cstub_stage_99999"),
     os.path.join(cas, "bin", ".pion_ld.99999.1"),
@@ -198,19 +198,33 @@ for sd in stale_dirs:
         f.write(b"Y" * 512)
     os.utime(inner, (old_t, old_t))
     os.utime(sd, (old_t, old_t))
-stale_lk = os.path.join(stale_dirs[1], ".lock")
+stale_lk = stale_dirs[1] + ".lock"
 with open(stale_lk, "wb") as f:
     f.write(b"")
 os.utime(stale_lk, (old_t, old_t))
 os.utime(stale_dirs[1], (old_t, old_t))
 
-# Active staging dir older than 2 hours BUT holding owner `.lock`: MUST survive prune!
+# Legacy lockless staging dir aged only 5 min (300s < 1h conservative legacy grace): MUST survive!
+legacy_5m_t = time.time() - 300
+legacy_5m_stage = os.path.join(cas, "obj", "cstub_stage_legacy_5m")
+os.makedirs(legacy_5m_stage, exist_ok=True)
+with open(os.path.join(legacy_5m_stage, "slow.o"), "wb") as f:
+    f.write(b"S" * 512)
+os.utime(legacy_5m_stage, (legacy_5m_t, legacy_5m_t))
+
+# Active `.tmp.` file aged 5 min (300s < 1h conservative tmp grace): MUST survive!
+tmp_5m = os.path.join(cas, "obj", "active_compile.o.tmp.99999.1")
+with open(tmp_5m, "wb") as f:
+    f.write(b"T" * 512)
+os.utime(tmp_5m, (legacy_5m_t, legacy_5m_t))
+
+# Active staging dir older than 2 hours BUT holding sibling owner `.lock`: MUST survive prune!
 live_stage = os.path.join(cas, "obj", "cstub_stage_live_owner")
 os.makedirs(live_stage, exist_ok=True)
 live_stage_obj = os.path.join(live_stage, "compiling.o")
 with open(live_stage_obj, "wb") as f:
     f.write(b"L" * 1024)
-live_stage_lk_p = os.path.join(live_stage, ".lock")
+live_stage_lk_p = live_stage + ".lock"
 live_stage_fd = os.open(live_stage_lk_p, os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(live_stage_fd, fcntl.LOCK_EX)
 os.utime(live_stage_obj, (old_t, old_t))
@@ -263,7 +277,11 @@ try:
         assert not os.path.exists(os.path.join(cas, b, name)), f"stale orphan survived: {b}/{name}"
     for sd in stale_dirs:
         assert not os.path.exists(sd), f"stale staging dir survived: {sd}"
+    assert not os.path.exists(stale_lk), f"stale sibling stage lock survived: {stale_lk}"
+    assert os.path.isdir(legacy_5m_stage), "legacy lockless staging dir (<1h) was prematurely swept!"
+    assert os.path.isfile(tmp_5m), "active .tmp. file (<1h) was prematurely swept!"
     assert os.path.isdir(live_stage) and os.path.isfile(live_stage_obj), "active owner-locked staging dir was swept!"
+    assert os.path.isfile(live_stage_lk_p), "active sibling stage lock was removed!"
     assert os.path.isfile(fresh_p), "fresh unindexed file was prematurely swept!"
     assert os.path.islink(sym_p), "symlink should not be removed by regular-file sweep"
     assert os.path.isfile(outside) and open(outside).read() == "keep-me\n", "outside symlink target modified!"
@@ -366,11 +384,11 @@ usigs = [f for f in os.listdir(os.path.join(cas, "usig")) if f.endswith(".sig")]
 assert any(os.path.getsize(os.path.join(cas, "usig", f)) == 0 for f in usigs), "expected 0-byte .sig file"
 PY
 
-# Space in single-file Wasm filename + automatic orphan sweep
+# Space in single-file Wasm AND native `run` filename + automatic orphan sweep + `-o .lock`
 CAS_WSPACE="$TMP_DIR/cas_wspace"
 mkdir -p "$CAS_WSPACE/obj"
 cat > "$TMP_DIR/hello world.pion" <<'EOF'
-fn main(_w : World) -> Unit { () }
+fn main(w : World) -> Unit { io_println(w, "ok_space") }
 EOF
 python3 - "$CAS_WSPACE" <<'PY'
 import os, sys, time
@@ -382,16 +400,49 @@ old_t = time.time() - 7200
 os.utime(p, (old_t, old_t))
 PY
 PION_CACHE_DIR="$CAS_WSPACE" "$PIONC" build --target wasm32 "$TMP_DIR/hello world.pion" > /dev/null
+OUT_SPACE="$(PION_CACHE_DIR="$CAS_WSPACE" "$PIONC" run "$TMP_DIR/hello world.pion")"
+[ "$OUT_SPACE" = "ok_space" ] || { echo "FAIL hello world run: $OUT_SPACE" >&2; exit 1; }
+# Verify `-o .lock` never collides with sibling stage owner lock (POSIX & Windows).
+mkdir -p "$TMP_DIR/dotlock_out"
+PION_CACHE_DIR="$CAS_WSPACE" "$PIONC" build --target wasm32 "$TMP_DIR/hello world.pion" -o "$TMP_DIR/dotlock_out/.lock" > /dev/null
+[ -s "$TMP_DIR/dotlock_out/.lock" ] || { echo "FAIL: -o .lock output missing" >&2; exit 1; }
 python3 - "$CAS_WSPACE" <<'PY'
 import os, sys
 cas = sys.argv[1]
-assert os.path.isfile(os.path.join(cas, "index.tsv")), "space-filename wasm build skipped index.tsv!"
+assert os.path.isfile(os.path.join(cas, "index.tsv")), "space-filename build skipped index.tsv!"
 keys = [line.split("\t")[0] for line in open(os.path.join(cas, "index.tsv")) if line.strip()]
 assert any(k.startswith("nativebin:") and k.endswith(".wasm") for k in keys), f"missing wasm key: {keys}"
+assert any(k.startswith("nativebin:") and not k.endswith(".wasm") for k in keys), f"missing native space-filename key: {keys}"
 assert not os.path.exists(os.path.join(cas, "obj", "wspace_stale.o")), "single-file wasm did not trigger auto orphan sweep!"
 PY
 
-# `--emit-ssa` index bytes include both `.ssa` and `.pionsig`
+# Symlinked `PION_CACHE_DIR` root MUST allow quota eviction & orphan sweep on disk!
+CAS_REAL="$TMP_DIR/cas_symlink_real"
+CAS_LINK="$TMP_DIR/cas_symlink_link"
+mkdir -p "$CAS_REAL"
+ln -s "$CAS_REAL" "$CAS_LINK"
+PION_CACHE_DIR="$CAS_LINK" "$PIONC" build --target wasm32 "$TMP_DIR/w1.pion" > /dev/null
+cat > "$TMP_DIR/w2.pion" <<'EOF'
+fn main(_w : World) -> Unit { let _ = 2 }
+EOF
+PION_CACHE_DIR="$CAS_LINK" "$PIONC" build --target wasm32 "$TMP_DIR/w2.pion" > /dev/null
+python3 - "$CAS_LINK" "$CAS_REAL" "$PIONC" <<'PY'
+import json, os, subprocess, sys
+cas_link, cas_real, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
+bin_dir = os.path.join(cas_real, "bin")
+before_files = [f for f in os.listdir(bin_dir) if f.endswith(".wasm")]
+assert len(before_files) >= 2, f"expected >=2 wasm files before prune, got {before_files}"
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas_link
+env["PION_CACHE_MAX_KB"] = "1"
+res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+info = json.loads(res.stdout)
+assert info["ok"] is True and info["evicted"] >= 2 and info["after_bytes"] == 0, info
+after_files = [f for f in os.listdir(bin_dir) if f.endswith(".wasm")]
+assert len(after_files) == 0, f"symlink PION_CACHE_DIR prune left files on disk: {after_files}"
+PY
+
+# `--emit-ssa` index bytes include both `.ssa` and `.pionsig`, and warm HIT heals index + leaves 0 `.pin.lock`
 CAS_SSA="$TMP_DIR/cas_ssa"
 PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out.ssa" > /dev/null
 python3 - "$CAS_SSA" <<'PY'
@@ -404,56 +455,101 @@ ssa_sz = os.path.getsize(os.path.join(cas, "ssa", key + ".ssa"))
 sig_sz = os.path.getsize(os.path.join(cas, "sig", key + ".pionsig"))
 assert sz_s == ssa_sz + sig_sz, f"emit-ssa byte mismatch: indexed={sz_s} vs ssa({ssa_sz})+sig({sig_sz})"
 PY
+rm -f "$CAS_SSA/index.tsv"
+PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out2.ssa" > /dev/null
+PION_CACHE_DIR="$CAS_SSA" "$PIONC" build "$TMP_DIR/w1.pion" --emit-ssa "$TMP_DIR/w1_out3.ssa" > /dev/null
+python3 - "$CAS_SSA" <<'PY'
+import os, sys
+cas = sys.argv[1]
+assert os.path.isfile(os.path.join(cas, "index.tsv")), "warm --emit-ssa did not heal index.tsv!"
+rows = [line.split("\t") for line in open(os.path.join(cas, "index.tsv")) if line.strip()]
+assert len(rows) == 1, f"expected 1 healed row in cas_ssa, got {rows}"
+pins_dir = os.path.join(cas, "pins")
+leftover = [f for f in os.listdir(pins_dir) if f.endswith(".pin.lock")] if os.path.isdir(pins_dir) else []
+assert len(leftover) == 0, f"warm --emit-ssa leaked .pin.lock files: {leftover}"
+PY
 
-# Concurrent bench vs aggressive `cache prune` + bench warm HIT self-healing
+# Synchronized concurrent bench vs aggressive `cache prune` (with valid index.tsv!),
+# plus separate bench warm-HIT self-healing check.
 CAS_BCONC="$TMP_DIR/cas_bconc"
-cat > "$TMP_DIR/b_slow.pion" <<'EOF'
-bench "spin" {
+BENCH_READY="$TMP_DIR/bench_ready.flag"
+PRUNE_DONE="$TMP_DIR/prune_done.flag"
+cat > "$TMP_DIR/b_slow.pion" <<EOF
+extern "C" fn fopen(path : Ptr, mode : Ptr) -> Ptr
+extern "C" fn fclose(fp : Ptr) -> Int
+
+bench "sync_spin" {
+  let rf = fopen("$BENCH_READY".as_cstr(), "r".as_cstr())
+  if ptr_is_null(rf) {
+    let wf = fopen("$BENCH_READY".as_cstr(), "w".as_cstr())
+    if !ptr_is_null(wf) {
+      let _ = fclose(wf)
+    }
+    let mut tries = 0
+    while tries < 5000 {
+      let df = fopen("$PRUNE_DONE".as_cstr(), "r".as_cstr())
+      if !ptr_is_null(df) {
+        let _ = fclose(df)
+        break
+      }
+      let mut j = 0
+      while j < 50000 { j = j + 1 }
+      tries = tries + 1
+    }
+  } else {
+    let _ = fclose(rf)
+  }
   let mut s = 0
   let mut i = 0
-  while i < 200000 {
+  while i < 10000 {
     s = s + (i & 7)
     i = i + 1
   }
   let _ = s
 }
 EOF
+# Warm the bench binary with a valid index.tsv (create PRUNE_DONE so warm-up doesn't wait)
+touch "$PRUNE_DONE"
 PION_CACHE_DIR="$CAS_BCONC" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b_slow.pion" > /dev/null
-# Delete index.tsv and verify warm bench HIT heals index.tsv AND survives concurrent prune!
-rm -f "$CAS_BCONC/index.tsv"
-python3 - "$CAS_BCONC" "$PIONC" "$TMP_DIR/b_slow.pion" <<'PY'
-import json, os, subprocess, sys, threading, time
-cas, pionc, bfile = sys.argv[1], sys.argv[2], sys.argv[3]
-stop = threading.Event()
-def pruner():
-    env = os.environ.copy()
-    env["PION_CACHE_DIR"] = cas
-    env["PION_CACHE_MAX_KB"] = "1"
-    while not stop.is_set():
-        subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True)
-        time.sleep(0.02)
-t = threading.Thread(target=pruner)
-t.start()
-try:
-    env = os.environ.copy()
-    env["PION_CACHE_DIR"] = cas
-    res = subprocess.run([pionc, "bench", "--json", "--iters", "5", "--samples", "6", bfile], env=env, capture_output=True, text=True, check=True)
-    data = json.loads(res.stdout)
-    assert len(data["benchmarks"]) == 1, data
-finally:
-    stop.set()
-    t.join()
-# After bench finishes with warm HIT, verify index.tsv was healed on an uncontested run
-env = os.environ.copy()
-env["PION_CACHE_DIR"] = cas
+rm -f "$BENCH_READY" "$PRUNE_DONE"
+python3 - "$CAS_BCONC" "$PIONC" "$TMP_DIR/b_slow.pion" "$BENCH_READY" "$PRUNE_DONE" <<'PY'
+import json, os, subprocess, sys, time
+cas, pionc, bfile, ready_p, done_p = sys.argv[1:6]
+assert os.path.isfile(os.path.join(cas, "index.tsv")), "index.tsv must exist before synchronized bench+prune"
+env_b = os.environ.copy()
+env_b["PION_CACHE_DIR"] = cas
+bench_proc = subprocess.Popen(
+    [pionc, "bench", "--json", "--iters", "1", "--samples", "4", bfile],
+    env=env_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+deadline = time.time() + 15.0
+while not os.path.exists(ready_p) and time.time() < deadline:
+    time.sleep(0.01)
+assert os.path.exists(ready_p), "bench process did not reach active sampling window"
+env_p = os.environ.copy()
+env_p["PION_CACHE_DIR"] = cas
+env_p["PION_CACHE_MAX_KB"] = "1"
+pr = subprocess.run([pionc, "cache", "prune", "--json"], env=env_p, capture_output=True, text=True, check=True)
+pr_info = json.loads(pr.stdout)
+assert pr_info["ok"] is True, pr_info
+# Assert the actively running bench binary was protected by pin and NOT evicted!
+bb_dir = os.path.join(cas, "benchbin")
+assert any(not f.endswith(".syms") for f in os.listdir(bb_dir)), f"active bench binary was evicted during prune! {os.listdir(bb_dir)}"
+open(done_p, "w").write("done")
+out, err = bench_proc.communicate(timeout=30)
+assert bench_proc.returncode == 0, f"bench failed under concurrent prune: rc={bench_proc.returncode} err={err}"
+data = json.loads(out)
+assert len(data["benchmarks"]) == 1, data
+
+# Separate self-healing test: remove index.tsv and verify warm bench HIT restores benchbin: row
 if os.path.exists(os.path.join(cas, "index.tsv")):
     os.remove(os.path.join(cas, "index.tsv"))
-subprocess.run([pionc, "bench", "--json", "--iters", "1", "--samples", "1", bfile], env=env, capture_output=True, text=True, check=True)
+subprocess.run([pionc, "bench", "--json", "--iters", "1", "--samples", "1", bfile], env=env_b, capture_output=True, text=True, check=True)
 idx_p = os.path.join(cas, "index.tsv")
 assert os.path.isfile(idx_p), "warm bench HIT did not heal missing index.tsv!"
 keys = [line.split("\t")[0] for line in open(idx_p) if line.strip()]
 assert any(k.startswith("benchbin:") for k in keys), f"missing healed benchbin: in {keys}"
 PY
-echo "(5) concurrent bench+prune, warm HIT self-healing, 0-byte usig, space-filename wasm, emit-ssa bytes -> OK"
+echo "(5) symlink CAS, synchronized bench+prune, warm --emit-ssa/bench self-healing, 0-byte usig, space-filename & -o .lock -> OK"
 
 echo "PASS: cas_orphan_gc_and_quota"

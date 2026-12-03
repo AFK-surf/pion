@@ -1999,6 +1999,7 @@ static int pion_cli_is_safe_rel_component(const char *s) {
 
 typedef struct {
     char *path;
+    wchar_t *lock_wpath;
     HANDLE handle;
 } PionStageLockEntry;
 
@@ -2023,30 +2024,198 @@ static int64_t pion_cli_win_ft_to_ms(FILETIME ft) {
     return (int64_t)((ui.QuadPart - EPOCH_DIFF) / 10000ULL);
 }
 
-static wchar_t *pion_cli_win_join2_w(const char *a, const char *b) {
-    size_t la = strlen(a), lb = strlen(b);
-    char *tmp = (char *)malloc(la + 1 + lb + 1);
-    if (!tmp) return NULL;
-    memcpy(tmp, a, la);
-    tmp[la] = '/';
-    memcpy(tmp + la + 1, b, lb);
-    tmp[la + 1 + lb] = '\0';
-    wchar_t *w = pion_cli_utf8_to_wide(tmp, la + 1 + lb);
-    free(tmp);
-    return w;
+static wchar_t *pion_cli_win_join_w(const wchar_t *a, const wchar_t *b) {
+    size_t la = wcslen(a), lb = wcslen(b);
+    int need_sep = (la > 0 && a[la - 1] != L'\\' && a[la - 1] != L'/') ? 1 : 0;
+    wchar_t *out = (wchar_t *)malloc((la + (size_t)need_sep + lb + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, a, la * sizeof(wchar_t));
+    if (need_sep) out[la] = L'\\';
+    memcpy(out + la + need_sep, b, lb * sizeof(wchar_t));
+    out[la + need_sep + lb] = L'\0';
+    return out;
 }
 
-static wchar_t *pion_cli_win_join3_w(const char *a, const char *b, const char *c) {
-    size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
-    char *tmp = (char *)malloc(la + 1 + lb + 1 + lc + 1);
+static wchar_t *pion_cli_win_final_path_w(HANDLE h) {
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
+    if (need == 0) return NULL;
+    wchar_t *buf = (wchar_t *)malloc((size_t)(need + 1) * sizeof(wchar_t));
+    if (!buf) return NULL;
+    DWORD got = GetFinalPathNameByHandleW(h, buf, need + 1, FILE_NAME_NORMALIZED);
+    if (got == 0 || got > need) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = L'\0';
+    return buf;
+}
+
+static int pion_cli_win_is_direct_child_final(const wchar_t *parent_final, const wchar_t *child_final) {
+    size_t pl = wcslen(parent_final);
+    size_t cl = wcslen(child_final);
+    if (cl <= pl + 1) return 0;
+    if (_wcsnicmp(child_final, parent_final, pl) != 0) return 0;
+    if (child_final[pl] != L'\\') return 0;
+    for (size_t i = pl + 1; i < cl; i++) {
+        if (child_final[i] == L'\\' || child_final[i] == L'/') return 0;
+    }
+    return 1;
+}
+
+/* Opens a verified bucket directory handle under `cache_dir`. `cache_dir` itself
+ * may be a symlink/junction (e.g. a shared cache mount); `bucket` MUST be a real
+ * non-reparse directory directly inside the resolved root. Caller closes handle
+ * and frees `*bucket_final_out`. */
+static HANDLE pion_cli_win_open_bucket_handle(const char *cache_dir, const char *bucket,
+                                              wchar_t **bucket_final_out, int *missing_out) {
+    *bucket_final_out = NULL;
+    if (missing_out) *missing_out = 0;
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+    if (!wc) return INVALID_HANDLE_VALUE;
+    HANDLE h_root = CreateFileW(
+        wc, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD root_err = (h_root == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    free(wc);
+    if (h_root == INVALID_HANDLE_VALUE) {
+        if (missing_out && (root_err == ERROR_FILE_NOT_FOUND || root_err == ERROR_PATH_NOT_FOUND)) {
+            *missing_out = 1;
+        }
+        return INVALID_HANDLE_VALUE;
+    }
+    BY_HANDLE_FILE_INFORMATION rinfo;
+    if (!GetFileInformationByHandle(h_root, &rinfo) ||
+        (rinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        CloseHandle(h_root);
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t *root_final = pion_cli_win_final_path_w(h_root);
+    CloseHandle(h_root);
+    if (!root_final) return INVALID_HANDLE_VALUE;
+    wchar_t *wb_name = pion_cli_utf8_to_wide(bucket, strlen(bucket));
+    if (!wb_name) {
+        free(root_final);
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t *wb_path = pion_cli_win_join_w(root_final, wb_name);
+    free(wb_name);
+    if (!wb_path) {
+        free(root_final);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE h_bucket = CreateFileW(
+        wb_path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD bucket_err = (h_bucket == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    free(wb_path);
+    if (h_bucket == INVALID_HANDLE_VALUE) {
+        free(root_final);
+        if (missing_out && (bucket_err == ERROR_FILE_NOT_FOUND || bucket_err == ERROR_PATH_NOT_FOUND)) {
+            *missing_out = 1;
+        }
+        return INVALID_HANDLE_VALUE;
+    }
+    BY_HANDLE_FILE_INFORMATION binfo;
+    wchar_t *bucket_final = pion_cli_win_final_path_w(h_bucket);
+    if (!GetFileInformationByHandle(h_bucket, &binfo) ||
+        (binfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (binfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        !bucket_final ||
+        !pion_cli_win_is_direct_child_final(root_final, bucket_final)) {
+        free(bucket_final);
+        free(root_final);
+        CloseHandle(h_bucket);
+        return INVALID_HANDLE_VALUE;
+    }
+    free(root_final);
+    *bucket_final_out = bucket_final;
+    return h_bucket;
+}
+
+/* Handle-bound delete of a direct child inside `parent_final` via FileDispositionInfo
+ * (no path re-resolution on delete). Returns:
+ *   1 if deleted, 0 if ENOENT (when `ok_if_missing`), -1 on error / boundary violation. */
+static int pion_cli_win_dispose_bound_child(const wchar_t *parent_final, const wchar_t *child_name,
+                                            int allow_reparse, int expect_dir,
+                                            int check_age, int64_t now_ms, int64_t grace_ms,
+                                            int ok_if_missing, int64_t *bytes_out) {
+    wchar_t *child_path = pion_cli_win_join_w(parent_final, child_name);
+    if (!child_path) return -1;
+    DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (expect_dir ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+    HANDLE h = CreateFileW(
+        child_path, DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, flags, NULL);
+    if (h == INVALID_HANDLE_VALUE && allow_reparse && !expect_dir) {
+        /* Reparse-point directory symlink/junction needs BACKUP_SEMANTICS to open. */
+        h = CreateFileW(
+            child_path, DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    }
+    DWORD err = GetLastError();
+    free(child_path);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (ok_if_missing && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
+            return 0;
+        }
+        return -1;
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    wchar_t *child_final = pion_cli_win_final_path_w(h);
+    if (!GetFileInformationByHandle(h, &fi) || !child_final ||
+        !pion_cli_win_is_direct_child_final(parent_final, child_final)) {
+        free(child_final);
+        CloseHandle(h);
+        return -1;
+    }
+    free(child_final);
+    DWORD a = fi.dwFileAttributes;
+    int is_rep = (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    int is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!allow_reparse && is_rep) {
+        CloseHandle(h);
+        return -1;
+    }
+    if (expect_dir && !is_dir) {
+        CloseHandle(h);
+        return -1;
+    }
+    if (!expect_dir && is_dir && !is_rep) {
+        CloseHandle(h);
+        return -1;
+    }
+    if (check_age) {
+        int64_t mt = pion_cli_win_ft_to_ms(fi.ftLastWriteTime);
+        if (mt <= 0 || now_ms - mt < grace_ms) {
+            CloseHandle(h);
+            return -1;
+        }
+    }
+    int64_t sz = (!is_dir && !is_rep)
+        ? (((int64_t)fi.nFileSizeHigh << 32) | (int64_t)fi.nFileSizeLow)
+        : 0;
+    FILE_DISPOSITION_INFO disp;
+    disp.DeleteFile = TRUE;
+    BOOL ok = SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp));
+    CloseHandle(h);
+    if (!ok) return -1;
+    if (bytes_out && sz > 0) *bytes_out += sz;
+    return 1;
+}
+
+static wchar_t *pion_cli_win_stage_lock_wpath(const char *stage_dir) {
+    size_t n = strlen(stage_dir);
+    char *tmp = (char *)malloc(n + 6);
     if (!tmp) return NULL;
-    memcpy(tmp, a, la);
-    tmp[la] = '/';
-    memcpy(tmp + la + 1, b, lb);
-    tmp[la + 1 + lb] = '/';
-    memcpy(tmp + la + 1 + lb + 1, c, lc);
-    tmp[la + 1 + lb + 1 + lc] = '\0';
-    wchar_t *w = pion_cli_utf8_to_wide(tmp, la + 1 + lb + 1 + lc);
+    memcpy(tmp, stage_dir, n);
+    memcpy(tmp + n, ".lock", 6);
+    wchar_t *w = pion_cli_utf8_to_wide(tmp, n + 5);
     free(tmp);
     return w;
 }
@@ -2060,18 +2229,24 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
         return -1;
     }
     free(wd);
-    wchar_t *wl = pion_cli_win_join2_w(stage_dir, ".lock");
+    /* Place the owner lock beside `stage_dir` (`<stage_dir>.lock`) so it never
+     * collides with a valid user output basename such as `-o .lock`. */
+    wchar_t *wl = pion_cli_win_stage_lock_wpath(stage_dir);
     if (!wl) return -1;
     HANDLE h = CreateFileW(wl, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                            NULL);
-    free(wl);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        free(wl);
+        return -1;
+    }
     size_t n = strlen(stage_dir);
     char *copy = (char *)malloc(n + 1);
     if (!copy) {
         CloseHandle(h);
+        DeleteFileW(wl);
+        free(wl);
         return -1;
     }
     memcpy(copy, stage_dir, n + 1);
@@ -2084,12 +2259,15 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
             ReleaseSRWLockExclusive(&g_stage_lock_mu);
             free(copy);
             CloseHandle(h);
+            DeleteFileW(wl);
+            free(wl);
             return -1;
         }
         g_stage_locks = na;
         g_stage_locks_cap = nc;
     }
     g_stage_locks[g_stage_locks_len].path = copy;
+    g_stage_locks[g_stage_locks_len].lock_wpath = wl;
     g_stage_locks[g_stage_locks_len].handle = h;
     g_stage_locks_len++;
     ReleaseSRWLockExclusive(&g_stage_lock_mu);
@@ -2099,10 +2277,12 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
 void pion_cli_stage_lock_release(const char *stage_dir) {
     if (!stage_dir || !stage_dir[0]) return;
     HANDLE h = INVALID_HANDLE_VALUE;
+    wchar_t *wl = NULL;
     AcquireSRWLockExclusive(&g_stage_lock_mu);
     for (size_t i = 0; i < g_stage_locks_len; i++) {
         if (strcmp(g_stage_locks[i].path, stage_dir) == 0) {
             h = g_stage_locks[i].handle;
+            wl = g_stage_locks[i].lock_wpath;
             free(g_stage_locks[i].path);
             g_stage_locks[i] = g_stage_locks[g_stage_locks_len - 1];
             g_stage_locks_len--;
@@ -2111,34 +2291,26 @@ void pion_cli_stage_lock_release(const char *stage_dir) {
     }
     ReleaseSRWLockExclusive(&g_stage_lock_mu);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (wl) {
+        DeleteFileW(wl);
+        free(wl);
+    }
 }
 
 char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
-    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) return NULL;
-    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
-    if (!wc) return NULL;
-    int c_ok = pion_cli_win_is_real_dir_w(wc);
-    free(wc);
-    if (!c_ok) return NULL;
-    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
-    if (!wb) return NULL;
-    if (!pion_cli_win_is_real_dir_w(wb)) {
-        free(wb);
-        return NULL;
-    }
-    size_t wbl = wcslen(wb);
-    wchar_t *pat = (wchar_t *)malloc((wbl + 3) * sizeof(wchar_t));
-    if (!pat) { free(wb); return NULL; }
-    memcpy(pat, wb, wbl * sizeof(wchar_t));
-    pat[wbl] = L'\\'; pat[wbl + 1] = L'*'; pat[wbl + 2] = L'\0';
-    free(wb);
+    wchar_t *bucket_final = NULL;
+    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return NULL;
+    wchar_t *pat = pion_cli_win_join_w(bucket_final, L"*");
+    free(bucket_final);
+    if (!pat) { CloseHandle(hb); return NULL; }
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
     free(pat);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (h == INVALID_HANDLE_VALUE) { CloseHandle(hb); return NULL; }
     size_t cap = 4096, len = 0;
     char *out = (char *)malloc(cap);
-    if (!out) { FindClose(h); return NULL; }
+    if (!out) { FindClose(h); CloseHandle(hb); return NULL; }
     out[0] = '\0';
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
@@ -2149,7 +2321,7 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
             size_t nc = cap * 2;
             while (nc < len + ul + 2) nc *= 2;
             char *nb = (char *)realloc(out, nc);
-            if (!nb) { free(u8); free(out); FindClose(h); return NULL; }
+            if (!nb) { free(u8); free(out); FindClose(h); CloseHandle(hb); return NULL; }
             out = nb;
             cap = nc;
         }
@@ -2160,173 +2332,183 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
         free(u8);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+    CloseHandle(hb);
     return out;
 }
 
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
-    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
-        !pion_cli_is_safe_rel_component(name)) return -1;
-    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
-    if (!wc) return -1;
-    int ok = pion_cli_win_is_real_dir_w(wc);
-    free(wc);
-    if (!ok) return -1;
-    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
-    if (!wb) return -1;
-    ok = pion_cli_win_is_real_dir_w(wb);
-    free(wb);
-    if (!ok) return -1;
-    wchar_t *wf = pion_cli_win_join3_w(cache_dir, bucket, name);
-    if (!wf) return -1;
-    DWORD a = GetFileAttributesW(wf);
-    if (a == INVALID_FILE_ATTRIBUTES) { free(wf); return 0; }
-    if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0 && (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        free(wf);
-        return -1;
-    }
-    BOOL r = DeleteFileW(wf);
-    free(wf);
-    return r ? 0 : -1;
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *bucket_final = NULL;
+    int missing = 0;
+    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, &missing);
+    if (hb == INVALID_HANDLE_VALUE) return missing ? 0 : -1;
+    wchar_t *wn = pion_cli_utf8_to_wide(name, strlen(name));
+    if (!wn) { free(bucket_final); CloseHandle(hb); return -1; }
+    int rc = pion_cli_win_dispose_bound_child(bucket_final, wn, 1, 0, 0, 0, 0, 1, NULL);
+    free(wn);
+    free(bucket_final);
+    CloseHandle(hb);
+    return rc >= 0 ? 0 : -1;
 }
 
 int64_t pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bucket,
                                            const char *name, int64_t now_ms, int64_t grace_ms) {
-    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
-        !pion_cli_is_safe_rel_component(name)) return -1;
-    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
-    if (!wc) return -1;
-    int ok = pion_cli_win_is_real_dir_w(wc);
-    free(wc);
-    if (!ok) return -1;
-    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
-    if (!wb) return -1;
-    ok = pion_cli_win_is_real_dir_w(wb);
-    free(wb);
-    if (!ok) return -1;
-    wchar_t *wf = pion_cli_win_join3_w(cache_dir, bucket, name);
-    if (!wf) return -1;
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(wf, GetFileExInfoStandard, &fad)) { free(wf); return -1; }
-    if ((fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-        free(wf);
-        return -1;
-    }
-    int64_t mt = pion_cli_win_ft_to_ms(fad.ftLastWriteTime);
-    if (mt <= 0 || now_ms - mt < grace_ms) { free(wf); return -1; }
-    int64_t sz = ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
-    BOOL r = DeleteFileW(wf);
-    free(wf);
-    return r ? (sz >= 0 ? sz : 0) : -1;
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *bucket_final = NULL;
+    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return -1;
+    wchar_t *wn = pion_cli_utf8_to_wide(name, strlen(name));
+    if (!wn) { free(bucket_final); CloseHandle(hb); return -1; }
+    int64_t removed_bytes = 0;
+    int rc = pion_cli_win_dispose_bound_child(
+        bucket_final, wn, 0, 0, 1, now_ms, grace_ms, 0, &removed_bytes);
+    free(wn);
+    free(bucket_final);
+    CloseHandle(hb);
+    return rc > 0 ? removed_bytes : -1;
 }
 
-static int pion_cli_win_rm_tree_nofollow_w(const wchar_t *dir, int depth, int64_t *bytes_out) {
+static int pion_cli_win_rm_tree_bound_w(const wchar_t *parent_final, const wchar_t *dir_name,
+                                        int depth, int64_t *bytes_out) {
     if (depth > 32) return 0;
-    if (!pion_cli_win_is_real_dir_w(dir)) return 0;
-    size_t dl = wcslen(dir);
-    wchar_t *pat = (wchar_t *)malloc((dl + 3) * sizeof(wchar_t));
-    if (!pat) return 0;
-    memcpy(pat, dir, dl * sizeof(wchar_t));
-    pat[dl] = L'\\'; pat[dl + 1] = L'*'; pat[dl + 2] = L'\0';
+    wchar_t *dir_path = pion_cli_win_join_w(parent_final, dir_name);
+    if (!dir_path) return 0;
+    HANDLE hd = CreateFileW(
+        dir_path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(dir_path);
+    if (hd == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION di;
+    wchar_t *dir_final = pion_cli_win_final_path_w(hd);
+    if (!GetFileInformationByHandle(hd, &di) ||
+        (di.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (di.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        !dir_final ||
+        !pion_cli_win_is_direct_child_final(parent_final, dir_final)) {
+        free(dir_final);
+        CloseHandle(hd);
+        return 0;
+    }
+    wchar_t *pat = pion_cli_win_join_w(dir_final, L"*");
+    if (!pat) { free(dir_final); CloseHandle(hd); return 0; }
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
     free(pat);
-    if (h == INVALID_HANDLE_VALUE) return RemoveDirectoryW(dir) ? 1 : 0;
     int ok = 1;
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        size_t fl = wcslen(fd.cFileName);
-        wchar_t *child = (wchar_t *)malloc((dl + 1 + fl + 1) * sizeof(wchar_t));
-        if (!child) { ok = 0; continue; }
-        memcpy(child, dir, dl * sizeof(wchar_t));
-        child[dl] = L'\\';
-        memcpy(child + dl + 1, fd.cFileName, fl * sizeof(wchar_t));
-        child[dl + 1 + fl] = L'\0';
-        DWORD a = fd.dwFileAttributes;
-        if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if (!RemoveDirectoryW(child)) ok = 0;
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            DWORD a = fd.dwFileAttributes;
+            if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                if (pion_cli_win_dispose_bound_child(
+                        dir_final, fd.cFileName, 1, 0, 0, 0, 0, 1, NULL) < 0) ok = 0;
+            } else if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (!pion_cli_win_rm_tree_bound_w(dir_final, fd.cFileName, depth + 1, bytes_out)) ok = 0;
             } else {
-                if (!DeleteFileW(child)) ok = 0;
+                if (pion_cli_win_dispose_bound_child(
+                        dir_final, fd.cFileName, 0, 0, 0, 0, 0, 1, bytes_out) < 0) ok = 0;
             }
-        } else if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (!pion_cli_win_rm_tree_nofollow_w(child, depth + 1, bytes_out)) ok = 0;
-        } else {
-            int64_t sz = ((int64_t)fd.nFileSizeHigh << 32) | (int64_t)fd.nFileSizeLow;
-            if (DeleteFileW(child)) {
-                if (sz > 0) *bytes_out += sz;
-            } else {
-                ok = 0;
-            }
-        }
-        free(child);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return RemoveDirectoryW(dir) && ok ? 1 : 0;
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    free(dir_final);
+    FILE_DISPOSITION_INFO disp;
+    disp.DeleteFile = TRUE;
+    BOOL rm = SetFileInformationByHandle(hd, FileDispositionInfo, &disp, sizeof(disp));
+    CloseHandle(hd);
+    return (rm && ok) ? 1 : 0;
 }
 
 int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
                                      const char *name, int64_t now_ms, int64_t grace_ms) {
-    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
-        !pion_cli_is_safe_rel_component(name)) return -1;
-    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
-    if (!wc) return -1;
-    int ok = pion_cli_win_is_real_dir_w(wc);
-    free(wc);
-    if (!ok) return -1;
-    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
-    if (!wb) return -1;
-    ok = pion_cli_win_is_real_dir_w(wb);
-    free(wb);
-    if (!ok) return -1;
-    wchar_t *ws = pion_cli_win_join3_w(cache_dir, bucket, name);
-    if (!ws) return -1;
-    WIN32_FILE_ATTRIBUTE_DATA sfad;
-    if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &sfad) ||
-        (sfad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-        (sfad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        free(ws);
-        return -1;
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *bucket_final = NULL;
+    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return -1;
+    wchar_t *wn = pion_cli_utf8_to_wide(name, strlen(name));
+    if (!wn) { free(bucket_final); CloseHandle(hb); return -1; }
+    wchar_t *ws = pion_cli_win_join_w(bucket_final, wn);
+    if (!ws) { free(wn); free(bucket_final); CloseHandle(hb); return -1; }
+    HANDLE hs = CreateFileW(
+        ws, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(ws);
+    if (hs == INVALID_HANDLE_VALUE) {
+        free(wn); free(bucket_final); CloseHandle(hb); return -1;
     }
-    size_t wsl = wcslen(ws);
-    wchar_t *wl = (wchar_t *)malloc((wsl + 7) * sizeof(wchar_t));
-    if (!wl) { free(ws); return -1; }
-    memcpy(wl, ws, wsl * sizeof(wchar_t));
-    memcpy(wl + wsl, L"\\.lock", 7 * sizeof(wchar_t));
+    BY_HANDLE_FILE_INFORMATION sinfo;
+    wchar_t *s_final = pion_cli_win_final_path_w(hs);
+    int s_ok = GetFileInformationByHandle(hs, &sinfo) &&
+        (sinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+        (sinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+        s_final != NULL &&
+        pion_cli_win_is_direct_child_final(bucket_final, s_final);
+    free(s_final);
+    CloseHandle(hs);
+    if (!s_ok) {
+        free(wn); free(bucket_final); CloseHandle(hb); return -1;
+    }
+    size_t wnl = wcslen(wn);
+    wchar_t *wlock_name = (wchar_t *)malloc((wnl + 6) * sizeof(wchar_t));
+    if (!wlock_name) { free(wn); free(bucket_final); CloseHandle(hb); return -1; }
+    memcpy(wlock_name, wn, wnl * sizeof(wchar_t));
+    memcpy(wlock_name + wnl, L".lock", 6 * sizeof(wchar_t));
+    wchar_t *wl = pion_cli_win_join_w(bucket_final, wlock_name);
+    if (!wl) { free(wlock_name); free(wn); free(bucket_final); CloseHandle(hb); return -1; }
+    int has_sibling_lock = 0;
     DWORD la = GetFileAttributesW(wl);
     if (la != INVALID_FILE_ATTRIBUTES &&
         (la & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
-        WIN32_FILE_ATTRIBUTE_DATA lfad;
-        if (!GetFileAttributesExW(wl, GetFileExInfoStandard, &lfad)) {
-            free(wl);
-            free(ws);
-            return -1;
-        }
-        int64_t lmt = pion_cli_win_ft_to_ms(lfad.ftLastWriteTime);
-        if (lmt <= 0 || now_ms - lmt < grace_ms) {
-            free(wl);
-            free(ws);
-            return -1;
-        }
-        HANDLE lh = CreateFileW(wl, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+        has_sibling_lock = 1;
+        /* Exclusively probe `<stage>.lock`: fails if held by a live owner. */
+        HANDLE lh = CreateFileW(wl, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL,
                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         free(wl);
         if (lh == INVALID_HANDLE_VALUE) {
-            /* Held exclusively by a live owner (or inaccessible): skip. */
-            free(ws);
+            free(wlock_name); free(wn); free(bucket_final); CloseHandle(hb);
             return -1;
+        }
+        BY_HANDLE_FILE_INFORMATION linfo;
+        wchar_t *l_final = pion_cli_win_final_path_w(lh);
+        int64_t lmt = GetFileInformationByHandle(lh, &linfo)
+            ? pion_cli_win_ft_to_ms(linfo.ftLastWriteTime) : 0;
+        if (!l_final || !pion_cli_win_is_direct_child_final(bucket_final, l_final) ||
+            lmt <= 0 || now_ms - lmt < grace_ms) {
+            free(l_final);
+            CloseHandle(lh);
+            free(wlock_name); free(wn); free(bucket_final); CloseHandle(hb);
+            return -1;
+        }
+        free(l_final);
+        int64_t removed_bytes = 0;
+        int rm_ok = pion_cli_win_rm_tree_bound_w(bucket_final, wn, 0, &removed_bytes);
+        if (rm_ok) {
+            FILE_DISPOSITION_INFO disp;
+            disp.DeleteFile = TRUE;
+            SetFileInformationByHandle(lh, FileDispositionInfo, &disp, sizeof(disp));
         }
         CloseHandle(lh);
-    } else {
-        free(wl);
-        int64_t mt = pion_cli_win_ft_to_ms(sfad.ftLastWriteTime);
-        if (mt <= 0 || now_ms - mt < grace_ms) {
-            free(ws);
-            return -1;
-        }
+        free(wlock_name); free(wn); free(bucket_final); CloseHandle(hb);
+        return rm_ok ? removed_bytes : -1;
+    }
+    free(wl);
+    free(wlock_name);
+    (void)has_sibling_lock;
+    /* Legacy stage directory without an owner `.lock`: require conservative >= 1 hour
+     * grace so a long-running older compiler's staging dir is never swept prematurely. */
+    int64_t legacy_grace = grace_ms > 3600000LL ? grace_ms : 3600000LL;
+    int64_t mt = pion_cli_win_ft_to_ms(sinfo.ftLastWriteTime);
+    if (mt <= 0 || now_ms - mt < legacy_grace) {
+        free(wn); free(bucket_final); CloseHandle(hb);
+        return -1;
     }
     int64_t removed_bytes = 0;
-    int rm_ok = pion_cli_win_rm_tree_nofollow_w(ws, 0, &removed_bytes);
-    free(ws);
+    int rm_ok = pion_cli_win_rm_tree_bound_w(bucket_final, wn, 0, &removed_bytes);
+    free(wn);
+    free(bucket_final);
+    CloseHandle(hb);
     return rm_ok ? removed_bytes : -1;
 }
 
@@ -2384,6 +2566,7 @@ char *pion_cli_cas_dir_stats_nofollow(const char *dir) {
 
 typedef struct {
     char *path;
+    char *lock_path;
     int fd;
 } PionStageLockEntry;
 
@@ -2402,21 +2585,58 @@ static int64_t pion_cli_stat_mtime_ms(const struct stat *st) {
 #endif
 }
 
+/* Follows symlinks on the user-configured `cache_dir` root itself (e.g. a
+ * symlinked `PION_CACHE_DIR` mount), then strictly refuses symlinks for
+ * `bucket` and every entry underneath it via `openat(..., O_NOFOLLOW)`. */
 static int pion_cli_open_bucket_fd(const char *cache_dir, const char *bucket) {
-    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) return -1;
-    int cfd = open(cache_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int cfd = open(cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cfd < 0) return -1;
     int bfd = openat(cfd, bucket, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int err = errno;
     close(cfd);
+    if (bfd < 0) errno = err;
     return bfd;
 }
 
 int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
     if (!stage_dir || !stage_dir[0]) return -1;
-    int dfd = open(stage_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd < 0) return -1;
-    int lfd = openat(dfd, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    close(dfd);
+    const char *slash = strrchr(stage_dir, '/');
+    const char *base = slash ? slash + 1 : stage_dir;
+    if (!pion_cli_is_safe_rel_component(base)) return -1;
+    int pfd = -1;
+    if (!slash) {
+        pfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else if (slash == stage_dir) {
+        pfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+        size_t plen = (size_t)(slash - stage_dir);
+        char *pdir = (char *)malloc(plen + 1);
+        if (!pdir) return -1;
+        memcpy(pdir, stage_dir, plen);
+        pdir[plen] = '\0';
+        pfd = open(pdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        free(pdir);
+    }
+    if (pfd < 0) return -1;
+    struct stat sst;
+    if (fstatat(pfd, base, &sst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(sst.st_mode)) {
+        close(pfd);
+        return -1;
+    }
+    size_t blen = strlen(base);
+    char *lock_base = (char *)malloc(blen + 6);
+    if (!lock_base) { close(pfd); return -1; }
+    memcpy(lock_base, base, blen);
+    memcpy(lock_base + blen, ".lock", 6);
+    /* Place the owner lock beside `stage_dir` (`<stage_dir>.lock`) so it never
+     * collides with user output basenames inside `stage_dir` (e.g. `-o .lock`). */
+    int lfd = openat(pfd, lock_base, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    free(lock_base);
+    close(pfd);
     if (lfd < 0) return -1;
     while (flock(lfd, LOCK_EX) != 0) {
         if (errno != EINTR) {
@@ -2424,11 +2644,17 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
             return -1;
         }
     }
+    size_t slen = strlen(stage_dir);
     char *copy = pion_cli_strdup(stage_dir);
-    if (!copy) {
+    char *lpath = (char *)malloc(slen + 6);
+    if (!copy || !lpath) {
+        free(copy);
+        free(lpath);
         close(lfd);
         return -1;
     }
+    memcpy(lpath, stage_dir, slen);
+    memcpy(lpath + slen, ".lock", 6);
     pthread_mutex_lock(&g_stage_lock_mu);
     if (g_stage_locks_len == g_stage_locks_cap) {
         size_t nc = g_stage_locks_cap ? g_stage_locks_cap * 2 : 16;
@@ -2437,6 +2663,7 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
         if (!na) {
             pthread_mutex_unlock(&g_stage_lock_mu);
             free(copy);
+            free(lpath);
             close(lfd);
             return -1;
         }
@@ -2444,6 +2671,7 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
         g_stage_locks_cap = nc;
     }
     g_stage_locks[g_stage_locks_len].path = copy;
+    g_stage_locks[g_stage_locks_len].lock_path = lpath;
     g_stage_locks[g_stage_locks_len].fd = lfd;
     g_stage_locks_len++;
     pthread_mutex_unlock(&g_stage_lock_mu);
@@ -2453,10 +2681,12 @@ int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
 void pion_cli_stage_lock_release(const char *stage_dir) {
     if (!stage_dir || !stage_dir[0]) return;
     int lfd = -1;
+    char *lpath = NULL;
     pthread_mutex_lock(&g_stage_lock_mu);
     for (size_t i = 0; i < g_stage_locks_len; i++) {
         if (strcmp(g_stage_locks[i].path, stage_dir) == 0) {
             lfd = g_stage_locks[i].fd;
+            lpath = g_stage_locks[i].lock_path;
             free(g_stage_locks[i].path);
             g_stage_locks[i] = g_stage_locks[g_stage_locks_len - 1];
             g_stage_locks_len--;
@@ -2464,6 +2694,10 @@ void pion_cli_stage_lock_release(const char *stage_dir) {
         }
     }
     pthread_mutex_unlock(&g_stage_lock_mu);
+    if (lpath) {
+        (void)unlink(lpath);
+        free(lpath);
+    }
     if (lfd >= 0) close(lfd);
 }
 
@@ -2503,7 +2737,7 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
     if (!pion_cli_is_safe_rel_component(name)) return -1;
     int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
-    if (bfd < 0) return -1;
+    if (bfd < 0) return (errno == ENOENT) ? 0 : -1;
     int rc = unlinkat(bfd, name, 0);
     int err = errno;
     close(bfd);
@@ -2583,17 +2817,30 @@ int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
         close(bfd);
         return -1;
     }
+    size_t nlen = strlen(name);
+    char *lock_name = (char *)malloc(nlen + 6);
+    if (!lock_name) {
+        close(sfd);
+        close(bfd);
+        return -1;
+    }
+    memcpy(lock_name, name, nlen);
+    memcpy(lock_name + nlen, ".lock", 6);
     int lfd = -1;
+    int has_lock_file = 0;
     struct stat lst;
-    if (fstatat(sfd, ".lock", &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(lst.st_mode)) {
+    if (fstatat(bfd, lock_name, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(lst.st_mode)) {
+        has_lock_file = 1;
         int64_t lmt = pion_cli_stat_mtime_ms(&lst);
         if (lmt <= 0 || now_ms - lmt < grace_ms) {
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
         }
-        lfd = openat(sfd, ".lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        lfd = openat(bfd, lock_name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (lfd < 0) {
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
@@ -2601,29 +2848,37 @@ int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
         if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
             /* Held by a live linker / C compiler: never sweep regardless of age. */
             close(lfd);
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
         }
-        /* Re-verify `.lock` still points to the same inode we locked. */
+        /* Re-verify `<name>.lock` still points to the same inode we locked. */
         struct stat lst2, fdst;
         if (fstat(lfd, &fdst) != 0 ||
-            fstatat(sfd, ".lock", &lst2, AT_SYMLINK_NOFOLLOW) != 0 ||
+            fstatat(bfd, lock_name, &lst2, AT_SYMLINK_NOFOLLOW) != 0 ||
             lst2.st_ino != fdst.st_ino || lst2.st_dev != fdst.st_dev) {
             close(lfd);
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
         }
     } else {
+        /* Legacy stage directory without an owner `<name>.lock`: require a
+         * conservative >= 1 hour grace so a long-running older compiler's
+         * staging dir is never swept prematurely. */
+        int64_t legacy_grace = grace_ms > 3600000LL ? grace_ms : 3600000LL;
         struct stat sst;
         if (fstat(sfd, &sst) != 0) {
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
         }
         int64_t mt = pion_cli_stat_mtime_ms(&sst);
-        if (mt <= 0 || now_ms - mt < grace_ms) {
+        if (mt <= 0 || now_ms - mt < legacy_grace) {
+            free(lock_name);
             close(sfd);
             close(bfd);
             return -1;
@@ -2632,6 +2887,10 @@ int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
     int64_t removed_bytes = 0;
     int ok = pion_cli_posix_rm_children_fd(sfd, 0, &removed_bytes);
     int rmdir_rc = unlinkat(bfd, name, AT_REMOVEDIR);
+    if (ok && (rmdir_rc == 0 || errno == ENOENT) && has_lock_file) {
+        (void)unlinkat(bfd, lock_name, 0);
+    }
+    free(lock_name);
     if (lfd >= 0) close(lfd);
     close(bfd);
     if (ok && (rmdir_rc == 0 || errno == ENOENT)) {
