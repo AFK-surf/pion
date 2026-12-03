@@ -6686,6 +6686,8 @@ fn drv_load_workspace_dfs(
     link_test_android: mf.link_test_android,
     link_test_windows: mf.link_test_windows,
     link_test_wasm: mf.link_test_wasm,
+    link_targets: mf.link_targets,
+    link_test_targets: mf.link_test_targets,
     verify_enabled: mf.verify_enabled,
     target_rules: mf.target_rules,
   })
@@ -7575,6 +7577,10 @@ fn drv_collect_node_link_opts(
   } else {
     drv_collect_link_spec(node.dir, node.link_linux, is_apple, opts)
   }
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => drv_collect_link_spec(node.dir, tspec, is_apple, opts)
+    None => ()
+  }
 }
 
 ///|
@@ -7598,6 +7604,10 @@ fn drv_collect_node_test_link_opts(
     drv_collect_link_spec(node.dir, node.link_test_wasm, is_apple, opts)
   } else {
     drv_collect_link_spec(node.dir, node.link_test_linux, is_apple, opts)
+  }
+  match node.link_test_targets.get(qbe_target) {
+    Some(tspec) => drv_collect_link_spec(node.dir, tspec, is_apple, opts)
+    None => ()
   }
 }
 
@@ -9112,6 +9122,19 @@ fn drv_compile_ws_c_sources(
       push_unique_lib(c_sources, drv_resolve_pkg_path(node.dir, plat.c_sources[i]))
       i = i + 1
     }
+    match node.link_targets.get(qbe_target) {
+      Some(tspec) => {
+        i = 0
+        while i < tspec.c_sources.length() {
+          push_unique_lib(
+            c_sources,
+            drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
+          )
+          i = i + 1
+        }
+      }
+      None => ()
+    }
     if c_sources.length() == 0 {
       k = k + 1
       continue
@@ -9135,6 +9158,20 @@ fn drv_compile_ws_c_sources(
       }
       user_cc_flags.push(fl)
       i = i + 1
+    }
+    match node.link_targets.get(qbe_target) {
+      Some(tspec) => {
+        i = 0
+        while i < tspec.cc_flags.length() {
+          let fl = drv_resolve_cc_flag(node.dir, tspec.cc_flags[i])
+          if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
+            user_has_opt = true
+          }
+          user_cc_flags.push(fl)
+          i = i + 1
+        }
+      }
+      None => ()
     }
     let cc_flags : Array[String] = []
     i = 0
@@ -9641,7 +9678,9 @@ fn drv_rc_dir_fp(
 }
 
 ///|
-/// Compiles a package's Windows `.rc` resource scripts (`[link.windows] rc_sources`)
+/// Compiles a package's Windows `.rc` resource scripts (`[link]`, `[link.windows]`,
+/// `[link.<target>]`, and when `test_only`, `[link.test]`, `[link.test.windows]`,
+/// `[link.test.<target>]` `rc_sources`)
 /// into CAS-cached `$PION_CACHE_DIR/obj/rc_<key>.res` objects (Windows targets only).
 fn drv_compile_pkg_rc_sources(
   world : World,
@@ -9678,6 +9717,19 @@ fn drv_compile_pkg_rc_sources(
     )
     i = i + 1
   }
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => {
+      i = 0
+      while i < tspec.rc_sources.length() {
+        push_unique_lib(
+          base_rc_sources,
+          drv_resolve_pkg_path(node.dir, tspec.rc_sources[i]),
+        )
+        i = i + 1
+      }
+    }
+    None => ()
+  }
   let rc_sources = if !test_only {
     base_rc_sources
   } else {
@@ -9697,6 +9749,19 @@ fn drv_compile_pkg_rc_sources(
         push_unique_lib(test_rc, p)
       }
       i = i + 1
+    }
+    match node.link_test_targets.get(qbe_target) {
+      Some(tspec) => {
+        i = 0
+        while i < tspec.rc_sources.length() {
+          let p = drv_resolve_pkg_path(node.dir, tspec.rc_sources[i])
+          if !drv_str_arr_contains(base_rc_sources, p) {
+            push_unique_lib(test_rc, p)
+          }
+          i = i + 1
+        }
+      }
+      None => ()
     }
     test_rc
   }
@@ -21546,6 +21611,19 @@ fn drv_compile_ws_c_sources_parallel(
         )
         i = i + 1
       }
+      match node.link_targets.get(qbe_target) {
+        Some(tspec) => {
+          i = 0
+          while i < tspec.c_sources.length() {
+            push_unique_lib(
+              base_c_sources,
+              drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
+            )
+            i = i + 1
+          }
+        }
+        None => ()
+      }
       let plat_test = if os == "macos" {
         node.link_test_macos
       } else if os == "ios" {
@@ -21577,6 +21655,19 @@ fn drv_compile_ws_c_sources_parallel(
           }
           i = i + 1
         }
+        match node.link_test_targets.get(qbe_target) {
+          Some(tspec) => {
+            i = 0
+            while i < tspec.c_sources.length() {
+              let p = drv_resolve_pkg_path(node.dir, tspec.c_sources[i])
+              if !drv_str_arr_contains(base_c_sources, p) {
+                push_unique_lib(test_c_sources, p)
+              }
+              i = i + 1
+            }
+          }
+          None => ()
+        }
       }
       if base_c_sources.length() > 0 || test_c_sources.length() > 0 {
         if !made_obj_dir {
@@ -21596,6 +21687,16 @@ fn drv_compile_ws_c_sources_parallel(
           user_cc_flags,
           user_has_opt,
         )
+        match node.link_targets.get(qbe_target) {
+          Some(tspec) =>
+            user_has_opt = drv_cstub_append_user_flags(
+              node.dir,
+              tspec,
+              user_cc_flags,
+              user_has_opt,
+            )
+          None => ()
+        }
         if base_c_sources.length() > 0 {
           let cstub_objs : Array[String] = []
           let cstub_keys : Array[String] = []
@@ -21658,6 +21759,16 @@ fn drv_compile_ws_c_sources_parallel(
             user_cc_flags,
             user_has_opt,
           )
+          match node.link_test_targets.get(qbe_target) {
+            Some(tspec) =>
+              user_has_opt = drv_cstub_append_user_flags(
+                node.dir,
+                tspec,
+                user_cc_flags,
+                user_has_opt,
+              )
+            None => ()
+          }
           let tcstub_objs : Array[String] = []
           let tcstub_keys : Array[String] = []
           match drv_cstub_queue_group(

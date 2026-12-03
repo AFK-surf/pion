@@ -93,9 +93,9 @@ pub fn manifest_dep_ref(dep : ManifestDep) -> String {
 
 ///|
 /// Native link & C/C++/ObjC stub compilation settings from `[link]`,
-/// `[link]`, `[link.macos]`, `[link.linux]`, `[link.ios]`, `[link.android]`,
-/// `[link.windows]`, `[link.wasm]` (and their test-only counterparts
-/// `[link.test]`, `[link.test.<os>]`) in `pion.toml`.
+/// `[link.<os>]` (`macos`, `linux`, `ios`, `android`, `windows`, `wasm`),
+/// `[link.<target>]` (exact `--target` name), and their test-only counterparts
+/// (`[link.test]`, `[link.test.<os>]`, `[link.test.<target>]`) in `pion.toml`.
 pub struct LinkSpec {
   libs : Array[String]
   frameworks : Array[String]
@@ -147,6 +147,8 @@ pub struct PackageManifest {
   link_test_android : LinkSpec
   link_test_windows : LinkSpec
   link_test_wasm : LinkSpec
+  link_targets : Map[String, LinkSpec]
+  link_test_targets : Map[String, LinkSpec]
   registry : String
   is_workspace : Bool
   workspace_members : Array[String]
@@ -190,6 +192,8 @@ pub struct PkgNodeInput {
   link_test_android : LinkSpec
   link_test_windows : LinkSpec
   link_test_wasm : LinkSpec
+  link_targets : Map[String, LinkSpec]
+  link_test_targets : Map[String, LinkSpec]
   verify_enabled : Bool
   target_rules : Map[String, Array[String]]
 }
@@ -229,6 +233,8 @@ pub fn pkg_node_input_new(
     link_test_android: link_spec_empty(),
     link_test_windows: link_spec_empty(),
     link_test_wasm: link_spec_empty(),
+    link_targets: Map([]),
+    link_test_targets: Map([]),
     verify_enabled: false,
     target_rules: Map([]),
   }
@@ -1252,20 +1258,33 @@ pub fn win_derive_cxx_from_cc(cc_bin : String) -> String {
 
 ///|
 fn toml_is_valid_link_section(section : String) -> Bool {
-  section == "link" ||
-  section == "link.macos" ||
-  section == "link.linux" ||
-  section == "link.ios" ||
-  section == "link.android" ||
-  section == "link.windows" ||
-  section == "link.wasm" ||
-  section == "link.test" ||
-  section == "link.test.macos" ||
-  section == "link.test.linux" ||
-  section == "link.test.ios" ||
-  section == "link.test.android" ||
-  section == "link.test.windows" ||
-  section == "link.test.wasm"
+  if section == "link" ||
+    section == "link.macos" ||
+    section == "link.linux" ||
+    section == "link.ios" ||
+    section == "link.android" ||
+    section == "link.windows" ||
+    section == "link.wasm" ||
+    section == "link.test" ||
+    section == "link.test.macos" ||
+    section == "link.test.linux" ||
+    section == "link.test.ios" ||
+    section == "link.test.android" ||
+    section == "link.test.windows" ||
+    section == "link.test.wasm" {
+    return true
+  }
+  if mf_starts_with(section, "link.test.") {
+    return manifest_target_is_valid_exact(
+      slice_str(section, 10, section.length()),
+    )
+  }
+  if mf_starts_with(section, "link.") {
+    return manifest_target_is_valid_exact(
+      slice_str(section, 5, section.length()),
+    )
+  }
+  false
 }
 
 ///|
@@ -1291,6 +1310,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let link_test_android = link_spec_empty()
   let link_test_windows = link_spec_empty()
   let link_test_wasm = link_spec_empty()
+  let link_targets : Map[String, LinkSpec] = Map([])
+  let link_test_targets : Map[String, LinkSpec] = Map([])
   let mut registry = ""
   let mut verify_enabled = false
   let target_rules : Map[String, Array[String]] = Map([])
@@ -1507,6 +1528,34 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
         Ok(_) => ()
         Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
       }
+    } else if mf_starts_with(section, "link.test.") {
+      let tname = slice_str(section, 10, section.length())
+      let spec = match link_test_targets.get(tname) {
+        Some(existing) => existing
+        None => {
+          let fresh = link_spec_empty()
+          link_test_targets.set(tname, fresh)
+          fresh
+        }
+      }
+      match toml_apply_link_key(spec, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+    } else if mf_starts_with(section, "link.") {
+      let tname = slice_str(section, 5, section.length())
+      let spec = match link_targets.get(tname) {
+        Some(existing) => existing
+        None => {
+          let fresh = link_spec_empty()
+          link_targets.set(tname, fresh)
+          fresh
+        }
+      }
+      match toml_apply_link_key(spec, section, key, raw_val) {
+        Ok(_) => ()
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
     } else if section == "targets" {
       let raw_path = if key.length() > 0 && str_code_at(key, 0) == 34 {
         match toml_unquote(key) {
@@ -1631,6 +1680,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     link_test_android: link_test_android,
     link_test_windows: link_test_windows,
     link_test_wasm: link_test_wasm,
+    link_targets: link_targets,
+    link_test_targets: link_test_targets,
     registry: registry,
     is_workspace: is_workspace,
     workspace_members: workspace_members,

@@ -1417,3 +1417,152 @@ test "dev-dependencies: [dev-dependencies] parsing, validation and in-place edit
   mf_check(manifest_dev_dep_alias("fixture") == "dev:fixture", "dev alias marker")
   mf_check(!manifest_valid_dep_name(manifest_dev_dep_alias("fixture")), "marker is never a valid dep name")
 }
+
+///|
+test "link.<target>: exact target link & link.test sections" {
+  let toml =
+    #|[package]
+    #|name = "webview_host"
+    #|version = "0.1.0"
+    #|
+    #|[link.windows]
+    #|libs = ["user32"]
+    #|
+    #|[link.amd64_win]
+    #|objects = ["native/webview2/x64/WebView2LoaderStatic.lib"]
+    #|cc_flags = ["-DARCH_X64=1"]
+    #|rc_sources = ["assets/x64.rc"]
+    #|
+    #|[link.arm64_win]
+    #|objects = ["native/webview2/arm64/WebView2LoaderStatic.lib"]
+    #|libs = ["ole32"]
+    #|
+    #|[link.arm64_win]
+    #|c_sources = ["native/arm64_shim.c"]
+    #|cc_flags = ["-DARCH_ARM64=1"]
+    #|
+    #|[link.test.arm64_win]
+    #|objects = ["vendor/arm64/mock.lib"]
+    #|libs = ["advapi32"]
+    #|rc_sources = ["assets/test_arm64.rc"]
+    #|
+    #|[link.test.arm64_win]
+    #|c_sources = ["native/test_arm64.c"]
+    #|flags = ["-Wl,/DEBUG"]
+    #|
+    #|[link.arm64_apple]
+    #|frameworks = ["Metal"]
+    #|
+    #|[link.wasm32]
+    #|flags = ["--export=foo"]
+  let mf = match parse_pion_toml(toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [link.<target>] manifest, got err: " + e)
+  }
+  mf_check(mf.link_windows.libs.length() == 1 && mf.link_windows.libs[0] == "user32", "link_windows libs")
+  match mf.link_targets.get("amd64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "native/webview2/x64/WebView2LoaderStatic.lib", "amd64_win objects")
+      mf_check(s.cc_flags.length() == 1 && s.cc_flags[0] == "-DARCH_X64=1", "amd64_win cc_flags")
+      mf_check(s.rc_sources.length() == 1 && s.rc_sources[0] == "assets/x64.rc", "amd64_win rc_sources")
+    }
+    None => panic("missing link_targets[amd64_win]")
+  }
+  match mf.link_targets.get("arm64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "native/webview2/arm64/WebView2LoaderStatic.lib", "arm64_win objects")
+      mf_check(s.libs.length() == 1 && s.libs[0] == "ole32", "arm64_win libs")
+      mf_check(s.c_sources.length() == 1 && s.c_sources[0] == "native/arm64_shim.c", "repeated arm64_win c_sources")
+      mf_check(s.cc_flags.length() == 1 && s.cc_flags[0] == "-DARCH_ARM64=1", "repeated arm64_win cc_flags")
+    }
+    None => panic("missing link_targets[arm64_win]")
+  }
+  match mf.link_test_targets.get("arm64_win") {
+    Some(s) => {
+      mf_check(s.objects.length() == 1 && s.objects[0] == "vendor/arm64/mock.lib", "test arm64_win objects")
+      mf_check(s.libs.length() == 1 && s.libs[0] == "advapi32", "test arm64_win libs")
+      mf_check(s.rc_sources.length() == 1 && s.rc_sources[0] == "assets/test_arm64.rc", "test arm64_win rc_sources")
+      mf_check(s.c_sources.length() == 1 && s.c_sources[0] == "native/test_arm64.c", "repeated test arm64_win c_sources")
+      mf_check(s.flags.length() == 1 && s.flags[0] == "-Wl,/DEBUG", "repeated test arm64_win flags")
+    }
+    None => panic("missing link_test_targets[arm64_win]")
+  }
+  match mf.link_targets.get("arm64_apple") {
+    Some(s) => mf_check(s.frameworks.length() == 1 && s.frameworks[0] == "Metal", "arm64_apple frameworks")
+    None => panic("missing link_targets[arm64_apple]")
+  }
+  match mf.link_targets.get("wasm32") {
+    Some(s) => mf_check(s.flags.length() == 1 && s.flags[0] == "--export=foo", "wasm32 flags")
+    None => panic("missing link_targets[wasm32]")
+  }
+
+  // All 12 exact targets must be accepted in both [link.<target>] and [link.test.<target>].
+  let all_targets = [
+    "arm64_apple", "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win",
+    "arm64", "rv64", "ios_arm64", "ios_sim_arm64", "android_arm64",
+    "android_x64", "wasm32",
+  ]
+  let mut ti = 0
+  while ti < all_targets.length() {
+    let t = all_targets[ti]
+    let doc = "[package]\nname = \"t\"\n[link." + t + "]\nlibs = [\"a\"]\n[link.test." + t + "]\nlibs = [\"b\"]\n"
+    match parse_pion_toml(doc) {
+      Ok(m) => {
+        match m.link_targets.get(t) {
+          Some(s) => mf_check(s.libs.length() == 1 && s.libs[0] == "a", "target " + t + " prod")
+          None => panic("missing prod spec for " + t)
+        }
+        match m.link_test_targets.get(t) {
+          Some(s) => mf_check(s.libs.length() == 1 && s.libs[0] == "b", "target " + t + " test")
+          None => panic("missing test spec for " + t)
+        }
+      }
+      Err(e) => panic("expected valid target section for " + t + ", got: " + e)
+    }
+    ti = ti + 1
+  }
+
+  // Unknown keys inside [link.<target>] and [link.test.<target>] report line + section.
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.arm64_win]\nbogus = [\"x\"]\n") {
+    Ok(_) => panic("expected unknown key error in [link.arm64_win]")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "unknown key `bogus` in [link.arm64_win]"),
+        "bad unknown key msg: " + e,
+      )
+  }
+  match parse_pion_toml("[package]\nname = \"a\"\n[link.test.arm64_win]\nbogus = [\"x\"]\n") {
+    Ok(_) => panic("expected unknown key error in [link.test.arm64_win]")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "unknown key `bogus` in [link.test.arm64_win]"),
+        "bad unknown key msg: " + e,
+      )
+  }
+
+  // Group predicates (native/unix) and malformed suffixes must be rejected.
+  let bad_target_sections = [
+    "[package]\nname = \"a\"\n[link.native]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.unix]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.native]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.unix]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.test.]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.arm64_win.extra]\nlibs = [\"x\"]\n",
+    "[package]\nname = \"a\"\n[link.x86_64]\nlibs = [\"x\"]\n",
+  ]
+  let mut bi = 0
+  while bi < bad_target_sections.length() {
+    match parse_pion_toml(bad_target_sections[bi]) {
+      Ok(_) => panic("expected unknown link section error for target case " + bi.to_string())
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 3: unknown link section"),
+          "bad unknown target section msg: " + e,
+        )
+    }
+    bi = bi + 1
+  }
+}
