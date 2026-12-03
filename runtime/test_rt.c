@@ -2015,7 +2015,7 @@ static void win_noinherit_worker(void *env) {
             pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s1);
             int32_t rc = pion_world_exec(e->world, cmd);
             pion_rc_dec(cmd);
-            if (rc != 0) pion_atomic_add(e->bad_cnt, 1);
+            if (rc != 0) pion_atomic_fetch_add(e->bad_cnt, 1);
         }
     } else {
         char tmp_buf[512], dst_buf[512];
@@ -2029,7 +2029,7 @@ static void win_noinherit_worker(void *env) {
             int32_t rd_ok = 0;
             void *rd = rok ? pion_world_fs_read(e->world, pdst, &rd_ok) : NULL;
             if (!wok || !rok || !rd_ok || pion_str_len(rd) != pion_str_len(e->payload)) {
-                pion_atomic_add(e->bad_cnt, 1);
+                pion_atomic_fetch_add(e->bad_cnt, 1);
             }
             if (rd) pion_rc_dec(rd);
             (void)pion_world_fs_remove(e->world, pdst);
