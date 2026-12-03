@@ -885,3 +885,55 @@ test "verify: C-style for init shadows outer loop index and non-Copy array clean
   let j_mv = vt_json(ok_inner_move)
   debug_assert(vt_count(j_mv, "\"code\"") == 0, "inner shadowed move should not invalidate outer a: " + j_mv)
 }
+
+///|
+test "verify: UInt/UInt64/Int/Int64 rotate_left and rotate_right extract to PionLean and emit QBE ror" {
+  let src =
+    #|#verify
+    #|pub fn arx_rot(a : UInt, b : UInt64, c : Int, d : Int64, k : Int) -> UInt64 {
+    #|  let r1 = a.rotate_left(16).rotate_right(k)
+    #|  let r2 = b.rotate_right(13).rotate_left(k)
+    #|  let r3 = c.rotate_left(k).rotate_right(5)
+    #|  let r4 = d.rotate_right(k).rotate_left(9)
+    #|  r2 ^ r1.to_uint64() ^ r3.to_int64().reinterpret_as_uint64() ^ r4.reinterpret_as_uint64()
+    #|}
+    #|#verify
+    #|pub fn manual_shift_checked(x : UInt, k : Int) -> UInt {
+    #|  (x << k) | (x >> (32 - k))
+    #|}
+  let cr = check_source_files_full("vrot", ["vrot.pion"], [src])
+  debug_assert(cr.diagnostics.length() == 0, "vrot check failed: " + check_result_to_json(cr.diagnostics))
+
+  // 1. Lean 4 extraction emits total Pion.{U32,U64,I32,I64}.rotate_{left,right} with 0 diagnostics.
+  let ediags : Array[Diagnostic] = []
+  let pkgs = lean_extract([llbc_input_new("vrot", cr.pkg, cr.tc, true)], ediags)
+  debug_assert(ediags.length() == 0, "vrot extract-lean failed: " + check_result_to_json(ediags))
+  let mut funs_lean = ""
+  for p in pkgs {
+    for f in p.files {
+      if f.path.ends_with("/Funs.lean") {
+        funs_lean = f.content
+      }
+    }
+  }
+  debug_assert(funs_lean.contains("Pion.U32.rotate_left"), "missing Pion.U32.rotate_left:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.U32.rotate_right"), "missing Pion.U32.rotate_right:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.U64.rotate_left"), "missing Pion.U64.rotate_left:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.U64.rotate_right"), "missing Pion.U64.rotate_right:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.I32.rotate_left"), "missing Pion.I32.rotate_left:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.I32.rotate_right"), "missing Pion.I32.rotate_right:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.I64.rotate_left"), "missing Pion.I64.rotate_left:\n" + funs_lean)
+  debug_assert(funs_lean.contains("Pion.I64.rotate_right"), "missing Pion.I64.rotate_right:\n" + funs_lean)
+
+  // 2. Native QBE SSA inside #verify lowers explicit rotate_{left,right} to hardware `ror`
+  //    with zero shift-bounds panic traps, while hand-written `(x << k) | (x >> (32 - k))`
+  //    retains #verify shift-bounds checks (qbe_try_emit_rotate_idiom stays disabled in #verify).
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let arx_fn = j2_extract_fn(ssa, "function l $pion_fn_arx_rot(")
+  debug_assert(arx_fn.contains("=w ror "), "arx_rot missing =w ror:\n" + arx_fn)
+  debug_assert(arx_fn.contains("=l ror "), "arx_rot missing =l ror:\n" + arx_fn)
+  debug_assert(!arx_fn.contains("pion_panic"), "arx_rot must not emit shift trap:\n" + arx_fn)
+  let man_fn = j2_extract_fn(ssa, "function w $pion_fn_manual_shift_checked(")
+  debug_assert(!man_fn.contains(" ror "), "manual shift idiom in #verify must not bypass checks:\n" + man_fn)
+  debug_assert(man_fn.contains("pion_panic"), "manual shift idiom in #verify must keep shift checks:\n" + man_fn)
+}
