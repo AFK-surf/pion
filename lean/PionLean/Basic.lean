@@ -115,6 +115,8 @@ def shr (x y : Std.I32) : Result Std.I32 :=
   if 0 ≤ y.val ∧ y.val < 32 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
 @[simp] def abs (x : Std.I32) : Std.I32 := if x.val < 0 then neg x else x
 @[simp] def lnot (x : Std.I32) : Std.I32 := ⟨~~~x.bv⟩
+@[simp] def rotate_left (x : Std.I32) (n : Std.I32) : Std.I32 := ⟨x.bv.rotateLeft (n.bv.toNat % 32)⟩
+@[simp] def rotate_right (x : Std.I32) (n : Std.I32) : Std.I32 := ⟨x.bv.rotateRight (n.bv.toNat % 32)⟩
 @[simp] def to_int (x : Std.I32) : Std.I32 := x
 @[simp] def to_int64 (x : Std.I32) : Std.I64 := IScalar.cast .I64 x
 @[simp] def to_uint (x : Std.I32) : Std.U32 := IScalar.hcast .U32 x
@@ -143,6 +145,8 @@ def shr_i32 (x : Std.I64) (y : Std.I32) : Result Std.I64 :=
   if 0 ≤ y.val ∧ y.val < 64 then ok ⟨x.bv.sshiftRight y.val.toNat⟩ else fail integerOverflow
 @[simp] def abs (x : Std.I64) : Std.I64 := if x.val < 0 then neg x else x
 @[simp] def lnot (x : Std.I64) : Std.I64 := ⟨~~~x.bv⟩
+@[simp] def rotate_left (x : Std.I64) (n : Std.I32) : Std.I64 := ⟨x.bv.rotateLeft (n.bv.toNat % 64)⟩
+@[simp] def rotate_right (x : Std.I64) (n : Std.I32) : Std.I64 := ⟨x.bv.rotateRight (n.bv.toNat % 64)⟩
 @[simp] def to_int (x : Std.I64) : Std.I32 := IScalar.cast .I32 x
 @[simp] def to_int64 (x : Std.I64) : Std.I64 := x
 @[simp] def to_uint64 (x : Std.I64) : Std.U64 := IScalar.hcast .U64 x
@@ -173,6 +177,8 @@ def shr_i32 (x : Std.U32) (y : Std.I32) : Result Std.U32 :=
 @[simp] def to_int64 (x : Std.U32) : Std.I64 := UScalar.hcast .I64 x
 @[simp] def to_uint64 (x : Std.U32) : Std.U64 := UScalar.cast .U64 x
 @[simp] def lnot (x : Std.U32) : Std.U32 := ⟨~~~x.bv⟩
+@[simp] def rotate_left (x : Std.U32) (n : Std.I32) : Std.U32 := ⟨x.bv.rotateLeft (n.bv.toNat % 32)⟩
+@[simp] def rotate_right (x : Std.U32) (n : Std.I32) : Std.U32 := ⟨x.bv.rotateRight (n.bv.toNat % 32)⟩
 end U32
 
 namespace U64
@@ -199,6 +205,8 @@ def shr_i32 (x : Std.U64) (y : Std.I32) : Result Std.U64 :=
 @[simp] def reinterpret_as_int64 (x : Std.U64) : Std.I64 := UScalar.hcast .I64 x
 @[simp] def to_uint64 (x : Std.U64) : Std.U64 := x
 @[simp] def lnot (x : Std.U64) : Std.U64 := ⟨~~~x.bv⟩
+@[simp] def rotate_left (x : Std.U64) (n : Std.I32) : Std.U64 := ⟨x.bv.rotateLeft (n.bv.toNat % 64)⟩
+@[simp] def rotate_right (x : Std.U64) (n : Std.I32) : Std.U64 := ⟨x.bv.rotateRight (n.bv.toNat % 64)⟩
 end U64
 
 namespace U8

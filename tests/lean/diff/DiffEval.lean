@@ -168,6 +168,10 @@ def main : IO Unit := do
   report "match_dup_arm" diff_cases.c_match_dup_arm
   report "match_nested_dup" diff_cases.c_match_nested_dup
   report "for_range_shadow" diff_cases.c_for_range_shadow
+  report "rotate_u32" diff_cases.c_rotate_u32
+  report "rotate_u64" diff_cases.c_rotate_u64
+  report "rotate_i32_i64" diff_cases.c_rotate_i32_i64
+  report "chacha20_qr" diff_cases.c_chacha20_qr
 
 end PionDiff
 
