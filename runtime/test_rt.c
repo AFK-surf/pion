@@ -5521,6 +5521,86 @@ static void test_closure_freeze_and_immortalize(void) {
     iclo[2] = NULL;
     atomic_store_explicit(&test_clo_hdr(iclo)->shared_rc, 1u, memory_order_relaxed);
     pion_rc_dec(iclo);
+
+    /* 4. PION_FLAG_DROP_MASK (0x1000): unified recursive drop, freeze, and immortalize
+     *    through raw 64-bit slot bitmasks in hdr->drop_fn (zero per-type helpers). */
+    void *leaf_s = pion_str_from_cstr("mask_leaf", 9);
+    void **inner = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)2u); /* slot 1 */
+    inner[0] = (void *)(uintptr_t)42;
+    inner[1] = leaf_s;
+    void **outer = (void **)pion_alloc_uninit(32, (uint16_t)(PION_TAG_CLOSURE | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)0xAu); /* slots 1 & 3 (slot 3 = NULL) */
+    outer[0] = (void *)(uintptr_t)0xBEEF;
+    outer[1] = inner;
+    outer[2] = (void *)(uintptr_t)99;
+    outer[3] = NULL;
+    assert(test_clo_hdr(outer)->type_tag == PION_TAG_CLOSURE);
+    assert((test_clo_hdr(outer)->flags & PION_FLAG_DROP_MASK) != 0);
+    assert(test_clo_hdr(inner)->owner_tid != 0 && test_clo_hdr(leaf_s)->owner_tid != 0);
+    pion_rc_freeze(outer);
+    assert(test_clo_hdr(outer)->owner_tid == 0);
+    assert(test_clo_hdr(inner)->owner_tid == 0);
+    assert(test_clo_hdr(leaf_s)->owner_tid == 0);
+    /* Self-referential cycle under DROP_MASK terminates immediately without infinite recursion. */
+    void **cyc = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                            (PionDropFn)(uintptr_t)1u);
+    cyc[0] = cyc;
+    cyc[1] = NULL;
+    pion_rc_freeze(cyc);
+    assert(test_clo_hdr(cyc)->owner_tid == 0);
+    cyc[0] = NULL;
+    pion_rc_dec(cyc);
+    /* Drop outer cascades through inner -> leaf_s cleanly. */
+    pion_rc_dec(outer);
+
+    /* 5. PION_FLAG_DROP_OPS (0x2000): custom PionTypeOps { drop, freeze } dispatch. */
+    static const PionTypeOps custom_ops = { test_clo_freeze_drop, test_clo_freeze_hook };
+    g_test_clo_freeze_calls = 0;
+    void *oc = pion_str_from_cstr("ops_child", 9);
+    void **opso = (void **)pion_alloc_uninit(32, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+                                             (PionDropFn)(const void *)&custom_ops);
+    opso[0] = NULL;
+    opso[1] = NULL;
+    opso[2] = oc;
+    opso[3] = opso;
+    assert(test_clo_hdr(opso)->type_tag == PION_TAG_STRUCT);
+    assert((test_clo_hdr(opso)->flags & PION_FLAG_DROP_OPS) != 0);
+    pion_rc_freeze(opso);
+    assert(g_test_clo_freeze_calls == 1);
+    assert(test_clo_hdr(opso)->owner_tid == 0);
+    assert(test_clo_hdr(oc)->owner_tid == 0);
+    pion_rc_dec(opso);
+
+    /* 6. pion_rc_immortalize on a DROP_MASK struct marks the root IMMORTAL while
+     *    freezing (NOT immortalizing) its slot children so mutable fields stay reclaimable. */
+    void *mchild = pion_str_from_cstr("mut_field", 9);
+    void **mroot = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)1u);
+    mroot[0] = mchild;
+    mroot[1] = NULL;
+    pion_rc_immortalize(mroot);
+    assert((test_clo_hdr(mroot)->flags & PION_FLAG_IMMORTAL) != 0);
+    assert(test_clo_hdr(mchild)->owner_tid == 0);
+    assert((test_clo_hdr(mchild)->flags & PION_FLAG_FROZEN) != 0);
+    assert((test_clo_hdr(mchild)->flags & PION_FLAG_IMMORTAL) == 0);
+    /* Overwrite mutable slot and release old child (must actually free, no LSan leak). */
+    mroot[0] = NULL;
+    pion_rc_dec(mchild);
+    test_clo_hdr(mroot)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    atomic_store_explicit(&test_clo_hdr(mroot)->shared_rc, 1u, memory_order_relaxed);
+    pion_rc_dec(mroot);
+
+    /* 7. Custom high type_tag bits (e.g. 0x0104) survive DROP_MASK / DROP_OPS stripping
+     *    on both fast slab and slow large allocation paths. */
+    void *hi_fast = pion_alloc_uninit(16, (uint16_t)(0x0104u | PION_FLAG_DROP_MASK), NULL);
+    assert(test_clo_hdr(hi_fast)->type_tag == 0x0104u);
+    assert((test_clo_hdr(hi_fast)->flags & PION_FLAG_DROP_MASK) != 0);
+    pion_rc_dec(hi_fast);
+    void *hi_slow = pion_alloc_uninit(4096, (uint16_t)(0x0104u | PION_FLAG_DROP_OPS), NULL);
+    assert(test_clo_hdr(hi_slow)->type_tag == 0x0104u);
+    assert((test_clo_hdr(hi_slow)->flags & PION_FLAG_DROP_OPS) != 0);
+    pion_rc_dec(hi_slow);
 }
 
 int main(int argc, char **argv) {

@@ -50,29 +50,39 @@ assert "$pion_arr_new(l 0, w 272)" in vnbody, f"val struct Array[ValNamedPair] l
 print("p107 SSA stride ok (plain Pair=w 1, val ValIntPair=w 16, val ValNamedPair=w 272)")
 
 # Verify swapped generic default-arg closure in flip_swapped[A, B] -> keep_swapped(b, a)
-# retains and releases the captured `x` under the SAME caller flag (`%tp_B`, not `%tp_A`).
+# retains and computes its DROP_MASK for the captured `x` under the SAME caller flag (`%tp_B`, not `%tp_A`).
 mf = re.search(r"function [^\n]*\$[^\s(]*flip_swapped\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert mf, "flip_swapped not found in SSA"
 fbody = mf.group(1)
-dm = re.search(r"call \$pion_alloc_uninit\(w \d+, w 6, l (\$pion_drop_clo_\d+)\)", fbody)
-assert dm, f"flip_swapped closure alloc/drop not found:\n{fbody}"
-drop_sym = dm.group(1)
-# Capture retain before store into env must test %tp_B (never %tp_A)
+dm = re.search(r"call \$pion_alloc_uninit\(w \d+, w 4102, l ([^\s)]+)\)", fbody)
+assert dm, f"flip_swapped closure alloc/DROP_MASK not found:\n{fbody}"
+mask_reg = dm.group(1)
 alloc_pos = dm.start()
+before_alloc = fbody[:alloc_pos]
 after_alloc = fbody[alloc_pos:]
+# Trace the actual mask operand passed to pion_alloc_uninit back to `%tp_B` and capture slot 1 (mask bit 2).
+defs = {}
+for line in before_alloc.splitlines():
+    md = re.match(r"\s*(%t\d+)\s*=\s*[wl]\s+(.+)$", line)
+    if md:
+        defs[md.group(1)] = md.group(2).strip()
+assert mask_reg in defs, f"expected dynamic DROP_MASK temp in flip_swapped, got {mask_reg!r}:\n{before_alloc}"
+m_and = re.match(r"and\s+(%t\d+),\s*2$", defs[mask_reg])
+assert m_and, f"expected DROP_MASK {mask_reg} = and %neg, 2 (slot 1), got {defs[mask_reg]!r}:\n{before_alloc}"
+neg_reg = m_and.group(1)
+m_sub = re.match(r"sub\s+0,\s*(%t\d+)$", defs.get(neg_reg, ""))
+assert m_sub, f"expected {neg_reg} = sub 0, %ext, got {defs.get(neg_reg)!r}:\n{before_alloc}"
+ext_reg = m_sub.group(1)
+m_ext = re.match(r"extuw\s+(%t\d+)$", defs.get(ext_reg, ""))
+assert m_ext, f"expected {ext_reg} = extuw %nz, got {defs.get(ext_reg)!r}:\n{before_alloc}"
+nz_reg = m_ext.group(1)
+m_cne = re.match(r"cnel\s+(%tp_[AB]),\s*0$", defs.get(nz_reg, ""))
+assert m_cne and m_cne.group(1) == "%tp_B", f"expected {nz_reg} = cnel %tp_B, 0, got {defs.get(nz_reg)!r}:\n{before_alloc}"
+# Capture retain before store into env must also test %tp_B (never %tp_A)
 m_rci = re.search(r"(?:jnz (%tp_[AB]), @rci_do_|(%t\d+) =w cnel (%tp_[AB]), 0\n\s*jnz \2, @rci_do_)", after_alloc)
 rci_tp = (m_rci.group(1) or m_rci.group(3)) if m_rci else None
 assert rci_tp == "%tp_B", f"expected retain jnz %tp_B in flip_swapped, got {rci_tp}:\n{after_alloc}"
-# Find which env offset %tp_B is stored at in flip_swapped
-m_tpb_off = re.search(r"(%t\d+) =l add %t\d+, (\d+)\n\s*storel %tp_B, \1", after_alloc)
-assert m_tpb_off, f"%tp_B env store not found in flip_swapped:\n{after_alloc}"
-tpb_off = m_tpb_off.group(2)
-# Destructor must load the flag from that exact same offset (tpb_off)
-md = re.search(r"function " + re.escape(drop_sym) + r"\(l %p\)\s*\{(.*?)\n\}", ssa, re.S)
-assert md, f"{drop_sym} not found in SSA"
-dbody = md.group(1)
-assert f"=l add %p, {tpb_off}\n" in dbody, f"{drop_sym} did not check %tp_B offset {tpb_off}:\n{dbody}"
-print(f"p107 SSA flip_swapped retain+drop %tp_B parity ok (offset {tpb_off}, {drop_sym})")
+print(f"p107 SSA flip_swapped retain+DROP_MASK %tp_B parity ok (mask={mask_reg} -> slot1 <- %tp_B)")
 PYEOF
 
 # 2. Native dev & release

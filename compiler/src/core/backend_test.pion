@@ -1228,9 +1228,10 @@ test "p10a: const folding, binary dispatch tree, immut field borrow, inline str/
   assert_eq(fo_body.contains("pion_bytes_set"), false)
   assert_eq(fo_body.contains("@sb_fast"), true)
   assert_eq(fo_body.contains("@ap_fast"), true)
-  // 5. deep freeze for Msg (nested String)
-  assert_eq(ssa.contains("function $pion_freeze_st_Msg("), true)
-  assert_eq(ssa.contains("call $pion_freeze_st_Msg("), true)
+  // 5. deep freeze for Msg (nested String) via runtime PION_FLAG_DROP_MASK
+  assert_eq(ssa.contains("call $pion_alloc_uninit(w 16, w 4100, l 2)"), true)
+  assert_eq(ssa.contains("$pion_freeze_st_"), false)
+  assert_eq(ssa.contains("call $pion_rc_freeze("), true)
 }
 
 ///|
@@ -1890,8 +1891,9 @@ test "p19b: 24B header, null-niche Option[Ref], Bool enum singleton, N-way conca
   assert_true(lk_alloc < 0 || lk_alloc > lk_e, ssa)
   let lk_ret0 = p18_find_from(ssa, "ret 0", lk_s)
   assert_true(lk_ret0 > lk_s && lk_ret0 < lk_e, ssa)
-  // Nested Option[Option[String]] uses boxed outer Option
-  assert_true(ssa.contains("$pion_drop_opt_obj"), ssa)
+  // Nested Option[Option[String]] uses boxed outer Option with DROP_MASK (slot 1 -> mask 2)
+  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), ssa)
+  assert_true(!ssa.contains("$pion_drop_opt_obj"), ssa)
   // Bool enum static immortal singletons
   assert_true(ssa.contains("_VBool_1_hdr"), ssa)
   assert_true(ssa.contains("_VBool_0_hdr"), ssa)
@@ -2103,13 +2105,20 @@ test "p20a: dyn Trait emits fat-pointer vtable, thunks, drop_dyn, and niche Opti
     check_result_to_json(cr.diagnostics),
   )
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-  assert_true(ssa.contains("function $pion_drop_dyn("), ssa)
+  // Native dyn Trait encodes RC ownership in PION_FLAG_DROP_MASK (Dog -> 4100/1, Int -> 4/0);
+  // Wasm32 retains $pion_drop_dyn.
+  assert_true(!ssa.contains("function $pion_drop_dyn("), ssa)
+  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4100, l 1)"), ssa)
+  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), ssa)
   assert_true(ssa.contains("data $pion_vtable_Describe__Dog = align 8 { l 1,"), ssa)
   assert_true(ssa.contains("data $pion_vtable_Describe__Int = align 8 { l 0, l 0,"), ssa)
   assert_true(ssa.contains("$pion_dyn_wrap_Describe__Dog_M8_describe("), ssa)
   assert_true(ssa.contains("$pion_dyn_wrap_Describe__Int_M5_score("), ssa)
-  // Niche Option[dyn Describe] must NOT box Option with $pion_drop_opt_obj
-  assert_true(!ssa.contains("$pion_drop_opt_obj"), ssa)
+  // Niche Option[dyn Describe] must NOT box Option.
+  assert_true(!ssa.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), ssa)
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(wasm_ssa.contains("function $pion_drop_dyn("), wasm_ssa)
+  assert_true(!wasm_ssa.contains("$pion_drop_opt_obj"), wasm_ssa)
 }
 
 ///|
@@ -2217,36 +2226,43 @@ test "p24a_bug6_generic_drop_fn" {
     check_result_to_json(cr.diagnostics),
   )
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
-  // wrap_ok[T]: selects $pion_drop_res_ok dynamically on %tp_T
+  // Native generic constructors compute dynamic DROP_MASK branchlessly from %tp_T/%tp_E.
   let wok_s = p18_find_from(ssa, "$pion_fn_wrap_ok(", 0)
   let wok_e = p18_find_from(ssa, "\n}", wok_s)
   assert_true(wok_s >= 0 && wok_e > wok_s, ssa)
   let wok_jnz = p18_find_from(ssa, "cnel %tp_T, 0", wok_s)
   assert_true(wok_jnz > wok_s && wok_jnz < wok_e, ssa)
-  let wok_dp = p18_find_from(ssa, "$pion_drop_res_ok", wok_s)
-  assert_true(wok_dp > wok_s && wok_dp < wok_e, ssa)
-  // wrap_err[E]: selects $pion_drop_res_err dynamically on %tp_E
+  let wok_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 16, w 4101,", wok_s)
+  assert_true(wok_al > wok_s && wok_al < wok_e, ssa)
   let werr_s = p18_find_from(ssa, "$pion_fn_wrap_err(", 0)
   let werr_e = p18_find_from(ssa, "\n}", werr_s)
   assert_true(werr_s >= 0 && werr_e > werr_s, ssa)
-  let werr_dp = p18_find_from(ssa, "$pion_drop_res_err", werr_s)
-  assert_true(werr_dp > werr_s && werr_dp < werr_e, ssa)
-  // wrap_some[T]: selects $pion_drop_opt_obj dynamically on %tp_T
+  let werr_jnz = p18_find_from(ssa, "cnel %tp_E, 0", werr_s)
+  assert_true(werr_jnz > werr_s && werr_jnz < werr_e, ssa)
+  let werr_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 16, w 4101,", werr_s)
+  assert_true(werr_al > werr_s && werr_al < werr_e, ssa)
   let ws_s = p18_find_from(ssa, "$pion_fn_wrap_some(", 0)
   let ws_e = p18_find_from(ssa, "\n}", ws_s)
   assert_true(ws_s >= 0 && ws_e > ws_s, ssa)
-  let ws_dp = p18_find_from(ssa, "$pion_drop_opt_obj", ws_s)
-  assert_true(ws_dp > ws_s && ws_dp < ws_e, ssa)
-  // wrap_box[T], wrap_enum[T], wrap_pair[T]: select slot drop dynamically on %tp_T
+  let ws_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 16, w 4101,", ws_s)
+  assert_true(ws_al > ws_s && ws_al < ws_e, ssa)
   let wb_s = p18_find_from(ssa, "$pion_fn_wrap_box(", 0)
   let wb_e = p18_find_from(ssa, "\n}", wb_s)
-  assert_true(p18_find_from(ssa, "$pion_drop_slots_1", wb_s) < wb_e, ssa)
+  let wb_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 8, w 4100,", wb_s)
+  assert_true(wb_s >= 0 && wb_al > wb_s && wb_al < wb_e, ssa)
   let we_s = p18_find_from(ssa, "$pion_fn_wrap_enum(", 0)
   let we_e = p18_find_from(ssa, "\n}", we_s)
-  assert_true(p18_find_from(ssa, "$pion_drop_slots_2", we_s) < we_e, ssa)
+  let we_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 8, w 4101,", we_s)
+  assert_true(we_s >= 0 && we_al > we_s && we_al < we_e, ssa)
   let wp_s = p18_find_from(ssa, "$pion_fn_wrap_pair(", 0)
   let wp_e = p18_find_from(ssa, "\n}", wp_s)
-  assert_true(p18_find_from(ssa, "$pion_drop_slots_1", wp_s) < wp_e, ssa)
+  let wp_al = p18_find_from(ssa, "call $pion_alloc_uninit(w 16, w 4100,", wp_s)
+  assert_true(wp_s >= 0 && wp_al > wp_s && wp_al < wp_e, ssa)
+  // Wasm32 retains dynamic drop function selection.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(wssa.contains("$pion_drop_res_ok"), wssa)
+  assert_true(wssa.contains("$pion_drop_res_err"), wssa)
+  assert_true(wssa.contains("$pion_drop_opt_obj"), wssa)
 }
 
 ///|
@@ -2649,7 +2665,8 @@ test "p27c1_generic_closure_intmap_derive_eq_ssa" {
   let cr = check_source_files_with_imports("p27c1", ["main.pion"], [src], [], false)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
-  assert_true(ssa.contains("$pion_drop_clo_"), ssa)
+  assert_true(ssa.contains("call $pion_alloc_uninit(w 24, w 4102,"), ssa)
+  assert_true(ssa.contains("cnel %tp_T, 0"), ssa)
   assert_true(ssa.contains("call $pion_vmap_new_"), ssa)
   assert_true(ssa.contains("function w $pion_eq_"), ssa)
 }
@@ -2900,15 +2917,37 @@ test "p30a_bug14_large_closure_40_slots_drop" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
   // Never emit a negative signed-32-bit slot drop mask symbol.
   assert_true(p18_find_from(ssa, "$pion_drop_slots_-", 0) < 0, ssa)
-  // Must emit an unsigned hex-chunked slot drop function covering slots 2..41
-  // (slot 0 = fn_ptr, slot 1 = freeze_fn; batched into $pion_rc_dec_mask with
-  // bitmask (1 << 42) - 4 = 4398046511100).
-  let drop_pos = p18_find_from(ssa, "function $pion_drop_slots_x_", 0)
-  assert_true(drop_pos >= 0, ssa)
-  let drop_end = p18_find_from(ssa, "\n}", drop_pos)
-  assert_true(drop_end > drop_pos, ssa)
-  let mask40 = p18_find_from(ssa, "call $pion_rc_dec_mask(l %p, l 4398046511100)", drop_pos)
-  assert_true(mask40 > drop_pos && mask40 < drop_end, ssa)
+  // 40-capture closure (slots 1..40, 41 <= 63) encodes its RC mask directly in
+  // PION_FLAG_DROP_MASK: bitmask (1 << 41) - 2 = 2199023255550, zero drop helper fn.
+  assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
+  assert_true(
+    ssa.contains("call $pion_alloc_uninit(w 328, w 4102, l 2199023255550)"),
+    ssa,
+  )
+  // >=63-capture closure (slots 1..64) falls back to PION_FLAG_DROP_OPS (w 8198)
+  // with paired $pion_drop_slots_x_* and $pion_freeze_slots_x_* in $pion_ops_slots_x_*.
+  let sb64 = StringBuilder()
+  sb64.write_string("fn run_fn64(cb : () -> Int) -> Int {\n  cb()\n}\n")
+  sb64.write_string("pub fn huge_clo(n : Int) -> Int {\n")
+  let mut j = 1
+  while j <= 64 {
+    sb64.write_string("  let s" + j.to_string() + " = \"v\" + n.to_string()\n")
+    j = j + 1
+  }
+  sb64.write_string("  run_fn64(fn() -> Int {\n    let mut total = 0\n")
+  j = 1
+  while j <= 64 {
+    sb64.write_string("    total = total + s" + j.to_string() + ".length()\n")
+    j = j + 1
+  }
+  sb64.write_string("    total\n  })\n}\n")
+  let cr64 = check_source_files_full("p30a_b14_64", ["p30a_b14_64.pion"], [sb64.to_string()])
+  assert_true(cr64.diagnostics.length() == 0, check_result_to_json(cr64.diagnostics))
+  let ssa64 = emit_qbe_package_with_tc(cr64.pkg, cr64.tc, false).ssa
+  assert_true(ssa64.contains("call $pion_alloc_uninit(w 520, w 8198, l $pion_ops_slots_x_"), ssa64)
+  assert_true(ssa64.contains("function $pion_drop_slots_x_"), ssa64)
+  assert_true(ssa64.contains("function $pion_freeze_slots_x_"), ssa64)
+  assert_true(ssa64.contains("data $pion_ops_slots_x_"), ssa64)
 }
 
 ///|
@@ -2959,63 +2998,60 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let cr = check_source_files_full("p141_clo_fz", ["p141_clo_fz.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let nat_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
-  // Native RC-capturing closures allocate (2 + N)*8 bytes, store freeze_fn at +8,
-  // set PION_FLAG_CLO_FREEZE (16384), and deduplicate identical freeze helpers.
-  assert_true(nat_ssa.contains("function $pion_freeze_clo_0(l %p)"), nat_ssa)
-  assert_true(nat_ssa.contains("Box(l "), nat_ssa)
-  assert_true(nat_ssa.contains("or %t"), nat_ssa)
-  assert_true(nat_ssa.contains(", 16384"), nat_ssa)
-  // make_rc_clo_a and make_rc_clo_b share the exact same freeze helper (deduped).
-  assert_eq(p30b_count_in_range(nat_ssa, "storel $pion_freeze_clo_0,", 0, nat_ssa.length()), 2)
-  // Scalar-only closure has no PION_FLAG_CLO_FREEZE and allocates 16 bytes (fn_ptr + n).
+  // Native RC-capturing closures keep compact (1 + N)*8 byte layout with PION_FLAG_DROP_MASK
+  // (tag 6 | 4096 = 4102) and zero generated $pion_freeze_clo_* / $pion_freeze_st_* helpers.
+  assert_true(!nat_ssa.contains("$pion_freeze_clo_"), nat_ssa)
+  assert_true(!nat_ssa.contains("$pion_freeze_st_"), nat_ssa)
+  assert_true(!nat_ssa.contains("$pion_freeze_strview"), nat_ssa)
+  assert_true(!nat_ssa.contains(", 16384"), nat_ssa)
+  // make_rc_clo_a and make_rc_clo_b allocate 24B (fn_ptr + 2 RC caps, mask = 0b110 = 6).
+  assert_eq(
+    p30b_count_in_range(nat_ssa, "call $pion_alloc_uninit(w 24, w 4102, l 6)", 0, nat_ssa.length()),
+    2,
+  )
+  // Scalar-only closure has no DROP_MASK and allocates 16 bytes (fn_ptr + n).
   let sc_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_scalar_clo(", 0)
   let sc_end = p18_find_from(nat_ssa, "\n}", sc_pos)
   assert_true(sc_pos >= 0 && sc_end > sc_pos, nat_ssa)
   let sc_body = slice_str(nat_ssa, sc_pos, sc_end)
   assert_true(sc_body.contains("call $pion_alloc_uninit(w 16, w 6, l 0)"), sc_body)
-  assert_true(!sc_body.contains(", 16384"), sc_body)
-  // Generic closures for Box, Parcel[T=String], StrView, BytesView must specialize
-  // concretely on native (not canonicalized) and emit recursive field/owner freeze helpers.
-  let gc_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_generic_clo__mono_", 0)
-  assert_true(gc_pos >= 0, nat_ssa)
-  assert_true(!nat_ssa.contains("make_generic_clo__mono__Z"), nat_ssa)
-  assert_true(nat_ssa.contains("function l $pion_fn_wrap_parcel_clo__mono_"), nat_ssa)
-  assert_true(!nat_ssa.contains("wrap_parcel_clo__mono__Z"), nat_ssa)
-  assert_true(nat_ssa.contains("function $pion_freeze_st_0N6_Parcel"), nat_ssa)
-  assert_true(nat_ssa.contains("call $pion_freeze_strview(l "), nat_ssa)
-  // Both wrap_parcel_clo(Parcel[String]) and make_generic_clo(Parcel[String]) share the
-  // recursive Parcel[String] freeze helper (not shallow $pion_rc_freeze on Parcel).
-  let wp_pos = p18_find_from(nat_ssa, "function l $pion_fn_wrap_parcel_clo__mono_", 0)
-  let wp_end = p18_find_from(nat_ssa, "\n}", wp_pos)
-  assert_true(wp_pos >= 0 && wp_end > wp_pos, nat_ssa)
-  let wp_body = slice_str(nat_ssa, wp_pos, wp_end)
-  assert_true(wp_body.contains("storel $pion_freeze_clo_"), wp_body)
-  // Direct BytesView closure must freeze the view owner via $pion_freeze_strview.
+  // Generic closures (make_generic_clo, wrap_parcel_clo) stay polymorphic without
+  // extra monomorphizations: they compute dynamic DROP_MASK from %tp_T and rely on
+  // runtime recursive pion_rc_freeze over each captured object's own DROP_MASK.
+  assert_true(!nat_ssa.contains("make_generic_clo__mono_"), nat_ssa)
+  assert_true(!nat_ssa.contains("wrap_parcel_clo__mono_"), nat_ssa)
+  let mg_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_generic_clo(", 0)
+  let mg_end = p18_find_from(nat_ssa, "\n}", mg_pos)
+  assert_true(mg_pos >= 0 && mg_end > mg_pos, nat_ssa)
+  let mg_body = slice_str(nat_ssa, mg_pos, mg_end)
+  assert_true(mg_body.contains("cnel %tp_T, 0") && mg_body.contains("w 4102,"), mg_body)
+  // Direct BytesView closure allocates 16B with DROP_MASK=2 (slot 1 = BytesView,
+  // which itself carries DROP_MASK=1 for its owner buffer).
   let bv_pos = p18_find_from(nat_ssa, "function l $pion_fn_make_bview_clo(", 0)
   let bv_end = p18_find_from(nat_ssa, "\n}", bv_pos)
   assert_true(bv_pos >= 0 && bv_end > bv_pos, nat_ssa)
   let bv_body = slice_str(nat_ssa, bv_pos, bv_end)
-  assert_true(bv_body.contains(", 16384"), bv_body)
-  // Module-level const struct, StrView, and BytesView all deep-freeze before immortalize.
+  assert_true(bv_body.contains("call $pion_alloc_uninit(w 16, w 4102, l 2)"), bv_body)
+  assert_true(nat_ssa.contains("call $pion_alloc_uninit(w 24, w 4100, l 1)"), nat_ssa)
+  // Module-level const struct, StrView, and BytesView immortalize recursively via
+  // pion_rc_immortalize (which traverses DROP_MASK slots directly).
   let init_pos = p18_find_from(nat_ssa, "function $pion_init_consts__body()", 0)
   let init_end = p18_find_from(nat_ssa, "\n}", init_pos)
   assert_true(init_pos >= 0 && init_end > init_pos, nat_ssa)
   let init_body = slice_str(nat_ssa, init_pos, init_end)
-  let fz_in_init = p18_find_from(init_body, "call $pion_freeze_", 0)
-  let imm_in_init = p18_find_from(init_body, "call $pion_rc_immortalize(", 0)
-  assert_true(fz_in_init >= 0 && imm_in_init > fz_in_init, init_body)
-  assert_eq(p30b_count_in_range(init_body, "call $pion_freeze_strview(l ", 0, init_body.length()), 2)
-  // Wasm32 single-threaded closures never emit $pion_freeze_clo_, 16384 flag, or extra
-  // native-only closure monomorphizations (zero Wasm code-size overhead).
+  assert_true(p30b_count_in_range(init_body, "call $pion_rc_immortalize(", 0, init_body.length()) >= 3, init_body)
+  // Wasm32 single-threaded closures never emit DROP_MASK, $pion_freeze_clo_, or extra
+  // closure monomorphizations (zero Wasm code-size overhead).
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   assert_true(!wasm_ssa.contains("$pion_freeze_clo_"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("w 4102,"), wasm_ssa)
   assert_true(!wasm_ssa.contains(", 16384"), wasm_ssa)
   assert_true(!wasm_ssa.contains("make_generic_clo__mono_"), wasm_ssa)
   assert_true(!wasm_ssa.contains("wrap_parcel_clo__mono_"), wasm_ssa)
 
-  // Transitive generic forwarding (multi-hop function & method) with NO direct call
-  // to the inner closure-creating helper: the forwarded entry's own closure hook
-  // must call the concrete recursive Parcel[String] freeze helper (never shallow freeze).
+  // Transitive generic forwarding (multi-hop function & method) requires zero
+  // monomorphizations on either Native or Wasm32: Parcel[String] carries DROP_MASK=1
+  // and enqueue's closure carries DROP_MASK=2, so pion_rc_freeze deep-freezes recursively.
   let fwd_src =
     #|struct Parcel[T] { item : T }
     #|fn enqueue[T](p : Parcel[T]) -> Int {
@@ -3052,38 +3088,14 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
     #|}
   let fcr = check_source_files_full("p141_fwd", ["p141_fwd.pion"], [fwd_src])
   assert_true(fcr.diagnostics.length() == 0, check_result_to_json(fcr.diagnostics))
+  // Transitive generic forwarding (multi-hop function & method) uses runtime DROP_MASK
+  // deep-freeze with zero $pion_freeze_clo_* or $pion_freeze_st_* helpers.
   let fwd_nat = emit_qbe_package_with_tc(fcr.pkg, fcr.tc, false).ssa
-  assert_true(!fwd_nat.contains("__mono__Z"), fwd_nat)
-  assert_true(fwd_nat.contains("function w $pion_fn_relay__mono_"), fwd_nat)
-  assert_true(fwd_nat.contains("function w $pion_fn_submit__mono_"), fwd_nat)
-  assert_true(fwd_nat.contains("function w $pion_fn_enqueue__mono_"), fwd_nat)
-  assert_true(fwd_nat.contains("function w $pion_fn_forward_method__mono_"), fwd_nat)
-  assert_true(fwd_nat.contains("function $pion_freeze_st_0N6_Parcel"), fwd_nat)
-  // Verify the exact freeze hook stored by enqueue__mono_ and Parcel::send_clo__mono_
-  // invokes the recursive Parcel[String] freeze helper rather than shallow $pion_rc_freeze.
-  let enq_pos = p18_find_from(fwd_nat, "function w $pion_fn_enqueue__mono_", 0)
-  let enq_end = p18_find_from(fwd_nat, "\n}", enq_pos)
-  assert_true(enq_pos >= 0 && enq_end > enq_pos, fwd_nat)
-  let enq_body = slice_str(fwd_nat, enq_pos, enq_end)
-  let enq_hook_at = p18_find_from(enq_body, "storel $pion_freeze_clo_", 0)
-  assert_true(enq_hook_at >= 0, enq_body)
-  let enq_hook_comma = p18_find_from(enq_body, ",", enq_hook_at)
-  assert_true(enq_hook_comma > enq_hook_at + 7, enq_body)
-  let enq_hook_sym = slice_str(enq_body, enq_hook_at + 7, enq_hook_comma)
-  let hook_fn_pos = p18_find_from(fwd_nat, "function " + enq_hook_sym + "(l %p)", 0)
-  let hook_fn_end = p18_find_from(fwd_nat, "\n}", hook_fn_pos)
-  assert_true(hook_fn_pos >= 0 && hook_fn_end > hook_fn_pos, fwd_nat)
-  let hook_fn_body = slice_str(fwd_nat, hook_fn_pos, hook_fn_end)
-  assert_true(hook_fn_body.contains("call $pion_freeze_st_0N6_Parcel"), hook_fn_body)
-  let mth_pos = p18_find_from(fwd_nat, "function w $pion_fn_forward_method__mono_", 0)
-  let mth_end = p18_find_from(fwd_nat, "\n}", mth_pos)
-  assert_true(mth_pos >= 0 && mth_end > mth_pos, fwd_nat)
-  let mth_body = slice_str(fwd_nat, mth_pos, mth_end)
-  assert_true(mth_body.contains("__mono_"), mth_body)
-  assert_true(
-    p30b_count_in_range(fwd_nat, "storel " + enq_hook_sym + ",", 0, fwd_nat.length()) == 2,
-    fwd_nat,
-  )
+  assert_true(!fwd_nat.contains("$pion_freeze_clo_"), fwd_nat)
+  assert_true(!fwd_nat.contains("$pion_freeze_st_"), fwd_nat)
+  assert_true(fwd_nat.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), fwd_nat)
+  assert_true(fwd_nat.contains("call $pion_alloc_uninit(w 16, w 4102, l 2)"), fwd_nat)
+  assert_true(fwd_nat.contains("call $pion_rc_freeze("), fwd_nat)
   // Wasm32 remains unaffected for the transitive forwarding snippet as well.
   let fwd_wasm = emit_qbe_package_with_tc_target(fcr.pkg, fcr.tc, false, "wasm32").ssa
   assert_true(!fwd_wasm.contains("$pion_freeze_clo_"), fwd_wasm)
@@ -3963,33 +3975,21 @@ test "p30h_cross_pkg_generic_mutex_channel_deep_freeze" {
   )
   let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["ui"]).ssa
 
-  // 1. Cross-pkg EventQueue::emit, WorkerCtx::emit, Worker::send must monomorphize
+  // 1. Cross-pkg EventQueue::emit, WorkerCtx::emit, Worker::send monomorphize
   assert_true(app_ssa.contains("EventQueue__emit__mono_0L7_app__Ev("), app_ssa)
   assert_true(app_ssa.contains("WorkerCtx__emit__mono_0L8_app__Cmd_0L7_app__Ev("), app_ssa)
   assert_true(app_ssa.contains("Worker__send__mono_0L8_app__Cmd_0L7_app__Ev("), app_ssa)
 
-  // 2. Monomorphized Worker::send must call $pion_freeze_en_0P3_app_N3_Cmd_A0 (not shallow $pion_rc_freeze)
+  // 2. Cmd::Run(Int, String) and Ev::JobDone(Int, String) encode slot 2 (String) in
+  // PION_FLAG_DROP_MASK (w 4101, l 4) so runtime pion_rc_freeze deep-freezes recursively
+  // without per-enum $pion_freeze_en_* helpers.
+  assert_true(!app_ssa.contains("$pion_freeze_en_"), app_ssa)
+  assert_true(app_ssa.contains("call $pion_alloc_uninit(w 24, w 4101, l 4)"), app_ssa)
   let ws_s = p18_find_from(app_ssa, "function l $pion_pkg_ui_m_Worker__send__mono_0L8_app__Cmd_0L7_app__Ev(", 0)
   let ws_e = p18_find_from(app_ssa, "\n}", ws_s)
   assert_true(ws_s >= 0 && ws_e > ws_s, app_ssa)
-  let ws_fz = p18_find_from(app_ssa, "call $pion_freeze_en_0P3_app_N3_Cmd_A0(", ws_s)
+  let ws_fz = p18_find_from(app_ssa, "call $pion_rc_freeze(", ws_s)
   assert_true(ws_fz > ws_s && ws_fz < ws_e, app_ssa)
-
-  // 3. Monomorphized EventQueue::emit's closure must call $pion_freeze_en_0P3_app_N2_Ev_A0 (deep freeze)
-  assert_true(app_ssa.contains("call $pion_freeze_en_0P3_app_N2_Ev_A0("), app_ssa)
-
-  // 4. Generated $pion_freeze_en_0P3_app_N3_Cmd_A0 and $pion_freeze_en_0P3_app_N2_Ev_A0 must recursively freeze String fields
-  let fc_s = p18_find_from(app_ssa, "function $pion_freeze_en_0P3_app_N3_Cmd_A0(", 0)
-  let fc_e = p18_find_from(app_ssa, "\n}", fc_s)
-  assert_true(fc_s >= 0 && fc_e > fc_s, app_ssa)
-  let fc_rc = p18_find_from(app_ssa, "call $pion_rc_freeze(l %v", fc_s)
-  assert_true(fc_rc > fc_s && fc_rc < fc_e, app_ssa)
-
-  let fe_s = p18_find_from(app_ssa, "function $pion_freeze_en_0P3_app_N2_Ev_A0(", 0)
-  let fe_e = p18_find_from(app_ssa, "\n}", fe_s)
-  assert_true(fe_s >= 0 && fe_e > fe_s, app_ssa)
-  let fe_rc = p18_find_from(app_ssa, "call $pion_rc_freeze(l %v", fe_s)
-  assert_true(fe_rc > fe_s && fe_rc < fe_e, app_ssa)
 }
 
 ///|
@@ -5694,7 +5694,7 @@ test "p41a_flat_rc_struct_array_and_inline42" {
   assert_true(rec_ssa.contains("call $pion_arr_new(") && rec_ssa.contains(", w 4648)"), rec_ssa)
   assert_true(!rec_ssa.contains("pion_alloc_uninit"), rec_ssa)
   assert_true(skip_ssa.length() > 0 && !skip_ssa.contains("call $pion_fn_jp_skip("), skip_ssa)
-  assert_true(ssa.contains("$pion_freeze_"), "missing recursive freeze fn")
+  assert_true(ssa.contains("call $pion_rc_freeze(") && !ssa.contains("$pion_freeze_en_"), "recursive freeze via runtime DROP_MASK + pion_arr_foreach_obj")
 
   // 2. Runtime: push (lit + var), pop, set (lit + var + self-assign + field-from-old),
   //    copy, clear, reverse, make, FixedArray make/makei/fill/blit_to (overlap), for-in, generic, MT freeze
@@ -6263,28 +6263,29 @@ test "p44c_drop_slots_null_guard_leaf_nodrop_and_loop_inline" {
     }
     fi = fi + 1
   }
-  // 1a. Node / MutNode (RC slots {0, 1}) share the canonical `$pion_drop_slots_3`,
-  // which null-guards and drops slot 0 (offset 0) then slot 1 (offset 8).
+  // 1a. Native Node / MutNode / Box2[String] (RC slots {0, 1}) encode mask 3 directly in
+  // PION_FLAG_DROP_MASK (tag 4 | 4096 = 4100), eliminating $pion_drop_slots_3 on Native.
   assert_true(!ssa.contains("$pion_drop_struct_"), ssa)
-  assert_eq(p58_count_substr(ssa, "function $pion_drop_slots_3("), 1)
-  assert_true(
-    drop_node_ssa.contains(
-      "%a0 =l add %p, 0\n    %v0 =l loadl %a0\n    %vnz0 =w cnel %v0, 0\n    jnz %vnz0, @d0, @n0\n@d0\n    call $pion_rc_dec(l %v0)\n@n0\n    %a1 =l add %p, 8\n    %v1 =l loadl %a1\n    %vnz1 =w cnel %v1, 0\n    jnz %vnz1, @d1, @n1\n@d1\n    call $pion_rc_dec(l %v1)\n@n1\n    ret\n}",
-    ),
-    drop_node_ssa,
-  )
-  // The generic `Box2[String]` instance (RC slots {0, 1}) reuses the same
-  // canonical helper as the non-generic structs.
-  assert_true(gen_box_ssa.contains("(w 16, w 4, l $pion_drop_slots_3)"), gen_box_ssa)
-  // 1b. Immutable all-None leaf passes drop_fn = 0
+  assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
+  assert_true(gen_box_ssa.contains("(w 16, w 4100, l 3)"), gen_box_ssa)
+  // 1b. Immutable all-None leaf passes drop_fn = 0 without DROP_MASK
   assert_true(
     leaf_ssa.contains("(w 16, w 4, l 0)") && !leaf_ssa.contains("$pion_drop_"),
     leaf_ssa,
   )
-  // 1c. Non-empty immutable Node and mutable MutNode leaf still pass a drop_fn:
-  // the shared slot helper rather than a per-type symbol.
-  assert_true(branch_ssa.contains("(w 16, w 4, l $pion_drop_slots_3)"), branch_ssa)
-  assert_true(mut_leaf_ssa.contains("(w 16, w 4, l $pion_drop_slots_3)"), mut_leaf_ssa)
+  // 1c. Non-empty immutable Node and mutable MutNode leaf pass DROP_MASK=3.
+  assert_true(branch_ssa.contains("(w 16, w 4100, l 3)"), branch_ssa)
+  assert_true(mut_leaf_ssa.contains("(w 16, w 4100, l 3)"), mut_leaf_ssa)
+  // Wasm32 keeps canonical null-guarded $pion_drop_slots_3.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_eq(p58_count_substr(wssa, "function $pion_drop_slots_3("), 1)
+  let wd3 = j2_extract_fn(wssa, "function $pion_drop_slots_3(")
+  assert_true(
+    wd3.contains(
+      "%a0 =l add %p, 0\n    %v0 =l loadl %a0\n    %vnz0 =w cnel %v0, 0\n    jnz %vnz0, @d0, @n0\n@d0\n    call $pion_rc_dec(l %v0)\n@n0\n    %a1 =l add %p, 8\n    %v1 =l loadl %a1\n    %vnz1 =w cnel %v1, 0\n    jnz %vnz1, @d1, @n1\n@d1\n    call $pion_rc_dec(l %v1)\n@n1\n    ret",
+    ),
+    wd3,
+  )
   // 1d. Private function (cost > 42) inside loop is inlined (no call $pion_fn_priv_loop_work)
   assert_true(run_ssa.length() > 0 && !run_ssa.contains("$pion_fn_priv_loop_work"), run_ssa)
 
@@ -13189,15 +13190,16 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
     check_result_to_json(cr.diagnostics),
   )
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-  // Every helper family the scan covers is really emitted.
+  // Every native helper family the scan covers is really emitted.
   let wanted = [
     "$pion_vmap_get_or_", "$pion_vmap_drop_", "$pion_vmap_grow_", "$pion_vmap_set_",
     "$pion_vmap_try_get_", "$pion_vmap_get_", "$pion_vmap_has_", "$pion_vmap_remove_",
-    "$pion_vmap_clear_", "$pion_vmap_copy_", "$pion_vmap_keys_", "$pion_freeze_st_",
-    "$pion_freeze_arr_", "$pion_drop_slots_", "$pion_drop_dyn(",
+    "$pion_vmap_clear_", "$pion_vmap_copy_", "$pion_vmap_keys_",
   ]
-  // Non-generic structs drop through the shared slot helper family above.
+  // Native uses header DROP_MASK, eliminating per-type drop/freeze helpers.
   assert_true(!ssa.contains("$pion_drop_struct_"), ssa)
+  assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
+  assert_true(!ssa.contains("$pion_freeze_st_"), ssa)
   let mut wi = 0
   while wi < wanted.length() {
     assert_true(ssa.contains("function " + wanted[wi]) ||
@@ -13208,10 +13210,15 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
   assert_true(ssa.contains("$memchr("), ssa)
   assert_true(ssa.contains("@pop_some"), ssa)
   assert_true(ssa.contains("%obuf_nz =w cnel %obuf, 0\n    jnz %obuf_nz, @rehash, @done"), ssa)
-  assert_true(ssa.contains("%obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done"), ssa)
-  assert_true(ssa.contains("%is_obj_nz =w cnel %is_obj, 0\n    jnz %is_obj_nz, @dec, @done"), ssa)
   let bad = p84_first_l_jnz(ssa)
   assert_true(bad == "", bad)
+  // Also scan Wasm32 SSA where $pion_drop_slots_ and $pion_drop_dyn are emitted.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(wssa.contains("function $pion_drop_slots_"), wssa)
+  assert_true(wssa.contains("function $pion_drop_dyn("), wssa)
+  assert_true(wssa.contains("%is_obj_nz =w cnel %is_obj, 0\n    jnz %is_obj_nz, @dec, @done"), wssa)
+  let wbad = p84_first_l_jnz(wssa)
+  assert_true(wbad == "", wbad)
   // The scanner itself flags the pre-fix shape.
   let old_shape = "function $pion_vmap_grow_x(l %m, l %ncap) {\n@start\n    %obuf =l loadl %m\n    jnz %obuf, @rehash, @done\n@rehash\n@done\n    ret\n}\n"
   assert_true(p84_first_l_jnz(old_shape) != "", old_shape)
@@ -17342,27 +17349,23 @@ test "p1_null_niche_enum_tree_layout_and_option_boxing" {
   assert_true(!ssa.contains("$pion_enum_u_"), ssa)
   let mk_leaf_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_leaf(")
   assert_true(mk_leaf_fn.contains("=l copy 0"), mk_leaf_fn)
-  // Node allocates 16-byte payload (2 * 8B, no 8B tag word; 24B header + 16B = 40B slab).
+  // Node allocates 16-byte payload (2 * 8B, no 8B tag word; 24B header + 16B = 40B slab)
+  // with PION_FLAG_DROP_MASK (tag 5 | 4096 = 4101, mask 3 = slots {0, 1}).
   let mk_node_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_node(")
   assert_true(
-    mk_node_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_slots_3)"),
+    mk_node_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 3)"),
     mk_node_fn,
   )
   // Fields at offset 0 (direct store/load on ptr) and offset 8 (add ptr, 8); no offset 16.
   assert_true(mk_node_fn.contains(", 8\n"), mk_node_fn)
   assert_true(!mk_node_fn.contains(", 16\n"), mk_node_fn)
-  // Tree's payload drops through the canonical slot helper for slots {0, 1}:
-  // no tag branch, loads offset 0 then offset 8; no per-type drop remains.
+  // No per-type enum drop or slot helper emitted on Native.
   assert_true(!ssa.contains("$pion_drop_enum_"), ssa)
-  let drop_fn = j2_extract_fn(ssa, "function $pion_drop_slots_3(")
-  assert_true(!drop_fn.contains("ceql"), drop_fn)
-  assert_true(drop_fn.contains("%a0 =l add %p, 0\n    %v0 =l loadl %a0\n"), drop_fn)
-  assert_true(drop_fn.contains("%a1 =l add %p, 8\n    %v1 =l loadl %a1\n"), drop_fn)
-  assert_true(!drop_fn.contains("%p, 16"), drop_fn)
-  // Option[Tree] must be boxed with $pion_drop_opt_obj so Some(Leaf) != None.
+  assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
+  // Option[Tree] must be boxed with DROP_MASK (slot 1 -> mask 2) so Some(Leaf) != None.
   let wrap_fn = j2_extract_fn(ssa, "function l $pion_fn_wrap_tree(")
   assert_true(
-    wrap_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_opt_obj)"),
+    wrap_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"),
     wrap_fn,
   )
 }
@@ -17399,7 +17402,7 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
   let lib_ssa = emit_qbe_package_with_tc(lib_cr.pkg, lib_cr.tc, true).ssa
   let erased_cons = j2_extract_fn(lib_ssa, "function l $pion_fn_list_cons(")
-  assert_true(erased_cons.contains("call $pion_alloc_uninit(w 16, w 5,"), erased_cons)
+  assert_true(erased_cons.contains("call $pion_alloc_uninit(w 16, w 4101,"), erased_cons)
   assert_true(!erased_cons.contains(", 16\n"), erased_cons)
   let erased_len = j2_extract_fn(lib_ssa, "function w $pion_fn_list_len(")
   assert_true(erased_len.contains("ceql ") && erased_len.contains(", 0\n"), erased_len)
@@ -17409,7 +17412,7 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
   let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, true, false, ["lib"]).ssa
   assert_true(!app_ssa.contains("$pion_enum_u_"), app_ssa)
-  assert_true(app_ssa.contains("call $pion_alloc_uninit(w 16, w 5,"), app_ssa)
+  assert_true(app_ssa.contains("call $pion_alloc_uninit(w 16, w 4101,"), app_ssa)
   // Non-generic niche enum .pionstub round-trip
   let ng_src =
     #|pub enum BoxedTree {
@@ -17440,14 +17443,13 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   assert_true(ng_app_cr.diagnostics.length() == 0, check_result_to_json(ng_app_cr.diagnostics))
   let ng_app_ssa = emit_qbe_package_multi(ng_app_cr.pkg, ng_app_cr.tc, true, false, ["nglib"]).ssa
   assert_true(!ng_app_ssa.contains("$pion_enum_u_"), ng_app_ssa)
-  // The importing unit drops the stub's niche enum through its own local
-  // slot helper: it references no symbol of `nglib`'s drop functions.
+  // The importing unit encodes the stub's niche enum directly in PION_FLAG_DROP_MASK
+  // without generating any drop helper or referencing `nglib`'s drop functions.
   assert_true(
-    ng_app_ssa.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_slots_3)"),
+    ng_app_ssa.contains("call $pion_alloc_uninit(w 16, w 4101, l 3)"),
     ng_app_ssa,
   )
-  assert_true(ng_app_ssa.contains("function $pion_drop_slots_3("), ng_app_ssa)
-  assert_true(!ng_app_ssa.contains("export function $pion_drop_slots_"), ng_app_ssa)
+  assert_true(!ng_app_ssa.contains("$pion_drop_slots_"), ng_app_ssa)
   assert_true(!ng_app_ssa.contains("$pion_drop_enum_"), ng_app_ssa)
 }
 
@@ -18648,7 +18650,7 @@ test "p130 composite const tuple/struct array tables and str1 const batching" {
   // Literal table 0 = str1 batch (init_consts runs before functions), 1 = pairs_inferred, 2 = rows, 3 = mut_rows.
   assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_1_words, l 8, w 2, w 4, l 0)"), nat)
   assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_2_words, l 8, w 5, w 4, l 0)"), nat)
-  assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_3_words, l 8, w 2, w 4, l $pion_drop_slots_1)"), nat)
+  assert_true(nat.contains("call $__pion_pkg_words_const_obj_arr(l $pion_pkg_words_i32_literal_3_words, l 8, w 2, w 4100, l 1)"), nat)
   // FlatPair must NOT use const_obj_arr (it uses flat array storage flags != 1).
   assert_true(!nat.contains("i32_literal_4_words"), nat)
   // s0..s7 batch into a single loop in init_consts; o0..o7 (default param) stay individual calls.
@@ -19336,55 +19338,34 @@ test "aa3_canonical_slot_drops_and_zero_rc_tagged_enums" {
   let cr = check_source_files_full("aa3", ["aa3.pion"], [aa3_src()])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
-  // No per-type struct drop and no tagless niche-enum drop survive.
+  // Native encodes RC slot masks in PION_FLAG_DROP_MASK (0 per-type struct/enum/slot drop fns).
   assert_true(!ssa.contains("$pion_drop_struct_"), ssa)
-  assert_true(!ssa.contains("$pion_drop_enum_Tree"), ssa)
-  assert_true(!ssa.contains("$pion_drop_enum_NOpt"), ssa)
-  // Pair (struct, slots {0, 1}) and Tree's Node payload (niche, slots {0, 1})
-  // share one canonical helper body.
-  assert_eq(p58_count_substr(ssa, "function $pion_drop_slots_3("), 1)
+  assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
+  assert_true(!ssa.contains("$pion_drop_enum_"), ssa)
   let pair_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_pair(")
-  assert_true(pair_fn.contains("call $pion_alloc_uninit(w 16, w 4, l $pion_drop_slots_3)"), pair_fn)
+  assert_true(pair_fn.contains("call $pion_alloc_uninit(w 16, w 4100, l 3)"), pair_fn)
   let node_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_node(")
-  assert_true(node_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_slots_3)"), node_fn)
-  let d3 = j2_extract_fn(ssa, "function $pion_drop_slots_3(")
-  assert_true(
-    d3.contains(
-      "%a0 =l add %p, 0\n    %v0 =l loadl %a0\n    %vnz0 =w cnel %v0, 0\n    jnz %vnz0, @d0, @n0\n@d0\n    call $pion_rc_dec(l %v0)\n@n0\n    %a1 =l add %p, 8\n    %v1 =l loadl %a1\n    %vnz1 =w cnel %v1, 0\n    jnz %vnz1, @d1, @n1\n@d1\n    call $pion_rc_dec(l %v1)\n@n1\n    ret",
-    ),
-    d3,
-  )
-  // Mixed: RC slots {1, 3} only (mask 0b1010), at byte offsets 8 and 24.
+  assert_true(node_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 3)"), node_fn)
+  // Mixed: RC slots {1, 3} only (mask 0b1010 = 10).
   let mixed_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_mixed(")
-  assert_true(mixed_fn.contains("call $pion_alloc_uninit(w 32, w 4, l $pion_drop_slots_10)"), mixed_fn)
-  let d10 = j2_extract_fn(ssa, "function $pion_drop_slots_10(")
-  assert_true(d10.contains("%a1 =l add %p, 8\n    %v1 =l loadl %a1\n"), d10)
-  assert_true(d10.contains("%a3 =l add %p, 24\n    %v3 =l loadl %a3\n"), d10)
-  assert_true(!d10.contains("%p, 0\n") && !d10.contains("%p, 16\n"), d10)
-  assert_eq(p58_count_substr(d10, "call $pion_rc_dec("), 2)
-  // NOpt: niche payload NSome(Int, String) has its RC slot at 1 (payload_offset 0).
+  assert_true(mixed_fn.contains("call $pion_alloc_uninit(w 32, w 4100, l 10)"), mixed_fn)
+  // NOpt: niche payload NSome(Int, String) has its RC slot at 1 (mask 2).
   let nsome_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_nsome(")
-  assert_true(nsome_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_slots_2)"), nsome_fn)
-  let d2 = j2_extract_fn(ssa, "function $pion_drop_slots_2(")
-  assert_true(d2.contains("%a1 =l add %p, 8\n    %v1 =l loadl %a1\n"), d2)
-  assert_eq(p58_count_substr(d2, "call $pion_rc_dec("), 1)
-  // RC-free struct and tagged enum: null drop function, no drop body emitted.
+  assert_true(nsome_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), nsome_fn)
+  // RC-free struct and tagged enum variants (including Msg::Ping): null drop_fn, no DROP_MASK.
   let flat_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_flat(")
   assert_true(flat_fn.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), flat_fn)
   let rect_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_rect(")
   assert_true(rect_fn.contains("call $pion_alloc_uninit(w 24, w 5, l 0)"), rect_fn)
-  assert_true(!ssa.contains("$pion_drop_enum_Shape"), ssa)
-  // Msg has one RC variant (Text): keeps its tag-dispatching per-type drop,
-  // used by every variant's allocation, including the RC-free Ping.
   let text_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_text(")
-  assert_true(text_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_enum_Msg)"), text_fn)
+  assert_true(text_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), text_fn)
   let ping_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_ping(")
-  assert_true(ping_fn.contains("call $pion_alloc_uninit(w 16, w 5, l $pion_drop_enum_Msg)"), ping_fn)
-  assert_eq(p58_count_substr(ssa, "function $pion_drop_enum_Msg("), 1)
-  let dmsg = j2_extract_fn(ssa, "function $pion_drop_enum_Msg(")
-  assert_true(dmsg.contains("%tag =l loadl %p\n    %c1 =w ceql %tag, 1\n"), dmsg)
-  assert_true(dmsg.contains("%a1_0 =l add %p, 8\n"), dmsg)
-  assert_true(!dmsg.contains("%c0 ") && !dmsg.contains("%c2 "), dmsg)
+  assert_true(ping_fn.contains("call $pion_alloc_uninit(w 16, w 5, l 0)"), ping_fn)
+  // Wasm32 retains canonical $pion_drop_slots_* and tagged-enum $pion_drop_enum_Msg.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_eq(p58_count_substr(wssa, "function $pion_drop_slots_3("), 1)
+  assert_eq(p58_count_substr(wssa, "function $pion_drop_enum_Msg("), 1)
+  assert_true(!wssa.contains("$pion_drop_enum_Shape"), wssa)
 }
 
 ///|
@@ -19426,21 +19407,24 @@ test "aa3_unit_mode_canonical_drops_stay_file_local" {
   }
   let ssa0 = emit_qbe_unit(prep, 0, true)
   let ssa1 = emit_qbe_unit(prep, 1, true)
-  // Each unit defines its own non-exported slot helper; none exports one.
-  assert_true(ssa0.contains("\nfunction $pion_drop_slots_3("), ssa0)
-  assert_true(ssa1.contains("\nfunction $pion_drop_slots_3("), ssa1)
-  assert_true(!ssa0.contains("export function $pion_drop_slots_"), ssa0)
-  assert_true(!ssa1.contains("export function $pion_drop_slots_"), ssa1)
+  // Native unit mode uses header DROP_MASK directly: zero $pion_drop_slots_ / $pion_drop_enum_.
+  assert_true(!ssa0.contains("$pion_drop_slots_") && !ssa1.contains("$pion_drop_slots_"), ssa1)
   assert_true(!ssa0.contains("$pion_drop_struct_") && !ssa1.contains("$pion_drop_struct_"), ssa1)
-  assert_true(ssa1.contains("(w 16, w 4, l $pion_drop_slots_3)"), ssa1)
-  // RC-free tagged enum: null drop in the consumer, no export in the producer.
+  assert_true(!ssa0.contains("$pion_drop_enum_") && !ssa1.contains("$pion_drop_enum_"), ssa0)
+  assert_true(ssa0.contains("(w 16, w 4100, l 3)"), ssa0)
+  assert_true(ssa1.contains("(w 16, w 4100, l 3)"), ssa1)
   assert_true(ssa1.contains("(w 24, w 5, l 0)"), ssa1)
-  assert_true(!ssa0.contains("$pion_drop_enum_Shape") && !ssa1.contains("$pion_drop_enum_Shape"), ssa0)
-  // Tagged enum with an RC variant: exported once by its defining unit and
-  // referenced (not redefined) by the sibling unit.
-  assert_true(ssa0.contains("export function $pion_drop_enum_Msg("), ssa0)
-  assert_true(ssa1.contains("(w 16, w 5, l $pion_drop_enum_Msg)"), ssa1)
-  assert_true(!ssa1.contains("function $pion_drop_enum_Msg("), ssa1)
+  assert_true(ssa1.contains("(w 16, w 4101, l 2)"), ssa1)
+  // Wasm32 unit mode keeps file-local $pion_drop_slots_ and single-exported $pion_drop_enum_Msg.
+  let wssa0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let wssa1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", false)
+  assert_true(wssa0.contains("\nfunction $pion_drop_slots_3("), wssa0)
+  assert_true(wssa1.contains("\nfunction $pion_drop_slots_3("), wssa1)
+  assert_true(!wssa0.contains("export function $pion_drop_slots_"), wssa0)
+  assert_true(!wssa1.contains("export function $pion_drop_slots_"), wssa1)
+  assert_true(wssa0.contains("export function $pion_drop_enum_Msg("), wssa0)
+  assert_true(wssa1.contains("w 5, l $pion_drop_enum_Msg"), wssa1)
+  assert_true(!wssa1.contains("function $pion_drop_enum_Msg("), wssa1)
 }
 
 ///|
@@ -19618,9 +19602,9 @@ test "aa3_shadowed_none_keeps_drop_fn" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let keep = j2_extract_fn(ssa, "function l $pion_fn_keep(")
-  assert_true(keep.contains("call $pion_alloc_uninit(w 8, w 4, l $pion_drop_slots_1)"), keep)
+  assert_true(keep.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), keep)
   let keep_opt = j2_extract_fn(ssa, "function l $pion_fn_keep_opt(")
-  assert_true(keep_opt.contains("call $pion_alloc_uninit(w 8, w 4, l $pion_drop_slots_1)"), keep_opt)
+  assert_true(keep_opt.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), keep_opt)
   let real = j2_extract_fn(ssa, "function l $pion_fn_real_none(")
   assert_true(real.contains("call $pion_alloc_uninit(w 8, w 4, l 0)"), real)
   let real_p = j2_extract_fn(ssa, "function l $pion_fn_real_none_path(")
@@ -19648,8 +19632,8 @@ test "aa3_unit_into_dyn_field_keeps_drop_fn" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f = j2_extract_fn(ssa, "function l $pion_fn_mk_dyn_unit(")
-  assert_true(f.contains("call $pion_alloc_uninit(w 16, w 4, l $pion_drop_dyn)"), f)
-  assert_true(f.contains("call $pion_alloc_uninit(w 8, w 4, l $pion_drop_slots_1)"), f)
+  assert_true(f.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), f)
+  assert_true(f.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), f)
   assert_true(!f.contains("(w 8, w 4, l 0)"), f)
 }
 
@@ -23758,13 +23742,9 @@ test "p136_rc_batch_mask_slot_drops_and_struct_lit" {
   let cr = check_source_files_full("p136_mask", ["m.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let nat_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
-  // Card has RC slots {1,2,3,4,5,6} -> mask = 2+4+8+16+32+64 = 126.
-  let drop_card = j2_extract_fn(nat_ssa, "function $pion_drop_slots_126(")
-  assert_true(
-    drop_card.contains("call $pion_rc_dec_mask(l %p, l 126)"),
-    drop_card,
-  )
-  assert_eq(p58_count_substr(drop_card, "call $pion_rc_dec("), 0)
+  // Card has RC slots {1,2,3,4,5,6} -> mask = 2+4+8+16+32+64 = 126, encoded in DROP_MASK.
+  assert_true(!nat_ssa.contains("$pion_drop_slots_126"), nat_ssa)
+  assert_true(nat_ssa.contains("call $pion_alloc_uninit(w 56, w 4100, l 126)"), nat_ssa)
   // clone_from_param borrows all 6 RC fields from `src` and batches them into 1 mask call.
   let clone_fn = j2_extract_fn(nat_ssa, "function l $pion_fn_clone_from_param(")
   assert_true(
@@ -26705,4 +26685,71 @@ test "wasm32 wave P3: --wasm-trap-panic, --wasm-plugin, and #wasm_import" {
   assert_true(has_palloc, "expected pion_plugin_alloc export")
   assert_true(has_pfree, "expected pion_plugin_free export")
   assert_true(has_run, "expected run_plugin export")
+}
+
+///|
+test "p141_wide_3tp_drop_ops_and_prof_mask_demangle" {
+  // Wide (>= 63-slot) generic structs with 3 or 6 type parameters (trailing slot 63)
+  // must emit O(N) trailing %tp_* bitmask packing + a single `$pion_ops_wide_*`
+  // descriptor per shape (never 2^N descriptor explosion!).
+  let src =
+    #|struct Row6[A, B, C, D, E, F] {
+    #|  a : A; b : B; c : C; d : D; e : E
+    #|  f05 : Int; f06 : Int; f07 : Int; f08 : Int; f09 : Int; f10 : Int
+    #|  f11 : Int; f12 : Int; f13 : Int; f14 : Int; f15 : Int; f16 : Int
+    #|  f17 : Int; f18 : Int; f19 : Int; f20 : Int; f21 : Int; f22 : Int
+    #|  f23 : Int; f24 : Int; f25 : Int; f26 : Int; f27 : Int; f28 : Int
+    #|  f29 : Int; f30 : Int; f31 : Int; f32 : Int; f33 : Int; f34 : Int
+    #|  f35 : Int; f36 : Int; f37 : Int; f38 : Int; f39 : Int; f40 : Int
+    #|  f41 : Int; f42 : Int; f43 : Int; f44 : Int; f45 : Int; f46 : Int
+    #|  f47 : Int; f48 : Int; f49 : Int; f50 : Int; f51 : Int; f52 : Int
+    #|  f53 : Int; f54 : Int; f55 : Int; f56 : Int; f57 : Int; f58 : Int
+    #|  f59 : Int; f60 : Int; f61 : Int; f62 : Int
+    #|  f : F
+    #|}
+    #|pub fn make_row6[A, B, C, D, E, F](a : A, b : B, c : C, d : D, e : E, f : F) -> Row6[A, B, C, D, E, F] {
+    #|  Row6::{
+    #|    a, b, c, d, e,
+    #|    f05: 5, f06: 6, f07: 7, f08: 8, f09: 9, f10: 10,
+    #|    f11: 11, f12: 12, f13: 13, f14: 14, f15: 15, f16: 16,
+    #|    f17: 17, f18: 18, f19: 19, f20: 20, f21: 21, f22: 22,
+    #|    f23: 23, f24: 24, f25: 25, f26: 26, f27: 27, f28: 28,
+    #|    f29: 29, f30: 30, f31: 31, f32: 32, f33: 33, f34: 34,
+    #|    f35: 35, f36: 36, f37: 37, f38: 38, f39: 39, f40: 40,
+    #|    f41: 41, f42: 42, f43: 43, f44: 44, f45: 45, f46: 46,
+    #|    f47: 47, f48: 48, f49: 49, f50: 50, f51: 51, f52: 52,
+    #|    f53: 53, f54: 54, f55: 55, f56: 56, f57: 57, f58: 58,
+    #|    f59: 59, f60: 60, f61: 61, f62: 62,
+    #|    f,
+    #|  }
+    #|}
+  let cr = check_source_files_full("wide6tp", ["wide6tp.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let fn_s = p18_find_from(ssa, "$pion_fn_make_row6(", 0)
+  let fn_e = p18_find_from(ssa, "\n}", fn_s)
+  assert_true(fn_s >= 0 && fn_e > fn_s, ssa)
+  // All 6 type flags packed branchlessly into 1 trailing 8-byte word (512 + 8 = 520 B)
+  let ja = p18_find_from(ssa, "cnel %tp_A, 0", fn_s)
+  let jb = p18_find_from(ssa, "cnel %tp_B, 0", fn_s)
+  let jc = p18_find_from(ssa, "cnel %tp_C, 0", fn_s)
+  let jd = p18_find_from(ssa, "cnel %tp_D, 0", fn_s)
+  let je = p18_find_from(ssa, "cnel %tp_E, 0", fn_s)
+  let jf = p18_find_from(ssa, "cnel %tp_F, 0", fn_s)
+  let al = p18_find_from(ssa, "call $pion_alloc_uninit(w 520, w 8196, l $pion_ops_wide_0)", fn_s)
+  assert_true(ja > fn_s && ja < fn_e, "missing %tp_A: " + ssa)
+  assert_true(jb > fn_s && jb < fn_e, "missing %tp_B: " + ssa)
+  assert_true(jc > fn_s && jc < fn_e, "missing %tp_C: " + ssa)
+  assert_true(jd > fn_s && jd < fn_e, "missing %tp_D: " + ssa)
+  assert_true(je > fn_s && je < fn_e, "missing %tp_E: " + ssa)
+  assert_true(jf > fn_s && jf < fn_e, "missing %tp_F: " + ssa)
+  assert_true(al > fn_s && al < fn_e, "missing single $pion_ops_wide_0 alloc: " + ssa)
+  // Strictly ONE descriptor emitted (0 `$pion_ops_slots_` blowup, 0 `$pion_ops_wide_1`)
+  assert_true(ssa.contains("data $pion_ops_wide_0 = align 8"), ssa)
+  assert_true(!ssa.contains("$pion_ops_wide_1"), "unexpected 2nd wide ops descriptor: " + ssa)
+  assert_true(!ssa.contains("$pion_ops_slots_"), "unexpected 2^N slot ops blowup: " + ssa)
+  assert_true(ssa.contains("add %p, 504"), ssa)
+  assert_true(ssa.contains("add %p, 512"), ssa)
+  // Profiler DROP_MASK attribution demangler check
+  assert_eq(demangle_drop_type_name("pion_drop_mask_0x3"), "(mask 0x3)")
 }
