@@ -240,6 +240,96 @@ pub fn main(w : World) -> Int {
     }
     i = i + 1
   }
+
+  // Unannotated `let r = Ok(x)` / `Err(e)` (built boxed because unconstructed arm is
+  // unresolved per SPEC §3.3) flowing into all container/concurrency/closure/ctor sinks,
+  // nested Result[Result[Int, E], E], mixed tuples, dual packed+boxed flow, and unannotated arrays.
+  let sink_check = fn(r : Result[Int, CryptoErr], want : Int, tag : String) -> Unit {
+    let got = match r {
+      Ok(v) => v
+      Err(CryptoErr::BadKey) => -100
+      Err(CryptoErr::BadNonce) => -200
+      Err(CryptoErr::BadTag) => -300
+      Err(CryptoErr::ShortBuf) => -400
+    }
+    must(got == want, "untyped sink " + tag)
+  }
+  let sa : Array[Result[Int, CryptoErr]] = []
+  let ur1 = Ok(1)
+  sa.push(ur1)
+  sink_check(sa[0], 1, "Array::push")
+  let ur2 = Err(CryptoErr::BadNonce)
+  sa[0] = ur2
+  sink_check(sa[0], -200, "arr[i]=r")
+  let sfa : FixedArray[Result[Int, CryptoErr]] = FixedArray::make(2, Ok(0))
+  let ur3 = Ok(3)
+  sfa[0] = ur3
+  sink_check(sfa[0], 3, "fixed[i]=r")
+  sfa.fill(ur3)
+  sink_check(sfa[1], 3, "fixed.fill(r)")
+  let sfa2 : FixedArray[Result[Int, CryptoErr]] = FixedArray::make(2, ur2)
+  sink_check(sfa2[1], -200, "FixedArray::make(n, r)")
+  let sm : Map[String, Result[Int, CryptoErr]] = Map([])
+  let ur4 = Ok(4)
+  sm.set("a", ur4)
+  sink_check(sm.get("a").unwrap_or(Ok(-1)), 4, "Map::set")
+  let ur5 = Err(CryptoErr::BadKey)
+  sm["b"] = ur5
+  sink_check(sm.get("b").unwrap_or(Ok(-1)), -100, "map[k]=r")
+  let ur6 = Ok(6)
+  let sm2 : Map[String, Result[Int, CryptoErr]] = Map([("c", ur6)])
+  sink_check(sm2.get("c").unwrap_or(Ok(-1)), 6, "Map literal")
+  let sch : Channel[Result[Int, CryptoErr]] = Channel::new(2)
+  let ur7 = Ok(7)
+  let _ = sch.send(ur7)
+  sink_check(sch.recv().unwrap_or(Ok(-1)), 7, "Channel::send")
+  let ur8 = Ok(8)
+  let smx : Mutex[Result[Int, CryptoErr]] = Mutex::new(ur8)
+  let sv8 = smx.lock()
+  smx.unlock()
+  sink_check(sv8, 8, "Mutex::new")
+  smx.set(ur5)
+  let sv8b = smx.lock()
+  smx.unlock()
+  sink_check(sv8b, -100, "Mutex::set")
+  let sclo = fn(x : Result[Int, CryptoErr]) -> Result[Int, CryptoErr] { x }
+  let ur9 = Ok(9)
+  sink_check(sclo(ur9), 9, "closure arg")
+  let ur10 = Ok(10)
+  let so : Option[Result[Int, CryptoErr]] = Some(ur10)
+  sink_check(so.unwrap_or(Ok(-1)), 10, "Some(r)")
+  let none_res : Option[Result[Int, CryptoErr]] = None
+  sink_check(none_res.unwrap_or(ur10), 10, "unwrap_or(r)")
+  let ur11 = Ok(11)
+  let sn : Result[Result[Int, CryptoErr], CryptoErr] = Ok(ur11)
+  sink_check(sn.unwrap_or(Ok(-1)), 11, "Ok(r)")
+  let ur12 = Ok(12)
+  sa.push(ur12)
+  must(sa[1].is_ok(), "is_ok after push")
+  must(sa.contains(ur12), "Array::contains(r)")
+  // Nested untyped `Ok(Ok(13))` flowing into boxed outer Result containing packed inner Result
+  let ur13 = Ok(13)
+  let unested = Ok(ur13)
+  let sn_arr : Array[Result[Result[Int, CryptoErr], CryptoErr]] = []
+  sn_arr.push(unested)
+  sink_check(sn_arr[0].unwrap_or(Ok(-1)), 13, "nested Ok(Ok(13))")
+  // Mixed tuple (untyped Result + already-packed Result) normalized slot-by-slot without segfault
+  let packed_ok : Result[Int, CryptoErr] = Ok(14)
+  let mixed_t = (ur1, packed_ok)
+  let mt_arr : Array[(Result[Int, CryptoErr], Result[Int, CryptoErr])] = []
+  mt_arr.push(mixed_t)
+  sink_check(mt_arr[0].0, 1, "mixed tuple slot 0")
+  sink_check(mt_arr[0].1, 14, "mixed tuple slot 1")
+  // Dual flow: same unannotated `ur1` flows into BOTH packed Result[Int, CryptoErr] AND boxed Result[Int, String]
+  let dual_packed : Array[Result[Int, CryptoErr]] = [ur1]
+  let dual_boxed : Array[Result[Int, String]] = [ur1]
+  sink_check(dual_packed[0], 1, "dual packed")
+  must(dual_boxed[0] == Ok(1), "dual boxed")
+  // Unannotated array literal refined by second element (must not double-free element 0)
+  let unann_arr = [ur1, Err(CryptoErr::BadTag)]
+  sink_check(unann_arr[0], 1, "unann arr[0]")
+  sink_check(unann_arr[1], -300, "unann arr[1]")
+
   io_println(w, "P1D1_OK acc=" + acc.to_string())
   0
 }
@@ -253,6 +343,21 @@ OUT_REL=$("$PIONC" run --release "$TMP/p1d1_e2e.pion")
 if command -v node >/dev/null 2>&1; then
   OUT_WASM=$("$PIONC" run --target wasm32 "$TMP/p1d1_e2e.pion")
   [ "$OUT_WASM" = "P1D1_OK acc=164554544" ] || { echo "FAIL wasm: $OUT_WASM"; exit 1; }
+fi
+
+# ASan (+ LSan on Linux) leak/UAF check on the full E2E including untyped sinks
+CC_BIN="${CC:-cc}"
+UNAME_S="$(uname -s)"
+if [ "$UNAME_S" = "Darwin" ]; then
+  ASAN_OPTS="detect_leaks=0:halt_on_error=1"
+else
+  ASAN_OPTS="detect_leaks=1:halt_on_error=1"
+fi
+if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP/libpionrt_asan.a" >/dev/null 2>&1; then
+  "$PIONC" build --emit-obj "$TMP/p1d1_asan.o" "$TMP/p1d1_e2e.pion"
+  "$CC_BIN" -fsanitize=address "$TMP/p1d1_asan.o" "$TMP/libpionrt_asan.a" -lm -lpthread -o "$TMP/p1d1_asan"
+  OUT_ASAN=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP/p1d1_asan")
+  [ "$OUT_ASAN" = "P1D1_OK acc=164554544" ] || { echo "FAIL asan: $OUT_ASAN"; exit 1; }
 fi
 
 cat > "$TMP/p1d1_zero_alloc.pion" <<'EOF'
