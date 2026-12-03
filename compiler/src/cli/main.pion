@@ -1015,6 +1015,295 @@ fn drv_ensure_cross_rt_lib(
 }
 
 ///|
+fn drv_rt_lib_u16_le(b : Bytes, o : Int) -> Int {
+  (b[o].to_int() & 255) | ((b[o + 1].to_int() & 255) << 8)
+}
+
+///|
+fn drv_rt_lib_u32_le(b : Bytes, o : Int) -> Int {
+  (b[o].to_int() & 255) |
+    ((b[o + 1].to_int() & 255) << 8) |
+    ((b[o + 2].to_int() & 255) << 16) |
+    ((b[o + 3].to_int() & 255) << 24)
+}
+
+///|
+fn drv_rt_lib_parse_dec(b : Bytes, off : Int, len : Int) -> Int {
+  let mut i = 0
+  while i < len && (b[off + i].to_int() & 255) == 32 {
+    i = i + 1
+  }
+  let mut acc = 0
+  let mut saw = false
+  while i < len {
+    let c = b[off + i].to_int() & 255
+    if c >= 48 && c <= 57 {
+      saw = true
+      if acc > 100000000 {
+        return -1
+      }
+      acc = acc * 10 + (c - 48)
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if saw { acc } else { -1 }
+}
+
+///|
+fn drv_rt_lib_bytes_has_nul_sym(b : Bytes, off : Int, sz : Int, sym : String) -> Bool {
+  let slen = sym.length()
+  if slen == 0 || sz < slen + 2 {
+    return false
+  }
+  let first = sym.code_unit_at(0)
+  let limit = off + sz - slen - 1
+  let mut i = off
+  while i < limit {
+    if (b[i].to_int() & 255) == 0 && (b[i + 1].to_int() & 255) == first {
+      let mut j = 1
+      let mut ok = true
+      while j < slen {
+        if (b[i + 1 + j].to_int() & 255) != sym.code_unit_at(j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok && (b[i + 1 + slen].to_int() & 255) == 0 {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_rt_lib_detect_obj(b : Bytes, off : Int, sz : Int) -> String {
+  if off < 0 || sz < 20 || off > b.length() - sz {
+    return ""
+  }
+  let b0 = b[off].to_int() & 255
+  let b1 = b[off + 1].to_int() & 255
+  let b2 = b[off + 2].to_int() & 255
+  let b3 = b[off + 3].to_int() & 255
+  // ELF64: 7f 'E' 'L' 'F', EI_CLASS=2
+  if b0 == 127 && b1 == 69 && b2 == 76 && b3 == 70 {
+    if (b[off + 4].to_int() & 255) != 2 {
+      return "elf_other"
+    }
+    let mach = drv_rt_lib_u16_le(b, off + 18)
+    if mach == 62 {
+      if drv_rt_lib_bytes_has_nul_sym(b, off, sz, "__errno_location") {
+        return "elf_x86_64_linux"
+      }
+      if drv_rt_lib_bytes_has_nul_sym(b, off, sz, "__errno") {
+        return "elf_x86_64_android"
+      }
+      return "elf_x86_64"
+    }
+    if mach == 183 {
+      if drv_rt_lib_bytes_has_nul_sym(b, off, sz, "__errno_location") {
+        return "elf_aarch64_linux"
+      }
+      if drv_rt_lib_bytes_has_nul_sym(b, off, sz, "__errno") {
+        return "elf_aarch64_android"
+      }
+      return "elf_aarch64"
+    }
+    if mach == 243 {
+      return "elf_riscv64"
+    }
+    return "elf_other"
+  }
+  // Mach-O 64-bit little-endian: cf fa ed fe
+  if b0 == 207 && b1 == 250 && b2 == 237 && b3 == 254 && sz >= 32 {
+    let cputype = drv_rt_lib_u32_le(b, off + 4)
+    if cputype == 16777228 {
+      let ncmds = drv_rt_lib_u32_le(b, off + 16)
+      let sizeofcmds = drv_rt_lib_u32_le(b, off + 20)
+      let cmd_end = if sizeofcmds > 0 && sizeofcmds <= sz - 32 {
+        off + 32 + sizeofcmds
+      } else {
+        off + sz
+      }
+      let mut lc = off + 32
+      let mut ci = 0
+      while ci < ncmds && lc + 8 <= cmd_end {
+        let cmd = drv_rt_lib_u32_le(b, lc)
+        let cmdsize = drv_rt_lib_u32_le(b, lc + 4)
+        if cmdsize < 8 || cmdsize > cmd_end - lc {
+          break
+        }
+        if cmd == 50 && cmdsize >= 24 {
+          let plat = drv_rt_lib_u32_le(b, lc + 8)
+          if plat == 1 {
+            return "macho_arm64_macos"
+          }
+          if plat == 2 {
+            return "macho_arm64_ios"
+          }
+          if plat == 7 {
+            return "macho_arm64_iossim"
+          }
+        } else if cmd == 36 {
+          return "macho_arm64_macos"
+        } else if cmd == 37 {
+          return "macho_arm64_ios"
+        }
+        lc = lc + cmdsize
+        ci = ci + 1
+      }
+      return "macho_arm64"
+    }
+    if cputype == 16777223 {
+      return "macho_x86_64"
+    }
+    return "macho_other"
+  }
+  // Mach-O fat/universal binary: fail-open
+  if (b0 == 202 && b1 == 254 && b2 == 186 && b3 == 190) ||
+    (b0 == 190 && b1 == 186 && b2 == 254 && b3 == 202) {
+    return ""
+  }
+  // PE/COFF (standard or BIGOBJ)
+  let m0 = drv_rt_lib_u16_le(b, off)
+  let m1 = drv_rt_lib_u16_le(b, off + 2)
+  if m0 == 0 && m1 == 65535 && sz >= 56 {
+    let bm = drv_rt_lib_u16_le(b, off + 6)
+    if bm == 34404 {
+      return "coff_x86_64"
+    }
+    if bm == 43620 {
+      return "coff_arm64"
+    }
+    return ""
+  }
+  if m0 == 34404 {
+    return "coff_x86_64"
+  }
+  if m0 == 43620 {
+    return "coff_arm64"
+  }
+  ""
+}
+
+///|
+/// Inspects an archive (`.a`) or single object (`.o`/`.obj`) to identify the
+/// target format/architecture it was built for, returning `""` on unknown or
+/// unreadable inputs (fail-open).
+fn drv_rt_lib_detect_target(world : World, path : String) -> String {
+  let b = match fs_read_bytes(world, path) {
+    Ok(v) => v
+    Err(_) => return ""
+  }
+  let n = b.length()
+  if n < 20 {
+    return ""
+  }
+  // Standard `ar` magic: "!<arch>\n"
+  if (b[0].to_int() & 255) == 33 &&
+    (b[1].to_int() & 255) == 60 &&
+    (b[2].to_int() & 255) == 97 &&
+    (b[3].to_int() & 255) == 114 &&
+    (b[4].to_int() & 255) == 99 &&
+    (b[5].to_int() & 255) == 104 &&
+    (b[6].to_int() & 255) == 62 &&
+    (b[7].to_int() & 255) == 10 {
+    let mut pos = 8
+    while pos + 60 <= n {
+      if (b[pos + 58].to_int() & 255) != 96 || (b[pos + 59].to_int() & 255) != 10 {
+        break
+      }
+      let msz = drv_rt_lib_parse_dec(b, pos + 48, 10)
+      if msz < 0 || msz > n - pos - 60 {
+        break
+      }
+      let mut pay_off = pos + 60
+      let mut pay_sz = msz
+      let mut name_off = pos
+      let mut name_len = 16
+      if (b[pos].to_int() & 255) == 35 &&
+        (b[pos + 1].to_int() & 255) == 49 &&
+        (b[pos + 2].to_int() & 255) == 47 {
+        let ext_len = drv_rt_lib_parse_dec(b, pos + 3, 13)
+        if ext_len >= 0 && ext_len <= msz {
+          name_off = pos + 60
+          name_len = ext_len
+          pay_off = pos + 60 + ext_len
+          pay_sz = msz - ext_len
+        }
+      }
+      let n0 = if name_len >= 1 { b[name_off].to_int() & 255 } else { 0 }
+      let n1 = if name_len >= 2 { b[name_off + 1].to_int() & 255 } else { 0 }
+      let is_gnu_meta = name_off == pos && n0 == 47 && (n1 == 32 || n1 == 47 || n1 == 83)
+      let is_bsd_symdef = name_len >= 6 &&
+        n0 == 95 &&
+        n1 == 95 &&
+        (b[name_off + 2].to_int() & 255) == 46 &&
+        (b[name_off + 3].to_int() & 255) == 83 &&
+        (b[name_off + 4].to_int() & 255) == 89 &&
+        (b[name_off + 5].to_int() & 255) == 77
+      if !is_gnu_meta && !is_bsd_symdef {
+        let tag = drv_rt_lib_detect_obj(b, pay_off, pay_sz)
+        if tag.length() > 0 {
+          return tag
+        }
+      }
+      pos = pos + 60 + msz
+      if (pos & 1) != 0 {
+        pos = pos + 1
+      }
+    }
+    return ""
+  }
+  drv_rt_lib_detect_obj(b, 0, n)
+}
+
+///|
+fn drv_rt_lib_tag_matches(tag : String, qbe_target : String) -> Bool {
+  if tag.length() == 0 {
+    return true
+  }
+  if qbe_target == "amd64_sysv" {
+    return tag == "elf_x86_64" || tag == "elf_x86_64_linux"
+  }
+  if qbe_target == "android_x64" {
+    return tag == "elf_x86_64" || tag == "elf_x86_64_android"
+  }
+  if qbe_target == "arm64" {
+    return tag == "elf_aarch64" || tag == "elf_aarch64_linux"
+  }
+  if qbe_target == "android_arm64" {
+    return tag == "elf_aarch64" || tag == "elf_aarch64_android"
+  }
+  if qbe_target == "rv64" {
+    return tag == "elf_riscv64"
+  }
+  if qbe_target == "arm64_apple" {
+    return tag == "macho_arm64" || tag == "macho_arm64_macos"
+  }
+  if qbe_target == "ios_arm64" {
+    return tag == "macho_arm64" || tag == "macho_arm64_ios"
+  }
+  if qbe_target == "ios_sim_arm64" {
+    return tag == "macho_arm64" || tag == "macho_arm64_iossim"
+  }
+  if qbe_target == "amd64_apple" {
+    return tag == "macho_x86_64"
+  }
+  if qbe_target == "amd64_win" {
+    return tag == "coff_x86_64"
+  }
+  if qbe_target == "arm64_win" {
+    return tag == "coff_arm64"
+  }
+  true
+}
+
+///|
 /// The runtime library to link for `qbe_target` (see `drv_resolve_rt_lib_for`).
 fn drv_resolve_rt_lib(world : World, qbe_target : String) -> Result[String, String] {
   drv_resolve_rt_lib_for_quiet(world, qbe_target, "", false)
@@ -1052,9 +1341,46 @@ fn drv_resolve_rt_lib_for_pinned(
   quiet : Bool,
   pin : DrvCasPinSession,
 ) -> Result[String, String] {
+  drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, quiet, pin, true)
+}
+
+///|
+fn drv_resolve_rt_lib_for_pinned_ex(
+  world : World,
+  qbe_target : String,
+  sysroot : String,
+  quiet : Bool,
+  pin : DrvCasPinSession,
+  for_link : Bool,
+) -> Result[String, String] {
   let env_rt = drv_env_str(world, "PION_RT_LIB")
+  let mut env_mismatch_tag = ""
+  let mut cross_computed = false
+  let mut is_cross = false
   if env_rt.length() > 0 {
-    return Ok(env_rt)
+    let tag = drv_rt_lib_detect_target(world, env_rt)
+    if drv_rt_lib_tag_matches(tag, qbe_target) {
+      return Ok(env_rt)
+    }
+    // Only probe host target (`uname -sm`) when `PION_RT_LIB` disagrees with
+    // `qbe_target`, keeping native host builds at zero extra host probes.
+    cross_computed = true
+    is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_resolve_qbe_target(world)
+    if !is_cross {
+      return Ok(env_rt)
+    }
+    // `PION_RT_LIB` is set to a different target (commonly the host runtime in
+    // CI/dev shells). Skip it so cross builds use the target runtime instead of
+    // passing a wrong-architecture archive to the cross linker.
+    env_mismatch_tag = tag
+  }
+  if !cross_computed {
+    is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_resolve_qbe_target(world)
+  }
+  if is_cross && !for_link {
+    // Object-only / staticlib cross builds do not link `libpionrt.a`; never
+    // invoke a cross C compiler just to fingerprint a runtime they do not link.
+    return Ok("")
   }
   if drv_target_is_windows(qbe_target) {
     let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
@@ -1066,7 +1392,7 @@ fn drv_resolve_rt_lib_for_pinned(
       }
     }
   }
-  if qbe_target != drv_resolve_qbe_target(world) && !drv_target_is_wasm(qbe_target) {
+  if is_cross {
     // A runtime that was compiled but could not be published is an error,
     // never a reason to fall back to the host library below.
     match drv_ensure_cross_rt_lib(world, qbe_target, sysroot, quiet, pin) {
@@ -1075,22 +1401,47 @@ fn drv_resolve_rt_lib_for_pinned(
       Ok(None) => ()
     }
   }
+  let cands : Array[String] = []
   let exe_dir = drv_self_exe_dir(world)
   if exe_dir.length() > 0 {
-    let r1 = drv_parent_rel(exe_dir, "lib/libpionrt.a")
-    if fs_exists(world, r1) {
-      return Ok(r1)
-    }
-    let r2 = drv_join_path(exe_dir, "libpionrt.a")
-    if fs_exists(world, r2) {
-      return Ok(r2)
-    }
+    cands.push(drv_parent_rel(exe_dir, "lib/libpionrt.a"))
+    cands.push(drv_join_path(exe_dir, "libpionrt.a"))
   }
-  if fs_exists(world, "out/libpionrt.a") {
-    return Ok("out/libpionrt.a")
+  cands.push("out/libpionrt.a")
+  cands.push("../out/libpionrt.a")
+  let mut ci = 0
+  while ci < cands.length() {
+    let cand = cands[ci]
+    if fs_exists(world, cand) {
+      if !is_cross || drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) {
+        return Ok(cand)
+      }
+    }
+    ci = ci + 1
   }
-  if fs_exists(world, "../out/libpionrt.a") {
-    return Ok("../out/libpionrt.a")
+  if is_cross {
+    if env_mismatch_tag.length() > 0 {
+      return Err(
+        "PION_RT_LIB=" +
+        env_rt +
+        " targets " +
+        env_mismatch_tag +
+        ", not " +
+        qbe_target +
+        "; could not auto-build runtime/pion_rt.c for " +
+        qbe_target +
+        " (set PION_SRC or pass a " +
+        qbe_target +
+        " PION_RT_LIB)",
+      )
+    }
+    return Err(
+      "no runtime library (libpionrt.a) matching target " +
+      qbe_target +
+      " was found and could not auto-build runtime/pion_rt.c (set PION_SRC or pass a " +
+      qbe_target +
+      " PION_RT_LIB)",
+    )
   }
   Ok("out/libpionrt.a")
 }
@@ -15607,7 +15958,7 @@ fn drv_build_nodes_objects_entry(
     Ok(_) => ()
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
-  let rt_lib = match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
+  let rt_lib = match drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, false, pin, false) {
     Err(e) => return Err(e)
     Ok(p) => p
   }
@@ -17263,8 +17614,10 @@ fn drv_build_targets_with_pin(
   let rt_lib_fp = if only_text_emit {
     ""
   } else {
-    // The same runtime the link below resolves (`--sysroot` included).
-    match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
+    // Object compilation never links `libpionrt.a` (the link step below resolves
+    // with `for_link = true` and hashes `rt_lib` into `drv_bin_key`), so pass
+    // `for_link = false` matching `drv_build_nodes_objects_entry`.
+    match drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, false, pin, false) {
       Err(e) => {
         drv_cas_pin_close(world, pin)
         return Err(e)
@@ -17609,8 +17962,17 @@ fn drv_build_targets_with_pin(
         }
         Ok(p) => p
       }
-    } else {
+    } else if rt_lib_fp.length() > 0 {
       rt_lib_fp
+    } else {
+      match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
+        Err(e) => {
+          cleanup_unit_ssas()
+          drv_cas_pin_close(world, pin)
+          return Err(e)
+        }
+        Ok(p) => p
+      }
     }
     if miss_indices.length() == 0 {
       match
@@ -18141,7 +18503,7 @@ fn drv_build_targets_with_pin(
     emit_staticlib_path == "" &&
     emit_cdylib_path == ""
   let ssa_only = only_text_emit && emit_asm_path == ""
-  let mut has_main = true
+  let mut has_main = !no_main
   let mut active_obj_path = obj_path
   let cache_hit = drv_is_nonempty_regular_file(world, obj_path) &&
   (!keep_single_ssa || drv_is_nonempty_regular_file(world, ssa_path)) &&
@@ -18237,7 +18599,7 @@ fn drv_build_targets_with_pin(
     if emit_obj_path == "" &&
       emit_staticlib_path == "" &&
       emit_cdylib_path == "" {
-      if (emit_ssa_path != "" || emit_asm_path != "") && out_bin_arg == "" {
+      if (emit_ssa_path != "" || emit_asm_path != "" || no_main) && out_bin_arg == "" {
         drv_cas_post_run_evict(world, cache_dir, pin, [key])
         return Ok(obj_path)
       }
@@ -18249,8 +18611,16 @@ fn drv_build_targets_with_pin(
           }
           Ok(p) => p
         }
-      } else {
+      } else if rt_lib_fp.length() > 0 {
         rt_lib_fp
+      } else {
+        match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Err(e)
+          }
+          Ok(p) => p
+        }
       }
       match
         drv_try_hit_native_bin(
@@ -18522,6 +18892,10 @@ fn drv_build_targets_with_pin(
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
+  if !has_main && out_bin_arg == "" && emit_cdylib_path == "" {
+    drv_cas_post_run_evict(world, cache_dir, pin, [key])
+    return Ok(active_obj_path)
+  }
   let rt_lib = if prof_mask != 0 {
     match drv_resolve_prof_rt_lib_pinned(world, qbe_target, sysroot, false, pin) {
       Err(e) => {
@@ -18530,6 +18904,8 @@ fn drv_build_targets_with_pin(
       }
       Ok(p) => p
     }
+  } else if rt_lib_fp.length() > 0 {
+    rt_lib_fp
   } else {
     match drv_resolve_rt_lib_for_pinned(world, qbe_target, sysroot, false, pin) {
       Err(e) => {
@@ -18551,11 +18927,6 @@ fn drv_build_targets_with_pin(
     )
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
-  }
-
-  if !has_main && out_bin_arg == "" {
-    drv_cas_post_run_evict(world, cache_dir, pin, [key])
-    return Ok(active_obj_path)
   }
 
   let single_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, [active_obj_path]) {

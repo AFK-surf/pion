@@ -738,4 +738,247 @@ EOF
 fi
 echo "  [x86-64 compact/jtbl relax OK] relaxed short jae + aligned inline jtbl verified on ELF64 & COFF"
 
+echo "=== P29-A [7/7] Cross-target PION_RT_LIB arch/ABI validation & auto cross-rt fallback ==="
+# 7a. Cross --emit-obj / --emit-staticlib with UNSET PION_RT_LIB must NEVER invoke any C compiler
+FAKE_ZERO_LOG="$TMP_DIR/fake_zero_cc.log"
+FAKE_ZERO_CC="$TMP_DIR/fake_zero_cc"
+cat > "$FAKE_ZERO_CC" <<'EOF'
+#!/bin/sh
+printf 'INVOKED %s\n' "$*" >> "$FAKE_ZERO_LOG"
+exit 99
+EOF
+chmod +x "$FAKE_ZERO_CC"
+: > "$FAKE_ZERO_LOG"
+env -u PION_RT_LIB PION_WIN_ABI=mingw FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target amd64_win --emit-obj "$TMP_DIR/no_rt_win.obj" "$TMP_DIR/kernel.pion"
+env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --emit-obj "$TMP_DIR/no_rt_and.o" "$TMP_DIR/kernel.pion"
+NO_MAIN_OBJ="$(env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --no-main "$TMP_DIR/kernel.pion")"
+NO_MAIN_OBJ2="$(env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --no-main "$TMP_DIR/kernel.pion")"
+env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --jobs 2 --emit-staticlib "$TMP_DIR/no_rt_ios.a" "$IOS_WS/app"
+[ -s "$TMP_DIR/no_rt_win.obj" ] && [ -s "$TMP_DIR/no_rt_and.o" ] && [ -s "$NO_MAIN_OBJ" ] && [ -s "$NO_MAIN_OBJ2" ] && [ -s "$TMP_DIR/no_rt_ios.a" ]
+if [ -s "$FAKE_ZERO_LOG" ]; then
+  echo "FAIL: cross --emit-obj/--emit-staticlib/--no-main invoked C compiler unexpectedly:" >&2
+  cat "$FAKE_ZERO_LOG" >&2
+  exit 1
+fi
+
+# 7b. Cross --emit-cdylib with mismatched host PION_RT_LIB must skip host archive,
+#     auto-build cross runtime via drv_ensure_cross_rt_lib, and link the cross runtime.
+FAKE_AND_DIR="$TMP_DIR/fake_android_rt"
+mkdir -p "$FAKE_AND_DIR"
+FAKE_AND_LOG="$TMP_DIR/fake_android_rt.log"
+FAKE_AND_CC="$FAKE_AND_DIR/x86_64-linux-android21-clang"
+cat > "$FAKE_AND_CC" <<'EOF'
+#!/bin/sh
+set -eu
+IS_COMPILE=0
+IS_SHARED=0
+OUT=""
+PREV=""
+for a in "$@"; do
+  if [ -z "$a" ]; then
+    echo "FAIL: fake CC received empty argv element" >&2
+    exit 2
+  fi
+  if [ "$PREV" = "-o" ]; then
+    OUT="$a"
+    PREV=""
+    continue
+  fi
+  case "$a" in
+    -c) IS_COMPILE=1 ;;
+    -shared) IS_SHARED=1 ;;
+    -o) PREV="-o" ;;
+    --version) echo "fake-android-clang 1.0"; exit 0 ;;
+  esac
+done
+if [ "$IS_COMPILE" -eq 1 ]; then
+  if [ "${FAKE_FAIL_COMPILE:-0}" = "1" ]; then
+    exit 1
+  fi
+  printf 'COMPILE %s\n' "$OUT" >> "$FAKE_AND_LOG"
+  # Emit a minimal valid ELF64 EM_X86_64 object carrying NUL-delimited __errno (Android Bionic ABI)
+  python3 - "$OUT" <<'PY'
+import struct, sys
+hdr = bytearray(64)
+hdr[0:4] = b'\x7fELF'
+hdr[4] = 2; hdr[5] = 1; hdr[6] = 1
+struct.pack_into('<HH', hdr, 16, 1, 62)
+open(sys.argv[1], 'wb').write(bytes(hdr) + b'\x00__errno\x00')
+PY
+  exit 0
+fi
+if [ -n "$OUT" ]; then
+  printf 'LINK %s\n' "$*" >> "$FAKE_AND_LOG"
+  if [ "$IS_SHARED" -eq 1 ]; then
+    printf 'fake-so' > "$OUT"
+  else
+    printf 'fake-bin' > "$OUT"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$FAKE_AND_CC"
+# Sibling llvm-ar emitting a portable GNU ar archive (Apple `ar rcs` runs
+# Apple `ranlib`, which strips non-Mach-O ELF members on macOS).
+cat > "$FAKE_AND_DIR/llvm-ar" <<'EOF'
+#!/bin/sh
+set -eu
+shift
+OUT="$1"
+shift
+python3 - "$OUT" "$@" <<'PY'
+import os, sys
+out, files = sys.argv[1], sys.argv[2:]
+buf = bytearray(b'!<arch>\n')
+for p in files:
+    data = open(p, 'rb').read()
+    name = (os.path.basename(p) + '/')[:16].ljust(16)
+    hdr = f"{name}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode('ascii')
+    buf.extend(hdr)
+    buf.extend(data)
+    if len(data) & 1:
+        buf.append(10)
+open(out, 'wb').write(buf)
+PY
+EOF
+chmod +x "$FAKE_AND_DIR/llvm-ar"
+
+: > "$FAKE_AND_LOG"
+FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt" \
+  "$PIONC" build --release --target android_x64 --emit-cdylib "$TMP_DIR/cross_rt1.so" "$TMP_DIR/kernel.pion"
+grep -q '^COMPILE ' "$FAKE_AND_LOG" || {
+  echo "FAIL: expected mismatched host PION_RT_LIB to trigger drv_ensure_cross_rt_lib compile" >&2
+  cat "$FAKE_AND_LOG" >&2
+  exit 1
+}
+LINK_LINE="$(grep '^LINK ' "$FAKE_AND_LOG" | head -n 1)"
+case "$LINK_LINE" in
+  *"$RT_LIB"*)
+    echo "FAIL: host PION_RT_LIB ($RT_LIB) leaked into android_x64 cdylib link: $LINK_LINE" >&2
+    exit 1 ;;
+  *pion_rt_android_x64_*) ;;
+  *)
+    echo "FAIL: expected CAS cross runtime pion_rt_android_x64_*.a in link: $LINK_LINE" >&2
+    exit 1 ;;
+esac
+
+# 7c. Explicit matching android_x64 PION_RT_LIB must be reused directly without compiling pion_rt.c
+CROSS_RT_A="$(ls "$TMP_DIR/cas_cross_rt/obj"/pion_rt_android_x64_*.a | head -n 1)"
+[ -s "$CROSS_RT_A" ]
+: > "$FAKE_AND_LOG"
+FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$CROSS_RT_A" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt2" \
+  "$PIONC" build --release --target android_x64 --emit-cdylib "$TMP_DIR/cross_rt2.so" "$TMP_DIR/kernel.pion"
+if grep -q '^COMPILE ' "$FAKE_AND_LOG"; then
+  echo "FAIL: matching android_x64 PION_RT_LIB should not recompile pion_rt.c" >&2
+  cat "$FAKE_AND_LOG" >&2
+  exit 1
+fi
+grep -q "$CROSS_RT_A" "$FAKE_AND_LOG" || {
+  echo "FAIL: matching android_x64 PION_RT_LIB was not passed to linker" >&2
+  cat "$FAKE_AND_LOG" >&2
+  exit 1
+}
+
+# 7c-neg. Negative ABI/arch check: the android_x64 archive (__errno) must be rejected for a
+#         non-android_x64 ELF target (amd64_sysv on non-x86_64 Linux/macOS, arm64 on Linux x86_64),
+#         proving 7c genuinely recognized elf_x86_64_android rather than failing open on "".
+NEG_TARGET="amd64_sysv"
+if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+  NEG_TARGET="arm64"
+fi
+: > "$FAKE_AND_LOG"
+if FAKE_FAIL_COMPILE=1 FAKE_AND_LOG="$FAKE_AND_LOG" CC="$FAKE_AND_CC" PION_RT_LIB="$CROSS_RT_A" \
+    PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt_neg" \
+    "$PIONC" build --release --target "$NEG_TARGET" --emit-cdylib "$TMP_DIR/cross_rt_neg.so" "$TMP_DIR/kernel.pion" \
+    >"$TMP_DIR/cross_rt_neg.out" 2>"$TMP_DIR/cross_rt_neg.err"; then
+  echo "FAIL: android_x64 PION_RT_LIB must not match $NEG_TARGET" >&2
+  exit 1
+fi
+grep -q "elf_x86_64_android, not $NEG_TARGET" "$TMP_DIR/cross_rt_neg.err" || {
+  echo "FAIL: expected 'elf_x86_64_android, not $NEG_TARGET', got:" >&2
+  cat "$TMP_DIR/cross_rt_neg.err" >&2
+  exit 1
+}
+
+# 7d. Mismatched host PION_RT_LIB when cross runtime cannot be built must fail with clear target mismatch error
+: > "$FAKE_AND_LOG"
+if FAKE_FAIL_COMPILE=1 FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
+    PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt3" \
+    "$PIONC" build --release --target android_x64 --emit-cdylib "$TMP_DIR/cross_rt3.so" "$TMP_DIR/kernel.pion" \
+    >"$TMP_DIR/cross_rt3.out" 2>"$TMP_DIR/cross_rt3.err"; then
+  echo "FAIL: mismatched host PION_RT_LIB with failing cross-rt build must not succeed" >&2
+  exit 1
+fi
+grep -q 'not android_x64' "$TMP_DIR/cross_rt3.err" || {
+  echo "FAIL: expected target mismatch diagnostic ('not android_x64'), got:" >&2
+  cat "$TMP_DIR/cross_rt3.err" >&2
+  exit 1
+}
+if grep -q '^LINK ' "$FAKE_AND_LOG"; then
+  echo "FAIL: linker must not be invoked with mismatched host PION_RT_LIB" >&2
+  exit 1
+fi
+
+# 7e. Cross-target multi-file executable link & single-file executable binary CAS hit:
+#     both must pass the auto-built cross runtime (never "" or host PION_RT_LIB) to the linker,
+#     and a repeat single-file cross build must hit the binary cache with zero relink.
+cat > "$TMP_DIR/cross_multi_a.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  io_println(world, cross_helper(20).to_string())
+  0
+}
+EOF
+cat > "$TMP_DIR/cross_multi_b.pion" <<'EOF'
+pub fn cross_helper(x : Int) -> Int { x * 2 + 2 }
+EOF
+: > "$FAKE_AND_LOG"
+FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_multi" \
+  "$PIONC" build --release --target android_x64 -o "$TMP_DIR/cross_multi_bin" \
+    "$TMP_DIR/cross_multi_a.pion" "$TMP_DIR/cross_multi_b.pion"
+MULTI_LINK="$(grep '^LINK ' "$FAKE_AND_LOG" | head -n 1)"
+case "$MULTI_LINK" in
+  *"$RT_LIB"*)
+    echo "FAIL: host PION_RT_LIB leaked into multi-file android_x64 exe link: $MULTI_LINK" >&2
+    exit 1 ;;
+  *pion_rt_android_x64_*) ;;
+  *)
+    echo "FAIL: expected pion_rt_android_x64_*.a in multi-file exe link: $MULTI_LINK" >&2
+    exit 1 ;;
+esac
+# Repeat single-file cross exe build in the same CAS must hit bin cache (0 COMPILE, 0 LINK)
+: > "$FAKE_AND_LOG"
+FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_single_hit" \
+  "$PIONC" build --release --target android_x64 -o "$TMP_DIR/cross_single_bin1" "$TMP_DIR/kernel.pion"
+grep -q '^LINK .*pion_rt_android_x64_' "$FAKE_AND_LOG" || {
+  echo "FAIL: cold single-file cross exe link missing pion_rt_android_x64_*.a" >&2
+  cat "$FAKE_AND_LOG" >&2
+  exit 1
+}
+: > "$FAKE_AND_LOG"
+FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_single_hit" \
+  "$PIONC" build --release --target android_x64 -o "$TMP_DIR/cross_single_bin2" "$TMP_DIR/kernel.pion"
+if grep -qE '^(COMPILE|LINK) ' "$FAKE_AND_LOG"; then
+  echo "FAIL: warm single-file cross exe build missed binary cache:" >&2
+  cat "$FAKE_AND_LOG" >&2
+  exit 1
+fi
+[ -s "$TMP_DIR/cross_single_bin2" ]
+echo "  [cross PION_RT_LIB OK] zero-CC staticlib/obj/--no-main, auto cross-rt fallback on host PION_RT_LIB, matching PION_RT_LIB reuse, multi-file exe link, warm bin CAS hit, and clear mismatch error"
+
 echo "p29a_multi_target E2E: OK"
