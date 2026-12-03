@@ -1212,22 +1212,25 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
 static PionWorklist g_imm_roots;
 
 PION_MINSIZE void pion_enter_mt(void) {
-    if (atomic_load_explicit(&g_pion_mt, memory_order_acquire) == 0u) {
+    if (atomic_exchange_explicit(&g_pion_mt, 1u, memory_order_acq_rel) == 0u) {
         PionThreadTLS *tls = pion_tls_raw();
         if (tls->tid == 0u) tls->tid = 1u;
 #if PION_USE_SLAB
         if (tls->slab == NULL) tls->slab = &g_main_slab;
 #endif
         pion_mt_flag = 1u;
-        atomic_store_explicit(&g_pion_mt, 1u, memory_order_release);
         void **roots = g_imm_roots.q;
         uint32_t n = g_imm_roots.len;
         g_imm_roots.q = NULL;
         g_imm_roots.len = 0u;
         g_imm_roots.cap = 0u;
         for (uint32_t i = 0; i < n; i++) {
-            pion_hdr(roots[i])->flags &= (uint16_t)~PION_FLAG_DEFERRED_IMM;
-            pion_rc_immortalize(roots[i]);
+            /* Deep-freeze reachable children (keeping ST-populated entries
+             * reclaimable when later removed), then immortalize only the root. */
+            pion_rc_freeze(roots[i]);
+            PionHeader *hdr = pion_hdr(roots[i]);
+            hdr->local_rc = 0;
+            hdr->flags = (uint16_t)(hdr->flags | PION_FLAG_IMMORTAL);
         }
         if (roots) PION_RT_FREE(roots);
     }
@@ -1372,8 +1375,7 @@ PION_MINSIZE void pion_rc_immortalize(void *obj) {
     if (hdr->flags & PION_FLAG_IMMORTAL) return;
     hdr->owner_tid = 0;
     hdr->local_rc = 0;
-    hdr->flags = (uint16_t)((hdr->flags & (uint16_t)~PION_FLAG_DEFERRED_IMM) |
-                            PION_FLAG_FROZEN | PION_FLAG_IMMORTAL);
+    hdr->flags = (uint16_t)(hdr->flags | PION_FLAG_FROZEN | PION_FLAG_IMMORTAL);
     PionThreadTLS *tls = __builtin_expect(!mt, 1) ? &g_main_tls : pion_tls_raw();
     pion_freeze_children(tls, obj, 1);
 }
