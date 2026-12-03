@@ -669,7 +669,7 @@ void arm64_hoist_consts(Fn *);
 /* amd64/isel.c */
 void amd64_hoist_consts(Fn *);
 
-/* arm64/macho.c (Mach-O for arm64_apple/ios_arm64/ios_sim_arm64 + PE/COFF for arm64_win) */
+/* arm64/macho.c (Mach-O for arm64_apple/ios_arm64/ios_sim_arm64 + PE/COFF for arm64_win + ELF64 for arm64) */
 #define MACHO_PLATFORM_MACOS   1u
 #define MACHO_PLATFORM_IOS     2u
 #define MACHO_PLATFORM_IOSSIM  7u
@@ -681,6 +681,10 @@ void arm64_coff_begin(void);
 void arm64_coff_dat(Dat *);
 void arm64_coff_fn(Fn *);
 void arm64_coff_finish(FILE *);
+void arm64_elf_begin(void);
+void arm64_elf_dat(Dat *);
+void arm64_elf_fn(Fn *);
+void arm64_elf_finish(FILE *);
 
 /* amd64/elf.c */
 void amd64_elf_begin(void);

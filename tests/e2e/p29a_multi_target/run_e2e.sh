@@ -361,4 +361,169 @@ else
   echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple amd64_apple / Xcode SDK link checks"
 fi
 
+# ---------------------------------------------------------------------------
+# 5. Direct ELF64 AArch64 emission for arm64 / android_arm64 (zero assembler)
+# ---------------------------------------------------------------------------
+echo "=== P29-A [5/5] Direct ELF64 AArch64 (arm64 / android_arm64, zero-CC + vararg/TLS/SHN_XINDEX) ==="
+
+check_arm64_elf() {
+  obj_path="$1"
+  exp_hidden="${2:-}"
+  exp_default="${3:-}"
+  python3 - "$obj_path" "$exp_hidden" "$exp_default" <<'PYEOF'
+import struct, sys
+path, exp_h, exp_d = sys.argv[1], sys.argv[2], sys.argv[3]
+data = open(path, 'rb').read()
+assert data[:4] == b'\x7fELF', f"{path}: bad ELF magic"
+assert data[4] == 2 and data[5] == 1, f"{path}: not ELF64 LE"
+e_type, e_machine = struct.unpack_from('<HH', data, 16)
+assert e_type == 1, f"{path}: e_type {e_type} != ET_REL"
+assert e_machine == 183, f"{path}: e_machine {e_machine} != EM_AARCH64(183)"
+e_shoff = struct.unpack_from('<Q', data, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', data, 58)
+sh0 = struct.unpack_from('<IIQQQQIIQQ', data, e_shoff)
+if e_shnum == 0:
+    e_shnum = sh0[5]
+if e_shstrndx == 0xffff:
+    e_shstrndx = sh0[6]
+shdrs = [struct.unpack_from('<IIQQQQIIQQ', data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+shstr_off = shdrs[e_shstrndx][4]
+def shname(i):
+    p = shstr_off + shdrs[i][0]
+    return data[p:data.index(0, p)].decode()
+names = [shname(i) for i in range(e_shnum)]
+assert '.note.GNU-stack' in names, f"{path}: missing .note.GNU-stack"
+assert any(n.startswith('.text.') for n in names), f"{path}: missing per-fn .text.* section"
+symtab_i = next(i for i, s in enumerate(shdrs) if s[1] == 2)
+strtab_off = shdrs[shdrs[symtab_i][6]][4]
+sym_off, sym_sz = shdrs[symtab_i][4], shdrs[symtab_i][5]
+syms = {}
+for p in range(sym_off, sym_off + sym_sz, 24):
+    st_name, st_info, st_other, st_shndx, st_val, st_size = struct.unpack_from('<IBBHQQ', data, p)
+    sp = strtab_off + st_name
+    sn = data[sp:data.index(0, sp)].decode()
+    syms[sn] = (st_info >> 4, st_info & 0xf, st_other & 3, st_shndx, st_size)
+if exp_h:
+    for nm in exp_h.split(','):
+        assert nm in syms, f"{path}: missing hidden symbol {nm}"
+        bind, typ, vis, shndx, sz = syms[nm]
+        assert bind == 1 and typ == 2 and vis == 2 and sz > 0, f"{path}: {nm} bad attrs {syms[nm]}"
+if exp_d:
+    for nm in exp_d.split(','):
+        assert nm in syms, f"{path}: missing default symbol {nm}"
+        bind, typ, vis, shndx, sz = syms[nm]
+        assert bind == 1 and typ == 2 and vis == 0 and sz > 0, f"{path}: {nm} bad attrs {syms[nm]}"
+PYEOF
+}
+
+cat > "$TMP_DIR/elf_kernel.pion" <<'EOF'
+pub fn internal_helper(a : Int64, b : Int64) -> Int64 { a + b }
+pub extern "C" fn elf_api_calc(a : Int64, b : Int64) -> Int64 = "elf_api_calc" {
+  internal_helper(a * b, 7L)
+}
+pub fn main(world : World) -> Int {
+  io_println(world, elf_api_calc(6L, 7L).to_string())
+  0
+}
+EOF
+
+ARM64_ELF_O="$TMP_DIR/elf_kernel_arm64.o"
+ANDROID_ARM64_ELF_O="$TMP_DIR/elf_kernel_android_arm64.o"
+
+CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target arm64 --emit-obj "$ARM64_ELF_O" "$TMP_DIR/elf_kernel.pion"
+check_arm64_elf "$ARM64_ELF_O" "pion_fn_internal_helper" "elf_api_calc"
+
+CC=/nonexistent-cc-must-not-run PION_ANDROID_CC=/nonexistent-ndk-clang-must-not-run \
+  PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_arm64 --emit-obj "$ANDROID_ARM64_ELF_O" "$TMP_DIR/elf_kernel.pion"
+check_arm64_elf "$ANDROID_ARM64_ELF_O" "pion_fn_internal_helper" "elf_api_calc"
+echo "  [direct ELF64 OK] arm64 & android_arm64 --emit-obj with CC=/nonexistent (STV_HIDDEN/DEFAULT + .note.GNU-stack)"
+
+# Multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch) with zero assembler.
+ELF_WS_CAS="$TMP_DIR/elf_ws_cas"
+mkdir -p "$ELF_WS_CAS"
+ELF_WS_LIB="$TMP_DIR/libelf_ws.a"
+CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$ELF_WS_CAS" \
+  "$PIONC" build --target arm64 --jobs 2 --emit-staticlib "$ELF_WS_LIB" "$IOS_WS/app"
+ELF_WS_COUNT=0
+for o in "$ELF_WS_CAS"/obj/*.o; do
+  [ -f "$o" ] || continue
+  check_arm64_elf "$o"
+  ELF_WS_COUNT=$((ELF_WS_COUNT + 1))
+done
+if [ "$ELF_WS_COUNT" -lt 2 ]; then
+  echo "FAIL: expected >= 2 ELF64 AArch64 .o files in $ELF_WS_CAS/obj, got $ELF_WS_COUNT" >&2
+  exit 1
+fi
+echo "  [direct ELF64 ws OK] arm64 --jobs 2 workspace ($ELF_WS_COUNT .o objects, CC=/nonexistent)"
+
+# Direct QBE ELF64 edge verification: vararg (192B), TLS (.tdata/.tbss), common, and 66K-section SHN_XINDEX.
+QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
+if [ -x "$QBE_BIN" ]; then
+  cat > "$TMP_DIR/a64_edge.ssa" <<'EOF'
+thread data $a64_tls_init = align 8 { l 100 }
+thread data $a64_tls_zero = align 8 { z 8 }
+common data $a64_comm = align 8 { z 16 }
+export function l $a64_tls_sum(l %delta) {
+@start
+	%a =l loadl thread $a64_tls_init
+	%b =l loadl thread $a64_tls_zero
+	%n =l add %b, %delta
+	storel %n, thread $a64_tls_zero
+	%r =l add %a, %n
+	ret %r
+}
+export function l $a64_va_sum(w %n, ...) {
+@start
+	%ap =l alloc8 32
+	vastart %ap
+	%v0 =l vaarg %ap
+	%v1 =l vaarg %ap
+	%v2 =l vaarg %ap
+	%s0 =l add %v0, %v1
+	%s1 =l add %s0, %v2
+	ret %s1
+}
+EOF
+  "$QBE_BIN" -t arm64 --obj -o "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_edge.ssa"
+  check_arm64_elf "$TMP_DIR/a64_edge.o" "" "a64_tls_sum,a64_va_sum"
+  python3 - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
+import struct, subprocess, sys
+qbe, ssa, obj = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(ssa, 'w') as f:
+    for i in range(66000):
+        f.write(f"function w $f{i}() {{\n@s\n\tret {i & 7}\n}}\n")
+subprocess.run([qbe, '-t', 'arm64', '--obj', '-o', obj, ssa], check=True)
+buf = open(obj, 'rb').read()
+e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+_, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+sh0 = struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff)
+assert e_shnum == 0 and sh0[5] > 66000, f"bad SHN_XINDEX shnum: {e_shnum} / {sh0[5]}"
+assert e_shstrndx == 0xffff and sh0[6] > 66000, f"bad SHN_XINDEX shstrndx: {e_shstrndx} / {sh0[6]}"
+PYEOF
+  echo "  [direct ELF64 QBE OK] vararg + TLS (.tdata/.tbss) + common + 66K-section SHN_XINDEX"
+
+  # On native Linux AArch64, link and execute the direct-emitted vararg + TLS object with C!
+  UNAME_M=$(uname -m)
+  if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
+    cat > "$TMP_DIR/a64_edge_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t a64_tls_sum(int64_t delta);
+extern int64_t a64_va_sum(int n, ...);
+int main(void) {
+    int64_t t1 = a64_tls_sum(7);
+    int64_t t2 = a64_tls_sum(5);
+    int64_t va = a64_va_sum(3, (int64_t)10, (int64_t)20, (int64_t)12);
+    printf("tls=%lld,%lld va=%lld\n", (long long)t1, (long long)t2, (long long)va);
+    return (t1 == 107 && t2 == 112 && va == 42) ? 0 : 1;
+}
+EOF
+    "$CC_BIN" -O2 "$TMP_DIR/a64_edge_main.c" "$TMP_DIR/a64_edge.o" -o "$TMP_DIR/a64_edge_bin"
+    EDGE_OUT=$("$TMP_DIR/a64_edge_bin")
+    echo "  [native aarch64 exec OK] $EDGE_OUT"
+  fi
+fi
+
 echo "p29a_multi_target E2E: OK"
