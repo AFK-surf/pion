@@ -172,6 +172,9 @@ def main : IO Unit := do
   report "rotate_u64" diff_cases.c_rotate_u64
   report "rotate_i32_i64" diff_cases.c_rotate_i32_i64
   report "chacha20_qr" diff_cases.c_chacha20_qr
+  report "arr_extend_ok" diff_cases.c_arr_extend_ok
+  report "arr_extend_empty" diff_cases.c_arr_extend_empty
+  report "arr_extend_self" diff_cases.c_arr_extend_self
 
 end PionDiff
 
