@@ -132,7 +132,7 @@ def main():
         for p, sz in [(obj_p, 30 * 1024), (b1_p, 20 * 1024), (b2_p, 20 * 1024)]:
             with open(p, "wb") as f:
                 f.write(b"W" * sz)
-        with open(os.path.join(cas2, "index.tsv"), "w", encoding="utf-8") as f:
+        with open(os.path.join(cas2, "index.tsv"), "w", encoding="utf-8", newline="\n") as f:
             f.write(f"win_obj_1\t{30*1024}\t100\n")
             f.write(f"nativebin:win_bin_1.exe\t{20*1024}\t200\n")
             f.write(f"nativebin:win_bin_2.exe\t{20*1024}\t300\n")
@@ -172,8 +172,13 @@ def main():
         with open(peer_obj, "wb") as f:
             f.write(b"P" * 2048)
         os.utime(peer_obj, (old_t, old_t))
-        with open(os.path.join(cas3_real, "pins", "peer.pin"), "w", encoding="utf-8") as f:
-            f.write(peer_key + "\n")
+        peer_crlf_key = "win_peer_pinned_crlf"
+        peer_crlf_obj = os.path.join(cas3_real, "obj", peer_crlf_key + ".o")
+        with open(peer_crlf_obj, "wb") as f:
+            f.write(b"Q" * 2048)
+        os.utime(peer_crlf_obj, (old_t, old_t))
+        with open(os.path.join(cas3_real, "pins", "peer.pin"), "wb") as f:
+            f.write((peer_key + "\n" + peer_crlf_key + "\r\n").encode("utf-8"))
         lk_tok = acquire_win_exclusive_lock(os.path.join(cas3_real, "pins", "peer.pin.lock"))
         try:
             pr3 = run_pionc(pionc, ["cache", "prune", "--json"], cas3_junc)
@@ -181,7 +186,8 @@ def main():
             assert info3["ok"] is True and info3["orphans_removed"] >= 1, info3
             assert not os.path.exists(orphan_p), "stale orphan survived prune through junction root"
             assert os.path.isfile(tmp_p), "active .tmp. file was prematurely swept"
-            assert os.path.isfile(peer_obj), "active peer-pinned .o was swept on Windows"
+            assert os.path.isfile(peer_obj), "active peer-pinned .o (LF) was swept on Windows"
+            assert os.path.isfile(peer_crlf_obj), "active peer-pinned .o (CRLF) was swept on Windows"
             assert os.path.isfile(ext_file), "reparse junction external file was touched!"
             st3 = run_pionc(pionc, ["cache", "stats", "--json"], cas3_junc)
             st_info = json.loads(st3.stdout)
