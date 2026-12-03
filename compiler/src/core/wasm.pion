@@ -8089,36 +8089,10 @@ fn wasm_scan_ssa_defs(
 }
 
 ///|
-fn wasm_sym_fnv1a(s : String) -> Int64 {
-  let mut h : Int64 = -3750763034362895579L
-  let n = s.length()
-  let mut i = 0
-  while i < n {
-    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
-    i = i + 1
-  }
-  h
-}
-
-///|
-fn wasm_bloom_add(bloom : FixedArray[Int64], h : Int64) -> Unit {
-  let b1 = (h & 4095L).to_int()
-  let b2 = ((h >> 12) & 4095L).to_int()
-  bloom[b1 >> 6] = bloom[b1 >> 6] | (1L << (b1 & 63))
-  bloom[b2 >> 6] = bloom[b2 >> 6] | (1L << (b2 & 63))
-}
-
-///|
-fn wasm_bloom_may_contain(bloom : FixedArray[Int64], h : Int64) -> Bool {
-  let b1 = (h & 4095L).to_int()
-  if (bloom[b1 >> 6] & (1L << (b1 & 63))) == 0L {
-    return false
-  }
-  let b2 = ((h >> 12) & 4095L).to_int()
-  (bloom[b2 >> 6] & (1L << (b2 & 63))) != 0L
-}
-
-///|
+/// Scan all `$sym` occurrences outside string literals and `#` comments.
+/// Note: the inlined string/comment/`$ident` lexer here, in `wasm_rename_ssa_syms`,
+/// and in `wasm_disambiguate_unit_locals_with_syms` Phase B must stay in sync with
+/// `wasm_is_qbe_ident_char` (`[A-Za-z0-9_.$]`).
 fn wasm_scan_ssa_all_syms(
   ssa : String,
   all_syms : Map[String, Bool],
@@ -8183,15 +8157,18 @@ fn wasm_scan_ssa_all_syms(
 }
 
 ///|
+/// Rewrite `$sym` occurrences according to `renames` (outside strings and `#` comments).
+/// Reuses `ssa_dedup.pion`'s 4096-bit double-hash Bloom filter (`sd_bloom_*` + `SD_FNV_OFFSET`).
+/// Keep lexer rules in sync with `wasm_scan_ssa_all_syms` and Phase B (`wasm_is_qbe_ident_char`).
 fn wasm_rename_ssa_syms(
   ssa : String,
-  keys : Array[String],
   renames : Map[String, String],
 ) -> String {
+  let keys = renames.keys()
   if keys.length() == 0 {
     return ssa
   }
-  let bloom = FixedArray::make(64, 0L)
+  let bloom = sd_bloom_new()
   let mut min_len = 2147483647
   let mut max_len = 0
   let mut ki = 0
@@ -8204,7 +8181,7 @@ fn wasm_rename_ssa_syms(
     if kl > max_len {
       max_len = kl
     }
-    wasm_bloom_add(bloom, wasm_sym_fnv1a(k))
+    sd_bloom_add(bloom, k)
     ki = ki + 1
   }
   let n = ssa.length()
@@ -8219,7 +8196,7 @@ fn wasm_rename_ssa_syms(
     }
     if c == 36 {
       let mut j = i + 1
-      let mut h : Int64 = -3750763034362895579L
+      let mut h : Int64 = SD_FNV_OFFSET
       while j < n {
         let ch = ssa.code_unit_at(j)
         if (ch >= 97 && ch <= 122) ||
@@ -8228,14 +8205,14 @@ fn wasm_rename_ssa_syms(
           (ch >= 65 && ch <= 90) ||
           ch == 46 ||
           ch == 36 {
-          h = (h ^ ch.to_int64()) * 1099511628211L
+          h = (h ^ ch.to_int64()) * SD_FNV_PRIME
           j = j + 1
         } else {
           break
         }
       }
       let slen = j - (i + 1)
-      if slen > 0 && slen >= min_len && slen <= max_len && wasm_bloom_may_contain(bloom, h) {
+      if slen > 0 && slen >= min_len && slen <= max_len && sd_bloom_may_contain(bloom, h) {
         let sym = slice_str(ssa, i + 1, j)
         match renames.get(sym) {
           Some(renamed) => {
@@ -8376,7 +8353,7 @@ pub fn wasm_namespace_local_ssa_with_syms(
     li = li + 1
   }
   (
-    wasm_rename_ssa_syms(ssa, locals, local_syms),
+    wasm_rename_ssa_syms(ssa, local_syms),
     wasm_remap_syms_sidecar(syms_sidecar, local_syms),
   )
 }
@@ -8404,7 +8381,7 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
   // Phase A: scan only top-level `data` / `function` / `export` definitions across units.
   let local_owner : Map[String, Int] = Map([])
   let exports : Map[String, Bool] = Map([])
-  let loc_bloom = FixedArray::make(64, 0L)
+  let loc_bloom = sd_bloom_new()
   let mut min_loc_len = 2147483647
   let mut max_loc_len = 0
   let mut has_any_local = false
@@ -8519,7 +8496,7 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
                 if dl_len > max_loc_len {
                   max_loc_len = dl_len
                 }
-                wasm_bloom_add(loc_bloom, wasm_sym_fnv1a(def_sym))
+                sd_bloom_add(loc_bloom, def_sym)
               }
             }
           }
@@ -8532,9 +8509,10 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
   if !fast_conflict && (!has_any_local || nu == 1) {
     return (units, syms)
   }
-  // Phase B: read-only `$tok` scan with exact same string/comment lexer as `wasm_scan_ssa_all_syms`.
-  // Uses a 4096-bit L1-cache Bloom filter over `local_owner` keys so ~99% of non-local `$sym`
-  // references skip `slice_str` heap allocation and Map lookup while staying 100% lossless.
+  // Phase B: read-only `$tok` scan with exact same string/comment/`$ident` lexer as
+  // `wasm_scan_ssa_all_syms` & `wasm_rename_ssa_syms` (keep all three in sync with
+  // `wasm_is_qbe_ident_char`). Reuses `sd_bloom_*` + `SD_FNV_OFFSET` over `local_owner`
+  // keys so ~99% of non-local `$sym` refs skip `slice_str` and Map lookup losslessly.
   if !fast_conflict {
     ui = 0
     while ui < nu && !fast_conflict {
@@ -8549,7 +8527,7 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
         }
         if c == 36 {
           let mut j = i + 1
-          let mut h : Int64 = -3750763034362895579L
+          let mut h : Int64 = SD_FNV_OFFSET
           while j < n {
             let ch = ssa.code_unit_at(j)
             if (ch >= 97 && ch <= 122) ||
@@ -8558,14 +8536,14 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
               (ch >= 65 && ch <= 90) ||
               ch == 46 ||
               ch == 36 {
-              h = (h ^ ch.to_int64()) * 1099511628211L
+              h = (h ^ ch.to_int64()) * SD_FNV_PRIME
               j = j + 1
             } else {
               break
             }
           }
           let slen = j - (i + 1)
-          if slen >= min_loc_len && slen <= max_loc_len && wasm_bloom_may_contain(loc_bloom, h) {
+          if slen >= min_loc_len && slen <= max_loc_len && sd_bloom_may_contain(loc_bloom, h) {
             let sym = slice_str(ssa, i + 1, j)
             match local_owner.get(sym) {
               Some(owner) =>
@@ -8665,7 +8643,6 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
         }
       }
       let renames : Map[String, String] = Map([])
-      let rename_keys : Array[String] = []
       li = 0
       while li < locs.length() {
         let sym = locs[li]
@@ -8681,13 +8658,12 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
           global_all_syms.set(cand, true)
           seen_locals.set(cand, true)
           renames.set(sym, cand)
-          rename_keys.push(sym)
         } else {
           seen_locals.set(sym, true)
         }
         li = li + 1
       }
-      out[ui] = wasm_rename_ssa_syms(units[ui], rename_keys, renames)
+      out[ui] = wasm_rename_ssa_syms(units[ui], renames)
       if ui < out_syms.length() && out_syms[ui].length() > 0 {
         out_syms[ui] = wasm_remap_syms_sidecar(out_syms[ui], renames)
       }
