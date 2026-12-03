@@ -492,8 +492,9 @@ fn parse_int64_dec(s : String) -> Int64 {
 ///|
 /// Whitelist validation for CAS index keys: rejects empty strings, `..`,
 /// path separators (`/`, `\`), NUL, control characters, and whitespace.
-/// After stripping an optional `nativebin:`, `testmeta:`, `testbin:`, or
-/// `wasmbin:` prefix, every byte must be in `[A-Za-z0-9_.-]`.
+/// After stripping an optional `nativebin:`, `testmeta:`, `benchbin:`,
+/// `testbin:`, `wasmbin:`, or `usig:` prefix, every byte must be in
+/// `[A-Za-z0-9_.-]`.
 pub fn cas_is_safe_key(ek : String) -> Bool {
   let n = ek.length()
   if n == 0 {
@@ -501,11 +502,14 @@ pub fn cas_is_safe_key(ek : String) -> Bool {
   }
   let start = if n >= 10 && slice_str(ek, 0, 10) == "nativebin:" {
     10
-  } else if n >= 9 && slice_str(ek, 0, 9) == "testmeta:" {
+  } else if n >= 9 &&
+  (slice_str(ek, 0, 9) == "testmeta:" || slice_str(ek, 0, 9) == "benchbin:") {
     9
   } else if n >= 8 &&
   (slice_str(ek, 0, 8) == "testbin:" || slice_str(ek, 0, 8) == "wasmbin:") {
     8
+  } else if n >= 5 && slice_str(ek, 0, 5) == "usig:" {
+    5
   } else {
     0
   }
@@ -812,6 +816,104 @@ pub struct CasEvictResult {
 }
 
 ///|
+/// Returns true when `ek` belongs to the final-linked executable tier (`bin/`,
+/// `testbin/` executables, `benchbin/` executables), which is capped at
+/// `cas_bin_subquota_bytes` (30% of `max_bytes`) so large linked executables
+/// cannot crowd out high-reuse `sig/` and compiled `.o` artifacts (including
+/// intermediate `testbin:<k>.o` and `benchbin:<k>.o` objects).
+pub fn cas_is_bin_entry_key(ek : String) -> Bool {
+  if ek.ends_with(".o") {
+    return false
+  }
+  cas_starts_with(ek, "nativebin:") ||
+  cas_starts_with(ek, "wasmbin:") ||
+  cas_starts_with(ek, "testbin:") ||
+  cas_starts_with(ek, "benchbin:")
+}
+
+///|
+pub fn cas_bin_subquota_bytes(max_bytes : Int64) -> Int64 {
+  if max_bytes <= 0L {
+    0L
+  } else {
+    (max_bytes * 30L) / 100L
+  }
+}
+
+///|
+/// Two-pass LRU budget enforcement:
+/// 1. If final-linked binaries (`cas_is_bin_entry_key`) exceed 30% of
+///    `max_bytes`, evict oldest unprotected binary entries down to 80% of that
+///    sub-quota (24% of `max_bytes`) first.
+/// 2. If total bytes still exceed `max_bytes`, evict oldest unprotected entries
+///    of any kind down to the 80% total watermark.
+fn cas_evict_budget(
+  entries : Array[CasEntry],
+  max_bytes : Int64,
+  protected : Map[String, Bool],
+) -> CasEvictResult {
+  let mut total = 0L
+  let mut bin_total = 0L
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    total = total + e.bytes
+    if cas_is_bin_entry_key(e.key) {
+      bin_total = bin_total + e.bytes
+    }
+    i = i + 1
+  }
+
+  let evicted : Array[String] = []
+  let bin_max = cas_bin_subquota_bytes(max_bytes)
+  if max_bytes <= 0L || (total <= max_bytes && bin_total <= bin_max) {
+    return CasEvictResult::{ kept: entries, evicted: evicted }
+  }
+
+  sort_cas_entries_lru(entries)
+  let after_bin : Array[CasEntry] = if bin_total > bin_max {
+    let bin_watermark = (bin_max * 80L) / 100L
+    let rem : Array[CasEntry] = []
+    i = 0
+    while i < entries.length() {
+      let e = entries[i]
+      if bin_total > bin_watermark &&
+        cas_is_bin_entry_key(e.key) &&
+        !protected.contains(e.key) {
+        bin_total = bin_total - e.bytes
+        total = total - e.bytes
+        evicted.push(e.key)
+      } else {
+        rem.push(e)
+      }
+      i = i + 1
+    }
+    rem
+  } else {
+    entries
+  }
+
+  if total <= max_bytes {
+    return CasEvictResult::{ kept: after_bin, evicted: evicted }
+  }
+
+  let watermark = (max_bytes * 80L) / 100L
+  let kept : Array[CasEntry] = []
+  i = 0
+  while i < after_bin.length() {
+    let e = after_bin[i]
+    if total > watermark && !protected.contains(e.key) {
+      total = total - e.bytes
+      evicted.push(e.key)
+    } else {
+      kept.push(e)
+    }
+    i = i + 1
+  }
+  CasEvictResult::{ kept: kept, evicted: evicted }
+}
+
+///|
 pub fn cas_touch_and_evict(
   entries : Array[CasEntry],
   key : String,
@@ -843,34 +945,9 @@ pub fn cas_touch_and_evict(
       last_access_ms: now_ms,
     })
   }
-
-  let mut total = 0L
-  i = 0
-  while i < updated.length() {
-    total = total + updated[i].bytes
-    i = i + 1
-  }
-
-  let evicted : Array[String] = []
-  if max_bytes <= 0L || total <= max_bytes {
-    return CasEvictResult::{ kept: updated, evicted: evicted }
-  }
-
-  sort_cas_entries_lru(updated)
-  let watermark = (max_bytes * 80L) / 100L
-  let kept : Array[CasEntry] = []
-  i = 0
-  while i < updated.length() {
-    let e = updated[i]
-    if total > watermark && e.key != key {
-      total = total - e.bytes
-      evicted.push(e.key)
-    } else {
-      kept.push(e)
-    }
-    i = i + 1
-  }
-  CasEvictResult::{ kept: kept, evicted: evicted }
+  let prot : Map[String, Bool] = Map([])
+  prot.set(key, true)
+  cas_evict_budget(updated, max_bytes, prot)
 }
 
 ///|
@@ -953,33 +1030,7 @@ pub fn cas_touch_batch_and_evict(
     i = i + 1
   }
 
-  let mut total = 0L
-  i = 0
-  while i < updated.length() {
-    total = total + updated[i].bytes
-    i = i + 1
-  }
-
-  let evicted : Array[String] = []
-  if max_bytes <= 0L || total <= max_bytes {
-    return CasEvictResult::{ kept: updated, evicted: evicted }
-  }
-
-  sort_cas_entries_lru(updated)
-  let watermark = (max_bytes * 80L) / 100L
-  let kept : Array[CasEntry] = []
-  i = 0
-  while i < updated.length() {
-    let e = updated[i]
-    if total > watermark && !pinned.contains(e.key) {
-      total = total - e.bytes
-      evicted.push(e.key)
-    } else {
-      kept.push(e)
-    }
-    i = i + 1
-  }
-  CasEvictResult::{ kept: kept, evicted: evicted }
+  cas_evict_budget(updated, max_bytes, pinned)
 }
 
 ///|
@@ -1003,9 +1054,9 @@ pub fn cas_touch_and_evict_pinned(
 
 ///|
 /// Post-run CAS budget trim: refreshes `last_access_ms = now_ms` on all entries
-/// in `run_keys ∪ protected_keys`, then if total bytes exceed `max_bytes` evicts
-/// least-recently-used entries NOT in `protected_keys` (active peer process pins
-/// plus returned output `keep_keys`) down to the 80% watermark.
+/// in `run_keys ∪ protected_keys`, then enforces the 30% binary sub-quota and
+/// 100% total budget while never evicting `protected_keys` (active peer process
+/// pins plus returned output `keep_keys`).
 pub fn cas_evict_post_run(
   entries : Array[CasEntry],
   now_ms : Int64,
@@ -1027,8 +1078,7 @@ pub fn cas_evict_post_run(
     prot_set.set(k, true)
     i = i + 1
   }
-  let sorted : Array[CasEntry] = []
-  let mut total = 0L
+  let updated : Array[CasEntry] = []
   i = 0
   while i < entries.length() {
     let e = entries[i]
@@ -1041,29 +1091,10 @@ pub fn cas_evict_post_run(
     } else {
       e
     }
-    sorted.push(updated_e)
-    total = total + updated_e.bytes
+    updated.push(updated_e)
     i = i + 1
   }
-  let evicted : Array[String] = []
-  if max_bytes <= 0L || total <= max_bytes {
-    return CasEvictResult::{ kept: sorted, evicted: evicted }
-  }
-  sort_cas_entries_lru(sorted)
-  let watermark = (max_bytes * 80L) / 100L
-  let kept : Array[CasEntry] = []
-  i = 0
-  while i < sorted.length() {
-    let e = sorted[i]
-    if total > watermark && !prot_set.contains(e.key) {
-      total = total - e.bytes
-      evicted.push(e.key)
-    } else {
-      kept.push(e)
-    }
-    i = i + 1
-  }
-  CasEvictResult::{ kept: kept, evicted: evicted }
+  cas_evict_budget(updated, max_bytes, prot_set)
 }
 
 ///|
