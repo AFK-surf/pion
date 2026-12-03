@@ -448,12 +448,13 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
 
 outer_body = fn_body("outer")
 assert "alloc8 24" not in outer_body, "outer must not emit headerless alloc8 24"
-outer_raw = trace_immortal_stack_arg(outer_body, "mid", 1, 48)
+# P1D-2: mid/sv_mid/bv_mid return concrete Result[Bytes, Int] via leading sret arg 0.
+outer_raw = trace_immortal_stack_arg(outer_body, "mid", 2, 48)
 
 vo_body = fn_body("view_outer")
 assert "alloc8 24" not in vo_body, "view_outer must not emit headerless alloc8 24"
-sv_raw = trace_immortal_stack_arg(vo_body, "sv_mid", 1, 48)
-bv_raw = trace_immortal_stack_arg(vo_body, "bv_mid", 1, 48)
+sv_raw = trace_immortal_stack_arg(vo_body, "sv_mid", 2, 48)
+bv_raw = trace_immortal_stack_arg(vo_body, "bv_mid", 2, 48)
 assert sv_raw != bv_raw, f"sv_mid and bv_mid must trace to distinct stack buffers (both {sv_raw})"
 
 for name in ("collect_one_push", "collect_one_assign"):
@@ -1226,10 +1227,10 @@ def trace_enum_payload_and_peek(body, peek_sub):
                 for v in stores.get(loads[cur], ()): work.append(v)
         return "unknown"
 
-    # Trace payload stored at `enum_obj + 8`
+    # Trace payload stored at `enum_obj + 8` (or `%__sret + 8` for P1D-2 sret Result)
     enum_payload_orig = "unknown"
     for dst_ptr, base_reg in add8.items():
-        if base_reg in alloc_enum:
+        if base_reg in alloc_enum or base_reg == "%__sret":
             for stored_val in stores.get(dst_ptr, ()):
                 o = origin(stored_val)
                 if o != "unknown":
