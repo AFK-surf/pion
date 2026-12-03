@@ -261,16 +261,10 @@ SEED_SSA="$TMP_DIR/pionc-seed.ssa"
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$SEED_SSA"
 
 T_B0="$(now_ms)"
-if [ "$WIN_QBE_T" = arm64_win ]; then
-  # Direct PE/COFF .obj from QBE: bypasses LLVM AArch64AsmParser (~17x faster).
-  "$OUT_DIR/qbe.exe" -t arm64_win --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
-  T_BQ="$(now_ms)"
-  "$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
-else
-  "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" -o "$TMP_DIR/pionc_win.s" "$SEED_SSA"
-  T_BQ="$(now_ms)"
-  win_asm_link "$TMP_DIR/pionc_win.s" "$OUT_DIR/pionc_win.exe" "$OUT_DIR/libpionrt_cli.a"
-fi
+# Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
+"$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
+T_BQ="$(now_ms)"
+"$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
 T_B1="$(now_ms)"
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
@@ -295,24 +289,14 @@ echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ===
 # links it here with the same flags this tree's driver uses for Windows; Stage 4
 # links itself.
 T_S3_0="$(now_ms)"
-if [ "$WIN_QBE_T" = arm64_win ]; then
-  # Seed driver predates direct arm64_win COFF; emit SSA and lower via qbe --obj.
-  (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
-    --emit-ssa "$TMP_DIR/win_stage3.ssa" \
-    compiler/src/core \
-    compiler/src/cli/main.pion)
-  "$OUT_DIR/qbe.exe" --strict-jnz -t arm64_win --obj -o "$TMP_DIR/pionc_win_s3.o" "$TMP_DIR/win_stage3.ssa"
-  "$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
-    -o "$TMP_DIR/pionc_win_s3.exe"
-else
-  (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
-    --emit-ssa "$TMP_DIR/win_stage3.ssa" \
-    --emit-obj "$TMP_DIR/pionc_win_s3.o" \
-    compiler/src/core \
-    compiler/src/cli/main.pion)
-  "$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
-    -o "$TMP_DIR/pionc_win_s3.exe"
-fi
+# Seed driver may predate direct Windows COFF emission; emit SSA and lower via qbe --obj.
+(cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
+  --emit-ssa "$TMP_DIR/win_stage3.ssa" \
+  compiler/src/core \
+  compiler/src/cli/main.pion)
+"$OUT_DIR/qbe.exe" --strict-jnz -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win_s3.o" "$TMP_DIR/win_stage3.ssa"
+"$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
+  -o "$TMP_DIR/pionc_win_s3.exe"
 T_S3_1="$(now_ms)"
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"

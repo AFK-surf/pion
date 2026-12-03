@@ -577,4 +577,61 @@ EOF
   echo "  [native aarch64 exec OK] $EDGE_OUT"
 fi
 
+echo "=== P29-A [6/6] Direct PE/COFF x64 (amd64_win) & ELF64 x86_64 (android_x64, zero-CC) ==="
+AMD64_WIN_O="$TMP_DIR/kernel_amd64_win.obj"
+AMD64_WIN_SEH_O="$TMP_DIR/kernel_amd64_win_seh.obj"
+ANDROID_X64_O="$TMP_DIR/kernel_android_x64.o"
+PION_WIN_ABI=mingw CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target amd64_win --emit-obj "$AMD64_WIN_O" "$TMP_DIR/kernel.pion"
+PION_WIN_ABI=msvc CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target amd64_win --emit-obj "$AMD64_WIN_SEH_O" "$TMP_DIR/kernel.pion"
+CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --emit-obj "$ANDROID_X64_O" "$TMP_DIR/kernel.pion"
+
+python3 - "$AMD64_WIN_O" "$AMD64_WIN_SEH_O" "$ANDROID_X64_O" <<'PYEOF'
+import struct, sys
+
+def check_coff_x64(path, expect_seh):
+    buf = open(path, 'rb').read()
+    mach, nsecs, ts, ptr_sym, nsyms, opt_sz, chars = struct.unpack_from('<HHIIIHH', buf, 0)
+    assert mach == 0x8664, f"{path}: expected IMAGE_FILE_MACHINE_AMD64 (0x8664), got 0x{mach:x}"
+    secs = []
+    for i in range(nsecs):
+        o = 20 + opt_sz + i * 40
+        nm = buf[o:o+8].rstrip(b'\x00').decode('latin1')
+        secs.append(nm)
+    has_pdata = '.pdata' in secs
+    has_xdata = '.xdata' in secs
+    if expect_seh:
+        assert has_pdata and has_xdata, f"{path}: expected .pdata/.xdata, got {secs}"
+    else:
+        assert not has_pdata and not has_xdata, f"{path}: unexpected .pdata/.xdata without --seh: {secs}"
+
+check_coff_x64(sys.argv[1], False)
+check_coff_x64(sys.argv[2], True)
+
+# Verify android_x64 ELF64 (EM_X86_64=62, .note.GNU-stack, STV_DEFAULT export + STV_HIDDEN internal)
+buf = open(sys.argv[3], 'rb').read()
+assert buf[:4] == b'\x7fELF' and buf[4] == 2 and buf[5] == 1, "bad ELF64 header"
+e_type, e_machine = struct.unpack_from('<HH', buf, 16)
+assert e_type == 1 and e_machine == 62, f"expected ET_REL EM_X86_64(62), got ({e_type}, {e_machine})"
+e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+shdrs = [struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + i*e_shentsize) for i in range(e_shnum)]
+shstr = buf[shdrs[e_shstrndx][4]:shdrs[e_shstrndx][4]+shdrs[e_shstrndx][5]]
+def rstr(tab, off): return tab[off:tab.index(b'\x00', off)].decode()
+snames = {rstr(shstr, s[0]) for s in shdrs}
+assert '.note.GNU-stack' in snames, "android_x64 ELF missing .note.GNU-stack"
+sym_sh = [s for s in shdrs if s[1] == 2][0]
+str_sh = shdrs[sym_sh[6]]
+strtab = buf[str_sh[4]:str_sh[4]+str_sh[5]]
+vis = {}
+for o in range(sym_sh[4], sym_sh[4]+sym_sh[5], 24):
+    st_name, st_info, st_other, st_shndx, st_val, st_sz = struct.unpack_from('<IBBHQQ', buf, o)
+    vis[rstr(strtab, st_name)] = (st_info >> 4, st_other & 3)
+assert vis.get('pion_add_mul') == (1, 0), f"expected global DEFAULT pion_add_mul, got {vis.get('pion_add_mul')}"
+assert vis.get('pion_fn_main') == (1, 2), f"expected global HIDDEN pion_fn_main, got {vis.get('pion_fn_main')}"
+PYEOF
+echo "  [direct COFF/ELF64 OK] amd64_win (mingw 0 .pdata, msvc .pdata+.xdata) & android_x64 (EM_X86_64) with CC=/nonexistent"
+
 echo "p29a_multi_target E2E: OK"

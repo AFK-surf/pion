@@ -686,8 +686,12 @@ void arm64_elf_dat(Dat *);
 void arm64_elf_fn(Fn *);
 void arm64_elf_finish(FILE *);
 
-/* amd64/elf.c */
+/* amd64/elf.c (ELF64 for amd64_sysv + PE/COFF for amd64_win) */
 void amd64_elf_begin(void);
 void amd64_elf_dat(Dat *);
 void amd64_elf_fn(Fn *);
 void amd64_elf_finish(FILE *);
+void amd64_coff_begin(void);
+void amd64_coff_dat(Dat *);
+void amd64_coff_fn(Fn *);
+void amd64_coff_finish(FILE *);

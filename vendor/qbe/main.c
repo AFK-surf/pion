@@ -117,6 +117,8 @@ data(Dat *d)
 			arm64_coff_dat(d);
 		else if (strcmp(T.name, "arm64") == 0)
 			arm64_elf_dat(d);
+		else if (strcmp(T.name, "amd64_win") == 0)
+			amd64_coff_dat(d);
 		else
 			amd64_elf_dat(d);
 		if (d->type == DEnd)
@@ -740,6 +742,8 @@ func(Fn *fn)
 				arm64_coff_fn(fn);
 			else if (strcmp(T.name, "arm64") == 0)
 				arm64_elf_fn(fn);
+			else if (strcmp(T.name, "amd64_win") == 0)
+				amd64_coff_fn(fn);
 			else
 				amd64_elf_fn(fn);
 		} else {
@@ -929,10 +933,11 @@ main(int ac, char *av[])
 	int is_arm64_macho = (strcmp(T.name, "arm64_apple") == 0);
 	int is_arm64_coff = (strcmp(T.name, "arm64_win") == 0);
 	int is_arm64_elf = (strcmp(T.name, "arm64") == 0);
+	int is_amd64_coff = (strcmp(T.name, "amd64_win") == 0);
 	int is_amd64_elf = (strcmp(T.name, "amd64_sysv") == 0);
 
-	if (objmode && !is_arm64_macho && !is_arm64_coff && !is_arm64_elf && !is_amd64_elf) {
-		fprintf(stderr, "--obj is only supported for targets arm64_apple, arm64_win, arm64 and amd64_sysv\n");
+	if (objmode && !is_arm64_macho && !is_arm64_coff && !is_arm64_elf && !is_amd64_coff && !is_amd64_elf) {
+		fprintf(stderr, "--obj is only supported for targets arm64_apple, arm64_win, arm64, amd64_win and amd64_sysv\n");
 		exit(1);
 	}
 
@@ -968,6 +973,8 @@ main(int ac, char *av[])
 					arm64_coff_begin();
 				else if (is_arm64_elf)
 					arm64_elf_begin();
+				else if (is_amd64_coff)
+					amd64_coff_begin();
 				else
 					amd64_elf_begin();
 			}
@@ -980,6 +987,8 @@ main(int ac, char *av[])
 					arm64_coff_finish(outf);
 				else if (is_arm64_elf)
 					arm64_elf_finish(outf);
+				else if (is_amd64_coff)
+					amd64_coff_finish(outf);
 				else
 					amd64_elf_finish(outf);
 			}
@@ -1005,6 +1014,8 @@ main(int ac, char *av[])
 			arm64_coff_begin();
 		else if (is_arm64_elf)
 			arm64_elf_begin();
+		else if (is_amd64_coff)
+			amd64_coff_begin();
 		else
 			amd64_elf_begin();
 	}
@@ -1037,6 +1048,8 @@ main(int ac, char *av[])
 				arm64_coff_finish(outf);
 			else if (is_arm64_elf)
 				arm64_elf_finish(outf);
+			else if (is_amd64_coff)
+				amd64_coff_finish(outf);
 			else
 				amd64_elf_finish(outf);
 		} else
