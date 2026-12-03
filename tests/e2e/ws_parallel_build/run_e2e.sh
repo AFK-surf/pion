@@ -1956,22 +1956,51 @@ fi
 TOPO_WS="$TMP_DIR/ws_canonical_topo"
 mkdir -p "$TOPO_WS/dmath/src" "$TOPO_WS/zip/src" "$TOPO_WS/pixels/src" "$TOPO_WS/paint/src" \
   "$TOPO_WS/signals/src" "$TOPO_WS/text/src" "$TOPO_WS/flex/src" "$TOPO_WS/host/src" \
-  "$TOPO_WS/view/src" "$TOPO_WS/app/src" "$TOPO_WS/extra_wrap/src"
+  "$TOPO_WS/view/src" "$TOPO_WS/app/src" "$TOPO_WS/extra_wrap/src" "$TOPO_WS/zzz_dev_helper/src"
 cat > "$TOPO_WS/pion.toml" <<'EOF'
 [workspace]
-members = ["zip", "text", "signals", "flex", "dmath", "pixels", "paint", "view", "host", "app", "extra_wrap"]
+members = ["zip", "text", "signals", "flex", "dmath", "pixels", "paint", "view", "host", "app", "extra_wrap", "zzz_dev_helper"]
+EOF
+cat > "$TOPO_WS/zzz_dev_helper/pion.toml" <<'EOF'
+[package]
+name = "zzz_dev_helper"
+version = "0.1.0"
+EOF
+cat > "$TOPO_WS/zzz_dev_helper/src/lib.pion" <<'EOF'
+pub fn dev_ok() -> Int { 1 }
 EOF
 for p in dmath zip signals flex; do
-  cat > "$TOPO_WS/$p/pion.toml" <<EOF
+  if [ "$p" = "dmath" ]; then
+    # Add a `[dev-dependencies]` edge pointing outside `host`/`app`'s production closure
+    # (`zzz_dev_helper` sorts after `zip`/`flex`/`signals`), verifying `pionc test` dev
+    # edges never perturb production `init_consts` order in shared CAS `.o` files.
+    cat > "$TOPO_WS/$p/pion.toml" <<'EOF'
+[package]
+name = "dmath"
+version = "0.1.0"
+[dev-dependencies]
+zzz_dev_helper = { path = "../zzz_dev_helper" }
+EOF
+    cat > "$TOPO_WS/$p/src/lib.pion" <<'EOF'
+pub let TAG_dmath : String = "dmath" + "_c"
+pub fn val_dmath() -> Int { TAG_dmath.length() }
+EOF
+    cat > "$TOPO_WS/$p/src/dmath_test.pion" <<'EOF'
+import "zzz_dev_helper"
+test "t_dmath" { if val_dmath() + zzz_dev_helper::dev_ok() <= 0 { panic("bad") } }
+EOF
+  else
+    cat > "$TOPO_WS/$p/pion.toml" <<EOF
 [package]
 name = "$p"
 version = "0.1.0"
 EOF
-  cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
+    cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
 pub let TAG_$p : String = "$p" + "_c"
 pub fn val_$p() -> Int { TAG_$p.length() }
 test "t_$p" { if val_$p() <= 0 { panic("bad") } }
 EOF
+  fi
 done
 for p in pixels text; do
   cat > "$TOPO_WS/$p/pion.toml" <<EOF
@@ -2076,20 +2105,22 @@ EOF
 CAS_D6_SHARED="$TMP_DIR/cas_d6_shared"
 CAS_D6_EMPTY="$TMP_DIR/cas_d6_empty"
 CAS_D6_REORD="$TMP_DIR/cas_d6_reord"
-mkdir -p "$CAS_D6_SHARED" "$CAS_D6_EMPTY" "$CAS_D6_REORD" "$TMP_DIR/d6_out"
+mkdir -p "$CAS_D6_SHARED" "$CAS_D6_EMPTY" "$CAS_D6_REORD" \
+  "$TMP_DIR/d6_shared" "$TMP_DIR/d6_empty" "$TMP_DIR/d6_reord" "$TMP_DIR/d6_out"
 
 # 1. Warm shared CAS via root `pionc test --release` (compiles deps + `app` as lib with workspace member order)
 PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" test --release --jobs 4 "$TOPO_WS" >/dev/null
-# 2. Build `app` in shared CAS (must NOT collide with lib-only `app.o`, and deps must match empty CAS byte-for-byte!)
-PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_shared" >/dev/null
-PION_CACHE_DIR="$CAS_D6_EMPTY" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_empty" >/dev/null
-D6_OUT_SHARED="$("$TMP_DIR/d6_out/app_shared")"
-D6_OUT_EMPTY="$("$TMP_DIR/d6_out/app_empty")"
+# 2. Build `app` in shared CAS (must NOT collide with lib-only `app.o`, and deps/binary must match empty CAS byte-for-byte;
+#    use identical output basename `app` across subdirectories so macOS ad-hoc Mach-O codesign identifier matches!)
+PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_shared/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_EMPTY" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_empty/app" >/dev/null
+D6_OUT_SHARED="$("$TMP_DIR/d6_shared/app")"
+D6_OUT_EMPTY="$("$TMP_DIR/d6_empty/app")"
 if [ -z "$D6_OUT_SHARED" ] || [ "$D6_OUT_SHARED" != "$D6_OUT_EMPTY" ]; then
   echo "FAIL [D.6-run]: shared='$D6_OUT_SHARED' empty='$D6_OUT_EMPTY'" >&2
   exit 1
 fi
-if ! cmp -s "$TMP_DIR/d6_out/app_shared" "$TMP_DIR/d6_out/app_empty"; then
+if ! cmp -s "$TMP_DIR/d6_shared/app" "$TMP_DIR/d6_empty/app"; then
   echo "FAIL [D.6-shared-vs-empty-bin]: native release binary differed between shared CAS (post ws test) and empty CAS" >&2
   exit 1
 fi
@@ -2116,8 +2147,8 @@ view = { path = "../view" }
 signals = { path = "../signals" }
 host = { path = "../host" }
 EOF
-PION_CACHE_DIR="$CAS_D6_REORD" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_reord" >/dev/null
-if ! cmp -s "$TMP_DIR/d6_out/app_empty" "$TMP_DIR/d6_out/app_reord"; then
+PION_CACHE_DIR="$CAS_D6_REORD" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_reord/app" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_empty/app" "$TMP_DIR/d6_reord/app"; then
   echo "FAIL [D.6-reord-native]: reordering [dependencies] changed native release binary" >&2
   exit 1
 fi
