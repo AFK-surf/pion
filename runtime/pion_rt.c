@@ -1423,7 +1423,7 @@ static PION_NOINLINE char *pion_fmt_i64_end(int64_t v, char *end) {
     return p;
 }
 
-static PION_SIZE_SHARED void pion_copy_short(char *dst, const char *src, size_t n) {
+static PION_NOINLINE PION_HOT void pion_copy_small(char *dst, const char *src, size_t n) {
     if (__builtin_expect(n <= 16, 1)) {
         if (n >= 8) {
             uint64_t a, b;
@@ -1474,23 +1474,10 @@ PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
     } else if (len < 0) {
         len = (int64_t)strlen(s);
     }
-#if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
     PionString *str = pion_str_alloc_checked(len);
     if (len > 0 && s) {
-        pion_copy_short(str->data, s, (size_t)len);
+        pion_copy_small(str->data, s, (size_t)len);
     }
-#else
-    if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
-        pion_die_len();
-    }
-    uint32_t payload_size = (uint32_t)(sizeof(PionString) + (size_t)len + 1);
-    PionString *str = (PionString *)pion_alloc_uninit(payload_size, PION_TAG_STRING, NULL);
-    str->len = len;
-    if (len > 0 && s) {
-        pion_copy_short(str->data, s, (size_t)len);
-    }
-    str->data[len] = '\0';
-#endif
     return str;
 }
 
@@ -1511,10 +1498,6 @@ PION_MINSIZE int32_t pion_str_byte_at(void *s, int64_t idx) {
     return (int32_t)(unsigned char)str->data[idx];
 }
 
-static PION_NOINLINE PION_HOT void pion_copy_small(char *dst, const char *src, size_t n) {
-    pion_copy_short(dst, src, n);
-}
-
 PION_HOT void *pion_str_concat(void *a, void *b) {
     PionString *sa = (PionString *)a;
     PionString *sb = (PionString *)b;
@@ -1524,17 +1507,9 @@ PION_HOT void *pion_str_concat(void *a, void *b) {
                          (uint64_t)lb > (uint64_t)(PION_MAX_CONTAINER_LEN - la), 0)) {
         pion_die_len();
     }
-    int64_t total = la + lb;
-#if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
-    PionString *out = pion_str_alloc_checked(total);
-#else
-    PionString *out = (PionString *)pion_alloc_uninit(
-        (uint32_t)(sizeof(PionString) + (size_t)total + 1), PION_TAG_STRING, NULL);
-    out->len = total;
-#endif
+    PionString *out = pion_str_alloc_checked(la + lb);
     if (la > 0) pion_copy_small(out->data, sa->data, (size_t)la);
     if (lb > 0) pion_copy_small(out->data + la, sb->data, (size_t)lb);
-    out->data[total] = '\0';
     return out;
 }
 
@@ -1647,19 +1622,19 @@ PION_MINSIZE int32_t pion_str_cmp(void *a, void *b) {
 
 /* A borrowed span is two native words. Validate at the original slice site
  * before evaluating the next operand. Its owner must outlive the copy. */
-PION_MINSIZE const char *pion_str_slice_data(const PionString *s, int64_t lo, int64_t hi) {
+PION_NOINLINE PION_MINSIZE const char *pion_str_slice_data(const PionString *s, int64_t lo, int64_t hi) {
     if (!s || (uint64_t)lo > (uint64_t)hi || (uint64_t)hi > (uint64_t)s->len)
         PION_FAIL(slice);
     return s->data + lo;
 }
 
 
-PION_HOT void *pion_str_slice(void *s, int64_t start, int64_t end) {
+PION_MINSIZE void *pion_str_slice(void *s, int64_t start, int64_t end) {
     PionString *str = (PionString *)s;
     return pion_str_from_cstr(pion_str_slice_data(str, start, end), end - start);
 }
 
-PION_HOT void *pion_int_to_str(int64_t v) {
+PION_MINSIZE void *pion_int_to_str(int64_t v) {
     char tmp[24];
     char *end = tmp + sizeof(tmp);
     char *p = pion_fmt_i64_end(v, end);
@@ -2134,7 +2109,7 @@ PION_HOT void pion_strbuf_push_str(void *sb_ptr, void *s_ptr) {
     if (__builtin_expect(!sb || !s || s->len == 0, 0)) return;
     int64_t slen = s->len;
     pion_strbuf_reserve(sb, slen);
-    pion_copy_short(sb->data + sb->len, s->data, (size_t)slen);
+    pion_copy_small(sb->data + sb->len, s->data, (size_t)slen);
     sb->len += slen;
     sb->data[sb->len] = '\0';
 }
@@ -2317,7 +2292,7 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_drop_mt(PionArray *a) {
 }
 #endif
 
-static void pion_arr_drop(void *payload) {
+static PION_MINSIZE void pion_arr_drop(void *payload) {
     PionArray *a = (PionArray *)payload;
 #if !defined(PION_PROF)
     if (a->elem_is_obj == 1 && a->elem_stride <= 8 && a->len > 0) {
@@ -2407,14 +2382,17 @@ static void pion_arr_drop(void *payload) {
     }
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_arr_grow(PionArray *a) {
+static PION_NOINLINE PION_MINSIZE void pion_arr_reserve(PionArray *a, int64_t min_cap) {
     size_t stride = pion_arr_stride(a);
-    if (__builtin_expect(a->len >= PION_MAX_CONTAINER_LEN, 0)) {
+    if (__builtin_expect(min_cap > PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
     int64_t ocap = a->cap;
-    int64_t ncap = ocap > 0 ? (ocap >= PION_MAX_CONTAINER_LEN / 2 ? PION_MAX_CONTAINER_LEN : ocap * 2) : 4;
-    if (__builtin_expect(ncap <= a->len || (sizeof(size_t) < 8 && (size_t)ncap > SIZE_MAX / stride), 0)) {
+    int64_t ncap = ocap > 0 ? ocap : 4;
+    while (ncap < min_cap) {
+        ncap = (ncap >= PION_MAX_CONTAINER_LEN / 2) ? PION_MAX_CONTAINER_LEN : ncap * 2;
+    }
+    if (__builtin_expect(ncap < min_cap || (sizeof(size_t) < 8 && (size_t)ncap > SIZE_MAX / stride), 0)) {
         pion_die_len();
     }
     size_t new_bytes = (size_t)ncap * stride;
@@ -2423,6 +2401,10 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_grow(PionArray *a) {
         (size_t)a->len * stride, new_bytes,
         (pion_hdr(a)->flags & PION_FLAG_FROZEN) != 0);
     a->cap = ncap;
+}
+
+static PION_NOINLINE PION_MINSIZE void pion_arr_grow(PionArray *a) {
+    pion_arr_reserve(a, a->len + 1);
 }
 
 PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
@@ -2458,25 +2440,13 @@ PION_MINSIZE int64_t pion_arr_len(void *a_ptr) {
 
 PION_HOT void pion_arr_push(void *a_ptr, int64_t val) {
     PionArray *a = (PionArray *)a_ptr;
-    if (__builtin_expect(a->len == a->cap, 0)) {
-        pion_arr_grow(a);
-    }
-    if (__builtin_expect(a->elem_stride == 1, 0)) {
-        ((uint8_t *)a->data)[a->len++] = (uint8_t)val;
-        return;
-    }
-    if (__builtin_expect(a->elem_stride == 4, 0)) {
-        ((uint32_t *)a->data)[a->len++] = (uint32_t)val;
-        return;
-    }
     if (a->elem_is_obj) {
-        pion_adopt(a, val);
         pion_rc_inc((void *)(uintptr_t)val);
     }
-    a->data[a->len++] = val;
+    pion_arr_push_owned(a_ptr, val);
 }
 
-PION_HOT void pion_arr_push_owned(void *a_ptr, int64_t val) {
+PION_NOINLINE PION_HOT void pion_arr_push_owned(void *a_ptr, int64_t val) {
     PionArray *a = (PionArray *)a_ptr;
     if (__builtin_expect(a->len == a->cap, 0)) {
         pion_arr_grow(a);
@@ -2550,15 +2520,35 @@ PION_MINSIZE void *pion_arr_copy(void *a_ptr) {
     if (!a) return pion_arr_new(0, 0);
     int32_t flags = (a->elem_stride > 1) ? (a->elem_stride | (a->elem_is_obj << 8))
                                          : (a->elem_stride == 1 ? 2 : a->elem_is_obj);
-    PionArray *cp = (PionArray *)pion_arr_new(a->len, flags);
-    if (a->len > 0) {
-        memcpy(cp->data, a->data, (size_t)a->len * pion_arr_stride(a));
-        cp->len = a->len;
-        if (cp->elem_is_obj) {
-            pion_arr_foreach_obj(cp, pion_rc_inc);
+    void *cp = pion_arr_new(a->len, flags);
+    pion_arr_extend(cp, a_ptr);
+    return cp;
+}
+
+PION_MINSIZE void pion_arr_extend(void *dst_ptr, void *src_ptr) {
+    PionArray *dst = (PionArray *)dst_ptr;
+    PionArray *src = (PionArray *)src_ptr;
+    if (!dst || !src || src->len <= 0) return;
+    int64_t dlen = dst->len;
+    int64_t slen = src->len;
+    if (__builtin_expect(slen > PION_MAX_CONTAINER_LEN - dlen, 0)) {
+        pion_die_len();
+    }
+    int64_t nlen = dlen + slen;
+    if (nlen > dst->cap) {
+        pion_arr_reserve(dst, nlen);
+    }
+    size_t stride = pion_arr_stride(dst);
+    /* Reallocation above runs before copying, so self-alias (dst == src) copies
+     * disjoint ranges [0..dlen) -> [dlen..2*dlen). */
+    memcpy((char *)dst->data + (size_t)dlen * stride, src->data, (size_t)slen * stride);
+    dst->len = nlen;
+    if (dst->elem_is_obj) {
+        pion_arr_foreach_obj_from(dst, dlen, pion_rc_inc);
+        if (pion_hdr(dst)->owner_tid == 0) {
+            pion_arr_foreach_obj_from(dst, dlen, pion_rc_freeze);
         }
     }
-    return cp;
 }
 
 PION_MINSIZE void pion_arr_truncate(void *a_ptr, int64_t new_len) {
@@ -5027,24 +5017,16 @@ PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
 }
 
 PION_IO_FN int32_t pion_tcp_write(void *w_ptr, int32_t fd, void *data_str) {
-    (void)w_ptr;
     if (fd < 0) return -1;
     PionString *s = (PionString *)data_str;
     if (!s || s->len <= 0) return 0;
-    size_t total = (size_t)s->len;
-    size_t sent = 0;
-    while (sent < total) {
-        int chunk = (total - sent) > (size_t)INT32_MAX ? INT32_MAX : (int)(total - sent);
-        int n = send(pion_to_sock(fd), s->data + sent, chunk, 0);
-        if (n > 0) {
-            sent += (size_t)n;
-        } else if (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR) {
-            continue;
-        } else {
-            return -1;
-        }
+    int32_t sent = 0;
+    while ((int64_t)sent < s->len) {
+        int32_t n = pion_tcp_write_nb(w_ptr, fd, data_str, sent);
+        if (n <= 0) return -1;
+        sent += n;
     }
-    return (int32_t)sent;
+    return sent;
 }
 
 PION_IO_FN int32_t pion_tcp_shutdown_write(void *w_ptr, int32_t fd) {
@@ -6090,14 +6072,14 @@ static void pion_matvec_i8_raw(
 
 #endif
 
-PION_HOT int32_t pion_simd_i8_dot(
+PION_MINSIZE int32_t pion_simd_i8_dot(
     void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len) {
     const int8_t *pa = (const int8_t *)pion_simd_slice(a, a_is_bytes, 1, a_off, (int64_t)len);
     const int8_t *pb = (const int8_t *)pion_simd_slice(b, 0, 1, b_off, (int64_t)len);
     return len > 0 ? pion_dot_i8_raw(pa, pb, len) : 0;
 }
 
-PION_HOT void pion_simd_i8_mv(
+PION_MINSIZE void pion_simd_i8_mv(
     void *out, int32_t out_off, void *w, int32_t w_is_bytes, int32_t w_off,
     void *x, int32_t x_off, void *sc, int32_t s_off,
     float x_scale, int32_t rows, int32_t cols) {
@@ -6142,49 +6124,37 @@ static PION_HOT float pion_simd_f32_kernel(
     int32_t n8 = len & ~7;
     float32x4_t vs = vdupq_n_f32(s);
     float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+#if defined(__clang__)
+#define PION_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define PION_NO_UNROLL
+#endif
     if (op == 0) {
-        for (; i < n8; i += 8) {
+        PION_NO_UNROLL for (; i < n8; i += 8) {
             acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i));
             acc1 = vfmaq_f32(acc1, vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4));
         }
         if (i < n4) { acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i)); i += 4; }
     }
-    else if (op == 1) { for (; i < n4; i += 4) vst1q_f32(pd + i, vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i))); }
-    else if (op == 2) { for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
-    else if (op == 3) { for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
-    else if (op == 4) { for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vs)); }
+    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i))); }
+    else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
+    else if (op == 3) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
+    else if (op == 4) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vs)); }
     else if (op == 5) {
-        for (; i < n8; i += 8) {
-            float32x4_t v0 = vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i));
-            float32x4_t v1 = vmulq_f32(vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4));
-            vst1q_f32(pd + i, v0);
-            vst1q_f32(pd + i + 4, v1);
-            acc0 = vfmaq_f32(acc0, v0, vld1q_f32(pb + i));
-            acc1 = vfmaq_f32(acc1, v1, vld1q_f32(pb + i + 4));
-        }
-        if (i < n4) {
+        PION_NO_UNROLL for (; i < n4; i += 4) {
             float32x4_t v = vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i));
             vst1q_f32(pd + i, v);
             acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
-            i += 4;
         }
     }
     else {
-        for (; i < n8; i += 8) {
-            float32x4_t v0 = vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i));
-            float32x4_t v1 = vfmaq_f32(vld1q_f32(pd + i + 4), vs, vld1q_f32(pa + i + 4));
-            vst1q_f32(pd + i, v0);
-            vst1q_f32(pd + i + 4, v1);
-            acc0 = vfmaq_f32(acc0, v0, vld1q_f32(pb + i));
-            acc1 = vfmaq_f32(acc1, v1, vld1q_f32(pb + i + 4));
-        }
-        if (i < n4) {
+        PION_NO_UNROLL for (; i < n4; i += 4) {
             float32x4_t v = vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i));
             vst1q_f32(pd + i, v);
             acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
-            i += 4;
         }
     }
+#undef PION_NO_UNROLL
     sum = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
     __m128 vs = _mm_set1_ps(s);

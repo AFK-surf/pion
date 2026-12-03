@@ -677,6 +677,102 @@ static void test_array_and_map(void) {
     pion_rc_dec(oarr_cp);
     assert(atomic_load(&g_drop_count) == 21);
 
+    /* pion_arr_extend: 8B POD, 4B compact, 1B compact, RC objects, flat RC struct,
+     * self-alias (dst == src), empty dst/src, and frozen dst adopting unfrozen src. */
+    {
+        /* 8B POD (Double/Int64) + empty src/dst + self-alias */
+        void *a8 = pion_arr_new(0, 0);
+        void *b8 = pion_arr_new(0, 0);
+        pion_arr_extend(a8, b8);
+        assert(pion_arr_len(a8) == 0);
+        for (int64_t i = 0; i < 10; i++) pion_arr_push(b8, i * 100);
+        pion_arr_extend(a8, b8); /* empty dst <- non-empty src */
+        assert(pion_arr_len(a8) == 10);
+        pion_arr_extend(a8, a8); /* self-alias causing realloc */
+        assert(pion_arr_len(a8) == 20);
+        for (int64_t i = 0; i < 20; i++) assert(pion_arr_get(a8, i) == (i % 10) * 100);
+        pion_rc_dec(a8);
+        pion_rc_dec(b8);
+
+        /* 4B compact (Int/Float) + self-alias */
+        void *a4 = pion_arr_new(2, 4);
+        void *b4 = pion_arr_new(0, 4);
+        pion_arr_push(a4, 11);
+        pion_arr_push(b4, 22);
+        pion_arr_push(b4, 33);
+        pion_arr_push(b4, 44);
+        pion_arr_extend(a4, b4);
+        pion_arr_extend(a4, a4);
+        assert(pion_arr_len(a4) == 8);
+        int64_t exp4[8] = { 11, 22, 33, 44, 11, 22, 33, 44 };
+        for (int64_t i = 0; i < 8; i++) assert(pion_arr_get(a4, i) == exp4[i]);
+        pion_rc_dec(a4);
+        pion_rc_dec(b4);
+
+        /* 1B compact (Byte/Bool) + self-alias */
+        void *a1 = pion_arr_new(1, 2);
+        void *b1 = pion_arr_new(1, 2);
+        pion_arr_push(a1, 7);
+        pion_arr_push(b1, 250);
+        pion_arr_push(b1, 1);
+        pion_arr_extend(a1, b1);
+        pion_arr_extend(a1, a1);
+        assert(pion_arr_len(a1) == 6);
+        int64_t exp1[6] = { 7, 250, 1, 7, 250, 1 };
+        for (int64_t i = 0; i < 6; i++) assert(pion_arr_get(a1, i) == exp1[i]);
+        pion_rc_dec(a1);
+        pion_rc_dec(b1);
+
+        /* 8B RC objects: retain, self-alias, and frozen dst adopting unfrozen src */
+        atomic_store(&g_drop_count, 0);
+        void *odst = pion_arr_new(0, 1);
+        void *osrc = pion_arr_new(0, 1);
+        for (int64_t i = 0; i < 5; i++) {
+            void *n = test_node_new(i, NULL);
+            pion_arr_push(osrc, (int64_t)(uintptr_t)n);
+            pion_rc_dec(n);
+        }
+        pion_rc_freeze(odst);
+        pion_arr_extend(odst, osrc);
+        assert(pion_arr_len(odst) == 5);
+        for (int64_t i = 0; i < 5; i++) {
+            void *el = (void *)(uintptr_t)pion_arr_get(odst, i);
+            assert((((PionHeader *)el) - 1)->owner_tid == 0u);
+        }
+        pion_arr_extend(odst, odst); /* self-alias on frozen RC array */
+        assert(pion_arr_len(odst) == 10);
+        pion_rc_dec(osrc);
+        assert(atomic_load(&g_drop_count) == 0);
+        pion_rc_dec(odst);
+        assert(atomic_load(&g_drop_count) == 5);
+
+        /* Flat inline RC struct (stride=16, elem_is_obj=mask 2: slot 0 int, slot 1 obj) */
+        atomic_store(&g_drop_count, 0);
+        void *fdst = pion_arr_new(0, 16 | (2 << 8));
+        void *fsrc = pion_arr_new(2, 16 | (2 << 8));
+        for (int64_t i = 0; i < 3; i++) {
+            int64_t *slot = (int64_t *)pion_arr_push_flat_grow(fsrc);
+            void *n = test_node_new(100 + i, NULL);
+            slot[0] = 100 + i;
+            slot[1] = (int64_t)(uintptr_t)n;
+            ((PionArray *)fsrc)->len++;
+        }
+        pion_rc_freeze(fdst);
+        pion_arr_extend(fdst, fsrc);
+        pion_arr_extend(fdst, fdst);
+        assert(pion_arr_len(fdst) == 6);
+        int64_t *fdata = ((PionArray *)fdst)->data;
+        for (int64_t i = 0; i < 6; i++) {
+            assert(fdata[i * 2] == 100 + (i % 3));
+            void *el = (void *)(uintptr_t)fdata[i * 2 + 1];
+            assert((((PionHeader *)el) - 1)->owner_tid == 0u);
+        }
+        pion_rc_dec(fsrc);
+        assert(atomic_load(&g_drop_count) == 0);
+        pion_rc_dec(fdst);
+        assert(atomic_load(&g_drop_count) == 3);
+    }
+
     /* Map (primitive + object values + growth + remove + copy) */
     atomic_store(&g_drop_count, 0);
     void *map = pion_map_new(1);

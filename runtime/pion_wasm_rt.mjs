@@ -2175,6 +2175,29 @@ export function createPionRuntime(options = {}) {
     return out;
   }
 
+  function pion_arr_extend(dst, src) {
+    const pd = pNum(dst);
+    const ps = pNum(src);
+    syncViews();
+    const slen = Number(dv.getBigInt64(ps, true));
+    if (slen <= 0) return;
+    const dlen = Number(dv.getBigInt64(pd, true));
+    const newLen = dlen + slen;
+    if (newLen > 2147483631) pion_panic_oob(BigInt(newLen), 2147483631n);
+    arrEnsure(pd, newLen);
+    syncViews();
+    const stride = dv.getInt32(pd + 20, true);
+    const elemIsObj = dv.getInt32(pd + 16, true);
+    const esz = stride || 8;
+    const ddp = Number(dv.getBigInt64(pd + 24, true));
+    const sdp = Number(dv.getBigInt64(ps + 24, true));
+    const destOff = ddp + dlen * esz;
+    u8.copyWithin(destOff, sdp, sdp + slen * esz);
+    arrRcAll(destOff, slen, elemIsObj, stride, true);
+    syncViews();
+    dv.setBigInt64(pd, BigInt(newLen), true);
+  }
+
   function pion_arr_truncate(a, newLen) {
     const p = pNum(a);
     syncViews();
@@ -3062,7 +3085,7 @@ export function createPionRuntime(options = {}) {
 
       // Array
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow,
-      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy,
+      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_extend,
       pion_arr_clear, pion_arr_truncate, pion_arr_reverse, pion_arr_join,
       pion_arr_sort_int, pion_arr_sort_str,
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
