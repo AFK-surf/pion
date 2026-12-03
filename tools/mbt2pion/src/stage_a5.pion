@@ -2066,6 +2066,45 @@ fn instrument_probes_for_file_with_safe(
       }
     }
 
+    // 1a. `<recv>.round()` -> `<recv>.mbt_round_probe()`
+    //     Routes `Double::round()` to `mbt_compat::double_round(x)` (MoonBit round-half-up
+    //     toward `+∞`, matching JS `Math.round`) while leaving non-`Double` receivers intact.
+    if t.kind == TokenKind::Dot && i + 3 < n &&
+    tokens[i + 1].raw == "round" &&
+    tokens[i + 2].kind == TokenKind::LParen &&
+    tokens[i + 3].kind == TokenKind::RParen {
+      let op_b = base_offset + tokens[i + 1].start_byte
+      let recv_start = find_receiver_start(tokens, i - 1)
+      if !safe_offsets.contains(op_b) && recv_start >= 0 && tokens[recv_start].start_byte >= covered_end && !is_non_expr_receiver(tokens, recv_start) {
+        let start_b = tokens[recv_start].start_byte
+        let end_b = tokens[i + 3].end_byte
+        let recv_expr = content.slice(start_b, tokens[i - 1].end_byte).trim()
+        sites.push(ProbeSite::{
+          probe_id: "",
+          file: file,
+          probe_kind: "mbt_round_probe",
+          start_byte: start_b,
+          end_byte: end_b,
+          op_byte: op_b,
+          line: tokens[i + 1].line,
+          col: tokens[i + 1].col,
+          lhs_expr: recv_expr,
+          rhs_expr: "",
+          assign_op: "",
+          slice_hi: "",
+          divisor_is_zero: false,
+          rhs_has_lit: false,
+          rhs_is_neg: false,
+          rhs_u64: 0UL,
+          rhs_overflow: false,
+        })
+        edits.push((start_b, end_b, recv_expr + ".mbt_round_probe()"))
+        covered_end = end_b
+        i = i + 4
+        continue
+      }
+    }
+
     // 1b. `<recv>.code_unit_at(<idx>)` -> `<recv>.mbt_code_unit_at_probe(<idx>)`
     //     Routes `String::code_unit_at(i)` to `mbt_compat::utf16_code_unit_at_u16(s, i)`
     //     while leaving non-`String` receivers (e.g. `Bytes`) intact.
@@ -3048,6 +3087,23 @@ fn rewrite_for_probe_hygienic(
     return None
   }
 
+  if site.probe_kind == "mbt_round_probe" {
+    if resolved_type == "Double" {
+      drift_ledger.push(DriftEntry::{
+        category: "double_round",
+        file: site.file,
+        line: site.line,
+        col: site.col,
+        expr: site.lhs_expr + ".round()",
+        resolution: "mbt_compat::double_round",
+        status: "resolved",
+        detail: "Double.round() routed to MoonBit round-half-up (ties toward +inf)",
+      })
+      return Some("mbt_compat::double_round(" + site.lhs_expr + ")")
+    }
+    return None
+  }
+
   if site.probe_kind == "mbt_idx_probe" {
     if resolved_type == "String" {
       drift_ledger.push(DriftEntry::{
@@ -3991,6 +4047,7 @@ pub fn has_probe_residual(content : String) -> Bool {
     if t.kind == TokenKind::Ident {
       let r = t.raw
       if r.starts_with("mbt_len_probe") ||
+      r.starts_with("mbt_round_probe") ||
       r.starts_with("mbt_code_unit_at_probe") ||
       r.starts_with("mbt_write_sub_probe") ||
       r.starts_with("mbt_idx_probe") ||
@@ -4167,13 +4224,19 @@ fn audit_undisposed_raw_tokens(
         }
       }
     } else if t.kind == TokenKind::Dot && i + 3 < n &&
-    (toks[i + 1].raw == "length" || toks[i + 1].raw == "to_string") &&
+    (toks[i + 1].raw == "length" || toks[i + 1].raw == "to_string" || toks[i + 1].raw == "round") &&
     toks[i + 2].kind == TokenKind::LParen &&
     toks[i + 3].kind == TokenKind::RParen {
       let op_b = base_offset + toks[i + 1].start_byte
       if !safe_offsets.contains(op_b) {
         let ln = if line_offset > 0 { line_offset } else { toks[i + 1].line }
-        let kind_s = if toks[i + 1].raw == "length" { "mbt_len_probe" } else { "mbt_show_probe" }
+        let kind_s = if toks[i + 1].raw == "length" {
+          "mbt_len_probe"
+        } else if toks[i + 1].raw == "round" {
+          "mbt_round_probe"
+        } else {
+          "mbt_show_probe"
+        }
         diags.push(diag_error(
           "MBT2PION_UNDISPOSED_PROBE_SITE",
           file,
