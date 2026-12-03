@@ -2133,4 +2133,266 @@ if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/
 fi
 echo "20. Legacy writable git checkout repair & symlink fail-closed guard under fetch --locked --offline -> OK"
 
+# 21. Monorepo diamond-dep root_pins convergence (workspace root + explicit member +
+#     cold symlinked PION_CACHE_DIR + aliased local dep isolation) and split-identity
+#     E_TYPE_MISMATCH source-listing fixit across check/build/test.
+MONO_WORK="$TMP_DIR/mono_work"
+MONO_GIT="$TMP_DIR/mono_pkgs.git"
+mkdir -p "$MONO_WORK/packages/proxy/src" "$MONO_WORK/packages/shadowsocks/src"
+cat > "$MONO_WORK/packages/proxy/pion.toml" <<'EOF'
+[package]
+name = "proxy"
+version = "0.1.0"
+EOF
+cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+pub struct Addr {
+  pub port : Int
+}
+
+pub fn make_addr(p : Int) -> Addr {
+  Addr::{ port: p }
+}
+
+pub fn addr_tag() -> Int { 10 }
+EOF
+cat > "$MONO_WORK/packages/shadowsocks/pion.toml" <<'EOF'
+[package]
+name = "shadowsocks"
+version = "0.1.0"
+
+[dependencies]
+proxy = { path = "../proxy" }
+EOF
+cat > "$MONO_WORK/packages/shadowsocks/src/lib.pion" <<'EOF'
+import "proxy"
+
+pub fn wrap(a : proxy::Addr) -> Int {
+  a.port + proxy::addr_tag()
+}
+EOF
+git -C "$MONO_WORK" init -q
+git -C "$MONO_WORK" config user.email "test@example.com"
+git -C "$MONO_WORK" config user.name "Test"
+git -C "$MONO_WORK" add .
+git -C "$MONO_WORK" commit -q -m "initial proxy v0.1.0 + shadowsocks v0.1.0"
+git -C "$MONO_WORK" tag proxy-v0.1.0
+git -C "$MONO_WORK" tag ss-v0.1.0
+REV_SS="$(git -C "$MONO_WORK" rev-parse HEAD)"
+
+cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+pub struct Addr {
+  pub port : Int
+}
+
+pub fn make_addr(p : Int) -> Addr {
+  Addr::{ port: p }
+}
+
+pub fn addr_tag() -> Int { 20 }
+EOF
+git -C "$MONO_WORK" add packages/proxy/src/lib.pion
+git -C "$MONO_WORK" commit -q -m "proxy v0.1.1"
+git -C "$MONO_WORK" tag proxy-v0.1.1
+REV_P1="$(git -C "$MONO_WORK" rev-parse HEAD)"
+
+cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+pub struct Addr {
+  pub port : Int
+}
+
+pub fn make_addr(p : Int) -> Addr {
+  Addr::{ port: p }
+}
+
+pub fn addr_tag() -> Int { 30 }
+EOF
+git -C "$MONO_WORK" add packages/proxy/src/lib.pion
+git -C "$MONO_WORK" commit -q -m "proxy v0.1.2"
+git -C "$MONO_WORK" tag proxy-v0.1.2
+REV_P2="$(git -C "$MONO_WORK" rev-parse HEAD)"
+
+git clone -q --bare "$MONO_WORK" "$MONO_GIT"
+REV_SS_12="$(printf '%s' "$REV_SS" | cut -c1-12)"
+REV_P1_12="$(printf '%s' "$REV_P1" | cut -c1-12)"
+REV_P2_12="$(printf '%s' "$REV_P2" | cut -c1-12)"
+
+# 21a. Workspace without [workspace.dependencies]: member A pins proxy-v0.1.1,
+#      member B depends on A (path) + shadowsocks@ss-v0.1.0 (which has path = "../proxy").
+WS_TERN="$TMP_DIR/ws_tern"
+mkdir -p "$WS_TERN/packages/tern_proxy/src" "$WS_TERN/packages/tern_daemon/src"
+cat > "$WS_TERN/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/tern_proxy", "packages/tern_daemon"]
+EOF
+cat > "$WS_TERN/packages/tern_proxy/pion.toml" <<EOF
+[package]
+name = "tern_proxy"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
+EOF
+cat > "$WS_TERN/packages/tern_proxy/src/lib.pion" <<'EOF'
+import "proxy"
+
+pub fn mk(p : Int) -> proxy::Addr {
+  proxy::make_addr(p)
+}
+EOF
+cat > "$WS_TERN/packages/tern_daemon/pion.toml" <<EOF
+[package]
+name = "tern_daemon"
+version = "0.1.0"
+
+[dependencies]
+tern_proxy = { path = "../tern_proxy" }
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+EOF
+cat > "$WS_TERN/packages/tern_daemon/src/main.pion" <<'EOF'
+import "tern_proxy"
+import "shadowsocks"
+
+pub fn run_val() -> Int {
+  shadowsocks::wrap(tern_proxy::mk(7))
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, "tern=" + run_val().to_string())
+  0
+}
+EOF
+cat > "$WS_TERN/packages/tern_daemon/src/daemon_test.pion" <<'EOF'
+test "monorepo diamond converges to proxy-v0.1.1" {
+  if run_val() != 27 {
+    panic("expected 27")
+  }
+}
+EOF
+
+# 21b. Brand-new cold cache behind a symlinked ancestor (tests drv_git_cache_root ancestor canon)
+mkdir -p "$TMP_DIR/sym_cas_real"
+ln -s "$TMP_DIR/sym_cas_real" "$TMP_DIR/sym_cas_link"
+COLD_SYM_CAS="$TMP_DIR/sym_cas_link/fresh_cold_cas"
+PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" check --json "$WS_TERN" | grep -q '"ok":true'
+PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" test "$WS_TERN" >/dev/null
+PION_CACHE_DIR="$COLD_SYM_CAS" "$PIONC" test "$WS_TERN/packages/tern_daemon" >/dev/null
+run_native_and_wasm "$WS_TERN/packages/tern_daemon" "tern=27" "tern_monorepo_diamond"
+
+# 21c. Conflicting member pins (proxy-v0.1.1 vs proxy-v0.1.2) -> fail-closed split,
+#      and E_TYPE_MISMATCH fixit lists both conflicting git sources without raw canon_id hash.
+WS_SPLIT="$TMP_DIR/ws_split"
+mkdir -p "$WS_SPLIT/packages/member_a/src" "$WS_SPLIT/packages/member_b/src" "$WS_SPLIT/packages/app/src"
+cat > "$WS_SPLIT/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/member_a", "packages/member_b", "packages/app"]
+EOF
+cat > "$WS_SPLIT/packages/member_a/pion.toml" <<EOF
+[package]
+name = "member_a"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
+EOF
+cat > "$WS_SPLIT/packages/member_a/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn mk_a(p : Int) -> proxy::Addr { proxy::make_addr(p) }
+EOF
+cat > "$WS_SPLIT/packages/member_b/pion.toml" <<EOF
+[package]
+name = "member_b"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
+EOF
+cat > "$WS_SPLIT/packages/member_b/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn tag_b() -> Int { proxy::addr_tag() }
+EOF
+cat > "$WS_SPLIT/packages/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+member_a = { path = "../member_a" }
+member_b = { path = "../member_b" }
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+EOF
+cat > "$WS_SPLIT/packages/app/src/main.pion" <<'EOF'
+import "member_a"
+import "member_b"
+import "shadowsocks"
+
+pub fn main() -> Int {
+  shadowsocks::wrap(member_a::mk_a(7)) + member_b::tag_b()
+}
+EOF
+
+check_split_diag() {
+  local label="$1"
+  local out="$2"
+  local rc="$3"
+  if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q '"E_TYPE_MISMATCH"'; then
+    echo "FAIL ($label): expected E_TYPE_MISMATCH, rc=$rc out=$out" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$out" | grep -q 'package `proxy` is loaded from multiple sources' || \
+     ! printf '%s' "$out" | grep -q "@$REV_P1_12 (subdir packages/proxy)" || \
+     ! printf '%s' "$out" | grep -q "@$REV_SS_12 (subdir packages/proxy)" || \
+     ! printf '%s' "$out" | grep -q "@$REV_P2_12 (subdir packages/proxy)"; then
+    echo "FAIL ($label): split-identity fixit missing conflicting git sources! out=$out" >&2
+    exit 1
+  fi
+}
+
+set +e
+SP_CHK_OUT="$("$PIONC" check --json "$WS_SPLIT" 2>&1)"
+SP_CHK_RC=$?
+SP_TST_OUT="$("$PIONC" test --json "$WS_SPLIT" 2>&1)"
+SP_TST_RC=$?
+SP_BLD_OUT="$("$PIONC" build -o "$TMP_DIR/ws_split_bin" "$WS_SPLIT/packages/app" 2>&1)"
+SP_BLD_RC=$?
+set -e
+check_split_diag "check" "$SP_CHK_OUT" "$SP_CHK_RC"
+check_split_diag "test" "$SP_TST_OUT" "$SP_TST_RC"
+check_split_diag "build" "$SP_BLD_OUT" "$SP_BLD_RC"
+
+# 21d. Explicitly aliased local path dep sharing declared name "proxy" must NOT
+#      clobber the unaliased root pin for "proxy".
+ALIAS_PIN="$TMP_DIR/alias_pin_ws"
+mkdir -p "$ALIAS_PIN/local_alt_proxy/src" "$ALIAS_PIN/app/src"
+cat > "$ALIAS_PIN/local_alt_proxy/pion.toml" <<'EOF'
+[package]
+name = "proxy"
+version = "0.1.0"
+EOF
+cat > "$ALIAS_PIN/local_alt_proxy/src/lib.pion" <<'EOF'
+pub fn alt_val() -> Int { 99 }
+EOF
+cat > "$ALIAS_PIN/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+alt_proxy = { package = "proxy", path = "../local_alt_proxy" }
+EOF
+cat > "$ALIAS_PIN/app/src/main.pion" <<'EOF'
+import "proxy"
+import "shadowsocks"
+import "alt_proxy"
+
+pub fn main(world : World) -> Int {
+  let v = shadowsocks::wrap(proxy::make_addr(5)) + alt_proxy::alt_val()
+  io_println(world, "alias_pin=" + v.to_string())
+  0
+}
+EOF
+run_native_and_wasm "$ALIAS_PIN/app" "alias_pin=124" "alias_pin_isolation"
+echo "21. Monorepo diamond root_pins convergence (cold symlink CAS, ws root/member, alias isolation) + split-identity E_TYPE_MISMATCH fixit -> OK"
+
 echo "PASS: wave_j4b_pkg_alias"
