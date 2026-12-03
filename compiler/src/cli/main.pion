@@ -2647,6 +2647,32 @@ fn drv_resolve_cc_driver(
 }
 
 ///|
+fn drv_resolve_ios_ver(world : World) -> String {
+  let ios_min_env = drv_env_str(world, "PION_IOS_DEPLOYMENT_TARGET")
+  if ios_min_env.length() > 0 {
+    ios_min_env
+  } else {
+    let iph_env = drv_env_str(world, "IPHONEOS_DEPLOYMENT_TARGET")
+    if iph_env.length() > 0 { iph_env } else { "16.0" }
+  }
+}
+
+///|
+fn drv_qbe_apple_ver(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+) -> String {
+  if qbe_target == "ios_arm64" || qbe_target == "ios_sim_arm64" {
+    drv_resolve_ios_ver(world)
+  } else if apple_tools.macos_ver.length() > 0 {
+    apple_tools.macos_ver
+  } else {
+    "15.0"
+  }
+}
+
+///|
 fn drv_target_cc_flags(
   world : World,
   qbe_target : String,
@@ -2667,13 +2693,7 @@ fn drv_target_cc_flags(
       flags.push(sysroot)
     }
   } else if qbe_target == "ios_arm64" {
-    let ios_min_env = drv_env_str(world, "PION_IOS_DEPLOYMENT_TARGET")
-    let ios_min = if ios_min_env.length() > 0 {
-      ios_min_env
-    } else {
-      let iph_env = drv_env_str(world, "IPHONEOS_DEPLOYMENT_TARGET")
-      if iph_env.length() > 0 { iph_env } else { "16.0" }
-    }
+    let ios_min = drv_resolve_ios_ver(world)
     flags.push("-arch")
     flags.push("arm64")
     flags.push("-miphoneos-version-min=" + ios_min)
@@ -2683,13 +2703,7 @@ fn drv_target_cc_flags(
       flags.push(sdk)
     }
   } else if qbe_target == "ios_sim_arm64" {
-    let ios_min_env = drv_env_str(world, "PION_IOS_DEPLOYMENT_TARGET")
-    let ios_min = if ios_min_env.length() > 0 {
-      ios_min_env
-    } else {
-      let iph_env = drv_env_str(world, "IPHONEOS_DEPLOYMENT_TARGET")
-      if iph_env.length() > 0 { iph_env } else { "16.0" }
-    }
+    let ios_min = drv_resolve_ios_ver(world)
     flags.push("-arch")
     flags.push("arm64")
     flags.push("-mios-simulator-version-min=" + ios_min)
@@ -4784,7 +4798,12 @@ fn drv_compute_compiler_fp(
     env_salt_raw
   }
   let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
-  let as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver)
+  let as_tag = if use_direct_obj && (qbe_target == "ios_arm64" || qbe_target == "ios_sim_arm64") {
+    "|iosver:" + drv_resolve_ios_ver(world)
+  } else {
+    let as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver)
+    "|as:" + drv_join_char(as_flags, ",")
+  }
   let macos_ver_tag = if qbe_target == "arm64_apple" {
     "|mver:" + drv_detect_macos_ver(world)
   } else {
@@ -4800,8 +4819,8 @@ fn drv_compute_compiler_fp(
   } else {
     ""
   }
-  let obj_pol = "|objpol:k1a-v6|as:" +
-    drv_join_char(as_flags, ",") +
+  let obj_pol = "|objpol:k1a-v6" +
+    as_tag +
     macos_ver_tag +
     no_dir_tag +
     (if drv_win_seh(world, qbe_target) { "|seh" } else { "" }) +
@@ -9857,7 +9876,7 @@ struct DrvWsBuilt {
 }
 
 ///|
-/// `qbe [--seh] -t <target> --obj|--obj-batch`, plus `--macos-ver` only for Mach-O.
+/// `qbe [--seh] -t <target> --obj|--obj-batch`, plus Apple platform version flag for Mach-O.
 fn drv_qbe_obj_argv(
   qbe_bin : String,
   qbe_target : String,
@@ -9877,14 +9896,24 @@ fn drv_qbe_obj_argv(
   if qbe_target == "arm64_apple" {
     argv.push("--macos-ver")
     argv.push(qbe_macos_ver)
+  } else if qbe_target == "ios_arm64" {
+    argv.push("--ios-ver")
+    argv.push(qbe_macos_ver)
+  } else if qbe_target == "ios_sim_arm64" {
+    argv.push("--ios-sim-ver")
+    argv.push(qbe_macos_ver)
   }
   argv
 }
 
 ///|
-/// QBE writes `.o`/`.obj` itself (Mach-O arm64, PE/COFF arm64_win, or ELF64 x86_64), skipping `as`.
+/// QBE writes `.o`/`.obj` itself (Mach-O arm64 macOS/iOS/iOS-sim, PE/COFF arm64_win, or ELF64 x86_64), skipping `as`.
 fn drv_direct_obj_target(world : World, qbe_target : String) -> Bool {
-  (qbe_target == "arm64_apple" || qbe_target == "arm64_win" || qbe_target == "amd64_sysv") &&
+  (qbe_target == "arm64_apple" ||
+  qbe_target == "ios_arm64" ||
+  qbe_target == "ios_sim_arm64" ||
+  qbe_target == "arm64_win" ||
+  qbe_target == "amd64_sysv") &&
   drv_env_str(world, "PION_NO_DIRECT_OBJ") != "1"
 }
 
@@ -15581,11 +15610,7 @@ fn drv_build_nodes_objects_entry(
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-    apple_tools.macos_ver
-  } else {
-    "15.0"
-  }
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
 
@@ -17157,11 +17182,7 @@ fn drv_build_targets_with_pin(
         }
         let root_pkg = built.root_pkg_name
         let apple_tools = drv_probe_apple_tools(world, qbe_target)
-        let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-          apple_tools.macos_ver
-        } else {
-          "15.0"
-        }
+        let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
         let ld_ver = drv_macos_ver_3part(qbe_macos_ver)
         let ws_link_key = if prof_mask != 0 {
           built.link_key + "|prof:" + prof_mask.to_string()
@@ -17252,11 +17273,7 @@ fn drv_build_targets_with_pin(
   let fp_pre = drv_prefix16(compiler_fp)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let link_opts = drv_link_opts_from_libs(cli_libs)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-    apple_tools.macos_ver
-  } else {
-    "15.0"
-  }
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let ld_ver = drv_macos_ver_3part(qbe_macos_ver)
   let single_cc_ver_cache : Map[String, String] = Map([])
@@ -19574,9 +19591,7 @@ fn drv_exec_test_jobs(
     direct_obj = drv_direct_obj_target(world, qbe_target)
     compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
     apple_tools = drv_probe_apple_tools(world, qbe_target)
-    if apple_tools.macos_ver.length() > 0 {
-      qbe_macos_ver = apple_tools.macos_ver
-    }
+    qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
     cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   }
   let file_hash_memo : Map[String, String] = Map([])
@@ -20831,11 +20846,7 @@ fn drv_build_needed_objects(
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-    apple_tools.macos_ver
-  } else {
-    "15.0"
-  }
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let keep_native_ssa = drv_keep_native_ssa(world)
@@ -22739,11 +22750,7 @@ fn drv_prepare_ws_tests_loaded(
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 {
-    apple_tools.macos_ver
-  } else {
-    "15.0"
-  }
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let tb_dir = cache_dir + "/testbin"
   let tm_dir = cache_dir + "/testmeta"
   let _ = fs_mkdir_p(world, tb_dir)
@@ -36076,7 +36083,7 @@ fn drv_prof_build_modes_obj(
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 { apple_tools.macos_ver } else { "15.0" }
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let stamp = drv_tmp_tag(world, obj_path)
   let ssa_tmp = obj_path + ".ssa." + stamp
@@ -37528,7 +37535,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     }
     let apple_tools = drv_probe_apple_tools(world, qbe_target)
     let direct_obj = drv_direct_obj_target(world, qbe_target)
-    let qbe_macos_ver = if apple_tools.macos_ver.length() > 0 { apple_tools.macos_ver } else { "15.0" }
+    let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
     let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
 
     let mut dep_objs : Array[String] = []

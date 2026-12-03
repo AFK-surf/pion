@@ -142,9 +142,133 @@ if [ "$DYN_OUT" != "static_or_dyn=142" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. macOS cross-target checks: amd64_apple --emit-obj + ios_sim_arm64
+# 4. Direct Mach-O emission for ios_arm64 / ios_sim_arm64 (zero assembler, all hosts)
+#    + macOS cross-target checks (amd64_apple --emit-obj + Xcode iOS/iOS-sim link)
 # ---------------------------------------------------------------------------
-echo "=== P29-A [4/4] Platform cross-target verification ==="
+echo "=== P29-A [4/4] Direct iOS Mach-O & platform cross-target verification ==="
+
+check_ios_macho() {
+  obj_path="$1"
+  exp_plat="$2"
+  exp_ver="$3"
+  python3 - "$obj_path" "$exp_plat" "$exp_ver" <<'PYEOF'
+import struct, sys
+path, exp_plat, exp_ver = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+parts = [int(x) for x in exp_ver.split('.')]
+while len(parts) < 3:
+    parts.append(0)
+exp_minos = (parts[0] << 16) | (parts[1] << 8) | parts[2]
+data = open(path, 'rb').read()
+magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack_from('<IIIIIIII', data, 0)
+assert magic == 0xfeedfacf, f"{path}: bad magic {magic:#x}"
+assert cputype == 0x0100000c, f"{path}: bad cputype {cputype:#x}"
+assert filetype == 1, f"{path}: bad filetype {filetype}"
+assert (flags & 0x2000) != 0, f"{path}: missing MH_SUBSECTIONS_VIA_SYMBOLS"
+off = 32
+found = False
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack_from('<II', data, off)
+    if cmd == 0x32:  # LC_BUILD_VERSION
+        plat, minos, sdk, ntools = struct.unpack_from('<IIII', data, off + 8)
+        assert plat == exp_plat, f"{path}: platform {plat} != {exp_plat}"
+        assert minos == exp_minos, f"{path}: minos {minos:#x} != {exp_minos:#x}"
+        assert sdk == 0, f"{path}: expected sdk=0 (n/a), got {sdk:#x}"
+        assert ntools == 0, f"{path}: expected ntools=0, got {ntools}"
+        found = True
+    off += cmdsize
+assert found, f"{path}: missing LC_BUILD_VERSION"
+PYEOF
+}
+
+# Verify single-file direct Mach-O emission for ios_arm64 and ios_sim_arm64 with
+# CC=/nonexistent-cc-must-not-run (proves zero external assembler / clang).
+IOS_O_16="$TMP_DIR/kernel_ios16.o"
+IOS_O_174="$TMP_DIR/kernel_ios174.o"
+IOSSIM_O_16="$TMP_DIR/kernel_iossim16.o"
+IOSSIM_O_1821="$TMP_DIR/kernel_iossim1821.o"
+
+env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_16" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOS_O_16" 2 16.0
+
+env -u IPHONEOS_DEPLOYMENT_TARGET \
+  PION_IOS_DEPLOYMENT_TARGET=17.4 \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$IOS_O_174" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOS_O_174" 2 17.4
+
+env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_16" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOSSIM_O_16" 7 16.0
+
+env -u PION_IOS_DEPLOYMENT_TARGET \
+  IPHONEOS_DEPLOYMENT_TARGET=18.2.1 \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion"
+check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
+
+# Malformed iOS deployment target MUST fail fast instead of silently writing 16.0.
+if env -u IPHONEOS_DEPLOYMENT_TARGET PION_IOS_DEPLOYMENT_TARGET=garbage \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$TMP_DIR/kernel_bad.o" "$TMP_DIR/kernel.pion" 2>/dev/null; then
+  echo "FAIL: malformed PION_IOS_DEPLOYMENT_TARGET=garbage unexpectedly succeeded" >&2
+  exit 1
+fi
+echo "  [direct Mach-O OK] ios_arm64 (16.0, 17.4) & ios_sim_arm64 (16.0, 18.2.1) with CC=/nonexistent + bad-ver rejected"
+
+# Verify multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch)
+# direct Mach-O emission for ios_arm64 with zero external assembler.
+IOS_WS="$TMP_DIR/ios_ws"
+mkdir -p "$IOS_WS/dep/src" "$IOS_WS/app/src"
+cat > "$IOS_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["dep", "app"]
+EOF
+cat > "$IOS_WS/dep/pion.toml" <<'EOF'
+[package]
+name = "ios_dep"
+version = "0.1.0"
+EOF
+cat > "$IOS_WS/dep/src/lib.pion" <<'EOF'
+pub fn helper(x : Int64) -> Int64 { x * 3L + 1L }
+EOF
+cat > "$IOS_WS/app/pion.toml" <<'EOF'
+[package]
+name = "ios_app"
+version = "0.1.0"
+
+[dependencies]
+ios_dep = { path = "../dep" }
+EOF
+cat > "$IOS_WS/app/src/lib.pion" <<'EOF'
+import "ios_dep"
+
+pub extern "C" fn ios_ws_calc(x : Int64) -> Int64 = "ios_ws_calc" {
+  ios_dep::helper(x) + 10L
+}
+EOF
+IOS_WS_LIB="$TMP_DIR/libios_ws.a"
+env -u IPHONEOS_DEPLOYMENT_TARGET \
+  PION_IOS_DEPLOYMENT_TARGET=17.4 \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --jobs 2 --emit-staticlib "$IOS_WS_LIB" "$IOS_WS/app"
+IOS_WS_EXT="$TMP_DIR/ios_ws_ext"
+mkdir -p "$IOS_WS_EXT"
+(cd "$IOS_WS_EXT" && ar x "$IOS_WS_LIB")
+IOS_WS_COUNT=0
+for o in "$IOS_WS_EXT"/*.o; do
+  [ -f "$o" ] || continue
+  check_ios_macho "$o" 2 17.4
+  IOS_WS_COUNT=$((IOS_WS_COUNT + 1))
+done
+if [ "$IOS_WS_COUNT" -lt 2 ]; then
+  echo "FAIL: expected >= 2 Mach-O members in $IOS_WS_LIB, got $IOS_WS_COUNT" >&2
+  exit 1
+fi
+echo "  [direct Mach-O ws OK] ios_arm64 --jobs 2 staticlib ($IOS_WS_COUNT members, platform=IOS minos=17.4)"
+
 if [ "$UNAME_S" = "Darwin" ]; then
   AMD64_O="$TMP_DIR/kernel_amd64_apple.o"
   PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target amd64_apple --emit-obj "$AMD64_O" "$TMP_DIR/kernel.pion"
@@ -158,7 +282,8 @@ if [ "$UNAME_S" = "Darwin" ]; then
   IOS_SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)
   if [ -n "$IOS_SIM_SDK" ] && [ -d "$IOS_SIM_SDK" ]; then
     IOS_LIB="$TMP_DIR/libdemo_iossim.a"
-    PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target ios_sim_arm64 --emit-staticlib "$IOS_LIB" "$PKG_DIR"
+    env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+      PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target ios_sim_arm64 --emit-staticlib "$IOS_LIB" "$PKG_DIR"
     IOS_LIPO=$(lipo -info "$IOS_LIB" 2>&1 || file "$IOS_LIB")
     echo "  ios_sim_arm64 --emit-staticlib -> $IOS_LIPO"
     printf '%s' "$IOS_LIPO" | grep -qi 'arm64' || {
@@ -168,7 +293,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
 
     IOS_RT_O="$TMP_DIR/pion_rt_iossim.o"
     xcrun --sdk iphonesimulator clang \
-      -target arm64-apple-ios15.0-simulator \
+      -target arm64-apple-ios16.0-simulator \
       -isysroot "$IOS_SIM_SDK" \
       -std=c11 -O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror \
       -c "$ROOT_DIR/runtime/pion_rt.c" -o "$IOS_RT_O"
@@ -178,11 +303,62 @@ if [ "$UNAME_S" = "Darwin" ]; then
       echo "FAIL: pion_rt.c ios_sim_arm64 did not produce Mach-O 64-bit object arm64" >&2
       exit 1
     }
+
+    # Link direct-emitted ios_sim_arm64 staticlib + pion_rt into a real iOS Simulator dylib
+    IOS_SIM_DYLIB="$TMP_DIR/libdemo_iossim.dylib"
+    IOS_SIM_LDERR="$TMP_DIR/iossim_ld.err"
+    xcrun --sdk iphonesimulator clang \
+      -arch arm64 -mios-simulator-version-min=16.0 -isysroot "$IOS_SIM_SDK" \
+      -dynamiclib -Wl,-all_load "$IOS_LIB" "$IOS_RT_O" -o "$IOS_SIM_DYLIB" 2>"$IOS_SIM_LDERR"
+    if grep -q 'ld: warning:' "$IOS_SIM_LDERR"; then
+      echo "FAIL: unexpected ld warning linking ios_sim_arm64 direct Mach-O:" >&2
+      cat "$IOS_SIM_LDERR" >&2
+      exit 1
+    fi
+    # Verify PION_NO_DIRECT_OBJ=1 fallback also works in the same CAS without colliding.
+    IOSSIM_FALLBACK_O="$TMP_DIR/kernel_iossim_nodir.o"
+    env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+      PION_NO_DIRECT_OBJ=1 PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+      "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_FALLBACK_O" "$TMP_DIR/kernel.pion"
+    check_ios_macho "$IOSSIM_FALLBACK_O" 7 16.0
+    echo "  [Xcode link OK] ios_sim_arm64 dylib ($(wc -c < "$IOS_SIM_DYLIB" | tr -d ' ') B, 0 ld warnings) + PION_NO_DIRECT_OBJ=1 fallback OK"
+  elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "FAIL: iOS Simulator SDK missing on macOS GitHub Actions runner" >&2
+    exit 1
   else
-    echo "  NOTE: iOS Simulator SDK not installed; skipping ios_sim_arm64 native cross-compile check"
+    echo "  NOTE: iOS Simulator SDK not installed; skipping ios_sim_arm64 Xcode link check"
+  fi
+
+  IOS_DEV_SDK=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
+  if [ -n "$IOS_DEV_SDK" ] && [ -d "$IOS_DEV_SDK" ]; then
+    IOS_DEV_LIB="$TMP_DIR/libdemo_iosdev.a"
+    env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+      PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target ios_arm64 --emit-staticlib "$IOS_DEV_LIB" "$PKG_DIR"
+    IOS_DEV_RT_O="$TMP_DIR/pion_rt_iosdev.o"
+    xcrun --sdk iphoneos clang \
+      -target arm64-apple-ios16.0 \
+      -isysroot "$IOS_DEV_SDK" \
+      -std=c11 -O2 -fno-asynchronous-unwind-tables -Wall -Wextra -Werror \
+      -c "$ROOT_DIR/runtime/pion_rt.c" -o "$IOS_DEV_RT_O"
+    IOS_DEV_DYLIB="$TMP_DIR/libdemo_iosdev.dylib"
+    IOS_DEV_LDERR="$TMP_DIR/iosdev_ld.err"
+    xcrun --sdk iphoneos clang \
+      -arch arm64 -miphoneos-version-min=16.0 -isysroot "$IOS_DEV_SDK" \
+      -dynamiclib -Wl,-all_load "$IOS_DEV_LIB" "$IOS_DEV_RT_O" -o "$IOS_DEV_DYLIB" 2>"$IOS_DEV_LDERR"
+    if grep -q 'ld: warning:' "$IOS_DEV_LDERR"; then
+      echo "FAIL: unexpected ld warning linking ios_arm64 direct Mach-O:" >&2
+      cat "$IOS_DEV_LDERR" >&2
+      exit 1
+    fi
+    echo "  [Xcode link OK] ios_arm64 dylib ($(wc -c < "$IOS_DEV_DYLIB" | tr -d ' ') B, 0 ld warnings)"
+  elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "FAIL: iOS Device SDK missing on macOS GitHub Actions runner" >&2
+    exit 1
+  else
+    echo "  NOTE: iOS Device SDK not installed; skipping ios_arm64 Xcode link check"
   fi
 else
-  echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple Mach-O / iOS Simulator cross-compile checks"
+  echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple amd64_apple / Xcode SDK link checks"
 fi
 
 echo "p29a_multi_target E2E: OK"

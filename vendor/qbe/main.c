@@ -43,30 +43,64 @@ static int objmode;
 static int objbatch;
 
 static uint32_t
-parse_macos_ver(const char *s)
+parse_apple_ver(const char *s, uint32_t def_maj, int strict, const char *flag)
 {
-	uint32_t maj = 15, min = 0, pat = 0;
+	uint32_t maj = def_maj, min = 0, pat = 0;
 	unsigned long v;
 	char *end;
 
-	if (!s || !*s)
-		return (15u << 16);
+	if (!s || !*s) {
+		if (strict) {
+			fprintf(stderr, "invalid version for %s: empty\n", flag);
+			exit(1);
+		}
+		return (def_maj << 16);
+	}
+	if (strict && !isdigit((unsigned char)*s)) {
+		fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+		exit(1);
+	}
 	v = strtoul(s, &end, 10);
 	if (end != s) {
+		if (strict && v > 0xfffful) {
+			fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+			exit(1);
+		}
 		maj = (uint32_t)(v & 0xffffu);
 		if (*end == '.') {
-			s = end + 1;
-			v = strtoul(s, &end, 10);
-			if (end != s) {
+			const char *p = end + 1;
+			if (strict && !isdigit((unsigned char)*p)) {
+				fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+				exit(1);
+			}
+			v = strtoul(p, &end, 10);
+			if (end != p) {
+				if (strict && v > 0xfful) {
+					fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+					exit(1);
+				}
 				min = (uint32_t)(v & 0xffu);
 				if (*end == '.') {
-					s = end + 1;
-					v = strtoul(s, &end, 10);
-					if (end != s)
+					const char *q = end + 1;
+					if (strict && !isdigit((unsigned char)*q)) {
+						fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+						exit(1);
+					}
+					v = strtoul(q, &end, 10);
+					if (end != q) {
+						if (strict && v > 0xfful) {
+							fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+							exit(1);
+						}
 						pat = (uint32_t)(v & 0xffu);
+					}
 				}
 			}
 		}
+	}
+	if (strict && *end != '\0') {
+		fprintf(stderr, "invalid version for %s: '%s'\n", flag, s);
+		exit(1);
 	}
 	return (maj << 16) | (min << 8) | pat;
 }
@@ -734,6 +768,8 @@ usage(FILE *hf, char *prog)
 	fprintf(hf, "\t%-18s batch emit .o pairs <in.ssa> <out.o>...\n", "--obj-batch");
 	fprintf(hf, "\t%-18s amd64_win / arm64_win: Microsoft unwind info (.seh_* / .pdata+.xdata)\n", "--seh");
 	fprintf(hf, "\t%-18s macOS platform version (e.g. 15.0)\n", "--macos-ver <ver>");
+	fprintf(hf, "\t%-18s iOS device platform version (e.g. 16.0)\n", "--ios-ver <ver>");
+	fprintf(hf, "\t%-18s iOS simulator platform version (e.g. 16.0)\n", "--ios-sim-ver <ver>");
 	fprintf(hf, "\t%-18s generate for a target among:\n", "-t <target>");
 	fprintf(hf, "\t%-18s ", "");
 	for (t=tlist, sep=""; *t; t++, sep=", ") {
@@ -769,14 +805,15 @@ main(int ac, char *av[])
 	Target **t;
 	FILE *inf;
 	char *f, *outpath, *arg;
-	uint32_t macos_ver;
+	uint32_t macho_platform, macho_ver;
 	int i, nfiles;
 	char **files;
 
 	T = Deftgt;
 	outf = stdout;
 	outpath = 0;
-	macos_ver = (15u << 16);
+	macho_platform = MACHO_PLATFORM_MACOS;
+	macho_ver = (15u << 16);
 	{
 		const char *sj = getenv("PION_QBE_STRICT_JNZ");
 		if (sj && strcmp(sj, "1") == 0)
@@ -806,9 +843,31 @@ main(int ac, char *av[])
 				usage(stderr, av[0]);
 				exit(1);
 			}
-			macos_ver = parse_macos_ver(av[++i]);
+			macho_platform = MACHO_PLATFORM_MACOS;
+			macho_ver = parse_apple_ver(av[++i], 15u, 0, "--macos-ver");
 		} else if (strncmp(arg, "--macos-ver=", 12) == 0) {
-			macos_ver = parse_macos_ver(arg + 12);
+			macho_platform = MACHO_PLATFORM_MACOS;
+			macho_ver = parse_apple_ver(arg + 12, 15u, 0, "--macos-ver");
+		} else if (strcmp(arg, "--ios-ver") == 0) {
+			if (i + 1 >= ac) {
+				usage(stderr, av[0]);
+				exit(1);
+			}
+			macho_platform = MACHO_PLATFORM_IOS;
+			macho_ver = parse_apple_ver(av[++i], 16u, 1, "--ios-ver");
+		} else if (strncmp(arg, "--ios-ver=", 10) == 0) {
+			macho_platform = MACHO_PLATFORM_IOS;
+			macho_ver = parse_apple_ver(arg + 10, 16u, 1, "--ios-ver");
+		} else if (strcmp(arg, "--ios-sim-ver") == 0) {
+			if (i + 1 >= ac) {
+				usage(stderr, av[0]);
+				exit(1);
+			}
+			macho_platform = MACHO_PLATFORM_IOSSIM;
+			macho_ver = parse_apple_ver(av[++i], 16u, 1, "--ios-sim-ver");
+		} else if (strncmp(arg, "--ios-sim-ver=", 14) == 0) {
+			macho_platform = MACHO_PLATFORM_IOSSIM;
+			macho_ver = parse_apple_ver(arg + 14, 16u, 1, "--ios-sim-ver");
 		} else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
 			usage(stdout, av[0]);
 			exit(0);
@@ -899,7 +958,7 @@ main(int ac, char *av[])
 			util_reset();
 			if (!dbg) {
 				if (is_arm64_macho)
-					arm64_macho_begin(macos_ver);
+					arm64_macho_begin(macho_platform, macho_ver);
 				else if (is_arm64_coff)
 					arm64_coff_begin();
 				else
@@ -932,7 +991,7 @@ main(int ac, char *av[])
 
 	if (objmode && !dbg) {
 		if (is_arm64_macho)
-			arm64_macho_begin(macos_ver);
+			arm64_macho_begin(macho_platform, macho_ver);
 		else if (is_arm64_coff)
 			arm64_coff_begin();
 		else

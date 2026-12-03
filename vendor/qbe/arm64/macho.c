@@ -48,8 +48,6 @@
 #define LC_SEGMENT_64          0x00000019u
 #define LC_BUILD_VERSION       0x00000032u
 
-#define PLATFORM_MACOS         1u
-
 #define S_REGULAR                  0x00000000u
 #define S_ZEROFILL                 0x00000001u
 #define S_4BYTE_LITERALS           0x00000003u
@@ -257,7 +255,8 @@ enum {
 };
 
 typedef struct {
-	uint32_t macos_ver;
+	uint32_t macho_platform;
+	uint32_t minos_ver;
 	int layout_only;
 	int is_coff;
 	int cur_text_sec;     /* SEC_TEXT for Mach-O; per-fn COMDAT section for COFF */
@@ -3184,10 +3183,12 @@ macho_free_state(void)
 }
 
 void
-arm64_macho_begin(uint32_t macos_ver)
+arm64_macho_begin(uint32_t platform, uint32_t minos_ver)
 {
 	memset(&M, 0, sizeof M);
-	M.macos_ver = macos_ver ? macos_ver : (15u << 16);
+	M.macho_platform = platform ? platform : MACHO_PLATFORM_MACOS;
+	M.minos_ver = minos_ver ? minos_ver
+		: ((M.macho_platform == MACHO_PLATFORM_MACOS ? 15u : 16u) << 16);
 	M.is_coff = 0;
 	M.cur_text_sec = SEC_TEXT;
 	M.coff_rdata_sec = -1;
@@ -3392,9 +3393,9 @@ arm64_macho_finish(FILE *outf)
 	memset(&bv, 0, sizeof bv);
 	bv.cmd = LC_BUILD_VERSION;
 	bv.cmdsize = bv_cmd_size;
-	bv.platform = PLATFORM_MACOS;
-	bv.minos = M.macos_ver;
-	bv.sdk = M.macos_ver;
+	bv.platform = M.macho_platform;
+	bv.minos = M.minos_ver;
+	bv.sdk = (M.macho_platform == MACHO_PLATFORM_MACOS) ? M.minos_ver : 0u;
 	bv.ntools = 0;
 	buf_put(&out, &bv, sizeof bv);
 
