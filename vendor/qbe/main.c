@@ -115,6 +115,8 @@ data(Dat *d)
 			arm64_macho_dat(d);
 		else if (strcmp(T.name, "arm64_win") == 0)
 			arm64_coff_dat(d);
+		else if (strcmp(T.name, "arm64") == 0)
+			arm64_elf_dat(d);
 		else
 			amd64_elf_dat(d);
 		if (d->type == DEnd)
@@ -736,6 +738,8 @@ func(Fn *fn)
 				arm64_macho_fn(fn);
 			else if (strcmp(T.name, "arm64_win") == 0)
 				arm64_coff_fn(fn);
+			else if (strcmp(T.name, "arm64") == 0)
+				arm64_elf_fn(fn);
 			else
 				amd64_elf_fn(fn);
 		} else {
@@ -764,7 +768,7 @@ usage(FILE *hf, char *prog)
 	fprintf(hf, "%s [OPTIONS] {file.ssa, -}\n", prog);
 	fprintf(hf, "\t%-18s prints this help\n", "-h");
 	fprintf(hf, "\t%-18s output to file\n", "-o file");
-	fprintf(hf, "\t%-18s emit .o directly (arm64_apple Mach-O / arm64_win COFF / amd64_sysv ELF64)\n", "--obj");
+	fprintf(hf, "\t%-18s emit .o directly (arm64_apple Mach-O / arm64_win COFF / arm64 & amd64_sysv ELF64)\n", "--obj");
 	fprintf(hf, "\t%-18s batch emit .o pairs <in.ssa> <out.o>...\n", "--obj-batch");
 	fprintf(hf, "\t%-18s amd64_win / arm64_win: Microsoft unwind info (.seh_* / .pdata+.xdata)\n", "--seh");
 	fprintf(hf, "\t%-18s macOS platform version (e.g. 15.0)\n", "--macos-ver <ver>");
@@ -924,10 +928,11 @@ main(int ac, char *av[])
 
 	int is_arm64_macho = (strcmp(T.name, "arm64_apple") == 0);
 	int is_arm64_coff = (strcmp(T.name, "arm64_win") == 0);
+	int is_arm64_elf = (strcmp(T.name, "arm64") == 0);
 	int is_amd64_elf = (strcmp(T.name, "amd64_sysv") == 0);
 
-	if (objmode && !is_arm64_macho && !is_arm64_coff && !is_amd64_elf) {
-		fprintf(stderr, "--obj is only supported for targets arm64_apple, arm64_win and amd64_sysv\n");
+	if (objmode && !is_arm64_macho && !is_arm64_coff && !is_arm64_elf && !is_amd64_elf) {
+		fprintf(stderr, "--obj is only supported for targets arm64_apple, arm64_win, arm64 and amd64_sysv\n");
 		exit(1);
 	}
 
@@ -961,6 +966,8 @@ main(int ac, char *av[])
 					arm64_macho_begin(macho_platform, macho_ver);
 				else if (is_arm64_coff)
 					arm64_coff_begin();
+				else if (is_arm64_elf)
+					arm64_elf_begin();
 				else
 					amd64_elf_begin();
 			}
@@ -971,6 +978,8 @@ main(int ac, char *av[])
 					arm64_macho_finish(outf);
 				else if (is_arm64_coff)
 					arm64_coff_finish(outf);
+				else if (is_arm64_elf)
+					arm64_elf_finish(outf);
 				else
 					amd64_elf_finish(outf);
 			}
@@ -994,6 +1003,8 @@ main(int ac, char *av[])
 			arm64_macho_begin(macho_platform, macho_ver);
 		else if (is_arm64_coff)
 			arm64_coff_begin();
+		else if (is_arm64_elf)
+			arm64_elf_begin();
 		else
 			amd64_elf_begin();
 	}
@@ -1024,6 +1035,8 @@ main(int ac, char *av[])
 				arm64_macho_finish(outf);
 			else if (is_arm64_coff)
 				arm64_coff_finish(outf);
+			else if (is_arm64_elf)
+				arm64_elf_finish(outf);
 			else
 				amd64_elf_finish(outf);
 		} else

@@ -218,7 +218,7 @@ if [ "$UNAME_M" = "x86_64" ]; then
 elif [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
   LINUX_TARGET="arm64"
   LINUX_ARCH_LABEL="aarch64"
-  USE_DIRECT_OBJ=0
+  USE_DIRECT_OBJ=1
   EXPECTED_OBJ_FILE="ELF 64-bit LSB relocatable, ARM aarch64"
   EXPECTED_SQRT_INSN="fsqrt"
 elif [ "$UNAME_M" = "riscv64" ]; then
@@ -325,9 +325,9 @@ fi
 # The KV load client is plain C: build it while `as` is still reachable.
 "$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
 
-# On x86_64 (`amd64_sysv`), every object file comes straight from `qbe --obj` (ELF64):
-# a failing `as` first on PATH proves no step assembles text. On aarch64/riscv64,
-# QBE emits text assembly and `cc -c` assembles it.
+# On x86_64 (`amd64_sysv`) and aarch64 (`arm64`), every object file comes straight from
+# `qbe --obj` (ELF64): a failing `as` first on PATH proves no step assembles text. On
+# riscv64, QBE emits text assembly and `cc -c` assembles it.
 ORIG_PATH="$PATH"
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
   mkdir -p "$TMP_DIR/noas"
@@ -447,19 +447,35 @@ mkdir -p "$PION_CACHE_DIR"
 unset PION_TARGET || true
 
 # Self-hosting Stage 3 & Stage 4 on Linux -> verify bit-for-bit fixed-point!
-# Note: on x86_64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
-# When booting from an older seed on aarch64, pass PION_TARGET="$LINUX_TARGET" for Stage 3
-# so Stage 3 emits the right target even if the seed predates uname auto-detection; Stage 4
-# runs with PION_TARGET unset to prove pionc_linux_s3 auto-detects its own host arch!
-T_S3_0="$(now_ms)"
+# Note: on x86_64/aarch64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
+# Probe whether the bootstrap seed already supports direct-obj on this target: if booting from an
+# older seed on aarch64, allow ORIG_PATH for Stage 3 transition only (and allow Stage 5 if Stage 3/4
+# .o differ); once the seed is refreshed, Stage 3 automatically enforces the zero-`as` trap too.
+SEED_NEEDS_TRANSITION=0
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
+  printf 'pub fn main(world : World) -> Int { 0 }\n' > "$TMP_DIR/probe_direct.pion"
+  if ! PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_CACHE_DIR="$TMP_DIR/cas_probe_direct" \
+      "$PIONC" build -o "$TMP_DIR/probe_direct_bin" "$TMP_DIR/probe_direct.pion" >"$TMP_DIR/probe_direct.log" 2>&1; then
+    if [ "$LINUX_TARGET" = "arm64" ] && grep -q 'FAIL: as invoked' "$TMP_DIR/probe_direct.log"; then
+      SEED_NEEDS_TRANSITION=1
+      echo "NOTE: bootstrap seed invoked as on ${LINUX_TARGET}; allowing ORIG_PATH for Stage 3 transition only"
+    else
+      echo "FAIL: bootstrap seed failed zero-as direct-obj probe on ${LINUX_TARGET}:" >&2
+      cat "$TMP_DIR/probe_direct.log" >&2
+      exit 1
+    fi
+  fi
+fi
+
+T_S3_0="$(now_ms)"
+if [ "$USE_DIRECT_OBJ" -eq 1 ] && [ "$SEED_NEEDS_TRANSITION" -eq 0 ]; then
   (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
     compiler/src/cli/main.pion)
 else
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
+  (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
@@ -480,10 +496,15 @@ S4_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s4" | tr -d ' ')"
 echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
 
 "$TMP_DIR/pionc_linux_s4" --version
+# The objects the two stages really compiled and linked (each in its own fresh CAS).
+stage_obj_sha() {
+  (cd "$TMP_DIR/cas_linux_s$1/obj" && for O in *.o; do sha256sum < "$O"; done | sort)
+}
 FP_A=3
 FP_B=4
-if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa"; then
-  echo "Stage 3 (seed) != Stage 4 (new codegen); running Stage 5 (pionc_linux_s4 -> pionc_linux_s5) to verify Stage 4 == Stage 5 fixed-point"
+if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa" \
+   || { [ "$SEED_NEEDS_TRANSITION" -eq 1 ] && [ "$(stage_obj_sha 3)" != "$(stage_obj_sha 4)" ]; }; then
+  echo "Stage 3 (seed) != Stage 4 (new codegen/obj); running Stage 5 (pionc_linux_s4 -> pionc_linux_s5) to verify Stage 4 == Stage 5 fixed-point"
   T_S5_0="$(now_ms)"
   (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s5" "$TMP_DIR/pionc_linux_s4" build \
     --emit-ssa "$TMP_DIR/linux_stage5.ssa" \
@@ -498,10 +519,6 @@ if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa"; then
 fi
 sha256sum "$TMP_DIR/linux_stage${FP_A}.ssa" "$TMP_DIR/linux_stage${FP_B}.ssa"
 cmp "$TMP_DIR/linux_stage${FP_A}.ssa" "$TMP_DIR/linux_stage${FP_B}.ssa"
-# The objects the two stages really compiled and linked (each in its own fresh CAS).
-stage_obj_sha() {
-  (cd "$TMP_DIR/cas_linux_s$1/obj" && for O in *.o; do sha256sum < "$O"; done | sort)
-}
 FP_OBJ_A="$(stage_obj_sha "$FP_A")"
 FP_OBJ_B="$(stage_obj_sha "$FP_B")"
 echo "Stage ${FP_A} / Stage ${FP_B} .o: $(printf '%s' "$FP_OBJ_A" | tr -s ' \n-' ' ') / $(printf '%s' "$FP_OBJ_B" | tr -s ' \n-' ' ')"
