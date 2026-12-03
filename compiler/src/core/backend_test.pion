@@ -19893,6 +19893,56 @@ test "wave_aa1_wasm_opt_unit_checks" {
     "single-unit fallback must match full disambiguation rename for function $dup",
   )
 
+  // 1a-ext. Bloom fast-path + tight lexer edge cases: escaped quotes (`\"`, `\\"`),
+  //         EOF comments without newline, trailing `\` at EOF, and `.` / `$` in QBE symbols.
+  let u_str_comment =
+    "data $s_msg = { b \"escaped \\\"$helper_a\\\" and slash \\\\\", b 0 }\n" +
+    "export function w $use_str() {\n@start\n  %p =l copy $s_msg\n  ret 0\n}\n" +
+    "# eof comment mentioning $helper_a without newline"
+  let no_col_str = wasm_disambiguate_unit_locals([u1, u_str_comment])
+  assert_eq(no_col_str[0], u1)
+  assert_eq(no_col_str[1], u_str_comment)
+  // After an even-backslash closing quote (`\\"`), a real `$helper_a` reference MUST collide & rename!
+  let u_after_slash_quote =
+    "data $s_msg2 = { b \"end\\\\\", l $helper_a }\n" +
+    "export function w $use_str2() {\n@start\n  ret 0\n}\n"
+  let col_after_sq = wasm_disambiguate_unit_locals([u1, u_after_slash_quote])
+  assert_true(
+    col_after_sq[0].contains("function w $helper_a__u0_1("),
+    "real $helper_a after even-backslash closing quote must trigger collision rename",
+  )
+  assert_eq(col_after_sq[1], u_after_slash_quote)
+  // QBE ident chars `.` and `$` inside local names must be matched atomically, and quoted `$` untouched
+  let u_dot_a =
+    "data $d.dot$1 = { b \"keep $d.dot$1 \\\\\\\"$d.dot$1\", b 0 }\n" +
+    "export function l $get_dot_a() {\n@start\n  ret $d.dot$1\n}\n"
+  let u_dot_b =
+    "data $d.dot$1 = { b \"b\", b 0 }\n" +
+    "export function l $get_dot_b() {\n@start\n  ret $d.dot$1\n}\n"
+  let col_dot = wasm_disambiguate_unit_locals([u_dot_a, u_dot_b])
+  assert_eq(col_dot[0], u_dot_a)
+  assert_true(col_dot[1].contains("data $d.dot$1__u1_1 ="), "dotted/dollar local must rename atomically")
+  assert_true(col_dot[1].contains("ret $d.dot$1__u1_1"), "dotted/dollar reference must rename atomically")
+  // Unclosed string with trailing `\` right at EOF must never OOB (both no-collision fast path
+  // and collision rename path through `wasm_rename_ssa_syms`).
+  let u_eof_esc = "data $s_eof = { b \"unclosed\\"
+  let eof_res = wasm_disambiguate_unit_locals([u1, u_eof_esc])
+  assert_eq(eof_res.length(), 2)
+  assert_eq(eof_res[0], u1)
+  assert_eq(eof_res[1], u_eof_esc)
+  let u_eof_esc_col =
+    "function w $helper_a(w %x) {\n@start\n  ret %x\n}\n" +
+    "export function w $call_eof(w %x) {\n@start\n  %r =w call $helper_a(w %x)\n  ret %r\n}\n" +
+    "data $s_eof = { b \"unclosed\\"
+  let eof_col_res = wasm_disambiguate_unit_locals([u1, u_eof_esc_col])
+  assert_eq(eof_col_res[0], u1)
+  assert_eq(
+    eof_col_res[1],
+    "function w $helper_a__u1_1(w %x) {\n@start\n  ret %x\n}\n" +
+    "export function w $call_eof(w %x) {\n@start\n  %r =w call $helper_a__u1_1(w %x)\n  ret %r\n}\n" +
+    "data $s_eof = { b \"unclosed\\",
+  )
+
   // 1b. Outlined helper must not hijack an external host import named $__pion_ol_1
   let ssa_ol_host =
     #|function l $__pion_ol_0(l %a) {
