@@ -279,3 +279,85 @@ test "stage A: @dep.val.field chain, Ref.val = rhs propagation, and arr.map(fn_v
   assert_true(str_has(out, "mbt_compat::MbtJson::Array(xs.map(transform))"), "xs.map(transform) must infer Array[MbtJson] and wrap as MbtJson::array: " + out)
   assert_true(!str_has(out, "mbt_compat::MbtJson::array(fxs.map(transform))") && !str_has(out, "mbt_compat::MbtJson::Array(fxs.map(transform))"), "FixedArray::map must not be mis-inferred as Array and wrapped in MbtJson::array: " + out)
 }
+
+test "stage A: Json array literal with nested ..if/match/var/empty spreads" {
+  let src = SourceFile::{
+    rel_path: "json_array_spread.mbt",
+    content: "fn obj(pairs : Array[(String, Json)]) -> Json {\n" +
+    "  let m : Map[String, Json] = {}\n" +
+    "  for p in pairs { m[p.0] = p.1 }\n" +
+    "  Json::object(m)\n" +
+    "}\n\n" +
+    "pub fn build(offers_three : Bool, extra : Bool, label : String, xs : Array[Json]) -> Json {\n" +
+    "  obj([\n" +
+    "    (\"items\", [\n" +
+    "      obj([(\"kind\", Json::string(\"alpha\"))]),\n" +
+    "      ..if offers_three {\n" +
+    "        [\n" +
+    "          obj([(\"kind\", Json::string(\"beta\"))]),\n" +
+    "          obj([(\"kind\", Json::string(\"gamma\"))]),\n" +
+    "        ]\n" +
+    "      } else {\n" +
+    "        []\n" +
+    "      },\n" +
+    "    ]),\n" +
+    "    (\"nested\", [\n" +
+    "      1,\n" +
+    "      label,\n" +
+    "      ..if offers_three {\n" +
+    "        [\n" +
+    "          2,\n" +
+    "          ..if extra { [3, label] } else { [] },\n" +
+    "        ]\n" +
+    "      } else {\n" +
+    "        []\n" +
+    "      },\n" +
+    "      ..xs,\n" +
+    "      ..(if extra { [true] } else { [] }),\n" +
+    "    ]),\n" +
+    "    (\"emptyOnly\", [\n" +
+    "      ..if offers_three { [] } else { [] },\n" +
+    "    ]),\n" +
+    "    (\"explicitArray\", Json::array([\n" +
+    "      label,\n" +
+    "      ..if offers_three { [1, label] } else { [] },\n" +
+    "    ])),\n" +
+    "    (\"objLit\", {\n" +
+    "      \"items\": [1, ..if offers_three { [2] } else { [] }],\n" +
+    "    }),\n" +
+    "  ])\n" +
+    "}\n",
+    is_test: false,
+  }
+  let res = transpile_package_ex([src], empty_api_map(), default_recipes(), [], [], [], [], default_options(), [], false, noop_check)
+  let dmsg = if res.diagnostics.length() > 0 { res.diagnostics[0].code + ": " + res.diagnostics[0].message } else { "" }
+  assert_true(res.blockers == 0, "json_array_spread blockers=" + res.blockers.to_string() + " " + dmsg)
+  let out = res.files[0].content
+  assert_true(!str_has(out, "..if"), "no raw ..if spread may remain in lowered Pion:\n" + out)
+  assert_true(!str_has(out, "..xs"), "no raw ..xs spread may remain in lowered Pion:\n" + out)
+  assert_true(!str_has(out, "..("), "no raw ..( spread may remain in lowered Pion:\n" + out)
+  assert_true(str_has(out, "mbt_compat::MbtJson::Array(({ let __mbt_sp_"), "Json array literal with spread must lower to MbtJson::Array(({ let __mbt_sp_... })): \n" + out)
+  assert_true(str_has(out, ": Array[mbt_compat::MbtJson] = if offers_three"), "if spread under Json array must bind typed temp Array[mbt_compat::MbtJson]:\n" + out)
+  assert_true(str_has(out, "mbt_compat::MbtJson::String(label)"), "local String var inside Json array spread must wrap as MbtJson::String:\n" + out)
+  assert_true(str_has(out, "mbt_compat::MbtJson::True"), "Bool literal inside parenthesized if spread must wrap as MbtJson::True:\n" + out)
+}
+
+test "stage A: spread skips typed Array temp when leading paren/bracket/brace has postfix suffix" {
+  let src = SourceFile::{
+    rel_path: "spread_postfix_suffix.mbt",
+    content: "pub fn run(c : Bool) -> Array[Int] {\n" +
+    "  let a : Array[Int] = [0, ..(if c { [1, 2] } else { [] }).iter()]\n" +
+    "  let b : Array[Int] = [0, ..[3, 4].iter()]\n" +
+    "  let d : Array[Int] = [0, ..((if c { [5] } else { [] }))]\n" +
+    "  [..a, ..b, ..d]\n" +
+    "}\n",
+    is_test: false,
+  }
+  let res = transpile_package_ex([src], empty_api_map(), default_recipes(), [], [], [], [], default_options(), [], false, noop_check)
+  let dmsg = if res.diagnostics.length() > 0 { res.diagnostics[0].code + ": " + res.diagnostics[0].message } else { "" }
+  assert_true(res.blockers == 0, "spread_postfix_suffix blockers=" + res.blockers.to_string() + " " + dmsg)
+  let out = res.files[0].content
+  assert_true(!str_has(out, ": Array[Int] = (if c { [1, 2] } else { [] }).iter()") && !str_has(out, ": Array[Int] = mbt_compat::arr_iter"), "postfix .iter() on parenthesized if must not bind : Array[Int] temp:\n" + out)
+  assert_true(!str_has(out, ": Array[Int] = [3, 4].iter()"), "postfix .iter() on array literal must not bind : Array[Int] temp:\n" + out)
+  assert_true(str_has(out, ": Array[Int] = ((if c { [5] } else { [] }))"), "fully-wrapped double-parenthesized if must still bind : Array[Int] temp:\n" + out)
+}
