@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end verification for cross-thread closure deep-freeze (PION_FLAG_CLO_FREEZE):
+# End-to-end verification for unified cross-thread deep-freeze (PION_FLAG_DROP_MASK / PION_FLAG_DROP_OPS):
 #   1. Struct -> closure -> nested closure -> struct -> dynamic String across 2 hops of spawn
 #   2. Non-literal spawn(sc, move worker_fn) capturing dynamic struct+String and re-sending
 #   3. Closure inside Enum sent over Channel, invoked on worker, captured struct re-sent
@@ -12,6 +12,10 @@
 #  10. `StrView` captured in generic closure + module-level dynamic `StrView` const (underlying owner frozen)
 #  11. `BytesView` captured in direct/move closure + generic closure + module-level dynamic `BytesView` const
 #  12. Transitive generic forwarding (`relay` -> `submit` -> `enqueue` & generic method forwarder) with NO direct call
+#  13. Mutating an object field on a frozen struct inside `Mutex::with_lock` (adopt-if-frozen on SAssign EField)
+#  14. Cross-thread deep-freeze of `Map[Int, Inner]` (`vmap`, PION_FLAG_DROP_OPS) inside `Mutex`
+#  15. Cross-thread deep-freeze of `dyn Label` (RC struct + scalar Int impl) via closure & `Mutex`
+#  16. Cross-thread deep-freeze of a 64-capture closure (PION_FLAG_DROP_OPS `$pion_ops_slots_x_*`) over `Channel`
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -35,6 +39,26 @@ cat > "$TMP_DIR/main.pion" <<'EOF'
 struct Inner {
   tag : String
   data : String
+}
+
+struct MutBox {
+  mut cur : Inner
+}
+
+trait Label {
+  label(self : Self) -> String
+}
+
+impl Label for Inner {
+  fn label(self : Inner) -> String {
+    self.tag + ":" + self.data
+  }
+}
+
+impl Label for Int {
+  fn label(self : Int) -> String {
+    "int:" + self.to_string()
+  }
 }
 
 struct Routes {
@@ -529,6 +553,179 @@ fn main(w : World) -> Unit {
     panic("t12b bad: " + r12b.to_string())
   }
 
+  // 13. Mutating an object field on a frozen struct moved into a worker thread (adopt-if-frozen)
+  let b13 = MutBox::{ cur: Inner::{ tag: "init", data: "0" } }
+  let ch13 : Channel[Inner] = Channel::new(4)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let box13 = move b13
+      box13.cur = Inner::{ tag: "w13_" + (7 + 8).to_string(), data: "d13_" + (9 + 10).to_string() }
+      let _ = ch13.send(box13.cur)
+    })
+  })
+  match ch13.try_recv() {
+    Ok(Some(v)) =>
+      if v.tag != "w13_15" || v.data != "d13_19" {
+        panic("t13 bad: " + v.tag + "/" + v.data)
+      }
+    _ => panic("t13 empty")
+  }
+
+  // 14. Cross-thread deep-freeze of Map[Int, Inner] (vmap, PION_FLAG_DROP_OPS)
+  let vm14 : Map[Int, Inner] = Map::new()
+  vm14.set(1, Inner::{ tag: "vm1_" + (1 + 2).to_string(), data: "a" })
+  vm14.set(2, Inner::{ tag: "vm2_" + (3 + 4).to_string(), data: "b" })
+  let m14 : Mutex[Map[Int, Inner]] = Mutex::new(vm14)
+  let ch14 : Channel[String] = Channel::new(4)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      m14.with_lock(fn(m : Map[Int, Inner]) -> Unit {
+        let s1 = match m.get(1) { Some(v) => v.tag, None => "" }
+        let s2 = match m.get(2) { Some(v) => v.tag, None => "" }
+        m.set(3, Inner::{ tag: "vm3_" + (5 + 6).to_string(), data: "c" })
+        let _ = ch14.send(s1 + "+" + s2)
+      })
+    })
+  })
+  match ch14.try_recv() {
+    Ok(Some(s)) =>
+      if s != "vm1_3+vm2_7" {
+        panic("t14 worker bad: " + s)
+      }
+    _ => panic("t14 empty")
+  }
+  let got14 = m14.with_lock(fn(m : Map[Int, Inner]) -> String {
+    match m.get(3) { Some(v) => v.tag, None => "" }
+  })
+  if got14 != "vm3_11" {
+    panic("t14 main bad: " + got14)
+  }
+
+  // 15. Cross-thread deep-freeze of `dyn Label` (RC struct + scalar Int impl)
+  let d15_obj : dyn Label = Inner::{ tag: "dyn_" + (10 + 5).to_string(), data: "ok" }
+  let d15_int : dyn Label = 99
+  let f15 : () -> String = fn() -> String {
+    d15_obj.label() + "|" + d15_int.label()
+  }
+  let ch15 : Channel[String] = Channel::new(4)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let cb = move f15
+      let _ = ch15.send(cb())
+    })
+  })
+  match ch15.try_recv() {
+    Ok(Some(s)) =>
+      if s != "dyn_15:ok|int:99" {
+        panic("t15 bad: " + s)
+      }
+    _ => panic("t15 empty")
+  }
+
+  // 16. Cross-thread deep-freeze of a 64-capture closure (PION_FLAG_DROP_OPS)
+  let c01 = "s01_" + (1 + 0).to_string()
+  let c02 = "s02_" + (1 + 1).to_string()
+  let c03 = "s03_" + (1 + 2).to_string()
+  let c04 = "s04_" + (1 + 3).to_string()
+  let c05 = "s05_" + (1 + 4).to_string()
+  let c06 = "s06_" + (1 + 5).to_string()
+  let c07 = "s07_" + (1 + 6).to_string()
+  let c08 = "s08_" + (1 + 7).to_string()
+  let c09 = "s09_" + (1 + 8).to_string()
+  let c10 = "s10_" + (1 + 9).to_string()
+  let c11s = "s11_" + (1 + 10).to_string()
+  let c12 = "s12_" + (1 + 11).to_string()
+  let c13 = "s13_" + (1 + 12).to_string()
+  let c14 = "s14_" + (1 + 13).to_string()
+  let c15 = "s15_" + (1 + 14).to_string()
+  let c16 = "s16_" + (1 + 15).to_string()
+  let c17 = "s17_" + (1 + 16).to_string()
+  let c18 = "s18_" + (1 + 17).to_string()
+  let c19 = "s19_" + (1 + 18).to_string()
+  let c20 = "s20_" + (1 + 19).to_string()
+  let c21 = "s21_" + (1 + 20).to_string()
+  let c22 = "s22_" + (1 + 21).to_string()
+  let c23 = "s23_" + (1 + 22).to_string()
+  let c24 = "s24_" + (1 + 23).to_string()
+  let c25 = "s25_" + (1 + 24).to_string()
+  let c26 = "s26_" + (1 + 25).to_string()
+  let c27 = "s27_" + (1 + 26).to_string()
+  let c28 = "s28_" + (1 + 27).to_string()
+  let c29 = "s29_" + (1 + 28).to_string()
+  let c30 = "s30_" + (1 + 29).to_string()
+  let c31 = "s31_" + (1 + 30).to_string()
+  let c32 = "s32_" + (1 + 31).to_string()
+  let c33 = "s33_" + (1 + 32).to_string()
+  let c34 = "s34_" + (1 + 33).to_string()
+  let c35 = "s35_" + (1 + 34).to_string()
+  let c36 = "s36_" + (1 + 35).to_string()
+  let c37 = "s37_" + (1 + 36).to_string()
+  let c38 = "s38_" + (1 + 37).to_string()
+  let c39 = "s39_" + (1 + 38).to_string()
+  let c40 = "s40_" + (1 + 39).to_string()
+  let c41 = "s41_" + (1 + 40).to_string()
+  let c42 = "s42_" + (1 + 41).to_string()
+  let c43 = "s43_" + (1 + 42).to_string()
+  let c44 = "s44_" + (1 + 43).to_string()
+  let c45 = "s45_" + (1 + 44).to_string()
+  let c46 = "s46_" + (1 + 45).to_string()
+  let c47 = "s47_" + (1 + 46).to_string()
+  let c48 = "s48_" + (1 + 47).to_string()
+  let c49 = "s49_" + (1 + 48).to_string()
+  let c50 = "s50_" + (1 + 49).to_string()
+  let c51 = "s51_" + (1 + 50).to_string()
+  let c52 = "s52_" + (1 + 51).to_string()
+  let c53 = "s53_" + (1 + 52).to_string()
+  let c54 = "s54_" + (1 + 53).to_string()
+  let c55 = "s55_" + (1 + 54).to_string()
+  let c56 = "s56_" + (1 + 55).to_string()
+  let c57 = "s57_" + (1 + 56).to_string()
+  let c58 = "s58_" + (1 + 57).to_string()
+  let c59 = "s59_" + (1 + 58).to_string()
+  let c60 = "s60_" + (1 + 59).to_string()
+  let c61 = "s61_" + (1 + 60).to_string()
+  let c62 = "s62_" + (1 + 61).to_string()
+  let c63 = "s63_" + (1 + 62).to_string()
+  let c64 = "s64_" + (1 + 63).to_string()
+  let big64 : () -> Int = fn() -> Int {
+    c01.length() + c02.length() + c03.length() + c04.length() +
+    c05.length() + c06.length() + c07.length() + c08.length() +
+    c09.length() + c10.length() + c11s.length() + c12.length() +
+    c13.length() + c14.length() + c15.length() + c16.length() +
+    c17.length() + c18.length() + c19.length() + c20.length() +
+    c21.length() + c22.length() + c23.length() + c24.length() +
+    c25.length() + c26.length() + c27.length() + c28.length() +
+    c29.length() + c30.length() + c31.length() + c32.length() +
+    c33.length() + c34.length() + c35.length() + c36.length() +
+    c37.length() + c38.length() + c39.length() + c40.length() +
+    c41.length() + c42.length() + c43.length() + c44.length() +
+    c45.length() + c46.length() + c47.length() + c48.length() +
+    c49.length() + c50.length() + c51.length() + c52.length() +
+    c53.length() + c54.length() + c55.length() + c56.length() +
+    c57.length() + c58.length() + c59.length() + c60.length() +
+    c61.length() + c62.length() + c63.length() + c64.length()
+  }
+  let ch16_in : Channel[() -> Int] = Channel::new(2)
+  let ch16_out : Channel[Int] = Channel::new(2)
+  let _ = ch16_in.send(move big64)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      match (move ch16_in).recv() {
+        Some(f) => {
+          let _ = ch16_out.send(f())
+        }
+        None => ()
+      }
+    })
+  })
+  match ch16_out.try_recv() {
+    Ok(Some(tot)) =>
+      if tot != 9 * 5 + 55 * 6 {
+        panic("t16 bad: " + tot.to_string())
+      }
+    _ => panic("t16 empty")
+  }
+
   io_println(w, "P141_CLOSURE_DEEP_FREEZE_PASS")
 }
 EOF
@@ -547,4 +744,4 @@ if [ "$OUT_REL" != "P141_CLOSURE_DEEP_FREEZE_PASS" ]; then
   exit 1
 fi
 
-echo "PASS: p141_closure_deep_freeze (dev + release, 12/12 cross-thread closure scenarios)"
+echo "PASS: p141_closure_deep_freeze (dev + release, 16/16 cross-thread closure scenarios)"

@@ -714,15 +714,22 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
         pion_prof_on_reserved_add(total);
 #endif
     }
+    uint16_t extra_flags = (uint16_t)(type_tag & (PION_FLAG_DROP_MASK | PION_FLAG_DROP_OPS));
+    uint16_t raw_tag = (uint16_t)(type_tag & 0xFFu);
     hdr->owner_tid = mt ? pion_cur_tid_mt() : 1u;
     hdr->local_rc = 1;
     atomic_init(&hdr->shared_rc, 0);
-    hdr->type_tag = type_tag;
-    hdr->flags = flags;
+    hdr->type_tag = raw_tag;
+    hdr->flags = (uint16_t)(flags | extra_flags);
     hdr->drop_fn = drop_fn;
 #ifdef PION_PROF
+    void *prof_df = (extra_flags & PION_FLAG_DROP_MASK)
+        ? NULL
+        : ((extra_flags & PION_FLAG_DROP_OPS) && drop_fn
+            ? (void *)((const PionTypeOps *)(const void *)drop_fn)->drop
+            : (void *)drop_fn);
     pion_prof_on_alloc((void *)(hdr + 1), payload_size, prof_alloc_bytes,
-                       type_tag, (void *)drop_fn, prof_is_large);
+                       raw_tag, prof_df, prof_is_large);
 #endif
     return (void *)(hdr + 1);
 }
@@ -745,15 +752,22 @@ static inline void *pion_alloc_raw_fast(uint32_t payload_size, uint16_t type_tag
             g_main_slab.chunk_cur = cur + slot_sz;
             hdr = (PionHeader *)cur;
         }
+        uint16_t extra_flags = (uint16_t)(type_tag & (PION_FLAG_DROP_MASK | PION_FLAG_DROP_OPS));
+        uint16_t raw_tag = (uint16_t)(type_tag & 0xFFu);
         hdr->owner_tid = 1u;
         hdr->local_rc = 1;
         atomic_init(&hdr->shared_rc, 0);
-        hdr->type_tag = type_tag;
-        hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT));
+        hdr->type_tag = raw_tag;
+        hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | extra_flags);
         hdr->drop_fn = drop_fn;
 #ifdef PION_PROF
+        void *prof_df = (extra_flags & PION_FLAG_DROP_MASK)
+            ? NULL
+            : ((extra_flags & PION_FLAG_DROP_OPS) && drop_fn
+                ? (void *)((const PionTypeOps *)(const void *)drop_fn)->drop
+                : (void *)drop_fn);
         pion_prof_on_alloc((void *)(hdr + 1), payload_size, (size_t)pion_slab_sizes[cls],
-                           type_tag, (void *)drop_fn, 0);
+                           raw_tag, prof_df, 0);
 #endif
         return (void *)(hdr + 1);
     }
@@ -850,6 +864,7 @@ static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj) {
         g_map_hint.map = NULL;
     }
     PionDropFn drop = hdr->drop_fn;
+    uint16_t dflags = hdr->flags;
     PionDropTLS *td = NULL;
     uint32_t d = 0u;
     if (drop) {
@@ -860,7 +875,14 @@ static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj) {
             return;
         }
         td->depth = d + 1u;
-        drop(obj);
+        if (__builtin_expect((dflags & PION_FLAG_DROP_MASK) != 0, 1)) {
+            pion_rc_dec_mask(obj, (uint64_t)(uintptr_t)drop);
+        } else if (__builtin_expect((dflags & PION_FLAG_DROP_OPS) != 0, 0)) {
+            PionDropFn dfn = ((const PionTypeOps *)(const void *)drop)->drop;
+            if (dfn) dfn(obj);
+        } else {
+            drop(obj);
+        }
         td->depth = d;
     }
 #ifdef PION_PROF
@@ -869,7 +891,7 @@ static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj) {
         size_t prof_bytes = 0;
         int prof_large = 1;
 #if PION_USE_SLAB
-        uint16_t prof_flags = hdr->flags;
+        uint16_t prof_flags = dflags;
         if ((prof_flags & PION_FLAG_SLAB) != 0) {
             uint32_t pcls = (uint32_t)((prof_flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
             prof_bytes = (size_t)pion_slab_sizes[pcls];
@@ -880,8 +902,13 @@ static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj) {
             prof_large = 0;
         }
 #endif
+        void *prof_df = (dflags & PION_FLAG_DROP_MASK)
+            ? NULL
+            : ((dflags & PION_FLAG_DROP_OPS) && drop
+                ? (void *)((const PionTypeOps *)(const void *)drop)->drop
+                : (void *)drop);
         pion_prof_on_rc_destroy(prof_tag);
-        pion_prof_on_retire(obj, prof_bytes, prof_tag, (void *)drop, prof_large);
+        pion_prof_on_retire(obj, prof_bytes, prof_tag, prof_df, prof_large);
     }
 #endif
 #if PION_USE_SLAB
@@ -1088,6 +1115,16 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*f
     }
 }
 
+static PION_NOINLINE PION_MINSIZE void pion_slots_foreach(void *base, uint64_t mask, PionDropFn fn) {
+    void **slots = (void **)base;
+    while (mask) {
+        unsigned idx = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1u;
+        void *child = slots[idx];
+        if (child) fn(child);
+    }
+}
+
 PION_NOINLINE void pion_rc_freeze(void *obj) {
     if (!obj) return;
     PionHeader *hdr = pion_hdr(obj);
@@ -1112,13 +1149,19 @@ PION_NOINLINE void pion_rc_freeze(void *obj) {
     } else {
         atomic_fetch_add_explicit(&hdr->shared_rc, rc, memory_order_relaxed);
     }
-    hdr->flags |= PION_FLAG_FROZEN;
+    uint16_t flags = (uint16_t)(hdr->flags | PION_FLAG_FROZEN);
+    hdr->flags = flags;
     hdr->owner_tid = 0;
     if (hdr->type_tag == PION_TAG_MAP) {
         pion_map_foreach_obj((PionMap *)obj, pion_rc_freeze);
     } else if (hdr->type_tag == PION_TAG_ARRAY) {
         pion_arr_foreach_obj((PionArray *)obj, pion_rc_freeze);
-    } else if (hdr->flags & PION_FLAG_CLO_FREEZE) {
+    } else if ((flags & PION_FLAG_DROP_MASK) && hdr->drop_fn) {
+        pion_slots_foreach(obj, (uint64_t)(uintptr_t)hdr->drop_fn, pion_rc_freeze);
+    } else if ((flags & PION_FLAG_DROP_OPS) && hdr->drop_fn) {
+        PionDropFn fz = ((const PionTypeOps *)(const void *)hdr->drop_fn)->freeze;
+        if (fz) fz(obj);
+    } else if (flags & PION_FLAG_CLO_FREEZE) {
         ((PionDropFn *)obj)[1](obj);
     }
 }
@@ -1129,12 +1172,18 @@ PION_MINSIZE void pion_rc_immortalize(void *obj) {
     if (hdr->flags & PION_FLAG_IMMORTAL) return;
     hdr->owner_tid = 0;
     hdr->local_rc = 0;
-    hdr->flags |= (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL);
+    uint16_t flags = (uint16_t)(hdr->flags | PION_FLAG_FROZEN | PION_FLAG_IMMORTAL);
+    hdr->flags = flags;
     if (hdr->type_tag == PION_TAG_ARRAY) {
         pion_arr_foreach_obj((PionArray *)obj, pion_rc_immortalize);
     } else if (hdr->type_tag == PION_TAG_MAP) {
         pion_map_foreach_obj((PionMap *)obj, pion_rc_immortalize);
-    } else if (hdr->flags & PION_FLAG_CLO_FREEZE) {
+    } else if ((flags & PION_FLAG_DROP_MASK) && hdr->drop_fn) {
+        pion_slots_foreach(obj, (uint64_t)(uintptr_t)hdr->drop_fn, pion_rc_immortalize);
+    } else if ((flags & PION_FLAG_DROP_OPS) && hdr->drop_fn) {
+        PionDropFn fz = ((const PionTypeOps *)(const void *)hdr->drop_fn)->freeze;
+        if (fz) fz(obj);
+    } else if (flags & PION_FLAG_CLO_FREEZE) {
         ((PionDropFn *)obj)[1](obj);
     }
 }

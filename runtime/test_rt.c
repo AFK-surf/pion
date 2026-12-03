@@ -5521,6 +5521,56 @@ static void test_closure_freeze_and_immortalize(void) {
     iclo[2] = NULL;
     atomic_store_explicit(&test_clo_hdr(iclo)->shared_rc, 1u, memory_order_relaxed);
     pion_rc_dec(iclo);
+
+    /* 4. PION_FLAG_DROP_MASK (0x1000): unified recursive drop, freeze, and immortalize
+     *    through raw 64-bit slot bitmasks in hdr->drop_fn (zero per-type helpers). */
+    void *leaf_s = pion_str_from_cstr("mask_leaf", 9);
+    void **inner = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)2u); /* slot 1 */
+    inner[0] = (void *)(uintptr_t)42;
+    inner[1] = leaf_s;
+    void **outer = (void **)pion_alloc_uninit(32, (uint16_t)(PION_TAG_CLOSURE | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)0xAu); /* slots 1 & 3 (slot 3 = NULL) */
+    outer[0] = (void *)(uintptr_t)0xBEEF;
+    outer[1] = inner;
+    outer[2] = (void *)(uintptr_t)99;
+    outer[3] = NULL;
+    assert(test_clo_hdr(outer)->type_tag == PION_TAG_CLOSURE);
+    assert((test_clo_hdr(outer)->flags & PION_FLAG_DROP_MASK) != 0);
+    assert(test_clo_hdr(inner)->owner_tid != 0 && test_clo_hdr(leaf_s)->owner_tid != 0);
+    pion_rc_freeze(outer);
+    assert(test_clo_hdr(outer)->owner_tid == 0);
+    assert(test_clo_hdr(inner)->owner_tid == 0);
+    assert(test_clo_hdr(leaf_s)->owner_tid == 0);
+    /* Self-referential cycle under DROP_MASK terminates immediately without infinite recursion. */
+    void **cyc = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                            (PionDropFn)(uintptr_t)1u);
+    cyc[0] = cyc;
+    cyc[1] = NULL;
+    pion_rc_freeze(cyc);
+    assert(test_clo_hdr(cyc)->owner_tid == 0);
+    cyc[0] = NULL;
+    pion_rc_dec(cyc);
+    /* Drop outer cascades through inner -> leaf_s cleanly. */
+    pion_rc_dec(outer);
+
+    /* 5. PION_FLAG_DROP_OPS (0x2000): custom PionTypeOps { drop, freeze } dispatch. */
+    static const PionTypeOps custom_ops = { test_clo_freeze_drop, test_clo_freeze_hook };
+    g_test_clo_freeze_calls = 0;
+    void *oc = pion_str_from_cstr("ops_child", 9);
+    void **opso = (void **)pion_alloc_uninit(32, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+                                             (PionDropFn)(const void *)&custom_ops);
+    opso[0] = NULL;
+    opso[1] = NULL;
+    opso[2] = oc;
+    opso[3] = opso;
+    assert(test_clo_hdr(opso)->type_tag == PION_TAG_STRUCT);
+    assert((test_clo_hdr(opso)->flags & PION_FLAG_DROP_OPS) != 0);
+    pion_rc_freeze(opso);
+    assert(g_test_clo_freeze_calls == 1);
+    assert(test_clo_hdr(opso)->owner_tid == 0);
+    assert(test_clo_hdr(oc)->owner_tid == 0);
+    pion_rc_dec(opso);
 }
 
 int main(int argc, char **argv) {

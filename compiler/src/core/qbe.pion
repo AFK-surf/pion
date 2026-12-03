@@ -238,6 +238,10 @@ pub struct QbeGen {
   slot_drop_specs : Array[Array[Int]]
   /// Full canonical slot-set key (`qbe_slots_canonical_key`) -> emitted suffix.
   slot_drop_seen : Map[String, String]
+  /// Native `>= 63`-slot `$pion_ops_slots_<suffix>` descriptors (`PION_FLAG_DROP_OPS`).
+  slot_ops_keys : Array[String]
+  slot_ops_specs : Array[Array[Int]]
+  slot_ops_seen : Map[String, Bool]
   fn_wrappers : Array[QbeFnWrapper]
   fn_wrapper_seen : Map[String, Bool]
   fn_val_hdr_seen : Map[String, Bool]
@@ -2429,9 +2433,6 @@ fn qbe_scan_expr_canon_unsafe(
       acc.shadowed_locals = base_shad
     }
     EClosure(ps, rty, body, _) => {
-      if !g.target_wasm {
-        acc.local_unsafe = true
-      }
       let outer_prim = acc.prim_arrs
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       acc.fresh_arrs = Map([])
@@ -5674,10 +5675,25 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
     sb.write_string("    %ni =l add %i, 1\n    storel %ni, %i_sl\n    jmp @loop\n@free_buf\n")
   }
   sb.write_string("    call $pion_ptr_free(l %buf)\n@done\n    ret\n}\n\n")
+  if !g.target_wasm && v_is_obj {
+    sb.write_string("function $pion_vmap_freeze_" + m + "(l %m) {\n@start\n")
+    sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
+    sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n    %slots =l add %buf, %cap\n    %i_sl =l alloc8 8\n    storel 0, %i_sl\n    jmp @loop\n@loop\n")
+    sb.write_string("    %i =l loadl %i_sl\n    %lt =w csltl %i, %cap\n    jnz %lt, @step, @done\n@step\n")
+    sb.write_string("    %ctp =l add %buf, %i\n    %ct =w loadub %ctp\n    jnz %ct, @fzv, @next\n@fzv\n")
+    qbe_vmap_idx_mul(sb, "%soff", "%i", lay.slot_bytes)
+    sb.write_string("    %sp =l add %slots, %soff\n    %vp =l add %sp, " + lay.v_off.to_string() + "\n    %vv =l loadl %vp\n    call $pion_rc_freeze(l %vv)\n@next\n")
+    sb.write_string("    %ni =l add %i, 1\n    storel %ni, %i_sl\n    jmp @loop\n@done\n    ret\n}\n\n")
+    sb.write_string("data $pion_vmap_ops_" + m + " = align 8 { l $pion_vmap_drop_" + m + ", l $pion_vmap_freeze_" + m + " }\n\n")
+  }
 
   // 2. new(init_cap)
   sb.write_string("function l $pion_vmap_new_" + m + "(l %init_cap) {\n@start\n")
-  sb.write_string("    %m =l call $pion_alloc_uninit(w 24, w 4, l $pion_vmap_drop_" + m + ")\n")
+  if !g.target_wasm && v_is_obj {
+    sb.write_string("    %m =l call $pion_alloc_uninit(w 24, w 8196, l $pion_vmap_ops_" + m + ")\n")
+  } else {
+    sb.write_string("    %m =l call $pion_alloc_uninit(w 24, w 4, l $pion_vmap_drop_" + m + ")\n")
+  }
   sb.write_string("    storel 0, %m\n    %p8 =l add %m, 8\n    storel 0, %p8\n    %p16 =l add %m, 16\n    storel 0, %p16\n")
   sb.write_string("    %pos =w csgtl %init_cap, 0\n    jnz %pos, @prealloc, @done\n@prealloc\n")
   sb.write_string("    %t4 =l shl %init_cap, 2\n    %t3 =l div %t4, 3\n    %need =l add %t3, 1\n    %c_sl =l alloc8 8\n    storel 16, %c_sl\n    jmp @cloop\n@cloop\n")
@@ -6757,9 +6773,6 @@ fn qbe_ty_has_sync_or_container(
       include_read_arr ||
       qbe_ty_has_sync_or_container(g, e, depth + 1, include_read_arr)
     TFn(ps, ret) => {
-      if !g.target_wasm {
-        return true
-      }
       let mut i = 0
       while i < ps.length() {
         if qbe_ty_has_sync_or_container(g, ps[i], depth + 1, include_read_arr) {
@@ -6932,9 +6945,6 @@ fn qbe_type_expr_has_sync_or_container(
       false
     }
     TyFn(ps, ret, _) => {
-      if !g.target_wasm {
-        return true
-      }
       let mut i = 0
       while i < ps.length() {
         if qbe_type_expr_has_sync_or_container(g, ps[i], depth + 1, include_read_arr) {
@@ -7223,7 +7233,6 @@ fn qbe_expr_has_sync_or_container(
       false
     }
     EClosure(_, _, body, _) =>
-      !g.target_wasm ||
       qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
   }
 }
@@ -28644,6 +28653,9 @@ fn qbe_new_for_target_name(
     slot_drop_keys: [],
     slot_drop_specs: [],
     slot_drop_seen: Map([]),
+    slot_ops_keys: [],
+    slot_ops_specs: [],
+    slot_ops_seen: Map([]),
     fn_wrappers: [],
     fn_wrapper_seen: Map([]),
     fn_val_hdr_seen: Map([]),
@@ -29456,6 +29468,200 @@ fn qbe_slot_drop_suffix(sorted : Array[Int], key : String, idx : Int) -> String 
   } else {
     "w_" + idx.to_string()
   }
+}
+
+///|
+struct QbeDropArg {
+  tag_flags : Int
+  drop_val : String
+}
+
+///|
+fn qbe_slots_to_mask_if_63(slots : Array[Int]) -> Option[Int64] {
+  let mut mask = 0L
+  let mut i = 0
+  while i < slots.length() {
+    let s = slots[i]
+    if s < 0 || s >= 63 {
+      return None
+    }
+    mask = mask | (1L << s)
+    i = i + 1
+  }
+  Some(mask)
+}
+
+///|
+fn qbe_register_slot_ops(g : QbeGen, slots : Array[Int]) -> String {
+  let sorted = qbe_sort_unique_slots(slots)
+  if sorted.length() == 0 {
+    return "0"
+  }
+  let _ = qbe_register_slot_drop(g, sorted)
+  let key = qbe_slots_canonical_key(sorted)
+  let suffix = match g.slot_drop_seen.get(key) {
+    Some(s) => s
+    None => key
+  }
+  if !g.slot_ops_seen.contains(suffix) {
+    g.slot_ops_seen.set(suffix, true)
+    g.slot_ops_keys.push(suffix)
+    g.slot_ops_specs.push(sorted)
+  }
+  "$pion_ops_slots_" + suffix
+}
+
+///|
+fn qbe_slot_drop_arg(g : QbeGen, slots : Array[Int]) -> QbeDropArg {
+  let sorted = qbe_sort_unique_slots(slots)
+  if sorted.length() == 0 {
+    return QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+  }
+  if g.target_wasm {
+    return QbeDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, sorted) }
+  }
+  match qbe_slots_to_mask_if_63(sorted) {
+    Some(mask) => QbeDropArg::{ tag_flags: 4096, drop_val: mask.to_string() }
+    None => QbeDropArg::{ tag_flags: 8192, drop_val: qbe_register_slot_ops(g, sorted) }
+  }
+}
+
+///|
+fn qbe_dynamic_slot_drop_arg(
+  g : QbeGen,
+  static_slots : Array[Int],
+  tp_names : Array[String],
+  tp_slots : Array[Array[Int]],
+) -> QbeDropArg {
+  if tp_names.length() == 0 {
+    return qbe_slot_drop_arg(g, static_slots)
+  }
+  if g.target_wasm {
+    return QbeDropArg::{
+      tag_flags: 0,
+      drop_val: qbe_emit_dynamic_slot_drop(g, static_slots, tp_names, tp_slots),
+    }
+  }
+  let mut all_fit = match qbe_slots_to_mask_if_63(static_slots) {
+    Some(_) => true
+    None => false
+  }
+  let tp_masks : Array[Int64] = []
+  if all_fit {
+    let mut ti = 0
+    while ti < tp_names.length() {
+      match qbe_slots_to_mask_if_63(tp_slots[ti]) {
+        Some(m) => tp_masks.push(m)
+        None => {
+          all_fit = false
+          break
+        }
+      }
+      ti = ti + 1
+    }
+  }
+  if all_fit {
+    let base_mask = match qbe_slots_to_mask_if_63(static_slots) {
+      Some(m) => m
+      None => 0L
+    }
+    let mut cur = base_mask.to_string()
+    let mut has_dyn = false
+    let mut ti = 0
+    while ti < tp_names.length() {
+      let tm = tp_masks[ti]
+      if tm != 0L {
+        has_dyn = true
+        let nz = qbe_tmp(g)
+        let ext = qbe_tmp(g)
+        let bit_m = if tm == 1L {
+          qbe_emit(g, nz + " =w cnel %tp_" + tp_names[ti] + ", 0")
+          qbe_emit(g, ext + " =l extuw " + nz)
+          ext
+        } else {
+          let neg = qbe_tmp(g)
+          let masked = qbe_tmp(g)
+          qbe_emit(g, nz + " =w cnel %tp_" + tp_names[ti] + ", 0")
+          qbe_emit(g, ext + " =l extuw " + nz)
+          qbe_emit(g, neg + " =l sub 0, " + ext)
+          qbe_emit(g, masked + " =l and " + neg + ", " + tm.to_string())
+          masked
+        }
+        if cur == "0" {
+          cur = bit_m
+        } else {
+          let next_r = qbe_tmp(g)
+          qbe_emit(g, next_r + " =l or " + cur + ", " + bit_m)
+          cur = next_r
+        }
+      }
+      ti = ti + 1
+    }
+    if !has_dyn && base_mask == 0L {
+      return QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+    }
+    return QbeDropArg::{ tag_flags: 4096, drop_val: cur }
+  }
+  if tp_names.length() == 1 {
+    let s_obj = qbe_register_slot_ops(g, qbe_merge_slot_lists(static_slots, tp_slots[0]))
+    let s_prim = qbe_register_slot_ops(g, static_slots)
+    if s_obj == s_prim {
+      return QbeDropArg::{ tag_flags: if s_prim == "0" { 0 } else { 8192 }, drop_val: s_prim }
+    }
+    let slot = qbe_alloc_slot(g)
+    let l_obj = qbe_lbl(g, "sdo_obj")
+    let l_prim = qbe_lbl(g, "sdo_prim")
+    let l_end = qbe_lbl(g, "sdo_end")
+    qbe_emit_jnz_l(g, "%tp_" + tp_names[0], l_obj, l_prim)
+    qbe_emit_lbl(g, l_obj)
+    qbe_emit(g, "storel " + s_obj + ", " + slot)
+    qbe_emit_term(g, "jmp " + l_end)
+    qbe_emit_lbl(g, l_prim)
+    qbe_emit(g, "storel " + s_prim + ", " + slot)
+    qbe_emit_term(g, "jmp " + l_end)
+    qbe_emit_lbl(g, l_end)
+    let r = qbe_tmp(g)
+    qbe_emit(g, r + " =l loadl " + slot)
+    return QbeDropArg::{ tag_flags: 8192, drop_val: r }
+  }
+  let m0 = tp_slots[0]
+  let m1 = tp_slots[1]
+  let s00 = qbe_register_slot_ops(g, static_slots)
+  let s01 = qbe_register_slot_ops(g, qbe_merge_slot_lists(static_slots, m1))
+  let s10 = qbe_register_slot_ops(g, qbe_merge_slot_lists(static_slots, m0))
+  let s11 = qbe_register_slot_ops(
+    g,
+    qbe_merge_slot_lists(qbe_merge_slot_lists(static_slots, m0), m1),
+  )
+  let slot = qbe_alloc_slot(g)
+  let l_1 = qbe_lbl(g, "sdo_1")
+  let l_0 = qbe_lbl(g, "sdo_0")
+  let l_11 = qbe_lbl(g, "sdo_11")
+  let l_10 = qbe_lbl(g, "sdo_10")
+  let l_01 = qbe_lbl(g, "sdo_01")
+  let l_00 = qbe_lbl(g, "sdo_00")
+  let l_end = qbe_lbl(g, "sdo_end2")
+  qbe_emit_jnz_l(g, "%tp_" + tp_names[0], l_1, l_0)
+  qbe_emit_lbl(g, l_1)
+  qbe_emit_jnz_l(g, "%tp_" + tp_names[1], l_11, l_10)
+  qbe_emit_lbl(g, l_11)
+  qbe_emit(g, "storel " + s11 + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_10)
+  qbe_emit(g, "storel " + s10 + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_0)
+  qbe_emit_jnz_l(g, "%tp_" + tp_names[1], l_01, l_00)
+  qbe_emit_lbl(g, l_01)
+  qbe_emit(g, "storel " + s01 + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_00)
+  qbe_emit(g, "storel " + s00 + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  QbeDropArg::{ tag_flags: 8192, drop_val: r }
 }
 
 ///|
@@ -32039,7 +32245,7 @@ fn qbe_emit_flat_copy_slots_rc(
     fi = 0
     while fi < nfields {
       if qbe_is_obj_ty(g, ftys[fi]) {
-        qbe_emit_adopt_if_frozen(g, adopt_arr, vals[fi], ftys[fi], !inc_rc)
+        qbe_emit_adopt_if_frozen(g, adopt_arr, vals[fi], ftys[fi], false)
       }
       fi = fi + 1
     }
@@ -32163,11 +32369,18 @@ fn qbe_emit_flat_materialize(
     }
     fi = fi + 1
   }
-  let drop_sym = qbe_register_slot_drop(g, obj_slots)
+  let darg = qbe_slot_drop_arg(g, obj_slots)
   let box_p = qbe_tmp(g)
   qbe_emit(
     g,
-    box_p + " =l call $pion_alloc_uninit(w " + (nfields * 8).to_string() + ", w 4, l " + drop_sym + ")",
+    box_p +
+    " =l call $pion_alloc_uninit(w " +
+    (nfields * 8).to_string() +
+    ", w " +
+    (4 + darg.tag_flags).to_string() +
+    ", l " +
+    darg.drop_val +
+    ")",
   )
   qbe_emit_flat_copy_slots_rc(g, box_p, ep, sinfo, raw_elem, inc_rc, false, "")
   box_p
@@ -34661,437 +34874,7 @@ fn qbe_ensure_freeze_fn(g : QbeGen, ty : Ty) -> String {
   if g.target_wasm || !qbe_is_obj_ty(g, ty) {
     return ""
   }
-  match ty {
-    TStruct(sname, sargs) =>
-      match qbe_lookup_struct_info(g, sname) {
-        Some(sinfo) => {
-          let subst = make_subst(sinfo.decl.type_params, sargs)
-          let obj_slots : Array[Int] = []
-          let obj_tys : Array[Ty] = []
-          let mut fi = 0
-          while fi < sinfo.field_tys.length() {
-            let fty = subst_ty(sinfo.field_tys[fi], subst)
-            if qbe_is_obj_ty(g, fty) {
-              obj_slots.push(fi)
-              obj_tys.push(fty)
-            }
-            fi = fi + 1
-          }
-          if obj_slots.length() == 0 {
-            return "$pion_rc_freeze"
-          }
-          let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-          if g.freeze_fn_seen.contains(fn_sym) {
-            return fn_sym
-          }
-          g.freeze_fn_seen.set(fn_sym, true)
-          let child_syms : Array[String] = []
-          let mut ci = 0
-          while ci < obj_tys.length() {
-            child_syms.push(qbe_ensure_freeze_fn(g, obj_tys[ci]))
-            ci = ci + 1
-          }
-          let sb = StringBuilder()
-          sb.write_string("function ")
-          sb.write_string(fn_sym)
-          sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n")
-          let mut j = 0
-          while j < obj_slots.length() {
-            let off = obj_slots[j] * 8
-            sb.write_string("    %a")
-            sb.write_string(j.to_string())
-            sb.write_string(" =l add %obj, ")
-            sb.write_string(off.to_string())
-            sb.write_string("\n    %v")
-            sb.write_string(j.to_string())
-            sb.write_string(" =l loadl %a")
-            sb.write_string(j.to_string())
-            sb.write_string("\n    call ")
-            sb.write_string(child_syms[j])
-            sb.write_string("(l %v")
-            sb.write_string(j.to_string())
-            sb.write_string(")\n")
-            j = j + 1
-          }
-          sb.write_string("@done\n    ret\n}\n\n")
-          g.extra_fns.push(sb.to_string())
-          fn_sym
-        }
-        None => "$pion_rc_freeze"
-      }
-    TTuple(elems) => {
-      let obj_slots : Array[Int] = []
-      let obj_tys : Array[Ty] = []
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_is_obj_ty(g, elems[i]) {
-          obj_slots.push(i)
-          obj_tys.push(elems[i])
-        }
-        i = i + 1
-      }
-      if obj_slots.length() == 0 {
-        return "$pion_rc_freeze"
-      }
-      let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      let child_syms : Array[String] = []
-      let mut ci = 0
-      while ci < obj_tys.length() {
-        child_syms.push(qbe_ensure_freeze_fn(g, obj_tys[ci]))
-        ci = ci + 1
-      }
-      let sb = StringBuilder()
-      sb.write_string("function ")
-      sb.write_string(fn_sym)
-      sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n")
-      let mut j = 0
-      while j < obj_slots.length() {
-        let off = obj_slots[j] * 8
-        sb.write_string("    %a")
-        sb.write_string(j.to_string())
-        sb.write_string(" =l add %obj, ")
-        sb.write_string(off.to_string())
-        sb.write_string("\n    %v")
-        sb.write_string(j.to_string())
-        sb.write_string(" =l loadl %a")
-        sb.write_string(j.to_string())
-        sb.write_string("\n    call ")
-        sb.write_string(child_syms[j])
-        sb.write_string("(l %v")
-        sb.write_string(j.to_string())
-        sb.write_string(")\n")
-        j = j + 1
-      }
-      sb.write_string("@done\n    ret\n}\n\n")
-      g.extra_fns.push(sb.to_string())
-      fn_sym
-    }
-    TOption(inner) => {
-      if qbe_is_niche_opt_inner(g, inner) {
-        return qbe_ensure_freeze_fn(g, inner)
-      }
-      if !qbe_is_obj_ty(g, inner) {
-        return "$pion_rc_freeze"
-      }
-      let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      let child_sym = qbe_ensure_freeze_fn(g, inner)
-      let sb = StringBuilder()
-      sb.write_string("function ")
-      sb.write_string(fn_sym)
-      sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %tag =l loadl %obj\n    %is1 =w ceql %tag, 1\n    jnz %is1, @some, @done\n@some\n    %a =l add %obj, 8\n    %v =l loadl %a\n    call ")
-      sb.write_string(child_sym)
-      sb.write_string("(l %v)\n@done\n    ret\n}\n\n")
-      g.extra_fns.push(sb.to_string())
-      fn_sym
-    }
-    TResult(ok_ty, err_ty) => {
-      let ok_obj = qbe_is_obj_ty(g, ok_ty)
-      let err_obj = qbe_is_obj_ty(g, err_ty)
-      if !ok_obj && !err_obj {
-        return "$pion_rc_freeze"
-      }
-      let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      let ok_sym = if ok_obj { qbe_ensure_freeze_fn(g, ok_ty) } else { "" }
-      let err_sym = if err_obj { qbe_ensure_freeze_fn(g, err_ty) } else { "" }
-      let sb = StringBuilder()
-      sb.write_string("function ")
-      sb.write_string(fn_sym)
-      sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %tag =l loadl %obj\n    %is0 =w ceql %tag, 0\n    jnz %is0, @ok_b, @err_b\n@ok_b\n")
-      if ok_obj {
-        sb.write_string("    %ao =l add %obj, 8\n    %vo =l loadl %ao\n    call ")
-        sb.write_string(ok_sym)
-        sb.write_string("(l %vo)\n")
-      }
-      sb.write_string("    jmp @done\n@err_b\n")
-      if err_obj {
-        sb.write_string("    %ae =l add %obj, 8\n    %ve =l loadl %ae\n    call ")
-        sb.write_string(err_sym)
-        sb.write_string("(l %ve)\n")
-      }
-      sb.write_string("@done\n    ret\n}\n\n")
-      g.extra_fns.push(sb.to_string())
-      fn_sym
-    }
-    TEnum(ename, eargs) =>
-      match qbe_lookup_enum_info(g, ename) {
-        Some(einfo) => {
-          let layout = qbe_enum_layout_for_info(einfo)
-          let subst = make_subst(einfo.decl.type_params, eargs)
-          let mut any_obj = false
-          let mut vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              if qbe_is_obj_ty(g, subst_ty(v.field_tys[fi], subst)) {
-                any_obj = true
-                break
-              }
-              fi = fi + 1
-            }
-            if any_obj {
-              break
-            }
-            vi = vi + 1
-          }
-          if !any_obj {
-            return "$pion_rc_freeze"
-          }
-          let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-          if g.freeze_fn_seen.contains(fn_sym) {
-            return fn_sym
-          }
-          g.freeze_fn_seen.set(fn_sym, true)
-          let sb = StringBuilder()
-          sb.write_string("function ")
-          sb.write_string(fn_sym)
-          if layout.is_niche {
-            sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n")
-            let pv = einfo.variants[layout.payload_tag]
-            let mut fi = 0
-            let mut j = 0
-            while fi < pv.field_tys.length() {
-              let fty = subst_ty(pv.field_tys[fi], subst)
-              if qbe_is_obj_ty(g, fty) {
-                let child_sym = qbe_ensure_freeze_fn(g, fty)
-                let off = layout.payload_offset + fi * 8
-                if off == 0 {
-                  sb.write_string("    %v_")
-                  sb.write_string(j.to_string())
-                  sb.write_string(" =l loadl %obj\n")
-                } else {
-                  sb.write_string("    %a_")
-                  sb.write_string(j.to_string())
-                  sb.write_string(" =l add %obj, ")
-                  sb.write_string(off.to_string())
-                  sb.write_string("\n    %v_")
-                  sb.write_string(j.to_string())
-                  sb.write_string(" =l loadl %a_")
-                  sb.write_string(j.to_string())
-                  sb.write_string("\n")
-                }
-                sb.write_string("    call ")
-                sb.write_string(child_sym)
-                sb.write_string("(l %v_")
-                sb.write_string(j.to_string())
-                sb.write_string(")\n")
-                j = j + 1
-              }
-              fi = fi + 1
-            }
-            sb.write_string("@done\n    ret\n}\n\n")
-            g.extra_fns.push(sb.to_string())
-            return fn_sym
-          }
-          sb.write_string("(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %tag =l loadl %obj\n")
-          vi = 0
-          while vi < einfo.variants.length() {
-            let v = einfo.variants[vi]
-            let obj_slots : Array[Int] = []
-            let child_syms : Array[String] = []
-            let mut fi = 0
-            while fi < v.field_tys.length() {
-              let fty = subst_ty(v.field_tys[fi], subst)
-              if qbe_is_obj_ty(g, fty) {
-                obj_slots.push(fi)
-                child_syms.push(qbe_ensure_freeze_fn(g, fty))
-              }
-              fi = fi + 1
-            }
-            if obj_slots.length() > 0 {
-              sb.write_string("    %c")
-              sb.write_string(vi.to_string())
-              sb.write_string(" =w ceql %tag, ")
-              sb.write_string(vi.to_string())
-              sb.write_string("\n    jnz %c")
-              sb.write_string(vi.to_string())
-              sb.write_string(", @v")
-              sb.write_string(vi.to_string())
-              sb.write_string(", @n")
-              sb.write_string(vi.to_string())
-              sb.write_string("\n@v")
-              sb.write_string(vi.to_string())
-              sb.write_string("\n")
-              let mut j = 0
-              while j < obj_slots.length() {
-                let off = layout.payload_offset + obj_slots[j] * 8
-                sb.write_string("    %a")
-                sb.write_string(vi.to_string())
-                sb.write_string("_")
-                sb.write_string(j.to_string())
-                sb.write_string(" =l add %obj, ")
-                sb.write_string(off.to_string())
-                sb.write_string("\n    %v")
-                sb.write_string(vi.to_string())
-                sb.write_string("_")
-                sb.write_string(j.to_string())
-                sb.write_string(" =l loadl %a")
-                sb.write_string(vi.to_string())
-                sb.write_string("_")
-                sb.write_string(j.to_string())
-                sb.write_string("\n    call ")
-                sb.write_string(child_syms[j])
-                sb.write_string("(l %v")
-                sb.write_string(vi.to_string())
-                sb.write_string("_")
-                sb.write_string(j.to_string())
-                sb.write_string(")\n")
-                j = j + 1
-              }
-              sb.write_string("    ret\n@n")
-              sb.write_string(vi.to_string())
-              sb.write_string("\n")
-            }
-            vi = vi + 1
-          }
-          sb.write_string("@done\n    ret\n}\n\n")
-          g.extra_fns.push(sb.to_string())
-          fn_sym
-        }
-        None => "$pion_rc_freeze"
-      }
-    TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
-      if !qbe_is_obj_ty(g, elem) {
-        return "$pion_rc_freeze"
-      }
-      match qbe_flat_pod_struct_info(g, elem) {
-        Some(sinfo) => {
-          let ftys = qbe_flat_struct_field_tys(g, sinfo, elem)
-          let obj_fis : Array[Int] = []
-          let mut fi = 0
-          while fi < ftys.length() {
-            if qbe_is_obj_ty(g, ftys[fi]) {
-              obj_fis.push(fi)
-            }
-            fi = fi + 1
-          }
-          if obj_fis.length() == 0 {
-            return "$pion_rc_freeze"
-          }
-          let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-          if g.freeze_fn_seen.contains(fn_sym) {
-            return fn_sym
-          }
-          g.freeze_fn_seen.set(fn_sym, true)
-          let child_syms : Array[String] = []
-          let mut ci = 0
-          while ci < obj_fis.length() {
-            child_syms.push(qbe_ensure_freeze_fn(g, ftys[obj_fis[ci]]))
-            ci = ci + 1
-          }
-          let stride = ftys.length() * 8
-          let sb = StringBuilder()
-          sb.write_string("function ")
-          sb.write_string(fn_sym)
-          sb.write_string("(l %obj) {\n@start\n    %i_slot =l alloc8 8\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %len =l loadl %obj\n    %dp_p =l add %obj, 24\n    %dp =l loadl %dp_p\n    storel 0, %i_slot\n    jmp @loop\n@loop\n    %i =l loadl %i_slot\n    %c =w csltl %i, %len\n    jnz %c, @step, @done\n@step\n    %off =l mul %i, ")
-          sb.write_string(stride.to_string())
-          sb.write_string("\n    %ep =l add %dp, %off\n")
-          ci = 0
-          while ci < obj_fis.length() {
-            let f_idx = obj_fis[ci]
-            let f_off = f_idx * 8
-            sb.write_string("    %fp_")
-            sb.write_string(ci.to_string())
-            sb.write_string(" =l add %ep, ")
-            sb.write_string(f_off.to_string())
-            sb.write_string("\n    %fv_")
-            sb.write_string(ci.to_string())
-            sb.write_string(" =l loadl %fp_")
-            sb.write_string(ci.to_string())
-            sb.write_string("\n    call ")
-            sb.write_string(child_syms[ci])
-            sb.write_string("(l %fv_")
-            sb.write_string(ci.to_string())
-            sb.write_string(")\n")
-            ci = ci + 1
-          }
-          sb.write_string("    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n@done\n    ret\n}\n\n")
-          g.extra_fns.push(sb.to_string())
-          return fn_sym
-        }
-        None => ()
-      }
-      let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      let child_sym = qbe_ensure_freeze_fn(g, elem)
-      let sb = StringBuilder()
-      sb.write_string("function ")
-      sb.write_string(fn_sym)
-      sb.write_string("(l %obj) {\n@start\n    %i_slot =l alloc8 8\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %len =l loadl %obj\n    %dp_p =l add %obj, 24\n    %dp =l loadl %dp_p\n    storel 0, %i_slot\n    jmp @loop\n@loop\n    %i =l loadl %i_slot\n    %c =w csltl %i, %len\n    jnz %c, @step, @done\n@step\n    %off =l shl %i, 3\n    %ep =l add %dp, %off\n    %ev =l loadl %ep\n    call ")
-      sb.write_string(child_sym)
-      sb.write_string("(l %ev)\n    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n@done\n    ret\n}\n\n")
-      g.extra_fns.push(sb.to_string())
-      fn_sym
-    }
-    TMap(kty, vty) => {
-      if !qbe_is_obj_ty(g, vty) {
-        return "$pion_rc_freeze"
-      }
-      let fn_sym = "$pion_freeze_" + qbe_freeze_ty_key(ty)
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      let child_sym = qbe_ensure_freeze_fn(g, vty)
-      let sb = StringBuilder()
-      sb.write_string("function ")
-      sb.write_string(fn_sym)
-      if qbe_is_vmap_key_ty(g, kty) {
-        let lay = qbe_vmap_layout(qbe_vmap_key_fields(g, kty), vty)
-        sb.write_string("(l %obj) {\n@start\n    %i_slot =l alloc8 8\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %cap_p =l add %obj, 8\n    %cap =l loadl %cap_p\n    %bp_p =l add %obj, 16\n    %buf =l loadl %bp_p\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n    %slots =l add %buf, %cap\n    storel 0, %i_slot\n    jmp @loop\n@loop\n    %i =l loadl %i_slot\n    %c =w csltl %i, %cap\n    jnz %c, @step, @done\n@step\n    %cp =l add %buf, %i\n    %st =w loadub %cp\n    jnz %st, @fval, @next\n@fval\n")
-        qbe_vmap_idx_mul(sb, "%off", "%i", lay.slot_bytes)
-        sb.write_string("    %sp =l add %slots, %off\n    %vp =l add %sp, ")
-        sb.write_string(lay.v_off.to_string())
-        sb.write_string("\n    %ev =l loadl %vp\n    call ")
-        sb.write_string(child_sym)
-        sb.write_string("(l %ev)\n@next\n    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n@done\n    ret\n}\n\n")
-      } else {
-        sb.write_string("(l %obj) {\n@start\n    %i_slot =l alloc8 8\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %cap_p =l add %obj, 8\n    %cap =l loadl %cap_p\n    %ep_p =l add %obj, 24\n    %ep =l loadl %ep_p\n    storel 0, %i_slot\n    jmp @loop\n@loop\n    %i =l loadl %i_slot\n    %c =w csltl %i, %cap\n    jnz %c, @step, @done\n@step\n    %off =l shl %i, 5\n    %ent =l add %ep, %off\n    %st_p =l add %ent, 24\n    %st =w loadub %st_p\n    %occ =w ceqw %st, 1\n    jnz %occ, @fval, @next\n@fval\n    %vp =l add %ent, 16\n    %ev =l loadl %vp\n    call ")
-        sb.write_string(child_sym)
-        sb.write_string("(l %ev)\n@next\n    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n@done\n    ret\n}\n\n")
-      }
-      g.extra_fns.push(sb.to_string())
-      fn_sym
-    }
-    TStrView | TBytesView => {
-      let fn_sym = "$pion_freeze_strview"
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      g.extra_fns.push(
-        "function $pion_freeze_strview(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %o =l loadl %obj\n    %o_nz =w cnel %o, 0\n    jnz %o_nz, @fo, @done\n@fo\n    call $pion_rc_freeze(l %o)\n@done\n    ret\n}\n\n",
-      )
-      fn_sym
-    }
-    TDynTrait(_) => {
-      let fn_sym = "$pion_freeze_dyn"
-      if g.freeze_fn_seen.contains(fn_sym) {
-        return fn_sym
-      }
-      g.freeze_fn_seen.set(fn_sym, true)
-      g.extra_fns.push(
-        "function $pion_freeze_dyn(l %obj) {\n@start\n    %obj_nz =w cnel %obj, 0\n    jnz %obj_nz, @body, @done\n@body\n    %fp =l sub %obj, 10\n    %fl =w loaduh %fp\n    %df =w and %fl, 10\n    jnz %df, @done, @do_freeze\n@do_freeze\n    %nfl =w or %fl, 8\n    storeh %nfl, %fp\n    call $pion_rc_freeze(l %obj)\n    %vp =l add %obj, 8\n    %vt =l loadl %vp\n    %fa =l add %vt, 8\n    %fz =l loadl %fa\n    %fz_nz =w cnel %fz, 0\n    jnz %fz_nz, @call_fz, @done\n@call_fz\n    %data =l loadl %obj\n    call %fz(l %data)\n@done\n    ret\n}\n\n",
-      )
-      fn_sym
-    }
-    _ => "$pion_rc_freeze"
-  }
+  "$pion_rc_freeze"
 }
 
 ///|
@@ -35162,11 +34945,15 @@ fn qbe_emit_view_alloc(
   ptr_reg : String,
   len_reg : String,
 ) -> String {
-  let drop_sym = qbe_ensure_view_drop_fn(g)
   let v = qbe_tmp(g)
   let p_off = qbe_tmp(g)
   let l_off = qbe_tmp(g)
-  qbe_emit(g, v + " =l call $pion_alloc_uninit(w 24, w 4, l " + drop_sym + ")")
+  if !g.target_wasm {
+    qbe_emit(g, v + " =l call $pion_alloc_uninit(w 24, w 4100, l 1)")
+  } else {
+    let drop_sym = qbe_ensure_view_drop_fn(g)
+    qbe_emit(g, v + " =l call $pion_alloc_uninit(w 24, w 4, l " + drop_sym + ")")
+  }
   qbe_emit(g, "call $pion_rc_inc(l " + owner_reg + ")")
   qbe_emit(g, "storel " + owner_reg + ", " + v)
   qbe_emit(g, p_off + " =l add " + v + ", 8")
@@ -36363,12 +36150,13 @@ fn qbe_emit_flat_box_into_sb(
   sb : StringBuilder,
   src_ep : String,
   ftys : Array[Ty],
+  tag_w : Int,
   drop_sym : String,
   pfx : String,
 ) -> String {
   let nfields = ftys.length()
   let box_reg = "%box_" + pfx
-  sb.write_string("    " + box_reg + " =l call $pion_alloc_uninit(w " + (nfields * 8).to_string() + ", w 4, l " + drop_sym + ")\n")
+  sb.write_string("    " + box_reg + " =l call $pion_alloc_uninit(w " + (nfields * 8).to_string() + ", w " + tag_w.to_string() + ", l " + drop_sym + ")\n")
   let mut fi = 0
   while fi < nfields {
     let fis = fi.to_string()
@@ -36505,9 +36293,9 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
                 }
                 osi = osi + 1
               }
-              let drop_sym = qbe_register_slot_drop(g, obj_slots)
-              let ba = qbe_emit_flat_box_into_sb(g, sb, "%ea", ftys, drop_sym, "a")
-              let bb = qbe_emit_flat_box_into_sb(g, sb, "%eb", ftys, drop_sym, "b")
+              let darg = qbe_slot_drop_arg(g, obj_slots)
+              let ba = qbe_emit_flat_box_into_sb(g, sb, "%ea", ftys, 4 + darg.tag_flags, darg.drop_val, "a")
+              let bb = qbe_emit_flat_box_into_sb(g, sb, "%eb", ftys, 4 + darg.tag_flags, darg.drop_val, "b")
               let child_sym = qbe_ensure_eq_fn_resolved(g, elem)
               sb.write_string("    %ok =w call " + child_sym + "(l " + ba + ", l " + bb + ")\n")
               sb.write_string("    call $pion_rc_dec(l " + ba + ")\n")
@@ -36955,11 +36743,38 @@ fn qbe_box_dyn(g : QbeGen, v : QbeVal, trait_name : String) -> QbeVal {
     resolve_canonical_trait_name(g.tc, trait_name),
   )
   let vt_sym = qbe_ensure_dyn_vtable(g, c_trait, v.ty)
-  g.need_drop_dyn = true
   let data_l = qbe_as_l(g, v)
   let box_r = qbe_tmp(g)
   let vp = qbe_tmp(g)
-  qbe_emit(g, box_r + " =l call $pion_alloc_uninit(w 16, w 4, l $pion_drop_dyn)")
+  if !g.target_wasm {
+    let rty = subst_ty(v.ty, g.cur_type_subst)
+    let darg = match rty {
+      TParam(tn) =>
+        if qbe_tp_live(g, tn) {
+          qbe_dynamic_slot_drop_arg(g, [], [tn], [[0]])
+        } else {
+          QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+        }
+      _ =>
+        if qbe_is_obj_ty(g, rty) {
+          QbeDropArg::{ tag_flags: 4096, drop_val: "1" }
+        } else {
+          QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+        }
+    }
+    qbe_emit(
+      g,
+      box_r +
+      " =l call $pion_alloc_uninit(w 16, w " +
+      (4 + darg.tag_flags).to_string() +
+      ", l " +
+      darg.drop_val +
+      ")",
+    )
+  } else {
+    g.need_drop_dyn = true
+    qbe_emit(g, box_r + " =l call $pion_alloc_uninit(w 16, w 4, l $pion_drop_dyn)")
+  }
   qbe_emit(g, "storel " + data_l + ", " + box_r)
   qbe_emit(g, vp + " =l add " + box_r + ", 8")
   qbe_emit(g, "storel " + vt_sym + ", " + vp)
@@ -37949,30 +37764,52 @@ fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
   if qbe_is_niche_opt_inner(g, inner_ty) {
     return vreg
   }
-  let drop_sym = match inner_ty {
-    TParam(tn) =>
-      if qbe_tp_live(g, tn) {
-        g.need_drop_opt_obj = true
-        qbe_select_drop_by_tparam(g, tn, "$pion_drop_opt_obj")
-      } else {
-        "0"
-      }
-    _ =>
-      if qbe_is_obj_ty(g, inner_ty) {
-        g.need_drop_opt_obj = true
-        "$pion_drop_opt_obj"
-      } else {
-        "0"
-      }
-  }
   let obj = qbe_tmp(g)
   if g.target_wasm {
+    let drop_sym = match inner_ty {
+      TParam(tn) =>
+        if qbe_tp_live(g, tn) {
+          g.need_drop_opt_obj = true
+          qbe_select_drop_by_tparam(g, tn, "$pion_drop_opt_obj")
+        } else {
+          "0"
+        }
+      _ =>
+        if qbe_is_obj_ty(g, inner_ty) {
+          g.need_drop_opt_obj = true
+          "$pion_drop_opt_obj"
+        } else {
+          "0"
+        }
+    }
     g.need_w_box2 = true
     let hsym = qbe_wasm_helper_sym(g, "w_box2")
     qbe_emit(g, obj + " =l call " + hsym + "(w 5, l " + drop_sym + ", l 1, l " + vreg + ")")
     return obj
   }
-  qbe_emit(g, obj + " =l call $pion_alloc_uninit(w 16, w 5, l " + drop_sym + ")")
+  let darg = match inner_ty {
+    TParam(tn) =>
+      if qbe_tp_live(g, tn) {
+        qbe_dynamic_slot_drop_arg(g, [], [tn], [[1]])
+      } else {
+        QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+      }
+    _ =>
+      if qbe_is_obj_ty(g, inner_ty) {
+        QbeDropArg::{ tag_flags: 4096, drop_val: "2" }
+      } else {
+        QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+      }
+  }
+  qbe_emit(
+    g,
+    obj +
+    " =l call $pion_alloc_uninit(w 16, w " +
+    (5 + darg.tag_flags).to_string() +
+    ", l " +
+    darg.drop_val +
+    ")",
+  )
   qbe_emit(g, "storel 1, " + obj)
   let p1 = qbe_tmp(g)
   qbe_emit(g, p1 + " =l add " + obj + ", 8")
@@ -37989,37 +37826,37 @@ fn qbe_emit_result(
   err_ty : Ty,
 ) -> String {
   let active_ty = subst_ty(if tag == 0 { ok_ty } else { err_ty }, g.cur_type_subst)
-  let active_drop = if tag == 0 {
-    "$pion_drop_res_ok"
-  } else {
-    "$pion_drop_res_err"
-  }
-  let drop_sym = match active_ty {
-    TParam(tn) =>
-      if qbe_tp_live(g, tn) {
-        if tag == 0 {
-          g.need_drop_res_ok = true
-        } else {
-          g.need_drop_res_err = true
-        }
-        qbe_select_drop_by_tparam(g, tn, active_drop)
-      } else {
-        "0"
-      }
-    _ =>
-      if qbe_is_obj_ty(g, active_ty) {
-        if tag == 0 {
-          g.need_drop_res_ok = true
-        } else {
-          g.need_drop_res_err = true
-        }
-        active_drop
-      } else {
-        "0"
-      }
-  }
   let obj = qbe_tmp(g)
   if g.target_wasm {
+    let active_drop = if tag == 0 {
+      "$pion_drop_res_ok"
+    } else {
+      "$pion_drop_res_err"
+    }
+    let drop_sym = match active_ty {
+      TParam(tn) =>
+        if qbe_tp_live(g, tn) {
+          if tag == 0 {
+            g.need_drop_res_ok = true
+          } else {
+            g.need_drop_res_err = true
+          }
+          qbe_select_drop_by_tparam(g, tn, active_drop)
+        } else {
+          "0"
+        }
+      _ =>
+        if qbe_is_obj_ty(g, active_ty) {
+          if tag == 0 {
+            g.need_drop_res_ok = true
+          } else {
+            g.need_drop_res_err = true
+          }
+          active_drop
+        } else {
+          "0"
+        }
+    }
     g.need_w_box2 = true
     let hsym = qbe_wasm_helper_sym(g, "w_box2")
     qbe_emit(
@@ -38028,7 +37865,29 @@ fn qbe_emit_result(
     )
     return obj
   }
-  qbe_emit(g, obj + " =l call $pion_alloc_uninit(w 16, w 5, l " + drop_sym + ")")
+  let darg = match active_ty {
+    TParam(tn) =>
+      if qbe_tp_live(g, tn) {
+        qbe_dynamic_slot_drop_arg(g, [], [tn], [[1]])
+      } else {
+        QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+      }
+    _ =>
+      if qbe_is_obj_ty(g, active_ty) {
+        QbeDropArg::{ tag_flags: 4096, drop_val: "2" }
+      } else {
+        QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+      }
+  }
+  qbe_emit(
+    g,
+    obj +
+    " =l call $pion_alloc_uninit(w 16, w " +
+    (5 + darg.tag_flags).to_string() +
+    ", l " +
+    darg.drop_val +
+    ")",
+  )
   qbe_emit(g, "storel " + tag.to_string() + ", " + obj)
   let p1 = qbe_tmp(g)
   qbe_emit(g, p1 + " =l add " + obj + ", 8")
@@ -38892,10 +38751,37 @@ fn qbe_emit_variant_ctor(
         }
       }
       let payload_sz = layout.payload_offset + arg_vals.length() * 8
-      let drop_sym = if einfo.decl.type_params.length() == 0 {
+      let drop_arg = if !g.target_wasm {
+        let obj_slots : Array[Int] = []
+        let tp_names : Array[String] = []
+        let tp_slots : Array[Array[Int]] = []
+        let mut fi = 0
+        while fi < arg_vals.length() {
+          let store_ty = if fi < matched_field_tys.length() {
+            let cty = subst_ty(
+              subst_ty(matched_field_tys[fi], subst),
+              g.cur_type_subst,
+            )
+            if ty_has_unresolved(cty) { arg_tys[fi] } else { cty }
+          } else {
+            arg_tys[fi]
+          }
+          if qbe_is_obj_ty(g, store_ty) {
+            obj_slots.push(layout.payload_slot_base + fi)
+          } else {
+            match store_ty {
+              TParam(tn) =>
+                if qbe_tp_live(g, tn) {
+                  qbe_add_tp_drop_slot(tp_names, tp_slots, tn, layout.payload_slot_base + fi)
+                }
+              _ => ()
+            }
+          }
+          fi = fi + 1
+        }
+        qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
+      } else if einfo.decl.type_params.length() == 0 {
         if layout.is_niche {
-          // A niche enum's payload object holds only the payload variant's
-          // fields: drop it through the canonical slot helper.
           let pv = einfo.variants[layout.payload_tag]
           let obj_slots : Array[Int] = []
           let mut pfi = 0
@@ -38905,15 +38791,14 @@ fn qbe_emit_variant_ctor(
             }
             pfi = pfi + 1
           }
-          qbe_register_slot_drop(g, obj_slots)
+          QbeDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, obj_slots) }
         } else if qbe_tagged_enum_has_obj(g, einfo) {
           if has_qual_sep(resolved_enum) && !str_arr_contains(g.enum_order, resolved_enum) {
             g.enum_order.push(resolved_enum)
           }
-          "$pion_drop_enum_" + qbe_mangle_qual_sym(resolved_enum)
+          QbeDropArg::{ tag_flags: 0, drop_val: "$pion_drop_enum_" + qbe_mangle_qual_sym(resolved_enum) }
         } else {
-          // No variant carries an RC field: the drop would only read the tag.
-          "0"
+          QbeDropArg::{ tag_flags: 0, drop_val: "0" }
         }
       } else {
         let obj_slots : Array[Int] = []
@@ -38934,7 +38819,7 @@ fn qbe_emit_variant_ctor(
           }
           fi = fi + 1
         }
-        qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
+        QbeDropArg::{ tag_flags: 0, drop_val: qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots) }
       }
       let obj = qbe_tmp(g)
       let total_slots = (if layout.is_niche { 0 } else { 1 }) + arg_vals.length()
@@ -38960,15 +38845,17 @@ fn qbe_emit_variant_ctor(
           lslots.push(qbe_as_l(g, qval(coerced, store_ty)))
           fi = fi + 1
         }
-        qbe_emit_wasm_box_call(g, obj, 5, drop_sym, lslots)
+        qbe_emit_wasm_box_call(g, obj, 5, drop_arg.drop_val, lslots)
       } else {
         qbe_emit(
           g,
           obj +
           " =l call $pion_alloc_uninit(w " +
           payload_sz.to_string() +
-          ", w 5, l " +
-          drop_sym +
+          ", w " +
+          (5 + drop_arg.tag_flags).to_string() +
+          ", l " +
+          drop_arg.drop_val +
           ")",
         )
         if !layout.is_niche {
@@ -39165,48 +39052,97 @@ fn qbe_emit_closure_obj(
     qbe_emit(g, env_obj + " =l add " + env_sym + ", 24")
     g.immortal_regs.set(env_obj, true)
   } else {
-    let mut has_freeze_cap = false
-    if !g.target_wasm && !is_spawn {
-      let mut fci = 0
-      while fci < cap_locals.length() {
-        let loc = cap_locals[fci]
-        let cty = subst_ty(loc.ty, g.cur_type_subst)
-        if loc.is_cell || qbe_is_obj_ty(g, cty) {
-          has_freeze_cap = true
-          break
-        }
-        match cty {
-          TParam(tn) =>
-            if str_arr_contains(cap_tparams, tn) {
-              has_freeze_cap = true
-              break
-            }
-          _ => ()
-        }
-        fci = fci + 1
-      }
-    }
-    let cap_base = if has_freeze_cap { 2 } else { 1 }
+    let cap_base = 1
     body_cap_base = cap_base
     let n_slots = cap_base + cap_locals.length() + cap_tparams.length()
     let drop_slots : Array[Int] = []
+    let clo_tp_names : Array[String] = []
+    let clo_tp_slots : Array[Array[Int]] = []
     let mut has_tparam_cap = false
     let mut mi = 0
     while mi < cap_locals.length() {
-      if cap_locals[mi].is_cell || qbe_is_obj_ty(g, cap_locals[mi].ty) {
+      let cty = subst_ty(cap_locals[mi].ty, g.cur_type_subst)
+      if cap_locals[mi].is_cell || qbe_is_obj_ty(g, cty) {
         drop_slots.push(mi + cap_base)
       } else {
-        match cap_locals[mi].ty {
+        match cty {
           TParam(tn) =>
             if str_arr_contains(cap_tparams, tn) {
               has_tparam_cap = true
+              qbe_add_tp_drop_slot(clo_tp_names, clo_tp_slots, tn, mi + cap_base)
             }
           _ => ()
         }
       }
       mi = mi + 1
     }
-    let drop_sym = if has_tparam_cap {
+    let drop_arg = if !g.target_wasm {
+      let mut clo_fits_63 = (cap_base + cap_locals.length()) <= 63
+      if clo_fits_63 {
+        qbe_dynamic_slot_drop_arg(g, drop_slots, clo_tp_names, clo_tp_slots)
+      } else if !has_tparam_cap {
+        qbe_slot_drop_arg(g, drop_slots)
+      } else {
+        // Rare >=63-capture polymorphic closure: emit paired drop + freeze ops.
+        let dsym = "$pion_drop_clo_" + clo_id.to_string()
+        let fsym = "$pion_freeze_clo_" + clo_id.to_string()
+        let osym = "$pion_ops_clo_" + clo_id.to_string()
+        qbe_record_sym_span(g, dsym, "drop(closure#" + clo_id.to_string() + ")", "drop", sp)
+        let dsb = StringBuilder()
+        let fsb = StringBuilder()
+        dsb.write_string("function " + dsym + "(l %p) {\n@start\n")
+        fsb.write_string("function " + fsym + "(l %p) {\n@start\n")
+        let mut di = 0
+        while di < cap_locals.length() {
+          let cty = subst_ty(cap_locals[di].ty, g.cur_type_subst)
+          let off = (di + cap_base) * 8
+          let ds = di.to_string()
+          if cap_locals[di].is_cell || qbe_is_obj_ty(g, cty) {
+            dsb.write_string("    %a" + ds + " =l add %p, " + off.to_string() + "\n")
+            dsb.write_string("    %v" + ds + " =l loadl %a" + ds + "\n")
+            dsb.write_string("    call $pion_rc_dec(l %v" + ds + ")\n")
+            fsb.write_string("    %a" + ds + " =l add %p, " + off.to_string() + "\n")
+            fsb.write_string("    %v" + ds + " =l loadl %a" + ds + "\n")
+            fsb.write_string("    call $pion_rc_freeze(l %v" + ds + ")\n")
+          } else {
+            match cty {
+              TParam(tn) => {
+                let mut found_ti = -1
+                let mut tj = 0
+                while tj < cap_tparams.length() {
+                  if cap_tparams[tj] == tn {
+                    found_ti = tj
+                    break
+                  }
+                  tj = tj + 1
+                }
+                if found_ti >= 0 {
+                  let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
+                  let check_s =
+                    "    %tp_a" + ds + " =l add %p, " + tp_off.to_string() + "\n" +
+                    "    %tp_f" + ds + " =l loadl %tp_a" + ds + "\n" +
+                    "    %tp_fw" + ds + " =w cnel %tp_f" + ds + ", 0\n" +
+                    "    jnz %tp_fw" + ds + ", @do_" + ds + ", @sk_" + ds + "\n" +
+                    "@do_" + ds + "\n" +
+                    "    %a" + ds + " =l add %p, " + off.to_string() + "\n" +
+                    "    %v" + ds + " =l loadl %a" + ds + "\n"
+                  dsb.write_string(check_s + "    call $pion_rc_dec(l %v" + ds + ")\n    jmp @sk_" + ds + "\n@sk_" + ds + "\n")
+                  fsb.write_string(check_s + "    call $pion_rc_freeze(l %v" + ds + ")\n    jmp @sk_" + ds + "\n@sk_" + ds + "\n")
+                }
+              }
+              _ => ()
+            }
+          }
+          di = di + 1
+        }
+        dsb.write_string("    ret\n}\n\n")
+        fsb.write_string("    ret\n}\n\n")
+        g.extra_fns.push(dsb.to_string())
+        g.extra_fns.push(fsb.to_string())
+        g.extra_fns.push("data " + osym + " = align 8 { l " + dsym + ", l " + fsym + " }\n\n")
+        QbeDropArg::{ tag_flags: 8192, drop_val: osym }
+      }
+    } else if has_tparam_cap {
       let dsym = "$pion_drop_clo_" + clo_id.to_string()
       qbe_record_sym_span(
         g,
@@ -39258,144 +39194,9 @@ fn qbe_emit_closure_obj(
       }
       dsb.write_string("    ret\n}\n\n")
       g.extra_fns.push(dsb.to_string())
-      dsym
+      QbeDropArg::{ tag_flags: 0, drop_val: dsym }
     } else {
-      qbe_register_slot_drop(g, drop_slots)
-    }
-    let freeze_sym = if !has_freeze_cap {
-      "0"
-    } else {
-      let fkey_sb = StringBuilder()
-      let fbody_sb = StringBuilder()
-      let mut has_freeze_op = false
-      let mut fi = 0
-      while fi < cap_locals.length() {
-        let loc = cap_locals[fi]
-        let cty = subst_ty(loc.ty, g.cur_type_subst)
-        let off = (fi + cap_base) * 8
-        let fs = fi.to_string()
-        if loc.is_cell {
-          has_freeze_op = true
-          fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
-          fbody_sb.write_string("    %c" + fs + " =l loadl %a" + fs + "\n")
-          fbody_sb.write_string("    call $pion_rc_freeze(l %c" + fs + ")\n")
-          if qbe_is_obj_ty(g, cty) {
-            let child_fz = qbe_ensure_freeze_fn(g, cty)
-            if g.canon_mono_rep_tys.length() > 0 &&
-              child_fz != "$pion_rc_freeze" &&
-              qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
-              panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete closure cell freeze " + child_fz)
-            }
-            fkey_sb.write_string("CO" + off.to_string() + ":" + child_fz + ";")
-            fbody_sb.write_string("    %v" + fs + " =l loadl %c" + fs + "\n")
-            fbody_sb.write_string("    call " + child_fz + "(l %v" + fs + ")\n")
-          } else {
-            let mut found_ti = -1
-            match cty {
-              TParam(tn) => {
-                let mut tj = 0
-                while tj < cap_tparams.length() {
-                  if cap_tparams[tj] == tn {
-                    found_ti = tj
-                    break
-                  }
-                  tj = tj + 1
-                }
-              }
-              _ => ()
-            }
-            if found_ti >= 0 {
-              let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
-              fkey_sb.write_string("CT" + off.to_string() + ":" + tp_off.to_string() + ";")
-              fbody_sb.write_string("    %tp_a" + fs + " =l add %p, " + tp_off.to_string() + "\n")
-              fbody_sb.write_string("    %tp_f" + fs + " =l loadl %tp_a" + fs + "\n")
-              fbody_sb.write_string("    %tp_fw" + fs + " =w cnel %tp_f" + fs + ", 0\n")
-              fbody_sb.write_string("    jnz %tp_fw" + fs + ", @fdo_" + fs + ", @fsk_" + fs + "\n")
-              fbody_sb.write_string("@fdo_" + fs + "\n")
-              fbody_sb.write_string("    %v" + fs + " =l loadl %c" + fs + "\n")
-              fbody_sb.write_string("    call $pion_rc_freeze(l %v" + fs + ")\n")
-              fbody_sb.write_string("    jmp @fsk_" + fs + "\n")
-              fbody_sb.write_string("@fsk_" + fs + "\n")
-            } else {
-              fkey_sb.write_string("CS" + off.to_string() + ";")
-            }
-          }
-        } else if qbe_is_obj_ty(g, cty) {
-          let child_fz = qbe_ensure_freeze_fn(g, cty)
-          if child_fz != "" {
-            if g.canon_mono_rep_tys.length() > 0 &&
-              child_fz != "$pion_rc_freeze" &&
-              qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
-              panic("ICE: canonicalized mono " + g.canon_mono_sym + " emitted concrete closure freeze " + child_fz)
-            }
-            has_freeze_op = true
-            fkey_sb.write_string("D" + off.to_string() + ":" + child_fz + ";")
-            fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
-            fbody_sb.write_string("    %v" + fs + " =l loadl %a" + fs + "\n")
-            fbody_sb.write_string("    call " + child_fz + "(l %v" + fs + ")\n")
-          }
-        } else {
-          match cty {
-            TParam(tn) => {
-              let mut found_ti = -1
-              let mut tj = 0
-              while tj < cap_tparams.length() {
-                if cap_tparams[tj] == tn {
-                  found_ti = tj
-                  break
-                }
-                tj = tj + 1
-              }
-              if found_ti >= 0 {
-                has_freeze_op = true
-                let tp_off = (cap_base + cap_locals.length() + found_ti) * 8
-                fkey_sb.write_string("T" + off.to_string() + ":" + tp_off.to_string() + ";")
-                fbody_sb.write_string("    %tp_a" + fs + " =l add %p, " + tp_off.to_string() + "\n")
-                fbody_sb.write_string("    %tp_f" + fs + " =l loadl %tp_a" + fs + "\n")
-                fbody_sb.write_string("    %tp_fw" + fs + " =w cnel %tp_f" + fs + ", 0\n")
-                fbody_sb.write_string("    jnz %tp_fw" + fs + ", @fdo_" + fs + ", @fsk_" + fs + "\n")
-                fbody_sb.write_string("@fdo_" + fs + "\n")
-                fbody_sb.write_string("    %a" + fs + " =l add %p, " + off.to_string() + "\n")
-                fbody_sb.write_string("    %v" + fs + " =l loadl %a" + fs + "\n")
-                fbody_sb.write_string("    call $pion_rc_freeze(l %v" + fs + ")\n")
-                fbody_sb.write_string("    jmp @fsk_" + fs + "\n")
-                fbody_sb.write_string("@fsk_" + fs + "\n")
-              }
-            }
-            _ => ()
-          }
-        }
-        fi = fi + 1
-      }
-      if !has_freeze_op {
-        "0"
-      } else {
-        let fkey = fkey_sb.to_string()
-        match g.clo_freeze_seen.get(fkey) {
-          Some(existing) => existing
-          None => {
-            let fz_id = g.clo_freeze_next_id
-            g.clo_freeze_next_id = fz_id + 1
-            let fz_sym = "$pion_freeze_clo_" + fz_id.to_string()
-            if !g.verify_mono_in_progress {
-              g.clo_freeze_seen.set(fkey, fz_sym)
-            }
-            qbe_record_sym_span(
-              g,
-              fz_sym,
-              "freeze(closure#" + fz_id.to_string() + ")",
-              "freeze",
-              sp,
-            )
-            let fsb = StringBuilder()
-            fsb.write_string("function " + fz_sym + "(l %p) {\n@start\n")
-            fsb.write_builder(fbody_sb)
-            fsb.write_string("    ret\n}\n\n")
-            g.extra_fns.push(fsb.to_string())
-            fz_sym
-          }
-        }
-      }
+      QbeDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, drop_slots) }
     }
     if g.target_wasm &&
       !is_spawn &&
@@ -39434,34 +39235,34 @@ fn qbe_emit_closure_obj(
           lslots.push(cap_vals[si])
           si = si + 1
         }
-        qbe_emit_wasm_box_call(g, env_obj, 6, drop_sym, lslots)
+        qbe_emit_wasm_box_call(g, env_obj, 6, drop_arg.drop_val, lslots)
       } else if nc == 1 {
         g.need_w_clo1 = true
         let hsym = qbe_wasm_helper_sym(g, "w_clo1")
         qbe_emit(
           g,
-          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_sym + ")",
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_arg.drop_val + ")",
         )
       } else if nc == 2 {
         g.need_w_clo2 = true
         let hsym = qbe_wasm_helper_sym(g, "w_clo2")
         qbe_emit(
           g,
-          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
         )
       } else if nc == 3 {
         g.need_w_clo3 = true
         let hsym = qbe_wasm_helper_sym(g, "w_clo3")
         qbe_emit(
           g,
-          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
         )
       } else {
         g.need_w_clo4 = true
         let hsym = qbe_wasm_helper_sym(g, "w_clo4")
         qbe_emit(
           g,
-          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_sym + ", w " + rc_mask.to_string() + ")",
+          env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
         )
       }
     } else {
@@ -39470,23 +39271,13 @@ fn qbe_emit_closure_obj(
         env_obj +
         " =l call $pion_alloc_uninit(w " +
         (n_slots * 8).to_string() +
-        ", w 6, l " +
-        drop_sym +
+        ", w " +
+        (6 + drop_arg.tag_flags).to_string() +
+        ", l " +
+        drop_arg.drop_val +
         ")",
       )
       qbe_emit(g, "storel " + fn_sym + ", " + env_obj)
-      if has_freeze_cap && freeze_sym != "0" {
-        let pfz = qbe_tmp(g)
-        qbe_emit(g, pfz + " =l add " + env_obj + ", 8")
-        qbe_emit(g, "storel " + freeze_sym + ", " + pfz)
-        let fhp = qbe_tmp(g)
-        let ffl = qbe_tmp(g)
-        let fnfl = qbe_tmp(g)
-        qbe_emit(g, fhp + " =l sub " + env_obj + ", 10")
-        qbe_emit(g, ffl + " =w loaduh " + fhp)
-        qbe_emit(g, fnfl + " =w or " + ffl + ", 16384")
-        qbe_emit(g, "storeh " + fnfl + ", " + fhp)
-      }
       ki = 0
       while ki < cap_locals.length() {
         let loc = cap_locals[ki]
@@ -51886,10 +51677,10 @@ fn qbe_const_composite_array_table(
       data.write_string(words.to_string())
       data.write_string(" }\n")
       g.i32_literal_tables.push(data.to_string())
-      let drop_sym = if all_immut {
-        "0"
+      let darg = if all_immut {
+        QbeDropArg::{ tag_flags: 0, drop_val: "0" }
       } else {
-        qbe_register_slot_drop(g, obj_slots)
+        qbe_slot_drop_arg(g, obj_slots)
       }
       let hsym = if use_ptr32 {
         g.need_const_ptr32_obj_arr = true
@@ -51910,8 +51701,10 @@ fn qbe_const_composite_array_table(
         n_elems.to_string() +
         ", w " +
         nf.to_string() +
-        ", w 4, l " +
-        drop_sym +
+        ", w " +
+        (4 + darg.tag_flags).to_string() +
+        ", l " +
+        darg.drop_val +
         ")",
       )
       Some(qval(arr, ty))
@@ -55708,13 +55501,9 @@ fn qbe_emit_expr_inner(
               fk = fk + 1
             }
           }
-          let drop_sym = if all_obj_fields_static_null {
-            "0"
+          let drop_arg = if all_obj_fields_static_null {
+            QbeDropArg::{ tag_flags: 0, drop_val: "0" }
           } else if sinfo.decl.type_params.length() == 0 {
-            // Non-generic structs share the canonical per-unit
-            // `$pion_drop_slots_<key>` helper keyed by their RC slot set
-            // (`SPEC.md` §6 drop functions): structs with the same object
-            // slots reuse one body, and no per-type export exists.
             let obj_slots : Array[Int] = []
             let mut k = 0
             while k < sinfo.field_tys.length() {
@@ -55723,7 +55512,7 @@ fn qbe_emit_expr_inner(
               }
               k = k + 1
             }
-            qbe_register_slot_drop(g, obj_slots)
+            qbe_slot_drop_arg(g, obj_slots)
           } else {
             let obj_slots : Array[Int] = []
             let tp_names : Array[String] = []
@@ -55754,7 +55543,7 @@ fn qbe_emit_expr_inner(
               }
               k = k + 1
             }
-            qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
+            qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
           }
           if can_reuse {
             match base_qv_opt {
@@ -55817,18 +55606,23 @@ fn qbe_emit_expr_inner(
                 qbe_emit_lbl(g, l_c3)
                 let fl_p = qbe_tmp(g)
                 let fl_r = qbe_tmp(g)
-                let fl_bad = qbe_tmp(g)
+                let fl_masked = qbe_tmp(g)
+                let fl_ok = qbe_tmp(g)
                 qbe_emit(g, fl_p + " =l sub " + bv.reg + ", 10")
                 qbe_emit(g, fl_r + " =w loaduh " + fl_p)
-                qbe_emit(g, fl_bad + " =w and " + fl_r + ", 3")
-                qbe_emit_term(g, "jnz " + fl_bad + ", " + l_alloc + ", " + l_c4)
+                qbe_emit(g, fl_masked + " =w and " + fl_r + ", 12291")
+                qbe_emit(
+                  g,
+                  fl_ok + " =w ceqw " + fl_masked + ", " + drop_arg.tag_flags.to_string(),
+                )
+                qbe_emit_term(g, "jnz " + fl_ok + ", " + l_c4 + ", " + l_alloc)
                 qbe_emit_lbl(g, l_c4)
                 let dp_p = qbe_tmp(g)
                 let dp_r = qbe_tmp(g)
                 let dp_ok = qbe_tmp(g)
                 qbe_emit(g, dp_p + " =l sub " + bv.reg + ", 8")
                 qbe_emit(g, dp_r + " =l loadl " + dp_p)
-                qbe_emit(g, dp_ok + " =w ceql " + dp_r + ", " + drop_sym)
+                qbe_emit(g, dp_ok + " =w ceql " + dp_r + ", " + drop_arg.drop_val)
                 qbe_emit_term(g, "jnz " + dp_ok + ", " + l_reuse + ", " + l_alloc)
 
                 // Fast path: uniquely owned, single-threaded, unfrozen, matching drop_fn.
@@ -55886,8 +55680,10 @@ fn qbe_emit_expr_inner(
                   new_obj +
                   " =l call $pion_alloc_uninit(w " +
                   payload_sz.to_string() +
-                  ", w 4, l " +
-                  drop_sym +
+                  ", w " +
+                  (4 + drop_arg.tag_flags).to_string() +
+                  ", l " +
+                  drop_arg.drop_val +
                   ")",
                 )
                 k = 0
@@ -55929,7 +55725,7 @@ fn qbe_emit_expr_inner(
               lslots.push(qbe_as_l(g, qval(coerced, store_ty)))
               k = k + 1
             }
-            qbe_emit_wasm_box_call(g, obj, 4, drop_sym, lslots)
+            qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
           } else {
             let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
             qbe_emit(
@@ -55939,8 +55735,10 @@ fn qbe_emit_expr_inner(
               alloc_fn +
               "(w " +
               payload_sz.to_string() +
-              ", w 4, l " +
-              drop_sym +
+              ", w " +
+              (4 + drop_arg.tag_flags).to_string() +
+              ", l " +
+              drop_arg.drop_val +
               ")",
             )
             let mut k = 0
@@ -56027,7 +55825,7 @@ fn qbe_emit_expr_inner(
         return qval("0", TUnit)
       }
       let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
-      let drop_sym = qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots)
+      let drop_arg = qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
       let obj = qbe_tmp(g)
       if destructure && obj_slots.length() == 0 && tp_names.length() == 0 {
         // The only consumer loads scalar fields immediately. No header is observed.
@@ -56047,7 +55845,7 @@ fn qbe_emit_expr_inner(
           lslots.push(qbe_as_l(g, qval(vals[i], tys[i])))
           i = i + 1
         }
-        qbe_emit_wasm_box_call(g, obj, 4, drop_sym, lslots)
+        qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
       } else {
         let alloc_fn = if elems.length() > 0 {
           "$pion_alloc_uninit"
@@ -56061,8 +55859,10 @@ fn qbe_emit_expr_inner(
           alloc_fn +
           "(w " +
           sz.to_string() +
-          ", w 4, l " +
-          drop_sym +
+          ", w " +
+          (4 + drop_arg.tag_flags).to_string() +
+          ", l " +
+          drop_arg.drop_val +
           ")",
         )
         i = 0
@@ -65645,37 +65445,63 @@ fn qbe_emit_stmt(
       if name == "_" {
         qbe_rc_dec(g, iv.reg, final_ty)
       } else if is_mut && g.boxed_mut_vars.contains(name) {
-        let drop_reg = match final_ty {
-          TParam(tn) =>
-            if qbe_tp_live(g, tn) {
-              let obj_drop = qbe_register_slot_drop(g, [0])
-              let df_slot = qbe_alloc_slot(g)
-              let l_obj = qbe_lbl(g, "cell_df_o")
-              let l_sc = qbe_lbl(g, "cell_df_s")
-              let l_dn = qbe_lbl(g, "cell_df_d")
-              qbe_emit_jnz_l(g, "%tp_" + tn, l_obj, l_sc)
-              qbe_emit_lbl(g, l_obj)
-              qbe_emit(g, "storel " + obj_drop + ", " + df_slot)
-              qbe_emit_term(g, "jmp " + l_dn)
-              qbe_emit_lbl(g, l_sc)
-              qbe_emit(g, "storel 0, " + df_slot)
-              qbe_emit_term(g, "jmp " + l_dn)
-              qbe_emit_lbl(g, l_dn)
-              let df = qbe_tmp(g)
-              qbe_emit(g, df + " =l loadl " + df_slot)
-              df
-            } else {
-              "0"
-            }
-          _ =>
-            if qbe_is_obj_ty(g, final_ty) {
-              qbe_register_slot_drop(g, [0])
-            } else {
-              "0"
-            }
-        }
         let cell_p = qbe_tmp(g)
-        qbe_emit(g, cell_p + " =l call $pion_alloc_uninit(w 8, w 4, l " + drop_reg + ")")
+        if !g.target_wasm {
+          let darg = match final_ty {
+            TParam(tn) =>
+              if qbe_tp_live(g, tn) {
+                qbe_dynamic_slot_drop_arg(g, [], [tn], [[0]])
+              } else {
+                QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+              }
+            _ =>
+              if qbe_is_obj_ty(g, final_ty) {
+                QbeDropArg::{ tag_flags: 4096, drop_val: "1" }
+              } else {
+                QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+              }
+          }
+          qbe_emit(
+            g,
+            cell_p +
+            " =l call $pion_alloc_uninit(w 8, w " +
+            (4 + darg.tag_flags).to_string() +
+            ", l " +
+            darg.drop_val +
+            ")",
+          )
+        } else {
+          let drop_reg = match final_ty {
+            TParam(tn) =>
+              if qbe_tp_live(g, tn) {
+                let obj_drop = qbe_register_slot_drop(g, [0])
+                let df_slot = qbe_alloc_slot(g)
+                let l_obj = qbe_lbl(g, "cell_df_o")
+                let l_sc = qbe_lbl(g, "cell_df_s")
+                let l_dn = qbe_lbl(g, "cell_df_d")
+                qbe_emit_jnz_l(g, "%tp_" + tn, l_obj, l_sc)
+                qbe_emit_lbl(g, l_obj)
+                qbe_emit(g, "storel " + obj_drop + ", " + df_slot)
+                qbe_emit_term(g, "jmp " + l_dn)
+                qbe_emit_lbl(g, l_sc)
+                qbe_emit(g, "storel 0, " + df_slot)
+                qbe_emit_term(g, "jmp " + l_dn)
+                qbe_emit_lbl(g, l_dn)
+                let df = qbe_tmp(g)
+                qbe_emit(g, df + " =l loadl " + df_slot)
+                df
+              } else {
+                "0"
+              }
+            _ =>
+              if qbe_is_obj_ty(g, final_ty) {
+                qbe_register_slot_drop(g, [0])
+              } else {
+                "0"
+              }
+          }
+          qbe_emit(g, cell_p + " =l call $pion_alloc_uninit(w 8, w 4, l " + drop_reg + ")")
+        }
         qbe_store_heap_slot(g, qbe_coerce_val(g, iv, final_ty), cell_p, final_ty)
         let loc = qbe_define_cell_local(g, name, final_ty, true)
         qbe_emit(g, "storel " + cell_p + ", " + loc.slot)
@@ -66272,6 +66098,30 @@ fn qbe_emit_stmt(
                         _ => qbe_is_obj_ty(g, fty)
                       }
                       if need_dec {
+                        let rval_l = qbe_as_l(g, qval(rval_reg, fty))
+                        match fty {
+                          TParam(tn) =>
+                            if !g.target_wasm && qbe_tp_live(g, tn) {
+                              let l_do = qbe_lbl(g, "adp_fld_do")
+                              let l_sk = qbe_lbl(g, "adp_fld_sk")
+                              let tp_p = qbe_tmp(g)
+                              let tid_r = qbe_tmp(g)
+                              let is_fz = qbe_tmp(g)
+                              let is_obj = qbe_tmp(g)
+                              let cond = qbe_tmp(g)
+                              qbe_emit(g, tp_p + " =l sub " + ov.reg + ", 24")
+                              qbe_emit(g, tid_r + " =w loaduw " + tp_p)
+                              qbe_emit(g, is_fz + " =w ceqw " + tid_r + ", 0")
+                              qbe_emit(g, is_obj + " =w cnel %tp_" + tn + ", 0")
+                              qbe_emit(g, cond + " =w and " + is_fz + ", " + is_obj)
+                              qbe_emit_term(g, "jnz " + cond + ", " + l_do + ", " + l_sk)
+                              qbe_emit_lbl(g, l_do)
+                              qbe_emit(g, "call $pion_rc_freeze(l " + rval_l + ")")
+                              qbe_emit_term(g, "jmp " + l_sk)
+                              qbe_emit_lbl(g, l_sk)
+                            }
+                          _ => qbe_emit_adopt_if_frozen(g, ov.reg, rval_l, fty, false)
+                        }
                         let old = qbe_tmp(g)
                         qbe_emit(g, old + " =l loadl " + p)
                         qbe_store_heap_slot(g, rval_reg, p, fty)
@@ -67043,7 +66893,7 @@ fn qbe_emit_stmt(
                       let rv = qbe_emit_expr(g, rhs, Some(fty))
                       let new_v = qbe_emit_compound_binop(g, op, old_v, rv, fty)
                       if qbe_is_obj_ty(g, fty) {
-                        qbe_emit_adopt_if_frozen(g, ov.reg, new_v, fty, true)
+                        qbe_emit_adopt_if_frozen(g, ov.reg, new_v, fty, false)
                         qbe_rc_dec(g, old_v, fty)
                       }
                       qbe_store_heap_slot(g, new_v, fp, fty)
@@ -71663,6 +71513,9 @@ fn qbe_tagged_enum_has_obj(g : QbeGen, einfo : EnumInfo) -> Bool {
 
 ///|
 fn qbe_emit_enum_drops(g : QbeGen, out : StringBuilder) -> Unit {
+  if !g.target_wasm {
+    return
+  }
   let mut i = 0
   while i < g.enum_order.length() {
     let ename = g.enum_order[i]
@@ -72160,6 +72013,35 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
     qbe_emit_slot_drop_body(g, out, slots)
     out.write_string("    ret\n}\n\n")
     i = i + 1
+  }
+  let mut oi = 0
+  while oi < g.slot_ops_keys.length() {
+    let key = g.slot_ops_keys[oi]
+    let slots = g.slot_ops_specs[oi]
+    out.write_string("function $pion_freeze_slots_")
+    out.write_string(key)
+    out.write_string("(l %p) {\n@start\n")
+    let mut si = 0
+    while si < slots.length() {
+      let slot_idx = slots[si]
+      let off = slot_idx * 8
+      let ss = slot_idx.to_string()
+      out.write_string("    %a" + ss + " =l add %p, " + off.to_string() + "\n")
+      out.write_string("    %v" + ss + " =l loadl %a" + ss + "\n")
+      out.write_string("    call $pion_rc_freeze(l %v" + ss + ")\n")
+      si = si + 1
+    }
+    out.write_string("    ret\n}\n\n")
+    out.write_string(
+      "data $pion_ops_slots_" +
+      key +
+      " = align 8 { l $pion_drop_slots_" +
+      key +
+      ", l $pion_freeze_slots_" +
+      key +
+      " }\n\n",
+    )
+    oi = oi + 1
   }
 }
 
@@ -73799,9 +73681,6 @@ fn qbe_emit_one_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl) -> Unit
   let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
   let cv_reg = qbe_coerce_val(g, cv, cty)
   if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
-    if !g.target_wasm && qbe_ty_needs_deep_freeze(g, cty, 0) {
-      qbe_emit_deep_freeze(g, cv_reg, cty)
-    }
     qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
   }
   qbe_store_heap_slot(

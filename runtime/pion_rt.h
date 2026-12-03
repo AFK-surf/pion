@@ -17,6 +17,11 @@ extern "C" {
 
 typedef void (*PionDropFn)(void *payload);
 
+typedef struct PionTypeOps {
+    PionDropFn drop;
+    PionDropFn freeze;
+} PionTypeOps;
+
 typedef enum PionTag {
     PION_TAG_STRING  = 1,
     PION_TAG_BYTES   = 2,
@@ -39,7 +44,9 @@ typedef enum PionTag {
 #define PION_FLAG_DEEP_FROZEN ((uint16_t)8u)
 #define PION_FLAG_SLAB_CLS_SHIFT 4u
 #define PION_FLAG_SLAB_CLS_MASK  ((uint16_t)0xFu)
-#define PION_FLAG_CLO_FREEZE  ((uint16_t)0x4000u)
+#define PION_FLAG_DROP_MASK   ((uint16_t)0x1000u) /* hdr->drop_fn is a 64-bit RC slot bitmask */
+#define PION_FLAG_DROP_OPS    ((uint16_t)0x2000u) /* hdr->drop_fn is const PionTypeOps * */
+#define PION_FLAG_CLO_FREEZE  ((uint16_t)0x4000u) /* legacy compat: slot 1 holds freeze fn */
 #define PION_FLAG_NAMED_FN    ((uint16_t)0x8000u)
 
 typedef struct PionHeader {
@@ -47,7 +54,7 @@ typedef struct PionHeader {
     uint32_t local_rc;          /* Non-atomic RC used while owner_tid == current_tid */
     pion_atomic_u32 shared_rc;  /* Atomic RC used once owner_tid == 0 (or cross-thread dec) */
     uint16_t type_tag;          /* PionTag */
-    uint16_t flags;             /* bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: slab cls, bit 14: CLO_FREEZE, bit 15: NAMED_FN */
+    uint16_t flags;             /* bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: slab cls, bit 12: DROP_MASK, bit 13: DROP_OPS, bit 14: CLO_FREEZE, bit 15: NAMED_FN */
     PionDropFn drop_fn;         /* Nullable destructor for releasing child pointers */
 } PionHeader;                   /* Total: 24 bytes (clean 8-byte alignment on arm64/x64) */
 
