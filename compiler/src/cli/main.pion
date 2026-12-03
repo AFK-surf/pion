@@ -15084,8 +15084,198 @@ fn drv_cleanup_ssa(world : World, ssa : String, mask : Int, jobs : Int) -> Strin
 }
 
 ///|
+/// Compiles `miss_ssa_paths` -> `miss_obj_paths` on non-direct-object targets
+/// (`qbe` text + external assembler / `clang -cc1as`) using a single dynamic
+/// LPT-ordered work-stealing `Channel` pool of `min(n_miss, eff_jobs)` workers
+/// so a slow unit never stalls idle cores behind a batch barrier. Matches the
+/// direct-obj error contract: on any unit failure, all staged `.o` files from
+/// this pool are discarded so CAS never retains partial build outputs.
+fn drv_compile_missed_asm_pool(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  cc1as_triple : String,
+  sysroot : String,
+  miss_ssa_paths : Array[String],
+  miss_obj_paths : Array[String],
+  eff_jobs : Int,
+  quiet : Bool,
+) -> Result[Unit, String] {
+  let n_miss = miss_obj_paths.length()
+  if n_miss == 0 {
+    return Ok(())
+  }
+  let ssa_sizes : Array[Int64] = []
+  let lpt_order : Array[Int] = []
+  let mut smi = 0
+  while smi < n_miss {
+    let sz = fs_size(world, miss_ssa_paths[smi])
+    ssa_sizes.push(if sz > 0L { sz } else { 1L })
+    lpt_order.push(smi)
+    smi = smi + 1
+  }
+  let mut ssi = 1
+  while ssi < n_miss {
+    let key_idx = lpt_order[ssi]
+    let key_sz = ssa_sizes[key_idx]
+    let mut ssj = ssi - 1
+    while ssj >= 0 &&
+    (ssa_sizes[lpt_order[ssj]] < key_sz ||
+      (ssa_sizes[lpt_order[ssj]] == key_sz && lpt_order[ssj] > key_idx)) {
+      lpt_order[ssj + 1] = lpt_order[ssj]
+      ssj = ssj - 1
+    }
+    lpt_order[ssj + 1] = key_idx
+    ssi = ssi + 1
+  }
+  let qbe_arch = drv_target_qbe_arch(qbe_target)
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let use_cc1as = apple_tools.ok && qbe_target == "arm64_apple" && sysroot.length() == 0
+  let cc1as_bin = apple_tools.clang_bin
+  let cc1as_tr = cc1as_triple
+  let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
+  let raw_as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver)
+  let af_sb = StringBuilder()
+  let mut afi = 0
+  while afi < raw_as_flags.length() {
+    if afi > 0 {
+      af_sb.write_char('\n')
+    }
+    af_sb.write_string(drv_ws_spec_escape(raw_as_flags[afi]))
+    afi = afi + 1
+  }
+  let as_flags_str = af_sb.to_string()
+  let stamp_base = drv_tmp_tag(world, "qbe_miss_asm")
+  let nw = if eff_jobs <= 1 {
+    1
+  } else if n_miss < eff_jobs {
+    n_miss
+  } else {
+    eff_jobs
+  }
+  let work_ch : Channel[String] = Channel::new(n_miss)
+  let err_ch : Channel[String] = Channel::new(n_miss + 1)
+  let aborted = AtomicInt::new(0)
+  let all_tmps : Array[String] = []
+  let all_objs : Array[String] = []
+  let mut oi = 0
+  while oi < n_miss {
+    let mi = lpt_order[oi]
+    let u_ssa = miss_ssa_paths[mi]
+    let u_obj = miss_obj_paths[mi]
+    let u_asm = u_obj + ".s." + stamp_base + "_" + mi.to_string()
+    let u_tmp = u_obj + ".tmp." + stamp_base + "_" + mi.to_string()
+    all_tmps.push(u_tmp)
+    all_objs.push(u_obj)
+    let payload = drv_ws_spec_escape(u_ssa) +
+      "\n" +
+      drv_ws_spec_escape(u_asm) +
+      "\n" +
+      drv_ws_spec_escape(u_tmp)
+    let _ = work_ch.send(payload)
+    oi = oi + 1
+  }
+  work_ch.close()
+  let qb = qbe_bin
+  let qa = qbe_arch
+  let qs = qbe_seh
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < nw {
+      spawn(s, fn() -> Unit {
+        while true {
+          match work_ch.recv() {
+            None => break
+            Some(payload) => {
+              if aborted.load() != 0 {
+                continue
+              }
+              let parts = drv_split_lines(payload)
+              if parts.length() >= 3 {
+                let u_ssa = drv_ws_spec_unescape(parts[0])
+                let u_asm = drv_ws_spec_unescape(parts[1])
+                let u_tmp = drv_ws_spec_unescape(parts[2])
+                let rc_qbe = drv_exec_quiet(
+                  world,
+                  drv_qbe_text_argv(qb, qa, qs, u_asm, u_ssa),
+                  quiet,
+                )
+                if rc_qbe != 0 {
+                  let _ = fs_remove(u_asm)
+                  aborted.store(1)
+                  let _ = err_ch.send(
+                    "qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa,
+                  )
+                } else {
+                  let rc_as = if use_cc1as {
+                    drv_exec_quiet(world, [
+                      cc1as_bin,
+                      "-cc1as",
+                      "-triple",
+                      cc1as_tr,
+                      "-filetype",
+                      "obj",
+                      "-o",
+                      u_tmp,
+                      u_asm,
+                    ], quiet)
+                  } else {
+                    let argv : Array[String] = [as_driver]
+                    if as_flags_str.length() > 0 {
+                      let fls = drv_split_lines(as_flags_str)
+                      let mut fi = 0
+                      while fi < fls.length() {
+                        let fl = drv_ws_spec_unescape(fls[fi])
+                        if fl.length() > 0 {
+                          argv.push(fl)
+                        }
+                        fi = fi + 1
+                      }
+                    }
+                    argv.push("-c")
+                    argv.push("-x")
+                    argv.push("assembler")
+                    argv.push("-o")
+                    argv.push(u_tmp)
+                    argv.push(u_asm)
+                    drv_exec_quiet(world, argv, quiet)
+                  }
+                  let _ = fs_remove(u_asm)
+                  if rc_as != 0 {
+                    let _ = fs_remove(u_tmp)
+                    aborted.store(1)
+                    let _ = err_ch.send(
+                      "as failed with exit code " + rc_as.to_string() + " on " + u_asm,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      })
+      wi = wi + 1
+    }
+  })
+  err_ch.close()
+  match err_ch.recv() {
+    Some(err_msg) => {
+      drv_remove_files(world, all_tmps, 0)
+      return Err(err_msg)
+    }
+    None => ()
+  }
+  let pub_err = drv_publish_unit_objs(world, all_tmps, all_objs)
+  if pub_err != "" {
+    return Err(pub_err)
+  }
+  Ok(())
+}
+
+///|
 /// Compiles CAS-missed `.ssa` units to `.o` (parallel `--obj-batch` on direct-object
-/// targets, parallel qbe+as otherwise).
+/// targets, dynamic LPT work-stealing `qbe + as` pool otherwise).
 fn drv_compile_missed(
   world : World,
   qbe_bin : String,
@@ -15263,122 +15453,20 @@ fn drv_compile_missed(
       }
     }
   } else if n_miss > 1 {
-    let ssa_sizes : Array[Int64] = []
-    let lpt_order : Array[Int] = []
-    let mut smi = 0
-    while smi < n_miss {
-      let sz = fs_size(world, miss_ssa_paths[smi])
-      ssa_sizes.push(if sz > 0L { sz } else { 1L })
-      lpt_order.push(smi)
-      smi = smi + 1
-    }
-    let mut ssi = 1
-    while ssi < n_miss {
-      let key_idx = lpt_order[ssi]
-      let key_sz = ssa_sizes[key_idx]
-      let mut ssj = ssi - 1
-      while ssj >= 0 &&
-      (ssa_sizes[lpt_order[ssj]] < key_sz ||
-        (ssa_sizes[lpt_order[ssj]] == key_sz && lpt_order[ssj] > key_idx)) {
-        lpt_order[ssj + 1] = lpt_order[ssj]
-        ssj = ssj - 1
-      }
-      lpt_order[ssj + 1] = key_idx
-      ssi = ssi + 1
-    }
-    let qbe_arch = drv_target_qbe_arch(qbe_target)
-    let qbe_seh = drv_win_seh(world, qbe_target)
-    let use_cc1as = apple_tools.ok && qbe_target == "arm64_apple" && sysroot.length() == 0
-    let cc1as_bin = apple_tools.clang_bin
-    let cc1as_tr = cc1as_triple
-    let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
-    let as_flags_str = drv_join_char(drv_target_as_flags(world, qbe_target, sysroot, as_driver), "\n")
-    let mut base = 0
-    while base < n_miss {
-      let mut batch = n_miss - base
-      if batch > eff_jobs {
-        batch = eff_jobs
-      }
-      let err_ch : Channel[String] = Channel::new(batch + 1)
-      let stamp_base = drv_tmp_tag(world, "qbe_miss_asm_" + base.to_string())
-      let batch_tmps : Array[String] = []
-      let batch_objs : Array[String] = []
-      scope(world, fn(s : Scope) -> Unit {
-        let mut off = 0
-        while off < batch {
-          let mi = lpt_order[base + off]
-          let u_ssa = miss_ssa_paths[mi]
-          let u_obj = miss_obj_paths[mi]
-          let u_asm = u_obj + ".s." + stamp_base + "_" + mi.to_string()
-          let u_tmp = u_obj + ".tmp." + stamp_base + "_" + mi.to_string()
-          batch_tmps.push(u_tmp)
-          batch_objs.push(u_obj)
-          let qb = qbe_bin
-          let qa = qbe_arch
-          let qs = qbe_seh
-          spawn(s, fn() -> Unit {
-            let rc_qbe = drv_exec_quiet(world, drv_qbe_text_argv(qb, qa, qs, u_asm, u_ssa), quiet)
-            if rc_qbe != 0 {
-              let _ = fs_remove(u_asm)
-              let _ = err_ch.send(
-                "qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa,
-              )
-            } else {
-              let rc_as = if use_cc1as {
-                drv_exec_quiet(world, [
-                  cc1as_bin,
-                  "-cc1as",
-                  "-triple",
-                  cc1as_tr,
-                  "-filetype",
-                  "obj",
-                  "-o",
-                  u_tmp,
-                  u_asm,
-                ], quiet)
-              } else {
-                let argv : Array[String] = [as_driver]
-                let fls = drv_split_lines(as_flags_str)
-                let mut fi = 0
-                while fi < fls.length() {
-                  if fls[fi].length() > 0 {
-                    argv.push(fls[fi])
-                  }
-                  fi = fi + 1
-                }
-                argv.push("-c")
-                argv.push("-x")
-                argv.push("assembler")
-                argv.push("-o")
-                argv.push(u_tmp)
-                argv.push(u_asm)
-                drv_exec_quiet(world, argv, quiet)
-              }
-              let _ = fs_remove(u_asm)
-              if rc_as != 0 {
-                let _ = fs_remove(u_tmp)
-                let _ = err_ch.send(
-                  "as failed with exit code " + rc_as.to_string() + " on " + u_asm,
-                )
-              }
-            }
-          })
-          off = off + 1
-        }
-      })
-      err_ch.close()
-      match err_ch.recv() {
-        Some(err_msg) => {
-          drv_remove_files(world, batch_tmps, 0)
-          return Err(err_msg)
-        }
-        None => ()
-      }
-      let pub_err = drv_publish_unit_objs(world, batch_tmps, batch_objs)
-      if pub_err != "" {
-        return Err(pub_err)
-      }
-      base = base + batch
+    match drv_compile_missed_asm_pool(
+      world,
+      qbe_bin,
+      qbe_target,
+      apple_tools,
+      cc1as_triple,
+      sysroot,
+      miss_ssa_paths,
+      miss_obj_paths,
+      eff_jobs,
+      quiet,
+    ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
     }
   }
   Ok(())
@@ -17883,101 +17971,32 @@ fn drv_build_targets_with_pin(
         }
       }
     } else if n_miss > 1 {
-      let use_cc1as = apple_tools.ok && qbe_target == "arm64_apple" && sysroot.length() == 0
-      let cc1as_bin = apple_tools.clang_bin
-      let cc1as_tr = cc1as_triple
-      let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
-      let as_flags_str = drv_join_char(drv_target_as_flags(world, qbe_target, sysroot, as_driver), "\n")
-      let mut base = 0
-      while base < n_miss {
-        let mut batch = n_miss - base
-        if batch > jobs {
-          batch = jobs
-        }
-        let err_ch : Channel[String] = Channel::new(batch + 1)
-        let stamp_base = drv_tmp_tag(world, "unit_qbe_par_" + base.to_string())
-        let use_direct = direct_obj
-        let qmv = qbe_macos_ver
-        let batch_tmps : Array[String] = []
-        let batch_objs : Array[String] = []
-        scope(world, fn(s : Scope) -> Unit {
-          let mut off = 0
-          while off < batch {
-            let idx = miss_indices[base + off]
-            let ukey = unit_keys[idx]
-            let u_ssa = unit_ssa_paths[idx]
-            let u_obj = obj_paths[idx]
-            let u_asm = cache_dir + "/obj/" + ukey + ".s." + stamp_base + "_" + idx.to_string()
-            let u_tmp = u_obj + ".tmp." + stamp_base + "_" + idx.to_string()
-            batch_tmps.push(u_tmp)
-            batch_objs.push(u_obj)
-            let qb = qbe_bin
-            let qt = qbe_target
-            let qa = qbe_arch
-            let qs = qbe_seh
-            spawn(s, fn() -> Unit {
-              if use_direct {
-                let argv = drv_qbe_obj_argv(qb, qt, qmv, false)
-                argv.push("-o")
-                argv.push(u_tmp)
-                argv.push(u_ssa)
-                let rc_qbe = proc_exec(argv)
-                if rc_qbe != 0 {
-                  let _ = fs_remove(u_tmp)
-                  let _ = err_ch.send("qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa)
-                }
-              } else {
-                let rc_qbe = proc_exec(drv_qbe_text_argv(qb, qa, qs, u_asm, u_ssa))
-                if rc_qbe != 0 {
-                  let _ = fs_remove(u_asm)
-                  let _ = err_ch.send("qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa)
-                } else {
-                  let rc_as = if use_cc1as {
-                    proc_exec([cc1as_bin, "-cc1as", "-triple", cc1as_tr, "-filetype", "obj", "-o", u_tmp, u_asm])
-                  } else {
-                    let argv : Array[String] = [as_driver]
-                    let fls = drv_split_lines(as_flags_str)
-                    let mut fi = 0
-                    while fi < fls.length() {
-                      if fls[fi].length() > 0 {
-                        argv.push(fls[fi])
-                      }
-                      fi = fi + 1
-                    }
-                    argv.push("-c")
-                    argv.push("-x")
-                    argv.push("assembler")
-                    argv.push("-o")
-                    argv.push(u_tmp)
-                    argv.push(u_asm)
-                    proc_exec(argv)
-                  }
-                  let _ = fs_remove(u_asm)
-                  if rc_as != 0 {
-                    let _ = fs_remove(u_tmp)
-                    let _ = err_ch.send("as failed with exit code " + rc_as.to_string() + " on " + u_asm)
-                  }
-                }
-              }
-            })
-            off = off + 1
-          }
-        })
-        err_ch.close()
-        match err_ch.recv() {
-          Some(err_msg) => {
-            drv_remove_files(world, batch_tmps, 0)
-            cleanup_unit_ssas()
-            return Err(err_msg)
-          }
-          None => ()
-        }
-        let pub_err = drv_publish_unit_objs(world, batch_tmps, batch_objs)
-        if pub_err != "" {
+      let pool_ssas : Array[String] = []
+      let pool_objs : Array[String] = []
+      let mut pmi = 0
+      while pmi < n_miss {
+        let idx = miss_indices[pmi]
+        pool_ssas.push(unit_ssa_paths[idx])
+        pool_objs.push(obj_paths[idx])
+        pmi = pmi + 1
+      }
+      match drv_compile_missed_asm_pool(
+        world,
+        qbe_bin,
+        qbe_target,
+        apple_tools,
+        cc1as_triple,
+        sysroot,
+        pool_ssas,
+        pool_objs,
+        jobs,
+        false,
+      ) {
+        Err(err_msg) => {
           cleanup_unit_ssas()
-          return Err(pub_err)
+          return Err(err_msg)
         }
-        base = base + batch
+        Ok(_) => ()
       }
     }
     cleanup_unit_ssas()
