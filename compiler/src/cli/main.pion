@@ -1353,22 +1353,29 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   pin : DrvCasPinSession,
   for_link : Bool,
 ) -> Result[String, String] {
-  let host_target = drv_resolve_qbe_target(world)
-  let is_cross = qbe_target != host_target && !drv_target_is_wasm(qbe_target)
   let env_rt = drv_env_str(world, "PION_RT_LIB")
   let mut env_mismatch_tag = ""
+  let mut cross_computed = false
+  let mut is_cross = false
   if env_rt.length() > 0 {
-    if !is_cross {
-      return Ok(env_rt)
-    }
     let tag = drv_rt_lib_detect_target(world, env_rt)
     if drv_rt_lib_tag_matches(tag, qbe_target) {
+      return Ok(env_rt)
+    }
+    // Only probe host target (`uname -sm`) when `PION_RT_LIB` disagrees with
+    // `qbe_target`, keeping native host builds at zero extra host probes.
+    cross_computed = true
+    is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_resolve_qbe_target(world)
+    if !is_cross {
       return Ok(env_rt)
     }
     // `PION_RT_LIB` is set to a different target (commonly the host runtime in
     // CI/dev shells). Skip it so cross builds use the target runtime instead of
     // passing a wrong-architecture archive to the cross linker.
     env_mismatch_tag = tag
+  }
+  if !cross_computed {
+    is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_resolve_qbe_target(world)
   }
   if is_cross && !for_link {
     // Object-only / staticlib cross builds do not link `libpionrt.a`; never
@@ -17604,16 +17611,13 @@ fn drv_build_targets_with_pin(
   let qbe_arch = drv_target_qbe_arch(qbe_target)
   let qbe_seh = drv_win_seh(world, qbe_target)
   let qbe_bin = drv_resolve_qbe_bin(world)
-  let no_rt_link = only_text_emit ||
-    ((emit_obj_path != "" || emit_staticlib_path != "") &&
-      out_bin_arg == "" &&
-      emit_cdylib_path == "")
   let rt_lib_fp = if only_text_emit {
     ""
   } else {
-    // The same runtime the link below resolves (`--sysroot` included);
-    // cross `--emit-obj`/`--emit-staticlib` skip cross-CC runtime builds.
-    match drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, false, pin, !no_rt_link) {
+    // Object compilation never links `libpionrt.a` (the link step below resolves
+    // with `for_link = true` and hashes `rt_lib` into `drv_bin_key`), so pass
+    // `for_link = false` matching `drv_build_nodes_objects_entry`.
+    match drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, false, pin, false) {
       Err(e) => {
         drv_cas_pin_close(world, pin)
         return Err(e)
@@ -18871,6 +18875,10 @@ fn drv_build_targets_with_pin(
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
   }
+  if !has_main && out_bin_arg == "" && emit_cdylib_path == "" {
+    drv_cas_post_run_evict(world, cache_dir, pin, [key])
+    return Ok(active_obj_path)
+  }
   let rt_lib = if prof_mask != 0 {
     match drv_resolve_prof_rt_lib_pinned(world, qbe_target, sysroot, false, pin) {
       Err(e) => {
@@ -18900,11 +18908,6 @@ fn drv_build_targets_with_pin(
     )
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     return res
-  }
-
-  if !has_main && out_bin_arg == "" {
-    drv_cas_post_run_evict(world, cache_dir, pin, [key])
-    return Ok(active_obj_path)
   }
 
   let single_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, [active_obj_path]) {

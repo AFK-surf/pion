@@ -739,12 +739,34 @@ fi
 echo "  [x86-64 compact/jtbl relax OK] relaxed short jae + aligned inline jtbl verified on ELF64 & COFF"
 
 echo "=== P29-A [7/7] Cross-target PION_RT_LIB arch/ABI validation & auto cross-rt fallback ==="
-# 7a. Cross --emit-obj / --emit-staticlib with UNSET PION_RT_LIB & CC=/nonexistent must not invoke CC
-env -u PION_RT_LIB CC=/nonexistent-cc-must-not-run PION_CACHE_DIR="$CAS_DIR" \
+# 7a. Cross --emit-obj / --emit-staticlib with UNSET PION_RT_LIB must NEVER invoke any C compiler
+FAKE_ZERO_LOG="$TMP_DIR/fake_zero_cc.log"
+FAKE_ZERO_CC="$TMP_DIR/fake_zero_cc"
+cat > "$FAKE_ZERO_CC" <<'EOF'
+#!/bin/sh
+printf 'INVOKED %s\n' "$*" >> "$FAKE_ZERO_LOG"
+exit 99
+EOF
+chmod +x "$FAKE_ZERO_CC"
+: > "$FAKE_ZERO_LOG"
+env -u PION_RT_LIB PION_WIN_ABI=mingw FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target amd64_win --emit-obj "$TMP_DIR/no_rt_win.obj" "$TMP_DIR/kernel.pion"
-env -u PION_RT_LIB CC=/nonexistent-cc-must-not-run PION_CACHE_DIR="$CAS_DIR" \
+env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --emit-obj "$TMP_DIR/no_rt_and.o" "$TMP_DIR/kernel.pion"
+NO_MAIN_OBJ="$(env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target android_x64 --no-main "$TMP_DIR/kernel.pion")"
+env -u PION_RT_LIB FAKE_ZERO_LOG="$FAKE_ZERO_LOG" CC="$FAKE_ZERO_CC" PION_ANDROID_CC="$FAKE_ZERO_CC" \
+  PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target ios_arm64 --jobs 2 --emit-staticlib "$TMP_DIR/no_rt_ios.a" "$IOS_WS/app"
-[ -s "$TMP_DIR/no_rt_win.obj" ] && [ -s "$TMP_DIR/no_rt_ios.a" ]
+[ -s "$TMP_DIR/no_rt_win.obj" ] && [ -s "$TMP_DIR/no_rt_and.o" ] && [ -s "$NO_MAIN_OBJ" ] && [ -s "$TMP_DIR/no_rt_ios.a" ]
+if [ -s "$FAKE_ZERO_LOG" ]; then
+  echo "FAIL: cross --emit-obj/--emit-staticlib/--no-main invoked C compiler unexpectedly:" >&2
+  cat "$FAKE_ZERO_LOG" >&2
+  exit 1
+fi
 
 # 7b. Cross --emit-cdylib with mismatched host PION_RT_LIB must skip host archive,
 #     auto-build cross runtime via drv_ensure_cross_rt_lib, and link the cross runtime.
@@ -795,10 +817,28 @@ fi
 exit 1
 EOF
 chmod +x "$FAKE_AND_CC"
-# Sibling llvm-ar delegating to host ar so drv_archive_static_lib works cleanly
+# Sibling llvm-ar emitting a portable GNU ar archive (Apple `ar rcs` runs
+# Apple `ranlib`, which strips non-Mach-O ELF members on macOS).
 cat > "$FAKE_AND_DIR/llvm-ar" <<'EOF'
 #!/bin/sh
-exec ar "$@"
+set -eu
+shift
+OUT="$1"
+shift
+python3 - "$OUT" "$@" <<'PY'
+import os, sys
+out, files = sys.argv[1], sys.argv[2:]
+buf = bytearray(b'!<arch>\n')
+for p in files:
+    data = open(p, 'rb').read()
+    name = (os.path.basename(p) + '/')[:16].ljust(16)
+    hdr = f"{name}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode('ascii')
+    buf.extend(hdr)
+    buf.extend(data)
+    if len(data) & 1:
+        buf.append(10)
+open(out, 'wb').write(buf)
+PY
 EOF
 chmod +x "$FAKE_AND_DIR/llvm-ar"
 
@@ -837,6 +877,27 @@ fi
 grep -q "$CROSS_RT_A" "$FAKE_AND_LOG" || {
   echo "FAIL: matching android_x64 PION_RT_LIB was not passed to linker" >&2
   cat "$FAKE_AND_LOG" >&2
+  exit 1
+}
+
+# 7c-neg. Negative ABI/arch check: the android_x64 archive (__errno) must be rejected for a
+#         non-android_x64 ELF target (amd64_sysv on non-x86_64 Linux/macOS, arm64 on Linux x86_64),
+#         proving 7c genuinely recognized elf_x86_64_android rather than failing open on "".
+NEG_TARGET="amd64_sysv"
+if [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
+  NEG_TARGET="arm64"
+fi
+: > "$FAKE_AND_LOG"
+if FAKE_FAIL_COMPILE=1 FAKE_AND_LOG="$FAKE_AND_LOG" CC="$FAKE_AND_CC" PION_RT_LIB="$CROSS_RT_A" \
+    PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt_neg" \
+    "$PIONC" build --release --target "$NEG_TARGET" --emit-cdylib "$TMP_DIR/cross_rt_neg.so" "$TMP_DIR/kernel.pion" \
+    >"$TMP_DIR/cross_rt_neg.out" 2>"$TMP_DIR/cross_rt_neg.err"; then
+  echo "FAIL: android_x64 PION_RT_LIB must not match $NEG_TARGET" >&2
+  exit 1
+fi
+grep -q "elf_x86_64_android, not $NEG_TARGET" "$TMP_DIR/cross_rt_neg.err" || {
+  echo "FAIL: expected 'elf_x86_64_android, not $NEG_TARGET', got:" >&2
+  cat "$TMP_DIR/cross_rt_neg.err" >&2
   exit 1
 }
 
