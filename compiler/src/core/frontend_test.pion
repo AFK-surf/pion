@@ -465,6 +465,88 @@ test "p6b: pion.toml parser, topo_sort, E_IMPORT_CYCLE, and workspace deps json"
   let cyc_json = check_result_to_json(cyc_topo.diagnostics)
   assert_true(str_contains(cyc_json, "E_IMPORT_CYCLE"), "expected E_IMPORT_CYCLE")
 
+  // Self-cycle, unknown dep, duplicate package, and duplicate dep edge handling
+  let self_cyc = topo_sort_packages(["a"], [["a"]])
+  assert_true(str_contains(check_result_to_json(self_cyc.diagnostics), "E_IMPORT_CYCLE"), "self cycle")
+  let unk_topo = topo_sort_packages(["a"], [["missing"]])
+  assert_true(str_contains(check_result_to_json(unk_topo.diagnostics), "E_UNKNOWN_PACKAGE"), "unknown dep")
+  let dup_pkg = topo_sort_packages(["a", "a"], [[], []])
+  assert_true(str_contains(check_result_to_json(dup_pkg.diagnostics), "E_DUPLICATE_PACKAGE"), "dup pkg")
+  let dup_edge = topo_sort_packages(["app", "base"], [["base", "base"], []])
+  assert_true(dup_edge.diagnostics.length() == 0 && dup_edge.order.length() == 2, "dup edge ok")
+  assert_true(dup_edge.order[0] == 1 && dup_edge.order[1] == 0, "dup edge order")
+
+  // Canonical lexicographic Kahn order: invariant across node permutations,
+  // dependency list permutations, and downward-closed subgraph restriction.
+  let ord_names = fn(ns : Array[String], ds : Array[Array[String]]) -> String {
+    let t = topo_sort_packages(ns, ds)
+    assert_true(t.diagnostics.length() == 0, "canonical topo diag empty")
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < t.order.length() {
+      if k > 0 { sb.write_string(",") }
+      sb.write_string(ns[t.order[k]])
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  let sub_a = ord_names(
+    ["app", "host", "view", "paint", "pixels", "dmath", "zip", "signals", "text", "flex"],
+    [
+      ["host", "signals", "view"],
+      ["paint", "pixels", "text", "dmath", "zip"],
+      ["flex", "signals", "paint"],
+      ["pixels", "dmath"],
+      ["dmath"],
+      [],
+      [],
+      [],
+      ["dmath"],
+      [],
+    ],
+  )
+  let sub_b = ord_names(
+    ["zip", "text", "signals", "pixels", "paint", "flex", "dmath", "view", "host", "app"],
+    [
+      [],
+      ["dmath"],
+      [],
+      ["dmath"],
+      ["dmath", "pixels"],
+      [],
+      [],
+      ["paint", "signals", "flex"],
+      ["zip", "dmath", "text", "pixels", "paint"],
+      ["view", "signals", "host"],
+    ],
+  )
+  let want_sub = "dmath,flex,pixels,paint,signals,text,view,zip,host,app"
+  assert_true(sub_a == want_sub, "canonical order sub_a=" + sub_a)
+  assert_true(sub_b == want_sub, "canonical order sub_b=" + sub_b)
+  // Supergraph with unrelated workspace members (including lexicographically smaller & larger)
+  let sup_names = [
+    "aaa_extra", "zzz_extra", "zip", "text", "signals", "pixels", "paint",
+    "flex", "dmath", "view", "host", "app", "mid_extra",
+  ]
+  let sup_deps : Array[Array[String]] = [
+    [], ["host"], [], ["dmath"], [], ["dmath"], ["pixels", "dmath"],
+    [], [], ["flex", "signals", "paint"], ["paint", "pixels", "text", "dmath", "zip"],
+    ["host", "signals", "view"], ["signals"],
+  ]
+  let sup_topo = topo_sort_packages(sup_names, sup_deps)
+  assert_true(sup_topo.diagnostics.length() == 0, "supergraph ok")
+  let filt = StringBuilder()
+  let mut sk = 0
+  while sk < sup_topo.order.length() {
+    let nm = sup_names[sup_topo.order[sk]]
+    if nm != "aaa_extra" && nm != "zzz_extra" && nm != "mid_extra" {
+      if filt.to_string().length() > 0 { filt.write_string(",") }
+      filt.write_string(nm)
+    }
+    sk = sk + 1
+  }
+  assert_true(filt.to_string() == want_sub, "downward-closed subgraph parity: " + filt.to_string())
+
   let ws_json = query_workspace_deps_json(
     ["math", "app"],
     [[], ["math"]],

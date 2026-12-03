@@ -1949,6 +1949,218 @@ if ! cmp -s "$TMP_DIR/d5_ren_cold/app" "$TMP_DIR/d5_ren_warm/app" || [ "$D5_REN_
   echo "FAIL [D.5-empty-stub-rename]: expected tiny/src/new.pion:1: cold='$D5_REN_COLD_PANIC' warm='$D5_REN_WARM_PANIC'" >&2
   exit 1
 fi
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity): OK"
+
+# D.6: Canonical lexicographic topological order for `init_consts` & cross-root CAS parity
+#      (shared CAS warmed by root `pionc test --release` vs fresh empty CAS vs reordered `[dependencies]`,
+#       plus Native `is_entry` vs `is_lib_only` CAS key isolation when a package with `fn main()` is also a dep)
+TOPO_WS="$TMP_DIR/ws_canonical_topo"
+mkdir -p "$TOPO_WS/dmath/src" "$TOPO_WS/zip/src" "$TOPO_WS/pixels/src" "$TOPO_WS/paint/src" \
+  "$TOPO_WS/signals/src" "$TOPO_WS/text/src" "$TOPO_WS/flex/src" "$TOPO_WS/host/src" \
+  "$TOPO_WS/view/src" "$TOPO_WS/app/src" "$TOPO_WS/extra_wrap/src" "$TOPO_WS/zzz_dev_helper/src"
+cat > "$TOPO_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["zip", "text", "signals", "flex", "dmath", "pixels", "paint", "view", "host", "app", "extra_wrap", "zzz_dev_helper"]
+EOF
+cat > "$TOPO_WS/zzz_dev_helper/pion.toml" <<'EOF'
+[package]
+name = "zzz_dev_helper"
+version = "0.1.0"
+EOF
+cat > "$TOPO_WS/zzz_dev_helper/src/lib.pion" <<'EOF'
+pub fn dev_ok() -> Int { 1 }
+EOF
+for p in dmath zip signals flex; do
+  if [ "$p" = "dmath" ]; then
+    # Add a `[dev-dependencies]` edge pointing outside `host`/`app`'s production closure
+    # (`zzz_dev_helper` sorts after `zip`/`flex`/`signals`), verifying `pionc test` dev
+    # edges never perturb production `init_consts` order in shared CAS `.o` files.
+    cat > "$TOPO_WS/$p/pion.toml" <<'EOF'
+[package]
+name = "dmath"
+version = "0.1.0"
+[dev-dependencies]
+zzz_dev_helper = { path = "../zzz_dev_helper" }
+EOF
+    cat > "$TOPO_WS/$p/src/lib.pion" <<'EOF'
+pub let TAG_dmath : String = "dmath" + "_c"
+pub fn val_dmath() -> Int { TAG_dmath.length() }
+EOF
+    cat > "$TOPO_WS/$p/src/dmath_test.pion" <<'EOF'
+import "zzz_dev_helper"
+test "t_dmath" { if val_dmath() + zzz_dev_helper::dev_ok() <= 0 { panic("bad") } }
+EOF
+  else
+    cat > "$TOPO_WS/$p/pion.toml" <<EOF
+[package]
+name = "$p"
+version = "0.1.0"
+EOF
+    cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
+pub let TAG_$p : String = "$p" + "_c"
+pub fn val_$p() -> Int { TAG_$p.length() }
+test "t_$p" { if val_$p() <= 0 { panic("bad") } }
+EOF
+  fi
+done
+for p in pixels text; do
+  cat > "$TOPO_WS/$p/pion.toml" <<EOF
+[package]
+name = "$p"
+version = "0.1.0"
+[dependencies]
+dmath = { path = "../dmath" }
+EOF
+  cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
+import "dmath"
+pub let TAG_$p : String = dmath::TAG_dmath + "_$p"
+pub fn val_$p() -> Int { TAG_$p.length() }
+test "t_$p" { if val_$p() <= 0 { panic("bad") } }
+EOF
+done
+cat > "$TOPO_WS/paint/pion.toml" <<'EOF'
+[package]
+name = "paint"
+version = "0.1.0"
+[dependencies]
+pixels = { path = "../pixels" }
+dmath = { path = "../dmath" }
+EOF
+cat > "$TOPO_WS/paint/src/lib.pion" <<'EOF'
+import "pixels"
+import "dmath"
+pub let TAG_paint : String = pixels::TAG_pixels + dmath::TAG_dmath
+pub fn val_paint() -> Int { TAG_paint.length() }
+test "t_paint" { if val_paint() <= 0 { panic("bad") } }
+EOF
+cat > "$TOPO_WS/host/pion.toml" <<'EOF'
+[package]
+name = "host"
+version = "0.1.0"
+[dependencies]
+paint = { path = "../paint" }
+pixels = { path = "../pixels" }
+text = { path = "../text" }
+dmath = { path = "../dmath" }
+zip = { path = "../zip" }
+EOF
+cat > "$TOPO_WS/host/src/lib.pion" <<'EOF'
+import "paint"
+import "pixels"
+import "text"
+import "dmath"
+import "zip"
+pub let TAG_host : String = paint::TAG_paint + pixels::TAG_pixels + text::TAG_text + dmath::TAG_dmath + zip::TAG_zip
+pub fn val_host() -> Int { TAG_host.length() }
+test "t_host" { if val_host() <= 0 { panic("bad") } }
+EOF
+cat > "$TOPO_WS/view/pion.toml" <<'EOF'
+[package]
+name = "view"
+version = "0.1.0"
+[dependencies]
+flex = { path = "../flex" }
+signals = { path = "../signals" }
+paint = { path = "../paint" }
+EOF
+cat > "$TOPO_WS/view/src/lib.pion" <<'EOF'
+import "flex"
+import "signals"
+import "paint"
+pub let TAG_view : String = flex::TAG_flex + signals::TAG_signals + paint::TAG_paint
+pub fn val_view() -> Int { TAG_view.length() }
+test "t_view" { if val_view() <= 0 { panic("bad") } }
+EOF
+cat > "$TOPO_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+host = { path = "../host" }
+signals = { path = "../signals" }
+view = { path = "../view" }
+EOF
+cat > "$TOPO_WS/app/src/main.pion" <<'EOF'
+import "host"
+import "signals"
+import "view"
+pub fn helper_from_app() -> Int { host::val_host() + signals::val_signals() + view::val_view() }
+pub fn main(world : World) -> Unit {
+  io_println(world, helper_from_app().to_string())
+}
+EOF
+# `extra_wrap` depends on `app` (which has `fn main()`) so workspace `pionc test --release`
+# compiles `app` as a library (`is_entry=false`) into the shared CAS before `pionc build app`!
+cat > "$TOPO_WS/extra_wrap/pion.toml" <<'EOF'
+[package]
+name = "extra_wrap"
+version = "0.1.0"
+[dependencies]
+app = { path = "../app" }
+EOF
+cat > "$TOPO_WS/extra_wrap/src/lib.pion" <<'EOF'
+import "app"
+test "t_extra_wrap" { if app::helper_from_app() <= 0 { panic("bad") } }
+EOF
+
+CAS_D6_SHARED="$TMP_DIR/cas_d6_shared"
+CAS_D6_EMPTY="$TMP_DIR/cas_d6_empty"
+CAS_D6_REORD="$TMP_DIR/cas_d6_reord"
+mkdir -p "$CAS_D6_SHARED" "$CAS_D6_EMPTY" "$CAS_D6_REORD" \
+  "$TMP_DIR/d6_shared" "$TMP_DIR/d6_empty" "$TMP_DIR/d6_reord" "$TMP_DIR/d6_out"
+
+# 1. Warm shared CAS via root `pionc test --release` (compiles deps + `app` as lib with workspace member order)
+PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" test --release --jobs 4 "$TOPO_WS" >/dev/null
+# 2. Build `app` in shared CAS (must NOT collide with lib-only `app.o`, and deps/binary must match empty CAS byte-for-byte;
+#    use identical output basename `app` across subdirectories so macOS ad-hoc Mach-O codesign identifier matches!)
+PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_shared/app" >/dev/null
+PION_CACHE_DIR="$CAS_D6_EMPTY" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_empty/app" >/dev/null
+D6_OUT_SHARED="$("$TMP_DIR/d6_shared/app")"
+D6_OUT_EMPTY="$("$TMP_DIR/d6_empty/app")"
+if [ -z "$D6_OUT_SHARED" ] || [ "$D6_OUT_SHARED" != "$D6_OUT_EMPTY" ]; then
+  echo "FAIL [D.6-run]: shared='$D6_OUT_SHARED' empty='$D6_OUT_EMPTY'" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/d6_shared/app" "$TMP_DIR/d6_empty/app"; then
+  echo "FAIL [D.6-shared-vs-empty-bin]: native release binary differed between shared CAS (post ws test) and empty CAS" >&2
+  exit 1
+fi
+# 3. Also build Wasm32 before and after reordering `[dependencies]` in `app/pion.toml` and `host/pion.toml`:
+#    both native & Wasm32 outputs must remain 100% byte-identical AND Wasm32 deps must HIT in shared CAS!
+PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --target wasm32 --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_w1.wasm" >/dev/null
+cat > "$TOPO_WS/host/pion.toml" <<'EOF'
+[package]
+name = "host"
+version = "0.1.0"
+[dependencies]
+zip = { path = "../zip" }
+dmath = { path = "../dmath" }
+text = { path = "../text" }
+pixels = { path = "../pixels" }
+paint = { path = "../paint" }
+EOF
+cat > "$TOPO_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+view = { path = "../view" }
+signals = { path = "../signals" }
+host = { path = "../host" }
+EOF
+PION_CACHE_DIR="$CAS_D6_REORD" "$PIONC" build --release --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_reord/app" >/dev/null
+if ! cmp -s "$TMP_DIR/d6_empty/app" "$TMP_DIR/d6_reord/app"; then
+  echo "FAIL [D.6-reord-native]: reordering [dependencies] changed native release binary" >&2
+  exit 1
+fi
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --target wasm32 --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_w2.wasm" >/dev/null 2>"$TMP_DIR/d6_out/w2.trace"
+if ! cmp -s "$TMP_DIR/d6_out/app_w1.wasm" "$TMP_DIR/d6_out/app_w2.wasm"; then
+  echo "FAIL [D.6-reord-wasm]: reordering [dependencies] changed wasm32 release binary" >&2
+  exit 1
+fi
+grep -q "\[cas-wasm\] pkg=host HIT key=" "$TMP_DIR/d6_out/w2.trace" || {
+  echo "FAIL [D.6-reord-wasm-hit]: expected host Wasm32 CAS HIT after reordering [dependencies]" >&2
+  exit 1
+}
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

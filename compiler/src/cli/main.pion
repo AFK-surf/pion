@@ -13575,6 +13575,8 @@ fn drv_ws_run_dag_ex(
         upstream_sigs.push("__pion_entry__:no_main")
       } else if entry_symbol.length() > 0 && entry_symbol != "main" {
         upstream_sigs.push("__pion_entry__:" + entry_symbol)
+      } else {
+        upstream_sigs.push("__pion_entry__:main")
       }
     }
     let target_key = if is_wasm {
@@ -20330,16 +20332,46 @@ struct DrvTrans {
 }
 
 ///|
-/// Exact transitive dependency closure of every package, in topo order (`topo` / `topo_names`)
-/// and as sorted names (`names`, the CAS key's upstream list).
+/// Exact transitive dependency closure of every package, in caller topo order (`topo`),
+/// as sorted names (`names`, the CAS key's upstream list), and in canonical production-edge
+/// Kahn topological order (`topo_names`, used for `init_consts` and Wasm32 CAS keys so
+/// `[dev-dependencies]` edges in `pionc test` never alter production artifact order).
 fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
   let n = order.length()
   let name_to_topo : Map[String, Int] = Map([])
+  let mut has_dev_deps = false
   let mut k = 0
   while k < n {
-    name_to_topo.set(nodes[order[k]].name, k)
+    let nd = nodes[order[k]]
+    name_to_topo.set(nd.name, k)
+    if nd.dev_deps.length() > 0 {
+      has_dev_deps = true
+    }
     k = k + 1
   }
+  let prod_topo_idxs : Array[Int] = []
+  if has_dev_deps {
+    let pnames : Array[String] = []
+    let pdeps : Array[Array[String]] = []
+    k = 0
+    while k < nodes.length() {
+      pnames.push(nodes[k].name)
+      pdeps.push(nodes[k].deps)
+      k = k + 1
+    }
+    let pt = topo_sort_packages(pnames, pdeps)
+    if pt.diagnostics.length() == 0 && pt.order.length() == n {
+      let mut pi = 0
+      while pi < n {
+        match name_to_topo.get(nodes[pt.order[pi]].name) {
+          Some(ti) => prod_topo_idxs.push(ti)
+          None => ()
+        }
+        pi = pi + 1
+      }
+    }
+  }
+  let use_prod_order = prod_topo_idxs.length() == n
   let trans_dep_topo : Array[Array[Int]] = []
   let trans_dep_names : Array[Array[String]] = []
   let trans_dep_topo_names : Array[Array[String]] = []
@@ -20377,9 +20409,21 @@ fn drv_trans_deps(nodes : Array[PkgNodeInput], order : Array[Int]) -> DrvTrans {
         t_topo.push(u)
         let uname = nodes[order[u]].name
         t_names.push(uname)
-        t_topo_names.push(uname)
+        if !use_prod_order {
+          t_topo_names.push(uname)
+        }
       }
       u = u + 1
+    }
+    if use_prod_order {
+      let mut pi = 0
+      while pi < n {
+        let pu = prod_topo_idxs[pi]
+        if pu < k && seen[pu] {
+          t_topo_names.push(nodes[order[pu]].name)
+        }
+        pi = pi + 1
+      }
     }
     drv_sort_strings(t_names)
     trans_dep_topo.push(t_topo)
