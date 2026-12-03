@@ -2299,6 +2299,39 @@ int64_t pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bu
     return rc > 0 ? removed_bytes : -1;
 }
 
+int64_t pion_cli_cas_file_size_nofollow(const char *cache_dir, const char *bucket, const char *name) {
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *bucket_final = NULL;
+    BY_HANDLE_FILE_INFORMATION binfo;
+    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, &binfo, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return -1;
+    wchar_t *wn = pion_cli_utf8_to_wide(name, strlen(name));
+    if (!wn) { free(bucket_final); CloseHandle(hb); return -1; }
+    wchar_t *child_path = pion_cli_win_join_w(bucket_final, wn);
+    free(wn);
+    if (!child_path) { free(bucket_final); CloseHandle(hb); return -1; }
+    HANDLE hc = CreateFileW(
+        child_path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(child_path);
+    int64_t out_sz = -1;
+    if (hc != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION fi;
+        wchar_t *child_final = pion_cli_win_final_path_w(hc);
+        if (GetFileInformationByHandle(hc, &fi) && child_final &&
+            (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            pion_cli_win_is_direct_child_of(&binfo, child_final)) {
+            out_sz = (((int64_t)fi.nFileSizeHigh) << 32) | (int64_t)fi.nFileSizeLow;
+        }
+        free(child_final);
+        CloseHandle(hc);
+    }
+    free(bucket_final);
+    CloseHandle(hb);
+    return out_sz;
+}
+
 static void pion_cli_win_dir_stats_w(const wchar_t *dir, int depth, int64_t *files, int64_t *bytes) {
     if (depth > 32) return;
     if (depth > 0 && !pion_cli_win_is_real_dir_w(dir)) return;
@@ -2470,6 +2503,16 @@ int64_t pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bu
     int rc = unlinkat(bfd, name, 0);
     close(bfd);
     return rc == 0 ? sz : -1;
+}
+
+int64_t pion_cli_cas_file_size_nofollow(const char *cache_dir, const char *bucket, const char *name) {
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    if (bfd < 0) return -1;
+    struct stat st;
+    int ok = (fstatat(bfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode));
+    close(bfd);
+    return ok ? (st.st_size >= 0 ? (int64_t)st.st_size : 0) : -1;
 }
 
 static void pion_cli_posix_dir_stats_fd(int dfd, int depth, int64_t *files, int64_t *bytes) {

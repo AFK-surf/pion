@@ -1821,6 +1821,8 @@ extern "C" fn c_cli_cas_unlink_in_bucket_nofollow(cache_dir : Ptr, bucket : Ptr,
 
 extern "C" fn c_cli_cas_unlink_regular_if_old(cache_dir : Ptr, bucket : Ptr, name : Ptr, now_ms : Int64, grace_ms : Int64) -> Int64 = "pion_cli_cas_unlink_regular_if_old"
 
+extern "C" fn c_cli_cas_file_size_nofollow(cache_dir : Ptr, bucket : Ptr, name : Ptr) -> Int64 = "pion_cli_cas_file_size_nofollow"
+
 extern "C" fn c_cli_cas_dir_stats_nofollow(root_dir : Ptr, subdir : Ptr) -> Ptr = "pion_cli_cas_dir_stats_nofollow"
 
 ///|
@@ -1971,19 +1973,20 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
 }
 
 ///|
-/// Sums the actual on-disk regular-file sizes (no-follow) of all CAS artifacts
-/// belonging to one index key `ek` using `drv_cas_key_files`.
-fn drv_cas_key_disk_bytes(world : World, cache_dir : String, ek : String) -> Int64 {
+/// Sums the actual on-disk regular-file sizes (dirfd/handle-bound no-follow)
+/// of all CAS artifacts belonging to one index key `ek` using `drv_cas_key_files`.
+fn drv_cas_key_disk_bytes(_world : World, cache_dir : String, ek : String) -> Int64 {
   let files = drv_cas_key_files(ek)
+  let c = cache_dir
   let mut total = 0L
   let mut i = 0
   while i < files.length() {
     let (bucket, rel) = files[i]
-    if drv_lstat_kind(cache_dir + "/" + bucket) == 2 {
-      match drv_lstat_regular_size_allow_empty(world, cache_dir + "/" + bucket + "/" + rel) {
-        Some(sz) => total = total + sz
-        None => ()
-      }
+    let bk = bucket
+    let rn = rel
+    let sz = c_cli_cas_file_size_nofollow(drv_cpath(c), drv_cpath(bk), drv_cpath(rn))
+    if sz > 0L {
+      total = total + sz
     }
     i = i + 1
   }
@@ -3709,12 +3712,19 @@ fn drv_cas_publish_file_pinned(
 }
 
 ///|
-fn drv_cas_pin_clean_temp_dirs(world : World, pin : DrvCasPinSession) -> Unit {
+fn drv_cas_pin_clean_temp_dirs(world : World, pin : DrvCasPinSession) -> Option[String] {
+  let mut first_err : Option[String] = None
   let mut i = 0
   while i < pin.temp_dirs.length() {
     let d = pin.temp_dirs[i]
     if d.length() > 0 {
-      let _ = drv_clean_cstub_stage_dir(world, d)
+      match drv_drop_out_stage(world, d) {
+        Err(e) =>
+          if first_err is None {
+            first_err = Some(e)
+          }
+        Ok(_) => ()
+      }
     }
     i = i + 1
   }
@@ -3728,13 +3738,14 @@ fn drv_cas_pin_clean_temp_dirs(world : World, pin : DrvCasPinSession) -> Unit {
     i = i + 1
   }
   pin.temp_files.clear()
+  first_err
 }
 
 ///|
 /// Releases this process's pin files while the caller already holds
 /// `index.tsv.lock` (avoids self-deadlocking on `index.tsv.lock`).
 fn drv_cas_pin_close_unlocked(world : World, pin : DrvCasPinSession) -> Unit {
-  drv_cas_pin_clean_temp_dirs(world, pin)
+  let _ = drv_cas_pin_clean_temp_dirs(world, pin)
   if pin.data_path.length() > 0 {
     let _ = fs_remove(world, pin.data_path)
   }
@@ -3748,8 +3759,8 @@ fn drv_cas_pin_close_unlocked(world : World, pin : DrvCasPinSession) -> Unit {
 }
 
 ///|
-fn drv_cas_pin_close(world : World, pin : DrvCasPinSession) -> Unit {
-  drv_cas_pin_clean_temp_dirs(world, pin)
+fn drv_cas_pin_close_checked(world : World, pin : DrvCasPinSession) -> Option[String] {
+  let clean_err = drv_cas_pin_clean_temp_dirs(world, pin)
   if pin.data_path.length() > 0 {
     let _ = fs_remove(world, pin.data_path)
   }
@@ -3769,6 +3780,12 @@ fn drv_cas_pin_close(world : World, pin : DrvCasPinSession) -> Unit {
   if idx_lk >= 0L {
     c_fs_unlock(idx_lk)
   }
+  clean_err
+}
+
+///|
+fn drv_cas_pin_close(world : World, pin : DrvCasPinSession) -> Unit {
+  let _ = drv_cas_pin_close_checked(world, pin)
 }
 
 ///|
@@ -32646,7 +32663,16 @@ fn drv_main_dispatch(world : World) -> Int {
           }
           proc_exec(world, run_argv)
         }
-        drv_cas_pin_close(world, run_pin)
+        match drv_cas_pin_close_checked(world, run_pin) {
+          Some(ce) =>
+            if exec_rc == 0 {
+              io_eprintln(world, ce)
+              return 1
+            } else {
+              io_eprintln(world, "warning: " + ce)
+            }
+          None => ()
+        }
         return exec_rc
       }
     }
@@ -36203,8 +36229,12 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         Ok(_) => ()
       }
-      if cas_is_safe_key(w_cas_key) &&
-        drv_cas_publish_file_pinned(world, cache_dir, pin, [w_cas_key], tmp_wasm, cached_wasm) {
+      let wpub_st = if cas_is_safe_key(w_cas_key) {
+        drv_cas_publish_file_pinned_status(world, cache_dir, pin, [w_cas_key], tmp_wasm, cached_wasm)
+      } else {
+        0
+      }
+      if wpub_st == 1 {
         match drv_drop_out_stage(world, wstage) {
           Err(ce) => {
             drv_cas_pin_close(world, pin)
@@ -36214,6 +36244,15 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         wasm_shared = true
         bench_bin_path = cached_wasm
+      } else if wpub_st < 0 {
+        let _ = fs_remove(world, tmp_wasm)
+        let drop_res = drv_drop_out_stage(world, wstage)
+        drv_cas_pin_close(world, pin)
+        let err_msg = "failed to move bench wasm output into " + cached_wasm
+        match drv_staged_result(Err(err_msg), drop_res) {
+          Err(msg) => return drv_cmd_fail(world, as_json, msg)
+          Ok(_) => return drv_cmd_fail(world, as_json, err_msg)
+        }
       } else {
         private_bench_stage = wstage
         bench_bin_path = tmp_wasm
@@ -36458,8 +36497,12 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         Ok(_) => ()
       }
-      if cas_is_safe_key(bin_cas_key) &&
-        drv_cas_publish_file_pinned(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin) {
+      let npub_st = if cas_is_safe_key(bin_cas_key) {
+        drv_cas_publish_file_pinned_status(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin)
+      } else {
+        0
+      }
+      if npub_st == 1 {
         match drv_drop_out_stage(world, bstage) {
           Err(ce) => {
             drv_cas_pin_close(world, pin)
@@ -36469,6 +36512,15 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         nat_shared = true
         bench_bin_path = cached_bin
+      } else if npub_st < 0 {
+        let _ = fs_remove(world, bin_tmp)
+        let drop_res = drv_drop_out_stage(world, bstage)
+        drv_cas_pin_close(world, pin)
+        let err_msg = "failed to move bench binary output into " + cached_bin
+        match drv_staged_result(Err(err_msg), drop_res) {
+          Err(msg) => return drv_cmd_fail(world, as_json, msg)
+          Ok(_) => return drv_cmd_fail(world, as_json, err_msg)
+        }
       } else {
         private_bench_stage = bstage
         bench_bin_path = bin_tmp
@@ -36516,6 +36568,9 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   // Keep `pin` alive across `--list`, calibration, warmup, all sample runs,
   // and `--profile` execution so concurrent builds/prunes cannot evict the
   // bench executable or `.syms` sidecar while child processes are still using it.
+  // Pass `stage_ref` so `drv_bench_execute_pinned` drops any private stage BEFORE
+  // emitting stdout JSON/text (guaranteeing single-document `--json` output).
+  let stage_ref : Array[String] = [private_bench_stage]
   let run_rc = drv_bench_execute_pinned(
     world,
     bench_bin_path,
@@ -36535,18 +36590,20 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     samples,
     save_path,
     compare_path,
+    stage_ref,
   )
   let mut final_rc = run_rc
-  if private_bench_stage.length() > 0 {
-    match drv_drop_out_stage(world, private_bench_stage) {
-      Err(ce) =>
+  if stage_ref[0].length() > 0 {
+    match drv_drop_out_stage(world, stage_ref[0]) {
+      Err(ce) => {
+        io_eprintln(world, "warning: " + ce)
         if final_rc == 0 {
-          final_rc = drv_cmd_fail(world, as_json, ce)
-        } else {
-          io_eprintln(world, "warning: " + ce)
+          final_rc = 1
         }
+      }
       Ok(_) => ()
     }
+    stage_ref[0] = ""
   }
   if final_rc == 0 {
     drv_cas_post_run_evict(world, cache_dir, pin, bench_keep_keys)
@@ -36576,7 +36633,16 @@ fn drv_bench_execute_pinned(
   samples : Int,
   save_path : String,
   compare_path : String,
+  stage_ref : Array[String],
 ) -> Int {
+  let drop_private_stage = fn() -> Result[Unit, String] {
+    if stage_ref.length() == 0 || stage_ref[0].length() == 0 {
+      return Ok(())
+    }
+    let d = stage_ref[0]
+    stage_ref[0] = ""
+    drv_drop_out_stage(world, d)
+  }
   // Discover benches via `--list`
   let rt_mjs = if is_wasm { drv_resolve_wasm_rt(world) } else { "" }
   let list_argv : Array[String] = if is_wasm {
@@ -36608,6 +36674,10 @@ fn drv_bench_execute_pinned(
   let pionc_id = drv_self_image_id()
 
   if matched.length() == 0 {
+    match drop_private_stage() {
+      Err(ce) => return drv_cmd_fail(world, as_json, ce)
+      Ok(_) => ()
+    }
     if as_json {
       io_println(world, drv_bench_json_str(qbe_target, cpu_count, pionc_id, []))
     } else {
@@ -36770,6 +36840,10 @@ fn drv_bench_execute_pinned(
     bi = bi + 1
   }
 
+  match drop_private_stage() {
+    Err(ce) => return drv_cmd_fail(world, as_json, ce)
+    Ok(_) => ()
+  }
   let report_json = drv_bench_json_str(qbe_target, cpu_count, pionc_id, results)
   if save_path.length() > 0 {
     drv_ensure_parent_dir(world, save_path)

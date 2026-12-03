@@ -748,6 +748,27 @@ rm -f "$CAS6_EMITOBJ/obj/$OBJ_NAME"
 mkdir -p "$CAS6_EMITOBJ/obj/$OBJ_NAME"
 PION_CACHE_DIR="$CAS6_EMITOBJ" "$PIONC" build --emit-obj "$TMP_DIR/emitted2.o" "$TMP_DIR/hello world.pion"
 [ -s "$TMP_DIR/emitted2.o" ] || { echo "FAIL: --emit-obj failed when shared .o path was blocked by a directory" >&2; exit 1; }
-echo "(5-6) symlink CAS, strict bench+prune handshake, run live-pin, nolock/nopins/blocked-obj fallbacks -> OK"
+
+# Blocked benchbin target directory (pins/ & index.tsv.lock normal): bench MUST fail cleanly with 1 valid JSON object!
+CAS6_BBDIR="$TMP_DIR/cas6_bbdir"
+mkdir -p "$CAS6_BBDIR"
+PION_CACHE_DIR="$CAS6_BBDIR" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b.pion" > /dev/null
+python3 - "$CAS6_BBDIR" "$PIONC" "$TMP_DIR/b.pion" <<'PY'
+import json, os, subprocess, sys
+cas, pionc, bfile = sys.argv[1], sys.argv[2], sys.argv[3]
+bb = os.path.join(cas, "benchbin")
+bins = [f for f in os.listdir(bb) if not f.endswith((".o", ".s", ".ssa", ".syms"))]
+assert len(bins) == 1, f"expected 1 bench binary, got {bins}"
+target = os.path.join(bb, bins[0])
+os.remove(target)
+os.makedirs(target)
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+res = subprocess.run([pionc, "bench", "--json", "--iters", "1", "--samples", "1", bfile], env=env, capture_output=True, text=True)
+assert res.returncode != 0, f"expected bench failure when benchbin target is a directory, got rc=0 stdout={res.stdout}"
+doc = json.loads(res.stdout)
+assert doc.get("ok") is False, f"expected ok:false JSON error, got {doc}"
+PY
+echo "(5-6) symlink CAS, strict bench+prune handshake, run live-pin, nolock/nopins/blocked-obj/blocked-benchbin -> OK"
 
 echo "PASS: cas_orphan_gc_and_quota"
