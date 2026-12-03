@@ -2161,6 +2161,154 @@ grep -q "\[cas-wasm\] pkg=host HIT key=" "$TMP_DIR/d6_out/w2.trace" || {
   echo "FAIL [D.6-reord-wasm-hit]: expected host Wasm32 CAS HIT after reordering [dependencies]" >&2
   exit 1
 }
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation): OK"
+
+# ==============================================================================
+# Contract D.7: Dynamic LPT work-stealing pool for non-direct-object targets
+# (`PION_NO_DIRECT_OBJ=1` / Windows / ARM64 Linux / iOS / Android).
+# Proves that under `--jobs 2` with 5 packages, a slow unit occupying worker 0
+# does NOT stall worker 1 behind a lockstep batch barrier: worker 1 must steal
+# and finish >= 3 other units before releasing `slow_pkg` via FIFO (deadlocks
+# deterministically on any lockstep batch-of-2 implementation; zero `sleep`).
+# ==============================================================================
+D7_DIR="$TMP_DIR/d7_worksteal"
+D7_WS="$D7_DIR/ws"
+D7_CAS="$D7_DIR/cas"
+D7_DONE="$D7_DIR/done"
+D7_FIFO="$D7_DIR/release.fifo"
+mkdir -p "$D7_WS/slow_pkg/src" "$D7_WS/fast1/src" "$D7_WS/fast2/src" "$D7_WS/fast3/src" "$D7_WS/app/src" "$D7_CAS" "$D7_DONE"
+mkfifo "$D7_FIFO"
+
+cat > "$D7_WS/slow_pkg/pion.toml" <<'EOF'
+[package]
+name = "slow_pkg"
+version = "0.1.0"
+EOF
+{
+  echo 'pub fn slow_pkg_marker(x : Int) -> Int {'
+  echo '  let mut s = x'
+  i=0
+  while [ "$i" -lt 40 ]; do
+    echo "  s = s + ($i * 3 + 1)"
+    i=$((i + 1))
+  done
+  echo '  s'
+  echo '}'
+} > "$D7_WS/slow_pkg/src/lib.pion"
+
+for fn in fast1 fast2 fast3; do
+  cat > "$D7_WS/$fn/pion.toml" <<EOF
+[package]
+name = "$fn"
+version = "0.1.0"
+EOF
+  cat > "$D7_WS/$fn/src/lib.pion" <<EOF
+pub fn get_val(x : Int) -> Int { x + 1 }
+EOF
+done
+
+cat > "$D7_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+slow_pkg = { path = "../slow_pkg" }
+fast1 = { path = "../fast1" }
+fast2 = { path = "../fast2" }
+fast3 = { path = "../fast3" }
+EOF
+cat > "$D7_WS/app/src/main.pion" <<'EOF'
+import "slow_pkg"
+import "fast1"
+import "fast2"
+import "fast3"
+pub fn main(w : World) -> Int {
+  let v = slow_pkg::slow_pkg_marker(1) + fast1::get_val(1) + fast2::get_val(2) + fast3::get_val(3)
+  io_println(w, "d7=" + v.to_string())
+  0
+}
+EOF
+
+REAL_QBE="${PION_QBE:-${PION_QBE_BIN:-$ROOT_DIR/out/qbe}}"
+if [ ! -x "$REAL_QBE" ]; then
+  REAL_QBE="$(dirname "$PIONC")/qbe"
+fi
+D7_QBE_WRAP="$D7_DIR/qbe_wrap.sh"
+cat > "$D7_QBE_WRAP" <<EOF
+#!/bin/sh
+set -eu
+SSA=""
+for arg in "\$@"; do
+  SSA="\$arg"
+done
+if [ -f "\$SSA" ] && grep -q '^export function .*slow_pkg_marker(' "\$SSA" 2>/dev/null; then
+  # Block worker 0 until worker 1 has stolen and finished >= 3 fast units.
+  read _tok < "$D7_FIFO" || true
+  exec "$REAL_QBE" "\$@"
+fi
+"$REAL_QBE" "\$@"
+rc=\$?
+if [ "\$rc" -eq 0 ]; then
+  : > "$D7_DONE/u_\$\$.done"
+  cnt=\$(ls -1 "$D7_DONE"/*.done 2>/dev/null | wc -l | tr -d ' ')
+  if [ "\$cnt" -ge 3 ] && mkdir "$D7_DIR/released" 2>/dev/null; then
+    printf 'go\n' > "$D7_FIFO" &
+  fi
+fi
+exit "\$rc"
+EOF
+chmod +x "$D7_QBE_WRAP"
+
+# Bound the build with a kernel-wait deadline (zero sleep) so a lockstep-batch regression fails fast.
+D7_RC=0
+PION_NO_DIRECT_OBJ=1 PION_QBE="$D7_QBE_WRAP" PION_CACHE_DIR="$D7_CAS" \
+  python3 -c '
+import subprocess, sys
+try:
+    p = subprocess.Popen(sys.argv[1:])
+    sys.exit(p.wait(timeout=20))
+except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+    sys.exit(124)
+' "$PIONC" build --jobs 2 -o "$D7_DIR/app_bin" "$D7_WS/app" >"$D7_DIR/build.log" 2>&1 || D7_RC=$?
+if [ "$D7_RC" -ne 0 ]; then
+  echo "FAIL [D.7-worksteal]: non-direct-obj --jobs 2 failed/stalled (rc=$D7_RC; lockstep batch barrier?)" >&2
+  cat "$D7_DIR/build.log" >&2
+  exit 1
+fi
+if [ ! -d "$D7_DIR/released" ]; then
+  echo "FAIL [D.7-worksteal]: expected worker 1 to finish >=3 units and release FIFO" >&2
+  exit 1
+fi
+D7_OUT="$("$D7_DIR/app_bin")"
+if [ "$D7_OUT" != "d7=2390" ]; then
+  echo "FAIL [D.7-worksteal]: unexpected output '$D7_OUT' (expected d7=2390)" >&2
+  exit 1
+fi
+
+# Also exercise drv_build_multi_pkg_native's multi-file non-direct-obj pool path.
+D7_MULTI="$D7_DIR/multi"
+mkdir -p "$D7_MULTI" "$D7_DIR/cas_multi"
+cat > "$D7_MULTI/a.pion" <<'EOF'
+pub fn fa() -> Int { 10 }
+EOF
+cat > "$D7_MULTI/b.pion" <<'EOF'
+pub fn fb() -> Int { 20 }
+EOF
+cat > "$D7_MULTI/c.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "d7m=" + (fa() + fb()).to_string())
+  0
+}
+EOF
+PION_NO_DIRECT_OBJ=1 PION_CACHE_DIR="$D7_DIR/cas_multi" \
+  "$PIONC" build --jobs 2 -o "$D7_DIR/multi_bin" "$D7_MULTI/a.pion" "$D7_MULTI/b.pion" "$D7_MULTI/c.pion"
+D7M_OUT="$("$D7_DIR/multi_bin")"
+if [ "$D7M_OUT" != "d7m=30" ]; then
+  echo "FAIL [D.7-multi]: unexpected output '$D7M_OUT' (expected d7m=30)" >&2
+  exit 1
+fi
+
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
