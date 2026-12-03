@@ -1986,6 +1986,108 @@ static void test_mt_exec_capture_no_fd_leak(int argc, char **argv) {
     pion_rc_dec(w);
     printf("[PASS] mt_exec_capture_no_fd_leak (8 threads x 40 capture+spawn, no inherited pipe fds)\n");
 }
+#else
+typedef struct {
+    void *world;
+    void *bad_cnt;
+    void *payload;
+    const char *exe_path;
+    const char *dir_path;
+    int worker_id;
+    int is_exec;
+} WinNoInheritEnv;
+
+static void win_noinherit_env_drop(void *p) {
+    WinNoInheritEnv *e = (WinNoInheritEnv *)p;
+    if (e->world) pion_rc_dec(e->world);
+    if (e->bad_cnt) pion_rc_dec(e->bad_cnt);
+    if (e->payload) pion_rc_dec(e->payload);
+}
+
+static void win_noinherit_worker(void *env) {
+    WinNoInheritEnv *e = (WinNoInheritEnv *)env;
+    if (e->is_exec) {
+        for (int i = 0; i < 16; i++) {
+            void *cmd = pion_arr_new(2, 0);
+            void *s0 = pion_str_from_cstr(e->exe_path, (int64_t)strlen(e->exe_path));
+            void *s1 = pion_str_from_cstr("--win-exec-hold", 15);
+            pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s0);
+            pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s1);
+            int32_t rc = pion_world_exec(e->world, cmd);
+            pion_rc_dec(cmd);
+            if (rc != 0) pion_atomic_add(e->bad_cnt, 1);
+        }
+    } else {
+        char tmp_buf[512], dst_buf[512];
+        for (int i = 0; i < 120; i++) {
+            snprintf(tmp_buf, sizeof(tmp_buf), "%s/w%d_%d.ssa.tmp", e->dir_path, e->worker_id, i);
+            snprintf(dst_buf, sizeof(dst_buf), "%s/w%d_%d.ssa", e->dir_path, e->worker_id, i);
+            void *ptmp = pion_str_from_cstr(tmp_buf, (int64_t)strlen(tmp_buf));
+            void *pdst = pion_str_from_cstr(dst_buf, (int64_t)strlen(dst_buf));
+            int32_t wok = pion_world_fs_write(e->world, ptmp, e->payload);
+            int32_t rok = wok ? pion_world_fs_rename(e->world, ptmp, pdst) : 0;
+            int32_t rd_ok = 0;
+            void *rd = rok ? pion_world_fs_read(e->world, pdst, &rd_ok) : NULL;
+            if (!wok || !rok || !rd_ok || pion_str_len(rd) != pion_str_len(e->payload)) {
+                pion_atomic_add(e->bad_cnt, 1);
+            }
+            if (rd) pion_rc_dec(rd);
+            (void)pion_world_fs_remove(e->world, pdst);
+            (void)pion_world_fs_remove(e->world, ptmp);
+            pion_rc_dec(ptmp);
+            pion_rc_dec(pdst);
+        }
+    }
+}
+
+/* Regression test for Windows handle inheritance: concurrent `pion_world_exec`
+ * (`CreateProcessA(..., bInheritHandles=TRUE)`) must never inherit open `_wfopen`
+ * handles from sibling threads calling `pion_world_fs_write`/`fs_read`, which
+ * previously caused `MoveFileExW` to fail with `ERROR_SHARING_VIOLATION`. */
+static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    void *bad_cnt = pion_atomic_new(0);
+    char dir_buf[384];
+    snprintf(dir_buf, sizeof(dir_buf), "%s/pion_win_noinh_%d", pion_test_tmpdir(), pion_test_getpid());
+    void *pdir = pion_str_from_cstr(dir_buf, (int64_t)strlen(dir_buf));
+    assert(pion_world_fs_mkdir_p(w, pdir) == 1);
+
+    /* 128 KiB payload keeps `_wfopen` write handle open long enough to overlap `CreateProcessA`. */
+    size_t pay_len = 131072;
+    char *raw = (char *)malloc(pay_len);
+    assert(raw != NULL);
+    memset(raw, 'P', pay_len);
+    void *payload = pion_str_from_cstr(raw, (int64_t)pay_len);
+    free(raw);
+    pion_rc_freeze(payload);
+
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < 4; i++) {
+        WinNoInheritEnv *e = (WinNoInheritEnv *)pion_alloc_uninit(
+            (uint32_t)sizeof(WinNoInheritEnv), PION_TAG_STRUCT, win_noinherit_env_drop);
+        pion_rc_inc(w);
+        pion_rc_inc(bad_cnt);
+        pion_rc_inc(payload);
+        e->world = w;
+        e->bad_cnt = bad_cnt;
+        e->payload = payload;
+        e->exe_path = argv[0];
+        e->dir_path = dir_buf;
+        e->worker_id = i;
+        e->is_exec = (i < 2) ? 1 : 0;
+        pion_scope_spawn(sc, win_noinherit_worker, e);
+        pion_rc_dec(e);
+    }
+    pion_scope_end(sc);
+
+    assert(pion_atomic_load(bad_cnt) == 0);
+    (void)pion_fs_rmdir(dir_buf);
+    pion_rc_dec(pdir);
+    pion_rc_dec(payload);
+    pion_rc_dec(bad_cnt);
+    pion_rc_dec(w);
+    printf("[PASS] win_mt_fs_write_rename_with_exec (2 exec x 16 + 2 write/rename/read x 120, 0 sharing violations)\n");
+}
 #endif
 
 static void run_slab_bench(void) {
@@ -5913,6 +6015,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_scope_auto_reap();
             return 0;
+#ifdef _WIN32
+        } else if (strcmp(argv[i], "--win-exec-hold") == 0) {
+            Sleep(40);
+            return 0;
+#endif
         }
     }
 
@@ -5959,6 +6066,8 @@ int main(int argc, char **argv) {
     test_mt_world_exec(argc, argv);
 #ifndef _WIN32
     test_mt_exec_capture_no_fd_leak(argc, argv);
+#else
+    test_win_mt_fs_write_rename_with_exec(argc, argv);
 #endif
     test_tcp_loopback_mt(argc, argv);
     test_event_loop_nb(argc, argv);
