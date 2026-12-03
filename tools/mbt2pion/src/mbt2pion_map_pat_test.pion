@@ -149,12 +149,13 @@ test "map-pat-fail-closed: invalid and unsupported map/struct patterns emit MBT2
   )
   assert_true(r2.blockers == 0 && r2.files[0].content.index_of("mbt_compat::MbtJson::True =>") >= 0, "standalone is with map literal lowers")
 
-  // 3. Non-string key `{ 1: x }`
+  // 3. Non-string key `{ 1: x }` (must emit diagnostic AND never silently drop the match arm)
   let r3 = map_pat_transpile_raw(
     "int_key.mbt",
     "pub fn f(m : Map[Int, Int]) -> Int { match m { { 1: x, .. } => x, _ => 0 } }\n",
   )
   assert_true(r3.blockers > 0 && map_pat_has_unsupported_diag(r3), "non-string key map pattern must fail closed")
+  assert_true(str_has(r3.files[0].content, "__mbt2pion_unsupported_match_arm__"), "non-string key arm must not be silently dropped")
 
   // 4. Duplicate key `{ "a": x, "a": y }`
   let r4 = map_pat_transpile_raw(
@@ -162,6 +163,7 @@ test "map-pat-fail-closed: invalid and unsupported map/struct patterns emit MBT2
     "pub fn f(m : Map[String, Int]) -> Int { match m { { \"a\": x, \"a\": y, .. } => x + y, _ => 0 } }\n",
   )
   assert_true(r4.blockers > 0 && map_pat_has_unsupported_diag(r4), "duplicate key map pattern must fail closed")
+  assert_true(str_has(r4.files[0].content, "__mbt2pion_unsupported_match_arm__"), "duplicate key arm must not be silently dropped")
 
   // 5. Unknown scrutinee type
   let r5 = map_pat_transpile_raw(
@@ -169,13 +171,51 @@ test "map-pat-fail-closed: invalid and unsupported map/struct patterns emit MBT2
     "pub fn f[T](x : T) -> Int { match x { { \"a\": _, .. } => 1, _ => 0 } }\n",
   )
   assert_true(r5.blockers > 0 && map_pat_has_unsupported_diag(r5), "unknown scrutinee type must fail closed")
+  assert_true(str_has(r5.files[0].content, "__mbt2pion_unsupported_match_arm__"), "unknown scrutinee arm must not be silently dropped")
 
-  // 6. Nested map/object pattern `{ "a": { "b": x } }`
+  // 6. Nested map/object pattern on non-Map/non-Json value type (`Map[String, Int]`) must fail closed and never drop arm
   let r6 = map_pat_transpile_raw(
-    "nested_map.mbt",
-    "pub fn f(j : Json) -> Int { match j { { \"a\": { \"b\": _, .. }, .. } => 1, _ => 0 } }\n",
+    "nested_map_bad_val.mbt",
+    "pub fn f(m : Map[String, Int]) -> Int { match m { { \"a\": { \"b\": _, .. }, .. } => 1, _ => 0 } }\n",
   )
-  assert_true(r6.blockers > 0 && map_pat_has_unsupported_diag(r6), "nested map pattern must fail closed")
+  assert_true(r6.blockers > 0 && map_pat_has_unsupported_diag(r6), "nested map pattern on Map[String, Int] must fail closed")
+  assert_true(str_has(r6.files[0].content, "__mbt2pion_unsupported_match_arm__"), "nested invalid map arm must not be silently dropped")
+
+  // 6b. Nested empty `{}` / duplicate decoded key / non-string key / `|` / `..rest` inside Json object pattern must fail closed & never drop arm
+  let r6b = map_pat_transpile_raw(
+    "nested_empty_json.mbt",
+    "pub fn f(j : Json) -> Int { match j { { \"a\": {}, .. } => 1, _ => 0 } }\n",
+  )
+  assert_true(r6b.blockers > 0 && map_pat_has_unsupported_diag(r6b), "nested empty {} in Json must fail closed")
+  assert_true(str_has(r6b.files[0].content, "__mbt2pion_unsupported_match_arm__"), "nested empty {} arm must not be silently dropped")
+
+  let r6c = map_pat_transpile_raw(
+    "nested_dup_key.mbt",
+    "pub fn f(j : Json) -> Int { match j { { \"a\": { \"x\": true, \"\\u0078\": false, .. }, .. } => 1, _ => 0 } }\n",
+  )
+  assert_true(r6c.blockers > 0 && map_pat_has_unsupported_diag(r6c), "nested decoded duplicate key must fail closed")
+  assert_true(str_has(r6c.files[0].content, "__mbt2pion_unsupported_match_arm__"), "nested dup key arm must not be silently dropped")
+
+  let r6d = map_pat_transpile_raw(
+    "nested_non_str_key.mbt",
+    "pub fn f(j : Json) -> Int { match j { { \"a\": { 1: true, .. }, .. } => 1, _ => 0 } }\n",
+  )
+  assert_true(r6d.blockers > 0 && map_pat_has_unsupported_diag(r6d), "nested non-string key must fail closed")
+  assert_true(str_has(r6d.files[0].content, "__mbt2pion_unsupported_match_arm__"), "nested non-string key arm must not be silently dropped")
+
+  let r6e = map_pat_transpile_raw(
+    "nested_arr_rest_bind.mbt",
+    "pub fn f(j : Json) -> Int { match j { { \"a\": [..rest], .. } => 1, _ => 0 } }\n",
+  )
+  assert_true(r6e.blockers > 0 && map_pat_has_unsupported_diag(r6e), "nested bound array rest ..rest must fail closed")
+  assert_true(str_has(r6e.files[0].content, "__mbt2pion_unsupported_match_arm__"), "nested ..rest arm must not be silently dropped")
+
+  let r6f = map_pat_transpile_raw(
+    "nested_is_dup_key.mbt",
+    "pub fn f(j : Json) -> Bool { j is { \"a\": true, \"\\u0061\": false, .. } }\n",
+  )
+  assert_true(r6f.blockers > 0 && map_pat_has_unsupported_diag(r6f), "duplicate key in `is` object pattern must fail closed")
+  assert_true(str_has(r6f.files[0].content, "__mbt2pion_unsupported_pattern__"), "failed `is` object pattern must emit compile-failing sentinel")
 
   // 7. Or-pattern combined with map pattern
   let r7 = map_pat_transpile_raw(
@@ -223,6 +263,7 @@ test "map-pat-fail-closed: invalid and unsupported map/struct patterns emit MBT2
     "pub fn f(opt : Option[Json]) -> Int { match opt { Some({ .. }) => 1, _ => 0 } }\n",
   )
   assert_true(r11c.blockers > 0 && map_pat_has_unsupported_diag(r11c), "Some({ .. }) on Option[Json] must fail closed")
+  assert_true(str_has(r11c.files[0].content, "__mbt2pion_unsupported_match_arm__"), "Some({ .. }) arm must not compile to silent false guard")
 
   // 12. Nested map pattern inside struct field pattern must fail closed
   let r12 = map_pat_transpile_raw(
@@ -230,6 +271,7 @@ test "map-pat-fail-closed: invalid and unsupported map/struct patterns emit MBT2
     "struct Wrap { j : Json }\npub fn f(w : Wrap) -> Int { match w { { j: { \"k\": true, .. } } => 1, _ => 0 } }\n",
   )
   assert_true(r12.blockers > 0 && map_pat_has_unsupported_diag(r12), "struct field containing map pattern must fail closed")
+  assert_true(str_has(r12.files[0].content, "__mbt2pion_unsupported_match_arm__"), "struct nested map arm must not compile to silent false guard")
 
   // 13. `is` pattern inside B3m guard must fail closed (prevents binder scope leak)
   let r13 = map_pat_transpile_raw(
@@ -317,4 +359,48 @@ test "lower-struct-pat-guards-fail-closed: invalid field returns false and emits
     }
   }
   assert_true(found, "lower_struct_pat_guards must emit MBT2PION_UNSUPPORTED_SYNTAX")
+}
+
+test "map-pat-nested-json-and-map: recursive nested Json/Map object and Json array patterns in match" {
+  let src = "pub fn extract_models(j : Json) -> Int {\n" +
+  "  match j {\n" +
+  "    { \"input\": { \"models\": Array(a), .. }, .. } => a.length()\n" +
+  "    { \"input\": { \"models\": [String(first), ..], .. } as inp, .. } if first == \"ok\" => inp.stringify().length()\n" +
+  "    { \"meta\"?: Some({ \"tag\": String(t), .. } as meta_j), .. } => t.length() + meta_j.stringify().length()\n" +
+  "    { \"rows\": [{ \"id\": String(id), .. }, ..], .. } => id.length()\n" +
+  "    _ => -1\n" +
+  "  }\n" +
+  "}\n" +
+  "pub fn match_nested_map(m : Map[String, Map[String, Int]]) -> Int {\n" +
+  "  match m {\n" +
+  "    { \"outer\": { \"inner\": x, .. }, .. } if x > 0 => x\n" +
+  "    _ => 0\n" +
+  "  }\n" +
+  "}\n"
+  let out = map_pat_transpile_ok("nested_json_map.mbt", src)
+  assert_true(str_has(out, ".get(\"input\")"), "must look up outer key input: " + out)
+  assert_true(str_has(out, ".get(\"models\")"), "must look up nested key models: " + out)
+  assert_true(str_has(out, "Some(mbt_compat::MbtJson::Array(a))"), "nested Array(a) must lower cleanly: " + out)
+  assert_true(str_has(out, "first == \"ok\""), "guard must see nested Json array binder first: " + out)
+  assert_true(str_has(out, "inp.stringify().length()"), "nested as binder inp must retain MbtJson type: " + out)
+  assert_true(str_has(out, ".get(\"meta\")"), "optional nested object must look up meta: " + out)
+  assert_true(str_has(out, ".get(\"tag\")"), "optional nested object must look up tag: " + out)
+  assert_true(str_has(out, ".get(\"rows\")"), "nested Json array of objects must look up rows: " + out)
+  assert_true(str_has(out, ".get(\"id\")"), "nested object inside Json array must look up id: " + out)
+  assert_true(str_has(out, ".get(\"outer\")") && str_has(out, ".get(\"inner\")"), "nested Map[String, Map[String, Int]] must lower both keys: " + out)
+  assert_true(!str_has(out, "__mbt2pion_unsupported_match_arm__"), "valid nested patterns must not emit unsupported sentinel: " + out)
+
+  // Guard purity must still be enforced on binders extracted from nested objects/arrays
+  let impure_nested = map_pat_transpile_raw(
+    "nested_impure_guard.mbt",
+    "fn check_arr(a : Array[Json]) -> Bool { a.length() > 0 }\n" +
+    "pub fn f(j : Json) -> Int {\n" +
+    "  match j {\n" +
+    "    { \"input\": { \"models\": Array(a), .. }, .. } if check_arr(a) => a.length()\n" +
+    "    _ => 0\n" +
+    "  }\n" +
+    "}\n",
+  )
+  assert_true(impure_nested.blockers > 0 && map_pat_has_unsupported_diag(impure_nested), "impure guard on nested binder must fail closed")
+  assert_true(str_has(impure_nested.files[0].content, "__mbt2pion_unsupported_match_arm__"), "impure nested guard arm must not be silently dropped")
 }

@@ -10468,6 +10468,578 @@ fn map_val_pat_has_unsupported_tok(tokens : Array[Token], s : Int, e : Int) -> B
   false
 }
 
+let MBT2PION_UNSUPPORTED_MATCH_ARM_SENTINEL : String = "__mbt2pion_unsupported_match_arm__()"
+
+///| Emit a guarded placeholder arm that always fails `pionc check` with `E_UNKNOWN_IDENT`
+///| instead of silently dropping an unsupported `match` arm (defense-in-depth for `--mode audit`).
+fn emit_unsupported_match_arm(
+  sb : StringBuilder,
+  lead_triv : String,
+  fa_triv : String,
+  trail_sep : String,
+) -> Unit {
+  sb.write_string(
+    lead_triv + "_ if " + MBT2PION_UNSUPPORTED_MATCH_ARM_SENTINEL + fa_triv +
+    "=> panic(\"mbt2pion: unsupported match arm\")" + trail_sep,
+  )
+}
+
+///| Find a top-level `as` keyword token index in `[a, b)`, or `-1` if absent.
+fn b3m_find_top_as(tokens : Array[Token], a : Int, b : Int) -> Int {
+  let mut top_as = -1
+  let mut k = a
+  let mut d = 0
+  while k < b {
+    let kk = tokens[k].kind
+    if kk == TokenKind::LParen || kk == TokenKind::LBracket || kk == TokenKind::LBrace { d = d + 1 }
+    else if kk == TokenKind::RParen || kk == TokenKind::RBracket || kk == TokenKind::RBrace { if d > 0 { d = d - 1 } }
+    else if d == 0 && kk == TokenKind::Keyword && tokens[k].raw == "as" { top_as = k }
+    k = k + 1
+  }
+  top_as
+}
+
+///| Lower a single leaf value pattern `[a, b)` inside a `B3m` map/JSON object pattern.
+fn b3m_lower_leaf_val_pat(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  a : Int,
+  b : Int,
+  is_opt_key : Bool,
+  is_json_val : Bool,
+  map_v_ty : String,
+  file : String,
+  arm_binder_tys : Map[String, String],
+  has_any_binders_ref : Array[Bool],
+) -> (String, Bool) {
+  if map_val_pat_has_unsupported_tok(tokens, a, b) {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[a].line,
+      tokens[a].col,
+      "unsupported sub-pattern (nested object/struct, array, float, range, or `|`) inside map/JSON object pattern (fail-closed)",
+    ))
+    return ("", false)
+  }
+  if pattern_contains_as_kw_f42(tokens, a, b) {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[a].line,
+      tokens[a].col,
+      "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
+    ))
+    return ("", false)
+  }
+  if pat_tokens_have_binders(tokens, a, b) {
+    has_any_binders_ref[0] = true
+  }
+  let eff_val_ty = if is_json_val { "mbt_compat::MbtJson" } else { map_v_ty }
+  record_b3m_val_binder_types(tokens, a, b, eff_val_ty, is_opt_key, is_json_val, arm_binder_tys)
+  let val_exp = if is_json_val {
+    if is_opt_key { "Option[mbt_compat::MbtJson]" } else { "mbt_compat::MbtJson" }
+  } else if map_v_ty.length() > 0 {
+    if is_opt_key { "Option[" + map_v_ty + "]" } else { map_v_ty }
+  } else {
+    ""
+  }
+  let saved_ve = ctx.expected_type_stack.length()
+  if val_exp.length() > 0 {
+    push_expected_type(ctx, val_exp)
+  }
+  let (pat_s, pat_ok) = lower_map_val_pat_b3m(
+    ctx,
+    tokens,
+    a,
+    b,
+    file,
+    is_json_val && !is_opt_key,
+    is_json_val && is_opt_key,
+  )
+  restore_expected_type_stack(ctx, saved_ve)
+  (pat_s, pat_ok)
+}
+
+///| Recursively lower a JSON array pattern `[p0, p1, ..]` inside a `B3m` map/JSON object pattern.
+fn b3m_lower_json_arr_pat(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  open_br : Int,
+  close_br : Int,
+  arr_var : String,
+  file : String,
+  steps : Array[ObjPatStep],
+  arm_binder_tys : Map[String, String],
+  has_any_binders_ref : Array[Bool],
+) -> Bool {
+  let pre : Array[(Int, Int)] = []
+  let suf : Array[(Int, Int)] = []
+  let mut has_rest = false
+  let mut i = open_br + 1
+  while i < close_br {
+    if tokens[i].kind == TokenKind::Comma {
+      i = i + 1
+      continue
+    }
+    let ie = obj_pat_item_end(tokens, i, close_br)
+    if ie == i + 1 && tokens[i].kind == TokenKind::DotDot {
+      if has_rest {
+        ctx.diags.push(diag_error(
+          "MBT2PION_UNSUPPORTED_SYNTAX",
+          file,
+          tokens[i].line,
+          tokens[i].col,
+          "duplicate `..` inside JSON array pattern in map/JSON object pattern (fail-closed)",
+        ))
+        return false
+      }
+      has_rest = true
+    } else if tokens[i].kind == TokenKind::DotDot {
+      ctx.diags.push(diag_error(
+        "MBT2PION_UNSUPPORTED_SYNTAX",
+        file,
+        tokens[i].line,
+        tokens[i].col,
+        "bound array rest `..name` inside map/JSON object pattern is not supported (fail-closed)",
+      ))
+      return false
+    } else if has_rest {
+      suf.push((i, ie))
+    } else {
+      pre.push((i, ie))
+    }
+    i = ie + 1
+  }
+  let n = pre.length() + suf.length()
+  steps.push(ObjPatStep::{
+    kind: 1,
+    subj: arr_var + ".length()" + (if has_rest { " >= " } else { " == " }) + n.to_string(),
+    pat: "",
+  })
+  let mut pi = 0
+  while pi < pre.length() {
+    let p = pre[pi]
+    if !b3m_lower_val_on_subj(ctx, tokens, p.0, p.1, arr_var + "[" + pi.to_string() + "]", true, "", file, steps, arm_binder_tys, has_any_binders_ref) {
+      return false
+    }
+    pi = pi + 1
+  }
+  let mut si = 0
+  while si < suf.length() {
+    let sp = suf[si]
+    let back = suf.length() - si
+    let el = arr_var + "[" + arr_var + ".length() - " + back.to_string() + "]"
+    if !b3m_lower_val_on_subj(ctx, tokens, sp.0, sp.1, el, true, "", file, steps, arm_binder_tys, has_any_binders_ref) {
+      return false
+    }
+    si = si + 1
+  }
+  true
+}
+
+///| Recursively lower a value pattern `[vs, ve)` against `subj` inside a `B3m` map/JSON object pattern.
+fn b3m_lower_val_on_subj(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  vs : Int,
+  ve : Int,
+  subj : String,
+  is_json_val : Bool,
+  map_v_ty : String,
+  file : String,
+  steps : Array[ObjPatStep],
+  arm_binder_tys : Map[String, String],
+  has_any_binders_ref : Array[Bool],
+) -> Bool {
+  let (a, b) = unwrap_outer_parens_range(tokens, vs, ve)
+  if a >= b {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[vs].line,
+      tokens[vs].col,
+      "empty value pattern inside map/JSON object pattern (fail-closed)",
+    ))
+    return false
+  }
+  let eff_val_ty = if is_json_val { "mbt_compat::MbtJson" } else { map_v_ty }
+  let top_as = b3m_find_top_as(tokens, a, b)
+  if top_as >= 0 {
+    if !(top_as > a && top_as + 2 == b &&
+      tokens[top_as + 1].kind == TokenKind::Ident && tokens[top_as + 1].raw != "_" &&
+      b3m_find_top_as(tokens, a, top_as) < 0) {
+      ctx.diags.push(diag_error(
+        "MBT2PION_UNSUPPORTED_SYNTAX",
+        file,
+        tokens[top_as].line,
+        tokens[top_as].col,
+        "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
+      ))
+      return false
+    }
+    let as_name = resolve_ident_in_scope(ctx, tokens[top_as + 1].raw)
+    has_any_binders_ref[0] = true
+    arm_binder_tys[tokens[top_as + 1].raw] = eff_val_ty
+    steps.push(ObjPatStep::{ kind: 2, subj: subj, pat: as_name })
+    return b3m_lower_val_on_subj(ctx, tokens, a, top_as, as_name, is_json_val, map_v_ty, file, steps, arm_binder_tys, has_any_binders_ref)
+  }
+  if tokens[a].kind == TokenKind::LBrace && find_matching_delim(tokens, a) == b - 1 {
+    if is_json_val {
+      let inner_obj = fresh_temp(ctx, "jm")
+      steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "mbt_compat::MbtJson::Object(" + inner_obj + ")" })
+      return b3m_lower_obj_entries(ctx, tokens, a, b - 1, inner_obj, true, "", file, steps, arm_binder_tys, has_any_binders_ref)
+    }
+    let (kind, inner_v) = obj_pat_scrut_kind(ctx, map_v_ty)
+    if kind == 2 {
+      return b3m_lower_obj_entries(
+        ctx,
+        tokens,
+        a,
+        b - 1,
+        subj,
+        is_unshadowed_mbt_json_type(ctx, inner_v),
+        inner_v,
+        file,
+        steps,
+        arm_binder_tys,
+        has_any_binders_ref,
+      )
+    }
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[a].line,
+      tokens[a].col,
+      "nested map/JSON object pattern requires statically known Json or Map[String, V] value type (fail-closed)",
+    ))
+    return false
+  }
+  if is_json_val && tokens[a].kind == TokenKind::LBracket && find_matching_delim(tokens, a) == b - 1 {
+    let arr_v = fresh_temp(ctx, "ja")
+    steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "mbt_compat::MbtJson::Array(" + arr_v + ")" })
+    return b3m_lower_json_arr_pat(ctx, tokens, a, b - 1, arr_v, file, steps, arm_binder_tys, has_any_binders_ref)
+  }
+  let (pat_s, pat_ok) = b3m_lower_leaf_val_pat(ctx, tokens, a, b, false, is_json_val, map_v_ty, file, arm_binder_tys, has_any_binders_ref)
+  if !pat_ok {
+    return false
+  }
+  if pat_s == "_" {
+    ()
+  } else if is_irrefutable_simple_pat(pat_s) {
+    steps.push(ObjPatStep::{ kind: 2, subj: subj, pat: pat_s })
+  } else {
+    steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: pat_s })
+  }
+  true
+}
+
+///| Recursively lower an optional-key (`"k"?: pat`) pattern `[vs, ve)` against `subj` (`Option[V]`).
+fn b3m_lower_opt_val_on_subj(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  vs : Int,
+  ve : Int,
+  subj : String,
+  is_json_val : Bool,
+  map_v_ty : String,
+  file : String,
+  steps : Array[ObjPatStep],
+  arm_binder_tys : Map[String, String],
+  has_any_binders_ref : Array[Bool],
+) -> Bool {
+  let (a, b) = unwrap_outer_parens_range(tokens, vs, ve)
+  if a >= b {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[vs].line,
+      tokens[vs].col,
+      "empty optional-key pattern inside map/JSON object pattern (fail-closed)",
+    ))
+    return false
+  }
+  let eff_val_ty = if is_json_val { "mbt_compat::MbtJson" } else { map_v_ty }
+  if a + 2 < b && tokens[a].kind == TokenKind::UpperIdent && tokens[a].raw == "Some" &&
+  tokens[a + 1].kind == TokenKind::LParen && find_matching_delim(tokens, a + 1) == b - 1 {
+    let (sa, sb) = unwrap_outer_parens_range(tokens, a + 2, b - 1)
+    let inner_as = b3m_find_top_as(tokens, sa, sb)
+    let is_inner_brace = sa < sb && tokens[sa].kind == TokenKind::LBrace && find_matching_delim(tokens, sa) == sb - 1
+    let is_inner_jarr = is_json_val && sa < sb && tokens[sa].kind == TokenKind::LBracket && find_matching_delim(tokens, sa) == sb - 1
+    if inner_as >= 0 {
+      if !(inner_as > sa && inner_as + 2 == sb &&
+        tokens[inner_as + 1].kind == TokenKind::Ident && tokens[inner_as + 1].raw != "_" &&
+        b3m_find_top_as(tokens, sa, inner_as) < 0) {
+        ctx.diags.push(diag_error(
+          "MBT2PION_UNSUPPORTED_SYNTAX",
+          file,
+          tokens[inner_as].line,
+          tokens[inner_as].col,
+          "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
+        ))
+        return false
+      }
+      let as_name = resolve_ident_in_scope(ctx, tokens[inner_as + 1].raw)
+      has_any_binders_ref[0] = true
+      arm_binder_tys[tokens[inner_as + 1].raw] = eff_val_ty
+      steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "Some(" + as_name + ")" })
+      return b3m_lower_val_on_subj(ctx, tokens, sa, inner_as, as_name, is_json_val, map_v_ty, file, steps, arm_binder_tys, has_any_binders_ref)
+    }
+    if is_inner_brace {
+      if is_json_val {
+        let inner_obj = fresh_temp(ctx, "jm")
+        steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "Some(mbt_compat::MbtJson::Object(" + inner_obj + "))" })
+        return b3m_lower_obj_entries(ctx, tokens, sa, sb - 1, inner_obj, true, "", file, steps, arm_binder_tys, has_any_binders_ref)
+      }
+      let (kind, inner_v) = obj_pat_scrut_kind(ctx, map_v_ty)
+      if kind == 2 {
+        let inner_obj = fresh_temp(ctx, "jm")
+        steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "Some(" + inner_obj + ")" })
+        return b3m_lower_obj_entries(
+          ctx,
+          tokens,
+          sa,
+          sb - 1,
+          inner_obj,
+          is_unshadowed_mbt_json_type(ctx, inner_v),
+          inner_v,
+          file,
+          steps,
+          arm_binder_tys,
+          has_any_binders_ref,
+        )
+      }
+      ctx.diags.push(diag_error(
+        "MBT2PION_UNSUPPORTED_SYNTAX",
+        file,
+        tokens[sa].line,
+        tokens[sa].col,
+        "nested map/JSON object pattern requires statically known Json or Map[String, V] value type (fail-closed)",
+      ))
+      return false
+    }
+    if is_inner_jarr {
+      let arr_v = fresh_temp(ctx, "ja")
+      steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: "Some(mbt_compat::MbtJson::Array(" + arr_v + "))" })
+      return b3m_lower_json_arr_pat(ctx, tokens, sa, sb - 1, arr_v, file, steps, arm_binder_tys, has_any_binders_ref)
+    }
+  }
+  let (pat_s, pat_ok) = b3m_lower_leaf_val_pat(ctx, tokens, a, b, true, is_json_val, map_v_ty, file, arm_binder_tys, has_any_binders_ref)
+  if !pat_ok {
+    return false
+  }
+  if pat_s == "_" {
+    ()
+  } else if is_irrefutable_simple_pat(pat_s) {
+    steps.push(ObjPatStep::{ kind: 2, subj: subj, pat: pat_s })
+  } else {
+    steps.push(ObjPatStep::{ kind: 0, subj: subj, pat: pat_s })
+  }
+  true
+}
+
+///| Recursively compile all entries inside `{ ... }` (`tokens[ob..=cb]`) against `obj_var`
+///| into `ObjPatStep`s, strictly enforcing non-empty, string-only, decoded-unique keys.
+fn b3m_lower_obj_entries(
+  ctx : StageAContext,
+  tokens : Array[Token],
+  ob : Int,
+  cb : Int,
+  obj_var : String,
+  is_json_val : Bool,
+  map_v_ty : String,
+  file : String,
+  steps : Array[ObjPatStep],
+  arm_binder_tys : Map[String, String],
+  has_any_binders_ref : Array[Bool],
+) -> Bool {
+  let mut saw_non_str_entry = false
+  let mut saw_bad_entry = false
+  let mut saw_dotdot = false
+  let mut bad_dotdot = false
+  let raw_entries : Array[(Int, Int, Int, Bool)] = []
+  let mut mi = ob + 1
+  while mi < cb {
+    if tokens[mi].kind == TokenKind::Comma {
+      mi = mi + 1
+      continue
+    }
+    let me = obj_pat_item_end(tokens, mi, cb)
+    if me == mi + 1 && tokens[mi].kind == TokenKind::DotDot {
+      if saw_dotdot { bad_dotdot = true } else { saw_dotdot = true }
+    } else if tokens[mi].kind == TokenKind::StringLit {
+      if mi + 2 < me && tokens[mi + 1].kind == TokenKind::Colon {
+        raw_entries.push((mi, mi + 2, me, false))
+      } else if mi + 3 < me && tokens[mi + 1].kind == TokenKind::Question && tokens[mi + 2].kind == TokenKind::Colon {
+        raw_entries.push((mi, mi + 3, me, true))
+      } else {
+        saw_bad_entry = true
+      }
+    } else {
+      saw_non_str_entry = true
+    }
+    mi = me + 1
+  }
+  if raw_entries.length() == 0 && !saw_non_str_entry {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[ob].line,
+      tokens[ob].col,
+      "empty map/JSON object pattern `{}` / `{ .. }` is not supported (fail-closed)",
+    ))
+    return false
+  }
+  if saw_non_str_entry || saw_bad_entry || bad_dotdot {
+    ctx.diags.push(diag_error(
+      "MBT2PION_UNSUPPORTED_SYNTAX",
+      file,
+      tokens[ob].line,
+      tokens[ob].col,
+      "unsupported or malformed entry inside map/JSON object pattern (fail-closed)",
+    ))
+    return false
+  }
+  let seen_keys : Map[String, Bool] = Map()
+  let decoded_key_lits : Array[String] = []
+  for ent in raw_entries {
+    let kt = tokens[ent.0]
+    match decode_and_reencode_mbt_string_key(kt.raw, file, kt.line, kt.col, ctx.diags) {
+      None => return false
+      Some((dedup_k, pion_lit)) => {
+        if seen_keys.contains(dedup_k) {
+          ctx.diags.push(diag_error(
+            "MBT2PION_UNSUPPORTED_SYNTAX",
+            file,
+            kt.line,
+            kt.col,
+            "duplicate key " + kt.raw + " in map/JSON object pattern (fail-closed)",
+          ))
+          return false
+        }
+        seen_keys[dedup_k] = true
+        decoded_key_lits.push(pion_lit)
+      }
+    }
+  }
+  let eff_val_ty = if is_json_val { "mbt_compat::MbtJson" } else { map_v_ty }
+  let mut eidx = 0
+  while eidx < raw_entries.length() {
+    let (_, vs, ve, is_opt_key) = raw_entries[eidx]
+    let key_lit = decoded_key_lits[eidx]
+    eidx = eidx + 1
+    let get_e = obj_var + ".get(" + key_lit + ")"
+    let (va, vb) = unwrap_outer_parens_range(tokens, vs, ve)
+    if va >= vb {
+      ctx.diags.push(diag_error(
+        "MBT2PION_UNSUPPORTED_SYNTAX",
+        file,
+        tokens[vs].line,
+        tokens[vs].col,
+        "empty value pattern inside map/JSON object pattern (fail-closed)",
+      ))
+      return false
+    }
+    let top_as = b3m_find_top_as(tokens, va, vb)
+    if is_opt_key {
+      if top_as >= 0 {
+        if !(top_as > va && top_as + 2 == vb &&
+          tokens[top_as + 1].kind == TokenKind::Ident && tokens[top_as + 1].raw != "_" &&
+          b3m_find_top_as(tokens, va, top_as) < 0) {
+          ctx.diags.push(diag_error(
+            "MBT2PION_UNSUPPORTED_SYNTAX",
+            file,
+            tokens[top_as].line,
+            tokens[top_as].col,
+            "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
+          ))
+          return false
+        }
+        let as_name = resolve_ident_in_scope(ctx, tokens[top_as + 1].raw)
+        has_any_binders_ref[0] = true
+        arm_binder_tys[tokens[top_as + 1].raw] = if eff_val_ty.length() > 0 { "Option[" + eff_val_ty + "]" } else { "" }
+        steps.push(ObjPatStep::{ kind: 2, subj: get_e, pat: as_name })
+        if !b3m_lower_opt_val_on_subj(ctx, tokens, va, top_as, as_name, is_json_val, map_v_ty, file, steps, arm_binder_tys, has_any_binders_ref) {
+          return false
+        }
+      } else if !b3m_lower_opt_val_on_subj(ctx, tokens, va, vb, get_e, is_json_val, map_v_ty, file, steps, arm_binder_tys, has_any_binders_ref) {
+        return false
+      }
+    } else if top_as >= 0 {
+      if !(top_as > va && top_as + 2 == vb &&
+        tokens[top_as + 1].kind == TokenKind::Ident && tokens[top_as + 1].raw != "_" &&
+        b3m_find_top_as(tokens, va, top_as) < 0) {
+        ctx.diags.push(diag_error(
+          "MBT2PION_UNSUPPORTED_SYNTAX",
+          file,
+          tokens[top_as].line,
+          tokens[top_as].col,
+          "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
+        ))
+        return false
+      }
+      let as_name = resolve_ident_in_scope(ctx, tokens[top_as + 1].raw)
+      has_any_binders_ref[0] = true
+      arm_binder_tys[tokens[top_as + 1].raw] = eff_val_ty
+      steps.push(ObjPatStep::{ kind: 0, subj: get_e, pat: "Some(" + as_name + ")" })
+      if !b3m_lower_val_on_subj(ctx, tokens, va, top_as, as_name, is_json_val, map_v_ty, file, steps, arm_binder_tys, has_any_binders_ref) {
+        return false
+      }
+    } else if tokens[va].kind == TokenKind::LBrace && find_matching_delim(tokens, va) == vb - 1 {
+      if is_json_val {
+        let inner_obj = fresh_temp(ctx, "jm")
+        steps.push(ObjPatStep::{ kind: 0, subj: get_e, pat: "Some(mbt_compat::MbtJson::Object(" + inner_obj + "))" })
+        if !b3m_lower_obj_entries(ctx, tokens, va, vb - 1, inner_obj, true, "", file, steps, arm_binder_tys, has_any_binders_ref) {
+          return false
+        }
+      } else {
+        let (kind, inner_v) = obj_pat_scrut_kind(ctx, map_v_ty)
+        if kind == 2 {
+          let inner_obj = fresh_temp(ctx, "jm")
+          steps.push(ObjPatStep::{ kind: 0, subj: get_e, pat: "Some(" + inner_obj + ")" })
+          if !b3m_lower_obj_entries(
+            ctx,
+            tokens,
+            va,
+            vb - 1,
+            inner_obj,
+            is_unshadowed_mbt_json_type(ctx, inner_v),
+            inner_v,
+            file,
+            steps,
+            arm_binder_tys,
+            has_any_binders_ref,
+          ) {
+            return false
+          }
+        } else {
+          ctx.diags.push(diag_error(
+            "MBT2PION_UNSUPPORTED_SYNTAX",
+            file,
+            tokens[va].line,
+            tokens[va].col,
+            "nested map/JSON object pattern requires statically known Json or Map[String, V] value type (fail-closed)",
+          ))
+          return false
+        }
+      }
+    } else if is_json_val && tokens[va].kind == TokenKind::LBracket && find_matching_delim(tokens, va) == vb - 1 {
+      let arr_v = fresh_temp(ctx, "ja")
+      steps.push(ObjPatStep::{ kind: 0, subj: get_e, pat: "Some(mbt_compat::MbtJson::Array(" + arr_v + "))" })
+      if !b3m_lower_json_arr_pat(ctx, tokens, va, vb - 1, arr_v, file, steps, arm_binder_tys, has_any_binders_ref) {
+        return false
+      }
+    } else {
+      let (pat_s, pat_ok) = b3m_lower_leaf_val_pat(ctx, tokens, va, vb, false, is_json_val, map_v_ty, file, arm_binder_tys, has_any_binders_ref)
+      if !pat_ok {
+        return false
+      }
+      steps.push(ObjPatStep::{ kind: 0, subj: get_e, pat: "Some(" + pat_s + ")" })
+    }
+  }
+  true
+}
+
 ///| Lower a single non-`as` value pattern `[vs, ve)` of a map/JSON object pattern entry.
 ///| When `is_json_val` is true, maps JSON boolean/string literals to `mbt_compat::MbtJson::*`
 ///| and rejects unsupported bare numeric literals (fail-closed).
@@ -20729,6 +21301,7 @@ fn lower_match_arms_with_ty(
         let is_map_scrut = !is_json_scrut && is_unshadowed_mbt_map_type(ctx, scrut_ty)
         let is_empty_brace_on_map_or_json = raw_entries.length() == 0 && !saw_non_str_entry && (is_json_scrut || is_map_scrut)
         if saw_str_key || is_empty_brace_on_map_or_json {
+          let fa_triv = guard_arrow_trivia(tokens[fa].leading_trivia)
           if is_empty_brace_on_map_or_json {
             ctx.diags.push(diag_error(
               "MBT2PION_UNSUPPORTED_SYNTAX",
@@ -20737,6 +21310,7 @@ fn lower_match_arms_with_ty(
               tokens[b3m_open].col,
               "empty map/JSON object pattern `{}` / `{ .. }` is not supported (fail-closed)",
             ))
+            emit_unsupported_match_arm(sb, lead_triv, fa_triv, trail_sep)
             handled_special = true
           } else if saw_non_str_entry || saw_bad_entry || bad_dotdot {
             ctx.diags.push(diag_error(
@@ -20746,6 +21320,7 @@ fn lower_match_arms_with_ty(
               tokens[b3m_open].col,
               "unsupported or malformed entry inside map/JSON object pattern (fail-closed)",
             ))
+            emit_unsupported_match_arm(sb, lead_triv, fa_triv, trail_sep)
             handled_special = true
           } else if !is_json_scrut && !is_map_scrut {
             ctx.diags.push(diag_error(
@@ -20755,6 +21330,7 @@ fn lower_match_arms_with_ty(
               tokens[b3m_open].col,
               "map/JSON object pattern requires statically known Json or Map[String, V] scrutinee type (fail-closed)",
             ))
+            emit_unsupported_match_arm(sb, lead_triv, fa_triv, trail_sep)
             handled_special = true
           } else {
             let (map_k_ty, map_v_ty) = if is_map_scrut { extract_map_kv_types(scrut_ty) } else { ("", "") }
@@ -20779,35 +21355,6 @@ fn lower_match_arms_with_ty(
                 "`is` pattern inside map/JSON object match guard is not supported (fail-closed)",
               ))
               b3m_ok = false
-            }
-            // Decode keys strictly, re-encode for Pion lexer, and dedup on decoded scalar values
-            let seen_keys : Map[String, Bool] = Map()
-            let decoded_key_lits : Array[String] = []
-            if b3m_ok {
-              for ent in raw_entries {
-                let kt = tokens[ent.0]
-                match decode_and_reencode_mbt_string_key(kt.raw, file, kt.line, kt.col, ctx.diags) {
-                  None => {
-                    b3m_ok = false
-                    break
-                  }
-                  Some((dedup_k, pion_lit)) => {
-                    if seen_keys.contains(dedup_k) {
-                      ctx.diags.push(diag_error(
-                        "MBT2PION_UNSUPPORTED_SYNTAX",
-                        file,
-                        kt.line,
-                        kt.col,
-                        "duplicate key " + kt.raw + " in map/JSON object pattern (fail-closed)",
-                      ))
-                      b3m_ok = false
-                      break
-                    }
-                    seen_keys[dedup_k] = true
-                    decoded_key_lits.push(pion_lit)
-                  }
-                }
-              }
             }
             // Always allocate hygienic `obj_var` so outer `as whole` never collides with inner binders
             let obj_var = fresh_temp(ctx, "jm")
@@ -20846,158 +21393,26 @@ fn lower_match_arms_with_ty(
                 arm_binder_tys[tokens[outer_as_tok].raw] = scrut_ty.trim()
               }
             }
-            let chain_entries : Array[(String, String, Bool)] = []
-            let all_as_obls : Array[(String, String, Bool)] = []
-            let mut has_any_binders = outer_as_raw.length() > 0
-            let eff_val_ty = if is_json_val_entry { "mbt_compat::MbtJson" } else { map_v_ty }
+            let steps : Array[ObjPatStep] = []
+            let has_any_binders_ref : Array[Bool] = [outer_as_raw.length() > 0]
             if b3m_ok {
-              let mut eidx = 0
-              while eidx < raw_entries.length() {
-                let (_, vs, ve, is_opt_key) = raw_entries[eidx]
-                let key_lit = decoded_key_lits[eidx]
-                eidx = eidx + 1
-                if map_val_pat_has_unsupported_tok(tokens, vs, ve) {
-                  ctx.diags.push(diag_error(
-                    "MBT2PION_UNSUPPORTED_SYNTAX",
-                    file,
-                    tokens[vs].line,
-                    tokens[vs].col,
-                    "unsupported sub-pattern (nested object/struct, array, float, range, or `|`) inside map/JSON object pattern (fail-closed)",
-                  ))
-                  b3m_ok = false
-                  break
-                }
-                if pat_tokens_have_binders(tokens, vs, ve) {
-                  has_any_binders = true
-                }
-                record_b3m_val_binder_types(tokens, vs, ve, eff_val_ty, is_opt_key, is_json_val_entry, arm_binder_tys)
-                let val_exp = if is_json_val_entry {
-                  if is_opt_key { "Option[mbt_compat::MbtJson]" } else { "mbt_compat::MbtJson" }
-                } else if map_v_ty.length() > 0 {
-                  if is_opt_key { "Option[" + map_v_ty + "]" } else { map_v_ty }
-                } else {
-                  ""
-                }
-                let saved_ve = ctx.expected_type_stack.length()
-                if val_exp.length() > 0 {
-                  push_expected_type(ctx, val_exp)
-                }
-                if pattern_contains_as_kw_f42(tokens, vs, ve) {
-                  let (va, vb) = unwrap_outer_parens_range(tokens, vs, ve)
-                  let mut top_as = -1
-                  let mut ak = va
-                  let mut ad = 0
-                  while ak < vb {
-                    let akk = tokens[ak].kind
-                    if akk == TokenKind::LParen || akk == TokenKind::LBracket || akk == TokenKind::LBrace { ad = ad + 1 }
-                    else if akk == TokenKind::RParen || akk == TokenKind::RBracket || akk == TokenKind::RBrace { if ad > 0 { ad = ad - 1 } }
-                    else if ad == 0 && akk == TokenKind::Keyword && tokens[ak].raw == "as" { top_as = ak }
-                    ak = ak + 1
-                  }
-                  if top_as > va && top_as + 2 == vb &&
-                  tokens[top_as + 1].kind == TokenKind::Ident && tokens[top_as + 1].raw != "_" &&
-                  !pattern_contains_as_kw_f42(tokens, va, top_as) {
-                    let as_name = resolve_ident_in_scope(ctx, tokens[top_as + 1].raw)
-                    let (inner_p, inner_ok) = lower_map_val_pat_b3m(
-                      ctx,
-                      tokens,
-                      va,
-                      top_as,
-                      file,
-                      is_json_val_entry && !is_opt_key,
-                      is_json_val_entry && is_opt_key,
-                    )
-                    restore_expected_type_stack(ctx, saved_ve)
-                    if !inner_ok {
-                      b3m_ok = false
-                      break
-                    }
-                    has_any_binders = true
-                    all_as_obls.push((as_name, inner_p, pat_tokens_have_binders(tokens, va, top_as)))
-                    chain_entries.push((key_lit, as_name, is_opt_key))
-                  } else if is_opt_key && top_as < 0 && va + 2 < vb &&
-                  tokens[va].kind == TokenKind::UpperIdent && tokens[va].raw == "Some" &&
-                  tokens[va + 1].kind == TokenKind::LParen && find_matching_delim(tokens, va + 1) == vb - 1 {
-                    let (sa, sb) = unwrap_outer_parens_range(tokens, va + 2, vb - 1)
-                    let mut inner_as = -1
-                    let mut sk = sa
-                    let mut sd = 0
-                    while sk < sb {
-                      let skk = tokens[sk].kind
-                      if skk == TokenKind::LParen || skk == TokenKind::LBracket || skk == TokenKind::LBrace { sd = sd + 1 }
-                      else if skk == TokenKind::RParen || skk == TokenKind::RBracket || skk == TokenKind::RBrace { if sd > 0 { sd = sd - 1 } }
-                      else if sd == 0 && skk == TokenKind::Keyword && tokens[sk].raw == "as" { inner_as = sk }
-                      sk = sk + 1
-                    }
-                    if inner_as > sa && inner_as + 2 == sb &&
-                    tokens[inner_as + 1].kind == TokenKind::Ident && tokens[inner_as + 1].raw != "_" &&
-                    !pattern_contains_as_kw_f42(tokens, sa, inner_as) {
-                      let as_name = resolve_ident_in_scope(ctx, tokens[inner_as + 1].raw)
-                      if is_json_val_entry {
-                        push_expected_type(ctx, "mbt_compat::MbtJson")
-                      } else if map_v_ty.length() > 0 {
-                        push_expected_type(ctx, map_v_ty)
-                      }
-                      let (inner_p, inner_ok) = lower_map_val_pat_b3m(
-                        ctx,
-                        tokens,
-                        sa,
-                        inner_as,
-                        file,
-                        is_json_val_entry,
-                        false,
-                      )
-                      restore_expected_type_stack(ctx, saved_ve)
-                      if !inner_ok {
-                        b3m_ok = false
-                        break
-                      }
-                      has_any_binders = true
-                      all_as_obls.push((as_name, inner_p, pat_tokens_have_binders(tokens, sa, inner_as)))
-                      chain_entries.push((key_lit, "Some(" + as_name + ")", true))
-                    } else {
-                      restore_expected_type_stack(ctx, saved_ve)
-                      ctx.diags.push(diag_error(
-                        "MBT2PION_UNSUPPORTED_SYNTAX",
-                        file,
-                        tokens[vs].line,
-                        tokens[vs].col,
-                        "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
-                      ))
-                      b3m_ok = false
-                      break
-                    }
-                  } else {
-                    restore_expected_type_stack(ctx, saved_ve)
-                    ctx.diags.push(diag_error(
-                      "MBT2PION_UNSUPPORTED_SYNTAX",
-                      file,
-                      tokens[vs].line,
-                      tokens[vs].col,
-                      "unsupported nested `as` pattern inside map/JSON object pattern (fail-closed)",
-                    ))
-                    b3m_ok = false
-                    break
-                  }
-                } else {
-                  let (pat_s, pat_ok) = lower_map_val_pat_b3m(
-                    ctx,
-                    tokens,
-                    vs,
-                    ve,
-                    file,
-                    is_json_val_entry && !is_opt_key,
-                    is_json_val_entry && is_opt_key,
-                  )
-                  restore_expected_type_stack(ctx, saved_ve)
-                  if !pat_ok {
-                    b3m_ok = false
-                    break
-                  }
-                  chain_entries.push((key_lit, pat_s, is_opt_key))
-                }
+              if !b3m_lower_obj_entries(
+                ctx,
+                tokens,
+                b3m_open,
+                cb,
+                obj_var,
+                is_json_val_entry,
+                map_v_ty,
+                file,
+                steps,
+                arm_binder_tys,
+                has_any_binders_ref,
+              ) {
+                b3m_ok = false
               }
             }
+            let has_any_binders = has_any_binders_ref[0]
             if b3m_ok && if_idx >= 0 && has_any_binders &&
             (!guard_tokens_are_pure(tokens, if_idx + 1, fa) ||
               !b3m_guard_ops_are_prim_pure(ctx, tokens, if_idx + 1, fa, arm_binder_tys)) {
@@ -21026,21 +21441,17 @@ fn lower_match_arms_with_ty(
               } else {
                 body_raw.trim()
               }
-              let (as_g, as_b) = if all_as_obls.length() > 0 {
-                expand_as_pat_obligations(ctx, all_as_obls, 0, eff_guard, eff_body)
-              } else {
-                let g0 = if eff_guard.length() > 0 { "(" + eff_guard + ")" } else { "true" }
-                (g0, eff_body)
-              }
-              let full_g = lower_string_map_pattern_chain(obj_var, chain_entries, as_g, "false")
+              let g0 = if eff_guard.length() > 0 { "(" + eff_guard + ")" } else { "true" }
+              let full_g = obj_pat_build(steps, g0, "false")
               let full_b = if has_any_binders {
-                lower_string_map_pattern_chain(obj_var, chain_entries, as_b, "panic(\"unreachable\")")
+                obj_pat_build(steps, eff_body, "panic(\"unreachable\")")
               } else {
-                as_b
+                eff_body
               }
               had_guarded_struct_arm = true
-              let fa_triv = guard_arrow_trivia(tokens[fa].leading_trivia)
               sb.write_string(lead_triv + outer_pat + " if (" + full_g + ")" + fa_triv + "=> " + full_b + trail_sep)
+            } else {
+              emit_unsupported_match_arm(sb, lead_triv, fa_triv, trail_sep)
             }
             handled_special = true
           }
@@ -21304,6 +21715,7 @@ fn lower_match_arms_with_ty(
         has_invalid_field = true
       }
       if has_invalid_field {
+        emit_unsupported_match_arm(sb, lead_triv, guard_arrow_trivia(tokens[fa].leading_trivia), trail_sep)
         handled_special = true
       } else {
         let nbg_sb = StringBuilder()
@@ -21382,6 +21794,7 @@ fn lower_match_arms_with_ty(
           tokens[i].col,
           "`as` pattern in unsupported position (or-branch, labeled arg, or array pattern) is not supported (fail-closed)",
         ))
+        emit_unsupported_match_arm(sb, lead_triv, guard_arrow_trivia(tokens[fa].leading_trivia), trail_sep)
         handled_special = true
       } else {
         match try_lower_simple_ctor_as_arm(ctx, outer_pat, as_obls, scrut_ty, guard_str, body_raw.trim()) {
@@ -21740,6 +22153,7 @@ fn lower_match_arms_with_ty(
             tokens[i].col,
             "array pattern cannot contain more than one `..` rest pattern",
           ))
+          emit_unsupported_match_arm(sb, lead_triv, guard_arrow_trivia(tokens[fa].leading_trivia), trail_sep)
           handled_special = true
         } else {
           let arr_var = if has_as { rename_keyword_ident(tokens[cbr + 2].raw) } else { fresh_temp(ctx, "ap") }
@@ -22195,6 +22609,7 @@ fn lower_match_arms_with_ty(
               tokens[i].col,
               "array rest pattern `..` is only supported at the end of an array pattern",
             ))
+            emit_unsupported_match_arm(sb, lead_triv, guard_arrow_trivia(tokens[fa].leading_trivia), trail_sep)
             handled_special = true
           } else {
             let outer_pat = "(" + join_comma(outer_pats) + ")"
@@ -28295,7 +28710,7 @@ fn expand_struct_pat_obligations(
     fi = fe + 1
   }
   if has_invalid_field {
-    return ("false", "panic(\"unreachable\")")
+    return (MBT2PION_UNSUPPORTED_MATCH_ARM_SENTINEL, "panic(\"mbt2pion: unsupported match arm\")")
   }
   if valid_field_count == 0 && !is_known_struct_type_for_pat(ctx, explicit_sname) {
     ctx.diags.push(diag_error(
@@ -28305,7 +28720,7 @@ fn expand_struct_pat_obligations(
       tokens[open_b].col,
       "empty object/struct pattern `{}` / `{ .. }` on non-struct or unknown type is not supported (fail-closed)",
     ))
-    return ("false", "panic(\"unreachable\")")
+    return (MBT2PION_UNSUPPORTED_MATCH_ARM_SENTINEL, "panic(\"mbt2pion: unsupported match arm\")")
   }
   let (inner_g, inner_b) = expand_struct_pat_obligations(
     ctx,
