@@ -191,6 +191,42 @@ pub fn main(w : World) -> Int {
   must(recs[0].oi == Some(-3) && recs[0].r == Err(CryptoErr::BadKey), "val struct flat array 0")
   must(recs[1].oi == None && recs[1].r == Ok(99), "val struct flat array 1")
 
+  // Unannotated if/match merging untyped Result arms (loop-tested for flag reset)
+  let mut ui = 0
+  while ui < 12 {
+    let r_if = if (ui & 1) == 0 { Ok(ui * 3 - 5) } else { Err(CryptoErr::BadTag) }
+    if (ui & 1) == 0 {
+      must(r_if == Ok(ui * 3 - 5), "unannotated if Ok")
+    } else {
+      must(r_if == Err(CryptoErr::BadTag), "unannotated if Err")
+    }
+    let r_m = match ui % 3 {
+      0 => Ok(ui + 10)
+      1 => Err(CryptoErr::BadKey)
+      _ => Err(CryptoErr::BadNonce)
+    }
+    if ui % 3 == 0 {
+      must(r_m == Ok(ui + 10), "unannotated match Ok")
+    } else if ui % 3 == 1 {
+      must(r_m == Err(CryptoErr::BadKey), "unannotated match Err1")
+    } else {
+      must(r_m == Err(CryptoErr::BadNonce), "unannotated match Err2")
+    }
+    let t_if = if (ui & 1) == 0 {
+      (Ok(ui), "ok_" + ui.to_string())
+    } else {
+      (Err(CryptoErr::ShortBuf), "err_" + ui.to_string())
+    }
+    if (ui & 1) == 0 {
+      must(t_if.0 == Ok(ui) && t_if.1 == "ok_" + ui.to_string(), "tuple if Ok")
+      must(t_if == (Ok(ui), "ok_" + ui.to_string()), "tuple eq untyped Ok")
+    } else {
+      must(t_if.0 == Err(CryptoErr::ShortBuf) && t_if.1 == "err_" + ui.to_string(), "tuple if Err")
+      must(t_if == (Err(CryptoErr::ShortBuf), "err_" + ui.to_string()), "tuple eq untyped Err")
+    }
+    ui = ui + 1
+  }
+
   let mut acc = 0
   let mut i = 0
   while i < 10000 {

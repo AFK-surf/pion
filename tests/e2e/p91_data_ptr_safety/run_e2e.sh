@@ -493,23 +493,23 @@ fn case10_jtbl_enum_match(e : Tag6) -> Int {
   }
 }
 
-// (10c) Tail Option[Int] scalarized match into caller slots (`qbe_emit_tail_opt_res_expr_into_slots`)
-// Outer `match` over `EBlock([EMatch(make_res_str(...))])` returning boxed `Option[Int]` triggers
+// (10c) Tail Option[Int64] scalarized match into caller slots (`qbe_emit_tail_opt_res_expr_into_slots`)
+// Outer `match` over `EBlock([EMatch(make_res_str(...))])` returning boxed `Option[Int64]` triggers
 // `qbe_try_emit_opt_res_scalarized` -> `qbe_emit_tail_opt_res_expr_into_slots` -> `@scnm_ok`/`@scnm_err`!
 fn case10c_tail_opt_slot_match(ok_flag : Bool, a : String, b : String) -> Int {
   match {
     match make_res_str(ok_flag, a, b) {
       Ok(s) => {
         let p = str_data_ptr(s)
-        Some(drop_owner([s]) + p91_c_str_sum(p))
+        Some((drop_owner([s]) + p91_c_str_sum(p)).to_int64())
       }
       Err(e) => {
         let p = str_data_ptr(e)
-        Some(drop_owner([e]) + p91_c_str_sum(p))
+        Some((drop_owner([e]) + p91_c_str_sum(p)).to_int64())
       }
     }
   } {
-    Some(v) => v
+    Some(v) => v as Int
     None => 0
   }
 }

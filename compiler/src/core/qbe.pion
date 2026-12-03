@@ -3722,27 +3722,128 @@ fn qbe_normalize_untyped_result_in_val(
       if !qbe_ty_has_packed_result(g, ty) {
         reg
       } else {
+        let obj_slots : Array[Int] = []
+        let tp_names : Array[String] = []
+        let tp_slots : Array[Array[Int]] = []
+        let vals : Array[String] = []
         let mut i = 0
         while i < elems.length() {
-          if qbe_ty_has_packed_result(g, elems[i]) {
-            let p = if i == 0 {
-              reg
+          let ety = subst_ty(elems[i], g.cur_type_subst)
+          let p = if i == 0 {
+            reg
+          } else {
+            let tp = qbe_tmp(g)
+            qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
+            tp
+          }
+          let cur = qbe_tmp(g)
+          qbe_emit(g, cur + " =l loadl " + p)
+          if qbe_ty_has_packed_result(g, ety) {
+            vals.push(qbe_normalize_untyped_result_in_val(g, cur, ety, false))
+          } else {
+            if qbe_is_obj_ty(g, ety) {
+              qbe_rc_inc(g, cur, ety)
             } else {
-              let tp = qbe_tmp(g)
-              qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
-              tp
+              match ety {
+                TParam(tn) => if qbe_tp_live(g, tn) { qbe_rc_inc(g, cur, ety) }
+                _ => ()
+              }
             }
-            let cur = qbe_tmp(g)
-            qbe_emit(g, cur + " =l loadl " + p)
-            let norm = qbe_normalize_untyped_result_in_val(g, cur, elems[i], dec_old)
-            qbe_emit(g, "storel " + norm + ", " + p)
+            vals.push(cur)
+          }
+          if qbe_is_obj_ty(g, ety) {
+            obj_slots.push(i)
+          } else {
+            match ety {
+              TParam(tn) => if qbe_tp_live(g, tn) { qbe_add_tp_drop_slot(tp_names, tp_slots, tn, i) }
+              _ => ()
+            }
           }
           i = i + 1
         }
-        reg
+        let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
+        let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
+        let alloc_sz = sz + drop_arg.tail_words.length() * 8
+        let new_obj = qbe_tmp(g)
+        qbe_emit(
+          g,
+          new_obj +
+          " =l call $pion_alloc_uninit(w " +
+          alloc_sz.to_string() +
+          ", w " +
+          (4 + drop_arg.tag_flags).to_string() +
+          ", l " +
+          drop_arg.drop_val +
+          ")",
+        )
+        i = 0
+        while i < elems.length() {
+          let p = if i == 0 {
+            new_obj
+          } else {
+            let tp = qbe_tmp(g)
+            qbe_emit(g, tp + " =l add " + new_obj + ", " + (i * 8).to_string())
+            tp
+          }
+          qbe_emit(g, "storel " + vals[i] + ", " + p)
+          i = i + 1
+        }
+        qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
+        if dec_old {
+          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+        }
+        new_obj
       }
     _ => reg
   }
+}
+
+///|
+fn qbe_record_untyped_res_arm(
+  g : QbeGen,
+  store_ty : Ty,
+  flag_slot : String,
+) -> String {
+  if qbe_ty_has_untyped_result(store_ty) {
+    let fs = if flag_slot == "" { qbe_alloc_slot4(g) } else { flag_slot }
+    qbe_emit(g, "storew 1, " + fs)
+    fs
+  } else {
+    if flag_slot != "" {
+      qbe_emit(g, "storew 0, " + flag_slot)
+    }
+    flag_slot
+  }
+}
+
+///|
+fn qbe_emit_cond_normalize_untyped_res(
+  g : QbeGen,
+  reg : String,
+  flag_slot : String,
+  out_ty : Ty,
+) -> String {
+  if flag_slot == "" || !qbe_ty_has_packed_result(g, out_ty) {
+    return reg
+  }
+  let res_slot = qbe_alloc_slot(g)
+  let flg = qbe_tmp(g)
+  let l_norm = qbe_lbl(g, "res_cnorm")
+  let l_keep = qbe_lbl(g, "res_ckeep")
+  let l_end = qbe_lbl(g, "res_cend")
+  qbe_emit(g, flg + " =w loadw " + flag_slot)
+  qbe_emit_term(g, "jnz " + flg + ", " + l_norm + ", " + l_keep)
+  qbe_emit_lbl(g, l_norm)
+  let nr = qbe_normalize_untyped_result_in_val(g, reg, out_ty, true)
+  qbe_emit(g, "storel " + nr + ", " + res_slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_keep)
+  qbe_emit(g, "storel " + reg + ", " + res_slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_end)
+  let out = qbe_tmp(g)
+  qbe_emit(g, out + " =l loadl " + res_slot)
+  out
 }
 
 ///|
@@ -26671,6 +26772,7 @@ fn qbe_ty_is_scalarizable_tuple(
         let ety = ets[i]
         if qbe_ty_is_unresolved_scalar(ety) ||
           qbe_ty_has_untyped_option(ety) ||
+          qbe_ty_has_untyped_result(ety) ||
           qbe_ty_has_param(ety) {
           return None
         }
@@ -27781,6 +27883,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
   let mut res_slot = ""
   let mut res_ty : Option[Ty] = qbe_probe_arms_ty(g, arms, Some(sc.ret_ty), expected)
   let mut saw_untyped_none = false
+  let mut untyped_res_flag = ""
   let mut all_term = true
   // Ok / Some branch
   qbe_emit_lbl(g, l_ok)
@@ -27864,6 +27967,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
         res_slot = qbe_alloc_slot_for(g, store_ty)
       }
       qbe_store_local_slot(g, qbe_coerce_val(g, sv, store_ty), res_slot, store_ty)
+      untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
     }
     qbe_scope_pop(g)
     if !arm_term {
@@ -27963,6 +28067,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
         res_slot = qbe_alloc_slot_for(g, store_ty)
       }
       qbe_store_local_slot(g, qbe_coerce_val(g, nv, store_ty), res_slot, store_ty)
+      untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
     }
     qbe_scope_pop(g)
     if !arm_term {
@@ -28004,6 +28109,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     Some(qval(qbe_zero_reg(final_ty), final_ty))
   } else {
     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+    r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
     if saw_untyped_none {
       r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
     }
@@ -28057,6 +28163,7 @@ fn qbe_try_emit_scalar_opt_res_match(
     expected,
   )
   let mut saw_untyped_none = false
+  let mut untyped_res_flag = ""
   qbe_emit_lbl(g, l_ok)
   g.known_min_len_arrs = qbe_clone_int_map(pre_kml)
   g.block_immut_fields = Map([])
@@ -28108,6 +28215,7 @@ fn qbe_try_emit_scalar_opt_res_match(
       res_slot = qbe_alloc_slot_for(g, store_ty)
     }
     qbe_store_local_slot(g, qbe_coerce_val(g, sv, store_ty), res_slot, store_ty)
+    untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
   }
   qbe_scope_pop(g)
   let ok_kml = g.known_min_len_arrs
@@ -28162,6 +28270,7 @@ fn qbe_try_emit_scalar_opt_res_match(
       res_slot = qbe_alloc_slot_for(g, store_ty)
     }
     qbe_store_local_slot(g, qbe_coerce_val(g, nv, store_ty), res_slot, store_ty)
+    untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
   }
   qbe_scope_pop(g)
   let err_kml = g.known_min_len_arrs
@@ -28190,6 +28299,7 @@ fn qbe_try_emit_scalar_opt_res_match(
     Some(qval(qbe_zero_reg(final_ty), final_ty))
   } else {
     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+    r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
     if saw_untyped_none {
       r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
     }
@@ -37562,6 +37672,7 @@ fn qbe_emit_int_dispatch(
     qbe_probe_switch_arms_ty(g, arms, default_expr_opt, default_bind_name, expected)
   }
   let mut saw_untyped_none = false
+  let mut untyped_res_flag = ""
   let mut all_term = true
   let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
   let mut merged_kml : Option[Map[String, Int]] = None
@@ -37607,6 +37718,7 @@ fn qbe_emit_int_dispatch(
           res_slot = qbe_alloc_slot_for(g, store_ty)
         }
         qbe_store_local_slot(g, qbe_coerce_val(g, av, store_ty), res_slot, store_ty)
+        untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
       }
     }
     qbe_scope_pop(g)
@@ -37662,6 +37774,7 @@ fn qbe_emit_int_dispatch(
             res_slot = qbe_alloc_slot_for(g, store_ty)
           }
           qbe_store_local_slot(g, qbe_coerce_val(g, dv, store_ty), res_slot, store_ty)
+          untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
         }
       }
       qbe_scope_pop(g)
@@ -37704,6 +37817,7 @@ fn qbe_emit_int_dispatch(
       qval(qbe_zero_reg(final_ty), final_ty)
     } else {
       let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+      r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
       if saw_untyped_none {
         r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
       }
@@ -39298,10 +39412,19 @@ fn qbe_emit_variant_ctor(
         let tp_slots : Array[Array[Int]] = []
         let mut fi = 0
         while fi < arg_tys.length() {
-          if qbe_is_obj_ty(g, arg_tys[fi]) {
+          let store_ty = if fi < matched_field_tys.length() {
+            let cty = subst_ty(
+              subst_ty(matched_field_tys[fi], subst),
+              g.cur_type_subst,
+            )
+            if ty_has_unresolved(cty) { arg_tys[fi] } else { cty }
+          } else {
+            arg_tys[fi]
+          }
+          if qbe_is_obj_ty(g, store_ty) {
             obj_slots.push(layout.payload_slot_base + fi)
           } else {
-            match arg_tys[fi] {
+            match store_ty {
               TParam(tn) =>
                 if qbe_tp_live(g, tn) {
                   qbe_add_tp_drop_slot(tp_names, tp_slots, tn, layout.payload_slot_base + fi)
@@ -47676,12 +47799,12 @@ fn qbe_emit_cond_branch_leaf(
             if qbe_ty_has_untyped_result(lv.ty) && qbe_ty_has_packed_result(g, cmp_ty) {
               lreg = qbe_normalize_untyped_result_in_val(g, lreg, cmp_ty, l_dec_needed)
               l_dec_ty = cmp_ty
-              l_dec_needed = false
+              l_dec_needed = qbe_is_obj_ty(g, cmp_ty)
             }
             if qbe_ty_has_untyped_result(rv.ty) && qbe_ty_has_packed_result(g, cmp_ty) {
               rreg = qbe_normalize_untyped_result_in_val(g, rreg, cmp_ty, r_dec_needed)
               r_dec_ty = cmp_ty
-              r_dec_needed = false
+              r_dec_needed = qbe_is_obj_ty(g, cmp_ty)
             }
             if (op == "==" || op == "!=") && qbe_type_needs_eq_fn(g, cmp_ty) {
               let eq_sym = qbe_ensure_eq_fn(g, cmp_ty)
@@ -49230,6 +49353,7 @@ fn qbe_try_emit_map_get_match(
         expected,
       )
       let mut saw_untyped_none = false
+      let mut untyped_res_flag = ""
       qbe_emit_lbl(g, l_hit)
       qbe_scope_push(g)
       let mget_dp_pinned : Array[String] = []
@@ -49275,6 +49399,7 @@ fn qbe_try_emit_map_get_match(
           res_slot = qbe_alloc_slot_for(g, store_ty)
         }
         qbe_store_local_slot(g, qbe_coerce_val(g, sv, store_ty), res_slot, store_ty)
+        untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
       }
       qbe_scope_pop(g)
       qbe_emit_term(g, "jmp " + l_end)
@@ -49309,6 +49434,7 @@ fn qbe_try_emit_map_get_match(
           res_slot = qbe_alloc_slot_for(g, store_ty)
         }
         qbe_store_local_slot(g, qbe_coerce_val(g, nv, store_ty), res_slot, store_ty)
+        untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
       }
       qbe_scope_pop(g)
       qbe_emit_term(g, "jmp " + l_end)
@@ -49327,6 +49453,7 @@ fn qbe_try_emit_map_get_match(
         Some(qval(qbe_zero_reg(final_ty), final_ty))
       } else {
         let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+        r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
         if saw_untyped_none {
           r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
         }
@@ -51050,12 +51177,12 @@ fn qbe_emit_binary_combine(
       if qbe_ty_has_untyped_result(lv.ty) && qbe_ty_has_packed_result(g, cmp_ty) {
         lreg = qbe_normalize_untyped_result_in_val(g, lreg, cmp_ty, l_dec_needed)
         l_dec_ty = cmp_ty
-        l_dec_needed = false
+        l_dec_needed = qbe_is_obj_ty(g, cmp_ty)
       }
       if qbe_ty_has_untyped_result(rv.ty) && qbe_ty_has_packed_result(g, cmp_ty) {
         rreg = qbe_normalize_untyped_result_in_val(g, rreg, cmp_ty, r_dec_needed)
         r_dec_ty = cmp_ty
-        r_dec_needed = false
+        r_dec_needed = qbe_is_obj_ty(g, cmp_ty)
       }
       if (op == "==" || op == "!=") && qbe_type_needs_eq_fn(g, cmp_ty) {
         let eq_sym = qbe_ensure_eq_fn(g, cmp_ty)
@@ -54153,10 +54280,10 @@ fn qbe_emit_expr_inner(
               if qbe_ty_has_untyped_option(rv.ty) && qbe_ty_has_niche_option(g, rty) {
                 rl = qbe_normalize_untyped_none_in_val(g, rl, rty)
               }
-              if qbe_ty_has_untyped_result(lv.ty) && qbe_ty_has_packed_result(g, rty) {
+              if qbe_ty_has_untyped_result(lv.ty) && qbe_is_packed_result_ty(g, rty) {
                 ll = qbe_normalize_untyped_result_in_val(g, ll, rty, false)
               }
-              if qbe_ty_has_untyped_result(rv.ty) && qbe_ty_has_packed_result(g, rty) {
+              if qbe_ty_has_untyped_result(rv.ty) && qbe_is_packed_result_ty(g, rty) {
                 rl = qbe_normalize_untyped_result_in_val(g, rl, rty, false)
               }
               let fn_peq_flag = match rty {
@@ -56109,7 +56236,8 @@ fn qbe_emit_expr_inner(
                     opt_shape_ok &&
                     qbe_is_obj_ty(g, fv.ty) &&
                     !qbe_ty_has_param(fv.ty) &&
-                    !qbe_ty_has_untyped_option(fv.ty) {
+                    !qbe_ty_has_untyped_option(fv.ty) &&
+                    !qbe_ty_has_untyped_result(fv.ty) {
                     let is_imm = fv.reg == "0" ||
                       (g.immortal_regs.length() > 0 && g.immortal_regs.contains(fv.reg))
                     if !is_imm {
@@ -56160,15 +56288,11 @@ fn qbe_emit_expr_inner(
                 subst_ty(sinfo.field_tys[fk], subst),
                 g.cur_type_subst,
               )
-              let needs_drop_fk = qbe_is_obj_ty(g, concrete_fk) ||
-                qbe_is_obj_ty(g, slot_tys[fk]) ||
-                match concrete_fk {
+              let eff_fk = if ty_has_unresolved(concrete_fk) { slot_tys[fk] } else { concrete_fk }
+              let needs_drop_fk = qbe_is_obj_ty(g, eff_fk) ||
+                match eff_fk {
                   TParam(tn) => qbe_tp_live(g, tn)
-                  _ =>
-                    match slot_tys[fk] {
-                      TParam(tn) => qbe_tp_live(g, tn)
-                      _ => false
-                    }
+                  _ => false
                 }
               if needs_drop_fk {
                 let mut is_null_lit = false
@@ -56227,22 +56351,16 @@ fn qbe_emit_expr_inner(
                 subst_ty(sinfo.field_tys[k], subst),
                 g.cur_type_subst,
               )
-              if qbe_is_obj_ty(g, concrete_ty) || qbe_is_obj_ty(g, slot_tys[k]) {
+              let eff_ty = if ty_has_unresolved(concrete_ty) { slot_tys[k] } else { concrete_ty }
+              if qbe_is_obj_ty(g, eff_ty) {
                 obj_slots.push(k)
               } else {
-                match concrete_ty {
+                match eff_ty {
                   TParam(tn) =>
                     if qbe_tp_live(g, tn) {
                       qbe_add_tp_drop_slot(tp_names, tp_slots, tn, k)
                     }
-                  _ =>
-                    match slot_tys[k] {
-                      TParam(tn) =>
-                        if qbe_tp_live(g, tn) {
-                          qbe_add_tp_drop_slot(tp_names, tp_slots, tn, k)
-                        }
-                      _ => ()
-                    }
+                  _ => ()
                 }
               }
               k = k + 1
@@ -56801,6 +56919,7 @@ fn qbe_emit_expr_inner(
             None => tv.ty
           }
           let mut saw_untyped_none = !then_term && qbe_ty_has_untyped_option(then_ty)
+          let mut untyped_res_flag = ""
           let mut res_slot = ""
           let then_is_unit = match then_ty {
             TUnit => true
@@ -56809,6 +56928,7 @@ fn qbe_emit_expr_inner(
           if !then_term && !then_is_unit {
             res_slot = qbe_alloc_slot_for(g, then_ty)
             qbe_store_local_slot(g, qbe_coerce_val(g, tv, then_ty), res_slot, then_ty)
+            untyped_res_flag = qbe_record_untyped_res_arm(g, then_ty, untyped_res_flag)
           }
           qbe_scope_pop(g)
           let then_post = g.known_min_len_arrs
@@ -56868,6 +56988,7 @@ fn qbe_emit_expr_inner(
               res_slot = qbe_alloc_slot_for(g, out_ty)
             }
             qbe_store_local_slot(g, qbe_coerce_val(g, ev, out_ty), res_slot, out_ty)
+            untyped_res_flag = qbe_record_untyped_res_arm(g, out_ty, untyped_res_flag)
           }
           qbe_scope_pop(g)
           let else_post = g.known_min_len_arrs
@@ -56888,6 +57009,7 @@ fn qbe_emit_expr_inner(
             qval(qbe_zero_reg(out_ty), out_ty)
           } else {
             let mut r = qbe_load_local_slot(g, res_slot, out_ty)
+            r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, out_ty)
             if saw_untyped_none {
               r = qbe_normalize_untyped_none_in_val(g, r, out_ty)
             }
@@ -57090,6 +57212,7 @@ fn qbe_emit_expr_inner(
               match_exp,
             )
             let mut saw_untyped_none = false
+            let mut untyped_res_flag = ""
             let mut i = 0
             while i < arms.length() {
               let mut grp_end = i + 1
@@ -57210,6 +57333,7 @@ fn qbe_emit_expr_inner(
                       res_slot = qbe_alloc_slot_for(g, store_ty)
                     }
                     qbe_store_local_slot(g, qbe_coerce_val(g, bv, store_ty), res_slot, store_ty)
+                    untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
                   }
                 }
               }
@@ -57229,6 +57353,7 @@ fn qbe_emit_expr_inner(
               return qval(qbe_zero_reg(final_ty), final_ty)
             } else {
               let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+              r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
               if saw_untyped_none {
                 r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
               }
@@ -57734,6 +57859,7 @@ fn qbe_emit_expr_inner(
                     match_exp,
                   )
                   let mut saw_untyped_none = false
+                  let mut untyped_res_flag = ""
                   let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
                   let mut merged_kml : Option[Map[String, Int]] = None
                   k = 0
@@ -57790,6 +57916,7 @@ fn qbe_emit_expr_inner(
                             res_slot,
                             store_ty,
                           )
+                          untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
                         }
                       }
                     }
@@ -57852,6 +57979,7 @@ fn qbe_emit_expr_inner(
                             res_slot,
                             store_ty,
                           )
+                          untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
                         }
                       }
                     }
@@ -57880,6 +58008,7 @@ fn qbe_emit_expr_inner(
                     return qval(qbe_zero_reg(final_ty), final_ty)
                   } else {
                     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+                    r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
                     if saw_untyped_none {
                       r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
                     }
@@ -57901,6 +58030,7 @@ fn qbe_emit_expr_inner(
         match_exp,
       )
       let mut saw_untyped_none = false
+      let mut untyped_res_flag = ""
       let mut exhaustive = false
       let mut cur_entry_kml = qbe_clone_int_map(g.known_min_len_arrs)
       let mut merged_kml : Option[Map[String, Int]] = None
@@ -58000,6 +58130,7 @@ fn qbe_emit_expr_inner(
                 res_slot = qbe_alloc_slot_for(g, store_ty)
               }
               qbe_store_local_slot(g, qbe_coerce_val(g, bv, store_ty), res_slot, store_ty)
+              untyped_res_flag = qbe_record_untyped_res_arm(g, store_ty, untyped_res_flag)
             }
           }
         }
@@ -58035,6 +58166,7 @@ fn qbe_emit_expr_inner(
         qval(qbe_zero_reg(final_ty), final_ty)
       } else {
         let mut r = qbe_load_local_slot(g, res_slot, final_ty)
+        r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
         if saw_untyped_none {
           r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
         }
@@ -74431,7 +74563,9 @@ fn qbe_match_direct_str1_const_init(
           }
           if !qbe_ty_is_plain_obj(g, finfo.ret_ty) ||
             qbe_ty_has_untyped_option(finfo.ret_ty) ||
-            qbe_ty_has_niche_option(g, cty) {
+            qbe_ty_has_untyped_result(finfo.ret_ty) ||
+            qbe_ty_has_niche_option(g, cty) ||
+            qbe_ty_has_packed_result(g, cty) {
             return None
           }
           Some((sym, str_lit))
