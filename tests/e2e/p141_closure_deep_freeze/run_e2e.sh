@@ -16,6 +16,7 @@
 #  14. Cross-thread deep-freeze of `Map[Int, Inner]` (`vmap`, PION_FLAG_DROP_OPS) inside `Mutex`
 #  15. Cross-thread deep-freeze of `dyn Label` (RC struct + scalar Int impl) via closure & `Mutex`
 #  16. Cross-thread deep-freeze of a 64-capture closure (PION_FLAG_DROP_OPS `$pion_ops_slots_x_*`) over `Channel`
+#  17. Wide 64-field generic `WideRow[A, B, C]` with 3rd type param `C` at slot 63 (`DROP_OPS` freeze + drop)
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -112,6 +113,41 @@ fn make_routes(prefix : String, suffix : String) -> Routes {
 
 struct Parcel[T] {
   item : T
+}
+
+struct WideRow[A, B, C] {
+  a : A
+  b : B
+  f02 : Int; f03 : Int; f04 : Int; f05 : Int; f06 : Int; f07 : Int
+  f08 : Int; f09 : Int; f10 : Int; f11 : Int; f12 : Int; f13 : Int
+  f14 : Int; f15 : Int; f16 : Int; f17 : Int; f18 : Int; f19 : Int
+  f20 : Int; f21 : Int; f22 : Int; f23 : Int; f24 : Int; f25 : Int
+  f26 : Int; f27 : Int; f28 : Int; f29 : Int; f30 : Int; f31 : Int
+  f32 : Int; f33 : Int; f34 : Int; f35 : Int; f36 : Int; f37 : Int
+  f38 : Int; f39 : Int; f40 : Int; f41 : Int; f42 : Int; f43 : Int
+  f44 : Int; f45 : Int; f46 : Int; f47 : Int; f48 : Int; f49 : Int
+  f50 : Int; f51 : Int; f52 : Int; f53 : Int; f54 : Int; f55 : Int
+  f56 : Int; f57 : Int; f58 : Int; f59 : Int; f60 : Int; f61 : Int
+  f62 : Int
+  c : C
+}
+
+fn make_wide_row[A, B, C](a : A, b : B, c : C) -> WideRow[A, B, C] {
+  WideRow::{
+    a, b,
+    f02: 2, f03: 3, f04: 4, f05: 5, f06: 6, f07: 7,
+    f08: 8, f09: 9, f10: 10, f11: 11, f12: 12, f13: 13,
+    f14: 14, f15: 15, f16: 16, f17: 17, f18: 18, f19: 19,
+    f20: 20, f21: 21, f22: 22, f23: 23, f24: 24, f25: 25,
+    f26: 26, f27: 27, f28: 28, f29: 29, f30: 30, f31: 31,
+    f32: 32, f33: 33, f34: 34, f35: 35, f36: 36, f37: 37,
+    f38: 38, f39: 39, f40: 40, f41: 41, f42: 42, f43: 43,
+    f44: 44, f45: 45, f46: 46, f47: 47, f48: 48, f49: 49,
+    f50: 50, f51: 51, f52: 52, f53: 53, f54: 54, f55: 55,
+    f56: 56, f57: 57, f58: 58, f59: 59, f60: 60, f61: 61,
+    f62: 62,
+    c,
+  }
 }
 
 fn make_generic_getter[T](x : T) -> () -> T {
@@ -726,6 +762,29 @@ fn main(w : World) -> Unit {
     _ => panic("t16 empty")
   }
 
+  // 17. Wide 64-field generic WideRow[Int, Int, String] with 3rd type param C at slot 63
+  let wr17 = make_wide_row(10, 20, "slot63_" + (30 + 33).to_string())
+  let ch17_in : Channel[WideRow[Int, Int, String]] = Channel::new(2)
+  let ch17_out : Channel[String] = Channel::new(2)
+  let _ = ch17_in.send(move wr17)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      match (move ch17_in).recv() {
+        Some(row) => {
+          let _ = ch17_out.send(row.c + ":" + row.f62.to_string())
+        }
+        None => ()
+      }
+    })
+  })
+  match ch17_out.try_recv() {
+    Ok(Some(s17)) =>
+      if s17 != "slot63_63:62" {
+        panic("t17 bad: " + s17)
+      }
+    _ => panic("t17 empty")
+  }
+
   io_println(w, "P141_CLOSURE_DEEP_FREEZE_PASS")
 }
 EOF
@@ -744,4 +803,4 @@ if [ "$OUT_REL" != "P141_CLOSURE_DEEP_FREEZE_PASS" ]; then
   exit 1
 fi
 
-echo "PASS: p141_closure_deep_freeze (dev + release, 16/16 cross-thread closure scenarios)"
+echo "PASS: p141_closure_deep_freeze (dev + release, 17/17 cross-thread closure scenarios)"

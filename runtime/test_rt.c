@@ -5571,6 +5571,36 @@ static void test_closure_freeze_and_immortalize(void) {
     assert(test_clo_hdr(opso)->owner_tid == 0);
     assert(test_clo_hdr(oc)->owner_tid == 0);
     pion_rc_dec(opso);
+
+    /* 6. pion_rc_immortalize on a DROP_MASK struct marks the root IMMORTAL while
+     *    freezing (NOT immortalizing) its slot children so mutable fields stay reclaimable. */
+    void *mchild = pion_str_from_cstr("mut_field", 9);
+    void **mroot = (void **)pion_alloc_uninit(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+                                              (PionDropFn)(uintptr_t)1u);
+    mroot[0] = mchild;
+    mroot[1] = NULL;
+    pion_rc_immortalize(mroot);
+    assert((test_clo_hdr(mroot)->flags & PION_FLAG_IMMORTAL) != 0);
+    assert(test_clo_hdr(mchild)->owner_tid == 0);
+    assert((test_clo_hdr(mchild)->flags & PION_FLAG_FROZEN) != 0);
+    assert((test_clo_hdr(mchild)->flags & PION_FLAG_IMMORTAL) == 0);
+    /* Overwrite mutable slot and release old child (must actually free, no LSan leak). */
+    mroot[0] = NULL;
+    pion_rc_dec(mchild);
+    test_clo_hdr(mroot)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    atomic_store_explicit(&test_clo_hdr(mroot)->shared_rc, 1u, memory_order_relaxed);
+    pion_rc_dec(mroot);
+
+    /* 7. Custom high type_tag bits (e.g. 0x0104) survive DROP_MASK / DROP_OPS stripping
+     *    on both fast slab and slow large allocation paths. */
+    void *hi_fast = pion_alloc_uninit(16, (uint16_t)(0x0104u | PION_FLAG_DROP_MASK), NULL);
+    assert(test_clo_hdr(hi_fast)->type_tag == 0x0104u);
+    assert((test_clo_hdr(hi_fast)->flags & PION_FLAG_DROP_MASK) != 0);
+    pion_rc_dec(hi_fast);
+    void *hi_slow = pion_alloc_uninit(4096, (uint16_t)(0x0104u | PION_FLAG_DROP_OPS), NULL);
+    assert(test_clo_hdr(hi_slow)->type_tag == 0x0104u);
+    assert((test_clo_hdr(hi_slow)->flags & PION_FLAG_DROP_OPS) != 0);
+    pion_rc_dec(hi_slow);
 }
 
 int main(int argc, char **argv) {

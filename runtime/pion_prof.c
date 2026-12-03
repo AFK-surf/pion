@@ -1384,10 +1384,21 @@ void pion_prof_flush(void) {
         if (ac || ab || fc || fb) {
             uint64_t ic = (ac >= fc) ? (ac - fc) : 0ULL;
             uint64_t ib = (ab >= fb) ? (ab - fb) : 0ULL;
-            fprintf(f,
-                    "TYPE %" PRIu16 " 0x%" PRIxPTR " %" PRIu64 " %" PRIu64
-                    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
-                    g_types[i].type_tag, g_types[i].drop_fn, ac, ab, fc, fb, ic, ib);
+#if UINTPTR_MAX > 0xffffffffu
+            if ((g_types[i].drop_fn & ((uintptr_t)1u << 63)) != 0u) {
+                uint64_t mask = (uint64_t)(g_types[i].drop_fn & ~((uintptr_t)1u << 63));
+                fprintf(f,
+                        "TYPE %" PRIu16 " sym:pion_drop_mask_0x%" PRIx64 " %" PRIu64 " %" PRIu64
+                        " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                        g_types[i].type_tag, mask, ac, ab, fc, fb, ic, ib);
+            } else
+#endif
+            {
+                fprintf(f,
+                        "TYPE %" PRIu16 " 0x%" PRIxPTR " %" PRIu64 " %" PRIu64
+                        " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                        g_types[i].type_tag, g_types[i].drop_fn, ac, ab, fc, fb, ic, ib);
+            }
         }
     }
 

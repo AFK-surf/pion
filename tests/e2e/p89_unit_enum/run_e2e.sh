@@ -1251,19 +1251,16 @@ aa3_objs() {
 }
 aa3_objs > "$TMP_DIR/aa3_objs_cold.txt"
 [ -s "$TMP_DIR/aa3_objs_cold.txt" ] || { echo "FAIL: aa3 found no unit objects in CAS" >&2; exit 1; }
-# Symbol audit over every cached unit object: exactly the RC-carrying tagged
-# enums keep a per-type drop, and no per-type struct / niche / RC-free drop exists.
+# Symbol audit over every cached unit object: Native encodes RC slot masks in
+# PION_FLAG_DROP_MASK, emitting zero per-type struct / niche / enum / slot drop symbols.
 NM_ALL=$(aa3_objs | while read -r o; do nm "$o" 2>/dev/null || true; done)
 aa3_nm_dump() {
   cat "$TMP_DIR/aa3_objs_cold.txt" >&2
   printf '%s\n' "$NM_ALL" | grep 'pion_drop_' >&2 || true
 }
-printf '%s\n' "$NM_ALL" | grep -q 'pion_drop_slots_3$' || { aa3_nm_dump; echo "FAIL: aa3 missing \$pion_drop_slots_3" >&2; exit 1; }
-printf '%s\n' "$NM_ALL" | grep -Eq ' T _?pion_drop_enum_Msg$' || { aa3_nm_dump; echo "FAIL: aa3 producer unit must export \$pion_drop_enum_Msg" >&2; exit 1; }
-printf '%s\n' "$NM_ALL" | grep -Eq ' U _?pion_drop_enum_Msg$' || { aa3_nm_dump; echo "FAIL: aa3 consumer unit must reference \$pion_drop_enum_Msg" >&2; exit 1; }
-if printf '%s\n' "$NM_ALL" | grep -Eq 'pion_drop_struct_|pion_drop_enum_.*(Shape|Tree)'; then
-  printf '%s\n' "$NM_ALL" | grep -E 'pion_drop_struct_|pion_drop_enum_.*(Shape|Tree)' >&2
-  echo "FAIL: aa3 unexpected per-type struct / niche / RC-free enum drop symbol" >&2
+if printf '%s\n' "$NM_ALL" | grep -Eq 'pion_drop_(struct|enum|slots)_'; then
+  aa3_nm_dump
+  echo "FAIL: aa3 unexpected native per-type/slot drop symbol under DROP_MASK" >&2
   exit 1
 fi
 # Hot consumer: only b_use.pion changes; the producer unit object is reused.
@@ -1275,26 +1272,27 @@ aa3_objs > "$TMP_DIR/aa3_objs_hot.txt"
 comm -13 "$TMP_DIR/aa3_objs_cold.txt" "$TMP_DIR/aa3_objs_hot.txt" > "$TMP_DIR/aa3_objs_new.txt"
 [ -s "$TMP_DIR/aa3_objs_new.txt" ] || { echo "FAIL: aa3 hot edit produced no new unit object" >&2; exit 1; }
 NM_NEW=$(while read -r o; do nm "$o" 2>/dev/null || true; done < "$TMP_DIR/aa3_objs_new.txt")
-if printf '%s\n' "$NM_NEW" | grep -Eq ' T _?pion_drop_enum_Msg$'; then
+if printf '%s\n' "$NM_NEW" | grep -Eq ' T _?pion_fn_mk_tree$'; then
   echo "FAIL: aa3 hot build recompiled the producer unit (expected cached a_types object)" >&2
   exit 1
 fi
-printf '%s\n' "$NM_NEW" | grep -Eq ' U _?pion_drop_enum_Msg$' || { echo "FAIL: aa3 hot consumer must reference the cached producer's \$pion_drop_enum_Msg" >&2; exit 1; }
+printf '%s\n' "$NM_NEW" | grep -Eq ' U _?pion_fn_mk_tree$' || { echo "FAIL: aa3 hot consumer must reference cached producer's mk_tree" >&2; exit 1; }
 OUT_AA3_REL=$(PION_CACHE_DIR="$AA3_CAS" "$PIONC" run --release "$TMP_DIR/aa3/units")
 echo "p89 aa3 hot consumer release -> $OUT_AA3_REL"
 [ "$OUT_AA3_REL" = "$EXP_AA3_K2" ] || { echo "FAIL: aa3 release mismatch" >&2; exit 1; }
-# Whole-package SSA of the same files: RC-free Shape passes a null drop, Msg keeps its drop.
+# Whole-package SSA of the same files: Native uses PION_FLAG_DROP_MASK (0 drop helpers).
 "$PIONC" build --release --emit-ssa "$TMP_DIR/aa3_units.ssa" "$TMP_DIR/aa3/units"
 python3 - "$TMP_DIR/aa3_units.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
 assert "$pion_drop_struct_" not in ssa, "unexpected $pion_drop_struct_*"
-assert not re.search(r"\$pion_drop_enum_\w*(Shape|Tree)\b", ssa), "unexpected Shape / Tree per-type drop"
-assert ssa.count("function $pion_drop_slots_3(") == 1, "Pair and Tree must share one $pion_drop_slots_3"
-assert re.search(r"function \$pion_drop_enum_\w*Msg\(", ssa), "Msg must keep its per-type drop"
+assert "$pion_drop_slots_" not in ssa, "unexpected $pion_drop_slots_*"
+assert "$pion_drop_enum_" not in ssa, "unexpected $pion_drop_enum_*"
 assert re.search(r"\$pion_alloc_uninit\(w 24, w 5, l 0\)", ssa), "Rect(i, k) must allocate with drop_fn 0"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 4, l \$pion_drop_slots_3\)", ssa), "Pair must use $pion_drop_slots_3"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 5, l \$pion_drop_slots_3\)", ssa), "Node must use $pion_drop_slots_3"
+assert re.search(r"\$pion_alloc_uninit\(w 16, w 4100, l 3\)", ssa), "Pair must use DROP_MASK 3"
+assert re.search(r"\$pion_alloc_uninit\(w 16, w 4101, l 3\)", ssa), "Node must use DROP_MASK 3"
+assert re.search(r"\$pion_alloc_uninit\(w 16, w 4101, l 2\)", ssa), "Msg::Text must use DROP_MASK 2"
+assert re.search(r"\$pion_alloc_uninit\(w 16, w 5, l 0\)", ssa), "Msg::Ping must allocate with drop_fn 0"
 SSA_EOF
 echo "p89 aa3 SSA audit -> OK"
 # Cross-package: app-local Pair / RC-free Shape next to aa3lib's LPair, LMsg
@@ -1307,13 +1305,11 @@ echo "p89 aa3 xpkg dev -> $OUT_AA3_X"
 OUT_AA3_XR=$("$PIONC" run --release "$TMP_DIR/aa3/app")
 echo "p89 aa3 xpkg release -> $OUT_AA3_XR"
 [ "$OUT_AA3_XR" = "$EXP_AA3_X" ] || { echo "FAIL: aa3 xpkg release mismatch" >&2; exit 1; }
-# Manifest builds compile one object per package: audit their symbols.
+# Manifest builds compile one object per package: audit their symbols (0 native drop helpers).
 NM_X=$(find "$CAS_DIR/aa3x" -type f -name '*.o' | while read -r o; do nm "$o" 2>/dev/null || true; done)
-printf '%s\n' "$NM_X" | grep -q 'pion_drop_slots_3$' || { echo "FAIL: aa3 xpkg missing \$pion_drop_slots_3" >&2; exit 1; }
-printf '%s\n' "$NM_X" | grep -Eq 'pion_drop_enum_[A-Za-z0-9_]*LMsg$' || { echo "FAIL: aa3 xpkg LMsg must keep a per-type drop" >&2; exit 1; }
-if printf '%s\n' "$NM_X" | grep -Eq 'pion_drop_struct_|pion_drop_enum_[A-Za-z0-9_]*(Shape|LTree)$'; then
+if printf '%s\n' "$NM_X" | grep -Eq 'pion_drop_(struct|enum|slots)_'; then
   printf '%s\n' "$NM_X" | grep 'pion_drop_' >&2
-  echo "FAIL: aa3 xpkg unexpected per-type struct / niche / RC-free enum drop symbol" >&2
+  echo "FAIL: aa3 xpkg unexpected native per-type/slot drop symbol under DROP_MASK" >&2
   exit 1
 fi
 echo "p89 aa3 xpkg symbol audit -> OK"
@@ -1441,14 +1437,15 @@ def fn(name):
     assert m, name
     return m.group(0)
 wide = fn("mk_wide")
-w = re.findall(r"\$pion_alloc_uninit\(w (\d+), w 4, l (\$pion_drop_slots_w_\d+)\)", wide)
+w = re.findall(r"\$pion_alloc_uninit\(w (\d+), w 8196, l (\$pion_ops_slots_w_\d+)\)", wide)
 assert w and w[0][0] == str(8 * 4018), f"wide alloc {w}"
-helper = re.search(r"function \$" + re.escape(w[0][1][1:]) + r"\(l %p\) \{.*?\n\}", ssa, re.S).group(0)
+drop_name = w[0][1].replace("$pion_ops_slots_", "$pion_drop_slots_")
+helper = re.search(r"function \$" + re.escape(drop_name[1:]) + r"\(l %p\) \{.*?\n\}", ssa, re.S).group(0)
 assert helper.count("call $pion_rc_dec(") == 1 and "add %p, 32128\n" in helper, helper[:300]
-assert "(w 8, w 4, l $pion_drop_slots_1)" in fn("keep"), "shadowed None : String must keep its drop"
-assert "(w 8, w 4, l $pion_drop_slots_1)" in fn("keep_opt"), "shadowed None : Option[String] must keep its drop"
+assert "(w 8, w 4100, l 1)" in fn("keep"), "shadowed None : String must keep DROP_MASK 1"
+assert "(w 8, w 4100, l 1)" in fn("keep_opt"), "shadowed None : Option[String] must keep DROP_MASK 1"
 assert "(w 8, w 4, l 0)" in fn("real_none"), "Option::None literal keeps the static-null fast path"
-print("longest symbol", longest, "wide helper", w[0][1])
+print("longest symbol", longest, "wide ops", w[0][1])
 SSA_EOF
 OUT_WIDE_DEV=$("$TMP_DIR/aa3_wide_dev")
 echo "p89 aa3 wide dev -> $OUT_WIDE_DEV"
