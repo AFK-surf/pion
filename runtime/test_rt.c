@@ -397,6 +397,7 @@ static void test_string_and_strbuf(void) {
 
         void *sbi = pion_strbuf_new(32);
         pion_strbuf_push_str(sbi, a);
+        pion_rc_freeze(sbi);
         pion_rc_immortalize(sbi);
         char *imm_ptr = ((PionStrBuf *)sbi)->data;
         void *tk_imm = pion_strbuf_take_bytes(sbi);
@@ -6064,6 +6065,174 @@ static void test_w4_slab_raw_realloc_tiers(void) {
     printf("[PASS] w4_slab_raw_realloc_tiers (StringBuilder + Array across slab/med/large, ST + frozen MT)\n");
 }
 
+typedef struct {
+    void **root;
+    void *arr;
+    void *map;
+    void *sb;
+    void *prefrozen;
+    void *k1;
+} StDeferredMtArg;
+
+static StDeferredMtArg g_st_deferred_arg;
+static void *g_st_deferred_s_arr = NULL;
+static void *g_st_deferred_s_map = NULL;
+static void *g_st_deferred_new_slot = NULL;
+
+static void st_deferred_mt_worker(void *arg) {
+    (void)arg;
+    StDeferredMtArg *a = &g_st_deferred_arg;
+    /* All ST deferred roots and every child stored during ST must be frozen
+     * before this worker thread starts. */
+    assert(test_clo_hdr(a->root)->owner_tid == 0u);
+    assert((test_clo_hdr(a->root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->root)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->arr)->owner_tid == 0u);
+    assert(test_clo_hdr(a->map)->owner_tid == 0u);
+    assert(test_clo_hdr(a->sb)->owner_tid == 0u);
+    assert((test_clo_hdr(a->sb)->flags & PION_FLAG_IMMORTAL) != 0u);
+    assert(test_clo_hdr(a->prefrozen)->owner_tid == 0u);
+    assert((test_clo_hdr(a->prefrozen)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->prefrozen)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+
+    void *s_arr = (void *)(uintptr_t)pion_arr_get(a->arr, 0);
+    assert(test_clo_hdr(s_arr)->owner_tid == 0u);
+    assert((test_clo_hdr(s_arr)->flags & PION_FLAG_FROZEN) != 0u);
+    int64_t mv = 0;
+    assert(pion_map_try_get(a->map, a->k1, &mv) == 1);
+    void *s_map = (void *)(uintptr_t)mv;
+    assert(test_clo_hdr(s_map)->owner_tid == 0u);
+    void *s_slot = a->root[2];
+    assert(test_clo_hdr(s_slot)->owner_tid == 0u);
+    assert((test_clo_hdr(s_slot)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(s_slot)->flags & PION_FLAG_IMMORTAL) == 0u);
+
+    for (int i = 0; i < 2000; i++) {
+        pion_rc_inc(s_arr);
+        pion_rc_inc(s_map);
+        pion_rc_inc(s_slot);
+        pion_rc_dec(s_slot);
+        pion_rc_dec(s_map);
+        pion_rc_dec(s_arr);
+    }
+}
+
+static void test_st_deferred_immortal_setup(void) {
+    assert(pion_mt_flag == 0u);
+
+    /* 1. Mutable global-like DROP_MASK struct holding Array, Map, and a String slot. */
+    void *arr = pion_arr_new(4, 1);
+    void *map = pion_map_new(1);
+    void *init_slot = pion_str_from_cstr("init_slot", 9);
+    void **root = (void **)pion_alloc_uninit(
+        24, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK), (PionDropFn)(uintptr_t)7u);
+    root[0] = arr;
+    root[1] = map;
+    root[2] = init_slot;
+
+    pion_rc_immortalize(root);
+    /* Idempotent second call in ST mode must not corrupt flags or duplicate root. */
+    pion_rc_immortalize(root);
+    assert(test_clo_hdr(root)->owner_tid == 1u);
+    assert(test_clo_hdr(root)->local_rc == 0x40000000u);
+    assert((test_clo_hdr(root)->flags & PION_FLAG_DEFERRED_IMM) != 0u);
+    assert((test_clo_hdr(root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) == 0u);
+    /* Children stay thread-owned (no ST freeze contagion). */
+    assert(test_clo_hdr(arr)->owner_tid == 1u);
+    assert(test_clo_hdr(map)->owner_tid == 1u);
+    assert(test_clo_hdr(init_slot)->owner_tid == 1u);
+
+    /* 2. Storing new objects into the ST deferred-immortal root must NOT freeze them. */
+    void *s_arr = pion_str_from_cstr("st_arr_elem", 11);
+    pion_arr_push(arr, (int64_t)(uintptr_t)s_arr);
+    pion_rc_dec(s_arr);
+    assert(test_clo_hdr(s_arr)->owner_tid == 1u);
+    assert((test_clo_hdr(s_arr)->flags & PION_FLAG_FROZEN) == 0u);
+
+    void *k1 = pion_str_from_cstr("k1", 2);
+    void *s_map = pion_str_from_cstr("st_map_val", 10);
+    pion_map_set(map, k1, (int64_t)(uintptr_t)s_map);
+    pion_rc_dec(s_map);
+    assert(test_clo_hdr(k1)->owner_tid == 1u);
+    assert(test_clo_hdr(s_map)->owner_tid == 1u);
+
+    void *new_slot = pion_str_from_cstr("new_slot", 8);
+    root[2] = new_slot;
+    pion_rc_dec(init_slot);
+    assert(test_clo_hdr(new_slot)->owner_tid == 1u);
+
+    /* 3. ST deferred-immortal StringBuilder: take_bytes must still copy, never steal. */
+    void *sb = pion_strbuf_new(32);
+    pion_strbuf_push_str(sb, k1);
+    pion_rc_immortalize(sb);
+    assert(test_clo_hdr(sb)->owner_tid == 1u);
+    char *sb_orig_buf = ((PionStrBuf *)sb)->data;
+    void *tk = pion_strbuf_take_bytes(sb);
+    assert(pion_bytes_len(tk) == 2);
+    assert(((PionBytes *)tk)->data != (uint8_t *)sb_orig_buf);
+    assert(((PionStrBuf *)sb)->len == 0);
+    pion_rc_dec(tk);
+
+    /* 4. Explicit pion_rc_freeze on a deferred root in ST mode clears DEFERRED_IMM
+     *    and freezes immediately; pion_enter_mt() later upgrades it to IMMORTAL. */
+    void *prefrozen = pion_str_from_cstr("prefrozen", 9);
+    pion_rc_immortalize(prefrozen);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_DEFERRED_IMM) != 0u);
+    pion_rc_freeze(prefrozen);
+    assert(test_clo_hdr(prefrozen)->owner_tid == 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_IMMORTAL) == 0u);
+
+    g_st_deferred_arg.root = root;
+    g_st_deferred_arg.arr = arr;
+    g_st_deferred_arg.map = map;
+    g_st_deferred_arg.sb = sb;
+    g_st_deferred_arg.prefrozen = prefrozen;
+    g_st_deferred_arg.k1 = k1;
+    g_st_deferred_s_arr = s_arr;
+    g_st_deferred_s_map = s_map;
+    g_st_deferred_new_slot = new_slot;
+}
+
+static void test_st_deferred_immortal_verify_mt(void) {
+    /* 5. After pion_enter_mt(), all deferred roots and their ST-populated subgraphs
+     *    must already be frozen/immortalized before spawning any worker thread. */
+    assert(pion_mt_flag == 1u);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, st_deferred_mt_worker, NULL);
+    for (int i = 0; i < 2000; i++) {
+        pion_rc_inc(g_st_deferred_s_arr);
+        pion_rc_inc(g_st_deferred_s_map);
+        pion_rc_inc(g_st_deferred_new_slot);
+        pion_rc_dec(g_st_deferred_new_slot);
+        pion_rc_dec(g_st_deferred_s_map);
+        pion_rc_dec(g_st_deferred_s_arr);
+    }
+    pion_scope_end(sc);
+
+    /* Tear down test-only immortal roots cleanly for LSan/ASan hygiene. */
+    pion_rc_dec(g_st_deferred_arg.k1);
+    void *imm_objs[3] = { g_st_deferred_arg.root, g_st_deferred_arg.sb, g_st_deferred_arg.prefrozen };
+    for (int i = 0; i < 3; i++) {
+        PionHeader *h = test_clo_hdr(imm_objs[i]);
+        h->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+        atomic_store_explicit(&h->shared_rc, 1u, memory_order_relaxed);
+    }
+    /* Clear Array/Map children's IMMORTAL bit before dropping root. */
+    test_clo_hdr(g_st_deferred_arg.arr)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    test_clo_hdr(g_st_deferred_arg.map)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    test_clo_hdr(g_st_deferred_s_arr)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    test_clo_hdr(g_st_deferred_s_map)->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+    pion_rc_dec(g_st_deferred_arg.root);
+    pion_rc_dec(g_st_deferred_arg.sb);
+    pion_rc_dec(g_st_deferred_arg.prefrozen);
+
+    printf("[PASS] st_deferred_immortal_to_mt (ST zero-freeze contagion + MT handoff freeze)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -6113,10 +6282,12 @@ int main(int argc, char **argv) {
     test_p71c_hashdos_bit63_noncollision();
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
+
+    test_st_deferred_immortal_setup();
+    test_st_frozen_slab_recycle();
+    test_st_deferred_immortal_verify_mt();
     test_closure_freeze_and_immortalize();
     test_deep_freeze_and_immortalize();
-
-    test_st_frozen_slab_recycle();
     test_mt_shared_rc();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();

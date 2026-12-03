@@ -42,6 +42,7 @@ typedef enum PionTag {
 #define PION_FLAG_IMMORTAL    ((uint16_t)2u)
 #define PION_FLAG_SLAB        ((uint16_t)4u)
 #define PION_FLAG_DEEP_FROZEN ((uint16_t)8u)
+#define PION_FLAG_DEFERRED_IMM ((uint16_t)8u) /* while owner_tid != 0: ST immortal root deferred until pion_enter_mt() */
 #define PION_FLAG_SLAB_CLS_SHIFT 4u
 #define PION_FLAG_SLAB_CLS_MASK  ((uint16_t)0xFu)
 #define PION_FLAG_DROP_MASK   ((uint16_t)0x1000u) /* hdr->drop_fn is a 64-bit RC slot bitmask */
