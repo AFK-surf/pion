@@ -661,7 +661,6 @@ pub extern "C" fn x64_jtbl_loop(n : Int) -> Int = "x64_jtbl_loop" {
   }
   acc
 }
-pub fn main(world : World) -> Int { 0 }
 EOF
 X64_JT_ELF="$TMP_DIR/x64_jtbl_loop.o"
 X64_JT_WIN="$TMP_DIR/x64_jtbl_loop.obj"

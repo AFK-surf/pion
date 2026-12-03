@@ -112,14 +112,14 @@ def parse_asm(path, names):
 OBJ = re.compile(
     rb'(?P<slot>\x44\x8b(?:[\x54].|[\x55].|[\x94]\x24....|[\x95]....|\x54\x24.|\x14\x24))?'
     rb'(?P<crex>\x41)?(?:\x83(?P<cmod>[\xf8-\xff])(?P<n>.)|\x81(?P<cmodw>[\xf8-\xff])(?P<nw>....)|\x3d(?P<nax>....))'
-    rb'\x0f\x83....\x4c\x8d\x1d(?P<ldisp>....)'
+    rb'(?:\x0f\x83....|\x73.)\x4c\x8d\x1d(?P<ldisp>....)'
     rb'(?P<norm>(?P<nrex>[\x41\x45])\x89(?P<nmod>.))?'
     rb'(?P<irex>[\x4d\x4f])\x63\x14(?P<sib>.)\x4d\x01\xd3\x41\xff\xe3', re.S)
 
 
 objdump_used = False
 LEGACY = {0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0xf0, 0xf2, 0xf3}
-NOARG = set(range(0x50, 0x60)) | {0x90, 0x98, 0x99, 0xc3, 0xc9, 0xcc, 0xf4}
+NOARG = set(range(0x50, 0x60)) | set(range(0x90, 0x98)) | {0x98, 0x99, 0xc3, 0xc9, 0xcc, 0xf4}
 IMM8 = {0x6a, 0xa8, 0xeb} | set(range(0x70, 0x80)) | set(range(0xb0, 0xb8))
 IMM32 = {0x68, 0xa9, 0xe8, 0xe9}
 MODRM = {0x63, 0x8d, 0x8f, 0xfe, 0xff} | set(range(0x84, 0x8c)) | set(range(0xd0, 0xd4))
@@ -257,8 +257,8 @@ def writes(c, p, opcode, modrm, rex):
             return out(*(byte(n) if op == 0x86 and n is not None else n for n in (reg, rm)))
         if op in (0x88, 0x89, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd1, 0xd2, 0xd3, 0xfe):
             return out(byte(rm) if op != 0x8f and narrow and rm is not None else rm)
-        if op == 0x90:
-            return {0, 8} if b else set()
+        if op in range(0x90, 0x98):
+            return set() if op == 0x90 and not b else {0, op & 7 | b}
         if op == 0x98:
             return {0}
         if op == 0x99:
