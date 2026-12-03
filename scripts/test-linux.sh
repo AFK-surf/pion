@@ -930,6 +930,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p139_global_borrow_and_index_proj/run_
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p140_int_to_string_radix/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p141_closure_deep_freeze/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/scope_inline_return/run_e2e.sh" "$PIONC"
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC"
 # First-class extern "C" fn values (local, cross-package, mono_pkg, all C ABI types + void return).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC"
 # Built-in independent linter (`pionc lint` + transactional `--fix`).

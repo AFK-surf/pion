@@ -15513,6 +15513,45 @@ fn drv_build_wasm_targets(
   prof_mask : Int,
   caller_pin : Option[DrvCasPinSession],
 ) -> Result[String, String] {
+  drv_build_wasm_targets_ex(
+    world,
+    targets,
+    release,
+    emit_ssa_path,
+    out_bin_arg,
+    jobs,
+    wasm_names,
+    entry_symbol,
+    no_main,
+    wasm_flags,
+    web_rt_dst,
+    locked,
+    offline,
+    prof_mask,
+    caller_pin,
+    None,
+  )
+}
+
+///|
+fn drv_build_wasm_targets_ex(
+  world : World,
+  targets : Array[String],
+  release : Bool,
+  emit_ssa_path : String,
+  out_bin_arg : String,
+  jobs : Int,
+  wasm_names : Bool,
+  entry_symbol : String,
+  no_main : Bool,
+  wasm_flags : Int,
+  web_rt_dst : String,
+  locked : Bool,
+  offline : Bool,
+  prof_mask : Int,
+  caller_pin : Option[DrvCasPinSession],
+  inline_loaded : Option[DrvLoaded],
+) -> Result[String, String] {
   let effective_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
   let effective_wasm_names = wasm_names || prof_mask != 0
   let cache_dir = drv_resolve_cache_dir(world)
@@ -15954,9 +15993,13 @@ fn drv_build_wasm_targets(
   }
   let mut compiled_syms = ""
   if !handled_ws {
-    let loaded = match drv_load_targets(world, targets) {
-      Err(msg) => return Err(msg)
-      Ok(v) => v
+    let loaded = match inline_loaded {
+      Some(v) => v
+      None =>
+        match drv_load_targets(world, targets) {
+          Err(msg) => return Err(msg)
+          Ok(v) => v
+        }
     }
     if web_rt_dst.length() > 0 {
       match drv_check_web_rt_loaded_paths(world, web_rt_dst, loaded.paths) {
@@ -16426,6 +16469,7 @@ fn drv_build_targets(
     offline,
     prof_mask,
     None,
+    None,
   )
 }
 
@@ -16453,9 +16497,10 @@ fn drv_build_targets_with_pin(
   offline : Bool,
   prof_mask : Int,
   caller_pin : Option[DrvCasPinSession],
+  inline_loaded : Option[DrvLoaded],
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
-    return drv_build_wasm_targets(
+    return drv_build_wasm_targets_ex(
       world,
       targets,
       release,
@@ -16471,6 +16516,7 @@ fn drv_build_targets_with_pin(
       offline,
       prof_mask,
       caller_pin,
+      inline_loaded,
     )
   }
   if prof_mask != 0 {
@@ -16645,9 +16691,13 @@ fn drv_build_targets_with_pin(
       None => ()
     }
   }
-  let loaded = match drv_load_targets(world, targets) {
-    Err(msg) => return Err(msg)
-    Ok(v) => v
+  let loaded = match inline_loaded {
+    Some(v) => v
+    None =>
+      match drv_load_targets(world, targets) {
+        Err(msg) => return Err(msg)
+        Ok(v) => v
+      }
   }
   let pkg_name = loaded.pkg_name
   let paths = loaded.paths
@@ -31332,7 +31382,7 @@ fn drv_usage_text() -> String {
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
   "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
-  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [input] [-- args...]\n" +
+  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
@@ -31355,6 +31405,522 @@ fn drv_usage_text() -> String {
 ///|
 fn drv_usage(world : World) -> Unit {
   io_eprintln(world, drv_usage_text())
+}
+
+///|
+/// Reads the entire stdin stream as a UTF-8 Pion source string (capped at 64 MiB,
+/// rejecting embedded NUL bytes and I/O errors cleanly).
+fn drv_read_stdin_source() -> Result[String, String] {
+  let max_total : Int64 = 67108864L
+  let buf_slot = ptr_alloc(8L)
+  let len_slot = ptr_alloc(8L)
+  if ptr_is_null(buf_slot) || ptr_is_null(len_slot) {
+    if !ptr_is_null(buf_slot) {
+      ptr_free(buf_slot)
+    }
+    if !ptr_is_null(len_slot) {
+      ptr_free(len_slot)
+    }
+    return Err("out of memory reading stdin")
+  }
+  let sb = StringBuilder()
+  let mut total : Int64 = 0L
+  let mut err_msg = ""
+  while true {
+    let rem = max_total - total
+    let status = c_cli_read_line_bounded(rem, buf_slot, len_slot)
+    if status == 1 {
+      break
+    }
+    if status == 2 {
+      err_msg = "stdin source exceeds 64 MiB limit"
+      break
+    }
+    if status == 3 {
+      err_msg = "failed to read stdin"
+      break
+    }
+    let line_len = ptr_read_i64(len_slot, 0L)
+    let line_ptr = ptr_read_ptr(buf_slot, 0L)
+    if line_len > 0L {
+      let line = cstr_to_str(line_ptr)
+      c_cli_free_buf(line_ptr)
+      if line.length().to_int64() != line_len {
+        err_msg = "stdin source contains NUL byte"
+        break
+      }
+      sb.write_string(line)
+    } else if !ptr_is_null(line_ptr) {
+      c_cli_free_buf(line_ptr)
+    }
+    sb.write_char('\n')
+    total = total + line_len + 1L
+    if total > max_total {
+      err_msg = "stdin source exceeds 64 MiB limit"
+      break
+    }
+  }
+  ptr_free(buf_slot)
+  ptr_free(len_slot)
+  if err_msg.length() > 0 {
+    Err(err_msg)
+  } else {
+    Ok(sb.to_string())
+  }
+}
+
+///|
+/// Splits an optional line-1 Unix shebang (`#!` at byte 0, not `#![...]`)
+/// from the remainder of a script source so auto-wrapping preserves `#!` at byte 0.
+fn drv_split_leading_shebang(raw : String) -> (String, String) {
+  let len = raw.length()
+  if len >= 2 &&
+    raw.code_unit_at(0) == 35 &&
+    raw.code_unit_at(1) == 33 &&
+    !(len >= 3 && raw.code_unit_at(2) == 91) {
+    let mut pos = 2
+    while pos < len && raw.code_unit_at(pos) != 10 {
+      pos = pos + 1
+    }
+    if pos < len && raw.code_unit_at(pos) == 10 {
+      pos = pos + 1
+      return (slice_str(raw, 0, pos), slice_str(raw, pos, len))
+    }
+    return (raw + "\n", "")
+  }
+  ("", raw)
+}
+
+///|
+/// Returns true when `raw` already declares a top-level `fn main` (brace depth 0).
+fn drv_has_top_level_main(virtual_path : String, raw : String) -> Bool {
+  let lr = lex(virtual_path, raw)
+  let toks = lr.tokens
+  let n = toks.length()
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    match toks[i].kind {
+      LBrace => depth = depth + 1
+      RBrace =>
+        if depth > 0 {
+          depth = depth - 1
+        }
+      KwFn =>
+        if depth == 0 && i + 1 < n {
+          match toks[i + 1].kind {
+            Ident(name) =>
+              if name == "main" {
+                return true
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Scans a balanced delimiter pair starting at `i` (`open_k` .. `close_k`).
+/// Returns the token index immediately after the matching close token, or `-1`
+/// if EOF is reached before closing.
+fn drv_skip_balanced_tokens(toks : Array[Token], start : Int, open_k : Int) -> Int {
+  // open_k: 0 = {..}, 1 = (..), 2 = [..]
+  let n = toks.length()
+  let mut i = start
+  let mut depth = 0
+  while i < n {
+    match toks[i].kind {
+      Eof => return -1
+      LBrace =>
+        if open_k == 0 {
+          depth = depth + 1
+        }
+      RBrace =>
+        if open_k == 0 {
+          depth = depth - 1
+          if depth == 0 {
+            return i + 1
+          }
+        }
+      LParen =>
+        if open_k == 1 {
+          depth = depth + 1
+        }
+      RParen =>
+        if open_k == 1 {
+          depth = depth - 1
+          if depth == 0 {
+            return i + 1
+          }
+        }
+      LBracket =>
+        if open_k == 2 {
+          depth = depth + 1
+        }
+      RBracket =>
+        if open_k == 2 {
+          depth = depth - 1
+          if depth == 0 {
+            return i + 1
+          }
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+/// Splits leading top-level declarations (`#![...]`, `#attr`, `import`,
+/// `struct`, `enum`, `trait`, `impl`, named `fn`, `extern`) from the executable
+/// body of an auto-wrapped script while preserving exact 1-based line numbers.
+fn drv_split_leading_items(virtual_path : String, body : String) -> (String, String) {
+  let ls = lex_with_spans(virtual_path, body)
+  let toks = ls.tokens
+  let n = toks.length()
+  let mut i = 0
+  let mut last_item_end_byte = 0
+  while i < n {
+    match toks[i].kind {
+      Eof => break
+      _ => ()
+    }
+    let item_start = i
+    let mut only_inner_attrs = true
+    let mut saw_inner_attr = false
+    let mut attr_failed = false
+    while i < n {
+      match toks[i].kind {
+        Hash => {
+          if i + 2 < n {
+            match (toks[i + 1].kind, toks[i + 2].kind) {
+              (Bang, LBracket) => {
+                let nxt = drv_skip_balanced_tokens(toks, i + 2, 2)
+                if nxt < 0 {
+                  attr_failed = true
+                  break
+                }
+                i = nxt
+                saw_inner_attr = true
+                continue
+              }
+              _ => ()
+            }
+          }
+          if i + 1 < n {
+            match toks[i + 1].kind {
+              LBracket => {
+                let nxt = drv_skip_balanced_tokens(toks, i + 1, 2)
+                if nxt < 0 {
+                  attr_failed = true
+                  break
+                }
+                i = nxt
+                only_inner_attrs = false
+                continue
+              }
+              Ident(_) => {
+                i = i + 2
+                if i < n {
+                  match toks[i].kind {
+                    LParen => {
+                      let nxt = drv_skip_balanced_tokens(toks, i, 1)
+                      if nxt < 0 {
+                        attr_failed = true
+                        break
+                      }
+                      i = nxt
+                    }
+                    _ => ()
+                  }
+                }
+                only_inner_attrs = false
+                continue
+              }
+              _ => {
+                attr_failed = true
+                break
+              }
+            }
+          }
+          attr_failed = true
+          break
+        }
+        _ => break
+      }
+    }
+    if attr_failed {
+      i = item_start
+      break
+    }
+    let after_attrs = i
+    let mut saw_mod = false
+    if i < n {
+      match toks[i].kind {
+        KwPub => {
+          i = i + 1
+          saw_mod = true
+        }
+        _ => ()
+      }
+    }
+    if i < n {
+      match toks[i].kind {
+        KwVal => {
+          i = i + 1
+          saw_mod = true
+        }
+        _ => ()
+      }
+    }
+    if i >= n {
+      i = if saw_inner_attr && only_inner_attrs && !saw_mod { after_attrs } else { item_start }
+      break
+    }
+    let mut advanced = false
+    let mut new_i = i
+    match toks[i].kind {
+      KwStruct | KwEnum | KwTrait | KwImpl => {
+        let mut j = i + 1
+        let mut p_depth = 0
+        let mut b_depth = 0
+        while j < n {
+          match toks[j].kind {
+            Eof => break
+            LParen => p_depth = p_depth + 1
+            RParen => if p_depth > 0 { p_depth = p_depth - 1 }
+            LBracket => b_depth = b_depth + 1
+            RBracket => if b_depth > 0 { b_depth = b_depth - 1 }
+            LBrace =>
+              if p_depth == 0 && b_depth == 0 {
+                let nxt = drv_skip_balanced_tokens(toks, j, 0)
+                if nxt >= 0 {
+                  new_i = nxt
+                  advanced = true
+                }
+                break
+              }
+            _ => ()
+          }
+          j = j + 1
+        }
+      }
+      KwFn => {
+        let is_named_fn = if i + 1 < n {
+          match toks[i + 1].kind {
+            Ident(_) => true
+            _ => false
+          }
+        } else {
+          false
+        }
+        if is_named_fn {
+          let mut j = i + 2
+          let mut p_depth = 0
+          let mut b_depth = 0
+          while j < n {
+            match toks[j].kind {
+              Eof => break
+              LParen => p_depth = p_depth + 1
+              RParen => if p_depth > 0 { p_depth = p_depth - 1 }
+              LBracket => b_depth = b_depth + 1
+              RBracket => if b_depth > 0 { b_depth = b_depth - 1 }
+              LBrace =>
+                if p_depth == 0 && b_depth == 0 {
+                  let nxt = drv_skip_balanced_tokens(toks, j, 0)
+                  if nxt >= 0 {
+                    new_i = nxt
+                    advanced = true
+                  }
+                  break
+                }
+              _ => ()
+            }
+            j = j + 1
+          }
+        }
+      }
+      KwImport => {
+        let mut j = i + 1
+        let mut ok = false
+        while j < n {
+          match toks[j].kind {
+            Eof => {
+              new_i = j
+              ok = j > i + 1
+              break
+            }
+            LBrace => {
+              let nxt = drv_skip_balanced_tokens(toks, j, 0)
+              if nxt >= 0 {
+                new_i = nxt
+                ok = true
+              }
+              break
+            }
+            Semi => {
+              new_i = j + 1
+              ok = true
+              break
+            }
+            _ =>
+              if j > i + 1 && toks[j].newline_before {
+                new_i = j
+                ok = true
+                break
+              }
+          }
+          j = j + 1
+        }
+        advanced = ok
+      }
+      KwExtern => {
+        let mut j = i + 1
+        let mut p_depth = 0
+        let mut b_depth = 0
+        while j < n {
+          match toks[j].kind {
+            Eof => {
+              if p_depth == 0 && b_depth == 0 && j > i + 1 {
+                new_i = j
+                advanced = true
+              }
+              break
+            }
+            LParen => p_depth = p_depth + 1
+            RParen => if p_depth > 0 { p_depth = p_depth - 1 }
+            LBracket => b_depth = b_depth + 1
+            RBracket => if b_depth > 0 { b_depth = b_depth - 1 }
+            LBrace =>
+              if p_depth == 0 && b_depth == 0 {
+                let nxt = drv_skip_balanced_tokens(toks, j, 0)
+                if nxt >= 0 {
+                  new_i = nxt
+                  advanced = true
+                }
+                break
+              }
+            Semi =>
+              if p_depth == 0 && b_depth == 0 {
+                new_i = j + 1
+                advanced = true
+                break
+              }
+            _ =>
+              if p_depth == 0 && b_depth == 0 && j > i + 1 && toks[j].newline_before {
+                new_i = j
+                advanced = true
+                break
+              }
+          }
+          j = j + 1
+        }
+      }
+      _ => ()
+    }
+    if advanced {
+      i = new_i
+      if i > 0 && i - 1 < ls.ends.length() {
+        last_item_end_byte = ls.ends[i - 1]
+      }
+      continue
+    }
+    if saw_inner_attr && only_inner_attrs && !saw_mod {
+      i = after_attrs
+      if i > 0 && i - 1 < ls.ends.length() {
+        last_item_end_byte = ls.ends[i - 1]
+      }
+    } else {
+      i = item_start
+    }
+    break
+  }
+  if i == 0 {
+    return ("", body)
+  }
+  let is_eof = if i >= n {
+    true
+  } else {
+    match toks[i].kind {
+      Eof => true
+      _ => false
+    }
+  }
+  if is_eof {
+    return (body, "")
+  }
+  // If a bare semicolon immediately follows the last hoisted item on the same line,
+  // drop only that separator while preserving newlines between items and body.
+  let mut body_start = ls.starts[i]
+  match toks[i].kind {
+    Semi =>
+      if i + 1 < n {
+        match toks[i + 1].kind {
+          Eof => return (slice_str(body, 0, last_item_end_byte), "")
+          _ => {
+            let prefix = slice_str(body, 0, ls.starts[i]) + " " + slice_str(body, ls.ends[i], ls.starts[i + 1])
+            return (prefix, slice_str(body, ls.starts[i + 1], body.length()))
+          }
+        }
+      }
+    _ => ()
+  }
+  if body_start < last_item_end_byte {
+    body_start = last_item_end_byte
+  }
+  (slice_str(body, 0, body_start), slice_str(body, body_start, body.length()))
+}
+
+///|
+/// Prepares inline (`-e`) or stdin (`-`) script source for standard QBE + CAS
+/// compilation:
+/// - If `raw` already declares top-level `fn main`, compiles `raw` unchanged.
+/// - Otherwise hoists any leading top-level items (`import`, `struct`, `enum`,
+///   `trait`, `impl`, `extern`, named `fn`, `#![...]`) and wraps the remaining
+///   statements in `fn main(world : World) -> Unit { ... }` on the same line as
+///   the body start so 1-based diagnostic line numbers stay exact.
+/// - Probes `String` then `.to_string()` auto-print wrappers first (so generic
+///   trailing calls like `id(5)` are not constrained to `Unit` by bidirectional
+///   return-type inference); falls back to the plain `fn main` wrapper for
+///   `Unit`/unprintable bodies and compile errors (never leaking wrapper names).
+fn drv_prepare_script_source(
+  pkg_name : String,
+  virtual_path : String,
+  raw : String,
+) -> String {
+  if drv_has_top_level_main(virtual_path, raw) {
+    return raw
+  }
+  let (shebang_prefix, rest) = drv_split_leading_shebang(raw)
+  let (items_prefix, body) = drv_split_leading_items(virtual_path, rest)
+  let head = shebang_prefix + items_prefix
+  if body.length() == 0 {
+    return head + "\nfn main(world : World) -> Unit { }\n"
+  }
+  // Probe auto-print wrappers first (`String`, then `.to_string()`):
+  // - `Unit` has no `.to_string()`, so `io_println(...)` / loops / statements fall through cleanly.
+  // - Generic trailing calls like `id(5)` infer `T = Int` instead of failing against `-> Unit`.
+  // - Real compile errors fail both probes and fall back to `wrapped_unit` with no internal names.
+  let wrapped_str = head +
+    "fn main(world : World) -> Unit { let __pion_script_val : String = { " +
+    body +
+    "\n}; io_println(world, __pion_script_val) }\n"
+  if check_source_files_full(pkg_name, [virtual_path], [wrapped_str]).diagnostics.length() == 0 {
+    return wrapped_str
+  }
+  let wrapped_tostr = head +
+    "fn main(world : World) -> Unit { let __pion_script_val = { " +
+    body +
+    "\n}; io_println(world, __pion_script_val.to_string()) }\n"
+  if check_source_files_full(pkg_name, [virtual_path], [wrapped_tostr]).diagnostics.length() == 0 {
+    return wrapped_tostr
+  }
+  head + "fn main(world : World) -> Unit { " + body + "\n}\n"
 }
 
 ///|
@@ -32438,6 +33004,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut target_override = ""
     let mut only_pkg = ""
     let mut target = ""
+    let mut has_eval = false
+    let mut eval_code = ""
     let libs : Array[String] = []
     let strip_seen : Array[String] = []
     let prog_args : Array[String] = []
@@ -32445,7 +33013,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut i = 2
     while i < args.length() {
       let a = args[i]
-      if !after_sep && target == "" {
+      let has_target = target != "" || has_eval
+      if !after_sep && !has_target {
         let nl = drv_parse_link_flag(args, i, libs)
         if nl > 0 {
           i = i + nl
@@ -32456,13 +33025,24 @@ fn drv_main_dispatch(world : World) -> Int {
         prog_args.push(a)
       } else if a == "--" {
         after_sep = true
-      } else if a == "--release" && target == "" {
+      } else if (a == "-e" || a == "--eval") && !has_target {
+        if i + 1 >= args.length() {
+          io_eprintln(world, "error: " + a + " requires a code argument")
+          return 1
+        }
+        has_eval = true
+        eval_code = args[i + 1]
+        i = i + 1
+      } else if drv_starts_with(a, "--eval=") && !has_target {
+        has_eval = true
+        eval_code = slice_str(a, 7, a.length())
+      } else if a == "--release" && !has_target {
         release = true
-      } else if a == "--dev" && target == "" {
+      } else if a == "--dev" && !has_target {
         explicit_dev = true
-      } else if a == "--profile" && target == "" {
+      } else if a == "--profile" && !has_target {
         prof_mask = 3
-      } else if drv_starts_with(a, "--profile=") && target == "" {
+      } else if drv_starts_with(a, "--profile=") && !has_target {
         match drv_parse_profile_mask(slice_str(a, 10, a.length())) {
           Ok(m) => prof_mask = m
           Err(msg) => {
@@ -32470,46 +33050,46 @@ fn drv_main_dispatch(world : World) -> Int {
             return 1
           }
         }
-      } else if a == "--profile-out" && target == "" && i + 1 < args.length() {
+      } else if a == "--profile-out" && !has_target && i + 1 < args.length() {
         profile_out = args[i + 1]
         i = i + 1
-      } else if drv_starts_with(a, "--profile-out=") && target == "" {
+      } else if drv_starts_with(a, "--profile-out=") && !has_target {
         profile_out = slice_str(a, 14, a.length())
-      } else if a == "--sample-rate" && target == "" && i + 1 < args.length() {
+      } else if a == "--sample-rate" && !has_target && i + 1 < args.length() {
         sample_rate = drv_parse_pos_int(args[i + 1], 1)
         i = i + 1
-      } else if drv_starts_with(a, "--sample-rate=") && target == "" {
+      } else if drv_starts_with(a, "--sample-rate=") && !has_target {
         sample_rate = drv_parse_pos_int(slice_str(a, 14, a.length()), 1)
-      } else if a == "--profile-hz" && target == "" && i + 1 < args.length() {
+      } else if a == "--profile-hz" && !has_target && i + 1 < args.length() {
         prof_hz = drv_parse_pos_int(args[i + 1], 997)
         i = i + 1
-      } else if drv_starts_with(a, "--profile-hz=") && target == "" {
+      } else if drv_starts_with(a, "--profile-hz=") && !has_target {
         prof_hz = drv_parse_pos_int(slice_str(a, 13, a.length()), 997)
-      } else if a == "--retained" && target == "" {
+      } else if a == "--retained" && !has_target {
         retained = true
-      } else if a == "--json" && target == "" {
+      } else if a == "--json" && !has_target {
         as_json = true
-      } else if drv_is_strip_flag(a) && target == "" {
+      } else if drv_is_strip_flag(a) && !has_target {
         strip_seen.push(a)
-      } else if a == "--locked" && target == "" {
+      } else if a == "--locked" && !has_target {
         locked = true
-      } else if a == "--offline" && target == "" {
+      } else if a == "--offline" && !has_target {
         offline = true
-      } else if a == "--wasm-names" && target == "" {
+      } else if a == "--wasm-names" && !has_target {
         wasm_names = true
       } else if (a == "--package" || a == "-p") &&
-        target == "" &&
+        !has_target &&
         i + 1 < args.length() {
         only_pkg = args[i + 1]
         i = i + 1
-      } else if drv_starts_with(a, "--package=") && target == "" {
+      } else if drv_starts_with(a, "--package=") && !has_target {
         only_pkg = slice_str(a, 10, a.length())
-      } else if a == "--target" && target == "" && i + 1 < args.length() {
+      } else if a == "--target" && !has_target && i + 1 < args.length() {
         target_override = args[i + 1]
         i = i + 1
-      } else if drv_starts_with(a, "--target=") && target == "" {
+      } else if drv_starts_with(a, "--target=") && !has_target {
         target_override = slice_str(a, 9, a.length())
-      } else if target == "" {
+      } else if !has_target {
         target = a
       } else {
         prog_args.push(a)
@@ -32530,6 +33110,7 @@ fn drv_main_dispatch(world : World) -> Int {
       // Restore baseline positional behavior: the first strip-like token before target
       // becomes the target path (yielding "path does not exist: -s").
       let prev_target = target
+      has_eval = false
       target = strip_seen[0]
       let new_prog_args : Array[String] = []
       let mut si = 1
@@ -32552,7 +33133,7 @@ fn drv_main_dispatch(world : World) -> Int {
         ni = ni + 1
       }
     }
-    if target == "" {
+    if target == "" && !has_eval {
       if drv_has_default_project(world) {
         target = "."
       } else {
@@ -32585,26 +33166,54 @@ fn drv_main_dispatch(world : World) -> Int {
         Ok(_) => ()
       }
     }
-    match drv_detect_manifest_dir(world, target) {
-      Some(root_dir) =>
-        match drv_resolve_build_pkg_dir(world, root_dir, only_pkg, run_resolve_target) {
+    let mut inline_loaded : Option[DrvLoaded] = None
+    let mut build_targets : Array[String] = []
+    if has_eval || target == "-" {
+      if only_pkg.length() > 0 {
+        let what = if has_eval { "-e / --eval" } else { "stdin target `-`" }
+        io_eprintln(world, "error: " + what + " cannot be combined with --package")
+        return 1
+      }
+      let (script_pkg, script_path, raw_src) = if has_eval {
+        ("eval", "<eval>", eval_code)
+      } else {
+        match drv_read_stdin_source() {
+          Ok(s) => ("stdin", "<stdin>", s)
           Err(msg) => {
             io_eprintln(world, "error: " + msg)
             return 1
           }
-          Ok(pkg_dir) => target = pkg_dir
         }
-      None =>
-        if only_pkg.length() > 0 {
-          io_eprintln(world, "error: --package needs a pion.toml workspace")
-          return 1
-        }
+      }
+      let prepared = drv_prepare_script_source(script_pkg, script_path, raw_src)
+      inline_loaded = Some(DrvLoaded::{
+        pkg_name: script_pkg,
+        paths: [script_path],
+        sources: [prepared],
+      })
+    } else {
+      match drv_detect_manifest_dir(world, target) {
+        Some(root_dir) =>
+          match drv_resolve_build_pkg_dir(world, root_dir, only_pkg, run_resolve_target) {
+            Err(msg) => {
+              io_eprintln(world, "error: " + msg)
+              return 1
+            }
+            Ok(pkg_dir) => target = pkg_dir
+          }
+        None =>
+          if only_pkg.length() > 0 {
+            io_eprintln(world, "error: --package needs a pion.toml workspace")
+            return 1
+          }
+      }
+      build_targets = [target]
     }
     let run_cache_dir = drv_resolve_cache_dir(world)
     let run_pin = drv_cas_pin_open(world, run_cache_dir)
     match drv_build_targets_with_pin(
       world,
-      [target],
+      build_targets,
       release,
       "",
       "",
@@ -32625,6 +33234,7 @@ fn drv_main_dispatch(world : World) -> Int {
       offline,
       prof_mask,
       Some(run_pin),
+      inline_loaded,
     ) {
       Err(msg) => {
         drv_cas_pin_close(world, run_pin)
