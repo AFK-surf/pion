@@ -320,7 +320,7 @@ mkdir -p "$WS/bad_sec/src"
 cat > "$WS/bad_sec/src/main.pion" <<'EOF'
 pub fn main() -> Int { 0 }
 EOF
-for bad in "link.test.freebsd" "link.tests" "link.foo"; do
+for bad in "link.test.freebsd" "link.tests" "link.foo" "link.native" "link.test.native" "link.x86_64"; do
   cat > "$WS/bad_sec/pion.toml" <<EOF
 [package]
 name = "bad_sec"
@@ -339,5 +339,311 @@ EOF
     exit 1
   }
 done
+
+# 8. Target-specific `[link.<target>]` and `[link.test.<target>]` selection, merge order
+#    (`[link]` -> `[link.<os>]` -> `[link.<target>]` and test counterpart), sibling same-OS target
+#    isolation (missing objects/c_sources in inactive sibling target never break build/test),
+#    and CAS invalidation/stability.
+ACTIVE_T="$("$PIONC" --version | tr -d '\r' | sed -E 's/^pionc [^ ]+ \(([a-z0-9_]+),.*/\1/')"
+case "$ACTIVE_T" in
+  arm64_apple) ACTIVE_OS="macos";   OTHER_SAME_OS_T="amd64_apple" ;;
+  amd64_apple) ACTIVE_OS="macos";   OTHER_SAME_OS_T="arm64_apple" ;;
+  amd64_sysv)  ACTIVE_OS="linux";   OTHER_SAME_OS_T="arm64" ;;
+  arm64)       ACTIVE_OS="linux";   OTHER_SAME_OS_T="amd64_sysv" ;;
+  rv64)        ACTIVE_OS="linux";   OTHER_SAME_OS_T="amd64_sysv" ;;
+  amd64_win)   ACTIVE_OS="windows"; OTHER_SAME_OS_T="arm64_win" ;;
+  arm64_win)   ACTIVE_OS="windows"; OTHER_SAME_OS_T="amd64_win" ;;
+  *)
+    echo "FAIL: unexpected pionc host_target '$ACTIVE_T'" >&2
+    exit 1
+    ;;
+esac
+
+TPKG="$WS/target_pkg"
+mkdir -p "$TPKG/src" "$TPKG/csrc" "$TPKG/vendor/$ACTIVE_T"
+
+cat > "$TPKG/csrc/base.c" <<'EOF'
+#include <stdint.h>
+int64_t order_val(void) {
+  return ORDER_VAL;
+}
+int64_t target_cc_val(void) {
+  return TARGET_ONLY_VAL;
+}
+EOF
+
+cat > "$TPKG/csrc/active_target.c" <<'EOF'
+#include <stdint.h>
+int64_t active_target_src_val(void) {
+  return 30 + ORDER_VAL;
+}
+EOF
+
+cat > "$TPKG/csrc/active_test_target.c" <<'EOF'
+#include <stdint.h>
+int64_t active_test_target_val(void) {
+  return ORDER_VAL * 100 + TARGET_ONLY_VAL + TEST_TARGET_VAL;
+}
+EOF
+
+HAS_TARGET_OBJ=0
+ARCH_CC="${CC:-}"
+if [ -z "$ARCH_CC" ]; then
+  if command -v cc >/dev/null 2>&1; then
+    ARCH_CC="cc"
+  elif command -v clang >/dev/null 2>&1; then
+    ARCH_CC="clang"
+  fi
+fi
+if [ -n "$ARCH_CC" ] && command -v "$ARCH_CC" >/dev/null 2>&1; then
+  cat > "$TPKG/csrc/arch_obj.c" <<'EOF'
+#include <stdint.h>
+int64_t arch_obj_val(void) {
+  return 55;
+}
+EOF
+  cat > "$TPKG/csrc/test_arch_obj.c" <<'EOF'
+#include <stdint.h>
+int64_t test_arch_obj_val(void) {
+  return 88;
+}
+EOF
+  if "$ARCH_CC" -c "$TPKG/csrc/arch_obj.c" -o "$TPKG/vendor/$ACTIVE_T/arch_obj.o" >/dev/null 2>&1 && \
+     "$ARCH_CC" -c "$TPKG/csrc/test_arch_obj.c" -o "$TPKG/vendor/$ACTIVE_T/test_arch_obj.o" >/dev/null 2>&1; then
+    HAS_TARGET_OBJ=1
+  fi
+fi
+
+write_target_manifest() {
+  local_tval="$1"
+  local_inactive_note="$2"
+  {
+    cat <<EOF
+[package]
+name = "target_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/base.c"]
+cc_flags = ["-DORDER_VAL=1"]
+
+[link.$ACTIVE_OS]
+cc_flags = ["-UORDER_VAL", "-DORDER_VAL=2"]
+
+[link.$ACTIVE_T]
+c_sources = ["csrc/active_target.c"]
+cc_flags = ["-UORDER_VAL", "-DORDER_VAL=3", "-DTARGET_ONLY_VAL=$local_tval"]
+EOF
+    if [ "$HAS_TARGET_OBJ" -eq 1 ]; then
+      echo "objects = [\"vendor/$ACTIVE_T/arch_obj.o\"]"
+    fi
+    cat <<EOF
+
+[link.$OTHER_SAME_OS_T]
+objects = ["vendor/$OTHER_SAME_OS_T/$local_inactive_note.lib"]
+c_sources = ["csrc/does_not_exist_$OTHER_SAME_OS_T.c"]
+cc_flags = ["-DINACTIVE_BROKEN=1"]
+
+[link.test.$ACTIVE_T]
+c_sources = ["csrc/active_test_target.c"]
+cc_flags = ["-UORDER_VAL", "-DORDER_VAL=4", "-DTEST_TARGET_VAL=11"]
+EOF
+    if [ "$HAS_TARGET_OBJ" -eq 1 ]; then
+      echo "objects = [\"vendor/$ACTIVE_T/test_arch_obj.o\"]"
+    fi
+    cat <<EOF
+
+[link.test.$OTHER_SAME_OS_T]
+objects = ["vendor/$OTHER_SAME_OS_T/missing_test.lib"]
+c_sources = ["csrc/does_not_exist_test_$OTHER_SAME_OS_T.c"]
+EOF
+  } > "$TPKG/pion.toml"
+}
+
+write_target_manifest 7 "missing_v1"
+
+if [ "$HAS_TARGET_OBJ" -eq 1 ]; then
+  cat > "$TPKG/src/main.pion" <<'EOF'
+extern "C" fn order_val() -> Int = "order_val"
+extern "C" fn target_cc_val() -> Int = "target_cc_val"
+extern "C" fn active_target_src_val() -> Int = "active_target_src_val"
+extern "C" fn arch_obj_val() -> Int = "arch_obj_val"
+
+pub fn main(world : World) -> Int {
+  io_println(
+    world,
+    "o=" + order_val().to_string() +
+    " t=" + target_cc_val().to_string() +
+    " s=" + active_target_src_val().to_string() +
+    " obj=" + arch_obj_val().to_string(),
+  )
+  0
+}
+EOF
+  cat > "$TPKG/src/main_test.pion" <<'EOF'
+extern "C" fn active_test_target_val() -> Int = "active_test_target_val"
+extern "C" fn test_arch_obj_val() -> Int = "test_arch_obj_val"
+
+test "target-specific [link.<target>] and [link.test.<target>] merge order and objects" {
+  if order_val() != 3 { panic("prod order_val must stay 3") }
+  if target_cc_val() != 7 { panic("prod target_cc_val mismatch") }
+  if active_target_src_val() != 33 { panic("active_target_src_val mismatch") }
+  if arch_obj_val() != 55 { panic("arch_obj_val mismatch") }
+  if active_test_target_val() != 418 { panic("active_test_target_val mismatch") }
+  if test_arch_obj_val() != 88 { panic("test_arch_obj_val mismatch") }
+}
+EOF
+  EXPECT_PROD="o=3 t=7 s=33 obj=55"
+  EXPECT_PROD_V2="o=3 t=8 s=33 obj=55"
+else
+  cat > "$TPKG/src/main.pion" <<'EOF'
+extern "C" fn order_val() -> Int = "order_val"
+extern "C" fn target_cc_val() -> Int = "target_cc_val"
+extern "C" fn active_target_src_val() -> Int = "active_target_src_val"
+
+pub fn main(world : World) -> Int {
+  io_println(
+    world,
+    "o=" + order_val().to_string() +
+    " t=" + target_cc_val().to_string() +
+    " s=" + active_target_src_val().to_string(),
+  )
+  0
+}
+EOF
+  cat > "$TPKG/src/main_test.pion" <<'EOF'
+extern "C" fn active_test_target_val() -> Int = "active_test_target_val"
+
+test "target-specific [link.<target>] and [link.test.<target>] merge order" {
+  if order_val() != 3 { panic("prod order_val must stay 3") }
+  if target_cc_val() != 7 { panic("prod target_cc_val mismatch") }
+  if active_target_src_val() != 33 { panic("active_target_src_val mismatch") }
+  if active_test_target_val() != 418 { panic("active_test_target_val mismatch") }
+}
+EOF
+  EXPECT_PROD="o=3 t=7 s=33"
+  EXPECT_PROD_V2="o=3 t=8 s=33"
+fi
+
+# 8a. Build uses [link] -> [link.<os>] -> [link.<target>] and ignores inactive sibling same-OS target.
+"$PIONC" build --release -o "$TMP/target_bin1" "$TPKG"
+TOUT1="$("$TMP/target_bin1" | tr -d '\r')"
+if [ "$TOUT1" != "$EXPECT_PROD" ]; then
+  echo "FAIL: [link.$ACTIVE_T] build expected '$EXPECT_PROD', got '$TOUT1'" >&2
+  exit 1
+fi
+
+# 8b. `pionc test` reuses prod c_sources CAS (HIT!) and appends [link.test.<target>].
+TTEST_LOG="$TMP/target_test.log"
+if ! PION_CAS_TRACE=1 "$PIONC" test --release "$TPKG" >"$TTEST_LOG" 2>&1; then
+  echo "FAIL: pionc test --release target_pkg failed" >&2
+  cat "$TTEST_LOG" >&2
+  exit 1
+fi
+grep -q "base.c HIT" "$TTEST_LOG" || {
+  echo "FAIL: expected CAS HIT for base.c during pionc test target_pkg" >&2
+  cat "$TTEST_LOG" >&2
+  exit 1
+}
+grep -q "active_target.c HIT" "$TTEST_LOG" || {
+  echo "FAIL: expected CAS HIT for active_target.c during pionc test target_pkg" >&2
+  cat "$TTEST_LOG" >&2
+  exit 1
+}
+grep -q "1 passed; 0 failed" "$TTEST_LOG" || {
+  echo "FAIL: expected 1 passed in target_pkg test" >&2
+  cat "$TTEST_LOG" >&2
+  exit 1
+}
+
+# 8c. Editing ONLY inactive sibling target [link.<OTHER_SAME_OS_T>] preserves 100% CAS HIT.
+write_target_manifest 7 "missing_v2"
+TINACT_LOG="$TMP/target_inactive.log"
+PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP/target_bin_same" "$TPKG" >"$TINACT_LOG" 2>&1
+grep -q "base.c HIT" "$TINACT_LOG" || {
+  echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must not invalidate base.c CAS" >&2
+  cat "$TINACT_LOG" >&2
+  exit 1
+}
+grep -q "active_target.c HIT" "$TINACT_LOG" || {
+  echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must not invalidate active_target.c CAS" >&2
+  cat "$TINACT_LOG" >&2
+  exit 1
+}
+
+# 8d. Editing active [link.<ACTIVE_T>] cc_flags invalidates CAS and updates output.
+write_target_manifest 8 "missing_v2"
+"$PIONC" build --release -o "$TMP/target_bin2" "$TPKG"
+TOUT2="$("$TMP/target_bin2" | tr -d '\r')"
+if [ "$TOUT2" != "$EXPECT_PROD_V2" ]; then
+  echo "FAIL: after editing [link.$ACTIVE_T], expected '$EXPECT_PROD_V2', got '$TOUT2'" >&2
+  exit 1
+fi
+
+# 8e. Downstream consumer inherits dep's `[link.<ACTIVE_T>]` (and ignores dep's `[link.<OTHER_SAME_OS_T>]`
+#     and dep's `[link.test.<ACTIVE_T>]`).
+TDEP="$WS/target_dep"
+TAPP="$WS/target_app"
+mkdir -p "$TDEP/src" "$TDEP/csrc" "$TAPP/src"
+cat > "$TDEP/csrc/dep_arch.c" <<'EOF'
+#include <stdint.h>
+int64_t dep_arch_val(void) { return DEP_ARCH_MACRO; }
+EOF
+cat > "$TDEP/pion.toml" <<EOF
+[package]
+name = "target_dep"
+version = "0.1.0"
+
+[link.$ACTIVE_T]
+c_sources = ["csrc/dep_arch.c"]
+cc_flags = ["-DDEP_ARCH_MACRO=64"]
+
+[link.$OTHER_SAME_OS_T]
+objects = ["vendor/$OTHER_SAME_OS_T/missing_dep.lib"]
+
+[link.test.$ACTIVE_T]
+c_sources = ["csrc/missing_dep_test_target.c"]
+EOF
+cat > "$TDEP/src/lib.pion" <<'EOF'
+extern "C" fn dep_arch_val() -> Int = "dep_arch_val"
+pub fn get_dep_arch() -> Int { dep_arch_val() }
+EOF
+cat > "$TAPP/pion.toml" <<'EOF'
+[package]
+name = "target_app"
+version = "0.1.0"
+
+[dependencies]
+target_dep = { path = "../target_dep" }
+EOF
+cat > "$TAPP/src/main.pion" <<'EOF'
+import "target_dep"
+pub fn main(world : World) -> Int {
+  io_println(world, "dep=" + target_dep::get_dep_arch().to_string())
+  0
+}
+EOF
+cat > "$TAPP/src/main_test.pion" <<'EOF'
+import "target_dep"
+test "downstream inherits dep [link.<target>] and ignores dep [link.test.<target>]" {
+  if target_dep::get_dep_arch() != 64 { panic("dep_arch_val mismatch") }
+}
+EOF
+"$PIONC" build --release -o "$TMP/target_app_bin" "$TAPP"
+TAPP_OUT="$("$TMP/target_app_bin" | tr -d '\r')"
+if [ "$TAPP_OUT" != "dep=64" ]; then
+  echo "FAIL: downstream target_app build expected 'dep=64', got '$TAPP_OUT'" >&2
+  exit 1
+fi
+if ! "$PIONC" test --release "$TAPP" >"$TMP/target_app_test.log" 2>&1; then
+  echo "FAIL: downstream target_app test failed" >&2
+  cat "$TMP/target_app_test.log" >&2
+  exit 1
+fi
+grep -q "1 passed; 0 failed" "$TMP/target_app_test.log" || {
+  echo "FAIL: expected 1 passed in target_app test" >&2
+  cat "$TMP/target_app_test.log" >&2
+  exit 1
+}
 
 echo "p_link_test_section: PASS"
