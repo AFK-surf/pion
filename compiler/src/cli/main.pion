@@ -1555,6 +1555,7 @@ fn drv_target_is_valid(t : String) -> Bool {
   t == "amd64_apple" ||
   t == "amd64_sysv" ||
   t == "amd64_win" ||
+  t == "arm64_win" ||
   t == "arm64" ||
   t == "rv64" ||
   t == "ios_arm64" ||
@@ -1578,12 +1579,12 @@ fn drv_target_qbe_arch(t : String) -> String {
 }
 
 ///|
-/// Microsoft x64 unwind tables (`qbe --seh`: .pdata / .xdata) only where
-/// the linker drops them with their functions (MSVC link / lld-link
+/// Windows unwind tables (`qbe --seh`: .pdata / .xdata, x64 or ARM64) only
+/// where the linker drops them with their functions (MSVC link / lld-link
 /// /OPT:REF). MinGW GNU ld `KEEP()`s every `.pdata`, which would keep each
 /// dead function alive under `--gc-sections` (p98 / p120).
 fn drv_win_seh(world : World, qbe_target : String) -> Bool {
-  qbe_target == "amd64_win" &&
+  drv_target_is_windows(qbe_target) &&
   drv_is_windows_msvc_cc(world, qbe_target, drv_resolve_cc_driver(world, qbe_target, false))
 }
 
@@ -1615,7 +1616,7 @@ fn drv_target_os(t : String) -> String {
     "ios"
   } else if t == "android_arm64" || t == "android_x64" {
     "android"
-  } else if t == "amd64_win" {
+  } else if t == "amd64_win" || t == "arm64_win" {
     "windows"
   } else if t == "wasm32" {
     "wasm"
@@ -2621,6 +2622,8 @@ fn drv_resolve_cc_driver(
       let derived = win_derive_cxx_from_cc(drv_env_str(world, "CC"))
       if derived.length() > 0 {
         derived
+      } else if qbe_target == "arm64_win" {
+        "clang++"
       } else {
         "g++"
       }
@@ -2631,6 +2634,10 @@ fn drv_resolve_cc_driver(
     let e = drv_env_str(world, "CC")
     if e.length() > 0 {
       e
+    } else if qbe_target == "arm64_win" {
+      // Windows ARM64 C toolchains (llvm-mingw, MSYS2 CLANGARM64, MSVC
+      // clang) are all Clang: there is no native aarch64 MinGW GCC.
+      "clang"
     } else if drv_target_is_windows(qbe_target) {
       "gcc"
     } else {
@@ -2784,7 +2791,7 @@ fn drv_assemble_file(
 /// ignoring `PION_TARGET`.
 fn drv_host_native_target(world : World) -> String {
   if drv_env_str(world, "OS") == "Windows_NT" {
-    return "amd64_win"
+    return drv_windows_host_target(world)
   }
   match proc_exec_capture(world, ["uname", "-sm"]) {
     Ok(raw) => {
@@ -2792,7 +2799,7 @@ fn drv_host_native_target(world : World) -> String {
       if drv_find_substr(info, "MINGW", 0) >= 0 ||
         drv_find_substr(info, "MSYS", 0) >= 0 ||
         drv_find_substr(info, "CYGWIN", 0) >= 0 {
-        return "amd64_win"
+        return drv_windows_host_target(world)
       } else if drv_find_substr(info, "Darwin", 0) >= 0 {
         if drv_find_substr(info, "x86_64", 0) >= 0 {
           return "amd64_apple"
@@ -2816,6 +2823,27 @@ fn drv_host_native_target(world : World) -> String {
     "arm64_apple"
   } else {
     "amd64_sysv"
+  }
+}
+
+///|
+/// Windows host architecture: a Windows `pionc` knows its own (compile-time
+/// `pion_cli_is_windows`: `2` on ARM64), so an x64 `pionc` under emulation on
+/// ARM64 keeps targeting `amd64_win` like its toolchain. Otherwise (a
+/// non-Windows `pionc` that sees `OS=Windows_NT`, or MSYS `uname`, whose
+/// x64 runtime reports `x86_64` even on ARM64) the Windows process
+/// environment decides.
+fn drv_windows_host_target(world : World) -> String {
+  let self_win = c_cli_is_windows()
+  if self_win == 2 {
+    "arm64_win"
+  } else if self_win != 0 {
+    "amd64_win"
+  } else if drv_env_str(world, "PROCESSOR_ARCHITEW6432") == "ARM64" ||
+    drv_env_str(world, "PROCESSOR_ARCHITECTURE") == "ARM64" {
+    "arm64_win"
+  } else {
+    "amd64_win"
   }
 }
 
@@ -23279,7 +23307,7 @@ fn drv_run_tests_cmd(
       as_json,
       "unknown target `" +
       active_target +
-      "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
+      "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
     )
   }
   let host_target = drv_host_native_target(world)
@@ -31478,7 +31506,7 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
+  "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
@@ -32297,7 +32325,7 @@ fn drv_main_dispatch(world : World) -> Int {
         as_json,
         "unknown target `" +
         target_override +
-        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
+        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
       )
     }
     if targets.length() == 0 {
@@ -32414,7 +32442,7 @@ fn drv_main_dispatch(world : World) -> Int {
     if target_override != "" && !drv_target_is_valid(target_override) {
       let msg = "unknown target `" +
         target_override +
-        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)"
+        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)"
       return if do_fix {
         drv_lint_fix_fail(world, as_json, msg)
       } else {
@@ -32494,7 +32522,7 @@ fn drv_main_dispatch(world : World) -> Int {
         world,
         "error: unknown target `" +
         target_override +
-        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
+        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
       )
       return 1
     }
@@ -32959,7 +32987,7 @@ fn drv_main_dispatch(world : World) -> Int {
         world,
         "error: unsupported --target `" +
         target_override +
-        "` (expected arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, or wasm32)",
+        "` (expected arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, or wasm32)",
       )
       return 1
     }
@@ -33246,7 +33274,7 @@ fn drv_main_dispatch(world : World) -> Int {
         world,
         "error: unsupported --target `" +
         target_override +
-        "` (expected arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, or wasm32)",
+        "` (expected arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, or wasm32)",
       )
       return 1
     }
@@ -33675,7 +33703,7 @@ fn drv_main_dispatch(world : World) -> Int {
         as_json,
         "unknown target `" +
         target_override +
-        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
+        "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
       )
     }
     if targets.length() == 0 {

@@ -1,4 +1,5 @@
 #include "all.h"
+#include <stdarg.h>
 
 typedef struct E E;
 
@@ -166,6 +167,8 @@ slot(Ref r, E *e)
 	if (s == -1)
 		return 16 + e->frame;
 	if (s < 0) {
+		if (e->fn->vararg && T.windows)
+			return 16 + e->frame + 64 - (s+2);
 		if (e->fn->vararg && !T.apple)
 			return 16 + e->frame + 192 - (s+2);
 		else
@@ -327,6 +330,50 @@ emitf(char *s, Ins *i, E *e)
 	}
 }
 
+/* arm64_win: IMAGE_REL_ARM64_PAGEBASE_REL21 + PAGEOFFSET_12A on the
+ * bare symbol. COFF keeps relocation addends in the instruction
+ * immediates (21 bits for adrp, 12 for add), so a constant offset is
+ * added separately instead of riding on the relocations. */
+static void
+winloadaddr(Con *c, char *rn, E *e)
+{
+	char *l;
+	int64_t off;
+	uint64_t a;
+
+	l = str(c->sym.id);
+	fprintf(e->f, "\tadrp\t%s, %s\n", rn, l);
+	fprintf(e->f, "\tadd\t%s, %s, :lo12:%s\n", rn, rn, l);
+	off = c->bits.i;
+	if (off == 0)
+		return;
+	a = off < 0 ? -(uint64_t)off : (uint64_t)off;
+	if (a > 0xffffff) {
+		/* a full 64-bit constant in a scratch register: x17
+		 * (IP1), or x16 kept in d31 when rn is x17 itself */
+		char *t = strcmp(rn, "x17") == 0 ? "x16" : "x17";
+		uint64_t u = (uint64_t)off;
+		int sh;
+		if (t[2] == '6')
+			fputs("\tfmov\td31, x16\n", e->f);
+		fprintf(e->f, "\tmov\t%s, #%"PRIu64"\n", t, u & 0xffff);
+		for (sh=16; sh<64; sh+=16)
+			if ((u >> sh) & 0xffff)
+				fprintf(e->f, "\tmovk\t%s, #%"PRIu64", lsl #%d\n",
+					t, (u >> sh) & 0xffff, sh);
+		fprintf(e->f, "\tadd\t%s, %s, %s\n", rn, rn, t);
+		if (t[2] == '6')
+			fputs("\tfmov\tx16, d31\n", e->f);
+		return;
+	}
+	if (a >> 12)
+		fprintf(e->f, "\t%s\t%s, %s, #%"PRIu64", lsl #12\n",
+			off < 0 ? "sub" : "add", rn, rn, a >> 12);
+	if (a & 0xfff)
+		fprintf(e->f, "\t%s\t%s, %s, #%"PRIu64"\n",
+			off < 0 ? "sub" : "add", rn, rn, a & 0xfff);
+}
+
 static void
 loadaddr(Con *c, char *rn, E *e)
 {
@@ -336,6 +383,10 @@ loadaddr(Con *c, char *rn, E *e)
 	default:
 		die("unreachable");
 	case SGlo:
+		if (T.windows) {
+			winloadaddr(c, rn, e);
+			return;
+		}
 		if (T.apple)
 			s = "\tadrp\tR, S@pageO\n"
 			    "\tadd\tR, R, S@pageoffO\n";
@@ -344,10 +395,14 @@ loadaddr(Con *c, char *rn, E *e)
 			    "\tadd\tR, R, #:lo12:SO\n";
 		break;
 	case SExtThr:
+		if (T.windows)
+			die("extern/thread unsupported on arm64_win");
 		if (!T.apple)
 			die("extern thread unavailable on arm64");
 		/* fall through */
 	case SThr:
+		if (T.windows)
+			die("extern/thread unsupported on arm64_win");
 		if (T.apple)
 			s = "\tadrp\tR, S@tlvppage\n"
 			    "\tldr\tR, [R, S@tlvppageoff]\n";
@@ -357,6 +412,8 @@ loadaddr(Con *c, char *rn, E *e)
 			    "\tadd\tR, R, #:tprel_lo12_nc:SO\n";
 		break;
 	case SExt:
+		if (T.windows)
+			die("extern/thread unsupported on arm64_win");
 		if (T.apple)
 			s = "\tadrp\tR, S@gotpageO\n"
 			    "\tldr\tR, [R, S@gotpageoffO]\n";
@@ -484,7 +541,9 @@ emitins(Ins *i, E *e)
 		if (isload(i->op))
 			fixarg(&i->arg[0], loadsz(i), IP1, e);
 		if (isstore(i->op)) {
-			t = T.apple ? -1 : R18;
+			/* x18 is the platform register on Apple and
+			 * the TEB pointer on Windows: never written. */
+			t = (T.apple || T.windows) ? -1 : R18;
 			if (fixarg(&i->arg[1], storesz(i), t, e)) {
 				if (req(i->arg[0], TMP(IP1))) {
 					/* decide width by the store op: Ocopy to
@@ -586,7 +645,27 @@ emitins(Ins *i, E *e)
 		fprintf(e->f, "\tbl\t%s%s\n", p, l);
 		break;
 	case Osalloc:
-		emitf("sub sp, sp, %0", i, e);
+		if (T.windows) {
+			/* dynamic allocation: step sp down one 4 KB page
+			 * at a time and touch each page (single guard
+			 * page), then settle on the exact new sp */
+			static int salloc_id;
+			int k = salloc_id++;
+			emitf("sub x17, sp, %0", i, e);
+			fprintf(e->f,
+				"%ssalloc%d:\n"
+				"\tsub\tsp, sp, #1, lsl #12\n"
+				"\tcmp\tsp, x17\n"
+				"\tb.ls\t%ssallocd%d\n"
+				"\tldr\txzr, [sp]\n"
+				"\tb\t%ssalloc%d\n"
+				"%ssallocd%d:\n"
+				"\tmov\tsp, x17\n"
+				"\tldr\txzr, [sp]\n",
+				T.asloc, k, T.asloc, k, T.asloc, k,
+				T.asloc, k);
+		} else
+			emitf("sub sp, sp, %0", i, e);
 		if (!req(i->to, R))
 			emitf("mov %=, sp", i, e);
 		break;
@@ -610,6 +689,10 @@ framelayout(E *e)
 	o += o & 1;
 	e->padding = 4*(f-e->fn->slot);
 	e->frame = 4*f + 8*o;
+	/* arm64_win keeps the callee-save area right above the saved
+	 * x29/x30 (see winprologue), below the padding and the slots. */
+	if (T.windows)
+		e->padding += 8*o;
 }
 
 /*
@@ -638,6 +721,228 @@ framelayout(E *e)
   +=============+ <- x29
 
 */
+
+/*
+
+  arm64_win stack-frame layout (x29 == sp after the prologue):
+
+  +=============+
+  | x0-x7 home  |  64 bytes, variadic functions only; contiguous
+  +-------------+  with the caller's stack arguments (va_list)
+  |    ...      |
+  | spill slots |
+  |   locals    |
+  +-------------+
+  | padding     |
+  +-------------+
+  | callee-save |  k-th saved register at x29 + 16 + 8*k
+  +-------------+
+  |  saved x29  |
+  |  saved x30  |
+  +=============+ <- x29
+
+  Every prologue and epilogue instruction is described by exactly
+  one ARM64 unwind code (.seh_* under --seh), and frames of 4 KB or
+  more first touch each page below sp in order (Windows commits the
+  stack behind a single guard page).
+
+*/
+
+static void
+seh(E *e, char *fmt, ...)
+{
+	va_list ap;
+
+	if (!win_seh)
+		return;
+	fputc('\t', e->f);
+	va_start(ap, fmt);
+	vfprintf(e->f, fmt, ap);
+	va_end(ap);
+	fputc('\n', e->f);
+}
+
+/* x16 = n, described as nops */
+static void
+winmovx16(E *e, uint64_t n)
+{
+	fprintf(e->f, "\tmov\tx16, #%"PRIu64"\n", n & 0xffff);
+	seh(e, ".seh_nop");
+	if (n >> 16) {
+		fprintf(e->f, "\tmovk\tx16, #%"PRIu64", lsl #16\n",
+			(n >> 16) & 0xffff);
+		seh(e, ".seh_nop");
+	}
+	if (n >> 32)
+		die("arm64_win: stack frame too large");
+}
+
+/* sp = sp op n, n a multiple of 16 */
+static void
+winspadj(E *e, char *op, uint64_t n)
+{
+	if (n == 0)
+		return;
+	if (n <= 0xffffff) {
+		if (n >> 12) {
+			fprintf(e->f, "\t%s\tsp, sp, #%"PRIu64", lsl #12\n",
+				op, n >> 12);
+			seh(e, ".seh_stackalloc %"PRIu64, n & ~(uint64_t)0xfff);
+		}
+		if (n & 0xfff) {
+			fprintf(e->f, "\t%s\tsp, sp, #%"PRIu64"\n",
+				op, n & 0xfff);
+			seh(e, ".seh_stackalloc %"PRIu64, n & 0xfff);
+		}
+		return;
+	}
+	winmovx16(e, n);
+	fprintf(e->f, "\t%s\tsp, sp, x16\n", op);
+	seh(e, ".seh_stackalloc %"PRIu64, n);
+}
+
+/* Touch every 4 KB page in [sp - n, sp) from the top down, using
+ * only the intra-procedure-call scratch registers x16 and x17. */
+static void
+winprobe(E *e, uint64_t n)
+{
+	static int id;
+	int k;
+
+	k = id++;
+	winmovx16(e, n);
+	fputs("\tsub\tx16, sp, x16\n", e->f);
+	seh(e, ".seh_nop");
+	fputs("\tmov\tx17, sp\n", e->f);
+	seh(e, ".seh_nop");
+	fprintf(e->f, "%sprobe%d:\n", T.asloc, k);
+	fputs("\tsub\tx17, x17, #1, lsl #12\n", e->f);
+	seh(e, ".seh_nop");
+	fputs("\tcmp\tx17, x16\n", e->f);
+	seh(e, ".seh_nop");
+	fprintf(e->f, "\tb.ls\t%sprobed%d\n", T.asloc, k);
+	seh(e, ".seh_nop");
+	fputs("\tldr\txzr, [x17]\n", e->f);
+	seh(e, ".seh_nop");
+	fprintf(e->f, "\tb\t%sprobe%d\n", T.asloc, k);
+	seh(e, ".seh_nop");
+	fprintf(e->f, "%sprobed%d:\n", T.asloc, k);
+	fputs("\tldr\txzr, [x16]\n", e->f);
+	seh(e, ".seh_nop");
+}
+
+/* Saves (ld == 0) or restores the callee-saved registers the
+ * function uses, sp-relative; consecutive registers of one class
+ * pair up as stp/ldp, which save_regp/save_fregp describe. */
+static void
+wincsave(E *e, int ld)
+{
+	int saved[NCLR], nsaved, k, r0, fp, pair;
+	uint64_t off;
+	int *r;
+	char rn0[4];
+
+	nsaved = 0;
+	for (r=arm64_rclob; *r>=0; r++)
+		if (e->fn->reg & BIT(*r))
+			saved[nsaved++] = *r;
+	for (k=0; k<nsaved; k+=1+pair) {
+		r0 = saved[k];
+		fp = r0 >= V0;
+		off = 16 + 8*(uint64_t)k;
+		pair = k+1 < nsaved && saved[k+1] == r0+1
+			&& (saved[k+1] >= V0) == fp;
+		strcpy(rn0, rname(r0, fp ? Kd : Kl));
+		if (pair) {
+			fprintf(e->f, "\t%s\t%s, %s, [sp, #%"PRIu64"]\n",
+				ld ? "ldp" : "stp", rn0,
+				rname(r0+1, fp ? Kd : Kl), off);
+			seh(e, "%s %s, %"PRIu64,
+				fp ? ".seh_save_fregp" : ".seh_save_regp",
+				rn0, off);
+		} else {
+			fprintf(e->f, "\t%s\t%s, [sp, #%"PRIu64"]\n",
+				ld ? "ldr" : "str", rn0, off);
+			seh(e, "%s %s, %"PRIu64,
+				fp ? ".seh_save_freg" : ".seh_save_reg",
+				rn0, off);
+		}
+	}
+}
+
+static void
+winprologue(E *e)
+{
+	uint64_t fs, n;
+	int k;
+
+	fs = e->frame + 16;
+	seh(e, ".seh_proc %s", e->fn->name);
+	/* everything the prologue allocates, the x0-x7 home area of a
+	 * variadic function included, is probed from the entry sp */
+	n = fs + (e->fn->vararg ? 64 : 0);
+	if (n >= 4096)
+		winprobe(e, n);
+	if (e->fn->vararg) {
+		fputs("\tsub\tsp, sp, #64\n", e->f);
+		seh(e, ".seh_stackalloc 64");
+	}
+	if (fs <= 504) {
+		fprintf(e->f, "\tstp\tx29, x30, [sp, #-%"PRIu64"]!\n", fs);
+		seh(e, ".seh_save_fplr_x %"PRIu64, fs);
+	} else {
+		winspadj(e, "sub", e->frame);
+		fputs("\tstp\tx29, x30, [sp, #-16]!\n", e->f);
+		seh(e, ".seh_save_fplr_x 16");
+	}
+	wincsave(e, 0);
+	fputs("\tmov\tx29, sp\n", e->f);
+	seh(e, ".seh_set_fp");
+	seh(e, ".seh_endprologue");
+	if (e->fn->vararg) {
+		/* home x0-x7 next to the caller's stack arguments */
+		if (fs <= 4095)
+			fprintf(e->f, "\tadd\tx16, x29, #%"PRIu64"\n", fs);
+		else {
+			fprintf(e->f, "\tmov\tx16, #%"PRIu64"\n", fs & 0xffff);
+			if (fs >> 16)
+				fprintf(e->f, "\tmovk\tx16, #%"PRIu64", lsl #16\n",
+					fs >> 16);
+			fputs("\tadd\tx16, x29, x16\n", e->f);
+		}
+		for (k=0; k<8; k+=2)
+			fprintf(e->f, "\tstp\tx%d, x%d, [x16, #%d]\n",
+				k, k+1, 8*k);
+	}
+}
+
+static void
+winepilogue(E *e)
+{
+	uint64_t fs;
+
+	fs = e->frame + 16;
+	seh(e, ".seh_startepilogue");
+	if (e->fn->dynalloc) {
+		fputs("\tmov\tsp, x29\n", e->f);
+		seh(e, ".seh_set_fp");
+	}
+	wincsave(e, 1);
+	if (fs <= 504) {
+		fprintf(e->f, "\tldp\tx29, x30, [sp], #%"PRIu64"\n", fs);
+		seh(e, ".seh_save_fplr_x %"PRIu64, fs);
+	} else {
+		fputs("\tldp\tx29, x30, [sp], #16\n", e->f);
+		seh(e, ".seh_save_fplr_x 16");
+		winspadj(e, "add", e->frame);
+	}
+	if (e->fn->vararg) {
+		fputs("\tadd\tsp, sp, #64\n", e->f);
+		seh(e, ".seh_stackalloc 64");
+	}
+	seh(e, ".seh_endepilogue");
+	fputs("\tret\n", e->f);
+}
 
 static Ins *
 can_fuse_cbz(Blk *b, Fn *fn)
@@ -920,11 +1225,15 @@ arm64_emitfn(Fn *fn, FILE *out)
 	far = (arm64_est_fn_bytes(fn) >= 983040u);
 	if (far && T.apple)
 		far = arm64_macho_needs_far(fn, gpr_out);
-	if (T.apple)
+	if (T.apple || T.windows)
 		e->fn->lnk.align = 4;
 	emitfnlnk(e->fn->name, &e->fn->lnk, e->f);
-	fputs("\thint\t#34\n", e->f);
 	framelayout(e);
+	if (T.windows) {
+		winprologue(e);
+		goto Body;
+	}
+	fputs("\thint\t#34\n", e->f);
 
 	if (e->fn->vararg && !T.apple) {
 		for (n=7; n>=0; n--)
@@ -991,6 +1300,7 @@ arm64_emitfn(Fn *fn, FILE *out)
 		}
 	}
 
+Body:
 	for (lbl=0, b=e->fn->start; b; b=b->link) {
 		uint64_t live_out = gpr_out[b->id];
 		Ins *cbz_ins = can_fuse_cbz(b, e->fn);
@@ -1219,6 +1529,10 @@ arm64_emitfn(Fn *fn, FILE *out)
 			fprintf(e->f, "\tbrk\t#1000\n");
 			break;
 		case Jret0:
+			if (T.windows) {
+				winepilogue(e);
+				break;
+			}
 			s = (e->frame - e->padding) / 4;
 			{
 				int saved[NCLR], nsaved = 0;
@@ -1422,6 +1736,8 @@ arm64_emitfn(Fn *fn, FILE *out)
 		}
 	}
 	id0 += e->fn->nblk;
-	if (!T.apple)
+	if (T.windows)
+		seh(e, ".seh_endproc");
+	else if (!T.apple)
 		elf_emitfnfin(fn->name, out);
 }

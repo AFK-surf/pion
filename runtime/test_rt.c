@@ -4260,7 +4260,9 @@ static void test_utf8_paths_and_embedded_nul(int argc, char **argv) {
     pion_fs_unlock(-1);
     assert(pion_fs_lock(NULL) == -1 && pion_fs_lock("") == -1);
     assert(pion_cli_getpid() > 0);
-#ifdef _WIN32
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+    assert(pion_cli_is_windows() == 2);
+#elif defined(_WIN32)
     assert(pion_cli_is_windows() == 1);
 #else
     assert(pion_cli_is_windows() == 0);

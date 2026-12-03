@@ -18,8 +18,15 @@ case "$OS" in
             *)       DEFTGT="T_amd64_apple" ;;
         esac
         ;;
-    *MINGW*|*MSYS*|*CYGWIN*)
-        DEFTGT="T_amd64_win"
+    *MINGW*|*MSYS*|*CYGWIN*|*_NT-*)
+        # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts), so its
+        # `uname -m` cannot tell: the toolchain in use decides.
+        . "$ROOT_DIR/scripts/win-arch.sh"
+        ARCH="$(pion_win_arch "${CC:-}")"
+        case "$ARCH" in
+            *aarch64*|*arm64*|*ARM64*) DEFTGT="T_arm64_win" ;;
+            *)                         DEFTGT="T_amd64_win" ;;
+        esac
         ;;
     *)
         case "$ARCH" in
@@ -34,7 +41,8 @@ printf '#define Deftgt %s\n' "$DEFTGT" > "$BUILD_DIR/config.h"
 if [ -z "${CC:-}" ]; then
     case "$OS" in
         *Darwin*) CC="clang" ;;
-        *MINGW*|*MSYS*|*CYGWIN*) CC="gcc" ;;
+        *MINGW*|*MSYS*|*CYGWIN*|*_NT-*)
+            if command -v gcc >/dev/null 2>&1; then CC="gcc"; else CC="clang"; fi ;;
         *)
             if command -v cc >/dev/null 2>&1; then
                 CC="cc"

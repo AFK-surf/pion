@@ -5820,6 +5820,11 @@ static PION_NOINLINE PION_MINSIZE int32_t pion_dot_i8_scalar(const int8_t *a, co
     return sum;
 }
 
+/* Only the 4-row tiled kernels below (ARM64 SDOT, x86_64 AVX2) use it:
+ * ARM64 without SDOT outside Linux (e.g. Windows on ARM64) has none. */
+#if (defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || \
+    (defined(__linux__) && (defined(__GNUC__) || defined(__clang__))))) || \
+    ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
 static PION_NOINLINE PION_MINSIZE void pion_matvec_i8_tail4(
     float *out, const int8_t *w0, const int8_t *x, const float *sc,
     float x_scale, int32_t cols, int32_t k) {
@@ -5828,6 +5833,7 @@ static PION_NOINLINE PION_MINSIZE void pion_matvec_i8_tail4(
         out[j] += (float)sv * (sc[j] * x_scale);
     }
 }
+#endif
 
 #if defined(__aarch64__)
 
