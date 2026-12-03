@@ -448,11 +448,26 @@ unset PION_TARGET || true
 
 # Self-hosting Stage 3 & Stage 4 on Linux -> verify bit-for-bit fixed-point!
 # Note: on x86_64/aarch64, no --emit-asm so pionc takes its direct `qbe --obj` ELF64 path (zero `as`).
-# When booting from an older seed on aarch64 whose driver predates direct-obj `arm64`,
-# allow `ORIG_PATH` during Stage 3 only; Stage 4 (and Stage 5 if needed) + all E2E run
-# with the failing `noas` trap first on PATH to prove zero `as` on the new compiler!
+# Probe whether the bootstrap seed already supports direct-obj on this target: if booting from an
+# older seed on aarch64, allow ORIG_PATH for Stage 3 transition only (and allow Stage 5 if Stage 3/4
+# .o differ); once the seed is refreshed, Stage 3 automatically enforces the zero-`as` trap too.
+SEED_NEEDS_TRANSITION=0
+if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
+  printf 'fn main() {}\n' > "$TMP_DIR/probe_direct.pion"
+  if ! PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_CACHE_DIR="$TMP_DIR/cas_probe_direct" \
+      "$PIONC" build -o "$TMP_DIR/probe_direct_bin" "$TMP_DIR/probe_direct.pion" >/dev/null 2>&1; then
+    if [ "$LINUX_TARGET" = "arm64" ]; then
+      SEED_NEEDS_TRANSITION=1
+      echo "NOTE: bootstrap seed predates direct-obj ${LINUX_TARGET}; allowing ORIG_PATH for Stage 3 transition only"
+    else
+      echo "FAIL: bootstrap seed failed zero-as direct-obj probe on ${LINUX_TARGET}" >&2
+      exit 1
+    fi
+  fi
+fi
+
 T_S3_0="$(now_ms)"
-if [ "$USE_DIRECT_OBJ" -eq 1 ] && [ "$LINUX_TARGET" != "arm64" ]; then
+if [ "$USE_DIRECT_OBJ" -eq 1 ] && [ "$SEED_NEEDS_TRANSITION" -eq 0 ]; then
   (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
@@ -486,7 +501,8 @@ stage_obj_sha() {
 }
 FP_A=3
 FP_B=4
-if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa" || [ "$(stage_obj_sha 3)" != "$(stage_obj_sha 4)" ]; then
+if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa" \
+   || { [ "$SEED_NEEDS_TRANSITION" -eq 1 ] && [ "$(stage_obj_sha 3)" != "$(stage_obj_sha 4)" ]; }; then
   echo "Stage 3 (seed) != Stage 4 (new codegen/obj); running Stage 5 (pionc_linux_s4 -> pionc_linux_s5) to verify Stage 4 == Stage 5 fixed-point"
   T_S5_0="$(now_ms)"
   (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s5" "$TMP_DIR/pionc_linux_s4" build \

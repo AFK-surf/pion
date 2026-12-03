@@ -304,6 +304,11 @@ typedef struct {
 } Reloc;
 
 typedef struct {
+	uint32_t offset;
+	uint8_t  is_data; /* 0 = "$x", 1 = "$d" */
+} ElfMapSym;
+
+typedef struct {
 	char segname[16];
 	char sectname[16];
 	uint32_t flags;
@@ -333,6 +338,9 @@ typedef struct {
 	uint32_t elf_rela_sh_name_off;
 	uint64_t elf_fileoff;
 	uint64_t elf_rela_fileoff;
+	ElfMapSym *elf_maps;
+	size_t n_elf_maps;
+	size_t cap_elf_maps;
 } Sec;
 
 typedef struct {
@@ -2823,9 +2831,25 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			/* br x17 */
 			emit_u32(0xd61f0220u);
 			uint32_t tbl_base = text_pos();
+			if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
+				Sec *ts = &M.secs[M.cur_text_sec];
+				if (ts->n_elf_maps + 2 > ts->cap_elf_maps) {
+					ts->cap_elf_maps = ts->cap_elf_maps ? ts->cap_elf_maps * 2 : 8;
+					if (ts->cap_elf_maps < ts->n_elf_maps + 2)
+						ts->cap_elf_maps = ts->n_elf_maps + 2;
+					ts->elf_maps = realloc(ts->elf_maps, ts->cap_elf_maps * sizeof *ts->elf_maps);
+					if (!ts->elf_maps)
+						die("out of memory");
+				}
+				ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ tbl_base, 1 };
+			}
 			for (uint32_t jk = 0; jk < b->njtbl; jk++) {
 				me_add_jtfixup(&e, text_pos(), tbl_base, b->jtbl[jk]->id);
 				emit_u32(0);
+			}
+			if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
+				Sec *ts = &M.secs[M.cur_text_sec];
+				ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ text_pos(), 0 };
 			}
 			break;
 		}
@@ -3077,6 +3101,7 @@ arm64_elf_fn(Fn *fn)
 	sec_align(text_sec, al);
 	size_t len0 = M.secs[text_sec].buf.len;
 	size_t nrel0 = M.secs[text_sec].nrelocs;
+	size_t nmaps0 = M.secs[text_sec].n_elf_maps;
 	uint32_t sym = sym_define(fn->name, "", text_sec, (uint64_t)len0, fn->lnk.export);
 	M.syms[sym].is_fn = 1;
 	M.syms[sym].elf_type = ELF64_STT_FUNC;
@@ -3087,6 +3112,7 @@ arm64_elf_fn(Fn *fn)
 	if (arm64_macho_fn1(fn, 0, gpr_out)) {
 		M.secs[text_sec].buf.len = len0;
 		M.secs[text_sec].nrelocs = nrel0;
+		M.secs[text_sec].n_elf_maps = nmaps0;
 		if (arm64_macho_fn1(fn, 1, gpr_out))
 			die("elf: conditional branch out of range after far retry in %s", fn->name);
 	}
@@ -3565,6 +3591,7 @@ macho_free_state(void)
 		free(M.secs[i].buf.data);
 		free(M.secs[i].relocs);
 		free(M.secs[i].coff_name);
+		free(M.secs[i].elf_maps);
 	}
 	free(M.secs);
 	for (size_t i = 0; i < M.nsyms; i++)
@@ -4236,7 +4263,27 @@ arm64_elf_finish(FILE *outf)
 	}
 	uint32_t total_shnum = shndx;
 
-	/* Sort symbols: STB_LOCAL first, then STB_GLOBAL (defined, common, undef) */
+	/* Count AArch64 ELF mapping symbols ($x at offset 0 of every non-empty
+	 * executable section, plus $d/$x around inline jump tables) so lld's
+	 * --fix-cortex-a53-843419 (default on Android NDK) and objdump/perf
+	 * classify code vs jump-table data accurately. */
+	uint32_t n_map_syms = 0;
+	for (size_t i = 0; i < M.nsecs; i++) {
+		Sec *s = &M.secs[i];
+		if (!s->out_sect_num || !(s->elf_sh_flags & ELF64_SHF_EXECINSTR))
+			continue;
+		uint64_t ssz = sec_size(s);
+		if (ssz == 0)
+			continue;
+		n_map_syms++; /* $x at offset 0 */
+		for (size_t k = 0; k < s->n_elf_maps; k++) {
+			if (s->elf_maps[k].offset < ssz)
+				n_map_syms++;
+		}
+	}
+
+	/* Sort symbols: STB_LOCAL first (regular locals + mapping symbols),
+	 * then STB_GLOBAL (defined, common, undef). */
 	uint32_t *order = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *order);
 	uint32_t *old_to_new = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *old_to_new);
 	uint32_t nlocal = 0;
@@ -4251,19 +4298,19 @@ arm64_elf_finish(FILE *outf)
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
 		if (M.syms[i].defined && M.syms[i].is_export) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = 1u + pos + n_map_syms;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
 		if (!M.syms[i].defined) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = 1u + pos + n_map_syms;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 
-	uint32_t total_syms = 1u + pos;
-	uint32_t first_global = 1u + nlocal;
+	uint32_t total_syms = 1u + pos + n_map_syms;
+	uint32_t first_global = 1u + nlocal + n_map_syms;
 
 	Buf strtab = { 0 };
 	buf_put_u8(&strtab, 0);
@@ -4275,7 +4322,8 @@ arm64_elf_finish(FILE *outf)
 
 	for (uint32_t ni = 0; ni < pos; ni++) {
 		SymEnt *e = &M.syms[order[ni]];
-		A64Elf64_Sym *es = &esyms[1u + ni];
+		uint32_t out_idx = (ni < nlocal) ? (1u + ni) : (1u + ni + n_map_syms);
+		A64Elf64_Sym *es = &esyms[out_idx];
 		es->st_name = elf_strtab_add(&strtab, e->name);
 		if (e->defined) {
 			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
@@ -4285,7 +4333,7 @@ arm64_elf_finish(FILE *outf)
 				es->st_other = ELF64_STV_HIDDEN;
 			if (sidx >= ELF64_SHN_LORESERVE) {
 				es->st_shndx = ELF64_SHN_XINDEX;
-				xshndx[1u + ni] = sidx;
+				xshndx[out_idx] = sidx;
 			} else {
 				es->st_shndx = (uint16_t)sidx;
 			}
@@ -4302,6 +4350,52 @@ arm64_elf_finish(FILE *outf)
 			es->st_value = 0;
 			es->st_size = 0;
 		}
+	}
+
+	if (n_map_syms > 0) {
+		uint32_t map_x_name = elf_strtab_add(&strtab, "$x");
+		uint32_t map_d_name = 0;
+		uint32_t mi = 1u + nlocal;
+		for (size_t i = 0; i < M.nsecs; i++) {
+			Sec *s = &M.secs[i];
+			if (!s->out_sect_num || !(s->elf_sh_flags & ELF64_SHF_EXECINSTR))
+				continue;
+			uint64_t ssz = sec_size(s);
+			if (ssz == 0)
+				continue;
+			uint32_t sidx = (uint32_t)s->out_sect_num;
+			A64Elf64_Sym *es = &esyms[mi];
+			es->st_name = map_x_name;
+			es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_NOTYPE);
+			if (sidx >= ELF64_SHN_LORESERVE) {
+				es->st_shndx = ELF64_SHN_XINDEX;
+				xshndx[mi] = sidx;
+			} else {
+				es->st_shndx = (uint16_t)sidx;
+			}
+			es->st_value = 0;
+			es->st_size = 0;
+			mi++;
+			for (size_t k = 0; k < s->n_elf_maps; k++) {
+				if (s->elf_maps[k].offset >= ssz)
+					continue;
+				if (s->elf_maps[k].is_data && map_d_name == 0)
+					map_d_name = elf_strtab_add(&strtab, "$d");
+				es = &esyms[mi];
+				es->st_name = s->elf_maps[k].is_data ? map_d_name : map_x_name;
+				es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_NOTYPE);
+				if (sidx >= ELF64_SHN_LORESERVE) {
+					es->st_shndx = ELF64_SHN_XINDEX;
+					xshndx[mi] = sidx;
+				} else {
+					es->st_shndx = (uint16_t)sidx;
+				}
+				es->st_value = s->elf_maps[k].offset;
+				es->st_size = 0;
+				mi++;
+			}
+		}
+		assert(mi == first_global);
 	}
 
 	/* File layout */

@@ -458,10 +458,13 @@ if [ "$ELF_WS_COUNT" -lt 2 ]; then
 fi
 echo "  [direct ELF64 ws OK] arm64 --jobs 2 workspace ($ELF_WS_COUNT .o objects, CC=/nonexistent)"
 
-# Direct QBE ELF64 edge verification: vararg (192B), TLS (.tdata/.tbss), common, and 66K-section SHN_XINDEX.
+# Direct QBE ELF64 edge verification: vararg (192B), TLS (.tdata/.tbss), common, mapping symbols ($x/$d), and 66K-section SHN_XINDEX.
 QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
-if [ -x "$QBE_BIN" ]; then
-  cat > "$TMP_DIR/a64_edge.ssa" <<'EOF'
+if [ ! -x "$QBE_BIN" ]; then
+  echo "FAIL: QBE binary not found at $QBE_BIN (set PION_QBE)" >&2
+  exit 1
+fi
+cat > "$TMP_DIR/a64_edge.ssa" <<'EOF'
 thread data $a64_tls_init = align 8 { l 100 }
 thread data $a64_tls_zero = align 8 { z 8 }
 common data $a64_comm = align 8 { z 16 }
@@ -486,9 +489,27 @@ export function l $a64_va_sum(w %n, ...) {
 	ret %s1
 }
 EOF
-  "$QBE_BIN" -t arm64 --obj -o "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_edge.ssa"
-  check_arm64_elf "$TMP_DIR/a64_edge.o" "" "a64_tls_sum,a64_va_sum"
-  python3 - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
+"$QBE_BIN" -t arm64 --obj -o "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_edge.ssa"
+check_arm64_elf "$TMP_DIR/a64_edge.o" "" "a64_tls_sum,a64_va_sum"
+# Verify AArch64 ELF mapping symbols ($x on executable sections, $d+$x on jump-table data)
+python3 - "$TMP_DIR/a64_edge.o" <<'PYEOF'
+import struct, sys
+buf = open(sys.argv[1], 'rb').read()
+e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+shdrs = [struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + i*e_shentsize) for i in range(e_shnum)]
+sym_sh = [s for s in shdrs if s[1] == 2][0]
+str_sh = shdrs[sym_sh[6]]
+strtab = buf[str_sh[4]:str_sh[4]+str_sh[5]]
+def rstr(off): return strtab[off:strtab.index(b'\x00', off)].decode()
+mx = 0
+for o in range(sym_sh[4], sym_sh[4]+sym_sh[5], 24):
+    st_name, st_info, st_other, st_shndx, st_val, st_sz = struct.unpack_from('<IBBHQQ', buf, o)
+    if rstr(st_name) == '$x' and (st_info >> 4) == 0 and (st_info & 0xf) == 0 and st_val == 0:
+        mx += 1
+assert mx >= 2, f"expected >=2 $x mapping symbols, got {mx}"
+PYEOF
+python3 - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
 import struct, subprocess, sys
 qbe, ssa, obj = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(ssa, 'w') as f:
@@ -502,12 +523,12 @@ sh0 = struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff)
 assert e_shnum == 0 and sh0[5] > 66000, f"bad SHN_XINDEX shnum: {e_shnum} / {sh0[5]}"
 assert e_shstrndx == 0xffff and sh0[6] > 66000, f"bad SHN_XINDEX shstrndx: {e_shstrndx} / {sh0[6]}"
 PYEOF
-  echo "  [direct ELF64 QBE OK] vararg + TLS (.tdata/.tbss) + common + 66K-section SHN_XINDEX"
+echo "  [direct ELF64 QBE OK] vararg + TLS (.tdata/.tbss) + common + \$x/\$d mapping symbols + 66K-section SHN_XINDEX"
 
-  # On native Linux AArch64, link and execute the direct-emitted vararg + TLS object with C!
-  UNAME_M=$(uname -m)
-  if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
-    cat > "$TMP_DIR/a64_edge_main.c" <<'EOF'
+# On native Linux AArch64, link and execute the direct-emitted vararg + TLS object with C!
+UNAME_M=$(uname -m)
+if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
+  cat > "$TMP_DIR/a64_edge_main.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 extern int64_t a64_tls_sum(int64_t delta);
@@ -520,10 +541,9 @@ int main(void) {
     return (t1 == 107 && t2 == 112 && va == 42) ? 0 : 1;
 }
 EOF
-    "$CC_BIN" -O2 "$TMP_DIR/a64_edge_main.c" "$TMP_DIR/a64_edge.o" -o "$TMP_DIR/a64_edge_bin"
-    EDGE_OUT=$("$TMP_DIR/a64_edge_bin")
-    echo "  [native aarch64 exec OK] $EDGE_OUT"
-  fi
+  "$CC_BIN" -O2 "$TMP_DIR/a64_edge_main.c" "$TMP_DIR/a64_edge.o" -o "$TMP_DIR/a64_edge_bin"
+  EDGE_OUT=$("$TMP_DIR/a64_edge_bin")
+  echo "  [native aarch64 exec OK] $EDGE_OUT"
 fi
 
 echo "p29a_multi_target E2E: OK"
