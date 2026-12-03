@@ -491,23 +491,54 @@ export function l $a64_va_sum(w %n, ...) {
 EOF
 "$QBE_BIN" -t arm64 --obj -o "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_edge.ssa"
 check_arm64_elf "$TMP_DIR/a64_edge.o" "" "a64_tls_sum,a64_va_sum"
-# Verify AArch64 ELF mapping symbols ($x on executable sections, $d+$x on jump-table data)
-python3 - "$TMP_DIR/a64_edge.o" <<'PYEOF'
+# Verify AArch64 ELF mapping symbols ($x on executable sections, plus $d+$x around an inline jump table)
+cat > "$TMP_DIR/a64_jtbl.pion" <<'EOF'
+pub extern "C" fn a64_jtbl_map(k : Int) -> Int = "a64_jtbl_map" {
+  match k {
+    0 => 10
+    1 => 20
+    2 => 30
+    3 => 40
+    4 => 50
+    5 => 60
+    6 => 70
+    7 => 80
+    _ => 99
+  }
+}
+EOF
+CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target arm64 --emit-obj "$TMP_DIR/a64_jtbl.o" "$TMP_DIR/a64_jtbl.pion"
+python3 - "$TMP_DIR/a64_edge.o" "$TMP_DIR/a64_jtbl.o" <<'PYEOF'
 import struct, sys
-buf = open(sys.argv[1], 'rb').read()
-e_shoff = struct.unpack_from('<Q', buf, 40)[0]
-e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
-shdrs = [struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + i*e_shentsize) for i in range(e_shnum)]
-sym_sh = [s for s in shdrs if s[1] == 2][0]
-str_sh = shdrs[sym_sh[6]]
-strtab = buf[str_sh[4]:str_sh[4]+str_sh[5]]
-def rstr(off): return strtab[off:strtab.index(b'\x00', off)].decode()
-mx = 0
-for o in range(sym_sh[4], sym_sh[4]+sym_sh[5], 24):
-    st_name, st_info, st_other, st_shndx, st_val, st_sz = struct.unpack_from('<IBBHQQ', buf, o)
-    if rstr(st_name) == '$x' and (st_info >> 4) == 0 and (st_info & 0xf) == 0 and st_val == 0:
-        mx += 1
-assert mx >= 2, f"expected >=2 $x mapping symbols, got {mx}"
+def count_maps(path):
+    buf = open(path, 'rb').read()
+    e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+    shdrs = [struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + i*e_shentsize) for i in range(e_shnum)]
+    sym_sh = [s for s in shdrs if s[1] == 2][0]
+    first_global = sym_sh[7]
+    str_sh = shdrs[sym_sh[6]]
+    strtab = buf[str_sh[4]:str_sh[4]+str_sh[5]]
+    def rstr(off): return strtab[off:strtab.index(b'\x00', off)].decode()
+    maps = {}
+    for idx, o in enumerate(range(sym_sh[4], sym_sh[4]+sym_sh[5], 24)):
+        st_name, st_info, st_other, st_shndx, st_val, st_sz = struct.unpack_from('<IBBHQQ', buf, o)
+        nm = rstr(st_name)
+        if nm in ('$x', '$d'):
+            assert idx < first_global and (st_info >> 4) == 0 and (st_info & 0xf) == 0
+            maps.setdefault(st_shndx, []).append((st_val, nm))
+    return maps
+m_edge = count_maps(sys.argv[1])
+assert sum(1 for v in m_edge.values() if (0, '$x') in v) >= 2, m_edge
+m_jtbl = count_maps(sys.argv[2])
+found_jtbl_seq = False
+for sh, lst in m_jtbl.items():
+    lst.sort()
+    names = [nm for _, nm in lst]
+    if '$x' in names and '$d' in names and names.index('$d') > 0 and names.index('$d') + 1 < len(names) and names[names.index('$d') + 1] == '$x':
+        found_jtbl_seq = True
+assert found_jtbl_seq, f"expected $x -> $d -> $x jump-table mapping symbols, got {m_jtbl}"
 PYEOF
 python3 - "$QBE_BIN" "$TMP_DIR/a64_big.ssa" "$TMP_DIR/a64_big.o" <<'PYEOF'
 import struct, subprocess, sys

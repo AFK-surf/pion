@@ -453,14 +453,15 @@ unset PION_TARGET || true
 # .o differ); once the seed is refreshed, Stage 3 automatically enforces the zero-`as` trap too.
 SEED_NEEDS_TRANSITION=0
 if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
-  printf 'fn main() {}\n' > "$TMP_DIR/probe_direct.pion"
+  printf 'pub fn main(world : World) -> Int { 0 }\n' > "$TMP_DIR/probe_direct.pion"
   if ! PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_CACHE_DIR="$TMP_DIR/cas_probe_direct" \
-      "$PIONC" build -o "$TMP_DIR/probe_direct_bin" "$TMP_DIR/probe_direct.pion" >/dev/null 2>&1; then
-    if [ "$LINUX_TARGET" = "arm64" ]; then
+      "$PIONC" build -o "$TMP_DIR/probe_direct_bin" "$TMP_DIR/probe_direct.pion" >"$TMP_DIR/probe_direct.log" 2>&1; then
+    if [ "$LINUX_TARGET" = "arm64" ] && grep -q 'FAIL: as invoked' "$TMP_DIR/probe_direct.log"; then
       SEED_NEEDS_TRANSITION=1
-      echo "NOTE: bootstrap seed predates direct-obj ${LINUX_TARGET}; allowing ORIG_PATH for Stage 3 transition only"
+      echo "NOTE: bootstrap seed invoked as on ${LINUX_TARGET}; allowing ORIG_PATH for Stage 3 transition only"
     else
-      echo "FAIL: bootstrap seed failed zero-as direct-obj probe on ${LINUX_TARGET}" >&2
+      echo "FAIL: bootstrap seed failed zero-as direct-obj probe on ${LINUX_TARGET}:" >&2
+      cat "$TMP_DIR/probe_direct.log" >&2
       exit 1
     fi
   fi
