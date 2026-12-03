@@ -4115,6 +4115,7 @@ fn drv_cas_sweep_orphans(
   ]
   let cand_file_buckets : Array[String] = []
   let cand_file_names : Array[String] = []
+  let cand_file_mtimes : Array[Int64] = []
   let mut bi = 0
   while bi < buckets.length() {
     let bucket = buckets[bi]
@@ -4131,6 +4132,7 @@ fn drv_cas_sweep_orphans(
           if mt > 0L && now_ms - mt >= grace_ms {
             cand_file_buckets.push(bucket)
             cand_file_names.push(name)
+            cand_file_mtimes.push(mt)
           }
         }
       }
@@ -4142,6 +4144,10 @@ fn drv_cas_sweep_orphans(
   let mut removed_bytes = 0L
   // Phase 2: re-verify regular-file orphan candidates under `index.tsv.lock` in
   // batches of 64, freshly reading `index.tsv` and active peer pins on every batch.
+  // On automatic post-run sweeps (`min_interval_ms > 0`), valid non-empty external
+  // cross-toolchain artifacts in `obj/` (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`,
+  // `rc_<64hex>.res`) restored without `index.tsv` (e.g. CI `actions/cache`) are
+  // adopted into `index.tsv` for normal LRU accounting rather than deleted.
   let index_path = cache_dir + "/index.tsv"
   let mut fi = 0
   while fi < cand_file_buckets.length() {
@@ -4177,28 +4183,66 @@ fn drv_cas_sweep_orphans(
     }
     let re_now = clock_now_ms(world)
     let eff_now = if re_now > now_ms { re_now } else { now_ms }
+    let mut adopted_any = false
     let mut j = fi
     while j < end {
       let b = cand_file_buckets[j]
       let n = cand_file_names[j]
       let rel = b + "/" + n
       if !idx_live.contains(rel) && !peer_live.contains(rel) {
-        let c_dir = cache_dir
-        let c_b = b
-        let c_n = n
-        let sz = c_cli_cas_unlink_regular_if_old(
-          drv_cpath(c_dir),
-          drv_cpath(c_b),
-          drv_cpath(c_n),
-          eff_now,
-          grace_ms,
-        )
-        if sz >= 0L {
-          removed_files = removed_files + 1
-          removed_bytes = removed_bytes + sz
+        let mut adopted = false
+        let mut skip_unlink = false
+        if min_interval_ms > 0L {
+          match cas_adoptable_external_obj_key(b, n) {
+            Some(adopt_key) => {
+              let c_dir = cache_dir
+              let c_b = b
+              let c_n = n
+              let sz = c_cli_cas_file_size_nofollow(
+                drv_cpath(c_dir),
+                drv_cpath(c_b),
+                drv_cpath(c_n),
+              )
+              if sz > 0L {
+                let mt = cand_file_mtimes[j]
+                let ts = if mt > 0L && mt <= eff_now { mt } else { eff_now }
+                fresh_entries.push(CasEntry::{
+                  key: adopt_key,
+                  bytes: sz,
+                  last_access_ms: ts,
+                })
+                drv_cas_mark_live_entry(idx_live, adopt_key)
+                adopted = true
+                adopted_any = true
+              } else if sz < 0L {
+                // Missing or replaced with a symlink/non-regular file: never follow or unlink.
+                skip_unlink = true
+              }
+            }
+            None => ()
+          }
+        }
+        if !adopted && !skip_unlink {
+          let c_dir = cache_dir
+          let c_b = b
+          let c_n = n
+          let sz = c_cli_cas_unlink_regular_if_old(
+            drv_cpath(c_dir),
+            drv_cpath(c_b),
+            drv_cpath(c_n),
+            eff_now,
+            grace_ms,
+          )
+          if sz >= 0L {
+            removed_files = removed_files + 1
+            removed_bytes = removed_bytes + sz
+          }
         }
       }
       j = j + 1
+    }
+    if adopted_any {
+      let _ = drv_write_text_atomic(world, index_path, cas_format_index(fresh_entries))
     }
     c_fs_unlock(lk)
     fi = end

@@ -771,4 +771,144 @@ assert doc.get("ok") is False, f"expected ok:false JSON error, got {doc}"
 PY
 echo "(5-6) symlink CAS, strict bench+prune handshake, run live-pin, nolock/nopins/blocked-obj/blocked-benchbin -> OK"
 
+# ---------------------------------------------------------------------------
+# 7. Cross-toolchain `obj/cstub_*` and `obj/rc_*` adoption on automatic sweep
+#    (reproduces CI `actions/cache/restore` of `obj/cstub_*` without `index.tsv`)
+# ---------------------------------------------------------------------------
+CSTUB_PKG="$TMP_DIR/cstub_pkg"
+mkdir -p "$CSTUB_PKG/csrc"
+cat > "$CSTUB_PKG/pion.toml" <<'EOF'
+[package]
+name = "cstub_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/helper.c"]
+EOF
+cat > "$CSTUB_PKG/csrc/helper.c" <<'EOF'
+#include <stdint.h>
+int64_t cstub_adopt_add(int64_t a, int64_t b) { return a + b; }
+EOF
+cat > "$CSTUB_PKG/main.pion" <<'EOF'
+extern "C" fn cstub_adopt_add(a : Int, b : Int) -> Int
+
+fn main(w : World) -> Unit {
+  io_println(w, cstub_adopt_add(19, 23).to_string())
+}
+EOF
+CAS7_SRC="$TMP_DIR/cas7_src"
+CAS7_CI="$TMP_DIR/cas7_ci"
+OUTSIDE7="$TMP_DIR/outside7"
+mkdir -p "$CAS7_SRC" "$CAS7_CI/obj" "$OUTSIDE7"
+PION_CACHE_DIR="$CAS7_SRC" "$PIONC" build "$CSTUB_PKG" -o "$TMP_DIR/cstub_bin_src" > /dev/null
+[ "$("$TMP_DIR/cstub_bin_src")" = "42" ] || { echo "FAIL: cstub_bin_src output" >&2; exit 1; }
+
+python3 - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
+import os, shutil, sys, time
+src_obj = os.path.join(sys.argv[1], "obj")
+ci_obj = os.path.join(sys.argv[2], "obj")
+outside = sys.argv[3]
+old_t = time.time() - 7200  # 2 hours ago (like tar restore from actions/cache)
+
+copied = []
+for f in sorted(os.listdir(src_obj)):
+    if (f.startswith("cstub_") and f.endswith(".o")) or (f.startswith("cstub_dep_") and f.endswith(".deps")):
+        dst = os.path.join(ci_obj, f)
+        shutil.copy2(os.path.join(src_obj, f), dst)
+        os.utime(dst, (old_t, old_t))
+        copied.append(f)
+assert any(f.startswith("cstub_") and f.endswith(".o") for f in copied), f"missing cstub .o in {copied}"
+assert any(f.startswith("cstub_dep_") and f.endswith(".deps") for f in copied), f"missing cstub_dep .deps in {copied}"
+
+# Valid Windows-style rc_<64hex>.res restored without index.tsv (>1 MiB so PION_CACHE_MAX_MB=1 prune verifies LRU eviction)
+rc_name = "rc_" + ("a1b2c3d4" * 8) + ".res"
+rc_p = os.path.join(ci_obj, rc_name)
+with open(rc_p, "wb") as fh:
+    fh.write(b"R" * 1200000)
+os.utime(rc_p, (old_t, old_t))
+
+# Stale non-adoptable files MUST still be swept:
+for bad_name, data in [
+    ("auto_stale_orphan7.o", b"A" * 1024),
+    ("cstub_short.o", b"B" * 1024),
+    ("cstub_" + ("0" * 64) + ".o", b""),  # 0-byte corrupt cstub must be swept
+]:
+    p = os.path.join(ci_obj, bad_name)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    os.utime(p, (old_t, old_t))
+
+# Symlink with valid cstub_<64hex>.o name MUST NOT be adopted or followed or target touched
+ext_target = os.path.join(outside, "ext_cstub_secret.o")
+with open(ext_target, "wb") as fh:
+    fh.write(b"SECRET" * 512)
+sym_name = "cstub_" + ("f" * 64) + ".o"
+os.symlink(ext_target, os.path.join(ci_obj, sym_name))
+PY
+
+# First run: an UNRELATED pure-Pion build triggers automatic post-run orphan sweep on CAS7_CI (no index.tsv yet!)
+PION_CACHE_DIR="$CAS7_CI" "$PIONC" build "$TMP_DIR/hello world.pion" -o "$TMP_DIR/unrelated7" > /dev/null
+
+python3 - "$CAS7_SRC" "$CAS7_CI" "$OUTSIDE7" <<'PY'
+import os, sys
+src_obj = os.path.join(sys.argv[1], "obj")
+ci_cas = sys.argv[2]
+ci_obj = os.path.join(ci_cas, "obj")
+outside = sys.argv[3]
+
+expected_keys = []
+for f in sorted(os.listdir(src_obj)):
+    if f.startswith("cstub_") and f.endswith(".o"):
+        p = os.path.join(ci_obj, f)
+        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"restored cstub .o was deleted: {f}"
+        expected_keys.append((f[:-2], os.path.getsize(p)))
+    elif f.startswith("cstub_dep_") and f.endswith(".deps"):
+        p = os.path.join(ci_obj, f)
+        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"restored cstub .deps was deleted: {f}"
+        expected_keys.append((f[:-5], os.path.getsize(p)))
+
+rc_key = "rc_" + ("a1b2c3d4" * 8)
+rc_p = os.path.join(ci_obj, rc_key + ".res")
+assert os.path.isfile(rc_p) and os.path.getsize(rc_p) == 1200000, "restored rc_.res was deleted"
+expected_keys.append((rc_key, 1200000))
+
+# Non-adoptable / 0-byte files must have been swept
+for swept in ("auto_stale_orphan7.o", "cstub_short.o", "cstub_" + ("0" * 64) + ".o"):
+    assert not os.path.exists(os.path.join(ci_obj, swept)), f"expected {swept} to be swept"
+
+# Symlink must remain untouched and NOT adopted
+sym_key = "cstub_" + ("f" * 64)
+assert os.path.islink(os.path.join(ci_obj, sym_key + ".o")), "symlink cstub was deleted"
+assert os.path.isfile(os.path.join(outside, "ext_cstub_secret.o")), "symlink outside target touched"
+
+# Every valid restored cstub/rc file must now be adopted into index.tsv with exact size
+idx_map = {}
+for line in open(os.path.join(ci_cas, "index.tsv")):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) == 3:
+        idx_map[parts[0]] = (int(parts[1]), int(parts[2]))
+assert sym_key not in idx_map, f"symlink key was falsely adopted into index.tsv: {sym_key}"
+for k, sz in expected_keys:
+    assert k in idx_map, f"expected {k} to be adopted into index.tsv, got keys={list(idx_map.keys())}"
+    assert idx_map[k][0] == sz, f"adopted size mismatch for {k}: got {idx_map[k][0]}, expected {sz}"
+PY
+
+# Second run: building cstub_pkg against CAS7_CI MUST get 100% cstub HIT (no recompilation)
+TRACE7="$(PION_CACHE_DIR="$CAS7_CI" PION_CAS_TRACE=1 "$PIONC" build "$CSTUB_PKG" -o "$TMP_DIR/cstub_bin_ci" 2>&1)"
+printf '%s\n' "$TRACE7" | grep -q '\[cas\] cstub=.* HIT ' || {
+  echo "FAIL: restored cstub was not a CAS HIT after unrelated build: $TRACE7" >&2
+  exit 1
+}
+[ "$("$TMP_DIR/cstub_bin_ci")" = "42" ] || { echo "FAIL: cstub_bin_ci output" >&2; exit 1; }
+
+# Adopted entries participate in normal LRU eviction under tight PION_CACHE_MAX_MB
+PION_CACHE_DIR="$CAS7_CI" PION_CACHE_MAX_MB=1 "$PIONC" cache prune --json > /dev/null
+python3 - "$CAS7_CI" <<'PY'
+import os, sys
+ci_obj = os.path.join(sys.argv[1], "obj")
+rc_p = os.path.join(ci_obj, "rc_" + ("a1b2c3d4" * 8) + ".res")
+assert not os.path.exists(rc_p), "adopted rc_.res was not evicted under PION_CACHE_MAX_MB=1"
+PY
+echo "(7) cross-toolchain cstub/rc adoption on automatic orphan sweep + HIT + LRU eviction -> OK"
+
 echo "PASS: cas_orphan_gc_and_quota"
