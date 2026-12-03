@@ -3422,8 +3422,12 @@ extern "C" fn c_fs_lock(path : Ptr) -> Int64 = "pion_fs_lock"
 /// holder dies). -1 when the lock file cannot be opened (an unwritable
 /// cache), in which case the caller proceeds unlocked.
 fn drv_cas_index_lock(world : World, cache_dir : String) -> Int64 {
-  let _ = fs_mkdir_p(world, cache_dir)
   let lock_path = cache_dir + "/index.tsv.lock"
+  let lk = c_fs_lock(drv_cpath(lock_path))
+  if lk >= 0L {
+    return lk
+  }
+  let _ = fs_mkdir_p(world, cache_dir)
   c_fs_lock(drv_cpath(lock_path))
 }
 
@@ -3638,6 +3642,64 @@ fn drv_cas_pin_and_verify_ex(
   }
   c_fs_unlock(lk)
   ok
+}
+
+///|
+/// Wave-batched variant of `drv_cas_pin_and_verify`: adds all `keys` to `pin`,
+/// performs a single atomic `drv_cas_pin_flush`, and verifies every path in
+/// `verify_paths` (1:1 with `keys`) under a single `index.tsv.lock` acquisition,
+/// returning per-item verification results so one concurrently evicted entry
+/// never downgrades unrelated hits in the same wave.
+fn drv_cas_pin_and_verify_batch(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  keys : Array[String],
+  verify_paths : Array[String],
+) -> Array[Bool] {
+  let n = verify_paths.length()
+  let out : Array[Bool] = []
+  let mut i = 0
+  while i < n {
+    out.push(false)
+    i = i + 1
+  }
+  if n == 0 {
+    return out
+  }
+  let mut ki = 0
+  while ki < keys.length() {
+    drv_cas_pin_add(pin, keys[ki])
+    ki = ki + 1
+  }
+  if pin.lock_handle < 0L {
+    i = 0
+    while i < n {
+      out[i] = match drv_lstat_regular_size(world, verify_paths[i]) {
+        Some(_) => true
+        None => false
+      }
+      i = i + 1
+    }
+    return out
+  }
+  if !drv_cas_pin_flush(world, pin) {
+    return out
+  }
+  let lk = drv_cas_index_lock(world, cache_dir)
+  if lk < 0L {
+    return out
+  }
+  i = 0
+  while i < n {
+    out[i] = match drv_lstat_regular_size(world, verify_paths[i]) {
+      Some(_) => true
+      None => false
+    }
+    i = i + 1
+  }
+  c_fs_unlock(lk)
+  out
 }
 
 ///|
@@ -5339,6 +5401,9 @@ struct DrvGitCtx {
   mut dev_skipped : Bool
   /// Dev edges to resolve once the production graph is loaded.
   dev_pending : Array[DrvDevPending]
+  /// Per-load memoization of `drv_canon_dir` (`realpath`) to avoid redundant
+  /// symlink resolution across workspace member/dep scans.
+  canon_memo : Map[String, String]
 }
 
 ///|
@@ -5432,10 +5497,25 @@ fn drv_ws_declares_member(
   target_canon : String,
 ) -> Bool {
   let norm_root = drv_normalize_path(ws_root)
-  if drv_canon_dir(world, norm_root) == target_canon {
+  let canon_root = drv_canon_dir(world, norm_root)
+  if canon_root == target_canon {
     return true
   }
+  // Fast pass: check direct non-glob member paths against `canon_root` before
+  // resolving every sibling member with `realpath` (still verified via
+  // `drv_canon_dir` on a match so `..` across symlinks stays exact).
   let mut i = 0
+  while i < ws_mf.workspace_members.length() {
+    let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
+    if !drv_str_has_star(norm_pat) {
+      let cand = drv_resolve_rel_path(canon_root, norm_pat)
+      if cand == target_canon && drv_canon_dir(world, drv_resolve_rel_path(norm_root, norm_pat)) == target_canon {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  i = 0
   while i < ws_mf.workspace_members.length() {
     let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
     if drv_str_has_star(norm_pat) {
@@ -6173,13 +6253,13 @@ fn drv_git_dep_dir(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let co = drv_canon_dir(world, ctx.git_root + "/checkouts/" + rev)
+  let co = drv_canon_dir_cached(world, ctx.canon_memo, ctx.git_root + "/checkouts/" + rev)
   let dir_raw = if norm_sub.length() > 0 {
     drv_resolve_rel_path(co, norm_sub)
   } else {
     co
   }
-  let dir = drv_canon_dir(world, dir_raw)
+  let dir = drv_canon_dir_cached(world, ctx.canon_memo, dir_raw)
   if !drv_starts_with(dir + "/", co + "/") {
     return Err("git dependency `" + dep.name + "`: subdir escapes the repository")
   }
@@ -6206,6 +6286,18 @@ fn drv_canon_dir(world : World, p : String) -> String {
   match drv_canon_out_path(world, p) {
     Ok(c) => drv_normalize_path(c)
     Err(_) => drv_normalize_path(drv_abs_path(world, p))
+  }
+}
+
+///|
+fn drv_canon_dir_cached(world : World, memo : Map[String, String], p : String) -> String {
+  match memo.get(p) {
+    Some(v) => v
+    None => {
+      let v = drv_canon_dir(world, p)
+      memo.set(p, v)
+      v
+    }
   }
 }
 
@@ -6307,7 +6399,9 @@ fn drv_load_dep_edges(
         None => {
           let phys_dep = drv_resolve_rel_path(norm_dir, dep.path)
           let disp_dep = drv_resolve_rel_path(display_dir, dep.path)
-          dep_dir = if drv_canon_dir(world, disp_dep) == drv_canon_dir(world, phys_dep) {
+          dep_dir = if disp_dep == phys_dep ||
+            drv_canon_dir_cached(world, ctx.canon_memo, disp_dep) ==
+              drv_canon_dir_cached(world, ctx.canon_memo, phys_dep) {
             disp_dep
           } else {
             phys_dep
@@ -6325,15 +6419,17 @@ fn drv_load_dep_edges(
     } else {
       let phys_dep = drv_resolve_rel_path(norm_dir, dep.path)
       let disp_dep = drv_resolve_rel_path(display_dir, dep.path)
-      dep_dir = if drv_canon_dir(world, disp_dep) == drv_canon_dir(world, phys_dep) {
+      dep_dir = if disp_dep == phys_dep ||
+        drv_canon_dir_cached(world, ctx.canon_memo, disp_dep) ==
+          drv_canon_dir_cached(world, ctx.canon_memo, phys_dep) {
         disp_dep
       } else {
         phys_dep
       }
       match git_origin {
         Some(go) => {
-          let dep_canon = drv_canon_dir(world, dep_dir)
-          let co_canon = drv_canon_dir(world, go.checkout_root)
+          let dep_canon = drv_canon_dir_cached(world, ctx.canon_memo, dep_dir)
+          let co_canon = drv_canon_dir_cached(world, ctx.canon_memo, go.checkout_root)
           if drv_starts_with(dep_canon + "/", co_canon + "/") {
             child_git_origin = Some(go)
           }
@@ -6387,14 +6483,28 @@ fn drv_load_workspace_dfs(
   via_dev : Bool,
 ) -> Result[String, String] {
   let display_dir = drv_normalize_path(drv_abs_path(world, pkg_dir))
-  let norm_dir = drv_canon_dir(world, pkg_dir)
+  let norm_dir = drv_canon_dir_cached(world, ctx.canon_memo, pkg_dir)
   let mf_path = drv_join_path(display_dir, "pion.toml")
-  if !fs_exists(world, mf_path) {
-    return Err("missing pion.toml in " + display_dir)
+  let mf_cached_opt = match manifest_texts.get(mf_path) {
+    Some(t) => Some(t)
+    None =>
+      if display_dir != norm_dir {
+        manifest_texts.get(drv_join_path(norm_dir, "pion.toml"))
+      } else {
+        None
+      }
   }
-  let mf_txt = match fs_read(world, mf_path) {
-    Err(e) => return Err("failed to read " + mf_path + ": " + e)
-    Ok(t) => t
+  let mf_txt = match mf_cached_opt {
+    Some(t) => t
+    None => {
+      if !fs_exists(world, mf_path) {
+        return Err("missing pion.toml in " + display_dir)
+      }
+      match fs_read(world, mf_path) {
+        Err(e) => return Err("failed to read " + mf_path + ": " + e)
+        Ok(t) => t
+      }
+    }
   }
   let mf = match parse_pion_toml(mf_txt) {
     Err(e) => return Err(e)
@@ -6415,7 +6525,7 @@ fn drv_load_workspace_dfs(
   }
   let (source_id, is_root_anchor) = match git_origin {
     Some(go) => {
-      let co_canon = drv_canon_dir(world, go.checkout_root)
+      let co_canon = drv_canon_dir_cached(world, ctx.canon_memo, go.checkout_root)
       let co_rel = pkg_rebase_rel_path(co_canon, norm_dir)
       let sub = if co_rel == "." { "" } else { co_rel }
       (pkg_source_id_git(go.git_url, go.rev, sub, mf.name), false)
@@ -6927,18 +7037,19 @@ fn drv_load_workspace_core_ex(
     dev_roots: Map([]),
     dev_skipped: false,
     dev_pending: [],
+    canon_memo: Map([]),
   }
   // Collect explicit unaliased root/workspace package pins before DFS so external
   // git-cached packages unify unaliased relative `../<dep>` paths onto the root's
   // unique chosen version without folding explicitly aliased or multi-source deps.
   match enclosing_ws {
     Some(ws) => {
-      ctx.ws_member_canon.set(drv_canon_dir(world, ws.root_dir), true)
+      ctx.ws_member_canon.set(drv_canon_dir_cached(world, ctx.canon_memo, ws.root_dir), true)
       match drv_expand_workspace_members(world, ws.root_dir, ws.manifest) {
         Ok(ws_members) => {
           let mut wmi = 0
           while wmi < ws_members.length() {
-            let mdir = drv_canon_dir(world, ws_members[wmi])
+            let mdir = drv_canon_dir_cached(world, ctx.canon_memo, ws_members[wmi])
             ctx.ws_member_canon.set(mdir, true)
             let mmf_path = drv_join_path(mdir, "pion.toml")
             if fs_exists(world, mmf_path) {
@@ -6973,7 +7084,7 @@ fn drv_load_workspace_core_ex(
                 drv_record_root_pin(
                   ctx,
                   wdep.name,
-                  drv_canon_dir(world, gr.dir),
+                  drv_canon_dir_cached(world, ctx.canon_memo, gr.dir),
                   Some(gr.origin),
                 )
             }
@@ -6981,7 +7092,7 @@ fn drv_load_workspace_core_ex(
             drv_record_root_pin(
               ctx,
               wdep.name,
-              drv_canon_dir(world, drv_resolve_rel_path(ws.root_dir, wdep.path)),
+              drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(ws.root_dir, wdep.path)),
               None,
             )
           }
@@ -7023,24 +7134,24 @@ fn drv_load_workspace_core_ex(
     if explicit_roots.length() > 0 {
       let mut dri = 0
       while dri < explicit_roots.length() {
-        ctx.dev_roots.set(drv_canon_dir(world, explicit_roots[dri]), true)
+        ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, explicit_roots[dri]), true)
         dri = dri + 1
       }
     } else if root_mf.is_workspace {
       let ws_abs = drv_abs_path(world, root_dir)
-      ctx.dev_roots.set(drv_canon_dir(world, ws_abs), true)
+      ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, ws_abs), true)
       match drv_expand_workspace_members(world, ws_abs, root_mf) {
         Ok(ms) => {
           let mut dri = 0
           while dri < ms.length() {
-            ctx.dev_roots.set(drv_canon_dir(world, ms[dri]), true)
+            ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, ms[dri]), true)
             dri = dri + 1
           }
         }
         Err(_) => ()
       }
     } else {
-      ctx.dev_roots.set(drv_canon_dir(world, root_dir), true)
+      ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, root_dir), true)
     }
   }
   let visited_canon : Map[String, String] = Map([])
@@ -11673,6 +11784,7 @@ fn drv_ensure_ws_imports_mode(
     topo_order,
     trans_dep_topo,
     stub_paths,
+    [],
     was_preexisting_hit,
     loaded_imported,
     pkg_topo_idx,
@@ -11706,6 +11818,7 @@ fn drv_ensure_ws_imports_ex(
     topo_order,
     trans_dep_topo,
     stub_paths,
+    [],
     all_hit,
     loaded_imported,
     pkg_topo_idx,
@@ -11722,6 +11835,7 @@ fn drv_ensure_ws_imports_mode_ex(
   topo_order : Array[Int],
   trans_dep_topo : Array[Array[Int]],
   stub_paths : Array[String],
+  stub_texts : Array[Option[String]],
   was_preexisting_hit : Array[Bool],
   loaded_imported : Array[Option[ImportedPkg]],
   pkg_topo_idx : Int,
@@ -11752,7 +11866,15 @@ fn drv_ensure_ws_imports_mode_ex(
         let allow_stub = u < was_preexisting_hit.length() && was_preexisting_hit[u]
         let sp = stub_paths[u]
         if allow_stub && sp.length() > 0 {
-          match fs_read(world, sp) {
+          let stub_res = if u < stub_texts.length() {
+            match stub_texts[u] {
+              Some(cached_txt) => Ok(cached_txt)
+              None => fs_read(world, sp)
+            }
+          } else {
+            fs_read(world, sp)
+          }
+          match stub_res {
             Ok(stub_txt) =>
               if stub_txt.length() > 0 {
                 let scr = check_source_files_with_imports_mapped_dep(
@@ -11790,6 +11912,9 @@ fn drv_ensure_ws_imports_mode_ex(
                 // Clear unusable stub path so downstream phases (e.g. parallel test
                 // collection) pack fallback sources instead of retrying a broken stub.
                 stub_paths[u] = ""
+                if u < stub_texts.length() {
+                  stub_texts[u] = None
+                }
               }
             }
             let fcr = check_source_files_with_imports_mapped_dep(
@@ -12533,6 +12658,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     order,
     trans.topo,
     stub_paths,
+    [],
     was_preexisting_hit,
     loaded_imported,
     target_idx,
@@ -13160,6 +13286,9 @@ fn drv_ws_run_dag_ex(
   let sig_hashes : Map[String, String] = Map([])
   let stub_hashes : Map[String, String] = Map([])
   let stub_paths : Array[String] = []
+  let stub_texts : Array[Option[String]] = []
+  let preverified_hit_key : Array[String] = []
+  let batch_checked : Array[Bool] = []
   let was_preexisting_hit : Array[Bool] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
   let pkg_keys : Array[String] = []
@@ -13178,6 +13307,9 @@ fn drv_ws_run_dag_ex(
   k = 0
   while k < n {
     stub_paths.push("")
+    stub_texts.push(None)
+    preverified_hit_key.push("")
+    batch_checked.push(false)
     was_preexisting_hit.push(false)
     loaded_imported.push(None)
     pkg_keys.push("")
@@ -13475,8 +13607,65 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  let batch_pin_ready_wave = fn() -> Unit {
+    if ready_queue.length() < 2 {
+      return
+    }
+    let first_idx = ready_queue[0]
+    if first_idx < min_fail_idx && batch_checked[first_idx] {
+      return
+    }
+    let b_idxs : Array[Int] = []
+    let b_keys : Array[String] = []
+    let b_paths : Array[String] = []
+    let mut ri = 0
+    while ri < ready_queue.length() {
+      let idx = ready_queue[ri]
+      if idx < min_fail_idx && !batch_checked[idx] {
+        batch_checked[idx] = true
+        let is_entry = !is_lib_only && idx == n - 1
+        if !(!is_wasm && is_entry && !include_entry) {
+          let key = if pkg_keys[idx].length() > 0 {
+            pkg_keys[idx]
+          } else {
+            let k_val = compute_pkg_key(idx)
+            pkg_keys[idx] = k_val
+            k_val
+          }
+          let primary_path = if is_wasm {
+            cache_dir + "/ssa/" + key + ".ssa"
+          } else {
+            cache_dir + "/obj/" + key + ".o"
+          }
+          let sig_path = cache_dir + "/sig/" + key + ".pionsig"
+          let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+          if drv_is_nonempty_regular_file(world, primary_path) &&
+            drv_is_regular_file(sig_path) &&
+            drv_is_regular_file(stub_path) &&
+            (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) {
+            b_idxs.push(idx)
+            b_keys.push(key)
+            b_paths.push(primary_path)
+          }
+        }
+      }
+      ri = ri + 1
+    }
+    if b_keys.length() >= 1 {
+      let oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, b_keys, b_paths)
+      let mut bi = 0
+      while bi < oks.length() {
+        if oks[bi] {
+          preverified_hit_key[b_idxs[bi]] = b_keys[bi]
+        }
+        bi = bi + 1
+      }
+    }
+  }
+
   let drain_ready = fn() -> Unit {
     while ready_queue.length() > 0 {
+      batch_pin_ready_wave()
       let idx = drv_ws_pop_front(ready_queue)
       if idx >= min_fail_idx {
         continue
@@ -13484,16 +13673,19 @@ fn drv_ws_run_dag_ex(
       let node = nodes[topo_order[idx]]
       let is_entry = !is_lib_only && idx == n - 1
       if !is_wasm && is_entry && !include_entry {
-        let k_imports = drv_ensure_ws_imports_mode(
+        let k_imports = drv_ensure_ws_imports_mode_ex(
           world,
           nodes,
           topo_order,
           trans_dep_topo,
           stub_paths,
+          stub_texts,
           was_preexisting_hit,
           loaded_imported,
           idx,
           pkg_cwd,
+          None,
+          None,
         )
         let cr = check_source_files_with_imports_mapped(
           node.name,
@@ -13518,9 +13710,14 @@ fn drv_ws_run_dag_ex(
         }
         continue
       }
-      let key = compute_pkg_key(idx)
+      let key = if pkg_keys[idx].length() > 0 {
+        pkg_keys[idx]
+      } else {
+        let k_val = compute_pkg_key(idx)
+        pkg_keys[idx] = k_val
+        k_val
+      }
       drv_cas_pin_add(pin, key)
-      pkg_keys[idx] = key
       let obj_path = cache_dir + "/obj/" + key + ".o"
       let ssa_path = if is_wasm || keep_native_ssa {
         cache_dir + "/ssa/" + key + ".ssa"
@@ -13535,16 +13732,22 @@ fn drv_ws_run_dag_ex(
       let mut cas_hit = false
       let primary_path = if is_wasm { ssa_path } else { obj_path }
       let probe_cas_hit = fn() -> Bool {
-        if drv_is_nonempty_regular_file(world, primary_path) &&
-          drv_is_regular_file(sig_path) &&
-          drv_is_regular_file(stub_path) &&
-          (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
-          drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path]) {
+        let already_pinned_ok = preverified_hit_key[idx] == key
+        if already_pinned_ok {
+          preverified_hit_key[idx] = ""
+        }
+        if already_pinned_ok ||
+          (drv_is_nonempty_regular_file(world, primary_path) &&
+            drv_is_regular_file(sig_path) &&
+            drv_is_regular_file(stub_path) &&
+            (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
+            drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path])) {
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
               sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
+              stub_texts[idx] = Some(stub_text)
               was_preexisting_hit[idx] = true
               true
             }
@@ -13670,16 +13873,19 @@ fn drv_ws_run_dag_ex(
     let ssa_path = pkg_ssa_paths[idx]
     let sig_path = pkg_sig_paths[idx]
     let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-    let k_imports = drv_ensure_ws_imports_mode(
+    let k_imports = drv_ensure_ws_imports_mode_ex(
       world,
       nodes,
       topo_order,
       trans_dep_topo,
       stub_paths,
+      stub_texts,
       was_preexisting_hit,
       loaded_imported,
       idx,
       pkg_cwd,
+      None,
+      None,
     )
     let cr = check_source_files_with_imports_mapped(
       node.name,
@@ -22348,6 +22554,17 @@ fn drv_prepare_ws_tests_loaded(
   let miss_src_keys : Array[String] = []
   let miss_pkg_roots : Array[String] = []
   let zero_meta_keys : Array[String] = []
+  let sel_tpaths : Array[Array[String]] = []
+  let sel_tsources : Array[Array[String]] = []
+  let sel_deps : Array[DrvTestJobDeps] = []
+  let sel_src_keys : Array[String] = []
+  let sel_pkg_roots : Array[String] = []
+  let sel_meta : Array[Option[DrvTestMeta]] = []
+  let sel_bin_paths : Array[String] = []
+  let sel_pin_start : Array[Int] = []
+  let sel_pin_cnt : Array[Int] = []
+  let tm_pin_keys : Array[String] = []
+  let tm_pin_paths : Array[String] = []
   si = 0
   while si < nsel {
     let node = nodes[selected[si]]
@@ -22416,21 +22633,70 @@ fn drv_prepare_ws_tests_loaded(
     )
     let meta_file = test_src_key + ".tsv"
     let meta_path = tm_dir + "/" + meta_file
-    let mut meta_hit = false
+    let mut parsed_meta : Option[DrvTestMeta] = None
+    let mut cand_bin = ""
+    let mut p_start = -1
+    let mut p_cnt = 0
     if drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {
           Some(meta) =>
           if meta.bkey_file == "NONE" {
-            if drv_cas_pin_and_verify(
-              world,
-              cache_dir,
-              pin,
-              ["testmeta:" + meta_file],
-              [meta_path],
-            ) {
-              meta_hit = true
+            parsed_meta = Some(meta)
+            p_start = tm_pin_keys.length()
+            p_cnt = 1
+            tm_pin_keys.push("testmeta:" + meta_file)
+            tm_pin_paths.push(meta_path)
+          } else {
+            let bin_path = tb_dir + "/" + meta.bkey_file
+            if drv_is_nonempty_regular_file(world, bin_path) {
+              parsed_meta = Some(meta)
+              cand_bin = bin_path
+              p_start = tm_pin_keys.length()
+              p_cnt = 2
+              tm_pin_keys.push("testmeta:" + meta_file)
+              tm_pin_paths.push(meta_path)
+              tm_pin_keys.push("testbin:" + meta.bkey_file)
+              tm_pin_paths.push(bin_path)
+            }
+          }
+          None => ()
+        }
+        Err(_) => ()
+      }
+    }
+    sel_tpaths.push(tpaths)
+    sel_tsources.push(tsources)
+    sel_deps.push(deps)
+    sel_src_keys.push(test_src_key)
+    sel_pkg_roots.push(pkg_root)
+    sel_meta.push(parsed_meta)
+    sel_bin_paths.push(cand_bin)
+    sel_pin_start.push(p_start)
+    sel_pin_cnt.push(p_cnt)
+    si = si + 1
+  }
+  let tm_pin_oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, tm_pin_keys, tm_pin_paths)
+  si = 0
+  while si < nsel {
+    let node = nodes[selected[si]]
+    let tk = node_to_topo[selected[si]]
+    let test_src_key = sel_src_keys[si]
+    let p_start = sel_pin_start[si]
+    let p_cnt = sel_pin_cnt[si]
+    let mut meta_hit = false
+    if p_start >= 0 && p_cnt > 0 {
+      let ok = if p_cnt == 1 {
+        tm_pin_oks[p_start]
+      } else {
+        tm_pin_oks[p_start] && tm_pin_oks[p_start + 1]
+      }
+      if ok {
+        match sel_meta[si] {
+          Some(meta) => {
+            meta_hit = true
+            if meta.bkey_file == "NONE" {
               if trace {
                 io_eprintln(
                   world,
@@ -22440,18 +22706,7 @@ fn drv_prepare_ws_tests_loaded(
                   drv_prefix16(test_src_key),
                 )
               }
-            }
-          } else {
-            let bin_path = tb_dir + "/" + meta.bkey_file
-            if drv_is_nonempty_regular_file(world, bin_path) &&
-            drv_cas_pin_and_verify(
-              world,
-              cache_dir,
-              pin,
-              ["testmeta:" + meta_file, "testbin:" + meta.bkey_file],
-              [meta_path, bin_path],
-            ) {
-              meta_hit = true
+            } else {
               if trace {
                 io_eprintln(
                   world,
@@ -22470,7 +22725,7 @@ fn drv_prepare_ws_tests_loaded(
                   ssa: "",
                   ssa_path: "",
                   okey: "",
-                  cached_bin: bin_path,
+                  cached_bin: sel_bin_paths[si],
                   test_src_key: test_src_key,
                   names: meta.names,
                   run_idx: run_idx,
@@ -22483,10 +22738,11 @@ fn drv_prepare_ws_tests_loaded(
           }
           None => ()
         }
-        Err(_) => ()
       }
     }
     if !meta_hit {
+      let tpaths = sel_tpaths[si]
+      let tsources = sel_tsources[si]
       if trace {
         io_eprintln(
           world,
@@ -22501,9 +22757,9 @@ fn drv_prepare_ws_tests_loaded(
         miss_si.push(si)
         miss_tpaths.push(tpaths)
         miss_tsources.push(tsources)
-        miss_deps.push(deps)
+        miss_deps.push(sel_deps[si])
         miss_src_keys.push(test_src_key)
-        miss_pkg_roots.push(pkg_root)
+        miss_pkg_roots.push(sel_pkg_roots[si])
       }
     }
     si = si + 1
@@ -26623,6 +26879,7 @@ fn drv_ws_diagnostics_cached_ex(
           topo.order,
           trans_dep_topo,
           stub_paths,
+          [],
           no_stub,
           loaded_imported,
           cur,

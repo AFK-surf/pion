@@ -1765,4 +1765,96 @@ O2_AFTER_CLEAN="$(find "$CAS_O2/ccver" -maxdepth 1 -type f 2>/dev/null | wc -l |
 [ "$O2_AFTER_CLEAN" = "0" ] || fail "Scenario O2 expected pionc clean to remove ccver files (found $O2_AFTER_CLEAN)"
 echo "(O2) native cc --version disk memoization + TOOLCHAINS bypass + cache stats/clean -> OK"
 
+# ============================================================================
+# Scenario P: Wave-batched CAS pin/verify partial eviction isolation
+#             (both multi-leaf `pionc build` and multi-pkg `pionc test`)
+# ============================================================================
+WS_P="$TMP_DIR/ws_p"
+mkdir -p "$WS_P/la/src" "$WS_P/lb/src" "$WS_P/lc/src" "$WS_P/ld/src" "$WS_P/app/src"
+cat > "$WS_P/pion.toml" <<'EOF'
+[workspace]
+members = ["la", "lb", "lc", "ld", "app"]
+EOF
+for lp in la lb lc ld; do
+  cat > "$WS_P/$lp/pion.toml" <<EOF
+[package]
+name = "$lp"
+version = "0.1.0"
+EOF
+  cat > "$WS_P/$lp/src/lib.pion" <<EOF
+pub fn val_$lp() -> Int { 10 }
+test "t_$lp" {
+  if val_$lp() != 10 { panic("bad") }
+}
+EOF
+done
+cat > "$WS_P/app/pion.toml" <<'EOF'
+[package]
+name = "p_app"
+version = "0.1.0"
+
+[dependencies]
+la = { path = "../la" }
+lb = { path = "../lb" }
+lc = { path = "../lc" }
+ld = { path = "../ld" }
+EOF
+cat > "$WS_P/app/src/main.pion" <<'EOF'
+import "la"
+import "lb"
+import "lc"
+import "ld"
+fn main(world : World) -> Unit {
+  io_println(world, (la::val_la() + lb::val_lb() + lc::val_lc() + ld::val_ld()).to_string())
+}
+test "t_app" {
+  if la::val_la() + lb::val_lb() + lc::val_lc() + ld::val_ld() != 40 { panic("bad") }
+}
+EOF
+CAS_P="$TMP_DIR/cas_p"
+mkdir -p "$CAS_P"
+# Cold build + warm trace to record keys
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" build --jobs 4 -o "$TMP_DIR/p_bin1" "$WS_P/app" 2>"$TMP_DIR/p_b1.trace"
+[ "$("$TMP_DIR/p_bin1")" = "40" ] || fail "Scenario P cold build expected 40"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" build --jobs 4 -o "$TMP_DIR/p_bin2" "$WS_P/app" 2>"$TMP_DIR/p_b2.trace"
+for lp in la lb lc ld; do
+  grep -q "\[cas\] pkg=$lp HIT key=" "$TMP_DIR/p_b2.trace" || fail "Scenario P warm build expected $lp HIT"
+done
+# Evict ONLY `lb`'s cached .o while `la`, `lc`, `ld` remain intact; also edit `app` to force DAG run
+LB_PREFIX="$(sed -n 's/.*\[cas\] pkg=lb HIT key=\([0-9a-f]*\).*/\1/p' "$TMP_DIR/p_b2.trace" | head -n 1)"
+[ -n "$LB_PREFIX" ] || fail "Scenario P failed to extract lb key prefix"
+rm -f "$CAS_P/obj/${LB_PREFIX}"*.o
+cat > "$WS_P/app/src/main.pion" <<'EOF'
+import "la"
+import "lb"
+import "lc"
+import "ld"
+fn main(world : World) -> Unit {
+  io_println(world, (la::val_la() + lb::val_lb() + lc::val_lc() + ld::val_ld() + 1).to_string())
+}
+test "t_app" {
+  if la::val_la() + lb::val_lb() + lc::val_lc() + ld::val_ld() != 40 { panic("bad") }
+}
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" build --jobs 4 -o "$TMP_DIR/p_bin3" "$WS_P/app" 2>"$TMP_DIR/p_b3.trace"
+[ "$("$TMP_DIR/p_bin3")" = "41" ] || fail "Scenario P partial-evict build expected 41"
+grep -q "\[cas\] pkg=lb MISS key=" "$TMP_DIR/p_b3.trace" || fail "Scenario P expected lb MISS after .o removal"
+for lp in la lc ld; do
+  grep -q "\[cas\] pkg=$lp HIT key=" "$TMP_DIR/p_b3.trace" || fail "Scenario P expected sibling $lp HIT despite lb eviction"
+done
+# Multi-package `pionc test` batch-pin: warm all 5 packages, evict 1 cached testbin, verify partial HIT + self-heal
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t1.trace"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t2.trace"
+T2_HITS="$(grep -c "testmeta=.* HIT " "$TMP_DIR/p_t2.trace" || true)"
+[ "$T2_HITS" -eq 5 ] || fail "Scenario P warm test expected 5 testmeta HITs (got $T2_HITS)"
+# Delete exactly one testbin executable so its paired [meta_path, bin_path] batch-pin fails while the other 4 stay HIT
+ONE_TB="$(find "$CAS_P/testbin" -maxdepth 1 -type f ! -name '*.o' | head -n 1)"
+[ -n "$ONE_TB" ] || fail "Scenario P expected cached testbin executable"
+rm -f "$ONE_TB"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t3.trace"
+T3_HITS="$(grep -c "testmeta=.* HIT " "$TMP_DIR/p_t3.trace" || true)"
+T3_MISS="$(grep -c "testmeta=.* MISS " "$TMP_DIR/p_t3.trace" || true)"
+[ "$T3_HITS" -eq 4 ] && [ "$T3_MISS" -eq 1 ] || fail "Scenario P partial testbin evict expected 4 HIT + 1 MISS (got $T3_HITS HIT, $T3_MISS MISS)"
+echo "(P) wave-batched CAS pin/verify partial eviction isolation (build + test) -> OK"
+
 echo "PASS: cas_pin_and_cstub_deps"
