@@ -124,3 +124,116 @@ test "F2-4: Int and Double min/max map to mbt_compat without hijacking custom ty
   let local_out = local_res.files[0].content
   assert_true(str_has(local_out, "Int::min(2, 3)") && !str_has(local_out, "mbt_compat::int_min"), "local Int::min must not be hijacked")
 }
+
+test "Double::round and Double.round() lower to mbt_compat::double_round without hijacking Float or custom types" {
+  assert_true(lookup_missing_method_helper("Double", "round") == Some("mbt_compat::double_round"), "Double::round fallback mapped")
+  assert_true(lookup_missing_method_helper("Float", "round") == None, "Float::round not hijacked")
+  assert_true(lookup_missing_method_helper("Dial", "round") == None, "custom type .round not hijacked")
+
+  // 1. Static `Double::round(x)` + bare `Double::round` + `@double.round(x)`
+  let static_src = "pub fn static_r(x : Double) -> Double {\n" +
+  "  let f = Double::round\n" +
+  "  Double::round(x) + f(-562.5)\n" +
+  "}\n"
+  let sres = transpile_package([SourceFile::{ rel_path: "sr.mbt", content: static_src, is_test: false }], empty_api_map(), default_recipes(), [], [], default_options(), [], false, noop_check)
+  assert_true(sres.blockers == 0, "static Double::round 0 blockers")
+  let sout = sres.files[0].content
+  assert_true(str_has(sout, "let f = mbt_compat::double_round"), "bare Double::round lowered:\n" + sout)
+  assert_true(str_has(sout, "mbt_compat::double_round(x)"), "Double::round(x) lowered:\n" + sout)
+
+  // 2. Method `.round()` via Stage A.5 probe: Double -> mbt_compat::double_round, Float/custom untouched
+  let meth_src = "struct Dial { v : Int }\n" +
+  "fn Dial::round(self : Dial) -> Int { self.v }\n" +
+  "pub fn meth_r(x : Double, g : Double, f : Float, d : Dial) -> (Double, Double, Float, Int) {\n" +
+  "  ((-562.5).round(), (x * g).round() * 0.5, f.round(), d.round())\n" +
+  "}\n"
+  let probe_check = fn(files : Array[(String, String)]) -> String {
+    let diags : Array[String] = []
+    for pair in files {
+      let lines = pair.1.split("\n")
+      let mut li = 0
+      while li < lines.length() {
+        let ln = lines[li]
+        let needle = ".mbt_round_probe__"
+        let mut pos = 0
+        while pos < ln.length() {
+          let rest = ln.slice(pos, ln.length())
+          let rel = rest.index_of(needle)
+          if rel < 0 { break }
+          let abs = pos + rel
+          let id_s = abs + needle.length()
+          let lp = ln.slice(id_s, ln.length()).index_of("(")
+          if lp < 0 { break }
+          let pid = ln.slice(id_s, id_s + lp)
+          let before = ln.slice(0, abs)
+          let rty = if before.ends_with("f") {
+            "Float"
+          } else if before.ends_with("d") {
+            "Dial"
+          } else {
+            "Double"
+          }
+          diags.push(
+            "{\"file\":\"" + pair.0 + "\",\"line\":" + (li + 1).to_string() + ",\"col\":" + (abs + 2).to_string() +
+            ",\"code\":\"E_TYPE_MISMATCH\",\"message\":\"unknown method `mbt_round_probe__" + pid + "` on type `" + rty + "`\"}"
+          )
+          pos = id_s + lp + 1
+        }
+        li = li + 1
+      }
+    }
+    if diags.length() == 0 {
+      "{\"ok\":true,\"diagnostics\":[]}"
+    } else {
+      "{\"ok\":false,\"diagnostics\":[" + diags.join(",") + "]}"
+    }
+  }
+  let mres = transpile_package([SourceFile::{ rel_path: "mr.mbt", content: meth_src, is_test: false }], empty_api_map(), default_recipes(), [], [], default_options(), [], true, probe_check)
+  assert_true(mres.blockers == 0, "method .round() 0 blockers")
+  let mout = mres.files[0].content
+  assert_true(!str_has(mout, "mbt_round_probe"), "no residual mbt_round_probe:\n" + mout)
+  assert_true(str_has(mout, "mbt_compat::double_round((-562.5))"), "(-562.5).round() lowered:\n" + mout)
+  assert_true(str_has(mout, "mbt_compat::double_round((x * g)) * 0.5"), "(x * g).round() * 0.5 lowered:\n" + mout)
+  assert_true(str_has(mout, "f.round()"), "Float.round() preserved:\n" + mout)
+  assert_true(str_has(mout, "d.round()"), "Dial.round() preserved:\n" + mout)
+
+  // 2b. Local `fn Double::round` shadow must not be hijacked
+  let shadow_src = "fn Double::round(self : Double) -> Double { self }\n" +
+  "pub fn call_local_r(x : Double) -> Double { Double::round(x) }\n"
+  let shres = transpile_package([SourceFile::{ rel_path: "sr_local.mbt", content: shadow_src, is_test: false }], empty_api_map(), default_recipes(), [], [], default_options(), [], false, noop_check)
+  assert_true(shres.blockers == 0, "local Double::round 0 blockers")
+  let shout = shres.files[0].content
+  assert_true(str_has(shout, "Double::round(x)") && !str_has(shout, "mbt_compat::double_round"), "local Double::round must not be hijacked:\n" + shout)
+
+  // 3. query_types_index handles mbt_round_probe directly
+  let qt_src = "let r = x.round()\n"
+  let op_b = qt_src.index_of("round")
+  let qt_json = "{\"id\":1,\"ok\":true,\"diagnostics\":[],\"types\":[{\"file\":\"src/t.pion\",\"expr_tys\":[" +
+  "{\"start_byte\":" + (op_b - 2).to_string() + ",\"end_byte\":" + (op_b + 7).to_string() + ",\"op_byte\":" + op_b.to_string() + ",\"ty\":\"Double\",\"receiver_ty\":\"Double\"}" +
+  "],\"call_targets\":[]}]}"
+  let qt = parse_pkg_query_types_json(qt_json)
+  let qfi = match qt.files.get("t.pion") {
+    Some(x) => x
+    None => panic("missing t.pion in PkgQueryTypes")
+  }
+  let site = ProbeSite::{
+    probe_id: "p0",
+    file: "t.pion",
+    probe_kind: "mbt_round_probe",
+    start_byte: op_b - 2,
+    end_byte: op_b + 7,
+    op_byte: op_b,
+    line: 1,
+    col: 11,
+    lhs_expr: "x",
+    rhs_expr: "",
+    assign_op: "",
+    slice_hi: "",
+    divisor_is_zero: false,
+    rhs_has_lit: false,
+    rhs_is_neg: false,
+    rhs_u64: 0UL,
+    rhs_overflow: false,
+  }
+  assert_true(lookup_probe_site_type_from_qt(qfi, qt_src, site) == Some("Double"), "query_types resolves mbt_round_probe receiver")
+}
