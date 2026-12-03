@@ -423,27 +423,46 @@ def cmd_asm(path, seh):
 # ---------------------------------------------------------------- COFF --
 
 class Coff:
+    BIGOBJ_CLSID = bytes([
+        0xC7, 0xA1, 0xBA, 0xD1, 0xEE, 0xBA, 0xA9, 0x4B,
+        0xAF, 0x20, 0xFA, 0xF6, 0x6A, 0xA4, 0xDC, 0xB8,
+    ])
+
     def __init__(self, data):
         self.d = data
-        (self.machine, nsec, _, symoff, nsym, opt, _) = struct.unpack_from("<HHIIIHH", data, 0)
+        sig1, sig2 = struct.unpack_from("<HH", data, 0)
+        self.bigobj = (sig1 == 0 and sig2 == 0xFFFF)
+        if self.bigobj:
+            _, _, ver, self.machine, _, clsid, _, _, _, _, nsec, symoff, nsym = struct.unpack_from(
+                "<HHHHI16sIIIIIII", data, 0
+            )
+            if ver != 2 or clsid != self.BIGOBJ_CLSID:
+                fail("invalid COFF BIGOBJ header (ver=%d)" % ver)
+            sec_base, sym_sz = 56, 20
+        else:
+            (self.machine, nsec, _, symoff, nsym, opt, _) = struct.unpack_from("<HHIIIHH", data, 0)
+            sec_base, sym_sz = 20 + opt, 18
         if self.machine != 0xAA64:
             fail("COFF machine 0x%04x, want 0xAA64" % self.machine)
         self.secs = []
         for i in range(nsec):
-            o = 20 + opt + 40 * i
+            o = sec_base + 40 * i
             raw = data[o:o + 8]
-            sz, ptr, rel, _, nrel = struct.unpack_from("<IIIIH", data, o + 16)
-            self.secs.append({"rawname": raw, "size": sz, "ptr": ptr, "rel": rel, "nrel": nrel})
-        strtab = symoff + 18 * nsym
+            sz, ptr, rel, _, nrel, _, chars = struct.unpack_from("<IIIIHHI", data, o + 16)
+            self.secs.append({"rawname": raw, "size": sz, "ptr": ptr, "rel": rel, "nrel": nrel, "chars": chars})
+        strtab = symoff + sym_sz * nsym
         self.strtab = strtab
         for s in self.secs:
             s["name"] = self.name(s["rawname"])
         self.syms = []
         i = 0
         while i < nsym:
-            o = symoff + 18 * i
+            o = symoff + sym_sz * i
             nm = self.name(data[o:o + 8])
-            val, sec, typ, cls, naux = struct.unpack_from("<IhHBB", data, o + 8)
+            if self.bigobj:
+                val, sec, typ, cls, naux = struct.unpack_from("<IiHBB", data, o + 8)
+            else:
+                val, sec, typ, cls, naux = struct.unpack_from("<IhHBB", data, o + 8)
             self.syms.append({"name": nm, "value": val, "sec": sec, "class": cls, "type": typ})
             for _ in range(naux):
                 self.syms.append(None)
@@ -462,7 +481,12 @@ class Coff:
 
     def relocs(self, s):
         out = []
-        for i in range(s["nrel"]):
+        nrel = s["nrel"]
+        start = 0
+        if (s["chars"] & 0x01000000) and nrel == 0xFFFF:
+            nrel = struct.unpack_from("<I", self.d, s["rel"])[0]
+            start = 1
+        for i in range(start, nrel):
             va, si, typ = struct.unpack_from("<IIH", self.d, s["rel"] + 10 * i)
             out.append((va, self.syms[si], typ))
         return out
@@ -645,11 +669,13 @@ def check_packed(fname, w, lines):
 def cmd_obj(objpath, asmpath):
     co = Coff(open(objpath, "rb").read())
     fns = {n: l for n, l in functions(open(asmpath).read())}
-    # section of each function symbol
+    # section of each function symbol (plus O(1) reverse map for section-relative .pdata)
     fsec = {}
+    sec_to_fn = {}
     for s in co.syms:
         if s and s["name"] in fns and s["sec"] > 0:
             fsec[s["name"]] = (s["sec"], s["value"])
+            sec_to_fn.setdefault((s["sec"], s["value"]), []).append(s["name"])
     if set(fsec) != set(fns):
         fail("COFF symbols %s != functions %s" % (sorted(fsec), sorted(fns)))
     pdatas = [s for s in co.secs if s["name"] == ".pdata"]
@@ -665,7 +691,7 @@ def cmd_obj(objpath, asmpath):
             fname = fsym["name"]
             if fname not in fns:
                 # section-symbol relative: resolve through the section
-                cands = [n for n, (sec, v) in fsec.items() if co.syms.index(fsym) >= 0 and sec == fsym["sec"] and v == w0]
+                cands = sec_to_fn.get((fsym["sec"], w0), [])
                 if len(cands) != 1:
                     fail(".pdata entry for unknown symbol %s" % fname)
                 fname = cands[0]

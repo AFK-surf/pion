@@ -669,11 +669,15 @@ void arm64_hoist_consts(Fn *);
 /* amd64/isel.c */
 void amd64_hoist_consts(Fn *);
 
-/* arm64/macho.c */
+/* arm64/macho.c (Mach-O for arm64_apple + PE/COFF for arm64_win) */
 void arm64_macho_begin(uint32_t macos_ver);
 void arm64_macho_dat(Dat *);
 void arm64_macho_fn(Fn *);
 void arm64_macho_finish(FILE *);
+void arm64_coff_begin(void);
+void arm64_coff_dat(Dat *);
+void arm64_coff_fn(Fn *);
+void arm64_coff_finish(FILE *);
 
 /* amd64/elf.c */
 void amd64_elf_begin(void);
