@@ -1,0 +1,275 @@
+#!/bin/sh
+# P1D-1: Unboxed 64-bit packed Option[S32] & Result[S32, E32] end-to-end verification
+# Covers: all 8 S32 Option payloads, negative sign extension, IEEE-754 Float == vs physical_equal,
+# custom non-reflexive impl Eq on UnitEnum, cross-rep `?` (boxed<->packed & #into), generics,
+# Array/Map/val struct containers, Native dev/release + Wasm32 parity, and deterministic 0-alloc proof.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+cat > "$TMP/p1d1_e2e.pion" <<'EOF'
+pub enum CryptoErr {
+  BadKey
+  BadNonce
+  BadTag
+  ShortBuf
+}
+
+pub enum WeirdEq {
+  A
+  B
+}
+
+impl Eq for WeirdEq {
+  fn equal(x : WeirdEq, y : WeirdEq) -> Bool {
+    match (x, y) {
+      (A, B) | (B, A) => true
+      _ => false
+    }
+  }
+}
+
+pub enum OuterErr {
+  FromCrypto(Int)
+  Other
+}
+
+#into
+pub fn OuterErr::from_crypto(e : CryptoErr) -> OuterErr {
+  match e {
+    BadKey => FromCrypto(1)
+    BadNonce => FromCrypto(2)
+    BadTag => FromCrypto(3)
+    ShortBuf => FromCrypto(4)
+  }
+}
+
+pub val struct PackedRec {
+  oi : Option[Int]
+  r : Result[Int, CryptoErr]
+}
+
+fn id_gen[T](x : T) -> T { x }
+
+fn unwrap_gen[T](o : Option[T], d : T) -> T {
+  match o {
+    Some(v) => v
+    None => d
+  }
+}
+
+fn opt_eq_gen[T : Eq](a : Option[T], b : Option[T]) -> Bool { a == b }
+fn res_eq_gen[T : Eq, E : Eq](a : Result[T, E], b : Result[T, E]) -> Bool { a == b }
+
+fn make_opt_int(x : Int) -> Option[Int] { if x == -999 { None } else { Some(x) } }
+fn make_opt_i8(x : Int8) -> Option[Int8] { if x == (0 as Int8) { None } else { Some(x) } }
+fn make_opt_byte(x : Byte) -> Option[Byte] { if x == (0 as Byte) { None } else { Some(x) } }
+fn make_opt_bool(c : Int) -> Option[Bool] { if c < 0 { None } else { Some(c > 0) } }
+fn make_opt_char(c : Int) -> Option[Char] { if c < 0 { None } else { Some('λ') } }
+fn make_opt_uint(x : UInt) -> Option[UInt] { if x == (0 as UInt) { None } else { Some(x) } }
+fn make_opt_unit(ok : Bool) -> Option[Unit] { if ok { Some(()) } else { None } }
+fn make_opt_float(x : Float, ok : Bool) -> Option[Float] { if ok { Some(x) } else { None } }
+
+pub fn crypto_step(i : Int, acc : Int) -> Result[Int, CryptoErr] {
+  let a = black_box(i)
+  let b = a ^ 0x5a5a5a5a
+  let c = (b + acc) & 0x7fffffff
+  let d = (c * 3) ^ (a >> 1)
+  let e = d + (acc ^ 17)
+  if a < 0 { return Err(CryptoErr::BadKey) }
+  if a == 999999 { return Err(CryptoErr::BadNonce) }
+  if a == 888888 { return Err(CryptoErr::BadTag) }
+  if a == 777777 { return Err(CryptoErr::ShortBuf) }
+  Ok(e & 0x7fff)
+}
+
+pub fn crypto_unit_step(i : Int) -> Result[Unit, CryptoErr] {
+  let v = crypto_step(i, 7)?
+  if v < 0 { Err(CryptoErr::BadTag) } else { Ok(()) }
+}
+
+pub fn try_boxed_to_packed(r : Result[Int64, CryptoErr]) -> Result[Int, CryptoErr] {
+  let v = r?
+  Ok(v as Int)
+}
+
+pub fn try_packed_to_boxed(r : Result[Int, CryptoErr]) -> Result[Int64, CryptoErr] {
+  let v = r?
+  Ok((v as Int64) * 10L)
+}
+
+pub fn try_packed_into_boxed(r : Result[Int, CryptoErr]) -> Result[Int, OuterErr] {
+  let v = r?
+  Ok(v + 1)
+}
+
+fn must(ok : Bool, msg : String) -> Unit {
+  if !ok { panic("FAIL: " + msg) }
+}
+
+pub fn main(w : World) -> Int {
+  must(make_opt_int(-1) == Some(-1), "opt int -1")
+  must(make_opt_int(-2147483648) == Some(-2147483648), "opt int min")
+  must(make_opt_int(0) == Some(0), "opt int 0")
+  must(make_opt_int(-999) == None, "opt int none")
+  must(make_opt_int(0) != None, "opt int Some(0) != None")
+  must(make_opt_int(-42).unwrap_or(5) == -42, "opt int unwrap_or")
+  must(make_opt_int(-999).unwrap_or(-7) == -7, "opt int none unwrap_or")
+
+  must(make_opt_i8(-128 as Int8) == Some(-128 as Int8), "opt i8 -128")
+  must(make_opt_i8(-1 as Int8).unwrap_or(5 as Int8) == (-1 as Int8), "opt i8 -1 sign ext")
+  must(make_opt_i8(0 as Int8) == None, "opt i8 none")
+
+  must(make_opt_byte(255 as Byte) == Some(255 as Byte), "opt byte 0xff")
+  must(make_opt_byte(0 as Byte) == None, "opt byte none")
+
+  must(make_opt_bool(0) == Some(false), "opt bool Some(false)")
+  must(make_opt_bool(0) != None, "opt bool Some(false) != None")
+  must(make_opt_bool(1) == Some(true), "opt bool Some(true)")
+  must(make_opt_bool(-1) == None, "opt bool None")
+
+  must(make_opt_char(1) == Some('λ'), "opt char")
+  must(make_opt_char(-1) == None, "opt char none")
+
+  let umax = -1 as UInt
+  must(make_opt_uint(umax) == Some(umax), "opt uint max")
+  must(make_opt_uint(0 as UInt) == None, "opt uint none")
+
+  must(make_opt_unit(true) == Some(()), "opt unit Some(())")
+  must(make_opt_unit(true) != None, "opt unit Some(()) != None")
+  must(make_opt_unit(false) == None, "opt unit None")
+
+  let f0 = 0.0 as Float
+  let fn0 = -0.0 as Float
+  let fnan = (0.0 as Float) / (0.0 as Float)
+  let f_pos0 = make_opt_float(f0, true)
+  let f_neg0 = make_opt_float(fn0, true)
+  let f_nan = make_opt_float(fnan, true)
+  let f_none = make_opt_float(1.0 as Float, false)
+  must(f_pos0 == f_neg0, "opt float +0 == -0")
+  must(!physical_equal(f_pos0, f_neg0), "opt float phys +0 != -0")
+  must(f_nan != f_nan, "opt float NaN != NaN")
+  must(!(f_nan == f_nan), "opt float !(NaN == NaN)")
+  must(f_none == None, "opt float None")
+
+  let rf1 : Result[Float, Int8] = Ok(f0)
+  let rf2 : Result[Float, Int8] = Ok(fn0)
+  let rf_nan : Result[Float, Int8] = Ok(fnan)
+  let rfe : Result[Float, Int8] = Err(-5 as Int8)
+  must(rf1 == rf2, "res float +0 == -0")
+  must(rf_nan != rf_nan, "res float NaN != NaN")
+  must(rfe == Err(-5 as Int8), "res err i8 -5")
+
+  let rw1 : Result[Int, WeirdEq] = Err(WeirdEq::A)
+  let rw2 : Result[Int, WeirdEq] = Err(WeirdEq::B)
+  let rw3 : Result[Int, WeirdEq] = Err(WeirdEq::A)
+  must(rw1 == rw2, "custom Eq A == B")
+  must(rw1 != rw3, "custom Eq A != A")
+  must(res_eq_gen(rw1, rw2), "generic custom Eq")
+
+  must(try_boxed_to_packed(Ok(42L)) == Ok(42), "b2p ok")
+  must(try_boxed_to_packed(Err(CryptoErr::BadTag)) == Err(CryptoErr::BadTag), "b2p err")
+  must(try_packed_to_boxed(Ok(-3)) == Ok(-30L), "p2b ok")
+  must(try_packed_to_boxed(Err(CryptoErr::ShortBuf)) == Err(CryptoErr::ShortBuf), "p2b err")
+  match try_packed_into_boxed(Err(CryptoErr::BadNonce)) {
+    Err(FromCrypto(2)) => ()
+    _ => panic("FAIL: #into err")
+  }
+
+  must(id_gen(make_opt_int(-12)) == Some(-12), "id_gen opt")
+  must(unwrap_gen(make_opt_int(-12), 0) == -12, "unwrap_gen opt")
+  must(opt_eq_gen(make_opt_int(5), Some(5)), "opt_eq_gen")
+  let arr : Array[Result[Int, CryptoErr]] = [Ok(-1), Err(CryptoErr::BadTag), Ok(42)]
+  must(arr[0] == Ok(-1) && arr[1] == Err(CryptoErr::BadTag) && arr[2] == Ok(42), "array of packed result")
+  let m : Map[String, Option[Int]] = Map([("k1", Some(-9)), ("k2", None)])
+  must(m.get("k1") == Some(Some(-9)) && m.get("k2") == Some(None), "map of packed option")
+  let recs : Array[PackedRec] = [PackedRec::{ oi: Some(-3), r: Err(CryptoErr::BadKey) }, PackedRec::{ oi: None, r: Ok(99) }]
+  must(recs[0].oi == Some(-3) && recs[0].r == Err(CryptoErr::BadKey), "val struct flat array 0")
+  must(recs[1].oi == None && recs[1].r == Ok(99), "val struct flat array 1")
+
+  let mut acc = 0
+  let mut i = 0
+  while i < 10000 {
+    match crypto_step(i, acc) {
+      Ok(v) => acc = (acc + v) & 0x7fffffff
+      Err(_) => acc = acc - 1
+    }
+    match crypto_unit_step(i) {
+      Ok(()) => acc = acc + 1
+      Err(_) => acc = acc - 1
+    }
+    i = i + 1
+  }
+  io_println(w, "P1D1_OK acc=" + acc.to_string())
+  0
+}
+EOF
+
+OUT_DEV=$("$PIONC" run "$TMP/p1d1_e2e.pion")
+OUT_REL=$("$PIONC" run --release "$TMP/p1d1_e2e.pion")
+[ "$OUT_DEV" = "P1D1_OK acc=164554544" ] || { echo "FAIL dev: $OUT_DEV"; exit 1; }
+[ "$OUT_REL" = "P1D1_OK acc=164554544" ] || { echo "FAIL rel: $OUT_REL"; exit 1; }
+
+if command -v node >/dev/null 2>&1; then
+  OUT_WASM=$("$PIONC" run --target wasm32 "$TMP/p1d1_e2e.pion")
+  [ "$OUT_WASM" = "P1D1_OK acc=164554544" ] || { echo "FAIL wasm: $OUT_WASM"; exit 1; }
+fi
+
+cat > "$TMP/p1d1_zero_alloc.pion" <<'EOF'
+pub enum CryptoErr {
+  BadKey
+  BadNonce
+  BadTag
+}
+
+pub fn crypto_step(i : Int, acc : Int) -> Result[Int, CryptoErr] {
+  let a = black_box(i)
+  let b = a ^ 0x5a5a5a5a
+  let c = (b + acc) & 0x7fffffff
+  let d = (c * 3) ^ (a >> 1)
+  let e = d + (acc ^ 17)
+  if a < 0 { return Err(CryptoErr::BadKey) }
+  if a == 999999 { return Err(CryptoErr::BadNonce) }
+  if a == 888888 { return Err(CryptoErr::BadTag) }
+  Ok(e & 0x7fff)
+}
+
+pub fn opt_step(i : Int) -> Option[Int] {
+  let a = black_box(i)
+  let b = (a * 7) ^ 0x1234
+  let c = b + (a >> 2)
+  if (c & 7) == 0 { None } else { Some(c) }
+}
+
+bench "packed_20k_zero_alloc" {
+  let mut acc = 0
+  let mut i = 0
+  while i < 10000 {
+    match crypto_step(i, acc) {
+      Ok(v) => acc = (acc + v) & 0x7fffffff
+      Err(_) => acc = acc - 1
+    }
+    match opt_step(i) {
+      Some(v) => acc = (acc + v) & 0x7fffffff
+      None => acc = acc + 1
+    }
+    i = i + 1
+  }
+  let _ = black_box(acc)
+}
+EOF
+
+(cd "$ROOT_DIR" && env -u PION_RT_LIB "$PIONC" bench --profile=alloc --iters 1 --samples 1 --profile-out "$TMP/zero_alloc.prof.json" "$TMP/p1d1_zero_alloc.pion" >/dev/null)
+python3 - "$TMP/zero_alloc.prof.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["managed"]["alloc_count"] == 0, f"expected 0 managed allocs, got {d['managed']}"
+assert d["backing"]["alloc_count"] == 0, f"expected 0 backing allocs, got {d['backing']}"
+assert d["rc"]["inc"] == 0 and d["rc"]["dec"] == 0 and d["rc"]["destroy"] == 0, f"expected 0 rc, got {d['rc']}"
+PY
+
+echo "PASS: p1d1_packed_opt_res (dev/release/wasm32 + 0 allocs / 0 RC)"
