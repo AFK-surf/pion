@@ -397,6 +397,7 @@ static void test_string_and_strbuf(void) {
 
         void *sbi = pion_strbuf_new(32);
         pion_strbuf_push_str(sbi, a);
+        pion_rc_freeze(sbi);
         pion_rc_immortalize(sbi);
         char *imm_ptr = ((PionStrBuf *)sbi)->data;
         void *tk_imm = pion_strbuf_take_bytes(sbi);
@@ -6064,6 +6065,316 @@ static void test_w4_slab_raw_realloc_tiers(void) {
     printf("[PASS] w4_slab_raw_realloc_tiers (StringBuilder + Array across slab/med/large, ST + frozen MT)\n");
 }
 
+typedef struct {
+    void **root;
+    void *arr;
+    void *map;
+    void *sb;
+    void *prefrozen;
+    void *k1;
+    void *leak_arr;
+    void *leak_map;
+    void *leak_k;
+    void *deep_root;
+    void *deep_leaf;
+    void **mut_a;
+    void *mut_b;
+    void **clo_root;
+    void *clo_cap;
+} StDeferredMtArg;
+
+static StDeferredMtArg g_st_deferred_arg;
+static void *g_st_deferred_s_arr = NULL;
+static void *g_st_deferred_s_map = NULL;
+static void *g_st_deferred_new_slot = NULL;
+static _Atomic int g_st_deferred_drops = 0;
+
+static void st_deferred_cnt_drop(void *o) {
+    (void)o;
+    atomic_fetch_add_explicit(&g_st_deferred_drops, 1, memory_order_relaxed);
+}
+static const PionTypeOps g_st_deferred_cnt_ops = { st_deferred_cnt_drop, NULL };
+
+static void st_deferred_clo_drop(void *o) {
+    void **slots = (void **)o;
+    if (slots[2]) pion_rc_dec(slots[2]);
+}
+static void st_deferred_clo_freeze(void *o) {
+    void **slots = (void **)o;
+    if (slots[2]) pion_rc_freeze(slots[2]);
+}
+
+static void st_deferred_mt_worker(void *arg) {
+    (void)arg;
+    StDeferredMtArg *a = &g_st_deferred_arg;
+    /* All ST deferred roots must be FROZEN | IMMORTAL with DEFERRED_IMM cleared,
+     * while ST-populated children must be FROZEN (NOT IMMORTAL) so they stay reclaimable. */
+    assert(test_clo_hdr(a->root)->owner_tid == 0u);
+    assert((test_clo_hdr(a->root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->root)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->arr)->owner_tid == 0u);
+    assert((test_clo_hdr(a->arr)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(a->arr)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(test_clo_hdr(a->map)->owner_tid == 0u);
+    assert((test_clo_hdr(a->map)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(a->map)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(test_clo_hdr(a->sb)->owner_tid == 0u);
+    assert((test_clo_hdr(a->sb)->flags & PION_FLAG_IMMORTAL) != 0u);
+    assert(test_clo_hdr(a->prefrozen)->owner_tid == 0u);
+    assert((test_clo_hdr(a->prefrozen)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->prefrozen)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+
+    /* Deep 60k-level chain, mutually-referencing roots, and ST closure root. */
+    assert(test_clo_hdr(a->deep_root)->owner_tid == 0u);
+    assert((test_clo_hdr(a->deep_root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->deep_root)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->deep_leaf)->owner_tid == 0u);
+    assert((test_clo_hdr(a->deep_leaf)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(a->deep_leaf)->flags & PION_FLAG_IMMORTAL) == 0u);
+    assert(test_clo_hdr(a->mut_a)->owner_tid == 0u);
+    assert((test_clo_hdr(a->mut_a)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->mut_a)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->mut_b)->owner_tid == 0u);
+    assert((test_clo_hdr(a->mut_b)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->mut_b)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->clo_root)->owner_tid == 0u);
+    assert((test_clo_hdr(a->clo_root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) ==
+           (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL));
+    assert((test_clo_hdr(a->clo_root)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert(test_clo_hdr(a->clo_cap)->owner_tid == 0u);
+    assert((test_clo_hdr(a->clo_cap)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(a->clo_cap)->flags & PION_FLAG_IMMORTAL) == 0u);
+
+    void *s_arr = (void *)(uintptr_t)pion_arr_get(a->arr, 0);
+    assert(test_clo_hdr(s_arr)->owner_tid == 0u);
+    assert((test_clo_hdr(s_arr)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(s_arr)->flags & PION_FLAG_IMMORTAL) == 0u);
+    int64_t mv = 0;
+    assert(pion_map_try_get(a->map, a->k1, &mv) == 1);
+    void *s_map = (void *)(uintptr_t)mv;
+    assert(test_clo_hdr(s_map)->owner_tid == 0u);
+    assert((test_clo_hdr(s_map)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(s_map)->flags & PION_FLAG_IMMORTAL) == 0u);
+    void *s_slot = a->root[2];
+    assert(test_clo_hdr(s_slot)->owner_tid == 0u);
+    assert((test_clo_hdr(s_slot)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(s_slot)->flags & PION_FLAG_IMMORTAL) == 0u);
+
+    for (int i = 0; i < 2000; i++) {
+        pion_rc_inc(s_arr);
+        pion_rc_inc(s_map);
+        pion_rc_inc(s_slot);
+        pion_rc_inc(a->clo_cap);
+        pion_rc_dec(a->clo_cap);
+        pion_rc_dec(s_slot);
+        pion_rc_dec(s_map);
+        pion_rc_dec(s_arr);
+    }
+}
+
+static void test_st_deferred_immortal_setup(void) {
+    assert(pion_mt_flag == 0u);
+    atomic_store_explicit(&g_st_deferred_drops, 0, memory_order_relaxed);
+
+    /* 1. Mutable global-like DROP_MASK struct holding Array, Map, and a String slot. */
+    void *arr = pion_arr_new(4, 1);
+    void *map = pion_map_new(1);
+    void *init_slot = pion_str_from_cstr("init_slot", 9);
+    void **root = (void **)pion_alloc_uninit(
+        24, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK), (PionDropFn)(uintptr_t)7u);
+    root[0] = arr;
+    root[1] = map;
+    root[2] = init_slot;
+
+    pion_rc_immortalize(root);
+    /* Idempotent second call in ST mode must not corrupt flags or duplicate root. */
+    pion_rc_immortalize(root);
+    assert(test_clo_hdr(root)->owner_tid == 1u);
+    assert(test_clo_hdr(root)->local_rc == 0x40000000u);
+    assert((test_clo_hdr(root)->flags & PION_FLAG_DEFERRED_IMM) != 0u);
+    assert((test_clo_hdr(root)->flags & (PION_FLAG_FROZEN | PION_FLAG_IMMORTAL)) == 0u);
+    /* Children stay thread-owned (no ST freeze contagion). */
+    assert(test_clo_hdr(arr)->owner_tid == 1u);
+    assert(test_clo_hdr(map)->owner_tid == 1u);
+    assert(test_clo_hdr(init_slot)->owner_tid == 1u);
+
+    /* 2. Storing new objects into the ST deferred-immortal root must NOT freeze them. */
+    void *s_arr = pion_str_from_cstr("st_arr_elem", 11);
+    pion_arr_push(arr, (int64_t)(uintptr_t)s_arr);
+    pion_rc_dec(s_arr);
+    assert(test_clo_hdr(s_arr)->owner_tid == 1u);
+    assert((test_clo_hdr(s_arr)->flags & PION_FLAG_FROZEN) == 0u);
+
+    void *k1 = pion_str_from_cstr("k1", 2);
+    void *s_map = pion_str_from_cstr("st_map_val", 10);
+    pion_map_set(map, k1, (int64_t)(uintptr_t)s_map);
+    pion_rc_dec(s_map);
+    assert(test_clo_hdr(k1)->owner_tid == 1u);
+    assert(test_clo_hdr(s_map)->owner_tid == 1u);
+
+    void *new_slot = pion_str_from_cstr("new_slot", 8);
+    root[2] = new_slot;
+    pion_rc_dec(init_slot);
+    assert(test_clo_hdr(new_slot)->owner_tid == 1u);
+
+    /* 3. ST deferred-immortal StringBuilder: take_bytes must still copy, never steal. */
+    void *sb = pion_strbuf_new(32);
+    pion_strbuf_push_str(sb, k1);
+    pion_rc_immortalize(sb);
+    assert(test_clo_hdr(sb)->owner_tid == 1u);
+    char *sb_orig_buf = ((PionStrBuf *)sb)->data;
+    void *tk = pion_strbuf_take_bytes(sb);
+    assert(pion_bytes_len(tk) == 2);
+    assert(((PionBytes *)tk)->data != (uint8_t *)sb_orig_buf);
+    assert(((PionStrBuf *)sb)->len == 0);
+    pion_rc_dec(tk);
+
+    /* 4. Explicit pion_rc_freeze on a deferred root in ST mode clears DEFERRED_IMM
+     *    and freezes immediately; pion_enter_mt() later upgrades it to IMMORTAL. */
+    void *prefrozen = pion_str_from_cstr("prefrozen", 9);
+    pion_rc_immortalize(prefrozen);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_DEFERRED_IMM) != 0u);
+    pion_rc_freeze(prefrozen);
+    assert(test_clo_hdr(prefrozen)->owner_tid == 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_FROZEN) != 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_DEFERRED_IMM) == 0u);
+    assert((test_clo_hdr(prefrozen)->flags & PION_FLAG_IMMORTAL) == 0u);
+
+    /* 5. Reclaimability regression: objects stored into deferred global Array/Map
+     *    during ST must NOT become IMMORTAL at pion_enter_mt() and must drop on removal. */
+    void *leak_arr = pion_arr_new(4, 1);
+    pion_rc_immortalize(leak_arr);
+    void *leak_map = pion_map_new(1);
+    pion_rc_immortalize(leak_map);
+    for (int i = 0; i < 1000; i++) {
+        void *n = pion_alloc(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+                             (PionDropFn)(const void *)&g_st_deferred_cnt_ops);
+        pion_arr_push(leak_arr, (int64_t)(uintptr_t)n);
+        pion_rc_dec(n);
+    }
+    void *leak_k = pion_str_from_cstr("leak_k", 6);
+    void *leak_v = pion_alloc(16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+                              (PionDropFn)(const void *)&g_st_deferred_cnt_ops);
+    pion_map_set(leak_map, leak_k, (int64_t)(uintptr_t)leak_v);
+    pion_rc_dec(leak_v);
+
+    /* 6. Deep 60k-level nested Array deferred root + mutually-referencing roots A <-> B
+     *    + ST deferred legacy CLO_FREEZE closure root -> all materialized at pion_enter_mt(). */
+    void *deep_cur = NULL;
+    void *deep_leaf = NULL;
+    for (int i = 0; i < 60000; i++) {
+        void *a = pion_arr_new(1, 1);
+        if (deep_cur) {
+            pion_arr_push(a, (int64_t)(uintptr_t)deep_cur);
+            pion_rc_dec(deep_cur);
+        } else {
+            deep_leaf = a;
+        }
+        deep_cur = a;
+    }
+    pion_rc_immortalize(deep_cur);
+
+    void *mut_b = pion_arr_new(1, 1);
+    void **mut_a = (void **)pion_alloc(
+        16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK), (PionDropFn)(uintptr_t)1u);
+    pion_rc_inc(mut_b);
+    mut_a[0] = mut_b;
+    pion_arr_push(mut_b, (int64_t)(uintptr_t)mut_a);
+    pion_rc_immortalize(mut_a);
+    pion_rc_immortalize(mut_b);
+
+    void *clo_cap = pion_str_from_cstr("st_clo_cap", 10);
+    void **clo_root = (void **)pion_alloc(24, PION_TAG_CLOSURE, st_deferred_clo_drop);
+    test_clo_hdr(clo_root)->flags |= PION_FLAG_CLO_FREEZE;
+    clo_root[0] = NULL;
+    clo_root[1] = (void *)(uintptr_t)st_deferred_clo_freeze;
+    clo_root[2] = clo_cap;
+    pion_rc_immortalize(clo_root);
+    assert(test_clo_hdr(clo_cap)->owner_tid == 1u);
+
+    g_st_deferred_arg.root = root;
+    g_st_deferred_arg.arr = arr;
+    g_st_deferred_arg.map = map;
+    g_st_deferred_arg.sb = sb;
+    g_st_deferred_arg.prefrozen = prefrozen;
+    g_st_deferred_arg.k1 = k1;
+    g_st_deferred_arg.leak_arr = leak_arr;
+    g_st_deferred_arg.leak_map = leak_map;
+    g_st_deferred_arg.leak_k = leak_k;
+    g_st_deferred_arg.deep_root = deep_cur;
+    g_st_deferred_arg.deep_leaf = deep_leaf;
+    g_st_deferred_arg.mut_a = mut_a;
+    g_st_deferred_arg.mut_b = mut_b;
+    g_st_deferred_arg.clo_root = clo_root;
+    g_st_deferred_arg.clo_cap = clo_cap;
+    g_st_deferred_s_arr = s_arr;
+    g_st_deferred_s_map = s_map;
+    g_st_deferred_new_slot = new_slot;
+}
+
+static void test_st_deferred_immortal_verify_mt(void) {
+    /* 7. After pion_enter_mt(), all deferred roots and their ST-populated subgraphs
+     *    must already be frozen before spawning any worker thread; redundant
+     *    pion_enter_mt() calls must be atomic no-ops. */
+    assert(pion_mt_flag == 1u);
+    pion_enter_mt();
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, st_deferred_mt_worker, NULL);
+    for (int i = 0; i < 2000; i++) {
+        pion_rc_inc(g_st_deferred_s_arr);
+        pion_rc_inc(g_st_deferred_s_map);
+        pion_rc_inc(g_st_deferred_new_slot);
+        pion_rc_inc(g_st_deferred_arg.clo_cap);
+        pion_rc_dec(g_st_deferred_arg.clo_cap);
+        pion_rc_dec(g_st_deferred_new_slot);
+        pion_rc_dec(g_st_deferred_s_map);
+        pion_rc_dec(g_st_deferred_s_arr);
+    }
+    pion_scope_end(sc);
+
+    /* 8. Verify ST-populated entries in deferred global Array/Map are reclaimed on removal. */
+    for (int i = 0; i < 1000; i++) {
+        int64_t x = pion_arr_pop(g_st_deferred_arg.leak_arr);
+        pion_rc_dec((void *)(uintptr_t)x);
+    }
+    pion_map_remove(g_st_deferred_arg.leak_map, g_st_deferred_arg.leak_k);
+    assert(atomic_load_explicit(&g_st_deferred_drops, memory_order_relaxed) == 1001);
+
+    /* Tear down test-only immortal roots cleanly for LSan/ASan hygiene (children
+     * are already non-immortal and drop naturally when their roots are released). */
+    pion_rc_dec(g_st_deferred_arg.k1);
+    pion_rc_dec(g_st_deferred_arg.leak_k);
+    /* Break mut_a <-> mut_b cycle before tearing down both roots. */
+    pion_arr_clear(g_st_deferred_arg.mut_b);
+    g_st_deferred_arg.mut_a[0] = NULL;
+    void *imm_objs[9] = {
+        g_st_deferred_arg.root,
+        g_st_deferred_arg.sb,
+        g_st_deferred_arg.prefrozen,
+        g_st_deferred_arg.leak_arr,
+        g_st_deferred_arg.leak_map,
+        g_st_deferred_arg.deep_root,
+        g_st_deferred_arg.mut_a,
+        g_st_deferred_arg.mut_b,
+        g_st_deferred_arg.clo_root,
+    };
+    for (int i = 0; i < 9; i++) {
+        PionHeader *h = test_clo_hdr(imm_objs[i]);
+        h->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+        atomic_store_explicit(&h->shared_rc, 1u, memory_order_relaxed);
+    }
+    for (int i = 0; i < 9; i++) {
+        pion_rc_dec(imm_objs[i]);
+    }
+
+    printf("[PASS] st_deferred_immortal_to_mt (ST zero-freeze contagion + reclaimable MT handoff + 60k deep/cycle/closure)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -6113,10 +6424,12 @@ int main(int argc, char **argv) {
     test_p71c_hashdos_bit63_noncollision();
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
+
+    test_st_deferred_immortal_setup();
+    test_st_frozen_slab_recycle();
+    test_st_deferred_immortal_verify_mt();
     test_closure_freeze_and_immortalize();
     test_deep_freeze_and_immortalize();
-
-    test_st_frozen_slab_recycle();
     test_mt_shared_rc();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();

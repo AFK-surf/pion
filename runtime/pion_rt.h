@@ -42,6 +42,7 @@ typedef enum PionTag {
 #define PION_FLAG_IMMORTAL    ((uint16_t)2u)
 #define PION_FLAG_SLAB        ((uint16_t)4u)
 #define PION_FLAG_DEEP_FROZEN ((uint16_t)8u)
+#define PION_FLAG_DEFERRED_IMM ((uint16_t)8u) /* while owner_tid != 0: ST immortal root deferred until pion_enter_mt() */
 #define PION_FLAG_SLAB_CLS_SHIFT 4u
 #define PION_FLAG_SLAB_CLS_MASK  ((uint16_t)0xFu)
 #define PION_FLAG_DROP_MASK   ((uint16_t)0x1000u) /* hdr->drop_fn is a 64-bit RC slot bitmask */
@@ -54,7 +55,7 @@ typedef struct PionHeader {
     uint32_t local_rc;          /* Non-atomic RC used while owner_tid == current_tid */
     pion_atomic_u32 shared_rc;  /* Atomic RC used once owner_tid == 0 (or cross-thread dec) */
     uint16_t type_tag;          /* PionTag */
-    uint16_t flags;             /* bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: slab cls, bit 12: DROP_MASK, bit 13: DROP_OPS, bit 14: CLO_FREEZE, bit 15: NAMED_FN */
+    uint16_t flags;             /* bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN (owner_tid==0) / DEFERRED_IMM (owner_tid!=0), bits 4..7: slab cls, bit 12: DROP_MASK, bit 13: DROP_OPS, bit 14: CLO_FREEZE, bit 15: NAMED_FN */
     PionDropFn drop_fn;         /* Nullable destructor for releasing child pointers */
 } PionHeader;                   /* Total: 24 bytes (clean 8-byte alignment on arm64/x64) */
 
