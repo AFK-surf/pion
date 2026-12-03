@@ -1,9 +1,38 @@
 #include "all.h"
 
 /*
- * Direct 64-bit ARM64 Mach-O relocatable object (.o) emitter for arm64_apple.
- * Self-contained Mach-O definitions (compiles cleanly on macOS and Linux).
+ * Direct 64-bit ARM64 object emitter:
+ * - Mach-O (.o) for arm64_apple
+ * - PE/COFF (.obj, incl. ARM64 .pdata/.xdata SEH and BIGOBJ >65,279 sections) for arm64_win
+ * Self-contained binary format definitions (compiles cleanly on macOS, Linux, and Windows).
  */
+
+/* ---- PE/COFF ARM64 constants ---- */
+
+#define IMAGE_FILE_MACHINE_ARM64         0xaa64u
+#define IMAGE_SCN_CNT_CODE               0x00000020u
+#define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u
+#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
+#define IMAGE_SCN_LNK_COMDAT             0x00001000u
+#define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000u
+#define IMAGE_SCN_MEM_EXECUTE            0x20000000u
+#define IMAGE_SCN_MEM_READ               0x40000000u
+#define IMAGE_SCN_MEM_WRITE              0x80000000u
+
+#define IMAGE_SYM_CLASS_EXTERNAL         2u
+#define IMAGE_SYM_CLASS_STATIC           3u
+
+#define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
+#define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
+
+#define IMAGE_REL_ARM64_ADDR32           1u
+#define IMAGE_REL_ARM64_ADDR32NB         2u
+#define IMAGE_REL_ARM64_BRANCH26         3u
+#define IMAGE_REL_ARM64_PAGEBASE_REL21   4u
+#define IMAGE_REL_ARM64_PAGEOFFSET_12A   6u
+#define IMAGE_REL_ARM64_ADDR64           14u
+
+#define COFF_MAX_STD_SECTIONS            65279u
 
 /* ---- Mach-O 64-bit constants & wire structures ---- */
 
@@ -177,10 +206,16 @@ typedef struct {
 	size_t nrelocs;
 	size_t cap_relocs;
 	/* Layout fields filled in finish() */
-	int out_sect_num; /* 1-based Mach-O section index, 0 if skipped */
+	int out_sect_num; /* 1-based section index, 0 if skipped */
 	uint64_t vmaddr;
 	uint32_t fileoff;
 	uint32_t reloff;
+	/* COFF-only fields (zeroed in Mach-O) */
+	uint8_t coff_comdat_sel;   /* 0 = regular, 1 = NODUPLICATES, 5 = ASSOCIATIVE */
+	int coff_assoc_sec;        /* 0-based parent M.secs index when sel == 5 */
+	int coff_comdat_sym;       /* M.syms index of COMDAT symbol when sel == 1, else -1 */
+	uint32_t coff_sec_sym_out; /* output COFF symbol index of this section's STATIC symbol */
+	char *coff_name;           /* full COFF section name when > 16 chars (NULL -> sectname) */
 } Sec;
 
 typedef struct {
@@ -222,6 +257,11 @@ enum {
 typedef struct {
 	uint32_t macos_ver;
 	int layout_only;
+	int is_coff;
+	int cur_text_sec;     /* SEC_TEXT for Mach-O; per-fn COMDAT section for COFF */
+	int coff_rdata_sec;   /* shared non-COMDAT .rdata (FP literals / quoted syms) */
+	int coff_data_sec;    /* shared non-COMDAT .data (quoted syms) */
+	int coff_bss_sec;     /* shared non-COMDAT .bss (quoted syms) */
 	Sec *secs;
 	size_t nsecs;
 	size_t cap_secs;
@@ -357,6 +397,8 @@ add_sec(const char *seg, const char *sect, uint32_t flags, uint32_t align_log2, 
 	s->flags = flags;
 	s->align_log2 = align_log2;
 	s->is_zerofill = is_zf;
+	s->coff_comdat_sym = -1;
+	s->coff_assoc_sec = -1;
 	return (int)(M.nsecs++);
 }
 
@@ -542,13 +584,13 @@ freg(int r)
 static inline void
 emit_u32(uint32_t insn)
 {
-	buf_put_u32(&M.secs[SEC_TEXT].buf, insn);
+	buf_put_u32(&M.secs[M.cur_text_sec].buf, insn);
 }
 
 static inline uint32_t
 text_pos(void)
 {
-	return (uint32_t)M.secs[SEC_TEXT].buf.len;
+	return (uint32_t)M.secs[M.cur_text_sec].buf.len;
 }
 
 /* ARM64 condition codes */
@@ -757,6 +799,11 @@ static void enc_ldp_post(uint32_t rt, uint32_t rt2, uint32_t rn, int64_t off)
 /* ---- Function emission state ---- */
 
 typedef struct {
+	uint8_t bytes[4];
+	uint8_t len;
+} UnwOp;
+
+typedef struct {
 	Fn *fn;
 	uint64_t frame;
 	uint padding;
@@ -767,6 +814,15 @@ typedef struct {
 	JtblFixup *jtfixups;
 	size_t njtfixups;
 	size_t cap_jtfixups;
+	/* ARM64 Windows SEH unwind recording (used only when M.is_coff && win_seh) */
+	UnwOp pro_ops[64];
+	int n_pro_ops;
+	UnwOp epi_ops[64];
+	int n_epi_ops;
+	int have_epi_ops;
+	uint32_t *epi_starts;
+	size_t n_epi_starts;
+	size_t cap_epi_starts;
 } ME;
 
 static void
@@ -806,8 +862,11 @@ me_slot(Ref r, ME *e)
 	int s = rsval(r);
 	if (s == -1)
 		return 16 + e->frame;
-	if (s < 0)
+	if (s < 0) {
+		if (e->fn->vararg && M.is_coff)
+			return 16 + e->frame + 64 - (uint64_t)(s + 2);
 		return 16 + e->frame - (uint64_t)(s + 2);
+	}
 	return 16 + e->padding + 4 * (uint64_t)s;
 }
 
@@ -825,6 +884,8 @@ me_framelayout(ME *e)
 	o += o & 1;
 	e->padding = (uint)(4 * (f - e->fn->slot));
 	e->frame = 4 * f + 8 * o;
+	if (M.is_coff)
+		e->padding += 8 * o;
 }
 
 static void
@@ -842,6 +903,47 @@ me_loadaddr(Con *c, int rd_r)
 	int64_t off = c->bits.i;
 	uint32_t pc;
 
+	if (M.is_coff) {
+		if (c->sym.type != SGlo)
+			die("extern/thread unsupported on arm64_win");
+		pc = text_pos();
+		emit_u32(0x90000000u | rd); /* adrp Xd, sym */
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, IMAGE_REL_ARM64_PAGEBASE_REL21);
+		pc = text_pos();
+		emit_u32(0x91000000u | (rd << 5) | rd); /* add Xd, Xd, :lo12:sym */
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, IMAGE_REL_ARM64_PAGEOFFSET_12A);
+		if (off == 0)
+			return;
+		uint64_t a = off < 0 ? -(uint64_t)off : (uint64_t)off;
+		if (a > 0xffffffULL) {
+			uint32_t tr = (rd == 17u) ? 16u : 17u;
+			uint64_t u = (uint64_t)off;
+			if (tr == 16u)
+				emit_u32(0x9e670000u | (16u << 5) | 31u); /* fmov d31, x16 */
+			enc_movz(1, tr, (uint16_t)(u & 0xffffu), 0);
+			for (int sh = 16; sh < 64; sh += 16)
+				if ((u >> sh) & 0xffffu)
+					enc_movk(1, tr, (uint16_t)((u >> sh) & 0xffffu), (uint32_t)(sh / 16));
+			emit_u32(0x8b000000u | (tr << 16) | (rd << 5) | rd); /* add Xd, Xd, Xt */
+			if (tr == 16u)
+				emit_u32(0x9e660000u | (31u << 5) | 16u); /* fmov x16, d31 */
+			return;
+		}
+		if (a >> 12) {
+			if (off < 0)
+				enc_sub_imm(1, rd, rd, a & ~0xfffULL);
+			else
+				enc_add_imm(1, rd, rd, a & ~0xfffULL);
+		}
+		if (a & 0xfffULL) {
+			if (off < 0)
+				enc_sub_imm(1, rd, rd, a & 0xfffULL);
+			else
+				enc_add_imm(1, rd, rd, a & 0xfffULL);
+		}
+		return;
+	}
+
 	if (off != 0) {
 		if (off < -(1LL << 23) || off >= (1LL << 23))
 			die("macho: symbol addend out of 24-bit range: %" PRIi64, off);
@@ -854,37 +956,37 @@ me_loadaddr(Con *c, int rd_r)
 		pc = text_pos();
 		emit_u32(0x90000000u | rd); /* adrp Xd, sym@page */
 		if (off != 0)
-			sec_add_reloc(SEC_TEXT, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_PAGE21);
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_PAGE21);
 
 		pc = text_pos();
 		emit_u32(0x91000000u | (rd << 5) | rd); /* add Xd, Xd, sym@pageoff */
 		if (off != 0)
-			sec_add_reloc(SEC_TEXT, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_PAGEOFF12);
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_PAGEOFF12);
 		break;
 	case SExtThr:
 	case SThr:
 		pc = text_pos();
 		emit_u32(0x90000000u | rd); /* adrp Xd, sym@tlvppage */
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_TLVP_LOAD_PAGE21);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_TLVP_LOAD_PAGE21);
 
 		pc = text_pos();
 		emit_u32(0xf9400000u | (rd << 5) | rd); /* ldr Xd, [Xd, sym@tlvppageoff] */
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_TLVP_LOAD_PAGEOFF12);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_TLVP_LOAD_PAGEOFF12);
 		break;
 	case SExt:
 		pc = text_pos();
 		emit_u32(0x90000000u | rd); /* adrp Xd, sym@gotpage */
 		if (off != 0)
-			sec_add_reloc(SEC_TEXT, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_GOT_LOAD_PAGE21);
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_GOT_LOAD_PAGE21);
 
 		pc = text_pos();
 		emit_u32(0xf9400000u | (rd << 5) | rd); /* ldr Xd, [Xd, sym@gotpageoff] */
 		if (off != 0)
-			sec_add_reloc(SEC_TEXT, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
-		sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_GOT_LOAD_PAGEOFF12);
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, (uint32_t)off & 0x00ffffffu, 0, 2, 0, ARM64_RELOC_ADDEND);
+		sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 0, 2, 1, ARM64_RELOC_GOT_LOAD_PAGEOFF12);
 		break;
 	}
 }
@@ -1466,12 +1568,26 @@ me_emitins(Ins *i, ME *e)
 			uint32_t sym = sym_ref_qbe(str(c->sym.id), "");
 			uint32_t pc = text_pos();
 			emit_u32(0x94000000u); /* bl sym */
-			sec_add_reloc(SEC_TEXT, (int32_t)pc, sym, 1, 2, 1, ARM64_RELOC_BRANCH26);
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1,
+				M.is_coff ? IMAGE_REL_ARM64_BRANCH26 : ARM64_RELOC_BRANCH26);
 		}
 		break;
 
 	case Osalloc:
-		enc_sub_reg(1, SP, SP, i->arg[0].val);
+		if (M.is_coff) {
+			/* Dynamic allocation on Windows: touch every 4 KB guard page
+			 * stepping sp down to sp - arg[0]. */
+			enc_sub_reg(1, IP1, SP, i->arg[0].val);     /* sub x17, sp, %0 */
+			enc_sub_imm(1, 31u, 31u, 4096u);            /* sub sp, sp, #1, lsl #12 */
+			emit_u32(0xeb3163ffu);                      /* cmp sp, x17 (UXTX #0) */
+			emit_u32(0x54000069u);                      /* b.ls +12 (3 insns) */
+			emit_u32(0xf94003ffu);                      /* ldr xzr, [sp] */
+			emit_u32(0x17fffffcu);                      /* b -16 (-4 insns) */
+			enc_mov_reg(1, SP, IP1);                    /* mov sp, x17 */
+			emit_u32(0xf94003ffu);                      /* ldr xzr, [sp] */
+		} else {
+			enc_sub_reg(1, SP, SP, i->arg[0].val);
+		}
 		if (!req(i->to, R))
 			enc_mov_reg(1, i->to.val, SP);
 		break;
@@ -1720,6 +1836,358 @@ me_condbr(ME *e, uint32_t base, uint32_t bid)
 	emit_u32(0x14000000u);
 }
 
+/* ---- ARM64 Windows prologue/epilogue & SEH unwind codes ---- */
+
+static void
+unw_push(UnwOp *arr, int *cnt, const uint8_t *b, uint8_t len)
+{
+	if (!arr)
+		return;
+	if (*cnt >= 64)
+		die("coff: too many ARM64 unwind codes in prologue/epilogue");
+	UnwOp *op = &arr[(*cnt)++];
+	for (uint8_t k = 0; k < len; k++)
+		op->bytes[k] = b[k];
+	op->len = len;
+}
+
+static void
+unw_alloc(UnwOp *arr, int *cnt, uint64_t n)
+{
+	if (!arr)
+		return;
+	assert(n > 0 && (n & 15ULL) == 0);
+	uint64_t s = n >> 4;
+	if (s < 32ULL) {
+		uint8_t b[1] = { (uint8_t)s };
+		unw_push(arr, cnt, b, 1);
+	} else if (s < 2048ULL) {
+		uint8_t b[2] = { (uint8_t)(0xc0u | (s >> 8)), (uint8_t)(s & 0xffu) };
+		unw_push(arr, cnt, b, 2);
+	} else if (s < 0x1000000ULL) {
+		uint8_t b[4] = {
+			0xe0u,
+			(uint8_t)((s >> 16) & 0xffu),
+			(uint8_t)((s >> 8) & 0xffu),
+			(uint8_t)(s & 0xffu)
+		};
+		unw_push(arr, cnt, b, 4);
+	} else {
+		die("coff: stack allocation %" PRIu64 " exceeds ARM64 SEH limit", n);
+	}
+}
+
+static void
+unw_save_fplr_x(UnwOp *arr, int *cnt, uint64_t off)
+{
+	if (!arr)
+		return;
+	assert(off >= 8 && off <= 512 && (off & 7ULL) == 0);
+	uint8_t b[1] = { (uint8_t)(0x80u | ((off / 8u) - 1u)) };
+	unw_push(arr, cnt, b, 1);
+}
+
+static void
+unw_save_regp(UnwOp *arr, int *cnt, uint32_t xreg, uint64_t off)
+{
+	if (!arr)
+		return;
+	assert(xreg >= 19 && xreg <= 28 && (off & 7ULL) == 0 && (off / 8u) <= 63u);
+	uint16_t w = (uint16_t)(0xc800u | ((xreg - 19u) << 6) | (off / 8u));
+	uint8_t b[2] = { (uint8_t)(w >> 8), (uint8_t)(w & 0xffu) };
+	unw_push(arr, cnt, b, 2);
+}
+
+static void
+unw_save_reg(UnwOp *arr, int *cnt, uint32_t xreg, uint64_t off)
+{
+	if (!arr)
+		return;
+	assert(xreg >= 19 && xreg <= 28 && (off & 7ULL) == 0 && (off / 8u) <= 63u);
+	uint16_t w = (uint16_t)(0xd000u | ((xreg - 19u) << 6) | (off / 8u));
+	uint8_t b[2] = { (uint8_t)(w >> 8), (uint8_t)(w & 0xffu) };
+	unw_push(arr, cnt, b, 2);
+}
+
+static void
+unw_save_fregp(UnwOp *arr, int *cnt, uint32_t dreg, uint64_t off)
+{
+	if (!arr)
+		return;
+	assert(dreg >= 8 && dreg <= 15 && (off & 7ULL) == 0 && (off / 8u) <= 63u);
+	uint16_t w = (uint16_t)(0xd800u | ((dreg - 8u) << 6) | (off / 8u));
+	uint8_t b[2] = { (uint8_t)(w >> 8), (uint8_t)(w & 0xffu) };
+	unw_push(arr, cnt, b, 2);
+}
+
+static void
+unw_save_freg(UnwOp *arr, int *cnt, uint32_t dreg, uint64_t off)
+{
+	if (!arr)
+		return;
+	assert(dreg >= 8 && dreg <= 15 && (off & 7ULL) == 0 && (off / 8u) <= 63u);
+	uint16_t w = (uint16_t)(0xdc00u | ((dreg - 8u) << 6) | (off / 8u));
+	uint8_t b[2] = { (uint8_t)(w >> 8), (uint8_t)(w & 0xffu) };
+	unw_push(arr, cnt, b, 2);
+}
+
+static void
+unw_set_fp(UnwOp *arr, int *cnt)
+{
+	uint8_t b[1] = { 0xe1u };
+	unw_push(arr, cnt, b, 1);
+}
+
+static void
+unw_nop(UnwOp *arr, int *cnt)
+{
+	uint8_t b[1] = { 0xe3u };
+	unw_push(arr, cnt, b, 1);
+}
+
+static void
+me_winmovx16(uint64_t n, UnwOp *uarr, int *ucnt)
+{
+	enc_movz(1, 16u, (uint16_t)(n & 0xffffu), 0);
+	unw_nop(uarr, ucnt);
+	if (n >> 16) {
+		enc_movk(1, 16u, (uint16_t)((n >> 16) & 0xffffu), 1);
+		unw_nop(uarr, ucnt);
+	}
+	if (n >> 32)
+		die("arm64_win: stack frame too large");
+}
+
+static void
+me_winspadj(int is_add, uint64_t n, UnwOp *uarr, int *ucnt)
+{
+	if (n == 0)
+		return;
+	if (n <= 0xffffffULL) {
+		if (n >> 12) {
+			if (is_add)
+				enc_add_imm(1, 31u, 31u, n & ~0xfffULL);
+			else
+				enc_sub_imm(1, 31u, 31u, n & ~0xfffULL);
+			unw_alloc(uarr, ucnt, n & ~0xfffULL);
+		}
+		if (n & 0xfffULL) {
+			if (is_add)
+				enc_add_imm(1, 31u, 31u, n & 0xfffULL);
+			else
+				enc_sub_imm(1, 31u, 31u, n & 0xfffULL);
+			unw_alloc(uarr, ucnt, n & 0xfffULL);
+		}
+		return;
+	}
+	me_winmovx16(n, uarr, ucnt);
+	if (is_add)
+		enc_add_reg(1, SP, SP, IP0);
+	else
+		enc_sub_reg(1, SP, SP, IP0);
+	unw_alloc(uarr, ucnt, n);
+}
+
+static void
+me_winprobe(uint64_t n, UnwOp *uarr, int *ucnt)
+{
+	me_winmovx16(n, uarr, ucnt);
+	enc_sub_reg(1, IP0, SP, IP0);      /* sub x16, sp, x16 */
+	unw_nop(uarr, ucnt);
+	enc_mov_reg(1, IP1, SP);           /* mov x17, sp */
+	unw_nop(uarr, ucnt);
+	enc_sub_imm(1, 17u, 17u, 4096u);   /* sub x17, x17, #1, lsl #12 */
+	unw_nop(uarr, ucnt);
+	emit_u32(0xeb10023fu);             /* cmp x17, x16 */
+	unw_nop(uarr, ucnt);
+	emit_u32(0x54000069u);             /* b.ls +12 (3 insns) */
+	unw_nop(uarr, ucnt);
+	emit_u32(0xf940023fu);             /* ldr xzr, [x17] */
+	unw_nop(uarr, ucnt);
+	emit_u32(0x17fffffcu);             /* b -16 (-4 insns) */
+	unw_nop(uarr, ucnt);
+	emit_u32(0xf940021fu);             /* ldr xzr, [x16] */
+	unw_nop(uarr, ucnt);
+}
+
+static void
+me_wincsave(ME *e, int ld, UnwOp *uarr, int *ucnt)
+{
+	int saved[NCLR], nsaved = 0;
+	for (int *r = arm64_rclob; *r >= 0; r++)
+		if (e->fn->reg & BIT(*r))
+			saved[nsaved++] = *r;
+	for (int k = 0; k < nsaved; ) {
+		int r0 = saved[k];
+		int fp = r0 >= V0;
+		uint64_t off = 16 + 8 * (uint64_t)k;
+		int pair = k + 1 < nsaved && saved[k + 1] == r0 + 1
+			&& (saved[k + 1] >= V0) == fp;
+		if (pair) {
+			uint32_t imm7 = (uint32_t)(off / 8u) & 0x7fu;
+			if (fp) {
+				uint32_t d0 = freg(r0), d1 = freg(r0 + 1);
+				emit_u32((ld ? 0x6d400000u : 0x6d000000u) | (imm7 << 15) | (d1 << 10) | (31u << 5) | d0);
+				unw_save_fregp(uarr, ucnt, d0, off);
+			} else {
+				uint32_t x0 = greg(r0), x1 = greg(r0 + 1);
+				emit_u32((ld ? 0xa9400000u : 0xa9000000u) | (imm7 << 15) | (x1 << 10) | (31u << 5) | x0);
+				unw_save_regp(uarr, ucnt, x0, off);
+			}
+			k += 2;
+		} else {
+			uint32_t imm12 = (uint32_t)(off / 8u);
+			if (fp) {
+				uint32_t d0 = freg(r0);
+				emit_u32((ld ? 0xfd400000u : 0xfd000000u) | (imm12 << 10) | (31u << 5) | d0);
+				unw_save_freg(uarr, ucnt, d0, off);
+			} else {
+				uint32_t x0 = greg(r0);
+				emit_u32((ld ? 0xf9400000u : 0xf9000000u) | (imm12 << 10) | (31u << 5) | x0);
+				unw_save_reg(uarr, ucnt, x0, off);
+			}
+			k += 1;
+		}
+	}
+}
+
+static void
+me_winprologue(ME *e)
+{
+	uint64_t fs = e->frame + 16;
+	uint64_t n = fs + (e->fn->vararg ? 64 : 0);
+	UnwOp *uarr = win_seh ? e->pro_ops : 0;
+	int *ucnt = win_seh ? &e->n_pro_ops : 0;
+
+	if (n >= 4096)
+		me_winprobe(n, uarr, ucnt);
+	if (e->fn->vararg) {
+		enc_sub_imm(1, 31u, 31u, 64u);
+		unw_alloc(uarr, ucnt, 64u);
+	}
+	if (fs <= 504) {
+		enc_stp_pre(29, 30, 31, -(int64_t)fs);
+		unw_save_fplr_x(uarr, ucnt, fs);
+	} else {
+		me_winspadj(0, e->frame, uarr, ucnt);
+		enc_stp_pre(29, 30, 31, -16);
+		unw_save_fplr_x(uarr, ucnt, 16u);
+	}
+	me_wincsave(e, 0, uarr, ucnt);
+	enc_mov_reg(1, FP, SP);
+	unw_set_fp(uarr, ucnt);
+	if (e->fn->vararg) {
+		if (fs <= 4095) {
+			enc_add_imm(1, 16u, 29u, fs);
+		} else {
+			enc_movz(1, 16u, (uint16_t)(fs & 0xffffu), 0);
+			if (fs >> 16)
+				enc_movk(1, 16u, (uint16_t)((fs >> 16) & 0xffffu), 1);
+			emit_u32(0x8b1003b0u); /* add x16, x29, x16 */
+		}
+		for (uint32_t k = 0; k < 8; k += 2)
+			emit_u32(0xa9000000u | (k << 15) | ((k + 1u) << 10) | (16u << 5) | k);
+	}
+}
+
+static void
+me_winepilogue(ME *e)
+{
+	if (win_seh) {
+		if (e->n_epi_starts == e->cap_epi_starts) {
+			e->cap_epi_starts = e->cap_epi_starts ? e->cap_epi_starts * 2 : 8;
+			e->epi_starts = realloc(e->epi_starts, e->cap_epi_starts * sizeof *e->epi_starts);
+			if (!e->epi_starts)
+				die("out of memory");
+		}
+		e->epi_starts[e->n_epi_starts++] = text_pos();
+	}
+	UnwOp *uarr = (win_seh && !e->have_epi_ops) ? e->epi_ops : 0;
+	int *ucnt = (win_seh && !e->have_epi_ops) ? &e->n_epi_ops : 0;
+	uint64_t fs = e->frame + 16;
+
+	if (e->fn->dynalloc) {
+		enc_mov_reg(1, SP, FP);
+		unw_set_fp(uarr, ucnt);
+	}
+	me_wincsave(e, 1, uarr, ucnt);
+	if (fs <= 504) {
+		enc_ldp_post(29, 30, 31, (int64_t)fs);
+		unw_save_fplr_x(uarr, ucnt, fs);
+	} else {
+		enc_ldp_post(29, 30, 31, 16);
+		unw_save_fplr_x(uarr, ucnt, 16u);
+		me_winspadj(1, e->frame, uarr, ucnt);
+	}
+	if (e->fn->vararg) {
+		enc_add_imm(1, 31u, 31u, 64u);
+		unw_alloc(uarr, ucnt, 64u);
+	}
+	if (win_seh)
+		e->have_epi_ops = 1;
+	emit_u32(0xd65f03c0u); /* ret */
+}
+
+static void
+coff_emit_fn_seh(ME *e, int text_sec)
+{
+	uint64_t fn_size = sec_size(&M.secs[text_sec]);
+	assert((fn_size & 3ULL) == 0);
+	uint32_t flen_w = (uint32_t)(fn_size / 4ULL);
+	if (flen_w > 0x3ffffu)
+		die("coff: function %s exceeds 1MB ARM64 .xdata FunctionLength limit", e->fn->name);
+
+	Buf codes = { 0 };
+	for (int k = e->n_pro_ops - 1; k >= 0; k--)
+		buf_put(&codes, e->pro_ops[k].bytes, e->pro_ops[k].len);
+	buf_put_u8(&codes, 0xe4u); /* end */
+
+	uint32_t ep_code_idx = 0;
+	if (e->n_epi_starts > 0) {
+		ep_code_idx = (uint32_t)codes.len;
+		if (ep_code_idx > 1023u)
+			die("coff: epilogue code index overflow in %s", e->fn->name);
+		for (int k = 0; k < e->n_epi_ops; k++)
+			buf_put(&codes, e->epi_ops[k].bytes, e->epi_ops[k].len);
+		buf_put_u8(&codes, 0xe4u); /* end */
+	}
+	while (codes.len & 3u)
+		buf_put_u8(&codes, 0xe3u); /* nop padding */
+
+	uint32_t ncw = (uint32_t)(codes.len / 4u);
+	uint32_t nep = (uint32_t)e->n_epi_starts;
+
+	uint32_t aux_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_LNK_COMDAT;
+	int xdata_sec = add_sec("", ".xdata", aux_flags, 2, 0);
+	M.secs[xdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+	M.secs[xdata_sec].coff_assoc_sec = text_sec;
+
+	if (nep <= 31u && ncw <= 31u) {
+		buf_put_u32(&M.secs[xdata_sec].buf, flen_w | (nep << 22) | (ncw << 27));
+	} else {
+		if (nep > 0xffffu || ncw > 0xffu)
+			die("coff: ARM64 .xdata metadata overflow in %s", e->fn->name);
+		buf_put_u32(&M.secs[xdata_sec].buf, flen_w);
+		buf_put_u32(&M.secs[xdata_sec].buf, (nep & 0xffffu) | ((ncw & 0xffu) << 16));
+	}
+	for (uint32_t k = 0; k < nep; k++) {
+		uint32_t estart_w = e->epi_starts[k] / 4u;
+		if (estart_w > 0x3ffffu)
+			die("coff: epilogue offset exceeds 1MB ARM64 .xdata limit in %s", e->fn->name);
+		buf_put_u32(&M.secs[xdata_sec].buf, estart_w | (ep_code_idx << 22));
+	}
+	buf_put(&M.secs[xdata_sec].buf, codes.data, codes.len);
+	free(codes.data);
+
+	int pdata_sec = add_sec("", ".pdata", aux_flags, 2, 0);
+	M.secs[pdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+	M.secs[pdata_sec].coff_assoc_sec = text_sec;
+	buf_put_u32(&M.secs[pdata_sec].buf, 0);
+	buf_put_u32(&M.secs[pdata_sec].buf, 0);
+	sec_add_reloc(pdata_sec, 0, (uint32_t)text_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
+	sec_add_reloc(pdata_sec, 4, (uint32_t)xdata_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
+}
+
 static int
 arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 {
@@ -1728,29 +2196,31 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	e.fn = fn;
 	e.far = far;
 
-	/* hint #34 (bti c) */
-	emit_u32(0xd503245fu);
 	me_framelayout(&e);
-
-	if (e.frame + 16 <= 512) {
-		enc_stp_pre(29, 30, 31, -(int64_t)(e.frame + 16));
-	} else if (e.frame <= 4095) {
-		enc_sub_imm(1, 31, 31, e.frame);
-		enc_stp_pre(29, 30, 31, -16);
-	} else if (e.frame <= 65535) {
-		enc_movz(1, 16, (uint16_t)e.frame, 0);
-		enc_sub_reg(1, SP, SP, IP0);
-		enc_stp_pre(29, 30, 31, -16);
+	if (M.is_coff) {
+		me_winprologue(&e);
 	} else {
-		enc_movz(1, 16, (uint16_t)(e.frame & 0xffffu), 0);
-		enc_movk(1, 16, (uint16_t)((e.frame >> 16) & 0xffffu), 1);
-		enc_sub_reg(1, SP, SP, IP0);
-		enc_stp_pre(29, 30, 31, -16);
-	}
-	enc_mov_reg(1, FP, SP);
+		/* hint #34 (bti c) */
+		emit_u32(0xd503245fu);
 
-	int s = (int)((e.frame - e.padding) / 4);
-	{
+		if (e.frame + 16 <= 512) {
+			enc_stp_pre(29, 30, 31, -(int64_t)(e.frame + 16));
+		} else if (e.frame <= 4095) {
+			enc_sub_imm(1, 31, 31, e.frame);
+			enc_stp_pre(29, 30, 31, -16);
+		} else if (e.frame <= 65535) {
+			enc_movz(1, 16, (uint16_t)e.frame, 0);
+			enc_sub_reg(1, SP, SP, IP0);
+			enc_stp_pre(29, 30, 31, -16);
+		} else {
+			enc_movz(1, 16, (uint16_t)(e.frame & 0xffffu), 0);
+			enc_movk(1, 16, (uint16_t)((e.frame >> 16) & 0xffffu), 1);
+			enc_sub_reg(1, SP, SP, IP0);
+			enc_stp_pre(29, 30, 31, -16);
+		}
+		enc_mov_reg(1, FP, SP);
+
+		int s = (int)((e.frame - e.padding) / 4);
 		int saved[NCLR], nsaved = 0;
 		for (int *r = arm64_rclob; *r >= 0; r++)
 			if (fn->reg & BIT(*r))
@@ -2041,6 +2511,10 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			emit_u32(0xd4207d00u); /* brk #1000 */
 			break;
 		case Jret0: {
+			if (M.is_coff) {
+				me_winepilogue(&e);
+				break;
+			}
 			int rs = (int)((e.frame - e.padding) / 4);
 			{
 				int saved[NCLR], nsaved = 0;
@@ -2184,6 +2658,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 					free(blk_off);
 					free(e.fixups);
 					free(e.jtfixups);
+					free(e.epi_starts);
 					return 1;
 				}
 			}
@@ -2191,7 +2666,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	}
 
 	/* Patch local branches */
-	uint8_t *code = M.secs[SEC_TEXT].buf.data;
+	uint8_t *code = M.secs[M.cur_text_sec].buf.data;
 	for (size_t k = 0; k < e.nfixups; k++) {
 		BrFixup *f = &e.fixups[k];
 		int64_t diff = ((int64_t)blk_off[f->target_bid] - (int64_t)f->pc_off) / 4;
@@ -2222,9 +2697,13 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		code[jf->entry_off + 3] = (uint8_t)((u >> 24) & 0xffu);
 	}
 
+	if (M.is_coff && win_seh)
+		coff_emit_fn_seh(&e, M.cur_text_sec);
+
 	free(blk_off);
 	free(e.fixups);
 	free(e.jtfixups);
+	free(e.epi_starts);
 	return 0;
 }
 
@@ -2237,6 +2716,8 @@ arm64_macho_needs_far(Fn *fn, uint64_t *gpr_out)
 	Sec scratch = {0};
 	assert(!M.secs);
 	M.layout_only = 1;
+	M.is_coff = 0;
+	M.cur_text_sec = 0;
 	M.secs = &scratch;
 	int far = arm64_macho_fn1(fn, 0, gpr_out);
 	M.secs = 0;
@@ -2248,6 +2729,7 @@ arm64_macho_needs_far(Fn *fn, uint64_t *gpr_out)
 void
 arm64_macho_fn(Fn *fn)
 {
+	M.cur_text_sec = SEC_TEXT;
 	sec_align(SEC_TEXT, 4);
 	sym_define(fn->name, "", SEC_TEXT, sec_size(&M.secs[SEC_TEXT]), fn->lnk.export);
 	size_t len0 = M.secs[SEC_TEXT].buf.len;
@@ -2259,6 +2741,32 @@ arm64_macho_fn(Fn *fn)
 		M.secs[SEC_TEXT].nrelocs = nrel0;
 		if (arm64_macho_fn1(fn, 1, gpr_out))
 			die("macho: conditional branch out of range after far retry in %s", fn->name);
+	}
+}
+
+void
+arm64_coff_fn(Fn *fn)
+{
+	uint32_t text_flags = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+	int is_comdat = (fn->name[0] != '"' && fn->name[0] != '\0');
+	int text_sec;
+	if (is_comdat) {
+		text_sec = add_sec("", ".text", text_flags | IMAGE_SCN_LNK_COMDAT, 2, 0);
+		M.secs[text_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+	} else {
+		text_sec = add_sec("", ".text", text_flags, 2, 0);
+	}
+	uint32_t sym = sym_define(fn->name, "", text_sec, 0, fn->lnk.export);
+	if (is_comdat)
+		M.secs[text_sec].coff_comdat_sym = (int)sym;
+
+	M.cur_text_sec = text_sec;
+	uint64_t *gpr_out = me_compute_gpr_out(fn);
+	if (arm64_macho_fn1(fn, 0, gpr_out)) {
+		M.secs[text_sec].buf.len = 0;
+		M.secs[text_sec].nrelocs = 0;
+		if (arm64_macho_fn1(fn, 1, gpr_out))
+			die("coff: conditional branch out of range after far retry in %s", fn->name);
 	}
 }
 
@@ -2363,8 +2871,99 @@ emit_ascii_str(Buf *b, const char *s)
 }
 
 static int
+coff_shared_sec(int *slot, const char *name, uint32_t flags, uint32_t align_log2, int is_zf)
+{
+	if (*slot < 0)
+		*slot = add_sec("", name, flags, align_log2, is_zf);
+	return *slot;
+}
+
+static int
+coff_resolve_custom_sec(const char *sec_str, const char *secf_str)
+{
+	(void)secf_str;
+	const char *p = sec_str;
+	size_t len = strlen(p);
+	if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
+		p++;
+		len -= 2;
+	}
+	char *nm = emalloc(len + 1);
+	memcpy(nm, p, len);
+	nm[len] = '\0';
+	for (size_t k = 0; k < M.nsecs; k++) {
+		if (M.secs[k].coff_comdat_sel != 0)
+			continue;
+		const char *cur = M.secs[k].coff_name ? M.secs[k].coff_name : M.secs[k].sectname;
+		if (strcmp(cur, nm) == 0) {
+			free(nm);
+			return (int)k;
+		}
+	}
+	uint32_t flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+	if (strncmp(nm, ".rdata", 6) != 0 && strncmp(nm, ".rodata", 7) != 0)
+		flags |= IMAGE_SCN_MEM_WRITE;
+	int idx = add_sec("", len <= 16 ? nm : "", flags, 0, 0);
+	if (len > 16)
+		M.secs[idx].coff_name = nm;
+	else
+		free(nm);
+	return idx;
+}
+
+static int
+coff_dat_open_sec(int default_sec)
+{
+	if (M.dat_lnk.thread)
+		die("coff: thread-local data unsupported on arm64_win");
+	uint32_t al = M.dat_lnk.align > 0 ? (uint32_t)M.dat_lnk.align : 1u;
+	uint32_t alg = log2_align(al);
+	int is_named = (M.dat_name[0] != '"' && M.dat_name[0] != '\0');
+	int is_rodata = M.dat_sec_str && !M.dat_secf_str &&
+		(strcmp(M.dat_sec_str, ".rodata") == 0 || strcmp(M.dat_sec_str, "\".rodata\"") == 0);
+	int sec_idx;
+
+	if (is_rodata) {
+		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+		if (is_named) {
+			sec_idx = add_sec("", ".rdata", fl | IMAGE_SCN_LNK_COMDAT, alg, 0);
+			M.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&M.coff_rdata_sec, ".rdata", fl, alg, 0);
+		}
+	} else if (M.dat_sec_str) {
+		sec_idx = coff_resolve_custom_sec(M.dat_sec_str, M.dat_secf_str);
+	} else if (default_sec == SEC_BSS) {
+		uint32_t fl = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+		if (is_named) {
+			sec_idx = add_sec("", ".bss", fl | IMAGE_SCN_LNK_COMDAT, alg, 1);
+			M.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&M.coff_bss_sec, ".bss", fl, alg, 1);
+		}
+	} else {
+		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+		if (is_named) {
+			sec_idx = add_sec("", ".data", fl | IMAGE_SCN_LNK_COMDAT, alg, 0);
+			M.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&M.coff_data_sec, ".data", fl, alg, 0);
+		}
+	}
+
+	sec_align(sec_idx, al);
+	uint32_t sym = sym_define(M.dat_name, "", sec_idx, sec_size(&M.secs[sec_idx]), M.dat_lnk.export);
+	if (M.secs[sec_idx].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+		M.secs[sec_idx].coff_comdat_sym = (int)sym;
+	return sec_idx;
+}
+
+static int
 dat_open_sec(int default_sec)
 {
+	if (M.is_coff)
+		return coff_dat_open_sec(default_sec);
+
 	int sec_idx = default_sec;
 	const char *sfx = "";
 
@@ -2458,10 +3057,12 @@ arm64_macho_dat(Dat *d)
 			uint32_t sym = sym_ref_qbe(d->u.ref.name, "");
 			int32_t off = (int32_t)M.secs[M.dat_sec_idx].buf.len;
 			if (d->type == DL) {
-				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 3, 1, ARM64_RELOC_UNSIGNED);
+				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 3, 1,
+					M.is_coff ? IMAGE_REL_ARM64_ADDR64 : ARM64_RELOC_UNSIGNED);
 				buf_put_u64(&M.secs[M.dat_sec_idx].buf, (uint64_t)d->u.ref.off);
 			} else if (d->type == DW) {
-				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 2, 1, ARM64_RELOC_UNSIGNED);
+				sec_add_reloc(M.dat_sec_idx, off, sym, 0, 2, 1,
+					M.is_coff ? IMAGE_REL_ARM64_ADDR32 : ARM64_RELOC_UNSIGNED);
 				buf_put_u32(&M.secs[M.dat_sec_idx].buf, (uint32_t)d->u.ref.off);
 			} else {
 				die("macho: unsupported ref data width %d", d->type);
@@ -2480,6 +3081,12 @@ arm64_macho_dat(Dat *d)
 	}
 }
 
+void
+arm64_coff_dat(Dat *d)
+{
+	arm64_macho_dat(d);
+}
+
 /* ---- Stashed floating-point literal pool ---- */
 
 static void
@@ -2488,6 +3095,21 @@ emit_stash_cb(int id, bits n, int size, void *ctx)
 	(void)ctx;
 	char name[64];
 	snprintf(name, sizeof name, "\"%sfp%d\"", T.asloc, id);
+	if (M.is_coff) {
+		int sec_idx = coff_shared_sec(&M.coff_rdata_sec, ".rdata",
+			IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ, 2, 0);
+		sec_align(sec_idx, (uint32_t)size);
+		sym_define(name, "", sec_idx, sec_size(&M.secs[sec_idx]), 0);
+		if (size == 16) {
+			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+			buf_put_u64(&M.secs[sec_idx].buf, 0);
+		} else if (size == 8) {
+			buf_put_u64(&M.secs[sec_idx].buf, (uint64_t)n);
+		} else {
+			buf_put_u32(&M.secs[sec_idx].buf, (uint32_t)n);
+		}
+		return;
+	}
 	if (size == 16) {
 		sec_align(SEC_LIT16, 16);
 		sym_define(name, "", SEC_LIT16, sec_size(&M.secs[SEC_LIT16]), 0);
@@ -2506,11 +3128,35 @@ emit_stash_cb(int id, bits n, int size, void *ctx)
 
 /* ---- Public lifecycle ---- */
 
+static void
+macho_free_state(void)
+{
+	for (size_t i = 0; i < M.nsecs; i++) {
+		free(M.secs[i].buf.data);
+		free(M.secs[i].relocs);
+		free(M.secs[i].coff_name);
+	}
+	free(M.secs);
+	for (size_t i = 0; i < M.nsyms; i++)
+		free(M.syms[i].name);
+	free(M.syms);
+	free(M.sym_ht);
+	free(M.dat_name);
+	free(M.dat_sec_str);
+	free(M.dat_secf_str);
+	memset(&M, 0, sizeof M);
+}
+
 void
 arm64_macho_begin(uint32_t macos_ver)
 {
 	memset(&M, 0, sizeof M);
 	M.macos_ver = macos_ver ? macos_ver : (15u << 16);
+	M.is_coff = 0;
+	M.cur_text_sec = SEC_TEXT;
+	M.coff_rdata_sec = -1;
+	M.coff_data_sec = -1;
+	M.coff_bss_sec = -1;
 
 	add_sec("__TEXT", "__text", S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, 2, 0);
 	add_sec("__TEXT", "__const", S_REGULAR, 0, 0);
@@ -2521,6 +3167,17 @@ arm64_macho_begin(uint32_t macos_ver)
 	add_sec("__DATA", "__bss", S_ZEROFILL, 0, 1);
 	add_sec("__DATA", "__thread_vars", S_THREAD_LOCAL_VARIABLES, 3, 0);
 	add_sec("__DATA", "__thread_data", S_THREAD_LOCAL_REGULAR, 0, 0);
+}
+
+void
+arm64_coff_begin(void)
+{
+	memset(&M, 0, sizeof M);
+	M.is_coff = 1;
+	M.cur_text_sec = -1;
+	M.coff_rdata_sec = -1;
+	M.coff_data_sec = -1;
+	M.coff_bss_sec = -1;
 }
 
 void
@@ -2769,17 +3426,286 @@ arm64_macho_finish(FILE *outf)
 	free(strtab.data);
 	free(order);
 	free(old_to_new);
-	for (size_t i = 0; i < M.nsecs; i++) {
-		free(M.secs[i].buf.data);
-		free(M.secs[i].relocs);
+	macho_free_state();
+}
+
+/* ---- PE/COFF (standard & BIGOBJ) object writer for arm64_win ---- */
+
+static void
+coff_encode_name8(const char *name, uint8_t out[8], Buf *strtab, int is_sec)
+{
+	size_t len = strlen(name);
+	memset(out, 0, 8);
+	if (len <= 8) {
+		memcpy(out, name, len);
+		return;
 	}
-	free(M.secs);
+	uint32_t off = (uint32_t)strtab->len;
+	buf_put(strtab, name, len + 1);
+	if (is_sec) {
+		if (off > 9999999u)
+			die("coff: string table offset exceeds section header /offset limit");
+		char tmp[16];
+		int n = snprintf(tmp, sizeof tmp, "/%u", off);
+		memcpy(out, tmp, (size_t)(n <= 8 ? n : 8));
+	} else {
+		out[4] = (uint8_t)(off & 0xffu);
+		out[5] = (uint8_t)((off >> 8) & 0xffu);
+		out[6] = (uint8_t)((off >> 16) & 0xffu);
+		out[7] = (uint8_t)((off >> 24) & 0xffu);
+	}
+}
+
+static void
+coff_emit_sym(Buf *sb, int is_bigobj, const uint8_t name8[8], uint32_t val,
+	int32_t sec_num, uint16_t type, uint8_t scl, uint8_t naux)
+{
+	buf_put(sb, name8, 8);
+	buf_put_u32(sb, val);
+	if (is_bigobj)
+		buf_put_u32(sb, (uint32_t)sec_num);
+	else
+		buf_put_u16(sb, (uint16_t)(int16_t)sec_num);
+	buf_put_u16(sb, type);
+	buf_put_u8(sb, scl);
+	buf_put_u8(sb, naux);
+}
+
+static void
+coff_emit_aux_sec(Buf *sb, int is_bigobj, uint32_t length, uint16_t nrel,
+	uint32_t cksum, uint32_t assoc_sec_1based, uint8_t sel)
+{
+	buf_put_u32(sb, length);
+	buf_put_u16(sb, nrel);
+	buf_put_u16(sb, 0); /* NumberOfLinenumbers */
+	buf_put_u32(sb, cksum);
+	buf_put_u16(sb, (uint16_t)(assoc_sec_1based & 0xffffu));
+	buf_put_u8(sb, sel);
+	buf_put_u8(sb, 0); /* bReserved */
+	buf_put_u16(sb, is_bigobj ? (uint16_t)((assoc_sec_1based >> 16) & 0xffffu) : 0u);
+	if (is_bigobj)
+		buf_put_u16(sb, 0); /* pad aux record from 18 to 20 bytes */
+}
+
+void
+arm64_coff_finish(FILE *outf)
+{
+	iterstash(emit_stash_cb, 0);
+
+	/* Ensure at least one section exists even for empty translation units */
+	if (M.nsecs == 0)
+		add_sec("", ".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 2, 0);
+
+	uint32_t n_active = (uint32_t)M.nsecs;
+	for (size_t i = 0; i < M.nsecs; i++)
+		M.secs[i].out_sect_num = (int)(i + 1);
+
+	int is_bigobj = (n_active > COFF_MAX_STD_SECTIONS);
+
+	/* String table begins with 4-byte total byte length (patched below) */
+	Buf strtab = { 0 };
+	buf_put_u32(&strtab, 4);
+
+	/* Encode section header names up front so strtab order is deterministic */
+	uint8_t (*sec_names)[8] = emalloc(M.nsecs * sizeof *sec_names);
+	for (size_t i = 0; i < M.nsecs; i++) {
+		const char *nm = M.secs[i].coff_name ? M.secs[i].coff_name : M.secs[i].sectname;
+		coff_encode_name8(nm, sec_names[i], &strtab, 1);
+	}
+
+	/* Build COFF symbol table (18 B/entry standard, 20 B/entry BIGOBJ) */
+	uint32_t *sym_to_coff = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *sym_to_coff);
 	for (size_t i = 0; i < M.nsyms; i++)
-		free(M.syms[i].name);
-	free(M.syms);
-	free(M.sym_ht);
-	free(M.dat_name);
-	free(M.dat_sec_str);
-	free(M.dat_secf_str);
-	memset(&M, 0, sizeof M);
+		sym_to_coff[i] = UINT32_MAX;
+
+	Buf sym_buf = { 0 };
+	uint32_t n_coff_syms = 0;
+
+	/* Step A: emit section symbol + aux for every section, and immediately
+	 * follow primary COMDAT sections with their COMDAT symbol (PE/COFF rule). */
+	for (size_t i = 0; i < M.nsecs; i++) {
+		Sec *s = &M.secs[i];
+		const char *snm = s->coff_name ? s->coff_name : s->sectname;
+		uint8_t sname8[8];
+		coff_encode_name8(snm, sname8, &strtab, 0);
+
+		s->coff_sec_sym_out = n_coff_syms;
+		coff_emit_sym(&sym_buf, is_bigobj, sname8, 0, s->out_sect_num, 0, IMAGE_SYM_CLASS_STATIC, 1);
+		n_coff_syms++;
+
+		uint32_t aux_num = 0;
+		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+			aux_num = (uint32_t)M.secs[s->coff_assoc_sec].out_sect_num;
+		else if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+			aux_num = (uint32_t)s->out_sect_num;
+		uint16_t aux_nrel = s->nrelocs >= 0xffffu ? 0xffffu : (uint16_t)s->nrelocs;
+		coff_emit_aux_sec(&sym_buf, is_bigobj, (uint32_t)sec_size(s), aux_nrel, 0,
+			aux_num, s->coff_comdat_sel);
+		n_coff_syms++;
+
+		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES && s->coff_comdat_sym >= 0) {
+			uint32_t si = (uint32_t)s->coff_comdat_sym;
+			SymEnt *e = &M.syms[si];
+			uint8_t name8[8];
+			coff_encode_name8(e->name, name8, &strtab, 0);
+			sym_to_coff[si] = n_coff_syms;
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
+				0, e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+			n_coff_syms++;
+		}
+	}
+
+	/* Step B: emit all remaining defined, common, and undefined external symbols */
+	for (size_t i = 0; i < M.nsyms; i++) {
+		if (sym_to_coff[i] != UINT32_MAX)
+			continue;
+		SymEnt *e = &M.syms[i];
+		uint8_t name8[8];
+		coff_encode_name8(e->name, name8, &strtab, 0);
+		sym_to_coff[i] = n_coff_syms;
+		if (e->defined) {
+			Sec *s = &M.secs[e->sec_idx];
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
+				0, e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+		} else if (e->is_common) {
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, 0,
+				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+		} else {
+			coff_emit_sym(&sym_buf, is_bigobj, name8, 0, 0,
+				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+		}
+		n_coff_syms++;
+	}
+
+	/* Patch 4-byte string table length */
+	uint32_t strtab_len = (uint32_t)strtab.len;
+	strtab.data[0] = (uint8_t)(strtab_len & 0xffu);
+	strtab.data[1] = (uint8_t)((strtab_len >> 8) & 0xffu);
+	strtab.data[2] = (uint8_t)((strtab_len >> 16) & 0xffu);
+	strtab.data[3] = (uint8_t)((strtab_len >> 24) & 0xffu);
+
+	/* Compute file layout */
+	uint64_t hdr_size = is_bigobj ? 56ULL : 20ULL;
+	uint64_t file_pos = hdr_size + (uint64_t)n_active * 40ULL;
+
+	for (size_t i = 0; i < M.nsecs; i++) {
+		Sec *s = &M.secs[i];
+		if (!s->is_zerofill && s->buf.len > 0) {
+			file_pos = align_up(file_pos, 4);
+			s->fileoff = (uint32_t)file_pos;
+			file_pos += s->buf.len;
+		} else {
+			s->fileoff = 0;
+		}
+		if (s->nrelocs > 0) {
+			file_pos = align_up(file_pos, 4);
+			s->reloff = (uint32_t)file_pos;
+			size_t n_emit = s->nrelocs + (s->nrelocs >= 0xffffu ? 1u : 0u);
+			file_pos += (uint64_t)n_emit * 10ULL;
+		} else {
+			s->reloff = 0;
+		}
+	}
+	file_pos = align_up(file_pos, 4);
+	uint32_t ptr_sym = (uint32_t)file_pos;
+	if (file_pos + sym_buf.len + strtab.len > 0xffffffffULL)
+		die("coff: object file exceeds 4GB COFF offset limit");
+
+	Buf out = { 0 };
+	buf_reserve(&out, (size_t)(file_pos + sym_buf.len + strtab.len));
+
+	/* Write COFF or BIGOBJ file header */
+	if (is_bigobj) {
+		static const uint8_t bigobj_clsid[16] = {
+			0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b,
+			0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8
+		};
+		buf_put_u16(&out, 0u);                         /* Sig1 */
+		buf_put_u16(&out, 0xffffu);                    /* Sig2 */
+		buf_put_u16(&out, 2u);                         /* Version */
+		buf_put_u16(&out, IMAGE_FILE_MACHINE_ARM64);   /* Machine */
+		buf_put_u32(&out, 0u);                         /* TimeDateStamp */
+		buf_put(&out, bigobj_clsid, 16);               /* ClassID */
+		buf_put_u32(&out, 0u);                         /* SizeOfData */
+		buf_put_u32(&out, 0u);                         /* Flags */
+		buf_put_u32(&out, 0u);                         /* MetaDataSize */
+		buf_put_u32(&out, 0u);                         /* MetaDataOffset */
+		buf_put_u32(&out, n_active);                   /* NumberOfSections */
+		buf_put_u32(&out, ptr_sym);                    /* PointerToSymbolTable */
+		buf_put_u32(&out, n_coff_syms);                /* NumberOfSymbols */
+	} else {
+		buf_put_u16(&out, IMAGE_FILE_MACHINE_ARM64);   /* Machine */
+		buf_put_u16(&out, (uint16_t)n_active);         /* NumberOfSections */
+		buf_put_u32(&out, 0u);                         /* TimeDateStamp */
+		buf_put_u32(&out, ptr_sym);                    /* PointerToSymbolTable */
+		buf_put_u32(&out, n_coff_syms);                /* NumberOfSymbols */
+		buf_put_u16(&out, 0u);                         /* SizeOfOptionalHeader */
+		buf_put_u16(&out, 0u);                         /* Characteristics */
+	}
+
+	/* Write 40-byte IMAGE_SECTION_HEADER entries */
+	for (size_t i = 0; i < M.nsecs; i++) {
+		Sec *s = &M.secs[i];
+		uint32_t alg = s->align_log2 > 13u ? 13u : s->align_log2;
+		uint32_t ch = s->flags | ((alg + 1u) << 20);
+		uint16_t nrel_hdr = (uint16_t)s->nrelocs;
+		if (s->nrelocs >= 0xffffu) {
+			ch |= IMAGE_SCN_LNK_NRELOC_OVFL;
+			nrel_hdr = 0xffffu;
+		}
+		buf_put(&out, sec_names[i], 8);
+		buf_put_u32(&out, 0u);                  /* VirtualSize */
+		buf_put_u32(&out, 0u);                  /* VirtualAddress */
+		buf_put_u32(&out, (uint32_t)sec_size(s)); /* SizeOfRawData */
+		buf_put_u32(&out, s->fileoff);          /* PointerToRawData */
+		buf_put_u32(&out, s->reloff);           /* PointerToRelocations */
+		buf_put_u32(&out, 0u);                  /* PointerToLinenumbers */
+		buf_put_u16(&out, nrel_hdr);            /* NumberOfRelocations */
+		buf_put_u16(&out, 0u);                  /* NumberOfLinenumbers */
+		buf_put_u32(&out, ch);                  /* Characteristics */
+	}
+
+	/* Write section data and 10-byte IMAGE_RELOCATION tables */
+	for (size_t i = 0; i < M.nsecs; i++) {
+		Sec *s = &M.secs[i];
+		if (!s->is_zerofill && s->buf.len > 0) {
+			if (out.len < s->fileoff)
+				buf_put_zeros(&out, s->fileoff - out.len);
+			buf_put(&out, s->buf.data, s->buf.len);
+		}
+		if (s->nrelocs > 0) {
+			if (out.len < s->reloff)
+				buf_put_zeros(&out, s->reloff - out.len);
+			if (s->nrelocs >= 0xffffu) {
+				buf_put_u32(&out, (uint32_t)(s->nrelocs + 1u));
+				buf_put_u32(&out, 0u);
+				buf_put_u16(&out, 0u);
+			}
+			for (size_t r = 0; r < s->nrelocs; r++) {
+				Reloc *rel = &s->relocs[r];
+				uint32_t snum = rel->is_extern
+					? sym_to_coff[rel->sym_idx]
+					: M.secs[rel->sym_idx].coff_sec_sym_out;
+				buf_put_u32(&out, (uint32_t)rel->offset);
+				buf_put_u32(&out, snum);
+				buf_put_u16(&out, rel->type);
+			}
+		}
+	}
+
+	/* Write COFF symbol table and string table */
+	if (out.len < ptr_sym)
+		buf_put_zeros(&out, ptr_sym - out.len);
+	buf_put(&out, sym_buf.data, sym_buf.len);
+	buf_put(&out, strtab.data, strtab.len);
+
+	if (fwrite(out.data, 1, out.len, outf) != out.len)
+		die("coff: failed to write object file");
+
+	free(out.data);
+	free(sym_buf.data);
+	free(strtab.data);
+	free(sym_to_coff);
+	free(sec_names);
+	macho_free_state();
 }

@@ -40,40 +40,14 @@ now_ms() {
 }
 T_GATE_START="$(now_ms)"
 
-# win_asm_link <in.s> <out.exe> <runtime.a>: assemble one QBE text file and
-# link it like this tree's driver links Windows executables. On ARM64 the
-# LLVM integrated assembler is single-threaded per file (~35 s for the whole
-# compiler on a 4-vCPU runner), so the text is split at item boundaries
-# (scripts/split-asm.py) and the pieces assemble in parallel, fail-fast.
+# Assemble and link a Windows x86_64 `.s` file (arm64_win uses direct `qbe --obj` COFF).
 win_asm_link() {
   _in="$1"
   _out="$2"
   _rt="$3"
-  # the object list goes through the positional parameters (paths with
-  # spaces); a function's "$@" is its own
-  set --
-  if [ "$WIN_QBE_T" = arm64_win ]; then
-    _n=4
-    python3 "$ROOT_DIR/scripts/split-asm.py" "$_in" "$_n" "${_in%.s}_part"
-    _pids=""
-    _k=0
-    while [ "$_k" -lt "$_n" ]; do
-      "$CC" -c "${_in%.s}_part$_k.s" -o "${_in%.s}_part$_k.o" &
-      _pids="$_pids $!"
-      set -- "$@" "${_in%.s}_part$_k.o"
-      _k=$((_k + 1))
-    done
-    _rc=0
-    for _p in $_pids; do
-      wait "$_p" || _rc=1
-    done
-    [ "$_rc" -eq 0 ] || { echo "FAIL: assembling $_in" >&2; exit 1; }
-  else
-    # shellcheck disable=SC2086
-    "$CC" $WIN_AS_FLAGS -c "$_in" -o "${_in%.s}.o"
-    set -- "${_in%.s}.o"
-  fi
-  "$CC" "$@" "$_rt" -lm -lws2_32 -Wl,--stack,16777216 -o "$_out"
+  # shellcheck disable=SC2086
+  "$CC" $WIN_AS_FLAGS -c "$_in" -o "${_in%.s}.o"
+  "$CC" "${_in%.s}.o" "$_rt" -lm -lws2_32 -Wl,--stack,16777216 -o "$_out"
 }
 
 TMP_DIR="$(mktemp -d)"
@@ -287,9 +261,16 @@ SEED_SSA="$TMP_DIR/pionc-seed.ssa"
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$SEED_SSA"
 
 T_B0="$(now_ms)"
-"$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" -o "$TMP_DIR/pionc_win.s" "$SEED_SSA"
-T_BQ="$(now_ms)"
-win_asm_link "$TMP_DIR/pionc_win.s" "$OUT_DIR/pionc_win.exe" "$OUT_DIR/libpionrt_cli.a"
+if [ "$WIN_QBE_T" = arm64_win ]; then
+  # Direct PE/COFF .obj from QBE: bypasses LLVM AArch64AsmParser (~17x faster).
+  "$OUT_DIR/qbe.exe" -t arm64_win --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
+  T_BQ="$(now_ms)"
+  "$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
+else
+  "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" -o "$TMP_DIR/pionc_win.s" "$SEED_SSA"
+  T_BQ="$(now_ms)"
+  win_asm_link "$TMP_DIR/pionc_win.s" "$OUT_DIR/pionc_win.exe" "$OUT_DIR/libpionrt_cli.a"
+fi
 T_B1="$(now_ms)"
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
@@ -315,13 +296,14 @@ echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ===
 # links itself.
 T_S3_0="$(now_ms)"
 if [ "$WIN_QBE_T" = arm64_win ]; then
-  # text out of the seed driver, assembled in parallel pieces (win_asm_link)
+  # Seed driver predates direct arm64_win COFF; emit SSA and lower via qbe --obj.
   (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
     --emit-ssa "$TMP_DIR/win_stage3.ssa" \
-    --emit-asm "$TMP_DIR/pionc_win_s3.s" \
     compiler/src/core \
     compiler/src/cli/main.pion)
-  win_asm_link "$TMP_DIR/pionc_win_s3.s" "$TMP_DIR/pionc_win_s3.exe" "$OUT_DIR/libpionrt_cli.a"
+  "$OUT_DIR/qbe.exe" --strict-jnz -t arm64_win --obj -o "$TMP_DIR/pionc_win_s3.o" "$TMP_DIR/win_stage3.ssa"
+  "$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
+    -o "$TMP_DIR/pionc_win_s3.exe"
 else
   (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
     --emit-ssa "$TMP_DIR/win_stage3.ssa" \
@@ -359,20 +341,11 @@ fi
 # Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win / arm64_win!
 unset PION_TARGET || true
 T_S4_0="$(now_ms)"
-if [ "$WIN_QBE_T" = arm64_win ]; then
-  (cd "$ROOT_DIR" && PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
-    --emit-ssa "$TMP_DIR/win_stage4.ssa" \
-    --emit-asm "$TMP_DIR/pionc_win_s4.s" \
-    compiler/src/core \
-    compiler/src/cli/main.pion)
-  win_asm_link "$TMP_DIR/pionc_win_s4.s" "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/libpionrt_cli.a"
-else
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
-    --emit-ssa "$TMP_DIR/win_stage4.ssa" \
-    -o "$TMP_DIR/pionc_win_s4.exe" \
-    compiler/src/core \
-    compiler/src/cli/main.pion)
-fi
+(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
+  --emit-ssa "$TMP_DIR/win_stage4.ssa" \
+  -o "$TMP_DIR/pionc_win_s4.exe" \
+  compiler/src/core \
+  compiler/src/cli/main.pion)
 T_S4_1="$(now_ms)"
 S4_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s4.exe" | tr -d ' ')"
 echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
@@ -387,19 +360,11 @@ FP_A=3
 FP_B=4
 if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   echo "Stage 3 (seed) != Stage 4 (new codegen); running Stage 5 (pionc_win_s4.exe -> pionc_win_s5.exe) to verify Stage 4 == Stage 5 fixed-point"
-  if [ "$WIN_QBE_T" = arm64_win ]; then
-    # only the SSA is compared
-    (cd "$ROOT_DIR" && PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
-      --emit-ssa "$TMP_DIR/win_stage5.ssa" \
-      compiler/src/core \
-      compiler/src/cli/main.pion)
-  else
-    (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
-      --emit-ssa "$TMP_DIR/win_stage5.ssa" \
-      -o "$TMP_DIR/pionc_win_s5.exe" \
-      compiler/src/core \
-      compiler/src/cli/main.pion)
-  fi
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage5.ssa" \
+    -o "$TMP_DIR/pionc_win_s5.exe" \
+    compiler/src/core \
+    compiler/src/cli/main.pion)
   FP_A=4
   FP_B=5
 fi

@@ -165,6 +165,44 @@ EOF
 "$PIONC" build --target arm64_win --emit-asm "$TMP_DIR/hello.s" "$TMP_DIR/hello.pion"
 $CHK asm "$TMP_DIR/hello.s"
 
+# 1b. Direct PE/COFF object emission (`qbe --obj [--seh] -t arm64_win`), zero assembler needed
+echo "=== P124 [1b/3] direct arm64_win PE/COFF (--obj / --obj-batch / SEH / BIGOBJ) ==="
+"$QBE" -t arm64_win --obj -o "$TMP_DIR/fix_direct.obj" "$DIR/fixture.il"
+"$QBE" --seh -t arm64_win --obj -o "$TMP_DIR/fixseh_direct.obj" "$DIR/fixture.il"
+$CHK obj "$TMP_DIR/fixseh_direct.obj" "$TMP_DIR/fixseh.s"
+python3 -E - "$DIR" "$TMP_DIR/fix_direct.obj" "$QBE" "$TMP_DIR" <<'PY'
+import struct, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import check_arm64_win as chk
+
+# Without --seh, direct COFF emits zero .pdata / .xdata sections (MinGW GC contract)
+co_noseh = chk.Coff(open(sys.argv[2], "rb").read())
+assert not [s for s in co_noseh.secs if s["name"] in (".pdata", ".xdata")], "unexpected .pdata/.xdata without --seh"
+
+qbe, tmp = sys.argv[3], sys.argv[4]
+# 0-epilogue (hlt-only) + multi-file --obj-batch verification
+ext_il = f"{tmp}/edge_epi.il"
+with open(ext_il, "w") as f:
+    f.write("export function w $p124_noreturn() {\n@start\n\thlt\n}\n")
+    f.write("export function w $p124_branch_ret(w %x, l %p) {\n@start\n")
+    for i in range(4):
+        f.write(f"\t%c{i} =w ceqw %x, {i}\n\tjnz %c{i}, @r{i}, @n{i}\n@r{i}\n\tstorew {i + 1}, %p\n\tret {i}\n@n{i}\n")
+    f.write("\tstorew 99, %p\n\tret 99\n}\n")
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "-o", f"{tmp}/edge_epi.s", ext_il], check=True)
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj-batch", ext_il, f"{tmp}/edge_epi.obj"], check=True)
+chk.cmd_obj(f"{tmp}/edge_epi.obj", f"{tmp}/edge_epi.s")
+
+# BIGOBJ (>65,279 sections: 22,000 fns * 3 secs = 66,000 secs)
+big_il = f"{tmp}/bigobj.il"
+with open(big_il, "w") as f:
+    for i in range(22000):
+        f.write(f"export function w $bf_{i}(w %x) {{\n@start\n\tret %x\n}}\n")
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/bigobj.obj", big_il], check=True)
+co_big = chk.Coff(open(f"{tmp}/bigobj.obj", "rb").read())
+assert co_big.bigobj and len(co_big.secs) == 66000 and len(co_big.syms) == 22000 * 7
+print("[ok] direct arm64_win COFF: no-SEH 0 .pdata, 0-epi noreturn, --obj-batch, BIGOBJ 66,000 sections")
+PY
+
 # ---------------------------------------------------------------------------
 # 2. COFF / PE with a Windows ARM64 toolchain
 # ---------------------------------------------------------------------------
@@ -214,37 +252,43 @@ EOF
     fail "patched .xdata accepted"
   fi
   echo "  [mutant rejected] patched-xdata: $(tail -n 1 "$TMP_DIR/mut.log" | cut -c1-110)"
-  # independent decoders when the LLVM tools are around
+  # independent decoders when the LLVM tools are around (both clang-assembled and qbe --obj direct COFF)
   READOBJ="${PION_ARM64_WIN_READOBJ:-llvm-readobj}"
   if command -v "$READOBJ" >/dev/null 2>&1; then
-    "$READOBJ" --unwind "$TMP_DIR/fixseh.obj" > "$TMP_DIR/unwind.txt" 2>&1
-    if grep -qi 'warning\|error' "$TMP_DIR/unwind.txt"; then
-      grep -i 'warning\|error' "$TMP_DIR/unwind.txt" | head -5 >&2
-      fail "llvm-readobj --unwind reports problems"
-    fi
-    NRF=$(grep -c 'RuntimeFunction {' "$TMP_DIR/unwind.txt" || true)
-    NFN=$(grep -c '\.seh_proc ' "$TMP_DIR/fixseh.s")
-    [ "$NRF" -eq "$NFN" ] || fail "llvm-readobj --unwind: $NRF RuntimeFunctions, want $NFN"
-    echo "  [ok] $READOBJ --unwind: $NRF RuntimeFunctions decoded without warnings"
+    for _obj in "$TMP_DIR/fixseh.obj" "$TMP_DIR/fixseh_direct.obj"; do
+      "$READOBJ" --unwind "$_obj" > "$TMP_DIR/unwind.txt" 2>&1
+      if grep -qi 'warning\|error' "$TMP_DIR/unwind.txt"; then
+        grep -i 'warning\|error' "$TMP_DIR/unwind.txt" | head -5 >&2
+        fail "llvm-readobj --unwind reports problems on $(basename "$_obj")"
+      fi
+      NRF=$(grep -c 'RuntimeFunction {' "$TMP_DIR/unwind.txt" || true)
+      NFN=$(grep -c '\.seh_proc ' "$TMP_DIR/fixseh.s")
+      [ "$NRF" -eq "$NFN" ] || fail "llvm-readobj --unwind ($(basename "$_obj")): $NRF RuntimeFunctions, want $NFN"
+      echo "  [ok] $READOBJ --unwind ($(basename "$_obj")): $NRF RuntimeFunctions decoded without warnings"
+    done
   fi
   OBJDUMP="${PION_ARM64_WIN_OBJDUMP:-llvm-objdump}"
   if command -v "$OBJDUMP" >/dev/null 2>&1; then
-    "$OBJDUMP" -d "$TMP_DIR/fixseh.obj" > "$TMP_DIR/dis.txt"
-    grep -q 'ldr[[:space:]]*xzr, \[x17\]' "$TMP_DIR/dis.txt" || fail "objdump: probe loop missing"
-    if grep -E '\b[xw]18\b' "$TMP_DIR/dis.txt"; then
-      fail "objdump: x18 referenced in arm64_win code"
-    fi
-    echo "  [ok] $OBJDUMP -d: $(grep -c '^[[:space:]]*[0-9a-f]*:' "$TMP_DIR/dis.txt") instructions, zero x18/w18"
+    for _obj in "$TMP_DIR/fixseh.obj" "$TMP_DIR/fixseh_direct.obj"; do
+      "$OBJDUMP" -d "$_obj" > "$TMP_DIR/dis.txt"
+      grep -q 'ldr[[:space:]]*xzr, \[x17\]' "$TMP_DIR/dis.txt" || fail "objdump ($(basename "$_obj")): probe loop missing"
+      if grep -E '\b[xw]18\b' "$TMP_DIR/dis.txt"; then
+        fail "objdump ($(basename "$_obj")): x18 referenced in arm64_win code"
+      fi
+      echo "  [ok] $OBJDUMP -d ($(basename "$_obj")): $(grep -c '^[[:space:]]*[0-9a-f]*:' "$TMP_DIR/dis.txt") instructions, zero x18/w18"
+    done
   fi
-  # 2b. lld-link /OPT:REF keeps exactly the live functions' .pdata
+  # 2b. lld-link /OPT:REF keeps exactly the live functions' .pdata (both clang-assembled and direct COFF)
   if [ -n "$LLD_LINK" ] && command -v "$LLD_LINK" >/dev/null 2>&1; then
-    "$LLD_LINK" -nologo -entry:p124_callv -subsystem:console -nodefaultlib -opt:ref -opt:noicf \
-      -out:"$TMP_DIR/optref.exe" "$TMP_DIR/fixseh.obj"
-    NP=$($CHK pdata-count "$TMP_DIR/optref.exe")
-    # p124_callv, p124_vsum, p124_vdsum, p124_vmix
-    [ "$NP" -eq 4 ] || fail "lld-link /OPT:REF kept $NP .pdata entries, want 4"
-    $CHK pe "$TMP_DIR/optref.exe"
-    echo "  [ok] lld-link /OPT:REF: 4 live functions, 4 .pdata entries (dead functions dropped with theirs)"
+    for _obj in "$TMP_DIR/fixseh.obj" "$TMP_DIR/fixseh_direct.obj"; do
+      "$LLD_LINK" -nologo -entry:p124_callv -subsystem:console -nodefaultlib -opt:ref -opt:noicf \
+        -out:"$TMP_DIR/optref.exe" "$_obj"
+      NP=$($CHK pdata-count "$TMP_DIR/optref.exe")
+      # p124_callv, p124_vsum, p124_vdsum, p124_vmix
+      [ "$NP" -eq 4 ] || fail "lld-link /OPT:REF ($(basename "$_obj")) kept $NP .pdata entries, want 4"
+      $CHK pe "$TMP_DIR/optref.exe"
+      echo "  [ok] lld-link /OPT:REF ($(basename "$_obj")): 4 live functions, 4 .pdata entries (dead functions dropped with theirs)"
+    done
   elif [ "${PION_REQUIRE_ARM64_WIN:-0}" = 1 ]; then
     fail "lld-link not found"
   fi
@@ -321,13 +365,23 @@ elif [ "$NATIVE_WIN" -eq 1 ]; then
   clang -O1 -o "$TMP_DIR/p124.exe" "$DIR/driver.c" "$DIR/cs_call.S" "$TMP_DIR/fix.s"
   "$TMP_DIR/p124.exe" | tr -d '\r' > "$TMP_DIR/run.log" || { cat "$TMP_DIR/run.log"; fail "Windows ARM64 run"; }
   grep -q '^P124 OK$' "$TMP_DIR/run.log" || { cat "$TMP_DIR/run.log"; fail "Windows ARM64 run"; }
-  echo "  [ok] native Windows ARM64 run ($(grep -c '^ok ' "$TMP_DIR/run.log") checks)"
+  echo "  [ok] native Windows ARM64 run (text .s, $(grep -c '^ok ' "$TMP_DIR/run.log") checks)"
+  clang -O1 -o "$TMP_DIR/p124_direct.exe" "$DIR/driver.c" "$DIR/cs_call.S" "$TMP_DIR/fix_direct.obj"
+  "$TMP_DIR/p124_direct.exe" | tr -d '\r' > "$TMP_DIR/run_direct.log" || { cat "$TMP_DIR/run_direct.log"; fail "Windows ARM64 direct COFF run"; }
+  grep -q '^P124 OK$' "$TMP_DIR/run_direct.log" || { cat "$TMP_DIR/run_direct.log"; fail "Windows ARM64 direct COFF run"; }
+  echo "  [ok] native Windows ARM64 run (direct COFF .obj, $(grep -c '^ok ' "$TMP_DIR/run_direct.log") checks)"
   clang++ -O1 -DP124_CXX -x c "$DIR/driver.c" -x assembler-with-cpp "$DIR/cs_call.S" -x assembler "$TMP_DIR/fixseh.s" \
     -x c++ "$DIR/exc.cpp" -o "$TMP_DIR/p124_cxx.exe"
   "$TMP_DIR/p124_cxx.exe" | tr -d '\r' > "$TMP_DIR/run_cxx.log" || { cat "$TMP_DIR/run_cxx.log"; fail "Windows ARM64 C++ unwind run"; }
   grep -q '^ok cxx catch mask = 0$' "$TMP_DIR/run_cxx.log" || { cat "$TMP_DIR/run_cxx.log"; fail "C++ exception through arm64_win frames"; }
   grep -q '^P124 OK$' "$TMP_DIR/run_cxx.log" || { cat "$TMP_DIR/run_cxx.log"; fail "Windows ARM64 C++ run"; }
-  echo "  [ok] C++ exception unwound through --seh arm64_win frames, callee-saved registers intact"
+  echo "  [ok] C++ exception unwound through --seh arm64_win text frames, callee-saved registers intact"
+  clang++ -O1 -DP124_CXX -x c "$DIR/driver.c" -x assembler-with-cpp "$DIR/cs_call.S" "$TMP_DIR/fixseh_direct.obj" \
+    -x c++ "$DIR/exc.cpp" -o "$TMP_DIR/p124_cxx_direct.exe"
+  "$TMP_DIR/p124_cxx_direct.exe" | tr -d '\r' > "$TMP_DIR/run_cxx_direct.log" || { cat "$TMP_DIR/run_cxx_direct.log"; fail "Windows ARM64 C++ direct COFF unwind run"; }
+  grep -q '^ok cxx catch mask = 0$' "$TMP_DIR/run_cxx_direct.log" || { cat "$TMP_DIR/run_cxx_direct.log"; fail "C++ exception through direct COFF arm64_win frames"; }
+  grep -q '^P124 OK$' "$TMP_DIR/run_cxx_direct.log" || { cat "$TMP_DIR/run_cxx_direct.log"; fail "Windows ARM64 C++ direct COFF run"; }
+  echo "  [ok] C++ exception unwound through --seh direct COFF arm64_win frames, callee-saved registers intact"
 else
   echo "NOTE: not an ARM64 host; execution runs on Linux ARM64 / Windows ARM64"
 fi

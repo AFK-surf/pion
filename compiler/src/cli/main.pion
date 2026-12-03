@@ -9857,16 +9857,23 @@ struct DrvWsBuilt {
 }
 
 ///|
-/// `qbe -t <target> --obj|--obj-batch`, plus `--macos-ver` only for Mach-O.
+/// `qbe [--seh] -t <target> --obj|--obj-batch`, plus `--macos-ver` only for Mach-O.
 fn drv_qbe_obj_argv(
   qbe_bin : String,
   qbe_target : String,
   qbe_macos_ver : String,
+  seh : Bool,
   batch : Bool,
 ) -> Array[String] {
   let mode = if batch { "--obj-batch" } else { "--obj" }
   let qbe_arch = drv_target_qbe_arch(qbe_target)
-  let argv : Array[String] = [qbe_bin, "--strict-jnz", "-t", qbe_arch, mode]
+  let argv : Array[String] = [qbe_bin, "--strict-jnz"]
+  if seh {
+    argv.push("--seh")
+  }
+  argv.push("-t")
+  argv.push(qbe_arch)
+  argv.push(mode)
   if qbe_target == "arm64_apple" {
     argv.push("--macos-ver")
     argv.push(qbe_macos_ver)
@@ -9875,9 +9882,9 @@ fn drv_qbe_obj_argv(
 }
 
 ///|
-/// QBE writes `.o` itself (Mach-O arm64 or ELF64 x86_64), skipping `as`.
+/// QBE writes `.o`/`.obj` itself (Mach-O arm64, PE/COFF arm64_win, or ELF64 x86_64), skipping `as`.
 fn drv_direct_obj_target(world : World, qbe_target : String) -> Bool {
-  (qbe_target == "arm64_apple" || qbe_target == "amd64_sysv") &&
+  (qbe_target == "arm64_apple" || qbe_target == "arm64_win" || qbe_target == "amd64_sysv") &&
   drv_env_str(world, "PION_NO_DIRECT_OBJ") != "1"
 }
 
@@ -11185,8 +11192,9 @@ fn drv_compile_ssa_to_obj(
   quiet : Bool,
 ) -> Result[Unit, String] {
   let obj_tmp = obj_path + ".tmp." + stamp
+  let qbe_seh = drv_win_seh(world, qbe_target)
   if direct_obj {
-    let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, false)
+    let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false)
     argv.push("-o")
     argv.push(obj_tmp)
     argv.push(ssa_path)
@@ -11204,7 +11212,6 @@ fn drv_compile_ssa_to_obj(
   } else {
     let asm_path = obj_path + ".s." + stamp
     let qbe_arch = drv_target_qbe_arch(qbe_target)
-    let qbe_seh = drv_win_seh(world, qbe_target)
     let rc_qbe = drv_exec_quiet(world, drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, asm_path, ssa_path), quiet)
     if rc_qbe != 0 {
       let _ = fs_remove(world, asm_path)
@@ -12476,6 +12483,7 @@ fn drv_run_ws_qbe_worker(
   let mut qbe_bin = ""
   let mut qbe_target = ""
   let mut qbe_macos_ver = ""
+  let mut qbe_seh = false
   let mut quiet = false
   let pair_ssas : Array[String] = []
   let pair_tmps : Array[String] = []
@@ -12493,6 +12501,8 @@ fn drv_run_ws_qbe_worker(
           qbe_target = drv_ws_spec_unescape(cols[1])
         } else if tag == "QBE_MACOS_VER" {
           qbe_macos_ver = drv_ws_spec_unescape(cols[1])
+        } else if tag == "QBE_SEH" {
+          qbe_seh = cols[1] == "1"
         } else if tag == "QUIET" {
           quiet = cols[1] == "1"
         } else if tag == "PAIR" && cols.length() >= 3 {
@@ -12507,7 +12517,7 @@ fn drv_run_ws_qbe_worker(
     let _ = drv_ws_write_worker_result(world, result_path, "ERR\ninvalid qbe_obj worker spec")
     return 2
   }
-  let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, true)
+  let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, true)
   let mut pi = 0
   while pi < pair_ssas.length() {
     argv.push(pair_ssas[pi])
@@ -12977,6 +12987,7 @@ fn drv_scale_append_metrics(
 struct DrvWsQbeOverlap {
   qbe_bin : String
   qbe_macos_ver : String
+  qbe_seh : Bool
   quiet : Bool
 }
 
@@ -14540,6 +14551,9 @@ fn drv_ws_run_dag_ex(
           sb.write_string("QBE_MACOS_VER\t")
           sb.write_string(drv_ws_spec_escape(qcfg.qbe_macos_ver))
           sb.write_char('\n')
+          sb.write_string("QBE_SEH\t")
+          sb.write_string(if qcfg.qbe_seh { "1" } else { "0" })
+          sb.write_char('\n')
           sb.write_string("QUIET\t")
           sb.write_string(if qcfg.quiet { "1" } else { "0" })
           sb.write_char('\n')
@@ -15324,8 +15338,9 @@ fn drv_compile_missed(
       eff_jobs
     }
     let stamp_base = drv_tmp_tag(world, "qbe_miss_batch")
+    let qbe_seh = drv_win_seh(world, qbe_target)
     if nw == 1 {
-      let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, true)
+      let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, true)
       let tmps : Array[String] = []
       let objs : Array[String] = []
       let mut mi = 0
@@ -15411,6 +15426,7 @@ fn drv_compile_missed(
         mi = mi + 1
       }
       let qmv = qbe_macos_ver
+      let qseh = qbe_seh
       let qb = qbe_bin
       let qt = qbe_target
       scope(world, fn(s : Scope) -> Unit {
@@ -15420,7 +15436,7 @@ fn drv_compile_missed(
           if spec.length() > 0 {
           spawn(s, fn() -> Unit {
             let lines = drv_split_lines(spec)
-            let argv = drv_qbe_obj_argv(qb, qt, qmv, true)
+            let argv = drv_qbe_obj_argv(qb, qt, qmv, qseh, true)
             let mut li = 0
             while li + 1 < lines.length() {
               argv.push(lines[li])
@@ -15589,6 +15605,7 @@ fn drv_build_nodes_objects_entry(
     Some(DrvWsQbeOverlap::{
       qbe_bin: qbe_bin,
       qbe_macos_ver: qbe_macos_ver,
+      qbe_seh: drv_win_seh(world, qbe_target),
       quiet: false,
     })
   } else {
@@ -17742,7 +17759,7 @@ fn drv_build_targets_with_pin(
         let u_obj = obj_paths[idx]
         let u_tmp = u_obj + ".tmp." + stamp + "_" + idx.to_string()
         if direct_obj {
-          let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, false)
+          let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false)
           argv.push("-o")
           argv.push(u_tmp)
           argv.push(u_ssa)
@@ -17797,7 +17814,7 @@ fn drv_build_targets_with_pin(
       }
       let stamp_base = drv_tmp_tag(world, "unit_qbe_batch")
       if nw == 1 {
-        let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, true)
+        let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, true)
         let tmps : Array[String] = []
         let objs : Array[String] = []
         let mut mi = 0
@@ -17834,6 +17851,7 @@ fn drv_build_targets_with_pin(
         let all_objs : Array[String] = []
         let mask = drv_j2_disable_mask(world)
         let qmv = qbe_macos_ver
+        let qseh = qbe_seh
         let qb = qbe_bin
         let qt = qbe_target
         let mut largest_bytes = -1
@@ -17898,7 +17916,7 @@ fn drv_build_targets_with_pin(
               }
               // Propagate the first failed write; keep the baseline's SSA prefix.
               let mut ok = before.recv().unwrap_or(false)
-              let argv = drv_qbe_obj_argv(qb, qt, qmv, true)
+              let argv = drv_qbe_obj_argv(qb, qt, qmv, qseh, true)
               let mut i = 0
               while ok && i < texts.length() {
                 let path = ssa_paths[i]
@@ -18369,7 +18387,7 @@ fn drv_build_targets_with_pin(
     let obj_tmp = obj_path + ".tmp." + stamp
     let mut published_obj = false
     if direct_obj {
-      let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, false)
+      let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false)
       argv.push("-o")
       argv.push(obj_tmp)
       argv.push(ssa_tmp)
@@ -20830,6 +20848,7 @@ fn drv_build_needed_objects(
     Some(DrvWsQbeOverlap::{
       qbe_bin: qbe_bin,
       qbe_macos_ver: qbe_macos_ver,
+      qbe_seh: drv_win_seh(world, qbe_target),
       quiet: quiet,
     })
   } else {
