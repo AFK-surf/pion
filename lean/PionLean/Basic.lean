@@ -318,6 +318,7 @@ def set (a : Pion.Array α) (i : Std.I32) (x : α) : Result (Pion.Array α) := d
   let l ← listSet a.val i x
   ok ⟨l⟩
 @[simp] def push (a : Pion.Array α) (x : α) : Pion.Array α := ⟨a.val ++ [x]⟩
+@[simp] def extend (a b : Pion.Array α) : Pion.Array α := ⟨a.val ++ b.val⟩
 @[simp] def pop (a : Pion.Array α) : _root_.Option α × Pion.Array α :=
   (a.val.getLast?, ⟨a.val.dropLast⟩)
 def swap (a : Pion.Array α) (i j : Std.I32) : Result (Pion.Array α) := do

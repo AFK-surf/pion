@@ -27150,3 +27150,105 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
   }
   assert_true(min_jnz_ai == 13 && min_jnz_err.contains("jf_13"), "expected earliest strict-jnz at ai=13 (jf_13), got ai=" + min_jnz_ai.to_string() + " err=" + min_jnz_err)
 }
+
+///|
+test "array_extend_native_wasm_verify_and_types" {
+  // 1. Native QBE SSA + pending empty-array refinement + generic Array[T]::extend +
+  //    flat inline RC val struct + Wasm32 zero-import pure-Wasm lowering.
+  let src =
+  #|val struct FlatPair {
+  #|  id : Int64
+  #|  tag : String
+  #|}
+  #|
+  #|fn append_all[T](dst : Array[T], src : Array[T]) -> Unit {
+  #|  dst.extend(src)
+  #|}
+  #|
+  #|pub extern "C" fn test_extend_all() -> Int = "test_extend_all" {
+  #|  let ds = []
+  #|  ds.extend([1.5, 2.5, 3.5])
+  #|  ds.extend(ds)
+  #|  let xs : Array[Int] = [1, 2]
+  #|  append_all(xs, [3, 4, 5])
+  #|  let bs : Array[Byte] = [b'a']
+  #|  bs.extend([b'b', b'c'])
+  #|  let ss : Array[String] = ["hi"]
+  #|  ss.extend(["there"])
+  #|  let fs : Array[FlatPair] = [FlatPair::{ id: 1L, tag: "x" }]
+  #|  fs.extend([FlatPair::{ id: 2L, tag: "y" }])
+  #|  fs.extend(fs)
+  #|  ds.length() + xs.length() + bs.length() + ss.length() + fs.length()
+  #|}
+  let prep = match cli_prepare_qbe_units("ext_ok", ["ext_ok.pion"], [src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "compile failed: " + e)
+      return ()
+    }
+  }
+  let nat_ssa = emit_qbe_unit_entry_target(prep, 0, true, "amd64_sysv", "main", false)
+  assert_true(nat_ssa.contains("call $pion_arr_extend("), "native SSA must call $pion_arr_extend:\n" + nat_ssa)
+
+  // Wasm32 pure-Wasm must emit 0 imports for Array::extend across all element strides
+  let wasm_ssa = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let clean = cleanup_wasm32_rc_ssa_opts(wasm_ssa, 0)
+  let wbytes = emit_wasm_from_ssa(clean)
+  assert_true(wbytes.length() > 64, "expected valid wasm module for Array::extend")
+  assert_eq(test_aa1_extract_import_names(wbytes).length(), 0)
+
+  // Profiled Wasm32 (--profile=alloc,rc) must route pion_arr_extend through host imports
+  let prof_bytes = emit_wasm_from_ssa_units_prof(
+    [clean],
+    false,
+    WASM_PROF_ALLOC | WASM_PROF_RC,
+    fn(_s : String) -> Unit { () },
+  )
+  let prof_imps = test_aa1_extract_import_names(prof_bytes)
+  let mut has_ext_imp = false
+  for sym in prof_imps {
+    if sym == "pion_arr_extend" { has_ext_imp = true }
+  }
+  assert_true(has_ext_imp, "profiled wasm must import pion_arr_extend")
+
+  // 2. Type errors: mismatched element type & ImmArray::extend must be rejected
+  let bad_ty =
+  #|pub fn f() -> Unit {
+  #|  let xs : Array[Int] = [1]
+  #|  xs.extend(["a"])
+  #|}
+  let r_bad_ty = check_source_files("ext_bad_ty", ["t.pion"], [bad_ty])
+  assert_true(r_bad_ty.diagnostics.length() > 0, "mismatched Array::extend element type must fail")
+
+  let bad_imm =
+  #|pub fn f() -> Unit {
+  #|  let xs : ImmArray[Int] = [1, 2]
+  #|  xs.extend([3])
+  #|}
+  let r_bad_imm = check_source_files("ext_bad_imm", ["t.pion"], [bad_imm])
+  assert_true(r_bad_imm.diagnostics.length() > 0, "ImmArray::extend must be rejected")
+
+  // 3. #verify: Unique element type (Array[Array[Int]]) must be rejected; Copy element type allowed
+  let bad_ver =
+  #|#verify
+  #|pub fn v_bad(mut a : Array[Array[Int]], b : Array[Array[Int]]) -> Unit {
+  #|  a.extend(b)
+  #|}
+  let r_ver_bad = check_source_files("ext_bad_ver", ["t.pion"], [bad_ver])
+  let mut got_uniq_err = false
+  for d in r_ver_bad.diagnostics {
+    if d.code == "E_VERIFY_UNSUPPORTED" && d.message.contains("extend") {
+      got_uniq_err = true
+    }
+  }
+  assert_true(got_uniq_err, "#verify Array[Array[Int]]::extend must report E_VERIFY_UNSUPPORTED")
+
+  let ok_ver =
+  #|#verify
+  #|pub fn v_ok(mut a : Array[Int], b : Array[Int]) -> Int {
+  #|  a.extend(b)
+  #|  a.length()
+  #|}
+  let r_ver_ok = check_source_files("ext_ok_ver", ["t.pion"], [ok_ver])
+  assert_eq(r_ver_ok.diagnostics.length(), 0)
+}
