@@ -376,7 +376,7 @@ elif [ "$NATIVE_WIN" -eq 1 ]; then
   grep -q '^ok cxx catch mask = 0$' "$TMP_DIR/run_cxx.log" || { cat "$TMP_DIR/run_cxx.log"; fail "C++ exception through arm64_win frames"; }
   grep -q '^P124 OK$' "$TMP_DIR/run_cxx.log" || { cat "$TMP_DIR/run_cxx.log"; fail "Windows ARM64 C++ run"; }
   echo "  [ok] C++ exception unwound through --seh arm64_win text frames, callee-saved registers intact"
-  clang++ -O1 -DP124_CXX -x c "$DIR/driver.c" -x assembler-with-cpp "$DIR/cs_call.S" "$TMP_DIR/fixseh_direct.obj" \
+  clang++ -O1 -DP124_CXX -x c "$DIR/driver.c" -x assembler-with-cpp "$DIR/cs_call.S" -x none "$TMP_DIR/fixseh_direct.obj" \
     -x c++ "$DIR/exc.cpp" -o "$TMP_DIR/p124_cxx_direct.exe"
   "$TMP_DIR/p124_cxx_direct.exe" | tr -d '\r' > "$TMP_DIR/run_cxx_direct.log" || { cat "$TMP_DIR/run_cxx_direct.log"; fail "Windows ARM64 C++ direct COFF unwind run"; }
   grep -q '^ok cxx catch mask = 0$' "$TMP_DIR/run_cxx_direct.log" || { cat "$TMP_DIR/run_cxx_direct.log"; fail "C++ exception through direct COFF arm64_win frames"; }
