@@ -26753,3 +26753,57 @@ test "p141_wide_3tp_drop_ops_and_prof_mask_demangle" {
   // Profiler DROP_MASK attribution demangler check
   assert_eq(demangle_drop_type_name("pion_drop_mask_0x3"), "(mask 0x3)")
 }
+
+///|
+test "scope_inline_early_return_reaches_scope_end" {
+  // Early `return` inside an inlined `scope(w, fn(s) { ... })` closure must jump
+  // to a local `@scope_end` label before `call $pion_scope_end(l %sc)`, never
+  // returning directly out of the enclosing function.
+  let src =
+    #|pub fn run_early(w : World, early : Bool) -> Int {
+    #|  let done = AtomicInt::new(0)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    let tag = "local_" + early.to_string()
+    #|    spawn(s, fn() -> Unit {
+    #|      let _ = done.fetch_add(tag.length())
+    #|    })
+    #|    if early {
+    #|      return
+    #|    }
+    #|    let _ = done.fetch_add(100)
+    #|  })
+    #|  done.load() + 1
+    #|}
+    #|pub fn run_nested(w : World) -> Int {
+    #|  let acc = AtomicInt::new(0)
+    #|  scope(w, fn(s1 : Scope) -> Unit {
+    #|    scope(w, fn(s2 : Scope) -> Unit {
+    #|      spawn(s2, fn() -> Unit { let _ = acc.fetch_add(10) })
+    #|      return
+    #|    })
+    #|    spawn(s1, fn() -> Unit { let _ = acc.fetch_add(20) })
+    #|    return
+    #|  })
+    #|  acc.load()
+    #|}
+  let cr = check_source_files_full("scope_ret", ["scope_ret.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let f1_s = p18_find_from(ssa, "$pion_fn_run_early(", 0)
+  let f1_e = p18_find_from(ssa, "\n}", f1_s)
+  assert_true(f1_s >= 0 && f1_e > f1_s, ssa)
+  let f1_end = p18_find_from(ssa, "call $pion_scope_end(", f1_s)
+  let f1_ret = p18_find_from(ssa, "\n ret ", f1_s)
+  let f1_lbl = p18_find_from(ssa, "@scope_end_", f1_s)
+  assert_true(f1_lbl > f1_s && f1_lbl < f1_end, "expected @scope_end label before pion_scope_end:\n" + ssa)
+  assert_true(f1_end > f1_s && f1_end < f1_e, "missing pion_scope_end in run_early:\n" + ssa)
+  assert_true(f1_ret > f1_end && f1_ret < f1_e, "ret must only occur AFTER pion_scope_end in run_early:\n" + ssa)
+  // Nested scope: both inner and outer pion_scope_end must occur before ret
+  let f2_s = p18_find_from(ssa, "$pion_fn_run_nested(", 0)
+  let f2_e = p18_find_from(ssa, "\n}", f2_s)
+  assert_true(f2_s >= 0 && f2_e > f2_s, ssa)
+  let f2_end1 = p18_find_from(ssa, "call $pion_scope_end(", f2_s)
+  let f2_end2 = p18_find_from(ssa, "call $pion_scope_end(", f2_end1 + 1)
+  let f2_ret = p18_find_from(ssa, "\n ret ", f2_s)
+  assert_true(f2_end1 > f2_s && f2_end2 > f2_end1 && f2_ret > f2_end2 && f2_ret < f2_e, "nested scope_end order wrong:\n" + ssa)
+}
