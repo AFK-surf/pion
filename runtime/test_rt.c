@@ -52,6 +52,7 @@ static const char *pion_test_tmpdir(void) {
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #ifdef __linux__
 #include <sys/stat.h>
@@ -5603,6 +5604,243 @@ static void test_closure_freeze_and_immortalize(void) {
     pion_rc_dec(hi_slow);
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define PION_TEST_DEEP_N 60000
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PION_TEST_DEEP_N 60000
+#else
+#define PION_TEST_DEEP_N 300000
+#endif
+#else
+#define PION_TEST_DEEP_N 300000
+#endif
+
+static _Atomic int64_t g_deep_ops_freeze_calls = 0;
+
+static void deep_ops_drop(void *p) {
+    void **slots = (void **)p;
+    if (slots[0]) pion_rc_dec(slots[0]);
+}
+
+static void deep_ops_freeze(void *p) {
+    atomic_fetch_add_explicit(&g_deep_ops_freeze_calls, 1, memory_order_relaxed);
+    void **slots = (void **)p;
+    if (slots[0]) pion_rc_freeze(slots[0]);
+}
+
+static void test_deep_freeze_and_immortalize(void) {
+    const int n_mask = PION_TEST_DEEP_N;
+
+    /* 1. 300k-node DROP_MASK linked list: pion_rc_freeze must NOT stack-overflow. */
+    void **head = NULL;
+    void **tail_ref = NULL;
+    for (int i = 0; i < n_mask; i++) {
+        void **node = (void **)pion_alloc_uninit(
+            16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+            (PionDropFn)(uintptr_t)1u);
+        node[0] = head;
+        node[1] = (void *)(uintptr_t)(i + 1);
+        if (i == 0) tail_ref = node;
+        head = node;
+    }
+    pion_rc_freeze(head);
+    assert(test_clo_hdr(head)->owner_tid == 0);
+    assert((test_clo_hdr(head)->flags & PION_FLAG_FROZEN) != 0);
+    assert(test_clo_hdr(tail_ref)->owner_tid == 0);
+    assert((test_clo_hdr(tail_ref)->flags & PION_FLAG_FROZEN) != 0);
+    assert((int)(uintptr_t)tail_ref[1] == 1);
+    pion_rc_dec(head);
+
+    /* 2. Shared-tail DAG crossing depth >= 64: shared node must freeze exactly once
+     *    with shared_rc == 2 (no double-count, no freeze_owner panic). */
+    void **shared = (void **)pion_alloc_uninit(
+        16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+        (PionDropFn)(uintptr_t)1u);
+    shared[0] = pion_str_from_cstr("dag_leaf", 8);
+    shared[1] = NULL;
+    void **chain = shared;
+    pion_rc_inc(shared); /* second ref held via root->slot1 */
+    for (int i = 0; i < 200; i++) {
+        void **node = (void **)pion_alloc_uninit(
+            16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+            (PionDropFn)(uintptr_t)1u);
+        node[0] = chain;
+        node[1] = NULL;
+        chain = node;
+    }
+    void **dag_root = (void **)pion_alloc_uninit(
+        16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+        (PionDropFn)(uintptr_t)3u);
+    dag_root[0] = chain;
+    dag_root[1] = shared;
+    pion_rc_freeze(dag_root);
+    assert(test_clo_hdr(shared)->owner_tid == 0);
+    assert(atomic_load_explicit(&test_clo_hdr(shared)->shared_rc, memory_order_relaxed) == 2u);
+    assert(test_clo_hdr(shared[0])->owner_tid == 0);
+    pion_rc_dec(dag_root);
+
+    /* 3. Deep PION_FLAG_DROP_OPS custom freeze chain (50k nodes). */
+    static const PionTypeOps deep_ops = { deep_ops_drop, deep_ops_freeze };
+    const int n_ops = 50000;
+    atomic_store_explicit(&g_deep_ops_freeze_calls, 0, memory_order_relaxed);
+    void **ops_head = NULL;
+    for (int i = 0; i < n_ops; i++) {
+        void **node = (void **)pion_alloc_uninit(
+            16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_OPS),
+            (PionDropFn)(const void *)&deep_ops);
+        node[0] = ops_head;
+        node[1] = NULL;
+        ops_head = node;
+    }
+    pion_rc_freeze(ops_head);
+    assert(atomic_load_explicit(&g_deep_ops_freeze_calls, memory_order_relaxed) == n_ops);
+    pion_rc_dec(ops_head);
+
+    /* 4. Deep nested Array chain under pion_rc_immortalize (60k nodes),
+     *    verifying root/mid/leaf IMMORTAL, then cleanly tearing down (0 LSan leaks). */
+    const int n_arr = 60000;
+    void **arr_nodes = (void **)malloc((size_t)n_arr * sizeof(void *));
+    assert(arr_nodes != NULL);
+    void *cur = NULL;
+    for (int i = 0; i < n_arr; i++) {
+        void *a = pion_arr_new(1, 1);
+        if (cur) pion_arr_push(a, (int64_t)(uintptr_t)cur);
+        arr_nodes[i] = a;
+        cur = a;
+    }
+    pion_rc_immortalize(cur);
+    assert((test_clo_hdr(arr_nodes[n_arr - 1])->flags & PION_FLAG_IMMORTAL) != 0);
+    assert((test_clo_hdr(arr_nodes[n_arr / 2])->flags & PION_FLAG_IMMORTAL) != 0);
+    assert((test_clo_hdr(arr_nodes[0])->flags & PION_FLAG_IMMORTAL) != 0);
+    for (int i = 0; i < n_arr; i++) {
+        PionHeader *h = test_clo_hdr(arr_nodes[i]);
+        h->flags &= (uint16_t)~PION_FLAG_IMMORTAL;
+        atomic_store_explicit(&h->shared_rc, 1u, memory_order_relaxed);
+    }
+    free(arr_nodes);
+    pion_rc_dec(cur);
+
+    printf("[PASS] deep_freeze_and_immortalize (mask=%d, ops=%d, arr=%d, dag)\n",
+           n_mask, n_ops, n_arr);
+}
+
+static void mt_deep_freeze_consumer(void *arg) {
+    void *ch = arg;
+    int64_t val = 0;
+    assert(pion_chan_recv(ch, &val) == 1);
+    void **head = (void **)(uintptr_t)val;
+    int count = 0;
+    void **cur = head;
+    while (cur) {
+        assert(test_clo_hdr(cur)->owner_tid == 0);
+        count++;
+        cur = (void **)cur[0];
+    }
+    assert(count == PION_TEST_DEEP_N);
+    pion_rc_dec(head);
+}
+
+static void mt_split_arr_worker(void *arg) {
+    void *ch = arg;
+    void *sep = pion_str_from_cstr(",", 1);
+    void *src = pion_str_from_cstr("a,bb,ccc,dddd,eeeee,ffffff,ggggggg,hhhhhhhh,1,22,333", 51);
+    for (int iter = 0; iter < 500; iter++) {
+        void *parts = pion_str_split(src, sep);
+        assert(pion_arr_len(parts) == 11);
+        if ((iter & 31) == 0) {
+            /* Freeze and send every 32nd split array across threads */
+            assert(pion_chan_send(ch, (int64_t)(uintptr_t)parts) == 1);
+        }
+        pion_rc_dec(parts);
+    }
+    pion_rc_dec(src);
+    pion_rc_dec(sep);
+}
+
+#ifndef _WIN32
+static void *foreign_c_thread_fn(void *arg) {
+    void *frozen_str = arg;
+    /* Before any Pion allocation on this raw pthread, tls_state.tid == 0 and
+     * tls_state.slab == NULL. RC on a frozen object (owner_tid == 0) must still
+     * take the atomic shared_rc path, never local_rc. */
+    for (int i = 0; i < 64; i++) {
+        pion_rc_inc(frozen_str);
+        pion_rc_dec(frozen_str);
+    }
+    /* First allocations lazily initialize tls_state.tid (>= 2) and slab. */
+    void *small_obj = pion_alloc_uninit(32, PION_TAG_STRUCT, NULL);
+    void *med_obj = pion_alloc_uninit(4096, PION_TAG_STRUCT, NULL);
+    void *large_obj = pion_alloc_uninit(128 * 1024, PION_TAG_STRUCT, NULL);
+    uint64_t tid = pion_cur_tid();
+    assert(tid >= 2u);
+    assert(test_clo_hdr(small_obj)->owner_tid == (uint32_t)tid);
+    assert(test_clo_hdr(med_obj)->owner_tid == (uint32_t)tid);
+    assert(test_clo_hdr(large_obj)->owner_tid == (uint32_t)tid);
+    pion_rc_dec(small_obj);
+    pion_rc_dec(med_obj);
+    pion_rc_dec(large_obj);
+    pion_rc_dec(frozen_str);
+    return NULL;
+}
+#endif
+
+static void test_mt_deep_freeze_and_tls_hotpaths(void) {
+    /* 1. Build 300k-node list on main thread, send through Channel (triggers pion_rc_freeze),
+     *    receive and destroy on worker thread (triggers pion_destroy worklist in MT). */
+    void *ch = pion_chan_new(4, 1);
+    void **head = NULL;
+    for (int i = 0; i < PION_TEST_DEEP_N; i++) {
+        void **node = (void **)pion_alloc_uninit(
+            16, (uint16_t)(PION_TAG_STRUCT | PION_FLAG_DROP_MASK),
+            (PionDropFn)(uintptr_t)1u);
+        node[0] = head;
+        node[1] = (void *)(uintptr_t)i;
+        head = node;
+    }
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, mt_deep_freeze_consumer, ch);
+    assert(pion_chan_send(ch, (int64_t)(uintptr_t)head) == 1);
+    pion_rc_dec(head);
+    pion_scope_end(sc);
+    pion_rc_dec(ch);
+
+    /* 2. Multi-threaded pion_str_split + pion_arr_drop + slab recycling stress. */
+    void *q = pion_chan_new(256, 1);
+    void *wsc = pion_scope_begin();
+    for (int w = 0; w < 4; w++) {
+        pion_scope_spawn(wsc, mt_split_arr_worker, q);
+    }
+    pion_scope_end(wsc);
+    pion_chan_close(q);
+    int recv_cnt = 0;
+    int64_t v = 0;
+    while (pion_chan_recv(q, &v)) {
+        void *parts = (void *)(uintptr_t)v;
+        assert(pion_arr_len(parts) == 11);
+        pion_rc_dec(parts);
+        recv_cnt++;
+    }
+    assert(recv_cnt == 4 * 16);
+    pion_rc_dec(q);
+
+#ifndef _WIN32
+    /* 3. Foreign (non-pion_scope_spawn) pthread touching frozen RC before any
+     *    Pion allocation, then lazily initializing TLS tid/slab across tiers. */
+    void *fstr = pion_str_from_cstr("foreign_thread_frozen", 21);
+    pion_rc_freeze(fstr);
+    pion_rc_inc(fstr);
+    pthread_t fth;
+    assert(pthread_create(&fth, NULL, foreign_c_thread_fn, fstr) == 0);
+    assert(pthread_join(fth, NULL) == 0);
+    assert(atomic_load_explicit(&test_clo_hdr(fstr)->shared_rc, memory_order_acquire) == 1u);
+    pion_rc_dec(fstr);
+#endif
+
+    printf("[PASS] mt_deep_freeze_and_tls_hotpaths (%d-node chan + 4-thread split/drop + foreign pthread)\n",
+           PION_TEST_DEEP_N);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -5644,6 +5882,7 @@ int main(int argc, char **argv) {
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
     test_closure_freeze_and_immortalize();
+    test_deep_freeze_and_immortalize();
 
     test_st_frozen_slab_recycle();
     test_mt_shared_rc();
@@ -5667,6 +5906,7 @@ int main(int argc, char **argv) {
     test_mt_chan_try_and_timeout();
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
+    test_mt_deep_freeze_and_tls_hotpaths();
     test_w3_rt_refactors(argc, argv);
 
     if (run_bench) {
