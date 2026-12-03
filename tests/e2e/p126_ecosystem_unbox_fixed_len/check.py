@@ -38,7 +38,8 @@ def fail(msg):
 
 
 REQUIRED = {
-    'variant': ['sum_bytes', 'through', 'opt_match', 'arg_early', 'show'],
+    'variant': ['sum_bytes', 'through', 'opt_match', 'arg_early', 'show',
+                'sum_bytes_packed', 'through_packed', 'opt_match_packed'],
     'tuple': ['project', 'second_only', 'loop_mix', 'use_wide', 'escape',
               'use_named', 'use_drop_pair', 'scaled', 'use_pair'],
     'fixed': ['probe_fixed_sum', 'probe_imm_sum', 'probe_fixed_alias_write',
@@ -66,6 +67,11 @@ def need(fns, label, name):
 
 
 def check_variant(fns, label, release):
+    for name in ['sum_bytes_packed', 'through_packed', 'opt_match_packed']:
+        fn = need(fns, label, name)
+        allocs = [c for c in calls(fn) if c.startswith('$pion_alloc')]
+        if allocs:
+            fail(f'{label}: packed companion {name} unexpectedly calls {allocs}\n{fn}')
     if not release:
         return
     for name in ['sum_bytes', 'through', 'arg_early']:

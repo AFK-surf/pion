@@ -274,12 +274,24 @@ fn side_effect_unit(log : Array[Int]) -> Bool {
   )
 }
 
+fn make_opt_i64(x : Int64) -> Option[Int64] {
+  Some(x)
+}
+
+fn make_none_i64() -> Option[Int64] {
+  None
+}
+
 fn make_opt_int(x : Int) -> Option[Int] {
   Some(x)
 }
 
 fn make_none_int() -> Option[Int] {
   None
+}
+
+fn make_res_int_mode(ok : Bool, x : Int, m : Mode) -> Result[Int, Mode] {
+  if ok { Ok(x) } else { Err(m) }
 }
 
 fn empty_after[T](x~ : T) -> Option[BoxI] {
@@ -357,14 +369,34 @@ pub fn main(w : World) -> Int {
   must(poly_phys_via_fnval(phys_fn, b1, b1_alias), "poly fnval alias true")
   must(!poly_phys_via_fnval(phys_fn, b1, b2), "poly fnval distinct false")
 
-  // Boxed Option[Int]
+  // Boxed Option[Int64]
+  let oi64_1 = make_opt_i64(7L)
+  let oi64_2 = make_opt_i64(7L)
+  must(physical_equal(oi64_1, oi64_1), "boxed Option[Int64] alias true")
+  must(!physical_equal(oi64_1, oi64_2), "boxed Option[Int64] distinct Some(7L) false")
+  let on64_1 = make_none_i64()
+  let on64_2 = make_none_i64()
+  must(physical_equal(on64_1, on64_2), "boxed Option[Int64] None same CU true")
+
+  // Unboxed 64-bit packed Option[Int] and Result[Int, Mode]
   let oi1 = make_opt_int(7)
   let oi2 = make_opt_int(7)
-  must(physical_equal(oi1, oi1), "boxed Option alias true")
-  must(!physical_equal(oi1, oi2), "boxed Option distinct Some(7) false")
+  let oi3 = make_opt_int(8)
+  must(physical_equal(oi1, oi2), "packed Option[Int] same payload true")
+  must(!physical_equal(oi1, oi3), "packed Option[Int] diff payload false")
   let on1 = make_none_int()
   let on2 = make_none_int()
-  must(physical_equal(on1, on2), "boxed Option None same CU true")
+  must(physical_equal(on1, on2), "packed Option[Int] None true")
+  must(!physical_equal(oi1, on1), "packed Option[Int] Some vs None false")
+  let ri1 = make_res_int_mode(true, -5, Mode::A)
+  let ri2 = make_res_int_mode(true, -5, Mode::B)
+  let re1 = make_res_int_mode(false, 0, Mode::A)
+  let re2 = make_res_int_mode(false, 9, Mode::A)
+  let re3 = make_res_int_mode(false, 0, Mode::B)
+  must(physical_equal(ri1, ri2), "packed Result[Int, Mode] same Ok true")
+  must(physical_equal(re1, re2), "packed Result[Int, Mode] same Err true")
+  must(!physical_equal(re1, re3), "packed Result[Int, Mode] diff Err false")
+  must(!physical_equal(ri1, re1), "packed Result[Int, Mode] Ok vs Err false")
 
   // Niche Option[Struct] & Option[UnitEnum]
   let os1 : Option[BoxI] = Some(b1)

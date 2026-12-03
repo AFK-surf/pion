@@ -493,10 +493,30 @@ fn case10_jtbl_enum_match(e : Tag6) -> Int {
   }
 }
 
-// (10c) Tail Option[Int] scalarized match into caller slots (`qbe_emit_tail_opt_res_expr_into_slots`)
-// Outer `match` over `EBlock([EMatch(make_res_str(...))])` returning boxed `Option[Int]` triggers
+// (10c) Tail Option[Int64] scalarized match into caller slots (`qbe_emit_tail_opt_res_expr_into_slots`)
+// Outer `match` over `EBlock([EMatch(make_res_str(...))])` returning boxed `Option[Int64]` triggers
 // `qbe_try_emit_opt_res_scalarized` -> `qbe_emit_tail_opt_res_expr_into_slots` -> `@scnm_ok`/`@scnm_err`!
 fn case10c_tail_opt_slot_match(ok_flag : Bool, a : String, b : String) -> Int {
+  match {
+    match make_res_str(ok_flag, a, b) {
+      Ok(s) => {
+        let p = str_data_ptr(s)
+        Some((drop_owner([s]) + p91_c_str_sum(p)).to_int64())
+      }
+      Err(e) => {
+        let p = str_data_ptr(e)
+        Some((drop_owner([e]) + p91_c_str_sum(p)).to_int64())
+      }
+    }
+  } {
+    Some(v) => v as Int
+    None => 0
+  }
+}
+
+// (10d) Tail packed Option[Int] match companion: verifies data-ptr pinning on the
+// packed 64-bit Option[Int] path (no heap Option allocation).
+fn case10d_tail_packed_opt_match(ok_flag : Bool, a : String, b : String) -> Int {
   match {
     match make_res_str(ok_flag, a, b) {
       Ok(s) => {
@@ -539,7 +559,8 @@ pub fn main(world : World) -> Int {
   let r9b = case9b_and_cond_only_ptr(Some("co" + "nd")) + case9c_and3_early_ret(Some("an" + "d3"), true)
   let r10a = case10_scalar_opt_match(true, "sc", "al") + case10_scalar_opt_match(false, "sc", "al")
   let r10c = case10c_tail_opt_slot_match(true, "to", "pt") + case10c_tail_opt_slot_match(false, "to", "pt")
-  let r10 = r10a + case10_jtbl_enum_match(Tag6::B("jt" + "bl")) + r10c
+  let r10d = case10d_tail_packed_opt_match(true, "to", "pt") + case10d_tail_packed_opt_match(false, "to", "pt")
+  let r10 = r10a + case10_jtbl_enum_match(Tag6::B("jt" + "bl")) + r10c + r10d
   let r11 = case11_c_for_init("fo", "r")
   io_println(
     world,
@@ -583,9 +604,9 @@ EOF
 # r8a: 1 + "guard"(531) = 532; r8b: 1 + "fuse"(435) = 436; r8c: 1 + "inl"(323) = 324; r8d: 1 + "arm"(320) = 321 -> r8 = 1613
 # r9: len("Z_outer_ed")(10) + "hi!"(242) = 252
 # r9b: (1 + "cond"(420) = 421) + (1 + "and3"(358) = 359) = 780
-# r10: (420 + 420 = 840) + (1 + "jtbl"(428) = 429) + (456 + 456 = 912) = 2181
+# r10: (420 + 420 = 840) + (1 + "jtbl"(428) = 429) + (456 + 456 = 912) + (456 + 456 = 912) = 3093
 # r11: 1 + "for"(327) = 328
-EXPECTED="p91_data_ptr_safety ok r1=1234 r2=422 r3=719 r4=1728 r5=363 r6=273 r7=569 r8=1613 r9=252 r9b=780 r10=2181 r11=328"
+EXPECTED="p91_data_ptr_safety ok r1=1234 r2=422 r3=719 r4=1728 r5=363 r6=273 r7=569 r8=1613 r9=252 r9b=780 r10=3093 r11=328"
 
 DEV_OUT=$("$PIONC" run "$PKG_DIR")
 echo "p91_data_ptr_safety dev -> $DEV_OUT"
