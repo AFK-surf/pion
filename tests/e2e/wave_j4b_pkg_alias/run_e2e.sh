@@ -2169,6 +2169,10 @@ import "proxy"
 pub fn wrap(a : proxy::Addr) -> Int {
   a.port + proxy::addr_tag()
 }
+
+pub fn ss_tag() -> Int {
+  proxy::addr_tag()
+}
 EOF
 git -C "$MONO_WORK" init -q
 git -C "$MONO_WORK" config user.email "test@example.com"
@@ -2393,6 +2397,229 @@ pub fn main(world : World) -> Int {
 }
 EOF
 run_native_and_wasm "$ALIAS_PIN/app" "alias_pin=124" "alias_pin_isolation"
-echo "21. Monorepo diamond root_pins convergence (cold symlink CAS, ws root/member, alias isolation) + split-identity E_TYPE_MISMATCH fixit -> OK"
+
+# 21e. P1-1 regression: standalone root's direct pin (Tier 2: proxy-v0.1.1) MUST beat
+#      a transitive local path dep's conflicting pin (Tier 3: proxy-v0.1.2).
+P1_1="$TMP_DIR/p1_1_standalone_tier"
+mkdir -p "$P1_1/util/src" "$P1_1/app/src"
+cat > "$P1_1/util/pion.toml" <<EOF
+[package]
+name = "util"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
+EOF
+cat > "$P1_1/util/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn util_tag() -> Int { proxy::addr_tag() }
+EOF
+cat > "$P1_1/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+util = { path = "../util" }
+EOF
+cat > "$P1_1/app/src/main.pion" <<'EOF'
+import "proxy"
+import "shadowsocks"
+import "util"
+
+pub fn main(world : World) -> Int {
+  let v = shadowsocks::wrap(proxy::make_addr(5)) + util::util_tag()
+  io_println(world, "p1_1=" + v.to_string())
+  0
+}
+EOF
+run_native_and_wasm "$P1_1/app" "p1_1=55" "p1_1_tier2_beats_tier3"
+
+# 21f. P1-2 regression: workspace member name (Tier 1: local proxy) MUST beat a sibling
+#      member's git dep of the same name (Tier 2: proxy-v0.1.2) at both ws root & member dir.
+P1_2="$TMP_DIR/p1_2_ws_member_tier"
+mkdir -p "$P1_2/proxy/src" "$P1_2/app/src" "$P1_2/other/src"
+cat > "$P1_2/pion.toml" <<'EOF'
+[workspace]
+members = ["proxy", "app", "other"]
+EOF
+cat > "$P1_2/proxy/pion.toml" <<'EOF'
+[package]
+name = "proxy"
+version = "0.1.0"
+EOF
+cat > "$P1_2/proxy/src/lib.pion" <<'EOF'
+pub struct Addr {
+  pub port : Int
+}
+
+pub fn make_addr(p : Int) -> Addr {
+  Addr::{ port: p }
+}
+
+pub fn addr_tag() -> Int { 77 }
+EOF
+cat > "$P1_2/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+proxy = { path = "../proxy" }
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+EOF
+cat > "$P1_2/app/src/main.pion" <<'EOF'
+import "proxy"
+import "shadowsocks"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "p1_2=" + shadowsocks::wrap(proxy::make_addr(1)).to_string())
+  0
+}
+EOF
+cat > "$P1_2/other/pion.toml" <<EOF
+[package]
+name = "other"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
+EOF
+cat > "$P1_2/other/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn other_tag() -> Int { proxy::addr_tag() }
+EOF
+"$PIONC" check --json "$P1_2" | grep -q '"ok":true'
+"$PIONC" check --json "$P1_2/app" | grep -q '"ok":true'
+run_native_and_wasm "$P1_2/app" "p1_2=78" "p1_2_tier1_beats_tier2"
+
+# 21g. P1-3 regression + lazy offline safety: workspace member `a` pins proxy-v0.1.1
+#      (and also has an unrelated unrequested git dep), while independent member `b`
+#      depends only on shadowsocks@ss-v0.1.0. `test ws`, `test ws/packages/b`, and
+#      `build ws/packages/b` MUST all resolve `b` to proxy-v0.1.1 (20), keep `pion.lock`
+#      identical, and pass `--locked --offline` without fetching unrelated sibling deps.
+P1_3="$TMP_DIR/p1_3_invoc_indep"
+mkdir -p "$P1_3/packages/a/src" "$P1_3/packages/b/src"
+cat > "$P1_3/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/a", "packages/b"]
+EOF
+cat > "$P1_3/packages/a/pion.toml" <<EOF
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
+EOF
+cat > "$P1_3/packages/a/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn a_tag() -> Int { proxy::addr_tag() }
+EOF
+cat > "$P1_3/packages/b/pion.toml" <<EOF
+[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+EOF
+cat > "$P1_3/packages/b/src/main.pion" <<'EOF'
+import "shadowsocks"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "p1_3=" + shadowsocks::ss_tag().to_string())
+  0
+}
+EOF
+cat > "$P1_3/packages/b/src/b_test.pion" <<'EOF'
+import "shadowsocks"
+
+test "independent member resolves same Tier-2 pin from root and member" {
+  if shadowsocks::ss_tag() != 20 {
+    panic("expected 20")
+  }
+}
+EOF
+"$PIONC" test "$P1_3" >/dev/null
+P1_3_LOCK_BEFORE="$(cat "$P1_3/pion.lock")"
+"$PIONC" test --locked --offline "$P1_3/packages/b" >/dev/null
+run_native_and_wasm "$P1_3/packages/b" "p1_3=20" "p1_3_invoc_indep"
+if [ "$(cat "$P1_3/pion.lock")" != "$P1_3_LOCK_BEFORE" ]; then
+  echo "FAIL: p1_3 pion.lock drifted between ws root and member invocation!" >&2
+  exit 1
+fi
+# Lazy Tier-2 safety: adding an unrelated unreachable git dep on member `a` must NOT
+# break `pionc build/test --locked --offline` on independent member `b` (which never asks for it).
+cat >> "$P1_3/packages/a/pion.toml" <<'EOF'
+unrelated_unreachable = { git = "file:///nonexistent/pion-lazy-pin-guard.git", tag = "v0" }
+EOF
+"$PIONC" test --locked --offline "$P1_3/packages/b" >/dev/null
+
+# 21h. P2 Case C regression: two workspace members pinning the SAME commit rev via two
+#      distinct git URLs MUST remain ambiguous (fail-closed, order-independent -> ss_tag == 10).
+MONO_GIT_MIRROR="$TMP_DIR/mono_pkgs_mirror.git"
+git clone -q --bare "$MONO_WORK" "$MONO_GIT_MIRROR"
+P2_C="$TMP_DIR/p2_c_distinct_url"
+mkdir -p "$P2_C/packages/m1/src" "$P2_C/packages/m2/src" "$P2_C/packages/b/src"
+cat > "$P2_C/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/m1", "packages/m2", "packages/b"]
+EOF
+cat > "$P2_C/packages/m1/pion.toml" <<EOF
+[package]
+name = "m1"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT", rev = "$REV_P1", subdir = "packages/proxy" }
+EOF
+cat > "$P2_C/packages/m1/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn t1() -> Int { proxy::addr_tag() }
+EOF
+cat > "$P2_C/packages/m2/pion.toml" <<EOF
+[package]
+name = "m2"
+version = "0.1.0"
+
+[dependencies]
+proxy = { git = "file://$MONO_GIT_MIRROR", rev = "$REV_P1", subdir = "packages/proxy" }
+EOF
+cat > "$P2_C/packages/m2/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn t2() -> Int { proxy::addr_tag() }
+EOF
+cat > "$P2_C/packages/b/pion.toml" <<EOF
+[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
+EOF
+cat > "$P2_C/packages/b/src/main.pion" <<'EOF'
+import "shadowsocks"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "p2_c=" + shadowsocks::ss_tag().to_string())
+  0
+}
+EOF
+cat > "$P2_C/packages/b/src/b_test.pion" <<'EOF'
+import "shadowsocks"
+
+test "distinct git URLs at same rev remain ambiguous" {
+  if shadowsocks::ss_tag() != 10 {
+    panic("expected 10")
+  }
+}
+EOF
+"$PIONC" test "$P2_C" >/dev/null
+"$PIONC" test "$P2_C/packages/b" >/dev/null
+run_native_and_wasm "$P2_C/packages/b" "p2_c=10" "p2_c_distinct_url_ambiguous"
+echo "21. Monorepo diamond tiered lazy root_pins (cold symlink CAS, P1-1/2/3, P2 distinct URL, alias isolation) + split-identity E_TYPE_MISMATCH fixit -> OK"
 
 echo "PASS: wave_j4b_pkg_alias"
