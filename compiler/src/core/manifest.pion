@@ -1650,6 +1650,7 @@ fn topo_dfs(
   stack : Array[String],
   order : Array[Int],
   diags : Array[Diagnostic],
+  emit_unknown : Bool,
 ) -> Unit {
   color[idx] = 1
   stack.push(names[idx])
@@ -1659,16 +1660,18 @@ fn topo_dfs(
     let dep_name = cur_deps[i]
     match name_to_idx.get(dep_name) {
       None =>
-        diags.push(
-          diag_new(
-            span_new(names[idx] + "/pion.toml", 1, 1),
-            "E_UNKNOWN_PACKAGE",
-            "unknown dependency package `" + dep_name + "` required by `" + names[idx] + "`",
-            "defined package in [dependencies]",
-            dep_name,
-            "add `" + dep_name + " = { path = \"...\" }` to `pion.toml`",
-          ),
-        )
+        if emit_unknown {
+          diags.push(
+            diag_new(
+              span_new(names[idx] + "/pion.toml", 1, 1),
+              "E_UNKNOWN_PACKAGE",
+              "unknown dependency package `" + dep_name + "` required by `" + names[idx] + "`",
+              "defined package in [dependencies]",
+              dep_name,
+              "add `" + dep_name + " = { path = \"...\" }` to `pion.toml`",
+            ),
+          )
+        }
       Some(didx) =>
         if color[didx] == 1 {
           let sb = StringBuilder()
@@ -1697,7 +1700,7 @@ fn topo_dfs(
             ),
           )
         } else if color[didx] == 0 {
-          topo_dfs(didx, names, deps, name_to_idx, color, stack, order, diags)
+          topo_dfs(didx, names, deps, name_to_idx, color, stack, order, diags, emit_unknown)
         }
     }
     i = i + 1
@@ -1708,13 +1711,73 @@ fn topo_dfs(
 }
 
 ///|
+fn topo_heap_less(names : Array[String], a : Int, b : Int) -> Bool {
+  lock_str_less(names[a], names[b]) || (names[a] == names[b] && a < b)
+}
+
+///|
+fn topo_heap_push(heap : Array[Int], names : Array[String], elem : Int) -> Unit {
+  heap.push(elem)
+  let mut i = heap.length() - 1
+  while i > 0 {
+    let p = (i - 1) / 2
+    if topo_heap_less(names, heap[i], heap[p]) {
+      let tmp = heap[p]
+      heap[p] = heap[i]
+      heap[i] = tmp
+      i = p
+    } else {
+      break
+    }
+  }
+}
+
+///|
+fn topo_heap_pop(heap : Array[Int], names : Array[String]) -> Int {
+  let top = heap[0]
+  let last_idx = heap.length() - 1
+  let last = heap[last_idx]
+  let _ = heap.pop()
+  let n = heap.length()
+  if n > 0 {
+    heap[0] = last
+    let mut i = 0
+    while true {
+      let left = i * 2 + 1
+      let right = left + 1
+      let mut best = i
+      if left < n && topo_heap_less(names, heap[left], heap[best]) {
+        best = left
+      }
+      if right < n && topo_heap_less(names, heap[right], heap[best]) {
+        best = right
+      }
+      if best == i {
+        break
+      }
+      let tmp = heap[i]
+      heap[i] = heap[best]
+      heap[best] = tmp
+      i = best
+    }
+  }
+  top
+}
+
+///|
+/// Canonical lexicographically-smallest Kahn topological sort by package name.
+/// Because any package's transitive dependency closure is downward-closed in
+/// the DAG, restricting this order to a package's transitive closure produces
+/// an identical dependency order regardless of workspace root, member listing,
+/// manifest `[dependencies]` ordering, or unrelated sibling packages.
 pub fn topo_sort_packages(
   pkg_names : Array[String],
   pkg_deps : Array[Array[String]],
 ) -> TopoSortResult {
   let n = pkg_names.length()
   let name_to_idx : Map[String, Int] = Map([])
-  let color : Array[Int] = []
+  let in_deg : Array[Int] = []
+  let dependents : Array[Array[Int]] = []
   let diags : Array[Diagnostic] = []
   let mut i = 0
   while i < n {
@@ -1733,19 +1796,86 @@ pub fn topo_sort_packages(
     } else {
       name_to_idx.set(pname, i)
     }
+    in_deg.push(0)
+    dependents.push([])
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    let cur_deps = pkg_deps[i]
+    let seen_dep : Map[Int, Bool] = Map([])
+    let mut j = 0
+    while j < cur_deps.length() {
+      let dep_name = cur_deps[j]
+      match name_to_idx.get(dep_name) {
+        None =>
+          diags.push(
+            diag_new(
+              span_new(pkg_names[i] + "/pion.toml", 1, 1),
+              "E_UNKNOWN_PACKAGE",
+              "unknown dependency package `" + dep_name + "` required by `" + pkg_names[i] + "`",
+              "defined package in [dependencies]",
+              dep_name,
+              "add `" + dep_name + " = { path = \"...\" }` to `pion.toml`",
+            ),
+          )
+        Some(didx) =>
+          if !seen_dep.contains(didx) {
+            seen_dep.set(didx, true)
+            in_deg[i] = in_deg[i] + 1
+            if didx != i {
+              dependents[didx].push(i)
+            }
+          }
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if diags.length() == 0 {
+    let ready : Array[Int] = []
+    i = 0
+    while i < n {
+      if in_deg[i] == 0 {
+        topo_heap_push(ready, pkg_names, i)
+      }
+      i = i + 1
+    }
+    let order : Array[Int] = []
+    while ready.length() > 0 {
+      let u = topo_heap_pop(ready, pkg_names)
+      order.push(u)
+      let children = dependents[u]
+      let mut ci = 0
+      while ci < children.length() {
+        let v = children[ci]
+        in_deg[v] = in_deg[v] - 1
+        if in_deg[v] == 0 {
+          topo_heap_push(ready, pkg_names, v)
+        }
+        ci = ci + 1
+      }
+    }
+    if order.length() == n {
+      return TopoSortResult::{ order: order, diagnostics: diags }
+    }
+  }
+  let color : Array[Int] = []
+  i = 0
+  while i < n {
     color.push(0)
     i = i + 1
   }
-  let order : Array[Int] = []
+  let dfs_order : Array[Int] = []
   let stack : Array[String] = []
   i = 0
   while i < n {
     if color[i] == 0 {
-      topo_dfs(i, pkg_names, pkg_deps, name_to_idx, color, stack, order, diags)
+      topo_dfs(i, pkg_names, pkg_deps, name_to_idx, color, stack, dfs_order, diags, false)
     }
     i = i + 1
   }
-  TopoSortResult::{ order: order, diagnostics: diags }
+  TopoSortResult::{ order: dfs_order, diagnostics: diags }
 }
 
 ///|
