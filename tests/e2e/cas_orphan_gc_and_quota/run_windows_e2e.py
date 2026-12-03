@@ -195,7 +195,42 @@ def main():
         finally:
             release_win_lock(lk_tok)
 
-        print("[PASS] Windows CAS E2E (eviction, 30% sub-quota, peer pin, junction root, reparse boundary)")
+        # 4. Automatic post-run sweep adopts restored cross-toolchain obj/cstub_* and obj/rc_*
+        cas4 = os.path.join(tmp, "cas4_adopt")
+        os.makedirs(os.path.join(cas4, "obj"), exist_ok=True)
+        h64 = "0123456789abcdef" * 4
+        cstub_o = os.path.join(cas4, "obj", f"cstub_{h64}.o")
+        cstub_d = os.path.join(cas4, "obj", f"cstub_dep_{h64}.deps")
+        rc_res = os.path.join(cas4, "obj", f"rc_{h64}.res")
+        stale_bad = os.path.join(cas4, "obj", "win_bad_orphan.o")
+        zero_cstub = os.path.join(cas4, "obj", f"cstub_{'0' * 64}.o")
+        for p, data in [
+            (cstub_o, b"O" * 2048),
+            (cstub_d, b"v3\n"),
+            (rc_res, b"R" * 1024),
+            (stale_bad, b"X" * 1024),
+            (zero_cstub, b""),
+        ]:
+            with open(p, "wb") as f:
+                f.write(data)
+            os.utime(p, (old_t, old_t))
+        run_pionc(pionc, ["build", src1, "-o", os.path.join(tmp, "hello_adopt.exe")], cas4)
+        assert os.path.isfile(cstub_o) and os.path.getsize(cstub_o) == 2048
+        assert os.path.isfile(cstub_d) and os.path.getsize(cstub_d) == 3
+        assert os.path.isfile(rc_res) and os.path.getsize(rc_res) == 1024
+        assert not os.path.exists(stale_bad), "stale non-cstub orphan survived auto sweep on Windows"
+        assert not os.path.exists(zero_cstub), "0-byte cstub survived auto sweep on Windows"
+        idx4 = {}
+        with open(os.path.join(cas4, "index.tsv"), "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) == 3:
+                    idx4[parts[0]] = int(parts[1])
+        assert idx4.get(f"cstub_{h64}") == 2048, idx4
+        assert idx4.get(f"cstub_dep_{h64}") == 3, idx4
+        assert idx4.get(f"rc_{h64}") == 1024, idx4
+
+        print("[PASS] Windows CAS E2E (eviction, 30% sub-quota, peer pin, junction root, reparse boundary, cstub/rc adopt)")
     finally:
         # Remove junctions before rmtree so external dirs are untouched cleanly
         for j in (
