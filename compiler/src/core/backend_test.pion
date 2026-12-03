@@ -20788,7 +20788,7 @@ test "wave2_pr_e_wasm_size_opts_unit_checks" {
     native_math_wrappers: Map([]),
     func_sig_idxs: [],
     plugin_abi: false,
-    err: "",
+    frozen: None,
   }
   let body_f64 = wasm_compile_func(ctx_cast, parsed_cast.funcs[0], None)
   let body_f32 = wasm_compile_func(ctx_cast, parsed_cast.funcs[1], None)
@@ -26882,4 +26882,271 @@ test "scope_inline_early_return_reaches_scope_end" {
   let f4_end = p18_find_from(ssa, "call $pion_scope_end(", f4_s)
   let f4_oob = p18_find_from(ssa, "call $pion_panic_oob(", f4_end)
   assert_true(f4_s >= 0 && f4_end > f4_s && f4_oob > f4_end && f4_oob < f4_e, "missing OOB check after scope_end in probe_oob_str:\n" + ssa)
+}
+
+///|
+test "wasm_fmap_int_i64_str_roundtrip" {
+  // Empty maps
+  let ei = wasm_fmap_int_from_int_map(Map([]))
+  assert_true(wasm_fmap_int_get(ei, "x") is None, "empty int fmap")
+  let eb = wasm_fmap_int_from_bool_map(Map([]))
+  assert_true(!wasm_fmap_int_contains(eb, "x"), "empty bool fmap")
+  let e64 = wasm_fmap_i64_from_map(Map([]))
+  assert_true(wasm_fmap_i64_get(e64, "x") is None, "empty i64 fmap")
+  let es = wasm_fmap_str_from_map(Map([]))
+  assert_true(wasm_fmap_str_get(es, "x") is None, "empty str fmap")
+
+  // Populated maps with empty-string key + 256 keys (forces table growth and collisions)
+  let mi : Map[String, Int] = Map([])
+  let mb : Map[String, Bool] = Map([])
+  let m64 : Map[String, Int64] = Map([])
+  let ms : Map[String, String] = Map([])
+  mi.set("", 777)
+  mb.set("", true)
+  m64.set("", -999999999999L)
+  ms.set("", "empty_val")
+  let mut i = 0
+  while i < 256 {
+    let k = "sym_key_" + i.to_string() + "_tail"
+    mi.set(k, i * 13 - 5)
+    if i % 2 == 0 {
+      mb.set(k, true)
+    }
+    m64.set(k, i.to_int64() * 1000000007L)
+    ms.set(k, "canon_" + (i % 17).to_string())
+    i = i + 1
+  }
+  let fi = wasm_fmap_int_from_int_map(mi)
+  let fb = wasm_fmap_int_from_bool_map(mb)
+  let f64 = wasm_fmap_i64_from_map(m64)
+  let fs = wasm_fmap_str_from_map(ms)
+
+  match wasm_fmap_int_get(fi, "") {
+    Some(v) => assert_true(v == 777, "empty key int val")
+    None => assert_true(false, "missing empty key int")
+  }
+  assert_true(wasm_fmap_int_contains(fb, ""), "empty key bool")
+  match wasm_fmap_i64_get(f64, "") {
+    Some(v) => assert_true(v == -999999999999L, "empty key i64 val")
+    None => assert_true(false, "missing empty key i64")
+  }
+  match wasm_fmap_str_get(fs, "") {
+    Some(v) => assert_true(v == "empty_val", "empty key str val")
+    None => assert_true(false, "missing empty key str")
+  }
+  i = 0
+  while i < 256 {
+    let k = "sym_key_" + i.to_string() + "_tail"
+    match wasm_fmap_int_get(fi, k) {
+      Some(v) => assert_true(v == i * 13 - 5, "int val mismatch")
+      None => assert_true(false, "missing int key " + k)
+    }
+    assert_true(wasm_fmap_int_contains(fb, k) == (i % 2 == 0), "bool mismatch")
+    match wasm_fmap_i64_get(f64, k) {
+      Some(v) => assert_true(v == i.to_int64() * 1000000007L, "i64 val mismatch")
+      None => assert_true(false, "missing i64 key " + k)
+    }
+    match wasm_fmap_str_get(fs, k) {
+      Some(v) => assert_true(v == "canon_" + (i % 17).to_string(), "str val mismatch")
+      None => assert_true(false, "missing str key " + k)
+    }
+    assert_true(wasm_fmap_int_get(fi, k + "_missing") is None, "absent int key")
+    assert_true(wasm_fmap_str_get(fs, k + "_missing") is None, "absent str key")
+    i = i + 1
+  }
+}
+
+///|
+fn wasm_test_make_sim_par_hooks(stride : Int) -> WasmParHooks {
+  WasmParHooks::{
+    parallel: true,
+    run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
+      let out : Array[WasmDedupR0Chunk] = []
+      let mut w = 0
+      while w < stride {
+        out.push(wasm_dedup_r0_stride(inp, w, stride))
+        w = w + 1
+      }
+      out
+    },
+    run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
+      let out : Array[ImmArray[String]] = []
+      let mut w = 0
+      while w < stride {
+        out.push(wasm_dedup_fp_stride(inp, w, stride))
+        w = w + 1
+      }
+      out
+    },
+    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
+      on_main()
+      let out : Array[WasmCompileChunk] = []
+      let mut w = 0
+      while w < stride {
+        out.push(wasm_compile_stride(inp, w, stride))
+        w = w + 1
+      }
+      out
+    },
+  }
+}
+
+///|
+test "wasm_parallel_emit_parity_and_first_error_determinism" {
+  // 1. Build a 96-function SSA module with duplicates (dedup + aliases), nested loops
+  //    (outlining -> direct_fis + extra_funcs + cfg_cache), data globals, and fn ptrs.
+  let sb = StringBuilder()
+  sb.write_string("data $g_seed = align 8 { l 42 }\n")
+  let mut i = 0
+  while i < 96 {
+    if i < 40 {
+      // 40 identical non-exported functions that dedup into 1 canonical body
+      sb.write_string("function l $dup_" + i.to_string() + "(l %x) {\n@start\n  %y =l add %x, 7\n  ret %y\n}\n")
+    } else if i < 76 {
+      // 36 distinct functions calling duplicates and reading data global
+      let dup_idx = i % 40
+      sb.write_string(
+        "function l $fn_" + i.to_string() + "(l %x) {\n@start\n  %g =l loadl $g_seed\n  %a =l add %x, " +
+        i.to_string() +
+        "\n  %b =l call $dup_" + dup_idx.to_string() + "(l %a)\n  %r =l add %b, %g\n  ret %r\n}\n",
+      )
+    } else {
+      // 20 nested-loop functions exercising loop outlining & cfg_cache
+      sb.write_string(
+        "function l $loop_" + i.to_string() + "(l %n) {\n@start\n  %acc0 =l copy " + i.to_string() +
+        "\n  %i0 =l copy 0\n@outer\n  %acc =l phi @start %acc0, @outer_latch %acc2\n  %oi =l phi @start %i0, @outer_latch %oi2\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner_init, @done\n@inner_init\n  %j0 =l copy 0\n@inner\n  %acc1 =l phi @inner_init %acc, @inner %acc1_next\n  %ji =l phi @inner_init %j0, @inner %ji2\n  %ic =w csltl %ji, %n\n  jnz %ic, @inner_body, @outer_latch\n@inner_body\n  %acc1_next =l add %acc1, %ji\n  %ji2 =l add %ji, 1\n  jmp @inner\n@outer_latch\n  %acc2 =l add %acc1, %oi\n  %oi2 =l add %oi, 1\n  jmp @outer\n@done\n  ret %acc\n}\n",
+      )
+    }
+    i = i + 1
+  }
+  sb.write_string("export function w $main() {\n@start\n  %s0 =l copy 0\n")
+  i = 40
+  while i < 96 {
+    let target = if i < 76 { "$fn_" + i.to_string() } else { "$loop_" + i.to_string() }
+    sb.write_string("  %v" + i.to_string() + " =l call " + target + "(l 3)\n")
+    sb.write_string("  %s" + (i + 1).to_string() + " =l add %s" + i.to_string() + ", %v" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.write_string("  %fp =l copy $fn_40\n  %tot =l add %s96, %fp\n  %w =w copy %tot\n  ret %w\n}\n")
+  let ssa = sb.to_string()
+
+  let ser = wasm_par_hooks_serial()
+  let par4 = wasm_test_make_sim_par_hooks(4)
+  let par3 = wasm_test_make_sim_par_hooks(3)
+  let noop = fn(_s : String) -> Unit { () }
+
+  let b_ser = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], false, 0, 0, noop, ser) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "serial emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  let b_par4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], false, 0, 0, noop, par4) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "par4 emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  let b_par3 = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], false, 0, 0, noop, par3) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "par3 emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  assert_true(b_ser == b_par4, "par4 bytes must match serial byte-for-byte")
+  assert_true(b_ser == b_par3, "par3 bytes must match serial byte-for-byte")
+
+  let bn_ser = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], true, 0, 0, noop, ser) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "serial names emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  let bn_par4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], true, 0, 0, noop, par4) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "par4 names emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  assert_true(bn_ser == bn_par4, "par4 --wasm-names bytes must match serial byte-for-byte")
+
+  // 2. Deterministic first-error parity on multiple conflicting Wasm ABI calls across workers
+  let esb = StringBuilder()
+  esb.write_string("function l $target_a(l %x) {\n@start\n  ret %x\n}\n")
+  esb.write_string("function l $target_b(l %x) {\n@start\n  ret %x\n}\n")
+  esb.write_string("function l $target_c(l %x) {\n@start\n  ret %x\n}\n")
+  i = 0
+  while i < 80 {
+    if i == 11 {
+      // Worker 3 (11 % 4 == 3): earliest conflicting call -> must win over worker 2 (26) and worker 0 (40)
+      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $target_a(w 1, w 2)\n  ret %r\n}\n")
+    } else if i == 26 {
+      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $target_b(w 1, w 2)\n  ret %r\n}\n")
+    } else if i == 40 {
+      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $target_c(w 1, w 2)\n  ret %r\n}\n")
+    } else {
+      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l add %x, " + i.to_string() + "\n  ret %r\n}\n")
+    }
+    i = i + 1
+  }
+  let err_ssa = esb.to_string()
+  let e_ser = match emit_wasm_from_ssa_units_prof_flags_checked_par([err_ssa], false, 0, 0, noop, ser) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+  let e_par4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([err_ssa], false, 0, 0, noop, par4) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+  assert_true(e_ser.length() > 0 && e_ser.contains("target_a"), "expected target_a error, got: " + e_ser)
+  assert_true(e_ser == e_par4, "parallel error must match serial earliest error: ser=" + e_ser + " par4=" + e_par4)
+
+  // 3. Deterministic earliest-ai strict-jnz check across 4 strided R0 workers
+  let jsb = StringBuilder()
+  i = 0
+  while i < 80 {
+    if i == 13 || i == 20 {
+      // Non-w (`l`) jnz operand violates strict-jnz; index 13 (worker 1) must win over 20 (worker 0)
+      jsb.write_string("export function l $jf_" + i.to_string() + "(l %x) {\n@start\n  jnz %x, @t, @f\n@t\n  ret 1\n@f\n  ret 0\n}\n")
+    } else {
+      jsb.write_string("export function l $jf_" + i.to_string() + "(l %x) {\n@start\n  %r =l add %x, " + i.to_string() + "\n  ret %r\n}\n")
+    }
+    i = i + 1
+  }
+  let jnz_ssa = jsb.to_string()
+  let jnz_idx = wasm_index_live_units([jnz_ssa], fn(_s : String) -> Unit { () })
+  let jnz_fidx = WasmLiveFuncIdx::{
+    f_unit: ImmArray::from_array(jnz_idx.f_unit),
+    f_name: ImmArray::from_array(jnz_idx.f_name),
+    f_exp: ImmArray::from_array(jnz_idx.f_exp),
+    f_ha: ImmArray::from_array(jnz_idx.f_ha),
+    f_hb: ImmArray::from_array(jnz_idx.f_hb),
+    f_ba: ImmArray::from_array(jnz_idx.f_ba),
+    f_bb: ImmArray::from_array(jnz_idx.f_bb),
+    dead_icp: wasm_fmap_int_empty(),
+  }
+  let jnz_inp = WasmDedupR0Input::{
+    units: ImmArray::from_array([jnz_ssa]),
+    fidx: jnz_fidx,
+    aliases: wasm_fmap_str_empty(),
+    f_is_root: ImmArray::from_array(Array::make(jnz_idx.f_name.length(), true)),
+  }
+  let r0_chunks = (par4.run_r0)(jnz_inp)
+  let mut min_jnz_ai = -1
+  let mut min_jnz_err = ""
+  i = 0
+  while i < r0_chunks.length() {
+    let ch = r0_chunks[i]
+    if ch.jnz_err.length() > 0 && (min_jnz_ai < 0 || ch.jnz_err_ai < min_jnz_ai) {
+      min_jnz_ai = ch.jnz_err_ai
+      min_jnz_err = ch.jnz_err
+    }
+    i = i + 1
+  }
+  assert_true(min_jnz_ai == 13 && min_jnz_err.contains("jf_13"), "expected earliest strict-jnz at ai=13 (jf_13), got ai=" + min_jnz_ai.to_string() + " err=" + min_jnz_err)
 }

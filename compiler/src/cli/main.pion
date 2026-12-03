@@ -16430,6 +16430,153 @@ fn drv_build_wasm_targets(
 }
 
 ///|
+fn drv_wasm_par_hooks(world : World, jobs : Int) -> WasmParHooks {
+  let nw = if jobs > 8 { 8 } else { jobs }
+  if nw <= 1 {
+    return wasm_par_hooks_serial()
+  }
+  WasmParHooks::{
+    parallel: true,
+    run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
+      let n = inp.fidx.f_name.length()
+      if n < 64 {
+        return [wasm_dedup_r0_stride(inp, 0, 1)]
+      }
+      let eff = if n / 16 < nw { n / 16 } else { nw }
+      if eff <= 1 {
+        return [wasm_dedup_r0_stride(inp, 0, 1)]
+      }
+      let chans : Array[Channel[WasmDedupR0Chunk]] = []
+      let mut c0_opt : Option[WasmDedupR0Chunk] = None
+      scope(world, fn(s : Scope) -> Unit {
+        let mut w = 1
+        while w < eff {
+          let ch : Channel[WasmDedupR0Chunk] = Channel::new(1)
+          chans.push(ch)
+          let wid = w
+          spawn(s, fn() -> Unit {
+            let _ = ch.send(wasm_dedup_r0_stride(inp, wid, eff))
+          })
+          w = w + 1
+        }
+        c0_opt = Some(wasm_dedup_r0_stride(inp, 0, eff))
+      })
+      let out : Array[WasmDedupR0Chunk] = []
+      match c0_opt {
+        Some(c0) => out.push(c0)
+        None => out.push(wasm_dedup_r0_stride(inp, 0, eff))
+      }
+      let mut w = 1
+      while w < eff {
+        match chans[w - 1].recv() {
+          Some(c) => out.push(c)
+          None => out.push(wasm_dedup_r0_stride(inp, w, eff))
+        }
+        w = w + 1
+      }
+      out
+    },
+    run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
+      let n = inp.cand_lis.length()
+      if n < 64 {
+        return [wasm_dedup_fp_stride(inp, 0, 1)]
+      }
+      let eff = if n / 16 < nw { n / 16 } else { nw }
+      if eff <= 1 {
+        return [wasm_dedup_fp_stride(inp, 0, 1)]
+      }
+      let chans : Array[Channel[ImmArray[String]]] = []
+      let mut c0_opt : Option[ImmArray[String]] = None
+      scope(world, fn(s : Scope) -> Unit {
+        let mut w = 1
+        while w < eff {
+          let ch : Channel[ImmArray[String]] = Channel::new(1)
+          chans.push(ch)
+          let wid = w
+          spawn(s, fn() -> Unit {
+            let _ = ch.send(wasm_dedup_fp_stride(inp, wid, eff))
+          })
+          w = w + 1
+        }
+        c0_opt = Some(wasm_dedup_fp_stride(inp, 0, eff))
+      })
+      let out : Array[ImmArray[String]] = []
+      match c0_opt {
+        Some(c0) => out.push(c0)
+        None => out.push(wasm_dedup_fp_stride(inp, 0, eff))
+      }
+      let mut w = 1
+      while w < eff {
+        match chans[w - 1].recv() {
+          Some(c) => out.push(c)
+          None => out.push(wasm_dedup_fp_stride(inp, w, eff))
+        }
+        w = w + 1
+      }
+      out
+    },
+    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
+      let n = inp.par_fis.length()
+      if n < 64 {
+        on_main()
+        return [wasm_compile_stride(inp, 0, 1)]
+      }
+      let eff = if n / 16 < nw { n / 16 } else { nw }
+      if eff <= 1 {
+        on_main()
+        return [wasm_compile_stride(inp, 0, 1)]
+      }
+      let chans : Array[Channel[WasmCompileChunk]] = []
+      let mut c0_opt : Option[WasmCompileChunk] = None
+      let has_direct = inp.has_direct
+      scope(world, fn(s : Scope) -> Unit {
+        let mut w = if has_direct { 0 } else { 1 }
+        while w < eff {
+          let ch : Channel[WasmCompileChunk] = Channel::new(1)
+          chans.push(ch)
+          let wid = w
+          spawn(s, fn() -> Unit {
+            let _ = ch.send(wasm_compile_stride(inp, wid, eff))
+          })
+          w = w + 1
+        }
+        if has_direct {
+          on_main()
+        } else {
+          on_main()
+          c0_opt = Some(wasm_compile_stride(inp, 0, eff))
+        }
+      })
+      let out : Array[WasmCompileChunk] = []
+      if has_direct {
+        let mut w = 0
+        while w < eff {
+          match chans[w].recv() {
+            Some(c) => out.push(c)
+            None => out.push(wasm_compile_stride(inp, w, eff))
+          }
+          w = w + 1
+        }
+      } else {
+        match c0_opt {
+          Some(c0) => out.push(c0)
+          None => out.push(wasm_compile_stride(inp, 0, eff))
+        }
+        let mut w = 1
+        while w < eff {
+          match chans[w - 1].recv() {
+            Some(c) => out.push(c)
+            None => out.push(wasm_compile_stride(inp, w, eff))
+          }
+          w = w + 1
+        }
+      }
+      out
+    },
+  }
+}
+
+///|
 fn drv_build_wasm_targets_ex(
   world : World,
   targets : Array[String],
@@ -16732,15 +16879,16 @@ fn drv_build_wasm_targets_ex(
           }
           merged_wasm_syms = msb.to_string()
         }
+        let par_hooks = drv_wasm_par_hooks(world, jobs)
         let t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
         let wasm_res = if trace_time {
-          emit_wasm_from_ssa_units_prof_flags_checked(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
+          emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
             let now = clock_now_ms(world)
             io_eprintln(world, "[wasm-time] " + label + "=" + (now - t_stage[0]).to_string() + "ms")
             t_stage[0] = now
-          })
+          }, par_hooks)
         } else {
-          emit_wasm_from_ssa_units_prof_flags_checked(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () })
+          emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, par_hooks)
         }
         let mut wasm_bytes = match wasm_res {
           Ok(b) => b
@@ -16929,7 +17077,18 @@ fn drv_build_wasm_targets_ex(
     }
   }
 
-  let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }) {
+  let sf_par_hooks = drv_wasm_par_hooks(world, jobs)
+  let sf_t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
+  let sf_wasm_res = if trace_time {
+    emit_wasm_from_ssa_units_prof_flags_checked_par([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
+      let now = clock_now_ms(world)
+      io_eprintln(world, "[wasm-time] " + label + "=" + (now - sf_t_stage[0]).to_string() + "ms")
+      sf_t_stage[0] = now
+    }, sf_par_hooks)
+  } else {
+    emit_wasm_from_ssa_units_prof_flags_checked_par([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, sf_par_hooks)
+  }
+  let wasm_bytes = match sf_wasm_res {
     Ok(b) => b
     Err(msg) => return Err(msg)
   }

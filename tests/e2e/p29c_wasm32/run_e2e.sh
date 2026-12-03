@@ -10031,4 +10031,53 @@ assert(ghInst.exports.run() === 314, "good_hyphen_field run mismatch");
 console.log("  wave_p3_plugin_abi (dev+rel+prof+ws+sf+CAS+override+traps+custom_imports+r2+r3): OK");
 ' "$P3_DIR/ws_plugin_dev.wasm" "$P3_DIR/ws_plugin_rel.wasm" "$P3_DIR/ws_default.wasm" "$P3_DIR/ws_nomain.wasm" "$P3_DIR/ws_entry.wasm" "$P3_DIR/ws_plugin_prof.wasm" "$P3_DIR/sf_default.wasm" "$P3_DIR/sf_nomain.wasm" "$P3_DIR/sf_trap.wasm" "$P3_DIR/sf_nomain_trap.wasm" "$P3_DIR/sf_plugin.wasm" "$P3_DIR/user_override.wasm" "$P3_DIR/custom_alloc_dev.wasm" "$P3_DIR/custom_alloc_rel.wasm" "$P3_DIR/abi_sym_collision.wasm" "$P3_DIR/coexist_dev.wasm" "$P3_DIR/coexist_rel.wasm" "$P3_DIR/coexist_rc.wasm" "$P3_DIR/coexist_alloc.wasm" "$P3_DIR/good_hyphen_field.wasm" "$PION_WASM_RT"
 
+echo "=== Parallel Wasm32 emit (--jobs 1 vs --jobs 4 byte-for-byte parity) ==="
+PAR_DIR="$TMP_DIR/par_wasm_emit"
+mkdir -p "$PAR_DIR/cas1" "$PAR_DIR/cas4"
+python3 - "$PAR_DIR/par_app.pion" <<'PY'
+import sys
+out = []
+# 40 identical helpers (dedup) + 40 distinct helpers + 12 nested-loop functions (outlining)
+for i in range(40):
+    out.append(f"fn dup_{i}(x : Int) -> Int {{ x * 3 + 7 }}\n")
+for i in range(40):
+    out.append(f"fn distinct_{i}(x : Int) -> Int {{ dup_{i % 40}(x + {i}) + {i * 2} }}\n")
+for i in range(12):
+    out.append(
+        f"fn nested_{i}(n : Int) -> Int {{\n"
+        f"  let mut acc = {i}\n"
+        f"  let mut a = 0\n"
+        f"  while a < n {{\n"
+        f"    let mut b = 0\n"
+        f"    while b < n {{\n"
+        f"      acc = acc + a * 2 + b\n"
+        f"      b = b + 1\n"
+        f"    }}\n"
+        f"    a = a + 1\n"
+        f"  }}\n"
+        f"  acc\n"
+        f"}}\n"
+    )
+out.append("pub fn main(world : World) -> Int {\n  let mut s = 0\n")
+for i in range(40):
+    out.append(f"  s = s + distinct_{i}(2)\n")
+for i in range(12):
+    out.append(f"  s = s + nested_{i}(3)\n")
+out.append('  io_println(world, "par_wasm_sum=" + s.to_string())\n  0\n}\n')
+open(sys.argv[1], "w").write("".join(out))
+PY
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --jobs 1 -o "$PAR_DIR/j1.wasm" "$PAR_DIR/par_app.pion"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --jobs 4 -o "$PAR_DIR/j4.wasm" "$PAR_DIR/par_app.pion"
+cmp "$PAR_DIR/j1.wasm" "$PAR_DIR/j4.wasm"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas1" "$PIONC" build --release --target wasm32 --wasm-names --jobs 1 -o "$PAR_DIR/j1n.wasm" "$PAR_DIR/par_app.pion"
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$PAR_DIR/cas4" "$PIONC" build --release --target wasm32 --wasm-names --jobs 4 -o "$PAR_DIR/j4n.wasm" "$PAR_DIR/par_app.pion"
+cmp "$PAR_DIR/j1n.wasm" "$PAR_DIR/j4n.wasm"
+PAR_OUT1=$(node "$PION_WASM_RT" "$PAR_DIR/j1.wasm")
+PAR_OUT4=$(node "$PION_WASM_RT" "$PAR_DIR/j4.wasm")
+if [ "$PAR_OUT1" != "$PAR_OUT4" ] || [ -z "$PAR_OUT1" ]; then
+  echo "FAIL: parallel wasm32 output mismatch: j1='$PAR_OUT1' j4='$PAR_OUT4'" >&2
+  exit 1
+fi
+echo "  parallel_wasm32_emit (--jobs 1 == --jobs 4, default & --wasm-names, $PAR_OUT4): OK"
+
 echo "p29c_wasm32 E2E: OK"
