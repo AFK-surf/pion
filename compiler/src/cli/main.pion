@@ -3686,6 +3686,15 @@ fn drv_cas_pin_and_verify_batch(
   if !drv_cas_pin_flush(world, pin) {
     return out
   }
+  let bp_barrier = drv_env_str(world, "PION_TEST_CAS_BATCH_PIN_BARRIER")
+  if bp_barrier.length() > 0 && n >= 2 {
+    let bp_prefix = drv_env_str(world, "PION_TEST_CAS_BATCH_PIN_PREFIX")
+    if bp_prefix.length() == 0 || (keys.length() > 0 && drv_starts_with(keys[0], bp_prefix)) {
+      let _ = c_cli_unsetenv(drv_cpath("PION_TEST_CAS_BATCH_PIN_BARRIER"))
+      let _ = fs_append(world, bp_barrier + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+      let _ = fs_read(world, bp_barrier + "/release.fifo")
+    }
+  }
   let lk = drv_cas_index_lock(world, cache_dir)
   if lk < 0L {
     return out
@@ -5509,7 +5518,8 @@ fn drv_ws_declares_member(
     let norm_pat = drv_normalize_path(ws_mf.workspace_members[i])
     if !drv_str_has_star(norm_pat) {
       let cand = drv_resolve_rel_path(canon_root, norm_pat)
-      if cand == target_canon && drv_canon_dir(world, drv_resolve_rel_path(norm_root, norm_pat)) == target_canon {
+      if cand == target_canon &&
+        drv_canon_dir(world, drv_resolve_rel_path(norm_root, norm_pat)) == target_canon {
         return true
       }
     }
@@ -13607,10 +13617,24 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  let cas_hit_files_present = fn(
+    key : String,
+    primary_path : String,
+    sig_path : String,
+    stub_path : String,
+  ) -> Bool {
+    drv_is_nonempty_regular_file(world, primary_path) &&
+      drv_is_regular_file(sig_path) &&
+      drv_is_regular_file(stub_path) &&
+      (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms"))
+  }
+
   let batch_pin_ready_wave = fn() -> Unit {
     if ready_queue.length() < 2 {
       return
     }
+    // Once the head of `ready_queue` has been checked, defer batching any
+    // newly-unlocked dependents until the current wave drains to them.
     let first_idx = ready_queue[0]
     if first_idx < min_fail_idx && batch_checked[first_idx] {
       return
@@ -13639,10 +13663,7 @@ fn drv_ws_run_dag_ex(
           }
           let sig_path = cache_dir + "/sig/" + key + ".pionsig"
           let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-          if drv_is_nonempty_regular_file(world, primary_path) &&
-            drv_is_regular_file(sig_path) &&
-            drv_is_regular_file(stub_path) &&
-            (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) {
+          if cas_hit_files_present(key, primary_path, sig_path, stub_path) {
             b_idxs.push(idx)
             b_keys.push(key)
             b_paths.push(primary_path)
@@ -13737,10 +13758,7 @@ fn drv_ws_run_dag_ex(
           preverified_hit_key[idx] = ""
         }
         if already_pinned_ok ||
-          (drv_is_nonempty_regular_file(world, primary_path) &&
-            drv_is_regular_file(sig_path) &&
-            drv_is_regular_file(stub_path) &&
-            (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
+          (cas_hit_files_present(key, primary_path, sig_path, stub_path) &&
             drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path])) {
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
@@ -14027,6 +14045,7 @@ fn drv_ws_run_dag_ex(
       return
     }
     stub_paths[idx] = stub_path
+    stub_texts[idx] = None
     if stub_first && pionstub.length() > 0 {
       was_preexisting_hit[idx] = true
     }
@@ -14217,6 +14236,7 @@ fn drv_ws_run_dag_ex(
                   )
                   stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
                   stub_paths[idx] = stub_path
+                  stub_texts[idx] = None
                   was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
                   pkg_was_miss[idx] = true
                   dag_miss_pkgs = dag_miss_pkgs + 1
@@ -14233,6 +14253,7 @@ fn drv_ws_run_dag_ex(
               )
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
+              stub_texts[idx] = None
               was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
               pkg_was_miss[idx] = true
               dag_miss_pkgs = dag_miss_pkgs + 1
