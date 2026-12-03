@@ -101,6 +101,7 @@ compiler/
 ## 3. Core Language Grammar
 
 ### 3.1 Lexical Elements
+- Shebang: an optional Unix shebang `#!...` starting at byte offset `0` on line 1 (when the 3rd byte is not `[`, so `#![verify]` inner attributes at line 1 remain untouched) is ignored up to the first `\n`, preserving 1-based line numbers; `pionc fmt` preserves it verbatim at line 1.
 - Comments: `// line comment` (including `///|` block separators ignored as comments).
 - Identifiers: `[a-zA-Z_][a-zA-Z0-9_]*`
 - Literals:
@@ -954,6 +955,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   | `H_HIGH_RC_TRAFFIC` | `rc_total = inc + dec + atomic_inc + atomic_dec + destroy >= 100000` and one function accounts for `>= 25.0%` of it (`target` = that function) | `top_fn_rc_share_pct` |
   | `H_HIGH_ALLOCATOR_OVERHEAD` | `allocator.peak_reserved_bytes >= 4194304`, live bytes (`managed.inuse_bytes + backing.inuse_bytes`) `> 0`, and `peak_reserved_bytes >= 2 ×` live bytes | `peak_reserved_to_inuse_ratio` |
 - **Diff JSON** (`pionc profile diff --json`): `{"schema_version":1,"target":"...","summary":{"wall_ms":D,"peak_rss_kb":D,"managed_alloc_bytes":D,"managed_alloc_count":D,"managed_inuse_bytes":D,"backing_alloc_bytes":D,"peak_reserved_bytes":D,"rc_total":D},"improved":[F],"regressed":[F],"new":[F],"gone":[F]}` where `D = {"base","patched","delta","delta_pct"}` and `F = {"raw_sym","name","category","status","base_self_cpu_pct","patched_self_cpu_pct","delta_cpu_pct","base_alloc_bytes","patched_alloc_bytes","delta_alloc_bytes","delta_alloc_pct","base_rc_ops","patched_rc_ops","delta_rc_ops"}`. A function counts as improved/regressed only when its CPU-share change (else its relative alloc change) reaches `--min-delta-pct`. Use `diff` to confirm *where* a change moved cost; confirm *how much faster* only with a clean `pionc bench --compare`.
+
+### 5.10 AOT Script Mode (`pionc run -e '<code>'`, `pionc run -`, & Shebang)
+- **`pionc run -e '<code>'` / `pionc run --eval '<code>'` / `pionc run -` (stdin)**: compiles and runs inline Pion code or stdin through the standard QBE + global CAS pipeline (zero interpreter, zero worktree temporary files; works with `--release`, `--target wasm32`, and `--profile`, and hits the global CAS on repeated runs). Arguments after `-e <code>` or `-` (with or without `--`) are passed directly to the script via `world_args(world)`. `-e` / `-` cannot be combined with `--package`. `pionc run -` reads stdin up to EOF (capped at 64 MiB, rejecting NUL bytes) so the executed program observes EOF on stdin; `pionc run -e` leaves stdin untouched for the program.
+- **Auto-wrapping**: when a `-e` or `-` snippet does not declare a top-level `fn main`, `pionc` hoists any leading top-level declarations (`#![...]`, `#attr`, `import`, `struct`, `enum`, `trait`, `impl`, `extern`, named `fn`) above a synthesized `fn main(world : World) -> Unit { ... }` (keeping any line-1 `#!` shebang at byte 0, keeping `world : World` in scope, and preserving exact 1-based diagnostic line numbers; on the first wrapped body line, column numbers are offset by the 33-character `fn main(world : World) -> Unit { ` wrapper prefix, while subsequent lines keep exact line and column; snippets that interleave item declarations after executable statements should declare `fn main` explicitly). If the trailing expression has type `String` or implements `.to_string()`, `pionc` auto-prints it via `io_println(world, ...)`; other non-`Unit` trailing values (such as `Array`, `Option`, or `Map` without `.to_string()`) evaluate and are discarded unless printed explicitly. On compile errors, diagnostics are reported from the plain `fn main` wrapper without leaking internal wrapper names.
+- **Executable scripts**: combining `#!/usr/bin/env -S pionc run` on line 1 with `chmod +x script.pion` runs `./script.pion args...` directly through the global CAS.
 
 ---
 
