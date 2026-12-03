@@ -5446,6 +5446,39 @@ fn drv_load_pkg_dir_sources(
 }
 
 ///|
+/// Canonicalizes `raw` when it exists, or canonicalizes its deepest existing
+/// ancestor directory and re-attaches the non-existent suffix so cold cache
+/// directories behind symlinked ancestors match canonical checkout paths.
+fn drv_canon_path_with_ancestor(world : World, raw : String) -> String {
+  let norm = drv_normalize_path(drv_abs_path(world, raw))
+  if fs_exists(world, norm) {
+    return drv_canon_dir(world, norm)
+  }
+  let tail : Array[String] = []
+  let mut cur = norm
+  while cur.length() > 1 {
+    let (parent, base) = drv_split_dir_base(world, cur)
+    if parent.length() == 0 || parent == cur || parent == "." {
+      break
+    }
+    if base.length() > 0 {
+      tail.push(base)
+    }
+    cur = parent
+    if fs_exists(world, cur) {
+      let mut res = drv_canon_dir(world, cur)
+      let mut ti = tail.length() - 1
+      while ti >= 0 {
+        res = drv_join_path(res, tail[ti])
+        ti = ti - 1
+      }
+      return drv_normalize_path(res)
+    }
+  }
+  norm
+}
+
+///|
 /// Git dependency cache: `$PION_CACHE_DIR/git`, else `$HOME/.cache/pion/git`.
 /// `repos/<sha256(url)>.git` are bare mirrors, `checkouts/<rev>` the shared
 /// read-only source trees every worktree builds from.
@@ -5461,7 +5494,7 @@ fn drv_git_cache_root(world : World) -> String {
       drv_join_path(drv_temp_dir(world), "pion-git")
     }
   }
-  drv_canon_dir(world, raw)
+  drv_canon_path_with_ancestor(world, raw)
 }
 
 ///|
@@ -5755,6 +5788,18 @@ struct DrvEnclosingWs {
 }
 
 ///|
+enum DrvPinCandidate {
+  PinPath(String)
+  PinGit(ManifestDep)
+}
+
+///|
+enum DrvPinOutcome {
+  PinResolved(String, Option[DrvGitOrigin])
+  PinAmbiguous
+}
+
+///|
 struct DrvGitCtx {
   git_root : String
   old_lock : Array[LockEntry]
@@ -5763,9 +5808,14 @@ struct DrvGitCtx {
   ws_root : Option[DrvEnclosingWs]
   ws_member_canon : Map[String, Bool]
   anchor_root : String
-  root_pins : Map[String, String]
-  root_pin_origins : Map[String, DrvGitOrigin]
-  root_pin_ambiguous : Map[String, Bool]
+  /// Tiered unaliased root/workspace pin candidates (resolved lazily on demand):
+  /// tier 1 = `[workspace.dependencies]` + workspace member / root package names;
+  /// tier 2 = direct unaliased deps of all workspace members (or standalone root);
+  /// tier 3 = reachable in-workspace / non-external transitive local path deps.
+  tier1_pins : Map[String, Array[DrvPinCandidate]]
+  tier2_pins : Map[String, Array[DrvPinCandidate]]
+  tier3_pins : Map[String, Array[DrvPinCandidate]]
+  root_pin_resolved : Map[String, DrvPinOutcome]
   locked : Bool
   offline : Bool
   active_target : String
@@ -5810,36 +5860,146 @@ struct DrvGitResolved {
 }
 
 ///|
-fn drv_record_root_pin(
-  ctx : DrvGitCtx,
+fn drv_add_pin_candidate(
+  tier_map : Map[String, Array[DrvPinCandidate]],
   pkg_name : String,
-  dir : String,
-  origin : Option[DrvGitOrigin],
+  cand : DrvPinCandidate,
 ) -> Unit {
-  if pkg_name.length() == 0 || ctx.root_pin_ambiguous.contains(pkg_name) {
+  if pkg_name.length() == 0 {
     return
   }
-  match ctx.root_pins.get(pkg_name) {
-    Some(prev) =>
-      if prev != dir {
-        ctx.root_pin_ambiguous.set(pkg_name, true)
+  match tier_map.get(pkg_name) {
+    Some(arr) => arr.push(cand)
+    None => tier_map.set(pkg_name, [cand])
+  }
+}
+
+///|
+/// Lazily resolves the highest non-empty pin tier (`tier1` > `tier2` > `tier3`)
+/// for `pkg_name`. Lower tiers only fill names absent from higher tiers; within
+/// the winning tier, all candidates must agree on canonical directory and
+/// normalized git URL (if git), otherwise the pin is fail-closed ambiguous.
+fn drv_resolve_root_pin(
+  world : World,
+  ctx : DrvGitCtx,
+  pkg_name : String,
+) -> Result[Option[(String, Option[DrvGitOrigin])], String] {
+  if pkg_name.length() == 0 {
+    return Ok(None)
+  }
+  match ctx.root_pin_resolved.get(pkg_name) {
+    Some(PinResolved(dir, origin)) => return Ok(Some((dir, origin)))
+    Some(PinAmbiguous) => return Ok(None)
+    None => ()
+  }
+  let cands_opt = match ctx.tier1_pins.get(pkg_name) {
+    Some(arr) => Some(arr)
+    None =>
+      match ctx.tier2_pins.get(pkg_name) {
+        Some(arr) => Some(arr)
+        None => ctx.tier3_pins.get(pkg_name)
+      }
+  }
+  let cands = match cands_opt {
+    Some(arr) =>
+      if arr.length() == 0 {
+        ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+        return Ok(None)
       } else {
-        match origin {
-          Some(o) =>
-            if !ctx.root_pin_origins.contains(pkg_name) {
-              ctx.root_pin_origins.set(pkg_name, o)
-            }
-          None => ()
-        }
+        arr
       }
     None => {
-      ctx.root_pins.set(pkg_name, dir)
-      match origin {
-        Some(o) => ctx.root_pin_origins.set(pkg_name, o)
+      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+      return Ok(None)
+    }
+  }
+  // Pre-screen provable same-tier conflicts without triggering git fetches:
+  // two distinct canonical paths, a local (non-git-cache) path vs a git dep,
+  // or two git deps with distinct normalized URLs can never unify.
+  let mut first_path = ""
+  let mut has_local_path = false
+  let mut has_git = false
+  let mut first_git_url = ""
+  let mut pi = 0
+  while pi < cands.length() {
+    match cands[pi] {
+      PinPath(pdir) => {
+        if first_path.length() == 0 {
+          first_path = pdir
+        } else if first_path != pdir {
+          ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+          return Ok(None)
+        }
+        if !drv_is_external_pkg(ctx.git_root, pdir) {
+          has_local_path = true
+        }
+      }
+      PinGit(gdep) => {
+        has_git = true
+        let norm_url = pkg_normalize_git_url(gdep.git)
+        if first_git_url.length() == 0 {
+          first_git_url = norm_url
+        } else if first_git_url != norm_url {
+          ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+          return Ok(None)
+        }
+      }
+    }
+    if has_local_path && has_git {
+      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+      return Ok(None)
+    }
+    pi = pi + 1
+  }
+  let lock_len_before = ctx.new_lock.length()
+  let mut resolved_dir = ""
+  let mut resolved_origin : Option[DrvGitOrigin] = None
+  let mut has_any = false
+  let mut i = 0
+  while i < cands.length() {
+    let (cand_dir, cand_origin) = match cands[i] {
+      PinPath(pdir) => (pdir, None)
+      PinGit(gdep) =>
+        match drv_git_dep_dir(world, ctx, gdep) {
+          Err(e) => return Err(e)
+          Ok(gr) =>
+            (
+              drv_canon_dir_cached(world, ctx.canon_memo, gr.dir),
+              Some(gr.origin),
+            )
+        }
+    }
+    if !has_any {
+      resolved_dir = cand_dir
+      resolved_origin = cand_origin
+      has_any = true
+    } else if resolved_dir != cand_dir {
+      while ctx.new_lock.length() > lock_len_before {
+        let _ = ctx.new_lock.pop()
+      }
+      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+      return Ok(None)
+    } else {
+      match cand_origin {
+        Some(o) =>
+          match resolved_origin {
+            Some(prev_o) =>
+              if pkg_normalize_git_url(prev_o.git_url) != pkg_normalize_git_url(o.git_url) {
+                while ctx.new_lock.length() > lock_len_before {
+                  let _ = ctx.new_lock.pop()
+                }
+                ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+                return Ok(None)
+              }
+            None => resolved_origin = Some(o)
+          }
         None => ()
       }
     }
+    i = i + 1
   }
+  ctx.root_pin_resolved.set(pkg_name, PinResolved(resolved_dir, resolved_origin))
+  Ok(Some((resolved_dir, resolved_origin)))
 }
 
 ///|
@@ -6761,33 +6921,27 @@ fn drv_load_dep_edges(
     let mut child_git_origin : Option[DrvGitOrigin] = None
     // Dependencies inherited from the package's own workspace are never redirected
     // onto a same-named consumer root pin.
-    let can_use_root_pin = !raw_dep.workspace &&
-      drv_is_external_pkg(ctx.git_root, norm_dir) &&
+    let is_ext_git_pkg = match git_origin {
+      Some(_) => true
+      None => drv_is_external_pkg(ctx.git_root, norm_dir)
+    }
+    let mut used_root_pin = false
+    if !raw_dep.workspace &&
+      is_ext_git_pkg &&
       !manifest_dep_is_git(dep) &&
-      dep.package.length() == 0 &&
-      !ctx.root_pin_ambiguous.contains(dep.name) &&
-      ctx.root_pins.contains(dep.name)
-    if can_use_root_pin {
-      match ctx.root_pins.get(dep.name) {
-        Some(pinned) => {
-          dep_dir = pinned
-          match ctx.root_pin_origins.get(dep.name) {
-            Some(o) => child_git_origin = Some(o)
-            None => ()
-          }
+      dep.package.length() == 0 {
+      match drv_resolve_root_pin(world, ctx, dep.name) {
+        Err(e) => return Err(e)
+        Ok(Some((pinned_dir, pinned_origin))) => {
+          dep_dir = pinned_dir
+          child_git_origin = pinned_origin
+          used_root_pin = true
         }
-        None => {
-          let phys_dep = drv_resolve_rel_path(norm_dir, dep.path)
-          let disp_dep = drv_resolve_rel_path(display_dir, dep.path)
-          dep_dir = if disp_dep == phys_dep ||
-            drv_canon_dir_cached(world, ctx.canon_memo, disp_dep) ==
-              drv_canon_dir_cached(world, ctx.canon_memo, phys_dep) {
-            disp_dep
-          } else {
-            phys_dep
-          }
-        }
+        Ok(None) => ()
       }
+    }
+    if used_root_pin {
+      ()
     } else if manifest_dep_is_git(dep) {
       match drv_git_dep_dir(world, ctx, dep) {
         Err(e) => return Err(e)
@@ -6800,8 +6954,8 @@ fn drv_load_dep_edges(
       let phys_dep = drv_resolve_rel_path(norm_dir, dep.path)
       let disp_dep = drv_resolve_rel_path(display_dir, dep.path)
       dep_dir = if disp_dep == phys_dep ||
-        drv_canon_dir_cached(world, ctx.canon_memo, disp_dep) ==
-          drv_canon_dir_cached(world, ctx.canon_memo, phys_dep) {
+      drv_canon_dir_cached(world, ctx.canon_memo, disp_dep) ==
+      drv_canon_dir_cached(world, ctx.canon_memo, phys_dep) {
         disp_dep
       } else {
         phys_dep
@@ -7238,66 +7392,401 @@ fn drv_load_workspace_core(
 }
 
 ///|
-fn drv_record_member_root_pins(
+fn drv_read_manifest_cached(
+  world : World,
+  manifest_texts : Map[String, String],
+  mf_path : String,
+) -> Option[PackageManifest] {
+  let txt_opt = match manifest_texts.get(mf_path) {
+    Some(t) => Some(t)
+    None =>
+      if fs_exists(world, mf_path) {
+        match fs_read(world, mf_path) {
+          Ok(t) => {
+            manifest_texts.set(mf_path, t)
+            Some(t)
+          }
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+  }
+  match txt_opt {
+    Some(txt) =>
+      match parse_pion_toml(txt) {
+        Ok(mf) => Some(mf)
+        Err(_) => None
+      }
+    None => None
+  }
+}
+
+///|
+fn drv_record_deps_into_tier(
   world : World,
   ctx : DrvGitCtx,
-  member_dir : String,
-  member_mf : PackageManifest,
-) -> Result[Unit, String] {
-  let pin_root_dir = drv_canon_dir(world, member_dir)
-  if member_mf.name.length() > 0 {
-    drv_record_root_pin(ctx, member_mf.name, pin_root_dir, None)
-  }
+  tier_map : Map[String, Array[DrvPinCandidate]],
+  pkg_canon_dir : String,
+  mf : PackageManifest,
+) -> Unit {
   let mut rdi = 0
-  while rdi < member_mf.deps.length() {
-    let raw_dep = member_mf.deps[rdi]
+  while rdi < mf.deps.length() {
+    let raw_dep = mf.deps[rdi]
+    let mut skip_dep = false
     let rdep = if raw_dep.workspace {
+      // Unresolved or orphan `workspace = true` errors are enforced authoritatively
+      // by `drv_load_dep_edges` during DFS; pin harvesting skips them so unrelated
+      // workspace members never spuriously break a single-member load.
       match ctx.ws_root {
         Some(ws) =>
-          match manifest_resolve_ws_dep(
-            raw_dep,
-            ws.root_dir,
-            pin_root_dir,
-            ws.manifest.workspace_deps,
-          ) {
-            Ok(d) => d
-            Err(e) => return Err(e)
+          if ctx.ws_member_canon.contains(pkg_canon_dir) {
+            match manifest_resolve_ws_dep(
+              raw_dep,
+              ws.root_dir,
+              pkg_canon_dir,
+              ws.manifest.workspace_deps,
+            ) {
+              Ok(d) => d
+              Err(_) => {
+                skip_dep = true
+                raw_dep
+              }
+            }
+          } else {
+            skip_dep = true
+            raw_dep
           }
-        None =>
-          return Err(
-            "dependency '" +
-            raw_dep.name +
-            "' marked workspace = true but no enclosing [workspace] pion.toml found for " +
-            pin_root_dir,
-          )
+        None => {
+          skip_dep = true
+          raw_dep
+        }
       }
     } else {
       raw_dep
     }
-    if rdep.package.length() == 0 {
+    if !skip_dep && rdep.package.length() == 0 {
       if manifest_dep_is_git(rdep) {
-        match drv_git_dep_dir(world, ctx, rdep) {
-          Err(e) => return Err(e)
-          Ok(gr) =>
-            drv_record_root_pin(
-              ctx,
-              rdep.name,
-              drv_canon_dir(world, gr.dir),
-              Some(gr.origin),
-            )
-        }
-      } else {
-        drv_record_root_pin(
-          ctx,
-          rdep.name,
-          drv_canon_dir(world, drv_resolve_rel_path(pin_root_dir, rdep.path)),
-          None,
+        drv_add_pin_candidate(tier_map, rdep.name, PinGit(rdep))
+      } else if rdep.path.length() > 0 {
+        let target_dir = drv_canon_dir_cached(
+          world,
+          ctx.canon_memo,
+          drv_resolve_rel_path(pkg_canon_dir, rdep.path),
         )
+        drv_add_pin_candidate(tier_map, rdep.name, PinPath(target_dir))
       }
     }
     rdi = rdi + 1
   }
-  Ok(())
+}
+
+///|
+fn drv_same_pin_workspace(
+  world : World,
+  ctx : DrvGitCtx,
+  raw_child_dir : String,
+  canon_child_dir : String,
+) -> Bool {
+  if drv_is_external_pkg(ctx.git_root, canon_child_dir) {
+    return false
+  }
+  if ctx.ws_member_canon.contains(canon_child_dir) {
+    return true
+  }
+  let child_ws_opt = match drv_find_enclosing_workspace(world, raw_child_dir) {
+    Some(w) => Some(w)
+    None => drv_find_enclosing_workspace(world, canon_child_dir)
+  }
+  match child_ws_opt {
+    None => true
+    Some(child_ws) =>
+      match ctx.ws_root {
+        Some(my_ws) =>
+          drv_canon_dir_cached(world, ctx.canon_memo, child_ws.root_dir) ==
+          drv_canon_dir_cached(world, ctx.canon_memo, my_ws.root_dir)
+        None => false
+      }
+  }
+}
+
+///|
+fn drv_collect_transitive_local_pins(
+  world : World,
+  ctx : DrvGitCtx,
+  start_canon_dir : String,
+  mf : PackageManifest,
+  seen_dirs : Map[String, Bool],
+  manifest_texts : Map[String, String],
+) -> Unit {
+  let mut i = 0
+  while i < mf.deps.length() {
+    let raw_dep = mf.deps[i]
+    let mut skip_dep = false
+    let rdep = if raw_dep.workspace {
+      // Orphan or unresolved `workspace = true` errors are reported by DFS.
+      match ctx.ws_root {
+        Some(ws) =>
+          if ctx.ws_member_canon.contains(start_canon_dir) {
+            match manifest_resolve_ws_dep(
+              raw_dep,
+              ws.root_dir,
+              start_canon_dir,
+              ws.manifest.workspace_deps,
+            ) {
+              Ok(d) => d
+              Err(_) => {
+                skip_dep = true
+                raw_dep
+              }
+            }
+          } else {
+            skip_dep = true
+            raw_dep
+          }
+        None => {
+          skip_dep = true
+          raw_dep
+        }
+      }
+    } else {
+      raw_dep
+    }
+    if !skip_dep && rdep.package.length() == 0 && !manifest_dep_is_git(rdep) && rdep.path.length() > 0 {
+      let raw_child_dir = drv_resolve_rel_path(start_canon_dir, rdep.path)
+      let child_dir = drv_canon_dir_cached(world, ctx.canon_memo, raw_child_dir)
+      if drv_same_pin_workspace(world, ctx, raw_child_dir, child_dir) && !seen_dirs.contains(child_dir) {
+        seen_dirs.set(child_dir, true)
+        let child_mf_path = drv_join_path(child_dir, "pion.toml")
+        match drv_read_manifest_cached(world, manifest_texts, child_mf_path) {
+          Some(cmf) => {
+            if cmf.name.length() > 0 {
+              drv_add_pin_candidate(ctx.tier3_pins, cmf.name, PinPath(child_dir))
+            }
+            drv_record_deps_into_tier(world, ctx, ctx.tier3_pins, child_dir, cmf)
+            drv_collect_transitive_local_pins(world, ctx, child_dir, cmf, seen_dirs, manifest_texts)
+          }
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn drv_format_source_id_human(source_id : String) -> String {
+  let parts = drv_split_char(source_id, 124)
+  if parts.length() >= 5 && parts[0] == "git" {
+    let url = parts[1]
+    let rev = if parts[2].length() > 12 { slice_str(parts[2], 0, 12) } else { parts[2] }
+    let sub = parts[3]
+    if sub.length() > 0 {
+      "git " + url + "@" + rev + " (subdir " + sub + ")"
+    } else {
+      "git " + url + "@" + rev
+    }
+  } else if parts.length() >= 3 && parts[0] == "path" {
+    "path " + parts[1]
+  } else {
+    source_id
+  }
+}
+
+///|
+fn drv_is_ident_char_code(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+fn drv_str_mentions_pkg_qual(hay : String, decl : String) -> Bool {
+  let dlen = decl.length()
+  let hlen = hay.length()
+  if dlen == 0 || hlen < dlen + 2 {
+    return false
+  }
+  let mut i = 0
+  let limit = hlen - dlen - 2
+  while i <= limit {
+    if (i == 0 || !drv_is_ident_char_code(str_code_at(hay, i - 1))) &&
+    str_code_at(hay, i) == str_code_at(decl, 0) {
+      let mut ok = true
+      let mut j = 1
+      while j < dlen {
+        if str_code_at(hay, i + j) != str_code_at(decl, j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        let c1 = str_code_at(hay, i + dlen)
+        let c2 = str_code_at(hay, i + dlen + 1)
+        if (c1 == 58 && c2 == 58) || (c1 == 95 && c2 == 95) {
+          return true
+        }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_sort_strings_in_place(xs : Array[String]) -> Unit {
+  let mut i = 1
+  while i < xs.length() {
+    let cur = xs[i]
+    let mut j = i - 1
+    while j >= 0 && xs[j] > cur {
+      xs[j + 1] = xs[j]
+      j = j - 1
+    }
+    xs[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
+fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String] {
+  let split_notes : Map[String, String] = Map([])
+  if nodes.length() < 2 {
+    return split_notes
+  }
+  let seen_decl : Map[String, String] = Map([])
+  let split_decls : Map[String, Bool] = Map([])
+  let mut has_split = false
+  let mut ni = 0
+  while ni < nodes.length() {
+    let nd = nodes[ni]
+    if nd.declared_name.length() > 0 {
+      match seen_decl.get(nd.declared_name) {
+        Some(prev_cid) =>
+        if prev_cid != nd.name {
+          split_decls.set(nd.declared_name, true)
+          has_split = true
+        }
+        None => seen_decl.set(nd.declared_name, nd.name)
+      }
+    }
+    ni = ni + 1
+  }
+  if !has_split {
+    return split_notes
+  }
+  let split_keys = split_decls.keys()
+  drv_sort_strings_in_place(split_keys)
+  let mut ski = 0
+  while ski < split_keys.length() {
+    let dk = split_keys[ski]
+    let srcs : Array[String] = []
+    let seen_src : Map[String, Bool] = Map([])
+    ni = 0
+    while ni < nodes.length() {
+      let nd = nodes[ni]
+      if nd.declared_name == dk {
+        let hs = drv_format_source_id_human(nd.source_id)
+        if !seen_src.contains(hs) {
+          seen_src.set(hs, true)
+          srcs.push(hs)
+        }
+      }
+      ni = ni + 1
+    }
+    drv_sort_strings_in_place(srcs)
+    let sb = StringBuilder()
+    sb.write_string("package `")
+    sb.write_string(dk)
+    sb.write_string("` is loaded from multiple sources (")
+    let mut si = 0
+    while si < srcs.length() {
+      if si > 0 {
+        sb.write_string("; ")
+      }
+      sb.write_string(srcs[si])
+      si = si + 1
+    }
+    sb.write_string("); align their git rev/tag or pin one version in [workspace.dependencies]")
+    split_notes.set(dk, sb.to_string())
+    ski = ski + 1
+  }
+  split_notes
+}
+
+///|
+fn drv_annotate_split_pkg_diags_with_notes(
+  split_notes : Map[String, String],
+  diags : Array[Diagnostic],
+) -> Array[Diagnostic] {
+  if diags.length() == 0 || split_notes.length() == 0 {
+    return diags
+  }
+  let split_keys = split_notes.keys()
+  drv_sort_strings_in_place(split_keys)
+  let out : Array[Diagnostic] = []
+  let mut di = 0
+  while di < diags.length() {
+    let d = diags[di]
+    if d.code == "E_TYPE_MISMATCH" {
+      let extra = StringBuilder()
+      let mut any_note = false
+      let mut ski = 0
+      while ski < split_keys.length() {
+        let dk = split_keys[ski]
+        if drv_str_mentions_pkg_qual(d.message, dk) ||
+        drv_str_mentions_pkg_qual(d.expected, dk) ||
+        drv_str_mentions_pkg_qual(d.found, dk) {
+          match split_notes.get(dk) {
+            Some(note) => {
+              if any_note {
+                extra.write_string("; ")
+              }
+              extra.write_string(note)
+              any_note = true
+            }
+            None => ()
+          }
+        }
+        ski = ski + 1
+      }
+      if any_note {
+        let next_fixit = if d.fixit.length() > 0 {
+          d.fixit + "; " + extra.to_string()
+        } else {
+          extra.to_string()
+        }
+        out.push(Diagnostic::{
+          file: d.file,
+          line: d.line,
+          col: d.col,
+          code: d.code,
+          message: d.message,
+          expected: d.expected,
+          found: d.found,
+          fixit: next_fixit,
+          edits: d.edits,
+        })
+      } else {
+        out.push(d)
+      }
+    } else {
+      out.push(d)
+    }
+    di = di + 1
+  }
+  out
+}
+
+///|
+fn drv_annotate_split_pkg_diags(
+  nodes : Array[PkgNodeInput],
+  diags : Array[Diagnostic],
+) -> Array[Diagnostic] {
+  if diags.length() == 0 || nodes.length() < 2 {
+    return diags
+  }
+  let split_notes = drv_build_split_pkg_notes(nodes)
+  drv_annotate_split_pkg_diags_with_notes(split_notes, diags)
 }
 
 ///|
@@ -7409,9 +7898,10 @@ fn drv_load_workspace_core_ex(
     ws_root: enclosing_ws,
     ws_member_canon: Map([]),
     anchor_root: anchor_root,
-    root_pins: Map([]),
-    root_pin_origins: Map([]),
-    root_pin_ambiguous: Map([]),
+    tier1_pins: Map([]),
+    tier2_pins: Map([]),
+    tier3_pins: Map([]),
+    root_pin_resolved: Map([]),
     locked: locked,
     offline: offline,
     active_target: active_target,
@@ -7421,33 +7911,39 @@ fn drv_load_workspace_core_ex(
     dev_pending: [],
     canon_memo: Map([]),
   }
-  // Collect explicit unaliased root/workspace package pins before DFS so external
-  // git-cached packages unify unaliased relative `../<dep>` paths onto the root's
-  // unique chosen version without folding explicitly aliased or multi-source deps.
+  // Collect tiered unaliased root/workspace pin candidates lazily before DFS so
+  // external git-cached packages unify unaliased relative `../<dep>` paths with
+  // invocation-independent priority (tier 1: `[workspace.dependencies]` +
+  // member/root names > tier 2: direct unaliased deps of all workspace members
+  // or standalone root > tier 3: reachable in-workspace/non-external local deps).
+  let seen_pin_dirs : Map[String, Bool] = Map([])
   match enclosing_ws {
     Some(ws) => {
-      ctx.ws_member_canon.set(drv_canon_dir_cached(world, ctx.canon_memo, ws.root_dir), true)
+      let ws_canon = drv_canon_dir_cached(world, ctx.canon_memo, ws.root_dir)
+      ctx.ws_member_canon.set(ws_canon, true)
+      seen_pin_dirs.set(ws_canon, true)
+      if ws.manifest.name.length() > 0 {
+        drv_add_pin_candidate(ctx.tier1_pins, ws.manifest.name, PinPath(ws_canon))
+      }
+      let ws_member_mfs : Array[(String, PackageManifest)] = []
       match drv_expand_workspace_members(world, ws.root_dir, ws.manifest) {
         Ok(ws_members) => {
           let mut wmi = 0
           while wmi < ws_members.length() {
             let mdir = drv_canon_dir_cached(world, ctx.canon_memo, ws_members[wmi])
             ctx.ws_member_canon.set(mdir, true)
+            seen_pin_dirs.set(mdir, true)
             let mmf_path = drv_join_path(mdir, "pion.toml")
             if fs_exists(world, mmf_path) {
               manifest_paths.push(mmf_path)
-              match fs_read(world, mmf_path) {
-                Ok(mtxt) => {
-                  manifest_texts.set(mmf_path, mtxt)
-                  match parse_pion_toml(mtxt) {
-                    Ok(mmf) =>
-                      if mmf.name.length() > 0 {
-                        drv_record_root_pin(ctx, mmf.name, mdir, None)
-                      }
-                    Err(_) => ()
+              match drv_read_manifest_cached(world, manifest_texts, mmf_path) {
+                Some(mmf) => {
+                  if mmf.name.length() > 0 {
+                    drv_add_pin_candidate(ctx.tier1_pins, mmf.name, PinPath(mdir))
                   }
+                  ws_member_mfs.push((mdir, mmf))
                 }
-                Err(_) => ()
+                None => ()
               }
             }
             wmi = wmi + 1
@@ -7460,53 +7956,129 @@ fn drv_load_workspace_core_ex(
         let wdep = ws.manifest.workspace_deps[wdi]
         if wdep.package.length() == 0 {
           if manifest_dep_is_git(wdep) {
-            match drv_git_dep_dir(world, ctx, wdep) {
-              Err(e) => return Err(e)
-              Ok(gr) =>
-                drv_record_root_pin(
-                  ctx,
-                  wdep.name,
-                  drv_canon_dir_cached(world, ctx.canon_memo, gr.dir),
-                  Some(gr.origin),
-                )
-            }
-          } else {
-            drv_record_root_pin(
-              ctx,
-              wdep.name,
-              drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(ws.root_dir, wdep.path)),
-              None,
+            drv_add_pin_candidate(ctx.tier1_pins, wdep.name, PinGit(wdep))
+          } else if wdep.path.length() > 0 {
+            let target_dir = drv_canon_dir_cached(
+              world,
+              ctx.canon_memo,
+              drv_resolve_rel_path(ws.root_dir, wdep.path),
             )
+            drv_add_pin_candidate(ctx.tier1_pins, wdep.name, PinPath(target_dir))
           }
         }
         wdi = wdi + 1
       }
+      // Tier 2: direct unaliased deps of hybrid root + every workspace member
+      // (identical whether invoked at workspace root or any member directory).
+      if ws.manifest.deps.length() > 0 {
+        drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, ws_canon, ws.manifest)
+      }
+      let mut t2i = 0
+      while t2i < ws_member_mfs.length() {
+        let (mdir, mmf) = ws_member_mfs[t2i]
+        drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, mdir, mmf)
+        t2i = t2i + 1
+      }
+      // Tier 3: reachable in-workspace / non-external transitive local path deps.
+      if ws.manifest.deps.length() > 0 {
+        drv_collect_transitive_local_pins(
+          world,
+          ctx,
+          ws_canon,
+          ws.manifest,
+          seen_pin_dirs,
+          manifest_texts,
+        )
+      }
+      let mut t3i = 0
+      while t3i < ws_member_mfs.length() {
+        let (mdir, mmf) = ws_member_mfs[t3i]
+        drv_collect_transitive_local_pins(
+          world,
+          ctx,
+          mdir,
+          mmf,
+          seen_pin_dirs,
+          manifest_texts,
+        )
+        t3i = t3i + 1
+      }
+      // Include any non-member explicit roots (rare multi-dir invocations).
+      let mut eri = 0
+      while eri < explicit_roots.length() {
+        let er_canon = drv_canon_dir_cached(world, ctx.canon_memo, explicit_roots[eri])
+        if !seen_pin_dirs.contains(er_canon) {
+          seen_pin_dirs.set(er_canon, true)
+          let er_mf_path = drv_join_path(er_canon, "pion.toml")
+          match drv_read_manifest_cached(world, manifest_texts, er_mf_path) {
+            Some(er_mf) => {
+              if er_mf.name.length() > 0 {
+                drv_add_pin_candidate(ctx.tier1_pins, er_mf.name, PinPath(er_canon))
+              }
+              drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, er_canon, er_mf)
+              drv_collect_transitive_local_pins(
+                world,
+                ctx,
+                er_canon,
+                er_mf,
+                seen_pin_dirs,
+                manifest_texts,
+              )
+            }
+            None => ()
+          }
+        }
+        eri = eri + 1
+      }
     }
-    None => ()
-  }
-  if explicit_roots.length() > 0 {
-    let mut eri = 0
-    while eri < explicit_roots.length() {
-      let er_dir = explicit_roots[eri]
-      let er_mf_path = drv_join_path(drv_normalize_path(er_dir), "pion.toml")
-      let er_txt = match fs_read(world, er_mf_path) {
-        Err(e) => return Err("failed to read " + er_mf_path + ": " + e)
-        Ok(t) => t
+    None => {
+      let standalone_roots : Array[(String, PackageManifest)] = []
+      if explicit_roots.length() > 0 {
+        let mut eri = 0
+        while eri < explicit_roots.length() {
+          let er_dir = explicit_roots[eri]
+          let er_mf_path = drv_join_path(drv_normalize_path(er_dir), "pion.toml")
+          let er_txt = match fs_read(world, er_mf_path) {
+            Err(e) => return Err("failed to read " + er_mf_path + ": " + e)
+            Ok(t) => t
+          }
+          manifest_texts.set(er_mf_path, er_txt)
+          let er_mf = match parse_pion_toml(er_txt) {
+            Err(e) => return Err(e)
+            Ok(m) => m
+          }
+          let er_canon = drv_canon_dir_cached(world, ctx.canon_memo, er_dir)
+          seen_pin_dirs.set(er_canon, true)
+          standalone_roots.push((er_canon, er_mf))
+          eri = eri + 1
+        }
+      } else {
+        let root_canon = drv_canon_dir_cached(world, ctx.canon_memo, root_dir)
+        seen_pin_dirs.set(root_canon, true)
+        standalone_roots.push((root_canon, root_mf))
       }
-      let er_mf = match parse_pion_toml(er_txt) {
-        Err(e) => return Err(e)
-        Ok(m) => m
+      let mut si = 0
+      while si < standalone_roots.length() {
+        let (sdir, smf) = standalone_roots[si]
+        if smf.name.length() > 0 {
+          drv_add_pin_candidate(ctx.tier1_pins, smf.name, PinPath(sdir))
+        }
+        drv_record_deps_into_tier(world, ctx, ctx.tier2_pins, sdir, smf)
+        si = si + 1
       }
-      match drv_record_member_root_pins(world, ctx, er_dir, er_mf) {
-        Err(e) => return Err(e)
-        Ok(_) => ()
+      si = 0
+      while si < standalone_roots.length() {
+        let (sdir, smf) = standalone_roots[si]
+        drv_collect_transitive_local_pins(
+          world,
+          ctx,
+          sdir,
+          smf,
+          seen_pin_dirs,
+          manifest_texts,
+        )
+        si = si + 1
       }
-      eri = eri + 1
-    }
-  } else if !root_mf.is_workspace {
-    match drv_record_member_root_pins(world, ctx, root_dir, root_mf) {
-      Err(e) => return Err(e)
-      Ok(_) => ()
     }
   }
   if dev_mode == 1 {
@@ -12797,6 +13369,26 @@ fn drv_ws_write_pkg_spec(
     sb.write_char('\n')
     ti = ti + 1
   }
+  let split_notes = drv_build_split_pkg_notes(nodes)
+  if split_notes.length() > 0 {
+    let sks = split_notes.keys()
+    drv_sort_strings_in_place(sks)
+    let mut ski = 0
+    while ski < sks.length() {
+      let dk = sks[ski]
+      match split_notes.get(dk) {
+        Some(note) => {
+          sb.write_string("SPLIT_NOTE\t")
+          sb.write_string(drv_ws_spec_escape(dk))
+          sb.write_char('\t')
+          sb.write_string(drv_ws_spec_escape(note))
+          sb.write_char('\n')
+        }
+        None => ()
+      }
+      ski = ski + 1
+    }
+  }
   let mut pi = 0
   while pi < pkg_indices.length() {
     let idx = pkg_indices[pi]
@@ -12991,6 +13583,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut stub_path = ""
   let mut ssa_path = ""
   let topo_dep_names : Array[String] = []
+  let split_notes : Map[String, String] = Map([])
   let nodes : Array[PkgNodeInput] = []
   let stub_paths : Array[String] = []
   let was_preexisting_hit : Array[Bool] = []
@@ -13044,6 +13637,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         ssa_path = drv_ws_spec_unescape(parts[1])
       } else if tag == "TOPO_NAME" && parts.length() >= 2 {
         topo_dep_names.push(drv_ws_spec_unescape(parts[1]))
+      } else if tag == "SPLIT_NOTE" && parts.length() >= 3 {
+        split_notes.set(drv_ws_spec_unescape(parts[1]), drv_ws_spec_unescape(parts[2]))
       } else if tag == "PKG_BEGIN" {
         in_pkg = true
         cur_name = ""
@@ -13143,7 +13738,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
-      "DIAG\n" + check_result_to_json(cr.diagnostics),
+      "DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags_with_notes(split_notes, cr.diagnostics)),
     )
     return 1
   }
@@ -14173,7 +14768,7 @@ fn drv_ws_run_dag_ex(
           if idx < min_fail_idx {
             min_fail_idx = idx
           }
-          fail_diag[idx] = check_result_to_json(cr.diagnostics)
+          fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))
         } else {
           cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
           cr.tc.pkg_cwd = pkg_cwd
@@ -14371,7 +14966,7 @@ fn drv_ws_run_dag_ex(
       if idx < min_fail_idx {
         min_fail_idx = idx
       }
-      fail_diag[idx] = check_result_to_json(cr.diagnostics)
+      fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))
       return
     }
     cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
@@ -23005,7 +23600,7 @@ fn drv_prepare_ws_tests_loaded(
           false,
         )
         if cr.diagnostics.length() > 0 {
-          return Err(check_result_to_json(cr.diagnostics))
+          return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
         }
         cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
         cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
@@ -23080,11 +23675,11 @@ fn drv_prepare_ws_tests_loaded(
         false,
       )
       if cr.diagnostics.length() > 0 {
-        return Err(check_result_to_json(cr.diagnostics))
+        return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
       }
       let prod_diags = drv_check_prod_without_dev(node, tpaths, tsources, k_imports, trans.topo_names[tk])
       if prod_diags.length() > 0 {
-        return Err(check_result_to_json(prod_diags))
+        return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, prod_diags)))
       }
       cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
       cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
@@ -23567,7 +24162,7 @@ fn drv_prepare_ws_tests_loaded(
       }
       if cr.diagnostics.length() > 0 {
         drv_remove_temp_files(world, created_ssas)
-        return Err(check_result_to_json(cr.diagnostics))
+        return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
       }
       cr.tc.pkg_root = miss_pkg_roots[mi]
       cr.tc.pkg_cwd = ws_pkg_cwd
@@ -23709,6 +24304,29 @@ fn drv_prepare_ws_tests_loaded(
       )
       mi = mi + 1
     }
+    let split_notes_pairs : Array[String] = []
+    let split_notes_map = drv_build_split_pkg_notes(nodes)
+    if split_notes_map.length() > 0 {
+      let sks = split_notes_map.keys()
+      drv_sort_strings_in_place(sks)
+      let mut ski = 0
+      while ski < sks.length() {
+        let dk = sks[ski]
+        match split_notes_map.get(dk) {
+          Some(note) => {
+            split_notes_pairs.push(dk)
+            split_notes_pairs.push(note)
+          }
+          None => ()
+        }
+        ski = ski + 1
+      }
+    }
+    let split_notes_spec = if split_notes_pairs.length() > 0 {
+      drv_pack_str_list(split_notes_pairs)
+    } else {
+      ""
+    }
     let work_spec = drv_pack_str_list(work_items)
     let nw = if nmiss < nw_max { nmiss } else { nw_max }
     let cursor = AtomicInt::new(0)
@@ -23725,6 +24343,15 @@ fn drv_prepare_ws_tests_loaded(
       let mut wi = 0
       while wi < nw {
         spawn(s, fn() -> Unit {
+          let w_split_notes : Map[String, String] = Map([])
+          if split_notes_spec.length() > 0 {
+            let spairs = drv_unpack_str_list(split_notes_spec)
+            let mut spi = 0
+            while spi + 1 < spairs.length() {
+              w_split_notes.set(spairs[spi], spairs[spi + 1])
+              spi = spi + 2
+            }
+          }
           let t_raw = drv_unpack_str_list(topo_spec)
           let tn = t_raw.length()
           let t_names : Array[String] = []
@@ -23880,7 +24507,13 @@ fn drv_prepare_ws_tests_loaded(
             }
             if cr.diagnostics.length() > 0 {
               let _ = res_ch.send(
-                drv_pack_str_list([cur_mi, "E", check_result_to_json(cr.diagnostics)]),
+                drv_pack_str_list([
+                  cur_mi,
+                  "E",
+                  check_result_to_json(
+                    drv_annotate_split_pkg_diags_with_notes(w_split_notes, cr.diagnostics),
+                  ),
+                ]),
               )
             } else {
               cr.tc.pkg_root = pkg_root
@@ -28492,6 +29125,13 @@ fn drv_ws_diagnostics_cached_ex(
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
 
+  k = 0
+  while k < n {
+    if pkg_diags[k].length() > 0 {
+      pkg_diags[k] = drv_annotate_split_pkg_diags(nodes, pkg_diags[k])
+    }
+    k = k + 1
+  }
   match out_topo_order {
     Some(ot) => {
       k = 0
@@ -37838,7 +38478,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         )
         if cr.diagnostics.length() > 0 {
           drv_cas_pin_close(world, pin)
-          return drv_cmd_fail(world, as_json, check_result_to_json(cr.diagnostics))
+          return drv_cmd_fail(world, as_json, check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
         }
         loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
         if k < n - 1 {
