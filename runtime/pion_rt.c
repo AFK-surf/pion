@@ -3970,7 +3970,7 @@ static PION_NOINLINE PION_IO_FN int pion_win_move_replace(const wchar_t *wo, con
     for (int tries = 0; tries < 5; tries++) {
         if (MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING)) return 1;
         DWORD err = GetLastError();
-        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) return 0;
+        if (tries == 4 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) return 0;
         Sleep(tries ? (DWORD)(tries * 5) : 1);
     }
     return 0;

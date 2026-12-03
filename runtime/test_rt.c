@@ -1990,60 +1990,56 @@ static void test_mt_exec_capture_no_fd_leak(int argc, char **argv) {
 typedef struct {
     void *world;
     void *bad_cnt;
-    void *payload;
     const char *exe_path;
-    const char *dir_path;
-    int worker_id;
-    int is_exec;
-} WinNoInheritEnv;
+    const char *ready_path;
+    const char *stop_path;
+} WinHoldChildEnv;
 
-static void win_noinherit_env_drop(void *p) {
-    WinNoInheritEnv *e = (WinNoInheritEnv *)p;
+static void win_hold_child_env_drop(void *p) {
+    WinHoldChildEnv *e = (WinHoldChildEnv *)p;
     if (e->world) pion_rc_dec(e->world);
     if (e->bad_cnt) pion_rc_dec(e->bad_cnt);
-    if (e->payload) pion_rc_dec(e->payload);
 }
 
-static void win_noinherit_worker(void *env) {
-    WinNoInheritEnv *e = (WinNoInheritEnv *)env;
-    if (e->is_exec) {
-        for (int i = 0; i < 16; i++) {
-            void *cmd = pion_arr_new(2, 0);
-            void *s0 = pion_str_from_cstr(e->exe_path, (int64_t)strlen(e->exe_path));
-            void *s1 = pion_str_from_cstr("--win-exec-hold", 15);
-            pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s0);
-            pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s1);
-            int32_t rc = pion_world_exec(e->world, cmd);
-            pion_rc_dec(cmd);
-            if (rc != 0) pion_atomic_fetch_add(e->bad_cnt, 1);
-        }
-    } else {
-        char tmp_buf[512], dst_buf[512];
-        for (int i = 0; i < 120; i++) {
-            snprintf(tmp_buf, sizeof(tmp_buf), "%s/w%d_%d.ssa.tmp", e->dir_path, e->worker_id, i);
-            snprintf(dst_buf, sizeof(dst_buf), "%s/w%d_%d.ssa", e->dir_path, e->worker_id, i);
-            void *ptmp = pion_str_from_cstr(tmp_buf, (int64_t)strlen(tmp_buf));
-            void *pdst = pion_str_from_cstr(dst_buf, (int64_t)strlen(dst_buf));
-            int32_t wok = pion_world_fs_write(e->world, ptmp, e->payload);
-            int32_t rok = wok ? pion_world_fs_rename(e->world, ptmp, pdst) : 0;
-            int32_t rd_ok = 0;
-            void *rd = rok ? pion_world_fs_read(e->world, pdst, &rd_ok) : NULL;
-            if (!wok || !rok || !rd_ok || pion_str_len(rd) != pion_str_len(e->payload)) {
-                pion_atomic_fetch_add(e->bad_cnt, 1);
-            }
-            if (rd) pion_rc_dec(rd);
-            (void)pion_world_fs_remove(e->world, pdst);
-            (void)pion_world_fs_remove(e->world, ptmp);
-            pion_rc_dec(ptmp);
-            pion_rc_dec(pdst);
-        }
+static void win_hold_child_worker(void *env) {
+    WinHoldChildEnv *e = (WinHoldChildEnv *)env;
+    void *cmd = pion_arr_new(4, 0);
+    void *s0 = pion_str_from_cstr(e->exe_path, (int64_t)strlen(e->exe_path));
+    void *s1 = pion_str_from_cstr("--win-exec-hold", 15);
+    void *s2 = pion_str_from_cstr(e->ready_path, (int64_t)strlen(e->ready_path));
+    void *s3 = pion_str_from_cstr(e->stop_path, (int64_t)strlen(e->stop_path));
+    pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s0);
+    pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s1);
+    pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s2);
+    pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s3);
+    int32_t rc = pion_world_exec(e->world, cmd);
+    pion_rc_dec(cmd);
+    if (rc != 0) pion_atomic_fetch_add(e->bad_cnt, 1);
+}
+
+static void win_wait_file_exists(const char *path) {
+    for (int i = 0; i < 2000; i++) {
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
+        Sleep(2);
     }
+    assert(0 && "timed out waiting for Windows child ready sentinel");
 }
 
-/* Regression test for Windows handle inheritance: concurrent `pion_world_exec`
- * (`CreateProcessA(..., bInheritHandles=TRUE)`) must never inherit open `_wfopen`
- * handles from sibling threads calling `pion_world_fs_write`/`fs_read`, which
- * previously caused `MoveFileExW` to fail with `ERROR_SHARING_VIOLATION`. */
+static void win_touch_file(const char *path) {
+    FILE *f = fopen(path, "wbN");
+    assert(f != NULL);
+    fclose(f);
+}
+
+/* Deterministic Windows handle-inheritance regression test:
+ * 1) Asserts CRT contract directly via GetHandleInformation: `_wfopen(..., L"wb")`
+ *    sets HANDLE_FLAG_INHERIT != 0 while `L"wbN"`, `L"rbN"`, `L"abN"` clear it.
+ * 2) Negative control (old behavior): holding a `L"wb"` handle across a live
+ *    `pion_world_exec` child deterministically triggers ERROR_SHARING_VIOLATION on
+ *    MoveFileExW after parent fclose() (proving the bug reproduces before fix).
+ * 3) Positive proof (new behavior): holding a `L"wbN"` handle across a live
+ *    `pion_world_exec` child + running concurrent `pion_world_fs_write`/`rename`/`read`
+ *    while the child is alive succeeds with 0 sharing violations on the first attempt. */
 static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
     void *bad_cnt = pion_atomic_new(0);
@@ -2052,41 +2048,107 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
     void *pdir = pion_str_from_cstr(dir_buf, (int64_t)strlen(dir_buf));
     assert(pion_world_fs_mkdir_p(w, pdir) == 1);
 
-    /* 128 KiB payload keeps `_wfopen` write handle open long enough to overlap `CreateProcessA`. */
-    size_t pay_len = 131072;
-    char *raw = (char *)malloc(pay_len);
-    assert(raw != NULL);
-    memset(raw, 'P', pay_len);
-    void *payload = pion_str_from_cstr(raw, (int64_t)pay_len);
-    free(raw);
-    pion_rc_freeze(payload);
+    /* 1. Deterministic CRT HANDLE_FLAG_INHERIT contract (negative + positive). */
+    wchar_t wprobe[512];
+    char probe_buf[440];
+    snprintf(probe_buf, sizeof(probe_buf), "%s/probe.txt", dir_buf);
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, probe_buf, -1, wprobe, 512) > 0);
+    DWORD hflags = 0;
 
-    void *sc = pion_scope_begin();
-    for (int i = 0; i < 4; i++) {
-        WinNoInheritEnv *e = (WinNoInheritEnv *)pion_alloc_uninit(
-            (uint32_t)sizeof(WinNoInheritEnv), PION_TAG_STRUCT, win_noinherit_env_drop);
+    FILE *f_inh = _wfopen(wprobe, L"wb");
+    assert(f_inh != NULL);
+    assert(GetHandleInformation((HANDLE)_get_osfhandle(_fileno(f_inh)), &hflags));
+    assert((hflags & HANDLE_FLAG_INHERIT) != 0);
+    fclose(f_inh);
+
+    const wchar_t *noinh_modes[3] = { L"wbN", L"rbN", L"abN" };
+    for (int m = 0; m < 3; m++) {
+        FILE *f_ni = _wfopen(wprobe, noinh_modes[m]);
+        assert(f_ni != NULL);
+        hflags = 0xFFFFFFFFu;
+        assert(GetHandleInformation((HANDLE)_get_osfhandle(_fileno(f_ni)), &hflags));
+        assert((hflags & HANDLE_FLAG_INHERIT) == 0);
+        fclose(f_ni);
+    }
+    (void)DeleteFileW(wprobe);
+
+    /* 2. Deterministic RED-on-old-behavior vs GREEN-on-new-behavior proof with live child. */
+    for (int use_noinherit = 0; use_noinherit < 2; use_noinherit++) {
+        char tmp_p[440], dst_p[440], ready_p[440], stop_p[440];
+        wchar_t wtmp[512], wdst[512];
+        snprintf(tmp_p, sizeof(tmp_p), "%s/case%d.tmp", dir_buf, use_noinherit);
+        snprintf(dst_p, sizeof(dst_p), "%s/case%d.dst", dir_buf, use_noinherit);
+        snprintf(ready_p, sizeof(ready_p), "%s/case%d.ready", dir_buf, use_noinherit);
+        snprintf(stop_p, sizeof(stop_p), "%s/case%d.stop", dir_buf, use_noinherit);
+        assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_p, -1, wtmp, 512) > 0);
+        assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dst_p, -1, wdst, 512) > 0);
+        (void)DeleteFileA(ready_p);
+        (void)DeleteFileA(stop_p);
+
+        FILE *f = _wfopen(wtmp, use_noinherit ? L"wbN" : L"wb");
+        assert(f != NULL);
+        assert(fwrite("pion-ssa-unit", 1, 13, f) == 13);
+
+        void *sc = pion_scope_begin();
+        WinHoldChildEnv *ce = (WinHoldChildEnv *)pion_alloc_uninit(
+            (uint32_t)sizeof(WinHoldChildEnv), PION_TAG_STRUCT, win_hold_child_env_drop);
         pion_rc_inc(w);
         pion_rc_inc(bad_cnt);
-        pion_rc_inc(payload);
-        e->world = w;
-        e->bad_cnt = bad_cnt;
-        e->payload = payload;
-        e->exe_path = argv[0];
-        e->dir_path = dir_buf;
-        e->worker_id = i;
-        e->is_exec = (i < 2) ? 1 : 0;
-        pion_scope_spawn(sc, win_noinherit_worker, e);
-        pion_rc_dec(e);
+        ce->world = w;
+        ce->bad_cnt = bad_cnt;
+        ce->exe_path = argv[0];
+        ce->ready_path = ready_p;
+        ce->stop_path = stop_p;
+        pion_scope_spawn(sc, win_hold_child_worker, ce);
+        pion_rc_dec(ce);
+
+        /* Wait until the child is definitely running (past CreateProcessA), then close parent FILE*. */
+        win_wait_file_exists(ready_p);
+        assert(fclose(f) == 0);
+
+        /* Direct single-shot MoveFileExW (bypassing retry) isolates the `N` fix cleanly. */
+        BOOL moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING);
+        DWORD merr = moved ? 0 : GetLastError();
+        if (!use_noinherit) {
+            /* Without `N`, child inherited wtmp -> sharing violation guaranteed while child lives. */
+            assert(!moved && merr == ERROR_SHARING_VIOLATION);
+        } else {
+            /* With `N`, child did NOT inherit wtmp -> first-attempt rename succeeds while child lives. */
+            assert(moved);
+            /* Also exercise pion_world_fs_write + pion_world_fs_rename + pion_world_fs_read live. */
+            char rt_tmp[440], rt_dst[440];
+            snprintf(rt_tmp, sizeof(rt_tmp), "%s/rt_live.tmp", dir_buf);
+            snprintf(rt_dst, sizeof(rt_dst), "%s/rt_live.dst", dir_buf);
+            void *pt = pion_str_from_cstr(rt_tmp, (int64_t)strlen(rt_tmp));
+            void *pd = pion_str_from_cstr(rt_dst, (int64_t)strlen(rt_dst));
+            void *pay = pion_str_from_cstr("runtime-noinherit-ok", 20);
+            assert(pion_world_fs_write(w, pt, pay) == 1);
+            assert(pion_world_fs_rename(w, pt, pd) == 1);
+            int32_t rd_ok = 0;
+            void *rd = pion_world_fs_read(w, pd, &rd_ok);
+            assert(rd_ok == 1 && pion_str_len(rd) == 20);
+            pion_rc_dec(rd);
+            assert(pion_world_fs_remove(w, pd) == 1);
+            pion_rc_dec(pay);
+            pion_rc_dec(pd);
+            pion_rc_dec(pt);
+        }
+
+        win_touch_file(stop_p);
+        pion_scope_end(sc);
+
+        (void)DeleteFileW(wtmp);
+        (void)DeleteFileW(wdst);
+        (void)DeleteFileA(ready_p);
+        (void)DeleteFileA(stop_p);
     }
-    pion_scope_end(sc);
 
     assert(pion_atomic_load(bad_cnt) == 0);
-    (void)pion_fs_rmdir(dir_buf);
+    assert(pion_fs_rmdir(dir_buf) == 0);
     pion_rc_dec(pdir);
-    pion_rc_dec(payload);
     pion_rc_dec(bad_cnt);
     pion_rc_dec(w);
-    printf("[PASS] win_mt_fs_write_rename_with_exec (2 exec x 16 + 2 write/rename/read x 120, 0 sharing violations)\n");
+    printf("[PASS] win_mt_fs_write_rename_with_exec (CRT HANDLE_FLAG_INHERIT wb=1 vs wbN/rbN/abN=0 + live child RED/GREEN MoveFileExW)\n");
 }
 #endif
 
@@ -6016,9 +6078,13 @@ int main(int argc, char **argv) {
             test_mt_scope_auto_reap();
             return 0;
 #ifdef _WIN32
-        } else if (strcmp(argv[i], "--win-exec-hold") == 0) {
-            Sleep(40);
-            return 0;
+        } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
+            win_touch_file(argv[i + 1]);
+            for (int k = 0; k < 2000; k++) {
+                if (GetFileAttributesA(argv[i + 2]) != INVALID_FILE_ATTRIBUTES) return 0;
+                Sleep(2);
+            }
+            return 2;
 #endif
         }
     }

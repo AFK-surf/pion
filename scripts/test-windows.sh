@@ -383,13 +383,15 @@ echo "=== [4.5/5] Windows Multi-Unit Parallel direct_obj build --release (no --e
 # inheritable handles into sibling `CreateProcessA` children).
 WIN_PAR_DIR="$TMP_DIR/win_par_units"
 mkdir -p "$WIN_PAR_DIR/src"
-python3 - "$WIN_PAR_DIR/src" <<'PY'
+WIN_PAR_EXPECTED="$(python3 - "$WIN_PAR_DIR/src" <<'PY'
 import os, sys
 src_dir = sys.argv[1]
+tot = 0
 for u in range(16):
     lines = []
     for k in range(30):
         lines.append(f"fn u{u}_f{k}(x : Int) -> Int {{ (x + {u * 31 + k}) * 3 - {k} }}\n")
+        tot += ((2 + k) + (u * 31 + k)) * 3 - k
     lines.append(f"pub fn unit_sum_{u}(x : Int) -> Int {{\n  let mut s = 0\n")
     for k in range(30):
         lines.append(f"  s = s + u{u}_f{k}(x + {k})\n")
@@ -402,16 +404,18 @@ for u in range(16):
 main_lines.append('  io_println(world, "win_par_units=" + tot.to_string())\n  0\n}\n')
 with open(os.path.join(src_dir, "main.pion"), "w", encoding="utf-8") as f:
     f.write("".join(main_lines))
+print(tot)
 PY
+)"
 for _round in 1 2; do
-  PION_CACHE_DIR="$TMP_DIR/cas_win_par_${_round}" "$PIONC" build --release --jobs 4 \
+  PION_STRICT_PARALLEL=1 PION_CACHE_DIR="$TMP_DIR/cas_win_par_${_round}" "$PIONC" build --release --jobs 4 \
     -o "$WIN_PAR_DIR/app_${_round}.exe" "$WIN_PAR_DIR/src"
   WIN_PAR_OUT="$("$WIN_PAR_DIR/app_${_round}.exe" | tr -d '\r')"
-  echo "  win_par_units round ${_round}: $WIN_PAR_OUT"
-  case "$WIN_PAR_OUT" in
-    win_par_units=[0-9]*) ;;
-    *) echo "FAIL: win_par_units round ${_round} unexpected output: '$WIN_PAR_OUT'" >&2; exit 1 ;;
-  esac
+  echo "  win_par_units round ${_round}: $WIN_PAR_OUT (expected win_par_units=$WIN_PAR_EXPECTED)"
+  if [ "$WIN_PAR_OUT" != "win_par_units=$WIN_PAR_EXPECTED" ]; then
+    echo "FAIL: win_par_units round ${_round} mismatch: got '$WIN_PAR_OUT', expected 'win_par_units=$WIN_PAR_EXPECTED'" >&2
+    exit 1
+  fi
 done
 echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj build --release (2/2 fresh CAS)"
 
