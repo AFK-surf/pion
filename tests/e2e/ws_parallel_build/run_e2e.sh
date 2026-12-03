@@ -2242,7 +2242,9 @@ for arg in "\$@"; do
 done
 if [ -f "\$SSA" ] && grep -q '^export function .*slow_pkg_marker(' "\$SSA" 2>/dev/null; then
   # Block worker 0 until worker 1 has stolen and finished >= 3 fast units.
+  : > "$D7_DIR/slow_seen"
   read _tok < "$D7_FIFO" || true
+  ls -1 "$D7_DONE"/*.done 2>/dev/null | wc -l | tr -d ' ' > "$D7_DIR/done_before_slow"
   exec "$REAL_QBE" "\$@"
 fi
 "$REAL_QBE" "\$@"
@@ -2262,12 +2264,15 @@ chmod +x "$D7_QBE_WRAP"
 D7_RC=0
 PION_NO_DIRECT_OBJ=1 PION_QBE="$D7_QBE_WRAP" PION_CACHE_DIR="$D7_CAS" \
   python3 -c '
-import subprocess, sys
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True)
 try:
-    p = subprocess.Popen(sys.argv[1:])
     sys.exit(p.wait(timeout=20))
 except subprocess.TimeoutExpired:
-    p.kill()
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except OSError:
+        p.kill()
     p.wait()
     sys.exit(124)
 ' "$PIONC" build --jobs 2 -o "$D7_DIR/app_bin" "$D7_WS/app" >"$D7_DIR/build.log" 2>&1 || D7_RC=$?
@@ -2276,8 +2281,17 @@ if [ "$D7_RC" -ne 0 ]; then
   cat "$D7_DIR/build.log" >&2
   exit 1
 fi
+if [ ! -f "$D7_DIR/slow_seen" ]; then
+  echo "FAIL [D.7-worksteal]: wrapper never intercepted slow_pkg_marker (test would be vacuous)" >&2
+  exit 1
+fi
 if [ ! -d "$D7_DIR/released" ]; then
   echo "FAIL [D.7-worksteal]: expected worker 1 to finish >=3 units and release FIFO" >&2
+  exit 1
+fi
+D7_DONE_BEFORE="$(cat "$D7_DIR/done_before_slow" 2>/dev/null || echo 0)"
+if [ "$D7_DONE_BEFORE" -lt 3 ]; then
+  echo "FAIL [D.7-worksteal]: expected >=3 fast units done before slow_pkg resumed, got $D7_DONE_BEFORE" >&2
   exit 1
 fi
 D7_OUT="$("$D7_DIR/app_bin")"
