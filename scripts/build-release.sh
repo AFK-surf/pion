@@ -18,6 +18,14 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
+case "$UNAME_S" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    # MSYS2's runtime reports x86_64 on ARM64 hosts: the toolchain decides.
+    . "$ROOT_DIR/scripts/win-arch.sh"
+    UNAME_M="$(pion_win_arch "${CC:-}")"
+    UNAME_S="MINGW_NT"
+    ;;
+esac
 EXE=""
 LINK_LIBS="-lm -lpthread"
 SEED_OBJ=0          # 1: `qbe --obj` emits ELF64 directly (no `as`)
@@ -39,7 +47,15 @@ case "$UNAME_S:$UNAME_M" in
     QBE_TARGET="arm64"
     STAGE1_TARGET="arm64"
     ;;
-  MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
+  MINGW_NT:aarch64)
+    CC="${CC:-clang}"
+    QBE_TARGET="arm64_win"
+    EXE=".exe"
+    LINK_LIBS="-lm -lws2_32 -Wl,--stack,16777216"
+    STAGE1_TARGET="arm64_win"
+    STAGE1_SPLIT_LINK=1
+    ;;
+  MINGW_NT:x86_64)
     CC="${CC:-gcc}"
     QBE_TARGET="amd64_win"
     EXE=".exe"

@@ -3,7 +3,7 @@
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
 # and the < 65,536 B (64 KB) runtime size gate across macOS ARM64, Linux
-# x86_64/aarch64/riscv64, and Windows MSYS2/MinGW x86_64.
+# x86_64/aarch64/riscv64, and Windows MSYS2/MinGW x86_64 / ARM64.
 #
 # Usage:
 #   sh scripts/build-runtime.sh [OPTIONS] [<rt-lib-path>]
@@ -18,7 +18,7 @@
 #   -h, --help         Show this help
 #
 # Environment:
-#   CC                    C compiler override (default: clang on Darwin, gcc on Windows, cc on Linux)
+#   CC                    C compiler override (default: clang on Darwin, gcc (else clang) on Windows, cc on Linux)
 #   PION_RT_EXTRA_CFLAGS  Optional extra C compiler flags appended after canonical RT_FLAGS
 #                         (whitespace-split with globbing disabled; quotes inside the value do not
 #                         escape spaces). Example:
@@ -155,6 +155,8 @@ UNAME_M="$(uname -m)"
 
 STRIP_MODE="elf"
 RT_PROBE_FLAGS=""
+RT_BUDGET=65536
+AR_FORMAT=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
@@ -222,11 +224,31 @@ case "$UNAME_S:$UNAME_M" in
     RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="elf"
     ;;
-  MINGW*:*|MSYS*:*|CYGWIN*:*)
-    CC="${CC:-gcc}"
+  MINGW*:*|MSYS*:*|CYGWIN*:*|*_NT-*:*)
+    # Windows ARM64 (MSYS2 CLANGARM64, llvm-mingw) has no GCC: Clang only.
+    if [ -z "${CC:-}" ]; then
+      if command -v gcc >/dev/null 2>&1; then CC="gcc"; else CC="clang"; fi
+    fi
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="none"
+    # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`
+    # cannot tell, the toolchain in use decides (scripts/win-arch.sh).
+    . "$ROOT_DIR/scripts/win-arch.sh"
+    case "$(pion_win_arch "$CC")" in
+      aarch64)
+        UNAME_M="aarch64"
+        # -Os like Linux ARM64; the COFF ARM64 object keeps one relocation
+        # per inter-function call and per adrp/add pair (LLVM never folds
+        # them on COFF), so it carries ~12 KB of relocations: its own budget.
+        RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
+        RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
+        RT_BUDGET=73728
+        ;;
+    esac
+    # llvm-ar writes COFF members into a COFF-format archive with a second
+    # (MSVC) linker index; MinGW's native GNU format holds one.
+    AR_FORMAT="gnu"
     ;;
   *)
     CC="${CC:-cc}"
@@ -388,11 +410,22 @@ rmdir "$CLAIM_RT" && CLAIM_RT=""
 [ -z "$CLAIM_RTO" ] || { rmdir "$CLAIM_RTO" && CLAIM_RTO=""; }
 [ -z "$CLAIM_CLIO" ] || { rmdir "$CLAIM_CLIO" && CLAIM_CLIO=""; }
 
+# MSYS2 CLANGARM64 ships llvm-ar, not binutils' ar.
+PION_AR="ar"
+if ! command -v ar >/dev/null 2>&1 && command -v llvm-ar >/dev/null 2>&1; then
+  PION_AR="llvm-ar"
+fi
+if [ -n "$AR_FORMAT" ] && "$PION_AR" --version 2>/dev/null | grep -q LLVM; then
+  PION_AR_FLAGS="--format=$AR_FORMAT"
+else
+  PION_AR_FLAGS=""
+fi
 pion_ar() {
   if [ "$UNAME_S" = "Darwin" ]; then
-    ZERO_AR_DATE=1 ar rcs "$@"
+    ZERO_AR_DATE=1 "$PION_AR" rcs "$@"
   else
-    ar rcsD "$@"
+    # shellcheck disable=SC2086
+    "$PION_AR" $PION_AR_FLAGS rcsD "$@"
   fi
 }
 
@@ -419,8 +452,8 @@ pion_ar "$RT_LIB_TMP" "$RT_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
-if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge 65536 ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds 64 KB budget (65536 bytes)" >&2
+if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge "$RT_BUDGET" ]; then
+  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds the $((RT_BUDGET / 1024)) KB budget (${RT_BUDGET} bytes)" >&2
   exit 1
 fi
 

@@ -27,7 +27,12 @@ IS_WIN=0
 case "$UNAME_S" in
   Darwin) OS_NAME="darwin" ;;
   Linux)  OS_NAME="linux" ;;
-  MINGW*|MSYS*|CYGWIN*) OS_NAME="windows"; EXE_EXT=".exe"; IS_WIN=1 ;;
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    OS_NAME="windows"; EXE_EXT=".exe"; IS_WIN=1
+    # MSYS2's runtime reports x86_64 on ARM64 hosts: the toolchain decides.
+    . "$ROOT_DIR/scripts/win-arch.sh"
+    UNAME_M="$(pion_win_arch "${CC:-}")"
+    ;;
   *) echo "FAIL: unsupported OS $UNAME_S" >&2; exit 1 ;;
 esac
 

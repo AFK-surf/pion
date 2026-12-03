@@ -63,6 +63,21 @@ Target T_arm64_apple = {
 	ARM64_COMMON
 };
 
+/* Windows on ARM64 (COFF, AAPCS64 with the Microsoft deltas: x18 is
+ * the TEB pointer and never written, variadic arguments travel in
+ * x0-x7 and then on the stack, va_list is a plain char *). No leading
+ * underscore on symbols; frames probe every 4 KB page and carry
+ * ARM64 .seh_* unwind directives under --seh. */
+Target T_arm64_win = {
+	.name = "arm64_win",
+	.windows = 1,
+	.abi0 = elimsb,
+	.emitfin = pe_emitfin,
+	.asloc = ".L",
+	.assym = "",
+	ARM64_COMMON
+};
+
 MAKESURE(globals_are_not_arguments,
 	(RGLOB & (BIT(R8+1) - 1)) == 0
 );

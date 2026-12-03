@@ -4,7 +4,25 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
 RT_DIR="$ROOT_DIR/runtime"
-CC="${CC:-gcc}"
+# Windows x86_64 (amd64_win, MSYS2 UCRT64 GCC) or Windows ARM64 (arm64_win,
+# MSYS2 CLANGARM64 Clang), as the toolchain in use targets (scripts/win-arch.sh).
+. "$ROOT_DIR/scripts/win-arch.sh"
+WIN_QBE_T="amd64_win"
+WIN_ARCH="x86_64"
+WIN_AS_FLAGS="-Wa,-mbig-obj"
+case "$(pion_win_arch "${CC:-}")" in
+  aarch64)
+    WIN_QBE_T="arm64_win"
+    WIN_ARCH="ARM64"
+    # LLVM's COFF writer switches to big-obj by itself
+    WIN_AS_FLAGS=""
+    ;;
+esac
+if [ "$WIN_QBE_T" = arm64_win ]; then
+  CC="${CC:-clang}"
+else
+  CC="${CC:-gcc}"
+fi
 
 mkdir -p "$OUT_DIR"
 
@@ -22,6 +40,42 @@ now_ms() {
 }
 T_GATE_START="$(now_ms)"
 
+# win_asm_link <in.s> <out.exe> <runtime.a>: assemble one QBE text file and
+# link it like this tree's driver links Windows executables. On ARM64 the
+# LLVM integrated assembler is single-threaded per file (~35 s for the whole
+# compiler on a 4-vCPU runner), so the text is split at item boundaries
+# (scripts/split-asm.py) and the pieces assemble in parallel, fail-fast.
+win_asm_link() {
+  _in="$1"
+  _out="$2"
+  _rt="$3"
+  # the object list goes through the positional parameters (paths with
+  # spaces); a function's "$@" is its own
+  set --
+  if [ "$WIN_QBE_T" = arm64_win ]; then
+    _n=4
+    python3 "$ROOT_DIR/scripts/split-asm.py" "$_in" "$_n" "${_in%.s}_part"
+    _pids=""
+    _k=0
+    while [ "$_k" -lt "$_n" ]; do
+      "$CC" -c "${_in%.s}_part$_k.s" -o "${_in%.s}_part$_k.o" &
+      _pids="$_pids $!"
+      set -- "$@" "${_in%.s}_part$_k.o"
+      _k=$((_k + 1))
+    done
+    _rc=0
+    for _p in $_pids; do
+      wait "$_p" || _rc=1
+    done
+    [ "$_rc" -eq 0 ] || { echo "FAIL: assembling $_in" >&2; exit 1; }
+  else
+    # shellcheck disable=SC2086
+    "$CC" $WIN_AS_FLAGS -c "$_in" -o "${_in%.s}.o"
+    set -- "${_in%.s}.o"
+  fi
+  "$CC" "$@" "$_rt" -lm -lws2_32 -Wl,--stack,16777216 -o "$_out"
+}
+
 TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 RT_PID=""
@@ -32,8 +86,9 @@ FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
+P124_PID=""
 cleanup() {
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID" "$P124_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -178,7 +233,7 @@ PYEOF
 if [ "$MODE" != "e2e" ]; then
 verify_bg_win_job
 
-echo "=== [1/5] Windows x86_64 Environment & QBE (T_amd64_win) Build ==="
+echo "=== [1/5] Windows ${WIN_ARCH} Environment & QBE (T_${WIN_QBE_T}) Build ==="
 uname -a
 "$CC" --version | head -n 1
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
@@ -227,17 +282,17 @@ bg_start "$TMP_DIR/test_rt.log" sh -euc '
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
 RT_PID="$BG_PID"
 
-echo "=== [3/5] Native Windows x86_64 pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
+echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
 SEED_SSA="$TMP_DIR/pionc-seed.ssa"
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$SEED_SSA"
 
 T_B0="$(now_ms)"
-"$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc_win.s" "$SEED_SSA"
-"$CC" -Wa,-mbig-obj -c "$TMP_DIR/pionc_win.s" -o "$OUT_DIR/pionc_win.o"
-"$CC" "$OUT_DIR/pionc_win.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
+"$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" -o "$TMP_DIR/pionc_win.s" "$SEED_SSA"
+T_BQ="$(now_ms)"
+win_asm_link "$TMP_DIR/pionc_win.s" "$OUT_DIR/pionc_win.exe" "$OUT_DIR/libpionrt_cli.a"
 T_B1="$(now_ms)"
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
-echo "Native Windows x86_64 pionc_win.exe: assemble+link=$((T_B1 - T_B0))ms, size=${PIONC_SIZE} bytes"
+echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
 "$OUT_DIR/pionc_win.exe" --version
 bg_finish "test_rt (runtime unit + MT + TCP loopback)" "$RT_PID" "$TMP_DIR/test_rt.log"
 RT_PID=""
@@ -254,22 +309,33 @@ echo "=== [3.5/5] Windows single-file smoke (check) before Stage 3 ==="
 echo
 
 echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
-# The seed's driver predates amd64_win linking (it links `-lm -lpthread`, no
-# `-lws2_32`, no `--stack`), so Stage 3 stops at the object and links it here with
-# the same flags this tree's driver uses for amd64_win; Stage 4 links itself.
+# The seed's driver predates amd64_win / arm64_win linking (it links `-lm
+# -lpthread`, no `-lws2_32`, no `--stack`), so Stage 3 stops at the object and
+# links it here with the same flags this tree's driver uses for Windows; Stage 4
+# links itself.
 T_S3_0="$(now_ms)"
-(cd "$ROOT_DIR" && PION_TARGET="amd64_win" "$OUT_DIR/pionc_win.exe" build \
-  --emit-ssa "$TMP_DIR/win_stage3.ssa" \
-  --emit-obj "$TMP_DIR/pionc_win_s3.o" \
-  compiler/src/core \
-  compiler/src/cli/main.pion)
-"$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
-  -o "$TMP_DIR/pionc_win_s3.exe"
+if [ "$WIN_QBE_T" = arm64_win ]; then
+  # text out of the seed driver, assembled in parallel pieces (win_asm_link)
+  (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage3.ssa" \
+    --emit-asm "$TMP_DIR/pionc_win_s3.s" \
+    compiler/src/core \
+    compiler/src/cli/main.pion)
+  win_asm_link "$TMP_DIR/pionc_win_s3.s" "$TMP_DIR/pionc_win_s3.exe" "$OUT_DIR/libpionrt_cli.a"
+else
+  (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage3.ssa" \
+    --emit-obj "$TMP_DIR/pionc_win_s3.o" \
+    compiler/src/core \
+    compiler/src/cli/main.pion)
+  "$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
+    -o "$TMP_DIR/pionc_win_s3.exe"
+fi
 T_S3_1="$(now_ms)"
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
-echo "Windows x86_64 native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
+echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 
-# This tree's driver links amd64_win with `-lws2_32 -Wl,--stack,16777216`: prove `run` end to end.
+# This tree's driver links Windows with `-lws2_32 -Wl,--stack,16777216`: prove `run` end to end.
 HELLO_OUT="$("$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/hello.pion" | tr -d '\r')"
 echo "pionc_win_s3 run hello -> $HELLO_OUT"
 case "$HELLO_OUT" in
@@ -277,46 +343,87 @@ case "$HELLO_OUT" in
   *) echo "FAIL: pionc_win_s3 run hello.pion output mismatch: '$HELLO_OUT'" >&2; exit 1 ;;
 esac
 
-# Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win!
+if [ "$WIN_QBE_T" = arm64_win ]; then
+  # p124 (arm64_win PE/COFF, unwind and native execution, incl. C++
+  # exceptions through --seh frames) with this tree's Stage 3 compiler,
+  # overlapped with Stage 4 and joined before the gate ends. The bootstrap
+  # above already covers the whole compiler as arm64_win (P124_SKIP_SEED).
+  mkdir -p "$TMP_DIR/p124_tmp"
+  bg_start "$TMP_DIR/p124.log" env TMPDIR="$TMP_DIR/p124_tmp" PION_QBE="$OUT_DIR/qbe.exe" \
+    PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_CACHE_DIR="$TMP_DIR/cas_p124" P124_SKIP_SEED=1 \
+    PION_REQUIRE_ARM64_WIN="${CI:+1}" \
+    sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$TMP_DIR/pionc_win_s3.exe"
+  P124_PID="$BG_PID"
+fi
+
+# Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win / arm64_win!
 unset PION_TARGET || true
 T_S4_0="$(now_ms)"
-(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
-  --emit-ssa "$TMP_DIR/win_stage4.ssa" \
-  -o "$TMP_DIR/pionc_win_s4.exe" \
-  compiler/src/core \
-  compiler/src/cli/main.pion)
+if [ "$WIN_QBE_T" = arm64_win ]; then
+  (cd "$ROOT_DIR" && PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage4.ssa" \
+    --emit-asm "$TMP_DIR/pionc_win_s4.s" \
+    compiler/src/core \
+    compiler/src/cli/main.pion)
+  win_asm_link "$TMP_DIR/pionc_win_s4.s" "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/libpionrt_cli.a"
+else
+  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s4" "$TMP_DIR/pionc_win_s3.exe" build \
+    --emit-ssa "$TMP_DIR/win_stage4.ssa" \
+    -o "$TMP_DIR/pionc_win_s4.exe" \
+    compiler/src/core \
+    compiler/src/cli/main.pion)
+fi
 T_S4_1="$(now_ms)"
 S4_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s4.exe" | tr -d ' ')"
-echo "Windows x86_64 native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
+echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
 
-"$TMP_DIR/pionc_win_s4.exe" --version
+S4_VER="$("$TMP_DIR/pionc_win_s4.exe" --version | tr -d '\r')"
+echo "$S4_VER"
+case "$S4_VER" in
+  *"($WIN_QBE_T,"*) ;;
+  *) echo "FAIL: Stage 4 pionc does not detect its host as $WIN_QBE_T: $S4_VER" >&2; exit 1 ;;
+esac
 FP_A=3
 FP_B=4
 if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   echo "Stage 3 (seed) != Stage 4 (new codegen); running Stage 5 (pionc_win_s4.exe -> pionc_win_s5.exe) to verify Stage 4 == Stage 5 fixed-point"
-  (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
-    --emit-ssa "$TMP_DIR/win_stage5.ssa" \
-    -o "$TMP_DIR/pionc_win_s5.exe" \
-    compiler/src/core \
-    compiler/src/cli/main.pion)
+  if [ "$WIN_QBE_T" = arm64_win ]; then
+    # only the SSA is compared
+    (cd "$ROOT_DIR" && PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
+      --emit-ssa "$TMP_DIR/win_stage5.ssa" \
+      compiler/src/core \
+      compiler/src/cli/main.pion)
+  else
+    (cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s5" "$TMP_DIR/pionc_win_s4.exe" build \
+      --emit-ssa "$TMP_DIR/win_stage5.ssa" \
+      -o "$TMP_DIR/pionc_win_s5.exe" \
+      compiler/src/core \
+      compiler/src/cli/main.pion)
+  fi
   FP_A=4
   FP_B=5
 fi
 cmp "$TMP_DIR/win_stage${FP_A}.ssa" "$TMP_DIR/win_stage${FP_B}.ssa"
-echo "[PASS] Windows x86_64 (amd64_win) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
+echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
 # The text assembly of both stages must be identical too: two more QBE runs over
 # the whole compiler, overlapped with [5/5] and joined at its end.
 bg_start "$TMP_DIR/fp_asm.log" sh -euc '
-  "$1" -t amd64_win -o "$2.s" "$2.ssa" &
+  "$1" -t "$4" -o "$2.s" "$2.ssa" &
   PA=$!
-  "$1" -t amd64_win -o "$3.s" "$3.ssa" &
+  "$1" -t "$4" -o "$3.s" "$3.ssa" &
   PB=$!
   wait "$PA"
   wait "$PB"
   test -s "$2.s"
   cmp "$2.s" "$3.s"
-' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}"
+' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
 FP_ASM_PID="$BG_PID"
+
+# p124 (arm64_win) joins here on both the --bootstrap-only and the full path
+if [ -n "$P124_PID" ]; then
+  bg_finish "p124 arm64_win" "$P124_PID" "$TMP_DIR/p124.log"
+  P124_PID=""
+fi
 
 cp "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/pionc_win.exe"
 PIONC="$OUT_DIR/pionc_win.exe"
@@ -324,8 +431,9 @@ PIONC="$OUT_DIR/pionc_win.exe"
 if [ "$MODE" = "bootstrap" ]; then
   bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
   FP_ASM_PID=""
-  echo "[PASS] Windows x86_64 (amd64_win) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
-  echo "ALL WINDOWS X86_64 (amd64_win) BOOTSTRAP GATES PASSED!"
+
+  echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
+  echo "ALL WINDOWS ${WIN_ARCH} (${WIN_QBE_T}) BOOTSTRAP GATES PASSED!"
   GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
   echo "test-windows.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
   if [ "$GATE_ELAPSED_S" -gt 60 ]; then

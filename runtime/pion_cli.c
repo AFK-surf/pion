@@ -271,7 +271,11 @@ int64_t pion_cli_next_seq(void) {
 
 /* 1 on a Windows host build of pionc (host path rules), else 0. */
 int32_t pion_cli_is_windows(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return 2; /* Windows on ARM64: pionc's native target is arm64_win */
+#else
     return 1;
+#endif
 }
 
 int32_t pion_cli_cpu_count(void) {
