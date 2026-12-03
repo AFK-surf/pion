@@ -5875,6 +5875,7 @@ static void test_w4_slab_raw_realloc_tiers(void) {
     pion_rc_dec(arr);
 
     /* Frozen StringBuilder & Array growing across tiers in MT mode. */
+    pion_enter_mt();
     void *fsb = pion_strbuf_new(16);
     pion_rc_freeze(fsb);
     void *fc = pion_str_from_cstr("abcd", 4);
@@ -5886,7 +5887,17 @@ static void test_w4_slab_raw_realloc_tiers(void) {
     pion_rc_dec(fsb);
     pion_rc_dec(fc);
 
-    printf("[PASS] w4_slab_raw_realloc_tiers (StringBuilder + Array across slab/med/large)\n");
+    void *farr = pion_arr_new(0, 0);
+    pion_rc_freeze(farr);
+    for (int i = 0; i < arr_n; i++) {
+        pion_arr_push(farr, (int64_t)i * 5 + 2);
+    }
+    assert(pion_arr_len(farr) == arr_n);
+    assert(pion_arr_get(farr, 0) == 2);
+    assert(pion_arr_get(farr, arr_n - 1) == (int64_t)(arr_n - 1) * 5 + 2);
+    pion_rc_dec(farr);
+
+    printf("[PASS] w4_slab_raw_realloc_tiers (StringBuilder + Array across slab/med/large, ST + frozen MT)\n");
 }
 
 int main(int argc, char **argv) {

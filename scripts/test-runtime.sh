@@ -32,6 +32,14 @@ fi
 CC="${CC:-clang}"
 mkdir -p "$OUT_DIR"
 
+DARWIN_MIN_FLAG=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    _darwin_ver="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags | awk '{for (i=1; i<=NF; i++) if ($i ~ /^-mmacosx-version-min=/) { sub(/^-mmacosx-version-min=/, "", $i); print $i; exit }}')"
+    if [ -n "$_darwin_ver" ]; then
+        DARWIN_MIN_FLAG="-mmacosx-version-min=$_darwin_ver"
+    fi
+fi
+
 MODE="all"
 STEP_NAME=""
 if [ "${1:-}" = "--prep-only" ]; then
@@ -49,7 +57,7 @@ echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 
 echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
 if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
     echo "runtime bench skipped (PION_SKIP_BENCH=1)"
@@ -84,7 +92,7 @@ case "$_PF_EXTRA" in
 esac
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
 "$OUT_DIR/test_alloc_hooks_archive"
 # Verify globbing stays disabled for both build-runtime.sh and the real bootstrap.sh CLI rebuild path.
@@ -187,8 +195,8 @@ T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
 "$OUT_DIR/qbe" -t arm64_apple -o "$OUT_DIR/smoke_qbe.s" "$OUT_DIR/smoke_qbe.ssa"
 # Through the compiler driver: the /usr/bin/as shim may spend seconds (4 s on CI
 # runners, 27 s seen locally) looking the same assembler up with xcrun.
-"$CC" -c "$OUT_DIR/smoke_qbe.s" -o "$OUT_DIR/smoke_qbe.o"
-"$CC" "$OUT_DIR/smoke_qbe.o" "$OUT_DIR/libpionrt.a" -lpthread -o "$OUT_DIR/smoke_qbe"
+"$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -c "$OUT_DIR/smoke_qbe.s" -o "$OUT_DIR/smoke_qbe.o"
+"$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} "$OUT_DIR/smoke_qbe.o" "$OUT_DIR/libpionrt.a" -lpthread -o "$OUT_DIR/smoke_qbe"
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
 
 SMOKE_SIZE="$(wc -c < "$OUT_DIR/smoke_qbe" | tr -d ' ')"

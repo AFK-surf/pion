@@ -496,6 +496,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 #endif
         pion_tls_mt()->slab = s;
     }
+    /* Defensive guard: current fast paths already check local_free[cls] before
+     * calling here, but popping it first guarantees the remote-batch overwrite
+     * of s->local_free[cls] below can never drop an existing local freelist. */
     if (__builtin_expect(s->local_free[cls] != NULL, 0)) {
         void *slot = s->local_free[cls];
         s->local_free[cls] = pion_slab_get_next(slot);
