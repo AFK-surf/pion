@@ -21,6 +21,7 @@
 
 #define IMAGE_SYM_CLASS_EXTERNAL         2u
 #define IMAGE_SYM_CLASS_STATIC           3u
+#define IMAGE_SYM_DTYPE_FUNCTION         0x20u
 
 #define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
 #define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
@@ -223,6 +224,7 @@ typedef struct {
 	int defined;
 	int is_export;
 	int is_common;
+	int is_fn;
 	int sec_idx;
 	uint64_t offset;       /* offset in section, or size if common */
 	uint32_t common_align; /* log2 alignment if common */
@@ -2131,61 +2133,94 @@ me_winepilogue(ME *e)
 static void
 coff_emit_fn_seh(ME *e, int text_sec)
 {
+	const uint64_t max_frag = 0x3ffffULL * 4ULL; /* 1,048,572 bytes (18-bit FunctionLength * 4) */
 	uint64_t fn_size = sec_size(&M.secs[text_sec]);
 	assert((fn_size & 3ULL) == 0);
-	uint32_t flen_w = (uint32_t)(fn_size / 4ULL);
-	if (flen_w > 0x3ffffu)
-		die("coff: function %s exceeds 1MB ARM64 .xdata FunctionLength limit", e->fn->name);
+	/* Each epilogue emits n_epi_ops instructions plus trailing `ret`. */
+	uint64_t epi_bytes = (uint64_t)(e->n_epi_ops + 1) * 4ULL;
 
-	Buf codes = { 0 };
-	for (int k = e->n_pro_ops - 1; k >= 0; k--)
-		buf_put(&codes, e->pro_ops[k].bytes, e->pro_ops[k].len);
-	buf_put_u8(&codes, 0xe4u); /* end */
-
-	uint32_t ep_code_idx = 0;
-	if (e->n_epi_starts > 0) {
-		ep_code_idx = (uint32_t)codes.len;
-		if (ep_code_idx > 1023u)
-			die("coff: epilogue code index overflow in %s", e->fn->name);
-		for (int k = 0; k < e->n_epi_ops; k++)
-			buf_put(&codes, e->epi_ops[k].bytes, e->epi_ops[k].len);
-		buf_put_u8(&codes, 0xe4u); /* end */
-	}
-	while (codes.len & 3u)
-		buf_put_u8(&codes, 0xe3u); /* nop padding */
-
-	uint32_t ncw = (uint32_t)(codes.len / 4u);
-	uint32_t nep = (uint32_t)e->n_epi_starts;
-
-	uint32_t aux_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_LNK_COMDAT;
+	int is_comdat = (M.secs[text_sec].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES);
+	uint32_t aux_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+		| (is_comdat ? IMAGE_SCN_LNK_COMDAT : 0u);
 	int xdata_sec = add_sec("", ".xdata", aux_flags, 2, 0);
-	M.secs[xdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
-	M.secs[xdata_sec].coff_assoc_sec = text_sec;
-
-	if (nep <= 31u && ncw <= 31u) {
-		buf_put_u32(&M.secs[xdata_sec].buf, flen_w | (nep << 22) | (ncw << 27));
-	} else {
-		if (nep > 0xffffu || ncw > 0xffu)
-			die("coff: ARM64 .xdata metadata overflow in %s", e->fn->name);
-		buf_put_u32(&M.secs[xdata_sec].buf, flen_w);
-		buf_put_u32(&M.secs[xdata_sec].buf, (nep & 0xffffu) | ((ncw & 0xffu) << 16));
-	}
-	for (uint32_t k = 0; k < nep; k++) {
-		uint32_t estart_w = e->epi_starts[k] / 4u;
-		if (estart_w > 0x3ffffu)
-			die("coff: epilogue offset exceeds 1MB ARM64 .xdata limit in %s", e->fn->name);
-		buf_put_u32(&M.secs[xdata_sec].buf, estart_w | (ep_code_idx << 22));
-	}
-	buf_put(&M.secs[xdata_sec].buf, codes.data, codes.len);
-	free(codes.data);
-
 	int pdata_sec = add_sec("", ".pdata", aux_flags, 2, 0);
-	M.secs[pdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
-	M.secs[pdata_sec].coff_assoc_sec = text_sec;
-	buf_put_u32(&M.secs[pdata_sec].buf, 0);
-	buf_put_u32(&M.secs[pdata_sec].buf, 0);
-	sec_add_reloc(pdata_sec, 0, (uint32_t)text_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
-	sec_add_reloc(pdata_sec, 4, (uint32_t)xdata_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
+	if (is_comdat) {
+		M.secs[xdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+		M.secs[xdata_sec].coff_assoc_sec = text_sec;
+		M.secs[pdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+		M.secs[pdata_sec].coff_assoc_sec = text_sec;
+	}
+
+	uint64_t fstart = 0;
+	while (fstart < fn_size) {
+		uint64_t fend = fstart + max_frag;
+		if (fend > fn_size)
+			fend = fn_size;
+		/* Never split a fragment in the middle of an epilogue sequence. */
+		for (size_t k = 0; k < e->n_epi_starts; k++) {
+			uint64_t es = e->epi_starts[k];
+			if (es >= fstart && es < fend && es + epi_bytes > fend) {
+				assert(es > fstart);
+				fend = es;
+			}
+		}
+
+		uint32_t flen_w = (uint32_t)((fend - fstart) / 4ULL);
+		size_t frag_epi_first = e->n_epi_starts;
+		uint32_t frag_nep = 0;
+		for (size_t k = 0; k < e->n_epi_starts; k++) {
+			uint64_t es = e->epi_starts[k];
+			if (es >= fstart && es < fend) {
+				if (frag_nep == 0)
+					frag_epi_first = k;
+				frag_nep++;
+			}
+		}
+
+		Buf codes = { 0 };
+		if (fstart > 0)
+			buf_put_u8(&codes, 0xe5u); /* end_c: phantom prologue for split fragment */
+		for (int k = e->n_pro_ops - 1; k >= 0; k--)
+			buf_put(&codes, e->pro_ops[k].bytes, e->pro_ops[k].len);
+		buf_put_u8(&codes, 0xe4u); /* end */
+
+		uint32_t ep_code_idx = 0;
+		if (frag_nep > 0) {
+			ep_code_idx = (uint32_t)codes.len;
+			if (ep_code_idx > 1023u)
+				die("coff: epilogue code index overflow in %s", e->fn->name);
+			for (int k = 0; k < e->n_epi_ops; k++)
+				buf_put(&codes, e->epi_ops[k].bytes, e->epi_ops[k].len);
+			buf_put_u8(&codes, 0xe4u); /* end */
+		}
+		while (codes.len & 3u)
+			buf_put_u8(&codes, 0xe3u); /* nop padding */
+
+		uint32_t ncw = (uint32_t)(codes.len / 4u);
+		uint32_t xoff = (uint32_t)M.secs[xdata_sec].buf.len;
+		if (frag_nep <= 31u && ncw <= 31u) {
+			buf_put_u32(&M.secs[xdata_sec].buf, flen_w | (frag_nep << 22) | (ncw << 27));
+		} else {
+			if (frag_nep > 0xffffu || ncw > 0xffu)
+				die("coff: ARM64 .xdata metadata overflow in %s", e->fn->name);
+			buf_put_u32(&M.secs[xdata_sec].buf, flen_w);
+			buf_put_u32(&M.secs[xdata_sec].buf, (frag_nep & 0xffffu) | ((ncw & 0xffu) << 16));
+		}
+		for (uint32_t k = 0; k < frag_nep; k++) {
+			uint32_t estart_w = (uint32_t)((e->epi_starts[frag_epi_first + k] - fstart) / 4ULL);
+			buf_put_u32(&M.secs[xdata_sec].buf, estart_w | (ep_code_idx << 22));
+		}
+		buf_put(&M.secs[xdata_sec].buf, codes.data, codes.len);
+		free(codes.data);
+
+		uint32_t poff = (uint32_t)M.secs[pdata_sec].buf.len;
+		buf_put_u32(&M.secs[pdata_sec].buf, (uint32_t)fstart);
+		buf_put_u32(&M.secs[pdata_sec].buf, xoff);
+		sec_add_reloc(pdata_sec, (int32_t)poff, (uint32_t)text_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
+		sec_add_reloc(pdata_sec, (int32_t)(poff + 4u), (uint32_t)xdata_sec, 0, 2, 0, IMAGE_REL_ARM64_ADDR32NB);
+
+		fstart = fend;
+	}
 }
 
 static int
@@ -2757,6 +2792,7 @@ arm64_coff_fn(Fn *fn)
 		text_sec = add_sec("", ".text", text_flags, 2, 0);
 	}
 	uint32_t sym = sym_define(fn->name, "", text_sec, 0, fn->lnk.export);
+	M.syms[sym].is_fn = 1;
 	if (is_comdat)
 		M.secs[text_sec].coff_comdat_sym = (int)sym;
 
@@ -3550,7 +3586,8 @@ arm64_coff_finish(FILE *outf)
 			coff_encode_name8(e->name, name8, &strtab, 0);
 			sym_to_coff[si] = n_coff_syms;
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
-				0, e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
+				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
 			n_coff_syms++;
 		}
 	}
@@ -3566,7 +3603,8 @@ arm64_coff_finish(FILE *outf)
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
-				0, e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
+				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
 		} else if (e->is_common) {
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, 0,
 				0, IMAGE_SYM_CLASS_EXTERNAL, 0);

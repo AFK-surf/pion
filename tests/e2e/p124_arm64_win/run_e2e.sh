@@ -200,7 +200,30 @@ with open(big_il, "w") as f:
 subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/bigobj.obj", big_il], check=True)
 co_big = chk.Coff(open(f"{tmp}/bigobj.obj", "rb").read())
 assert co_big.bigobj and len(co_big.secs) == 66000 and len(co_big.syms) == 22000 * 7
-print("[ok] direct arm64_win COFF: no-SEH 0 .pdata, 0-epi noreturn, --obj-batch, BIGOBJ 66,000 sections")
+
+# >1 MB function with --seh splits into 2 .pdata/.xdata fragments (2nd starts with 0xE5 end_c)
+huge_il = f"{tmp}/huge_seh.il"
+with open(huge_il, "w") as f:
+    f.write("export function w $p124_over_1mb(w %x, l %p) {\n@start\n")
+    # 270,000 stores = 1,080,000+ bytes (> 1,048,572 B ARM64 .xdata single-fragment cap)
+    f.write("\tstorew %x, %p\n" * 270000)
+    f.write("\tret %x\n}\n")
+subprocess.run([qbe, "--seh", "-t", "arm64_win", "--obj", "-o", f"{tmp}/huge_seh.obj", huge_il], check=True)
+co_h = chk.Coff(open(f"{tmp}/huge_seh.obj", "rb").read())
+pds = [s for s in co_h.secs if s["name"] == ".pdata"]
+xds = [s for s in co_h.secs if s["name"] == ".xdata"]
+assert len(pds) == 1 and pds[0]["size"] == 16 and len(xds) == 1
+pb = co_h.body(pds[0])
+w0_a, w1_a, w0_b, w1_b = struct.unpack_from("<IIII", pb, 0)
+assert w0_a == 0 and w1_a == 0 and w0_b == 0xFFFFC and w1_b > 0, (w0_a, w1_a, hex(w0_b), w1_b)
+xb = co_h.body(xds[0])
+h_b = struct.unpack_from("<I", xb, w1_b)[0]
+nep_b = (h_b >> 22) & 0x1F
+assert nep_b == 1 and xb[w1_b + 8] == 0xE5, (nep_b, hex(xb[w1_b + 8]))
+# Verify DTYPE_FUNCTION (0x20) on function symbol
+fn_syms = [s for s in co_h.syms if s and s["name"] == "p124_over_1mb"]
+assert len(fn_syms) == 1 and fn_syms[0]["type"] == 0x20, fn_syms
+print("[ok] direct arm64_win COFF: no-SEH 0 .pdata, 0-epi noreturn, --obj-batch, BIGOBJ 66,000 sections, >1MB split SEH (0xE5 end_c), DTYPE_FUNCTION 0x20")
 PY
 
 # ---------------------------------------------------------------------------
@@ -266,6 +289,14 @@ EOF
       [ "$NRF" -eq "$NFN" ] || fail "llvm-readobj --unwind ($(basename "$_obj")): $NRF RuntimeFunctions, want $NFN"
       echo "  [ok] $READOBJ --unwind ($(basename "$_obj")): $NRF RuntimeFunctions decoded without warnings"
     done
+    "$READOBJ" --unwind "$TMP_DIR/huge_seh.obj" > "$TMP_DIR/unwind_huge.txt" 2>&1
+    if grep -qi 'warning\|error' "$TMP_DIR/unwind_huge.txt"; then
+      grep -i 'warning\|error' "$TMP_DIR/unwind_huge.txt" | head -5 >&2
+      fail "llvm-readobj --unwind reports problems on huge_seh.obj"
+    fi
+    NRF_H=$(grep -c 'RuntimeFunction {' "$TMP_DIR/unwind_huge.txt" || true)
+    [ "$NRF_H" -eq 2 ] || fail "llvm-readobj --unwind (huge_seh.obj): $NRF_H RuntimeFunctions, want 2"
+    echo "  [ok] $READOBJ --unwind (huge_seh.obj): $NRF_H split RuntimeFunctions decoded without warnings"
   fi
   OBJDUMP="${PION_ARM64_WIN_OBJDUMP:-llvm-objdump}"
   if command -v "$OBJDUMP" >/dev/null 2>&1; then
