@@ -242,6 +242,9 @@ pub struct QbeGen {
   slot_ops_keys : Array[String]
   slot_ops_specs : Array[Array[Int]]
   slot_ops_seen : Map[String, Bool]
+  /// Native `>= 63`-slot generic `>= 2`-TP `$pion_ops_wide_<id>` descriptors (O(N), no 2^N blowup).
+  wide_dyn_ops : Array[QbeWideDynOpsSpec]
+  wide_dyn_ops_seen : Map[String, String]
   fn_wrappers : Array[QbeFnWrapper]
   fn_wrapper_seen : Map[String, Bool]
   fn_val_hdr_seen : Map[String, Bool]
@@ -28656,6 +28659,8 @@ fn qbe_new_for_target_name(
     slot_ops_keys: [],
     slot_ops_specs: [],
     slot_ops_seen: Map([]),
+    wide_dyn_ops: [],
+    wide_dyn_ops_seen: Map([]),
     fn_wrappers: [],
     fn_wrapper_seen: Map([]),
     fn_val_hdr_seen: Map([]),
@@ -29477,6 +29482,81 @@ struct QbeDropArg {
 }
 
 ///|
+struct QbeWideDropArg {
+  tag_flags : Int
+  drop_val : String
+  tail_words : Array[String]
+}
+
+///|
+struct QbeWideDynOpsSpec {
+  id : Int
+  payload_bytes : Int
+  static_slots : Array[Int]
+  tp_slots : Array[Array[Int]]
+}
+
+///|
+fn qbe_wide_drop_from_narrow(d : QbeDropArg) -> QbeWideDropArg {
+  QbeWideDropArg::{ tag_flags: d.tag_flags, drop_val: d.drop_val, tail_words: [] }
+}
+
+///|
+fn qbe_register_wide_dyn_ops(
+  g : QbeGen,
+  payload_bytes : Int,
+  static_slots : Array[Int],
+  tp_slots : Array[Array[Int]],
+) -> String {
+  let sorted_static = qbe_sort_unique_slots(static_slots)
+  let sorted_tps : Array[Array[Int]] = []
+  let kb = StringBuilder()
+  kb.write_string(payload_bytes.to_string())
+  kb.write_string("|")
+  kb.write_string(qbe_slots_canonical_key(sorted_static))
+  let mut i = 0
+  while i < tp_slots.length() {
+    let ts = qbe_sort_unique_slots(tp_slots[i])
+    sorted_tps.push(ts)
+    kb.write_string(";")
+    kb.write_string(qbe_slots_canonical_key(ts))
+    i = i + 1
+  }
+  let key = kb.to_string()
+  match g.wide_dyn_ops_seen.get(key) {
+    Some(sym) => sym
+    None => {
+      let id = g.wide_dyn_ops.length()
+      let sym = "$pion_ops_wide_" + id.to_string()
+      g.wide_dyn_ops_seen.set(key, sym)
+      g.wide_dyn_ops.push(QbeWideDynOpsSpec::{
+        id,
+        payload_bytes,
+        static_slots: sorted_static,
+        tp_slots: sorted_tps,
+      })
+      sym
+    }
+  }
+}
+
+///|
+fn qbe_emit_drop_tail_stores(
+  g : QbeGen,
+  obj : String,
+  payload_bytes : Int,
+  tail_words : Array[String],
+) -> Unit {
+  let mut wi = 0
+  while wi < tail_words.length() {
+    let tp = qbe_tmp(g)
+    qbe_emit(g, tp + " =l add " + obj + ", " + (payload_bytes + wi * 8).to_string())
+    qbe_emit(g, "storel " + tail_words[wi] + ", " + tp)
+    wi = wi + 1
+  }
+}
+
+///|
 fn qbe_slots_to_mask_if_63(slots : Array[Int]) -> Option[Int64] {
   let mut mask = 0L
   let mut i = 0
@@ -29615,17 +29695,23 @@ fn qbe_dynamic_slot_drop_arg(
   if active_names.length() == 0 {
     return qbe_slot_drop_arg(g, static_slots)
   }
+  // Single active type param on wide (>=63-slot) object: at most 1 non-empty ops table.
+  let s_obj = qbe_register_slot_ops(g, qbe_merge_slot_lists(static_slots, active_slots[0]))
+  let s_prim = qbe_register_slot_ops(g, static_slots)
+  if s_obj == s_prim {
+    return QbeDropArg::{ tag_flags: if s_prim == "0" { 0 } else { 8192 }, drop_val: s_prim }
+  }
   let slot = qbe_alloc_slot(g)
+  let l_obj = qbe_lbl(g, "sdo_1")
+  let l_prim = qbe_lbl(g, "sdo_0")
   let l_end = qbe_lbl(g, "sdo_end")
-  qbe_emit_wide_tp_ops_tree(
-    g,
-    slot,
-    l_end,
-    static_slots,
-    active_names,
-    active_slots,
-    0,
-  )
+  qbe_emit_jnz_l(g, "%tp_" + active_names[0], l_obj, l_prim)
+  qbe_emit_lbl(g, l_obj)
+  qbe_emit(g, "storel " + s_obj + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_prim)
+  qbe_emit(g, "storel " + s_prim + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
   qbe_emit_lbl(g, l_end)
   let r = qbe_tmp(g)
   qbe_emit(g, r + " =l loadl " + slot)
@@ -29633,44 +29719,84 @@ fn qbe_dynamic_slot_drop_arg(
 }
 
 ///|
-fn qbe_emit_wide_tp_ops_tree(
+/// Potentially-wide (>=63-slot) dynamic drop descriptor for structs, enums, and tuples.
+/// Narrow objects (all slots <=62) use single-word `PION_FLAG_DROP_MASK` with zero extra bytes.
+/// Wide generic objects with >=2 active type parameters pack the N runtime `%tp_*` bits into
+/// ceil(N/64) trailing 8-byte words after the payload and share a single O(N) `$pion_ops_wide_<id>`
+/// descriptor for both drop and deep-freeze (avoiding 2^N descriptor blowup).
+fn qbe_dynamic_slot_drop_arg_wide(
   g : QbeGen,
-  slot : String,
-  end_lbl : String,
-  acc_slots : Array[Int],
-  active_names : Array[String],
-  active_slots : Array[Array[Int]],
-  idx : Int,
-) -> Unit {
-  if idx >= active_names.length() {
-    let ops = qbe_register_slot_ops(g, acc_slots)
-    qbe_emit(g, "storel " + ops + ", " + slot)
-    qbe_emit_term(g, "jmp " + end_lbl)
-    return
+  payload_bytes : Int,
+  static_slots : Array[Int],
+  tp_names : Array[String],
+  tp_slots : Array[Array[Int]],
+) -> QbeWideDropArg {
+  if tp_names.length() == 0 || g.target_wasm {
+    return qbe_wide_drop_from_narrow(
+      qbe_dynamic_slot_drop_arg(g, static_slots, tp_names, tp_slots),
+    )
   }
-  let l_obj = qbe_lbl(g, "sdo_1")
-  let l_prim = qbe_lbl(g, "sdo_0")
-  qbe_emit_jnz_l(g, "%tp_" + active_names[idx], l_obj, l_prim)
-  qbe_emit_lbl(g, l_obj)
-  qbe_emit_wide_tp_ops_tree(
-    g,
-    slot,
-    end_lbl,
-    qbe_merge_slot_lists(acc_slots, active_slots[idx]),
-    active_names,
-    active_slots,
-    idx + 1,
-  )
-  qbe_emit_lbl(g, l_prim)
-  qbe_emit_wide_tp_ops_tree(
-    g,
-    slot,
-    end_lbl,
-    acc_slots,
-    active_names,
-    active_slots,
-    idx + 1,
-  )
+  let mut all_fit = match qbe_slots_to_mask_if_63(static_slots) {
+    Some(_) => true
+    None => false
+  }
+  let active_names : Array[String] = []
+  let active_slots : Array[Array[Int]] = []
+  let mut ti = 0
+  while ti < tp_names.length() {
+    if tp_slots[ti].length() > 0 {
+      active_names.push(tp_names[ti])
+      active_slots.push(tp_slots[ti])
+      if all_fit {
+        match qbe_slots_to_mask_if_63(tp_slots[ti]) {
+          Some(_) => ()
+          None => all_fit = false
+        }
+      }
+    }
+    ti = ti + 1
+  }
+  if all_fit || active_names.length() <= 1 {
+    return qbe_wide_drop_from_narrow(
+      qbe_dynamic_slot_drop_arg(g, static_slots, active_names, active_slots),
+    )
+  }
+  let n_tp = active_names.length()
+  let n_words = (n_tp + 63) / 64
+  let tail_words : Array[String] = []
+  let mut wi = 0
+  while wi < n_words {
+    let base_i = wi * 64
+    let end_i = if base_i + 64 < n_tp { base_i + 64 } else { n_tp }
+    let mut cur = "0"
+    let mut idx = base_i
+    while idx < end_i {
+      let bit = idx - base_i
+      let nz = qbe_tmp(g)
+      let ext = qbe_tmp(g)
+      qbe_emit(g, nz + " =w cnel %tp_" + active_names[idx] + ", 0")
+      qbe_emit(g, ext + " =l extuw " + nz)
+      let breg = if bit == 0 {
+        ext
+      } else {
+        let sh = qbe_tmp(g)
+        qbe_emit(g, sh + " =l shl " + ext + ", " + bit.to_string())
+        sh
+      }
+      if cur == "0" {
+        cur = breg
+      } else {
+        let nxt = qbe_tmp(g)
+        qbe_emit(g, nxt + " =l or " + cur + ", " + breg)
+        cur = nxt
+      }
+      idx = idx + 1
+    }
+    tail_words.push(cur)
+    wi = wi + 1
+  }
+  let osym = qbe_register_wide_dyn_ops(g, payload_bytes, static_slots, active_slots)
+  QbeWideDropArg::{ tag_flags: 8192, drop_val: osym, tail_words }
 }
 
 ///|
@@ -38788,7 +38914,7 @@ fn qbe_emit_variant_ctor(
           }
           fi = fi + 1
         }
-        qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
+        qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
       } else if einfo.decl.type_params.length() == 0 {
         if layout.is_niche {
           let pv = einfo.variants[layout.payload_tag]
@@ -38800,14 +38926,14 @@ fn qbe_emit_variant_ctor(
             }
             pfi = pfi + 1
           }
-          QbeDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, obj_slots) }
+          QbeWideDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, obj_slots), tail_words: [] }
         } else if qbe_tagged_enum_has_obj(g, einfo) {
           if has_qual_sep(resolved_enum) && !str_arr_contains(g.enum_order, resolved_enum) {
             g.enum_order.push(resolved_enum)
           }
-          QbeDropArg::{ tag_flags: 0, drop_val: "$pion_drop_enum_" + qbe_mangle_qual_sym(resolved_enum) }
+          QbeWideDropArg::{ tag_flags: 0, drop_val: "$pion_drop_enum_" + qbe_mangle_qual_sym(resolved_enum), tail_words: [] }
         } else {
-          QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+          QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
         }
       } else {
         let obj_slots : Array[Int] = []
@@ -38828,7 +38954,7 @@ fn qbe_emit_variant_ctor(
           }
           fi = fi + 1
         }
-        QbeDropArg::{ tag_flags: 0, drop_val: qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots) }
+        QbeWideDropArg::{ tag_flags: 0, drop_val: qbe_emit_dynamic_slot_drop(g, obj_slots, tp_names, tp_slots), tail_words: [] }
       }
       let obj = qbe_tmp(g)
       let total_slots = (if layout.is_niche { 0 } else { 1 }) + arg_vals.length()
@@ -38856,11 +38982,12 @@ fn qbe_emit_variant_ctor(
         }
         qbe_emit_wasm_box_call(g, obj, 5, drop_arg.drop_val, lslots)
       } else {
+        let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
         qbe_emit(
           g,
           obj +
           " =l call $pion_alloc_uninit(w " +
-          payload_sz.to_string() +
+          alloc_sz.to_string() +
           ", w " +
           (5 + drop_arg.tag_flags).to_string() +
           ", l " +
@@ -38893,6 +39020,7 @@ fn qbe_emit_variant_ctor(
           qbe_store_heap_slot(g, coerced, p, store_ty)
           fi = fi + 1
         }
+        qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
       }
       let targs : Array[Ty] = []
       let mut ti = 0
@@ -55511,7 +55639,7 @@ fn qbe_emit_expr_inner(
             }
           }
           let drop_arg = if all_obj_fields_static_null {
-            QbeDropArg::{ tag_flags: 0, drop_val: "0" }
+            QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
           } else if sinfo.decl.type_params.length() == 0 {
             let obj_slots : Array[Int] = []
             let mut k = 0
@@ -55521,7 +55649,7 @@ fn qbe_emit_expr_inner(
               }
               k = k + 1
             }
-            qbe_slot_drop_arg(g, obj_slots)
+            qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, obj_slots))
           } else {
             let obj_slots : Array[Int] = []
             let tp_names : Array[String] = []
@@ -55552,9 +55680,9 @@ fn qbe_emit_expr_inner(
               }
               k = k + 1
             }
-            qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
+            qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
           }
-          if can_reuse {
+          if can_reuse && drop_arg.tail_words.length() == 0 {
             match base_qv_opt {
               Some(bv) => {
                 if g.block_term {
@@ -55737,13 +55865,14 @@ fn qbe_emit_expr_inner(
             qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
           } else {
             let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
+            let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
             qbe_emit(
               g,
               obj +
               " =l call " +
               alloc_fn +
               "(w " +
-              payload_sz.to_string() +
+              alloc_sz.to_string() +
               ", w " +
               (4 + drop_arg.tag_flags).to_string() +
               ", l " +
@@ -55767,6 +55896,7 @@ fn qbe_emit_expr_inner(
               qbe_store_heap_slot(g, coerced, p, store_ty)
               k = k + 1
             }
+            qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
             if deferred_rc_slots.length() > 0 {
               qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_rc_slots, slot_vals, slot_tys)
             }
@@ -55834,7 +55964,7 @@ fn qbe_emit_expr_inner(
         return qval("0", TUnit)
       }
       let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
-      let drop_arg = qbe_dynamic_slot_drop_arg(g, obj_slots, tp_names, tp_slots)
+      let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
       let obj = qbe_tmp(g)
       if destructure && obj_slots.length() == 0 && tp_names.length() == 0 {
         // The only consumer loads scalar fields immediately. No header is observed.
@@ -55861,13 +55991,14 @@ fn qbe_emit_expr_inner(
         } else {
           "$pion_alloc"
         }
+        let alloc_sz = sz + drop_arg.tail_words.length() * 8
         qbe_emit(
           g,
           obj +
           " =l call " +
           alloc_fn +
           "(w " +
-          sz.to_string() +
+          alloc_sz.to_string() +
           ", w " +
           (4 + drop_arg.tag_flags).to_string() +
           ", l " +
@@ -55881,6 +56012,7 @@ fn qbe_emit_expr_inner(
           qbe_store_heap_slot(g, vals[i], p, tys[i])
           i = i + 1
         }
+        qbe_emit_drop_tail_stores(g, obj, sz, drop_arg.tail_words)
       }
       qval(obj, TTuple(tys))
     }
@@ -72051,6 +72183,120 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
       " }\n\n",
     )
     oi = oi + 1
+  }
+  let mut wdi = 0
+  while wdi < g.wide_dyn_ops.length() {
+    let spec = g.wide_dyn_ops[wdi]
+    let id_s = spec.id.to_string()
+    let dsym = "$pion_drop_wide_" + id_s
+    let fsym = "$pion_freeze_wide_" + id_s
+    let osym = "$pion_ops_wide_" + id_s
+    qbe_record_sym(g, dsym, "drop(wide_" + id_s + ")", "drop", "", 0)
+    let n_tp = spec.tp_slots.length()
+    let n_words = (n_tp + 63) / 64
+
+    // Drop helper: linear O(N) over static slots + trailing %tp_* bitmask words.
+    out.write_string("function " + dsym + "(l %p) {\n@start\n")
+    if spec.static_slots.length() > 0 {
+      qbe_emit_slot_drop_body(g, out, spec.static_slots)
+    }
+    let mut wi = 0
+    while wi < n_words {
+      let ws = wi.to_string()
+      let woff = spec.payload_bytes + wi * 8
+      out.write_string("    %mwa" + ws + " =l add %p, " + woff.to_string() + "\n")
+      out.write_string("    %mw" + ws + " =l loadl %mwa" + ws + "\n")
+      let base_i = wi * 64
+      let end_i = if base_i + 64 < n_tp { base_i + 64 } else { n_tp }
+      let mut idx = base_i
+      while idx < end_i {
+        let is_ = idx.to_string()
+        let bit = idx - base_i
+        if bit == 0 {
+          out.write_string("    %tb" + is_ + " =l and %mw" + ws + ", 1\n")
+        } else {
+          out.write_string("    %ts" + is_ + " =l shr %mw" + ws + ", " + bit.to_string() + "\n")
+          out.write_string("    %tb" + is_ + " =l and %ts" + is_ + ", 1\n")
+        }
+        out.write_string("    %tz" + is_ + " =w cnel %tb" + is_ + ", 0\n")
+        out.write_string("    jnz %tz" + is_ + ", @wd_" + is_ + ", @wn_" + is_ + "\n")
+        out.write_string("@wd_" + is_ + "\n")
+        let tslots = spec.tp_slots[idx]
+        let mut si = 0
+        while si < tslots.length() {
+          let slot_idx = tslots[si]
+          let off = slot_idx * 8
+          let tag_s = is_ + "_" + si.to_string()
+          out.write_string("    %da" + tag_s + " =l add %p, " + off.to_string() + "\n")
+          out.write_string("    %dv" + tag_s + " =l loadl %da" + tag_s + "\n")
+          out.write_string("    %dnz" + tag_s + " =w cnel %dv" + tag_s + ", 0\n")
+          out.write_string("    jnz %dnz" + tag_s + ", @wdd_" + tag_s + ", @wdn_" + tag_s + "\n")
+          out.write_string("@wdd_" + tag_s + "\n")
+          out.write_string("    call $pion_rc_dec(l %dv" + tag_s + ")\n")
+          out.write_string("@wdn_" + tag_s + "\n")
+          si = si + 1
+        }
+        out.write_string("@wn_" + is_ + "\n")
+        idx = idx + 1
+      }
+      wi = wi + 1
+    }
+    out.write_string("    ret\n}\n\n")
+
+    // Freeze helper: linear O(N) over the exact same static slots + trailing bitmask words.
+    out.write_string("function " + fsym + "(l %p) {\n@start\n")
+    let mut ssi = 0
+    while ssi < spec.static_slots.length() {
+      let slot_idx = spec.static_slots[ssi]
+      let off = slot_idx * 8
+      let ss = ssi.to_string()
+      out.write_string("    %sa" + ss + " =l add %p, " + off.to_string() + "\n")
+      out.write_string("    %sv" + ss + " =l loadl %sa" + ss + "\n")
+      out.write_string("    call $pion_rc_freeze(l %sv" + ss + ")\n")
+      ssi = ssi + 1
+    }
+    wi = 0
+    while wi < n_words {
+      let ws = wi.to_string()
+      let woff = spec.payload_bytes + wi * 8
+      out.write_string("    %fmwa" + ws + " =l add %p, " + woff.to_string() + "\n")
+      out.write_string("    %fmw" + ws + " =l loadl %fmwa" + ws + "\n")
+      let base_i = wi * 64
+      let end_i = if base_i + 64 < n_tp { base_i + 64 } else { n_tp }
+      let mut idx = base_i
+      while idx < end_i {
+        let is_ = idx.to_string()
+        let bit = idx - base_i
+        if bit == 0 {
+          out.write_string("    %ftb" + is_ + " =l and %fmw" + ws + ", 1\n")
+        } else {
+          out.write_string("    %fts" + is_ + " =l shr %fmw" + ws + ", " + bit.to_string() + "\n")
+          out.write_string("    %ftb" + is_ + " =l and %fts" + is_ + ", 1\n")
+        }
+        out.write_string("    %ftz" + is_ + " =w cnel %ftb" + is_ + ", 0\n")
+        out.write_string("    jnz %ftz" + is_ + ", @wf_" + is_ + ", @wfn_" + is_ + "\n")
+        out.write_string("@wf_" + is_ + "\n")
+        let tslots = spec.tp_slots[idx]
+        let mut si = 0
+        while si < tslots.length() {
+          let slot_idx = tslots[si]
+          let off = slot_idx * 8
+          let tag_s = is_ + "_" + si.to_string()
+          out.write_string("    %fa" + tag_s + " =l add %p, " + off.to_string() + "\n")
+          out.write_string("    %fv" + tag_s + " =l loadl %fa" + tag_s + "\n")
+          out.write_string("    call $pion_rc_freeze(l %fv" + tag_s + ")\n")
+          si = si + 1
+        }
+        out.write_string("@wfn_" + is_ + "\n")
+        idx = idx + 1
+      }
+      wi = wi + 1
+    }
+    out.write_string("    ret\n}\n\n")
+    out.write_string(
+      "data " + osym + " = align 8 { l " + dsym + ", l " + fsym + " }\n\n",
+    )
+    wdi = wdi + 1
   }
 }
 
