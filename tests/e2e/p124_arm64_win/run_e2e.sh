@@ -138,8 +138,9 @@ mutant no-probe delall 'ldr'"$T"'xzr, \[x17\]'
 mutant lost-restore del1 'ldp'"$T"'x21, x22, \[sp, #32\]'
 mutant short-epilogue sub1 'add'"$T"'sp, sp, #17, lsl #12' 'add'"$T"'sp, sp, #16, lsl #12'
 
-# the whole compiler (bootstrap seed) as arm64_win (P124_SKIP_SEED=1: a job
-# that already self-hosts the compiler on arm64_win, see test-windows.sh)
+# the whole compiler (bootstrap seed) as arm64_win (P124_SKIP_SEED=1: skip when
+# seed --seh is already covered elsewhere — e.g. Windows ARM64 native self-host
+# in test-windows.sh, or macOS verify-all.sh where test-linux.sh covers the seed)
 if [ "${P124_SKIP_SEED:-0}" != 1 ]; then
   gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
   # (--seh checks a superset: the same frames plus one directive per frame

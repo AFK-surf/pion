@@ -570,6 +570,11 @@ grep -q "active_target.c HIT" "$TINACT_LOG" || {
   cat "$TINACT_LOG" >&2
   exit 1
 }
+grep -q '\[cas\] bin=target_pkg HIT' "$TINACT_LOG" || {
+  echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must preserve binary-level CAS HIT" >&2
+  cat "$TINACT_LOG" >&2
+  exit 1
+}
 
 # 8d. Editing active [link.<ACTIVE_T>] cc_flags invalidates CAS and updates output.
 write_target_manifest 8 "missing_v2"
