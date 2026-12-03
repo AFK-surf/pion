@@ -1721,7 +1721,7 @@ char *pion_cli_sha256_file(const char *path) {
         free(wp);
         return NULL;
     }
-    FILE *fp = _wfopen(wp, L"rb");
+    FILE *fp = _wfopen(wp, L"rbN");
     free(wp);
     if (!fp) return NULL;
 #else

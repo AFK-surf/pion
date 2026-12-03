@@ -3657,7 +3657,7 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(void *path_str, int as_
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    FILE *f = wp ? _wfopen(wp, L"rb") : NULL;
+    FILE *f = wp ? _wfopen(wp, L"rbN") : NULL;
     pion_wfree(wp, wb);
 #else
     const char *cpath = pion_path_cstr(path_str);
@@ -3709,7 +3709,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, cons
                                                 const void *data, int64_t len) {
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
-    wchar_t wmode[3] = {(wchar_t)mode[0], (wchar_t)mode[1], L'\0'};
+    wchar_t wmode[4] = {(wchar_t)mode[0], (wchar_t)mode[1], L'N', L'\0'};
     wchar_t *wp = pion_wpath(path_str, wb);
     FILE *f = wp ? _wfopen(wp, wmode) : NULL;
     pion_wfree(wp, wb);
@@ -3960,13 +3960,30 @@ PION_IO_FN int32_t pion_world_fs_remove(void *w_ptr, void *path_str) {
 #endif
 }
 
+#ifdef _WIN32
+/* Retry transient Windows sharing/access violations on rename (e.g. AV scanners
+ * briefly inspecting a newly closed temp file). Primary handle-inheritance fix
+ * is `N` (_O_NOINHERIT) on `_wfopen` so sibling `CreateProcessA` children never
+ * inherit open file handles. */
+static PION_NOINLINE PION_IO_FN int pion_win_move_replace(const wchar_t *wo, const wchar_t *wn) {
+    if (!wo || !wn) return 0;
+    for (int tries = 0; tries < 5; tries++) {
+        if (MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING)) return 1;
+        DWORD err = GetLastError();
+        if (tries == 4 || (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)) return 0;
+        Sleep(tries ? (DWORD)(tries * 5) : 1);
+    }
+    return 0;
+}
+#endif
+
 PION_IO_FN int32_t pion_world_fs_rename(void *w_ptr, void *old_path, void *new_path) {
     (void)w_ptr;
 #ifdef _WIN32
     wchar_t ob[PION_WBUF], nb[PION_WBUF];
     wchar_t *wo = pion_wpath(old_path, ob);
     wchar_t *wn = pion_wpath(new_path, nb);
-    int ok = wo && wn && MoveFileExW(wo, wn, MOVEFILE_REPLACE_EXISTING);
+    int ok = pion_win_move_replace(wo, wn);
     pion_wfree(wo, ob);
     pion_wfree(wn, nb);
     return ok;
@@ -4374,7 +4391,7 @@ PION_IO_FN int32_t pion_fs_write_atomic_bytes(void *path_str, void *bytes_obj) {
         }
         if (ok && !FlushFileBuffers(h)) ok = 0;
         if (!CloseHandle(h)) ok = 0;
-        if (ok && !MoveFileExW(wt, wp, MOVEFILE_REPLACE_EXISTING)) ok = 0;
+        if (ok && !pion_win_move_replace(wt, wp)) ok = 0;
         if (!ok) DeleteFileW(wt);
     }
     pion_wfree(wt, tb);
