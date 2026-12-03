@@ -130,11 +130,12 @@ pub fn dead_match_jtbl_fn(k : Int) -> Int {
 }
 EOF
 
-# Append 80 dead bloat functions in pkg_a so Pion dead-code GC alone saves >32KB.
+# Append 120 dead bloat functions in pkg_a so Pion dead-code GC alone saves >32KB
+# even without assembler symbol-table bloat (direct COFF emits compact .text COMDATs).
 python3 - "$WS/pkg_a/src/lib.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "a") as f:
-    for i in range(80):
+    for i in range(120):
         f.write(f"\npub fn dead_bloat_fn_{i}(x : Int) -> Int {{\n")
         f.write("  let mut acc = x\n")
         for j in range(24):

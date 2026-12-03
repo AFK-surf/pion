@@ -1,9 +1,45 @@
 #include "all.h"
 
 /*
- * Direct 64-bit x86_64 ELF64 relocatable object (.o) emitter for amd64_sysv.
- * Self-contained ELF64 definitions (compiles cleanly on Linux and macOS).
+ * Direct 64-bit x86_64 object (.o / .obj) emitter:
+ *  - ELF64 for amd64_sysv (Linux / Android x86_64)
+ *  - PE/COFF (standard & BIGOBJ) + x64 SEH (.pdata/.xdata) for amd64_win
+ * Self-contained definitions (compiles cleanly on Linux, macOS, and Windows).
  */
+
+/* ---- PE/COFF constants (amd64_win) ---- */
+
+#define IMAGE_FILE_MACHINE_AMD64         0x8664u
+#define COFF_MAX_STD_SECTIONS            65279u
+
+#define IMAGE_SCN_CNT_CODE               0x00000020u
+#define IMAGE_SCN_CNT_INITIALIZED_DATA   0x00000040u
+#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
+#define IMAGE_SCN_LNK_COMDAT             0x00001000u
+#define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000u
+#define IMAGE_SCN_MEM_EXECUTE            0x20000000u
+#define IMAGE_SCN_MEM_READ               0x40000000u
+#define IMAGE_SCN_MEM_WRITE              0x80000000u
+
+#define IMAGE_SYM_CLASS_EXTERNAL         2u
+#define IMAGE_SYM_CLASS_STATIC           3u
+#define IMAGE_SYM_DTYPE_FUNCTION         0x20u
+
+#define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
+#define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
+
+#define IMAGE_REL_AMD64_ADDR64           1u
+#define IMAGE_REL_AMD64_ADDR32           2u
+#define IMAGE_REL_AMD64_ADDR32NB         3u
+#define IMAGE_REL_AMD64_REL32            4u
+
+/* Windows x64 SEH UNWIND_CODE operations */
+#define UWOP_PUSH_NONVOL                 0u
+#define UWOP_ALLOC_LARGE                 1u
+#define UWOP_ALLOC_SMALL                 2u
+#define UWOP_SET_FPREG                   3u
+#define UWOP_SAVE_XMM128                 8u
+#define UWOP_SAVE_XMM128_FAR             9u
 
 /* ---- ELF64 constants & wire structures ---- */
 
@@ -119,6 +155,7 @@ typedef struct {
 	uint32_t sym_idx;
 	uint32_t type;
 	int64_t  addend;
+	int      is_sec_rel;   /* COFF: sym_idx refers to E0.secs[] section symbol */
 } Reloc;
 
 typedef struct {
@@ -140,6 +177,12 @@ typedef struct {
 	uint32_t rela_sh_name_off;
 	uint64_t fileoff;
 	uint64_t rela_fileoff;
+	/* COFF metadata */
+	uint32_t coff_flags;
+	uint8_t  coff_comdat_sel;
+	int      coff_comdat_sym;
+	int      coff_assoc_sec;
+	uint32_t coff_sec_sym_out;
 } Sec;
 
 typedef struct {
@@ -200,6 +243,14 @@ typedef struct {
 	int64_t dat_zero;
 	uint32_t dat_sym_idx;
 	uint64_t dat_start_off;
+
+	/* COFF output state (amd64_win) */
+	int is_coff;
+	int coff_rdata_sec;
+	int coff_data_sec;
+	int coff_bss_sec;
+	int coff_pdata_sec;
+	int coff_xdata_sec;
 } ElfObj;
 
 static ElfObj E0;
@@ -316,6 +367,8 @@ add_sec(const char *name, uint32_t type, uint64_t flags, uint64_t align, int is_
 	s->flags = flags;
 	s->align = align ? align : 1;
 	s->is_nobits = is_nobits;
+	s->coff_comdat_sym = -1;
+	s->coff_assoc_sec = -1;
 	return (int)(E0.nsecs++);
 }
 
@@ -388,7 +441,7 @@ sec_align(int sec_idx, uint64_t align_bytes)
 	if (nxt > cur) {
 		if (s->is_nobits) {
 			s->nb_size = nxt;
-		} else if (s->flags & SHF_EXECINSTR) {
+		} else if ((s->flags & SHF_EXECINSTR) || (s->coff_flags & IMAGE_SCN_MEM_EXECUTE)) {
 			emit_nops(&s->buf, (size_t)(nxt - cur));
 		} else {
 			buf_put_zeros(&s->buf, (size_t)(nxt - cur));
@@ -410,13 +463,32 @@ sec_add_reloc(int sec_idx, uint64_t offset, uint32_t sym_idx, uint32_t type, int
 	/* Only S + A relocations stay exact when `ld -r` moves a literal away
 	 * from offset 0 of a merged section; GOT, PLT and TLS forms resolve the
 	 * symbol itself and keep its name. */
-	if (type != R_X86_64_64 && type != R_X86_64_PC32 &&
+	if (!E0.is_coff && type != R_X86_64_64 && type != R_X86_64_PC32 &&
 	    type != R_X86_64_32 && type != R_X86_64_32S)
 		E0.syms[sym_idx].keep_name = 1;
 	r->offset = offset;
 	r->sym_idx = sym_idx;
 	r->type = type;
 	r->addend = addend;
+	r->is_sec_rel = 0;
+}
+
+static void
+sec_add_sec_reloc(int sec_idx, uint64_t offset, int target_sec_idx, uint32_t type)
+{
+	Sec *s = &E0.secs[sec_idx];
+	if (s->nrelocs == s->cap_relocs) {
+		s->cap_relocs = s->cap_relocs ? s->cap_relocs * 2 : 16;
+		s->relocs = realloc(s->relocs, s->cap_relocs * sizeof *s->relocs);
+		if (!s->relocs)
+			die("coff: out of memory");
+	}
+	Reloc *r = &s->relocs[s->nrelocs++];
+	r->offset = offset;
+	r->sym_idx = (uint32_t)target_sec_idx;
+	r->type = type;
+	r->addend = 0;
+	r->is_sec_rel = 1;
 }
 
 /* ---- Symbol table ---- */
@@ -628,6 +700,13 @@ static const uint8_t cmp_cc[NCmp][2] = {
 /* ---- Function emission state ---- */
 
 typedef struct {
+	uint8_t  off;     /* byte offset from function start (<= 255) */
+	uint8_t  kind;    /* UWOP_* */
+	uint8_t  reg;     /* hw GPR or XMM index */
+	uint64_t val;     /* frame alloc size or xmm save offset */
+} WinUnwindOp;
+
+typedef struct {
 	Fn *fn;
 	int fp;
 	uint64_t fsz;
@@ -639,6 +718,15 @@ typedef struct {
 	size_t njtfixups;
 	size_t cap_jtfixups;
 	int grouped_cvt;
+	/* amd64_win frame & SEH state */
+	bits xmm_save;
+	int nxmm;
+	uint64_t locsz;
+	int framed;
+	uint64_t fn_start;
+	uint32_t prolog_end;
+	WinUnwindOp uops[32];
+	int nuops;
 } EF;
 
 static void
@@ -679,6 +767,12 @@ slot(Ref r, EF *e)
 {
 	int64_t s = rsval(r);
 	assert(s <= e->fn->slot);
+	if (E0.is_coff) {
+		if (s < 0)
+			return 4LL * -s - 8LL + (int64_t)e->fsz
+				+ 8LL * ((int64_t)e->nclob + (e->fp == RBP));
+		return 4LL * s;
+	}
 	if (s < 0) {
 		if (e->fp == RSP)
 			return 4LL * -s - 8LL + (int64_t)e->fsz + (int64_t)e->nclob * 8LL;
@@ -828,7 +922,16 @@ ref_to_rm(Ref r, int as_mem, EF *e)
 		} else if (a.offset.type == CAddr) {
 			o.sym = sym_ref_qbe(str(a.offset.sym.id));
 			o.disp = a.offset.bits.i;
-			if (a.offset.sym.type == SThr) {
+			if (E0.is_coff) {
+				if (a.offset.sym.type & SThr)
+					die("coff: thread-local unsupported on amd64_win");
+				if (o.base == -1 && o.index == -1) {
+					o.is_rip = 1;
+					o.rel_type = IMAGE_REL_AMD64_REL32;
+				} else {
+					o.rel_type = IMAGE_REL_AMD64_ADDR32;
+				}
+			} else if (a.offset.sym.type == SThr) {
 				o.seg_fs = 1;
 				o.rel_type = R_X86_64_TPOFF32;
 			} else if (o.base == -1 && o.index == -1) {
@@ -847,7 +950,12 @@ ref_to_rm(Ref r, int as_mem, EF *e)
 		if (c->type == CAddr) {
 			o.sym = sym_ref_qbe(str(c->sym.id));
 			o.disp = c->bits.i;
-			if (c->sym.type == SThr) {
+			if (E0.is_coff) {
+				if (c->sym.type & SThr)
+					die("coff: thread-local unsupported on amd64_win");
+				o.is_rip = 1;
+				o.rel_type = IMAGE_REL_AMD64_REL32;
+			} else if (c->sym.type == SThr) {
 				o.seg_fs = 1;
 				o.rel_type = R_X86_64_TPOFF32;
 			} else {
@@ -934,9 +1042,17 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 		emit_u8((uint8_t)((reg_lo << 3) | 5u));
 		uint32_t disp_off = text_pos();
 		if (rm.sym != SYM_NONE) {
-			sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type,
-				rm.disp - 4 - imm_bytes);
-			emit_u32(0);
+			if (E0.is_coff) {
+				int64_t inp = rm.disp - imm_bytes;
+				if (inp < INT32_MIN || inp > INT32_MAX)
+					die("coff: rip-relative displacement out of range");
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
+				emit_u32((uint32_t)(int32_t)inp);
+			} else {
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type,
+					rm.disp - 4 - imm_bytes);
+				emit_u32(0);
+			}
 		} else {
 			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
 				die("elf: disp32 overflow");
@@ -948,8 +1064,15 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 		emit_u8(0x25);
 		uint32_t disp_off = text_pos();
 		if (rm.sym != SYM_NONE) {
-			sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-			emit_u32(0);
+			if (E0.is_coff) {
+				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
+					die("coff: disp32 overflow");
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
+				emit_u32((uint32_t)(int32_t)rm.disp);
+			} else {
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
+				emit_u32(0);
+			}
 		} else {
 			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
 				die("elf: disp32 overflow");
@@ -962,8 +1085,15 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 		emit_u8((uint8_t)((scale_bits(rm.scale) << 6) | ((rm.index & 7) << 3) | 5u));
 		uint32_t disp_off = text_pos();
 		if (rm.sym != SYM_NONE) {
-			sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-			emit_u32(0);
+			if (E0.is_coff) {
+				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
+					die("coff: disp32 overflow");
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
+				emit_u32((uint32_t)(int32_t)rm.disp);
+			} else {
+				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
+				emit_u32(0);
+			}
 		} else {
 			if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
 				die("elf: disp32 overflow");
@@ -992,8 +1122,15 @@ emit_modrm(uint8_t pfx, int rex_w, int force_rex,
 		} else if (mod == 2) {
 			uint32_t disp_off = text_pos();
 			if (rm.sym != SYM_NONE) {
-				sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
-				emit_u32(0);
+				if (E0.is_coff) {
+					if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
+						die("coff: disp32 overflow");
+					sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, 0);
+					emit_u32((uint32_t)(int32_t)rm.disp);
+				} else {
+					sec_add_reloc(E0.cur_text_sec, disp_off, rm.sym, rm.rel_type, rm.disp);
+					emit_u32(0);
+				}
 			} else {
 				if (rm.disp < INT32_MIN || rm.disp > INT32_MAX)
 					die("elf: disp32 overflow");
@@ -1201,7 +1338,7 @@ emitins(Ins i, EF *e)
 			char sbuf[32];
 			snprintf(sbuf, sizeof sbuf, "%sfp%d", T.asloc, id);
 			uint32_t sym = sym_intern(sbuf);
-			RmOp mem = rm_rip_sym(sym, R_X86_64_PC32, 0);
+			RmOp mem = rm_rip_sym(sym, E0.is_coff ? IMAGE_REL_AMD64_REL32 : R_X86_64_PC32, 0);
 			assert(isreg(i.to));
 			uint8_t pfx = (i.cls == Kd) ? 0x66 : 0x00;
 			emit_modrm(pfx, 0, 0, 0x0f, 0x57, hw_reg(i.to.val), mem, 0, 0);
@@ -1608,7 +1745,7 @@ emitins(Ins i, EF *e)
 				if (isreg(i.arg[0]))
 					assert(is_xmm(i.arg[0].val));
 				RmOp s = ref_to_rm(i.arg[0], 0, e);
-				if (isreg(i.arg[0]))
+				if (!E0.is_coff && isreg(i.arg[0]))
 					emit_modrm(0, 0, 0, 0x0f, 0x28, hw_reg(i.to.val), s, 0, 0);
 				else
 					emit_modrm(pfx, 0, 0, 0x0f, 0x10, hw_reg(i.to.val), s, 0, 0);
@@ -1652,6 +1789,13 @@ emitins(Ins i, EF *e)
 			assert(con->type == CAddr);
 			uint8_t d = hw_reg(i.to.val);
 			uint32_t sym = sym_ref_qbe(str(con->sym.id));
+			if (E0.is_coff) {
+				if (con->sym.type != SGlo)
+					die("extern/thread unsupported on amd64_win");
+				RmOp m = rm_rip_sym(sym, IMAGE_REL_AMD64_REL32, con->bits.i);
+				emit_modrm(0, is64, 0, 0x8d, -1, d, m, 0, 0);
+				break;
+			}
 			switch (con->sym.type) {
 			case SThr: {
 				/* movq %fs:0, %d */
@@ -1776,8 +1920,15 @@ emitins(Ins i, EF *e)
 			uint32_t sym = sym_ref_qbe(str(con->sym.id));
 			emit_u8(0xe8);
 			uint32_t disp_off = text_pos();
-			sec_add_reloc(E0.cur_text_sec, disp_off, sym, R_X86_64_PLT32, con->bits.i - 4);
-			emit_u32(0);
+			if (E0.is_coff) {
+				if (!fits_i32(con->bits.i))
+					die("coff: call offset out of range");
+				sec_add_reloc(E0.cur_text_sec, disp_off, sym, IMAGE_REL_AMD64_REL32, 0);
+				emit_u32((uint32_t)(int32_t)con->bits.i);
+			} else {
+				sec_add_reloc(E0.cur_text_sec, disp_off, sym, R_X86_64_PLT32, con->bits.i - 4);
+				emit_u32(0);
+			}
 			break;
 		}
 		case RTmp: {
@@ -2004,6 +2155,280 @@ emit_lea_add(Ins *i, Fn *fn)
 }
 
 static int resolve_custom_sec(const char *sec_str, const char *secf_str);
+static int coff_add_sec(const char *name, uint32_t coff_flags, uint64_t align, int is_nobits);
+static int coff_shared_sec(int *slot, const char *name, uint32_t flags, uint64_t align, int is_nobits);
+static int coff_resolve_custom_sec(const char *sec_str, const char *secf_str, int is_code);
+
+/* ---- Win64 (amd64_win) frame, prologue, epilogue & x64 SEH ---- */
+
+static int
+winabi_uses_xmm15(Fn *fn)
+{
+	for (Blk *b = fn->start; b; b = b->link) {
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++) {
+			if (i->op == Odiv && req(i->to, i->arg[1]))
+				return 1;
+			if (i->op == Oswap && KBASE(i->cls))
+				return 1;
+			if (req(i->to, R) || req(i->arg[0], R) || req(i->to, i->arg[0]))
+				continue;
+			int t0 = rtype(i->arg[0]);
+			if (rtype(i->to) == RSlot && (t0 == RSlot || t0 == RMem))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+winabi_framesz(EF *e)
+{
+	e->xmm_save = e->fn->reg & (BIT(XMM15) - BIT(XMM6));
+	if (winabi_uses_xmm15(e->fn))
+		e->xmm_save |= BIT(XMM15);
+	e->nxmm = 0;
+	for (int *r = amd64_winabi_xclob; *r >= 0; r++)
+		if (e->xmm_save & BIT(*r))
+			e->nxmm++;
+	e->nclob = 0;
+	for (int *r = amd64_winabi_rclob; *r >= 0; r++)
+		if (e->fn->reg & BIT(*r))
+			e->nclob++;
+	uint64_t f = ((uint64_t)e->fn->slot + 3ULL) & ~3ULL;
+	e->locsz = 4ULL * f;
+	e->framed = (e->fp == RBP) || f || e->nclob || e->nxmm;
+	uint64_t o = 0;
+	uint64_t npush = (uint64_t)e->nclob + (uint64_t)(e->fp == RBP);
+	if (e->framed)
+		o = (npush + 1ULL) & 1ULL;
+	e->fsz = e->locsz + 16ULL * (uint64_t)e->nxmm + 8ULL * o;
+	if (e->fsz > (uint64_t)INT32_MAX)
+		die("coff: stack frame too large");
+}
+
+static int64_t
+winabi_xmmoff(EF *e, int k)
+{
+	return (int64_t)(e->locsz + 16ULL * (uint64_t)k);
+}
+
+static void
+winabi_add_uop(EF *e, uint8_t kind, uint8_t reg, uint64_t val)
+{
+	if (!win_seh)
+		return;
+	uint64_t off = (uint64_t)text_pos() - e->fn_start;
+	if (off > 255ULL)
+		die("coff: x64 SEH prologue exceeds 255 bytes in %s", e->fn->name);
+	if (e->nuops >= 32)
+		die("coff: too many x64 SEH unwind ops in %s", e->fn->name);
+	WinUnwindOp *u = &e->uops[e->nuops++];
+	u->off = (uint8_t)off;
+	u->kind = kind;
+	u->reg = reg;
+	u->val = val;
+}
+
+static void
+winabi_xmmsave(EF *e, int restore)
+{
+	int k = 0;
+	for (int *r = amd64_winabi_xclob; *r >= 0; r++) {
+		if (!(e->xmm_save & BIT(*r)))
+			continue;
+		int64_t off = winabi_xmmoff(e, k);
+		uint8_t x = hw_reg(*r);
+		if (restore) {
+			/* movups off(%fp), %xmmN */
+			emit_modrm(0, 0, 0, 0x0f, 0x10, x, rm_base_disp((int)hw_reg(e->fp), off), 0, 0);
+		} else {
+			/* movups %xmmN, off(%rsp) */
+			emit_modrm(0, 0, 0, 0x0f, 0x11, x, rm_base_disp((int)hw_reg(RSP), off), 0, 0);
+			winabi_add_uop(e, UWOP_SAVE_XMM128, x, (uint64_t)off);
+		}
+		k++;
+	}
+}
+
+static void
+winabi_prologue(Fn *fn, EF *e)
+{
+	if (fn->vararg) {
+		/* movq %rcx/%rdx/%r8/%r9, 8/16/24/32(%rsp) */
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RCX), rm_base_disp((int)hw_reg(RSP), 8), 0, 0);
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RDX), rm_base_disp((int)hw_reg(RSP), 16), 0, 0);
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(R8),  rm_base_disp((int)hw_reg(RSP), 24), 0, 0);
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(R9),  rm_base_disp((int)hw_reg(RSP), 32), 0, 0);
+	}
+	if (!e->framed)
+		return;
+	if (e->fp == RBP) {
+		enc_push_reg(hw_reg(RBP));
+		winabi_add_uop(e, UWOP_PUSH_NONVOL, hw_reg(RBP), 0);
+	}
+	for (int *r = amd64_winabi_rclob; *r >= 0; r++) {
+		if (fn->reg & BIT(*r)) {
+			enc_push_reg(hw_reg(*r));
+			winabi_add_uop(e, UWOP_PUSH_NONVOL, hw_reg(*r), 0);
+		}
+	}
+	if (e->fsz >= 4096) {
+		/* leaq -fsz(%rsp), %r10 */
+		emit_modrm(0, 1, 0, 0x8d, -1, hw_reg(R10),
+			rm_base_disp((int)hw_reg(RSP), -(int64_t)e->fsz), 0, 0);
+		/* movq %rsp, %r11 */
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RSP), rm_reg(hw_reg(R11)), 0, 0);
+		uint32_t loop_top = text_pos();
+		/* subq $4096, %r11 */
+		enc_alu_imm(1, 5, rm_reg(hw_reg(R11)), 4096);
+		/* cmpq %r10, %r11 */
+		emit_modrm(0, 1, 0, 0x39, -1, hw_reg(R10), rm_reg(hw_reg(R11)), 0, 0);
+		/* jbe done */
+		emit_u8((uint8_t)(0x70u | CC_BE));
+		uint32_t jbe_disp = text_pos();
+		emit_u8(0);
+		uint32_t jbe_next = text_pos();
+		/* orq $0, (%r11) */
+		enc_alu_imm(1, 1, rm_base_disp((int)hw_reg(R11), 0), 0);
+		/* jmp loop_top */
+		emit_u8(0xeb);
+		int64_t back = (int64_t)loop_top - (int64_t)(text_pos() + 1u);
+		assert(fits_i8(back));
+		emit_u8((uint8_t)(int8_t)back);
+		int64_t fwd = (int64_t)text_pos() - (int64_t)jbe_next;
+		assert(fits_i8(fwd));
+		text_buf()->data[jbe_disp] = (uint8_t)(int8_t)fwd;
+	}
+	if (e->fsz) {
+		/* subq $fsz, %rsp */
+		enc_alu_imm(1, 5, rm_reg(hw_reg(RSP)), (int64_t)e->fsz);
+		winabi_add_uop(e, UWOP_ALLOC_LARGE, 0, e->fsz);
+		if (e->fsz >= 4000) {
+			/* orq $0, (%rsp) */
+			enc_alu_imm(1, 1, rm_base_disp((int)hw_reg(RSP), 0), 0);
+		}
+	}
+	if (e->fp == RBP) {
+		/* movq %rsp, %rbp */
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RSP), rm_reg(hw_reg(RBP)), 0, 0);
+		winabi_add_uop(e, UWOP_SET_FPREG, hw_reg(RBP), 0);
+	}
+	winabi_xmmsave(e, 0);
+	uint64_t pend = (uint64_t)text_pos() - e->fn_start;
+	if (win_seh && pend > 255ULL)
+		die("coff: x64 SEH prologue exceeds 255 bytes in %s", fn->name);
+	e->prolog_end = (uint32_t)pend;
+}
+
+static void
+winabi_epilogue(Fn *fn, EF *e)
+{
+	winabi_xmmsave(e, 1);
+	if (e->fp == RBP) {
+		/* leaq fsz(%rbp), %rsp */
+		emit_modrm(0, 1, 0, 0x8d, -1, hw_reg(RSP),
+			rm_base_disp((int)hw_reg(RBP), (int64_t)e->fsz), 0, 0);
+	} else if (e->fsz) {
+		/* addq $fsz, %rsp */
+		enc_alu_imm(1, 0, rm_reg(hw_reg(RSP)), (int64_t)e->fsz);
+	}
+	for (int *r = &amd64_winabi_rclob[NCLR_WIN]; r > amd64_winabi_rclob; ) {
+		if (fn->reg & BIT(*--r))
+			enc_pop_reg(hw_reg(*r));
+	}
+	if (e->fp == RBP)
+		enc_pop_reg(hw_reg(RBP));
+	emit_u8(0xc3); /* ret */
+}
+
+static void
+coff_emit_fn_seh(EF *e, int text_sec, uint64_t fn_start, uint64_t fn_size)
+{
+	uint16_t codes[128];
+	uint32_t ncodes = 0;
+
+	/* Emit UNWIND_CODE slots in descending CodeOffset order */
+	for (int idx = e->nuops - 1; idx >= 0; idx--) {
+		WinUnwindOp *u = &e->uops[idx];
+		switch (u->kind) {
+		case UWOP_PUSH_NONVOL:
+			codes[ncodes++] = (uint16_t)((uint32_t)u->off | ((((uint32_t)u->reg << 4) | UWOP_PUSH_NONVOL) << 8));
+			break;
+		case UWOP_ALLOC_LARGE: {
+			uint64_t sz = u->val;
+			assert(sz >= 8 && (sz & 7ULL) == 0);
+			if (sz <= 128ULL) {
+				uint32_t info = (uint32_t)(sz / 8ULL - 1ULL);
+				codes[ncodes++] = (uint16_t)((uint32_t)u->off | (((info << 4) | UWOP_ALLOC_SMALL) << 8));
+			} else if (sz <= 524280ULL) {
+				codes[ncodes++] = (uint16_t)((uint32_t)u->off | (UWOP_ALLOC_LARGE << 8));
+				codes[ncodes++] = (uint16_t)(sz / 8ULL);
+			} else {
+				codes[ncodes++] = (uint16_t)((uint32_t)u->off | (((1u << 4) | UWOP_ALLOC_LARGE) << 8));
+				codes[ncodes++] = (uint16_t)(sz & 0xffffULL);
+				codes[ncodes++] = (uint16_t)((sz >> 16) & 0xffffULL);
+			}
+			break;
+		}
+		case UWOP_SET_FPREG:
+			codes[ncodes++] = (uint16_t)((uint32_t)u->off | (UWOP_SET_FPREG << 8));
+			break;
+		case UWOP_SAVE_XMM128: {
+			uint64_t off = u->val;
+			assert((off & 15ULL) == 0);
+			if (off <= 0x7fff0ULL) {
+				codes[ncodes++] = (uint16_t)((uint32_t)u->off | ((((uint32_t)u->reg << 4) | UWOP_SAVE_XMM128) << 8));
+				codes[ncodes++] = (uint16_t)(off / 16ULL);
+			} else {
+				codes[ncodes++] = (uint16_t)((uint32_t)u->off | ((((uint32_t)u->reg << 4) | UWOP_SAVE_XMM128_FAR) << 8));
+				codes[ncodes++] = (uint16_t)(off & 0xffffULL);
+				codes[ncodes++] = (uint16_t)((off >> 16) & 0xffffULL);
+			}
+			break;
+		}
+		default:
+			die("coff: unexpected SEH unwind op %u", u->kind);
+		}
+	}
+	assert(ncodes <= 128u);
+
+	uint32_t ro_fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+	int is_comdat = (E0.secs[text_sec].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES);
+	int xdata_sec, pdata_sec;
+	if (is_comdat) {
+		xdata_sec = coff_add_sec(".xdata", ro_fl | IMAGE_SCN_LNK_COMDAT, 4, 0);
+		E0.secs[xdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+		E0.secs[xdata_sec].coff_assoc_sec = text_sec;
+		pdata_sec = coff_add_sec(".pdata", ro_fl | IMAGE_SCN_LNK_COMDAT, 4, 0);
+		E0.secs[pdata_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+		E0.secs[pdata_sec].coff_assoc_sec = text_sec;
+	} else {
+		xdata_sec = coff_shared_sec(&E0.coff_xdata_sec, ".xdata", ro_fl, 4, 0);
+		pdata_sec = coff_shared_sec(&E0.coff_pdata_sec, ".pdata", ro_fl, 4, 0);
+	}
+
+	sec_align(xdata_sec, 4);
+	uint64_t xdata_off = sec_size(&E0.secs[xdata_sec]);
+	Buf *xb = &E0.secs[xdata_sec].buf;
+	buf_put_u8(xb, 0x01u); /* Version=1, Flags=0 */
+	buf_put_u8(xb, (uint8_t)e->prolog_end);
+	buf_put_u8(xb, (uint8_t)ncodes);
+	buf_put_u8(xb, (e->fp == RBP) ? 0x05u : 0x00u); /* FrameReg=RBP(5), FrameOff=0 */
+	for (uint32_t k = 0; k < ncodes; k++)
+		buf_put_u16(xb, codes[k]);
+	if (ncodes & 1u)
+		buf_put_u16(xb, 0u);
+
+	sec_align(pdata_sec, 4);
+	uint64_t pdata_off = sec_size(&E0.secs[pdata_sec]);
+	Buf *pb = &E0.secs[pdata_sec].buf;
+	sec_add_sec_reloc(pdata_sec, pdata_off + 0, text_sec, IMAGE_REL_AMD64_ADDR32NB);
+	buf_put_u32(pb, (uint32_t)fn_start);
+	sec_add_sec_reloc(pdata_sec, pdata_off + 4, text_sec, IMAGE_REL_AMD64_ADDR32NB);
+	buf_put_u32(pb, (uint32_t)(fn_start + fn_size));
+	sec_add_sec_reloc(pdata_sec, pdata_off + 8, xdata_sec, IMAGE_REL_AMD64_ADDR32NB);
+	buf_put_u32(pb, (uint32_t)xdata_off);
+}
 
 typedef struct {
 	uint32_t before, start, end, new_start;
@@ -2106,7 +2531,18 @@ amd64_elf_fn(Fn *fn)
 	if (al < 16)
 		al = 16;
 	int fn_sec = SEC_TEXT;
-	if (fn->lnk.sec) {
+	int is_coff_comdat = 0;
+	if (E0.is_coff) {
+		if (fn->lnk.sec) {
+			fn_sec = coff_resolve_custom_sec(fn->lnk.sec, fn->lnk.secf, 1);
+		} else {
+			uint32_t tfl = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+			is_coff_comdat = (fn->name[0] != '"' && fn->name[0] != '\0');
+			fn_sec = coff_add_sec(".text", tfl | (is_coff_comdat ? IMAGE_SCN_LNK_COMDAT : 0u), al, 0);
+			if (is_coff_comdat)
+				E0.secs[fn_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		}
+	} else if (fn->lnk.sec) {
 		fn_sec = resolve_custom_sec(fn->lnk.sec, fn->lnk.secf);
 	} else if (E0.nsecs < 28000 && fn->name[0] != '\0') {
 		char sname[224];
@@ -2117,53 +2553,63 @@ amd64_elf_fn(Fn *fn)
 	sec_align(E0.cur_text_sec, al);
 
 	uint64_t fn_start = sec_size(&E0.secs[E0.cur_text_sec]);
-	int exclusive_sec = (fn->lnk.sec == NULL && E0.cur_text_sec != SEC_TEXT
+	e.fn_start = fn_start;
+	int exclusive_sec = (fn->lnk.sec == NULL
+		&& (E0.is_coff || E0.cur_text_sec != SEC_TEXT)
 		&& fn_start == 0 && E0.secs[E0.cur_text_sec].nrelocs == 0);
 	LayoutBlock *layout = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *layout);
 	int has_inner_align = 0;
 	int has_jtbl = 0;
 	uint32_t fn_sym = sym_define(fn->name, E0.cur_text_sec, fn_start, fn->lnk.export, STT_FUNC);
+	if (is_coff_comdat)
+		E0.secs[E0.cur_text_sec].coff_comdat_sym = (int)fn_sym;
 
-	/* endbr64 */
-	emit_u8(0xf3);
-	emit_u8(0x0f);
-	emit_u8(0x1e);
-	emit_u8(0xfa);
-
-	if (!fn->leaf || fn->vararg || fn->dynalloc) {
-		e.fp = RBP;
-		enc_push_reg(hw_reg(RBP));
-		/* movq %rsp, %rbp */
-		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RSP), rm_reg(hw_reg(RBP)), 0, 0);
+	if (E0.is_coff) {
+		e.fp = (fn->vararg || fn->dynalloc) ? RBP : RSP;
+		winabi_framesz(&e);
+		winabi_prologue(fn, &e);
 	} else {
-		e.fp = RSP;
-	}
+		/* endbr64 */
+		emit_u8(0xf3);
+		emit_u8(0x0f);
+		emit_u8(0x1e);
+		emit_u8(0xfa);
 
-	sysv_framesz(&e);
-	if (e.fsz) {
-		if (e.fsz <= (uint64_t)INT32_MAX) {
-			enc_alu_imm(1, 5, rm_reg(hw_reg(RSP)), (int64_t)e.fsz);
+		if (!fn->leaf || fn->vararg || fn->dynalloc) {
+			e.fp = RBP;
+			enc_push_reg(hw_reg(RBP));
+			/* movq %rsp, %rbp */
+			emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RSP), rm_reg(hw_reg(RBP)), 0, 0);
 		} else {
-			enc_mov_imm_reg(1, hw_reg(R11), (int64_t)e.fsz);
-			emit_modrm(0, 1, 0, 0x29, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
+			e.fp = RSP;
 		}
-	}
 
-	if (fn->vararg) {
-		int o = -176;
-		for (int *r = amd64_sysv_rsave; r < &amd64_sysv_rsave[6]; r++, o += 8) {
-			emit_modrm(0, 1, 0, 0x89, -1, hw_reg(*r), rm_base_disp(hw_reg(RBP), o), 0, 0);
+		sysv_framesz(&e);
+		if (e.fsz) {
+			if (e.fsz <= (uint64_t)INT32_MAX) {
+				enc_alu_imm(1, 5, rm_reg(hw_reg(RSP)), (int64_t)e.fsz);
+			} else {
+				enc_mov_imm_reg(1, hw_reg(R11), (int64_t)e.fsz);
+				emit_modrm(0, 1, 0, 0x29, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
+			}
 		}
-		for (int n = 0; n < 8; n++, o += 16) {
-			/* movaps %xmmN, o(%rbp) */
-			emit_modrm(0, 0, 0, 0x0f, 0x29, (uint8_t)n, rm_base_disp(hw_reg(RBP), o), 0, 0);
-		}
-	}
 
-	for (int *r = amd64_sysv_rclob; r < &amd64_sysv_rclob[NCLR_SYSV]; r++) {
-		if (fn->reg & BIT(*r)) {
-			enc_push_reg(hw_reg(*r));
-			e.nclob++;
+		if (fn->vararg) {
+			int o = -176;
+			for (int *r = amd64_sysv_rsave; r < &amd64_sysv_rsave[6]; r++, o += 8) {
+				emit_modrm(0, 1, 0, 0x89, -1, hw_reg(*r), rm_base_disp(hw_reg(RBP), o), 0, 0);
+			}
+			for (int n = 0; n < 8; n++, o += 16) {
+				/* movaps %xmmN, o(%rbp) */
+				emit_modrm(0, 0, 0, 0x0f, 0x29, (uint8_t)n, rm_base_disp(hw_reg(RBP), o), 0, 0);
+			}
+		}
+
+		for (int *r = amd64_sysv_rclob; r < &amd64_sysv_rclob[NCLR_SYSV]; r++) {
+			if (fn->reg & BIT(*r)) {
+				enc_push_reg(hw_reg(*r));
+				e.nclob++;
+			}
 		}
 	}
 
@@ -2175,7 +2621,7 @@ amd64_elf_fn(Fn *fn)
 		l->aligned = 0;
 		l->before = text_pos();
 		l->first = e.nfixups;
-		if (lbl || b->npred > 1) {
+		if (!E0.is_coff && (lbl || b->npred > 1)) {
 			uint p;
 			for (p = 0; p < b->npred; p++)
 				if (b->pred[p]->id >= b->id)
@@ -2187,7 +2633,7 @@ amd64_elf_fn(Fn *fn)
 		}
 		l->start = blk_off[b->id] = text_pos();
 
-		e.grouped_cvt = amd64_grouped_cvt(b);
+		e.grouped_cvt = E0.is_coff ? 0 : amd64_grouped_cvt(b);
 		/* dead[n]: arithmetic flags dead just before b->ins[n]. */
 		uint8_t *dead = emalloc(b->nins + 1);
 		dead[b->nins] = b->jmp.type == Jret0 || b->jmp.type == Jhlt
@@ -2210,6 +2656,10 @@ amd64_elf_fn(Fn *fn)
 			break;
 
 		case Jret0:
+			if (E0.is_coff) {
+				winabi_epilogue(fn, &e);
+				break;
+			}
 			if (fn->dynalloc) {
 				/* movq %rbp, %rsp */
 				emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RBP), rm_reg(hw_reg(RSP)), 0, 0);
@@ -2261,7 +2711,7 @@ amd64_elf_fn(Fn *fn)
 			int c = b->jmp.type - Jjf;
 			if (0 <= c && c < NCmp) {
 				int n;
-				if (b->link == b->s2) {
+				if (b->link == b->s2 || (E0.is_coff && c >= NCmpI)) {
 					Blk *s = b->s1;
 					b->s1 = b->s2;
 					b->s2 = s;
@@ -2415,12 +2865,21 @@ amd64_elf_fn(Fn *fn)
 		patch_u32(code + jf->entry_off, (uint32_t)(int32_t)diff);
 	}
 
-	E0.syms[fn_sym].size = sec_size(&E0.secs[E0.cur_text_sec]) - fn_start;
+	uint64_t fn_size = sec_size(&E0.secs[E0.cur_text_sec]) - fn_start;
+	E0.syms[fn_sym].size = fn_size;
+	if (E0.is_coff && e.framed && win_seh)
+		coff_emit_fn_seh(&e, E0.cur_text_sec, fn_start, fn_size);
 
 	free(layout);
 	free(blk_off);
 	free(e.fixups);
 	free(e.jtfixups);
+}
+
+void
+amd64_coff_fn(Fn *fn)
+{
+	amd64_elf_fn(fn);
 }
 
 /* ---- Data section emission ---- */
@@ -2546,8 +3005,111 @@ is_rodata_sec_str(const char *sec_str)
 }
 
 static int
+coff_add_sec(const char *name, uint32_t coff_flags, uint64_t align, int is_nobits)
+{
+	int idx = add_sec(name, 0, 0, align, is_nobits);
+	E0.secs[idx].coff_flags = coff_flags;
+	return idx;
+}
+
+static int
+coff_shared_sec(int *slot, const char *name, uint32_t flags, uint64_t align, int is_nobits)
+{
+	if (*slot < 0)
+		*slot = coff_add_sec(name, flags, align, is_nobits);
+	return *slot;
+}
+
+static int
+coff_resolve_custom_sec(const char *sec_str, const char *secf_str, int is_code)
+{
+	const char *p = sec_str;
+	size_t len = strlen(p);
+	if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
+		p++;
+		len -= 2;
+	}
+	char *nm = emalloc(len + 1);
+	memcpy(nm, p, len);
+	nm[len] = '\0';
+	for (size_t k = 0; k < E0.nsecs; k++) {
+		if (E0.secs[k].coff_comdat_sel != 0)
+			continue;
+		if (strcmp(E0.secs[k].name, nm) == 0) {
+			free(nm);
+			return (int)k;
+		}
+	}
+	uint32_t flags;
+	if (is_code || (secf_str && strchr(secf_str, 'x'))) {
+		flags = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+		if (secf_str && strchr(secf_str, 'w'))
+			flags |= IMAGE_SCN_MEM_WRITE;
+	} else {
+		flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+		if (secf_str) {
+			if (strchr(secf_str, 'w'))
+				flags |= IMAGE_SCN_MEM_WRITE;
+		} else if (strncmp(nm, ".rdata", 6) != 0 && strncmp(nm, ".rodata", 7) != 0) {
+			flags |= IMAGE_SCN_MEM_WRITE;
+		}
+	}
+	int idx = coff_add_sec(nm, flags, is_code ? 16 : 1, 0);
+	free(nm);
+	return idx;
+}
+
+static int
+coff_dat_open_sec(int default_sec)
+{
+	if (E0.dat_lnk.thread)
+		die("coff: thread-local data unsupported on amd64_win");
+	uint64_t al = E0.dat_lnk.align > 0 ? (uint64_t)E0.dat_lnk.align : 1ULL;
+	int is_named = (E0.dat_name && E0.dat_name[0] != '"' && E0.dat_name[0] != '\0');
+	int is_rodata = E0.dat_sec_str && !E0.dat_secf_str && is_rodata_sec_str(E0.dat_sec_str);
+	int sec_idx;
+
+	if (is_rodata) {
+		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+		if (is_named) {
+			sec_idx = coff_add_sec(".rdata", fl | IMAGE_SCN_LNK_COMDAT, al, 0);
+			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&E0.coff_rdata_sec, ".rdata", fl, al, 0);
+		}
+	} else if (E0.dat_sec_str) {
+		sec_idx = coff_resolve_custom_sec(E0.dat_sec_str, E0.dat_secf_str, 0);
+	} else if (default_sec == SEC_BSS) {
+		uint32_t fl = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+		if (is_named) {
+			sec_idx = coff_add_sec(".bss", fl | IMAGE_SCN_LNK_COMDAT, al, 1);
+			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&E0.coff_bss_sec, ".bss", fl, al, 1);
+		}
+	} else {
+		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+		if (is_named) {
+			sec_idx = coff_add_sec(".data", fl | IMAGE_SCN_LNK_COMDAT, al, 0);
+			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		} else {
+			sec_idx = coff_shared_sec(&E0.coff_data_sec, ".data", fl, al, 0);
+		}
+	}
+
+	sec_align(sec_idx, al);
+	E0.dat_start_off = sec_size(&E0.secs[sec_idx]);
+	E0.dat_sym_idx = sym_define(E0.dat_name, sec_idx, E0.dat_start_off, E0.dat_lnk.export, STT_OBJECT);
+	if (E0.secs[sec_idx].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+		E0.secs[sec_idx].coff_comdat_sym = (int)E0.dat_sym_idx;
+	return sec_idx;
+}
+
+static int
 dat_open_sec(int default_sec)
 {
+	if (E0.is_coff)
+		return coff_dat_open_sec(default_sec);
 	int sec_idx = default_sec;
 	uint64_t al = E0.dat_lnk.align > 0 ? (uint64_t)E0.dat_lnk.align : 1ULL;
 	int use_default = 1;
@@ -2663,11 +3225,23 @@ amd64_elf_dat(Dat *d)
 			uint32_t sym = sym_ref_qbe(d->u.ref.name);
 			uint64_t off = (uint64_t)E0.secs[E0.dat_sec_idx].buf.len;
 			if (d->type == DL) {
-				sec_add_reloc(E0.dat_sec_idx, off, sym, R_X86_64_64, d->u.ref.off);
-				buf_put_u64(&E0.secs[E0.dat_sec_idx].buf, 0);
+				if (E0.is_coff) {
+					sec_add_reloc(E0.dat_sec_idx, off, sym, IMAGE_REL_AMD64_ADDR64, 0);
+					buf_put_u64(&E0.secs[E0.dat_sec_idx].buf, (uint64_t)d->u.ref.off);
+				} else {
+					sec_add_reloc(E0.dat_sec_idx, off, sym, R_X86_64_64, d->u.ref.off);
+					buf_put_u64(&E0.secs[E0.dat_sec_idx].buf, 0);
+				}
 			} else if (d->type == DW) {
-				sec_add_reloc(E0.dat_sec_idx, off, sym, R_X86_64_32, d->u.ref.off);
-				buf_put_u32(&E0.secs[E0.dat_sec_idx].buf, 0);
+				if (E0.is_coff) {
+					if (!fits_i32(d->u.ref.off))
+						die("coff: 32-bit data ref addend out of range");
+					sec_add_reloc(E0.dat_sec_idx, off, sym, IMAGE_REL_AMD64_ADDR32, 0);
+					buf_put_u32(&E0.secs[E0.dat_sec_idx].buf, (uint32_t)(int32_t)d->u.ref.off);
+				} else {
+					sec_add_reloc(E0.dat_sec_idx, off, sym, R_X86_64_32, d->u.ref.off);
+					buf_put_u32(&E0.secs[E0.dat_sec_idx].buf, 0);
+				}
 			} else {
 				die("elf: unsupported ref data width %d", d->type);
 			}
@@ -2685,6 +3259,12 @@ amd64_elf_dat(Dat *d)
 	}
 }
 
+void
+amd64_coff_dat(Dat *d)
+{
+	amd64_elf_dat(d);
+}
+
 /* ---- Stashed floating-point literal pool ---- */
 
 static void
@@ -2693,26 +3273,50 @@ emit_stash_cb(int id, bits n, int size, void *ctx)
 	(void)ctx;
 	char name[64];
 	snprintf(name, sizeof name, "\"%sfp%d\"", T.asloc, id);
-	sec_align(SEC_RODATA, (uint64_t)size);
-	uint64_t off = sec_size(&E0.secs[SEC_RODATA]);
-	uint32_t sym = sym_define(name, SEC_RODATA, off, 0, STT_OBJECT);
+	int rsec = E0.is_coff
+		? coff_shared_sec(&E0.coff_rdata_sec, ".rdata",
+			IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ, (uint64_t)size, 0)
+		: SEC_RODATA;
+	sec_align(rsec, (uint64_t)size);
+	uint64_t off = sec_size(&E0.secs[rsec]);
+	uint32_t sym = sym_define(name, rsec, off, 0, STT_OBJECT);
 	E0.syms[sym].size = (uint64_t)size;
 	if (size == 16) {
-		buf_put_u64(&E0.secs[SEC_RODATA].buf, (uint64_t)n);
-		buf_put_u64(&E0.secs[SEC_RODATA].buf, 0);
+		buf_put_u64(&E0.secs[rsec].buf, (uint64_t)n);
+		buf_put_u64(&E0.secs[rsec].buf, 0);
 	} else if (size == 8) {
-		buf_put_u64(&E0.secs[SEC_RODATA].buf, (uint64_t)n);
+		buf_put_u64(&E0.secs[rsec].buf, (uint64_t)n);
 	} else {
-		buf_put_u32(&E0.secs[SEC_RODATA].buf, (uint32_t)n);
+		buf_put_u32(&E0.secs[rsec].buf, (uint32_t)n);
 	}
 }
 
 /* ---- Public lifecycle ---- */
 
+static void
+elf_free_state(void)
+{
+	for (size_t i = 0; i < E0.nsecs; i++) {
+		free(E0.secs[i].name);
+		free(E0.secs[i].buf.data);
+		free(E0.secs[i].relocs);
+	}
+	free(E0.secs);
+	for (size_t i = 0; i < E0.nsyms; i++)
+		free(E0.syms[i].name);
+	free(E0.syms);
+	free(E0.sym_ht);
+	free(E0.dat_name);
+	free(E0.dat_sec_str);
+	free(E0.dat_secf_str);
+	memset(&E0, 0, sizeof E0);
+}
+
 void
 amd64_elf_begin(void)
 {
 	memset(&E0, 0, sizeof E0);
+	E0.is_coff = 0;
 	add_sec(".text",   SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 16, 0);
 	add_sec(".rodata", SHT_PROGBITS, SHF_ALLOC,                  1, 0);
 	add_sec(".data",   SHT_PROGBITS, SHF_ALLOC | SHF_WRITE,      1, 0);
@@ -2720,6 +3324,19 @@ amd64_elf_begin(void)
 	add_sec(".tdata",  SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, 1, 0);
 	add_sec(".tbss",   SHT_NOBITS,   SHF_ALLOC | SHF_WRITE | SHF_TLS, 1, 1);
 	E0.cur_text_sec = SEC_TEXT;
+}
+
+void
+amd64_coff_begin(void)
+{
+	memset(&E0, 0, sizeof E0);
+	E0.is_coff = 1;
+	E0.coff_rdata_sec = -1;
+	E0.coff_data_sec = -1;
+	E0.coff_bss_sec = -1;
+	E0.coff_pdata_sec = -1;
+	E0.coff_xdata_sec = -1;
+	E0.cur_text_sec = -1;
 }
 
 static uint32_t
@@ -3063,18 +3680,288 @@ amd64_elf_finish(FILE *outf)
 	free(shstrtab.data);
 	free(order);
 	free(old_to_new);
-	for (size_t i = 0; i < E0.nsecs; i++) {
-		free(E0.secs[i].name);
-		free(E0.secs[i].buf.data);
-		free(E0.secs[i].relocs);
+	elf_free_state();
+}
+
+/* ---- PE/COFF (standard & BIGOBJ) object writer for amd64_win ---- */
+
+static uint32_t
+coff_log2_align(uint64_t a)
+{
+	uint32_t lg = 0;
+	while ((1ULL << lg) < a && lg < 13u)
+		lg++;
+	return lg;
+}
+
+static void
+coff_encode_name8(const char *name, uint8_t out[8], Buf *strtab, int is_sec)
+{
+	size_t len = strlen(name);
+	memset(out, 0, 8);
+	if (len <= 8) {
+		memcpy(out, name, len);
+		return;
 	}
-	free(E0.secs);
+	uint32_t off = (uint32_t)strtab->len;
+	buf_put(strtab, name, len + 1);
+	if (is_sec) {
+		if (off > 9999999u)
+			die("coff: string table offset exceeds section header /offset limit");
+		char tmp[16];
+		int n = snprintf(tmp, sizeof tmp, "/%u", off);
+		memcpy(out, tmp, (size_t)(n <= 8 ? n : 8));
+	} else {
+		out[4] = (uint8_t)(off & 0xffu);
+		out[5] = (uint8_t)((off >> 8) & 0xffu);
+		out[6] = (uint8_t)((off >> 16) & 0xffu);
+		out[7] = (uint8_t)((off >> 24) & 0xffu);
+	}
+}
+
+static void
+coff_emit_sym(Buf *sb, int is_bigobj, const uint8_t name8[8], uint32_t val,
+	int32_t sec_num, uint16_t type, uint8_t scl, uint8_t naux)
+{
+	buf_put(sb, name8, 8);
+	buf_put_u32(sb, val);
+	if (is_bigobj)
+		buf_put_u32(sb, (uint32_t)sec_num);
+	else
+		buf_put_u16(sb, (uint16_t)(int16_t)sec_num);
+	buf_put_u16(sb, type);
+	buf_put_u8(sb, scl);
+	buf_put_u8(sb, naux);
+}
+
+static void
+coff_emit_aux_sec(Buf *sb, int is_bigobj, uint32_t length, uint16_t nrel,
+	uint32_t cksum, uint32_t assoc_sec_1based, uint8_t sel)
+{
+	buf_put_u32(sb, length);
+	buf_put_u16(sb, nrel);
+	buf_put_u16(sb, 0); /* NumberOfLinenumbers */
+	buf_put_u32(sb, cksum);
+	buf_put_u16(sb, (uint16_t)(assoc_sec_1based & 0xffffu));
+	buf_put_u8(sb, sel);
+	buf_put_u8(sb, 0); /* bReserved */
+	buf_put_u16(sb, is_bigobj ? (uint16_t)((assoc_sec_1based >> 16) & 0xffffu) : 0u);
+	if (is_bigobj)
+		buf_put_u16(sb, 0); /* pad aux record from 18 to 20 bytes */
+}
+
+void
+amd64_coff_finish(FILE *outf)
+{
+	iterstash(emit_stash_cb, 0);
+
+	/* Ensure at least one section exists even for empty translation units */
+	if (E0.nsecs == 0)
+		coff_add_sec(".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 16, 0);
+
+	uint32_t n_active = (uint32_t)E0.nsecs;
+	for (size_t i = 0; i < E0.nsecs; i++)
+		E0.secs[i].out_shndx = (uint32_t)(i + 1);
+
+	int is_bigobj = (n_active > COFF_MAX_STD_SECTIONS);
+
+	/* String table begins with 4-byte total byte length (patched below) */
+	Buf strtab = { 0 };
+	buf_put_u32(&strtab, 4);
+
+	uint8_t (*sec_names)[8] = emalloc(E0.nsecs * sizeof *sec_names);
+	for (size_t i = 0; i < E0.nsecs; i++)
+		coff_encode_name8(E0.secs[i].name, sec_names[i], &strtab, 1);
+
+	uint32_t *sym_to_coff = emalloc((E0.nsyms ? E0.nsyms : 1) * sizeof *sym_to_coff);
 	for (size_t i = 0; i < E0.nsyms; i++)
-		free(E0.syms[i].name);
-	free(E0.syms);
-	free(E0.sym_ht);
-	free(E0.dat_name);
-	free(E0.dat_sec_str);
-	free(E0.dat_secf_str);
-	memset(&E0, 0, sizeof E0);
+		sym_to_coff[i] = UINT32_MAX;
+
+	Buf sym_buf = { 0 };
+	uint32_t n_coff_syms = 0;
+
+	/* Step A: section symbol + aux for every section, with primary COMDAT symbol right after */
+	for (size_t i = 0; i < E0.nsecs; i++) {
+		Sec *s = &E0.secs[i];
+		uint8_t sname8[8];
+		coff_encode_name8(s->name, sname8, &strtab, 0);
+
+		s->coff_sec_sym_out = n_coff_syms;
+		coff_emit_sym(&sym_buf, is_bigobj, sname8, 0, (int32_t)s->out_shndx, 0,
+			IMAGE_SYM_CLASS_STATIC, 1);
+		n_coff_syms++;
+
+		uint32_t aux_num = 0;
+		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+			aux_num = E0.secs[s->coff_assoc_sec].out_shndx;
+		else if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+			aux_num = s->out_shndx;
+		uint16_t aux_nrel = s->nrelocs >= 0xffffu ? 0xffffu : (uint16_t)s->nrelocs;
+		coff_emit_aux_sec(&sym_buf, is_bigobj, (uint32_t)sec_size(s), aux_nrel, 0,
+			aux_num, s->coff_comdat_sel);
+		n_coff_syms++;
+
+		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES && s->coff_comdat_sym >= 0) {
+			uint32_t si = (uint32_t)s->coff_comdat_sym;
+			SymEnt *e = &E0.syms[si];
+			uint8_t name8[8];
+			coff_encode_name8(e->name, name8, &strtab, 0);
+			sym_to_coff[si] = n_coff_syms;
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, (int32_t)s->out_shndx,
+				e->st_type == STT_FUNC ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
+				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+			n_coff_syms++;
+		}
+	}
+
+	/* Step B: all remaining defined, common, and undefined external symbols */
+	for (size_t i = 0; i < E0.nsyms; i++) {
+		if (sym_to_coff[i] != UINT32_MAX)
+			continue;
+		SymEnt *e = &E0.syms[i];
+		uint8_t name8[8];
+		coff_encode_name8(e->name, name8, &strtab, 0);
+		sym_to_coff[i] = n_coff_syms;
+		if (e->defined) {
+			Sec *s = &E0.secs[e->sec_idx];
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, (int32_t)s->out_shndx,
+				e->st_type == STT_FUNC ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
+				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+		} else if (e->is_common) {
+			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->size, 0,
+				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+		} else {
+			coff_emit_sym(&sym_buf, is_bigobj, name8, 0, 0,
+				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+		}
+		n_coff_syms++;
+	}
+
+	/* Patch 4-byte string table length */
+	patch_u32(strtab.data, (uint32_t)strtab.len);
+
+	/* Compute file layout */
+	uint64_t hdr_size = is_bigobj ? 56ULL : 20ULL;
+	uint64_t file_pos = hdr_size + (uint64_t)n_active * 40ULL;
+
+	for (size_t i = 0; i < E0.nsecs; i++) {
+		Sec *s = &E0.secs[i];
+		if (!s->is_nobits && s->buf.len > 0) {
+			file_pos = align_up(file_pos, 4);
+			s->fileoff = file_pos;
+			file_pos += s->buf.len;
+		} else {
+			s->fileoff = 0;
+		}
+		if (s->nrelocs > 0) {
+			file_pos = align_up(file_pos, 4);
+			s->rela_fileoff = file_pos;
+			size_t n_emit = s->nrelocs + (s->nrelocs >= 0xffffu ? 1u : 0u);
+			file_pos += (uint64_t)n_emit * 10ULL;
+		} else {
+			s->rela_fileoff = 0;
+		}
+	}
+	file_pos = align_up(file_pos, 4);
+	uint32_t ptr_sym = (uint32_t)file_pos;
+	if (file_pos + sym_buf.len + strtab.len > 0xffffffffULL)
+		die("coff: object file exceeds 4GB COFF offset limit");
+
+	Buf out = { 0 };
+	buf_reserve(&out, (size_t)(file_pos + sym_buf.len + strtab.len));
+
+	/* Write COFF or BIGOBJ header */
+	if (is_bigobj) {
+		static const uint8_t bigobj_clsid[16] = {
+			0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b,
+			0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8
+		};
+		buf_put_u16(&out, 0u);
+		buf_put_u16(&out, 0xffffu);
+		buf_put_u16(&out, 2u);
+		buf_put_u16(&out, IMAGE_FILE_MACHINE_AMD64);
+		buf_put_u32(&out, 0u);
+		buf_put(&out, bigobj_clsid, 16);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, n_active);
+		buf_put_u32(&out, ptr_sym);
+		buf_put_u32(&out, n_coff_syms);
+	} else {
+		buf_put_u16(&out, IMAGE_FILE_MACHINE_AMD64);
+		buf_put_u16(&out, (uint16_t)n_active);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, ptr_sym);
+		buf_put_u32(&out, n_coff_syms);
+		buf_put_u16(&out, 0u);
+		buf_put_u16(&out, 0u);
+	}
+
+	/* Write 40-byte IMAGE_SECTION_HEADER entries */
+	for (size_t i = 0; i < E0.nsecs; i++) {
+		Sec *s = &E0.secs[i];
+		uint32_t alg = coff_log2_align(s->align);
+		uint32_t ch = s->coff_flags | ((alg + 1u) << 20);
+		uint16_t nrel_hdr = (uint16_t)s->nrelocs;
+		if (s->nrelocs >= 0xffffu) {
+			ch |= IMAGE_SCN_LNK_NRELOC_OVFL;
+			nrel_hdr = 0xffffu;
+		}
+		buf_put(&out, sec_names[i], 8);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, 0u);
+		buf_put_u32(&out, (uint32_t)sec_size(s));
+		buf_put_u32(&out, (uint32_t)s->fileoff);
+		buf_put_u32(&out, (uint32_t)s->rela_fileoff);
+		buf_put_u32(&out, 0u);
+		buf_put_u16(&out, nrel_hdr);
+		buf_put_u16(&out, 0u);
+		buf_put_u32(&out, ch);
+	}
+
+	/* Write section bodies and 10-byte IMAGE_RELOCATION tables */
+	for (size_t i = 0; i < E0.nsecs; i++) {
+		Sec *s = &E0.secs[i];
+		if (!s->is_nobits && s->buf.len > 0) {
+			if (out.len < s->fileoff)
+				buf_put_zeros(&out, (size_t)(s->fileoff - out.len));
+			buf_put(&out, s->buf.data, s->buf.len);
+		}
+		if (s->nrelocs > 0) {
+			if (out.len < s->rela_fileoff)
+				buf_put_zeros(&out, (size_t)(s->rela_fileoff - out.len));
+			if (s->nrelocs >= 0xffffu) {
+				buf_put_u32(&out, (uint32_t)(s->nrelocs + 1u));
+				buf_put_u32(&out, 0u);
+				buf_put_u16(&out, 0u);
+			}
+			for (size_t r = 0; r < s->nrelocs; r++) {
+				Reloc *rel = &s->relocs[r];
+				uint32_t snum = rel->is_sec_rel
+					? E0.secs[rel->sym_idx].coff_sec_sym_out
+					: sym_to_coff[rel->sym_idx];
+				buf_put_u32(&out, (uint32_t)rel->offset);
+				buf_put_u32(&out, snum);
+				buf_put_u16(&out, (uint16_t)rel->type);
+			}
+		}
+	}
+
+	/* Write COFF symbol table and string table */
+	if (out.len < ptr_sym)
+		buf_put_zeros(&out, (size_t)(ptr_sym - out.len));
+	buf_put(&out, sym_buf.data, sym_buf.len);
+	buf_put(&out, strtab.data, strtab.len);
+
+	if (fwrite(out.data, 1, out.len, outf) != out.len)
+		die("coff: failed to write object file");
+
+	free(out.data);
+	free(sym_buf.data);
+	free(strtab.data);
+	free(sym_to_coff);
+	free(sec_names);
+	elf_free_state();
 }

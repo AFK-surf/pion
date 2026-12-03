@@ -734,7 +734,12 @@ def cmd_obj(objpath, asmpath):
             lines = [l for l in fns[fname] if l.strip() and not l.strip().startswith("/*")]
             offs, size = insn_offsets(lines)
             sec = co.secs[fsec[fname][0] - 1]
-            if flen != size or sec["size"] != size:
+            # Direct COFF (`qbe --obj`) retries `far=1` only when an imm19 branch actually
+            # overflows +-1 MB, whereas the text path pre-selects `far=1` conservatively on
+            # large functions: in that case `flen == sec["size"] < size` with shorter body
+            # offsets while prologue/epilogue shapes and final `ret` stay exact.
+            shrunk_by_near_br = (flen == sec["size"] and sec["size"] < size)
+            if flen != sec["size"] or sec["size"] > size:
                 fail("%s: unwind FunctionLength %d, text %d, section %d" % (fname, flen, size, sec["size"]))
             fr, pro, epis = check_function(fname, fns[fname], True)
             codes = decode_codes(codes_b)
@@ -758,23 +763,30 @@ def cmd_obj(objpath, asmpath):
             if ebit:
                 if len(starts) != 1:
                     fail("%s: E bit with %d epilogues" % (fname, len(starts)))
-                ep_list = [(starts[0], nep)]
+                ep_list = [(starts[0] if not shrunk_by_near_br else flen - 4 * (len(fr.epi_kinds[0]) + 1), nep)]
             else:
-                ep_list = scopes
-                if sorted(s for s, _ in scopes) != sorted(starts):
-                    fail("%s: epilogue scopes at %s, epilogues at %s" % (fname, [s for s, _ in scopes], starts))
-            for start, ci in ep_list:
+                ep_list = sorted(scopes)
+                if shrunk_by_near_br:
+                    if len(ep_list) != len(starts):
+                        fail("%s: epilogue scope count %d != text epilogues %d" % (fname, len(ep_list), len(starts)))
+                elif [s for s, _ in ep_list] != sorted(starts):
+                    fail("%s: epilogue scopes at %s, epilogues at %s" % (fname, [s for s, _ in ep_list], starts))
+            sec_body = co.body(sec)
+            for idx_ep, (start, ci) in enumerate(ep_list):
                 if ci >= len(codes_b):
                     fail("%s: epilogue code index %d out of range" % (fname, ci))
                 ecodes = decode_codes(codes_b[ci:])
-                esaves, etotal, _ = replay(ecodes)
-                k_ep = starts.index(start) if start in starts else -1
+                esaves, etotal, eninsn = replay(ecodes)
+                k_ep = idx_ep if shrunk_by_near_br else (starts.index(start) if start in starts else -1)
                 if k_ep < 0 or code_kinds(ecodes) != fr.epi_kinds[k_ep]:
                     fail("%s: epilogue codes %s do not describe the epilogue %s"
                          % (fname, code_kinds(ecodes), fr.epi_kinds[k_ep] if k_ep >= 0 else None))
                 if esaves != fr.saves or etotal != fr.total:
                     fail("%s: epilogue at +%d unwinds %s / %d, frame is %s / %d"
                          % (fname, start, sorted(esaves.items()), etotal, sorted(fr.saves.items()), fr.total))
+                ret_off = start + 4 * eninsn
+                if ret_off < 0 or ret_off + 4 > len(sec_body) or struct.unpack_from("<I", sec_body, ret_off)[0] != 0xD65F03C0:
+                    fail("%s: epilogue at +%d (ninsn=%d) does not end with ret in COFF .text" % (fname, start, eninsn))
             seen[fname] = (len(codes), len(ep_list))
     missing = set(fns) - set(seen)
     if missing:

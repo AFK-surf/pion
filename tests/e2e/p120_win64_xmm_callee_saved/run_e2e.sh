@@ -233,6 +233,23 @@ PYEOF
   fi
   printf '%s\n' "$MOUT" | tr -d '\r' | grep -q '^BAD p120_leaf seed 1: xmm6 ' || { echo "$MOUT" >&2; fail "runtime mutant: no xmm6 report"; }
   if [ "$RUN" = pe ]; then
+    # Direct PE/COFF object emission (default & --seh) linked and executed natively on Windows!
+    "$QBE" -t amd64_win --obj -o "$TMP_DIR/win_direct.obj" "$F/fixture.ssa" || fail "qbe direct amd64_win --obj"
+    # shellcheck disable=SC2086
+    "$CC_BIN" $DRV_SAN "$TMP_DIR/driver.o" "$TMP_DIR/harness.o" "$TMP_DIR/win_direct.obj" -o "$TMP_DIR/p120 drvdir" || fail "link direct amd64_win"
+    OUT=$("$TMP_DIR/p120 drvdir") || { echo "$OUT" >&2; fail "Win64 direct --obj execution"; }
+    LAST_DIR=$(printf '%s\n' "$OUT" | tr -d '\r' | tail -n 1)
+    echo "p120 direct --obj: $LAST_DIR"
+    [ "$LAST_DIR" = "p120 calls $NCALLS bad 0" ] || { echo "$OUT" >&2; fail "unexpected direct --obj driver output"; }
+
+    "$QBE" --seh -t amd64_win --obj -o "$TMP_DIR/winseh_direct.obj" "$F/fixture.ssa" || fail "qbe direct amd64_win --seh --obj"
+    # shellcheck disable=SC2086
+    "$CC_BIN" $DRV_SAN "$TMP_DIR/driver.o" "$TMP_DIR/harness.o" "$TMP_DIR/winseh_direct.obj" -o "$TMP_DIR/p120 drvdirseh" || fail "link direct amd64_win --seh"
+    OUT=$("$TMP_DIR/p120 drvdirseh") || { echo "$OUT" >&2; fail "Win64 direct --seh --obj execution"; }
+    LAST_DIRSEH=$(printf '%s\n' "$OUT" | tr -d '\r' | tail -n 1)
+    echo "p120 direct --seh --obj: $LAST_DIRSEH"
+    [ "$LAST_DIRSEH" = "p120 calls $NCALLS bad 0" ] || { echo "$OUT" >&2; fail "unexpected direct --seh --obj driver output"; }
+
     if [ -n "$CLANG_BIN" ]; then
       # --seh emits MSVC/Clang inline COMDAT (`,one_only,<sym>`) for associative
       # .pdata/.xdata; assemble with clang and run natively on Windows too.
@@ -273,6 +290,27 @@ if [ "$RUN" = pe ]; then
 elif command -v x86_64-w64-mingw32-as >/dev/null 2>&1; then
   GAS_AS="x86_64-w64-mingw32-as"
 fi
+# 2b-direct: Direct PE/COFF emission (`qbe -t amd64_win [--seh] --obj`) requires zero external assembler:
+# always verify associative COMDAT `.pdata`/`.xdata` unwind tables, default no-unwind, and BIGOBJ (>65,279 sections)!
+"$QBE" --seh -t amd64_win --obj -o "$TMP_DIR/winseh_dir.obj" "$F/fixture.ssa" || fail "qbe direct --seh --obj fixture"
+python3 -E "$DIR/check_unwind.py" --coff "$TMP_DIR/winseh.s" "$TMP_DIR/winseh_dir.obj" || fail "direct COFF unwind tables"
+"$QBE" -t amd64_win --obj -o "$TMP_DIR/win_dir.obj" "$F/fixture.ssa" || fail "qbe direct --obj fixture"
+python3 -E "$DIR/check_unwind.py" --no-unwind "$TMP_DIR/win_dir.obj" || fail "direct default amd64_win object has unwind data"
+python3 -E - "$QBE" "$TMP_DIR/amd64_big.ssa" "$TMP_DIR/amd64_big.obj" <<'PYEOF' || fail "amd64_win BIGOBJ >65,279 sections"
+import struct, subprocess, sys
+qbe, ssa, obj = sys.argv[1:4]
+with open(ssa, 'w') as f:
+    for i in range(22000):
+        f.write(f"export function w $bf{i}() {{\n@s\n\tcall $ext()\n\tret {i & 7}\n}}\n")
+subprocess.run([qbe, '--seh', '-t', 'amd64_win', '--obj', '-o', obj, ssa], check=True)
+hdr = open(obj, 'rb').read(64)
+sig1, sig2, ver, mach = struct.unpack_from('<HHHH', hdr, 0)
+nsecs, psym, nsyms = struct.unpack_from('<III', hdr, 44)
+assert (sig1, sig2, ver, mach) == (0, 0xffff, 2, 0x8664), (sig1, sig2, ver, mach)
+assert nsecs == 66000, nsecs
+PYEOF
+echo "p120 direct COFF: --seh associative COMDAT .pdata/.xdata OK, default has none, BIGOBJ 66,000 sections OK"
+
 if [ -n "$CLANG_BIN" ]; then
   "$CLANG_BIN" -target x86_64-pc-windows-msvc -c "$TMP_DIR/winseh.s" -o "$TMP_DIR/winseh.obj" || fail "clang assemble winseh.s"
   python3 -E "$DIR/check_unwind.py" --coff "$TMP_DIR/winseh.s" "$TMP_DIR/winseh.obj" || fail "COFF unwind tables"
@@ -380,7 +418,27 @@ SSAEOF
   python3 -E "$DIR/check_unwind.py" --pe-link "$TMP_DIR/pe_two.exe" "$TMP_DIR/pe_two.map" \
     --asm "$TMP_DIR/pe_obj1.s" --asm "$TMP_DIR/pe_obj2.s" \
     --live entry,call_obj2,local_same:2 --dead unused,local_dead,local_dead2 --expect-entries 4 || fail "PE two-obj /OPT:REF --seh"
-  echo "p120 PE /OPT:REF: single-obj exc_dir=0x0c (1 entry, dead GC'd) + two-obj static isolation exc_dir=0x30 (4 entries, 0 collisions)"
+
+  # Also link direct-emitted COFF objects with lld-link /OPT:REF (single-obj + two-obj static isolation)!
+  "$QBE" --seh -t amd64_win --obj -o "$TMP_DIR/pe_gc_seh_dir.obj" "$TMP_DIR/pe_gc.ssa"
+  "$QBE" -t amd64_win --obj -o "$TMP_DIR/pe_gc_def_dir.obj" "$TMP_DIR/pe_gc.ssa"
+  MSYS2_ARG_CONV_EXCL="*" "$LLD_LINK" /NOLOGO /entry:entry /nodefaultlib /subsystem:console /opt:ref \
+    "/map:${TMP_NAT}${NAT_SEP}pe_gc_seh_dir.map" "/out:${TMP_NAT}${NAT_SEP}pe_gc_seh_dir.exe" "${TMP_NAT}${NAT_SEP}pe_gc_seh_dir.obj"
+  python3 -E "$DIR/check_unwind.py" --pe-link "$TMP_DIR/pe_gc_seh_dir.exe" "$TMP_DIR/pe_gc_seh_dir.map" "$TMP_DIR/pe_gc_seh.s" \
+    --live entry --dead unused,local_dead --expect-entries 1 || fail "PE /OPT:REF direct --seh"
+  MSYS2_ARG_CONV_EXCL="*" "$LLD_LINK" /NOLOGO /entry:entry /nodefaultlib /subsystem:console /opt:ref \
+    "/map:${TMP_NAT}${NAT_SEP}pe_gc_def_dir.map" "/out:${TMP_NAT}${NAT_SEP}pe_gc_def_dir.exe" "${TMP_NAT}${NAT_SEP}pe_gc_def_dir.obj"
+  python3 -E "$DIR/check_unwind.py" --pe-link "$TMP_DIR/pe_gc_def_dir.exe" "$TMP_DIR/pe_gc_def_dir.map" "$TMP_DIR/pe_gc_def.s" \
+    --live entry --dead unused,local_dead --expect-entries 0 || fail "PE /OPT:REF direct default"
+  "$QBE" --seh -t amd64_win --obj -o "$TMP_DIR/pe_obj1_dir.obj" "$TMP_DIR/pe_obj1.ssa"
+  "$QBE" --seh -t amd64_win --obj -o "$TMP_DIR/pe_obj2_dir.obj" "$TMP_DIR/pe_obj2.ssa"
+  MSYS2_ARG_CONV_EXCL="*" "$LLD_LINK" /NOLOGO /entry:entry /nodefaultlib /subsystem:console /opt:ref \
+    "/map:${TMP_NAT}${NAT_SEP}pe_two_dir.map" "/out:${TMP_NAT}${NAT_SEP}pe_two_dir.exe" \
+    "${TMP_NAT}${NAT_SEP}pe_obj1_dir.obj" "${TMP_NAT}${NAT_SEP}pe_obj2_dir.obj"
+  python3 -E "$DIR/check_unwind.py" --pe-link "$TMP_DIR/pe_two_dir.exe" "$TMP_DIR/pe_two_dir.map" \
+    --asm "$TMP_DIR/pe_obj1.s" --asm "$TMP_DIR/pe_obj2.s" \
+    --live entry,call_obj2,local_same:2 --dead unused,local_dead,local_dead2 --expect-entries 4 || fail "PE two-obj direct /OPT:REF --seh"
+  echo "p120 PE /OPT:REF: single-obj exc_dir=0x0c (1 entry, dead GC'd) + two-obj static isolation exc_dir=0x30 (4 entries, 0 collisions) [clang + direct --obj]"
 elif [ "${PION_REQUIRE_PE_LINK:-0}" = 1 ]; then
   fail "needs clang + lld-link for PE /OPT:REF gate (PION_REQUIRE_PE_LINK=1)"
 else
@@ -650,6 +708,8 @@ inputs = sys.argv[4:]
 routes = [
     ["-t", "amd64_win"],
     ["--seh", "-t", "amd64_win"],
+    ["-t", "amd64_win", "--obj"],
+    ["--seh", "-t", "amd64_win", "--obj"],
     ["-t", "amd64_sysv"],
     ["-t", "amd64_sysv", "--obj"],
     ["-t", "arm64"],
@@ -661,7 +721,7 @@ for inp in inputs:
     for opts in routes:
         tasks.append((idx, inp, opts))
         idx += 1
-assert len(tasks) == 24, f"expected 24 replay tasks, got {len(tasks)}"
+assert len(tasks) == 32, f"expected 32 replay tasks, got {len(tasks)}"
 jobs = min(os.cpu_count() or 1, 4)
 
 def run_one(item):
@@ -685,7 +745,7 @@ def run_one(item):
 with ThreadPoolExecutor(max_workers=jobs) as pool:
     list(pool.map(run_one, tasks))
 PYEOF
-  echo "p120 ASan+UBSan QBE: 24 outputs (4 inputs x amd64_win default / --seh / amd64_sysv text + --obj / arm64 / arm64_apple) clean and equal to out/qbe"
+  echo "p120 ASan+UBSan QBE: 32 outputs (4 inputs x amd64_win text/--seh/--obj/--seh+--obj / amd64_sysv text+--obj / arm64 / arm64_apple) clean and equal to out/qbe"
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
   fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
 else
