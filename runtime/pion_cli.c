@@ -901,8 +901,10 @@ char *pion_fs_readlink(const char *path) {
 #define _DEFAULT_SOURCE  /* flock() on glibc / musl */
 
 #include "pion_rt.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -1979,3 +1981,702 @@ int32_t pion_cli_unsetenv(const char *name) {
     return unsetenv(name) == 0 ? 0 : -1;
 #endif
 }
+
+/* ============================================================================
+ * CAS dirfd-bound no-follow & staging owner-lock helpers (CLI-only, 0B in libpionrt.a)
+ * ============================================================================ */
+
+static int pion_cli_is_safe_rel_component(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') return 0;
+    }
+    return 1;
+}
+
+#ifdef _WIN32
+
+typedef struct {
+    char *path;
+    HANDLE handle;
+} PionStageLockEntry;
+
+static SRWLOCK g_stage_lock_mu = SRWLOCK_INIT;
+static PionStageLockEntry *g_stage_locks = NULL;
+static size_t g_stage_locks_len = 0;
+static size_t g_stage_locks_cap = 0;
+
+static int pion_cli_win_is_real_dir_w(const wchar_t *wp) {
+    DWORD a = GetFileAttributesW(wp);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static int64_t pion_cli_win_ft_to_ms(FILETIME ft) {
+    ULARGE_INTEGER ui;
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
+    if (ui.QuadPart < EPOCH_DIFF) return 0;
+    return (int64_t)((ui.QuadPart - EPOCH_DIFF) / 10000ULL);
+}
+
+static wchar_t *pion_cli_win_join2_w(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *tmp = (char *)malloc(la + 1 + lb + 1);
+    if (!tmp) return NULL;
+    memcpy(tmp, a, la);
+    tmp[la] = '/';
+    memcpy(tmp + la + 1, b, lb);
+    tmp[la + 1 + lb] = '\0';
+    wchar_t *w = pion_cli_utf8_to_wide(tmp, la + 1 + lb);
+    free(tmp);
+    return w;
+}
+
+static wchar_t *pion_cli_win_join3_w(const char *a, const char *b, const char *c) {
+    size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    char *tmp = (char *)malloc(la + 1 + lb + 1 + lc + 1);
+    if (!tmp) return NULL;
+    memcpy(tmp, a, la);
+    tmp[la] = '/';
+    memcpy(tmp + la + 1, b, lb);
+    tmp[la + 1 + lb] = '/';
+    memcpy(tmp + la + 1 + lb + 1, c, lc);
+    tmp[la + 1 + lb + 1 + lc] = '\0';
+    wchar_t *w = pion_cli_utf8_to_wide(tmp, la + 1 + lb + 1 + lc);
+    free(tmp);
+    return w;
+}
+
+int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
+    if (!stage_dir || !stage_dir[0]) return -1;
+    wchar_t *wd = pion_cli_utf8_to_wide(stage_dir, strlen(stage_dir));
+    if (!wd) return -1;
+    if (!pion_cli_win_is_real_dir_w(wd)) {
+        free(wd);
+        return -1;
+    }
+    free(wd);
+    wchar_t *wl = pion_cli_win_join2_w(stage_dir, ".lock");
+    if (!wl) return -1;
+    HANDLE h = CreateFileW(wl, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           NULL);
+    free(wl);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    size_t n = strlen(stage_dir);
+    char *copy = (char *)malloc(n + 1);
+    if (!copy) {
+        CloseHandle(h);
+        return -1;
+    }
+    memcpy(copy, stage_dir, n + 1);
+    AcquireSRWLockExclusive(&g_stage_lock_mu);
+    if (g_stage_locks_len == g_stage_locks_cap) {
+        size_t nc = g_stage_locks_cap ? g_stage_locks_cap * 2 : 16;
+        PionStageLockEntry *na = (PionStageLockEntry *)realloc(
+            g_stage_locks, nc * sizeof(PionStageLockEntry));
+        if (!na) {
+            ReleaseSRWLockExclusive(&g_stage_lock_mu);
+            free(copy);
+            CloseHandle(h);
+            return -1;
+        }
+        g_stage_locks = na;
+        g_stage_locks_cap = nc;
+    }
+    g_stage_locks[g_stage_locks_len].path = copy;
+    g_stage_locks[g_stage_locks_len].handle = h;
+    g_stage_locks_len++;
+    ReleaseSRWLockExclusive(&g_stage_lock_mu);
+    return 0;
+}
+
+void pion_cli_stage_lock_release(const char *stage_dir) {
+    if (!stage_dir || !stage_dir[0]) return;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    AcquireSRWLockExclusive(&g_stage_lock_mu);
+    for (size_t i = 0; i < g_stage_locks_len; i++) {
+        if (strcmp(g_stage_locks[i].path, stage_dir) == 0) {
+            h = g_stage_locks[i].handle;
+            free(g_stage_locks[i].path);
+            g_stage_locks[i] = g_stage_locks[g_stage_locks_len - 1];
+            g_stage_locks_len--;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_stage_lock_mu);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) return NULL;
+    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+    if (!wc) return NULL;
+    int c_ok = pion_cli_win_is_real_dir_w(wc);
+    free(wc);
+    if (!c_ok) return NULL;
+    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
+    if (!wb) return NULL;
+    if (!pion_cli_win_is_real_dir_w(wb)) {
+        free(wb);
+        return NULL;
+    }
+    size_t wbl = wcslen(wb);
+    wchar_t *pat = (wchar_t *)malloc((wbl + 3) * sizeof(wchar_t));
+    if (!pat) { free(wb); return NULL; }
+    memcpy(pat, wb, wbl * sizeof(wchar_t));
+    pat[wbl] = L'\\'; pat[wbl + 1] = L'*'; pat[wbl + 2] = L'\0';
+    free(wb);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) { FindClose(h); return NULL; }
+    out[0] = '\0';
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        char *u8 = pion_cli_wide_to_cstr(fd.cFileName, (DWORD)wcslen(fd.cFileName));
+        if (!u8) continue;
+        size_t ul = strlen(u8);
+        if (len + ul + 2 > cap) {
+            size_t nc = cap * 2;
+            while (nc < len + ul + 2) nc *= 2;
+            char *nb = (char *)realloc(out, nc);
+            if (!nb) { free(u8); free(out); FindClose(h); return NULL; }
+            out = nb;
+            cap = nc;
+        }
+        if (len > 0) out[len++] = '\n';
+        memcpy(out + len, u8, ul);
+        len += ul;
+        out[len] = '\0';
+        free(u8);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
+        !pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+    if (!wc) return -1;
+    int ok = pion_cli_win_is_real_dir_w(wc);
+    free(wc);
+    if (!ok) return -1;
+    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
+    if (!wb) return -1;
+    ok = pion_cli_win_is_real_dir_w(wb);
+    free(wb);
+    if (!ok) return -1;
+    wchar_t *wf = pion_cli_win_join3_w(cache_dir, bucket, name);
+    if (!wf) return -1;
+    DWORD a = GetFileAttributesW(wf);
+    if (a == INVALID_FILE_ATTRIBUTES) { free(wf); return 0; }
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0 && (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        free(wf);
+        return -1;
+    }
+    BOOL r = DeleteFileW(wf);
+    free(wf);
+    return r ? 0 : -1;
+}
+
+int64_t pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bucket,
+                                           const char *name, int64_t now_ms, int64_t grace_ms) {
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
+        !pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+    if (!wc) return -1;
+    int ok = pion_cli_win_is_real_dir_w(wc);
+    free(wc);
+    if (!ok) return -1;
+    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
+    if (!wb) return -1;
+    ok = pion_cli_win_is_real_dir_w(wb);
+    free(wb);
+    if (!ok) return -1;
+    wchar_t *wf = pion_cli_win_join3_w(cache_dir, bucket, name);
+    if (!wf) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wf, GetFileExInfoStandard, &fad)) { free(wf); return -1; }
+    if ((fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        free(wf);
+        return -1;
+    }
+    int64_t mt = pion_cli_win_ft_to_ms(fad.ftLastWriteTime);
+    if (mt <= 0 || now_ms - mt < grace_ms) { free(wf); return -1; }
+    int64_t sz = ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
+    BOOL r = DeleteFileW(wf);
+    free(wf);
+    return r ? (sz >= 0 ? sz : 0) : -1;
+}
+
+static int pion_cli_win_rm_tree_nofollow_w(const wchar_t *dir, int depth, int64_t *bytes_out) {
+    if (depth > 32) return 0;
+    if (!pion_cli_win_is_real_dir_w(dir)) return 0;
+    size_t dl = wcslen(dir);
+    wchar_t *pat = (wchar_t *)malloc((dl + 3) * sizeof(wchar_t));
+    if (!pat) return 0;
+    memcpy(pat, dir, dl * sizeof(wchar_t));
+    pat[dl] = L'\\'; pat[dl + 1] = L'*'; pat[dl + 2] = L'\0';
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return RemoveDirectoryW(dir) ? 1 : 0;
+    int ok = 1;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        size_t fl = wcslen(fd.cFileName);
+        wchar_t *child = (wchar_t *)malloc((dl + 1 + fl + 1) * sizeof(wchar_t));
+        if (!child) { ok = 0; continue; }
+        memcpy(child, dir, dl * sizeof(wchar_t));
+        child[dl] = L'\\';
+        memcpy(child + dl + 1, fd.cFileName, fl * sizeof(wchar_t));
+        child[dl + 1 + fl] = L'\0';
+        DWORD a = fd.dwFileAttributes;
+        if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (!RemoveDirectoryW(child)) ok = 0;
+            } else {
+                if (!DeleteFileW(child)) ok = 0;
+            }
+        } else if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!pion_cli_win_rm_tree_nofollow_w(child, depth + 1, bytes_out)) ok = 0;
+        } else {
+            int64_t sz = ((int64_t)fd.nFileSizeHigh << 32) | (int64_t)fd.nFileSizeLow;
+            if (DeleteFileW(child)) {
+                if (sz > 0) *bytes_out += sz;
+            } else {
+                ok = 0;
+            }
+        }
+        free(child);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return RemoveDirectoryW(dir) && ok ? 1 : 0;
+}
+
+int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
+                                     const char *name, int64_t now_ms, int64_t grace_ms) {
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket) ||
+        !pion_cli_is_safe_rel_component(name)) return -1;
+    wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+    if (!wc) return -1;
+    int ok = pion_cli_win_is_real_dir_w(wc);
+    free(wc);
+    if (!ok) return -1;
+    wchar_t *wb = pion_cli_win_join2_w(cache_dir, bucket);
+    if (!wb) return -1;
+    ok = pion_cli_win_is_real_dir_w(wb);
+    free(wb);
+    if (!ok) return -1;
+    wchar_t *ws = pion_cli_win_join3_w(cache_dir, bucket, name);
+    if (!ws) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA sfad;
+    if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &sfad) ||
+        (sfad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (sfad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        free(ws);
+        return -1;
+    }
+    size_t wsl = wcslen(ws);
+    wchar_t *wl = (wchar_t *)malloc((wsl + 7) * sizeof(wchar_t));
+    if (!wl) { free(ws); return -1; }
+    memcpy(wl, ws, wsl * sizeof(wchar_t));
+    memcpy(wl + wsl, L"\\.lock", 7 * sizeof(wchar_t));
+    DWORD la = GetFileAttributesW(wl);
+    if (la != INVALID_FILE_ATTRIBUTES &&
+        (la & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+        WIN32_FILE_ATTRIBUTE_DATA lfad;
+        if (!GetFileAttributesExW(wl, GetFileExInfoStandard, &lfad)) {
+            free(wl);
+            free(ws);
+            return -1;
+        }
+        int64_t lmt = pion_cli_win_ft_to_ms(lfad.ftLastWriteTime);
+        if (lmt <= 0 || now_ms - lmt < grace_ms) {
+            free(wl);
+            free(ws);
+            return -1;
+        }
+        HANDLE lh = CreateFileW(wl, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wl);
+        if (lh == INVALID_HANDLE_VALUE) {
+            /* Held exclusively by a live owner (or inaccessible): skip. */
+            free(ws);
+            return -1;
+        }
+        CloseHandle(lh);
+    } else {
+        free(wl);
+        int64_t mt = pion_cli_win_ft_to_ms(sfad.ftLastWriteTime);
+        if (mt <= 0 || now_ms - mt < grace_ms) {
+            free(ws);
+            return -1;
+        }
+    }
+    int64_t removed_bytes = 0;
+    int rm_ok = pion_cli_win_rm_tree_nofollow_w(ws, 0, &removed_bytes);
+    free(ws);
+    return rm_ok ? removed_bytes : -1;
+}
+
+static void pion_cli_win_dir_stats_w(const wchar_t *dir, int depth, int64_t *files, int64_t *bytes) {
+    if (depth > 32 || !pion_cli_win_is_real_dir_w(dir)) return;
+    size_t dl = wcslen(dir);
+    wchar_t *pat = (wchar_t *)malloc((dl + 3) * sizeof(wchar_t));
+    if (!pat) return;
+    memcpy(pat, dir, dl * sizeof(wchar_t));
+    pat[dl] = L'\\'; pat[dl + 1] = L'*'; pat[dl + 2] = L'\0';
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        DWORD a = fd.dwFileAttributes;
+        if ((a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+        if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            size_t fl = wcslen(fd.cFileName);
+            wchar_t *child = (wchar_t *)malloc((dl + 1 + fl + 1) * sizeof(wchar_t));
+            if (child) {
+                memcpy(child, dir, dl * sizeof(wchar_t));
+                child[dl] = L'\\';
+                memcpy(child + dl + 1, fd.cFileName, fl * sizeof(wchar_t));
+                child[dl + 1 + fl] = L'\0';
+                pion_cli_win_dir_stats_w(child, depth + 1, files, bytes);
+                free(child);
+            }
+        } else {
+            (*files)++;
+            int64_t sz = ((int64_t)fd.nFileSizeHigh << 32) | (int64_t)fd.nFileSizeLow;
+            if (sz > 0) *bytes += sz;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+char *pion_cli_cas_dir_stats_nofollow(const char *dir) {
+    if (!dir || !dir[0]) return NULL;
+    wchar_t *wd = pion_cli_utf8_to_wide(dir, strlen(dir));
+    if (!wd) return NULL;
+    int64_t files = 0, bytes = 0;
+    if (pion_cli_win_is_real_dir_w(wd)) {
+        pion_cli_win_dir_stats_w(wd, 0, &files, &bytes);
+    }
+    free(wd);
+    char *out = (char *)malloc(64);
+    if (!out) return NULL;
+    snprintf(out, 64, "%lld\t%lld", (long long)files, (long long)bytes);
+    return out;
+}
+
+#else /* POSIX */
+
+typedef struct {
+    char *path;
+    int fd;
+} PionStageLockEntry;
+
+static pthread_mutex_t g_stage_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static PionStageLockEntry *g_stage_locks = NULL;
+static size_t g_stage_locks_len = 0;
+static size_t g_stage_locks_cap = 0;
+
+static int64_t pion_cli_stat_mtime_ms(const struct stat *st) {
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_sec * 1000LL +
+           (int64_t)(st->st_mtimespec.tv_nsec / 1000000L);
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000LL +
+           (int64_t)(st->st_mtim.tv_nsec / 1000000L);
+#endif
+}
+
+static int pion_cli_open_bucket_fd(const char *cache_dir, const char *bucket) {
+    if (!cache_dir || !cache_dir[0] || !pion_cli_is_safe_rel_component(bucket)) return -1;
+    int cfd = open(cache_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) return -1;
+    int bfd = openat(cfd, bucket, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(cfd);
+    return bfd;
+}
+
+int32_t pion_cli_stage_lock_acquire(const char *stage_dir) {
+    if (!stage_dir || !stage_dir[0]) return -1;
+    int dfd = open(stage_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    int lfd = openat(dfd, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    close(dfd);
+    if (lfd < 0) return -1;
+    while (flock(lfd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(lfd);
+            return -1;
+        }
+    }
+    char *copy = pion_cli_strdup(stage_dir);
+    if (!copy) {
+        close(lfd);
+        return -1;
+    }
+    pthread_mutex_lock(&g_stage_lock_mu);
+    if (g_stage_locks_len == g_stage_locks_cap) {
+        size_t nc = g_stage_locks_cap ? g_stage_locks_cap * 2 : 16;
+        PionStageLockEntry *na = (PionStageLockEntry *)realloc(
+            g_stage_locks, nc * sizeof(PionStageLockEntry));
+        if (!na) {
+            pthread_mutex_unlock(&g_stage_lock_mu);
+            free(copy);
+            close(lfd);
+            return -1;
+        }
+        g_stage_locks = na;
+        g_stage_locks_cap = nc;
+    }
+    g_stage_locks[g_stage_locks_len].path = copy;
+    g_stage_locks[g_stage_locks_len].fd = lfd;
+    g_stage_locks_len++;
+    pthread_mutex_unlock(&g_stage_lock_mu);
+    return 0;
+}
+
+void pion_cli_stage_lock_release(const char *stage_dir) {
+    if (!stage_dir || !stage_dir[0]) return;
+    int lfd = -1;
+    pthread_mutex_lock(&g_stage_lock_mu);
+    for (size_t i = 0; i < g_stage_locks_len; i++) {
+        if (strcmp(g_stage_locks[i].path, stage_dir) == 0) {
+            lfd = g_stage_locks[i].fd;
+            free(g_stage_locks[i].path);
+            g_stage_locks[i] = g_stage_locks[g_stage_locks_len - 1];
+            g_stage_locks_len--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stage_lock_mu);
+    if (lfd >= 0) close(lfd);
+}
+
+char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    if (bfd < 0) return NULL;
+    DIR *dp = fdopendir(bfd);
+    if (!dp) {
+        close(bfd);
+        return NULL;
+    }
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) { closedir(dp); return NULL; }
+    out[0] = '\0';
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t nl = strlen(de->d_name);
+        if (len + nl + 2 > cap) {
+            size_t nc = cap * 2;
+            while (nc < len + nl + 2) nc *= 2;
+            char *nb = (char *)realloc(out, nc);
+            if (!nb) { free(out); closedir(dp); return NULL; }
+            out = nb;
+            cap = nc;
+        }
+        if (len > 0) out[len++] = '\n';
+        memcpy(out + len, de->d_name, nl);
+        len += nl;
+        out[len] = '\0';
+    }
+    closedir(dp);
+    return out;
+}
+
+int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    if (bfd < 0) return -1;
+    int rc = unlinkat(bfd, name, 0);
+    int err = errno;
+    close(bfd);
+    return (rc == 0 || err == ENOENT) ? 0 : -1;
+}
+
+int64_t pion_cli_cas_unlink_regular_if_old(const char *cache_dir, const char *bucket,
+                                           const char *name, int64_t now_ms, int64_t grace_ms) {
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    if (bfd < 0) return -1;
+    struct stat st;
+    if (fstatat(bfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+        close(bfd);
+        return -1;
+    }
+    int64_t mt = pion_cli_stat_mtime_ms(&st);
+    if (mt <= 0 || now_ms - mt < grace_ms) {
+        close(bfd);
+        return -1;
+    }
+    int64_t sz = st.st_size >= 0 ? (int64_t)st.st_size : 0;
+    int rc = unlinkat(bfd, name, 0);
+    close(bfd);
+    return rc == 0 ? sz : -1;
+}
+
+/* Recursively removes all entries inside open directory `dfd` (taking ownership
+ * of `dfd`), never following symlinks, summing deleted regular-file bytes. */
+static int pion_cli_posix_rm_children_fd(int dfd, int depth, int64_t *bytes_out) {
+    if (depth > 32) {
+        close(dfd);
+        return 0;
+    }
+    DIR *dp = fdopendir(dfd);
+    if (!dp) {
+        close(dfd);
+        return 0;
+    }
+    int ok = 1;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT) ok = 0;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int sub = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub < 0) {
+                if (errno != ENOENT) ok = 0;
+                continue;
+            }
+            if (!pion_cli_posix_rm_children_fd(sub, depth + 1, bytes_out)) ok = 0;
+            if (unlinkat(dfd, de->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) ok = 0;
+        } else {
+            int64_t sz = S_ISREG(st.st_mode) && st.st_size > 0 ? (int64_t)st.st_size : 0;
+            if (unlinkat(dfd, de->d_name, 0) == 0) {
+                *bytes_out += sz;
+            } else if (errno != ENOENT) {
+                ok = 0;
+            }
+        }
+    }
+    closedir(dp);
+    return ok;
+}
+
+int64_t pion_cli_cas_sweep_stage_dir(const char *cache_dir, const char *bucket,
+                                     const char *name, int64_t now_ms, int64_t grace_ms) {
+    if (!pion_cli_is_safe_rel_component(name)) return -1;
+    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    if (bfd < 0) return -1;
+    int sfd = openat(bfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) {
+        close(bfd);
+        return -1;
+    }
+    int lfd = -1;
+    struct stat lst;
+    if (fstatat(sfd, ".lock", &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(lst.st_mode)) {
+        int64_t lmt = pion_cli_stat_mtime_ms(&lst);
+        if (lmt <= 0 || now_ms - lmt < grace_ms) {
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+        lfd = openat(sfd, ".lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (lfd < 0) {
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+        if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+            /* Held by a live linker / C compiler: never sweep regardless of age. */
+            close(lfd);
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+        /* Re-verify `.lock` still points to the same inode we locked. */
+        struct stat lst2, fdst;
+        if (fstat(lfd, &fdst) != 0 ||
+            fstatat(sfd, ".lock", &lst2, AT_SYMLINK_NOFOLLOW) != 0 ||
+            lst2.st_ino != fdst.st_ino || lst2.st_dev != fdst.st_dev) {
+            close(lfd);
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+    } else {
+        struct stat sst;
+        if (fstat(sfd, &sst) != 0) {
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+        int64_t mt = pion_cli_stat_mtime_ms(&sst);
+        if (mt <= 0 || now_ms - mt < grace_ms) {
+            close(sfd);
+            close(bfd);
+            return -1;
+        }
+    }
+    int64_t removed_bytes = 0;
+    int ok = pion_cli_posix_rm_children_fd(sfd, 0, &removed_bytes);
+    int rmdir_rc = unlinkat(bfd, name, AT_REMOVEDIR);
+    if (lfd >= 0) close(lfd);
+    close(bfd);
+    if (ok && (rmdir_rc == 0 || errno == ENOENT)) {
+        return removed_bytes;
+    }
+    return -1;
+}
+
+static void pion_cli_posix_dir_stats_fd(int dfd, int depth, int64_t *files, int64_t *bytes) {
+    if (depth > 32) {
+        close(dfd);
+        return;
+    }
+    DIR *dp = fdopendir(dfd);
+    if (!dp) {
+        close(dfd);
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int sub = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0) pion_cli_posix_dir_stats_fd(sub, depth + 1, files, bytes);
+        } else if (S_ISREG(st.st_mode)) {
+            (*files)++;
+            if (st.st_size > 0) *bytes += (int64_t)st.st_size;
+        }
+    }
+    closedir(dp);
+}
+
+char *pion_cli_cas_dir_stats_nofollow(const char *dir) {
+    if (!dir || !dir[0]) return NULL;
+    int64_t files = 0, bytes = 0;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd >= 0) {
+        pion_cli_posix_dir_stats_fd(dfd, 0, &files, &bytes);
+    }
+    char *out = (char *)malloc(64);
+    if (!out) return NULL;
+    snprintf(out, 64, "%lld\t%lld", (long long)files, (long long)bytes);
+    return out;
+}
+
+#endif /* _WIN32 */
