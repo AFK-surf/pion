@@ -5843,6 +5843,52 @@ static void test_mt_deep_freeze_and_tls_hotpaths(void) {
            PION_TEST_DEEP_N);
 }
 
+static void test_w4_slab_raw_realloc_tiers(void) {
+    /* Exercise unified pion_slab_raw_realloc across slab (<= 1 KiB), medium
+     * (2 KiB..256 KiB), and large (> 256 KiB, direct realloc) for both Array
+     * and StringBuilder, preserving exact contents and NUL termination. */
+    void *sb = pion_strbuf_new(16);
+    void *chunk = pion_str_from_cstr("0123456789abcdef", 16);
+    const int sb_iters = 20000; /* 320,000 B > 256 KiB PION_MED_MAX_BYTES */
+    for (int i = 0; i < sb_iters; i++) {
+        pion_strbuf_push_str(sb, chunk);
+    }
+    void *out_s = pion_strbuf_to_str(sb);
+    assert(pion_str_len(out_s) == (int64_t)sb_iters * 16);
+    assert(memcmp(((PionString *)out_s)->data, "0123456789abcdef", 16) == 0);
+    assert(memcmp(((PionString *)out_s)->data + (sb_iters - 1) * 16, "0123456789abcdef", 16) == 0);
+    assert(((PionString *)out_s)->data[sb_iters * 16] == '\0');
+    pion_rc_dec(out_s);
+    pion_rc_dec(sb);
+    pion_rc_dec(chunk);
+
+    /* Array growing across 0 -> slab -> medium -> large (> 256 KiB = 32,768 i64s). */
+    void *arr = pion_arr_new(0, 0);
+    const int arr_n = 40000; /* 320,000 B > 256 KiB */
+    for (int i = 0; i < arr_n; i++) {
+        pion_arr_push(arr, (int64_t)i * 3 + 1);
+    }
+    assert(pion_arr_len(arr) == arr_n);
+    assert(pion_arr_get(arr, 0) == 1);
+    assert(pion_arr_get(arr, 1024) == 1024 * 3 + 1);
+    assert(pion_arr_get(arr, arr_n - 1) == (int64_t)(arr_n - 1) * 3 + 1);
+    pion_rc_dec(arr);
+
+    /* Frozen StringBuilder & Array growing across tiers in MT mode. */
+    void *fsb = pion_strbuf_new(16);
+    pion_rc_freeze(fsb);
+    void *fc = pion_str_from_cstr("abcd", 4);
+    for (int i = 0; i < 70000; i++) {
+        pion_strbuf_push_str(fsb, fc);
+    }
+    assert(((PionStrBuf *)fsb)->len == 280000);
+    assert(((PionStrBuf *)fsb)->data[280000] == '\0');
+    pion_rc_dec(fsb);
+    pion_rc_dec(fc);
+
+    printf("[PASS] w4_slab_raw_realloc_tiers (StringBuilder + Array across slab/med/large)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -5909,6 +5955,7 @@ int main(int argc, char **argv) {
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();
+    test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
 
     if (run_bench) {

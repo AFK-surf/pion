@@ -110,10 +110,19 @@ sed -n '/^p124_bigoff:/,/end function p124_bigoff/p' "$TMP_DIR/fix.s" | grep -q 
 grep -B14 'bl'"$T"'p124_vmix' "$TMP_DIR/fix.s" | grep -q 'fmov'"$T"'x0, d' || fail "named double of a variadic call not in x0"
 sed -n '/^p124_vmix:/,/end function p124_vmix/p' "$TMP_DIR/fix.s" | grep -q 'fmov'"$T"'d[0-9]*, x0' || fail "p124_vmix: named double parameter not read from x0"
 
-# mutants: each must be rejected
+# mutants: each must be rejected (POSIX awk via ENVIRON; avoids GNU-only sed 0,/pat/)
 mutant() {
-  name="$1"; shift
-  sed "$@" "$TMP_DIR/fixseh.s" > "$TMP_DIR/mut.s"
+  name="$1"
+  mode="$2"
+  pat="$3"
+  rep="${4:-}"
+  _M_MODE="$mode" _M_PAT="$pat" _M_REP="$rep" awk '
+    BEGIN { mode = ENVIRON["_M_MODE"]; pat = ENVIRON["_M_PAT"]; rep = ENVIRON["_M_REP"] }
+    mode == "sub1" && !done && $0 ~ pat { sub(pat, rep); done = 1 }
+    mode == "del1" && !done && $0 ~ pat { done = 1; next }
+    mode == "delall" && $0 ~ pat { next }
+    { print }
+  ' "$TMP_DIR/fixseh.s" > "$TMP_DIR/mut.s"
   if cmp -s "$TMP_DIR/mut.s" "$TMP_DIR/fixseh.s"; then
     fail "mutant $name did not change the text"
   fi
@@ -122,12 +131,12 @@ mutant() {
   fi
   echo "  [mutant rejected] $name: $(tail -n 1 "$TMP_DIR/mut.log" | cut -c1-110)"
 }
-mutant x18-scratch '0,/str'"$T"'x2, \[x29, /s//str'"$T"'x2, [x18, /'
-mutant wrong-save-offset '0,/\.seh_save_regp x19, 16/s//.seh_save_regp x19, 24/'
-mutant dropped-seh '0,/\.seh_set_fp/{/\.seh_set_fp/d;}'
-mutant no-probe '/ldr'"$T"'xzr, \[x17\]/d'
-mutant lost-restore '0,/ldp'"$T"'x21, x22, \[sp, #32\]/{/ldp'"$T"'x21, x22, \[sp, #32\]/d;}'
-mutant short-epilogue '0,/add'"$T"'sp, sp, #17, lsl #12/s//add'"$T"'sp, sp, #16, lsl #12/'
+mutant x18-scratch sub1 'str'"$T"'x2, \[x29, ' 'str'"$T"'x2, [x18, '
+mutant wrong-save-offset sub1 '\.seh_save_regp x19, 16' '.seh_save_regp x19, 24'
+mutant dropped-seh del1 '\.seh_set_fp'
+mutant no-probe delall 'ldr'"$T"'xzr, \[x17\]'
+mutant lost-restore del1 'ldp'"$T"'x21, x22, \[sp, #32\]'
+mutant short-epilogue sub1 'add'"$T"'sp, sp, #17, lsl #12' 'add'"$T"'sp, sp, #16, lsl #12'
 
 # the whole compiler (bootstrap seed) as arm64_win (P124_SKIP_SEED=1: a job
 # that already self-hosts the compiler on arm64_win, see test-windows.sh)
