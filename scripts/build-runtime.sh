@@ -200,6 +200,13 @@ case "$UNAME_S:$UNAME_M" in
     export MACOSX_DEPLOYMENT_TARGET
     RT_FLAGS="$RT_FLAGS -mmacosx-version-min=$_mac_ver"
     RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
+    # Apple Clang enables cold-code splitting by default, outlining ~19 tiny
+    # `pion_die` traps into separate `.cold.*` local symbols (~1.2 KB of Mach-O
+    # symbol/reloc/prologue bloat) without speeding up hot paths. Probe with
+    # `-Xclang` so non-Apple compilers skip it cleanly.
+    if printf 'int x;\n' | "$CC" -Werror -Xclang -fno-split-cold-code -x c -c - -o /dev/null 2>/dev/null; then
+      RT_FLAGS="$RT_FLAGS -Xclang -fno-split-cold-code"
+    fi
     STRIP_MODE="darwin"
     ;;
   Linux:aarch64|Linux:arm64)
