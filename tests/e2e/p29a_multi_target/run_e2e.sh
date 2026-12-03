@@ -208,7 +208,15 @@ env -u PION_IOS_DEPLOYMENT_TARGET \
   CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
   "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_O_1821" "$TMP_DIR/kernel.pion"
 check_ios_macho "$IOSSIM_O_1821" 7 18.2.1
-echo "  [direct Mach-O OK] ios_arm64 (16.0, 17.4) & ios_sim_arm64 (16.0, 18.2.1) with CC=/nonexistent"
+
+# Malformed iOS deployment target MUST fail fast instead of silently writing 16.0.
+if env -u IPHONEOS_DEPLOYMENT_TARGET PION_IOS_DEPLOYMENT_TARGET=garbage \
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+  "$PIONC" build --target ios_arm64 --emit-obj "$TMP_DIR/kernel_bad.o" "$TMP_DIR/kernel.pion" 2>/dev/null; then
+  echo "FAIL: malformed PION_IOS_DEPLOYMENT_TARGET=garbage unexpectedly succeeded" >&2
+  exit 1
+fi
+echo "  [direct Mach-O OK] ios_arm64 (16.0, 17.4) & ios_sim_arm64 (16.0, 18.2.1) with CC=/nonexistent + bad-ver rejected"
 
 # Verify multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch)
 # direct Mach-O emission for ios_arm64 with zero external assembler.
@@ -307,7 +315,16 @@ if [ "$UNAME_S" = "Darwin" ]; then
       cat "$IOS_SIM_LDERR" >&2
       exit 1
     fi
-    echo "  [Xcode link OK] ios_sim_arm64 dylib ($(wc -c < "$IOS_SIM_DYLIB" | tr -d ' ') B, 0 ld warnings)"
+    # Verify PION_NO_DIRECT_OBJ=1 fallback also works in the same CAS without colliding.
+    IOSSIM_FALLBACK_O="$TMP_DIR/kernel_iossim_nodir.o"
+    env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
+      PION_NO_DIRECT_OBJ=1 PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$CAS_DIR" \
+      "$PIONC" build --target ios_sim_arm64 --emit-obj "$IOSSIM_FALLBACK_O" "$TMP_DIR/kernel.pion"
+    check_ios_macho "$IOSSIM_FALLBACK_O" 7 16.0
+    echo "  [Xcode link OK] ios_sim_arm64 dylib ($(wc -c < "$IOS_SIM_DYLIB" | tr -d ' ') B, 0 ld warnings) + PION_NO_DIRECT_OBJ=1 fallback OK"
+  elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "FAIL: iOS Simulator SDK missing on macOS GitHub Actions runner" >&2
+    exit 1
   else
     echo "  NOTE: iOS Simulator SDK not installed; skipping ios_sim_arm64 Xcode link check"
   fi
@@ -334,6 +351,9 @@ if [ "$UNAME_S" = "Darwin" ]; then
       exit 1
     fi
     echo "  [Xcode link OK] ios_arm64 dylib ($(wc -c < "$IOS_DEV_DYLIB" | tr -d ' ') B, 0 ld warnings)"
+  elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "FAIL: iOS Device SDK missing on macOS GitHub Actions runner" >&2
+    exit 1
   else
     echo "  NOTE: iOS Device SDK not installed; skipping ios_arm64 Xcode link check"
   fi
