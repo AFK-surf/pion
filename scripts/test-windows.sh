@@ -1070,6 +1070,8 @@ WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 
+python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$(cygpath -w "$PIONC")"
+
 verify_bench() {
   name="$1"
   expected="$2"

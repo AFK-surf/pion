@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Windows-native E2E verification for CAS orphan GC, 30% binary sub-quota,
+peer pin protection, junction cache root, and reparse boundary safety."""
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run_pionc(pionc, args, cas_dir, extra_env=None):
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cas_dir
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [pionc] + args,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def create_junction(link_path, target_path):
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", link_path, target_path],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def acquire_win_exclusive_lock(path):
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    FILE_SHARE_READ = 0x1
+    FILE_SHARE_WRITE = 0x2
+    FILE_SHARE_DELETE = 0x4
+    OPEN_ALWAYS = 4
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    LOCKFILE_EXCLUSIVE_LOCK = 0x2
+    LOCKFILE_FAIL_IMMEDIATELY = 0x1
+
+    class OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wt.DWORD),
+            ("OffsetHigh", wt.DWORD),
+            ("hEvent", wt.HANDLE),
+        ]
+
+    k32.CreateFileW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE,
+    ]
+    k32.CreateFileW.restype = wt.HANDLE
+    k32.LockFileEx.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(OVERLAPPED),
+    ]
+    k32.LockFileEx.restype = wt.BOOL
+    k32.UnlockFileEx.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(OVERLAPPED),
+    ]
+    k32.UnlockFileEx.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+
+    h = k32.CreateFileW(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    assert h and h != INVALID_HANDLE_VALUE, f"CreateFileW failed: err={ctypes.get_last_error()}"
+    ov = OVERLAPPED()
+    ok = k32.LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ctypes.byref(ov))
+    assert ok, f"LockFileEx failed: err={ctypes.get_last_error()}"
+    return (k32, h, ov)
+
+
+def release_win_lock(tok):
+    k32, h, ov = tok
+    k32.UnlockFileEx(h, 0, 1, 0, ctypes.byref(ov))
+    k32.CloseHandle(h)
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: run_windows_e2e.py <path-to-pionc.exe>", file=sys.stderr)
+        sys.exit(2)
+    pionc = os.path.abspath(sys.argv[1])
+    tmp = tempfile.mkdtemp(prefix="pion_win_cas_")
+    try:
+        # 1. Normal quota eviction + exact `.exe` key indexing on Windows
+        cas1 = os.path.join(tmp, "cas1")
+        os.makedirs(cas1, exist_ok=True)
+        src1 = os.path.join(tmp, "a.pion")
+        src2 = os.path.join(tmp, "b.pion")
+        with open(src1, "w", encoding="utf-8") as f:
+            f.write('fn main(w : World) -> Unit { io_println(w, "win_cas_a") }\n')
+        with open(src2, "w", encoding="utf-8") as f:
+            f.write('fn main(w : World) -> Unit { io_println(w, "win_cas_b") }\n')
+        r1 = run_pionc(pionc, ["run", src1], cas1)
+        assert r1.stdout.strip() == "win_cas_a", r1.stdout
+        r2 = run_pionc(pionc, ["run", src2], cas1)
+        assert r2.stdout.strip() == "win_cas_b", r2.stdout
+        idx_lines = [l.split("\t")[0] for l in open(os.path.join(cas1, "index.tsv"), encoding="utf-8") if l.strip()]
+        assert any(k.startswith("nativebin:") and k.endswith(".exe") for k in idx_lines), f"missing .exe nativebin key: {idx_lines}"
+        pr1 = run_pionc(pionc, ["cache", "prune", "--json"], cas1, {"PION_CACHE_MAX_KB": "1"})
+        info1 = json.loads(pr1.stdout)
+        assert info1["ok"] is True and info1["evicted"] >= 2 and info1["failed_evictions"] == 0 and info1["after_bytes"] == 0, info1
+        bin_rem = [f for f in os.listdir(os.path.join(cas1, "bin")) if f.endswith(".exe")]
+        assert len(bin_rem) == 0, f"Windows quota eviction left .exe files: {bin_rem}"
+
+        # 2. 30% binary sub-quota protects older reusable obj/
+        cas2 = os.path.join(tmp, "cas2")
+        os.makedirs(os.path.join(cas2, "obj"), exist_ok=True)
+        os.makedirs(os.path.join(cas2, "bin"), exist_ok=True)
+        obj_p = os.path.join(cas2, "obj", "win_obj_1.o")
+        b1_p = os.path.join(cas2, "bin", "win_bin_1.exe")
+        b2_p = os.path.join(cas2, "bin", "win_bin_2.exe")
+        for p, sz in [(obj_p, 30 * 1024), (b1_p, 20 * 1024), (b2_p, 20 * 1024)]:
+            with open(p, "wb") as f:
+                f.write(b"W" * sz)
+        with open(os.path.join(cas2, "index.tsv"), "w", encoding="utf-8") as f:
+            f.write(f"win_obj_1\t{30*1024}\t100\n")
+            f.write(f"nativebin:win_bin_1.exe\t{20*1024}\t200\n")
+            f.write(f"nativebin:win_bin_2.exe\t{20*1024}\t300\n")
+        pr2 = run_pionc(pionc, ["cache", "prune", "--json"], cas2, {"PION_CACHE_MAX_KB": "100"})
+        info2 = json.loads(pr2.stdout)
+        assert info2["ok"] is True and info2["evicted"] == 1 and info2["failed_evictions"] == 0, info2
+        assert os.path.isfile(obj_p), "reusable obj evicted under 30% binary sub-quota"
+        assert not os.path.exists(b1_p), "oldest binary not evicted"
+        assert os.path.isfile(b2_p), "newer binary within 24% watermark evicted"
+
+        # 3. Orphan sweep + active peer pin lock + junction root + reparse boundary safety
+        cas3_real = os.path.join(tmp, "cas3_real")
+        cas3_junc = os.path.join(tmp, "cas3_junc")
+        ext_dir = os.path.join(tmp, "ext_target")
+        os.makedirs(os.path.join(cas3_real, "obj"), exist_ok=True)
+        os.makedirs(os.path.join(cas3_real, "pins"), exist_ok=True)
+        os.makedirs(ext_dir, exist_ok=True)
+        ext_file = os.path.join(ext_dir, "keep.bin")
+        with open(ext_file, "wb") as f:
+            f.write(b"E" * 524288)
+        create_junction(cas3_junc, cas3_real)
+        create_junction(os.path.join(cas3_real, "obj", "ext_reparse"), ext_dir)
+
+        old_t = time.time() - 7200
+        orphan_p = os.path.join(cas3_real, "obj", "win_stale_orphan.o")
+        with open(orphan_p, "wb") as f:
+            f.write(b"X" * 2048)
+        os.utime(orphan_p, (old_t, old_t))
+
+        tmp_p = os.path.join(cas3_real, "obj", "active.o.tmp.1234.1")
+        with open(tmp_p, "wb") as f:
+            f.write(b"T" * 1024)
+        os.utime(tmp_p, (old_t, old_t))
+
+        peer_key = "win_peer_pinned"
+        peer_obj = os.path.join(cas3_real, "obj", peer_key + ".o")
+        with open(peer_obj, "wb") as f:
+            f.write(b"P" * 2048)
+        os.utime(peer_obj, (old_t, old_t))
+        with open(os.path.join(cas3_real, "pins", "peer.pin"), "w", encoding="utf-8") as f:
+            f.write(peer_key + "\n")
+        lk_tok = acquire_win_exclusive_lock(os.path.join(cas3_real, "pins", "peer.pin.lock"))
+        try:
+            pr3 = run_pionc(pionc, ["cache", "prune", "--json"], cas3_junc)
+            info3 = json.loads(pr3.stdout)
+            assert info3["ok"] is True and info3["orphans_removed"] >= 1, info3
+            assert not os.path.exists(orphan_p), "stale orphan survived prune through junction root"
+            assert os.path.isfile(tmp_p), "active .tmp. file was prematurely swept"
+            assert os.path.isfile(peer_obj), "active peer-pinned .o was swept on Windows"
+            assert os.path.isfile(ext_file), "reparse junction external file was touched!"
+            st3 = run_pionc(pionc, ["cache", "stats", "--json"], cas3_junc)
+            st_info = json.loads(st3.stdout)
+            assert st_info["obj"]["bytes"] < 262144, f"cache stats followed reparse junction: {st_info}"
+        finally:
+            release_win_lock(lk_tok)
+
+        print("[PASS] Windows CAS E2E (eviction, 30% sub-quota, peer pin, junction root, reparse boundary)")
+    finally:
+        # Remove junctions before rmtree so external dirs are untouched cleanly
+        for j in (
+            os.path.join(tmp, "cas3_real", "obj", "ext_reparse"),
+            os.path.join(tmp, "cas3_junc"),
+        ):
+            if os.path.exists(j):
+                try:
+                    os.rmdir(j)
+                except OSError:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

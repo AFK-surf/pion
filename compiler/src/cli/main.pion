@@ -1815,17 +1815,11 @@ extern "C" fn c_cli_setenv(name : Ptr, value : Ptr) -> Int = "pion_cli_setenv"
 
 extern "C" fn c_cli_unsetenv(name : Ptr) -> Int = "pion_cli_unsetenv"
 
-extern "C" fn c_cli_stage_lock_acquire(stage_dir : Ptr) -> Int = "pion_cli_stage_lock_acquire"
-
-extern "C" fn c_cli_stage_lock_release(stage_dir : Ptr) -> Unit = "pion_cli_stage_lock_release"
-
 extern "C" fn c_cli_cas_list_bucket_nofollow(cache_dir : Ptr, bucket : Ptr) -> Ptr = "pion_cli_cas_list_bucket_nofollow"
 
 extern "C" fn c_cli_cas_unlink_in_bucket_nofollow(cache_dir : Ptr, bucket : Ptr, name : Ptr) -> Int = "pion_cli_cas_unlink_in_bucket_nofollow"
 
 extern "C" fn c_cli_cas_unlink_regular_if_old(cache_dir : Ptr, bucket : Ptr, name : Ptr, now_ms : Int64, grace_ms : Int64) -> Int64 = "pion_cli_cas_unlink_regular_if_old"
-
-extern "C" fn c_cli_cas_sweep_stage_dir(cache_dir : Ptr, bucket : Ptr, name : Ptr, now_ms : Int64, grace_ms : Int64) -> Int64 = "pion_cli_cas_sweep_stage_dir"
 
 extern "C" fn c_cli_cas_dir_stats_nofollow(dir : Ptr) -> Ptr = "pion_cli_cas_dir_stats_nofollow"
 
@@ -1869,6 +1863,8 @@ fn drv_cas_safe_stem(name : String) -> String {
 }
 
 ///|
+/// Decodes the length-prefixed (`<byte_len>:<raw_name>\n`) listing returned by
+/// `pion_cli_cas_list_bucket_nofollow`, preserving filenames with newlines.
 fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[String] {
   let c = cache_dir
   let b = bucket
@@ -1878,10 +1874,41 @@ fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[St
   }
   let txt = cstr_to_str(ptr)
   ptr_free(ptr)
-  if txt.length() == 0 {
-    return []
+  let out : Array[String] = []
+  let n = txt.length()
+  let mut i = 0
+  while i < n {
+    let mut len = 0
+    let mut has_dig = false
+    let mut overflow = false
+    while i < n {
+      let ch = str_code_at(txt, i)
+      if ch >= 48 && ch <= 57 {
+        has_dig = true
+        if len > 100000000 {
+          overflow = true
+        } else {
+          len = len * 10 + (ch - 48)
+        }
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if overflow || !has_dig || i >= n || str_code_at(txt, i) != 58 {
+      break
+    }
+    i = i + 1
+    if len < 0 || len > n - i {
+      break
+    }
+    out.push(slice_str(txt, i, i + len))
+    i = i + len
+    if i < n && str_code_at(txt, i) == 10 {
+      i = i + 1
+    }
   }
-  drv_split_lines(txt)
+  out
 }
 
 ///|
@@ -3818,7 +3845,12 @@ fn drv_cas_mark_live_entry(live : Map[String, Bool], ek : String) -> Unit {
 }
 
 ///|
+/// Retains index rows whose deletion partially or fully failed, recomputing
+/// each retained row's byte count from its remaining on-disk files so
+/// subsequent `after_bytes` and quota decisions reflect actual disk state.
 fn drv_cas_retain_failed_evictions(
+  world : World,
+  cache_dir : String,
   orig_entries : Array[CasEntry],
   kept : Array[CasEntry],
   failed_keys : Array[String],
@@ -3841,13 +3873,53 @@ fn drv_cas_retain_failed_evictions(
   }
   i = 0
   while i < orig_entries.length() {
-    if want.contains(orig_entries[i].key) {
-      out.push(orig_entries[i])
-      want.remove(orig_entries[i].key)
+    let e = orig_entries[i]
+    if want.contains(e.key) {
+      let rem_bytes = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+      out.push(CasEntry::{ key: e.key, bytes: rem_bytes, last_access_ms: e.last_access_ms })
+      want.remove(e.key)
     }
     i = i + 1
   }
   out
+}
+
+///|
+/// Allowlist of finished CAS artifact filenames eligible for orphan sweeping.
+/// Active in-progress temp files (`.tmp.`, `.s.<stamp>`, `.ssa.<stamp>`),
+/// lock files (`.lock`), dotfiles, and staging directories are NEVER eligible.
+fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
+  if name.length() == 0 || name == "." || name == ".." {
+    return false
+  }
+  if drv_starts_with(name, ".") ||
+    drv_ends_with(name, ".lock") ||
+    name.contains(".tmp.") ||
+    name.contains(".s.") ||
+    name.contains(".ssa.") {
+    return false
+  }
+  if bucket == "sig" {
+    return drv_ends_with(name, ".pionsig") || drv_ends_with(name, ".pionstub")
+  }
+  if bucket == "ssa" {
+    return drv_ends_with(name, ".ssa") || drv_ends_with(name, ".syms")
+  }
+  if bucket == "obj" {
+    return drv_ends_with(name, ".o") ||
+      drv_ends_with(name, ".d") ||
+      drv_ends_with(name, ".a") ||
+      drv_ends_with(name, ".res") ||
+      drv_ends_with(name, ".deps")
+  }
+  if bucket == "usig" {
+    return drv_ends_with(name, ".sig") || drv_ends_with(name, ".stub")
+  }
+  if bucket == "rt" {
+    return drv_ends_with(name, ".a")
+  }
+  // bin, testbin, testmeta, benchbin: finished executables/sidecars (already filtered above).
+  true
 }
 
 ///|
@@ -3858,20 +3930,14 @@ struct DrvCasSweepStats {
 
 ///|
 /// Two-phase self-healing orphan sweeper across all 9 CAS artifact buckets:
-/// - Phase 1 (outside `index.tsv.lock`): enumerates each bucket via dirfd-bound
-///   `O_DIRECTORY | O_NOFOLLOW` to find candidate unindexed regular files older
-///   than `grace_ms` (relative to the initial `(kept, protected)` snapshot) and
-///   candidate `.pion_ld.*` / `cstub_stage*` staging directories.
-/// - Phase 2a (staging dirs): reaps each candidate via dirfd-bound
-///   `c_cli_cas_sweep_stage_dir`, which probes `<dir>/.lock` non-blockingly and
-///   NEVER touches a live linker/C-compiler stage regardless of age; counts
-///   deleted regular-file bytes inside swept staging trees.
-/// - Phase 2b (regular files): ONLY when candidates exist, acquires
-///   `index.tsv.lock` in bounded 64-entry batches, re-reads fresh `index.tsv`
-///   and active peer pins, and deletes only still-unindexed, still-unpinned,
-///   still-old regular files via dirfd-bound `unlinkat`. This strictly
-///   linearizes orphan sweeping with concurrent `drv_cas_pin_and_verify` and
-///   never follows symlinks.
+/// - Phase 1 (outside `index.tsv.lock`): enumerates each bucket via handle/dirfd-bound
+///   no-follow listing to find unindexed finished regular-file artifacts older than
+///   `grace_ms` (relative to the initial `(kept, protected)` snapshot). Never touches
+///   active temp files (`.tmp.*`, `.s.*`, `.ssa.*`), lock files, symlinks, or dirs.
+/// - Phase 2 (regular files): ONLY when candidates exist, acquires `index.tsv.lock`
+///   in bounded 64-entry batches, freshly re-reads `index.tsv` and active peer pins
+///   on every batch, and deletes only still-unindexed, still-unpinned, still-old
+///   regular files via handle/dirfd-bound unlink.
 fn drv_cas_sweep_orphans(
   world : World,
   cache_dir : String,
@@ -3906,7 +3972,6 @@ fn drv_cas_sweep_orphans(
     drv_cas_mark_live_entry(live, protected[i])
     i = i + 1
   }
-  let tmp_grace_ms = if grace_ms > 3600000L { grace_ms } else { 3600000L }
   let buckets : Array[String] = [
     "sig",
     "ssa",
@@ -3920,9 +3985,6 @@ fn drv_cas_sweep_orphans(
   ]
   let cand_file_buckets : Array[String] = []
   let cand_file_names : Array[String] = []
-  let cand_file_graces : Array[Int64] = []
-  let cand_dir_buckets : Array[String] = []
-  let cand_dir_names : Array[String] = []
   let mut bi = 0
   while bi < buckets.length() {
     let bucket = buckets[bi]
@@ -3931,32 +3993,14 @@ fn drv_cas_sweep_orphans(
     let mut ei = 0
     while ei < entries.length() {
       let name = entries[ei]
-      if name.length() > 0 && name != "." && name != ".." && !drv_starts_with(name, ".last_") {
-        let is_stage_lock = drv_ends_with(name, ".lock") &&
-          (drv_starts_with(name, ".pion_ld.") ||
-            drv_starts_with(name, "cstub_stage"))
-        if !is_stage_lock {
-          let fp = bdir + "/" + name
-          let kind = drv_lstat_kind(fp)
-          if kind == 1 {
-            if !live.contains(bucket + "/" + name) {
-              let eff_grace = if name.contains(".tmp.") {
-                tmp_grace_ms
-              } else {
-                grace_ms
-              }
-              let mt = fs_mtime_ms(world, fp)
-              if mt > 0L && now_ms - mt >= eff_grace {
-                cand_file_buckets.push(bucket)
-                cand_file_names.push(name)
-                cand_file_graces.push(eff_grace)
-              }
-            }
-          } else if kind == 2 &&
-          (drv_starts_with(name, ".pion_ld.") ||
-            drv_starts_with(name, "cstub_stage")) {
-            cand_dir_buckets.push(bucket)
-            cand_dir_names.push(name)
+      if drv_cas_is_sweepable_orphan_name(bucket, name) &&
+        !live.contains(bucket + "/" + name) {
+        let fp = bdir + "/" + name
+        if drv_lstat_kind(fp) == 1 {
+          let mt = fs_mtime_ms(world, fp)
+          if mt > 0L && now_ms - mt >= grace_ms {
+            cand_file_buckets.push(bucket)
+            cand_file_names.push(name)
           }
         }
       }
@@ -3966,33 +4010,9 @@ fn drv_cas_sweep_orphans(
   }
   let mut removed_files = 0
   let mut removed_bytes = 0L
-  // Phase 2a: sweep abandoned staging directories via sibling owner-lock probe + dirfd tree removal.
-  let mut di = 0
-  while di < cand_dir_buckets.length() {
-    let c_dir = cache_dir
-    let c_b = cand_dir_buckets[di]
-    let c_n = cand_dir_names[di]
-    let sz = c_cli_cas_sweep_stage_dir(
-      drv_cpath(c_dir),
-      drv_cpath(c_b),
-      drv_cpath(c_n),
-      now_ms,
-      grace_ms,
-    )
-    if sz >= 0L {
-      removed_files = removed_files + 1
-      removed_bytes = removed_bytes + sz
-    }
-    di = di + 1
-  }
-  // Phase 2b: re-verify regular-file orphan candidates under `index.tsv.lock` in batches of 64.
-  // Reuse the parsed `index.tsv` live map across consecutive batches whenever `index.tsv`
-  // `(mtime_ms, size)` is unchanged while still refreshing active peer pins each batch.
+  // Phase 2: re-verify regular-file orphan candidates under `index.tsv.lock` in
+  // batches of 64, freshly reading `index.tsv` and active peer pins on every batch.
   let index_path = cache_dir + "/index.tsv"
-  let mut idx_cache_valid = false
-  let mut idx_cache_mt = -1L
-  let mut idx_cache_sz = -1L
-  let mut idx_live : Map[String, Bool] = Map([])
   let mut fi = 0
   while fi < cand_file_buckets.length() {
     let end = if fi + 64 < cand_file_buckets.length() {
@@ -4004,30 +4024,23 @@ fn drv_cas_sweep_orphans(
     if lk < 0L {
       break
     }
-    let cur_mt = fs_mtime_ms(world, index_path)
-    let cur_sz = fs_size(world, index_path)
-    if !idx_cache_valid || cur_mt != idx_cache_mt || cur_sz != idx_cache_sz || cur_mt <= 0L {
-      let fresh_entries = match drv_cas_read_index(world, index_path) {
-        Some(v) => v
-        None => {
-          c_fs_unlock(lk)
-          break
-        }
+    let fresh_entries = match drv_cas_read_index(world, index_path) {
+      Some(v) => v
+      None => {
+        c_fs_unlock(lk)
+        break
       }
-      idx_live = Map([])
-      let mut k = 0
-      while k < fresh_entries.length() {
-        drv_cas_mark_live_entry(idx_live, fresh_entries[k].key)
-        k = k + 1
-      }
-      idx_cache_valid = true
-      idx_cache_mt = cur_mt
-      idx_cache_sz = cur_sz
+    }
+    let idx_live : Map[String, Bool] = Map([])
+    let mut k = 0
+    while k < fresh_entries.length() {
+      drv_cas_mark_live_entry(idx_live, fresh_entries[k].key)
+      k = k + 1
     }
     let fresh_prot : Array[String] = []
     drv_cas_collect_peer_pins(world, cache_dir, "", fresh_prot)
     let peer_live : Map[String, Bool] = Map([])
-    let mut k = 0
+    k = 0
     while k < fresh_prot.length() {
       drv_cas_mark_live_entry(peer_live, fresh_prot[k])
       k = k + 1
@@ -4048,7 +4061,7 @@ fn drv_cas_sweep_orphans(
           drv_cpath(c_b),
           drv_cpath(c_n),
           eff_now,
-          cand_file_graces[j],
+          grace_ms,
         )
         if sz >= 0L {
           removed_files = removed_files + 1
@@ -4192,7 +4205,7 @@ fn drv_cas_record_batch_and_evict_pinned(
     }
     i = i + 1
   }
-  let final_kept = drv_cas_retain_failed_evictions(entries, ev.kept, failed_ev)
+  let final_kept = drv_cas_retain_failed_evictions(world, cache_dir, entries, ev.kept, failed_ev)
   let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
   c_fs_unlock(lk)
   if ev.evicted.length() > failed_ev.length() {
@@ -4337,7 +4350,7 @@ fn drv_cas_post_run_evict(
     }
     i = i + 1
   }
-  let final_kept = drv_cas_retain_failed_evictions(entries, ev.kept, failed_ev)
+  let final_kept = drv_cas_retain_failed_evictions(world, cache_dir, entries, ev.kept, failed_ev)
   let evicted_ok = ev.evicted.length() - failed_ev.length()
   if healed_any || final_kept.length() > 0 || ev.evicted.length() > 0 {
     let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
@@ -8819,14 +8832,7 @@ fn drv_compile_ws_c_sources(
           stage_dir = match
           drv_mktemp_dir_near(world, cache_dir + "/obj/cstub_stage")
           {
-            Ok(d) => {
-              let dl = d
-              if c_cli_stage_lock_acquire(drv_cpath(dl)) != 0 {
-                let _ = drv_clean_cstub_stage_dir(world, d)
-                return Err("cannot lock c_source staging directory " + d)
-              }
-              d
-            }
+            Ok(d) => d
             Err(e) => return Err(e)
           }
         }
@@ -10075,6 +10081,56 @@ fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, St
 }
 
 ///|
+/// Links into a private staging directory and publishes into the CAS `bin/`
+/// bucket atomically under `index.tsv.lock` via `drv_cas_publish_file_pinned`
+/// with `pin_key` pinned and flushed before rename.
+fn drv_link_objects_cas_pinned(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  ld_ver : String,
+  sysroot : String,
+  obj_paths : Array[String],
+  rt_lib : String,
+  opts : DrvLinkOpts,
+  final_bin : String,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  pin_key : String,
+  quiet : Bool,
+) -> Result[String, String] {
+  let out_bin = drv_linked_exe_path(qbe_target, final_bin)
+  let (out_dir, out_base) = drv_split_dir_base(world, out_bin)
+  let stage = match drv_make_out_stage(world, out_dir) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let tmp = stage + "/" + out_base
+  let linked = drv_link_objects_to(
+    world,
+    qbe_target,
+    apple_tools,
+    ld_ver,
+    sysroot,
+    obj_paths,
+    rt_lib,
+    opts,
+    tmp,
+    quiet,
+  )
+  let res : Result[String, String] = match linked {
+    Err(e) => Err(e)
+    Ok(_) =>
+      if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp, out_bin) {
+        Ok(out_bin)
+      } else {
+        Err("failed to pin and publish CAS binary " + out_bin)
+      }
+  }
+  drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
 fn drv_macos_resign_adhoc(
   world : World,
   path : String,
@@ -10518,28 +10574,45 @@ fn drv_link_native_bin_cached(
   let uncached_name = "uncached_" + drv_cas_safe_stem(root_pkg) + "_" + bin_key16
   let default_bin = cache_dir + "/bin/" + uncached_name
   let final_bin = if out_bin_arg != "" { out_bin_arg } else { default_bin }
-  if out_bin_arg != "" {
+  let res : Result[String, String] = if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
+    drv_link_objects(
+      world,
+      qbe_target,
+      apple_tools,
+      ld_ver,
+      sysroot,
+      obj_paths,
+      rt_lib,
+      link_opts,
+      final_bin,
+      false,
+      false,
+    )
   } else {
-    let pre_ukey = "nativebin:" + uncached_name
-    if cas_is_safe_key(pre_ukey) {
-      drv_cas_pin_add(pin, pre_ukey)
-      let _ = drv_cas_pin_flush(world, pin)
+    let out_exe = drv_linked_exe_path(qbe_target, default_bin)
+    let (_, out_bname) = drv_split_dir_base(world, out_exe)
+    let ukey = "nativebin:" + out_bname
+    if !cas_is_safe_key(ukey) {
+      Err("invalid CAS binary key: " + ukey)
+    } else {
+      drv_link_objects_cas_pinned(
+        world,
+        qbe_target,
+        apple_tools,
+        ld_ver,
+        sysroot,
+        obj_paths,
+        rt_lib,
+        link_opts,
+        default_bin,
+        cache_dir,
+        pin,
+        ukey,
+        false,
+      )
     }
   }
-  let res = drv_link_objects(
-    world,
-    qbe_target,
-    apple_tools,
-    ld_ver,
-    sysroot,
-    obj_paths,
-    rt_lib,
-    link_opts,
-    final_bin,
-    out_bin_arg == "",
-    false,
-  )
   let uncached_keep : Array[String] = []
   if out_bin_arg == "" {
     match res {
@@ -10899,11 +10972,6 @@ fn drv_make_out_stage(_world : World, dir : String) -> Result[String, String] {
     let cand = base + c_cli_next_seq().to_string()
     let st = c_fs_mkdir_excl_status(drv_cpath(cand))
     if st == 0 {
-      let c_cand = cand
-      if c_cli_stage_lock_acquire(drv_cpath(c_cand)) != 0 {
-        let _ = c_fs_rmdir(drv_cpath(c_cand))
-        return Err("cannot lock staging directory " + cand)
-      }
       return Ok(cand)
     }
     if st != 1 {
@@ -10920,15 +10988,7 @@ fn drv_make_out_stage(_world : World, dir : String) -> Result[String, String] {
 /// the directory itself, recursively but never through a symlink (`lstat`:
 /// links and files are unlinked, only real directories are descended).
 fn drv_drop_out_stage(world : World, stage : String) -> Result[Unit, String] {
-  let s_lock = stage
-  if c_cli_is_windows() != 0 {
-    c_cli_stage_lock_release(drv_cpath(s_lock))
-  }
-  let removed = drv_remove_tree_nofollow(world, stage)
-  if c_cli_is_windows() == 0 {
-    c_cli_stage_lock_release(drv_cpath(s_lock))
-  }
-  if removed && drv_lstat_kind(stage) == 0 {
+  if drv_remove_tree_nofollow(world, stage) && drv_lstat_kind(stage) == 0 {
     Ok(())
   } else {
     Err("failed to remove staging directory " + stage)
@@ -15697,26 +15757,35 @@ fn drv_build_wasm_targets(
   }
   let wkey = "nativebin:" + wasm_disk_name
   let wpin = if out_bin_arg == "" {
-    let p = drv_cas_pin_open(world, cache_dir)
-    if cas_is_safe_key(wkey) {
-      drv_cas_pin_add(p, wkey)
-      let _ = drv_cas_pin_flush(world, p)
-    }
-    p
+    drv_cas_pin_open(world, cache_dir)
   } else {
     drv_cas_pin_none()
   }
-  if out_bin_arg != "" {
+  let write_res : Result[String, String] = if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
+    drv_write_wasm_out(
+      world,
+      final_wasm,
+      wasm_bytes,
+      wopt_bin,
+      effective_wasm_names,
+      false,
+    )
+  } else if !cas_is_safe_key(wkey) {
+    Err("invalid CAS wasm key: " + wkey)
+  } else {
+    drv_write_wasm_out_cas_pinned(
+      world,
+      final_wasm,
+      wasm_bytes,
+      wopt_bin,
+      effective_wasm_names,
+      cache_dir,
+      wpin,
+      wkey,
+    )
   }
-  match drv_write_wasm_out(
-    world,
-    final_wasm,
-    wasm_bytes,
-    wopt_bin,
-    effective_wasm_names,
-    out_bin_arg == "",
-  ) {
+  match write_res {
     Ok(p) => {
       if prof_mask != 0 && compiled_syms.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, p + ".syms", compiled_syms)
@@ -15726,13 +15795,9 @@ fn drv_build_wasm_targets(
           drv_cas_pin_close(world, wpin)
           return Err("failed to verify published wasm artifact: " + p)
         }
-        if cas_is_safe_key(wkey) {
-          let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
-          drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
-          drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
-        } else {
-          drv_cas_pin_close(world, wpin)
-        }
+        let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
+        drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
+        drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
       }
       Ok(p)
     }
@@ -15743,6 +15808,64 @@ fn drv_build_wasm_targets(
       Err(e)
     }
   }
+}
+
+///|
+/// Writes a single-package Wasm module into a private stage and publishes it
+/// into the CAS `bin/` bucket atomically under `index.tsv.lock` with `pin_key`
+/// pinned and flushed before rename.
+fn drv_write_wasm_out_cas_pinned(
+  world : World,
+  final_wasm : String,
+  wasm_bytes : Bytes,
+  wopt_bin : String,
+  wasm_names : Bool,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  pin_key : String,
+) -> Result[String, String] {
+  let (out_dir, out_base) = drv_split_dir_base(world, final_wasm)
+  let stage = match drv_make_out_stage(world, out_dir) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let tmp_wasm = stage + "/" + out_base
+  let out : Result[String, String] = if wopt_bin == "" {
+    match fs_write_bytes(world, tmp_wasm, wasm_bytes) {
+      Err(e) => Err("failed to write wasm file " + tmp_wasm + ": " + e)
+      Ok(_) =>
+        if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp_wasm, final_wasm) {
+          Ok(final_wasm)
+        } else {
+          Err("failed to pin and publish CAS wasm " + final_wasm)
+        }
+    }
+  } else {
+    match drv_make_out_stage(world, out_dir) {
+      Err(e) => Err(e)
+      Ok(raw_stage) => {
+        let opt = drv_run_wasm_opt(
+          world,
+          raw_stage + "/raw.wasm",
+          tmp_wasm,
+          wasm_bytes,
+          wopt_bin,
+          wasm_names,
+        )
+        let published : Result[String, String] = match opt {
+          Err(e) => Err(e)
+          Ok(_) =>
+            if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp_wasm, final_wasm) {
+              Ok(final_wasm)
+            } else {
+              Err("failed to pin and publish CAS wasm " + final_wasm)
+            }
+        }
+        drv_staged_result(published, drv_drop_out_stage(world, raw_stage))
+      }
+    }
+  }
+  drv_staged_result(out, drv_drop_out_stage(world, stage))
 }
 
 ///|
@@ -20282,28 +20405,17 @@ fn drv_clean_cstub_stage_dir(
   world : World,
   stage_dir : String,
 ) -> Result[Unit, String] {
-  let s_lock = stage_dir
-  if c_cli_is_windows() != 0 {
-    c_cli_stage_lock_release(drv_cpath(s_lock))
-  }
   let entries = fs_list_dir(world, stage_dir)
   let mut i = 0
   while i < entries.length() {
     let full = stage_dir + "/" + entries[i]
     if !fs_remove(world, full) {
-      if c_cli_is_windows() == 0 {
-        c_cli_stage_lock_release(drv_cpath(s_lock))
-      }
       return Err("failed to remove c_source staging dir " + stage_dir)
     }
     i = i + 1
   }
   let dir_local = stage_dir
-  let rc = c_fs_rmdir(drv_cpath(dir_local))
-  if c_cli_is_windows() == 0 {
-    c_cli_stage_lock_release(drv_cpath(s_lock))
-  }
-  if rc != 0 {
+  if c_fs_rmdir(drv_cpath(dir_local)) != 0 {
     return Err("failed to remove c_source staging dir " + stage_dir)
   }
   Ok(())
@@ -20803,14 +20915,7 @@ fn drv_compile_ws_c_sources_parallel(
   }
   let nw_max = if jobs > 0 { jobs } else { drv_default_jobs(world) }
   let stage_dir = match drv_mktemp_dir_near(world, cache_dir + "/obj/cstub_stage") {
-    Ok(d) => {
-      let dl = d
-      if c_cli_stage_lock_acquire(drv_cpath(dl)) != 0 {
-        let _ = drv_clean_cstub_stage_dir(world, d)
-        return Err("cannot lock c_source staging directory " + d)
-      }
-      d
-    }
+    Ok(d) => d
     Err(e) => return Err(e)
   }
   let miss_tmp_paths : Array[String] = []
@@ -30262,7 +30367,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       }
       evi = evi + 1
     }
-    let final_kept = drv_cas_retain_failed_evictions(entries, kept, failed_ev)
+    let final_kept = drv_cas_retain_failed_evictions(world, cache_dir, entries, kept, failed_ev)
     let evicted_ok = ev.evicted.length() - failed_ev.length()
     after_bytes = 0L
     ki = 0
@@ -30292,6 +30397,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       sb.write_string(json_quote(cache_dir))
       sb.write_string(",\"evicted\":")
       sb.write_string(evicted_ok.to_string())
+      sb.write_string(",\"failed_evictions\":")
+      sb.write_string(failed_ev.length().to_string())
       sb.write_string(",\"before_bytes\":")
       sb.write_string(before_bytes.to_string())
       sb.write_string(",\"after_bytes\":")
@@ -30314,6 +30421,11 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       } else {
         ""
       }
+      let fail_note = if failed_ev.length() > 0 {
+        ", " + failed_ev.length().to_string() + " eviction(s) deferred"
+      } else {
+        ""
+      }
       io_println(
         world,
         "pruned " +
@@ -30325,6 +30437,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
         " bytes (limit " +
         max_bytes.to_string() +
         " bytes)" +
+        fail_note +
         orph_note,
       )
     }

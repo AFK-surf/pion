@@ -5,15 +5,18 @@
 #      - `pionc bench` indexes `benchbin:*`, counted by `cache stats`, removed by `clean`
 #      - Single-file Wasm32 build without `-o` indexes `nativebin:<pkg>_<hash>.wasm`
 #      - `pionc check --fix` on a multi-package workspace indexes `sig/` entries
-#   2. `pionc cache prune --json` sweeps stale unindexed orphan files (`mtime < now - 60s`)
-#      across all 9 CAS buckets + stale `.pion_ld.*` / `cstub_stage*` dirs, while preserving:
+#   2. `pionc cache prune --json` sweeps stale unindexed finished-artifact orphan files
+#      (`mtime < now - 60s`) across all 9 CAS buckets (including newline-in-filename orphans),
+#      while strictly preserving:
 #      - fresh unindexed files (`mtime == now`, inside the 60s grace window)
+#      - in-progress temp/stage artifacts (`.tmp.`, `.s.<stamp>`, `.ssa.<stamp>`, `.lock`, dotfiles, dirs)
 #      - symlinks & external symlink targets (never followed or deleted)
 #      - active peer-pinned artifacts (even when unindexed and older than 2 hours)
 #   3. Automatic post-run orphan sweep on normal `pionc build` removes `> 10 min` orphans
 #      while keeping fresh unindexed files untouched.
 #   4. 30% final-binary sub-quota (`bin/` + `testbin/` + `benchbin/`) evicts older binaries
-#      before touching older high-reuse `sig/` / `obj/` artifacts.
+#      before touching older high-reuse `sig/` / `obj/` artifacts, and partial-failed eviction
+#      recomputes remaining disk bytes + reports `failed_evictions`.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -177,6 +180,7 @@ stale_orphans = [
     ("usig", "deadbeef07.sig"),
     ("rt", "pion_rt_prof_orphan08.a"),
     ("benchbin", "orphan_bb_09"),
+    ("bin", "orphan_nl\nline_10"),
 ]
 for b, name in stale_orphans:
     d = os.path.join(cas, b)
@@ -186,50 +190,31 @@ for b, name in stale_orphans:
         f.write(b"X" * 2048)
     os.utime(p, (old_t, old_t))
 
-# Stale crashed staging dirs (one lockless legacy >2h, one with unlocked stale sibling `.lock` >2h)
-stale_dirs = [
+# Non-allowlisted in-progress temp/stage files & directories aged >2h: MUST NEVER be swept!
+protected_non_allowlisted = [
+    os.path.join(cas, "obj", "active_compile.o.tmp.99999.1"),
+    os.path.join(cas, "obj", "active_asm.s.99999.1"),
+    os.path.join(cas, "ssa", "active_ssa.ssa.99999.1"),
+    os.path.join(cas, "obj", ".hidden_dotfile.o"),
+    os.path.join(cas, "obj", "some_key.lock"),
+]
+for pf in protected_non_allowlisted:
+    os.makedirs(os.path.dirname(pf), exist_ok=True)
+    with open(pf, "wb") as f:
+        f.write(b"T" * 512)
+    os.utime(pf, (old_t, old_t))
+
+protected_dirs = [
     os.path.join(cas, "obj", "cstub_stage_99999"),
     os.path.join(cas, "bin", ".pion_ld.99999.1"),
 ]
-for sd in stale_dirs:
+for sd in protected_dirs:
     os.makedirs(sd, exist_ok=True)
-    inner = os.path.join(sd, "junk.tmp")
+    inner = os.path.join(sd, "compiling.o")
     with open(inner, "wb") as f:
-        f.write(b"Y" * 512)
+        f.write(b"L" * 1024)
     os.utime(inner, (old_t, old_t))
     os.utime(sd, (old_t, old_t))
-stale_lk = stale_dirs[1] + ".lock"
-with open(stale_lk, "wb") as f:
-    f.write(b"")
-os.utime(stale_lk, (old_t, old_t))
-os.utime(stale_dirs[1], (old_t, old_t))
-
-# Legacy lockless staging dir aged only 5 min (300s < 1h conservative legacy grace): MUST survive!
-legacy_5m_t = time.time() - 300
-legacy_5m_stage = os.path.join(cas, "obj", "cstub_stage_legacy_5m")
-os.makedirs(legacy_5m_stage, exist_ok=True)
-with open(os.path.join(legacy_5m_stage, "slow.o"), "wb") as f:
-    f.write(b"S" * 512)
-os.utime(legacy_5m_stage, (legacy_5m_t, legacy_5m_t))
-
-# Active `.tmp.` file aged 5 min (300s < 1h conservative tmp grace): MUST survive!
-tmp_5m = os.path.join(cas, "obj", "active_compile.o.tmp.99999.1")
-with open(tmp_5m, "wb") as f:
-    f.write(b"T" * 512)
-os.utime(tmp_5m, (legacy_5m_t, legacy_5m_t))
-
-# Active staging dir older than 2 hours BUT holding sibling owner `.lock`: MUST survive prune!
-live_stage = os.path.join(cas, "obj", "cstub_stage_live_owner")
-os.makedirs(live_stage, exist_ok=True)
-live_stage_obj = os.path.join(live_stage, "compiling.o")
-with open(live_stage_obj, "wb") as f:
-    f.write(b"L" * 1024)
-live_stage_lk_p = live_stage + ".lock"
-live_stage_fd = os.open(live_stage_lk_p, os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(live_stage_fd, fcntl.LOCK_EX)
-os.utime(live_stage_obj, (old_t, old_t))
-os.utime(live_stage_lk_p, (old_t, old_t))
-os.utime(live_stage, (old_t, old_t))
 
 # External directory symlinked into `rt/` and `benchbin/`: `cache stats` MUST NOT follow!
 ext_dir = os.path.join(os.path.dirname(outside), "ext_big_dir")
@@ -271,17 +256,15 @@ try:
     res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
     info = json.loads(res.stdout)
     assert info["ok"] is True, info
-    assert info["orphans_removed"] >= 11, f"expected >=11 orphans removed, got {info}"
-    assert info["orphan_bytes_removed"] >= 9 * 2048 + 2 * 512, f"expected staging bytes included (>=19456), got {info}"
+    assert info["orphans_removed"] >= 10, f"expected >=10 orphans removed, got {info}"
+    assert info["orphan_bytes_removed"] >= 10 * 2048, f"expected 10*2048 orphan bytes removed, got {info}"
+    assert info["failed_evictions"] == 0, info
     for b, name in stale_orphans:
-        assert not os.path.exists(os.path.join(cas, b, name)), f"stale orphan survived: {b}/{name}"
-    for sd in stale_dirs:
-        assert not os.path.exists(sd), f"stale staging dir survived: {sd}"
-    assert not os.path.exists(stale_lk), f"stale sibling stage lock survived: {stale_lk}"
-    assert os.path.isdir(legacy_5m_stage), "legacy lockless staging dir (<1h) was prematurely swept!"
-    assert os.path.isfile(tmp_5m), "active .tmp. file (<1h) was prematurely swept!"
-    assert os.path.isdir(live_stage) and os.path.isfile(live_stage_obj), "active owner-locked staging dir was swept!"
-    assert os.path.isfile(live_stage_lk_p), "active sibling stage lock was removed!"
+        assert not os.path.exists(os.path.join(cas, b, name)), f"stale orphan survived: {b}/{name!r}"
+    for pf in protected_non_allowlisted:
+        assert os.path.isfile(pf), f"non-allowlisted in-progress file was swept: {pf}"
+    for sd in protected_dirs:
+        assert os.path.isdir(sd) and os.path.isfile(os.path.join(sd, "compiling.o")), f"directory was swept: {sd}"
     assert os.path.isfile(fresh_p), "fresh unindexed file was prematurely swept!"
     assert os.path.islink(sym_p), "symlink should not be removed by regular-file sweep"
     assert os.path.isfile(outside) and open(outside).read() == "keep-me\n", "outside symlink target modified!"
@@ -291,8 +274,6 @@ try:
     st_info = json.loads(st_res.stdout)
     assert st_info["bin"]["bytes"] < 524288 and st_info["obj"]["bytes"] < 524288, f"cache stats followed symlinked ext_dir: {st_info}"
 finally:
-    fcntl.flock(live_stage_fd, fcntl.LOCK_UN)
-    os.close(live_stage_fd)
     fcntl.flock(lk_fd, fcntl.LOCK_UN)
     os.close(lk_fd)
 PY
@@ -345,12 +326,56 @@ env["PION_CACHE_DIR"] = cas
 env["PION_CACHE_MAX_KB"] = "100"
 res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
 info = json.loads(res.stdout)
-assert info["ok"] is True and info["evicted"] == 1, f"expected 1 binary evicted, got {info}"
+assert info["ok"] is True and info["evicted"] == 1 and info["failed_evictions"] == 0, f"expected 1 binary evicted, got {info}"
 assert os.path.isfile(obj_p), "older reusable obj was evicted instead of binary!"
 assert not os.path.exists(bin1_p), "oldest binary was not evicted under 30% sub-quota!"
 assert os.path.isfile(bin2_p), "newer binary within 24% watermark should survive!"
 PY
-echo "(4) 30% binary sub-quota protects reusable obj/sig -> OK"
+
+# Partial-failed eviction: when sig+ssa unlink succeeds but obj unlink fails,
+# index.tsv retains the key with recomputed remaining disk bytes and reports failed_evictions=1.
+CAS4_PART="$TMP_DIR/cas4_partial"
+mkdir -p "$CAS4_PART/sig" "$CAS4_PART/ssa" "$CAS4_PART/obj"
+python3 - "$CAS4_PART" "$PIONC" <<'PY'
+import json, os, subprocess, sys
+cas, pionc = sys.argv[1], sys.argv[2]
+k = "partial_evict_key"
+sig_p = os.path.join(cas, "sig", k + ".pionsig")
+ssa_p = os.path.join(cas, "ssa", k + ".ssa")
+obj_p = os.path.join(cas, "obj", k + ".o")
+with open(sig_p, "wb") as f:
+    f.write(b"S" * 2048)
+with open(ssa_p, "wb") as f:
+    f.write(b"A" * 4096)
+is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+if not is_root:
+    with open(obj_p, "wb") as f:
+        f.write(b"O" * 8192)
+    expected_rem = 8192
+    os.chmod(os.path.join(cas, "obj"), 0o555)
+else:
+    os.makedirs(obj_p, exist_ok=True)
+    expected_rem = 0
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write(f"{k}\t14336\t100\n")
+try:
+    env = os.environ.copy()
+    env["PION_CACHE_DIR"] = cas
+    env["PION_CACHE_MAX_KB"] = "1"
+    res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+    info = json.loads(res.stdout)
+    assert info["ok"] is True, info
+    assert info["evicted"] == 0, info
+    assert info["failed_evictions"] == 1, f"expected failed_evictions=1, got {info}"
+    assert info["after_bytes"] == expected_rem, f"expected after_bytes={expected_rem} (recomputed), got {info}"
+    assert not os.path.exists(sig_p) and not os.path.exists(ssa_p), "sig/ssa should have been unlinked"
+    rows = [line.split("\t") for line in open(os.path.join(cas, "index.tsv")) if line.strip()]
+    assert len(rows) == 1 and rows[0][0] == k and int(rows[0][1]) == expected_rem, f"bad retained row: {rows}"
+finally:
+    if not is_root:
+        os.chmod(os.path.join(cas, "obj"), 0o755)
+PY
+echo "(4) 30% binary sub-quota + partial-failed-eviction recomputation -> OK"
 
 # ---------------------------------------------------------------------------
 # 5. Concurrent bench vs aggressive `cache prune`, warm HIT index self-healing,
@@ -516,6 +541,10 @@ python3 - "$CAS_BCONC" "$PIONC" "$TMP_DIR/b_slow.pion" "$BENCH_READY" "$PRUNE_DO
 import json, os, subprocess, sys, time
 cas, pionc, bfile, ready_p, done_p = sys.argv[1:6]
 assert os.path.isfile(os.path.join(cas, "index.tsv")), "index.tsv must exist before synchronized bench+prune"
+bb_dir = os.path.join(cas, "benchbin")
+pre_bins = [f for f in os.listdir(bb_dir) if not f.endswith(".syms") and not f.endswith(".o") and not f.endswith(".s")]
+assert len(pre_bins) == 1, f"expected exactly 1 warmed bench binary before prune, got {pre_bins}"
+expected_bin = pre_bins[0]
 env_b = os.environ.copy()
 env_b["PION_CACHE_DIR"] = cas
 bench_proc = subprocess.Popen(
@@ -532,9 +561,8 @@ env_p["PION_CACHE_MAX_KB"] = "1"
 pr = subprocess.run([pionc, "cache", "prune", "--json"], env=env_p, capture_output=True, text=True, check=True)
 pr_info = json.loads(pr.stdout)
 assert pr_info["ok"] is True, pr_info
-# Assert the actively running bench binary was protected by pin and NOT evicted!
-bb_dir = os.path.join(cas, "benchbin")
-assert any(not f.endswith(".syms") for f in os.listdir(bb_dir)), f"active bench binary was evicted during prune! {os.listdir(bb_dir)}"
+# Assert the exact actively running bench binary was protected by pin and NOT evicted!
+assert os.path.isfile(os.path.join(bb_dir, expected_bin)), f"active bench binary {expected_bin} was evicted during prune! {os.listdir(bb_dir)}"
 open(done_p, "w").write("done")
 out, err = bench_proc.communicate(timeout=30)
 assert bench_proc.returncode == 0, f"bench failed under concurrent prune: rc={bench_proc.returncode} err={err}"
