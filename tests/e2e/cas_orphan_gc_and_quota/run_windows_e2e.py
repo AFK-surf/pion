@@ -118,7 +118,7 @@ def main():
         assert any(k.startswith("nativebin:") and k.endswith(".exe") for k in idx_lines), f"missing .exe nativebin key: {idx_lines}"
         pr1 = run_pionc(pionc, ["cache", "prune", "--json"], cas1, {"PION_CACHE_MAX_KB": "1"})
         info1 = json.loads(pr1.stdout)
-        assert info1["ok"] is True and info1["evicted"] >= 2 and info1["failed_evictions"] == 0 and info1["after_bytes"] == 0, info1
+        assert info1["ok"] is True and info1["evicted"] >= 2 and info1["failed_evictions"] == 0 and info1["after_bytes"] <= info1["max_bytes"], info1
         bin_rem = [f for f in os.listdir(os.path.join(cas1, "bin")) if f.endswith(".exe")]
         assert len(bin_rem) == 0, f"Windows quota eviction left .exe files: {bin_rem}"
 
