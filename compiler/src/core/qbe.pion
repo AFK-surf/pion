@@ -178,6 +178,7 @@ pub struct QbeFnWrapper {
   /// closure env word (still live in the generic that took the value).
   tp_flags : Array[String]
   is_extern_c : Bool
+  is_sret : Bool
 }
 
 ///|
@@ -396,6 +397,10 @@ pub struct QbeGen {
   mut cur_ret_ty : Ty
   mut cur_ret_abi_ty : Ty
   mut cur_fn_void : Bool
+  mut cur_sret_ptr : String
+  mut pending_sret_dst : String
+  mut pending_sret_ty : Option[Ty]
+  mut pending_sret_consumed : Bool
   mut block_term : Bool
   mut boxed_mut_vars : Map[String, Bool]
   mut need_none_const : Bool
@@ -3997,6 +4002,872 @@ fn qbe_emit_cond_normalize_untyped_res(
   let out = qbe_tmp(g)
   qbe_emit(g, out + " =l loadl " + res_slot)
   out
+}
+
+///|
+/// P1D-2: Signature-only sret ABI predicate for concrete small tuples (2..=8)
+/// and concrete non-packed Result[T, E]. Pure function of the function's
+/// signature (zero body analysis) so cross-package `.pionsig`/`.pionstub` and
+/// cold vs warm CAS always agree.
+fn qbe_sret_tuple_elems(ty : Ty) -> Option[Array[Ty]] {
+  match ty {
+    TTuple(elems) =>
+      if elems.length() >= 2 &&
+        elems.length() <= 8 &&
+        !ty_has_unresolved(ty) &&
+        !qbe_ty_has_param(ty) {
+        Some(elems)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_sret_result_tys(g : QbeGen, ty : Ty) -> Option[(Ty, Ty)] {
+  match ty {
+    TResult(ok_ty, err_ty) =>
+      if !ty_has_unresolved(ty) &&
+        !qbe_ty_has_param(ty) &&
+        !qbe_is_packed_result(g, ok_ty, err_ty) {
+        Some((ok_ty, err_ty))
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_ty_is_sret_ret(g : QbeGen, ty : Ty) -> Bool {
+  match qbe_sret_tuple_elems(ty) {
+    Some(_) => true
+    None =>
+      match qbe_sret_result_tys(g, ty) {
+        Some(_) => true
+        None => false
+      }
+  }
+}
+
+///|
+fn qbe_tys_have_param(tys : Array[Ty]) -> Bool {
+  let mut i = 0
+  while i < tys.length() {
+    if qbe_ty_has_param(tys[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_sret_ty_matches(a : Ty, b : Ty) -> Bool {
+  !ty_has_unresolved(a) && !ty_has_unresolved(b) && ty_compat_eq(a, b)
+}
+
+///|
+fn qbe_fn_uses_sret_ret(g : QbeGen, finfo : FnInfo) -> Bool {
+  let fd = finfo.decl
+  if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 {
+    return false
+  }
+  if fd.name == "main" && fd.receiver_type == "" {
+    return false
+  }
+  if qbe_tys_have_param(finfo.param_tys) {
+    return false
+  }
+  qbe_ty_is_sret_ret(g, finfo.ret_ty)
+}
+
+///|
+fn qbe_alloc_raw_stack_buf(g : QbeGen, bytes : Int) -> String {
+  let slot = qbe_tmp(g)
+  g.fn_allocs.write_string(" ")
+  g.fn_allocs.write_string(slot)
+  g.fn_allocs.write_string(" =l alloc8 ")
+  g.fn_allocs.write_string(bytes.to_string())
+  g.fn_allocs.write_string("\n")
+  slot
+}
+
+///|
+fn qbe_alloc_sret_tuple_box(g : QbeGen, elems : Array[Ty]) -> String {
+  let obj_slots : Array[Int] = []
+  let mut i = 0
+  while i < elems.length() {
+    if qbe_is_obj_ty(g, elems[i]) {
+      obj_slots.push(i)
+    }
+    i = i + 1
+  }
+  let sz = elems.length() * 8
+  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, [], [])
+  let alloc_sz = sz + drop_arg.tail_words.length() * 8
+  let obj = qbe_tmp(g)
+  qbe_emit(
+    g,
+    obj +
+    " =l call $pion_alloc_uninit(w " +
+    alloc_sz.to_string() +
+    ", w " +
+    (4 + drop_arg.tag_flags).to_string() +
+    ", l " +
+    drop_arg.drop_val +
+    ")",
+  )
+  qbe_emit_drop_tail_stores(g, obj, sz, drop_arg.tail_words)
+  obj
+}
+
+///|
+fn qbe_box_sret_result(
+  g : QbeGen,
+  sret_buf : String,
+  ok_ty : Ty,
+  err_ty : Ty,
+) -> String {
+  let tag = qbe_tmp(g)
+  let p1 = qbe_tmp(g)
+  let pay = qbe_tmp(g)
+  let is_ok = qbe_tmp(g)
+  let slot = qbe_alloc_slot(g)
+  let l_ok = qbe_lbl(g, "sret_rok")
+  let l_err = qbe_lbl(g, "sret_rerr")
+  let l_end = qbe_lbl(g, "sret_rend")
+  qbe_emit(g, tag + " =l loadl " + sret_buf)
+  qbe_emit(g, p1 + " =l add " + sret_buf + ", 8")
+  qbe_emit(g, pay + " =l loadl " + p1)
+  qbe_emit(g, is_ok + " =w ceql " + tag + ", 0")
+  qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
+  qbe_emit_lbl(g, l_ok)
+  let rok = qbe_emit_result(g, 0, pay, ok_ty, err_ty)
+  qbe_emit(g, "storel " + rok + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_err)
+  let rerr = qbe_emit_result(g, 1, pay, ok_ty, err_ty)
+  qbe_emit(g, "storel " + rerr + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  r
+}
+
+///|
+fn qbe_try_emit_expr_with_sret_dst(
+  g : QbeGen,
+  expr : Expr,
+  expected : Option[Ty],
+  dst_ptr : String,
+  dst_ty : Ty,
+) -> (QbeVal, Bool) {
+  let saved_dst = g.pending_sret_dst
+  let saved_ty = g.pending_sret_ty
+  let saved_hit = g.pending_sret_consumed
+  g.pending_sret_dst = dst_ptr
+  g.pending_sret_ty = Some(dst_ty)
+  g.pending_sret_consumed = false
+  let qv = qbe_emit_expr(g, expr, expected)
+  let hit = g.pending_sret_consumed
+  g.pending_sret_dst = saved_dst
+  g.pending_sret_ty = saved_ty
+  g.pending_sret_consumed = saved_hit
+  (qv, hit)
+}
+
+///|
+fn qbe_emit_store_sret_val(
+  g : QbeGen,
+  v : QbeVal,
+  ret_ty : Ty,
+  sret_ptr : String,
+) -> Unit {
+  let reg = qbe_coerce_val(g, v, ret_ty)
+  match qbe_sret_tuple_elems(ret_ty) {
+    Some(elems) => {
+      let mut i = 0
+      while i < elems.length() {
+        let sp = if i == 0 {
+          reg
+        } else {
+          let p = qbe_tmp(g)
+          qbe_emit(g, p + " =l add " + reg + ", " + (i * 8).to_string())
+          p
+        }
+        let dp = if i == 0 {
+          sret_ptr
+        } else {
+          let p = qbe_tmp(g)
+          qbe_emit(g, p + " =l add " + sret_ptr + ", " + (i * 8).to_string())
+          p
+        }
+        let w = qbe_tmp(g)
+        qbe_emit(g, w + " =l loadl " + sp)
+        if qbe_is_obj_ty(g, elems[i]) {
+          qbe_rc_inc(g, w, elems[i])
+        }
+        qbe_emit(g, "storel " + w + ", " + dp)
+        i = i + 1
+      }
+      qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+      return
+    }
+    None => ()
+  }
+  match qbe_sret_result_tys(g, ret_ty) {
+    Some((ok_ty, err_ty)) => {
+      let tag = qbe_tmp(g)
+      let p1 = qbe_tmp(g)
+      let pay = qbe_tmp(g)
+      let dp1 = qbe_tmp(g)
+      qbe_emit(g, tag + " =l loadl " + reg)
+      qbe_emit(g, p1 + " =l add " + reg + ", 8")
+      qbe_emit(g, pay + " =l loadl " + p1)
+      let ok_obj = qbe_is_obj_ty(g, ok_ty)
+      let err_obj = qbe_is_obj_ty(g, err_ty)
+      if ok_obj && err_obj {
+        qbe_emit(g, "call $pion_rc_inc(l " + pay + ")")
+      } else if ok_obj || err_obj {
+        let is_ok = qbe_tmp(g)
+        let l_inc = qbe_lbl(g, "sret_inc")
+        let l_done = qbe_lbl(g, "sret_inc_d")
+        qbe_emit(g, is_ok + " =w ceql " + tag + ", " + (if ok_obj { "0" } else { "1" }))
+        qbe_emit_term(g, "jnz " + is_ok + ", " + l_inc + ", " + l_done)
+        qbe_emit_lbl(g, l_inc)
+        qbe_emit(g, "call $pion_rc_inc(l " + pay + ")")
+        qbe_emit_term(g, "jmp " + l_done)
+        qbe_emit_lbl(g, l_done)
+      }
+      qbe_emit(g, "storel " + tag + ", " + sret_ptr)
+      qbe_emit(g, dp1 + " =l add " + sret_ptr + ", 8")
+      qbe_emit(g, "storel " + pay + ", " + dp1)
+      qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+    }
+    None => ()
+  }
+}
+
+///|
+fn qbe_emit_store_sret_stmts(
+  g : QbeGen,
+  stmts : Array[Stmt],
+  ret_ty : Ty,
+  sret_ptr : String,
+) -> Unit {
+  let _ = qbe_emit_stmts(g, stmts, Some(ret_ty), false, [], [], sret_ptr, ret_ty)
+}
+
+///|
+fn qbe_emit_store_sret_expr(
+  g : QbeGen,
+  expr : Expr,
+  ret_ty : Ty,
+  sret_ptr : String,
+) -> Unit {
+  if g.block_term {
+    return
+  }
+  match expr {
+    ETuple(elems, _) =>
+      match qbe_sret_tuple_elems(ret_ty) {
+        Some(elem_tys) =>
+          if elems.length() == elem_tys.length() {
+            let guards = qbe_arg_guards_in_order(g, elems)
+            let ev_regs : Array[String] = []
+            let ev_tys : Array[Ty] = []
+            let mut ei = 0
+            while ei < elems.length() {
+              let ev = qbe_emit_expr(g, elems[ei], Some(elem_tys[ei]))
+              if g.block_term {
+                return
+              }
+              ev_regs.push(ev.reg)
+              ev_tys.push(ev.ty)
+              qbe_guard_val(
+                g,
+                guards,
+                QbeArgVal::{ qv: ev, borrowed: false },
+                false,
+                guards.exits[ei],
+              )
+              ei = ei + 1
+            }
+            qbe_release_guards(g, guards)
+            let mut i = 0
+            while i < elems.length() {
+              let coerced = qbe_coerce_val(g, qval(ev_regs[i], ev_tys[i]), elem_tys[i])
+              let dp = if i == 0 {
+                sret_ptr
+              } else {
+                let p = qbe_tmp(g)
+                qbe_emit(g, p + " =l add " + sret_ptr + ", " + (i * 8).to_string())
+                p
+              }
+              qbe_store_heap_slot(g, coerced, dp, elem_tys[i])
+              i = i + 1
+            }
+            return
+          }
+        None => ()
+      }
+    ECall(callee, args, _) => {
+      let mut is_res_ctor = false
+      let mut cname = ""
+      match callee {
+        EIdent(n, _) =>
+          if (n == "Ok" || n == "Err") &&
+            args.length() == 1 &&
+            (qbe_lookup_local(g, n) is None) &&
+            !g.tc.fns.contains(n) &&
+            !g.tc.extern_fns.contains(n) {
+            is_res_ctor = true
+            cname = n
+          }
+        EPath("Result", n, _) =>
+          if (n == "Ok" || n == "Err") && args.length() == 1 {
+            is_res_ctor = true
+            cname = n
+          }
+        _ => ()
+      }
+      if is_res_ctor {
+        match qbe_sret_result_tys(g, ret_ty) {
+          Some((ok_ty, err_ty)) => {
+            let is_ok = cname == "Ok"
+            let arm_ty = if is_ok { ok_ty } else { err_ty }
+            let av = qbe_emit_expr(g, args[0], Some(arm_ty))
+            if g.block_term {
+              return
+            }
+            let coerced = qbe_coerce_val(g, av, arm_ty)
+            let dp1 = qbe_tmp(g)
+            qbe_emit(g, "storel " + (if is_ok { "0" } else { "1" }) + ", " + sret_ptr)
+            qbe_emit(g, dp1 + " =l add " + sret_ptr + ", 8")
+            qbe_store_heap_slot(g, coerced, dp1, arm_ty)
+            return
+          }
+          None => ()
+        }
+      }
+      let (qv, hit) = qbe_try_emit_expr_with_sret_dst(g, expr, Some(ret_ty), sret_ptr, ret_ty)
+      if !hit && !g.block_term {
+        qbe_emit_store_sret_val(g, qv, ret_ty, sret_ptr)
+      }
+      return
+    }
+    EBlock(bs, _) => {
+      qbe_scope_push(g)
+      qbe_emit_store_sret_stmts(g, bs, ret_ty, sret_ptr)
+      qbe_scope_pop(g)
+      return
+    }
+    EIf(cond, then_s, Some(else_e), _) => {
+      let l_then = qbe_lbl(g, "sr_then")
+      let l_else = qbe_lbl(g, "sr_else")
+      let l_end = qbe_lbl(g, "sr_end")
+      if qbe_expr_has_is(cond) {
+        qbe_scope_push(g)
+        qbe_emit_cond_branch_bind(g, cond, l_then, l_else, Some(then_s))
+        qbe_emit_lbl(g, l_then)
+      } else {
+        qbe_emit_cond_branch(g, cond, l_then, l_else)
+        qbe_emit_lbl(g, l_then)
+        qbe_scope_push(g)
+      }
+      g.known_min_len_arrs = Map([])
+      g.block_immut_fields = Map([])
+      qbe_emit_store_sret_stmts(g, then_s, ret_ty, sret_ptr)
+      qbe_scope_pop(g)
+      let then_term = g.block_term
+      if !then_term {
+        qbe_emit_term(g, "jmp " + l_end)
+      }
+      qbe_emit_lbl(g, l_else)
+      g.known_min_len_arrs = Map([])
+      g.block_immut_fields = Map([])
+      qbe_scope_push(g)
+      qbe_emit_store_sret_expr(g, else_e, ret_ty, sret_ptr)
+      qbe_scope_pop(g)
+      let else_term = g.block_term
+      if !else_term {
+        qbe_emit_term(g, "jmp " + l_end)
+      }
+      if then_term && else_term {
+        g.known_min_len_arrs = Map([])
+        g.block_term = true
+      } else {
+        qbe_emit_lbl(g, l_end)
+        g.known_min_len_arrs = Map([])
+        g.block_immut_fields = Map([])
+      }
+      return
+    }
+    EMatch(scrut, arms, sp) => {
+      let mut all_guardless = arms.length() > 0
+      let mut gi = 0
+      while gi < arms.length() {
+        match arms[gi].guard_expr {
+          Some(_) => all_guardless = false
+          None => ()
+        }
+        gi = gi + 1
+      }
+      if all_guardless {
+        match qbe_match_2arm_opt_res(arms) {
+          Some((want_kind, ok_idx, err_idx, ok_bind, err_bind)) =>
+            match qbe_try_emit_opt_res_scalarized(g, scrut, want_kind, false) {
+              Some(sc) => {
+                if g.block_term {
+                  return
+                }
+                let (ok_ty, err_ty) = match sc.ret_ty {
+                  TOption(inner) => (inner, TUnit)
+                  TResult(ot, et) => (ot, et)
+                  _ => (TUnit, TUnit)
+                }
+                let tag_w = qbe_tmp(g)
+                let l_ok = qbe_lbl(g, "srm_ok")
+                let l_err = qbe_lbl(g, "srm_err")
+                let l_end = qbe_lbl(g, "srm_end")
+                qbe_emit(g, tag_w + " =w loadw " + sc.tag_slot)
+                qbe_emit_term(g, "jnz " + tag_w + ", " + l_ok + ", " + l_err)
+                qbe_emit_lbl(g, l_ok)
+                g.known_min_len_arrs = Map([])
+                g.block_immut_fields = Map([])
+                qbe_scope_push(g)
+                if ok_bind != "" && ok_bind != "_" {
+                  let pv = qbe_load_heap_slot(g, sc.val_slot, ok_ty)
+                  let loc = qbe_define_local(g, ok_bind, ok_ty, true)
+                  qbe_store_local_slot(g, pv, loc.slot, ok_ty)
+                } else if qbe_is_obj_ty(g, ok_ty) {
+                  let pv = qbe_load_heap_slot(g, sc.val_slot, ok_ty)
+                  qbe_rc_dec(g, pv, ok_ty)
+                }
+                qbe_emit_store_sret_expr(g, arms[ok_idx].body, ret_ty, sret_ptr)
+                qbe_scope_pop(g)
+                let ok_term = g.block_term
+                if !ok_term {
+                  qbe_emit_term(g, "jmp " + l_end)
+                }
+                qbe_emit_lbl(g, l_err)
+                g.known_min_len_arrs = Map([])
+                g.block_immut_fields = Map([])
+                qbe_scope_push(g)
+                if err_bind != "" && err_bind != "_" {
+                  let ev = qbe_load_heap_slot(g, sc.err_slot, err_ty)
+                  let loc = qbe_define_local(g, err_bind, err_ty, true)
+                  qbe_store_local_slot(g, ev, loc.slot, err_ty)
+                } else if want_kind == 2 && qbe_is_obj_ty(g, err_ty) {
+                  let ev = qbe_load_heap_slot(g, sc.err_slot, err_ty)
+                  qbe_rc_dec(g, ev, err_ty)
+                }
+                qbe_emit_store_sret_expr(g, arms[err_idx].body, ret_ty, sret_ptr)
+                qbe_scope_pop(g)
+                let err_term = g.block_term
+                if !err_term {
+                  qbe_emit_term(g, "jmp " + l_end)
+                }
+                if ok_term && err_term {
+                  g.known_min_len_arrs = Map([])
+                  g.block_term = true
+                } else {
+                  qbe_emit_lbl(g, l_end)
+                  g.known_min_len_arrs = Map([])
+                  g.block_immut_fields = Map([])
+                }
+                return
+              }
+              None => ()
+            }
+          None => ()
+        }
+        let mut scrut_slot = ""
+        let mut scrut_ty = TUnit
+        let mut scrut_owner_slot = ""
+        let mut scrut_owner_name = ""
+        match scrut {
+          EIdent(sname, _) =>
+            match qbe_lookup_local(g, sname) {
+              Some(sloc) =>
+                match qbe_resolve_match_scrut_borrow_owner(g, sloc, sname, arms, [], 0) {
+                  Some((os, on)) => {
+                    scrut_slot = sloc.slot
+                    scrut_ty = sloc.ty
+                    scrut_owner_slot = os
+                    scrut_owner_name = on
+                  }
+                  None => ()
+                }
+              None => ()
+            }
+          _ => ()
+        }
+        qbe_scope_push(g)
+        if scrut_slot == "" {
+          let sv = qbe_emit_expr(g, scrut, None)
+          if g.block_term {
+            let _ = g.scopes.pop()
+            return
+          }
+          let scrut_loc = qbe_define_local(g, "__sr_match_scrut", sv.ty, true)
+          qbe_store_local_slot(g, sv.reg, scrut_loc.slot, sv.ty)
+          scrut_slot = scrut_loc.slot
+          scrut_ty = sv.ty
+          scrut_owner_slot = scrut_loc.slot
+          scrut_owner_name = "__sr_match_scrut"
+        }
+        qbe_scope_pin_slot(g, scrut_owner_slot)
+        let l_end = qbe_lbl(g, "sr_mend")
+        let pre_kml = qbe_clone_int_map(g.known_min_len_arrs)
+        let mut all_term = true
+        let mut ai = 0
+        while ai < arms.length() {
+          let arm = arms[ai]
+          let l_next = qbe_lbl(g, "sr_mnext")
+          g.known_min_len_arrs = qbe_clone_int_map(pre_kml)
+          let cur_sv = qbe_load_local_slot(g, scrut_slot, scrut_ty)
+          qbe_emit_pat_test(g, arm.pat, cur_sv, scrut_ty, l_next)
+          qbe_scope_push(g)
+          let bind_sv = qbe_load_local_slot(g, scrut_slot, scrut_ty)
+          qbe_emit_pat_bind_borrowed(g, arm.pat, bind_sv, scrut_ty, scrut_owner_slot, scrut_owner_name)
+          let arm_dp_pinned : Array[String] = []
+          qbe_pin_top_scope_for_arm(g, None, arm.body, arm_dp_pinned)
+          qbe_emit_store_sret_expr(g, arm.body, ret_ty, sret_ptr)
+          qbe_unpin_slot_list(g, arm_dp_pinned)
+          qbe_scope_pop(g)
+          if !g.block_term {
+            all_term = false
+            qbe_emit_term(g, "jmp " + l_end)
+          }
+          qbe_emit_lbl(g, l_next)
+          ai = ai + 1
+        }
+        qbe_emit_non_exhaustive_trap(g, sp)
+        if all_term {
+          g.known_min_len_arrs = Map([])
+          qbe_scope_pop_meta_only(g)
+          g.block_term = true
+        } else {
+          qbe_emit_lbl(g, l_end)
+          g.known_min_len_arrs = Map([])
+          g.block_immut_fields = Map([])
+          qbe_scope_pop(g)
+        }
+        return
+      }
+    }
+    EMethodCall(_, _, _, _) => {
+      let (qv, hit) = qbe_try_emit_expr_with_sret_dst(g, expr, Some(ret_ty), sret_ptr, ret_ty)
+      if !hit && !g.block_term {
+        qbe_emit_store_sret_val(g, qv, ret_ty, sret_ptr)
+      }
+      return
+    }
+    _ => ()
+  }
+  let ev = qbe_emit_expr(g, expr, Some(ret_ty))
+  if !g.block_term {
+    qbe_emit_store_sret_val(g, ev, ret_ty, sret_ptr)
+  }
+}
+
+///|
+fn qbe_expr_is_direct_sret_res_call(g : QbeGen, expr : Expr) -> Option[Ty] {
+  match expr {
+    ECall(EIdent(name, _), _, sp) => {
+      if !qbe_call_is_nonlocal(g, sp) {
+        if g.inline_closures.contains(name) {
+          return None
+        }
+        match qbe_lookup_local(g, name) {
+          Some(_) => return None
+          None => ()
+        }
+      }
+      if g.mono_pkg != "" {
+        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+          Some(ipkg) => {
+            if ipkg.tc.consts.contains(name) {
+              return None
+            }
+            match ipkg.tc.fns.get(name) {
+              Some(fi) => {
+                if !fi.decl.is_pub && !qbe_pkg_exports_internals(g, ipkg.name) {
+                  return None
+                }
+                let qfi = qualify_fn_info(ipkg, fi)
+                if qbe_fn_uses_sret_ret(g, qfi) {
+                  match qbe_sret_result_tys(g, qfi.ret_ty) {
+                    Some(_) => return Some(qfi.ret_ty)
+                    None => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+        return None
+      }
+      if g.tc.consts.contains(name) {
+        return None
+      }
+      match g.tc.fns.get(name) {
+        Some(fi) =>
+          if qbe_fn_uses_sret_ret(g, fi) {
+            match qbe_sret_result_tys(g, fi.ret_ty) {
+              Some(_) => Some(fi.ret_ty)
+              None => None
+            }
+          } else {
+            None
+          }
+        None => None
+      }
+    }
+    ECall(EPath(qual, mem, _), _, _) => {
+      let mut target_finfo : Option[FnInfo] = None
+      let mut target_pkg = ""
+      if has_qual_sep(qual) {
+        let qp = split_qual_name(qual)
+        match qbe_resolve_pkg_in_scope(g, qp.prefix) {
+          Some(ipkg) =>
+            match ipkg.tc.methods.get(qp.name + "::" + mem) {
+              Some(mi) => {
+                target_finfo = Some(qualify_fn_info(ipkg, mi))
+                target_pkg = ipkg.name
+              }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      match target_finfo {
+        None =>
+          match qbe_resolve_pkg_in_scope(g, qual) {
+            Some(ipkg) =>
+              match ipkg.tc.fns.get(mem) {
+                Some(fi) => {
+                  target_finfo = Some(qualify_fn_info(ipkg, fi))
+                  target_pkg = ipkg.name
+                }
+                None => ()
+              }
+            None => ()
+          }
+        Some(_) => ()
+      }
+      match target_finfo {
+        None =>
+          if g.mono_pkg != "" {
+            match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+              Some(ipkg) =>
+                match ipkg.tc.methods.get(qual + "::" + mem) {
+                  Some(mi) => {
+                    target_finfo = Some(qualify_fn_info(ipkg, mi))
+                    target_pkg = ipkg.name
+                  }
+                  None => ()
+                }
+              None => ()
+            }
+          }
+        Some(_) => ()
+      }
+      match target_finfo {
+        None =>
+          match qbe_lookup_method_info_with_pkg(g, qual, mem) {
+            Some((minfo, mpkg)) => {
+              target_finfo = Some(minfo)
+              target_pkg = mpkg
+            }
+            None => ()
+          }
+        Some(_) => ()
+      }
+      match target_finfo {
+        Some(fi) => {
+          let norm_pkg = qbe_norm_mono_pkg(g, target_pkg)
+          if norm_pkg != "" && !fi.decl.is_pub && !qbe_pkg_exports_internals(g, norm_pkg) {
+            return None
+          }
+          if qbe_fn_uses_sret_ret(g, fi) {
+            match qbe_sret_result_tys(g, fi.ret_ty) {
+              Some(_) => Some(fi.ret_ty)
+              None => None
+            }
+          } else {
+            None
+          }
+        }
+        None => None
+      }
+    }
+    EMethodCall(recv, method_name, _, sp) => {
+      if qbe_has_expected_trait(g, sp) {
+        return None
+      }
+      match qbe_probe_expr_ty(g, recv) {
+        Some(TStruct(sname, _)) | Some(TEnum(sname, _)) =>
+          match qbe_lookup_method_info_with_pkg(g, sname, method_name) {
+            Some((minfo, _)) =>
+              if qbe_fn_uses_sret_ret(g, minfo) {
+                match qbe_sret_result_tys(g, minfo.ret_ty) {
+                  Some(_) => Some(minfo.ret_ty)
+                  None => None
+                }
+              } else {
+                None
+              }
+            None => None
+          }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn qbe_emit_finfo_direct_call_core(
+  g : QbeGen,
+  target_sym : String,
+  finfo : FnInfo,
+  subst : Map[String, Ty],
+  arg_vals : Array[String],
+  arg_tys : Array[Ty],
+  arg_borrowed : Array[Bool],
+  wbs : Array[QbeMutWb],
+  sret_dst : String,
+  sret_ty : Option[Ty],
+) -> QbeVal {
+  let call_args : Array[String] = []
+  let call_abis : Array[String] = []
+  let mut j = 0
+  while j < arg_vals.length() {
+    let decl_pty = if j < finfo.param_tys.length() {
+      finfo.param_tys[j]
+    } else {
+      arg_tys[j]
+    }
+    if qbe_param_is_mut(finfo.decl.params, j) {
+      call_args.push(arg_vals[j])
+      call_abis.push("l")
+    } else {
+      call_args.push(qbe_coerce_val(g, qval(arg_vals[j], arg_tys[j]), decl_pty))
+      call_abis.push(qbe_abi_ty(decl_pty))
+    }
+    j = j + 1
+  }
+  if qbe_fn_uses_sret_ret(g, finfo) {
+    let use_caller_dst = sret_dst != "" && (match sret_ty {
+      Some(st) => qbe_sret_ty_matches(finfo.ret_ty, st)
+      None => false
+    })
+    let mut dst_buf = ""
+    let mut box_res_tys : Option[(Ty, Ty)] = None
+    if use_caller_dst {
+      dst_buf = sret_dst
+    } else {
+      match qbe_sret_tuple_elems(finfo.ret_ty) {
+        Some(elems) => dst_buf = qbe_alloc_sret_tuple_box(g, elems)
+        None =>
+          match qbe_sret_result_tys(g, finfo.ret_ty) {
+            Some((ok_ty, err_ty)) => {
+              dst_buf = qbe_alloc_raw_stack_buf(g, 16)
+              box_res_tys = Some((ok_ty, err_ty))
+            }
+            None => ()
+          }
+      }
+    }
+    let sb = StringBuilder()
+    sb.write_string("call ")
+    sb.write_string(target_sym)
+    sb.write_string("(l ")
+    sb.write_string(dst_buf)
+    j = 0
+    while j < call_args.length() {
+      sb.write_string(", ")
+      sb.write_string(call_abis[j])
+      sb.write_string(" ")
+      sb.write_string(call_args[j])
+      j = j + 1
+    }
+    sb.write_string(")")
+    qbe_emit(g, sb.to_string())
+    g.block_immut_fields = Map([])
+    j = 0
+    while j < arg_vals.length() {
+      if !arg_borrowed[j] {
+        qbe_rc_dec(g, arg_vals[j], arg_tys[j])
+      }
+      j = j + 1
+    }
+    qbe_emit_mut_writebacks(g, wbs)
+    if use_caller_dst {
+      g.pending_sret_consumed = true
+      return qval(dst_buf, finfo.ret_ty)
+    }
+    match box_res_tys {
+      Some((ok_ty, err_ty)) => {
+        let boxed = qbe_box_sret_result(g, dst_buf, ok_ty, err_ty)
+        return qval(boxed, finfo.ret_ty)
+      }
+      None => return qval(dst_buf, finfo.ret_ty)
+    }
+  }
+  let ret_abi = qbe_abi_ty(finfo.ret_ty)
+  let res = qbe_tmp(g)
+  let sb = StringBuilder()
+  sb.write_string(res)
+  sb.write_string(" =")
+  sb.write_string(ret_abi)
+  sb.write_string(" call ")
+  sb.write_string(target_sym)
+  sb.write_string("(")
+  j = 0
+  while j < call_args.length() {
+    if j > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(call_abis[j])
+    sb.write_string(" ")
+    sb.write_string(call_args[j])
+    j = j + 1
+  }
+  let mut tpi = 0
+  while tpi < finfo.decl.type_params.length() {
+    if call_args.length() > 0 || tpi > 0 {
+      sb.write_string(", ")
+    }
+    let tp_ty = match subst.get(finfo.decl.type_params[tpi]) {
+      Some(t) => t
+      None => TError
+    }
+    sb.write_string("l ")
+    sb.write_string(qbe_is_obj_flag(g, tp_ty))
+    tpi = tpi + 1
+  }
+  sb.write_string(")")
+  qbe_emit(g, sb.to_string())
+  g.block_immut_fields = Map([])
+  j = 0
+  while j < arg_vals.length() {
+    if !arg_borrowed[j] {
+      qbe_rc_dec(g, arg_vals[j], arg_tys[j])
+    }
+    j = j + 1
+  }
+  qbe_emit_mut_writebacks(g, wbs)
+  let concrete_ret = subst_ty(finfo.ret_ty, subst)
+  let final_res = qbe_coerce_val(g, qval(res, finfo.ret_ty), concrete_ret)
+  qval(final_res, concrete_ret)
 }
 
 ///|
@@ -21606,9 +22477,11 @@ fn qbe_try_inline_hof_call(
       let inl_tco_mode = g.tco_mode
       let inl_tco_fn = g.tco_fn_name
       let inl_tco_lbl = g.tco_loop_lbl
+      let inl_sret_ptr = g.cur_sret_ptr
       g.tco_mode = 0
       g.tco_fn_name = ""
       g.tco_loop_lbl = ""
+      g.cur_sret_ptr = ""
       g.hoisted_arr_len = Map([])
       g.hoisted_arr_dp = Map([])
       g.hoisted_str_len = Map([])
@@ -21713,6 +22586,7 @@ fn qbe_try_inline_hof_call(
       g.inline_ret_slot = inl_rslot
       g.inline_ret_ty = inl_rty
       g.inline_ret_scope_depth = inl_rdep
+      g.cur_sret_ptr = inl_sret_ptr
       g.tco_mode = inl_tco_mode
       g.tco_fn_name = inl_tco_fn
       g.tco_loop_lbl = inl_tco_lbl
@@ -21846,10 +22720,12 @@ fn qbe_emit_inline_closure_call(
   let saved_tco_mode = g.tco_mode
   let saved_tco_fn = g.tco_fn_name
   let saved_tco_lbl = g.tco_loop_lbl
+  let saved_sret_ptr = g.cur_sret_ptr
   let saved_floor = g.lookup_scope_floor
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.lookup_scope_floor = 0
 
   g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [], local_idx: None, local_prev: None }]
@@ -22006,6 +22882,7 @@ fn qbe_emit_inline_closure_call(
   g.inline_ret_slot = saved_rslot
   g.inline_ret_ty = saved_rty
   g.inline_ret_scope_depth = saved_rdep
+  g.cur_sret_ptr = saved_sret_ptr
   g.tco_mode = saved_tco_mode
   g.tco_fn_name = saved_tco_fn
   g.tco_loop_lbl = saved_tco_lbl
@@ -22128,10 +23005,12 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   let saved_tco_mode = g.tco_mode
   let saved_tco_fn = g.tco_fn_name
   let saved_tco_lbl = g.tco_loop_lbl
+  let saved_sret_ptr = g.cur_sret_ptr
   let saved_floor = g.lookup_scope_floor
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.lookup_scope_floor = 0
 
   g.scopes = [QbeScope::{ locals: iclo.cap_locals, pinned_slots: [], local_idx: None, local_prev: None }]
@@ -22252,6 +23131,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   g.inline_ret_slot = saved_rslot
   g.inline_ret_ty = saved_rty
   g.inline_ret_scope_depth = saved_rdep
+  g.cur_sret_ptr = saved_sret_ptr
   g.tco_mode = saved_tco_mode
   g.tco_fn_name = saved_tco_fn
   g.tco_loop_lbl = saved_tco_lbl
@@ -22478,9 +23358,11 @@ fn qbe_try_inline_fn_call(
         let inl_tco_mode = g.tco_mode
         let inl_tco_fn = g.tco_fn_name
         let inl_tco_lbl = g.tco_loop_lbl
+        let inl_sret_ptr = g.cur_sret_ptr
         g.tco_mode = 0
         g.tco_fn_name = ""
         g.tco_loop_lbl = ""
+        g.cur_sret_ptr = ""
         g.hoisted_arr_len = Map([])
         g.hoisted_arr_dp = Map([])
         g.hoisted_str_len = Map([])
@@ -22645,6 +23527,7 @@ fn qbe_try_inline_fn_call(
         g.tco_mode = inl_tco_mode
         g.tco_fn_name = inl_tco_fn
         g.tco_loop_lbl = inl_tco_lbl
+        g.cur_sret_ptr = inl_sret_ptr
         let _ = inl_bfields
         let _ = g.inline_stack.pop()
         g.inline_depth = g.inline_depth - 1
@@ -22767,9 +23650,11 @@ fn qbe_try_inline_xpkg_fn_call(
   let inl_tco_mode = g.tco_mode
   let inl_tco_fn = g.tco_fn_name
   let inl_tco_lbl = g.tco_loop_lbl
+  let inl_sret_ptr = g.cur_sret_ptr
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.hoisted_arr_len = Map([])
   g.hoisted_arr_dp = Map([])
   g.hoisted_str_len = Map([])
@@ -22924,6 +23809,7 @@ fn qbe_try_inline_xpkg_fn_call(
   g.tco_mode = inl_tco_mode
   g.tco_fn_name = inl_tco_fn
   g.tco_loop_lbl = inl_tco_lbl
+  g.cur_sret_ptr = inl_sret_ptr
   g.mono_pkg = inl_saved_mono_pkg
   g.tc.in_imported_default_arg = inl_saved_imp_def
   g.tc.in_default_arg_expansion = inl_saved_def_exp
@@ -23627,9 +24513,11 @@ fn qbe_inline_body_into_pod_buf(
   let inl_tco_mode = g.tco_mode
   let inl_tco_fn = g.tco_fn_name
   let inl_tco_lbl = g.tco_loop_lbl
+  let inl_sret_ptr = g.cur_sret_ptr
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.hoisted_arr_len = Map([])
   g.hoisted_arr_dp = Map([])
   g.hoisted_str_len = Map([])
@@ -23769,6 +24657,7 @@ fn qbe_inline_body_into_pod_buf(
   g.tco_mode = inl_tco_mode
   g.tco_fn_name = inl_tco_fn
   g.tco_loop_lbl = inl_tco_lbl
+  g.cur_sret_ptr = inl_sret_ptr
   g.mono_pkg = inl_saved_mono_pkg
   g.tc.in_imported_default_arg = inl_saved_imp_def
   g.tc.in_default_arg_expansion = inl_saved_def_exp
@@ -26163,9 +27052,11 @@ fn qbe_inline_body_into_opt_res_slots(
   let inl_tco_mode = g.tco_mode
   let inl_tco_fn = g.tco_fn_name
   let inl_tco_lbl = g.tco_loop_lbl
+  let inl_sret_ptr = g.cur_sret_ptr
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.hoisted_arr_len = Map([])
   g.hoisted_arr_dp = Map([])
   g.hoisted_str_len = Map([])
@@ -26324,6 +27215,7 @@ fn qbe_inline_body_into_opt_res_slots(
   g.tco_mode = inl_tco_mode
   g.tco_fn_name = inl_tco_fn
   g.tco_loop_lbl = inl_tco_lbl
+  g.cur_sret_ptr = inl_sret_ptr
   g.mono_pkg = inl_saved_mono_pkg
   g.tc.in_imported_default_arg = inl_saved_imp_def
   g.tc.in_default_arg_expansion = inl_saved_def_exp
@@ -26439,6 +27331,58 @@ fn qbe_xpkg_fn_can_scalar_inline(
 /// `allow_pod_ok`: when true, pure-scalar immutable POD `Ok`/`Some` payloads may be
 /// scalarized into a stack buffer (`val_is_pod_buf = true`) with zero heap allocation.
 fn qbe_try_emit_opt_res_scalarized(
+  g : QbeGen,
+  expr : Expr,
+  want_kind : Int,
+  allow_pod_ok : Bool,
+) -> Option[QbeScalarOptRes] {
+  match qbe_try_emit_opt_res_scalarized_inner(g, expr, want_kind, allow_pod_ok) {
+    Some(sc) => return Some(sc)
+    None => ()
+  }
+  // P1D-2: Zero-alloc sret Result[T, E] direct call into caller stack buffer.
+  if want_kind == 0 || want_kind == 2 {
+    match qbe_expr_is_direct_sret_res_call(g, expr) {
+      Some(ret_ty) => {
+        let sb = qbe_alloc_raw_stack_buf(g, 16)
+        let (qv, hit) = qbe_try_emit_expr_with_sret_dst(g, expr, Some(ret_ty), sb, ret_ty)
+        let tag_slot = qbe_alloc_slot4(g)
+        let pay_ptr = qbe_tmp(g)
+        if g.block_term {
+          qbe_emit(g, pay_ptr + " =l add " + sb + ", 8")
+          return Some(QbeScalarOptRes::{
+            tag_slot: tag_slot,
+            val_slot: pay_ptr,
+            err_slot: pay_ptr,
+            val_is_pod_buf: false,
+            ret_ty: ret_ty,
+          })
+        }
+        if !hit {
+          qbe_emit_store_sret_val(g, qv, ret_ty, sb)
+        }
+        let tag_l = qbe_tmp(g)
+        let is_ok = qbe_tmp(g)
+        qbe_emit(g, tag_l + " =l loadl " + sb)
+        qbe_emit(g, is_ok + " =w ceql " + tag_l + ", 0")
+        qbe_emit(g, "storew " + is_ok + ", " + tag_slot)
+        qbe_emit(g, pay_ptr + " =l add " + sb + ", 8")
+        return Some(QbeScalarOptRes::{
+          tag_slot: tag_slot,
+          val_slot: pay_ptr,
+          err_slot: pay_ptr,
+          val_is_pod_buf: false,
+          ret_ty: ret_ty,
+        })
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn qbe_try_emit_opt_res_scalarized_inner(
   g : QbeGen,
   expr : Expr,
   want_kind : Int,
@@ -27483,9 +28427,11 @@ fn qbe_inline_body_into_tuple_slots(
   let inl_tco_mode = g.tco_mode
   let inl_tco_fn = g.tco_fn_name
   let inl_tco_lbl = g.tco_loop_lbl
+  let inl_sret_ptr = g.cur_sret_ptr
   g.tco_mode = 0
   g.tco_fn_name = ""
   g.tco_loop_lbl = ""
+  g.cur_sret_ptr = ""
   g.hoisted_arr_len = Map([])
   g.hoisted_arr_dp = Map([])
   g.hoisted_str_len = Map([])
@@ -27628,6 +28574,7 @@ fn qbe_inline_body_into_tuple_slots(
   g.tco_mode = inl_tco_mode
   g.tco_fn_name = inl_tco_fn
   g.tco_loop_lbl = inl_tco_lbl
+  g.cur_sret_ptr = inl_sret_ptr
   g.tc.in_imported_default_arg = inl_saved_imp_def
   g.tc.in_default_arg_expansion = inl_saved_def_exp
   let _ = inl_bfields
@@ -29390,6 +30337,10 @@ fn qbe_new_for_target_name(
     cur_ret_ty: TUnit,
     cur_ret_abi_ty: TUnit,
     cur_fn_void: false,
+    cur_sret_ptr: "",
+    pending_sret_dst: "",
+    pending_sret_ty: None,
+    pending_sret_consumed: false,
     block_term: false,
     boxed_mut_vars: Map([]),
     need_none_const: false,
@@ -30402,6 +31353,7 @@ fn qbe_register_fn_wrapper(
   ret_ty : Ty,
   tp_flags : Array[String],
   is_extern_c : Bool,
+  is_sret : Bool,
 ) -> String {
   if !g.verify_mono_in_progress && !g.fn_wrapper_seen.contains(wrap_sym) {
     g.fn_wrapper_seen.set(wrap_sym, true)
@@ -30412,6 +31364,7 @@ fn qbe_register_fn_wrapper(
       ret_ty: ret_ty,
       tp_flags: tp_flags,
       is_extern_c: is_extern_c,
+      is_sret: is_sret,
     })
   }
   wrap_sym
@@ -30434,6 +31387,7 @@ fn qbe_emit_extern_fn_value(
     einfo.ret_ty,
     [],
     true,
+    false,
   )
   qbe_alloc_fn_value(g, wrap, target_sym, [], TFn(einfo.param_tys, einfo.ret_ty))
 }
@@ -30516,6 +31470,7 @@ fn qbe_emit_fn_value(
       mret,
       [],
       false,
+      false,
     )
     return qbe_alloc_fn_value(g, wrap, mono.sym, env_regs, TFn(mptys, mret))
   }
@@ -30554,6 +31509,7 @@ fn qbe_emit_fn_value(
     finfo.ret_ty,
     flags,
     false,
+    qbe_fn_uses_sret_ret(g, finfo),
   )
   let vptys : Array[Ty] = []
   let mut i = 0
@@ -40151,6 +41107,7 @@ fn qbe_emit_closure_obj(
   let saved_ret = g.cur_ret_ty
   let saved_ret_abi = g.cur_ret_abi_ty
   let saved_fn_void = g.cur_fn_void
+  let saved_sret_ptr = g.cur_sret_ptr
   let saved_term = g.block_term
   let saved_hlen = g.hoisted_arr_len
   let saved_hdp = g.hoisted_arr_dp
@@ -40231,6 +41188,7 @@ fn qbe_emit_closure_obj(
   g.cur_ret_ty = ret_ty
   g.cur_ret_abi_ty = TInt64
   g.cur_fn_void = is_spawn
+  g.cur_sret_ptr = ""
   g.block_term = false
   g.hoisted_arr_len = Map([])
   g.hoisted_arr_dp = Map([])
@@ -40423,6 +41381,7 @@ fn qbe_emit_closure_obj(
   g.cur_ret_ty = saved_ret
   g.cur_ret_abi_ty = saved_ret_abi
   g.cur_fn_void = saved_fn_void
+  g.cur_sret_ptr = saved_sret_ptr
   g.block_term = saved_term
   g.hoisted_arr_len = saved_hlen
   g.hoisted_arr_dp = saved_hdp
@@ -40887,6 +41846,20 @@ fn qbe_emit_method_call(
   args : Array[Expr],
   expected : Option[Ty],
   sp : Span,
+) -> QbeVal {
+  qbe_emit_method_call_sret(g, obj_expr, method_name, args, expected, sp, "", None)
+}
+
+///|
+fn qbe_emit_method_call_sret(
+  g : QbeGen,
+  obj_expr : Expr,
+  method_name : String,
+  args : Array[Expr],
+  expected : Option[Ty],
+  sp : Span,
+  sret_dst : String,
+  sret_ty : Option[Ty],
 ) -> QbeVal {
   let expected_trait = qbe_lookup_expected_trait(g, sp)
   let is_trait_bound_call = match expected_trait {
@@ -41448,6 +42421,8 @@ fn qbe_emit_method_call(
     expected,
     expected_trait,
     sp,
+    sret_dst,
+    sret_ty,
   )
   qbe_release_guards(g, recv_guards)
   mres
@@ -41583,6 +42558,8 @@ fn qbe_emit_method_call_dispatch(
   expected : Option[Ty],
   expected_trait : Option[String],
   sp : Span,
+  sret_dst : String,
+  sret_ty : Option[Ty],
 ) -> QbeVal {
   match recv_ty {
     TInt => {
@@ -45245,7 +46222,13 @@ fn qbe_emit_method_call_dispatch(
             qbe_emit_mut_writebacks(g, recv_wbs)
             return mres
           }
-          if mpkg == "" && !has_qual_sep(sname) {
+          let skip_inline_for_sret = sret_dst == "%__sret" &&
+            qbe_fn_uses_sret_ret(g, minfo) &&
+            (match sret_ty {
+              Some(st) => qbe_sret_ty_matches(minfo.ret_ty, st)
+              None => false
+            })
+          if !skip_inline_for_sret && mpkg == "" && !has_qual_sep(sname) {
             match qbe_try_inline_fn_call(
               g,
               sname + "::" + method_name,
@@ -45257,7 +46240,7 @@ fn qbe_emit_method_call_dispatch(
               Some(qv) => return qv
               None => ()
             }
-          } else if mpkg != "" && recv_wbs.length() == 0 {
+          } else if !skip_inline_for_sret && mpkg != "" && recv_wbs.length() == 0 {
             match qbe_try_inline_xpkg_fn_call(
               g,
               mpkg,
@@ -45271,69 +46254,18 @@ fn qbe_emit_method_call_dispatch(
               None => ()
             }
           }
-          let call_args : Array[String] = []
-          let call_abis : Array[String] = []
-          let mut j = 0
-          while j < arg_vals.length() {
-            let decl_pty = if j < minfo.param_tys.length() {
-              minfo.param_tys[j]
-            } else {
-              arg_tys[j]
-            }
-            if qbe_param_is_mut(minfo.decl.params, j) {
-              call_args.push(arg_vals[j])
-              call_abis.push("l")
-            } else {
-              call_args.push(qbe_coerce_val(g, qval(arg_vals[j], arg_tys[j]), decl_pty))
-              call_abis.push(qbe_abi_ty(decl_pty))
-            }
-            j = j + 1
-          }
-          let ret_abi = qbe_abi_ty(minfo.ret_ty)
-          let res = qbe_tmp(g)
-          let sb = StringBuilder()
-          sb.write_string(res)
-          sb.write_string(" =")
-          sb.write_string(ret_abi)
-          sb.write_string(" call ")
-          sb.write_string(qbe_method_call_sym(g, sname, method_name))
-          sb.write_string("(")
-          j = 0
-          while j < call_args.length() {
-            if j > 0 {
-              sb.write_string(", ")
-            }
-            sb.write_string(call_abis[j])
-            sb.write_string(" ")
-            sb.write_string(call_args[j])
-            j = j + 1
-          }
-          let mut tpi = 0
-          while tpi < minfo.decl.type_params.length() {
-            if call_args.length() > 0 || tpi > 0 {
-              sb.write_string(", ")
-            }
-            let tp_ty = match subst.get(minfo.decl.type_params[tpi]) {
-              Some(t) => t
-              None => TError
-            }
-            sb.write_string("l ")
-            sb.write_string(qbe_is_obj_flag(g, tp_ty))
-            tpi = tpi + 1
-          }
-          sb.write_string(")")
-          qbe_emit(g, sb.to_string())
-          j = 0
-          while j < arg_vals.length() {
-            if !arg_borrowed[j] {
-              qbe_rc_dec(g, arg_vals[j], arg_tys[j])
-            }
-            j = j + 1
-          }
-          qbe_emit_mut_writebacks(g, recv_wbs)
-          let concrete_ret = subst_ty(minfo.ret_ty, subst)
-          let final_res = qbe_coerce_val(g, qval(res, minfo.ret_ty), concrete_ret)
-          return qval(final_res, concrete_ret)
+          return qbe_emit_finfo_direct_call_core(
+            g,
+            qbe_method_call_sym(g, sname, method_name),
+            minfo,
+            subst,
+            arg_vals,
+            arg_tys,
+            arg_borrowed,
+            recv_wbs,
+            sret_dst,
+            sret_ty,
+          )
         }
         None =>
           // Fallback: callable function-typed struct field (`d.refresh()`, `d.set_dpi(v, lod)`)
@@ -50068,6 +51000,35 @@ fn qbe_emit_resolved_finfo_call(
   expected : Option[Ty],
   sp : Span,
 ) -> QbeVal {
+  qbe_emit_resolved_finfo_call_sret(
+    g,
+    qual,
+    mem,
+    minfo,
+    target_sym,
+    raw_target_pkg,
+    args,
+    expected,
+    sp,
+    "",
+    None,
+  )
+}
+
+///|
+fn qbe_emit_resolved_finfo_call_sret(
+  g : QbeGen,
+  qual : String,
+  mem : String,
+  minfo : FnInfo,
+  target_sym : String,
+  raw_target_pkg : String,
+  args : Array[Expr],
+  expected : Option[Ty],
+  sp : Span,
+  sret_dst : String,
+  sret_ty : Option[Ty],
+) -> QbeVal {
   let target_pkg = qbe_norm_mono_pkg(g, raw_target_pkg)
   let call_res = resolve_call_args_qbe_full(minfo.decl.params, 0, args, sp)
   let norm_args = call_res.args
@@ -50181,7 +51142,13 @@ fn qbe_emit_resolved_finfo_call(
     qbe_emit_mut_writebacks(g, wbs)
     return mres
   }
-  if target_pkg == "" && g.mono_pkg == "" && !has_qual_sep(qual) {
+  let skip_inline_for_sret = sret_dst == "%__sret" &&
+    qbe_fn_uses_sret_ret(g, minfo) &&
+    (match sret_ty {
+      Some(st) => qbe_sret_ty_matches(minfo.ret_ty, st)
+      None => false
+    })
+  if !skip_inline_for_sret && target_pkg == "" && g.mono_pkg == "" && !has_qual_sep(qual) {
     match qbe_try_inline_fn_call(
       g,
       qual + "::" + mem,
@@ -50193,7 +51160,7 @@ fn qbe_emit_resolved_finfo_call(
       Some(qv) => return qv
       None => ()
     }
-  } else if target_pkg != "" && wbs.length() == 0 {
+  } else if !skip_inline_for_sret && target_pkg != "" && wbs.length() == 0 {
     match qbe_try_inline_xpkg_fn_call(
       g,
       target_pkg,
@@ -50221,70 +51188,18 @@ fn qbe_emit_resolved_finfo_call(
     qbe_emit_mut_writebacks(g, wbs)
     return mres
   }
-  let call_args : Array[String] = []
-  let call_abis : Array[String] = []
-  let mut j = 0
-  while j < arg_vals.length() {
-    let decl_pty = if j < minfo.param_tys.length() {
-      minfo.param_tys[j]
-    } else {
-      arg_tys[j]
-    }
-    if qbe_param_is_mut(minfo.decl.params, j) {
-      call_args.push(arg_vals[j])
-      call_abis.push("l")
-    } else {
-      call_args.push(qbe_coerce_val(g, qval(arg_vals[j], arg_tys[j]), decl_pty))
-      call_abis.push(qbe_abi_ty(decl_pty))
-    }
-    j = j + 1
-  }
-  let ret_abi = qbe_abi_ty(minfo.ret_ty)
-  let res = qbe_tmp(g)
-  let sb = StringBuilder()
-  sb.write_string(res)
-  sb.write_string(" =")
-  sb.write_string(ret_abi)
-  sb.write_string(" call ")
-  sb.write_string(target_sym)
-  sb.write_string("(")
-  j = 0
-  while j < call_args.length() {
-    if j > 0 {
-      sb.write_string(", ")
-    }
-    sb.write_string(call_abis[j])
-    sb.write_string(" ")
-    sb.write_string(call_args[j])
-    j = j + 1
-  }
-  let mut tpi = 0
-  while tpi < minfo.decl.type_params.length() {
-    if call_args.length() > 0 || tpi > 0 {
-      sb.write_string(", ")
-    }
-    let tp_ty = match subst.get(minfo.decl.type_params[tpi]) {
-      Some(t) => t
-      None => TError
-    }
-    sb.write_string("l ")
-    sb.write_string(qbe_is_obj_flag(g, tp_ty))
-    tpi = tpi + 1
-  }
-  sb.write_string(")")
-  qbe_emit(g, sb.to_string())
-  g.block_immut_fields = Map([])
-  j = 0
-  while j < arg_vals.length() {
-    if !arg_borrowed[j] {
-      qbe_rc_dec(g, arg_vals[j], arg_tys[j])
-    }
-    j = j + 1
-  }
-  qbe_emit_mut_writebacks(g, wbs)
-  let concrete_ret = subst_ty(minfo.ret_ty, subst)
-  let final_res = qbe_coerce_val(g, qval(res, minfo.ret_ty), concrete_ret)
-  qval(final_res, concrete_ret)
+  qbe_emit_finfo_direct_call_core(
+    g,
+    target_sym,
+    minfo,
+    subst,
+    arg_vals,
+    arg_tys,
+    arg_borrowed,
+    wbs,
+    sret_dst,
+    sret_ty,
+  )
 }
 
 ///|
@@ -53018,7 +53933,11 @@ fn qbe_emit_expr_mode(
   expected : Option[Ty],
   destructure : Bool,
 ) -> QbeVal {
-  let res = qbe_emit_expr_inner(g, expr, expected, destructure)
+  let my_sret_dst = g.pending_sret_dst
+  let my_sret_ty = g.pending_sret_ty
+  g.pending_sret_dst = ""
+  g.pending_sret_ty = None
+  let res = qbe_emit_expr_inner(g, expr, expected, destructure, my_sret_dst, my_sret_ty)
   if g.known_min_len_arrs.length() > 0 {
     match expr {
       ECall(_, _, _) | EMethodCall(_, _, _, _) =>
@@ -53027,6 +53946,9 @@ fn qbe_emit_expr_mode(
         }
       _ => ()
     }
+  }
+  if g.pending_sret_consumed && my_sret_dst != "" {
+    return res
   }
   match expected {
     Some(TDynTrait(tname)) =>
@@ -53069,6 +53991,8 @@ fn qbe_emit_expr_inner(
   expr : Expr,
   expected : Option[Ty],
   destructure : Bool,
+  sret_dst : String,
+  sret_ty : Option[Ty],
 ) -> QbeVal {
   match expr {
     EInt(raw, _) => {
@@ -54818,7 +55742,7 @@ fn qbe_emit_expr_inner(
                 Some(ipkg) => {
                   match ipkg.tc.fns.get(name) {
                     Some(fi) =>
-                      return qbe_emit_resolved_finfo_call(
+                      return qbe_emit_resolved_finfo_call_sret(
                         g,
                         ipkg.name,
                         name,
@@ -54828,6 +55752,8 @@ fn qbe_emit_expr_inner(
                         args,
                         expected,
                         sp,
+                        sret_dst,
+                        sret_ty,
                       )
                     None =>
                       match ipkg.tc.extern_fns.get(name) {
@@ -54972,82 +55898,38 @@ fn qbe_emit_expr_inner(
                 return mres
               }
               // Small-function / leaf-function single-pass inlining (package-wide)
-              match qbe_try_inline_fn_call(
+              let skip_inline_for_sret = sret_dst == "%__sret" &&
+                qbe_fn_uses_sret_ret(g, finfo) &&
+                (match sret_ty {
+                  Some(st) => qbe_sret_ty_matches(finfo.ret_ty, st)
+                  None => false
+                })
+              if !skip_inline_for_sret {
+                match qbe_try_inline_fn_call(
+                  g,
+                  name,
+                  finfo,
+                  arg_vals,
+                  arg_tys,
+                  arg_borrowed,
+                  destructure,
+                ) {
+                  Some(qv) => return qv
+                  None => ()
+                }
+              }
+              return qbe_emit_finfo_direct_call_core(
                 g,
-                name,
+                qbe_local_fn_sym(g, name),
                 finfo,
+                subst,
                 arg_vals,
                 arg_tys,
                 arg_borrowed,
-                destructure,
-              ) {
-                Some(qv) => return qv
-                None => ()
-              }
-              let call_args : Array[String] = []
-              let call_abis : Array[String] = []
-              let mut j = 0
-              while j < arg_vals.length() {
-                let decl_pty = if j < finfo.param_tys.length() {
-                  finfo.param_tys[j]
-                } else {
-                  arg_tys[j]
-                }
-                if qbe_param_is_mut(finfo.decl.params, j) {
-                  call_args.push(arg_vals[j])
-                  call_abis.push("l")
-                } else {
-                  call_args.push(qbe_coerce_val(g, qval(arg_vals[j], arg_tys[j]), decl_pty))
-                  call_abis.push(qbe_abi_ty(decl_pty))
-                }
-                j = j + 1
-              }
-              let ret_abi = qbe_abi_ty(finfo.ret_ty)
-              let res = qbe_tmp(g)
-              let sb = StringBuilder()
-              sb.write_string(res)
-              sb.write_string(" =")
-              sb.write_string(ret_abi)
-              sb.write_string(" call ")
-              sb.write_string(qbe_local_fn_sym(g, name))
-              sb.write_string("(")
-              j = 0
-              while j < call_args.length() {
-                if j > 0 {
-                  sb.write_string(", ")
-                }
-                sb.write_string(call_abis[j])
-                sb.write_string(" ")
-                sb.write_string(call_args[j])
-                j = j + 1
-              }
-              let mut tpi = 0
-              while tpi < finfo.decl.type_params.length() {
-                if call_args.length() > 0 || tpi > 0 {
-                  sb.write_string(", ")
-                }
-                let tp_ty = match subst.get(finfo.decl.type_params[tpi]) {
-                  Some(t) => t
-                  None => TError
-                }
-                sb.write_string("l ")
-                sb.write_string(qbe_is_obj_flag(g, tp_ty))
-                tpi = tpi + 1
-              }
-              sb.write_string(")")
-              qbe_emit(g, sb.to_string())
-              g.block_immut_fields = Map([])
-              j = 0
-              while j < arg_vals.length() {
-                if !arg_borrowed[j] {
-                  qbe_rc_dec(g, arg_vals[j], arg_tys[j])
-                }
-                j = j + 1
-              }
-              qbe_emit_mut_writebacks(g, wbs)
-              let concrete_ret = subst_ty(finfo.ret_ty, subst)
-              let final_res = qbe_coerce_val(g, qval(res, finfo.ret_ty), concrete_ret)
-              return qval(final_res, concrete_ret)
+                wbs,
+                sret_dst,
+                sret_ty,
+              )
             }
             None => ()
           }
@@ -55649,7 +56531,7 @@ fn qbe_emit_expr_inner(
           }
           match target_finfo {
             Some(minfo) =>
-              return qbe_emit_resolved_finfo_call(
+              return qbe_emit_resolved_finfo_call_sret(
                 g,
                 qual,
                 mem,
@@ -55659,6 +56541,8 @@ fn qbe_emit_expr_inner(
                 args,
                 expected,
                 sp,
+                sret_dst,
+                sret_ty,
               )
             None => qbe_fail_unresolved(g, "qualified_call", qual, mem, sp)
           }
@@ -55844,7 +56728,16 @@ fn qbe_emit_expr_inner(
     }
     EMethodCall(obj, method_name, args, sp) => {
       g.block_immut_fields = Map([])
-      let r = qbe_emit_method_call(g, obj, method_name, args, expected, sp)
+      let r = qbe_emit_method_call_sret(
+        g,
+        obj,
+        method_name,
+        args,
+        expected,
+        sp,
+        sret_dst,
+        sret_ty,
+      )
       g.block_immut_fields = Map([])
       r
     }
@@ -58416,6 +59309,7 @@ fn qbe_emit_expr_inner(
           let saved_tco_mode = g.tco_mode
           let saved_tco_fn = g.tco_fn_name
           let saved_tco_lbl = g.tco_loop_lbl
+          let saved_sret_ptr = g.cur_sret_ptr
           let saved_mov = g.movable_locals
           let saved_moved = g.moved_slots
           let saved_clos = g.inline_closures
@@ -58435,6 +59329,7 @@ fn qbe_emit_expr_inner(
           g.tco_mode = 0
           g.tco_fn_name = ""
           g.tco_loop_lbl = ""
+          g.cur_sret_ptr = ""
           g.movable_locals = Map([])
           g.moved_slots = Map([])
           g.inline_closures = Map([])
@@ -58466,6 +59361,7 @@ fn qbe_emit_expr_inner(
           g.tco_mode = saved_tco_mode
           g.tco_fn_name = saved_tco_fn
           g.tco_loop_lbl = saved_tco_lbl
+          g.cur_sret_ptr = saved_sret_ptr
           g.movable_locals = saved_mov
           g.moved_slots = saved_moved
           g.inline_closures = saved_clos
@@ -59173,6 +60069,33 @@ fn qbe_emit_try_err_exit(
     }
     qbe_release_scopes_down_to(g, g.inline_ret_scope_depth)
     qbe_emit_term(g, "jmp " + g.inline_ret_lbl)
+    return
+  }
+  if g.cur_sret_ptr != "" {
+    let outer_err = match g.cur_ret_ty {
+      TResult(_, et) => et
+      _ => err_ty
+    }
+    let ev = if from_boxed_reg != "" {
+      let p1 = qbe_tmp(g)
+      qbe_emit(g, p1 + " =l add " + from_boxed_reg + ", 8")
+      let v = qbe_load_heap_slot(g, p1, err_ty)
+      qbe_rc_inc(g, v, err_ty)
+      qbe_emit(g, "call $pion_rc_dec(l " + from_boxed_reg + ")")
+      v
+    } else {
+      err_v
+    }
+    let ec = qbe_coerce_val(g, qval(ev, err_ty), outer_err)
+    let dp1 = qbe_tmp(g)
+    qbe_emit(g, "storel 1, " + g.cur_sret_ptr)
+    qbe_emit(g, dp1 + " =l add " + g.cur_sret_ptr + ", 8")
+    qbe_store_heap_slot(g, ec, dp1, outer_err)
+    if qbe_try_emit_shared_cleanup_exit(g, "") {
+      return
+    }
+    qbe_release_scopes_down_to(g, 0)
+    qbe_emit_term(g, "ret")
     return
   }
   if from_boxed_reg != "" &&
@@ -65180,6 +66103,14 @@ fn qbe_try_emit_let_match_opt_res(
     }
     Some(qval("0", TUnit))
   } else {
+    if g.cur_sret_ptr != "" {
+      qbe_emit_store_sret_val(g, mv, g.cur_ret_ty, g.cur_sret_ptr)
+      if !qbe_try_emit_shared_cleanup_exit(g, "") {
+        qbe_release_scopes_down_to(g, 0)
+        qbe_emit_term(g, "ret")
+      }
+      return Some(qval("0", TNever))
+    }
     let cv = qbe_coerce_val(g, mv, g.cur_ret_abi_ty)
     if !qbe_try_emit_shared_cleanup_exit(g, cv) {
       qbe_release_scopes_down_to(g, 0)
@@ -65812,6 +66743,8 @@ fn qbe_emit_stmts(
   destructure_tail : Bool = false,
   tuple_dst_slots : Array[String] = [],
   tuple_dst_tys : Array[Ty] = [],
+  sret_dst : String = "",
+  sret_ret_ty : Ty = TUnit,
 ) -> QbeVal {
   let n = stmts.length()
   if n == 0 {
@@ -65827,6 +66760,10 @@ fn qbe_emit_stmts(
     let last_one = match stmts[0] {
       SExpr(tail, _) if tuple_dst_slots.length() > 0 => {
         qbe_emit_tail_tuple_expr_into_slots(g, tail, tuple_dst_slots, tuple_dst_tys)
+        qval("0", TUnit)
+      }
+      SExpr(tail, _) if sret_dst != "" => {
+        qbe_emit_store_sret_expr(g, tail, sret_ret_ty, sret_dst)
         qval("0", TUnit)
       }
       SExpr(tail, _) if destructure_tail =>
@@ -66023,7 +66960,12 @@ fn qbe_emit_stmts(
                 _ => ()
               }
             }
-            last = mv
+            if i + 2 == n && sret_dst != "" && !g.block_term {
+              qbe_emit_store_sret_val(g, mv, sret_ret_ty, sret_dst)
+              last = qval("0", TUnit)
+            } else {
+              last = mv
+            }
             g.stmt_same_arr_elem.clear()
             i = i + 2
             true
@@ -66109,6 +67051,10 @@ fn qbe_emit_stmts(
             tuple_dst_slots,
             tuple_dst_tys,
           )
+          qval("0", TUnit)
+        }
+        SExpr(tail, _) if is_last && sret_dst != "" => {
+          qbe_emit_store_sret_expr(g, tail, sret_ret_ty, sret_dst)
           qval("0", TUnit)
         }
         SExpr(tail, _) if is_last && destructure_tail =>
@@ -67004,29 +67950,95 @@ fn qbe_emit_stmt(
         }
         None => ()
       }
-      let mut tup_borrowed = false
-      let can_borrow_tup = match ann_opt {
-        None =>
-          match qbe_can_borrow_place(g, init) {
-            Some(bty) =>
-              match subst_ty(bty, g.cur_type_subst) {
-                TTuple(_) => true
-                _ => false
-              }
-            None => false
+      // P1D-2: Caller-stack sret tuple destructuring (`let (a, b) = call(...)`)
+      let mut sret_fallback_qv : Option[QbeVal] = None
+      match init {
+        ECall(_, _, _) | EMethodCall(_, _, _, _) =>
+          if names.length() >= 2 && names.length() <= 8 {
+            let probe_ty_opt = match ann_opt {
+              Some(a) => Some(subst_ty(a, g.cur_type_subst))
+              None =>
+                match qbe_probe_expr_ty(g, init) {
+                  Some(pt) => Some(subst_ty(pt, g.cur_type_subst))
+                  None => None
+                }
+            }
+            match probe_ty_opt {
+              Some(pt) =>
+                match qbe_sret_tuple_elems(pt) {
+                  Some(elem_tys) =>
+                    if elem_tys.length() == names.length() {
+                      let sb = qbe_alloc_raw_stack_buf(g, elem_tys.length() * 8)
+                      let (qv, hit) = qbe_try_emit_expr_with_sret_dst(g, init, Some(pt), sb, pt)
+                      if g.block_term {
+                        return qval("0", TNever)
+                      }
+                      if hit {
+                        let mut bi = 0
+                        while bi < names.length() {
+                          let bname = names[bi]
+                          let ety = elem_tys[bi]
+                          let p = if bi == 0 {
+                            sb
+                          } else {
+                            let tp = qbe_tmp(g)
+                            qbe_emit(g, tp + " =l add " + sb + ", " + (bi * 8).to_string())
+                            tp
+                          }
+                          let ev = qbe_load_heap_slot(g, p, ety)
+                          if bname == "_" {
+                            qbe_rc_dec(g, ev, ety)
+                          } else {
+                            qbe_clear_shadowed_local_meta(g, bname)
+                            let loc = qbe_define_local(g, bname, ety, true)
+                            qbe_store_local_slot(g, ev, loc.slot, ety)
+                            g.len_aliases.remove(bname)
+                            g.nonneg_vars.remove(bname)
+                          }
+                          bi = bi + 1
+                        }
+                        return qval("0", TUnit)
+                      }
+                      sret_fallback_qv = Some(qv)
+                    }
+                  None => ()
+                }
+              None => ()
+            }
           }
-        Some(_) => false
+        _ => ()
       }
-      let iv = if can_borrow_tup {
-        match qbe_try_emit_borrowed_place(g, init) {
-          Some(bv) => {
-            tup_borrowed = true
-            bv
+      let mut tup_borrowed = false
+      let can_borrow_tup = match sret_fallback_qv {
+        Some(_) => false
+        None =>
+          match ann_opt {
+            None =>
+              match qbe_can_borrow_place(g, init) {
+                Some(bty) =>
+                  match subst_ty(bty, g.cur_type_subst) {
+                    TTuple(_) => true
+                    _ => false
+                  }
+                None => false
+              }
+            Some(_) => false
           }
-          None => qbe_emit_expr_mode(g, init, ann_opt, g.release)
-        }
-      } else {
-        qbe_emit_expr_mode(g, init, ann_opt, g.release)
+      }
+      let iv = match sret_fallback_qv {
+        Some(fv) => fv
+        None =>
+          if can_borrow_tup {
+            match qbe_try_emit_borrowed_place(g, init) {
+              Some(bv) => {
+                tup_borrowed = true
+                bv
+              }
+              None => qbe_emit_expr_mode(g, init, ann_opt, g.release)
+            }
+          } else {
+            qbe_emit_expr_mode(g, init, ann_opt, g.release)
+          }
       }
       let tup_ty = match ann_opt {
         Some(a) => a
@@ -69999,6 +71011,67 @@ fn qbe_emit_stmt(
           None => ()
         }
       }
+      if g.cur_sret_ptr != "" {
+        let old_mov = g.movable_locals
+        let old_moved = g.moved_slots
+        let mut did_ret_mov = false
+        match opt {
+          Some(e) => {
+            if qbe_expr_is_straight_line_movable(e) {
+              let mov_map : Map[String, String] = Map([])
+              let seen_n : Map[String, Bool] = Map([])
+              let mut si = g.scopes.length() - 1
+              while si >= 0 {
+                let sc = g.scopes[si]
+                let mut li = sc.locals.length() - 1
+                while li >= 0 {
+                  let loc = sc.locals[li]
+                  if !seen_n.contains(loc.name) {
+                    seen_n.set(loc.name, true)
+                    if loc.owned &&
+                      !loc.is_cell &&
+                      loc.ref_slot == "" &&
+                      qbe_is_early_drop_ty(g, loc.ty) &&
+                      !g.zeroed_slots.contains(loc.slot) &&
+                      !g.pinned_slots.contains(loc.slot) &&
+                      qbe_expr_count_mentions(e, loc.name) == 1 {
+                      mov_map.set(loc.name, loc.slot)
+                    }
+                  }
+                  li = li - 1
+                }
+                si = si - 1
+              }
+              if mov_map.length() > 0 {
+                g.movable_locals = mov_map
+                g.moved_slots = Map([])
+                did_ret_mov = true
+              }
+            }
+            qbe_emit_store_sret_expr(g, e, g.cur_ret_ty, g.cur_sret_ptr)
+          }
+          None => ()
+        }
+        if !g.block_term {
+          if qbe_try_emit_shared_cleanup_exit(g, "") {
+            if did_ret_mov {
+              g.movable_locals = old_mov
+              g.moved_slots = old_moved
+            }
+          } else {
+            qbe_release_scopes_down_to(g, 0)
+            if did_ret_mov {
+              g.movable_locals = old_mov
+              g.moved_slots = old_moved
+            }
+            qbe_emit_term(g, "ret")
+          }
+        } else if did_ret_mov {
+          g.movable_locals = old_mov
+          g.moved_slots = old_moved
+        }
+        return qval("0", TNever)
+      }
       let target_abi_ty = g.cur_ret_abi_ty
       let old_mov = g.movable_locals
       let old_moved = g.moved_slots
@@ -71418,6 +72491,14 @@ fn qbe_emit_tco_leaf_return(
   e : Expr,
   expected : Option[Ty],
 ) -> Unit {
+  if g.cur_sret_ptr != "" {
+    qbe_emit_store_sret_expr(g, e, g.cur_ret_ty, g.cur_sret_ptr)
+    if !g.block_term {
+      qbe_release_scopes_down_to(g, 0)
+      qbe_emit_term(g, "ret")
+    }
+    return
+  }
   let ev = qbe_emit_expr(g, e, expected)
   if g.block_term {
     return
@@ -71818,9 +72899,11 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
       if g.lexical_type_subst.length() > 0 {
         g.lexical_type_subst = Map([])
       }
+      let is_sret = qbe_fn_uses_sret_ret(g, finfo)
       g.cur_ret_ty = finfo.ret_ty
       g.cur_ret_abi_ty = finfo.ret_ty
-      g.cur_fn_void = false
+      g.cur_fn_void = is_sret
+      g.cur_sret_ptr = if is_sret { "%__sret" } else { "" }
       g.block_term = false
       g.inline_ret_lbl = ""
       g.inline_ret_tag_slot = ""
@@ -71879,6 +72962,19 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
         let _ = g.scopes.pop()
         let _ = g.scopes.pop()
         qbe_reset_tco(g)
+      } else if is_sret {
+        qbe_emit_store_sret_stmts(g, body, finfo.ret_ty, "%__sret")
+        if !g.block_term {
+          if g.fn_cleanup_pads.length() > 0 &&
+            qbe_try_emit_shared_cleanup_exit(g, "") {
+            qbe_scope_pop_meta_only(g)
+          } else {
+            qbe_scope_pop(g)
+            qbe_emit_term(g, "ret")
+          }
+        } else {
+          let _ = g.scopes.pop()
+        }
       } else {
         let bres = qbe_emit_stmts(g, body, Some(finfo.ret_ty))
         if !g.block_term {
@@ -71895,6 +72991,7 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
         }
       }
       qbe_fn_cleanup_flush(g)
+      g.cur_sret_ptr = ""
       g.in_verify = false
       g.cur_tparams = []
       g.live_tparams = []
@@ -71916,13 +73013,18 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
         out.write_string("export ")
       }
       out.write_string("function ")
-      out.write_string(qbe_abi_ty(finfo.ret_ty))
-      out.write_string(" ")
+      if !is_sret {
+        out.write_string(qbe_abi_ty(finfo.ret_ty))
+        out.write_string(" ")
+      }
       out.write_string(sym)
       out.write_string("(")
+      if is_sret {
+        out.write_string("l %__sret")
+      }
       let mut pi = 0
       while pi < fd.params.length() {
-        if pi > 0 {
+        if is_sret || pi > 0 {
           out.write_string(", ")
         }
         let p_abi = qbe_param_abi(fd.params, finfo.param_tys, pi)
@@ -72090,6 +73192,7 @@ fn qbe_emit_extern_fn_decl(
       g.cur_ret_ty = einfo.ret_ty
       g.cur_ret_abi_ty = ret_abi_ty
       g.cur_fn_void = is_unit
+      g.cur_sret_ptr = ""
       g.block_term = false
       g.inline_ret_lbl = ""
       g.inline_ret_tag_slot = ""
@@ -72262,6 +73365,7 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
           g.cur_ret_ty = finfo.ret_ty
           g.cur_ret_abi_ty = finfo.ret_ty
           g.cur_fn_void = false
+          g.cur_sret_ptr = ""
           g.block_term = false
           g.inline_ret_lbl = ""
           g.inline_ret_tag_slot = ""
@@ -72362,6 +73466,7 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
   g.cur_ret_ty = concrete_ret
   g.cur_ret_abi_ty = concrete_ret
   g.cur_fn_void = false
+  g.cur_sret_ptr = ""
   g.block_term = false
   g.inline_ret_lbl = ""
   g.inline_ret_tag_slot = ""
@@ -73599,6 +74704,77 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
       pi = pi + 1
     }
     out.write_string(") {\n@start\n")
+    if w.is_sret {
+      g.fn_allocs.reset()
+      g.fn_body.reset()
+      g.cur_type_subst = Map([])
+      g.lexical_type_subst = Map([])
+      g.cur_sret_ptr = ""
+      g.block_term = false
+      let call_args : Array[String] = []
+      let call_abis : Array[String] = []
+      pi = 0
+      while pi < w.param_tys.length() {
+        let ps = pi.to_string()
+        let pabi = qbe_abi_ty(w.param_tys[pi])
+        call_abis.push(pabi)
+        match pabi {
+          "d" => {
+            qbe_emit(g, "%ap" + ps + " =d cast %p" + ps)
+            call_args.push("%ap" + ps)
+          }
+          "s" => {
+            qbe_emit(g, "%wp" + ps + " =w copy %p" + ps)
+            qbe_emit(g, "%ap" + ps + " =s cast %wp" + ps)
+            call_args.push("%ap" + ps)
+          }
+          "w" => {
+            qbe_emit(g, "%ap" + ps + " =w copy %p" + ps)
+            call_args.push("%ap" + ps)
+          }
+          _ => call_args.push("%p" + ps)
+        }
+        pi = pi + 1
+      }
+      let mut dst_buf = ""
+      let mut box_res : Option[(Ty, Ty)] = None
+      match qbe_sret_tuple_elems(w.ret_ty) {
+        Some(elems) => dst_buf = qbe_alloc_sret_tuple_box(g, elems)
+        None =>
+          match qbe_sret_result_tys(g, w.ret_ty) {
+            Some((ok_ty, err_ty)) => {
+              dst_buf = qbe_alloc_raw_stack_buf(g, 16)
+              box_res = Some((ok_ty, err_ty))
+            }
+            None => ()
+          }
+      }
+      let csb = StringBuilder()
+      csb.write_string("call ")
+      csb.write_string(w.target_sym)
+      csb.write_string("(l ")
+      csb.write_string(dst_buf)
+      pi = 0
+      while pi < call_args.length() {
+        csb.write_string(", ")
+        csb.write_string(call_abis[pi])
+        csb.write_string(" ")
+        csb.write_string(call_args[pi])
+        pi = pi + 1
+      }
+      csb.write_string(")")
+      qbe_emit(g, csb.to_string())
+      let ret_reg = match box_res {
+        Some((ok_ty, err_ty)) => qbe_box_sret_result(g, dst_buf, ok_ty, err_ty)
+        None => dst_buf
+      }
+      qbe_emit_term(g, "ret " + ret_reg)
+      out.write_builder(g.fn_allocs)
+      out.write_builder(g.fn_body)
+      out.write_string("}\n\n")
+      i = i + 1
+      continue
+    }
     pi = 0
     while pi < w.param_tys.length() {
       let ps = pi.to_string()
@@ -74319,9 +75495,11 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   }
   out.write_string("\n")
 
+  let wrap_buf = StringBuilder()
+  qbe_emit_fn_wrappers(g, wrap_buf)
   qbe_emit_enum_drops(g, out)
   qbe_emit_helper_drops(g, out)
-  qbe_emit_fn_wrappers(g, out)
+  out.write_builder(wrap_buf)
   qbe_emit_black_box_fns(g, out)
 
   let mut ei = 0
@@ -74629,6 +75807,7 @@ fn qbe_reset_init_const_fn_state(g : QbeGen, cur_lbl : String) -> Unit {
   g.cur_ret_ty = TUnit
   g.cur_ret_abi_ty = TUnit
   g.cur_fn_void = true
+  g.cur_sret_ptr = ""
   g.block_term = false
   g.inline_ret_lbl = ""
   g.inline_ret_tag_slot = ""
@@ -74778,6 +75957,7 @@ fn qbe_match_direct_str1_const_init(
             _ => return None
           }
           if !qbe_ty_is_plain_obj(g, finfo.ret_ty) ||
+            qbe_fn_uses_sret_ret(g, finfo) ||
             qbe_ty_has_untyped_option(finfo.ret_ty) ||
             qbe_ty_has_untyped_result(finfo.ret_ty) ||
             qbe_ty_has_niche_option(g, cty) ||
@@ -75575,6 +76755,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       g.cur_ret_ty = TUnit
       g.cur_ret_abi_ty = TUnit
       g.cur_fn_void = true
+      g.cur_sret_ptr = ""
       g.block_term = false
       g.immortal_regs = Map([])
       g.immortal_slots = Map([])
@@ -75721,9 +76902,11 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   }
   out.write_string("\n")
 
+  let wrap_buf = StringBuilder()
+  qbe_emit_fn_wrappers(g, wrap_buf)
   qbe_emit_enum_drops(g, out)
   qbe_emit_helper_drops(g, out)
-  qbe_emit_fn_wrappers(g, out)
+  out.write_builder(wrap_buf)
   qbe_emit_black_box_fns(g, out)
 
   let mut ei = 0
@@ -76052,6 +77235,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     g.cur_ret_ty = TUnit
     g.cur_ret_abi_ty = TUnit
     g.cur_fn_void = true
+    g.cur_sret_ptr = ""
     g.block_term = false
     g.cur_lbl = "@start"
     g.inline_ret_lbl = ""
@@ -76163,9 +77347,11 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
   out.write_string("\n")
 
+  let wrap_buf = StringBuilder()
+  qbe_emit_fn_wrappers(g, wrap_buf)
   qbe_emit_enum_drops(g, out)
   qbe_emit_helper_drops(g, out)
-  qbe_emit_fn_wrappers(g, out)
+  out.write_builder(wrap_buf)
   qbe_emit_black_box_fns(g, out)
 
   let mut ei = 0
@@ -76470,6 +77656,7 @@ pub fn emit_qbe_benches_target(
     g.cur_ret_ty = TInt
     g.cur_ret_abi_ty = TInt
     g.cur_fn_void = false
+    g.cur_sret_ptr = ""
     g.block_term = false
     g.cur_lbl = "@start"
     g.inline_ret_lbl = ""
@@ -76613,9 +77800,11 @@ pub fn emit_qbe_benches_target(
   }
   out.write_string("data $__pion_bench_elapsed_us = align 8 { z 8 }\n\n")
 
+  let wrap_buf = StringBuilder()
+  qbe_emit_fn_wrappers(g, wrap_buf)
   qbe_emit_enum_drops(g, out)
   qbe_emit_helper_drops(g, out)
-  qbe_emit_fn_wrappers(g, out)
+  out.write_builder(wrap_buf)
   qbe_emit_black_box_fns(g, out)
 
   let mut ei = 0
