@@ -767,6 +767,9 @@ def cmd_obj(objpath, asmpath):
             else:
                 ep_list = sorted(scopes)
                 if shrunk_by_near_br:
+                    # Relaxed check for near-branch shrinkage: body offsets differ from the
+                    # far-branch text assembly, so verify scope count here and enforce exact
+                    # per-epilogue code kinds, unwind replay, and `ret` opcode at start+4*eninsn below.
                     if len(ep_list) != len(starts):
                         fail("%s: epilogue scope count %d != text epilogues %d" % (fname, len(ep_list), len(starts)))
                 elif [s for s, _ in ep_list] != sorted(starts):

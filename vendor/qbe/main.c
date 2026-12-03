@@ -772,7 +772,7 @@ usage(FILE *hf, char *prog)
 	fprintf(hf, "%s [OPTIONS] {file.ssa, -}\n", prog);
 	fprintf(hf, "\t%-18s prints this help\n", "-h");
 	fprintf(hf, "\t%-18s output to file\n", "-o file");
-	fprintf(hf, "\t%-18s emit .o directly (arm64_apple Mach-O / arm64_win COFF / arm64 & amd64_sysv ELF64)\n", "--obj");
+	fprintf(hf, "\t%-18s emit .o directly (arm64_apple/ios* Mach-O / arm64_win & amd64_win COFF / arm64, android_* & amd64_sysv ELF64)\n", "--obj");
 	fprintf(hf, "\t%-18s batch emit .o pairs <in.ssa> <out.o>...\n", "--obj-batch");
 	fprintf(hf, "\t%-18s amd64_win / arm64_win: Microsoft unwind info (.seh_* / .pdata+.xdata)\n", "--seh");
 	fprintf(hf, "\t%-18s macOS platform version (e.g. 15.0)\n", "--macos-ver <ver>");
