@@ -1979,9 +1979,11 @@ fn drv_cas_key_disk_bytes(world : World, cache_dir : String, ek : String) -> Int
   let mut i = 0
   while i < files.length() {
     let (bucket, rel) = files[i]
-    match drv_lstat_regular_size_allow_empty(world, cache_dir + "/" + bucket + "/" + rel) {
-      Some(sz) => total = total + sz
-      None => ()
+    if drv_lstat_kind(cache_dir + "/" + bucket) == 2 {
+      match drv_lstat_regular_size_allow_empty(world, cache_dir + "/" + bucket + "/" + rel) {
+        Some(sz) => total = total + sz
+        None => ()
+      }
     }
     i = i + 1
   }
@@ -3619,26 +3621,46 @@ fn drv_cas_pin_and_verify(
 }
 
 ///|
-/// Linearizes a cold CAS publish with concurrent eviction:
-/// 1. Requires an active pin session (`pin.lock_handle >= 0L`);
-/// 2. Adds all `keys` and atomically flushes the pin file;
-/// 3. Acquires `index.tsv.lock` and atomically renames `src_tmp` -> `dst_cas`
-///    while holding the lock.
-/// Returns `false` if pinning or locking fails (leaving `src_tmp` intact so
-/// the caller can fall back to using `src_tmp` privately for this run).
-/// Strict locked CAS publication: requires a live pin session and `index.tsv.lock`
-/// so concurrent eviction/sweeper cannot race with publication. Returns `false`
-/// (leaving `src_tmp` intact for private fallback) if pinning or locking fails.
-fn drv_cas_publish_file_pinned_strict(
+/// Strict variant of `drv_cas_pin_and_verify` for shared executables/Wasm
+/// modules that are about to be executed: refuses to trust a shared CAS hit
+/// unless a live pin session holds and flushes the key under `index.tsv.lock`.
+fn drv_cas_pin_and_verify_strict(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  keys : Array[String],
+  verify_paths : Array[String],
+) -> Bool {
+  if pin.lock_handle < 0L {
+    return false
+  }
+  drv_cas_pin_and_verify_ex(world, cache_dir, pin, keys, verify_paths, false)
+}
+
+///|
+fn drv_cas_effective_exec_pin(pin : DrvCasPinSession) -> DrvCasPinSession {
+  match pin.handoff {
+    Some(cp) => cp
+    None => pin
+  }
+}
+
+///|
+/// Strict locked CAS publication returning a 3-state status:
+/// - `1`: pinned, flushed, locked, verified non-empty, and published at `dst_cas`
+/// - `0`: pinning or `index.tsv.lock` unavailable (`src_tmp` left intact)
+/// - `-1`: `src_tmp` invalid or `fs_rename` failed despite holding pin + lock
+///         (e.g. `dst_cas` is a directory; `src_tmp` left intact for callers)
+fn drv_cas_publish_file_pinned_status(
   world : World,
   cache_dir : String,
   pin : DrvCasPinSession,
   keys : Array[String],
   src_tmp : String,
   dst_cas : String,
-) -> Bool {
+) -> Int {
   if pin.lock_handle < 0L {
-    return false
+    return 0
   }
   let mut ki = 0
   while ki < keys.length() {
@@ -3646,11 +3668,11 @@ fn drv_cas_publish_file_pinned_strict(
     ki = ki + 1
   }
   if !drv_cas_pin_flush(world, pin) {
-    return false
+    return 0
   }
   let lk = drv_cas_index_lock(world, cache_dir)
   if lk < 0L {
-    return false
+    return 0
   }
   let ok = match drv_lstat_regular_size(world, src_tmp) {
     None => false
@@ -3671,14 +3693,10 @@ fn drv_cas_publish_file_pinned_strict(
       }
   }
   c_fs_unlock(lk)
-  ok
+  if ok { 1 } else { -1 }
 }
 
 ///|
-/// Best-effort locked CAS publication for default-output `build`/`run`:
-/// uses `drv_cas_publish_file_pinned_strict` when pinning and `index.tsv.lock`
-/// are available, and falls back to `drv_publish_tmp` (skipping LRU update per
-/// SPEC when `index.tsv.lock` or `pins/` is unavailable) so builds never fail.
 fn drv_cas_publish_file_pinned(
   world : World,
   cache_dir : String,
@@ -3687,10 +3705,7 @@ fn drv_cas_publish_file_pinned(
   src_tmp : String,
   dst_cas : String,
 ) -> Bool {
-  if drv_cas_publish_file_pinned_strict(world, cache_dir, pin, keys, src_tmp, dst_cas) {
-    return true
-  }
-  drv_publish_tmp(world, src_tmp, dst_cas, true)
+  drv_cas_publish_file_pinned_status(world, cache_dir, pin, keys, src_tmp, dst_cas) == 1
 }
 
 ///|
@@ -3933,12 +3948,19 @@ fn drv_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
 }
 
 ///|
-fn drv_cas_strip_opt_suffix(s : String, suf : String) -> String {
-  if drv_ends_with(s, suf) {
-    slice_str(s, 0, s.length() - suf.length())
-  } else {
-    s
+fn drv_cas_strip_one_suffix(name : String, suffixes : Array[String]) -> Option[String] {
+  let mut i = 0
+  while i < suffixes.length() {
+    let suf = suffixes[i]
+    if suf.length() == 0 {
+      return Some(name)
+    }
+    if drv_ends_with(name, suf) {
+      return Some(slice_str(name, 0, name.length() - suf.length()))
+    }
+    i = i + 1
   }
+  None
 }
 
 ///|
@@ -3991,22 +4013,22 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
     return drv_ends_with(name, ".tsv")
   }
   if bucket == "testbin" {
-    let s1 = drv_cas_strip_opt_suffix(name, ".syms")
-    let s2 = drv_cas_strip_opt_suffix(
-      drv_cas_strip_opt_suffix(drv_cas_strip_opt_suffix(s1, ".exe"), ".wasm"),
-      ".o",
-    )
-    return (s2.length() == 16 || s2.length() == 64) && drv_is_lower_hex_slice(s2, 0, s2.length())
+    match drv_cas_strip_one_suffix(name, [".exe.syms", ".wasm.syms", ".syms", ".exe", ".wasm", ".o", ""]) {
+      Some(stem) =>
+        (stem.length() == 16 || stem.length() == 64) && drv_is_lower_hex_slice(stem, 0, stem.length())
+      None => false
+    }
+  } else if bucket == "bin" || bucket == "benchbin" {
+    match drv_cas_strip_one_suffix(
+      name,
+      [".exe.root.syms", ".root.syms", ".exe.syms", ".wasm.syms", ".syms", ".exe", ".wasm", ".o", ""],
+    ) {
+      Some(stem) => drv_cas_has_hex_key_suffix(stem)
+      None => false
+    }
+  } else {
+    false
   }
-  if bucket == "bin" || bucket == "benchbin" {
-    let s1 = drv_cas_strip_opt_suffix(drv_cas_strip_opt_suffix(name, ".root.syms"), ".syms")
-    let s2 = drv_cas_strip_opt_suffix(
-      drv_cas_strip_opt_suffix(drv_cas_strip_opt_suffix(s1, ".exe"), ".wasm"),
-      ".o",
-    )
-    return drv_cas_has_hex_key_suffix(s2)
-  }
-  false
 }
 
 ///|
@@ -4369,20 +4391,6 @@ fn drv_cas_post_run_evict(
   pin : DrvCasPinSession,
   keep_keys : Array[String],
 ) -> Unit {
-  // Hand off final output keys to caller's execution pin (e.g. `pionc run`)
-  // BEFORE releasing this build's pin so there is zero unpinned window.
-  match pin.handoff {
-    Some(cp) =>
-      if cp.lock_handle >= 0L && keep_keys.length() > 0 {
-        let mut ci = 0
-        while ci < keep_keys.length() {
-          drv_cas_pin_add(cp, keep_keys[ci])
-          ci = ci + 1
-        }
-        let _ = drv_cas_pin_flush(world, cp)
-      }
-    None => ()
-  }
   let index_path = cache_dir + "/index.tsv"
   let lk = drv_cas_index_lock(world, cache_dir)
   if lk < 0L {
@@ -10250,16 +10258,44 @@ fn drv_link_objects_cas_pinned(
     tmp,
     quiet,
   )
+  let mut drop_stage = true
   let res : Result[String, String] = match linked {
     Err(e) => Err(e)
     Ok(_) =>
-      if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp, out_bin) {
-        Ok(out_bin)
+      if !drv_is_nonempty_regular_file(world, tmp) {
+        let _ = fs_remove(world, tmp)
+        Err("linker produced no output for " + out_bin)
       } else {
-        Err("failed to pin and publish CAS binary " + out_bin)
+        let pub_st = drv_cas_publish_file_pinned_status(
+          world,
+          cache_dir,
+          drv_cas_effective_exec_pin(pin),
+          [pin_key],
+          tmp,
+          out_bin,
+        )
+        if pub_st == 1 {
+          Ok(out_bin)
+        } else if pub_st == 0 {
+          match pin.handoff {
+            Some(cp) => {
+              cp.temp_dirs.push(stage)
+              drop_stage = false
+              Ok(tmp)
+            }
+            None => drv_publish_tool_output(world, tmp, out_bin, true, "linker")
+          }
+        } else {
+          let _ = fs_remove(world, tmp)
+          Err("failed to move linker output into " + out_bin)
+        }
       }
   }
-  drv_staged_result(res, drv_drop_out_stage(world, stage))
+  if drop_stage {
+    drv_staged_result(res, drv_drop_out_stage(world, stage))
+  } else {
+    res
+  }
 }
 
 ///|
@@ -10459,8 +10495,17 @@ fn drv_try_hit_native_bin(
   if !eligible {
     return None
   }
-  if drv_is_nonempty_regular_file(world, cached_bin) &&
-    drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin]) {
+  let hit_ok = if out_bin_arg == "" {
+    match pin.handoff {
+      Some(cp) =>
+        drv_cas_pin_and_verify_strict(world, cache_dir, cp, [bin_cas_key], [cached_bin])
+      None =>
+        drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
+    }
+  } else {
+    drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
+  }
+  if drv_is_nonempty_regular_file(world, cached_bin) && hit_ok {
     let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1" ||
       drv_env_str(world, "PION_TRACE_CAS") == "1"
     if trace_cas {
@@ -10671,15 +10716,15 @@ fn drv_link_native_bin_cached(
       drv_cas_pin_close(world, pin)
       return res
     }
-    let published = drv_cas_publish_file_pinned(
+    let pub_st = drv_cas_publish_file_pinned_status(
       world,
       cache_dir,
-      pin,
+      drv_cas_effective_exec_pin(pin),
       [bin_cas_key],
       linked_tmp,
       cached_bin,
     )
-    if published {
+    if pub_st == 1 {
       let sz = fs_size(world, cached_bin)
       drv_cas_record_and_evict_pinned(
         world,
@@ -10691,6 +10736,23 @@ fn drv_link_native_bin_cached(
       let res = drv_staged_result(Ok(cached_bin), drv_drop_out_stage(world, stage))
       drv_cas_post_run_evict(world, cache_dir, pin, [bin_cas_key])
       return res
+    }
+    if pub_st < 0 {
+      let _ = fs_remove(world, linked_tmp)
+      let res = drv_staged_result(
+        Err("failed to move linker output into " + cached_bin),
+        drv_drop_out_stage(world, stage),
+      )
+      drv_cas_pin_close(world, pin)
+      return res
+    }
+    match pin.handoff {
+      Some(cp) => {
+        cp.temp_dirs.push(stage)
+        drv_cas_post_run_evict(world, cache_dir, pin, [])
+        return Ok(linked_tmp)
+      }
+      None => ()
     }
     let pub_res = drv_publish_tool_output(
       world,
@@ -10705,6 +10767,7 @@ fn drv_link_native_bin_cached(
   }
   let uncached_name = "uncached_" + drv_cas_safe_stem(root_pkg) + "_" + bin_key16
   let default_bin = cache_dir + "/bin/" + uncached_name
+  let default_exe = drv_linked_exe_path(qbe_target, default_bin)
   let final_bin = if out_bin_arg != "" { out_bin_arg } else { default_bin }
   let res : Result[String, String] = if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
@@ -10722,8 +10785,7 @@ fn drv_link_native_bin_cached(
       false,
     )
   } else {
-    let out_exe = drv_linked_exe_path(qbe_target, default_bin)
-    let (_, out_bname) = drv_split_dir_base(world, out_exe)
+    let (_, out_bname) = drv_split_dir_base(world, default_exe)
     let ukey = "nativebin:" + out_bname
     if !cas_is_safe_key(ukey) {
       Err("invalid CAS binary key: " + ukey)
@@ -10748,21 +10810,22 @@ fn drv_link_native_bin_cached(
   let uncached_keep : Array[String] = []
   if out_bin_arg == "" {
     match res {
-      Ok(out_p) => {
-        let (_, bname) = drv_split_dir_base(world, out_p)
-        let ukey = "nativebin:" + bname
-        if cas_is_safe_key(ukey) {
-          let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
-          drv_cas_record_and_evict_pinned(
-            world,
-            cache_dir,
-            ukey,
-            sz,
-            pin,
-          )
-          uncached_keep.push(ukey)
+      Ok(out_p) =>
+        if out_p == default_exe {
+          let (_, bname) = drv_split_dir_base(world, out_p)
+          let ukey = "nativebin:" + bname
+          if cas_is_safe_key(ukey) {
+            let sz = drv_cas_key_disk_bytes(world, cache_dir, ukey)
+            drv_cas_record_and_evict_pinned(
+              world,
+              cache_dir,
+              ukey,
+              sz,
+              pin,
+            )
+            uncached_keep.push(ukey)
+          }
         }
-      }
       Err(_) => ()
     }
   }
@@ -15570,10 +15633,20 @@ fn drv_build_wasm_targets(
         )
         let wasm_cas_key = "wasmbin:" + wasm_bin_key
         let cached_wasm = cache_dir + "/bin/wasm_" + wasm_bin_key + ".wasm"
+        let wasm_hit_ok = if out_bin_arg == "" {
+          match pin.handoff {
+            Some(cp) =>
+              drv_cas_pin_and_verify_strict(world, cache_dir, cp, [wasm_cas_key], [cached_wasm])
+            None =>
+              drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_cas_key], [cached_wasm])
+          }
+        } else {
+          drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_cas_key], [cached_wasm])
+        }
         if emit_ssa_path == "" &&
           drv_is_nonempty_regular_file(world, cached_wasm) &&
           (prof_mask == 0 || drv_is_regular_file(cached_wasm + ".syms")) &&
-          drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_cas_key], [cached_wasm]) {
+          wasm_hit_ok {
           if new_keys.length() > 0 {
             drv_cas_record_batch_and_evict_pinned(
               world,
@@ -15762,7 +15835,21 @@ fn drv_build_wasm_targets(
             Ok(_) => ()
           }
         }
-        if drv_cas_publish_file_pinned(world, cache_dir, pin, [wasm_cas_key], tmp_bin, cached_wasm) {
+        let wwhat = if wopt_bin != "" { "wasm-opt" } else { "wasm emit" }
+        if !drv_is_nonempty_regular_file(world, tmp_bin) {
+          let _ = fs_remove(world, tmp_bin)
+          drv_cas_pin_close(world, pin)
+          return Err(wwhat + " produced no output for " + cached_wasm)
+        }
+        let wpub_st = drv_cas_publish_file_pinned_status(
+          world,
+          cache_dir,
+          drv_cas_effective_exec_pin(pin),
+          [wasm_cas_key],
+          tmp_bin,
+          cached_wasm,
+        )
+        if wpub_st == 1 {
           let mut syms_sz = 0L
           if prof_mask != 0 {
             let _ = drv_write_cas_text_atomic(world, cached_wasm + ".syms", merged_wasm_syms)
@@ -15810,11 +15897,35 @@ fn drv_build_wasm_targets(
             drv_cas_post_run_evict(world, cache_dir, pin, [])
             return copied
           }
-          if prof_mask != 0 {
-            let _ = drv_write_text_atomic(world, tmp_bin + ".syms", merged_wasm_syms)
+          if wpub_st < 0 {
+            let _ = fs_remove(world, tmp_bin)
+            drv_cas_pin_close(world, pin)
+            return Err("failed to move " + wwhat + " output into " + cached_wasm)
           }
-          drv_cas_post_run_evict(world, cache_dir, pin, [])
-          return Ok(tmp_bin)
+          match pin.handoff {
+            Some(cp) => {
+              cp.temp_files.push(tmp_bin)
+              if prof_mask != 0 {
+                let _ = drv_write_text_atomic(world, tmp_bin + ".syms", merged_wasm_syms)
+                cp.temp_files.push(tmp_bin + ".syms")
+              }
+              drv_cas_post_run_evict(world, cache_dir, pin, [])
+              return Ok(tmp_bin)
+            }
+            None => {
+              let pub_res = drv_publish_tool_output(world, tmp_bin, cached_wasm, true, wwhat)
+              if prof_mask != 0 {
+                match pub_res {
+                  Ok(p) => {
+                    let _ = drv_write_cas_text_atomic(world, p + ".syms", merged_wasm_syms)
+                  }
+                  Err(_) => ()
+                }
+              }
+              drv_cas_post_run_evict(world, cache_dir, pin, [])
+              return pub_res
+            }
+          }
         }
       }
       None => ()
@@ -15931,9 +16042,13 @@ fn drv_build_wasm_targets(
           drv_cas_pin_close(world, wpin)
           return Err("failed to verify published wasm artifact: " + p)
         }
-        let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
-        drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
-        drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
+        if p == final_wasm {
+          let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
+          drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
+          drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
+        } else {
+          drv_cas_post_run_evict(world, cache_dir, wpin, [])
+        }
       }
       Ok(p)
     }
@@ -15966,15 +16081,40 @@ fn drv_write_wasm_out_cas_pinned(
     Err(e) => return Err(e)
   }
   let tmp_wasm = stage + "/" + out_base
+  let mut drop_stage = true
+  let finish_staged = fn(what : String) -> Result[String, String] {
+    if !drv_is_nonempty_regular_file(world, tmp_wasm) {
+      let _ = fs_remove(world, tmp_wasm)
+      return Err(what + " produced no output for " + final_wasm)
+    }
+    let pub_st = drv_cas_publish_file_pinned_status(
+      world,
+      cache_dir,
+      drv_cas_effective_exec_pin(pin),
+      [pin_key],
+      tmp_wasm,
+      final_wasm,
+    )
+    if pub_st == 1 {
+      return Ok(final_wasm)
+    }
+    if pub_st < 0 {
+      let _ = fs_remove(world, tmp_wasm)
+      return Err("failed to move " + what + " output into " + final_wasm)
+    }
+    match pin.handoff {
+      Some(cp) => {
+        cp.temp_dirs.push(stage)
+        drop_stage = false
+        Ok(tmp_wasm)
+      }
+      None => drv_publish_tool_output(world, tmp_wasm, final_wasm, true, what)
+    }
+  }
   let out : Result[String, String] = if wopt_bin == "" {
     match fs_write_bytes(world, tmp_wasm, wasm_bytes) {
       Err(e) => Err("failed to write wasm file " + tmp_wasm + ": " + e)
-      Ok(_) =>
-        if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp_wasm, final_wasm) {
-          Ok(final_wasm)
-        } else {
-          Err("failed to pin and publish CAS wasm " + final_wasm)
-        }
+      Ok(_) => finish_staged("wasm emit")
     }
   } else {
     match drv_make_out_stage(world, out_dir) {
@@ -15990,18 +16130,17 @@ fn drv_write_wasm_out_cas_pinned(
         )
         let published : Result[String, String] = match opt {
           Err(e) => Err(e)
-          Ok(_) =>
-            if drv_cas_publish_file_pinned(world, cache_dir, pin, [pin_key], tmp_wasm, final_wasm) {
-              Ok(final_wasm)
-            } else {
-              Err("failed to pin and publish CAS wasm " + final_wasm)
-            }
+          Ok(_) => finish_staged("wasm-opt")
         }
         drv_staged_result(published, drv_drop_out_stage(world, raw_stage))
       }
     }
   }
-  drv_staged_result(out, drv_drop_out_stage(world, stage))
+  if drop_stage {
+    drv_staged_result(out, drv_drop_out_stage(world, stage))
+  } else {
+    out
+  }
 }
 
 ///|
@@ -36028,7 +36167,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let cached_wasm = bb_dir + "/" + wname
     let w_cas_key = "benchbin:" + wname
     let wasm_hit = drv_is_nonempty_regular_file(world, cached_wasm) &&
-      drv_cas_pin_and_verify(world, cache_dir, pin, [w_cas_key], [cached_wasm])
+      drv_cas_pin_and_verify_strict(world, cache_dir, pin, [w_cas_key], [cached_wasm])
     let mut wasm_shared = wasm_hit
     if !wasm_hit {
       let eff_names = prof_mask != 0
@@ -36055,15 +36194,24 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       let tmp_wasm = wstage + "/" + wname
       match drv_write_wasm_out(world, tmp_wasm, wasm_bytes, wopt_bin, eff_names, false) {
         Err(e) => {
-          let _ = drv_drop_out_stage(world, wstage)
+          let drop_res = drv_drop_out_stage(world, wstage)
           drv_cas_pin_close(world, pin)
-          return drv_cmd_fail(world, as_json, e)
+          match drv_staged_result(Err(e), drop_res) {
+            Err(msg) => return drv_cmd_fail(world, as_json, msg)
+            Ok(_) => return drv_cmd_fail(world, as_json, e)
+          }
         }
         Ok(_) => ()
       }
       if cas_is_safe_key(w_cas_key) &&
-        drv_cas_publish_file_pinned_strict(world, cache_dir, pin, [w_cas_key], tmp_wasm, cached_wasm) {
-        let _ = drv_drop_out_stage(world, wstage)
+        drv_cas_publish_file_pinned(world, cache_dir, pin, [w_cas_key], tmp_wasm, cached_wasm) {
+        match drv_drop_out_stage(world, wstage) {
+          Err(ce) => {
+            drv_cas_pin_close(world, pin)
+            return drv_cmd_fail(world, as_json, ce)
+          }
+          Ok(_) => ()
+        }
         wasm_shared = true
         bench_bin_path = cached_wasm
       } else {
@@ -36255,7 +36403,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let obj_name = safe_b_pkg + "_" + bkey + ".o"
     let bin_cas_key = "benchbin:" + bin_name
     let nat_hit = drv_is_nonempty_regular_file(world, cached_bin) &&
-      drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
+      drv_cas_pin_and_verify_strict(world, cache_dir, pin, [bin_cas_key], [cached_bin])
     let mut nat_shared = nat_hit
     if nat_hit {
       bench_bin_path = cached_bin
@@ -36301,15 +36449,24 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       let _ = fs_remove(world, ssa_tmp)
       match built_res {
         Err(e) => {
-          let _ = drv_drop_out_stage(world, bstage)
+          let drop_res = drv_drop_out_stage(world, bstage)
           drv_cas_pin_close(world, pin)
-          return drv_cmd_fail(world, as_json, e)
+          match drv_staged_result(Err(e), drop_res) {
+            Err(msg) => return drv_cmd_fail(world, as_json, msg)
+            Ok(_) => return drv_cmd_fail(world, as_json, e)
+          }
         }
         Ok(_) => ()
       }
       if cas_is_safe_key(bin_cas_key) &&
-        drv_cas_publish_file_pinned_strict(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin) {
-        let _ = drv_drop_out_stage(world, bstage)
+        drv_cas_publish_file_pinned(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin) {
+        match drv_drop_out_stage(world, bstage) {
+          Err(ce) => {
+            drv_cas_pin_close(world, pin)
+            return drv_cmd_fail(world, as_json, ce)
+          }
+          Ok(_) => ()
+        }
         nat_shared = true
         bench_bin_path = cached_bin
       } else {
@@ -36379,15 +36536,24 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     save_path,
     compare_path,
   )
+  let mut final_rc = run_rc
   if private_bench_stage.length() > 0 {
-    let _ = drv_drop_out_stage(world, private_bench_stage)
+    match drv_drop_out_stage(world, private_bench_stage) {
+      Err(ce) =>
+        if final_rc == 0 {
+          final_rc = drv_cmd_fail(world, as_json, ce)
+        } else {
+          io_eprintln(world, "warning: " + ce)
+        }
+      Ok(_) => ()
+    }
   }
-  if run_rc == 0 {
+  if final_rc == 0 {
     drv_cas_post_run_evict(world, cache_dir, pin, bench_keep_keys)
   } else {
     drv_cas_pin_close(world, pin)
   }
-  run_rc
+  final_rc
 }
 
 ///|

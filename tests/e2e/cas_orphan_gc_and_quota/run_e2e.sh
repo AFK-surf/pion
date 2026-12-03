@@ -199,8 +199,11 @@ protected_non_allowlisted = [
     os.path.join(cas, "obj", "some_key.lock"),
     os.path.join(cas, "testmeta", "metadata.json"),
     os.path.join(cas, "bin", "user_notes.txt"),
+    os.path.join(cas, "bin", "app_0123456789abcdef.wasm.exe"),
     os.path.join(cas, "testbin", "README.md"),
+    os.path.join(cas, "testbin", "1234567890abcdef.wasm.exe"),
     os.path.join(cas, "benchbin", "custom.bin"),
+    os.path.join(cas, "benchbin", "app_0123456789abcdef.o.wasm"),
 ]
 for pf in protected_non_allowlisted:
     os.makedirs(os.path.dirname(pf), exist_ok=True)
@@ -406,11 +409,13 @@ with open(new_p, "wb") as f:
 if not is_root:
     with open(old_p, "wb") as f:
         f.write(b"O" * 800)
+    expected_evicted = 1
     expected_after = 800
     os.chmod(os.path.join(cas, "sig"), 0o555)
 else:
     os.makedirs(old_p, exist_ok=True)
-    expected_after = 0
+    expected_evicted = 0
+    expected_after = 600
 with open(os.path.join(cas, "index.tsv"), "w") as f:
     f.write(f"{k_old}\t800\t100\n")
     f.write(f"{k_new}\t600\t200\n")
@@ -422,12 +427,39 @@ try:
     info = json.loads(res.stdout)
     assert info["ok"] is True, info
     assert info["failed_evictions"] == 1, f"expected failed_evictions=1, got {info}"
-    assert info["evicted"] == 1, f"expected newer removable entry evicted when oldest fails, got {info}"
+    assert info["evicted"] == expected_evicted, f"expected evicted={expected_evicted}, got {info}"
     assert info["after_bytes"] == expected_after, f"expected after_bytes={expected_after}, got {info}"
-    assert not os.path.exists(new_p), "newer removable entry was not evicted!"
+    if not is_root:
+        assert not os.path.exists(new_p), "newer removable entry was not evicted!"
+    else:
+        assert os.path.exists(new_p), "under root dir-recompute (600 <= 1024), newer entry should stay!"
 finally:
     if not is_root:
         os.chmod(os.path.join(cas, "sig"), 0o755)
+PY
+
+# Symlinked bucket itself: failed eviction recomputation MUST NOT count external target bytes into quota!
+CAS4_BSYM="$TMP_DIR/cas4_bsym"
+EXT_BSYM="$TMP_DIR/ext_bsym_dir"
+mkdir -p "$CAS4_BSYM" "$EXT_BSYM"
+python3 - "$CAS4_BSYM" "$EXT_BSYM" "$PIONC" <<'PY'
+import json, os, subprocess, sys
+cas, ext, pionc = sys.argv[1], sys.argv[2], sys.argv[3]
+target = os.path.join(ext, "app_0123456789abcdef")
+with open(target, "wb") as f:
+    f.write(b"Z" * 1048576)
+os.symlink(ext, os.path.join(cas, "bin"))
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write("nativebin:app_0123456789abcdef\t2048\t100\n")
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+env["PION_CACHE_MAX_KB"] = "1"
+res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+info = json.loads(res.stdout)
+assert info["ok"] is True, info
+assert info["failed_evictions"] == 1, f"expected failed_evictions=1 for symlinked bin bucket, got {info}"
+assert info["after_bytes"] == 0, f"symlinked bucket target bytes leaked into after_bytes: {info}"
+assert os.path.getsize(target) == 1048576, "external symlinked target was modified!"
 PY
 echo "(4) 30% binary sub-quota + partial-failed-eviction recomputation + skip-failed retry -> OK"
 
@@ -682,22 +714,40 @@ PION_CACHE_DIR="$CAS6_NOLOCK" "$PIONC" build --target wasm32 "$TMP_DIR/hello wor
 OUT_NL="$(PION_CACHE_DIR="$CAS6_NOLOCK" "$PIONC" run "$TMP_DIR/hello world.pion")"
 [ "$OUT_NL" = "ok_space" ] || { echo "FAIL: native run failed with unavailable index.tsv.lock: '$OUT_NL'" >&2; exit 1; }
 
-# pins/ unavailable (regular file): cold bench runs privately without publishing unpinned benchbin/ or index.tsv!
+# pins/ unavailable (regular file): cold AND warm bench + run execute privately without publishing unpinned bin/benchbin or index.tsv!
 CAS6_NOPINS="$TMP_DIR/cas6_nopins"
 mkdir -p "$CAS6_NOPINS"
 printf 'not-a-dir' > "$CAS6_NOPINS/pins"
 PION_CACHE_DIR="$CAS6_NOPINS" "$PIONC" bench --json --iters 1 --samples 1 "$TMP_DIR/b.pion" > /dev/null
+OUT_NP_RUN="$(PION_CACHE_DIR="$CAS6_NOPINS" "$PIONC" run "$TMP_DIR/hello world.pion")"
+[ "$OUT_NP_RUN" = "ok_space" ] || { echo "FAIL: native run without pins/ failed: '$OUT_NP_RUN'" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  OUT_NP_WRUN="$(PION_CACHE_DIR="$CAS6_NOPINS" "$PIONC" run --target wasm32 "$TMP_DIR/hello world.pion")"
+  [ "$OUT_NP_WRUN" = "ok_space" ] || { echo "FAIL: wasm run without pins/ failed: '$OUT_NP_WRUN'" >&2; exit 1; }
+fi
 python3 - "$CAS6_NOPINS" <<'PY'
 import os, sys
 cas = sys.argv[1]
-bb = os.path.join(cas, "benchbin")
-left_bb = os.listdir(bb) if os.path.isdir(bb) else []
-assert left_bb == [], f"cold bench without pins/ published unpinned artifacts: {left_bb}"
+for b in ("benchbin", "bin"):
+    d = os.path.join(cas, b)
+    left = os.listdir(d) if os.path.isdir(d) else []
+    assert left == [], f"run/bench without pins/ published unpinned artifacts in {b}/: {left}"
 idx_p = os.path.join(cas, "index.tsv")
 if os.path.isfile(idx_p):
-    rows = [l for l in open(idx_p) if l.strip().startswith("benchbin:")]
-    assert rows == [], f"cold bench without pins/ registered benchbin in index.tsv: {rows}"
+    rows = [l for l in open(idx_p) if l.strip().startswith(("benchbin:", "nativebin:", "wasmbin:"))]
+    assert rows == [], f"run/bench without pins/ registered shared bin in index.tsv: {rows}"
 PY
-echo "(5-6) symlink CAS, strict bench+prune handshake, run live-pin handoff, nolock/nopins fallbacks -> OK"
+
+# Blocked shared .o destination: `--emit-obj` MUST still export valid private .o (publish failure keeps src_tmp intact)!
+CAS6_EMITOBJ="$TMP_DIR/cas6_emitobj"
+mkdir -p "$CAS6_EMITOBJ"
+PION_CACHE_DIR="$CAS6_EMITOBJ" "$PIONC" build --emit-obj "$TMP_DIR/emitted1.o" "$TMP_DIR/hello world.pion"
+OBJ_NAME="$(ls "$CAS6_EMITOBJ/obj" | grep '\.o$' | head -n 1)"
+[ -n "$OBJ_NAME" ] || { echo "FAIL: expected cached .o in cas6_emitobj/obj" >&2; exit 1; }
+rm -f "$CAS6_EMITOBJ/obj/$OBJ_NAME"
+mkdir -p "$CAS6_EMITOBJ/obj/$OBJ_NAME"
+PION_CACHE_DIR="$CAS6_EMITOBJ" "$PIONC" build --emit-obj "$TMP_DIR/emitted2.o" "$TMP_DIR/hello world.pion"
+[ -s "$TMP_DIR/emitted2.o" ] || { echo "FAIL: --emit-obj failed when shared .o path was blocked by a directory" >&2; exit 1; }
+echo "(5-6) symlink CAS, strict bench+prune handshake, run live-pin, nolock/nopins/blocked-obj fallbacks -> OK"
 
 echo "PASS: cas_orphan_gc_and_quota"
