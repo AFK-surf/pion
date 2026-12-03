@@ -214,7 +214,7 @@ def main():
             with open(p, "wb") as f:
                 f.write(data)
             os.utime(p, (old_t, old_t))
-        run_pionc(pionc, ["build", hello_src, "-o", os.path.join(tmp, "hello_adopt.exe")], cas4)
+        run_pionc(pionc, ["build", src1, "-o", os.path.join(tmp, "hello_adopt.exe")], cas4)
         assert os.path.isfile(cstub_o) and os.path.getsize(cstub_o) == 2048
         assert os.path.isfile(cstub_d) and os.path.getsize(cstub_d) == 3
         assert os.path.isfile(rc_res) and os.path.getsize(rc_res) == 1024

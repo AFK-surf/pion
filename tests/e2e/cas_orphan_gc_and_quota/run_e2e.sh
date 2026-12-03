@@ -909,6 +909,51 @@ ci_obj = os.path.join(sys.argv[1], "obj")
 rc_p = os.path.join(ci_obj, "rc_" + ("a1b2c3d4" * 8) + ".res")
 assert not os.path.exists(rc_p), "adopted rc_.res was not evicted under PION_CACHE_MAX_MB=1"
 PY
-echo "(7) cross-toolchain cstub/rc adoption on automatic orphan sweep + HIT + LRU eviction -> OK"
+
+# Explicit `pionc cache prune` on a freshly restored cstub/rc cache (no index.tsv) MUST
+# adopt valid entries before LRU trimming (keep under budget, evict if over budget, sweep bad orphans)
+CAS7_PRUNE="$TMP_DIR/cas7_prune"
+mkdir -p "$CAS7_PRUNE/obj"
+python3 - "$CAS7_PRUNE" <<'PY'
+import os, sys, time
+obj = os.path.join(sys.argv[1], "obj")
+old_t = time.time() - 7200
+h1 = "1122334455667788" * 4
+h2 = "8877665544332211" * 4
+for name, data in [
+    (f"cstub_{h1}.o", b"C" * 4096),
+    (f"cstub_dep_{h1}.deps", b"v3\n"),
+    (f"rc_{h2}.res", b"R" * 1200000),
+    ("stale_prune_bad.o", b"X" * 1024),
+    (f"cstub_{'0' * 64}.o", b""),
+]:
+    p = os.path.join(obj, name)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    os.utime(p, (old_t, old_t))
+PY
+PION_CACHE_DIR="$CAS7_PRUNE" "$PIONC" cache prune --json > /dev/null
+python3 - "$CAS7_PRUNE" <<'PY'
+import os, sys
+cas = sys.argv[1]
+obj = os.path.join(cas, "obj")
+h1 = "1122334455667788" * 4
+h2 = "8877665544332211" * 4
+assert os.path.isfile(os.path.join(obj, f"cstub_{h1}.o")), "cache prune deleted valid restored cstub .o under budget"
+assert os.path.isfile(os.path.join(obj, f"cstub_dep_{h1}.deps")), "cache prune deleted valid restored cstub .deps under budget"
+assert os.path.isfile(os.path.join(obj, f"rc_{h2}.res")), "cache prune deleted valid restored rc .res under budget"
+assert not os.path.exists(os.path.join(obj, "stale_prune_bad.o")), "cache prune missed stale non-cstub orphan"
+assert not os.path.exists(os.path.join(obj, f"cstub_{'0' * 64}.o")), "cache prune missed 0-byte cstub"
+idx = {l.split("\t")[0]: int(l.split("\t")[1]) for l in open(os.path.join(cas, "index.tsv")) if len(l.split("\t")) == 3}
+assert idx.get(f"cstub_{h1}") == 4096 and idx.get(f"cstub_dep_{h1}") == 3 and idx.get(f"rc_{h2}") == 1200000, idx
+PY
+PION_CACHE_DIR="$CAS7_PRUNE" PION_CACHE_MAX_MB=1 "$PIONC" cache prune --json > /dev/null
+python3 - "$CAS7_PRUNE" <<'PY'
+import os, sys
+obj = os.path.join(sys.argv[1], "obj")
+h2 = "8877665544332211" * 4
+assert not os.path.exists(os.path.join(obj, f"rc_{h2}.res")), "cache prune --max-mb=1 failed to evict adopted >1MiB rc_.res"
+PY
+echo "(7) cross-toolchain cstub/rc adoption on automatic orphan sweep & cache prune + HIT + LRU eviction -> OK"
 
 echo "PASS: cas_orphan_gc_and_quota"

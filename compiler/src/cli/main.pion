@@ -4242,6 +4242,8 @@ fn drv_cas_sweep_orphans(
       j = j + 1
     }
     if adopted_any {
+      // Best-effort persist: adopted files were not unlinked, so a write failure
+      // safely retries adoption on the next sweep without data loss.
       let _ = drv_write_text_atomic(world, index_path, cas_format_index(fresh_entries))
     }
     c_fs_unlock(lk)
@@ -4251,6 +4253,56 @@ fn drv_cas_sweep_orphans(
     removed_files: removed_files,
     removed_bytes: removed_bytes,
   }
+}
+
+///|
+/// Adopts unindexed, non-empty regular cross-toolchain external artifacts in `obj/`
+/// (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`, `rc_<64hex>.res`) into `entries`
+/// under `index.tsv.lock` before LRU eviction in `pionc cache prune`.
+fn drv_cas_adopt_external_obj_entries(
+  world : World,
+  cache_dir : String,
+  entries : Array[CasEntry],
+  now_ms : Int64,
+) -> Bool {
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < entries.length() {
+    seen.set(entries[i].key, true)
+    i = i + 1
+  }
+  let names = drv_cas_list_bucket_nofollow(cache_dir, "obj")
+  let mut adopted_any = false
+  let mut ni = 0
+  while ni < names.length() {
+    let name = names[ni]
+    match cas_adoptable_external_obj_key("obj", name) {
+      Some(adopt_key) =>
+        if !seen.contains(adopt_key) {
+          let c_dir = cache_dir
+          let c_n = name
+          let sz = c_cli_cas_file_size_nofollow(
+            drv_cpath(c_dir),
+            drv_cpath("obj"),
+            drv_cpath(c_n),
+          )
+          if sz > 0L {
+            let mt = fs_mtime_ms(world, cache_dir + "/obj/" + name)
+            let ts = if mt > 0L && mt <= now_ms { mt } else { now_ms }
+            entries.push(CasEntry::{
+              key: adopt_key,
+              bytes: sz,
+              last_access_ms: ts,
+            })
+            seen.set(adopt_key, true)
+            adopted_any = true
+          }
+        }
+      None => ()
+    }
+    ni = ni + 1
+  }
+  adopted_any
 }
 
 ///|
@@ -30796,6 +30848,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
         return drv_cmd_fail(world, as_json, "cannot read CAS index " + index_path)
       }
     }
+    let now = clock_now_ms(world)
+    let _ = drv_cas_adopt_external_obj_entries(world, cache_dir, entries, now)
     let mut before_bytes = 0L
     let mut ei = 0
     while ei < entries.length() {
@@ -30804,7 +30858,6 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     let protected : Array[String] = []
     drv_cas_collect_peer_pins(world, cache_dir, "", protected)
-    let now = clock_now_ms(world)
     let skip_protected : Array[String] = []
     let mut spi = 0
     while spi < protected.length() {
