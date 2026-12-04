@@ -789,6 +789,7 @@ struct SigCbState {
   mut last_ctx_id : Int
   mut last_local_gen : Int
   mut last_slot_gen : Int
+  mut last_cslot_n : Int
 }
 
 ///|
@@ -3837,14 +3838,19 @@ fn sig_materialize_closure(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> String {
+  let mut verify_hit = false
   let st = match ctx.cb_by_site.get(csite) {
     Some(existing_key) =>
       match ctx.cb_states.get(existing_key) {
         Some(existing_st) => {
           if existing_st.last_ctx_id == ctx.ctx_id &&
             existing_st.last_local_gen == ctx.local_gen &&
-            existing_st.last_slot_gen == ctx.shared_slot_gen[0] {
-            return existing_key
+            existing_st.last_slot_gen == ctx.shared_slot_gen[0] &&
+            existing_st.last_cslot_n == ctx.cslot_order.length() {
+            if SIG_VERIFY_CB_CACHE.load() == 0 {
+              return existing_key
+            }
+            verify_hit = true
           }
           existing_st
         }
@@ -3877,6 +3883,7 @@ fn sig_materialize_closure(
             last_ctx_id: -1,
             last_local_gen: -1,
             last_slot_gen: -1,
+            last_cslot_n: -1,
           }
           ctx.cb_states.set(existing_key, fresh)
           ctx.cb_order.push(existing_key)
@@ -3914,6 +3921,7 @@ fn sig_materialize_closure(
         last_ctx_id: -1,
         last_local_gen: -1,
         last_slot_gen: -1,
+        last_cslot_n: -1,
       }
       ctx.cb_by_site.set(csite, cb_key)
       ctx.cb_states.set(cb_key, fresh)
@@ -3922,6 +3930,25 @@ fn sig_materialize_closure(
     }
   }
   let slot_gen_before = ctx.shared_slot_gen[0]
+  let cslot_n_before = ctx.cslot_order.length()
+  let v_fdep = if verify_hit && st.fdep_idx >= 0 { ctx.extra_fdeps[st.fdep_idx] } else { "" }
+  let v_fcallp = if verify_hit && st.fcallp_idx >= 0 { ctx.extra_fdeps[st.fcallp_idx] } else { "" }
+  let v_fret = if verify_hit && st.fret_idx >= 0 { ctx.extra_fdeps[st.fret_idx] } else { "" }
+  let v_extra_n = ctx.extra_fdeps.length()
+  let v_id_n = st.ident_list.length()
+  let v_ca_n = st.call_list.length()
+  let v_fwd_n = st.fwd_callp_list.length()
+  let v_cb_pc_n = st.cb_param_calls.length()
+  let v_cb_pf_n = st.cb_param_fwds.length()
+  let v_mw_n = st.mut_param_writes.length()
+  let v_mf_n = st.mut_param_fwds.length()
+  let v_cmw_n = st.cb_mut_writes.length()
+  let v_cmf_n = st.cb_mut_fwds.length()
+  let v_links_n = ctx.slot_mut_links.length()
+  let v_hub_n = ctx.cslot_hub_lens.length()
+  let v_fw_n = ctx.field_write_order.length()
+  let v_fp_n = ctx.field_put_order.length()
+  let v_local_gen = ctx.local_gen
   let cbound = sig_clone_bound(bound)
   let cparam_idx : Map[String, Int] = Map([])
   let cparam_depth : Map[String, Int] = Map([])
@@ -4059,14 +4086,43 @@ fn sig_materialize_closure(
       ctx.extra_fdeps[st.fret_idx] = fret_line
     }
   }
-  if ctx.shared_slot_gen[0] == slot_gen_before {
+  if verify_hit {
+    let a_fdep = if st.fdep_idx >= 0 { ctx.extra_fdeps[st.fdep_idx] } else { "" }
+    let a_fcallp = if st.fcallp_idx >= 0 { ctx.extra_fdeps[st.fcallp_idx] } else { "" }
+    let a_fret = if st.fret_idx >= 0 { ctx.extra_fdeps[st.fret_idx] } else { "" }
+    if a_fdep != v_fdep ||
+      a_fcallp != v_fcallp ||
+      a_fret != v_fret ||
+      ctx.extra_fdeps.length() != v_extra_n ||
+      st.ident_list.length() != v_id_n ||
+      st.call_list.length() != v_ca_n ||
+      st.fwd_callp_list.length() != v_fwd_n ||
+      st.cb_param_calls.length() != v_cb_pc_n ||
+      st.cb_param_fwds.length() != v_cb_pf_n ||
+      st.mut_param_writes.length() != v_mw_n ||
+      st.mut_param_fwds.length() != v_mf_n ||
+      st.cb_mut_writes.length() != v_cmw_n ||
+      st.cb_mut_fwds.length() != v_cmf_n ||
+      ctx.slot_mut_links.length() != v_links_n ||
+      ctx.cslot_hub_lens.length() != v_hub_n ||
+      ctx.cslot_order.length() != cslot_n_before ||
+      ctx.shared_slot_gen[0] != slot_gen_before ||
+      ctx.field_write_order.length() != v_fw_n ||
+      ctx.field_put_order.length() != v_fp_n ||
+      ctx.local_gen != v_local_gen {
+      panic("PION_SIG_VERIFY_CB_CACHE mismatch on " + st.cb_key + " (site=" + csite + ")")
+    }
+  }
+  if ctx.shared_slot_gen[0] == slot_gen_before && ctx.cslot_order.length() == cslot_n_before {
     st.last_ctx_id = ctx.ctx_id
     st.last_local_gen = ctx.local_gen
     st.last_slot_gen = slot_gen_before
+    st.last_cslot_n = cslot_n_before
   } else {
     st.last_ctx_id = -1
     st.last_local_gen = -1
     st.last_slot_gen = -1
+    st.last_cslot_n = -1
   }
   st.cb_key
 }
@@ -6025,8 +6081,7 @@ fn sig_collect_expr_deps(
       // but capturing an unshadowed outer function parameter or alias conservatively marks it escaped.
       EClosure(cparams, _, cbody, _) =>
         if ctx.param_idx.length() > 0 || ctx.local_callables.length() > 0 {
-          let slot_gen_before = ctx.shared_slot_gen[0]
-  let cbound = sig_clone_bound(bound)
+          let cbound = sig_clone_bound(bound)
           let mut cpi = 0
           while cpi < cparams.length() {
             sig_bound_push(cbound, cparams[cpi].name)
@@ -16490,6 +16545,9 @@ pub struct ConstInitDemandResult {
 let SIG_DEMAND_VERIFY : AtomicInt = AtomicInt::new(0)
 
 ///|
+let SIG_VERIFY_CB_CACHE : AtomicInt = AtomicInt::new(0)
+
+///|
 let SIG_DEMAND_FORCE_FULL : AtomicInt = AtomicInt::new(0)
 
 ///|
@@ -16501,6 +16559,16 @@ let SIG_DEMAND_TRACE_LOG : Mutex[Array[String]] = Mutex::new([])
 ///|
 pub fn sig_set_verify_demand(enabled : Bool) -> Unit {
   SIG_DEMAND_VERIFY.store(if enabled { 1 } else { 0 })
+}
+
+///|
+pub fn sig_set_verify_cb_cache(enabled : Bool) -> Unit {
+  SIG_VERIFY_CB_CACHE.store(if enabled { 1 } else { 0 })
+}
+
+///|
+pub fn sig_get_verify_cb_cache() -> Bool {
+  SIG_VERIFY_CB_CACHE.load() != 0
 }
 
 ///|
