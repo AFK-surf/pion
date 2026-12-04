@@ -399,6 +399,123 @@ print("OK wasm32 multi-RC bench setup:", d["benchmarks"][0]["name"])
 PY
 fi
 
+# Two packages with two closures each: every closure keeps its own row and its
+# own package's file:line (unit-local closure symbols may repeat across units).
+mkdir -p "$TMP/xclo/app/src" "$TMP/xclo/dep/src"
+cat > "$TMP/xclo/dep/pion.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+EOF
+cat > "$TMP/xclo/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+dep = { path = "../dep" }
+EOF
+cat > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
+pub fn dep_make(n : Int) -> Array[String] {
+  let out : Array[String] = []
+  let f = fn(i : Int) -> String { "dep_a_" + i.to_string() }
+  let g = fn(i : Int) -> String { "dep_b_" + i.to_string() + "!" }
+  let mut i = 0
+  while i < n {
+    out.push(f(i))
+    out.push(g(i))
+    i = i + 1
+  }
+  out
+}
+EOF
+cat > "$TMP/xclo/app/src/main.pion" <<'EOF'
+import "dep" as d
+
+fn app_make(n : Int) -> Array[String] {
+  let out : Array[String] = []
+  let f = fn(i : Int) -> String { "app_a_" + i.to_string() }
+  let g = fn(i : Int) -> String { "app_b_" + i.to_string() + "!" }
+  let mut i = 0
+  while i < n {
+    out.push(f(i))
+    out.push(g(i))
+    i = i + 1
+  }
+  out
+}
+
+pub fn main(_world : World) -> Int {
+  let a = app_make(300)
+  let b = d::dep_make(500)
+  if a.length() + b.length() > 0 { 0 } else { 1 }
+}
+EOF
+# A plain --release build first caches the packages' objects without `.syms`:
+# the profiled build must still name every package's functions and closures.
+(cd "$TMP/xclo/app" && "$PIONC" build --release -o "$TMP/xclo_rel" .) > /dev/null
+XCLO_JSON="$(cd "$TMP/xclo/app" && "$PIONC" run --profile=alloc --sample-rate 1 --json .)"
+python3 - "$XCLO_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
+got = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_count"]) for f in clo)
+# app calls each closure 300 times, dep 500 times; closure#0 allocates twice per
+# call (to_string + concat), closure#1 once (one fused concat).
+want = sorted([("main.pion", 5, 600), ("main.pion", 6, 300), ("lib.pion", 3, 1000), ("lib.pion", 4, 500)])
+assert got == want, "cross-package closure attribution: got %s want %s" % (got, want)
+fns = {f["name"]: f["file"].replace("\\", "/").split("/")[-1] for f in d["top_functions"] if f["name"] in ("dep_make", "app_make")}
+assert fns == {"dep_make": "lib.pion", "app_make": "main.pion"}, "dependency functions lost file:line: %s" % (fns,)
+print("OK cross-package closures:", got)
+PY
+
+# Deep call stacks (100 non-tail frames) keep the entry frames: `main`'s
+# cumulative CPU covers every sample, nothing truncated (limit: 128 frames).
+cat > "$TMP/deep_cpu.pion" <<'EOF'
+fn burn(iters : Int) -> Int64 {
+  let mut acc = 1L
+  let mut i = 0
+  while i < iters {
+    acc = (acc * 1103515245L + 12345L) & 0x7fffffffL
+    i = i + 1
+  }
+  acc
+}
+
+fn descend(depth : Int, iters : Int) -> Int64 {
+  if depth == 0 {
+    burn(iters)
+  } else {
+    let r = descend(depth - 1, iters)
+    if r > 5L { r - 1L } else { r + 2L }
+  }
+}
+
+pub fn main(_world : World) -> Int {
+  let mut total = 0L
+  let mut round = 0
+  while round < 300 {
+    total = total + descend(100, 1000000)
+    round = round + 1
+  }
+  if total >= 0L { 0 } else { 1 }
+}
+EOF
+# An exported PION_PROF_HZ is the --profile-hz default (it used to be replaced
+# by 997).
+DEEP_JSON="$(PION_PROF_HZ=500 "$PIONC" run --profile=cpu --json "$TMP/deep_cpu.pion")"
+python3 - "$DEEP_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["effective_cpu_interval_us"] == 2000, "PION_PROF_HZ=500 ignored: %s" % d["effective_cpu_interval_us"]
+assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
+assert d["truncated_stacks"]["cpu"] == 0, d["truncated_stacks"]
+assert d["total_cpu_samples"] >= 1 and d["observed_cpu_interval_us"] >= 1, d
+mains = [f for f in d["top_functions"] if f["name"] == "main" and f["category"] == "user"]
+assert mains and mains[0]["cum_cpu_pct"] > 99.0, "deep stack lost main: %s" % (mains,)
+print("OK deep stacks: main cum=%.1f%% samples=%d observed_interval_us=%d" % (mains[0]["cum_cpu_pct"], d["total_cpu_samples"], d["observed_cpu_interval_us"]))
+PY
+
 T1_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 ELAPSED_MS=$((T1_MS - T0_MS))
 echo "ALL PROF & BENCH E2E TESTS PASSED in ${ELAPSED_MS}ms!"

@@ -70,6 +70,9 @@ pub struct ProfRaw {
   dropped_cpu : Int64
   dropped_alloc : Int64
   dropped_rc : Int64
+  truncated_cpu : Int64
+  truncated_alloc : Int64
+  truncated_rc : Int64
   reserved_bytes : Int64
   peak_reserved_bytes : Int64
   backing_alloc_bytes : Int64
@@ -202,6 +205,8 @@ pub struct ProfReport {
   retained : Bool
   retained_truncated : Bool
   dropped_samples : ProfDropped
+  truncated_stacks : ProfDropped
+  observed_cpu_interval_us : Int64
   wall_ms : Double
   cpu_ms : Double
   peak_rss_kb : Int64
@@ -538,12 +543,31 @@ fn prof_parse_double(s : String) -> Option[Double] {
 
 ///|
 /// Pure-Pion sidecar symbol table parser (`raw_sym\tpretty\tkind\tpkg\tfile\tline\n`).
+///
+/// A merged sidecar starts each compilation unit with a `#unit` line
+/// (`drv_write_merged_syms_sidecar`); without those, a change of `pkg` starts a
+/// unit. Unit-local symbols (closures `pion_clo_<tag>`, spawn bodies, ...) are
+/// only unique within their unit: their tag is a 32-bit hash of the enclosing
+/// function, so two units can define the same name for different source:
+/// every such definition is kept under `raw@<unit>` and the raw name is marked
+/// ambiguous, for `prof_resolve_frame_unit` to pick the unit by address.
+/// Same-site copies (a generic instantiated in two units) stay one symbol.
 pub fn prof_parse_sidecar_syms(text : String) -> Map[String, ProfSidecarSym] {
   let out : Map[String, ProfSidecarSym] = Map([])
+  let units_of_pkg : Map[String, Int] = Map([])
+  let mut unit = ""
+  let mut unit_pkg = ""
+  let mut has_markers = false
   let lines = prof_split_lines(text)
   let mut i = 0
   while i < lines.length() {
     let line = prof_trim_ws(lines[i])
+    if line == "#unit" {
+      has_markers = true
+      unit = ""
+      i = i + 1
+      continue
+    }
     if line.length() == 0 || str_code_at(line, 0) == 35 {
       i = i + 1
       continue
@@ -564,10 +588,32 @@ pub fn prof_parse_sidecar_syms(text : String) -> Map[String, ProfSidecarSym] {
         0
       }
       if raw_sym.length() > 0 {
-        out.set(
-          raw_sym,
-          ProfSidecarSym::{ raw_sym: raw_sym, pretty: pretty, kind: kind, pkg: pkg, file: file, line: line_no },
-        )
+        if unit.length() == 0 || (!has_markers && pkg != unit_pkg) {
+          let k = match units_of_pkg.get(pkg) {
+            Some(v) => v
+            None => 0
+          }
+          units_of_pkg.set(pkg, k + 1)
+          unit = pkg + "#" + k.to_string()
+          unit_pkg = pkg
+        }
+        let ent = ProfSidecarSym::{ raw_sym, pretty, kind, pkg, file, line: line_no, unit }
+        match out.get(raw_sym) {
+          Some(prev) =>
+            if prev.unit != unit &&
+              (prev.file != file || prev.line != line_no || prev.pretty != pretty) {
+              let prev_key = prof_unit_sym(raw_sym, prev.unit)
+              if !out.contains(prev_key) {
+                out.set(prev_key, prev)
+              }
+              out.set(prof_ambig_key(raw_sym), ent)
+            }
+          None => ()
+        }
+        if out.contains(prof_ambig_key(raw_sym)) {
+          out.set(prof_unit_sym(raw_sym, unit), ent)
+        }
+        out.set(raw_sym, ent)
       }
     }
     i = i + 1
@@ -594,6 +640,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let mut dropped_cpu = 0L
   let mut dropped_alloc = 0L
   let mut dropped_rc = 0L
+  let mut truncated_cpu = 0L
+  let mut truncated_alloc = 0L
+  let mut truncated_rc = 0L
   let mut reserved_bytes = 0L
   let mut peak_reserved_bytes = 0L
   let mut backing_alloc_bytes = 0L
@@ -663,6 +712,12 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
             match prof_parse_i64(v) { Some(x) => dropped_alloc = x; None => () }
           } else if k == "dropped_rc" {
             match prof_parse_i64(v) { Some(x) => dropped_rc = x; None => () }
+          } else if k == "truncated_cpu" {
+            match prof_parse_i64(v) { Some(x) => truncated_cpu = x; None => () }
+          } else if k == "truncated_alloc" {
+            match prof_parse_i64(v) { Some(x) => truncated_alloc = x; None => () }
+          } else if k == "truncated_rc" {
+            match prof_parse_i64(v) { Some(x) => truncated_rc = x; None => () }
           } else if k == "reserved_bytes" {
             match prof_parse_i64(v) { Some(x) => reserved_bytes = x; None => () }
           } else if k == "peak_reserved_bytes" {
@@ -796,6 +851,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
     dropped_cpu: dropped_cpu,
     dropped_alloc: dropped_alloc,
     dropped_rc: dropped_rc,
+    truncated_cpu: truncated_cpu,
+    truncated_alloc: truncated_alloc,
+    truncated_rc: truncated_rc,
     reserved_bytes: reserved_bytes,
     peak_reserved_bytes: peak_reserved_bytes,
     backing_alloc_bytes: backing_alloc_bytes,
@@ -1330,6 +1388,138 @@ fn prof_resolve_frame_token(
 }
 
 ///|
+/// Sidecar key (and report `raw_sym`) of `raw` as defined by compilation unit
+/// `unit` (`<pkg>#<n>`).
+fn prof_unit_sym(raw : String, unit : String) -> String {
+  raw + "@" + unit
+}
+
+///|
+/// Sidecar marker key: `raw` is a unit-local name defined by several units.
+fn prof_ambig_key(raw : String) -> String {
+  "@" + raw
+}
+
+///|
+/// The compilation unit that defines symbol table entry `name`, if the sidecar
+/// names exactly one (else "").
+fn prof_entry_unit(name : String, sidecar : Map[String, ProfSidecarSym]) -> String {
+  let norm = dm_strip_leading(name)
+  if sidecar.contains(prof_ambig_key(norm)) {
+    return ""
+  }
+  match sidecar.get(norm) {
+    Some(sc) => sc.unit
+    None => ""
+  }
+}
+
+///|
+/// Which unit's copy of the ambiguous local `norm` lives at `st.entries[idx]`.
+/// The linker keeps each unit's code contiguous and in emission order, and a
+/// unit emits its closures and other helpers before its own functions
+/// (`qbe_gen_program`), so the nearest following symbol that a single unit owns
+/// names the unit; the nearest preceding one is the fallback (the unit's last
+/// helper before the next unit). A candidate must define `norm` itself, so a
+/// wrong neighbour never mislabels: it leaves the symbol unresolved (raw name).
+fn prof_unit_of_entry(
+  st : SymTab,
+  idx : Int,
+  norm : String,
+  sidecar : Map[String, ProfSidecarSym],
+) -> String {
+  let n = st.entries.length()
+  let mut j = idx + 1
+  while j < n {
+    let u = prof_entry_unit(st.entries[j].name, sidecar)
+    if u.length() > 0 {
+      if sidecar.contains(prof_unit_sym(norm, u)) {
+        return u
+      }
+      break
+    }
+    j = j + 1
+  }
+  j = idx - 1
+  while j >= 0 {
+    let u = prof_entry_unit(st.entries[j].name, sidecar)
+    if u.length() > 0 {
+      if sidecar.contains(prof_unit_sym(norm, u)) {
+        return u
+      }
+      break
+    }
+    j = j - 1
+  }
+  ""
+}
+
+///|
+/// `prof_resolve_frame_token`, then qualifies a unit-local name that several
+/// units define (one `pion_clo_<tag>` in two packages) as `raw@<unit>` by its address, so
+/// each unit's copy gets its own row, package and `file:line`. `cache` memoizes
+/// per symbol address.
+fn prof_resolve_frame_unit(
+  tok : String,
+  st : Option[SymTab],
+  has_slide : Bool,
+  slide : Int64,
+  sidecar : Map[String, ProfSidecarSym],
+  cache : Map[Int64, String],
+) -> String {
+  let plain = prof_resolve_frame_token(tok, st, has_slide, slide)
+  if plain.length() == 0 || !sidecar.contains(prof_ambig_key(dm_strip_leading(plain))) {
+    return plain
+  }
+  let symtab = match st {
+    Some(t) => t
+    None => return plain
+  }
+  let pc = match prof_parse_hex_i64(tok) {
+    Some(v) => v
+    None => return plain
+  }
+  let m = match symtab_resolve(symtab, pc, if has_slide { slide } else { 0L }) {
+    Some(mm) => mm
+    None => return plain
+  }
+  if m.is_external {
+    return plain
+  }
+  match cache.get(m.sym_addr) {
+    Some(q) => return q
+    None => ()
+  }
+  // Last entry at `sym_addr` (entries are sorted by address).
+  let entries = symtab.entries
+  let mut lo = 0
+  let mut hi = entries.length() - 1
+  let mut idx = -1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    if entries[mid].addr <= m.sym_addr {
+      idx = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  let norm = dm_strip_leading(plain)
+  let q = if idx >= 0 {
+    let u = prof_unit_of_entry(symtab, idx, norm, sidecar)
+    if u.length() > 0 {
+      prof_unit_sym(norm, u)
+    } else {
+      plain
+    }
+  } else {
+    plain
+  }
+  cache.set(m.sym_addr, q)
+  q
+}
+
+///|
 fn prof_is_container_grow_sym(raw : String) -> Bool {
   let norm = dm_strip_leading(raw)
   norm == "pion_arr_grow" ||
@@ -1632,12 +1822,14 @@ pub fn prof_build_report(
   }
 
   // 2. Symbolize `by_type[]` by `(tag_id, drop_fn)`
+  let unit_cache : Map[Int64, String] = Map([])
   let by_type : Array[ProfTypeRow] = []
   let type_idx : Map[String, Int] = Map([])
   let mut tyi = 0
   while tyi < raw.types.length() {
     let tr = raw.types[tyi]
-    let resolved_drop = prof_resolve_frame_token(tr.drop_fn_raw, st, has_slide, slide)
+    let plain_drop = prof_resolve_frame_token(tr.drop_fn_raw, st, has_slide, slide)
+    let resolved_drop = prof_resolve_frame_unit(tr.drop_fn_raw, st, has_slide, slide, sidecar, unit_cache)
     let type_name = if resolved_drop.length() == 0 {
       if tr.tag_id == 4 || tr.tag_id == 5 {
         tr.tag_name + " (no-drop)"
@@ -1645,7 +1837,7 @@ pub fn prof_build_report(
         tr.tag_name
       }
     } else {
-      let drop_ty = demangle_drop_type_name(resolved_drop)
+      let drop_ty = demangle_drop_type_name(plain_drop)
       if drop_ty.length() > 0 {
         tr.tag_name + " " + drop_ty
       } else {
@@ -1713,7 +1905,7 @@ pub fn prof_build_report(
       let mut ci = 0
       while ci < raw.cpu_pcs.length() {
         let cp = raw.cpu_pcs[ci]
-        let sym = prof_resolve_frame_token(cp.pc_token, st, has_slide, slide)
+        let sym = prof_resolve_frame_unit(cp.pc_token, st, has_slide, slide, sidecar, unit_cache)
         let idx = prof_get_or_add_func(accs, idx_map, sym)
         accs[idx].self_cpu_samples = accs[idx].self_cpu_samples + cp.count
         total_cpu_samples = total_cpu_samples + cp.count
@@ -1731,7 +1923,7 @@ pub fn prof_build_report(
     let resolved_frames : Array[String] = []
     let mut fi = 0
     while fi < stk.frames.length() {
-      let sym = prof_resolve_frame_token(stk.frames[fi], st, has_slide, slide)
+      let sym = prof_resolve_frame_unit(stk.frames[fi], st, has_slide, slide, sidecar, unit_cache)
       if sym.length() > 0 {
         resolved_frames.push(sym)
       }
@@ -2055,6 +2247,14 @@ pub fn prof_build_report(
 
   let rc_partial = (raw.modes & 4) != 0 && (raw.build_modes & 4) == 0
   let eff_interval_us = if raw.hz > 0 { 1000000L / raw.hz.to_int64() } else { 0L }
+  // What the OS timer really delivered: CPU time per CPU sample. `ITIMER_PROF`
+  // expiries are checked on the scheduler tick (4 ms at Linux `CONFIG_HZ=250`),
+  // so this can be far above `effective_cpu_interval_us`.
+  let observed_interval_us = if (raw.modes & 1) != 0 && total_cpu_samples > 0L && v8_cpu is None {
+    raw.cpu_us / total_cpu_samples
+  } else {
+    0L
+  }
 
   ProfReport::{
     schema_version: 1,
@@ -2072,6 +2272,12 @@ pub fn prof_build_report(
       alloc: raw.dropped_alloc,
       rc: raw.dropped_rc,
     },
+    truncated_stacks: ProfDropped::{
+      cpu: raw.truncated_cpu,
+      alloc: raw.truncated_alloc,
+      rc: raw.truncated_rc,
+    },
+    observed_cpu_interval_us: observed_interval_us,
     wall_ms: raw.wall_us.to_double() / 1000.0,
     cpu_ms: raw.cpu_us.to_double() / 1000.0,
     peak_rss_kb: raw.peak_rss_kb,
@@ -2123,7 +2329,15 @@ pub fn prof_report_to_json(rep : ProfReport, top_n : Int, sort_by : String) -> S
   sb.write_string(rep.dropped_samples.alloc.to_string())
   sb.write_string(",\"rc\":")
   sb.write_string(rep.dropped_samples.rc.to_string())
-  sb.write_string("},\"wall_ms\":")
+  sb.write_string("},\"truncated_stacks\":{\"cpu\":")
+  sb.write_string(rep.truncated_stacks.cpu.to_string())
+  sb.write_string(",\"alloc\":")
+  sb.write_string(rep.truncated_stacks.alloc.to_string())
+  sb.write_string(",\"rc\":")
+  sb.write_string(rep.truncated_stacks.rc.to_string())
+  sb.write_string("},\"observed_cpu_interval_us\":")
+  sb.write_string(rep.observed_cpu_interval_us.to_string())
+  sb.write_string(",\"wall_ms\":")
   sb.write_string(rep.wall_ms.to_string())
   sb.write_string(",\"cpu_ms\":")
   sb.write_string(rep.cpu_ms.to_string())
@@ -2360,6 +2574,21 @@ pub fn prof_report_to_text(rep : ProfReport, top_n : Int, sort_by : String) -> S
   sb.write_string(rep.peak_rss_kb.to_string())
   sb.write_string("  cpu_samples=")
   sb.write_string(rep.total_cpu_samples.to_string())
+  if rep.observed_cpu_interval_us > 0L {
+    sb.write_string("  cpu_interval_us=")
+    sb.write_string(rep.observed_cpu_interval_us.to_string())
+    sb.write_string(" (asked ")
+    sb.write_string(rep.effective_cpu_interval_us.to_string())
+    sb.write_string(")")
+  }
+  if rep.truncated_stacks.cpu + rep.truncated_stacks.alloc + rep.truncated_stacks.rc > 0L {
+    sb.write_string("  truncated_stacks=")
+    sb.write_string(rep.truncated_stacks.cpu.to_string())
+    sb.write_string("/")
+    sb.write_string(rep.truncated_stacks.alloc.to_string())
+    sb.write_string("/")
+    sb.write_string(rep.truncated_stacks.rc.to_string())
+  }
   sb.write_string("\n")
   sb.write_string("  managed: alloc=")
   sb.write_string(rep.managed.alloc_bytes.to_string())
@@ -2876,6 +3105,10 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   let mut drop_cpu = 0L
   let mut drop_alloc = 0L
   let mut drop_rc = 0L
+  let mut trunc_cpu = 0L
+  let mut trunc_alloc = 0L
+  let mut trunc_rc = 0L
+  let mut observed_cpu_interval_us = 0L
   let mut wall_ms = 0.0
   let mut cpu_ms = 0.0
   let mut peak_rss_kb = 0L
@@ -2945,7 +3178,10 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
       match prof_json_parse_i64(json, pos, n) { Some(v) => peak_rss_kb = v; None => return Err("invalid peak_rss_kb") }
     } else if k == "total_cpu_samples" {
       match prof_json_parse_i64(json, pos, n) { Some(v) => total_cpu_samples = v; None => return Err("invalid total_cpu_samples") }
-    } else if k == "dropped_samples" {
+    } else if k == "observed_cpu_interval_us" {
+      match prof_json_parse_i64(json, pos, n) { Some(v) => observed_cpu_interval_us = v; None => return Err("invalid observed_cpu_interval_us") }
+    } else if k == "dropped_samples" || k == "truncated_stacks" {
+      let is_trunc = k == "truncated_stacks"
       if !prof_json_expect_char(json, pos, n, 123) { return Err("invalid dropped_samples") }
       cas_json_skip_ws(json, pos, n)
       if pos[0] < n && str_code_at(json, pos[0]) == 125 {
@@ -2956,7 +3192,9 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
           let dk = match prof_json_parse_string(json, pos, n) { Some(s) => s; None => return Err("invalid dropped_samples key") }
           if !prof_json_expect_char(json, pos, n, 58) { return Err("invalid dropped_samples :") }
           let dv = match prof_json_parse_i64(json, pos, n) { Some(v) => v; None => return Err("invalid dropped_samples val") }
-          if dk == "cpu" { drop_cpu = dv } else if dk == "alloc" { drop_alloc = dv } else if dk == "rc" { drop_rc = dv }
+          if is_trunc {
+            if dk == "cpu" { trunc_cpu = dv } else if dk == "alloc" { trunc_alloc = dv } else if dk == "rc" { trunc_rc = dv }
+          } else if dk == "cpu" { drop_cpu = dv } else if dk == "alloc" { drop_alloc = dv } else if dk == "rc" { drop_rc = dv }
           cas_json_skip_ws(json, pos, n)
           if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
           else if pos[0] < n && str_code_at(json, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
@@ -3162,6 +3400,8 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
     retained: retained,
     retained_truncated: retained_truncated,
     dropped_samples: ProfDropped::{ cpu: drop_cpu, alloc: drop_alloc, rc: drop_rc },
+    truncated_stacks: ProfDropped::{ cpu: trunc_cpu, alloc: trunc_alloc, rc: trunc_rc },
+    observed_cpu_interval_us: observed_cpu_interval_us,
     wall_ms: wall_ms,
     cpu_ms: cpu_ms,
     peak_rss_kb: peak_rss_kb,

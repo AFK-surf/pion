@@ -1870,6 +1870,9 @@ fn drv_resolve_syms_sidecar(syms : String, pkg_dir : String) -> String {
 ///|
 /// Concatenates available per-package/unit `.syms` sidecar files into
 /// `<bin_path>.syms` alongside a profiled binary (best-effort; never fails build).
+/// Each unit starts with a `#unit` comment line: unit-local symbols (closures,
+/// spawn bodies) can repeat across units, and the profile report tells the
+/// copies apart by unit (`prof_parse_sidecar_syms`).
 fn drv_write_merged_syms_sidecar(
   world : World,
   bin_path : String,
@@ -1886,6 +1889,7 @@ fn drv_write_merged_syms_sidecar(
       match fs_read(world, p) {
         Ok(txt) =>
           if txt.length() > 0 {
+            sb.write_string("#unit\n")
             sb.write_string(txt)
             if str_code_at(txt, txt.length() - 1) != 10 {
               sb.write_char('\n')
@@ -16236,7 +16240,9 @@ fn drv_ws_run_dag_ex(
     drv_is_nonempty_regular_file(world, primary_path) &&
       drv_is_regular_file(sig_path) &&
       drv_is_regular_file(stub_path) &&
-      (!is_wasm || !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms"))
+      // A profiled build needs the unit's `.syms` sidecar: a `.o` that a plain
+      // `--release` build cached (same key) has none, so recompile it once.
+      (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms"))
   }
 
   let batch_pin_ready_wave = fn() -> Unit {
@@ -20235,7 +20241,9 @@ fn drv_build_targets_with_pin(
         } else {
           drv_cas_pin_and_verify(world, cache_dir, pin, cand_obj_keys[ci], cand_obj_paths[ci])
         }
-        if ok_o {
+        // A profiled build recompiles a unit cached without its `.syms` sidecar
+        // (by a plain `--release` build of the same key) once.
+        if ok_o && (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")) {
           is_miss[uidx] = false
           unit_objs[uidx] = cand_objs[ci]
           unit_chunk_keys[uidx] = cand_chunk_keys[ci]
@@ -36847,7 +36855,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut prof_mask = 0
     let mut profile_out = ""
     let mut sample_rate = 0
-    let mut prof_hz = 997
+    let mut prof_hz = drv_prof_env_hz(world)
     let mut retained = false
     let mut as_json = false
     let mut wasm_names = false
@@ -39692,6 +39700,29 @@ fn drv_remove_dir_recursive(world : World, dir : String) -> Unit {
 }
 
 ///|
+/// Default `--profile-hz`: a valid `PION_PROF_HZ` from the caller's environment,
+/// else `997`. `pionc run|bench --profile` re-exports `PION_PROF_HZ` to the
+/// profiled child, so without this an exported `PION_PROF_HZ` was silently
+/// replaced by the default.
+fn drv_prof_env_hz(world : World) -> Int {
+  drv_prof_clamp_hz(drv_parse_pos_int(drv_env_str(world, "PION_PROF_HZ"), 997))
+}
+
+///|
+/// The runtime's `ITIMER_PROF` range (`SPEC.md` §4.3): `10..10000` Hz. Clamping
+/// here keeps the reported `hz` / `effective_cpu_interval_us` equal to the rate
+/// the runtime really arms (it ignores out-of-range values).
+fn drv_prof_clamp_hz(hz : Int) -> Int {
+  if hz < 10 {
+    10
+  } else if hz > 10000 {
+    10000
+  } else {
+    hz
+  }
+}
+
+///|
 fn drv_clear_prof_env() -> Unit {
   drv_unsetenv("PION_PROF_OUT")
   drv_unsetenv("PION_PROF_MODES")
@@ -39739,7 +39770,7 @@ fn drv_run_profiled_exec(
   drv_setenv("PION_PROF_OUT", raw_path)
   drv_setenv("PION_PROF_MODES", prof_mask.to_string())
   drv_unsetenv("PION_PROF_BUILD_MODES")
-  drv_setenv("PION_PROF_HZ", prof_hz.to_string())
+  drv_setenv("PION_PROF_HZ", drv_prof_clamp_hz(prof_hz).to_string())
   drv_setenv("PION_PROF_SAMPLE_RATE", eff_sample_rate.to_string())
   drv_setenv("PION_PROF_RETAINED", if retained { "1" } else { "0" })
 
@@ -40437,7 +40468,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   let mut prof_mask = 0
   let mut profile_out = ""
   let mut sample_rate = 0
-  let mut prof_hz = 997
+  let mut prof_hz = drv_prof_env_hz(world)
   let mut retained = false
   let mut locked = false
   let mut offline = false
