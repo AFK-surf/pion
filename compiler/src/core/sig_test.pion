@@ -2533,3 +2533,186 @@ test "sig: field_wp and field_pp worklist propagation and index" {
     true,
   )
 }
+
+///|
+test "sig: param mut-writes and container pushes propagate $param: targets (const-cycle soundness)" {
+  // 1. Struct field Array::push forwarded through a method call (previously missed E_CONST_CYCLE -> runtime SIGSEGV).
+  let src_field_push =
+  #|struct Runner { x : Int }
+  #|struct Cell { cbs : Array[() -> String] }
+  #|fn Runner::push_cb(self : Runner, c : Cell, g : () -> String) -> Unit {
+  #|  let _ = self.x
+  #|  c.cbs.push(g)
+  #|}
+  #|fn outer(r : Runner, c : Cell, g : () -> String) -> Unit {
+  #|  r.push_cb(c, g)
+  #|}
+  #|let C : String = {
+  #|  let cell = Cell::{ cbs: [] }
+  #|  outer(Runner::{ x: 1 }, cell, fn() -> String { C })
+  #|  let f = cell.cbs[0]
+  #|  f()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_field_push_cyc",
+    ["sig_pmut_field_push_cyc.pion"],
+    [src_field_push],
+    true,
+  )
+
+  // 2. Direct Array::push into parameter container.
+  let src_arr_push =
+  #|fn push_cb(arr : Array[() -> String], g : () -> String) -> Unit {
+  #|  arr.push(g)
+  #|}
+  #|let C : String = {
+  #|  let a : Array[() -> String] = []
+  #|  push_cb(a, fn() -> String { C })
+  #|  let f = a[0]
+  #|  f()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_arr_push_cyc",
+    ["sig_pmut_arr_push_cyc.pion"],
+    [src_arr_push],
+    true,
+  )
+
+  // 3. Direct index assignment `arr[0] = g` into parameter container.
+  let src_arr_idx =
+  #|fn set_cb(arr : Array[() -> String], g : () -> String) -> Unit {
+  #|  arr[0] = g
+  #|}
+  #|let C : String = {
+  #|  let a : Array[() -> String] = [fn() -> String { "ok" }]
+  #|  set_cb(a, fn() -> String { C })
+  #|  let f = a[0]
+  #|  f()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_arr_idx_cyc",
+    ["sig_pmut_arr_idx_cyc.pion"],
+    [src_arr_idx],
+    true,
+  )
+
+  // 4. Direct `mut` parameter assignment `dst = g`.
+  let src_mut_param =
+  #|fn store_cb(mut dst : () -> String, g : () -> String) -> Unit {
+  #|  dst = g
+  #|}
+  #|let C : String = {
+  #|  let mut f : () -> String = fn() -> String { "ok" }
+  #|  store_cb(mut f, fn() -> String { C })
+  #|  f()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_mut_param_cyc",
+    ["sig_pmut_mut_param_cyc.pion"],
+    [src_mut_param],
+    true,
+  )
+
+  // 5. Map::set into parameter container.
+  let src_map_set =
+  #|fn put_cb(m : Map[Int, () -> String], g : () -> String) -> Unit {
+  #|  m.set(0, g)
+  #|}
+  #|let C : String = {
+  #|  let m : Map[Int, () -> String] = Map([])
+  #|  put_cb(m, fn() -> String { C })
+  #|  match m.get(0) {
+  #|    Some(f) => f()
+  #|    None => ""
+  #|  }
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_map_set_cyc",
+    ["sig_pmut_map_set_cyc.pion"],
+    [src_map_set],
+    true,
+  )
+
+  // 6. Local container inside helper (`a.push(g); a[0]()`) and `mut` local container literal (`a = [g]; a[0]()`).
+  let src_local_push =
+  #|fn run_via_local(g : () -> String) -> String {
+  #|  let a : Array[() -> String] = []
+  #|  a.push(g)
+  #|  let f = a[0]
+  #|  f()
+  #|}
+  #|let C : String = run_via_local(fn() -> String { C })
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_local_push_cyc",
+    ["sig_pmut_local_push_cyc.pion"],
+    [src_local_push],
+    true,
+  )
+
+  let src_local_lit =
+  #|fn run_via_mut_lit(g : () -> String) -> String {
+  #|  let mut a : Array[() -> String] = []
+  #|  a = [g]
+  #|  let f = a[0]
+  #|  f()
+  #|}
+  #|let C : String = run_via_mut_lit(fn() -> String { C })
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_local_lit_cyc",
+    ["sig_pmut_local_lit_cyc.pion"],
+    [src_local_lit],
+    true,
+  )
+
+  // 7. Cross-file helper forwarding.
+  let xf_helper =
+  #|struct Runner { x : Int }
+  #|struct Cell { cbs : Array[() -> String] }
+  #|fn Runner::push_cb(self : Runner, c : Cell, g : () -> String) -> Unit {
+  #|  let _ = self.x
+  #|  c.cbs.push(g)
+  #|}
+  #|fn outer(r : Runner, c : Cell, g : () -> String) -> Unit {
+  #|  r.push_cb(c, g)
+  #|}
+  let xf_const =
+  #|let C : String = {
+  #|  let cell = Cell::{ cbs: [] }
+  #|  outer(Runner::{ x: 1 }, cell, fn() -> String { C })
+  #|  let f = cell.cbs[0]
+  #|  f()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_xfile_cyc",
+    ["pmut_helper.pion", "pmut_const.pion"],
+    [xf_helper, xf_const],
+    true,
+  )
+
+  // 8. Negative control: context-sensitive two callers (`A` stores `B` via `push_cb`, `B` calls safe closure).
+  let src_two_callers =
+  #|fn push_cb(arr : Array[() -> String], g : () -> String) -> Unit {
+  #|  arr.push(g)
+  #|}
+  #|let A : String = {
+  #|  let a : Array[() -> String] = []
+  #|  push_cb(a, fn() -> String { B })
+  #|  "from_a"
+  #|}
+  #|let B : String = {
+  #|  let b : Array[() -> String] = []
+  #|  push_cb(b, fn() -> String { "from_b" })
+  #|  let f = b[0]
+  #|  f()
+  #|}
+  let r_ok = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_two_callers_ok",
+    ["sig_pmut_two_callers_ok.pion"],
+    [src_two_callers],
+    false,
+  )
+  assert_true(
+    r_ok.plan.order.length() == 2 && r_ok.plan.order[0] == "B" && r_ok.plan.order[1] == "A",
+    "two-caller push_cb must order B before A without false cycle, got: " + join_strs(r_ok.plan.order, ","),
+  )
+}

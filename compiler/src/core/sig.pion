@@ -2455,8 +2455,7 @@ fn sig_assign_local(
       return
     }
     let rt : Array[String] = []
-    let rfwd : Array[Int] = []
-    let _ = sig_extract_callable_targets(rhs, bound, ctx, rt, rfwd)
+    sig_collect_ret_expr_targets(rhs, bound, ctx, rt)
     sig_record_param_mut_write(ctx, pidx, rt)
     return
   }
@@ -2519,8 +2518,7 @@ fn sig_assign_local(
             let mut xi = 0
             while xi < xs.length() {
               let elt : Array[String] = []
-              let efwd : Array[Int] = []
-              let _ = sig_extract_callable_targets(xs[xi], bound, ctx, elt, efwd)
+              sig_collect_ret_expr_targets(xs[xi], bound, ctx, elt)
               sig_cslot_add_targets(ctx, new_cslot, elt)
               sig_cslot_add_field(ctx, new_cslot, xi.to_string(), elt)
               xi = xi + 1
@@ -2533,8 +2531,7 @@ fn sig_assign_local(
             let mut si = 0
             while si < sfields.length() {
               let ft : Array[String] = []
-              let ffwd : Array[Int] = []
-              let _ = sig_extract_callable_targets(sfields[si].value, bound, ctx, ft, ffwd)
+              sig_collect_ret_expr_targets(sfields[si].value, bound, ctx, ft)
               sig_cslot_add_targets(ctx, new_cslot, ft)
               sig_cslot_add_field(ctx, new_cslot, "." + sfields[si].name, ft)
               si = si + 1
@@ -2543,8 +2540,7 @@ fn sig_assign_local(
               Some(se) => {
                 sig_cslot_mark_dirty(ctx, new_cslot)
                 let st : Array[String] = []
-                let sfwd : Array[Int] = []
-                let _ = sig_extract_callable_targets(se, bound, ctx, st, sfwd)
+                sig_collect_ret_expr_targets(se, bound, ctx, st)
                 sig_cslot_add_targets(ctx, new_cslot, st)
               }
               None => ()
@@ -2599,8 +2595,7 @@ fn sig_assign_container_elem(
     return
   }
   let rt : Array[String] = []
-  let rfwd : Array[Int] = []
-  let _ = sig_extract_callable_targets(rhs, bound, ctx, rt, rfwd)
+  sig_collect_ret_expr_targets(rhs, bound, ctx, rt)
   let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname)
   if pidx >= 0 {
     sig_record_param_mut_write(ctx, pidx, rt)
@@ -5757,8 +5752,7 @@ fn sig_collect_expr_deps(
               let mut ai = 0
               while ai < args.length() {
                 let at : Array[String] = []
-                let afwd : Array[Int] = []
-                let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
+                sig_collect_ret_expr_targets(args[ai], bound, ctx, at)
                 sig_record_param_mut_write(ctx, recv_pidx, at)
                 ai = ai + 1
               }
@@ -5816,8 +5810,7 @@ fn sig_collect_expr_deps(
                   let mut ai = 0
                   while ai < args.length() {
                     let at : Array[String] = []
-                    let afwd : Array[Int] = []
-                    let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
+                    sig_collect_ret_expr_targets(args[ai], bound, ctx, at)
                     ci2 = 0
                     while ci2 < entry.cslots.length() {
                       sig_cslot_add_targets(ctx, entry.cslots[ci2], at)
@@ -5844,8 +5837,7 @@ fn sig_collect_expr_deps(
                     let mut ai = 0
                     while ai < args.length() {
                       let at : Array[String] = []
-                      let afwd : Array[Int] = []
-                      let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
+                      sig_collect_ret_expr_targets(args[ai], bound, ctx, at)
                       sig_record_param_srcs_write(ctx, psrcs, at)
                       ai = ai + 1
                     }
@@ -17705,6 +17697,7 @@ fn sig_demand_fn_uses_slot(
   let all_fdef = fdef_all_active_fns.contains(fn_key)
   let lines = split_lines(fn_sig_text)
   let fret_lines : Array[String] = []
+  let param_ref_lines : Array[String] = []
   let mut resolved_pidx_s = if sig_is_digits(slot_key) { slot_key } else { "" }
   let mut li = 0
   while li < lines.length() {
@@ -17714,6 +17707,10 @@ fn sig_demand_fn_uses_slot(
       if p1 > 6 && slice_str(line, 6, p1) == fn_key {
         fret_lines.push(line)
       }
+    } else if starts_with_str(line, "#fmutw ") ||
+    starts_with_str(line, "#fslot ") ||
+    starts_with_str(line, "#fcbw ") {
+      param_ref_lines.push(line)
     } else if starts_with_str(line, "#fcallp ") {
       let p1 = sig_find_char(line, 124, 8)
       if p1 > 8 && slice_str(line, 8, p1) == fn_key {
@@ -17761,7 +17758,7 @@ fn sig_demand_fn_uses_slot(
     }
     li = li + 1
   }
-  if resolved_pidx_s.length() > 0 && fret_lines.length() > 0 {
+  if resolved_pidx_s.length() > 0 && (fret_lines.length() > 0 || param_ref_lines.length() > 0) {
     let want_param = "$param:" + fn_key + "~" + resolved_pidx_s
     let want_retp = "$retp:" + fn_key + "~" + resolved_pidx_s
     let mut fli = 0
@@ -17783,6 +17780,34 @@ fn sig_demand_fn_uses_slot(
         }
       }
       fli = fli + 1
+    }
+    let mut pli = 0
+    while pli < param_ref_lines.length() {
+      let pline = param_ref_lines[pli]
+      let mut last_bar = -1
+      let mut bi = pline.length() - 1
+      while bi >= 0 {
+        if pline.code_unit_at(bi) == 124 {
+          last_bar = bi
+          break
+        }
+        bi = bi - 1
+      }
+      if last_bar > 0 && last_bar + 1 < pline.length() {
+        let ts = sig_split_csv(slice_str(pline, last_bar + 1, pline.length()))
+        let mut ti = 0
+        while ti < ts.length() {
+          let mut tok = ts[ti]
+          while starts_with_str(tok, "$ret:") {
+            tok = slice_str(tok, 5, tok.length())
+          }
+          if tok == want_param || tok == want_retp {
+            return "fmut(" + resolved_pidx_s + "," + pline + ")"
+          }
+          ti = ti + 1
+        }
+      }
+      pli = pli + 1
     }
   }
   ""
