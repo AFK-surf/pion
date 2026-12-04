@@ -6755,6 +6755,81 @@ static void test_fs_tristate_strict(int argc, char **argv) {
     printf("[PASS] fs_tristate_strict (read/read_bytes/remove 1/0/-1, empty, ENOTDIR, dir, NUL, POSIX FIFO/symlink)\n");
 }
 
+typedef struct {
+    void *left;
+    void *right;
+} FpfPairNode;
+
+static int g_fpf_drops = 0;
+
+static void fpf_pair_drop(void *obj) {
+    FpfPairNode *n = (FpfPairNode *)obj;
+    g_fpf_drops++;
+    if (n->left) pion_rc_dec(n->left);
+    if (n->right) pion_rc_dec(n->right);
+}
+
+static void test_st_slab_parent_first_reuse(void) {
+    /* Verify single-threaded slab objects return their slot to the LIFO
+     * freelist before recursively dropping children (so children are pushed
+     * on top of parent, matching post-order struct allocation), and verify
+     * depth >= 64 worklist deferral still drains cleanly without UAF/double-free. */
+    g_fpf_drops = 0;
+    FpfPairNode *left = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    FpfPairNode *right = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    FpfPairNode *parent = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    assert(left && right && parent);
+    left->left = NULL; left->right = NULL;
+    right->left = NULL; right->right = NULL;
+    parent->left = left; parent->right = right;
+    void *orig_parent = parent;
+    void *orig_left = left;
+    void *orig_right = right;
+    pion_rc_dec(parent);
+    assert(g_fpf_drops == 3);
+
+    FpfPairNode *a1 = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    FpfPairNode *a2 = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    FpfPairNode *a3 = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+    assert(a1 && a2 && a3);
+    a1->left = NULL; a1->right = NULL;
+    a2->left = NULL; a2->right = NULL;
+    a3->left = NULL; a3->right = NULL;
+#if !defined(__SANITIZE_ADDRESS__) && !defined(PION_PROF)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    /* Push order in pion_destroy: parent first, then left, then right (top). */
+    assert((void *)a1 == orig_right);
+    assert((void *)a2 == orig_left);
+    assert((void *)a3 == orig_parent);
+#endif
+#else
+    assert((void *)a1 == orig_right);
+    assert((void *)a2 == orig_left);
+    assert((void *)a3 == orig_parent);
+#endif
+#endif
+    (void)orig_parent; (void)orig_left; (void)orig_right;
+    pion_rc_dec(a1);
+    pion_rc_dec(a2);
+    pion_rc_dec(a3);
+    assert(g_fpf_drops == 6);
+
+    /* Depth > 64 chain exercises pion_wl_push + pion_drop_worklist_drain. */
+    g_fpf_drops = 0;
+    FpfPairNode *head = NULL;
+    for (int i = 0; i < 160; i++) {
+        FpfPairNode *n = (FpfPairNode *)pion_alloc_uninit((uint32_t)sizeof(FpfPairNode), PION_TAG_STRUCT, fpf_pair_drop);
+        assert(n != NULL);
+        n->left = head;
+        n->right = NULL;
+        head = n;
+    }
+    pion_rc_dec(head);
+    assert(g_fpf_drops == 160);
+    printf("  [PASS] test_st_slab_parent_first_reuse\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -6806,6 +6881,7 @@ int main(int argc, char **argv) {
     test_p71c_hashdos_bit63_noncollision();
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
+    test_st_slab_parent_first_reuse();
 
     test_st_deferred_immortal_setup();
     test_st_frozen_slab_recycle();

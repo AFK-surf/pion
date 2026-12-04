@@ -1023,6 +1023,27 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
             pion_wl_push(td, obj);
             return;
         }
+    }
+#if PION_USE_SLAB && !defined(PION_PROF)
+    /* Single-threaded slab object: return the slot before dropping its
+     * children, so the LIFO freelist hands slots back in tree-construction
+     * order (children popped first, parent popped last matching post-order
+     * struct allocation) instead of scrambling stride order every generation.
+     * The freelist link only overwrites owner_tid/local_rc; flags, drop_fn,
+     * and payload stay intact.
+     * INVARIANT: runtime and compiler-generated drop functions MUST NOT
+     * allocate from the Pion slab or call pion_enter_mt(). If user-defined
+     * Drop or FFI finalizers are ever added, disable this early-free path
+     * for them. */
+    int freed = 0;
+    if (__builtin_expect(!mt && (dflags & PION_FLAG_SLAB) != 0, 1)) {
+        uint32_t cls = (uint32_t)((dflags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK);
+        pion_slab_set_next(hdr, g_main_slab.local_free[cls]);
+        g_main_slab.local_free[cls] = hdr;
+        freed = 1;
+    }
+#endif
+    if (drop) {
         td->depth = d + 1u;
         if (__builtin_expect((dflags & PION_FLAG_DROP_MASK) != 0, 1)) {
             pion_rc_dec_mask(obj, (uint64_t)(uintptr_t)drop);
@@ -1056,6 +1077,11 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
         pion_prof_on_retire(obj, prof_bytes, prof_tag, prof_df, prof_large);
     }
 #endif
+#if PION_USE_SLAB && !defined(PION_PROF)
+    if (!freed) {
+        pion_destroy_free_slow(hdr);
+    }
+#else
 #if PION_USE_SLAB
     uint16_t flags = hdr->flags;
     if (__builtin_expect(!mt && (flags & PION_FLAG_SLAB) != 0, 1)) {
@@ -1067,6 +1093,7 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
     {
         pion_destroy_free_slow(hdr);
     }
+#endif
     if (__builtin_expect(td != NULL && d == 0u && td->len != 0u, 0)) {
         pion_drop_worklist_drain(td);
     }
