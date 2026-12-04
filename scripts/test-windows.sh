@@ -483,12 +483,13 @@ fi
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
 # In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
 # kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
-# self-deadline watchdog at job_elapsed=155s (25s before hard cancel) that
-# dumps active background logs and MSVC traces cleanly before terminating.
+# self-deadline watchdog at job_elapsed=170s (~7-10s before hard cancel, since
+# JOB_START_EPOCH starts ~3s after job start) that dumps active background logs
+# and MSVC traces cleanly without prematurely killing slow 158-176s runs.
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
   _WD_PID="$(cat "/proc/$$/winpid" 2>/dev/null || printf '%s' "$$")"
-  python3 - "$_WD_PID" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-155}" <<'PYWD' &
+  python3 - "$_WD_PID" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" <<'PYWD' &
 import os, signal, subprocess, sys, time
 try:
     parent_pid = int(sys.argv[1])
