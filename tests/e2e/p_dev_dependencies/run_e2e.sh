@@ -389,6 +389,23 @@ OUT=$(run_fail "$PIONC" test --json "$WS")
 printf '%s' "$OUT" | grep -q 'E_UNKNOWN_PACKAGE' || fail "m2 test file importing m1's dev-dependency: $OUT"
 printf '%s' "$OUT" | grep -q 'lib_test.pion' || fail "m2: error should point at its test file: $OUT"
 
+# Restore m2 test and verify m1 (need[m1]==true, built in Phase 1) STILL rejects
+# a production file reaching its own dev-dependency (Leak B) on --jobs 1 & 4.
+cat > "$WS/members/m2/src/lib_test.pion" <<'EOF'
+test "m2 test" {
+  if m2_unique_marker_fn() != 2 {
+    panic("m2")
+  }
+}
+EOF
+cp "$WS/members/m1/src/lib.pion" "$TMP/m1_lib.pion.bak"
+printf 'pub fn m1_val() -> Int {\n  fixture::seven()\n}\n' > "$WS/members/m1/src/lib.pion"
+for J in 1 4; do
+  OUT=$(run_fail "$PIONC" test --jobs "$J" --json "$WS")
+  printf '%s' "$OUT" | grep -q 'lib.pion' || fail "m1 prod leak (--jobs $J): error should point at lib.pion: $OUT"
+done
+cp "$TMP/m1_lib.pion.bak" "$WS/members/m1/src/lib.pion"
+
 # --- a dev-dependency depending back on the tested package is a cycle ---------
 mkdir -p "$TMP/cyc/a/src" "$TMP/cyc/b/src"
 printf '[package]\nname = "cyc_a"\n\n[dev-dependencies]\ncyc_b = { path = "../b" }\n' > "$TMP/cyc/a/pion.toml"
