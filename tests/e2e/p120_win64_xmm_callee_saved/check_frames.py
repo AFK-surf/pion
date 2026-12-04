@@ -38,26 +38,45 @@ import sys
 
 HI = set(range(6, 16))
 GPR = {'rbx', 'r12', 'r13', 'r14', 'r15', 'rsi', 'rdi'}
+FN_LABEL_RE = re.compile(r'^([A-Za-z_][\w.]*):$')
+VARARG_RE = re.compile(r'^movq %(rcx|rdx|r8|r9), 0x[0-9a-f]+\(%rsp\)$')
+PUSH_RE = re.compile(r'^pushq %\w+$')
+PROBE_RE = re.compile(r'^leaq -(\d+)\(%rsp\), %r10$')
+SUBQ_RE = re.compile(r'^subq \$(\d+), %rsp$')
+DYN_RE = re.compile(r'^subq %\w+, %rsp$')
+RSP_MOVE_RE = re.compile(r'^(sub|add)q .*, %rsp$')
+POP_RE = re.compile(r'^popq %\w+$')
+MOVSZ_RE = re.compile(r'^mov[sz]([bwl])[wlq]$')
+DIV15_RE = re.compile(r'^movsd %xmm(\d+), %xmm15$')
+SWAP15_B_RE = re.compile(r'^movsd %xmm(\d+), %xmm(\d+)$')
+SWAP15_C_RE = re.compile(r'^movsd %xmm15, %xmm(\d+)$')
+COPY15_A_RE = re.compile(r'^movsd -?\d+\(%r[bs]p\), %xmm15$')
+COPY15_B_RE = re.compile(r'^movsd %xmm15, -?\d+\(%r[bs]p\)$')
 XRE = re.compile(r'%xmm(\d+)\b')
 SAVE = re.compile(r'^movups %xmm(\d+), (\d+)\(%rsp\)$')
 LOAD = re.compile(r'^movups (-?\d+)\(%(rsp|rbp)\), %xmm(\d+)$')
 MEM = re.compile(r'(-?(?:0x[0-9a-f]+|\d+))?\(%(rsp|rbp)(?:,%\w+,\d)?\)')
 
 
+class CheckError(Exception):
+    pass
+
+
 def fail(fn, msg):
-    print(f'FAIL: check_frames {fn}: {msg}')
-    sys.exit(1)
+    raise CheckError(f'FAIL: check_frames {fn}: {msg}')
 
 
 def functions(path):
     cur, body = None, []
-    for raw in open(path):
-        line = raw.strip()
-        m = re.match(r'^([A-Za-z_][\w.]*):$', line)
-        if cur is None and m and not line.startswith('L'):
-            cur, body = m.group(1), []
-            continue
-        if cur is not None:
+    with open(path) as f:
+        for raw in f:
+            line = raw.strip()
+            if cur is None:
+                if line.endswith(':') and not line.startswith('L'):
+                    m = FN_LABEL_RE.match(line)
+                    if m:
+                        cur, body = m.group(1), []
+                continue
             if line.startswith('/* end function'):
                 yield cur, body
                 cur = None
@@ -74,7 +93,7 @@ def width(op):
         return 8
     if op.endswith('ss') or op in ('ucomiss', 'comiss'):
         return 4
-    m = re.match(r'^mov[sz]([bwl])[wlq]$', op)
+    m = MOVSZ_RE.match(op)
     if m:
         return {'b': 1, 'w': 2, 'l': 4}[m.group(1)]
     if op.startswith('cvt'):
@@ -118,21 +137,21 @@ def check(fn, ins, need):
     if at(k) == 'endbr64':
         fail(fn, 'unexpected endbr64 on amd64_win')
     vararg = False
-    while re.match(r'^movq %(rcx|rdx|r8|r9), 0x[0-9a-f]+\(%rsp\)$', at(k)):
+    while VARARG_RE.match(at(k)):
         vararg = True
         k += 1
     base, pushes = 'rsp', []
     if (framed or not SEH) and at(k) == 'pushq %rbp':
         base = 'rbp'
         k = seh(k + 1, '.seh_pushreg %rbp', 'pushq %rbp without .seh_pushreg')
-    while re.match(r'^pushq %\w+$', at(k)):
+    while PUSH_RE.match(at(k)):
         r = at(k).split('%')[1]
         if r not in GPR:
             fail(fn, f'push of {r}')
         pushes.append(r)
         k = seh(k + 1, f'.seh_pushreg %{r}', f'pushq %{r} without .seh_pushreg')
     fsz, chk = 0, False
-    m = re.match(r'^leaq -(\d+)\(%rsp\), %r10$', at(k))
+    m = PROBE_RE.match(at(k))
     if m:
         chk = True
         want = ['movq %rsp, %r11', None, 'subq $4096, %r11', 'cmpq %r10, %r11',
@@ -142,9 +161,9 @@ def check(fn, ins, need):
                 fail(fn, f'bad stack probe: {at(k + 1 + j)!r}')
         probe = int(m.group(1))
         k += 9
-        if not re.match(rf'^subq \${probe}, %rsp$', at(k)):
+        if at(k) != f'subq ${probe}, %rsp':
             fail(fn, f'probe of {probe} not followed by the allocation')
-    m = re.match(r'^subq \$(\d+), %rsp$', at(k))
+    m = SUBQ_RE.match(at(k))
     if m:
         fsz = int(m.group(1))
         k = seh(k + 1, f'.seh_stackalloc {fsz}', 'subq without .seh_stackalloc')
@@ -201,36 +220,46 @@ def check(fn, ins, need):
             fail(fn, f'xmm{r} save offset {o} not 16-byte aligned')
         if not (0 <= o and o + 16 <= fsz):
             fail(fn, f'xmm{r} save {o} outside [0, {fsz})')
+    cells = [(o, o + 16) for _, o in saves]
+    base_tok = f'%{base}'
+    add_fsz = f'addq ${fsz}, %rsp'
     used = set()
-    for line in body:
-        if LOAD.match(line):
+    dyn = False
+    has_call = False
+    nload = 0
+    rets = []
+    stray_movups = None
+    for idx, line in enumerate(body):
+        if line == 'ret':
+            rets.append(idx)
             continue
-        used.update(int(x) for x in XRE.findall(line))
+        if line.startswith('movups ') and LOAD.match(line):
+            nload += 1
+            continue
+        if '%xmm' in line:
+            xs = [int(x) for x in XRE.findall(line)]
+            used.update(xs)
+            if line.startswith('movups') and stray_movups is None and (set(xs) & HI):
+                stray_movups = line
+        if line.startswith('callq '):
+            has_call = True
+        if '%rsp' in line:
+            if DYN_RE.match(line):
+                dyn = True
+            if base == 'rsp' and RSP_MOVE_RE.match(line) and line != add_fsz:
+                fail(fn, f'%rsp moved in an %rsp frame: {line!r}')
+        if cells and base_tok in line:
+            for lo, hi in accesses(line, base):
+                for clo, chi in cells:
+                    if lo < chi and clo < hi:
+                        fail(fn, f'body access {line!r} overlaps the xmm save area')
     used &= HI
     if set(regs) != used:
         fail(fn, f'saved {sorted(regs)} but body uses {sorted(used)}')
-    cells = [(o, o + 16) for _, o in saves]
-    dyn = False
-    has_call = False
-    for line in body:
-        if LOAD.match(line):
-            continue
-        if line.startswith('callq '):
-            has_call = True
-        if re.match(r'^subq %\w+, %rsp$', line):
-            dyn = True
-        if base == 'rsp' and re.match(r'^(sub|add)q .*, %rsp$', line) \
-                and line != f'addq ${fsz}, %rsp':
-            fail(fn, f'%rsp moved in an %rsp frame: {line!r}')
-        for lo, hi in accesses(line, base):
-            for clo, chi in cells:
-                if lo < chi and clo < hi:
-                    fail(fn, f'body access {line!r} overlaps the xmm save area')
     if dyn and base != 'rbp':
         fail(fn, 'dynamic allocation without %rbp')
     if base == 'rsp' and has_call and fsz < 32:
         fail(fn, f'non-leaf %rsp frame too small for Win64 shadow space: {fsz}')
-    rets = [i for i, l in enumerate(body) if l == 'ret']
     if not rets:
         fail(fn, 'no ret')
     for i in rets:
@@ -240,7 +269,7 @@ def check(fn, ins, need):
                 fail(fn, 'ret without popq %rbp')
             j -= 1
         pops = []
-        while j >= 0 and re.match(r'^popq %\w+$', body[j]):
+        while j >= 0 and POP_RE.match(body[j]):
             pops.append(body[j].split('%')[1])
             j -= 1
         if pops != pushes:
@@ -250,12 +279,15 @@ def check(fn, ins, need):
                 fail(fn, f'epilogue {body[j]!r} is not leaq {fsz}(%rbp), %rsp')
             j -= 1
         elif fsz:
-            if body[j] != f'addq ${fsz}, %rsp':
+            if body[j] != add_fsz:
                 fail(fn, f'epilogue {body[j]!r} does not free {fsz} bytes')
             j -= 1
         loads = []
-        while j >= 0 and LOAD.match(body[j]):
-            off, b, r = LOAD.match(body[j]).groups()
+        while j >= 0 and body[j].startswith('movups '):
+            lm = LOAD.match(body[j])
+            if not lm:
+                break
+            off, b, r = lm.groups()
             if b != base:
                 fail(fn, f'restore relative to %{b} in a %{base} frame')
             loads.append((int(r), int(off)))
@@ -263,11 +295,8 @@ def check(fn, ins, need):
         if sorted(loads) != sorted(saves):
             fail(fn, f'restore before ret #{rets.index(i)} {sorted(loads)} '
                      f'!= saves {sorted(saves)}')
-    for line in body:
-        if line.startswith('movups') and not LOAD.match(line):
-            if set(int(x) for x in XRE.findall(line)) & HI:
-                fail(fn, f'stray {line!r}')
-    nload = sum(1 for l in body if LOAD.match(l))
+    if stray_movups is not None:
+        fail(fn, f'stray {stray_movups!r}')
     if nload != len(saves) * len(rets):
         fail(fn, f'{nload} restores for {len(saves)} saves x {len(rets)} rets')
     for w in need:
@@ -282,7 +311,7 @@ def check(fn, ins, need):
         elif w == 'chkstk' and not chk:
             fail(fn, 'expected stack probe')
         elif w == 'div15':
-            ok = any(re.match(r'^movsd %xmm(\d+), %xmm15$', body[i])
+            ok = any(DIV15_RE.match(body[i])
                      and body[i + 2] == 'divsd %xmm15, ' + body[i].split(',')[0][6:]
                      for i in range(len(body) - 2))
             if not ok:
@@ -290,24 +319,24 @@ def check(fn, ins, need):
         elif w == 'swap15':
             ok = False
             for i in range(len(body) - 2):
-                a = re.match(r'^movsd %xmm(\d+), %xmm15$', body[i])
-                b = re.match(r'^movsd %xmm(\d+), %xmm(\d+)$', body[i + 1])
-                c = re.match(r'^movsd %xmm15, %xmm(\d+)$', body[i + 2])
+                a = DIV15_RE.match(body[i])
+                b = SWAP15_B_RE.match(body[i + 1])
+                c = SWAP15_C_RE.match(body[i + 2])
                 if a and b and c and b.group(2) == a.group(1) and c.group(1) == b.group(1):
                     ok = True
             if not ok:
                 fail(fn, 'no floating-point swap through xmm15')
         elif w == 'copy15':
-            ok = any(re.match(r'^movsd -?\d+\(%r[bs]p\), %xmm15$', body[i])
-                     and re.match(r'^movsd %xmm15, -?\d+\(%r[bs]p\)$', body[i + 1])
+            ok = any(COPY15_A_RE.match(body[i])
+                     and COPY15_B_RE.match(body[i + 1])
                      for i in range(len(body) - 1))
             if not ok:
                 fail(fn, 'no slot-to-slot copy through xmm15')
     return f'{fn} {base if framed else "none"} {npush} {len(pushes)} {fsz} {len(saves)}'
 
 
-def main():
-    args = sys.argv[1:]
+def run_args(argv):
+    args = list(argv)
     report = None
     if '--report' in args:
         report = args[args.index('--report') + 1]
@@ -319,10 +348,11 @@ def main():
     args = [a for a in args if a != '--seh']
     need = {}
     if len(args) > 1 and args[1] != '--all-nosave':
-        for line in open(args[1]):
-            p = line.split()
-            if p:
-                need[p[0]] = p[1:]
+        with open(args[1]) as ef:
+            for line in ef:
+                p = line.split()
+                if p:
+                    need[p[0]] = p[1:]
     rows = []
     for fn, ins in functions(path):
         rows.append(check(fn, ins, ['nosave'] if allno else need.get(fn, [])))
@@ -332,8 +362,19 @@ def main():
     if not rows:
         fail(path, 'no function')
     if report:
-        open(report, 'w').write('\n'.join(rows) + '\n')
-    print(f'check_frames: {len(rows)} functions OK')
+        with open(report, 'w') as rf:
+            rf.write('\n'.join(rows) + '\n')
+    return len(rows)
 
 
-main()
+def main(argv=None):
+    try:
+        nrows = run_args(sys.argv[1:] if argv is None else argv)
+    except CheckError as e:
+        print(str(e))
+        sys.exit(1)
+    print(f'check_frames: {nrows} functions OK')
+
+
+if __name__ == '__main__':
+    main()
