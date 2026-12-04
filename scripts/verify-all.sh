@@ -113,7 +113,7 @@ if [ "${1:-}" = "--group" ]; then
         fi
         echo "sqlite3 CLI cross-check: $IDX_GOT (files|lines) == indexer JSON"
       fi
-      # std/http over a workspace dependency graph (http -> json) must build and link.
+      # std/http + std/json example over local path dependencies must build and link.
       "$PIONC2" build -o "$G_TMP/http_loopback" "$ROOT_DIR/examples/http_loopback"
       echo "[SUMMARY] dogfood_apps (http_kv_service, http_event_server, sqlite_indexer, http_loopback): OK"
       ;;
