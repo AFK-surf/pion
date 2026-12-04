@@ -272,6 +272,7 @@ void     pion_world_println(void *w, void *s);
 void     pion_world_eprintln(void *w, void *s);
 void*    pion_world_read_line(void *w, int32_t *ok_out);
 void*    pion_world_fs_read(void *w, void *path_str, int32_t *ok_out);
+void*    pion_world_fs_read_strict(void *w, void *path_str, int32_t as_bytes, int32_t *status_out);
 int32_t  pion_world_fs_write(void *w, void *path_str, void *content_str);
 void*    pion_world_fs_read_bytes(void *w, void *path_str, int32_t *ok_out);
 int32_t  pion_world_fs_write_bytes(void *w, void *path_str, void *bytes_obj);
@@ -330,6 +331,7 @@ char    *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdi
 char    *pion_fs_readlink(const char *path);
 void*    pion_world_fs_list_dir(void *w, void *path_str);
 int32_t  pion_world_fs_remove(void *w, void *path_str);
+void*    pion_world_fs_remove_strict(void *w, void *path_str, int32_t *status_out);
 int32_t  pion_world_fs_rename(void *w, void *old_path, void *new_path);
 int64_t  pion_world_fs_size(void *w, void *path_str);
 void*    pion_world_fs_lstat(void *w, void *path_str, int32_t *ok_out);

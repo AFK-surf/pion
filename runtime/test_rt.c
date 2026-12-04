@@ -2090,6 +2090,7 @@ typedef struct {
     const char *exe_path;
     const char *ready_path;
     const char *stop_path;
+    int use_capture;
 } WinHoldChildEnv;
 
 static void win_hold_child_env_drop(void *p) {
@@ -2109,7 +2110,13 @@ static void win_hold_child_worker(void *env) {
     pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s1);
     pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s2);
     pion_arr_push_owned(cmd, (int64_t)(uintptr_t)s3);
-    int32_t rc = pion_world_exec(e->world, cmd);
+    int32_t rc = -1;
+    if (e->use_capture) {
+        void *out = pion_world_exec_capture(e->world, cmd, &rc);
+        pion_rc_dec(out);
+    } else {
+        rc = pion_world_exec(e->world, cmd);
+    }
     pion_rc_dec(cmd);
     if (rc != 0) pion_atomic_fetch_add(e->bad_cnt, 1);
 }
@@ -2169,14 +2176,18 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
     }
     (void)DeleteFileW(wprobe);
 
-    /* 2. Deterministic RED-on-old-behavior vs GREEN-on-new-behavior proof with live child. */
-    for (int use_noinherit = 0; use_noinherit < 2; use_noinherit++) {
+    /* 2. Prove PROC_THREAD_ATTRIBUTE_HANDLE_LIST blocks leaking even inheritable
+     *    (`L"wb"`, HANDLE_FLAG_INHERIT != 0) handles across both `pion_world_exec`
+     *    and `pion_world_exec_capture`, alongside `L"wbN"` runtime I/O. */
+    for (int mode = 0; mode < 3; mode++) {
+        int use_noinherit = (mode == 2);
+        int use_capture = (mode == 1);
         char tmp_p[440], dst_p[440], ready_p[440], stop_p[440];
         wchar_t wtmp[512], wdst[512];
-        snprintf(tmp_p, sizeof(tmp_p), "%s/case%d.tmp", dir_buf, use_noinherit);
-        snprintf(dst_p, sizeof(dst_p), "%s/case%d.dst", dir_buf, use_noinherit);
-        snprintf(ready_p, sizeof(ready_p), "%s/case%d.ready", dir_buf, use_noinherit);
-        snprintf(stop_p, sizeof(stop_p), "%s/case%d.stop", dir_buf, use_noinherit);
+        snprintf(tmp_p, sizeof(tmp_p), "%s/case%d.tmp", dir_buf, mode);
+        snprintf(dst_p, sizeof(dst_p), "%s/case%d.dst", dir_buf, mode);
+        snprintf(ready_p, sizeof(ready_p), "%s/case%d.ready", dir_buf, mode);
+        snprintf(stop_p, sizeof(stop_p), "%s/case%d.stop", dir_buf, mode);
         assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_p, -1, wtmp, 512) > 0);
         assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dst_p, -1, wdst, 512) > 0);
         (void)DeleteFileA(ready_p);
@@ -2196,6 +2207,7 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
         ce->exe_path = argv[0];
         ce->ready_path = ready_p;
         ce->stop_path = stop_p;
+        ce->use_capture = use_capture;
         pion_scope_spawn(sc, win_hold_child_worker, ce);
         pion_rc_dec(ce);
 
@@ -2203,15 +2215,11 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
         win_wait_file_exists(ready_p);
         assert(fclose(f) == 0);
 
-        /* Direct single-shot MoveFileExW (bypassing retry) isolates the `N` fix cleanly. */
+        /* With PROC_THREAD_ATTRIBUTE_HANDLE_LIST, even an inheritable `L"wb"` handle
+         * is NOT inherited by the child -> first-attempt MoveFileExW succeeds live! */
         BOOL moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING);
-        DWORD merr = moved ? 0 : GetLastError();
-        if (!use_noinherit) {
-            /* Without `N`, child inherited wtmp -> sharing violation guaranteed while child lives. */
-            assert(!moved && merr == ERROR_SHARING_VIOLATION);
-        } else {
-            /* With `N`, child did NOT inherit wtmp -> first-attempt rename succeeds while child lives. */
-            assert(moved);
+        assert(moved);
+        if (use_noinherit) {
             /* Also exercise pion_world_fs_write + pion_world_fs_rename + pion_world_fs_read live. */
             char rt_tmp[440], rt_dst[440];
             snprintf(rt_tmp, sizeof(rt_tmp), "%s/rt_live.tmp", dir_buf);
@@ -2245,7 +2253,7 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
     pion_rc_dec(pdir);
     pion_rc_dec(bad_cnt);
     pion_rc_dec(w);
-    printf("[PASS] win_mt_fs_write_rename_with_exec (CRT HANDLE_FLAG_INHERIT wb=1 vs wbN/rbN/abN=0 + live child RED/GREEN MoveFileExW)\n");
+    printf("[PASS] win_mt_fs_write_rename_with_exec (HANDLE_LIST blocks inheritable wb in exec & exec_capture + wbN live I/O)\n");
 }
 #endif
 
@@ -6471,6 +6479,143 @@ static void test_st_deferred_immortal_verify_mt(void) {
     printf("[PASS] st_deferred_immortal_to_mt (ST zero-freeze contagion + reclaimable MT handoff + 60k deep/cycle/closure)\n");
 }
 
+static void test_fs_tristate_strict(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    char dir[440], sub[500], fpath[500], epath[500], bpath[500], notdir[540], miss[500], missp[540];
+    snprintf(dir, sizeof(dir), "%s/pion_fs_tri_%d", pion_test_tmpdir(), pion_test_getpid());
+    snprintf(sub, sizeof(sub), "%s/sub", dir);
+    snprintf(fpath, sizeof(fpath), "%s/data.txt", dir);
+    snprintf(epath, sizeof(epath), "%s/empty.txt", dir);
+    snprintf(bpath, sizeof(bpath), "%s/bin.dat", dir);
+    snprintf(notdir, sizeof(notdir), "%s/child", fpath);
+    snprintf(miss, sizeof(miss), "%s/missing.txt", dir);
+    snprintf(missp, sizeof(missp), "%s/no_parent/missing.txt", dir);
+
+    void *s_dir = pion_str_from_cstr(dir, -1);
+    void *s_sub = pion_str_from_cstr(sub, -1);
+    void *s_f = pion_str_from_cstr(fpath, -1);
+    void *s_e = pion_str_from_cstr(epath, -1);
+    void *s_b = pion_str_from_cstr(bpath, -1);
+    void *s_notdir = pion_str_from_cstr(notdir, -1);
+    void *s_miss = pion_str_from_cstr(miss, -1);
+    void *s_missp = pion_str_from_cstr(missp, -1);
+    assert(pion_world_fs_mkdir_p(w, s_sub) == 1);
+
+    void *body = pion_str_from_cstr("tri-state-payload", -1);
+    assert(pion_world_fs_write(w, s_f, body) == 1);
+    void *empty_body = pion_str_from_cstr("", 0);
+    assert(pion_world_fs_write(w, s_e, empty_body) == 1);
+    char bin_raw[5] = { 0, 'P', 'i', (char)0xff, 0 };
+    void *bin_obj = pion_bytes_from_ptr(bin_raw, 5);
+    assert(pion_world_fs_write_bytes(w, s_b, bin_obj) == 1);
+
+    int32_t st = -99;
+    void *r = pion_world_fs_read_strict(w, s_f, 0, &st);
+    assert(st == 1 && r != NULL && pion_str_len(r) == 17 && memcmp(((PionString *)r)->data, "tri-state-payload", 17) == 0);
+    pion_rc_dec(r);
+
+    r = pion_world_fs_read_strict(w, s_b, 1, &st);
+    assert(st == 1 && r != NULL && pion_bytes_len(r) == 5 && memcmp(((PionBytes *)r)->data, bin_raw, 5) == 0);
+    pion_rc_dec(r);
+
+    r = pion_world_fs_read_strict(w, s_e, 0, &st);
+    assert(st == 1 && r != NULL && pion_str_len(r) == 0);
+    pion_rc_dec(r);
+    r = pion_world_fs_read_strict(w, s_e, 1, &st);
+    assert(st == 1 && r != NULL && pion_bytes_len(r) == 0);
+    pion_rc_dec(r);
+
+    /* Strict ENOENT: missing leaf and missing parent -> status == 0, NULL */
+    r = pion_world_fs_read_strict(w, s_miss, 0, &st);
+    assert(st == 0 && r == NULL);
+    r = pion_world_fs_read_strict(w, s_missp, 1, &st);
+    assert(st == 0 && r == NULL);
+
+    /* Real errors: directory, ENOTDIR (file-as-parent), embedded NUL -> status == -1, non-empty error string */
+    r = pion_world_fs_read_strict(w, s_sub, 0, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+    r = pion_world_fs_read_strict(w, s_notdir, 0, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+
+    char nul_raw[540];
+    size_t flen = strlen(fpath);
+    memcpy(nul_raw, fpath, flen);
+    nul_raw[flen] = '\0';
+    memcpy(nul_raw + flen + 1, "tail", 4);
+    void *s_nul = pion_str_from_cstr(nul_raw, (int64_t)(flen + 5));
+    r = pion_world_fs_read_strict(w, s_nul, 0, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+
+#ifndef _WIN32
+    /* POSIX writerless FIFO must fail immediately (O_NONBLOCK + !S_ISREG), never hang. */
+    char fifo_p[500], link_p[500], dlink_p[500];
+    snprintf(fifo_p, sizeof(fifo_p), "%s/pipe.fifo", dir);
+    snprintf(link_p, sizeof(link_p), "%s/link.txt", dir);
+    snprintf(dlink_p, sizeof(dlink_p), "%s/dangling.txt", dir);
+    assert(mkfifo(fifo_p, 0600) == 0);
+    void *s_fifo = pion_str_from_cstr(fifo_p, -1);
+    r = pion_world_fs_read_strict(w, s_fifo, 0, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+    assert(pion_world_fs_remove_strict(w, s_fifo, &st) == NULL && st == 1);
+    pion_rc_dec(s_fifo);
+
+    assert(symlink(fpath, link_p) == 0);
+    assert(symlink(miss, dlink_p) == 0);
+    void *s_link = pion_str_from_cstr(link_p, -1);
+    void *s_dlink = pion_str_from_cstr(dlink_p, -1);
+    r = pion_world_fs_read_strict(w, s_link, 0, &st);
+    assert(st == 1 && r != NULL && pion_str_len(r) == 17);
+    pion_rc_dec(r);
+    r = pion_world_fs_read_strict(w, s_dlink, 0, &st);
+    assert(st == 0 && r == NULL);
+    assert(pion_world_fs_remove_strict(w, s_link, &st) == NULL && st == 1);
+    assert(pion_world_fs_remove_strict(w, s_dlink, &st) == NULL && st == 1);
+    pion_rc_dec(s_link);
+    pion_rc_dec(s_dlink);
+#endif
+
+    /* pion_world_fs_remove_strict: 1 once, 0 on repeat/ENOENT, -1 on dir/ENOTDIR/NUL */
+    r = pion_world_fs_remove_strict(w, s_e, &st);
+    assert(st == 1 && r == NULL);
+    r = pion_world_fs_remove_strict(w, s_e, &st);
+    assert(st == 0 && r == NULL);
+    r = pion_world_fs_remove_strict(w, s_missp, &st);
+    assert(st == 0 && r == NULL);
+    r = pion_world_fs_remove_strict(w, s_sub, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+    r = pion_world_fs_remove_strict(w, s_notdir, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+    r = pion_world_fs_remove_strict(w, s_nul, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+
+    assert(pion_world_fs_remove_strict(w, s_f, &st) == NULL && st == 1);
+    assert(pion_world_fs_remove_strict(w, s_b, &st) == NULL && st == 1);
+    assert(pion_fs_rmdir(sub) == 0);
+    assert(pion_fs_rmdir(dir) == 0);
+
+    pion_rc_dec(s_nul);
+    pion_rc_dec(bin_obj);
+    pion_rc_dec(empty_body);
+    pion_rc_dec(body);
+    pion_rc_dec(s_missp);
+    pion_rc_dec(s_miss);
+    pion_rc_dec(s_notdir);
+    pion_rc_dec(s_b);
+    pion_rc_dec(s_e);
+    pion_rc_dec(s_f);
+    pion_rc_dec(s_sub);
+    pion_rc_dec(s_dir);
+    pion_rc_dec(w);
+    printf("[PASS] fs_tristate_strict (read/read_bytes/remove 1/0/-1, empty, ENOTDIR, dir, NUL, POSIX FIFO/symlink)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -6510,6 +6655,7 @@ int main(int argc, char **argv) {
     test_world(argc, argv);
     test_p22a_systems_io(argc, argv);
     test_utf8_paths_and_embedded_nul(argc, argv);
+    test_fs_tristate_strict(argc, argv);
     test_fs_lstat_kind();
     test_fs_mkdir_excl_status();
     test_cli_parallel_helpers();

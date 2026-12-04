@@ -56,21 +56,25 @@ step_prep() {
 echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 if [ "$(uname -s)" = "Darwin" ]; then
-    if printf 'int x;\n' | "$CC" -Werror -Xclang -fno-split-cold-code -x c -c - -o /dev/null 2>/dev/null; then
+    if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
         _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
-        case "$_PF_DARWIN" in
-            *"-Xclang -fno-split-cold-code"*) ;;
-            *)
-                echo "FAIL: build-runtime.sh --print-flags omitted -Xclang -fno-split-cold-code on supported Darwin CC" >&2
-                exit 1
-                ;;
-        esac
-    fi
-    if command -v otool >/dev/null 2>&1; then
-        _CHK_REFS="$(otool -rv "$OUT_DIR/pion_rt.o" | grep -c '___stack_chk_fail' || true)"
-        if [ "${_CHK_REFS:-0}" -lt 10 ]; then
-            echo "FAIL: Darwin pion_rt.o lost default stack protection (___stack_chk_fail relocs=${_CHK_REFS:-0})" >&2
+        _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
+        set -f
+        # shellcheck disable=SC2086
+        "$CC" $_PF_DARWIN -c "$RT_DIR/pion_rt.c" -o "$_COLD_OBJ"
+        set +f
+        _COLD_SYMS="$(nm "$_COLD_OBJ" | grep -c '\.cold\.' || true)"
+        rm -f "$_COLD_OBJ"
+        if [ "${_COLD_SYMS:-0}" -ne 0 ]; then
+            echo "FAIL: Darwin pion_rt.o still emitted ${_COLD_SYMS} .cold.* symbols under canonical flags" >&2
             exit 1
+        fi
+        if command -v otool >/dev/null 2>&1; then
+            _CHK_REFS="$(otool -rv "$OUT_DIR/pion_rt.o" | grep -c '___stack_chk_fail' || true)"
+            if [ "${_CHK_REFS:-0}" -lt 10 ]; then
+                echo "FAIL: Darwin pion_rt.o lost default stack protection (___stack_chk_fail relocs=${_CHK_REFS:-0})" >&2
+                exit 1
+            fi
         fi
     fi
 fi
