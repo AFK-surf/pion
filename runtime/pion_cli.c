@@ -278,6 +278,11 @@ int32_t pion_cli_is_windows(void) {
 #endif
 }
 
+/* No uname(2) on Windows: NULL makes the caller run `uname -sm` (MSYS). */
+char *pion_cli_uname_sm(void) {
+    return NULL;
+}
+
 /* Compile-time Linux host architecture of this pionc build (0 on non-Linux):
  * 1 = amd64_sysv, 2 = arm64, 3 = rv64. */
 int32_t pion_cli_linux_host_arch(void) {
@@ -924,6 +929,7 @@ char *pion_fs_readlink(const char *path) {
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
@@ -1248,6 +1254,23 @@ int64_t pion_cli_next_seq(void) {
 /* 1 on a Windows host build of pionc (host path rules), else 0. */
 int32_t pion_cli_is_windows(void) {
     return 0;
+}
+
+/* What `uname -sm` prints ("<sysname> <machine>", malloc'd), from uname(2)
+ * instead of a subprocess; NULL on failure. (Under Rosetta 2 both report
+ * x86_64: a translated process launches `uname` translated too.) */
+char *pion_cli_uname_sm(void) {
+    struct utsname u;
+    if (uname(&u) != 0) return NULL;
+    const char *m = u.machine;
+    size_t ls = strlen(u.sysname);
+    size_t lm = strlen(m);
+    char *out = (char *)malloc(ls + lm + 2);
+    if (!out) return NULL;
+    memcpy(out, u.sysname, ls);
+    out[ls] = ' ';
+    memcpy(out + ls + 1, m, lm + 1);
+    return out;
 }
 
 /* Compile-time Linux host architecture of this pionc build (0 on non-Linux):
