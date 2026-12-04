@@ -677,16 +677,12 @@ CUSTOM_LIB_DIR="$TMP_DIR/custom_win_lib"
 mkdir -p "$CUSTOM_LIB_DIR"
 CUSTOM_LIB_WIN="$(cygpath -w "$CUSTOM_LIB_DIR")"
 TMP_WIN="$(cygpath -w "$TMP_DIR")"
-MSVC_RC=0
-python3 - "$VS_PATH_WIN" "$VCVARS_WIN" "$TMP_WIN" "$LLVM_BIN_WIN" "$RT_DIR_WIN" "$PIONC_WIN" "$QBE_WIN" \
-  "$MSVC_CAS_WIN" "$MSVC_APP_WIN" "$CUSTOM_LIB_WIN" \
-  "$MSVC_EXE1_WIN" "$MSVC_EXE2_WIN" "$MSVC_EXE3_WIN" "$MSVC_EXE4_WIN" "$MSVC_EXE5_WIN" \
-  "$MSVC_TR1_WIN" "$MSVC_TR2_WIN" "$MSVC_TR3_WIN" "$MSVC_TR4_WIN" "$MSVC_TR5_WIN" \
-  "$MSVC_TRT_WIN" "$MSVC_TOUT_WIN" <<'PYRUN' || MSVC_RC=$?
-import datetime, json, os, subprocess, sys, time
+MSVC_ENV_BAT="$TMP_DIR/msvc_env.bat"
+MSVC_ENV_BAT_WIN="$(cygpath -w "$MSVC_ENV_BAT")"
+python3 - "$VS_PATH_WIN" "$VCVARS_WIN" "$MSVC_ENV_BAT_WIN" <<'PYENV'
+import datetime, os, sys, time
 
-(vs_path, vcvars_win, tmp_win, llvm_bin, rt_dir, pionc, qbe, cas_dir, app_dir, custom_lib,
- exe1, exe2, exe3, exe4, exe5, tr1, tr2, tr3, tr4, tr5, trt, tout) = sys.argv[1:]
+vs_path, vcvars_win, out_bat = sys.argv[1:]
 
 def ver_key(name):
     parts = []
@@ -744,84 +740,67 @@ def discover_msvc_direct(vs_root):
         lib_dirs.append(atlmfc_lib)
     lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "ucrt", "x64"))
     lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "um", "x64"))
-    env = {k.upper(): v for k, v in os.environ.items()}
-    env["INCLUDE"] = ";".join(inc_dirs)
-    env["LIB"] = ";".join(lib_dirs)
     msvc_bin = os.path.join(msvc_dir, "bin", "Hostx64", "x64")
-    if os.path.isdir(msvc_bin):
-        env["PATH"] = msvc_bin + ";" + env.get("PATH", "")
-    return env, None
+    return (";".join(inc_dirs), ";".join(lib_dirs), msvc_bin if os.path.isdir(msvc_bin) else ""), None
 
-def discover_msvc_vcvars():
-    dump_py = os.path.join(tmp_win, "dump_vcvars_env.py")
-    env_json = os.path.join(tmp_win, "msvc_vcvars_env.json")
-    cap_bat = os.path.join(tmp_win, "capture_vcvars.bat")
-    with open(dump_py, "w", encoding="utf-8") as f:
-        f.write('import json, os, sys\nopen(sys.argv[1], "w", encoding="utf-8").write(json.dumps(dict(os.environ)))\n')
-    with open(cap_bat, "w", encoding="utf-8") as f:
-        f.write(
-            "@echo off\r\n"
-            'set "VSCMD_SKIP_SENDTELEMETRY=1"\r\n'
-            f'call "{vcvars_win}" >nul || exit /b 1\r\n'
-            f'"{sys.executable}" "{dump_py}" "{env_json}" || exit /b 2\r\n'
-        )
-    r = subprocess.run(["cmd.exe", "/c", cap_bat])
-    if r.returncode != 0:
-        sys.exit(r.returncode)
-    with open(env_json, "r", encoding="utf-8") as f:
-        return {k.upper(): v for k, v in json.load(f).items()}
+t0 = time.perf_counter()
+res, reason = discover_msvc_direct(vs_path)
+dt_ms = (time.perf_counter() - t0) * 1000.0
+now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
+def bat_esc(s):
+    return s.replace("%", "%%")
 
-def stamp(label, dt_ms=None):
-    now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
-    extra = f" ({dt_ms:.0f}ms)" if dt_ms is not None else ""
-    print(f"[MSVC_TIMER] {label} {now}{extra}", flush=True)
-
-t_env0 = time.perf_counter()
-env, fallback_reason = discover_msvc_direct(vs_path)
-env_src = "direct"
-if env is None:
-    env = discover_msvc_vcvars()
-    env_src = f"vcvars64({fallback_reason})"
-stamp(f"env_{env_src}", (time.perf_counter() - t_env0) * 1000.0)
-
-orig_lib = env.get("LIB", "")
-env["PATH"] = llvm_bin + ";" + env.get("PATH", "")
-env["CC"] = llvm_bin + r"\clang.exe"
-env["CXX"] = llvm_bin + r"\clang++.exe"
-env["PION_WIN_ABI"] = "msvc"
-env["CPATH"] = rt_dir
-env["PION_CAS_TRACE"] = "1"
-env["PION_CACHE_DIR"] = cas_dir
-env["PION_QBE"] = qbe
-env.pop("PION_RT_LIB", None)
-env.pop("_LINK_", None)
-
-def run_step(args, err_path, out_path, rc_code, label):
-    t0 = time.perf_counter()
-    with open(err_path, "wb") as ferr:
-        if out_path is not None:
-            with open(out_path, "wb") as fout:
-                r = subprocess.run(args, env=env, stdout=fout, stderr=ferr)
-        else:
-            r = subprocess.run(args, env=env, stderr=ferr)
-    dt = (time.perf_counter() - t0) * 1000.0
-    if r.returncode != 0:
-        stamp(f"{label}_FAIL_rc{r.returncode}", dt)
-        sys.exit(rc_code)
-    stamp(label, dt)
-
-run_step([pionc, "build", "--jobs", "2", "-o", exe1, app_dir], tr1, None, 11, "after_build1")
-run_step([pionc, "build", "--jobs", "2", "-o", exe2, app_dir], tr2, None, 12, "after_build2")
-run_step([pionc, "test", app_dir], trt, tout, 13, "after_test")
-env["LIB"] = custom_lib + ";" + orig_lib
-run_step([pionc, "build", "--jobs", "2", "-o", exe3, app_dir], tr3, None, 14, "after_build3_custom_lib")
-env["LIB"] = orig_lib
-env["_LINK_"] = "/NOLOGO"
-run_step([pionc, "build", "--jobs", "2", "-o", exe4, app_dir], tr4, None, 15, "after_build4_link_env")
-env.pop("_LINK_", None)
-env["LIB"] = orig_lib + r";C:\Program Files\LLVM\lib_winlib_miss_probe"
-run_step([pionc, "build", "--jobs", "2", "-o", exe5, app_dir], tr5, None, 16, "after_build5_winlib_miss")
-PYRUN
+with open(out_bat, "w", encoding="utf-8") as f:
+    if res is not None:
+        inc, lib, msvc_bin = res
+        print(f"[MSVC_TIMER] env_direct {now} ({dt_ms:.0f}ms)", flush=True)
+        f.write(f'set "INCLUDE={bat_esc(inc)}"\r\n')
+        f.write(f'set "LIB={bat_esc(lib)}"\r\n')
+        if msvc_bin:
+            f.write(f'set "PATH={bat_esc(msvc_bin)};%PATH%"\r\n')
+    else:
+        print(f"[MSVC_TIMER] env_vcvars64({reason}) {now} ({dt_ms:.0f}ms)", flush=True)
+        f.write('set "VSCMD_SKIP_SENDTELEMETRY=1"\r\n')
+        f.write(f'call "{bat_esc(vcvars_win)}" >nul || exit /b 1\r\n')
+PYENV
+MSVC_BAT="$TMP_DIR/run_msvc_cstub.bat"
+cat <<EOF > "$MSVC_BAT"
+@echo off
+echo [MSVC_TIMER] bat_start %TIME%
+call "${MSVC_ENV_BAT_WIN}" || exit /b 1
+echo [MSVC_TIMER] after_env %TIME%
+set "ORIG_LIB=%LIB%"
+set "PATH=${LLVM_BIN_WIN};%PATH%"
+set "CC=${LLVM_BIN_WIN}\clang.exe"
+set "CXX=${LLVM_BIN_WIN}\clang++.exe"
+set "PION_WIN_ABI=msvc"
+set "CPATH=${RT_DIR_WIN}"
+set "PION_CAS_TRACE=1"
+set "PION_CACHE_DIR=${MSVC_CAS_WIN}"
+set "PION_QBE=${QBE_WIN}"
+set "PION_RT_LIB="
+set "_LINK_="
+"${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE1_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR1_WIN}" || exit /b 11
+echo [MSVC_TIMER] after_build1 %TIME%
+"${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE2_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR2_WIN}" || exit /b 12
+echo [MSVC_TIMER] after_build2 %TIME%
+"${PIONC_WIN}" test "${MSVC_APP_WIN}" >"${MSVC_TOUT_WIN}" 2>"${MSVC_TRT_WIN}" || exit /b 13
+echo [MSVC_TIMER] after_test %TIME%
+set "LIB=${CUSTOM_LIB_WIN};%ORIG_LIB%"
+"${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE3_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR3_WIN}" || exit /b 14
+echo [MSVC_TIMER] after_build3_custom_lib %TIME%
+set "LIB=%ORIG_LIB%"
+set "_LINK_=/NOLOGO"
+"${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE4_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR4_WIN}" || exit /b 15
+echo [MSVC_TIMER] after_build4_link_env %TIME%
+set "_LINK_="
+set "LIB=%ORIG_LIB%;C:\Program Files\LLVM\lib_winlib_miss_probe"
+"${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE5_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR5_WIN}" || exit /b 16
+echo [MSVC_TIMER] after_build5_winlib_miss %TIME%
+EOF
+MSVC_BAT_WIN="$(cygpath -w "$MSVC_BAT")"
+MSVC_RC=0
+MSYS_NO_PATHCONV=1 cmd.exe /c "$MSVC_BAT_WIN" || MSVC_RC=$?
 echo "=== [WIN_CSTUB_PAR MSVC] cold build trace ==="
 cat "$TMP_DIR/win_msvc_cstub_1.trace" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] warm build trace ==="
@@ -1347,6 +1326,10 @@ P120_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
   if [ -s "$TMP_DIR/msvc_cstub.log" ]; then
     grep '^\[MSVC_TIMER\]' "$TMP_DIR/msvc_cstub.log" || true
+  fi
+  if [ -s "$TMP_DIR/win_msvc_cstub_1.trace" ]; then
+    echo "=== [MSVC_LIVE build1 trace] ==="
+    cat "$TMP_DIR/win_msvc_cstub_1.trace" || true
   fi
   bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
   MSVC_CSTUB_PID=""
