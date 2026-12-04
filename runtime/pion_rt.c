@@ -4509,7 +4509,7 @@ PION_IO_FN static void pion_bytes_mmap_drop(void *payload) {
 PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     if (ok_out) *ok_out = 0;
 #ifdef _WIN32
-    void *res = pion_read_file_obj(path_str, 1, ok_out);
+    void *res = pion_read_file_obj(path_str, 1, ok_out, 0);
     if (ok_out && *ok_out) {
         ((PionBytes *)res)->cap = -1;
         return res;
