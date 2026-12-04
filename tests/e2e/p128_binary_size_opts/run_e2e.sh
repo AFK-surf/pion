@@ -199,7 +199,23 @@ PY
       hello:removed|fileio:kept|ptr:removed) echo "p128 $PROG: .text.pion_io $GC by --gc-sections" ;;
       *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_io $GC" ;;
     esac
+    # Verify optional subsystem GC groups (map, conc, sha, simd) and no libgcc __cpu_model.
+    for GRP in map conc sha simd; do
+      if grep -q "removing unused section '\.text\.pion_${GRP}'" "$TMP_DIR/$PROG.gc.log"; then
+        GGC=removed
+      else
+        GGC=kept
+      fi
+      case "$PROG:$GRP:$GGC" in
+        hello:*:removed|fileio:*:removed|ptr:sha:kept|ptr:map:removed|ptr:conc:removed|ptr:simd:removed) ;;
+        *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_${GRP} $GGC" ;;
+      esac
+    done
+    if nm "$TMP_DIR/$PROG.gc" 2>/dev/null | grep -q '__cpu_model'; then
+      fail "$PROG.gc unexpectedly links libgcc __cpu_model"
+    fi
   done
+  echo "p128 hello / fileio / ptr: optional GC groups (map/conc/sha/simd) & no __cpu_model OK"
   [ "$("$TMP_DIR/hello.gc")" = "hello, p128" ] || fail "hello.gc output"
   "$TMP_DIR/fileio.gc" "$TMP_DIR/io2.txt" > "$TMP_DIR/fileio.gc.out"
   cmp -s "$DIR/fileio.expected" "$TMP_DIR/fileio.gc.out" || fail "fileio.gc output"

@@ -1405,6 +1405,21 @@ static PION_SIZE_SHARED void pion_adopt(void *container, int64_t val) {
     }
 }
 
+/* Linker GC groups. Memory, RC, drop/freeze, strings, bytes, builders, arrays
+ * and console output form the core almost every program links. The optional
+ * subsystems (map, concurrency, SHA-256, SIMD, host I/O) each live in one
+ * `.text.pion_<group>` section so `--gc-sections` drops the ones a program
+ * never reaches. Coarse groups rather than -ffunction-sections: the archive
+ * pays one section + relocation header pair per group and intra-group calls
+ * stay assembler-resolved, keeping libpionrt.a small. Mach-O already
+ * dead-strips per symbol (.subsections_via_symbols); the other gated targets
+ * keep plain .text for their tighter archive budgets. */
+#if defined(__ELF__) && defined(__linux__) && defined(__x86_64__)
+#define PION_GRP(g) __attribute__((section(".text.pion_" #g)))
+#else
+#define PION_GRP(g)
+#endif
+
 /* ============================================================================
  * 2. String
  * ============================================================================ */
@@ -2711,6 +2726,7 @@ PION_MINSIZE void pion_arr_sort_str(void *a_ptr) {
 static uint64_t g_pion_hash_seed = 0;
 static uint64_t g_pion_hash_seed2 = 0;
 
+/* Core, not PION_GRP(map): the hash-seed constructor below runs in every program. */
 static PION_NOINLINE PION_MINSIZE uint64_t pion_splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -2798,7 +2814,7 @@ static inline uint64_t pion_hash_bytes(const unsigned char *p, size_t len) {
  * Caller must ensure m->cap > 0, m->entries != NULL, and (m->key_is_int || k || data).
  * A String key is k (data == NULL) or the bytes (data, len); a non-NULL k also matches
  * a stored key by identity before its bytes are compared. Integer keys use k only. */
-static PION_NOINLINE PION_HOT PionMapEntry *pion_map_find_key(
+PION_GRP(map) static PION_NOINLINE PION_HOT PionMapEntry *pion_map_find_key(
     const PionMap *m, const void *k, const char *data, int64_t len, uint64_t *out_h) {
     uint64_t h;
     if (m->key_is_int) {
@@ -2837,13 +2853,13 @@ static PION_NOINLINE PION_HOT PionMapEntry *pion_map_find_key(
 
 #define pion_map_find(m, k, out_h) pion_map_find_key((m), (k), NULL, 0, (out_h))
 
-static PION_NOINLINE PION_MINSIZE void pion_map_hint_invalidate(const PionMap *m) {
+PION_GRP(map) static PION_NOINLINE PION_MINSIZE void pion_map_hint_invalidate(const PionMap *m) {
     if (!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) && g_map_hint.map == m) {
         g_map_hint.map = NULL;
     }
 }
 
-PION_MINSIZE static void pion_map_drop(void *payload) {
+PION_GRP(map) PION_MINSIZE static void pion_map_drop(void *payload) {
     PionMap *m = (PionMap *)payload;
     pion_map_hint_invalidate(m);
     if (m->entries) {
@@ -2854,7 +2870,7 @@ PION_MINSIZE static void pion_map_drop(void *payload) {
     }
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_map_grow(PionMap *m, int64_t new_cap) {
+PION_GRP(map) static PION_NOINLINE PION_MINSIZE void pion_map_grow(PionMap *m, int64_t new_cap) {
     pion_map_hint_invalidate(m);
     size_t new_bytes = (size_t)new_cap * sizeof(PionMapEntry);
     PionMapEntry *ne = (PionMapEntry *)pion_slab_raw_alloc(new_bytes);
@@ -2877,24 +2893,24 @@ static PION_NOINLINE PION_MINSIZE void pion_map_grow(PionMap *m, int64_t new_cap
     m->cap = new_cap;
 }
 
-PION_MINSIZE void *pion_map_new(int32_t val_is_obj) {
+PION_GRP(map) PION_MINSIZE void *pion_map_new(int32_t val_is_obj) {
     PionMap *m = (PionMap *)pion_alloc((uint32_t)sizeof(PionMap), PION_TAG_MAP, pion_map_drop);
     m->val_is_obj = val_is_obj ? 1 : 0;
     return m;
 }
 
-PION_MINSIZE void *pion_map_new_int(int32_t val_is_obj) {
+PION_GRP(map) PION_MINSIZE void *pion_map_new_int(int32_t val_is_obj) {
     PionMap *m = (PionMap *)pion_map_new(val_is_obj);
     m->key_is_int = 1;
     return m;
 }
 
-PION_MINSIZE int64_t pion_map_len(void *m_ptr) {
+PION_GRP(map) PION_MINSIZE int64_t pion_map_len(void *m_ptr) {
     if (!m_ptr) return 0;
     return ((PionMap *)m_ptr)->len;
 }
 
-PION_HOT void pion_map_set(void *m_ptr, void *key_str, int64_t val) {
+PION_GRP(map) PION_HOT void pion_map_set(void *m_ptr, void *key_str, int64_t val) {
     PionMap *m = (PionMap *)m_ptr;
     PionString *k = (PionString *)key_str;
     if (__builtin_expect(!m || (!m->key_is_int && !k), 0)) PION_FAIL(map_null);
@@ -2953,13 +2969,13 @@ insert_new:
  * matched by identity first) or as validated bytes (data, len). Returns the value
  * slot of a present key, which the caller may overwrite while the map is not
  * otherwise touched, or NULL (the caller then inserts with pion_map_set). */
-PION_HOT int64_t *pion_map_scalar_entry(PionMap *m, const char *data, int64_t len, PionString *whole) {
+PION_GRP(map) PION_HOT int64_t *pion_map_scalar_entry(PionMap *m, const char *data, int64_t len, PionString *whole) {
     if (!m || !m->cap) return NULL;
     PionMapEntry *e = pion_map_find_key(m, whole, whole ? NULL : data, len, NULL);
     return e->state ? &e->val : NULL;
 }
 
-PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int64_t *out_val) {
+PION_GRP(map) PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int64_t *out_val) {
     PionMap *m = (PionMap *)m_ptr;
     PionString *k = (PionString *)key_str;
     if (__builtin_expect(!m || (!m->key_is_int && !k) || m->len == 0, 0)) return 0;
@@ -2984,11 +3000,11 @@ PION_NOINLINE PION_HOT int32_t pion_map_try_get(void *m_ptr, void *key_str, int6
     return 0;
 }
 
-PION_HOT int32_t pion_map_has(void *m_ptr, void *key_str) {
+PION_GRP(map) PION_HOT int32_t pion_map_has(void *m_ptr, void *key_str) {
     return pion_map_try_get(m_ptr, key_str, NULL);
 }
 
-PION_HOT int64_t pion_map_get(void *m_ptr, void *key_str) {
+PION_GRP(map) PION_HOT int64_t pion_map_get(void *m_ptr, void *key_str) {
     int64_t out = 0;
     if (__builtin_expect(!pion_map_try_get(m_ptr, key_str, &out), 0)) {
         PION_FAIL(map_miss);
@@ -2996,7 +3012,7 @@ PION_HOT int64_t pion_map_get(void *m_ptr, void *key_str) {
     return out;
 }
 
-PION_MINSIZE void pion_map_remove(void *m_ptr, void *key_str) {
+PION_GRP(map) PION_MINSIZE void pion_map_remove(void *m_ptr, void *key_str) {
     PionMap *m = (PionMap *)m_ptr;
     PionString *k = (PionString *)key_str;
     if (!m || (!m->key_is_int && !k) || m->len == 0 || m->cap == 0) return;
@@ -3026,7 +3042,7 @@ PION_MINSIZE void pion_map_remove(void *m_ptr, void *key_str) {
     memset(&m->entries[hole], 0, sizeof(PionMapEntry));
 }
 
-PION_MINSIZE void pion_map_clear(void *m_ptr) {
+PION_GRP(map) PION_MINSIZE void pion_map_clear(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     if (!m || m->len == 0 || !m->entries) return;
     pion_map_hint_invalidate(m);
@@ -3035,7 +3051,7 @@ PION_MINSIZE void pion_map_clear(void *m_ptr) {
     m->len = 0;
 }
 
-PION_MINSIZE void *pion_map_copy(void *m_ptr) {
+PION_GRP(map) PION_MINSIZE void *pion_map_copy(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     if (!m) return pion_map_new(0);
     PionMap *cp = (PionMap *)(m->key_is_int ? pion_map_new_int(m->val_is_obj) : pion_map_new(m->val_is_obj));
@@ -3050,7 +3066,7 @@ PION_MINSIZE void *pion_map_copy(void *m_ptr) {
     return cp;
 }
 
-PION_MINSIZE void *pion_map_keys(void *m_ptr) {
+PION_GRP(map) PION_MINSIZE void *pion_map_keys(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     int64_t n = m ? m->len : 0;
     void *arr = pion_arr_new(n, (m && m->key_is_int) ? 0 : 1);
@@ -3118,7 +3134,7 @@ pion_atomic_u32 pion_test_scope_reaped_total = 0;
 #endif
 
 #ifdef _WIN32
-static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg) {
+PION_GRP(conc) static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg) {
     (void)pion_tls_mt();
     PionSpawnTask *task = (PionSpawnTask *)arg;
     void (*fn)(void *) = task->fn;
@@ -3136,7 +3152,7 @@ static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg
     return 0;
 }
 #else
-static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
+PION_GRP(conc) static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
 #ifdef PION_PROF
     pion_prof_thread_init();
 #endif
@@ -3158,7 +3174,7 @@ static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *arg) {
 }
 #endif
 
-static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
+PION_GRP(conc) static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all) {
     PionScopeNode *reap = NULL;
     pion_mu_lock(&s->mu);
     if (all) {
@@ -3197,19 +3213,19 @@ static PION_NOINLINE PION_MINSIZE int pion_scope_reap_pass(PionScope *s, int all
     return reaped;
 }
 
-PION_MINSIZE static void pion_scope_drop(void *payload) {
+PION_GRP(conc) PION_MINSIZE static void pion_scope_drop(void *payload) {
     PionScope *s = (PionScope *)payload;
     pion_mu_destroy(&s->mu);
 }
 
-PION_MINSIZE void *pion_scope_begin(void) {
+PION_GRP(conc) PION_MINSIZE void *pion_scope_begin(void) {
     PionScope *s = (PionScope *)pion_alloc((uint32_t)sizeof(PionScope), PION_TAG_SCOPE, pion_scope_drop);
     pion_mu_init(&s->mu);
     pion_rc_freeze(s);
     return s;
 }
 
-PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void *env) {
+PION_GRP(conc) PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void *env) {
     pion_enter_mt();
     PionScope *s = (PionScope *)scope_ptr;
     if (!s || !fn) PION_FAIL(spawn);
@@ -3259,7 +3275,7 @@ PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(void *env), void 
     pion_mu_unlock(&s->mu);
 }
 
-PION_MINSIZE void pion_scope_end(void *scope_ptr) {
+PION_GRP(conc) PION_MINSIZE void pion_scope_end(void *scope_ptr) {
     PionScope *s = (PionScope *)scope_ptr;
     if (!s) return;
     while (pion_scope_reap_pass(s, 1)) {}
@@ -3282,7 +3298,7 @@ typedef struct PionChannel {
     int32_t send_waiters;
 } PionChannel;
 
-PION_MINSIZE static void pion_chan_drop(void *payload) {
+PION_GRP(conc) PION_MINSIZE static void pion_chan_drop(void *payload) {
     PionChannel *c = (PionChannel *)payload;
     if (c->elem_is_obj && c->buf) {
         for (int64_t i = 0; i < c->count; i++) {
@@ -3296,7 +3312,7 @@ PION_MINSIZE static void pion_chan_drop(void *payload) {
     pion_mu_destroy(&c->mu);
 }
 
-PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
+PION_GRP(conc) PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     PionChannel *c = (PionChannel *)pion_alloc((uint32_t)sizeof(PionChannel), PION_TAG_CHANNEL, pion_chan_drop);
     pion_mu_init(&c->mu);
 #if defined(__linux__)
@@ -3318,7 +3334,7 @@ PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj) {
     return c;
 }
 
-PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
+PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     PionChannel *c = (PionChannel *)ch_ptr;
     if (c->elem_is_obj && val != 0) {
         pion_rc_freeze((void *)(uintptr_t)val);
@@ -3361,7 +3377,7 @@ PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     return 1;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
+PION_GRP(conc) static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
     void *ch_ptr, int64_t timeout_ms, int wait_forever, int64_t *out_val) {
     PionChannel *c = (PionChannel *)ch_ptr;
     pion_mu_lock(&c->mu);
@@ -3434,15 +3450,15 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
     return 1;
 }
 
-PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
+PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
     return pion_chan_recv_impl(ch_ptr, 0, 1, out_val);
 }
 
-PION_COLD PION_MINSIZE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
+PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
     return pion_chan_recv_impl(ch_ptr, timeout_ms, 0, out_val);
 }
 
-PION_MINSIZE void pion_chan_close(void *ch_ptr) {
+PION_GRP(conc) PION_MINSIZE void pion_chan_close(void *ch_ptr) {
     PionChannel *c = (PionChannel *)ch_ptr;
     pion_mu_lock(&c->mu);
     c->closed = 1;
@@ -3458,7 +3474,7 @@ typedef struct PionMutex {
     int32_t val_is_obj;
 } PionMutex;
 
-PION_MINSIZE static void pion_mutex_drop(void *payload) {
+PION_GRP(conc) PION_MINSIZE static void pion_mutex_drop(void *payload) {
     PionMutex *m = (PionMutex *)payload;
     if (m->val_is_obj && m->val != 0) {
         pion_rc_dec((void *)(uintptr_t)m->val);
@@ -3466,7 +3482,7 @@ PION_MINSIZE static void pion_mutex_drop(void *payload) {
     pion_mu_destroy(&m->mu);
 }
 
-PION_MINSIZE void *pion_mutex_new(int64_t init_val, int32_t val_is_obj) {
+PION_GRP(conc) PION_MINSIZE void *pion_mutex_new(int64_t init_val, int32_t val_is_obj) {
     PionMutex *m = (PionMutex *)pion_alloc((uint32_t)sizeof(PionMutex), PION_TAG_MUTEX, pion_mutex_drop);
     pion_mu_init(&m->mu);
     m->val_is_obj = val_is_obj ? 1 : 0;
@@ -3479,13 +3495,13 @@ PION_MINSIZE void *pion_mutex_new(int64_t init_val, int32_t val_is_obj) {
     return m;
 }
 
-PION_MINSIZE int64_t pion_mutex_lock(void *m_ptr) {
+PION_GRP(conc) PION_MINSIZE int64_t pion_mutex_lock(void *m_ptr) {
     PionMutex *m = (PionMutex *)m_ptr;
     pion_mu_lock(&m->mu);
     return m->val;
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_mutex_set_impl(void *m_ptr, int64_t new_val, int unlock) {
+PION_GRP(conc) static PION_NOINLINE PION_MINSIZE void pion_mutex_set_impl(void *m_ptr, int64_t new_val, int unlock) {
     PionMutex *m = (PionMutex *)m_ptr;
     int64_t old_val = 0;
     if (m->val_is_obj) {
@@ -3502,15 +3518,15 @@ static PION_NOINLINE PION_MINSIZE void pion_mutex_set_impl(void *m_ptr, int64_t 
     }
 }
 
-PION_MINSIZE void pion_mutex_set(void *m_ptr, int64_t new_val) {
+PION_GRP(conc) PION_MINSIZE void pion_mutex_set(void *m_ptr, int64_t new_val) {
     pion_mutex_set_impl(m_ptr, new_val, 0);
 }
 
-PION_MINSIZE void pion_mutex_set_and_unlock(void *m_ptr, int64_t new_val) {
+PION_GRP(conc) PION_MINSIZE void pion_mutex_set_and_unlock(void *m_ptr, int64_t new_val) {
     pion_mutex_set_impl(m_ptr, new_val, 1);
 }
 
-PION_MINSIZE void pion_mutex_unlock(void *m_ptr) {
+PION_GRP(conc) PION_MINSIZE void pion_mutex_unlock(void *m_ptr) {
     PionMutex *m = (PionMutex *)m_ptr;
     pion_mu_unlock(&m->mu);
 }
@@ -3520,22 +3536,22 @@ typedef struct PionAtomic {
     _Atomic int64_t val;
 } PionAtomic;
 
-PION_MINSIZE void *pion_atomic_new(int64_t init_val) {
+PION_GRP(conc) PION_MINSIZE void *pion_atomic_new(int64_t init_val) {
     PionAtomic *a = (PionAtomic *)pion_alloc((uint32_t)sizeof(PionAtomic), PION_TAG_ATOMIC, NULL);
     atomic_init(&a->val, init_val);
     pion_rc_freeze(a);
     return a;
 }
 
-PION_MINSIZE int64_t pion_atomic_load(void *a_ptr) {
+PION_GRP(conc) PION_MINSIZE int64_t pion_atomic_load(void *a_ptr) {
     return atomic_load_explicit(&((PionAtomic *)a_ptr)->val, memory_order_seq_cst);
 }
 
-PION_MINSIZE void pion_atomic_store(void *a_ptr, int64_t val) {
+PION_GRP(conc) PION_MINSIZE void pion_atomic_store(void *a_ptr, int64_t val) {
     atomic_store_explicit(&((PionAtomic *)a_ptr)->val, val, memory_order_seq_cst);
 }
 
-PION_MINSIZE int64_t pion_atomic_fetch_add(void *a_ptr, int64_t delta) {
+PION_GRP(conc) PION_MINSIZE int64_t pion_atomic_fetch_add(void *a_ptr, int64_t delta) {
     return atomic_fetch_add_explicit(&((PionAtomic *)a_ptr)->val, delta, memory_order_seq_cst);
 }
 
@@ -3652,13 +3668,8 @@ fail:
 #endif
 }
 
-/* Keep the optional host I/O code in one discardable ELF section. The
- * archive pays one section & relocation header pair for the entire group. */
-#if defined(__ELF__) && defined(__linux__) && defined(__x86_64__)
-#define PION_IO_FN PION_MINSIZE __attribute__((section(".text.pion_io")))
-#else
-#define PION_IO_FN PION_MINSIZE
-#endif
+/* Optional host I/O (files, processes, sockets, polling): one linker GC group. */
+#define PION_IO_FN PION_MINSIZE PION_GRP(io)
 
 /* The same gate for Pion code feeding `const char *` entries (the
  * `runtime/pion_cli.c` helpers `pion_fs_mkdir_excl` / `pion_fs_trylock`,
@@ -4990,7 +5001,7 @@ static inline uint32_t rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static PION_NOINLINE PION_MINSIZE void sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
+PION_GRP(sha) static PION_NOINLINE PION_MINSIZE void sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
     uint32_t w[16], v[8];
     memcpy(v, st, sizeof(v));
     for (int i = 0; i < 64; i++) {
@@ -5016,7 +5027,7 @@ static PION_NOINLINE PION_MINSIZE void sha256_transform(uint32_t st[8], const ui
     for (int i = 0; i < 8; i++) st[i] += v[i];
 }
 
-PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
+PION_GRP(sha) PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
     static const uint32_t iv[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -6031,6 +6042,7 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
 #include <sys/auxv.h>
 #endif
 #elif (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -6040,7 +6052,7 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
  * PION_MINSIZE: it runs 2-4 times per call, and -Os here made short
  * simd_dot_f32 / simd_axpy_f32 calls (len 4) ~2x slower for +8 B on Linux
  * ARM64 (Wave J0 microbenchmark). */
-static PION_NOINLINE void *pion_simd_slice(
+PION_GRP(simd) static PION_NOINLINE void *pion_simd_slice(
     void *obj, int32_t is_bytes, int32_t elem_stride, int32_t off, int64_t need) {
     int64_t len;
     uint8_t *data;
@@ -6062,7 +6074,7 @@ static PION_NOINLINE void *pion_simd_slice(
     return data + (size_t)off * (size_t)elem_stride;
 }
 
-static PION_NOINLINE PION_MINSIZE int32_t pion_dot_i8_scalar(const int8_t *a, const int8_t *b, int32_t n) {
+PION_GRP(simd) static PION_NOINLINE PION_MINSIZE int32_t pion_dot_i8_scalar(const int8_t *a, const int8_t *b, int32_t n) {
     int32_t sum = 0;
     for (int32_t k = 0; k < n; k++) sum += (int32_t)a[k] * (int32_t)b[k];
     return sum;
@@ -6073,7 +6085,7 @@ static PION_NOINLINE PION_MINSIZE int32_t pion_dot_i8_scalar(const int8_t *a, co
 #if (defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || \
     (defined(__linux__) && (defined(__GNUC__) || defined(__clang__))))) || \
     ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
-static PION_NOINLINE PION_MINSIZE void pion_matvec_i8_tail4(
+PION_GRP(simd) static PION_NOINLINE PION_MINSIZE void pion_matvec_i8_tail4(
     float *out, const int8_t *w0, const int8_t *x, const float *sc,
     float x_scale, int32_t cols, int32_t k) {
     for (int j = 0; j < 4; j++) {
@@ -6087,7 +6099,7 @@ static PION_NOINLINE PION_MINSIZE void pion_matvec_i8_tail4(
 
 #if defined(__ARM_FEATURE_DOTPROD) || (defined(__linux__) && (defined(__GNUC__) || defined(__clang__)))
 #if !defined(__ARM_FEATURE_DOTPROD)
-static PION_NOINLINE PION_MINSIZE int pion_arm64_has_dotprod(void) {
+PION_GRP(simd) static PION_NOINLINE PION_MINSIZE int pion_arm64_has_dotprod(void) {
     static int8_t cached = 0;
     if (!cached) cached = (getauxval(AT_HWCAP) & (1UL << 20)) ? 1 : -1;
     return cached > 0;
@@ -6098,7 +6110,7 @@ static PION_NOINLINE PION_MINSIZE int pion_arm64_has_dotprod(void) {
 #endif
 
 PION_SDOT_ATTR
-static PION_NOINLINE int32_t pion_dot_i8_sdot(
+PION_GRP(simd) static PION_NOINLINE int32_t pion_dot_i8_sdot(
     const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
     int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
     int32_t n32 = n & ~31;
@@ -6117,7 +6129,7 @@ static PION_NOINLINE int32_t pion_dot_i8_sdot(
 }
 
 PION_SDOT_ATTR
-static PION_NOINLINE void pion_matvec_i8_sdot(
+PION_GRP(simd) static PION_NOINLINE void pion_matvec_i8_sdot(
     float * __restrict__ out, const int8_t * __restrict__ w,
     const int8_t * __restrict__ x, const float * __restrict__ sc,
     float x_scale, int32_t rows, int32_t cols) {
@@ -6170,7 +6182,7 @@ static PION_NOINLINE void pion_matvec_i8_sdot(
 #endif
 
 #if !defined(__ARM_FEATURE_DOTPROD)
-static PION_NOINLINE int32_t pion_dot_i8_neon(const int8_t *a, const int8_t *b, int32_t n) {
+PION_GRP(simd) static PION_NOINLINE int32_t pion_dot_i8_neon(const int8_t *a, const int8_t *b, int32_t n) {
     int32x4_t acc = vdupq_n_s32(0);
     int32_t n16 = n & ~15;
     for (int32_t k = 0; k < n16; k += 16) {
@@ -6185,7 +6197,7 @@ static PION_NOINLINE int32_t pion_dot_i8_neon(const int8_t *a, const int8_t *b, 
 }
 #endif
 
-static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+PION_GRP(simd) static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
 #if defined(__ARM_FEATURE_DOTPROD)
     return pion_dot_i8_sdot(a, b, n);
 #else
@@ -6196,7 +6208,7 @@ static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_
 #endif
 }
 
-static void pion_matvec_i8_raw(
+PION_GRP(simd) static void pion_matvec_i8_raw(
     float *out, const int8_t *w, const int8_t *x, const float *sc,
     float x_scale, int32_t rows, int32_t cols) {
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -6217,7 +6229,7 @@ static void pion_matvec_i8_raw(
 #elif (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
 
 __attribute__((target("avx2")))
-static PION_NOINLINE int32_t pion_dot_i8_avx2(
+PION_GRP(simd) static PION_NOINLINE int32_t pion_dot_i8_avx2(
     const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
     __m256i acc = _mm256_setzero_si256();
     int32_t n16 = n & ~15;
@@ -6235,7 +6247,7 @@ static PION_NOINLINE int32_t pion_dot_i8_avx2(
 }
 
 __attribute__((target("avx2")))
-static PION_NOINLINE void pion_matvec_i8_avx2(
+PION_GRP(simd) static PION_NOINLINE void pion_matvec_i8_avx2(
     float * __restrict__ out, const int8_t * __restrict__ w,
     const int8_t * __restrict__ x, const float * __restrict__ sc,
     float x_scale, int32_t rows, int32_t cols) {
@@ -6280,15 +6292,37 @@ static PION_NOINLINE void pion_matvec_i8_avx2(
     }
 }
 
-static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
-    if (__builtin_cpu_supports("avx2")) return pion_dot_i8_avx2(a, b, n);
+/* AVX2 usable: CPUID.7.0:EBX.AVX2 plus OS-enabled XMM/YMM state (OSXSAVE,
+ * XCR0 bits 1-2). Not __builtin_cpu_supports: that pulls libgcc's cpuinfo
+ * object and its 5 KB startup constructor into every executable. */
+PION_GRP(simd) static PION_NOINLINE int pion_x86_avx2_probe(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || (c & (bit_OSXSAVE | bit_AVX)) != (bit_OSXSAVE | bit_AVX)) return 0;
+    unsigned xlo, xhi;
+    __asm__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 6u) != 6u) return 0;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2) != 0;
+}
+
+PION_GRP(simd) static inline int pion_x86_has_avx2(void) {
+    static _Atomic int cached = -1; /* idempotent probe: relaxed is enough */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        v = pion_x86_avx2_probe();
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+PION_GRP(simd) static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+    if (pion_x86_has_avx2()) return pion_dot_i8_avx2(a, b, n);
     return pion_dot_i8_scalar(a, b, n);
 }
 
-static void pion_matvec_i8_raw(
+PION_GRP(simd) static void pion_matvec_i8_raw(
     float *out, const int8_t *w, const int8_t *x, const float *sc,
     float x_scale, int32_t rows, int32_t cols) {
-    if (__builtin_cpu_supports("avx2")) {
+    if (pion_x86_has_avx2()) {
         pion_matvec_i8_avx2(out, w, x, sc, x_scale, rows, cols);
         return;
     }
@@ -6299,11 +6333,11 @@ static void pion_matvec_i8_raw(
 
 #else
 
-static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+PION_GRP(simd) static PION_HOT int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
     return pion_dot_i8_scalar(a, b, n);
 }
 
-static void pion_matvec_i8_raw(
+PION_GRP(simd) static void pion_matvec_i8_raw(
     float *out, const int8_t *w, const int8_t *x, const float *sc,
     float x_scale, int32_t rows, int32_t cols) {
     for (int32_t r = 0; r < rows; r++) {
@@ -6313,14 +6347,14 @@ static void pion_matvec_i8_raw(
 
 #endif
 
-PION_MINSIZE int32_t pion_simd_i8_dot(
+PION_GRP(simd) PION_MINSIZE int32_t pion_simd_i8_dot(
     void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len) {
     const int8_t *pa = (const int8_t *)pion_simd_slice(a, a_is_bytes, 1, a_off, (int64_t)len);
     const int8_t *pb = (const int8_t *)pion_simd_slice(b, 0, 1, b_off, (int64_t)len);
     return len > 0 ? pion_dot_i8_raw(pa, pb, len) : 0;
 }
 
-PION_MINSIZE void pion_simd_i8_mv(
+PION_GRP(simd) PION_MINSIZE void pion_simd_i8_mv(
     void *out, int32_t out_off, void *w, int32_t w_is_bytes, int32_t w_off,
     void *x, int32_t x_off, void *sc, int32_t s_off,
     float x_scale, int32_t rows, int32_t cols) {
@@ -6336,7 +6370,7 @@ PION_MINSIZE void pion_simd_i8_mv(
     pion_matvec_i8_raw(po, pw, px, ps, x_scale, rows, cols);
 }
 
-static PION_NOINLINE PION_MINSIZE float pion_simd_f32_tail(
+PION_GRP(simd) static PION_NOINLINE PION_MINSIZE float pion_simd_f32_tail(
     float *pd, const float *pa, const float *pb, int32_t i, int32_t len, float s, int32_t op) {
     float sum = 0.0f;
     for (; i < len; i++) {
@@ -6354,7 +6388,7 @@ static PION_NOINLINE PION_MINSIZE float pion_simd_f32_tail(
     return sum;
 }
 
-static PION_HOT float pion_simd_f32_kernel(
+PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     float * __restrict__ pd, const float * __restrict__ pa, const float * __restrict__ pb,
     int32_t len, float s, int32_t op) {
     int32_t i = 0;
@@ -6418,7 +6452,7 @@ static PION_HOT float pion_simd_f32_kernel(
     return sum;
 }
 
-PION_HOT float pion_simd_f32(
+PION_GRP(simd) PION_HOT float pion_simd_f32(
     int32_t op, void *dst, int32_t d_off, void *a, int32_t a_off,
     void *b, int32_t b_off, float alpha, int32_t len) {
     float *pd = (float *)pion_simd_slice(dst, 0, 4, d_off, (int64_t)len);
