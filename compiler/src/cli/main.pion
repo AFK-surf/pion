@@ -5790,7 +5790,7 @@ struct DrvEnclosingWs {
 ///|
 enum DrvPinCandidate {
   PinPath(String)
-  PinGit(ManifestDep)
+  PinGit(ManifestDep, String)
 }
 
 ///|
@@ -5875,43 +5875,81 @@ fn drv_add_pin_candidate(
 }
 
 ///|
+/// Filters a tier's pin candidates for an external caller.
+/// When `cur_git_url` is non-empty (a real git dependency), ONLY `PinGit`
+/// candidates from the SAME normalized git repository URL are eligible:
+/// an internal relative `path = "../<dep>"` inside repo A is never hijacked
+/// by repo B's same-named package or by a consumer's local workspace member.
+/// When `cur_git_url` is empty (synthetic external cache path without a git
+/// origin), all candidates in the tier remain eligible.
+fn drv_filter_pin_candidates(
+  cands : Array[DrvPinCandidate],
+  cur_git_url : String,
+) -> Array[DrvPinCandidate] {
+  if cur_git_url.length() == 0 {
+    return cands
+  }
+  let out : Array[DrvPinCandidate] = []
+  let mut i = 0
+  while i < cands.length() {
+    match cands[i] {
+      PinGit(gdep, src) =>
+        if pkg_normalize_git_url(gdep.git) == cur_git_url {
+          out.push(PinGit(gdep, src))
+        }
+      PinPath(_) => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 /// Lazily resolves the highest non-empty pin tier (`tier1` > `tier2` > `tier3`)
-/// for `pkg_name`. Lower tiers only fill names absent from higher tiers; within
-/// the winning tier, all candidates must agree on canonical directory and
-/// normalized git URL (if git), otherwise the pin is fail-closed ambiguous.
+/// for `pkg_name` scoped to `git_origin`. Lower tiers only fill names absent
+/// from higher tiers (after same-repo filtering when `git_origin` is `Some`);
+/// within the winning tier, all eligible candidates must agree on canonical
+/// directory and normalized git URL (if git), otherwise the pin is fail-closed
+/// ambiguous.
 fn drv_resolve_root_pin(
   world : World,
   ctx : DrvGitCtx,
   pkg_name : String,
+  git_origin : Option[DrvGitOrigin],
 ) -> Result[Option[(String, Option[DrvGitOrigin])], String] {
   if pkg_name.length() == 0 {
     return Ok(None)
   }
-  match ctx.root_pin_resolved.get(pkg_name) {
+  let cur_git_url = match git_origin {
+    Some(go) => pkg_normalize_git_url(go.git_url)
+    None => ""
+  }
+  let memo_key = cur_git_url + "|" + pkg_name
+  match ctx.root_pin_resolved.get(memo_key) {
     Some(PinResolved(dir, origin)) => return Ok(Some((dir, origin)))
     Some(PinAmbiguous) => return Ok(None)
     None => ()
   }
-  let cands_opt = match ctx.tier1_pins.get(pkg_name) {
-    Some(arr) => Some(arr)
-    None =>
-      match ctx.tier2_pins.get(pkg_name) {
-        Some(arr) => Some(arr)
-        None => ctx.tier3_pins.get(pkg_name)
-      }
+  let mut cands : Array[DrvPinCandidate] = []
+  match ctx.tier1_pins.get(pkg_name) {
+    Some(arr) => cands = drv_filter_pin_candidates(arr, cur_git_url)
+    None => ()
   }
-  let cands = match cands_opt {
-    Some(arr) =>
-      if arr.length() == 0 {
-        ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
-        return Ok(None)
-      } else {
-        arr
-      }
-    None => {
-      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
-      return Ok(None)
+  if cands.length() == 0 {
+    match ctx.tier2_pins.get(pkg_name) {
+      Some(arr) => cands = drv_filter_pin_candidates(arr, cur_git_url)
+      None => ()
     }
+  }
+  if cands.length() == 0 {
+    match ctx.tier3_pins.get(pkg_name) {
+      Some(arr) => cands = drv_filter_pin_candidates(arr, cur_git_url)
+      None => ()
+    }
+  }
+  if cands.length() == 0 {
+    ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
+    return Ok(None)
   }
   // Pre-screen provable same-tier conflicts without triggering git fetches:
   // two distinct canonical paths, a local (non-git-cache) path vs a git dep,
@@ -5927,26 +5965,26 @@ fn drv_resolve_root_pin(
         if first_path.length() == 0 {
           first_path = pdir
         } else if first_path != pdir {
-          ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+          ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
           return Ok(None)
         }
         if !drv_is_external_pkg(ctx.git_root, pdir) {
           has_local_path = true
         }
       }
-      PinGit(gdep) => {
+      PinGit(gdep, _) => {
         has_git = true
         let norm_url = pkg_normalize_git_url(gdep.git)
         if first_git_url.length() == 0 {
           first_git_url = norm_url
         } else if first_git_url != norm_url {
-          ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+          ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
           return Ok(None)
         }
       }
     }
     if has_local_path && has_git {
-      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+      ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
       return Ok(None)
     }
     pi = pi + 1
@@ -5959,9 +5997,24 @@ fn drv_resolve_root_pin(
   while i < cands.length() {
     let (cand_dir, cand_origin) = match cands[i] {
       PinPath(pdir) => (pdir, None)
-      PinGit(gdep) =>
+      PinGit(gdep, src_label) =>
         match drv_git_dep_dir(world, ctx, gdep) {
-          Err(e) => return Err(e)
+          Err(e) => {
+            while ctx.new_lock.length() > lock_len_before {
+              let _ = ctx.new_lock.pop()
+            }
+            if src_label.length() > 0 {
+              return Err(
+                e +
+                " (while resolving root pin for `" +
+                pkg_name +
+                "` declared in " +
+                src_label +
+                ")",
+              )
+            }
+            return Err(e)
+          }
           Ok(gr) =>
             (
               drv_canon_dir_cached(world, ctx.canon_memo, gr.dir),
@@ -5977,7 +6030,7 @@ fn drv_resolve_root_pin(
       while ctx.new_lock.length() > lock_len_before {
         let _ = ctx.new_lock.pop()
       }
-      ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+      ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
       return Ok(None)
     } else {
       match cand_origin {
@@ -5988,7 +6041,7 @@ fn drv_resolve_root_pin(
                 while ctx.new_lock.length() > lock_len_before {
                   let _ = ctx.new_lock.pop()
                 }
-                ctx.root_pin_resolved.set(pkg_name, PinAmbiguous)
+                ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
                 return Ok(None)
               }
             None => resolved_origin = Some(o)
@@ -5998,7 +6051,7 @@ fn drv_resolve_root_pin(
     }
     i = i + 1
   }
-  ctx.root_pin_resolved.set(pkg_name, PinResolved(resolved_dir, resolved_origin))
+  ctx.root_pin_resolved.set(memo_key, PinResolved(resolved_dir, resolved_origin))
   Ok(Some((resolved_dir, resolved_origin)))
 }
 
@@ -6930,7 +6983,7 @@ fn drv_load_dep_edges(
       is_ext_git_pkg &&
       !manifest_dep_is_git(dep) &&
       dep.package.length() == 0 {
-      match drv_resolve_root_pin(world, ctx, dep.name) {
+      match drv_resolve_root_pin(world, ctx, dep.name, git_origin) {
         Err(e) => return Err(e)
         Ok(Some((pinned_dir, pinned_origin))) => {
           dep_dir = pinned_dir
@@ -7430,14 +7483,14 @@ fn drv_record_deps_into_tier(
   pkg_canon_dir : String,
   mf : PackageManifest,
 ) -> Unit {
+  let src_label = pkg_rebase_rel_path(ctx.anchor_root, pkg_canon_dir)
   let mut rdi = 0
   while rdi < mf.deps.length() {
     let raw_dep = mf.deps[rdi]
     let mut skip_dep = false
     let rdep = if raw_dep.workspace {
       // Unresolved or orphan `workspace = true` errors are enforced authoritatively
-      // by `drv_load_dep_edges` during DFS; pin harvesting skips them so unrelated
-      // workspace members never spuriously break a single-member load.
+      // by `drv_load_dep_edges` during DFS; pin harvesting skips them.
       match ctx.ws_root {
         Some(ws) =>
           if ctx.ws_member_canon.contains(pkg_canon_dir) {
@@ -7467,7 +7520,7 @@ fn drv_record_deps_into_tier(
     }
     if !skip_dep && rdep.package.length() == 0 {
       if manifest_dep_is_git(rdep) {
-        drv_add_pin_candidate(tier_map, rdep.name, PinGit(rdep))
+        drv_add_pin_candidate(tier_map, rdep.name, PinGit(rdep, src_label))
       } else if rdep.path.length() > 0 {
         let target_dir = drv_canon_dir_cached(
           world,
@@ -7956,7 +8009,11 @@ fn drv_load_workspace_core_ex(
         let wdep = ws.manifest.workspace_deps[wdi]
         if wdep.package.length() == 0 {
           if manifest_dep_is_git(wdep) {
-            drv_add_pin_candidate(ctx.tier1_pins, wdep.name, PinGit(wdep))
+            drv_add_pin_candidate(
+              ctx.tier1_pins,
+              wdep.name,
+              PinGit(wdep, "[workspace.dependencies]"),
+            )
           } else if wdep.path.length() > 0 {
             let target_dir = drv_canon_dir_cached(
               world,
