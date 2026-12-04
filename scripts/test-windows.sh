@@ -61,7 +61,36 @@ CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
+DEADLINE_PID=""
+dump_active_bg_logs() {
+  for _pair in \
+    "p98:$P98_PID:$TMP_DIR/p98.log" \
+    "p120:$P120_PID:$TMP_DIR/p120.log" \
+    "link_test:$LINK_TEST_PID:$TMP_DIR/p_link_test_section.log" \
+    "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
+    "tls:$TLS_PID:$TMP_DIR/tls.log" \
+    "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
+    "p124:$P124_PID:$TMP_DIR/p124.log"; do
+    _name="${_pair%%:*}"
+    _rest="${_pair#*:}"
+    _pid="${_rest%%:*}"
+    _log="${_rest#*:}"
+    if [ -n "$_pid" ] && [ -s "$_log" ]; then
+      echo "=== [interrupted tail: $_name] ===" >&2
+      tail -n 40 "$_log" >&2 || true
+    fi
+  done
+}
 cleanup() {
+  _ec=$?
+  if [ -n "$DEADLINE_PID" ]; then
+    kill "$DEADLINE_PID" 2>/dev/null || true
+    wait "$DEADLINE_PID" 2>/dev/null || true
+    DEADLINE_PID=""
+  fi
+  if [ "$_ec" -ne 0 ]; then
+    dump_active_bg_logs
+  fi
   bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID" "$P124_PID"
   rm -rf "$TMP_DIR"
 }
@@ -452,6 +481,48 @@ else
 fi
 
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
+# In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
+# kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
+# non-terminating diagnostic watchdog at job_elapsed=170s (~7s before hard
+# cancel) that ONLY dumps active background logs and MSVC traces to stderr
+# without killing the script (eliminating any risk of false-green exit 0 or
+# prematurely killing a slow 171-179s passing run).
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
+  _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
+  python3 - "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" <<'PYWD' &
+import os, sys, time
+try:
+    start_epoch = int(sys.argv[1])
+    tmp_dir = sys.argv[2]
+    limit_s = int(sys.argv[3])
+except (IndexError, ValueError):
+    sys.exit(0)
+rem = (start_epoch + limit_s) - time.time()
+if rem > 0:
+    time.sleep(rem)
+sys.stderr.write(f"\n=== [CI WATCHDOG {int(time.time() - start_epoch)}s] dumping active logs (non-terminating) ===\n")
+for label, fname in (
+    ("p98", "p98.log"),
+    ("p120", "p120.log"),
+    ("link_test", "p_link_test_section.log"),
+    ("core_test", "core_test.log"),
+    ("tls", "tls.log"),
+    ("msvc_cstub", "msvc_cstub.log"),
+    ("msvc_build1_trace", "win_msvc_cstub_1.trace"),
+):
+    p = os.path.join(tmp_dir, fname)
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-40:]
+            sys.stderr.write(f"=== [watchdog tail: {label}] ===\n")
+            sys.stderr.writelines(lines)
+        except OSError:
+            pass
+sys.stderr.flush()
+PYWD
+  DEADLINE_PID="$!"
+fi
 # The long, independent steps (each with its own CAS) overlap the rest of [5/5]:
 # p98 (two >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI +
 # COFF unwind + seed frame validation), the core unit tests and the std/tls
@@ -478,9 +549,15 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   TLS_PID="$BG_PID"
 fi
 
-# Keep run_msvc_cstub_job.sh staged here, but launch it after the fast foreground
-# + core/tls/link_test wave finishes (~15s) so a 4-vCPU Windows runner does not
+# Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
+# + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
 # simultaneously thrash p98 + p120 + MSVC clang++ (--jobs 2) + core-test + foreground.
+# MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
+# Python (~40-450 ms instead of 5-41 s for vcvars64.bat), falling back to
+# vcvars64.bat only if the standard layout is absent.
+# Tradeoff: vcvars64.bat itself is not exercised on standard CI runners; pionc
+# only inspects LIB/LINK/_LINK_/CL/_CL_ and whitelists system LIB roots by
+# path prefix (`cas.pion:cas_is_windows_system_lib_dir`), matching vcvars64.bat.
 cat <<'MSVCEOF' > "$TMP_DIR/run_msvc_cstub_job.sh"
 #!/bin/sh
 set -eu
@@ -490,12 +567,13 @@ PIONC="$3"
 PION_QBE="$4"
 
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+VS_PATH_WIN=""
 VS_PATH_U=""
 VS_VCVARS_POSIX=""
 if [ -x "$VSWHERE" ]; then
-  VS_PATH="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>/dev/null | tr -d '\r' || true)"
-  if [ -n "$VS_PATH" ]; then
-    VS_PATH_U="$(cygpath -u "$VS_PATH")"
+  VS_PATH_WIN="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>/dev/null | tr -d '\r' || true)"
+  if [ -n "$VS_PATH_WIN" ]; then
+    VS_PATH_U="$(cygpath -u "$VS_PATH_WIN")"
     if [ -f "$VS_PATH_U/VC/Auxiliary/Build/vcvars64.bat" ]; then
       VS_VCVARS_POSIX="$VS_PATH_U/VC/Auxiliary/Build/vcvars64.bat"
     fi
@@ -551,10 +629,6 @@ extern "C" int32_t msvc_p1(void) {
 }
 EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_host/native/m2.cpp"
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <d3d11.h>
 #include <vector>
 #include <cstdint>
 #include "native_hdr.h"
@@ -653,12 +727,126 @@ MSVC_TOUT_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_test.out")"
 CUSTOM_LIB_DIR="$TMP_DIR/custom_win_lib"
 mkdir -p "$CUSTOM_LIB_DIR"
 CUSTOM_LIB_WIN="$(cygpath -w "$CUSTOM_LIB_DIR")"
+MSVC_ENV_BAT="$TMP_DIR/msvc_env.bat"
+MSVC_ENV_BAT_WIN="$(cygpath -w "$MSVC_ENV_BAT")"
+python3 - "$VS_PATH_WIN" "$VCVARS_WIN" "$MSVC_ENV_BAT_WIN" <<'PYENV'
+import datetime, os, sys, time
+
+vs_path, vcvars_win, out_bat = sys.argv[1:]
+
+def ver_key(name):
+    parts = []
+    for p in name.split("."):
+        try:
+            parts.append((0, int(p)))
+        except ValueError:
+            parts.append((1, p))
+    return parts
+
+def discover_msvc_direct(vs_root):
+    msvc_base = os.path.join(vs_root, "VC", "Tools", "MSVC")
+    if not os.path.isdir(msvc_base):
+        return None, f"no_msvc_base:{msvc_base}"
+    msvc_vers = sorted(os.listdir(msvc_base), key=ver_key, reverse=True)
+    default_txt = os.path.join(vs_root, "VC", "Auxiliary", "Build", "Microsoft.VCToolsVersion.default.txt")
+    if os.path.isfile(default_txt):
+        try:
+            with open(default_txt, "r", encoding="utf-8", errors="ignore") as df:
+                def_ver = df.read().strip()
+            if def_ver and def_ver in msvc_vers:
+                msvc_vers = [def_ver] + [v for v in msvc_vers if v != def_ver]
+        except OSError:
+            pass
+    msvc_dir = None
+    for v in msvc_vers:
+        cand = os.path.join(msvc_base, v)
+        if (os.path.isfile(os.path.join(cand, "include", "vcruntime.h"))
+                and os.path.isfile(os.path.join(cand, "lib", "x64", "libcmt.lib"))):
+            msvc_dir = cand
+            break
+    if not msvc_dir:
+        return None, f"no_msvc_ver:{msvc_vers[:3]}"
+    kits_root = None
+    for base in (r"C:\Program Files (x86)\Windows Kits\10", r"C:\Program Files\Windows Kits\10"):
+        if os.path.isdir(os.path.join(base, "Include")) and os.path.isdir(os.path.join(base, "Lib")):
+            kits_root = base
+            break
+    if not kits_root:
+        return None, "no_windows_kits_10"
+    sdk_ver = None
+    for v in sorted(os.listdir(os.path.join(kits_root, "Include")), key=ver_key, reverse=True):
+        inc_v = os.path.join(kits_root, "Include", v)
+        lib_v = os.path.join(kits_root, "Lib", v)
+        if (os.path.isfile(os.path.join(inc_v, "ucrt", "stdio.h"))
+                and os.path.isfile(os.path.join(inc_v, "um", "d3d11.h"))
+                and os.path.isdir(os.path.join(lib_v, "ucrt", "x64"))
+                and os.path.isdir(os.path.join(lib_v, "um", "x64"))):
+            sdk_ver = v
+            break
+    if not sdk_ver:
+        return None, "no_sdk_ver"
+    inc_dirs = [os.path.join(msvc_dir, "include")]
+    atlmfc_inc = os.path.join(msvc_dir, "atlmfc", "include")
+    if os.path.isdir(atlmfc_inc):
+        inc_dirs.append(atlmfc_inc)
+    for sub in ("ucrt", "shared", "um", "winrt", "cppwinrt"):
+        d = os.path.join(kits_root, "Include", sdk_ver, sub)
+        if os.path.isdir(d):
+            inc_dirs.append(d)
+    lib_dirs = [os.path.join(msvc_dir, "lib", "x64")]
+    atlmfc_lib = os.path.join(msvc_dir, "atlmfc", "lib", "x64")
+    if os.path.isdir(atlmfc_lib):
+        lib_dirs.append(atlmfc_lib)
+    lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "ucrt", "x64"))
+    lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "um", "x64"))
+    msvc_bin = os.path.join(msvc_dir, "bin", "Hostx64", "x64")
+    vs_slash = vs_root.rstrip("\\/") + "\\"
+    vc_slash = msvc_dir.rstrip("\\/") + "\\"
+    kits_slash = kits_root.rstrip("\\/") + "\\"
+    sdk_slash = sdk_ver.rstrip("\\/") + "\\"
+    return (
+        ";".join(inc_dirs),
+        ";".join(lib_dirs),
+        msvc_bin if os.path.isdir(msvc_bin) else "",
+        vs_slash,
+        vc_slash,
+        kits_slash,
+        sdk_slash,
+        sdk_ver,
+    ), None
+
+t0 = time.perf_counter()
+res, reason = discover_msvc_direct(vs_path)
+dt_ms = (time.perf_counter() - t0) * 1000.0
+now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
+def bat_esc(s):
+    return s.replace("%", "%%")
+
+with open(out_bat, "w", encoding="utf-8") as f:
+    if res is not None and all('"' not in x and "\n" not in x and "\r" not in x for x in res):
+        inc, lib, msvc_bin, vs_slash, vc_slash, kits_slash, sdk_slash, sdk_ver = res
+        print(f"[MSVC_TIMER] env_direct {now} ({dt_ms:.0f}ms)", flush=True)
+        f.write(f'set "VSINSTALLDIR={bat_esc(vs_slash)}"\r\n')
+        f.write(f'set "VCToolsInstallDir={bat_esc(vc_slash)}"\r\n')
+        f.write(f'set "WindowsSdkDir={bat_esc(kits_slash)}"\r\n')
+        f.write(f'set "WindowsSDKVersion={bat_esc(sdk_slash)}"\r\n')
+        f.write(f'set "UniversalCRTSdkDir={bat_esc(kits_slash)}"\r\n')
+        f.write(f'set "UCRTVersion={bat_esc(sdk_ver)}"\r\n')
+        f.write(f'set "INCLUDE={bat_esc(inc)}"\r\n')
+        f.write(f'set "LIB={bat_esc(lib)}"\r\n')
+        if msvc_bin:
+            f.write(f'set "PATH={bat_esc(msvc_bin)};%PATH%"\r\n')
+    else:
+        print(f"[MSVC_TIMER] env_vcvars64({reason}) {now} ({dt_ms:.0f}ms)", flush=True)
+        f.write('set "VSCMD_SKIP_SENDTELEMETRY=1"\r\n')
+        f.write(f'call "{bat_esc(vcvars_win)}" >nul || exit /b 1\r\n')
+PYENV
 MSVC_BAT="$TMP_DIR/run_msvc_cstub.bat"
 cat <<EOF > "$MSVC_BAT"
 @echo off
-echo [MSVC_TIMER] start %TIME%
-call "${VCVARS_WIN}" >nul || exit /b 1
-echo [MSVC_TIMER] after_vcvars %TIME%
+echo [MSVC_TIMER] bat_start %TIME%
+call "${MSVC_ENV_BAT_WIN}" || exit /b 1
+echo [MSVC_TIMER] after_env %TIME%
 set "ORIG_LIB=%LIB%"
 set "PATH=${LLVM_BIN_WIN};%PATH%"
 set "CC=${LLVM_BIN_WIN}\clang.exe"
@@ -669,6 +857,7 @@ set "PION_CAS_TRACE=1"
 set "PION_CACHE_DIR=${MSVC_CAS_WIN}"
 set "PION_QBE=${QBE_WIN}"
 set "PION_RT_LIB="
+set "_LINK_="
 "${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE1_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR1_WIN}" || exit /b 11
 echo [MSVC_TIMER] after_build1 %TIME%
 "${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE2_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR2_WIN}" || exit /b 12
@@ -707,7 +896,7 @@ ls -lh "$MSVC_CS_CAS/obj" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] CAS bin/ ==="
 ls -lh "$MSVC_CS_CAS/bin" 2>/dev/null || true
 if [ "$MSVC_RC" -ne 0 ]; then
-  echo "FAIL: WIN_CSTUB_PAR MSVC bat exited with rc=$MSVC_RC" >&2
+  echo "FAIL: WIN_CSTUB_PAR MSVC runner exited with rc=$MSVC_RC" >&2
   cat "$TMP_DIR/win_msvc_cstub_test.out" >&2 2>/dev/null || true
   exit 1
 fi
