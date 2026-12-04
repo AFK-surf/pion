@@ -2726,20 +2726,14 @@ fn ln_header(cur : String, imports : Array[String]) -> String {
 }
 
 ///|
-fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
-  let cur = p.name
-  let imports : Array[String] = []
-  let mut i = 0
-  while i < p.deps.length() {
-    imports.push(lean_module_name(p.deps[i]) + ".Types")
-    i = i + 1
-  }
-  let sb = StringBuilder()
-  sb.write_string(ln_header(cur, imports))
-  // Nodes: structs then enums.
+/// Package-local type dependency graph (structs then enums) and its SCCs.
+fn ln_pkg_type_sccs(
+  p : LlbcPkg,
+) -> (Array[String], Array[Array[Int]], Array[Array[Int]]) {
+  let ns = p.structs.length()
   let keys : Array[String] = []
-  i = 0
-  while i < p.structs.length() {
+  let mut i = 0
+  while i < ns {
     keys.push(p.structs[i].key)
     i = i + 1
   }
@@ -2749,7 +2743,6 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
     i = i + 1
   }
   let adj : Array[Array[Int]] = []
-  let ns = p.structs.length()
   i = 0
   while i < keys.length() {
     let refs : Array[String] = []
@@ -2786,7 +2779,22 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
     adj.push(es)
     i = i + 1
   }
-  let sccs = ln_sccs(adj)
+  (keys, adj, ln_sccs(adj))
+}
+
+///|
+fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
+  let cur = p.name
+  let imports : Array[String] = []
+  let mut i = 0
+  while i < p.deps.length() {
+    imports.push(lean_module_name(p.deps[i]) + ".Types")
+    i = i + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string(ln_header(cur, imports))
+  let ns = p.structs.length()
+  let (_, adj, sccs) = ln_pkg_type_sccs(p)
   let mut si = 0
   while si < sccs.length() {
     let comp = sccs[si]
@@ -3210,9 +3218,35 @@ fn ln_dotted_prefix(
 }
 
 ///|
+fn ln_is_digits_from(s : String, start : Int) -> Bool {
+  if start >= s.length() {
+    return false
+  }
+  let mut i = start
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Lean 4 generates auxiliary `rec_<k>`, `below_<k>`, `brecOn_<k>` recursors
+/// for nested/mutual `inductive` types; never allocate a colliding suffix.
+fn ln_is_lean_aux_elim(name : String) -> Bool {
+  (name.starts_with("rec_") && ln_is_digits_from(name, 4)) ||
+  (name.starts_with("below_") && ln_is_digits_from(name, 6)) ||
+  (name.starts_with("brecOn_") && ln_is_digits_from(name, 7))
+}
+
+///|
 fn ln_alloc_dotted_name(
   used_top : Map[String, Bool],
   used_full : Map[String, Bool],
+  ind_prefixes : Map[String, Bool],
   type_names : Map[String, String],
   pkg : String,
   raw : String,
@@ -3226,11 +3260,17 @@ fn ln_alloc_dotted_name(
   }
   let prefix = ln_dotted_prefix(type_names, pkg, segs)
   let last = segs[segs.length() - 1]
+  let is_ind = ind_prefixes.contains(prefix)
   let is_res = ln_in(lean_reserved_items(), last)
   let mut leaf = if is_res { last + "_" } else { last }
   let mut k = 1
-  while used_full.contains(prefix + "." + leaf) || ln_in(lean_reserved_items(), leaf) {
+  while used_full.contains(prefix + "." + leaf) ||
+        ln_in(lean_reserved_items(), leaf) ||
+        (is_ind && ln_is_lean_aux_elim(leaf)) {
     leaf = last + "_" + k.to_string()
+    if is_ind && ln_is_lean_aux_elim(leaf) {
+      leaf = last + "_m" + k.to_string()
+    }
     k = k + 1
   }
   let full = prefix + "." + leaf
@@ -3262,6 +3302,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     pkg_names.set(p.name, true)
     let used_top : Map[String, Bool] = Map([])
     let used_full : Map[String, Bool] = Map([])
+    let ind_prefixes : Map[String, Bool] = Map([])
     pkg_top_used.set(p.name, used_top)
     pkg_full_used.set(p.name, used_full)
     // Pass 1a: reserve all non-reserved top-level type / trait names.
@@ -3301,7 +3342,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.fns.length() {
       let f = p.fns[i]
       if !ln_last_seg_reserved(f.lean_name) && ln_split_dots(f.lean_name).length() <= 1 {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, f.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, f.lean_name)
         items.set(f.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: f.type_params })
       }
       i = i + 1
@@ -3310,7 +3351,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.externs.length() {
       let x = p.externs[i]
       if !ln_last_seg_reserved(x.lean_name) && ln_split_dots(x.lean_name).length() <= 1 {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, x.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, x.lean_name)
         items.set(x.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: x.type_params })
       }
       i = i + 1
@@ -3319,7 +3360,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.consts.length() {
       let c = p.consts[i]
       if !ln_last_seg_reserved(c.lean_name) && ln_split_dots(c.lean_name).length() <= 1 {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, c.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, c.lean_name)
         items.set(c.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: [] })
       }
       i = i + 1
@@ -3360,55 +3401,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     // enum variants, trait fields, and recursive `set_<field>` helpers are all
     // reserved in `used_full` before allocating dotted method names.
     let ns = p.structs.length()
-    let keys : Array[String] = []
-    i = 0
-    while i < ns {
-      keys.push(p.structs[i].key)
-      i = i + 1
-    }
-    i = 0
-    while i < p.enums.length() {
-      keys.push(p.enums[i].key)
-      i = i + 1
-    }
-    let adj : Array[Array[Int]] = []
-    i = 0
-    while i < keys.length() {
-      let refs : Array[String] = []
-      if i < ns {
-        let mut j = 0
-        while j < p.structs[i].field_tys.length() {
-          ln_ty_refs(p.structs[i].field_tys[j], refs)
-          j = j + 1
-        }
-      } else {
-        let e = p.enums[i - ns]
-        let mut j = 0
-        while j < e.variants.length() {
-          let mut q = 0
-          while q < e.variants[j].field_tys.length() {
-            ln_ty_refs(e.variants[j].field_tys[q], refs)
-            q = q + 1
-          }
-          j = j + 1
-        }
-      }
-      let es : Array[Int] = []
-      let mut j = 0
-      while j < refs.length() {
-        let mut q = 0
-        while q < keys.length() {
-          if keys[q] == refs[j] {
-            es.push(q)
-          }
-          q = q + 1
-        }
-        j = j + 1
-      }
-      adj.push(es)
-      i = i + 1
-    }
-    let sccs = ln_sccs(adj)
+    let (keys, adj, sccs) = ln_pkg_type_sccs(p)
     i = 0
     while i < sccs.length() {
       let comp = sccs[i]
@@ -3423,15 +3416,13 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       }
       i = i + 1
     }
-    // Pass 2a+: reserve implicit Lean declarations inside each type/trait namespace
-    // (`mk`, field projections, recursive `set_<f>`, enum variants, and Lean's
-    // auto-generated eliminators) so methods with the same name disambiguate cleanly.
-    let ind_auto = [
-      "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "below",
-      "brecOn", "sizeOf_spec",
+    // Pass 2a+: reserve implicit Lean 4.36 declarations inside each type/trait
+    // namespace so inherent methods with the same name disambiguate cleanly.
+    let base_auto = [
+      "rec", "recOn", "casesOn", "ctorIdx", "noConfusion", "noConfusionType",
     ]
-    let struct_auto = ["mk", "inj", "injEq"]
-    let enum_auto = ["ctorIdx", "toCtorIdx"]
+    let ind_extra = ["below", "brecOn"]
+    let enum_multi_auto = ["ctorElim", "ctorElimType"]
     i = 0
     while i < p.structs.length() {
       let s = p.structs[i]
@@ -3439,14 +3430,18 @@ fn ln_build_items(res : LlbcResult) -> LnG {
         Some(nm) => {
           let is_rec = inductive.contains(s.key)
           let mut j = 0
-          while j < ind_auto.length() {
-            used_full.set(nm + "." + ind_auto[j], true)
+          while j < base_auto.length() {
+            used_full.set(nm + "." + base_auto[j], true)
             j = j + 1
           }
-          j = 0
-          while j < struct_auto.length() {
-            used_full.set(nm + "." + struct_auto[j], true)
-            j = j + 1
+          used_full.set(nm + ".mk", true)
+          if is_rec {
+            ind_prefixes.set(nm, true)
+            j = 0
+            while j < ind_extra.length() {
+              used_full.set(nm + "." + ind_extra[j], true)
+              j = j + 1
+            }
           }
           j = 0
           while j < s.field_names.length() {
@@ -3467,15 +3462,23 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       let e = p.enums[i]
       match type_names.get(e.key) {
         Some(nm) => {
+          ind_prefixes.set(nm, true)
           let mut j = 0
-          while j < ind_auto.length() {
-            used_full.set(nm + "." + ind_auto[j], true)
+          while j < base_auto.length() {
+            used_full.set(nm + "." + base_auto[j], true)
             j = j + 1
           }
           j = 0
-          while j < enum_auto.length() {
-            used_full.set(nm + "." + enum_auto[j], true)
+          while j < ind_extra.length() {
+            used_full.set(nm + "." + ind_extra[j], true)
             j = j + 1
+          }
+          if e.variants.length() > 1 {
+            j = 0
+            while j < enum_multi_auto.length() {
+              used_full.set(nm + "." + enum_multi_auto[j], true)
+              j = j + 1
+            }
           }
           j = 0
           while j < e.variants.length() {
@@ -3493,15 +3496,11 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       match type_names.get(t.key) {
         Some(nm) => {
           let mut j = 0
-          while j < ind_auto.length() {
-            used_full.set(nm + "." + ind_auto[j], true)
+          while j < base_auto.length() {
+            used_full.set(nm + "." + base_auto[j], true)
             j = j + 1
           }
-          j = 0
-          while j < struct_auto.length() {
-            used_full.set(nm + "." + struct_auto[j], true)
-            j = j + 1
-          }
+          used_full.set(nm + ".mk", true)
           j = 0
           while j < t.methods.length() {
             used_full.set(nm + "." + t.methods[j].name, true)
@@ -3517,7 +3516,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.fns.length() {
       let f = p.fns[i]
       if !items.contains(f.key) && !ln_last_seg_reserved(f.lean_name) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, f.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, f.lean_name)
         items.set(f.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: f.type_params })
       }
       i = i + 1
@@ -3526,7 +3525,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.externs.length() {
       let x = p.externs[i]
       if !items.contains(x.key) && !ln_last_seg_reserved(x.lean_name) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, x.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, x.lean_name)
         items.set(x.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: x.type_params })
       }
       i = i + 1
@@ -3535,7 +3534,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.consts.length() {
       let c = p.consts[i]
       if !items.contains(c.key) && !ln_last_seg_reserved(c.lean_name) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, c.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, c.lean_name)
         items.set(c.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: [] })
       }
       i = i + 1
@@ -3544,7 +3543,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.fns.length() {
       let f = p.fns[i]
       if !items.contains(f.key) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, f.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, f.lean_name)
         items.set(f.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: f.type_params })
       }
       i = i + 1
@@ -3553,7 +3552,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.externs.length() {
       let x = p.externs[i]
       if !items.contains(x.key) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, x.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, x.lean_name)
         items.set(x.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: x.type_params })
       }
       i = i + 1
@@ -3562,7 +3561,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
     while i < p.consts.length() {
       let c = p.consts[i]
       if !items.contains(c.key) {
-        let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, c.lean_name)
+        let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, c.lean_name)
         items.set(c.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: [] })
       }
       i = i + 1
@@ -3576,7 +3575,7 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       } else {
         "Insts"
       }
-      let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, raw_name)
+      let nm = ln_alloc_dotted_name(used_top, used_full, ind_prefixes, type_names, p.name, raw_name)
       items.set(im.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: [] })
       i = i + 1
     }
