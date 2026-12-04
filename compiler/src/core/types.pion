@@ -12550,6 +12550,7 @@ fn check_cond_with_bindings(
         }
         EIs(scrut, pat, isp) => {
           let sty = check_is_scrut(tc, env, scrut, pat)
+          tc_check_dup_pattern_bindings(tc, pat)
           bind_pattern(tc, env, pat, sty)
           if tc.record_types {
             qt_record_expr(tc, env, isp, "EIs", TBool, false, TError)
@@ -13186,6 +13187,7 @@ fn check_stmt(
     SLet(name, is_mut, ty_expr, init, sp) =>
       check_let(tc, env, name, is_mut, ty_expr, init, sp, None)
     SLetTuple(names, ty_expr, init, sp) => {
+      tc_check_dup_let_tuple_names(tc, names, sp)
       let diag_before = tc.diagnostics.length()
       let ann_opt : Option[Ty] = match ty_expr {
         TyMissing(_) => None
@@ -14146,6 +14148,17 @@ fn check_stmt(
         }
       }
       env_push(env)
+      if idx_name != "" && idx_name != "_" && idx_name == vname {
+        tc_err(
+          tc,
+          sp,
+          "E_DUP_DEF",
+          "duplicate binding `" + vname + "` in `for` loop",
+          "unique loop binding name",
+          vname,
+          "rename or replace the duplicate binding `" + vname + "` with `_`",
+        )
+      }
       if idx_name != "" && idx_name != "_" {
         env_define_line(env, idx_name, TInt, false, sp.line)
         if tc.record_types {
@@ -28219,6 +28232,7 @@ fn check_expr_inner(
     }
     EIs(scrut, pat, _) => {
       let sty = check_is_scrut(tc, env, scrut, pat)
+      tc_check_dup_pattern_bindings(tc, pat)
       env_push(env)
       bind_pattern(tc, env, pat, sty)
       env_pop(env)
@@ -28249,6 +28263,7 @@ fn check_expr_inner(
       let mut res_ty : Option[Ty] = expected
       let mut i = 0
       while i < arms.length() {
+        tc_check_dup_pattern_bindings(tc, arms[i].pat)
         env_push(env)
         bind_pattern(tc, env, arms[i].pat, scrut_ty)
         match arms[i].guard_expr {
@@ -29116,6 +29131,203 @@ fn tc_dup_ctx_label(kind : String, owner : String, name : String) -> String {
     "method `" + name + "` in `impl " + owner + "`"
   } else {
     kind + " `" + owner + "::" + name + "`"
+  }
+}
+
+///|
+/// Reject duplicate non-wildcard (`_`) bindings in `let (a, b, ...) = ...`
+/// tuple destructuring (`E_DUP_DEF`). Zero-allocation for <= 16 elements.
+fn tc_check_dup_let_tuple_names(
+  tc : TypeChecker,
+  names : Array[String],
+  sp : Span,
+) -> Unit {
+  let n = names.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let name = names[i]
+      if name != "_" {
+        let mut j = 0
+        while j < i {
+          if names[j] == name {
+            tc_err(
+              tc,
+              sp,
+              "E_DUP_DEF",
+              "duplicate binding `" + name + "` in tuple destructuring `let (...)`",
+              "unique binding name",
+              name,
+              "rename or replace the duplicate binding `" + name + "` with `_`",
+            )
+            break
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let name = names[i]
+    if name != "_" {
+      if seen.contains(name) {
+        tc_err(
+          tc,
+          sp,
+          "E_DUP_DEF",
+          "duplicate binding `" + name + "` in tuple destructuring `let (...)`",
+          "unique binding name",
+          name,
+          "rename or replace the duplicate binding `" + name + "` with `_`",
+        )
+      } else {
+        seen.set(name, true)
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+struct PatBindSeen {
+  arr : Array[String]
+  mut map : Option[Map[String, Bool]]
+}
+
+///|
+fn tc_emit_dup_pattern_binding(tc : TypeChecker, sp : Span, name : String) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_DUP_DEF",
+    "duplicate binding `" + name + "` in pattern",
+    "unique pattern binding name",
+    name,
+    "rename or replace the duplicate binding `" + name + "` with `_`",
+  )
+}
+
+///|
+fn tc_pat_seen_record(tc : TypeChecker, seen : PatBindSeen, name : String, sp : Span) -> Unit {
+  if name == "_" {
+    return ()
+  }
+  match seen.map {
+    Some(m) =>
+      if m.contains(name) {
+        tc_emit_dup_pattern_binding(tc, sp, name)
+      } else {
+        m.set(name, true)
+      }
+    None => {
+      let n = seen.arr.length()
+      let mut i = 0
+      while i < n {
+        if seen.arr[i] == name {
+          tc_emit_dup_pattern_binding(tc, sp, name)
+          return ()
+        }
+        i = i + 1
+      }
+      if n >= 16 {
+        let m : Map[String, Bool] = Map([])
+        let mut k = 0
+        while k < n {
+          m.set(seen.arr[k], true)
+          k = k + 1
+        }
+        m.set(name, true)
+        seen.map = Some(m)
+      } else {
+        seen.arr.push(name)
+      }
+    }
+  }
+}
+
+///|
+fn tc_collect_pattern_bindings(
+  tc : TypeChecker,
+  pat : Pattern,
+  seen : PatBindSeen,
+) -> Unit {
+  match pat {
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => ()
+    PIdent(name, sp) => tc_pat_seen_record(tc, seen, name, sp)
+    PTuple(sub, _) | PVariant(_, _, sub, _, _) => {
+      let mut i = 0
+      while i < sub.length() {
+        tc_collect_pattern_bindings(tc, sub[i], seen)
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn pat_is_leaf_no_binding(p : Pattern) -> Bool {
+  match p {
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => true
+    _ => false
+  }
+}
+
+///|
+/// Reject duplicate non-wildcard (`_`) bindings within a single `match` arm or
+/// `is` pattern (`E_DUP_DEF`). Zero-allocation for single-binding, 1-subpattern,
+/// and 2-leaf patterns (`(a, b)`, `Pair(x, _)`, `Some(x)`). Or-patterns (`A(x) | B(x)`)
+/// are desugared into separate `MatchArm`s by the parser so each branch is checked
+/// independently.
+fn tc_check_dup_pattern_bindings(tc : TypeChecker, pat : Pattern) -> Unit {
+  let mut cur = pat
+  while true {
+    match cur {
+      PWild(_) | PIdent(_, _) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) =>
+        return ()
+      PTuple(sub, _) | PVariant(_, _, sub, _, _) => {
+        let n = sub.length()
+        if n == 0 {
+          return ()
+        }
+        if n == 1 {
+          cur = sub[0]
+          continue
+        }
+        if n == 2 {
+          if pat_is_leaf_no_binding(sub[0]) {
+            cur = sub[1]
+            continue
+          }
+          if pat_is_leaf_no_binding(sub[1]) {
+            cur = sub[0]
+            continue
+          }
+          match (sub[0], sub[1]) {
+            (PIdent(n0, _), PIdent(n1, sp1)) => {
+              if n0 != "_" && n0 == n1 {
+                tc_emit_dup_pattern_binding(tc, sp1, n1)
+              }
+              return ()
+            }
+            _ => ()
+          }
+        }
+        let seen = PatBindSeen::{ arr: [], map: None }
+        let mut i = 0
+        while i < n {
+          tc_collect_pattern_bindings(tc, sub[i], seen)
+          i = i + 1
+        }
+        return ()
+      }
+    }
   }
 }
 
