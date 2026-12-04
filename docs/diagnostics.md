@@ -641,7 +641,7 @@ pub fn main() -> Int {
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 7 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 8 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -805,5 +805,37 @@ pub fn ok() -> Int {
 ```pion after
 pub fn ok() -> Int {
   1
+}
+```
+
+### L_RC_CLOSURE_CYCLE
+
+A closure that captures a lexical binding (directly or transitively through another local closure) is stored back into that same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper or pass state explicitly).
+
+```pion before
+pub fn run_steps() -> Int {
+  let step : Array[(Int) -> Int] = []
+  step.push(fn(n : Int) -> Int {
+    if n <= 0 {
+      0
+    } else {
+      (step[0])(n - 1) + 1
+    }
+  })
+  (step[0])(3)
+}
+```
+
+```pion after
+fn run_step(n : Int) -> Int {
+  if n <= 0 {
+    0
+  } else {
+    run_step(n - 1) + 1
+  }
+}
+
+pub fn run_steps() -> Int {
+  run_step(3)
 }
 ```
