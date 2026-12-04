@@ -1387,6 +1387,10 @@ if [ -n "$MSVC_CSTUB_PID" ]; then
   if [ -s "$TMP_DIR/msvc_cstub.log" ]; then
     grep '^\[MSVC_TIMER\]' "$TMP_DIR/msvc_cstub.log" || true
   fi
+  if [ -s "$TMP_DIR/msvc_watch.log" ]; then
+    echo "=== [MSVC_LIVE watch] ==="
+    cat "$TMP_DIR/msvc_watch.log" || true
+  fi
   if [ -s "$TMP_DIR/win_msvc_cstub_1.trace" ]; then
     echo "=== [MSVC_LIVE build1 trace] ==="
     cat "$TMP_DIR/win_msvc_cstub_1.trace" || true
