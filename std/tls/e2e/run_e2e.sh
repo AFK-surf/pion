@@ -144,4 +144,85 @@ for VER in $TLS_VERSIONS; do
     exit 1
   fi
 done
+# Regression test: std/tls and std/http must not transitively pull in std/json.
+# Previously, depending on std/tls (or std/http) alongside an external package
+# named `json` (e.g. pion-packages/json) loaded two distinct `json` packages
+# into the graph, causing pionc to annotate `json::` type-mismatch diagnostics
+# with "package `json` is loaded from multiple sources".
+COEX="$TMP/coexist"
+mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http"
+TLS_DIR="$(CDPATH= cd -- "$HERE/.." && pwd)"
+HTTP_DIR="$(CDPATH= cd -- "$HERE/../../http" && pwd)"
+if command -v cygpath >/dev/null 2>&1; then
+  TLS_TOML_PATH="$(cygpath -m "$TLS_DIR")"
+  HTTP_TOML_PATH="$(cygpath -m "$HTTP_DIR")"
+else
+  TLS_TOML_PATH="$TLS_DIR"
+  HTTP_TOML_PATH="$HTTP_DIR"
+fi
+cat > "$COEX/ext_json/pion.toml" <<'COEXEOF'
+[package]
+name = "json"
+version = "0.1.0"
+COEXEOF
+cat > "$COEX/ext_json/lib.pion" <<'COEXEOF'
+pub struct Tag {
+  x : Int
+}
+
+pub fn mk() -> Tag {
+  Tag::{ x: 1 }
+}
+COEXEOF
+cat > "$COEX/app_tls/pion.toml" <<COEXEOF
+[package]
+name = "tls_ext_json_coexist"
+version = "0.1.0"
+
+[dependencies]
+tls = { path = "$TLS_TOML_PATH" }
+json = { path = "../ext_json" }
+COEXEOF
+cat > "$COEX/app_tls/main.pion" <<'COEXEOF'
+import "tls"
+import "json"
+
+fn main() -> Unit {
+  let _ = tls::tls_version()
+  let _ : Int = json::mk()
+}
+COEXEOF
+cat > "$COEX/app_http/pion.toml" <<COEXEOF
+[package]
+name = "http_ext_json_coexist"
+version = "0.1.0"
+
+[dependencies]
+http = { path = "$HTTP_TOML_PATH" }
+json = { path = "../ext_json" }
+COEXEOF
+cat > "$COEX/app_http/main.pion" <<'COEXEOF'
+import "http"
+import "json"
+
+fn main() -> Unit {
+  let _ = http::err_json(400, "x")
+  let _ : Int = json::mk()
+}
+COEXEOF
+for PKG in "$COEX/app_tls" "$COEX/app_http"; do
+  set +e
+  OUT="$("$PIONC" check --json "$PKG" 2>&1)"
+  RC=$?
+  set -e
+  if [ "$RC" = 0 ] || ! printf '%s' "$OUT" | grep -q 'E_TYPE_MISMATCH'; then
+    echo "FAIL: expected E_TYPE_MISMATCH probe in $PKG, got rc=$RC: $OUT" >&2
+    exit 1
+  fi
+  if printf '%s' "$OUT" | grep -q 'loaded from multiple sources'; then
+    echo "FAIL: unexpected split-identity note for transitive std/json in $PKG: $OUT" >&2
+    exit 1
+  fi
+done
+
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"
