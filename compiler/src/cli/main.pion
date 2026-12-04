@@ -9193,6 +9193,7 @@ struct DrvLinkOpts {
   objects : Array[String]
   flags : Array[String]
   mut has_cxx : Bool
+  mut has_cstub : Bool
 }
 
 ///|
@@ -9205,6 +9206,7 @@ fn drv_link_opts_empty() -> DrvLinkOpts {
     objects: [],
     flags: [],
     has_cxx: false,
+    has_cstub: false,
   }
 }
 
@@ -14242,9 +14244,35 @@ fn drv_lld_word_ok(w : String) -> Bool {
   w == "-lc" ||
   w == DRV_LLD_OBJ ||
   w == DRV_LLD_RT ||
-  w == DRV_LLD_OUT ||
   (drv_starts_with(w, "-L/") && !w.contains("@")) ||
   (drv_starts_with(w, "/") && (drv_ends_with(w, ".o") || w.contains(".so")) && !w.contains("@"))
+}
+
+///|
+/// True when environment variables can redirect driver search paths, startup
+/// objects, config files, or linker flags, so direct `ld.lld` must yield to
+/// the C driver.
+fn drv_direct_lld_env_blocks(world : World) -> Bool {
+  drv_env_str(world, "TOOLCHAINS").length() > 0 ||
+  drv_env_str(world, "LIBRARY_PATH").length() > 0 ||
+  drv_env_str(world, "GCC_EXEC_PREFIX").length() > 0 ||
+  drv_env_str(world, "COMPILER_PATH").length() > 0 ||
+  drv_env_str(world, "COLLECT_GCC_OPTIONS").length() > 0 ||
+  drv_env_str(world, "CCC_OVERRIDE_OPTIONS").length() > 0 ||
+  drv_env_str(world, "CLANG_CONFIG_FILE_USER_DIR").length() > 0 ||
+  drv_env_str(world, "CLANG_CONFIG_FILE_SYSTEM_DIR").length() > 0
+}
+
+///|
+/// True when a resolved driver basename or canonical target basename is a
+/// compiler wrapper/launcher (`ccache`, `sccache`, `distcc`, `xcrun`).
+fn drv_is_wrapper_driver_base(base_lower : String) -> Bool {
+  base_lower == "ccache" ||
+  base_lower == "ccache.exe" ||
+  base_lower == "sccache" ||
+  base_lower == "sccache.exe" ||
+  base_lower == "distcc" ||
+  base_lower == "xcrun"
 }
 
 ///|
@@ -14273,28 +14301,38 @@ fn drv_lld_paths_exist(world : World, argv : Array[String]) -> Bool {
 /// -Wl,--gc-sections -lm -lpthread -o <out>` runs, read once from `driver -###`
 /// (GCC's collect2 line minus its LTO plugin words, or Clang's `ld.lld` line)
 /// and kept in `<cache>/ccver/lldcmd_<key>.txt`, keyed by the driver, its
-/// version fingerprint, `tflags` and the environment the driver searches with;
-/// reused only while the driver and `ld.lld` binaries keep their size and
-/// change time and all cached absolute paths still exist on disk. `None` (link
-/// through the driver) on any word outside `drv_lld_word_ok`, so an unexpected
-/// driver, distribution or flag never changes the link.
+/// canonical path, version fingerprint, `tflags` and `PATH`; reused only while
+/// the driver, its canonical binary, `ld.lld`, the current `PATH`-selected
+/// `ld.lld`, Clang default config directories, and all cached absolute paths
+/// match. `None` (link through the driver) when any toolchain-overriding env
+/// var is set, a Clang `Configuration file:` is active, the driver is a
+/// wrapper/script, or any word falls outside `drv_lld_word_ok`.
 fn drv_direct_lld_template(
   world : World,
   cache_dir : String,
   driver : String,
   tflags : Array[String],
 ) -> Option[(String, Array[String])] {
-  // Same bypass as the `cc --version` memo: nothing about the driver is kept
-  // on disk while `TOOLCHAINS` may redirect it.
-  if cache_dir.length() == 0 || drv_env_str(world, "TOOLCHAINS").length() > 0 {
+  if cache_dir.length() == 0 || drv_direct_lld_env_blocks(world) {
     return None
   }
   let drv_path = if drv_find_substr(driver, "/", 0) >= 0 { driver } else { drv_find_exe_in_path(world, driver) }
-  // Bypass masquerade ccache wrappers early before calling `cc --version`
-  // (which ccache does not memoize on disk and would re-fork on every link).
-  if drv_path.length() == 0 ||
-    drv_path_basename(drv_path) == "ccache" ||
-    drv_find_substr(drv_path, "/ccache/", 0) >= 0 {
+  if drv_path.length() == 0 || drv_find_substr(drv_path, "/ccache/", 0) >= 0 {
+    return None
+  }
+  let drv_real = drv_cstub_canon_path(world, drv_path)
+  if drv_real.length() == 0 {
+    return None
+  }
+  if drv_is_wrapper_driver_base(drv_ascii_lower(drv_path_basename(drv_path))) ||
+    drv_is_wrapper_driver_base(drv_ascii_lower(drv_path_basename(drv_real))) {
+    return None
+  }
+  // `-###` is a dry run only for a real native driver binary: a script wrapper (a
+  // test stub, a site `cc` script) may treat the probe as a link and act on
+  // it (write `-o`, block on a barrier), so reject non-native drivers up front.
+  let drv_real_c = drv_real
+  if c_cli_is_native_exe(drv_cpath(drv_real_c)) == 0 {
     return None
   }
   let ver_cache : Map[String, String] = Map([])
@@ -14303,16 +14341,14 @@ fn drv_direct_lld_template(
     return None
   }
   let key_sb = StringBuilder()
-  key_sb.write_string("lldcmd-v1\n")
+  key_sb.write_string("lldcmd-v2\n")
   key_sb.write_string(driver)
+  key_sb.write_string("\n")
+  key_sb.write_string(drv_real)
   key_sb.write_string("\n")
   key_sb.write_string(cc_fp)
   key_sb.write_string("\n")
   key_sb.write_string(drv_join_char(tflags, "\n"))
-  key_sb.write_string("\nLIBRARY_PATH=")
-  key_sb.write_string(drv_env_str(world, "LIBRARY_PATH"))
-  key_sb.write_string("\nGCC_EXEC_PREFIX=")
-  key_sb.write_string(drv_env_str(world, "GCC_EXEC_PREFIX"))
   key_sb.write_string("\nPATH=")
   key_sb.write_string(drv_env_str(world, "PATH"))
   let tpl_p = cache_dir + "/ccver/lldcmd_" + drv_prefix16(sha256_hex(key_sb.to_string())) + ".txt"
@@ -14320,45 +14356,86 @@ fn drv_direct_lld_template(
     let pp = p
     fs_size(world, p).to_string() + ":" + c_cli_path_change_ms(drv_cpath(pp)).to_string()
   }
-  match fs_read(world, tpl_p) {
-    Ok(txt) => {
+  let dir_stamp = fn(d : String) -> String {
+    if d.length() == 0 {
+      return ""
+    }
+    let dd = d
+    c_cli_path_change_ms(drv_cpath(dd)).to_string()
+  }
+  let drv_dir = drv_path_dirname(drv_path)
+  let real_dir = drv_path_dirname(drv_real)
+  let xdg_cfg = drv_env_str(world, "XDG_CONFIG_HOME")
+  let home_dir = drv_env_str(world, "HOME")
+  let user_cfg = if xdg_cfg.length() > 0 {
+    xdg_cfg + "/clang"
+  } else if home_dir.length() > 0 {
+    home_dir + "/.config/clang"
+  } else {
+    ""
+  }
+  let cfg_stamp = dir_stamp(drv_dir) + "," +
+    dir_stamp(real_dir) + "," +
+    dir_stamp(drv_path_dirname(drv_dir) + "/etc/clang") + "," +
+    dir_stamp(drv_path_dirname(real_dir) + "/etc/clang") + "," +
+    dir_stamp("/etc/clang") + "," +
+    dir_stamp(user_cfg)
+  let cur_path_lld = drv_find_exe_in_path(world, "ld.lld")
+  let drv_pair_stamp = stamp(drv_path) + "|" + stamp(drv_real)
+  match fs_read_if_exists(world, tpl_p) {
+    Ok(Some(txt)) => {
       let lines = drv_split_lines(txt)
-      // lldcmd1 / driver stamp / lld path / lld stamp / argv words...
-      if lines.length() > 4 && lines[0] == "lldcmd1" && lines[1] == stamp(drv_path) &&
-        lines[3] == stamp(lines[2]) && lines[4] == lines[2] {
-        let words : Array[String] = []
-        let mut i = 4
-        while i < lines.length() {
-          words.push(lines[i])
-          i = i + 1
-        }
-        // Revalidated like a fresh probe plus existence check on cached paths:
-        // a damaged or stale entry re-probes (or links via the driver).
-        match drv_lld_argv_from_words(lines[2], words) {
-          Some(argv) =>
-            if drv_lld_paths_exist(world, argv) {
-              return Some((tpl_p, argv))
-            }
-          None => ()
+      // lldcmd2 / drv_real / drv_stamps / cfg_stamp / path_lld / lld / lld_real / lld_stamps / argv...
+      if lines.length() > 8 && lines[0] == "lldcmd2" &&
+        lines[1] == drv_real &&
+        lines[2] == drv_pair_stamp &&
+        lines[3] == cfg_stamp &&
+        lines[4] == cur_path_lld &&
+        lines[8] == lines[5] &&
+        drv_path_basename(lines[5]) == "ld.lld" {
+        let cached_lld = lines[5]
+        let cached_lld_dir = drv_path_dirname(cached_lld)
+        let lld_trusted = cached_lld == cur_path_lld ||
+          cached_lld_dir == drv_dir ||
+          cached_lld_dir == real_dir ||
+          drv_starts_with(cached_lld, "/usr/lib/gcc/") ||
+          drv_starts_with(cached_lld, "/usr/libexec/gcc/") ||
+          drv_starts_with(cached_lld, "/usr/lib/llvm-")
+        let cur_lld_real = drv_cstub_canon_path(world, cached_lld)
+        let cur_lld_stamps = stamp(cached_lld) + "|" + stamp(cur_lld_real) + "|" + dir_stamp(cached_lld_dir)
+        if lld_trusted && cur_lld_real.length() > 0 && lines[6] == cur_lld_real && lines[7] == cur_lld_stamps {
+          let words : Array[String] = []
+          let mut i = 8
+          while i < lines.length() {
+            words.push(lines[i])
+            i = i + 1
+          }
+          // Revalidated like a fresh probe plus existence check on cached paths:
+          // a damaged or stale entry re-probes (or links via the driver).
+          match drv_lld_argv_from_words(cached_lld, words) {
+            Some(argv) =>
+              if drv_lld_paths_exist(world, argv) {
+                return Some((tpl_p, argv))
+              }
+            None => ()
+          }
         }
       }
     }
-    Err(_) => ()
-  }
-  // `-###` is a dry run only for a real native driver binary: a script wrapper (a
-  // test stub, a site `cc` script) may treat the probe as a link and act on
-  // it (write `-o`, block on a barrier), so only a native executable is probed.
-  if c_cli_is_native_exe(drv_cpath(drv_path)) == 0 {
-    return None
+    _ => ()
   }
   // Clang drops (and fails on) inputs that do not exist: probe with two
-  // empty placeholder files in a private directory, and point `-o` there too
-  // so a driver that links despite `-###` never writes outside it.
-  let pdir = cache_dir + "/ccver/.lldprobe." + c_cli_getpid().to_string() + "." + c_cli_next_seq().to_string()
+  // empty placeholder files in an exclusively-created private directory, and
+  // point `-o` there too so a driver that links despite `-###` never writes
+  // outside it.
+  let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+  let pdir = match drv_mktemp_dir_near(world, cache_dir + "/ccver/.lldprobe") {
+    Ok(d) => d
+    Err(_) => return None
+  }
   let obj_ph = pdir + "/objs.o"
   let rt_ph = pdir + "/rt.a"
   let out_ph = pdir + "/out"
-  let _ = fs_mkdir_p(world, pdir)
   let ph_ok = fs_write(world, obj_ph, "") is Ok(_) && fs_write(world, rt_ph, "") is Ok(_)
   let probe : Array[String] = ["sh", "-c", "exec \"$0\" \"$@\" 2>&1", driver, "-###"]
   let mut ti = 0
@@ -14383,6 +14460,16 @@ fn drv_direct_lld_template(
     Err(_) => return None
   }
   let lines = drv_split_lines(out)
+  // If Clang loaded any default/system/user configuration file (which may
+  // include nested `@*.cfg` files and change flags across edits), always link
+  // through the driver rather than caching a template.
+  let mut ci = 0
+  while ci < lines.length() {
+    if drv_find_substr(lines[ci], "Configuration file:", 0) >= 0 {
+      return None
+    }
+    ci = ci + 1
+  }
   let mut words : Array[String] = []
   let mut li = lines.length() - 1
   while li >= 0 {
@@ -14425,12 +14512,16 @@ fn drv_direct_lld_template(
     match proc_exec_capture(world, [driver, "-print-prog-name=ld.lld"]) {
       Ok(p) => {
         let pp = drv_trim_ws(p)
-        if drv_starts_with(pp, "/") { pp } else { drv_find_exe_in_path(world, "ld.lld") }
+        if drv_starts_with(pp, "/") { pp } else { cur_path_lld }
       }
       Err(_) => return None
     }
   }
-  if !drv_starts_with(lld, "/") || !fs_exists(world, lld) {
+  if !drv_starts_with(lld, "/") || drv_path_basename(lld) != "ld.lld" || !fs_exists(world, lld) {
+    return None
+  }
+  let lld_real = drv_cstub_canon_path(world, lld)
+  if lld_real.length() == 0 {
     return None
   }
   let argv = match drv_lld_argv_from_words(lld, words) {
@@ -14438,12 +14529,20 @@ fn drv_direct_lld_template(
     None => return None
   }
   let sb = StringBuilder()
-  sb.write_string("lldcmd1\n")
-  sb.write_string(stamp(drv_path))
+  sb.write_string("lldcmd2\n")
+  sb.write_string(drv_real)
+  sb.write_string("\n")
+  sb.write_string(drv_pair_stamp)
+  sb.write_string("\n")
+  sb.write_string(cfg_stamp)
+  sb.write_string("\n")
+  sb.write_string(cur_path_lld)
   sb.write_string("\n")
   sb.write_string(lld)
   sb.write_string("\n")
-  sb.write_string(stamp(lld))
+  sb.write_string(lld_real)
+  sb.write_string("\n")
+  sb.write_string(stamp(lld) + "|" + stamp(lld_real) + "|" + dir_stamp(drv_path_dirname(lld)))
   sb.write_string("\n")
   let mut ai = 0
   while ai < argv.length() {
@@ -14458,10 +14557,12 @@ fn drv_direct_lld_template(
 
 ///|
 /// `[lld] + words[1..]` without GCC's LTO plugin words and `-fuse-ld=lld`, when
-/// every remaining word passes `drv_lld_word_ok` (or is the operand of `-m`,
-/// `-z` or `-dynamic-linker`) and each placeholder occurs exactly once.
+/// `lld` is an absolute `ld.lld` path, every remaining word passes
+/// `drv_lld_word_ok` (or is the operand of `-o`, `-m`, `-z` or `-dynamic-linker`),
+/// `DRV_LLD_OUT` appears only as the operand of the sole `-o`, and each
+/// placeholder occurs exactly once.
 fn drv_lld_argv_from_words(lld : String, words : Array[String]) -> Option[Array[String]] {
-  if !drv_starts_with(lld, "/") {
+  if !drv_starts_with(lld, "/") || drv_path_basename(lld) != "ld.lld" {
     return None
   }
   let argv : Array[String] = [lld]
@@ -14480,7 +14581,9 @@ fn drv_lld_argv_from_words(lld : String, words : Array[String]) -> Option[Array[
       continue
     }
     let prev = if argv.length() > 1 { argv[argv.length() - 1] } else { "" }
-    let ok = if prev == "-m" {
+    let ok = if prev == "-o" {
+      w == DRV_LLD_OUT
+    } else if prev == "-m" {
       w.length() > 0 && drv_is_ident_word(w)
     } else if prev == "-z" {
       w == "now" || w == "relro" || w == "noexecstack" || w == "separate-code"
@@ -14501,6 +14604,10 @@ fn drv_lld_argv_from_words(lld : String, words : Array[String]) -> Option[Array[
     }
     argv.push(w)
     wi = wi + 1
+  }
+  let last = argv[argv.length() - 1]
+  if last == "-o" || last == "-m" || last == "-z" || last == "-dynamic-linker" {
+    return None
   }
   if n_obj != 1 || n_rt != 1 || n_out != 1 {
     return None
@@ -14543,11 +14650,11 @@ fn drv_try_direct_lld_argv(
   if fast_ld_flag != "-fuse-ld=lld" || !drv_target_is_linux(qbe_target) || sysroot.length() > 0 {
     return None
   }
-  if opts.has_cxx || opts.libs.length() > 0 || opts.flags.length() > 0 || opts.objects.length() > 0 ||
+  if opts.has_cxx || opts.has_cstub || opts.libs.length() > 0 || opts.flags.length() > 0 || opts.objects.length() > 0 ||
     opts.search_paths.length() > 0 || opts.rpaths.length() > 0 || opts.frameworks.length() > 0 {
     return None
   }
-  if drv_env_str(world, "PION_NO_DIRECT_LD") == "1" || drv_env_str(world, "COMPILER_PATH").length() > 0 {
+  if drv_env_str(world, "PION_NO_DIRECT_LD") == "1" || drv_direct_lld_env_blocks(world) {
     return None
   }
   let driver = drv_resolve_cc_driver(world, qbe_target, false)
@@ -18749,6 +18856,7 @@ fn drv_build_nodes_objects_entry(
     }
     let mut ci = 0
     while ci < cstub_objs.length() {
+      ws_link_opts.has_cstub = true
       obj_paths.push(cstub_objs[ci])
       link_key_sb.write_string(":cstub:")
       link_key_sb.write_string(cstub_keys[ci])
@@ -22155,6 +22263,7 @@ fn drv_collect_test_job_deps(
     let dcstub_keys = pkg_cstub_keys[tu]
     let mut ci = 0
     while ci < dcstubs.length() {
+      job_opts.has_cstub = true
       dep_objs.push(dcstubs[ci])
       dep_obj_keys.push(if ci < dcstub_keys.length() { dcstub_keys[ci] } else { "" })
       ci = ci + 1
@@ -22175,6 +22284,7 @@ fn drv_collect_test_job_deps(
   let self_cstub_keys = pkg_cstub_keys[tk]
   let mut ci = 0
   while ci < self_cstubs.length() {
+    job_opts.has_cstub = true
     dep_objs.push(self_cstubs[ci])
     dep_obj_keys.push(if ci < self_cstub_keys.length() { self_cstub_keys[ci] } else { "" })
     ci = ci + 1
@@ -22183,6 +22293,7 @@ fn drv_collect_test_job_deps(
   let self_test_cstub_keys = pkg_test_cstub_keys[tk]
   ci = 0
   while ci < self_test_cstubs.length() {
+    job_opts.has_cstub = true
     dep_objs.push(self_test_cstubs[ci])
     dep_obj_keys.push(
       if ci < self_test_cstub_keys.length() { self_test_cstub_keys[ci] } else { "" },
@@ -23186,6 +23297,7 @@ fn drv_exec_test_jobs(
         drv_join_char(job.link_opts.flags, usep) +
         "\t" +
         (if job.link_opts.has_cxx { "1" } else { "0" }) +
+        (if job.link_opts.has_cstub { "1" } else { "0" }) +
         "\t" +
         u0_ui +
         "\t" +
@@ -23345,7 +23457,8 @@ fn drv_exec_test_jobs(
               rpaths: drv_split_char(f[10], 31),
               objects: drv_split_char(f[11], 31),
               flags: drv_split_char(f[12], 31),
-              has_cxx: f[13] == "1",
+              has_cxx: f[13].length() > 0 && str_code_at(f[13], 0) == 49,
+              has_cstub: f[13].length() > 1 && str_code_at(f[13], 1) == 49,
             }
             match drv_build_test_bin(
               world,
