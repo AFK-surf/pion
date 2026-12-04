@@ -5195,6 +5195,56 @@ fn sig_entry_is_pure_cb_local(entry : SigLocalCallable, ctx : SigDepCtx) -> Bool
 }
 
 ///|
+/// Record a parameter-to-method-receiver forwarding edge `pidx>target>0@<pos>[;named]`
+/// in `ctx.fwd_callp` so user methods (e.g. `Box::length`, `Reg::get`) and non-whitelisted
+/// builtins (e.g. `Array::copy`) propagate slot-0 calls back to the caller's parameter.
+fn sig_record_recv_fwd_callp(
+  ctx : SigDepCtx,
+  pidx : Int,
+  target : String,
+  args : Array[Expr],
+) -> Unit {
+  if target == "?" {
+    return
+  }
+  let mut pos_count = 1
+  let mut named_opt : Option[Array[String]] = None
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      ENamedArg(aname, _, _, _) =>
+        match named_opt {
+          Some(ns) => ns.push(aname)
+          None => named_opt = Some([aname])
+        }
+      _ => pos_count = pos_count + 1
+    }
+    i = i + 1
+  }
+  let call_tail = match named_opt {
+    None => "@" + sig_small_int_str(pos_count)
+    Some(named) => {
+      sig_sort_strs(named)
+      let tail_sb = StringBuilder()
+      tail_sb.write_string("@")
+      tail_sb.write_string(sig_small_int_str(pos_count))
+      let mut ni = 0
+      while ni < named.length() {
+        tail_sb.write_string(";")
+        tail_sb.write_string(named[ni])
+        ni = ni + 1
+      }
+      tail_sb.to_string()
+    }
+  }
+  let fk = sig_small_int_str(pidx) + ">" + target + ">0" + call_tail
+  if !ctx.fwd_callp.contains(fk) {
+    ctx.fwd_callp.set(fk, true)
+    ctx.fwd_callp_list.push(fk)
+  }
+}
+
+///|
 /// Attach mutable/container slot keys (`cslots` / `slot_key`) of a method receiver
 /// as slot `0` bindings on `desc` so `#fmutlink` call-site matching and container
 /// receiver methods (`Reg::add`/`Reg::run0`) track slot `0` without injecting
@@ -5842,10 +5892,18 @@ fn sig_collect_expr_deps(
             None => false
             Some(rk) => starts_with_str(rk, "__builtin__::")
           })
+        let is_noncalling_builtin = !is_field_call &&
+          starts_with_str(target, "__builtin__::") &&
+          sig_is_noncalling_builtin_method(mname)
+        let mut recv_handled_precisely = false
         let recv_root = sig_mut_place_root(recv)
         if recv_root != "" {
           let recv_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root)
           if recv_pidx >= 0 {
+            if !is_field_call {
+              sig_record_recv_fwd_callp(ctx, recv_pidx, target, args)
+              recv_handled_precisely = true
+            }
             sig_union_str_array(
               ctx.mut_param_fwds,
               [recv_pidx.to_string() + "|" + target + "|0"],
@@ -5933,8 +5991,26 @@ fn sig_collect_expr_deps(
             match sig_local_callable_get_entry(bound, ctx, recv_root) {
               Some(entry) => {
                 let psrcs = sig_entry_all_param_srcs(entry, ctx)
+                let mut has_outer_psrc = false
                 if psrcs.length() > 0 {
                   sig_record_param_srcs_fwd(ctx, psrcs, target, "0")
+                  if !is_field_call {
+                    let mut pi = 0
+                    while pi < psrcs.length() {
+                      let psrc = psrcs[pi]
+                      let sep = sig_find_char(psrc, 124, 0)
+                      if sep > 0 && sep + 1 < psrc.length() {
+                        let owner = slice_str(psrc, 0, sep)
+                        if owner == ctx.cur_fn_key {
+                          let pidx = sig_parse_nonneg_int(slice_str(psrc, sep + 1, psrc.length()))
+                          sig_record_recv_fwd_callp(ctx, pidx, target, args)
+                        } else {
+                          has_outer_psrc = true
+                        }
+                      }
+                      pi = pi + 1
+                    }
+                  }
                   if !is_builtin_ro {
                     let mut ai = 0
                     while ai < args.length() {
@@ -5953,8 +6029,16 @@ fn sig_collect_expr_deps(
                   sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|0")
                   ci2 = ci2 + 1
                 }
+                if !is_field_call &&
+                  !has_outer_psrc &&
+                  (entry.slot_key != "" || entry.cslots.length() > 0 || psrcs.length() > 0) {
+                  recv_handled_precisely = true
+                }
               }
-              None => ()
+              None =>
+                if !is_field_call {
+                  recv_handled_precisely = true
+                }
             }
           }
         }
@@ -6126,6 +6210,7 @@ fn sig_collect_expr_deps(
           i = i - 1
         }
         if is_field_call ||
+          (!is_noncalling_builtin && !recv_handled_precisely) ||
           (!sig_is_forwarded_param_or_alias_arg(recv, bound, ctx) &&
             !sig_is_forwarded_mut_place_arg(recv, bound, ctx)) {
           w_kind.push(0)
