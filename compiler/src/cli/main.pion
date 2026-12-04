@@ -14231,7 +14231,10 @@ fn drv_lld_word_ok(w : String) -> Bool {
   w == "--gc-sections" ||
   w == "--hash-style=gnu" ||
   w == "--hash-style=both" ||
+  w == "-X" ||
   w == "-EL" ||
+  w == "--fix-cortex-a53-843419" ||
+  (drv_starts_with(w, "-m") && w.length() > 2 && drv_is_ident_word(slice_str(w, 2, w.length()))) ||
   w == "-lm" ||
   w == "-lpthread" ||
   w == "-lgcc" ||
@@ -14245,23 +14248,53 @@ fn drv_lld_word_ok(w : String) -> Bool {
 }
 
 ///|
-/// The `ld.lld` argv `driver <tflags> -fuse-ld=lld <objs> <rt> -Wl,--gc-sections
-/// -lm -lpthread -o <out>` runs, read once from `driver -###` (GCC's collect2
-/// line minus its LTO plugin words, or Clang's `ld.lld` line) and kept in
-/// `<cache>/ccver/lldcmd_<key>.txt`, keyed by the driver, its version
-/// fingerprint, `tflags` and the environment the driver searches with; reused
-/// only while the driver and `ld.lld` binaries keep their size and change time.
-/// `None` (link through the driver) on any word outside `drv_lld_word_ok`, so
-/// an unexpected driver, distribution or flag never changes the link.
+/// True when every absolute-path word (crt/lib files and `-L/...` dirs) in a
+/// cached `ld.lld` template still exists on disk.
+fn drv_lld_paths_exist(world : World, argv : Array[String]) -> Bool {
+  let mut i = 1
+  while i < argv.length() {
+    let w = argv[i]
+    if drv_starts_with(w, "-L/") {
+      if !fs_exists(world, slice_str(w, 2, w.length())) {
+        return false
+      }
+    } else if drv_starts_with(w, "/") {
+      if !fs_exists(world, w) {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// The `(cache_path, ld.lld argv)` that `driver <tflags> -fuse-ld=lld <objs> <rt>
+/// -Wl,--gc-sections -lm -lpthread -o <out>` runs, read once from `driver -###`
+/// (GCC's collect2 line minus its LTO plugin words, or Clang's `ld.lld` line)
+/// and kept in `<cache>/ccver/lldcmd_<key>.txt`, keyed by the driver, its
+/// version fingerprint, `tflags` and the environment the driver searches with;
+/// reused only while the driver and `ld.lld` binaries keep their size and
+/// change time and all cached absolute paths still exist on disk. `None` (link
+/// through the driver) on any word outside `drv_lld_word_ok`, so an unexpected
+/// driver, distribution or flag never changes the link.
 fn drv_direct_lld_template(
   world : World,
   cache_dir : String,
   driver : String,
   tflags : Array[String],
-) -> Option[Array[String]] {
+) -> Option[(String, Array[String])] {
   // Same bypass as the `cc --version` memo: nothing about the driver is kept
   // on disk while `TOOLCHAINS` may redirect it.
   if cache_dir.length() == 0 || drv_env_str(world, "TOOLCHAINS").length() > 0 {
+    return None
+  }
+  let drv_path = if drv_find_substr(driver, "/", 0) >= 0 { driver } else { drv_find_exe_in_path(world, driver) }
+  // Bypass masquerade ccache wrappers early before calling `cc --version`
+  // (which ccache does not memoize on disk and would re-fork on every link).
+  if drv_path.length() == 0 ||
+    drv_path_basename(drv_path) == "ccache" ||
+    drv_find_substr(drv_path, "/ccache/", 0) >= 0 {
     return None
   }
   let ver_cache : Map[String, String] = Map([])
@@ -14283,7 +14316,6 @@ fn drv_direct_lld_template(
   key_sb.write_string("\nPATH=")
   key_sb.write_string(drv_env_str(world, "PATH"))
   let tpl_p = cache_dir + "/ccver/lldcmd_" + drv_prefix16(sha256_hex(key_sb.to_string())) + ".txt"
-  let drv_path = if drv_find_substr(driver, "/", 0) >= 0 { driver } else { drv_find_exe_in_path(world, driver) }
   let stamp = fn(p : String) -> String {
     let pp = p
     fs_size(world, p).to_string() + ":" + c_cli_path_change_ms(drv_cpath(pp)).to_string()
@@ -14300,9 +14332,13 @@ fn drv_direct_lld_template(
           words.push(lines[i])
           i = i + 1
         }
-        // Revalidated like a fresh probe: a damaged entry links via the driver.
+        // Revalidated like a fresh probe plus existence check on cached paths:
+        // a damaged or stale entry re-probes (or links via the driver).
         match drv_lld_argv_from_words(lines[2], words) {
-          Some(argv) => return Some(argv)
+          Some(argv) =>
+            if drv_lld_paths_exist(world, argv) {
+              return Some((tpl_p, argv))
+            }
           None => ()
         }
       }
@@ -14312,7 +14348,7 @@ fn drv_direct_lld_template(
   // `-###` is a dry run only for a real native driver binary: a script wrapper (a
   // test stub, a site `cc` script) may treat the probe as a link and act on
   // it (write `-o`, block on a barrier), so only a native executable is probed.
-  if drv_path.length() == 0 || c_cli_is_native_exe(drv_cpath(drv_path)) == 0 {
+  if c_cli_is_native_exe(drv_cpath(drv_path)) == 0 {
     return None
   }
   // Clang drops (and fails on) inputs that do not exist: probe with two
@@ -14417,7 +14453,7 @@ fn drv_direct_lld_template(
   }
   let _ = fs_mkdir_p(world, cache_dir + "/ccver")
   let _ = drv_write_cas_text_atomic(world, tpl_p, sb.to_string())
-  Some(argv)
+  Some((tpl_p, argv))
 }
 
 ///|
@@ -14503,7 +14539,7 @@ fn drv_try_direct_lld_argv(
   opts : DrvLinkOpts,
   fast_ld_flag : String,
   final_bin : String,
-) -> Option[Array[String]] {
+) -> Option[(String, Array[String])] {
   if fast_ld_flag != "-fuse-ld=lld" || !drv_target_is_linux(qbe_target) || sysroot.length() > 0 {
     return None
   }
@@ -14516,8 +14552,8 @@ fn drv_try_direct_lld_argv(
   }
   let driver = drv_resolve_cc_driver(world, qbe_target, false)
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
-  let tpl = match drv_direct_lld_template(world, drv_resolve_cache_dir(world), driver, tflags) {
-    Some(t) => t
+  let (tpl_p, tpl) = match drv_direct_lld_template(world, drv_resolve_cache_dir(world), driver, tflags) {
+    Some(pair) => pair
     None => return None
   }
   if drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1" {
@@ -14542,7 +14578,7 @@ fn drv_try_direct_lld_argv(
     }
     i = i + 1
   }
-  Some(argv)
+  Some((tpl_p, argv))
 }
 
 ///|
@@ -14589,9 +14625,22 @@ fn drv_link_objects_to(
     ld_argv.push("-lSystem")
     drv_exec_quiet(world, ld_argv, quiet)
   } else {
+    let mut direct_ok = false
     match drv_try_direct_lld_argv(world, qbe_target, sysroot, obj_paths, rt_lib, opts, fast_ld_flag, final_bin) {
-      Some(direct) => drv_exec_quiet(world, direct, quiet)
-      None => {
+      Some((tpl_p, direct)) =>
+        if drv_exec_quiet(world, direct, quiet) == 0 {
+          direct_ok = true
+        } else {
+          // Fail open: invalidate the cached template and retry through the
+          // C driver so stale toolchain/crt paths self-heal and real link
+          // errors surface standard driver diagnostics.
+          let _ = fs_remove(world, tpl_p)
+        }
+      None => ()
+    }
+    if direct_ok {
+      0
+    } else {
         let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
         let ld_argv : Array[String] = [driver]
         let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
@@ -14674,7 +14723,6 @@ fn drv_link_objects_to(
           ld_argv.push(final_bin)
         }
         drv_exec_quiet(world, ld_argv, quiet)
-      }
     }
   }
   if rc_ld != 0 {
