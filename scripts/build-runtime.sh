@@ -237,10 +237,7 @@ case "$UNAME_S:$UNAME_M" in
     if [ -z "${CC:-}" ]; then
       if command -v gcc >/dev/null 2>&1; then CC="gcc"; else CC="clang"; fi
     fi
-    # COFF .o files stay unstripped (`STRIP_MODE="none"`), so default to -Os on
-    # Windows (matching Linux ARM64 / Windows ARM64) while GCC's `PION_HOT`
-    # attribute keeps all 31 hot runtime paths (RC/slab/alloc/map/array/str/SIMD) at -O2.
-    RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
+    RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="none"
     # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`

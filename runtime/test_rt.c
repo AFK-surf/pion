@@ -6549,7 +6549,14 @@ static void test_fs_tristate_strict(int argc, char **argv) {
     assert(st == -1 && r != NULL && pion_str_len(r) > 0);
     pion_rc_dec(r);
 
-#ifndef _WIN32
+#ifdef _WIN32
+    /* Windows non-disk character device (`NUL`) must fail strict regular-file check. */
+    void *s_win_nul = pion_str_from_cstr("NUL", 3);
+    r = pion_world_fs_read_strict(w, s_win_nul, 0, &st);
+    assert(st == -1 && r != NULL && pion_str_len(r) > 0);
+    pion_rc_dec(r);
+    pion_rc_dec(s_win_nul);
+#else
     /* POSIX writerless FIFO must fail immediately (O_NONBLOCK + !S_ISREG), never hang. */
     char fifo_p[500], link_p[500], dlink_p[500];
     snprintf(fifo_p, sizeof(fifo_p), "%s/pipe.fifo", dir);
