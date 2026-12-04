@@ -834,7 +834,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits; `funs`: functions + constants + trait dictionaries).
 
 ### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]`
-- Built-in independent linter enforcing 7 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
+- Built-in independent linter enforcing 8 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
@@ -855,7 +855,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `L_UNREACHABLE_CODE` (no edit): statement following a statically diverging statement (`return`, `break`, `continue`, `TNever`/`never_calls` expression, all-diverging `if`/`match`, or diverging block); reported once per unreachable run. Loops (`while`/`for`) and `guard` are never treated as unconditionally diverging.
   - `L_SELF_ASSIGN` (no edit): `lhs = rhs` where both sides are syntactically identical pure `EIdent`/`EField` chains (`x = x`, `self.pos = self.pos`); excludes compound assignment, indexing, and calls.
   - `L_FILE_TOO_LONG` (no edit): original on-disk `.pion` file exceeds `10000` physical lines (reported at `10001:1`).
-  - Executable `before`/`after` examples for all 7 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - `L_RC_CLOSURE_CYCLE` (no edit): storing a closure (directly, through `Some`/`Ok`/`Err`/enum variants/tuples/arrays/structs/blocks/`if`/`match`, or transitively through local closure bindings and immutable local aliases) into a local binding (`f = ...`), local indexed slot (`cell[i] = ...`, `run.next[i] = ...`), mutable cell/box struct field (`cell.v = ...`, `run.cell.v = ...`, where the field's receiver struct either has one mutable field or is a generic cell wrapper whose sole mutable field is that `T` / `Option[T]` payload with only immutable primitive tag fields such as `Ref[T]`), or local container method (`cell.push(...)`, `m.set(k, ...)`) when that closure genuinely captures the same lexical local binding (creating a non-collected RC reference cycle; respects full lexical shadowing including parameters, `let`, `match`, `for`, `if`/`while`/`guard ... is`, and excludes caller-owned parameters such as `self`, multi-field lifecycle struct callback hooks, non-constructor call results, and field-receiver `.push`/`.set` waiter queues).
+  - Executable `before`/`after` examples for all 8 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - Long-lived JSON-Lines (NDJSON) checking server for high-frequency agent iteration over a single root package (virtual workspaces require `--package <name>`). Keeps upstream dependencies (`ImportedPkg`s loaded from CAS `.pionsig`/`.pionstub` or source) warm in memory across requests; each check request is a **stateless** overlay over the baseline snapshot and never mutates the baseline.

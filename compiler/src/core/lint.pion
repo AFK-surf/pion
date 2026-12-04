@@ -1,6 +1,6 @@
 ///|
 /// Built-in independent linter module for `pionc lint`.
-/// Enforces 7 mandatory, zero-configuration rules (`L_*`) strictly read-only
+/// Enforces 8 mandatory, zero-configuration rules (`L_*`) strictly read-only
 /// on top of `CheckedPackage` (`pkg`, `tc`) and original on-disk source texts.
 
 ///|
@@ -1465,8 +1465,12 @@ fn lint_check_imports(
 
 ///|
 // =============================================================================
-// Rules 3, 4, 5, 6: L_UNUSED_LOCAL, L_UNUSED_MUT, L_UNREACHABLE_CODE, L_SELF_ASSIGN
+// Rules 3, 4, 5, 6, 8: L_UNUSED_LOCAL, L_UNUSED_MUT, L_UNREACHABLE_CODE,
+//                      L_SELF_ASSIGN, L_RC_CLOSURE_CYCLE
 // =============================================================================
+
+///|
+let LINT_NO_CAPS : Array[Int] = []
 
 ///|
 struct LintLocal {
@@ -1489,6 +1493,10 @@ struct LintDeclCtx {
   is_bindings : Map[String, Array[Int]]
   /// All identifier names appearing anywhere inside the enclosing top-level decl.
   decl_idents : Map[String, Bool]
+  /// Local ID -> local IDs transitively captured by closures retained in this binding.
+  mut retained_caps : Map[Int, Array[Int]]
+  /// Immutable local alias `let b = a` -> canonical local ID of `a` (when `a` is non-mut).
+  alias_of : Map[Int, Int]
   out : Array[Diagnostic]
 }
 
@@ -1832,27 +1840,23 @@ fn lint_bind_exempt(ctx : LintDeclCtx, name : String) -> Unit {
 }
 
 ///|
-fn lint_bind_local(
+fn lint_bind_local_id_ex(
   ctx : LintDeclCtx,
   name : String,
   is_mut : Bool,
   is_slet : Bool,
+  exempt_unused : Bool,
   sp : Span,
-) -> Unit {
-  if name.length() == 0 {
-    return
-  }
-  let is_under = lint_starts_with_underscore(name)
-  if is_under && !(is_slet && is_mut) {
-    lint_bind_exempt(ctx, name)
-    return
+) -> Int {
+  if name.length() == 0 || name == "_" {
+    return -1
   }
   let id = ctx.locals.length()
   ctx.locals.push(LintLocal::{
     name: name,
     is_mut: is_mut,
     is_slet: is_slet,
-    exempt_unused: is_under,
+    exempt_unused: exempt_unused,
     decl_span: sp,
     used: false,
     mut_needed: false,
@@ -1860,6 +1864,29 @@ fn lint_bind_local(
   if ctx.scopes.length() > 0 {
     ctx.scopes[ctx.scopes.length() - 1].set(name, id)
   }
+  id
+}
+
+///|
+fn lint_bind_local_id(
+  ctx : LintDeclCtx,
+  name : String,
+  is_mut : Bool,
+  is_slet : Bool,
+  sp : Span,
+) -> Int {
+  lint_bind_local_id_ex(ctx, name, is_mut, is_slet, lint_starts_with_underscore(name), sp)
+}
+
+///|
+fn lint_bind_local(
+  ctx : LintDeclCtx,
+  name : String,
+  is_mut : Bool,
+  is_slet : Bool,
+  sp : Span,
+) -> Unit {
+  let _ = lint_bind_local_id(ctx, name, is_mut, is_slet, sp)
 }
 
 ///|
@@ -2208,10 +2235,732 @@ fn lint_stmts_diverge(tc : TypeChecker, stmts : Array[Stmt]) -> Bool {
 }
 
 ///|
-fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Unit {
+// =============================================================================
+// Rule 8: L_RC_CLOSURE_CYCLE (exact lexical capture & retained-closure analysis)
+// =============================================================================
+
+///|
+fn lint_int_arr_contains(arr : Array[Int], v : Int) -> Bool {
+  let mut i = 0
+  while i < arr.length() {
+    if arr[i] == v {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn lint_int_arr_push_unique(arr : Array[Int], v : Int) -> Unit {
+  if !lint_int_arr_contains(arr, v) {
+    arr.push(v)
+  }
+}
+
+///|
+fn lint_caps_union(a : Array[Int], b : Array[Int]) -> Array[Int] {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < a.length() {
+    out.push(a[i])
+    i = i + 1
+  }
+  i = 0
+  while i < b.length() {
+    lint_int_arr_push_unique(out, b[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lint_clone_caps_map(m : Map[Int, Array[Int]]) -> Map[Int, Array[Int]] {
+  let out : Map[Int, Array[Int]] = Map([])
+  if m.length() == 0 {
+    return out
+  }
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match m.get(k) {
+      Some(arr) => {
+        let cp : Array[Int] = []
+        let mut j = 0
+        while j < arr.length() {
+          cp.push(arr[j])
+          j = j + 1
+        }
+        out.set(k, cp)
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lint_merge_caps_map(
+  dst : Map[Int, Array[Int]],
+  src : Map[Int, Array[Int]],
+) -> Unit {
+  if src.length() == 0 {
+    return
+  }
+  let ks = src.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match src.get(k) {
+      Some(sarr) =>
+        match dst.get(k) {
+          Some(darr) => dst.set(k, lint_caps_union(darr, sarr))
+          None => dst.set(k, sarr)
+        }
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_canonical_local_id(ctx : LintDeclCtx, id : Int) -> Int {
+  let mut cur = id
+  let mut steps = 0
+  let limit = ctx.locals.length() + 1
+  while steps < limit {
+    match ctx.alias_of.get(cur) {
+      Some(next_id) =>
+        if next_id == cur || next_id < 0 {
+          return cur
+        } else {
+          cur = next_id
+        }
+      None => return cur
+    }
+    steps = steps + 1
+  }
+  cur
+}
+
+///|
+fn lint_immutable_alias_root(ctx : LintDeclCtx, e : Expr) -> Int {
+  match e {
+    EIdent(name, _) =>
+      match lint_lookup_scope(ctx, name) {
+        Some(id) =>
+          if id >= 0 && !ctx.locals[id].is_mut {
+            lint_canonical_local_id(ctx, id)
+          } else {
+            -1
+          }
+        None => -1
+      }
+    _ => -1
+  }
+}
+
+///|
+fn lint_expand_retained_from_ids(
+  ctx : LintDeclCtx,
+  seeds : Array[Int],
+  include_seeds : Bool,
+) -> Array[Int] {
+  if seeds.length() == 0 {
+    return LINT_NO_CAPS
+  }
+  let out : Array[Int] = []
+  let queued : Map[Int, Bool] = Map([])
+  let queue : Array[Int] = []
+  let mut i = 0
+  while i < seeds.length() {
+    let sid = seeds[i]
+    let cid = lint_canonical_local_id(ctx, sid)
+    if include_seeds {
+      lint_int_arr_push_unique(out, sid)
+      lint_int_arr_push_unique(out, cid)
+    }
+    if !queued.contains(sid) {
+      queued.set(sid, true)
+      queue.push(sid)
+    }
+    if !queued.contains(cid) {
+      queued.set(cid, true)
+      queue.push(cid)
+    }
+    i = i + 1
+  }
+  let mut qi = 0
+  while qi < queue.length() {
+    let cur = queue[qi]
+    qi = qi + 1
+    match ctx.retained_caps.get(cur) {
+      Some(caps) => {
+        let mut ci = 0
+        while ci < caps.length() {
+          let tid = caps[ci]
+          let tcid = lint_canonical_local_id(ctx, tid)
+          lint_int_arr_push_unique(out, tid)
+          lint_int_arr_push_unique(out, tcid)
+          if !queued.contains(tid) {
+            queued.set(tid, true)
+            queue.push(tid)
+          }
+          if !queued.contains(tcid) {
+            queued.set(tcid, true)
+            queue.push(tcid)
+          }
+          ci = ci + 1
+        }
+      }
+      None => ()
+    }
+  }
+  if out.length() == 0 {
+    LINT_NO_CAPS
+  } else {
+    out
+  }
+}
+
+///|
+fn lint_is_enum_variant_ctor(ctx : LintDeclCtx, callee : Expr) -> Bool {
+  match callee {
+    EIdent(name, _) => {
+      match lint_lookup_scope(ctx, name) {
+        Some(_) => return false
+        None => ()
+      }
+      name == "Some" ||
+      name == "Ok" ||
+      name == "Err" ||
+      (ctx.tc.variant_to_enum.contains(name) &&
+        !ctx.tc.fns.contains(name) &&
+        !ctx.tc.extern_fns.contains(name))
+    }
+    EPath(qual, mem, _) => {
+      if (qual == "Option" && mem == "Some") ||
+        (qual == "Result" && (mem == "Ok" || mem == "Err")) {
+        return true
+      }
+      match tc_lookup_enum_info_qualified(ctx.tc, qual) {
+        Some(_) => return true
+        None => ()
+      }
+      match ctx.tc.imported_pkgs.get(qual) {
+        Some(ipkg) =>
+          ipkg.tc.variant_to_enum.contains(mem) &&
+          !ipkg.tc.fns.contains(mem) &&
+          !ipkg.tc.extern_fns.contains(mem)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn lint_shadowed_contains(shadowed : Array[Map[String, Bool]], name : String) -> Bool {
+  let mut i = shadowed.length() - 1
+  while i >= 0 {
+    if shadowed[i].contains(name) {
+      return true
+    }
+    i = i - 1
+  }
+  false
+}
+
+///|
+fn lint_shadow_name(shadowed : Array[Map[String, Bool]], name : String) -> Unit {
+  if name.length() > 0 && name != "_" && shadowed.length() > 0 {
+    shadowed[shadowed.length() - 1].set(name, true)
+  }
+}
+
+///|
+fn lint_shadow_pat(shadowed : Array[Map[String, Bool]], p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, _) => lint_shadow_name(shadowed, name)
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(_, _, pats, _, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_shadow_pat(shadowed, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_shadow_pat(shadowed, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_caps_walk_cond_with_is(
+  ctx : LintDeclCtx,
+  shadowed : Array[Map[String, Bool]],
+  e : Expr,
+  out : Array[Int],
+) -> Unit {
+  match e {
+    EIs(scrut, pat, _) => {
+      lint_caps_walk_expr(ctx, shadowed, scrut, out)
+      lint_shadow_pat(shadowed, pat)
+    }
+    EBinary(op, lhs, rhs, _) =>
+      if op == "&&" {
+        lint_caps_walk_cond_with_is(ctx, shadowed, lhs, out)
+        lint_caps_walk_cond_with_is(ctx, shadowed, rhs, out)
+      } else {
+        lint_caps_walk_expr(ctx, shadowed, lhs, out)
+        lint_caps_walk_expr(ctx, shadowed, rhs, out)
+      }
+    _ => lint_caps_walk_expr(ctx, shadowed, e, out)
+  }
+}
+
+///|
+fn lint_caps_walk_exprs(
+  ctx : LintDeclCtx,
+  shadowed : Array[Map[String, Bool]],
+  es : Array[Expr],
+  out : Array[Int],
+) -> Unit {
+  let mut i = 0
+  while i < es.length() {
+    lint_caps_walk_expr(ctx, shadowed, es[i], out)
+    i = i + 1
+  }
+}
+
+///|
+fn lint_caps_walk_stmts(
+  ctx : LintDeclCtx,
+  shadowed : Array[Map[String, Bool]],
+  stmts : Array[Stmt],
+  out : Array[Int],
+) -> Unit {
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SLet(name, _, _, init, _) => {
+        lint_caps_walk_expr(ctx, shadowed, init, out)
+        lint_shadow_name(shadowed, name)
+      }
+      SLetTuple(names, _, init, _) => {
+        lint_caps_walk_expr(ctx, shadowed, init, out)
+        let mut ni = 0
+        while ni < names.length() {
+          lint_shadow_name(shadowed, names[ni])
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) => {
+        lint_caps_walk_expr(ctx, shadowed, rhs, out)
+        lint_caps_walk_expr(ctx, shadowed, lhs, out)
+      }
+      SCompoundAssign(_, lhs, rhs, _) => {
+        lint_caps_walk_expr(ctx, shadowed, rhs, out)
+        lint_caps_walk_expr(ctx, shadowed, lhs, out)
+      }
+      SGuard(cond, else_b, _) => {
+        let gframe : Map[String, Bool] = Map([])
+        shadowed.push(gframe)
+        lint_caps_walk_cond_with_is(ctx, shadowed, cond, out)
+        let _ = shadowed.pop()
+        shadowed.push(Map([]))
+        lint_caps_walk_stmts(ctx, shadowed, else_b, out)
+        let _ = shadowed.pop()
+        let gks = gframe.keys()
+        let mut gi = 0
+        while gi < gks.length() {
+          lint_shadow_name(shadowed, gks[gi])
+          gi = gi + 1
+        }
+      }
+      SWhile(cond, body, _) => {
+        shadowed.push(Map([]))
+        lint_caps_walk_cond_with_is(ctx, shadowed, cond, out)
+        lint_caps_walk_stmts(ctx, shadowed, body, out)
+        let _ = shadowed.pop()
+      }
+      SBenchLoop(body, _) => {
+        shadowed.push(Map([]))
+        lint_caps_walk_stmts(ctx, shadowed, body, out)
+        let _ = shadowed.pop()
+      }
+      SFor(init_s, cond, step_s, body, _) => {
+        shadowed.push(Map([]))
+        lint_caps_walk_stmts(ctx, shadowed, [init_s], out)
+        lint_caps_walk_expr(ctx, shadowed, cond, out)
+        shadowed.push(Map([]))
+        lint_caps_walk_stmts(ctx, shadowed, body, out)
+        let _ = shadowed.pop()
+        lint_caps_walk_stmts(ctx, shadowed, [step_s], out)
+        let _ = shadowed.pop()
+      }
+      SForRange(vname, start_e, end_e, _, body, _) => {
+        lint_caps_walk_expr(ctx, shadowed, start_e, out)
+        lint_caps_walk_expr(ctx, shadowed, end_e, out)
+        shadowed.push(Map([]))
+        lint_shadow_name(shadowed, vname)
+        lint_caps_walk_stmts(ctx, shadowed, body, out)
+        let _ = shadowed.pop()
+      }
+      SForIn(kname, vname, iter_e, body, _) => {
+        lint_caps_walk_expr(ctx, shadowed, iter_e, out)
+        shadowed.push(Map([]))
+        lint_shadow_name(shadowed, kname)
+        lint_shadow_name(shadowed, vname)
+        lint_caps_walk_stmts(ctx, shadowed, body, out)
+        let _ = shadowed.pop()
+      }
+      SReturn(opt_e, _) =>
+        match opt_e {
+          Some(e) => lint_caps_walk_expr(ctx, shadowed, e, out)
+          None => ()
+        }
+      SBreak(_) => ()
+      SContinue(_) => ()
+      SDebugAssert(cond, msg, _) => {
+        lint_caps_walk_expr(ctx, shadowed, cond, out)
+        lint_caps_walk_expr(ctx, shadowed, msg, out)
+      }
+      SExpr(e, _) => lint_caps_walk_expr(ctx, shadowed, e, out)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lint_caps_walk_expr(
+  ctx : LintDeclCtx,
+  shadowed : Array[Map[String, Bool]],
+  e : Expr,
+  out : Array[Int],
+) -> Unit {
+  match e {
+    EInt(_, _) => ()
+    EInt64(_, _) => ()
+    EUInt(_, _) => ()
+    EUInt64(_, _) => ()
+    EDouble(_, _) => ()
+    EFloat(_, _) => ()
+    EBool(_, _) => ()
+    EByte(_, _) => ()
+    EChar(_, _) => ()
+    EString(_, _) => ()
+    EIdent(name, _) =>
+      if !lint_shadowed_contains(shadowed, name) {
+        match lint_lookup_scope(ctx, name) {
+          Some(id) =>
+            if id >= 0 {
+              lint_int_arr_push_unique(out, id)
+            }
+          None => ()
+        }
+      }
+    EPath(_, _, _) => ()
+    EDotVariant(_, args, _) => lint_caps_walk_exprs(ctx, shadowed, args, out)
+    EUnary(_, inner, _) => lint_caps_walk_expr(ctx, shadowed, inner, out)
+    EBinary(_, lhs, rhs, _) => {
+      lint_caps_walk_expr(ctx, shadowed, lhs, out)
+      lint_caps_walk_expr(ctx, shadowed, rhs, out)
+    }
+    ECall(callee, args, _) => {
+      lint_caps_walk_expr(ctx, shadowed, callee, out)
+      lint_caps_walk_exprs(ctx, shadowed, args, out)
+    }
+    EField(obj, _, _) => lint_caps_walk_expr(ctx, shadowed, obj, out)
+    EMethodCall(obj, _, args, _) => {
+      lint_caps_walk_expr(ctx, shadowed, obj, out)
+      lint_caps_walk_exprs(ctx, shadowed, args, out)
+    }
+    EIndex(obj, idx, _) => {
+      lint_caps_walk_expr(ctx, shadowed, obj, out)
+      lint_caps_walk_expr(ctx, shadowed, idx, out)
+    }
+    EArrayLit(es, _) => lint_caps_walk_exprs(ctx, shadowed, es, out)
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(be) => lint_caps_walk_expr(ctx, shadowed, be, out)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        lint_caps_walk_expr(ctx, shadowed, fields[i].value, out)
+        i = i + 1
+      }
+    }
+    ETuple(es, _) => lint_caps_walk_exprs(ctx, shadowed, es, out)
+    EBlock(stmts, _) => {
+      shadowed.push(Map([]))
+      lint_caps_walk_stmts(ctx, shadowed, stmts, out)
+      let _ = shadowed.pop()
+    }
+    EIf(cond, then_s, else_opt, _) => {
+      shadowed.push(Map([]))
+      lint_caps_walk_cond_with_is(ctx, shadowed, cond, out)
+      lint_caps_walk_stmts(ctx, shadowed, then_s, out)
+      let _ = shadowed.pop()
+      match else_opt {
+        Some(ee) => lint_caps_walk_expr(ctx, shadowed, ee, out)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      lint_caps_walk_expr(ctx, shadowed, scrut, out)
+      let mut i = 0
+      while i < arms.length() {
+        shadowed.push(Map([]))
+        lint_shadow_pat(shadowed, arms[i].pat)
+        match arms[i].guard_expr {
+          Some(ge) => lint_caps_walk_expr(ctx, shadowed, ge, out)
+          None => ()
+        }
+        lint_caps_walk_expr(ctx, shadowed, arms[i].body, out)
+        let _ = shadowed.pop()
+        i = i + 1
+      }
+    }
+    EIs(scrut, _, _) => lint_caps_walk_expr(ctx, shadowed, scrut, out)
+    EClosure(params, _, body, _) => {
+      shadowed.push(Map([]))
+      let mut i = 0
+      while i < params.length() {
+        match params[i].default_expr {
+          Some(de) => lint_caps_walk_expr(ctx, shadowed, de, out)
+          None => ()
+        }
+        lint_shadow_name(shadowed, params[i].name)
+        i = i + 1
+      }
+      lint_caps_walk_stmts(ctx, shadowed, body, out)
+      let _ = shadowed.pop()
+    }
+    EScope(w, f, _) => {
+      lint_caps_walk_expr(ctx, shadowed, w, out)
+      lint_caps_walk_expr(ctx, shadowed, f, out)
+    }
+    ESpawn(s, f, _) => {
+      lint_caps_walk_expr(ctx, shadowed, s, out)
+      lint_caps_walk_expr(ctx, shadowed, f, out)
+    }
+    EMove(inner, _) => lint_caps_walk_expr(ctx, shadowed, inner, out)
+    EAs(inner, _, _) => lint_caps_walk_expr(ctx, shadowed, inner, out)
+    ETry(inner, _) => lint_caps_walk_expr(ctx, shadowed, inner, out)
+    EInterp(parts, _) => lint_caps_walk_exprs(ctx, shadowed, parts, out)
+    ENamedArg(_, _, arg_e, _) => lint_caps_walk_expr(ctx, shadowed, arg_e, out)
+    EMutArg(place, _) => lint_caps_walk_expr(ctx, shadowed, place, out)
+    EUnit(_) => ()
+  }
+}
+
+///|
+fn lint_closure_direct_caps(
+  ctx : LintDeclCtx,
+  params : Array[Param],
+  body : Array[Stmt],
+) -> Array[Int] {
+  let out : Array[Int] = []
+  let shadowed : Array[Map[String, Bool]] = [Map([])]
+  let mut i = 0
+  while i < params.length() {
+    match params[i].default_expr {
+      Some(de) => lint_caps_walk_expr(ctx, shadowed, de, out)
+      None => ()
+    }
+    lint_shadow_name(shadowed, params[i].name)
+    i = i + 1
+  }
+  lint_caps_walk_stmts(ctx, shadowed, body, out)
+  if out.length() == 0 {
+    LINT_NO_CAPS
+  } else {
+    out
+  }
+}
+
+///|
+fn lint_ty_is_primitive(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TChar | TUnit => true
+    _ => false
+  }
+}
+
+///|
+fn lint_ty_is_generic_cell_payload(t : Ty) -> Bool {
+  match t {
+    TParam(_) => true
+    TOption(inner) =>
+      match inner {
+        TParam(_) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn lint_is_cell_box_struct(ctx : LintDeclCtx, base : Expr, fname : String) -> Bool {
+  match ctx.tc.expr_tys.get(span_key(expr_span(base))) {
+    Some(TStruct(sname, _)) =>
+      match tc_lookup_struct_info(ctx.tc, sname) {
+        Some(si) => {
+          let n = si.decl.fields.length()
+          if n == 1 && si.decl.fields[0].is_mut && si.decl.fields[0].name == fname {
+            return true
+          }
+          if si.decl.type_params.length() == 0 || n != si.field_tys.length() {
+            return false
+          }
+          let mut mut_count = 0
+          let mut matched_target = false
+          let mut i = 0
+          while i < n {
+            let f = si.decl.fields[i]
+            if f.is_mut {
+              mut_count = mut_count + 1
+              if f.name == fname && lint_ty_is_generic_cell_payload(si.field_tys[i]) {
+                matched_target = true
+              } else {
+                return false
+              }
+            } else if !lint_ty_is_primitive(si.field_tys[i]) {
+              return false
+            }
+            i = i + 1
+          }
+          mut_count == 1 && matched_target
+        }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn lint_check_rc_cycle_write(
+  ctx : LintDeclCtx,
+  target_name : String,
+  rhs_caps : Array[Int],
+  replace_binding : Bool,
+  sp : Span,
+) -> Unit {
+  match lint_lookup_scope(ctx, target_name) {
+    Some(raw_id) =>
+      if raw_id >= 0 {
+        let canon_id = lint_canonical_local_id(ctx, raw_id)
+        if rhs_caps.length() > 0 &&
+          (lint_int_arr_contains(rhs_caps, raw_id) ||
+            lint_int_arr_contains(rhs_caps, canon_id)) {
+          let cycle_name = ctx.locals[canon_id].name
+          ctx.out.push(
+            diag_new(
+              sp,
+              "L_RC_CLOSURE_CYCLE",
+              "storing a closure that captures local `" +
+              cycle_name +
+              "` back into `" +
+              target_name +
+              "` creates an RC reference cycle that leaks memory",
+              "acyclic closure capture (do not store a closure inside a binding it captures)",
+              "RC closure cycle via `" + cycle_name + "`",
+              "break the cycle by moving shared state into a struct or passing the next step explicitly instead of capturing `" +
+              cycle_name +
+              "`",
+            ),
+          )
+        }
+        if replace_binding {
+          if rhs_caps.length() > 0 {
+            ctx.retained_caps.set(raw_id, rhs_caps)
+          } else {
+            ctx.retained_caps.remove(raw_id)
+          }
+        } else if rhs_caps.length() > 0 {
+          match ctx.retained_caps.get(canon_id) {
+            Some(prev) => ctx.retained_caps.set(canon_id, lint_caps_union(prev, rhs_caps))
+            None => ctx.retained_caps.set(canon_id, rhs_caps)
+          }
+          if raw_id != canon_id {
+            match ctx.retained_caps.get(raw_id) {
+              Some(prev) => ctx.retained_caps.set(raw_id, lint_caps_union(prev, rhs_caps))
+              None => ctx.retained_caps.set(raw_id, rhs_caps)
+            }
+          }
+        }
+      }
+    None => ()
+  }
+}
+
+///|
+fn lint_bind_is_pat_in_scope(ctx : LintDeclCtx, p : Pattern) -> Unit {
+  match p {
+    PWild(_) => ()
+    PIdent(name, sp) =>
+      if name.length() > 0 && name != "_" {
+        let _ = lint_bind_local_id_ex(ctx, name, false, false, true, sp)
+      }
+    PBool(_, _) => ()
+    PInt(_, _) => ()
+    PString(_, _) => ()
+    PChar(_, _) => ()
+    PVariant(_, _, pats, _, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_pat_in_scope(ctx, pats[i])
+        i = i + 1
+      }
+    }
+    PTuple(pats, _) => {
+      let mut i = 0
+      while i < pats.length() {
+        lint_bind_is_pat_in_scope(ctx, pats[i])
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+fn lint_bind_cond_is_in_scope(ctx : LintDeclCtx, e : Expr) -> Unit {
+  match e {
+    EIs(_, pat, _) => lint_bind_is_pat_in_scope(ctx, pat)
+    EBinary(op, lhs, rhs, _) =>
+      if op == "&&" {
+        lint_bind_cond_is_in_scope(ctx, lhs)
+        lint_bind_cond_is_in_scope(ctx, rhs)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Array[Int] {
   lint_push_scope(ctx)
   let mut diverged = false
   let mut reported_unreachable = false
+  let mut tail_caps = LINT_NO_CAPS
   let mut i = 0
   while i < stmts.length() {
     let s = stmts[i]
@@ -2228,13 +2977,17 @@ fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Unit {
         ),
       )
     }
-    lint_walk_stmt(ctx, s)
+    let scaps = lint_walk_stmt(ctx, s)
+    if i + 1 == stmts.length() {
+      tail_caps = scaps
+    }
     if !diverged && lint_stmt_diverges(ctx.tc, s) {
       diverged = true
     }
     i = i + 1
   }
   lint_pop_scope(ctx)
+  tail_caps
 }
 
 ///|
@@ -2280,19 +3033,33 @@ fn lint_expr_ident_name(e : Expr) -> Option[String] {
 }
 
 ///|
-fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Unit {
+fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
   match s {
     SLet(name, is_mut, _, init, sp) => {
-      lint_walk_expr(ctx, init)
-      lint_bind_local(ctx, name, is_mut, true, sp)
+      let alias_src = if !is_mut { lint_immutable_alias_root(ctx, init) } else { -1 }
+      let init_caps = lint_walk_expr(ctx, init)
+      let id = lint_bind_local_id(ctx, name, is_mut, true, sp)
+      if id >= 0 {
+        if init_caps.length() > 0 {
+          ctx.retained_caps.set(id, init_caps)
+        }
+        if alias_src >= 0 {
+          ctx.alias_of.set(id, alias_src)
+        }
+      }
+      LINT_NO_CAPS
     }
     SLetTuple(names, _, init, sp) => {
-      lint_walk_expr(ctx, init)
+      let init_caps = lint_walk_expr(ctx, init)
       let mut i = 0
       while i < names.length() {
-        lint_bind_local(ctx, names[i], false, false, sp)
+        let id = lint_bind_local_id(ctx, names[i], false, false, sp)
+        if id >= 0 && init_caps.length() > 0 {
+          ctx.retained_caps.set(id, init_caps)
+        }
         i = i + 1
       }
+      LINT_NO_CAPS
     }
     SAssign(lhs, rhs, sp) => {
       // Rule 6: L_SELF_ASSIGN on pure EIdent / EField chains.
@@ -2316,46 +3083,80 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Unit {
           }
         None => ()
       }
-      lint_walk_expr(ctx, rhs)
+      let rhs_caps = lint_walk_expr(ctx, rhs)
       match lint_expr_ident_name(lhs) {
-        Some(name) => lint_mark_mut_needed(ctx, name)
-        None => lint_walk_expr(ctx, lhs)
+        Some(name) => {
+          lint_mark_mut_needed(ctx, name)
+          lint_check_rc_cycle_write(ctx, name, rhs_caps, true, sp)
+        }
+        None => {
+          let _ = lint_walk_expr(ctx, lhs)
+          if rhs_caps.length() > 0 {
+            let is_cell_write = match lhs {
+              EIndex(_, _, _) => true
+              EField(base, fname, _) => lint_is_cell_box_struct(ctx, base, fname)
+              _ => false
+            }
+            if is_cell_write {
+              match lint_place_root_ident(lhs) {
+                Some(root_name) =>
+                  lint_check_rc_cycle_write(ctx, root_name, rhs_caps, false, sp)
+                None => ()
+              }
+            }
+          }
+        }
       }
+      LINT_NO_CAPS
     }
     SCompoundAssign(_, lhs, rhs, _) => {
-      lint_walk_expr(ctx, rhs)
+      let _ = lint_walk_expr(ctx, rhs)
       match lint_expr_ident_name(lhs) {
         Some(name) => lint_mark_mut_needed(ctx, name)
-        None => lint_walk_expr(ctx, lhs)
+        None => {
+          let _ = lint_walk_expr(ctx, lhs)
+        }
       }
+      LINT_NO_CAPS
     }
     SGuard(cond, else_b, _) => {
-      lint_walk_expr(ctx, cond)
-      lint_walk_block(ctx, else_b)
+      let _ = lint_walk_expr(ctx, cond)
+      let _ = lint_walk_block(ctx, else_b)
+      lint_bind_cond_is_in_scope(ctx, cond)
+      LINT_NO_CAPS
     }
     SWhile(cond, body, _) => {
-      lint_walk_expr(ctx, cond)
-      lint_walk_block(ctx, body)
+      let _ = lint_walk_expr(ctx, cond)
+      lint_push_scope(ctx)
+      lint_bind_cond_is_in_scope(ctx, cond)
+      let _ = lint_walk_block(ctx, body)
+      lint_pop_scope(ctx)
+      LINT_NO_CAPS
     }
-    SBenchLoop(body, _) => lint_walk_block(ctx, body)
+    SBenchLoop(body, _) => {
+      let _ = lint_walk_block(ctx, body)
+      LINT_NO_CAPS
+    }
     SFor(init_s, cond, step_s, body, _) => {
       lint_push_scope(ctx)
-      lint_walk_stmt(ctx, init_s)
-      lint_walk_expr(ctx, cond)
-      lint_walk_block(ctx, body)
-      lint_walk_stmt(ctx, step_s)
+      let _ = lint_walk_stmt(ctx, init_s)
+      let _ = lint_walk_expr(ctx, cond)
+      let _ = lint_walk_block(ctx, body)
+      let _ = lint_walk_stmt(ctx, step_s)
       lint_pop_scope(ctx)
+      LINT_NO_CAPS
     }
     SForRange(vname, start_e, end_e, _, body, sp) => {
-      lint_walk_expr(ctx, start_e)
-      lint_walk_expr(ctx, end_e)
+      let _ = lint_walk_expr(ctx, start_e)
+      let _ = lint_walk_expr(ctx, end_e)
       lint_push_scope(ctx)
       lint_bind_local(ctx, vname, false, false, sp)
-      lint_walk_block(ctx, body)
+      let _ = lint_walk_block(ctx, body)
       lint_pop_scope(ctx)
+      LINT_NO_CAPS
     }
     SForIn(kname, vname, iter_e, body, sp) => {
-      lint_walk_expr(ctx, iter_e)
+      let _ = lint_walk_expr(ctx, iter_e)
       lint_push_scope(ctx)
       if kname.length() > 0 {
         lint_bind_local(ctx, kname, false, false, sp)
@@ -2363,62 +3164,119 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Unit {
       if vname.length() > 0 {
         lint_bind_local(ctx, vname, false, false, sp)
       }
-      lint_walk_block(ctx, body)
+      let _ = lint_walk_block(ctx, body)
       lint_pop_scope(ctx)
+      LINT_NO_CAPS
     }
-    SReturn(opt_e, _) =>
+    SReturn(opt_e, _) => {
       match opt_e {
-        Some(e) => lint_walk_expr(ctx, e)
+        Some(e) => {
+          let _ = lint_walk_expr(ctx, e)
+        }
         None => ()
       }
-    SBreak(_) => ()
-    SContinue(_) => ()
+      LINT_NO_CAPS
+    }
+    SBreak(_) => LINT_NO_CAPS
+    SContinue(_) => LINT_NO_CAPS
     SDebugAssert(cond, msg, _) => {
-      lint_walk_expr(ctx, cond)
-      lint_walk_expr(ctx, msg)
+      let _ = lint_walk_expr(ctx, cond)
+      let _ = lint_walk_expr(ctx, msg)
+      LINT_NO_CAPS
     }
     SExpr(e, _) => lint_walk_expr(ctx, e)
   }
 }
 
 ///|
+fn lint_walk_exprs_union(ctx : LintDeclCtx, es : Array[Expr]) -> Array[Int] {
+  let mut acc = LINT_NO_CAPS
+  let mut i = 0
+  while i < es.length() {
+    let ec = lint_walk_expr(ctx, es[i])
+    acc = lint_caps_union(acc, ec)
+    i = i + 1
+  }
+  acc
+}
+
+///|
 fn lint_walk_exprs(ctx : LintDeclCtx, es : Array[Expr]) -> Unit {
   let mut i = 0
   while i < es.length() {
-    lint_walk_expr(ctx, es[i])
+    let _ = lint_walk_expr(ctx, es[i])
     i = i + 1
   }
 }
 
 ///|
-fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Unit {
+fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
   match e {
-    EInt(_, _) => ()
-    EInt64(_, _) => ()
-    EUInt(_, _) => ()
-    EUInt64(_, _) => ()
-    EDouble(_, _) => ()
-    EFloat(_, _) => ()
-    EBool(_, _) => ()
-    EByte(_, _) => ()
-    EChar(_, _) => ()
-    EString(_, _) => ()
-    EIdent(name, _) => lint_mark_used(ctx, name)
-    EPath(_, _, _) => ()
-    EDotVariant(_, args, _) => lint_walk_exprs(ctx, args)
-    EUnary(_, inner, _) => lint_walk_expr(ctx, inner)
+    EInt(_, _) => LINT_NO_CAPS
+    EInt64(_, _) => LINT_NO_CAPS
+    EUInt(_, _) => LINT_NO_CAPS
+    EUInt64(_, _) => LINT_NO_CAPS
+    EDouble(_, _) => LINT_NO_CAPS
+    EFloat(_, _) => LINT_NO_CAPS
+    EBool(_, _) => LINT_NO_CAPS
+    EByte(_, _) => LINT_NO_CAPS
+    EChar(_, _) => LINT_NO_CAPS
+    EString(_, _) => LINT_NO_CAPS
+    EIdent(name, _) => {
+      lint_mark_used(ctx, name)
+      match lint_lookup_scope(ctx, name) {
+        Some(id) =>
+          if id >= 0 {
+            let cid = lint_canonical_local_id(ctx, id)
+            if ctx.retained_caps.contains(id) || ctx.retained_caps.contains(cid) {
+              lint_expand_retained_from_ids(ctx, [id], false)
+            } else {
+              LINT_NO_CAPS
+            }
+          } else {
+            LINT_NO_CAPS
+          }
+        None => LINT_NO_CAPS
+      }
+    }
+    EPath(_, _, _) => LINT_NO_CAPS
+    EDotVariant(_, args, _) => lint_walk_exprs_union(ctx, args)
+    EUnary(_, inner, _) => {
+      let _ = lint_walk_expr(ctx, inner)
+      LINT_NO_CAPS
+    }
     EBinary(_, lhs, rhs, _) => {
-      lint_walk_expr(ctx, lhs)
-      lint_walk_expr(ctx, rhs)
+      let _ = lint_walk_expr(ctx, lhs)
+      let _ = lint_walk_expr(ctx, rhs)
+      LINT_NO_CAPS
     }
     ECall(callee, args, _) => {
-      lint_walk_expr(ctx, callee)
-      lint_walk_exprs(ctx, args)
+      let _ = lint_walk_expr(ctx, callee)
+      if lint_is_enum_variant_ctor(ctx, callee) {
+        lint_walk_exprs_union(ctx, args)
+      } else {
+        lint_walk_exprs(ctx, args)
+        LINT_NO_CAPS
+      }
     }
-    EField(obj, _, _) => lint_walk_expr(ctx, obj)
-    EMethodCall(obj, _, args, sp) => {
-      lint_walk_expr(ctx, obj)
-      lint_walk_exprs(ctx, args)
+    EField(obj, _, _) => {
+      let _ = lint_walk_expr(ctx, obj)
+      LINT_NO_CAPS
+    }
+    EMethodCall(obj, mname, args, sp) => {
+      let _ = lint_walk_expr(ctx, obj)
+      let mut arg0_caps = LINT_NO_CAPS
+      let mut arg1_caps = LINT_NO_CAPS
+      let mut ai = 0
+      while ai < args.length() {
+        let ac = lint_walk_expr(ctx, args[ai])
+        if ai == 0 {
+          arg0_caps = ac
+        } else if ai == 1 {
+          arg1_caps = ac
+        }
+        ai = ai + 1
+      }
       let known_mut = tc_mut_recv_contains(ctx.tc, sp)
       if known_mut || ctx.has_target_rules {
         match lint_place_root_ident(obj) {
@@ -2429,87 +3287,136 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Unit {
             }
         }
       }
+      if mname == "push" && args.length() == 1 && arg0_caps.length() > 0 {
+        match lint_expr_ident_name(obj) {
+          Some(root_name) =>
+            lint_check_rc_cycle_write(ctx, root_name, arg0_caps, false, sp)
+          None => ()
+        }
+      } else if mname == "set" && args.length() == 2 && arg1_caps.length() > 0 {
+        match lint_expr_ident_name(obj) {
+          Some(root_name) =>
+            lint_check_rc_cycle_write(ctx, root_name, arg1_caps, false, sp)
+          None => ()
+        }
+      }
+      LINT_NO_CAPS
     }
     EIndex(obj, idx, _) => {
-      lint_walk_expr(ctx, obj)
-      lint_walk_expr(ctx, idx)
+      let _ = lint_walk_expr(ctx, obj)
+      let _ = lint_walk_expr(ctx, idx)
+      LINT_NO_CAPS
     }
-    EArrayLit(es, _) => lint_walk_exprs(ctx, es)
+    EArrayLit(es, _) => lint_walk_exprs_union(ctx, es)
     EStructLit(_, base, fields, _) => {
-      match base {
+      let mut acc = match base {
         Some(be) => lint_walk_expr(ctx, be)
-        None => ()
+        None => LINT_NO_CAPS
       }
       let mut i = 0
       while i < fields.length() {
-        lint_walk_expr(ctx, fields[i].value)
+        let fc = lint_walk_expr(ctx, fields[i].value)
+        acc = lint_caps_union(acc, fc)
         i = i + 1
       }
+      acc
     }
-    ETuple(es, _) => lint_walk_exprs(ctx, es)
+    ETuple(es, _) => lint_walk_exprs_union(ctx, es)
     EBlock(stmts, _) => lint_walk_block(ctx, stmts)
     EIf(cond, then_s, else_opt, _) => {
-      lint_walk_expr(ctx, cond)
-      lint_walk_block(ctx, then_s)
-      match else_opt {
+      let _ = lint_walk_expr(ctx, cond)
+      let pre_map = lint_clone_caps_map(ctx.retained_caps)
+      lint_push_scope(ctx)
+      lint_bind_cond_is_in_scope(ctx, cond)
+      let then_caps = lint_walk_block(ctx, then_s)
+      lint_pop_scope(ctx)
+      let then_map = ctx.retained_caps
+      ctx.retained_caps = lint_clone_caps_map(pre_map)
+      let else_caps = match else_opt {
         Some(ee) => lint_walk_expr(ctx, ee)
-        None => ()
+        None => LINT_NO_CAPS
       }
+      lint_merge_caps_map(ctx.retained_caps, then_map)
+      lint_caps_union(then_caps, else_caps)
     }
     EMatch(scrut, arms, _) => {
-      lint_walk_expr(ctx, scrut)
+      let _ = lint_walk_expr(ctx, scrut)
+      let pre_map = lint_clone_caps_map(ctx.retained_caps)
+      let merged_map = lint_clone_caps_map(pre_map)
+      let mut acc = LINT_NO_CAPS
       let mut i = 0
       while i < arms.length() {
+        ctx.retained_caps = lint_clone_caps_map(pre_map)
         lint_push_scope(ctx)
         lint_bind_match_pat(ctx, arms[i].pat)
         match arms[i].guard_expr {
-          Some(ge) => lint_walk_expr(ctx, ge)
+          Some(ge) => {
+            let _ = lint_walk_expr(ctx, ge)
+          }
           None => ()
         }
-        lint_walk_expr(ctx, arms[i].body)
+        let ac = lint_walk_expr(ctx, arms[i].body)
+        acc = lint_caps_union(acc, ac)
+        lint_merge_caps_map(merged_map, ctx.retained_caps)
         lint_pop_scope(ctx)
         i = i + 1
       }
+      ctx.retained_caps = merged_map
+      acc
     }
     EIs(scrut, pat, _) => {
-      lint_walk_expr(ctx, scrut)
+      let _ = lint_walk_expr(ctx, scrut)
       lint_bind_is_pat(ctx, pat)
+      LINT_NO_CAPS
     }
     EClosure(params, _, body, _) => {
+      let direct = lint_closure_direct_caps(ctx, params, body)
+      let expanded = lint_expand_retained_from_ids(ctx, direct, true)
+      let pre_map = lint_clone_caps_map(ctx.retained_caps)
       lint_push_scope(ctx)
       let mut i = 0
       while i < params.length() {
         match params[i].default_expr {
-          Some(de) => lint_walk_expr(ctx, de)
+          Some(de) => {
+            let _ = lint_walk_expr(ctx, de)
+          }
           None => ()
         }
         lint_bind_exempt(ctx, params[i].name)
         i = i + 1
       }
-      lint_walk_block(ctx, body)
+      let _ = lint_walk_block(ctx, body)
       lint_pop_scope(ctx)
+      ctx.retained_caps = pre_map
+      expanded
     }
     EScope(w, f, _) => {
-      lint_walk_expr(ctx, w)
-      lint_walk_expr(ctx, f)
+      let _ = lint_walk_expr(ctx, w)
+      let _ = lint_walk_expr(ctx, f)
+      LINT_NO_CAPS
     }
     ESpawn(s, f, _) => {
-      lint_walk_expr(ctx, s)
-      lint_walk_expr(ctx, f)
+      let _ = lint_walk_expr(ctx, s)
+      let _ = lint_walk_expr(ctx, f)
+      LINT_NO_CAPS
     }
     EMove(inner, _) => lint_walk_expr(ctx, inner)
     EAs(inner, _, _) => lint_walk_expr(ctx, inner)
     ETry(inner, _) => lint_walk_expr(ctx, inner)
-    EInterp(parts, _) => lint_walk_exprs(ctx, parts)
+    EInterp(parts, _) => {
+      lint_walk_exprs(ctx, parts)
+      LINT_NO_CAPS
+    }
     ENamedArg(_, _, arg_e, _) => lint_walk_expr(ctx, arg_e)
     EMutArg(place, _) => {
-      lint_walk_expr(ctx, place)
+      let _ = lint_walk_expr(ctx, place)
       match lint_place_root_ident(place) {
         Some(root_name) => lint_mark_mut_needed(ctx, root_name)
         None => lint_mark_all_active_mut_needed(ctx)
       }
+      LINT_NO_CAPS
     }
-    EUnit(_) => ()
+    EUnit(_) => LINT_NO_CAPS
   }
 }
 
@@ -2691,19 +3598,23 @@ fn lint_check_fn_decl(
     scopes: [],
     is_bindings: Map([]),
     decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
     out: out,
   }
   lint_push_scope(ctx)
   let mut i = 0
   while i < fd.params.length() {
     match fd.params[i].default_expr {
-      Some(de) => lint_walk_expr(ctx, de)
+      Some(de) => {
+        let _ = lint_walk_expr(ctx, de)
+      }
       None => ()
     }
     lint_bind_exempt(ctx, fd.params[i].name)
     i = i + 1
   }
-  lint_walk_block(ctx, fd.body)
+  let _ = lint_walk_block(ctx, fd.body)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -2732,19 +3643,23 @@ fn lint_check_extern_fn_decl(
     scopes: [],
     is_bindings: Map([]),
     decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
     out: out,
   }
   lint_push_scope(ctx)
   let mut i = 0
   while i < ef.params.length() {
     match ef.params[i].default_expr {
-      Some(de) => lint_walk_expr(ctx, de)
+      Some(de) => {
+        let _ = lint_walk_expr(ctx, de)
+      }
       None => ()
     }
     lint_bind_exempt(ctx, ef.params[i].name)
     i = i + 1
   }
-  lint_walk_block(ctx, ef.body)
+  let _ = lint_walk_block(ctx, ef.body)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -2769,10 +3684,12 @@ fn lint_check_const_decl(
     scopes: [],
     is_bindings: Map([]),
     decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
     out: out,
   }
   lint_push_scope(ctx)
-  lint_walk_expr(ctx, cd.value)
+  let _ = lint_walk_expr(ctx, cd.value)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -2795,9 +3712,11 @@ fn lint_check_test_decl(
     scopes: [],
     is_bindings: Map([]),
     decl_idents: idents,
+    retained_caps: Map([]),
+    alias_of: Map([]),
     out: out,
   }
-  lint_walk_block(ctx, td.body)
+  let _ = lint_walk_block(ctx, td.body)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
 
@@ -2849,7 +3768,7 @@ fn lint_check_file_lengths_list(
 // =============================================================================
 
 ///|
-/// Runs all 7 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
+/// Runs all 8 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
 /// `raw_sources` maps each file path to its original on-disk source (without any
 /// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
 /// for any additional `.pion` files in the same package (e.g. inactive `[targets]`

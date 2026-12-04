@@ -972,6 +972,58 @@ finally:
     os.close(lock_fd)
 PYEOF
 
+# 11b. L_RC_CLOSURE_CYCLE: reports exact cycle on multiline push & Ref cell, 0 false positives on shadowing,
+#      and --fix leaves the file untouched (no machine edit).
+RC_DIR="$TMP_DIR/rc_cycle_pkg"
+mkdir -p "$RC_DIR/src"
+cat > "$RC_DIR/pion.toml" <<'EOF'
+[package]
+name = "rc_cycle_pkg"
+version = "0.1.0"
+EOF
+cat > "$RC_DIR/src/lib.pion" <<'EOF'
+struct Cell[T] {
+  mut v : T
+}
+
+pub fn leaky_and_clean() -> Int {
+  let step : Array[() -> Unit] = []
+  step.push(
+    fn() -> Unit {
+      let _ = step.length()
+    },
+  )
+  let c = Cell::{ v: fn() -> Unit { () } }
+  c.v = fn() -> Unit { (c.v)() }
+  let clean : Array[() -> Unit] = []
+  clean.push(fn() -> Unit {
+    let clean = [1]
+    let _ = clean.length()
+  })
+  step.length() + clean.length()
+}
+EOF
+RC_HASH_BEFORE="$(file_sha256 "$RC_DIR/src/lib.pion")"
+set +e
+RC_LINT_OUT="$("$PIONC" lint --json "$RC_DIR")"
+RC_LINT_RC=$?
+RC_FIX_OUT="$("$PIONC" lint --fix --json "$RC_DIR")"
+RC_FIX_RC=$?
+set -e
+[ "$RC_LINT_RC" -eq 1 ] || { echo "FAIL: expected rc=1 for L_RC_CLOSURE_CYCLE, got $RC_LINT_RC: $RC_LINT_OUT" >&2; exit 1; }
+[ "$RC_FIX_RC" -eq 1 ] || { echo "FAIL: expected --fix rc=1 with remaining L_RC_CLOSURE_CYCLE, got $RC_FIX_RC: $RC_FIX_OUT" >&2; exit 1; }
+RC_HASH_AFTER="$(file_sha256 "$RC_DIR/src/lib.pion")"
+[ "$RC_HASH_BEFORE" = "$RC_HASH_AFTER" ] || { echo "FAIL: --fix must not modify file for non-fixable L_RC_CLOSURE_CYCLE!" >&2; exit 1; }
+python3 - "$RC_LINT_OUT" "$RC_FIX_OUT" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+f = json.loads(sys.argv[2])
+rc_diags = [x for x in d["diagnostics"] if x["code"] == "L_RC_CLOSURE_CYCLE"]
+assert len(rc_diags) == 2, f"expected exactly 2 L_RC_CLOSURE_CYCLE diagnostics, got: {d}"
+assert all(len(x.get("edits", [])) == 0 for x in rc_diags), f"unexpected edits on L_RC_CLOSURE_CYCLE: {rc_diags}"
+assert f["fixed"] == 0 and f["files"] == [], f"expected 0 --fix writes, got: {f}"
+PYEOF
+
 # 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly
 #     including all `compiler/src/core/*.pion` (including `lint*_test.pion`).
 for EX in examples/text_stats examples/http_loopback; do
