@@ -145,12 +145,12 @@ for VER in $TLS_VERSIONS; do
   fi
 done
 # Regression test: std/tls and std/http must not transitively pull in std/json.
-# Previously, depending on std/tls (or std/http) alongside an external package
-# named `json` (e.g. pion-packages/json) loaded two distinct `json` packages
-# into the graph, causing pionc to annotate `json::` type-mismatch diagnostics
-# with "package `json` is loaded from multiple sources".
+# Verify directly via PION_CAS_TRACE on standalone consumers of std/tls and std/http
+# (no `json` package compiled/loaded in the dependency graph), and confirm that
+# depending on std/tls or std/http alongside an external `json` package checks
+# cleanly without any split-identity diagnostic note.
 COEX="$TMP/coexist"
-mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http"
+mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http" "$COEX/app_tls_only" "$COEX/app_http_only" "$COEX/cas"
 TLS_DIR="$(CDPATH= cd -- "$HERE/.." && pwd)"
 HTTP_DIR="$(CDPATH= cd -- "$HERE/../../http" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then
@@ -160,6 +160,47 @@ else
   TLS_TOML_PATH="$TLS_DIR"
   HTTP_TOML_PATH="$HTTP_DIR"
 fi
+cat > "$COEX/app_tls_only/pion.toml" <<COEXEOF
+[package]
+name = "tls_no_json_probe"
+version = "0.1.0"
+
+[dependencies]
+tls = { path = "$TLS_TOML_PATH" }
+COEXEOF
+cat > "$COEX/app_tls_only/main.pion" <<'COEXEOF'
+import "tls"
+
+fn main() -> Unit {
+  let _ = tls::tls_version()
+}
+COEXEOF
+cat > "$COEX/app_http_only/pion.toml" <<COEXEOF
+[package]
+name = "http_no_json_probe"
+version = "0.1.0"
+
+[dependencies]
+http = { path = "$HTTP_TOML_PATH" }
+COEXEOF
+cat > "$COEX/app_http_only/main.pion" <<'COEXEOF'
+import "http"
+
+fn main() -> Unit {
+  let _ = http::err_json(400, "x")
+}
+COEXEOF
+for PKG in "$COEX/app_tls_only" "$COEX/app_http_only"; do
+  TRACE="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$COEX/cas" "$PIONC" build -o "$COEX/out_bin" "$PKG" 2>&1)"
+  if ! printf '%s' "$TRACE" | grep -q 'pkg=http '; then
+    echo "FAIL: expected PION_CAS_TRACE to report pkg=http for $PKG: $TRACE" >&2
+    exit 1
+  fi
+  if printf '%s' "$TRACE" | grep -q 'pkg=json '; then
+    echo "FAIL: unexpected transitive std/json in dependency graph of $PKG: $TRACE" >&2
+    exit 1
+  fi
+done
 cat > "$COEX/ext_json/pion.toml" <<'COEXEOF'
 [package]
 name = "json"
