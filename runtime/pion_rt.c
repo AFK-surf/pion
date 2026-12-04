@@ -197,10 +197,6 @@ PION_MINSIZE void pion_panic(const char *msg, const char *file, int32_t line) {
  * libpionrt.a's size (and bytes) depend on where the tree is checked out. */
 #define PION_RT_FILE "pion_rt.c"
 static inline const char *pion_error_message(unsigned offset);
-static _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
-    pion_panic("out of memory", PION_RT_FILE, __LINE__);
-}
-
 static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
     pion_panic(pion_error_message(offset), PION_RT_FILE, __LINE__);
 }
@@ -213,6 +209,7 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
 #define PION_SPAWN_FAILURE "pthread_create failed (8 MiB stack)"
 #endif
 #define PION_ERROR_MESSAGES(X) \
+    X(oom, "out of memory") \
     X(freeze_owner, "pion_rc_freeze called from non-owning thread") \
     X(length, "container length exceeds maximum") \
     X(str_index, "string index out of bounds") \
@@ -247,6 +244,10 @@ static inline const char *pion_error_message(unsigned offset) {
 #undef PION_ERROR_MESSAGES
 #undef PION_SPAWN_FAILURE
 #define PION_FAIL(key) pion_die(offsetof(struct PionErrors, key))
+
+static _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
+    PION_FAIL(oom);
+}
 
 PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
     fprintf(stderr, "pion panic: index %" PRId64 " out of bounds (len %" PRId64 ")\n", idx, len);
@@ -376,7 +377,7 @@ static const uint8_t pion_slab_cls_lut[33] = {
     11, 11, 11, 11, 11, 11, 11, 11
 };
 
-static PION_SIZE_SHARED uint32_t pion_slab_cls_for(size_t total) {
+static inline PION_HOT uint32_t pion_slab_cls_for(size_t total) {
     if (__builtin_expect(total <= 256u, 1)) {
         return pion_slab_cls_lut[(total + 7u) >> 3];
     }
@@ -830,7 +831,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
 }
 
 #if PION_USE_SLAB && !defined(__APPLE__)
-static PION_NOINLINE void *pion_alloc_mt_slab(
+static PION_NOINLINE PION_HOT void *pion_alloc_mt_slab(
     uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn) {
     PionThreadTLS *tls = PION_TLS_HOT();
     PionSlabTLS *s = tls->slab;
@@ -870,7 +871,7 @@ static PION_NOINLINE void *pion_alloc_mt_slab(
 }
 #endif
 
-static inline void *pion_alloc_raw_fast(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn) {
+static inline PION_HOT void *pion_alloc_raw_fast(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn) {
 #if PION_USE_SLAB
     if (__builtin_expect(payload_size <= PION_SLAB_MAX_PAYLOAD, 1)) {
 #if defined(__APPLE__)
@@ -1006,7 +1007,7 @@ static struct {
     uint64_t hash;
 } g_map_hint;
 
-static PION_NOINLINE void pion_destroy(PionHeader *hdr, void *obj) {
+static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     if (__builtin_expect(!mt && obj == g_map_hint.key, 0)) {
         g_map_hint.map = NULL;
@@ -1263,10 +1264,28 @@ PION_MINSIZE void pion_once_call(uint32_t *guard, void (*init_fn)(void)) {
     }
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, void (*fn)(void *));
-#define pion_arr_foreach_obj(a, fn) pion_arr_foreach_obj_from((a), 0, (fn))
+enum {
+    PION_RC_OP_DEC = 0,
+    PION_RC_OP_INC = 1,
+    PION_RC_OP_FREEZE = 2,
+    PION_RC_OP_IMM = 3
+};
 
-static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*fn)(void *)) {
+/* Resolve the global RC entrypoint once per container traversal so callers pass
+ * a small integer op instead of materializing per-callsite PIC GOT relocations,
+ * while keeping the inner traversal loops identical to direct fn pointers. */
+static PION_NOINLINE PION_MINSIZE PionDropFn pion_rc_op_fn(int op) {
+    if (op == PION_RC_OP_DEC) return pion_rc_dec;
+    if (op == PION_RC_OP_INC) return pion_rc_inc;
+    if (op == PION_RC_OP_FREEZE) return pion_rc_freeze;
+    return pion_rc_immortalize;
+}
+
+static PION_NOINLINE PION_MINSIZE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, int op);
+#define pion_arr_foreach_obj(a, op) pion_arr_foreach_obj_from((a), 0, (op))
+
+static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, int op) {
+    PionDropFn fn = pion_rc_op_fn(op);
     for (int64_t i = 0; i < m->cap; i++) {
         if (m->entries[i].state == 1) {
             if (!m->key_is_int) fn(m->entries[i].key);
@@ -1275,13 +1294,13 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, void (*f
     }
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_slots_foreach(void *base, uint64_t mask, PionDropFn fn) {
+static PION_NOINLINE PION_MINSIZE void pion_slots_freeze(void *base, uint64_t mask) {
     void **slots = (void **)base;
     while (mask) {
         unsigned idx = (unsigned)__builtin_ctzll(mask);
         mask &= mask - 1u;
         void *child = slots[idx];
-        if (child) fn(child);
+        if (child) pion_rc_freeze(child);
     }
 }
 
@@ -1305,11 +1324,11 @@ static PION_NOINLINE PION_MINSIZE void pion_freeze_children(
     int ci = immortal;
     for (;;) {
         if (ch->type_tag == PION_TAG_MAP) {
-            pion_map_foreach_obj((PionMap *)cur, ci ? pion_rc_immortalize : pion_rc_freeze);
+            pion_map_foreach_obj((PionMap *)cur, ci ? PION_RC_OP_IMM : PION_RC_OP_FREEZE);
         } else if (ch->type_tag == PION_TAG_ARRAY) {
-            pion_arr_foreach_obj((PionArray *)cur, ci ? pion_rc_immortalize : pion_rc_freeze);
+            pion_arr_foreach_obj((PionArray *)cur, ci ? PION_RC_OP_IMM : PION_RC_OP_FREEZE);
         } else if ((cf & PION_FLAG_DROP_MASK) && ch->drop_fn) {
-            pion_slots_foreach(cur, (uint64_t)(uintptr_t)ch->drop_fn, pion_rc_freeze);
+            pion_slots_freeze(cur, (uint64_t)(uintptr_t)ch->drop_fn);
         } else if ((cf & PION_FLAG_DROP_OPS) && ch->drop_fn) {
             PionDropFn fz = ((const PionTypeOps *)(const void *)ch->drop_fn)->freeze;
             if (fz) fz(cur);
@@ -2266,8 +2285,9 @@ static inline size_t pion_arr_stride(const PionArray *a) {
     return a->elem_stride ? (size_t)a->elem_stride : sizeof(int64_t);
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, void (*fn)(void *)) {
+static PION_NOINLINE PION_MINSIZE void pion_arr_foreach_obj_from(PionArray *a, int64_t start, int op) {
     if (!a->elem_is_obj || start >= a->len) return;
+    PionDropFn fn = pion_rc_op_fn(op);
     size_t words = a->elem_stride > 8 ? ((size_t)a->elem_stride >> 3) : 1;
     uint32_t mask = (uint32_t)a->elem_is_obj;
     int64_t *slot = a->data + (size_t)start * words;
@@ -2317,7 +2337,7 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_drop_mt(PionArray *a) {
 }
 #endif
 
-static void pion_arr_drop(void *payload) {
+static PION_HOT void pion_arr_drop(void *payload) {
     PionArray *a = (PionArray *)payload;
 #if !defined(PION_PROF)
     if (a->elem_is_obj == 1 && a->elem_stride <= 8 && a->len > 0) {
@@ -2398,7 +2418,7 @@ static void pion_arr_drop(void *payload) {
     } else
 #endif
     {
-        pion_arr_foreach_obj(a, pion_rc_dec);
+        pion_arr_foreach_obj(a, PION_RC_OP_DEC);
     }
     if (a->data) {
         pion_slab_raw_free(a->data, (size_t)a->cap * pion_arr_stride(a),
@@ -2581,9 +2601,9 @@ PION_MINSIZE void pion_arr_extend(void *dst_ptr, void *src_ptr) {
     memcpy((char *)dst->data + (size_t)dlen * stride, src->data, (size_t)slen * stride);
     dst->len = nlen;
     if (dst->elem_is_obj) {
-        pion_arr_foreach_obj_from(dst, dlen, pion_rc_inc);
+        pion_arr_foreach_obj_from(dst, dlen, PION_RC_OP_INC);
         if (pion_hdr(dst)->owner_tid == 0) {
-            pion_arr_foreach_obj_from(dst, dlen, pion_rc_freeze);
+            pion_arr_foreach_obj_from(dst, dlen, PION_RC_OP_FREEZE);
         }
     }
 }
@@ -2593,7 +2613,7 @@ PION_MINSIZE void pion_arr_truncate(void *a_ptr, int64_t new_len) {
     if (!a) return;
     if (new_len < 0) new_len = 0;
     if (new_len >= a->len) return;
-    pion_arr_foreach_obj_from(a, new_len, pion_rc_dec);
+    pion_arr_foreach_obj_from(a, new_len, PION_RC_OP_DEC);
     a->len = new_len;
 }
 
@@ -2827,7 +2847,7 @@ PION_MINSIZE static void pion_map_drop(void *payload) {
     PionMap *m = (PionMap *)payload;
     pion_map_hint_invalidate(m);
     if (m->entries) {
-        pion_map_foreach_obj(m, pion_rc_dec);
+        pion_map_foreach_obj(m, PION_RC_OP_DEC);
         pion_slab_raw_free(m->entries, (size_t)m->cap * sizeof(PionMapEntry),
                            (pion_hdr(m)->flags & PION_FLAG_FROZEN) != 0);
         m->entries = NULL;
@@ -3010,7 +3030,7 @@ PION_MINSIZE void pion_map_clear(void *m_ptr) {
     PionMap *m = (PionMap *)m_ptr;
     if (!m || m->len == 0 || !m->entries) return;
     pion_map_hint_invalidate(m);
-    pion_map_foreach_obj(m, pion_rc_dec);
+    pion_map_foreach_obj(m, PION_RC_OP_DEC);
     memset(m->entries, 0, (size_t)m->cap * sizeof(PionMapEntry));
     m->len = 0;
 }
@@ -3025,7 +3045,7 @@ PION_MINSIZE void *pion_map_copy(void *m_ptr) {
         memcpy(cp->entries, m->entries, bytes);
         cp->cap = m->cap;
         cp->len = m->len;
-        pion_map_foreach_obj(cp, pion_rc_inc);
+        pion_map_foreach_obj(cp, PION_RC_OP_INC);
     }
     return cp;
 }
@@ -3562,26 +3582,27 @@ PION_MINSIZE void *pion_world_args(void *w_ptr) {
     return arr;
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_write_stream(FILE *f, void *s_ptr, int nl) {
+static PION_NOINLINE PION_MINSIZE void pion_write_stream(void *s_ptr, int flags) {
+    FILE *f = (flags & 2) ? stderr : stdout;
     PionString *s = (PionString *)s_ptr;
     if (s && s->len > 0) fwrite(s->data, 1, (size_t)s->len, f);
-    if (nl) fputc('\n', f);
+    if (flags & 1) fputc('\n', f);
     fflush(f);
 }
 
 PION_MINSIZE void pion_world_print(void *w_ptr, void *s_ptr) {
     (void)w_ptr;
-    pion_write_stream(stdout, s_ptr, 0);
+    pion_write_stream(s_ptr, 0);
 }
 
 PION_MINSIZE void pion_world_println(void *w_ptr, void *s_ptr) {
     (void)w_ptr;
-    pion_write_stream(stdout, s_ptr, 1);
+    pion_write_stream(s_ptr, 1);
 }
 
 PION_MINSIZE void pion_world_eprintln(void *w_ptr, void *s_ptr) {
     (void)w_ptr;
-    pion_write_stream(stderr, s_ptr, 1);
+    pion_write_stream(s_ptr, 3);
 }
 
 PION_MINSIZE void *pion_world_read_line(void *w_ptr, int32_t *ok_out) {
@@ -3860,15 +3881,16 @@ PION_IO_FN void *pion_world_fs_read_strict(void *w_ptr, void *path_str, int32_t 
     return pion_read_file_obj(path_str, (as_bytes != 0) | 2, status_out);
 }
 
-static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, const char *mode,
+static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, int append,
                                                 const void *data, int64_t len) {
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
-    wchar_t wmode[4] = {(wchar_t)mode[0], (wchar_t)mode[1], L'N', L'\0'};
+    wchar_t wmode[4] = {append ? L'a' : L'w', L'b', L'N', L'\0'};
     wchar_t *wp = pion_wpath(path_str, wb);
     FILE *f = wp ? _wfopen(wp, wmode) : NULL;
     pion_wfree(wp, wb);
 #else
+    char mode[3] = {append ? 'a' : 'w', 'b', '\0'};
     const char *cpath = pion_path_cstr(path_str);
     FILE *f = cpath ? fopen(cpath, mode) : NULL;
 #endif
@@ -3880,7 +3902,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, cons
 PION_IO_FN int32_t pion_world_fs_write(void *w_ptr, void *path_str, void *content_str) {
     (void)w_ptr;
     PionString *c = (PionString *)content_str;
-    return c ? pion_write_file_raw(path_str, "wb", c->data, c->len) : 0;
+    return c ? pion_write_file_raw(path_str, 0, c->data, c->len) : 0;
 }
 
 PION_IO_FN void *pion_world_fs_read_bytes(void *w_ptr, void *path_str, int32_t *ok_out) {
@@ -3891,13 +3913,13 @@ PION_IO_FN void *pion_world_fs_read_bytes(void *w_ptr, void *path_str, int32_t *
 PION_IO_FN int32_t pion_world_fs_write_bytes(void *w_ptr, void *path_str, void *bytes_obj) {
     (void)w_ptr;
     PionBytes *b = (PionBytes *)bytes_obj;
-    return b ? pion_write_file_raw(path_str, "wb", b->data, b->len) : 0;
+    return b ? pion_write_file_raw(path_str, 0, b->data, b->len) : 0;
 }
 
 PION_IO_FN int32_t pion_world_fs_append(void *w_ptr, void *path_str, void *content_str) {
     (void)w_ptr;
     PionString *c = (PionString *)content_str;
-    return c ? pion_write_file_raw(path_str, "ab", c->data, c->len) : 0;
+    return c ? pion_write_file_raw(path_str, 1, c->data, c->len) : 0;
 }
 
 #ifdef _WIN32
@@ -4207,6 +4229,13 @@ PION_IO_FN void *pion_world_fs_lstat(void *w_ptr, void *path_str, int32_t *ok_ou
     char buf[128];
     int n = -1;
     int err = EINVAL;
+    struct PionLstatKinds {
+        char file[5];
+        char dir[4];
+        char link[5];
+        char other[6];
+    };
+    static const struct PionLstatKinds kinds = {"file", "dir", "link", "other"};
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
@@ -4215,9 +4244,10 @@ PION_IO_FN void *pion_world_fs_lstat(void *w_ptr, void *path_str, int32_t *ok_ou
         BOOL got = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
         pion_wfree(wp, wb);
         if (got) {
-            const char *kind = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? "link"
-                             : (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? "dir"
-                             : "file";
+            size_t koff = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? offsetof(struct PionLstatKinds, link)
+                        : (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? offsetof(struct PionLstatKinds, dir)
+                        : offsetof(struct PionLstatKinds, file);
+            const char *kind = (const char *)&kinds + koff;
             int64_t fsz = ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow;
             n = snprintf(buf, sizeof(buf), "%s|%lld|0|%lld|0",
                          kind, (long long)fsz, (long long)pion_win_filetime_to_ms(fad.ftLastWriteTime));
@@ -4230,10 +4260,11 @@ PION_IO_FN void *pion_world_fs_lstat(void *w_ptr, void *path_str, int32_t *ok_ou
     struct stat st;
     if (cpath) {
         if (lstat(cpath, &st) == 0) {
-            const char *kind = S_ISREG(st.st_mode) ? "file"
-                             : S_ISDIR(st.st_mode) ? "dir"
-                             : S_ISLNK(st.st_mode) ? "link"
-                             : "other";
+            size_t koff = S_ISREG(st.st_mode) ? offsetof(struct PionLstatKinds, file)
+                        : S_ISDIR(st.st_mode) ? offsetof(struct PionLstatKinds, dir)
+                        : S_ISLNK(st.st_mode) ? offsetof(struct PionLstatKinds, link)
+                        : offsetof(struct PionLstatKinds, other);
+            const char *kind = (const char *)&kinds + koff;
             n = snprintf(buf, sizeof(buf), "%s|%lld|%d|%lld|%lld",
                          kind, (long long)st.st_size, (st.st_mode & 0111) != 0,
                          (long long)pion_stat_mtime_ms(&st), (long long)st.st_dev);
@@ -4927,7 +4958,7 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_capture_obj(void *argv_arr, int 
     size_t len = 0;
     char *buf = pion_exec_capture_raw(argv_arr, as_bytes, &len, exit_code_out);
     void *out = as_bytes ? pion_bytes_from_ptr(buf, (int64_t)len)
-                         : pion_str_from_cstr(buf ? buf : "", (int64_t)len);
+                         : (buf ? pion_str_from_cstr(buf, (int64_t)len) : pion_empty_str());
     PION_RT_FREE(buf);
     return out;
 }
@@ -5122,12 +5153,20 @@ PION_IO_FN static int pion_parse_ipv4_addr(void *host_str, int32_t port, int all
     addr->sin_port = htons((uint16_t)port);
     PionString *h = (PionString *)host_str;
     const char *hs = (h && h->len > 0) ? h->data : "";
-    if (allow_any && (hs[0] == '\0' || strcmp(hs, "0.0.0.0") == 0)) {
+    struct PionIpv4Specials {
+        char any[8];
+        char local[10];
+    };
+    static const struct PionIpv4Specials specials = {"0.0.0.0", "localhost"};
+    if (allow_any && (hs[0] == '\0' || strcmp(hs, specials.any) == 0)) {
         addr->sin_addr.s_addr = htonl(INADDR_ANY);
         return 1;
     }
     if (hs[0] == '\0') return 0;
-    if (strcmp(hs, "localhost") == 0) hs = "127.0.0.1";
+    if (strcmp(hs, specials.local) == 0) {
+        addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return 1;
+    }
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
@@ -5548,12 +5587,20 @@ static PION_NOINLINE PION_IO_FN int pion_parse_ipv4_addr(void *host_str, int32_t
     addr->sin_port = htons((uint16_t)port);
     PionString *h = (PionString *)host_str;
     const char *hs = (h && h->len > 0) ? h->data : "";
-    if (allow_any && (hs[0] == '\0' || strcmp(hs, "0.0.0.0") == 0)) {
+    struct PionIpv4Specials {
+        char any[8];
+        char local[10];
+    };
+    static const struct PionIpv4Specials specials = {"0.0.0.0", "localhost"};
+    if (allow_any && (hs[0] == '\0' || strcmp(hs, specials.any) == 0)) {
         addr->sin_addr.s_addr = htonl(INADDR_ANY);
         return 1;
     }
     if (hs[0] == '\0') return 0;
-    if (strcmp(hs, "localhost") == 0) hs = "127.0.0.1";
+    if (strcmp(hs, specials.local) == 0) {
+        addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return 1;
+    }
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
