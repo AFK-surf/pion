@@ -3929,7 +3929,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, int 
     FILE *f = wp ? _wfopen(wp, wmode) : NULL;
     pion_wfree(wp, wb);
 #else
-    char mode[3] = {append ? 'a' : 'w', 'b', '\0'};
+    char mode[4] = {append ? 'a' : 'w', 'b', 'e', '\0'};
     const char *cpath = pion_path_cstr(path_str);
     FILE *f = cpath ? fopen(cpath, mode) : NULL;
 #endif
@@ -4560,7 +4560,7 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     return pion_str_from_cstr("fs_mmap_ro failed", 17);
 #else
     const char *cpath = pion_path_cstr(path_str);
-    int fd = cpath ? open(cpath, O_RDONLY) : -1;
+    int fd = cpath ? open(cpath, O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0) goto fail;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); goto fail; }
@@ -4647,7 +4647,7 @@ PION_IO_FN int32_t pion_fs_write_atomic_bytes(void *path_str, void *bytes_obj) {
     return ok;
 #else
     snprintf(tmp, tcap, "%s.piontmp.%ld.%llu", cpath, (long)getpid(), (unsigned long long)seq);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) { PION_RT_FREE(tmp); return 0; }
     int ok = 1;
     int64_t off = 0;
@@ -4732,16 +4732,21 @@ PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr) {
  * across pipe/spawn setup, never across read()/wait. */
 #ifdef _WIN32
 static SRWLOCK g_pion_spawn_lock = SRWLOCK_INIT;
-#elif !PION_NO_SPAWN
-#ifdef __linux__
-int pipe2(int fds[2], int flags); /* glibc declares it only under _GNU_SOURCE */
-#define PION_SPAWN_LOCK() ((void)0)
-#define PION_SPAWN_UNLOCK() ((void)0)
 #else
+#if !PION_NO_SPAWN && !defined(__linux__)
 static pthread_mutex_t g_pion_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 #define PION_SPAWN_LOCK() ((void)pthread_mutex_lock(&g_pion_spawn_mu))
 #define PION_SPAWN_UNLOCK() ((void)pthread_mutex_unlock(&g_pion_spawn_mu))
+#else
+#define PION_SPAWN_LOCK() ((void)0)
+#define PION_SPAWN_UNLOCK() ((void)0)
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+/* glibc declares pipe2/accept4 only under _GNU_SOURCE */
+int pipe2(int fds[2], int flags);
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
+#endif
+#if !PION_NO_SPAWN
 
 static PION_NOINLINE PION_IO_FN char **pion_posix_build_argv(PionArray *arr) {
     if (!arr || arr->len <= 0) return NULL;
@@ -4764,6 +4769,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_posix_wait_pid(pid_t pid) {
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
 }
+#endif
 #endif
 
 #ifdef _WIN32
@@ -5670,7 +5676,14 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
     if (port < (mode == 2 ? 1 : 0) || port > 65535) return -1;
     struct sockaddr_in addr;
     if (!pion_parse_ipv4_addr(host_str, port, mode != 2, &addr)) return -1;
+#ifdef SOCK_CLOEXEC
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    PION_SPAWN_LOCK();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    PION_SPAWN_UNLOCK();
+#endif
     if (fd < 0) return -1;
     int ok;
     if (mode == 2) {
@@ -5721,8 +5734,15 @@ PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
     if (listen_fd < 0) return -1;
     int cfd;
     do {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+#else
         cfd = accept(listen_fd, NULL, NULL);
+#endif
     } while (cfd < 0 && errno == EINTR);
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC))
+    if (cfd >= 0) (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#endif
     return cfd >= 0 ? (int32_t)cfd : -1;
 }
 
@@ -5802,7 +5822,6 @@ static PION_NOINLINE PION_IO_FN int pion_sock_setup_nb(int fd, int nodelay) {
 #ifdef SO_NOSIGPIPE
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
 #endif
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     return pion_fd_set_nonblock(fd, 1);
 }
 
@@ -5859,8 +5878,8 @@ PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, in
 PION_IO_FN int32_t pion_poll_create(void *w_ptr) {
     (void)w_ptr;
 #if defined(__APPLE__)
+    /* macOS kqueue() creates the descriptor with FD_CLOEXEC | FD_CLOFORK set. */
     int pfd = kqueue();
-    if (pfd >= 0) (void)fcntl(pfd, F_SETFD, FD_CLOEXEC);
     return pfd >= 0 ? (int32_t)pfd : -1;
 #elif defined(__linux__)
     int pfd = epoll_create1(EPOLL_CLOEXEC);
@@ -5992,7 +6011,14 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
     /* macOS kqueue registers both EVFILT_READ and EVFILT_WRITE in pion_poll_ctl;
      * AF_UNIX socketpair accepts both filters (unlike a pipe read end). */
     int fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0) return -1;
+    PION_SPAWN_LOCK();
+    int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    if (rc == 0) {
+        (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    }
+    PION_SPAWN_UNLOCK();
+    if (rc < 0) return -1;
     for (int i = 0; i < 2; i++) {
         if (!pion_sock_setup_nb(fds[i], 0)) {
             close(fds[0]);
