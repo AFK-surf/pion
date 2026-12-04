@@ -5185,6 +5185,33 @@ static inline SOCKET pion_to_sock(int32_t fd) {
     return (SOCKET)(uintptr_t)(uint32_t)fd;
 }
 
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
+
+PION_IO_FN static SOCKET pion_win_socket_noinherit(int proto) {
+    SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, proto, NULL, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET) {
+        s = socket(AF_INET, SOCK_STREAM, proto);
+        if (s != INVALID_SOCKET) {
+            (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+    return s;
+}
+
+PION_IO_FN static SOCKET pion_win_accept_noinherit(SOCKET lfd) {
+    SOCKET cfd;
+    do {
+        cfd = accept(lfd, NULL, NULL);
+    } while (cfd == INVALID_SOCKET && WSAGetLastError() == WSAEINTR);
+    if (cfd != INVALID_SOCKET) {
+        (void)SetHandleInformation((HANDLE)cfd, HANDLE_FLAG_INHERIT, 0);
+    }
+    return cfd;
+}
+
 PION_IO_FN static int pion_parse_ipv4_addr(void *host_str, int32_t port, int allow_any,
                                              struct sockaddr_in *addr) {
     memset(addr, 0, sizeof(*addr));
@@ -5215,7 +5242,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
     if (port < (mode == 2 ? 1 : 0) || port > 65535) return -1;
     struct sockaddr_in addr;
     if (!pion_parse_ipv4_addr(host_str, port, mode != 2, &addr)) return -1;
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    SOCKET s = pion_win_socket_noinherit(0);
     if (s == INVALID_SOCKET) return -1;
     int ok;
     if (mode == 2) {
@@ -5263,10 +5290,7 @@ PION_IO_FN int32_t pion_tcp_local_port(void *w_ptr, int32_t fd) {
 PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
     (void)w_ptr;
     if (listen_fd < 0) return -1;
-    SOCKET cfd;
-    do {
-        cfd = accept(pion_to_sock(listen_fd), NULL, NULL);
-    } while (cfd == INVALID_SOCKET && WSAGetLastError() == WSAEINTR);
+    SOCKET cfd = pion_win_accept_noinherit(pion_to_sock(listen_fd));
     return cfd != INVALID_SOCKET ? (int32_t)cfd : -1;
 }
 
@@ -5339,10 +5363,7 @@ PION_IO_FN int32_t pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable
 PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
     (void)w_ptr;
     if (listen_fd < 0) return -1;
-    SOCKET cfd;
-    do {
-        cfd = accept(pion_to_sock(listen_fd), NULL, NULL);
-    } while (cfd == INVALID_SOCKET && WSAGetLastError() == WSAEINTR);
+    SOCKET cfd = pion_win_accept_noinherit(pion_to_sock(listen_fd));
     if (cfd == INVALID_SOCKET) {
         int e = WSAGetLastError();
         return (e == WSAEWOULDBLOCK || e == WSAECONNRESET) ? PION_IO_AGAIN : -1;
@@ -5516,7 +5537,7 @@ PION_IO_FN void pion_poll_close(void *w_ptr, int32_t pfd) {
 PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
     (void)w_ptr;
     pion_net_init();
-    SOCKET lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET lfd = pion_win_socket_noinherit(IPPROTO_TCP);
     if (lfd == INVALID_SOCKET) return -1;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -5530,13 +5551,13 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
         closesocket(lfd);
         return -1;
     }
-    SOCKET wfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET wfd = pion_win_socket_noinherit(IPPROTO_TCP);
     if (wfd == INVALID_SOCKET || connect(wfd, (struct sockaddr *)&addr, slen) != 0) {
         if (wfd != INVALID_SOCKET) closesocket(wfd);
         closesocket(lfd);
         return -1;
     }
-    SOCKET rfd = accept(lfd, NULL, NULL);
+    SOCKET rfd = pion_win_accept_noinherit(lfd);
     closesocket(lfd);
     struct sockaddr_in wlocal, rpeer;
     int wlen = (int)sizeof(wlocal), rlen = (int)sizeof(rpeer);
