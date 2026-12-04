@@ -452,27 +452,51 @@ fn raw_tok_to_kind(tag : TokTag, val_str : String) -> TokenKind {
 }
 
 ///|
-/// Cold-path exact raw literal recovery for parse diagnostics on string /
-/// interpolated-string tokens without storing duplicate raw slices during lexing.
-fn raw_slice_str_lit_at(
+/// Cold-path exact raw literal recovery starting at byte offset `start` in
+/// `source` without storing duplicate raw slices during lexing.
+fn raw_slice_lit_from(
   source : String,
-  target_line : Int,
-  target_col : Int,
+  start : Int,
   tag : TokTag,
   val_str : String,
 ) -> String {
   let len = source.length()
-  let mut p = 0
-  let mut cur_line = 1
-  while p < len && cur_line < target_line {
-    if source.code_unit_at(p) == 10 {
-      cur_line = cur_line + 1
-    }
-    p = p + 1
-  }
-  let start = p + target_col - 1
   if start < 0 || start >= len {
-    return "\"" + val_str + "\""
+    return match tag {
+      TCharLit => "'" + val_str + "'"
+      TByteLit => "b'" + val_str + "'"
+      _ => "\"" + val_str + "\""
+    }
+  }
+  // Char literal `'...'` or byte literal `b'...'`
+  match tag {
+    TCharLit | TByteLit => {
+      let mut q = match tag {
+        TByteLit => start + 2
+        _ => start + 1
+      }
+      while q < len {
+        let c = source.code_unit_at(q)
+        if c == 10 {
+          break
+        }
+        if c == 39 {
+          q = q + 1
+          break
+        }
+        if c == 92 && q + 1 < len {
+          if source.code_unit_at(q + 1) == 10 {
+            q = q + 1
+            break
+          }
+          q = q + 2
+        } else {
+          q = q + 1
+        }
+      }
+      return slice_str(source, start, q)
+    }
+    _ => ()
   }
   // Multi-line raw string `#|...`
   if start + 1 < len &&
@@ -535,6 +559,50 @@ fn raw_slice_str_lit_at(
 }
 
 ///|
+fn raw_slice_str_lit_at(
+  source : String,
+  target_line : Int,
+  target_col : Int,
+  tag : TokTag,
+  val_str : String,
+) -> String {
+  let len = source.length()
+  let mut p = 0
+  let mut cur_line = 1
+  while p < len && cur_line < target_line {
+    if source.code_unit_at(p) == 10 {
+      cur_line = cur_line + 1
+    }
+    p = p + 1
+  }
+  raw_slice_lit_from(source, p + target_col - 1, tag, val_str)
+}
+
+///|
+fn raw_tok_display_raw_indexed(
+  source : String,
+  line_starts : Array[Int],
+  tag : TokTag,
+  pos_nl : Int64,
+  val_str : String,
+) -> String {
+  match tag {
+    TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TInvalid =>
+      val_str
+    TCharLit | TByteLit | TStringLit | TInterpStart | TInterpMid | TInterpEnd => {
+      let line = raw_tok_line(pos_nl)
+      let col = raw_tok_col(pos_nl)
+      if line >= 1 && line <= line_starts.length() {
+        raw_slice_lit_from(source, line_starts[line - 1] + col - 1, tag, val_str)
+      } else {
+        raw_slice_str_lit_at(source, line, col, tag, val_str)
+      }
+    }
+    _ => raw_tok_fixed_str(tag)
+  }
+}
+
+///|
 fn raw_tok_display_raw(
   source : String,
   tag : TokTag,
@@ -544,9 +612,7 @@ fn raw_tok_display_raw(
   match tag {
     TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TInvalid =>
       val_str
-    TCharLit => "'" + val_str + "'"
-    TByteLit => "b'" + val_str + "'"
-    TStringLit | TInterpStart | TInterpMid | TInterpEnd =>
+    TCharLit | TByteLit | TStringLit | TInterpStart | TInterpMid | TInterpEnd =>
       raw_slice_str_lit_at(source, raw_tok_line(pos_nl), raw_tok_col(pos_nl), tag, val_str)
     _ => raw_tok_fixed_str(tag)
   }
