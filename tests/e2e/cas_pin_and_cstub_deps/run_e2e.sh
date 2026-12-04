@@ -1921,4 +1921,171 @@ T3_MISS="$(grep -c "testmeta=.* MISS " "$TMP_DIR/p_t3.trace" || true)"
 [ "$T3_HITS" -eq 5 ] && [ "$T3_MISS" -eq 1 ] || fail "Scenario P mid-batch testbin evict expected 5 HIT + 1 MISS (got $T3_HITS HIT, $T3_MISS MISS)"
 echo "(P) wave-batched CAS pin/verify mid-batch concurrent eviction isolation (build + mixed test) -> OK"
 
+# ============================================================================
+# Scenario Q: Multi-level absent `-I` search directories (e.g. cross-arch
+#             `-I/usr/lib/aarch64-linux-gnu/glib-2.0/include` on x86_64) MUST
+#             cache cleanly in CAS while still catching:
+#             - Q1: cold publishes (no `(local: racy_search_dir)`) -> warm HIT
+#                   on both `pionc build` and `pionc test --jobs 2`
+#             - Q2: creating a shadowing header under the formerly absent `-I`
+#                   dir later invalidates the cache via `absent:` shadow check
+#             - Q3: mid-compile creation of ONLY an intermediate directory
+#                   (leaf still absent) triggers `(local: racy_search_dir)`
+#             - Q4: mid-compile creation of the full absent leaf dir triggers
+#                   `(local: racy_search_dir)`
+#             - Q5: mid-compile deletion of an existing `-I` dir triggers
+#                   `(local: racy_search_dir)`
+#             - Q6: mid-compile swap of the nearest existing ancestor (with
+#                   preserved old mtime) triggers `(local: racy_search_dir)`
+# ============================================================================
+WS_Q="$TMP_DIR/ws_q_absent_inc"
+mkdir -p "$WS_Q/pkg/src" "$WS_Q/pkg/csrc" "$WS_Q/fallback_inc" "$WS_Q/anc" "$WS_Q/anc_v2"
+cat > "$WS_Q/fallback_inc/q_hdr.h" <<'EOF'
+#define Q_VAL 101
+EOF
+cat > "$WS_Q/pkg/csrc/q_stub.c" <<'EOF'
+#include <stdint.h>
+#include "q_hdr.h"
+int64_t q_val(void) { return Q_VAL; }
+EOF
+cat > "$WS_Q/pkg/src/main.pion" <<'EOF'
+extern "C" fn q_val() -> Int64
+fn main(world : World) -> Unit { io_println(world, q_val().to_string()) }
+test "q_val_pos" { debug_assert(q_val() > 0L, "q_val_pos") }
+EOF
+cat > "$WS_Q/pkg/pion.toml" <<EOF
+[package]
+name = "q_app"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/q_stub.c"]
+cc_flags = [
+  "-I${WS_Q}/no_such_arch/glib-2.0/include",
+  "-I../rel_missing_a/rel_missing_b/inc",
+  "-I../anc/deep_missing_1/deep_missing_2",
+  "-I../fallback_inc",
+]
+EOF
+
+# Q1: Cold build + warm build + warm test --jobs 2 MUST publish and HIT (no racy_search_dir)
+CAS_Q1="$TMP_DIR/cas_q1"
+mkdir -p "$CAS_Q1"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" build -o "$TMP_DIR/q1_bin1" "$WS_Q/pkg" 2>"$TMP_DIR/q1_b1.trace"
+[ "$("$TMP_DIR/q1_bin1")" = "101" ] || fail "Scenario Q1 cold build expected 101"
+if grep -q "(local:" "$TMP_DIR/q1_b1.trace"; then
+  fail "Scenario Q1 cold build falsely fell back to local on multi-level absent -I: $(cat "$TMP_DIR/q1_b1.trace")"
+fi
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" build -o "$TMP_DIR/q1_bin2" "$WS_Q/pkg" 2>"$TMP_DIR/q1_b2.trace"
+[ "$("$TMP_DIR/q1_bin2")" = "101" ] || fail "Scenario Q1 warm build expected 101"
+grep -q "cstub=.*q_stub\.c HIT key=" "$TMP_DIR/q1_b2.trace" || \
+  fail "Scenario Q1 warm build expected cstub HIT: $(cat "$TMP_DIR/q1_b2.trace")"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" test --jobs 2 --json "$WS_Q/pkg" > "$TMP_DIR/q1_t1.json" 2>"$TMP_DIR/q1_t1.trace"
+grep -q "cstub=.*q_stub\.c HIT key=" "$TMP_DIR/q1_t1.trace" || \
+  fail "Scenario Q1 warm test expected cstub HIT: $(cat "$TMP_DIR/q1_t1.trace")"
+
+# Q2: Later creating the formerly absent -I dir + shadowing header MUST invalidate cache
+mkdir -p "$WS_Q/rel_missing_a/rel_missing_b/inc"
+cat > "$WS_Q/rel_missing_a/rel_missing_b/inc/q_hdr.h" <<'EOF'
+#define Q_VAL 202
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" build -o "$TMP_DIR/q2_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q2.trace"
+[ "$("$TMP_DIR/q2_bin")" = "202" ] || fail "Scenario Q2 shadow header expected 202, got $("$TMP_DIR/q2_bin")"
+grep -q "cstub=.*q_stub\.c SHADOW by=" "$TMP_DIR/q2.trace" || \
+  fail "Scenario Q2 expected SHADOW invalidation: $(cat "$TMP_DIR/q2.trace")"
+rm -rf "$WS_Q/rel_missing_a"
+
+# Wrapper CC for Q3/Q4/Q5/Q6 mid-compile mutations
+Q_MUT_CC="$TMP_DIR/q_mut_cc.sh"
+cat > "$Q_MUT_CC" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+  exec "${REAL_CC_BIN}" --version
+fi
+"${REAL_CC_BIN}" "$@"
+RC=$?
+if [ "$RC" = "0" ]; then
+  case "$*" in
+    *-c*q_stub.c*)
+      case "${Q_MUT_MODE:-}" in
+        mid_dir)
+          mkdir -p "${Q_WS}/rel_missing_a"
+          ;;
+        leaf_dir)
+          mkdir -p "${Q_WS}/rel_missing_a/rel_missing_b/inc"
+          ;;
+        del_dir)
+          rmdir "${Q_WS}/del_me_inc"
+          ;;
+        swap_anc)
+          mv "${Q_WS}/anc" "${Q_WS}/anc_old"
+          mv "${Q_WS}/anc_v2" "${Q_WS}/anc"
+          ;;
+      esac
+      ;;
+  esac
+fi
+exit "$RC"
+EOF
+chmod +x "$Q_MUT_CC"
+
+# Q3: Mid-compile creation of ONLY intermediate dir (leaf still absent) -> racy_search_dir
+CAS_Q3="$TMP_DIR/cas_q3"
+mkdir -p "$CAS_Q3"
+REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=mid_dir CC="$Q_MUT_CC" \
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q3" "$PIONC" build -o "$TMP_DIR/q3_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q3.trace"
+grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q3.trace" || \
+  fail "Scenario Q3 expected (local: racy_search_dir): $(cat "$TMP_DIR/q3.trace")"
+[ "$(find "$CAS_Q3/obj" -maxdepth 1 -name 'cstub_*.o' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || \
+  fail "Scenario Q3 must not publish cstub_*.o"
+rm -rf "$WS_Q/rel_missing_a"
+
+# Q4: Mid-compile creation of full absent leaf dir -> racy_search_dir
+CAS_Q4="$TMP_DIR/cas_q4"
+mkdir -p "$CAS_Q4"
+REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=leaf_dir CC="$Q_MUT_CC" \
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q4" "$PIONC" build -o "$TMP_DIR/q4_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q4.trace"
+grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q4.trace" || \
+  fail "Scenario Q4 expected (local: racy_search_dir): $(cat "$TMP_DIR/q4.trace")"
+[ "$(find "$CAS_Q4/obj" -maxdepth 1 -name 'cstub_*.o' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || \
+  fail "Scenario Q4 must not publish cstub_*.o"
+rm -rf "$WS_Q/rel_missing_a"
+
+# Q5: Mid-compile deletion of an existing -I dir -> racy_search_dir
+mkdir -p "$WS_Q/del_me_inc"
+cat > "$WS_Q/pkg/pion.toml" <<EOF
+[package]
+name = "q_app"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/q_stub.c"]
+cc_flags = [
+  "-I${WS_Q}/no_such_arch/glib-2.0/include",
+  "-I../del_me_inc",
+  "-I../anc/deep_missing_1/deep_missing_2",
+  "-I../fallback_inc",
+]
+EOF
+CAS_Q5="$TMP_DIR/cas_q5"
+mkdir -p "$CAS_Q5"
+REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=del_dir CC="$Q_MUT_CC" \
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q5" "$PIONC" build -o "$TMP_DIR/q5_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q5.trace"
+grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q5.trace" || \
+  fail "Scenario Q5 expected (local: racy_search_dir): $(cat "$TMP_DIR/q5.trace")"
+[ "$(find "$CAS_Q5/obj" -maxdepth 1 -name 'cstub_*.o' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || \
+  fail "Scenario Q5 must not publish cstub_*.o"
+
+# Q6: Mid-compile swap of nearest existing ancestor of a multi-level absent -I dir -> racy_search_dir
+touch -t 202001010000 "$WS_Q/anc" "$WS_Q/anc_v2"
+CAS_Q6="$TMP_DIR/cas_q6"
+mkdir -p "$CAS_Q6"
+REAL_CC_BIN="$REAL_CC_ABS" Q_WS="$WS_Q" Q_MUT_MODE=swap_anc CC="$Q_MUT_CC" \
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q6" "$PIONC" build -o "$TMP_DIR/q6_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q6.trace"
+grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q6.trace" || \
+  fail "Scenario Q6 expected (local: racy_search_dir): $(cat "$TMP_DIR/q6.trace")"
+[ "$(find "$CAS_Q6/obj" -maxdepth 1 -name 'cstub_*.o' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || \
+  fail "Scenario Q6 must not publish cstub_*.o"
+echo "(Q) multi-level absent -I search dirs cache cleanly + shadow/mid-dir/leaf/delete/ancestor-swap fail-closed -> OK"
+
 echo "PASS: cas_pin_and_cstub_deps"
