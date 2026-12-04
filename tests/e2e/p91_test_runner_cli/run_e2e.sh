@@ -2576,6 +2576,7 @@ p_j1_json = subprocess.run([pionc, "test", "--jobs", "1", "--json", ws], capture
 p_j4_json = subprocess.run([pionc, "test", "--jobs", "4", "--json", ws], capture_output=True, text=True, env=env_clean)
 assert p_j1_json.returncode == 1 and p_j4_json.returncode == 1, (p_j1_json.returncode, p_j4_json.returncode)
 assert json.loads(p_j1_json.stdout)["ok"] is False and json.loads(p_j4_json.stdout)["ok"] is False
+assert p_j1_json.stdout == p_j4_json.stdout, (p_j1_json.stdout, p_j4_json.stdout)
 p_j4_txt = subprocess.run([pionc, "test", "--jobs", "4", ws], capture_output=True, text=True, env=env_clean)
 assert p_j4_txt.returncode == 1, p_j4_txt.stdout + p_j4_txt.stderr
 assert "19 passed; 0 failed" in p_j4_txt.stdout, p_j4_txt.stdout

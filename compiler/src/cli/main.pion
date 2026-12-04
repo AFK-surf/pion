@@ -21167,7 +21167,9 @@ fn drv_exec_test_jobs(
   let nb = build_lines.length()
   let mut had_build_err = false
   let mut pooled_run_units = 0
+  let mut pool_ms : Int64 = 0L
   if nb > 0 {
+    let t_pool0 = clock_now_ms(world)
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
     }
@@ -21240,6 +21242,7 @@ fn drv_exec_test_jobs(
     }
     let cursor = AtomicInt::new(0)
     let builds_remaining = AtomicInt::new(nb)
+    let abort_runs = AtomicInt::new(0)
     let err_ch : Channel[String] = Channel::new(nb + 1)
     let first_ch : Channel[String] = Channel::new(nb + 1)
     let run_ch : Channel[String] = Channel::new(total_extra_runs + 1)
@@ -21273,7 +21276,11 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[bi], 9)
             if f.length() < 18 {
-              let _ = err_ch.send(bi.to_string() + "\tmalformed test build spec")
+              let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { bi.to_string() }
+              let _ = err_ch.send(err_idx + "\tmalformed test build spec")
+              if as_json {
+                abort_runs.store(1)
+              }
               if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
                 run_ch.close()
               }
@@ -21309,13 +21316,16 @@ fn drv_exec_test_jobs(
             ) {
               Err(e) => {
                 let _ = err_ch.send(orig_bi + "\t" + e)
+                if as_json {
+                  abort_runs.store(1)
+                }
                 if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
                   run_ch.close()
                 }
               }
               Ok(_) => {
                 if use_unified_pool {
-                  if f[17] != "-" && f[17].length() > 0 {
+                  if (!as_json || abort_runs.load() == 0) && f[17] != "-" && f[17].length() > 0 {
                     let extras = drv_split_char(f[17], 30)
                     let mut exi = 0
                     while exi < extras.length() {
@@ -21332,7 +21342,7 @@ fn drv_exec_test_jobs(
                     run_ch.close()
                   }
                 }
-                if f[6] != "-" {
+                if f[6] != "-" && (!as_json || abort_runs.load() == 0) {
                   let rc = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json)
                   let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string())
                 }
@@ -21343,6 +21353,9 @@ fn drv_exec_test_jobs(
             while true {
               match run_ch.recv() {
                 Some(uitem) => {
+                  if as_json && abort_runs.load() != 0 {
+                    continue
+                  }
                   let uf = drv_split_char(uitem, 9)
                   if uf.length() >= 5 {
                     let rc = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json)
@@ -21359,6 +21372,7 @@ fn drv_exec_test_jobs(
         wi = wi + 1
       }
     })
+    pool_ms = clock_now_ms(world) - t_pool0
     err_ch.close()
     first_ch.close()
     run_res_ch.close()
@@ -21523,11 +21537,14 @@ fn drv_exec_test_jobs(
   }
 
   if trace_cas {
-    io_eprintln(world, "[test] bins built=" + nb.to_string())
+    io_eprintln(
+      world,
+      "[test] bins built=" + nb.to_string() + " pool=" + pool_ms.to_string() + "ms",
+    )
   }
   // Phase 2: run every remaining planned unit (batches in default mode,
-  // individual tests in --isolate mode), in parallel. On warm multi-job runs
-  // (`nb == 0 && nw_max > 1`), dispatch jobs in descending binary-size LPT
+  // individual tests in --isolate mode), in parallel. On multi-job runs
+  // (`nw_max > 1`), dispatch remaining jobs in descending binary-size LPT
   // order so heavy single-batch packages start at t=0 rather than tail-stalling.
   let t_run0 = clock_now_ms(world)
   let run_lines : Array[String] = []
