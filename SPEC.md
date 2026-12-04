@@ -382,6 +382,13 @@ bench "bench name" {
 
 ## 4. Runtime ABI & Memory Layout (`runtime/pion_rt.h` & `runtime/pion_rt.c`)
 
+Native embedders can call `void pion_rt_trim(void)` at a phase boundary, outside
+drop callbacks. It returns fully free native slab pages visible to the calling
+thread and empties its medium-block cache. A page with live objects or slots
+held by other threads can stay mapped until another trim. Custom allocator
+overrides retain their ordinary small-block caching policy. The Wasm runtime
+does not expose this native entry point.
+
 **All values passed across QBE IL / C ABI use uniform 64-bit slots (`l` in QBE, `int64_t` in C)** for Shape Polymorphism:
 - `Int` (`i32`): sign-extended in 64-bit register (or `w` locally, `l` across generic boundaries).
 - `Int64`: `int64_t` (`l`).

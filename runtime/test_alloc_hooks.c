@@ -130,7 +130,12 @@ int main(int argc, char **argv) {
     void *med_obj = pion_alloc(8192, PION_TAG_STRUCT, NULL);
     void *large_obj = pion_alloc(300000, PION_TAG_STRUCT, NULL);
     pion_rc_dec(small_obj);
+    uint64_t free_before_trim = atomic_load(&g_hook_free_cnt);
     pion_rc_dec(med_obj);
+    /* The medium block is released through the override either directly
+     * (ASan) or when trim drains the cache. */
+    pion_rt_trim();
+    assert(atomic_load(&g_hook_free_cnt) > free_before_trim);
     pion_rc_dec(large_obj);
 
     /* 2. Array and StringBuilder growth past PION_MED_MAX_BYTES (256 KiB -> 512 KiB -> 1 MiB PION_RT_REALLOC) */
