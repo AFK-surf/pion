@@ -79,10 +79,6 @@ dump_active_bg_logs() {
       tail -n 40 "$_log" >&2 || true
     fi
   done
-  if [ -s "$TMP_DIR/msvc_watch.log" ]; then
-    echo "=== [interrupted MSVC_WATCH] ===" >&2
-    cat "$TMP_DIR/msvc_watch.log" >&2 || true
-  fi
 }
 cleanup() {
   _ec=$?
@@ -680,7 +676,6 @@ MSVC_TOUT_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_test.out")"
 CUSTOM_LIB_DIR="$TMP_DIR/custom_win_lib"
 mkdir -p "$CUSTOM_LIB_DIR"
 CUSTOM_LIB_WIN="$(cygpath -w "$CUSTOM_LIB_DIR")"
-TMP_WIN="$(cygpath -w "$TMP_DIR")"
 MSVC_ENV_BAT="$TMP_DIR/msvc_env.bat"
 MSVC_ENV_BAT_WIN="$(cygpath -w "$MSVC_ENV_BAT")"
 python3 - "$VS_PATH_WIN" "$VCVARS_WIN" "$MSVC_ENV_BAT_WIN" <<'PYENV'
@@ -768,7 +763,7 @@ def bat_esc(s):
     return s.replace("%", "%%")
 
 with open(out_bat, "w", encoding="utf-8") as f:
-    if res is not None:
+    if res is not None and all('"' not in x and "\n" not in x and "\r" not in x for x in res):
         inc, lib, msvc_bin, vs_slash, vc_slash, kits_slash, sdk_slash, sdk_ver = res
         print(f"[MSVC_TIMER] env_direct {now} ({dt_ms:.0f}ms)", flush=True)
         f.write(f'set "VSINSTALLDIR={bat_esc(vs_slash)}"\r\n')
@@ -823,44 +818,7 @@ echo [MSVC_TIMER] after_build5_winlib_miss %TIME%
 EOF
 MSVC_BAT_WIN="$(cygpath -w "$MSVC_BAT")"
 MSVC_RC=0
-python3 - "$MSVC_CS_CAS/obj" "$TMP_DIR/win_msvc_cstub_1.trace" "$TMP_DIR/msvc_watch.log" <<'PYW' &
-import datetime, os, subprocess, sys, time
-obj_dir, tr1, out_log = sys.argv[1:]
-t0 = time.monotonic()
-with open(out_log, "w", encoding="utf-8") as f:
-    for _ in range(30):
-        time.sleep(5)
-        dt = time.monotonic() - t0
-        now = datetime.datetime.now().strftime("%H:%M:%S")
-        objs = sorted(os.listdir(obj_dir)) if os.path.isdir(obj_dir) else []
-        stage = [x for x in objs if x.startswith("cstub_stage")]
-        rt_o = [x for x in objs if x.startswith("pion_rt_msvc")]
-        cstubs = [x for x in objs if x.startswith("cstub_") and x.endswith(".o")]
-        tr_lines = sum(1 for _ in open(tr1, "rb")) if os.path.isfile(tr1) else 0
-        procs = ""
-        try:
-            tl = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, timeout=3)
-            hits = []
-            for line in tl.splitlines():
-                low = line.lower()
-                for k in ("clang", "pionc", "link.exe", "lld-link", "msmpeng"):
-                    if f'"{k}' in low:
-                        hits.append(line.split(",")[0].strip('"'))
-                        break
-            procs = ",".join(sorted(hits))
-        except Exception as e:
-            procs = f"err:{e}"
-        f.write(f"[MSVC_WATCH +{dt:5.1f}s {now}] rt={len(rt_o)} cstub_o={len(cstubs)} stage={len(stage)} tr1_lines={tr_lines} procs=[{procs}]\n")
-        f.flush()
-PYW
-MSVC_WATCH_PID=$!
 MSYS_NO_PATHCONV=1 cmd.exe /c "$MSVC_BAT_WIN" || MSVC_RC=$?
-kill "$MSVC_WATCH_PID" 2>/dev/null || true
-wait "$MSVC_WATCH_PID" 2>/dev/null || true
-if [ -s "$TMP_DIR/msvc_watch.log" ]; then
-  echo "=== [MSVC_WATCH] ==="
-  cat "$TMP_DIR/msvc_watch.log" || true
-fi
 echo "=== [WIN_CSTUB_PAR MSVC] cold build trace ==="
 cat "$TMP_DIR/win_msvc_cstub_1.trace" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] warm build trace ==="
@@ -1384,17 +1342,6 @@ P98_PID=""
 bg_finish "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$P120_PID" "$TMP_DIR/p120.log"
 P120_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
-  if [ -s "$TMP_DIR/msvc_cstub.log" ]; then
-    grep '^\[MSVC_TIMER\]' "$TMP_DIR/msvc_cstub.log" || true
-  fi
-  if [ -s "$TMP_DIR/msvc_watch.log" ]; then
-    echo "=== [MSVC_LIVE watch] ==="
-    cat "$TMP_DIR/msvc_watch.log" || true
-  fi
-  if [ -s "$TMP_DIR/win_msvc_cstub_1.trace" ]; then
-    echo "=== [MSVC_LIVE build1 trace] ==="
-    cat "$TMP_DIR/win_msvc_cstub_1.trace" || true
-  fi
   bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
   MSVC_CSTUB_PID=""
 fi
