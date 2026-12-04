@@ -121,24 +121,560 @@ pub struct LexSpans {
   stub_locs : Map[Int64, StubLoc]
 }
 
+
 ///|
-fn lex_push(
-  tokens : Array[Token],
+/// Unboxed unit enum for zero-boxing lexer -> parser token stream.
+/// Stored inline as a scalar `w` field inside flat `val struct RawTok`.
+enum TokTag {
+  TIntLit
+  TInt64Lit
+  TUIntLit
+  TUInt64Lit
+  TDoubleLit
+  TFloatLit
+  TStringLit
+  TInterpStart
+  TInterpMid
+  TInterpEnd
+  TCharLit
+  TByteLit
+  TBoolTrue
+  TBoolFalse
+  TIdent
+  TKwFn
+  TKwPub
+  TKwStruct
+  TKwEnum
+  TKwLet
+  TKwMut
+  TKwIf
+  TKwElse
+  TKwMatch
+  TKwGuard
+  TKwIs
+  TKwWhile
+  TKwFor
+  TKwIn
+  TKwBreak
+  TKwContinue
+  TKwReturn
+  TKwAs
+  TKwVal
+  TKwMove
+  TKwScope
+  TKwSpawn
+  TKwDebugAssert
+  TKwType
+  TKwImport
+  TKwExtern
+  TKwTrait
+  TKwImpl
+  TLParen
+  TRParen
+  TLBrace
+  TRBrace
+  TLBracket
+  TRBracket
+  TComma
+  TSemi
+  TColon
+  TColonColon
+  TDot
+  TDotDot
+  TDotDotLt
+  TDotDotEq
+  TEllipsis
+  TQuestion
+  TTilde
+  THash
+  TArrow
+  TFatArrow
+  TPipeGt
+  TPlus
+  TMinus
+  TStar
+  TSlash
+  TPercent
+  TPlusEq
+  TMinusEq
+  TStarEq
+  TSlashEq
+  TPercentEq
+  TAmpEq
+  TPipeEq
+  TCaretEq
+  TLtLtEq
+  TGtGtEq
+  TEq
+  TEqEq
+  TBangEq
+  TLt
+  TLtEq
+  TGt
+  TGtEq
+  TAmpAmp
+  TPipePipe
+  TBang
+  TAmp
+  TPipe
+  TCaret
+  TLtLt
+  TGtGt
+  TEof
+  TInvalid
+}
+
+///|
+val struct RawTok {
+  tag : TokTag
+  pos_nl : Int64
+  val_str : String
+}
+
+///|
+struct RawLexResult {
+  tokens : Array[RawTok]
+  starts : Array[Int]
+  ends : Array[Int]
+  diagnostics : Array[Diagnostic]
+  stub_locs : Map[Int64, StubLoc]
+}
+
+///|
+fn raw_pack_pos(line : Int, col : Int, nl : Bool) -> Int64 {
+  let nl_bit = if nl { 4611686018427387904L } else { 0L }
+  nl_bit | ((line.to_int64() & 1073741823L) << 32) | (col.to_int64() & 4294967295L)
+}
+
+///|
+fn raw_tok_nl(pos_nl : Int64) -> Bool {
+  (pos_nl & 4611686018427387904L) != 0L
+}
+
+///|
+fn raw_tok_line(pos_nl : Int64) -> Int {
+  ((pos_nl >> 32) & 1073741823L).to_int()
+}
+
+///|
+fn raw_tok_col(pos_nl : Int64) -> Int {
+  (pos_nl & 4294967295L).to_int()
+}
+
+///|
+fn raw_tok_fixed_str(tag : TokTag) -> String {
+  match tag {
+    TBoolTrue => "true"
+    TBoolFalse => "false"
+    TKwFn => "fn"
+    TKwPub => "pub"
+    TKwStruct => "struct"
+    TKwEnum => "enum"
+    TKwLet => "let"
+    TKwMut => "mut"
+    TKwIf => "if"
+    TKwElse => "else"
+    TKwMatch => "match"
+    TKwGuard => "guard"
+    TKwIs => "is"
+    TKwWhile => "while"
+    TKwFor => "for"
+    TKwIn => "in"
+    TKwBreak => "break"
+    TKwContinue => "continue"
+    TKwReturn => "return"
+    TKwAs => "as"
+    TKwVal => "val"
+    TKwMove => "move"
+    TKwScope => "scope"
+    TKwSpawn => "spawn"
+    TKwDebugAssert => "debug_assert"
+    TKwType => "type"
+    TKwImport => "import"
+    TKwExtern => "extern"
+    TKwTrait => "trait"
+    TKwImpl => "impl"
+    TLParen => "("
+    TRParen => ")"
+    TLBrace => "{"
+    TRBrace => "}"
+    TLBracket => "["
+    TRBracket => "]"
+    TComma => ","
+    TSemi => ";"
+    TColon => ":"
+    TColonColon => "::"
+    TDot => "."
+    TDotDot => ".."
+    TDotDotLt => "..<"
+    TDotDotEq => "..="
+    TEllipsis => "..."
+    TQuestion => "?"
+    TTilde => "~"
+    THash => "#"
+    TArrow => "->"
+    TFatArrow => "=>"
+    TPipeGt => "|>"
+    TPlus => "+"
+    TMinus => "-"
+    TStar => "*"
+    TSlash => "/"
+    TPercent => "%"
+    TPlusEq => "+="
+    TMinusEq => "-="
+    TStarEq => "*="
+    TSlashEq => "/="
+    TPercentEq => "%="
+    TAmpEq => "&="
+    TPipeEq => "|="
+    TCaretEq => "^="
+    TLtLtEq => "<<="
+    TGtGtEq => ">>="
+    TEq => "="
+    TEqEq => "=="
+    TBangEq => "!="
+    TLt => "<"
+    TLtEq => "<="
+    TGt => ">"
+    TGtEq => ">="
+    TAmpAmp => "&&"
+    TPipePipe => "||"
+    TBang => "!"
+    TAmp => "&"
+    TPipe => "|"
+    TCaret => "^"
+    TLtLt => "<<"
+    TGtGt => ">>"
+    _ => ""
+  }
+}
+
+///|
+fn raw_tok_to_kind(tag : TokTag, val_str : String) -> TokenKind {
+  match tag {
+    TIntLit => IntLit(val_str)
+    TInt64Lit => Int64Lit(val_str)
+    TUIntLit => UIntLit(val_str)
+    TUInt64Lit => UInt64Lit(val_str)
+    TDoubleLit => DoubleLit(val_str)
+    TFloatLit => FloatLit(val_str)
+    TStringLit => StringLit(val_str)
+    TInterpStart => InterpStart(val_str)
+    TInterpMid => InterpMid(val_str)
+    TInterpEnd => InterpEnd(val_str)
+    TCharLit => CharLit(val_str)
+    TByteLit => ByteLit(val_str)
+    TBoolTrue => BoolLit(true)
+    TBoolFalse => BoolLit(false)
+    TIdent => Ident(val_str)
+    TKwFn => KwFn
+    TKwPub => KwPub
+    TKwStruct => KwStruct
+    TKwEnum => KwEnum
+    TKwLet => KwLet
+    TKwMut => KwMut
+    TKwIf => KwIf
+    TKwElse => KwElse
+    TKwMatch => KwMatch
+    TKwGuard => KwGuard
+    TKwIs => KwIs
+    TKwWhile => KwWhile
+    TKwFor => KwFor
+    TKwIn => KwIn
+    TKwBreak => KwBreak
+    TKwContinue => KwContinue
+    TKwReturn => KwReturn
+    TKwAs => KwAs
+    TKwVal => KwVal
+    TKwMove => KwMove
+    TKwScope => KwScope
+    TKwSpawn => KwSpawn
+    TKwDebugAssert => KwDebugAssert
+    TKwType => KwType
+    TKwImport => KwImport
+    TKwExtern => KwExtern
+    TKwTrait => KwTrait
+    TKwImpl => KwImpl
+    TLParen => LParen
+    TRParen => RParen
+    TLBrace => LBrace
+    TRBrace => RBrace
+    TLBracket => LBracket
+    TRBracket => RBracket
+    TComma => Comma
+    TSemi => Semi
+    TColon => Colon
+    TColonColon => ColonColon
+    TDot => Dot
+    TDotDot => DotDot
+    TDotDotLt => DotDotLt
+    TDotDotEq => DotDotEq
+    TEllipsis => Ellipsis
+    TQuestion => Question
+    TTilde => Tilde
+    THash => Hash
+    TArrow => Arrow
+    TFatArrow => FatArrow
+    TPipeGt => PipeGt
+    TPlus => Plus
+    TMinus => Minus
+    TStar => Star
+    TSlash => Slash
+    TPercent => Percent
+    TPlusEq => PlusEq
+    TMinusEq => MinusEq
+    TStarEq => StarEq
+    TSlashEq => SlashEq
+    TPercentEq => PercentEq
+    TAmpEq => AmpEq
+    TPipeEq => PipeEq
+    TCaretEq => CaretEq
+    TLtLtEq => LtLtEq
+    TGtGtEq => GtGtEq
+    TEq => Eq
+    TEqEq => EqEq
+    TBangEq => BangEq
+    TLt => Lt
+    TLtEq => LtEq
+    TGt => Gt
+    TGtEq => GtEq
+    TAmpAmp => AmpAmp
+    TPipePipe => PipePipe
+    TBang => Bang
+    TAmp => Amp
+    TPipe => Pipe
+    TCaret => Caret
+    TLtLt => LtLt
+    TGtGt => GtGt
+    TEof => Eof
+    TInvalid => Invalid(val_str)
+  }
+}
+
+///|
+/// Cold-path exact raw literal recovery starting at byte offset `start` in
+/// `source` without storing duplicate raw slices during lexing.
+fn raw_slice_lit_from(
+  source : String,
+  start : Int,
+  tag : TokTag,
+  val_str : String,
+) -> String {
+  let len = source.length()
+  if start < 0 || start >= len {
+    return match tag {
+      TCharLit => "'" + val_str + "'"
+      TByteLit => "b'" + val_str + "'"
+      _ => "\"" + val_str + "\""
+    }
+  }
+  // Char literal `'...'` or byte literal `b'...'`
+  match tag {
+    TCharLit | TByteLit => {
+      let mut q = match tag {
+        TByteLit => start + 2
+        _ => start + 1
+      }
+      while q < len {
+        let c = source.code_unit_at(q)
+        if c == 10 {
+          break
+        }
+        if c == 39 {
+          q = q + 1
+          break
+        }
+        if c == 92 && q + 1 < len {
+          if source.code_unit_at(q + 1) == 10 {
+            q = q + 1
+            break
+          }
+          q = q + 2
+        } else {
+          q = q + 1
+        }
+      }
+      return slice_str(source, start, q)
+    }
+    _ => ()
+  }
+  // Multi-line raw string `#|...`
+  if start + 1 < len &&
+    source.code_unit_at(start) == 35 &&
+    source.code_unit_at(start + 1) == 124 {
+    let mut q = start
+    while true {
+      q = q + 2
+      while q < len && source.code_unit_at(q) != 10 {
+        q = q + 1
+      }
+      if q < len && source.code_unit_at(q) == 10 {
+        let mut r = q + 1
+        while r < len &&
+          (source.code_unit_at(r) == 32 || source.code_unit_at(r) == 9) {
+          r = r + 1
+        }
+        if r + 1 < len &&
+          source.code_unit_at(r) == 35 &&
+          source.code_unit_at(r + 1) == 124 {
+          q = r
+          continue
+        }
+      }
+      break
+    }
+    return slice_str(source, start, q)
+  }
+  // Quoted string `"..."` or interpolated segment (`"...\{`, `}...\{`, `}"`)
+  let mut q = start + 1
+  let expect_interp = match tag {
+    TInterpStart | TInterpMid => true
+    _ => false
+  }
+  while q < len {
+    let c = source.code_unit_at(q)
+    if c == 10 {
+      break
+    }
+    if c == 34 && !expect_interp {
+      q = q + 1
+      break
+    }
+    if c == 92 && q + 1 < len {
+      let nc = source.code_unit_at(q + 1)
+      if nc == 123 && expect_interp {
+        q = q + 2
+        break
+      }
+      if nc == 10 {
+        q = q + 1
+        break
+      }
+      q = q + 2
+    } else {
+      q = q + 1
+    }
+  }
+  slice_str(source, start, q)
+}
+
+///|
+fn raw_slice_str_lit_at(
+  source : String,
+  target_line : Int,
+  target_col : Int,
+  tag : TokTag,
+  val_str : String,
+) -> String {
+  let len = source.length()
+  let mut p = 0
+  let mut cur_line = 1
+  while p < len && cur_line < target_line {
+    if source.code_unit_at(p) == 10 {
+      cur_line = cur_line + 1
+    }
+    p = p + 1
+  }
+  raw_slice_lit_from(source, p + target_col - 1, tag, val_str)
+}
+
+///|
+fn raw_tok_display_raw_indexed(
+  source : String,
+  line_starts : Array[Int],
+  tag : TokTag,
+  pos_nl : Int64,
+  val_str : String,
+) -> String {
+  match tag {
+    TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TInvalid =>
+      val_str
+    TCharLit | TByteLit | TStringLit | TInterpStart | TInterpMid | TInterpEnd => {
+      let line = raw_tok_line(pos_nl)
+      let col = raw_tok_col(pos_nl)
+      if line >= 1 && line <= line_starts.length() {
+        raw_slice_lit_from(source, line_starts[line - 1] + col - 1, tag, val_str)
+      } else {
+        raw_slice_str_lit_at(source, line, col, tag, val_str)
+      }
+    }
+    _ => raw_tok_fixed_str(tag)
+  }
+}
+
+///|
+fn raw_tok_display_raw(
+  source : String,
+  tag : TokTag,
+  pos_nl : Int64,
+  val_str : String,
+) -> String {
+  match tag {
+    TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TInvalid =>
+      val_str
+    TCharLit | TByteLit | TStringLit | TInterpStart | TInterpMid | TInterpEnd =>
+      raw_slice_str_lit_at(source, raw_tok_line(pos_nl), raw_tok_col(pos_nl), tag, val_str)
+    _ => raw_tok_fixed_str(tag)
+  }
+}
+
+///|
+fn raw_lex_to_tokens(file : String, source : String, r : RawLexResult) -> Array[Token] {
+  let n = r.tokens.length()
+  let out : Array[Token] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let rt = r.tokens[i]
+    let sp = span_new(file, raw_tok_line(rt.pos_nl), raw_tok_col(rt.pos_nl))
+    let raw = match rt.tag {
+      TIdent | TIntLit | TInt64Lit | TUIntLit | TUInt64Lit | TDoubleLit | TFloatLit | TInvalid =>
+        rt.val_str
+      TStringLit | TInterpStart | TInterpMid | TInterpEnd | TCharLit | TByteLit =>
+        if i < r.starts.length() && i < r.ends.length() {
+          slice_str(source, r.starts[i], r.ends[i])
+        } else {
+          raw_tok_display_raw(source, rt.tag, rt.pos_nl, rt.val_str)
+        }
+      _ => raw_tok_fixed_str(rt.tag)
+    }
+    out.push(Token::{
+      kind: raw_tok_to_kind(rt.tag, rt.val_str),
+      span: sp,
+      raw: raw,
+      newline_before: raw_tok_nl(rt.pos_nl),
+    })
+    i = i + 1
+  }
+  out
+}
+
+///|
+let LEX_SINGLE_IDENT : Array[String] = [
+  "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+  "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+  "", "", "", "", "_", "",
+  "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+  "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+]
+
+///|
+fn lex_raw_push(
+  tokens : Array[RawTok],
   starts : Array[Int],
   ends : Array[Int],
   record_spans : Bool,
-  kind : TokenKind,
-  span : Span,
-  raw : String,
+  tag : TokTag,
+  line : Int,
+  col : Int,
   newline_before : Bool,
+  val_str : String,
   s : Int,
   e : Int,
 ) -> Unit {
-  tokens.push(Token::{
-    kind: kind,
-    span: span,
-    raw: raw,
-    newline_before: newline_before,
+  tokens.push(RawTok::{
+    tag: tag,
+    pos_nl: raw_pack_pos(line, col, newline_before),
+    val_str: val_str,
   })
   if record_spans {
     starts.push(s)
@@ -174,94 +710,186 @@ fn lex_digit_str(ch : Int) -> String {
 }
 
 ///|
-fn lex_push_ident_or_kw(
-  tokens : Array[Token],
+fn lex_raw_push_ident_or_kw(
+  tokens : Array[RawTok],
   starts : Array[Int],
   ends : Array[Int],
   record_spans : Bool,
   source : String,
   start_pos : Int,
   pos : Int,
-  sp : Span,
+  line : Int,
+  col : Int,
   nl : Bool,
 ) -> Unit {
   let wlen = pos - start_pos
   let c0 = source.code_unit_at(start_pos)
   if wlen == 1 {
-    if c0 == 95 {
-      lex_push(tokens, starts, ends, record_spans, Ident("_"), sp, "_", nl, start_pos, pos)
-      return
+    let idx = c0 - 65
+    let word = if idx >= 0 && idx < LEX_SINGLE_IDENT.length() {
+      let s = LEX_SINGLE_IDENT[idx]
+      if s.length() > 0 { s } else { source.slice(start_pos, pos) }
+    } else {
+      source.slice(start_pos, pos)
     }
-    let word = source.slice(start_pos, pos)
-    lex_push(tokens, starts, ends, record_spans, Ident(word), sp, word, nl, start_pos, pos)
+    lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, word, start_pos, pos)
     return
   }
   if wlen == 2 {
     let c1 = source.code_unit_at(start_pos + 1)
     if c0 == 102 && c1 == 110 {
-      lex_push(tokens, starts, ends, record_spans, KwFn, sp, "fn", nl, start_pos, pos); return
+      lex_raw_push(tokens, starts, ends, record_spans, TKwFn, line, col, nl, "", start_pos, pos); return
     }
     if c0 == 105 {
-      if c1 == 102 { lex_push(tokens, starts, ends, record_spans, KwIf, sp, "if", nl, start_pos, pos); return }
-      if c1 == 115 { lex_push(tokens, starts, ends, record_spans, KwIs, sp, "is", nl, start_pos, pos); return }
-      if c1 == 110 { lex_push(tokens, starts, ends, record_spans, KwIn, sp, "in", nl, start_pos, pos); return }
+      if c1 == 102 { lex_raw_push(tokens, starts, ends, record_spans, TKwIf, line, col, nl, "", start_pos, pos); return }
+      if c1 == 115 { lex_raw_push(tokens, starts, ends, record_spans, TKwIs, line, col, nl, "", start_pos, pos); return }
+      if c1 == 110 { lex_raw_push(tokens, starts, ends, record_spans, TKwIn, line, col, nl, "", start_pos, pos); return }
     }
     if c0 == 97 && c1 == 115 {
-      lex_push(tokens, starts, ends, record_spans, KwAs, sp, "as", nl, start_pos, pos); return
+      lex_raw_push(tokens, starts, ends, record_spans, TKwAs, line, col, nl, "", start_pos, pos); return
+    }
+    if c0 == 79 && c1 == 107 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Ok", start_pos, pos); return
+    }
+    if c0 == 111 && c1 == 107 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "ok", start_pos, pos); return
     }
   } else if wlen == 3 {
     let c1 = source.code_unit_at(start_pos + 1)
     let c2 = source.code_unit_at(start_pos + 2)
-    if c0 == 108 && c1 == 101 && c2 == 116 {
-      lex_push(tokens, starts, ends, record_spans, KwLet, sp, "let", nl, start_pos, pos); return
+    if c0 == 108 && c1 == 101 {
+      if c2 == 116 { lex_raw_push(tokens, starts, ends, record_spans, TKwLet, line, col, nl, "", start_pos, pos); return }
+      if c2 == 110 { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "len", start_pos, pos); return }
     }
     if c0 == 109 && c1 == 117 && c2 == 116 {
-      lex_push(tokens, starts, ends, record_spans, KwMut, sp, "mut", nl, start_pos, pos); return
+      lex_raw_push(tokens, starts, ends, record_spans, TKwMut, line, col, nl, "", start_pos, pos); return
     }
-    if c0 == 112 && c1 == 117 && c2 == 98 {
-      lex_push(tokens, starts, ends, record_spans, KwPub, sp, "pub", nl, start_pos, pos); return
+    if c0 == 112 {
+      if c1 == 117 && c2 == 98 { lex_raw_push(tokens, starts, ends, record_spans, TKwPub, line, col, nl, "", start_pos, pos); return }
+      if c1 == 111 && c2 == 115 { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "pos", start_pos, pos); return }
     }
     if c0 == 102 && c1 == 111 && c2 == 114 {
-      lex_push(tokens, starts, ends, record_spans, KwFor, sp, "for", nl, start_pos, pos); return
+      lex_raw_push(tokens, starts, ends, record_spans, TKwFor, line, col, nl, "", start_pos, pos); return
     }
     if c0 == 118 && c1 == 97 && c2 == 108 {
-      lex_push(tokens, starts, ends, record_spans, KwVal, sp, "val", nl, start_pos, pos); return
+      lex_raw_push(tokens, starts, ends, record_spans, TKwVal, line, col, nl, "", start_pos, pos); return
+    }
+    if c0 == 73 && c1 == 110 && c2 == 116 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Int", start_pos, pos); return
+    }
+    if c0 == 77 && c1 == 97 && c2 == 112 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Map", start_pos, pos); return
+    }
+    if c0 == 69 && c1 == 114 && c2 == 114 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Err", start_pos, pos); return
+    }
+    if c0 == 103 && c1 == 101 && c2 == 116 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "get", start_pos, pos); return
+    }
+    if c0 == 115 {
+      if c1 == 101 && c2 == 116 { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "set", start_pos, pos); return }
+      if c1 == 114 && c2 == 99 { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "src", start_pos, pos); return }
+    }
+    if c0 == 111 && c1 == 117 && c2 == 116 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "out", start_pos, pos); return
+    }
+    if c0 == 107 && c1 == 101 && c2 == 121 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "key", start_pos, pos); return
+    }
+    if c0 == 105 && c1 == 100 && c2 == 120 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "idx", start_pos, pos); return
+    }
+    if c0 == 114 && c1 == 101 && c2 == 115 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "res", start_pos, pos); return
+    }
+    if c0 == 101 && c1 == 114 && c2 == 114 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "err", start_pos, pos); return
+    }
+    if c0 == 110 && c1 == 101 && c2 == 119 {
+      lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "new", start_pos, pos); return
     }
   } else if wlen == 4 {
     if c0 == 101 {
-      if lex_eq_at(source, start_pos, "else") { lex_push(tokens, starts, ends, record_spans, KwElse, sp, "else", nl, start_pos, pos); return }
-      if lex_eq_at(source, start_pos, "enum") { lex_push(tokens, starts, ends, record_spans, KwEnum, sp, "enum", nl, start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "else") { lex_raw_push(tokens, starts, ends, record_spans, TKwElse, line, col, nl, "", start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "enum") { lex_raw_push(tokens, starts, ends, record_spans, TKwEnum, line, col, nl, "", start_pos, pos); return }
     } else if c0 == 116 {
-      if lex_eq_at(source, start_pos, "true") { lex_push(tokens, starts, ends, record_spans, BoolLit(true), sp, "true", nl, start_pos, pos); return }
-      if lex_eq_at(source, start_pos, "type") { lex_push(tokens, starts, ends, record_spans, KwType, sp, "type", nl, start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "true") { lex_raw_push(tokens, starts, ends, record_spans, TBoolTrue, line, col, nl, "", start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "type") { lex_raw_push(tokens, starts, ends, record_spans, TKwType, line, col, nl, "", start_pos, pos); return }
     } else if c0 == 109 {
-      if lex_eq_at(source, start_pos, "move") { lex_push(tokens, starts, ends, record_spans, KwMove, sp, "move", nl, start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "move") { lex_raw_push(tokens, starts, ends, record_spans, TKwMove, line, col, nl, "", start_pos, pos); return }
     } else if c0 == 105 {
-      if lex_eq_at(source, start_pos, "impl") { lex_push(tokens, starts, ends, record_spans, KwImpl, sp, "impl", nl, start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "impl") { lex_raw_push(tokens, starts, ends, record_spans, TKwImpl, line, col, nl, "", start_pos, pos); return }
+    } else if c0 == 115 {
+      if lex_eq_at(source, start_pos, "self") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "self", start_pos, pos); return }
+    } else if c0 == 83 {
+      if lex_eq_at(source, start_pos, "Some") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Some", start_pos, pos); return }
+    } else if c0 == 78 {
+      if lex_eq_at(source, start_pos, "None") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "None", start_pos, pos); return }
+    } else if c0 == 66 {
+      if lex_eq_at(source, start_pos, "Bool") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Bool", start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "Byte") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Byte", start_pos, pos); return }
+    } else if c0 == 85 {
+      if lex_eq_at(source, start_pos, "Unit") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Unit", start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "UInt") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "UInt", start_pos, pos); return }
+    } else if c0 == 67 {
+      if lex_eq_at(source, start_pos, "Char") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Char", start_pos, pos); return }
+    } else if c0 == 112 {
+      if lex_eq_at(source, start_pos, "push") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "push", start_pos, pos); return }
+    } else if c0 == 110 {
+      if lex_eq_at(source, start_pos, "name") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "name", start_pos, pos); return }
+    } else if c0 == 99 {
+      if lex_eq_at(source, start_pos, "copy") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "copy", start_pos, pos); return }
     }
   } else if wlen == 5 {
-    if c0 == 109 && lex_eq_at(source, start_pos, "match") { lex_push(tokens, starts, ends, record_spans, KwMatch, sp, "match", nl, start_pos, pos); return }
-    if c0 == 119 && lex_eq_at(source, start_pos, "while") { lex_push(tokens, starts, ends, record_spans, KwWhile, sp, "while", nl, start_pos, pos); return }
-    if c0 == 102 && lex_eq_at(source, start_pos, "false") { lex_push(tokens, starts, ends, record_spans, BoolLit(false), sp, "false", nl, start_pos, pos); return }
-    if c0 == 98 && lex_eq_at(source, start_pos, "break") { lex_push(tokens, starts, ends, record_spans, KwBreak, sp, "break", nl, start_pos, pos); return }
-    if c0 == 103 && lex_eq_at(source, start_pos, "guard") { lex_push(tokens, starts, ends, record_spans, KwGuard, sp, "guard", nl, start_pos, pos); return }
+    if c0 == 109 && lex_eq_at(source, start_pos, "match") { lex_raw_push(tokens, starts, ends, record_spans, TKwMatch, line, col, nl, "", start_pos, pos); return }
+    if c0 == 119 && lex_eq_at(source, start_pos, "while") { lex_raw_push(tokens, starts, ends, record_spans, TKwWhile, line, col, nl, "", start_pos, pos); return }
+    if c0 == 102 && lex_eq_at(source, start_pos, "false") { lex_raw_push(tokens, starts, ends, record_spans, TBoolFalse, line, col, nl, "", start_pos, pos); return }
+    if c0 == 98 && lex_eq_at(source, start_pos, "break") { lex_raw_push(tokens, starts, ends, record_spans, TKwBreak, line, col, nl, "", start_pos, pos); return }
+    if c0 == 103 && lex_eq_at(source, start_pos, "guard") { lex_raw_push(tokens, starts, ends, record_spans, TKwGuard, line, col, nl, "", start_pos, pos); return }
     if c0 == 115 {
-      if lex_eq_at(source, start_pos, "scope") { lex_push(tokens, starts, ends, record_spans, KwScope, sp, "scope", nl, start_pos, pos); return }
-      if lex_eq_at(source, start_pos, "spawn") { lex_push(tokens, starts, ends, record_spans, KwSpawn, sp, "spawn", nl, start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "scope") { lex_raw_push(tokens, starts, ends, record_spans, TKwScope, line, col, nl, "", start_pos, pos); return }
+      if lex_eq_at(source, start_pos, "spawn") { lex_raw_push(tokens, starts, ends, record_spans, TKwSpawn, line, col, nl, "", start_pos, pos); return }
     }
-    if c0 == 116 && lex_eq_at(source, start_pos, "trait") { lex_push(tokens, starts, ends, record_spans, KwTrait, sp, "trait", nl, start_pos, pos); return }
+    if c0 == 116 && lex_eq_at(source, start_pos, "trait") { lex_raw_push(tokens, starts, ends, record_spans, TKwTrait, line, col, nl, "", start_pos, pos); return }
+    if c0 == 65 && lex_eq_at(source, start_pos, "Array") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Array", start_pos, pos); return }
+    if c0 == 73 && lex_eq_at(source, start_pos, "Int64") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Int64", start_pos, pos); return }
+    if c0 == 70 && lex_eq_at(source, start_pos, "Float") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Float", start_pos, pos); return }
+    if c0 == 66 && lex_eq_at(source, start_pos, "Bytes") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Bytes", start_pos, pos); return }
+    if c0 == 87 && lex_eq_at(source, start_pos, "World") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "World", start_pos, pos); return }
+    if c0 == 78 && lex_eq_at(source, start_pos, "Never") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Never", start_pos, pos); return }
+    if c0 == 77 && lex_eq_at(source, start_pos, "Mutex") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Mutex", start_pos, pos); return }
+    if c0 == 112 && lex_eq_at(source, start_pos, "panic") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "panic", start_pos, pos); return }
+    if c0 == 118 && lex_eq_at(source, start_pos, "value") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "value", start_pos, pos); return }
   } else if wlen == 6 {
-    if c0 == 114 && lex_eq_at(source, start_pos, "return") { lex_push(tokens, starts, ends, record_spans, KwReturn, sp, "return", nl, start_pos, pos); return }
-    if c0 == 115 && lex_eq_at(source, start_pos, "struct") { lex_push(tokens, starts, ends, record_spans, KwStruct, sp, "struct", nl, start_pos, pos); return }
-    if c0 == 105 && lex_eq_at(source, start_pos, "import") { lex_push(tokens, starts, ends, record_spans, KwImport, sp, "import", nl, start_pos, pos); return }
-    if c0 == 101 && lex_eq_at(source, start_pos, "extern") { lex_push(tokens, starts, ends, record_spans, KwExtern, sp, "extern", nl, start_pos, pos); return }
+    if c0 == 114 && lex_eq_at(source, start_pos, "return") { lex_raw_push(tokens, starts, ends, record_spans, TKwReturn, line, col, nl, "", start_pos, pos); return }
+    if c0 == 115 && lex_eq_at(source, start_pos, "struct") { lex_raw_push(tokens, starts, ends, record_spans, TKwStruct, line, col, nl, "", start_pos, pos); return }
+    if c0 == 105 && lex_eq_at(source, start_pos, "import") { lex_raw_push(tokens, starts, ends, record_spans, TKwImport, line, col, nl, "", start_pos, pos); return }
+    if c0 == 101 && lex_eq_at(source, start_pos, "extern") { lex_raw_push(tokens, starts, ends, record_spans, TKwExtern, line, col, nl, "", start_pos, pos); return }
+    if c0 == 83 && lex_eq_at(source, start_pos, "String") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "String", start_pos, pos); return }
+    if c0 == 68 && lex_eq_at(source, start_pos, "Double") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Double", start_pos, pos); return }
+    if c0 == 79 && lex_eq_at(source, start_pos, "Option") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Option", start_pos, pos); return }
+    if c0 == 82 && lex_eq_at(source, start_pos, "Result") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Result", start_pos, pos); return }
+    if c0 == 85 && lex_eq_at(source, start_pos, "UInt64") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "UInt64", start_pos, pos); return }
+    if c0 == 108 && lex_eq_at(source, start_pos, "length") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "length", start_pos, pos); return }
+  } else if wlen == 7 {
+    if c0 == 83 && lex_eq_at(source, start_pos, "StrView") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "StrView", start_pos, pos); return }
+    if c0 == 67 && lex_eq_at(source, start_pos, "Channel") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "Channel", start_pos, pos); return }
   } else if wlen == 8 {
-    if c0 == 99 && lex_eq_at(source, start_pos, "continue") { lex_push(tokens, starts, ends, record_spans, KwContinue, sp, "continue", nl, start_pos, pos); return }
+    if c0 == 99 && lex_eq_at(source, start_pos, "continue") { lex_raw_push(tokens, starts, ends, record_spans, TKwContinue, line, col, nl, "", start_pos, pos); return }
+    if c0 == 73 && lex_eq_at(source, start_pos, "ImmArray") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "ImmArray", start_pos, pos); return }
+  } else if wlen == 9 {
+    if c0 == 66 && lex_eq_at(source, start_pos, "BytesView") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "BytesView", start_pos, pos); return }
+    if c0 == 116 && lex_eq_at(source, start_pos, "to_string") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "to_string", start_pos, pos); return }
+  } else if wlen == 10 {
+    if c0 == 70 && lex_eq_at(source, start_pos, "FixedArray") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "FixedArray", start_pos, pos); return }
   } else if wlen == 12 {
-    if c0 == 100 && lex_eq_at(source, start_pos, "debug_assert") { lex_push(tokens, starts, ends, record_spans, KwDebugAssert, sp, "debug_assert", nl, start_pos, pos); return }
+    if c0 == 100 && lex_eq_at(source, start_pos, "debug_assert") { lex_raw_push(tokens, starts, ends, record_spans, TKwDebugAssert, line, col, nl, "", start_pos, pos); return }
+    if c0 == 119 && lex_eq_at(source, start_pos, "write_string") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "write_string", start_pos, pos); return }
+  } else if wlen == 13 {
+    if c0 == 83 && lex_eq_at(source, start_pos, "StringBuilder") { lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, "StringBuilder", start_pos, pos); return }
   }
   let word = source.slice(start_pos, pos)
-  lex_push(tokens, starts, ends, record_spans, Ident(word), sp, word, nl, start_pos, pos)
+  lex_raw_push(tokens, starts, ends, record_spans, TIdent, line, col, nl, word, start_pos, pos)
 }
 
 ///|
@@ -392,21 +1020,33 @@ fn slice_str(s : String, start : Int, end_pos : Int) -> String {
 
 ///|
 pub fn lex(file : String, source : String) -> LexResult {
-  let ls = lex_impl(file, source, false)
+  let r = lex_raw_impl(file, source, true)
   LexResult::{
-    tokens: ls.tokens,
-    diagnostics: ls.diagnostics,
-    stub_locs: ls.stub_locs,
+    tokens: raw_lex_to_tokens(file, source, r),
+    diagnostics: r.diagnostics,
+    stub_locs: r.stub_locs,
   }
 }
 
 ///|
 pub fn lex_with_spans(file : String, source : String) -> LexSpans {
-  lex_impl(file, source, true)
+  let r = lex_raw_impl(file, source, true)
+  LexSpans::{
+    tokens: raw_lex_to_tokens(file, source, r),
+    starts: r.starts,
+    ends: r.ends,
+    diagnostics: r.diagnostics,
+    stub_locs: r.stub_locs,
+  }
 }
 
 ///|
-fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
+fn lex_raw(file : String, source : String) -> RawLexResult {
+  lex_raw_impl(file, source, false)
+}
+
+///|
+fn lex_raw_impl(file : String, source : String, record_spans : Bool) -> RawLexResult {
   let utf8 = host_str_is_utf8()
   let is_stub = file.ends_with(".pionstub")
   let stub_locs : Map[Int64, StubLoc] = Map([])
@@ -414,7 +1054,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
   let mut stub_pending_line = 0
   let len = source.length()
   let est_toks = len / 4 + 16
-  let tokens : Array[Token] = Array::with_capacity(est_toks)
+  let tokens : Array[RawTok] = Array::with_capacity(est_toks)
   let starts : Array[Int] = if record_spans { Array::with_capacity(est_toks) } else { [] }
   let ends : Array[Int] = if record_spans { Array::with_capacity(est_toks) } else { [] }
   let diags : Array[Diagnostic] = []
@@ -642,9 +1282,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         }
         break
       }
-      let sp = span_new(file, start_line, start_col)
-      let raw = slice_str(source, start_pos, pos)
-      lex_push(tokens, starts, ends, record_spans, StringLit(sb.to_string()), sp, raw, nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, TStringLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       continue
     }
 
@@ -710,14 +1348,12 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           col = col + un
         }
       }
-      let sp = span_new(file, start_line, start_col)
-      let raw = slice_str(source, start_pos, pos)
       if closed {
-        lex_push(tokens, starts, ends, record_spans, ByteLit(sb.to_string()), sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TByteLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       } else {
         diags.push(
           diag_new(
-            sp,
+            span_new(file, start_line, start_col),
             "E_PARSE",
             "unterminated byte literal",
             "closing `'`",
@@ -791,14 +1427,12 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           col = col + un
         }
       }
-      let sp = span_new(file, start_line, start_col)
-      let raw = slice_str(source, start_pos, pos)
       if closed {
-        lex_push(tokens, starts, ends, record_spans, CharLit(sb.to_string()), sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TCharLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       } else {
         diags.push(
           diag_new(
-            sp,
+            span_new(file, start_line, start_col),
             "E_PARSE",
             "unterminated char literal",
             "closing `'`",
@@ -832,18 +1466,12 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         let content_end = pos
         pos = pos + 1
         col = col + 1
-        let sp = span_new(file, start_line, start_col)
         let val_s = if content_start == content_end {
           ""
         } else {
           source.slice(content_start, content_end)
         }
-        let raw = if content_start == content_end {
-          "\"\""
-        } else {
-          source.slice(start_pos, pos)
-        }
-        lex_push(tokens, starts, ends, record_spans, StringLit(val_s), sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TStringLit, start_line, start_col, nl, val_s, start_pos, pos)
         continue
       }
       let sb = StringBuilder()
@@ -968,17 +1596,15 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           col = col + un
         }
       }
-      let sp = span_new(file, start_line, start_col)
-      let raw = slice_str(source, start_pos, pos)
       if hit_interp {
         interp_depths.push(0)
-        lex_push(tokens, starts, ends, record_spans, InterpStart(sb.to_string()), sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TInterpStart, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       } else if closed {
-        lex_push(tokens, starts, ends, record_spans, StringLit(sb.to_string()), sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TStringLit, start_line, start_col, nl, sb.to_string(), start_pos, pos)
       } else {
         diags.push(
           diag_new(
-            sp,
+            span_new(file, start_line, start_col),
             "E_PARSE",
             "unterminated string literal",
             "closing `\"`",
@@ -1115,18 +1741,16 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
             col = col + un
           }
         }
-        let sp = span_new(file, start_line, start_col)
-        let raw = slice_str(source, start_pos, pos)
         if hit_interp {
-          lex_push(tokens, starts, ends, record_spans, InterpMid(sb.to_string()), sp, raw, nl, start_pos, pos)
+          lex_raw_push(tokens, starts, ends, record_spans, TInterpMid, start_line, start_col, nl, sb.to_string(), start_pos, pos)
         } else if closed {
           let _ = interp_depths.pop()
-          lex_push(tokens, starts, ends, record_spans, InterpEnd(sb.to_string()), sp, raw, nl, start_pos, pos)
+          lex_raw_push(tokens, starts, ends, record_spans, TInterpEnd, start_line, start_col, nl, sb.to_string(), start_pos, pos)
         } else {
           let _ = interp_depths.pop()
           diags.push(
             diag_new(
-              sp,
+              span_new(file, start_line, start_col),
               "E_PARSE",
               "unterminated interpolated string literal",
               "closing `\"`",
@@ -1147,8 +1771,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         pos = pos + 1
         col = col + 1
       }
-      let sp = span_new(file, start_line, start_col)
-      lex_push_ident_or_kw(tokens, starts, ends, record_spans, source, start_pos, pos, sp, nl)
+      lex_raw_push_ident_or_kw(tokens, starts, ends, record_spans, source, start_pos, pos, start_line, start_col, nl)
       continue
     }
 
@@ -1183,17 +1806,16 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           col = col + 1
         }
         let raw = source.slice(start_pos, pos)
-        let sp = span_new(file, start_line, start_col)
-        let k = if is_u64 {
-          UInt64Lit(raw)
+        let tag = if is_u64 {
+          TUInt64Lit
         } else if is_u32 {
-          UIntLit(raw)
+          TUIntLit
         } else if is_i64 {
-          Int64Lit(raw)
+          TInt64Lit
         } else {
-          IntLit(raw)
+          TIntLit
         }
-        lex_push(tokens, starts, ends, record_spans, k, sp, raw, nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, tag, start_line, start_col, nl, raw, start_pos, pos)
         continue
       }
       pos = pos + 1
@@ -1266,26 +1888,24 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       } else {
         source.slice(start_pos, pos)
       }
-      let sp = span_new(file, start_line, start_col)
-      let k = if is_float {
-        FloatLit(raw)
+      let tag = if is_float {
+        TFloatLit
       } else if is_double {
-        DoubleLit(raw)
+        TDoubleLit
       } else if is_u64 {
-        UInt64Lit(raw)
+        TUInt64Lit
       } else if is_u32 {
-        UIntLit(raw)
+        TUIntLit
       } else if is_i64 {
-        Int64Lit(raw)
+        TInt64Lit
       } else {
-        IntLit(raw)
+        TIntLit
       }
-      lex_push(tokens, starts, ends, record_spans, k, sp, raw, nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, tag, start_line, start_col, nl, raw, start_pos, pos)
       continue
     }
 
     // Three-char and two-char operators
-    let sp = span_new(file, start_line, start_col)
     if pos + 2 < len &&
       ch == 61 &&
       source.code_unit_at(pos + 1) == 61 &&
@@ -1293,7 +1913,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       pos = pos + 3
       col = col + 3
       let d = diag_new(
-        sp,
+        span_new(file, start_line, start_col),
         "E_HABIT_STRICT_EQ",
         "Pion uses `==` (not `===`) for equality comparison",
         "`==`",
@@ -1312,7 +1932,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         ),
       )
       diags.push(d)
-      lex_push(tokens, starts, ends, record_spans, EqEq, sp, "==", nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, TEqEq, start_line, start_col, nl, "", start_pos, pos)
       continue
     }
     if pos + 2 < len &&
@@ -1322,7 +1942,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       pos = pos + 3
       col = col + 3
       let d = diag_new(
-        sp,
+        span_new(file, start_line, start_col),
         "E_HABIT_STRICT_EQ",
         "Pion uses `!=` (not `!==`) for inequality comparison",
         "`!=`",
@@ -1341,7 +1961,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         ),
       )
       diags.push(d)
-      lex_push(tokens, starts, ends, record_spans, BangEq, sp, "!=", nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, TBangEq, start_line, start_col, nl, "", start_pos, pos)
       continue
     }
     if ch == 64 && pos + 1 < len && is_ident_start(source.code_unit_at(pos + 1)) {
@@ -1362,7 +1982,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
         let mem_name = source.slice(mem_start, mem_end)
         let total_len = mem_end - start_pos
         let d = diag_new(
-          sp,
+          span_new(file, start_line, start_col),
           "E_HABIT_MOONBIT_PKG",
           "Pion uses `::` (not MoonBit `@pkg.name`) for package-qualified names: write `" +
           pkg_name +
@@ -1385,12 +2005,9 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           ),
         )
         diags.push(d)
-        let pkg_sp = span_new(file, start_line, start_col + 1)
-        let dot_sp = span_new(file, start_line, start_col + 1 + pkg_name.length())
-        let mem_sp = span_new(file, start_line, start_col + 2 + pkg_name.length())
-        lex_push(tokens, starts, ends, record_spans, Ident(pkg_name), pkg_sp, pkg_name, nl, pkg_start, pkg_end)
-        lex_push(tokens, starts, ends, record_spans, ColonColon, dot_sp, "::", false, pkg_end, pkg_end + 1)
-        lex_push(tokens, starts, ends, record_spans, Ident(mem_name), mem_sp, mem_name, false, mem_start, mem_end)
+        lex_raw_push(tokens, starts, ends, record_spans, TIdent, start_line, start_col + 1, nl, pkg_name, pkg_start, pkg_end)
+        lex_raw_push(tokens, starts, ends, record_spans, TColonColon, start_line, start_col + 1 + pkg_name.length(), false, "", pkg_end, pkg_end + 1)
+        lex_raw_push(tokens, starts, ends, record_spans, TIdent, start_line, start_col + 2 + pkg_name.length(), false, mem_name, mem_start, mem_end)
         pos = mem_end
         col = col + total_len
         continue
@@ -1402,7 +2019,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       source.code_unit_at(pos + 2) == 61 {
       pos = pos + 3
       col = col + 3
-      lex_push(tokens, starts, ends, record_spans, LtLtEq, sp, "<<=", nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, TLtLtEq, start_line, start_col, nl, "", start_pos, pos)
       continue
     }
     if pos + 2 < len &&
@@ -1411,7 +2028,7 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       source.code_unit_at(pos + 2) == 61 {
       pos = pos + 3
       col = col + 3
-      lex_push(tokens, starts, ends, record_spans, GtGtEq, sp, ">>=", nl, start_pos, pos)
+      lex_raw_push(tokens, starts, ends, record_spans, TGtGtEq, start_line, start_col, nl, "", start_pos, pos)
       continue
     }
     if pos + 2 < len &&
@@ -1421,19 +2038,19 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       if c3 == 46 {
         pos = pos + 3
         col = col + 3
-        lex_push(tokens, starts, ends, record_spans, Ellipsis, sp, "...", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TEllipsis, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if c3 == 60 {
         pos = pos + 3
         col = col + 3
-        lex_push(tokens, starts, ends, record_spans, DotDotLt, sp, "..<", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TDotDotLt, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if c3 == 61 {
         pos = pos + 3
         col = col + 3
-        lex_push(tokens, starts, ends, record_spans, DotDotEq, sp, "..=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TDotDotEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
     }
@@ -1442,127 +2059,127 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
       if ch == 124 && c2 == 62 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, PipeGt, sp, "|>", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TPipeGt, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 43 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, PlusEq, sp, "+=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TPlusEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 45 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, MinusEq, sp, "-=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TMinusEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 42 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, StarEq, sp, "*=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TStarEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 47 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, SlashEq, sp, "/=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TSlashEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 37 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, PercentEq, sp, "%=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TPercentEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 38 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, AmpEq, sp, "&=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TAmpEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 124 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, PipeEq, sp, "|=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TPipeEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 94 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, CaretEq, sp, "^=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TCaretEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 46 && c2 == 46 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, DotDot, sp, "..", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TDotDot, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 58 && c2 == 58 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, ColonColon, sp, "::", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TColonColon, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 45 && c2 == 62 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, Arrow, sp, "->", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TArrow, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 61 && c2 == 62 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, FatArrow, sp, "=>", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TFatArrow, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 61 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, EqEq, sp, "==", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TEqEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 33 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, BangEq, sp, "!=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TBangEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 60 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, LtEq, sp, "<=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TLtEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 62 && c2 == 61 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, GtEq, sp, ">=", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TGtEq, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 38 && c2 == 38 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, AmpAmp, sp, "&&", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TAmpAmp, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 124 && c2 == 124 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, PipePipe, sp, "||", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TPipePipe, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 60 && c2 == 60 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, LtLt, sp, "<<", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TLtLt, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
       if ch == 62 && c2 == 62 {
         pos = pos + 2
         col = col + 2
-        lex_push(tokens, starts, ends, record_spans, GtGt, sp, ">>", nl, start_pos, pos)
+        lex_raw_push(tokens, starts, ends, record_spans, TGtGt, start_line, start_col, nl, "", start_pos, pos)
         continue
       }
     }
@@ -1571,21 +2188,18 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
     let step = if ch >= 0x80 { str_scalar_len(source, start_pos, utf8) } else { 1 }
     pos = pos + step
     col = col + step
-    let mut tok_kind = Eof
-    let mut raw = ""
+    let mut tok_tag = TEof
+    let mut val_s = ""
     if ch == 40 {
-      tok_kind = LParen
-      raw = "("
+      tok_tag = TLParen
     } else if ch == 41 {
-      tok_kind = RParen
-      raw = ")"
+      tok_tag = TRParen
     } else if ch == 123 {
       if interp_depths.length() > 0 {
         let top_idx = interp_depths.length() - 1
         interp_depths[top_idx] = interp_depths[top_idx] + 1
       }
-      tok_kind = LBrace
-      raw = "{"
+      tok_tag = TLBrace
     } else if ch == 125 {
       if interp_depths.length() > 0 {
         let top_idx = interp_depths.length() - 1
@@ -1593,76 +2207,54 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           interp_depths[top_idx] = interp_depths[top_idx] - 1
         }
       }
-      tok_kind = RBrace
-      raw = "}"
+      tok_tag = TRBrace
     } else if ch == 91 {
-      tok_kind = LBracket
-      raw = "["
+      tok_tag = TLBracket
     } else if ch == 93 {
-      tok_kind = RBracket
-      raw = "]"
+      tok_tag = TRBracket
     } else if ch == 44 {
-      tok_kind = Comma
-      raw = ","
+      tok_tag = TComma
     } else if ch == 59 {
-      tok_kind = Semi
-      raw = ";"
+      tok_tag = TSemi
     } else if ch == 58 {
-      tok_kind = Colon
-      raw = ":"
+      tok_tag = TColon
     } else if ch == 46 {
-      tok_kind = Dot
-      raw = "."
+      tok_tag = TDot
     } else if ch == 63 {
-      tok_kind = Question
-      raw = "?"
+      tok_tag = TQuestion
     } else if ch == 126 {
-      tok_kind = Tilde
-      raw = "~"
+      tok_tag = TTilde
     } else if ch == 35 {
-      tok_kind = Hash
-      raw = "#"
+      tok_tag = THash
     } else if ch == 43 {
-      tok_kind = Plus
-      raw = "+"
+      tok_tag = TPlus
     } else if ch == 45 {
-      tok_kind = Minus
-      raw = "-"
+      tok_tag = TMinus
     } else if ch == 42 {
-      tok_kind = Star
-      raw = "*"
+      tok_tag = TStar
     } else if ch == 47 {
-      tok_kind = Slash
-      raw = "/"
+      tok_tag = TSlash
     } else if ch == 37 {
-      tok_kind = Percent
-      raw = "%"
+      tok_tag = TPercent
     } else if ch == 61 {
-      tok_kind = Eq
-      raw = "="
+      tok_tag = TEq
     } else if ch == 60 {
-      tok_kind = Lt
-      raw = "<"
+      tok_tag = TLt
     } else if ch == 62 {
-      tok_kind = Gt
-      raw = ">"
+      tok_tag = TGt
     } else if ch == 33 {
-      tok_kind = Bang
-      raw = "!"
+      tok_tag = TBang
     } else if ch == 38 {
-      tok_kind = Amp
-      raw = "&"
+      tok_tag = TAmp
     } else if ch == 124 {
-      tok_kind = Pipe
-      raw = "|"
+      tok_tag = TPipe
     } else if ch == 94 {
-      tok_kind = Caret
-      raw = "^"
+      tok_tag = TCaret
     } else {
       let one = slice_str(source, start_pos, pos)
       diags.push(
         diag_new(
-          sp,
+          span_new(file, start_line, start_col),
           "E_PARSE",
           "unexpected character `" + one + "`",
           "valid token",
@@ -1670,25 +2262,26 @@ fn lex_impl(file : String, source : String, record_spans : Bool) -> LexSpans {
           "remove or replace unexpected character `" + one + "`",
         ),
       )
-      tok_kind = Invalid(one)
-      raw = one
+      tok_tag = TInvalid
+      val_s = one
     }
-    lex_push(tokens, starts, ends, record_spans, tok_kind, sp, raw, nl, start_pos, pos)
+    lex_raw_push(tokens, starts, ends, record_spans, tok_tag, start_line, start_col, nl, val_s, start_pos, pos)
   }
 
-  lex_push(
+  lex_raw_push(
     tokens,
     starts,
     ends,
     record_spans,
-    Eof,
-    span_new(file, line, col),
-    "",
+    TEof,
+    line,
+    col,
     true,
+    "",
     pos,
     pos,
   )
-  LexSpans::{
+  RawLexResult::{
     tokens: tokens,
     starts: starts,
     ends: ends,
