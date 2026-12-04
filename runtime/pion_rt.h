@@ -130,6 +130,9 @@ void     pion_enter_mt(void);
 void     pion_once_call(uint32_t *guard, void (*init_fn)(void));
 uint64_t pion_cur_tid(void);
 void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
+/* Release fully free native slab pages visible to this thread and trim its
+ * medium-block cache. Call at a quiescent point outside drop callbacks. */
+void     pion_rt_trim(void);
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);

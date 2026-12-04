@@ -1,0 +1,232 @@
+/* Native slab stress probe. Link with libpionrt.a for timing or compile
+ * pion_rt.c and pion_prof.c with -DPION_PROF for reserved-byte measurements.
+ * Modes: memory, scattered, threads, hot, batch. Run each in a fresh process.
+ * Define PION_TEST_BASELINE to link against a runtime predating pion_rt_trim. */
+#define _POSIX_C_SOURCE 200809L
+#include "pion_rt.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+static const unsigned slot_sizes[] = {
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512, 1024
+};
+
+static unsigned payload_size(unsigned i) {
+    return slot_sizes[i % 16] - sizeof(PionHeader);
+}
+
+static double cpu_seconds(void) {
+    return (double)clock() / CLOCKS_PER_SEC;
+}
+
+static double wall_seconds(void) {
+    struct timespec ts;
+#ifdef _WIN32
+    timespec_get(&ts, TIME_UTC);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static double trim(void) {
+    double start = wall_seconds();
+#ifndef PION_TEST_BASELINE
+    pion_rt_trim();
+#endif
+    return (wall_seconds() - start) * 1e3;
+}
+
+static size_t resident_bytes(void) {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        abort();
+    return info.resident_size;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    assert(f);
+    size_t total, resident;
+    int read = fscanf(f, "%zu %zu", &total, &resident);
+    fclose(f);
+    if (read != 2) abort();
+    return resident * (size_t)sysconf(_SC_PAGESIZE);
+#else
+    return 0;
+#endif
+}
+
+static void memory(int scattered) {
+    enum { cycles = 20, count = 471040 };
+    void **objects = malloc(count * sizeof(*objects));
+    assert(objects);
+    size_t before = resident_bytes();
+    size_t max_peak = 0, max_released = 0;
+    double total_trim_ms = 0, max_trim_ms = 0;
+    for (unsigned cycle = 0; cycle < cycles; ++cycle) {
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned bytes = payload_size(i);
+            void *p = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
+            memset(p, (int)(i + cycle), bytes);
+            objects[i] = p;
+        }
+        size_t peak = resident_bytes();
+        if (peak > max_peak) max_peak = peak;
+        for (unsigned i = 0; i < count; ++i) {
+            int keep = scattered ? ((i / 16) % 20 == 0) : i >= count * 19 / 20;
+            if (!keep) {
+                pion_rc_dec(objects[i]);
+                objects[i] = NULL;
+            }
+        }
+        double trim_ms = trim();
+        total_trim_ms += trim_ms;
+        if (trim_ms > max_trim_ms) max_trim_ms = trim_ms;
+        size_t released = resident_bytes();
+        if (released > max_released) max_released = released;
+#ifdef PION_PROF
+        /* Read the profiler's last 95%-freed state before full cleanup. */
+        if (cycle + 1 == cycles) pion_prof_flush();
+#endif
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned char *p = objects[i];
+            if (!p) continue;
+            assert(*p == (unsigned char)(i + cycle));
+            pion_rc_dec(p);
+        }
+        trim();
+        if (cycle == 0 || cycle + 1 == cycles)
+            printf("round=%u peak_bytes=%zu after_95_bytes=%zu after_all_bytes=%zu trim_ms=%.3f\n",
+                   cycle + 1, peak, released, resident_bytes(), trim_ms);
+    }
+    free(objects);
+    printf("rss_start_bytes=%zu max_peak_bytes=%zu max_after_95_bytes=%zu trim_mean_ms=%.3f trim_max_ms=%.3f\n",
+           before, max_peak, max_released, total_trim_ms / cycles, max_trim_ms);
+}
+
+static void bench(unsigned batch, unsigned samples) {
+    enum { max_batch = 2048, pairs = 1 << 21 };
+    void *objects[max_batch];
+    for (unsigned sample = 0; sample <= samples; ++sample) {
+        double start = cpu_seconds();
+        unsigned checksum = 0;
+        for (unsigned i = 0; i < pairs; i += batch) {
+            for (unsigned j = 0; j < batch; ++j) {
+                unsigned char *p = pion_alloc_uninit(payload_size(i + j), PION_TAG_STRUCT, NULL);
+                *p = (unsigned char)(i + j);
+                objects[j] = p;
+            }
+            for (unsigned j = batch; j--;) {
+                checksum += *(unsigned char *)objects[j];
+                pion_rc_dec(objects[j]);
+            }
+        }
+        if (sample)
+            printf("ns_per_pair=%.3f checksum=%u\n",
+                   (cpu_seconds() - start) * 1e9 / pairs, checksum);
+    }
+}
+
+enum { thread_pairs = 4, rounds = 128, objects_per_round = 512 };
+static void *inbox, *outbox;
+
+static void *receive(void *channel) {
+    int64_t value;
+    if (!pion_chan_recv(channel, &value)) abort();
+    return (void *)(uintptr_t)value;
+}
+
+static void producer(void *arg) {
+    (void)arg;
+    for (unsigned r = 0; r < rounds; ++r) {
+        pion_rc_dec(receive(inbox));
+        void *a = pion_arr_new(objects_per_round, 1);
+        for (unsigned i = 0; i < objects_per_round; ++i) {
+            unsigned *v = pion_alloc_uninit(payload_size(i), PION_TAG_STRUCT, NULL);
+            *v = i + r;
+            pion_arr_push_owned(a, (int64_t)(uintptr_t)v);
+        }
+        pion_chan_send(outbox, (int64_t)(uintptr_t)a);
+        pion_rc_dec(a);
+        if (r % 8 == 0) trim();
+    }
+}
+
+static void consumer(void *arg) {
+    (void)arg;
+    for (unsigned r = 0; r < rounds; ++r) {
+        /* Transfer a frozen token in the opposite direction as well. */
+        void *token = pion_alloc(8, PION_TAG_STRUCT, NULL);
+        pion_chan_send(inbox, (int64_t)(uintptr_t)token);
+        pion_rc_dec(token);
+        PionArray *received = receive(outbox);
+        assert(pion_arr_len(received) == objects_per_round);
+        unsigned first = *(unsigned *)(uintptr_t)received->data[0];
+        for (unsigned i = 0; i < objects_per_round; ++i)
+            assert(*(unsigned *)(uintptr_t)received->data[i] == first + i);
+        pion_rc_dec(received);
+        if (r % 8 == 0) trim();
+    }
+}
+
+static void early_exit(void *arg) {
+    (void)arg;
+    void *a = pion_arr_new(8192, 1);
+    for (unsigned i = 0; i < 8192; ++i) {
+        unsigned *p = pion_alloc_uninit(payload_size(i), PION_TAG_STRUCT, NULL);
+        *p = i;
+        pion_arr_push_owned(a, (int64_t)(uintptr_t)p);
+    }
+    pion_chan_send(outbox, (int64_t)(uintptr_t)a);
+    pion_rc_dec(a);
+}
+
+static void threads(void) {
+    inbox = pion_chan_new(0, 1);
+    outbox = pion_chan_new(0, 1);
+    void *scope = pion_scope_begin();
+    for (unsigned i = 0; i < thread_pairs; ++i) {
+        pion_scope_spawn(scope, producer, NULL);
+        pion_scope_spawn(scope, consumer, NULL);
+    }
+    pion_scope_end(scope);
+
+    for (unsigned r = 0; r < 20; ++r) {
+        scope = pion_scope_begin();
+        pion_scope_spawn(scope, early_exit, NULL);
+        pion_scope_end(scope);
+        PionArray *a = receive(outbox);
+        assert(pion_arr_len(a) == 8192);
+        for (unsigned i = 0; i < 8192; ++i)
+            assert(*(unsigned *)(uintptr_t)a->data[i] == i);
+        pion_rc_dec(a);
+        trim();
+    }
+    pion_rc_dec(outbox);
+    pion_rc_dec(inbox);
+    puts("cross-thread frees and owner exit passed");
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+#ifdef PION_PROF
+    pion_prof_init();
+#endif
+    if (strcmp(argv[1], "memory") == 0) memory(0);
+    else if (strcmp(argv[1], "scattered") == 0) memory(1);
+    else if (strcmp(argv[1], "threads") == 0) threads();
+    else if (strcmp(argv[1], "hot") == 0) bench(1, 9);
+    else if (strcmp(argv[1], "batch") == 0) bench(2048, 9);
+    else return 2;
+    return 0;
+}
