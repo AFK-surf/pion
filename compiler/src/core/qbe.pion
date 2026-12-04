@@ -229,9 +229,13 @@ pub struct QbeGen {
   vmap_get_or_seen : Map[String, Bool]
   eq_fn_seen : Map[String, Bool]
   strings : Array[String]
-  string_ids : Map[String, Int]
+  string_keys : Array[Int64]
+  string_ids : Map[String, Int64]
+  string_used_ids : Map[Int64, Bool]
   cstrings : Array[String]
-  cstring_ids : Map[String, Int]
+  cstring_keys : Array[Int64]
+  cstring_ids : Map[String, Int64]
+  cstring_used_ids : Map[Int64, Bool]
   enum_consts : Array[QbeEnumConst]
   enum_const_seen : Map[String, Bool]
   /// Emitted `$pion_drop_slots_<suffix>` suffixes, in registration order.
@@ -367,7 +371,9 @@ pub struct QbeGen {
   mut assign_idx_ep : String
   mut next_tmp : Int
   mut next_lbl : Int
-  mut next_clo : Int
+  mut cur_fn_clo_tag : String
+  mut cur_fn_clo_idx : Int
+  clo_used_tags : Map[String, Bool]
   mut fn_start_tmp : Int
   mut fn_start_lbl : Int
   mut fn_inlined_cost : Int
@@ -30606,9 +30612,13 @@ fn qbe_new_for_target_name(
     vmap_get_or_seen: Map([]),
     eq_fn_seen: Map([]),
     strings: [],
+    string_keys: [],
     string_ids: Map([]),
+    string_used_ids: Map([]),
     cstrings: [],
+    cstring_keys: [],
     cstring_ids: Map([]),
+    cstring_used_ids: Map([]),
     enum_consts: [],
     enum_const_seen: Map([]),
     slot_drop_keys: [],
@@ -30746,7 +30756,9 @@ fn qbe_new_for_target_name(
     assign_idx_ep: "",
     next_tmp: 0,
     next_lbl: 0,
-    next_clo: 0,
+    cur_fn_clo_tag: "",
+    cur_fn_clo_idx: 0,
+    clo_used_tags: Map([]),
     fn_start_tmp: 0,
     fn_start_lbl: 0,
     fn_inlined_cost: 0,
@@ -31053,26 +31065,97 @@ fn qbe_alloc_stack_buf(g : QbeGen, bytes : Int) -> String {
 }
 
 ///|
-fn qbe_intern_string(g : QbeGen, s : String) -> Int {
+/// Deterministic, host-independent 64-bit FNV-1a with avalanche finalization.
+fn qbe_fnv1a64(s : String) -> Int64 {
+  let mut h : Int64 = -3750763034362895579L
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  let u1 = (h >> 33) & 2147483647L
+  h = (h ^ u1) * -49064778989728563L
+  let u2 = (h >> 33) & 2147483647L
+  h ^ u2
+}
+
+///|
+fn qbe_fn_hash8(sym : String) -> String {
+  let h = qbe_fnv1a64(sym)
+  let sb = StringBuilder()
+  let mut shift = 28
+  while shift >= 0 {
+    let nib = ((h >> shift) & 15L).to_int()
+    sb.write_char(qbe_hex_digit_char(nib))
+    shift = shift - 4
+  }
+  sb.to_string()
+}
+
+///|
+/// Reset function-local SSA numbering (`%t0`, `@..._0`, per-fn closure tags)
+/// at each standalone QBE function boundary so edits in earlier functions do
+/// not renumber temporaries, labels, or closures in later functions.
+fn qbe_begin_fn_counters(g : QbeGen, fn_sym : String) -> Unit {
+  g.next_tmp = 0
+  g.next_lbl = 0
+  g.fn_start_tmp = 0
+  g.fn_start_lbl = 0
+  g.cur_fn_clo_tag = qbe_fn_hash8(fn_sym)
+  g.cur_fn_clo_idx = 0
+}
+
+///|
+fn qbe_next_clo_tag(g : QbeGen) -> String {
+  let base = if g.cur_fn_clo_tag.length() > 0 { g.cur_fn_clo_tag } else { "g" }
+  let mut idx = g.cur_fn_clo_idx
+  let mut tag = base + "_" + idx.to_string()
+  if !g.verify_mono_in_progress {
+    while g.clo_used_tags.contains(tag) {
+      idx = idx + 1
+      tag = base + "_" + idx.to_string()
+    }
+    g.clo_used_tags.set(tag, true)
+  }
+  g.cur_fn_clo_idx = idx + 1
+  tag
+}
+
+///|
+/// Content-addressed non-negative 52-bit decimal ID for `$pion_str_<id>_hdr`
+/// (pure ASCII digits so QBE ELF64 `is_literal_label` keeps STT_SECTION).
+fn qbe_intern_string(g : QbeGen, s : String) -> Int64 {
   match g.string_ids.get(s) {
     Some(id) => id
     None => {
-      let id = g.strings.length()
+      let mut id = qbe_fnv1a64(s) & 4503599627370495L
+      while g.string_used_ids.contains(id) {
+        id = (id + 1L) & 4503599627370495L
+      }
       g.strings.push(s)
+      g.string_keys.push(id)
       g.string_ids.set(s, id)
+      g.string_used_ids.set(id, true)
       id
     }
   }
 }
 
 ///|
-fn qbe_intern_cstring(g : QbeGen, s : String) -> Int {
+/// Content-addressed non-negative 52-bit decimal ID for `$pion_cstr_<id>`.
+fn qbe_intern_cstring(g : QbeGen, s : String) -> Int64 {
   match g.cstring_ids.get(s) {
     Some(id) => id
     None => {
-      let id = g.cstrings.length()
+      let mut id = qbe_fnv1a64(s) & 4503599627370495L
+      while g.cstring_used_ids.contains(id) {
+        id = (id + 1L) & 4503599627370495L
+      }
       g.cstrings.push(s)
+      g.cstring_keys.push(id)
       g.cstring_ids.set(s, id)
+      g.cstring_used_ids.set(id, true)
       id
     }
   }
@@ -31315,7 +31398,7 @@ fn qbe_resolve_loc(g : QbeGen, sp : Span) -> (String, Int) {
 }
 
 ///|
-fn qbe_panic_loc(g : QbeGen, sp : Span) -> (Int, Int) {
+fn qbe_panic_loc(g : QbeGen, sp : Span) -> (Int64, Int) {
   let (file, line) = qbe_resolve_loc(g, sp)
   (qbe_intern_cstring(g, file), line)
 }
@@ -41360,17 +41443,16 @@ fn qbe_emit_closure_obj(
     ci = ci + 1
   }
 
-  let clo_id = g.next_clo
-  g.next_clo = clo_id + 1
+  let clo_tag = qbe_next_clo_tag(g)
   let fn_sym = if is_spawn {
-    "$pion_spawn_" + clo_id.to_string()
+    "$pion_spawn_" + clo_tag
   } else {
-    "$pion_clo_" + clo_id.to_string()
+    "$pion_clo_" + clo_tag
   }
   qbe_record_sym_span(
     g,
     fn_sym,
-    (if is_spawn { "spawn#" } else { "closure#" }) + clo_id.to_string(),
+    (if is_spawn { "spawn#" } else { "closure#" }) + clo_tag,
     "closure",
     sp,
   )
@@ -41465,7 +41547,7 @@ fn qbe_emit_closure_obj(
   if cap_locals.length() == 0 && cap_tparams.length() == 0 && !is_spawn {
     let env_sym = "$__pion_clo_env_" +
       g.pkg_prefix +
-      clo_id.to_string() +
+      clo_tag +
       "_hdr"
     g.clo_env_consts.push(
       "data " +
@@ -41509,10 +41591,10 @@ fn qbe_emit_closure_obj(
         qbe_slot_drop_arg(g, drop_slots)
       } else {
         // Rare >=63-capture polymorphic closure: emit paired drop + freeze ops.
-        let dsym = "$pion_drop_clo_" + clo_id.to_string()
-        let fsym = "$pion_freeze_clo_" + clo_id.to_string()
-        let osym = "$pion_ops_clo_" + clo_id.to_string()
-        qbe_record_sym_span(g, dsym, "drop(closure#" + clo_id.to_string() + ")", "drop", sp)
+        let dsym = "$pion_drop_clo_" + clo_tag
+        let fsym = "$pion_freeze_clo_" + clo_tag
+        let osym = "$pion_ops_clo_" + clo_tag
+        qbe_record_sym_span(g, dsym, "drop(closure#" + clo_tag + ")", "drop", sp)
         let dsb = StringBuilder()
         let fsb = StringBuilder()
         dsb.write_string("function " + dsym + "(l %p) {\n@start\n")
@@ -41568,11 +41650,11 @@ fn qbe_emit_closure_obj(
         QbeDropArg::{ tag_flags: 8192, drop_val: osym }
       }
     } else if has_tparam_cap {
-      let dsym = "$pion_drop_clo_" + clo_id.to_string()
+      let dsym = "$pion_drop_clo_" + clo_tag
       qbe_record_sym_span(
         g,
         dsym,
-        "drop(closure#" + clo_id.to_string() + ")",
+        "drop(closure#" + clo_tag + ")",
         "drop",
         sp,
       )
@@ -41754,6 +41836,8 @@ fn qbe_emit_closure_obj(
   let saved_fn_cleanup_nodes = g.fn_cleanup_nodes
   let clo_before_tmp = g.next_tmp
   let clo_before_lbl = g.next_lbl
+  let saved_clo_tag = g.cur_fn_clo_tag
+  let saved_clo_idx = g.cur_fn_clo_idx
   let saved_scopes = g.scopes
   let saved_breaks = g.loop_breaks
   let saved_conts = g.loop_conts
@@ -41830,8 +41914,7 @@ fn qbe_emit_closure_obj(
     Some(sb) => sb
     None => StringBuilder()
   }
-  g.fn_start_tmp = g.next_tmp
-  g.fn_start_lbl = g.next_lbl
+  qbe_begin_fn_counters(g, fn_sym)
   g.fn_inlined_cost = 0
   qbe_fn_cleanup_begin(g, true)
   g.scopes = []
@@ -42020,8 +42103,12 @@ fn qbe_emit_closure_obj(
   g.fn_buf_pool_body.push(g.fn_body)
   g.fn_allocs = saved_allocs
   g.fn_body = saved_body
-  g.fn_start_tmp = saved_fn_start_tmp + (g.next_tmp - clo_before_tmp)
-  g.fn_start_lbl = saved_fn_start_lbl + (g.next_lbl - clo_before_lbl)
+  g.next_tmp = clo_before_tmp
+  g.next_lbl = clo_before_lbl
+  g.fn_start_tmp = saved_fn_start_tmp
+  g.fn_start_lbl = saved_fn_start_lbl
+  g.cur_fn_clo_tag = saved_clo_tag
+  g.cur_fn_clo_idx = saved_clo_idx
   g.fn_inlined_cost = saved_fn_inlined_cost
   g.fn_cleanup_enabled = saved_fn_cleanup_enabled
   g.fn_ret_slot = saved_fn_ret_slot
@@ -43086,7 +43173,7 @@ fn qbe_emit_method_call_sret(
 }
 
 ///|
-fn qbe_build_int_to_str_radix_fn(msg_id : Int, file_id : Int) -> String {
+fn qbe_build_int_to_str_radix_fn(msg_id : Int64, file_id : Int64) -> String {
   let sb = StringBuilder()
   sb.write_string("function l $__pion_int_to_str_radix(l %v, l %radix, w %is_signed) {\n")
   sb.write_string("@start\n")
@@ -60035,9 +60122,8 @@ fn qbe_emit_expr_inner(
         _ => {
           let fv = qbe_emit_expr(g, f_expr, Some(TFn([], TUnit)))
           if g.target_wasm {
-            let tid = g.next_clo
-            g.next_clo = tid + 1
-            let tsym = "$pion_spawn_tramp_" + tid.to_string()
+            let tid = qbe_next_clo_tag(g)
+            let tsym = "$pion_spawn_tramp_" + tid
             g.extra_fns.push(
               "function " +
               tsym +
@@ -73505,10 +73591,14 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
   match finfo_opt {
     None => ()
     Some(finfo) => {
+      let sym = if fd.receiver_type != "" {
+        qbe_local_method_sym(g, fd.receiver_type, fd.name)
+      } else {
+        qbe_local_fn_sym(g, fd.name)
+      }
       g.fn_allocs.reset()
       g.fn_body.reset()
-      g.fn_start_tmp = g.next_tmp
-      g.fn_start_lbl = g.next_lbl
+      qbe_begin_fn_counters(g, sym)
       g.fn_inlined_cost = 0
       qbe_fn_cleanup_begin(g, true)
       g.scopes = []
@@ -73621,11 +73711,6 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
       g.cur_tparams = []
       g.live_tparams = []
 
-      let sym = if fd.receiver_type != "" {
-        qbe_local_method_sym(g, fd.receiver_type, fd.name)
-      } else {
-        qbe_local_fn_sym(g, fd.name)
-      }
       qbe_record_sym(
         g,
         sym,
@@ -73797,8 +73882,7 @@ fn qbe_emit_extern_fn_decl(
       }
       g.fn_allocs.reset()
       g.fn_body.reset()
-      g.fn_start_tmp = g.next_tmp
-      g.fn_start_lbl = g.next_lbl
+      qbe_begin_fn_counters(g, "$" + ed.c_symbol)
       g.fn_inlined_cost = 0
       qbe_fn_cleanup_begin(g, true)
       g.scopes = []
@@ -73968,10 +74052,16 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
       match iinfo.methods.get(md.name) {
         None => ()
         Some(finfo) => {
+          let sym = qbe_impl_method_sym(
+            g,
+            iinfo.pkg_name,
+            iinfo.trait_name,
+            iinfo.target_type,
+            md.name,
+          )
           g.fn_allocs.reset()
           g.fn_body.reset()
-          g.fn_start_tmp = g.next_tmp
-          g.fn_start_lbl = g.next_lbl
+          qbe_begin_fn_counters(g, sym)
           g.fn_inlined_cost = 0
           qbe_fn_cleanup_begin(g, true)
           g.scopes = []
@@ -74023,13 +74113,6 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
           qbe_fn_cleanup_flush(g)
           g.in_verify = false
 
-          let sym = qbe_impl_method_sym(
-            g,
-            iinfo.pkg_name,
-            iinfo.trait_name,
-            iinfo.target_type,
-            md.name,
-          )
           qbe_record_sym(g, sym, c_target + "::" + md.name, "impl", md.span.file, md.span.line)
           if g.tc.multi_pkg || g.unit_mode {
             out.write_string("export ")
@@ -74074,8 +74157,7 @@ fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
 
   g.fn_allocs.reset()
   g.fn_body.reset()
-  g.fn_start_tmp = g.next_tmp
-  g.fn_start_lbl = g.next_lbl
+  qbe_begin_fn_counters(g, req.sym)
   g.fn_inlined_cost = 0
   qbe_fn_cleanup_begin(g, true)
   g.scopes = []
@@ -74305,7 +74387,8 @@ fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
       ci = ci + 1
       let saved_tmp = g.next_tmp
       let saved_lbl = g.next_lbl
-      let saved_clo = g.next_clo
+      let saved_clo_tag = g.cur_fn_clo_tag
+      let saved_clo_idx = g.cur_fn_clo_idx
       let saved_extra = g.extra_fns.length()
       let saved_clo_env = g.clo_env_consts.length()
       let scratch_sb = StringBuilder()
@@ -74337,7 +74420,8 @@ fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
       }
       g.next_tmp = saved_tmp
       g.next_lbl = saved_lbl
-      g.next_clo = saved_clo
+      g.cur_fn_clo_tag = saved_clo_tag
+      g.cur_fn_clo_idx = saved_clo_idx
       match g.mono_canon_rep_ssa.get(creq.sym) {
         Some(exp_fp) =>
           if got_fp != exp_fp {
@@ -76067,7 +76151,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   while si < g.strings.length() {
     let s = g.strings[si]
     out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(si.to_string())
+    out.write_string(g.string_keys[si].to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
     if qbe_str_is_ascii(s) {
       out.write_string(s.length().to_string())
@@ -76086,7 +76170,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let mut csi = 0
   while csi < g.cstrings.length() {
     out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(csi.to_string())
+    out.write_string(g.cstring_keys[csi].to_string())
     out.write_string(" = { ")
     qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
@@ -76414,11 +76498,10 @@ fn qbe_const_expr_is_pure_d(g : QbeGen, expr : Expr, depth : Int) -> Bool {
 }
 
 ///|
-fn qbe_reset_init_const_fn_state(g : QbeGen, cur_lbl : String) -> Unit {
+fn qbe_reset_init_const_fn_state(g : QbeGen, cur_lbl : String, fn_sym : String) -> Unit {
   g.fn_allocs.reset()
   g.fn_body.reset()
-  g.fn_start_tmp = g.next_tmp
-  g.fn_start_lbl = g.next_lbl
+  qbe_begin_fn_counters(g, fn_sym)
   g.fn_inlined_cost = 0
   qbe_fn_cleanup_begin(g, false)
   g.scopes = []
@@ -76812,7 +76895,7 @@ fn qbe_emit_init_consts_block(
   let use_helpers = has_wasm_pure || runtime_consts.length() > 16
 
   if !use_helpers {
-    qbe_reset_init_const_fn_state(g, if g.target_wasm { "@_ic_run" } else { "@start" })
+    qbe_reset_init_const_fn_state(g, if g.target_wasm { "@_ic_run" } else { "@start" }, init_sym)
     qbe_scope_push(g)
     let mut dpi = 0
     while dpi < dep_pkg_names.length() {
@@ -76906,12 +76989,12 @@ fn qbe_emit_init_consts_block(
         chunk_open = false
         chunk_cnt = 0
       }
-      qbe_reset_init_const_fn_state(g, "@start")
+      let icp_sym = "$pion_icp_" + g.pkg_prefix + "const_" + cd.name
+      qbe_reset_init_const_fn_state(g, "@start", icp_sym)
       qbe_scope_push(g)
       qbe_emit_one_const_init(g, tc, cd)
       qbe_scope_pop(g)
       qbe_emit_term(g, "ret")
-      let icp_sym = "$pion_icp_" + g.pkg_prefix + "const_" + cd.name
       helper_fns.write_string("function ")
       helper_fns.write_string(icp_sym)
       helper_fns.write_string("() {\n@start\n")
@@ -76923,7 +77006,11 @@ fn qbe_emit_init_consts_block(
       top_calls.write_string("()\n")
     } else {
       if !chunk_open {
-        qbe_reset_init_const_fn_state(g, "@start")
+        qbe_reset_init_const_fn_state(
+          g,
+          "@start",
+          "$pion_" + g.pkg_prefix + "init_chunk_" + chunk_idx.to_string(),
+        )
         qbe_scope_push(g)
         chunk_open = true
         chunk_cnt = 0
@@ -77365,8 +77452,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       let cd = const_decls[ci]
       g.fn_allocs.reset()
       g.fn_body.reset()
-      g.fn_start_tmp = g.next_tmp
-      g.fn_start_lbl = g.next_lbl
+      qbe_begin_fn_counters(g, "$pion_init_const_" + cd.name)
       g.fn_inlined_cost = 0
       qbe_fn_cleanup_begin(g, false)
       g.scopes = []
@@ -77482,7 +77568,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   while si < g.strings.length() {
     let s = g.strings[si]
     out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(si.to_string())
+    out.write_string(g.string_keys[si].to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
     if qbe_str_is_ascii(s) {
       out.write_string(s.length().to_string())
@@ -77501,7 +77587,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   let mut csi = 0
   while csi < g.cstrings.length() {
     out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(csi.to_string())
+    out.write_string(g.cstring_keys[csi].to_string())
     out.write_string(" = { ")
     qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
@@ -77845,8 +77931,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     let td = test_decls[ti]
     g.fn_allocs.reset()
     g.fn_body.reset()
-    g.fn_start_tmp = g.next_tmp
-    g.fn_start_lbl = g.next_lbl
+    qbe_begin_fn_counters(g, "$pion_test_fn_" + ti.to_string())
     g.fn_inlined_cost = 0
     qbe_fn_cleanup_begin(g, false)
     g.scopes = []
@@ -77926,7 +78011,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   while si < g.strings.length() {
     let s = g.strings[si]
     out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(si.to_string())
+    out.write_string(g.string_keys[si].to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
     if qbe_str_is_ascii(s) {
       out.write_string(s.length().to_string())
@@ -77945,7 +78030,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   let mut csi = 0
   while csi < g.cstrings.length() {
     out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(csi.to_string())
+    out.write_string(g.cstring_keys[csi].to_string())
     out.write_string(" = { ")
     qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")
@@ -78266,8 +78351,7 @@ pub fn emit_qbe_benches_target(
     qbe_record_sym(g, bsym, "bench " + td.name, "bench", td.span.file, td.span.line)
     g.fn_allocs.reset()
     g.fn_body.reset()
-    g.fn_start_tmp = g.next_tmp
-    g.fn_start_lbl = g.next_lbl
+    qbe_begin_fn_counters(g, bsym)
     g.fn_inlined_cost = 0
     qbe_fn_cleanup_begin(g, false)
     g.scopes = []
@@ -78339,7 +78423,7 @@ pub fn emit_qbe_benches_target(
   let sid_run = qbe_intern_string(g, "--run")
   let sid_prof = qbe_intern_string(g, "--prof-win")
   let sid_prefix = qbe_intern_string(g, "PION_BENCH_US ")
-  let bench_line_sids : Array[Int] = []
+  let bench_line_sids : Array[Int64] = []
   bi = 0
   while bi < bench_names.length() {
     bench_line_sids.push(qbe_intern_string(g, bi.to_string() + "\t" + bench_names[bi]))
@@ -78379,7 +78463,7 @@ pub fn emit_qbe_benches_target(
   while si < g.strings.length() {
     let s = g.strings[si]
     out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(si.to_string())
+    out.write_string(g.string_keys[si].to_string())
     out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
     if qbe_str_is_ascii(s) {
       out.write_string(s.length().to_string())
@@ -78398,7 +78482,7 @@ pub fn emit_qbe_benches_target(
   let mut csi = 0
   while csi < g.cstrings.length() {
     out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(csi.to_string())
+    out.write_string(g.cstring_keys[csi].to_string())
     out.write_string(" = { ")
     qbe_emit_str_bytes_data(out, g.cstrings[csi])
     out.write_string(" }\n")

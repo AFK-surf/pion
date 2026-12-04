@@ -5,8 +5,9 @@
 #      chunk objects listed by its `obj/<unit key>.objs` manifest; the binary
 #      behaves exactly like the unsplit `--emit-ssa` build.
 #   2. A warm rebuild reuses every chunk (no new objects).
-#   3. Editing one function late in the big unit recompiles only the chunks
-#      whose SSA changed, not the whole unit.
+#   3. Editing one function late OR early (with a new string literal & closure)
+#      in the big unit recompiles only the chunks whose SSA changed, not the
+#      whole unit.
 #   4. A chunk object evicted behind the manifest's back, or a corrupt
 #      manifest, is rebuilt instead of trusted.
 #   5. A package without `main` keeps one object per unit.
@@ -45,18 +46,22 @@ PION
 # gen.pion: 2400 functions (half private, with their own string data) so the
 # unit's SSA is well past the 4 MiB chunk threshold.
 gen() {
-  python3 - "$1" <<'PY'
+  python3 - "$1" "${2:-0}" <<'PY'
 import sys
 last = int(sys.argv[1])
+early = int(sys.argv[2])
 n = 2400
 out = []
 for k in range(n):
     vis = "pub " if k % 2 == 0 else ""
     c = last if k == n - 1 else k * 7 + 3
+    extra = ""
+    if k == 0 and early != 0:
+        extra = f'  let f = fn(z : Int) -> Int {{ z + {early} }}; let _es = "early_edit_str_{early}"; acc = acc + f(_es.length())\n'
     out.append(f"""{vis}fn gen_{k}(x : Int) -> Int {{
   let s = "gen_{k}_" + x.to_string()
   let mut acc = x + {c}
-  let mut i = 0
+{extra}  let mut i = 0
   while i < 6 {{
     acc = (acc * 31 + s.length() + i) % 1000003
     if acc % 7 == 3 {{
@@ -126,6 +131,22 @@ REF3="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
 NEW3=$(( $(nobj) - N1 ))
 echo "edit: $OUT3, $NEW3 new objects for a unit of $CHUNKS chunks"
 [ "$NEW3" -ge 1 ] && [ "$NEW3" -lt "$CHUNKS" ] || fail "edit recompiled $NEW3 objects, expected 1..$((CHUNKS - 1))"
+
+# 3b. Edit the very first function (gen_0) with a brand-new string literal and
+#     closure: per-function %tN/label numbering + content-addressed literals +
+#     per-fn closure symbols keep later chunks byte-identical (1..2 new objects,
+#     never a full-unit recompile).
+N3="$(nobj)"
+gen 12345 77 > "$TMP_DIR/app/gen.pion"
+"$PIONC" build -o "$TMP_DIR/app3b" "$TMP_DIR/app"
+OUT3B="$("$TMP_DIR/app3b")"
+REF3B="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
+[ "$OUT3B" = "$REF3B" ] || fail "early-edited split build output ($OUT3B) != unsplit reference ($REF3B)"
+[ "$OUT3B" != "$OUT3" ] || fail "early edit did not change the output"
+NEW3B=$(( $(nobj) - N3 ))
+echo "early edit: $OUT3B, $NEW3B new objects for a unit of $CHUNKS chunks"
+[ "$NEW3B" -ge 1 ] && [ "$NEW3B" -lt "$CHUNKS" ] || fail "early edit recompiled $NEW3B objects, expected 1..$((CHUNKS - 1))"
+OUT3="$OUT3B"
 
 # 4a. A chunk object evicted behind the manifest's back is rebuilt.
 VICTIM="$(python3 - "$OBJ" <<'PY'
