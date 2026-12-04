@@ -79,6 +79,10 @@ dump_active_bg_logs() {
       tail -n 40 "$_log" >&2 || true
     fi
   done
+  if [ -s "$TMP_DIR/msvc_watch.log" ]; then
+    echo "=== [interrupted MSVC_WATCH] ===" >&2
+    cat "$TMP_DIR/msvc_watch.log" >&2 || true
+  fi
 }
 cleanup() {
   _ec=$?
@@ -741,7 +745,20 @@ def discover_msvc_direct(vs_root):
     lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "ucrt", "x64"))
     lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "um", "x64"))
     msvc_bin = os.path.join(msvc_dir, "bin", "Hostx64", "x64")
-    return (";".join(inc_dirs), ";".join(lib_dirs), msvc_bin if os.path.isdir(msvc_bin) else ""), None
+    vs_slash = vs_root.rstrip("\\/") + "\\"
+    vc_slash = msvc_dir.rstrip("\\/") + "\\"
+    kits_slash = kits_root.rstrip("\\/") + "\\"
+    sdk_slash = sdk_ver.rstrip("\\/") + "\\"
+    return (
+        ";".join(inc_dirs),
+        ";".join(lib_dirs),
+        msvc_bin if os.path.isdir(msvc_bin) else "",
+        vs_slash,
+        vc_slash,
+        kits_slash,
+        sdk_slash,
+        sdk_ver,
+    ), None
 
 t0 = time.perf_counter()
 res, reason = discover_msvc_direct(vs_path)
@@ -752,8 +769,14 @@ def bat_esc(s):
 
 with open(out_bat, "w", encoding="utf-8") as f:
     if res is not None:
-        inc, lib, msvc_bin = res
+        inc, lib, msvc_bin, vs_slash, vc_slash, kits_slash, sdk_slash, sdk_ver = res
         print(f"[MSVC_TIMER] env_direct {now} ({dt_ms:.0f}ms)", flush=True)
+        f.write(f'set "VSINSTALLDIR={bat_esc(vs_slash)}"\r\n')
+        f.write(f'set "VCToolsInstallDir={bat_esc(vc_slash)}"\r\n')
+        f.write(f'set "WindowsSdkDir={bat_esc(kits_slash)}"\r\n')
+        f.write(f'set "WindowsSDKVersion={bat_esc(sdk_slash)}"\r\n')
+        f.write(f'set "UniversalCRTSdkDir={bat_esc(kits_slash)}"\r\n')
+        f.write(f'set "UCRTVersion={bat_esc(sdk_ver)}"\r\n')
         f.write(f'set "INCLUDE={bat_esc(inc)}"\r\n')
         f.write(f'set "LIB={bat_esc(lib)}"\r\n')
         if msvc_bin:
@@ -800,7 +823,44 @@ echo [MSVC_TIMER] after_build5_winlib_miss %TIME%
 EOF
 MSVC_BAT_WIN="$(cygpath -w "$MSVC_BAT")"
 MSVC_RC=0
+python3 - "$MSVC_CS_CAS/obj" "$TMP_DIR/win_msvc_cstub_1.trace" "$TMP_DIR/msvc_watch.log" <<'PYW' &
+import datetime, os, subprocess, sys, time
+obj_dir, tr1, out_log = sys.argv[1:]
+t0 = time.monotonic()
+with open(out_log, "w", encoding="utf-8") as f:
+    for _ in range(30):
+        time.sleep(5)
+        dt = time.monotonic() - t0
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+        objs = sorted(os.listdir(obj_dir)) if os.path.isdir(obj_dir) else []
+        stage = [x for x in objs if x.startswith("cstub_stage")]
+        rt_o = [x for x in objs if x.startswith("pion_rt_msvc")]
+        cstubs = [x for x in objs if x.startswith("cstub_") and x.endswith(".o")]
+        tr_lines = sum(1 for _ in open(tr1, "rb")) if os.path.isfile(tr1) else 0
+        procs = ""
+        try:
+            tl = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], text=True, timeout=3)
+            hits = []
+            for line in tl.splitlines():
+                low = line.lower()
+                for k in ("clang", "pionc", "link.exe", "lld-link", "msmpeng"):
+                    if f'"{k}' in low:
+                        hits.append(line.split(",")[0].strip('"'))
+                        break
+            procs = ",".join(sorted(hits))
+        except Exception as e:
+            procs = f"err:{e}"
+        f.write(f"[MSVC_WATCH +{dt:5.1f}s {now}] rt={len(rt_o)} cstub_o={len(cstubs)} stage={len(stage)} tr1_lines={tr_lines} procs=[{procs}]\n")
+        f.flush()
+PYW
+MSVC_WATCH_PID=$!
 MSYS_NO_PATHCONV=1 cmd.exe /c "$MSVC_BAT_WIN" || MSVC_RC=$?
+kill "$MSVC_WATCH_PID" 2>/dev/null || true
+wait "$MSVC_WATCH_PID" 2>/dev/null || true
+if [ -s "$TMP_DIR/msvc_watch.log" ]; then
+  echo "=== [MSVC_WATCH] ==="
+  cat "$TMP_DIR/msvc_watch.log" || true
+fi
 echo "=== [WIN_CSTUB_PAR MSVC] cold build trace ==="
 cat "$TMP_DIR/win_msvc_cstub_1.trace" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] warm build trace ==="
