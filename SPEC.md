@@ -575,6 +575,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void    pion_world_eprintln(void *w, void *s);`
 - `void*   pion_world_read_line(void *w, int32_t *ok_out);` (`io_read_line(world) -> Option[String]`, strips trailing `\n` / `\r\n`, `None` on immediate EOF)
 - `void*   pion_world_fs_read(void *w, void *path_str, int32_t *ok_out);` (`fs_read -> Result[String, String]`)
+- `void*   pion_world_fs_read_strict(void *w, void *path_str, int32_t as_bytes, int32_t *status_out);` (`fs_read_if_exists(world, path) -> Result[Option[String], String]`, `fs_read_bytes_if_exists(world, path) -> Result[Option[Bytes], String]`; opens with `O_CLOEXEC | O_NONBLOCK | O_NOCTTY` on POSIX / `_wopen(_O_RDONLY | _O_BINARY | _O_NOINHERIT)` on Windows, verifies regular disk file `S_ISREG` / `_S_IFREG`, sets `*status_out = 1` + owned value on success, `0` + `NULL` strictly on `ENOENT` (distinguishing missing path from `ENOTDIR`/`EACCES` when inspecting ancestors on Windows), and `-1` + `strerror` on directories, FIFOs/devices, permission/path/IO errors, or size `> PION_MAX_CONTAINER_LEN`)
 - `int32_t pion_world_fs_write(void *w, void *path_str, void *content_str);` (`fs_write -> Result[Unit, String]`)
 - `void*   pion_world_fs_read_bytes(void *w, void *path_str, int32_t *ok_out);` (`fs_read_bytes -> Result[Bytes, String]`)
 - `int32_t pion_world_fs_write_bytes(void *w, void *path_str, void *bytes_obj);` (`fs_write_bytes -> Result[Unit, String]`)
@@ -602,6 +603,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   - `char*   pion_fs_readlink(const char *path);` (single-hop POSIX `readlink` returning a `malloc`-allocated raw symlink target string or `NULL` on non-link/error; returns `NULL` on Windows for fail-closed handling; used by `cstub` multi-hop symlink chain race checking)
 - `void*   pion_world_fs_list_dir(void *w, void *path_str);` (MUST return entries sorted lexicographically for deterministic builds!)
 - `int32_t pion_world_fs_remove(void *w, void *path_str);` (for CAS LRU eviction; returns 1 on success)
+- `void*   pion_world_fs_remove_strict(void *w, void *path_str, int32_t *status_out);` (`fs_remove_if_exists(world, path) -> Result[Bool, String]`; sets `*status_out = 1` + `NULL` when removed, `0` + `NULL` strictly on `ENOENT` (`Ok(false)`), and `-1` + `strerror` on directories, `ENOTDIR`, permission, or IO errors)
 - `int32_t pion_world_fs_rename(void *w, void *old_path, void *new_path);` (for atomic concurrent CAS writes; returns 1 on success)
 - `int64_t pion_world_fs_size(void *w, void *path_str);` (file size in bytes, or -1 if missing)
 - `void*   pion_world_fs_lstat(void *w, void *path_str, int32_t *ok_out);` (`fs_lstat(world, path) -> Result[String, String]`, POSIX `lstat` formatted as `"<kind>|<size>|<exec01>|<mtime_ms>|<dev>"` where `<kind>` is `file`/`dir`/`link`/`other`, or `Err(strerror(errno))`)
@@ -611,8 +613,8 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void*   pion_world_fs_read_range_nofollow(void *w, void *path_str, int64_t offset, int64_t length, int64_t expected_size, int32_t *ok_out);` (`fs_read_range_nofollow(world, path, offset : Int64, length : Int, expected_size : Int64) -> Result[Bytes, String]`; TOCTOU-safe `lstat` + `open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` + `fstat` + `pread` loop, returns `Err("changed")` on any mismatch/symlink/size change)
 - `void*   pion_world_env_get(void *w, void *name_str, int32_t *ok_out);`
 - `int64_t pion_world_clock_ms(void *w);`
-- `int32_t pion_world_exec(void *w, void *argv_arr);` (fork/execvp waitpid, returns exit code)
-- `void*   pion_world_exec_capture(void *w, void *argv_arr, int32_t *exit_code_out);` (`proc_exec_capture -> Result[String, String]`; `Ok(stdout)` if exit code == 0, else `Err("exit <code>: <stdout>")`)
+- `int32_t pion_world_exec(void *w, void *argv_arr);` (fork/execvp waitpid on POSIX; `STARTUPINFOEXA` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` on Windows explicitly whitelisting only deduplicated inheritable stdio handles — or `bInheritHandles = FALSE` when none are inheritable — so unrelated handles do not leak into `pion_world_exec` children; `std/proc` spawns separately; returns exit code)
+- `void*   pion_world_exec_capture(void *w, void *argv_arr, int32_t *exit_code_out);` (`proc_exec_capture -> Result[String, String]`; uses the same Windows `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` stdio whitelist for `pion_world_exec_capture`/`pion_world_exec_capture_bytes`; `Ok(stdout)` if exit code == 0, else `Err("exit <code>: <stdout>")`)
 - `void*   pion_world_exec_capture_bytes(void *w, void *argv_arr, int32_t *exit_code_out);` (`proc_exec_capture_bytes(world, argv : Array[String]) -> Result[Bytes, String]`; silences child stderr to `/dev/null`, preserves raw stdout bytes including `\0`, `Ok(bytes)` if exit code == 0 else `Err("exit <code>")`)
 - `void*   pion_sha256_hex(void *s);` (pure SHA-256 hex digest for CAS cache keys!)
 

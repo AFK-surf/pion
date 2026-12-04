@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <direct.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <io.h>
 #include <limits.h>
@@ -25,7 +26,6 @@
 #endif
 
 #include "pion_rt.h"
-
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -3701,57 +3701,163 @@ static PION_NOINLINE PION_IO_FN void *pion_wide_to_str(const wchar_t *w) {
 }
 #endif
 
-static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(void *path_str, int as_bytes, int32_t *ok_out) {
-    if (ok_out) *ok_out = 0;
+static PION_NOINLINE PION_IO_FN void *pion_errno_str(int err);
+
+#ifdef _WIN32
+/* Distinguish true ENOENT (missing leaf or missing parent directory) from
+ * ENOTDIR (an ancestor component exists as a non-directory file) or EACCES/EIO
+ * on a blocked ancestor lookup when CRT _wopen/_wunlink reports ENOENT. */
+static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
+    size_t n = wcslen(wp);
+    wchar_t *tmp = (wchar_t *)PION_RT_MALLOC((n + 1) * sizeof(wchar_t));
+    if (!tmp) return ENOMEM;
+    memcpy(tmp, wp, (n + 1) * sizeof(wchar_t));
+    int err = ENOENT;
+    while (n > 0) {
+        while (n > 0 && !PION_WSEP(tmp[n - 1])) n--;
+        while (n > 0 && PION_WSEP(tmp[n - 1])) n--;
+        if (n == 0 || (n == 2 && tmp[1] == L':')) break;
+        tmp[n] = L'\0';
+        DWORD attr = GetFileAttributesW(tmp);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) err = ENOTDIR;
+            break;
+        }
+        DWORD gle = GetLastError();
+        if (gle != ERROR_FILE_NOT_FOUND && gle != ERROR_PATH_NOT_FOUND) {
+            err = (gle == ERROR_ACCESS_DENIED || gle == ERROR_SHARING_VIOLATION) ? EACCES : EIO;
+            break;
+        }
+    }
+    PION_RT_FREE(tmp);
+    return err;
+}
+#endif
+
+static PION_NOINLINE PION_IO_FN char *pion_read_fd_all(
+    int fd, size_t init_cap, size_t *out_len, int *err_out) {
+    const size_t max_len = (size_t)PION_MAX_CONTAINER_LEN;
+    char *buf = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        if (n == cap) {
+            if (cap > max_len) { *err_out = EFBIG; goto fail; }
+            size_t grow = cap ? cap * 2 : init_cap;
+            if (grow > max_len + 1) grow = max_len + 1;
+            char *more = (char *)PION_RT_REALLOC(buf, grow);
+            if (!more) { *err_out = ENOMEM; goto fail; }
+            buf = more;
+            cap = grow;
+        }
+#ifdef _WIN32
+        unsigned int want = (cap - n) > 0x40000000u ? 0x40000000u : (unsigned int)(cap - n);
+        int got = _read(fd, buf + n, want);
+#else
+        ssize_t got = read(fd, buf + n, cap - n);
+        if (got < 0 && errno == EINTR) continue;
+#endif
+        if (got < 0) { *err_out = errno; goto fail; }
+        if (got == 0) {
+            if (n > max_len) { *err_out = EFBIG; goto fail; }
+            *out_len = n;
+            return buf;
+        }
+        n += (size_t)got;
+    }
+fail:
+    PION_RT_FREE(buf);
+    return NULL;
+}
+
+/* mode bits: bit 0 = as_bytes, bit 1 = strict_tri */
+static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
+    void *path_str, int mode, int32_t *status_out) {
+    int as_bytes = mode & 1;
+    int strict_tri = mode & 2;
+    if (status_out) *status_out = strict_tri ? -1 : 0;
+    int err = EINVAL;
+    int fd = -1;
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    FILE *f = wp ? _wfopen(wp, L"rbN") : NULL;
-    pion_wfree(wp, wb);
+    if (wp) {
+        fd = _wopen(wp, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+        if (fd < 0) {
+            err = errno;
+            if (strict_tri && err == ENOENT) err = pion_win_check_enoent(wp);
+        }
+        pion_wfree(wp, wb);
+    }
 #else
     const char *cpath = pion_path_cstr(path_str);
-    FILE *f = cpath ? fopen(cpath, "rb") : NULL;
-#endif
-    void *out = NULL;
-    if (f) {
-        long sz;
-        if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0) {
-            /* Reserve room for the managed header only for a representable String.
-             * malloc failure and incomplete reads still take the ordinary IO error path.
-             * Bytes retain their allocator's capacity/free-class contract. */
-            size_t prefix = as_bytes ? 0 : sizeof(PionHeader) + sizeof(PionString);
-            char *allocation = (char *)PION_RT_MALLOC(prefix + (size_t)sz + 1);
-            if (allocation && (sz == 0 || fread(allocation + prefix, 1, (size_t)sz, f) == (size_t)sz)) {
-                if (as_bytes) {
-                    out = pion_bytes_from_ptr(allocation, sz);
-                } else {
-                    /* Same length limit as pion_str_from_cstr on the staged copy. */
-                    if ((uint64_t)sz > (uint64_t)PION_MAX_CONTAINER_LEN) pion_die_len();
-                    PionString *str = (PionString *)pion_alloc_uninit_slow(
-#ifdef PION_PROF
-                        (uint32_t)(sizeof(PionString) + (size_t)sz + 1),
-#else
-                        0,
-#endif
-                        PION_TAG_STRING, NULL, (PionHeader *)allocation);
-                    str->len = sz;
-                    str->data[sz] = 0;
-                    out = str;
-                    allocation = NULL;
-                }
-            }
-            PION_RT_FREE(allocation);
-        }
-        fclose(f);
+    if (cpath) {
+        int open_flags = O_RDONLY | O_CLOEXEC | (strict_tri ? (O_NONBLOCK | O_NOCTTY) : 0);
+        do { fd = open(cpath, open_flags); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) err = errno;
     }
-    if (!out) return as_bytes ? pion_bytes_alloc_uninit(0) : pion_empty_str();
-    if (ok_out) *ok_out = 1;
-    return out;
+#endif
+    if (fd < 0) {
+        if (strict_tri && err == ENOENT) {
+            if (status_out) *status_out = 0;
+            return NULL;
+        }
+        goto fail;
+    }
+    char *buf = NULL;
+    size_t n = 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    int st_rc = _fstat64(fd, &st);
+#define PION_ST_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#define PION_ST_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#else
+    struct stat st;
+    int st_rc = fstat(fd, &st);
+#define PION_ST_ISDIR(m) S_ISDIR(m)
+#define PION_ST_ISREG(m) S_ISREG(m)
+#endif
+    if (st_rc != 0) {
+        err = errno;
+    } else if (PION_ST_ISDIR(st.st_mode)) {
+        err = EISDIR;
+    } else {
+        int is_reg = PION_ST_ISREG(st.st_mode);
+        if (strict_tri && !is_reg) {
+            err = EINVAL;
+        } else if (is_reg && (uint64_t)st.st_size > (uint64_t)PION_MAX_CONTAINER_LEN) {
+            err = EFBIG;
+        } else {
+            size_t init_cap = (is_reg && st.st_size > 0) ? (size_t)st.st_size + 1 : 256u;
+            buf = pion_read_fd_all(fd, init_cap, &n, &err);
+        }
+    }
+#undef PION_ST_ISDIR
+#undef PION_ST_ISREG
+#ifdef _WIN32
+    _close(fd);
+#else
+    close(fd);
+#endif
+    if (buf) {
+        void *out = as_bytes ? pion_bytes_from_ptr(buf, (int64_t)n)
+                             : pion_str_from_cstr(buf, (int64_t)n);
+        PION_RT_FREE(buf);
+        if (status_out) *status_out = 1;
+        return out;
+    }
+fail:
+    if (strict_tri) return pion_errno_str(err);
+    return as_bytes ? pion_bytes_alloc_uninit(0) : pion_empty_str();
 }
 
 PION_IO_FN void *pion_world_fs_read(void *w_ptr, void *path_str, int32_t *ok_out) {
     (void)w_ptr;
     return pion_read_file_obj(path_str, 0, ok_out);
+}
+
+PION_IO_FN void *pion_world_fs_read_strict(void *w_ptr, void *path_str, int32_t as_bytes, int32_t *status_out) {
+    (void)w_ptr;
+    return pion_read_file_obj(path_str, (as_bytes != 0) | 2, status_out);
 }
 
 static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, const char *mode,
@@ -3995,15 +4101,38 @@ PION_IO_FN void *pion_world_fs_list_dir(void *w_ptr, void *path_str) {
     return arr;
 }
 
-PION_IO_FN int32_t pion_world_fs_remove(void *w_ptr, void *path_str) {
+PION_IO_FN void *pion_world_fs_remove_strict(void *w_ptr, void *path_str, int32_t *status_out) {
     (void)w_ptr;
+    int err = EINVAL;
+    int32_t st = -1;
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
     wchar_t *wp = pion_wpath(path_str, wb);
-    int ok = wp && DeleteFileW(wp);
-    pion_wfree(wp, wb);
-    return ok;
+    if (wp) {
+        if (_wunlink(wp) == 0) st = 1;
+        else if ((err = errno) == ENOENT && (err = pion_win_check_enoent(wp)) == ENOENT) st = 0;
+        pion_wfree(wp, wb);
+    }
 #else
+    const char *cpath = pion_path_cstr(path_str);
+    if (cpath) {
+        if (unlink(cpath) == 0) st = 1;
+        else if (errno == ENOENT) st = 0;
+        else err = errno;
+    }
+#endif
+    if (status_out) *status_out = st;
+    return st < 0 ? pion_errno_str(err) : NULL;
+}
+
+PION_IO_FN int32_t pion_world_fs_remove(void *w_ptr, void *path_str) {
+#ifdef _WIN32
+    int32_t st = -1;
+    void *e = pion_world_fs_remove_strict(w_ptr, path_str, &st);
+    if (e) pion_rc_dec(e);
+    return st == 1 ? 1 : 0;
+#else
+    (void)w_ptr;
     const char *cpath = pion_path_cstr(path_str);
     return cpath && unlink(cpath) == 0 ? 1 : 0;
 #endif
@@ -4011,9 +4140,9 @@ PION_IO_FN int32_t pion_world_fs_remove(void *w_ptr, void *path_str) {
 
 #ifdef _WIN32
 /* Retry transient Windows sharing/access violations on rename (e.g. AV scanners
- * briefly inspecting a newly closed temp file). Primary handle-inheritance fix
- * is `N` (_O_NOINHERIT) on `_wfopen` so sibling `CreateProcessA` children never
- * inherit open file handles. */
+ * briefly inspecting a newly closed temp file). Runtime file opens also pass
+ * `_O_NOINHERIT` / `N`, and `pion_world_exec*` spawns restrict handle inheritance
+ * via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. */
 static PION_NOINLINE PION_IO_FN int pion_win_move_replace(const wchar_t *wo, const wchar_t *wn) {
     if (!wo || !wn) return 0;
     for (int tries = 0; tries < 5; tries++) {
@@ -4567,6 +4696,72 @@ static PION_NOINLINE PION_IO_FN int32_t pion_posix_wait_pid(pid_t pid) {
 }
 #endif
 
+#ifdef _WIN32
+/* Spawn a child process inheriting ONLY the explicit deduplicated inheritable
+ * stdio handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST so unrelated inheritable
+ * handles (such as Winsock sockets) are never leaked into child processes. */
+static PION_NOINLINE PION_IO_FN BOOL pion_win_spawn_process(
+    char *cmdline, HANDLE h_in, HANDLE h_out, HANDLE h_err, int use_std, PROCESS_INFORMATION *pi) {
+    memset(pi, 0, sizeof(*pi));
+    STARTUPINFOEXA siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOA);
+    if (use_std) {
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = h_in;
+        siex.StartupInfo.hStdOutput = h_out;
+        siex.StartupInfo.hStdError = h_err;
+    }
+    HANDLE raw[3] = {
+        use_std ? h_in : GetStdHandle(STD_INPUT_HANDLE),
+        use_std ? h_out : GetStdHandle(STD_OUTPUT_HANDLE),
+        use_std ? h_err : GetStdHandle(STD_ERROR_HANDLE),
+    };
+    HANDLE list[3];
+    DWORD n = 0;
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = raw[i];
+        DWORD fl = 0;
+        if (!h || h == INVALID_HANDLE_VALUE || !GetHandleInformation(h, &fl) || !(fl & HANDLE_FLAG_INHERIT)) {
+            continue;
+        }
+        DWORD j = 0;
+        while (j < n && list[j] != h) j++;
+        if (j == n) list[n++] = h;
+    }
+    BOOL inherit = FALSE;
+    DWORD flags = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
+    if (n > 0) {
+        SIZE_T attr_sz = 0;
+        (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+        al = attr_sz > 0 ? (LPPROC_THREAD_ATTRIBUTE_LIST)PION_RT_MALLOC(attr_sz) : NULL;
+        if (al && InitializeProcThreadAttributeList(al, 1, 0, &attr_sz)) {
+            if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          list, (SIZE_T)n * sizeof(HANDLE), NULL, NULL)) {
+                siex.StartupInfo.cb = (DWORD)sizeof(siex);
+                siex.lpAttributeList = al;
+                flags = EXTENDED_STARTUPINFO_PRESENT;
+            } else {
+                DeleteProcThreadAttributeList(al);
+                PION_RT_FREE(al);
+                al = NULL;
+            }
+        } else {
+            PION_RT_FREE(al);
+            al = NULL;
+        }
+        inherit = TRUE;
+    }
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, inherit, flags, NULL, NULL, &siex.StartupInfo, pi);
+    if (al) {
+        DeleteProcThreadAttributeList(al);
+        PION_RT_FREE(al);
+    }
+    return ok;
+}
+#endif
+
 PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
     (void)w_ptr;
 #ifdef _WIN32
@@ -4574,13 +4769,9 @@ PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
     if (!arr || arr->len <= 0) return -1;
     char *cmdline = pion_win_build_cmdline(arr);
     if (!cmdline) return -1;
-    STARTUPINFOA si;
     PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = (DWORD)sizeof(si);
     AcquireSRWLockExclusive(&g_pion_spawn_lock);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = pion_win_spawn_process(cmdline, NULL, NULL, NULL, 0, &pi);
     ReleaseSRWLockExclusive(&g_pion_spawn_lock);
     PION_RT_FREE(cmdline);
     if (!ok) return 127;
@@ -4634,16 +4825,10 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
         nul_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
-    STARTUPINFOA si;
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_err = (silence_stderr && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = (DWORD)sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = wr;
-    si.hStdError = (silence_stderr && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = pion_win_spawn_process(cmdline, h_in, wr, h_err, 1, &pi);
     CloseHandle(wr);
     if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
     ReleaseSRWLockExclusive(&g_pion_spawn_lock);
@@ -4653,28 +4838,13 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
         if (exit_code_out) *exit_code_out = 127;
         return NULL;
     }
-    size_t cap = 4096;
-    size_t len = 0;
+    size_t cap = 4096, len = 0;
     char *buf = (char *)PION_RT_MALLOC(cap);
-    if (!buf) {
-        CloseHandle(rd);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        return NULL;
-    }
-    for (;;) {
+    while (buf) {
         if (len + 4096 > cap) {
             cap *= 2;
             char *nb = (char *)PION_RT_REALLOC(buf, cap);
-            if (!nb) {
-                PION_RT_FREE(buf);
-                CloseHandle(rd);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-                return NULL;
-            }
+            if (!nb) { PION_RT_FREE(buf); buf = NULL; break; }
             buf = nb;
         }
         DWORD n = 0;
@@ -4689,6 +4859,7 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
     (void)GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (!buf) return NULL;
     if (exit_code_out) *exit_code_out = (int32_t)code;
     if (out_len) *out_len = len;
     return buf;
@@ -4739,24 +4910,14 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
         return NULL;
     }
 
-    size_t cap = 4096, len = 0;
-    char *buf = (char *)PION_RT_MALLOC(cap);
-    while (buf) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            char *nb = (char *)PION_RT_REALLOC(buf, cap);
-            if (!nb) { PION_RT_FREE(buf); buf = NULL; break; }
-            buf = nb;
-        }
-        ssize_t n = read(pfd[0], buf + len, cap - len);
-        if (n > 0) len += (size_t)n;
-        else if (n == 0 || errno != EINTR) break;
-    }
+    int dummy_err = 0;
+    size_t len = 0;
+    char *buf = pion_read_fd_all(pfd[0], 4096u, &len, &dummy_err);
     close(pfd[0]);
     int32_t code = pion_posix_wait_pid(pid);
     if (!buf) return NULL;
     if (exit_code_out) *exit_code_out = code;
-    *out_len = len;
+    if (out_len) *out_len = len;
     return buf;
 #endif
 }

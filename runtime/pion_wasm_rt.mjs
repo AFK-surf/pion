@@ -2820,6 +2820,55 @@ export function createPionRuntime(options = {}) {
       return makePionStr("");
     }
   }
+  function isTrueEnoent(p, e) {
+    if (!e || e.code !== "ENOENT") return false;
+    if (typeof process === "undefined" || process.platform !== "win32") return true;
+    let cur = p.replace(/[\\/]+$/, "");
+    while (true) {
+      const idx = Math.max(cur.lastIndexOf("/"), cur.lastIndexOf("\\"));
+      if (idx <= 0 || (idx === 2 && cur[1] === ":")) return true;
+      cur = cur.slice(0, idx);
+      try {
+        return nodeFs.statSync(cur).isDirectory();
+      } catch (se) {
+        if (!se || se.code !== "ENOENT") return false;
+      }
+    }
+  }
+  function pion_world_fs_read_strict(_w, pathStr, asBytes, statusOut) {
+    const sp = pNum(statusOut);
+    const setSt = (v) => { if (sp) { syncViews(); dv.setInt32(sp, v, true); } };
+    if (!nodeFs) { setSt(-1); return makePionStr("fs unavailable"); }
+    const p = readPionStr(pathStr);
+    if (!p || p.indexOf("\0") >= 0) { setSt(-1); return makePionStr("invalid path"); }
+    let fd = -1;
+    try {
+      const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NONBLOCK || 0);
+      fd = nodeFs.openSync(p, flags);
+      const st = nodeFs.fstatSync(fd);
+      if (!st.isFile()) {
+        setSt(-1);
+        return makePionStr(st.isDirectory() ? "is a directory" : "not a regular file");
+      }
+      const data = nodeFs.readFileSync(fd);
+      setSt(1);
+      if (asBytes) {
+        const b = pion_bytes_new(BigInt(data.length));
+        const pb = pNum(b);
+        syncViews();
+        const dp = Number(dv.getBigInt64(pb + 16, true));
+        u8.set(data, dp);
+        return b;
+      }
+      return makePionStrFromBytes(data);
+    } catch (e) {
+      if (isTrueEnoent(p, e)) { setSt(0); return 0n; }
+      setSt(-1);
+      return makePionStr((e && (e.message || e.code)) || "fs_read_if_exists failed");
+    } finally {
+      if (fd >= 0) { try { nodeFs.closeSync(fd); } catch {} }
+    }
+  }
   function pion_world_fs_write(_w, pathStr, contentStr) {
     if (!nodeFs) return 0;
     try {
@@ -2886,6 +2935,22 @@ export function createPionRuntime(options = {}) {
   function pion_world_fs_remove(_w, pathStr) {
     if (!nodeFs) return 0;
     try { nodeFs.rmSync(readPionStr(pathStr), { recursive: true, force: true }); return 1; } catch { return 0; }
+  }
+  function pion_world_fs_remove_strict(_w, pathStr, statusOut) {
+    const sp = pNum(statusOut);
+    const setSt = (v) => { if (sp) { syncViews(); dv.setInt32(sp, v, true); } };
+    if (!nodeFs) { setSt(-1); return makePionStr("fs unavailable"); }
+    const p = readPionStr(pathStr);
+    if (!p || p.indexOf("\0") >= 0) { setSt(-1); return makePionStr("invalid path"); }
+    try {
+      nodeFs.unlinkSync(p);
+      setSt(1);
+      return 0n;
+    } catch (e) {
+      if (isTrueEnoent(p, e)) { setSt(0); return 0n; }
+      setSt(-1);
+      return makePionStr((e && (e.message || e.code)) || "fs_remove_if_exists failed");
+    }
   }
   function pion_world_fs_rename(_w, oldP, newP) {
     if (!nodeFs) return 0;
@@ -3111,10 +3176,10 @@ export function createPionRuntime(options = {}) {
       pion_world_print, pion_world_println, pion_world_eprintln,
       pion_world_read_line, pion_world_clock_ms, pion_world_env_get,
       pion_clock_monotonic_us, pion_fs_mmap_ro, pion_fs_write_atomic_bytes,
-      pion_world_fs_read, pion_world_fs_write, pion_world_fs_read_bytes,
+      pion_world_fs_read, pion_world_fs_read_strict, pion_world_fs_write, pion_world_fs_read_bytes,
       pion_world_fs_write_bytes, pion_world_fs_append, pion_world_fs_mtime_ms,
       pion_world_fs_exists, pion_world_fs_is_dir, pion_world_fs_mkdir_p,
-      pion_world_fs_list_dir, pion_world_fs_remove, pion_world_fs_rename,
+      pion_world_fs_list_dir, pion_world_fs_remove, pion_world_fs_remove_strict, pion_world_fs_rename,
       pion_world_fs_size, pion_world_fs_lstat, pion_world_fs_readlink,
       pion_world_fs_symlink, pion_world_fs_chmod, pion_world_fs_read_range_nofollow,
       pion_world_exec, pion_world_exec_capture, pion_world_exec_capture_bytes,

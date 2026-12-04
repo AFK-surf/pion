@@ -200,10 +200,11 @@ case "$UNAME_S:$UNAME_M" in
     export MACOSX_DEPLOYMENT_TARGET
     RT_FLAGS="$RT_FLAGS -mmacosx-version-min=$_mac_ver"
     RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
-    # Apple Clang enables cold-code splitting by default, outlining ~19 tiny
-    # `pion_die` traps into separate `.cold.*` local symbols (~1.2 KB of Mach-O
-    # symbol/reloc/prologue bloat) without speeding up hot paths. Probe with
-    # `-Xclang` so non-Apple compilers skip it cleanly.
+    # Apple Clang enables cold-code splitting by default, outlining 15 tiny
+    # `pion_die` tail stubs plus 4 larger cold blocks into `.cold.*` local
+    # Mach-O symbols (~0.9 KB on Xcode 16.4 / ~1.2 KB on Clang 21 of symbol/
+    # reloc/prologue overhead) with no measurable hot-path regression. Probe
+    # with `-Xclang` so non-Apple compilers skip it cleanly.
     if printf 'int x;\n' | "$CC" -Werror -Xclang -fno-split-cold-code -x c -c - -o /dev/null 2>/dev/null; then
       RT_FLAGS="$RT_FLAGS -Xclang -fno-split-cold-code"
     fi
@@ -238,7 +239,7 @@ case "$UNAME_S:$UNAME_M" in
     fi
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
-    STRIP_MODE="none"
+    STRIP_MODE="coff"
     # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`
     # cannot tell, the toolchain in use decides (scripts/win-arch.sh).
     . "$ROOT_DIR/scripts/win-arch.sh"
@@ -250,6 +251,7 @@ case "$UNAME_S:$UNAME_M" in
         # them on COFF), so it carries ~12 KB of relocations: its own budget.
         RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
         RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
+        STRIP_MODE="none"
         RT_BUDGET=73728
         ;;
     esac
@@ -444,7 +446,7 @@ set +f
 
 if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
   strip -x "$RT_OBJ"
-elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$RT_OBJ"
 fi
 

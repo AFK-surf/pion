@@ -1,0 +1,138 @@
+///| Cross-platform (Native + Wasm32 + Windows) E2E test for tri-state strict FS
+///| builtins: `fs_read_if_exists`, `fs_read_bytes_if_exists`, `fs_remove_if_exists`.
+
+pub fn main(world : World) -> Int {
+  let base = match env_get(world, "PION_FS_TRISTATE_DIR") {
+    Some(d) => d
+    None =>
+      match env_get(world, "TMPDIR") {
+        Some(d) => d
+        None =>
+          match env_get(world, "TEMP") {
+            Some(d) => d
+            None => "/tmp"
+          }
+      }
+  }
+  let ts = clock_now_ms(world)
+  let dir = base + "/pion_fs_tristate_\{ts}"
+  if !fs_mkdir_p(world, dir) {
+    return 1
+  }
+  let sub = dir + "/sub"
+  if !fs_mkdir_p(world, sub) {
+    return 2
+  }
+
+  // 1. Existing text file & binary file with embedded NUL
+  let txt_path = dir + "/hello.txt"
+  match fs_write(world, txt_path, "hello-tristate") {
+    Ok(_) => ()
+    Err(_) => return 3
+  }
+  match fs_read_if_exists(world, txt_path) {
+    Ok(Some(s)) => if s != "hello-tristate" { return 4 }
+    _ => return 5
+  }
+
+  let bin_path = dir + "/bin.dat"
+  let raw = Bytes::new(4)
+  raw[0] = b'\x00'
+  raw[1] = b'A'
+  raw[2] = b'\x7f'
+  raw[3] = b'\xff'
+  match fs_write_bytes(world, bin_path, raw) {
+    Ok(_) => ()
+    Err(_) => return 6
+  }
+  match fs_read_bytes_if_exists(world, bin_path) {
+    Ok(Some(bs)) => {
+      if bs.length() != 4 || bs[0] != b'\x00' || bs[1] != b'A' || bs[2] != b'\x7f' || bs[3] != b'\xff' {
+        return 7
+      }
+    }
+    _ => return 8
+  }
+
+  // 2. Empty file -> Ok(Some("")) / Ok(Some(empty bytes)), NOT Ok(None)
+  let empty_path = dir + "/empty.dat"
+  match fs_write(world, empty_path, "") {
+    Ok(_) => ()
+    Err(_) => return 9
+  }
+  match fs_read_if_exists(world, empty_path) {
+    Ok(Some(s)) => if s.length() != 0 { return 10 }
+    _ => return 11
+  }
+  match fs_read_bytes_if_exists(world, empty_path) {
+    Ok(Some(bs)) => if bs.length() != 0 { return 12 }
+    _ => return 13
+  }
+
+  // 3. Missing leaf and missing parent -> Ok(None)
+  match fs_read_if_exists(world, dir + "/missing.txt") {
+    Ok(None) => ()
+    _ => return 14
+  }
+  match fs_read_bytes_if_exists(world, dir + "/no_parent/missing.dat") {
+    Ok(None) => ()
+    _ => return 15
+  }
+
+  // 4. Real errors MUST return Err(...), never Ok(None)
+  match fs_read_if_exists(world, sub) {
+    Err(e) => if e.length() == 0 { return 16 }
+    _ => return 17
+  }
+  match fs_read_bytes_if_exists(world, sub) {
+    Err(e) => if e.length() == 0 { return 18 }
+    _ => return 19
+  }
+  match fs_read_if_exists(world, txt_path + "/not_a_dir") {
+    Err(e) => if e.length() == 0 { return 20 }
+    _ => return 21
+  }
+  let nul_path = txt_path + "\0tail"
+  match fs_read_if_exists(world, nul_path) {
+    Err(e) => if e.length() == 0 { return 22 }
+    _ => return 23
+  }
+
+  // 5. fs_remove_if_exists: true once, false on repeat/missing, Err on dir/ENOTDIR/NUL
+  match fs_remove_if_exists(world, empty_path) {
+    Ok(true) => ()
+    _ => return 24
+  }
+  match fs_remove_if_exists(world, empty_path) {
+    Ok(false) => ()
+    _ => return 25
+  }
+  match fs_remove_if_exists(world, dir + "/no_parent/missing.dat") {
+    Ok(false) => ()
+    _ => return 26
+  }
+  match fs_remove_if_exists(world, sub) {
+    Err(e) => if e.length() == 0 { return 27 }
+    _ => return 28
+  }
+  match fs_remove_if_exists(world, txt_path + "/not_a_dir") {
+    Err(e) => if e.length() == 0 { return 29 }
+    _ => return 30
+  }
+  match fs_remove_if_exists(world, nul_path) {
+    Err(e) => if e.length() == 0 { return 31 }
+    _ => return 32
+  }
+  // Original file must still exist untouched after NUL/ENOTDIR attempts.
+  match fs_remove_if_exists(world, txt_path) {
+    Ok(true) => ()
+    _ => return 33
+  }
+  match fs_remove_if_exists(world, bin_path) {
+    Ok(true) => ()
+    _ => return 34
+  }
+
+  io_println(world, "fs_tristate_io ok")
+  0
+}
