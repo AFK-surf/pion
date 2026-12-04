@@ -32631,6 +32631,154 @@ fn qbe_expr_may_early_exit(g : QbeGen, e : Expr) -> Bool {
 }
 
 ///|
+/// Native drop argument of a struct literal of `sinfo` once its fields are typed
+/// (`slot_tys`) and known to be set (`overridden`): the static null drop when every
+/// RC field of an all-immutable literal without `..base` is `Option`'s own `None`,
+/// the header slot mask of a non-generic struct, or the dynamic slot mask of a
+/// generic one.
+fn qbe_struct_lit_drop_arg(
+  g : QbeGen,
+  sinfo : StructInfo,
+  fields : Array[FieldInit],
+  has_spread : Bool,
+  subst : Map[String, Ty],
+  slot_tys : Array[Ty],
+  overridden : Array[Bool],
+  payload_sz : Int,
+) -> QbeWideDropArg {
+  let n_fields = sinfo.field_names.length()
+  let mut all_immut_struct = !has_spread
+  if all_immut_struct {
+    let mut mk = 0
+    while mk < n_fields {
+      if sinfo.field_muts[mk] || !overridden[mk] {
+        all_immut_struct = false
+        break
+      }
+      mk = mk + 1
+    }
+  }
+  let mut all_obj_fields_static_null = all_immut_struct
+  if all_obj_fields_static_null {
+    let mut fk = 0
+    while fk < n_fields {
+      let concrete_fk = subst_ty(
+        subst_ty(sinfo.field_tys[fk], subst),
+        g.cur_type_subst,
+      )
+      let eff_fk = if ty_has_unresolved(concrete_fk) { slot_tys[fk] } else { concrete_fk }
+      let needs_drop_fk = qbe_is_obj_ty(g, eff_fk) ||
+        match eff_fk {
+          TParam(tn) => qbe_tp_live(g, tn)
+          _ => false
+        }
+      if needs_drop_fk {
+        let mut is_null_lit = false
+        let mut ffi = 0
+        while ffi < fields.length() {
+          if fields[ffi].name == sinfo.field_names[fk] {
+            // Only `Option`'s own `None` is the static null pointer:
+            // a local / parameter / const / fn named `None` or another
+            // enum's `X::None` is a live value that needs its drop.
+            let is_opt_field = match concrete_fk {
+              TOption(_) => true
+              _ =>
+                match slot_tys[fk] {
+                  TOption(_) => true
+                  _ => false
+                }
+            }
+            is_null_lit = match fields[ffi].value {
+              EIdent(idn, _) => is_opt_field && qbe_ident_is_option_none(g, idn)
+              EPath(q, mem, _) => is_opt_field && q == "Option" && mem == "None"
+              // `()` into an RC field (e.g. `dyn Trait` with
+              // `impl Trait for Unit`) is boxed on the heap.
+              _ => false
+            }
+            break
+          }
+          ffi = ffi + 1
+        }
+        if !is_null_lit {
+          all_obj_fields_static_null = false
+          break
+        }
+      }
+      fk = fk + 1
+    }
+  }
+  if all_obj_fields_static_null {
+    QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
+  } else if sinfo.decl.type_params.length() == 0 {
+    let obj_slots : Array[Int] = []
+    let mut k = 0
+    while k < sinfo.field_tys.length() {
+      if qbe_is_obj_ty(g, sinfo.field_tys[k]) {
+        obj_slots.push(k)
+      }
+      k = k + 1
+    }
+    qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, obj_slots))
+  } else {
+    let obj_slots : Array[Int] = []
+    let tp_names : Array[String] = []
+    let tp_slots : Array[Array[Int]] = []
+    let mut k = 0
+    while k < n_fields {
+      let concrete_ty = subst_ty(
+        subst_ty(sinfo.field_tys[k], subst),
+        g.cur_type_subst,
+      )
+      let eff_ty = if ty_has_unresolved(concrete_ty) { slot_tys[k] } else { concrete_ty }
+      if qbe_is_obj_ty(g, eff_ty) {
+        obj_slots.push(k)
+      } else {
+        match eff_ty {
+          TParam(tn) =>
+            if qbe_tp_live(g, tn) {
+              qbe_add_tp_drop_slot(tp_names, tp_slots, tn, k)
+            }
+          _ => ()
+        }
+      }
+      k = k + 1
+    }
+    qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
+  }
+}
+
+///|
+/// Parent-first allocation of a native non-generic struct literal without `..base`
+/// whose field initializers call functions: allocating the parent before running the
+/// initializers hands it the slab slot ahead of whatever they allocate, so trees are
+/// laid out in the pre-order their traversals and parent-first frees follow (instead
+/// of children before parents). Enabled only when no initializer may leave the
+/// literal early (`?`, `return`, `break`, `continue`): the uninitialized object is
+/// then never reachable from any exit path (native panics abort), so it needs no
+/// cleanup code. `PION_J2_DISABLE=parent_first` (bit `512`) turns it off.
+fn qbe_struct_lit_parent_first(g : QbeGen, sinfo : StructInfo, fields : Array[FieldInit]) -> Bool {
+  if g.target_wasm ||
+    g.block_term ||
+    (g.j2_disable_mask & 512) != 0 ||
+    sinfo.decl.type_params.length() != 0 ||
+    sinfo.field_names.length() == 0 {
+    return false
+  }
+  let mut has_call = false
+  let mut i = 0
+  while i < fields.length() {
+    if qbe_expr_may_early_exit(g, fields[i].value) {
+      return false
+    }
+    if !has_call && !qbe_loop_has_no_calls_expr(g, fields[i].value) {
+      has_call = true
+    }
+    i = i + 1
+  }
+  has_call
+}
+
+///|
 /// `exits[k]`: some argument evaluated after position `k` may leave the call early.
 fn qbe_arg_guards(g : QbeGen, args : Array[Expr], order : Array[Int]) -> QbeArgGuards {
   let exits : Array[Bool] = []
@@ -57792,6 +57940,37 @@ fn qbe_emit_expr_inner(
               ri = ri - 1
             }
           }
+          let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
+          let mut pf_obj = ""
+          let mut pf_drop = QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
+          if spread_opt is None && qbe_struct_lit_parent_first(g, sinfo, fields) {
+            let pf_over : Array[Bool] = Array::make(n_fields, false)
+            fi = 0
+            while fi < fields.length() {
+              let mut j = 0
+              while j < n_fields {
+                if sinfo.field_names[j] == fields[fi].name {
+                  pf_over[j] = true
+                  break
+                }
+                j = j + 1
+              }
+              fi = fi + 1
+            }
+            pf_drop = qbe_struct_lit_drop_arg(g, sinfo, fields, false, subst, slot_tys, pf_over, payload_sz)
+            pf_obj = qbe_tmp(g)
+            qbe_emit(
+              g,
+              pf_obj +
+              " =l call $pion_alloc_uninit(w " +
+              (payload_sz + pf_drop.tail_words.length() * 8).to_string() +
+              ", w " +
+              (4 + pf_drop.tag_flags).to_string() +
+              ", l " +
+              pf_drop.drop_val +
+              ")",
+            )
+          }
           let deferred_rc_slots : Array[Int] = []
           fi = 0
           while fi < fields.length() {
@@ -57906,107 +58085,19 @@ fn qbe_emit_expr_inner(
             fi = fi + 1
           }
           qbe_release_guards(g, guards)
-          let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
-          let mut all_immut_struct = match spread_opt {
-            None => true
-            Some(_) => false
-          }
-          if all_immut_struct {
-            let mut mk = 0
-            while mk < n_fields {
-              if sinfo.field_muts[mk] || !overridden[mk] {
-                all_immut_struct = false
-                break
-              }
-              mk = mk + 1
-            }
-          }
-          let mut all_obj_fields_static_null = all_immut_struct
-          if all_obj_fields_static_null {
-            let mut fk = 0
-            while fk < n_fields {
-              let concrete_fk = subst_ty(
-                subst_ty(sinfo.field_tys[fk], subst),
-                g.cur_type_subst,
-              )
-              let eff_fk = if ty_has_unresolved(concrete_fk) { slot_tys[fk] } else { concrete_fk }
-              let needs_drop_fk = qbe_is_obj_ty(g, eff_fk) ||
-                match eff_fk {
-                  TParam(tn) => qbe_tp_live(g, tn)
-                  _ => false
-                }
-              if needs_drop_fk {
-                let mut is_null_lit = false
-                let mut ffi = 0
-                while ffi < fields.length() {
-                  if fields[ffi].name == sinfo.field_names[fk] {
-                    // Only `Option`'s own `None` is the static null pointer:
-                    // a local / parameter / const / fn named `None` or another
-                    // enum's `X::None` is a live value that needs its drop.
-                    let is_opt_field = match concrete_fk {
-                      TOption(_) => true
-                      _ =>
-                        match slot_tys[fk] {
-                          TOption(_) => true
-                          _ => false
-                        }
-                    }
-                    is_null_lit = match fields[ffi].value {
-                      EIdent(idn, _) => is_opt_field && qbe_ident_is_option_none(g, idn)
-                      EPath(q, mem, _) => is_opt_field && q == "Option" && mem == "None"
-                      // `()` into an RC field (e.g. `dyn Trait` with
-                      // `impl Trait for Unit`) is boxed on the heap.
-                      _ => false
-                    }
-                    break
-                  }
-                  ffi = ffi + 1
-                }
-                if !is_null_lit {
-                  all_obj_fields_static_null = false
-                  break
-                }
-              }
-              fk = fk + 1
-            }
-          }
-          let drop_arg = if all_obj_fields_static_null {
-            QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
-          } else if sinfo.decl.type_params.length() == 0 {
-            let obj_slots : Array[Int] = []
-            let mut k = 0
-            while k < sinfo.field_tys.length() {
-              if qbe_is_obj_ty(g, sinfo.field_tys[k]) {
-                obj_slots.push(k)
-              }
-              k = k + 1
-            }
-            qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, obj_slots))
+          let drop_arg = if pf_obj != "" {
+            pf_drop
           } else {
-            let obj_slots : Array[Int] = []
-            let tp_names : Array[String] = []
-            let tp_slots : Array[Array[Int]] = []
-            let mut k = 0
-            while k < n_fields {
-              let concrete_ty = subst_ty(
-                subst_ty(sinfo.field_tys[k], subst),
-                g.cur_type_subst,
-              )
-              let eff_ty = if ty_has_unresolved(concrete_ty) { slot_tys[k] } else { concrete_ty }
-              if qbe_is_obj_ty(g, eff_ty) {
-                obj_slots.push(k)
-              } else {
-                match eff_ty {
-                  TParam(tn) =>
-                    if qbe_tp_live(g, tn) {
-                      qbe_add_tp_drop_slot(tp_names, tp_slots, tn, k)
-                    }
-                  _ => ()
-                }
-              }
-              k = k + 1
-            }
-            qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
+            qbe_struct_lit_drop_arg(
+              g,
+              sinfo,
+              fields,
+              spread_opt is Some(_),
+              subst,
+              slot_tys,
+              overridden,
+              payload_sz,
+            )
           }
           if can_reuse && drop_arg.tail_words.length() == 0 {
             match base_qv_opt {
@@ -58168,7 +58259,7 @@ fn qbe_emit_expr_inner(
               None => ()
             }
           }
-          let obj = qbe_tmp(g)
+          let obj = if pf_obj != "" { pf_obj } else { qbe_tmp(g) }
           if g.target_wasm &&
             (n_fields == 2 || n_fields == 3 || n_fields == 4) &&
             deferred_rc_slots.length() == 0 {
@@ -58190,21 +58281,23 @@ fn qbe_emit_expr_inner(
             }
             qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
           } else {
-            let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
-            let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
-            qbe_emit(
-              g,
-              obj +
-              " =l call " +
-              alloc_fn +
-              "(w " +
-              alloc_sz.to_string() +
-              ", w " +
-              (4 + drop_arg.tag_flags).to_string() +
-              ", l " +
-              drop_arg.drop_val +
-              ")",
-            )
+            if pf_obj == "" {
+              let alloc_fn = if n_fields > 0 { "$pion_alloc_uninit" } else { "$pion_alloc" }
+              let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
+              qbe_emit(
+                g,
+                obj +
+                " =l call " +
+                alloc_fn +
+                "(w " +
+                alloc_sz.to_string() +
+                ", w " +
+                (4 + drop_arg.tag_flags).to_string() +
+                ", l " +
+                drop_arg.drop_val +
+                ")",
+              )
+            }
             let mut k = 0
             while k < n_fields {
               let p = qbe_tmp(g)
