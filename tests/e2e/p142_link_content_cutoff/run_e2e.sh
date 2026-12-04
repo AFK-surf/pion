@@ -47,7 +47,10 @@ fail() {
 # build <slot> <expected bin trace word: MISS | HIT>
 build() {
   mkdir -p "$TMP_DIR/$1"
-  "$PIONC" build --release -o "$TMP_DIR/$1/app" "$TMP_DIR/app" 2> "$TMP_DIR/$1.trace" || fail "build $1"
+  "$PIONC" build --release -o "$TMP_DIR/$1/app" "$TMP_DIR/app" 2> "$TMP_DIR/$1.trace" || {
+    cat "$TMP_DIR/$1.trace" >&2
+    fail "build $1"
+  }
   grep -q "\] bin=app $2 key=" "$TMP_DIR/$1.trace" || {
     cat "$TMP_DIR/$1.trace" >&2
     fail "$1: expected bin $2"
@@ -114,8 +117,8 @@ same_bin b1 b2 || fail "b2 must be the cached b1"
 [ "$(panic_line b2)" = "3" ] || fail "b2 panic line"
 
 # 2. A leading comment shifts the panic line baked into the SSA: never reuse.
-sed -i.bak '1i\
-// leading comment shifts every line' "$SRC"
+{ printf '// leading comment shifts every line\n'; cat "$SRC"; } > "$SRC.tmp"
+mv "$SRC.tmp" "$SRC"
 build b3 MISS
 [ "$(panic_line b3)" = "4" ] || fail "b3 must report the shifted panic line 4"
 
@@ -127,7 +130,8 @@ same_bin b3 b4 || fail "b4 must be the cached b3"
 [ "$(panic_line b4)" = "4" ] || fail "b4 panic line"
 
 # 4. A constant change reaches codegen: relink with the new behaviour.
-sed -i.bak 's/x > 3/x > 30/' "$SRC"
+sed 's/x > 3/x > 30/' "$SRC" > "$SRC.tmp"
+mv "$SRC.tmp" "$SRC"
 build b5 MISS
 [ "$("$TMP_DIR/b5/app")" = "6" ] || fail "b5 output"
 
