@@ -131,7 +131,7 @@ PY
   fi
 }
 
-echo "=== fsum/hstat/osha [1/5]: cold, first incremental (MISS), no-op (HIT) ==="
+echo "=== fsum/hstat/osha [1/7]: cold, first incremental (MISS), no-op (HIT) ==="
 build "$CAS" || fail "cold build failed"
 expect_run "v-21:126" cold
 build "$CAS" || fail "first incremental failed"
@@ -147,7 +147,7 @@ expect_fsum HIT no-op
 expect_run "v-21:126" no-op
 echo "  cold -> MISS (recorded) -> HIT (OK)"
 
-echo "=== fsum/hstat/osha [2/5]: body edit keeps the summary, signature edit replaces it ==="
+echo "=== fsum/hstat/osha [2/7]: body edit keeps the summary, signature edit replaces it ==="
 sed 's/acc = acc + xs\[i\]/acc = acc + xs[i] + 1/' "$SRC/b.pion" > "$SRC/b.new" && mv "$SRC/b.new" "$SRC/b.pion"
 build "$CAS" || fail "body edit failed"
 expect_fsum HIT "body edit"
@@ -162,7 +162,7 @@ expect_run "v-21:129" "signature edit"
 same_as_cold "signature edit"
 echo "  body edit HIT, verify HIT, new pub fn MISS, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [3/5]: damaged and tampered summaries ==="
+echo "=== fsum/hstat/osha [3/7]: damaged and tampered summaries ==="
 build "$CAS" || fail "warm-up failed"
 expect_fsum HIT warm-up
 for f in "$CAS"/usig/*.fsum; do head -c 20 "$f" > "$f.cut" && mv "$f.cut" "$f"; done
@@ -184,7 +184,7 @@ set -e
 grep -q "PION_SIG_VERIFY_DEMAND mismatch" "$TMP_DIR/tamper.out" || fail "tampered summary: $(cat "$TMP_DIR/tamper.out")"
 echo "  truncated -> MISS + re-record, tampered -> verify error (OK)"
 
-echo "=== fsum/hstat/osha [4/5]: stat cache never serves a stale source hash ==="
+echo "=== fsum/hstat/osha [4/7]: stat cache never serves a stale source hash ==="
 CAS2="$TMP_DIR/cas2"
 build "$CAS2" || fail "hstat cold failed"
 build "$CAS2" || fail "hstat warm failed"
@@ -205,20 +205,93 @@ build "$CAS2" env PION_TEST_STAT_RACY_MS=60000 || fail "racy build failed"
 expect_run "v-24:147" "racy window"
 echo "  same-size + same-mtime rewrite rebuilt, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [5/5]: object hash sidecars ==="
+echo "=== fsum/hstat/osha [5/7]: object hash sidecars & index.tsv size accounting ==="
 n_osha=0
 for o in "$CAS2"/obj/*.osha; do
   [ -e "$o" ] || continue
   obj="${o%.osha}.o"
   want=$(sha256_of "$obj")
   [ "$(cut -f2 "$o")" = "$want" ] || fail "$(basename "$o") does not hold its object's sha256"
+  # Verify index.tsv accounts for both .o and .osha sizes.
+  ek=$(basename "$o" .osha)
+  idx_sz=$(awk -F '\t' -v k="$ek" '$1 == k { print $2 }' "$CAS2/index.tsv" | tail -n 1)
+  want_sz=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]) + os.path.getsize(sys.argv[2]))' "$obj" "$o")
+  [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] || fail "index.tsv size for $ek ($idx_sz) < .o+.osha ($want_sz)"
   # A sidecar whose fingerprint no longer matches is ignored.
   printf 'x:1:2:3:4\t%s\n' "$(printf '0%.0s' $(seq 64))" > "$o"
   n_osha=$((n_osha + 1))
 done
 [ "$n_osha" -gt 0 ] || fail "no obj/*.osha recorded"
+for h in "$CAS2"/usig/*.sigh; do
+  [ -e "$h" ] || continue
+  uk="usig:$(basename "$h" .sigh)"
+  idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$CAS2/index.tsv" | tail -n 1)
+  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+  [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] || fail "index.tsv size for $uk ($idx_sz) < .sig+.stub+.sigh ($want_sz)"
+done
 build "$CAS2" || fail "stale osha build failed"
 expect_run "v-24:147" "stale osha"
 same_as_cold "stale osha"
-echo "  $n_osha sidecars hold their object's sha256; stale ones ignored (OK)"
+echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
+
+echo "=== fsum/hstat/osha [6/7]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
+# 6a: illegal flag char, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
+for f in "$CAS2"/usig/*.fsum; do
+  sed 's/^b .*/b x01/' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "bad flags fsum build failed"
+expect_fsum MISS "bad flags fsum"
+for f in "$CAS2"/usig/*.fsum; do
+  sed 's/^h .*/h not_a_valid_64_hex_hash/' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "bad hash fsum build failed"
+expect_fsum MISS "bad hash fsum"
+for f in "$CAS2"/usig/*.fsum; do
+  sed 's/^o .*/o 2147483647/' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "overflow n_order fsum build failed"
+expect_fsum MISS "overflow n_order fsum"
+build "$CAS2" || fail "fsum recovery hit failed"
+expect_fsum HIT "fsum recovery hit"
+# 6b: FIFO in hstat/ or .sigh or .osha must never block on POSIX.
+for tsv in "$CAS2"/hstat/*.tsv; do
+  rm -f "$tsv"
+  mkfifo "$tsv"
+done
+for shf in "$CAS2"/usig/*.sigh; do
+  rm -f "$shf"
+  mkfifo "$shf"
+  break
+done
+build "$CAS2" || fail "FIFO sidecar build failed"
+expect_run "v-24:147" "FIFO sidecar"
+echo "  malformed .fsum -> MISS, FIFO sidecars non-blocking (OK)"
+
+echo "=== fsum/hstat/osha [7/7]: ancestor-directory symlink version switching ==="
+CAS3="$TMP_DIR/cas3"
+V1="$TMP_DIR/ver1"
+V2="$TMP_DIR/ver2"
+LINK="$TMP_DIR/cur_pkg"
+mkdir -p "$V1" "$V2"
+cp "$SRC/a.pion" "$SRC/b.pion" "$SRC/main.pion" "$V1/"
+cp "$SRC/a.pion" "$SRC/b.pion" "$SRC/main.pion" "$V2/"
+sed 's/x \* 8/x * 9/' "$V2/a.pion" > "$V2/a.new" && mv "$V2/a.new" "$V2/a.pion"
+ln -s "$V1" "$LINK"
+mkdir -p "$TMP_DIR/sym1" "$TMP_DIR/sym2" "$TMP_DIR/sym3" "$TMP_DIR/sym1c" "$TMP_DIR/sym2c"
+env PION_CACHE_DIR="$CAS3" "$PIONC" build -o "$TMP_DIR/sym1/app.bin" "$LINK/a.pion" "$LINK/b.pion" "$LINK/main.pion" || fail "symlink v1 cold failed"
+env PION_CACHE_DIR="$CAS3" "$PIONC" build -o "$TMP_DIR/sym1/app.bin" "$LINK/a.pion" "$LINK/b.pion" "$LINK/main.pion" || fail "symlink v1 warm failed"
+[ "$("$TMP_DIR/sym1/app.bin")" = "v-24:147" ] || fail "symlink v1 wrong output"
+ln -sfn "$V2" "$LINK"
+env PION_CACHE_DIR="$CAS3" "$PIONC" build -o "$TMP_DIR/sym2/app.bin" "$LINK/a.pion" "$LINK/b.pion" "$LINK/main.pion" || fail "symlink v2 failed"
+[ "$("$TMP_DIR/sym2/app.bin")" = "v-27:165" ] || fail "symlink v2 wrong output"
+BIN="$TMP_DIR/sym2/app.bin"
+SRC="$V2"
+same_as_cold "symlink v2"
+ln -sfn "$V1" "$LINK"
+env PION_CACHE_DIR="$CAS3" "$PIONC" build -o "$TMP_DIR/sym3/app.bin" "$LINK/a.pion" "$LINK/b.pion" "$LINK/main.pion" || fail "symlink v1 return failed"
+[ "$("$TMP_DIR/sym3/app.bin")" = "v-24:147" ] || fail "symlink v1 return wrong output"
+BIN="$TMP_DIR/sym3/app.bin"
+SRC="$V1"
+same_as_cold "symlink v1 return"
+echo "  ancestor symlink v1 -> v2 -> v1 matches cold builds (OK)"
 echo "[PASS] fsum_stat_cache"

@@ -4092,6 +4092,30 @@ fn drv_load_targets(
 /// BEFORE reading each file so `drv_prehash_stat_cached` can require
 /// `pre_fp == post_fp` (closing any mid-read stall window without relying on
 /// the 2 s racy heuristic).
+///|
+/// Reads a source file through a single `open()` fd with pre- and post-read
+/// `fstat` binding (`pion_cli_read_file_with_fp`), returning `(content, fp)`
+/// where `fp` is `"s:..."` only when both `fstat`s match, `size == bytes_read`,
+/// and the file is outside the racy window. Falls back to `fs_read` with `""`
+/// fingerprint on Windows, embedded NUL, non-regular files, or errors.
+fn drv_read_source_with_fd_fp(world : World, path : String) -> Result[(String, String), String] {
+  let p = path
+  let ptr = c_cli_read_file_with_fp(drv_cpath(p), drv_cli_stat_racy_ms(world))
+  if !ptr_is_null(ptr) {
+    let raw = cstr_to_str(ptr)
+    ptr_free(ptr)
+    let nl = drv_find_substr(raw, "\n", 0)
+    if nl >= 0 {
+      return Ok((slice_str(raw, nl + 1, raw.length()), slice_str(raw, 0, nl)))
+    }
+  }
+  match fs_read(world, path) {
+    Err(msg) => Err(msg)
+    Ok(content) => Ok((content, ""))
+  }
+}
+
+///|
 fn drv_load_targets_with_pre_fps(
   world : World,
   targets : Array[String],
@@ -4116,13 +4140,9 @@ fn drv_load_targets_with_pre_fps(
         let name = entries[i]
         if drv_is_source_file(name) {
           let fpath = drv_join_path(target, name)
-          let pfp = match drv_cli_stat_fp(world, fpath) {
-            Some(f) => f
-            None => ""
-          }
-          match fs_read(world, fpath) {
+          match drv_read_source_with_fd_fp(world, fpath) {
             Err(msg) => return Err("failed to read " + fpath + ": " + msg)
-            Ok(content) => {
+            Ok((content, pfp)) => {
               paths.push(fpath)
               sources.push(content)
               pre_fps.push(pfp)
@@ -4132,13 +4152,9 @@ fn drv_load_targets_with_pre_fps(
         i = i + 1
       }
     } else {
-      let pfp = match drv_cli_stat_fp(world, target) {
-        Some(f) => f
-        None => ""
-      }
-      match fs_read(world, target) {
+      match drv_read_source_with_fd_fp(world, target) {
         Err(msg) => return Err("failed to read " + target + ": " + msg)
-        Ok(content) => {
+        Ok((content, pfp)) => {
           paths.push(target)
           sources.push(content)
           pre_fps.push(pfp)
@@ -13391,6 +13407,7 @@ fn drv_link_content_key(
   input_key : String,
   obj_paths : Array[String],
   memo : Map[String, String],
+  pin : DrvCasPinSession,
 ) -> String {
   let salt = drv_env_str(world, "PION_CACHE_SALT")
   let sb = StringBuilder()
@@ -13400,9 +13417,10 @@ fn drv_link_content_key(
   sb.write_string(salt.length().to_string())
   sb.write_char(':')
   sb.write_string(salt)
+  let osha_keys : Array[String] = []
   let mut i = 0
   while i < obj_paths.length() {
-    match drv_cas_obj_sha256(world, cache_dir, obj_paths[i], memo) {
+    match drv_cas_obj_sha256(world, cache_dir, obj_paths[i], memo, osha_keys) {
       Some(h) => {
         sb.write_char('|')
         sb.write_string(h)
@@ -13411,22 +13429,32 @@ fn drv_link_content_key(
     }
     i = i + 1
   }
+  if osha_keys.length() > 0 {
+    let osha_sizes : Array[Int64] = []
+    let mut oi = 0
+    while oi < osha_keys.length() {
+      osha_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, osha_keys[oi]))
+      oi = oi + 1
+    }
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, osha_keys, osha_sizes, pin)
+  }
   sha256_hex(sb.to_string())
 }
 
 ///|
 /// SHA-256 of a linked object (`drv_sha256_file`). A CAS object
 /// (`<cache>/obj/<key>.o`) records it beside itself as `<key>.osha`
-/// (`<stat fingerprint>\t<sha256>`, `pion_cli_stat_fp`), reused while the
-/// object's `dev`, `ino`, `size`, `mtime_ns` and `ctime_ns` are unchanged: a
-/// republished object (a rename over it) has a new inode. A racy object
-/// (published within the timestamp granularity) and a platform without
-/// fingerprints are always hashed.
+/// (`<stat fingerprint>\t<sha256>`, fd-bound `pion_cli_sha256_file_with_fp`),
+/// reused while the object's `dev`, `ino`, `size`, `mtime_ns` and `ctime_ns`
+/// are unchanged: a republished object (a rename over it) has a new inode.
+/// A racy object (published within the timestamp granularity) and a platform
+/// without fingerprints are always hashed.
 fn drv_cas_obj_sha256(
   world : World,
   cache_dir : String,
   path : String,
   memo : Map[String, String],
+  osha_updated_keys : Array[String],
 ) -> Option[String] {
   match memo.get(path) {
     Some(h) => return Some(h)
@@ -13444,8 +13472,8 @@ fn drv_cas_obj_sha256(
   let fp_body = slice_str(fp, 2, fp.length())
   let side = slice_str(path, 0, path.length() - 2) + ".osha"
   if stable {
-    match fs_read(world, side) {
-      Ok(t) => {
+    match fs_read_if_exists(world, side) {
+      Ok(Some(t)) => {
         let cols = t.split("\t")
         if cols.length() == 2 && cols[0] == fp_body && cols[1].length() == 64 &&
           drv_is_lower_hex_slice(cols[1], 0, 64) {
@@ -13453,24 +13481,35 @@ fn drv_cas_obj_sha256(
           return Some(cols[1])
         }
       }
-      Err(_) => ()
+      _ => ()
     }
   }
-  match drv_sha256_file(path, memo) {
-    Some(h) => {
-      if stable {
-        match drv_cli_stat_fp(world, path) {
-          Some(fp2) =>
-            if fp2 == fp {
-              let _ = drv_write_cas_text_atomic(world, side, fp_body + "\t" + h)
+  // Hash and sample pre/post fstat on the same open fd so a concurrent path
+  // swap can never pair a hash with another inode's fingerprint.
+  let p = path
+  let ptr = c_cli_sha256_file_with_fp(drv_cpath(p), drv_cli_stat_racy_ms(world))
+  if !ptr_is_null(ptr) {
+    let raw = cstr_to_str(ptr)
+    ptr_free(ptr)
+    let tab = drv_find_substr(raw, "\t", 0)
+    if tab >= 0 {
+      let fd_fp = slice_str(raw, 0, tab)
+      let h = slice_str(raw, tab + 1, raw.length())
+      if h.length() == 64 && drv_is_lower_hex_slice(h, 0, 64) {
+        memo.set(path, h)
+        if fd_fp.length() > 0 {
+          if drv_write_cas_text_atomic(world, side, fd_fp + "\t" + h) {
+            let ek = slice_str(path, pre.length(), path.length() - 2)
+            if ek.length() > 0 && !osha_updated_keys.contains(ek) {
+              osha_updated_keys.push(ek)
             }
-          None => ()
+          }
         }
+        return Some(h)
       }
-      Some(h)
     }
-    None => None
   }
+  drv_sha256_file(path, memo)
 }
 
 ///|
@@ -13498,7 +13537,7 @@ fn drv_link_native_bin_cached(
   let link_key = if !content_cutoff {
     input_link_key
   } else {
-    drv_link_content_key(world, cache_dir, input_link_key, obj_paths, file_hash_memo)
+    drv_link_content_key(world, cache_dir, input_link_key, obj_paths, file_hash_memo, pin)
   }
   match
     drv_try_hit_native_bin(
@@ -19768,13 +19807,15 @@ fn drv_emit_unit_file(
 extern "C" fn c_cli_stat_fp(path : Ptr, racy_ms : Int64) -> Ptr = "pion_cli_stat_fp"
 
 ///|
-/// `pion_cli_stat_fp`: `s:`/`r:` (stable / racy) + `dev:ino:size:mtime_ns:ctime_ns`,
-/// `None` where the platform has no such fingerprint or `path` is not a regular file.
-/// A file changed within the last 2 s is racy (`PION_TEST_STAT_RACY_MS` overrides
-/// the window for tests; `0` turns the racy check off).
-fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
+extern "C" fn c_cli_read_file_with_fp(path : Ptr, racy_ms : Int64) -> Ptr = "pion_cli_read_file_with_fp"
+
+///|
+extern "C" fn c_cli_sha256_file_with_fp(path : Ptr, racy_ms : Int64) -> Ptr = "pion_cli_sha256_file_with_fp"
+
+///|
+fn drv_cli_stat_racy_ms(world : World) -> Int64 {
   let env_ms = drv_env_str(world, "PION_TEST_STAT_RACY_MS")
-  let racy_ms = if env_ms.length() > 0 {
+  if env_ms.length() > 0 {
     match env_ms.to_int() {
       Some(v) => if v >= 0 { v.to_int64() } else { 2000L }
       None => 2000L
@@ -19782,8 +19823,16 @@ fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
   } else {
     2000L
   }
+}
+
+///|
+/// `pion_cli_stat_fp`: `s:`/`r:` (stable / racy) + `dev:ino:size:mtime_ns:ctime_ns`,
+/// `None` where the platform has no such fingerprint or `path` is not a regular file.
+/// A file changed within the last 2 s is racy (`PION_TEST_STAT_RACY_MS` overrides
+/// the window for tests; `0` turns the racy check off).
+fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
   let p = path
-  let ptr = c_cli_stat_fp(drv_cpath(p), racy_ms)
+  let ptr = c_cli_stat_fp(drv_cpath(p), drv_cli_stat_racy_ms(world))
   if ptr_is_null(ptr) {
     return None
   }
@@ -19800,13 +19849,12 @@ fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
 /// Source hashes (`drv_parallel_prehash`: sha256 of each loaded source text),
 /// reusing the hash of a file whose stat fingerprint (`dev`, `ino`, `size`,
 /// `mtime_ns`, `ctime_ns`) is unchanged since a build recorded it in
-/// `<cache>/hstat/<sha256 of the path list>.tsv`. The fingerprint is sampled
-/// both BEFORE (`pre_fps[i]`) and AFTER reading the source text: only when
-/// both snapshots are identical and non-racy (`s:`) is the entry reused or
-/// recorded, preventing a mid-read stall or write from pairing a new stat with
-/// old bytes. Racy files (changed within the timestamp granularity,
-/// `pion_cli_stat_fp`) and platforms with no fingerprint are always hashed and
-/// never recorded.
+/// `<cache>/hstat/<sha256 of the path list>.tsv`. Each `pre_fps[i]` was bound
+/// to the exact `open()` fd that produced `sources[i]` via pre-read and
+/// post-read `fstat(fd)` (`pion_cli_read_file_with_fp`), so concurrent path or
+/// ancestor-symlink swaps can never pair a hash with a different file. Racy
+/// files and platforms without fingerprints carry `""` and are always hashed
+/// without recording.
 fn drv_prehash_stat_cached(
   world : World,
   cache_dir : String,
@@ -19824,10 +19872,7 @@ fn drv_prehash_stat_cached(
       pre.length() <= 2 || str_code_at(pre, 0) != 115 {
       ""
     } else {
-      match drv_cli_stat_fp(world, p) {
-        Some(f) => if f == pre { f } else { "" }
-        None => ""
-      }
+      pre
     }
     fps.push(fp)
     i = i + 1
@@ -19842,8 +19887,8 @@ fn drv_prehash_stat_cached(
   }
   let tsv_p = cache_dir + "/hstat/" + drv_prefix16(sha256_hex(list_sb.to_string())) + ".tsv"
   let known : Map[String, String] = Map([])
-  match fs_read(world, tsv_p) {
-    Ok(txt) => {
+  match fs_read_if_exists(world, tsv_p) {
+    Ok(Some(txt)) => {
       let lines = drv_split_lines(txt)
       let mut li = 0
       while li < lines.length() {
@@ -19854,7 +19899,7 @@ fn drv_prehash_stat_cached(
         li = li + 1
       }
     }
-    Err(_) => ()
+    _ => ()
   }
   let out : Array[String] = []
   let miss_idx : Array[Int] = []
@@ -19921,26 +19966,30 @@ fn drv_usig_sigh_path(cache_dir : String, usig_base : String) -> String {
 ///|
 /// The recorded sha256 of `usig/<base>.sig`, if present and well-formed.
 fn drv_read_usig_sigh(world : World, cache_dir : String, usig_base : String) -> Option[String] {
-  match fs_read(world, drv_usig_sigh_path(cache_dir, usig_base)) {
-    Ok(t) =>
+  match fs_read_if_exists(world, drv_usig_sigh_path(cache_dir, usig_base)) {
+    Ok(Some(t)) =>
       if t.length() == 64 && drv_is_lower_hex_slice(t, 0, 64) {
         Some(t)
       } else {
         None
       }
-    Err(_) => None
+    _ => None
   }
 }
 
 ///|
-/// Hashes a unit signature text and records it beside its `usig` entry.
-fn drv_record_usig_sigh(world : World, cache_dir : String, usig_base : String, sig_txt : String) -> String {
+/// Hashes a unit signature text and records it beside its `usig` entry,
+/// returning `(hash, wrote_new)`.
+fn drv_record_usig_sigh(world : World, cache_dir : String, usig_base : String, sig_txt : String) -> (String, Bool) {
   let h = sha256_hex(sig_txt)
   let p = drv_usig_sigh_path(cache_dir, usig_base)
+  let mut wrote = false
   if !drv_is_regular_file(p) {
-    let _ = drv_write_cas_text_atomic(world, p, h)
+    if drv_write_cas_text_atomic(world, p, h) {
+      wrote = true
+    }
   }
-  h
+  (h, wrote)
 }
 
 ///|
@@ -20043,7 +20092,7 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
 /// Parses `drv_fsum_encode` output; `None` on any malformed or truncated text.
 fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
   let lines = drv_split_lines(txt)
-  if lines.length() < 6 || lines[0] != "fsum1" || lines[lines.length() - 1] != "end" {
+  if lines.length() < 7 || lines[0] != "fsum1" || lines[lines.length() - 1] != "end" {
     return None
   }
   if !drv_starts_with(lines[1], "h ") || !drv_starts_with(lines[2], "u ") ||
@@ -20051,6 +20100,9 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     return None
   }
   let sigs_hash = slice_str(lines[1], 2, lines[1].length())
+  if sigs_hash.length() != 64 || !drv_is_lower_hex_slice(sigs_hash, 0, 64) {
+    return None
+  }
   let units_s = slice_str(lines[2], 2, lines[2].length())
   let const_units : Array[Int] = []
   if units_s.length() > 0 {
@@ -20058,7 +20110,12 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     let mut pi = 0
     while pi < parts.length() {
       match parts[pi].to_int() {
-        Some(v) => const_units.push(v)
+        Some(v) =>
+          if v < 0 {
+            return None
+          } else {
+            const_units.push(v)
+          }
         None => return None
       }
       pi = pi + 1
@@ -20068,12 +20125,22 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
   if bits.length() != 3 {
     return None
   }
+  let b0 = str_code_at(bits, 0)
+  let b1 = str_code_at(bits, 1)
+  let b2 = str_code_at(bits, 2)
+  if (b0 != 48 && b0 != 49) || (b1 != 48 && b1 != 49) || (b2 != 48 && b2 != 49) {
+    return None
+  }
   let n_order = match slice_str(lines[4], 2, lines[4].length()).to_int() {
     Some(v) => v
     None => return None
   }
+  let max_order = lines.length() - 7
+  if n_order < 0 || n_order > max_order {
+    return None
+  }
   let e_line = 5 + n_order
-  if n_order < 0 || e_line >= lines.length() - 1 || !drv_starts_with(lines[e_line], "e ") {
+  if !drv_starts_with(lines[e_line], "e ") {
     return None
   }
   let order : Array[String] = []
@@ -20086,13 +20153,18 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     Some(v) => v
     None => return None
   }
-  if n_eff < 0 || e_line + 1 + n_eff != lines.length() - 1 {
+  let rem_eff = lines.length() - 2 - e_line
+  if n_eff < 0 || n_eff != rem_eff {
     return None
   }
   let feffs : Array[String] = []
   let mut ei = 0
   while ei < n_eff {
-    feffs.push(lines[e_line + 1 + ei])
+    let fl = lines[e_line + 1 + ei]
+    if !drv_starts_with(fl, "#feff ") {
+      return None
+    }
+    feffs.push(fl)
     ei = ei + 1
   }
   let effects = parse_feff_lines(feffs)
@@ -20103,9 +20175,9 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     sigs_hash,
     const_units,
     const_init_order: order,
-    const_has_cycle: str_code_at(bits, 0) == 49,
-    const_has_ambiguous_method: str_code_at(bits, 1) == 49,
-    has_main: str_code_at(bits, 2) == 49,
+    const_has_cycle: b0 == 49,
+    const_has_ambiguous_method: b1 == 49,
+    has_main: b2 == 49,
     unit_fn_effects: effects,
   })
 }
@@ -20146,9 +20218,9 @@ fn drv_cached_file_sigs_summary(
   let cached : Option[FileSigsSummary] = if !force_full &&
     drv_is_regular_file(fsum_p) &&
     drv_cas_pin_and_verify_ex(world, cache_dir, pin, [cas_key], [fsum_p], false) {
-    match fs_read(world, fsum_p) {
-      Ok(t) => drv_fsum_decode(t)
-      Err(_) => None
+    match fs_read_if_exists(world, fsum_p) {
+      Ok(Some(t)) => drv_fsum_decode(t)
+      _ => None
     }
   } else {
     None
@@ -20666,7 +20738,12 @@ fn drv_build_targets_with_pin(
                   has_usig[uidx] = true
                   file_sigs[uidx] = sig_txt
                   sig_loaded[uidx] = true
-                  sig_hashes[uidx] = drv_record_usig_sigh(world, cache_dir, usig_bases_all[uidx], sig_txt)
+                  let (sh, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_bases_all[uidx], sig_txt)
+                  sig_hashes[uidx] = sh
+                  if wrote_sigh {
+                    unit_new_keys.push(usig_keys_all[uidx])
+                    unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_keys_all[uidx]))
+                  }
                   n_usig_hits = n_usig_hits + 1
                 }
                 Err(_) => ()
@@ -20779,10 +20856,8 @@ fn drv_build_targets_with_pin(
         if wrote_u {
           let usig_key = "usig:" + usig_base
           drv_cas_pin_add(pin, usig_key)
-          let s1 = fs_size(world, usig_p)
-          let s2 = fs_size(world, ustub_p)
           unit_new_keys.push(usig_key)
-          unit_new_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
+          unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
         }
         ui = ui + 1
       }
@@ -20981,6 +21056,19 @@ fn drv_build_targets_with_pin(
       }
     }
     if miss_indices.length() == 0 {
+      if unit_new_keys.length() > 0 {
+        drv_cas_record_batch_and_evict_pinned(
+          world,
+          cache_dir,
+          unit_new_keys,
+          unit_new_sizes,
+          pin,
+        )
+        while unit_new_keys.length() > 0 {
+          let _ = unit_new_keys.pop()
+          let _ = unit_new_sizes.pop()
+        }
+      }
       let hit_objs : Array[String] = []
       let mut hu = 0
       while hu < n_units {
@@ -20994,7 +21082,7 @@ fn drv_build_targets_with_pin(
       let early_pkg_link_key = if prof_mask != 0 {
         pkg_link_key
       } else {
-        drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, single_file_hash_memo)
+        drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, single_file_hash_memo, pin)
       }
       match
         drv_try_hit_native_bin(
@@ -21123,10 +21211,8 @@ fn drv_build_targets_with_pin(
               if wrote_u {
                 let usig_key = "usig:" + usig_base
                 drv_cas_pin_add(pin, usig_key)
-                let s1 = fs_size(world, usig_p)
-                let s2 = fs_size(world, ustub_p)
                 unit_new_keys.push(usig_key)
-                unit_new_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
+                unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
               }
             }
             ui = ui + 1
@@ -21560,7 +21646,7 @@ fn drv_build_targets_with_pin(
       let ck = new_chunk_keys[nc]
       if !seen_chunk.contains(ck) {
         seen_chunk.set(ck, true)
-        let sz = fs_size(world, cache_dir + "/obj/" + ck + ".o")
+        let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
         unit_new_keys.push(ck)
         unit_new_sizes.push(if sz > 0L { sz } else { 0L })
       }
@@ -21791,7 +21877,7 @@ fn drv_build_targets_with_pin(
       let early_single_link_key = if prof_mask != 0 {
         single_link_key
       } else {
-        drv_link_content_key(world, cache_dir, single_link_key, [obj_path], single_file_hash_memo)
+        drv_link_content_key(world, cache_dir, single_link_key, [obj_path], single_file_hash_memo, pin)
       }
       match
         drv_try_hit_native_bin(
