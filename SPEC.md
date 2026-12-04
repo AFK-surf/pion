@@ -187,14 +187,18 @@ impl Name for TypeName {
 // `[workspace].members` order, `[dependencies]` order, or `[dev-dependencies]`).
 // Dependencies are computed by a sound conservative static dependency analysis
 // over same-package top-level `let` references, direct function/method call
-// graphs, and tracked local/struct-field/container-wrapped callbacks and
-// higher-order parameters (recursive functions are not initialization cycles;
-// closure creation and non-escaping local wrapper bindings such as
-// `let x = Some(f)` do not execute the callback body, whereas callbacks that
-// escape via return values/arguments/fields or are grouped inside the same
-// enum/container constant are conservatively over-approximated as reachable
-// whenever the escaping call runs or any unpacked payload of that constant is
-// invoked; `dyn`/FFI/cross-package callbacks follow source order). Cycles in
+// graphs, and tracked local/struct-field/container-wrapped callbacks,
+// higher-order parameters, and helper-mutated container/`mut`/method-receiver
+// parameters (recursive functions are not initialization cycles; closure
+// creation, non-escaping local wrapper bindings such as `let x = Some(f)`, and
+// storing callbacks into a local container or `mut` variable via a helper such
+// as `arr.push(g)`/`m.set(k, g)`/`dst = g` do not execute the callback body
+// until that slot or receiver is actually invoked, while call-site parameter
+// substitution keeps distinct callers' container/`mut` slots isolated;
+// callbacks that escape via return values/arguments/fields or are grouped
+// inside the same enum/container constant are conservatively over-approximated
+// as reachable whenever the escaping call runs or any unpacked payload of that
+// constant is invoked; `dyn`/FFI/cross-package callbacks follow source order). Cycles in
 // this static dependency graph are rejected at type-check time with
 // `E_CONST_CYCLE` naming the full cycle chain, and cold/hot incremental CAS
 // builds always agree on initialization order and cycle diagnostics (the

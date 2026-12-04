@@ -1792,6 +1792,14 @@ fn sig_collect_expr_param_srcs_env(
       sig_collect_stmts_param_srcs_env(stmts, bound, ctx, sig_clone_psrc_env(env), out)
     EIndex(base, _, _) | EField(base, _, _) =>
       sig_collect_expr_param_srcs_env(base, bound, ctx, env, out)
+    EMethodCall(recv, mname, _, _) =>
+      if mname == "get" ||
+        mname == "pop" ||
+        mname == "remove" ||
+        mname == "values" ||
+        mname == "keys" {
+        sig_collect_expr_param_srcs_env(recv, bound, ctx, env, out)
+      }
     _ => ()
   }
 }
@@ -1814,7 +1822,8 @@ fn sig_collect_expr_param_srcs(
     | EMatch(_, _, _)
     | EBlock(_, _)
     | EIndex(_, _, _)
-    | EField(_, _, _) =>
+    | EField(_, _, _)
+    | EMethodCall(_, _, _, _) =>
       sig_collect_expr_param_srcs_env(e, bound, ctx, ctx.empty_str_arr_map, out)
     _ => ()
   }
@@ -4702,10 +4711,27 @@ fn sig_extract_callable_targets(
                 _ => ()
               }
             }
-          } else if !starts_with_str(rk, "__builtin__::") {
+          } else if starts_with_str(rk, "__builtin__::") {
+            if mname == "get" ||
+              mname == "pop" ||
+              mname == "remove" ||
+              mname == "values" ||
+              mname == "keys" {
+              let _ = sig_extract_callable_targets(recv, bound, ctx, out, fwd_params)
+            }
+          } else {
             sig_push_unique_str(out, "$ret:" + rk)
           }
-        None => sig_push_unique_str(out, "$ret:." + mname)
+        None => {
+          sig_push_unique_str(out, "$ret:." + mname)
+          if mname == "get" ||
+            mname == "pop" ||
+            mname == "remove" ||
+            mname == "values" ||
+            mname == "keys" {
+            let _ = sig_extract_callable_targets(recv, bound, ctx, out, fwd_params)
+          }
+        }
       }
       false
     }
@@ -5166,6 +5192,82 @@ fn sig_entry_is_pure_cb_local(entry : SigLocalCallable, ctx : SigDepCtx) -> Bool
     }
   }
   found_cb
+}
+
+///|
+/// Attach mutable/container slot keys (`cslots` / `slot_key`) of a method receiver
+/// as slot `0` bindings on `desc` so `#fmutlink` call-site matching and container
+/// receiver methods (`Reg::add`/`Reg::run0`) track slot `0` without injecting
+/// field-insensitive non-slot struct field callables.
+fn sig_append_recv_slot_bindings(
+  desc : String,
+  recv : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+) -> String {
+  let recv_root = sig_mut_place_root(recv)
+  if recv_root == "" ||
+    sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root) >= 0 ||
+    !sig_is_bound(bound, recv_root) {
+    return desc
+  }
+  match sig_local_callable_get_entry(bound, ctx, recv_root) {
+    None => desc
+    Some(entry) => {
+      let rslots : Array[String] = []
+      if entry.slot_key != "" {
+        sig_push_unique_str(rslots, entry.slot_key)
+      }
+      let mut ci = 0
+      while ci < entry.cslots.length() {
+        sig_push_unique_str(rslots, entry.cslots[ci])
+        ci = ci + 1
+      }
+      if rslots.length() == 0 {
+        return desc
+      }
+      sig_sort_strs(rslots)
+      let q = sig_find_char(desc, 63, 0)
+      let sb = StringBuilder()
+      if q >= 0 {
+        sb.write_string(slice_str(desc, 0, q))
+      } else {
+        sb.write_string(desc)
+      }
+      let mut ri = 0
+      while ri < rslots.length() {
+        sb.write_string("?0=")
+        sb.write_string(rslots[ri])
+        ri = ri + 1
+      }
+      if q >= 0 {
+        sb.write_string(slice_str(desc, q, desc.length()))
+      }
+      sb.to_string()
+    }
+  }
+}
+
+///|
+/// True when `e` is a pure field-access chain rooted at an unshadowed parameter
+/// or bound local (e.g. `self.cbs` or `r.cbs`), with no index or arbitrary subexprs
+/// that could read a top-level constant or invoke a callback on evaluation.
+fn sig_is_forwarded_mut_place_arg(
+  e : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+) -> Bool {
+  let mut cur = e
+  while true {
+    match cur {
+      EMove(inner, _) | EField(inner, _, _) => cur = inner
+      EIdent(name, _) =>
+        return sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, name) >= 0 ||
+          sig_is_bound(bound, name)
+      _ => return false
+    }
+  }
+  false
 }
 
 ///|
@@ -5981,7 +6083,16 @@ fn sig_collect_expr_deps(
           }
         }
         if !exact_field_hit {
-          let desc = sig_format_call_desc(target, args, 1, bound, ctx)
+          let desc = if is_field_call {
+            sig_format_call_desc(target, args, 0, bound, ctx)
+          } else {
+            sig_append_recv_slot_bindings(
+              sig_format_call_desc(target, args, 1, bound, ctx),
+              recv,
+              bound,
+              ctx,
+            )
+          }
           if !calls.contains(desc) {
             calls.set(desc, true)
             call_list.push(desc)
@@ -6014,9 +6125,13 @@ fn sig_collect_expr_deps(
           }
           i = i - 1
         }
-        w_kind.push(0)
-        w_expr.push(recv)
-        w_binds.push(empty_binds)
+        if is_field_call ||
+          (!sig_is_forwarded_param_or_alias_arg(recv, bound, ctx) &&
+            !sig_is_forwarded_mut_place_arg(recv, bound, ctx)) {
+          w_kind.push(0)
+          w_expr.push(recv)
+          w_binds.push(empty_binds)
+        }
       }
       EBlock(stmts, _) =>
         sig_collect_stmts_deps(stmts, bound, idents, ident_list, calls, call_list, ctx)
@@ -6972,7 +7087,8 @@ fn sig_collect_local_let_init_deps(
         sig_collect_expr_deps(init_e, bound, idents, ident_list, calls, call_list, ctx)
       }
     _ =>
-      if !sig_is_pure_bound_ident(init_e, bound, ctx) {
+      if !sig_is_pure_bound_ident(init_e, bound, ctx) &&
+        !sig_is_forwarded_mut_place_arg(init_e, bound, ctx) {
         sig_collect_expr_deps(init_e, bound, idents, ident_list, calls, call_list, ctx)
       }
   }
@@ -7033,8 +7149,8 @@ fn sig_collect_stmts_deps_impl(
         sig_collect_assign_lhs_deps(lhs, bound, idents, ident_list, calls, call_list, ctx)
         let is_local_alias_assign = match lhs {
           EIdent(lname, _) =>
-            sig_is_bound(bound, lname) &&
-            sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, lname) < 0 &&
+            (sig_is_bound(bound, lname) ||
+              sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, lname) >= 0) &&
             sig_is_pure_bound_ident(rhs, bound, ctx)
           _ => false
         }
@@ -7244,7 +7360,9 @@ fn sig_collect_stmts_deps_impl(
       SReturn(opt, _) =>
         match opt {
           Some(re) => {
-            sig_collect_expr_deps(re, bound, idents, ident_list, calls, call_list, ctx)
+            if !sig_is_forwarded_mut_place_arg(re, bound, ctx) {
+              sig_collect_expr_deps(re, bound, idents, ident_list, calls, call_list, ctx)
+            }
             sig_collect_ret_expr_targets(re, bound, ctx, ctx.ret_targets)
           }
           None => ()
@@ -7254,7 +7372,9 @@ fn sig_collect_stmts_deps_impl(
         sig_collect_expr_deps(msg, bound, idents, ident_list, calls, call_list, ctx)
       }
       SExpr(e, _) =>
-        sig_collect_expr_deps(e, bound, idents, ident_list, calls, call_list, ctx)
+        if !(collect_ret && i + 1 == stmts.length() && sig_is_forwarded_mut_place_arg(e, bound, ctx)) {
+          sig_collect_expr_deps(e, bound, idents, ident_list, calls, call_list, ctx)
+        }
       SBreak(_) | SContinue(_) => ()
     }
     i = i + 1
@@ -11652,6 +11772,24 @@ fn sig_slot_to_pidx(pnames : Array[String], slot_key : String) -> Int {
 }
 
 ///|
+fn sig_is_noncalling_builtin_method(mname : String) -> Bool {
+  mname == "push" ||
+  mname == "set" ||
+  mname == "insert" ||
+  mname == "length" ||
+  mname == "is_empty" ||
+  mname == "get" ||
+  mname == "contains" ||
+  mname == "pop" ||
+  mname == "clear" ||
+  mname == "remove" ||
+  mname == "extend" ||
+  mname == "keys" ||
+  mname == "values" ||
+  mname == "to_string"
+}
+
+///|
 fn sig_target_calls_slot(
   target : String,
   slot_key : String,
@@ -11665,10 +11803,11 @@ fn sig_target_calls_slot(
   if slot_key == "@fdefcall" {
     return true
   }
-  if target == "__builtin__::push" ||
-    target == "__builtin__::set" ||
-    target == "__builtin__::insert" ||
-    target == "Array::make" ||
+  if starts_with_str(target, "__builtin__::") &&
+    sig_is_noncalling_builtin_method(slice_str(target, 13, target.length())) {
+    return false
+  }
+  if target == "Array::make" ||
     target == "FixedArray::make" ||
     target == "Array::new" ||
     target == "Array::with_capacity" ||
@@ -11699,7 +11838,7 @@ fn sig_target_calls_slot(
         }
         false
       }
-      None => true
+      None => !sig_is_noncalling_builtin_method(slice_str(target, 1, target.length()))
     }
   } else {
     match fn_unknown_callp.get(target) {
@@ -12048,6 +12187,134 @@ fn sig_fwd_edge_target_pidxs(
     None => ()
   }
   out
+}
+
+///|
+///|
+/// Parse `$param:<fn_key>~<pidx>` into `Some((fn_key, pidx))`.
+fn sig_parse_param_token(tok : String) -> Option[(String, Int)] {
+  if !starts_with_str(tok, "$param:") {
+    return None
+  }
+  let rest = slice_str(tok, 7, tok.length())
+  let mut tilde = -1
+  let mut i = rest.length() - 1
+  while i >= 0 {
+    if rest.code_unit_at(i) == 126 {
+      tilde = i
+      break
+    }
+    i = i - 1
+  }
+  if tilde <= 0 || tilde + 1 >= rest.length() {
+    return None
+  }
+  let pidx_s = slice_str(rest, tilde + 1, rest.length())
+  if !sig_is_digits(pidx_s) {
+    return None
+  }
+  Some((slice_str(rest, 0, tilde), sig_parse_nonneg_int(pidx_s)))
+}
+
+///|
+/// Collect all targets passed to parameter `want_pidx` of `callee_fn` (`callee_pnames`)
+/// at call descriptors `descs` (optionally filtering to calls that bind `dst_pidx` to
+/// `want_dst_slot` or its `$f*` field slot). When `caller_fn` / `caller_fwd_edges` are
+/// non-empty, also translate forwarded outer parameters into `$param:<caller_fn>~<p>`.
+fn sig_collect_callsite_param_writes(
+  descs : Array[SigCallDesc],
+  callee_raw : String,
+  callee_fn : String,
+  callee_pnames : Array[String],
+  dst_pidx : Int,
+  want_dst_slot : String,
+  want_pidx : Int,
+  caller_fn : String,
+  caller_fwd_edges : Array[String],
+  fdef_by_fn : Map[String, Array[Int]],
+  fdef_by_method : Map[String, Array[Int]],
+  fdef_fn : Array[String],
+  fdef_param_idx : Array[Int],
+  fdef_param_name : Array[String],
+  fdef_cb_targets : Map[String, Array[String]],
+  fdef_pcalls : Map[String, Array[Int]],
+  fn_key_idx : Map[String, Int],
+  fn_pnames : Array[Array[String]],
+  eff_slots : Array[String],
+  eff_targets : Array[String],
+  out : Array[String],
+) -> Unit {
+  let mut matched_call = false
+  let mut di = 0
+  while di < descs.length() {
+    let desc = descs[di]
+    if desc.target == callee_raw || desc.target == callee_fn {
+      eff_slots.clear()
+      eff_targets.clear()
+      sig_collect_call_effective_cbs(
+        desc,
+        fdef_by_fn,
+        fdef_by_method,
+        fdef_fn,
+        fdef_param_idx,
+        fdef_param_name,
+        fdef_cb_targets,
+        fdef_pcalls,
+        fn_key_idx,
+        fn_pnames,
+        eff_slots,
+        eff_targets,
+      )
+      let mut dst_ok = want_dst_slot == ""
+      if !dst_ok {
+        let mut bi = 0
+        while bi < eff_slots.length() {
+          if sig_slot_to_pidx(callee_pnames, eff_slots[bi]) == dst_pidx {
+            let t = eff_targets[bi]
+            if t == want_dst_slot || starts_with_str(t, want_dst_slot + "$f") {
+              dst_ok = true
+              break
+            }
+          }
+          bi = bi + 1
+        }
+      }
+      if dst_ok {
+        matched_call = true
+        let mut bi = 0
+        while bi < eff_slots.length() {
+          if sig_slot_to_pidx(callee_pnames, eff_slots[bi]) == want_pidx {
+            sig_push_unique_str(out, eff_targets[bi])
+          }
+          bi = bi + 1
+        }
+      }
+    }
+    di = di + 1
+  }
+  if matched_call && caller_fn != "" && caller_fwd_edges.length() > 0 {
+    let mut ei = 0
+    while ei < caller_fwd_edges.length() {
+      let edge = caller_fwd_edges[ei]
+      let g1 = sig_find_char(edge, 62, 0)
+      if g1 > 0 {
+        let g2 = sig_find_char(edge, 62, g1 + 1)
+        if g2 > g1 + 1 && g2 + 1 < edge.length() {
+          let tgt = slice_str(edge, g1 + 1, g2)
+          if tgt == callee_raw || tgt == callee_fn {
+            let tail = slice_str(edge, g2 + 1, edge.length())
+            let at = sig_find_char(tail, 64, 0)
+            let slot_s = if at >= 0 { slice_str(tail, 0, at) } else { tail }
+            if sig_slot_to_pidx(callee_pnames, slot_s) == want_pidx {
+              let my_p = slice_str(edge, 0, g1)
+              sig_push_unique_str(out, "$param:" + caller_fn + "~" + my_p)
+            }
+          }
+        }
+      }
+      ei = ei + 1
+    }
+  }
 }
 
 ///|
@@ -15695,7 +15962,50 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   }
                 }
                 let before = dst.length()
-                sig_union_str_array(dst, wt)
+                let resolved_wt : Array[String] = []
+                let mut wi = 0
+                while wi < wt.length() {
+                  let w = wt[wi]
+                  match sig_parse_param_token(w) {
+                    Some((p_fn, p_idx)) =>
+                      if p_fn == fn_keys[tidx] {
+                        match fn_key_idx.get(fk) {
+                          Some(fk_idx) => {
+                            let fk_descs = sig_get_fn_descs(fn_calls, fn_descs, fk_idx)
+                            sig_collect_callsite_param_writes(
+                              fk_descs,
+                              callee,
+                              fn_keys[tidx],
+                              fn_pnames[tidx],
+                              cpidx,
+                              "",
+                              p_idx,
+                              fk,
+                              fn_fwd_edges[fk_idx],
+                              fdef_by_fn,
+                              fdef_by_method,
+                              fdef_fn,
+                              fdef_param_idx,
+                              fdef_param_name,
+                              fdef_cb_targets,
+                              fdef_pcalls,
+                              fn_key_idx,
+                              fn_pnames,
+                              eff_slots,
+                              eff_targets,
+                              resolved_wt,
+                            )
+                          }
+                          None => sig_push_unique_str(resolved_wt, w)
+                        }
+                      } else {
+                        sig_push_unique_str(resolved_wt, w)
+                      }
+                    None => sig_push_unique_str(resolved_wt, w)
+                  }
+                  wi = wi + 1
+                }
+                sig_union_str_array(dst, resolved_wt)
                 if dst.length() > before {
                   mw_changed = true
                   outer_mw_changed = true
@@ -15737,11 +16047,121 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 Some(wt) => {
                   let mut wi = 0
                   while wi < wt.length() {
-                    let edge_k = sidx.to_string() + "|" + wt[wi]
-                    if !seen_slot_calls.contains(edge_k) {
-                      seen_slot_calls.set(edge_k, true)
-                      fn_calls[sidx].push(wt[wi] + "@0")
-                      outer_mw_changed = true
+                    let w = wt[wi]
+                    match sig_parse_param_token(w) {
+                      Some((p_fn, p_idx)) =>
+                        if p_fn == fn_keys[tidx] {
+                          let cs_targets : Array[String] = []
+                          let mut ci_idx = 0
+                          while ci_idx < const_descs.length() {
+                            sig_collect_callsite_param_writes(
+                              const_descs[ci_idx],
+                              callee,
+                              fn_keys[tidx],
+                              fn_pnames[tidx],
+                              cpidx,
+                              skey,
+                              p_idx,
+                              "",
+                              [],
+                              fdef_by_fn,
+                              fdef_by_method,
+                              fdef_fn,
+                              fdef_param_idx,
+                              fdef_param_name,
+                              fdef_cb_targets,
+                              fdef_pcalls,
+                              fn_key_idx,
+                              fn_pnames,
+                              eff_slots,
+                              eff_targets,
+                              cs_targets,
+                            )
+                            ci_idx = ci_idx + 1
+                          }
+                          let mut f_idx = 0
+                          while f_idx < n_fns {
+                            let fds = sig_get_fn_descs(fn_calls, fn_descs, f_idx)
+                            if fds.length() > 0 {
+                              sig_collect_callsite_param_writes(
+                                fds,
+                                callee,
+                                fn_keys[tidx],
+                                fn_pnames[tidx],
+                                cpidx,
+                                skey,
+                                p_idx,
+                                fn_keys[f_idx],
+                                fn_fwd_edges[f_idx],
+                                fdef_by_fn,
+                                fdef_by_method,
+                                fdef_fn,
+                                fdef_param_idx,
+                                fdef_param_name,
+                                fdef_cb_targets,
+                                fdef_pcalls,
+                                fn_key_idx,
+                                fn_pnames,
+                                eff_slots,
+                                eff_targets,
+                                cs_targets,
+                              )
+                            }
+                            f_idx = f_idx + 1
+                          }
+                          let mut fd_idx = 0
+                          while fd_idx < fdef_descs.length() {
+                            sig_collect_callsite_param_writes(
+                              fdef_descs[fd_idx],
+                              callee,
+                              fn_keys[tidx],
+                              fn_pnames[tidx],
+                              cpidx,
+                              skey,
+                              p_idx,
+                              "",
+                              [],
+                              fdef_by_fn,
+                              fdef_by_method,
+                              fdef_fn,
+                              fdef_param_idx,
+                              fdef_param_name,
+                              fdef_cb_targets,
+                              fdef_pcalls,
+                              fn_key_idx,
+                              fn_pnames,
+                              eff_slots,
+                              eff_targets,
+                              cs_targets,
+                            )
+                            fd_idx = fd_idx + 1
+                          }
+                          let mut cti = 0
+                          while cti < cs_targets.length() {
+                            let edge_k = sidx.to_string() + "|" + cs_targets[cti]
+                            if !seen_slot_calls.contains(edge_k) {
+                              seen_slot_calls.set(edge_k, true)
+                              fn_calls[sidx].push(cs_targets[cti] + "@0")
+                              outer_mw_changed = true
+                            }
+                            cti = cti + 1
+                          }
+                        } else {
+                          let edge_k = sidx.to_string() + "|" + w
+                          if !seen_slot_calls.contains(edge_k) {
+                            seen_slot_calls.set(edge_k, true)
+                            fn_calls[sidx].push(w + "@0")
+                            outer_mw_changed = true
+                          }
+                        }
+                      None => {
+                        let edge_k = sidx.to_string() + "|" + w
+                        if !seen_slot_calls.contains(edge_k) {
+                          seen_slot_calls.set(edge_k, true)
+                          fn_calls[sidx].push(w + "@0")
+                          outer_mw_changed = true
+                        }
+                      }
                     }
                     wi = wi + 1
                   }

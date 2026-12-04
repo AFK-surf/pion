@@ -2689,7 +2689,7 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
     true,
   )
 
-  // 8. Negative control: context-sensitive two callers (`A` stores `B` via `push_cb`, `B` calls safe closure).
+  // 8a. Context-sensitive two callers: `A` calls `a[0]()` (reading `B`), `B` calls safe `b[0]()` -> `B` before `A`, no cycle.
   let src_two_callers =
   #|fn push_cb(arr : Array[() -> String], g : () -> String) -> Unit {
   #|  arr.push(g)
@@ -2697,7 +2697,8 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
   #|let A : String = {
   #|  let a : Array[() -> String] = []
   #|  push_cb(a, fn() -> String { B })
-  #|  "from_a"
+  #|  let f = a[0]
+  #|  f()
   #|}
   #|let B : String = {
   #|  let b : Array[() -> String] = []
@@ -2714,5 +2715,115 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
   assert_true(
     r_ok.plan.order.length() == 2 && r_ok.plan.order[0] == "B" && r_ok.plan.order[1] == "A",
     "two-caller push_cb must order B before A without false cycle, got: " + join_strs(r_ok.plan.order, ","),
+  )
+
+  // 8b. Non-invoked helper pushes into Array / Map must NOT false-positive on self-referencing constants.
+  let src_d03_arr =
+  #|fn push_cb(a : Array[() -> String], g : () -> String) -> Unit { a.push(g) }
+  #|let H : Array[() -> String] = {
+  #|  let a : Array[() -> String] = []
+  #|  push_cb(a, fn() -> String { H.length().to_string() })
+  #|  a
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_d03_arr_escape_ok",
+    ["sig_pmut_d03_arr_escape_ok.pion"],
+    [src_d03_arr],
+    false,
+  )
+
+  let src_d03_map =
+  #|fn put(m : Map[Int, () -> String], k : Int, g : () -> String) -> Unit { m.set(k, g) }
+  #|let H : Int = {
+  #|  let m : Map[Int, () -> String] = Map([])
+  #|  put(m, 1, fn() -> String { H.to_string() })
+  #|  m.length()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_d03_map_noescape_ok",
+    ["sig_pmut_d03_map_noescape_ok.pion"],
+    [src_d03_map],
+    false,
+  )
+
+  // 8c. Context-sensitive isolation: `A` stores `fn(){B}` without calling; `B` calls safe slot and reads `A`.
+  let src_n01 =
+  #|fn push_cb(a : Array[() -> String], g : () -> String) -> Unit { a.push(g) }
+  #|let A : String = {
+  #|  let a : Array[() -> String] = []
+  #|  push_cb(a, fn() -> String { B })
+  #|  "a"
+  #|}
+  #|let B : String = {
+  #|  let b : Array[() -> String] = []
+  #|  push_cb(b, fn() -> String { "safe" })
+  #|  let f = b[0]
+  #|  f() + A
+  #|}
+  let r_n01 = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_n01_ctx_ok",
+    ["sig_pmut_n01_ctx_ok.pion"],
+    [src_n01],
+    false,
+  )
+  assert_true(
+    r_n01.plan.order.length() == 2 && r_n01.plan.order[0] == "A" && r_n01.plan.order[1] == "B",
+    "n01 context-sensitive push_cb must order A before B, got: " + join_strs(r_n01.plan.order, ","),
+  )
+
+  // 8d. `mut` param store-only helper must not mark stored callback as invoked at store site.
+  let src_n04 =
+  #|fn store_cb(mut dst : () -> String, g : () -> String) -> Unit { dst = g }
+  #|let A : String = {
+  #|  let mut f : () -> String = fn() -> String { "ok" }
+  #|  store_cb(mut f, fn() -> String { B })
+  #|  "a"
+  #|}
+  #|let B : String = {
+  #|  let mut f : () -> String = fn() -> String { "ok" }
+  #|  store_cb(mut f, fn() -> String { "b" })
+  #|  f() + A
+  #|}
+  let r_n04 = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_n04_mut_store_ok",
+    ["sig_pmut_n04_mut_store_ok.pion"],
+    [src_n04],
+    false,
+  )
+  assert_true(
+    r_n04.plan.order.length() == 2 && r_n04.plan.order[0] == "A" && r_n04.plan.order[1] == "B",
+    "n04 context-sensitive store_cb must order A before B, got: " + join_strs(r_n04.plan.order, ","),
+  )
+
+  // 9. Method receiver `self.cbs.push(g)` + `r.run0()` and local `r.cbs.push(...)` + `r.fire()` cycles.
+  let src_p10 =
+  #|struct Reg { cbs : Array[() -> String] }
+  #|fn Reg::add(self : Reg, g : () -> String) -> Unit { self.cbs.push(g) }
+  #|fn Reg::run0(self : Reg) -> String { let f = self.cbs[0]; f() }
+  #|let C : String = {
+  #|  let r = Reg::{ cbs: [] }
+  #|  r.add(fn() -> String { C })
+  #|  r.run0()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_p10_method_push_cyc",
+    ["sig_pmut_p10_method_push_cyc.pion"],
+    [src_p10],
+    true,
+  )
+
+  let src_q10d =
+  #|struct Reg { cbs : Array[() -> String] }
+  #|fn Reg::fire(self : Reg) -> String { let f = self.cbs[0]; f() }
+  #|let C : String = {
+  #|  let r = Reg::{ cbs: [] }
+  #|  r.cbs.push(fn() -> String { C })
+  #|  r.fire()
+  #|}
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_pmut_q10d_method_fire_cyc",
+    ["sig_pmut_q10d_method_fire_cyc.pion"],
+    [src_q10d],
+    true,
   )
 }
