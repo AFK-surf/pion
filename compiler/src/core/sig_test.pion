@@ -1707,3 +1707,209 @@ test "sig_w4_sentinel_immutability_and_call_desc_parity" {
     true,
   )
 }
+
+///|
+test "sig: deep nested UI builder closures stay linear and preserve const-cycle parity" {
+  // Depth-14 nested receiver-method closure chain (`g0.box(fn(g1) { ... })`):
+  // exponential re-materialization would walk 3^14 (~4.8M) closure instances;
+  // generation-memoized `sig_materialize_closure` must finish in O(D) while preserving
+  // exact const-cycle detection at the deepest leaf.
+  let depth = 14
+  let mk_src = fn(leaf_expr : String) -> String {
+    let sb = StringBuilder()
+    sb.write_string("struct Builder { n : Int }\n")
+    sb.write_string("fn Builder::box(self : Builder, f : (Builder) -> Int) -> Int { f(self) }\n")
+    sb.write_string("fn build(g0 : Builder) -> Int {\n")
+    let mut i = 0
+    while i < depth {
+      sb.write_string("  g")
+      sb.write_string(i.to_string())
+      sb.write_string(".box(fn(g")
+      sb.write_string((i + 1).to_string())
+      sb.write_string(" : Builder) -> Int {\n")
+      i = i + 1
+    }
+    sb.write_string("  ")
+    sb.write_string(leaf_expr)
+    sb.write_string("\n")
+    i = 0
+    while i < depth {
+      sb.write_string("  })\n")
+      i = i + 1
+    }
+    sb.write_string("}\n")
+    sb.write_string("let A : Int = build(Builder::{ n: 1 })\n")
+    sb.to_string()
+  }
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_nested_builder_d14_ok",
+    ["sig_nested_builder_d14_ok.pion"],
+    [mk_src("g14.n + 1")],
+    false,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_nested_builder_d14_cyc",
+    ["sig_nested_builder_d14_cyc.pion"],
+    [mk_src("g14.n + A")],
+    true,
+  )
+}
+
+///|
+test "sig: closure materialization cache invalidates on loop, nested, self, and sibling mutations" {
+  // 1. Loop mutating an outer `let mut` callable across iterations.
+  let src_loop_outer =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  let mut f = ok
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run(fn() -> Int { f() })
+  #|    f = read_a
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_loop_outer",
+    ["sig_cb_cache_loop_outer.pion"],
+    [src_loop_outer],
+    true,
+  )
+
+  // 2. Loop mutating a `let mut` declared inside an outer closure (nested inner closure must re-materialize).
+  let src_loop_nested =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  run(fn() -> Int {
+  #|    let mut f = ok
+  #|    let mut i = 0
+  #|    let mut acc = 0
+  #|    while i < n {
+  #|      acc = acc + run(fn() -> Int { f() })
+  #|      f = read_a
+  #|      i = i + 1
+  #|    }
+  #|    acc
+  #|  })
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_loop_nested",
+    ["sig_cb_cache_loop_nested.pion"],
+    [src_loop_nested],
+    true,
+  )
+
+  // 3. Outer closure re-materialized across loop iterations -> nested closure in fresh child ctx must re-materialize.
+  let src_ctx_id =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run(fn() -> Int {
+  #|      let f = arr[0]
+  #|      run(fn() -> Int { f() })
+  #|    })
+  #|    arr[0] = read_a
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_ctx_id",
+    ["sig_cb_cache_ctx_id.pion"],
+    [src_ctx_id],
+    true,
+  )
+
+  // 4. Self-mutating closure reading and then mutating an outer container slot.
+  let src_self_mut =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run2(cb : () -> Int) -> Int { cb() + cb() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  run2(fn() -> Int {
+  #|    let f = arr[0]
+  #|    arr[0] = read_a
+  #|    f()
+  #|  })
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_self_mut",
+    ["sig_cb_cache_self_mut.pion"],
+    [src_self_mut],
+    true,
+  )
+
+  // 5. Sibling closures in a container where the second mutates a shared outer cslot read by the first.
+  let src_sibling =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_pair(xs : Array[() -> Int]) -> Int { xs[0]() + xs[1]() }
+  #|fn helper(n : Int) -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run_pair([
+  #|      fn() -> Int {
+  #|        let f = arr[0]
+  #|        f()
+  #|      },
+  #|      fn() -> Int {
+  #|        arr[0] = read_a
+  #|        0
+  #|      },
+  #|    ])
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_sibling",
+    ["sig_cb_cache_sibling.pion"],
+    [src_sibling],
+    true,
+  )
+
+  // 6. Private container created inside one sibling closure does not trigger spurious cycles in another.
+  let src_sibling_ok =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_pair(xs : Array[() -> Int]) -> Int { xs[0]() + xs[1]() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  run_pair([
+  #|    fn() -> Int {
+  #|      let priv_arr : Array[() -> Int] = [read_a]
+  #|      priv_arr.length()
+  #|    },
+  #|    fn() -> Int {
+  #|      let f = arr[0]
+  #|      f()
+  #|    },
+  #|  ])
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_sibling_ok",
+    ["sig_cb_cache_sibling_ok.pion"],
+    [src_sibling_ok],
+    false,
+  )
+}
