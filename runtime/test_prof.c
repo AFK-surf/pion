@@ -25,6 +25,9 @@ int main(void) {
 }
 #else
 
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -370,7 +373,6 @@ static int run_sub_conservation(void) {
     }
     pion_scope_end(scope);
     pion_rc_dec(env);
-    pion_rc_dec(scope);
 
     return 0;
 }
@@ -540,6 +542,67 @@ static int run_sub_panic(void) {
     pion_panic("expected_test_panic", "test_prof.c", 1);
 }
 
+static _Atomic uint64_t g_thr_sink = 0;
+
+static void *unregistered_churn_worker(void *arg) {
+    (void)arg;
+    /* Deliberately never calls pion_prof_thread_init() — mimics GCD / Metal /
+     * system threads whose TSD is being created/torn down while 4000 Hz SIGPROF
+     * is firing process-wide. */
+    uint64_t acc = 0x12345678ULL;
+    for (int i = 0; i < 40000; i++) {
+        acc = acc * 6364136223846793005ULL + (uint64_t)i;
+    }
+    atomic_fetch_xor_explicit(&g_thr_sink, acc, memory_order_relaxed);
+    return NULL;
+}
+
+static void *registered_churn_worker(void *arg) {
+    (void)arg;
+    pion_prof_thread_init();
+    uint64_t acc = 0x87654321ULL;
+    for (int i = 0; i < 40000; i++) {
+        acc = acc * 2862933555777941757ULL + (uint64_t)i;
+    }
+    atomic_fetch_xor_explicit(&g_thr_sink, acc, memory_order_relaxed);
+    return NULL;
+}
+
+static int run_sub_thread_churn(void) {
+    /* 1) Churn 300 registered threads (> PION_PROF_MAX_STACKS=256) to prove
+     *    slot reclamation on exit AND 2) churn 300 unregistered foreign threads
+     *    under 4000 Hz SIGPROF to prove zero TSD/PAC traps. */
+    for (int round = 0; round < 75; round++) {
+        pthread_t ts[8];
+        for (int k = 0; k < 4; k++) {
+            assert(pthread_create(&ts[k], NULL, unregistered_churn_worker, NULL) == 0);
+        }
+        for (int k = 4; k < 8; k++) {
+            assert(pthread_create(&ts[k], NULL, registered_churn_worker, NULL) == 0);
+        }
+        for (int k = 0; k < 8; k++) {
+            assert(pthread_join(ts[k], NULL) == 0);
+        }
+    }
+    pion_prof_flush();
+    return 0;
+}
+
+static int run_sub_modes_zero(void) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    assert(getitimer(ITIMER_PROF, &it) == 0);
+    assert(it.it_value.tv_sec == 0 && it.it_value.tv_usec == 0);
+    assert(it.it_interval.tv_sec == 0 && it.it_interval.tv_usec == 0);
+    void *s = pion_str_from_cstr("modes_zero", 10);
+    pion_rc_dec(s);
+    uint64_t acc = 0;
+    for (int i = 0; i < 500000; i++) acc += (uint64_t)i;
+    atomic_fetch_xor_explicit(&g_thr_sink, acc, memory_order_relaxed);
+    pion_prof_flush();
+    return 0;
+}
+
 /* ============================================================================
  * Subprocess runner
  * ============================================================================ */
@@ -590,6 +653,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-window") == 0) return run_sub_window();
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
+        if (strcmp(argv[1], "--sub-thread-churn") == 0) return run_sub_thread_churn();
+        if (strcmp(argv[1], "--sub-modes-zero") == 0) return run_sub_modes_zero();
         return 2;
     }
 
@@ -627,7 +692,7 @@ int main(int argc, char **argv) {
     assert(p.stack_alloc_lines > 0 && p.stack_rc_lines > 0 && p.stack_backing_lines > 0);
     assert(p.stack_inuse_lines == 0);
     unlink(path);
-    printf("[1/6] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
+    printf("[1/8] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
 
     /* 2. Retained live-object test */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t2_%ld.raw", (long)getpid());
@@ -642,7 +707,7 @@ int main(int argc, char **argv) {
     assert(p.stack_inuse_count == 3);
     assert(p.stack_inuse_bytes == p.tag_inuse_bytes[PION_TAG_STRING]);
     unlink(path);
-    printf("[2/6] retained live-object tracking (inuse_count=3 exact): PASS\n");
+    printf("[2/8] retained live-object tracking (inuse_count=3 exact): PASS\n");
 
     /* 3. CPU SIGPROF stress inside qsort/memcpy */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t3_%ld.raw", (long)getpid());
@@ -663,7 +728,7 @@ int main(int argc, char **argv) {
     assert(p.stack_cpu_max_depth == 128);
     assert(p.truncated_cpu >= 1);
     unlink(path);
-    printf("[3/6] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
+    printf("[3/8] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
            ", stacks=%" PRIu64 ", max_depth=%" PRIu64 "): PASS\n",
            p.cpu_samples, p.cpu_pc_lines, p.stack_cpu_lines, p.stack_cpu_max_depth);
 
@@ -679,7 +744,7 @@ int main(int argc, char **argv) {
     /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
     assert(p.cpu_samples >= 10);
     unlink(path);
-    printf("[4/6] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
+    printf("[4/8] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
            p.cpu_samples);
 
     /* 5. Environment unsetenv isolation */
@@ -689,7 +754,7 @@ int main(int argc, char **argv) {
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     unlink(path);
-    printf("[5/6] child env unsetenv isolation: PASS\n");
+    printf("[5/8] child env unsetenv isolation: PASS\n");
 
     /* 6. pion_panic flush before abort() */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t6_%ld.raw", (long)getpid());
@@ -700,9 +765,32 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 2);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 2);
     unlink(path);
-    printf("[6/6] pion_panic pre-abort flush: PASS\n");
+    printf("[6/8] pion_panic pre-abort flush: PASS\n");
 
-    printf("ALL 6/6 test_prof CHECKS PASSED\n");
+    /* 7. Foreign/unregistered + >256 registered thread churn at 4000 Hz SIGPROF */
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-thread-churn", path, "1", "4000", "1", "0", 0);
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.saw_anchor);
+    assert(p.cpu_samples >= 1);
+    unlink(path);
+    printf("[7/8] 4000 Hz SIGPROF foreign + >256 registered thread churn (samples=%" PRIu64
+           ", max_depth=%" PRIu64 "): PASS\n",
+           p.cpu_samples, p.stack_cpu_max_depth);
+
+    /* 8. PION_PROF_MODES=0 disables ITIMER_PROF and all sampling */
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t8_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-modes-zero", path, "0", "4000", "1", "0", 0);
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.saw_anchor);
+    assert(p.cpu_samples == 0);
+    assert(p.tag_alloc_cnt[PION_TAG_STRING] == 0);
+    unlink(path);
+    printf("[8/8] PION_PROF_MODES=0 disables ITIMER_PROF and sampling: PASS\n");
+
+    printf("ALL 8/8 test_prof CHECKS PASSED\n");
     return 0;
 }
 

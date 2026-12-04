@@ -679,7 +679,7 @@ The profiler is a **separate runtime archive**: `libpionrt_prof.a` = `pion_rt.c`
 - **Public API**: `void pion_prof_anchor(void)` (address anchor for load-slide computation), `pion_prof_init`, `pion_prof_flush`, `pion_prof_pause`, `pion_prof_resume`, `pion_prof_reset`, `pion_prof_thread_init`. Internal hooks (`pion_prof_on_alloc`, `pion_prof_on_retire`, `pion_prof_on_backing_alloc|free|realloc`, `pion_prof_on_reserved_add|sub`, `pion_prof_on_rc_inc|dec|destroy|freeze`) are called only from `pion_rt.c`. The raw profile is flushed at `atexit` and right before `abort()` in a panic.
 - **Environment** (read once by `pion_prof_init`, then `unsetenv`'d unless `PION_PROF_INHERIT=1`, so child processes never clobber the parent's output):
   - `PION_PROF_OUT=<path>` — enables profiling; raw profile written via temp file + atomic rename.
-  - `PION_PROF_MODES=<1..7>` — requested modes (Native default `3` = `cpu,alloc`; `pionc` always sets it explicitly).
+  - `PION_PROF_MODES=<0..7>` — requested modes (`0` disables all sampling including `ITIMER_PROF`; Native default `3` = `cpu,alloc`; `pionc` always sets it explicitly).
   - `PION_PROF_HZ=<10..10000>` — `ITIMER_PROF` frequency (default `997`). The kernel checks `ITIMER_PROF` only on its scheduler tick, so the period really delivered can be longer (4 ms at Linux `CONFIG_HZ=250`); the report's `observed_cpu_interval_us` shows it.
   - `PION_PROF_SAMPLE_RATE=<N>` (`N >= 1`) — deterministic 1-in-N **stack** sampling for alloc/RC events (default `1` on Native, `64` on Wasm32). Per-type-tag and per-domain totals are always exact regardless of `N`.
   - `PION_PROF_RETAINED=0|1` — track live objects for exact `inuse` stacks and peak-live attribution (default `0`).

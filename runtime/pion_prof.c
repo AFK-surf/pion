@@ -272,9 +272,12 @@ static size_t g_retained_used = 0;
 
 /* Per-thread stack bounds & re-entrancy guard. On Linux the SIGPROF handler
  * reads the bounds (initial-exec TLS: a thread-pointer-relative load that never
- * allocates; a thread that never ran pion_prof_thread_init reads ready == 0);
- * on macOS it never touches TLS (dyld TLV may allocate on first access) and
- * asks pthread for the bounds instead. */
+ * allocates; a thread that never ran pion_prof_thread_init reads ready == 0).
+ * On macOS the SIGPROF handler must touch neither TLS (dyld TLV may allocate on
+ * first access) nor pthread_self() (ARM64e PAC authenticates TSD and traps with
+ * SIGTRAP / brk #0xc473 if SIGPROF hits a GCD/Metal/system thread whose TSD is
+ * being created or torn down). Instead, registered threads publish [lo, hi) in
+ * a lock-free seqlock table that the handler scans solely using ucontext sp. */
 #if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
 #define PION_PROF_TLS_IE __attribute__((tls_model("initial-exec")))
 #else
@@ -284,6 +287,80 @@ static _Thread_local uintptr_t tls_stack_lo PION_PROF_TLS_IE = 0;
 static _Thread_local uintptr_t tls_stack_hi PION_PROF_TLS_IE = 0;
 static _Thread_local int tls_stack_ready PION_PROF_TLS_IE = 0;
 static _Thread_local int tls_prof_in_hook = 0;
+
+#if defined(__APPLE__)
+#define PION_PROF_MAX_APPLE_STACKS 256u
+typedef struct {
+    _Atomic uint32_t seq;   /* even = stable/free, odd = writer updating */
+    _Atomic uintptr_t lo;
+    _Atomic uintptr_t hi;
+} PionProfAppleStackSlot;
+
+static PionProfAppleStackSlot g_apple_stacks[PION_PROF_MAX_APPLE_STACKS];
+static _Atomic uint32_t g_apple_stacks_hwm = 0;
+static pthread_mutex_t g_apple_stack_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_apple_stack_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_apple_stack_key;
+static int g_apple_stack_key_ok = 0;
+
+static void pion_prof_apple_stack_dtor(void *val) {
+    uintptr_t idx1 = (uintptr_t)val;
+    if (idx1 == 0 || idx1 > PION_PROF_MAX_APPLE_STACKS) return;
+    uint32_t idx = (uint32_t)(idx1 - 1u);
+    pthread_mutex_lock(&g_apple_stack_mu);
+    PionProfAppleStackSlot *slot = &g_apple_stacks[idx];
+    uint32_t s = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    atomic_store_explicit(&slot->seq, s + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_store_explicit(&slot->lo, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->hi, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->seq, s + 2u, memory_order_release);
+    pthread_mutex_unlock(&g_apple_stack_mu);
+}
+
+static void pion_prof_apple_stack_key_init(void) {
+    if (pthread_key_create(&g_apple_stack_key, pion_prof_apple_stack_dtor) == 0) {
+        g_apple_stack_key_ok = 1;
+    }
+}
+
+static void pion_prof_apple_stack_register(uintptr_t lo, uintptr_t hi) {
+    if (lo == 0 || hi <= lo) return;
+    pthread_once(&g_apple_stack_key_once, pion_prof_apple_stack_key_init);
+    if (!g_apple_stack_key_ok) return;
+    if (pthread_getspecific(g_apple_stack_key) != NULL) return;
+    pthread_mutex_lock(&g_apple_stack_mu);
+    uint32_t chosen = PION_PROF_MAX_APPLE_STACKS;
+    for (uint32_t i = 0; i < PION_PROF_MAX_APPLE_STACKS; i++) {
+        if (atomic_load_explicit(&g_apple_stacks[i].lo, memory_order_relaxed) == 0) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen < PION_PROF_MAX_APPLE_STACKS) {
+        PionProfAppleStackSlot *slot = &g_apple_stacks[chosen];
+        uint32_t s = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+        atomic_store_explicit(&slot->seq, s + 1u, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+        atomic_store_explicit(&slot->lo, lo, memory_order_relaxed);
+        atomic_store_explicit(&slot->hi, hi, memory_order_relaxed);
+        atomic_store_explicit(&slot->seq, s + 2u, memory_order_release);
+        uint32_t hwm = atomic_load_explicit(&g_apple_stacks_hwm, memory_order_relaxed);
+        if (chosen + 1u > hwm) {
+            atomic_store_explicit(&g_apple_stacks_hwm, chosen + 1u, memory_order_release);
+        }
+        if (pthread_setspecific(g_apple_stack_key, (void *)(uintptr_t)(chosen + 1u)) != 0) {
+            uint32_t s2 = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+            atomic_store_explicit(&slot->seq, s2 + 1u, memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            atomic_store_explicit(&slot->lo, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->hi, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->seq, s2 + 2u, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_apple_stack_mu);
+}
+#endif
 
 /* ============================================================================
  * Helpers (hashing, PAC strip, time, platform target)
@@ -422,10 +499,20 @@ static uint16_t pion_prof_signal_stack(const ucontext_t *uc, uintptr_t pc, uintp
     pion_prof_extract_fp_sp(uc, &fp, &sp);
     uintptr_t hi = 0;
 #if defined(__APPLE__)
-    pthread_t self = pthread_self();
-    hi = (uintptr_t)pthread_get_stackaddr_np(self);
-    size_t ssz = pthread_get_stacksize_np(self);
-    if (hi != 0 && ssz != 0 && sp < hi - (uintptr_t)ssz) hi = 0; /* not on the thread stack */
+    uint32_t hwm = atomic_load_explicit(&g_apple_stacks_hwm, memory_order_acquire);
+    if (hwm > PION_PROF_MAX_APPLE_STACKS) hwm = PION_PROF_MAX_APPLE_STACKS;
+    for (uint32_t i = 0; i < hwm; i++) {
+        uint32_t s1 = atomic_load_explicit(&g_apple_stacks[i].seq, memory_order_acquire);
+        if ((s1 & 1u) != 0) continue;
+        uintptr_t lo = atomic_load_explicit(&g_apple_stacks[i].lo, memory_order_relaxed);
+        uintptr_t shi = atomic_load_explicit(&g_apple_stacks[i].hi, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s2 = atomic_load_explicit(&g_apple_stacks[i].seq, memory_order_relaxed);
+        if (s1 == s2 && lo != 0 && sp >= lo && sp < shi) {
+            hi = shi;
+            break;
+        }
+    }
 #elif defined(__linux__)
     if (tls_stack_ready) {
         atomic_signal_fence(memory_order_acquire);
@@ -503,13 +590,13 @@ static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) 
 static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     (void)info;
-    int saved_errno = errno;
-    /* seq_cst pairs with pause/stop (store g_prof_active, then load
+    /* No libc/syscall calls occur in this handler, so errno is never touched
+     * (and avoiding __error() also avoids any TSD access on macOS ARM64e).
+     * seq_cst pairs with pause/stop (store g_prof_active, then load
      * g_in_handler): either they see this handler or it sees inactive. */
     atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_seq_cst);
     if (!atomic_load_explicit(&g_prof_active, memory_order_seq_cst) || !uctx) {
         atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
-        errno = saved_errno;
         return;
     }
     uintptr_t pc = pion_prof_extract_pc((const ucontext_t *)uctx);
@@ -548,7 +635,6 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
         pion_prof_record_cpu_stack(frames, depth);
     }
     atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
-    errno = saved_errno;
 }
 
 static void pion_prof_timer_arm(uint32_t hz) {
@@ -612,6 +698,7 @@ static void pion_prof_cpu_stop_locked(void) {
  * ============================================================================ */
 
 void pion_prof_thread_init(void) {
+    if (tls_stack_ready) return;
 #if defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
@@ -630,6 +717,7 @@ void pion_prof_thread_init(void) {
     if (top != NULL && sz > 0) {
         tls_stack_hi = (uintptr_t)top;
         tls_stack_lo = tls_stack_hi - (uintptr_t)sz;
+        pion_prof_apple_stack_register(tls_stack_lo, tls_stack_hi);
     }
 #endif
     /* The SIGPROF handler of this thread must see the bounds before ready. */
@@ -1280,8 +1368,9 @@ void pion_prof_init(void) {
         snprintf(g_out_path, sizeof(g_out_path), "%s", out);
         uint32_t modes = PION_PROF_CPU | PION_PROF_ALLOC;
         if (modes_s && modes_s[0] != '\0') {
-            long m = strtol(modes_s, NULL, 10);
-            if (m >= 1 && m <= 7) modes = (uint32_t)m;
+            char *end = NULL;
+            long m = strtol(modes_s, &end, 10);
+            if (end != modes_s && *end == '\0' && m >= 0 && m <= 7) modes = (uint32_t)m;
         }
         g_modes = modes;
         if (hz_s && hz_s[0] != '\0') {
