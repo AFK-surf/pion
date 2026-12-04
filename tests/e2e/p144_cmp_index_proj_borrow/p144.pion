@@ -1,0 +1,284 @@
+#derive(Eq)
+struct NodeId {
+  at : Int
+  gen : Int
+}
+
+struct Cell {
+  mut text : String
+}
+
+struct Row {
+  mut cells : Array[Cell]
+}
+
+struct Node {
+  mut owner : Option[NodeId]
+  mut label : Option[String]
+  mut name : String
+  mut parent : Int
+  id : NodeId
+}
+
+struct Tree {
+  mut nodes : Array[Node]
+  mut rows : Array[Row]
+}
+
+struct Pt {
+  x : Int
+  y : Int
+}
+
+// Positive: `self.nodes[i].owner == Some(by)` walking up the parents (0 RC).
+fn Tree::owned_by(self : Tree, at : Int, by : NodeId) -> Bool {
+  let mut i = at
+  while i >= 0 && i != by.at {
+    if self.nodes[i].owner == Some(by) {
+      return true
+    }
+    i = self.nodes[i].parent
+  }
+  false
+}
+
+// Positive: managed field of one element against a field chain of another (0 RC).
+fn Tree::same_name(self : Tree, a : Int, b : Int) -> Bool {
+  self.nodes[a].name == self.nodes[b].name && self.nodes[a].id == self.nodes[b].id
+}
+
+// Positive: index -> field -> index -> field chain against a literal (0 RC).
+fn Tree::cell_is(self : Tree, r : Int, c : Int, s : String) -> Bool {
+  if self.rows[r].cells[c].text == s { true } else { false }
+}
+
+// Positive: `Some(<borrowed element field>)` as the other operand (0 RC).
+fn Tree::owner_is_id_of(self : Tree, a : Int, b : Int) -> Bool {
+  if self.nodes[a].owner == Some(self.nodes[b].id) { true } else { false }
+}
+
+// Adversarial 1: the right operand calls code that clears the array holding the
+// left operand's element and returns an equal string, so `==` must compare the
+// left operand's bytes after the array (its only owner) is gone.
+fn Tree::take_all(self : Tree, seed : Int) -> String {
+  self.nodes = []
+  "n" + seed.to_string() + "_0"
+}
+
+fn adv_rhs_call_clears(seed : Int) -> Int {
+  let t = make_tree(seed)
+  if !(t.nodes[0].name == t.take_all(seed)) { return -1 }
+  if t.nodes.length() != 0 { return -2 }
+  1
+}
+
+// Adversarial 2: the index expression assigns (side effect) - must not borrow.
+fn adv_index_assigns(seed : Int) -> Int {
+  let t = make_tree(seed)
+  let mut k = 5
+  if t.nodes[{ k = 1; k }].name == "n" + seed.to_string() + "_1" && k == 1 { 2 } else { -4 }
+}
+
+// Adversarial 3: the left operand's array element is replaced by the right
+// operand (a call): the borrowed value would dangle.
+fn Tree::replace0(self : Tree, seed : Int) -> Option[NodeId] {
+  self.nodes[0] = Node::{
+    owner: None,
+    label: None,
+    name: "fresh_" + seed.to_string(),
+    parent: -1,
+    id: NodeId::{ at: 0, gen: 99 },
+  }
+  Some(NodeId::{ at: 7, gen: seed })
+}
+
+fn adv_rhs_replaces_elem(seed : Int) -> Int {
+  let t = make_tree(seed)
+  // node 0's owner is Some(NodeId{7, seed}) before the call replaces node 0
+  if t.nodes[0].owner == t.replace0(seed) {
+    if t.nodes[0].name == "fresh_" + seed.to_string() { 4 } else { -5 }
+  } else {
+    -6
+  }
+}
+
+// Adversarial 4: `is` binding out of a borrowed element field, then the array is
+// cleared before the binding is used.
+fn adv_is_bind_then_clear(seed : Int) -> Int {
+  let t = make_tree(seed)
+  if t.nodes[0].label is Some(s) {
+    t.nodes.clear()
+    if s == "lab" + seed.to_string() { 8 } else { -7 }
+  } else {
+    -8
+  }
+}
+
+// Adversarial 5: `match` on a borrowed element field, array cleared in the arm.
+fn adv_match_then_clear(seed : Int) -> Int {
+  let t = make_tree(seed)
+  match t.nodes[0].label {
+    Some(s) => {
+      t.nodes = []
+      if s == "lab" + seed.to_string() { 16 } else { -9 }
+    }
+    None => -10
+  }
+}
+
+// Adversarial 6: `Some(<fresh call result>)` must be released (no leak), and
+// non-niche options (`Option[Int]`) must still be built correctly.
+fn mk_id(seed : Int) -> NodeId {
+  NodeId::{ at: 7, gen: seed }
+}
+
+fn adv_some_owned(seed : Int) -> Int {
+  let t = make_tree(seed)
+  let a = if t.nodes[0].owner == Some(mk_id(seed)) { 32 } else { -11 }
+  let opt_i : Option[Int] = Some(seed)
+  let b = if opt_i == Some(t.nodes[1].parent + seed) { 64 } else { -12 }
+  a + b
+}
+
+// Adversarial 7: flat POD elements (materialized boxes) as operands.
+fn adv_flat_pod(seed : Int) -> Int {
+  let pts : Array[Pt] = [Pt::{ x: seed, y: 1 }, Pt::{ x: seed, y: 2 }]
+  let mut r = 0
+  if pts[0].x == pts[1].x { r = r + 128 }
+  if pts[0].y != pts[1].y { r = r + 256 }
+  r
+}
+
+// Adversarial 8: a mutable field holding the array is reassigned in the right
+// operand (a call): the element must stay alive.
+fn Tree::swap_rows(self : Tree) -> String {
+  self.rows = []
+  "x"
+}
+
+fn adv_rows_reassigned(seed : Int) -> Int {
+  let t = make_tree(seed)
+  if t.rows[0].cells[0].text == t.swap_rows() { -13 } else { 512 }
+}
+
+// Adversarial 9: struct spread base through a nested container whose index
+// calls code that frees the outer array: the container must stay owned.
+struct Tag {
+  name : String
+  note : String
+}
+
+struct Shelf {
+  mut tags : Array[Tag]
+}
+
+struct Holder {
+  mut shelves : Array[Shelf]
+}
+
+fn Holder::zap(self : Holder) -> Int {
+  self.shelves = []
+  0
+}
+
+fn adv_spread_base_call(seed : Int) -> Int {
+  let h = Holder::{
+    shelves: [Shelf::{ tags: [Tag::{ name: "t" + seed.to_string(), note: "keep" + seed.to_string() }] }],
+  }
+  let t = Tag::{ ..h.shelves[0].tags[h.zap()], name: "x" }
+  if t.note == "keep" + seed.to_string() && h.shelves.length() == 0 { 1024 } else { -14 }
+}
+
+// Owned intermediate container (an array literal, call-free): nothing on the
+// path is borrowed, so the chain stays owned (`lend` false) and is released.
+fn adv_owned_chain(seed : Int) -> Int {
+  let s = "o" + seed.to_string()
+  if [Cell::{ text: "o" + seed.to_string() }][0].text == s { 1 } else { -15 }
+}
+
+// Monomorphized generic: index -> field -> field projection.
+struct Inner[T] {
+  v : T
+  tag : String
+}
+
+struct Wrap[T] {
+  inner : Inner[T]
+}
+
+fn tag_is[T](arr : Array[Wrap[T]], i : Int, s : String) -> Bool {
+  if arr[i].inner.tag == s { true } else { false }
+}
+
+fn adv_generic_proj(seed : Int) -> Int {
+  let a : Array[Wrap[Int]] = [Wrap::{ inner: Inner::{ v: seed, tag: "w" + seed.to_string() } }]
+  let b : Array[Wrap[String]] = [Wrap::{ inner: Inner::{ v: "z", tag: "v" + seed.to_string() } }]
+  if tag_is(a, 0, "w" + seed.to_string()) && tag_is(b, 0, "v" + seed.to_string()) &&
+  !tag_is(b, 0, "w" + seed.to_string()) {
+    2
+  } else {
+    -16
+  }
+}
+
+// Closure call with a borrowed `Some(x)` argument next to `x` itself (pinned
+// through the `Some`), and with a later argument that moves `x`.
+fn adv_closure_some(seed : Int) -> Int {
+  let f = fn(a : Option[Cell], b : Cell) -> Int {
+    let n = b.text.length()
+    match a {
+      Some(c) => if c.text == "k" + seed.to_string() && n > 0 { 1 } else { -1 }
+      None => -2
+    }
+  }
+  let x = Cell::{ text: "k" + seed.to_string() }
+  let y = Cell::{ text: "k" + seed.to_string() }
+  if f(Some(x), x) == 1 && f(Some(y), move y) == 1 { 4 } else { -17 }
+}
+
+// A local closure named `Some` shadows the builtin constructor.
+fn adv_some_shadowed(seed : Int) -> Int {
+  let Some = fn(c : NodeId) -> Option[NodeId] { None }
+  let id = NodeId::{ at: seed, gen: seed }
+  if Some(id) == None { 8 } else { -18 }
+}
+
+fn make_tree(seed : Int) -> Tree {
+  let nodes : Array[Node] = []
+  let mut i = 0
+  while i < 8 {
+    nodes.push(Node::{
+      owner: if i == 0 { Some(NodeId::{ at: 7, gen: seed }) } else { None },
+      label: Some("lab" + seed.to_string()),
+      name: "n" + seed.to_string() + "_" + i.to_string(),
+      parent: (i - 1) / 2,
+      id: NodeId::{ at: i, gen: seed },
+    })
+    i = i + 1
+  }
+  nodes[0].parent = -1
+  let rows : Array[Row] = [
+    Row::{ cells: [Cell::{ text: "c" + seed.to_string() }, Cell::{ text: "d" }] },
+  ]
+  Tree::{ nodes: nodes, rows: rows }
+}
+
+pub fn main(world : World) -> Int {
+  let seed = 3
+  let t = make_tree(seed)
+  let by = NodeId::{ at: 7, gen: seed }
+  let mut total = 0
+  if t.owned_by(6, by) { total = total + 1 }
+  if !t.owned_by(6, NodeId::{ at: 7, gen: 99 }) { total = total + 2 }
+  if t.same_name(2, 2) && !t.same_name(2, 3) { total = total + 4 }
+  if t.cell_is(0, 0, "c3") && !t.cell_is(0, 1, "c3") { total = total + 8 }
+  t.nodes[2].owner = Some(NodeId::{ at: 5, gen: seed })
+  if t.owner_is_id_of(2, 5) && !t.owner_is_id_of(3, 5) { total = total + 16 }
+  let adv = adv_rhs_call_clears(seed) + adv_index_assigns(seed) + adv_rhs_replaces_elem(seed) +
+  adv_is_bind_then_clear(seed) + adv_match_then_clear(seed) + adv_some_owned(seed) +
+  adv_flat_pod(seed) + adv_rows_reassigned(seed) + adv_spread_base_call(seed)
+  let rev = adv_owned_chain(seed) + adv_generic_proj(seed) + adv_closure_some(seed) +
+  adv_some_shadowed(seed)
+  io_println("p144_ok:" + total.to_string() + ":" + adv.to_string() + ":" + rev.to_string())
+  0
+}
