@@ -144,4 +144,46 @@ for VER in $TLS_VERSIONS; do
     exit 1
   fi
 done
+# Regression test: std/tls and std/http must not transitively pull in std/json,
+# so a consumer package can depend on both std/tls and an external package named
+# `json` (such as pion-packages/json) without a dependency-graph name collision.
+COEX="$TMP/coexist"
+mkdir -p "$COEX/ext_json" "$COEX/app"
+TLS_DIR="$(CDPATH= cd -- "$HERE/.." && pwd)"
+if command -v cygpath >/dev/null 2>&1; then
+  TLS_TOML_PATH="$(cygpath -m "$TLS_DIR")"
+else
+  TLS_TOML_PATH="$TLS_DIR"
+fi
+cat > "$COEX/ext_json/pion.toml" <<'COEXEOF'
+[package]
+name = "json"
+version = "0.1.0"
+COEXEOF
+cat > "$COEX/ext_json/lib.pion" <<'COEXEOF'
+pub fn tag() -> String { "external-json" }
+COEXEOF
+cat > "$COEX/app/pion.toml" <<COEXEOF
+[package]
+name = "tls_ext_json_coexist"
+version = "0.1.0"
+
+[dependencies]
+tls = { path = "$TLS_TOML_PATH" }
+json = { path = "../ext_json" }
+COEXEOF
+cat > "$COEX/app/main.pion" <<'COEXEOF'
+import "tls"
+import "json"
+
+fn main() -> Unit {
+  let v = tls::tls_version()
+  if v.length() == 0 || json::tag() != "external-json" {
+    panic("coexist check failed")
+  }
+}
+COEXEOF
+"$PIONC" build -o "$COEX/app_bin" "$COEX/app"
+"$COEX/app_bin"
+
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"
