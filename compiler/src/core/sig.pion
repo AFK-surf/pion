@@ -10068,6 +10068,8 @@ struct StubLocCtx {
   pkg_root : String
   pkg_cwd : String
   mut cur_file : String
+  mut last_raw_file : String
+  mut last_san_file : String
 }
 
 ///|
@@ -10078,6 +10080,8 @@ fn stub_loc_disabled() -> StubLocCtx {
     pkg_root: "",
     pkg_cwd: "",
     cur_file: "",
+    last_raw_file: "",
+    last_san_file: "",
   }
 }
 
@@ -10086,7 +10090,14 @@ fn stub_write_loc(sb : StringBuilder, ctx : StubLocCtx, sp : Span) -> Unit {
   if !ctx.enabled || sp.line <= 0 || sp.file.length() == 0 {
     return
   }
-  let san = qbe_sanitize_source_path_raw(sp.file, ctx.pkg_name, ctx.pkg_root, ctx.pkg_cwd, true)
+  let san = if sp.file == ctx.last_raw_file {
+    ctx.last_san_file
+  } else {
+    let s = qbe_sanitize_source_path_raw(sp.file, ctx.pkg_name, ctx.pkg_root, ctx.pkg_cwd, true)
+    ctx.last_raw_file = sp.file
+    ctx.last_san_file = s
+    s
+  }
   if san.length() == 0 {
     return
   }
@@ -10098,6 +10109,26 @@ fn stub_write_loc(sb : StringBuilder, ctx : StubLocCtx, sp : Span) -> Unit {
     ctx.cur_file = san
   }
   sb.write_string("*/")
+}
+
+///|
+fn stub_expr_needs_postfix_paren(e : Expr) -> Bool {
+  match e {
+    EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) | EClosure(_, _, _, _) | EMove(_, _) | EMutArg(_, _) | ENamedArg(_, _, _, _) =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn stub_write_postfix_recv(sb : StringBuilder, loc : StubLocCtx, obj : Expr, extra_paren : Bool) -> Unit {
+  if extra_paren || stub_expr_needs_postfix_paren(obj) {
+    sb.write_string("(")
+    stub_write_expr_loc(sb, loc, obj)
+    sb.write_string(")")
+  } else {
+    stub_write_expr_loc(sb, loc, obj)
+  }
 }
 
 ///|
@@ -10187,12 +10218,19 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       sb.write_string(")")
     }
     EField(obj, fld, _) => {
-      stub_write_expr_loc(sb, loc, obj)
+      // Nested tuple indexing like `(e.1).0` must stay parenthesized; otherwise
+      // `e.1.0` lexes `1.0` as a `DoubleLit` and breaks `.pionstub` round-trip.
+      let tuple_chain = sig_is_digits(fld) &&
+        match obj {
+          EField(_, inner_fld, _) => sig_is_digits(inner_fld)
+          _ => false
+        }
+      stub_write_postfix_recv(sb, loc, obj, tuple_chain)
       sb.write_string(".")
       sb.write_string(fld)
     }
     EIndex(obj, idx, _) => {
-      stub_write_expr_loc(sb, loc, obj)
+      stub_write_postfix_recv(sb, loc, obj, false)
       sb.write_string("[")
       stub_write_expr_loc(sb, loc, idx)
       sb.write_string("]")
@@ -10222,8 +10260,12 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       sb.write_string(")")
     }
     EStructLit(sname, spread_opt, fields, _) => {
-      sb.write_string(sname)
-      sb.write_string("::{ ")
+      if sname.length() > 0 {
+        sb.write_string(sname)
+        sb.write_string("::{ ")
+      } else {
+        sb.write_string("{ ")
+      }
       let mut need_comma = false
       match spread_opt {
         Some(base) => {
@@ -10277,7 +10319,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       sb.write_string(")")
     }
     EMethodCall(recv, mname, args, sp) => {
-      stub_write_expr_loc(sb, loc, recv)
+      stub_write_postfix_recv(sb, loc, recv, false)
       if mname == "unwrap" {
         stub_write_loc(sb, loc, sp)
       }
@@ -11459,6 +11501,8 @@ pub fn emit_pion_stub_ex(
     pkg_root: pkg_root,
     pkg_cwd: pkg_cwd,
     cur_file: "",
+    last_raw_file: "",
+    last_san_file: "",
   }
   fi = 0
   while fi < pkg.files.length() {

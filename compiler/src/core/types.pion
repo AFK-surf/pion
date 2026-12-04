@@ -1345,10 +1345,10 @@ pub fn split_qual_name(s : String) -> QualParts {
   let len = s.length()
   let mut i = 0
   while i + 1 < len {
-    if str_code_at(s, i) == 58 && str_code_at(s, i + 1) == 58 {
+    if s.code_unit_at(i) == 58 && s.code_unit_at(i + 1) == 58 {
       return QualParts::{
-        prefix: slice_str(s, 0, i),
-        name: slice_str(s, i + 2, len),
+        prefix: s.slice(0, i),
+        name: s.slice(i + 2, len),
       }
     }
     i = i + 1
@@ -1358,79 +1358,133 @@ pub fn split_qual_name(s : String) -> QualParts {
 
 ///|
 fn has_qual_sep(s : String) -> Bool {
-  split_qual_name(s).prefix.length() > 0
+  let len = s.length()
+  if len < 3 || (s.code_unit_at(0) == 58 && s.code_unit_at(1) == 58) {
+    return false
+  }
+  let mut i = 1
+  while i + 1 < len {
+    if s.code_unit_at(i) == 58 && s.code_unit_at(i + 1) == 58 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qualify_imported_ty_arr(pkg_name : String, xs : Array[Ty]) -> Array[Ty] {
+  let n = xs.length()
+  if n == 0 {
+    return xs
+  }
+  let mut i = 0
+  while i < n {
+    let q = qualify_imported_ty(pkg_name, xs[i])
+    if !physical_equal(q, xs[i]) {
+      let out : Array[Ty] = Array::with_capacity(n)
+      let mut j = 0
+      while j < i {
+        out.push(xs[j])
+        j = j + 1
+      }
+      out.push(q)
+      i = i + 1
+      while i < n {
+        out.push(qualify_imported_ty(pkg_name, xs[i]))
+        i = i + 1
+      }
+      return out
+    }
+    i = i + 1
+  }
+  xs
 }
 
 ///|
 pub fn qualify_imported_ty(pkg_name : String, t : Ty) -> Ty {
   match t {
-    TArray(e) => TArray(qualify_imported_ty(pkg_name, e))
-    TFixedArray(e) => TFixedArray(qualify_imported_ty(pkg_name, e))
-    TImmArray(e) => TImmArray(qualify_imported_ty(pkg_name, e))
-    TOption(e) => TOption(qualify_imported_ty(pkg_name, e))
-    TResult(ok, err) =>
-      TResult(
-        qualify_imported_ty(pkg_name, ok),
-        qualify_imported_ty(pkg_name, err),
-      )
-    TMap(k, v) =>
-      TMap(qualify_imported_ty(pkg_name, k), qualify_imported_ty(pkg_name, v))
-    TChannel(e) => TChannel(qualify_imported_ty(pkg_name, e))
-    TMutex(e) => TMutex(qualify_imported_ty(pkg_name, e))
-    TStruct(name, args) => {
-      let qname = if has_qual_sep(name) {
-        name
+    TArray(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TArray(qe) }
+    }
+    TFixedArray(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TFixedArray(qe) }
+    }
+    TImmArray(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TImmArray(qe) }
+    }
+    TOption(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TOption(qe) }
+    }
+    TResult(ok, err) => {
+      let qok = qualify_imported_ty(pkg_name, ok)
+      let qerr = qualify_imported_ty(pkg_name, err)
+      if physical_equal(qok, ok) && physical_equal(qerr, err) {
+        t
       } else {
-        pkg_name + "::" + name
+        TResult(qok, qerr)
       }
-      let out : Array[Ty] = []
-      let mut i = 0
-      while i < args.length() {
-        out.push(qualify_imported_ty(pkg_name, args[i]))
-        i = i + 1
+    }
+    TMap(k, v) => {
+      let qk = qualify_imported_ty(pkg_name, k)
+      let qv = qualify_imported_ty(pkg_name, v)
+      if physical_equal(qk, k) && physical_equal(qv, v) {
+        t
+      } else {
+        TMap(qk, qv)
       }
-      TStruct(qname, out)
+    }
+    TChannel(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TChannel(qe) }
+    }
+    TMutex(e) => {
+      let qe = qualify_imported_ty(pkg_name, e)
+      if physical_equal(qe, e) { t } else { TMutex(qe) }
+    }
+    TStruct(name, args) => {
+      let already_qual = has_qual_sep(name)
+      let out = qualify_imported_ty_arr(pkg_name, args)
+      if already_qual && physical_equal(out, args) {
+        t
+      } else {
+        let qname = if already_qual { name } else { pkg_name + "::" + name }
+        TStruct(qname, out)
+      }
     }
     TEnum(name, args) => {
-      let qname = if has_qual_sep(name) {
-        name
+      let already_qual = has_qual_sep(name)
+      let out = qualify_imported_ty_arr(pkg_name, args)
+      if already_qual && physical_equal(out, args) {
+        t
       } else {
-        pkg_name + "::" + name
+        let qname = if already_qual { name } else { pkg_name + "::" + name }
+        TEnum(qname, out)
       }
-      let out : Array[Ty] = []
-      let mut i = 0
-      while i < args.length() {
-        out.push(qualify_imported_ty(pkg_name, args[i]))
-        i = i + 1
-      }
-      TEnum(qname, out)
     }
     TFn(params, ret) => {
-      let out : Array[Ty] = []
-      let mut i = 0
-      while i < params.length() {
-        out.push(qualify_imported_ty(pkg_name, params[i]))
-        i = i + 1
+      let out = qualify_imported_ty_arr(pkg_name, params)
+      let qret = qualify_imported_ty(pkg_name, ret)
+      if physical_equal(out, params) && physical_equal(qret, ret) {
+        t
+      } else {
+        TFn(out, qret)
       }
-      TFn(out, qualify_imported_ty(pkg_name, ret))
     }
     TTuple(elems) => {
-      let out : Array[Ty] = []
-      let mut i = 0
-      while i < elems.length() {
-        out.push(qualify_imported_ty(pkg_name, elems[i]))
-        i = i + 1
-      }
-      TTuple(out)
+      let out = qualify_imported_ty_arr(pkg_name, elems)
+      if physical_equal(out, elems) { t } else { TTuple(out) }
     }
-    TDynTrait(name) => {
-      let qname = if has_qual_sep(name) {
-        name
+    TDynTrait(name) =>
+      if has_qual_sep(name) {
+        t
       } else {
-        pkg_name + "::" + name
+        TDynTrait(pkg_name + "::" + name)
       }
-      TDynTrait(qname)
-    }
     _ => t
   }
 }
@@ -30731,6 +30785,16 @@ fn check_package_with_imports_mapped_plan_qt(
 
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
+  // Dependency-load fast path: non-generic `{ panic() }` / `= panic()` stub
+  // items (with no param defaults, no `#verify`, no `#no_io`, and unshadowed
+  // builtin `panic`) produce zero diagnostics and zero downstream side-table
+  // entries, so skip redundant Pass 3 env/body/move checking for them.
+  let dep_stub_fast = skip_const_plan &&
+    !tc.record_types &&
+    !tc.record_analyze &&
+    !tc.fns.contains("panic") &&
+    !tc.consts.contains("panic") &&
+    !tc.extern_fns.contains("panic")
   fi = 0
   while fi < pkg.files.length() {
     if fi < check_file.length() && !check_file[fi] {
@@ -30742,6 +30806,16 @@ fn check_package_with_imports_mapped_plan_qt(
     while di < f.decls.length() {
       match f.decls[di] {
         DFn(fd) => {
+          if dep_stub_fast &&
+            fd.type_params.length() == 0 &&
+            !fd.is_verify &&
+            !fd.no_io &&
+            !(fd.ret_ty is TyMissing(_)) &&
+            tc_params_allow_stub_skip(fd.params) &&
+            tc_is_stub_panic_body(fd.body) {
+            di = di + 1
+            continue
+          }
           let finfo_opt = if fd.receiver_type != "" {
             tc.methods.get(fd.receiver_type + "::" + fd.name)
           } else {
@@ -30913,7 +30987,10 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         }
         DExternFn(ed) =>
-          if ed.has_body {
+          if ed.has_body &&
+            !(dep_stub_fast &&
+              tc_params_allow_stub_skip(ed.params) &&
+              tc_is_stub_panic_body(ed.body)) {
             match tc.extern_fns.get(ed.name) {
               Some(einfo) => {
                 let env = env_new(einfo.ret_ty, [])
@@ -30951,6 +31028,17 @@ fn check_package_with_imports_mapped_plan_qt(
               let mut mi = 0
               while mi < id.methods.length() {
                 let md = id.methods[mi]
+                if dep_stub_fast &&
+                  id.type_params.length() == 0 &&
+                  md.type_params.length() == 0 &&
+                  !md.is_verify &&
+                  !md.no_io &&
+                  !(md.ret_ty is TyMissing(_)) &&
+                  tc_params_allow_stub_skip(md.params) &&
+                  tc_is_stub_panic_body(md.body) {
+                  mi = mi + 1
+                  continue
+                }
                 match iinfo.methods.get(md.name) {
                   Some(finfo) => {
                     let impl_tps = if id.type_params.length() > 0 {
@@ -31100,6 +31188,10 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         }
         DConst(cd) => {
+          if dep_stub_fast && tc_is_stub_panic_expr(cd.value) {
+            di = di + 1
+            continue
+          }
           let cty = match tc.consts.get(cd.name) {
             Some(t) => t
             None => TError
@@ -31384,10 +31476,42 @@ fn check_source_files_with_imports_mapped_plan(
 }
 
 ///|
+fn tc_is_stub_panic_expr(e : Expr) -> Bool {
+  match e {
+    ECall(EIdent(cname, _), args, _) => cname == "panic" && args.length() == 0
+    _ => false
+  }
+}
+
+///|
+fn tc_is_stub_panic_body(stmts : Array[Stmt]) -> Bool {
+  if stmts.length() != 1 {
+    return false
+  }
+  match stmts[0] {
+    SExpr(e, _) => tc_is_stub_panic_expr(e)
+    _ => false
+  }
+}
+
+///|
+fn tc_params_allow_stub_skip(params : Array[Param]) -> Bool {
+  let mut i = 0
+  while i < params.length() {
+    if params[i].default_expr is Some(_) || params[i].name == "panic" {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 /// Dependency-import fast path: skips `compute_const_init_plan_from_pkg_tc`
-/// because downstream packages only consume upstream symbol/type tables and
-/// never read upstream `tc.const_init_order` (upstream packages still run full
-/// constant-cycle checks when checked/built directly).
+/// and Pass 3 body checking of non-generic `{ panic() }` / `= panic()` stub
+/// items because downstream packages only consume upstream symbol/type tables
+/// and never read upstream `tc.const_init_order` (upstream packages still run
+/// full checks when checked/built directly).
 pub fn check_source_files_with_imports_mapped_dep(
   pkg_name : String,
   paths : Array[String],

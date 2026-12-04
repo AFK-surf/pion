@@ -2186,3 +2186,205 @@ test "sig: reverse-edge worklist handles diamond dedup, fdef ambiguity, growing 
     "expected canonical cycle_path A -> B -> A, got: " + join_strs(r_canon.plan.cycle_path, " -> "),
   )
 }
+
+///|
+test "pionstub_roundtrip_nested_tuple_and_postfix_paren" {
+  let src =
+  #|pub struct Box { pub v : Int }
+  #|pub fn f1() -> Int { 1 }
+  #|pub fn f2() -> Int { 2 }
+  #|pub fn f3() -> Int { 3 }
+  #|pub fn f4() -> Int { 4 }
+  #|pub fn nested_tuple[T](
+  #|  e : (Int, ((T, Int), Int)),
+  #|  cond : Bool,
+  #|  a : Box,
+  #|  b : Box,
+  #|  xs : Array[Int],
+  #|  ys : Array[Int],
+  #|) -> (T, Int) {
+  #|  let t = ((e.1).0).0
+  #|  let n1 = (e.1).1
+  #|  let n2 = ((e.1).0).1
+  #|  let bx = (if cond { a } else { b }).v
+  #|  let al = (if cond { xs } else { ys }).length()
+  #|  let ai = (if cond { xs } else { ys })[0]
+  #|  let mv = (match n1 { 0 => a; _ => b }).v
+  #|  let inf : Box = { v: bx + mv }
+  #|  let sp : Box = { ..inf, v: inf.v + 1 }
+  #|  (t, n1 + n2 + bx + al + ai + sp.v)
+  #|}
+  let pr = parse_source("stub_rt.pion", src)
+  assert_eq(pr.diagnostics.length(), 0)
+  let pkg = Package::{ name: "stub_rt", files: [pr.file] }
+  let stub = emit_pion_stub_ex(pkg, "/tmp/stub_rt", "/tmp")
+  assert_true(stub.length() > 0, "emit_pion_stub_ex must not drop stub on nested tuple / postfix parens")
+  assert_true(str_contains(stub, "(e.1).1"), "stub must preserve (e.1).1 parens")
+  assert_true(str_contains(stub, "((e.1).0).0"), "stub must preserve ((e.1).0).0 parens")
+  let spr = parse_source("stub_rt.pionstub", stub)
+  assert_eq(spr.diagnostics.length(), 0)
+  let dep_cr = check_source_files_with_imports_mapped_dep(
+    "stub_rt",
+    ["stub_rt.pionstub"],
+    [stub],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_eq(dep_cr.diagnostics.length(), 0)
+  // Downstream package calling generic loaded from stub must typecheck cleanly.
+  let user_src =
+  #|import "stub_rt" as stub_rt
+  #|pub fn use_it() -> (String, Int) {
+  #|  stub_rt::nested_tuple(
+  #|    (1, (("ok", 2), 3)),
+  #|    true,
+  #|    stub_rt::Box::{ v: 4 },
+  #|    stub_rt::Box::{ v: 5 },
+  #|    [10],
+  #|    [20],
+  #|  )
+  #|}
+  let ucr = check_source_files_with_imports_mapped(
+    "user_pkg",
+    ["user.pion"],
+    [user_src],
+    [ImportedPkg::{ name: "stub_rt", tc: dep_cr.tc }],
+    ["stub_rt"],
+    ["stub_rt"],
+    true,
+    false,
+  )
+  assert_eq(ucr.diagnostics.length(), 0)
+  // Round-trip stability: re-emitting a `.pionstub` from the stub-parsed package keeps parens & parses cleanly.
+  let pkg2 = Package::{ name: "stub_rt", files: [spr.file] }
+  let stub2 = emit_pion_stub_ex(pkg2, "/tmp/stub_rt", "/tmp")
+  assert_true(stub2.length() > 0, "re-emitted stub must not be empty")
+  assert_true(str_contains(stub2, "(e.1).1"), "re-emitted stub must preserve (e.1).1 parens")
+  assert_true(str_contains(stub2, "((e.1).0).0"), "re-emitted stub must preserve ((e.1).0).0 parens")
+  assert_eq(parse_source("stub_rt2.pionstub", stub2).diagnostics.length(), 0)
+  // Semantic parity: downstream QBE SSA compiled against source vs `.pionstub` must match identically.
+  let src_cr = check_source_files_with_imports_mapped(
+    "stub_rt",
+    ["stub_rt.pion"],
+    [src],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_eq(src_cr.diagnostics.length(), 0)
+  let ucr_src = check_source_files_with_imports_mapped(
+    "user_pkg",
+    ["user.pion"],
+    [user_src],
+    [ImportedPkg::{ name: "stub_rt", tc: src_cr.tc }],
+    ["stub_rt"],
+    ["stub_rt"],
+    true,
+    false,
+  )
+  assert_eq(ucr_src.diagnostics.length(), 0)
+  let ssa_from_src = emit_qbe_package_multi_for_target(
+    ucr_src.pkg,
+    ucr_src.tc,
+    false,
+    false,
+    ["stub_rt"],
+    false,
+  )
+  let ssa_from_stub = emit_qbe_package_multi_for_target(
+    ucr.pkg,
+    ucr.tc,
+    false,
+    false,
+    ["stub_rt"],
+    false,
+  )
+  assert_eq(ssa_from_stub.ssa, ssa_from_src.ssa)
+}
+
+///|
+test "dep_stub_fast_soundness_and_qual_helpers" {
+  // 1. `has_qual_sep` exact parity with `split_qual_name(s).prefix.length() > 0`.
+  let samples = ["", "a", "::", "::foo", "::a::b", ":a::b", "a:::b", "a::", "pkg::T", "a::b::c", "x:y"]
+  let mut si = 0
+  while si < samples.length() {
+    let s = samples[si]
+    assert_eq(has_qual_sep(s), split_qual_name(s).prefix.length() > 0)
+    si = si + 1
+  }
+
+  // 2. `qualify_imported_ty` reuses unchanged immutable nodes and qualifies local ones.
+  let t_arr_int = TArray(TInt)
+  assert_true(physical_equal(qualify_imported_ty("p", t_arr_int), t_arr_int), "TArray(TInt) reused")
+  let t_qstruct = TStruct("other::S", [TOption(TString)])
+  assert_true(physical_equal(qualify_imported_ty("p", t_qstruct), t_qstruct), "qualified TStruct reused")
+  let t_local = TArray(TStruct("Local", []))
+  assert_eq(ty_to_string(qualify_imported_ty("p", t_local)), "Array[p::Local]")
+
+  // 3. `dep_stub_fast` must NOT skip when `panic` is shadowed by a fn or param,
+  //    when `#no_io` rejects `World`, or when a default arg has a type error.
+  let shadow_fn = check_source_files_with_imports_mapped_dep(
+    "s1",
+    ["s1.pion"],
+    ["fn panic() -> Int { 1 }\npub fn bad() -> String { panic() }\n"],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_true(shadow_fn.diagnostics.length() > 0, "local fn panic() shadow must not be skipped")
+
+  let shadow_param = check_source_files_with_imports_mapped_dep(
+    "s2",
+    ["s2.pion"],
+    ["pub fn bad(panic : () -> Int) -> String { panic() }\n"],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_true(shadow_param.diagnostics.length() > 0, "fn-typed param panic shadow must not be skipped")
+
+  let shadow_extern = check_source_files_with_imports_mapped_dep(
+    "s2b",
+    ["s2b.pion"],
+    ["extern \"C\" fn panic() -> Int\npub fn bad() -> String { panic() }\n"],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_true(shadow_extern.diagnostics.length() > 0, "extern fn panic() shadow must not be skipped")
+
+  let no_io_bad = check_source_files_with_imports_mapped_dep(
+    "s3",
+    ["s3.pion"],
+    ["#no_io\npub fn bad(w : World) -> Unit { panic() }\n"],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_true(no_io_bad.diagnostics.length() > 0, "#no_io World check must not be skipped")
+
+  let bad_def = check_source_files_with_imports_mapped_dep(
+    "s4",
+    ["s4.pion"],
+    ["pub fn bad(x~ : Int = \"oops\") -> Int { panic() }\n"],
+    [],
+    [],
+    [],
+    true,
+    false,
+  )
+  assert_true(bad_def.diagnostics.length() > 0, "default arg type mismatch must not be skipped")
+}
