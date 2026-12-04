@@ -430,7 +430,7 @@ EOF
   [ "$P2_OBJS" = "5" ] || { echo "FAIL: phase2 expected obj=5 (a.o+b.o invalidated), got $P2_OBJS" >&2; exit 1; }
 
   # Phase 3 (P1 regression): Modify ONLY b.pion to overwrite xs[0] and push (realloc + drop old elem).
-  # Same INC_CAS MUST invalidate a.o via #feff -> sigs_hash: obj count grows from 5 -> 7!
+  # Same INC_CAS MUST re-emit a.pion via #feff -> sigs_hash (unit manifests 5 -> 7).
   cat > "$PKG_DIR/src/b.pion" <<'EOF'
 pub fn helper_field(h : Holder) -> Unit {
   h.data = "replaced_" + (300 + 1).to_string()
@@ -451,9 +451,14 @@ EOF
     "$PIONC" build --release -o "$TMP_DIR/inc_p3" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P3_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p3")"
   P3_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
-  echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS)"
+  P3_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
+  echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS units=$P3_MANS)"
   [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
-  [ "$P3_OBJS" = "7" ] || { echo "FAIL: phase3 expected obj=7 (a.o+b.o invalidated), got $P3_OBJS" >&2; exit 1; }
+  # Both units are re-emitted (manifests 5 -> 7); a.pion's SSA comes out
+  # byte-identical to phase 2 (its borrows were already conservative), so
+  # only b.pion's object is new (SSA-level early cutoff): objects 5 -> 6.
+  [ "$P3_MANS" = "7" ] || { echo "FAIL: phase3 expected units=7 (a+b re-emitted), got $P3_MANS" >&2; exit 1; }
+  [ "$P3_OBJS" = "6" ] || { echo "FAIL: phase3 expected obj=6 (b.o new, identical a.o reused), got $P3_OBJS" >&2; exit 1; }
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1

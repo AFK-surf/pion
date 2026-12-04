@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end verification for global CAS orphan GC, full bucket indexing, and 30% binary sub-quota:
 #   1. All CAS write sites are indexed and cleaned cleanly:
-#      - Multi-file directory build indexes `usig:*`, unit `obj/<key>.o`, and `nativebin:*`
+#      - Multi-file directory build indexes `usig:*`, unit `obj/<key>.objs` + chunk `obj/<key>.o`, and `nativebin:*`
 #      - `pionc bench` indexes `benchbin:*`, counted by `cache stats`, removed by `clean`
 #      - Single-file Wasm32 build without `-o` indexes `nativebin:<pkg>_<hash>.wasm`
 #      - `pionc check --fix` on a multi-package workspace indexes `sig/` entries
@@ -65,6 +65,11 @@ assert len(objs) >= 2, f"expected >=2 unit .o files, got {objs}"
 key_set = set(keys)
 for ok in objs:
     assert ok in key_set, f"unindexed unit .o key {ok} not in {keys}"
+# ... and every unit manifest `obj/<unit key>.objs` (action cache).
+mans = [f[:-5] for f in os.listdir(os.path.join(cas, "obj")) if f.endswith(".objs")]
+assert len(mans) >= 2, f"expected >=2 unit .objs manifests, got {mans}"
+for mk in mans:
+    assert mk in key_set, f"unindexed unit manifest key {mk} not in {keys}"
 PY
 
 # Single-file Wasm32 without -o indexes nativebin:*.wasm
@@ -174,6 +179,7 @@ stale_orphans = [
     ("sig", "deadbeef01.pionsig"),
     ("ssa", "deadbeef02.ssa"),
     ("obj", "deadbeef03.o"),
+    ("obj", "deadbeef03.objs"),
     ("bin", "orphan_0123456789abcdef"),
     ("testbin", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     ("testmeta", "orphan_tm_06.tsv"),

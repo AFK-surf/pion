@@ -175,8 +175,11 @@ for sub in ('ssa', 'obj'):
                 raise SystemExit(f"FAIL: p116 temporary file left in the CAS: {f}")
             p = os.path.join(dp, f)
             rows.append((os.path.relpath(p, root), os.path.getsize(p), hashlib.sha256(open(p, 'rb').read()).hexdigest()))
-if sum(r[0].startswith('ssa' + os.sep) for r in rows) != 4 or sum(r[0].startswith('obj' + os.sep) for r in rows) != 4:
-    raise SystemExit(f"FAIL: p116 CAS holds {[r[0] for r in rows]}, want 4 SSA units and 4 objects")
+n_ssa = sum(r[0].startswith('ssa' + os.sep) for r in rows)
+n_obj = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.o') for r in rows)
+n_man = sum(r[0].startswith('obj' + os.sep) and r[0].endswith('.objs') for r in rows)
+if n_ssa != 4 or n_obj != 4 or n_man != 4:
+    raise SystemExit(f"FAIL: p116 CAS holds {[r[0] for r in rows]}, want 4 SSA units, 4 objects and 4 unit manifests")
 for r in sorted(rows):
     print(*r)
 PYEOF
@@ -200,9 +203,9 @@ for MODE in dev release; do
     fi
   done
   if [ "$HOST_S" != Darwin ]; then
-    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical binaries and CAS units (4 SSA + 4 objects), output == ref.py"
+    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical binaries and CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
   else
-    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical CAS units (4 SSA + 4 objects), output == ref.py"
+    echo "p116 prog native $MODE: --jobs 1/2/4/8 identical CAS units (4 SSA + 4 objects + 4 manifests), output == ref.py"
   fi
   "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/prog_$MODE.ssa" -o "$TMP_DIR/prog_ssa_$MODE" "$PROG"
   "$TMP_DIR/prog_ssa_$MODE" > "$TMP_DIR/prog_ssa_$MODE.out"

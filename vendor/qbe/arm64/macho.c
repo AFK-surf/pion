@@ -61,6 +61,7 @@
 #define N_UNDF 0x00u
 #define N_EXT  0x01u
 #define N_SECT 0x0eu
+#define N_PEXT 0x10u
 
 #define ARM64_RELOC_UNSIGNED            0u
 #define ARM64_RELOC_BRANCH26            2u
@@ -652,6 +653,23 @@ sym_intern(const char *name)
 	e->sec_idx = -1;
 	M.sym_ht[slot] = idx + 1;
 	return idx;
+}
+
+/* A local of a Pion unit that pionc split into QBE chunks, exported only so
+ * the unit's other chunks can reach it (`pion_pkg_u<8 hex>_<name>`, pionc's
+ * `drv_chunk_prefix`): private extern, so the static link still resolves it
+ * but keeps it out of the executable's export trie. */
+static int
+a64_is_unit_chunk_sym(const char *n)
+{
+	if (n[0] == '_')
+		n++;
+	if (strncmp(n, "pion_pkg_u", 10) != 0)
+		return 0;
+	for (int i = 10; i < 18; i++)
+		if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f')))
+			return 0;
+	return n[18] == '_';
 }
 
 static char *
@@ -3763,7 +3781,8 @@ arm64_macho_finish(FILE *outf)
 		buf_put(&strtab, e->name, strlen(e->name) + 1);
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
-			nl->n_type = (uint8_t)(N_SECT | (e->is_export ? N_EXT : 0));
+			nl->n_type = (uint8_t)(N_SECT | (e->is_export ? N_EXT : 0) |
+				(e->is_export && a64_is_unit_chunk_sym(e->name) ? N_PEXT : 0));
 			nl->n_sect = (uint8_t)s->out_sect_num;
 			nl->n_desc = 0;
 			nl->n_value = s->vmaddr + e->offset;
