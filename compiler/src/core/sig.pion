@@ -5319,6 +5319,12 @@ fn sig_append_recv_slot_bindings(
         sig_push_unique_str(rslots, entry.cslots[ci])
         ci = ci + 1
       }
+      if entry.cslot_unknown {
+        let hk = sig_ensure_cslot_hub(ctx)
+        if hk != "" {
+          sig_push_unique_str(rslots, hk)
+        }
+      }
       if rslots.length() == 0 {
         return desc
       }
@@ -5940,6 +5946,11 @@ fn sig_collect_expr_deps(
           })
         let is_builtin_target = !is_field_call && starts_with_str(target, "__builtin__::")
         let is_noncalling_builtin = is_builtin_target && sig_is_noncalling_builtin_method(mname)
+        // Resolved user methods (`!is_builtin_target && !starts_with_str(target, ".")`)
+        // propagate actual receiver mutations precisely via `#fmutfwd` / `#fmutlink`
+        // rather than blindly treating every argument of every read-only method as a
+        // write into `self`.
+        let blind_recv_write = !is_builtin_ro && (is_builtin_target || starts_with_str(target, "."))
         let mut recv_handled_precisely = false
         let recv_root = sig_mut_place_root(recv)
         if recv_root != "" {
@@ -5957,7 +5968,7 @@ fn sig_collect_expr_deps(
                 [recv_pidx.to_string() + "|" + target + "|0"],
               )
             }
-            if !is_builtin_ro && !ctx.param_noncallable.contains(recv_pidx) {
+            if blind_recv_write && !ctx.param_noncallable.contains(recv_pidx) {
               let mut ai = 0
               while ai < args.length() {
                 let at : Array[String] = []
@@ -6016,22 +6027,24 @@ fn sig_collect_expr_deps(
                   if entry.cslot_unknown {
                     sig_mark_all_cslots_dirty(ctx)
                   }
-                  let mut ai = 0
-                  while ai < args.length() {
-                    let at : Array[String] = []
-                    sig_collect_store_expr_targets(args[ai], bound, ctx, at)
-                    ci2 = 0
-                    while ci2 < entry.cslots.length() {
-                      sig_cslot_add_targets(ctx, entry.cslots[ci2], at)
-                      ci2 = ci2 + 1
+                  if blind_recv_write {
+                    let mut ai = 0
+                    while ai < args.length() {
+                      let at : Array[String] = []
+                      sig_collect_store_expr_targets(args[ai], bound, ctx, at)
+                      ci2 = 0
+                      while ci2 < entry.cslots.length() {
+                        sig_cslot_add_targets(ctx, entry.cslots[ci2], at)
+                        ci2 = ci2 + 1
+                      }
+                      if entry.cslot_unknown {
+                        sig_cslot_hub_add_targets(ctx, at)
+                      }
+                      if entry.slot_key != "" {
+                        sig_mut_slot_merge(ctx, entry.slot_key, at, false, ctx.empty_strs)
+                      }
+                      ai = ai + 1
                     }
-                    if entry.cslot_unknown {
-                      sig_cslot_hub_add_targets(ctx, at)
-                    }
-                    if entry.slot_key != "" {
-                      sig_mut_slot_merge(ctx, entry.slot_key, at, false, ctx.empty_strs)
-                    }
-                    ai = ai + 1
                   }
                 }
                 None => ()
@@ -6064,7 +6077,7 @@ fn sig_collect_expr_deps(
                       }
                     }
                   }
-                  if !is_builtin_ro {
+                  if blind_recv_write {
                     let mut ai = 0
                     while ai < args.length() {
                       let at : Array[String] = []
@@ -6082,6 +6095,9 @@ fn sig_collect_expr_deps(
                   while ci2 < entry.cslots.length() {
                     sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|0")
                     ci2 = ci2 + 1
+                  }
+                  if entry.cslot_unknown {
+                    sig_link_all_cslots_mut(ctx, target, "0", true)
                   }
                 }
                 if !is_field_call &&
@@ -15114,6 +15130,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
     // Re-scan all active `fdef_calls` to fixed point so late-discovered `#fcallp` / `$retp:` edges
     // inside default expressions also mark their targets reachable in `called_fn_idxs`.
+    let mut ad_graph_changed = false
     let mut ad_id = 0
     while ad_id < n_fdefs {
       if active_fdef_idxs.contains(ad_id) {
@@ -15214,7 +15231,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                     if starts_with_str(rt, "$ret:") {
                       ret_fn_idxs.push(idx)
                     }
-                    ret_graph_gen = ret_graph_gen + 1
+                    ad_graph_changed = true
                     outer_mw_changed = true
                     idx
                   }
@@ -15270,8 +15287,12 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       ad_id = ad_id + 1
     }
+    if ad_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
+    }
     // Activate `#fieldw`, `#fieldp`, `#fieldwp`, `#fieldpp`, context-sensitive `$retp:`, and multi-level `$ret:`
     // only for writers/callers actually reachable during top-level constant initialization (`@ci:*`, active `@fdef:*`, or `called_fn_idxs`).
+    let mut fw_graph_changed = false
     let mut fwi2 = 0
     while fwi2 < fw_entry_fn.length() {
       let wfn = fw_entry_fn[fwi2]
@@ -15303,7 +15324,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             }
             if added {
               fn_unknown_callp.set("fw:" + tfk, true)
-              ret_graph_gen = ret_graph_gen + 1
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -15322,7 +15343,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             }
             if added {
               fn_unknown_callp.set("fp:" + tfk, true)
-              ret_graph_gen = ret_graph_gen + 1
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -15362,7 +15383,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             }
             if added {
               fn_unknown_callp.set("fp:" + tfk, true)
-              ret_graph_gen = ret_graph_gen + 1
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -15370,6 +15391,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       }
       fpi2 = fpi2 + 1
+    }
+    if fw_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
     }
     // Discover context-sensitive `$retp:` return-call depths from reachable nodes
     // and propagate backwards along `fn_fwd_edges` (mirroring `#fcallp`).
@@ -16577,6 +16601,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         mfi = mfi + 1
       }
     }
+    let mut ml_graph_changed = false
     let mut mli = 0
     while mli < mut_link_slot.length() {
       let skey = mut_link_slot[mli]
@@ -16822,7 +16847,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                               if !seen_slot_calls.contains(edge_k) {
                                 seen_slot_calls.set(edge_k, true)
                                 fn_calls[sidx].push(cs_targets[cti] + "@0")
-                                ret_graph_gen = ret_graph_gen + 1
+                                ml_graph_changed = true
                                 outer_mw_changed = true
                               }
                               cti = cti + 1
@@ -16833,7 +16858,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                           if !seen_slot_calls.contains(edge_k) {
                             seen_slot_calls.set(edge_k, true)
                             fn_calls[sidx].push(w + "@0")
-                            ret_graph_gen = ret_graph_gen + 1
+                            ml_graph_changed = true
                             outer_mw_changed = true
                           }
                         }
@@ -16842,7 +16867,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         if !seen_slot_calls.contains(edge_k) {
                           seen_slot_calls.set(edge_k, true)
                           fn_calls[sidx].push(w + "@0")
-                          ret_graph_gen = ret_graph_gen + 1
+                          ml_graph_changed = true
                           outer_mw_changed = true
                         }
                       }
@@ -16859,6 +16884,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         None => ()
       }
       mli = mli + 1
+    }
+    if ml_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
     }
     }
   }
