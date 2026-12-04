@@ -266,6 +266,7 @@ echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + te
 "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$RT_DIR" \
   "$RT_DIR/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof_linux"
 "$OUT_DIR/test_prof_linux"
+sh "$RT_DIR/test_prof_signal.sh" "$OUT_DIR/test_prof_linux"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
   "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
 if ! "$OUT_DIR/test_rt_linux" > "$TMP_DIR/test_rt.out" 2>&1; then
