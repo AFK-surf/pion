@@ -6652,6 +6652,24 @@ fn drv_git_has_commit(world : World, repo : String, rev : String) -> Bool {
 }
 
 ///|
+/// Serializes mirror clone/fetch/checkout on `repo` across concurrent `pionc`
+/// processes via a blocking exclusive kernel lock on `<repo>.flock`
+/// (`flock` / `LockFileEx`, auto-released by the kernel if the holder exits or
+/// is killed). The lock file itself is never removed. Returns -1 only when
+/// `<git_root>/repos` is unwritable (e.g. a read-only `--offline` mirror mount),
+/// in which case the caller proceeds unlocked.
+fn drv_git_repo_lock(world : World, git_root : String, repo : String) -> Int64 {
+  // Bound to a local so the C string outlives c_fs_lock.
+  let lock_path = repo + ".flock"
+  let lk = c_fs_lock(drv_cpath(lock_path))
+  if lk >= 0L {
+    return lk
+  }
+  let _ = fs_mkdir_p(world, git_root + "/repos")
+  c_fs_lock(drv_cpath(lock_path))
+}
+
+///|
 fn drv_git_fetch_once(
   world : World,
   ctx : DrvGitCtx,
@@ -6664,7 +6682,6 @@ fn drv_git_fetch_once(
   if ctx.offline {
     return Err("cannot fetch git dependency `" + url + "` in --offline mode")
   }
-  ctx.fetched.set(repo, true)
   if drv_starts_with(url, "-") {
     return Err("refusing git URL `" + url + "`: it must not start with `-`")
   }
@@ -6687,11 +6704,15 @@ fn drv_git_fetch_once(
         return Err("failed to move git mirror into " + repo)
       }
     }
+    ctx.fetched.set(repo, true)
     return Ok(())
   }
   match drv_git(world, ["--git-dir", repo, "fetch", "--quiet", "--prune", "--tags", "origin"]) {
     Err(e) => Err("git fetch " + url + " failed: " + e)
-    Ok(_) => Ok(())
+    Ok(_) => {
+      ctx.fetched.set(repo, true)
+      Ok(())
+    }
   }
 }
 
@@ -6810,6 +6831,83 @@ fn drv_git_checkout(
 }
 
 ///|
+/// Runs under `drv_git_repo_lock(world, ctx.git_root, repo)` so concurrent
+/// `pionc` processes never race on `git clone --mirror`, `git fetch --prune`,
+/// or `git clone --shared` against the same mirror. Double-checks both
+/// `checkouts/<rev>` and the local mirror before spawning any git subprocess.
+fn drv_git_materialize_locked(
+  world : World,
+  ctx : DrvGitCtx,
+  dep : ManifestDep,
+  repo : String,
+  url : String,
+  reference : String,
+  rev_in : String,
+) -> Result[String, String] {
+  let mut rev = rev_in
+  if rev.length() > 0 {
+    let co_path = ctx.git_root + "/checkouts/" + rev
+    let co_kind = drv_lstat_kind(co_path)
+    if co_kind == 2 {
+      match drv_git_ensure_co_sealed(world, co_path) {
+        Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+        Ok(_) => return Ok(rev)
+      }
+    }
+    if co_kind != 0 {
+      return Err("git dependency `" + dep.name + "`: refusing non-directory git checkout " + co_path)
+    }
+    // Locked, but this machine has no checkout yet: make sure the commit is local.
+    let mut have = fs_is_dir(world, repo) && drv_git_has_commit(world, repo, rev)
+    if !have {
+      match drv_git_fetch_once(world, ctx, repo, url) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+      have = drv_git_has_commit(world, repo, rev)
+    }
+    if !have {
+      return Err(
+        "git dependency `" + dep.name + "`: locked rev " + rev + " not found in " + url,
+      )
+    }
+  } else {
+    // Unlocked: tags and full revs resolve from the mirror; branches and HEAD always fetch.
+    let floating = dep.tag.length() == 0 && dep.rev.length() == 0
+    if floating || !fs_is_dir(world, repo) {
+      match drv_git_fetch_once(world, ctx, repo, url) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+    }
+    let mut resolved = match drv_git_resolve_rev(world, repo, dep) {
+      Ok(r) => r
+      Err(_) => ""
+    }
+    if resolved.length() == 0 {
+      match drv_git_fetch_once(world, ctx, repo, url) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+      resolved = match drv_git_resolve_rev(world, repo, dep) {
+        Ok(r) => r
+        Err(_) => ""
+      }
+    }
+    if resolved.length() == 0 {
+      return Err(
+        "git dependency `" + dep.name + "`: cannot resolve " + reference + " in " + url,
+      )
+    }
+    rev = resolved
+  }
+  match drv_git_checkout(world, ctx, repo, rev) {
+    Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+    Ok(_) => Ok(rev)
+  }
+}
+
+///|
 /// Resolves a git dependency to its package directory inside the shared git
 /// cache, reusing the `pion.lock` pin when it still matches `pion.toml` (then
 /// no git command runs at all once the checkout exists).
@@ -6866,54 +6964,14 @@ fn drv_git_dep_dir(
   } else if co_kind != 0 {
     return Err("git dependency `" + dep.name + "`: refusing non-directory git checkout " + co_path)
   } else {
-    if rev.length() > 0 {
-      // Locked, but this machine has no checkout yet: make sure the commit is local.
-      let mut have = fs_is_dir(world, repo) && drv_git_has_commit(world, repo, rev)
-      if !have {
-        match drv_git_fetch_once(world, ctx, repo, url) {
-          Err(e) => return Err(e)
-          Ok(_) => ()
-        }
-        have = drv_git_has_commit(world, repo, rev)
-      }
-      if !have {
-        return Err(
-          "git dependency `" + dep.name + "`: locked rev " + rev + " not found in " + url,
-        )
-      }
-    } else {
-      // Unlocked: tags and full revs resolve from the mirror; branches and HEAD always fetch.
-      let floating = dep.tag.length() == 0 && dep.rev.length() == 0
-      if floating || !fs_is_dir(world, repo) {
-        match drv_git_fetch_once(world, ctx, repo, url) {
-          Err(e) => return Err(e)
-          Ok(_) => ()
-        }
-      }
-      let mut resolved = match drv_git_resolve_rev(world, repo, dep) {
-        Ok(r) => r
-        Err(_) => ""
-      }
-      if resolved.length() == 0 {
-        match drv_git_fetch_once(world, ctx, repo, url) {
-          Err(e) => return Err(e)
-          Ok(_) => ()
-        }
-        resolved = match drv_git_resolve_rev(world, repo, dep) {
-          Ok(r) => r
-          Err(_) => ""
-        }
-      }
-      if resolved.length() == 0 {
-        return Err(
-          "git dependency `" + dep.name + "`: cannot resolve " + reference + " in " + url,
-        )
-      }
-      rev = resolved
+    let lk = drv_git_repo_lock(world, ctx.git_root, repo)
+    let mat_res = drv_git_materialize_locked(world, ctx, dep, repo, url, reference, rev)
+    if lk >= 0L {
+      c_fs_unlock(lk)
     }
-    match drv_git_checkout(world, ctx, repo, rev) {
-      Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
-      Ok(_) => ()
+    rev = match mat_res {
+      Err(e) => return Err(e)
+      Ok(r) => r
     }
   }
   let norm_sub = pkg_normalize_subdir(dep.subdir)
@@ -34454,7 +34512,7 @@ fn drv_usage_text() -> String {
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
   "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input1 ...]\n" +
   "  pionc doc [--target <target>] [--json] [input1 ...]\n" +
-  "  pionc extract-lean --out <dir> [--pkg <name>] [--json] [input]\n" +
+  "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
   "  pionc fetch [--locked] [--offline] [--json] [dir]\n" +
   "  pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
@@ -36669,7 +36727,106 @@ fn drv_main_dispatch(world : World) -> Int {
 }
 
 ///|
-/// `pionc extract-lean --out <dir> [--pkg <name>] [--json] [path]` (SPEC §5.5):
+/// Lightweight pre-scan of local workspace member manifests for `--pkg <name>`
+/// so `extract-lean --pkg <member>` only loads that member and its transitive
+/// dependency closure (skipping unrelated workspace members and their git deps).
+/// Returns `Ok([dir])` on an exact `canon_id` or unique local `declared_name`
+/// match, `Err(...)` when multiple local workspace members share `only_pkg`,
+/// or `Ok([])` to fall back to a full workspace load (e.g. single package root
+/// or `--pkg <transitive_dep>`).
+fn drv_resolve_ws_pkg_roots(
+  world : World,
+  root_dir : String,
+  only_pkg : String,
+) -> Result[Array[String], String] {
+  if only_pkg.length() == 0 {
+    return Ok([])
+  }
+  let ws_abs = drv_abs_path(world, root_dir)
+  let root_mf_path = drv_join_path(ws_abs, "pion.toml")
+  if !fs_exists(world, root_mf_path) {
+    return Ok([])
+  }
+  let root_txt = match fs_read(world, root_mf_path) {
+    Ok(t) => t
+    Err(_) => return Ok([])
+  }
+  let root_mf = match parse_pion_toml(root_txt) {
+    Ok(m) => m
+    Err(_) => return Ok([])
+  }
+  if !root_mf.is_workspace {
+    return Ok([])
+  }
+  let ws_canon = drv_canon_dir(world, ws_abs)
+  let cand_dirs : Array[String] = []
+  let seen_canon : Map[String, Bool] = Map([])
+  if root_mf.name.length() > 0 {
+    seen_canon.set(ws_canon, true)
+    cand_dirs.push(ws_abs)
+  }
+  match drv_expand_workspace_members(world, ws_abs, root_mf) {
+    Ok(ms) => {
+      let mut mi = 0
+      while mi < ms.length() {
+        let mc = drv_canon_dir(world, ms[mi])
+        if !seen_canon.contains(mc) {
+          seen_canon.set(mc, true)
+          cand_dirs.push(ms[mi])
+        }
+        mi = mi + 1
+      }
+    }
+    Err(_) => return Ok([])
+  }
+  let decl_dirs : Array[String] = []
+  let decl_cids : Array[String] = []
+  let mut ci = 0
+  while ci < cand_dirs.length() {
+    let dir = cand_dirs[ci]
+    let mf_path = drv_join_path(dir, "pion.toml")
+    if fs_exists(world, mf_path) {
+      match fs_read(world, mf_path) {
+        Ok(txt) =>
+          match parse_pion_toml(txt) {
+            Ok(mf) =>
+              if mf.name.length() > 0 {
+                let norm_dir = drv_canon_dir(world, dir)
+                let rel_loc = pkg_rebase_rel_path(ws_canon, norm_dir)
+                let src_id = pkg_source_id_path(rel_loc, mf.name)
+                let cid = pkg_canon_id(mf.name, src_id, rel_loc == ".")
+                if cid == only_pkg {
+                  return Ok([dir])
+                }
+                if mf.name == only_pkg {
+                  decl_dirs.push(dir)
+                  decl_cids.push(cid)
+                }
+              }
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    }
+    ci = ci + 1
+  }
+  if decl_dirs.length() == 1 {
+    return Ok([decl_dirs[0]])
+  }
+  if decl_dirs.length() > 1 {
+    return Err(
+      "ambiguous package `" +
+      only_pkg +
+      "` (matches: " +
+      drv_join_comma(decl_cids) +
+      "); pass one of the canonical ids to --pkg",
+    )
+  }
+  Ok([])
+}
+
+///|
+/// `pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [path]` (SPEC §5.5):
 /// type-checks (including the `#verify` rules) a file, package directory or
 /// workspace, builds the Pion-LLBC of its `#verify` closure and writes one
 /// `<out>/<Pkg>/{Types,Funs,FunsExternal_Template}.lean` set per extracted
@@ -36677,6 +36834,8 @@ fn drv_main_dispatch(world : World) -> Int {
 /// written when any diagnostic is reported.
 fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
   let mut as_json = false
+  let mut locked = false
+  let mut offline = false
   let mut out_dir = ""
   let mut only_pkg = ""
   let targets : Array[String] = []
@@ -36685,6 +36844,10 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     let a = args[i]
     if a == "--json" {
       as_json = true
+    } else if a == "--locked" {
+      locked = true
+    } else if a == "--offline" {
+      offline = true
     } else if a == "--out" && i + 1 < args.length() {
       out_dir = args[i + 1]
       i = i + 1
@@ -36693,6 +36856,12 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     } else if (a == "--pkg" || a == "--package" || a == "-p") && i + 1 < args.length() {
       only_pkg = args[i + 1]
       i = i + 1
+    } else if drv_starts_with(a, "--pkg=") {
+      only_pkg = slice_str(a, 6, a.length())
+    } else if drv_starts_with(a, "--package=") {
+      only_pkg = slice_str(a, 10, a.length())
+    } else if drv_starts_with(a, "-p=") {
+      only_pkg = slice_str(a, 3, a.length())
     } else {
       targets.push(a)
     }
@@ -36713,10 +36882,15 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
   let mut handled = false
   if targets.length() == 1 {
     match drv_detect_manifest_dir(world, targets[0]) {
-      Some(root_dir) =>
-        match drv_load_workspace_nodes(world, root_dir) {
+      Some(root_dir) => {
+        let explicit_roots = match drv_resolve_ws_pkg_roots(world, root_dir, only_pkg) {
           Err(msg) => return drv_cmd_fail(world, as_json, msg)
-          Ok(nodes) => {
+          Ok(rs) => rs
+        }
+        match drv_load_workspace_roots_target(world, root_dir, explicit_roots, locked, offline, "", "", 0) {
+          Err(msg) => return drv_cmd_fail(world, as_json, msg)
+          Ok(ws) => {
+            let nodes = ws.nodes
             handled = true
             let names : Array[String] = []
             let dep_lists : Array[Array[String]] = []
@@ -36885,6 +37059,7 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
             }
           }
         }
+      }
       None => ()
     }
   }
