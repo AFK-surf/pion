@@ -177,6 +177,13 @@ def main : IO Unit := do
   report "arr_extend_self" diff_cases.c_arr_extend_self
   report "field_method_collision" diff_cases.c_field_method_collision
   report "deferred_empty_array_map" diff_cases.c_deferred_empty_array_map
+  report "prelude_shadowing" diff_cases.c_prelude_shadowing
+  report "global_item_shadowing" diff_cases.c_global_item_shadowing
+
+-- The projections and the monadic constructors retain their original kernel terms.
+example (r : diff_cases.FrameReader) : r.done = diff_cases.FrameReader.done r := rfl
+example : diff_cases.FrameMode.weight .Bool = ok (some 5#i32) := rfl
+example : diff_cases.FrameMode.weight .Option = ok (none : Option I32) := rfl
 
 end PionDiff
 

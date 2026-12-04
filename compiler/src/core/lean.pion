@@ -108,9 +108,8 @@ fn lean_keywords() -> Array[String] {
 }
 
 ///|
-/// Names the generated code relies on unqualified (opened from `Aeneas.Std`,
-/// `Result`, `ControlFlow`, `Error`, `Pion`): a user item with such a name is
-/// emitted with a trailing `_`.
+/// Reserved spellings for allocated Lean names. Keep the suffixes stable
+/// even when the emitter explicitly qualifies references to the prelude.
 fn lean_reserved_items() -> Array[String] {
   [
   "ok", "fail", "div", "loop", "cont", "done", "bind", "pure", "lift",
@@ -237,68 +236,68 @@ fn ln_item_dotted(lean_name : String) -> String {
 ///|
 /// Lean reference to a type item `pkg::Name` from package `cur`, using the
 /// package-namespace unique name map in `g`.
-fn ln_type_ref_g(g : LnG, cur : String, gname : String) -> String {
+fn ln_type_ref_g(g : LnG, cur : String, gname : String, pending_types~ : Option[Map[String, Bool]] = None) -> String {
   let qp = split_qual_name(gname)
   let raw_local = match g.type_names.get(gname) {
     Some(n) => n
     None => ln_item(qp.name)
   }
-  let local = lean_ident(raw_local)
-  if qp.prefix == cur || qp.prefix.length() == 0 {
-    local
-  } else {
-    lean_ident(qp.prefix) + "." + local
+  match pending_types {
+    Some(types) => if types.contains(gname) { return lean_ident(raw_local) }
+    None => ()
   }
+  let pkg = if qp.prefix.length() == 0 { cur } else { qp.prefix }
+  ln_qual_allocated(pkg, raw_local)
 }
 
 ///|
-/// Lean reference to an item whose unique dotted name was already allocated
-/// in `g.items` (`f`, `ok__`, `Acc.record`).
-fn ln_qual_allocated(cur : String, pkg : String, alloc_name : String) -> String {
-  if pkg == cur {
-    lean_dotted(alloc_name)
-  } else {
-    lean_ident(pkg) + "." + lean_dotted(alloc_name)
-  }
+/// A resolved declaration is rooted once it exists in the environment.
+/// Lean resolves declarations being elaborated in a recursive function group
+/// by their package-qualified name without the root marker.
+fn ln_qual_allocated(pkg : String, alloc_name : String, pending~ : Bool = false) -> String {
+  let name = lean_ident(pkg) + "." + lean_dotted(alloc_name)
+  if pending { name } else { "_root_." + name }
 }
 
 ///|
 /// Lean type of a Pion type, using `g.type_names` for conflict-free references.
-fn lean_ty_g(g : LnG, cur : String, t : Ty) -> String {
+/// Prelude references throughout the emitter use `_root_` because dotted
+/// definitions also resolve names in the enclosing type's namespace.
+fn lean_ty_g(g : LnG, cur : String, t : Ty, pending_types~ : Option[Map[String, Bool]] = None) -> String {
   match t {
-    TInt => "Std.I32"
-    TInt64 => "Std.I64"
-    TUInt => "Std.U32"
-    TUInt64 => "Std.U64"
-    TByte => "Std.U8"
-    TInt8 => "Std.I8"
-    TBool => "Bool"
-    TChar => "Char"
-    TString => "String"
-    TUnit | TNever => "Unit"
-    TBytes => "Pion.Bytes"
-    TStrView => "Pion.StrView"
-    TBytesView => "Pion.BytesView"
-    TStringBuilder => "Pion.StringBuilder"
-    TDouble => "Pion.Double"
-    TArray(e) => "(Pion.Array " + lean_ty_g(g, cur, e) + ")"
-    TFixedArray(e) => "(Pion.FixedArray " + lean_ty_g(g, cur, e) + ")"
-    TImmArray(e) => "(Pion.ImmArray " + lean_ty_g(g, cur, e) + ")"
-    TMap(k, v) => "(Pion.Map " + lean_ty_g(g, cur, k) + " " + lean_ty_g(g, cur, v) + ")"
-    TOption(e) => "(Option " + lean_ty_g(g, cur, e) + ")"
-    TResult(a, b) => "(Pion.Res " + lean_ty_g(g, cur, a) + " " + lean_ty_g(g, cur, b) + ")"
-    TTuple(es) => lean_tuple_ty_g(g, cur, es)
+    TInt => "_root_.Aeneas.Std.I32"
+    TInt64 => "_root_.Aeneas.Std.I64"
+    TUInt => "_root_.Aeneas.Std.U32"
+    TUInt64 => "_root_.Aeneas.Std.U64"
+    TByte => "_root_.Aeneas.Std.U8"
+    TInt8 => "_root_.Aeneas.Std.I8"
+    TBool => "_root_.Bool"
+    TChar => "_root_.Char"
+    TString => "_root_.String"
+    TUnit | TNever => "_root_.Unit"
+    TBytes => "_root_.Pion.Bytes"
+    TStrView => "_root_.Pion.StrView"
+    TBytesView => "_root_.Pion.BytesView"
+    TStringBuilder => "_root_.Pion.StringBuilder"
+    TDouble => "_root_.Pion.Double"
+    TArray(e) => "(_root_.Pion.Array " + lean_ty_g(g, cur, e, pending_types=pending_types) + ")"
+    TFixedArray(e) => "(_root_.Pion.FixedArray " + lean_ty_g(g, cur, e, pending_types=pending_types) + ")"
+    TImmArray(e) => "(_root_.Pion.ImmArray " + lean_ty_g(g, cur, e, pending_types=pending_types) + ")"
+    TMap(k, v) => "(_root_.Pion.Map " + lean_ty_g(g, cur, k, pending_types=pending_types) + " " + lean_ty_g(g, cur, v, pending_types=pending_types) + ")"
+    TOption(e) => "(_root_.Option " + lean_ty_g(g, cur, e, pending_types=pending_types) + ")"
+    TResult(a, b) => "(_root_.Pion.Res " + lean_ty_g(g, cur, a, pending_types=pending_types) + " " + lean_ty_g(g, cur, b, pending_types=pending_types) + ")"
+    TTuple(es) => lean_tuple_ty_g(g, cur, es, pending_types=pending_types)
     TStruct(n, args) | TEnum(n, args) => {
       if args.length() == 0 {
-        return ln_type_ref_g(g, cur, n)
+        return ln_type_ref_g(g, cur, n, pending_types=pending_types)
       }
       let sb = StringBuilder()
       sb.write_string("(")
-      sb.write_string(ln_type_ref_g(g, cur, n))
+      sb.write_string(ln_type_ref_g(g, cur, n, pending_types=pending_types))
       let mut i = 0
       while i < args.length() {
         sb.write_string(" ")
-        sb.write_string(lean_ty_g(g, cur, args[i]))
+        sb.write_string(lean_ty_g(g, cur, args[i], pending_types=pending_types))
         i = i + 1
       }
       sb.write_string(")")
@@ -310,26 +309,26 @@ fn lean_ty_g(g : LnG, cur : String, t : Ty) -> String {
       sb.write_string("(")
       let mut i = 0
       while i < ps.length() {
-        sb.write_string(lean_ty_g(g, cur, ps[i]))
+        sb.write_string(lean_ty_g(g, cur, ps[i], pending_types=pending_types))
         sb.write_string(" → ")
         i = i + 1
       }
-      sb.write_string("Result ")
-      sb.write_string(lean_ty_g(g, cur, r))
+      sb.write_string("_root_.Aeneas.Std.Result ")
+      sb.write_string(lean_ty_g(g, cur, r, pending_types=pending_types))
       sb.write_string(")")
       sb.to_string()
     }
-    _ => "Unit"
+    _ => "_root_.Unit"
   }
 }
 
 ///|
-fn lean_tuple_ty_g(g : LnG, cur : String, es : Array[Ty]) -> String {
+fn lean_tuple_ty_g(g : LnG, cur : String, es : Array[Ty], pending_types~ : Option[Map[String, Bool]] = None) -> String {
   if es.length() == 0 {
-    return "Unit"
+    return "_root_.Unit"
   }
   if es.length() == 1 {
-    return lean_ty_g(g, cur, es[0])
+    return lean_ty_g(g, cur, es[0], pending_types=pending_types)
   }
   let sb = StringBuilder()
   sb.write_string("(")
@@ -338,7 +337,7 @@ fn lean_tuple_ty_g(g : LnG, cur : String, es : Array[Ty]) -> String {
     if i > 0 {
       sb.write_string(" × ")
     }
-    sb.write_string(lean_ty_g(g, cur, es[i]))
+    sb.write_string(lean_ty_g(g, cur, es[i], pending_types=pending_types))
     i = i + 1
   }
   sb.write_string(")")
@@ -529,14 +528,17 @@ pub fn lean_string_lit(s : String) -> String {
 
 ///|
 fn ln_lit(kind : String, text : String, t : Ty) -> String {
-  if kind == "bool" || kind == "unit" {
+  if kind == "bool" {
+    return "_root_.Bool." + text
+  }
+  if kind == "unit" {
     return text
   }
   if kind == "string" {
     return lean_string_lit(text)
   }
   if kind == "char" {
-    return "(Char.ofNat " + text + ")"
+    return "(_root_.Char.ofNat " + text + ")"
   }
   let suf = ln_scalar_suffix(t)
   if text.length() > 0 && str_code_at(text, 0) == 45 {
@@ -688,6 +690,8 @@ struct EF {
   /// The function is part of a recursion cycle: loops become directly
   /// recursive `partial_fixpoint` definitions inside its `mutual` block.
   recursive : Bool
+  /// Keys of functions in the current recursive declaration group.
+  recursive_items : Map[String, Bool]
   /// `noncomputable` (reaches an external axiom).
   nc : Bool
 }
@@ -885,7 +889,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
         return "(" + x + " != " + y + ")"
       }
       if ln_is_cmp(op) {
-        return "(decide (" + x + " " + op + " " + y + "))"
+        return "(_root_.Decidable.decide (" + x + " " + op + " " + y + "))"
       }
       match t {
         TString => if op == "+" { return "(" + x + " ++ " + y + ")" }
@@ -893,7 +897,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
       }
       let f = ln_arith_fn(op)
       if f.length() > 0 && l_is_int_ty(t) {
-        return "(" + l_scalar_ns(t) + "." + f + " " + x + " " + y + ")"
+        return "(_root_." + l_scalar_ns(t) + "." + f + " " + x + " " + y + ")"
       }
       "(" + x + " " + op + " " + y + ")"
     }
@@ -902,7 +906,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
       if op == "!" {
         "(!" + x + ")"
       } else if l_is_int_ty(t) {
-        "(" + l_scalar_ns(t) + ".neg " + x + ")"
+        "(_root_." + l_scalar_ns(t) + ".neg " + x + ")"
       } else {
         "(-" + x + ")"
       }
@@ -917,9 +921,9 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
     }
     LCtor(ek, v, args, t) => {
       let head = if ek == "Option" {
-        if v == "Some" { "some" } else { "none" }
+        if v == "Some" { "_root_.Option.some" } else { "_root_.Option.none" }
       } else if ek == "Result" {
-        "Pion.Res." + v
+        "_root_.Pion.Res." + v
       } else {
         ln_type_ref_g(ef.g, cur, ek) + "." + lean_ident(v)
       }
@@ -967,7 +971,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
     }
     LArrayLit(es, t) => {
       let sb = StringBuilder()
-      sb.write_string("(")
+      sb.write_string("(_root_.")
       sb.write_string(l_container_ns(t))
       sb.write_string(".ofList [")
       let mut i = 0
@@ -985,7 +989,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
     }
     LPure(f, args, t) => {
       let sb = StringBuilder()
-      sb.write_string(f)
+      sb.write_string("_root_." + f)
       let mut i = 0
       while i < args.length() {
         sb.write_string(" ")
@@ -1002,7 +1006,7 @@ fn ex(ef : EF, env : LnEnv, e : LExpr) -> String {
       "(if " + ex_cond(ef, env, c) + " then " + ex(ef, env, a) + " else " + ex(ef, env, b) + ")"
     LConstRef(key, _) =>
       match ef.g.items.get(key) {
-        Some(it) => ln_qual_allocated(cur, it.pkg, it.lean_name)
+        Some(it) => ln_qual_allocated(it.pkg, it.lean_name)
         None => "sorry"
       }
   }
@@ -1386,11 +1390,11 @@ fn ef_pack(ef : EF, env : LnEnv, v : String) -> String {
 /// `return` of an already packed value through `k`.
 fn ef_ret_raw(k : EK, r : String) -> String {
   match k {
-    KFn => "ok " + ln_paren(r)
-    KLoop(_, _) => "ok (done (.inl " + r + "))"
-    KSum(_, _) => "ok (.inl " + r + ")"
-    KLoopRec(_, _, _) => "ok (.inl " + r + ")"
-    KTuple(_, _) => "Pion.panic"
+    KFn => "_root_.Aeneas.Std.Result.ok " + ln_paren(r)
+    KLoop(_, _) => "_root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.done (.inl " + r + "))"
+    KSum(_, _) => "_root_.Aeneas.Std.Result.ok (.inl " + r + ")"
+    KLoopRec(_, _, _) => "_root_.Aeneas.Std.Result.ok (.inl " + r + ")"
+    KTuple(_, _) => "_root_.Pion.panic"
   }
 }
 
@@ -1402,9 +1406,9 @@ fn ef_end(ef : EF, env : LnEnv, k : EK, tail : Option[LExpr]) -> String {
         Some(t) => ex(ef, env, t)
         None => "()"
       }
-      "ok " + ln_paren(ef_pack(ef, env, v))
+      "_root_.Aeneas.Std.Result.ok " + ln_paren(ef_pack(ef, env, v))
     }
-    KLoop(w, _) => "ok (cont " + ln_paren(ln_tuple(ef_names(ef, env, w))) + ")"
+    KLoop(w, _) => "_root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.cont " + ln_paren(ln_tuple(ef_names(ef, env, w))) + ")"
     KLoopRec(w, _, call) => ln_rec_call(call, ef_names(ef, env, w))
     KTuple(w, d) => {
       let xs : Array[String] = []
@@ -1421,7 +1425,7 @@ fn ef_end(ef : EF, env : LnEnv, k : EK, tail : Option[LExpr]) -> String {
         xs.push(ws[i])
         i = i + 1
       }
-      "ok " + ln_paren(ln_tuple(xs))
+      "_root_.Aeneas.Std.Result.ok " + ln_paren(ln_tuple(xs))
     }
     KSum(w, d) => {
       let xs : Array[String] = []
@@ -1438,7 +1442,7 @@ fn ef_end(ef : EF, env : LnEnv, k : EK, tail : Option[LExpr]) -> String {
         xs.push(ws[i])
         i = i + 1
       }
-      "ok (.inr " + ln_paren(ln_tuple(xs)) + ")"
+      "_root_.Aeneas.Std.Result.ok (.inr " + ln_paren(ln_tuple(xs)) + ")"
     }
   }
 }
@@ -1449,20 +1453,20 @@ fn ef_break(ef : EF, env : LnEnv, k : EK) -> String {
     KLoop(w, has_ret) => {
       let t = ln_paren(ln_tuple(ef_names(ef, env, w)))
       if has_ret {
-        "ok (done (.inr " + t + "))"
+        "_root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.done (.inr " + t + "))"
       } else {
-        "ok (done " + t + ")"
+        "_root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.done " + t + ")"
       }
     }
     KLoopRec(w, has_ret, _) => {
       let t = ln_paren(ln_tuple(ef_names(ef, env, w)))
       if has_ret {
-        "ok (.inr " + t + ")"
+        "_root_.Aeneas.Std.Result.ok (.inr " + t + ")"
       } else {
-        "ok " + t
+        "_root_.Aeneas.Std.Result.ok " + t
       }
     }
-    _ => "Pion.panic"
+    _ => "_root_.Pion.panic"
   }
 }
 
@@ -1490,9 +1494,9 @@ fn ln_rec_call(call : String, args : Array[String]) -> String {
 ///|
 fn ef_continue(ef : EF, env : LnEnv, k : EK) -> String {
   match k {
-    KLoop(w, _) => "ok (cont " + ln_paren(ln_tuple(ef_names(ef, env, w))) + ")"
+    KLoop(w, _) => "_root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.cont " + ln_paren(ln_tuple(ef_names(ef, env, w))) + ")"
     KLoopRec(w, _, call) => ln_rec_call(call, ef_names(ef, env, w))
-    _ => "Pion.panic"
+    _ => "_root_.Pion.panic"
   }
 }
 
@@ -1502,13 +1506,13 @@ fn ef_callee(ef : EF, env : LnEnv, c : LCallee) -> String {
   match c {
     CBuiltin(f) =>
       if f == "Pion.String.get" {
-        "(fun (s : String) (i : Std.I32) => do let b ← Pion.listGet (Pion.StringBuilder.bytesOfString s) i; ok (Pion.U8.to_int b))"
+        "(fun (s : _root_.String) (i : _root_.Aeneas.Std.I32) => do let b ← _root_.Pion.listGet (_root_.Pion.StringBuilder.bytesOfString s) i; _root_.Aeneas.Std.Result.ok (_root_.Pion.U8.to_int b))"
       } else {
-        f
+        "_root_." + f
       }
     CConst(key) =>
       match ef.g.items.get(key) {
-        Some(it) => ln_qual_allocated(ef.cur, it.pkg, it.lean_name)
+        Some(it) => ln_qual_allocated(it.pkg, it.lean_name)
         None => "sorry"
       }
     CDictMethod(d, m) => ef_dict(ef, d) + "." + lean_ident(m)
@@ -1516,7 +1520,7 @@ fn ef_callee(ef : EF, env : LnEnv, c : LCallee) -> String {
       let sb = StringBuilder()
       match ef.g.items.get(key) {
         Some(it) => {
-          sb.write_string(ln_qual_allocated(ef.cur, it.pkg, it.lean_name))
+          sb.write_string(ln_qual_allocated(it.pkg, it.lean_name, pending=ef.recursive_items.contains(key)))
           let mut i = 0
           while i < it.type_params.length() && i < targs.length() {
             sb.write_string(" (")
@@ -1552,7 +1556,7 @@ fn ef_dict(ef : EF, d : LDict) -> String {
     LDParam(tp, tk) => ln_dict_param(tp, tk)
     LDImpl(key, _) =>
       match ef.g.items.get(key) {
-        Some(it) => ln_qual_allocated(ef.cur, it.pkg, it.lean_name)
+        Some(it) => ln_qual_allocated(it.pkg, it.lean_name)
         None => "sorry"
       }
   }
@@ -1708,7 +1712,7 @@ fn ef_block(ef : EF, env : LnEnv, stmts : Array[LStmt], from : Int, tail : Optio
         }
         i = i + skip
       }
-      LSAssert(c) => ln_line(out, ind, "Pion.debugAssert " + ln_paren(ex(ef, env, c)))
+      LSAssert(c) => ln_line(out, ind, "_root_.Pion.debugAssert " + ln_paren(ex(ef, env, c)))
       LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) => {
         ef_branch(ef, env, stmts, i, tail, k, ind, out)
         return
@@ -1730,7 +1734,7 @@ fn ef_block(ef : EF, env : LnEnv, stmts : Array[LStmt], from : Int, tail : Optio
         return
       }
       LSPanic => {
-        ln_line(out, ind, "Pion.panic")
+        ln_line(out, ind, "_root_.Pion.panic")
         return
       }
     }
@@ -1798,7 +1802,7 @@ fn ln_pat_text(ef : EF, env : LnEnv, p : LPat) -> String {
       lne_set(env, n, nm)
       nm
     }
-    LPBool(v) => if v { "true" } else { "false" }
+    LPBool(v) => if v { "_root_.Bool.true" } else { "_root_.Bool.false" }
     LPTuple(ps) => {
       let xs : Array[String] = []
       let mut i = 0
@@ -1971,7 +1975,7 @@ fn ef_branch(ef : EF, env : LnEnv, stmts : Array[LStmt], i : Int, tail : Option[
       itys.push(if j == 0 && d.length() > 0 { dty } else { ef_vty(ef, items[j]) })
       j = j + 1
     }
-    let sty = "(Sum " + ln_paren(ef.ret_text) + " " + ln_paren(lean_tuple_ty_g(ef.g, ef.cur, itys)) + ")"
+    let sty = "(_root_.Sum " + ln_paren(ef.ret_text) + " " + ln_paren(lean_tuple_ty_g(ef.g, ef.cur, itys)) + ")"
     ln_line(out, ind, "let " + sname + " : " + sty + " ← do")
     ef_emit_branching(ef, env, s, ln_k_rep(KSum(w, d), blocks.length()), ind + 1, out)
     ln_line(out, ind, "match " + sname + " with")
@@ -2054,6 +2058,7 @@ fn ef_sub(ef : EF) -> EF {
     loop_defs: ef.loop_defs,
     loop_n: ef.loop_n,
     recursive: ef.recursive,
+    recursive_items: ef.recursive_items,
     nc: ef.nc,
   }
 }
@@ -2108,7 +2113,7 @@ fn ef_loop(ef : EF, env : LnEnv, body : LBlock, stmts : Array[LStmt], i : Int, t
   }
   let sigma = lean_tuple_ty_g(ef.g, ef.cur, wtys)
   let x = if has_ret {
-    "(Sum " + ln_paren(ef.ret_text) + " " + ln_paren(sigma) + ")"
+    "(_root_.Sum " + ln_paren(ef.ret_text) + " " + ln_paren(sigma) + ")"
   } else {
     sigma
   }
@@ -2138,7 +2143,7 @@ fn ef_loop(ef : EF, env : LnEnv, body : LBlock, stmts : Array[LStmt], i : Int, t
   let lines : Array[String] = []
   if ef.recursive {
     let pcall = StringBuilder()
-    pcall.write_string(lname)
+    pcall.write_string(ln_qual_allocated(ef.cur, loop_base, pending=true))
     pcall.write_string(ef.gen_args)
     j = 0
     while j < pnames.length() {
@@ -2146,16 +2151,16 @@ fn ef_loop(ef : EF, env : LnEnv, body : LBlock, stmts : Array[LStmt], i : Int, t
       j = j + 1
     }
     ln_line(lines, 0, ln_nc(ef.nc) + "def " + lname + ef.binders + params + " :")
-    ln_line(lines, 2, "Result " + ln_paren(x) + " := do")
+    ln_line(lines, 2, "_root_.Aeneas.Std.Result " + ln_paren(x) + " := do")
     ef_block(sub, senv, body.stmts, 0, None, KLoopRec(w, has_ret, pcall.to_string()), 1, lines)
     ln_line(lines, 0, "partial_fixpoint")
   } else {
   ln_line(lines, 0, ln_nc(ef.nc) + "def " + lname + ".body" + ef.binders + params + " :")
-  ln_line(lines, 2, "Result (ControlFlow " + ln_paren(sigma) + " " + ln_paren(x) + ") := do")
+  ln_line(lines, 2, "_root_.Aeneas.Std.Result (_root_.Aeneas.Std.ControlFlow " + ln_paren(sigma) + " " + ln_paren(x) + ") := do")
   ef_block(sub, senv, body.stmts, 0, None, KLoop(w, has_ret), 1, lines)
   ln_line(lines, 0, "")
   ln_line(lines, 0, ln_nc(ef.nc) + "def " + lname + ef.binders + params + " :")
-  ln_line(lines, 2, "Result " + ln_paren(x) + " :=")
+  ln_line(lines, 2, "_root_.Aeneas.Std.Result " + ln_paren(x) + " :=")
   let call_args = StringBuilder()
   call_args.write_string(ef.gen_args)
   j = 0
@@ -2172,13 +2177,13 @@ fn ef_loop(ef : EF, env : LnEnv, body : LBlock, stmts : Array[LStmt], i : Int, t
   ln_line(
     lines,
     1,
-    "loop (fun " + wpat + " => _root_." + lean_ident(ef.cur) + "." + lname + ".body" + call_args.to_string() + ") " + ln_tuple(wnames),
+    "_root_.Aeneas.Std.loop (fun " + wpat + " => " + ln_qual_allocated(ef.cur, loop_base) + ".body" + call_args.to_string() + ") " + ln_tuple(wnames),
   )
   }
   ef.loop_defs.push(ln_join(lines))
   // Call site.
   let cs = StringBuilder()
-  cs.write_string(lname)
+  cs.write_string(ln_qual_allocated(ef.cur, loop_base, pending=ef.recursive))
   cs.write_string(ef.gen_args)
   j = 0
   while j < p.length() {
@@ -2252,7 +2257,7 @@ fn ln_binders(g : LnG, cur : String, tparams : Array[String], bounds : Array[LBo
   }
   i = 0
   while i < eqs.length() {
-    sb.write_string(" [Pion.Eq " + lean_ident(eqs[i]) + "]")
+    sb.write_string(" [_root_.Pion.Eq " + lean_ident(eqs[i]) + "]")
     i = i + 1
   }
   sb.to_string()
@@ -2305,7 +2310,7 @@ fn ln_raw_item(lean_name : String) -> String {
 
 ///|
 /// A function definition (preceded by its loop definitions).
-fn ln_fn_def(g : LnG, cur : String, f : LFnDef, recursive : Bool, loops_out : Array[String]) -> String {
+fn ln_fn_def(g : LnG, cur : String, f : LFnDef, recursive_items : Map[String, Bool], loops_out : Array[String]) -> String {
   let mut_tys : Array[Ty] = []
   let mut_params : Array[String] = []
   let mut i = 0
@@ -2316,6 +2321,7 @@ fn ln_fn_def(g : LnG, cur : String, f : LFnDef, recursive : Bool, loops_out : Ar
     }
     i = i + 1
   }
+  let recursive = recursive_items.contains(f.key)
   let alloc_name = ln_item_alloc_name(g, f.key, f.lean_name)
   let ret_text = lean_packed_ret_g(g, cur, f.ret_ty, mut_tys)
   let binders = ln_binders(g, cur, f.type_params, f.bounds, f.eq_tparams)
@@ -2334,6 +2340,7 @@ fn ln_fn_def(g : LnG, cur : String, f : LFnDef, recursive : Bool, loops_out : Ar
     loop_defs: loops_out,
     loop_n: [0],
     recursive: recursive,
+    recursive_items: recursive_items,
     nc: g.nc.contains(f.key),
   }
   i = 0
@@ -2352,7 +2359,7 @@ fn ln_fn_def(g : LnG, cur : String, f : LFnDef, recursive : Bool, loops_out : Ar
   }
   let lines : Array[String] = []
   ln_line(lines, 0, ln_nc(ef.nc) + "def " + lean_dotted(alloc_name) + binders + ps.to_string() + " :")
-  ln_line(lines, 2, "Result " + ln_paren(ret_text) + " := do")
+  ln_line(lines, 2, "_root_.Aeneas.Std.Result " + ln_paren(ret_text) + " := do")
   ef_block(ef, env, f.body.stmts, 0, f.body.tail, KFn, 1, lines)
   if recursive {
     ln_line(lines, 0, "partial_fixpoint")
@@ -2378,6 +2385,7 @@ fn ln_const_def(g : LnG, cur : String, c : LConstDef, loops_out : Array[String])
     loop_defs: loops_out,
     loop_n: [0],
     recursive: false,
+    recursive_items: Map([]),
     nc: g.nc.contains(c.key),
   }
   let env = lne_new()
@@ -2389,7 +2397,7 @@ fn ln_const_def(g : LnG, cur : String, c : LConstDef, loops_out : Array[String])
     }
     ln_line(lines, 0, "def " + lean_dotted(alloc_name) + " : " + lean_ty_g(g, cur, c.ty) + " := " + v)
   } else {
-    ln_line(lines, 0, ln_nc(ef.nc) + "def " + lean_dotted(alloc_name) + " : Result " + lean_ty_g(g, cur, c.ty) + " := do")
+    ln_line(lines, 0, ln_nc(ef.nc) + "def " + lean_dotted(alloc_name) + " : _root_.Aeneas.Std.Result " + lean_ty_g(g, cur, c.ty) + " := do")
     ef_block(ef, env, c.body.stmts, 0, c.body.tail, KFn, 1, lines)
   }
   ln_join(lines)
@@ -2413,7 +2421,7 @@ fn ln_extern_decl(g : LnG, cur : String, x : LExternDef) -> String {
     "/-- `#verify_opaque` function `" + x.key + "` (trusted boundary). -/"
   }
   let alloc_name = ln_item_alloc_name(g, x.key, x.lean_name)
-  comment + "\naxiom " + lean_dotted(alloc_name) + ln_binders(g, cur, x.type_params, x.bounds, x.eq_tparams) + ps.to_string() + " :\n    Result " + ln_paren(lean_packed_ret_g(g, cur, x.ret_ty, mut_tys)) + "\n"
+  comment + "\naxiom " + lean_dotted(alloc_name) + ln_binders(g, cur, x.type_params, x.bounds, x.eq_tparams) + ps.to_string() + " :\n    _root_.Aeneas.Std.Result " + ln_paren(lean_packed_ret_g(g, cur, x.ret_ty, mut_tys)) + "\n"
 }
 
 ///|
@@ -2428,7 +2436,7 @@ fn ln_impl_def(g : LnG, cur : String, im : LImplDef) -> String {
   while i < im.method_names.length() {
     sb.write_string(if i == 0 { " " } else { ", " })
     let mref = match g.items.get(im.method_keys[i]) {
-      Some(it) => ln_qual_allocated(cur, it.pkg, it.lean_name)
+      Some(it) => ln_qual_allocated(it.pkg, it.lean_name)
       None => "sorry"
     }
     sb.write_string(lean_ident(im.method_names[i]) + " := " + mref)
@@ -2623,10 +2631,10 @@ fn ln_eq_instance(name : String, tps : Array[String]) -> String {
   sb.write_string("instance")
   let mut i = 0
   while i < tps.length() {
-    sb.write_string(" {" + lean_ident(tps[i]) + " : Type _} [BEq " + lean_ident(tps[i]) + "]")
+    sb.write_string(" {" + lean_ident(tps[i]) + " : Type _} [_root_.BEq " + lean_ident(tps[i]) + "]")
     i = i + 1
   }
-  sb.write_string(" : Pion.Eq " + ln_self_app(name, tps) + " := { toBEq := inferInstance }\n")
+  sb.write_string(" : _root_.Pion.Eq " + ln_self_app(name, tps) + " := { toBEq := _root_.inferInstance }\n")
   sb.to_string()
 }
 
@@ -2645,13 +2653,13 @@ fn ln_enum_is_plain(e : LEnumDef) -> Bool {
 ///|
 /// The `| V (a0 : T0) ...` constructor lines of an enum, or `| mk ...` of a
 /// struct emitted as `inductive`.
-fn ln_ctor_line(g : LnG, cur : String, name : String, field_names : Array[String], tys : Array[Ty]) -> String {
+fn ln_ctor_line(g : LnG, cur : String, name : String, field_names : Array[String], tys : Array[Ty], pending_types~ : Option[Map[String, Bool]] = None) -> String {
   let sb = StringBuilder()
   sb.write_string("  | " + lean_ident(name))
   let mut i = 0
   while i < tys.length() {
     let fname = if i < field_names.length() { lean_ident(field_names[i]) } else { "a" + i.to_string() }
-    sb.write_string(" (" + fname + " : " + lean_ty_g(g, cur, tys[i]) + ")")
+    sb.write_string(" (" + fname + " : " + lean_ty_g(g, cur, tys[i], pending_types=pending_types) + ")")
     i = i + 1
   }
   sb.to_string()
@@ -2668,7 +2676,7 @@ fn ln_type_decl_name(g : LnG, key : String, fallback : String) -> String {
 ///|
 fn ln_inductive_struct_helpers(g : LnG, cur : String, s : LStructDef) -> String {
   let name = ln_type_decl_name(g, s.key, s.name)
-  let selft = ln_self_app(name, s.type_params)
+  let selft = ln_self_app(ln_type_ref_g(g, cur, s.key), s.type_params)
   let imp = ln_tparams_implicit(s.type_params)
   let sb = StringBuilder()
   let n = s.field_names.length()
@@ -2794,12 +2802,19 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
   let sb = StringBuilder()
   sb.write_string(ln_header(cur, imports))
   let ns = p.structs.length()
-  let (_, adj, sccs) = ln_pkg_type_sccs(p)
+  let (keys, adj, sccs) = ln_pkg_type_sccs(p)
   let mut si = 0
   while si < sccs.length() {
     let comp = sccs[si]
     let recursive = comp.length() > 1 || ln_self_loop(adj, comp[0])
     if recursive {
+      // Types being introduced in this inductive block are local to its elaborator.
+      let pending_types : Map[String, Bool] = Map([])
+      let mut member = 0
+      while member < comp.length() {
+        pending_types.set(keys[comp[member]], true)
+        member = member + 1
+      }
       if comp.length() > 1 {
         sb.write_string("mutual\n")
       }
@@ -2812,7 +2827,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
           let name = ln_type_decl_name(g, s.key, s.name)
           sb.write_string("/-- Pion struct `" + s.key + "` (recursive: an `inductive` with accessors / `set_` updates). -/\n")
           sb.write_string("inductive " + name + ln_tparams_decl(s.type_params) + " where\n")
-          sb.write_string(ln_ctor_line(g, cur, "mk", s.field_names, s.field_tys) + "\n")
+          sb.write_string(ln_ctor_line(g, cur, "mk", s.field_names, s.field_tys, pending_types=Some(pending_types)) + "\n")
           if s.derive_eq {
             derive_names.push(name)
           }
@@ -2823,7 +2838,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
           sb.write_string("inductive " + name + ln_tparams_decl(e.type_params) + " where\n")
           let mut q = 0
           while q < e.variants.length() {
-            sb.write_string(ln_ctor_line(g, cur, e.variants[q].name, [], e.variants[q].field_tys) + "\n")
+            sb.write_string(ln_ctor_line(g, cur, e.variants[q].name, [], e.variants[q].field_tys, pending_types=Some(pending_types)) + "\n")
             q = q + 1
           }
           if e.derive_eq || (ln_enum_is_plain(e) && !e.has_custom_eq) {
@@ -2837,7 +2852,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
       }
       sb.write_string("\n")
       if derive_names.length() > 0 {
-        sb.write_string("deriving instance BEq for ")
+        sb.write_string("deriving instance _root_.BEq for ")
         let mut q = 0
         while q < derive_names.length() {
           if q > 0 {
@@ -2878,7 +2893,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
           q = q + 1
         }
         if s.derive_eq {
-          sb.write_string("deriving BEq\n\n")
+          sb.write_string("deriving _root_.BEq\n\n")
           sb.write_string(ln_eq_instance(name, s.type_params))
         }
         sb.write_string("\n")
@@ -2893,7 +2908,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
           q = q + 1
         }
         if e.derive_eq || (ln_enum_is_plain(e) && !e.has_custom_eq) {
-          sb.write_string("deriving BEq\n\n")
+          sb.write_string("deriving _root_.BEq\n\n")
           sb.write_string(ln_eq_instance(name, e.type_params))
         }
         sb.write_string("\n")
@@ -2924,7 +2939,7 @@ fn ln_types_file(p : LlbcPkg, g : LnG) -> String {
         }
         q = q + 1
       }
-      fsb.write_string(" → Result " + ln_paren(lean_packed_ret_g(g, cur, m.ret_ty, mut_tys)))
+      fsb.write_string(" → _root_.Aeneas.Std.Result " + ln_paren(lean_packed_ret_g(g, cur, m.ret_ty, mut_tys)))
       sb.write_string("  " + lean_ident(m.name) + " : " + fsb.to_string() + "\n")
       j = j + 1
     }
@@ -3120,6 +3135,17 @@ fn ln_funs_file(p : LlbcPkg, g : LnG, diags : Array[Diagnostic]) -> String {
   while si < sccs.length() {
     let comp = sccs[si]
     let recursive = comp.length() > 1 || ln_self_loop(adj, comp[0])
+    let recursive_items : Map[String, Bool] = Map([])
+    if recursive {
+      let mut member = 0
+      while member < comp.length() {
+        let node = comp[member]
+        if kinds[node] == 1 {
+          recursive_items.set(keys[node], true)
+        }
+        member = member + 1
+      }
+    }
     let loops : Array[String] = []
     let defs : Array[String] = []
     let mut ci = 0
@@ -3129,7 +3155,7 @@ fn ln_funs_file(p : LlbcPkg, g : LnG, diags : Array[Diagnostic]) -> String {
         defs.push(ln_const_def(g, cur, p.consts[idx[v]], loops))
       } else if kinds[v] == 1 {
         let f = p.fns[idx[v]]
-        defs.push("/-- `" + f.key + "` -/\n" + ln_fn_def(g, cur, f, recursive, loops))
+        defs.push("/-- `" + f.key + "` -/\n" + ln_fn_def(g, cur, f, recursive_items, loops))
       } else {
         defs.push(ln_impl_def(g, cur, p.impls[idx[v]]))
         if recursive {
