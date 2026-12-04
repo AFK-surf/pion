@@ -966,7 +966,7 @@ test "lint: L_RC_CLOSURE_CYCLE positives (self-mut, container, multiline, transi
   let d4 = lt_lint_one(s4)
   assert_eq(lt_count_code(d4, "L_RC_CLOSURE_CYCLE"), 1)
 
-  // 5. Immutable local container alias + Map::set + 1-field & tagged-Ref cell boxes + field-array slot.
+  // 5. Immutable local container alias + Array::extend + Map::set + 1-field/tagged-Ref cell boxes + param container.
   let s5 =
     "struct RefBox[T] {\n" +
     "  mut v : T\n" +
@@ -975,29 +975,42 @@ test "lint: L_RC_CLOSURE_CYCLE positives (self-mut, container, multiline, transi
     "  phys_id : Int\n" +
     "  mut v : T\n" +
     "}\n" +
-    "struct Runner {\n" +
-    "  cell : RefBox[Option[() -> Unit]]\n" +
+    "struct OuterCell {\n" +
+    "  mut cell : RefBox[Option[() -> Unit]]\n" +
+    "}\n" +
+    "struct RunSlot {\n" +
     "  next : Array[Option[() -> Unit]]\n" +
+    "}\n" +
+    "fn install_param(q : Array[() -> Unit]) -> Unit {\n" +
+    "  q.push(fn() -> Unit { let _ = q.length() })\n" +
     "}\n" +
     "pub fn f5() -> Unit {\n" +
     "  let cell : Array[() -> Unit] = []\n" +
     "  let alias = cell\n" +
     "  alias.push(fn() -> Unit { let _ = cell.length() })\n" +
+    "  let ext : Array[() -> Unit] = []\n" +
+    "  ext.extend([fn() -> Unit { let _ = ext.length() }])\n" +
+    "  let _under : Array[() -> Unit] = []\n" +
+    "  _under.push(fn() -> Unit { let _ = _under.length() })\n" +
     "  let m : Map[String, () -> Unit] = Map([])\n" +
     "  m.set(\"k\", fn() -> Unit { m.clear() })\n" +
     "  let rbox = RefBox::{ v: fn() -> Unit { () } }\n" +
     "  rbox.v = fn() -> Unit { (rbox.v)() }\n" +
     "  let tref = TaggedRef::{ phys_id: 1, v: fn() -> Unit { () } }\n" +
     "  tref.v = fn() -> Unit { (tref.v)() }\n" +
-    "  let r1 = Runner::{ cell: RefBox::{ v: None }, next: [None] }\n" +
-    "  r1.cell.v = Some(fn() -> Unit { let _ = r1.next.length() })\n" +
-    "  let r2 = Runner::{ cell: RefBox::{ v: None }, next: [None] }\n" +
+    "  let r1 = OuterCell::{ cell: RefBox::{ v: None } }\n" +
+    "  r1.cell.v = Some(fn() -> Unit { let _ = r1.cell })\n" +
+    "  let r2 = RunSlot::{ next: [None] }\n" +
     "  r2.next[0] = Some(fn() -> Unit { let _ = r2.next.length() })\n" +
+    "  let r3 = RunSlot::{ next: [] }\n" +
+    "  r3.next.push(Some(fn() -> Unit { let _ = r3.next.length() }))\n" +
+    "  install_param(cell)\n" +
     "}\n"
   let d5 = lt_lint_one(s5)
-  assert_eq(lt_count_code(d5, "L_RC_CLOSURE_CYCLE"), 6)
+  assert_eq(lt_count_code(d5, "L_RC_CLOSURE_CYCLE"), 10)
+  assert_eq(lt_count_code(d5, "L_UNUSED_LOCAL"), 0)
 
-  // 6. Use before inner shadow in closure body + nested closure + guard else capture.
+  // 6. Use before inner shadow in closure body + nested closure + guard else capture + dot-variant.
   let s6 =
     "pub fn f6(opt : Option[Int]) -> Unit {\n" +
     "  let c1 : Array[() -> Unit] = []\n" +
@@ -1019,13 +1032,15 @@ test "lint: L_RC_CLOSURE_CYCLE positives (self-mut, container, multiline, transi
     "    }\n" +
     "    let _ = c3\n" +
     "  })\n" +
+    "  let c4 : Array[Option[() -> Unit]] = []\n" +
+    "  c4.push(.Some(fn() -> Unit { let _ = c4.length() }))\n" +
     "}\n"
   let d6 = lt_lint_one(s6)
-  assert_eq(lt_count_code(d6, "L_RC_CLOSURE_CYCLE"), 3)
+  assert_eq(lt_count_code(d6, "L_RC_CLOSURE_CYCLE"), 4)
 }
 
 ///|
-test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is, non-ctor calls, params, waiter field, branch isolation)" {
+test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, &&-is, user methods, tuple destructure, multi-field structs, enum static method, branch isolation)" {
   let src =
     "struct Entry {\n" +
     "  waiters : Array[() -> Unit]\n" +
@@ -1033,11 +1048,33 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is,
     "  mut on_close : Option[() -> Unit]\n" +
     "  mut closed : Bool\n" +
     "}\n" +
+    "struct Log {\n" +
+    "  tag : Int\n" +
+    "}\n" +
+    "fn Log::set(self : Log, _k : String, v : () -> Int) -> Int {\n" +
+    "  v() + self.tag\n" +
+    "}\n" +
+    "fn Log::push(self : Log, v : () -> Int) -> Int {\n" +
+    "  v() + self.tag\n" +
+    "}\n" +
+    "enum Boxed {\n" +
+    "  Empty\n" +
+    "}\n" +
+    "fn Boxed::make(_cb : () -> Unit) -> Boxed {\n" +
+    "  Boxed::Empty\n" +
+    "}\n" +
     "struct Timer { id : Int }\n" +
     "fn after(_ms : Int, _cb : () -> Unit) -> Timer { Timer::{ id: 1 } }\n" +
     "pub fn Entry::ok_param(self : Entry, entry : Entry) -> Unit {\n" +
     "  self.reopen[0] = Some(fn() -> Unit { let _ = self.reopen.length() })\n" +
     "  entry.waiters.push(fn() -> Unit { let _ = entry.waiters.length() })\n" +
+    "}\n" +
+    "pub fn ok_unused_is_shadow(o : Option[Int]) -> Int {\n" +
+    "  let v = 1\n" +
+    "  if o is Some(v) {\n" +
+    "    return v\n" +
+    "  }\n" +
+    "  0\n" +
     "}\n" +
     "pub fn ok_cases(flag : Bool, opt : Option[Int], opt_arr : Option[Array[() -> Unit]]) -> Unit {\n" +
     "  // 1. Non-self-capturing let mut closure reassignment.\n" +
@@ -1052,18 +1089,24 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is,
     "    let cell2 = [1]\n" +
     "    let _ = cell2.length()\n" +
     "  })\n" +
-    "  // 3. `if ... is` and `guard ... is` shadowing inside closure.\n" +
+    "  // 3. `if ... is`, `guard ... is`, and expression-position `is ... &&` shadowing inside closure.\n" +
     "  let cell3 : Array[() -> Unit] = []\n" +
     "  cell3.push(fn() -> Unit {\n" +
     "    if opt is Some(cell3) { let _ = cell3 }\n" +
     "    guard opt is Some(cell3) else { return }\n" +
     "    let _ = cell3\n" +
     "  })\n" +
-    "  // 4. Outer `if ... is` shadowing: pushing outer-capturing closure into inner binding is not a self-cycle.\n" +
+    "  let cell3b : Array[() -> Bool] = []\n" +
+    "  cell3b.push(fn() -> Bool { opt is Some(cell3b) && cell3b > 0 })\n" +
+    "  // 4. Outer `if ... is` and `match` shadowing: pushing outer-capturing closure into inner binding is not a self-cycle.\n" +
     "  let cell4 : Array[() -> Unit] = []\n" +
     "  let cap4 = fn() -> Unit { let _ = cell4.length() }\n" +
     "  if opt_arr is Some(cell4) {\n" +
     "    cell4.push(cap4)\n" +
+    "  }\n" +
+    "  match opt_arr {\n" +
+    "    Some(cell4) => cell4.push(cap4)\n" +
+    "    None => ()\n" +
     "  }\n" +
     "  // 5. Shadowed helper before closure creation.\n" +
     "  let cell5 : Array[() -> Unit] = []\n" +
@@ -1072,15 +1115,32 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is,
     "  let go = fn() -> Unit { () }\n" +
     "  let step = fn() -> Unit { go() }\n" +
     "  cell5.push(step)\n" +
-    "  // 6. Non-constructor function call return value (timer) & local field waiter queue.\n" +
+    "  // 6. User-defined `.set`/`.push` methods (not built-in Array/Map) are never treated as container stores.\n" +
+    "  let lg = Log::{ tag: 1 }\n" +
+    "  let _ = lg.set(\"a\", fn() -> Int { lg.tag })\n" +
+    "  let _ = lg.push(fn() -> Int { lg.tag })\n" +
+    "  // 7. Element-wise tuple destructuring does not smear captures from element 0 to element 1.\n" +
+    "  let tq : Array[() -> Unit] = []\n" +
+    "  let (ta, tb) = (fn() -> Unit { let _ = tq.length() }, fn() -> Unit { () })\n" +
+    "  tq.push(tb)\n" +
+    "  ta()\n" +
+    "  // 8. Mutable variable rebinding does not alias `old` with `q`.\n" +
+    "  let mut mq : Array[() -> Unit] = []\n" +
+    "  let old_mq = mq\n" +
+    "  mq = []\n" +
+    "  old_mq.push(fn() -> Unit { let _ = mq.length() })\n" +
+    "  // 9. Non-constructor function call & enum static method return values.\n" +
     "  let timer : Array[Option[Timer]] = [None]\n" +
     "  let end = fn() -> Unit { let _ = timer[0] }\n" +
     "  timer[0] = Some(after(10, end))\n" +
+    "  let box_arr : Array[Boxed] = []\n" +
+    "  box_arr.push(Boxed::make(fn() -> Unit { let _ = box_arr.length() }))\n" +
+    "  // 10. Multi-field lifecycle struct fields (`=`, `[i] =`, `.push`) are uniformly exempt.\n" +
     "  let local_entry = Entry::{ waiters: [], reopen: [None], on_close: None, closed: false }\n" +
     "  local_entry.waiters.push(fn() -> Unit { let _ = local_entry.waiters.length() })\n" +
-    "  // Multi-field lifecycle struct callback hook (cleared on close/unmount) is exempt.\n" +
     "  local_entry.on_close = Some(fn() -> Unit { local_entry.closed = true })\n" +
-    "  // 7. Mutually exclusive branches do not fabricate cross-branch mutual cycle.\n" +
+    "  local_entry.reopen[0] = Some(fn() -> Unit { local_entry.closed = false })\n" +
+    "  // 11. Mutually exclusive branches do not fabricate cross-branch mutual cycle.\n" +
     "  let mut a : () -> Unit = fn() -> Unit { () }\n" +
     "  let mut b : () -> Unit = fn() -> Unit { () }\n" +
     "  if flag {\n" +
@@ -1090,7 +1150,7 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is,
     "  }\n" +
     "  a()\n" +
     "  b()\n" +
-    "  // 8. Overwritten `let mut` breaks prior edge before writing `b`.\n" +
+    "  // 12. Overwritten `let mut` breaks prior edge before writing `b`.\n" +
     "  let mut x : () -> Unit = fn() -> Unit { () }\n" +
     "  let mut y : () -> Unit = fn() -> Unit { () }\n" +
     "  x = fn() -> Unit { y() }\n" +
@@ -1102,5 +1162,10 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, guard-is,
   lt_assert(
     lt_count_code(diags, "L_RC_CLOSURE_CYCLE") == 0,
     "expected 0 L_RC_CLOSURE_CYCLE, got: " + check_result_to_json(diags),
+  )
+  lt_assert(
+    lt_count_code(diags, "L_UNUSED_LOCAL") == 0,
+    "expected 0 L_UNUSED_LOCAL (if-is shadow must not alter L_UNUSED_LOCAL), got: " +
+    check_result_to_json(diags),
   )
 }

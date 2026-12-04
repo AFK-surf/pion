@@ -810,7 +810,7 @@ pub fn ok() -> Int {
 
 ### L_RC_CLOSURE_CYCLE
 
-A closure that captures a local binding (directly or transitively through another local closure) is stored back into that same local binding or local container (`f = ...`, `cell[i] = ...`, `cell.push(...)`, `m.set(k, ...)`). Because Pion uses acyclic reference counting with no cycle collector, the closure and everything it captures leak until process exit.
+A closure that captures a lexical binding (directly or transitively through another local closure) is stored back into that same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper or pass state explicitly).
 
 ```pion before
 pub fn run_steps() -> Int {
