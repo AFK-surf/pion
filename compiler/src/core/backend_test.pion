@@ -2127,6 +2127,134 @@ test "p20a: dyn Trait emits fat-pointer vtable, thunks, drop_dyn, and niche Opti
 }
 
 ///|
+/// Body of the (exported or file-local) function whose header names `$...<name>(`.
+fn pf_fn_body(ssa : String, name : String) -> String {
+  let lines = ssa.split("\n")
+  let out = StringBuilder::new()
+  let mut inside = false
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if !inside &&
+      (l.starts_with("function ") || l.starts_with("export function ")) &&
+      l.contains(name + "(") {
+      inside = true
+    }
+    if inside {
+      out.write_string(l)
+      out.write_string("\n")
+      if l == "}" {
+        return out.to_string()
+      }
+    }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///|
+test "parent-first struct literal allocation only without early exits" {
+  let src =
+    #|struct Pair {
+    #|  a : String
+    #|  b : String
+    #|}
+    #|struct Tree {
+    #|  l : Option[Tree]
+    #|  r : Option[Tree]
+    #|  v : Int
+    #|}
+    #|fn pfz_mk(s : String) -> String {
+    #|  s + "!"
+    #|}
+    #|fn pfz_parse(s : String) -> Result[String, String] {
+    #|  if s == "" { Err("empty") } else { Ok(s) }
+    #|}
+    #|fn pfz_tree(d : Int) -> Tree {
+    #|  if d == 0 {
+    #|    Tree::{ l: None, r: None, v: 0 }
+    #|  } else {
+    #|    Tree::{ l: Some(pfz_tree(d - 1)), r: Some(pfz_tree(d - 1)), v: d }
+    #|  }
+    #|}
+    #|fn pfz_plain(x : String) -> Pair {
+    #|  Pair::{ a: pfz_mk(x), b: pfz_mk(x + "b") }
+    #|}
+    #|fn pfz_try(x : String) -> Result[Pair, String] {
+    #|  Ok(Pair::{ a: pfz_mk(x), b: pfz_parse(x)? })
+    #|}
+    #|fn pfz_ret(x : String, bail : Bool) -> Pair {
+    #|  Pair::{ a: pfz_mk(x), b: if bail { return Pair::{ a: "", b: "" } } else { pfz_mk(x) } }
+    #|}
+    #|fn pfz_brk(xs : Array[String]) -> Int {
+    #|  let mut n = 0
+    #|  for x in xs {
+    #|    let p = Pair::{ a: pfz_mk(x), b: if x == "" { break } else { pfz_mk(x) } }
+    #|    n = n + p.a.length() + p.b.length()
+    #|  }
+    #|  n
+    #|}
+    #|fn pfz_cont(xs : Array[String]) -> Int {
+    #|  let mut n = 0
+    #|  for x in xs {
+    #|    let p = Pair::{ a: pfz_mk(x), b: if x == "" { continue } else { pfz_mk(x) } }
+    #|    n = n + p.a.length() + p.b.length()
+    #|  }
+    #|  n
+    #|}
+    #|fn pfz_pure(x : String, y : String) -> Pair {
+    #|  Pair::{ a: x, b: y }
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  let t = pfz_tree(3)
+    #|  let p = pfz_plain("p")
+    #|  let q = match pfz_try("q") {
+    #|    Ok(v) => v.a.length()
+    #|    Err(_) => 0
+    #|  }
+    #|  let r = pfz_ret("r", false)
+    #|  let z = pfz_pure("x", "y")
+    #|  io_println(world, (t.v + p.a.length() + q + r.b.length() + z.a.length() +
+    #|    pfz_brk(["a", ""]) + pfz_cont(["", "b"])).to_string())
+    #|  0
+    #|}
+  let cr = check_source_files_full("pfz", ["pfz.pion"], [src])
+  assert_true(
+    cr.diagnostics.length() == 0,
+    check_result_to_json(cr.diagnostics),
+  )
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  // Parent-first: the object is allocated before the first initializer call.
+  let tree = pf_fn_body(ssa, "pfz_tree")
+  let tree_alloc = p18_find_from(tree, "call $pion_alloc_uninit(w 24, w 4100, l 3)", 0)
+  let tree_call = p18_find_from(tree, "pfz_tree(", 1 + p18_find_from(tree, "\n", 0))
+  assert_true(tree_alloc >= 0 && tree_call > tree_alloc, tree)
+  let plain = pf_fn_body(ssa, "pfz_plain")
+  let plain_alloc = p18_find_from(plain, "call $pion_alloc_uninit(w 16, w 4100, l 3)", 0)
+  assert_true(plain_alloc >= 0 && p18_find_from(plain, "call ", 0) == plain_alloc, plain)
+  // `?`, `return`, `break`, `continue` in an initializer: the object is still
+  // allocated only after every initializer ran, so no exit path sees it.
+  let names = ["pfz_try", "pfz_ret", "pfz_brk", "pfz_cont"]
+  let mut i = 0
+  while i < names.length() {
+    let body = pf_fn_body(ssa, names[i])
+    let alloc = p18_find_from(body, "call $pion_alloc_uninit(w 16, w 4100, l 3)", 0)
+    let call = p18_find_from(body, "call ", 0)
+    assert_true(alloc >= 0 && call >= 0 && alloc > call, body)
+    i = i + 1
+  }
+  // No initializer call: unchanged single allocation after the fields.
+  let pure = pf_fn_body(ssa, "pfz_pure")
+  assert_true(pure.contains("call $pion_alloc_uninit(w 16, w 4100, l 3)"), pure)
+  // Wasm32 keeps allocating after the fields.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  let wtree = pf_fn_body(wasm_ssa, "pfz_tree")
+  let wcall = p18_find_from(wtree, "pfz_tree(", 1 + p18_find_from(wtree, "\n", 0))
+  let walloc = p18_find_from(wtree, "call $__pion_w_box3(w 4, l $pion_drop_slots_", 0)
+  assert_true(wcall >= 0 && walloc > wcall, wtree)
+}
+
+///|
 test "p24a_five_bug_fixes" {
   // Bug 1, 2, 3, 4 (local), 5 (test block return)
   let src =
