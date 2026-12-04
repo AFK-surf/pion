@@ -305,6 +305,7 @@ fi
 "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
   "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
 "$OUT_DIR/test_prof"
+sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
 bg_start "$RT_LOG_DIR/tsan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
 TSAN_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/asan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan

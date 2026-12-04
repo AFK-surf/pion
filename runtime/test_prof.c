@@ -25,6 +25,9 @@ int main(void) {
 }
 #else
 
+#include <pthread.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -51,6 +54,7 @@ typedef struct {
     uint64_t backing_alloc_count;
     uint64_t backing_free_bytes;
     uint64_t backing_inuse_bytes;
+    uint64_t modes;
     uint64_t cpu_samples;
     uint64_t cpu_pc_lines;
     int cpu_stack_full;
@@ -117,6 +121,7 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
         }
         if (strncmp(line, "META target=", 12) == 0) {
             out->saw_meta1 = 1;
+            assert(parse_u64_kv(line, " modes=", &out->modes));
             assert(strstr(line, "cpu_stack_mode=pc_only") != NULL ||
                    strstr(line, "cpu_stack_mode=full") != NULL);
             out->cpu_stack_full = strstr(line, "cpu_stack_mode=full") != NULL;
@@ -469,6 +474,77 @@ static int run_sub_cpu(void) {
     return 0;
 }
 
+/* Each short-lived worker queues a SIGPROF to itself before unblocking it,
+ * so the test exercises the handler on these threads regardless of where
+ * the process-wide 4 kHz timer's expirations are delivered. */
+enum { FOREIGN_LANES = 4, FOREIGN_ROUNDS = 64 };
+
+static void *sample_short_lived_thread(void *arg) {
+    const sigset_t *sigprof = arg;
+    assert(pthread_kill(pthread_self(), SIGPROF) == 0);
+    assert(pthread_sigmask(SIG_UNBLOCK, sigprof, NULL) == 0);
+    return NULL;
+}
+
+static void *register_short_lived_thread(void *arg) {
+    (void)arg;
+    pion_prof_thread_init();
+    return NULL;
+}
+
+static int run_sub_foreign_cpu(void) {
+    sigset_t sigprof;
+    assert(sigemptyset(&sigprof) == 0);
+    assert(sigaddset(&sigprof, SIGPROF) == 0);
+    assert(pthread_sigmask(SIG_BLOCK, &sigprof, NULL) == 0);
+    for (int round = 0; round < FOREIGN_ROUNDS; round++) {
+        pthread_t threads[FOREIGN_LANES];
+        /* Return registered stack slots to the pool before the next batch.
+         * pthread may immediately reuse those stacks for foreign threads. */
+        for (int i = 0; i < FOREIGN_LANES; i++)
+            assert(pthread_create(&threads[i], NULL, register_short_lived_thread, NULL) == 0);
+        for (int i = 0; i < FOREIGN_LANES; i++) assert(pthread_join(threads[i], NULL) == 0);
+        for (int i = 0; i < FOREIGN_LANES; i++)
+            assert(pthread_create(&threads[i], NULL, sample_short_lived_thread, &sigprof) == 0);
+        for (int i = 0; i < FOREIGN_LANES; i++) assert(pthread_join(threads[i], NULL) == 0);
+    }
+    pion_prof_flush();
+    return 0;
+}
+
+static int run_sub_modes_off(void) {
+    struct itimerval it;
+    assert(getitimer(ITIMER_PROF, &it) == 0);
+    assert(it.it_value.tv_sec == 0 && it.it_value.tv_usec == 0);
+    assert(it.it_interval.tv_sec == 0 && it.it_interval.tv_usec == 0);
+    struct sigaction action;
+    assert(sigaction(SIGPROF, NULL, &action) == 0);
+    assert(action.sa_handler == SIG_DFL);
+
+    void *s = pion_str_from_cstr("disabled", 8);
+    pion_rc_dec(s);
+    return 0;
+}
+
+static int run_sub_retained_window(void) {
+    void *before_reset = pion_str_from_cstr("before reset", 12);
+    pion_prof_reset();
+    void *retire_while_paused = pion_str_from_cstr("active", 6);
+    void *live = pion_str_from_cstr("retained in the profile", 23);
+
+    pion_prof_pause();
+    pion_rc_dec(retire_while_paused);
+    void *allocated_while_paused = pion_str_from_cstr("allocation excluded from the window", 35);
+    pion_prof_resume();
+    pion_rc_dec(allocated_while_paused);
+    pion_rc_dec(before_reset);
+
+    pion_prof_pause();
+    pion_prof_flush();
+    pion_rc_dec(live);
+    return 0;
+}
+
 /* ============================================================================
  * Sub-test 4: Window control (pause / resume / reset)
  * ============================================================================ */
@@ -587,6 +663,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-conservation") == 0) return run_sub_conservation();
         if (strcmp(argv[1], "--sub-retained") == 0) return run_sub_retained();
         if (strcmp(argv[1], "--sub-cpu") == 0) return run_sub_cpu();
+        if (strcmp(argv[1], "--sub-foreign-cpu") == 0) return run_sub_foreign_cpu();
+        if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
+        if (strcmp(argv[1], "--sub-retained-window") == 0) return run_sub_retained_window();
         if (strcmp(argv[1], "--sub-window") == 0) return run_sub_window();
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
@@ -627,7 +706,7 @@ int main(int argc, char **argv) {
     assert(p.stack_alloc_lines > 0 && p.stack_rc_lines > 0 && p.stack_backing_lines > 0);
     assert(p.stack_inuse_lines == 0);
     unlink(path);
-    printf("[1/6] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
+    printf("[1/9] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
 
     /* 2. Retained live-object test */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t2_%ld.raw", (long)getpid());
@@ -642,7 +721,7 @@ int main(int argc, char **argv) {
     assert(p.stack_inuse_count == 3);
     assert(p.stack_inuse_bytes == p.tag_inuse_bytes[PION_TAG_STRING]);
     unlink(path);
-    printf("[2/6] retained live-object tracking (inuse_count=3 exact): PASS\n");
+    printf("[2/9] retained live-object tracking (inuse_count=3 exact): PASS\n");
 
     /* 3. CPU SIGPROF stress inside qsort/memcpy */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t3_%ld.raw", (long)getpid());
@@ -663,7 +742,7 @@ int main(int argc, char **argv) {
     assert(p.stack_cpu_max_depth == 128);
     assert(p.truncated_cpu >= 1);
     unlink(path);
-    printf("[3/6] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
+    printf("[3/9] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
            ", stacks=%" PRIu64 ", max_depth=%" PRIu64 "): PASS\n",
            p.cpu_samples, p.cpu_pc_lines, p.stack_cpu_lines, p.stack_cpu_max_depth);
 
@@ -679,7 +758,7 @@ int main(int argc, char **argv) {
     /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
     assert(p.cpu_samples >= 10);
     unlink(path);
-    printf("[4/6] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
+    printf("[4/9] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
            p.cpu_samples);
 
     /* 5. Environment unsetenv isolation */
@@ -689,7 +768,7 @@ int main(int argc, char **argv) {
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     unlink(path);
-    printf("[5/6] child env unsetenv isolation: PASS\n");
+    printf("[5/9] child env unsetenv isolation: PASS\n");
 
     /* 6. pion_panic flush before abort() */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t6_%ld.raw", (long)getpid());
@@ -700,9 +779,41 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 2);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 2);
     unlink(path);
-    printf("[6/6] pion_panic pre-abort flush: PASS\n");
+    printf("[6/9] pion_panic pre-abort flush: PASS\n");
 
-    printf("ALL 6/6 test_prof CHECKS PASSED\n");
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t7_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-foreign-cpu", path, "1", "4000", "1", "0", 0);
+    parse_prof_file(path, &p);
+    assert(p.cpu_stack_full && p.dropped_cpu == 0);
+    assert(p.cpu_samples >= FOREIGN_LANES * FOREIGN_ROUNDS);
+    assert(p.stack_cpu_samples == p.cpu_samples && p.stack_cpu_max_depth == 1);
+    unlink(path);
+    printf("[7/9] 4 kHz SIGPROF with short-lived foreign threads (%" PRIu64
+           " single-frame samples): PASS\n", p.cpu_samples);
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t8_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-modes-off", path, "0", "4000", "1", "1", 0);
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.saw_meta1 && p.modes == 0);
+    assert(p.cpu_samples == 0 && p.stack_cpu_lines == 0);
+    assert(p.stack_alloc_lines == 0 && p.stack_rc_lines == 0 && p.stack_inuse_lines == 0);
+    assert(p.reserved_bytes == 0 && p.peak_reserved_bytes == 0);
+    unlink(path);
+    printf("[8/9] modes=0 (no SIGPROF handler, timer or samples): PASS\n");
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t9_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-retained-window", path, "2", "997", "1", "1", 0);
+    parse_prof_file(path, &p);
+    assert(p.tag_alloc_cnt[PION_TAG_STRING] == 2 && p.tag_free_cnt[PION_TAG_STRING] == 1);
+    assert(p.stack_inuse_count == 1 && p.tag_inuse_cnt[PION_TAG_STRING] == 1);
+    assert(p.stack_inuse_bytes > 0 && p.stack_inuse_bytes == p.tag_inuse_bytes[PION_TAG_STRING]);
+    unlink(path);
+    printf("[9/9] retained and managed live bytes agree across pause/resume and reset: PASS\n");
+
+    printf("ALL 9/9 test_prof CHECKS PASSED\n");
     return 0;
 }
 
