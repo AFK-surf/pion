@@ -375,7 +375,6 @@ static int run_sub_conservation(void) {
     }
     pion_scope_end(scope);
     pion_rc_dec(env);
-    pion_rc_dec(scope);
 
     return 0;
 }
