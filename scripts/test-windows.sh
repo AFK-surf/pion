@@ -59,11 +59,33 @@ LINK_TEST_PID=""
 FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
-MSVC_VCVARS_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
+dump_active_bg_logs() {
+  for _pair in \
+    "p98:$P98_PID:$TMP_DIR/p98.log" \
+    "p120:$P120_PID:$TMP_DIR/p120.log" \
+    "link_test:$LINK_TEST_PID:$TMP_DIR/p_link_test_section.log" \
+    "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
+    "tls:$TLS_PID:$TMP_DIR/tls.log" \
+    "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
+    "p124:$P124_PID:$TMP_DIR/p124.log"; do
+    _name="${_pair%%:*}"
+    _rest="${_pair#*:}"
+    _pid="${_rest%%:*}"
+    _log="${_rest#*:}"
+    if [ -n "$_pid" ] && [ -s "$_log" ]; then
+      echo "=== [interrupted tail: $_name] ===" >&2
+      tail -n 40 "$_log" >&2 || true
+    fi
+  done
+}
 cleanup() {
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_VCVARS_PID" "$MSVC_CSTUB_PID" "$P124_PID"
+  _ec=$?
+  if [ "$_ec" -ne 0 ]; then
+    dump_active_bg_logs
+  fi
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID" "$P124_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -479,22 +501,28 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   TLS_PID="$BG_PID"
 fi
 
-# Overlap pure-I/O VS/vcvars64.bat environment discovery from t=0 with the fast
-# wave so slow Windows runners (where vcvars64.bat alone can take 25-40s) do not
-# add it serially before clang++ compiles start. The heavy MSVC clang++ job itself
-# stays staggered until after foreground + core/tls/link_test join.
-cat <<'VCVARSEOF' > "$TMP_DIR/run_msvc_vcvars_job.sh"
+# Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
+# + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
+# simultaneously thrash p98 + p120 + MSVC clang++ (--jobs 2) + core-test + foreground.
+# MSVC INCLUDE/LIB/PATH are discovered directly from VS + Windows Kits 10 in Python
+# (~30 ms instead of 19-41 s for vcvars64.bat), falling back to vcvars64.bat only
+# if the standard layout is absent.
+cat <<'MSVCEOF' > "$TMP_DIR/run_msvc_cstub_job.sh"
 #!/bin/sh
 set -eu
 TMP_DIR="$1"
+ROOT_DIR="$2"
+PIONC="$3"
+PION_QBE="$4"
 
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+VS_PATH_WIN=""
 VS_PATH_U=""
 VS_VCVARS_POSIX=""
 if [ -x "$VSWHERE" ]; then
-  VS_PATH="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>/dev/null | tr -d '\r' || true)"
-  if [ -n "$VS_PATH" ]; then
-    VS_PATH_U="$(cygpath -u "$VS_PATH")"
+  VS_PATH_WIN="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>/dev/null | tr -d '\r' || true)"
+  if [ -n "$VS_PATH_WIN" ]; then
+    VS_PATH_U="$(cygpath -u "$VS_PATH_WIN")"
     if [ -f "$VS_PATH_U/VC/Auxiliary/Build/vcvars64.bat" ]; then
       VS_VCVARS_POSIX="$VS_PATH_U/VC/Auxiliary/Build/vcvars64.bat"
     fi
@@ -512,55 +540,7 @@ if [ -z "$LLVM_BIN_POSIX" ] || [ -z "$VS_VCVARS_POSIX" ]; then
     exit 1
   fi
   echo "[SKIP] Windows parallel cstub CAS (LLVM clang/clang++ MSVC not installed on this host)"
-  : > "$TMP_DIR/msvc_vcvars_skip"
   exit 0
-fi
-
-printf '%s\n' "$LLVM_BIN_POSIX" > "$TMP_DIR/msvc_llvm_bin.txt"
-VCVARS_WIN="$(cygpath -w "$VS_VCVARS_POSIX")"
-PY_WIN="$(cygpath -w "$(python3 -c 'import sys; print(sys.executable)')")"
-DUMP_ENV_PY="$TMP_DIR/dump_vcvars_env.py"
-cat <<'PYEOF' > "$DUMP_ENV_PY"
-import json, os, sys
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    json.dump(dict(os.environ), f)
-PYEOF
-DUMP_ENV_PY_WIN="$(cygpath -w "$DUMP_ENV_PY")"
-ENV_JSON_WIN="$(cygpath -w "$TMP_DIR/msvc_vcvars_env.json")"
-CAPTURE_BAT="$TMP_DIR/capture_vcvars.bat"
-cat <<EOF > "$CAPTURE_BAT"
-@echo off
-set "VSCMD_SKIP_SENDTELEMETRY=1"
-echo [MSVC_TIMER] vcvars_start %TIME%
-call "${VCVARS_WIN}" >nul || exit /b 1
-echo [MSVC_TIMER] vcvars_done %TIME%
-"${PY_WIN}" "${DUMP_ENV_PY_WIN}" "${ENV_JSON_WIN}" || exit /b 2
-EOF
-CAPTURE_BAT_WIN="$(cygpath -w "$CAPTURE_BAT")"
-MSYS_NO_PATHCONV=1 cmd.exe /c "$CAPTURE_BAT_WIN"
-VCVARSEOF
-bg_start "$TMP_DIR/msvc_vcvars.log" sh -eu "$TMP_DIR/run_msvc_vcvars_job.sh" "$TMP_DIR"
-MSVC_VCVARS_PID="$BG_PID"
-
-# Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
-# + core/tls/link_test wave and MSVC vcvars capture join so 4-vCPU Windows
-# runners do not thrash heavy clang++ compiles against core-test/tls at t=0.
-cat <<'MSVCEOF' > "$TMP_DIR/run_msvc_cstub_job.sh"
-#!/bin/sh
-set -eu
-TMP_DIR="$1"
-ROOT_DIR="$2"
-PIONC="$3"
-PION_QBE="$4"
-
-if [ -f "$TMP_DIR/msvc_vcvars_skip" ]; then
-  exit 0
-fi
-LLVM_BIN_POSIX="$(cat "$TMP_DIR/msvc_llvm_bin.txt")"
-ENV_JSON_POSIX="$TMP_DIR/msvc_vcvars_env.json"
-if [ ! -f "$ENV_JSON_POSIX" ]; then
-  echo "FAIL: missing captured MSVC vcvars environment $ENV_JSON_POSIX" >&2
-  exit 1
 fi
 
 MSVC_CS_WS="$TMP_DIR/win_msvc_cstub_ws"
@@ -626,7 +606,7 @@ version = "0.1.0"
 
 [link.windows]
 c_sources = ["compat/c1.c", "native/m1.cpp", "native/m2.cpp", "native/m3.c"]
-cc_flags = ["-O2", "-Icompat", "-Inative", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
+cc_flags = ["-O0", "-Icompat", "-Inative", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
 EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_host/src/lib.pion"
 extern "C" fn msvc_c1() -> Int = "msvc_c1"
@@ -652,7 +632,7 @@ msvc_host = { path = "../msvc_host" }
 
 [link]
 c_sources = ["app_c.c"]
-cc_flags = ["-O2"]
+cc_flags = ["-O0"]
 EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_app/src/main.pion"
 import "msvc_host"
@@ -674,6 +654,7 @@ test "msvc_cstub_ok" {
 }
 EOF
 
+VCVARS_WIN="$(cygpath -w "$VS_VCVARS_POSIX")"
 LLVM_BIN_WIN="$(cygpath -w "$LLVM_BIN_POSIX")"
 RT_DIR_WIN="$(cygpath -w "$ROOT_DIR/runtime")"
 PIONC_WIN="$(cygpath -w "$PIONC")"
@@ -695,24 +676,113 @@ MSVC_TOUT_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_test.out")"
 CUSTOM_LIB_DIR="$TMP_DIR/custom_win_lib"
 mkdir -p "$CUSTOM_LIB_DIR"
 CUSTOM_LIB_WIN="$(cygpath -w "$CUSTOM_LIB_DIR")"
-ENV_JSON_WIN="$(cygpath -w "$ENV_JSON_POSIX")"
+TMP_WIN="$(cygpath -w "$TMP_DIR")"
 MSVC_RC=0
-python3 - "$ENV_JSON_WIN" "$LLVM_BIN_WIN" "$RT_DIR_WIN" "$PIONC_WIN" "$QBE_WIN" \
+python3 - "$VS_PATH_WIN" "$VCVARS_WIN" "$TMP_WIN" "$LLVM_BIN_WIN" "$RT_DIR_WIN" "$PIONC_WIN" "$QBE_WIN" \
   "$MSVC_CAS_WIN" "$MSVC_APP_WIN" "$CUSTOM_LIB_WIN" \
   "$MSVC_EXE1_WIN" "$MSVC_EXE2_WIN" "$MSVC_EXE3_WIN" "$MSVC_EXE4_WIN" "$MSVC_EXE5_WIN" \
   "$MSVC_TR1_WIN" "$MSVC_TR2_WIN" "$MSVC_TR3_WIN" "$MSVC_TR4_WIN" "$MSVC_TR5_WIN" \
   "$MSVC_TRT_WIN" "$MSVC_TOUT_WIN" <<'PYRUN' || MSVC_RC=$?
-import datetime, json, subprocess, sys
+import datetime, json, os, subprocess, sys, time
 
-(env_json, llvm_bin, rt_dir, pionc, qbe, cas_dir, app_dir, custom_lib,
+(vs_path, vcvars_win, tmp_win, llvm_bin, rt_dir, pionc, qbe, cas_dir, app_dir, custom_lib,
  exe1, exe2, exe3, exe4, exe5, tr1, tr2, tr3, tr4, tr5, trt, tout) = sys.argv[1:]
 
-with open(env_json, "r", encoding="utf-8") as f:
-    raw_env = json.load(f)
+def ver_key(name):
+    parts = []
+    for p in name.split("."):
+        try:
+            parts.append((0, int(p)))
+        except ValueError:
+            parts.append((1, p))
+    return parts
 
-env = {}
-for k, v in raw_env.items():
-    env[k.upper()] = v
+def discover_msvc_direct(vs_root):
+    msvc_base = os.path.join(vs_root, "VC", "Tools", "MSVC")
+    if not os.path.isdir(msvc_base):
+        return None
+    msvc_vers = sorted(os.listdir(msvc_base), key=ver_key, reverse=True)
+    msvc_dir = None
+    for v in msvc_vers:
+        cand = os.path.join(msvc_base, v)
+        if (os.path.isfile(os.path.join(cand, "include", "vcruntime.h"))
+                and os.path.isfile(os.path.join(cand, "lib", "x64", "libcmt.lib"))):
+            msvc_dir = cand
+            break
+    if not msvc_dir:
+        return None
+    kits_root = None
+    for base in (r"C:\Program Files (x86)\Windows Kits\10", r"C:\Program Files\Windows Kits\10"):
+        if os.path.isdir(os.path.join(base, "Include")) and os.path.isdir(os.path.join(base, "Lib")):
+            kits_root = base
+            break
+    if not kits_root:
+        return None
+    sdk_ver = None
+    for v in sorted(os.listdir(os.path.join(kits_root, "Include")), key=ver_key, reverse=True):
+        inc_v = os.path.join(kits_root, "Include", v)
+        lib_v = os.path.join(kits_root, "Lib", v)
+        if (os.path.isfile(os.path.join(inc_v, "ucrt", "stdio.h"))
+                and os.path.isfile(os.path.join(inc_v, "um", "d3d11.h"))
+                and os.path.isdir(os.path.join(lib_v, "ucrt", "x64"))
+                and os.path.isdir(os.path.join(lib_v, "um", "x64"))):
+            sdk_ver = v
+            break
+    if not sdk_ver:
+        return None
+    inc_dirs = [os.path.join(msvc_dir, "include")]
+    atlmfc_inc = os.path.join(msvc_dir, "atlmfc", "include")
+    if os.path.isdir(atlmfc_inc):
+        inc_dirs.append(atlmfc_inc)
+    for sub in ("ucrt", "shared", "um", "winrt", "cppwinrt"):
+        d = os.path.join(kits_root, "Include", sdk_ver, sub)
+        if os.path.isdir(d):
+            inc_dirs.append(d)
+    lib_dirs = [os.path.join(msvc_dir, "lib", "x64")]
+    atlmfc_lib = os.path.join(msvc_dir, "atlmfc", "lib", "x64")
+    if os.path.isdir(atlmfc_lib):
+        lib_dirs.append(atlmfc_lib)
+    lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "ucrt", "x64"))
+    lib_dirs.append(os.path.join(kits_root, "Lib", sdk_ver, "um", "x64"))
+    env = {k.upper(): v for k, v in os.environ.items()}
+    env["INCLUDE"] = ";".join(inc_dirs)
+    env["LIB"] = ";".join(lib_dirs)
+    msvc_bin = os.path.join(msvc_dir, "bin", "Hostx64", "x64")
+    if os.path.isdir(msvc_bin):
+        env["PATH"] = msvc_bin + ";" + env.get("PATH", "")
+    return env
+
+def discover_msvc_vcvars():
+    dump_py = os.path.join(tmp_win, "dump_vcvars_env.py")
+    env_json = os.path.join(tmp_win, "msvc_vcvars_env.json")
+    cap_bat = os.path.join(tmp_win, "capture_vcvars.bat")
+    with open(dump_py, "w", encoding="utf-8") as f:
+        f.write('import json, os, sys\nopen(sys.argv[1], "w", encoding="utf-8").write(json.dumps(dict(os.environ)))\n')
+    with open(cap_bat, "w", encoding="utf-8") as f:
+        f.write(
+            "@echo off\r\n"
+            'set "VSCMD_SKIP_SENDTELEMETRY=1"\r\n'
+            f'call "{vcvars_win}" >nul || exit /b 1\r\n'
+            f'"{sys.executable}" "{dump_py}" "{env_json}" || exit /b 2\r\n'
+        )
+    r = subprocess.run(["cmd.exe", "/c", cap_bat])
+    if r.returncode != 0:
+        sys.exit(r.returncode)
+    with open(env_json, "r", encoding="utf-8") as f:
+        return {k.upper(): v for k, v in json.load(f).items()}
+
+def stamp(label, dt_ms=None):
+    now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
+    extra = f" ({dt_ms:.0f}ms)" if dt_ms is not None else ""
+    print(f"[MSVC_TIMER] {label} {now}{extra}", flush=True)
+
+t_env0 = time.perf_counter()
+env = discover_msvc_direct(vs_path)
+env_src = "direct"
+if env is None:
+    env = discover_msvc_vcvars()
+    env_src = "vcvars64"
+stamp(f"env_{env_src}", (time.perf_counter() - t_env0) * 1000.0)
 
 orig_lib = env.get("LIB", "")
 env["PATH"] = llvm_bin + ";" + env.get("PATH", "")
@@ -726,33 +796,31 @@ env["PION_QBE"] = qbe
 env.pop("PION_RT_LIB", None)
 env.pop("_LINK_", None)
 
-def stamp(label):
-    now = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
-    print(f"[MSVC_TIMER] {label} {now}", flush=True)
-
 def run_step(args, err_path, out_path, rc_code, label):
+    t0 = time.perf_counter()
     with open(err_path, "wb") as ferr:
         if out_path is not None:
             with open(out_path, "wb") as fout:
                 r = subprocess.run(args, env=env, stdout=fout, stderr=ferr)
         else:
             r = subprocess.run(args, env=env, stderr=ferr)
+    dt = (time.perf_counter() - t0) * 1000.0
     if r.returncode != 0:
+        stamp(f"{label}_FAIL_rc{r.returncode}", dt)
         sys.exit(rc_code)
-    stamp(label)
+    stamp(label, dt)
 
-stamp("build_start")
-run_step([pionc, "build", "--jobs", "4", "-o", exe1, app_dir], tr1, None, 11, "after_build1")
-run_step([pionc, "build", "--jobs", "4", "-o", exe2, app_dir], tr2, None, 12, "after_build2")
+run_step([pionc, "build", "--jobs", "2", "-o", exe1, app_dir], tr1, None, 11, "after_build1")
+run_step([pionc, "build", "--jobs", "2", "-o", exe2, app_dir], tr2, None, 12, "after_build2")
 run_step([pionc, "test", app_dir], trt, tout, 13, "after_test")
 env["LIB"] = custom_lib + ";" + orig_lib
-run_step([pionc, "build", "--jobs", "4", "-o", exe3, app_dir], tr3, None, 14, "after_build3_custom_lib")
+run_step([pionc, "build", "--jobs", "2", "-o", exe3, app_dir], tr3, None, 14, "after_build3_custom_lib")
 env["LIB"] = orig_lib
 env["_LINK_"] = "/NOLOGO"
-run_step([pionc, "build", "--jobs", "4", "-o", exe4, app_dir], tr4, None, 15, "after_build4_link_env")
+run_step([pionc, "build", "--jobs", "2", "-o", exe4, app_dir], tr4, None, 15, "after_build4_link_env")
 env.pop("_LINK_", None)
 env["LIB"] = orig_lib + r";C:\Program Files\LLVM\lib_winlib_miss_probe"
-run_step([pionc, "build", "--jobs", "4", "-o", exe5, app_dir], tr5, None, 16, "after_build5_winlib_miss")
+run_step([pionc, "build", "--jobs", "2", "-o", exe5, app_dir], tr5, None, 16, "after_build5_winlib_miss")
 PYRUN
 echo "=== [WIN_CSTUB_PAR MSVC] cold build trace ==="
 cat "$TMP_DIR/win_msvc_cstub_1.trace" 2>/dev/null || true
@@ -771,7 +839,7 @@ ls -lh "$MSVC_CS_CAS/obj" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] CAS bin/ ==="
 ls -lh "$MSVC_CS_CAS/bin" 2>/dev/null || true
 if [ "$MSVC_RC" -ne 0 ]; then
-  echo "FAIL: WIN_CSTUB_PAR MSVC bat exited with rc=$MSVC_RC" >&2
+  echo "FAIL: WIN_CSTUB_PAR MSVC runner exited with rc=$MSVC_RC" >&2
   cat "$TMP_DIR/win_msvc_cstub_test.out" >&2 2>/dev/null || true
   exit 1
 fi
@@ -1265,10 +1333,6 @@ bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
 CORE_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
 LINK_TEST_PID=""
-if [ -n "$MSVC_VCVARS_PID" ]; then
-  bg_finish "WIN_CSTUB_PAR MSVC vcvars" "$MSVC_VCVARS_PID" "$TMP_DIR/msvc_vcvars.log"
-  MSVC_VCVARS_PID=""
-fi
 bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
 MSVC_CSTUB_PID="$BG_PID"
 if [ -n "$FP_ASM_PID" ]; then
