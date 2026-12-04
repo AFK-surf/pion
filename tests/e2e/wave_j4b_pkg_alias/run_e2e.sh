@@ -2691,14 +2691,27 @@ run_native_and_wasm "$P2_C/packages/b" "p2_c=20" "p2_c_distinct_url_isolated"
 #      while `pion-packages/tar -> ../zip` STILL converges onto `pion-packages/zip@v2`).
 REPO_A_WORK="$TMP_DIR/repo_a_work"
 REPO_A_GIT="$TMP_DIR/repo_a.git"
-mkdir -p "$REPO_A_WORK/packages/zip/src" "$REPO_A_WORK/packages/pixels/src"
+mkdir -p "$REPO_A_WORK/packages/zip/src" "$REPO_A_WORK/packages/pixels/src" "$REPO_A_WORK/vendor/zip/src"
 cat > "$REPO_A_WORK/packages/zip/pion.toml" <<'EOF'
 [package]
 name = "zip"
 version = "0.1.0"
 EOF
 cat > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
+pub struct ZipTok {
+  pub v : Int
+}
+pub fn mk_tok() -> ZipTok { ZipTok::{ v: 101 } }
 pub fn invar_deflate() -> Int { 101 }
+EOF
+cat > "$REPO_A_WORK/vendor/zip/pion.toml" <<'EOF'
+[package]
+name = "zip"
+version = "0.1.0"
+EOF
+cat > "$REPO_A_WORK/vendor/zip/src/lib.pion" <<'EOF'
+pub fn invar_deflate() -> Int { 999 }
+pub fn vendor_zip_id() -> Int { 999 }
 EOF
 cat > "$REPO_A_WORK/packages/pixels/pion.toml" <<'EOF'
 [package]
@@ -2711,6 +2724,7 @@ EOF
 cat > "$REPO_A_WORK/packages/pixels/src/lib.pion" <<'EOF'
 import "zip"
 pub fn decode_png() -> Int { zip::invar_deflate() }
+pub fn read_tok(t : zip::ZipTok) -> Int { t.v }
 EOF
 git -C "$REPO_A_WORK" init -q
 git -C "$REPO_A_WORK" config user.email "test@example.com"
@@ -2719,6 +2733,10 @@ git -C "$REPO_A_WORK" add .
 git -C "$REPO_A_WORK" commit -q -m "repoA v1"
 git -C "$REPO_A_WORK" tag invar-v1
 cat > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
+pub struct ZipTok {
+  pub v : Int
+}
+pub fn mk_tok() -> ZipTok { ZipTok::{ v: 102 } }
 pub fn invar_deflate() -> Int { 102 }
 EOF
 git -C "$REPO_A_WORK" commit -qam "repoA zip v2"
@@ -2894,6 +2912,191 @@ if [ "$BAD_SIB_RC" -eq 0 ] || ! printf '%s' "$BAD_SIB_OUT" | grep -q 'declared i
   echo "FAIL: broken sibling root pin error did not attribute declaring member! rc=$BAD_SIB_RC out=$BAD_SIB_OUT" >&2
   exit 1
 fi
-echo "21. Monorepo diamond same-repo root_pins (cold symlink CAS, cross-repo/local no-hijack, dual-mono converge, error attribution) + split-identity E_TYPE_MISMATCH fixit -> OK"
+
+# 21k. Same-repo URL spelling variance (`.git` suffix omitted via auto-.git & symlink,
+#      `file://localhost/.../`) MUST still converge diamond types onto one `canon_id`.
+REPO_A_NO_DOTGIT="$TMP_DIR/repo_a"
+WS_DOTGIT="$TMP_DIR/ws_dotgit_equiv"
+mkdir -p "$WS_DOTGIT/src"
+cat > "$WS_DOTGIT/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+pixels = { git = "file://$REPO_A_NO_DOTGIT", tag = "invar-v1", subdir = "packages/pixels" }
+zip = { git = "file://localhost$REPO_A_GIT/", tag = "invar-zip-v2", subdir = "packages/zip" }
+EOF
+cat > "$WS_DOTGIT/src/main.pion" <<'EOF'
+import "pixels"
+import "zip"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "dotgit=" + pixels::read_tok(zip::mk_tok()).to_string() + "," + pixels::decode_png().to_string())
+  0
+}
+EOF
+"$PIONC" check --json "$WS_DOTGIT" | grep -q '"ok":true'
+run_native_and_wasm "$WS_DOTGIT" "dotgit=102,102" "same_repo_dotgit_equiv"
+
+# 21l. Same-repo different `subdir` (`vendor/zip` vs `packages/zip`) MUST NOT hijack
+#      `packages/pixels -> ../zip`.
+WS_SUBDIR="$TMP_DIR/ws_same_repo_diff_subdir"
+mkdir -p "$WS_SUBDIR/src"
+cat > "$WS_SUBDIR/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
+zip = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "vendor/zip" }
+EOF
+cat > "$WS_SUBDIR/src/main.pion" <<'EOF'
+import "pixels"
+import "zip"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "sub=" + pixels::decode_png().to_string() + "," + zip::vendor_zip_id().to_string())
+  0
+}
+EOF
+"$PIONC" check --json "$WS_SUBDIR" | grep -q '"ok":true'
+run_native_and_wasm "$WS_SUBDIR" "sub=101,999" "same_repo_diff_subdir_no_hijack"
+
+# 21m. Synthetic non-git external cache path (`git_origin == None`): Tier-1 local member
+#      still takes precedence over Tier-2 git dep.
+SYNTH_EXT="$PION_CACHE_DIR/git/synth_ext_r1400"
+mkdir -p "$SYNTH_EXT/consumer/src" "$SYNTH_EXT/synth_dep/src"
+cat > "$SYNTH_EXT/synth_dep/pion.toml" <<'EOF'
+[package]
+name = "synth_dep"
+version = "0.1.0"
+EOF
+cat > "$SYNTH_EXT/synth_dep/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 1 }
+EOF
+cat > "$SYNTH_EXT/consumer/pion.toml" <<'EOF'
+[package]
+name = "synth_consumer"
+version = "0.1.0"
+
+[dependencies]
+synth_dep = { path = "../synth_dep" }
+EOF
+cat > "$SYNTH_EXT/consumer/src/lib.pion" <<'EOF'
+import "synth_dep"
+pub fn read_val() -> Int { synth_dep::num() }
+EOF
+WS_SYNTH="$TMP_DIR/ws_synth_tier1_gt_tier2"
+mkdir -p "$WS_SYNTH/packages/synth_dep/src" "$WS_SYNTH/packages/other/src" "$WS_SYNTH/packages/app/src"
+cat > "$WS_SYNTH/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/synth_dep", "packages/other", "packages/app"]
+EOF
+cat > "$WS_SYNTH/packages/synth_dep/pion.toml" <<'EOF'
+[package]
+name = "synth_dep"
+version = "0.1.0"
+EOF
+cat > "$WS_SYNTH/packages/synth_dep/src/lib.pion" <<'EOF'
+pub fn num() -> Int { 42 }
+EOF
+cat > "$WS_SYNTH/packages/other/pion.toml" <<EOF
+[package]
+name = "other"
+version = "0.1.0"
+
+[dependencies]
+synth_dep = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/zip" }
+EOF
+cat > "$WS_SYNTH/packages/other/src/lib.pion" <<'EOF'
+pub fn unused() -> Int { 0 }
+EOF
+cat > "$WS_SYNTH/packages/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+synth_consumer = { path = "$SYNTH_EXT/consumer" }
+EOF
+cat > "$WS_SYNTH/packages/app/src/main.pion" <<'EOF'
+import "synth_consumer"
+pub fn main(world : World) -> Int {
+  io_println(world, "synth=" + synth_consumer::read_val().to_string())
+  0
+}
+EOF
+run_native_and_wasm "$WS_SYNTH/packages/app" "synth=42" "synth_non_git_tier1_wins"
+
+# 21n. Standalone root broken pin cites `declared in root package` (not `.`), and
+#      git+path split E_TYPE_MISMATCH fixit advises switching consumed packages to path deps.
+WS_ROOT_ATTR="$TMP_DIR/ws_root_pkg_attr"
+mkdir -p "$WS_ROOT_ATTR/src"
+cat > "$WS_ROOT_ATTR/pion.toml" <<EOF
+[package]
+name = "standalone_app"
+version = "0.1.0"
+
+[dependencies]
+pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
+zip = { git = "file://$REPO_A_GIT", tag = "no-such-root-tag", subdir = "packages/zip" }
+EOF
+cat > "$WS_ROOT_ATTR/src/main.pion" <<'EOF'
+import "pixels"
+pub fn main() -> Int { pixels::decode_png() }
+EOF
+set +e
+ROOT_ATTR_OUT="$("$PIONC" check --json "$WS_ROOT_ATTR" 2>&1)"
+ROOT_ATTR_RC=$?
+set -e
+if [ "$ROOT_ATTR_RC" -eq 0 ] || ! printf '%s' "$ROOT_ATTR_OUT" | grep -q 'declared in root package'; then
+  echo "FAIL: standalone root broken pin error did not cite 'declared in root package'! rc=$ROOT_ATTR_RC out=$ROOT_ATTR_OUT" >&2
+  exit 1
+fi
+
+WS_LOCAL_SPLIT="$TMP_DIR/ws_local_vs_git_fixit"
+mkdir -p "$WS_LOCAL_SPLIT/zip/src" "$WS_LOCAL_SPLIT/app/src"
+cat > "$WS_LOCAL_SPLIT/pion.toml" <<'EOF'
+[workspace]
+members = ["zip", "app"]
+EOF
+cat > "$WS_LOCAL_SPLIT/zip/pion.toml" <<'EOF'
+[package]
+name = "zip"
+version = "0.1.0"
+EOF
+cat > "$WS_LOCAL_SPLIT/zip/src/lib.pion" <<'EOF'
+pub struct ZipTok {
+  pub v : Int
+}
+pub fn mk_tok() -> ZipTok { ZipTok::{ v: 55 } }
+EOF
+cat > "$WS_LOCAL_SPLIT/app/pion.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
+zip = { path = "../zip" }
+EOF
+cat > "$WS_LOCAL_SPLIT/app/src/main.pion" <<'EOF'
+import "pixels"
+import "zip"
+pub fn main() -> Int { pixels::read_tok(zip::mk_tok()) }
+EOF
+set +e
+LOCAL_SPLIT_OUT="$("$PIONC" check --json "$WS_LOCAL_SPLIT/app" 2>&1)"
+LOCAL_SPLIT_RC=$?
+set -e
+if [ "$LOCAL_SPLIT_RC" -eq 0 ] || \
+   ! printf '%s' "$LOCAL_SPLIT_OUT" | grep -q 'E_TYPE_MISMATCH' || \
+   ! printf '%s' "$LOCAL_SPLIT_OUT" | grep -q 'switch all consumed packages from that repo to local path dependencies'; then
+  echo "FAIL: git+path split E_TYPE_MISMATCH fixit missing local-dev guidance! rc=$LOCAL_SPLIT_RC out=$LOCAL_SPLIT_OUT" >&2
+  exit 1
+fi
+echo "21. Monorepo diamond same-repo+same-subdir root_pins (URL equivalence, subdir isolation, synthetic tier1>tier2, root package attribution, local-dev fixit) -> OK"
 
 echo "PASS: wave_j4b_pkg_alias"

@@ -411,6 +411,176 @@ pub fn pkg_normalize_git_url(url : String) -> String {
 }
 
 ///|
+fn pkg_ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_string(slice_str(s, i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn pkg_ends_with(s : String, suf : String) -> Bool {
+  let sl = s.length()
+  let sufl = suf.length()
+  if sl < sufl {
+    return false
+  }
+  let mut i = 0
+  while i < sufl {
+    if str_code_at(s, sl - sufl + i) != str_code_at(suf, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Trims trailing `/` and an optional `.git` (ASCII case-insensitive) suffix
+/// for repository-identity matching. Never alters `source_id` or CAS keys.
+pub fn pkg_strip_git_suffix(s : String) -> String {
+  let mut end = s.length()
+  while end > 1 && str_code_at(s, end - 1) == 47 {
+    end = end - 1
+  }
+  if end > 4 &&
+    str_code_at(s, end - 4) == 46 &&
+    (str_code_at(s, end - 3) == 103 || str_code_at(s, end - 3) == 71) &&
+    (str_code_at(s, end - 2) == 105 || str_code_at(s, end - 2) == 73) &&
+    (str_code_at(s, end - 1) == 116 || str_code_at(s, end - 1) == 84) &&
+    str_code_at(s, end - 5) != 47 {
+    end = end - 4
+    while end > 1 && str_code_at(s, end - 1) == 47 {
+      end = end - 1
+    }
+  }
+  slice_str(s, 0, end)
+}
+
+///|
+fn pkg_git_host_is_case_insensitive(host : String) -> Bool {
+  host == "github.com" ||
+  host == "gitlab.com" ||
+  host == "bitbucket.org" ||
+  host == "codeberg.org" ||
+  host == "gitee.com" ||
+  host == "dev.azure.com"
+}
+
+///|
+fn pkg_strip_userinfo(auth : String) -> String {
+  let mut at = -1
+  let mut i = 0
+  while i < auth.length() {
+    if str_code_at(auth, i) == 64 {
+      at = i
+    }
+    i = i + 1
+  }
+  if at >= 0 {
+    slice_str(auth, at + 1, auth.length())
+  } else {
+    auth
+  }
+}
+
+///|
+fn pkg_clean_git_net_path(raw_path : String, host_only : String) -> String {
+  let mut start = 0
+  let n = raw_path.length()
+  while start < n && str_code_at(raw_path, start) == 47 {
+    start = start + 1
+  }
+  let trimmed = pkg_strip_git_suffix(slice_str(raw_path, start, n))
+  if pkg_git_host_is_case_insensitive(host_only) {
+    pkg_ascii_lower(trimmed)
+  } else {
+    trimmed
+  }
+}
+
+///|
+/// Canonical repository-identity key for same-repository `root_pins` matching.
+/// Normalizes trailing `/`, optional `.git` suffix, scheme/SCP equivalence
+/// (`https://h/p`, `http://h/p`, `ssh://git@h/p`, `git@h:p`), lowercase host,
+/// default scheme ports, and case-insensitive paths on well-known Git forges.
+/// Distinct from `pkg_normalize_git_url` so `source_id` and CAS keys stay unchanged.
+pub fn pkg_git_repo_key(url : String) -> String {
+  let n = url.length()
+  let mut scheme_end = -1
+  let mut i = 0
+  while i + 2 < n {
+    if str_code_at(url, i) == 58 &&
+      str_code_at(url, i + 1) == 47 &&
+      str_code_at(url, i + 2) == 47 {
+      scheme_end = i
+      break
+    }
+    i = i + 1
+  }
+  if scheme_end > 0 {
+    let scheme = pkg_ascii_lower(slice_str(url, 0, scheme_end))
+    let rest = slice_str(url, scheme_end + 3, n)
+    if scheme == "file" {
+      let mut p = rest
+      if p.length() >= 10 &&
+        pkg_ascii_lower(slice_str(p, 0, 10)) == "localhost/" {
+        p = slice_str(p, 9, p.length())
+      }
+      return "file:" + pkg_strip_git_suffix(p)
+    }
+    let slash = toml_find_char(rest, 47, 0)
+    let raw_auth = if slash >= 0 { slice_str(rest, 0, slash) } else { rest }
+    let raw_path = if slash >= 0 { slice_str(rest, slash + 1, rest.length()) } else { "" }
+    let mut host_port = pkg_ascii_lower(pkg_strip_userinfo(raw_auth))
+    if (scheme == "https" || scheme == "git+https") && pkg_ends_with(host_port, ":443") {
+      host_port = slice_str(host_port, 0, host_port.length() - 4)
+    } else if scheme == "http" && pkg_ends_with(host_port, ":80") {
+      host_port = slice_str(host_port, 0, host_port.length() - 3)
+    } else if (scheme == "ssh" || scheme == "git+ssh") && pkg_ends_with(host_port, ":22") {
+      host_port = slice_str(host_port, 0, host_port.length() - 3)
+    } else if scheme == "git" && pkg_ends_with(host_port, ":9418") {
+      host_port = slice_str(host_port, 0, host_port.length() - 5)
+    }
+    let host_only = if host_port.length() > 0 && str_code_at(host_port, 0) == 91 {
+      let rbr = toml_find_char(host_port, 93, 0)
+      if rbr >= 0 { slice_str(host_port, 0, rbr + 1) } else { host_port }
+    } else {
+      let col = toml_find_char(host_port, 58, 0)
+      if col >= 0 { slice_str(host_port, 0, col) } else { host_port }
+    }
+    let clean_path = pkg_clean_git_net_path(raw_path, host_only)
+    return "net:" + host_port + "/" + clean_path
+  }
+  let is_win_drive = n >= 2 &&
+    ((str_code_at(url, 0) >= 65 && str_code_at(url, 0) <= 90) ||
+      (str_code_at(url, 0) >= 97 && str_code_at(url, 0) <= 122)) &&
+    str_code_at(url, 1) == 58
+  if n > 0 &&
+    !is_win_drive &&
+    str_code_at(url, 0) != 47 &&
+    str_code_at(url, 0) != 46 {
+    let colon = toml_find_char(url, 58, 0)
+    let slash = toml_find_char(url, 47, 0)
+    if colon > 0 && (slash < 0 || colon < slash) {
+      let host = pkg_ascii_lower(pkg_strip_userinfo(slice_str(url, 0, colon)))
+      let clean_path = pkg_clean_git_net_path(slice_str(url, colon + 1, n), host)
+      return "net:" + host + "/" + clean_path
+    }
+  }
+  "file:" + pkg_strip_git_suffix(url)
+}
+
+///|
 /// Normalizes a git `subdir` for canonical source identity (`""` or `"."` -> `""`).
 pub fn pkg_normalize_subdir(subdir : String) -> String {
   if subdir.length() == 0 {
