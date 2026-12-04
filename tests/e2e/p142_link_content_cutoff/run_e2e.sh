@@ -58,17 +58,41 @@ bin_key() {
   sed -n 's/.*\] bin=app [A-Z]* key=\([0-9a-f]*\).*/\1/p' "$TMP_DIR/$1.trace" | tail -n 1
 }
 
-# Compare two executables byte-for-byte. On Darwin, `ld` signs the MISS link
-# while a CAS HIT re-signs via `codesign --force --sign -`, producing different
-# `LC_CODE_SIGNATURE` blobs over identical Mach-O code/data; strip signatures
-# on temp copies before comparing.
+# Compare two executables. On Darwin, `ld` linker-signs the MISS output while a
+# CAS HIT re-signs via `codesign --force --sign -`, changing `LC_CODE_SIGNATURE`
+# and `__LINKEDIT` sizes/padding while leaving `LC_UUID` and every code/data
+# segment past the Mach-O load-command header byte-identical.
 same_bin() {
   if [ "$(uname -s)" = "Darwin" ]; then
-    cp "$TMP_DIR/$1/app" "$TMP_DIR/$1.unsigned"
-    cp "$TMP_DIR/$2/app" "$TMP_DIR/$2.unsigned"
-    codesign --remove-signature "$TMP_DIR/$1.unsigned" 2>/dev/null || true
-    codesign --remove-signature "$TMP_DIR/$2.unsigned" 2>/dev/null || true
-    cmp -s "$TMP_DIR/$1.unsigned" "$TMP_DIR/$2.unsigned"
+    python3 - "$TMP_DIR/$1/app" "$TMP_DIR/$2/app" <<'PY'
+import struct, sys
+
+def macho_sig(path):
+    data = open(path, "rb").read()
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        sys.exit(2)
+    hdr_end = 32 + sizeofcmds
+    off = 32
+    uuid = None
+    segs = []
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0x1B:  # LC_UUID
+            uuid = data[off + 8 : off + 24]
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            name = data[off + 8 : off + 24].split(b"\0", 1)[0]
+            fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
+            if name != b"__LINKEDIT":
+                start = max(fileoff, hdr_end) if fileoff < hdr_end else fileoff
+                segs.append((name, data[start : fileoff + filesize]))
+        off += cmdsize
+    if uuid is None or not segs:
+        sys.exit(2)
+    return (uuid, segs)
+
+sys.exit(0 if macho_sig(sys.argv[1]) == macho_sig(sys.argv[2]) else 1)
+PY
   else
     cmp -s "$TMP_DIR/$1/app" "$TMP_DIR/$2/app"
   fi
@@ -107,7 +131,17 @@ sed -i.bak 's/x > 3/x > 30/' "$SRC"
 build b5 MISS
 [ "$("$TMP_DIR/b5/app")" = "6" ] || fail "b5 output"
 
-# 5. One CAS entry per distinct executable (b1/b2 share one, b3/b4 another, b5).
-[ "$(ls -1 "$PION_CACHE_DIR/bin" | wc -l | tr -d ' ')" = "3" ] || fail "expected 3 bin entries"
+# 5. PION_CACHE_SALT must invalidate the content-keyed bin cache even when objects match.
+mkdir -p "$TMP_DIR/b6"
+PION_CACHE_SALT=alt "$PIONC" build --release -o "$TMP_DIR/b6/app" "$TMP_DIR/app" 2> "$TMP_DIR/b6.trace" || fail "build b6"
+grep -q "\] bin=app MISS key=" "$TMP_DIR/b6.trace" || {
+  cat "$TMP_DIR/b6.trace" >&2
+  fail "b6: expected bin MISS under PION_CACHE_SALT=alt"
+}
+[ "$(bin_key b5)" != "$(bin_key b6)" ] || fail "b6 under PION_CACHE_SALT=alt must get a distinct bin key"
+[ "$("$TMP_DIR/b6/app")" = "6" ] || fail "b6 output"
 
-echo "[PASS] p142 link-level content cutoff (comment/test-block reuse, shifted panic line and constant edits relink)"
+# 6. One CAS entry per distinct executable (b1/b2 share one, b3/b4 another, b5, b6 salted).
+[ "$(ls -1 "$PION_CACHE_DIR/bin" | wc -l | tr -d ' ')" = "4" ] || fail "expected 4 bin entries"
+
+echo "[PASS] p142 link-level content cutoff (comment/test-block reuse, shifted panic line, constant edit, and cache salt relink)"
