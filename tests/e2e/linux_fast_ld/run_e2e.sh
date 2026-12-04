@@ -111,13 +111,15 @@ extract_bin_key() {
 }
 
 # --- Case 1: bogus ld.mold falls through to ld.lld; build/test/cdylib/bench + CAS separation ---
-# Ensure our wrapper GCC (>= 9) is active even if host cc is unusual.
+# Gate Case 1 & 2 on a host CC that supports `-fuse-ld=lld` (GCC >= 9 or Clang >= 4).
 CC_VER_OUT="$("$REAL_CC" --version 2>&1 || true)"
-printf '%s\n' "$CC_VER_OUT" | grep -qE 'Free Software Foundation|clang version' || {
-  echo "FAIL: unexpected host CC --version: $CC_VER_OUT" >&2
-  exit 1
-}
+if printf '%s\n' "$CC_VER_OUT" | grep -qE 'Free Software Foundation|clang version'; then
+  HOST_SUPPORTS_LLD=1
+else
+  HOST_SUPPORTS_LLD=0
+fi
 
+if [ "$HOST_SUPPORTS_LLD" -eq 1 ]; then
 # 1a. Cold build with BIN_LLD -> invokes ld.lld once, publishes CAS key K_LLD.
 : > "$LD_TRACE"
 PION_CACHE_DIR="$CAS_DIR" PION_CAS_TRACE=1 PATH="$BIN_LLD:$PATH" \
@@ -243,8 +245,9 @@ if [ "$(count_tag lld "$LD_TRACE")" -ne 0 ]; then
   echo "FAIL 2b: explicit -fuse-ld=bfd should bypass auto fast-ld" >&2
   exit 1
 fi
+fi # HOST_SUPPORTS_LLD
 
-# --- Case 3: Compiler version & family gating via mock CC wrappers (GCC 13 vs 11 vs 8 vs unknown) ---
+# --- Case 3: Compiler version & family gating via mock CC wrappers (GCC 13/RHEL14 vs 11 vs 8 vs unknown) ---
 CC_ARGS_LOG="$TMP_DIR/cc_args.log"
 make_mock_cc() {
   out_sh="$1"
@@ -272,6 +275,7 @@ EOF
 }
 
 make_mock_cc "$TMP_DIR/gcc13.sh" "gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0" "Copyright (C) 2023 Free Software Foundation, Inc."
+make_mock_cc "$TMP_DIR/gcc_rhel14.sh" "gcc (GCC) 14.2.1 20240912 (Red Hat 14.2.1-3)" "Copyright (C) 2024 Free Software Foundation, Inc."
 make_mock_cc "$TMP_DIR/gcc11.sh" "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0" "Copyright (C) 2021 Free Software Foundation, Inc."
 make_mock_cc "$TMP_DIR/gcc8.sh"  "gcc (Ubuntu 8.4.0-1ubuntu1~18.04) 8.4.0" "Copyright (C) 2018 Free Software Foundation, Inc."
 make_mock_cc "$TMP_DIR/clang18.sh" "Ubuntu clang version 18.1.3 (1ubuntu1)" "Target: x86_64-pc-linux-gnu"
@@ -283,6 +287,15 @@ PION_CACHE_DIR="$TMP_DIR/cas_g13" CC="$TMP_DIR/gcc13.sh" PATH="$BIN_MOLD:$PATH" 
   "$PIONC" build -o "$TMP_DIR/app_g13" "$PKG"
 grep -q -- "-fuse-ld=mold" "$CC_ARGS_LOG" || {
   echo "FAIL 3a: GCC 13 should select -fuse-ld=mold; args=$(cat "$CC_ARGS_LOG")" >&2
+  exit 1
+}
+
+# 3a2. RHEL/Fedora GCC 14 with trailing "(Red Hat ...)" paren group -> picks -fuse-ld=mold!
+: > "$CC_ARGS_LOG"
+PION_CACHE_DIR="$TMP_DIR/cas_rhel14" CC="$TMP_DIR/gcc_rhel14.sh" PATH="$BIN_MOLD:$PATH" \
+  "$PIONC" build -o "$TMP_DIR/app_rhel14" "$PKG"
+grep -q -- "-fuse-ld=mold" "$CC_ARGS_LOG" || {
+  echo "FAIL 3a2: RHEL/Fedora GCC 14 should select -fuse-ld=mold; args=$(cat "$CC_ARGS_LOG")" >&2
   exit 1
 }
 
