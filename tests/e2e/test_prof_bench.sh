@@ -100,11 +100,15 @@ printf '%s' "$CPU_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["schema_version"] == 1, d
-assert d["cpu_stack_mode"] == "pc_only", d["cpu_stack_mode"]
+assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
 total_samples = sum(f["self_cpu_samples"] for f in d["top_functions"])
 assert total_samples >= 1, "expected cpu_samples >= 1, got %d" % (total_samples,)
+# Frame-pointer stacks: every sampled function is on its own stacks, so its
+# cumulative share covers its self share (never exact stacks: CI-stable).
 for f in d["top_functions"]:
-    assert f["cum_cpu_pct"] is None, "expected cum_cpu_pct null in pc_only mode, got %s" % (f,)
+    if f["self_cpu_samples"] > 0:
+        assert f["cum_cpu_pct"] is not None, "expected cum_cpu_pct in full mode, got %s" % (f,)
+        assert f["cum_cpu_pct"] + 1e-9 >= f["self_cpu_pct"], "cum < self: %s" % (f,)
 top_name = d["top_functions"][0]["name"] if d["top_functions"] else "none"
 print("OK cpu: stack_mode=%s samples=%d top=%s" % (d["cpu_stack_mode"], total_samples, top_name))
 '

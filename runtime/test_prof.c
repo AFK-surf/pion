@@ -27,11 +27,16 @@ int main(void) {
 
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ============================================================================
  * Helpers for parsing PIONPROF 1 files
  * ============================================================================ */
+
+static int k_cpu_frames_ok(const char *fr) {
+    return fr != NULL && fr[0] == '0' && fr[1] == 'x';
+}
 
 typedef struct {
     int saw_header;
@@ -48,6 +53,13 @@ typedef struct {
     uint64_t backing_inuse_bytes;
     uint64_t cpu_samples;
     uint64_t cpu_pc_lines;
+    int cpu_stack_full;
+    uint64_t dropped_cpu;
+    uint64_t stack_cpu_lines;
+    uint64_t stack_cpu_samples;
+    uint64_t stack_cpu_max_depth;
+    uint64_t stack_cpu_leaf_unknown; /* frames[0] not among the CPU_PC pcs */
+    uintptr_t cpu_pcs[4096];
     uint64_t stack_alloc_lines;
     uint64_t stack_rc_lines;
     uint64_t stack_backing_lines;
@@ -104,7 +116,11 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
         }
         if (strncmp(line, "META target=", 12) == 0) {
             out->saw_meta1 = 1;
-            assert(strstr(line, "cpu_stack_mode=pc_only") != NULL);
+            assert(strstr(line, "cpu_stack_mode=pc_only") != NULL ||
+                   strstr(line, "cpu_stack_mode=full") != NULL);
+            out->cpu_stack_full = strstr(line, "cpu_stack_mode=full") != NULL;
+            const char *dc = strstr(line, "dropped_cpu=");
+            if (dc) out->dropped_cpu = strtoull(dc + 12, NULL, 10);
             assert(strstr(line, "wall_us=") != NULL);
             assert(strstr(line, "cpu_us=") != NULL);
             assert(strstr(line, "peak_rss_kb=") != NULL);
@@ -169,6 +185,7 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             unsigned long long pc = 0, cnt = 0;
             assert(sscanf(line + 7, "0x%llx %llu", &pc, &cnt) == 2);
             assert(pc != 0 && cnt > 0);
+            if (out->cpu_pc_lines < 4096) out->cpu_pcs[out->cpu_pc_lines] = (uintptr_t)pc;
             out->cpu_pc_lines++;
             out->cpu_samples += (uint64_t)cnt;
         } else if (strncmp(line, "STACK ", 6) == 0) {
@@ -176,7 +193,28 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             unsigned tid = 0;
             unsigned long long cnt = 0, bytes = 0;
             assert(sscanf(line + 6, "%31s %u %llu %llu", kind, &tid, &cnt, &bytes) == 4);
-            if (strcmp(kind, "alloc") == 0) out->stack_alloc_lines++;
+            if (strcmp(kind, "cpu") == 0) {
+                /* frames: comma-separated hex list after the 4 numeric fields */
+                const char *fr = line + 6;
+                for (int k = 0; k < 4 && fr; k++) {
+                    fr = strchr(fr, ' ');
+                    if (fr) fr++;
+                }
+                if (k_cpu_frames_ok(fr)) {
+                    uint64_t depth = 1;
+                    for (const char *c = fr; *c; c++) depth += (*c == ',');
+                    if (depth > out->stack_cpu_max_depth) out->stack_cpu_max_depth = depth;
+                    uintptr_t leaf = (uintptr_t)strtoull(fr, NULL, 16);
+                    int known = 0;
+                    uint64_t npcs = out->cpu_pc_lines < 4096 ? out->cpu_pc_lines : 4096;
+                    for (uint64_t q = 0; q < npcs; q++) {
+                        if (out->cpu_pcs[q] == leaf) { known = 1; break; }
+                    }
+                    if (!known) out->stack_cpu_leaf_unknown++;
+                }
+                out->stack_cpu_lines++;
+                out->stack_cpu_samples += (uint64_t)cnt;
+            } else if (strcmp(kind, "alloc") == 0) out->stack_alloc_lines++;
             else if (strcmp(kind, "rc") == 0) out->stack_rc_lines++;
             else if (strcmp(kind, "backing") == 0) out->stack_backing_lines++;
             else if (strcmp(kind, "inuse") == 0) {
@@ -365,7 +403,33 @@ static int cmp_i32(const void *a, const void *b) {
     return (va > vb) - (va < vb);
 }
 
+/* A framed hot loop for the frame-pointer stack check: it calls through a
+ * volatile function pointer, so it is never a frameless leaf, and it runs for
+ * 60 ms of process CPU time, so SIGPROF samples land in it whatever the load. */
+static volatile uint64_t g_spin_sink = 0;
+static void spin_tick(uint64_t x) { g_spin_sink = x; }
+static void (*volatile g_spin_tick)(uint64_t) = spin_tick;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint64_t spin_framed_cpu(uint64_t cpu_us) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    uint64_t t0 = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+    uint64_t acc = 1;
+    for (;;) {
+        for (int i = 0; i < 4096; i++) acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        g_spin_tick(acc);
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+        uint64_t t = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+        if (t - t0 >= cpu_us) break;
+    }
+    return acc;
+}
+
 static int run_sub_cpu(void) {
+    (void)spin_framed_cpu(60000ULL);
     const size_t N = 16384;
     int *buf1 = (int *)malloc(N * sizeof(int));
     int *buf2 = (int *)malloc(N * sizeof(int));
@@ -557,9 +621,18 @@ int main(int argc, char **argv) {
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     assert(p.cpu_pc_lines >= 1 && p.cpu_samples >= 1);
+    /* Frame-pointer call stacks: every sample is in exactly one CPU stack whose
+     * leaf is its PC (CPU_PC lines precede STACK lines), and the sampled loop
+     * (run_sub_cpu, called from main) yields stacks deeper than the leaf. */
+    assert(p.cpu_stack_full);
+    if (p.dropped_cpu == 0) assert(p.stack_cpu_samples == p.cpu_samples);
+    assert(p.stack_cpu_lines >= 1);
+    if (p.cpu_pc_lines <= 4096) assert(p.stack_cpu_leaf_unknown == 0);
+    assert(p.stack_cpu_max_depth >= 2);
     unlink(path);
-    printf("[3/6] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64 "): PASS\n",
-           p.cpu_samples, p.cpu_pc_lines);
+    printf("[3/6] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
+           ", stacks=%" PRIu64 ", max_depth=%" PRIu64 "): PASS\n",
+           p.cpu_samples, p.cpu_pc_lines, p.stack_cpu_lines, p.stack_cpu_max_depth);
 
     /* 4. Window control (pause/resume/reset) */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t4_%ld.raw", (long)getpid());

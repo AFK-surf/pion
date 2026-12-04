@@ -415,3 +415,63 @@ test "profile: backing_top_sites attribution, top-5 sorting, text summary, and l
   assert_eq(legacy_rep.schema_version, 1)
   assert_eq(legacy_rep.backing_top_sites.length(), 0)
 }
+
+///|
+fn prof_test_cum(rep : ProfReport, raw_sym : String) -> Option[Double] {
+  let mut i = 0
+  while i < rep.top_functions.length() {
+    if rep.top_functions[i].raw_sym == raw_sym {
+      return rep.top_functions[i].cum_cpu_pct
+    }
+    i = i + 1
+  }
+  abort("missing top function " + raw_sym)
+  None
+}
+
+///|
+test "profile: native frame-pointer CPU stacks give cum_cpu_pct (once per stack)" {
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=arm64_apple modes=1 build_modes=7 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=200000 cpu_us=190000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|CPU_PC sym:pion_fn_helper 60
+  #|CPU_PC sym:pion_fn_walk 30
+  #|CPU_PC sym:pion_fn_main 10
+  #|STACK cpu 0 40 0 sym:pion_fn_helper,sym:pion_fn_build_doc,sym:pion_fn_main
+  #|STACK cpu 0 20 0 sym:pion_fn_helper,sym:pion_fn_render,sym:pion_fn_main
+  #|STACK cpu 0 30 0 sym:pion_fn_walk,sym:pion_fn_walk,sym:pion_fn_walk,sym:pion_fn_main
+  #|STACK cpu 0 10 0 sym:pion_fn_main
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_raw failed: " + e)
+      return ()
+    }
+  }
+  let sidecar : Map[String, ProfSidecarSym] = Map([])
+  let rep = prof_build_report(raw, None, sidecar, None)
+  assert_eq(rep.cpu_stack_mode, "full")
+  assert_eq(rep.total_cpu_samples, 100L)
+  assert_eq(prof_test_cum(rep, "pion_fn_main"), Some(100.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_helper"), Some(60.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_build_doc"), Some(40.0))
+  assert_eq(prof_test_cum(rep, "pion_fn_render"), Some(20.0))
+  // recursion counted once per stack, not per frame
+  assert_eq(prof_test_cum(rep, "pion_fn_walk"), Some(30.0))
+  let js = prof_report_to_json(rep, 20, "cum")
+  match t_str_find(js, "\"cum_cpu_pct\":null") {
+    Some(_) => abort("full stacks must not report cum_cpu_pct:null")
+    None => ()
+  }
+  // The same stacks under pc_only (stack table overflowed) report no cum.
+  let pc_only = match prof_parse_raw(raw_txt.replace("cpu_stack_mode=full", "cpu_stack_mode=pc_only")) {
+    Ok(r) => r
+    Err(e) => {
+      abort("prof_parse_raw failed: " + e)
+      return ()
+    }
+  }
+  let rep2 = prof_build_report(pc_only, None, sidecar, None)
+  assert_eq(prof_test_cum(rep2, "pion_fn_main"), None)
+}
