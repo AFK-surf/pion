@@ -6304,7 +6304,7 @@ PION_GRP(simd) static PION_NOINLINE int pion_x86_avx2_probe(void) {
     return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2) != 0;
 }
 
-static inline int pion_x86_has_avx2(void) {
+PION_GRP(simd) static inline int pion_x86_has_avx2(void) {
     static _Atomic int cached = -1; /* idempotent probe: relaxed is enough */
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (__builtin_expect(v < 0, 0)) {
