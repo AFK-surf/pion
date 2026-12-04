@@ -223,7 +223,10 @@ case "$UNAME_S:$UNAME_M" in
     # TLS reads to %fs:offset at link time with zero register clobbers; --emit-cdylib
     # shared libraries require glibc >= 2.39 (or musl) if dlopen exhausts static TLS
     # surplus (glibc BZ#31372 fixed in 2.39 / Ubuntu 24.04+).
-    RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1 -mtls-dialect=gnu2"
+    # -fcf-protection=none drops the endbr64 that Ubuntu's GCC adds to every
+    # function (~1 KB): QBE objects carry no IBT/SHSTK GNU property, so a linked
+    # Pion executable never runs with CET enabled and the markers are dead bytes.
+    RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1 -mtls-dialect=gnu2 -fcf-protection=none"
     STRIP_MODE="elf"
     ;;
   Linux:*)
