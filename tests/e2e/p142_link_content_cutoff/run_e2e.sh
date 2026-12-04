@@ -44,9 +44,12 @@ fail() {
   exit 1
 }
 
-# build <out> <expected bin trace word: MISS | HIT>
+# build <slot> <expected bin trace word: MISS | HIT>
+# Use a fixed basename (`app`) under per-slot dirs so macOS ad-hoc codesign
+# embeds the same CodeDirectory identifier and `cmp -s` stays bit-for-bit exact.
 build() {
-  "$PIONC" build --release -o "$TMP_DIR/$1" "$TMP_DIR/app" 2> "$TMP_DIR/$1.trace" || fail "build $1"
+  mkdir -p "$TMP_DIR/$1"
+  "$PIONC" build --release -o "$TMP_DIR/$1/app" "$TMP_DIR/app" 2> "$TMP_DIR/$1.trace" || fail "build $1"
   grep -q "\] bin=app $2 key=" "$TMP_DIR/$1.trace" || {
     cat "$TMP_DIR/$1.trace" >&2
     fail "$1: expected bin $2"
@@ -54,7 +57,7 @@ build() {
 }
 
 panic_line() {
-  "$TMP_DIR/$1" > /dev/null 2> "$TMP_DIR/$1.err" && fail "$1 should panic"
+  "$TMP_DIR/$1/app" > /dev/null 2> "$TMP_DIR/$1.err" && fail "$1 should panic"
   sed -n 's/^pion panic at app\/src\/main.pion:\([0-9]*\): too big$/\1/p' "$TMP_DIR/$1.err"
 }
 
@@ -64,7 +67,7 @@ build b1 MISS
 # 1. A trailing comment changes the source but no object byte.
 printf '// trailing comment\n' >> "$SRC"
 build b2 HIT
-cmp -s "$TMP_DIR/b1" "$TMP_DIR/b2" || fail "b2 must be the cached b1"
+cmp -s "$TMP_DIR/b1/app" "$TMP_DIR/b2/app" || fail "b2 must be the cached b1"
 
 # 2. A leading comment shifts the panic line baked into the SSA: never reuse.
 sed -i.bak '1i\
@@ -75,12 +78,12 @@ build b3 MISS
 # 3. A test block is stripped from release builds: same objects as b3.
 printf 'test "t" {\n  debug_assert(check(1) == 1, "c")\n}\n' >> "$SRC"
 build b4 HIT
-cmp -s "$TMP_DIR/b3" "$TMP_DIR/b4" || fail "b4 must be the cached b3"
+cmp -s "$TMP_DIR/b3/app" "$TMP_DIR/b4/app" || fail "b4 must be the cached b3"
 
 # 4. A constant change reaches codegen: relink with the new behaviour.
 sed -i.bak 's/x > 3/x > 30/' "$SRC"
 build b5 MISS
-[ "$("$TMP_DIR/b5")" = "6" ] || fail "b5 output"
+[ "$("$TMP_DIR/b5/app")" = "6" ] || fail "b5 output"
 
 # 5. One CAS entry per distinct executable (b1/b2 share one, b3/b4 another, b5).
 [ "$(ls -1 "$PION_CACHE_DIR/bin" | wc -l | tr -d ' ')" = "3" ] || fail "expected 3 bin entries"
