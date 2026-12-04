@@ -1130,3 +1130,222 @@ test "stage_a_ffi: unshadowable mbt_compat wrappers, normalized scalar signature
   }
   assert_true(saw_val_l12, "keyword-renamed fn val collision must report original val_cfg.mbt:12:1")
 }
+
+test "stage_a: per-file counter isolation prevents cross-file diff cascade (Patrol Round 1422)" {
+  let opts = TranspileOptions::{
+    target: "native",
+    mode: "publish",
+    with_tests: true,
+    src_prefix: "",
+    moon_pkg_content: "",
+    ffi_shim_prefix: "",
+    header: default_header_meta("native"),
+  }
+  let b_src =
+  "pub struct Pal { bg : Int; fg : Int }\n" +
+  "pub trait SinkB { put(Self, Self) -> Int }\n" +
+  "fn side_b(v : Int) -> Int { v + 1 }\n" +
+  "pub fn update_b(p : Pal) -> Pal { { ..p, fg: side_b(1), bg: side_b(2) } }\n" +
+  "pub fn opt_b(x? : Int = 1) -> Int { x + 1 }\n" +
+  "pub fn rec_b(n : Int) -> Int {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { 0 } else { go(k - 1) + 1 } }\n" +
+  "  go(n)\n" +
+  "}\n" +
+  "pub fn shadow_b() -> Int {\n" +
+  "  let val_ : Int = 1\n" +
+  "  fn val_(x : Int) -> Int { x + 1 }\n" +
+  "  val_(val_)\n" +
+  "}\n" +
+  "pub fn[T : SinkB] call_ufcs_b(s : T, x : T) -> Int { SinkB::put(s, x) }\n" +
+  "fn init {\n" +
+  "  let p0 = Pal::{ bg: 1, fg: 2 }\n" +
+  "  let _ = { ..p0, fg: 3 }\n" +
+  "}\n"
+  let b_wb_src =
+  "test \"same\" {\n" +
+  "  fn helper(k : Int) -> Int { if k <= 0 { 0 } else { helper(k - 1) } }\n" +
+  "  let _ = helper(1)\n" +
+  "}\n"
+  let a_v1 =
+  "pub fn base_a(p : Pal) -> Pal { p }\n"
+  let a_v2 =
+  "trait SinkA { emit(Self, Self) -> Int }\n" +
+  "fn side_a(v : Int) -> Int { v + 1 }\n" +
+  "pub fn base_a(p : Pal) -> Pal {\n" +
+  "  let p1 = { ..p, fg: side_a(1), bg: side_a(2) }\n" +
+  "  let p2 = { ..p1, fg: side_a(3), bg: side_a(4) }\n" +
+  "  let p3 = { ..p2, fg: side_a(5), bg: side_a(6) }\n" +
+  "  p3\n" +
+  "}\n" +
+  "fn opt_a(y? : Int = 2) -> Int { y + 2 }\n" +
+  "fn rec_a(n : Int) -> Int {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { 0 } else { go(k - 1) + 1 } }\n" +
+  "  go(n)\n" +
+  "}\n" +
+  "fn shadow_a() -> Int {\n" +
+  "  let val_ : Int = 1\n" +
+  "  fn val_(x : Int) -> Int { x + 2 }\n" +
+  "  val_(val_)\n" +
+  "}\n" +
+  "fn[T : SinkA] call_ufcs_a(s : T, x : T) -> Int { SinkA::emit(s, x) }\n" +
+  "fn init {\n" +
+  "  let q0 = Pal::{ bg: 4, fg: 5 }\n" +
+  "  let _ = { ..q0, fg: side_a(6), bg: side_a(7) }\n" +
+  "}\n"
+  let a_wb_v2 =
+  "test \"same\" {\n" +
+  "  fn helper(k : Int) -> Int { if k <= 0 { 0 } else { helper(k - 1) } }\n" +
+  "  let _ = helper(2)\n" +
+  "}\n"
+
+  let r1 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: a_v1, is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: b_src, is_test: false },
+      SourceFile::{ rel_path: "b_wbtest.mbt", content: b_wb_src, is_test: true },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  let r2 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: a_v2, is_test: false },
+      SourceFile::{ rel_path: "a_wbtest.mbt", content: a_wb_v2, is_test: true },
+      SourceFile::{ rel_path: "b.mbt", content: b_src, is_test: false },
+      SourceFile::{ rel_path: "b_wbtest.mbt", content: b_wb_src, is_test: true },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  if r1.blockers != 0 {
+    let mut msg = "r1 blockers=" + r1.blockers.to_string() + ":"
+    for d in r1.diagnostics { msg = msg + " [" + d.code + "@" + d.file + ":" + d.line.to_string() + " " + d.message + "]" }
+    assert_true(false, msg)
+  }
+  if r2.blockers != 0 {
+    let mut msg = "r2 blockers=" + r2.blockers.to_string() + ":"
+    for d in r2.diagnostics { msg = msg + " [" + d.code + "@" + d.file + ":" + d.line.to_string() + " " + d.message + "]" }
+    assert_true(false, msg)
+  }
+  let mut b1 = ""
+  let mut b2 = ""
+  let mut bwb1 = ""
+  let mut bwb2 = ""
+  let mut awb2 = ""
+  for f in r1.files {
+    if f.rel_path == "b.pion" { b1 = f.content }
+    if f.rel_path == "b_wbtest_test.pion" { bwb1 = f.content }
+  }
+  for f in r2.files {
+    if f.rel_path == "b.pion" { b2 = f.content }
+    if f.rel_path == "b_wbtest_test.pion" { bwb2 = f.content }
+    if f.rel_path == "a_wbtest_test.pion" { awb2 = f.content }
+  }
+  assert_true(b1.length() > 0 && bwb1.length() > 0, "b.pion and b_wbtest_test.pion must be generated")
+  assert_true(b1 == b2, "editing a.mbt must leave b.pion byte-for-byte identical")
+  assert_true(bwb1 == bwb2, "adding a_wbtest.mbt must leave b_wbtest_test.pion byte-for-byte identical")
+  assert_true(str_has(b2, "__mbt_su_b_1"), "b.pion local struct-update temp starts at 1 per file")
+  assert_true(str_has(b2, "__mbt_ufcs_SinkB_put"), "UFCS forwarder uses deterministic Trait_method name")
+  assert_true(
+    str_has(awb2, "fn __mbt_local_a_wbtest_mbt_") && str_has(bwb2, "fn __mbt_local_b_wbtest_mbt_"),
+    "test-block lifted recursive local fns are file_id-namespaced to prevent cross-file collisions",
+  )
+
+  // Cross-file user identifier collision avoidance still holds when a.mbt defines `__mbt_su_b_1`.
+  let r_col = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: "pub fn __mbt_su_b_1() -> Int { 7 }\n", is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: "pub struct Pal { bg : Int; fg : Int }\nfn side_b(v : Int) -> Int { v + 1 }\npub fn update_b(p : Pal) -> Pal { { ..p, fg: side_b(1), bg: side_b(2) } }\n", is_test: false },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  assert_eq(r_col.blockers, 0)
+  let mut b_col = ""
+  for f in r_col.files {
+    if f.rel_path == "b.pion" { b_col = f.content }
+  }
+  assert_true(!str_has(b_col, "let __mbt_su_b_1"), "fresh_temp must still avoid user ident __mbt_su_b_1 from another file")
+  assert_true(str_has(b_col, "let __mbt_su_b_2"), "fresh_temp advances past package-wide user ident collision")
+
+  // `impl Trait for T with m` keeps cur_enclosing_fn == "top": must namespace lifted local fns by file_id
+  let impl_b =
+  "pub trait TrImpl { run(Self, Int) -> Int }\n" +
+  "pub struct BImpl { v : Int }\n" +
+  "pub impl TrImpl for BImpl with run(self, n) {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { self.v } else { go(k - 1) + 1 } }\n" +
+  "  go(n)\n" +
+  "}\n"
+  let impl_a_v1 =
+  "pub struct AImpl { v : Int }\n" +
+  "pub impl TrImpl for AImpl with run(self, n) { self.v + n }\n"
+  let impl_a_v2 =
+  "pub struct AImpl { v : Int }\n" +
+  "pub impl TrImpl for AImpl with run(self, n) {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { self.v } else { go(k - 1) + 2 } }\n" +
+  "  go(n)\n" +
+  "}\n"
+  let ri1 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: impl_a_v1, is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: impl_b, is_test: false },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  let ri2 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: impl_a_v2, is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: impl_b, is_test: false },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  assert_eq(ri1.blockers, 0)
+  assert_eq(ri2.blockers, 0)
+  let mut ib1 = ""
+  let mut ib2 = ""
+  let mut ia2 = ""
+  for f in ri1.files {
+    if f.rel_path == "b.pion" { ib1 = f.content }
+  }
+  for f in ri2.files {
+    if f.rel_path == "b.pion" { ib2 = f.content }
+    if f.rel_path == "a.pion" { ia2 = f.content }
+  }
+  assert_true(ib1 == ib2, "adding recursive local fn in a.mbt impl-with must leave b.pion byte-identical")
+  assert_true(
+    str_has(ia2, "fn __mbt_local_a_mbt_top_go_1") && str_has(ib2, "fn __mbt_local_b_mbt_top_go_1"),
+    "impl-with lifted local fns must be file_id-namespaced",
+  )
+}

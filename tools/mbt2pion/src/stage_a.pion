@@ -931,6 +931,7 @@ pub struct StageAContext {
   match_scrut_var : Array[String]
   active_generics : Map[String, Bool]
   used_idents : Map[String, Bool]
+  file_used_temps : Map[String, Bool]
   synth_sp_temps : Map[String, Bool]
   ffi_symbols : Array[FfiSymbolMapping]
   orig_extern_c_locs : Map[String, (Int, Int)]
@@ -939,6 +940,7 @@ pub struct StageAContext {
   mut cur_src : String
   mut cur_src_line_starts : Array[Int]
   mut cur_out_rel : String
+  mut cur_file_id : String
   mut cur_lowering_init : Bool
   mut cur_in_test_block : Bool
   mut cur_fn_is_raising : Bool
@@ -955,7 +957,6 @@ pub struct StageAContext {
   mut temp_counter : Int
   mut val_site_seq : Int
   mut init_order_seq : Int
-  mut ufcs_seq : Int
   orig_labeled_loop_locs : Map[String, Array[(Int, Int)]]
   orig_labeled_loop_cursor : Map[String, Int]
   symtab_pion_owners : Map[String, String]
@@ -1048,6 +1049,7 @@ pub fn stage_a_context_new(
     match_scrut_var: [],
     active_generics: Map(),
     used_idents: Map(),
+    file_used_temps: Map(),
     synth_sp_temps: Map(),
     ffi_symbols: [],
     orig_extern_c_locs: Map(),
@@ -1056,6 +1058,7 @@ pub fn stage_a_context_new(
     cur_src: "",
     cur_src_line_starts: [],
     cur_out_rel: "",
+    cur_file_id: "",
     cur_lowering_init: false,
     cur_in_test_block: false,
     cur_fn_is_raising: false,
@@ -1072,7 +1075,6 @@ pub fn stage_a_context_new(
     temp_counter: 0,
     val_site_seq: 0,
     init_order_seq: 0,
-    ufcs_seq: 0,
     orig_labeled_loop_locs: Map(),
     orig_labeled_loop_cursor: Map(),
     symtab_pion_owners: pion_owners,
@@ -2727,8 +2729,8 @@ fn fresh_temp(ctx : StageAContext, prefix : String) -> String {
   while true {
     ctx.temp_counter = ctx.temp_counter + 1
     let cand = "__mbt_" + prefix + "_" + ctx.temp_counter.to_string()
-    if !ctx.used_idents.contains(cand) {
-      ctx.used_idents[cand] = true
+    if !ctx.used_idents.contains(cand) && !ctx.file_used_temps.contains(cand) {
+      ctx.file_used_temps[cand] = true
       return cand
     }
   }
@@ -8104,10 +8106,11 @@ fn lower_stmts_range_body_ex(
             let base_lfn = "__mbt_lfn_" + ctx.lift_counter.to_string() + "_" + g.name
             let mut lfn_cand = base_lfn
             let mut lfn_sfx = 1
-            while all_occ_lfn.contains(lfn_cand) || ctx.raw_file_idents.contains(lfn_cand) {
+            while all_occ_lfn.contains(lfn_cand) || ctx.raw_file_idents.contains(lfn_cand) || ctx.file_used_temps.contains(lfn_cand) {
               lfn_cand = base_lfn + "_" + lfn_sfx.to_string()
               lfn_sfx = lfn_sfx + 1
             }
+            ctx.file_used_temps[lfn_cand] = true
             lfn_cand
           } else {
             g.name
@@ -8148,7 +8151,18 @@ fn lower_stmts_range_body_ex(
         let enc_clean = sanitize_file_id(ctx.cur_enclosing_fn)
         ctx.lift_counter = ctx.lift_counter + 1
         let lift_id = ctx.lift_counter.to_string()
-        let lname = "__mbt_local_" + enc_clean + "_" + g.name + "_" + lift_id
+        let base_lname = if ctx.cur_in_test_block || ctx.cur_lowering_init || enc_clean.length() == 0 || enc_clean == "top" {
+          "__mbt_local_" + ctx.cur_file_id + "_" + enc_clean + "_" + g.name + "_" + lift_id
+        } else {
+          "__mbt_local_" + enc_clean + "_" + g.name + "_" + lift_id
+        }
+        let mut lname = base_lname
+        let mut lsfx = 1
+        while ctx.used_idents.contains(lname) || ctx.symtab_pion_owners.contains(lname) || ctx.raw_file_idents.contains(lname) {
+          lname = base_lname + "_" + lsfx.to_string()
+          lsfx = lsfx + 1
+        }
+        ctx.used_idents[lname] = true
         let mut can_lift = true
         let env_params : Array[String] = []
         let env_args : Array[String] = []
@@ -15332,11 +15346,12 @@ fn lower_one_token_or_form(
           let fwd_name = match ctx.ufcs_forwarders.get(fwd_key) {
             Some(existing) => existing
             None => {
-              let mut cand = "__mbt_ufcs_" + ctx.ufcs_seq.to_string()
-              ctx.ufcs_seq = ctx.ufcs_seq + 1
+              let base_ufcs = "__mbt_ufcs_" + sanitize_file_id(t.raw) + "_" + sanitize_file_id(mname)
+              let mut cand = base_ufcs
+              let mut usfx = 1
               while ufcs_name_collides(ctx, cand) {
-                cand = "__mbt_ufcs_" + ctx.ufcs_seq.to_string()
-                ctx.ufcs_seq = ctx.ufcs_seq + 1
+                cand = base_ufcs + "_" + usfx.to_string()
+                usfx = usfx + 1
               }
               ctx.used_idents[cand] = true
               ctx.ufcs_forwarders[fwd_key] = cand
@@ -25123,6 +25138,10 @@ pub fn lower_file_stage_a_tokens(
   let mut i = 0
   let mut init_seq_in_file = 0
   let file_id = sanitize_file_id(sf.rel_path)
+  ctx.cur_file_id = file_id
+  ctx.temp_counter = 0
+  ctx.lift_counter = 0
+  ctx.file_used_temps.clear()
   let out_rel = if sf.rel_path.ends_with("_wbtest.mbt") {
     sf.rel_path.slice(0, sf.rel_path.length() - 11) + "_wbtest_test.pion"
   } else if sf.rel_path.ends_with(".mbt") {
