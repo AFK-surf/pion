@@ -822,6 +822,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them).
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
+  - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, or non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure.
 
 ### 5.4 `pionc doc [--json] <path>`
 - `{"packages":[{"name":"json","items":[{"kind":"struct|enum|trait|impl|extern_fn|fn|const","name":"...","sig":"...","file":"...","line":3}]}]}` — one entry per package (workspace: dependencies first); `impl` items are always listed, everything else only when `pub`.

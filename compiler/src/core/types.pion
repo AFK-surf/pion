@@ -28361,6 +28361,7 @@ fn check_expr_inner(
         _ => []
       }
       let ptys : Array[Ty] = []
+          tc_check_dup_params(tc, params, "closure", "", "")
           let mut i = 0
           while i < params.length() {
             let pty = match params[i].ty {
@@ -29106,6 +29107,301 @@ fn check_package_with_imports_mapped_plan(
 }
 
 ///|
+fn tc_dup_ctx_label(kind : String, owner : String, name : String) -> String {
+  if owner.length() == 0 && name.length() == 0 {
+    kind
+  } else if owner.length() == 0 {
+    kind + " `" + name + "`"
+  } else if kind == "impl_method" {
+    "method `" + name + "` in `impl " + owner + "`"
+  } else {
+    kind + " `" + owner + "::" + name + "`"
+  }
+}
+
+///|
+/// Reject duplicate non-wildcard (`_`) parameter names in functions, methods,
+/// extern functions, trait/impl methods, and closures (`E_DUP_DEF`).
+/// Strictly zero-allocation on valid declarations with <= 16 parameters
+/// (label formatting runs only when a duplicate is found) and O(N) Map above 16.
+fn tc_check_dup_params(
+  tc : TypeChecker,
+  params : Array[Param],
+  kind : String,
+  owner : String,
+  item_name : String,
+) -> Unit {
+  let n = params.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let name = params[i].name
+      if name != "_" {
+        let mut j = 0
+        while j < i {
+          if params[j].name == name {
+            let ctx_label = tc_dup_ctx_label(kind, owner, item_name)
+            tc_err(
+              tc,
+              params[i].span,
+              "E_DUP_DEF",
+              "duplicate parameter `" + name + "` in " + ctx_label,
+              "unique parameter name",
+              name,
+              "rename or remove the duplicate parameter `" + name + "`",
+            )
+            break
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let name = params[i].name
+    if name != "_" {
+      if seen.contains(name) {
+        let ctx_label = tc_dup_ctx_label(kind, owner, item_name)
+        tc_err(
+          tc,
+          params[i].span,
+          "E_DUP_DEF",
+          "duplicate parameter `" + name + "` in " + ctx_label,
+          "unique parameter name",
+          name,
+          "rename or remove the duplicate parameter `" + name + "`",
+        )
+      } else {
+        seen.set(name, true)
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Reject duplicate type parameter names in generic structs, enums, functions,
+/// and methods (`E_DUP_DEF`). Zero-allocation on valid <= 16 type params.
+fn tc_check_dup_type_params(
+  tc : TypeChecker,
+  tparams : Array[String],
+  sp : Span,
+  kind : String,
+  owner : String,
+  item_name : String,
+) -> Unit {
+  let n = tparams.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let name = tparams[i]
+      let mut j = 0
+      while j < i {
+        if tparams[j] == name {
+          let ctx_label = tc_dup_ctx_label(kind, owner, item_name)
+          tc_err(
+            tc,
+            sp,
+            "E_DUP_DEF",
+            "duplicate type parameter `" + name + "` in " + ctx_label,
+            "unique type parameter name",
+            name,
+            "rename or remove the duplicate type parameter `" + name + "`",
+          )
+          break
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let name = tparams[i]
+    if seen.contains(name) {
+      let ctx_label = tc_dup_ctx_label(kind, owner, item_name)
+      tc_err(
+        tc,
+        sp,
+        "E_DUP_DEF",
+        "duplicate type parameter `" + name + "` in " + ctx_label,
+        "unique type parameter name",
+        name,
+        "rename or remove the duplicate type parameter `" + name + "`",
+      )
+    } else {
+      seen.set(name, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn tc_check_dup_struct_fields(tc : TypeChecker, sd : StructDecl) -> Unit {
+  let n = sd.fields.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let fld = sd.fields[i]
+      let mut j = 0
+      while j < i {
+        if sd.fields[j].name == fld.name {
+          tc_err(
+            tc,
+            fld.span,
+            "E_DUP_DEF",
+            "duplicate field `" + fld.name + "` in struct `" + sd.name + "`",
+            "unique field name",
+            fld.name,
+            "rename or remove the duplicate field `" + fld.name + "`",
+          )
+          break
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let fld = sd.fields[i]
+    if seen.contains(fld.name) {
+      tc_err(
+        tc,
+        fld.span,
+        "E_DUP_DEF",
+        "duplicate field `" + fld.name + "` in struct `" + sd.name + "`",
+        "unique field name",
+        fld.name,
+        "rename or remove the duplicate field `" + fld.name + "`",
+      )
+    } else {
+      seen.set(fld.name, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn tc_check_dup_enum_variants(tc : TypeChecker, ed : EnumDecl) -> Unit {
+  let n = ed.variants.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let v = ed.variants[i]
+      let mut j = 0
+      while j < i {
+        if ed.variants[j].name == v.name {
+          tc_err(
+            tc,
+            v.span,
+            "E_DUP_DEF",
+            "duplicate variant `" + v.name + "` in enum `" + ed.name + "`",
+            "unique variant name",
+            v.name,
+            "rename or remove the duplicate variant `" + v.name + "`",
+          )
+          break
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let v = ed.variants[i]
+    if seen.contains(v.name) {
+      tc_err(
+        tc,
+        v.span,
+        "E_DUP_DEF",
+        "duplicate variant `" + v.name + "` in enum `" + ed.name + "`",
+        "unique variant name",
+        v.name,
+        "rename or remove the duplicate variant `" + v.name + "`",
+      )
+    } else {
+      seen.set(v.name, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn tc_check_dup_trait_methods(tc : TypeChecker, td : TraitDecl) -> Unit {
+  let n = td.methods.length()
+  if n < 2 {
+    return ()
+  }
+  if n <= 16 {
+    let mut i = 1
+    while i < n {
+      let tm = td.methods[i]
+      let mut j = 0
+      while j < i {
+        if td.methods[j].name == tm.name {
+          tc_err(
+            tc,
+            tm.span,
+            "E_DUP_DEF",
+            "duplicate method `" + tm.name + "` in trait `" + td.name + "`",
+            "unique method name",
+            tm.name,
+            "rename or remove the duplicate method `" + tm.name + "`",
+          )
+          break
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return ()
+  }
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let tm = td.methods[i]
+    if seen.contains(tm.name) {
+      tc_err(
+        tc,
+        tm.span,
+        "E_DUP_DEF",
+        "duplicate method `" + tm.name + "` in trait `" + td.name + "`",
+        "unique method name",
+        tm.name,
+        "rename or remove the duplicate method `" + tm.name + "`",
+      )
+    } else {
+      seen.set(tm.name, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
 fn check_package_with_imports_mapped_plan_qt(
   pkg : Package,
   check_file : Array[Bool],
@@ -29411,6 +29707,8 @@ fn check_package_with_imports_mapped_plan_qt(
     while di < f.decls.length() {
       match f.decls[di] {
         DStruct(sd) => {
+          tc_check_dup_type_params(tc, sd.type_params, sd.span, "struct", "", sd.name)
+          tc_check_dup_struct_fields(tc, sd)
           let fnames : Array[String] = []
           let fmuts : Array[Bool] = []
           let fprivs : Array[Bool] = []
@@ -29436,6 +29734,8 @@ fn check_package_with_imports_mapped_plan_qt(
           )
         }
         DEnum(ed) => {
+          tc_check_dup_type_params(tc, ed.type_params, ed.span, "enum", "", ed.name)
+          tc_check_dup_enum_variants(tc, ed)
           let vinfos : Array[VariantInfo] = []
           let mut vi = 0
           while vi < ed.variants.length() {
@@ -29452,6 +29752,9 @@ fn check_package_with_imports_mapped_plan_qt(
           tc.enums.set(ed.name, EnumInfo::{ decl: ed, variants: vinfos })
         }
         DFn(fd) => {
+          let fn_kind = if fd.receiver_type != "" { "method" } else { "function" }
+          tc_check_dup_type_params(tc, fd.type_params, fd.span, fn_kind, fd.receiver_type, fd.name)
+          tc_check_dup_params(tc, fd.params, fn_kind, fd.receiver_type, fd.name)
           let ptys : Array[Ty] = []
           let mut pi = 0
           while pi < fd.params.length() {
@@ -29658,6 +29961,7 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         }
         DExternFn(ed) => {
+          tc_check_dup_params(tc, ed.params, "extern \"C\" function", "", ed.name)
           let ptys : Array[Ty] = []
           let mut pi = 0
           while pi < ed.params.length() {
@@ -29844,11 +30148,13 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         }
         DTrait(td) => {
+          tc_check_dup_trait_methods(tc, td)
           let tmethods : Array[TraitMethodInfo] = []
           let self_tp : Array[String] = ["Self"]
           let mut mi = 0
           while mi < td.methods.length() {
             let tm = td.methods[mi]
+            tc_check_dup_params(tc, tm.params, "trait method", td.name, tm.name)
             let ptys : Array[Ty] = []
             let mut pi = 0
             while pi < tm.params.length() {
@@ -30267,6 +30573,7 @@ fn check_package_with_imports_mapped_plan_qt(
                       )
                     }
                     let ptys : Array[Ty] = []
+                    tc_check_dup_params(tc, md.params, "impl_method", "Eq for " + id.target_type, "equal")
                     let mut pi = 0
                     let mut params_valid = true
                     while pi < md.params.length() {
@@ -30405,6 +30712,25 @@ fn check_package_with_imports_mapped_plan_qt(
           let mut mi = 0
           while mi < id.methods.length() {
             let md = id.methods[mi]
+            if md.type_params.length() >= 2 {
+              tc_check_dup_type_params(
+                tc,
+                md.type_params,
+                md.span,
+                "impl_method",
+                id.trait_name + " for " + id.target_type,
+                md.name,
+              )
+            }
+            if md.params.length() >= 2 {
+              tc_check_dup_params(
+                tc,
+                md.params,
+                "impl_method",
+                id.trait_name + " for " + id.target_type,
+                md.name,
+              )
+            }
             let ptys : Array[Ty] = []
             let mut pi = 0
             while pi < md.params.length() {
@@ -30417,6 +30743,16 @@ fn check_package_with_imports_mapped_plan_qt(
             let finfo = FnInfo::{ decl: md, param_tys: ptys, ret_ty: rty, is_imported: false }
             if !impl_methods.contains(md.name) {
               impl_mnames.push(md.name)
+            } else {
+              tc_err(
+                tc,
+                md.span,
+                "E_DUP_DEF",
+                "duplicate method `" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "`",
+                "unique method name",
+                md.name,
+                "rename or remove the duplicate method `" + md.name + "`",
+              )
             }
             impl_methods.set(md.name, finfo)
             mi = mi + 1
