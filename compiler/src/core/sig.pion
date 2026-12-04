@@ -13512,6 +13512,17 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     fi = fi + 1
   }
 
+  let n_consts = const_names.length()
+  if n_consts == 0 {
+    return ConstInitPlan::{
+      order: [],
+      has_cycle: false,
+      cycle_path: [],
+      plan_hash: "",
+      has_ambiguous_method: false,
+    }
+  }
+
   // Propagate `#cfalias C|other` and `#cfspread C|base|explicit` to a fixed point
   if cf_alias_lhs.length() > 0 || cf_spread_lhs.length() > 0 {
     let mut cf_changed = true
@@ -13621,7 +13632,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   }
 
   // Propagate `#fieldwp` / `#fieldpp` across `fn_fwd_edges` (supporting named slots)
-  // and from call sites into `field_writes_by_name` / `field_puts_by_name`
+  // via reverse-edge FIFO worklist (O(|edges| + |propagated|)) and index by fn for O(1)
+  // call-site lookup during reachability.
+  let field_wp_by_fn : Map[String, Array[Int]] = Map([])
+  let field_pp_by_fn : Map[String, Array[Int]] = Map([])
   if field_wp_fn.length() > 0 || field_pp_fn.length() > 0 {
     let field_wp_seen : Map[String, Bool] = Map([])
     let mut i0 = 0
@@ -13635,75 +13649,123 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       field_pp_seen.set(field_pp_fn[i0] + "|" + field_pp_pidx[i0] + "|" + field_pp_field[i0], true)
       i0 = i0 + 1
     }
-    let mut fp_fwd_changed = true
-    while fp_fwd_changed {
-      fp_fwd_changed = false
-      let mut fi2 = 0
-      while fi2 < fn_keys.length() {
-        let outer_fn = fn_keys[fi2]
-        let edges = fn_fwd_edges[fi2]
-        let mut ei2 = 0
-        while ei2 < edges.length() {
-          let edge = edges[ei2]
-          let g1 = sig_find_char(edge, 62, 0)
-          if g1 > 0 {
-            let g2 = sig_find_char(edge, 62, g1 + 1)
-            if g2 > g1 + 1 && g2 + 1 < edge.length() {
-              let my_pidx_s = slice_str(edge, 0, g1)
-              let tgt = slice_str(edge, g1 + 1, g2)
-              let slot = slice_str(edge, g2 + 1, edge.length())
-              let tgt_pidxs = sig_fwd_edge_target_pidxs(
-                tgt,
-                slot,
-                fn_key_idx,
-                fn_pnames,
-                fdef_by_fn,
-                fdef_by_method,
-                fdef_fn,
-                fdef_param_idx,
-                fdef_param_name,
-                fdef_cb_targets,
-                fdef_pcalls,
-              )
-              let mut tpi = 0
-              while tpi < tgt_pidxs.length() {
-                let tgt_pidx_s = tgt_pidxs[tpi].to_string()
-                let mut wi = 0
-                while wi < field_wp_fn.length() {
-                  if field_wp_fn[wi] == tgt && field_wp_pidx[wi] == tgt_pidx_s {
-                    let nk = outer_fn + "|" + my_pidx_s + "|" + field_wp_field[wi]
-                    if !field_wp_seen.contains(nk) {
-                      field_wp_seen.set(nk, true)
-                      field_wp_fn.push(outer_fn)
-                      field_wp_pidx.push(my_pidx_s)
-                      field_wp_field.push(field_wp_field[wi])
-                      fp_fwd_changed = true
-                    }
-                  }
-                  wi = wi + 1
-                }
-                let mut pi2 = 0
-                while pi2 < field_pp_fn.length() {
-                  if field_pp_fn[pi2] == tgt && field_pp_pidx[pi2] == tgt_pidx_s {
-                    let nk = outer_fn + "|" + my_pidx_s + "|" + field_pp_field[pi2]
-                    if !field_pp_seen.contains(nk) {
-                      field_pp_seen.set(nk, true)
-                      field_pp_fn.push(outer_fn)
-                      field_pp_pidx.push(my_pidx_s)
-                      field_pp_field.push(field_pp_field[pi2])
-                      fp_fwd_changed = true
-                    }
-                  }
-                  pi2 = pi2 + 1
-                }
-                tpi = tpi + 1
+    // Build reverse lookup: `tgt|tgt_pidx` -> indices into (rf_outer_fn, rf_my_pidx_s).
+    let rf_outer_fn : Array[String] = []
+    let rf_my_pidx_s : Array[String] = []
+    let rev_fwd : Map[String, Array[Int]] = Map([])
+    let mut fi2 = 0
+    while fi2 < fn_keys.length() {
+      let outer_fn = fn_keys[fi2]
+      let edges = fn_fwd_edges[fi2]
+      let mut ei2 = 0
+      while ei2 < edges.length() {
+        let edge = edges[ei2]
+        let g1 = sig_find_char(edge, 62, 0)
+        if g1 > 0 {
+          let g2 = sig_find_char(edge, 62, g1 + 1)
+          if g2 > g1 + 1 && g2 + 1 < edge.length() {
+            let my_pidx_s = slice_str(edge, 0, g1)
+            let tgt = slice_str(edge, g1 + 1, g2)
+            let slot = slice_str(edge, g2 + 1, edge.length())
+            let tgt_pidxs = sig_fwd_edge_target_pidxs(
+              tgt,
+              slot,
+              fn_key_idx,
+              fn_pnames,
+              fdef_by_fn,
+              fdef_by_method,
+              fdef_fn,
+              fdef_param_idx,
+              fdef_param_name,
+              fdef_cb_targets,
+              fdef_pcalls,
+            )
+            let mut tpi = 0
+            while tpi < tgt_pidxs.length() {
+              let rk = tgt + "|" + tgt_pidxs[tpi].to_string()
+              let ridx = rf_outer_fn.length()
+              rf_outer_fn.push(outer_fn)
+              rf_my_pidx_s.push(my_pidx_s)
+              match rev_fwd.get(rk) {
+                Some(arr) => arr.push(ridx)
+                None => rev_fwd.set(rk, [ridx])
               }
+              tpi = tpi + 1
             }
           }
-          ei2 = ei2 + 1
         }
-        fi2 = fi2 + 1
+        ei2 = ei2 + 1
       }
+      fi2 = fi2 + 1
+    }
+    // FIFO propagation over `field_wp_*` (the arrays themselves act as the queue).
+    let mut wi = 0
+    while wi < field_wp_fn.length() {
+      match rev_fwd.get(field_wp_fn[wi] + "|" + field_wp_pidx[wi]) {
+        Some(ridxs) => {
+          let fld = field_wp_field[wi]
+          let mut ri = 0
+          while ri < ridxs.length() {
+            let ridx = ridxs[ri]
+            let ofn = rf_outer_fn[ridx]
+            let opidx = rf_my_pidx_s[ridx]
+            let nk = ofn + "|" + opidx + "|" + fld
+            if !field_wp_seen.contains(nk) {
+              field_wp_seen.set(nk, true)
+              field_wp_fn.push(ofn)
+              field_wp_pidx.push(opidx)
+              field_wp_field.push(fld)
+            }
+            ri = ri + 1
+          }
+        }
+        None => ()
+      }
+      wi = wi + 1
+    }
+    // FIFO propagation over `field_pp_*`.
+    let mut pi2 = 0
+    while pi2 < field_pp_fn.length() {
+      match rev_fwd.get(field_pp_fn[pi2] + "|" + field_pp_pidx[pi2]) {
+        Some(ridxs) => {
+          let fld = field_pp_field[pi2]
+          let mut ri = 0
+          while ri < ridxs.length() {
+            let ridx = ridxs[ri]
+            let ofn = rf_outer_fn[ridx]
+            let opidx = rf_my_pidx_s[ridx]
+            let nk = ofn + "|" + opidx + "|" + fld
+            if !field_pp_seen.contains(nk) {
+              field_pp_seen.set(nk, true)
+              field_pp_fn.push(ofn)
+              field_pp_pidx.push(opidx)
+              field_pp_field.push(fld)
+            }
+            ri = ri + 1
+          }
+        }
+        None => ()
+      }
+      pi2 = pi2 + 1
+    }
+    // Index finalized `field_wp_*` / `field_pp_*` by function key.
+    i0 = 0
+    while i0 < field_wp_fn.length() {
+      let fk = field_wp_fn[i0]
+      match field_wp_by_fn.get(fk) {
+        Some(arr) => arr.push(i0)
+        None => field_wp_by_fn.set(fk, [i0])
+      }
+      i0 = i0 + 1
+    }
+    i0 = 0
+    while i0 < field_pp_fn.length() {
+      let fk = field_pp_fn[i0]
+      match field_pp_by_fn.get(fk) {
+        Some(arr) => arr.push(i0)
+        None => field_pp_by_fn.set(fk, [i0])
+      }
+      i0 = i0 + 1
     }
   }
 
@@ -13962,17 +14024,6 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
     }
     cfi = cfi + 1
-  }
-
-  let n_consts = const_names.length()
-  if n_consts == 0 {
-    return ConstInitPlan::{
-      order: [],
-      has_cycle: false,
-      cycle_path: [],
-      plan_hash: "",
-      has_ambiguous_method: false,
-    }
   }
 
   // Fixed-point propagation of reachable same-package top-level `let` reads across
@@ -14736,7 +14787,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       rdi2 = rdi2 + 1
     }
-    let mut rpf_changed = true
+    let mut rpf_changed = fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0
     while rpf_changed {
       rpf_changed = false
       let rd_keys = fn_called_ret_depths.keys()
@@ -14950,80 +15001,88 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             )
             if eff_slots.length() > 0 {
               let tidx_opt = fn_key_idx.get(desc.target)
-              let mut wi = 0
-              while wi < field_wp_fn.length() {
-                if desc.target == field_wp_fn[wi] {
-                  let mut bi = 0
-                  while bi < eff_slots.length() {
-                    let resolved_slot = match tidx_opt {
-                      Some(tidx) => {
-                        let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
-                        if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
-                      }
-                      None => eff_slots[bi]
-                    }
-                    if resolved_slot == field_wp_pidx[wi] {
-                      let tfk = field_wp_field[wi]
-                      let bt = eff_targets[bi]
-                      match fn_key_idx.get("fw:" + tfk) {
-                        Some(fw_idx) => {
-                          let before = fn_calls[fw_idx].length()
-                          sig_union_str_array(fn_calls[fw_idx], [bt])
-                          if fn_calls[fw_idx].length() > before {
-                            fn_unknown_callp.set("fw:" + tfk, true)
-                            outer_mw_changed = true
-                          }
+              match field_wp_by_fn.get(desc.target) {
+                Some(widxs) => {
+                  let mut wj = 0
+                  while wj < widxs.length() {
+                    let wi = widxs[wj]
+                    let mut bi = 0
+                    while bi < eff_slots.length() {
+                      let resolved_slot = match tidx_opt {
+                        Some(tidx) => {
+                          let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
+                          if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
                         }
-                        None => ()
+                        None => eff_slots[bi]
                       }
-                      match fn_key_idx.get("fp:" + tfk) {
-                        Some(fp_idx) => {
-                          let before = fn_calls[fp_idx].length()
-                          sig_union_str_array(fn_calls[fp_idx], [bt])
-                          if fn_calls[fp_idx].length() > before {
-                            fn_unknown_callp.set("fp:" + tfk, true)
-                            outer_mw_changed = true
+                      if resolved_slot == field_wp_pidx[wi] {
+                        let tfk = field_wp_field[wi]
+                        let bt = eff_targets[bi]
+                        match fn_key_idx.get("fw:" + tfk) {
+                          Some(fw_idx) => {
+                            let before = fn_calls[fw_idx].length()
+                            sig_union_str_array(fn_calls[fw_idx], [bt])
+                            if fn_calls[fw_idx].length() > before {
+                              fn_unknown_callp.set("fw:" + tfk, true)
+                              outer_mw_changed = true
+                            }
                           }
+                          None => ()
                         }
-                        None => ()
+                        match fn_key_idx.get("fp:" + tfk) {
+                          Some(fp_idx) => {
+                            let before = fn_calls[fp_idx].length()
+                            sig_union_str_array(fn_calls[fp_idx], [bt])
+                            if fn_calls[fp_idx].length() > before {
+                              fn_unknown_callp.set("fp:" + tfk, true)
+                              outer_mw_changed = true
+                            }
+                          }
+                          None => ()
+                        }
                       }
+                      bi = bi + 1
                     }
-                    bi = bi + 1
+                    wj = wj + 1
                   }
                 }
-                wi = wi + 1
+                None => ()
               }
-              let mut pi3 = 0
-              while pi3 < field_pp_fn.length() {
-                if desc.target == field_pp_fn[pi3] {
-                  let mut bi = 0
-                  while bi < eff_slots.length() {
-                    let resolved_slot = match tidx_opt {
-                      Some(tidx) => {
-                        let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
-                        if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
-                      }
-                      None => eff_slots[bi]
-                    }
-                    if resolved_slot == field_pp_pidx[pi3] {
-                      let tfk = field_pp_field[pi3]
-                      let bt = eff_targets[bi]
-                      match fn_key_idx.get("fp:" + tfk) {
-                        Some(fp_idx) => {
-                          let before = fn_calls[fp_idx].length()
-                          sig_union_str_array(fn_calls[fp_idx], [bt])
-                          if fn_calls[fp_idx].length() > before {
-                            fn_unknown_callp.set("fp:" + tfk, true)
-                            outer_mw_changed = true
-                          }
+              match field_pp_by_fn.get(desc.target) {
+                Some(pidxs) => {
+                  let mut pj = 0
+                  while pj < pidxs.length() {
+                    let pi3 = pidxs[pj]
+                    let mut bi = 0
+                    while bi < eff_slots.length() {
+                      let resolved_slot = match tidx_opt {
+                        Some(tidx) => {
+                          let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
+                          if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
                         }
-                        None => ()
+                        None => eff_slots[bi]
                       }
+                      if resolved_slot == field_pp_pidx[pi3] {
+                        let tfk = field_pp_field[pi3]
+                        let bt = eff_targets[bi]
+                        match fn_key_idx.get("fp:" + tfk) {
+                          Some(fp_idx) => {
+                            let before = fn_calls[fp_idx].length()
+                            sig_union_str_array(fn_calls[fp_idx], [bt])
+                            if fn_calls[fp_idx].length() > before {
+                              fn_unknown_callp.set("fp:" + tfk, true)
+                              outer_mw_changed = true
+                            }
+                          }
+                          None => ()
+                        }
+                      }
+                      bi = bi + 1
                     }
-                    bi = bi + 1
+                    pj = pj + 1
                   }
                 }
-                pi3 = pi3 + 1
+                None => ()
               }
               // Context-sensitive instantiation: mark `$ret:...<arg>` reachable in `called_fn_idxs`
               // without merging across callers!
