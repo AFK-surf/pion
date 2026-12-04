@@ -700,7 +700,7 @@ def ver_key(name):
 def discover_msvc_direct(vs_root):
     msvc_base = os.path.join(vs_root, "VC", "Tools", "MSVC")
     if not os.path.isdir(msvc_base):
-        return None
+        return None, f"no_msvc_base:{msvc_base}"
     msvc_vers = sorted(os.listdir(msvc_base), key=ver_key, reverse=True)
     msvc_dir = None
     for v in msvc_vers:
@@ -710,14 +710,14 @@ def discover_msvc_direct(vs_root):
             msvc_dir = cand
             break
     if not msvc_dir:
-        return None
+        return None, f"no_msvc_ver:{msvc_vers[:3]}"
     kits_root = None
     for base in (r"C:\Program Files (x86)\Windows Kits\10", r"C:\Program Files\Windows Kits\10"):
         if os.path.isdir(os.path.join(base, "Include")) and os.path.isdir(os.path.join(base, "Lib")):
             kits_root = base
             break
     if not kits_root:
-        return None
+        return None, "no_windows_kits_10"
     sdk_ver = None
     for v in sorted(os.listdir(os.path.join(kits_root, "Include")), key=ver_key, reverse=True):
         inc_v = os.path.join(kits_root, "Include", v)
@@ -729,7 +729,7 @@ def discover_msvc_direct(vs_root):
             sdk_ver = v
             break
     if not sdk_ver:
-        return None
+        return None, "no_sdk_ver"
     inc_dirs = [os.path.join(msvc_dir, "include")]
     atlmfc_inc = os.path.join(msvc_dir, "atlmfc", "include")
     if os.path.isdir(atlmfc_inc):
@@ -750,7 +750,7 @@ def discover_msvc_direct(vs_root):
     msvc_bin = os.path.join(msvc_dir, "bin", "Hostx64", "x64")
     if os.path.isdir(msvc_bin):
         env["PATH"] = msvc_bin + ";" + env.get("PATH", "")
-    return env
+    return env, None
 
 def discover_msvc_vcvars():
     dump_py = os.path.join(tmp_win, "dump_vcvars_env.py")
@@ -777,11 +777,11 @@ def stamp(label, dt_ms=None):
     print(f"[MSVC_TIMER] {label} {now}{extra}", flush=True)
 
 t_env0 = time.perf_counter()
-env = discover_msvc_direct(vs_path)
+env, fallback_reason = discover_msvc_direct(vs_path)
 env_src = "direct"
 if env is None:
     env = discover_msvc_vcvars()
-    env_src = "vcvars64"
+    env_src = f"vcvars64({fallback_reason})"
 stamp(f"env_{env_src}", (time.perf_counter() - t_env0) * 1000.0)
 
 orig_lib = env.get("LIB", "")
@@ -1345,6 +1345,9 @@ P98_PID=""
 bg_finish "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$P120_PID" "$TMP_DIR/p120.log"
 P120_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
+  if [ -s "$TMP_DIR/msvc_cstub.log" ]; then
+    grep '^\[MSVC_TIMER\]' "$TMP_DIR/msvc_cstub.log" || true
+  fi
   bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
   MSVC_CSTUB_PID=""
 fi
