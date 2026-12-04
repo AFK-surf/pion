@@ -14160,6 +14160,392 @@ fn drv_link_objects(
 }
 
 ///|
+/// Placeholders of the `-###` probe link (`drv_direct_lld_template`).
+let DRV_LLD_OBJ : String = "@PION_LLD_OBJS@.o"
+
+///|
+let DRV_LLD_RT : String = "@PION_LLD_RT@.a"
+
+///|
+let DRV_LLD_OUT : String = "@PION_LLD_OUT@"
+
+///|
+/// Splits one `-###` command line into its words: GCC quotes words with
+/// special characters, Clang quotes every word. `None` on anything this does
+/// not model exactly (backslash escapes, unbalanced quotes).
+fn drv_split_hash3_line(line : String) -> Option[Array[String]] {
+  let out : Array[String] = []
+  let n = line.length()
+  let mut i = 0
+  while i < n {
+    while i < n && str_code_at(line, i) == 32 {
+      i = i + 1
+    }
+    if i >= n {
+      break
+    }
+    if str_code_at(line, i) == 34 {
+      let start = i + 1
+      let mut j = start
+      while j < n && str_code_at(line, j) != 34 {
+        if str_code_at(line, j) == 92 {
+          return None
+        }
+        j = j + 1
+      }
+      if j >= n {
+        return None
+      }
+      out.push(slice_str(line, start, j))
+      i = j + 1
+    } else {
+      let start = i
+      while i < n && str_code_at(line, i) != 32 {
+        let c = str_code_at(line, i)
+        if c == 34 || c == 39 || c == 92 {
+          return None
+        }
+        i = i + 1
+      }
+      out.push(slice_str(line, start, i))
+    }
+  }
+  Some(out)
+}
+
+///|
+/// Linker words a plain `cc -fuse-ld=lld` link of Pion objects may carry.
+fn drv_lld_word_ok(w : String) -> Bool {
+  w == "--build-id" ||
+  w == "--eh-frame-hdr" ||
+  w == "-m" ||
+  w == "-pie" ||
+  w == "-no-pie" ||
+  w == "-o" ||
+  w == "-z" ||
+  w == "-dynamic-linker" ||
+  w == "--as-needed" ||
+  w == "--no-as-needed" ||
+  w == "--push-state" ||
+  w == "--pop-state" ||
+  w == "--gc-sections" ||
+  w == "--hash-style=gnu" ||
+  w == "--hash-style=both" ||
+  w == "-EL" ||
+  w == "-lm" ||
+  w == "-lpthread" ||
+  w == "-lgcc" ||
+  w == "-lgcc_s" ||
+  w == "-lc" ||
+  w == DRV_LLD_OBJ ||
+  w == DRV_LLD_RT ||
+  w == DRV_LLD_OUT ||
+  (drv_starts_with(w, "-L/") && !w.contains("@")) ||
+  (drv_starts_with(w, "/") && (drv_ends_with(w, ".o") || w.contains(".so")) && !w.contains("@"))
+}
+
+///|
+/// The `ld.lld` argv `driver <tflags> -fuse-ld=lld <objs> <rt> -Wl,--gc-sections
+/// -lm -lpthread -o <out>` runs, read once from `driver -###` (GCC's collect2
+/// line minus its LTO plugin words, or Clang's `ld.lld` line) and kept in
+/// `<cache>/ccver/lldcmd_<key>.txt`, keyed by the driver, its version
+/// fingerprint, `tflags` and the environment the driver searches with; reused
+/// only while the driver and `ld.lld` binaries keep their size and change time.
+/// `None` (link through the driver) on any word outside `drv_lld_word_ok`, so
+/// an unexpected driver, distribution or flag never changes the link.
+fn drv_direct_lld_template(
+  world : World,
+  cache_dir : String,
+  driver : String,
+  tflags : Array[String],
+) -> Option[Array[String]] {
+  // Same bypass as the `cc --version` memo: nothing about the driver is kept
+  // on disk while `TOOLCHAINS` may redirect it.
+  if cache_dir.length() == 0 || drv_env_str(world, "TOOLCHAINS").length() > 0 {
+    return None
+  }
+  let ver_cache : Map[String, String] = Map([])
+  let (cc_fp, cc_family, _) = drv_cstub_cc_version_info(world, cache_dir, driver, ver_cache)
+  if cc_family != "gcc" && cc_family != "clang" {
+    return None
+  }
+  let key_sb = StringBuilder()
+  key_sb.write_string("lldcmd-v1\n")
+  key_sb.write_string(driver)
+  key_sb.write_string("\n")
+  key_sb.write_string(cc_fp)
+  key_sb.write_string("\n")
+  key_sb.write_string(drv_join_char(tflags, "\n"))
+  key_sb.write_string("\nLIBRARY_PATH=")
+  key_sb.write_string(drv_env_str(world, "LIBRARY_PATH"))
+  key_sb.write_string("\nGCC_EXEC_PREFIX=")
+  key_sb.write_string(drv_env_str(world, "GCC_EXEC_PREFIX"))
+  key_sb.write_string("\nPATH=")
+  key_sb.write_string(drv_env_str(world, "PATH"))
+  let tpl_p = cache_dir + "/ccver/lldcmd_" + drv_prefix16(sha256_hex(key_sb.to_string())) + ".txt"
+  let drv_path = if drv_find_substr(driver, "/", 0) >= 0 { driver } else { drv_find_exe_in_path(world, driver) }
+  let stamp = fn(p : String) -> String {
+    let pp = p
+    fs_size(world, p).to_string() + ":" + c_cli_path_change_ms(drv_cpath(pp)).to_string()
+  }
+  match fs_read(world, tpl_p) {
+    Ok(txt) => {
+      let lines = drv_split_lines(txt)
+      // lldcmd1 / driver stamp / lld path / lld stamp / argv words...
+      if lines.length() > 4 && lines[0] == "lldcmd1" && lines[1] == stamp(drv_path) &&
+        lines[3] == stamp(lines[2]) && lines[4] == lines[2] {
+        let words : Array[String] = []
+        let mut i = 4
+        while i < lines.length() {
+          words.push(lines[i])
+          i = i + 1
+        }
+        // Revalidated like a fresh probe: a damaged entry links via the driver.
+        match drv_lld_argv_from_words(lines[2], words) {
+          Some(argv) => return Some(argv)
+          None => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  // `-###` is a dry run only for a real native driver binary: a script wrapper (a
+  // test stub, a site `cc` script) may treat the probe as a link and act on
+  // it (write `-o`, block on a barrier), so only a native executable is probed.
+  if drv_path.length() == 0 || c_cli_is_native_exe(drv_cpath(drv_path)) == 0 {
+    return None
+  }
+  // Clang drops (and fails on) inputs that do not exist: probe with two
+  // empty placeholder files in a private directory, and point `-o` there too
+  // so a driver that links despite `-###` never writes outside it.
+  let pdir = cache_dir + "/ccver/.lldprobe." + c_cli_getpid().to_string() + "." + c_cli_next_seq().to_string()
+  let obj_ph = pdir + "/objs.o"
+  let rt_ph = pdir + "/rt.a"
+  let out_ph = pdir + "/out"
+  let _ = fs_mkdir_p(world, pdir)
+  let ph_ok = fs_write(world, obj_ph, "") is Ok(_) && fs_write(world, rt_ph, "") is Ok(_)
+  let probe : Array[String] = ["sh", "-c", "exec \"$0\" \"$@\" 2>&1", driver, "-###"]
+  let mut ti = 0
+  while ti < tflags.length() {
+    probe.push(tflags[ti])
+    ti = ti + 1
+  }
+  let tail : Array[String] = ["-fuse-ld=lld", obj_ph, rt_ph, "-Wl,--gc-sections", "-lm", "-lpthread", "-o", out_ph]
+  ti = 0
+  while ti < tail.length() {
+    probe.push(tail[ti])
+    ti = ti + 1
+  }
+  let probed = if ph_ok { proc_exec_capture(world, probe) } else { Err("placeholder") }
+  let _ = fs_remove(world, obj_ph)
+  let _ = fs_remove(world, rt_ph)
+  let _ = fs_remove(world, out_ph)
+  let pd = pdir
+  let _ = c_fs_rmdir(drv_cpath(pd))
+  let out = match probed {
+    Ok(o) => o
+    Err(_) => return None
+  }
+  let lines = drv_split_lines(out)
+  let mut words : Array[String] = []
+  let mut li = lines.length() - 1
+  while li >= 0 {
+    match drv_split_hash3_line(lines[li]) {
+      Some(ws) =>
+        if ws.length() > 0 {
+          let base = drv_path_basename(ws[0])
+          if base == "collect2" || base == "ld.lld" {
+            words = ws
+            break
+          }
+        }
+      None => ()
+    }
+    li = li - 1
+  }
+  let mut wi = 0
+  while wi < words.length() {
+    if words[wi] == obj_ph {
+      words[wi] = DRV_LLD_OBJ
+    } else if words[wi] == rt_ph {
+      words[wi] = DRV_LLD_RT
+    } else if words[wi] == out_ph {
+      words[wi] = DRV_LLD_OUT
+    }
+    wi = wi + 1
+  }
+  if words.length() == 0 {
+    return None
+  }
+  // collect2 runs `ld.lld` only when it was handed `-fuse-ld=lld` (a wrapper
+  // driver may drop it); Clang names the linker it runs.
+  if drv_path_basename(words[0]) == "collect2" && !words.contains("-fuse-ld=lld") {
+    return None
+  }
+  let lld = if drv_path_basename(words[0]) == "ld.lld" {
+    words[0]
+  } else {
+    // GCC runs the `ld.lld` it finds in its own program path, else on `PATH`.
+    match proc_exec_capture(world, [driver, "-print-prog-name=ld.lld"]) {
+      Ok(p) => {
+        let pp = drv_trim_ws(p)
+        if drv_starts_with(pp, "/") { pp } else { drv_find_exe_in_path(world, "ld.lld") }
+      }
+      Err(_) => return None
+    }
+  }
+  if !drv_starts_with(lld, "/") || !fs_exists(world, lld) {
+    return None
+  }
+  let argv = match drv_lld_argv_from_words(lld, words) {
+    Some(a) => a
+    None => return None
+  }
+  let sb = StringBuilder()
+  sb.write_string("lldcmd1\n")
+  sb.write_string(stamp(drv_path))
+  sb.write_string("\n")
+  sb.write_string(lld)
+  sb.write_string("\n")
+  sb.write_string(stamp(lld))
+  sb.write_string("\n")
+  let mut ai = 0
+  while ai < argv.length() {
+    sb.write_string(argv[ai])
+    sb.write_string("\n")
+    ai = ai + 1
+  }
+  let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+  let _ = drv_write_cas_text_atomic(world, tpl_p, sb.to_string())
+  Some(argv)
+}
+
+///|
+/// `[lld] + words[1..]` without GCC's LTO plugin words and `-fuse-ld=lld`, when
+/// every remaining word passes `drv_lld_word_ok` (or is the operand of `-m`,
+/// `-z` or `-dynamic-linker`) and each placeholder occurs exactly once.
+fn drv_lld_argv_from_words(lld : String, words : Array[String]) -> Option[Array[String]] {
+  if !drv_starts_with(lld, "/") {
+    return None
+  }
+  let argv : Array[String] = [lld]
+  let mut n_obj = 0
+  let mut n_rt = 0
+  let mut n_out = 0
+  let mut wi = 1
+  while wi < words.length() {
+    let w = words[wi]
+    if w == "-plugin" {
+      wi = wi + 2
+      continue
+    }
+    if drv_starts_with(w, "-plugin-opt=") || w == "-fuse-ld=lld" {
+      wi = wi + 1
+      continue
+    }
+    let prev = if argv.length() > 1 { argv[argv.length() - 1] } else { "" }
+    let ok = if prev == "-m" {
+      w.length() > 0 && drv_is_ident_word(w)
+    } else if prev == "-z" {
+      w == "now" || w == "relro" || w == "noexecstack" || w == "separate-code"
+    } else if prev == "-dynamic-linker" {
+      drv_starts_with(w, "/") && !w.contains("@")
+    } else {
+      drv_lld_word_ok(w)
+    }
+    if !ok {
+      return None
+    }
+    if w == DRV_LLD_OBJ {
+      n_obj = n_obj + 1
+    } else if w == DRV_LLD_RT {
+      n_rt = n_rt + 1
+    } else if w == DRV_LLD_OUT {
+      n_out = n_out + 1
+    }
+    argv.push(w)
+    wi = wi + 1
+  }
+  if n_obj != 1 || n_rt != 1 || n_out != 1 {
+    return None
+  }
+  Some(argv)
+}
+
+///|
+fn drv_is_ident_word(w : String) -> Bool {
+  let mut i = 0
+  while i < w.length() {
+    let c = str_code_at(w, i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 95) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Links a plain Linux executable by running `ld.lld` directly with the argv
+/// the C driver would run (`drv_direct_lld_template`), skipping the driver,
+/// collect2 and the LTO plugin load; the output is byte-identical. Only for
+/// `-fuse-ld=lld` links of Pion objects + the runtime + `-lm -lpthread` with no
+/// user objects, libraries, search paths, rpaths or flags, and not under
+/// `PION_NO_DIRECT_LD=1`; `None` sends the link through the driver. The argv is
+/// exactly the driver's (no extra linker options), so any `ld.lld` the driver
+/// would run sees the same command line.
+fn drv_try_direct_lld_argv(
+  world : World,
+  qbe_target : String,
+  sysroot : String,
+  obj_paths : Array[String],
+  rt_lib : String,
+  opts : DrvLinkOpts,
+  fast_ld_flag : String,
+  final_bin : String,
+) -> Option[Array[String]] {
+  if fast_ld_flag != "-fuse-ld=lld" || !drv_target_is_linux(qbe_target) || sysroot.length() > 0 {
+    return None
+  }
+  if opts.has_cxx || opts.libs.length() > 0 || opts.flags.length() > 0 || opts.objects.length() > 0 ||
+    opts.search_paths.length() > 0 || opts.rpaths.length() > 0 || opts.frameworks.length() > 0 {
+    return None
+  }
+  if drv_env_str(world, "PION_NO_DIRECT_LD") == "1" || drv_env_str(world, "COMPILER_PATH").length() > 0 {
+    return None
+  }
+  let driver = drv_resolve_cc_driver(world, qbe_target, false)
+  let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
+  let tpl = match drv_direct_lld_template(world, drv_resolve_cache_dir(world), driver, tflags) {
+    Some(t) => t
+    None => return None
+  }
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1" {
+    io_eprintln(world, "[link] direct " + tpl[0])
+  }
+  let argv : Array[String] = []
+  let mut i = 0
+  while i < tpl.length() {
+    let w = tpl[i]
+    if w == DRV_LLD_OBJ {
+      let mut oi = 0
+      while oi < obj_paths.length() {
+        argv.push(obj_paths[oi])
+        oi = oi + 1
+      }
+    } else if w == DRV_LLD_RT {
+      argv.push(rt_lib)
+    } else if w == DRV_LLD_OUT {
+      argv.push(final_bin)
+    } else {
+      argv.push(w)
+    }
+    i = i + 1
+  }
+  Some(argv)
+}
+
+///|
 /// Runs the linker with `-o final_bin` (no publishing; see `drv_link_objects`).
 fn drv_link_objects_to(
   world : World,
@@ -14203,88 +14589,93 @@ fn drv_link_objects_to(
     ld_argv.push("-lSystem")
     drv_exec_quiet(world, ld_argv, quiet)
   } else {
-    let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
-    let ld_argv : Array[String] = [driver]
-    let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
-    let mut ti = 0
-    while ti < tflags.length() {
-      ld_argv.push(tflags[ti])
-      ti = ti + 1
-    }
-    if fast_ld_flag.length() > 0 && !drv_target_is_apple(qbe_target) {
-      ld_argv.push(fast_ld_flag)
-    }
-    let mut oi = 0
-    while oi < obj_paths.length() {
-      ld_argv.push(obj_paths[oi])
-      oi = oi + 1
-    }
-    ld_argv.push(rt_lib)
-    let mut exi = 0
-    while exi < opts.objects.length() {
-      ld_argv.push(opts.objects[exi])
-      exi = exi + 1
-    }
-    let mut spi = 0
-    while spi < opts.search_paths.length() {
-      ld_argv.push("-L" + opts.search_paths[spi])
-      spi = spi + 1
-    }
-    if !drv_target_is_windows(qbe_target) {
-      let mut rpi = 0
-      while rpi < opts.rpaths.length() {
-        ld_argv.push("-Wl,-rpath," + opts.rpaths[rpi])
-        rpi = rpi + 1
-      }
-    }
-    let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
-    if drv_target_is_apple(qbe_target) {
-      ld_argv.push("-Wl,-dead_strip")
-      let mut fwi = 0
-      while fwi < opts.frameworks.length() {
-        ld_argv.push("-framework")
-        ld_argv.push(opts.frameworks[fwi])
-        fwi = fwi + 1
-      }
-    } else if !is_win_msvc && !drv_flags_has_no_gc_sections(opts.flags) {
-      ld_argv.push("-Wl,--gc-sections")
-    }
-    let mut li = 0
-    while li < opts.libs.length() {
-      let lib = opts.libs[li]
-      if !is_win_msvc || (lib != "m" && lib != "pthread") {
-        if is_win_msvc && drv_is_clang_cl_driver(driver) {
-          ld_argv.push(lib + ".lib")
+    match drv_try_direct_lld_argv(world, qbe_target, sysroot, obj_paths, rt_lib, opts, fast_ld_flag, final_bin) {
+      Some(direct) => drv_exec_quiet(world, direct, quiet)
+      None => {
+        let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
+        let ld_argv : Array[String] = [driver]
+        let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
+        let mut ti = 0
+        while ti < tflags.length() {
+          ld_argv.push(tflags[ti])
+          ti = ti + 1
+        }
+        if fast_ld_flag.length() > 0 && !drv_target_is_apple(qbe_target) {
+          ld_argv.push(fast_ld_flag)
+        }
+        let mut oi = 0
+        while oi < obj_paths.length() {
+          ld_argv.push(obj_paths[oi])
+          oi = oi + 1
+        }
+        ld_argv.push(rt_lib)
+        let mut exi = 0
+        while exi < opts.objects.length() {
+          ld_argv.push(opts.objects[exi])
+          exi = exi + 1
+        }
+        let mut spi = 0
+        while spi < opts.search_paths.length() {
+          ld_argv.push("-L" + opts.search_paths[spi])
+          spi = spi + 1
+        }
+        if !drv_target_is_windows(qbe_target) {
+          let mut rpi = 0
+          while rpi < opts.rpaths.length() {
+            ld_argv.push("-Wl,-rpath," + opts.rpaths[rpi])
+            rpi = rpi + 1
+          }
+        }
+        let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
+        if drv_target_is_apple(qbe_target) {
+          ld_argv.push("-Wl,-dead_strip")
+          let mut fwi = 0
+          while fwi < opts.frameworks.length() {
+            ld_argv.push("-framework")
+            ld_argv.push(opts.frameworks[fwi])
+            fwi = fwi + 1
+          }
+        } else if !is_win_msvc && !drv_flags_has_no_gc_sections(opts.flags) {
+          ld_argv.push("-Wl,--gc-sections")
+        }
+        let mut li = 0
+        while li < opts.libs.length() {
+          let lib = opts.libs[li]
+          if !is_win_msvc || (lib != "m" && lib != "pthread") {
+            if is_win_msvc && drv_is_clang_cl_driver(driver) {
+              ld_argv.push(lib + ".lib")
+            } else {
+              ld_argv.push("-l" + lib)
+            }
+          }
+          li = li + 1
+        }
+        if is_win_msvc {
+          let t_flags = drv_win_translate_msvc_flags(opts.flags, false)
+          drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
         } else {
-          ld_argv.push("-l" + lib)
+          let mut fli = 0
+          while fli < opts.flags.length() {
+            ld_argv.push(opts.flags[fli])
+            fli = fli + 1
+          }
+          if !drv_target_is_apple(qbe_target) {
+            ld_argv.push("-lm")
+            if drv_target_is_windows(qbe_target) {
+              ld_argv.push("-lws2_32")
+              // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
+              // deep recursion (e.g. self-hosting 43K lines) needs 16 MB.
+              ld_argv.push("-Wl,--stack,16777216")
+            } else if !drv_target_is_android(qbe_target) {
+              ld_argv.push("-lpthread")
+            }
+          }
+          ld_argv.push("-o")
+          ld_argv.push(final_bin)
         }
+        drv_exec_quiet(world, ld_argv, quiet)
       }
-      li = li + 1
     }
-    if is_win_msvc {
-      let t_flags = drv_win_translate_msvc_flags(opts.flags, false)
-      drv_push_msvc_link_tail(ld_argv, driver, t_flags, final_bin)
-    } else {
-      let mut fli = 0
-      while fli < opts.flags.length() {
-        ld_argv.push(opts.flags[fli])
-        fli = fli + 1
-      }
-      if !drv_target_is_apple(qbe_target) {
-        ld_argv.push("-lm")
-        if drv_target_is_windows(qbe_target) {
-          ld_argv.push("-lws2_32")
-          // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
-          // deep recursion (e.g. self-hosting 43K lines) needs 16 MB.
-          ld_argv.push("-Wl,--stack,16777216")
-        } else if !drv_target_is_android(qbe_target) {
-          ld_argv.push("-lpthread")
-        }
-      }
-      ld_argv.push("-o")
-      ld_argv.push(final_bin)
-    }
-    drv_exec_quiet(world, ld_argv, quiet)
   }
   if rc_ld != 0 {
     Err("linker failed with exit code " + rc_ld.to_string())

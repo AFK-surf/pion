@@ -933,6 +933,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
 # E2E: Native host Linux fast linker (`ld.mold` / `ld.lld`) auto-probe, gating, opt-outs & CAS isolation.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/linux_fast_ld/run_e2e.sh" "$PIONC"
+# Direct ld.lld: plain links run the driver's exact ld.lld argv (cached from `cc -###`); byte-identical to the driver link, user libraries / PION_NO_DIRECT_LD=1 / a driver dropping -fuse-ld=lld go through the driver, damaged cache re-probed.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/linux_direct_lld/run_e2e.sh" "$PIONC"
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC"
 # E2E: native bitmask batch RC (`pion_rc_inc_mask` / `pion_rc_dec_mask`) for slot drops & struct literals/updates.
