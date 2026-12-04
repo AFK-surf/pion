@@ -601,9 +601,59 @@ fn lb_ty_of(b : LB, t : Ty) -> Ty {
 ///|
 /// Checked type of an expression (globally qualified).
 fn lb_expr_ty(b : LB, e : Expr) -> Ty {
-  match b.tc.expr_tys.get(span_key(expr_span(e))) {
+  let sp = expr_span(e)
+  let base = match b.tc.expr_tys.get(span_key(sp)) {
     Some(t) => lb_ty_of(b, t)
     None => TError
+  }
+  if !ty_has_unresolved(base) {
+    return base
+  }
+  match e {
+    EArrayLit(_, asp) =>
+      match tc_let_infer_get(b.tc, asp, LI_TAG_ARR_ELEM) {
+        Some(et0) => {
+          let et = lb_ty_of(b, et0)
+          match base {
+            TFixedArray(_) => TFixedArray(et)
+            TImmArray(_) => TImmArray(et)
+            _ => TArray(et)
+          }
+        }
+        None => base
+      }
+    EIf(_, _, _, isp) =>
+      match tc_let_infer_get(b.tc, isp, LI_TAG_IF_TY) {
+        Some(t) => lb_ty_of(b, t)
+        None => base
+      }
+    EMatch(_, _, msp) =>
+      match tc_let_infer_get(b.tc, msp, LI_TAG_MATCH_TY) {
+        Some(t) => lb_ty_of(b, t)
+        None => base
+      }
+    ECall(_, _, csp) =>
+      match tc_let_infer_get(b.tc, csp, LI_TAG_MAP) {
+        Some(t) => lb_ty_of(b, t)
+        None => base
+      }
+    _ => base
+  }
+}
+
+///|
+fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
+  if ty_has_unresolved(want) {
+    return v
+  }
+  match v {
+    LArrayLit(es, vt) if es.length() == 0 && ty_has_unresolved(vt) =>
+      LArrayLit(es, want)
+    LPure(f, args, vt) if f == "Pion.Map.new" && args.length() == 0 && ty_has_unresolved(vt) =>
+      LPure(f, args, want)
+    LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
+      LCtor(ek, c, args, want)
+    _ => v
   }
 }
 
@@ -1283,7 +1333,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       let tail = lb_stmts(b, stmts, 0, l_wants_value(ty))
       lb_pop_scope(b)
       match tail {
-        Some(v) => v
+        Some(v) => lb_refine_empty_init(v, ty)
         None => l_unit()
       }
     }
@@ -3321,8 +3371,12 @@ fn lb_code_block(b : LB, code : LCode, ty : Ty) -> LBlock {
       }
     }
   }
+  let tail_refined = match tail {
+    Some(v) => Some(lb_refine_empty_init(v, ty))
+    None => None
+  }
   lb_pop_scope(b)
-  lb_close(b, tail)
+  lb_close(b, tail_refined)
 }
 
 ///|
@@ -4454,11 +4508,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         Some(t) => lb_ty_of(b, t)
         None => lb_expr_ty(b, init)
       }
-      let v = lb_expr(b, init)
-      let ty = match ty0 {
-        TError => l_expr_ty(v)
-        _ => ty0
-      }
+      let v0 = lb_expr(b, init)
+      let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
+      let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
       lb_bind(b, n, ty, v)
     }
@@ -4489,7 +4541,11 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         EIdent(n, _) =>
           match lb_lookup(b, n) {
             Some(ln) => {
-              let v = lb_expr(b, rhs)
+              let v0 = lb_expr(b, rhs)
+              let v = match b.var_tys.get(ln) {
+                Some(lt) => lb_refine_empty_init(v0, lt)
+                None => v0
+              }
               match v {
                 LVar(t, _) => if lb_retarget(b, t, ln, true) { return }
                 _ => ()
@@ -4513,7 +4569,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         _ =>
           match lb_place(b, lhs) {
             Some(pl) => {
-              let v = lb_expr(b, rhs)
+              let v = lb_refine_empty_init(lb_expr(b, rhs), l_place_ty(pl))
               lb_place_write(b, pl, v)
             }
             None => lb_err(b, sp, "unsupported assignment target", "expression")
@@ -4653,7 +4709,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     }
     SReturn(e, _) => {
       let v = match e {
-        Some(x) => lb_expr(b, x)
+        Some(x) => lb_refine_empty_init(lb_expr(b, x), b.ret_ty)
         None => l_unit()
       }
       if !lb_diverged(b) {

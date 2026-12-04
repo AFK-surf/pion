@@ -175,6 +175,8 @@ def main : IO Unit := do
   report "arr_extend_ok" diff_cases.c_arr_extend_ok
   report "arr_extend_empty" diff_cases.c_arr_extend_empty
   report "arr_extend_self" diff_cases.c_arr_extend_self
+  report "field_method_collision" diff_cases.c_field_method_collision
+  report "deferred_empty_array_map" diff_cases.c_deferred_empty_array_map
 
 end PionDiff
 
