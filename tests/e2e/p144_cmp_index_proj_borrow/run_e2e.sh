@@ -11,6 +11,10 @@
 #      - `Some(<call result>)` (owned option released) and non-niche `Option[Int]`;
 #      - flat POD struct elements;
 #      - a struct spread base `..h.a[0].b[call()]` whose index call frees the outer array.
+#      - an owned call-free intermediate container (`[Cell::{...}][0].text == s`),
+#        a monomorphized generic projection, a closure call with a borrowed `Some(x)`
+#        (pinned through the `Some`) and a later `move x`, and a local closure named
+#        `Some` shadowing the builtin constructor.
 #   3. Runs under dev, `--release`, ASan/LSan, `--profile=alloc,rc --retained`
 #      (zero leaked objects) and Wasm32 (identical output).
 #
@@ -29,7 +33,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
-EXPECTED="p144_ok:31:2047"
+EXPECTED="p144_ok:31:2047:15"
 
 echo "=== E2E: p144_cmp_index_proj_borrow ==="
 

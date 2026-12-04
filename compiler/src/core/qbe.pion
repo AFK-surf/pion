@@ -11985,10 +11985,13 @@ fn qbe_builtin_some_arg(g : QbeGen, e : Expr) -> Option[Expr] {
   match e {
     ECall(EPath("Option", "Some", _), args, _) =>
       if args.length() == 1 { Some(args[0]) } else { None }
-    ECall(EIdent("Some", _), args, _) =>
+    ECall(EIdent("Some", _), args, call_sp) =>
+      // Conservative against everything that may resolve before the builtin
+      // constructor: locals, inline closures, fn-typed consts (also of the
+      // package a generic is monomorphized from) and user / extern fns.
       if args.length() == 1 &&
         qbe_lookup_local(g, "Some") is None &&
-        !g.tc.consts.contains("Some") {
+        !qbe_has_user_callee_at(g, "Some", call_sp) {
         Some(args[0])
       } else {
         None
@@ -12089,11 +12092,11 @@ fn qbe_emit_field_of_arg(
   }
   let mut fty_opt : Option[Ty] = None
   let mut off = 0
-  match ov.ty {
+  match subst_ty(ov.ty, g.cur_type_subst) {
     TTuple(elems) => {
       let idx = parse_tuple_index(fname)
       if idx >= 0 && idx < elems.length() {
-        fty_opt = Some(elems[idx])
+        fty_opt = Some(subst_ty(elems[idx], g.cur_type_subst))
         off = idx * 8
       }
     }
@@ -12104,7 +12107,7 @@ fn qbe_emit_field_of_arg(
           let mut i = 0
           while i < sinfo.field_names.length() {
             if sinfo.field_names[i] == fname {
-              fty_opt = Some(subst_ty(sinfo.field_tys[i], subst))
+              fty_opt = Some(subst_ty(subst_ty(sinfo.field_tys[i], subst), g.cur_type_subst))
               off = i * 8
               break
             }
@@ -13178,7 +13181,12 @@ fn qbe_pin_borrowed_expr(
       }
       EField(base, _, _) | EIndex(base, _, _) | ENamedArg(_, _, base, _) =>
         cur = base
-      _ => return
+      _ =>
+        // A borrowed niche `Some(x)` is the very pointer `x`: pin `x`.
+        match qbe_builtin_some_arg(g, cur) {
+          Some(inner) => cur = inner
+          None => return
+        }
     }
   }
 }
@@ -78784,7 +78792,7 @@ pub fn format_test_report_json(
 
 ///|
 /// `borrow_res`: the caller consumes the result immediately in call-free,
-/// assignment-free code (see `qbe_try_emit_borrowed_index_proj`). When the
+/// assignment-free code (see `qbe_emit_borrowed_index_proj`). When the
 /// container itself is borrowed from a live place, the loaded element (or the
 /// projected field) is then returned without `rc_inc`, `res_borrowed` is set,
 /// and the caller must not release it. Otherwise the result is owned as usual.
