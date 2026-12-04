@@ -2429,6 +2429,158 @@ assert "typo_pkg_p91" in p_bl.stderr, p_bl.stderr
 assert not os.path.exists(ord_log), f"unknown --exclude with bad_load still executed tests: {open(ord_log).read()!r}"
 PYEOF
 echo "(i) Multi-package -p/--exclude, coalescing (broken sibling/order/dedup/xlock/stdout/mid-broken) & parallel fmt (symlink-safe/fail-fast) -> OK"
+
+# (j) Unified build+run work-stealing pool (zero Phase 1/2 barrier):
+#     Verify with a deterministic POSIX FIFO (zero sleep) that `fast_multi`'s
+#     SECOND batch `u1` (not just `u0`) executes and unlocks `slow_link`'s link
+#     BEFORE `slow_link` finishes building under `--jobs 4`; also verify
+#     partial-cache + link-failure parity between `--jobs 1` and `--jobs 4`.
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, select, shutil, stat, subprocess, sys, time
+
+pionc, tmp_dir = sys.argv[1], sys.argv[2]
+ws = os.path.join(tmp_dir, "ws_unified_pool")
+fast_dir = os.path.join(ws, "fast_multi")
+slow_dir = os.path.join(ws, "slow_link")
+bad_dir = os.path.join(ws, "bad_link")
+for d in (
+    os.path.join(fast_dir, "src"),
+    os.path.join(slow_dir, "src"),
+    os.path.join(slow_dir, "slow_link_gate"),
+    os.path.join(bad_dir, "src"),
+):
+    os.makedirs(d, exist_ok=True)
+
+open(os.path.join(ws, "pion.toml"), "w").write(
+    '[workspace]\nmembers = ["fast_multi", "slow_link"]\n'
+)
+open(os.path.join(fast_dir, "pion.toml"), "w").write(
+    '[package]\nname = "fast_multi"\nversion = "0.1.0"\n'
+)
+open(os.path.join(slow_dir, "pion.toml"), "w").write(
+    '[package]\nname = "slow_link"\nversion = "0.1.0"\n\n[link]\nsearch_paths = ["slow_link_gate"]\n'
+)
+
+fifo_path = os.path.join(tmp_dir, "u1_ready.fifo")
+os.mkfifo(fifo_path)
+
+# 18 tests -> ceil(18/16) = 2 interleaved batches:
+#   u0 = even indices 0,2,4,...,16
+#   u1 = odd indices  1,3,5,...,17
+# Test index 1 (in u1!) opens `fifo_path` for write when P91_U1_FIFO is set,
+# unblocking `slow_link`'s linker wrapper.
+lines = [
+    'extern "C" fn c_fopen(path : Ptr, mode : Ptr) -> Ptr = "fopen"',
+    'extern "C" fn c_fputs(s : Ptr, f : Ptr) -> Int = "fputs"',
+    'extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"',
+    'extern "C" fn c_getenv(name : Ptr) -> Ptr = "getenv"',
+    'pub fn id(x : Int) -> Int { x }',
+]
+for i in range(18):
+    if i == 1:
+        lines.append(
+            f'test "fm_{i:02d}" {{\n'
+            '  let p = c_getenv(str_data_ptr("P91_U1_FIFO"))\n'
+            '  if !ptr_is_null(p) {\n'
+            '    let f = c_fopen(p, str_data_ptr("w"))\n'
+            '    if !ptr_is_null(f) {\n'
+            '      let _ = c_fputs(str_data_ptr("u1_ok\\n"), f)\n'
+            '      let _ = c_fclose(f)\n'
+            '    }\n'
+            '  }\n'
+            '  debug_assert(id(1) == 1, "fm_01")\n'
+            '}\n'
+        )
+    else:
+        lines.append(f'test "fm_{i:02d}" {{ debug_assert(id({i}) == {i}, "fm_{i:02d}") }}')
+open(os.path.join(fast_dir, "src", "lib.pion"), "w").write("\n".join(lines) + "\n")
+open(os.path.join(slow_dir, "src", "lib.pion"), "w").write(
+    'pub fn s() -> Int { 7 }\ntest "slow_ok" { debug_assert(s() == 7, "slow_ok") }\n'
+)
+
+real_cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+assert real_cc, "no C compiler found"
+gate_cc = os.path.join(tmp_dir, "gate_cc.sh")
+open(gate_cc, "w").write(
+    "#!/bin/sh\n"
+    "set -eu\n"
+    'if [ "${1:-}" = "--version" ]; then exec "$REAL_CC" --version; fi\n'
+    'case "$*" in\n'
+    '  *slow_link_gate*)\n'
+    '    python3 - "$P91_U1_FIFO" <<\'PY\'\n'
+    'import errno, os, select, sys, time\n'
+    'fifo = sys.argv[1]\n'
+    'fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)\n'
+    'buf = b""\n'
+    'deadline = time.monotonic() + 10.0\n'
+    'try:\n'
+    '    while b"u1_ok" not in buf:\n'
+    '        rem = deadline - time.monotonic()\n'
+    '        if rem <= 0:\n'
+    '            sys.stderr.write("TIMEOUT waiting for fast_multi u1 to run before slow_link link\\n")\n'
+    '            sys.exit(42)\n'
+    '        r, _, _ = select.select([fd], [], [], min(0.1, rem))\n'
+    '        if r:\n'
+    '            try:\n'
+    '                ch = os.read(fd, 64)\n'
+    '                if ch: buf += ch\n'
+    '            except OSError as e:\n'
+    '                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK): raise\n'
+    'finally:\n'
+    '    os.close(fd)\n'
+    'PY\n'
+    '    ;;\n'
+    'esac\n'
+    'exec "$REAL_CC" "$@"\n'
+)
+os.chmod(gate_cc, 0o755)
+
+cas_u = os.path.join(tmp_dir, "cas_unified")
+os.makedirs(cas_u, exist_ok=True)
+env_u = dict(os.environ)
+env_u["PION_CACHE_DIR"] = cas_u
+env_u["REAL_CC"] = real_cc
+env_u["CC"] = gate_cc
+env_u["P91_U1_FIFO"] = fifo_path
+env_u["PION_CAS_TRACE"] = "1"
+# Note: on macOS ARM64 default direct ld64 bypasses CC when no frameworks/flags
+# are present; pass `-Wl,-L,...` via search_paths? Direct apple ld handles
+# search_paths via CC fallback only when non-empty! Check `drv_use_direct_apple_ld`:
+# `opts.search_paths.length() == 0` is required for direct apple ld, so
+# `search_paths = ["slow_link_gate"]` reliably routes through `$CC` on macOS & Linux!
+p = subprocess.run(
+    [pionc, "test", "--jobs", "4", "--json", ws],
+    capture_output=True, text=True, env=env_u, timeout=30,
+)
+assert p.returncode == 0, f"unified pool FIFO overlap failed rc={p.returncode}\nstdout={p.stdout}\nstderr={p.stderr}"
+d = json.loads(p.stdout)
+assert d["ok"] is True and d["total"] == 19 and d["passed"] == 19 and d["failed"] == 0, d
+assert "bins built=2" in p.stderr and "units=1 fallbacks=0" in p.stderr, p.stderr
+
+# Verify partial-cache + link-failure determinism (--jobs 1 vs --jobs 4)
+open(os.path.join(bad_dir, "pion.toml"), "w").write(
+    '[package]\nname = "bad_link"\nversion = "0.1.0"\n'
+)
+open(os.path.join(bad_dir, "src", "lib.pion"), "w").write(
+    'extern "C" fn p91_intentionally_missing_link_sym_xyz() -> Int\n'
+    'test "bad_t" { debug_assert(p91_intentionally_missing_link_sym_xyz() == 0, "bad") }\n'
+)
+open(os.path.join(ws, "pion.toml"), "w").write(
+    '[workspace]\nmembers = ["fast_multi", "bad_link", "slow_link"]\n'
+)
+env_clean = dict(os.environ)
+env_clean["PION_CACHE_DIR"] = cas_u
+env_clean.pop("P91_U1_FIFO", None)
+# fast_multi & slow_link are cached in cas_u; bad_link fails link
+p_j1_json = subprocess.run([pionc, "test", "--jobs", "1", "--json", ws], capture_output=True, text=True, env=env_clean)
+p_j4_json = subprocess.run([pionc, "test", "--jobs", "4", "--json", ws], capture_output=True, text=True, env=env_clean)
+assert p_j1_json.returncode == 1 and p_j4_json.returncode == 1, (p_j1_json.returncode, p_j4_json.returncode)
+assert json.loads(p_j1_json.stdout)["ok"] is False and json.loads(p_j4_json.stdout)["ok"] is False
+p_j4_txt = subprocess.run([pionc, "test", "--jobs", "4", ws], capture_output=True, text=True, env=env_clean)
+assert p_j4_txt.returncode == 1, p_j4_txt.stdout + p_j4_txt.stderr
+assert "19 passed; 0 failed" in p_j4_txt.stdout, p_j4_txt.stdout
+PYEOF
+echo "(j) unified build+run pool FIFO u1-before-sibling-link overlap + partial-cache link-fail parity -> OK"
 fi
 
 echo "PASS: p91_test_runner_cli"

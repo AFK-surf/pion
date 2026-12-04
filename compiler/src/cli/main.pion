@@ -20454,6 +20454,38 @@ fn drv_msg_payload(msg : String) -> String {
 }
 
 ///|
+/// Returns indices `0..weights.length()-1` sorted descending by `weights[i]`
+/// with deterministic tie-breaking by ascending original index.
+fn drv_sort_idx_desc_i64(weights : Array[Int64]) -> Array[Int] {
+  let n = weights.length()
+  let order : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    order.push(i)
+    i = i + 1
+  }
+  i = 1
+  while i < n {
+    let cur = order[i]
+    let cw = weights[cur]
+    let mut k = i
+    while k > 0 {
+      let prev = order[k - 1]
+      let pw = weights[prev]
+      if pw < cw || (pw == cw && prev > cur) {
+        order[k] = prev
+        k = k - 1
+      } else {
+        break
+      }
+    }
+    order[k] = cur
+    i = i + 1
+  }
+  order
+}
+
+///|
 /// The ASCII unit separator, joining path lists inside one worker spec line.
 fn drv_unit_sep() -> String {
   let sb = StringBuilder()
@@ -20897,11 +20929,19 @@ fn drv_exec_test_jobs(
   let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
 
   let usep = drv_unit_sep()
+  let rs_sb = StringBuilder()
+  rs_sb.write_char((30).unsafe_to_char())
+  let rsep = rs_sb.to_string()
+  let gs_sb = StringBuilder()
+  gs_sb.write_char((29).unsafe_to_char())
+  let gsep = gs_sb.to_string()
   let bins : Array[String] = []
   let all_units : Array[Array[DrvTestUnit]] = []
   let job_gis : Array[Int] = []
+  let job_is_building : Array[Bool] = []
   let build_lines : Array[String] = []
   let build_job_idx : Array[Int] = []
+  let build_weights : Array[Int64] = []
   let build_failed : Array[Bool] = []
   let new_keys : Array[String] = []
   let new_key_jobs : Array[Int] = []
@@ -20920,6 +20960,7 @@ fn drv_exec_test_jobs(
   while j < jobs_list.length() {
     let job = jobs_list[j]
     build_failed.push(false)
+    job_is_building.push(false)
     let job_gi = gi_base
     job_gis.push(job_gi)
     let mut ri = 0
@@ -21038,12 +21079,44 @@ fn drv_exec_test_jobs(
       // `testbin:` eviction hit the binary the link produced.
       new_keys.push(bkey_file)
       new_key_jobs.push(j)
+      let orig_bi = build_lines.length()
       build_job_idx.push(j)
+      job_is_building[j] = true
+      let sz_hint = if need_qbe && ssa_path.length() > 0 && fs_exists(world, ssa_path) {
+        fs_size(world, ssa_path)
+      } else if !need_qbe && fs_exists(world, obj_path) {
+        fs_size(world, obj_path)
+      } else {
+        0L
+      }
+      build_weights.push(
+        sz_hint +
+        job.dep_objs.length().to_int64() * 65536L +
+        job_units.length().to_int64() * 16384L,
+      )
       let has_u0 = job_units.length() > 0 && nw_max > 1
       let u0_args = if has_u0 { job_units[0].args_usep } else { "-" }
       let u0_ji = j.to_string()
       let u0_ui = "0"
       let u0_batch = if has_u0 && job_units[0].is_batch { "1" } else { "0" }
+      let extra_packed = if nw_max > 1 && job_units.length() > 1 {
+        let ep_parts : Array[String] = []
+        let mut eui = 1
+        while eui < job_units.length() {
+          let eu = job_units[eui]
+          ep_parts.push(
+            eu.args_usep +
+            gsep +
+            eui.to_string() +
+            gsep +
+            (if eu.is_batch { "1" } else { "0" }),
+          )
+          eui = eui + 1
+        }
+        drv_join_char(ep_parts, rsep)
+      } else {
+        "-"
+      }
       build_lines.push(
         ssa_path +
         "\t" +
@@ -21075,27 +21148,111 @@ fn drv_exec_test_jobs(
         "\t" +
         u0_ui +
         "\t" +
-        u0_batch,
+        u0_batch +
+        "\t" +
+        orig_bi.to_string() +
+        "\t" +
+        extra_packed,
       )
     }
     j = j + 1
   }
 
-  // Phase 1: compile + link the missing test binaries in parallel; each worker
-  // runs its binary's first planned unit (whole-package batch in default mode,
-  // or first test in --isolate mode) right away, so the (macOS: ~150 ms
-  // first-exec code-signing assessment of a new) binary overlaps other builds.
+  // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && nw_max > 1`): compile
+  // and link missing test binaries in LPT (largest-first) order so heavy
+  // packages start at t=0. Each worker enqueues a newly built binary's extra
+  // units (u1..uK-1) into the shared `run_ch` BEFORE running `u0` inline, and
+  // once all builds are claimed every worker drains `run_ch` without a
+  // Phase 1/Phase 2 barrier. `--jobs 1` keeps strict serial CLI order.
   let nb = build_lines.length()
   let mut had_build_err = false
+  let mut pooled_run_units = 0
   if nb > 0 {
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
     }
-    let spec = drv_join_char(build_lines, "\n")
-    let nw = if nb < nw_max { nb } else { nw_max }
+    let use_unified_pool = nw_max > 1
+    let ordered_build_lines : Array[String] = if use_unified_pool && nb > 1 {
+      let b_ord = drv_sort_idx_desc_i64(build_weights)
+      let out_bl : Array[String] = []
+      let mut boi = 0
+      while boi < nb {
+        out_bl.push(build_lines[b_ord[boi]])
+        boi = boi + 1
+      }
+      out_bl
+    } else {
+      build_lines
+    }
+    let cached_run_items : Array[String] = []
+    let mut total_extra_runs = 0
+    if use_unified_pool {
+      let cached_jobs : Array[Int] = []
+      let cached_weights : Array[Int64] = []
+      let mut cj_i = 0
+      while cj_i < jobs_list.length() {
+        if !job_is_building[cj_i] {
+          if all_units[cj_i].length() > 0 {
+            cached_jobs.push(cj_i)
+            let bsz = if fs_exists(world, bins[cj_i]) {
+              fs_size(world, bins[cj_i])
+            } else {
+              0L
+            }
+            cached_weights.push(bsz + all_units[cj_i].length().to_int64() * 16384L)
+          }
+        } else if all_units[cj_i].length() > 1 {
+          total_extra_runs = total_extra_runs + (all_units[cj_i].length() - 1)
+        }
+        cj_i = cj_i + 1
+      }
+      let c_ord = drv_sort_idx_desc_i64(cached_weights)
+      let mut coi = 0
+      while coi < c_ord.length() {
+        let cj2 = cached_jobs[c_ord[coi]]
+        let cunits = all_units[cj2]
+        let mut cui = 0
+        while cui < cunits.length() {
+          let cu = cunits[cui]
+          cached_run_items.push(
+            bins[cj2] +
+            "\t" +
+            cu.args_usep +
+            "\t" +
+            cj2.to_string() +
+            "\t" +
+            cui.to_string() +
+            "\t" +
+            (if cu.is_batch { "1" } else { "0" }),
+          )
+          cui = cui + 1
+        }
+        coi = coi + 1
+      }
+      total_extra_runs = total_extra_runs + cached_run_items.length()
+    }
+    let spec = drv_join_char(ordered_build_lines, "\n")
+    let nw_need = if use_unified_pool { nb + total_extra_runs } else { nb }
+    let nw = if nw_need < nw_max {
+      if nw_need > 0 { nw_need } else { 1 }
+    } else {
+      nw_max
+    }
     let cursor = AtomicInt::new(0)
+    let builds_remaining = AtomicInt::new(nb)
     let err_ch : Channel[String] = Channel::new(nb + 1)
     let first_ch : Channel[String] = Channel::new(nb + 1)
+    let run_ch : Channel[String] = Channel::new(total_extra_runs + 1)
+    let run_res_ch : Channel[String] = Channel::new(total_extra_runs + 1)
+    if use_unified_pool {
+      let mut cri = 0
+      while cri < cached_run_items.length() {
+        let _ = run_ch.send(cached_run_items[cri])
+        cri = cri + 1
+      }
+    } else {
+      run_ch.close()
+    }
     let stamp = drv_tmp_tag(world, "test_bins")
     let tools = apple_tools
     let qb = qbe_bin
@@ -21115,10 +21272,14 @@ fn drv_exec_test_jobs(
               break
             }
             let f = drv_split_char(items[bi], 9)
-            if f.length() < 16 {
+            if f.length() < 18 {
               let _ = err_ch.send(bi.to_string() + "\tmalformed test build spec")
+              if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
+                run_ch.close()
+              }
               continue
             }
+            let orig_bi = f[16]
             let job_opts = DrvLinkOpts::{
               libs: drv_split_char(f[4], 31),
               frameworks: drv_split_char(f[8], 31),
@@ -21143,17 +21304,54 @@ fn drv_exec_test_jobs(
               f[3] == "1",
               job_opts,
               drv_split_char(f[5], 31),
-              stamp + "_" + bi.to_string(),
+              stamp + "_" + orig_bi,
               as_json,
             ) {
               Err(e) => {
-                let _ = err_ch.send(bi.to_string() + "\t" + e)
+                let _ = err_ch.send(orig_bi + "\t" + e)
+                if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
+                  run_ch.close()
+                }
               }
               Ok(_) => {
+                if use_unified_pool {
+                  if f[17] != "-" && f[17].length() > 0 {
+                    let extras = drv_split_char(f[17], 30)
+                    let mut exi = 0
+                    while exi < extras.length() {
+                      let ef = drv_split_char(extras[exi], 29)
+                      if ef.length() >= 3 {
+                        let _ = run_ch.send(
+                          f[2] + "\t" + ef[0] + "\t" + f[7] + "\t" + ef[1] + "\t" + ef[2],
+                        )
+                      }
+                      exi = exi + 1
+                    }
+                  }
+                  if builds_remaining.fetch_add(-1) == 1 {
+                    run_ch.close()
+                  }
+                }
                 if f[6] != "-" {
                   let rc = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json)
                   let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string())
                 }
+              }
+            }
+          }
+          if use_unified_pool {
+            while true {
+              match run_ch.recv() {
+                Some(uitem) => {
+                  let uf = drv_split_char(uitem, 9)
+                  if uf.length() >= 5 {
+                    let rc = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json)
+                    let _ = run_res_ch.send(
+                      uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string(),
+                    )
+                  }
+                }
+                None => break
               }
             }
           }
@@ -21163,11 +21361,41 @@ fn drv_exec_test_jobs(
     })
     err_ch.close()
     first_ch.close()
+    run_res_ch.close()
     while true {
       match first_ch.recv() {
         Some(msg) => {
           let rf = drv_split_char(msg, 9)
           if rf.length() >= 4 {
+            let ji = drv_msg_idx(rf[0] + "\t")
+            let ui = drv_msg_idx(rf[1] + "\t")
+            let is_b = rf[2] == "1"
+            let raw_rc = drv_msg_idx(rf[3] + "\t")
+            let rc = if raw_rc >= 0 { raw_rc } else { 1 }
+            if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+              drv_record_test_unit_rc(
+                rcs,
+                batch_crashed_prior,
+                batch_fail_kind,
+                cont_batches,
+                ji,
+                all_units[ji][ui].gis,
+                is_b,
+                false,
+                rc,
+              )
+            }
+          }
+        }
+        None => break
+      }
+    }
+    while true {
+      match run_res_ch.recv() {
+        Some(msg) => {
+          let rf = drv_split_char(msg, 9)
+          if rf.length() >= 4 {
+            pooled_run_units = pooled_run_units + 1
             let ji = drv_msg_idx(rf[0] + "\t")
             let ui = drv_msg_idx(rf[1] + "\t")
             let is_b = rf[2] == "1"
@@ -21298,13 +21526,38 @@ fn drv_exec_test_jobs(
     io_eprintln(world, "[test] bins built=" + nb.to_string())
   }
   // Phase 2: run every remaining planned unit (batches in default mode,
-  // individual tests in --isolate mode), in parallel.
+  // individual tests in --isolate mode), in parallel. On warm multi-job runs
+  // (`nb == 0 && nw_max > 1`), dispatch jobs in descending binary-size LPT
+  // order so heavy single-batch packages start at t=0 rather than tail-stalling.
   let t_run0 = clock_now_ms(world)
   let run_lines : Array[String] = []
-  j = 0
-  while j < jobs_list.length() {
+  let run_job_order : Array[Int] = if nw_max > 1 && jobs_list.length() > 1 {
+    let rjw : Array[Int64] = []
+    let mut rji = 0
+    while rji < jobs_list.length() {
+      let bsz = if !build_failed[rji] && fs_exists(world, bins[rji]) {
+        fs_size(world, bins[rji])
+      } else {
+        0L
+      }
+      rjw.push(bsz + all_units[rji].length().to_int64() * 16384L)
+      rji = rji + 1
+    }
+    drv_sort_idx_desc_i64(rjw)
+  } else {
+    let seq : Array[Int] = []
+    let mut rji = 0
+    while rji < jobs_list.length() {
+      seq.push(rji)
+      rji = rji + 1
+    }
+    seq
+  }
+  let mut rjo = 0
+  while rjo < run_job_order.length() {
+    j = run_job_order[rjo]
     if build_failed[j] {
-      j = j + 1
+      rjo = rjo + 1
       continue
     }
     let units = all_units[j]
@@ -21326,7 +21579,7 @@ fn drv_exec_test_jobs(
       }
       ui = ui + 1
     }
-    j = j + 1
+    rjo = rjo + 1
   }
   let nr = run_lines.length()
   let mut n_bisects = 0
@@ -21693,7 +21946,7 @@ fn drv_exec_test_jobs(
       "[test] run=" +
       (clock_now_ms(world) - t_run0).to_string() +
       "ms units=" +
-      nr.to_string() +
+      (nr + pooled_run_units).to_string() +
       " fallbacks=" +
       (nf + n_inline_fb).to_string() +
       " bisects=" +
@@ -23846,7 +24099,13 @@ fn drv_prepare_ws_tests_loaded(
       if cr.diagnostics.length() > 0 {
         return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
       }
-      let prod_diags = drv_check_prod_without_dev(node, tpaths, tsources, k_imports, trans.topo_names[tk])
+      // When `need[tk]` is true, Phase 1 already type-checked this package's
+      // exact production sources using only production edges (no `dev_deps`).
+      let prod_diags = if need[tk] {
+        []
+      } else {
+        drv_check_prod_without_dev(node, tpaths, tsources, k_imports, trans.topo_names[tk])
+      }
       if prod_diags.length() > 0 {
         return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, prod_diags)))
       }
@@ -24319,7 +24578,7 @@ fn drv_prepare_ws_tests_loaded(
         true,
         false,
       )
-      let prod_diags = if cr0.diagnostics.length() > 0 {
+      let prod_diags = if need[tk] || cr0.diagnostics.length() > 0 {
         []
       } else {
         drv_check_prod_without_dev(node, tpaths, tsources, imports, trans.topo_names[tk])
@@ -24446,9 +24705,26 @@ fn drv_prepare_ws_tests_loaded(
       k = k + 1
     }
     let topo_spec = drv_pack_str_list(topo_entries)
-    let work_items : Array[String] = []
+    let miss_weights : Array[Int64] = []
     let mut mi = 0
     while mi < nmiss {
+      let srcs = miss_tsources[mi]
+      let mut w = 0L
+      let mut si2 = 0
+      while si2 < srcs.length() {
+        w = w + srcs[si2].length().to_int64()
+        si2 = si2 + 1
+      }
+      miss_weights.push(w)
+      mi = mi + 1
+    }
+    // Dispatch largest packages first (LPT) so heavy packages start at t=0
+    // while preserving deterministic `mi` slot indexing for errors & outputs.
+    let miss_order = drv_sort_idx_desc_i64(miss_weights)
+    let work_items : Array[String] = []
+    let mut moi = 0
+    while moi < nmiss {
+      let mi = miss_order[moi]
       let cur_si = miss_si[mi]
       let node = nodes[selected[cur_si]]
       let tk = node_to_topo[selected[cur_si]]
@@ -24468,10 +24744,10 @@ fn drv_prepare_ws_tests_loaded(
           drv_pack_str_list(trans.topo_names[tk]),
           drv_pack_str_list(node.dep_aliases),
           drv_pack_str_list(node.deps),
-          if node.dev_deps.length() > 0 { "1" } else { "0" },
+          if !need[tk] && node.dev_deps.length() > 0 { "1" } else { "0" },
         ]),
       )
-      mi = mi + 1
+      moi = moi + 1
     }
     let split_notes_pairs : Array[String] = []
     let split_notes_map = drv_build_split_pkg_notes(nodes)
