@@ -131,7 +131,7 @@ PY
   fi
 }
 
-echo "=== fsum/hstat/osha [1/8]: cold, first incremental (MISS), no-op (HIT) ==="
+echo "=== fsum/hstat/osha [1/9]: cold, first incremental (MISS), no-op (HIT) ==="
 build "$CAS" || fail "cold build failed"
 expect_run "v-21:126" cold
 build "$CAS" || fail "first incremental failed"
@@ -147,7 +147,7 @@ expect_fsum HIT no-op
 expect_run "v-21:126" no-op
 echo "  cold -> MISS (recorded) -> HIT (OK)"
 
-echo "=== fsum/hstat/osha [2/8]: body edit keeps the summary, signature edit replaces it ==="
+echo "=== fsum/hstat/osha [2/9]: body edit keeps the summary, signature edit replaces it ==="
 sed 's/acc = acc + xs\[i\]/acc = acc + xs[i] + 1/' "$SRC/b.pion" > "$SRC/b.new" && mv "$SRC/b.new" "$SRC/b.pion"
 build "$CAS" || fail "body edit failed"
 expect_fsum HIT "body edit"
@@ -162,7 +162,7 @@ expect_run "v-21:129" "signature edit"
 same_as_cold "signature edit"
 echo "  body edit HIT, verify HIT, new pub fn MISS, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [3/8]: damaged and tampered summaries ==="
+echo "=== fsum/hstat/osha [3/9]: damaged and tampered summaries ==="
 build "$CAS" || fail "warm-up failed"
 expect_fsum HIT warm-up
 for f in "$CAS"/usig/*.fsum; do head -c 20 "$f" > "$f.cut" && mv "$f.cut" "$f"; done
@@ -184,7 +184,7 @@ set -e
 grep -q "PION_SIG_VERIFY_DEMAND mismatch" "$TMP_DIR/tamper.out" || fail "tampered summary: $(cat "$TMP_DIR/tamper.out")"
 echo "  truncated -> MISS + re-record, tampered -> verify error (OK)"
 
-echo "=== fsum/hstat/osha [4/8]: stat cache never serves a stale source hash ==="
+echo "=== fsum/hstat/osha [4/9]: stat cache never serves a stale source hash ==="
 CAS2="$TMP_DIR/cas2"
 build "$CAS2" || fail "hstat cold failed"
 build "$CAS2" || fail "hstat warm failed"
@@ -205,7 +205,7 @@ build "$CAS2" env PION_TEST_STAT_RACY_MS=60000 || fail "racy build failed"
 expect_run "v-24:147" "racy window"
 echo "  same-size + same-mtime rewrite rebuilt, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [5/8]: object hash sidecars & index.tsv size accounting ==="
+echo "=== fsum/hstat/osha [5/9]: object hash sidecars & index.tsv size accounting ==="
 n_osha=0
 for o in "$CAS2"/obj/*.osha; do
   [ -e "$o" ] || continue
@@ -234,7 +234,7 @@ expect_run "v-24:147" "stale osha"
 same_as_cold "stale osha"
 echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
 
-echo "=== fsum/hstat/osha [6/8]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
+echo "=== fsum/hstat/osha [6/9]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
 # 6a: illegal flag char, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^b .*/b x01/' "$f" > "$f.m" && mv "$f.m" "$f"
@@ -267,7 +267,7 @@ build "$CAS2" || fail "FIFO sidecar build failed"
 expect_run "v-24:147" "FIFO sidecar"
 echo "  malformed .fsum -> MISS, FIFO sidecars non-blocking (OK)"
 
-echo "=== fsum/hstat/osha [7/8]: ancestor-directory symlink version switching ==="
+echo "=== fsum/hstat/osha [7/9]: ancestor-directory symlink version switching ==="
 CAS3="$TMP_DIR/cas3"
 V1="$TMP_DIR/ver1"
 V2="$TMP_DIR/ver2"
@@ -295,7 +295,7 @@ SRC="$V1"
 same_as_cold "symlink v1 return"
 echo "  ancestor symlink v1 -> v2 -> v1 matches cold builds (OK)"
 
-echo "=== fsum/hstat/osha [8/8]: CoW fork worker crash recovery (after_sig & before_ack) ==="
+echo "=== fsum/hstat/osha [8/9]: CoW fork worker crash recovery (after_sig & before_ack) ==="
 F8="$TMP_DIR/fork8_pkg"
 mkdir -p "$F8"
 for i in 1 2 3 4 5 6 7; do
@@ -338,4 +338,61 @@ for cmode in before_ack after_sig; do
   done
 done
 echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
+
+echo "=== fsum/hstat/osha [9/9]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
+F9="$TMP_DIR/cold_fsum_pkg"
+CAS9="$TMP_DIR/cas_cold_fsum"
+mkdir -p "$F9" "$TMP_DIR/out9a" "$TMP_DIR/out9b"
+cat > "$F9/consts.pion" <<'PION'
+let K_BASE : Int = 40
+let K_SUM : Int = K_BASE + 2
+let K_ATOM : AtomicInt = AtomicInt::new(0)
+let K_MU : Mutex[Array[Int]] = Mutex::new([])
+PION
+cat > "$F9/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let _ = K_ATOM.fetch_add(1)
+  let _ = K_MU.lock()
+  K_MU.unlock()
+  io_println(w, "coldfsum=" + K_SUM.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9a" || { cat "$TMP_DIR/err9a" >&2; fail "cold fsum cold build failed"; }
+[ "$("$TMP_DIR/out9a/app.bin")" = "coldfsum=42" ] || fail "cold fsum wrong output"
+n_fsum9=$(ls "$CAS9"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9" -eq 1 ] || fail "cold build did not pre-record usig/*.fsum (got $n_fsum9)"
+fsum9=$(ls "$CAS9"/usig/*.fsum)
+fk9="fsum:$(basename "$fsum9" .fsum)"
+idx9=$(awk -F '\t' -v k="$fk9" '$1 == k { print $2 }' "$CAS9/index.tsv" | tail -n 1)
+want9=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$fsum9")
+[ -n "$idx9" ] && [ "$idx9" -eq "$want9" ] || fail "cold fsum index.tsv size ($idx9) != disk ($want9)"
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9b/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
+[ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
+
+# Negative guard: local struct shadowing a builtin static constructor stays fail-closed (no cold .fsum)
+F9S="$TMP_DIR/cold_fsum_shadow"
+CAS9S="$TMP_DIR/cas_cold_fsum_shadow"
+mkdir -p "$F9S" "$TMP_DIR/out9s1" "$TMP_DIR/out9s2"
+cat > "$F9S/shadow.pion" <<'PION'
+struct FakeAtom { v : Int }
+fn FakeAtom::make(x : Int) -> FakeAtom { FakeAtom::{ v: x + 1 } }
+let S_VAL : FakeAtom = FakeAtom::make(9)
+PION
+cat > "$F9S/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  io_println(w, "shadow=" + S_VAL.v.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9s1/app.bin" \
+  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s1" || { cat "$TMP_DIR/err9s1" >&2; fail "shadow cold build failed"; }
+[ "$("$TMP_DIR/out9s1/app.bin")" = "shadow=10" ] || fail "shadow wrong output"
+n_fsum9s=$(ls "$CAS9S"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9s" -eq 0 ] || fail "local Type::method const unexpectedly wrote cold .fsum ($n_fsum9s)"
+env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9s2/app.bin" \
+  "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 should run full planner"; }
+echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & local-ctor fail-closed (OK)"
 echo "[PASS] fsum_stat_cache"

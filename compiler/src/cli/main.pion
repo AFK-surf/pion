@@ -20545,6 +20545,186 @@ fn drv_write_unit_usig(
 }
 
 ///|
+/// True when `prep`'s resolved constant-initialization summary is guaranteed
+/// to match `summarize_file_sigs` on the per-unit `.sig` texts without running
+/// the full `.sig` planner: either the package has no top-level constants, or
+/// every `#cdep` row in `prep.const_units` has no `#cfalias`/`#cfspread` rows
+/// and calls only external/built-in static constructors (no local functions,
+/// methods, traits, types, enum variants, or ambiguous query descriptors).
+fn drv_cold_fsum_is_sig_safe(
+  world : World,
+  cache_dir : String,
+  usig_bases : Array[String],
+  prep : PreparedPackage,
+) -> Bool {
+  if prep.const_units.length() == 0 {
+    return true
+  }
+  let tc = prep.tc
+  let mut ci = 0
+  while ci < prep.const_units.length() {
+    let ui = prep.const_units[ci]
+    if ui < 0 || ui >= usig_bases.length() {
+      return false
+    }
+    let sig_p = cache_dir + "/usig/" + usig_bases[ui] + ".sig"
+    let txt = match fs_read_if_exists(world, sig_p) {
+      Ok(Some(t)) => t
+      _ => return false
+    }
+    let lines = txt.split("\n")
+    let mut li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      if drv_starts_with(line, "#cfalias ") || drv_starts_with(line, "#cfspread ") {
+        return false
+      }
+      if drv_starts_with(line, "#cdep ") {
+        let rest = slice_str(line, 6, line.length())
+        let parts = rest.split("|")
+        if parts.length() != 3 {
+          return false
+        }
+        let calls_s = parts[2]
+        if calls_s.length() > 0 {
+          let calls = calls_s.split(",")
+          let mut ki = 0
+          while ki < calls.length() {
+            let c = calls[ki]
+            if c.length() > 0 {
+              if drv_starts_with(c, "ctor?:") {
+                let ckey = slice_str(c, 6, c.length())
+                let csep = drv_find_substr(ckey, "::", 0)
+                if csep > 0 && csep + 2 < ckey.length() {
+                  let qual = slice_str(ckey, 0, csep)
+                  let is_builtin = qual == "AtomicInt" ||
+                    qual == "Mutex" ||
+                    qual == "FixedArray" ||
+                    qual == "Array" ||
+                    qual == "ImmArray" ||
+                    qual == "Map" ||
+                    qual == "Bytes" ||
+                    qual == "String" ||
+                    qual == "StringBuilder" ||
+                    qual == "Channel" ||
+                    qual == "Option" ||
+                    qual == "Result"
+                  if !is_builtin ||
+                    tc.enums.contains(qual) ||
+                    tc.structs.contains(qual) ||
+                    tc.traits.contains(qual) ||
+                    tc.fns.contains(ckey) ||
+                    tc.methods.contains(ckey) ||
+                    tc.extern_fns.contains(ckey) {
+                    return false
+                  }
+                } else if ckey == "Some" || ckey == "Ok" || ckey == "Err" {
+                  if tc.consts.contains(ckey) ||
+                    tc.fns.contains(ckey) ||
+                    tc.extern_fns.contains(ckey) {
+                    return false
+                  }
+                } else {
+                  return false
+                }
+              } else {
+                if drv_starts_with(c, "pat?:") ||
+                  drv_starts_with(c, "mth?:") ||
+                  drv_starts_with(c, "call?:") ||
+                  drv_starts_with(c, ".") ||
+                  c.contains("<") ||
+                  c.contains(">") ||
+                  c.contains("(") ||
+                  c.contains("[") ||
+                  c.contains(" ") {
+                  return false
+                }
+                if tc.fns.contains(c) ||
+                  tc.methods.contains(c) ||
+                  tc.extern_fns.contains(c) ||
+                  tc.consts.contains(c) {
+                  return false
+                }
+                let sep = drv_find_substr(c, "::", 0)
+                if sep >= 0 {
+                  let ty = slice_str(c, 0, sep)
+                  if tc.structs.contains(ty) ||
+                    tc.enums.contains(ty) ||
+                    tc.traits.contains(ty) {
+                    return false
+                  }
+                } else if tc.structs.contains(c) ||
+                  tc.enums.contains(c) ||
+                  tc.variant_to_enum.contains(c) {
+                  return false
+                }
+              }
+            }
+            ki = ki + 1
+          }
+        }
+      }
+      li = li + 1
+    }
+    ci = ci + 1
+  }
+  true
+}
+
+///|
+/// Records `usig/<key>.fsum` at the end of a cold multi-file build when all
+/// unit `.sigh` hashes exist on disk and `drv_cold_fsum_is_sig_safe` holds,
+/// so the very first incremental/no-op rebuild hits `fsum` immediately.
+fn drv_record_cold_fsum(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  compiler_fp : String,
+  pkg_name : String,
+  usig_bases : Array[String],
+  prep : PreparedPackage,
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Unit {
+  if usig_bases.length() == 0 {
+    return ()
+  }
+  let sig_hashes : Array[String] = []
+  let mut ui = 0
+  while ui < usig_bases.length() {
+    match drv_read_usig_sigh(world, cache_dir, usig_bases[ui]) {
+      Some(h) => sig_hashes.push(h)
+      None => return ()
+    }
+    ui = ui + 1
+  }
+  if !drv_cold_fsum_is_sig_safe(world, cache_dir, usig_bases, prep) {
+    return ()
+  }
+  let key = drv_fsum_key(compiler_fp, pkg_name, sig_hashes)
+  let fsum_p = drv_fsum_path(cache_dir, key)
+  let cas_key = "fsum:" + key
+  if drv_is_regular_file(fsum_p) {
+    return ()
+  }
+  let cold_summary = FileSigsSummary::{
+    sigs_hash: prep.sigs_hash,
+    const_units: prep.const_units,
+    const_init_order: prep.const_init_order,
+    const_has_cycle: false,
+    const_has_ambiguous_method: false,
+    has_main: prep.has_main,
+    unit_fn_effects: prep.unit_fn_effects,
+  }
+  let txt = drv_fsum_encode(cold_summary)
+  if drv_write_cas_text_atomic(world, fsum_p, txt) {
+    drv_cas_pin_add(pin, cas_key)
+    new_keys.push(cas_key)
+    new_sizes.push(txt.length().to_int64())
+  }
+}
+
+///|
 /// Ensures every `usig_todo` unit's CAS `.sig` / `.sigh` / `.stub` is complete
 /// when no emit worker reported completion (`usig_state` 0, covering serial
 /// builds and workers that exited after partial or full publication before
@@ -21517,6 +21697,7 @@ fn drv_build_targets_with_pin(
         match prep_opt {
           Some(p) => {
             drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
+            drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, unit_new_keys, unit_new_sizes)
             while usig_todo.length() > 0 {
               let _ = usig_todo.pop()
               let _ = usig_state.pop()
@@ -22138,8 +22319,10 @@ fn drv_build_targets_with_pin(
     cleanup_unit_ssas()
     if usig_todo.length() > 0 {
       match prep_opt {
-        Some(p) =>
+        Some(p) => {
           drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
+          drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, unit_new_keys, unit_new_sizes)
+        }
         None => ()
       }
     }
