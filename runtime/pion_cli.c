@@ -694,6 +694,20 @@ char *pion_cli_lpath_identity(const char *path) {
     return out;
 }
 
+/* No stable (ino, ctime_ns) pair is cheap to get here: the driver's
+ * source-hash cache stays off and every source is hashed (fail-open). */
+char *pion_cli_stat_fp(const char *path, int64_t racy_ms) {
+    (void)path;
+    (void)racy_ms;
+    return NULL;
+}
+
+char *pion_cli_read_file_with_fp(const char *path, int64_t racy_ms) {
+    (void)path;
+    (void)racy_ms;
+    return NULL;
+}
+
 int32_t pion_cli_lpath_is_coarse(const char *path) {
     if (!path || !*path) return 1;
     wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
@@ -1665,6 +1679,154 @@ char *pion_cli_lpath_identity(const char *path) {
     return pion_cli_strdup(buf);
 }
 
+/* Fingerprint of a regular file for the driver's hash caches:
+ * "<s|r>:<dev>:<ino>:<size>:<mtime ns>:<ctime ns>" (hex), NULL if `path` is
+ * not a regular file. Any write moves ctime to "now" (userspace cannot set
+ * it), so an unchanged fingerprint means unchanged content -- unless the file
+ * changed again within the timestamp granularity of its last change. Such a
+ * file is "r" (racy): changed less than `racy_ms` ago (at least 5 s when both
+ * timestamps have a zero nanosecond part, i.e. a coarse file system or clock),
+ * and the caller must hash it and not cache the result. A clock running
+ * behind the file's timestamps also reads as racy. */
+static void pion_cli_stat_times(const struct stat *st, int64_t *m_ns_out, int64_t *c_ns_out, int64_t *mn_out, int64_t *cn_out) {
+#ifdef __APPLE__
+    int64_t ms = (int64_t)st->st_mtimespec.tv_sec, mn = (int64_t)st->st_mtimespec.tv_nsec;
+    int64_t cs = (int64_t)st->st_ctimespec.tv_sec, cn = (int64_t)st->st_ctimespec.tv_nsec;
+#else
+    int64_t ms = (int64_t)st->st_mtim.tv_sec, mn = (int64_t)st->st_mtim.tv_nsec;
+    int64_t cs = (int64_t)st->st_ctim.tv_sec, cn = (int64_t)st->st_ctim.tv_nsec;
+#endif
+    *m_ns_out = ms * 1000000000LL + mn;
+    *c_ns_out = cs * 1000000000LL + cn;
+    *mn_out = mn;
+    *cn_out = cn;
+}
+
+static int pion_cli_stat_same(const struct stat *a, const struct stat *b) {
+    int64_t am, ac, amn, acn, bm, bc, bmn, bcn;
+    pion_cli_stat_times(a, &am, &ac, &amn, &acn);
+    pion_cli_stat_times(b, &bm, &bc, &bmn, &bcn);
+    return a->st_dev == b->st_dev &&
+           a->st_ino == b->st_ino &&
+           a->st_size == b->st_size &&
+           am == bm && ac == bc;
+}
+
+static int pion_cli_format_stat_fp_struct(const struct stat *st, int64_t racy_ms, char *buf, size_t cap) {
+    if (!S_ISREG(st->st_mode)) return 0;
+    int64_t m_ns, c_ns, mn, cn;
+    pion_cli_stat_times(st, &m_ns, &c_ns, &mn, &cn);
+    int64_t chg = m_ns > c_ns ? m_ns : c_ns;
+    struct timespec now;
+    int racy = 1;
+    if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
+        int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+        int64_t window = racy_ms > 0 ? racy_ms * 1000000LL : 0;
+        if (racy_ms > 0 && mn == 0 && cn == 0 && window < 5000000000LL) window = 5000000000LL;
+        racy = now_ns < chg || now_ns - chg < window;
+    }
+    int n = snprintf(buf, cap, "%c:%llx:%llx:%llx:%llx:%llx",
+                     racy ? 'r' : 's',
+                     (unsigned long long)st->st_dev,
+                     (unsigned long long)st->st_ino,
+                     (unsigned long long)st->st_size,
+                     (unsigned long long)m_ns,
+                     (unsigned long long)c_ns);
+    return n > 0 && (size_t)n < cap;
+}
+
+char *pion_cli_stat_fp(const char *path, int64_t racy_ms) {
+    if (!path || !*path) return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    char buf[128];
+    if (!pion_cli_format_stat_fp_struct(&st, racy_ms, buf, sizeof(buf))) return NULL;
+    return pion_cli_strdup(buf);
+}
+
+/* Open a regular file once, fstat before and after reading its full content on
+ * that same fd, and return "<fp>\n<content>" where <fp> is non-empty (`s:...`)
+ * only when pre-read and post-read fstat match, size equals bytes read, and the
+ * file is outside `racy_ms`. Returns NULL on error, non-regular file, >128 MiB,
+ * or embedded NUL so callers fall back to `fs_read` without recording `hstat/`. */
+char *pion_cli_read_file_with_fp(const char *path, int64_t racy_ms) {
+    if (!path || !*path) return NULL;
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat st1;
+    if (fstat(fd, &st1) != 0 || !S_ISREG(st1.st_mode) || st1.st_size < 0 ||
+        (uint64_t)st1.st_size > (128ULL << 20)) {
+        close(fd);
+        return NULL;
+    }
+    char fp1[128];
+    int ok1 = pion_cli_format_stat_fp_struct(&st1, racy_ms, fp1, sizeof(fp1));
+    size_t cap = (size_t)st1.st_size + 64u;
+    if (cap < 256u) cap = 256u;
+    char *body = (char *)malloc(cap);
+    if (!body) {
+        close(fd);
+        return NULL;
+    }
+    size_t total = 0;
+    for (;;) {
+        if (total == cap) {
+            if (cap >= (128u << 20)) {
+                free(body);
+                close(fd);
+                return NULL;
+            }
+            size_t ncap = cap * 2u;
+            if (ncap > (128u << 20)) ncap = (128u << 20);
+            char *nb = (char *)realloc(body, ncap);
+            if (!nb) {
+                free(body);
+                close(fd);
+                return NULL;
+            }
+            body = nb;
+            cap = ncap;
+        }
+        ssize_t r = read(fd, body + total, cap - total);
+        if (r > 0) {
+            total += (size_t)r;
+        } else if (r == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            free(body);
+            close(fd);
+            return NULL;
+        }
+    }
+    struct stat st2;
+    int ok2 = (fstat(fd, &st2) == 0);
+    close(fd);
+    if (total > 0 && memchr(body, '\0', total) != NULL) {
+        free(body);
+        return NULL;
+    }
+    int use_fp = ok1 && ok2 && fp1[0] == 's' &&
+                 pion_cli_stat_same(&st1, &st2) &&
+                 (uint64_t)st1.st_size == (uint64_t)total;
+    size_t fp_len = use_fp ? strlen(fp1) : 0u;
+    char *out = (char *)malloc(fp_len + 1u + total + 1u);
+    if (!out) {
+        free(body);
+        return NULL;
+    }
+    if (fp_len > 0) memcpy(out, fp1, fp_len);
+    out[fp_len] = '\n';
+    if (total > 0) memcpy(out + fp_len + 1u, body, total);
+    out[fp_len + 1u + total] = '\0';
+    free(body);
+    return out;
+}
+
 int32_t pion_cli_lpath_is_coarse(const char *path) {
     if (!path || !*path) return 1;
     struct stat st;
@@ -1858,6 +2020,119 @@ char *pion_cli_sha256_file(const char *path) {
     }
     out[64] = '\0';
     return out;
+}
+
+/* Stream SHA-256 of a regular file on one open fd with pre/post fstat binding.
+ * Returns "<fp_body>\t<sha256>" when pre/post fstat match, size equals bytes
+ * hashed, and the file is outside `racy_ms`; otherwise "\t<sha256>" (never
+ * pairs a hash with a different inode). Returns NULL on Windows or error. */
+char *pion_cli_sha256_file_with_fp(const char *path, int64_t racy_ms) {
+#ifdef _WIN32
+    (void)path;
+    (void)racy_ms;
+    return NULL;
+#else
+    if (!path || !*path) return NULL;
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat st1;
+    if (fstat(fd, &st1) != 0 || !S_ISREG(st1.st_mode) || st1.st_size < 0) {
+        close(fd);
+        return NULL;
+    }
+    char fp1[128];
+    int ok1 = pion_cli_format_stat_fp_struct(&st1, racy_ms, fp1, sizeof(fp1));
+    uint8_t *io_buf = (uint8_t *)malloc(65536);
+    if (!io_buf) {
+        close(fd);
+        return NULL;
+    }
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t tail[64];
+    size_t tail_len = 0;
+    uint64_t total_bytes = 0;
+    for (;;) {
+        ssize_t r = read(fd, io_buf, 65536);
+        if (r > 0) {
+            size_t n = (size_t)r;
+            total_bytes += (uint64_t)n;
+            size_t off = 0;
+            if (tail_len > 0) {
+                size_t need = 64 - tail_len;
+                size_t take = n < need ? n : need;
+                memcpy(tail + tail_len, io_buf, take);
+                tail_len += take;
+                off += take;
+                if (tail_len == 64) {
+                    pion_cli_sha256_block(state, tail);
+                    tail_len = 0;
+                }
+            }
+            while (off + 64 <= n) {
+                pion_cli_sha256_block(state, io_buf + off);
+                off += 64;
+            }
+            if (off < n) {
+                tail_len = n - off;
+                memcpy(tail, io_buf + off, tail_len);
+            }
+        } else if (r == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            free(io_buf);
+            close(fd);
+            return NULL;
+        }
+    }
+    free(io_buf);
+    struct stat st2;
+    int ok2 = (fstat(fd, &st2) == 0);
+    close(fd);
+
+    uint64_t bit_len = total_bytes * 8ULL;
+    tail[tail_len++] = 0x80u;
+    if (tail_len > 56) {
+        memset(tail + tail_len, 0, 64 - tail_len);
+        pion_cli_sha256_block(state, tail);
+        tail_len = 0;
+    }
+    memset(tail + tail_len, 0, 56 - tail_len);
+    for (int i = 0; i < 8; i++) {
+        tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
+    }
+    pion_cli_sha256_block(state, tail);
+
+    char hex[65];
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        uint32_t w = state[i];
+        for (int j = 0; j < 8; j++) {
+            hex[i * 8 + j] = HEX[(w >> (28 - j * 4)) & 0xFu];
+        }
+    }
+    hex[64] = '\0';
+
+    int use_fp = ok1 && ok2 && fp1[0] == 's' &&
+                 pion_cli_stat_same(&st1, &st2) &&
+                 (uint64_t)st1.st_size == total_bytes;
+    const char *fp_body = use_fp ? (fp1 + 2) : "";
+    size_t fp_len = strlen(fp_body);
+    char *out = (char *)malloc(fp_len + 1u + 64u + 1u);
+    if (!out) return NULL;
+    if (fp_len > 0) memcpy(out, fp_body, fp_len);
+    out[fp_len] = '\t';
+    memcpy(out + fp_len + 1u, hex, 64u);
+    out[fp_len + 1u + 64u] = '\0';
+    return out;
+#endif
 }
 
 #include <stdio.h>

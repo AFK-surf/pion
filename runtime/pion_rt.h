@@ -321,6 +321,7 @@ int64_t  pion_cli_path_change_ms(const char *path);
 int64_t  pion_cli_lpath_change_ms(const char *path);
 char    *pion_cli_lpath_identity(const char *path);
 int32_t  pion_cli_lpath_is_coarse(const char *path);
+char    *pion_cli_stat_fp(const char *path, int64_t racy_ms);
 int32_t  pion_cli_is_native_exe(const char *path);
 int32_t  pion_cli_is_exec_file(const char *path);
 int32_t  pion_cli_setenv(const char *name, const char *val);

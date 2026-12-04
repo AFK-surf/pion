@@ -4413,6 +4413,29 @@ static void test_fs_lstat_kind(void) {
     fclose(sf);
     char *id_dir2 = pion_cli_lpath_identity(base);
     assert(id_dir2 && strcmp(id_dir1, id_dir2) == 0);
+    /* pion_cli_stat_fp: regular files only; a just-written file is racy
+     * ("r:") inside the window and stable ("s:") with the check off; a
+     * same-size replacement changes the fingerprint (inode). */
+    assert(pion_cli_stat_fp(NULL, 0) == NULL);
+    assert(pion_cli_stat_fp("", 0) == NULL);
+    assert(pion_cli_stat_fp(missing, 0) == NULL);
+    assert(pion_cli_stat_fp(base, 0) == NULL);
+    char *fp_r = pion_cli_stat_fp(sib, 60000);
+    char *fp_s = pion_cli_stat_fp(sib, 0);
+    assert(fp_r && fp_r[0] == 'r' && fp_r[1] == ':');
+    assert(fp_s && fp_s[0] == 's' && strcmp(fp_r + 1, fp_s + 1) == 0);
+    char sib_new[660];
+    snprintf(sib_new, sizeof(sib_new), "%s.new", sib);
+    sf = fopen(sib_new, "wb");
+    assert(sf != NULL);
+    fputs("#!/bin/sh\necho ho\n", sf);
+    fclose(sf);
+    assert(rename(sib_new, sib) == 0);
+    char *fp_s2 = pion_cli_stat_fp(sib, 0);
+    assert(fp_s2 && fp_s2[0] == 's' && strcmp(fp_s, fp_s2) != 0);
+    free(fp_r);
+    free(fp_s);
+    free(fp_s2);
     assert(pion_cli_is_native_exe(sib) == 0);
     assert(pion_cli_is_native_exe(missing) == 0);
     char *self_exe = pion_cli_self_exe_path();
