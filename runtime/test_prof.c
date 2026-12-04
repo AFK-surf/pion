@@ -26,6 +26,7 @@ int main(void) {
 #else
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -568,10 +569,31 @@ static void *registered_churn_worker(void *arg) {
     return NULL;
 }
 
+static __attribute__((noinline)) void reclaim_depth_leaf(void) {
+    /* Directed SIGPROF to this post-churn registered thread: if slot
+     * reclamation failed (>256 prior registered threads), registration fails
+     * and the signal handler yields only depth == 1 instead of >= 3. */
+    (void)pthread_kill(pthread_self(), SIGPROF);
+    __asm__ volatile("" ::: "memory");
+}
+
+static __attribute__((noinline)) void reclaim_depth_mid(void) {
+    reclaim_depth_leaf();
+    __asm__ volatile("" ::: "memory");
+}
+
+static void *post_reclaim_worker(void *arg) {
+    (void)arg;
+    pion_prof_thread_init();
+    reclaim_depth_mid();
+    __asm__ volatile("" ::: "memory");
+    return NULL;
+}
+
 static int run_sub_thread_churn(void) {
-    /* 1) Churn 300 registered threads (> PION_PROF_MAX_STACKS=256) to prove
-     *    slot reclamation on exit AND 2) churn 300 unregistered foreign threads
-     *    under 4000 Hz SIGPROF to prove zero TSD/PAC traps. */
+    /* 1) Churn 300 registered threads (> PION_PROF_MAX_APPLE_STACKS=256) to
+     *    prove slot reclamation on exit AND 2) churn 300 unregistered foreign
+     *    threads under 4000 Hz SIGPROF to prove zero TSD/PAC traps. */
     for (int round = 0; round < 75; round++) {
         pthread_t ts[8];
         for (int k = 0; k < 4; k++) {
@@ -584,6 +606,12 @@ static int run_sub_thread_churn(void) {
             assert(pthread_join(ts[k], NULL) == 0);
         }
     }
+    /* Clear earlier main-thread/churn samples, then send a directed SIGPROF
+     * inside a newly registered post-churn thread while main sleeps in join. */
+    pion_prof_reset();
+    pthread_t probe_thr;
+    assert(pthread_create(&probe_thr, NULL, post_reclaim_worker, NULL) == 0);
+    assert(pthread_join(probe_thr, NULL) == 0);
     pion_prof_flush();
     return 0;
 }
@@ -774,6 +802,7 @@ int main(int argc, char **argv) {
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     assert(p.cpu_samples >= 1);
+    assert(p.stack_cpu_max_depth >= 3);
     unlink(path);
     printf("[7/8] 4000 Hz SIGPROF foreign + >256 registered thread churn (samples=%" PRIu64
            ", max_depth=%" PRIu64 "): PASS\n",
