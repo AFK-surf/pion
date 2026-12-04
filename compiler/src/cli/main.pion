@@ -2305,6 +2305,11 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
     let uname = slice_str(ek, 5, ek.length())
     out.push(("usig", uname + ".sig"))
     out.push(("usig", uname + ".stub"))
+    out.push(("usig", uname + ".sigh"))
+    return out
+  }
+  if drv_starts_with(ek, "fsum:") {
+    out.push(("usig", slice_str(ek, 5, ek.length()) + ".fsum"))
     return out
   }
   if drv_starts_with(ek, "benchbin:") {
@@ -2324,6 +2329,7 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
   out.push(("obj", ek + ".res"))
   out.push(("obj", ek + ".deps"))
   out.push(("obj", ek + ".objs"))
+  out.push(("obj", ek + ".osha"))
   out.push(("rt", ek + ".a"))
   out.push(("bin", ek))
   out.push(("bin", "wasm_" + ek + ".wasm"))
@@ -5060,10 +5066,14 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
       drv_ends_with(name, ".a") ||
       drv_ends_with(name, ".res") ||
       drv_ends_with(name, ".deps") ||
-      drv_ends_with(name, ".objs")
+      drv_ends_with(name, ".objs") ||
+      drv_ends_with(name, ".osha")
   }
   if bucket == "usig" {
-    return drv_ends_with(name, ".sig") || drv_ends_with(name, ".stub")
+    return drv_ends_with(name, ".sig") ||
+      drv_ends_with(name, ".stub") ||
+      drv_ends_with(name, ".sigh") ||
+      drv_ends_with(name, ".fsum")
   }
   if bucket == "rt" {
     return drv_ends_with(name, ".a")
@@ -13314,6 +13324,7 @@ fn drv_try_hit_native_bin(
 /// object cannot be read.
 fn drv_link_content_key(
   world : World,
+  cache_dir : String,
   input_key : String,
   obj_paths : Array[String],
   memo : Map[String, String],
@@ -13328,7 +13339,7 @@ fn drv_link_content_key(
   sb.write_string(salt)
   let mut i = 0
   while i < obj_paths.length() {
-    match drv_sha256_file(obj_paths[i], memo) {
+    match drv_cas_obj_sha256(world, cache_dir, obj_paths[i], memo) {
       Some(h) => {
         sb.write_char('|')
         sb.write_string(h)
@@ -13338,6 +13349,65 @@ fn drv_link_content_key(
     i = i + 1
   }
   sha256_hex(sb.to_string())
+}
+
+///|
+/// SHA-256 of a linked object (`drv_sha256_file`). A CAS object
+/// (`<cache>/obj/<key>.o`) records it beside itself as `<key>.osha`
+/// (`<stat fingerprint>\t<sha256>`, `pion_cli_stat_fp`), reused while the
+/// object's `dev`, `ino`, `size`, `mtime_ns` and `ctime_ns` are unchanged: a
+/// republished object (a rename over it) has a new inode. A racy object
+/// (published within the timestamp granularity) and a platform without
+/// fingerprints are always hashed.
+fn drv_cas_obj_sha256(
+  world : World,
+  cache_dir : String,
+  path : String,
+  memo : Map[String, String],
+) -> Option[String] {
+  match memo.get(path) {
+    Some(h) => return Some(h)
+    None => ()
+  }
+  let pre = cache_dir + "/obj/"
+  if !drv_starts_with(path, pre) || !drv_ends_with(path, ".o") {
+    return drv_sha256_file(path, memo)
+  }
+  let fp = match drv_cli_stat_fp(world, path) {
+    Some(f) => f
+    None => return drv_sha256_file(path, memo)
+  }
+  let stable = str_code_at(fp, 0) == 115
+  let fp_body = slice_str(fp, 2, fp.length())
+  let side = slice_str(path, 0, path.length() - 2) + ".osha"
+  if stable {
+    match fs_read(world, side) {
+      Ok(t) => {
+        let cols = t.split("\t")
+        if cols.length() == 2 && cols[0] == fp_body && cols[1].length() == 64 &&
+          drv_is_lower_hex_slice(cols[1], 0, 64) {
+          memo.set(path, cols[1])
+          return Some(cols[1])
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  match drv_sha256_file(path, memo) {
+    Some(h) => {
+      if stable {
+        match drv_cli_stat_fp(world, path) {
+          Some(fp2) =>
+            if fp2 == fp {
+              let _ = drv_write_cas_text_atomic(world, side, fp_body + "\t" + h)
+            }
+          None => ()
+        }
+      }
+      Some(h)
+    }
+    None => None
+  }
 }
 
 ///|
@@ -13365,7 +13435,7 @@ fn drv_link_native_bin_cached(
   let link_key = if !content_cutoff {
     input_link_key
   } else {
-    drv_link_content_key(world, input_link_key, obj_paths, file_hash_memo)
+    drv_link_content_key(world, cache_dir, input_link_key, obj_paths, file_hash_memo)
   }
   match
     drv_try_hit_native_bin(
@@ -19632,6 +19702,462 @@ fn drv_emit_unit_file(
 }
 
 ///|
+extern "C" fn c_cli_stat_fp(path : Ptr, racy_ms : Int64) -> Ptr = "pion_cli_stat_fp"
+
+///|
+/// `pion_cli_stat_fp`: `s:`/`r:` (stable / racy) + `dev:ino:size:mtime_ns:ctime_ns`,
+/// `None` where the platform has no such fingerprint or `path` is not a regular file.
+/// A file changed within the last 2 s is racy (`PION_TEST_STAT_RACY_MS` overrides
+/// the window for tests; `0` turns the racy check off).
+fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
+  let env_ms = drv_env_str(world, "PION_TEST_STAT_RACY_MS")
+  let racy_ms = if env_ms.length() > 0 {
+    match env_ms.to_int() {
+      Some(v) => if v >= 0 { v.to_int64() } else { 2000L }
+      None => 2000L
+    }
+  } else {
+    2000L
+  }
+  let p = path
+  let ptr = c_cli_stat_fp(drv_cpath(p), racy_ms)
+  if ptr_is_null(ptr) {
+    return None
+  }
+  let res = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if res.length() > 2 {
+    Some(res)
+  } else {
+    None
+  }
+}
+
+///|
+/// Source hashes (`drv_parallel_prehash`: sha256 of each loaded source text),
+/// reusing the hash of a file whose stat fingerprint (`dev`, `ino`, `size`,
+/// `mtime_ns`, `ctime_ns`) is unchanged since a build recorded it in
+/// `<cache>/hstat/<sha256 of the path list>.tsv`. The fingerprint is taken
+/// after the text was read: a write after the read moves `ctime`, so a match
+/// means the text read is the text hashed back then. Racy files (changed
+/// within the timestamp granularity, `pion_cli_stat_fp`) and platforms with
+/// no fingerprint are always hashed and never recorded.
+fn drv_prehash_stat_cached(
+  world : World,
+  cache_dir : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Array[String] {
+  let n = paths.length()
+  let fps : Array[String] = []
+  let mut i = 0
+  while i < n {
+    let p = paths[i]
+    let fp = if p.contains("\t") || p.contains("\n") {
+      ""
+    } else {
+      match drv_cli_stat_fp(world, p) {
+        Some(f) => f
+        None => ""
+      }
+    }
+    fps.push(fp)
+    i = i + 1
+  }
+  let list_sb = StringBuilder()
+  list_sb.write_string("hstat-v1\n")
+  i = 0
+  while i < n {
+    list_sb.write_string(paths[i])
+    list_sb.write_string("\n")
+    i = i + 1
+  }
+  let tsv_p = cache_dir + "/hstat/" + drv_prefix16(sha256_hex(list_sb.to_string())) + ".tsv"
+  let known : Map[String, String] = Map([])
+  match fs_read(world, tsv_p) {
+    Ok(txt) => {
+      let lines = drv_split_lines(txt)
+      let mut li = 0
+      while li < lines.length() {
+        let cols = lines[li].split("\t")
+        if cols.length() == 3 && cols[2].length() == 64 && drv_is_lower_hex_slice(cols[2], 0, 64) {
+          known.set(cols[0] + "\t" + cols[1], cols[2])
+        }
+        li = li + 1
+      }
+    }
+    Err(_) => ()
+  }
+  let out : Array[String] = []
+  let miss_idx : Array[Int] = []
+  let miss_src : Array[String] = []
+  i = 0
+  while i < n {
+    let fp = fps[i]
+    let mut hit = ""
+    if fp.length() > 2 && str_code_at(fp, 0) == 115 {
+      match known.get(paths[i] + "\t" + slice_str(fp, 2, fp.length())) {
+        Some(h) => hit = h
+        None => ()
+      }
+    }
+    out.push(hit)
+    if hit == "" {
+      miss_idx.push(i)
+      miss_src.push(sources[i])
+    }
+    i = i + 1
+  }
+  if miss_idx.length() == 0 {
+    return out
+  }
+  let fresh = drv_parallel_prehash(world, miss_src, 1)
+  let mut mi = 0
+  let mut record = false
+  while mi < miss_idx.length() {
+    let idx = miss_idx[mi]
+    out[idx] = fresh[mi]
+    if fps[idx].length() > 2 && str_code_at(fps[idx], 0) == 115 {
+      record = true
+    }
+    mi = mi + 1
+  }
+  if record {
+    let sb = StringBuilder()
+    i = 0
+    while i < n {
+      let fp = fps[i]
+      if fp.length() > 2 && str_code_at(fp, 0) == 115 {
+        sb.write_string(paths[i])
+        sb.write_string("\t")
+        sb.write_string(slice_str(fp, 2, fp.length()))
+        sb.write_string("\t")
+        sb.write_string(out[i])
+        sb.write_string("\n")
+      }
+      i = i + 1
+    }
+    let _ = fs_mkdir_p(world, cache_dir + "/hstat")
+    let _ = drv_write_cas_text_atomic(world, tsv_p, sb.to_string())
+  }
+  out
+}
+
+///|
+/// Path of the sha256 of a unit signature text, stored beside the immutable
+/// `usig/<base>.sig` it describes (part of the `usig:<base>` CAS entry).
+fn drv_usig_sigh_path(cache_dir : String, usig_base : String) -> String {
+  cache_dir + "/usig/" + usig_base + ".sigh"
+}
+
+///|
+/// The recorded sha256 of `usig/<base>.sig`, if present and well-formed.
+fn drv_read_usig_sigh(world : World, cache_dir : String, usig_base : String) -> Option[String] {
+  match fs_read(world, drv_usig_sigh_path(cache_dir, usig_base)) {
+    Ok(t) =>
+      if t.length() == 64 && drv_is_lower_hex_slice(t, 0, 64) {
+        Some(t)
+      } else {
+        None
+      }
+    Err(_) => None
+  }
+}
+
+///|
+/// Hashes a unit signature text and records it beside its `usig` entry.
+fn drv_record_usig_sigh(world : World, cache_dir : String, usig_base : String, sig_txt : String) -> String {
+  let h = sha256_hex(sig_txt)
+  let p = drv_usig_sigh_path(cache_dir, usig_base)
+  if !drv_is_regular_file(p) {
+    let _ = drv_write_cas_text_atomic(world, p, h)
+  }
+  h
+}
+
+///|
+/// CAS key of the package signature summary: `summarize_file_sigs` is a pure
+/// function of the package name and the ordered unit signature texts (this
+/// path has no imports), so the key is the compiler fingerprint (`pionc`
+/// image, QBE, runtime, target, salt) + package name + every unit's text hash.
+fn drv_fsum_key(compiler_fp : String, pkg_name : String, sig_hashes : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("fsum-v1\n")
+  sb.write_string(compiler_fp)
+  sb.write_string("\n")
+  sb.write_string(pkg_name)
+  sb.write_string("\n")
+  sb.write_string(sig_hashes.length().to_string())
+  sb.write_string("\n")
+  let mut i = 0
+  while i < sig_hashes.length() {
+    sb.write_string(sig_hashes[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sha256_hex(sb.to_string())
+}
+
+///|
+fn drv_fsum_path(cache_dir : String, key : String) -> String {
+  cache_dir + "/usig/" + key + ".fsum"
+}
+
+///|
+/// Text form of a `FileSigsSummary` (`drv_fsum_decode` inverts it). Function
+/// effects are written as the `#feff` rows `parse_feff_lines` reads, sorted
+/// by function key, so equal summaries always encode to equal texts.
+fn drv_fsum_encode(s : FileSigsSummary) -> String {
+  let sb = StringBuilder()
+  sb.write_string("fsum1\nh ")
+  sb.write_string(s.sigs_hash)
+  sb.write_string("\nu ")
+  let mut i = 0
+  while i < s.const_units.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(s.const_units[i].to_string())
+    i = i + 1
+  }
+  sb.write_string("\nb ")
+  sb.write_string(if s.const_has_cycle { "1" } else { "0" })
+  sb.write_string(if s.const_has_ambiguous_method { "1" } else { "0" })
+  sb.write_string(if s.has_main { "1" } else { "0" })
+  sb.write_string("\no ")
+  sb.write_string(s.const_init_order.length().to_string())
+  sb.write_string("\n")
+  i = 0
+  while i < s.const_init_order.length() {
+    sb.write_string(s.const_init_order[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
+  let keys = s.unit_fn_effects.keys()
+  keys.sort()
+  sb.write_string("e ")
+  sb.write_string(keys.length().to_string())
+  sb.write_string("\n")
+  i = 0
+  while i < keys.length() {
+    match s.unit_fn_effects.get(keys[i]) {
+      Some(e) => {
+        sb.write_string("#feff ")
+        sb.write_string(keys[i])
+        sb.write_string("|")
+        if e.writes_any {
+          sb.write_string("F")
+        }
+        if e.mutates_any_array {
+          sb.write_string("A")
+        }
+        if e.has_custom_eq_risk {
+          sb.write_string("E")
+        }
+        if e.has_arg_call {
+          sb.write_string("C")
+        }
+        sb.write_string("|")
+        sb.write_string(drv_join_char(e.written_fields, ","))
+        sb.write_string("|")
+        sb.write_string(drv_join_char(e.callees, ","))
+        sb.write_string("\n")
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  sb.write_string("end\n")
+  sb.to_string()
+}
+
+///|
+/// Parses `drv_fsum_encode` output; `None` on any malformed or truncated text.
+fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
+  let lines = drv_split_lines(txt)
+  if lines.length() < 6 || lines[0] != "fsum1" || lines[lines.length() - 1] != "end" {
+    return None
+  }
+  if !drv_starts_with(lines[1], "h ") || !drv_starts_with(lines[2], "u ") ||
+    !drv_starts_with(lines[3], "b ") || !drv_starts_with(lines[4], "o ") {
+    return None
+  }
+  let sigs_hash = slice_str(lines[1], 2, lines[1].length())
+  let units_s = slice_str(lines[2], 2, lines[2].length())
+  let const_units : Array[Int] = []
+  if units_s.length() > 0 {
+    let parts = units_s.split(",")
+    let mut pi = 0
+    while pi < parts.length() {
+      match parts[pi].to_int() {
+        Some(v) => const_units.push(v)
+        None => return None
+      }
+      pi = pi + 1
+    }
+  }
+  let bits = slice_str(lines[3], 2, lines[3].length())
+  if bits.length() != 3 {
+    return None
+  }
+  let n_order = match slice_str(lines[4], 2, lines[4].length()).to_int() {
+    Some(v) => v
+    None => return None
+  }
+  let e_line = 5 + n_order
+  if n_order < 0 || e_line >= lines.length() - 1 || !drv_starts_with(lines[e_line], "e ") {
+    return None
+  }
+  let order : Array[String] = []
+  let mut oi = 0
+  while oi < n_order {
+    order.push(lines[5 + oi])
+    oi = oi + 1
+  }
+  let n_eff = match slice_str(lines[e_line], 2, lines[e_line].length()).to_int() {
+    Some(v) => v
+    None => return None
+  }
+  if n_eff < 0 || e_line + 1 + n_eff != lines.length() - 1 {
+    return None
+  }
+  let feffs : Array[String] = []
+  let mut ei = 0
+  while ei < n_eff {
+    feffs.push(lines[e_line + 1 + ei])
+    ei = ei + 1
+  }
+  let effects = parse_feff_lines(feffs)
+  if effects.length() != n_eff {
+    return None
+  }
+  Some(FileSigsSummary::{
+    sigs_hash,
+    const_units,
+    const_init_order: order,
+    const_has_cycle: str_code_at(bits, 0) == 49,
+    const_has_ambiguous_method: str_code_at(bits, 1) == 49,
+    has_main: str_code_at(bits, 2) == 49,
+    unit_fn_effects: effects,
+  })
+}
+
+///|
+/// `summarize_file_sigs(pkg_name, file_sigs)` through the package summary CAS
+/// entry `fsum:<drv_fsum_key>` (`usig/<key>.fsum`): a no-op build or an edit
+/// that leaves every unit signature unchanged reuses the summary (and its
+/// constant-initialization plan) without loading the cached unit signature
+/// texts. On a miss every text is loaded (a unit whose cached text cannot be
+/// read is parsed again and marked dirty) and the summary is stored.
+/// `PION_SIG_VERIFY_DEMAND=1` recomputes on every hit and fails on any
+/// difference from the cached summary; `PION_SIG_FORCE_FULL=1` skips the lookup.
+fn drv_cached_file_sigs_summary(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  compiler_fp : String,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  usig_paths : Array[String],
+  sig_hashes : Array[String],
+  sig_loaded : Array[Bool],
+  file_sigs : Array[String],
+  has_usig : Array[Bool],
+  parsed_dirty : Array[Option[SourceFile]],
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Result[FileSigsSummary, String] {
+  let key = drv_fsum_key(compiler_fp, pkg_name, sig_hashes)
+  let fsum_p = drv_fsum_path(cache_dir, key)
+  let cas_key = "fsum:" + key
+  let verify = drv_env_str(world, "PION_SIG_VERIFY_DEMAND") == "1"
+  let trace = drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1"
+  // `PION_SIG_FORCE_FULL=1` (A/B timing of the full planner) always recomputes.
+  let force_full = drv_env_str(world, "PION_SIG_FORCE_FULL") == "1"
+  let cached : Option[FileSigsSummary] = if !force_full &&
+    drv_is_regular_file(fsum_p) &&
+    drv_cas_pin_and_verify_ex(world, cache_dir, pin, [cas_key], [fsum_p], false) {
+    match fs_read(world, fsum_p) {
+      Ok(t) => drv_fsum_decode(t)
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  if trace {
+    io_eprintln(
+      world,
+      "[cas] fsum=" + pkg_name + (if cached is Some(_) { " HIT" } else { " MISS" }) + " key=" + drv_prefix16(key),
+    )
+  }
+  match cached {
+    Some(s) =>
+      if !verify {
+        return Ok(s)
+      }
+    None => ()
+  }
+  let mut all_cached_texts = true
+  let parse_diags : Array[Diagnostic] = []
+  let mut ui = 0
+  while ui < file_sigs.length() {
+    if !sig_loaded[ui] {
+      match fs_read(world, usig_paths[ui]) {
+        Ok(t) => file_sigs[ui] = t
+        Err(_) => {
+          let pr = parse_source(paths[ui], sources[ui])
+          let mut di = 0
+          while di < pr.diagnostics.length() {
+            parse_diags.push(pr.diagnostics[di])
+            di = di + 1
+          }
+          file_sigs[ui] = emit_file_sig_entries(pr.file)
+          has_usig[ui] = false
+          parsed_dirty[ui] = Some(pr.file)
+          all_cached_texts = false
+        }
+      }
+      sig_loaded[ui] = true
+    }
+    ui = ui + 1
+  }
+  if parse_diags.length() > 0 {
+    return Err(check_result_to_json(parse_diags))
+  }
+  let fresh = summarize_file_sigs(pkg_name, file_sigs)
+  match cached {
+    Some(s) => {
+      let want = drv_fsum_encode(fresh)
+      if drv_fsum_encode(s) != want {
+        return Err(
+          "PION_SIG_VERIFY_DEMAND mismatch: cached package signature summary `" + cas_key +
+          "` of `" + pkg_name + "` differs from the recomputed one",
+        )
+      }
+      match drv_fsum_decode(want) {
+        Some(rt) =>
+          if drv_fsum_encode(rt) != want {
+            return Err("PION_SIG_VERIFY_DEMAND mismatch: package signature summary of `" + pkg_name + "` does not round-trip")
+          }
+        None => return Err("PION_SIG_VERIFY_DEMAND mismatch: package signature summary of `" + pkg_name + "` does not decode")
+      }
+    }
+    None =>
+      // Only a summary of exactly the hashed texts is recorded under `key`.
+      if all_cached_texts {
+        let txt = drv_fsum_encode(fresh)
+        if drv_write_cas_text_atomic(world, fsum_p, txt) {
+          drv_cas_pin_add(pin, cas_key)
+          new_keys.push(cas_key)
+          new_sizes.push(txt.length().to_int64())
+        }
+      }
+  }
+  Ok(fresh)
+}
+
+///|
 fn drv_emit_isolated_unit(
   prep : PreparedPackage, idx : Int, release : Bool, target : String,
   entry_symbol : String, no_main : Bool, mask : Int,
@@ -19921,10 +20447,10 @@ fn drv_build_targets_with_pin(
   let paths = loaded.paths
   let sources = loaded.sources
 
-  // Keep parsing and type checking on the single-thread RC path.
-  let src_hashes = drv_parallel_prehash(world, sources, 1)
-
   let cache_dir = drv_resolve_cache_dir(world)
+  // Keep parsing and type checking on the single-thread RC path.
+  let src_hashes = drv_prehash_stat_cached(world, cache_dir, paths, sources)
+
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let _ = fs_mkdir_p(world, cache_dir + "/ssa")
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -19994,6 +20520,11 @@ fn drv_build_targets_with_pin(
     let usig_paths_all : Array[String] = []
     let ustub_paths_all : Array[String] = []
     let usig_keys_all : Array[String] = []
+    let usig_bases_all : Array[String] = []
+    // Unit signature text hashes (`.sigh`) and whether `file_sigs[ui]` holds
+    // the text: a cached package summary (`drv_fsum_key`) needs only hashes.
+    let sig_hashes : Array[String] = []
+    let sig_loaded : Array[Bool] = []
     let mut ui = 0
     while ui < n_units {
       let usig_base = fp_pre + "_" + src_hashes[ui]
@@ -20003,8 +20534,11 @@ fn drv_build_targets_with_pin(
       usig_paths_all.push(usig_p)
       ustub_paths_all.push(ustub_p)
       usig_keys_all.push(usig_key)
+      usig_bases_all.push(usig_base)
       has_usig.push(false)
       file_sigs.push("")
+      sig_hashes.push("")
+      sig_loaded.push(false)
       if drv_is_regular_file(usig_p) && drv_is_regular_file(ustub_p) {
         cand_usig_idxs.push(ui)
         cand_usig_keys.push(usig_key)
@@ -20038,13 +20572,23 @@ fn drv_build_targets_with_pin(
           )
         }
         if ok_u {
-          match fs_read(world, usig_paths_all[uidx]) {
-            Ok(sig_txt) => {
+          match drv_read_usig_sigh(world, cache_dir, usig_bases_all[uidx]) {
+            Some(h) => {
               has_usig[uidx] = true
-              file_sigs[uidx] = sig_txt
+              sig_hashes[uidx] = h
               n_usig_hits = n_usig_hits + 1
             }
-            Err(_) => ()
+            None =>
+              match fs_read(world, usig_paths_all[uidx]) {
+                Ok(sig_txt) => {
+                  has_usig[uidx] = true
+                  file_sigs[uidx] = sig_txt
+                  sig_loaded[uidx] = true
+                  sig_hashes[uidx] = drv_record_usig_sigh(world, cache_dir, usig_bases_all[uidx], sig_txt)
+                  n_usig_hits = n_usig_hits + 1
+                }
+                Err(_) => ()
+              }
           }
         }
         ci = ci + 1
@@ -20073,6 +20617,8 @@ fn drv_build_targets_with_pin(
             di = di + 1
           }
           file_sigs[ui] = emit_file_sig_entries(pr.file)
+          sig_loaded[ui] = true
+          sig_hashes[ui] = sha256_hex(file_sigs[ui])
           parsed_dirty.push(Some(pr.file))
         }
         ui = ui + 1
@@ -20080,7 +20626,26 @@ fn drv_build_targets_with_pin(
       if parse_diags.length() > 0 {
         return Err(check_result_to_json(parse_diags))
       }
-      let summary = summarize_file_sigs(pkg_name, file_sigs)
+      let summary = match drv_cached_file_sigs_summary(
+        world,
+        cache_dir,
+        pin,
+        compiler_fp,
+        pkg_name,
+        paths,
+        sources,
+        usig_paths_all,
+        sig_hashes,
+        sig_loaded,
+        file_sigs,
+        has_usig,
+        parsed_dirty,
+        unit_new_keys,
+        unit_new_sizes,
+      ) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
       if summary.const_has_cycle || summary.const_has_ambiguous_method {
         let prep = match cli_prepare_qbe_units(pkg_name, paths, sources) {
           Err(diag_json) => return Err(diag_json)
@@ -20118,7 +20683,9 @@ fn drv_build_targets_with_pin(
         let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
         let mut wrote_u = false
         if !drv_is_regular_file(usig_p) {
-          if drv_write_cas_text_atomic(world, usig_p, emit_file_sig_entries(prep.pkg.files[ui])) {
+          let sig_txt = emit_file_sig_entries(prep.pkg.files[ui])
+          if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
+            let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
             wrote_u = true
           }
         }
@@ -20345,7 +20912,7 @@ fn drv_build_targets_with_pin(
       let early_pkg_link_key = if prof_mask != 0 {
         pkg_link_key
       } else {
-        drv_link_content_key(world, pkg_link_key, hit_objs, single_file_hash_memo)
+        drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, single_file_hash_memo)
       }
       match
         drv_try_hit_native_bin(
@@ -20462,6 +21029,7 @@ fn drv_build_targets_with_pin(
               let mut wrote_u = false
               if !drv_is_regular_file(usig_p) {
                 if drv_write_cas_text_atomic(world, usig_p, file_sigs[ui]) {
+                  let _ = drv_record_usig_sigh(world, cache_dir, usig_base, file_sigs[ui])
                   wrote_u = true
                 }
               }
@@ -21141,7 +21709,7 @@ fn drv_build_targets_with_pin(
       let early_single_link_key = if prof_mask != 0 {
         single_link_key
       } else {
-        drv_link_content_key(world, single_link_key, [obj_path], single_file_hash_memo)
+        drv_link_content_key(world, cache_dir, single_link_key, [obj_path], single_file_hash_memo)
       }
       match
         drv_try_hit_native_bin(
@@ -34378,6 +34946,7 @@ fn drv_cache_clear_impl(
   let s_ssa = drv_clear_dir_files(world, drv_join_path(cache_dir, "ssa"))
   let s_usig = drv_clear_dir_files(world, drv_join_path(cache_dir, "usig"))
   let s_ccver = drv_clear_dir_files(world, drv_join_path(cache_dir, "ccver"))
+  let s_hstat = drv_clear_dir_files(world, drv_join_path(cache_dir, "hstat"))
   let orphan_stamp = drv_join_path(cache_dir, ".last_orphan_sweep")
   if drv_lstat_kind(orphan_stamp) == 1 {
     let _ = fs_remove(world, orphan_stamp)
@@ -34393,7 +34962,8 @@ fn drv_cache_clear_impl(
   s_sig.files +
   s_ssa.files +
   s_usig.files +
-  s_ccver.files
+  s_ccver.files +
+  s_hstat.files
   let mut removed_bytes = s_obj.bytes +
   s_rt.bytes +
   s_bin.bytes +
@@ -34403,7 +34973,8 @@ fn drv_cache_clear_impl(
   s_sig.bytes +
   s_ssa.bytes +
   s_usig.bytes +
-  s_ccver.bytes
+  s_ccver.bytes +
+  s_hstat.bytes
   let index_kind = drv_lstat_kind(index_path)
   if index_kind != 0 && index_kind != 1 {
     c_fs_unlock(lk)
@@ -34503,13 +35074,14 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_sig2 = drv_bucket_stats(world, cache_dir, "usig")
     let s_sig3 = drv_bucket_stats(world, cache_dir, "ssa")
     let s_ccver = drv_bucket_stats(world, cache_dir, "ccver")
+    let s_hstat = drv_bucket_stats(world, cache_dir, "hstat")
     let s_git = drv_dir_stats(world, drv_git_cache_root(world))
     let bin_files = s_bin1.files + s_bin2.files + s_bin3.files + s_tmeta.files
     let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_bin3.bytes + s_tmeta.bytes
     let sig_files = s_sig1.files + s_sig2.files + s_sig3.files
     let sig_bytes = s_sig1.bytes + s_sig2.bytes + s_sig3.bytes
-    let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_git.files
-    let total_bytes = s_obj.bytes + bin_bytes + sig_bytes + s_ccver.bytes + s_git.bytes
+    let total_files = s_obj.files + bin_files + sig_files + s_ccver.files + s_hstat.files + s_git.files
+    let total_bytes = s_obj.bytes + bin_bytes + sig_bytes + s_ccver.bytes + s_hstat.bytes + s_git.bytes
     if as_json {
       let sb = StringBuilder()
       sb.write_string("{\"ok\":true,\"cache_dir\":")

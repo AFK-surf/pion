@@ -694,6 +694,14 @@ char *pion_cli_lpath_identity(const char *path) {
     return out;
 }
 
+/* No stable (ino, ctime_ns) pair is cheap to get here: the driver's
+ * source-hash cache stays off and every source is hashed (fail-open). */
+char *pion_cli_stat_fp(const char *path, int64_t racy_ms) {
+    (void)path;
+    (void)racy_ms;
+    return NULL;
+}
+
 int32_t pion_cli_lpath_is_coarse(const char *path) {
     if (!path || !*path) return 1;
     wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
@@ -1661,6 +1669,49 @@ char *pion_cli_lpath_identity(const char *path) {
                      kind,
                      (unsigned long long)st.st_dev,
                      (unsigned long long)st.st_ino);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return NULL;
+    return pion_cli_strdup(buf);
+}
+
+/* Fingerprint of a regular file for the driver's hash caches:
+ * "<s|r>:<dev>:<ino>:<size>:<mtime ns>:<ctime ns>" (hex), NULL if `path` is
+ * not a regular file. Any write moves ctime to "now" (userspace cannot set
+ * it), so an unchanged fingerprint means unchanged content -- unless the file
+ * changed again within the timestamp granularity of its last change. Such a
+ * file is "r" (racy): changed less than `racy_ms` ago (at least 5 s when both
+ * timestamps have a zero nanosecond part, i.e. a coarse file system or clock),
+ * and the caller must hash it and not cache the result. A clock running
+ * behind the file's timestamps also reads as racy. */
+char *pion_cli_stat_fp(const char *path, int64_t racy_ms) {
+    if (!path || !*path) return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+#ifdef __APPLE__
+    int64_t ms = (int64_t)st.st_mtimespec.tv_sec, mn = (int64_t)st.st_mtimespec.tv_nsec;
+    int64_t cs = (int64_t)st.st_ctimespec.tv_sec, cn = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+    int64_t ms = (int64_t)st.st_mtim.tv_sec, mn = (int64_t)st.st_mtim.tv_nsec;
+    int64_t cs = (int64_t)st.st_ctim.tv_sec, cn = (int64_t)st.st_ctim.tv_nsec;
+#endif
+    int64_t m_ns = ms * 1000000000LL + mn;
+    int64_t c_ns = cs * 1000000000LL + cn;
+    int64_t chg = m_ns > c_ns ? m_ns : c_ns;
+    struct timespec now;
+    int racy = 1;
+    if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
+        int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+        int64_t window = racy_ms > 0 ? racy_ms * 1000000LL : 0;
+        if (racy_ms > 0 && mn == 0 && cn == 0 && window < 5000000000LL) window = 5000000000LL;
+        racy = now_ns < chg || now_ns - chg < window;
+    }
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%c:%llx:%llx:%llx:%llx:%llx",
+                     racy ? 'r' : 's',
+                     (unsigned long long)st.st_dev,
+                     (unsigned long long)st.st_ino,
+                     (unsigned long long)st.st_size,
+                     (unsigned long long)m_ns,
+                     (unsigned long long)c_ns);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return NULL;
     return pion_cli_strdup(buf);
 }
