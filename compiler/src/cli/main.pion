@@ -4088,6 +4088,69 @@ fn drv_load_targets(
 }
 
 ///|
+/// Same as `drv_load_targets`, but also captures `drv_cli_stat_fp` immediately
+/// BEFORE reading each file so `drv_prehash_stat_cached` can require
+/// `pre_fp == post_fp` (closing any mid-read stall window without relying on
+/// the 2 s racy heuristic).
+fn drv_load_targets_with_pre_fps(
+  world : World,
+  targets : Array[String],
+) -> Result[(DrvLoaded, Array[String]), String] {
+  if targets.length() == 0 {
+    return Err("no input files specified")
+  }
+  let pkg_name = drv_basename_pkg(targets[0])
+  let paths : Array[String] = []
+  let sources : Array[String] = []
+  let pre_fps : Array[String] = []
+  let mut t = 0
+  while t < targets.length() {
+    let target = targets[t]
+    if !fs_exists(world, target) {
+      return Err("path does not exist: " + target)
+    }
+    if fs_is_dir(world, target) {
+      let entries = fs_list_dir(world, target)
+      let mut i = 0
+      while i < entries.length() {
+        let name = entries[i]
+        if drv_is_source_file(name) {
+          let fpath = drv_join_path(target, name)
+          let pfp = match drv_cli_stat_fp(world, fpath) {
+            Some(f) => f
+            None => ""
+          }
+          match fs_read(world, fpath) {
+            Err(msg) => return Err("failed to read " + fpath + ": " + msg)
+            Ok(content) => {
+              paths.push(fpath)
+              sources.push(content)
+              pre_fps.push(pfp)
+            }
+          }
+        }
+        i = i + 1
+      }
+    } else {
+      let pfp = match drv_cli_stat_fp(world, target) {
+        Some(f) => f
+        None => ""
+      }
+      match fs_read(world, target) {
+        Err(msg) => return Err("failed to read " + target + ": " + msg)
+        Ok(content) => {
+          paths.push(target)
+          sources.push(content)
+          pre_fps.push(pfp)
+        }
+      }
+    }
+    t = t + 1
+  }
+  Ok((DrvLoaded::{ pkg_name: pkg_name, paths: paths, sources: sources }, pre_fps))
+}
+
+///|
 /// Same as `drv_load_targets`, but records each enumerated directory's snapshot
 /// directly from its `fs_list_dir` entries (used by `pionc lint`).
 fn drv_load_targets_with_snaps(
@@ -19737,27 +19800,32 @@ fn drv_cli_stat_fp(world : World, path : String) -> Option[String] {
 /// Source hashes (`drv_parallel_prehash`: sha256 of each loaded source text),
 /// reusing the hash of a file whose stat fingerprint (`dev`, `ino`, `size`,
 /// `mtime_ns`, `ctime_ns`) is unchanged since a build recorded it in
-/// `<cache>/hstat/<sha256 of the path list>.tsv`. The fingerprint is taken
-/// after the text was read: a write after the read moves `ctime`, so a match
-/// means the text read is the text hashed back then. Racy files (changed
-/// within the timestamp granularity, `pion_cli_stat_fp`) and platforms with
-/// no fingerprint are always hashed and never recorded.
+/// `<cache>/hstat/<sha256 of the path list>.tsv`. The fingerprint is sampled
+/// both BEFORE (`pre_fps[i]`) and AFTER reading the source text: only when
+/// both snapshots are identical and non-racy (`s:`) is the entry reused or
+/// recorded, preventing a mid-read stall or write from pairing a new stat with
+/// old bytes. Racy files (changed within the timestamp granularity,
+/// `pion_cli_stat_fp`) and platforms with no fingerprint are always hashed and
+/// never recorded.
 fn drv_prehash_stat_cached(
   world : World,
   cache_dir : String,
   paths : Array[String],
   sources : Array[String],
+  pre_fps : Array[String],
 ) -> Array[String] {
   let n = paths.length()
   let fps : Array[String] = []
   let mut i = 0
   while i < n {
     let p = paths[i]
-    let fp = if p.contains("\t") || p.contains("\n") {
+    let pre = if i < pre_fps.length() { pre_fps[i] } else { "" }
+    let fp = if p.contains("\t") || p.contains("\n") ||
+      pre.length() <= 2 || str_code_at(pre, 0) != 115 {
       ""
     } else {
       match drv_cli_stat_fp(world, p) {
-        Some(f) => f
+        Some(f) => if f == pre { f } else { "" }
         None => ""
       }
     }
@@ -20435,12 +20503,20 @@ fn drv_build_targets_with_pin(
       None => ()
     }
   }
-  let loaded = match inline_loaded {
-    Some(v) => v
+  let empty_fps : Array[String] = []
+  let (loaded, pre_fps) = match inline_loaded {
+    Some(v) => (v, empty_fps)
     None =>
-      match drv_load_targets(world, targets) {
-        Err(msg) => return Err(msg)
-        Ok(v) => v
+      if targets.length() > 1 || (targets.length() == 1 && fs_is_dir(world, targets[0])) {
+        match drv_load_targets_with_pre_fps(world, targets) {
+          Err(msg) => return Err(msg)
+          Ok(pair) => pair
+        }
+      } else {
+        match drv_load_targets(world, targets) {
+          Err(msg) => return Err(msg)
+          Ok(v) => (v, empty_fps)
+        }
       }
   }
   let pkg_name = loaded.pkg_name
@@ -20449,7 +20525,13 @@ fn drv_build_targets_with_pin(
 
   let cache_dir = drv_resolve_cache_dir(world)
   // Keep parsing and type checking on the single-thread RC path.
-  let src_hashes = drv_prehash_stat_cached(world, cache_dir, paths, sources)
+  // Only multi-file unit builds use `hstat/` (single-file and `-e`/stdin
+  // builds hash directly without creating per-script `hstat/*.tsv` files).
+  let src_hashes = if inline_loaded is None && paths.length() > 1 {
+    drv_prehash_stat_cached(world, cache_dir, paths, sources, pre_fps)
+  } else {
+    drv_parallel_prehash(world, sources, 1)
+  }
 
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let _ = fs_mkdir_p(world, cache_dir + "/ssa")

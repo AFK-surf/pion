@@ -89,11 +89,46 @@ expect_run() {
   got=$("$BIN") || fail "$2: run failed"
   [ "$got" = "$1" ] || fail "$2: output '$got', want '$1'"
 }
-# same_as_cold <what>: a cold build of the current sources links the same bytes
+# same_as_cold <what>: a cold build of the current sources links the same bytes.
+# On Darwin, `ld` linker-signs a MISS while a CAS bin HIT re-signs via
+# `codesign --force --sign -`, changing `LC_CODE_SIGNATURE`/`__LINKEDIT`
+# padding while leaving `LC_UUID` and every code/data segment byte-identical.
 same_as_cold() {
   inc="$BIN"
   build "$TMP_DIR/cold$N" || fail "$1: cold build failed"
-  cmp -s "$inc" "$BIN" || fail "$1: incremental binary differs from a cold build"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    python3 - "$inc" "$BIN" <<'PY' || fail "$1: incremental binary differs from a cold build"
+import struct, sys
+
+def macho_sig(path):
+    data = open(path, "rb").read()
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        sys.exit(2)
+    hdr_end = 32 + sizeofcmds
+    off = 32
+    uuid = None
+    segs = []
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0x1B:  # LC_UUID
+            uuid = data[off + 8 : off + 24]
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            name = data[off + 8 : off + 24].split(b"\0", 1)[0]
+            fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
+            if name != b"__LINKEDIT":
+                start = max(fileoff, hdr_end) if fileoff < hdr_end else fileoff
+                segs.append((name, data[start : fileoff + filesize]))
+        off += cmdsize
+    if uuid is None or not segs:
+        sys.exit(2)
+    return (uuid, segs)
+
+sys.exit(0 if macho_sig(sys.argv[1]) == macho_sig(sys.argv[2]) else 1)
+PY
+  else
+    cmp -s "$inc" "$BIN" || fail "$1: incremental binary differs from a cold build"
+  fi
 }
 
 echo "=== fsum/hstat/osha [1/5]: cold, first incremental (MISS), no-op (HIT) ==="
