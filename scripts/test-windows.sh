@@ -61,6 +61,7 @@ CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
+DEADLINE_PID=""
 dump_active_bg_logs() {
   for _pair in \
     "p98:$P98_PID:$TMP_DIR/p98.log" \
@@ -82,6 +83,11 @@ dump_active_bg_logs() {
 }
 cleanup() {
   _ec=$?
+  if [ -n "$DEADLINE_PID" ]; then
+    kill "$DEADLINE_PID" 2>/dev/null || true
+    wait "$DEADLINE_PID" 2>/dev/null || true
+    DEADLINE_PID=""
+  fi
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
@@ -475,6 +481,58 @@ else
 fi
 
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
+# In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
+# kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
+# self-deadline watchdog at job_elapsed=155s (25s before hard cancel) that
+# dumps active background logs and MSVC traces cleanly before terminating.
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
+  _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
+  _WD_PID="$(cat "/proc/$$/winpid" 2>/dev/null || printf '%s' "$$")"
+  python3 - "$_WD_PID" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-155}" <<'PYWD' &
+import os, signal, subprocess, sys, time
+try:
+    parent_pid = int(sys.argv[1])
+    start_epoch = int(sys.argv[2])
+    tmp_dir = sys.argv[3]
+    limit_s = int(sys.argv[4])
+except (IndexError, ValueError):
+    sys.exit(0)
+rem = (start_epoch + limit_s) - time.time()
+if rem > 0:
+    time.sleep(rem)
+sys.stderr.write(f"\n=== [CI SELF-DEADLINE {int(time.time() - start_epoch)}s] dumping active logs before 180s hard cancel ===\n")
+for label, fname in (
+    ("p98", "p98.log"),
+    ("p120", "p120.log"),
+    ("link_test", "p_link_test_section.log"),
+    ("core_test", "core_test.log"),
+    ("tls", "tls.log"),
+    ("msvc_cstub", "msvc_cstub.log"),
+    ("msvc_build1_trace", "win_msvc_cstub_1.trace"),
+):
+    p = os.path.join(tmp_dir, fname)
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-40:]
+            sys.stderr.write(f"=== [deadline tail: {label}] ===\n")
+            sys.stderr.writelines(lines)
+        except OSError:
+            pass
+sys.stderr.flush()
+if sys.platform == "win32":
+    try:
+        subprocess.run(["taskkill", "/PID", str(parent_pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except OSError:
+        pass
+else:
+    try:
+        os.kill(parent_pid, signal.SIGTERM)
+    except OSError:
+        pass
+PYWD
+  DEADLINE_PID="$!"
+fi
 # The long, independent steps (each with its own CAS) overlap the rest of [5/5]:
 # p98 (two >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI +
 # COFF unwind + seed frame validation), the core unit tests and the std/tls
@@ -504,9 +562,12 @@ fi
 # Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
 # + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
 # simultaneously thrash p98 + p120 + MSVC clang++ (--jobs 2) + core-test + foreground.
-# MSVC INCLUDE/LIB/PATH are discovered directly from VS + Windows Kits 10 in Python
-# (~30 ms instead of 19-41 s for vcvars64.bat), falling back to vcvars64.bat only
-# if the standard layout is absent.
+# MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
+# Python (~50-280 ms instead of 5-41 s for vcvars64.bat), falling back to
+# vcvars64.bat only if the standard layout is absent.
+# Tradeoff: vcvars64.bat itself is not exercised on standard CI runners; pionc
+# only inspects LIB/LINK/_LINK_/CL/_CL_ and whitelists system LIB roots by
+# path prefix (`cas.pion:cas_is_windows_system_lib_dir`), matching vcvars64.bat.
 cat <<'MSVCEOF' > "$TMP_DIR/run_msvc_cstub_job.sh"
 #!/bin/sh
 set -eu
@@ -606,7 +667,7 @@ version = "0.1.0"
 
 [link.windows]
 c_sources = ["compat/c1.c", "native/m1.cpp", "native/m2.cpp", "native/m3.c"]
-cc_flags = ["-O0", "-Icompat", "-Inative", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
+cc_flags = ["-O2", "-Icompat", "-Inative", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
 EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_host/src/lib.pion"
 extern "C" fn msvc_c1() -> Int = "msvc_c1"
@@ -632,7 +693,7 @@ msvc_host = { path = "../msvc_host" }
 
 [link]
 c_sources = ["app_c.c"]
-cc_flags = ["-O0"]
+cc_flags = ["-O2"]
 EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_app/src/main.pion"
 import "msvc_host"
@@ -697,6 +758,15 @@ def discover_msvc_direct(vs_root):
     if not os.path.isdir(msvc_base):
         return None, f"no_msvc_base:{msvc_base}"
     msvc_vers = sorted(os.listdir(msvc_base), key=ver_key, reverse=True)
+    default_txt = os.path.join(vs_root, "VC", "Auxiliary", "Build", "Microsoft.VCToolsVersion.default.txt")
+    if os.path.isfile(default_txt):
+        try:
+            with open(default_txt, "r", encoding="utf-8", errors="ignore") as df:
+                def_ver = df.read().strip()
+            if def_ver and def_ver in msvc_vers:
+                msvc_vers = [def_ver] + [v for v in msvc_vers if v != def_ver]
+        except OSError:
+            pass
     msvc_dir = None
     for v in msvc_vers:
         cand = os.path.join(msvc_base, v)
