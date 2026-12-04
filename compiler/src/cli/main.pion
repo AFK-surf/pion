@@ -12470,6 +12470,47 @@ fn drv_try_hit_native_bin(
 }
 
 ///|
+/// Link-level early cutoff: the CAS `bin/` key of a native executable is
+/// derived from the SHA-256 of every linked object, in link order, together
+/// with the running `pionc` image id and `$PION_CACHE_SALT`, instead of from
+/// the inputs' fingerprints (`drv_bin_key` still folds in the runtime, link
+/// options and toolchain). A linked executable is a pure function of those
+/// bytes and `pionc`'s link recipe, so an edit that leaves every object
+/// byte-identical (a comment after the last code line, a `test` or `bench`
+/// block stripped from the build) reuses the cached executable, while anything
+/// that reaches codegen — including a shifted line baked into a panic/assert
+/// site — or a `pionc` upgrade / `$PION_CACHE_SALT` change relinks. Not used
+/// for `--profile` builds (see the caller). Falls back to `input_key` when an
+/// object cannot be read.
+fn drv_link_content_key(
+  world : World,
+  input_key : String,
+  obj_paths : Array[String],
+  memo : Map[String, String],
+) -> String {
+  let salt = drv_env_str(world, "PION_CACHE_SALT")
+  let sb = StringBuilder()
+  sb.write_string("objs-v1|self:")
+  sb.write_string(drv_self_image_id())
+  sb.write_string("|salt:")
+  sb.write_string(salt.length().to_string())
+  sb.write_char(':')
+  sb.write_string(salt)
+  let mut i = 0
+  while i < obj_paths.length() {
+    match drv_sha256_file(obj_paths[i], memo) {
+      Some(h) => {
+        sb.write_char('|')
+        sb.write_string(h)
+      }
+      None => return input_key
+    }
+    i = i + 1
+  }
+  sha256_hex(sb.to_string())
+}
+
+///|
 fn drv_link_native_bin_cached(
   world : World,
   cache_dir : String,
@@ -12478,16 +12519,24 @@ fn drv_link_native_bin_cached(
   ld_ver : String,
   sysroot : String,
   root_pkg : String,
-  link_key : String,
+  input_link_key : String,
   obj_paths : Array[String],
   rt_lib : String,
   link_opts : DrvLinkOpts,
   out_bin_arg : String,
   has_local_cstub : Bool,
+  content_cutoff : Bool,
   cc_ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   pin : DrvCasPinSession,
 ) -> Result[String, String] {
+  // Profiling builds keep input keys: their merged `.syms` sidecar lives next
+  // to the cached executable and differs whenever a line moves.
+  let link_key = if !content_cutoff {
+    input_link_key
+  } else {
+    drv_link_content_key(world, input_link_key, obj_paths, file_hash_memo)
+  }
   match
     drv_try_hit_native_bin(
       world,
@@ -19009,6 +19058,7 @@ fn drv_build_targets_with_pin(
           link_opts,
           out_bin_arg,
           built.has_local_cstub,
+          prof_mask == 0,
           built.cc_ver_cache,
           built.file_hash_memo,
           pin,
@@ -19419,6 +19469,11 @@ fn drv_build_targets_with_pin(
       }
     }
     if miss_indices.length() == 0 {
+      let early_pkg_link_key = if prof_mask != 0 {
+        pkg_link_key
+      } else {
+        drv_link_content_key(world, pkg_link_key, obj_paths, single_file_hash_memo)
+      }
       match
         drv_try_hit_native_bin(
           world,
@@ -19426,7 +19481,7 @@ fn drv_build_targets_with_pin(
           qbe_target,
           sysroot,
           pkg_name,
-          pkg_link_key,
+          early_pkg_link_key,
           unit_link_rt_lib,
           link_opts,
           out_bin_arg,
@@ -19897,6 +19952,7 @@ fn drv_build_targets_with_pin(
       link_opts,
       out_bin_arg,
       false,
+      prof_mask == 0,
       single_cc_ver_cache,
       single_file_hash_memo,
       pin,
@@ -20066,6 +20122,11 @@ fn drv_build_targets_with_pin(
           Ok(p) => p
         }
       }
+      let early_single_link_key = if prof_mask != 0 {
+        single_link_key
+      } else {
+        drv_link_content_key(world, single_link_key, [obj_path], single_file_hash_memo)
+      }
       match
         drv_try_hit_native_bin(
           world,
@@ -20073,7 +20134,7 @@ fn drv_build_targets_with_pin(
           qbe_target,
           sysroot,
           pkg_name,
-          single_link_key,
+          early_single_link_key,
           hit_rt_lib,
           link_opts,
           out_bin_arg,
@@ -20395,6 +20456,7 @@ fn drv_build_targets_with_pin(
     link_opts,
     out_bin_arg,
     false,
+    prof_mask == 0,
     single_cc_ver_cache,
     single_file_hash_memo,
     pin,
