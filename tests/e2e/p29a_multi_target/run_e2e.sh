@@ -556,6 +556,110 @@ assert e_shstrndx == 0xffff and sh0[6] > 66000, f"bad SHN_XINDEX shstrndx: {e_sh
 PYEOF
 echo "  [direct ELF64 QBE OK] vararg + TLS (.tdata/.tbss) + common + \$x/\$d mapping symbols + 66K-section SHN_XINDEX"
 
+# Direct QBE ELF64 x86_64 extended section numbering (SHN_XINDEX + SHT_SYMTAB_SHNDX):
+# covers >65,280 content sections (both STT_FUNC and private-literal STT_SECTION) plus
+# the 0xff00 boundary where .rela.* pushes total_shnum >= 0xff00.
+python3 - "$QBE_BIN" "$TMP_DIR/x64_big.ssa" "$TMP_DIR/x64_big.o" "$TMP_DIR/x64_edge.ssa" "$TMP_DIR/x64_edge.o" <<'PYEOF'
+import struct, subprocess, sys
+qbe, big_ssa, big_obj, edge_ssa, edge_obj = sys.argv[1:6]
+with open(big_ssa, 'w') as f:
+    # Emit 34,000 functions first, then 34,000 private string literals ($pion_cstr_*) so
+    # BOTH STT_FUNC and private-literal STT_SECTION symbols cross 0xff00 (SHN_XINDEX).
+    for i in range(33999):
+        if i == 0:
+            f.write('function l $fn_0() {\n@s\n\tret $pion_cstr_0\n}\n')
+        elif i == 33998:
+            f.write('function l $fn_33998() {\n@s\n\tret $pion_cstr_33999\n}\n')
+        else:
+            f.write(f'function l $fn_{i}() {{\n@s\n\t%p =l copy $pion_cstr_{i}\n\tret %p\n}}\n')
+    for i in range(34000):
+        f.write(f'data $pion_cstr_{i} = {{ b "val_{i}", b 0 }}\n')
+    for i in range(34000, 35500):
+        f.write(f'function w $hi_fn_{i}() {{\n@s\n\tret {i & 7}\n}}\n')
+    f.write('export function l $high_export() {\n@s\n\t%r =l call $fn_33998()\n\tret %r\n}\n')
+    f.write('''export function w $main() {
+@s
+\t%a =l call $fn_0()
+\t%b =l call $high_export()
+\t%c0 =w loadub %a
+\t%c1 =w loadub %b
+\t%b4 =l add %b, 4
+\t%c4 =w loadub %b4
+\t%b8 =l add %b, 8
+\t%c8 =w loadub %b8
+\t%ok1 =w ceqw %c0, 118
+\t%ok2 =w ceqw %c1, 118
+\t%ok3 =w ceqw %c4, 51
+\t%ok4 =w ceqw %c8, 57
+\t%s1 =w and %ok1, %ok2
+\t%s2 =w and %ok3, %ok4
+\t%ok =w and %s1, %s2
+\t%rc =w sub 1, %ok
+\tret %rc
+}
+''')
+subprocess.run([qbe, '-t', 'amd64_sysv', '--obj', '-o', big_obj, big_ssa], check=True)
+buf = open(big_obj, 'rb').read()
+e_shoff = struct.unpack_from('<Q', buf, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', buf, 58)
+sh0 = struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff)
+total_shnum, shstr_idx = sh0[5], sh0[6]
+assert e_shnum == 0 and total_shnum > 100000, f"bad amd64 SHN_XINDEX shnum: {e_shnum} / {total_shnum}"
+assert e_shstrndx == 0xffff and shstr_idx > 100000, f"bad amd64 SHN_XINDEX shstrndx: {e_shstrndx} / {shstr_idx}"
+symtab_idx = None
+sym_sh = xsh_sh = None
+for idx in range(total_shnum):
+    sh = struct.unpack_from('<IIQQQQIIQQ', buf, e_shoff + idx * e_shentsize)
+    if sh[1] == 2:
+        symtab_idx, sym_sh = idx, sh
+    elif sh[1] == 18:
+        xsh_sh = sh
+assert sym_sh is not None and xsh_sh is not None, "missing SHT_SYMTAB or SHT_SYMTAB_SHNDX"
+assert xsh_sh[6] == symtab_idx and xsh_sh[9] == 4, f"bad SHT_SYMTAB_SHNDX link/entsize: {xsh_sh}"
+n_syms = sym_sh[5] // 24
+assert xsh_sh[5] == n_syms * 4, f"xshndx size mismatch: {xsh_sh[5]} vs {n_syms * 4}"
+hi_func = hi_sec = 0
+for si in range(n_syms):
+    _, st_info, _, st_shndx, _, _ = struct.unpack_from('<IBBHQQ', buf, sym_sh[4] + si * 24)
+    xv = struct.unpack_from('<I', buf, xsh_sh[4] + si * 4)[0]
+    if st_shndx == 0xffff:
+        assert 0xff00 <= xv < total_shnum, f"invalid xshndx[{si}]={xv}"
+        st_type = st_info & 0xf
+        if st_type == 2:
+            hi_func += 1
+        elif st_type == 3:
+            hi_sec += 1
+assert hi_func > 1000, f"expected >1000 high-index STT_FUNC symbols, got {hi_func}"
+assert hi_sec > 1000, f"expected >1000 high-index STT_SECTION private-literal symbols, got {hi_sec}"
+
+# Boundary: content sections < 0xff00, .rela.* pushes total_shnum >= 0xff00
+with open(edge_ssa, 'w') as f:
+    f.write('function w $helper() {\n@s\n\tret 0\n}\n')
+    for i in range(32638):
+        f.write(f'function w $ef_{i}() {{\n@s\n\t%r =w call $helper()\n\tret %r\n}}\n')
+    f.write('export function w $main() {\n@s\n\t%r =w call $ef_32637()\n\tret %r\n}\n')
+subprocess.run([qbe, '-t', 'amd64_sysv', '--obj', '-o', edge_obj, edge_ssa], check=True)
+ebuf = open(edge_obj, 'rb').read()
+esh_off = struct.unpack_from('<Q', ebuf, 40)[0]
+_, esh_num, esh_str = struct.unpack_from('<HHH', ebuf, 58)
+esh0 = struct.unpack_from('<IIQQQQIIQQ', ebuf, esh_off)
+assert esh_num == 0 and esh0[5] >= 0xff00, f"bad edge SHN_XINDEX shnum: {esh_num} / {esh0[5]}"
+assert esh_str == 0xffff and esh0[6] >= 0xff00, f"bad edge SHN_XINDEX shstrndx: {esh_str} / {esh0[6]}"
+PYEOF
+if [ "$UNAME_S" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  "$CC_BIN" -Wl,--gc-sections "$TMP_DIR/x64_big.o" -o "$TMP_DIR/x64_big_bin"
+  "$TMP_DIR/x64_big_bin"
+  X64_BIG_SZ=$(wc -c < "$TMP_DIR/x64_big_bin")
+  if [ "$X64_BIG_SZ" -gt 262144 ]; then
+    echo "FAIL: amd64 SHN_XINDEX --gc-sections did not reclaim dead functions/literals ($X64_BIG_SZ B)" >&2
+    exit 1
+  fi
+  "$CC_BIN" -Wl,--gc-sections "$TMP_DIR/x64_edge.o" -o "$TMP_DIR/x64_edge_bin"
+  "$TMP_DIR/x64_edge_bin"
+  echo "  [native Linux x86_64 ELF64 SHN_XINDEX link+run+GC OK] big_bin=${X64_BIG_SZ}B"
+fi
+echo "  [direct ELF64 amd64_sysv QBE OK] 100K-section + 0xff00-boundary SHN_XINDEX"
+
 # On native Linux AArch64, link and execute the direct-emitted vararg + TLS object with C!
 UNAME_M=$(uname -m)
 if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then

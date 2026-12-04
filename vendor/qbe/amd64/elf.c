@@ -59,6 +59,7 @@
 #define SHT_STRTAB   3u
 #define SHT_RELA     4u
 #define SHT_NOBITS   8u
+#define SHT_SYMTAB_SHNDX 18u
 
 #define SHF_WRITE     0x1ULL
 #define SHF_ALLOC     0x2ULL
@@ -66,8 +67,10 @@
 #define SHF_INFO_LINK 0x40ULL
 #define SHF_TLS       0x400ULL
 
-#define SHN_UNDEF  0u
-#define SHN_COMMON 0xfff2u
+#define SHN_UNDEF     0u
+#define SHN_LORESERVE 0xff00u
+#define SHN_COMMON    0xfff2u
+#define SHN_XINDEX    0xffffu
 
 #define STB_LOCAL  0u
 #define STB_GLOBAL 1u
@@ -2596,7 +2599,7 @@ amd64_elf_fn(Fn *fn)
 		}
 	} else if (fn->lnk.sec) {
 		fn_sec = resolve_custom_sec(fn->lnk.sec, fn->lnk.secf);
-	} else if (E0.nsecs < 28000 && fn->name[0] != '\0') {
+	} else if (fn->name[0] != '\0') {
 		char sname[224];
 		make_subsec_name(sname, sizeof sname, ".text.", fn->name);
 		fn_sec = add_sec(sname, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, al, 0);
@@ -3064,7 +3067,7 @@ dat_open_sec(int default_sec)
 			use_default = 0;
 		}
 	}
-	if (use_default && !E0.dat_lnk.thread && !E0.dat_lnk.common && E0.nsecs < 28000 &&
+	if (use_default && !E0.dat_lnk.thread && !E0.dat_lnk.common &&
 	    E0.dat_name && E0.dat_name[0] != '\0' &&
 	    (default_sec == SEC_RODATA || default_sec == SEC_DATA || default_sec == SEC_BSS)) {
 		char sname[224];
@@ -3351,6 +3354,14 @@ amd64_elf_finish(FILE *outf)
 	uint32_t strtab_name = strtab_add(&shstrtab, ".strtab");
 	uint32_t shstrtab_shndx = shndx++;
 	uint32_t shstrtab_name = strtab_add(&shstrtab, ".shstrtab");
+
+	int need_xindex = (shndx >= SHN_LORESERVE);
+	uint32_t symtab_shndx_sec = 0;
+	uint32_t symtab_shndx_name = 0;
+	if (need_xindex) {
+		symtab_shndx_sec = shndx++;
+		symtab_shndx_name = strtab_add(&shstrtab, ".symtab_shndx");
+	}
 	uint32_t total_shnum = shndx;
 
 	/* Sort symbols: STB_LOCAL first, then STB_GLOBAL (defined, common, undef) */
@@ -3387,12 +3398,14 @@ amd64_elf_finish(FILE *outf)
 	buf_put_u8(&strtab, 0);
 
 	Elf64_Sym *esyms = calloc(total_syms, sizeof *esyms);
-	if (!esyms)
+	uint32_t *xshndx = need_xindex ? calloc(total_syms, sizeof *xshndx) : 0;
+	if (!esyms || (need_xindex && !xshndx))
 		die("elf: out of memory");
 
 	for (uint32_t ni = 0; ni < pos; ni++) {
 		SymEnt *e = &E0.syms[order[ni]];
-		Elf64_Sym *es = &esyms[1u + ni];
+		uint32_t out_idx = 1u + ni;
+		Elf64_Sym *es = &esyms[out_idx];
 		/* The address of a private literal occupying its own entire input
 		 * section is exactly the section base. Keep the relocation index,
 		 * addend and section identity, and let the linker omit its label.
@@ -3400,18 +3413,30 @@ amd64_elf_finish(FILE *outf)
 		if (e->defined && !e->is_export && !e->keep_name && e->st_type == STT_OBJECT &&
 		    E0.secs[e->sec_idx].private_literal && e->offset == 0 &&
 		    e->size == E0.secs[e->sec_idx].buf.len) {
+			uint32_t sidx = E0.secs[e->sec_idx].out_shndx;
 			es->st_info = ELF64_ST_INFO(STB_LOCAL, STT_SECTION);
-			es->st_shndx = (uint16_t)E0.secs[e->sec_idx].out_shndx;
+			if (sidx >= SHN_LORESERVE) {
+				es->st_shndx = SHN_XINDEX;
+				xshndx[out_idx] = sidx;
+			} else {
+				es->st_shndx = (uint16_t)sidx;
+			}
 			continue;
 		}
 		es->st_name = strtab_add(&strtab, e->name);
 		if (e->defined) {
 			Sec *s = &E0.secs[e->sec_idx];
+			uint32_t sidx = s->out_shndx;
 			uint8_t bind = e->is_export ? STB_GLOBAL : STB_LOCAL;
 			es->st_info = ELF64_ST_INFO(bind, e->st_type);
 			if (e->is_export && is_pion_internal_sym(e->name))
 				es->st_other = 2; /* STV_HIDDEN */
-			es->st_shndx = (uint16_t)s->out_shndx;
+			if (sidx >= SHN_LORESERVE) {
+				es->st_shndx = SHN_XINDEX;
+				xshndx[out_idx] = sidx;
+			} else {
+				es->st_shndx = (uint16_t)sidx;
+			}
 			es->st_value = e->offset;
 			es->st_size = e->size;
 		} else if (e->is_common) {
@@ -3464,6 +3489,13 @@ amd64_elf_finish(FILE *outf)
 	uint64_t shstrtab_off = file_pos;
 	file_pos += shstrtab.len;
 
+	uint64_t xshndx_off = 0;
+	if (need_xindex) {
+		file_pos = align_up(file_pos, 4);
+		xshndx_off = file_pos;
+		file_pos += (uint64_t)total_syms * sizeof(uint32_t);
+	}
+
 	file_pos = align_up(file_pos, 8);
 	uint64_t shoff = file_pos;
 	uint64_t total_file_size = shoff + (uint64_t)total_shnum * sizeof(Elf64_Shdr);
@@ -3488,8 +3520,8 @@ amd64_elf_finish(FILE *outf)
 	ehdr.e_shoff = shoff;
 	ehdr.e_ehsize = sizeof(Elf64_Ehdr);
 	ehdr.e_shentsize = sizeof(Elf64_Shdr);
-	ehdr.e_shnum = (uint16_t)total_shnum;
-	ehdr.e_shstrndx = (uint16_t)shstrtab_shndx;
+	ehdr.e_shnum = (total_shnum >= SHN_LORESERVE) ? 0u : (uint16_t)total_shnum;
+	ehdr.e_shstrndx = (shstrtab_shndx >= SHN_LORESERVE) ? SHN_XINDEX : (uint16_t)shstrtab_shndx;
 	buf_put(&out, &ehdr, sizeof ehdr);
 
 	/* Write section contents */
@@ -3519,20 +3551,29 @@ amd64_elf_finish(FILE *outf)
 		}
 	}
 
-	/* Write .symtab, .strtab, .shstrtab */
+	/* Write .symtab, .strtab, .shstrtab, optional .symtab_shndx */
 	if (out.len < symtab_off)
 		buf_put_zeros(&out, (size_t)(symtab_off - out.len));
 	buf_put(&out, esyms, (size_t)total_syms * sizeof(Elf64_Sym));
 	buf_put(&out, strtab.data, strtab.len);
 	buf_put(&out, shstrtab.data, shstrtab.len);
+	if (need_xindex) {
+		if (out.len < xshndx_off)
+			buf_put_zeros(&out, (size_t)(xshndx_off - out.len));
+		buf_put(&out, xshndx, (size_t)total_syms * sizeof(uint32_t));
+	}
 
 	/* Write Section Header Table */
 	if (out.len < shoff)
 		buf_put_zeros(&out, (size_t)(shoff - out.len));
 
-	/* [0] SHT_NULL */
+	/* [0] SHT_NULL (carries extended sh_size / sh_link when >= SHN_LORESERVE) */
 	Elf64_Shdr sh;
 	memset(&sh, 0, sizeof sh);
+	if (total_shnum >= SHN_LORESERVE)
+		sh.sh_size = total_shnum;
+	if (shstrtab_shndx >= SHN_LORESERVE)
+		sh.sh_link = shstrtab_shndx;
 	buf_put(&out, &sh, sizeof sh);
 
 	/* Active content sections */
@@ -3610,12 +3651,27 @@ amd64_elf_finish(FILE *outf)
 	sh.sh_addralign = 1;
 	buf_put(&out, &sh, sizeof sh);
 
+	/* Optional .symtab_shndx (when total_shnum >= 0xff00) */
+	if (need_xindex) {
+		memset(&sh, 0, sizeof sh);
+		sh.sh_name = symtab_shndx_name;
+		sh.sh_type = SHT_SYMTAB_SHNDX;
+		sh.sh_offset = xshndx_off;
+		sh.sh_size = (uint64_t)total_syms * sizeof(uint32_t);
+		sh.sh_link = symtab_shndx;
+		sh.sh_addralign = 4;
+		sh.sh_entsize = sizeof(uint32_t);
+		buf_put(&out, &sh, sizeof sh);
+		(void)symtab_shndx_sec;
+	}
+
 	if (fwrite(out.data, 1, out.len, outf) != out.len)
 		die("elf: failed to write object file");
 
 	/* Cleanup */
 	free(out.data);
 	free(esyms);
+	free(xshndx);
 	free(strtab.data);
 	free(shstrtab.data);
 	free(order);
