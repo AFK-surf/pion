@@ -1319,6 +1319,11 @@ void pion_prof_pause(void) {
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ctrl_mu);
     if (!atomic_load_explicit(&g_paused, memory_order_acquire)) {
+        /* Read the clocks (system calls) while still active: a SIGPROF the
+         * kernel has posted but not yet delivered arrives on the way out of
+         * a system call and still belongs to the window. */
+        uint64_t nw = pion_prof_now_wall_us();
+        uint64_t nc = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 1, memory_order_release);
         atomic_store_explicit(&g_prof_active, 0, memory_order_release);
         /* The timer keeps running while paused (the handler drops those
@@ -1332,8 +1337,6 @@ void pion_prof_pause(void) {
                 sched_yield();
             }
         }
-        uint64_t nw = pion_prof_now_wall_us();
-        uint64_t nc = pion_prof_now_cpu_us();
         if (nw >= g_wall_start_us) g_wall_accum_us += (nw - g_wall_start_us);
         if (nc >= g_cpu_start_us) g_cpu_accum_us += (nc - g_cpu_start_us);
     }

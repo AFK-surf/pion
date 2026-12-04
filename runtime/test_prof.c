@@ -498,15 +498,14 @@ static int run_sub_window(void) {
         pion_rc_dec(s);
     }
 
-    /* ~100 ms of CPU in 1000 windows far shorter than a kernel tick: the
+    /* ~120 ms of CPU in 1000 windows far shorter than a kernel tick: the
      * sampling timer keeps running across pause/resume, so they still collect
      * samples (re-arming it on every resume left them with almost none). */
-    uint64_t acc = 1;
     for (int i = 0; i < 1000; i++) {
         pion_prof_resume();
-        for (int j = 0; j < 25; j++) {
-            for (int k = 0; k < 4096; k++) acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
-            g_spin_tick(acc);
+        /* volatile read-modify-write: no compiler can fold the recurrence */
+        for (int k = 0; k < 120000; k++) {
+            g_spin_sink = g_spin_sink * 6364136223846793005ULL + 1442695040888963407ULL;
         }
         pion_prof_pause();
     }
@@ -677,7 +676,8 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_free_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 0);
-    assert(p.cpu_samples >= 1);
+    /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
+    assert(p.cpu_samples >= 10);
     unlink(path);
     printf("[4/6] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
            p.cpu_samples);
