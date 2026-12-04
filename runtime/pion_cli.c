@@ -278,6 +278,12 @@ int32_t pion_cli_is_windows(void) {
 #endif
 }
 
+/* Compile-time Linux host architecture of this pionc build (0 on non-Linux):
+ * 1 = amd64_sysv, 2 = arm64, 3 = rv64. */
+int32_t pion_cli_linux_host_arch(void) {
+    return 0;
+}
+
 int32_t pion_cli_cpu_count(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -1242,6 +1248,24 @@ int64_t pion_cli_next_seq(void) {
 /* 1 on a Windows host build of pionc (host path rules), else 0. */
 int32_t pion_cli_is_windows(void) {
     return 0;
+}
+
+/* Compile-time Linux host architecture of this pionc build (0 on non-Linux):
+ * 1 = amd64_sysv, 2 = arm64, 3 = rv64. */
+int32_t pion_cli_linux_host_arch(void) {
+#if defined(__linux__)
+#if defined(__x86_64__)
+    return 1;
+#elif defined(__aarch64__)
+    return 2;
+#elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
+    return 3;
+#else
+    return 0;
+#endif
+#else
+    return 0;
+#endif
 }
 
 int32_t pion_cli_cpu_count(void) {

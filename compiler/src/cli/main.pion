@@ -3239,6 +3239,11 @@ extern "C" fn c_cli_next_seq() -> Int64 = "pion_cli_next_seq"
 extern "C" fn c_cli_is_windows() -> Int = "pion_cli_is_windows"
 
 ///|
+/// Compile-time Linux host architecture of this `pionc` build (`libpionrt_cli.a`):
+/// `1` = `amd64_sysv`, `2` = `arm64`, `3` = `rv64`, `0` = non-Linux.
+extern "C" fn c_cli_linux_host_arch() -> Int = "pion_cli_linux_host_arch"
+
+///|
 /// Number of online logical CPUs on this host (>= 1).
 extern "C" fn c_cli_cpu_count() -> Int = "pion_cli_cpu_count"
 
@@ -8695,6 +8700,16 @@ fn drv_cstub_cc_version_disk_key(
   cache_dir : String,
   compiler : String,
 ) -> String {
+  drv_cstub_cc_version_disk_key_tagged(world, cache_dir, compiler, "ccver-v1")
+}
+
+///|
+fn drv_cstub_cc_version_disk_key_tagged(
+  world : World,
+  cache_dir : String,
+  compiler : String,
+  tag : String,
+) -> String {
   if cache_dir.length() == 0 || compiler.length() == 0 {
     return ""
   }
@@ -8792,7 +8807,8 @@ fn drv_cstub_cc_version_disk_key(
     delegate_fp = u_real + "|" + u_sz.to_string() + "|" + u_mt.to_string()
   }
   let key = sha256_hex(
-    "ccver-v1|" +
+    tag +
+    "|" +
     compiler +
     "|" +
     res_base +
@@ -8813,7 +8829,97 @@ fn drv_cstub_cc_version_disk_key(
 }
 
 ///|
-fn drv_cstub_cc_version_read_disk(world : World, path : String) -> Option[String] {
+fn drv_parse_uint_prefix_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  let mut acc = 0
+  let mut digits = 0
+  while i < n {
+    let c = str_code_at(s, i)
+    if c >= 48 && c <= 57 {
+      if digits < 6 {
+        acc = acc * 10 + (c - 48)
+      }
+      digits = digits + 1
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if digits == 0 {
+    return 0
+  }
+  acc
+}
+
+///|
+fn drv_parse_cc_family_major(out : String) -> (String, Int) {
+  let low = drv_ascii_lower(out)
+  if drv_find_substr(low, "ziglang", 0) >= 0 {
+    return ("other", 0)
+  }
+  let clang_pos = drv_find_substr(low, "clang version ", 0)
+  if clang_pos >= 0 && drv_find_substr(low, "apple clang", 0) < 0 {
+    let major = drv_parse_uint_prefix_at(low, clang_pos + 14)
+    if major > 0 {
+      return ("clang", major)
+    }
+  }
+  if drv_find_substr(out, "Free Software Foundation", 0) >= 0 {
+    let lines = drv_split_lines(out)
+    if lines.length() > 0 {
+      let l0 = lines[0]
+      let mut lp = 0
+      while lp < l0.length() && str_code_at(l0, lp) != 40 {
+        lp = lp + 1
+      }
+      if lp < l0.length() {
+        let mut depth = 0
+        let mut rp = lp
+        while rp < l0.length() {
+          let c = str_code_at(l0, rp)
+          if c == 40 {
+            depth = depth + 1
+          } else if c == 41 {
+            depth = depth - 1
+            if depth == 0 {
+              break
+            }
+          }
+          rp = rp + 1
+        }
+        if depth == 0 && rp < l0.length() {
+          let mut i = rp + 1
+          while i < l0.length() && (str_code_at(l0, i) == 32 || str_code_at(l0, i) == 9) {
+            i = i + 1
+          }
+          let major = drv_parse_uint_prefix_at(l0, i)
+          if major > 0 {
+            return ("gcc", major)
+          }
+        }
+      }
+    }
+  }
+  ("other", 0)
+}
+
+///|
+fn drv_parse_ccfam_token(tok : String) -> (String, Int) {
+  let sep = drv_find_substr(tok, ":", 0)
+  if sep <= 0 {
+    return ("other", 0)
+  }
+  let fam = slice_str(tok, 0, sep)
+  let maj = drv_parse_uint_prefix_at(tok, sep + 1)
+  (fam, maj)
+}
+
+///|
+fn drv_cstub_cc_version_read_disk_v2(
+  world : World,
+  path : String,
+) -> Option[(String, String, Int)] {
   if path.length() == 0 {
     return None
   }
@@ -8826,15 +8932,113 @@ fn drv_cstub_cc_version_read_disk(world : World, path : String) -> Option[String
     Err(_) => return None
   }
   let lines = drv_split_lines(txt)
-  if lines.length() != 2 || lines[0] != "v1" {
+  if lines.length() != 3 || lines[0] != "v2" {
     return None
   }
   let fp = lines[1]
   if drv_starts_with(fp, "ver:") && fp.length() == 68 {
-    Some(fp)
+    let (fam, maj) = drv_parse_ccfam_token(lines[2])
+    Some((fp, fam, maj))
   } else {
     None
   }
+}
+
+///|
+fn drv_cstub_cc_version_info(
+  world : World,
+  cache_dir : String,
+  compiler : String,
+  ver_cache : Map[String, String],
+) -> (String, String, Int) {
+  let fam_key = "__ccfam__:" + compiler
+  match (ver_cache.get(compiler), ver_cache.get(fam_key)) {
+    (Some(fp), Some(ftok)) => {
+      let (fam, maj) = drv_parse_ccfam_token(ftok)
+      return (fp, fam, maj)
+    }
+    _ => ()
+  }
+  let disk_path = drv_cstub_cc_version_disk_key_tagged(
+    world,
+    cache_dir,
+    compiler,
+    "ccver-v2",
+  )
+  match drv_cstub_cc_version_read_disk_v2(world, disk_path) {
+    Some((fp, fam, maj)) => {
+      ver_cache.set(compiler, fp)
+      ver_cache.set(fam_key, fam + ":" + maj.to_string())
+      return (fp, fam, maj)
+    }
+    None => ()
+  }
+  let argv : Array[String] = if drv_is_cl_exe_driver(compiler) {
+    [compiler]
+  } else {
+    [compiler, "--version"]
+  }
+  let (fp, fam, maj) = match proc_exec_capture(world, argv) {
+    Ok(out) =>
+      if drv_trim_ws(out).length() > 0 {
+        let (f, m) = drv_parse_cc_family_major(out)
+        ("ver:" + sha256_hex(out), f, m)
+      } else {
+        let resolved = if fs_exists(world, compiler) {
+          compiler
+        } else {
+          let found = drv_find_in_path(world, compiler)
+          if found.length() > 0 { found } else { compiler }
+        }
+        (
+          "bin:" +
+          resolved +
+          ":" +
+          fs_size(world, resolved).to_string() +
+          ":" +
+          fs_mtime_ms(world, resolved).to_string(),
+          "other",
+          0,
+        )
+      }
+    Err(_) => {
+      let resolved = if fs_exists(world, compiler) {
+        compiler
+      } else {
+        let found = drv_find_in_path(world, compiler)
+        if found.length() > 0 { found } else { compiler }
+      }
+      (
+        "bin:" +
+        resolved +
+        ":" +
+        fs_size(world, resolved).to_string() +
+        ":" +
+        fs_mtime_ms(world, resolved).to_string(),
+        "other",
+        0,
+      )
+    }
+  }
+  if disk_path.length() > 0 && drv_starts_with(fp, "ver:") {
+    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      compiler,
+      "ccver-v2",
+    )
+    if post_disk_path == disk_path {
+      let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+      let _ = drv_write_cas_text_atomic(
+        world,
+        disk_path,
+        "v2\n" + fp + "\n" + fam + ":" + maj.to_string() + "\n",
+      )
+    }
+  }
+  ver_cache.set(compiler, fp)
+  ver_cache.set(fam_key, fam + ":" + maj.to_string())
+  (fp, fam, maj)
 }
 
 ///|
@@ -8844,64 +9048,7 @@ fn drv_cstub_cc_version_fp(
   compiler : String,
   ver_cache : Map[String, String],
 ) -> String {
-  match ver_cache.get(compiler) {
-    Some(fp) => return fp
-    None => ()
-  }
-  let disk_path = drv_cstub_cc_version_disk_key(world, cache_dir, compiler)
-  match drv_cstub_cc_version_read_disk(world, disk_path) {
-    Some(fp) => {
-      ver_cache.set(compiler, fp)
-      return fp
-    }
-    None => ()
-  }
-  let argv : Array[String] = if drv_is_cl_exe_driver(compiler) {
-    [compiler]
-  } else {
-    [compiler, "--version"]
-  }
-  let fp = match proc_exec_capture(world, argv) {
-    Ok(out) =>
-      if drv_trim_ws(out).length() > 0 {
-        "ver:" + sha256_hex(out)
-      } else {
-        let resolved = if fs_exists(world, compiler) {
-          compiler
-        } else {
-          let found = drv_find_in_path(world, compiler)
-          if found.length() > 0 { found } else { compiler }
-        }
-        "bin:" +
-        resolved +
-        ":" +
-        fs_size(world, resolved).to_string() +
-        ":" +
-        fs_mtime_ms(world, resolved).to_string()
-      }
-    Err(_) => {
-      let resolved = if fs_exists(world, compiler) {
-        compiler
-      } else {
-        let found = drv_find_in_path(world, compiler)
-        if found.length() > 0 { found } else { compiler }
-      }
-      "bin:" +
-      resolved +
-      ":" +
-      fs_size(world, resolved).to_string() +
-      ":" +
-      fs_mtime_ms(world, resolved).to_string()
-    }
-  }
-  if disk_path.length() > 0 && drv_starts_with(fp, "ver:") {
-    let post_disk_path = drv_cstub_cc_version_disk_key(world, cache_dir, compiler)
-    if post_disk_path == disk_path {
-      let _ = fs_mkdir_p(world, cache_dir + "/ccver")
-      let _ = drv_write_cas_text_atomic(world, disk_path, "v1\n" + fp + "\n")
-    }
-  }
-  ver_cache.set(compiler, fp)
+  let (fp, _, _) = drv_cstub_cc_version_info(world, cache_dir, compiler, ver_cache)
   fp
 }
 
@@ -11116,6 +11263,271 @@ fn drv_flags_has_no_gc_sections(flags : Array[String]) -> Bool {
 }
 
 ///|
+/// Returns true if user link flags specify a custom linker, tool search prefix,
+/// linker script, or relocatable link (intentionally conservative on `-B*`/`-T*`
+/// prefixes such as `-Tbss` so custom linker layouts stay on the default linker).
+fn drv_flags_has_explicit_ld(flags : Array[String]) -> Bool {
+  let mut i = 0
+  while i < flags.length() {
+    let fl = flags[i]
+    if fl == "-fuse-ld" ||
+      drv_starts_with(fl, "-fuse-ld=") ||
+      fl == "--ld-path" ||
+      drv_starts_with(fl, "--ld-path=") ||
+      fl == "-B" ||
+      drv_starts_with(fl, "-B") ||
+      fl == "-T" ||
+      drv_starts_with(fl, "-T") ||
+      fl == "--script" ||
+      drv_starts_with(fl, "--script=") ||
+      fl == "-r" {
+      return true
+    }
+    if drv_starts_with(fl, "-Wl,") {
+      let body = slice_str(fl, 4, fl.length())
+      let n = body.length()
+      let mut start = 0
+      let mut j = 0
+      while j <= n {
+        if j == n || str_code_at(body, j) == 44 {
+          let tok = slice_str(body, start, j)
+          if tok == "-T" ||
+            tok == "--script" ||
+            drv_starts_with(tok, "--script=") ||
+            tok == "-r" ||
+            tok == "--relocatable" {
+            return true
+          }
+          start = j + 1
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_find_exe_in_path(world : World, bin_name : String) -> String {
+  let path_env = drv_env_str(world, "PATH")
+  if path_env.length() == 0 {
+    return ""
+  }
+  let dirs = drv_split_char(path_env, 58)
+  let mut i = 0
+  while i < dirs.length() {
+    let d = dirs[i]
+    if d.length() > 0 {
+      let cand = drv_join_path(d, bin_name)
+      if fs_exists(world, cand) && !fs_is_dir(world, cand) {
+        return cand
+      }
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+fn drv_probe_linker_bin(
+  world : World,
+  cache_dir : String,
+  ld_path : String,
+  expect_substr : String,
+  cc_ver_cache : Map[String, String],
+) -> Option[String] {
+  if ld_path.length() == 0 {
+    return None
+  }
+  let mem_key = "__ldprobe__:" + expect_substr + ":" + ld_path
+  match cc_ver_cache.get(mem_key) {
+    Some(v) =>
+      if drv_starts_with(v, "ok:") {
+        return Some(slice_str(v, 3, v.length()))
+      } else {
+        return None
+      }
+    None => ()
+  }
+  let disk_tag = "ldver-v1|" + expect_substr
+  let disk_path = drv_cstub_cc_version_disk_key_tagged(
+    world,
+    cache_dir,
+    ld_path,
+    disk_tag,
+  )
+  if disk_path.length() > 0 {
+    match drv_lstat_regular_size(world, disk_path) {
+      Some(_) =>
+        match fs_read(world, disk_path) {
+          Ok(txt) => {
+            let lines = drv_split_lines(txt)
+            if lines.length() == 3 && lines[0] == "ldv1" {
+              if lines[1] == "1" && drv_starts_with(lines[2], "ver:") && lines[2].length() == 68 {
+                cc_ver_cache.set(mem_key, "ok:" + lines[2])
+                return Some(lines[2])
+              } else if lines[1] == "0" {
+                cc_ver_cache.set(mem_key, "no")
+                return None
+              }
+            }
+          }
+          Err(_) => ()
+        }
+      None => ()
+    }
+  }
+  let res : Option[String] = match proc_exec_capture(world, [ld_path, "--version"]) {
+    Ok(out) =>
+      if drv_find_substr(out, expect_substr, 0) >= 0 {
+        Some("ver:" + sha256_hex(out))
+      } else {
+        None
+      }
+    Err(_) => None
+  }
+  if disk_path.length() > 0 {
+    let post_disk = drv_cstub_cc_version_disk_key_tagged(
+      world,
+      cache_dir,
+      ld_path,
+      disk_tag,
+    )
+    if post_disk == disk_path {
+      let _ = fs_mkdir_p(world, cache_dir + "/ccver")
+      match res {
+        Some(fp) => {
+          let _ = drv_write_cas_text_atomic(world, disk_path, "ldv1\n1\n" + fp + "\n")
+        }
+        None => {
+          let _ = drv_write_cas_text_atomic(world, disk_path, "ldv1\n0\nnone\n")
+        }
+      }
+    }
+  }
+  match res {
+    Some(fp) => {
+      cc_ver_cache.set(mem_key, "ok:" + fp)
+      Some(fp)
+    }
+    None => {
+      cc_ver_cache.set(mem_key, "no")
+      None
+    }
+  }
+}
+
+///|
+fn drv_find_fast_linker_cand(
+  world : World,
+  driver : String,
+  cc_family : String,
+  bin_name : String,
+) -> String {
+  if cc_family == "clang" {
+    let has_sep = drv_find_substr(driver, "/", 0) >= 0
+    let resolved_drv = if has_sep {
+      if fs_exists(world, driver) { driver } else { "" }
+    } else {
+      drv_find_exe_in_path(world, driver)
+    }
+    if resolved_drv.length() > 0 {
+      // Clang resolves tools in its canonical InstalledDir first (e.g.
+      // `/usr/lib/llvm-18/bin` when `/usr/bin/clang-18` symlinks there).
+      let real_drv = drv_cstub_canon_path(world, resolved_drv)
+      if real_drv.length() > 0 {
+        let real_dir = drv_parent_dir(real_drv)
+        if real_dir.length() > 0 {
+          let sib_real = drv_join_path(real_dir, bin_name)
+          if fs_exists(world, sib_real) && !fs_is_dir(world, sib_real) {
+            return sib_real
+          }
+        }
+      }
+      let drv_dir = drv_parent_dir(resolved_drv)
+      if drv_dir.length() > 0 {
+        let sib = drv_join_path(drv_dir, bin_name)
+        if fs_exists(world, sib) && !fs_is_dir(world, sib) {
+          return sib
+        }
+      }
+    }
+  }
+  drv_find_exe_in_path(world, bin_name)
+}
+
+///|
+/// Auto-selects `mold` (`ld.mold`) or `lld` (`ld.lld`) on native Linux ELF
+/// hosts when the C/C++ driver supports `-fuse-ld=<name>` (Clang >= 12 / GCC >= 12
+/// for `mold`; Clang >= 4 / GCC >= 9 for `lld`), zero extra `$CC` invocations,
+/// respecting `PION_NO_FAST_LD=1`, `COMPILER_PATH`, and explicit user linker flags.
+/// Returns `(fuse_flag, linker_cas_fp)` or `("", "")` for system default `ld`.
+fn drv_probe_linux_fast_ld(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  sysroot : String,
+  driver : String,
+  opts : DrvLinkOpts,
+  cc_ver_cache : Map[String, String],
+) -> (String, String) {
+  if !drv_target_is_linux(qbe_target) || sysroot.length() > 0 {
+    return ("", "")
+  }
+  if drv_env_str(world, "PION_NO_FAST_LD") == "1" {
+    return ("", "")
+  }
+  if drv_env_str(world, "COMPILER_PATH").length() > 0 {
+    return ("", "")
+  }
+  if drv_flags_has_explicit_ld(opts.flags) {
+    return ("", "")
+  }
+  let drv_base_low = drv_ascii_lower(drv_path_basename(driver))
+  if drv_base_low == "zig" || drv_starts_with(drv_base_low, "zig-") {
+    return ("", "")
+  }
+  let linux_host_tgt = match c_cli_linux_host_arch() {
+    1 => "amd64_sysv"
+    2 => "arm64"
+    3 => "rv64"
+    _ => ""
+  }
+  if linux_host_tgt != qbe_target {
+    return ("", "")
+  }
+  let (_, cc_family, cc_major) = drv_cstub_cc_version_info(
+    world,
+    cache_dir,
+    driver,
+    cc_ver_cache,
+  )
+  let can_mold = (cc_family == "gcc" && cc_major >= 12) ||
+    (cc_family == "clang" && cc_major >= 12)
+  let can_lld = (cc_family == "gcc" && cc_major >= 9) ||
+    (cc_family == "clang" && cc_major >= 4)
+  if !can_mold && !can_lld {
+    return ("", "")
+  }
+  if can_mold {
+    let mold_cand = drv_find_fast_linker_cand(world, driver, cc_family, "ld.mold")
+    match drv_probe_linker_bin(world, cache_dir, mold_cand, "mold ", cc_ver_cache) {
+      Some(fp) => return ("-fuse-ld=mold", "mold:" + mold_cand + ":" + fp)
+      None => ()
+    }
+  }
+  if can_lld {
+    let lld_cand = drv_find_fast_linker_cand(world, driver, cc_family, "ld.lld")
+    match drv_probe_linker_bin(world, cache_dir, lld_cand, "LLD ", cc_ver_cache) {
+      Some(fp) => return ("-fuse-ld=lld", "lld:" + lld_cand + ":" + fp)
+      None => ()
+    }
+  }
+  ("", "")
+}
+
+///|
 fn drv_use_direct_apple_ld(
   apple_tools : AppleTools,
   qbe_target : String,
@@ -11167,8 +11579,20 @@ fn drv_effective_link_context_key(
   }
   let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
   let drv_ver_fp = drv_cstub_cc_version_fp(world, cache_dir, driver, cc_ver_cache)
+  let (fast_ld_flag, fast_ld_fp) = drv_probe_linux_fast_ld(
+    world,
+    cache_dir,
+    qbe_target,
+    sysroot,
+    driver,
+    opts,
+    cc_ver_cache,
+  )
   let is_win_msvc = drv_is_windows_msvc_cc(world, qbe_target, driver)
   let eff : Array[String] = drv_target_cc_flags(world, qbe_target, sysroot)
+  if fast_ld_flag.length() > 0 {
+    eff.push(fast_ld_flag)
+  }
   if drv_target_is_apple(qbe_target) {
     eff.push("-Wl,-dead_strip")
   } else if is_win_msvc {
@@ -11237,6 +11661,11 @@ fn drv_effective_link_context_key(
   } else {
     ""
   }
+  let fast_ld_ctx = if fast_ld_fp.length() > 0 {
+    "|fastld:" + fast_ld_fp
+  } else {
+    ""
+  }
   "|linkctx:k1a-v3|tgt:" +
   qbe_target +
   "|linkmode:cc|drv:" +
@@ -11247,6 +11676,7 @@ fn drv_effective_link_context_key(
   (if is_win_msvc { "1" } else { "0" }) +
   "|eff:" +
   drv_join_char(eff, ",") +
+  fast_ld_ctx +
   win_lib_ctx
 }
 
@@ -11685,6 +12115,7 @@ fn drv_link_objects_cas_pinned(
   obj_paths : Array[String],
   rt_lib : String,
   opts : DrvLinkOpts,
+  fast_ld_flag : String,
   final_bin : String,
   cache_dir : String,
   pin : DrvCasPinSession,
@@ -11707,6 +12138,7 @@ fn drv_link_objects_cas_pinned(
     obj_paths,
     rt_lib,
     opts,
+    fast_ld_flag,
     tmp,
     quiet,
   )
@@ -12047,6 +12479,16 @@ fn drv_link_native_bin_cached(
   let eligible = drv_bin_cache_eligible(world, qbe_target, link_opts) &&
     !has_local_cstub &&
     cas_is_safe_key(bin_cas_key)
+  let link_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
+  let (fast_ld_flag, _) = drv_probe_linux_fast_ld(
+    world,
+    cache_dir,
+    qbe_target,
+    sysroot,
+    link_driver,
+    link_opts,
+    cc_ver_cache,
+  )
   if eligible {
     if trace_cas {
       io_eprintln(
@@ -12075,6 +12517,7 @@ fn drv_link_native_bin_cached(
           obj_paths,
           rt_lib,
           link_opts,
+          fast_ld_flag,
           linked_tmp,
           false,
         )
@@ -12147,6 +12590,7 @@ fn drv_link_native_bin_cached(
         obj_paths,
         rt_lib,
         link_opts,
+        fast_ld_flag,
         linked_tmp,
         false,
       )
@@ -12232,6 +12676,7 @@ fn drv_link_native_bin_cached(
       obj_paths,
       rt_lib,
       link_opts,
+      fast_ld_flag,
       final_bin,
       false,
       false,
@@ -12251,6 +12696,7 @@ fn drv_link_native_bin_cached(
         obj_paths,
         rt_lib,
         link_opts,
+        fast_ld_flag,
         default_bin,
         cache_dir,
         pin,
@@ -12479,6 +12925,7 @@ fn drv_archive_static_lib(
 ///|
 fn drv_link_shared_lib(
   world : World,
+  cache_dir : String,
   qbe_target : String,
   sysroot : String,
   obj_paths : Array[String],
@@ -12488,12 +12935,25 @@ fn drv_link_shared_lib(
 ) -> Result[String, String] {
   drv_ensure_parent_dir(world, out_path)
   let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
+  let cc_ver_cache : Map[String, String] = Map()
+  let (fast_ld_flag, _) = drv_probe_linux_fast_ld(
+    world,
+    cache_dir,
+    qbe_target,
+    sysroot,
+    driver,
+    opts,
+    cc_ver_cache,
+  )
   let ld_argv : Array[String] = [driver]
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
   let mut ti = 0
   while ti < tflags.length() {
     ld_argv.push(tflags[ti])
     ti = ti + 1
+  }
+  if fast_ld_flag.length() > 0 {
+    ld_argv.push(fast_ld_flag)
   }
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-dynamiclib")
@@ -12734,6 +13194,7 @@ fn drv_link_objects(
   obj_paths : Array[String],
   rt_lib : String,
   opts : DrvLinkOpts,
+  fast_ld_flag : String,
   final_bin : String,
   shared : Bool,
   quiet : Bool,
@@ -12754,6 +13215,7 @@ fn drv_link_objects(
     obj_paths,
     rt_lib,
     opts,
+    fast_ld_flag,
     tmp,
     quiet,
   )
@@ -12775,6 +13237,7 @@ fn drv_link_objects_to(
   obj_paths : Array[String],
   rt_lib : String,
   opts : DrvLinkOpts,
+  fast_ld_flag : String,
   final_bin : String,
   quiet : Bool,
 ) -> Result[Unit, String] {
@@ -12814,6 +13277,9 @@ fn drv_link_objects_to(
     while ti < tflags.length() {
       ld_argv.push(tflags[ti])
       ti = ti + 1
+    }
+    if fast_ld_flag.length() > 0 && !drv_target_is_apple(qbe_target) {
+      ld_argv.push(fast_ld_flag)
     }
     let mut oi = 0
     while oi < obj_paths.length() {
@@ -18448,6 +18914,7 @@ fn drv_build_targets_with_pin(
         if emit_cdylib_path != "" {
           let res = drv_link_shared_lib(
             world,
+            cache_dir,
             qbe_target,
             sysroot,
             built.obj_paths,
@@ -19841,6 +20308,7 @@ fn drv_build_targets_with_pin(
   if emit_cdylib_path != "" {
     let res = drv_link_shared_lib(
       world,
+      cache_dir,
       qbe_target,
       sysroot,
       [active_obj_path],
@@ -20368,6 +20836,7 @@ fn drv_build_test_bin(
   bin_path : String,
   need_qbe : Bool,
   link_opts : DrvLinkOpts,
+  fast_ld_flag : String,
   deps : Array[String],
   stamp : String,
   quiet : Bool,
@@ -20407,6 +20876,7 @@ fn drv_build_test_bin(
     objs,
     rt_lib,
     link_opts,
+    fast_ld_flag,
     bin_path,
     true,
     quiet,
@@ -21152,7 +21622,17 @@ fn drv_exec_test_jobs(
         "\t" +
         orig_bi.to_string() +
         "\t" +
-        extra_packed,
+        extra_packed +
+        "\t" +
+        drv_probe_linux_fast_ld(
+          world,
+          cache_dir,
+          qbe_target,
+          "",
+          drv_resolve_cc_driver(world, qbe_target, job.link_opts.has_cxx),
+          job.link_opts,
+          link_cc_ver_cache,
+        ).0,
       )
     }
     j = j + 1
@@ -21275,7 +21755,7 @@ fn drv_exec_test_jobs(
               break
             }
             let f = drv_split_char(items[bi], 9)
-            if f.length() < 18 {
+            if f.length() < 19 {
               let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { bi.to_string() }
               let _ = err_ch.send(err_idx + "\tmalformed test build spec")
               if as_json {
@@ -21310,6 +21790,7 @@ fn drv_exec_test_jobs(
               f[2],
               f[3] == "1",
               job_opts,
+              f[18],
               drv_split_char(f[5], 31),
               stamp + "_" + orig_bi,
               as_json,
@@ -39281,6 +39762,22 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       base_final_ssa
     }
     let ssa_hash = sha256_hex(final_ssa)
+    let bench_cc_ver_cache : Map[String, String] = Map()
+    let bench_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
+    let (bench_fast_ld_flag, bench_fast_ld_fp) = drv_probe_linux_fast_ld(
+      world,
+      cache_dir,
+      qbe_target,
+      "",
+      bench_driver,
+      link_opts,
+      bench_cc_ver_cache,
+    )
+    let bench_fast_ld_ctx = if bench_fast_ld_fp.length() > 0 {
+      "|fastld:" + bench_fast_ld_flag + ":" + bench_fast_ld_fp
+    } else {
+      ""
+    }
     let bkey = drv_prefix16(
       sha256_hex(
         "benchbin_v1|" +
@@ -39296,7 +39793,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         "|dep:" +
         dep_key +
         "|ssa:" +
-        ssa_hash,
+        ssa_hash +
+        bench_fast_ld_ctx,
       ),
     )
     let safe_b_pkg = drv_cas_safe_stem(pkg_name)
@@ -39344,6 +39842,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         bin_tmp,
         true,
         link_opts,
+        bench_fast_ld_flag,
         dep_objs,
         stamp,
         as_json,

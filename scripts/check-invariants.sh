@@ -34,7 +34,7 @@ BANNED_COMPILER_DEP_RE = re.compile(
     r"\b(?:LLVMCreateBuilder|llvm-config|libLLVM)\b"
 )
 BANNED_RT_CLI_RE = re.compile(
-    r"\b(?:pion_cli_getpid|pion_cli_next_seq|pion_cli_is_windows|pion_cli_sha256_file|pion_fs_lock|pion_fs_trylock|pion_fs_unlock|pion_fs_mkdir_excl)\b"
+    r"\b(?:pion_cli_getpid|pion_cli_next_seq|pion_cli_is_windows|pion_cli_linux_host_arch|pion_cli_sha256_file|pion_fs_lock|pion_fs_trylock|pion_fs_unlock|pion_fs_mkdir_excl)\b"
 )
 
 MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
