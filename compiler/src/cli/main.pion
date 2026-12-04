@@ -9390,15 +9390,11 @@ fn drv_cstub_snapshot_pre(
   drv_cstub_snapshot_path(world, src_path, snap, 0)
   let mut i = 0
   while i < search_dirs.length() {
-    let sd = search_dirs[i]
-    if drv_lstat_kind(sd) != 0 {
-      drv_cstub_snapshot_path(world, sd, snap, 0)
-    } else {
-      let pd = drv_parent_dir(sd)
-      if pd.length() > 0 {
-        drv_cstub_snapshot_path(world, pd, snap, 0)
-      }
-    }
+    // Snapshot the full search_dir path (recording "missing" for any absent
+    // trailing components down to the nearest existing ancestor) so multi-level
+    // absent include dirs (e.g. cross-arch `-I/usr/lib/aarch64-linux-gnu/...`
+    // on x86_64) stay cacheable while mid-compile creation/deletion is caught.
+    drv_cstub_snapshot_path(world, search_dirs[i], snap, 0)
     i = i + 1
   }
   snap
@@ -9558,6 +9554,46 @@ fn drv_cstub_racy_ancestors(
       if drv_cstub_lpath_ts_is_racy(cur, start_ms) {
         return true
       }
+    }
+    let next = drv_parent_dir(cur)
+    if next.length() == 0 || next == cur {
+      break
+    }
+    cur = next
+  }
+  false
+}
+
+///|
+/// Verifies a `-I` search directory after `cc -c`:
+/// - When `sd` exists, delegates directly to `drv_cstub_racy_file` (catching
+///   mid-compile creation if `pre_snap` recorded `"missing"`, or dir/symlink swap).
+/// - When `sd` is absent, walks upward through absent trailing segments (each
+///   required to have been `"missing"` in `pre_snap`, catching mid-compile
+///   deletion of an existing dir) and verifies the nearest existing ancestor
+///   via `drv_cstub_racy_file` (catching mid-compile creation of any
+///   intermediate segment or swap of the existing ancestor).
+fn drv_cstub_racy_search_dir(
+  world : World,
+  sd : String,
+  start_ms : Int64,
+  pre_snap : Map[String, String],
+  checked_paths : Map[String, Bool],
+) -> Bool {
+  if sd.length() == 0 {
+    return false
+  }
+  let mut cur = drv_cstub_abs_lexical_path(world, sd)
+  while cur.length() > 0 && cur != "/" && !drv_cstub_is_drive_root(cur) {
+    if drv_lstat_kind(cur) != 0 {
+      return drv_cstub_racy_file(world, cur, start_ms, pre_snap, checked_paths)
+    }
+    match pre_snap.get(cur) {
+      Some(pre_val) =>
+        if pre_val != "missing" {
+          return true
+        }
+      None => return true
     }
     let next = drv_parent_dir(cur)
     if next.length() == 0 || next == cur {
@@ -9881,17 +9917,14 @@ fn drv_cstub_parse_and_hash_deps(
   }
   i = 0
   while i < search_dirs.length() {
-    let sd = search_dirs[i]
-    if drv_lstat_kind(sd) != 0 {
-      if drv_cstub_racy_file(world, sd, pre_hash_ms, pre_snap, checked_paths) {
-        return Err("racy_search_dir")
-      }
-    } else {
-      let pd = drv_parent_dir(sd)
-      if pd.length() > 0 &&
-        drv_cstub_racy_file(world, pd, pre_hash_ms, pre_snap, checked_paths) {
-        return Err("racy_search_dir")
-      }
+    if drv_cstub_racy_search_dir(
+      world,
+      search_dirs[i],
+      pre_hash_ms,
+      pre_snap,
+      checked_paths,
+    ) {
+      return Err("racy_search_dir")
     }
     i = i + 1
   }
