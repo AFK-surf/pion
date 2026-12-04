@@ -834,7 +834,7 @@ EOF
 "$PIONC" extract-lean --out "$TMP_DIR/lean_out" --json "$TMP_DIR/verify_ok.pion" | grep -q '"ok":true'
 grep -q 'Pion.Double.is_inf' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
 grep -q 'Pion.Double.is_finite' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
-grep -q '\[Pion\.Eq ' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
+grep -Fq '[_root_.Pion.Eq ' "$TMP_DIR/lean_out/VerifyOk/Funs.lean"
 
 cat > "$TMP_DIR/verify_custom_eq.pion" <<'EOF'
 trait Eq {
