@@ -2096,3 +2096,93 @@ test "sig: closure materialization cache invalidates on loop, nested, self, and 
   )
   sig_set_verify_cb_cache(prev_verify_cb)
 }
+
+///|
+test "sig: reverse-edge worklist handles diamond dedup, fdef ambiguity, growing fn_calls, and multi-hop cycles" {
+  // 1. Diamond reverse-edge dedup + multi-hop const cycle + acyclic chain ordering.
+  let sig_diamond =
+    "const C0 : Int\n#cdep C0||\n" +
+    "const C1 : Int\n#cdep C1||top@0\n" +
+    "const C2 : Int\n#cdep C2||cyc_entry@0\n" +
+    "fn top() -> Int\n#fdep top||mid_a@0,mid_b@0,mid_a@0\n" +
+    "fn mid_a() -> Int\n#fdep mid_a||leaf@0,leaf@0\n" +
+    "fn mid_b() -> Int\n#fdep mid_b||leaf@0\n" +
+    "fn leaf() -> Int\n#fdep leaf|C0|\n" +
+    "fn cyc_entry() -> Int\n#fdep cyc_entry||cyc_mid@0\n" +
+    "fn cyc_mid() -> Int\n#fdep cyc_mid||cyc_leaf@0\n" +
+    "fn cyc_leaf() -> Int\n#fdep cyc_leaf|C2|\n"
+  let p_diam = compute_const_init_plan_from_sigs_full([sig_diamond])
+  assert_true(p_diam.has_cycle, "diamond + multi-hop cycle must detect cycle")
+  assert_true(!p_diam.has_ambiguous_method, "diamond sig has no ambiguity")
+
+  let sig_acyc =
+    "const C0 : Int\n#cdep C0||\n" +
+    "const C1 : Int\n#cdep C1||top@0\n" +
+    "fn top() -> Int\n#fdep top||mid_a@0,mid_b@0,mid_a@0\n" +
+    "fn mid_a() -> Int\n#fdep mid_a||leaf@0,leaf@0\n" +
+    "fn mid_b() -> Int\n#fdep mid_b||leaf@0\n" +
+    "fn leaf() -> Int\n#fdep leaf|C0|\n"
+  let p_acyc = compute_const_init_plan_from_sigs_full([sig_acyc])
+  assert_true(!p_acyc.has_cycle, "diamond acyclic sig must not cycle")
+  assert_true(
+    p_acyc.order.length() == 2 && p_acyc.order[0] == "C0" && p_acyc.order[1] == "C1",
+    "diamond acyclic sig must order C0 before C1",
+  )
+
+  // 2. Transitive ambiguity propagation from fdef -> fn -> const AND callback-parameter
+  //    dynamic call-list growth (`fn_calls` tail-sync in `sig_get_fn_descs`).
+  let sig_fdef_amb =
+    "struct S1 { x : Int }\n" +
+    "struct S2 { x : Int }\n" +
+    "fn S1::m(self : S1) -> Int\n#fdep S1::m|C0|\n" +
+    "fn S2::m(self : S2) -> Int\n#fdep S2::m||\n" +
+    "const C0 : Int\n#cdep C0||\n" +
+    "const C1 : Int\n#cdep C1||caller@0\n" +
+    "fn caller() -> Int\n#fdep caller||with_def@0\n" +
+    "fn with_def(x~ : Int = 0) -> Int\n#fdep with_def||\n" +
+    "#fdef with_def|0|x||.m@1\n"
+  let p_amb = compute_const_init_plan_from_sigs_full([sig_fdef_amb])
+  assert_true(p_amb.has_ambiguous_method, "fdef ambiguity must propagate through caller to C1")
+
+  // 3. Callback param + mut-write growing fn_calls tail-sync cycle detection.
+  let cb_grow_src =
+  #|fn read_a() -> Int { A }
+  #|fn nop() -> Int { 1 }
+  #|fn invoke(f : () -> Int) -> Int { f() }
+  #|fn mid(flag : Bool) -> Int {
+  #|  let mut g = nop
+  #|  if flag { g = read_a }
+  #|  invoke(g)
+  #|}
+  #|let A : Int = mid(true)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_rev_wl_cb_grow",
+    ["sig_rev_wl_cb_grow.pion"],
+    [cb_grow_src],
+    true,
+  )
+
+  // 4. Canonical `cycle_path` determinism regardless of reverse-edge propagation order:
+  //    A depends on both B and C through g()/h(); B (index 1) < C (index 2), so
+  //    `sig_find_const_cycle_dfs` must deterministically report `A -> B -> A`.
+  let canon_cyc_src =
+  #|fn g() -> Int { B }
+  #|fn h() -> Int { C }
+  #|fn top() -> Int { g() + h() }
+  #|let A : Int = top()
+  #|let B : Int = A + 1
+  #|let C : Int = A + 2
+  let r_canon = sigt_assert_tc_and_ast_parity(
+    "sig_rev_wl_canon_cycle_path",
+    ["sig_rev_wl_canon_cycle_path.pion"],
+    [canon_cyc_src],
+    true,
+  )
+  assert_true(
+    r_canon.plan.cycle_path.length() == 3 &&
+    r_canon.plan.cycle_path[0] == "A" &&
+    r_canon.plan.cycle_path[1] == "B" &&
+    r_canon.plan.cycle_path[2] == "A",
+    "expected canonical cycle_path A -> B -> A, got: " + join_strs(r_canon.plan.cycle_path, " -> "),
+  )
+}

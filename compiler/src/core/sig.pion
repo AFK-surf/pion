@@ -11748,7 +11748,10 @@ fn sig_find_const_cycle_dfs(
 ) -> Array[String] {
   color[u] = 1
   stack.push(u)
-  let du = deps[u]
+  // Sort outgoing const indices so `cycle_path` is canonical and independent of
+  // propagation insertion order (cold path: only runs when `has_cycle == true`).
+  let du = deps[u].copy()
+  du.sort()
   let mut i = 0
   while i < du.length() {
     let v = du[i]
@@ -12613,6 +12616,73 @@ fn sig_record_demand_sigs_trace(stage : String) -> Unit {
     let log = SIG_DEMAND_TRACE_LOG.lock()
     log.push("[sig-demand-sigs] stage=" + stage)
     SIG_DEMAND_TRACE_LOG.unlock()
+  }
+}
+
+///|
+fn sig_parse_call_list(cs : Array[String]) -> Array[SigCallDesc] {
+  let out : Array[SigCallDesc] = []
+  let mut i = 0
+  while i < cs.length() {
+    out.push(sig_parse_call_desc(cs[i]))
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn sig_get_fn_descs(
+  fn_calls : Array[Array[String]],
+  fn_descs : Array[Array[SigCallDesc]],
+  idx : Int,
+) -> Array[SigCallDesc] {
+  while fn_descs.length() <= idx {
+    fn_descs.push([])
+  }
+  let cs = fn_calls[idx]
+  let ds = fn_descs[idx]
+  let mut i = ds.length()
+  while i < cs.length() {
+    ds.push(sig_parse_call_desc(cs[i]))
+    i = i + 1
+  }
+  ds
+}
+
+///|
+fn sig_call_may_have_cbs(
+  desc : SigCallDesc,
+  fdef_by_fn : Map[String, Array[Int]],
+  fdef_by_method : Map[String, Array[Int]],
+  has_fdef_cbs : Bool,
+) -> Bool {
+  if desc.cb_slots.length() > 0 {
+    return true
+  }
+  if !has_fdef_cbs {
+    return false
+  }
+  if starts_with_str(desc.target, ".") {
+    fdef_by_method.contains(desc.target)
+  } else {
+    fdef_by_fn.contains(desc.target)
+  }
+}
+
+///|
+fn sig_push_rev_edge(
+  rev_edges : Array[Array[Int]],
+  edge_stamp : Array[Int],
+  u : Int,
+  v : Int,
+) -> Unit {
+  if u == v {
+    return
+  }
+  let stamp = u + 1
+  if edge_stamp[v] != stamp {
+    edge_stamp[v] = stamp
+    rev_edges[v].push(u)
   }
 }
 
@@ -13593,31 +13663,50 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
   }
 
+  // Pre-parse static call descriptors once (const_calls & fdef_calls are immutable from here;
+  // fn_descs lazily parses only newly-appended tail entries via sig_get_fn_descs).
+  let const_descs : Array[Array[SigCallDesc]] = []
+  let mut pdi = 0
+  while pdi < const_calls.length() {
+    const_descs.push(sig_parse_call_list(const_calls[pdi]))
+    pdi = pdi + 1
+  }
+  let fdef_descs : Array[Array[SigCallDesc]] = []
+  pdi = 0
+  while pdi < fdef_calls.length() {
+    fdef_descs.push(sig_parse_call_list(fdef_calls[pdi]))
+    pdi = pdi + 1
+  }
+  let fn_descs : Array[Array[SigCallDesc]] = []
+  let has_fdef_cbs = fdef_cb_targets.length() > 0 || fdef_pcalls.length() > 0
+  let eff_slots : Array[String] = []
+  let eff_targets : Array[String] = []
+
   // Scan call lists to discover referenced `fw:<tf>`, `fp:<tf>`, and `cf?:<C>.<m>#<tf>` keys,
   // pre-create empty `fw:<tf>` / `fp:<tf>` nodes (populated dynamically by reachability in `outer_mw_changed`),
   // and resolve `cf?:<C>.<m>#<tf>` nodes.
-  let cfq_lists : Array[Array[String]] = []
+  let cfq_desc_lists : Array[Array[SigCallDesc]] = []
   let mut qi = 0
-  while qi < const_calls.length() {
-    cfq_lists.push(const_calls[qi])
+  while qi < const_descs.length() {
+    cfq_desc_lists.push(const_descs[qi])
     qi = qi + 1
   }
   qi = 0
   while qi < fn_calls.length() {
-    cfq_lists.push(fn_calls[qi])
+    cfq_desc_lists.push(sig_get_fn_descs(fn_calls, fn_descs, qi))
     qi = qi + 1
   }
   qi = 0
-  while qi < fdef_calls.length() {
-    cfq_lists.push(fdef_calls[qi])
+  while qi < fdef_descs.length() {
+    cfq_desc_lists.push(fdef_descs[qi])
     qi = qi + 1
   }
   qi = 0
-  while qi < cfq_lists.length() {
-    let cs = cfq_lists[qi]
+  while qi < cfq_desc_lists.length() {
+    let ds = cfq_desc_lists[qi]
     let mut cj = 0
-    while cj < cs.length() {
-      let desc = sig_parse_call_desc(cs[cj])
+    while cj < ds.length() {
+      let desc = ds[cj]
       let qkey = desc.target
       if starts_with_str(qkey, "fw:") || starts_with_str(qkey, "fp:") {
         let tfk = slice_str(qkey, 3, qkey.length())
@@ -13715,37 +13804,29 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   // (mirroring `#fcallp`, never merging arguments across distinct callers).
   let fn_called_ret_depths : Map[String, Array[Int]] = Map([])
   let fn_any_ret_depth : Map[String, Bool] = Map([])
-  let ret_scan_lists : Array[Array[String]] = []
   let mut rsi = 0
-  while rsi < cfq_lists.length() {
-    ret_scan_lists.push(cfq_lists[rsi])
-    rsi = rsi + 1
-  }
-  rsi = 0
-  while rsi < fw_entry_targets.length() {
-    ret_scan_lists.push(fw_entry_targets[rsi])
-    rsi = rsi + 1
-  }
-  rsi = 0
-  while rsi < fp_entry_targets.length() {
-    ret_scan_lists.push(fp_entry_targets[rsi])
-    rsi = rsi + 1
-  }
-  rsi = 0
-  while rsi < ret_scan_lists.length() {
-    let cs = ret_scan_lists[rsi]
+  while rsi < cfq_desc_lists.length() {
+    let ds = cfq_desc_lists[rsi]
     let mut cj = 0
-    while cj < cs.length() {
-      let desc = sig_parse_call_desc(cs[cj])
-      let cands : Array[String] = [desc.target]
+    while cj < ds.length() {
+      let desc = ds[cj]
+      let rk0 = desc.target
+      if (starts_with_str(rk0, "$ret:") ||
+        starts_with_str(rk0, "$retp:") ||
+        starts_with_str(rk0, "$param:")) &&
+        !fn_key_idx.contains(rk0) {
+        let idx = fn_keys.length()
+        fn_key_idx.set(rk0, idx)
+        fn_keys.push(rk0)
+        fn_idents.push([])
+        fn_calls.push([])
+        fn_pnames.push([])
+        fn_called_params.push(Map([]))
+        fn_fwd_edges.push([])
+      }
       let mut bi = 0
       while bi < desc.cb_targets.length() {
-        cands.push(desc.cb_targets[bi])
-        bi = bi + 1
-      }
-      let mut ci2 = 0
-      while ci2 < cands.length() {
-        let rk = cands[ci2]
+        let rk = desc.cb_targets[bi]
         if (starts_with_str(rk, "$ret:") ||
           starts_with_str(rk, "$retp:") ||
           starts_with_str(rk, "$param:")) &&
@@ -13759,7 +13840,60 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           fn_called_params.push(Map([]))
           fn_fwd_edges.push([])
         }
-        ci2 = ci2 + 1
+        bi = bi + 1
+      }
+      cj = cj + 1
+    }
+    rsi = rsi + 1
+  }
+  let ret_extra_lists : Array[Array[String]] = []
+  rsi = 0
+  while rsi < fw_entry_targets.length() {
+    ret_extra_lists.push(fw_entry_targets[rsi])
+    rsi = rsi + 1
+  }
+  rsi = 0
+  while rsi < fp_entry_targets.length() {
+    ret_extra_lists.push(fp_entry_targets[rsi])
+    rsi = rsi + 1
+  }
+  rsi = 0
+  while rsi < ret_extra_lists.length() {
+    let cs = ret_extra_lists[rsi]
+    let mut cj = 0
+    while cj < cs.length() {
+      let desc = sig_parse_call_desc(cs[cj])
+      let rk0 = desc.target
+      if (starts_with_str(rk0, "$ret:") ||
+        starts_with_str(rk0, "$retp:") ||
+        starts_with_str(rk0, "$param:")) &&
+        !fn_key_idx.contains(rk0) {
+        let idx = fn_keys.length()
+        fn_key_idx.set(rk0, idx)
+        fn_keys.push(rk0)
+        fn_idents.push([])
+        fn_calls.push([])
+        fn_pnames.push([])
+        fn_called_params.push(Map([]))
+        fn_fwd_edges.push([])
+      }
+      let mut bi = 0
+      while bi < desc.cb_targets.length() {
+        let rk = desc.cb_targets[bi]
+        if (starts_with_str(rk, "$ret:") ||
+          starts_with_str(rk, "$retp:") ||
+          starts_with_str(rk, "$param:")) &&
+          !fn_key_idx.contains(rk) {
+          let idx = fn_keys.length()
+          fn_key_idx.set(rk, idx)
+          fn_keys.push(rk)
+          fn_idents.push([])
+          fn_calls.push([])
+          fn_pnames.push([])
+          fn_called_params.push(Map([]))
+          fn_fwd_edges.push([])
+        }
+        bi = bi + 1
       }
       cj = cj + 1
     }
@@ -14068,11 +14202,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   // Fixed-point propagation of `#fmutw` / `#fmutfwd` / conditional `#fcbw` / `#fcbfwd` and `#fmutlink` -> slot call edges
   let called_fn_idxs : Map[Int, Bool] = Map([])
   let mut rci = 0
-  while rci < const_calls.length() {
-    let cs = const_calls[rci]
+  while rci < const_descs.length() {
+    let ds = const_descs[rci]
     let mut cj = 0
-    while cj < cs.length() {
-      let desc = sig_parse_call_desc(cs[cj])
+    while cj < ds.length() {
+      let desc = ds[cj]
       let cname = desc.target
       if starts_with_str(cname, ".") {
         match method_name_to_idxs.get(cname) {
@@ -14091,43 +14225,45 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           None => ()
         }
       }
-      let eff_slots : Array[String] = []
-      let eff_targets : Array[String] = []
-      sig_collect_call_effective_cbs(
-        desc,
-        fdef_by_fn,
-        fdef_by_method,
-        fdef_fn,
-        fdef_param_idx,
-        fdef_param_name,
-        fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-        eff_slots,
-        eff_targets,
-      )
-      let mut cbi = 0
-      while cbi < eff_slots.length() {
-        let bslot = eff_slots[cbi]
-        let btarget = eff_targets[cbi]
-        if cname == "?" ||
-          sig_target_calls_slot(
-            cname,
-            bslot,
-            fn_keys,
-            fn_key_idx,
-            method_name_to_idxs,
-            fn_pnames,
-            fn_called_params,
-            fn_unknown_callp,
-          ) {
-          match fn_key_idx.get(btarget) {
-            Some(bi) => called_fn_idxs.set(bi, true)
-            None => ()
+      if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+        eff_slots.clear()
+        eff_targets.clear()
+        sig_collect_call_effective_cbs(
+          desc,
+          fdef_by_fn,
+          fdef_by_method,
+          fdef_fn,
+          fdef_param_idx,
+          fdef_param_name,
+          fdef_cb_targets,
+          fdef_pcalls,
+          fn_key_idx,
+          fn_pnames,
+          eff_slots,
+          eff_targets,
+        )
+        let mut cbi = 0
+        while cbi < eff_slots.length() {
+          let bslot = eff_slots[cbi]
+          let btarget = eff_targets[cbi]
+          if cname == "?" ||
+            sig_target_calls_slot(
+              cname,
+              bslot,
+              fn_keys,
+              fn_key_idx,
+              method_name_to_idxs,
+              fn_pnames,
+              fn_called_params,
+              fn_unknown_callp,
+            ) {
+            match fn_key_idx.get(btarget) {
+              Some(bi) => called_fn_idxs.set(bi, true)
+              None => ()
+            }
           }
+          cbi = cbi + 1
         }
-        cbi = cbi + 1
       }
       cj = cj + 1
     }
@@ -14144,154 +14280,161 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
     rdi0 = rdi0 + 1
   }
+  let reach_wl : Array[Int] = []
   let mut outer_mw_changed = true
   while outer_mw_changed {
     outer_mw_changed = false
-    let mut call_reach_changed = true
-    while call_reach_changed {
-      call_reach_changed = false
-      let mut fni2 = 0
-      while fni2 < n_fns {
-        if called_fn_idxs.contains(fni2) {
-          let cs = fn_calls[fni2]
-          let mut cj = 0
-          while cj < cs.length() {
-            let desc = sig_parse_call_desc(cs[cj])
-            let cname = desc.target
-            if starts_with_str(cname, ".") {
-              match method_name_to_idxs.get(cname) {
-                Some(tidxs) => {
-                  let mut ti = 0
-                  while ti < tidxs.length() {
-                    if !called_fn_idxs.contains(tidxs[ti]) {
-                      called_fn_idxs.set(tidxs[ti], true)
-                      call_reach_changed = true
-                    }
-                    ti = ti + 1
-                  }
+    reach_wl.clear()
+    let mut fni2 = 0
+    while fni2 < n_fns {
+      if called_fn_idxs.contains(fni2) {
+        reach_wl.push(fni2)
+      }
+      fni2 = fni2 + 1
+    }
+    while reach_wl.length() > 0 {
+      let cur_fni = reach_wl[reach_wl.length() - 1]
+      reach_wl.pop()
+      let ds = sig_get_fn_descs(fn_calls, fn_descs, cur_fni)
+      let mut cj = 0
+      while cj < ds.length() {
+        let desc = ds[cj]
+        let cname = desc.target
+        if starts_with_str(cname, ".") {
+          match method_name_to_idxs.get(cname) {
+            Some(tidxs) => {
+              let mut ti = 0
+              while ti < tidxs.length() {
+                if !called_fn_idxs.contains(tidxs[ti]) {
+                  called_fn_idxs.set(tidxs[ti], true)
+                  reach_wl.push(tidxs[ti])
                 }
-                None => ()
-              }
-            } else {
-              match fn_key_idx.get(cname) {
-                Some(ti) =>
-                  if !called_fn_idxs.contains(ti) {
-                    called_fn_idxs.set(ti, true)
-                    call_reach_changed = true
-                  }
-                None => ()
+                ti = ti + 1
               }
             }
-            let eff_slots : Array[String] = []
-            let eff_targets : Array[String] = []
-            sig_collect_call_effective_cbs(
-              desc,
-              fdef_by_fn,
-              fdef_by_method,
-              fdef_fn,
-              fdef_param_idx,
-              fdef_param_name,
-              fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-              eff_slots,
-              eff_targets,
-            )
-            let mut cbi = 0
-            while cbi < eff_slots.length() {
-              let bslot = eff_slots[cbi]
-              let btarget = eff_targets[cbi]
-              if cname == "?" ||
-                sig_target_calls_slot(
-                  cname,
-                  bslot,
-                  fn_keys,
-                  fn_key_idx,
-                  method_name_to_idxs,
-                  fn_pnames,
-                  fn_called_params,
-                  fn_unknown_callp,
-                ) {
-                match fn_key_idx.get(btarget) {
-                  Some(bi) =>
-                    if !called_fn_idxs.contains(bi) {
-                      called_fn_idxs.set(bi, true)
-                      call_reach_changed = true
-                    }
-                  None => ()
-                }
+            None => ()
+          }
+        } else {
+          match fn_key_idx.get(cname) {
+            Some(ti) =>
+              if !called_fn_idxs.contains(ti) {
+                called_fn_idxs.set(ti, true)
+                reach_wl.push(ti)
               }
-              cbi = cbi + 1
-            }
-            cj = cj + 1
+            None => ()
           }
         }
-        fni2 = fni2 + 1
+        if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+          eff_slots.clear()
+          eff_targets.clear()
+          sig_collect_call_effective_cbs(
+            desc,
+            fdef_by_fn,
+            fdef_by_method,
+            fdef_fn,
+            fdef_param_idx,
+            fdef_param_name,
+            fdef_cb_targets,
+            fdef_pcalls,
+            fn_key_idx,
+            fn_pnames,
+            eff_slots,
+            eff_targets,
+          )
+          let mut cbi = 0
+          while cbi < eff_slots.length() {
+            let bslot = eff_slots[cbi]
+            let btarget = eff_targets[cbi]
+            if cname == "?" ||
+              sig_target_calls_slot(
+                cname,
+                bslot,
+                fn_keys,
+                fn_key_idx,
+                method_name_to_idxs,
+                fn_pnames,
+                fn_called_params,
+                fn_unknown_callp,
+              ) {
+              match fn_key_idx.get(btarget) {
+                Some(bi) =>
+                  if !called_fn_idxs.contains(bi) {
+                    called_fn_idxs.set(bi, true)
+                    reach_wl.push(bi)
+                  }
+                None => ()
+              }
+            }
+            cbi = cbi + 1
+          }
+        }
+        cj = cj + 1
       }
     }
     // Activate default-argument expressions (`fdef_calls`) only when an active call site
     // actually omits the corresponding parameter (`sig_fdef_triggered`).
-    let fdef_scan_lists : Array[Array[String]] = []
-    let mut fsi = 0
-    while fsi < const_calls.length() {
-      fdef_scan_lists.push(const_calls[fsi])
-      fsi = fsi + 1
-    }
-    fsi = 0
-    while fsi < n_fns {
-      if called_fn_idxs.contains(fsi) {
-        fdef_scan_lists.push(fn_calls[fsi])
+    if n_fdefs > 0 && active_fdef_idxs.length() < n_fdefs {
+      let fdef_scan_lists : Array[Array[SigCallDesc]] = []
+      let mut fsi = 0
+      while fsi < const_descs.length() {
+        fdef_scan_lists.push(const_descs[fsi])
+        fsi = fsi + 1
       }
-      fsi = fsi + 1
-    }
-    fsi = 0
-    while fsi < fdef_calls.length() {
-      if active_fdef_idxs.contains(fsi) {
-        fdef_scan_lists.push(fdef_calls[fsi])
-      }
-      fsi = fsi + 1
-    }
-    fsi = 0
-    while fsi < fdef_scan_lists.length() {
-      let cs = fdef_scan_lists[fsi]
-      let mut cj = 0
-      while cj < cs.length() {
-        let desc = sig_parse_call_desc(cs[cj])
-        let cname = desc.target
-        let didxs_opt = if starts_with_str(cname, ".") {
-          fdef_by_method.get(cname)
-        } else {
-          fdef_by_fn.get(cname)
+      fsi = 0
+      while fsi < n_fns {
+        if called_fn_idxs.contains(fsi) {
+          fdef_scan_lists.push(sig_get_fn_descs(fn_calls, fn_descs, fsi))
         }
-        match didxs_opt {
-          Some(didxs) => {
-            let mut dj = 0
-            while dj < didxs.length() {
-              let d_id = didxs[dj]
-              if !active_fdef_idxs.contains(d_id) &&
-                sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
-                active_fdef_idxs.set(d_id, true)
-                outer_mw_changed = true
-              }
-              dj = dj + 1
-            }
+        fsi = fsi + 1
+      }
+      fsi = 0
+      while fsi < fdef_descs.length() {
+        if active_fdef_idxs.contains(fsi) {
+          fdef_scan_lists.push(fdef_descs[fsi])
+        }
+        fsi = fsi + 1
+      }
+      fsi = 0
+      while fsi < fdef_scan_lists.length() {
+        let ds = fdef_scan_lists[fsi]
+        let mut cj = 0
+        while cj < ds.length() {
+          let desc = ds[cj]
+          let cname = desc.target
+          let didxs_opt = if starts_with_str(cname, ".") {
+            fdef_by_method.get(cname)
+          } else {
+            fdef_by_fn.get(cname)
           }
-          None => ()
+          match didxs_opt {
+            Some(didxs) => {
+              let mut dj = 0
+              while dj < didxs.length() {
+                let d_id = didxs[dj]
+                if !active_fdef_idxs.contains(d_id) &&
+                  sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+                  active_fdef_idxs.set(d_id, true)
+                  outer_mw_changed = true
+                }
+                dj = dj + 1
+              }
+            }
+            None => ()
+          }
+          cj = cj + 1
         }
-        cj = cj + 1
+        fsi = fsi + 1
       }
-      fsi = fsi + 1
     }
     // Re-scan all active `fdef_calls` to fixed point so late-discovered `#fcallp` / `$retp:` edges
     // inside default expressions also mark their targets reachable in `called_fn_idxs`.
     let mut ad_id = 0
     while ad_id < n_fdefs {
       if active_fdef_idxs.contains(ad_id) {
-        let dcs = fdef_calls[ad_id]
+        let dds = fdef_descs[ad_id]
         let mut dcj = 0
-        while dcj < dcs.length() {
-          let ddesc = sig_parse_call_desc(dcs[dcj])
+        while dcj < dds.length() {
+          let ddesc = dds[dcj]
           let dcname = ddesc.target
           if starts_with_str(dcname, ".") {
             match method_name_to_idxs.get(dcname) {
@@ -14317,109 +14460,111 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               None => ()
             }
           }
-          let deff_slots : Array[String] = []
-          let deff_targets : Array[String] = []
-          sig_collect_call_effective_cbs(
-            ddesc,
-            fdef_by_fn,
-            fdef_by_method,
-            fdef_fn,
-            fdef_param_idx,
-            fdef_param_name,
-            fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-            deff_slots,
-            deff_targets,
-          )
-          let mut cbi = 0
-          while cbi < deff_slots.length() {
-            if dcname == "?" ||
-              sig_target_calls_slot(
+          if sig_call_may_have_cbs(ddesc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+            eff_slots.clear()
+            eff_targets.clear()
+            sig_collect_call_effective_cbs(
+              ddesc,
+              fdef_by_fn,
+              fdef_by_method,
+              fdef_fn,
+              fdef_param_idx,
+              fdef_param_name,
+              fdef_cb_targets,
+              fdef_pcalls,
+              fn_key_idx,
+              fn_pnames,
+              eff_slots,
+              eff_targets,
+            )
+            let mut cbi = 0
+            while cbi < eff_slots.length() {
+              if dcname == "?" ||
+                sig_target_calls_slot(
+                  dcname,
+                  eff_slots[cbi],
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_pnames,
+                  fn_called_params,
+                  fn_unknown_callp,
+                ) {
+                match fn_key_idx.get(eff_targets[cbi]) {
+                  Some(bi) =>
+                    if !called_fn_idxs.contains(bi) {
+                      called_fn_idxs.set(bi, true)
+                      outer_mw_changed = true
+                    }
+                  None => ()
+                }
+              }
+              let ddepths : Array[Int] = []
+              sig_lookup_call_ret_depths(
                 dcname,
-                deff_slots[cbi],
+                eff_slots[cbi],
                 fn_keys,
                 fn_key_idx,
                 method_name_to_idxs,
                 fn_pnames,
-                fn_called_params,
-                fn_unknown_callp,
-              ) {
-              match fn_key_idx.get(deff_targets[cbi]) {
-                Some(bi) =>
-                  if !called_fn_idxs.contains(bi) {
-                    called_fn_idxs.set(bi, true)
+                fn_called_ret_depths,
+                ddepths,
+              )
+              let mut ddi = 0
+              while ddi < ddepths.length() {
+                let rt = sig_repeat_ret_prefix(ddepths[ddi], eff_targets[cbi])
+                let ridx = match fn_key_idx.get(rt) {
+                  Some(idx) => idx
+                  None => {
+                    let idx = fn_keys.length()
+                    fn_key_idx.set(rt, idx)
+                    fn_keys.push(rt)
+                    fn_idents.push([])
+                    fn_calls.push([])
+                    fn_pnames.push([])
+                    fn_called_params.push(Map([]))
+                    fn_fwd_edges.push([])
+                    n_fns = fn_keys.length()
                     outer_mw_changed = true
+                    idx
                   }
-                None => ()
-              }
-            }
-            let ddepths : Array[Int] = []
-            sig_lookup_call_ret_depths(
-              dcname,
-              deff_slots[cbi],
-              fn_keys,
-              fn_key_idx,
-              method_name_to_idxs,
-              fn_pnames,
-              fn_called_ret_depths,
-              ddepths,
-            )
-            let mut ddi = 0
-            while ddi < ddepths.length() {
-              let rt = sig_repeat_ret_prefix(ddepths[ddi], deff_targets[cbi])
-              let ridx = match fn_key_idx.get(rt) {
-                Some(idx) => idx
-                None => {
-                  let idx = fn_keys.length()
-                  fn_key_idx.set(rt, idx)
-                  fn_keys.push(rt)
-                  fn_idents.push([])
-                  fn_calls.push([])
-                  fn_pnames.push([])
-                  fn_called_params.push(Map([]))
-                  fn_fwd_edges.push([])
-                  n_fns = fn_keys.length()
-                  outer_mw_changed = true
-                  idx
                 }
+                if !called_fn_idxs.contains(ridx) {
+                  called_fn_idxs.set(ridx, true)
+                  outer_mw_changed = true
+                }
+                ddi = ddi + 1
               }
-              if !called_fn_idxs.contains(ridx) {
-                called_fn_idxs.set(ridx, true)
-                outer_mw_changed = true
-              }
-              ddi = ddi + 1
-            }
-            if sig_target_has_any_ret_depth(
-              dcname,
-              deff_slots[cbi],
-              fn_keys,
-              fn_key_idx,
-              method_name_to_idxs,
-              fn_pnames,
-              fn_any_ret_depth,
-            ) {
-              let tr_idxs : Array[Int] = []
-              sig_collect_transitive_ret_targets(
-                deff_targets[cbi],
+              if sig_target_has_any_ret_depth(
+                dcname,
+                eff_slots[cbi],
                 fn_keys,
                 fn_key_idx,
                 method_name_to_idxs,
-                fn_calls,
-                fn_aliases,
-                tr_idxs,
-              )
-              let mut tri = 0
-              while tri < tr_idxs.length() {
-                if !called_fn_idxs.contains(tr_idxs[tri]) {
-                  called_fn_idxs.set(tr_idxs[tri], true)
-                  outer_mw_changed = true
+                fn_pnames,
+                fn_any_ret_depth,
+              ) {
+                let tr_idxs : Array[Int] = []
+                sig_collect_transitive_ret_targets(
+                  eff_targets[cbi],
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_calls,
+                  fn_aliases,
+                  tr_idxs,
+                )
+                let mut tri = 0
+                while tri < tr_idxs.length() {
+                  if !called_fn_idxs.contains(tr_idxs[tri]) {
+                    called_fn_idxs.set(tr_idxs[tri], true)
+                    outer_mw_changed = true
+                  }
+                  tri = tri + 1
                 }
-                tri = tri + 1
               }
+              cbi = cbi + 1
             }
-            cbi = cbi + 1
           }
           dcj = dcj + 1
         }
@@ -14508,10 +14653,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     let mut rdi2 = 0
     while rdi2 < n_fns {
       if called_fn_idxs.contains(rdi2) {
-        let cs = fn_calls[rdi2]
+        let ds = sig_get_fn_descs(fn_calls, fn_descs, rdi2)
         let mut cj = 0
-        while cj < cs.length() {
-          let mut cur = sig_parse_call_desc(cs[cj]).target
+        while cj < ds.length() {
+          let mut cur = ds[cj].target
           let mut depth = 0
           while starts_with_str(cur, "$ret:") {
             depth = depth + 1
@@ -14712,199 +14857,206 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         fi2 = fi2 + 1
       }
     }
-    let act_lists : Array[Array[String]] = []
-    let mut ai3 = 0
-    while ai3 < const_calls.length() {
-      act_lists.push(const_calls[ai3])
-      ai3 = ai3 + 1
-    }
-    ai3 = 0
-    while ai3 < fdef_calls.length() {
-      if active_fdef_idxs.contains(ai3) {
-        act_lists.push(fdef_calls[ai3])
+    if field_wp_fn.length() > 0 ||
+      field_pp_fn.length() > 0 ||
+      fn_called_ret_depths.length() > 0 ||
+      fn_any_ret_depth.length() > 0 {
+      let act_lists : Array[Array[SigCallDesc]] = []
+      let mut ai3 = 0
+      while ai3 < const_descs.length() {
+        act_lists.push(const_descs[ai3])
+        ai3 = ai3 + 1
       }
-      ai3 = ai3 + 1
-    }
-    ai3 = 0
-    while ai3 < n_fns {
-      if called_fn_idxs.contains(ai3) {
-        act_lists.push(fn_calls[ai3])
-      }
-      ai3 = ai3 + 1
-    }
-    let mut li3 = 0
-    while li3 < act_lists.length() {
-      let cs = act_lists[li3]
-      let mut cj = 0
-      while cj < cs.length() {
-        let desc = sig_parse_call_desc(cs[cj])
-        let eff_slots : Array[String] = []
-        let eff_targets : Array[String] = []
-        sig_collect_call_effective_cbs(
-          desc,
-          fdef_by_fn,
-          fdef_by_method,
-          fdef_fn,
-          fdef_param_idx,
-          fdef_param_name,
-          fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-          eff_slots,
-          eff_targets,
-        )
-        if eff_slots.length() > 0 {
-          let tidx_opt = fn_key_idx.get(desc.target)
-          let mut wi = 0
-          while wi < field_wp_fn.length() {
-            if desc.target == field_wp_fn[wi] {
-              let mut bi = 0
-              while bi < eff_slots.length() {
-                let resolved_slot = match tidx_opt {
-                  Some(tidx) => {
-                    let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
-                    if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
-                  }
-                  None => eff_slots[bi]
-                }
-                if resolved_slot == field_wp_pidx[wi] {
-                  let tfk = field_wp_field[wi]
-                  let bt = eff_targets[bi]
-                  match fn_key_idx.get("fw:" + tfk) {
-                    Some(fw_idx) => {
-                      let before = fn_calls[fw_idx].length()
-                      sig_union_str_array(fn_calls[fw_idx], [bt])
-                      if fn_calls[fw_idx].length() > before {
-                        fn_unknown_callp.set("fw:" + tfk, true)
-                        outer_mw_changed = true
-                      }
-                    }
-                    None => ()
-                  }
-                  match fn_key_idx.get("fp:" + tfk) {
-                    Some(fp_idx) => {
-                      let before = fn_calls[fp_idx].length()
-                      sig_union_str_array(fn_calls[fp_idx], [bt])
-                      if fn_calls[fp_idx].length() > before {
-                        fn_unknown_callp.set("fp:" + tfk, true)
-                        outer_mw_changed = true
-                      }
-                    }
-                    None => ()
-                  }
-                }
-                bi = bi + 1
-              }
-            }
-            wi = wi + 1
-          }
-          let mut pi3 = 0
-          while pi3 < field_pp_fn.length() {
-            if desc.target == field_pp_fn[pi3] {
-              let mut bi = 0
-              while bi < eff_slots.length() {
-                let resolved_slot = match tidx_opt {
-                  Some(tidx) => {
-                    let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
-                    if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
-                  }
-                  None => eff_slots[bi]
-                }
-                if resolved_slot == field_pp_pidx[pi3] {
-                  let tfk = field_pp_field[pi3]
-                  let bt = eff_targets[bi]
-                  match fn_key_idx.get("fp:" + tfk) {
-                    Some(fp_idx) => {
-                      let before = fn_calls[fp_idx].length()
-                      sig_union_str_array(fn_calls[fp_idx], [bt])
-                      if fn_calls[fp_idx].length() > before {
-                        fn_unknown_callp.set("fp:" + tfk, true)
-                        outer_mw_changed = true
-                      }
-                    }
-                    None => ()
-                  }
-                }
-                bi = bi + 1
-              }
-            }
-            pi3 = pi3 + 1
-          }
-          // Context-sensitive instantiation: mark `$ret:...<arg>` reachable in `called_fn_idxs`
-          // without merging across callers!
-          let mut bi = 0
-          while bi < eff_slots.length() {
-            let depths : Array[Int] = []
-            sig_lookup_call_ret_depths(
-              desc.target,
-              eff_slots[bi],
-              fn_keys,
-              fn_key_idx,
-              method_name_to_idxs,
-              fn_pnames,
-              fn_called_ret_depths,
-              depths,
-            )
-            let mut di = 0
-            while di < depths.length() {
-              let r_target = sig_repeat_ret_prefix(depths[di], eff_targets[bi])
-              let ridx = match fn_key_idx.get(r_target) {
-                Some(idx) => idx
-                None => {
-                  let idx = fn_keys.length()
-                  fn_key_idx.set(r_target, idx)
-                  fn_keys.push(r_target)
-                  fn_idents.push([])
-                  fn_calls.push([])
-                  fn_pnames.push([])
-                  fn_called_params.push(Map([]))
-                  fn_fwd_edges.push([])
-                  n_fns = fn_keys.length()
-                  outer_mw_changed = true
-                  idx
-                }
-              }
-              if !called_fn_idxs.contains(ridx) {
-                called_fn_idxs.set(ridx, true)
-                outer_mw_changed = true
-              }
-              di = di + 1
-            }
-            if sig_target_has_any_ret_depth(
-              desc.target,
-              eff_slots[bi],
-              fn_keys,
-              fn_key_idx,
-              method_name_to_idxs,
-              fn_pnames,
-              fn_any_ret_depth,
-            ) {
-              let tr_idxs : Array[Int] = []
-              sig_collect_transitive_ret_targets(
-                eff_targets[bi],
-                fn_keys,
-                fn_key_idx,
-                method_name_to_idxs,
-                fn_calls,
-                fn_aliases,
-                tr_idxs,
-              )
-              let mut tri = 0
-              while tri < tr_idxs.length() {
-                if !called_fn_idxs.contains(tr_idxs[tri]) {
-                  called_fn_idxs.set(tr_idxs[tri], true)
-                  outer_mw_changed = true
-                }
-                tri = tri + 1
-              }
-            }
-            bi = bi + 1
-          }
+      ai3 = 0
+      while ai3 < fdef_descs.length() {
+        if active_fdef_idxs.contains(ai3) {
+          act_lists.push(fdef_descs[ai3])
         }
-        cj = cj + 1
+        ai3 = ai3 + 1
       }
-      li3 = li3 + 1
+      ai3 = 0
+      while ai3 < n_fns {
+        if called_fn_idxs.contains(ai3) {
+          act_lists.push(sig_get_fn_descs(fn_calls, fn_descs, ai3))
+        }
+        ai3 = ai3 + 1
+      }
+      let mut li3 = 0
+      while li3 < act_lists.length() {
+        let ds = act_lists[li3]
+        let mut cj = 0
+        while cj < ds.length() {
+          let desc = ds[cj]
+          if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+            eff_slots.clear()
+            eff_targets.clear()
+            sig_collect_call_effective_cbs(
+              desc,
+              fdef_by_fn,
+              fdef_by_method,
+              fdef_fn,
+              fdef_param_idx,
+              fdef_param_name,
+              fdef_cb_targets,
+              fdef_pcalls,
+              fn_key_idx,
+              fn_pnames,
+              eff_slots,
+              eff_targets,
+            )
+            if eff_slots.length() > 0 {
+              let tidx_opt = fn_key_idx.get(desc.target)
+              let mut wi = 0
+              while wi < field_wp_fn.length() {
+                if desc.target == field_wp_fn[wi] {
+                  let mut bi = 0
+                  while bi < eff_slots.length() {
+                    let resolved_slot = match tidx_opt {
+                      Some(tidx) => {
+                        let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
+                        if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
+                      }
+                      None => eff_slots[bi]
+                    }
+                    if resolved_slot == field_wp_pidx[wi] {
+                      let tfk = field_wp_field[wi]
+                      let bt = eff_targets[bi]
+                      match fn_key_idx.get("fw:" + tfk) {
+                        Some(fw_idx) => {
+                          let before = fn_calls[fw_idx].length()
+                          sig_union_str_array(fn_calls[fw_idx], [bt])
+                          if fn_calls[fw_idx].length() > before {
+                            fn_unknown_callp.set("fw:" + tfk, true)
+                            outer_mw_changed = true
+                          }
+                        }
+                        None => ()
+                      }
+                      match fn_key_idx.get("fp:" + tfk) {
+                        Some(fp_idx) => {
+                          let before = fn_calls[fp_idx].length()
+                          sig_union_str_array(fn_calls[fp_idx], [bt])
+                          if fn_calls[fp_idx].length() > before {
+                            fn_unknown_callp.set("fp:" + tfk, true)
+                            outer_mw_changed = true
+                          }
+                        }
+                        None => ()
+                      }
+                    }
+                    bi = bi + 1
+                  }
+                }
+                wi = wi + 1
+              }
+              let mut pi3 = 0
+              while pi3 < field_pp_fn.length() {
+                if desc.target == field_pp_fn[pi3] {
+                  let mut bi = 0
+                  while bi < eff_slots.length() {
+                    let resolved_slot = match tidx_opt {
+                      Some(tidx) => {
+                        let rp = sig_slot_to_pidx(fn_pnames[tidx], eff_slots[bi])
+                        if rp >= 0 { rp.to_string() } else { eff_slots[bi] }
+                      }
+                      None => eff_slots[bi]
+                    }
+                    if resolved_slot == field_pp_pidx[pi3] {
+                      let tfk = field_pp_field[pi3]
+                      let bt = eff_targets[bi]
+                      match fn_key_idx.get("fp:" + tfk) {
+                        Some(fp_idx) => {
+                          let before = fn_calls[fp_idx].length()
+                          sig_union_str_array(fn_calls[fp_idx], [bt])
+                          if fn_calls[fp_idx].length() > before {
+                            fn_unknown_callp.set("fp:" + tfk, true)
+                            outer_mw_changed = true
+                          }
+                        }
+                        None => ()
+                      }
+                    }
+                    bi = bi + 1
+                  }
+                }
+                pi3 = pi3 + 1
+              }
+              // Context-sensitive instantiation: mark `$ret:...<arg>` reachable in `called_fn_idxs`
+              // without merging across callers!
+              let mut bi = 0
+              while bi < eff_slots.length() {
+                let depths : Array[Int] = []
+                sig_lookup_call_ret_depths(
+                  desc.target,
+                  eff_slots[bi],
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_pnames,
+                  fn_called_ret_depths,
+                  depths,
+                )
+                let mut di = 0
+                while di < depths.length() {
+                  let r_target = sig_repeat_ret_prefix(depths[di], eff_targets[bi])
+                  let ridx = match fn_key_idx.get(r_target) {
+                    Some(idx) => idx
+                    None => {
+                      let idx = fn_keys.length()
+                      fn_key_idx.set(r_target, idx)
+                      fn_keys.push(r_target)
+                      fn_idents.push([])
+                      fn_calls.push([])
+                      fn_pnames.push([])
+                      fn_called_params.push(Map([]))
+                      fn_fwd_edges.push([])
+                      n_fns = fn_keys.length()
+                      outer_mw_changed = true
+                      idx
+                    }
+                  }
+                  if !called_fn_idxs.contains(ridx) {
+                    called_fn_idxs.set(ridx, true)
+                    outer_mw_changed = true
+                  }
+                  di = di + 1
+                }
+                if sig_target_has_any_ret_depth(
+                  desc.target,
+                  eff_slots[bi],
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_pnames,
+                  fn_any_ret_depth,
+                ) {
+                  let tr_idxs : Array[Int] = []
+                  sig_collect_transitive_ret_targets(
+                    eff_targets[bi],
+                    fn_keys,
+                    fn_key_idx,
+                    method_name_to_idxs,
+                    fn_calls,
+                    fn_aliases,
+                    tr_idxs,
+                  )
+                  let mut tri = 0
+                  while tri < tr_idxs.length() {
+                    if !called_fn_idxs.contains(tr_idxs[tri]) {
+                      called_fn_idxs.set(tr_idxs[tri], true)
+                      outer_mw_changed = true
+                    }
+                    tri = tri + 1
+                  }
+                }
+                bi = bi + 1
+              }
+            }
+          }
+          cj = cj + 1
+        }
+        li3 = li3 + 1
+      }
     }
     // Expand multi-level `$ret:<inner>` chains (e.g. `$ret:$ret:outer`, `$ret:$retp:...`, `$ret:cf:...`, `$ret:alias`)
     let mut rxi = 0
@@ -14999,10 +15151,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           starts_with_str(inner, "$cslot_") {
           match fn_key_idx.get(inner) {
             Some(iidx) => {
-              let icalls = fn_calls[iidx]
+              let ids = sig_get_fn_descs(fn_calls, fn_descs, iidx)
               let mut ici = 0
-              while ici < icalls.length() {
-                let tt = sig_parse_call_desc(icalls[ici]).target
+              while ici < ids.length() {
+                let tt = ids[ici].target
                 if tt != "" && tt != "?" && tt != "$fp" {
                   if sig_count_ret_prefix(tt) + 1 <= max_ret_depth {
                     let nxt = "$ret:" + tt
@@ -15356,53 +15508,55 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       }
       let mut rci2 = 0
-      while rci2 < const_calls.length() {
-        let cs = const_calls[rci2]
+      while rci2 < const_descs.length() {
+        let ds = const_descs[rci2]
         let mut cj = 0
-        while cj < cs.length() {
-          let desc = sig_parse_call_desc(cs[cj])
+        while cj < ds.length() {
+          let desc = ds[cj]
           let cname = desc.target
-          let eff_slots : Array[String] = []
-          let eff_targets : Array[String] = []
-          sig_collect_call_effective_cbs(
-            desc,
-            fdef_by_fn,
-            fdef_by_method,
-            fdef_fn,
-            fdef_param_idx,
-            fdef_param_name,
-            fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-            eff_slots,
-            eff_targets,
-          )
-          let mut cbi = 0
-          while cbi < eff_slots.length() {
-            let bslot = eff_slots[cbi]
-            let btarget = eff_targets[cbi]
-            if cname == "?" ||
-              sig_target_calls_slot(
-                cname,
-                bslot,
-                fn_keys,
-                fn_key_idx,
-                method_name_to_idxs,
-                fn_pnames,
-                fn_called_params,
-                fn_unknown_callp,
-              ) {
-              match fn_key_idx.get(btarget) {
-                Some(bi) =>
-                  if !called_fn_idxs.contains(bi) {
-                    called_fn_idxs.set(bi, true)
-                    outer_mw_changed = true
-                  }
-                None => ()
+          if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+            eff_slots.clear()
+            eff_targets.clear()
+            sig_collect_call_effective_cbs(
+              desc,
+              fdef_by_fn,
+              fdef_by_method,
+              fdef_fn,
+              fdef_param_idx,
+              fdef_param_name,
+              fdef_cb_targets,
+              fdef_pcalls,
+              fn_key_idx,
+              fn_pnames,
+              eff_slots,
+              eff_targets,
+            )
+            let mut cbi = 0
+            while cbi < eff_slots.length() {
+              let bslot = eff_slots[cbi]
+              let btarget = eff_targets[cbi]
+              if cname == "?" ||
+                sig_target_calls_slot(
+                  cname,
+                  bslot,
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_pnames,
+                  fn_called_params,
+                  fn_unknown_callp,
+                ) {
+                match fn_key_idx.get(btarget) {
+                  Some(bi) =>
+                    if !called_fn_idxs.contains(bi) {
+                      called_fn_idxs.set(bi, true)
+                      outer_mw_changed = true
+                    }
+                  None => ()
+                }
               }
+              cbi = cbi + 1
             }
-            cbi = cbi + 1
           }
           cj = cj + 1
         }
@@ -15509,216 +15663,180 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
   }
 
+  let n_nodes = n_fns + n_fdefs
   let fn_reach : Array[Array[Int]] = []
-  let fn_reach_map : Array[Map[Int, Bool]] = []
   let fn_ambig : Array[Bool] = []
+  let fdef_reach : Array[Array[Int]] = []
+  let fdef_ambig : Array[Bool] = []
+  let node_reach : Array[Array[Int]] = []
+  let node_reach_map : Array[Option[Map[Int, Bool]]] = []
+  let node_ambig : Array[Bool] = []
+  let rev_edges : Array[Array[Int]] = []
+  let edge_stamp : Array[Int] = []
   let mut fni = 0
   while fni < n_fns {
     let rlist : Array[Int] = []
-    let rmap : Map[Int, Bool] = Map([])
+    let mut rmap_opt : Option[Map[Int, Bool]] = None
     let ids = fn_idents[fni]
     let mut j = 0
     while j < ids.length() {
       match const_idx.get(ids[j]) {
         Some(ci) =>
-          if !rmap.contains(ci) {
-            rmap.set(ci, true)
-            rlist.push(ci)
+          match rmap_opt {
+            Some(rmap) =>
+              if !rmap.contains(ci) {
+                rmap.set(ci, true)
+                rlist.push(ci)
+              }
+            None => {
+              let rmap : Map[Int, Bool] = Map([])
+              rmap.set(ci, true)
+              rlist.push(ci)
+              rmap_opt = Some(rmap)
+            }
           }
         None => ()
       }
       j = j + 1
     }
     fn_reach.push(rlist)
-    fn_reach_map.push(rmap)
     fn_ambig.push(false)
+    node_reach.push(rlist)
+    node_reach_map.push(rmap_opt)
+    node_ambig.push(false)
+    rev_edges.push([])
+    edge_stamp.push(0)
     fni = fni + 1
   }
-
-  let fdef_reach : Array[Array[Int]] = []
-  let fdef_reach_map : Array[Map[Int, Bool]] = []
-  let fdef_ambig : Array[Bool] = []
   let mut di_init = 0
   while di_init < n_fdefs {
     let rlist : Array[Int] = []
-    let rmap : Map[Int, Bool] = Map([])
+    let mut rmap_opt : Option[Map[Int, Bool]] = None
     let ids = fdef_idents[di_init]
     let mut j = 0
     while j < ids.length() {
       match const_idx.get(ids[j]) {
         Some(ci) =>
-          if !rmap.contains(ci) {
-            rmap.set(ci, true)
-            rlist.push(ci)
+          match rmap_opt {
+            Some(rmap) =>
+              if !rmap.contains(ci) {
+                rmap.set(ci, true)
+                rlist.push(ci)
+              }
+            None => {
+              let rmap : Map[Int, Bool] = Map([])
+              rmap.set(ci, true)
+              rlist.push(ci)
+              rmap_opt = Some(rmap)
+            }
           }
         None => ()
       }
       j = j + 1
     }
     fdef_reach.push(rlist)
-    fdef_reach_map.push(rmap)
     fdef_ambig.push(false)
+    node_reach.push(rlist)
+    node_reach_map.push(rmap_opt)
+    node_ambig.push(false)
+    rev_edges.push([])
+    edge_stamp.push(0)
     di_init = di_init + 1
   }
 
-  let mut changed = true
-  while changed {
-    changed = false
-    fni = 0
-    while fni < n_fns {
-      let cs = fn_calls[fni]
-      let rlist = fn_reach[fni]
-      let rmap = fn_reach_map[fni]
-      let mut ci = 0
-      while ci < cs.length() {
-        let desc = sig_parse_call_desc(cs[ci])
-        let cname = desc.target
-        if starts_with_str(cname, "ctor?:") {
-          if sig_ctor_query_is_ambig(
-              cname,
-              local_enums,
-              local_enum_variants,
-              local_enum_qual_variants,
-              local_non_enum_types,
-              extern_fns,
-              fn_key_idx,
-              const_idx,
-            ) &&
-            !fn_ambig[fni] {
-            fn_ambig[fni] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "pat?:") {
+  // Build static reverse-dependency edges & initial ambiguity flags once across all fn + fdef nodes,
+  // then propagate reachability and ambiguity via a reverse-edge worklist (seeded only from non-empty/ambig nodes).
+  let rdepths_buf : Array[Int] = []
+  let tr_idxs_buf : Array[Int] = []
+  let mut u = 0
+  while u < n_nodes {
+    let ds = if u < n_fns {
+      sig_get_fn_descs(fn_calls, fn_descs, u)
+    } else {
+      fdef_descs[u - n_fns]
+    }
+    let mut ci = 0
+    while ci < ds.length() {
+      let desc = ds[ci]
+      let cname = desc.target
+      if starts_with_str(cname, "ctor?:") {
+        if !node_ambig[u] &&
+          sig_ctor_query_is_ambig(
+            cname,
+            local_enums,
+            local_enum_variants,
+            local_enum_qual_variants,
+            local_non_enum_types,
+            extern_fns,
+            fn_key_idx,
+            const_idx,
+          ) {
+          node_ambig[u] = true
+        }
+      } else if starts_with_str(cname, "pat?:") {
+        if !node_ambig[u] {
           let pn = slice_str(cname, 5, cname.length())
-          if const_idx.contains(pn) && !fn_ambig[fni] {
-            fn_ambig[fni] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "mth?:") {
-          if !fn_ambig[fni] {
-            fn_ambig[fni] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "call?:") {
-          if !fn_ambig[fni] {
-            fn_ambig[fni] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, ".") {
-          let mname_only = slice_str(cname, 1, cname.length())
-          if (fn_field_names.contains(mname_only) || trait_method_names.contains(mname_only)) &&
-            !fn_ambig[fni] {
-            fn_ambig[fni] = true
-            changed = true
-          }
-          match method_name_to_idxs.get(cname) {
-            Some(tidxs) => {
-              if tidxs.length() >= 2 && !fn_ambig[fni] {
-                fn_ambig[fni] = true
-                changed = true
-              }
-              let mut ti = 0
-              while ti < tidxs.length() {
-                if fn_ambig[tidxs[ti]] && !fn_ambig[fni] {
-                  fn_ambig[fni] = true
-                  changed = true
-                }
-                let target_r = fn_reach[tidxs[ti]]
-                let mut ri = 0
-                while ri < target_r.length() {
-                  let k = target_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-                ti = ti + 1
-              }
-            }
-            None => ()
-          }
-          match fdef_by_method.get(cname) {
-            Some(didxs) => {
-              let mut dj = 0
-              while dj < didxs.length() {
-                let d_id = didxs[dj]
-                if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
-                  if fdef_ambig[d_id] && !fn_ambig[fni] {
-                    fn_ambig[fni] = true
-                    changed = true
-                  }
-                  let dr = fdef_reach[d_id]
-                  let mut ri = 0
-                  while ri < dr.length() {
-                    let k = dr[ri]
-                    if !rmap.contains(k) {
-                      rmap.set(k, true)
-                      rlist.push(k)
-                      changed = true
-                    }
-                    ri = ri + 1
-                  }
-                }
-                dj = dj + 1
-              }
-            }
-            None => ()
-          }
-        } else {
-          match fn_key_idx.get(cname) {
-            Some(tidx) => {
-              if fn_ambig[tidx] && !fn_ambig[fni] {
-                fn_ambig[fni] = true
-                changed = true
-              }
-              let target_r = fn_reach[tidx]
-              let mut ri = 0
-              while ri < target_r.length() {
-                let k = target_r[ri]
-                if !rmap.contains(k) {
-                  rmap.set(k, true)
-                  rlist.push(k)
-                  changed = true
-                }
-                ri = ri + 1
-              }
-            }
-            None => ()
-          }
-          match fdef_by_fn.get(cname) {
-            Some(didxs) => {
-              let mut dj = 0
-              while dj < didxs.length() {
-                let d_id = didxs[dj]
-                if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
-                  if fdef_ambig[d_id] && !fn_ambig[fni] {
-                    fn_ambig[fni] = true
-                    changed = true
-                  }
-                  let dr = fdef_reach[d_id]
-                  let mut ri = 0
-                  while ri < dr.length() {
-                    let k = dr[ri]
-                    if !rmap.contains(k) {
-                      rmap.set(k, true)
-                      rlist.push(k)
-                      changed = true
-                    }
-                    ri = ri + 1
-                  }
-                }
-                dj = dj + 1
-              }
-            }
-            None => ()
+          if const_idx.contains(pn) {
+            node_ambig[u] = true
           }
         }
-        // Pull callback-arg deps ONLY when callee actually invokes that parameter (`#fcallp`)
-        // and context-sensitive `$retp:` return-call deps for this call site only.
-        let eff_slots : Array[String] = []
-        let eff_targets : Array[String] = []
+      } else if starts_with_str(cname, "mth?:") || starts_with_str(cname, "call?:") {
+        node_ambig[u] = true
+      } else if starts_with_str(cname, ".") {
+        if !node_ambig[u] {
+          let mname_only = slice_str(cname, 1, cname.length())
+          if fn_field_names.contains(mname_only) || trait_method_names.contains(mname_only) {
+            node_ambig[u] = true
+          }
+        }
+        match method_name_to_idxs.get(cname) {
+          Some(tidxs) => {
+            if tidxs.length() >= 2 {
+              node_ambig[u] = true
+            }
+            let mut ti = 0
+            while ti < tidxs.length() {
+              sig_push_rev_edge(rev_edges, edge_stamp, u, tidxs[ti])
+              ti = ti + 1
+            }
+          }
+          None => ()
+        }
+        match fdef_by_method.get(cname) {
+          Some(didxs) => {
+            let mut dj = 0
+            while dj < didxs.length() {
+              let d_id = didxs[dj]
+              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+                sig_push_rev_edge(rev_edges, edge_stamp, u, n_fns + d_id)
+              }
+              dj = dj + 1
+            }
+          }
+          None => ()
+        }
+      } else {
+        match fn_key_idx.get(cname) {
+          Some(tidx) => sig_push_rev_edge(rev_edges, edge_stamp, u, tidx)
+          None => ()
+        }
+        match fdef_by_fn.get(cname) {
+          Some(didxs) => {
+            let mut dj = 0
+            while dj < didxs.length() {
+              let d_id = didxs[dj]
+              if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
+                sig_push_rev_edge(rev_edges, edge_stamp, u, n_fns + d_id)
+              }
+              dj = dj + 1
+            }
+          }
+          None => ()
+        }
+      }
+      if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+        eff_slots.clear()
+        eff_targets.clear()
         sig_collect_call_effective_cbs(
           desc,
           fdef_by_fn,
@@ -15727,9 +15845,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           fdef_param_idx,
           fdef_param_name,
           fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
+          fdef_pcalls,
+          fn_key_idx,
+          fn_pnames,
           eff_slots,
           eff_targets,
         )
@@ -15746,343 +15864,31 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             fn_unknown_callp,
           ) {
             match fn_key_idx.get(eff_targets[cbi]) {
-              Some(cb_tidx) => {
-                if fn_ambig[cb_tidx] && !fn_ambig[fni] {
-                  fn_ambig[fni] = true
-                  changed = true
-                }
-                let cb_r = fn_reach[cb_tidx]
-                let mut ri = 0
-                while ri < cb_r.length() {
-                  let k = cb_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-              }
+              Some(cb_tidx) => sig_push_rev_edge(rev_edges, edge_stamp, u, cb_tidx)
               None => ()
             }
           }
-          let rdepths : Array[Int] = []
-          sig_lookup_call_ret_depths(
-            cname,
-            eff_slots[cbi],
-            fn_keys,
-            fn_key_idx,
-            method_name_to_idxs,
-            fn_pnames,
-            fn_called_ret_depths,
-            rdepths,
-          )
-          let mut rdi3 = 0
-          while rdi3 < rdepths.length() {
-            let rt = sig_repeat_ret_prefix(rdepths[rdi3], eff_targets[cbi])
-            match fn_key_idx.get(rt) {
-              Some(cb_tidx) => {
-                if fn_ambig[cb_tidx] && !fn_ambig[fni] {
-                  fn_ambig[fni] = true
-                  changed = true
-                }
-                let cb_r = fn_reach[cb_tidx]
-                let mut ri = 0
-                while ri < cb_r.length() {
-                  let k = cb_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-              }
-              None => ()
-            }
-            rdi3 = rdi3 + 1
-          }
-          if sig_target_has_any_ret_depth(
-            cname,
-            eff_slots[cbi],
-            fn_keys,
-            fn_key_idx,
-            method_name_to_idxs,
-            fn_pnames,
-            fn_any_ret_depth,
-          ) {
-            let tr_idxs : Array[Int] = []
-            sig_collect_transitive_ret_targets(
-              eff_targets[cbi],
-              fn_keys,
-              fn_key_idx,
-              method_name_to_idxs,
-              fn_calls,
-              fn_aliases,
-              tr_idxs,
-            )
-            let mut tri = 0
-            while tri < tr_idxs.length() {
-              let cb_tidx = tr_idxs[tri]
-              if fn_ambig[cb_tidx] && !fn_ambig[fni] {
-                fn_ambig[fni] = true
-                changed = true
-              }
-              let cb_r = fn_reach[cb_tidx]
-              let mut ri = 0
-              while ri < cb_r.length() {
-                let k = cb_r[ri]
-                if !rmap.contains(k) {
-                  rmap.set(k, true)
-                  rlist.push(k)
-                  changed = true
-                }
-                ri = ri + 1
-              }
-              tri = tri + 1
-            }
-          }
-          cbi = cbi + 1
-        }
-        ci = ci + 1
-      }
-      fni = fni + 1
-    }
-    let mut dfi = 0
-    while dfi < n_fdefs {
-      let cs = fdef_calls[dfi]
-      let rlist = fdef_reach[dfi]
-      let rmap = fdef_reach_map[dfi]
-      let mut ci = 0
-      while ci < cs.length() {
-        let desc = sig_parse_call_desc(cs[ci])
-        let cname = desc.target
-        if starts_with_str(cname, "ctor?:") {
-          if sig_ctor_query_is_ambig(
+          if fn_called_ret_depths.length() > 0 {
+            rdepths_buf.clear()
+            sig_lookup_call_ret_depths(
               cname,
-              local_enums,
-              local_enum_variants,
-              local_enum_qual_variants,
-              local_non_enum_types,
-              extern_fns,
+              eff_slots[cbi],
+              fn_keys,
               fn_key_idx,
-              const_idx,
-            ) &&
-            !fdef_ambig[dfi] {
-            fdef_ambig[dfi] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "pat?:") {
-          let pn = slice_str(cname, 5, cname.length())
-          if const_idx.contains(pn) && !fdef_ambig[dfi] {
-            fdef_ambig[dfi] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "mth?:") {
-          if !fdef_ambig[dfi] {
-            fdef_ambig[dfi] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, "call?:") {
-          if !fdef_ambig[dfi] {
-            fdef_ambig[dfi] = true
-            changed = true
-          }
-        } else if starts_with_str(cname, ".") {
-          let mname_only = slice_str(cname, 1, cname.length())
-          if (fn_field_names.contains(mname_only) || trait_method_names.contains(mname_only)) &&
-            !fdef_ambig[dfi] {
-            fdef_ambig[dfi] = true
-            changed = true
-          }
-          match method_name_to_idxs.get(cname) {
-            Some(tidxs) => {
-              if tidxs.length() >= 2 && !fdef_ambig[dfi] {
-                fdef_ambig[dfi] = true
-                changed = true
+              method_name_to_idxs,
+              fn_pnames,
+              fn_called_ret_depths,
+              rdepths_buf,
+            )
+            let mut rdi3 = 0
+            while rdi3 < rdepths_buf.length() {
+              let rt = sig_repeat_ret_prefix(rdepths_buf[rdi3], eff_targets[cbi])
+              match fn_key_idx.get(rt) {
+                Some(cb_tidx) => sig_push_rev_edge(rev_edges, edge_stamp, u, cb_tidx)
+                None => ()
               }
-              let mut ti = 0
-              while ti < tidxs.length() {
-                if fn_ambig[tidxs[ti]] && !fdef_ambig[dfi] {
-                  fdef_ambig[dfi] = true
-                  changed = true
-                }
-                let target_r = fn_reach[tidxs[ti]]
-                let mut ri = 0
-                while ri < target_r.length() {
-                  let k = target_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-                ti = ti + 1
-              }
+              rdi3 = rdi3 + 1
             }
-            None => ()
-          }
-          match fdef_by_method.get(cname) {
-            Some(didxs) => {
-              let mut dj = 0
-              while dj < didxs.length() {
-                let d_id = didxs[dj]
-                if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
-                  if fdef_ambig[d_id] && !fdef_ambig[dfi] {
-                    fdef_ambig[dfi] = true
-                    changed = true
-                  }
-                  let dr = fdef_reach[d_id]
-                  let mut ri = 0
-                  while ri < dr.length() {
-                    let k = dr[ri]
-                    if !rmap.contains(k) {
-                      rmap.set(k, true)
-                      rlist.push(k)
-                      changed = true
-                    }
-                    ri = ri + 1
-                  }
-                }
-                dj = dj + 1
-              }
-            }
-            None => ()
-          }
-        } else {
-          match fn_key_idx.get(cname) {
-            Some(tidx) => {
-              if fn_ambig[tidx] && !fdef_ambig[dfi] {
-                fdef_ambig[dfi] = true
-                changed = true
-              }
-              let target_r = fn_reach[tidx]
-              let mut ri = 0
-              while ri < target_r.length() {
-                let k = target_r[ri]
-                if !rmap.contains(k) {
-                  rmap.set(k, true)
-                  rlist.push(k)
-                  changed = true
-                }
-                ri = ri + 1
-              }
-            }
-            None => ()
-          }
-          match fdef_by_fn.get(cname) {
-            Some(didxs) => {
-              let mut dj = 0
-              while dj < didxs.length() {
-                let d_id = didxs[dj]
-                if sig_fdef_triggered(desc, fdef_param_idx[d_id], fdef_param_name[d_id]) {
-                  if fdef_ambig[d_id] && !fdef_ambig[dfi] {
-                    fdef_ambig[dfi] = true
-                    changed = true
-                  }
-                  let dr = fdef_reach[d_id]
-                  let mut ri = 0
-                  while ri < dr.length() {
-                    let k = dr[ri]
-                    if !rmap.contains(k) {
-                      rmap.set(k, true)
-                      rlist.push(k)
-                      changed = true
-                    }
-                    ri = ri + 1
-                  }
-                }
-                dj = dj + 1
-              }
-            }
-            None => ()
-          }
-        }
-        let eff_slots : Array[String] = []
-        let eff_targets : Array[String] = []
-        sig_collect_call_effective_cbs(
-          desc,
-          fdef_by_fn,
-          fdef_by_method,
-          fdef_fn,
-          fdef_param_idx,
-          fdef_param_name,
-          fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-          eff_slots,
-          eff_targets,
-        )
-        let mut cbi = 0
-        while cbi < eff_slots.length() {
-          if sig_target_calls_slot(
-            cname,
-            eff_slots[cbi],
-            fn_keys,
-            fn_key_idx,
-            method_name_to_idxs,
-            fn_pnames,
-            fn_called_params,
-            fn_unknown_callp,
-          ) {
-            match fn_key_idx.get(eff_targets[cbi]) {
-              Some(cb_tidx) => {
-                if fn_ambig[cb_tidx] && !fdef_ambig[dfi] {
-                  fdef_ambig[dfi] = true
-                  changed = true
-                }
-                let cb_r = fn_reach[cb_tidx]
-                let mut ri = 0
-                while ri < cb_r.length() {
-                  let k = cb_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-              }
-              None => ()
-            }
-          }
-          let rdepths : Array[Int] = []
-          sig_lookup_call_ret_depths(
-            cname,
-            eff_slots[cbi],
-            fn_keys,
-            fn_key_idx,
-            method_name_to_idxs,
-            fn_pnames,
-            fn_called_ret_depths,
-            rdepths,
-          )
-          let mut rdi3 = 0
-          while rdi3 < rdepths.length() {
-            let rt = sig_repeat_ret_prefix(rdepths[rdi3], eff_targets[cbi])
-            match fn_key_idx.get(rt) {
-              Some(cb_tidx) => {
-                if fn_ambig[cb_tidx] && !fdef_ambig[dfi] {
-                  fdef_ambig[dfi] = true
-                  changed = true
-                }
-                let cb_r = fn_reach[cb_tidx]
-                let mut ri = 0
-                while ri < cb_r.length() {
-                  let k = cb_r[ri]
-                  if !rmap.contains(k) {
-                    rmap.set(k, true)
-                    rlist.push(k)
-                    changed = true
-                  }
-                  ri = ri + 1
-                }
-              }
-              None => ()
-            }
-            rdi3 = rdi3 + 1
           }
           if sig_target_has_any_ret_depth(
             cname,
@@ -16093,7 +15899,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             fn_pnames,
             fn_any_ret_depth,
           ) {
-            let tr_idxs : Array[Int] = []
+            tr_idxs_buf.clear()
             sig_collect_transitive_ret_targets(
               eff_targets[cbi],
               fn_keys,
@@ -16101,35 +15907,86 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               method_name_to_idxs,
               fn_calls,
               fn_aliases,
-              tr_idxs,
+              tr_idxs_buf,
             )
             let mut tri = 0
-            while tri < tr_idxs.length() {
-              let cb_tidx = tr_idxs[tri]
-              if fn_ambig[cb_tidx] && !fdef_ambig[dfi] {
-                fdef_ambig[dfi] = true
-                changed = true
-              }
-              let cb_r = fn_reach[cb_tidx]
-              let mut ri = 0
-              while ri < cb_r.length() {
-                let k = cb_r[ri]
-                if !rmap.contains(k) {
-                  rmap.set(k, true)
-                  rlist.push(k)
-                  changed = true
-                }
-                ri = ri + 1
-              }
+            while tri < tr_idxs_buf.length() {
+              sig_push_rev_edge(rev_edges, edge_stamp, u, tr_idxs_buf[tri])
               tri = tri + 1
             }
           }
           cbi = cbi + 1
         }
-        ci = ci + 1
       }
-      dfi = dfi + 1
+      ci = ci + 1
     }
+    u = u + 1
+  }
+
+  let prop_wl : Array[Int] = []
+  let prop_in_wl : Array[Bool] = []
+  let mut vi = 0
+  while vi < n_nodes {
+    if node_ambig[vi] || node_reach[vi].length() > 0 {
+      prop_wl.push(vi)
+      prop_in_wl.push(true)
+    } else {
+      prop_in_wl.push(false)
+    }
+    vi = vi + 1
+  }
+  while prop_wl.length() > 0 {
+    let v = prop_wl[prop_wl.length() - 1]
+    prop_wl.pop()
+    prop_in_wl[v] = false
+    let v_ambig = node_ambig[v]
+    let v_reach = node_reach[v]
+    let callers = rev_edges[v]
+    let mut ci = 0
+    while ci < callers.length() {
+      let cu = callers[ci]
+      let mut u_changed = false
+      if v_ambig && !node_ambig[cu] {
+        node_ambig[cu] = true
+        u_changed = true
+      }
+      if v_reach.length() > 0 {
+        let u_rlist = node_reach[cu]
+        let u_rmap = match node_reach_map[cu] {
+          Some(m) => m
+          None => {
+            let m : Map[Int, Bool] = Map([])
+            node_reach_map[cu] = Some(m)
+            m
+          }
+        }
+        let mut ri = 0
+        while ri < v_reach.length() {
+          let k = v_reach[ri]
+          if !u_rmap.contains(k) {
+            u_rmap.set(k, true)
+            u_rlist.push(k)
+            u_changed = true
+          }
+          ri = ri + 1
+        }
+      }
+      if u_changed && !prop_in_wl[cu] {
+        prop_in_wl[cu] = true
+        prop_wl.push(cu)
+      }
+      ci = ci + 1
+    }
+  }
+  fni = 0
+  while fni < n_fns {
+    fn_ambig[fni] = node_ambig[fni]
+    fni = fni + 1
+  }
+  di_init = 0
+  while di_init < n_fdefs {
+    fdef_ambig[di_init] = node_ambig[n_fns + di_init]
+    di_init = di_init + 1
   }
 
   // Build const -> const dependency graph (deps[i] = list of j that must run before i)
@@ -16165,10 +16022,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       j = j + 1
     }
-    let cs = const_calls[i]
+    let ds = const_descs[i]
     j = 0
-    while j < cs.length() {
-      let desc = sig_parse_call_desc(cs[j])
+    while j < ds.length() {
+      let desc = ds[j]
       let cname = desc.target
       if starts_with_str(cname, "ctor?:") {
         if sig_ctor_query_is_ambig(
@@ -16300,132 +16157,136 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           None => ()
         }
       }
-      let eff_slots : Array[String] = []
-      let eff_targets : Array[String] = []
-      sig_collect_call_effective_cbs(
-        desc,
-        fdef_by_fn,
-        fdef_by_method,
-        fdef_fn,
-        fdef_param_idx,
-        fdef_param_name,
-        fdef_cb_targets,
-        fdef_pcalls,
-        fn_key_idx,
-        fn_pnames,
-        eff_slots,
-        eff_targets,
-      )
-      let mut cbi = 0
-      while cbi < eff_slots.length() {
-        if sig_target_calls_slot(
-          cname,
-          eff_slots[cbi],
-          fn_keys,
+      if sig_call_may_have_cbs(desc, fdef_by_fn, fdef_by_method, has_fdef_cbs) {
+        eff_slots.clear()
+        eff_targets.clear()
+        sig_collect_call_effective_cbs(
+          desc,
+          fdef_by_fn,
+          fdef_by_method,
+          fdef_fn,
+          fdef_param_idx,
+          fdef_param_name,
+          fdef_cb_targets,
+          fdef_pcalls,
           fn_key_idx,
-          method_name_to_idxs,
           fn_pnames,
-          fn_called_params,
-          fn_unknown_callp,
-        ) {
-          match fn_key_idx.get(eff_targets[cbi]) {
-            Some(cb_tidx) => {
-              if fn_ambig[cb_tidx] {
-                has_ambiguous_method = true
-              }
-              let cb_r = fn_reach[cb_tidx]
-              let mut ri = 0
-              while ri < cb_r.length() {
-                let dep_idx = cb_r[ri]
-                if !seen.contains(dep_idx) {
-                  seen.set(dep_idx, true)
-                  deps[i].push(dep_idx)
-                  dependents[dep_idx].push(i)
-                  in_deg[i] = in_deg[i] + 1
-                }
-                ri = ri + 1
-              }
-            }
-            None => ()
-          }
-        }
-        let rdepths : Array[Int] = []
-        sig_lookup_call_ret_depths(
-          cname,
-          eff_slots[cbi],
-          fn_keys,
-          fn_key_idx,
-          method_name_to_idxs,
-          fn_pnames,
-          fn_called_ret_depths,
-          rdepths,
+          eff_slots,
+          eff_targets,
         )
-        let mut rdi3 = 0
-        while rdi3 < rdepths.length() {
-          let rt = sig_repeat_ret_prefix(rdepths[rdi3], eff_targets[cbi])
-          match fn_key_idx.get(rt) {
-            Some(cb_tidx) => {
-              if fn_ambig[cb_tidx] {
-                has_ambiguous_method = true
-              }
-              let cb_r = fn_reach[cb_tidx]
-              let mut ri = 0
-              while ri < cb_r.length() {
-                let dep_idx = cb_r[ri]
-                if !seen.contains(dep_idx) {
-                  seen.set(dep_idx, true)
-                  deps[i].push(dep_idx)
-                  dependents[dep_idx].push(i)
-                  in_deg[i] = in_deg[i] + 1
-                }
-                ri = ri + 1
-              }
-            }
-            None => ()
-          }
-          rdi3 = rdi3 + 1
-        }
-        if sig_target_has_any_ret_depth(
-          cname,
-          eff_slots[cbi],
-          fn_keys,
-          fn_key_idx,
-          method_name_to_idxs,
-          fn_pnames,
-          fn_any_ret_depth,
-        ) {
-          let tr_idxs : Array[Int] = []
-          sig_collect_transitive_ret_targets(
-            eff_targets[cbi],
+        let mut cbi = 0
+        while cbi < eff_slots.length() {
+          if sig_target_calls_slot(
+            cname,
+            eff_slots[cbi],
             fn_keys,
             fn_key_idx,
             method_name_to_idxs,
-            fn_calls,
-            fn_aliases,
-            tr_idxs,
-          )
-          let mut tri = 0
-          while tri < tr_idxs.length() {
-            let cb_tidx = tr_idxs[tri]
-            if fn_ambig[cb_tidx] {
-              has_ambiguous_method = true
-            }
-            let cb_r = fn_reach[cb_tidx]
-            let mut ri = 0
-            while ri < cb_r.length() {
-              let dep_idx = cb_r[ri]
-              if !seen.contains(dep_idx) {
-                seen.set(dep_idx, true)
-                deps[i].push(dep_idx)
-                dependents[dep_idx].push(i)
-                in_deg[i] = in_deg[i] + 1
+            fn_pnames,
+            fn_called_params,
+            fn_unknown_callp,
+          ) {
+            match fn_key_idx.get(eff_targets[cbi]) {
+              Some(cb_tidx) => {
+                if fn_ambig[cb_tidx] {
+                  has_ambiguous_method = true
+                }
+                let cb_r = fn_reach[cb_tidx]
+                let mut ri = 0
+                while ri < cb_r.length() {
+                  let dep_idx = cb_r[ri]
+                  if !seen.contains(dep_idx) {
+                    seen.set(dep_idx, true)
+                    deps[i].push(dep_idx)
+                    dependents[dep_idx].push(i)
+                    in_deg[i] = in_deg[i] + 1
+                  }
+                  ri = ri + 1
+                }
               }
-              ri = ri + 1
+              None => ()
             }
-            tri = tri + 1
           }
+          if fn_called_ret_depths.length() > 0 {
+            rdepths_buf.clear()
+            sig_lookup_call_ret_depths(
+              cname,
+              eff_slots[cbi],
+              fn_keys,
+              fn_key_idx,
+              method_name_to_idxs,
+              fn_pnames,
+              fn_called_ret_depths,
+              rdepths_buf,
+            )
+            let mut rdi3 = 0
+            while rdi3 < rdepths_buf.length() {
+              let rt = sig_repeat_ret_prefix(rdepths_buf[rdi3], eff_targets[cbi])
+              match fn_key_idx.get(rt) {
+                Some(cb_tidx) => {
+                  if fn_ambig[cb_tidx] {
+                    has_ambiguous_method = true
+                  }
+                  let cb_r = fn_reach[cb_tidx]
+                  let mut ri = 0
+                  while ri < cb_r.length() {
+                    let dep_idx = cb_r[ri]
+                    if !seen.contains(dep_idx) {
+                      seen.set(dep_idx, true)
+                      deps[i].push(dep_idx)
+                      dependents[dep_idx].push(i)
+                      in_deg[i] = in_deg[i] + 1
+                    }
+                    ri = ri + 1
+                  }
+                }
+                None => ()
+              }
+              rdi3 = rdi3 + 1
+            }
+          }
+          if sig_target_has_any_ret_depth(
+            cname,
+            eff_slots[cbi],
+            fn_keys,
+            fn_key_idx,
+            method_name_to_idxs,
+            fn_pnames,
+            fn_any_ret_depth,
+          ) {
+            tr_idxs_buf.clear()
+            sig_collect_transitive_ret_targets(
+              eff_targets[cbi],
+              fn_keys,
+              fn_key_idx,
+              method_name_to_idxs,
+              fn_calls,
+              fn_aliases,
+              tr_idxs_buf,
+            )
+            let mut tri = 0
+            while tri < tr_idxs_buf.length() {
+              let cb_tidx = tr_idxs_buf[tri]
+              if fn_ambig[cb_tidx] {
+                has_ambiguous_method = true
+              }
+              let cb_r = fn_reach[cb_tidx]
+              let mut ri = 0
+              while ri < cb_r.length() {
+                let dep_idx = cb_r[ri]
+                if !seen.contains(dep_idx) {
+                  seen.set(dep_idx, true)
+                  deps[i].push(dep_idx)
+                  dependents[dep_idx].push(i)
+                  in_deg[i] = in_deg[i] + 1
+                }
+                ri = ri + 1
+              }
+              tri = tri + 1
+            }
+          }
+          cbi = cbi + 1
         }
-        cbi = cbi + 1
       }
       j = j + 1
     }
