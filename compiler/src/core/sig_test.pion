@@ -2388,3 +2388,148 @@ test "dep_stub_fast_soundness_and_qual_helpers" {
   )
   assert_true(bad_def.diagnostics.length() > 0, "default arg type mismatch must not be skipped")
 }
+
+///|
+test "sig: field_wp and field_pp worklist propagation and index" {
+  // 1. 250-hop `#fieldwp` forwarding chain: C0 is declared BEFORE C1, and C0 -> entry
+  //    passes `read_c1` into `hop_0` while `fw:S.f@0` reads the written field. Only
+  //    transitive `#fieldwp` propagation across all 250 hops forces `C1` before `C0`
+  //    (reversing source order `C0, C1` -> `C1, C0`).
+  let sb_wp = StringBuilder()
+  sb_wp.write_string("const C0 : Int\n#cdep C0||entry@0\n")
+  sb_wp.write_string("const C1 : Int\n#cdep C1||\n")
+  sb_wp.write_string("fn read_c1() -> Int\n#fdep read_c1|C1|\n")
+  sb_wp.write_string("fn entry() -> Int\n#fdep entry||hop_0@1?0=read_c1,fw:S.f@0\n")
+  let mut i = 0
+  while i < 250 {
+    let fname = "hop_" + i.to_string()
+    sb_wp.write_string("fn " + fname + "(f : () -> Int) -> Unit\n")
+    if i + 1 < 250 {
+      let next = "hop_" + (i + 1).to_string()
+      sb_wp.write_string("#fdep " + fname + "||" + next + "@1\n")
+      sb_wp.write_string("#fcallp " + fname + "|f||0>" + next + ">0\n")
+    } else {
+      sb_wp.write_string("#fdep " + fname + "||\n")
+      sb_wp.write_string("#fieldwp " + fname + "|0|S.f\n")
+    }
+    i = i + 1
+  }
+  let p_wp = compute_const_init_plan_from_sigs_full([sb_wp.to_string()])
+  assert_true(!p_wp.has_cycle, "250-hop #fieldwp chain must be acyclic")
+  assert_true(
+    p_wp.order.length() == 2 && p_wp.order[0] == "C1" && p_wp.order[1] == "C0",
+    "250-hop #fieldwp propagation must order C1 before C0, got: " + join_strs(p_wp.order, ","),
+  )
+
+  // 2. 12-hop `#fieldpp` forwarding chain through `fp:Bag.cb@0` must reverse `C0, C1` -> `C1, C0`.
+  let sb_pp = StringBuilder()
+  sb_pp.write_string("const C0 : Int\n#cdep C0||entry@0\n")
+  sb_pp.write_string("const C1 : Int\n#cdep C1||\n")
+  sb_pp.write_string("fn read_c1() -> Int\n#fdep read_c1|C1|\n")
+  sb_pp.write_string("fn entry() -> Int\n#fdep entry||phop_0@1?0=read_c1,fp:Bag.cb@0\n")
+  let mut j = 0
+  while j < 12 {
+    let fname = "phop_" + j.to_string()
+    sb_pp.write_string("fn " + fname + "(f : () -> Int) -> Unit\n")
+    if j + 1 < 12 {
+      let next = "phop_" + (j + 1).to_string()
+      sb_pp.write_string("#fdep " + fname + "||" + next + "@1\n")
+      sb_pp.write_string("#fcallp " + fname + "|f||0>" + next + ">0\n")
+    } else {
+      sb_pp.write_string("#fdep " + fname + "||\n")
+      sb_pp.write_string("#fieldpp " + fname + "|0|Bag.cb\n")
+    }
+    j = j + 1
+  }
+  let p_pp = compute_const_init_plan_from_sigs_full([sb_pp.to_string()])
+  assert_true(!p_pp.has_cycle, "12-hop #fieldpp chain must be acyclic")
+  assert_true(
+    p_pp.order.length() == 2 && p_pp.order[0] == "C1" && p_pp.order[1] == "C0",
+    "12-hop #fieldpp propagation must order C1 before C0, got: " + join_strs(p_pp.order, ","),
+  )
+
+  // 3. Named-slot `#fieldwp` and `#fieldpp` propagation must also reverse `C0, C1` -> `C1, C0`.
+  let named_wp_sig =
+  #|const C0 : Int
+  #|#cdep C0||entry@0
+  #|const C1 : Int
+  #|#cdep C1||
+  #|fn read_c1() -> Int
+  #|#fdep read_c1|C1|
+  #|fn entry() -> Int
+  #|#fdep entry||n_outer@0?cb=read_c1,fw:S.f@0
+  #|fn n_outer(cb~ : () -> Int) -> Unit
+  #|#fdep n_outer||n_leaf@0
+  #|#fcallp n_outer|cb||0>n_leaf>cb
+  #|fn n_leaf(cb~ : () -> Int) -> Unit
+  #|#fdep n_leaf||
+  #|#fcallp n_leaf|cb||
+  #|#fieldwp n_leaf|0|S.f
+  let p_nwp = compute_const_init_plan_from_sigs_full([named_wp_sig])
+  assert_true(!p_nwp.has_cycle, "named-slot #fieldwp chain must be acyclic")
+  assert_true(
+    p_nwp.order.length() == 2 && p_nwp.order[0] == "C1" && p_nwp.order[1] == "C0",
+    "named-slot #fieldwp propagation must order C1 before C0, got: " + join_strs(p_nwp.order, ","),
+  )
+
+  let named_pp_sig =
+  #|const C0 : Int
+  #|#cdep C0||entry@0
+  #|const C1 : Int
+  #|#cdep C1||
+  #|fn read_c1() -> Int
+  #|#fdep read_c1|C1|
+  #|fn entry() -> Int
+  #|#fdep entry||p_outer@0?cb=read_c1,fp:Bag.cb@0
+  #|fn p_outer(cb~ : () -> Int) -> Unit
+  #|#fdep p_outer||p_leaf@0
+  #|#fcallp p_outer|cb||0>p_leaf>cb
+  #|fn p_leaf(cb~ : () -> Int) -> Unit
+  #|#fdep p_leaf||
+  #|#fcallp p_leaf|cb||
+  #|#fieldpp p_leaf|0|Bag.cb
+  let p_npp = compute_const_init_plan_from_sigs_full([named_pp_sig])
+  assert_true(!p_npp.has_cycle, "named-slot #fieldpp chain must be acyclic")
+  assert_true(
+    p_npp.order.length() == 2 && p_npp.order[0] == "C1" && p_npp.order[1] == "C0",
+    "named-slot #fieldpp propagation must order C1 before C0, got: " + join_strs(p_npp.order, ","),
+  )
+
+  // 4. End-to-end source-level `#fieldwp` and `#fieldpp` multi-hop cycle parity.
+  let wp_cyc_src =
+  #|struct Box { mut cb : () -> Int }
+  #|fn read_a() -> Int { A }
+  #|fn noop() -> Int { 0 }
+  #|fn w_leaf(b : Box, cb~ : () -> Int) -> Unit { b.cb = cb }
+  #|fn w_mid(b : Box, g : () -> Int) -> Unit { w_leaf(b, cb=g) }
+  #|fn w_outer(b : Box, h : () -> Int) -> Unit { w_mid(b, h) }
+  #|fn run() -> Int {
+  #|  let b = Box::{ cb: noop }
+  #|  w_outer(b, read_a)
+  #|  (b.cb)()
+  #|}
+  #|let A : Int = run()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_field_wp_chain_cyc",
+    ["sig_field_wp_chain_cyc.pion"],
+    [wp_cyc_src],
+    true,
+  )
+
+  let pp_cyc_src =
+  #|struct Bag { cb : () -> Int }
+  #|fn read_a() -> Int { A }
+  #|fn p_leaf(f : () -> Int) -> Bag { Bag::{ cb: f } }
+  #|fn p_outer(g : () -> Int) -> Bag { p_leaf(g) }
+  #|fn run() -> Int {
+  #|  let b = p_outer(read_a)
+  #|  (b.cb)()
+  #|}
+  #|let A : Int = run()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_field_pp_chain_cyc",
+    ["sig_field_pp_chain_cyc.pion"],
+    [pp_cyc_src],
+    true,
+  )
+}
