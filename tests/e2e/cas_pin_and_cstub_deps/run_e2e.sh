@@ -936,7 +936,7 @@ p = sys.argv[1]
 txt = open(p).read()
 # Drop the trailing sha256 line
 lines = txt.splitlines()
-assert lines[0] == "v3" and lines[-1].startswith("sha256:"), lines
+assert lines[0] == "v4" and lines[-1].startswith("sha256:"), lines
 open(p, "w").write("\n".join(lines[:-1]) + "\n")
 PYEOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k2_bin" "$WS_K1/pkg" 2>"$TMP_DIR/k2.trace"
@@ -2087,5 +2087,189 @@ grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q6.tra
 [ "$(find "$CAS_Q6/obj" -maxdepth 1 -name 'cstub_*.o' 2>/dev/null | wc -l | tr -d ' ')" = "0" ] || \
   fail "Scenario Q6 must not publish cstub_*.o"
 echo "(Q) multi-level absent -I search dirs cache cleanly + shadow/mid-dir/leaf/delete/ancestor-swap fail-closed -> OK"
+
+# ============================================================================
+# Scenario R: Versioned immutable OS/SDK/toolchain headers omitted from cstub-v4
+#   per-file content hashing (recording canonical parent dirs in `sysdirs:` and
+#   still computing `absent:` shadow candidates from the full depfile list, while
+#   keeping `/usr/include`, user `-isystem`, `CPATH`, project symlinks, and
+#   `PION_CSTUB_HASH_SYS_HDRS=1` fully tracked).
+# ============================================================================
+WS_R="$TMP_DIR/ws_r_syshdr"
+mkdir -p "$WS_R/pkg/src" "$WS_R/cpath_inc" "$WS_R/shadow_inc"
+cat > "$WS_R/pkg/local_r.h" <<'EOF'
+#define R_LOCAL 10
+EOF
+cat > "$WS_R/pkg/stub.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "local_r.h"
+#ifdef R_SHADOW_VAL
+#define R_EXTRA R_SHADOW_VAL
+#else
+#define R_EXTRA 0
+#endif
+#ifdef R_FROM_CPATH
+#include "cpath_hdr.h"
+#else
+#define R_CPATH_VAL 0
+#endif
+int64_t r_val(void) { return (int64_t)(R_LOCAL + R_EXTRA + R_CPATH_VAL); }
+EOF
+cat > "$WS_R/pkg/pion.toml" <<'EOF'
+[package]
+name = "r_syshdr"
+version = "0.1.0"
+
+[link]
+c_sources = ["stub.c"]
+cc_flags = ["-I../shadow_inc"]
+EOF
+cat > "$WS_R/pkg/src/main.pion" <<'EOF'
+extern "C" fn r_val() -> Int64
+fn main(world : World) -> Unit { io_println(world, r_val().to_string()) }
+EOF
+
+CAS_R="$TMP_DIR/cas_r"
+mkdir -p "$CAS_R"
+# R1: Default mode omits versioned OS/SDK/compiler headers (recording `sysdirs:`)
+#     while keeping local_r.h (and mutable /usr/include/* on Linux) hashed.
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin1" "$WS_R/pkg" 2>"$TMP_DIR/r1.trace"
+[ "$("$TMP_DIR/r_bin1")" = "10" ] || fail "Scenario R1 cold expected 10"
+R_DEPS_DEF="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | head -n 1)"
+[ -n "$R_DEPS_DEF" ] && [ -f "$R_DEPS_DEF" ] || fail "Scenario R1 expected .deps file"
+python3 - "$R_DEPS_DEF" <<'PYEOF'
+import sys
+lines = [l.strip() for l in open(sys.argv[1])]
+assert lines[0] == "v4", lines[:3]
+n = int(lines[1])
+hdrs = lines[2:2+n]
+assert any(h.endswith("/local_r.h") for h in hdrs), f"expected local_r.h in hdrs: {hdrs}"
+assert lines[2+n].startswith("sysdirs:"), lines[2+n:2+n+3]
+scount = int(lines[2+n].split(":", 1)[1])
+sysdirs = lines[3+n:3+n+scount]
+assert lines[3+n+scount].startswith("absent:"), lines[3+n+scount:3+n+scount+3]
+imm_prefixes = (
+    "/usr/lib/gcc/", "/usr/lib/clang/", "/usr/lib/llvm-",
+    "/usr/lib64/gcc/", "/usr/lib64/clang/", "/usr/lib64/llvm-",
+    "/System/Library/", "/Library/Developer/CommandLineTools/",
+    "/Applications/Xcode",
+)
+bad = [h for h in hdrs if h.startswith(imm_prefixes)]
+assert not bad, f"versioned immutable OS/SDK/compiler headers leaked into default .deps: {bad[:5]}"
+assert scount >= 1, f"expected >= 1 skipped versioned sysdir recorded, got {sysdirs}"
+PYEOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin2" "$WS_R/pkg" 2>"$TMP_DIR/r2.trace"
+grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/r2.trace" || fail "Scenario R1 warm expected HIT"
+[ "$("$TMP_DIR/r_bin2")" = "10" ] || fail "Scenario R1 warm expected 10"
+
+# R1b: Introducing a project `-I` header shadowing a skipped versioned system/compiler
+#      header (`stddef.h`) MUST trigger SHADOW invalidation and MISS!
+cat > "$WS_R/shadow_inc/stddef.h" <<'EOF'
+#include_next <stddef.h>
+#define R_SHADOW_VAL 89
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin_sh" "$WS_R/pkg" 2>"$TMP_DIR/r_sh.trace"
+grep -q "cstub=.*stub\.c SHADOW by=.*shadow_inc/stddef\.h" "$TMP_DIR/r_sh.trace" || \
+  fail "Scenario R1b expected SHADOW invalidation for newly added stddef.h: $(cat "$TMP_DIR/r_sh.trace")"
+grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r_sh.trace" || fail "Scenario R1b expected MISS after adding shadow stddef.h"
+[ "$("$TMP_DIR/r_bin_sh")" = "99" ] || fail "Scenario R1b expected 99 after shadowing stddef.h, got $("$TMP_DIR/r_bin_sh")"
+rm -f "$WS_R/shadow_inc/stddef.h"
+
+# R2: PION_CSTUB_HASH_SYS_HDRS=1 uses a distinct base_key and content-hashes all headers (sysdirs:0)
+PION_CSTUB_HASH_SYS_HDRS=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin3" "$WS_R/pkg" 2>"$TMP_DIR/r3.trace"
+grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r3.trace" || fail "Scenario R2 expected MISS with PION_CSTUB_HASH_SYS_HDRS=1"
+R_DEPS_COUNT="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | wc -l | tr -d ' ')"
+[ "$R_DEPS_COUNT" = "2" ] || fail "Scenario R2 expected 2 distinct .deps manifests, got $R_DEPS_COUNT"
+R_DEPS_SYS="$(find "$CAS_R/obj" -maxdepth 1 -name 'cstub_dep_*.deps' | grep -v -F "$R_DEPS_DEF" | head -n 1)"
+python3 - "$R_DEPS_SYS" <<'PYEOF'
+import sys
+lines = [l.strip() for l in open(sys.argv[1])]
+assert lines[0] == "v4", lines[:3]
+n = int(lines[1])
+assert n > 1, f"expected system headers content-hashed under PION_CSTUB_HASH_SYS_HDRS=1, got n={n}"
+assert lines[2+n] == "sysdirs:0", f"expected sysdirs:0 under PION_CSTUB_HASH_SYS_HDRS=1, got {lines[2+n]}"
+PYEOF
+PION_CSTUB_HASH_SYS_HDRS=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin4" "$WS_R/pkg" 2>"$TMP_DIR/r4.trace"
+grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/r4.trace" || fail "Scenario R2 warm expected HIT"
+
+# R3: CPATH env var change invalidates base_key and tracks user headers from CPATH
+cat > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
+#define R_CPATH_VAL 30
+EOF
+cat > "$WS_R/pkg/pion.toml" <<'EOF'
+[package]
+name = "r_syshdr"
+version = "0.1.0"
+
+[link]
+c_sources = ["stub.c"]
+cc_flags = ["-I../shadow_inc", "-DR_FROM_CPATH"]
+EOF
+CPATH="$WS_R/cpath_inc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin5" "$WS_R/pkg" 2>"$TMP_DIR/r5.trace"
+[ "$("$TMP_DIR/r_bin5")" = "40" ] || fail "Scenario R3 cold CPATH expected 40"
+cat > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
+#define R_CPATH_VAL 55
+EOF
+CPATH="$WS_R/cpath_inc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin6" "$WS_R/pkg" 2>"$TMP_DIR/r6.trace"
+grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r6.trace" || fail "Scenario R3 expected MISS after editing CPATH header"
+[ "$("$TMP_DIR/r_bin6")" = "65" ] || fail "Scenario R3 expected 65 after editing CPATH header"
+mkdir -p "$WS_R/cpath_inc2"
+cat > "$WS_R/cpath_inc2/cpath_hdr.h" <<'EOF'
+#define R_CPATH_VAL 90
+EOF
+CPATH="$WS_R/cpath_inc2" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin7" "$WS_R/pkg" 2>"$TMP_DIR/r7.trace"
+grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r7.trace" || fail "Scenario R3 expected MISS after switching CPATH"
+[ "$("$TMP_DIR/r_bin7")" = "100" ] || fail "Scenario R3 expected 100 after switching CPATH"
+
+# R4: Project symlink pointing into a versioned OS/SDK header stays tracked
+SYS_STDINT_R=""
+if command -v xcrun >/dev/null 2>&1; then
+  SDK_R="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SDK_R" ] && [ -f "$SDK_R/usr/include/stdint.h" ]; then
+    SYS_STDINT_R="$SDK_R/usr/include/stdint.h"
+  fi
+fi
+if [ -z "$SYS_STDINT_R" ] && [ -f /usr/include/stdint.h ]; then
+  SYS_STDINT_R="/usr/include/stdint.h"
+fi
+if [ -n "$SYS_STDINT_R" ]; then
+  WS_R4="$TMP_DIR/ws_r4_symsys"
+  mkdir -p "$WS_R4/pkg/src"
+  ln -s "$SYS_STDINT_R" "$WS_R4/pkg/sym_sys.h"
+  cat > "$WS_R4/pkg/alt_hdr.h" <<'EOF'
+#include <stdint.h>
+#define R4_OVERRIDE 77
+EOF
+  cat > "$WS_R4/pkg/stub.c" <<'EOF'
+#include "sym_sys.h"
+#ifndef R4_OVERRIDE
+#define R4_OVERRIDE 11
+#endif
+int64_t r4_val(void) { return (int64_t)R4_OVERRIDE; }
+EOF
+  cat > "$WS_R4/pkg/pion.toml" <<'EOF'
+[package]
+name = "r4_symsys"
+version = "0.1.0"
+
+[link]
+c_sources = ["stub.c"]
+EOF
+  cat > "$WS_R4/pkg/src/main.pion" <<'EOF'
+extern "C" fn r4_val() -> Int64
+fn main(world : World) -> Unit { io_println(world, r4_val().to_string()) }
+EOF
+  CAS_R4="$TMP_DIR/cas_r4"
+  mkdir -p "$CAS_R4"
+  PION_CACHE_DIR="$CAS_R4" "$PIONC" build -o "$TMP_DIR/r4_bin1" "$WS_R4/pkg"
+  [ "$("$TMP_DIR/r4_bin1")" = "11" ] || fail "Scenario R4 cold expected 11"
+  ln -sfn "$WS_R4/pkg/alt_hdr.h" "$WS_R4/pkg/sym_sys.h"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R4" "$PIONC" build -o "$TMP_DIR/r4_bin2" "$WS_R4/pkg" 2>"$TMP_DIR/r4_retarget.trace"
+  grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r4_retarget.trace" || fail "Scenario R4 expected MISS after retargeting project symlink away from OS header"
+  [ "$("$TMP_DIR/r4_bin2")" = "77" ] || fail "Scenario R4 expected 77 after retargeting symlink"
+fi
+echo "(R) versioned OS/SDK headers omitted w/ sysdirs + full shadow + PION_CSTUB_HASH_SYS_HDRS=1 + CPATH + project-symlink -> OK"
 
 echo "PASS: cas_pin_and_cstub_deps"
