@@ -5621,10 +5621,22 @@ static void half_close_env_drop(void *p) {
     pion_rc_dec(e->world);
 }
 
+#ifdef _WIN32
+static void assert_win_sock_noinherit(int32_t fd) {
+    DWORD flags = HANDLE_FLAG_INHERIT;
+    BOOL ok = GetHandleInformation((HANDLE)(uintptr_t)(uint32_t)fd, &flags);
+    assert(ok != 0);
+    assert((flags & HANDLE_FLAG_INHERIT) == 0);
+}
+#endif
+
 static void half_close_server(void *arg) {
     HalfCloseEnv *e = (HalfCloseEnv *)arg;
     int32_t cfd = pion_tcp_accept(e->world, e->lfd);
     assert(cfd >= 0);
+#ifdef _WIN32
+    assert_win_sock_noinherit(cfd);
+#endif
     void *sb = pion_strbuf_new(0);
     for (;;) {
         void *chunk = pion_tcp_read(e->world, cfd, 128);
@@ -5661,6 +5673,10 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
     int32_t rfd = (int32_t)((packed >> 32) & 0x7FFFFFFF);
     int32_t wfd = (int32_t)(packed & 0x7FFFFFFF);
     assert(rfd >= 0 && wfd >= 0);
+#ifdef _WIN32
+    assert_win_sock_noinherit(rfd);
+    assert_win_sock_noinherit(wfd);
+#endif
     assert(pion_poll_ctl(w, pfd, 1, rfd, 1) == 1);
     assert(pion_poll_wakeup_drain(w, rfd) == 0);
 
@@ -5701,6 +5717,9 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
     void *host = pion_str_from_cstr("127.0.0.1", -1);
     int32_t lfd = pion_tcp_listen(w, host, 0);
     assert(lfd >= 0);
+#ifdef _WIN32
+    assert_win_sock_noinherit(lfd);
+#endif
     int32_t port = pion_tcp_local_port(w, lfd);
     assert(port > 0);
     void *sc2 = pion_scope_begin();
@@ -5713,6 +5732,9 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
 
     int32_t cfd = pion_tcp_connect(w, host, port);
     assert(cfd >= 0);
+#ifdef _WIN32
+    assert_win_sock_noinherit(cfd);
+#endif
     void *req = pion_str_from_cstr("ping-half", -1);
     assert(pion_tcp_write(w, cfd, req) == 9);
     pion_rc_dec(req);
@@ -5737,6 +5759,39 @@ static void test_mt_poll_wakeup_and_tcp_half_close(int argc, char **argv) {
     pion_tcp_close(w, cfd);
     pion_scope_end(sc2);
     pion_tcp_close(w, lfd);
+#ifdef _WIN32
+    /* Negative control: plain Winsock socket() defaults to HANDLE_FLAG_INHERIT != 0 */
+    {
+        SOCKET raw_s = socket(AF_INET, SOCK_STREAM, 0);
+        assert(raw_s != INVALID_SOCKET);
+        DWORD raw_flags = 0;
+        assert(GetHandleInformation((HANDLE)raw_s, &raw_flags) != 0);
+        assert((raw_flags & HANDLE_FLAG_INHERIT) != 0);
+        closesocket(raw_s);
+    }
+    /* 3. Nonblocking listen_reuse + accept_nb also clear HANDLE_FLAG_INHERIT */
+    {
+        int32_t nlfd = pion_tcp_listen_reuse(w, host, 0);
+        assert(nlfd >= 0);
+        assert_win_sock_noinherit(nlfd);
+        assert(pion_tcp_set_nonblock(w, nlfd, 1) == 1);
+        int32_t nport = pion_tcp_local_port(w, nlfd);
+        assert(nport > 0);
+        int32_t ncfd = pion_tcp_connect(w, host, nport);
+        assert(ncfd >= 0);
+        assert_win_sock_noinherit(ncfd);
+        int32_t nafd = -2;
+        for (int tries = 0; tries < 200 && nafd == -2; tries++) {
+            nafd = pion_tcp_accept_nb(w, nlfd);
+            if (nafd == -2) Sleep(1);
+        }
+        assert(nafd >= 0);
+        assert_win_sock_noinherit(nafd);
+        pion_tcp_close(w, nafd);
+        pion_tcp_close(w, ncfd);
+        pion_tcp_close(w, nlfd);
+    }
+#endif
     pion_rc_dec(host);
     pion_rc_dec(w);
     printf("[PASS] mt_poll_wakeup_and_tcp_half_close (cross-thread wakeup + TCP FIN half-close)\n");
