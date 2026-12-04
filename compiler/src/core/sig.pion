@@ -807,6 +807,7 @@ struct SigDepCtx {
   param_idx : Map[String, Int]
   param_depth : Map[String, Int]
   mut param_callable : Map[Int, Bool]
+  mut param_noncallable : Map[Int, Bool]
   direct_callp : Map[Int, Bool]
   fwd_callp : Map[String, Bool]
   fwd_callp_list : Array[String]
@@ -989,6 +990,7 @@ fn sig_dep_ctx_new(
     param_idx: param_idx,
     param_depth: Map([]),
     param_callable: Map([]),
+    param_noncallable: Map([]),
     direct_callp: Map([]),
     fwd_callp: Map([]),
     fwd_callp_list: [],
@@ -1065,6 +1067,7 @@ fn sig_dep_ctx_child_for_cb(
     param_idx: param_idx,
     param_depth: param_depth,
     param_callable: Map([]),
+    param_noncallable: Map([]),
     direct_callp: st.direct_callp,
     fwd_callp: st.fwd_callp,
     fwd_callp_list: st.fwd_callp_list,
@@ -1792,6 +1795,14 @@ fn sig_collect_expr_param_srcs_env(
       sig_collect_stmts_param_srcs_env(stmts, bound, ctx, sig_clone_psrc_env(env), out)
     EIndex(base, _, _) | EField(base, _, _) =>
       sig_collect_expr_param_srcs_env(base, bound, ctx, env, out)
+    EMethodCall(recv, mname, _, _) =>
+      if mname == "get" ||
+        mname == "pop" ||
+        mname == "remove" ||
+        mname == "values" ||
+        mname == "keys" {
+        sig_collect_expr_param_srcs_env(recv, bound, ctx, env, out)
+      }
     _ => ()
   }
 }
@@ -1814,7 +1825,8 @@ fn sig_collect_expr_param_srcs(
     | EMatch(_, _, _)
     | EBlock(_, _)
     | EIndex(_, _, _)
-    | EField(_, _, _) =>
+    | EField(_, _, _)
+    | EMethodCall(_, _, _, _) =>
       sig_collect_expr_param_srcs_env(e, bound, ctx, ctx.empty_str_arr_map, out)
     _ => ()
   }
@@ -2429,7 +2441,7 @@ fn sig_bind_local_let(
 
 ///|
 fn sig_record_param_mut_write(ctx : SigDepCtx, pidx : Int, rt : Array[String]) -> Unit {
-  if pidx < 0 || rt.length() == 0 {
+  if pidx < 0 || rt.length() == 0 || ctx.param_noncallable.contains(pidx) {
     return
   }
   match ctx.mut_param_writes.get(pidx) {
@@ -2455,8 +2467,7 @@ fn sig_assign_local(
       return
     }
     let rt : Array[String] = []
-    let rfwd : Array[Int] = []
-    let _ = sig_extract_callable_targets(rhs, bound, ctx, rt, rfwd)
+    sig_collect_store_expr_targets(rhs, bound, ctx, rt)
     sig_record_param_mut_write(ctx, pidx, rt)
     return
   }
@@ -2519,8 +2530,7 @@ fn sig_assign_local(
             let mut xi = 0
             while xi < xs.length() {
               let elt : Array[String] = []
-              let efwd : Array[Int] = []
-              let _ = sig_extract_callable_targets(xs[xi], bound, ctx, elt, efwd)
+              sig_collect_store_expr_targets(xs[xi], bound, ctx, elt)
               sig_cslot_add_targets(ctx, new_cslot, elt)
               sig_cslot_add_field(ctx, new_cslot, xi.to_string(), elt)
               xi = xi + 1
@@ -2533,8 +2543,7 @@ fn sig_assign_local(
             let mut si = 0
             while si < sfields.length() {
               let ft : Array[String] = []
-              let ffwd : Array[Int] = []
-              let _ = sig_extract_callable_targets(sfields[si].value, bound, ctx, ft, ffwd)
+              sig_collect_store_expr_targets(sfields[si].value, bound, ctx, ft)
               sig_cslot_add_targets(ctx, new_cslot, ft)
               sig_cslot_add_field(ctx, new_cslot, "." + sfields[si].name, ft)
               si = si + 1
@@ -2543,8 +2552,7 @@ fn sig_assign_local(
               Some(se) => {
                 sig_cslot_mark_dirty(ctx, new_cslot)
                 let st : Array[String] = []
-                let sfwd : Array[Int] = []
-                let _ = sig_extract_callable_targets(se, bound, ctx, st, sfwd)
+                sig_collect_store_expr_targets(se, bound, ctx, st)
                 sig_cslot_add_targets(ctx, new_cslot, st)
               }
               None => ()
@@ -2599,8 +2607,7 @@ fn sig_assign_container_elem(
     return
   }
   let rt : Array[String] = []
-  let rfwd : Array[Int] = []
-  let _ = sig_extract_callable_targets(rhs, bound, ctx, rt, rfwd)
+  sig_collect_store_expr_targets(rhs, bound, ctx, rt)
   let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, rname)
   if pidx >= 0 {
     sig_record_param_mut_write(ctx, pidx, rt)
@@ -2935,6 +2942,49 @@ fn sig_collect_ret_expr_targets(
     if sep > 0 && sep + 1 < ps.length() {
       let rk = slice_str(ps, 0, sep) + "~" + slice_str(ps, sep + 1, ps.length())
       sig_push_unique_str(out, "$param:" + rk)
+    }
+    pi = pi + 1
+  }
+}
+
+///|
+/// Collect callable targets and non-scalar `$param:` sources written into a
+/// mutable parameter or container slot. Skips trivial literals and concrete
+/// non-callable primitive parameters (`Int`, `Double`, `Bool`, `String`, ...).
+fn sig_collect_store_expr_targets(
+  e : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+  out : Array[String],
+) -> Unit {
+  if sig_is_trivial_value_expr(e) {
+    return
+  }
+  let rfwd : Array[Int] = []
+  let _ = sig_extract_callable_targets(e, bound, ctx, out, rfwd)
+  let mut fi = 0
+  while fi < rfwd.length() {
+    let p = rfwd[fi]
+    if !ctx.param_noncallable.contains(p) {
+      sig_push_unique_str(out, "$param:" + ctx.cur_fn_key + "~" + p.to_string())
+    }
+    fi = fi + 1
+  }
+  let cps : Array[String] = []
+  sig_collect_expr_param_srcs(e, bound, ctx, cps)
+  let mut pi = 0
+  while pi < cps.length() {
+    let ps = cps[pi]
+    let sep = sig_find_char(ps, 124, 0)
+    if sep > 0 && sep + 1 < ps.length() {
+      let owner = slice_str(ps, 0, sep)
+      let pidx_s = slice_str(ps, sep + 1, ps.length())
+      let skip = owner == ctx.cur_fn_key &&
+        sig_is_digits(pidx_s) &&
+        ctx.param_noncallable.contains(sig_parse_nonneg_int(pidx_s))
+      if !skip {
+        sig_push_unique_str(out, "$param:" + owner + "~" + pidx_s)
+      }
     }
     pi = pi + 1
   }
@@ -4033,7 +4083,7 @@ fn sig_materialize_closure(
     sig_bound_push(cbound, pname)
     cparam_idx.set(pname, cpi)
     cparam_depth.set(pname, sig_bound_depth(cbound, pname))
-    sig_record_param_callable(sub_ctx.param_callable, cpi, cparams[cpi], [])
+    sig_record_param_callable(sub_ctx.param_callable, sub_ctx.param_noncallable, cpi, cparams[cpi], [])
     cpi = cpi + 1
   }
   sub_ctx.isolated_struct_locals = sig_collect_isolated_struct_locals(
@@ -4707,10 +4757,27 @@ fn sig_extract_callable_targets(
                 _ => ()
               }
             }
-          } else if !starts_with_str(rk, "__builtin__::") {
+          } else if starts_with_str(rk, "__builtin__::") {
+            if mname == "get" ||
+              mname == "pop" ||
+              mname == "remove" ||
+              mname == "values" ||
+              mname == "keys" {
+              let _ = sig_extract_callable_targets(recv, bound, ctx, out, fwd_params)
+            }
+          } else {
             sig_push_unique_str(out, "$ret:" + rk)
           }
-        None => sig_push_unique_str(out, "$ret:." + mname)
+        None => {
+          sig_push_unique_str(out, "$ret:." + mname)
+          if mname == "get" ||
+            mname == "pop" ||
+            mname == "remove" ||
+            mname == "values" ||
+            mname == "keys" {
+            let _ = sig_extract_callable_targets(recv, bound, ctx, out, fwd_params)
+          }
+        }
       }
       false
     }
@@ -5171,6 +5238,138 @@ fn sig_entry_is_pure_cb_local(entry : SigLocalCallable, ctx : SigDepCtx) -> Bool
     }
   }
   found_cb
+}
+
+///|
+/// Record a parameter-to-method-receiver forwarding edge `pidx>target>0@<pos>[;named]`
+/// in `ctx.fwd_callp` so user methods (e.g. `Box::length`, `Reg::get`) and non-whitelisted
+/// builtins (e.g. `Array::copy`) propagate slot-0 calls back to the caller's parameter.
+fn sig_record_recv_fwd_callp(
+  ctx : SigDepCtx,
+  pidx : Int,
+  target : String,
+  args : Array[Expr],
+) -> Unit {
+  if target == "?" {
+    return
+  }
+  let mut pos_count = 1
+  let mut named_opt : Option[Array[String]] = None
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      ENamedArg(aname, _, _, _) =>
+        match named_opt {
+          Some(ns) => ns.push(aname)
+          None => named_opt = Some([aname])
+        }
+      _ => pos_count = pos_count + 1
+    }
+    i = i + 1
+  }
+  let call_tail = match named_opt {
+    None => "@" + sig_small_int_str(pos_count)
+    Some(named) => {
+      sig_sort_strs(named)
+      let tail_sb = StringBuilder()
+      tail_sb.write_string("@")
+      tail_sb.write_string(sig_small_int_str(pos_count))
+      let mut ni = 0
+      while ni < named.length() {
+        tail_sb.write_string(";")
+        tail_sb.write_string(named[ni])
+        ni = ni + 1
+      }
+      tail_sb.to_string()
+    }
+  }
+  let fk = sig_small_int_str(pidx) + ">" + target + ">0" + call_tail
+  if !ctx.fwd_callp.contains(fk) {
+    ctx.fwd_callp.set(fk, true)
+    ctx.fwd_callp_list.push(fk)
+  }
+}
+
+///|
+/// Attach mutable/container slot keys (`cslots` / `slot_key`) of a method receiver
+/// as slot `0` bindings on `desc` so `#fmutlink` call-site matching and container
+/// receiver methods (`Reg::add`/`Reg::run0`) track slot `0` without injecting
+/// field-insensitive non-slot struct field callables.
+fn sig_append_recv_slot_bindings(
+  desc : String,
+  recv : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+) -> String {
+  let recv_root = sig_mut_place_root(recv)
+  if recv_root == "" ||
+    sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root) >= 0 ||
+    !sig_is_bound(bound, recv_root) {
+    return desc
+  }
+  match sig_local_callable_get_entry(bound, ctx, recv_root) {
+    None => desc
+    Some(entry) => {
+      let rslots : Array[String] = []
+      if entry.slot_key != "" {
+        sig_push_unique_str(rslots, entry.slot_key)
+      }
+      let mut ci = 0
+      while ci < entry.cslots.length() {
+        sig_push_unique_str(rslots, entry.cslots[ci])
+        ci = ci + 1
+      }
+      if entry.cslot_unknown {
+        let hk = sig_ensure_cslot_hub(ctx)
+        if hk != "" {
+          sig_push_unique_str(rslots, hk)
+        }
+      }
+      if rslots.length() == 0 {
+        return desc
+      }
+      sig_sort_strs(rslots)
+      let q = sig_find_char(desc, 63, 0)
+      let sb = StringBuilder()
+      if q >= 0 {
+        sb.write_string(slice_str(desc, 0, q))
+      } else {
+        sb.write_string(desc)
+      }
+      let mut ri = 0
+      while ri < rslots.length() {
+        sb.write_string("?0=")
+        sb.write_string(rslots[ri])
+        ri = ri + 1
+      }
+      if q >= 0 {
+        sb.write_string(slice_str(desc, q, desc.length()))
+      }
+      sb.to_string()
+    }
+  }
+}
+
+///|
+/// True when `e` is a pure field-access chain rooted at an unshadowed parameter
+/// or bound local (e.g. `self.cbs` or `r.cbs`), with no index or arbitrary subexprs
+/// that could read a top-level constant or invoke a callback on evaluation.
+fn sig_is_forwarded_mut_place_arg(
+  e : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+) -> Bool {
+  let mut cur = e
+  while true {
+    match cur {
+      EMove(inner, _) | EField(inner, _, _) => cur = inner
+      EIdent(name, _) =>
+        return sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, name) >= 0 ||
+          sig_is_bound(bound, name)
+      _ => return false
+    }
+  }
+  false
 }
 
 ///|
@@ -5745,20 +5944,35 @@ fn sig_collect_expr_deps(
             None => false
             Some(rk) => starts_with_str(rk, "__builtin__::")
           })
+        let is_builtin_target = !is_field_call && starts_with_str(target, "__builtin__::")
+        let is_noncalling_builtin = is_builtin_target && sig_is_noncalling_builtin_method(mname)
+        // Resolved user methods (`!is_builtin_target && !starts_with_str(target, ".")`)
+        // propagate actual receiver mutations precisely via `#fmutfwd` / `#fmutlink`
+        // rather than blindly treating every argument of every read-only method as a
+        // write into `self`.
+        let blind_recv_write = !is_builtin_ro && (is_builtin_target || starts_with_str(target, "."))
+        let mut recv_handled_precisely = false
         let recv_root = sig_mut_place_root(recv)
         if recv_root != "" {
           let recv_pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root)
           if recv_pidx >= 0 {
-            sig_union_str_array(
-              ctx.mut_param_fwds,
-              [recv_pidx.to_string() + "|" + target + "|0"],
-            )
-            if !is_builtin_ro {
+            if !is_field_call && !is_builtin_target {
+              if !ctx.param_noncallable.contains(recv_pidx) {
+                sig_record_recv_fwd_callp(ctx, recv_pidx, target, args)
+              }
+              recv_handled_precisely = true
+            }
+            if !is_builtin_target && !ctx.param_noncallable.contains(recv_pidx) {
+              sig_union_str_array(
+                ctx.mut_param_fwds,
+                [recv_pidx.to_string() + "|" + target + "|0"],
+              )
+            }
+            if blind_recv_write && !ctx.param_noncallable.contains(recv_pidx) {
               let mut ai = 0
               while ai < args.length() {
                 let at : Array[String] = []
-                let afwd : Array[Int] = []
-                let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
+                sig_collect_store_expr_targets(args[ai], bound, ctx, at)
                 sig_record_param_mut_write(ctx, recv_pidx, at)
                 ai = ai + 1
               }
@@ -5813,23 +6027,24 @@ fn sig_collect_expr_deps(
                   if entry.cslot_unknown {
                     sig_mark_all_cslots_dirty(ctx)
                   }
-                  let mut ai = 0
-                  while ai < args.length() {
-                    let at : Array[String] = []
-                    let afwd : Array[Int] = []
-                    let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
-                    ci2 = 0
-                    while ci2 < entry.cslots.length() {
-                      sig_cslot_add_targets(ctx, entry.cslots[ci2], at)
-                      ci2 = ci2 + 1
+                  if blind_recv_write {
+                    let mut ai = 0
+                    while ai < args.length() {
+                      let at : Array[String] = []
+                      sig_collect_store_expr_targets(args[ai], bound, ctx, at)
+                      ci2 = 0
+                      while ci2 < entry.cslots.length() {
+                        sig_cslot_add_targets(ctx, entry.cslots[ci2], at)
+                        ci2 = ci2 + 1
+                      }
+                      if entry.cslot_unknown {
+                        sig_cslot_hub_add_targets(ctx, at)
+                      }
+                      if entry.slot_key != "" {
+                        sig_mut_slot_merge(ctx, entry.slot_key, at, false, ctx.empty_strs)
+                      }
+                      ai = ai + 1
                     }
-                    if entry.cslot_unknown {
-                      sig_cslot_hub_add_targets(ctx, at)
-                    }
-                    if entry.slot_key != "" {
-                      sig_mut_slot_merge(ctx, entry.slot_key, at, false, ctx.empty_strs)
-                    }
-                    ai = ai + 1
                   }
                 }
                 None => ()
@@ -5838,29 +6053,64 @@ fn sig_collect_expr_deps(
             match sig_local_callable_get_entry(bound, ctx, recv_root) {
               Some(entry) => {
                 let psrcs = sig_entry_all_param_srcs(entry, ctx)
+                let mut has_outer_psrc = false
                 if psrcs.length() > 0 {
-                  sig_record_param_srcs_fwd(ctx, psrcs, target, "0")
-                  if !is_builtin_ro {
+                  if !is_builtin_target {
+                    sig_record_param_srcs_fwd(ctx, psrcs, target, "0")
+                    if !is_field_call {
+                      let mut pi = 0
+                      while pi < psrcs.length() {
+                        let psrc = psrcs[pi]
+                        let sep = sig_find_char(psrc, 124, 0)
+                        if sep > 0 && sep + 1 < psrc.length() {
+                          let owner = slice_str(psrc, 0, sep)
+                          if owner == ctx.cur_fn_key {
+                            let pidx = sig_parse_nonneg_int(slice_str(psrc, sep + 1, psrc.length()))
+                            if !ctx.param_noncallable.contains(pidx) {
+                              sig_record_recv_fwd_callp(ctx, pidx, target, args)
+                            }
+                          } else {
+                            has_outer_psrc = true
+                          }
+                        }
+                        pi = pi + 1
+                      }
+                    }
+                  }
+                  if blind_recv_write {
                     let mut ai = 0
                     while ai < args.length() {
                       let at : Array[String] = []
-                      let afwd : Array[Int] = []
-                      let _ = sig_extract_callable_targets(args[ai], bound, ctx, at, afwd)
+                      sig_collect_store_expr_targets(args[ai], bound, ctx, at)
                       sig_record_param_srcs_write(ctx, psrcs, at)
                       ai = ai + 1
                     }
                   }
                 }
-                if entry.slot_key != "" {
-                  sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|0")
+                if !is_builtin_target {
+                  if entry.slot_key != "" {
+                    sig_add_slot_mut_link(ctx, entry.slot_key + "|" + target + "|0")
+                  }
+                  let mut ci2 = 0
+                  while ci2 < entry.cslots.length() {
+                    sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|0")
+                    ci2 = ci2 + 1
+                  }
+                  if entry.cslot_unknown {
+                    sig_link_all_cslots_mut(ctx, target, "0", true)
+                  }
                 }
-                let mut ci2 = 0
-                while ci2 < entry.cslots.length() {
-                  sig_add_slot_mut_link(ctx, entry.cslots[ci2] + "|" + target + "|0")
-                  ci2 = ci2 + 1
+                if !is_field_call &&
+                  !is_builtin_target &&
+                  !has_outer_psrc &&
+                  (entry.slot_key != "" || entry.cslots.length() > 0 || psrcs.length() > 0) {
+                  recv_handled_precisely = true
                 }
               }
-              None => ()
+              None =>
+                if !is_field_call && !is_builtin_target {
+                  recv_handled_precisely = true
+                }
             }
           }
         }
@@ -5989,7 +6239,18 @@ fn sig_collect_expr_deps(
           }
         }
         if !exact_field_hit {
-          let desc = sig_format_call_desc(target, args, 1, bound, ctx)
+          let desc = if is_field_call {
+            sig_format_call_desc(target, args, 0, bound, ctx)
+          } else if is_builtin_target {
+            sig_format_call_desc(target, args, 1, bound, ctx)
+          } else {
+            sig_append_recv_slot_bindings(
+              sig_format_call_desc(target, args, 1, bound, ctx),
+              recv,
+              bound,
+              ctx,
+            )
+          }
           if !calls.contains(desc) {
             calls.set(desc, true)
             call_list.push(desc)
@@ -6022,9 +6283,14 @@ fn sig_collect_expr_deps(
           }
           i = i - 1
         }
-        w_kind.push(0)
-        w_expr.push(recv)
-        w_binds.push(empty_binds)
+        if is_field_call ||
+          (!is_noncalling_builtin && !recv_handled_precisely) ||
+          (!sig_is_forwarded_param_or_alias_arg(recv, bound, ctx) &&
+            !sig_is_forwarded_mut_place_arg(recv, bound, ctx)) {
+          w_kind.push(0)
+          w_expr.push(recv)
+          w_binds.push(empty_binds)
+        }
       }
       EBlock(stmts, _) =>
         sig_collect_stmts_deps(stmts, bound, idents, ident_list, calls, call_list, ctx)
@@ -6980,7 +7246,8 @@ fn sig_collect_local_let_init_deps(
         sig_collect_expr_deps(init_e, bound, idents, ident_list, calls, call_list, ctx)
       }
     _ =>
-      if !sig_is_pure_bound_ident(init_e, bound, ctx) {
+      if !sig_is_pure_bound_ident(init_e, bound, ctx) &&
+        !sig_is_forwarded_mut_place_arg(init_e, bound, ctx) {
         sig_collect_expr_deps(init_e, bound, idents, ident_list, calls, call_list, ctx)
       }
   }
@@ -7041,8 +7308,8 @@ fn sig_collect_stmts_deps_impl(
         sig_collect_assign_lhs_deps(lhs, bound, idents, ident_list, calls, call_list, ctx)
         let is_local_alias_assign = match lhs {
           EIdent(lname, _) =>
-            sig_is_bound(bound, lname) &&
-            sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, lname) < 0 &&
+            (sig_is_bound(bound, lname) ||
+              sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, lname) >= 0) &&
             sig_is_pure_bound_ident(rhs, bound, ctx)
           _ => false
         }
@@ -7252,7 +7519,9 @@ fn sig_collect_stmts_deps_impl(
       SReturn(opt, _) =>
         match opt {
           Some(re) => {
-            sig_collect_expr_deps(re, bound, idents, ident_list, calls, call_list, ctx)
+            if !sig_is_forwarded_mut_place_arg(re, bound, ctx) {
+              sig_collect_expr_deps(re, bound, idents, ident_list, calls, call_list, ctx)
+            }
             sig_collect_ret_expr_targets(re, bound, ctx, ctx.ret_targets)
           }
           None => ()
@@ -7262,7 +7531,9 @@ fn sig_collect_stmts_deps_impl(
         sig_collect_expr_deps(msg, bound, idents, ident_list, calls, call_list, ctx)
       }
       SExpr(e, _) =>
-        sig_collect_expr_deps(e, bound, idents, ident_list, calls, call_list, ctx)
+        if !(collect_ret && i + 1 == stmts.length() && sig_is_forwarded_mut_place_arg(e, bound, ctx)) {
+          sig_collect_expr_deps(e, bound, idents, ident_list, calls, call_list, ctx)
+        }
       SBreak(_) | SContinue(_) => ()
     }
     i = i + 1
@@ -7495,8 +7766,57 @@ fn sig_type_expr_is_callable(te : TypeExpr, _tparams : Array[String]) -> Bool {
 }
 
 ///|
+fn sig_type_expr_is_noncallable(te : TypeExpr, tparams : Array[String]) -> Bool {
+  match te {
+    TyName(name, targs, _) => {
+      if targs.length() > 0 {
+        return false
+      }
+      let mut i = 0
+      while i < tparams.length() {
+        if tparams[i] == name {
+          return false
+        }
+        i = i + 1
+      }
+      name == "Int" ||
+      name == "Int64" ||
+      name == "UInt" ||
+      name == "UInt64" ||
+      name == "Int8" ||
+      name == "Byte" ||
+      name == "Char" ||
+      name == "Bool" ||
+      name == "Float" ||
+      name == "Float32" ||
+      name == "Double" ||
+      name == "String" ||
+      name == "Bytes" ||
+      name == "StringBuilder" ||
+      name == "StrView" ||
+      name == "BytesView" ||
+      name == "Unit" ||
+      name == "World" ||
+      name == "AtomicInt"
+    }
+    TyTuple(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        if !sig_type_expr_is_noncallable(elems[i], tparams) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
 fn sig_record_param_callable(
   m : Map[Int, Bool],
+  noncall : Map[Int, Bool],
   pi : Int,
   param : Param,
   tparams : Array[String],
@@ -7506,7 +7826,12 @@ fn sig_record_param_callable(
   } else {
     match param.ty {
       TyMissing(_) => ()
-      _ => m.set(pi, sig_type_expr_is_callable(param.ty, tparams))
+      _ => {
+        m.set(pi, sig_type_expr_is_callable(param.ty, tparams))
+        if sig_type_expr_is_noncallable(param.ty, tparams) {
+          noncall.set(pi, true)
+        }
+      }
     }
   }
 }
@@ -7537,8 +7862,10 @@ fn sig_emit_fn_dep_line(
   let bound : Map[String, Int] = Map([])
   let param_idx : Map[String, Int] = Map([])
   let param_callable : Map[Int, Bool] = Map([])
+  let param_noncallable : Map[Int, Bool] = Map([])
   let ctx = sig_dep_ctx_new(resolved_methods, has_tc, "fn_" + fn_key + "_", fn_key, param_idx)
   ctx.param_callable = param_callable
+  ctx.param_noncallable = param_noncallable
   let mut pi = 0
   while pi < fd.params.length() {
     match fd.params[pi].default_expr {
@@ -7555,6 +7882,7 @@ fn sig_emit_fn_dep_line(
           param_idx.copy(),
         )
         def_ctx.param_callable = param_callable.copy()
+        def_ctx.param_noncallable = param_noncallable.copy()
         let def_bound : Map[String, Int] = bound.copy()
         sig_collect_expr_deps(
           def_e,
@@ -7631,7 +7959,7 @@ fn sig_emit_fn_dep_line(
     }
     sig_bound_push(bound, fd.params[pi].name)
     param_idx.set(fd.params[pi].name, pi)
-    sig_record_param_callable(param_callable, pi, fd.params[pi], fd.type_params)
+    sig_record_param_callable(param_callable, param_noncallable, pi, fd.params[pi], fd.type_params)
     pi = pi + 1
   }
   let idents : Map[String, Bool] = Map([])
@@ -7734,7 +8062,7 @@ fn sig_emit_const_decl_entries(
       let fctx = sig_dep_ctx_new(resolved_methods, has_tc, "cb_" + cd.name + "_", cd.name, cp_map)
       let mut cpi2 = 0
       while cpi2 < cparams.length() {
-        sig_record_param_callable(fctx.param_callable, cpi2, cparams[cpi2], [])
+        sig_record_param_callable(fctx.param_callable, fctx.param_noncallable, cpi2, cparams[cpi2], [])
         cpi2 = cpi2 + 1
       }
       fctx.isolated_struct_locals = sig_collect_isolated_struct_locals(
@@ -11660,6 +11988,24 @@ fn sig_slot_to_pidx(pnames : Array[String], slot_key : String) -> Int {
 }
 
 ///|
+fn sig_is_noncalling_builtin_method(mname : String) -> Bool {
+  mname == "push" ||
+  mname == "set" ||
+  mname == "insert" ||
+  mname == "length" ||
+  mname == "is_empty" ||
+  mname == "get" ||
+  mname == "contains" ||
+  mname == "pop" ||
+  mname == "clear" ||
+  mname == "remove" ||
+  mname == "extend" ||
+  mname == "keys" ||
+  mname == "values" ||
+  mname == "to_string"
+}
+
+///|
 fn sig_target_calls_slot(
   target : String,
   slot_key : String,
@@ -11673,10 +12019,11 @@ fn sig_target_calls_slot(
   if slot_key == "@fdefcall" {
     return true
   }
-  if target == "__builtin__::push" ||
-    target == "__builtin__::set" ||
-    target == "__builtin__::insert" ||
-    target == "Array::make" ||
+  if starts_with_str(target, "__builtin__::") &&
+    sig_is_noncalling_builtin_method(slice_str(target, 13, target.length())) {
+    return false
+  }
+  if target == "Array::make" ||
     target == "FixedArray::make" ||
     target == "Array::new" ||
     target == "Array::with_capacity" ||
@@ -11707,7 +12054,7 @@ fn sig_target_calls_slot(
         }
         false
       }
-      None => true
+      None => !sig_is_noncalling_builtin_method(slice_str(target, 1, target.length()))
     }
   } else {
     match fn_unknown_callp.get(target) {
@@ -12059,6 +12406,134 @@ fn sig_fwd_edge_target_pidxs(
 }
 
 ///|
+///|
+/// Parse `$param:<fn_key>~<pidx>` into `Some((fn_key, pidx))`.
+fn sig_parse_param_token(tok : String) -> Option[(String, Int)] {
+  if !starts_with_str(tok, "$param:") {
+    return None
+  }
+  let rest = slice_str(tok, 7, tok.length())
+  let mut tilde = -1
+  let mut i = rest.length() - 1
+  while i >= 0 {
+    if rest.code_unit_at(i) == 126 {
+      tilde = i
+      break
+    }
+    i = i - 1
+  }
+  if tilde <= 0 || tilde + 1 >= rest.length() {
+    return None
+  }
+  let pidx_s = slice_str(rest, tilde + 1, rest.length())
+  if !sig_is_digits(pidx_s) {
+    return None
+  }
+  Some((slice_str(rest, 0, tilde), sig_parse_nonneg_int(pidx_s)))
+}
+
+///|
+/// Collect all targets passed to parameter `want_pidx` of `callee_fn` (`callee_pnames`)
+/// at call descriptors `descs` (optionally filtering to calls that bind `dst_pidx` to
+/// `want_dst_slot` or its `$f*` field slot). When `caller_fn` / `caller_fwd_edges` are
+/// non-empty, also translate forwarded outer parameters into `$param:<caller_fn>~<p>`.
+fn sig_collect_callsite_param_writes(
+  descs : Array[SigCallDesc],
+  callee_raw : String,
+  callee_fn : String,
+  callee_pnames : Array[String],
+  dst_pidx : Int,
+  want_dst_slot : String,
+  want_pidx : Int,
+  caller_fn : String,
+  caller_fwd_edges : Array[String],
+  fdef_by_fn : Map[String, Array[Int]],
+  fdef_by_method : Map[String, Array[Int]],
+  fdef_fn : Array[String],
+  fdef_param_idx : Array[Int],
+  fdef_param_name : Array[String],
+  fdef_cb_targets : Map[String, Array[String]],
+  fdef_pcalls : Map[String, Array[Int]],
+  fn_key_idx : Map[String, Int],
+  fn_pnames : Array[Array[String]],
+  eff_slots : Array[String],
+  eff_targets : Array[String],
+  out : Array[String],
+) -> Unit {
+  let mut matched_call = false
+  let mut di = 0
+  while di < descs.length() {
+    let desc = descs[di]
+    if desc.target == callee_raw || desc.target == callee_fn {
+      eff_slots.clear()
+      eff_targets.clear()
+      sig_collect_call_effective_cbs(
+        desc,
+        fdef_by_fn,
+        fdef_by_method,
+        fdef_fn,
+        fdef_param_idx,
+        fdef_param_name,
+        fdef_cb_targets,
+        fdef_pcalls,
+        fn_key_idx,
+        fn_pnames,
+        eff_slots,
+        eff_targets,
+      )
+      let mut dst_ok = want_dst_slot == ""
+      if !dst_ok {
+        let mut bi = 0
+        while bi < eff_slots.length() {
+          if sig_slot_to_pidx(callee_pnames, eff_slots[bi]) == dst_pidx {
+            let t = eff_targets[bi]
+            if t == want_dst_slot || starts_with_str(t, want_dst_slot + "$f") {
+              dst_ok = true
+              break
+            }
+          }
+          bi = bi + 1
+        }
+      }
+      if dst_ok {
+        matched_call = true
+        let mut bi = 0
+        while bi < eff_slots.length() {
+          if sig_slot_to_pidx(callee_pnames, eff_slots[bi]) == want_pidx {
+            sig_push_unique_str(out, eff_targets[bi])
+          }
+          bi = bi + 1
+        }
+      }
+    }
+    di = di + 1
+  }
+  if matched_call && caller_fn != "" && caller_fwd_edges.length() > 0 {
+    let mut ei = 0
+    while ei < caller_fwd_edges.length() {
+      let edge = caller_fwd_edges[ei]
+      let g1 = sig_find_char(edge, 62, 0)
+      if g1 > 0 {
+        let g2 = sig_find_char(edge, 62, g1 + 1)
+        if g2 > g1 + 1 && g2 + 1 < edge.length() {
+          let tgt = slice_str(edge, g1 + 1, g2)
+          if tgt == callee_raw || tgt == callee_fn {
+            let tail = slice_str(edge, g2 + 1, edge.length())
+            let at = sig_find_char(tail, 64, 0)
+            let slot_s = if at >= 0 { slice_str(tail, 0, at) } else { tail }
+            if sig_slot_to_pidx(callee_pnames, slot_s) == want_pidx {
+              let my_p = slice_str(edge, 0, g1)
+              sig_push_unique_str(out, "$param:" + caller_fn + "~" + my_p)
+            }
+          }
+        }
+      }
+      ei = ei + 1
+    }
+  }
+}
+
+///|
 fn sig_fwd_edge_is_called(
   tgt : String,
   slot_and_args : String,
@@ -12275,6 +12750,24 @@ fn sig_target_has_any_ret_depth(
 }
 
 ///|
+fn sig_call_desc_target(raw : String) -> String {
+  let at_p = sig_find_char(raw, 64, 0)
+  let q_p = sig_find_char(raw, 63, 0)
+  let end_p = if at_p >= 0 && (q_p < 0 || at_p < q_p) {
+    at_p
+  } else if q_p >= 0 {
+    q_p
+  } else {
+    raw.length()
+  }
+  if end_p < raw.length() {
+    slice_str(raw, 0, end_p)
+  } else {
+    raw
+  }
+}
+
+///|
 fn sig_collect_transitive_ret_targets(
   root : String,
   fn_keys : Array[String],
@@ -12310,7 +12803,7 @@ fn sig_collect_transitive_ret_targets(
           let cs = fn_calls[idx]
           let mut ci = 0
           while ci < cs.length() {
-            let nxt = sig_parse_call_desc(cs[ci]).target
+            let nxt = sig_call_desc_target(cs[ci])
             if nxt != "" && nxt != "?" && nxt != "$fp" && !visited.contains(nxt) {
               visited.set(nxt, true)
               stack.push(nxt)
@@ -12361,7 +12854,7 @@ fn sig_collect_transitive_ret_targets(
         let rcs = fn_calls[ridx]
         let mut ri = 0
         while ri < rcs.length() {
-          let nxt = sig_parse_call_desc(rcs[ri]).target
+          let nxt = sig_call_desc_target(rcs[ri])
           if nxt != "" && nxt != "?" && nxt != "$fp" && !visited.contains(nxt) {
             visited.set(nxt, true)
             stack.push(nxt)
@@ -12370,6 +12863,88 @@ fn sig_collect_transitive_ret_targets(
         }
       }
       None => ()
+    }
+  }
+}
+
+///|
+fn sig_push_fn_call_unique(
+  fn_calls : Array[Array[String]],
+  fn_call_sets : Map[Int, Map[String, Bool]],
+  idx : Int,
+  item : String,
+) -> Bool {
+  let arr = fn_calls[idx]
+  match fn_call_sets.get(idx) {
+    Some(seen) =>
+      if seen.contains(item) {
+        false
+      } else {
+        seen.set(item, true)
+        arr.push(item)
+        true
+      }
+    None => {
+      if arr.length() < 8 {
+        let mut i = 0
+        while i < arr.length() {
+          if arr[i] == item {
+            return false
+          }
+          i = i + 1
+        }
+        arr.push(item)
+        return true
+      }
+      let seen : Map[String, Bool] = Map([])
+      let mut i = 0
+      while i < arr.length() {
+        seen.set(arr[i], true)
+        i = i + 1
+      }
+      fn_call_sets.set(idx, seen)
+      if seen.contains(item) {
+        false
+      } else {
+        seen.set(item, true)
+        arr.push(item)
+        true
+      }
+    }
+  }
+}
+
+///|
+fn sig_get_transitive_ret_targets_cached(
+  root : String,
+  fn_keys : Array[String],
+  fn_key_idx : Map[String, Int],
+  method_name_to_idxs : Map[String, Array[Int]],
+  fn_calls : Array[Array[String]],
+  fn_aliases : Map[String, String],
+  ret_graph_gen : Int,
+  tr_cache_gen : Array[Int],
+  tr_cache : Map[String, Array[Int]],
+) -> Array[Int] {
+  if tr_cache_gen[0] != ret_graph_gen {
+    tr_cache.clear()
+    tr_cache_gen[0] = ret_graph_gen
+  }
+  match tr_cache.get(root) {
+    Some(arr) => arr
+    None => {
+      let arr : Array[Int] = []
+      sig_collect_transitive_ret_targets(
+        root,
+        fn_keys,
+        fn_key_idx,
+        method_name_to_idxs,
+        fn_calls,
+        fn_aliases,
+        arr,
+      )
+      tr_cache.set(root, arr)
+      arr
     }
   }
 }
@@ -14367,15 +14942,47 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   let active_fdef_idxs : Map[Int, Bool] = Map([])
   let seen_slot_calls : Map[String, Bool] = Map([])
   let mut max_ret_depth = 8
+  let ret_fn_idxs : Array[Int] = []
+  let fwd_edge_fns : Array[Int] = []
   let mut rdi0 = 0
   while rdi0 < fn_keys.length() {
-    let rd = sig_count_ret_prefix(fn_keys[rdi0])
+    let rk0 = fn_keys[rdi0]
+    let rd = sig_count_ret_prefix(rk0)
+    if rd > 0 {
+      ret_fn_idxs.push(rdi0)
+    }
     if rd + 2 > max_ret_depth {
       max_ret_depth = rd + 2
+    }
+    if fn_fwd_edges[rdi0].length() > 0 {
+      fwd_edge_fns.push(rdi0)
     }
     rdi0 = rdi0 + 1
   }
   let reach_wl : Array[Int] = []
+  let mut cs_idx_built = false
+  let cs_const_by_tgt : Map[String, Array[Int]] = Map([])
+  let cs_fn_by_tgt : Map[String, Array[Int]] = Map([])
+  let cs_fdef_by_tgt : Map[String, Array[Int]] = Map([])
+  let seen_mf_param_resolved : Map[String, Bool] = Map([])
+  let seen_slot_param_resolved : Map[String, Bool] = Map([])
+  let mut ret_graph_gen = 0
+  let fn_call_sets : Map[Int, Map[String, Bool]] = Map([])
+  let tr_cache_gen : Array[Int] = [-1]
+  let tr_cache : Map[String, Array[Int]] = Map([])
+  let tr_marked_called : Map[String, Int] = Map([])
+  let tr_folded_into : Map[String, Int] = Map([])
+  let ret_inner_scanned : Map[Int, Int] = Map([])
+  let ret_od_targets : Map[Int, Array[String]] = Map([])
+  let ret_od_seen : Map[String, Bool] = Map([])
+  let mut rpf_idx_built = false
+  let rpf_alias_by_dst : Map[String, Array[String]] = Map([])
+  let rpf_slot_by_dst : Map[String, Array[String]] = Map([])
+  let rpf_fwd_by_tgt : Map[String, Array[Int]] = Map([])
+  let rpf_fe_tk : Array[String] = []
+  let rpf_fe_nk : Array[String] = []
+  let mut rpf_dirty = fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0
+  let mut mut_writes_dirty = fn_mut_writes.length() > 0
   let mut outer_mw_changed = true
   while outer_mw_changed {
     outer_mw_changed = false
@@ -14523,6 +15130,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     }
     // Re-scan all active `fdef_calls` to fixed point so late-discovered `#fcallp` / `$retp:` edges
     // inside default expressions also mark their targets reachable in `called_fn_idxs`.
+    let mut ad_graph_changed = false
     let mut ad_id = 0
     while ad_id < n_fdefs {
       if active_fdef_idxs.contains(ad_id) {
@@ -14620,6 +15228,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                     fn_called_params.push(Map([]))
                     fn_fwd_edges.push([])
                     n_fns = fn_keys.length()
+                    if starts_with_str(rt, "$ret:") {
+                      ret_fn_idxs.push(idx)
+                    }
+                    ad_graph_changed = true
                     outer_mw_changed = true
                     idx
                   }
@@ -14639,23 +15251,32 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 fn_pnames,
                 fn_any_ret_depth,
               ) {
-                let tr_idxs : Array[Int] = []
-                sig_collect_transitive_ret_targets(
-                  eff_targets[cbi],
-                  fn_keys,
-                  fn_key_idx,
-                  method_name_to_idxs,
-                  fn_calls,
-                  fn_aliases,
-                  tr_idxs,
-                )
-                let mut tri = 0
-                while tri < tr_idxs.length() {
-                  if !called_fn_idxs.contains(tr_idxs[tri]) {
-                    called_fn_idxs.set(tr_idxs[tri], true)
-                    outer_mw_changed = true
+                let tr_root = eff_targets[cbi]
+                let already_marked = match tr_marked_called.get(tr_root) {
+                  Some(g) => g == ret_graph_gen
+                  None => false
+                }
+                if !already_marked {
+                  tr_marked_called.set(tr_root, ret_graph_gen)
+                  let tr_idxs = sig_get_transitive_ret_targets_cached(
+                    tr_root,
+                    fn_keys,
+                    fn_key_idx,
+                    method_name_to_idxs,
+                    fn_calls,
+                    fn_aliases,
+                    ret_graph_gen,
+                    tr_cache_gen,
+                    tr_cache,
+                  )
+                  let mut tri = 0
+                  while tri < tr_idxs.length() {
+                    if !called_fn_idxs.contains(tr_idxs[tri]) {
+                      called_fn_idxs.set(tr_idxs[tri], true)
+                      outer_mw_changed = true
+                    }
+                    tri = tri + 1
                   }
-                  tri = tri + 1
                 }
               }
               cbi = cbi + 1
@@ -14666,8 +15287,12 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       ad_id = ad_id + 1
     }
+    if ad_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
+    }
     // Activate `#fieldw`, `#fieldp`, `#fieldwp`, `#fieldpp`, context-sensitive `$retp:`, and multi-level `$ret:`
     // only for writers/callers actually reachable during top-level constant initialization (`@ci:*`, active `@fdef:*`, or `called_fn_idxs`).
+    let mut fw_graph_changed = false
     let mut fwi2 = 0
     while fwi2 < fw_entry_fn.length() {
       let wfn = fw_entry_fn[fwi2]
@@ -14688,10 +15313,18 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         let tfk = fw_entry_tf[fwi2]
         match fn_key_idx.get("fw:" + tfk) {
           Some(fw_idx) => {
-            let before = fn_calls[fw_idx].length()
-            sig_union_str_array(fn_calls[fw_idx], fw_entry_targets[fwi2])
-            if fn_calls[fw_idx].length() > before {
+            let mut added = false
+            let ts = fw_entry_targets[fwi2]
+            let mut ti = 0
+            while ti < ts.length() {
+              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fw_idx, ts[ti]) {
+                added = true
+              }
+              ti = ti + 1
+            }
+            if added {
               fn_unknown_callp.set("fw:" + tfk, true)
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -14699,10 +15332,18 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
         match fn_key_idx.get("fp:" + tfk) {
           Some(fp_idx) => {
-            let before = fn_calls[fp_idx].length()
-            sig_union_str_array(fn_calls[fp_idx], fw_entry_targets[fwi2])
-            if fn_calls[fp_idx].length() > before {
+            let mut added = false
+            let ts = fw_entry_targets[fwi2]
+            let mut ti = 0
+            while ti < ts.length() {
+              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, ts[ti]) {
+                added = true
+              }
+              ti = ti + 1
+            }
+            if added {
               fn_unknown_callp.set("fp:" + tfk, true)
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -14731,10 +15372,18 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         let tfk = fp_entry_tf[fpi2]
         match fn_key_idx.get("fp:" + tfk) {
           Some(fp_idx) => {
-            let before = fn_calls[fp_idx].length()
-            sig_union_str_array(fn_calls[fp_idx], fp_entry_targets[fpi2])
-            if fn_calls[fp_idx].length() > before {
+            let mut added = false
+            let ts = fp_entry_targets[fpi2]
+            let mut ti = 0
+            while ti < ts.length() {
+              if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, ts[ti]) {
+                added = true
+              }
+              ti = ti + 1
+            }
+            if added {
               fn_unknown_callp.set("fp:" + tfk, true)
+              fw_graph_changed = true
               outer_mw_changed = true
             }
           }
@@ -14742,6 +15391,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
       }
       fpi2 = fpi2 + 1
+    }
+    if fw_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
     }
     // Discover context-sensitive `$retp:` return-call depths from reachable nodes
     // and propagate backwards along `fn_fwd_edges` (mirroring `#fcallp`).
@@ -14778,6 +15430,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
               let eff_d = if is_retp { depth + 1 } else { depth }
               if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, eff_d, fn_unknown_callp) {
+                rpf_dirty = true
                 outer_mw_changed = true
               }
             }
@@ -14787,93 +15440,34 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
       }
       rdi2 = rdi2 + 1
     }
-    let mut rpf_changed = fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0
-    while rpf_changed {
-      rpf_changed = false
-      let rd_keys = fn_called_ret_depths.keys()
-      let ar_keys = fn_any_ret_depth.keys()
-      let mut ai2 = 0
-      while ai2 < alias_src_idxs.length() {
-        let src_pref = fn_keys[alias_src_idxs[ai2]] + "|"
-        let dst_pref = fn_keys[alias_dst_idxs[ai2]] + "|"
-        let mut rki = 0
-        while rki < rd_keys.length() {
-          let rk = rd_keys[rki]
-          if starts_with_str(rk, dst_pref) {
-            let p_suf = slice_str(rk, dst_pref.length(), rk.length())
-            match fn_called_ret_depths.get(rk) {
-              Some(ds) => {
-                let mut di = 0
-                while di < ds.length() {
-                  if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
-                    rpf_changed = true
-                    outer_mw_changed = true
-                  }
-                  di = di + 1
-                }
-              }
-              None => ()
-            }
-          }
-          rki = rki + 1
+    let mut rpf_changed = rpf_dirty &&
+      (fn_called_ret_depths.length() > 0 || fn_any_ret_depth.length() > 0)
+    rpf_dirty = false
+    if rpf_changed && !rpf_idx_built {
+      rpf_idx_built = true
+      let mut ai_b = 0
+      while ai_b < alias_src_idxs.length() {
+        let dst_fn = fn_keys[alias_dst_idxs[ai_b]]
+        let src_fn = fn_keys[alias_src_idxs[ai_b]]
+        match rpf_alias_by_dst.get(dst_fn) {
+          Some(arr) => arr.push(src_fn)
+          None => rpf_alias_by_dst.set(dst_fn, [src_fn])
         }
-        let mut aki = 0
-        while aki < ar_keys.length() {
-          let ak = ar_keys[aki]
-          if starts_with_str(ak, dst_pref) {
-            let nk = src_pref + slice_str(ak, dst_pref.length(), ak.length())
-            if !fn_any_ret_depth.contains(nk) {
-              fn_any_ret_depth.set(nk, true)
-              rpf_changed = true
-              outer_mw_changed = true
-            }
-          }
-          aki = aki + 1
-        }
-        ai2 = ai2 + 1
+        ai_b = ai_b + 1
       }
-      let mut si2 = 0
-      while si2 < slot_src_idxs.length() {
-        let src_pref = fn_keys[slot_src_idxs[si2]] + "|"
-        let dst_pref = fn_keys[slot_dst_idxs[si2]] + "|"
-        let mut rki = 0
-        while rki < rd_keys.length() {
-          let rk = rd_keys[rki]
-          if starts_with_str(rk, dst_pref) {
-            let p_suf = slice_str(rk, dst_pref.length(), rk.length())
-            match fn_called_ret_depths.get(rk) {
-              Some(ds) => {
-                let mut di = 0
-                while di < ds.length() {
-                  if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
-                    rpf_changed = true
-                    outer_mw_changed = true
-                  }
-                  di = di + 1
-                }
-              }
-              None => ()
-            }
-          }
-          rki = rki + 1
+      let mut si_b = 0
+      while si_b < slot_src_idxs.length() {
+        let dst_fn = fn_keys[slot_dst_idxs[si_b]]
+        let src_fn = fn_keys[slot_src_idxs[si_b]]
+        match rpf_slot_by_dst.get(dst_fn) {
+          Some(arr) => arr.push(src_fn)
+          None => rpf_slot_by_dst.set(dst_fn, [src_fn])
         }
-        let mut aki = 0
-        while aki < ar_keys.length() {
-          let ak = ar_keys[aki]
-          if starts_with_str(ak, dst_pref) {
-            let nk = src_pref + slice_str(ak, dst_pref.length(), ak.length())
-            if !fn_any_ret_depth.contains(nk) {
-              fn_any_ret_depth.set(nk, true)
-              rpf_changed = true
-              outer_mw_changed = true
-            }
-          }
-          aki = aki + 1
-        }
-        si2 = si2 + 1
+        si_b = si_b + 1
       }
-      let mut fi2 = 0
-      while fi2 < n_fns {
+      let mut fei_b = 0
+      while fei_b < fwd_edge_fns.length() {
+        let fi2 = fwd_edge_fns[fei_b]
         let outer_fn = fn_keys[fi2]
         let edges = fn_fwd_edges[fi2]
         let mut ei2 = 0
@@ -14886,6 +15480,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               let my_pidx_s = slice_str(edge, 0, g1)
               let tgt = slice_str(edge, g1 + 1, g2)
               let slot = slice_str(edge, g2 + 1, edge.length())
+              let nk = outer_fn + "|" + my_pidx_s
               let tgt_keys : Array[String] = []
               if starts_with_str(tgt, ".") {
                 match method_name_to_idxs.get(tgt) {
@@ -14919,27 +15514,12 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 )
                 let mut tpi = 0
                 while tpi < tgt_pidxs.length() {
-                  let tk = rtgt + "|" + tgt_pidxs[tpi].to_string()
-                  match fn_called_ret_depths.get(tk) {
-                    Some(ds) => {
-                      let mut di = 0
-                      while di < ds.length() {
-                        if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, outer_fn + "|" + my_pidx_s, ds[di], fn_unknown_callp) {
-                          rpf_changed = true
-                          outer_mw_changed = true
-                        }
-                        di = di + 1
-                      }
-                    }
-                    None => ()
-                  }
-                  if fn_any_ret_depth.contains(tk) {
-                    let nk = outer_fn + "|" + my_pidx_s
-                    if !fn_any_ret_depth.contains(nk) {
-                      fn_any_ret_depth.set(nk, true)
-                      rpf_changed = true
-                      outer_mw_changed = true
-                    }
+                  let fe_id = rpf_fe_tk.length()
+                  rpf_fe_tk.push(rtgt + "|" + tgt_pidxs[tpi].to_string())
+                  rpf_fe_nk.push(nk)
+                  match rpf_fwd_by_tgt.get(rtgt) {
+                    Some(arr) => arr.push(fe_id)
+                    None => rpf_fwd_by_tgt.set(rtgt, [fe_id])
                   }
                   tpi = tpi + 1
                 }
@@ -14949,7 +15529,176 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           }
           ei2 = ei2 + 1
         }
-        fi2 = fi2 + 1
+        fei_b = fei_b + 1
+      }
+    }
+    while rpf_changed {
+      rpf_changed = false
+      let rd_keys = fn_called_ret_depths.keys()
+      let ar_keys = fn_any_ret_depth.keys()
+      let rd_by_fn : Map[String, Array[String]] = Map([])
+      let ar_by_fn : Map[String, Array[String]] = Map([])
+      let active_fns : Array[String] = []
+      let active_seen : Map[String, Bool] = Map([])
+      let mut rk_s = 0
+      while rk_s < rd_keys.length() {
+        let rk = rd_keys[rk_s]
+        let sep = sig_find_char(rk, 124, 0)
+        if sep > 0 {
+          let f_name = slice_str(rk, 0, sep)
+          if !active_seen.contains(f_name) {
+            active_seen.set(f_name, true)
+            active_fns.push(f_name)
+          }
+          match rd_by_fn.get(f_name) {
+            Some(arr) => arr.push(rk)
+            None => rd_by_fn.set(f_name, [rk])
+          }
+        }
+        rk_s = rk_s + 1
+      }
+      let mut ak_s = 0
+      while ak_s < ar_keys.length() {
+        let ak = ar_keys[ak_s]
+        let sep = sig_find_char(ak, 124, 0)
+        if sep > 0 {
+          let f_name = slice_str(ak, 0, sep)
+          if !active_seen.contains(f_name) {
+            active_seen.set(f_name, true)
+            active_fns.push(f_name)
+          }
+          match ar_by_fn.get(f_name) {
+            Some(arr) => arr.push(ak)
+            None => ar_by_fn.set(f_name, [ak])
+          }
+        }
+        ak_s = ak_s + 1
+      }
+      let mut afi = 0
+      while afi < active_fns.length() {
+        let dst_fn = active_fns[afi]
+        let dst_pref_len = dst_fn.length() + 1
+        let dst_rds = match rd_by_fn.get(dst_fn) {
+          Some(a) => a
+          None => []
+        }
+        let dst_ars = match ar_by_fn.get(dst_fn) {
+          Some(a) => a
+          None => []
+        }
+        match rpf_alias_by_dst.get(dst_fn) {
+          Some(srcs) => {
+            let mut si = 0
+            while si < srcs.length() {
+              let src_pref = srcs[si] + "|"
+              let mut rki = 0
+              while rki < dst_rds.length() {
+                let rk = dst_rds[rki]
+                let p_suf = slice_str(rk, dst_pref_len, rk.length())
+                match fn_called_ret_depths.get(rk) {
+                  Some(ds) => {
+                    let mut di = 0
+                    while di < ds.length() {
+                      if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
+                        rpf_changed = true
+                        outer_mw_changed = true
+                      }
+                      di = di + 1
+                    }
+                  }
+                  None => ()
+                }
+                rki = rki + 1
+              }
+              let mut aki = 0
+              while aki < dst_ars.length() {
+                let ak = dst_ars[aki]
+                let nk = src_pref + slice_str(ak, dst_pref_len, ak.length())
+                if !fn_any_ret_depth.contains(nk) {
+                  fn_any_ret_depth.set(nk, true)
+                  rpf_changed = true
+                  outer_mw_changed = true
+                }
+                aki = aki + 1
+              }
+              si = si + 1
+            }
+          }
+          None => ()
+        }
+        match rpf_slot_by_dst.get(dst_fn) {
+          Some(srcs) => {
+            let mut si = 0
+            while si < srcs.length() {
+              let src_pref = srcs[si] + "|"
+              let mut rki = 0
+              while rki < dst_rds.length() {
+                let rk = dst_rds[rki]
+                let p_suf = slice_str(rk, dst_pref_len, rk.length())
+                match fn_called_ret_depths.get(rk) {
+                  Some(ds) => {
+                    let mut di = 0
+                    while di < ds.length() {
+                      if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, src_pref + p_suf, ds[di], fn_unknown_callp) {
+                        rpf_changed = true
+                        outer_mw_changed = true
+                      }
+                      di = di + 1
+                    }
+                  }
+                  None => ()
+                }
+                rki = rki + 1
+              }
+              let mut aki = 0
+              while aki < dst_ars.length() {
+                let ak = dst_ars[aki]
+                let nk = src_pref + slice_str(ak, dst_pref_len, ak.length())
+                if !fn_any_ret_depth.contains(nk) {
+                  fn_any_ret_depth.set(nk, true)
+                  rpf_changed = true
+                  outer_mw_changed = true
+                }
+                aki = aki + 1
+              }
+              si = si + 1
+            }
+          }
+          None => ()
+        }
+        match rpf_fwd_by_tgt.get(dst_fn) {
+          Some(fe_ids) => {
+            let mut fi3 = 0
+            while fi3 < fe_ids.length() {
+              let fe_id = fe_ids[fi3]
+              let tk = rpf_fe_tk[fe_id]
+              let nk = rpf_fe_nk[fe_id]
+              match fn_called_ret_depths.get(tk) {
+                Some(ds) => {
+                  let mut di = 0
+                  while di < ds.length() {
+                    if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, nk, ds[di], fn_unknown_callp) {
+                      rpf_changed = true
+                      outer_mw_changed = true
+                    }
+                    di = di + 1
+                  }
+                }
+                None => ()
+              }
+              if fn_any_ret_depth.contains(tk) {
+                if !fn_any_ret_depth.contains(nk) {
+                  fn_any_ret_depth.set(nk, true)
+                  rpf_changed = true
+                  outer_mw_changed = true
+                }
+              }
+              fi3 = fi3 + 1
+            }
+          }
+          None => ()
+        }
+        afi = afi + 1
       }
     }
     if field_wp_fn.length() > 0 ||
@@ -14976,6 +15725,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
         ai3 = ai3 + 1
       }
+      let mut li3_graph_changed = false
       let mut li3 = 0
       while li3 < act_lists.length() {
         let ds = act_lists[li3]
@@ -15019,25 +15769,21 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         let tfk = field_wp_field[wi]
                         let bt = eff_targets[bi]
                         match fn_key_idx.get("fw:" + tfk) {
-                          Some(fw_idx) => {
-                            let before = fn_calls[fw_idx].length()
-                            sig_union_str_array(fn_calls[fw_idx], [bt])
-                            if fn_calls[fw_idx].length() > before {
+                          Some(fw_idx) =>
+                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fw_idx, bt) {
                               fn_unknown_callp.set("fw:" + tfk, true)
+                              li3_graph_changed = true
                               outer_mw_changed = true
                             }
-                          }
                           None => ()
                         }
                         match fn_key_idx.get("fp:" + tfk) {
-                          Some(fp_idx) => {
-                            let before = fn_calls[fp_idx].length()
-                            sig_union_str_array(fn_calls[fp_idx], [bt])
-                            if fn_calls[fp_idx].length() > before {
+                          Some(fp_idx) =>
+                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, bt) {
                               fn_unknown_callp.set("fp:" + tfk, true)
+                              li3_graph_changed = true
                               outer_mw_changed = true
                             }
-                          }
                           None => ()
                         }
                       }
@@ -15066,14 +15812,12 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                         let tfk = field_pp_field[pi3]
                         let bt = eff_targets[bi]
                         match fn_key_idx.get("fp:" + tfk) {
-                          Some(fp_idx) => {
-                            let before = fn_calls[fp_idx].length()
-                            sig_union_str_array(fn_calls[fp_idx], [bt])
-                            if fn_calls[fp_idx].length() > before {
+                          Some(fp_idx) =>
+                            if sig_push_fn_call_unique(fn_calls, fn_call_sets, fp_idx, bt) {
                               fn_unknown_callp.set("fp:" + tfk, true)
+                              li3_graph_changed = true
                               outer_mw_changed = true
                             }
-                          }
                           None => ()
                         }
                       }
@@ -15114,6 +15858,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                       fn_called_params.push(Map([]))
                       fn_fwd_edges.push([])
                       n_fns = fn_keys.length()
+                      if starts_with_str(r_target, "$ret:") {
+                        ret_fn_idxs.push(idx)
+                      }
+                      li3_graph_changed = true
                       outer_mw_changed = true
                       idx
                     }
@@ -15133,23 +15881,32 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   fn_pnames,
                   fn_any_ret_depth,
                 ) {
-                  let tr_idxs : Array[Int] = []
-                  sig_collect_transitive_ret_targets(
-                    eff_targets[bi],
-                    fn_keys,
-                    fn_key_idx,
-                    method_name_to_idxs,
-                    fn_calls,
-                    fn_aliases,
-                    tr_idxs,
-                  )
-                  let mut tri = 0
-                  while tri < tr_idxs.length() {
-                    if !called_fn_idxs.contains(tr_idxs[tri]) {
-                      called_fn_idxs.set(tr_idxs[tri], true)
-                      outer_mw_changed = true
+                  let tr_root = eff_targets[bi]
+                  let already_marked = match tr_marked_called.get(tr_root) {
+                    Some(g) => g == ret_graph_gen
+                    None => false
+                  }
+                  if !already_marked {
+                    tr_marked_called.set(tr_root, ret_graph_gen)
+                    let tr_idxs = sig_get_transitive_ret_targets_cached(
+                      tr_root,
+                      fn_keys,
+                      fn_key_idx,
+                      method_name_to_idxs,
+                      fn_calls,
+                      fn_aliases,
+                      ret_graph_gen,
+                      tr_cache_gen,
+                      tr_cache,
+                    )
+                    let mut tri = 0
+                    while tri < tr_idxs.length() {
+                      if !called_fn_idxs.contains(tr_idxs[tri]) {
+                        called_fn_idxs.set(tr_idxs[tri], true)
+                        outer_mw_changed = true
+                      }
+                      tri = tri + 1
                     }
-                    tri = tri + 1
                   }
                 }
                 bi = bi + 1
@@ -15160,12 +15917,21 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         }
         li3 = li3 + 1
       }
+      if li3_graph_changed {
+        ret_graph_gen = ret_graph_gen + 1
+      }
     }
-    // Expand multi-level `$ret:<inner>` chains (e.g. `$ret:$ret:outer`, `$ret:$retp:...`, `$ret:cf:...`, `$ret:alias`)
-    let mut rxi = 0
-    while rxi < n_fns {
-      let rk = fn_keys[rxi]
-      if starts_with_str(rk, "$ret:") {
+    // Expand multi-level `$ret:<inner>` chains to fixed point in an inner loop
+    // (avoids burning `max_ret_depth` full `outer_mw_changed` passes on recursive `$ret:` cycles).
+    // Batch `ret_graph_gen` updates per pass so `tr_cache` and `tr_folded_into` stay hot across
+    // all `$ret:` nodes within a pass, and use O(1) `sig_push_fn_call_unique` + incremental cursors.
+    let mut ret_expand_changed = ret_fn_idxs.length() > 0
+    while ret_expand_changed {
+      ret_expand_changed = false
+      let mut rfi = 0
+      while rfi < ret_fn_idxs.length() {
+        let rxi = ret_fn_idxs[rfi]
+        let rk = fn_keys[rxi]
         let inner = slice_str(rk, 5, rk.length())
         match fn_aliases.get(inner) {
           Some(at) =>
@@ -15181,62 +15947,75 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 fn_called_params.push(Map([]))
                 fn_fwd_edges.push([])
                 n_fns = fn_keys.length()
+                ret_fn_idxs.push(idx)
+                ret_expand_changed = true
               }
-              let before = fn_calls[rxi].length()
-              sig_union_str_array(fn_calls[rxi], [nxt])
-              if fn_calls[rxi].length() > before {
+              if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
                 fn_unknown_callp.set(rk, true)
+                ret_expand_changed = true
                 outer_mw_changed = true
               }
             } else {
               // Unified over-depth `$ret:` fold (matches `icalls` below): fold soundly
               // onto `at` plus all transitive return targets of `at`.
-              let tr_idxs : Array[Int] = []
-              sig_collect_transitive_ret_targets(
-                at,
-                fn_keys,
-                fn_key_idx,
-                method_name_to_idxs,
-                fn_calls,
-                fn_aliases,
-                tr_idxs,
-              )
-              let before = fn_calls[rxi].length()
-              sig_union_str_array(fn_calls[rxi], [at])
-              let mut tri = 0
-              while tri < tr_idxs.length() {
-                sig_union_str_array(fn_calls[rxi], [fn_keys[tr_idxs[tri]]])
-                tri = tri + 1
+              let fold_k = rxi.to_string() + "|a|" + at
+              let already_folded = match tr_folded_into.get(fold_k) {
+                Some(g) => g == ret_graph_gen
+                None => false
               }
-              if fn_calls[rxi].length() > before {
-                fn_unknown_callp.set(rk, true)
-                outer_mw_changed = true
-              }
-              let mut at_base = at
-              while starts_with_str(at_base, "$ret:") {
-                at_base = slice_str(at_base, 5, at_base.length())
-              }
-              let at_is_retp = starts_with_str(at_base, "$retp:")
-              let at_is_param = !at_is_retp && starts_with_str(at_base, "$param:")
-              if at_is_retp || at_is_param {
-                let rest = if at_is_retp {
-                  slice_str(at_base, 6, at_base.length())
-                } else {
-                  slice_str(at_base, 7, at_base.length())
-                }
-                let mut tilde = -1
-                let mut ti = rest.length() - 1
-                while ti >= 0 {
-                  if rest.code_unit_at(ti) == 126 {
-                    tilde = ti
-                    break
+              if !already_folded {
+                tr_folded_into.set(fold_k, ret_graph_gen)
+                let tr_idxs = sig_get_transitive_ret_targets_cached(
+                  at,
+                  fn_keys,
+                  fn_key_idx,
+                  method_name_to_idxs,
+                  fn_calls,
+                  fn_aliases,
+                  ret_graph_gen,
+                  tr_cache_gen,
+                  tr_cache,
+                )
+                let mut added_any = sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, at)
+                let mut tri = 0
+                while tri < tr_idxs.length() {
+                  if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, fn_keys[tr_idxs[tri]]) {
+                    added_any = true
                   }
-                  ti = ti - 1
+                  tri = tri + 1
                 }
-                if tilde > 0 && tilde + 1 < rest.length() {
-                  let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
-                  if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, 65, fn_unknown_callp) {
-                    outer_mw_changed = true
+                if added_any {
+                  fn_unknown_callp.set(rk, true)
+                  ret_expand_changed = true
+                  outer_mw_changed = true
+                }
+                let mut at_base = at
+                while starts_with_str(at_base, "$ret:") {
+                  at_base = slice_str(at_base, 5, at_base.length())
+                }
+                let at_is_retp = starts_with_str(at_base, "$retp:")
+                let at_is_param = !at_is_retp && starts_with_str(at_base, "$param:")
+                if at_is_retp || at_is_param {
+                  let rest = if at_is_retp {
+                    slice_str(at_base, 6, at_base.length())
+                  } else {
+                    slice_str(at_base, 7, at_base.length())
+                  }
+                  let mut tilde = -1
+                  let mut ti = rest.length() - 1
+                  while ti >= 0 {
+                    if rest.code_unit_at(ti) == 126 {
+                      tilde = ti
+                      break
+                    }
+                    ti = ti - 1
+                  }
+                  if tilde > 0 && tilde + 1 < rest.length() {
+                    let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
+                    if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, 65, fn_unknown_callp) {
+                      rpf_dirty = true
+                      outer_mw_changed = true
+                    }
                   }
                 }
               }
@@ -15254,85 +16033,135 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
           starts_with_str(inner, "$cslot_") {
           match fn_key_idx.get(inner) {
             Some(iidx) => {
-              let ids = sig_get_fn_descs(fn_calls, fn_descs, iidx)
-              let mut ici = 0
-              while ici < ids.length() {
-                let tt = ids[ici].target
-                if tt != "" && tt != "?" && tt != "$fp" {
-                  if sig_count_ret_prefix(tt) + 1 <= max_ret_depth {
-                    let nxt = "$ret:" + tt
-                    if !fn_key_idx.contains(nxt) {
-                      let idx = fn_keys.length()
-                      fn_key_idx.set(nxt, idx)
-                      fn_keys.push(nxt)
-                      fn_idents.push([])
-                      fn_calls.push([])
-                      fn_pnames.push([])
-                      fn_called_params.push(Map([]))
-                      fn_fwd_edges.push([])
-                      n_fns = fn_keys.length()
-                    }
-                    let before = fn_calls[rxi].length()
-                    sig_union_str_array(fn_calls[rxi], [nxt])
-                    if fn_calls[rxi].length() > before {
-                      fn_unknown_callp.set(rk, true)
-                      outer_mw_changed = true
-                    }
-                  } else {
-                    // Recursive `$ret:` cycle hit depth bound: fold soundly onto all
-                    // transitive return targets of `tt` without growing `$ret:^N` keys.
-                    let tr_idxs : Array[Int] = []
-                    sig_collect_transitive_ret_targets(
-                      tt,
-                      fn_keys,
-                      fn_key_idx,
-                      method_name_to_idxs,
-                      fn_calls,
-                      fn_aliases,
-                      tr_idxs,
-                    )
-                    let before = fn_calls[rxi].length()
-                    sig_union_str_array(fn_calls[rxi], [tt])
-                    let mut tri = 0
-                    while tri < tr_idxs.length() {
-                      sig_union_str_array(fn_calls[rxi], [fn_keys[tr_idxs[tri]]])
-                      tri = tri + 1
-                    }
-                    if fn_calls[rxi].length() > before {
-                      fn_unknown_callp.set(rk, true)
-                      outer_mw_changed = true
-                    }
-                    let mut tt_base = tt
-                    while starts_with_str(tt_base, "$ret:") {
-                      tt_base = slice_str(tt_base, 5, tt_base.length())
-                    }
-                    let tt_is_retp = starts_with_str(tt_base, "$retp:")
-                    let tt_is_param = !tt_is_retp && starts_with_str(tt_base, "$param:")
-                    if tt_is_retp || tt_is_param {
-                      let rest = if tt_is_retp {
-                        slice_str(tt_base, 6, tt_base.length())
-                      } else {
-                        slice_str(tt_base, 7, tt_base.length())
+              let raw_ics = fn_calls[iidx]
+              let prev_n = match ret_inner_scanned.get(rxi) {
+                Some(n) => n
+                None => 0
+              }
+              if prev_n < raw_ics.length() {
+                let mut ici = prev_n
+                while ici < raw_ics.length() {
+                  let tt = sig_call_desc_target(raw_ics[ici])
+                  if tt != "" && tt != "?" && tt != "$fp" {
+                    if sig_count_ret_prefix(tt) + 1 <= max_ret_depth {
+                      let nxt = "$ret:" + tt
+                      if !fn_key_idx.contains(nxt) {
+                        let idx = fn_keys.length()
+                        fn_key_idx.set(nxt, idx)
+                        fn_keys.push(nxt)
+                        fn_idents.push([])
+                        fn_calls.push([])
+                        fn_pnames.push([])
+                        fn_called_params.push(Map([]))
+                        fn_fwd_edges.push([])
+                        n_fns = fn_keys.length()
+                        ret_fn_idxs.push(idx)
+                        ret_expand_changed = true
                       }
-                      let mut tilde = -1
-                      let mut ti = rest.length() - 1
-                      while ti >= 0 {
-                        if rest.code_unit_at(ti) == 126 {
-                          tilde = ti
-                          break
-                        }
-                        ti = ti - 1
+                      if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
+                        fn_unknown_callp.set(rk, true)
+                        ret_expand_changed = true
+                        outer_mw_changed = true
                       }
-                      if tilde > 0 && tilde + 1 < rest.length() {
-                        let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
-                        if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, 65, fn_unknown_callp) {
-                          outer_mw_changed = true
+                    } else {
+                      let od_k = rxi.to_string() + "|" + tt
+                      if !ret_od_seen.contains(od_k) {
+                        ret_od_seen.set(od_k, true)
+                        match ret_od_targets.get(rxi) {
+                          Some(arr) => arr.push(tt)
+                          None => ret_od_targets.set(rxi, [tt])
                         }
                       }
                     }
                   }
+                  ici = ici + 1
                 }
-                ici = ici + 1
+                ret_inner_scanned.set(rxi, raw_ics.length())
+              }
+              match ret_od_targets.get(rxi) {
+                Some(od_list) => {
+                  let rxi_pref = rxi.to_string() + "|t|"
+                  let mut odi = 0
+                  while odi < od_list.length() {
+                    let tt = od_list[odi]
+                    // Recursive `$ret:` cycle hit depth bound: fold soundly onto all
+                    // transitive return targets of `tt` without growing `$ret:^N` keys.
+                    let fold_k = rxi_pref + tt
+                    let already_folded = match tr_folded_into.get(fold_k) {
+                      Some(g) => g == ret_graph_gen
+                      None => false
+                    }
+                    if !already_folded {
+                      tr_folded_into.set(fold_k, ret_graph_gen)
+                      let tr_idxs = sig_get_transitive_ret_targets_cached(
+                        tt,
+                        fn_keys,
+                        fn_key_idx,
+                        method_name_to_idxs,
+                        fn_calls,
+                        fn_aliases,
+                        ret_graph_gen,
+                        tr_cache_gen,
+                        tr_cache,
+                      )
+                      let mut added_any = sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, tt)
+                      let mut tri = 0
+                      while tri < tr_idxs.length() {
+                        let fk_v = fn_keys[tr_idxs[tri]]
+                        if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, fk_v) {
+                          added_any = true
+                        }
+                        // Transitive closure property: every non-param target reachable from
+                        // `fk_v` at `ret_graph_gen` is already in `tr_idxs(tt)` when `fk_v` has
+                        // no `$ret:<fk_v>` / alias extension, so folding `fk_v` into the same
+                        // `rxi` at the same `ret_graph_gen` is a no-op.
+                        if starts_with_str(fk_v, "$ret:") &&
+                          sig_find_char(fk_v, 126, 0) < 0 &&
+                          !fn_key_idx.contains("$ret:" + fk_v) &&
+                          !fn_aliases.contains(fk_v) {
+                          tr_folded_into.set(rxi_pref + fk_v, ret_graph_gen)
+                        }
+                        tri = tri + 1
+                      }
+                      if added_any {
+                        fn_unknown_callp.set(rk, true)
+                        ret_expand_changed = true
+                        outer_mw_changed = true
+                      }
+                      let mut tt_base = tt
+                      while starts_with_str(tt_base, "$ret:") {
+                        tt_base = slice_str(tt_base, 5, tt_base.length())
+                      }
+                      let tt_is_retp = starts_with_str(tt_base, "$retp:")
+                      let tt_is_param = !tt_is_retp && starts_with_str(tt_base, "$param:")
+                      if tt_is_retp || tt_is_param {
+                        let rest = if tt_is_retp {
+                          slice_str(tt_base, 6, tt_base.length())
+                        } else {
+                          slice_str(tt_base, 7, tt_base.length())
+                        }
+                        let mut tilde = -1
+                        let mut ti = rest.length() - 1
+                        while ti >= 0 {
+                          if rest.code_unit_at(ti) == 126 {
+                            tilde = ti
+                            break
+                          }
+                          ti = ti - 1
+                        }
+                        if tilde > 0 && tilde + 1 < rest.length() {
+                          let k = slice_str(rest, 0, tilde) + "|" + slice_str(rest, tilde + 1, rest.length())
+                          if sig_add_ret_depth(fn_called_ret_depths, fn_any_ret_depth, k, 65, fn_unknown_callp) {
+                            rpf_dirty = true
+                            outer_mw_changed = true
+                          }
+                        }
+                      }
+                    }
+                    odi = odi + 1
+                  }
+                }
+                None => ()
               }
             }
             None =>
@@ -15346,6 +16175,8 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 fn_called_params.push(Map([]))
                 fn_fwd_edges.push([])
                 n_fns = fn_keys.length()
+                ret_fn_idxs.push(idx)
+                ret_expand_changed = true
                 outer_mw_changed = true
               }
           }
@@ -15356,10 +16187,9 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               while mi < midxs.length() {
                 let nxt = "$ret:" + fn_keys[midxs[mi]]
                 if fn_key_idx.contains(nxt) {
-                  let before = fn_calls[rxi].length()
-                  sig_union_str_array(fn_calls[rxi], [nxt])
-                  if fn_calls[rxi].length() > before {
+                  if sig_push_fn_call_unique(fn_calls, fn_call_sets, rxi, nxt) {
                     fn_unknown_callp.set(rk, true)
+                    ret_expand_changed = true
                     outer_mw_changed = true
                   }
                 }
@@ -15369,8 +16199,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             None => ()
           }
         }
+        rfi = rfi + 1
       }
-      rxi = rxi + 1
+      if ret_expand_changed {
+        ret_graph_gen = ret_graph_gen + 1
+      }
     }
     // Activate `#fcbw` and `#fcbfwd` only for closures actually called in the call graph
     let mut cwi2 = 0
@@ -15390,6 +16223,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             let before = dst.length()
             sig_union_str_array(dst, cb_mw_targets[cwi2])
             if dst.length() > before {
+              mut_writes_dirty = true
               outer_mw_changed = true
             }
           }
@@ -15408,6 +16242,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
               mut_fwd_pidx.push(cb_mf_pidx[cfi2])
               mut_fwd_callee.push(cb_mf_callee[cfi2])
               mut_fwd_cslot.push(cb_mf_cslot[cfi2])
+              mut_writes_dirty = true
               outer_mw_changed = true
             }
           None => ()
@@ -15666,8 +16501,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         rci2 = rci2 + 1
       }
     }
-    let mut mw_changed = true
-    while mw_changed {
+    if mut_writes_dirty {
+      mut_writes_dirty = false
+      let mut mw_changed = mut_fwd_fn.length() > 0
+      while mw_changed {
       mw_changed = false
       let mut mfi = 0
       while mfi < mut_fwd_fn.length() {
@@ -15703,7 +16540,54 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                   }
                 }
                 let before = dst.length()
-                sig_union_str_array(dst, wt)
+                let resolved_wt : Array[String] = []
+                let mut wi = 0
+                while wi < wt.length() {
+                  let w = wt[wi]
+                  match sig_parse_param_token(w) {
+                    Some((p_fn, p_idx)) =>
+                      if p_fn == fn_keys[tidx] {
+                        let mfp_k = dst_key + "|" + callee + "|" + cpidx.to_string() + "|" + w
+                        if !seen_mf_param_resolved.contains(mfp_k) {
+                          seen_mf_param_resolved.set(mfp_k, true)
+                          match fn_key_idx.get(fk) {
+                            Some(fk_idx) => {
+                              let fk_descs = sig_get_fn_descs(fn_calls, fn_descs, fk_idx)
+                              sig_collect_callsite_param_writes(
+                                fk_descs,
+                                callee,
+                                fn_keys[tidx],
+                                fn_pnames[tidx],
+                                cpidx,
+                                "",
+                                p_idx,
+                                fk,
+                                fn_fwd_edges[fk_idx],
+                                fdef_by_fn,
+                                fdef_by_method,
+                                fdef_fn,
+                                fdef_param_idx,
+                                fdef_param_name,
+                                fdef_cb_targets,
+                                fdef_pcalls,
+                                fn_key_idx,
+                                fn_pnames,
+                                eff_slots,
+                                eff_targets,
+                                resolved_wt,
+                              )
+                            }
+                            None => sig_push_unique_str(resolved_wt, w)
+                          }
+                        }
+                      } else {
+                        sig_push_unique_str(resolved_wt, w)
+                      }
+                    None => sig_push_unique_str(resolved_wt, w)
+                  }
+                  wi = wi + 1
+                }
+                sig_union_str_array(dst, resolved_wt)
                 if dst.length() > before {
                   mw_changed = true
                   outer_mw_changed = true
@@ -15717,6 +16601,7 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         mfi = mfi + 1
       }
     }
+    let mut ml_graph_changed = false
     let mut mli = 0
     while mli < mut_link_slot.length() {
       let skey = mut_link_slot[mli]
@@ -15745,11 +16630,247 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
                 Some(wt) => {
                   let mut wi = 0
                   while wi < wt.length() {
-                    let edge_k = sidx.to_string() + "|" + wt[wi]
-                    if !seen_slot_calls.contains(edge_k) {
-                      seen_slot_calls.set(edge_k, true)
-                      fn_calls[sidx].push(wt[wi] + "@0")
-                      outer_mw_changed = true
+                    let w = wt[wi]
+                    match sig_parse_param_token(w) {
+                      Some((p_fn, p_idx)) =>
+                        if p_fn == fn_keys[tidx] {
+                          let sp_k = sidx.to_string() + "|" + callee + "|" + fn_keys[tidx] + "|" + cpidx.to_string() + "|" + w
+                          if !seen_slot_param_resolved.contains(sp_k) {
+                            seen_slot_param_resolved.set(sp_k, true)
+                            if !cs_idx_built {
+                              cs_idx_built = true
+                              let linked_tgts : Map[String, Bool] = Map([])
+                              let mut li_t = 0
+                              while li_t < mut_link_callee.length() {
+                                let lc = mut_link_callee[li_t]
+                                linked_tgts.set(lc, true)
+                                if starts_with_str(lc, ".") {
+                                  match method_name_to_idxs.get(lc) {
+                                    Some(a) => {
+                                      let mut ai_t = 0
+                                      while ai_t < a.length() {
+                                        linked_tgts.set(fn_keys[a[ai_t]], true)
+                                        ai_t = ai_t + 1
+                                      }
+                                    }
+                                    None => ()
+                                  }
+                                }
+                                li_t = li_t + 1
+                              }
+                              let mut ci_b = 0
+                              while ci_b < const_descs.length() {
+                                let ds_b = const_descs[ci_b]
+                                let mut dj_b = 0
+                                while dj_b < ds_b.length() {
+                                  let t_b = ds_b[dj_b].target
+                                  if linked_tgts.contains(t_b) {
+                                    match cs_const_by_tgt.get(t_b) {
+                                      Some(arr) =>
+                                        if arr.length() == 0 || arr[arr.length() - 1] != ci_b {
+                                          arr.push(ci_b)
+                                        }
+                                      None => cs_const_by_tgt.set(t_b, [ci_b])
+                                    }
+                                  }
+                                  dj_b = dj_b + 1
+                                }
+                                ci_b = ci_b + 1
+                              }
+                              let mut f_b = 0
+                              while f_b < n_fns {
+                                let raw_calls = fn_calls[f_b]
+                                let mut rc_b = 0
+                                while rc_b < raw_calls.length() {
+                                  let raw_c = raw_calls[rc_b]
+                                  let at_p = sig_find_char(raw_c, 64, 0)
+                                  let q_p = sig_find_char(raw_c, 63, 0)
+                                  let end_p = if at_p >= 0 && (q_p < 0 || at_p < q_p) {
+                                    at_p
+                                  } else if q_p >= 0 {
+                                    q_p
+                                  } else {
+                                    raw_c.length()
+                                  }
+                                  let t_b = if end_p < raw_c.length() {
+                                    slice_str(raw_c, 0, end_p)
+                                  } else {
+                                    raw_c
+                                  }
+                                  if linked_tgts.contains(t_b) {
+                                    match cs_fn_by_tgt.get(t_b) {
+                                      Some(arr) =>
+                                        if arr.length() == 0 || arr[arr.length() - 1] != f_b {
+                                          arr.push(f_b)
+                                        }
+                                      None => cs_fn_by_tgt.set(t_b, [f_b])
+                                    }
+                                  }
+                                  rc_b = rc_b + 1
+                                }
+                                f_b = f_b + 1
+                              }
+                              let mut fd_b = 0
+                              while fd_b < fdef_descs.length() {
+                                let ds_b = fdef_descs[fd_b]
+                                let mut dj_b = 0
+                                while dj_b < ds_b.length() {
+                                  let t_b = ds_b[dj_b].target
+                                  if linked_tgts.contains(t_b) {
+                                    match cs_fdef_by_tgt.get(t_b) {
+                                      Some(arr) =>
+                                        if arr.length() == 0 || arr[arr.length() - 1] != fd_b {
+                                          arr.push(fd_b)
+                                        }
+                                      None => cs_fdef_by_tgt.set(t_b, [fd_b])
+                                    }
+                                  }
+                                  dj_b = dj_b + 1
+                                }
+                                fd_b = fd_b + 1
+                              }
+                            }
+                            let cs_targets : Array[String] = []
+                            let lookup_tgts : Array[String] = if callee == fn_keys[tidx] {
+                              [callee]
+                            } else {
+                              [callee, fn_keys[tidx]]
+                            }
+                            let mut lti = 0
+                            while lti < lookup_tgts.length() {
+                              let ltgt = lookup_tgts[lti]
+                              match cs_const_by_tgt.get(ltgt) {
+                                Some(cidxs) => {
+                                  let mut ci_idx = 0
+                                  while ci_idx < cidxs.length() {
+                                    sig_collect_callsite_param_writes(
+                                      const_descs[cidxs[ci_idx]],
+                                      callee,
+                                      fn_keys[tidx],
+                                      fn_pnames[tidx],
+                                      cpidx,
+                                      skey,
+                                      p_idx,
+                                      "",
+                                      [],
+                                      fdef_by_fn,
+                                      fdef_by_method,
+                                      fdef_fn,
+                                      fdef_param_idx,
+                                      fdef_param_name,
+                                      fdef_cb_targets,
+                                      fdef_pcalls,
+                                      fn_key_idx,
+                                      fn_pnames,
+                                      eff_slots,
+                                      eff_targets,
+                                      cs_targets,
+                                    )
+                                    ci_idx = ci_idx + 1
+                                  }
+                                }
+                                None => ()
+                              }
+                              match cs_fn_by_tgt.get(ltgt) {
+                                Some(fidxs) => {
+                                  let mut fi_idx = 0
+                                  while fi_idx < fidxs.length() {
+                                    let f_idx = fidxs[fi_idx]
+                                    let fds = sig_get_fn_descs(fn_calls, fn_descs, f_idx)
+                                    if fds.length() > 0 {
+                                      sig_collect_callsite_param_writes(
+                                        fds,
+                                        callee,
+                                        fn_keys[tidx],
+                                        fn_pnames[tidx],
+                                        cpidx,
+                                        skey,
+                                        p_idx,
+                                        fn_keys[f_idx],
+                                        fn_fwd_edges[f_idx],
+                                        fdef_by_fn,
+                                        fdef_by_method,
+                                        fdef_fn,
+                                        fdef_param_idx,
+                                        fdef_param_name,
+                                        fdef_cb_targets,
+                                        fdef_pcalls,
+                                        fn_key_idx,
+                                        fn_pnames,
+                                        eff_slots,
+                                        eff_targets,
+                                        cs_targets,
+                                      )
+                                    }
+                                    fi_idx = fi_idx + 1
+                                  }
+                                }
+                                None => ()
+                              }
+                              match cs_fdef_by_tgt.get(ltgt) {
+                                Some(fdidxs) => {
+                                  let mut fd_idx = 0
+                                  while fd_idx < fdidxs.length() {
+                                    sig_collect_callsite_param_writes(
+                                      fdef_descs[fdidxs[fd_idx]],
+                                      callee,
+                                      fn_keys[tidx],
+                                      fn_pnames[tidx],
+                                      cpidx,
+                                      skey,
+                                      p_idx,
+                                      "",
+                                      [],
+                                      fdef_by_fn,
+                                      fdef_by_method,
+                                      fdef_fn,
+                                      fdef_param_idx,
+                                      fdef_param_name,
+                                      fdef_cb_targets,
+                                      fdef_pcalls,
+                                      fn_key_idx,
+                                      fn_pnames,
+                                      eff_slots,
+                                      eff_targets,
+                                      cs_targets,
+                                    )
+                                    fd_idx = fd_idx + 1
+                                  }
+                                }
+                                None => ()
+                              }
+                              lti = lti + 1
+                            }
+                            let mut cti = 0
+                            while cti < cs_targets.length() {
+                              let edge_k = sidx.to_string() + "|" + cs_targets[cti]
+                              if !seen_slot_calls.contains(edge_k) {
+                                seen_slot_calls.set(edge_k, true)
+                                fn_calls[sidx].push(cs_targets[cti] + "@0")
+                                ml_graph_changed = true
+                                outer_mw_changed = true
+                              }
+                              cti = cti + 1
+                            }
+                          }
+                        } else {
+                          let edge_k = sidx.to_string() + "|" + w
+                          if !seen_slot_calls.contains(edge_k) {
+                            seen_slot_calls.set(edge_k, true)
+                            fn_calls[sidx].push(w + "@0")
+                            ml_graph_changed = true
+                            outer_mw_changed = true
+                          }
+                        }
+                      None => {
+                        let edge_k = sidx.to_string() + "|" + w
+                        if !seen_slot_calls.contains(edge_k) {
+                          seen_slot_calls.set(edge_k, true)
+                          fn_calls[sidx].push(w + "@0")
+                          ml_graph_changed = true
+                          outer_mw_changed = true
+                        }
+                      }
                     }
                     wi = wi + 1
                   }
@@ -15763,6 +16884,10 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
         None => ()
       }
       mli = mli + 1
+    }
+    if ml_graph_changed {
+      ret_graph_gen = ret_graph_gen + 1
+    }
     }
   }
 
@@ -15850,7 +16975,6 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
   // Build static reverse-dependency edges & initial ambiguity flags once across all fn + fdef nodes,
   // then propagate reachability and ambiguity via a reverse-edge worklist (seeded only from non-empty/ambig nodes).
   let rdepths_buf : Array[Int] = []
-  let tr_idxs_buf : Array[Int] = []
   let mut u = 0
   while u < n_nodes {
     let ds = if u < n_fns {
@@ -16002,19 +17126,20 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             fn_pnames,
             fn_any_ret_depth,
           ) {
-            tr_idxs_buf.clear()
-            sig_collect_transitive_ret_targets(
+            let tr_idxs = sig_get_transitive_ret_targets_cached(
               eff_targets[cbi],
               fn_keys,
               fn_key_idx,
               method_name_to_idxs,
               fn_calls,
               fn_aliases,
-              tr_idxs_buf,
+              ret_graph_gen,
+              tr_cache_gen,
+              tr_cache,
             )
             let mut tri = 0
-            while tri < tr_idxs_buf.length() {
-              sig_push_rev_edge(rev_edges, edge_stamp, u, tr_idxs_buf[tri])
+            while tri < tr_idxs.length() {
+              sig_push_rev_edge(rev_edges, edge_stamp, u, tr_idxs[tri])
               tri = tri + 1
             }
           }
@@ -16357,19 +17482,20 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
             fn_pnames,
             fn_any_ret_depth,
           ) {
-            tr_idxs_buf.clear()
-            sig_collect_transitive_ret_targets(
+            let tr_idxs = sig_get_transitive_ret_targets_cached(
               eff_targets[cbi],
               fn_keys,
               fn_key_idx,
               method_name_to_idxs,
               fn_calls,
               fn_aliases,
-              tr_idxs_buf,
+              ret_graph_gen,
+              tr_cache_gen,
+              tr_cache,
             )
             let mut tri = 0
-            while tri < tr_idxs_buf.length() {
-              let cb_tidx = tr_idxs_buf[tri]
+            while tri < tr_idxs.length() {
+              let cb_tidx = tr_idxs[tri]
               if fn_ambig[cb_tidx] {
                 has_ambiguous_method = true
               }
@@ -17705,6 +18831,7 @@ fn sig_demand_fn_uses_slot(
   let all_fdef = fdef_all_active_fns.contains(fn_key)
   let lines = split_lines(fn_sig_text)
   let fret_lines : Array[String] = []
+  let param_ref_lines : Array[String] = []
   let mut resolved_pidx_s = if sig_is_digits(slot_key) { slot_key } else { "" }
   let mut li = 0
   while li < lines.length() {
@@ -17714,6 +18841,10 @@ fn sig_demand_fn_uses_slot(
       if p1 > 6 && slice_str(line, 6, p1) == fn_key {
         fret_lines.push(line)
       }
+    } else if starts_with_str(line, "#fmutw ") ||
+    starts_with_str(line, "#fslot ") ||
+    starts_with_str(line, "#fcbw ") {
+      param_ref_lines.push(line)
     } else if starts_with_str(line, "#fcallp ") {
       let p1 = sig_find_char(line, 124, 8)
       if p1 > 8 && slice_str(line, 8, p1) == fn_key {
@@ -17761,7 +18892,7 @@ fn sig_demand_fn_uses_slot(
     }
     li = li + 1
   }
-  if resolved_pidx_s.length() > 0 && fret_lines.length() > 0 {
+  if resolved_pidx_s.length() > 0 && (fret_lines.length() > 0 || param_ref_lines.length() > 0) {
     let want_param = "$param:" + fn_key + "~" + resolved_pidx_s
     let want_retp = "$retp:" + fn_key + "~" + resolved_pidx_s
     let mut fli = 0
@@ -17783,6 +18914,34 @@ fn sig_demand_fn_uses_slot(
         }
       }
       fli = fli + 1
+    }
+    let mut pli = 0
+    while pli < param_ref_lines.length() {
+      let pline = param_ref_lines[pli]
+      let mut last_bar = -1
+      let mut bi = pline.length() - 1
+      while bi >= 0 {
+        if pline.code_unit_at(bi) == 124 {
+          last_bar = bi
+          break
+        }
+        bi = bi - 1
+      }
+      if last_bar > 0 && last_bar + 1 < pline.length() {
+        let ts = sig_split_csv(slice_str(pline, last_bar + 1, pline.length()))
+        let mut ti = 0
+        while ti < ts.length() {
+          let mut tok = ts[ti]
+          while starts_with_str(tok, "$ret:") {
+            tok = slice_str(tok, 5, tok.length())
+          }
+          if tok == want_param || tok == want_retp {
+            return "fmut(" + resolved_pidx_s + "," + pline + ")"
+          }
+          ti = ti + 1
+        }
+      }
+      pli = pli + 1
     }
   }
   ""
