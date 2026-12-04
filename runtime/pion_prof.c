@@ -172,6 +172,23 @@ typedef struct {
 /* Static lock-free CPU sample table (touched from SIGPROF handler) */
 static PionProfCpuSlot g_cpu_table[PION_PROF_CPU_SLOTS];
 static _Atomic uint64_t g_cpu_dropped = 0;
+
+/* Static lock-free CPU call-stack table (touched from SIGPROF handler): one
+ * entry per distinct frame-pointer chain, frames[0] = interrupted PC. A slot is
+ * claimed (0 -> 1) by CAS, filled, then published (2); readers only use
+ * published slots. Overflow is counted in g_cpu_stack_dropped, which turns
+ * cpu_stack_mode back to pc_only (cumulative times would be incomplete). */
+#define PION_PROF_CPU_STACKS      8192u
+#define PION_PROF_CPU_STACK_MASK  (PION_PROF_CPU_STACKS - 1u)
+typedef struct {
+    _Atomic uint32_t state; /* 0 = empty, 1 = claiming, 2 = ready */
+    uint32_t depth;
+    uint64_t hash;
+    _Atomic uint64_t count;
+    uintptr_t frames[PION_PROF_MAX_FRAMES];
+} PionProfCpuStack;
+static PionProfCpuStack g_cpu_stacks[PION_PROF_CPU_STACKS];
+static _Atomic uint64_t g_cpu_stack_dropped = 0;
 static _Atomic int g_prof_active = 0;
 static _Atomic int g_in_handler = 0;
 
@@ -238,10 +255,19 @@ static size_t g_retained_cap = 0;
 static size_t g_retained_len = 0;
 static size_t g_retained_used = 0;
 
-/* Per-thread stack bounds & re-entrancy guard (NEVER touched in signal handler) */
-static _Thread_local uintptr_t tls_stack_lo = 0;
-static _Thread_local uintptr_t tls_stack_hi = 0;
-static _Thread_local int tls_stack_ready = 0;
+/* Per-thread stack bounds & re-entrancy guard. On Linux the SIGPROF handler
+ * reads the bounds (initial-exec TLS: a thread-pointer-relative load that never
+ * allocates; a thread that never ran pion_prof_thread_init reads ready == 0);
+ * on macOS it never touches TLS (dyld TLV may allocate on first access) and
+ * asks pthread for the bounds instead. */
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#define PION_PROF_TLS_IE __attribute__((tls_model("initial-exec")))
+#else
+#define PION_PROF_TLS_IE
+#endif
+static _Thread_local uintptr_t tls_stack_lo PION_PROF_TLS_IE = 0;
+static _Thread_local uintptr_t tls_stack_hi PION_PROF_TLS_IE = 0;
+static _Thread_local int tls_stack_ready PION_PROF_TLS_IE = 0;
 static _Thread_local int tls_prof_in_hook = 0;
 
 /* ============================================================================
@@ -349,6 +375,97 @@ static inline uintptr_t pion_prof_extract_pc(const ucontext_t *uc) {
     return pion_prof_strip_pac(pc);
 }
 
+/* Interrupted frame pointer and stack pointer. */
+static inline void pion_prof_extract_fp_sp(const ucontext_t *uc, uintptr_t *fp, uintptr_t *sp) {
+    *fp = 0;
+    *sp = 0;
+#if defined(__linux__) && defined(__x86_64__)
+    *fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+    *sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__aarch64__)
+    *fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    *sp = (uintptr_t)uc->uc_mcontext.sp;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    *fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    *sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    *fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
+    *sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+#else
+    (void)uc;
+#endif
+}
+
+/* Async-signal-safe frame-pointer walk of the interrupted thread. Only reads
+ * words inside [sp, stack top): the live part of the stack, always mapped. Each
+ * frame record must be aligned and strictly above the previous one. A frameless
+ * leaf or a sample in a prologue shows as its caller's caller (the immediate
+ * caller is skipped); a thread with unknown bounds yields only frames[0]. */
+static uint16_t pion_prof_signal_stack(const ucontext_t *uc, uintptr_t pc, uintptr_t *out) {
+    out[0] = pc;
+    uintptr_t fp, sp;
+    pion_prof_extract_fp_sp(uc, &fp, &sp);
+    uintptr_t hi = 0;
+#if defined(__APPLE__)
+    pthread_t self = pthread_self();
+    hi = (uintptr_t)pthread_get_stackaddr_np(self);
+    size_t ssz = pthread_get_stacksize_np(self);
+    if (hi != 0 && ssz != 0 && sp < hi - (uintptr_t)ssz) hi = 0; /* not on the thread stack */
+#elif defined(__linux__)
+    if (tls_stack_ready) {
+        atomic_signal_fence(memory_order_acquire);
+        if (sp >= tls_stack_lo) hi = tls_stack_hi;
+    }
+#endif
+    if (hi == 0 || sp == 0 || hi <= sp || hi - sp < 2u * sizeof(uintptr_t)) return 1;
+    uintptr_t hi_lim = hi - 2u * sizeof(uintptr_t);
+    uint16_t n = 1;
+    while (fp != 0 && n < PION_PROF_MAX_FRAMES) {
+        if ((fp & (sizeof(uintptr_t) - 1u)) != 0 || fp < sp || fp > hi_lim) break;
+        const uintptr_t *pair = (const uintptr_t *)fp;
+        uintptr_t next_fp = pair[0];
+        uintptr_t ra = pion_prof_strip_pac(pair[1]);
+        if (ra == 0) break;
+        out[n++] = ra > 1u ? (ra - 1u) : ra;
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+    return n;
+}
+
+static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)depth;
+    for (uint16_t i = 0; i < depth; i++) h = pion_prof_mix64(h ^ (uint64_t)frames[i]);
+    if (h == 0) h = 1;
+    uint32_t idx = (uint32_t)h & PION_PROF_CPU_STACK_MASK;
+    for (uint32_t step = 0; step < PION_PROF_CPU_PROBE; step++) {
+        PionProfCpuStack *e = &g_cpu_stacks[(idx + step) & PION_PROF_CPU_STACK_MASK];
+        uint32_t st = atomic_load_explicit(&e->state, memory_order_acquire);
+        if (st == 0) {
+            uint32_t exp = 0;
+            if (atomic_compare_exchange_strong_explicit(&e->state, &exp, 1,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                e->hash = h;
+                e->depth = depth;
+                for (uint16_t i = 0; i < depth; i++) e->frames[i] = frames[i];
+                atomic_store_explicit(&e->count, 1, memory_order_relaxed);
+                atomic_store_explicit(&e->state, 2, memory_order_release);
+                return;
+            }
+            st = exp;
+        }
+        if (st == 2 && e->hash == h && e->depth == depth) {
+            uint16_t i = 0;
+            while (i < depth && e->frames[i] == frames[i]) i++;
+            if (i == depth) {
+                atomic_fetch_add_explicit(&e->count, 1, memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    atomic_fetch_add_explicit(&g_cpu_stack_dropped, 1, memory_order_relaxed);
+}
+
 static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     (void)info;
@@ -390,6 +507,9 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
         if (!stored) {
             atomic_fetch_add_explicit(&g_cpu_dropped, 1, memory_order_relaxed);
         }
+        uintptr_t frames[PION_PROF_MAX_FRAMES];
+        uint16_t depth = pion_prof_signal_stack((const ucontext_t *)uctx, pc, frames);
+        pion_prof_record_cpu_stack(frames, depth);
     }
     atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
     errno = saved_errno;
@@ -476,6 +596,8 @@ void pion_prof_thread_init(void) {
         tls_stack_lo = tls_stack_hi - (uintptr_t)sz;
     }
 #endif
+    /* The SIGPROF handler of this thread must see the bounds before ready. */
+    atomic_signal_fence(memory_order_release);
     tls_stack_ready = 1;
 }
 
@@ -1183,6 +1305,10 @@ void pion_prof_reset(void) {
         atomic_store_explicit(&g_cpu_table[i].count, 0, memory_order_relaxed);
     }
     atomic_store_explicit(&g_cpu_dropped, 0, memory_order_relaxed);
+    for (uint32_t i = 0; i < PION_PROF_CPU_STACKS; i++) {
+        atomic_store_explicit(&g_cpu_stacks[i].state, 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_cpu_stack_dropped, 0, memory_order_relaxed);
 
     for (uint32_t i = 0; i < PION_PROF_MAX_TAGS; i++) {
         atomic_store_explicit(&g_tags[i].alloc_count, 0, memory_order_relaxed);
@@ -1332,12 +1458,14 @@ void pion_prof_flush(void) {
     fprintf(f, "PIONPROF 1\n");
     fprintf(f,
             "META target=%s modes=%" PRIu32 " build_modes=%" PRIu32
-            " cpu_stack_mode=pc_only sample_rate=%" PRIu64 " hz=%" PRIu32
+            " cpu_stack_mode=%s sample_rate=%" PRIu64 " hz=%" PRIu32
             " retained=%d wall_us=%" PRIu64 " cpu_us=%" PRIu64
             " peak_rss_kb=%" PRIu64 " dropped_cpu=%" PRIu64
             " dropped_alloc=%" PRIu64 " dropped_rc=%" PRIu64
             " retained_truncated=%d\n",
             pion_prof_target_name(), g_modes, pion_prof_build_modes,
+            ((g_modes & PION_PROF_CPU) != 0 &&
+             atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
             g_sample_rate, g_hz, g_retained_enabled,
             wall_us, cpu_us, peak_rss_kb,
             dropped_cpu, dropped_alloc, dropped_rc, ret_trunc);
@@ -1408,6 +1536,15 @@ void pion_prof_flush(void) {
         if (pc != 0 && cnt > 0) {
             fprintf(f, "CPU_PC 0x%" PRIxPTR " %" PRIu64 "\n", pc, cnt);
         }
+    }
+    for (uint32_t i = 0; i < PION_PROF_CPU_STACKS; i++) {
+        const PionProfCpuStack *e = &g_cpu_stacks[i];
+        if (atomic_load_explicit(&e->state, memory_order_acquire) != 2) continue;
+        uint64_t cnt = atomic_load_explicit(&e->count, memory_order_relaxed);
+        if (cnt == 0) continue;
+        fprintf(f, "STACK cpu 0 %" PRIu64 " 0 ", cnt);
+        pion_prof_write_frames(f, e->frames, (uint16_t)e->depth);
+        fputc('\n', f);
     }
 
     pthread_mutex_lock(&g_stack_mu);
