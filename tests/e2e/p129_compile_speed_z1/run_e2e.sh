@@ -157,11 +157,19 @@ run_hello() {
   same "$TMP_DIR/hello.expected" "$1.out" "$2"
 }
 
-probe 1 "build (host target)" "$PIONC" build -o "$TMP_DIR/h_default" "$HELLO"
+# On POSIX, host detection uses in-process uname(2) (`pion_cli_uname_sm`), so
+# any `uname -sm` subprocess spawn is a regression. Only a Windows-built `pionc`
+# still falls back to MSYS `uname -sm`.
+HOST_PROBE_MAX=0
+case "$("$REAL_UNAME" -s)" in
+  MINGW* | MSYS* | CYGWIN*) HOST_PROBE_MAX=1 ;;
+esac
+
+probe "$HOST_PROBE_MAX" "build (host target)" "$PIONC" build -o "$TMP_DIR/h_default" "$HELLO"
 run_hello "$TMP_DIR/h_default" "build (host target)"
-probe 1 "build --release (host target)" "$PIONC" build --release -o "$TMP_DIR/h_release" "$HELLO"
+probe "$HOST_PROBE_MAX" "build --release (host target)" "$PIONC" build --release -o "$TMP_DIR/h_release" "$HELLO"
 run_hello "$TMP_DIR/h_release" "build --release (host target)"
-probe 1 "run (host target)" "$PIONC" run "$HELLO"
+probe "$HOST_PROBE_MAX" "run (host target)" "$PIONC" run "$HELLO"
 same "$TMP_DIR/hello.expected" "$TMP_DIR/probe.out" "run (host target)"
 
 # A package with pion.toml goes through the workspace build path.
@@ -176,9 +184,9 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-probe 1 "workspace build (host target)" "$PIONC" build -o "$TMP_DIR/h_ws" "$TMP_DIR/ws"
+probe "$HOST_PROBE_MAX" "workspace build (host target)" "$PIONC" build -o "$TMP_DIR/h_ws" "$TMP_DIR/ws"
 run_hello "$TMP_DIR/h_ws" "workspace build (host target)"
-probe 1 "workspace run (host target)" "$PIONC" run "$TMP_DIR/ws"
+probe "$HOST_PROBE_MAX" "workspace run (host target)" "$PIONC" run "$TMP_DIR/ws"
 same "$TMP_DIR/hello.expected" "$TMP_DIR/probe.out" "workspace run (host target)"
 
 # The host target named explicitly and through PION_TARGET: no host

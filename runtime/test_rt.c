@@ -4366,6 +4366,8 @@ static void test_cli_uname_sm(void) {
     assert(u == NULL);
 #else
     assert(u != NULL);
+    const char *sp = strchr(u, ' ');
+    assert(sp != NULL && sp > u && sp[1] != '\0');
     FILE *fp = popen("uname -sm", "r");
     if (fp) {
         char buf[512];
