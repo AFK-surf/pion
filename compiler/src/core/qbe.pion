@@ -11958,8 +11958,190 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
         }
       _ => ()
     }
+    if !expect_dyn {
+      match qbe_builtin_some_arg(g, arg) {
+        Some(inner) => return qbe_emit_some_maybe_borrow(g, inner, expected, can_borrow_arr_field)
+        None => ()
+      }
+      // Not every caller's `can_borrow_arr_field` covers the operand itself
+      // (a struct spread base only requires its overrides to be call-free), so
+      // the whole projection must be call-free and assignment-free too: then
+      // every container on the path is loaded after all index side effects.
+      if can_borrow_arr_field &&
+        qbe_place_has_index(arg) &&
+        !qbe_expr_has_assign(arg) &&
+        qbe_loop_has_no_calls_expr(g, arg) {
+        return qbe_emit_borrowed_index_proj(g, arg)
+      }
+    }
   }
   QbeArgVal::{ qv: qbe_emit_expr(g, arg, expected), borrowed: false }
+}
+
+///|
+/// The payload of a builtin `Some(x)` / `Option::Some(x)` constructor call
+/// (not a local closure or constant that shadows `Some`).
+fn qbe_builtin_some_arg(g : QbeGen, e : Expr) -> Option[Expr] {
+  match e {
+    ECall(EPath("Option", "Some", _), args, _) =>
+      if args.length() == 1 { Some(args[0]) } else { None }
+    ECall(EIdent("Some", _), args, _) =>
+      if args.length() == 1 &&
+        qbe_lookup_local(g, "Some") is None &&
+        !g.tc.consts.contains("Some") {
+        Some(args[0])
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// A comparison operand is call-free (`qbe_loop_has_no_calls_expr`), also when it
+/// is a builtin `Some(x)` of a call-free `x`: building the option at most
+/// allocates a box and runs no user code, so it cannot write any container.
+fn qbe_cmp_operand_no_calls(g : QbeGen, e : Expr) -> Bool {
+  match qbe_builtin_some_arg(g, e) {
+    Some(inner) => qbe_loop_has_no_calls_expr(g, inner)
+    None => qbe_loop_has_no_calls_expr(g, e)
+  }
+}
+
+///|
+/// `Some(x)` as an immediately consumed operand (the borrow contract of
+/// `qbe_emit_arg_maybe_borrow_ext`). Where the option is niche-encoded (an object
+/// payload is its own `Some`), `Some(x)` is the very pointer `x`: it is borrowed
+/// exactly when `x` can be. Otherwise the option is built owned, as
+/// `qbe_emit_variant_ctor` does.
+fn qbe_emit_some_maybe_borrow(
+  g : QbeGen,
+  inner : Expr,
+  expected : Option[Ty],
+  can_borrow_arr_field : Bool,
+) -> QbeArgVal {
+  let exp_inner : Option[Ty] = match expected {
+    Some(TOption(t)) => Some(t)
+    _ => None
+  }
+  let iv = qbe_emit_arg_maybe_borrow_ext(g, inner, exp_inner, true, can_borrow_arr_field)
+  if g.block_term {
+    return QbeArgVal::{ qv: qval("0", TOption(iv.qv.ty)), borrowed: true }
+  }
+  let ity = iv.qv.ty
+  if iv.borrowed {
+    if qbe_is_niche_opt_inner(g, subst_ty(ity, g.cur_type_subst)) {
+      return QbeArgVal::{ qv: qval(iv.qv.reg, TOption(ity)), borrowed: true }
+    }
+    qbe_rc_inc(g, iv.qv.reg, ity)
+  }
+  QbeArgVal::{ qv: qval(qbe_emit_some(g, qbe_as_l(g, iv.qv), ity), TOption(ity)), borrowed: false }
+}
+
+///|
+/// Borrowed projection through array indexing (`c[i]`, `c[i].f`, `c.f[i].g[j].h`)
+/// for an immediately consumed operand evaluated under `can_borrow_arr_field`:
+/// the operand and every sibling evaluated before consumption are call-free and
+/// assignment-free, so nothing can write a container on the path while the value
+/// is in use. Each step lends its result only when its base is itself borrowed
+/// from a live place (`qbe_emit_index` lends only for a borrowed container); an
+/// owned base keeps the rest of the chain owned, exactly as `qbe_emit_expr` would.
+/// `e` must satisfy `qbe_place_has_index` and be call-free and assignment-free.
+fn qbe_emit_borrowed_index_proj(g : QbeGen, e : Expr) -> QbeArgVal {
+  match e {
+    EIndex(c, idx, _) => {
+      let mut projected = false
+      let mut rb = false
+      let v = qbe_emit_index(g, c, idx, "", mut projected, true, mut rb)
+      QbeArgVal::{ qv: v, borrowed: rb }
+    }
+    EField(EIndex(c, idx, _), fname, fsp) => {
+      let mut projected = false
+      let mut rb = false
+      let v = qbe_emit_index(g, c, idx, fname, mut projected, true, mut rb)
+      if projected {
+        QbeArgVal::{ qv: v, borrowed: rb }
+      } else {
+        qbe_emit_field_of_arg(g, QbeArgVal::{ qv: v, borrowed: rb }, fname, fsp)
+      }
+    }
+    EField(inner, fname, fsp) => {
+      let base = qbe_emit_borrowed_index_proj(g, inner)
+      qbe_emit_field_of_arg(g, base, fname, fsp)
+    }
+    _ => QbeArgVal::{ qv: qbe_emit_expr(g, e, None), borrowed: false }
+  }
+}
+
+///|
+/// Field `fname` of an evaluated struct/tuple `base` (mirrors the `EField` arm of
+/// `qbe_emit_expr`): a borrowed base lends the field, an owned base yields an owned
+/// field and is released.
+fn qbe_emit_field_of_arg(
+  g : QbeGen,
+  base : QbeArgVal,
+  fname : String,
+  fsp : Span,
+) -> QbeArgVal {
+  let ov = base.qv
+  if g.block_term {
+    return QbeArgVal::{ qv: qval("0", TError), borrowed: true }
+  }
+  let mut fty_opt : Option[Ty] = None
+  let mut off = 0
+  match ov.ty {
+    TTuple(elems) => {
+      let idx = parse_tuple_index(fname)
+      if idx >= 0 && idx < elems.length() {
+        fty_opt = Some(elems[idx])
+        off = idx * 8
+      }
+    }
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut i = 0
+          while i < sinfo.field_names.length() {
+            if sinfo.field_names[i] == fname {
+              fty_opt = Some(subst_ty(sinfo.field_tys[i], subst))
+              off = i * 8
+              break
+            }
+            i = i + 1
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  match fty_opt {
+    Some(fty) => {
+      let p = qbe_tmp(g)
+      qbe_emit(g, p + " =l add " + ov.reg + ", " + off.to_string())
+      let r = qbe_load_heap_slot(g, p, fty)
+      if base.borrowed {
+        QbeArgVal::{ qv: qval(r, fty), borrowed: true }
+      } else {
+        qbe_rc_inc(g, r, fty)
+        qbe_rc_dec(g, ov.reg, ov.ty)
+        QbeArgVal::{ qv: qval(r, fty), borrowed: false }
+      }
+    }
+    None => {
+      if !base.borrowed {
+        qbe_rc_dec(g, ov.reg, ov.ty)
+      }
+      match ov.ty {
+        TError => QbeArgVal::{ qv: qval("0", TError), borrowed: false }
+        _ =>
+          QbeArgVal::{
+            qv: qbe_fail_unresolved(g, "field_target", ty_to_string(ov.ty), fname, fsp),
+            borrowed: false,
+          }
+      }
+    }
+  }
 }
 
 ///|
@@ -49256,8 +49438,8 @@ fn qbe_emit_cond_branch_leaf(
           !qbe_eq_op_may_call_custom(g, lhs, rhs, qbe_hints_new())
         let can_borrow = no_custom_eq && !qbe_expr_has_assign(lhs) && !qbe_expr_has_assign(rhs)
         let can_borrow_af = can_borrow &&
-          qbe_loop_has_no_calls_expr(g, lhs) &&
-          qbe_loop_has_no_calls_expr(g, rhs)
+          qbe_cmp_operand_no_calls(g, lhs) &&
+          qbe_cmp_operand_no_calls(g, rhs)
         if op == "==" || op == "!=" {
           match qbe_try_emit_mod_pow2_eq_zero(g, op, lhs, rhs) {
             Some(cw) => {
@@ -57323,7 +57505,8 @@ fn qbe_emit_expr_inner(
         match obj {
           EIndex(container, idx, _) => {
             let mut projected = false
-            ov = qbe_emit_index(g, container, idx, field_name, mut projected)
+            let mut res_borrowed = false
+            ov = qbe_emit_index(g, container, idx, field_name, mut projected, false, mut res_borrowed)
             if projected { return ov }
           }
           _ => ov = qbe_emit_expr(g, obj, None)
@@ -57421,7 +57604,8 @@ fn qbe_emit_expr_inner(
     }
     EIndex(obj, idx, _) => {
       let mut projected = false
-      qbe_emit_index(g, obj, idx, "", mut projected)
+      let mut res_borrowed = false
+      qbe_emit_index(g, obj, idx, "", mut projected, false, mut res_borrowed)
     }
     EArrayLit(elems, sp) => {
       let is_fixed = match expected {
@@ -78599,7 +78783,20 @@ pub fn format_test_report_json(
 }
 
 ///|
-fn qbe_emit_index(g : QbeGen, obj : Expr, idx : Expr, field : String, mut projected : Bool) -> QbeVal {
+/// `borrow_res`: the caller consumes the result immediately in call-free,
+/// assignment-free code (see `qbe_try_emit_borrowed_index_proj`). When the
+/// container itself is borrowed from a live place, the loaded element (or the
+/// projected field) is then returned without `rc_inc`, `res_borrowed` is set,
+/// and the caller must not release it. Otherwise the result is owned as usual.
+fn qbe_emit_index(
+  g : QbeGen,
+  obj : Expr,
+  idx : Expr,
+  field : String,
+  mut projected : Bool,
+  borrow_res : Bool,
+  mut res_borrowed : Bool,
+) -> QbeVal {
       // Reuse already bounds-checked element pointer when inside `arr[idx] = ... arr[idx] ...`
       if g.assign_idx_arr != "" {
         match obj {
@@ -78969,12 +79166,34 @@ fn qbe_emit_index(g : QbeGen, obj : Expr, idx : Expr, field : String, mut projec
         }
       }
       if !borrowed {
-        ov = qbe_emit_expr(g, obj, None)
+        if borrow_res &&
+          qbe_place_has_index(obj) &&
+          !qbe_expr_has_assign(idx) &&
+          qbe_loop_has_no_calls_expr(g, idx) {
+          // `c[i].f[j]`: the container is itself an indexed projection, borrowed
+          // under the same immediate-consumption contract.
+          let cv = qbe_emit_borrowed_index_proj(g, obj)
+          ov = cv.qv
+          borrowed = cv.borrowed
+          arr_local_name = ""
+        } else {
+          ov = qbe_emit_expr(g, obj, None)
+        }
       }
       let ov_exits = !borrowed && !g.block_term && qbe_expr_may_early_exit(g, idx)
       let ov_guards = QbeArgGuards::{ exits: [ov_exits], slots: [], stores: [] }
       qbe_guard_val(g, ov_guards, QbeArgVal::{ qv: ov, borrowed: borrowed }, false, ov_exits)
-      let res = qbe_emit_index_on(g, ov, borrowed, arr_local_name, idx, field, mut projected)
+      let res = qbe_emit_index_on(
+        g,
+        ov,
+        borrowed,
+        arr_local_name,
+        idx,
+        field,
+        mut projected,
+        borrow_res,
+        mut res_borrowed,
+      )
       qbe_release_guards(g, ov_guards)
       res
 }
@@ -78988,7 +79207,12 @@ fn qbe_emit_index_on(
   idx : Expr,
   field : String,
   mut projected : Bool,
+  borrow_res : Bool,
+  mut res_borrowed : Bool,
 ) -> QbeVal {
+      // Borrowing the result is only sound while the container stays alive,
+      // i.e. when it is itself borrowed from a live place.
+      let lend = borrow_res && borrowed
       match ov.ty {
         TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
           let iv = qbe_emit_expr(g, idx, Some(TInt))
@@ -79043,7 +79267,11 @@ fn qbe_emit_index_on(
                     let addr = qbe_tmp(g)
                     qbe_emit(g, addr + " =l add " + ep + ", " + (i * 8).to_string())
                     let r = qbe_load_heap_slot(g, addr, ty)
-                    qbe_rc_inc(g, r, ty)
+                    if lend {
+                      res_borrowed = true
+                    } else {
+                      qbe_rc_inc(g, r, ty)
+                    }
                     if !borrowed { qbe_rc_dec(g, ov.reg, ov.ty) }
                     projected = true
                     return qval(r, ty)
@@ -79106,7 +79334,11 @@ fn qbe_emit_index_on(
                         let fp = qbe_tmp(g)
                         qbe_emit(g, fp + " =l add " + r + ", " + (fi * 8).to_string())
                         let fv = qbe_load_heap_slot(g, fp, fty)
-                        qbe_rc_inc(g, fv, fty)
+                        if lend {
+                          res_borrowed = true
+                        } else {
+                          qbe_rc_inc(g, fv, fty)
+                        }
                         if !borrowed {
                           qbe_rc_dec(g, ov.reg, ov.ty)
                         }
@@ -79125,7 +79357,11 @@ fn qbe_emit_index_on(
                   let fp = qbe_tmp(g)
                   qbe_emit(g, fp + " =l add " + r + ", " + (tidx * 8).to_string())
                   let fv = qbe_load_heap_slot(g, fp, fty)
-                  qbe_rc_inc(g, fv, fty)
+                  if lend {
+                    res_borrowed = true
+                  } else {
+                    qbe_rc_inc(g, fv, fty)
+                  }
                   if !borrowed {
                     qbe_rc_dec(g, ov.reg, ov.ty)
                   }
@@ -79136,7 +79372,11 @@ fn qbe_emit_index_on(
               _ => ()
             }
           }
-          qbe_rc_inc(g, r, elem)
+          if lend {
+            res_borrowed = true
+          } else {
+            qbe_rc_inc(g, r, elem)
+          }
           if !borrowed {
             qbe_rc_dec(g, ov.reg, ov.ty)
           }
