@@ -3356,10 +3356,9 @@ amd64_elf_finish(FILE *outf)
 	uint32_t shstrtab_name = strtab_add(&shstrtab, ".shstrtab");
 
 	int need_xindex = (shndx >= SHN_LORESERVE);
-	uint32_t symtab_shndx_sec = 0;
 	uint32_t symtab_shndx_name = 0;
 	if (need_xindex) {
-		symtab_shndx_sec = shndx++;
+		shndx++;
 		symtab_shndx_name = strtab_add(&shstrtab, ".symtab_shndx");
 	}
 	uint32_t total_shnum = shndx;
@@ -3662,7 +3661,6 @@ amd64_elf_finish(FILE *outf)
 		sh.sh_addralign = 4;
 		sh.sh_entsize = sizeof(uint32_t);
 		buf_put(&out, &sh, sizeof sh);
-		(void)symtab_shndx_sec;
 	}
 
 	if (fwrite(out.data, 1, out.len, outf) != out.len)

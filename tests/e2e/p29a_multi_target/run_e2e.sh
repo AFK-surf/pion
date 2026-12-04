@@ -632,19 +632,24 @@ for si in range(n_syms):
 assert hi_func > 1000, f"expected >1000 high-index STT_FUNC symbols, got {hi_func}"
 assert hi_sec > 1000, f"expected >1000 high-index STT_SECTION private-literal symbols, got {hi_sec}"
 
-# Boundary: content sections < 0xff00, .rela.* pushes total_shnum >= 0xff00
+# Exact mixed boundary: content sections < 0xff00, .rela.* pushes pre-xindex shndx to
+# exactly 0xff00 so e_shnum == 0 (sh0.sh_size == 0xff01) while .shstrtab is at 0xfeff
+# (un-escaped e_shstrndx == 0xfeff, sh0.sh_link == 0) and .symtab_shndx sits at 0xff00.
 with open(edge_ssa, 'w') as f:
     f.write('function w $helper() {\n@s\n\tret 0\n}\n')
-    for i in range(32638):
+    f.write('function w $helper_pad() {\n@s\n\tret 0\n}\n')
+    for i in range(32635):
         f.write(f'function w $ef_{i}() {{\n@s\n\t%r =w call $helper()\n\tret %r\n}}\n')
-    f.write('export function w $main() {\n@s\n\t%r =w call $ef_32637()\n\tret %r\n}\n')
+    f.write('export function w $main() {\n@s\n\t%r =w call $ef_32634()\n\tret %r\n}\n')
 subprocess.run([qbe, '-t', 'amd64_sysv', '--obj', '-o', edge_obj, edge_ssa], check=True)
 ebuf = open(edge_obj, 'rb').read()
 esh_off = struct.unpack_from('<Q', ebuf, 40)[0]
-_, esh_num, esh_str = struct.unpack_from('<HHH', ebuf, 58)
+esh_entsz, esh_num, esh_str = struct.unpack_from('<HHH', ebuf, 58)
 esh0 = struct.unpack_from('<IIQQQQIIQQ', ebuf, esh_off)
-assert esh_num == 0 and esh0[5] >= 0xff00, f"bad edge SHN_XINDEX shnum: {esh_num} / {esh0[5]}"
-assert esh_str == 0xffff and esh0[6] >= 0xff00, f"bad edge SHN_XINDEX shstrndx: {esh_str} / {esh0[6]}"
+assert esh_num == 0 and esh0[5] == 0xff01, f"bad edge SHN_XINDEX shnum: {esh_num} / {esh0[5]}"
+assert esh_str == 0xfeff and esh0[6] == 0, f"bad mixed edge e_shstrndx/sh0.sh_link: {esh_str:#x} / {esh0[6]}"
+esh_last = struct.unpack_from('<IIQQQQIIQQ', ebuf, esh_off + 0xff00 * esh_entsz)
+assert esh_last[1] == 18, f"expected SHT_SYMTAB_SHNDX(18) at 0xff00, got type {esh_last[1]}"
 PYEOF
 if [ "$UNAME_S" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
   "$CC_BIN" -Wl,--gc-sections "$TMP_DIR/x64_big.o" -o "$TMP_DIR/x64_big_bin"
