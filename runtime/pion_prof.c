@@ -360,6 +360,22 @@ static void pion_prof_apple_stack_register(uintptr_t lo, uintptr_t hi) {
     }
     pthread_mutex_unlock(&g_apple_stack_mu);
 }
+
+uint32_t pion_prof_apple_stack_count_for_test(void) {
+    pthread_mutex_lock(&g_apple_stack_mu);
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < PION_PROF_MAX_APPLE_STACKS; i++) {
+        if (atomic_load_explicit(&g_apple_stacks[i].lo, memory_order_relaxed) != 0) {
+            cnt++;
+        }
+    }
+    pthread_mutex_unlock(&g_apple_stack_mu);
+    return cnt;
+}
+#else
+uint32_t pion_prof_apple_stack_count_for_test(void) {
+    return 0;
+}
 #endif
 
 /* ============================================================================

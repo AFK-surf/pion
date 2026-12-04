@@ -590,7 +590,14 @@ static void *post_reclaim_worker(void *arg) {
     return NULL;
 }
 
+/* Read-only test inspection hook for macOS stack-bounds slot reclamation. */
+extern uint32_t pion_prof_apple_stack_count_for_test(void);
+
 static int run_sub_thread_churn(void) {
+    uint32_t slots_before = pion_prof_apple_stack_count_for_test();
+#if defined(__APPLE__)
+    assert(slots_before == 1u);
+#endif
     /* 1) Churn 300 registered threads (> PION_PROF_MAX_APPLE_STACKS=256) to
      *    prove slot reclamation on exit AND 2) churn 300 unregistered foreign
      *    threads under 4000 Hz SIGPROF to prove zero TSD/PAC traps. */
@@ -606,12 +613,16 @@ static int run_sub_thread_churn(void) {
             assert(pthread_join(ts[k], NULL) == 0);
         }
     }
+    /* Deterministic reclamation invariant: occupied slots must return to
+     * baseline after all worker threads have joined (kills dtor=NULL 100/100). */
+    assert(pion_prof_apple_stack_count_for_test() == slots_before);
     /* Clear earlier main-thread/churn samples, then send a directed SIGPROF
      * inside a newly registered post-churn thread while main sleeps in join. */
     pion_prof_reset();
     pthread_t probe_thr;
     assert(pthread_create(&probe_thr, NULL, post_reclaim_worker, NULL) == 0);
     assert(pthread_join(probe_thr, NULL) == 0);
+    assert(pion_prof_apple_stack_count_for_test() == slots_before);
     pion_prof_flush();
     return 0;
 }
