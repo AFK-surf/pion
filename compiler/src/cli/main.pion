@@ -20502,17 +20502,37 @@ fn drv_emit_isolated_unit(
 }
 
 ///|
-/// Writes a unit's CAS per-file `.sig` and `.stub` (`usig/<usig_base>.*`,
-/// read by later incremental builds) when missing; true when this call
-/// created either.
-fn drv_write_unit_usig(world : World, cache_dir : String, usig_base : String, file : SourceFile) -> Bool {
+/// Writes a unit's CAS per-file `.sig`, `.sigh`, and `.stub`
+/// (`usig/<usig_base>.*`, read by later incremental builds) when missing;
+/// true when this call created any of them.
+fn drv_write_unit_usig(
+  world : World,
+  cache_dir : String,
+  usig_base : String,
+  file : SourceFile,
+  in_worker~ : Bool = false,
+) -> Bool {
   let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
   let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
+  let usigh_p = drv_usig_sigh_path(cache_dir, usig_base)
+  let crash_mode = if in_worker { drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") } else { "" }
   let mut wrote_u = false
   if !drv_is_regular_file(usig_p) {
     let sig_txt = emit_file_sig_entries(file)
     if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
+      if crash_mode == "after_sig" {
+        c_cli_exit_worker(72)
+      }
       let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
+      wrote_u = true
+    }
+  } else if !drv_is_regular_file(usigh_p) {
+    let sig_txt = match fs_read_if_exists(world, usig_p) {
+      Ok(Some(t)) => t
+      _ => emit_file_sig_entries(file)
+    }
+    let (_, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
+    if wrote_sigh {
       wrote_u = true
     }
   }
@@ -20525,9 +20545,10 @@ fn drv_write_unit_usig(world : World, cache_dir : String, usig_base : String, fi
 }
 
 ///|
-/// Writes the `usig_todo` units' CAS `.sig` / `.stub` that no emit worker
-/// wrote (`usig_state` 0), then pins and records the entries this build
-/// created.
+/// Ensures every `usig_todo` unit's CAS `.sig` / `.sigh` / `.stub` is complete
+/// when no emit worker reported completion (`usig_state` 0, covering serial
+/// builds and workers that exited after partial or full publication before
+/// acking), then idempotently pins and records the exact on-disk size.
 fn drv_finish_unit_usigs(
   world : World,
   cache_dir : String,
@@ -20543,12 +20564,14 @@ fn drv_finish_unit_usigs(
   while j < usig_todo.length() {
     let ui = usig_todo[j]
     let usig_base = usig_bases[ui]
-    let wrote_u = if usig_state[j] == 0 {
-      drv_write_unit_usig(world, cache_dir, usig_base, files[ui])
+    let record_u = if usig_state[j] == 0 {
+      let _ = drv_write_unit_usig(world, cache_dir, usig_base, files[ui])
+      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".sig") ||
+      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".stub")
     } else {
       usig_state[j] == 2
     }
-    if wrote_u {
+    if record_u {
       let usig_key = "usig:" + usig_base
       drv_cas_pin_add(pin, usig_key)
       new_keys.push(usig_key)
@@ -20652,7 +20675,9 @@ fn drv_fork_unit_emitters(
       let pid = c_cli_fork_worker()
       if pid == 0L {
         c_cli_fd_close(events_rd)
-        let _ = c_cli_watch_parent(parent)
+        if c_cli_watch_parent(parent) < 0 {
+          c_cli_exit_worker(86)
+        }
         let rc = drv_unit_emit_worker(
           world, prep, tasks_rd, events_wr, stage.dir, miss_indices, unit_keys,
           release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
@@ -20719,7 +20744,10 @@ fn drv_unit_emit_worker(
     }
     if mi >= n_miss {
       let ui = usig_todo[mi - n_miss]
-      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui])
+      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui], in_worker=true)
+      if drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") == "before_ack" {
+        return 72
+      }
       if c_cli_pipe_put(events, n_miss + 2 * (mi - n_miss) + (if wrote { 1 } else { 0 })) != 0 {
         return 1
       }
@@ -21807,8 +21835,13 @@ fn drv_build_targets_with_pin(
       }
     }
     if n_miss > 0 && direct_obj && jobs > 1 {
-      // Pipelined: this thread emits units while `nw` workers finish them
-      // (inline-RC cleanup), chunk them and run QBE.
+      // Pipelined: on POSIX with `--jobs >= 8` (and `PION_NO_FORK_EMIT != 1`),
+      // copy-on-write forked workers emit, finish, and stage missed units (and
+      // cold `.sig`/`.sigh`/`.stub` sidecars) while this thread feeds reported
+      // staged chunks to `nw` QBE threads; otherwise (Windows, `--jobs < 8`,
+      // `PION_NO_FORK_EMIT=1`, or fork fallback) this thread emits missed units
+      // directly while `nw` workers finish (inline-RC cleanup), chunk, and
+      // compile them.
       let nw = if n_miss < jobs { n_miss } else { jobs }
       let err_ch : Channel[String] = Channel::new(n_miss)
       let plan_ch : Channel[String] = Channel::new(n_miss + 1)

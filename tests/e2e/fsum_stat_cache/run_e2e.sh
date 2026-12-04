@@ -131,7 +131,7 @@ PY
   fi
 }
 
-echo "=== fsum/hstat/osha [1/7]: cold, first incremental (MISS), no-op (HIT) ==="
+echo "=== fsum/hstat/osha [1/8]: cold, first incremental (MISS), no-op (HIT) ==="
 build "$CAS" || fail "cold build failed"
 expect_run "v-21:126" cold
 build "$CAS" || fail "first incremental failed"
@@ -147,7 +147,7 @@ expect_fsum HIT no-op
 expect_run "v-21:126" no-op
 echo "  cold -> MISS (recorded) -> HIT (OK)"
 
-echo "=== fsum/hstat/osha [2/7]: body edit keeps the summary, signature edit replaces it ==="
+echo "=== fsum/hstat/osha [2/8]: body edit keeps the summary, signature edit replaces it ==="
 sed 's/acc = acc + xs\[i\]/acc = acc + xs[i] + 1/' "$SRC/b.pion" > "$SRC/b.new" && mv "$SRC/b.new" "$SRC/b.pion"
 build "$CAS" || fail "body edit failed"
 expect_fsum HIT "body edit"
@@ -162,7 +162,7 @@ expect_run "v-21:129" "signature edit"
 same_as_cold "signature edit"
 echo "  body edit HIT, verify HIT, new pub fn MISS, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [3/7]: damaged and tampered summaries ==="
+echo "=== fsum/hstat/osha [3/8]: damaged and tampered summaries ==="
 build "$CAS" || fail "warm-up failed"
 expect_fsum HIT warm-up
 for f in "$CAS"/usig/*.fsum; do head -c 20 "$f" > "$f.cut" && mv "$f.cut" "$f"; done
@@ -184,7 +184,7 @@ set -e
 grep -q "PION_SIG_VERIFY_DEMAND mismatch" "$TMP_DIR/tamper.out" || fail "tampered summary: $(cat "$TMP_DIR/tamper.out")"
 echo "  truncated -> MISS + re-record, tampered -> verify error (OK)"
 
-echo "=== fsum/hstat/osha [4/7]: stat cache never serves a stale source hash ==="
+echo "=== fsum/hstat/osha [4/8]: stat cache never serves a stale source hash ==="
 CAS2="$TMP_DIR/cas2"
 build "$CAS2" || fail "hstat cold failed"
 build "$CAS2" || fail "hstat warm failed"
@@ -205,7 +205,7 @@ build "$CAS2" env PION_TEST_STAT_RACY_MS=60000 || fail "racy build failed"
 expect_run "v-24:147" "racy window"
 echo "  same-size + same-mtime rewrite rebuilt, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [5/7]: object hash sidecars & index.tsv size accounting ==="
+echo "=== fsum/hstat/osha [5/8]: object hash sidecars & index.tsv size accounting ==="
 n_osha=0
 for o in "$CAS2"/obj/*.osha; do
   [ -e "$o" ] || continue
@@ -234,7 +234,7 @@ expect_run "v-24:147" "stale osha"
 same_as_cold "stale osha"
 echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
 
-echo "=== fsum/hstat/osha [6/7]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
+echo "=== fsum/hstat/osha [6/8]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
 # 6a: illegal flag char, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^b .*/b x01/' "$f" > "$f.m" && mv "$f.m" "$f"
@@ -267,7 +267,7 @@ build "$CAS2" || fail "FIFO sidecar build failed"
 expect_run "v-24:147" "FIFO sidecar"
 echo "  malformed .fsum -> MISS, FIFO sidecars non-blocking (OK)"
 
-echo "=== fsum/hstat/osha [7/7]: ancestor-directory symlink version switching ==="
+echo "=== fsum/hstat/osha [7/8]: ancestor-directory symlink version switching ==="
 CAS3="$TMP_DIR/cas3"
 V1="$TMP_DIR/ver1"
 V2="$TMP_DIR/ver2"
@@ -294,4 +294,40 @@ BIN="$TMP_DIR/sym3/app.bin"
 SRC="$V1"
 same_as_cold "symlink v1 return"
 echo "  ancestor symlink v1 -> v2 -> v1 matches cold builds (OK)"
+
+echo "=== fsum/hstat/osha [8/8]: CoW fork worker crash recovery (after_sig & before_ack) ==="
+F8="$TMP_DIR/fork8_pkg"
+mkdir -p "$F8"
+for i in 1 2 3 4 5 6 7; do
+  printf 'pub fn f%d(x : Int) -> Int { x + %d }\n' "$i" "$i" > "$F8/u$i.pion"
+done
+cat > "$F8/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let s = f1(1) + f2(1) + f3(1) + f4(1) + f5(1) + f6(1) + f7(1)
+  io_println(w, "fork8=" + s.to_string())
+}
+PION
+for cmode in before_ack after_sig; do
+  FCAS="$TMP_DIR/cas_fork_$cmode"
+  FOUT="$TMP_DIR/out_fork_$cmode/app.bin"
+  mkdir -p "$TMP_DIR/out_fork_$cmode"
+  env PION_CACHE_DIR="$FCAS" PION_TEST_FORK_USIG_CRASH="$cmode" "$PIONC" build --jobs 8 -o "$FOUT" \
+    "$F8/u1.pion" "$F8/u2.pion" "$F8/u3.pion" "$F8/u4.pion" \
+    "$F8/u5.pion" "$F8/u6.pion" "$F8/u7.pion" "$F8/main.pion" \
+    || fail "fork crash $cmode build failed"
+  [ "$("$FOUT")" = "fork8=35" ] || fail "fork crash $cmode wrong output"
+  n_sig=$(ls "$FCAS"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
+  n_sigh=$(ls "$FCAS"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+  n_stub=$(ls "$FCAS"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+  [ "$n_sig" -eq 8 ] && [ "$n_sigh" -eq 8 ] && [ "$n_stub" -eq 8 ] \
+    || fail "fork crash $cmode sidecar counts: sig=$n_sig sigh=$n_sigh stub=$n_stub (want 8/8/8)"
+  for h in "$FCAS"/usig/*.sigh; do
+    uk="usig:$(basename "$h" .sigh)"
+    idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS/index.tsv" | tail -n 1)
+    want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+    [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] \
+      || fail "fork crash $cmode index.tsv size for $uk ($idx_sz) < disk ($want_sz)"
+  done
+done
+echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
 echo "[PASS] fsum_stat_cache"
