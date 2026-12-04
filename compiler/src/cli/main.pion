@@ -9214,18 +9214,105 @@ fn drv_cstub_rt_inc_dirs(
 }
 
 ///|
+/// Computes a length-prefixed fingerprint of environment variables and active
+/// macOS SDK symlinks that influence system header resolution when immutable
+/// OS/SDK headers are omitted from per-file `.deps` content hashing.
+fn drv_cstub_sys_env_fp(
+  world : World,
+  qbe_target : String,
+  sysroot : String,
+) -> String {
+  let sb = StringBuilder()
+  let push_kv = fn(k : String, v : String) -> Unit {
+    sb.write_string(k)
+    sb.write_char('=')
+    sb.write_string(v.length().to_string())
+    sb.write_char(':')
+    sb.write_string(v)
+    sb.write_char('\n')
+  }
+  push_kv("sysroot", sysroot)
+  let hash_sys = if drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1" {
+    "1"
+  } else {
+    "0"
+  }
+  push_kv("hash_sys", hash_sys)
+  let env_keys : Array[String] = [
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "TOOLCHAINS",
+    "INCLUDE",
+    "EXTERNAL_INCLUDE",
+    "WindowsSDKVersion",
+    "WindowsSdkDir",
+    "VCToolsInstallDir",
+    "UCRTVersion",
+    "CL",
+    "_CL_",
+  ]
+  let mut i = 0
+  while i < env_keys.length() {
+    let k = env_keys[i]
+    push_kv(k, drv_env_str(world, k))
+    i = i + 1
+  }
+  let os = drv_target_os(qbe_target)
+  if c_cli_is_windows() == 0 && (os == "macos" || os == "ios") {
+    let sdk_env = drv_env_str(world, "SDKROOT")
+    if sdk_env.length() == 0 {
+      let xsel = match drv_fs_readlink("/var/db/xcode_select_link") {
+        Some(v) => v
+        None => ""
+      }
+      push_kv("xcode_select_link", xsel)
+      let clt_sdk = match
+        drv_fs_readlink("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+      {
+        Some(v) => v
+        None => ""
+      }
+      push_kv("clt_macosx_sdk", clt_sdk)
+      let dev_env = drv_env_str(world, "DEVELOPER_DIR")
+      let active_dev = if dev_env.length() > 0 { dev_env } else { xsel }
+      if active_dev.length() > 0 {
+        let xcode_sdk = match
+          drv_fs_readlink(
+            drv_join_path(
+              active_dev,
+              "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            ),
+          )
+        {
+          Some(v) => v
+          None => ""
+        }
+        push_kv("xcode_macosx_sdk", xcode_sdk)
+      }
+    }
+  }
+  sha256_hex(sb.to_string())
+}
+
+///|
 fn drv_cstub_base_key(
   qbe_target : String,
   pkg_name : String,
   compiler : String,
   cc_ver_fp : String,
+  sys_env_fp : String,
   eff_cc_flags_joined : String,
   rt_inc_dirs_joined : String,
   norm_src : String,
   src_hash : String,
 ) -> String {
   sha256_hex(
-    "cstub-v3|" +
+    "cstub-v4|" +
     qbe_target +
     "|" +
     pkg_name +
@@ -9233,6 +9320,8 @@ fn drv_cstub_base_key(
     compiler +
     "|" +
     cc_ver_fp +
+    "|" +
+    sys_env_fp +
     "|" +
     eff_cc_flags_joined +
     "|" +
@@ -9246,7 +9335,7 @@ fn drv_cstub_base_key(
 
 ///|
 fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
-  sha256_hex("cstub-v3-obj|" + base_key + "|" + hdrs_fp)
+  sha256_hex("cstub-v4-obj|" + base_key + "|" + hdrs_fp)
 }
 
 ///|
@@ -10084,6 +10173,8 @@ fn drv_cstub_parse_and_hash_deps(
       None => return Err("depfile_parse")
     }
   }
+  let hash_sys_hdrs = drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1"
+  let sys_drive = drv_windows_system_drive(world)
   let hdrs : Array[String] = []
   let seen : Map[String, Bool] = Map([])
   let mut i = 0
@@ -10093,7 +10184,15 @@ fn drv_cstub_parse_and_hash_deps(
       saw_src = true
     } else {
       let lp = drv_cstub_abs_lexical_path(world, raw_deps[i])
-      if lp.length() > 0 && !seen.contains(lp) {
+      // Skip immutable OS/SDK/toolchain headers when BOTH lexical and canonical
+      // paths reside under whitelisted immutable system roots (preserving user
+      // `-isystem` dirs, `/usr/local`, `/opt`, and project symlinks into OS
+      // headers). `PION_CSTUB_HASH_SYS_HDRS=1` opts back into hashing all headers.
+      let skip_sys = !hash_sys_hdrs &&
+        lp.length() > 0 &&
+        cas_is_immutable_sys_header_path(lp, sys_drive) &&
+        cas_is_immutable_sys_header_path(cp, sys_drive)
+      if !skip_sys && lp.length() > 0 && !seen.contains(lp) {
         seen.set(lp, true)
         hdrs.push(lp)
       }
@@ -10414,6 +10513,7 @@ fn drv_compile_ws_c_sources(
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_target_flags = drv_target_cc_flags(world, qbe_target, sysroot)
+  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, sysroot)
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
 
   let slot_objs : Array[String] = []
@@ -10560,6 +10660,7 @@ fn drv_compile_ws_c_sources(
         node.name,
         compiler,
         cc_ver_fp,
+        sys_env_fp,
         eff_cc_flags_joined,
         rt_inc_dirs_joined,
         norm_src,
@@ -10635,6 +10736,7 @@ fn drv_compile_ws_c_sources(
           node.name,
           compiler,
           cc_ver_fp,
+          sys_env_fp,
           eff_cc_flags_joined,
           rt_inc_dirs_joined,
           compile_norm_src,
@@ -23558,6 +23660,7 @@ fn drv_cstub_queue_group(
   cxx_bin : String,
   rt_inc_dirs : Array[String],
   rt_inc_dirs_joined : String,
+  sys_env_fp : String,
   cache_dir : String,
   trace_cas : Bool,
   file_hash_memo : Map[String, String],
@@ -23645,6 +23748,7 @@ fn drv_cstub_queue_group(
       node.name,
       compiler,
       cc_ver_fp,
+      sys_env_fp,
       eff_cc_flags_joined,
       rt_inc_dirs_joined,
       norm_src,
@@ -23695,6 +23799,7 @@ fn drv_cstub_queue_group(
             node.name,
             compiler,
             cc_ver_fp,
+            sys_env_fp,
             eff_cc_flags_joined,
             rt_inc_dirs_joined,
             compile_norm_src,
@@ -23782,6 +23887,7 @@ fn drv_compile_ws_c_sources_parallel(
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_cc_flags = drv_target_cc_flags(world, qbe_target, "")
+  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, "")
   let cc_ver_cache : Map[String, String] = Map([])
   let absent_memo : Map[String, Bool] = Map([])
   let miss_specs : Array[String] = []
@@ -23938,6 +24044,7 @@ fn drv_compile_ws_c_sources_parallel(
             cxx_bin,
             rt_inc_dirs,
             rt_inc_dirs_joined,
+            sys_env_fp,
             cache_dir,
             trace_cas,
             file_hash_memo,
@@ -24009,6 +24116,7 @@ fn drv_compile_ws_c_sources_parallel(
             cxx_bin,
             rt_inc_dirs,
             rt_inc_dirs_joined,
+            sys_env_fp,
             cache_dir,
             trace_cas,
             file_hash_memo,
