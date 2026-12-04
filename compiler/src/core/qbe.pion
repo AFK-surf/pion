@@ -3603,6 +3603,8 @@ fn qbe_is_untyped_option(t : Ty) -> Bool {
 fn qbe_ty_has_untyped_option(t : Ty) -> Bool {
   match t {
     TOption(TError) => true
+    TOption(inner) => qbe_ty_has_untyped_option(inner)
+    TResult(o, e) => qbe_ty_has_untyped_option(o) || qbe_ty_has_untyped_option(e)
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
@@ -3618,9 +3620,23 @@ fn qbe_ty_has_untyped_option(t : Ty) -> Bool {
 }
 
 ///|
-fn qbe_ty_has_niche_option(g : QbeGen, t : Ty) -> Bool {
-  match t {
+fn qbe_is_unboxed_opt_ty(g : QbeGen, raw_t : Ty) -> Bool {
+  match subst_ty(raw_t, g.cur_type_subst) {
     TOption(oin) => qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin)
+    _ => false
+  }
+}
+
+///|
+fn qbe_ty_has_niche_option(g : QbeGen, raw_t : Ty) -> Bool {
+  match subst_ty(raw_t, g.cur_type_subst) {
+    TOption(oin) =>
+      qbe_is_niche_opt_inner(g, oin) ||
+      qbe_is_packed_opt_inner(g, oin) ||
+      qbe_ty_has_niche_option(g, oin)
+    TResult(ok_ty, err_ty) =>
+      qbe_ty_has_niche_option(g, ok_ty) ||
+      qbe_ty_has_niche_option(g, err_ty)
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
@@ -3636,10 +3652,69 @@ fn qbe_ty_has_niche_option(g : QbeGen, t : Ty) -> Bool {
 }
 
 ///|
+fn qbe_needs_untyped_option_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
+  let s = subst_ty(src_ty, g.cur_type_subst)
+  let d = subst_ty(dst_ty, g.cur_type_subst)
+  match (s, d) {
+    (TOption(TError), TOption(do_)) =>
+      qbe_is_niche_opt_inner(g, do_) || qbe_is_packed_opt_inner(g, do_)
+    (TOption(so), TOption(do_)) => qbe_needs_untyped_option_norm(g, so, do_)
+    (TResult(so, se), TResult(do_, de)) =>
+      qbe_needs_untyped_option_norm(g, so, do_) ||
+      qbe_needs_untyped_option_norm(g, se, de)
+    (TTuple(se), TTuple(de)) =>
+      if se.length() == de.length() {
+        let mut i = 0
+        while i < se.length() {
+          if qbe_needs_untyped_option_norm(g, se[i], de[i]) {
+            return true
+          }
+          i = i + 1
+        }
+        false
+      } else {
+        false
+      }
+    _ => false
+  }
+}
+
+///|
+fn qbe_merge_opt_norm_ty(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Ty {
+  let s = subst_ty(src_ty, g.cur_type_subst)
+  let d = subst_ty(dst_ty, g.cur_type_subst)
+  match (s, d) {
+    (TOption(TError), TOption(do_)) =>
+      if qbe_is_niche_opt_inner(g, do_) || qbe_is_packed_opt_inner(g, do_) {
+        d
+      } else {
+        s
+      }
+    (TOption(so), TOption(do_)) => TOption(qbe_merge_opt_norm_ty(g, so, do_))
+    (TResult(so, se), TResult(do_, de)) =>
+      TResult(qbe_merge_opt_norm_ty(g, so, do_), qbe_merge_opt_norm_ty(g, se, de))
+    (TTuple(se), TTuple(de)) =>
+      if se.length() == de.length() {
+        let out : Array[Ty] = []
+        let mut i = 0
+        while i < se.length() {
+          out.push(qbe_merge_opt_norm_ty(g, se[i], de[i]))
+          i = i + 1
+        }
+        TTuple(out)
+      } else {
+        s
+      }
+    _ => s
+  }
+}
+
+///|
 fn qbe_ty_has_untyped_result(t : Ty) -> Bool {
   match t {
     TResult(TError, _) | TResult(_, TError) => true
     TResult(o, e) => qbe_ty_has_untyped_result(o) || qbe_ty_has_untyped_result(e)
+    TOption(inner) => qbe_ty_has_untyped_result(inner)
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
@@ -3655,12 +3730,13 @@ fn qbe_ty_has_untyped_result(t : Ty) -> Bool {
 }
 
 ///|
-fn qbe_ty_has_packed_result(g : QbeGen, t : Ty) -> Bool {
-  match t {
+fn qbe_ty_has_packed_result(g : QbeGen, raw_t : Ty) -> Bool {
+  match subst_ty(raw_t, g.cur_type_subst) {
     TResult(ok_ty, err_ty) =>
       qbe_is_packed_result(g, ok_ty, err_ty) ||
       qbe_ty_has_packed_result(g, ok_ty) ||
       qbe_ty_has_packed_result(g, err_ty)
+    TOption(inner) => qbe_ty_has_packed_result(g, inner)
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
@@ -3677,7 +3753,9 @@ fn qbe_ty_has_packed_result(g : QbeGen, t : Ty) -> Bool {
 
 ///|
 fn qbe_needs_untyped_result_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
-  match (src_ty, dst_ty) {
+  let s = subst_ty(src_ty, g.cur_type_subst)
+  let d = subst_ty(dst_ty, g.cur_type_subst)
+  match (s, d) {
     (TResult(so, se), TResult(do_, de)) =>
       if qbe_is_packed_result(g, do_, de) {
         let so_err = match so {
@@ -3693,6 +3771,7 @@ fn qbe_needs_untyped_result_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
         qbe_needs_untyped_result_norm(g, so, do_) ||
         qbe_needs_untyped_result_norm(g, se, de)
       }
+    (TOption(so), TOption(do_)) => qbe_needs_untyped_result_norm(g, so, do_)
     (TTuple(se), TTuple(de)) =>
       if se.length() == de.length() {
         let mut i = 0
@@ -3712,13 +3791,16 @@ fn qbe_needs_untyped_result_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
 
 ///|
 fn qbe_merge_norm_ty(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Ty {
-  match (src_ty, dst_ty) {
+  let s = subst_ty(src_ty, g.cur_type_subst)
+  let d = subst_ty(dst_ty, g.cur_type_subst)
+  match (s, d) {
     (TResult(so, se), TResult(do_, de)) =>
       if qbe_is_packed_result(g, do_, de) {
-        dst_ty
+        d
       } else {
         TResult(qbe_merge_norm_ty(g, so, do_), qbe_merge_norm_ty(g, se, de))
       }
+    (TOption(so), TOption(do_)) => TOption(qbe_merge_norm_ty(g, so, do_))
     (TTuple(se), TTuple(de)) =>
       if se.length() == de.length() {
         let out : Array[Ty] = []
@@ -3729,9 +3811,9 @@ fn qbe_merge_norm_ty(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Ty {
         }
         TTuple(out)
       } else {
-        src_ty
+        s
       }
-    _ => src_ty
+    _ => s
   }
 }
 
@@ -3778,10 +3860,81 @@ fn qbe_normalize_untyped_result_in_val(
   g : QbeGen,
   reg : String,
   src_ty_opt : Option[Ty],
-  ty : Ty,
+  raw_ty : Ty,
   dec_old : Bool,
 ) -> String {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
   match ty {
+    TOption(oin) => {
+      let src_oin_opt : Option[Ty] = match src_ty_opt {
+        Some(st) =>
+          match subst_ty(st, g.cur_type_subst) {
+            TOption(so) => Some(so)
+            _ => None
+          }
+        None => None
+      }
+      let need_in = match src_oin_opt {
+        Some(so) => qbe_needs_untyped_result_norm(g, so, oin)
+        None => qbe_ty_has_packed_result(g, oin)
+      }
+      if !need_in {
+        if !dec_old && qbe_is_obj_ty(g, ty) {
+          qbe_rc_inc(g, reg, ty)
+        }
+        return reg
+      }
+      if qbe_is_niche_opt_inner(g, oin) {
+        let slot = qbe_alloc_slot(g)
+        let l_some = qbe_lbl(g, "opt_rn_some")
+        let l_none = qbe_lbl(g, "opt_rn_none")
+        let l_end = qbe_lbl(g, "opt_rn_end")
+        qbe_emit_jnz_l(g, reg, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let np = qbe_normalize_untyped_result_in_val(g, reg, src_oin_opt, oin, dec_old)
+        qbe_emit(g, "storel " + np + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        qbe_emit(g, "storel 0, " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        r
+      } else if qbe_is_packed_opt_inner(g, oin) {
+        reg
+      } else {
+        let slot = qbe_alloc_slot(g)
+        let tag = qbe_tmp(g)
+        let l_some = qbe_lbl(g, "opt_rn_bsome")
+        let l_none = qbe_lbl(g, "opt_rn_bnone")
+        let l_end = qbe_lbl(g, "opt_rn_bend")
+        qbe_emit(g, tag + " =l loadl " + reg)
+        qbe_emit_jnz_l(g, tag, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let p1 = qbe_tmp(g)
+        let pay = qbe_tmp(g)
+        qbe_emit(g, p1 + " =l add " + reg + ", 8")
+        qbe_emit(g, pay + " =l loadl " + p1)
+        let np = qbe_normalize_untyped_result_in_val(g, pay, src_oin_opt, oin, false)
+        let nbox = qbe_emit_some(g, qbe_as_l(g, qval(np, oin)), oin)
+        if dec_old {
+          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+        }
+        qbe_emit(g, "storel " + nbox + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        if !dec_old {
+          qbe_rc_inc(g, reg, ty)
+        }
+        qbe_emit(g, "storel " + reg + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        r
+      }
+    }
     TResult(ok_ty, err_ty) =>
       if qbe_is_packed_result(g, ok_ty, err_ty) {
         qbe_unbox_untyped_result_to_packed(g, reg, ok_ty, err_ty, dec_old)
@@ -4895,53 +5048,316 @@ fn qbe_normalize_untyped_none(g : QbeGen, reg : String) -> String {
 }
 
 ///|
-fn qbe_normalize_untyped_none_in_val(g : QbeGen, reg : String, ty : Ty) -> String {
+fn qbe_normalize_untyped_none_in_val(
+  g : QbeGen,
+  reg : String,
+  src_ty_opt : Option[Ty],
+  raw_ty : Ty,
+  dec_old : Bool,
+) -> String {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
   match ty {
-    TOption(oin) =>
-      if qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin) {
-        qbe_normalize_untyped_none(g, reg)
-      } else {
-        reg
-      }
-    TTuple(elems) =>
-      if !qbe_ty_has_niche_option(g, ty) {
-        reg
-      } else {
-        let mut i = 0
-        while i < elems.length() {
-          if qbe_ty_has_niche_option(g, elems[i]) {
-            let p = if i == 0 {
-              reg
-            } else {
-              let tp = qbe_tmp(g)
-              qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
-              tp
-            }
-            let cur = qbe_tmp(g)
-            qbe_emit(g, cur + " =l loadl " + p)
-            let norm = qbe_normalize_untyped_none_in_val(g, cur, elems[i])
-            qbe_emit(g, "storel " + norm + ", " + p)
+    TOption(oin) => {
+      let src_oin_opt : Option[Ty] = match src_ty_opt {
+        Some(st) =>
+          match subst_ty(st, g.cur_type_subst) {
+            TOption(so) => Some(so)
+            _ => None
           }
-          i = i + 1
-        }
-        reg
+        None => None
       }
-    _ => reg
+      if qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin) {
+        let outer_need = match src_oin_opt {
+          Some(TError) => true
+          Some(_) => false
+          None => true
+        }
+        let inner_need = if qbe_is_niche_opt_inner(g, oin) {
+          match src_oin_opt {
+            Some(TError) => false
+            Some(so) => qbe_needs_untyped_option_norm(g, so, oin)
+            None => qbe_ty_has_niche_option(g, oin)
+          }
+        } else {
+          false
+        }
+        if !outer_need && !inner_need {
+          if !dec_old && qbe_is_obj_ty(g, ty) {
+            qbe_rc_inc(g, reg, ty)
+          }
+          return reg
+        }
+        let cur = if outer_need {
+          qbe_normalize_untyped_none(g, reg)
+        } else {
+          reg
+        }
+        if !inner_need {
+          if !dec_old && qbe_is_obj_ty(g, ty) {
+            qbe_rc_inc(g, cur, ty)
+          }
+          return cur
+        }
+        let slot = qbe_alloc_slot(g)
+        let l_some = qbe_lbl(g, "opt_nn_some")
+        let l_none = qbe_lbl(g, "opt_nn_none")
+        let l_end = qbe_lbl(g, "opt_nn_end")
+        qbe_emit_jnz_l(g, cur, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let np = qbe_normalize_untyped_none_in_val(g, cur, src_oin_opt, oin, dec_old)
+        qbe_emit(g, "storel " + np + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        qbe_emit(g, "storel 0, " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        r
+      } else {
+        let inner_need = match src_oin_opt {
+          Some(TError) => false
+          Some(so) => qbe_needs_untyped_option_norm(g, so, oin)
+          None => qbe_ty_has_niche_option(g, oin)
+        }
+        if !inner_need {
+          if !dec_old {
+            qbe_rc_inc(g, reg, ty)
+          }
+          return reg
+        }
+        let slot = qbe_alloc_slot(g)
+        let tag = qbe_tmp(g)
+        let l_some = qbe_lbl(g, "opt_nn_bsome")
+        let l_none = qbe_lbl(g, "opt_nn_bnone")
+        let l_end = qbe_lbl(g, "opt_nn_bend")
+        qbe_emit(g, tag + " =l loadl " + reg)
+        qbe_emit_jnz_l(g, tag, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let p1 = qbe_tmp(g)
+        let pay = qbe_tmp(g)
+        qbe_emit(g, p1 + " =l add " + reg + ", 8")
+        qbe_emit(g, pay + " =l loadl " + p1)
+        let np = qbe_normalize_untyped_none_in_val(g, pay, src_oin_opt, oin, false)
+        let nbox = qbe_emit_some(g, qbe_as_l(g, qval(np, oin)), oin)
+        if dec_old {
+          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+        }
+        qbe_emit(g, "storel " + nbox + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        if !dec_old {
+          qbe_rc_inc(g, reg, ty)
+        }
+        qbe_emit(g, "storel " + reg + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        r
+      }
+    }
+    TResult(ok_ty, err_ty) =>
+      if qbe_is_packed_result(g, ok_ty, err_ty) {
+        reg
+      } else {
+        let (src_ok_opt, src_err_opt) : (Option[Ty], Option[Ty]) = match src_ty_opt {
+          Some(st) =>
+            match subst_ty(st, g.cur_type_subst) {
+              TResult(so, se) => (Some(so), Some(se))
+              _ => (None, None)
+            }
+          None => (None, None)
+        }
+        let need_ok = match src_ok_opt {
+          Some(so) => qbe_needs_untyped_option_norm(g, so, ok_ty)
+          None => qbe_ty_has_niche_option(g, ok_ty)
+        }
+        let need_err = match src_err_opt {
+          Some(se) => qbe_needs_untyped_option_norm(g, se, err_ty)
+          None => qbe_ty_has_niche_option(g, err_ty)
+        }
+        if !need_ok && !need_err {
+          if !dec_old {
+            qbe_rc_inc(g, reg, ty)
+          }
+          return reg
+        }
+        let slot = qbe_alloc_slot(g)
+        let tag = qbe_tmp(g)
+        let is_ok = qbe_tmp(g)
+        let l_ok = qbe_lbl(g, "res_on_ok")
+        let l_err = qbe_lbl(g, "res_on_err")
+        let l_end = qbe_lbl(g, "res_on_end")
+        qbe_emit(g, tag + " =l loadl " + reg)
+        qbe_emit(g, is_ok + " =w ceql " + tag + ", 0")
+        qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
+        qbe_emit_lbl(g, l_ok)
+        if need_ok {
+          let p1 = qbe_tmp(g)
+          let pay = qbe_tmp(g)
+          qbe_emit(g, p1 + " =l add " + reg + ", 8")
+          qbe_emit(g, pay + " =l loadl " + p1)
+          let np = qbe_normalize_untyped_none_in_val(g, pay, src_ok_opt, ok_ty, false)
+          let nbox = qbe_emit_result(g, 0, qbe_as_l(g, qval(np, ok_ty)), ok_ty, err_ty)
+          if dec_old {
+            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+          }
+          qbe_emit(g, "storel " + nbox + ", " + slot)
+        } else {
+          if !dec_old {
+            qbe_rc_inc(g, reg, ty)
+          }
+          qbe_emit(g, "storel " + reg + ", " + slot)
+        }
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_err)
+        if need_err {
+          let p1 = qbe_tmp(g)
+          let pay = qbe_tmp(g)
+          qbe_emit(g, p1 + " =l add " + reg + ", 8")
+          qbe_emit(g, pay + " =l loadl " + p1)
+          let np = qbe_normalize_untyped_none_in_val(g, pay, src_err_opt, err_ty, false)
+          let nbox = qbe_emit_result(g, 1, qbe_as_l(g, qval(np, err_ty)), ok_ty, err_ty)
+          if dec_old {
+            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+          }
+          qbe_emit(g, "storel " + nbox + ", " + slot)
+        } else {
+          if !dec_old {
+            qbe_rc_inc(g, reg, ty)
+          }
+          qbe_emit(g, "storel " + reg + ", " + slot)
+        }
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        r
+      }
+    TTuple(elems) => {
+      let need_tup = match src_ty_opt {
+        Some(st) => qbe_needs_untyped_option_norm(g, st, ty)
+        None => qbe_ty_has_niche_option(g, ty)
+      }
+      if !need_tup {
+        if !dec_old {
+          qbe_rc_inc(g, reg, ty)
+        }
+        return reg
+      }
+      let src_elems_opt : Option[Array[Ty]] = match src_ty_opt {
+        Some(st) =>
+          match subst_ty(st, g.cur_type_subst) {
+            TTuple(se) => if se.length() == elems.length() { Some(se) } else { None }
+            _ => None
+          }
+        None => None
+      }
+      let obj_slots : Array[Int] = []
+      let tp_names : Array[String] = []
+      let tp_slots : Array[Array[Int]] = []
+      let vals : Array[String] = []
+      let mut i = 0
+      while i < elems.length() {
+        let ety = subst_ty(elems[i], g.cur_type_subst)
+        let p = if i == 0 {
+          reg
+        } else {
+          let tp = qbe_tmp(g)
+          qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
+          tp
+        }
+        let cur = qbe_tmp(g)
+        qbe_emit(g, cur + " =l loadl " + p)
+        let src_e_opt : Option[Ty] = match src_elems_opt {
+          Some(se) => Some(se[i])
+          None => None
+        }
+        let slot_need = match src_e_opt {
+          Some(se_i) => qbe_needs_untyped_option_norm(g, se_i, ety)
+          None => qbe_ty_has_niche_option(g, ety)
+        }
+        if slot_need {
+          vals.push(qbe_normalize_untyped_none_in_val(g, cur, src_e_opt, ety, false))
+        } else {
+          if qbe_is_obj_ty(g, ety) {
+            qbe_rc_inc(g, cur, ety)
+          } else {
+            match ety {
+              TParam(tn) => if qbe_tp_live(g, tn) { qbe_rc_inc(g, cur, ety) }
+              _ => ()
+            }
+          }
+          vals.push(cur)
+        }
+        if qbe_is_obj_ty(g, ety) {
+          obj_slots.push(i)
+        } else {
+          match ety {
+            TParam(tn) => if qbe_tp_live(g, tn) { qbe_add_tp_drop_slot(tp_names, tp_slots, tn, i) }
+            _ => ()
+          }
+        }
+        i = i + 1
+      }
+      let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
+      let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
+      let alloc_sz = sz + drop_arg.tail_words.length() * 8
+      let new_obj = qbe_tmp(g)
+      qbe_emit(
+        g,
+        new_obj +
+        " =l call $pion_alloc_uninit(w " +
+        alloc_sz.to_string() +
+        ", w " +
+        (4 + drop_arg.tag_flags).to_string() +
+        ", l " +
+        drop_arg.drop_val +
+        ")",
+      )
+      i = 0
+      while i < elems.length() {
+        let p = if i == 0 {
+          new_obj
+        } else {
+          let tp = qbe_tmp(g)
+          qbe_emit(g, tp + " =l add " + new_obj + ", " + (i * 8).to_string())
+          tp
+        }
+        qbe_emit(g, "storel " + vals[i] + ", " + p)
+        i = i + 1
+      }
+      qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
+      if dec_old {
+        qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+      }
+      new_obj
+    }
+    _ => {
+      if !dec_old && qbe_is_obj_ty(g, ty) {
+        qbe_rc_inc(g, reg, ty)
+      }
+      reg
+    }
   }
 }
 
 ///|
 fn qbe_coerce_val(g : QbeGen, v : QbeVal, target_ty : Ty) -> String {
   let mut cur_reg = v.reg
-  if qbe_ty_has_untyped_option(v.ty) && qbe_ty_has_niche_option(g, target_ty) {
-    cur_reg = qbe_normalize_untyped_none_in_val(g, cur_reg, target_ty)
+  let mut cur_ty = v.ty
+  if qbe_needs_untyped_option_norm(g, cur_ty, target_ty) {
+    let norm_ty = qbe_merge_opt_norm_ty(g, cur_ty, target_ty)
+    cur_reg = qbe_normalize_untyped_none_in_val(g, cur_reg, Some(cur_ty), norm_ty, true)
+    cur_ty = norm_ty
   }
-  if qbe_needs_untyped_result_norm(g, v.ty, target_ty) {
+  if qbe_needs_untyped_result_norm(g, cur_ty, target_ty) {
     return qbe_normalize_untyped_result_in_val(
       g,
       cur_reg,
-      Some(v.ty),
-      qbe_merge_norm_ty(g, v.ty, target_ty),
+      Some(cur_ty),
+      qbe_merge_norm_ty(g, cur_ty, target_ty),
       true,
     )
   }
@@ -11234,20 +11650,40 @@ fn qbe_emit_arg_maybe_borrow_ext(
     can_borrow,
     can_borrow_arr_field,
   )
-  if !g.block_term && av.borrowed && qbe_ty_has_untyped_result(av.qv.ty) {
+  if !g.block_term && av.borrowed &&
+    (qbe_ty_has_untyped_option(av.qv.ty) || qbe_ty_has_untyped_result(av.qv.ty)) {
     match expected {
       Some(raw_exp) => {
         let exp_ty = subst_ty(raw_exp, g.cur_type_subst)
-        if qbe_needs_untyped_result_norm(g, av.qv.ty, exp_ty) {
-          let norm_ty = qbe_merge_norm_ty(g, av.qv.ty, exp_ty)
-          let nr = qbe_normalize_untyped_result_in_val(
+        let mut cur_reg = av.qv.reg
+        let mut cur_ty = av.qv.ty
+        let mut cur_borrowed = true
+        if qbe_needs_untyped_option_norm(g, cur_ty, exp_ty) {
+          let norm_ty = qbe_merge_opt_norm_ty(g, cur_ty, exp_ty)
+          cur_reg = qbe_normalize_untyped_none_in_val(
             g,
-            av.qv.reg,
-            Some(av.qv.ty),
+            cur_reg,
+            Some(cur_ty),
             norm_ty,
             false,
           )
-          return QbeArgVal::{ qv: qval(nr, norm_ty), borrowed: false }
+          cur_ty = norm_ty
+          cur_borrowed = false
+        }
+        if qbe_needs_untyped_result_norm(g, cur_ty, exp_ty) {
+          let norm_ty = qbe_merge_norm_ty(g, cur_ty, exp_ty)
+          cur_reg = qbe_normalize_untyped_result_in_val(
+            g,
+            cur_reg,
+            Some(cur_ty),
+            norm_ty,
+            !cur_borrowed,
+          )
+          cur_ty = norm_ty
+          cur_borrowed = false
+        }
+        if !cur_borrowed {
+          return QbeArgVal::{ qv: qval(cur_reg, cur_ty), borrowed: false }
         }
       }
       None => ()
@@ -29254,7 +29690,7 @@ fn qbe_try_emit_scalar_opt_res_nested_match(
     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
     r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
     if saw_untyped_none {
-      r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+      r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
     }
     Some(qval(r, final_ty))
   }
@@ -29444,7 +29880,7 @@ fn qbe_try_emit_scalar_opt_res_match(
     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
     r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
     if saw_untyped_none {
-      r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+      r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
     }
     Some(qval(r, final_ty))
   }
@@ -38971,7 +39407,7 @@ fn qbe_emit_int_dispatch(
       let mut r = qbe_load_local_slot(g, res_slot, final_ty)
       r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
       if saw_untyped_none {
-        r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+        r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
       }
       qval(r, final_ty)
     }
@@ -41383,13 +41819,14 @@ fn qbe_emit_closure_obj(
     } else {
       let mut ret_reg = bres.reg
       let mut ret_ty_eff = bres.ty
-      if qbe_ty_has_untyped_option(ret_ty_eff) && qbe_ty_has_niche_option(g, actual_ret) {
-        ret_reg = qbe_normalize_untyped_none_in_val(g, ret_reg, actual_ret)
-        ret_ty_eff = actual_ret
+      if qbe_needs_untyped_option_norm(g, ret_ty_eff, actual_ret) {
+        let norm_ty = qbe_merge_opt_norm_ty(g, ret_ty_eff, actual_ret)
+        ret_reg = qbe_normalize_untyped_none_in_val(g, ret_reg, Some(ret_ty_eff), norm_ty, true)
+        ret_ty_eff = norm_ty
       }
-      if qbe_needs_untyped_result_norm(g, bres.ty, actual_ret) {
-        let norm_ty = qbe_merge_norm_ty(g, bres.ty, actual_ret)
-        ret_reg = qbe_normalize_untyped_result_in_val(g, ret_reg, Some(bres.ty), norm_ty, true)
+      if qbe_needs_untyped_result_norm(g, ret_ty_eff, actual_ret) {
+        let norm_ty = qbe_merge_norm_ty(g, ret_ty_eff, actual_ret)
+        ret_reg = qbe_normalize_untyped_result_in_val(g, ret_reg, Some(ret_ty_eff), norm_ty, true)
         ret_ty_eff = norm_ty
       }
       let ret_v = qval(ret_reg, ret_ty_eff)
@@ -48980,8 +49417,8 @@ fn qbe_emit_cond_branch_leaf(
             }
           }
           _ => {
-            let cmp_ty = if qbe_ty_has_error(lv.ty) && !qbe_ty_has_error(rv.ty) {
-              rv.ty
+            let cmp_ty = if qbe_ty_has_error(lv.ty) || qbe_ty_has_error(rv.ty) {
+              ty_prefer_concrete(lv.ty, rv.ty)
             } else {
               lv.ty
             }
@@ -48991,21 +49428,27 @@ fn qbe_emit_cond_branch_leaf(
             let mut r_dec_ty = rv.ty
             let mut l_dec_needed = !la.borrowed
             let mut r_dec_needed = !ra.borrowed
-            if qbe_ty_has_untyped_option(lv.ty) && qbe_ty_has_niche_option(g, cmp_ty) {
-              lreg = qbe_normalize_untyped_none_in_val(g, lreg, cmp_ty)
-            }
-            if qbe_ty_has_untyped_option(rv.ty) && qbe_ty_has_niche_option(g, cmp_ty) {
-              rreg = qbe_normalize_untyped_none_in_val(g, rreg, cmp_ty)
-            }
-            if qbe_needs_untyped_result_norm(g, lv.ty, cmp_ty) {
-              let norm_ty = qbe_merge_norm_ty(g, lv.ty, cmp_ty)
-              lreg = qbe_normalize_untyped_result_in_val(g, lreg, Some(lv.ty), norm_ty, l_dec_needed)
+            if qbe_needs_untyped_option_norm(g, l_dec_ty, cmp_ty) {
+              let norm_ty = qbe_merge_opt_norm_ty(g, l_dec_ty, cmp_ty)
+              lreg = qbe_normalize_untyped_none_in_val(g, lreg, Some(l_dec_ty), norm_ty, l_dec_needed)
               l_dec_ty = norm_ty
               l_dec_needed = qbe_is_obj_ty(g, norm_ty)
             }
-            if qbe_needs_untyped_result_norm(g, rv.ty, cmp_ty) {
-              let norm_ty = qbe_merge_norm_ty(g, rv.ty, cmp_ty)
-              rreg = qbe_normalize_untyped_result_in_val(g, rreg, Some(rv.ty), norm_ty, r_dec_needed)
+            if qbe_needs_untyped_option_norm(g, r_dec_ty, cmp_ty) {
+              let norm_ty = qbe_merge_opt_norm_ty(g, r_dec_ty, cmp_ty)
+              rreg = qbe_normalize_untyped_none_in_val(g, rreg, Some(r_dec_ty), norm_ty, r_dec_needed)
+              r_dec_ty = norm_ty
+              r_dec_needed = qbe_is_obj_ty(g, norm_ty)
+            }
+            if qbe_needs_untyped_result_norm(g, l_dec_ty, cmp_ty) {
+              let norm_ty = qbe_merge_norm_ty(g, l_dec_ty, cmp_ty)
+              lreg = qbe_normalize_untyped_result_in_val(g, lreg, Some(l_dec_ty), norm_ty, l_dec_needed)
+              l_dec_ty = norm_ty
+              l_dec_needed = qbe_is_obj_ty(g, norm_ty)
+            }
+            if qbe_needs_untyped_result_norm(g, r_dec_ty, cmp_ty) {
+              let norm_ty = qbe_merge_norm_ty(g, r_dec_ty, cmp_ty)
+              rreg = qbe_normalize_untyped_result_in_val(g, rreg, Some(r_dec_ty), norm_ty, r_dec_needed)
               r_dec_ty = norm_ty
               r_dec_needed = qbe_is_obj_ty(g, norm_ty)
             }
@@ -50658,7 +51101,7 @@ fn qbe_try_emit_map_get_match(
         let mut r = qbe_load_local_slot(g, res_slot, final_ty)
         r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
         if saw_untyped_none {
-          r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+          r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
         }
         Some(qval(r, final_ty))
       }
@@ -52343,8 +52786,8 @@ fn qbe_emit_binary_combine(
       }
     }
     _ => {
-      let cmp_ty = if qbe_ty_has_error(lv.ty) && !qbe_ty_has_error(rv.ty) {
-        rv.ty
+      let cmp_ty = if qbe_ty_has_error(lv.ty) || qbe_ty_has_error(rv.ty) {
+        ty_prefer_concrete(lv.ty, rv.ty)
       } else {
         lv.ty
       }
@@ -52354,21 +52797,27 @@ fn qbe_emit_binary_combine(
       let mut r_dec_ty = rv.ty
       let mut l_dec_needed = !la.borrowed
       let mut r_dec_needed = !ra.borrowed
-      if qbe_ty_has_untyped_option(lv.ty) && qbe_ty_has_niche_option(g, cmp_ty) {
-        lreg = qbe_normalize_untyped_none_in_val(g, lreg, cmp_ty)
-      }
-      if qbe_ty_has_untyped_option(rv.ty) && qbe_ty_has_niche_option(g, cmp_ty) {
-        rreg = qbe_normalize_untyped_none_in_val(g, rreg, cmp_ty)
-      }
-      if qbe_needs_untyped_result_norm(g, lv.ty, cmp_ty) {
-        let norm_ty = qbe_merge_norm_ty(g, lv.ty, cmp_ty)
-        lreg = qbe_normalize_untyped_result_in_val(g, lreg, Some(lv.ty), norm_ty, l_dec_needed)
+      if qbe_needs_untyped_option_norm(g, l_dec_ty, cmp_ty) {
+        let norm_ty = qbe_merge_opt_norm_ty(g, l_dec_ty, cmp_ty)
+        lreg = qbe_normalize_untyped_none_in_val(g, lreg, Some(l_dec_ty), norm_ty, l_dec_needed)
         l_dec_ty = norm_ty
         l_dec_needed = qbe_is_obj_ty(g, norm_ty)
       }
-      if qbe_needs_untyped_result_norm(g, rv.ty, cmp_ty) {
-        let norm_ty = qbe_merge_norm_ty(g, rv.ty, cmp_ty)
-        rreg = qbe_normalize_untyped_result_in_val(g, rreg, Some(rv.ty), norm_ty, r_dec_needed)
+      if qbe_needs_untyped_option_norm(g, r_dec_ty, cmp_ty) {
+        let norm_ty = qbe_merge_opt_norm_ty(g, r_dec_ty, cmp_ty)
+        rreg = qbe_normalize_untyped_none_in_val(g, rreg, Some(r_dec_ty), norm_ty, r_dec_needed)
+        r_dec_ty = norm_ty
+        r_dec_needed = qbe_is_obj_ty(g, norm_ty)
+      }
+      if qbe_needs_untyped_result_norm(g, l_dec_ty, cmp_ty) {
+        let norm_ty = qbe_merge_norm_ty(g, l_dec_ty, cmp_ty)
+        lreg = qbe_normalize_untyped_result_in_val(g, lreg, Some(l_dec_ty), norm_ty, l_dec_needed)
+        l_dec_ty = norm_ty
+        l_dec_needed = qbe_is_obj_ty(g, norm_ty)
+      }
+      if qbe_needs_untyped_result_norm(g, r_dec_ty, cmp_ty) {
+        let norm_ty = qbe_merge_norm_ty(g, r_dec_ty, cmp_ty)
+        rreg = qbe_normalize_untyped_result_in_val(g, rreg, Some(r_dec_ty), norm_ty, r_dec_needed)
         r_dec_ty = norm_ty
         r_dec_needed = qbe_is_obj_ty(g, norm_ty)
       }
@@ -53286,8 +53735,8 @@ fn qbe_can_const_slot_item(g : QbeGen, expr : Expr, ty : Ty) -> Bool {
         EUnit(_) => true
         _ => false
       }
-    TOption(_) =>
-      if qbe_ty_has_niche_option(g, ty) {
+    TOption(oin) =>
+      if qbe_is_niche_opt_inner(g, oin) || qbe_is_packed_opt_inner(g, oin) {
         match expr {
           EIdent(idn, _) => qbe_ident_is_option_none(g, idn)
           EPath(q, mem, _) => q == "Option" && mem == "None"
@@ -54039,14 +54488,23 @@ fn qbe_emit_expr_mode(
         }
       }
     Some(raw_exp) =>
-      if !g.block_term && qbe_ty_has_untyped_result(res.ty) {
+      if !g.block_term &&
+        (qbe_ty_has_untyped_option(res.ty) || qbe_ty_has_untyped_result(res.ty)) {
         let exp_ty = subst_ty(raw_exp, g.cur_type_subst)
-        if qbe_needs_untyped_result_norm(g, res.ty, exp_ty) {
-          let norm_ty = qbe_merge_norm_ty(g, res.ty, exp_ty)
-          qval(
-            qbe_normalize_untyped_result_in_val(g, res.reg, Some(res.ty), norm_ty, true),
-            norm_ty,
-          )
+        let mut cur_reg = res.reg
+        let mut cur_ty = res.ty
+        if qbe_needs_untyped_option_norm(g, cur_ty, exp_ty) {
+          let norm_ty = qbe_merge_opt_norm_ty(g, cur_ty, exp_ty)
+          cur_reg = qbe_normalize_untyped_none_in_val(g, cur_reg, Some(cur_ty), norm_ty, true)
+          cur_ty = norm_ty
+        }
+        if qbe_needs_untyped_result_norm(g, cur_ty, exp_ty) {
+          let norm_ty = qbe_merge_norm_ty(g, cur_ty, exp_ty)
+          cur_reg = qbe_normalize_untyped_result_in_val(g, cur_reg, Some(cur_ty), norm_ty, true)
+          cur_ty = norm_ty
+        }
+        if cur_reg != res.reg {
+          qval(cur_reg, cur_ty)
         } else {
           res
         }
@@ -55486,11 +55944,11 @@ fn qbe_emit_expr_inner(
             } else {
               let mut ll = qbe_as_l(g, lv)
               let mut rl = qbe_as_l(g, rv)
-              if qbe_ty_has_untyped_option(lv.ty) && qbe_ty_has_niche_option(g, rty) {
-                ll = qbe_normalize_untyped_none_in_val(g, ll, rty)
+              if qbe_is_unboxed_opt_ty(g, rty) && qbe_needs_untyped_option_norm(g, lv.ty, rty) {
+                ll = qbe_normalize_untyped_none(g, ll)
               }
-              if qbe_ty_has_untyped_option(rv.ty) && qbe_ty_has_niche_option(g, rty) {
-                rl = qbe_normalize_untyped_none_in_val(g, rl, rty)
+              if qbe_is_unboxed_opt_ty(g, rty) && qbe_needs_untyped_option_norm(g, rv.ty, rty) {
+                rl = qbe_normalize_untyped_none(g, rl)
               }
               if qbe_is_packed_result_ty(g, rty) && qbe_needs_untyped_result_norm(g, lv.ty, rty) {
                 ll = qbe_normalize_untyped_result_in_val(g, ll, Some(lv.ty), rty, false)
@@ -56995,7 +57453,9 @@ fn qbe_emit_expr_inner(
               } else {
                 qbe_emit(g, "storel " + el + ", " + ep)
               }
-              if !elem_is_owned && !qbe_needs_untyped_result_norm(g, elem_tys[i], elem_ty) {
+              if !elem_is_owned &&
+                !qbe_needs_untyped_option_norm(g, elem_tys[i], elem_ty) &&
+                !qbe_needs_untyped_result_norm(g, elem_tys[i], elem_ty) {
                 qbe_rc_dec(g, elem_vals[i], elem_tys[i])
               }
               i = i + 1
@@ -58192,7 +58652,7 @@ fn qbe_emit_expr_inner(
             let mut r = qbe_load_local_slot(g, res_slot, out_ty)
             r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, out_ty)
             if saw_untyped_none {
-              r = qbe_normalize_untyped_none_in_val(g, r, out_ty)
+              r = qbe_normalize_untyped_none_in_val(g, r, None, out_ty, true)
             }
             qval(r, out_ty)
           }
@@ -58536,7 +58996,7 @@ fn qbe_emit_expr_inner(
               let mut r = qbe_load_local_slot(g, res_slot, final_ty)
               r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
               if saw_untyped_none {
-                r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+                r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
               }
               return qval(r, final_ty)
             }
@@ -59191,7 +59651,7 @@ fn qbe_emit_expr_inner(
                     let mut r = qbe_load_local_slot(g, res_slot, final_ty)
                     r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
                     if saw_untyped_none {
-                      r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+                      r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
                     }
                     return qval(r, final_ty)
                   }
@@ -59349,7 +59809,7 @@ fn qbe_emit_expr_inner(
         let mut r = qbe_load_local_slot(g, res_slot, final_ty)
         r = qbe_emit_cond_normalize_untyped_res(g, r, untyped_res_flag, final_ty)
         if saw_untyped_none {
-          r = qbe_normalize_untyped_none_in_val(g, r, final_ty)
+          r = qbe_normalize_untyped_none_in_val(g, r, None, final_ty, true)
         }
         qval(r, final_ty)
       }

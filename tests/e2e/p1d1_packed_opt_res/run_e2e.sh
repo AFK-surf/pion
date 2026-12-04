@@ -111,6 +111,86 @@ fn must(ok : Bool, msg : String) -> Unit {
   if !ok { panic("FAIL: " + msg) }
 }
 
+fn clo_nested_none_int() -> Option[(Int, Option[Int])] {
+  let g = fn(x : Int) { Some((x, None)) }
+  g(1)
+}
+
+fn clo_nested_none_str() -> Option[(Int, Option[String])] {
+  let g = fn(x : Int) { Some((x, None)) }
+  g(2)
+}
+
+fn clo_nested_none_boxed_i64() -> Option[(Int, Option[Int64])] {
+  let g = fn(x : Int) { Some((x, None)) }
+  g(3)
+}
+
+fn clo_some_none_int() -> Option[Option[Int]] {
+  let g = fn() { Some(None) }
+  g()
+}
+
+fn clo_some_none_str() -> Option[Option[String]] {
+  let g = fn() { Some(None) }
+  g()
+}
+
+fn clo_deep3_none(b : Bool) -> Option[Option[(Int, Option[Int])]] {
+  let g = fn(x : Int) {
+    if b {
+      Some(Some((x, None)))
+    } else {
+      Some(None)
+    }
+  }
+  g(9)
+}
+
+fn clo_res_ok_none() -> Result[Option[Int], String] {
+  let g = fn() { Ok(None) }
+  g()
+}
+
+fn clo_res_err_none() -> Result[Int, Option[Int]] {
+  let g = fn() { Err(None) }
+  g()
+}
+
+fn clo_res_tuple_both(ok : Bool) -> Result[(Int, Option[Int]), Option[String]] {
+  let g = fn(x : Int) {
+    if ok {
+      Ok((x, None))
+    } else {
+      Err(None)
+    }
+  }
+  g(4)
+}
+
+fn clo_opt_res_packed(ok : Bool) -> Option[Result[Int, CryptoErr]] {
+  let g = fn(x : Int) {
+    if ok {
+      Some(Ok(x))
+    } else {
+      Some(Err(CryptoErr::BadTag))
+    }
+  }
+  g(42)
+}
+
+fn clo_opt_tup_res() -> Option[(Int, Result[Int, CryptoErr])] {
+  let g = fn(x : Int) { Some((x, Ok(x * 2))) }
+  g(21)
+}
+
+fn clo_both_res_and_opt() -> (Result[Int, CryptoErr], Option[Int]) {
+  let g = fn(x : Int) { (Ok(x), None) }
+  g(7)
+}
+
+let BOXED_OPT_NONE_ARR : Array[Option[Option[Int]]] = [None, None]
+
 pub fn main(w : World) -> Int {
   must(make_opt_int(-1) == Some(-1), "opt int -1")
   must(make_opt_int(-2147483648) == Some(-2147483648), "opt int min")
@@ -329,6 +409,149 @@ pub fn main(w : World) -> Int {
   let unann_arr = [ur1, Err(CryptoErr::BadTag)]
   sink_check(unann_arr[0], 1, "unann arr[0]")
   sink_check(unann_arr[1], -300, "unann arr[1]")
+
+  // Nested untyped `None` (and nested untyped `Result` inside `Option`) across
+  // unannotated closures, boxed/niche/packed outer+inner combinations, Result/Tuple,
+  // borrowed args, container/concurrency sinks, if/match merges, ==, and const arrays.
+  match clo_nested_none_int() {
+    Some((a, b)) => must(a == 1 && b.is_none(), "clo nested Some((x, None)) packed Int")
+    None => must(false, "clo nested Some((x, None)) was None")
+  }
+  match clo_nested_none_str() {
+    Some((a, b)) => must(a == 2 && b.is_none(), "clo nested Some((x, None)) niche String")
+    None => must(false, "clo nested niche String was None")
+  }
+  match clo_nested_none_boxed_i64() {
+    Some((a, b)) => must(a == 3 && b.is_none(), "clo nested Some((x, None)) boxed Int64")
+    None => must(false, "clo nested boxed Int64 was None")
+  }
+  match clo_some_none_int() {
+    Some(inner) => must(inner.is_none(), "clo Some(None) -> Option[Option[Int]]")
+    None => must(false, "clo Some(None) int was None")
+  }
+  match clo_some_none_str() {
+    Some(inner) => must(inner.is_none(), "clo Some(None) -> Option[Option[String]]")
+    None => must(false, "clo Some(None) str was None")
+  }
+  match clo_deep3_none(true) {
+    Some(Some((x, o))) => must(x == 9 && o.is_none(), "clo deep3 Some(Some((x, None)))")
+    _ => must(false, "clo deep3 true mismatch")
+  }
+  match clo_deep3_none(false) {
+    Some(None) => ()
+    _ => must(false, "clo deep3 false mismatch")
+  }
+  match clo_res_ok_none() {
+    Ok(o) => must(o.is_none(), "clo Ok(None) -> Result[Option[Int], String]")
+    Err(_) => must(false, "clo Ok(None) was Err")
+  }
+  match clo_res_err_none() {
+    Err(o) => must(o.is_none(), "clo Err(None) -> Result[Int, Option[Int]]")
+    Ok(_) => must(false, "clo Err(None) was Ok")
+  }
+  match clo_res_tuple_both(true) {
+    Ok((x, o)) => must(x == 4 && o.is_none(), "clo Result[(Int, Option[Int]), _] Ok")
+    Err(_) => must(false, "clo Result tuple Ok was Err")
+  }
+  match clo_res_tuple_both(false) {
+    Err(o) => must(o.is_none(), "clo Result[_, Option[String]] Err")
+    Ok(_) => must(false, "clo Result tuple Err was Ok")
+  }
+  match clo_opt_res_packed(true) {
+    Some(Ok(v)) => must(v == 42, "clo Some(Ok(x)) -> Option[Result[Int, CryptoErr]]")
+    _ => must(false, "clo Some(Ok(x)) mismatch")
+  }
+  match clo_opt_res_packed(false) {
+    Some(Err(CryptoErr::BadTag)) => ()
+    _ => must(false, "clo Some(Err) mismatch")
+  }
+  match clo_opt_tup_res() {
+    Some((x, Ok(y))) => must(x == 21 && y == 42, "clo Some((x, Ok(y)))")
+    _ => must(false, "clo Some((x, Ok(y))) mismatch")
+  }
+  match clo_both_res_and_opt() {
+    (Ok(n), None) => must(n == 7, "clo (Ok(x), None)")
+    _ => must(false, "clo (Ok(x), None) mismatch")
+  }
+  // Dual packed+boxed coercion from the same unannotated closure
+  let mk_ut = fn(x : Int) { (x, None) }
+  let ut_int : (Int, Option[Int]) = mk_ut(5)
+  let ut_i64 : (Int, Option[Int64]) = mk_ut(5)
+  must(ut_int.0 == 5 && ut_int.1.is_none(), "dual closure tuple Option[Int]")
+  must(ut_i64.0 == 5 && ut_i64.1.is_none(), "dual closure tuple Option[Int64]")
+  // Borrowed nested untyped None flowing into sinks + reused
+  let opt_sink_check = fn(v : Option[(Int, Option[Int])], want : Int, tag : String) -> Unit {
+    match v {
+      Some((k, None)) => must(k == want, "opt sink " + tag)
+      _ => must(false, "opt sink bad " + tag)
+    }
+  }
+  let mk_uo = fn(x : Int) { Some((x, None)) }
+  let uo6 = mk_uo(6)
+  opt_sink_check(uo6, 6, "direct borrow 1")
+  opt_sink_check(uo6, 6, "direct borrow 2")
+  let oa : Array[Option[(Int, Option[Int])]] = []
+  oa.push(uo6)
+  opt_sink_check(oa[0], 6, "Array::push")
+  must(oa.contains(uo6), "Array::contains nested None")
+  let om : Map[String, Option[(Int, Option[Int])]] = Map([])
+  om.set("k", uo6)
+  opt_sink_check(om.get("k").unwrap_or(None), 6, "Map::set")
+  let och : Channel[Option[(Int, Option[Int])]] = Channel::new(2)
+  let _ = och.send(uo6)
+  opt_sink_check(och.recv().unwrap_or(None), 6, "Channel::send")
+  let omx : Mutex[Option[(Int, Option[Int])]] = Mutex::new(uo6)
+  let omv = omx.lock()
+  omx.unlock()
+  opt_sink_check(omv, 6, "Mutex::new")
+  // Borrowed combined (Result, Option)
+  let mk_uboth = fn(x : Int) { (Ok(x), None) }
+  let ub8 = mk_uboth(8)
+  let both_check = fn(v : (Result[Int, CryptoErr], Option[Int])) -> Int {
+    match v {
+      (Ok(n), None) => n
+      _ => -1
+    }
+  }
+  must(both_check(ub8) == 8 && both_check(ub8) == 8, "borrowed combined (Ok, None) reuse")
+  // if/match merges with String RC & combined Result+Option
+  let mut nk = 0
+  while nk < 2 {
+    let nm1 = if nk == 0 { Some((1, None)) } else { Some((2, Some(3))) }
+    match nm1 {
+      Some((a, None)) => must(nk == 0 && a == 1, "if merge nested None 0")
+      Some((a, Some(b))) => must(nk == 1 && a == 2 && b == 3, "if merge nested None 1")
+      None => must(false, "if merge nested None was None")
+    }
+    let nm2 = if nk == 0 { Some(("hi", None)) } else { Some(("lo", Some("world"))) }
+    match nm2 {
+      Some((s, None)) => must(nk == 0 && s == "hi", "if merge str nested None 0")
+      Some((s, Some(t))) => must(nk == 1 && s == "lo" && t == "world", "if merge str nested None 1")
+      None => must(false, "if merge str nested None was None")
+    }
+    let nm3 = if nk == 0 { (Ok(1), None) } else { (Err(CryptoErr::BadKey), Some(3)) }
+    match nm3 {
+      (Ok(a), None) => must(nk == 0 && a == 1, "if merge both 0")
+      (Err(CryptoErr::BadKey), Some(b)) => must(nk == 1 && b == 3, "if merge both 1")
+      _ => must(false, "if merge both bad")
+    }
+    nk = nk + 1
+  }
+  // Equality comparisons & unannotated array literal
+  let eq_b : Option[(Int, Option[Int])] = Some((6, None))
+  must(uo6 == eq_b && !(uo6 != eq_b), "eq borrowed nested None")
+  must(!((Some(1), None) == (None, Some(2))), "eq partial both-sides tuple None")
+  let unann_opt_arr = [Some((1, None)), Some((2, Some(3)))]
+  match unann_opt_arr[0] {
+    Some((a, o)) => must(a == 1 && o.is_none(), "unann opt arr[0]")
+    None => must(false, "unann opt arr[0] None")
+  }
+  match unann_opt_arr[1] {
+    Some((a, o)) => must(a == 2 && o == Some(3), "unann opt arr[1]")
+    None => must(false, "unann opt arr[1] None")
+  }
+  // Top-level const-like array of boxed outer Option[Option[Int]] = [None, None]
+  must(BOXED_OPT_NONE_ARR.length() == 2 && BOXED_OPT_NONE_ARR[0].is_none() && BOXED_OPT_NONE_ARR[1].is_none(), "boxed outer Option[Option[Int]] top-level array")
 
   io_println(w, "P1D1_OK acc=" + acc.to_string())
   0
