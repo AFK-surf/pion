@@ -115,22 +115,34 @@ for N in 1 3 5; do
   awk -v n="$N" '$1 ~ /^p120_dynpush/ && $4 == n {f = 1} END {exit !f}' "$TMP_DIR/frames.txt" \
     || fail "no p120_dynpush function with $N pushed GPRs"
 done
-NMUT=0
-mutants() { # $1 text, $2 suffix, $3 check_frames mode flag (or ""), then kinds
-  src=$1 sfx=$2 mode=$3
-  shift 3
-  for K in "$@"; do
-    python3 -E "$DIR/mutate.py" "$K" "$src" "$TMP_DIR/mut_$K$sfx.s" || fail "mutate.py $K$sfx"
-    # shellcheck disable=SC2086
-    if python3 -E "$DIR/check_frames.py" "$TMP_DIR/mut_$K$sfx.s" "$F/expect.txt" $mode > "$TMP_DIR/mut_$K$sfx.log"; then
-      fail "check_frames.py accepted mutant $K$sfx"
-    fi
-    grep -q '^FAIL: check_frames' "$TMP_DIR/mut_$K$sfx.log" || fail "mutant $K$sfx: no checker diagnostic"
-    NMUT=$((NMUT + 1))
-  done
-}
-mutants "$TMP_DIR/win.s" "" "" norestore nosave15 moved overlap badadd nodynreset misalign nosave
-mutants "$TMP_DIR/winseh.s" _seh --seh norestore nosave15 moved overlap badadd nodynreset nosehpush misalign sehlie nosave
+NMUT=$(python3 -E - "$DIR" "$TMP_DIR" "$F/expect.txt" <<'PYEOF'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import check_frames, mutate
+
+tmp_dir, expect_path = sys.argv[2], sys.argv[3]
+batches = [
+    (os.path.join(tmp_dir, "win.s"), "", [],
+     ["norestore", "nosave15", "moved", "overlap", "badadd", "nodynreset", "misalign", "nosave"]),
+    (os.path.join(tmp_dir, "winseh.s"), "_seh", ["--seh"],
+     ["norestore", "nosave15", "moved", "overlap", "badadd", "nodynreset", "nosehpush", "misalign", "sehlie", "nosave"]),
+]
+nmut = 0
+for src, sfx, mode_flags, kinds in batches:
+    for k in kinds:
+        dst = os.path.join(tmp_dir, f"mut_{k}{sfx}.s")
+        mutate.mutate_file(k, src, dst)
+        try:
+            check_frames.run_args([dst, expect_path] + mode_flags)
+        except check_frames.CheckError as e:
+            if not str(e).startswith("FAIL: check_frames"):
+                sys.exit(f"FAIL: p120 mutant {k}{sfx}: no checker diagnostic: {e}")
+            nmut += 1
+        else:
+            sys.exit(f"FAIL: p120 check_frames.py accepted mutant {k}{sfx}")
+print(nmut)
+PYEOF
+) || fail "mutants batch"
 [ "$NMUT" -eq 18 ] || fail "$NMUT mutants, want 18"
 echo "p120 check_frames: default + --seh fixture OK, $NMUT mutants rejected"
 
@@ -504,21 +516,58 @@ else
   echo "p120 prealloc_adv: 15 adversarial Win64 functions OK (frames + asm layout; native PE execution skipped on $HOST_S/$HOST_M)"
 fi
 
-# 3. Real programs and the other backends.
-for B in nbody spectralnorm mandelbrot_mt; do
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/$B.ssa" -o "$TMP_DIR/$B.bin" "$ROOT_DIR/benchmarks/pion/$B.pion"
-  "$QBE" -t amd64_win -o "$TMP_DIR/$B.win.s" "$TMP_DIR/$B.ssa"
-  python3 -E "$DIR/check_frames.py" "$TMP_DIR/$B.win.s" /dev/null
-done
-# The whole compiler (bootstrap seed SSA, ~2400 functions) as amd64_win.
-gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
-"$QBE" -t amd64_win -o "$TMP_DIR/seed.win.s" "$TMP_DIR/seed.ssa"
-python3 -E "$DIR/check_frames.py" "$TMP_DIR/seed.win.s" /dev/null
-"$QBE" --seh -t amd64_win -o "$TMP_DIR/seed.winseh.s" "$TMP_DIR/seed.ssa"
-python3 -E "$DIR/check_frames.py" "$TMP_DIR/seed.winseh.s" /dev/null --seh
-if [ -n "$CLANG_BIN" ]; then
-  "$CLANG_BIN" -target x86_64-pc-windows-msvc -c "$TMP_DIR/seed.winseh.s" -o "$TMP_DIR/seed.winseh.obj" || fail "clang assemble seed.winseh.s"
-fi
+# 3. Real programs and the other backends (bounded parallel fan-out).
+python3 -E - "$PIONC" "$QBE" "$DIR" "$ROOT_DIR" "$TMP_DIR" "$CLANG_BIN" <<'PYEOF' || fail "benchmarks + seed amd64_win checks"
+import gzip, os, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+pionc, qbe, p120_dir, root_dir, tmp_dir, clang_bin = sys.argv[1:7]
+sys.path.insert(0, p120_dir)
+import check_frames
+
+def run_cmd(cmd, label):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(f"FAIL: p120 {label}:\n{r.stdout}\n{r.stderr}\n")
+        raise SystemExit(1)
+
+def run_bench(name):
+    ssa = os.path.join(tmp_dir, f"{name}.ssa")
+    out_bin = os.path.join(tmp_dir, f"{name}.bin")
+    win_s = os.path.join(tmp_dir, f"{name}.win.s")
+    src = os.path.join(root_dir, "benchmarks", "pion", f"{name}.pion")
+    run_cmd([pionc, "build", "--release", "--emit-ssa", ssa, "-o", out_bin, src], f"build {name}")
+    run_cmd([qbe, "-t", "amd64_win", "-o", win_s, ssa], f"qbe {name}")
+    return win_s
+
+seed_ssa = os.path.join(tmp_dir, "seed.ssa")
+seed_win_s = os.path.join(tmp_dir, "seed.win.s")
+seed_winseh_s = os.path.join(tmp_dir, "seed.winseh.s")
+seed_winseh_obj = os.path.join(tmp_dir, "seed.winseh.obj")
+with gzip.open(os.path.join(root_dir, "bootstrap", "pionc-seed.ssa.gz"), "rb") as fin, \
+        open(seed_ssa, "wb") as fout:
+    shutil.copyfileobj(fin, fout)
+
+jobs = min(os.cpu_count() or 1, 4)
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    f_seh = pool.submit(run_cmd, [qbe, "--seh", "-t", "amd64_win", "-o", seed_winseh_s, seed_ssa], "qbe --seh seed")
+    f_def = pool.submit(run_cmd, [qbe, "-t", "amd64_win", "-o", seed_win_s, seed_ssa], "qbe seed")
+    f_benches = [pool.submit(run_bench, b) for b in ("nbody", "spectralnorm", "mandelbrot_mt")]
+    bench_s = [f.result() for f in f_benches]
+    f_seh.result()
+    f_clang = pool.submit(
+        run_cmd,
+        [clang_bin, "-target", "x86_64-pc-windows-msvc", "-c", seed_winseh_s, "-o", seed_winseh_obj],
+        "clang assemble seed.winseh.s",
+    ) if clang_bin else None
+    for ws in bench_s:
+        check_frames.run_args([ws, os.devnull])
+    check_frames.run_args([seed_winseh_s, os.devnull, "--seh"])
+    f_def.result()
+    check_frames.run_args([seed_win_s, os.devnull])
+    if f_clang is not None:
+        f_clang.result()
+PYEOF
 # pionc passes --seh exactly for MSVC builds (PION_WIN_ABI=msvc)
 printf 'pub fn main(world : World) -> Int {\n  io_println(world, "seh")\n  0\n}\n' > "$TMP_DIR/seh_main.pion"
 PION_WIN_ABI=msvc "$PIONC" build --target amd64_win --emit-asm "$TMP_DIR/msvc.s" "$TMP_DIR/seh_main.pion"
