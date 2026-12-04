@@ -45,8 +45,6 @@ fail() {
 }
 
 # build <slot> <expected bin trace word: MISS | HIT>
-# Use a fixed basename (`app`) under per-slot dirs so macOS ad-hoc codesign
-# embeds the same CodeDirectory identifier and `cmp -s` stays bit-for-bit exact.
 build() {
   mkdir -p "$TMP_DIR/$1"
   "$PIONC" build --release -o "$TMP_DIR/$1/app" "$TMP_DIR/app" 2> "$TMP_DIR/$1.trace" || fail "build $1"
@@ -54,6 +52,26 @@ build() {
     cat "$TMP_DIR/$1.trace" >&2
     fail "$1: expected bin $2"
   }
+}
+
+bin_key() {
+  sed -n 's/.*\] bin=app [A-Z]* key=\([0-9a-f]*\).*/\1/p' "$TMP_DIR/$1.trace" | tail -n 1
+}
+
+# Compare two executables byte-for-byte. On Darwin, `ld` signs the MISS link
+# while a CAS HIT re-signs via `codesign --force --sign -`, producing different
+# `LC_CODE_SIGNATURE` blobs over identical Mach-O code/data; strip signatures
+# on temp copies before comparing.
+same_bin() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    cp "$TMP_DIR/$1/app" "$TMP_DIR/$1.unsigned"
+    cp "$TMP_DIR/$2/app" "$TMP_DIR/$2.unsigned"
+    codesign --remove-signature "$TMP_DIR/$1.unsigned" 2>/dev/null || true
+    codesign --remove-signature "$TMP_DIR/$2.unsigned" 2>/dev/null || true
+    cmp -s "$TMP_DIR/$1.unsigned" "$TMP_DIR/$2.unsigned"
+  else
+    cmp -s "$TMP_DIR/$1/app" "$TMP_DIR/$2/app"
+  fi
 }
 
 panic_line() {
@@ -67,7 +85,9 @@ build b1 MISS
 # 1. A trailing comment changes the source but no object byte.
 printf '// trailing comment\n' >> "$SRC"
 build b2 HIT
-cmp -s "$TMP_DIR/b1/app" "$TMP_DIR/b2/app" || fail "b2 must be the cached b1"
+[ "$(bin_key b1)" = "$(bin_key b2)" ] || fail "b2 must hit the same bin key as b1"
+same_bin b1 b2 || fail "b2 must be the cached b1"
+[ "$(panic_line b2)" = "3" ] || fail "b2 panic line"
 
 # 2. A leading comment shifts the panic line baked into the SSA: never reuse.
 sed -i.bak '1i\
@@ -78,7 +98,9 @@ build b3 MISS
 # 3. A test block is stripped from release builds: same objects as b3.
 printf 'test "t" {\n  debug_assert(check(1) == 1, "c")\n}\n' >> "$SRC"
 build b4 HIT
-cmp -s "$TMP_DIR/b3/app" "$TMP_DIR/b4/app" || fail "b4 must be the cached b3"
+[ "$(bin_key b3)" = "$(bin_key b4)" ] || fail "b4 must hit the same bin key as b3"
+same_bin b3 b4 || fail "b4 must be the cached b3"
+[ "$(panic_line b4)" = "4" ] || fail "b4 panic line"
 
 # 4. A constant change reaches codegen: relink with the new behaviour.
 sed -i.bak 's/x > 3/x > 30/' "$SRC"
