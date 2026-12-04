@@ -6795,20 +6795,20 @@ static void test_st_slab_parent_first_reuse(void) {
     a1->left = NULL; a1->right = NULL;
     a2->left = NULL; a2->right = NULL;
     a3->left = NULL; a3->right = NULL;
-#if !defined(__SANITIZE_ADDRESS__) && !defined(PION_PROF)
-#if defined(__has_feature)
-#if !__has_feature(address_sanitizer)
+#if defined(__SANITIZE_ADDRESS__)
+#define PION_TEST_HAS_ASAN 1
+#elif defined(__has_feature)
+#define PION_TEST_HAS_ASAN __has_feature(address_sanitizer)
+#else
+#define PION_TEST_HAS_ASAN 0
+#endif
+#if !PION_TEST_HAS_ASAN && !defined(PION_PROF)
     /* Push order in pion_destroy: parent first, then left, then right (top). */
     assert((void *)a1 == orig_right);
     assert((void *)a2 == orig_left);
     assert((void *)a3 == orig_parent);
 #endif
-#else
-    assert((void *)a1 == orig_right);
-    assert((void *)a2 == orig_left);
-    assert((void *)a3 == orig_parent);
-#endif
-#endif
+#undef PION_TEST_HAS_ASAN
     (void)orig_parent; (void)orig_left; (void)orig_right;
     pion_rc_dec(a1);
     pion_rc_dec(a2);
