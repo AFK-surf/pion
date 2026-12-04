@@ -310,11 +310,19 @@ PION
 for cmode in before_ack after_sig; do
   FCAS="$TMP_DIR/cas_fork_$cmode"
   FOUT="$TMP_DIR/out_fork_$cmode/app.bin"
+  FLOG="$TMP_DIR/fork_$cmode.log"
   mkdir -p "$TMP_DIR/out_fork_$cmode"
-  env PION_CACHE_DIR="$FCAS" PION_TEST_FORK_USIG_CRASH="$cmode" "$PIONC" build --jobs 8 -o "$FOUT" \
+  env PION_CACHE_DIR="$FCAS" PION_TRACE_CAS=1 PION_TEST_FORK_USIG_CRASH="$cmode" \
+    "$PIONC" build --jobs 8 -o "$FOUT" \
     "$F8/u1.pion" "$F8/u2.pion" "$F8/u3.pion" "$F8/u4.pion" \
     "$F8/u5.pion" "$F8/u6.pion" "$F8/u7.pion" "$F8/main.pion" \
-    || fail "fork crash $cmode build failed"
+    2>"$FLOG" || { cat "$FLOG" >&2; fail "fork crash $cmode build failed"; }
+  case "$(uname -s)" in
+    Linux|Darwin)
+      grep -q 'emit worker exited with status 72' "$FLOG" \
+        || { cat "$FLOG" >&2; fail "fork crash $cmode did not observe worker exit 72"; }
+      ;;
+  esac
   [ "$("$FOUT")" = "fork8=35" ] || fail "fork crash $cmode wrong output"
   n_sig=$(ls "$FCAS"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
   n_sigh=$(ls "$FCAS"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
@@ -325,8 +333,8 @@ for cmode in before_ack after_sig; do
     uk="usig:$(basename "$h" .sigh)"
     idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS/index.tsv" | tail -n 1)
     want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
-    [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] \
-      || fail "fork crash $cmode index.tsv size for $uk ($idx_sz) < disk ($want_sz)"
+    [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
+      || fail "fork crash $cmode index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
   done
 done
 echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
