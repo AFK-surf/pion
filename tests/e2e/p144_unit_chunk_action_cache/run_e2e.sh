@@ -145,7 +145,7 @@ REF3B="$(PION_CACHE_DIR="$TMP_DIR/cas_ref" ref_out)"
 [ "$OUT3B" != "$OUT3" ] || fail "early edit did not change the output"
 NEW3B=$(( $(nobj) - N3 ))
 echo "early edit: $OUT3B, $NEW3B new objects for a unit of $CHUNKS chunks"
-[ "$NEW3B" -ge 1 ] && [ "$NEW3B" -lt "$CHUNKS" ] || fail "early edit recompiled $NEW3B objects, expected 1..$((CHUNKS - 1))"
+[ "$NEW3B" -ge 1 ] && [ "$NEW3B" -le 2 ] || fail "early edit recompiled $NEW3B objects, expected 1..2"
 OUT3="$OUT3B"
 
 # 4a. A chunk object evicted behind the manifest's back is rebuilt.

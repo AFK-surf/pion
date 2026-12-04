@@ -407,14 +407,24 @@ with open(os.path.join(OUT, 'sparsecap.table'), 'wb') as f:
     f.write(cap_bytes)
 
 # ---------------------------------------------------------------- collide
+def qbe_fn_hash8(s):
+    h = 0xcbf29ce484222325
+    for b in s.encode('utf-8'):
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    h = ((h ^ ((h >> 33) & 0x7fffffff)) * 0xff51afd7ed558ccd) & 0xffffffffffffffff
+    h = (h ^ ((h >> 33) & 0x7fffffff)) & 0xffffffff
+    return '%08x' % h
+
 CA = int_values(1024, 4)
 CB = int_values(1100, 5)
-src = '''// User C exports take the names the first word tables would get.
-pub extern "C" fn answer() -> Int = "pion_i32_literal_0" {
+CA_SYM = 'pion_i32_literal_' + qbe_fn_hash8('ca|4|0|4|' + ', '.join('w %d' % v for v, _ in CA))
+CB_SYM = 'pion_i32_literal_' + qbe_fn_hash8('ca|4|0|4|' + ', '.join('w %d' % v for v, _ in CB))
+src = '''// User C exports take the exact content-addressed names the word tables would get.
+pub extern "C" fn answer() -> Int = "%s" {
   17
 }
 
-pub extern "C" fn answer_words() -> Int = "pion_i32_literal_1_words" {
+pub extern "C" fn answer_words() -> Int = "%s_words" {
   25
 }
 
@@ -448,7 +458,7 @@ fn main(world : World) -> Int {
   io_println(world, "collide " + answer().to_string() + " " + answer_words().to_string() + " " + a.length().to_string() + " " + b.length().to_string() + " " + sum_array(a).to_string() + " " + sum_array(b).to_string())
   0
 }
-''' % (lit(CA), lit(CB))
+''' % (CA_SYM, CB_SYM, lit(CA), lit(CB))
 write('collide.pion', src)
 write('collide.expected', 'collide 17 25 1024 1100 %d %d\n' % (
     checksum([v for v, _ in CA]), checksum([v for v, _ in CB])))

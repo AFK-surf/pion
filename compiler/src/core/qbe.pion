@@ -247,9 +247,10 @@ pub struct QbeGen {
   slot_ops_keys : Array[String]
   slot_ops_specs : Array[Array[Int]]
   slot_ops_seen : Map[String, Bool]
-  /// Native `>= 63`-slot generic `>= 2`-TP `$pion_ops_wide_<id>` descriptors (O(N), no 2^N blowup).
+  /// Native `>= 63`-slot generic `>= 2`-TP `$pion_ops_wide_<tag>` descriptors (O(N), no 2^N blowup).
   wide_dyn_ops : Array[QbeWideDynOpsSpec]
   wide_dyn_ops_seen : Map[String, String]
+  wide_dyn_ops_used_tags : Map[String, Bool]
   fn_wrappers : Array[QbeFnWrapper]
   fn_wrapper_seen : Map[String, Bool]
   fn_val_hdr_seen : Map[String, Bool]
@@ -257,7 +258,7 @@ pub struct QbeGen {
   mut clo_freeze_next_id : Int
   dyn_vtable_seen : Map[String, Bool]
   i32_literal_tables : Array[String]
-  mut i32_literal_next_id : Int
+  i32_literal_used_syms : Map[String, Bool]
   mut entry_symbol : String
   mut extern_c_syms : Option[Map[String, Bool]]
   /// Lazily built set of every `mname` for which `qbe_any_method_has_ret_default`
@@ -30629,6 +30630,7 @@ fn qbe_new_for_target_name(
     slot_ops_seen: Map([]),
     wide_dyn_ops: [],
     wide_dyn_ops_seen: Map([]),
+    wide_dyn_ops_used_tags: Map([]),
     fn_wrappers: [],
     fn_wrapper_seen: Map([]),
     fn_val_hdr_seen: Map([]),
@@ -30636,7 +30638,7 @@ fn qbe_new_for_target_name(
     clo_freeze_next_id: 0,
     dyn_vtable_seen: Map([]),
     i32_literal_tables: [],
-    i32_literal_next_id: 0,
+    i32_literal_used_syms: Map([]),
     entry_symbol: "",
     extern_c_syms: None,
     ret_default_methods: None,
@@ -31123,15 +31125,15 @@ fn qbe_next_clo_tag(g : QbeGen) -> String {
 }
 
 ///|
-/// Content-addressed non-negative 52-bit decimal ID for `$pion_str_<id>_hdr`
-/// (pure ASCII digits so QBE ELF64 `is_literal_label` keeps STT_SECTION).
+/// Content-addressed non-negative 32-bit decimal ID for `$pion_str_<id>_hdr`
+/// (pure ASCII digits so QBE direct object emitters omit private literal names).
 fn qbe_intern_string(g : QbeGen, s : String) -> Int64 {
   match g.string_ids.get(s) {
     Some(id) => id
     None => {
-      let mut id = qbe_fnv1a64(s) & 4503599627370495L
+      let mut id = qbe_fnv1a64(s) & 4294967295L
       while g.string_used_ids.contains(id) {
-        id = (id + 1L) & 4503599627370495L
+        id = (id + 1L) & 4294967295L
       }
       g.strings.push(s)
       g.string_keys.push(id)
@@ -31143,14 +31145,14 @@ fn qbe_intern_string(g : QbeGen, s : String) -> Int64 {
 }
 
 ///|
-/// Content-addressed non-negative 52-bit decimal ID for `$pion_cstr_<id>`.
+/// Content-addressed non-negative 32-bit decimal ID for `$pion_cstr_<id>`.
 fn qbe_intern_cstring(g : QbeGen, s : String) -> Int64 {
   match g.cstring_ids.get(s) {
     Some(id) => id
     None => {
-      let mut id = qbe_fnv1a64(s) & 4503599627370495L
+      let mut id = qbe_fnv1a64(s) & 4294967295L
       while g.cstring_used_ids.contains(id) {
-        id = (id + 1L) & 4503599627370495L
+        id = (id + 1L) & 4294967295L
       }
       g.cstrings.push(s)
       g.cstring_keys.push(id)
@@ -31535,7 +31537,7 @@ struct QbeWideDropArg {
 
 ///|
 struct QbeWideDynOpsSpec {
-  id : Int
+  id_s : String
   payload_bytes : Int
   static_slots : Array[Int]
   tp_slots : Array[Array[Int]]
@@ -31571,11 +31573,18 @@ fn qbe_register_wide_dyn_ops(
   match g.wide_dyn_ops_seen.get(key) {
     Some(sym) => sym
     None => {
-      let id = g.wide_dyn_ops.length()
-      let sym = "$pion_ops_wide_" + id.to_string()
+      let base = qbe_fn_hash8(key)
+      let mut id_s = base
+      let mut suffix = 1
+      while g.wide_dyn_ops_used_tags.contains(id_s) {
+        id_s = base + "_" + suffix.to_string()
+        suffix = suffix + 1
+      }
+      g.wide_dyn_ops_used_tags.set(id_s, true)
+      let sym = "$pion_ops_wide_" + id_s
       g.wide_dyn_ops_seen.set(key, sym)
       g.wide_dyn_ops.push(QbeWideDynOpsSpec::{
-        id,
+        id_s,
         payload_bytes,
         static_slots: sorted_static,
         tp_slots: sorted_tps,
@@ -53867,17 +53876,21 @@ fn qbe_extern_c_syms(g : QbeGen) -> Map[String, Bool] {
 }
 
 ///|
-/// Next free `pion_<pkg>i32_literal_<N>` name (without `$`): neither it nor
-/// its `_words` table may collide with a user C symbol.
-fn qbe_i32_literal_sym(g : QbeGen) -> String {
+/// Content-addressed free `pion_<pkg>i32_literal_<hash8>[_<k>]` name (without
+/// `$`): neither it nor its `_words` table may collide with a user C symbol or
+/// a prior literal table in the unit.
+fn qbe_i32_literal_sym(g : QbeGen, content_key : String) -> String {
   let taken = qbe_extern_c_syms(g)
   let prefix = "pion_" + g.pkg_prefix + "i32_literal_"
-  let mut id = g.i32_literal_next_id
-  while taken.contains(prefix + id.to_string()) || taken.contains(prefix + id.to_string() + "_words") {
-    id = id + 1
+  let base = qbe_fn_hash8(content_key)
+  let mut cand = prefix + base
+  let mut k = 1
+  while g.i32_literal_used_syms.contains(cand) || taken.contains(cand) || taken.contains(cand + "_words") {
+    cand = prefix + base + "_" + k.to_string()
+    k = k + 1
   }
-  g.i32_literal_next_id = id + 1
-  prefix + id.to_string()
+  g.i32_literal_used_syms.set(cand, true)
+  cand
 }
 
 ///|
@@ -54210,13 +54223,14 @@ fn qbe_const_composite_array_table(
         }
         i = i + 1
       }
-      let sym = "$" + qbe_i32_literal_sym(g)
+      let words_s = words.to_string()
+      let sym = "$" + qbe_i32_literal_sym(g, "ta|" + (if use_ptr32 { "4|" } else { "8|" }) + words_s)
       let data = StringBuilder()
       if !has_str {
         data.write_string("section \".rodata\" ")
       }
       data.write_string("data " + sym + "_words = align " + (if use_ptr32 { "4" } else { "8" }) + " { ")
-      data.write_string(words.to_string())
+      data.write_string(words_s)
       data.write_string(" }\n")
       g.i32_literal_tables.push(data.to_string())
       let hsym = if use_ptr32 {
@@ -54335,13 +54349,14 @@ fn qbe_const_composite_array_table(
         }
         i = i + 1
       }
-      let sym = "$" + qbe_i32_literal_sym(g)
+      let words_s = words.to_string()
+      let sym = "$" + qbe_i32_literal_sym(g, "sa|" + (if use_ptr32 { "4|" } else { "8|" }) + words_s)
       let data = StringBuilder()
       if !has_str {
         data.write_string("section \".rodata\" ")
       }
       data.write_string("data " + sym + "_words = align " + (if use_ptr32 { "4" } else { "8" }) + " { ")
-      data.write_string(words.to_string())
+      data.write_string(words_s)
       data.write_string(" }\n")
       g.i32_literal_tables.push(data.to_string())
       let darg = if all_immut {
@@ -54610,14 +54625,18 @@ fn qbe_const_literal_table(g : QbeGen, elems : Array[Expr], ty : Ty, elem_ty : T
     }
     _ => return None
   }
-  let sym = "$" + qbe_i32_literal_sym(g)
+  let words_s = words.to_string()
+  let sym = "$" + qbe_i32_literal_sym(
+    g,
+    "ca|" + align_str + "|" + elem_is_obj + "|" + stride_str + "|" + words_s,
+  )
   let n = n_elems.to_string()
   let data = StringBuilder()
   if is_rodata {
     data.write_string("section \".rodata\" ")
   }
   data.write_string("data " + sym + "_words = align " + align_str + " { ")
-  data.write_string(words.to_string())
+  data.write_string(words_s)
   data.write_string(" }\n")
   // Array ABI: length, capacity, ownership flag, element stride, data pointer.
   data.write_string(
@@ -74999,7 +75018,7 @@ fn qbe_emit_helper_drops(g : QbeGen, out : StringBuilder) -> Unit {
   let mut wdi = 0
   while wdi < g.wide_dyn_ops.length() {
     let spec = g.wide_dyn_ops[wdi]
-    let id_s = spec.id.to_string()
+    let id_s = spec.id_s
     let dsym = "$pion_drop_wide_" + id_s
     let fsym = "$pion_freeze_wide_" + id_s
     let osym = "$pion_ops_wide_" + id_s
@@ -76714,14 +76733,15 @@ fn qbe_emit_str1_const_batch(
     }
     i = i + 1
   }
-  let tbl_sym = "$" + qbe_i32_literal_sym(g)
+  let entries_s = entries.to_string()
+  let tbl_sym = "$" + qbe_i32_literal_sym(g, "cb|" + (if use_ptr32 { "4|" } else { "8|" }) + entries_s)
   g.i32_literal_tables.push(
     "data " +
     tbl_sym +
     " = align " +
     (if use_ptr32 { "4" } else { "8" }) +
     " { " +
-    entries.to_string() +
+    entries_s +
     " }\n",
   )
   let idx_slot = qbe_tmp(g)
@@ -77931,7 +77951,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     let td = test_decls[ti]
     g.fn_allocs.reset()
     g.fn_body.reset()
-    qbe_begin_fn_counters(g, "$pion_test_fn_" + ti.to_string())
+    qbe_begin_fn_counters(g, "$pion_test_fn:" + td.name)
     g.fn_inlined_cost = 0
     qbe_fn_cleanup_begin(g, false)
     g.scopes = []

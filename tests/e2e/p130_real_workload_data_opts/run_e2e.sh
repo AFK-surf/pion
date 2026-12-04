@@ -136,7 +136,9 @@ done
 # --entry-symbol renames the entry point to the names the first word table
 # would take: the tables avoid it, the static library links and runs.
 RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
-for SYM in pion_i32_literal_0 pion_i32_literal_0_words; do
+FIRST_I32_SYM=$(sed -n 's/^data \$\(pion_i32_literal_[0-9a-f][0-9a-f]*\) = align 8.*/\1/p' "$TMP_DIR/ints_dev.ssa" | head -n 1)
+[ -n "$FIRST_I32_SYM" ] || { echo "FAIL: p130 ints_dev.ssa missing i32_literal descriptor" >&2; exit 1; }
+for SYM in "$FIRST_I32_SYM" "${FIRST_I32_SYM}_words"; do
   for MODE in dev release; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
@@ -162,9 +164,9 @@ mkdir -p "$TP"
 WARM_CAS=$(mktemp -d "$TMP_DIR/cas.XXXXXX")
 PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --emit-staticlib "$TP/default.a" "$APP"
 # The dependency's first word table descriptor (a local data symbol).
-DEP_SYM=$(nm "$TP/default.a" | sed -n 's/.* [dDsS] _\{0,1\}\(pion_[A-Za-z0-9_]*i32_literal_0\)$/\1/p' | head -n 1)
+DEP_SYM=$(nm "$TP/default.a" | sed -n 's/.* [dDsS] _\{0,1\}\(pion_[A-Za-z0-9_]*i32_literal_[0-9a-f][0-9a-f]*\)$/\1/p' | head -n 1)
 case "$DEP_SYM" in
-  pion_?*i32_literal_0) ;;
+  pion_?*i32_literal_*) ;;
   *) echo "FAIL: p130 twopkg: no dependency word table in the library (got '$DEP_SYM')" >&2; exit 1 ;;
 esac
 PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --entry-symbol "$DEP_SYM" --emit-staticlib "$TP/warm.a" "$APP"
