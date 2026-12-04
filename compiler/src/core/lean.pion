@@ -3355,6 +3355,163 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       }
       i = i + 1
     }
+    // Recursive structs (self or mutual through other local types) — computed
+    // before Pass 2b so implicit Lean projections, constructors, eliminators,
+    // enum variants, trait fields, and recursive `set_<field>` helpers are all
+    // reserved in `used_full` before allocating dotted method names.
+    let ns = p.structs.length()
+    let keys : Array[String] = []
+    i = 0
+    while i < ns {
+      keys.push(p.structs[i].key)
+      i = i + 1
+    }
+    i = 0
+    while i < p.enums.length() {
+      keys.push(p.enums[i].key)
+      i = i + 1
+    }
+    let adj : Array[Array[Int]] = []
+    i = 0
+    while i < keys.length() {
+      let refs : Array[String] = []
+      if i < ns {
+        let mut j = 0
+        while j < p.structs[i].field_tys.length() {
+          ln_ty_refs(p.structs[i].field_tys[j], refs)
+          j = j + 1
+        }
+      } else {
+        let e = p.enums[i - ns]
+        let mut j = 0
+        while j < e.variants.length() {
+          let mut q = 0
+          while q < e.variants[j].field_tys.length() {
+            ln_ty_refs(e.variants[j].field_tys[q], refs)
+            q = q + 1
+          }
+          j = j + 1
+        }
+      }
+      let es : Array[Int] = []
+      let mut j = 0
+      while j < refs.length() {
+        let mut q = 0
+        while q < keys.length() {
+          if keys[q] == refs[j] {
+            es.push(q)
+          }
+          q = q + 1
+        }
+        j = j + 1
+      }
+      adj.push(es)
+      i = i + 1
+    }
+    let sccs = ln_sccs(adj)
+    i = 0
+    while i < sccs.length() {
+      let comp = sccs[i]
+      if comp.length() > 1 || ln_self_loop(adj, comp[0]) {
+        let mut j = 0
+        while j < comp.length() {
+          if comp[j] < ns {
+            inductive.set(keys[comp[j]], true)
+          }
+          j = j + 1
+        }
+      }
+      i = i + 1
+    }
+    // Pass 2a+: reserve implicit Lean declarations inside each type/trait namespace
+    // (`mk`, field projections, recursive `set_<f>`, enum variants, and Lean's
+    // auto-generated eliminators) so methods with the same name disambiguate cleanly.
+    let ind_auto = [
+      "rec", "recOn", "casesOn", "noConfusion", "noConfusionType", "below",
+      "brecOn", "sizeOf_spec",
+    ]
+    let struct_auto = ["mk", "inj", "injEq"]
+    let enum_auto = ["ctorIdx", "toCtorIdx"]
+    i = 0
+    while i < p.structs.length() {
+      let s = p.structs[i]
+      match type_names.get(s.key) {
+        Some(nm) => {
+          let is_rec = inductive.contains(s.key)
+          let mut j = 0
+          while j < ind_auto.length() {
+            used_full.set(nm + "." + ind_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < struct_auto.length() {
+            used_full.set(nm + "." + struct_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < s.field_names.length() {
+            let fnm = s.field_names[j]
+            used_full.set(nm + "." + fnm, true)
+            if is_rec {
+              used_full.set(nm + ".set_" + fnm, true)
+            }
+            j = j + 1
+          }
+        }
+        None => ()
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < p.enums.length() {
+      let e = p.enums[i]
+      match type_names.get(e.key) {
+        Some(nm) => {
+          let mut j = 0
+          while j < ind_auto.length() {
+            used_full.set(nm + "." + ind_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < enum_auto.length() {
+            used_full.set(nm + "." + enum_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < e.variants.length() {
+            used_full.set(nm + "." + e.variants[j].name, true)
+            j = j + 1
+          }
+        }
+        None => ()
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < p.traits.length() {
+      let t = p.traits[i]
+      match type_names.get(t.key) {
+        Some(nm) => {
+          let mut j = 0
+          while j < ind_auto.length() {
+            used_full.set(nm + "." + ind_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < struct_auto.length() {
+            used_full.set(nm + "." + struct_auto[j], true)
+            j = j + 1
+          }
+          j = 0
+          while j < t.methods.length() {
+            used_full.set(nm + "." + t.methods[j].name, true)
+            j = j + 1
+          }
+        }
+        None => ()
+      }
+      i = i + 1
+    }
     // Pass 2b: non-reserved dotted items first, then reserved items.
     i = 0
     while i < p.fns.length() {
@@ -3421,71 +3578,6 @@ fn ln_build_items(res : LlbcResult) -> LnG {
       }
       let nm = ln_alloc_dotted_name(used_top, used_full, type_names, p.name, raw_name)
       items.set(im.key, LnItem::{ pkg: p.name, lean_name: nm, type_params: [] })
-      i = i + 1
-    }
-    // Recursive structs (self or mutual through other local types).
-    let ns = p.structs.length()
-    let keys : Array[String] = []
-    i = 0
-    while i < ns {
-      keys.push(p.structs[i].key)
-      i = i + 1
-    }
-    i = 0
-    while i < p.enums.length() {
-      keys.push(p.enums[i].key)
-      i = i + 1
-    }
-    let adj : Array[Array[Int]] = []
-    i = 0
-    while i < keys.length() {
-      let refs : Array[String] = []
-      if i < ns {
-        let mut j = 0
-        while j < p.structs[i].field_tys.length() {
-          ln_ty_refs(p.structs[i].field_tys[j], refs)
-          j = j + 1
-        }
-      } else {
-        let e = p.enums[i - ns]
-        let mut j = 0
-        while j < e.variants.length() {
-          let mut q = 0
-          while q < e.variants[j].field_tys.length() {
-            ln_ty_refs(e.variants[j].field_tys[q], refs)
-            q = q + 1
-          }
-          j = j + 1
-        }
-      }
-      let es : Array[Int] = []
-      let mut j = 0
-      while j < refs.length() {
-        let mut q = 0
-        while q < keys.length() {
-          if keys[q] == refs[j] {
-            es.push(q)
-          }
-          q = q + 1
-        }
-        j = j + 1
-      }
-      adj.push(es)
-      i = i + 1
-    }
-    let sccs = ln_sccs(adj)
-    i = 0
-    while i < sccs.length() {
-      let comp = sccs[i]
-      if comp.length() > 1 || ln_self_loop(adj, comp[0]) {
-        let mut j = 0
-        while j < comp.length() {
-          if comp[j] < ns {
-            inductive.set(keys[comp[j]], true)
-          }
-          j = j + 1
-        }
-      }
       i = i + 1
     }
     pi = pi + 1
