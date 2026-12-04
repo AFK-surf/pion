@@ -53,6 +53,15 @@ pub val struct PackedRec {
   r : Result[Int, CryptoErr]
 }
 
+enum GenWrap[T] {
+  Gv(T)
+}
+
+struct GenPair[A, B] {
+  a : A
+  b : B
+}
+
 fn id_gen[T](x : T) -> T { x }
 
 fn unwrap_gen[T](o : Option[T], d : T) -> T {
@@ -552,6 +561,53 @@ pub fn main(w : World) -> Int {
   }
   // Top-level const-like array of boxed outer Option[Option[Int]] = [None, None]
   must(BOXED_OPT_NONE_ARR.length() == 2 && BOXED_OPT_NONE_ARR[0].is_none() && BOXED_OPT_NONE_ARR[1].is_none(), "boxed outer Option[Option[Int]] top-level array")
+
+  // Typed immediately-invoked unannotated closures (IIFEs) returning Option inside Array / generic Enum / generic Struct
+  let iife_a1 : Array[Option[Int]] = (fn() { [None, None] })()
+  must(iife_a1.length() == 2 && iife_a1[0].is_none() && iife_a1[1].is_none(), "IIFE Array[Option[Int]]")
+  let iife_a2 : Array[(Int, Option[String])] = (fn(x : Int) { [(x, None)] })(42)
+  must(iife_a2.length() == 1 && iife_a2[0].0 == 42 && iife_a2[0].1.is_none(), "IIFE Array[(Int, Option[String])]")
+  let iife_a3 : Option[Array[Option[String]]] = (fn() { Some([None]) })()
+  match iife_a3 {
+    Some(xs) => must(xs.length() == 1 && xs[0].is_none(), "IIFE Option[Array[Option[String]]]")
+    None => must(false, "IIFE Option[Array[Option[String]]] was None")
+  }
+  let iife_w1 : GenWrap[Option[String]] = (fn() { GenWrap::Gv(None) })()
+  match iife_w1 {
+    GenWrap::Gv(o) => must(o.is_none(), "IIFE GenWrap[Option[String]]")
+  }
+  let iife_w2 : GenWrap[Option[Int]] = (fn() { GenWrap::Gv(None) })()
+  match iife_w2 {
+    GenWrap::Gv(o) => must(o.is_none(), "IIFE GenWrap[Option[Int]]")
+  }
+  let iife_p1 : GenPair[Int, Option[String]] = (fn(x : Int) { GenPair::{ a: x, b: None } })(99)
+  must(iife_p1.a == 99 && iife_p1.b.is_none(), "IIFE GenPair[Int, Option[String]]")
+
+  // Branch-refined unannotated closures (`if` / `match`): empty array gets concrete 16B tuple stride & drop mask,
+  // and `[None, None]` / `GenWrap::Gv(None)` get concrete Option/generic layouts.
+  let pick_t = acc >= 0
+  let f_if_empty = if pick_t {
+    fn() { [] }
+  } else {
+    fn() { [(1, "one")] }
+  }
+  let v_empty = f_if_empty()
+  v_empty.push((7, "seven"))
+  must(v_empty.length() == 1 && v_empty[0].0 == 7 && v_empty[0].1 == "seven", "if-refined fn() { [] } tuple push")
+  let f_if_none = if pick_t {
+    fn() { [None, None] }
+  } else {
+    fn() { [Some(123)] }
+  }
+  let v_none = f_if_none()
+  must(v_none.length() == 2 && v_none[0].is_none() && v_none[1].is_none(), "if-refined fn() { [None, None] }")
+  let f_match_gv = match acc {
+    -999 => fn() { GenWrap::Gv(Some("alt")) }
+    _ => fn() { GenWrap::Gv(None) }
+  }
+  match f_match_gv() {
+    GenWrap::Gv(o) => must(o.is_none(), "match-refined fn() { GenWrap::Gv(None) }")
+  }
 
   io_println(w, "P1D1_OK acc=" + acc.to_string())
   0

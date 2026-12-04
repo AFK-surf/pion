@@ -781,6 +781,10 @@ pub struct TypeChecker {
   /// Generic calls that left one or more type parameters unbound at check time;
   /// verified fail-closed after all deferred refinements complete.
   pending_gcalls : Array[PendingGCall]
+  /// Unannotated closures whose return type had an un-normalizable unresolved
+  /// `TError` at check time; re-checked fail-closed after deferred refinements
+  /// (`if`/`match`/`let` propagation) complete.
+  unres_closures : Array[Span]
   /// `span_idx` key (`-1L` when none) of an `EIdent` currently allowed to read an
   /// `infer_pending` binding without a concrete expected type (method or index receiver only).
   mut allow_pending_ident_span : Int64
@@ -7392,6 +7396,74 @@ fn ty_has_unresolved(t : Ty) -> Bool {
 }
 
 ///|
+/// Returns true when `t` contains an unresolved `TError` inside a container or
+/// generic type whose runtime layout / drop mask is fixed inside the producer
+/// (`Array`, `FixedArray`, `ImmArray`, `Map`, `Channel`, `Mutex`, generic
+/// `TStruct`, generic `TEnum`, `TFn`, or bare `TError`) and therefore cannot
+/// be normalized post-hoc across a closure boundary. Top-level or nested
+/// `TOption` / `TResult` / `TTuple` whose only unresolved leaves are
+/// `TOption(TError)` or `TResult(TError, _)` / `TResult(_, TError)` remain
+/// allowed because `qbe.pion` normalizes them recursively.
+fn ty_has_unnormalizable_unresolved(t : Ty) -> Bool {
+  match t {
+    TError => true
+    TOption(inner) =>
+      match inner {
+        TError => false
+        _ => ty_has_unnormalizable_unresolved(inner)
+      }
+    TResult(ok_t, err_t) => {
+      let ok_bad = match ok_t {
+        TError => false
+        _ => ty_has_unnormalizable_unresolved(ok_t)
+      }
+      let err_bad = match err_t {
+        TError => false
+        _ => ty_has_unnormalizable_unresolved(err_t)
+      }
+      ok_bad || err_bad
+    }
+    TTuple(elems) => {
+      let mut i = 0
+      while i < elems.length() {
+        if ty_has_unnormalizable_unresolved(elems[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) =>
+      ty_has_unresolved(e)
+    TMap(k, v) => ty_has_unresolved(k) || ty_has_unresolved(v)
+    TStruct(_, args) | TEnum(_, args) => {
+      let mut i = 0
+      while i < args.length() {
+        if ty_has_unresolved(args[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      if ty_has_unresolved(r) {
+        return true
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if ty_has_unresolved(ps[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn ty_prefer_concrete(a : Ty, b : Ty) -> Ty {
   match a {
     TNever | TError => return b
@@ -10785,6 +10857,38 @@ fn tc_mark_gcall_err(tc : TypeChecker, e : Expr) -> Unit {
       }
     }
     _ => ()
+  }
+}
+
+///|
+fn resolve_unres_closures(tc : TypeChecker) -> Unit {
+  if tc.unres_closures.length() == 0 {
+    return
+  }
+  let seen : Map[Int64, Bool] = Map([])
+  let mut i = 0
+  while i < tc.unres_closures.length() {
+    let sp = tc.unres_closures[i]
+    let ck = span_idx_intern_base(tc.span_idx, sp)
+    if !seen.contains(ck) {
+      seen.set(ck, true)
+      match tc.closure_infer.get(ck) {
+        Some(TFn(_, r)) =>
+          if ty_has_unnormalizable_unresolved(r) {
+            tc_err(
+              tc,
+              sp,
+              "E_MISSING_TYPE",
+              "cannot infer concrete return type for closure (`" + ty_to_string(r) + "`)",
+              "concrete return type",
+              ty_to_string(r),
+              "add an explicit return type annotation `-> ReturnType` to the closure, or annotate the binding",
+            )
+          }
+        _ => ()
+      }
+    }
+    i = i + 1
   }
 }
 
@@ -17239,6 +17343,33 @@ fn tc_refine_fn_values(
       }
     }
     ENamedArg(_, _, inner, _) => tc_refine_fn_values(tc, env, inner, exp, label)
+    EClosure(params, TyMissing(_), body, csp) =>
+      match exp {
+        TFn(_, er) =>
+          if !ty_has_unresolved(er) && !ty_contains_never(er) {
+            let ck = span_idx_intern_base(tc.span_idx, csp)
+            let mut refined_ptys : Array[Ty] = []
+            match tc.closure_infer.get(ck) {
+              Some(TFn(ptys, cur_r)) => {
+                refined_ptys = ptys
+                if ty_has_unresolved(cur_r) {
+                  tc.closure_infer.set(ck, TFn(ptys, ty_prefer_concrete(cur_r, er)))
+                }
+              }
+              _ => ()
+            }
+            env_push(env)
+            let mut pi = 0
+            while pi < params.length() {
+              let pty = if pi < refined_ptys.length() { refined_ptys[pi] } else { TError }
+              env_define_param(env, params[pi].name, pty, false, params[pi].span.line)
+              pi = pi + 1
+            }
+            tc_refine_stmts_tail(tc, env, body, er, label)
+            env_pop(env)
+          }
+        _ => ()
+      }
     _ => ()
   }
 }
@@ -20496,6 +20627,7 @@ fn check_fn_call(
         []
       }
       let diag_mark = tc.diagnostics.length()
+      let unres_clo_mark = tc.unres_closures.length()
       let qt_mark = qt_tx_begin(tc)
       let eq_uses_mark = tc.eq_uses.length()
       let op_key_mark = tc.op_keys.length()
@@ -20560,6 +20692,9 @@ fn check_fn_call(
           qt_tx_rollback(tc, qt_mark)
           while tc.diagnostics.length() > diag_mark {
             let _ = tc.diagnostics.pop()
+          }
+          while tc.unres_closures.length() > unres_clo_mark {
+            let _ = tc.unres_closures.pop()
           }
           while tc.eq_uses.length() > eq_uses_mark {
             let _ = tc.eq_uses.pop()
@@ -22991,6 +23126,7 @@ fn check_method_call(
                 []
               }
               let diag_mark = tc.diagnostics.length()
+              let unres_clo_mark = tc.unres_closures.length()
               let qt_mark = qt_tx_begin(tc)
               let eq_uses_mark = tc.eq_uses.length()
               let op_key_mark = tc.op_keys.length()
@@ -23055,6 +23191,9 @@ fn check_method_call(
                   qt_tx_rollback(tc, qt_mark)
                   while tc.diagnostics.length() > diag_mark {
                     let _ = tc.diagnostics.pop()
+                  }
+                  while tc.unres_closures.length() > unres_clo_mark {
+                    let _ = tc.unres_closures.pop()
                   }
                   while tc.eq_uses.length() > eq_uses_mark {
                     let _ = tc.eq_uses.pop()
@@ -27047,7 +27186,15 @@ fn check_expr_inner(
           TError
         }
         _ => {
-          let cty = check_expr(tc, env, callee, None)
+          let callee_exp : Option[Ty] = match callee {
+            EClosure(_, TyMissing(_), _, _) =>
+              match expected {
+                Some(er) => Some(TFn([], er))
+                None => None
+              }
+            _ => None
+          }
+          let cty = check_expr(tc, env, callee, callee_exp)
           match cty {
             TFn(ptys, rty) => {
               if args.length() != ptys.length() {
@@ -28422,6 +28569,12 @@ fn check_expr_inner(
         }
         None => eff_body_ty
       }
+      let has_unnorm_unres = !has_explicit_ret &&
+        !tc_has_err_since(tc, cl_diag_mark) &&
+        ty_has_unnormalizable_unresolved(final_ret)
+      if has_unnorm_unres {
+        tc.unres_closures.push(sp)
+      }
       let clo_ty = TFn(ptys, final_ret)
       tc.closure_infer.set(span_idx_intern_base(tc.span_idx, sp), clo_ty)
       match cl_cache_key {
@@ -28433,7 +28586,7 @@ fn check_expr_inner(
           // Hence no pre-existing outer pending entry can be removed while checking a
           // cacheable closure, so `length() == cl_infer_pending_mark` is equivalent to
           // set equality while still allowing local `let v = []; v.push(1)` to cache.
-          if tc.infer_pending.length() == cl_infer_pending_mark {
+          if tc.infer_pending.length() == cl_infer_pending_mark && !has_unnorm_unres {
             closure_store_cache_entry(
               tc,
               env,
@@ -29008,6 +29161,7 @@ fn check_package_with_imports_mapped_plan_qt(
     infer_pending_inits: Map([]),
     closure_param_refine: Map([]),
     pending_gcalls: [],
+    unres_closures: [],
     allow_pending_ident_span: -1L,
     infer_hit: [],
     expr_tys: Map([]),
@@ -31034,6 +31188,7 @@ fn check_package_with_imports_mapped_plan_qt(
   }
 
   resolve_pending_gcalls(tc)
+  resolve_unres_closures(tc)
   resolve_eq_uses(tc)
   // Verify that generic built-in `impl Eq` bodies do not compare unbounded type parameters.
   fi = 0

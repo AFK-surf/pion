@@ -19032,3 +19032,75 @@ test "split_pkg_diag_matcher_and_repo_identity" {
     false,
   )
 }
+
+test "closure unresolved container/generic return requires E_MISSING_TYPE, IIFE propagates expected" {
+  // 1. All 5 unannotated closure shapes whose TError sits inside Array / generic Enum / generic Struct
+  //    must emit E_MISSING_TYPE instead of silently miscompiling.
+  let bad_cases : Array[String] = [
+    "fn main() -> Unit {\n" +
+    "  let f = fn() { [None, None] }\n" +
+    "  let _ : Array[Option[Int]] = f()\n" +
+    "}\n",
+    "fn main() -> Unit {\n" +
+    "  let f = fn(x : Int) { [(x, None)] }\n" +
+    "  let _ : Array[(Int, Option[String])] = f(1)\n" +
+    "}\n",
+    "fn main() -> Unit {\n" +
+    "  let f = fn() { Some([None]) }\n" +
+    "  let _ : Option[Array[Option[String]]] = f()\n" +
+    "}\n",
+    "enum W[T] { Wv(T) }\n" +
+    "fn main() -> Unit {\n" +
+    "  let f = fn() { W::Wv(None) }\n" +
+    "  let _ : W[Option[String]] = f()\n" +
+    "}\n",
+    "struct P[A, B] { a : A; b : B }\n" +
+    "fn main() -> Unit {\n" +
+    "  let f = fn(x : Int) { P::{ a: x, b: None } }\n" +
+    "  let _ : P[Int, Option[String]] = f(1)\n" +
+    "}\n",
+    "fn main() -> Unit {\n" +
+    "  let f = if true { fn() { [] } } else { fn() { [] } }\n" +
+    "  let _ : Array[Int] = f()\n" +
+    "}\n",
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    let r = check_source_files_full("clo_unres_bad_" + bi.to_string(), ["t.pion"], [bad_cases[bi]])
+    assert_true(
+      r.diagnostics.length() >= 1 && r.diagnostics[0].code == "E_MISSING_TYPE",
+      "case " + bi.to_string() + ": " + check_result_to_json(r.diagnostics),
+    )
+    bi = bi + 1
+  }
+
+  // 2. Annotated return, typed binding, typed callback, typed IIFE, if/match branch refinement,
+  //    and QBE-normalizable Option/Result/Tuple must all typecheck cleanly with 0 diagnostics.
+  let ok_src =
+    "enum W[T] { Wv(T) }\n" +
+    "struct P[A, B] { a : A; b : B }\n" +
+    "fn take_arr_cb(f : () -> Array[Option[Int]]) -> Array[Option[Int]] { f() }\n" +
+    "fn main() -> Unit {\n" +
+    "  let f1 = fn() -> Array[Option[Int]] { [None, None] }\n" +
+    "  let _a1 = f1()\n" +
+    "  let f2 : (Int) -> Array[(Int, Option[String])] = fn(x) { [(x, None)] }\n" +
+    "  let _a2 = f2(1)\n" +
+    "  let _a3 = take_arr_cb(fn() { [None, None] })\n" +
+    "  let _a4 : Array[Option[Int]] = (fn() { [None, None] })()\n" +
+    "  let _a5 : Array[(Int, Option[String])] = (fn(x : Int) { [(x, None)] })(1)\n" +
+    "  let _w1 : W[Option[String]] = (fn() { W::Wv(None) })()\n" +
+    "  let _p1 : P[Int, Option[String]] = (fn(x : Int) { P::{ a: x, b: None } })(1)\n" +
+    "  let f_if1 = if true { fn() { [] } } else { fn() { [\"a\"] } }\n" +
+    "  let _i1 = f_if1()\n" +
+    "  let f_if2 = if true { fn() { [None, None] } } else { fn() { [Some(1)] } }\n" +
+    "  let _i2 = f_if2()\n" +
+    "  let f_m1 = match 0 { 0 => fn() { W::Wv(None) }, _ => fn() { W::Wv(Some(\"ok\")) } }\n" +
+    "  let _m1 = f_m1()\n" +
+    "  let f_norm1 = fn(x : Int) { Some((x, None)) }\n" +
+    "  let _n1 : Option[(Int, Option[Int])] = f_norm1(7)\n" +
+    "  let f_norm2 = fn(x : Int) { Some(Ok(x)) }\n" +
+    "  let _n2 : Option[Result[Int, String]] = f_norm2(7)\n" +
+    "}\n"
+  let r_ok = check_source_files_full("clo_unres_ok", ["t.pion"], [ok_src])
+  assert_true(r_ok.diagnostics.length() == 0, check_result_to_json(r_ok.diagnostics))
+}
