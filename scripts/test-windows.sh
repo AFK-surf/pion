@@ -483,25 +483,24 @@ fi
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
 # In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
 # kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
-# self-deadline watchdog at job_elapsed=170s (~7-10s before hard cancel, since
-# JOB_START_EPOCH starts ~3s after job start) that dumps active background logs
-# and MSVC traces cleanly without prematurely killing slow 158-176s runs.
+# non-terminating diagnostic watchdog at job_elapsed=170s (~7s before hard
+# cancel) that ONLY dumps active background logs and MSVC traces to stderr
+# without killing the script (eliminating any risk of false-green exit 0 or
+# prematurely killing a slow 171-179s passing run).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
-  _WD_PID="$(cat "/proc/$$/winpid" 2>/dev/null || printf '%s' "$$")"
-  python3 - "$_WD_PID" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" <<'PYWD' &
-import os, signal, subprocess, sys, time
+  python3 - "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" <<'PYWD' &
+import os, sys, time
 try:
-    parent_pid = int(sys.argv[1])
-    start_epoch = int(sys.argv[2])
-    tmp_dir = sys.argv[3]
-    limit_s = int(sys.argv[4])
+    start_epoch = int(sys.argv[1])
+    tmp_dir = sys.argv[2]
+    limit_s = int(sys.argv[3])
 except (IndexError, ValueError):
     sys.exit(0)
 rem = (start_epoch + limit_s) - time.time()
 if rem > 0:
     time.sleep(rem)
-sys.stderr.write(f"\n=== [CI SELF-DEADLINE {int(time.time() - start_epoch)}s] dumping active logs before 180s hard cancel ===\n")
+sys.stderr.write(f"\n=== [CI WATCHDOG {int(time.time() - start_epoch)}s] dumping active logs (non-terminating) ===\n")
 for label, fname in (
     ("p98", "p98.log"),
     ("p120", "p120.log"),
@@ -516,21 +515,11 @@ for label, fname in (
         try:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()[-40:]
-            sys.stderr.write(f"=== [deadline tail: {label}] ===\n")
+            sys.stderr.write(f"=== [watchdog tail: {label}] ===\n")
             sys.stderr.writelines(lines)
         except OSError:
             pass
 sys.stderr.flush()
-if sys.platform == "win32":
-    try:
-        subprocess.run(["taskkill", "/PID", str(parent_pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    except OSError:
-        pass
-else:
-    try:
-        os.kill(parent_pid, signal.SIGTERM)
-    except OSError:
-        pass
 PYWD
   DEADLINE_PID="$!"
 fi
@@ -560,14 +549,14 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   TLS_PID="$BG_PID"
 fi
 
-# Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
-# + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
-# simultaneously thrash p98 + p120 + MSVC clang++ (--jobs 2) + core-test + foreground.
-# MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
-# Python (~50-280 ms instead of 5-41 s for vcvars64.bat), falling back to
-# vcvars64.bat only if the standard layout is absent.
-# Tradeoff: vcvars64.bat itself is not exercised on standard CI runners; pionc
-# only inspects LIB/LINK/_LINK_/CL/_CL_ and whitelists system LIB roots by
+# Stage and launch run_msvc_cstub_job.sh immediately at t=0 of [5/5] so its
+# cold lazy-hydrated C: drive reads (LLVM clang.exe + Windows Kits + MSVC STL)
+# overlap with foreground checks, core-test, std/tls, p98, and p120 (~20-28s
+# saved on slow runners). MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables
+# are discovered directly in Python (~50-450 ms instead of 5-41 s for
+# vcvars64.bat), falling back to vcvars64.bat only if the standard layout is
+# absent. Tradeoff: vcvars64.bat itself is not exercised on standard CI runners;
+# pionc only inspects LIB/LINK/_LINK_/CL/_CL_ and whitelists system LIB roots by
 # path prefix (`cas.pion:cas_is_windows_system_lib_dir`), matching vcvars64.bat.
 cat <<'MSVCEOF' > "$TMP_DIR/run_msvc_cstub_job.sh"
 #!/bin/sh
@@ -960,6 +949,8 @@ if [ "$MSVC_BINS_ALL" != "2" ]; then
 fi
 echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: cold MISS -> warm HIT -> warm test HIT + custom LIB/_LINK_ fail-closed + winlib switch MISS)"
 MSVCEOF
+bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+MSVC_CSTUB_PID="$BG_PID"
 
 for TPKG in examples/text_stats std/json std/http std/regex std/proc std/tls; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
@@ -1391,8 +1382,8 @@ verify_bench() {
   fi
 }
 
-# Join the fast wave first, then stagger WIN_CSTUB_PAR MSVC alongside the tail
-# of p98/p120 so 4-vCPU Windows runners do not thrash all heavy Clang jobs at t=0.
+# Join the fast wave first, then p98, p120, and WIN_CSTUB_PAR MSVC (all
+# launched at t=0 of [5/5] so lazy C: drive I/O overlaps across the whole gate).
 if [ -n "$TLS_PID" ]; then
   bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"
   TLS_PID=""
@@ -1401,8 +1392,6 @@ bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
 CORE_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
 LINK_TEST_PID=""
-bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
-MSVC_CSTUB_PID="$BG_PID"
 if [ -n "$FP_ASM_PID" ]; then
   bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
   FP_ASM_PID=""
