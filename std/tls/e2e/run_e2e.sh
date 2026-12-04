@@ -266,4 +266,49 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+# iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its
+# platform. Built and linked only (no simulator is booted here); `PION_TLS_IOS_SIM_RUN=1` also runs the Simulator
+# build in a booted simulator (`xcrun simctl spawn`, the device `PION_TLS_IOS_SIM_DEVICE`, default `booted`) against
+# the same local server, as the rounds above.
+if [ "$(uname -s)" = Darwin ]; then
+  for T in ios_sim_arm64 ios_arm64; do
+    case "$T" in ios_sim_arm64) SDK=iphonesimulator WANT=IOSSIMULATOR ;; *) SDK=iphoneos WANT=IOS ;; esac
+    if ! xcrun --sdk "$SDK" --show-sdk-path >/dev/null 2>&1; then
+      if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        echo "FAIL: $SDK SDK missing on the macOS runner" >&2
+        exit 1
+      fi
+      echo "NOTE: $SDK SDK not installed; skipping the $T std/tls link check"
+      continue
+    fi
+    "$PIONC" build --target "$T" -o "$TMP/tls_e2e_$T" "$HERE"
+    PLAT="$(xcrun vtool -show-build "$TMP/tls_e2e_$T" | awk '$1 == "platform" { print $2; exit }')"
+    if [ "$PLAT" != "$WANT" ]; then
+      echo "FAIL: std/tls e2e for $T is platform '$PLAT', expected $WANT" >&2
+      exit 1
+    fi
+    echo "std/tls links for $T (platform $PLAT, $(wc -c < "$TMP/tls_e2e_$T" | tr -d ' ') B)"
+  done
+  if [ "${PION_TLS_IOS_SIM_RUN:-0}" = 1 ] && [ -f "$TMP/tls_e2e_ios_sim_arm64" ]; then
+    codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
+    VER="${TLS_VERSIONS%% *}"
+    rm -f "$TMP/server.rc" "$TMP/client.rc"
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
+      if read PORT && [ -n "$PORT" ]; then
+        PORT="$(printf '%s' "$PORT" | tr -d '\r')"
+        set +e
+        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER"
+        echo $? > "$TMP/client.rc"
+        set -e
+      fi
+      cat
+    }
+    if [ "$(cat "$TMP/server.rc" 2>/dev/null)" != 0 ] || [ "$(cat "$TMP/client.rc" 2>/dev/null)" != 0 ]; then
+      echo "FAIL: std/tls e2e in the iOS Simulator" >&2
+      exit 1
+    fi
+    echo "std/tls e2e PASSED in the iOS Simulator (server max TLS $VER)"
+  fi
+fi
+
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"

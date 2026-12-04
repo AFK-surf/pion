@@ -1,3 +1,4 @@
+#include <TargetConditionals.h>
 #include "tls_abi.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -19,10 +20,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#if !TARGET_OS_IPHONE
 extern SecIdentityRef SecIdentityCreate(
     CFAllocatorRef allocator,
     SecCertificateRef certificate,
     SecKeyRef privateKey);
+#endif
 
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
 
@@ -1253,6 +1256,27 @@ void pion_tls_close(void *h) {
   destroy_conn((PionMacConn *)h);
 }
 
+#if TARGET_OS_IPHONE
+/* Server side: not on iOS (SecIdentityCreate is macOS-only); clients only.   */
+
+void *pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
+                      int32_t *out_port, char *err_buf, int32_t err_cap) {
+  (void)host; (void)port; (void)cert_pem; (void)key_pem;
+  if (out_fd) *out_fd = -1;
+  if (out_port) *out_port = 0;
+  set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
+  return NULL;
+}
+
+void *pion_tls_accept(void *lh, int32_t *out_fd, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
+  (void)lh; (void)sni_buf; (void)sni_cap;
+  if (out_fd) *out_fd = -1;
+  set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
+  return NULL;
+}
+
+void pion_tls_listener_close(void *lh) { (void)lh; }
+#else
 /* ------------------------------------------------------------------------- */
 /* Server side: nw_listener + in-memory SecIdentityCreate                    */
 /* ------------------------------------------------------------------------- */
@@ -1566,3 +1590,5 @@ void pion_tls_listener_close(void *lh) {
   pthread_mutex_destroy(&l->mu);
   free(l);
 }
+
+#endif
