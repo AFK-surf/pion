@@ -4358,6 +4358,28 @@ static void test_fs_lstat_kind(void) {
     printf("[PASS] pion_cli_sha256_file (boundaries 0..65537) + path_change_ms + identity\n");
 }
 
+/* pion_cli_uname_sm is what `uname -sm` prints (POSIX), or NULL on Windows
+ * where the driver still runs MSYS `uname -sm`. */
+static void test_cli_uname_sm(void) {
+    char *u = pion_cli_uname_sm();
+#ifdef _WIN32
+    assert(u == NULL);
+#else
+    assert(u != NULL);
+    FILE *fp = popen("uname -sm", "r");
+    if (fp) {
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        int rc = pclose(fp);
+        buf[n] = '\0';
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+        if (rc == 0 && n > 0) assert(strcmp(u, buf) == 0);
+    }
+    free(u);
+#endif
+    printf("[PASS] pion_cli_uname_sm (matches `uname -sm`)\n");
+}
+
 static const char *g_lock_path;
 static atomic_int g_lock_started;
 static atomic_int g_lock_released;
@@ -6772,6 +6794,7 @@ int main(int argc, char **argv) {
     test_utf8_paths_and_embedded_nul(argc, argv);
     test_fs_tristate_strict(argc, argv);
     test_fs_lstat_kind();
+    test_cli_uname_sm();
     test_fs_mkdir_excl_status();
     test_cli_parallel_helpers();
     test_ffi_ptr_and_cstr();
