@@ -420,11 +420,16 @@ EOF
     "$PIONC" build --release -o "$TMP_DIR/fp_out_2" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_2.log" 2>&1
   grep -q 'HIT' "$TMP_DIR/fp_2.log"
 
+  N_OBJ_2="$(ls -1 "$FP_CAS/obj" | grep -c '\.o$' || true)"
   PION_CACHE_DIR="$FP_CAS" PION_QBE="$TMP_DIR/qbe_wrap_b.sh" PION_CAS_TRACE=1 \
     "$PIONC" build --release -o "$TMP_DIR/fp_out_3" "$TMP_DIR/fp_probe.pion" >"$TMP_DIR/fp_3.log" 2>&1
   [ "$("$TMP_DIR/fp_out_3")" = "fp_probe ok" ]
-  if grep -q 'HIT' "$TMP_DIR/fp_3.log"; then
-    echo "FAIL: same-size qbe content change falsely hit CAS:" >&2
+  # The changed qbe fingerprint must recompile the object; the executable may
+  # then be reused, because the link-level cutoff keys `bin/` by object bytes
+  # and this qbe emits the same ones.
+  N_OBJ_3="$(ls -1 "$FP_CAS/obj" | grep -c '\.o$' || true)"
+  if [ "$N_OBJ_3" -le "$N_OBJ_2" ]; then
+    echo "FAIL: same-size qbe content change reused a stale object (objs ${N_OBJ_2} -> ${N_OBJ_3}):" >&2
     cat "$TMP_DIR/fp_3.log" >&2
     exit 1
   fi

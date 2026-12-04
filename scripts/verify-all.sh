@@ -544,6 +544,8 @@ sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p32c_abi_fp_stack/run_e2e.sh" "$PIONC2"
 # P33-B: multi-package incremental CAS for `pionc check` (.pionsig/.pionstub) & `pionc build --target wasm32` (.ssa/.wasm).
 sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC2"
+# P142: link-level early cutoff (byte-identical objects reuse the executable; shifted panic lines relink).
+sh "$ROOT_DIR/tests/e2e/p142_link_content_cutoff/run_e2e.sh" "$PIONC2"
 # P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
 sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC2"
 # P68-B: QBE load.c/fold.c CAddr cross-type cast regression (enum String vs Double dead branch + direct cast).

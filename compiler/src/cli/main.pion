@@ -12470,6 +12470,39 @@ fn drv_try_hit_native_bin(
 }
 
 ///|
+/// Link-level early cutoff: the CAS `bin/` key of a native executable is
+/// derived from the SHA-256 of every linked object, in link order, instead of
+/// from the inputs' fingerprints (`drv_bin_key` still folds in the runtime,
+/// link options and toolchain). A linked executable is a pure function of
+/// those bytes, so an edit that leaves every object byte-identical (a comment
+/// after the last code line, a `test` or `bench` block stripped from the
+/// build, a toolchain change that emits the same code) reuses the cached
+/// executable, while anything that reaches codegen, including a shifted line
+/// baked into a panic/assert site, changes an object and relinks. Not used
+/// for `--profile` builds (see the caller). Falls back to `input_key` when an
+/// object cannot be read.
+fn drv_link_content_key(
+  input_key : String,
+  obj_paths : Array[String],
+  memo : Map[String, String],
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("objs-v1")
+  let mut i = 0
+  while i < obj_paths.length() {
+    match drv_sha256_file(obj_paths[i], memo) {
+      Some(h) => {
+        sb.write_char('|')
+        sb.write_string(h)
+      }
+      None => return input_key
+    }
+    i = i + 1
+  }
+  sha256_hex(sb.to_string())
+}
+
+///|
 fn drv_link_native_bin_cached(
   world : World,
   cache_dir : String,
@@ -12478,16 +12511,24 @@ fn drv_link_native_bin_cached(
   ld_ver : String,
   sysroot : String,
   root_pkg : String,
-  link_key : String,
+  input_link_key : String,
   obj_paths : Array[String],
   rt_lib : String,
   link_opts : DrvLinkOpts,
   out_bin_arg : String,
   has_local_cstub : Bool,
+  content_cutoff : Bool,
   cc_ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   pin : DrvCasPinSession,
 ) -> Result[String, String] {
+  // Profiling builds keep input keys: their merged `.syms` sidecar lives next
+  // to the cached executable and differs whenever a line moves.
+  let link_key = if has_local_cstub || !content_cutoff {
+    input_link_key
+  } else {
+    drv_link_content_key(input_link_key, obj_paths, file_hash_memo)
+  }
   match
     drv_try_hit_native_bin(
       world,
@@ -19009,6 +19050,7 @@ fn drv_build_targets_with_pin(
           link_opts,
           out_bin_arg,
           built.has_local_cstub,
+          prof_mask == 0,
           built.cc_ver_cache,
           built.file_hash_memo,
           pin,
@@ -19897,6 +19939,7 @@ fn drv_build_targets_with_pin(
       link_opts,
       out_bin_arg,
       false,
+      prof_mask == 0,
       single_cc_ver_cache,
       single_file_hash_memo,
       pin,
@@ -20395,6 +20438,7 @@ fn drv_build_targets_with_pin(
     link_opts,
     out_bin_arg,
     false,
+    prof_mask == 0,
     single_cc_ver_cache,
     single_file_hash_memo,
     pin,
