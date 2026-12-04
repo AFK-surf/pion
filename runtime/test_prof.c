@@ -58,6 +58,7 @@ typedef struct {
     uint64_t stack_cpu_lines;
     uint64_t stack_cpu_samples;
     uint64_t stack_cpu_max_depth;
+    uint64_t truncated_cpu;
     uint64_t stack_cpu_leaf_unknown; /* frames[0] not among the CPU_PC pcs */
     uintptr_t cpu_pcs[4096];
     uint64_t stack_alloc_lines;
@@ -121,6 +122,9 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             out->cpu_stack_full = strstr(line, "cpu_stack_mode=full") != NULL;
             const char *dc = strstr(line, "dropped_cpu=");
             if (dc) out->dropped_cpu = strtoull(dc + 12, NULL, 10);
+            assert(parse_u64_kv(line, "truncated_cpu=", &out->truncated_cpu));
+            assert(strstr(line, "truncated_alloc=") != NULL);
+            assert(strstr(line, "truncated_rc=") != NULL);
             assert(strstr(line, "wall_us=") != NULL);
             assert(strstr(line, "cpu_us=") != NULL);
             assert(strstr(line, "peak_rss_kb=") != NULL);
@@ -428,8 +432,22 @@ static uint64_t spin_framed_cpu(uint64_t cpu_us) {
     return acc;
 }
 
+/* Non-tail recursion (the volatile call after the recursive one keeps every
+ * frame): samples taken in spin_framed_cpu sit under `depth` deep_spin frames. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint64_t deep_spin(int depth, uint64_t cpu_us) {
+    if (depth == 0) return spin_framed_cpu(cpu_us);
+    uint64_t r = deep_spin(depth - 1, cpu_us);
+    g_spin_tick(r);
+    return r + (uint64_t)depth;
+}
+
 static int run_sub_cpu(void) {
     (void)spin_framed_cpu(60000ULL);
+    /* Deeper than the 128-frame limit: kept stacks are exactly 128 deep. */
+    (void)deep_spin(150, 60000ULL);
     const size_t N = 16384;
     int *buf1 = (int *)malloc(N * sizeof(int));
     int *buf2 = (int *)malloc(N * sizeof(int));
@@ -478,6 +496,18 @@ static int run_sub_window(void) {
     for (int i = 0; i < 15; i++) {
         void *s = pion_str_from_cstr("paused_2", 8);
         pion_rc_dec(s);
+    }
+
+    /* ~120 ms of CPU in 1000 windows far shorter than a kernel tick: the
+     * sampling timer keeps running across pause/resume, so they still collect
+     * samples (re-arming it on every resume left them with almost none). */
+    for (int i = 0; i < 1000; i++) {
+        pion_prof_resume();
+        /* volatile read-modify-write: no compiler can fold the recurrence */
+        for (int k = 0; k < 120000; k++) {
+            g_spin_sink = g_spin_sink * 6364136223846793005ULL + 1442695040888963407ULL;
+        }
+        pion_prof_pause();
     }
 
     pion_prof_flush();
@@ -628,7 +658,10 @@ int main(int argc, char **argv) {
     if (p.dropped_cpu == 0) assert(p.stack_cpu_samples == p.cpu_samples);
     assert(p.stack_cpu_lines >= 1);
     if (p.cpu_pc_lines <= 4096) assert(p.stack_cpu_leaf_unknown == 0);
-    assert(p.stack_cpu_max_depth >= 2);
+    /* deep_spin(150): stacks keep their innermost 128 frames; deeper samples
+     * are counted, not dropped. */
+    assert(p.stack_cpu_max_depth == 128);
+    assert(p.truncated_cpu >= 1);
     unlink(path);
     printf("[3/6] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
            ", stacks=%" PRIu64 ", max_depth=%" PRIu64 "): PASS\n",
@@ -643,8 +676,11 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_free_cnt[PION_TAG_STRING] == 3);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 0);
+    /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
+    assert(p.cpu_samples >= 10);
     unlink(path);
-    printf("[4/6] pause/resume/reset window isolation (exact count=3): PASS\n");
+    printf("[4/6] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
+           p.cpu_samples);
 
     /* 5. Environment unsetenv isolation */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t5_%ld.raw", (long)getpid());

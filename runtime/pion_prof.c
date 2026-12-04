@@ -107,7 +107,11 @@ void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
 #define PION_PROF_CPU_PROBE     32u
 #define PION_PROF_TYPE_SLOTS    4096u
 #define PION_PROF_TYPE_MASK     (PION_PROF_TYPE_SLOTS - 1u)
-#define PION_PROF_MAX_FRAMES    32u
+/* Deepest call stack kept per sample (frames[0] = sampled PC / innermost
+ * caller). Deeper stacks keep their innermost frames and are counted in
+ * `cpu_stack_truncated` / `stack_truncated`. Frames live in shared pools sized
+ * by what was actually captured, so the depth limit costs no per-entry memory. */
+#define PION_PROF_MAX_FRAMES    128u
 #define PION_PROF_MAX_STACKS    65536u
 #define PION_PROF_MAX_RETAINED  1048576u
 
@@ -150,9 +154,9 @@ typedef struct {
     uint32_t kind;
     uint16_t tag_id;
     uint16_t depth;
+    uint32_t frame_off; /* index of frames[0] in g_stack_frames */
     uint64_t count;
     uint64_t bytes;
-    uintptr_t frames[PION_PROF_MAX_FRAMES];
 } PionProfStackEntry;
 
 typedef struct {
@@ -175,20 +179,26 @@ static _Atomic uint64_t g_cpu_dropped = 0;
 
 /* Static lock-free CPU call-stack table (touched from SIGPROF handler): one
  * entry per distinct frame-pointer chain, frames[0] = interrupted PC. A slot is
- * claimed (0 -> 1) by CAS, filled, then published (2); readers only use
- * published slots. Overflow is counted in g_cpu_stack_dropped, which turns
- * cpu_stack_mode back to pc_only (cumulative times would be incomplete). */
+ * claimed (0 -> 1) by CAS, its frames are bump-allocated from g_cpu_frames,
+ * filled, then published (2); readers only use published slots. Overflow of
+ * either table is counted in g_cpu_stack_dropped, which turns cpu_stack_mode
+ * back to pc_only (cumulative times would be incomplete). Both are zero-filled
+ * BSS: only the pages that samples actually touch become resident. */
 #define PION_PROF_CPU_STACKS      8192u
 #define PION_PROF_CPU_STACK_MASK  (PION_PROF_CPU_STACKS - 1u)
+#define PION_PROF_CPU_FRAME_POOL  (PION_PROF_CPU_STACKS * 64u)
 typedef struct {
     _Atomic uint32_t state; /* 0 = empty, 1 = claiming, 2 = ready */
     uint32_t depth;
     uint64_t hash;
     _Atomic uint64_t count;
-    uintptr_t frames[PION_PROF_MAX_FRAMES];
+    uint32_t frame_off; /* index of frames[0] in g_cpu_frames */
 } PionProfCpuStack;
 static PionProfCpuStack g_cpu_stacks[PION_PROF_CPU_STACKS];
+static uintptr_t g_cpu_frames[PION_PROF_CPU_FRAME_POOL];
+static _Atomic uint32_t g_cpu_frames_used = 0;
 static _Atomic uint64_t g_cpu_stack_dropped = 0;
+static _Atomic uint64_t g_cpu_stack_truncated = 0;
 static _Atomic int g_prof_active = 0;
 static _Atomic int g_in_handler = 0;
 
@@ -247,6 +257,11 @@ static uint32_t g_stacks_len = 0;
 static uint32_t g_stacks_cap = 0;
 static uint32_t *g_stack_buckets = NULL;
 static size_t g_stack_bucket_cap = 0;
+static uintptr_t *g_stack_frames = NULL; /* frames of g_stacks, by frame_off */
+static uint32_t g_stack_frames_len = 0;
+static uint32_t g_stack_frames_cap = 0;
+static _Atomic uint64_t g_alloc_stack_truncated = 0; /* alloc + backing */
+static _Atomic uint64_t g_rc_stack_truncated = 0;
 
 /* Retained live-object table */
 static pthread_mutex_t g_retained_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -420,12 +435,16 @@ static uint16_t pion_prof_signal_stack(const ucontext_t *uc, uintptr_t pc, uintp
     if (hi == 0 || sp == 0 || hi <= sp || hi - sp < 2u * sizeof(uintptr_t)) return 1;
     uintptr_t hi_lim = hi - 2u * sizeof(uintptr_t);
     uint16_t n = 1;
-    while (fp != 0 && n < PION_PROF_MAX_FRAMES) {
+    while (fp != 0) {
         if ((fp & (sizeof(uintptr_t) - 1u)) != 0 || fp < sp || fp > hi_lim) break;
         const uintptr_t *pair = (const uintptr_t *)fp;
         uintptr_t next_fp = pair[0];
         uintptr_t ra = pion_prof_strip_pac(pair[1]);
         if (ra == 0) break;
+        if (n == PION_PROF_MAX_FRAMES) {
+            atomic_fetch_add_explicit(&g_cpu_stack_truncated, 1, memory_order_relaxed);
+            break;
+        }
         out[n++] = ra > 1u ? (ra - 1u) : ra;
         if (next_fp <= fp) break;
         fp = next_fp;
@@ -445,9 +464,23 @@ static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) 
             uint32_t exp = 0;
             if (atomic_compare_exchange_strong_explicit(&e->state, &exp, 1,
                                                         memory_order_acq_rel, memory_order_acquire)) {
+                /* Bump-allocate the frames. The pre-check keeps the counter from
+                 * running away (and wrapping) once the pool is full: it can only
+                 * overshoot by one in-flight depth per concurrent thread. */
+                uint32_t off = PION_PROF_CPU_FRAME_POOL;
+                if (atomic_load_explicit(&g_cpu_frames_used, memory_order_relaxed) <=
+                    PION_PROF_CPU_FRAME_POOL - (uint32_t)depth) {
+                    off = atomic_fetch_add_explicit(&g_cpu_frames_used, (uint32_t)depth,
+                                                    memory_order_relaxed);
+                }
+                if (off > PION_PROF_CPU_FRAME_POOL - (uint32_t)depth) {
+                    atomic_store_explicit(&e->state, 0, memory_order_release);
+                    break;
+                }
                 e->hash = h;
                 e->depth = depth;
-                for (uint16_t i = 0; i < depth; i++) e->frames[i] = frames[i];
+                e->frame_off = off;
+                for (uint16_t i = 0; i < depth; i++) g_cpu_frames[off + i] = frames[i];
                 atomic_store_explicit(&e->count, 1, memory_order_relaxed);
                 atomic_store_explicit(&e->state, 2, memory_order_release);
                 return;
@@ -455,8 +488,9 @@ static void pion_prof_record_cpu_stack(const uintptr_t *frames, uint16_t depth) 
             st = exp;
         }
         if (st == 2 && e->hash == h && e->depth == depth) {
+            const uintptr_t *ef = &g_cpu_frames[e->frame_off];
             uint16_t i = 0;
-            while (i < depth && e->frames[i] == frames[i]) i++;
+            while (i < depth && ef[i] == frames[i]) i++;
             if (i == depth) {
                 atomic_fetch_add_explicit(&e->count, 1, memory_order_relaxed);
                 return;
@@ -470,8 +504,10 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     (void)info;
     int saved_errno = errno;
-    atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_acq_rel);
-    if (!atomic_load_explicit(&g_prof_active, memory_order_acquire) || !uctx) {
+    /* seq_cst pairs with pause/stop (store g_prof_active, then load
+     * g_in_handler): either they see this handler or it sees inactive. */
+    atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_seq_cst);
+    if (!atomic_load_explicit(&g_prof_active, memory_order_seq_cst) || !uctx) {
         atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
         errno = saved_errno;
         return;
@@ -556,12 +592,12 @@ static void pion_prof_cpu_start(void) {
 static void pion_prof_cpu_stop_locked(void) {
     if (!g_cpu_installed) return;
     pion_prof_timer_disarm();
-    atomic_store_explicit(&g_prof_active, 0, memory_order_release);
+    atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
     /* Wait for any already-entered SIGPROF handler to finish.
      * If the previous disposition was SIG_DFL, keep our no-op handler installed
      * rather than restoring SIG_DFL so a queued pending SIGPROF cannot kill
      * the process during shutdown. */
-    while (atomic_load_explicit(&g_in_handler, memory_order_acquire) != 0) {
+    while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
         sched_yield();
     }
     if ((g_old_sigprof.sa_flags & SA_SIGINFO) != 0 ||
@@ -601,7 +637,8 @@ void pion_prof_thread_init(void) {
     tls_stack_ready = 1;
 }
 
-static uint16_t pion_prof_capture_stack(uintptr_t *out, uint16_t max_frames, int skip) {
+static uint16_t pion_prof_capture_stack(uintptr_t *out, uint16_t max_frames, int skip,
+                                        _Atomic uint64_t *truncated) {
     if (!tls_stack_ready) {
         pion_prof_thread_init();
     }
@@ -618,7 +655,7 @@ static uint16_t pion_prof_capture_stack(uintptr_t *out, uint16_t max_frames, int
 #endif
     uint16_t count = 0;
     int step = 0;
-    while (fp != 0 && count < max_frames && step < (int)max_frames + skip + 8) {
+    while (fp != 0) {
         if ((fp & (sizeof(uintptr_t) - 1u)) != 0) break;
         if (fp < lo || fp > hi_lim) break;
         const uintptr_t *pair = (const uintptr_t *)fp;
@@ -626,6 +663,10 @@ static uint16_t pion_prof_capture_stack(uintptr_t *out, uint16_t max_frames, int
         uintptr_t lr = pion_prof_strip_pac(pair[1]);
         if (lr == 0) break;
         if (step >= skip) {
+            if (count == max_frames) {
+                atomic_fetch_add_explicit(truncated, 1, memory_order_relaxed);
+                break;
+            }
             out[count++] = lr > 1u ? (lr - 1u) : lr;
         }
         if (next_fp <= fp) break;
@@ -833,16 +874,28 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
                     g_stacks = ns;
                     g_stacks_cap = ncap;
                 }
+                if (g_stack_frames_cap - g_stack_frames_len < (uint32_t)depth) {
+                    uint32_t fcap = g_stack_frames_cap ? g_stack_frames_cap : 8192u;
+                    while (fcap - g_stack_frames_len < (uint32_t)depth) fcap *= 2u;
+                    uintptr_t *nf = (uintptr_t *)realloc(g_stack_frames,
+                                                         (size_t)fcap * sizeof(uintptr_t));
+                    if (!nf) break;
+                    g_stack_frames = nf;
+                    g_stack_frames_cap = fcap;
+                }
                 PionProfStackEntry *e = &g_stacks[g_stacks_len];
                 e->hash = h;
                 e->kind = kind;
                 e->tag_id = tag_id;
                 e->depth = depth;
+                e->frame_off = g_stack_frames_len;
                 e->count = add_count;
                 e->bytes = add_bytes;
                 if (depth > 0) {
-                    memcpy(e->frames, frames, (size_t)depth * sizeof(uintptr_t));
+                    memcpy(&g_stack_frames[g_stack_frames_len], frames,
+                           (size_t)depth * sizeof(uintptr_t));
                 }
+                g_stack_frames_len += (uint32_t)depth;
                 stack_id = ++g_stacks_len;
                 g_stack_buckets[idx] = stack_id;
                 handled = 1;
@@ -851,7 +904,8 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
             PionProfStackEntry *e = &g_stacks[id - 1u];
             if (e->hash == h && e->kind == kind && e->tag_id == tag_id &&
                 e->depth == depth &&
-                (depth == 0 || memcmp(e->frames, frames, (size_t)depth * sizeof(uintptr_t)) == 0)) {
+                (depth == 0 ||
+                 memcmp(&g_stack_frames[e->frame_off], frames, (size_t)depth * sizeof(uintptr_t)) == 0)) {
                 e->count += add_count;
                 e->bytes += add_bytes;
                 stack_id = id;
@@ -1039,7 +1093,8 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
         uint64_t seq = atomic_fetch_add_explicit(&g_alloc_seq, 1, memory_order_relaxed);
         if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
             uintptr_t frames[PION_PROF_MAX_FRAMES];
-            uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1);
+            uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
+                                                 &g_alloc_stack_truncated);
             stack_id = pion_prof_record_stack(PION_STACK_ALLOC, tid, 1, (uint64_t)alloc_bytes, frames, depth);
         }
         if (g_retained_enabled) {
@@ -1093,7 +1148,8 @@ void pion_prof_on_backing_alloc(void *ptr, size_t bytes) {
     uint64_t seq = atomic_fetch_add_explicit(&g_backing_seq, 1, memory_order_relaxed);
     if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1);
+        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
+                                                 &g_alloc_stack_truncated);
         (void)pion_prof_record_stack(PION_STACK_BACKING, 0u, 1, (uint64_t)bytes, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1126,7 +1182,8 @@ void pion_prof_on_backing_realloc(int had_old, size_t old_bytes,
     uint64_t seq = atomic_fetch_add_explicit(&g_backing_seq, 1, memory_order_relaxed);
     if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1);
+        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
+                                                 &g_alloc_stack_truncated);
         (void)pion_prof_record_stack(PION_STACK_BACKING, 0u, 1, (uint64_t)new_bytes, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1148,7 +1205,8 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
     if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1);
+        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
+                                                 &g_rc_stack_truncated);
         (void)pion_prof_record_stack(PION_STACK_RC, tid, 1, 0, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1170,7 +1228,8 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
     if (g_sample_rate <= 1 || (seq % g_sample_rate) == 0) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
-        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1);
+        uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
+                                                 &g_rc_stack_truncated);
         (void)pion_prof_record_stack(PION_STACK_RC, tid, 1, 0, frames, depth);
     }
     tls_prof_in_hook = 0;
@@ -1262,16 +1321,26 @@ void pion_prof_pause(void) {
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ctrl_mu);
     if (!atomic_load_explicit(&g_paused, memory_order_acquire)) {
+        /* Read the clocks (system calls) while still active: a SIGPROF the
+         * kernel has posted but not yet delivered arrives on the way out of
+         * a system call and still belongs to the window. */
+        uint64_t nw = pion_prof_now_wall_us();
+        uint64_t nc = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 1, memory_order_release);
-        atomic_store_explicit(&g_prof_active, 0, memory_order_release);
+        /* seq_cst store and load (see pion_prof_sigprof_handler): nothing
+         * between them is a full barrier now that the timer stays armed. */
+        atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
+        /* The timer keeps running while paused (the handler drops those
+         * samples): ITIMER_PROF expiries are only checked on the kernel tick
+         * (4 ms at Linux CONFIG_HZ=250) and every setitimer restarts the
+         * period, so disarming here and re-arming on resume left windows
+         * shorter than a tick (one frame between pause and resume) with
+         * almost no samples at all. */
         if (g_cpu_installed) {
-            pion_prof_timer_disarm();
-            while (atomic_load_explicit(&g_in_handler, memory_order_acquire) != 0) {
+            while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
                 sched_yield();
             }
         }
-        uint64_t nw = pion_prof_now_wall_us();
-        uint64_t nc = pion_prof_now_cpu_us();
         if (nw >= g_wall_start_us) g_wall_accum_us += (nw - g_wall_start_us);
         if (nc >= g_cpu_start_us) g_cpu_accum_us += (nc - g_cpu_start_us);
     }
@@ -1287,7 +1356,6 @@ void pion_prof_resume(void) {
         atomic_store_explicit(&g_paused, 0, memory_order_release);
         if (g_cpu_installed) {
             atomic_store_explicit(&g_prof_active, 1, memory_order_release);
-            pion_prof_timer_arm(g_hz);
         }
     }
     pthread_mutex_unlock(&g_ctrl_mu);
@@ -1308,7 +1376,11 @@ void pion_prof_reset(void) {
     for (uint32_t i = 0; i < PION_PROF_CPU_STACKS; i++) {
         atomic_store_explicit(&g_cpu_stacks[i].state, 0, memory_order_relaxed);
     }
+    atomic_store_explicit(&g_cpu_frames_used, 0, memory_order_relaxed);
     atomic_store_explicit(&g_cpu_stack_dropped, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_cpu_stack_truncated, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_alloc_stack_truncated, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_rc_stack_truncated, 0, memory_order_relaxed);
 
     for (uint32_t i = 0; i < PION_PROF_MAX_TAGS; i++) {
         atomic_store_explicit(&g_tags[i].alloc_count, 0, memory_order_relaxed);
@@ -1344,6 +1416,7 @@ void pion_prof_reset(void) {
 
     pthread_mutex_lock(&g_stack_mu);
     g_stacks_len = 0;
+    g_stack_frames_len = 0;
     if (g_stack_buckets && g_stack_bucket_cap > 0) {
         memset(g_stack_buckets, 0, g_stack_bucket_cap * sizeof(uint32_t));
     }
@@ -1462,13 +1535,17 @@ void pion_prof_flush(void) {
             " retained=%d wall_us=%" PRIu64 " cpu_us=%" PRIu64
             " peak_rss_kb=%" PRIu64 " dropped_cpu=%" PRIu64
             " dropped_alloc=%" PRIu64 " dropped_rc=%" PRIu64
-            " retained_truncated=%d\n",
+            " retained_truncated=%d truncated_cpu=%" PRIu64
+            " truncated_alloc=%" PRIu64 " truncated_rc=%" PRIu64 "\n",
             pion_prof_target_name(), g_modes, pion_prof_build_modes,
             ((g_modes & PION_PROF_CPU) != 0 &&
              atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
             g_sample_rate, g_hz, g_retained_enabled,
             wall_us, cpu_us, peak_rss_kb,
-            dropped_cpu, dropped_alloc, dropped_rc, ret_trunc);
+            dropped_cpu, dropped_alloc, dropped_rc, ret_trunc,
+            atomic_load_explicit(&g_cpu_stack_truncated, memory_order_relaxed),
+            atomic_load_explicit(&g_alloc_stack_truncated, memory_order_relaxed),
+            atomic_load_explicit(&g_rc_stack_truncated, memory_order_relaxed));
     fprintf(f,
             "META reserved_bytes=%" PRIu64 " peak_reserved_bytes=%" PRIu64
             " backing_alloc_bytes=%" PRIu64 " backing_alloc_count=%" PRIu64
@@ -1543,7 +1620,7 @@ void pion_prof_flush(void) {
         uint64_t cnt = atomic_load_explicit(&e->count, memory_order_relaxed);
         if (cnt == 0) continue;
         fprintf(f, "STACK cpu 0 %" PRIu64 " 0 ", cnt);
-        pion_prof_write_frames(f, e->frames, (uint16_t)e->depth);
+        pion_prof_write_frames(f, &g_cpu_frames[e->frame_off], (uint16_t)e->depth);
         fputc('\n', f);
     }
 
@@ -1555,7 +1632,7 @@ void pion_prof_flush(void) {
                           : "backing";
         fprintf(f, "STACK %s %" PRIu16 " %" PRIu64 " %" PRIu64 " ",
                 kname, e->tag_id, e->count, e->bytes);
-        pion_prof_write_frames(f, e->frames, e->depth);
+        pion_prof_write_frames(f, e->depth ? &g_stack_frames[e->frame_off] : NULL, e->depth);
         fputc('\n', f);
     }
 
@@ -1596,7 +1673,7 @@ void pion_prof_flush(void) {
                             agg[i].tag_id, agg[i].count, agg[i].bytes);
                     if (agg[i].stack_id > 0 && agg[i].stack_id <= g_stacks_len) {
                         const PionProfStackEntry *se = &g_stacks[agg[i].stack_id - 1u];
-                        pion_prof_write_frames(f, se->frames, se->depth);
+                        pion_prof_write_frames(f, se->depth ? &g_stack_frames[se->frame_off] : NULL, se->depth);
                     } else {
                         fputs("0x0", f);
                     }
