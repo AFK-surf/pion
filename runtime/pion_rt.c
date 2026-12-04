@@ -4727,19 +4727,55 @@ PION_IO_FN static char *pion_win_build_cmdline(PionArray *arr) {
 
 /* A child spawned by one thread must never inherit another thread's capture
  * pipe write end, or that capture's read() waits for the unrelated child to
- * exit. Linux creates the pipe close-on-exec atomically (pipe2); elsewhere
- * pipe()+FD_CLOEXEC and every spawn are serialized by one lock, held only
- * across pipe/spawn setup, never across read()/wait. */
+ * exit. Linux creates pipes/sockets close-on-exec atomically (pipe2/SOCK_CLOEXEC/
+ * accept4); macOS spawns lock-free with POSIX_SPAWN_CLOEXEC_DEFAULT while
+ * explicitly inheriting open non-CLOEXEC stdio fds; other POSIX platforms
+ * serialize pipe()/socket()+FD_CLOEXEC and every spawn under one lock, held
+ * only across setup, never across read()/wait. */
 #ifdef _WIN32
 static SRWLOCK g_pion_spawn_lock = SRWLOCK_INIT;
 #else
-#if !PION_NO_SPAWN && !defined(__linux__)
+#if !PION_NO_SPAWN && !defined(__linux__) && !defined(__APPLE__)
 static pthread_mutex_t g_pion_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 #define PION_SPAWN_LOCK() ((void)pthread_mutex_lock(&g_pion_spawn_mu))
 #define PION_SPAWN_UNLOCK() ((void)pthread_mutex_unlock(&g_pion_spawn_mu))
 #else
 #define PION_SPAWN_LOCK() ((void)0)
 #define PION_SPAWN_UNLOCK() ((void)0)
+#endif
+#if !PION_NO_SPAWN && defined(__APPLE__)
+static PION_NOINLINE PION_MINSIZE PION_IO_FN int pion_darwin_spawnp(
+    pid_t *pid, char *const argv[], int out_fd, int silence_stderr) {
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) return -1;
+    int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawn_file_actions_t actions;
+    if (rc == 0) rc = posix_spawn_file_actions_init(&actions);
+    if (rc == 0) {
+        for (int fd = 0; fd <= 2 && rc == 0; fd++) {
+            if ((fd == STDOUT_FILENO && out_fd >= 0) ||
+                (fd == STDERR_FILENO && silence_stderr)) continue;
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0 && !(fl & FD_CLOEXEC)) {
+                rc = posix_spawn_file_actions_addinherit_np(&actions, fd);
+            }
+        }
+        if (rc == 0 && out_fd >= 0) {
+            rc = out_fd == STDOUT_FILENO
+                     ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
+                     : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
+        }
+        if (rc == 0 && silence_stderr) {
+            rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (rc == 0) {
+            rc = posix_spawnp(pid, argv[0], &actions, &attr, argv, environ);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
 #endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 /* glibc declares pipe2/accept4 only under _GNU_SOURCE */
@@ -4865,9 +4901,13 @@ PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
     char **argv = pion_posix_build_argv((PionArray *)argv_arr);
     if (!argv) return -1;
     pid_t pid = 0;
+#ifdef __APPLE__
+    int rc = pion_darwin_spawnp(&pid, argv, -1, 0);
+#else
     PION_SPAWN_LOCK();
     int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
     PION_SPAWN_UNLOCK();
+#endif
     PION_RT_FREE(argv);
     if (rc != 0) return 127;
     return pion_posix_wait_pid(pid);
@@ -4948,15 +4988,23 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
     char **argv = pion_posix_build_argv((PionArray *)argv_arr);
     if (!argv) return NULL;
 
+    int pfd[2];
+    pid_t pid = 0;
+    int rc = -1;
+#ifdef __APPLE__
+    int prc = pipe(pfd);
+    if (prc == 0) {
+        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        rc = pion_darwin_spawnp(&pid, argv, pfd[1], silence_stderr);
+    }
+#else
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) {
         PION_RT_FREE(argv);
         return NULL;
     }
 
-    int pfd[2];
-    pid_t pid = 0;
-    int rc = -1;
     PION_SPAWN_LOCK();
 #ifdef __linux__
     int prc = pipe2(pfd, O_CLOEXEC);
@@ -4976,6 +5024,7 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
     }
     PION_SPAWN_UNLOCK();
     posix_spawn_file_actions_destroy(&actions);
+#endif
     PION_RT_FREE(argv);
     if (prc != 0) return NULL;
     close(pfd[1]);

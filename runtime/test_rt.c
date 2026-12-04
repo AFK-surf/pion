@@ -2178,6 +2178,81 @@ static void test_mt_exec_capture_no_fd_leak(int argc, char **argv) {
     pion_scope_end(sc);
 
     assert(pion_atomic_load(bad_cnt) == 0);
+#ifdef __APPLE__
+    /* Darwin POSIX_SPAWN_CLOEXEC_DEFAULT must close even an open non-CLOEXEC fd
+     * (e.g. a concurrent accept()/3rd-party fd) and tolerate closed STDIN_FILENO. */
+    {
+        int raw_pfd[2];
+        assert(pipe(raw_pfd) == 0);
+        int fl0 = fcntl(raw_pfd[0], F_GETFD);
+        assert(fl0 >= 0 && (fl0 & FD_CLOEXEC) == 0);
+        void *probe2 = fd_probe_cmd();
+        int32_t c2 = -1;
+        void *out2 = pion_world_exec_capture(w, probe2, &c2);
+        assert(c2 == 0 && strcmp(((PionString *)out2)->data, baseline) == 0);
+        pion_rc_dec(out2);
+        close(raw_pfd[0]);
+        close(raw_pfd[1]);
+
+        int saved_in = dup(STDIN_FILENO);
+        int saved_out = dup(STDOUT_FILENO);
+        if (saved_in >= 0) {
+            assert(close(STDIN_FILENO) == 0);
+            void *cmd_true = pion_arr_new(1, 1);
+            void *s_true = pion_str_from_cstr(PION_TEST_TRUE, -1);
+            pion_arr_push(cmd_true, (int64_t)(uintptr_t)s_true);
+            int32_t rc_closed_in = pion_world_exec(w, cmd_true);
+
+            /* Closed stdin must NOT inherit capture pipe's read end (fd 0). */
+            int32_t c3 = -1;
+            void *out3 = pion_world_exec_capture(w, probe2, &c3);
+
+            void *cmd_cat = pion_arr_new(1, 1);
+            void *s_cat = pion_str_from_cstr("/bin/cat", -1);
+            pion_arr_push(cmd_cat, (int64_t)(uintptr_t)s_cat);
+            int32_t c_cat = -1;
+            void *out_cat = pion_world_exec_capture(w, cmd_cat, &c_cat);
+
+            /* Closed stdin + stdout: pipe() gives pfd[1]==1; addinherit_np must still capture stdout. */
+            int32_t c_echo = -1;
+            void *out_echo = NULL;
+            if (saved_out >= 0) {
+                assert(close(STDOUT_FILENO) == 0);
+                void *cmd_echo = pion_arr_new(2, 1);
+                void *s_echo = pion_str_from_cstr("/bin/echo", -1);
+                void *s_ok = pion_str_from_cstr("ok", -1);
+                pion_arr_push(cmd_echo, (int64_t)(uintptr_t)s_echo);
+                pion_arr_push(cmd_echo, (int64_t)(uintptr_t)s_ok);
+                out_echo = pion_world_exec_capture(w, cmd_echo, &c_echo);
+                assert(dup2(saved_out, STDOUT_FILENO) == STDOUT_FILENO);
+                pion_rc_dec(s_ok);
+                pion_rc_dec(s_echo);
+                pion_rc_dec(cmd_echo);
+            }
+
+            assert(dup2(saved_in, STDIN_FILENO) == STDIN_FILENO);
+            close(saved_in);
+            if (saved_out >= 0) close(saved_out);
+
+            assert(rc_closed_in == 0);
+            assert(c3 == 0 && pion_str_len(out3) > 0);
+            assert(c_cat != 0);
+            if (out_echo) {
+                assert(c_echo == 0 && strcmp(((PionString *)out_echo)->data, "ok\n") == 0);
+                pion_rc_dec(out_echo);
+            }
+            pion_rc_dec(out_cat);
+            pion_rc_dec(s_cat);
+            pion_rc_dec(cmd_cat);
+            pion_rc_dec(out3);
+            pion_rc_dec(s_true);
+            pion_rc_dec(cmd_true);
+        } else if (saved_out >= 0) {
+            close(saved_out);
+        }
+        pion_rc_dec(probe2);
+    }
+#endif
     pion_rc_dec(bad_cnt);
     pion_rc_dec(w);
     printf("[PASS] mt_exec_capture_no_fd_leak (8 threads x 40 capture+spawn, no inherited pipe fds)\n");
