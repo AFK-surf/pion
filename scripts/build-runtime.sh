@@ -239,7 +239,7 @@ case "$UNAME_S:$UNAME_M" in
     fi
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
-    STRIP_MODE="none"
+    STRIP_MODE="coff"
     # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`
     # cannot tell, the toolchain in use decides (scripts/win-arch.sh).
     . "$ROOT_DIR/scripts/win-arch.sh"
@@ -251,6 +251,7 @@ case "$UNAME_S:$UNAME_M" in
         # them on COFF), so it carries ~12 KB of relocations: its own budget.
         RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
         RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
+        STRIP_MODE="none"
         RT_BUDGET=73728
         ;;
     esac
@@ -445,7 +446,7 @@ set +f
 
 if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
   strip -x "$RT_OBJ"
-elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$RT_OBJ"
 fi
 
