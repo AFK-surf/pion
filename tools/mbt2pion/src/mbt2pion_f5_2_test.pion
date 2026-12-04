@@ -1285,4 +1285,67 @@ test "stage_a: per-file counter isolation prevents cross-file diff cascade (Patr
   }
   assert_true(!str_has(b_col, "let __mbt_su_b_1"), "fresh_temp must still avoid user ident __mbt_su_b_1 from another file")
   assert_true(str_has(b_col, "let __mbt_su_b_2"), "fresh_temp advances past package-wide user ident collision")
+
+  // `impl Trait for T with m` keeps cur_enclosing_fn == "top": must namespace lifted local fns by file_id
+  let impl_b =
+  "pub trait TrImpl { run(Self, Int) -> Int }\n" +
+  "pub struct BImpl { v : Int }\n" +
+  "pub impl TrImpl for BImpl with run(self, n) {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { self.v } else { go(k - 1) + 1 } }\n" +
+  "  go(n)\n" +
+  "}\n"
+  let impl_a_v1 =
+  "pub struct AImpl { v : Int }\n" +
+  "pub impl TrImpl for AImpl with run(self, n) { self.v + n }\n"
+  let impl_a_v2 =
+  "pub struct AImpl { v : Int }\n" +
+  "pub impl TrImpl for AImpl with run(self, n) {\n" +
+  "  fn go(k : Int) -> Int { if k <= 0 { self.v } else { go(k - 1) + 2 } }\n" +
+  "  go(n)\n" +
+  "}\n"
+  let ri1 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: impl_a_v1, is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: impl_b, is_test: false },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  let ri2 = transpile_package(
+    [
+      SourceFile::{ rel_path: "a.mbt", content: impl_a_v2, is_test: false },
+      SourceFile::{ rel_path: "b.mbt", content: impl_b, is_test: false },
+    ],
+    empty_api_map(),
+    default_recipes(),
+    [],
+    [],
+    opts,
+    [],
+    false,
+    fn(_) { "{\"ok\":true,\"diagnostics\":[]}" },
+  )
+  assert_eq(ri1.blockers, 0)
+  assert_eq(ri2.blockers, 0)
+  let mut ib1 = ""
+  let mut ib2 = ""
+  let mut ia2 = ""
+  for f in ri1.files {
+    if f.rel_path == "b.pion" { ib1 = f.content }
+  }
+  for f in ri2.files {
+    if f.rel_path == "b.pion" { ib2 = f.content }
+    if f.rel_path == "a.pion" { ia2 = f.content }
+  }
+  assert_true(ib1 == ib2, "adding recursive local fn in a.mbt impl-with must leave b.pion byte-identical")
+  assert_true(
+    str_has(ia2, "fn __mbt_local_a_mbt_top_go_1") && str_has(ib2, "fn __mbt_local_b_mbt_top_go_1"),
+    "impl-with lifted local fns must be file_id-namespaced",
+  )
 }
