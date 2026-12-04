@@ -786,6 +786,10 @@ struct SigCbState {
   mut fdep_idx : Int
   mut fcallp_idx : Int
   mut fret_idx : Int
+  mut last_ctx_id : Int
+  mut last_local_gen : Int
+  mut last_slot_gen : Int
+  mut last_cslot_n : Int
 }
 
 ///|
@@ -848,6 +852,12 @@ struct SigDepCtx {
   dep_w_kind : Array[Int]
   dep_w_expr : Array[Expr]
   dep_w_binds : Array[Array[String]]
+  ctx_id : Int
+  shared_ctx_seq : Array[Int]
+  mut local_gen : Int
+  shared_slot_gen : Array[Int]
+  slot_birth : Map[String, Int]
+  outer_slot_watermark : Int
 }
 
 ///|
@@ -1023,6 +1033,12 @@ fn sig_dep_ctx_new(
     dep_w_kind: [],
     dep_w_expr: [],
     dep_w_binds: [],
+    ctx_id: 0,
+    shared_ctx_seq: [1],
+    local_gen: 0,
+    shared_slot_gen: [0],
+    slot_birth: Map([]),
+    outer_slot_watermark: 1000000000,
   }
 }
 
@@ -1033,6 +1049,8 @@ fn sig_dep_ctx_child_for_cb(
   param_idx : Map[String, Int],
   param_depth : Map[String, Int],
 ) -> SigDepCtx {
+  let cid = parent.shared_ctx_seq[0]
+  parent.shared_ctx_seq[0] = cid + 1
   SigDepCtx::{
     resolved_methods: parent.resolved_methods,
     last_rm_file: parent.last_rm_file,
@@ -1091,6 +1109,12 @@ fn sig_dep_ctx_child_for_cb(
     dep_w_kind: parent.dep_w_kind,
     dep_w_expr: parent.dep_w_expr,
     dep_w_binds: parent.dep_w_binds,
+    ctx_id: cid,
+    shared_ctx_seq: parent.shared_ctx_seq,
+    local_gen: 0,
+    shared_slot_gen: parent.shared_slot_gen,
+    slot_birth: parent.slot_birth,
+    outer_slot_watermark: parent.slot_birth.length(),
   }
 }
 
@@ -1122,6 +1146,7 @@ fn sig_local_callable_set_entry(
       }
     None => ctx.local_callables.set(name, [entry])
   }
+  ctx.local_gen = ctx.local_gen + 1
 }
 
 ///|
@@ -1204,6 +1229,85 @@ fn sig_cslot_is_dirty(ctx : SigDepCtx, ck : String) -> Bool {
 }
 
 ///|
+fn sig_union_str_array_changed(cur : Array[String], extra : Array[String]) -> Bool {
+  let prev = cur.length()
+  sig_union_str_array(cur, extra)
+  cur.length() != prev
+}
+
+///|
+fn sig_bump_slot_gen(ctx : SigDepCtx, sk : String) -> Unit {
+  ctx.local_gen = ctx.local_gen + 1
+  match ctx.slot_birth.get(sk) {
+    Some(b) =>
+      if b < ctx.outer_slot_watermark {
+        ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
+      }
+    None => ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
+  }
+}
+
+///|
+fn sig_cslot_mark_dirty(ctx : SigDepCtx, ck : String) -> Unit {
+  if !sig_cslot_is_dirty(ctx, ck) {
+    ctx.cslot_dirty.set(ck, true)
+    sig_bump_slot_gen(ctx, ck)
+  }
+}
+
+///|
+fn sig_mut_slot_merge(
+  ctx : SigDepCtx,
+  slot_key : String,
+  targets : Array[String],
+  exact_and : Bool,
+  psrcs : Array[String],
+) -> Unit {
+  let mut changed = false
+  if targets.length() > 0 {
+    match ctx.mut_slot_targets.get(slot_key) {
+      Some(cur) =>
+        if sig_union_str_array_changed(cur, targets) {
+          changed = true
+        }
+      None => {
+        ctx.mut_slot_targets.set(slot_key, sig_writable_strs(targets, ctx.empty_strs))
+        changed = true
+      }
+    }
+  } else if !ctx.mut_slot_targets.contains(slot_key) {
+    ctx.mut_slot_targets.set(slot_key, [])
+    changed = true
+  }
+  let prev_ex = match ctx.mut_slot_exact.get(slot_key) {
+    Some(b) => b
+    None => false
+  }
+  let next_ex = prev_ex && exact_and
+  if next_ex != prev_ex {
+    ctx.mut_slot_exact.set(slot_key, next_ex)
+    changed = true
+  }
+  if psrcs.length() > 0 {
+    match ctx.mut_slot_param_srcs.get(slot_key) {
+      Some(cur) =>
+        if sig_union_str_array_changed(cur, psrcs) {
+          changed = true
+        }
+      None => {
+        let sp : Array[String] = []
+        sig_union_str_array(sp, psrcs)
+        ctx.mut_slot_param_srcs.set(slot_key, sp)
+        changed = true
+      }
+    }
+  }
+  if changed {
+    sig_bump_slot_gen(ctx, slot_key)
+  }
+}
+
+///|
 fn sig_cslot_new(ctx : SigDepCtx) -> String {
   let ck = "$cslot_" + ctx.cb_prefix + ctx.cb_counter.to_string()
   ctx.cb_counter = ctx.cb_counter + 1
@@ -1212,6 +1316,7 @@ fn sig_cslot_new(ctx : SigDepCtx) -> String {
   ctx.cslot_ref_keys.set(ck, [])
   ctx.cslot_dirty.set(ck, false)
   ctx.cslot_order.push(ck)
+  ctx.slot_birth.set(ck, ctx.slot_birth.length())
   ck
 }
 
@@ -1240,6 +1345,8 @@ fn sig_mark_all_cslots_dirty(ctx : SigDepCtx) -> Unit {
   let n = ctx.cslot_order.length()
   if n > ctx.cslot_dirty_prefix_max[0] {
     ctx.cslot_dirty_prefix_max[0] = n
+    ctx.local_gen = ctx.local_gen + 1
+    ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
   }
 }
 
@@ -1304,33 +1411,73 @@ fn sig_sort_ints(arr : Array[Int]) -> Unit {
 }
 
 ///|
-fn sig_cslot_add_targets(ctx : SigDepCtx, ck : String, ts : Array[String]) -> Unit {
+fn sig_cslot_add_targets_mode(
+  ctx : SigDepCtx,
+  ck : String,
+  ts : Array[String],
+  bump : Bool,
+) -> Unit {
   if ts.length() == 0 {
     return
   }
-  match ctx.cslot_targets.get(ck) {
-    Some(cur) => sig_union_str_array(cur, ts)
+  let changed = match ctx.cslot_targets.get(ck) {
+    Some(cur) => sig_union_str_array_changed(cur, ts)
     None => {
       let arr : Array[String] = []
       sig_union_str_array(arr, ts)
       ctx.cslot_targets.set(ck, arr)
+      arr.length() > 0
     }
+  }
+  if bump && changed {
+    sig_bump_slot_gen(ctx, ck)
+  }
+}
+
+///|
+fn sig_cslot_add_targets(ctx : SigDepCtx, ck : String, ts : Array[String]) -> Unit {
+  sig_cslot_add_targets_mode(ctx, ck, ts, true)
+}
+
+///|
+fn sig_cslot_add_field_mode(
+  ctx : SigDepCtx,
+  ck : String,
+  fkey : String,
+  ts : Array[String],
+  bump : Bool,
+) -> Unit {
+  if ts.length() == 0 {
+    return
+  }
+  let changed = match ctx.cslot_fields.get(ck) {
+    Some(fm) => {
+      let prev = match fm.get(fkey) {
+        Some(a) => a.length()
+        None => -1
+      }
+      sig_field_add_targets(fm, fkey, ts)
+      let after = match fm.get(fkey) {
+        Some(a) => a.length()
+        None => -1
+      }
+      after != prev
+    }
+    None => {
+      let fm : Map[String, Array[String]] = Map([])
+      sig_field_add_targets(fm, fkey, ts)
+      ctx.cslot_fields.set(ck, fm)
+      true
+    }
+  }
+  if bump && changed {
+    sig_bump_slot_gen(ctx, ck)
   }
 }
 
 ///|
 fn sig_cslot_add_field(ctx : SigDepCtx, ck : String, fkey : String, ts : Array[String]) -> Unit {
-  if ts.length() == 0 {
-    return
-  }
-  match ctx.cslot_fields.get(ck) {
-    Some(fm) => sig_field_add_targets(fm, fkey, ts)
-    None => {
-      let fm : Map[String, Array[String]] = Map([])
-      sig_field_add_targets(fm, fkey, ts)
-      ctx.cslot_fields.set(ck, fm)
-    }
-  }
+  sig_cslot_add_field_mode(ctx, ck, fkey, ts, true)
 }
 
 ///|
@@ -1348,14 +1495,24 @@ fn sig_mark_mut_place_dirty(e : Expr, bound : Map[String, Int], ctx : SigDepCtx)
     match sig_local_callable_get_entry(bound, ctx, rname) {
       Some(entry) => {
         if entry.slot_key != "" {
-          ctx.mut_slot_exact.set(entry.slot_key, false)
+          let prev_ex = match ctx.mut_slot_exact.get(entry.slot_key) {
+            Some(b) => b
+            None => false
+          }
+          if prev_ex {
+            ctx.mut_slot_exact.set(entry.slot_key, false)
+            sig_bump_slot_gen(ctx, entry.slot_key)
+          }
         }
         let mut ci = 0
         while ci < entry.cslots.length() {
-          ctx.cslot_dirty.set(entry.cslots[ci], true)
+          sig_cslot_mark_dirty(ctx, entry.cslots[ci])
           ci = ci + 1
         }
-        entry.exact = false
+        if entry.exact {
+          entry.exact = false
+          ctx.local_gen = ctx.local_gen + 1
+        }
       }
       None => ()
     }
@@ -1375,7 +1532,7 @@ fn sig_mark_container_alias_dirty(e : Expr, bound : Map[String, Int], ctx : SigD
           Some(entry) => {
             let mut ci = 0
             while ci < entry.cslots.length() {
-              ctx.cslot_dirty.set(entry.cslots[ci], true)
+              sig_cslot_mark_dirty(ctx, entry.cslots[ci])
               ci = ci + 1
             }
           }
@@ -1846,22 +2003,26 @@ fn sig_eval_local_let_rhs(
   let mut fields_exact = false
   let is_exact = match unwrapped {
     EArrayLit(xs, sp) => {
-      let ck = sig_cslot_for_site(ctx, "lit:" + span_key(sp))
+      let site_k = "lit:" + span_key(sp)
+      let existed = ctx.cslot_by_site.contains(site_k)
+      let ck = sig_cslot_for_site(ctx, site_k)
       cslots.push(ck)
       let mut xi = 0
       while xi < xs.length() {
         let elt : Array[String] = []
         let efwd : Array[Int] = []
         let _ = sig_extract_callable_targets(xs[xi], bound, ctx, elt, efwd)
-        sig_cslot_add_targets(ctx, ck, elt)
-        sig_cslot_add_field(ctx, ck, xi.to_string(), elt)
+        sig_cslot_add_targets_mode(ctx, ck, elt, existed)
+        sig_cslot_add_field_mode(ctx, ck, xi.to_string(), elt, existed)
         xi = xi + 1
       }
       lt.push(ck)
       false
     }
     ETuple(xs, sp) => {
-      let ck = sig_cslot_for_site(ctx, "lit:" + span_key(sp))
+      let site_k = "lit:" + span_key(sp)
+      let existed = ctx.cslot_by_site.contains(site_k)
+      let ck = sig_cslot_for_site(ctx, site_k)
       cslots.push(ck)
       let mut xi = 0
       while xi < xs.length() {
@@ -1870,15 +2031,17 @@ fn sig_eval_local_let_rhs(
         let elt : Array[String] = []
         sig_union_str_array(elt, xev.targets)
         sig_union_str_array(elt, xev.cslots)
-        sig_cslot_add_targets(ctx, ck, elt)
-        sig_cslot_add_field(ctx, ck, xi.to_string(), elt)
+        sig_cslot_add_targets_mode(ctx, ck, elt, existed)
+        sig_cslot_add_field_mode(ctx, ck, xi.to_string(), elt, existed)
         xi = xi + 1
       }
       lt.push(ck)
       false
     }
     EStructLit(_, spread_opt, sfields, sp) => {
-      let ck = sig_cslot_for_site(ctx, "lit:" + span_key(sp))
+      let site_k = "lit:" + span_key(sp)
+      let existed = ctx.cslot_by_site.contains(site_k)
+      let ck = sig_cslot_for_site(ctx, site_k)
       cslots.push(ck)
       let mut si = 0
       while si < sfields.length() {
@@ -1888,8 +2051,8 @@ fn sig_eval_local_let_rhs(
         let ft : Array[String] = []
         let ffwd : Array[Int] = []
         let f_exact = sig_extract_callable_targets(sfields[si].value, bound, ctx, ft, ffwd)
-        sig_cslot_add_targets(ctx, ck, ft)
-        sig_cslot_add_field(ctx, ck, "." + sfields[si].name, ft)
+        sig_cslot_add_targets_mode(ctx, ck, ft, existed)
+        sig_cslot_add_field_mode(ctx, ck, "." + sfields[si].name, ft, existed)
         if f_exact && (ft.length() > 0 || fp.length() > 0) {
           field_targets.set(sfields[si].name, ft)
           field_param_srcs.set(sfields[si].name, fp)
@@ -1898,12 +2061,16 @@ fn sig_eval_local_let_rhs(
       }
       match spread_opt {
         Some(se) => {
-          ctx.cslot_dirty.set(ck, true)
+          if existed {
+            sig_cslot_mark_dirty(ctx, ck)
+          } else {
+            ctx.cslot_dirty.set(ck, true)
+          }
           sig_collect_expr_param_srcs(se, bound, ctx, param_srcs)
           let st : Array[String] = []
           let sfwd : Array[Int] = []
           let _ = sig_extract_callable_targets(se, bound, ctx, st, sfwd)
-          sig_cslot_add_targets(ctx, ck, st)
+          sig_cslot_add_targets_mode(ctx, ck, st, existed)
         }
         None => {
           fields_exact = true
@@ -1994,12 +2161,18 @@ fn sig_eval_local_let_rhs(
         }
         false
       } else if sig_is_fresh_container_ctor(callee, bound) {
-        let ck = sig_cslot_for_site(ctx, "ctor:" + span_key(sp))
+        let site_k = "ctor:" + span_key(sp)
+        let existed = ctx.cslot_by_site.contains(site_k)
+        let ck = sig_cslot_for_site(ctx, site_k)
         cslots.push(ck)
         match callee {
           EPath(qual, mem, _) =>
             if (qual == "Array" || qual == "FixedArray") && mem == "make" {
-              ctx.cslot_dirty.set(ck, true)
+              if existed {
+                sig_cslot_mark_dirty(ctx, ck)
+              } else {
+                ctx.cslot_dirty.set(ck, true)
+              }
             }
           _ => ()
         }
@@ -2009,7 +2182,7 @@ fn sig_eval_local_let_rhs(
           let at : Array[String] = []
           let afwd : Array[Int] = []
           let _ = sig_extract_callable_targets(cargs[ai], bound, ctx, at, afwd)
-          sig_cslot_add_targets(ctx, ck, at)
+          sig_cslot_add_targets_mode(ctx, ck, at, existed)
           ai = ai + 1
         }
         lt.push(ck)
@@ -2153,25 +2326,7 @@ fn sig_commit_local_let(
     let slot_key = if msite != "" {
       match ctx.mut_slot_by_site.get(msite) {
         Some(existing) => {
-          match ctx.mut_slot_targets.get(existing) {
-            Some(cur) => sig_union_str_array(cur, ev.targets)
-            None => ctx.mut_slot_targets.set(existing, sig_writable_strs(ev.targets, ctx.empty_strs))
-          }
-          let prev_ex = match ctx.mut_slot_exact.get(existing) {
-            Some(b) => b
-            None => false
-          }
-          ctx.mut_slot_exact.set(existing, prev_ex && ev.exact)
-          if ev.param_srcs.length() > 0 {
-            match ctx.mut_slot_param_srcs.get(existing) {
-              Some(cur) => sig_union_str_array(cur, ev.param_srcs)
-              None => {
-                let sp : Array[String] = []
-                sig_union_str_array(sp, ev.param_srcs)
-                ctx.mut_slot_param_srcs.set(existing, sp)
-              }
-            }
-          }
+          sig_mut_slot_merge(ctx, existing, ev.targets, ev.exact, ev.param_srcs)
           existing
         }
         None => {
@@ -2181,6 +2336,7 @@ fn sig_commit_local_let(
           ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
           ctx.mut_slot_exact.set(sk, ev.exact)
           ctx.mut_slot_order.push(sk)
+          ctx.slot_birth.set(sk, ctx.slot_birth.length())
           if ev.param_srcs.length() > 0 {
             let sp : Array[String] = []
             sig_union_str_array(sp, ev.param_srcs)
@@ -2195,6 +2351,7 @@ fn sig_commit_local_let(
       ctx.mut_slot_targets.set(sk, sig_writable_strs(ev.targets, ctx.empty_strs))
       ctx.mut_slot_exact.set(sk, ev.exact)
       ctx.mut_slot_order.push(sk)
+      ctx.slot_birth.set(sk, ctx.slot_birth.length())
       if ev.param_srcs.length() > 0 {
         let sp : Array[String] = []
         sig_union_str_array(sp, ev.param_srcs)
@@ -2309,9 +2466,10 @@ fn sig_assign_local(
   if sig_is_trivial_value_expr(rhs) {
     match sig_local_callable_get_entry(bound, ctx, name) {
       Some(entry) => {
+        ctx.local_gen = ctx.local_gen + 1
         let mut dci = 0
         while dci < entry.cslots.length() {
-          ctx.cslot_dirty.set(entry.cslots[dci], true)
+          sig_cslot_mark_dirty(ctx, entry.cslots[dci])
           dci = dci + 1
         }
         if entry.slot_key != "" {
@@ -2323,10 +2481,7 @@ fn sig_assign_local(
           } else {
             entry.cslot_unknown = true
           }
-          if !ctx.mut_slot_targets.contains(entry.slot_key) {
-            ctx.mut_slot_targets.set(entry.slot_key, [])
-          }
-          ctx.mut_slot_exact.set(entry.slot_key, false)
+          sig_mut_slot_merge(ctx, entry.slot_key, ctx.empty_strs, false, ctx.empty_strs)
         } else {
           entry.exact = false
         }
@@ -2342,9 +2497,10 @@ fn sig_assign_local(
   sig_collect_expr_param_srcs(rhs, bound, ctx, rhs_psrcs)
   match sig_local_callable_get_entry(bound, ctx, name) {
     Some(entry) => {
+      ctx.local_gen = ctx.local_gen + 1
       let mut dci = 0
       while dci < entry.cslots.length() {
-        ctx.cslot_dirty.set(entry.cslots[dci], true)
+        sig_cslot_mark_dirty(ctx, entry.cslots[dci])
         dci = dci + 1
       }
       if rhs_psrcs.length() > 0 {
@@ -2385,7 +2541,7 @@ fn sig_assign_local(
             }
             match spread_opt {
               Some(se) => {
-                ctx.cslot_dirty.set(new_cslot, true)
+                sig_cslot_mark_dirty(ctx, new_cslot)
                 let st : Array[String] = []
                 let sfwd : Array[Int] = []
                 let _ = sig_extract_callable_targets(se, bound, ctx, st, sfwd)
@@ -2421,25 +2577,7 @@ fn sig_assign_local(
           sig_union_str_array(entry.cslots, rhs_cslots)
           entry.cslot_unknown = entry.cslot_unknown || rhs_cslot_unknown
         }
-        if rhs_psrcs.length() > 0 {
-          match ctx.mut_slot_param_srcs.get(entry.slot_key) {
-            Some(cur) => sig_union_str_array(cur, rhs_psrcs)
-            None => {
-              let sp : Array[String] = []
-              sig_union_str_array(sp, rhs_psrcs)
-              ctx.mut_slot_param_srcs.set(entry.slot_key, sp)
-            }
-          }
-        }
-        match ctx.mut_slot_targets.get(entry.slot_key) {
-          Some(cur) => sig_union_str_array(cur, lt)
-          None => ctx.mut_slot_targets.set(entry.slot_key, lt)
-        }
-        let prev_ex = match ctx.mut_slot_exact.get(entry.slot_key) {
-          Some(b) => b
-          None => false
-        }
-        ctx.mut_slot_exact.set(entry.slot_key, prev_ex && rhs_exact)
+        sig_mut_slot_merge(ctx, entry.slot_key, lt, rhs_exact, rhs_psrcs)
       } else {
         sig_union_str_array(entry.targets, lt)
         entry.exact = entry.exact && rhs_exact
@@ -2493,27 +2631,20 @@ fn sig_assign_container_elem(
     }
   }
   entry.fields_exact = false
+  ctx.local_gen = ctx.local_gen + 1
   let psrcs = sig_entry_all_param_srcs(entry, ctx)
   if psrcs.length() > 0 {
     sig_record_param_srcs_write(ctx, psrcs, rt)
   }
   if entry.slot_key != "" {
-    match ctx.mut_slot_targets.get(entry.slot_key) {
-      Some(cur) => sig_union_str_array(cur, rt)
-      None => ctx.mut_slot_targets.set(entry.slot_key, rt)
-    }
-    ctx.mut_slot_exact.set(entry.slot_key, false)
+    sig_mut_slot_merge(ctx, entry.slot_key, rt, false, ctx.empty_strs)
   }
   if entry.cslots.length() == 0 {
     let ck = sig_cslot_for_site(ctx, "elem:" + span_key(expr_span(lhs)))
     entry.cslots.push(ck)
     sig_union_str_array(entry.targets, [ck])
     if entry.slot_key != "" {
-      match ctx.mut_slot_targets.get(entry.slot_key) {
-        Some(cur) => sig_union_str_array(cur, [ck])
-        None => ctx.mut_slot_targets.set(entry.slot_key, [ck])
-      }
-      ctx.mut_slot_exact.set(entry.slot_key, false)
+      sig_mut_slot_merge(ctx, entry.slot_key, [ck], false, ctx.empty_strs)
     }
   }
   let mut ci = 0
@@ -2526,13 +2657,13 @@ fn sig_assign_container_elem(
           let k = sig_parse_nonneg_int(ks)
           sig_cslot_add_field(ctx, ck, k.to_string(), rt)
         } else {
-          ctx.cslot_dirty.set(ck, true)
+          sig_cslot_mark_dirty(ctx, ck)
         }
       EField(EIdent(_, _), fname, _) => {
         let fkey = if sig_is_digits(fname) { fname } else { "." + fname }
         sig_cslot_add_field(ctx, ck, fkey, rt)
       }
-      _ => ctx.cslot_dirty.set(ck, true)
+      _ => sig_cslot_mark_dirty(ctx, ck)
     }
     ci = ci + 1
   }
@@ -3215,8 +3346,13 @@ fn sig_local_callable_prune(
   let d = sig_bound_depth(bound, name)
   match ctx.local_callables.get(name) {
     Some(stack) => {
+      let mut popped = false
       while stack.length() > 0 && stack[stack.length() - 1].depth > d {
         let _ = stack.pop()
+        popped = true
+      }
+      if popped {
+        ctx.local_gen = ctx.local_gen + 1
       }
     }
     None => ()
@@ -3702,10 +3838,22 @@ fn sig_materialize_closure(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> String {
+  let mut verify_hit = false
   let st = match ctx.cb_by_site.get(csite) {
     Some(existing_key) =>
       match ctx.cb_states.get(existing_key) {
-        Some(existing_st) => existing_st
+        Some(existing_st) => {
+          if existing_st.last_ctx_id == ctx.ctx_id &&
+            existing_st.last_local_gen == ctx.local_gen &&
+            existing_st.last_slot_gen == ctx.shared_slot_gen[0] &&
+            existing_st.last_cslot_n == ctx.cslot_order.length() {
+            if SIG_VERIFY_CB_CACHE.load() == 0 {
+              return existing_key
+            }
+            verify_hit = true
+          }
+          existing_st
+        }
         None => {
           let cpnames : Array[String] = []
           let mut cpi0 = 0
@@ -3732,6 +3880,10 @@ fn sig_materialize_closure(
             fdep_idx: -1,
             fcallp_idx: -1,
             fret_idx: -1,
+            last_ctx_id: -1,
+            last_local_gen: -1,
+            last_slot_gen: -1,
+            last_cslot_n: -1,
           }
           ctx.cb_states.set(existing_key, fresh)
           ctx.cb_order.push(existing_key)
@@ -3766,6 +3918,10 @@ fn sig_materialize_closure(
         fdep_idx: -1,
         fcallp_idx: -1,
         fret_idx: -1,
+        last_ctx_id: -1,
+        last_local_gen: -1,
+        last_slot_gen: -1,
+        last_cslot_n: -1,
       }
       ctx.cb_by_site.set(csite, cb_key)
       ctx.cb_states.set(cb_key, fresh)
@@ -3773,6 +3929,26 @@ fn sig_materialize_closure(
       fresh
     }
   }
+  let slot_gen_before = ctx.shared_slot_gen[0]
+  let cslot_n_before = ctx.cslot_order.length()
+  let v_fdep = if verify_hit && st.fdep_idx >= 0 { ctx.extra_fdeps[st.fdep_idx] } else { "" }
+  let v_fcallp = if verify_hit && st.fcallp_idx >= 0 { ctx.extra_fdeps[st.fcallp_idx] } else { "" }
+  let v_fret = if verify_hit && st.fret_idx >= 0 { ctx.extra_fdeps[st.fret_idx] } else { "" }
+  let v_extra_n = ctx.extra_fdeps.length()
+  let v_id_n = st.ident_list.length()
+  let v_ca_n = st.call_list.length()
+  let v_fwd_n = st.fwd_callp_list.length()
+  let v_cb_pc_n = st.cb_param_calls.length()
+  let v_cb_pf_n = st.cb_param_fwds.length()
+  let v_mw_n = st.mut_param_writes.length()
+  let v_mf_n = st.mut_param_fwds.length()
+  let v_cmw_n = st.cb_mut_writes.length()
+  let v_cmf_n = st.cb_mut_fwds.length()
+  let v_links_n = ctx.slot_mut_links.length()
+  let v_hub_n = ctx.cslot_hub_lens.length()
+  let v_fw_n = ctx.field_write_order.length()
+  let v_fp_n = ctx.field_put_order.length()
+  let v_local_gen = ctx.local_gen
   let cbound = sig_clone_bound(bound)
   let cparam_idx : Map[String, Int] = Map([])
   let cparam_depth : Map[String, Int] = Map([])
@@ -3909,6 +4085,44 @@ fn sig_materialize_closure(
     } else {
       ctx.extra_fdeps[st.fret_idx] = fret_line
     }
+  }
+  if verify_hit {
+    let a_fdep = if st.fdep_idx >= 0 { ctx.extra_fdeps[st.fdep_idx] } else { "" }
+    let a_fcallp = if st.fcallp_idx >= 0 { ctx.extra_fdeps[st.fcallp_idx] } else { "" }
+    let a_fret = if st.fret_idx >= 0 { ctx.extra_fdeps[st.fret_idx] } else { "" }
+    if a_fdep != v_fdep ||
+      a_fcallp != v_fcallp ||
+      a_fret != v_fret ||
+      ctx.extra_fdeps.length() != v_extra_n ||
+      st.ident_list.length() != v_id_n ||
+      st.call_list.length() != v_ca_n ||
+      st.fwd_callp_list.length() != v_fwd_n ||
+      st.cb_param_calls.length() != v_cb_pc_n ||
+      st.cb_param_fwds.length() != v_cb_pf_n ||
+      st.mut_param_writes.length() != v_mw_n ||
+      st.mut_param_fwds.length() != v_mf_n ||
+      st.cb_mut_writes.length() != v_cmw_n ||
+      st.cb_mut_fwds.length() != v_cmf_n ||
+      ctx.slot_mut_links.length() != v_links_n ||
+      ctx.cslot_hub_lens.length() != v_hub_n ||
+      ctx.cslot_order.length() != cslot_n_before ||
+      ctx.shared_slot_gen[0] != slot_gen_before ||
+      ctx.field_write_order.length() != v_fw_n ||
+      ctx.field_put_order.length() != v_fp_n ||
+      ctx.local_gen != v_local_gen {
+      panic("PION_SIG_VERIFY_CB_CACHE mismatch on " + st.cb_key + " (site=" + csite + ")")
+    }
+  }
+  if ctx.shared_slot_gen[0] == slot_gen_before && ctx.cslot_order.length() == cslot_n_before {
+    st.last_ctx_id = ctx.ctx_id
+    st.last_local_gen = ctx.local_gen
+    st.last_slot_gen = slot_gen_before
+    st.last_cslot_n = cslot_n_before
+  } else {
+    st.last_ctx_id = -1
+    st.last_local_gen = -1
+    st.last_slot_gen = -1
+    st.last_cslot_n = -1
   }
   st.cb_key
 }
@@ -4631,18 +4845,27 @@ fn sig_format_call_desc(
                 }
               }
             } else {
-              let aev = sig_eval_local_let_rhs(inner, bound, ctx)
-              if aev.param_srcs.length() > 0 {
-                sig_record_param_srcs_fwd(ctx, aev.param_srcs, target, slot_key)
+              let unwrapped_inner = match inner {
+                EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x
+                x => x
               }
-              let mut ci2 = 0
-              while ci2 < aev.cslots.length() {
-                ctx.cslot_dirty.set(aev.cslots[ci2], true)
-                sig_add_slot_mut_link(ctx, aev.cslots[ci2] + "|" + target + "|" + slot_key)
-                ci2 = ci2 + 1
-              }
-              if aev.cslot_unknown {
-                sig_link_all_cslots_mut(ctx, target, slot_key, true)
+              match unwrapped_inner {
+                EClosure(_, _, _, _) => ()
+                _ => {
+                  let aev = sig_eval_local_let_rhs(inner, bound, ctx)
+                  if aev.param_srcs.length() > 0 {
+                    sig_record_param_srcs_fwd(ctx, aev.param_srcs, target, slot_key)
+                  }
+                  let mut ci2 = 0
+                  while ci2 < aev.cslots.length() {
+                    sig_cslot_mark_dirty(ctx, aev.cslots[ci2])
+                    sig_add_slot_mut_link(ctx, aev.cslots[ci2] + "|" + target + "|" + slot_key)
+                    ci2 = ci2 + 1
+                  }
+                  if aev.cslot_unknown {
+                    sig_link_all_cslots_mut(ctx, target, slot_key, true)
+                  }
+                }
               }
             }
           }
@@ -5550,12 +5773,9 @@ fn sig_collect_expr_deps(
                     let ck = sig_cslot_for_site(ctx, "mcall:" + span_key(sp))
                     e.cslots.push(ck)
                     sig_union_str_array(e.targets, [ck])
+                    ctx.local_gen = ctx.local_gen + 1
                     if e.slot_key != "" {
-                      match ctx.mut_slot_targets.get(e.slot_key) {
-                        Some(cur) => sig_union_str_array(cur, [ck])
-                        None => ctx.mut_slot_targets.set(e.slot_key, [ck])
-                      }
-                      ctx.mut_slot_exact.set(e.slot_key, false)
+                      sig_mut_slot_merge(ctx, e.slot_key, [ck], false, ctx.empty_strs)
                     }
                     Some(e)
                   } else {
@@ -5587,7 +5807,7 @@ fn sig_collect_expr_deps(
                 Some(entry) => {
                   let mut ci2 = 0
                   while ci2 < entry.cslots.length() {
-                    ctx.cslot_dirty.set(entry.cslots[ci2], true)
+                    sig_cslot_mark_dirty(ctx, entry.cslots[ci2])
                     ci2 = ci2 + 1
                   }
                   if entry.cslot_unknown {
@@ -5607,11 +5827,7 @@ fn sig_collect_expr_deps(
                       sig_cslot_hub_add_targets(ctx, at)
                     }
                     if entry.slot_key != "" {
-                      match ctx.mut_slot_targets.get(entry.slot_key) {
-                        Some(cur) => sig_union_str_array(cur, at)
-                        None => ctx.mut_slot_targets.set(entry.slot_key, at)
-                      }
-                      ctx.mut_slot_exact.set(entry.slot_key, false)
+                      sig_mut_slot_merge(ctx, entry.slot_key, at, false, ctx.empty_strs)
                     }
                     ai = ai + 1
                   }
@@ -6046,6 +6262,8 @@ fn sig_fallback_dirty_outer_cslots(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> Unit {
+  ctx.local_gen = ctx.local_gen + 1
+  ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
   let all_mut_targets : Array[String] = []
   let all_mut_psrcs : Array[String] = []
   let mut i = 0
@@ -16327,6 +16545,9 @@ pub struct ConstInitDemandResult {
 let SIG_DEMAND_VERIFY : AtomicInt = AtomicInt::new(0)
 
 ///|
+let SIG_VERIFY_CB_CACHE : AtomicInt = AtomicInt::new(0)
+
+///|
 let SIG_DEMAND_FORCE_FULL : AtomicInt = AtomicInt::new(0)
 
 ///|
@@ -16338,6 +16559,16 @@ let SIG_DEMAND_TRACE_LOG : Mutex[Array[String]] = Mutex::new([])
 ///|
 pub fn sig_set_verify_demand(enabled : Bool) -> Unit {
   SIG_DEMAND_VERIFY.store(if enabled { 1 } else { 0 })
+}
+
+///|
+pub fn sig_set_verify_cb_cache(enabled : Bool) -> Unit {
+  SIG_VERIFY_CB_CACHE.store(if enabled { 1 } else { 0 })
+}
+
+///|
+pub fn sig_get_verify_cb_cache() -> Bool {
+  SIG_VERIFY_CB_CACHE.load() != 0
 }
 
 ///|

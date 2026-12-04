@@ -1707,3 +1707,392 @@ test "sig_w4_sentinel_immutability_and_call_desc_parity" {
     true,
   )
 }
+
+///|
+test "sig: deep nested UI builder closures stay linear and preserve const-cycle parity" {
+  // Depth-14 nested receiver-method closure chain (`g0.box(fn(g1) { ... })`):
+  // exponential re-materialization would walk 3^14 (~4.8M) closure instances;
+  // generation-memoized `sig_materialize_closure` must finish in O(D) while preserving
+  // exact const-cycle detection at the deepest leaf.
+  // Under `PION_SIG_VERIFY_CB_CACHE=1` (which intentionally re-walks every hit),
+  // cap at depth 6 so full-suite verification stays fast while still checking nested hits.
+  let depth = if sig_get_verify_cb_cache() { 6 } else { 14 }
+  let leaf_ok = "g" + depth.to_string() + ".n + 1"
+  let leaf_cyc = "g" + depth.to_string() + ".n + A"
+  let mk_src = fn(leaf_expr : String) -> String {
+    let sb = StringBuilder()
+    sb.write_string("struct Builder { n : Int }\n")
+    sb.write_string("fn Builder::box(self : Builder, f : (Builder) -> Int) -> Int { f(self) }\n")
+    sb.write_string("fn build(g0 : Builder) -> Int {\n")
+    let mut i = 0
+    while i < depth {
+      sb.write_string("  g")
+      sb.write_string(i.to_string())
+      sb.write_string(".box(fn(g")
+      sb.write_string((i + 1).to_string())
+      sb.write_string(" : Builder) -> Int {\n")
+      i = i + 1
+    }
+    sb.write_string("  ")
+    sb.write_string(leaf_expr)
+    sb.write_string("\n")
+    i = 0
+    while i < depth {
+      sb.write_string("  })\n")
+      i = i + 1
+    }
+    sb.write_string("}\n")
+    sb.write_string("let A : Int = build(Builder::{ n: 1 })\n")
+    sb.to_string()
+  }
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_nested_builder_d14_ok",
+    ["sig_nested_builder_d14_ok.pion"],
+    [mk_src(leaf_ok)],
+    false,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_nested_builder_d14_cyc",
+    ["sig_nested_builder_d14_cyc.pion"],
+    [mk_src(leaf_cyc)],
+    true,
+  )
+}
+
+///|
+test "sig: closure materialization cache invalidates on loop, nested, self, and sibling mutations" {
+  // 1. Loop mutating an outer `let mut` callable across iterations.
+  let src_loop_outer =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  let mut f = ok
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run(fn() -> Int { f() })
+  #|    f = read_a
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_loop_outer",
+    ["sig_cb_cache_loop_outer.pion"],
+    [src_loop_outer],
+    true,
+  )
+
+  // 2. Loop mutating a `let mut` declared inside an outer closure (nested inner closure must re-materialize).
+  let src_loop_nested =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  run(fn() -> Int {
+  #|    let mut f = ok
+  #|    let mut i = 0
+  #|    let mut acc = 0
+  #|    while i < n {
+  #|      acc = acc + run(fn() -> Int { f() })
+  #|      f = read_a
+  #|      i = i + 1
+  #|    }
+  #|    acc
+  #|  })
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_loop_nested",
+    ["sig_cb_cache_loop_nested.pion"],
+    [src_loop_nested],
+    true,
+  )
+
+  // 3. Outer closure re-materialized across loop iterations -> nested closure in fresh child ctx must re-materialize.
+  let src_ctx_id =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper(n : Int) -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run(fn() -> Int {
+  #|      let f = arr[0]
+  #|      run(fn() -> Int { f() })
+  #|    })
+  #|    arr[0] = read_a
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_ctx_id",
+    ["sig_cb_cache_ctx_id.pion"],
+    [src_ctx_id],
+    true,
+  )
+
+  // 4. Self-mutating closure reading and then mutating an outer container slot.
+  let src_self_mut =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run2(cb : () -> Int) -> Int { cb() + cb() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  run2(fn() -> Int {
+  #|    let f = arr[0]
+  #|    arr[0] = read_a
+  #|    f()
+  #|  })
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_self_mut",
+    ["sig_cb_cache_self_mut.pion"],
+    [src_self_mut],
+    true,
+  )
+
+  // 5. Sibling closures in a container where the second mutates a shared outer cslot read by the first.
+  let src_sibling =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_pair(xs : Array[() -> Int]) -> Int { xs[0]() + xs[1]() }
+  #|fn helper(n : Int) -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    acc = acc + run_pair([
+  #|      fn() -> Int {
+  #|        let f = arr[0]
+  #|        f()
+  #|      },
+  #|      fn() -> Int {
+  #|        arr[0] = read_a
+  #|        0
+  #|      },
+  #|    ])
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_sibling",
+    ["sig_cb_cache_sibling.pion"],
+    [src_sibling],
+    true,
+  )
+
+  // 6. Private container created inside one sibling closure does not trigger spurious cycles in another.
+  let src_sibling_ok =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_pair(xs : Array[() -> Int]) -> Int { xs[0]() + xs[1]() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  run_pair([
+  #|    fn() -> Int {
+  #|      let priv_arr : Array[() -> Int] = [read_a]
+  #|      priv_arr.length()
+  #|    },
+  #|    fn() -> Int {
+  #|      let f = arr[0]
+  #|      f()
+  #|    },
+  #|  ])
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_sibling_ok",
+    ["sig_cb_cache_sibling_ok.pion"],
+    [src_sibling_ok],
+    false,
+  )
+
+  // 7. Strict cache-hit zero-change invariant verification (`sig_set_verify_cb_cache(true)`):
+  //    every cache hit re-walks the closure and panics if any emitted dep, link, hub,
+  //    cslot count, or generation counter changes. Exercises cslot-count key (`last_cslot_n`),
+  //    local_gen inside outer closures, shared_slot_gen watermark, self-mutation guard,
+  //    and loop-reused container literal (`existed=true`) invalidation.
+  let prev_verify_cb = sig_get_verify_cb_cache()
+  sig_set_verify_cb_cache(true)
+  let src_cslot_hub_key =
+  #|struct Holder { mut f : () -> Int }
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn keep(g : () -> Int) -> () -> Int { g }
+  #|fn helper() -> Int {
+  #|  let mut f = keep(ok)
+  #|  let h = Holder::{ f: fn() -> Int { run(f) } }
+  #|  let _ = h
+  #|  f = ok
+  #|  f()
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_cslot_hub_key",
+    ["sig_cb_cache_cslot_hub_key.pion"],
+    [src_cslot_hub_key],
+    false,
+  )
+
+  // Exercises `last_local_gen` when an inner-closure container becomes dirty via `arr.push`
+  // (`slot_birth >= outer_slot_watermark`, so `ctx_id`, `shared_slot_gen`, and `cslot_order.length()`
+  // all remain unchanged and only `local_gen` invalidates the nested closure).
+  let src_inner_cslot_local_gen =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper() -> Int {
+  #|  run(fn() -> Int {
+  #|    let arr : Array[() -> Int] = [ok]
+  #|    for _ in 0..2 {
+  #|      let _ = run(fn() -> Int {
+  #|        let f = arr[0]
+  #|        f()
+  #|      })
+  #|      arr.push(read_a)
+  #|    }
+  #|    0
+  #|  })
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_inner_cslot_local_gen",
+    ["sig_cb_cache_inner_cslot_local_gen.pion"],
+    [src_inner_cslot_local_gen],
+    true,
+  )
+
+  // Exercises `last_slot_gen` + `outer_slot_watermark`: sibling closure marks an outer
+  // cslot dirty (`arr.push`), changing sibling 1's emitted `#fdep` without touching
+  // parent `local_gen`, `ctx_id`, or `cslot_order.length()`.
+  let src_sibling_dirty_slot_gen =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_pair(a : () -> Int, b : () -> Int) -> Int { a() + b() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  for _ in 0..2 {
+  #|    let _ = run_pair(
+  #|      fn() -> Int {
+  #|        let f = arr[0]
+  #|        f()
+  #|      },
+  #|      fn() -> Int {
+  #|        arr.push(read_a)
+  #|        0
+  #|      },
+  #|    )
+  #|  }
+  #|  0
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_sibling_dirty_slot_gen",
+    ["sig_cb_cache_sibling_dirty_slot_gen.pion"],
+    [src_sibling_dirty_slot_gen],
+    true,
+  )
+
+  // Exercises the self-mutation fixpoint guard (`slot_gen_before`): iter 0 reads clean
+  // `arr[0]` then marks `arr` dirty via `arr.push(read_a)`, so iter 1 must re-walk even
+  // though `ctx_id`, `local_gen`, and `cslot_order.length()` are unchanged.
+  let src_self_mut_arr =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run(cb : () -> Int) -> Int { cb() }
+  #|fn helper() -> Int {
+  #|  let arr : Array[() -> Int] = [ok]
+  #|  for _ in 0..2 {
+  #|    let _ = run(fn() -> Int {
+  #|      let f = arr[0]
+  #|      arr.push(read_a)
+  #|      f()
+  #|    })
+  #|  }
+  #|  0
+  #|}
+  #|let A : Int = helper()
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_self_mut_arr",
+    ["sig_cb_cache_self_mut_arr.pion"],
+    [src_self_mut_arr],
+    true,
+  )
+
+  let src_loop_lit_existed =
+  #|fn read_a() -> Int { A }
+  #|fn ok() -> Int { 1 }
+  #|fn run_arr(xs : Array[() -> Int]) -> Int { xs[0]() }
+  #|fn helper(n : Int) -> Int {
+  #|  let mut f = ok
+  #|  let mut i = 0
+  #|  let mut acc = 0
+  #|  while i < n {
+  #|    let a : Array[() -> Int] = [f]
+  #|    acc = acc + run_arr([fn() -> Int {
+  #|      let g = a[0]
+  #|      g()
+  #|    }])
+  #|    f = read_a
+  #|    i = i + 1
+  #|  }
+  #|  acc
+  #|}
+  #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_loop_lit_existed",
+    ["sig_cb_cache_loop_lit_existed.pion"],
+    [src_loop_lit_existed],
+    true,
+  )
+
+  // Re-run cases 1..6 under strict cache-hit verification as well.
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_loop_outer",
+    ["sig_cb_cache_v_loop_outer.pion"],
+    [src_loop_outer],
+    true,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_loop_nested",
+    ["sig_cb_cache_v_loop_nested.pion"],
+    [src_loop_nested],
+    true,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_ctx_id",
+    ["sig_cb_cache_v_ctx_id.pion"],
+    [src_ctx_id],
+    true,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_self_mut",
+    ["sig_cb_cache_v_self_mut.pion"],
+    [src_self_mut],
+    true,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_sibling",
+    ["sig_cb_cache_v_sibling.pion"],
+    [src_sibling],
+    true,
+  )
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_cb_cache_v_sibling_ok",
+    ["sig_cb_cache_v_sibling_ok.pion"],
+    [src_sibling_ok],
+    false,
+  )
+  sig_set_verify_cb_cache(prev_verify_cb)
+}
