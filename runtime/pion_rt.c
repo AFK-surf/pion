@@ -4761,7 +4761,9 @@ static PION_NOINLINE PION_MINSIZE PION_IO_FN int pion_darwin_spawnp(
             }
         }
         if (rc == 0 && out_fd >= 0) {
-            rc = posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
+            rc = out_fd == STDOUT_FILENO
+                     ? posix_spawn_file_actions_addinherit_np(&actions, out_fd)
+                     : posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
         }
         if (rc == 0 && silence_stderr) {
             rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
@@ -4992,6 +4994,8 @@ static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr
 #ifdef __APPLE__
     int prc = pipe(pfd);
     if (prc == 0) {
+        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
         rc = pion_darwin_spawnp(&pid, argv, pfd[1], silence_stderr);
     }
 #else
