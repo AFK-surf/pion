@@ -3773,6 +3773,7 @@ amd64_coff_finish(FILE *outf)
 
 	Buf sym_buf = { 0 };
 	uint32_t n_coff_syms = 0;
+	uint32_t lit_seq = 0;
 
 	/* Step A: section symbol + aux for every section, with primary COMDAT symbol right after */
 	for (size_t i = 0; i < E0.nsecs; i++) {
@@ -3799,7 +3800,13 @@ amd64_coff_finish(FILE *outf)
 			uint32_t si = (uint32_t)s->coff_comdat_sym;
 			SymEnt *e = &E0.syms[si];
 			uint8_t name8[8];
-			coff_encode_name8(e->name, name8, &strtab, 0);
+			const char *cname = e->name;
+			char lbuf[16];
+			if (!e->is_export && e->st_type == STT_OBJECT && is_literal_label(e->name)) {
+				snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
+				cname = lbuf;
+			}
+			coff_encode_name8(cname, name8, &strtab, 0);
 			sym_to_coff[si] = n_coff_syms;
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, (int32_t)s->out_shndx,
 				e->st_type == STT_FUNC ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
@@ -3814,7 +3821,13 @@ amd64_coff_finish(FILE *outf)
 			continue;
 		SymEnt *e = &E0.syms[i];
 		uint8_t name8[8];
-		coff_encode_name8(e->name, name8, &strtab, 0);
+		const char *cname = e->name;
+		char lbuf[16];
+		if (e->defined && !e->is_export && e->st_type == STT_OBJECT && is_literal_label(e->name)) {
+			snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
+			cname = lbuf;
+		}
+		coff_encode_name8(cname, name8, &strtab, 0);
 		sym_to_coff[i] = n_coff_syms;
 		if (e->defined) {
 			Sec *s = &E0.secs[e->sec_idx];

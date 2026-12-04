@@ -213,6 +213,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define ELF64_STT_NOTYPE  0u
 #define ELF64_STT_OBJECT  1u
 #define ELF64_STT_FUNC    2u
+#define ELF64_STT_SECTION 3u
 #define ELF64_STT_TLS     6u
 
 #define ELF64_STV_HIDDEN  2u
@@ -335,6 +336,7 @@ typedef struct {
 	uint32_t elf_sh_type;
 	uint64_t elf_sh_flags;
 	int elf_has_sym;
+	int private_literal;
 	uint32_t elf_sh_name_off;
 	uint32_t elf_rela_sh_name_off;
 	uint64_t elf_fileoff;
@@ -350,6 +352,7 @@ typedef struct {
 	int is_export;
 	int is_common;
 	int is_fn;
+	int keep_name;
 	uint8_t elf_type;      /* ELF64 STT_* */
 	int sec_idx;
 	uint64_t offset;       /* offset in section, size (Mach-O/COFF common), or align (ELF common) */
@@ -575,6 +578,12 @@ sec_add_reloc_ex(int sec_idx, int32_t offset, uint32_t sym_idx, uint8_t pcrel, u
 			die("out of memory");
 	}
 	Reloc *r = &s->relocs[s->nrelocs++];
+	/* Only S + A relocations stay exact when `ld -r` moves a literal away
+	 * from offset 0 of a merged section; GOT, PLT and TLS forms resolve the
+	 * symbol itself and keep its name. */
+	if (M.obj_fmt == OBJ_ELF && type != R_AARCH64_ABS64 && type != R_AARCH64_ABS32 &&
+	    type != R_AARCH64_ADR_PREL_PG_HI21 && type != R_AARCH64_ADD_ABS_LO12_NC)
+		M.syms[sym_idx].keep_name = 1;
 	r->offset = offset;
 	r->sym_idx = sym_idx;
 	r->pcrel = pcrel;
@@ -653,6 +662,26 @@ sym_intern(const char *name)
 	e->sec_idx = -1;
 	M.sym_ht[slot] = idx + 1;
 	return idx;
+}
+
+/* Compiler-generated, unnamed string literals in the source language. */
+static int
+a64_is_literal_label(const char *name)
+{
+	const char *digits, *end;
+	int header;
+
+	if (strncmp(name, "pion_str_", 9) == 0) {
+		digits = name + 9;
+		header = 1;
+	} else if (strncmp(name, "pion_cstr_", 10) == 0) {
+		digits = name + 10;
+		header = 0;
+	} else
+		return 0;
+	for (end = digits; *end >= '0' && *end <= '9'; end++)
+		;
+	return end != digits && (header ? strcmp(end, "_hdr") == 0 : *end == 0);
 }
 
 /* A local of a Pion unit that pionc split into QBE chunks, exported only so
@@ -3344,6 +3373,8 @@ elf_dat_open_sec(int default_sec)
 			memcpy(sname + 8, M.dat_name, nlen + 1);
 			sec_idx = elf_add_sec(sname, ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC, al, 0);
 			free(sname);
+			if (!M.dat_lnk.export)
+				M.secs[sec_idx].private_literal = a64_is_literal_label(M.dat_name);
 		} else {
 			sec_idx = M.elf_rodata_sec;
 		}
@@ -3370,6 +3401,8 @@ elf_dat_open_sec(int default_sec)
 			memcpy(sname + 6, M.dat_name, nlen + 1);
 			sec_idx = elf_add_sec(sname, ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_WRITE, al, 0);
 			free(sname);
+			if (!M.dat_lnk.export)
+				M.secs[sec_idx].private_literal = a64_is_literal_label(M.dat_name);
 		} else {
 			sec_idx = M.elf_data_sec;
 		}
@@ -3773,12 +3806,23 @@ arm64_macho_finish(FILE *outf)
 	buf_put_u8(&strtab, 0); /* index 0 = "" */
 
 	Nlist64 *nlists = emalloc((M.nsyms ? M.nsyms : 1) * sizeof *nlists);
+	uint32_t lit_seq = 0;
 	for (uint32_t ni = 0; ni < pos; ni++) {
 		SymEnt *e = &M.syms[order[ni]];
 		Nlist64 *nl = &nlists[ni];
 		memset(nl, 0, sizeof *nl);
 		nl->n_strx = (uint32_t)strtab.len;
-		buf_put(&strtab, e->name, strlen(e->name) + 1);
+		/* Linker-private `l` prefix lets ld64 keep atom boundaries for
+		 * -dead_strip while omitting unnamed compiler literals from the
+		 * linked executable's LC_SYMTAB. */
+		if (e->defined && !e->is_export && !e->is_fn && e->name[0] == '_' &&
+		    a64_is_literal_label(e->name + 1)) {
+			char lbuf[24];
+			int ln = snprintf(lbuf, sizeof lbuf, "l.p.%u", lit_seq++);
+			buf_put(&strtab, lbuf, (size_t)ln + 1);
+		} else {
+			buf_put(&strtab, e->name, strlen(e->name) + 1);
+		}
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
 			nl->n_type = (uint8_t)(N_SECT | (e->is_export ? N_EXT : 0) |
@@ -4020,6 +4064,7 @@ arm64_coff_finish(FILE *outf)
 
 	Buf sym_buf = { 0 };
 	uint32_t n_coff_syms = 0;
+	uint32_t lit_seq = 0;
 
 	/* Step A: emit section symbol + aux for every section, and immediately
 	 * follow primary COMDAT sections with their COMDAT symbol (PE/COFF rule). */
@@ -4047,7 +4092,13 @@ arm64_coff_finish(FILE *outf)
 			uint32_t si = (uint32_t)s->coff_comdat_sym;
 			SymEnt *e = &M.syms[si];
 			uint8_t name8[8];
-			coff_encode_name8(e->name, name8, &strtab, 0);
+			const char *cname = e->name;
+			char lbuf[16];
+			if (!e->is_export && !e->is_fn && a64_is_literal_label(e->name)) {
+				snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
+				cname = lbuf;
+			}
+			coff_encode_name8(cname, name8, &strtab, 0);
 			sym_to_coff[si] = n_coff_syms;
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
 				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
@@ -4062,7 +4113,13 @@ arm64_coff_finish(FILE *outf)
 			continue;
 		SymEnt *e = &M.syms[i];
 		uint8_t name8[8];
-		coff_encode_name8(e->name, name8, &strtab, 0);
+		const char *cname = e->name;
+		char lbuf[16];
+		if (e->defined && !e->is_export && !e->is_fn && a64_is_literal_label(e->name)) {
+			snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
+			cname = lbuf;
+		}
+		coff_encode_name8(cname, name8, &strtab, 0);
 		sym_to_coff[i] = n_coff_syms;
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
@@ -4343,6 +4400,21 @@ arm64_elf_finish(FILE *outf)
 		SymEnt *e = &M.syms[order[ni]];
 		uint32_t out_idx = (ni < nlocal) ? (1u + ni) : (1u + ni + n_map_syms);
 		A64Elf64_Sym *es = &esyms[out_idx];
+		/* Mirror amd64/elf.c: a private literal owning its whole input section
+		 * can be referenced via a local STT_SECTION symbol with st_name == 0. */
+		if (e->defined && !e->is_export && !e->keep_name && e->elf_type == ELF64_STT_OBJECT &&
+		    M.secs[e->sec_idx].private_literal && e->offset == 0 &&
+		    e->size == M.secs[e->sec_idx].buf.len) {
+			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
+			es->st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_SECTION);
+			if (sidx >= ELF64_SHN_LORESERVE) {
+				es->st_shndx = ELF64_SHN_XINDEX;
+				xshndx[out_idx] = sidx;
+			} else {
+				es->st_shndx = (uint16_t)sidx;
+			}
+			continue;
+		}
 		es->st_name = elf_strtab_add(&strtab, e->name);
 		if (e->defined) {
 			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;

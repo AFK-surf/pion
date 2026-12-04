@@ -86,8 +86,8 @@ def check_ssa(prog, path, gen):
                 fail('%s: %s does not copy a word table' % (prog, name))
             if 'storew' in body:
                 fail('%s: %s still stores elements' % (prog, name))
-        words = re.findall(r'^(?:section "\.rodata" )?data \$(\S*i32_literal_\d+)_words = align 4 \{ (.*) \}$', ssa, re.M)
-        descs = re.findall(r'^data \$(\S*i32_literal_\d+) = align 8 \{ l (\d+), l (\d+), w 0, w 4, l \$(\S+) \}$', ssa, re.M)
+        words = re.findall(r'^(?:section "\.rodata" )?data \$(\S*i32_literal_[0-9a-f]+(?:_\d+)?)_words = align 4 \{ (.*) \}$', ssa, re.M)
+        descs = re.findall(r'^data \$(\S*i32_literal_[0-9a-f]+(?:_\d+)?) = align 8 \{ l (\d+), l (\d+), w 0, w 4, l \$(\S+) \}$', ssa, re.M)
         if len(words) != len(names) or len(descs) != len(names):
             fail('%s: %d word tables / %d descriptors, want %d' % (prog, len(words), len(descs), len(names)))
         sizes = {}
@@ -107,13 +107,16 @@ def check_ssa(prog, path, gen):
             if 'arr_copy' in small or 'i32_literal_' in small or small.count('storew ') < 15:
                 fail('edges: edge_small does not keep element stores')
         if prog == 'collide':
-            for sym in ('pion_i32_literal_0', 'pion_i32_literal_1_words'):
-                if not re.search(r'^export function w \$%s\(' % sym, ssa, re.M):
-                    fail('collide: export %s missing' % sym)
+            exports = re.findall(r'^export function w \$(pion_i32_literal_[0-9a-f]+(?:_words)?)\(', ssa, re.M)
+            if len(exports) != 2:
+                fail('collide: expected 2 colliding exports, got %r' % exports)
             used = set(d[0] for d in descs) | set(w[0] + '_words' for w in words)
-            if used & {'pion_i32_literal_0', 'pion_i32_literal_0_words',
-                       'pion_i32_literal_1', 'pion_i32_literal_1_words'}:
-                fail('collide: a word table took an exported C symbol: %r' % sorted(used))
+            for sym in exports:
+                base = sym[:-6] if sym.endswith('_words') else sym
+                if base in used or (base + '_words') in used:
+                    fail('collide: a word table took an exported C symbol %s: %r' % (sym, sorted(used)))
+                if (base + '_1') not in used:
+                    fail('collide: expected fallback %s_1 in %r' % (base, sorted(used)))
         return
     if prog == 'records':
         for name in ('entities', 'triples'):
