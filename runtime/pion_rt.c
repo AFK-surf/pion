@@ -3352,10 +3352,12 @@ PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     if (tail >= (uint64_t)c->cap) tail -= (uint64_t)c->cap;
     c->buf[tail] = val;
     c->count++;
-    if (c->recv_waiters > 0) {
-        pion_cv_signal(&c->not_empty);
-    }
+    int32_t wake = c->recv_waiters > 0;
     pion_mu_unlock(&c->mu);
+    /* Signal after unlocking so the woken receiver does not block straight
+     * back on the mutex this thread still holds. Waiters re-check the
+     * predicate in their loop; the caller's reference keeps `c` alive. */
+    if (wake) pion_cv_signal(&c->not_empty);
     return 1;
 }
 
@@ -3425,10 +3427,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
     int64_t v = c->buf[c->head];
     if (++c->head == c->cap) c->head = 0;
     c->count--;
-    if (c->send_waiters > 0) {
-        pion_cv_signal(&c->not_full);
-    }
+    int32_t wake = c->send_waiters > 0;
     pion_mu_unlock(&c->mu);
+    if (wake) pion_cv_signal(&c->not_full); /* after unlock, as in send */
     if (out_val) *out_val = v;
     return 1;
 }

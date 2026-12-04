@@ -1253,6 +1253,105 @@ static void chan_consumer(void *arg) {
     pion_atomic_fetch_add(e->cnt_atomic, local_cnt);
 }
 
+/* Lost-wakeup stress for the channel handoff: capacity-1 channels flip between
+ * empty and full on every message, so every send/recv crosses a waiter edge.
+ * (a) 16 producers x 16 consumers of scalars through one cap-1 channel;
+ * (b) a 32-thread ring of cap-1 channels passing one token 4,000 hops. */
+typedef struct RingEnv {
+    void *in;
+    void *next;
+    void *res;
+    int64_t hops;
+} RingEnv;
+
+static void ring_env_drop(void *p) {
+    RingEnv *e = (RingEnv *)p;
+    pion_rc_dec(e->in);
+    pion_rc_dec(e->next);
+    pion_rc_dec(e->res);
+}
+
+static void ring_worker(void *arg) {
+    RingEnv *e = (RingEnv *)arg;
+    int64_t v = 0;
+    while (pion_chan_recv(e->in, &v)) {
+        int32_t ok = pion_chan_send(v >= e->hops ? e->res : e->next, v >= e->hops ? v : v + 1);
+        assert(ok == 1);
+        (void)ok;
+    }
+}
+
+static void chan_scalar_producer(void *arg) {
+    ChanEnv *e = (ChanEnv *)arg;
+    for (int64_t i = 0; i < e->count; i++) {
+        int32_t ok = pion_chan_send(e->ch, e->start + i);
+        assert(ok == 1);
+        (void)ok;
+    }
+}
+
+static void chan_scalar_consumer(void *arg) {
+    ChanEnv *e = (ChanEnv *)arg;
+    int64_t local_sum = 0, local_cnt = 0, val = 0;
+    while (pion_chan_recv(e->ch, &val)) {
+        local_sum += val;
+        local_cnt++;
+    }
+    pion_atomic_fetch_add(e->sum_atomic, local_sum);
+    pion_atomic_fetch_add(e->cnt_atomic, local_cnt);
+}
+
+static void test_mt_channel_handoff_stress(void) {
+    const int n = 16;
+    const int64_t per = 2000;
+    void *ch = pion_chan_new(1, 0);
+    void *sum_a = pion_atomic_new(0);
+    void *cnt_a = pion_atomic_new(0);
+    void *cons = pion_scope_begin();
+    void *prod = pion_scope_begin();
+    for (int k = 0; k < 2 * n; k++) {
+        ChanEnv *e = (ChanEnv *)pion_alloc((uint32_t)sizeof(ChanEnv), PION_TAG_STRUCT, chan_env_drop);
+        pion_rc_inc(ch); pion_rc_inc(sum_a); pion_rc_inc(cnt_a);
+        e->ch = ch; e->sum_atomic = sum_a; e->cnt_atomic = cnt_a;
+        e->start = (k - n) * per + 1;
+        e->count = per;
+        if (k < n) pion_scope_spawn(cons, chan_scalar_consumer, e);
+        else pion_scope_spawn(prod, chan_scalar_producer, e);
+        pion_rc_dec(e);
+    }
+    pion_scope_end(prod);
+    pion_chan_close(ch);
+    pion_scope_end(cons);
+    const int64_t total = n * per;
+    assert(pion_atomic_load(cnt_a) == total);
+    assert(pion_atomic_load(sum_a) == total * (total + 1) / 2);
+    pion_rc_dec(ch); pion_rc_dec(sum_a); pion_rc_dec(cnt_a);
+
+    enum { RING = 32 };
+    const int64_t hops = 4000;
+    void *ring[RING];
+    for (int i = 0; i < RING; i++) ring[i] = pion_chan_new(1, 0);
+    void *res = pion_chan_new(1, 0);
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < RING; i++) {
+        RingEnv *e = (RingEnv *)pion_alloc((uint32_t)sizeof(RingEnv), PION_TAG_STRUCT, ring_env_drop);
+        pion_rc_inc(ring[i]); pion_rc_inc(ring[(i + 1) % RING]); pion_rc_inc(res);
+        e->in = ring[i]; e->next = ring[(i + 1) % RING]; e->res = res; e->hops = hops;
+        pion_scope_spawn(sc, ring_worker, e);
+        pion_rc_dec(e);
+    }
+    int64_t out = -1;
+    int32_t sent = pion_chan_send(ring[0], 0);
+    int32_t got = pion_chan_recv(res, &out);
+    assert(sent == 1 && got == 1 && out == hops);
+    (void)sent; (void)got;
+    for (int i = 0; i < RING; i++) pion_chan_close(ring[i]);
+    pion_scope_end(sc);
+    for (int i = 0; i < RING; i++) pion_rc_dec(ring[i]);
+    pion_rc_dec(res);
+    printf("[PASS] mt_channel_handoff_stress (16P16C cap-1 x 32000 msgs, 32-thread ring x %d hops)\n", (int)hops);
+}
+
 static void test_mt_channel_10k(void) {
     atomic_store(&g_drop_count, 0);
     const int64_t total_msgs = 10000;
@@ -6691,6 +6790,7 @@ int main(int argc, char **argv) {
     test_mt_shared_rc();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();
+    test_mt_channel_handoff_stress();
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();
     test_mt_nested_scope();
