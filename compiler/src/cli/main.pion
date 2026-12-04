@@ -9215,12 +9215,15 @@ fn drv_cstub_rt_inc_dirs(
 
 ///|
 /// Computes a length-prefixed fingerprint of environment variables and active
-/// macOS SDK symlinks that influence system header resolution when immutable
-/// OS/SDK headers are omitted from per-file `.deps` content hashing.
+/// macOS/iOS SDK identities (canonical path + `SDKSettings.json` content hash,
+/// whether `SDKROOT` is set or unset) that influence system header resolution
+/// when versioned OS/SDK/compiler-toolchain headers are omitted from per-file
+/// `.deps` content hashing.
 fn drv_cstub_sys_env_fp(
   world : World,
   qbe_target : String,
   sysroot : String,
+  hash_sys_hdrs : Bool,
 ) -> String {
   let sb = StringBuilder()
   let push_kv = fn(k : String, v : String) -> Unit {
@@ -9231,13 +9234,25 @@ fn drv_cstub_sys_env_fp(
     sb.write_string(v)
     sb.write_char('\n')
   }
-  push_kv("sysroot", sysroot)
-  let hash_sys = if drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1" {
-    "1"
-  } else {
-    "0"
+  let push_sdk_id = fn(tag : String, sdk_dir : String) -> Unit {
+    if sdk_dir.length() == 0 {
+      return
+    }
+    let canon = if fs_exists(world, sdk_dir) {
+      drv_cstub_canon_path(world, sdk_dir)
+    } else {
+      ""
+    }
+    push_kv(tag + "_canon", canon)
+    let settings_path = drv_join_path(sdk_dir, "SDKSettings.json")
+    let settings_hash = match drv_cas_sha256_file_uncached(settings_path) {
+      Some(h) => h
+      None => ""
+    }
+    push_kv(tag + "_settings", settings_hash)
   }
-  push_kv("hash_sys", hash_sys)
+  push_kv("sysroot", sysroot)
+  push_kv("hash_sys", if hash_sys_hdrs { "1" } else { "0" })
   let env_keys : Array[String] = [
     "CPATH",
     "C_INCLUDE_PATH",
@@ -9265,35 +9280,32 @@ fn drv_cstub_sys_env_fp(
   let os = drv_target_os(qbe_target)
   if c_cli_is_windows() == 0 && (os == "macos" || os == "ios") {
     let sdk_env = drv_env_str(world, "SDKROOT")
-    if sdk_env.length() == 0 {
+    if sdk_env.length() > 0 {
+      push_sdk_id("sdkroot", sdk_env)
+    } else {
       let xsel = match drv_fs_readlink("/var/db/xcode_select_link") {
         Some(v) => v
         None => ""
       }
       push_kv("xcode_select_link", xsel)
-      let clt_sdk = match
-        drv_fs_readlink("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
-      {
-        Some(v) => v
-        None => ""
-      }
-      push_kv("clt_macosx_sdk", clt_sdk)
+      push_sdk_id(
+        "clt_macosx_sdk",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+      )
       let dev_env = drv_env_str(world, "DEVELOPER_DIR")
       let active_dev = if dev_env.length() > 0 { dev_env } else { xsel }
       if active_dev.length() > 0 {
-        let xcode_sdk = match
-          drv_fs_readlink(
-            drv_join_path(
-              active_dev,
-              "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-            ),
-          )
-        {
-          Some(v) => v
-          None => ""
-        }
-        push_kv("xcode_macosx_sdk", xcode_sdk)
+        push_sdk_id(
+          "xcode_macosx_sdk",
+          drv_join_path(
+            active_dev,
+            "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+          ),
+        )
       }
+    }
+    if sysroot.length() > 0 {
+      push_sdk_id("sysroot_sdk", sysroot)
     }
   }
   sha256_hex(sb.to_string())
@@ -9342,6 +9354,7 @@ fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
 fn drv_cstub_hash_dep_headers(
   world : World,
   hdrs : Array[String],
+  sys_dirs : Array[String],
   file_hash_memo : Map[String, String],
 ) -> Option[String] {
   let sb = StringBuilder()
@@ -9361,6 +9374,13 @@ fn drv_cstub_hash_dep_headers(
     sb.write_string("\n")
     i = i + 1
   }
+  i = 0
+  while i < sys_dirs.length() {
+    sb.write_string("sysdir:")
+    sb.write_string(sys_dirs[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
   Some(sha256_hex(sb.to_string()))
 }
 
@@ -9371,6 +9391,7 @@ fn drv_cstub_hash_dep_headers(
 fn drv_cstub_hash_dep_headers_uncached(
   world : World,
   hdrs : Array[String],
+  sys_dirs : Array[String],
 ) -> Option[String] {
   let sb = StringBuilder()
   let mut i = 0
@@ -9386,6 +9407,13 @@ fn drv_cstub_hash_dep_headers_uncached(
     sb.write_string(p)
     sb.write_string(":")
     sb.write_string(h)
+    sb.write_string("\n")
+    i = i + 1
+  }
+  i = 0
+  while i < sys_dirs.length() {
+    sb.write_string("sysdir:")
+    sb.write_string(sys_dirs[i])
     sb.write_string("\n")
     i = i + 1
   }
@@ -9945,13 +9973,13 @@ fn drv_cstub_parse_nonneg_int(s : String) -> Int {
 }
 
 ///|
-/// Reads a `v3` `.deps` manifest (`v3\n<n>\n<hdrs...>\nabsent:<m>\n<absent...>\nsha256:<hex>\n`),
-/// strictly validating format version, both section counts, trailing newline,
-/// and whole-body SHA-256 integrity digest. Rejects any `v1`/`v2`/truncated/tampered file.
+/// Reads a `v4` `.deps` manifest (`v4\n<n>\n<hdrs...>\nsysdirs:<k>\n<sysdirs...>\nabsent:<m>\n<absent...>\nsha256:<hex>\n`),
+/// strictly validating format version, all section counts, trailing newline,
+/// and whole-body SHA-256 integrity digest. Rejects any `v1`/`v2`/`v3`/truncated/tampered file.
 fn drv_cstub_read_dep_manifest(
   world : World,
   dep_manifest_path : String,
-) -> Option[(Array[String], Array[String])] {
+) -> Option[(Array[String], Array[String], Array[String])] {
   match drv_lstat_regular_size(world, dep_manifest_path) {
     Some(_) => ()
     None => return None
@@ -9964,23 +9992,31 @@ fn drv_cstub_read_dep_manifest(
     return None
   }
   let lines = drv_split_lines(txt)
-  if lines.length() < 4 || lines[0] != "v3" {
+  if lines.length() < 5 || lines[0] != "v4" {
     return None
   }
   let hcount = drv_cstub_parse_nonneg_int(lines[1])
-  if hcount < 0 || lines.length() < hcount + 4 {
+  if hcount < 0 || lines.length() < hcount + 5 {
     return None
   }
-  let abs_hdr = lines[hcount + 2]
+  let sdir_hdr = lines[hcount + 2]
+  if !drv_starts_with(sdir_hdr, "sysdirs:") {
+    return None
+  }
+  let scount = drv_cstub_parse_nonneg_int(slice_str(sdir_hdr, 8, sdir_hdr.length()))
+  if scount < 0 || lines.length() < hcount + scount + 5 {
+    return None
+  }
+  let abs_hdr = lines[hcount + scount + 3]
   if !drv_starts_with(abs_hdr, "absent:") {
     return None
   }
   let acount = drv_cstub_parse_nonneg_int(slice_str(abs_hdr, 7, abs_hdr.length()))
-  if acount < 0 || lines.length() != hcount + acount + 4 {
+  if acount < 0 || lines.length() != hcount + scount + acount + 5 {
     return None
   }
   let body_sb = StringBuilder()
-  body_sb.write_string("v3\n")
+  body_sb.write_string("v4\n")
   body_sb.write_string(lines[1])
   body_sb.write_string("\n")
   let hdrs : Array[String] = []
@@ -9995,12 +10031,26 @@ fn drv_cstub_read_dep_manifest(
     body_sb.write_string("\n")
     i = i + 1
   }
+  body_sb.write_string(sdir_hdr)
+  body_sb.write_string("\n")
+  let sys_dirs : Array[String] = []
+  i = 0
+  while i < scount {
+    let l = lines[hcount + 3 + i]
+    if l.length() == 0 {
+      return None
+    }
+    sys_dirs.push(l)
+    body_sb.write_string(l)
+    body_sb.write_string("\n")
+    i = i + 1
+  }
   body_sb.write_string(abs_hdr)
   body_sb.write_string("\n")
   let absent : Array[String] = []
   i = 0
   while i < acount {
-    let l = lines[hcount + 3 + i]
+    let l = lines[hcount + scount + 4 + i]
     if l.length() == 0 {
       return None
     }
@@ -10010,24 +10060,34 @@ fn drv_cstub_read_dep_manifest(
     i = i + 1
   }
   let expected_tail = "sha256:" + sha256_hex(body_sb.to_string())
-  if lines[hcount + acount + 3] != expected_tail {
+  if lines[hcount + scount + acount + 4] != expected_tail {
     return None
   }
-  Some((hdrs, absent))
+  Some((hdrs, sys_dirs, absent))
 }
 
 ///|
 fn drv_cstub_format_dep_manifest(
   hdrs : Array[String],
+  sys_dirs : Array[String],
   absent : Array[String],
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("v3\n")
+  sb.write_string("v4\n")
   sb.write_string(hdrs.length().to_string())
   sb.write_string("\n")
   let mut i = 0
   while i < hdrs.length() {
     sb.write_string(hdrs[i])
+    sb.write_string("\n")
+    i = i + 1
+  }
+  sb.write_string("sysdirs:")
+  sb.write_string(sys_dirs.length().to_string())
+  sb.write_string("\n")
+  i = 0
+  while i < sys_dirs.length() {
+    sb.write_string(sys_dirs[i])
     sb.write_string("\n")
     i = i + 1
   }
@@ -10055,9 +10115,26 @@ fn drv_cstub_try_hit(
   absent_memo : Map[String, Bool],
 ) -> Option[String] {
   let dep_manifest_path = cache_dir + "/obj/cstub_dep_" + base_key + ".deps"
-  let (hdrs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
+  let (hdrs, sys_dirs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
     Some(v) => v
     None => return None
+  }
+  let mut sdi = 0
+  while sdi < sys_dirs.length() {
+    let sd = sys_dirs[sdi]
+    let mk = "sysdir:" + sd
+    let dir_ok = match absent_memo.get(mk) {
+      Some(v) => v
+      None => {
+        let v = fs_is_dir(world, sd)
+        absent_memo.set(mk, v)
+        v
+      }
+    }
+    if !dir_ok {
+      return None
+    }
+    sdi = sdi + 1
   }
   let mut ai = 0
   while ai < absent.length() {
@@ -10081,7 +10158,7 @@ fn drv_cstub_try_hit(
     }
     ai = ai + 1
   }
-  let hdrs_fp = match drv_cstub_hash_dep_headers(world, hdrs, file_hash_memo) {
+  let hdrs_fp = match drv_cstub_hash_dep_headers(world, hdrs, sys_dirs, file_hash_memo) {
     Some(v) => v
     None => return None
   }
@@ -10127,7 +10204,9 @@ fn drv_cstub_parse_and_hash_deps(
   pre_hash_ms : Int64,
   pre_snap : Map[String, String],
   search_dirs : Array[String],
-) -> Result[(Array[String], Array[String], String), String] {
+  hash_sys_hdrs : Bool,
+  sys_drive : String,
+) -> Result[(Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
     None => return Err("depfile_missing")
@@ -10173,10 +10252,11 @@ fn drv_cstub_parse_and_hash_deps(
       None => return Err("depfile_parse")
     }
   }
-  let hash_sys_hdrs = drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1"
-  let sys_drive = drv_windows_system_drive(world)
+  let all_hdrs : Array[String] = []
+  let seen_all : Map[String, Bool] = Map([])
   let hdrs : Array[String] = []
-  let seen : Map[String, Bool] = Map([])
+  let sys_dirs : Array[String] = []
+  let seen_sys_dirs : Map[String, Bool] = Map([])
   let mut i = 0
   while i < raw_deps.length() {
     let cp = drv_cstub_canon_path(world, raw_deps[i])
@@ -10184,17 +10264,27 @@ fn drv_cstub_parse_and_hash_deps(
       saw_src = true
     } else {
       let lp = drv_cstub_abs_lexical_path(world, raw_deps[i])
-      // Skip immutable OS/SDK/toolchain headers when BOTH lexical and canonical
-      // paths reside under whitelisted immutable system roots (preserving user
-      // `-isystem` dirs, `/usr/local`, `/opt`, and project symlinks into OS
-      // headers). `PION_CSTUB_HASH_SYS_HDRS=1` opts back into hashing all headers.
-      let skip_sys = !hash_sys_hdrs &&
-        lp.length() > 0 &&
-        cas_is_immutable_sys_header_path(lp, sys_drive) &&
-        cas_is_immutable_sys_header_path(cp, sys_drive)
-      if !skip_sys && lp.length() > 0 && !seen.contains(lp) {
-        seen.set(lp, true)
-        hdrs.push(lp)
+      if lp.length() > 0 && !seen_all.contains(lp) {
+        seen_all.set(lp, true)
+        all_hdrs.push(lp)
+        // Skip per-file content hashing ONLY for versioned immutable OS/SDK/toolchain
+        // headers when BOTH lexical and canonical paths match the whitelist (keeping
+        // `/usr/include`, MSYS2, `/usr/local`, `/opt`, user `-isystem`, and project
+        // symlinks hashed). Record canonical parent dirs in `sys_dirs` for existence
+        // checks on HIT, and ALWAYS keep `lp` in `all_hdrs` so `absent:` shadow
+        // candidates still catch newly added project headers shadowing system headers.
+        let skip_sys = !hash_sys_hdrs &&
+          cas_is_immutable_sys_header_path(lp, sys_drive) &&
+          cas_is_immutable_sys_header_path(cp, sys_drive)
+        if skip_sys {
+          let pd = drv_parent_dir(cp)
+          if pd.length() > 0 && !seen_sys_dirs.contains(pd) {
+            seen_sys_dirs.set(pd, true)
+            sys_dirs.push(pd)
+          }
+        } else {
+          hdrs.push(lp)
+        }
       }
     }
     i = i + 1
@@ -10202,14 +10292,17 @@ fn drv_cstub_parse_and_hash_deps(
   if !saw_src {
     return Err("src_missing")
   }
-  // 1. Hash all headers uncached FIRST.
+  // 1. Hash all tracked headers + skipped immutable SDK dirs uncached FIRST.
   drv_sort_strings(hdrs)
-  let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, hdrs) {
+  drv_sort_strings(sys_dirs)
+  let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, hdrs, sys_dirs) {
     Some(v) => v
     None => return Err("hdr_hash")
   }
-  // 2. Sample negative-cache shadow candidates (partition into absent vs existing).
-  let cands = drv_cstub_shadow_candidates(hdrs, search_dirs)
+  // 2. Sample negative-cache shadow candidates across ALL included headers
+  //    (including skipped immutable OS/SDK headers) so newly added project
+  //    shadow headers (e.g. `-Iinc/stdint.h`) always trigger MISS.
+  let cands = drv_cstub_shadow_candidates(all_hdrs, search_dirs)
   let absent : Array[String] = []
   let existing_cands : Array[String] = []
   let mut ci = 0
@@ -10261,7 +10354,7 @@ fn drv_cstub_parse_and_hash_deps(
     }
     i = i + 1
   }
-  Ok((hdrs, absent, hdrs_fp))
+  Ok((hdrs, sys_dirs, absent, hdrs_fp))
 }
 
 ///|
@@ -10283,6 +10376,8 @@ fn drv_cstub_publish_one(
   pre_hash_ms : Int64,
   pre_snap : Map[String, String],
   search_dirs : Array[String],
+  hash_sys_hdrs : Bool,
+  sys_drive : String,
   trace_cas : Bool,
   out_new_keys : Array[String],
   out_new_sizes : Array[Int64],
@@ -10313,7 +10408,7 @@ fn drv_cstub_publish_one(
     }
     return Ok((local_key, obj_tmp, true))
   }
-  let (hdrs, absent, hdrs_fp) = match
+  let (hdrs, sys_dirs, absent, hdrs_fp) = match
     drv_cstub_parse_and_hash_deps(
       world,
       src_path,
@@ -10324,6 +10419,8 @@ fn drv_cstub_publish_one(
       pre_hash_ms,
       pre_snap,
       search_dirs,
+      hash_sys_hdrs,
+      sys_drive,
     )
   {
     Ok(v) => v
@@ -10373,7 +10470,7 @@ fn drv_cstub_publish_one(
   out_new_sizes.push(pub_sz)
   let dep_manifest_path = cache_dir + "/obj/" + dep_cas_key + ".deps"
   let manifest_tmp = stage_dir + "/manifest_" + base_key + ".deps"
-  match fs_write(world, manifest_tmp, drv_cstub_format_dep_manifest(hdrs, absent)) {
+  match fs_write(world, manifest_tmp, drv_cstub_format_dep_manifest(hdrs, sys_dirs, absent)) {
     Ok(_) =>
       if drv_cas_publish_file_pinned(
         world,
@@ -10513,7 +10610,9 @@ fn drv_compile_ws_c_sources(
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_target_flags = drv_target_cc_flags(world, qbe_target, sysroot)
-  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, sysroot)
+  let hash_sys_hdrs = drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1"
+  let sys_drive = drv_windows_system_drive(world)
+  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, sysroot, hash_sys_hdrs)
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
 
   let slot_objs : Array[String] = []
@@ -10933,6 +11032,8 @@ fn drv_compile_ws_c_sources(
         m.pre_hash_ms,
         m.pre_snap,
         m.search_dirs,
+        hash_sys_hdrs,
+        sys_drive,
         trace_cas,
         out_new_keys,
         out_new_sizes,
@@ -23887,7 +23988,9 @@ fn drv_compile_ws_c_sources_parallel(
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let cxx_bin = drv_resolve_cc_driver(world, qbe_target, true)
   let base_cc_flags = drv_target_cc_flags(world, qbe_target, "")
-  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, "")
+  let hash_sys_hdrs = drv_env_str(world, "PION_CSTUB_HASH_SYS_HDRS") == "1"
+  let sys_drive = drv_windows_system_drive(world)
+  let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, "", hash_sys_hdrs)
   let cc_ver_cache : Map[String, String] = Map([])
   let absent_memo : Map[String, Bool] = Map([])
   let miss_specs : Array[String] = []
@@ -24285,6 +24388,8 @@ fn drv_compile_ws_c_sources_parallel(
         miss_pre_hash_ms[mi],
         miss_pre_snaps[mi],
         miss_search_dirs[mi],
+        hash_sys_hdrs,
+        sys_drive,
         trace_cas,
         cstub_new_keys,
         cstub_new_sizes,
