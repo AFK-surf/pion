@@ -4536,6 +4536,15 @@ static void test_utf8_paths_and_embedded_nul(int argc, char **argv) {
 #else
     assert(pion_cli_is_windows() == 0);
 #endif
+#if defined(__linux__) && defined(__x86_64__)
+    assert(pion_cli_linux_host_arch() == 1);
+#elif defined(__linux__) && defined(__aarch64__)
+    assert(pion_cli_linux_host_arch() == 2);
+#elif defined(__linux__) && defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
+    assert(pion_cli_linux_host_arch() == 3);
+#else
+    assert(pion_cli_linux_host_arch() == 0);
+#endif
 
     /* Rename between UTF-8 names (replacing an existing target), then delete. */
     void *moved_s = u8s(dir, "/移动 \xF0\x9F\x9A\x80.bin");

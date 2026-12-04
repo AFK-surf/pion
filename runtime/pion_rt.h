@@ -302,6 +302,7 @@ int64_t  pion_cli_getpid(void);
 int64_t  pion_cli_getppid(void);
 int64_t  pion_cli_next_seq(void);
 int32_t  pion_cli_is_windows(void);
+int32_t  pion_cli_linux_host_arch(void);
 int32_t  pion_cli_cpu_count(void);
 int32_t  pion_cli_pid_alive(int64_t pid);
 int32_t  pion_cli_watch_parent(int64_t expected_ppid);
