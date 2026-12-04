@@ -2363,6 +2363,299 @@ check_split_diag "check" "$SP_CHK_OUT" "$SP_CHK_RC"
 check_split_diag "test" "$SP_TST_OUT" "$SP_TST_RC"
 check_split_diag "build" "$SP_BLD_OUT" "$SP_BLD_RC"
 
+# 21c-2. Split-identity diagnostic filter:
+#   (a) Unrelated E_TYPE_MISMATCH mentioning a split package name only on one
+#       side (`Int` vs `json::Tag`) or on both sides with the SAME canonical ID
+#       (`json::Tag` vs `json::Other`) must NOT emit `loaded from multiple sources`.
+#   (b) Distinct git repositories with the same package name (`json`) colliding
+#       across expected/found MUST emit `loaded from multiple sources` with
+#       cross-repo wording ("different repositories") instead of falsely advising
+#       "align their git rev/tag".
+#   (c) Root-package self-collision (`Addr` vs `proxy__<8hex>::Addr`) MUST still
+#       emit `loaded from multiple sources`.
+SPLIT_FILT="$TMP_DIR/split_diag_filter"
+mkdir -p "$SPLIT_FILT/a/json/src" "$SPLIT_FILT/b/json/src" "$SPLIT_FILT/mid/src" "$SPLIT_FILT/app_unrel/src" "$SPLIT_FILT/app_same/src"
+cat > "$SPLIT_FILT/a/json/pion.toml" <<'EOF'
+[package]
+name = "json"
+version = "0.1.0"
+EOF
+cat > "$SPLIT_FILT/a/json/src/lib.pion" <<'EOF'
+pub struct Tag { x : Int }
+pub struct Other { y : Int }
+pub fn mk() -> Tag { Tag::{ x: 1 } }
+pub fn mk_other() -> Other { Other::{ y: 2 } }
+EOF
+cat > "$SPLIT_FILT/b/json/pion.toml" <<'EOF'
+[package]
+name = "json"
+version = "0.1.0"
+EOF
+cat > "$SPLIT_FILT/b/json/src/lib.pion" <<'EOF'
+pub struct Tag { x : Int }
+pub fn mk() -> Tag { Tag::{ x: 9 } }
+EOF
+cat > "$SPLIT_FILT/mid/pion.toml" <<'EOF'
+[package]
+name = "mid"
+version = "0.1.0"
+[dependencies]
+json = { path = "../b/json" }
+EOF
+cat > "$SPLIT_FILT/mid/src/lib.pion" <<'EOF'
+import "json"
+pub fn mid_val() -> Int { json::mk().x }
+EOF
+cat > "$SPLIT_FILT/app_unrel/pion.toml" <<'EOF'
+[package]
+name = "app_unrel"
+version = "0.1.0"
+[dependencies]
+json = { path = "../a/json" }
+mid = { path = "../mid" }
+EOF
+cat > "$SPLIT_FILT/app_unrel/src/main.pion" <<'EOF'
+import "json"
+import "mid"
+pub fn main() -> Int {
+  let _ = mid::mid_val()
+  let _ : Int = json::mk()
+  0
+}
+EOF
+cat > "$SPLIT_FILT/app_same/pion.toml" <<'EOF'
+[package]
+name = "app_same"
+version = "0.1.0"
+[dependencies]
+json = { path = "../a/json" }
+mid = { path = "../mid" }
+EOF
+cat > "$SPLIT_FILT/app_same/src/main.pion" <<'EOF'
+import "json"
+import "mid"
+pub fn main() -> Int {
+  let _ = mid::mid_val()
+  let _ : json::Tag = json::mk_other()
+  0
+}
+EOF
+for SF_APP in "$SPLIT_FILT/app_unrel" "$SPLIT_FILT/app_same"; do
+  set +e
+  SF_OUT="$("$PIONC" check --json "$SF_APP" 2>&1)"
+  SF_RC=$?
+  set -e
+  if [ "$SF_RC" -eq 0 ] || ! printf '%s' "$SF_OUT" | grep -q '"E_TYPE_MISMATCH"'; then
+    echo "FAIL (split_diag_filter $(basename "$SF_APP")): expected E_TYPE_MISMATCH, rc=$SF_RC out=$SF_OUT" >&2
+    exit 1
+  fi
+  if printf '%s' "$SF_OUT" | grep -q 'loaded from multiple sources'; then
+    echo "FAIL (split_diag_filter $(basename "$SF_APP")): unexpected false-positive split note! out=$SF_OUT" >&2
+    exit 1
+  fi
+done
+
+# (b) Cross-repo distinct git repos colliding on expected/found:
+XREPO_A="$TMP_DIR/xrepo_json_a.git"
+XREPO_B="$TMP_DIR/xrepo_json_b.git"
+for XR in "$XREPO_A" "$XREPO_B"; do
+  mkdir -p "$XR/json/src"
+  cat > "$XR/json/pion.toml" <<'EOF'
+[package]
+name = "json"
+version = "0.1.0"
+EOF
+  cat > "$XR/json/src/lib.pion" <<'EOF'
+pub struct Tag { x : Int }
+pub fn mk() -> Tag { Tag::{ x: 1 } }
+EOF
+  git -C "$XR" init -q
+  git -C "$XR" config user.email "test@example.com"
+  git -C "$XR" config user.name "test"
+  git -C "$XR" add .
+  git -C "$XR" commit -q -m "init"
+done
+REV_XA="$(git -C "$XREPO_A" rev-parse HEAD)"
+REV_XB="$(git -C "$XREPO_B" rev-parse HEAD)"
+mkdir -p "$SPLIT_FILT/xmid/src" "$SPLIT_FILT/xapp/src"
+cat > "$SPLIT_FILT/xmid/pion.toml" <<EOF
+[package]
+name = "xmid"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_B", rev = "$REV_XB", subdir = "json" }
+EOF
+cat > "$SPLIT_FILT/xmid/src/lib.pion" <<'EOF'
+import "json"
+pub fn mk_b() -> json::Tag { json::mk() }
+EOF
+cat > "$SPLIT_FILT/xapp/pion.toml" <<EOF
+[package]
+name = "xapp"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_A", rev = "$REV_XA", subdir = "json" }
+xmid = { path = "../xmid" }
+EOF
+cat > "$SPLIT_FILT/xapp/src/main.pion" <<'EOF'
+import "json"
+import "xmid"
+pub fn main() -> Int {
+  let _ : json::Tag = xmid::mk_b()
+  0
+}
+EOF
+set +e
+XREPO_OUT="$("$PIONC" check --json "$SPLIT_FILT/xapp" 2>&1)"
+XREPO_RC=$?
+set -e
+if [ "$XREPO_RC" -eq 0 ] || ! printf '%s' "$XREPO_OUT" | grep -q '"E_TYPE_MISMATCH"'; then
+  echo "FAIL (split_diag_filter xrepo): expected E_TYPE_MISMATCH, rc=$XREPO_RC out=$XREPO_OUT" >&2
+  exit 1
+fi
+if ! printf '%s' "$XREPO_OUT" | grep -q 'package `json` is loaded from multiple sources' || \
+   ! printf '%s' "$XREPO_OUT" | grep -q 'different repositories'; then
+  echo "FAIL (split_diag_filter xrepo): expected cross-repo split note! out=$XREPO_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$XREPO_OUT" | grep -q 'align their git rev/tag'; then
+  echo "FAIL (split_diag_filter xrepo): must not advise aligning git rev/tag across distinct repos! out=$XREPO_OUT" >&2
+  exit 1
+fi
+
+# (c) Root-package self-collision (`Addr` vs `proxy::Addr`, plus path-only wording):
+mkdir -p "$SPLIT_FILT/self_other/src" "$SPLIT_FILT/self_mid/src" "$SPLIT_FILT/self_root/src"
+cat > "$SPLIT_FILT/self_other/pion.toml" <<'EOF'
+[package]
+name = "proxy"
+version = "0.1.0"
+EOF
+cat > "$SPLIT_FILT/self_other/src/lib.pion" <<'EOF'
+pub struct Addr { port : Int }
+pub fn mk() -> Addr { Addr::{ port: 80 } }
+EOF
+cat > "$SPLIT_FILT/self_mid/pion.toml" <<'EOF'
+[package]
+name = "self_mid"
+version = "0.1.0"
+[dependencies]
+proxy = { path = "../self_other" }
+EOF
+cat > "$SPLIT_FILT/self_mid/src/lib.pion" <<'EOF'
+import "proxy"
+pub fn mk_other() -> proxy::Addr { proxy::mk() }
+EOF
+cat > "$SPLIT_FILT/self_root/pion.toml" <<'EOF'
+[package]
+name = "proxy"
+version = "0.1.0"
+[dependencies]
+self_mid = { path = "../self_mid" }
+EOF
+cat > "$SPLIT_FILT/self_root/src/main.pion" <<'EOF'
+import "self_mid"
+pub struct Addr { port : Int }
+pub fn main() -> Int {
+  let _ : Addr = self_mid::mk_other()
+  0
+}
+EOF
+set +e
+SELF_OUT="$("$PIONC" check --json "$SPLIT_FILT/self_root" 2>&1)"
+SELF_RC=$?
+set -e
+if [ "$SELF_RC" -eq 0 ] || ! printf '%s' "$SELF_OUT" | grep -q '"E_TYPE_MISMATCH"' || \
+   ! printf '%s' "$SELF_OUT" | grep -q 'package `proxy` is loaded from multiple sources' || \
+   ! printf '%s' "$SELF_OUT" | grep -q 'different paths'; then
+  echo "FAIL (split_diag_filter self_root): expected root self-collision path-only split note! rc=$SELF_RC out=$SELF_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$SELF_OUT" | grep -q 'align their git rev/tag'; then
+  echo "FAIL (split_diag_filter self_root): path-only split must not mention git rev/tag! out=$SELF_OUT" >&2
+  exit 1
+fi
+
+# (d) Same git repository referenced via different URL spellings (`file://$XREPO_A`
+#     vs `file://$XREPO_A/.git`) MUST be recognized as the SAME repo (align rev/tag),
+#     NOT falsely labeled as "different repositories".
+mkdir -p "$SPLIT_FILT/same_url_mid/src" "$SPLIT_FILT/same_url_app/src"
+cat > "$SPLIT_FILT/same_url_mid/pion.toml" <<EOF
+[package]
+name = "same_url_mid"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_A/.git", rev = "$REV_XA", subdir = "json" }
+EOF
+cat > "$SPLIT_FILT/same_url_mid/src/lib.pion" <<'EOF'
+import "json"
+pub fn mk_alt() -> json::Tag { json::mk() }
+EOF
+cat > "$SPLIT_FILT/same_url_app/pion.toml" <<EOF
+[package]
+name = "same_url_app"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_A", rev = "$REV_XA", subdir = "json" }
+same_url_mid = { path = "../same_url_mid" }
+EOF
+cat > "$SPLIT_FILT/same_url_app/src/main.pion" <<'EOF'
+import "json"
+import "same_url_mid"
+pub fn main() -> Int {
+  let _ : json::Tag = same_url_mid::mk_alt()
+  0
+}
+EOF
+set +e
+SAME_URL_OUT="$("$PIONC" check --json "$SPLIT_FILT/same_url_app" 2>&1)"
+SAME_URL_RC=$?
+set -e
+if [ "$SAME_URL_RC" -eq 0 ] || ! printf '%s' "$SAME_URL_OUT" | grep -q '"E_TYPE_MISMATCH"' || \
+   ! printf '%s' "$SAME_URL_OUT" | grep -q 'package `json` is loaded from multiple sources' || \
+   ! printf '%s' "$SAME_URL_OUT" | grep -q 'align their git rev/tag'; then
+  echo "FAIL (split_diag_filter same_url): expected same-repo align hint! rc=$SAME_URL_RC out=$SAME_URL_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$SAME_URL_OUT" | grep -q 'different repositories'; then
+  echo "FAIL (split_diag_filter same_url): same repo with /.git suffix must not say different repositories! out=$SAME_URL_OUT" >&2
+  exit 1
+fi
+
+# (e) Unrelated root package (`app_local_tag != json`) with its own local `struct Tag`
+#     mismatched against `json::Tag` while `json` is split in the graph must NOT emit
+#     `loaded from multiple sources`.
+mkdir -p "$SPLIT_FILT/app_local_tag/src"
+cat > "$SPLIT_FILT/app_local_tag/pion.toml" <<'EOF'
+[package]
+name = "app_local_tag"
+version = "0.1.0"
+[dependencies]
+json = { path = "../a/json" }
+mid = { path = "../mid" }
+EOF
+cat > "$SPLIT_FILT/app_local_tag/src/main.pion" <<'EOF'
+import "json"
+import "mid"
+struct Tag { x : Int }
+pub fn main() -> Int {
+  let _ = mid::mid_val()
+  let _ : Tag = json::mk()
+  0
+}
+EOF
+set +e
+LTAG_OUT="$("$PIONC" check --json "$SPLIT_FILT/app_local_tag" 2>&1)"
+LTAG_RC=$?
+set -e
+if [ "$LTAG_RC" -eq 0 ] || ! printf '%s' "$LTAG_OUT" | grep -q '"E_TYPE_MISMATCH"'; then
+  echo "FAIL (split_diag_filter app_local_tag): expected E_TYPE_MISMATCH, rc=$LTAG_RC out=$LTAG_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$LTAG_OUT" | grep -q 'loaded from multiple sources'; then
+  echo "FAIL (split_diag_filter app_local_tag): unrelated root Tag vs json::Tag must not emit split note! out=$LTAG_OUT" >&2
+  exit 1
+fi
+
 # 21d. Explicitly aliased local path dep sharing declared name "proxy" must NOT
 #      clobber the unaliased root pin for "proxy".
 ALIAS_PIN="$TMP_DIR/alias_pin_ws"
