@@ -504,8 +504,10 @@ static void pion_prof_sigprof_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
     (void)info;
     int saved_errno = errno;
-    atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_acq_rel);
-    if (!atomic_load_explicit(&g_prof_active, memory_order_acquire) || !uctx) {
+    /* seq_cst pairs with pause/stop (store g_prof_active, then load
+     * g_in_handler): either they see this handler or it sees inactive. */
+    atomic_fetch_add_explicit(&g_in_handler, 1, memory_order_seq_cst);
+    if (!atomic_load_explicit(&g_prof_active, memory_order_seq_cst) || !uctx) {
         atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
         errno = saved_errno;
         return;
@@ -590,12 +592,12 @@ static void pion_prof_cpu_start(void) {
 static void pion_prof_cpu_stop_locked(void) {
     if (!g_cpu_installed) return;
     pion_prof_timer_disarm();
-    atomic_store_explicit(&g_prof_active, 0, memory_order_release);
+    atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
     /* Wait for any already-entered SIGPROF handler to finish.
      * If the previous disposition was SIG_DFL, keep our no-op handler installed
      * rather than restoring SIG_DFL so a queued pending SIGPROF cannot kill
      * the process during shutdown. */
-    while (atomic_load_explicit(&g_in_handler, memory_order_acquire) != 0) {
+    while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
         sched_yield();
     }
     if ((g_old_sigprof.sa_flags & SA_SIGINFO) != 0 ||
@@ -1325,7 +1327,9 @@ void pion_prof_pause(void) {
         uint64_t nw = pion_prof_now_wall_us();
         uint64_t nc = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 1, memory_order_release);
-        atomic_store_explicit(&g_prof_active, 0, memory_order_release);
+        /* seq_cst store and load (see pion_prof_sigprof_handler): nothing
+         * between them is a full barrier now that the timer stays armed. */
+        atomic_store_explicit(&g_prof_active, 0, memory_order_seq_cst);
         /* The timer keeps running while paused (the handler drops those
          * samples): ITIMER_PROF expiries are only checked on the kernel tick
          * (4 ms at Linux CONFIG_HZ=250) and every setitimer restarts the
@@ -1333,7 +1337,7 @@ void pion_prof_pause(void) {
          * shorter than a tick (one frame between pause and resume) with
          * almost no samples at all. */
         if (g_cpu_installed) {
-            while (atomic_load_explicit(&g_in_handler, memory_order_acquire) != 0) {
+            while (atomic_load_explicit(&g_in_handler, memory_order_seq_cst) != 0) {
                 sched_yield();
             }
         }
@@ -1628,7 +1632,7 @@ void pion_prof_flush(void) {
                           : "backing";
         fprintf(f, "STACK %s %" PRIu16 " %" PRIu64 " %" PRIu64 " ",
                 kname, e->tag_id, e->count, e->bytes);
-        pion_prof_write_frames(f, &g_stack_frames[e->frame_off], e->depth);
+        pion_prof_write_frames(f, e->depth ? &g_stack_frames[e->frame_off] : NULL, e->depth);
         fputc('\n', f);
     }
 
@@ -1669,7 +1673,7 @@ void pion_prof_flush(void) {
                             agg[i].tag_id, agg[i].count, agg[i].bytes);
                     if (agg[i].stack_id > 0 && agg[i].stack_id <= g_stacks_len) {
                         const PionProfStackEntry *se = &g_stacks[agg[i].stack_id - 1u];
-                        pion_prof_write_frames(f, &g_stack_frames[se->frame_off], se->depth);
+                        pion_prof_write_frames(f, se->depth ? &g_stack_frames[se->frame_off] : NULL, se->depth);
                     } else {
                         fputs("0x0", f);
                     }

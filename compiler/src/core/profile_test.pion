@@ -596,4 +596,88 @@ test "profile: per-unit closure numbers never merge across packages" {
     _ => abort("same-package units not told apart")
   }
   assert_eq(sc2.contains("@pion_fn_id_G_Int"), false)
+  match sc2.get("pion_fn_id_G_Int") {
+    Some(g) => {
+      assert_eq(g.file, "src/g.pion")
+      assert_eq(g.unit, "")
+    }
+    None => abort("same-site generic missing")
+  }
+}
+
+///|
+test "profile: a generic shared by two units never anchors a closure's unit" {
+  // Units app#0 and app#1 each define `pion_clo_0` and instantiate `id[Int]` at
+  // the same site. In app#0 the generic sits right after the closure: it must
+  // not name app#1 (the last unit that defined it) as the closure's unit.
+  let entries = [
+    prof_test_sym(0x1000L, 0x10L, "pion_prof_anchor", false),
+    prof_test_sym(0x1100L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1140L, 0x40L, "pion_fn_id_G_Int", true),
+    prof_test_sym(0x1180L, 0x80L, "pion_pkg_app_fn_a", true),
+    prof_test_sym(0x1200L, 0x40L, "pion_clo_0", true),
+    prof_test_sym(0x1240L, 0x80L, "pion_pkg_app_fn_b", true),
+  ]
+  let by_name : Map[String, Int64] = Map([])
+  by_name.set("pion_prof_anchor", 0x1000L)
+  let st = SymTab::{
+    format: "elf64",
+    entries,
+    by_name,
+    has_local_syms: true,
+    text_start: 0L,
+    text_end: 0L,
+    has_text_bounds: false,
+  }
+  let sc = prof_parse_sidecar_syms(
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tapp\tsrc/a.pion\t1\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n" +
+    "pion_pkg_app_fn_a\ta\tfn\tapp\tsrc/a.pion\t3\n" +
+    "#unit\n" +
+    "pion_clo_0\tclosure#0\tclosure\tapp\tsrc/b.pion\t2\n" +
+    "pion_fn_id_G_Int\tid[Int]\tfn\tapp\tsrc/g.pion\t7\n" +
+    "pion_pkg_app_fn_b\tb\tfn\tapp\tsrc/b.pion\t4\n",
+  )
+  let raw_txt =
+  #|PIONPROF 1
+  #|META target=amd64_sysv modes=3 build_modes=3 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=10000 cpu_us=9000 peak_rss_kb=4096 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0
+  #|ANCHOR 0x11000 pion_prof_anchor
+  #|CPU_PC 0x11108 3
+  #|CPU_PC 0x11208 4
+  #|STACK cpu 0 3 0 0x11108,0x11190
+  #|STACK cpu 0 4 0 0x11208,0x11250
+  #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  let rep = prof_build_report(raw, Some(st), sc, None)
+  let a0 = prof_test_row(rep, "pion_clo_0@app#0")
+  assert_eq(a0.self_cpu_samples, 3L)
+  assert_eq(a0.file, "src/a.pion")
+  assert_eq(a0.line, 1)
+  let a1 = prof_test_row(rep, "pion_clo_0@app#1")
+  assert_eq(a1.self_cpu_samples, 4L)
+  assert_eq(a1.file, "src/b.pion")
+  assert_eq(a1.line, 2)
+}
+
+///|
+test "profile: an ambiguous local left unqualified gets no unit's site" {
+  let sc = prof_parse_sidecar_syms(
+    "#unit\npion_clo_0\tclosure#0\tclosure\tdep\tdep/src/lib.pion\t3\n" +
+    "#unit\npion_clo_0\tclosure#0\tclosure\tapp\tapp/src/main.pion\t5\n",
+  )
+  let plain = demangle_symbol_with_sidecar("pion_clo_0", sc)
+  assert_eq(plain.file, "")
+  assert_eq(plain.line, 0)
+  assert_eq(demangle_symbol_with_sidecar("_pion_clo_0", sc).file, "")
+  let q = demangle_symbol_with_sidecar("pion_clo_0@app#0", sc)
+  assert_eq(q.file, "app/src/main.pion")
+  assert_eq(q.line, 5)
+  assert_eq(q.pkg, "app")
 }
