@@ -579,6 +579,16 @@ int32_t pion_cli_can_reap_children(void) {
     return 1;
 }
 
+/* Copy-on-write emit workers need fork(): unavailable on Windows, where the
+ * driver emits on its own thread instead. */
+int64_t pion_cli_fork_worker(void) { return -1; }
+void    pion_cli_exit_worker(int32_t code) { ExitProcess((UINT)code); }
+int32_t pion_cli_wait_worker(int64_t pid) { (void)pid; return -1; }
+int64_t pion_cli_pipe(int32_t nonblock_write) { (void)nonblock_write; return -1; }
+int32_t pion_cli_pipe_put(int64_t fd, int32_t v) { (void)fd; (void)v; return -1; }
+int32_t pion_cli_pipe_get(int64_t fd) { (void)fd; return -1; }
+void    pion_cli_fd_close(int64_t fd) { (void)fd; }
+
 /* lstat kind without following links: 0 confirmed missing, 1 regular file,
  * 2 directory, 3 symlink / reparse point (junction), 4 other, -1 when the
  * query itself fails (access denied, I/O, invalid path) — never "missing". */
@@ -956,6 +966,7 @@ extern char **environ;
 #include <mach-o/dyld.h>
 #include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <sys/event.h>
 #endif
@@ -1612,6 +1623,134 @@ int32_t pion_cli_can_reap_children(void) {
     if ((sa.sa_flags & SA_NOCLDWAIT) != 0) return 0;
 #endif
     return 1;
+}
+
+/* Copy-on-write emit workers. The driver forks only while it runs a single
+ * thread, after type checking, so every child reads the prepared package as
+ * a private snapshot instead of a serialized copy. Children talk to the
+ * parent only through `pion_cli_pipe` records and files, never touch the
+ * parent's stdio buffers, and leave with `pion_cli_exit_worker` (_exit: no
+ * atexit handlers, no flush). -1 when fork fails. */
+int64_t pion_cli_fork_worker(void) {
+#ifdef __linux__
+    /* Refuse unless this process runs exactly one thread (field 20 of
+     * /proc/self/stat), so no lock can be held by a thread the child lacks. */
+    char buf[1024];
+    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof buf - 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *p = strrchr(buf, ')');
+    int field = 2;
+    while (p && field < 20) {
+        p = strchr(p + 1, ' ');
+        field++;
+    }
+    if (!p || strtol(p + 1, NULL, 10) != 1) return -1;
+#elif defined(__APPLE__)
+    /* The same check through Mach (counts the parent-watch thread too). */
+    thread_act_array_t ths = NULL;
+    mach_msg_type_number_t nth = 0;
+    if (task_threads(mach_task_self(), &ths, &nth) != KERN_SUCCESS) return -1;
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+        (void)mach_port_deallocate(mach_task_self(), ths[i]);
+    }
+    (void)vm_deallocate(mach_task_self(), (vm_address_t)ths, (vm_size_t)nth * sizeof ths[0]);
+    if (nth != 1) return -1;
+#else
+    return -1;
+#endif
+    /* Nothing buffered may be written twice, once by each process. */
+    if (fflush(NULL) == EOF) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* A closed event pipe reaches the worker as EPIPE. Keep the
+         * parent's signal disposition unchanged. */
+        struct sigaction sa = {0};
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGPIPE, &sa, NULL) != 0) _exit(1);
+    }
+    return (int64_t)pid;
+}
+
+void pion_cli_exit_worker(int32_t code) {
+    _exit(code);
+}
+
+/* Reaps exactly `pid`: its exit code, 128 + signal, or -1. */
+int32_t pion_cli_wait_worker(int64_t pid) {
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid((pid_t)pid, &status, 0);
+        if (w == (pid_t)pid) break;
+        if (w < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
+    return 1;
+}
+
+/* A close-on-exec pipe as `(read_fd << 32) | write_fd`, or -1. Created while
+ * single-threaded, so no concurrent spawn can inherit it (macOS has no
+ * pipe2). With `nonblock_write`, a write into a full pipe fails instead of
+ * waiting for a reader. */
+int64_t pion_cli_pipe(int32_t nonblock_write) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    if (nonblock_write) {
+        int fl = fcntl(fds[1], F_GETFL);
+        if (fl < 0 || fcntl(fds[1], F_SETFL, fl | O_NONBLOCK) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+    }
+    return ((int64_t)fds[0] << 32) | (int64_t)(uint32_t)fds[1];
+}
+
+/* One 4-byte record per write (< PIPE_BUF, so atomic among writers, and
+ * readers that only ever read 4 bytes never split one). 0, or -1 (also on
+ * a full non-blocking pipe or EPIPE in the worker). */
+int32_t pion_cli_pipe_put(int64_t fd, int32_t v) {
+    for (;;) {
+        ssize_t n = write((int)fd, &v, sizeof v);
+        if (n == (ssize_t)sizeof v) return 0;
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
+/* The next non-negative record, or -1 at end of file or on an error. */
+int32_t pion_cli_pipe_get(int64_t fd) {
+    int32_t v = 0;
+    size_t got = 0;
+    while (got < sizeof v) {
+        ssize_t n = read((int)fd, (char *)&v + got, sizeof v - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return v < 0 ? -1 : v;
+}
+
+void pion_cli_fd_close(int64_t fd) {
+    if (fd >= 0) (void)close((int)fd);
 }
 
 /* lstat kind without following links: 0 confirmed missing (ENOENT), 1

@@ -315,6 +315,13 @@ int64_t  pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
 int64_t  pion_cli_wait_any_ws_worker(void);
 int32_t  pion_cli_last_ws_worker_rc(void);
 int32_t  pion_cli_can_reap_children(void);
+int64_t  pion_cli_fork_worker(void);
+void     pion_cli_exit_worker(int32_t code);
+int32_t  pion_cli_wait_worker(int64_t pid);
+int64_t  pion_cli_pipe(int32_t nonblock_write);
+int32_t  pion_cli_pipe_put(int64_t fd, int32_t v);
+int32_t  pion_cli_pipe_get(int64_t fd);
+void     pion_cli_fd_close(int64_t fd);
 int32_t  pion_fs_lstat_kind(const char *path);
 char    *pion_cli_sha256_file(const char *path);
 int64_t  pion_cli_path_change_ms(const char *path);

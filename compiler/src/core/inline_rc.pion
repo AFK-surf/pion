@@ -7124,18 +7124,84 @@ fn irc_process_ssa_metrics(
     return out.to_string()
   }
 
-  // Release (`do_inline == true`):
-  // Pass 1: clean all RC-bearing functions, build CFGs + compact hot-loop sets,
-  // and collect intra-module call graph + loop-call seeds.
+  // Release (`do_inline == true`): pass 1 cleans all RC-bearing functions,
+  // builds CFGs + compact hot-loop sets and collects intra-module call graph
+  // + loop-call seeds; pass 2 emits the module with selective RC expansion.
+  let st = irc_release_pass1(ssa, 0, n, disable_mask, metrics, 0)
+  let hot_names = irc_hot_callee_names(st.eff_names, st.eff_vals, st.loop_callees)
+  raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot_names.to_imm()), 6, raw_start, out)
+
+  if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
+    return ssa
+  }
+  if raw_start < n {
+    out.write_substring(ssa, raw_start, n)
+    if ssa.code_unit_at(n - 1) != 10 {
+      out.write_char('\n')
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Pass-1 results of `irc_release_range` over the function-aligned range
+/// `[lo, hi)` of a unit's release SSA: its RC-bearing functions (kept on the
+/// thread that built them), each analyzed function's effective instruction
+/// count in order, the direct callees of its hot loops in order, and (cut
+/// scan only) the cut points `irc_release_cuts` found.
+pub struct IrcRangeState {
+  lo : Int
+  hi : Int
+  mod_fns : Array[IrcModFn]
+  eff_names : Array[String]
+  eff_vals : Array[Int]
+  loop_callees : Array[String]
+  cuts : Array[Int]
+}
+
+///|
+/// Release inline-RC pass 1 over `[lo, hi)`, which must start at a line
+/// where the SSA lexer is neutral (outside strings, at brace depth 0), as
+/// offset 0 and every `irc_release_cuts` cut is: cleans every RC-bearing
+/// function, builds its CFG and hot-loop sets and collects the module call
+/// graph seeds. With `cut_stride > 0` it only lexes and records, at least
+/// `cut_stride` bytes apart, the line starts where the lexer is neutral:
+/// pass 1 restarted at such a line computes exactly what one pass over the
+/// whole SSA computes for the rest.
+fn irc_release_pass1(
+  ssa : String,
+  lo : Int,
+  hi : Int,
+  disable_mask : Int,
+  metrics : Array[Int64],
+  cut_stride : Int,
+) -> IrcRangeState {
+  let track_metrics = metrics.length() >= 2
+  let n = ssa.length()
   let max_small_scc_blocks = 12
   let max_inner_loop_blocks = 8
   let max_inner_loop_insts = 40
-  let large_fn_site_cap = 6
-  let mod_fns : Array[IrcModFn] = []
-  let fn_eff_insts : Map[String, Int] = Map::new()
-  let loop_callees : Array[String] = []
-
-  while pos < n {
+  let st = IrcRangeState::{
+    lo: lo,
+    hi: hi,
+    mod_fns: [],
+    eff_names: [],
+    eff_vals: [],
+    loop_callees: [],
+    cuts: [],
+  }
+  let mod_fns = st.mod_fns
+  let loop_callees = st.loop_callees
+  let mut pos = lo
+  let mut in_quote = false
+  let mut escaped = false
+  let mut brace_depth = 0
+  let mut last_cut = lo
+  while pos < hi {
+    if cut_stride > 0 && !in_quote && !escaped && brace_depth == 0 && pos - last_cut >= cut_stride {
+      st.cuts.push(pos)
+      last_cut = pos
+    }
     let line_start = pos
     let was_top = !in_quote && brace_depth == 0
     let mut line_end = pos
@@ -7266,6 +7332,11 @@ fn irc_process_ssa_metrics(
         pos = fn_end
         continue
       }
+      if cut_stride > 0 {
+        // Cut scan only: the lexer state above is all a cut depends on.
+        pos = fn_end
+        continue
+      }
       let has_rc = body_has_rc
       if !has_rc && !irc_body_has_call(ssa.slice(body_start, body_end)) {
         pos = fn_end
@@ -7288,7 +7359,8 @@ fn irc_process_ssa_metrics(
         )
         let (eff_insts, _, _) = irc_analyze_fn_body_code(fn_name, body_code, cfg, loop_info, loop_callees)
         if fn_name.length() > 0 {
-          fn_eff_insts.set(fn_name, eff_insts)
+          st.eff_names.push(fn_name)
+          st.eff_vals.push(eff_insts)
         }
         pos = fn_end
         continue
@@ -7328,7 +7400,8 @@ fn irc_process_ssa_metrics(
         loop_callees,
       )
       if fn_name.length() > 0 {
-        fn_eff_insts.set(fn_name, eff_insts)
+        st.eff_names.push(fn_name)
+        st.eff_vals.push(eff_insts)
       }
       mod_fns.push(IrcModFn::{
         line_start: line_start,
@@ -7351,11 +7424,27 @@ fn irc_process_ssa_metrics(
       pos = next_pos
     }
   }
+  st
+}
 
-  // Propagate `called_in_loop` to direct compact intra-module callees
-  // (`eff_insts <= 48`) without expanding cold non-loop small functions.
+///|
+/// Propagates `called_in_loop` to direct compact intra-module callees
+/// (`eff_insts <= 48`) without expanding cold non-loop small functions:
+/// the hot callee names, from the pass-1 results of all ranges in order.
+pub fn irc_hot_callee_names(
+  eff_names : Array[String],
+  eff_vals : Array[Int],
+  loop_callees : Array[String],
+) -> Array[String] {
+  let fn_eff_insts : Map[String, Int] = Map::new()
+  let mut ei = 0
+  while ei < eff_names.length() {
+    fn_eff_insts.set(eff_names[ei], eff_vals[ei])
+    ei = ei + 1
+  }
   let max_hot_callee_insts = 48
   let hot_callees : Map[String, Bool] = Map::new()
+  let names : Array[String] = []
   let mut li = 0
   while li < loop_callees.length() {
     let tgt = loop_callees[li]
@@ -7364,26 +7453,67 @@ fn irc_process_ssa_metrics(
         Some(insts) =>
           if insts <= max_hot_callee_insts {
             hot_callees.set(tgt, true)
+            names.push(tgt)
           }
         None => ()
       }
     }
     li = li + 1
   }
+  names
+}
 
-  // Pass 2: emit module with selective RC expansion (immutable `mod_fns` param avoids per-item RC churn).
-  raw_start = irc_emit_mod_fns(ssa, mod_fns, hot_callees, large_fn_site_cap, raw_start, out)
-
-  if raw_start == 0 && n > 0 && ssa.code_unit_at(n - 1) == 10 {
-    return ssa
+///|
+fn irc_name_set(names : ImmArray[String]) -> Map[String, Bool] {
+  let m : Map[String, Bool] = Map::new()
+  let mut i = 0
+  while i < names.length() {
+    m.set(names[i], true)
+    i = i + 1
   }
-  if raw_start < n {
-    out.write_substring(ssa, raw_start, n)
-    if ssa.code_unit_at(n - 1) != 10 {
-      out.write_char('\n')
-    }
+  m
+}
+
+///|
+/// Pass 2 of a range: the range's text with selective RC expansion of its
+/// functions, given every range's hot callees (`irc_hot_callee_names`).
+pub fn irc_release_emit_range(ssa : String, st : IrcRangeState, hot_names : ImmArray[String]) -> String {
+  let out = StringBuilder()
+  let raw_start = irc_emit_mod_fns(ssa, st.mod_fns, irc_name_set(hot_names), 6, st.lo, out)
+  if raw_start < st.hi {
+    out.write_substring(ssa, raw_start, st.hi)
   }
   out.to_string()
+}
+
+///|
+/// Release inline-RC pass 1 over the function-aligned range `[lo, hi)` of
+/// `irc_release_cuts`.
+pub fn irc_release_range(ssa : String, lo : Int, hi : Int, disable_mask : Int) -> IrcRangeState {
+  irc_release_pass1(ssa, lo, hi, disable_mask, [], 0)
+}
+
+///|
+/// `0`, then up to `parts - 1` cut points about `ssa.length() / parts` bytes
+/// apart where release pass 1 can restart (see `irc_release_pass1`), then
+/// `ssa.length()`: ranges whose pass 1 and 2 may run on separate threads
+/// and whose texts, concatenated, equal `irc_release_ssa`. For SSA that
+/// ends with a newline.
+pub fn irc_release_cuts(ssa : String, disable_mask : Int, parts : Int) -> Array[Int] {
+  let n = ssa.length()
+  let k = if parts < 1 { 1 } else { parts }
+  let stride = if n / k < 1 { 1 } else { n / k }
+  let st = irc_release_pass1(ssa, 0, n, disable_mask, [], stride)
+  let cuts : Array[Int] = [0]
+  let mut i = 0
+  while i < st.cuts.length() && cuts.length() < k {
+    if st.cuts[i] > 0 && st.cuts[i] < n {
+      cuts.push(st.cuts[i])
+    }
+    i = i + 1
+  }
+  cuts.push(n)
+  cuts
 }
 
 ///|
@@ -7498,6 +7628,24 @@ pub fn inline_pion_native_rc_ssa_opts_metrics(
     ssa
   }
   irc_process_ssa_metrics(base, true, disable_mask, metrics)
+}
+
+///|
+/// The deduplication step of `inline_pion_native_rc_ssa_opts` (skipped
+/// under `disable_mask` bit 64).
+pub fn irc_pion_release_dedup(ssa : String, disable_mask : Int) -> String {
+  if (disable_mask & 64) == 0 {
+    dedup_pion_native_ssa_metrics(ssa, [])
+  } else {
+    ssa
+  }
+}
+
+///|
+/// The inline-RC step of `inline_pion_native_rc_ssa_opts`, on SSA already
+/// through `irc_pion_release_dedup`.
+pub fn irc_release_ssa(ssa : String, disable_mask : Int) -> String {
+  irc_process_ssa_metrics(ssa, true, disable_mask, [])
 }
 
 ///|

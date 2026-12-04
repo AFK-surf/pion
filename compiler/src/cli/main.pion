@@ -3319,6 +3319,32 @@ extern "C" fn c_cli_last_ws_worker_rc() -> Int = "pion_cli_last_ws_worker_rc"
 extern "C" fn c_cli_can_reap_children() -> Int = "pion_cli_can_reap_children"
 
 ///|
+/// Copy-on-write emit workers (`libpionrt_cli.a`; POSIX `fork`, -1 on
+/// Windows): see `drv_fork_unit_emitters`.
+extern "C" fn c_cli_fork_worker() -> Int64 = "pion_cli_fork_worker"
+
+///|
+extern "C" fn c_cli_exit_worker(code : Int) -> Unit = "pion_cli_exit_worker"
+
+///|
+extern "C" fn c_cli_wait_worker(pid : Int64) -> Int = "pion_cli_wait_worker"
+
+///|
+/// A close-on-exec pipe as `(read_fd << 32) | write_fd`, or -1.
+extern "C" fn c_cli_pipe(nonblock_write : Int) -> Int64 = "pion_cli_pipe"
+
+///|
+/// Writes one non-negative 4-byte record (atomic among writers): 0 or -1.
+extern "C" fn c_cli_pipe_put(fd : Int64, v : Int) -> Int = "pion_cli_pipe_put"
+
+///|
+/// Reads the next record, or -1 at end of file.
+extern "C" fn c_cli_pipe_get(fd : Int64) -> Int = "pion_cli_pipe_get"
+
+///|
+extern "C" fn c_cli_fd_close(fd : Int64) -> Unit = "pion_cli_fd_close"
+
+///|
 fn drv_spawn_ws_worker(
   exe : String,
   spec_path : String,
@@ -3745,6 +3771,7 @@ fn drv_stage_unit_chunks(
   ssa : String,
   allow_split : Bool,
   all : Bool,
+  stage_dir~ : String = "",
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
@@ -3760,7 +3787,12 @@ fn drv_stage_unit_chunks(
     out.keys.push(key)
     let obj = cache_dir + "/obj/" + key + ".o"
     if all || !drv_is_nonempty_regular_file(world, obj) {
-      let sp = obj + ".ssa.tmp." + tag + "_" + c.to_string()
+      let basename = key + ".o.ssa.tmp." + tag + "_" + c.to_string()
+      let sp = if stage_dir.length() == 0 {
+        cache_dir + "/obj/" + basename
+      } else {
+        stage_dir + "/" + basename
+      }
       if !drv_write_cas_text_atomic(world, sp, text) {
         drv_remove_files(world, out.ssas, 0)
         return Err("failed to write CAS chunk ssa: " + sp)
@@ -3776,7 +3808,7 @@ fn drv_stage_unit_chunks(
 
 ///|
 /// The pipelined unit step: finishes emitted unit SSA `raw` (inline-RC
-/// cleanup, on `cleanup_par` threads when above 0), keeps it at `keep_path`
+/// expansion or cleanup, on `cleanup_par` threads when above 0), keeps it at `keep_path`
 /// when that is set, and stages its chunks. The unit's SSA texts die when this
 /// returns, before the caller runs QBE on the staged chunk files.
 fn drv_finish_and_stage_unit(
@@ -3791,16 +3823,19 @@ fn drv_finish_and_stage_unit(
   chunk_fp : String,
   prefix : String,
   allow_split : Bool,
+  stage_dir~ : String = "",
 ) -> Result[DrvUnitChunks, String] {
-  let text = if cleanup_par > 0 {
-    drv_cleanup_ssa(world, raw, mask, cleanup_par)
-  } else {
+  let text = if cleanup_par <= 0 {
     drv_finish_unit_ssa(raw, release, mask, no_inline_rc)
+  } else if release && !no_inline_rc {
+    drv_inline_rc_ssa(world, raw, mask, cleanup_par)
+  } else {
+    drv_cleanup_ssa(world, raw, mask, cleanup_par)
   }
   if keep_path.length() > 0 && !drv_write_cas_text_atomic(world, keep_path, text) {
     return Err("failed to write CAS unit ssa: " + keep_path)
   }
-  drv_stage_unit_chunks(world, cache_dir, chunk_fp, prefix, text, allow_split, false)
+  drv_stage_unit_chunks(world, cache_dir, chunk_fp, prefix, text, allow_split, false, stage_dir=stage_dir)
 }
 
 ///|
@@ -3816,6 +3851,70 @@ fn drv_unit_plan_line(mi : Int, keys : Array[String]) -> String {
     c = c + 1
   }
   line.to_string()
+}
+
+///|
+/// What a copy-on-write emit worker hands back for a staged unit: its
+/// `drv_unit_plan_line`, then one `<chunk key>\t<ssa suffix>\t<bytes>` line per
+/// chunk it staged for compilation. The SSA filename in the private stage
+/// is `<chunk key>.o<ssa suffix>`.
+fn drv_unit_stage_text(mi : Int, st : DrvUnitChunks, cache_dir : String, stage_dir : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(drv_unit_plan_line(mi, st.keys))
+  sb.write_char('\n')
+  let mut c = 0
+  while c < st.ssas.length() {
+    let obj = st.objs[c]
+    let base = cache_dir + "/obj/"
+    sb.write_string(obj.slice(base.length(), obj.length() - 2))
+    sb.write_char('\t')
+    let obj_basename_len = obj.length() - base.length()
+    sb.write_string(st.ssas[c].slice(stage_dir.length() + 1 + obj_basename_len, st.ssas[c].length()))
+    sb.write_char('\t')
+    sb.write_string(st.sizes[c].to_string())
+    sb.write_char('\n')
+    c = c + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Reads back `drv_unit_stage_text` for unit `mi`; None when it is not
+/// exactly that.
+fn drv_parse_unit_stage_text(mi : Int, text : String, cache_dir : String, stage_dir : String) -> Option[DrvUnitChunks] {
+  let lines = drv_split_lines(text)
+  if lines.length() == 0 {
+    return None
+  }
+  let head = lines[0].split("\t")
+  match head[0].to_int() {
+    Some(v) => if v != mi { return None }
+    None => return None
+  }
+  let st = DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [] }
+  let mut c = 1
+  while c < head.length() {
+    st.keys.push(head[c])
+    c = c + 1
+  }
+  let mut li = 1
+  while li < lines.length() {
+    let parts = lines[li].split("\t")
+    if parts.length() != 3 || parts[0].length() == 0 {
+      return None
+    }
+    let obj = cache_dir + "/obj/" + parts[0] + ".o"
+    match parts[2].to_int() {
+      Some(sz) => {
+        st.objs.push(obj)
+        st.ssas.push(stage_dir + "/" + parts[0] + ".o" + parts[1])
+        st.sizes.push(sz)
+      }
+      None => return None
+    }
+    li = li + 1
+  }
+  Some(st)
 }
 
 ///|
@@ -17819,6 +17918,100 @@ fn drv_cleanup_ssa(world : World, ssa : String, mask : Int, jobs : Int) -> Strin
 }
 
 ///|
+/// `drv_finish_unit_ssa` for a release unit with inline RC, on up to `jobs`
+/// threads: after the module-wide deduplication, release pass 1 runs on
+/// function-aligned ranges (`irc_release_cuts`) in parallel, the ranges'
+/// results give the module's hot callees, and each thread then emits its
+/// range. The concatenated ranges equal the one-thread result byte for byte.
+fn drv_inline_rc_ssa(world : World, raw : String, mask : Int, jobs : Int) -> String {
+  // With a narrow job budget the extra range storage overlaps QBE's working
+  // set without enough parallel work to pay for it.
+  if jobs < 8 || raw.length() < 1048576 {
+    return inline_pion_native_rc_ssa_opts(raw, mask)
+  }
+  let ssa = irc_pion_release_dedup(raw, mask)
+  let n = ssa.length()
+  if n == 0 || ssa.code_unit_at(n - 1) != 10 {
+    return irc_release_ssa(ssa, mask)
+  }
+  if !ssa.contains("$pion_rc_inc") && !ssa.contains("$pion_rc_dec") {
+    return ssa
+  }
+  let parts = if jobs > 8 { 8 } else { jobs }
+  let cuts = irc_release_cuts(ssa, mask, parts)
+  if cuts.length() <= 2 {
+    return irc_release_ssa(ssa, mask)
+  }
+  let k = cuts.length() - 1
+  let sums : Array[Channel[(ImmArray[String], ImmArray[Int], ImmArray[String])]] = []
+  let hots : Array[Channel[ImmArray[String]]] = []
+  let outs : Array[Channel[String]] = []
+  scope(world, fn(s : Scope) -> Unit {
+    let mut r = 0
+    while r < k {
+      let lo = cuts[r]
+      let hi = cuts[r + 1]
+      let sum_ch : Channel[(ImmArray[String], ImmArray[Int], ImmArray[String])] = Channel::new(1)
+      let hot_ch : Channel[ImmArray[String]] = Channel::new(1)
+      let out_ch : Channel[String] = Channel::new(1)
+      sums.push(sum_ch)
+      hots.push(hot_ch)
+      outs.push(out_ch)
+      spawn(s, fn() -> Unit {
+        let st = irc_release_range(ssa, lo, hi, mask)
+        let _ = sum_ch.send((st.eff_names.to_imm(), st.eff_vals.to_imm(), st.loop_callees.to_imm()))
+        match hot_ch.recv() {
+          Some(hot) => {
+            let _ = out_ch.send(irc_release_emit_range(ssa, st, hot))
+          }
+          None => ()
+        }
+      })
+      r = r + 1
+    }
+    let eff_names : Array[String] = []
+    let eff_vals : Array[Int] = []
+    let loop_callees : Array[String] = []
+    r = 0
+    while r < k {
+      match sums[r].recv() {
+        Some((names, vals, callees)) => {
+          let mut i = 0
+          while i < names.length() {
+            eff_names.push(names[i])
+            eff_vals.push(vals[i])
+            i = i + 1
+          }
+          i = 0
+          while i < callees.length() {
+            loop_callees.push(callees[i])
+            i = i + 1
+          }
+        }
+        None => panic("missing inline-RC range summary")
+      }
+      r = r + 1
+    }
+    let hot = irc_hot_callee_names(eff_names, eff_vals, loop_callees).to_imm()
+    r = 0
+    while r < k {
+      let _ = hots[r].send(hot)
+      r = r + 1
+    }
+  })
+  let out = StringBuilder()
+  let mut r = 0
+  while r < k {
+    match outs[r].recv() {
+      Some(text) => out.write_string(text)
+      None => panic("missing inline-RC range result")
+    }
+    r = r + 1
+  }
+  out.to_string()
+}
+
+///|
 /// Compiles `miss_ssa_paths` -> `miss_obj_paths` on non-direct-object targets
 /// (`qbe` text + external assembler / `clang -cc1as`) using a single dynamic
 /// LPT-ordered work-stealing `Channel` pool of `min(n_miss, eff_jobs)` workers
@@ -20309,6 +20502,284 @@ fn drv_emit_isolated_unit(
 }
 
 ///|
+/// Writes a unit's CAS per-file `.sig`, `.sigh`, and `.stub`
+/// (`usig/<usig_base>.*`, read by later incremental builds) when missing;
+/// true when this call created any of them.
+fn drv_write_unit_usig(
+  world : World,
+  cache_dir : String,
+  usig_base : String,
+  file : SourceFile,
+  in_worker~ : Bool = false,
+) -> Bool {
+  let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
+  let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
+  let usigh_p = drv_usig_sigh_path(cache_dir, usig_base)
+  let crash_mode = if in_worker { drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") } else { "" }
+  let mut wrote_u = false
+  if !drv_is_regular_file(usig_p) {
+    let sig_txt = emit_file_sig_entries(file)
+    if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
+      if crash_mode == "after_sig" {
+        c_cli_exit_worker(72)
+      }
+      let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
+      wrote_u = true
+    }
+  } else if !drv_is_regular_file(usigh_p) {
+    let sig_txt = match fs_read_if_exists(world, usig_p) {
+      Ok(Some(t)) => t
+      _ => emit_file_sig_entries(file)
+    }
+    let (_, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
+    if wrote_sigh {
+      wrote_u = true
+    }
+  }
+  if !drv_is_regular_file(ustub_p) {
+    if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(file)) {
+      wrote_u = true
+    }
+  }
+  wrote_u
+}
+
+///|
+/// Ensures every `usig_todo` unit's CAS `.sig` / `.sigh` / `.stub` is complete
+/// when no emit worker reported completion (`usig_state` 0, covering serial
+/// builds and workers that exited after partial or full publication before
+/// acking), then idempotently pins and records the exact on-disk size.
+fn drv_finish_unit_usigs(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  usig_bases : Array[String],
+  files : Array[SourceFile],
+  usig_todo : Array[Int],
+  usig_state : Array[Int],
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Unit {
+  let mut j = 0
+  while j < usig_todo.length() {
+    let ui = usig_todo[j]
+    let usig_base = usig_bases[ui]
+    let record_u = if usig_state[j] == 0 {
+      let _ = drv_write_unit_usig(world, cache_dir, usig_base, files[ui])
+      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".sig") ||
+      drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".stub")
+    } else {
+      usig_state[j] == 2
+    }
+    if record_u {
+      let usig_key = "usig:" + usig_base
+      drv_cas_pin_add(pin, usig_key)
+      new_keys.push(usig_key)
+      new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
+    }
+    j = j + 1
+  }
+}
+
+///|
+/// Copy-on-write unit emit workers handed to the pipelined unit step: their
+/// pids, the read end of their `events` pipe and the private stage directory
+/// holding each reported unit's `drv_unit_stage_text`.
+struct DrvEmitForks {
+  pids : Array[Int64]
+  events : Int64
+  stage : WsStageHandle
+}
+
+///|
+fn drv_unit_stage_path(dir : String, mi : Int) -> String {
+  dir + "/unit_" + mi.to_string() + ".stage"
+}
+
+///|
+/// Forks up to `n` copy-on-write emit workers for the missed units, queued
+/// largest first (`order`) on a `tasks` pipe they share. Called only while
+/// this process runs a single thread (before the QBE worker `scope`), so
+/// every child starts from a private snapshot of the prepared package, the
+/// type checker included, without serializing it. Each child emits,
+/// finishes and stages every unit it takes (`drv_unit_emit_worker`); a unit
+/// emits the same text in any process and order, so the outputs equal
+/// those of one emitting thread. Fork-based emission is POSIX only and off
+/// under `PION_NO_FORK_EMIT=1`; no pids then, and nothing is touched.
+fn drv_fork_unit_emitters(
+  world : World,
+  prep : PreparedPackage,
+  order : Array[Int],
+  miss_indices : Array[Int],
+  unit_keys : Array[String],
+  release : Bool,
+  target : String,
+  entry_symbol : String,
+  no_main : Bool,
+  mask : Int,
+  emit_syms : Bool,
+  no_inline_rc : Bool,
+  keep_unit_ssa : Bool,
+  ssa_paths : ImmArray[String],
+  prefixes : ImmArray[String],
+  cache_dir : String,
+  chunk_fp : String,
+  allow_split : Bool,
+  heavy_mi : Int,
+  n : Int,
+  usig_bases : Array[String],
+  usig_todo : Array[Int],
+) -> DrvEmitForks {
+  let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
+  let n_miss = order.length()
+  // With a smaller job budget, keeping the prepared package in the parent
+  // avoids retaining several units' allocator slabs in each emitter.
+  if n < 8 || n_miss < 2 || c_cli_is_windows() != 0 ||
+    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || c_cli_can_reap_children() == 0 {
+    return none
+  }
+  let stage = drv_open_temp_ssa_stage(world, cache_dir)
+  if stage.dir.length() == 0 {
+    return none
+  }
+  // Enqueue before forking. A full pipe falls back to serial emission.
+  let tp = c_cli_pipe(1)
+  let ep = if tp < 0L { -1L } else { c_cli_pipe(0) }
+  if ep < 0L {
+    if tp >= 0L {
+      c_cli_fd_close(tp >> 32)
+      c_cli_fd_close(tp & 4294967295L)
+    }
+    drv_close_temp_ssa_stage(world, cache_dir, stage)
+    return none
+  }
+  let tasks_rd = tp >> 32
+  let tasks_wr = tp & 4294967295L
+  let events_rd = ep >> 32
+  let events_wr = ep & 4294967295L
+  // Units largest first, then the CAS `.sig` / `.stub` writes (task
+  // `n_miss + j` for `usig_todo[j]`), which nothing waits for.
+  let n_tasks = n_miss + usig_todo.length()
+  let mut oi = 0
+  while oi < n_tasks && c_cli_pipe_put(tasks_wr, if oi < n_miss { order[oi] } else { oi }) == 0 {
+    oi = oi + 1
+  }
+  c_cli_fd_close(tasks_wr)
+  let pids : Array[Int64] = []
+  if oi == n_tasks {
+    let parent = c_cli_getpid()
+    // Limit independent CoW heaps even when --jobs is larger.
+    let slots = if n > 16 { 16 } else { n }
+    let nk = if slots < n_tasks { slots } else { n_tasks }
+    while pids.length() < nk {
+      let pid = c_cli_fork_worker()
+      if pid == 0L {
+        c_cli_fd_close(events_rd)
+        if c_cli_watch_parent(parent) < 0 {
+          c_cli_exit_worker(86)
+        }
+        let rc = drv_unit_emit_worker(
+          world, prep, tasks_rd, events_wr, stage.dir, miss_indices, unit_keys,
+          release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
+          keep_unit_ssa, ssa_paths, prefixes, cache_dir, chunk_fp, allow_split,
+          heavy_mi, n, usig_bases, usig_todo,
+        )
+        c_cli_exit_worker(rc)
+      }
+      if pid < 0L {
+        break
+      }
+      pids.push(pid)
+    }
+  }
+  c_cli_fd_close(tasks_rd)
+  c_cli_fd_close(events_wr)
+  if pids.length() == 0 {
+    c_cli_fd_close(events_rd)
+    drv_close_temp_ssa_stage(world, cache_dir, stage)
+    return none
+  }
+  DrvEmitForks::{ pids: pids, events: events_rd, stage: stage }
+}
+
+///|
+/// The body of a copy-on-write emit worker: takes missed-unit indices from
+/// `tasks` until it is empty, emits, finishes and stages each unit like the
+/// pipelined unit step, writes its `drv_unit_stage_text` into `stage_dir`
+/// and reports it on `events` (task `n_miss + j` writes the CAS `.sig` /
+/// `.stub` of `usig_todo[j]`, reported as `n_miss + 2 * j + <created>`). A
+/// unit it fails on goes unreported, and the parent emits it again (and
+/// reports any error) itself.
+fn drv_unit_emit_worker(
+  world : World,
+  prep : PreparedPackage,
+  tasks : Int64,
+  events : Int64,
+  stage_dir : String,
+  miss_indices : Array[Int],
+  unit_keys : Array[String],
+  release : Bool,
+  target : String,
+  entry_symbol : String,
+  no_main : Bool,
+  mask : Int,
+  emit_syms : Bool,
+  no_inline_rc : Bool,
+  keep_unit_ssa : Bool,
+  ssa_paths : ImmArray[String],
+  prefixes : ImmArray[String],
+  cache_dir : String,
+  chunk_fp : String,
+  allow_split : Bool,
+  heavy_mi : Int,
+  n : Int,
+  usig_bases : Array[String],
+  usig_todo : Array[Int],
+) -> Int {
+  let n_miss = miss_indices.length()
+  while true {
+    let mi = c_cli_pipe_get(tasks)
+    if mi < 0 || mi >= n_miss + usig_todo.length() {
+      break
+    }
+    if mi >= n_miss {
+      let ui = usig_todo[mi - n_miss]
+      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui], in_worker=true)
+      if drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") == "before_ack" {
+        return 72
+      }
+      if c_cli_pipe_put(events, n_miss + 2 * (mi - n_miss) + (if wrote { 1 } else { 0 })) != 0 {
+        return 1
+      }
+      continue
+    }
+    let idx = miss_indices[mi]
+    let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms)
+    if emit_syms && ures.syms_sidecar.length() > 0 {
+      let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
+    }
+    let cleanup_par = if mi == heavy_mi { n } else { 0 }
+    let keep = if keep_unit_ssa { ssa_paths[mi] } else { "" }
+    match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir) {
+      Ok(st) => {
+        let wrote = match fs_write(world, drv_unit_stage_path(stage_dir, mi), drv_unit_stage_text(mi, st, cache_dir, stage_dir)) {
+          Ok(_) => true
+          Err(_) => false
+        }
+        if !wrote {
+          drv_remove_files(world, st.ssas, 0)
+        } else if c_cli_pipe_put(events, mi) != 0 {
+          drv_remove_files(world, st.ssas, 0)
+          return 1
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  0
+}
+
+///|
 fn drv_build_targets(
   world : World,
   targets : Array[String],
@@ -20761,6 +21232,10 @@ fn drv_build_targets_with_pin(
     let mut unit_fn_effects : Map[String, SigFnEffect] = Map([])
     let mut prep_opt : Option[PreparedPackage] = None
     let parsed_dirty : Array[Option[SourceFile]] = []
+    // Units whose CAS .sig / .stub a cold build still has to write, and for
+    // each 0 (not yet), 1 (done) or 2 (done, creating a file).
+    let usig_todo : Array[Int] = []
+    let usig_state : Array[Int] = []
 
     if n_usig_hits > 0 {
       let parse_diags : Array[Diagnostic] = []
@@ -20834,31 +21309,13 @@ fn drv_build_targets_with_pin(
       has_main = prep.has_main
       unit_fn_effects = prep.unit_fn_effects
       prep_opt = Some(prep)
-      // Populate global CAS per-file .sig and .stub for subsequent incremental builds
+      // The global CAS per-file .sig and .stub for later incremental builds
+      // are written once the units are compiled (`drv_write_unit_usig`), by
+      // the copy-on-write emit workers when there are any.
       ui = 0
       while ui < n_units {
-        let usig_base = fp_pre + "_" + src_hashes[ui]
-        let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
-        let ustub_p = cache_dir + "/usig/" + usig_base + ".stub"
-        let mut wrote_u = false
-        if !drv_is_regular_file(usig_p) {
-          let sig_txt = emit_file_sig_entries(prep.pkg.files[ui])
-          if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
-            let _ = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
-            wrote_u = true
-          }
-        }
-        if !drv_is_regular_file(ustub_p) {
-          if drv_write_cas_text_atomic(world, ustub_p, emit_file_stub(prep.pkg.files[ui])) {
-            wrote_u = true
-          }
-        }
-        if wrote_u {
-          let usig_key = "usig:" + usig_base
-          drv_cas_pin_add(pin, usig_key)
-          unit_new_keys.push(usig_key)
-          unit_new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, usig_key))
-        }
+        usig_todo.push(ui)
+        usig_state.push(0)
         ui = ui + 1
       }
     }
@@ -21056,6 +21513,18 @@ fn drv_build_targets_with_pin(
       }
     }
     if miss_indices.length() == 0 {
+      if usig_todo.length() > 0 {
+        match prep_opt {
+          Some(p) => {
+            drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
+            while usig_todo.length() > 0 {
+              let _ = usig_todo.pop()
+              let _ = usig_state.pop()
+            }
+          }
+          None => ()
+        }
+      }
       if unit_new_keys.length() > 0 {
         drv_cas_record_batch_and_evict_pinned(
           world,
@@ -21366,10 +21835,15 @@ fn drv_build_targets_with_pin(
       }
     }
     if n_miss > 0 && direct_obj && jobs > 1 {
-      // Pipelined: this thread emits units while `nw` workers finish them
-      // (inline-RC cleanup), chunk them and run QBE.
+      // Pipelined: on POSIX with `--jobs >= 8` (and `PION_NO_FORK_EMIT != 1`),
+      // copy-on-write forked workers emit, finish, and stage missed units (and
+      // cold `.sig`/`.sigh`/`.stub` sidecars) while this thread feeds reported
+      // staged chunks to `nw` QBE threads; otherwise (Windows, `--jobs < 8`,
+      // `PION_NO_FORK_EMIT=1`, or fork fallback) this thread emits missed units
+      // directly while `nw` workers finish (inline-RC cleanup), chunk, and
+      // compile them.
       let nw = if n_miss < jobs { n_miss } else { jobs }
-      let err_ch : Channel[String] = Channel::new(nw + 1)
+      let err_ch : Channel[String] = Channel::new(n_miss)
       let plan_ch : Channel[String] = Channel::new(n_miss + 1)
       let prep = match prep_opt {
         Some(p) => p
@@ -21427,7 +21901,6 @@ fn drv_build_targets_with_pin(
         oa = oa + 1
       }
       let heavy_mi = heavy
-      let queue : Channel[(Int, String)] = Channel::new(1)
       // All workers' QBE processes share one budget of `jobs`.
       let qbe_slots = drv_qbe_slots(jobs)
       if nw == 1 {
@@ -21439,7 +21912,7 @@ fn drv_build_targets_with_pin(
           if emit_syms && ures.syms_sidecar.length() > 0 {
             let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
           }
-          drv_finish_and_stage_unit(world, ures.ssa, 0, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split)
+          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split)
         }
         match job {
           Ok(st) => {
@@ -21454,6 +21927,21 @@ fn drv_build_targets_with_pin(
           }
         }
       } else {
+        // Copy-on-write emit workers (POSIX): forked here, while this process
+        // still runs one thread, each child emits, finishes and stages the
+        // units it takes from `tasks` and reports them on `events`; this
+        // thread hands each reported unit to the QBE workers. Units no child
+        // reported (a child failed, or fork is unavailable) are emitted here
+        // afterwards, exactly as without workers.
+        let forks = drv_fork_unit_emitters(
+          world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
+          no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
+          prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, nw,
+          usig_bases_all, usig_todo,
+        )
+        let forked = forks.pids.length() > 0
+        let fork_stage_dir = forks.stage.dir
+        let queue : Channel[(Int, Bool, String)] = Channel::new(1)
         scope(world, fn(s : Scope) -> Unit {
           let mut wi = 0
           while wi < nw {
@@ -21462,20 +21950,32 @@ fn drv_build_targets_with_pin(
               while true {
                 let mut job = DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [] }
                 match inbox.recv() {
-                  Some((mi, raw)) => {
-                    let cleanup_par = if (!release || no_inline_rc) && mi == heavy_mi { nw } else { 0 }
-                    let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
-                    match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split) {
-                      Ok(st) => {
-                        let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
-                        job = st
+                  Some((mi, staged, payload)) =>
+                    if staged {
+                      match drv_parse_unit_stage_text(mi, payload, cache_dir, fork_stage_dir) {
+                        Some(st) => {
+                          let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
+                          job = st
+                        }
+                        None => {
+                          let _ = err_ch.send("malformed staged unit report")
+                          continue
+                        }
                       }
-                      Err(e) => {
-                        let _ = err_ch.send(e)
-                        continue
+                    } else {
+                      let cleanup_par = if mi == heavy_mi { nw } else { 0 }
+                      let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
+                      match drv_finish_and_stage_unit(world, payload, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split) {
+                        Ok(st) => {
+                          let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
+                          job = st
+                        }
+                        Err(e) => {
+                          let _ = err_ch.send(e)
+                          continue
+                        }
                       }
                     }
-                  }
                   None => break
                 }
                 // The unit's SSA texts are gone; only its staged chunk files remain.
@@ -21487,18 +21987,52 @@ fn drv_build_targets_with_pin(
             })
             wi = wi + 1
           }
+          let reported : Array[Bool] = Array::make(n_miss, false)
+          if forked {
+            while true {
+              let mi = c_cli_pipe_get(forks.events)
+              if mi < 0 || mi >= n_miss + 2 * usig_todo.length() {
+                break
+              }
+              if mi >= n_miss {
+                usig_state[(mi - n_miss) / 2] = 1 + (mi - n_miss) % 2
+                continue
+              }
+              match fs_read(world, drv_unit_stage_path(forks.stage.dir, mi)) {
+                Ok(text) => {
+                  reported[mi] = true
+                  let _ = queue.send((mi, true, text))
+                }
+                Err(_) => ()
+              }
+            }
+            c_cli_fd_close(forks.events)
+            let mut ki = 0
+            while ki < forks.pids.length() {
+              let rc = c_cli_wait_worker(forks.pids[ki])
+              if rc != 0 && drv_env_str(world, "PION_TRACE_CAS") == "1" {
+                io_eprintln(world, "emit worker exited with status " + rc.to_string() + "; retrying unreported work")
+              }
+              ki = ki + 1
+            }
+          }
           let mut oi = 0
           while oi < n_miss {
             let mi = order[oi]
-            let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
-            if emit_syms && ures.syms_sidecar.length() > 0 {
-              let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+            if !reported[mi] {
+              let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
+              if emit_syms && ures.syms_sidecar.length() > 0 {
+                let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+              }
+              let _ = queue.send((mi, false, ures.ssa))
             }
-            let _ = queue.send((mi, ures.ssa))
             oi = oi + 1
           }
           queue.close()
         })
+        if forked {
+          drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
+        }
       }
       err_ch.close()
       match err_ch.recv() {
@@ -21602,6 +22136,13 @@ fn drv_build_targets_with_pin(
       }
     }
     cleanup_unit_ssas()
+    if usig_todo.length() > 0 {
+      match prep_opt {
+        Some(p) =>
+          drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
+        None => ()
+      }
+    }
 
     let mut rmi = 0
     while rmi < miss_indices.length() {

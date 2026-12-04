@@ -27507,3 +27507,111 @@ test "p1d1: nested untyped None and Result in closures normalize recursively" {
   let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
   assert_true(wasm_bin.length() >= 8 && wasm_bin[0].to_int() == 0x00, "nested norm wasm32 valid")
 }
+
+///|
+fn irc_ranges_join(ssa : String, cuts : Array[Int], per_range_hot : Bool) -> String {
+  let states : Array[IrcRangeState] = []
+  let names : Array[String] = []
+  let vals : Array[Int] = []
+  let callees : Array[String] = []
+  let mut r = 0
+  while r + 1 < cuts.length() {
+    let st = irc_release_range(ssa, cuts[r], cuts[r + 1], 0)
+    states.push(st)
+    let mut i = 0
+    while i < st.eff_names.length() {
+      names.push(st.eff_names[i])
+      vals.push(st.eff_vals[i])
+      i = i + 1
+    }
+    i = 0
+    while i < st.loop_callees.length() {
+      callees.push(st.loop_callees[i])
+      i = i + 1
+    }
+    r = r + 1
+  }
+  let hot = irc_hot_callee_names(names, vals, callees).to_imm()
+  let out = StringBuilder()
+  r = 0
+  while r < states.length() {
+    let st = states[r]
+    let h = if per_range_hot {
+      irc_hot_callee_names(st.eff_names, st.eff_vals, st.loop_callees).to_imm()
+    } else {
+      hot
+    }
+    out.write_string(irc_release_emit_range(ssa, st, h))
+    r = r + 1
+  }
+  out.to_string()
+}
+
+test "irc release ranges: any cuts join to the one-pass module byte for byte" {
+  let pad = StringBuilder()
+  let mut p = 0
+  while p < 24 {
+    pad.write_string("# comment with braces } { and a quote \" in it\n")
+    pad.write_string("data $pad_" + p.to_string() + " = { b \"str } { # not a comment\", b 0 }\n")
+    pad.write_string("function l $pad_fn_" + p.to_string() + "(l %x, l %slot) {\n@start\n")
+    pad.write_string("    call $pion_rc_inc(l %x)\n    storel %x, %slot\n")
+    pad.write_string("    %c =l call $ext_" + p.to_string() + "(l %x)\n")
+    pad.write_string("    call $pion_rc_dec(l %x)\n    ret %c\n}\n\n")
+    p = p + 1
+  }
+  let driver =
+    #|export function l $driver(l %a, l %slot, w %n) {
+    #|@entry
+    #|    jmp @loop_hdr
+    #|@loop_hdr
+    #|    %i =w phi @entry 0, @loop_body %i1
+    #|    %c =w csltw %i, %n
+    #|    jnz %c, @loop_body, @exit
+    #|@loop_body
+    #|    %r =l call $small_cb(l %a, l %slot)
+    #|    %i1 =w add %i, 1
+    #|    jmp @loop_hdr
+    #|@exit
+    #|    ret %a
+    #|}
+    #|
+  let callee =
+    #|function l $small_cb(l %x, l %slot) {
+    #|@start
+    #|    call $pion_rc_inc(l %x)
+    #|    storel %x, %slot
+    #|    call $pion_rc_dec(l %x)
+    #|    ret %x
+    #|}
+    #|
+  // The hot loop is in the first range and its small RC-bearing callee in the
+  // last: only the module-wide hot set expands the callee.
+  let ssa = driver + "\n" + pad.to_string() + callee
+  let whole = irc_release_ssa(ssa, 0)
+  let cb_at = whole.index_of("$small_cb(l %x, l %slot) {")
+  assert_true(cb_at > 0, whole)
+  assert_true(whole.slice(cb_at, whole.length()).contains("@_rci_fast"), whole)
+  let mut parts = 1
+  let mut max_ranges = 0
+  while parts <= 8 {
+    let cuts = irc_release_cuts(ssa, 0, parts)
+    assert_eq(cuts[0], 0)
+    assert_eq(cuts[cuts.length() - 1], ssa.length())
+    if cuts.length() - 1 > max_ranges {
+      max_ranges = cuts.length() - 1
+    }
+    assert_eq(irc_ranges_join(ssa, cuts, false), whole)
+    parts = parts + 1
+  }
+  assert_true(max_ranges >= 4, "the cut scan must find several restart points")
+  // Hot sets kept per range would miss the cross-range callee.
+  let cuts4 = irc_release_cuts(ssa, 0, 4)
+  assert_true(irc_ranges_join(ssa, cuts4, true) != whole, "per-range hot sets must differ")
+  // Cuts never land inside a string or comment holding braces.
+  let mut ci = 1
+  while ci + 1 < cuts4.length() {
+    let c = cuts4[ci]
+    assert_true(ssa.code_unit_at(c - 1) == 10, "cut at a line start")
+    ci = ci + 1
+  }
+}
