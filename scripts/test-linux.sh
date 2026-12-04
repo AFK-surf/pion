@@ -54,10 +54,10 @@ if [ "${1:-}" = "--group" ]; then
       P22A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p22a_systems_io.pion")"
       echo "pionc_linux run p22a_systems_io -> $P22A_OUT"
       [ "$P22A_OUT" = "p22a_systems_io ok" ] || { echo "FAIL: p22a_systems_io output mismatch" >&2; exit 1; }
-      FSTRI_OUT="$(PION_FS_TRISTATE_DIR="$TMP_DIR" "$PIONC" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")"
+      FSTRI_OUT="$(PION_FS_TRISTATE_DIR="$G_TMP" "$PIONC" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")"
       [ "$FSTRI_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io native mismatch: $FSTRI_OUT" >&2; exit 1; }
       if command -v node >/dev/null 2>&1; then
-        FSTRI_W_OUT="$(PION_FS_TRISTATE_DIR="$TMP_DIR" "$PIONC" run --target wasm32 "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")"
+        FSTRI_W_OUT="$(PION_FS_TRISTATE_DIR="$G_TMP" "$PIONC" run --target wasm32 "$ROOT_DIR/tests/e2e/fs_tristate_io.pion")"
         [ "$FSTRI_W_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io wasm32 mismatch: $FSTRI_W_OUT" >&2; exit 1; }
       fi
       P25A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion")"
