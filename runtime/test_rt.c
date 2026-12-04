@@ -2178,6 +2178,42 @@ static void test_mt_exec_capture_no_fd_leak(int argc, char **argv) {
     pion_scope_end(sc);
 
     assert(pion_atomic_load(bad_cnt) == 0);
+#ifdef __APPLE__
+    /* Darwin POSIX_SPAWN_CLOEXEC_DEFAULT must close even an open non-CLOEXEC fd
+     * (e.g. a concurrent accept()/3rd-party fd) and tolerate closed STDIN_FILENO. */
+    {
+        int raw_pfd[2];
+        assert(pipe(raw_pfd) == 0);
+        int fl0 = fcntl(raw_pfd[0], F_GETFD);
+        assert(fl0 >= 0 && (fl0 & FD_CLOEXEC) == 0);
+        void *probe2 = fd_probe_cmd();
+        int32_t c2 = -1;
+        void *out2 = pion_world_exec_capture(w, probe2, &c2);
+        assert(c2 == 0 && strcmp(((PionString *)out2)->data, baseline) == 0);
+        pion_rc_dec(out2);
+        close(raw_pfd[0]);
+        close(raw_pfd[1]);
+
+        int saved_in = dup(STDIN_FILENO);
+        if (saved_in >= 0) {
+            assert(close(STDIN_FILENO) == 0);
+            void *cmd_true = pion_arr_new(1, 1);
+            void *s_true = pion_str_from_cstr(PION_TEST_TRUE, -1);
+            pion_arr_push(cmd_true, (int64_t)(uintptr_t)s_true);
+            int32_t rc_closed_in = pion_world_exec(w, cmd_true);
+            int32_t c3 = -1;
+            void *out3 = pion_world_exec_capture(w, probe2, &c3);
+            assert(dup2(saved_in, STDIN_FILENO) == STDIN_FILENO);
+            close(saved_in);
+            assert(rc_closed_in == 0);
+            assert(c3 == 0 && pion_str_len(out3) > 0);
+            pion_rc_dec(out3);
+            pion_rc_dec(s_true);
+            pion_rc_dec(cmd_true);
+        }
+        pion_rc_dec(probe2);
+    }
+#endif
     pion_rc_dec(bad_cnt);
     pion_rc_dec(w);
     printf("[PASS] mt_exec_capture_no_fd_leak (8 threads x 40 capture+spawn, no inherited pipe fds)\n");
