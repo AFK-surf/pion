@@ -3419,3 +3419,342 @@ pub fn manifest_match_member_pattern(pattern : String, rel_path : String) -> Boo
   }
   true
 }
+
+///|
+fn pkg_is_ident_char_code(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+fn pkg_is_lower_hex_char_code(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+///|
+/// Canonical repository identity key for split-identity diagnostic grouping.
+/// Reuses `pkg_git_repo_key` (handling `.git`, `https`/`ssh`/`git@`, host/path
+/// normalization) and additionally collapses a trailing `/.git` component on
+/// `file:` URLs (`file:///path/repo` == `file:///path/repo.git` == `file:///path/repo/.git`).
+pub fn pkg_split_repo_identity(url : String) -> String {
+  let k = pkg_git_repo_key(url)
+  let n = k.length()
+  if n > 10 &&
+    slice_str(k, 0, 5) == "file:" &&
+    slice_str(k, n - 5, n) == "/.git" {
+    "file:" + pkg_strip_git_suffix(slice_str(k, 5, n - 5))
+  } else {
+    k
+  }
+}
+
+///|
+/// Encodes split-package note metadata (`has_root_anchor`, `aliases`, `note`)
+/// into a single `Send`-safe string so worker-thread and `SPLIT_NOTE` wire
+/// formats stay `Map[String, String]` unchanged.
+pub fn pkg_split_note_encode(
+  has_root_anchor : Bool,
+  aliases : Array[String],
+  note : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(if has_root_anchor { "1|" } else { "0|" })
+  let mut i = 0
+  while i < aliases.length() {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(aliases[i])
+    i = i + 1
+  }
+  sb.write_char('|')
+  sb.write_string(note)
+  sb.to_string()
+}
+
+///|
+/// Decodes a string produced by `pkg_split_note_encode` into
+/// `(has_root_anchor, aliases, note)`. Plain legacy note strings without the
+/// `0|` / `1|` prefix decode safely as `(false, [], raw)`.
+pub fn pkg_split_note_decode(raw : String) -> (Bool, Array[String], String) {
+  let n = raw.length()
+  if n >= 3 &&
+    (str_code_at(raw, 0) == 48 || str_code_at(raw, 0) == 49) &&
+    str_code_at(raw, 1) == 124 {
+    let mut sep2 = 2
+    while sep2 < n && str_code_at(raw, sep2) != 124 {
+      sep2 = sep2 + 1
+    }
+    if sep2 < n {
+      let has_root = str_code_at(raw, 0) == 49
+      let aliases : Array[String] = []
+      if sep2 > 2 {
+        let mut s = 2
+        let mut p = 2
+        while p <= sep2 {
+          if p == sep2 || str_code_at(raw, p) == 44 {
+            if p > s {
+              aliases.push(slice_str(raw, s, p))
+            }
+            s = p + 1
+          }
+          p = p + 1
+        }
+      }
+      let note = slice_str(raw, sep2 + 1, n)
+      return (has_root, aliases, note)
+    }
+  }
+  (false, [], raw)
+}
+
+///|
+fn pkg_match_exact_qual_at(hay : String, pos : Int, name : String) -> Int {
+  let nlen = name.length()
+  let hlen = hay.length()
+  if nlen == 0 || pos < 0 || pos + nlen + 2 > hlen {
+    return 0
+  }
+  if pos > 0 && pkg_is_ident_char_code(str_code_at(hay, pos - 1)) {
+    return 0
+  }
+  let mut j = 0
+  while j < nlen {
+    if str_code_at(hay, pos + j) != str_code_at(name, j) {
+      return 0
+    }
+    j = j + 1
+  }
+  if str_code_at(hay, pos + nlen) == 58 && str_code_at(hay, pos + nlen + 1) == 58 {
+    nlen
+  } else {
+    0
+  }
+}
+
+///|
+/// Returns qualifier length (`decl`, `decl__<8lowerhex>`, or an entry in
+/// `aliases`) if `hay` at `pos` begins a matching package qualifier followed
+/// immediately by `::`, else `0`.
+fn pkg_match_split_qual_at(
+  hay : String,
+  pos : Int,
+  decl : String,
+  aliases : Array[String],
+) -> Int {
+  let dlen = decl.length()
+  let hlen = hay.length()
+  if dlen > 0 && pos >= 0 && pos + dlen + 2 <= hlen {
+    if pos == 0 || !pkg_is_ident_char_code(str_code_at(hay, pos - 1)) {
+      let mut ok = true
+      let mut j = 0
+      while j < dlen {
+        if str_code_at(hay, pos + j) != str_code_at(decl, j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        let c1 = str_code_at(hay, pos + dlen)
+        let c2 = str_code_at(hay, pos + dlen + 1)
+        if c1 == 58 && c2 == 58 {
+          return dlen
+        }
+        if c1 == 95 && c2 == 95 && pos + dlen + 12 <= hlen {
+          let mut hi = 0
+          let mut hex_ok = true
+          while hi < 8 {
+            if !pkg_is_lower_hex_char_code(str_code_at(hay, pos + dlen + 2 + hi)) {
+              hex_ok = false
+              break
+            }
+            hi = hi + 1
+          }
+          if hex_ok &&
+            str_code_at(hay, pos + dlen + 10) == 58 &&
+            str_code_at(hay, pos + dlen + 11) == 58 {
+            return dlen + 10
+          }
+        }
+      }
+    }
+  }
+  let mut ai = 0
+  while ai < aliases.length() {
+    let ql = pkg_match_exact_qual_at(hay, pos, aliases[ai])
+    if ql > 0 {
+      return ql
+    }
+    ai = ai + 1
+  }
+  0
+}
+
+///|
+fn pkg_collect_split_quals(
+  hay : String,
+  decl : String,
+  aliases : Array[String],
+) -> Array[String] {
+  let out : Array[String] = []
+  let hlen = hay.length()
+  if hlen < 3 {
+    return out
+  }
+  let mut i = 0
+  let limit = hlen - 3
+  while i <= limit {
+    let qlen = pkg_match_split_qual_at(hay, i, decl, aliases)
+    if qlen > 0 {
+      let q = slice_str(hay, i, i + qlen)
+      let mut seen = false
+      let mut k = 0
+      while k < out.length() {
+        if out[k] == q {
+          seen = true
+          break
+        }
+        k = k + 1
+      }
+      if !seen {
+        out.push(q)
+      }
+      i = i + qlen + 2
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+///|
+/// Returns true iff `hay` contains `ident` at identifier boundaries and NOT
+/// preceded by `::` (i.e. an unqualified local type reference).
+fn pkg_str_contains_bare_ident(hay : String, ident : String) -> Bool {
+  let ilen = ident.length()
+  let hlen = hay.length()
+  if ilen == 0 || hlen < ilen {
+    return false
+  }
+  let mut i = 0
+  let limit = hlen - ilen
+  while i <= limit {
+    let left_ok = i == 0 || !pkg_is_ident_char_code(str_code_at(hay, i - 1))
+    let not_qual = !(i >= 2 && str_code_at(hay, i - 1) == 58 && str_code_at(hay, i - 2) == 58)
+    let right_ok = i + ilen == hlen || !pkg_is_ident_char_code(str_code_at(hay, i + ilen))
+    if left_ok && not_qual && right_ok {
+      let mut ok = true
+      let mut j = 0
+      while j < ilen {
+        if str_code_at(hay, i + j) != str_code_at(ident, j) {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Checks for a root-package self-collision (`Addr` vs `proxy::Addr` /
+/// `proxy__<8hex>::Addr`): `qual_side` mentions a qualifier for `decl` not
+/// present in `other_quals`, and `other_side` mentions the exact same `<Type>`
+/// identifier unqualified (not preceded by `::`).
+fn pkg_has_root_self_collision(
+  qual_side : String,
+  other_side : String,
+  other_quals : Array[String],
+  decl : String,
+  aliases : Array[String],
+) -> Bool {
+  let hlen = qual_side.length()
+  if other_side.length() == 0 || hlen < 4 {
+    return false
+  }
+  let mut i = 0
+  let limit = hlen - 4
+  while i <= limit {
+    let qlen = pkg_match_split_qual_at(qual_side, i, decl, aliases)
+    if qlen > 0 {
+      let q = slice_str(qual_side, i, i + qlen)
+      let mut other_has_same = false
+      let mut oi = 0
+      while oi < other_quals.length() {
+        if other_quals[oi] == q {
+          other_has_same = true
+          break
+        }
+        oi = oi + 1
+      }
+      if !other_has_same {
+        let tstart = i + qlen + 2
+        let mut tend = tstart
+        while tend < hlen && pkg_is_ident_char_code(str_code_at(qual_side, tend)) {
+          tend = tend + 1
+        }
+        if tend > tstart {
+          let tname = slice_str(qual_side, tstart, tend)
+          if pkg_str_contains_bare_ident(other_side, tname) {
+            return true
+          }
+        }
+      }
+      i = i + qlen + 2
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+///|
+/// Returns true iff an `E_TYPE_MISMATCH` diagnostic pits two distinct identities
+/// of split package `decl` against each other (including explicit dependency
+/// aliases in `aliases` and root-package self-collisions when `has_root_anchor`
+/// is true). Avoids false-positive split-identity notes on unrelated mismatches
+/// (`Int` vs `json::Tag`, root's local `Tag` vs `json::Tag` when root != `json`,
+/// same-copy `json::Tag` vs `json::Other`, or unrelated `alt::Addr` vs `proxy::Addr`).
+pub fn pkg_split_diag_has_mismatch(
+  code : String,
+  expected : String,
+  found : String,
+  message : String,
+  decl : String,
+  has_root_anchor : Bool,
+  aliases : Array[String],
+) -> Bool {
+  if code != "E_TYPE_MISMATCH" {
+    return false
+  }
+  let exp_quals = pkg_collect_split_quals(expected, decl, aliases)
+  let fnd_quals = pkg_collect_split_quals(found, decl, aliases)
+  if exp_quals.length() > 0 && fnd_quals.length() > 0 {
+    let mut ei = 0
+    while ei < exp_quals.length() {
+      let mut fi = 0
+      while fi < fnd_quals.length() {
+        if exp_quals[ei] != fnd_quals[fi] {
+          return true
+        }
+        fi = fi + 1
+      }
+      ei = ei + 1
+    }
+    return false
+  }
+  if expected.length() > 0 && found.length() > 0 {
+    if has_root_anchor &&
+      (pkg_has_root_self_collision(expected, found, fnd_quals, decl, aliases) ||
+        pkg_has_root_self_collision(found, expected, exp_quals, decl, aliases)) {
+      return true
+    }
+    return false
+  }
+  pkg_collect_split_quals(message, decl, aliases).length() >= 2
+}

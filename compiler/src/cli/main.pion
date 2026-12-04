@@ -7723,204 +7723,6 @@ fn drv_is_ident_char_code(c : Int) -> Bool {
 }
 
 ///|
-fn drv_is_lower_hex_char_code(c : Int) -> Bool {
-  (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
-}
-
-///|
-/// Returns the qualifier length (`decl` or `decl__<8hex>`) if `hay` at `pos`
-/// starts a package qualifier for `decl` followed immediately by `::`, else `0`.
-fn drv_match_pkg_qual_at(hay : String, pos : Int, decl : String) -> Int {
-  let dlen = decl.length()
-  let hlen = hay.length()
-  if dlen == 0 || pos < 0 || pos + dlen + 2 > hlen {
-    return 0
-  }
-  if pos > 0 && drv_is_ident_char_code(str_code_at(hay, pos - 1)) {
-    return 0
-  }
-  let mut j = 0
-  while j < dlen {
-    if str_code_at(hay, pos + j) != str_code_at(decl, j) {
-      return 0
-    }
-    j = j + 1
-  }
-  let c1 = str_code_at(hay, pos + dlen)
-  let c2 = str_code_at(hay, pos + dlen + 1)
-  if c1 == 58 && c2 == 58 {
-    return dlen
-  }
-  if c1 == 95 && c2 == 95 && pos + dlen + 12 <= hlen {
-    let mut hi = 0
-    while hi < 8 {
-      if !drv_is_lower_hex_char_code(str_code_at(hay, pos + dlen + 2 + hi)) {
-        return 0
-      }
-      hi = hi + 1
-    }
-    if str_code_at(hay, pos + dlen + 10) == 58 &&
-      str_code_at(hay, pos + dlen + 11) == 58 {
-      return dlen + 10
-    }
-  }
-  0
-}
-
-///|
-/// Collects distinct package qualifiers (`decl` or `decl__<8hex>`) followed by
-/// `::` in `hay`.
-fn drv_collect_split_pkg_quals(hay : String, decl : String) -> Array[String] {
-  let out : Array[String] = []
-  let hlen = hay.length()
-  let dlen = decl.length()
-  if dlen == 0 || hlen < dlen + 2 {
-    return out
-  }
-  let mut i = 0
-  let limit = hlen - dlen - 2
-  while i <= limit {
-    let qlen = drv_match_pkg_qual_at(hay, i, decl)
-    if qlen > 0 {
-      let q = slice_str(hay, i, i + qlen)
-      let mut seen = false
-      let mut k = 0
-      while k < out.length() {
-        if out[k] == q {
-          seen = true
-          break
-        }
-        k = k + 1
-      }
-      if !seen {
-        out.push(q)
-      }
-      i = i + qlen + 2
-    } else {
-      i = i + 1
-    }
-  }
-  out
-}
-
-///|
-/// Returns true if `hay` contains `ident` at identifier boundaries.
-fn drv_str_contains_ident(hay : String, ident : String) -> Bool {
-  let ilen = ident.length()
-  let hlen = hay.length()
-  if ilen == 0 || hlen < ilen {
-    return false
-  }
-  let mut i = 0
-  let limit = hlen - ilen
-  while i <= limit {
-    let left_ok = i == 0 || !drv_is_ident_char_code(str_code_at(hay, i - 1))
-    let right_ok = i + ilen == hlen || !drv_is_ident_char_code(str_code_at(hay, i + ilen))
-    if left_ok && right_ok {
-      let mut ok = true
-      let mut j = 0
-      while j < ilen {
-        if str_code_at(hay, i + j) != str_code_at(ident, j) {
-          ok = false
-          break
-        }
-        j = j + 1
-      }
-      if ok {
-        return true
-      }
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
-/// Returns true when `qual_side` mentions `<decl|decl__<8hex>>::<Type>` for a
-/// qualifier not present in `other_quals` and `other_side` contains the same
-/// `<Type>` identifier (covering root-package self-collisions like `Addr` vs
-/// `proxy::Addr` / `proxy__<8hex>::Addr` and explicitly aliased direct deps
-/// like `alt::Addr` vs `proxy::Addr`).
-fn drv_has_split_qual_matching_type(
-  qual_side : String,
-  other_side : String,
-  other_quals : Array[String],
-  decl : String,
-) -> Bool {
-  let dlen = decl.length()
-  let hlen = qual_side.length()
-  if dlen == 0 || other_side.length() == 0 || hlen < dlen + 3 {
-    return false
-  }
-  let mut i = 0
-  let limit = hlen - dlen - 3
-  while i <= limit {
-    let qlen = drv_match_pkg_qual_at(qual_side, i, decl)
-    if qlen > 0 {
-      let q = slice_str(qual_side, i, i + qlen)
-      let mut other_has_same = false
-      let mut oi = 0
-      while oi < other_quals.length() {
-        if other_quals[oi] == q {
-          other_has_same = true
-          break
-        }
-        oi = oi + 1
-      }
-      if !other_has_same {
-        let tstart = i + qlen + 2
-        let mut tend = tstart
-        while tend < hlen && drv_is_ident_char_code(str_code_at(qual_side, tend)) {
-          tend = tend + 1
-        }
-        if tend > tstart {
-          let tname = slice_str(qual_side, tstart, tend)
-          if drv_str_contains_ident(other_side, tname) {
-            return true
-          }
-        }
-      }
-      i = i + qlen + 2
-    } else {
-      i = i + 1
-    }
-  }
-  false
-}
-
-///|
-/// Returns true iff an `E_TYPE_MISMATCH` diagnostic actually pits two distinct
-/// identities of split package `dk` against each other. Avoids false-positive
-/// split-identity notes on unrelated mismatches (e.g. `Int` vs `json::Tag` or
-/// `json::Obj` vs `json::Num` from the same `json` package).
-fn drv_diag_has_split_pkg_mismatch(d : Diagnostic, dk : String) -> Bool {
-  let exp_quals = drv_collect_split_pkg_quals(d.expected, dk)
-  let fnd_quals = drv_collect_split_pkg_quals(d.found, dk)
-  if exp_quals.length() > 0 && fnd_quals.length() > 0 {
-    let mut ei = 0
-    while ei < exp_quals.length() {
-      let mut fi = 0
-      while fi < fnd_quals.length() {
-        if exp_quals[ei] != fnd_quals[fi] {
-          return true
-        }
-        fi = fi + 1
-      }
-      ei = ei + 1
-    }
-    return false
-  }
-  if d.expected.length() > 0 && d.found.length() > 0 {
-    if drv_has_split_qual_matching_type(d.expected, d.found, fnd_quals, dk) ||
-      drv_has_split_qual_matching_type(d.found, d.expected, exp_quals, dk) {
-      return true
-    }
-    return false
-  }
-  drv_collect_split_pkg_quals(d.message, dk).length() >= 2
-}
-
-///|
 fn drv_sort_strings_in_place(xs : Array[String]) -> Unit {
   let mut i = 1
   while i < xs.length() {
@@ -7933,6 +7735,51 @@ fn drv_sort_strings_in_place(xs : Array[String]) -> Unit {
     xs[j + 1] = cur
     i = i + 1
   }
+}
+
+///|
+fn drv_collect_split_pkg_aliases(
+  nodes : Array[PkgNodeInput],
+  dk : String,
+  dk_cids : Map[String, Bool],
+) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let dev_pre = manifest_dev_dep_alias_prefix()
+  let mut ni = 0
+  while ni < nodes.length() {
+    let nd = nodes[ni]
+    let mut di = 0
+    while di < nd.deps.length() && di < nd.dep_aliases.length() {
+      if dk_cids.contains(nd.deps[di]) {
+        let al = nd.dep_aliases[di]
+        if al.length() > 0 && al != dk && !seen.contains(al) {
+          seen.set(al, true)
+          out.push(al)
+        }
+      }
+      di = di + 1
+    }
+    let mut dvi = 0
+    while dvi < nd.dev_deps.length() && dvi < nd.dev_dep_aliases.length() {
+      if dk_cids.contains(nd.dev_deps[dvi]) {
+        let raw_al = nd.dev_dep_aliases[dvi]
+        let al = if drv_starts_with(raw_al, dev_pre) {
+          slice_str(raw_al, dev_pre.length(), raw_al.length())
+        } else {
+          raw_al
+        }
+        if al.length() > 0 && al != dk && !seen.contains(al) {
+          seen.set(al, true)
+          out.push(al)
+        }
+      }
+      dvi = dvi + 1
+    }
+    ni = ni + 1
+  }
+  drv_sort_strings_in_place(out)
+  out
 }
 
 ///|
@@ -7969,14 +7816,20 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
     let dk = split_keys[ski]
     let srcs : Array[String] = []
     let seen_src : Map[String, Bool] = Map([])
+    let dk_cids : Map[String, Bool] = Map([])
     let git_repo_counts : Map[String, Int] = Map([])
     let mut has_same_repo_multi = false
     let mut has_git_src = false
     let mut has_path_src = false
+    let mut has_root_anchor = false
     ni = 0
     while ni < nodes.length() {
       let nd = nodes[ni]
       if nd.declared_name == dk {
+        dk_cids.set(nd.name, true)
+        if nd.name == dk {
+          has_root_anchor = true
+        }
         let hs = drv_format_source_id_human(nd.source_id)
         if !seen_src.contains(hs) {
           seen_src.set(hs, true)
@@ -7984,7 +7837,7 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
           let parts = drv_split_char(nd.source_id, 124)
           if parts.length() >= 5 && parts[0] == "git" {
             has_git_src = true
-            let rurl = pkg_normalize_git_url(parts[1])
+            let rurl = pkg_split_repo_identity(parts[1])
             let prev_c = match git_repo_counts.get(rurl) {
               Some(c) => c
               None => 0
@@ -8018,6 +7871,10 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
       sb.write_string(
         "); these are distinct packages from different repositories; check which one is imported or alias one in [dependencies]",
       )
+    } else if has_diff_git_repos && has_path_src {
+      sb.write_string(
+        "); packages from different repositories are distinct; for copies from the same repository, align their git rev/tag or pin one version in [workspace.dependencies] (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)",
+      )
     } else if has_diff_git_repos {
       sb.write_string(
         "); packages from different repositories are distinct; for copies from the same repository, align their git rev/tag or pin one version in [workspace.dependencies]",
@@ -8026,10 +7883,15 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
       sb.write_string(
         "); align their git rev/tag or pin one version in [workspace.dependencies] (to develop an external git repo locally, switch all consumed packages from that repo to local path dependencies)",
       )
+    } else if !has_git_src && has_path_src {
+      sb.write_string(
+        "); these packages come from different paths and have distinct types; check which one is imported, align their path, or alias one in [dependencies]",
+      )
     } else {
       sb.write_string("); align their git rev/tag or pin one version in [workspace.dependencies]")
     }
-    split_notes.set(dk, sb.to_string())
+    let aliases = drv_collect_split_pkg_aliases(nodes, dk, dk_cids)
+    split_notes.set(dk, pkg_split_note_encode(has_root_anchor, aliases, sb.to_string()))
     ski = ski + 1
   }
   split_notes
@@ -8055,17 +7917,26 @@ fn drv_annotate_split_pkg_diags_with_notes(
       let mut ski = 0
       while ski < split_keys.length() {
         let dk = split_keys[ski]
-        if drv_diag_has_split_pkg_mismatch(d, dk) {
-          match split_notes.get(dk) {
-            Some(note) => {
+        match split_notes.get(dk) {
+          Some(raw_note) => {
+            let (has_root, aliases, note) = pkg_split_note_decode(raw_note)
+            if pkg_split_diag_has_mismatch(
+              d.code,
+              d.expected,
+              d.found,
+              d.message,
+              dk,
+              has_root,
+              aliases,
+            ) {
               if any_note {
                 extra.write_string("; ")
               }
               extra.write_string(note)
               any_note = true
             }
-            None => ()
           }
+          None => ()
         }
         ski = ski + 1
       }

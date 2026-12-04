@@ -2523,7 +2523,7 @@ if printf '%s' "$XREPO_OUT" | grep -q 'align their git rev/tag'; then
   exit 1
 fi
 
-# (c) Root-package self-collision (`Addr` vs `proxy__<8hex>::Addr`):
+# (c) Root-package self-collision (`Addr` vs `proxy::Addr`, plus path-only wording):
 mkdir -p "$SPLIT_FILT/self_other/src" "$SPLIT_FILT/self_mid/src" "$SPLIT_FILT/self_root/src"
 cat > "$SPLIT_FILT/self_other/pion.toml" <<'EOF'
 [package]
@@ -2565,8 +2565,94 @@ SELF_OUT="$("$PIONC" check --json "$SPLIT_FILT/self_root" 2>&1)"
 SELF_RC=$?
 set -e
 if [ "$SELF_RC" -eq 0 ] || ! printf '%s' "$SELF_OUT" | grep -q '"E_TYPE_MISMATCH"' || \
-   ! printf '%s' "$SELF_OUT" | grep -q 'package `proxy` is loaded from multiple sources'; then
-  echo "FAIL (split_diag_filter self_root): expected root self-collision split note! rc=$SELF_RC out=$SELF_OUT" >&2
+   ! printf '%s' "$SELF_OUT" | grep -q 'package `proxy` is loaded from multiple sources' || \
+   ! printf '%s' "$SELF_OUT" | grep -q 'different paths'; then
+  echo "FAIL (split_diag_filter self_root): expected root self-collision path-only split note! rc=$SELF_RC out=$SELF_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$SELF_OUT" | grep -q 'align their git rev/tag'; then
+  echo "FAIL (split_diag_filter self_root): path-only split must not mention git rev/tag! out=$SELF_OUT" >&2
+  exit 1
+fi
+
+# (d) Same git repository referenced via different URL spellings (`file://$XREPO_A`
+#     vs `file://$XREPO_A/.git`) MUST be recognized as the SAME repo (align rev/tag),
+#     NOT falsely labeled as "different repositories".
+mkdir -p "$SPLIT_FILT/same_url_mid/src" "$SPLIT_FILT/same_url_app/src"
+cat > "$SPLIT_FILT/same_url_mid/pion.toml" <<EOF
+[package]
+name = "same_url_mid"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_A/.git", rev = "$REV_XA", subdir = "json" }
+EOF
+cat > "$SPLIT_FILT/same_url_mid/src/lib.pion" <<'EOF'
+import "json"
+pub fn mk_alt() -> json::Tag { json::mk() }
+EOF
+cat > "$SPLIT_FILT/same_url_app/pion.toml" <<EOF
+[package]
+name = "same_url_app"
+version = "0.1.0"
+[dependencies]
+json = { git = "file://$XREPO_A", rev = "$REV_XA", subdir = "json" }
+same_url_mid = { path = "../same_url_mid" }
+EOF
+cat > "$SPLIT_FILT/same_url_app/src/main.pion" <<'EOF'
+import "json"
+import "same_url_mid"
+pub fn main() -> Int {
+  let _ : json::Tag = same_url_mid::mk_alt()
+  0
+}
+EOF
+set +e
+SAME_URL_OUT="$("$PIONC" check --json "$SPLIT_FILT/same_url_app" 2>&1)"
+SAME_URL_RC=$?
+set -e
+if [ "$SAME_URL_RC" -eq 0 ] || ! printf '%s' "$SAME_URL_OUT" | grep -q '"E_TYPE_MISMATCH"' || \
+   ! printf '%s' "$SAME_URL_OUT" | grep -q 'package `json` is loaded from multiple sources' || \
+   ! printf '%s' "$SAME_URL_OUT" | grep -q 'align their git rev/tag'; then
+  echo "FAIL (split_diag_filter same_url): expected same-repo align hint! rc=$SAME_URL_RC out=$SAME_URL_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$SAME_URL_OUT" | grep -q 'different repositories'; then
+  echo "FAIL (split_diag_filter same_url): same repo with /.git suffix must not say different repositories! out=$SAME_URL_OUT" >&2
+  exit 1
+fi
+
+# (e) Unrelated root package (`app_local_tag != json`) with its own local `struct Tag`
+#     mismatched against `json::Tag` while `json` is split in the graph must NOT emit
+#     `loaded from multiple sources`.
+mkdir -p "$SPLIT_FILT/app_local_tag/src"
+cat > "$SPLIT_FILT/app_local_tag/pion.toml" <<'EOF'
+[package]
+name = "app_local_tag"
+version = "0.1.0"
+[dependencies]
+json = { path = "../a/json" }
+mid = { path = "../mid" }
+EOF
+cat > "$SPLIT_FILT/app_local_tag/src/main.pion" <<'EOF'
+import "json"
+import "mid"
+struct Tag { x : Int }
+pub fn main() -> Int {
+  let _ = mid::mid_val()
+  let _ : Tag = json::mk()
+  0
+}
+EOF
+set +e
+LTAG_OUT="$("$PIONC" check --json "$SPLIT_FILT/app_local_tag" 2>&1)"
+LTAG_RC=$?
+set -e
+if [ "$LTAG_RC" -eq 0 ] || ! printf '%s' "$LTAG_OUT" | grep -q '"E_TYPE_MISMATCH"'; then
+  echo "FAIL (split_diag_filter app_local_tag): expected E_TYPE_MISMATCH, rc=$LTAG_RC out=$LTAG_OUT" >&2
+  exit 1
+fi
+if printf '%s' "$LTAG_OUT" | grep -q 'loaded from multiple sources'; then
+  echo "FAIL (split_diag_filter app_local_tag): unrelated root Tag vs json::Tag must not emit split note! out=$LTAG_OUT" >&2
   exit 1
 fi
 

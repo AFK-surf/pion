@@ -18920,3 +18920,115 @@ test "aot_script_mode_shebang_lex_and_fmt" {
   let attr_fmt = format_source("#![verify]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
   assert_eq(attr_fmt, "#![verify]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
 }
+
+///|
+test "split_pkg_diag_matcher_and_repo_identity" {
+  // 1. Canonical repo identity collapses .git, /.git, ssh/https, and host case.
+  assert_eq(
+    pkg_split_repo_identity("https://github.com/AFK-surf/pion"),
+    pkg_split_repo_identity("https://github.com/AFK-surf/pion.git"),
+  )
+  assert_eq(
+    pkg_split_repo_identity("git@github.com:AFK-surf/pion.git"),
+    pkg_split_repo_identity("https://github.com/AFK-surf/pion/"),
+  )
+  assert_eq(
+    pkg_split_repo_identity("file:///tmp/xrepo_a"),
+    pkg_split_repo_identity("file:///tmp/xrepo_a.git"),
+  )
+  assert_eq(
+    pkg_split_repo_identity("file:///tmp/xrepo_a"),
+    pkg_split_repo_identity("file:///tmp/xrepo_a/.git"),
+  )
+  assert_eq(
+    pkg_split_repo_identity("file:///tmp/xrepo_a.git"),
+    pkg_split_repo_identity("file:///tmp/xrepo_a.git/.git"),
+  )
+  assert_true(
+    pkg_split_repo_identity("https://github.com/AFK-surf/pion.git") !=
+    pkg_split_repo_identity("https://github.com/AFK-surf/pion-packages.git"),
+    "distinct repos must keep distinct repo keys",
+  )
+
+  // 2. Encode/decode round-trip (including aliases and legacy plain strings).
+  let enc = pkg_split_note_encode(true, ["j2", "alt_json"], "package `json` note")
+  let (hr, als, note) = pkg_split_note_decode(enc)
+  assert_eq(hr, true)
+  assert_eq(als.length(), 2)
+  assert_eq(als[0], "j2")
+  assert_eq(als[1], "alt_json")
+  assert_eq(note, "package `json` note")
+  let (hr_leg, als_leg, note_leg) = pkg_split_note_decode("plain note")
+  assert_eq(hr_leg, false)
+  assert_eq(als_leg.length(), 0)
+  assert_eq(note_leg, "plain note")
+
+  // 3. True positives: distinct canonical IDs, direct vs hashed, generics, alias, root self-collision.
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json::Tag", "json__e783fd7e::Tag", "", "json", false, []),
+    true,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "Array[json__1111aaaa::Tag]", "Array[json__2222bbbb::Tag]", "", "json", false, []),
+    true,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "j2::Tag", "json__e783fd7e::Tag", "", "json", false, ["j2"]),
+    true,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "Addr", "proxy::Addr", "", "proxy", true, []),
+    true,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "", "", "expected `json::Tag`, got `json__e783fd7e::Tag`", "json", false, []),
+    true,
+  )
+
+  // 4. False-positive rejections: unrelated side, same canon_id, unrelated root `Tag`, unrelated alias `alt::Addr`,
+  //    prefix/suffix ident boundary (`json_ext::`, `myjson::`), uppercase hex (`json__ABCDEF12::`), missing `::`, truncation.
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "Int", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json::Tag", "json::Other", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "Option[json::Tag]", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "Tag", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "alt::Addr", "proxy::Addr", "", "proxy", true, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json_ext::Tag", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "myjson::Tag", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json__ABCDEF12::Tag", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json__deadbeef", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_TYPE_MISMATCH", "json__deadbee::Tag", "json::Tag", "", "json", false, []),
+    false,
+  )
+  assert_eq(
+    pkg_split_diag_has_mismatch("E_UNKNOWN_IDENT", "json::Tag", "json__e783fd7e::Tag", "", "json", false, []),
+    false,
+  )
+}
