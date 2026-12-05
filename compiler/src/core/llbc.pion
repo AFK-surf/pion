@@ -308,6 +308,7 @@ struct LG {
   work : Array[String]
   pkgs : Array[LlbcPkg]
   diags : Array[Diagnostic]
+  pir_mode : Bool
 }
 
 ///|
@@ -319,6 +320,7 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     work: [],
     pkgs: [],
     diags: [],
+    pir_mode: false,
   }
   let mut i = 0
   while i < inputs.length() {
@@ -355,6 +357,9 @@ fn lg_err(g : LG, sp : Span, msg : String, found : String) -> Unit {
 
 ///|
 fn lg_enqueue(g : LG, key : String) -> Unit {
+  if g.pir_mode {
+    return
+  }
   if !g.queued.contains(key) {
     g.queued.set(key, true)
     g.work.push(key)
@@ -400,7 +405,7 @@ fn l_push_unique(arr : Array[String], s : String) -> Unit {
 /// `pkg::Name` (globally qualified) for a struct / enum / trait name as seen
 /// from the checker of `pkg`.
 fn l_gq(pkg : String, name : String) -> String {
-  if has_qual_sep(name) {
+  if has_qual_sep(name) || pkg.length() == 0 {
     name
   } else {
     pkg + "::" + name
@@ -416,6 +421,9 @@ pub fn l_gq_ty(pkg : String, t : Ty) -> Ty {
 ///|
 /// Enqueues the struct / enum items a type mentions.
 fn lg_note_ty(g : LG, t : Ty) -> Unit {
+  if g.pir_mode {
+    return
+  }
   match t {
     TArray(e) => lg_note_ty(g, e)
     TFixedArray(e) => lg_note_ty(g, e)
@@ -555,6 +563,7 @@ struct LB {
   mut ret_ty : Ty
   mut scope_floor : Int
   mut def_subst : Map[String, Ty]
+  mut aborted : Bool
 }
 
 ///|
@@ -581,11 +590,16 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     ret_ty: TUnit,
     scope_floor: 0,
     def_subst: Map([]),
+    aborted: false,
   }
 }
 
 ///|
 fn lb_err(b : LB, sp : Span, msg : String, found : String) -> Unit {
+  if b.g.pir_mode {
+    b.aborted = true
+    return
+  }
   lg_err(b.g, sp, "`" + b.fn_name + "`: " + msg, found)
 }
 
@@ -1201,6 +1215,9 @@ fn l_str_has_raw_byte_pua(s : String) -> Bool {
 
 ///|
 fn lb_expr(b : LB, e : Expr) -> LExpr {
+  if b.aborted {
+    return l_unit()
+  }
   match e {
     EInt(s, _) | EInt64(s, _) | EUInt(s, _) | EUInt64(s, _) => {
       let t0 = lb_expr_ty(b, e)
@@ -1216,10 +1233,23 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       }
       LLit(l_lit_kind(t), l_int_text(s, t, false), t)
     }
-    EDouble(_, sp) | EFloat(_, sp) => {
-      lb_err(b, sp, "floating-point values are not extractable", "floating-point literal")
-      l_unit()
-    }
+    EDouble(s, sp) =>
+      if b.g.pir_mode {
+        match lb_expr_ty(b, e) {
+          TFloat => LLit("float", s, TFloat)
+          _ => LLit("double", s, TDouble)
+        }
+      } else {
+        lb_err(b, sp, "floating-point values are not extractable", "floating-point literal")
+        l_unit()
+      }
+    EFloat(s, sp) =>
+      if b.g.pir_mode {
+        LLit("float", s, TFloat)
+      } else {
+        lb_err(b, sp, "floating-point values are not extractable", "floating-point literal")
+        l_unit()
+      }
     EBool(v, _) => l_bool(v)
     EByte(raw, _) => LLit("byte", qbe_parse_char_lit(raw).to_string(), TByte)
     EChar(raw, _) => LLit("char", qbe_parse_char_lit(raw).to_string(), TChar)
@@ -1264,6 +1294,18 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
             let tt = if l_is_int_ty(t) { t } else { lb_expr_ty(b, x) }
             return LLit(l_lit_kind(tt), l_int_text(s, tt, true), tt)
           }
+          EDouble(s, _) =>
+            if b.g.pir_mode {
+              let (kind, t) = match lb_expr_ty(b, e) {
+                TFloat => ("float", TFloat)
+                _ => ("double", TDouble)
+              }
+              return LUn("-", LLit(kind, s, t), t)
+            }
+          EFloat(s, _) =>
+            if b.g.pir_mode {
+              return LUn("-", LLit("float", s, TFloat), TFloat)
+            }
           _ => ()
         }
       }
@@ -1444,7 +1486,7 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
           lg_enqueue(b.g, key)
           l_push_unique(b.callees, key)
           let ty = lb_ty_of(b, l_gq_ty(pkg, cty))
-          if lg_const_is_pure(b.g, pkg, n) {
+          if b.g.pir_mode || lg_const_is_pure(b.g, pkg, n) {
             Some(LConstRef(key, ty))
           } else {
             let t = lb_temp(b, ty)
@@ -1549,6 +1591,9 @@ fn lb_apply_binop(b : LB, op : String, lv : LExpr, rv : LExpr, rty : Ty, sp : Sp
     TByte | TInt8 =>
       // Native `#verify` has no range check for `Byte` shifts: refuse rather than model it.
       if op == "<<" || op == ">>" {
+        if b.g.pir_mode {
+          return LBin(op, lv, rv, t)
+        }
         lb_err(b, sp, "`Byte` shifts are not extractable", "Byte " + op)
         return lv
       }
@@ -2668,7 +2713,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         q == "Bytes" ||
         q == "StringBuilder" ||
         q == "Map" ||
-        q == "Double" {
+        q == "Double" ||
+        (b.g.pir_mode && q == "Float") {
         return lb_builtin_static(b, q, m, raw_args, ty, sp)
       }
     EIdent(n, _) =>
@@ -2860,6 +2906,9 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   }
   if q == "Double" && m == "from_bits" && vs.length() == 1 {
     return LPure("Pion.Double.from_bits", vs, TDouble)
+  }
+  if b.g.pir_mode && q == "Float" && m == "from_bits" && vs.length() == 1 {
+    return LPure("Pion.Float.from_bits", vs, TFloat)
   }
   if (q == "Array" || q == "FixedArray" || q == "ImmArray") && m == "make" && vs.length() == 2 {
     return LPure(ns + ".make", vs, ty)
@@ -3086,7 +3135,17 @@ fn lb_builtin_method(
         m == "reinterpret_as_int64" ||
         m == "is_nan" ||
         m == "is_inf" ||
-        m == "is_finite") && raw_args.length() == 0 {
+        m == "is_finite" ||
+        (b.g.pir_mode && (m == "to_int" ||
+          m == "to_int64" ||
+          m == "to_int8" ||
+          m == "to_float" ||
+          m == "sqrt" ||
+          m == "abs" ||
+          m == "floor" ||
+          m == "ceil" ||
+          m == "round" ||
+          m == "trunc"))) && raw_args.length() == 0 {
         let ov = lb_expr(b, obj)
         return LPure("Pion.Double." + m, [ov], ty)
       }
@@ -3097,6 +3156,33 @@ fn lb_builtin_method(
         return LPure("Pion.Double.compare", [ov2, vs[0]], ty)
       }
     }
+    TFloat =>
+      if b.g.pir_mode {
+        if (m == "to_double" ||
+          m == "to_int" ||
+          m == "to_int64" ||
+          m == "to_int8" ||
+          m == "to_bits" ||
+          m == "reinterpret_as_int" ||
+          m == "reinterpret_as_uint" ||
+          m == "is_nan" ||
+          m == "is_inf" ||
+          m == "is_finite" ||
+          m == "sqrt" ||
+          m == "abs" ||
+          m == "floor" ||
+          m == "ceil" ||
+          m == "round" ||
+          m == "trunc") && raw_args.length() == 0 {
+          let ov = lb_expr(b, obj)
+          return LPure("Pion.Float." + m, [ov], ty)
+        }
+      }
+    TChar =>
+      if b.g.pir_mode && m == "to_int" && raw_args.length() == 0 {
+        let ov = lb_expr(b, obj)
+        return LPure("Pion.Char.to_int", [ov], ty)
+      }
     TOption(_) | TResult(_, _) => {
       let ns = match rt {
         TOption(_) => "Pion.Option"
@@ -3127,7 +3213,15 @@ fn lb_builtin_method(
         m == "reinterpret_as_double" ||
         m == "lnot" ||
         m == "abs" ||
-        m == "to_byte"
+        m == "to_byte" ||
+        (b.g.pir_mode && (m == "to_double" ||
+          m == "to_float" ||
+          m == "to_int8" ||
+          m == "unsafe_to_char" ||
+          m == "reinterpret_as_float" ||
+          m == "count_ones" ||
+          m == "leading_zeros" ||
+          m == "trailing_zeros"))
       if conv && raw_args.length() == 0 {
         let ov = lb_expr(b, obj)
         return LPure(l_scalar_ns(rt) + "." + m, [ov], ty)
@@ -4502,6 +4596,9 @@ fn lb_block_value_ty(b : LB, stmts : Array[Stmt]) -> Ty {
 
 ///|
 fn lb_stmt(b : LB, s : Stmt) -> Unit {
+  if b.aborted {
+    return
+  }
   match s {
     SLet(name, _, _, init, sp) => {
       let ty0 = match tc_let_infer_get(b.tc, sp, LI_TAG_BARE) {
@@ -5042,6 +5139,99 @@ fn lg_lower_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, fi : 
     var_tys: b.var_tys,
     callees: b.callees,
   }
+}
+
+///|
+/// Builds a lightweight per-package lowering context for PIR codegen (reusing
+/// `llbc.pion` as the single source of truth shared with Lean 4 extraction).
+fn pir_lg_new(tc : TypeChecker) -> LG {
+  let empty_pkg = Package::{ name: tc.pkg_name, files: [] }
+  let inputs : Array[LlbcInput] = [
+    LlbcInput::{ name: tc.pkg_name, pkg: empty_pkg, tc: tc, seed: false },
+  ]
+  let pkg_idx : Map[String, Int] = Map([])
+  pkg_idx.set(tc.pkg_name, 0)
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    let pname = tc.all_imported_pkg_names[i]
+    if !pkg_idx.contains(pname) {
+      match tc.all_imported_pkgs.get(pname) {
+        Some(ipkg) => {
+          pkg_idx.set(pname, inputs.length())
+          inputs.push(
+            LlbcInput::{
+              name: pname,
+              pkg: Package::{ name: pname, files: [] },
+              tc: ipkg.tc,
+              seed: false,
+            },
+          )
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  LG::{
+    inputs: inputs,
+    pkg_idx: pkg_idx,
+    queued: Map([]),
+    work: [],
+    pkgs: [],
+    diags: [],
+    pir_mode: true,
+  }
+}
+
+///|
+/// Lowers a single non-generic function into PIR (`LFnDef`), returning `None`
+/// immediately on any construct outside the PIR lowering subset.
+fn pir_lower_fn(
+  g : LG,
+  tc : TypeChecker,
+  fd : FnDecl,
+  fi : FnInfo,
+) -> Option[LFnDef] {
+  let b = lb_new(g, tc, fd.name, fd.type_params)
+  let params : Array[LParam] = []
+  let mut i = 0
+  while i < fd.params.length() {
+    let t = if i < fi.param_tys.length() {
+      lb_ty_of(b, fi.param_tys[i])
+    } else {
+      TError
+    }
+    let n = lb_declare(b, fd.params[i].name, t)
+    params.push(LParam::{ name: n, ty: t, is_mut: fd.params[i].is_mut })
+    i = i + 1
+  }
+  let ret = lb_ty_of(b, fi.ret_ty)
+  b.ret_ty = ret
+  let tail = lb_stmts(b, fd.body, 0, l_wants_value(ret))
+  if b.aborted {
+    return None
+  }
+  let body = lb_close(b, tail)
+  let key = if fd.receiver_type.length() > 0 {
+    "fn:" + l_gq(tc.pkg_name, fd.receiver_type + "::" + fd.name)
+  } else {
+    "fn:" + l_gq(tc.pkg_name, fd.name)
+  }
+  Some(
+    LFnDef::{
+      key: key,
+      pkg: tc.pkg_name,
+      lean_name: fd.name,
+      type_params: fd.type_params,
+      bounds: [],
+      eq_tparams: [],
+      params: params,
+      ret_ty: ret,
+      body: body,
+      var_tys: b.var_tys,
+      callees: b.callees,
+    },
+  )
 }
 
 ///|
