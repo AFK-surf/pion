@@ -771,3 +771,105 @@ test "profile: SITE and #site reason attribution + JSON round-trip" {
     Err(e) => abort("round-trip parse failed: " + e)
   }
 }
+
+///|
+fn prof_test_hw_raw(meta2_tail : String, wall_us : String) -> ProfReport {
+  let raw_txt = "PIONPROF 1\n" +
+    "META target=amd64_sysv modes=0 build_modes=3 cpu_stack_mode=pc_only sample_rate=1 hz=997 retained=0 wall_us=" +
+    wall_us +
+    " cpu_us=1000 peak_rss_kb=1024 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 retained_truncated=0\n" +
+    "META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0" +
+    meta2_tail +
+    "\n"
+  match prof_parse_raw(raw_txt) {
+    Ok(r) => prof_build_report(r, None, Map([]), None)
+    Err(e) => panic("prof_parse_raw failed: " + e)
+  }
+}
+
+///|
+test "profile: hw_instructions / hw_cycles parse, null when unavailable, legacy compat and diff" {
+  // Counters measured: parsed, emitted as integers, round-trip through JSON.
+  let base = prof_test_hw_raw(" hw_counters_ok=1 hw_instructions=4000000000 hw_cycles=2000000000", "2000")
+  assert_eq(base.hw_counters_ok, true)
+  assert_eq(base.hw_instructions, 4000000000L)
+  assert_eq(base.hw_cycles, 2000000000L)
+  let base_json = prof_report_to_json(base, 10, "self")
+  match t_str_find(base_json, "\"hw_instructions\":4000000000,\"hw_cycles\":2000000000,") {
+    Some(_) => ()
+    None => abort("missing hw counters in summary JSON: " + base_json)
+  }
+  let base_rt = match prof_parse_report_json(base_json) {
+    Ok(r) => r
+    Err(e) => { abort("hw JSON round-trip failed: " + e); return () }
+  }
+  assert_eq(base_rt.hw_counters_ok, true)
+  assert_eq(base_rt.hw_instructions, 4000000000L)
+  assert_eq(base_rt.hw_cycles, 2000000000L)
+  match t_str_find(prof_report_to_text(base, 10, "self"), "hw_instructions=4000000000  hw_cycles=2000000000") {
+    Some(_) => ()
+    None => abort("missing hw counters in text summary")
+  }
+
+  // Counters unavailable (ok=0): never a fake 0, `null` in JSON, `n/a` in text,
+  // even if the raw file carried stray numbers.
+  let off = prof_test_hw_raw(" hw_counters_ok=0 hw_instructions=123 hw_cycles=456", "2000")
+  assert_eq(off.hw_counters_ok, false)
+  assert_eq(off.hw_instructions, 0L)
+  assert_eq(off.hw_cycles, 0L)
+  let off_json = prof_report_to_json(off, 10, "self")
+  match t_str_find(off_json, "\"hw_instructions\":null,\"hw_cycles\":null,") {
+    Some(_) => ()
+    None => abort("unavailable hw counters must be null: " + off_json)
+  }
+  match prof_parse_report_json(off_json) {
+    Ok(r) => assert_eq(r.hw_counters_ok, false)
+    Err(e) => abort("null hw JSON parse failed: " + e)
+  }
+  match t_str_find(prof_report_to_text(off, 10, "self"), "hw_counters=n/a") {
+    Some(_) => ()
+    None => abort("missing hw_counters=n/a in text summary")
+  }
+
+  // Older raw files (no hw fields) read as unavailable.
+  let legacy = prof_test_hw_raw("", "2000")
+  assert_eq(legacy.hw_counters_ok, false)
+  match t_str_find(prof_report_to_json(legacy, 10, "self"), "\"hw_instructions\":null") {
+    Some(_) => ()
+    None => abort("legacy raw must report null hw_instructions")
+  }
+
+  // diff: both sides measured -> deltas; either side unavailable -> null / n/a.
+  let patched = prof_test_hw_raw(" hw_counters_ok=1 hw_instructions=3000000000 hw_cycles=2500000000", "1500")
+  let d = prof_diff_reports(base, patched, 10, 5.0)
+  match d.hw_instructions {
+    Some(m) => {
+      assert_eq(m.delta, -1000000000.0)
+      assert_eq(m.delta_pct, -25.0)
+    }
+    None => abort("hw_instructions delta missing when both sides measured")
+  }
+  match d.hw_cycles {
+    Some(m) => assert_eq(m.delta_pct, 25.0)
+    None => abort("hw_cycles delta missing when both sides measured")
+  }
+  match t_str_find(prof_diff_to_json(d), "\"hw_instructions\":{\"base\":") {
+    Some(_) => ()
+    None => abort("missing hw_instructions delta in diff JSON")
+  }
+  match t_str_find(prof_diff_to_text(d), "hw_instructions: ") {
+    Some(_) => ()
+    None => abort("missing hw_instructions in diff text")
+  }
+  let d_off = prof_diff_reports(base, off, 10, 5.0)
+  assert_eq(d_off.hw_instructions is None, true)
+  assert_eq(d_off.hw_cycles is None, true)
+  match t_str_find(prof_diff_to_json(d_off), "\"hw_instructions\":null,\"hw_cycles\":null") {
+    Some(_) => ()
+    None => abort("diff with an unavailable side must be null")
+  }
+  match t_str_find(prof_diff_to_text(d_off), "hw_instructions: n/a") {
+    Some(_) => ()
+    None => abort("missing hw_instructions: n/a in diff text")
+  }
+}

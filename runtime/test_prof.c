@@ -54,6 +54,9 @@ typedef struct {
     uint64_t backing_alloc_count;
     uint64_t backing_free_bytes;
     uint64_t backing_inuse_bytes;
+    uint64_t hw_counters_ok;
+    uint64_t hw_instructions;
+    uint64_t hw_cycles;
     uint64_t modes;
     uint64_t cpu_samples;
     uint64_t cpu_pc_lines;
@@ -152,6 +155,12 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             assert(parse_u64_kv(line, "backing_alloc_count=", &out->backing_alloc_count));
             assert(parse_u64_kv(line, "backing_free_bytes=", &out->backing_free_bytes));
             assert(parse_u64_kv(line, "backing_inuse_bytes=", &out->backing_inuse_bytes));
+            assert(parse_u64_kv(line, " hw_counters_ok=", &out->hw_counters_ok));
+            assert(parse_u64_kv(line, " hw_instructions=", &out->hw_instructions));
+            assert(parse_u64_kv(line, " hw_cycles=", &out->hw_cycles));
+            assert(out->hw_counters_ok <= 1);
+            /* Unavailable counters never report a fake measurement. */
+            if (!out->hw_counters_ok) assert(out->hw_instructions == 0 && out->hw_cycles == 0);
         } else if (strncmp(line, "ANCHOR ", 7) == 0) {
             unsigned long long addr = 0;
             char sym[128] = {0};
@@ -547,6 +556,44 @@ static int run_sub_modes_off(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Hardware instruction / cycle counters follow the pause / resume / reset window
+ * ============================================================================ */
+
+#define HW_SMALL_ITERS 1000000ULL
+#define HW_BIG_ITERS 20000000ULL
+
+static void spin_lcg(uint64_t n) {
+    /* volatile read-modify-write: at least one instruction per iteration */
+    for (uint64_t k = 0; k < n; k++) {
+        g_spin_sink = g_spin_sink * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+}
+
+static int run_sub_hw_window(void) {
+    spin_lcg(HW_BIG_ITERS); /* before reset: excluded */
+    pion_prof_reset();
+    pion_prof_pause();
+    spin_lcg(HW_BIG_ITERS); /* paused: excluded */
+    pion_prof_resume();
+    spin_lcg(HW_SMALL_ITERS); /* the only counted work */
+    pion_prof_pause();
+    spin_lcg(HW_BIG_ITERS); /* paused again: excluded */
+    pion_prof_flush();
+    return 0;
+}
+
+static int run_sub_hw_two_windows(void) {
+    pion_prof_reset();
+    spin_lcg(HW_SMALL_ITERS);
+    pion_prof_pause();
+    spin_lcg(HW_BIG_ITERS); /* paused: excluded */
+    pion_prof_resume();
+    spin_lcg(HW_BIG_ITERS); /* still active at flush: counted */
+    pion_prof_flush();
+    return 0;
+}
+
 static int run_sub_retained_window(void) {
     void *before_reset = pion_str_from_cstr("before reset", 12);
     pion_prof_reset();
@@ -781,6 +828,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
         if (strcmp(argv[1], "--sub-sites") == 0) return run_sub_sites();
         if (strcmp(argv[1], "--sub-sites-overflow") == 0) return run_sub_sites_overflow();
+        if (strcmp(argv[1], "--sub-hw-window") == 0) return run_sub_hw_window();
+        if (strcmp(argv[1], "--sub-hw-two-windows") == 0) return run_sub_hw_two_windows();
         return 2;
     }
 
@@ -977,7 +1026,40 @@ int main(int argc, char **argv) {
     printf("[12/12] bounded site probe & dropped_sites accounting (sites=%d, dropped=%" PRIu64 "): PASS\n",
            p.site_lines, p.dropped_sites);
 
-    printf("ALL 12/12 test_prof CHECKS PASSED\n");
+    /* 13. Hardware counters (counters-only modes=0: no SIGPROF, no hooks).
+     * Without perf_event_open / proc_pid_rusage access (containers, VMs
+     * without a PMU, perf_event_paranoid) they report ok=0 with zeros. */
+    ParsedProf hw_one;
+    ParsedProf hw_two;
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t13_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-hw-window", path, "0", "997", "1", "0", 0);
+    parse_prof_file(path, &hw_one);
+    assert(hw_one.saw_meta2 && hw_one.modes == 0 && hw_one.cpu_samples == 0);
+    unlink(path);
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t13b_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-hw-two-windows", path, "0", "997", "1", "0", 0);
+    parse_prof_file(path, &hw_two);
+    unlink(path);
+    assert(hw_one.hw_counters_ok == hw_two.hw_counters_ok);
+    if (hw_one.hw_counters_ok) {
+        /* One window of HW_SMALL_ITERS: at least that many instructions, and
+         * fewer than any of the three excluded HW_BIG_ITERS spins. */
+        assert(hw_one.hw_instructions >= HW_SMALL_ITERS);
+        assert(hw_one.hw_instructions < HW_BIG_ITERS);
+        assert(hw_one.hw_cycles > 0);
+        /* Two windows accumulate: small + big, the paused big spin excluded. */
+        assert(hw_two.hw_instructions >= HW_SMALL_ITERS + HW_BIG_ITERS);
+        assert(hw_two.hw_instructions > hw_one.hw_instructions);
+        assert(hw_two.hw_cycles > hw_one.hw_cycles);
+    }
+    printf("[13/13] hw counters follow reset/pause/resume windows (ok=%" PRIu64
+           ", window inst=%" PRIu64 " cyc=%" PRIu64 ", two windows inst=%" PRIu64 "): PASS\n",
+           hw_one.hw_counters_ok, hw_one.hw_instructions, hw_one.hw_cycles,
+           hw_two.hw_instructions);
+
+    printf("ALL 13/13 test_prof CHECKS PASSED\n");
     return 0;
 }
 

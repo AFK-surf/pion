@@ -245,7 +245,55 @@ ac = p["managed"]["alloc_count"]
 inuse_c = p["managed"]["inuse_count"]
 assert ac == 10, f"expected exact bench_loop alloc_count==10 (5 iters x 2 strings), got {ac}"
 assert inuse_c == 0, f"expected exact bench_loop inuse_count==0, got {inuse_c}"
+# Hardware counters: an integer when measured, null (never a fake 0) when unavailable.
+assert "hw_instructions" in p and "hw_cycles" in p, p.keys()
+assert (p["hw_instructions"] is None) == (p["hw_cycles"] is None), p
 print(f"OK bench: median_ns={b['benchmarks'][0]['median_ns']}, compare_status={c['comparisons'][0]['status']}, prof_win_alloc_count={ac}")
+PY
+
+# --profile=counters: the default --profile bench binary (no new cache entry),
+# run with PION_PROF_MODES=0 (no SIGPROF, no alloc/RC hooks), hardware
+# instruction/cycle counters only, over the bench_loop window.
+"$PIONC" bench --profile --sample-rate 1 --iters 5 --json "$TMP/bench_sample.pion" > /dev/null
+BB_BEFORE="$(ls "$PION_CACHE_DIR/benchbin" | wc -l | tr -d ' ')"
+CNT_A="$("$PIONC" bench --profile=counters --iters 5 --profile-out "$TMP/cnt_a.json" --json "$TMP/bench_sample.pion")"
+CNT_B="$("$PIONC" bench --profile=counters --iters 50 --profile-out "$TMP/cnt_b.json" --json "$TMP/bench_sample.pion")"
+BB_AFTER="$(ls "$PION_CACHE_DIR/benchbin" | wc -l | tr -d ' ')"
+[ "$BB_BEFORE" = "$BB_AFTER" ] || {
+  echo "FAIL: --profile=counters added bench binary cache entries ($BB_BEFORE -> $BB_AFTER)" >&2
+  exit 1
+}
+CNT_DIFF="$("$PIONC" profile diff "$TMP/cnt_a.json" "$TMP/cnt_b.json" --json)"
+CNT_DIFF_TXT="$("$PIONC" profile diff "$TMP/cnt_a.json" "$TMP/cnt_b.json")"
+CNT_SUM_TXT="$("$PIONC" profile summary "$TMP/cnt_a.json")"
+python3 - "$CNT_A" "$CNT_B" "$CNT_DIFF" "$CNT_DIFF_TXT" "$CNT_SUM_TXT" <<'PY'
+import json, sys
+a = json.loads(sys.argv[1])
+b = json.loads(sys.argv[2])
+d = json.loads(sys.argv[3])
+dt, st = sys.argv[4], sys.argv[5]
+for r in (a, b):
+    assert r["modes"] == 0, r["modes"]
+    assert r["total_cpu_samples"] == 0, r["total_cpu_samples"]
+    assert r["managed"]["alloc_count"] == 0 and r["rc"]["inc"] == 0, (r["managed"], r["rc"])
+ok = a["hw_instructions"] is not None
+assert (b["hw_instructions"] is not None) == ok
+for r in (a, b):
+    assert (r["hw_cycles"] is not None) == ok, r
+sd = d["summary"]
+if ok:
+    assert a["hw_instructions"] > 0 and a["hw_cycles"] > 0, a
+    # 50 bench_loop iterations retire more instructions than 5.
+    assert b["hw_instructions"] > a["hw_instructions"], (a["hw_instructions"], b["hw_instructions"])
+    assert sd["hw_instructions"]["base"] == a["hw_instructions"], sd
+    assert sd["hw_instructions"]["delta"] > 0 and sd["hw_cycles"]["patched"] == b["hw_cycles"], sd
+    assert "hw_instructions: " in dt and "n/a" not in dt.split("hw_cycles")[0], dt
+    assert "hw_instructions=" in st, st
+else:
+    assert sd["hw_instructions"] is None and sd["hw_cycles"] is None, sd
+    assert "hw_instructions: n/a" in dt and "hw_cycles: n/a" in dt, dt
+    assert "hw_counters=n/a" in st, st
+print(f"OK bench --profile=counters: hw_counters_ok={ok} inst={a['hw_instructions']} -> {b['hw_instructions']} cycles={a['hw_cycles']} -> {b['hw_cycles']}")
 PY
 
 echo "=== [5/6] Wasm32 --profile=alloc,rc + --profile=cpu + pionc bench --target wasm32 ==="
@@ -285,6 +333,12 @@ printf '%s' "$STRIP_ERR" | grep -q 'E_PROFILE_STRIPPED' || {
 WIN_ERR="$("$PIONC" build --profile --target amd64_win -o "$TMP/win_bin" "$TMP/alloc_rc.pion" 2>&1 || true)"
 printf '%s' "$WIN_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
   echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET, got: $WIN_ERR" >&2
+  exit 1
+}
+
+CNT_WASM_ERR="$("$PIONC" run --target wasm32 --profile=counters --json "$TMP/alloc_rc.pion" 2>&1 || true)"
+printf '%s' "$CNT_WASM_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
+  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for wasm32 --profile=counters, got: $CNT_WASM_ERR" >&2
   exit 1
 }
 

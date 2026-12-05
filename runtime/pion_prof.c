@@ -115,12 +115,17 @@ void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
 #if defined(__APPLE__)
 #include <sys/ucontext.h>
 #include <mach-o/dyld.h>
+#include <libproc.h>
 #include <limits.h>
 #if defined(__arm64e__)
 #include <ptrauth.h>
 #endif
 #else
 #include <ucontext.h>
+#endif
+#if defined(__linux__)
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
 #endif
 
 /* ============================================================================
@@ -261,6 +266,17 @@ static uint64_t g_wall_start_us = 0;
 static uint64_t g_cpu_start_us = 0;
 static uint64_t g_wall_accum_us = 0;
 static uint64_t g_cpu_accum_us = 0;
+/* Hardware instruction / cycle counters, accumulated over the same active
+ * windows as g_wall_accum_us / g_cpu_accum_us (guarded by g_ctrl_mu). */
+static int g_hw_counters_ok = 0;
+static uint64_t g_hw_inst_start = 0;
+static uint64_t g_hw_cyc_start = 0;
+static uint64_t g_hw_inst_accum = 0;
+static uint64_t g_hw_cyc_accum = 0;
+#if defined(__linux__)
+static int g_hw_fd_inst = -1;
+static int g_hw_fd_cyc = -1;
+#endif
 static int g_flush_done = 0;
 static pthread_mutex_t g_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -371,6 +387,102 @@ static uint64_t pion_prof_now_cpu_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+/* User-space instructions retired and CPU cycles, without privileges:
+ * Linux perf_event_open on the calling thread (inherited by the threads it
+ * spawns, which fold in when they exit), macOS proc_pid_rusage for the whole
+ * process. Unavailable counters (no PMU, containers, perf_event_paranoid,
+ * seccomp, other platforms) leave g_hw_counters_ok = 0 silently. */
+#if defined(__linux__)
+static int pion_prof_hw_open(uint64_t config, int group_fd) {
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_HARDWARE;
+    attr.size = sizeof(attr);
+    attr.config = config;
+    attr.inherit = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    long fd = syscall(__NR_perf_event_open, &attr, 0, -1, group_fd, PERF_FLAG_FD_CLOEXEC);
+    return fd < 0 ? -1 : (int)fd;
+}
+
+static int pion_prof_hw_read_fd(int fd, uint64_t *out) {
+    uint64_t v = 0;
+    if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return 0;
+    *out = v;
+    return 1;
+}
+#endif
+
+static int pion_prof_hw_read(uint64_t *inst, uint64_t *cyc) {
+#if defined(__linux__)
+    if (g_hw_fd_inst < 0 || g_hw_fd_cyc < 0) return 0;
+    return pion_prof_hw_read_fd(g_hw_fd_inst, inst) && pion_prof_hw_read_fd(g_hw_fd_cyc, cyc);
+#elif defined(__APPLE__)
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) return 0;
+    *inst = ri.ri_instructions;
+    *cyc = ri.ri_cycles;
+    return 1;
+#else
+    (void)inst;
+    (void)cyc;
+    return 0;
+#endif
+}
+
+static void pion_prof_hw_close(void) {
+#if defined(__linux__)
+    if (g_hw_fd_cyc >= 0) close(g_hw_fd_cyc);
+    if (g_hw_fd_inst >= 0) close(g_hw_fd_inst);
+    g_hw_fd_cyc = -1;
+    g_hw_fd_inst = -1;
+#endif
+}
+
+static void pion_prof_hw_init(void) {
+    int saved_errno = errno;
+#if defined(__linux__)
+    g_hw_fd_inst = pion_prof_hw_open(PERF_COUNT_HW_INSTRUCTIONS, -1);
+    if (g_hw_fd_inst >= 0) g_hw_fd_cyc = pion_prof_hw_open(PERF_COUNT_HW_CPU_CYCLES, g_hw_fd_inst);
+#endif
+    uint64_t inst = 0, cyc = 0;
+    /* macOS reports zeros where the counters are not maintained (e.g. some VMs). */
+    g_hw_counters_ok = pion_prof_hw_read(&inst, &cyc)
+#if defined(__APPLE__)
+                       && inst != 0 && cyc != 0
+#endif
+        ;
+    if (!g_hw_counters_ok) {
+        pion_prof_hw_close();
+        inst = 0;
+        cyc = 0;
+    }
+    g_hw_inst_start = inst;
+    g_hw_cyc_start = cyc;
+    errno = saved_errno;
+}
+
+/* Adds the counts since the last (re)start to the accumulators. */
+static void pion_prof_hw_accum_locked(void) {
+    if (!g_hw_counters_ok) return;
+    uint64_t inst = 0, cyc = 0;
+    if (!pion_prof_hw_read(&inst, &cyc)) return;
+    if (inst >= g_hw_inst_start) g_hw_inst_accum += inst - g_hw_inst_start;
+    if (cyc >= g_hw_cyc_start) g_hw_cyc_accum += cyc - g_hw_cyc_start;
+    g_hw_inst_start = inst;
+    g_hw_cyc_start = cyc;
+}
+
+static void pion_prof_hw_restart_locked(void) {
+    if (!g_hw_counters_ok) return;
+    uint64_t inst = 0, cyc = 0;
+    if (!pion_prof_hw_read(&inst, &cyc)) return;
+    g_hw_inst_start = inst;
+    g_hw_cyc_start = cyc;
 }
 
 static uint64_t pion_prof_peak_rss_kb(void) {
@@ -1489,6 +1601,7 @@ void pion_prof_init(void) {
 
     if (have_out) {
         if (g_modes & PION_PROF_CPU) pion_prof_thread_init();
+        pion_prof_hw_init();
         g_wall_start_us = pion_prof_now_wall_us();
         g_cpu_start_us = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 0, memory_order_release);
@@ -1510,6 +1623,7 @@ void pion_prof_pause(void) {
          * a system call and still belongs to the window. */
         uint64_t nw = pion_prof_now_wall_us();
         uint64_t nc = pion_prof_now_cpu_us();
+        pion_prof_hw_accum_locked();
         atomic_store_explicit(&g_paused, 1, memory_order_release);
         /* seq_cst store and load (see pion_prof_sigprof_handler): nothing
          * between them is a full barrier now that the timer stays armed. */
@@ -1535,6 +1649,7 @@ void pion_prof_resume(void) {
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ctrl_mu);
     if (!g_flush_done && atomic_load_explicit(&g_paused, memory_order_acquire)) {
+        pion_prof_hw_restart_locked();
         g_wall_start_us = pion_prof_now_wall_us();
         g_cpu_start_us = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 0, memory_order_release);
@@ -1624,6 +1739,9 @@ void pion_prof_reset(void) {
 
     g_wall_accum_us = 0;
     g_cpu_accum_us = 0;
+    g_hw_inst_accum = 0;
+    g_hw_cyc_accum = 0;
+    pion_prof_hw_restart_locked();
     g_wall_start_us = pion_prof_now_wall_us();
     g_cpu_start_us = pion_prof_now_cpu_us();
     g_flush_done = 0;
@@ -1675,7 +1793,14 @@ void pion_prof_flush(void) {
         uint64_t nc = pion_prof_now_cpu_us();
         if (nw >= g_wall_start_us) wall_us += (nw - g_wall_start_us);
         if (nc >= g_cpu_start_us) cpu_us += (nc - g_cpu_start_us);
+        pion_prof_hw_accum_locked();
     }
+    int hw_ok = g_hw_counters_ok;
+    uint64_t hw_inst = hw_ok ? g_hw_inst_accum : 0ULL;
+    uint64_t hw_cyc = hw_ok ? g_hw_cyc_accum : 0ULL;
+    /* The counters end with the report (a later reset reports them as unavailable). */
+    pion_prof_hw_close();
+    g_hw_counters_ok = 0;
     atomic_store_explicit(&g_paused, 1, memory_order_release);
     pthread_mutex_unlock(&g_ctrl_mu);
 
@@ -1746,9 +1871,11 @@ void pion_prof_flush(void) {
     fprintf(f,
             "META reserved_bytes=%" PRIu64 " peak_reserved_bytes=%" PRIu64
             " backing_alloc_bytes=%" PRIu64 " backing_alloc_count=%" PRIu64
-            " backing_free_bytes=%" PRIu64 " backing_inuse_bytes=%" PRIu64 "\n",
+            " backing_free_bytes=%" PRIu64 " backing_inuse_bytes=%" PRIu64
+            " hw_counters_ok=%d hw_instructions=%" PRIu64 " hw_cycles=%" PRIu64 "\n",
             res_bytes, peak_res_bytes,
-            b_alloc_bytes, b_alloc_count, b_free_bytes, b_inuse_bytes);
+            b_alloc_bytes, b_alloc_count, b_free_bytes, b_inuse_bytes,
+            hw_ok, hw_inst, hw_cyc);
     fprintf(f, "ANCHOR 0x%" PRIxPTR " pion_prof_anchor\n", (uintptr_t)&pion_prof_anchor);
 
     char exe_path[4096];

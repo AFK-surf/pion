@@ -42013,11 +42013,11 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
-  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
+  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <name|#index>] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
-  "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
+  "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
   "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input1 ...]\n" +
   "  pionc doc [--target <target>] [--json] [input1 ...]\n" +
@@ -43464,6 +43464,7 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       i = i + 1
     }
+    prof_mask = drv_prof_build_mask(prof_mask)
     if prof_mask != 0 && !explicit_dev {
       release = true
     }
@@ -43871,6 +43872,7 @@ fn drv_main_dispatch(world : World) -> Int {
     } else {
       drv_resolve_qbe_target(world)
     }
+    let prof_rt_modes = prof_mask & 7
     if prof_mask != 0 {
       match drv_validate_profile_target(run_resolve_target, prof_mask) {
         Err(msg) => {
@@ -43878,6 +43880,7 @@ fn drv_main_dispatch(world : World) -> Int {
         }
         Ok(_) => ()
       }
+      prof_mask = drv_prof_build_mask(prof_mask)
     }
     let mut inline_loaded : Option[DrvLoaded] = None
     let mut build_targets : Array[String] = []
@@ -43961,7 +43964,7 @@ fn drv_main_dispatch(world : World) -> Int {
             bin_path,
             run_resolve_target,
             prog_args,
-            prof_mask,
+            prof_rt_modes,
             sample_rate,
             prof_hz,
             retained,
@@ -46290,16 +46293,29 @@ fn drv_parse_profile_mask(raw_val : String) -> Result[Int, String] {
       mask = mask | 4
     } else if p == "all" {
       mask = mask | 7
+    } else if p == "counters" {
+      mask = mask | 8
     } else {
-      return Err("unknown --profile mode `" + p + "` (expected cpu, alloc, rc, or all)")
+      return Err("unknown --profile mode `" + p + "` (expected cpu, alloc, rc, all, or counters)")
     }
     i = i + 1
   }
-  if mask == 0 {
+  if (mask & 7) != 0 {
+    // Hardware counters are always collected; `counters` only matters alone.
+    Ok(mask & 7)
+  } else if mask == 0 {
     Ok(3)
   } else {
     Ok(mask)
   }
+}
+
+///|
+/// `--profile=counters` (mask 8) builds exactly the default `--profile`
+/// binary (same `.o`, link and bench-binary cache keys) and only turns off
+/// CPU sampling and the alloc/RC hooks at run time (`PION_PROF_MODES=0`).
+fn drv_prof_build_mask(prof_mask : Int) -> Int {
+  if prof_mask == 8 { 3 } else { prof_mask }
 }
 
 ///|
@@ -46384,6 +46400,9 @@ fn drv_append_prof_bm_obj(
 fn drv_validate_profile_target(qbe_target : String, prof_mask : Int) -> Result[Unit, String] {
   if prof_mask == 0 {
     return Ok(())
+  }
+  if prof_mask == 8 && drv_target_is_wasm(qbe_target) {
+    return Err("E_PROFILE_UNSUPPORTED_TARGET: --profile=counters reads native hardware counters and is not supported on target `" + qbe_target + "` (supported: amd64_sysv, arm64, arm64_apple)")
   }
   if qbe_target == "amd64_sysv" ||
     qbe_target == "arm64" ||
@@ -47300,7 +47319,7 @@ fn drv_bench_help_text() -> String {
   "  pionc bench [--json] [--package|-p <name>] [--filter <substr>] [--target <t>]\n" +
   "              [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>]\n" +
   "              [--save <path>] [--compare <base.json>]\n" +
-  "              [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained]\n" +
+  "              [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained]\n" +
   "              [path]\n" +
   "\nexamples:\n" +
   "  pionc bench --json --save base.json\n" +
@@ -47453,11 +47472,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   } else {
     drv_resolve_qbe_target(world)
   }
+  // The requested mask (8 = `counters`) selects the runtime modes; builds use `drv_prof_build_mask`.
+  let prof_req = prof_mask
   if prof_mask != 0 {
     match drv_validate_profile_target(qbe_target, prof_mask) {
       Err(e) => return drv_cmd_fail_code(world, as_json, "E_PROFILE_UNSUPPORTED_TARGET", e)
       Ok(_) => ()
     }
+    prof_mask = drv_prof_build_mask(prof_mask)
     match drv_check_profile_strip_flags(world, strip_seen, prof_mask) {
       Err(e) => return drv_cmd_fail_code(world, as_json, "E_PROFILE_STRIPPED", e)
       Ok(_) => ()
@@ -48089,7 +48111,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     qbe_target,
     is_wasm,
     filter,
-    prof_mask,
+    prof_req,
     sample_rate,
     prof_hz,
     retained,
@@ -48230,7 +48252,7 @@ fn drv_bench_execute_pinned(
       bench_bin_path,
       qbe_target,
       ["--run", entry.idx.to_string(), run_iters.to_string(), "--prof-win"],
-      prof_mask,
+      prof_mask & 7,
       sample_rate,
       prof_hz,
       retained,
