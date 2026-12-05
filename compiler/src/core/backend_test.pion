@@ -27375,10 +27375,11 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
   assert_true(found_ol, "expected outlined __pion_ol_ functions in name section")
 
   // 2. Deterministic first-error parity on multiple conflicting Wasm ABI calls across workers
+  // Distinct bodies prevent wasm_dedup_module from aliasing $target_b/$target_c to $target_a.
   let esb = StringBuilder()
-  esb.write_string("function l $target_a(l %x) {\n@start\n  ret %x\n}\n")
-  esb.write_string("function l $target_b(l %x) {\n@start\n  ret %x\n}\n")
-  esb.write_string("function l $target_c(l %x) {\n@start\n  ret %x\n}\n")
+  esb.write_string("function l $target_a(l %x) {\n@start\n  %r =l add %x, 1\n  ret %r\n}\n")
+  esb.write_string("function l $target_b(l %x) {\n@start\n  %r =l add %x, 2\n  ret %r\n}\n")
+  esb.write_string("function l $target_c(l %x) {\n@start\n  %r =l add %x, 3\n  ret %r\n}\n")
   i = 0
   while i < 80 {
     if i == 11 {
@@ -27413,9 +27414,30 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
     Ok(_) => ""
     Err(e) => e
   }
+  // Verify LPT really schedules $ef_40 (target_c) first (pi=0), and that missing-chunk fallback
+  // still arbitrates global minimum fi ($ef_11 / target_a) instead of returning the chunk's target_c early.
+  let lpt0_saw_c : Array[Bool] = [false]
+  let partial_hooks = WasmParHooks::{
+    parallel: true,
+    run_r0: par4.run_r0,
+    run_fp: par4.run_fp,
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
+      let ch0 = wasm_compile_stride(inp, 0, inp.par_fis.length())
+      if ch0.err.contains("target_c") {
+        lpt0_saw_c[0] = true
+      }
+      [ch0]
+    },
+  }
+  let e_partial = match emit_wasm_from_ssa_units_prof_flags_checked_par([err_ssa], false, 0, 0, noop, partial_hooks) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+  assert_true(lpt0_saw_c[0], "expected LPT pi=0 to compile $ef_40 (target_c) first")
   assert_true(e_ser.length() > 0 && e_ser.contains("target_a"), "expected target_a error, got: " + e_ser)
   assert_true(e_ser == e_par4, "parallel error must match serial earliest error: ser=" + e_ser + " par4=" + e_par4)
   assert_true(e_ser == e_ws4, "worksteal error must match serial earliest error: ser=" + e_ser + " ws4=" + e_ws4)
+  assert_true(e_ser == e_partial, "partial-chunk fallback must still pick global min-fi error: ser=" + e_ser + " partial=" + e_partial)
 
   // 3. Deterministic earliest-ai strict-jnz check across 4 strided R0 workers
   let jsb = StringBuilder()
