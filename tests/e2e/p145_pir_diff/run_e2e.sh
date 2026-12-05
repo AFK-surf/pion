@@ -79,6 +79,69 @@ fn full_guard_ret(a : Int, b : Int) -> Int {
   a + b * 3
 }
 
+// Adversarial partial-return shapes: match partial return, else partial return,
+// nested both-return, and packed-tuple early return.
+fn adv_h_match(d : Dir, a : Int) -> Int {
+  match d {
+    North => { if a > 0 { return 1 } }
+    _ => ()
+  }
+  if a > 5 { return 7 }
+  9
+}
+
+fn adv_h_else_partial(a : Int, b : Int) -> Int {
+  if a > 0 {
+    return 3
+  } else {
+    if b > 0 { return 4 }
+  }
+  5
+}
+
+fn adv_h_both(a : Int, b : Int) -> Int {
+  if a > 0 {
+    if b > 0 { return 1 } else { return 2 }
+  }
+  if b > 10 { return 6 }
+  8
+}
+
+fn adv_h_tuple(a : Int) -> (Int, Int) {
+  if a < 0 { return (0, -a) }
+  (a, a * 2)
+}
+
+fn adv_big_caller(d : Dir, a : Int, b : Int) -> Int {
+  let mut acc = 0
+  acc = acc * 31 + (a ^ 1) - (b & 1)
+  acc = acc * 31 + (a ^ 2) - (b & 2)
+  acc = acc * 31 + (a ^ 3) - (b & 3)
+  acc = acc * 31 + (a ^ 4) - (b & 4)
+  acc = acc * 31 + (a ^ 5) - (b & 5)
+  acc = acc * 31 + (a ^ 6) - (b & 6)
+  acc = acc * 31 + (a ^ 7) - (b & 7)
+  acc = acc * 31 + (a ^ 8) - (b & 8)
+  acc = acc * 31 + (a ^ 9) - (b & 9)
+  acc = acc * 31 + (a ^ 10) - (b & 10)
+  acc = acc * 31 + (a ^ 11) - (b & 11)
+  acc = acc * 31 + (a ^ 12) - (b & 12)
+  acc = acc * 31 + (a ^ 13) - (b & 13)
+  acc = acc * 31 + (a ^ 14) - (b & 14)
+  acc = acc * 31 + (a ^ 15) - (b & 15)
+  acc = acc * 31 + (a ^ 16) - (b & 16)
+  acc = acc * 31 + (a ^ 17) - (b & 17)
+  acc = acc * 31 + (a ^ 18) - (b & 18)
+  acc = acc * 31 + (a ^ 19) - (b & 19)
+  acc = acc * 31 + (a ^ 20) - (b & 20)
+  let r1 = adv_h_match(d, a)
+  let r2 = adv_h_else_partial(a, b)
+  let r3 = adv_h_both(a, b)
+  let (t0, t1) = adv_h_tuple(a - b)
+  let r = r1 * 10000 + r2 * 1000 + r3 * 100 + t0 * 10 + t1
+  if acc == 123456789 { r + 1 } else { r }
+}
+
 // Large caller (> legacy inline threshold) so PIR inlining of helpers is exercised directly.
 fn big_caller_ret(a : Int, b : Int) -> Int {
   let mut acc = 0
@@ -277,6 +340,22 @@ pub fn main(world : World) -> Int {
     big_caller_ret(200, -5).to_string() + "," +
     big_caller_ret(-3, 4).to_string()
   io_println(world, "ret:" + line)
+  let ds = [North, East, South, West]
+  let mut adv_s = 0
+  let mut di = 0
+  while di < 4 {
+    let mut aa = -3
+    while aa < 8 {
+      let mut bb = -3
+      while bb < 13 {
+        adv_s = adv_s * 7 + adv_big_caller(ds[di], aa, bb)
+        bb = bb + 1
+      }
+      aa = aa + 1
+    }
+    di = di + 1
+  }
+  io_println(world, "adv_ret:" + adv_s.to_string())
   io_println(world, "packed:" + run_packed(500).to_string())
   io_println(world, "dir:" + check_dir_niche(-1) + "," + check_dir_niche(0) + "," + check_dir_niche(3) + "," + check_dir_niche(5))
   let mut sw_acc = 0
