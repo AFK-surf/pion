@@ -114,8 +114,8 @@ trait Eq {
 
 #derive(Eq)
 val struct FlatPod {
-  a : Int
-  b : Int
+  a : Int64
+  b : Int64
 }
 
 #derive(Eq)
@@ -416,7 +416,7 @@ pub fn main(w : World) -> Int {
   must(physical_equal(Mode::A, Mode::A) && !physical_equal(Mode::A, Mode::B), "unit enum")
 
   // Flat inline val struct (pure scalar & Send RC) materialization
-  let pods : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
+  let pods : Array[FlatPod] = [FlatPod::{ a: 1L, b: 2L }, FlatPod::{ a: 3L, b: 4L }]
   let x = pods[0]
   must(physical_equal(x, x), "flat pod let x = a[0]; physical_equal(x, x) true")
   must(!physical_equal(pods[0], pods[0]), "flat pod physical_equal(a[0], a[0]) false")
@@ -660,9 +660,9 @@ pub fn main(w : World) -> Int {
   must((1, "a", Some(2)) != (1, "a", Some(3)), "Tuple ne")
 
   // Array & FixedArray (including flat POD differing only in 2nd field of 2nd element!)
-  let pa1 : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
-  let pa2 : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
-  let pa3 : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 99 }]
+  let pa1 : Array[FlatPod] = [FlatPod::{ a: 1L, b: 2L }, FlatPod::{ a: 3L, b: 4L }]
+  let pa2 : Array[FlatPod] = [FlatPod::{ a: 1L, b: 2L }, FlatPod::{ a: 3L, b: 4L }]
+  let pa3 : Array[FlatPod] = [FlatPod::{ a: 1L, b: 2L }, FlatPod::{ a: 3L, b: 99L }]
   must(pa1 == pa2 && pa1 != pa3, "Array[FlatPod] eq")
   let fa1 : FixedArray[FlatPod] = FixedArray::from_array(pa1)
   let fa2 : FixedArray[FlatPod] = FixedArray::from_array(pa2)
@@ -724,7 +724,7 @@ if "$ASAN_CC" -fsanitize=address "$TMP_DIR/asan_probe.c" -o "$TMP_DIR/asan_probe
   CC="$ASAN_CC" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
   cat > "$TMP_DIR/l1b_asan.pion" <<'EOF'
 #derive(Eq)
-val struct Pod { a : Int, b : Int }
+val struct Pod { a : Int64, b : Int64 }
 #derive(Eq)
 enum Mode { A, B }
 #derive(Eq)
@@ -757,7 +757,7 @@ fn must(cond : Bool, msg : String) -> Unit {
 }
 
 pub fn main(w : World) -> Int {
-  let pods : Array[Pod] = [Pod::{ a: 1, b: 2 }, Pod::{ a: 3, b: 4 }]
+  let pods : Array[Pod] = [Pod::{ a: 1L, b: 2L }, Pod::{ a: 3L, b: 4L }]
   must(!physical_equal(pods[0], pods[0]), "pod mat")
   must(early_ret(true), "early ret")
   match early_try(Err("e")) {
@@ -1223,7 +1223,7 @@ cat > "$TMP_DIR/val_cas/src/main.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   let rs = make_records()
   let same = physical_equal(rs[0], rs[0])
-  let total = rs[0].a + rs[0].b + rs[1].a + rs[1].b
+  let total = (rs[0].a + rs[0].b + rs[1].a + rs[1].b).to_int()
   io_println(w, (if same { "ptr:" } else { "flat:" }) + total.to_string())
   0
 }
@@ -1232,12 +1232,12 @@ VAL_CAS_DIR="$TMP_DIR/val_cas_cache"
 mkdir -p "$VAL_CAS_DIR"
 cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
 pub struct Record {
-  a : Int
-  b : Int
+  a : Int64
+  b : Int64
 }
 
 pub fn make_records() -> Array[Record] {
-  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
 }
 EOF
 PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_1" "$TMP_DIR/val_cas/src"
@@ -1247,12 +1247,12 @@ OUT_1="$("$TMP_DIR/val_cas_1")"
 [ "$OUT_1" = "ptr:100" ] || { echo "FAIL: val_cas step 1 expected ptr:100, got $OUT_1" >&2; exit 1; }
 cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
 pub val struct Record {
-  a : Int
-  b : Int
+  a : Int64
+  b : Int64
 }
 
 pub fn make_records() -> Array[Record] {
-  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
 }
 EOF
 PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_2" "$TMP_DIR/val_cas/src"
@@ -1260,12 +1260,12 @@ OUT_2="$("$TMP_DIR/val_cas_2")"
 [ "$OUT_2" = "flat:100" ] || { echo "FAIL: val_cas step 2 expected flat:100, got $OUT_2" >&2; exit 1; }
 cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
 pub struct Record {
-  a : Int
-  b : Int
+  a : Int64
+  b : Int64
 }
 
 pub fn make_records() -> Array[Record] {
-  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
 }
 EOF
 PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_3" "$TMP_DIR/val_cas/src"
@@ -1277,12 +1277,12 @@ if command -v node >/dev/null 2>&1; then
   [ "$WOUT_1" = "ptr:100" ] || { echo "FAIL: val_cas wasm step 1 expected ptr:100, got $WOUT_1" >&2; exit 1; }
   cat > "$TMP_DIR/val_cas/src/def.pion" <<'EOF'
 pub val struct Record {
-  a : Int
-  b : Int
+  a : Int64
+  b : Int64
 }
 
 pub fn make_records() -> Array[Record] {
-  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
 }
 EOF
   PION_CACHE_DIR="$VAL_CAS_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_w2.wasm" "$TMP_DIR/val_cas/src"
@@ -1290,15 +1290,15 @@ EOF
   [ "$WOUT_2" = "flat:100" ] || { echo "FAIL: val_cas wasm step 2 expected flat:100, got $WOUT_2" >&2; exit 1; }
 fi
 
-# Item 11b: #derive(Eq) struct <-> val struct unit_mode hot-CAS incremental toggle across 2 files
+# Item 11b: #derive(Eq) struct <-> packed <=8B val struct unit_mode hot-CAS incremental toggle across 2 files
 mkdir -p "$TMP_DIR/val_cas_derive/src"
 cat > "$TMP_DIR/val_cas_derive/src/main.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   let rs = make_records()
-  let same = physical_equal(rs[0], rs[0])
+  let val_id = physical_equal(rs[0], Record::{ a: 10, b: 20 })
   let eq_ok = rs[0] == Record::{ a: 10, b: 20 } && rs[0] != rs[1]
   let total = rs[0].a + rs[0].b + rs[1].a + rs[1].b
-  let tag = if same { "ptr:" } else { "flat:" }
+  let tag = if val_id { "packed:" } else { "ptr:" }
   let eq_s = if eq_ok { ":eq" } else { ":neq" }
   io_println(w, tag + total.to_string() + eq_s)
   0
@@ -1335,7 +1335,7 @@ pub fn make_records() -> Array[Record] {
 EOF
 PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build -o "$TMP_DIR/val_cas_d2" "$TMP_DIR/val_cas_derive/src"
 DOUT_2="$("$TMP_DIR/val_cas_d2")"
-[ "$DOUT_2" = "flat:100:eq" ] || { echo "FAIL: val_cas_derive step 2 expected flat:100:eq, got $DOUT_2" >&2; exit 1; }
+[ "$DOUT_2" = "packed:100:eq" ] || { echo "FAIL: val_cas_derive step 2 expected packed:100:eq, got $DOUT_2" >&2; exit 1; }
 cat > "$TMP_DIR/val_cas_derive/src/def.pion" <<'EOF'
 #derive(Eq)
 pub struct Record {
@@ -1367,7 +1367,7 @@ pub fn make_records() -> Array[Record] {
 EOF
   PION_CACHE_DIR="$VAL_CAS_DERIVE_DIR" "$PIONC" build --target wasm32 -o "$TMP_DIR/val_cas_dw2.wasm" "$TMP_DIR/val_cas_derive/src"
   DWOUT_2="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/val_cas_dw2.wasm")"
-  [ "$DWOUT_2" = "flat:100:eq" ] || { echo "FAIL: val_cas_derive wasm step 2 expected flat:100:eq, got $DWOUT_2" >&2; exit 1; }
+  [ "$DWOUT_2" = "packed:100:eq" ] || { echo "FAIL: val_cas_derive wasm step 2 expected packed:100:eq, got $DWOUT_2" >&2; exit 1; }
 fi
 
 echo "PASS: wave_l1b_eq_targets (B1 physical_equal, B2 Float/Double predicates, B3 @builtin:Eq + structural ==/!=, B4 [targets])"

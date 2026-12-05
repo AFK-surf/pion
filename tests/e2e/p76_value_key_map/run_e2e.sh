@@ -643,12 +643,12 @@ pub fn main(world : World) -> Int {
 EOF
 "$PIONC" build --release --emit-ssa "$TMP_DIR/bench_pair_i64.ssa" "$TMP_DIR/bench_pair_i64.pion"
 PAIR_GET_OR="$(awk '/function .* \$pion_vmap_get_or_/,/^}/' "$TMP_DIR/bench_pair_i64.ssa")"
-if ! printf '%s' "$PAIR_GET_OR" | grep -q '%sk_go =l loadl %sp'; then
+if ! printf '%s' "$PAIR_GET_OR" | grep -Eq '%(sk_go|kf_go_0) =l loadl %sp'; then
   echo "FAIL: Map[(Int, Int), Int64] get_or did not emit single 64-bit loadl key_cmp" >&2
   printf '%s\n' "$PAIR_GET_OR" >&2
   exit 1
 fi
-if ! printf '%s' "$PAIR_GET_OR" | grep -q '%keq_go =w ceql %kpk_go, %sk_go'; then
+if ! printf '%s' "$PAIR_GET_OR" | grep -Eq '%(keq_go =w ceql %kpk_go, %sk_go|keq_go_0 =w ceql %k0, %kf_go_0)'; then
   echo "FAIL: Map[(Int, Int), Int64] get_or did not emit single 64-bit ceql key_cmp" >&2
   printf '%s\n' "$PAIR_GET_OR" >&2
   exit 1

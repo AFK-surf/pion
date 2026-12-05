@@ -630,9 +630,452 @@ fn qbe_is_niche_enum(g : QbeGen, raw_ty : Ty) -> Bool {
 }
 
 ///|
+struct QbePackedValInfo {
+  byte_size : Int
+  max_align : Int
+  field_tys : Array[Ty]
+  field_offs : Array[Int]
+  field_sizes : Array[Int]
+  has_float : Bool
+  has_custom_eq : Bool
+}
+
+///|
+fn qbe_packed_val_info_depth(
+  g : QbeGen,
+  raw_ty : Ty,
+  depth : Int,
+) -> Option[QbePackedValInfo] {
+  if depth > 4 {
+    return None
+  }
+  let t = subst_ty(raw_ty, g.cur_type_subst)
+  let raw_fields : Array[Ty] = []
+  let mut has_custom_eq = false
+  let mut saved_pkg = g.mono_pkg
+  let mut changed_pkg = false
+  match t {
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          if !sinfo.decl.is_val {
+            return None
+          }
+          let n = sinfo.field_names.length()
+          if n < 1 || n > 8 {
+            return None
+          }
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut i = 0
+          while i < n {
+            if sinfo.field_muts[i] {
+              return None
+            }
+            let fty = subst_ty(subst_ty(sinfo.field_tys[i], subst), g.cur_type_subst)
+            raw_fields.push(fty)
+            i = i + 1
+          }
+          match qbe_lookup_builtin_eq_impl(g, t) {
+            Some(_) => has_custom_eq = true
+            None => ()
+          }
+          let qp = split_qual_name(sname)
+          if qp.prefix != "" {
+            saved_pkg = g.mono_pkg
+            g.mono_pkg = qbe_norm_mono_pkg(g, qp.prefix)
+            changed_pkg = true
+          }
+        }
+        None => return None
+      }
+    TTuple(elems) => {
+      if elems.length() < 1 || elems.length() > 8 {
+        return None
+      }
+      let mut i = 0
+      while i < elems.length() {
+        raw_fields.push(subst_ty(elems[i], g.cur_type_subst))
+        i = i + 1
+      }
+    }
+    _ => return None
+  }
+  let field_offs : Array[Int] = []
+  let field_sizes : Array[Int] = []
+  let mut off = 0
+  let mut max_align = 1
+  let mut has_float = false
+  let mut fi = 0
+  while fi < raw_fields.length() {
+    let fty = raw_fields[fi]
+    let mut sz = 0
+    let mut align = 1
+    let mut ok = true
+    match fty {
+      TUnit => {
+        sz = 0
+        align = 1
+      }
+      TBool | TByte | TInt8 => {
+        sz = 1
+        align = 1
+      }
+      TInt | TUInt | TChar => {
+        sz = 4
+        align = 4
+      }
+      TFloat => {
+        sz = 4
+        align = 4
+        has_float = true
+      }
+      TInt64 | TUInt64 | TPtr => {
+        sz = 8
+        align = 8
+      }
+      TDouble => {
+        sz = 8
+        align = 8
+        has_float = true
+      }
+      TEnum(ename, eargs) =>
+        if eargs.length() == 0 && qbe_enum_layout_by_name(g, ename).is_unit_only {
+          sz = 4
+          align = 4
+          match qbe_lookup_builtin_eq_impl(g, fty) {
+            Some(_) => has_custom_eq = true
+            None => ()
+          }
+        } else {
+          ok = false
+        }
+      TStruct(_, _) | TTuple(_) =>
+        match qbe_packed_val_info_depth(g, fty, depth + 1) {
+          Some(sub) => {
+            sz = sub.byte_size
+            align = sub.max_align
+            if sub.has_float {
+              has_float = true
+            }
+            if sub.has_custom_eq {
+              has_custom_eq = true
+            }
+          }
+          None => ok = false
+        }
+      _ => ok = false
+    }
+    if !ok {
+      if changed_pkg {
+        g.mono_pkg = saved_pkg
+      }
+      return None
+    }
+    if align > max_align {
+      max_align = align
+    }
+    off = qbe_vmap_align_up(off, align)
+    field_offs.push(off)
+    field_sizes.push(sz)
+    off = off + sz
+    if off > 8 {
+      if changed_pkg {
+        g.mono_pkg = saved_pkg
+      }
+      return None
+    }
+    fi = fi + 1
+  }
+  if changed_pkg {
+    g.mono_pkg = saved_pkg
+  }
+  let byte_size = qbe_vmap_align_up(off, max_align)
+  if byte_size < 1 || byte_size > 8 {
+    return None
+  }
+  Some(QbePackedValInfo::{
+    byte_size,
+    max_align,
+    field_tys: raw_fields,
+    field_offs,
+    field_sizes,
+    has_float,
+    has_custom_eq,
+  })
+}
+
+///|
+fn qbe_packed_val_info(g : QbeGen, raw_ty : Ty) -> Option[QbePackedValInfo] {
+  qbe_packed_val_info_depth(g, raw_ty, 0)
+}
+
+///|
+fn qbe_packed_val_bytes(g : QbeGen, raw_ty : Ty) -> Int {
+  match qbe_packed_val_info_depth(g, raw_ty, 0) {
+    Some(info) => info.byte_size
+    None => 0
+  }
+}
+
+///|
+fn qbe_is_packed_val_ty(g : QbeGen, raw_ty : Ty) -> Bool {
+  qbe_packed_val_bytes(g, raw_ty) > 0
+}
+
+///|
+fn qbe_packed_val_fields_hashable(
+  g : QbeGen,
+  info : QbePackedValInfo,
+  depth : Int,
+) -> Bool {
+  if depth > 4 || info.has_float || info.has_custom_eq {
+    return false
+  }
+  let mut i = 0
+  while i < info.field_tys.length() {
+    let fty = info.field_tys[i]
+    let ok = match fty {
+      TBool | TByte | TInt8 | TInt | TUInt | TChar | TInt64 | TUInt64 => true
+      TEnum(_, _) => qbe_is_unboxed_unit_enum(g, fty)
+      TStruct(_, _) | TTuple(_) =>
+        match qbe_packed_val_info_depth(g, fty, depth + 1) {
+          Some(sub) => qbe_packed_val_fields_hashable(g, sub, depth + 1)
+          None => false
+        }
+      _ => false
+    }
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn qbe_packed_val_is_hashable_scalar(g : QbeGen, raw_ty : Ty) -> Bool {
+  match qbe_packed_val_info_depth(g, raw_ty, 0) {
+    Some(info) => qbe_packed_val_fields_hashable(g, info, 0)
+    None => false
+  }
+}
+
+///|
+fn qbe_mask_nbytes_l(g : QbeGen, reg_l : String, sz : Int) -> String {
+  if sz >= 8 {
+    return reg_l
+  }
+  if sz == 4 {
+    let w = qbe_tmp(g)
+    let r = qbe_tmp(g)
+    qbe_emit(g, w + " =w copy " + reg_l)
+    qbe_emit(g, r + " =l extuw " + w)
+    return r
+  }
+  let mask = if sz == 1 {
+    "255"
+  } else if sz == 2 {
+    "65535"
+  } else if sz == 3 {
+    "16777215"
+  } else if sz == 5 {
+    "1099511627775"
+  } else if sz == 6 {
+    "281474976710655"
+  } else {
+    "72057594037927935"
+  }
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l and " + reg_l + ", " + mask)
+  r
+}
+
+///|
+fn qbe_pack_field_bits_l(
+  g : QbeGen,
+  vreg : String,
+  raw_fty : Ty,
+  sz : Int,
+) -> String {
+  if sz <= 0 {
+    return "0"
+  }
+  let fty = subst_ty(raw_fty, g.cur_type_subst)
+  match fty {
+    TUnit => "0"
+    TBool => {
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l and " + vreg + ", 1")
+      r
+    }
+    TByte | TInt8 => {
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l and " + vreg + ", 255")
+      r
+    }
+    TInt | TUInt => {
+      let w = if qbe_is_temp_reg(vreg) {
+        vreg
+      } else {
+        let wt = qbe_tmp(g)
+        qbe_emit(g, wt + " =w copy " + vreg)
+        wt
+      }
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l extuw " + w)
+      r
+    }
+    TFloat => {
+      let freg = if qbe_is_temp_reg(vreg) {
+        vreg
+      } else {
+        let ft = qbe_tmp(g)
+        qbe_emit(g, ft + " =s copy " + vreg)
+        ft
+      }
+      let w = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit(g, w + " =w cast " + freg)
+      qbe_emit(g, r + " =l extuw " + w)
+      r
+    }
+    TChar | TEnum(_, _) => {
+      let w = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit(g, w + " =w copy " + vreg)
+      qbe_emit(g, r + " =l extuw " + w)
+      r
+    }
+    TDouble => {
+      let dreg = if qbe_is_temp_reg(vreg) {
+        vreg
+      } else {
+        let dt = qbe_tmp(g)
+        qbe_emit(g, dt + " =d copy " + vreg)
+        dt
+      }
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l cast " + dreg)
+      r
+    }
+    TInt64 | TUInt64 | TPtr => vreg
+    _ => qbe_mask_nbytes_l(g, vreg, sz)
+  }
+}
+
+///|
+fn qbe_pack_val_fields(
+  g : QbeGen,
+  info : QbePackedValInfo,
+  field_vals : Array[String],
+) -> String {
+  let mut acc = ""
+  let mut i = 0
+  while i < info.field_tys.length() && i < field_vals.length() {
+    let sz = info.field_sizes[i]
+    if sz > 0 {
+      let bits = qbe_pack_field_bits_l(g, field_vals[i], info.field_tys[i], sz)
+      let off = info.field_offs[i]
+      let shifted = if off == 0 {
+        bits
+      } else {
+        let sh = qbe_tmp(g)
+        qbe_emit(g, sh + " =l shl " + bits + ", " + (off * 8).to_string())
+        sh
+      }
+      if acc == "" {
+        acc = shifted
+      } else {
+        let nxt = qbe_tmp(g)
+        qbe_emit(g, nxt + " =l or " + acc + ", " + shifted)
+        acc = nxt
+      }
+    }
+    i = i + 1
+  }
+  if acc == "" { "0" } else { acc }
+}
+
+///|
+fn qbe_unpack_val_field(
+  g : QbeGen,
+  packed_l : String,
+  off : Int,
+  sz : Int,
+  raw_fty : Ty,
+) -> String {
+  let fty = subst_ty(raw_fty, g.cur_type_subst)
+  match fty {
+    TUnit => return "0"
+    _ => ()
+  }
+  let shifted = if off == 0 {
+    packed_l
+  } else {
+    let sh = qbe_tmp(g)
+    qbe_emit(g, sh + " =l shr " + packed_l + ", " + (off * 8).to_string())
+    sh
+  }
+  match fty {
+    TBool => {
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l and " + shifted + ", 1")
+      r
+    }
+    TByte => {
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l and " + shifted + ", 255")
+      r
+    }
+    TInt8 => {
+      let w = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit(g, w + " =w copy " + shifted)
+      qbe_emit(g, r + " =l extsb " + w)
+      r
+    }
+    TInt | TUInt => {
+      let w = qbe_tmp(g)
+      qbe_emit(g, w + " =w copy " + shifted)
+      w
+    }
+    TFloat => {
+      let w = qbe_tmp(g)
+      let f = qbe_tmp(g)
+      qbe_emit(g, w + " =w copy " + shifted)
+      qbe_emit(g, f + " =s cast " + w)
+      f
+    }
+    TChar | TEnum(_, _) => {
+      let w = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit(g, w + " =w copy " + shifted)
+      qbe_emit(g, r + " =l extuw " + w)
+      r
+    }
+    TDouble => {
+      let lreg = if qbe_is_temp_reg(shifted) {
+        shifted
+      } else {
+        let lt = qbe_tmp(g)
+        qbe_emit(g, lt + " =l copy " + shifted)
+        lt
+      }
+      let d = qbe_tmp(g)
+      qbe_emit(g, d + " =d cast " + lreg)
+      d
+    }
+    TInt64 | TUInt64 | TPtr => shifted
+    _ => qbe_mask_nbytes_l(g, shifted, sz)
+  }
+}
+
+///|
 fn qbe_is_hashable_scalar_ty(g : QbeGen, raw_ty : Ty) -> Bool {
   let ty = subst_ty(raw_ty, g.cur_type_subst)
-  is_hashable_scalar_ty(ty) || qbe_is_unboxed_unit_enum(g, ty)
+  is_hashable_scalar_ty(ty) ||
+  qbe_is_unboxed_unit_enum(g, ty) ||
+  qbe_packed_val_is_hashable_scalar(g, ty)
 }
 
 ///|
@@ -643,6 +1086,10 @@ fn qbe_is_packed32_scalar(g : QbeGen, raw_t : Ty) -> Bool {
   match t {
     TUnit | TBool | TByte | TInt8 | TInt | TUInt | TChar | TFloat => true
     TEnum(_, _) => qbe_is_unboxed_unit_enum(g, t)
+    TStruct(_, _) | TTuple(_) => {
+      let b = qbe_packed_val_bytes(g, t)
+      b >= 1 && b <= 4
+    }
     _ => false
   }
 }
@@ -655,6 +1102,10 @@ fn qbe_is_packed_opt_inner(g : QbeGen, raw_t : Ty) -> Bool {
   let t = subst_ty(raw_t, g.cur_type_subst)
   match t {
     TUnit | TBool | TByte | TInt8 | TInt | TUInt | TChar | TFloat => true
+    TStruct(_, _) | TTuple(_) => {
+      let b = qbe_packed_val_bytes(g, t)
+      b >= 1 && b <= 4
+    }
     _ => false
   }
 }
@@ -683,6 +1134,7 @@ fn qbe_is_obj_ty(g : QbeGen, raw_t : Ty) -> Bool {
       false
     TParam(_) => false
     TEnum(ename, eargs) => eargs.length() != 0 || !qbe_enum_layout_by_name(g, ename).is_unit_only
+    TStruct(_, _) | TTuple(_) => !qbe_is_packed_val_ty(g, t)
     TOption(inner) => !qbe_is_unboxed_unit_enum(g, inner) && !qbe_is_packed_opt_inner(g, inner)
     TResult(ok_ty, err_ty) => !qbe_is_packed_result(g, ok_ty, err_ty)
     _ => true
@@ -801,7 +1253,6 @@ fn qbe_is_niche_opt_inner(g : QbeGen, raw_t : Ty) -> Bool {
     | TFixedArray(_)
     | TImmArray(_)
     | TMap(_, _)
-    | TStruct(_, _)
     | TBytes
     | TStrView
     | TBytesView
@@ -809,8 +1260,8 @@ fn qbe_is_niche_opt_inner(g : QbeGen, raw_t : Ty) -> Bool {
     | TChannel(_)
     | TMutex(_)
     | TAtomicInt
-    | TTuple(_)
     | TDynTrait(_) => true
+    TStruct(_, _) | TTuple(_) => !qbe_is_packed_val_ty(g, t)
     TEnum(ename, _) => !qbe_enum_layout_by_name(g, ename).is_niche
     _ => false
   }
@@ -858,8 +1309,10 @@ fn qbe_is_prim_array_elem(t : Ty) -> Bool {
 
 ///|
 fn qbe_is_u8_array_elem(g : QbeGen, raw_t : Ty) -> Bool {
-  match subst_ty(raw_t, g.cur_type_subst) {
+  let t = subst_ty(raw_t, g.cur_type_subst)
+  match t {
     TBool | TByte | TInt8 => true
+    TStruct(_, _) | TTuple(_) => qbe_packed_val_bytes(g, t) == 1
     _ => false
   }
 }
@@ -906,8 +1359,13 @@ fn qbe_is_4b_int_array_elem(g : QbeGen, raw_t : Ty) -> Bool {
 
 ///|
 fn qbe_is_4b_array_elem(g : QbeGen, raw_t : Ty) -> Bool {
-  match subst_ty(raw_t, g.cur_type_subst) {
+  let t = subst_ty(raw_t, g.cur_type_subst)
+  match t {
     TFloat | TInt | TUInt | TChar => true
+    TStruct(_, _) | TTuple(_) => {
+      let b = qbe_packed_val_bytes(g, t)
+      b >= 2 && b <= 4
+    }
     _ => false
   }
 }
@@ -1142,6 +1600,8 @@ fn qbe_load_arr_elem(g : QbeGen, ep : String, elem : Ty) -> String {
       }
       _ => rw
     }
+  } else if qbe_is_4b_array_elem(g, elem) {
+    qbe_load_arr_f32_l(g, ep)
   } else {
     qbe_load_heap_slot(g, ep, elem)
   }
@@ -1166,6 +1626,8 @@ fn qbe_store_arr_elem(g : QbeGen, val_reg : String, ep : String, elem : Ty) -> U
         }
       _ => qbe_emit(g, "storew " + val_reg + ", " + ep)
     }
+  } else if qbe_is_4b_array_elem(g, elem) {
+    qbe_store_arr_4b_l(g, val_reg, ep)
   } else {
     qbe_store_heap_slot(g, val_reg, ep, elem)
   }
@@ -4178,13 +4640,15 @@ fn qbe_emit_cond_normalize_untyped_res(
 /// and concrete non-packed Result[T, E]. Pure function of the function's
 /// signature (zero body analysis) so cross-package `.pionsig`/`.pionstub` and
 /// cold vs warm CAS always agree.
-fn qbe_sret_tuple_elems(ty : Ty) -> Option[Array[Ty]] {
-  match ty {
+fn qbe_sret_tuple_elems(g : QbeGen, ty : Ty) -> Option[Array[Ty]] {
+  let rt = subst_ty(ty, g.cur_type_subst)
+  match rt {
     TTuple(elems) =>
       if elems.length() >= 2 &&
         elems.length() <= 8 &&
-        !ty_has_unresolved(ty) &&
-        !qbe_ty_has_param(ty) {
+        !ty_has_unresolved(rt) &&
+        !qbe_ty_has_param(rt) &&
+        !qbe_is_packed_val_ty(g, rt) {
         Some(elems)
       } else {
         None
@@ -4210,7 +4674,7 @@ fn qbe_sret_result_tys(g : QbeGen, ty : Ty) -> Option[(Ty, Ty)] {
 
 ///|
 fn qbe_ty_is_sret_ret(g : QbeGen, ty : Ty) -> Bool {
-  match qbe_sret_tuple_elems(ty) {
+  match qbe_sret_tuple_elems(g, ty) {
     Some(_) => true
     None =>
       match qbe_sret_result_tys(g, ty) {
@@ -4357,7 +4821,7 @@ fn qbe_emit_store_sret_val(
   sret_ptr : String,
 ) -> Unit {
   let reg = qbe_coerce_val(g, v, ret_ty)
-  match qbe_sret_tuple_elems(ret_ty) {
+  match qbe_sret_tuple_elems(g, ret_ty) {
     Some(elems) => {
       let mut i = 0
       while i < elems.length() {
@@ -4443,7 +4907,7 @@ fn qbe_emit_store_sret_expr(
   }
   match expr {
     ETuple(elems, _) =>
-      match qbe_sret_tuple_elems(ret_ty) {
+      match qbe_sret_tuple_elems(g, ret_ty) {
         Some(elem_tys) =>
           if elems.length() == elem_tys.length() {
             let guards = qbe_arg_guards_in_order(g, elems)
@@ -4944,7 +5408,7 @@ fn qbe_emit_finfo_direct_call_core(
     if use_caller_dst {
       dst_buf = sret_dst
     } else {
-      match qbe_sret_tuple_elems(finfo.ret_ty) {
+      match qbe_sret_tuple_elems(g, finfo.ret_ty) {
         Some(elems) => dst_buf = qbe_alloc_sret_tuple_box(g, elems)
         None =>
           match qbe_sret_result_tys(g, finfo.ret_ty) {
@@ -7810,55 +8274,120 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   qbe_vmap_idx_mul(sb, "%soff", "%i", lay.slot_bytes)
   sb.write_string("    %sp =l add %slots, %soff\n    %oi =l loadl %o_sl\n")
   if qbe_is_hashable_scalar_ty(g, kty) {
-    match kty {
-      TBool | TByte | TInt8 => {
-        sb.write_string("    %kb =w loadub %sp\n")
-        sb.write_string("    %aep =l add %adp, %oi\n")
-        sb.write_string("    storeb %kb, %aep\n")
-      }
-      TInt | TUInt | TChar | TFloat => {
-        sb.write_string("    %kw =w loaduw %sp\n")
-        sb.write_string("    %eoff =l shl %oi, 2\n")
-        sb.write_string("    %aep =l add %adp, %eoff\n")
-        sb.write_string("    storew %kw, %aep\n")
-      }
-      _ => {
-        qbe_vmap_emit_load_field(sb, "%ksf_0", "%sp", kty, "ksr_0")
-        qbe_vmap_emit_val_to_l(sb, "%ksfl_0", "%ksf_0", kty, "ksl_0")
-        sb.write_string("    %eoff =l shl %oi, 3\n    %aep =l add %adp, %eoff\n    storel %ksfl_0, %aep\n")
-      }
+    if qbe_is_u8_array_elem(g, kty) {
+      sb.write_string("    %kb =w loadub %sp\n")
+      sb.write_string("    %aep =l add %adp, %oi\n")
+      sb.write_string("    storeb %kb, %aep\n")
+    } else if qbe_is_4b_array_elem(g, kty) {
+      sb.write_string("    %kw =w loaduw %sp\n")
+      sb.write_string("    %eoff =l shl %oi, 2\n")
+      sb.write_string("    %aep =l add %adp, %eoff\n")
+      sb.write_string("    storew %kw, %aep\n")
+    } else {
+      qbe_vmap_emit_load_field(sb, "%ksf_0", "%sp", kty, "ksr_0")
+      qbe_vmap_emit_val_to_l(sb, "%ksfl_0", "%ksf_0", kty, "ksl_0")
+      sb.write_string("    %eoff =l shl %oi, 3\n    %aep =l add %adp, %eoff\n    storel %ksfl_0, %aep\n")
     }
   } else {
-    if flat_stride > 0 {
-      qbe_vmap_idx_mul(sb, "%eoff", "%oi", flat_stride)
-      sb.write_string("    %dst =l add %adp, %eoff\n")
-    } else {
-      let kbytes = n * 8
-      sb.write_string("    %dst =l call $pion_alloc_uninit(w " + kbytes.to_string() + ", w 4, l 0)\n")
-      sb.write_string("    %eoff =l shl %oi, 3\n    %aep =l add %adp, %eoff\n    storel %dst, %aep\n")
-    }
-    ki = 0
-    while ki < n {
-      let sfp = if lay.k_offs[ki] == 0 {
-        "%sp"
-      } else {
-        let t = "%ksfp_" + ki.to_string()
-        sb.write_string("    " + t + " =l add %sp, " + lay.k_offs[ki].to_string() + "\n")
-        t
+    match qbe_packed_val_info(g, kty) {
+      Some(pinfo) => {
+        let mut kacc = ""
+        ki = 0
+        while ki < n && ki < pinfo.field_offs.length() {
+          if pinfo.field_sizes[ki] > 0 {
+            let sfp = if lay.k_offs[ki] == 0 {
+              "%sp"
+            } else {
+              let t = "%ksfp_" + ki.to_string()
+              sb.write_string("    " + t + " =l add %sp, " + lay.k_offs[ki].to_string() + "\n")
+              t
+            }
+            let fr = "%ksf_" + ki.to_string()
+            qbe_vmap_emit_load_field(sb, fr, sfp, kfields[ki], "ksr_" + ki.to_string())
+            let fl = "%ksfl_" + ki.to_string()
+            match kfields[ki] {
+              TBool => sb.write_string("    " + fl + " =l and " + fr + ", 1\n")
+              TByte | TInt8 => sb.write_string("    " + fl + " =l and " + fr + ", 255\n")
+              TInt | TUInt => sb.write_string("    " + fl + " =l extuw " + fr + "\n")
+              TFloat => {
+                let fw = "%ksfw_" + ki.to_string()
+                sb.write_string("    " + fw + " =w cast " + fr + "\n")
+                sb.write_string("    " + fl + " =l extuw " + fw + "\n")
+              }
+              TChar | TEnum(_, _) => {
+                let fw = "%ksfw_" + ki.to_string()
+                sb.write_string("    " + fw + " =w copy " + fr + "\n")
+                sb.write_string("    " + fl + " =l extuw " + fw + "\n")
+              }
+              TDouble => sb.write_string("    " + fl + " =l cast " + fr + "\n")
+              _ => sb.write_string("    " + fl + " =l copy " + fr + "\n")
+            }
+            let sh_r = if pinfo.field_offs[ki] == 0 {
+              fl
+            } else {
+              let sh = "%ksfsh_" + ki.to_string()
+              sb.write_string("    " + sh + " =l shl " + fl + ", " + (pinfo.field_offs[ki] * 8).to_string() + "\n")
+              sh
+            }
+            if kacc == "" {
+              kacc = sh_r
+            } else {
+              let nxt = "%kpack_" + ki.to_string()
+              sb.write_string("    " + nxt + " =l or " + kacc + ", " + sh_r + "\n")
+              kacc = nxt
+            }
+          }
+          ki = ki + 1
+        }
+        let kfinal = if kacc == "" { "0" } else { kacc }
+        if qbe_is_u8_array_elem(g, kty) {
+          sb.write_string("    %kpw =w copy " + kfinal + "\n")
+          sb.write_string("    %aep =l add %adp, %oi\n")
+          sb.write_string("    storeb %kpw, %aep\n")
+        } else if qbe_is_4b_array_elem(g, kty) {
+          sb.write_string("    %kpw =w copy " + kfinal + "\n")
+          sb.write_string("    %eoff =l shl %oi, 2\n")
+          sb.write_string("    %aep =l add %adp, %eoff\n")
+          sb.write_string("    storew %kpw, %aep\n")
+        } else {
+          sb.write_string("    %eoff =l shl %oi, 3\n")
+          sb.write_string("    %aep =l add %adp, %eoff\n")
+          sb.write_string("    storel " + kfinal + ", %aep\n")
+        }
       }
-      let fr = "%ksf_" + ki.to_string()
-      qbe_vmap_emit_load_field(sb, fr, sfp, kfields[ki], "ksr_" + ki.to_string())
-      let fl = "%ksfl_" + ki.to_string()
-      qbe_vmap_emit_val_to_l(sb, fl, fr, kfields[ki], "ksl_" + ki.to_string())
-      let dfp = if ki == 0 {
-        "%dst"
-      } else {
-        let t = "%kdfp_" + ki.to_string()
-        sb.write_string("    " + t + " =l add %dst, " + (ki * 8).to_string() + "\n")
-        t
+      None => {
+        if flat_stride > 0 {
+          qbe_vmap_idx_mul(sb, "%eoff", "%oi", flat_stride)
+          sb.write_string("    %dst =l add %adp, %eoff\n")
+        } else {
+          let kbytes = n * 8
+          sb.write_string("    %dst =l call $pion_alloc_uninit(w " + kbytes.to_string() + ", w 4, l 0)\n")
+          sb.write_string("    %eoff =l shl %oi, 3\n    %aep =l add %adp, %eoff\n    storel %dst, %aep\n")
+        }
+        ki = 0
+        while ki < n {
+          let sfp = if lay.k_offs[ki] == 0 {
+            "%sp"
+          } else {
+            let t = "%ksfp_" + ki.to_string()
+            sb.write_string("    " + t + " =l add %sp, " + lay.k_offs[ki].to_string() + "\n")
+            t
+          }
+          let fr = "%ksf_" + ki.to_string()
+          qbe_vmap_emit_load_field(sb, fr, sfp, kfields[ki], "ksr_" + ki.to_string())
+          let fl = "%ksfl_" + ki.to_string()
+          qbe_vmap_emit_val_to_l(sb, fl, fr, kfields[ki], "ksl_" + ki.to_string())
+          let dfp = if ki == 0 {
+            "%dst"
+          } else {
+            let t = "%kdfp_" + ki.to_string()
+            sb.write_string("    " + t + " =l add %dst, " + (ki * 8).to_string() + "\n")
+            t
+          }
+          sb.write_string("    storel " + fl + ", " + dfp + "\n")
+          ki = ki + 1
+        }
       }
-      sb.write_string("    storel " + fl + ", " + dfp + "\n")
-      ki = ki + 1
     }
   }
   sb.write_string("    %noi =l add %oi, 1\n    storel %noi, %o_sl\n@next\n    %ni =l add %i, 1\n    storel %ni, %i_sl\n    jmp @loop\n@fin\n")
@@ -7966,21 +8495,34 @@ fn qbe_emit_vmap_key_args(
     args_pure && qbe_loop_has_no_calls_expr(g, key_expr),
   )
   let kv = ka.qv
-  let mut i = 0
-  while i < n {
-    let fp = if i == 0 {
-      kv.reg
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit(g, t + " =l add " + kv.reg + ", " + (i * 8).to_string())
-      t
+  match qbe_packed_val_info(g, kty) {
+    Some(pinfo) => {
+      let mut i = 0
+      while i < n && i < pinfo.field_offs.length() {
+        let fv = qbe_unpack_val_field(g, kv.reg, pinfo.field_offs[i], pinfo.field_sizes[i], kfields[i])
+        regs.push(fv)
+        abis.push(qbe_abi_ty(kfields[i]))
+        i = i + 1
+      }
     }
-    let rl = qbe_tmp(g)
-    qbe_emit(g, rl + " =l loadl " + fp)
-    let fv = qbe_from_l(g, rl, kfields[i])
-    regs.push(fv)
-    abis.push(qbe_abi_ty(kfields[i]))
-    i = i + 1
+    None => {
+      let mut i = 0
+      while i < n {
+        let fp = if i == 0 {
+          kv.reg
+        } else {
+          let t = qbe_tmp(g)
+          qbe_emit(g, t + " =l add " + kv.reg + ", " + (i * 8).to_string())
+          t
+        }
+        let rl = qbe_tmp(g)
+        qbe_emit(g, rl + " =l loadl " + fp)
+        let fv = qbe_from_l(g, rl, kfields[i])
+        regs.push(fv)
+        abis.push(qbe_abi_ty(kfields[i]))
+        i = i + 1
+      }
+    }
   }
   if !ka.borrowed {
     qbe_rc_dec(g, kv.reg, kv.ty)
@@ -10579,6 +11121,59 @@ fn qbe_ty_has_flat_struct_resolved(g : QbeGen, ty : Ty, depth : Int) -> Bool {
 }
 
 ///|
+fn qbe_ty_has_packed_val_resolved(g : QbeGen, ty : Ty, depth : Int) -> Bool {
+  if depth > 6 {
+    return false
+  }
+  if qbe_is_packed_val_ty(g, ty) {
+    return true
+  }
+  match ty {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+      qbe_ty_has_packed_val_resolved(g, e, depth + 1)
+    TResult(a, b) | TMap(a, b) =>
+      qbe_ty_has_packed_val_resolved(g, a, depth + 1) ||
+      qbe_ty_has_packed_val_resolved(g, b, depth + 1)
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        if qbe_ty_has_packed_val_resolved(g, es[i], depth + 1) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      let mut i = 0
+      while i < ps.length() {
+        if qbe_ty_has_packed_val_resolved(g, ps[i], depth + 1) {
+          return true
+        }
+        i = i + 1
+      }
+      qbe_ty_has_packed_val_resolved(g, r, depth + 1)
+    }
+    TStruct(_, args) | TEnum(_, args) => {
+      let mut i = 0
+      while i < args.length() {
+        if qbe_ty_has_packed_val_resolved(g, args[i], depth + 1) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_ty_has_packed_val(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
+  qbe_ty_has_packed_val_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth)
+}
+
+///|
 fn qbe_ty_has_flat_struct(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
   qbe_ty_has_flat_struct_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth)
 }
@@ -10637,13 +11232,17 @@ fn qbe_call_needs_mono(
   }
   let saved_pkg = g.mono_pkg
   g.mono_pkg = qbe_norm_mono_pkg(g, mpkg)
-  if qbe_ty_has_flat_struct(g, subst_ty(finfo.ret_ty, subst), 0) {
+  let inst_ret = subst_ty(finfo.ret_ty, subst)
+  if qbe_ty_has_flat_struct(g, inst_ret, 0) ||
+    qbe_ty_has_packed_val(g, inst_ret, 0) {
     g.mono_pkg = saved_pkg
     return true
   }
   i = 0
   while i < finfo.param_tys.length() {
-    if qbe_ty_has_flat_struct(g, subst_ty(finfo.param_tys[i], subst), 0) {
+    let inst_p = subst_ty(finfo.param_tys[i], subst)
+    if qbe_ty_has_flat_struct(g, inst_p, 0) ||
+      qbe_ty_has_packed_val(g, inst_p, 0) {
       g.mono_pkg = saved_pkg
       return true
     }
@@ -11470,10 +12069,21 @@ fn qbe_try_emit_borrowed_place(g : QbeGen, e : Expr) -> Option[QbeVal] {
               let idx = parse_tuple_index(fname)
               if idx >= 0 && idx < elems.length() {
                 let fty = subst_ty(elems[idx], g.cur_type_subst)
-                let p = qbe_tmp(g)
-                qbe_emit(g, p + " =l add " + iv.reg + ", " + (idx * 8).to_string())
-                let r = qbe_load_heap_slot(g, p, fty)
-                Some(qval(r, fty))
+                match qbe_packed_val_info(g, iv.ty) {
+                  Some(pinfo) =>
+                    if idx < pinfo.field_offs.length() {
+                      let r = qbe_unpack_val_field(g, iv.reg, pinfo.field_offs[idx], pinfo.field_sizes[idx], fty)
+                      Some(qval(r, fty))
+                    } else {
+                      None
+                    }
+                  None => {
+                    let p = qbe_tmp(g)
+                    qbe_emit(g, p + " =l add " + iv.reg + ", " + (idx * 8).to_string())
+                    let r = qbe_load_heap_slot(g, p, fty)
+                    Some(qval(r, fty))
+                  }
+                }
               } else {
                 None
               }
@@ -11482,6 +12092,7 @@ fn qbe_try_emit_borrowed_place(g : QbeGen, e : Expr) -> Option[QbeVal] {
               match qbe_lookup_struct_info(g, sname) {
                 Some(sinfo) => {
                   let subst = make_subst(sinfo.decl.type_params, sargs)
+                  let pinfo_opt = qbe_packed_val_info(g, iv.ty)
                   let mut fi = 0
                   while fi < sinfo.field_names.length() {
                     if sinfo.field_names[fi] == fname {
@@ -11489,9 +12100,15 @@ fn qbe_try_emit_borrowed_place(g : QbeGen, e : Expr) -> Option[QbeVal] {
                         subst_ty(sinfo.field_tys[fi], subst),
                         g.cur_type_subst,
                       )
-                      let p = qbe_tmp(g)
-                      qbe_emit(g, p + " =l add " + iv.reg + ", " + (fi * 8).to_string())
-                      let r = qbe_load_heap_slot(g, p, fty)
+                      let r = match pinfo_opt {
+                        Some(pinfo) =>
+                          qbe_unpack_val_field(g, iv.reg, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                        None => {
+                          let p = qbe_tmp(g)
+                          qbe_emit(g, p + " =l add " + iv.reg + ", " + (fi * 8).to_string())
+                          qbe_load_heap_slot(g, p, fty)
+                        }
+                      }
                       return Some(qval(r, fty))
                     }
                     fi = fi + 1
@@ -11591,6 +12208,9 @@ fn qbe_try_emit_borrowed_field_chain_ext(
   let mut k = 0
   while k < fields.length() {
     let fname = fields[k]
+    if qbe_is_packed_val_ty(g, cur_ty) {
+      return None
+    }
     match cur_ty {
       TStruct(sname, sargs) =>
         match qbe_lookup_struct_info(g, sname) {
@@ -11826,10 +12446,16 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
                             subst_ty(sinfo.field_tys[fi], make_subst(sinfo.decl.type_params, sargs))
                           }
                           let obj_p = qbe_tmp(g)
-                          let fp = qbe_tmp(g)
                           qbe_emit3(g, obj_p, " =l loadl ", loc.slot)
-                          qbe_emit5(g, fp, " =l add ", obj_p, ", ", (fi * 8).to_string())
-                          let fv = qbe_load_heap_slot(g, fp, fty)
+                          let fv = match qbe_packed_val_info(g, loc.ty) {
+                            Some(pinfo) =>
+                              qbe_unpack_val_field(g, obj_p, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                            None => {
+                              let fp = qbe_tmp(g)
+                              qbe_emit5(g, fp, " =l add ", obj_p, ", ", (fi * 8).to_string())
+                              qbe_load_heap_slot(g, fp, fty)
+                            }
+                          }
                           return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
                         }
                         break
@@ -11844,10 +12470,16 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
                 if tidx >= 0 && tidx < elems.length() {
                   let fty = subst_ty(elems[tidx], g.cur_type_subst)
                   let obj_p = qbe_tmp(g)
-                  let fp = qbe_tmp(g)
                   qbe_emit3(g, obj_p, " =l loadl ", loc.slot)
-                  qbe_emit5(g, fp, " =l add ", obj_p, ", ", (tidx * 8).to_string())
-                  let fv = qbe_load_heap_slot(g, fp, fty)
+                  let fv = match qbe_packed_val_info(g, loc.ty) {
+                    Some(pinfo) =>
+                      qbe_unpack_val_field(g, obj_p, pinfo.field_offs[tidx], pinfo.field_sizes[tidx], fty)
+                    None => {
+                      let fp = qbe_tmp(g)
+                      qbe_emit5(g, fp, " =l add ", obj_p, ", ", (tidx * 8).to_string())
+                      qbe_load_heap_slot(g, fp, fty)
+                    }
+                  }
                   return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
                 }
               }
@@ -11875,10 +12507,16 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
                                 )
                               }
                               let obj_p = qbe_tmp(g)
-                              let fp = qbe_tmp(g)
                               qbe_emit3(g, obj_p, " =l loadl ", csym)
-                              qbe_emit5(g, fp, " =l add ", obj_p, ", ", (fi * 8).to_string())
-                              let fv = qbe_load_heap_slot(g, fp, fty)
+                              let fv = match qbe_packed_val_info(g, cty) {
+                                Some(pinfo) =>
+                                  qbe_unpack_val_field(g, obj_p, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                                None => {
+                                  let fp = qbe_tmp(g)
+                                  qbe_emit5(g, fp, " =l add ", obj_p, ", ", (fi * 8).to_string())
+                                  qbe_load_heap_slot(g, fp, fty)
+                                }
+                              }
                               return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
                             }
                             break
@@ -11893,10 +12531,16 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
                     if tidx >= 0 && tidx < elems.length() {
                       let fty = subst_ty(elems[tidx], g.cur_type_subst)
                       let obj_p = qbe_tmp(g)
-                      let fp = qbe_tmp(g)
                       qbe_emit3(g, obj_p, " =l loadl ", csym)
-                      qbe_emit5(g, fp, " =l add ", obj_p, ", ", (tidx * 8).to_string())
-                      let fv = qbe_load_heap_slot(g, fp, fty)
+                      let fv = match qbe_packed_val_info(g, cty) {
+                        Some(pinfo) =>
+                          qbe_unpack_val_field(g, obj_p, pinfo.field_offs[tidx], pinfo.field_sizes[tidx], fty)
+                        None => {
+                          let fp = qbe_tmp(g)
+                          qbe_emit5(g, fp, " =l add ", obj_p, ", ", (tidx * 8).to_string())
+                          qbe_load_heap_slot(g, fp, fty)
+                        }
+                      }
                       return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
                     }
                   }
@@ -11949,9 +12593,15 @@ fn qbe_emit_arg_maybe_borrow_ext_inner(
                         match qbe_try_emit_borrowed_arr_elem(g, aname, idx_expr) {
                           Some(ev) => {
                             let fty = subst_ty(sinfo.field_tys[fi], subst)
-                            let fp = qbe_tmp(g)
-                            qbe_emit(g, fp + " =l add " + ev.reg + ", " + (fi * 8).to_string())
-                            let fv = qbe_load_heap_slot(g, fp, fty)
+                            let fv = match qbe_packed_val_info(g, TStruct(sname, sargs)) {
+                              Some(pinfo) =>
+                                qbe_unpack_val_field(g, ev.reg, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                              None => {
+                                let fp = qbe_tmp(g)
+                                qbe_emit(g, fp + " =l add " + ev.reg + ", " + (fi * 8).to_string())
+                                qbe_load_heap_slot(g, fp, fty)
+                              }
+                            }
                             return QbeArgVal::{ qv: qval(fv, fty), borrowed: true }
                           }
                           None => ()
@@ -12110,12 +12760,15 @@ fn qbe_emit_field_of_arg(
   }
   let mut fty_opt : Option[Ty] = None
   let mut off = 0
-  match subst_ty(ov.ty, g.cur_type_subst) {
+  let mut field_idx = -1
+  let resolved_ov_ty = subst_ty(ov.ty, g.cur_type_subst)
+  match resolved_ov_ty {
     TTuple(elems) => {
       let idx = parse_tuple_index(fname)
       if idx >= 0 && idx < elems.length() {
         fty_opt = Some(subst_ty(elems[idx], g.cur_type_subst))
         off = idx * 8
+        field_idx = idx
       }
     }
     TStruct(sname, sargs) =>
@@ -12127,6 +12780,7 @@ fn qbe_emit_field_of_arg(
             if sinfo.field_names[i] == fname {
               fty_opt = Some(subst_ty(subst_ty(sinfo.field_tys[i], subst), g.cur_type_subst))
               off = i * 8
+              field_idx = i
               break
             }
             i = i + 1
@@ -12138,6 +12792,19 @@ fn qbe_emit_field_of_arg(
   }
   match fty_opt {
     Some(fty) => {
+      match qbe_packed_val_info(g, resolved_ov_ty) {
+        Some(pinfo) => {
+          let r = qbe_unpack_val_field(
+            g,
+            ov.reg,
+            pinfo.field_offs[field_idx],
+            pinfo.field_sizes[field_idx],
+            fty,
+          )
+          return QbeArgVal::{ qv: qval(r, fty), borrowed: base.borrowed }
+        }
+        None => ()
+      }
       let p = qbe_tmp(g)
       qbe_emit(g, p + " =l add " + ov.reg + ", " + off.to_string())
       let r = qbe_load_heap_slot(g, p, fty)
@@ -24475,6 +25142,9 @@ fn qbe_try_inline_xpkg_fn_call(
 /// all immutable primitive scalar fields, zero RC references).
 fn qbe_pure_scalar_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
   let ty = subst_ty(raw_ty, g.cur_type_subst)
+  if qbe_is_packed_val_ty(g, ty) {
+    return None
+  }
   match ty {
     TStruct(sname, sargs) =>
       match qbe_lookup_struct_info(g, sname) {
@@ -24490,7 +25160,7 @@ fn qbe_pure_scalar_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo
               return None
             }
             let fty = subst_ty(sinfo.field_tys[i], subst)
-            if !qbe_is_prim_array_elem(fty) {
+            if !qbe_is_prim_array_elem(fty) && !qbe_is_packed_val_ty(g, fty) {
               return None
             }
             i = i + 1
@@ -34602,6 +35272,9 @@ fn qbe_is_obj_flag_w(g : QbeGen, raw_t : Ty) -> String {
 /// `physical_equal` object identity) and `TDynTrait`/`TParam`/`TError` fields.
 fn qbe_flat_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
   let ty = subst_ty(raw_ty, g.cur_type_subst)
+  if qbe_is_packed_val_ty(g, ty) {
+    return None
+  }
   match ty {
     TStruct(sname, sargs) =>
       match qbe_lookup_struct_info(g, sname) {
@@ -34623,6 +35296,7 @@ fn qbe_flat_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
             let fty = subst_ty(sinfo.field_tys[i], subst)
             let is_unit_enum_scalar = qbe_is_unboxed_unit_enum(g, fty) ||
               qbe_is_packed_result_ty(g, fty) ||
+              qbe_is_packed_val_ty(g, fty) ||
               match fty {
                 TOption(inner) =>
                   qbe_is_unboxed_unit_enum(g, inner) ||
@@ -38601,16 +39275,142 @@ fn qbe_ty_no_eq_ptr_shortcut(g : QbeGen, ty : Ty) -> Bool {
 }
 
 ///|
+fn qbe_emit_packed_val_eq_into_sb(
+  g : QbeGen,
+  sb : StringBuilder,
+  pinfo : QbePackedValInfo,
+) -> Unit {
+  if !pinfo.has_float && !pinfo.has_custom_eq {
+    sb.write_string("    %ok =w ceql %a, %b\n    ret %ok\n}\n\n")
+    return
+  }
+  let n = pinfo.field_tys.length()
+  if n == 0 {
+    sb.write_string("    ret 1\n}\n\n")
+    return
+  }
+  sb.write_string("    jmp @pf_0\n")
+  let mut i = 0
+  while i < n {
+    let pfx = i.to_string()
+    let next_lbl = if i + 1 < n {
+      "@pf_" + (i + 1).to_string()
+    } else {
+      "@ret_true"
+    }
+    sb.write_string("@pf_" + pfx + "\n")
+    let sz = pinfo.field_sizes[i]
+    let off = pinfo.field_offs[i]
+    let fty = pinfo.field_tys[i]
+    if sz <= 0 {
+      sb.write_string("    jmp " + next_lbl + "\n")
+    } else {
+      let sa = if off == 0 {
+        "%a"
+      } else {
+        let t = "%psa_" + pfx
+        sb.write_string("    " + t + " =l shr %a, " + (off * 8).to_string() + "\n")
+        t
+      }
+      let sbr = if off == 0 {
+        "%b"
+      } else {
+        let t = "%psb_" + pfx
+        sb.write_string("    " + t + " =l shr %b, " + (off * 8).to_string() + "\n")
+        t
+      }
+      match fty {
+        TFloat => {
+          sb.write_string("    %paw_" + pfx + " =w copy " + sa + "\n")
+          sb.write_string("    %paf_" + pfx + " =s cast %paw_" + pfx + "\n")
+          sb.write_string("    %pbw_" + pfx + " =w copy " + sbr + "\n")
+          sb.write_string("    %pbf_" + pfx + " =s cast %pbw_" + pfx + "\n")
+          sb.write_string("    %pok_" + pfx + " =w ceqs %paf_" + pfx + ", %pbf_" + pfx + "\n")
+          sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+        }
+        TDouble => {
+          sb.write_string("    %pad_" + pfx + " =d cast " + sa + "\n")
+          sb.write_string("    %pbd_" + pfx + " =d cast " + sbr + "\n")
+          sb.write_string("    %pok_" + pfx + " =w ceqd %pad_" + pfx + ", %pbd_" + pfx + "\n")
+          sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+        }
+        _ =>
+          if qbe_type_needs_eq_fn(g, fty) {
+            let child_sym = qbe_ensure_eq_fn_resolved(g, fty)
+            let (al, bl) = if sz >= 8 {
+              (sa, sbr)
+            } else if sz == 4 {
+              sb.write_string("    %paw_" + pfx + " =w copy " + sa + "\n")
+              sb.write_string("    %pal_" + pfx + " =l extuw %paw_" + pfx + "\n")
+              sb.write_string("    %pbw_" + pfx + " =w copy " + sbr + "\n")
+              sb.write_string("    %pbl_" + pfx + " =l extuw %pbw_" + pfx + "\n")
+              ("%pal_" + pfx, "%pbl_" + pfx)
+            } else {
+              let mask = if sz == 1 {
+                "255"
+              } else if sz == 2 {
+                "65535"
+              } else if sz == 3 {
+                "16777215"
+              } else if sz == 5 {
+                "1099511627775"
+              } else if sz == 6 {
+                "281474976710655"
+              } else {
+                "72057594037927935"
+              }
+              sb.write_string("    %pal_" + pfx + " =l and " + sa + ", " + mask + "\n")
+              sb.write_string("    %pbl_" + pfx + " =l and " + sbr + ", " + mask + "\n")
+              ("%pal_" + pfx, "%pbl_" + pfx)
+            }
+            sb.write_string("    %pok_" + pfx + " =w call " + child_sym + "(l " + al + ", l " + bl + ")\n")
+            sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+          } else if sz >= 8 {
+            sb.write_string("    %pok_" + pfx + " =w ceql " + sa + ", " + sbr + "\n")
+            sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+          } else if sz == 4 {
+            sb.write_string("    %paw_" + pfx + " =w copy " + sa + "\n")
+            sb.write_string("    %pbw_" + pfx + " =w copy " + sbr + "\n")
+            sb.write_string("    %pok_" + pfx + " =w ceqw %paw_" + pfx + ", %pbw_" + pfx + "\n")
+            sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+          } else {
+            let mask = if sz == 1 {
+              "255"
+            } else if sz == 2 {
+              "65535"
+            } else if sz == 3 {
+              "16777215"
+            } else if sz == 5 {
+              "1099511627775"
+            } else if sz == 6 {
+              "281474976710655"
+            } else {
+              "72057594037927935"
+            }
+            sb.write_string("    %pal_" + pfx + " =l and " + sa + ", " + mask + "\n")
+            sb.write_string("    %pbl_" + pfx + " =l and " + sbr + ", " + mask + "\n")
+            sb.write_string("    %pok_" + pfx + " =w ceql %pal_" + pfx + ", %pbl_" + pfx + "\n")
+            sb.write_string("    jnz %pok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+          }
+      }
+    }
+    i = i + 1
+  }
+  sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
+}
+
+///|
 fn qbe_packed_opt_is_bitwise_eq(g : QbeGen, raw_inner : Ty) -> Bool {
   qbe_is_packed_opt_inner(g, raw_inner) &&
-  !qbe_is_float_ty(subst_ty(raw_inner, g.cur_type_subst))
+  !qbe_ty_may_contain_float_fast(g, raw_inner, 0) &&
+  !qbe_ty_has_custom_eq_fast(g, raw_inner, 0)
 }
 
 ///|
 fn qbe_packed_res_is_bitwise_eq(g : QbeGen, ok_ty : Ty, err_ty : Ty) -> Bool {
   qbe_is_packed_result(g, ok_ty, err_ty) &&
-  !qbe_is_float_ty(subst_ty(ok_ty, g.cur_type_subst)) &&
-  !qbe_is_float_ty(subst_ty(err_ty, g.cur_type_subst)) &&
+  !qbe_ty_may_contain_float_fast(g, ok_ty, 0) &&
+  !qbe_ty_may_contain_float_fast(g, err_ty, 0) &&
   !qbe_ty_has_custom_eq_fast(g, ok_ty, 0) &&
   !qbe_ty_has_custom_eq_fast(g, err_ty, 0)
 }
@@ -38621,14 +39421,27 @@ fn qbe_type_needs_eq_fn(g : QbeGen, ty : Ty) -> Bool {
   match rty {
     TOption(inner) => !qbe_packed_opt_is_bitwise_eq(g, inner)
     TResult(ok_ty, err_ty) => !qbe_packed_res_is_bitwise_eq(g, ok_ty, err_ty)
-    TImmArray(_) | TArray(_) | TFixedArray(_) | TTuple(_) => true
+    TImmArray(_) | TArray(_) | TFixedArray(_) => true
+    TTuple(_) =>
+      match qbe_packed_val_info(g, rty) {
+        Some(pinfo) => pinfo.has_float || pinfo.has_custom_eq
+        None => true
+      }
     TStrView | TBytes | TBytesView => true
     TStruct(sname, _) =>
       match qbe_lookup_builtin_eq_impl(g, rty) {
         Some(_) => true
         None =>
           match qbe_lookup_struct_info(g, sname) {
-            Some(si) => si.decl.derive_eq
+            Some(si) =>
+              if !si.decl.derive_eq {
+                false
+              } else {
+                match qbe_packed_val_info(g, rty) {
+                  Some(pinfo) => pinfo.has_float || pinfo.has_custom_eq
+                  None => true
+                }
+              }
             None => false
           }
       }
@@ -38923,14 +39736,27 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       if qbe_is_u8_array_elem(g, elem) {
         sb.write_string("    %ea =l add %dpa, %i\n    %eb =l add %dpb, %i\n")
         sb.write_string("    %av =w loadub %ea\n    %bv =w loadub %eb\n")
-        sb.write_string("    %ok =w ceqw %av, %bv\n    jnz %ok, @next, @ret_false\n")
+        if qbe_type_needs_eq_fn(g, elem) {
+          let child_sym = qbe_ensure_eq_fn_resolved(g, elem)
+          sb.write_string("    %al =l extuw %av\n    %bl =l extuw %bv\n")
+          sb.write_string("    %ok =w call " + child_sym + "(l %al, l %bl)\n    jnz %ok, @next, @ret_false\n")
+        } else {
+          sb.write_string("    %ok =w ceqw %av, %bv\n    jnz %ok, @next, @ret_false\n")
+        }
       } else if qbe_is_4b_array_elem(g, elem) {
         sb.write_string("    %off =l shl %i, 2\n    %ea =l add %dpa, %off\n    %eb =l add %dpb, %off\n")
         match elem {
           TFloat =>
             sb.write_string("    %av =s loads %ea\n    %bv =s loads %eb\n    %ok =w ceqs %av, %bv\n    jnz %ok, @next, @ret_false\n")
           _ =>
-            sb.write_string("    %av =w loadw %ea\n    %bv =w loadw %eb\n    %ok =w ceqw %av, %bv\n    jnz %ok, @next, @ret_false\n")
+            if qbe_type_needs_eq_fn(g, elem) {
+              let child_sym = qbe_ensure_eq_fn_resolved(g, elem)
+              sb.write_string("    %av =w loaduw %ea\n    %bv =w loaduw %eb\n")
+              sb.write_string("    %al =l extuw %av\n    %bl =l extuw %bv\n")
+              sb.write_string("    %ok =w call " + child_sym + "(l %al, l %bl)\n    jnz %ok, @next, @ret_false\n")
+            } else {
+              sb.write_string("    %av =w loadw %ea\n    %bv =w loadw %eb\n    %ok =w ceqw %av, %bv\n    jnz %ok, @next, @ret_false\n")
+            }
         }
       } else {
         match qbe_flat_pod_struct_info(g, elem) {
@@ -39017,7 +39843,8 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       let sb = StringBuilder()
       sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
       if qbe_is_packed_opt_inner(g, inner) {
-        if qbe_is_float_ty(subst_ty(inner, g.cur_type_subst)) {
+        let rinner = subst_ty(inner, g.cur_type_subst)
+        if qbe_is_float_ty(rinner) {
           sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
           sb.write_string("    jnz %an, @a_null, @a_some\n")
           sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
@@ -39026,6 +39853,17 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
           sb.write_string("    %aw =w copy %a\n    %af =s cast %aw\n")
           sb.write_string("    %bw =w copy %b\n    %bf =s cast %bw\n")
           sb.write_string("    %ok =w ceqs %af, %bf\n    ret %ok\n")
+          sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
+        } else if qbe_type_needs_eq_fn(g, rinner) {
+          let child_sym = qbe_ensure_eq_fn_resolved(g, rinner)
+          sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
+          sb.write_string("    jnz %an, @a_null, @a_some\n")
+          sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
+          sb.write_string("@a_some\n    jnz %bn, @ret_false, @both_some\n")
+          sb.write_string("@both_some\n")
+          sb.write_string("    %aw =w copy %a\n    %al =l extuw %aw\n")
+          sb.write_string("    %bw =w copy %b\n    %bl =l extuw %bw\n")
+          sb.write_string("    %ok =w call " + child_sym + "(l %al, l %bl)\n    ret %ok\n")
           sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
         } else {
           sb.write_string("    %ok =w ceql %a, %b\n    ret %ok\n}\n\n")
@@ -39115,34 +39953,26 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
             sb.write_string("    %okaw =w copy %a\n    %okaf =s cast %okaw\n")
             sb.write_string("    %okbw =w copy %b\n    %okbf =s cast %okbw\n")
             sb.write_string("    %okres =w ceqs %okaf, %okbf\n    ret %okres\n")
+          } else if qbe_type_needs_eq_fn(g, rok) {
+            let child_sym = qbe_ensure_eq_fn_resolved(g, rok)
+            sb.write_string("    %okaw =w copy %a\n    %okal =l extuw %okaw\n")
+            sb.write_string("    %okbw =w copy %b\n    %okbl =l extuw %okbw\n")
+            sb.write_string("    %okres =w call " + child_sym + "(l %okal, l %okbl)\n    ret %okres\n")
           } else {
-            match qbe_lookup_builtin_eq_impl(g, rok) {
-              Some(_) => {
-                let child_sym = qbe_ensure_eq_fn_resolved(g, rok)
-                sb.write_string("    %okaw =w copy %a\n    %okal =l extuw %okaw\n")
-                sb.write_string("    %okbw =w copy %b\n    %okbl =l extuw %okbw\n")
-                sb.write_string("    %okres =w call " + child_sym + "(l %okal, l %okbl)\n    ret %okres\n")
-              }
-              None =>
-                sb.write_string("    %okres =w ceql %a, %b\n    ret %okres\n")
-            }
+            sb.write_string("    %okres =w ceql %a, %b\n    ret %okres\n")
           }
           sb.write_string("@cmp_err\n")
           if qbe_is_float_ty(rerr) {
             sb.write_string("    %eraw =w copy %a\n    %eraf =s cast %eraw\n")
             sb.write_string("    %erbw =w copy %b\n    %erbf =s cast %erbw\n")
             sb.write_string("    %erres =w ceqs %eraf, %erbf\n    ret %erres\n")
+          } else if qbe_type_needs_eq_fn(g, rerr) {
+            let child_sym = qbe_ensure_eq_fn_resolved(g, rerr)
+            sb.write_string("    %eraw =w copy %a\n    %eral =l extuw %eraw\n")
+            sb.write_string("    %erbw =w copy %b\n    %erbl =l extuw %erbw\n")
+            sb.write_string("    %erres =w call " + child_sym + "(l %eral, l %erbl)\n    ret %erres\n")
           } else {
-            match qbe_lookup_builtin_eq_impl(g, rerr) {
-              Some(_) => {
-                let child_sym = qbe_ensure_eq_fn_resolved(g, rerr)
-                sb.write_string("    %eraw =w copy %a\n    %eral =l extuw %eraw\n")
-                sb.write_string("    %erbw =w copy %b\n    %erbl =l extuw %erbw\n")
-                sb.write_string("    %erres =w call " + child_sym + "(l %eral, l %erbl)\n    ret %erres\n")
-              }
-              None =>
-                sb.write_string("    %erres =w ceql %a, %b\n    ret %erres\n")
-            }
+            sb.write_string("    %erres =w ceql %a, %b\n    ret %erres\n")
           }
           sb.write_string("@ret_false\n    ret 0\n}\n\n")
         }
@@ -39166,6 +39996,14 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
     TTuple(elems) => {
       let sb = StringBuilder()
       sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
+      match qbe_packed_val_info(g, rty) {
+        Some(pinfo) => {
+          qbe_emit_packed_val_eq_into_sb(g, sb, pinfo)
+          g.extra_fns.push(sb.to_string())
+          return fn_sym
+        }
+        None => ()
+      }
       if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
         sb.write_string("    %same =w ceql %a, %b\n    jnz %same, @ret_true, @t_0\n")
       } else {
@@ -39202,36 +40040,46 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
           fn_sym
         }
         None =>
-          match qbe_lookup_struct_info(g, sname) {
-            Some(sinfo) => {
-              let subst = make_subst(sinfo.decl.type_params, sargs)
+          match qbe_packed_val_info(g, rty) {
+            Some(pinfo) => {
               let sb = StringBuilder()
               sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
-              if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
-                sb.write_string("    %same =w ceql %a, %b\n    jnz %same, @ret_true, @f_0\n")
-              } else {
-                sb.write_string("    jmp @f_0\n")
-              }
-              let mut fi = 0
-              while fi < sinfo.field_tys.length() {
-                let fty = subst_ty(sinfo.field_tys[fi], subst)
-                let next_lbl = if fi + 1 < sinfo.field_tys.length() {
-                  "@f_" + (fi + 1).to_string()
-                } else {
-                  "@ret_true"
-                }
-                sb.write_string("@f_" + fi.to_string() + "\n")
-                qbe_emit_eq_field_cmp(g, sb, fty, fi * 8, "s" + fi.to_string(), next_lbl)
-                fi = fi + 1
-              }
-              if sinfo.field_tys.length() == 0 {
-                sb.write_string("@f_0\n    jmp @ret_true\n")
-              }
-              sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
+              qbe_emit_packed_val_eq_into_sb(g, sb, pinfo)
               g.extra_fns.push(sb.to_string())
               fn_sym
             }
-            None => fn_sym
+            None =>
+              match qbe_lookup_struct_info(g, sname) {
+                Some(sinfo) => {
+                  let subst = make_subst(sinfo.decl.type_params, sargs)
+                  let sb = StringBuilder()
+                  sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
+                  if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
+                    sb.write_string("    %same =w ceql %a, %b\n    jnz %same, @ret_true, @f_0\n")
+                  } else {
+                    sb.write_string("    jmp @f_0\n")
+                  }
+                  let mut fi = 0
+                  while fi < sinfo.field_tys.length() {
+                    let fty = subst_ty(sinfo.field_tys[fi], subst)
+                    let next_lbl = if fi + 1 < sinfo.field_tys.length() {
+                      "@f_" + (fi + 1).to_string()
+                    } else {
+                      "@ret_true"
+                    }
+                    sb.write_string("@f_" + fi.to_string() + "\n")
+                    qbe_emit_eq_field_cmp(g, sb, fty, fi * 8, "s" + fi.to_string(), next_lbl)
+                    fi = fi + 1
+                  }
+                  if sinfo.field_tys.length() == 0 {
+                    sb.write_string("@f_0\n    jmp @ret_true\n")
+                  }
+                  sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
+                  g.extra_fns.push(sb.to_string())
+                  fn_sym
+                }
+                None => fn_sym
+              }
           }
       }
     TEnum(ename, eargs) =>
@@ -45709,7 +46557,7 @@ fn qbe_emit_method_call_dispatch(
         let vl = qbe_as_l(g, vv)
         let is_u8 = qbe_is_u8_array_elem(g, elem)
         let is_4b = qbe_is_4b_array_elem(g, elem)
-        let is_prim = qbe_is_prim_array_elem(elem)
+        let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
         let flat_stride = qbe_flat_pod_stride(g, elem)
         let alen = qbe_tmp(g)
         let dp_p = qbe_tmp(g)
@@ -45869,7 +46717,7 @@ fn qbe_emit_method_call_dispatch(
         }
         let is_u8 = qbe_is_u8_array_elem(g, elem)
         let is_4b = qbe_is_4b_array_elem(g, elem)
-        let is_prim = qbe_is_prim_array_elem(elem)
+        let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
         let flat_stride = qbe_flat_pod_stride(g, elem)
         let sdp_p = qbe_tmp(g)
         let sdp = qbe_tmp(g)
@@ -46418,7 +47266,7 @@ fn qbe_emit_method_call_dispatch(
         )
         let vv = va.qv
         let vl = qbe_as_l(g, vv)
-        let is_prim = qbe_is_prim_array_elem(elem)
+        let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
         let is_owned_obj = !is_prim && qbe_is_obj_ty(g, elem) && !va.borrowed
         let push_aname2 = match obj_expr {
           EIdent(aname, _) => aname
@@ -47756,13 +48604,20 @@ fn qbe_emit_pat_test(
       }
     }
     PTuple(subs, _) =>
-      match scrut_ty {
+      match subst_ty(scrut_ty, g.cur_type_subst) {
         TTuple(elems) => {
+          let pinfo_opt = qbe_packed_val_info(g, scrut_ty)
           let mut i = 0
           while i < subs.length() && i < elems.length() {
-            let p = qbe_tmp(g)
-            qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
-            let fv = qbe_load_heap_slot(g, p, elems[i])
+            let fv = match pinfo_opt {
+              Some(pinfo) =>
+                qbe_unpack_val_field(g, vreg, pinfo.field_offs[i], pinfo.field_sizes[i], elems[i])
+              None => {
+                let p = qbe_tmp(g)
+                qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
+                qbe_load_heap_slot(g, p, elems[i])
+              }
+            }
             qbe_emit_pat_test(g, subs[i], fv, elems[i], fail_lbl)
             i = i + 1
           }
@@ -48240,13 +49095,20 @@ fn qbe_emit_pat_bind_borrowed(
       }
     }
     PTuple(subs, _) =>
-      match scrut_ty {
+      match subst_ty(scrut_ty, g.cur_type_subst) {
         TTuple(elems) => {
+          let pinfo_opt = qbe_packed_val_info(g, scrut_ty)
           let mut i = 0
           while i < subs.length() && i < elems.length() {
-            let p = qbe_tmp(g)
-            qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
-            let fv = qbe_load_heap_slot(g, p, elems[i])
+            let fv = match pinfo_opt {
+              Some(pinfo) =>
+                qbe_unpack_val_field(g, vreg, pinfo.field_offs[i], pinfo.field_sizes[i], elems[i])
+              None => {
+                let p = qbe_tmp(g)
+                qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
+                qbe_load_heap_slot(g, p, elems[i])
+              }
+            }
             qbe_emit_pat_bind_borrowed(g, subs[i], fv, elems[i], owner_slot, owner_name)
             i = i + 1
           }
@@ -48359,13 +49221,20 @@ fn qbe_emit_pat_bind(
       qbe_store_local_slot(g, vreg, loc.slot, scrut_ty)
     }
     PTuple(subs, _) =>
-      match scrut_ty {
+      match subst_ty(scrut_ty, g.cur_type_subst) {
         TTuple(elems) => {
+          let pinfo_opt = qbe_packed_val_info(g, scrut_ty)
           let mut i = 0
           while i < subs.length() && i < elems.length() {
-            let p = qbe_tmp(g)
-            qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
-            let fv = qbe_load_heap_slot(g, p, elems[i])
+            let fv = match pinfo_opt {
+              Some(pinfo) =>
+                qbe_unpack_val_field(g, vreg, pinfo.field_offs[i], pinfo.field_sizes[i], elems[i])
+              None => {
+                let p = qbe_tmp(g)
+                qbe_emit(g, p + " =l add " + vreg + ", " + (i * 8).to_string())
+                qbe_load_heap_slot(g, p, elems[i])
+              }
+            }
             qbe_emit_pat_bind(g, subs[i], fv, elems[i], allow_borrow, arm_body)
             i = i + 1
           }
@@ -54494,7 +55363,7 @@ fn qbe_const_composite_array_table(
   resolved_elem : Ty,
 ) -> Option[QbeVal] {
   let n_elems = elems.length()
-  if n_elems < 8 {
+  if n_elems < 8 || qbe_is_packed_val_ty(g, resolved_elem) {
     return None
   }
   match resolved_elem {
@@ -54736,7 +55605,7 @@ fn qbe_const_literal_table(g : QbeGen, elems : Array[Expr], ty : Ty, elem_ty : T
     None => ()
   }
   let n_elems = elems.length()
-  if n_elems < 8 {
+  if n_elems < 8 || qbe_is_packed_val_ty(g, resolved_elem) {
     return None
   }
   let mut align_str = ""
@@ -57325,7 +58194,7 @@ fn qbe_emit_expr_inner(
                   qbe_emit_flat_copy_slots_rc(g, ep, init_l, sinfo, elem, true, false, "")
                 }
                 None => {
-                  if !qbe_is_prim_array_elem(elem) {
+                  if !qbe_is_prim_array_elem(elem) && !qbe_is_packed_val_ty(g, elem) {
                     qbe_rc_inc(g, init_l, elem)
                   }
                   let off = qbe_tmp(g)
@@ -57797,14 +58666,20 @@ fn qbe_emit_expr_inner(
           _ => ov = qbe_emit_expr(g, obj, None)
         }
       }
-      match ov.ty {
+      match subst_ty(ov.ty, g.cur_type_subst) {
         TTuple(elems) => {
           let idx = parse_tuple_index(field_name)
           if idx >= 0 && idx < elems.length() {
             let fty = elems[idx]
-            let p = qbe_tmp(g)
-            qbe_emit(g, p + " =l add " + ov.reg + ", " + (idx * 8).to_string())
-            let r = qbe_load_heap_slot(g, p, fty)
+            let r = match qbe_packed_val_info(g, ov.ty) {
+              Some(pinfo) =>
+                qbe_unpack_val_field(g, ov.reg, pinfo.field_offs[idx], pinfo.field_sizes[idx], fty)
+              None => {
+                let p = qbe_tmp(g)
+                qbe_emit(g, p + " =l add " + ov.reg + ", " + (idx * 8).to_string())
+                qbe_load_heap_slot(g, p, fty)
+              }
+            }
             qbe_rc_inc(g, r, fty)
             if !borrowed {
               qbe_rc_dec(g, ov.reg, ov.ty)
@@ -57821,13 +58696,20 @@ fn qbe_emit_expr_inner(
           match qbe_lookup_struct_info(g, sname) {
             Some(sinfo) => {
               let subst = make_subst(sinfo.decl.type_params, sargs)
+              let pinfo_opt = qbe_packed_val_info(g, ov.ty)
               let mut i = 0
               while i < sinfo.field_names.length() {
                 if sinfo.field_names[i] == field_name {
                   let fty = subst_ty(sinfo.field_tys[i], subst)
-                  let p = qbe_tmp(g)
-                  qbe_emit(g, p + " =l add " + ov.reg + ", " + (i * 8).to_string())
-                  let r = qbe_load_heap_slot(g, p, fty)
+                  let r = match pinfo_opt {
+                    Some(pinfo) =>
+                      qbe_unpack_val_field(g, ov.reg, pinfo.field_offs[i], pinfo.field_sizes[i], fty)
+                    None => {
+                      let p = qbe_tmp(g)
+                      qbe_emit(g, p + " =l add " + ov.reg + ", " + (i * 8).to_string())
+                      qbe_load_heap_slot(g, p, fty)
+                    }
+                  }
                   qbe_rc_inc(g, r, fty)
                   if !borrowed {
                     qbe_rc_dec(g, ov.reg, ov.ty)
@@ -58286,7 +59168,8 @@ fn qbe_emit_expr_inner(
                 (reuse_from_local || reuse_from_temp) &&
                 n_fields > 0 &&
                 fields.length() > 0 &&
-                sinfo.decl.type_params.length() == 0 {
+                sinfo.decl.type_params.length() == 0 &&
+                !qbe_is_packed_val_ty(g, bv.ty) {
                 let ty_match = match subst_ty(bv.ty, g.cur_type_subst) {
                   TStruct(bn, _) => bn == resolved_name
                   _ => false
@@ -58363,9 +59246,21 @@ fn qbe_emit_expr_inner(
                       subst_ty(sinfo.field_tys[bi], subst),
                       g.cur_type_subst,
                     )
-                    let bp = qbe_tmp(g)
-                    qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
-                    let loaded = qbe_load_heap_slot(g, bp, concrete_ty)
+                    let loaded = match qbe_packed_val_info(g, bv.ty) {
+                      Some(base_pinfo) =>
+                        qbe_unpack_val_field(
+                          g,
+                          bv.reg,
+                          base_pinfo.field_offs[bi],
+                          base_pinfo.field_sizes[bi],
+                          concrete_ty,
+                        )
+                      None => {
+                        let bp = qbe_tmp(g)
+                        qbe_emit(g, bp + " =l add " + bv.reg + ", " + (bi * 8).to_string())
+                        qbe_load_heap_slot(g, bp, concrete_ty)
+                      }
+                    }
                     slot_vals[bi] = loaded
                     slot_tys[bi] = concrete_ty
                     if !g.target_wasm &&
@@ -58412,7 +59307,9 @@ fn qbe_emit_expr_inner(
           let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
           let mut pf_obj = ""
           let mut pf_drop = QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
-          if spread_opt is None && qbe_struct_lit_parent_first(g, sinfo, fields) {
+          if spread_opt is None &&
+            !(sinfo.decl.is_val && n_fields <= 8) &&
+            qbe_struct_lit_parent_first(g, sinfo, fields) {
             let pf_over : Array[Bool] = Array::make(n_fields, false)
             fi = 0
             while fi < fields.length() {
@@ -58738,6 +59635,30 @@ fn qbe_emit_expr_inner(
               None => ()
             }
           }
+          let targs_early : Array[Ty] = []
+          let mut ti_e = 0
+          while ti_e < sinfo.decl.type_params.length() {
+            match subst.get(sinfo.decl.type_params[ti_e]) {
+              Some(t) => targs_early.push(t)
+              None => targs_early.push(TError)
+            }
+            ti_e = ti_e + 1
+          }
+          let struct_ty_early = TStruct(resolved_name, targs_early)
+          match qbe_packed_val_info(g, struct_ty_early) {
+            Some(pinfo) => {
+              let pvals : Array[String] = []
+              let mut pk = 0
+              while pk < n_fields {
+                let store_ty = pinfo.field_tys[pk]
+                pvals.push(qbe_coerce_val(g, qval(slot_vals[pk], slot_tys[pk]), store_ty))
+                pk = pk + 1
+              }
+              let packed = qbe_pack_val_fields(g, pinfo, pvals)
+              return qval(packed, struct_ty_early)
+            }
+            None => ()
+          }
           let obj = if pf_obj != "" { pf_obj } else { qbe_tmp(g) }
           if g.target_wasm &&
             (n_fields == 2 || n_fields == 3 || n_fields == 4) &&
@@ -58865,6 +59786,14 @@ fn qbe_emit_expr_inner(
       qbe_release_guards(g, tup_guards)
       if g.block_term {
         return qval("0", TUnit)
+      }
+      let tup_ty = TTuple(tys)
+      match qbe_packed_val_info(g, tup_ty) {
+        Some(pinfo) => {
+          let packed = qbe_pack_val_fields(g, pinfo, vals)
+          return qval(packed, tup_ty)
+        }
+        None => ()
       }
       let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
       let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
@@ -59369,13 +60298,25 @@ fn qbe_emit_expr_inner(
                                                 subst,
                                               )
                                               let obj_p = qbe_tmp(g)
-                                              let fp = qbe_tmp(g)
                                               qbe_emit(g, obj_p + " =l loadl " + loc.slot)
-                                              qbe_emit(
-                                                g,
-                                                fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
-                                              )
-                                              let fv = qbe_load_heap_slot(g, fp, fty)
+                                              let fv = match qbe_packed_val_info(g, loc.ty) {
+                                                Some(pinfo) =>
+                                                  qbe_unpack_val_field(
+                                                    g,
+                                                    obj_p,
+                                                    pinfo.field_offs[found_immut],
+                                                    pinfo.field_sizes[found_immut],
+                                                    fty,
+                                                  )
+                                                None => {
+                                                  let fp = qbe_tmp(g)
+                                                  qbe_emit(
+                                                    g,
+                                                    fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
+                                                  )
+                                                  qbe_load_heap_slot(g, fp, fty)
+                                                }
+                                              }
                                               ev = qval(fv, fty)
                                               e_borrowed = true
                                               e_owner_slot = os
@@ -59749,13 +60690,25 @@ fn qbe_emit_expr_inner(
                                         subst,
                                       )
                                       let obj_p = qbe_tmp(g)
-                                      let fp = qbe_tmp(g)
                                       qbe_emit(g, obj_p + " =l loadl " + loc.slot)
-                                      qbe_emit(
-                                        g,
-                                        fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
-                                      )
-                                      let fv = qbe_load_heap_slot(g, fp, fty)
+                                      let fv = match qbe_packed_val_info(g, loc.ty) {
+                                        Some(pinfo) =>
+                                          qbe_unpack_val_field(
+                                            g,
+                                            obj_p,
+                                            pinfo.field_offs[found_immut],
+                                            pinfo.field_sizes[found_immut],
+                                            fty,
+                                          )
+                                        None => {
+                                          let fp = qbe_tmp(g)
+                                          qbe_emit(
+                                            g,
+                                            fp + " =l add " + obj_p + ", " + (found_immut * 8).to_string(),
+                                          )
+                                          qbe_load_heap_slot(g, fp, fty)
+                                        }
+                                      }
                                       sv = qval(fv, fty)
                                       scrut_borrowed = true
                                       scrut_owner_slot = os
@@ -63968,14 +64921,11 @@ fn qbe_try_emit_while_bce_versioned(
         _ => false
       }
       let ptr_u4_is_f32 = qbe_is_f32_array_elem(g, ptr_u4_elem)
-      let ptr_u4_is_char = match subst_ty(ptr_u4_elem, g.cur_type_subst) {
-        TChar => true
-        _ => false
-      }
+      let ptr_u4_is_l_4b = qbe_abi_ty(subst_ty(ptr_u4_elem, g.cur_type_subst)) == "l"
       let store_val = if ptr_u4_stride == 1 || ptr_u4_is_f32 || ptr_u4_is_dbl {
         coerced_rhs
       } else if ptr_u4_stride == 4 {
-        if ptr_u4_is_char && qbe_is_temp_reg(coerced_rhs) {
+        if ptr_u4_is_l_4b && qbe_is_temp_reg(coerced_rhs) {
           let cw = qbe_tmp(g)
           qbe_emit(g, cw + " =w copy " + coerced_rhs)
           cw
@@ -69103,7 +70053,7 @@ fn qbe_emit_stmt_inner(
             }
             match probe_ty_opt {
               Some(pt) =>
-                match qbe_sret_tuple_elems(pt) {
+                match qbe_sret_tuple_elems(g, pt) {
                   Some(elem_tys) =>
                     if elem_tys.length() == names.length() {
                       let sb = qbe_alloc_raw_stack_buf(g, elem_tys.length() * 8)
@@ -69182,16 +70132,23 @@ fn qbe_emit_stmt_inner(
         Some(a) => a
         None => iv.ty
       }
-      match tup_ty {
+      match subst_ty(tup_ty, g.cur_type_subst) {
         TTuple(elem_tys) => {
+          let pinfo_opt = qbe_packed_val_info(g, tup_ty)
           let mut i = 0
           while i < names.length() && i < elem_tys.length() {
             let bname = names[i]
             if bname != "_" {
               let ety = elem_tys[i]
-              let p = qbe_tmp(g)
-              qbe_emit(g, p + " =l add " + iv.reg + ", " + (i * 8).to_string())
-              let ev = qbe_load_heap_slot(g, p, ety)
+              let ev = match pinfo_opt {
+                Some(pinfo) =>
+                  qbe_unpack_val_field(g, iv.reg, pinfo.field_offs[i], pinfo.field_sizes[i], ety)
+                None => {
+                  let p = qbe_tmp(g)
+                  qbe_emit(g, p + " =l add " + iv.reg + ", " + (i * 8).to_string())
+                  qbe_load_heap_slot(g, p, ety)
+                }
+              }
               qbe_rc_inc(g, ev, ety)
               let loc = qbe_define_local(g, bname, ety, true)
               qbe_store_local_slot(g, ev, loc.slot, ety)
@@ -69450,6 +70407,7 @@ fn qbe_emit_stmt_inner(
                         arr_local_name = lname
                         borrowed = true
                         if (qbe_is_prim_array_elem(elem) ||
+                            qbe_is_packed_val_ty(g, elem) ||
                             (qbe_flat_pod_stride(g, elem) > 0 && qbe_flat_struct_obj_mask(g, elem) == 0)) &&
                           g.hoisted_arr_len.contains(lname) &&
                           g.hoisted_arr_dp.contains(lname) {
@@ -69484,6 +70442,7 @@ fn qbe_emit_stmt_inner(
                     match hv.ty {
                       TArray(elem) | TFixedArray(elem) | TImmArray(elem) =>
                         if (qbe_is_prim_array_elem(elem) ||
+                            qbe_is_packed_val_ty(g, elem) ||
                             (qbe_flat_pod_stride(g, elem) > 0 && qbe_flat_struct_obj_mask(g, elem) == 0)) &&
                           g.hoisted_arr_len.contains(fkey) &&
                           g.hoisted_arr_dp.contains(fkey) {
@@ -69895,7 +70854,7 @@ fn qbe_emit_stmt_inner(
                   }
                 }
                 None =>
-                  if qbe_is_prim_array_elem(elem) {
+                  if qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem) {
                 let idx_key = if borrowed &&
                   arr_local_name != "" &&
                   qbe_loop_has_no_calls_expr(g, rhs) &&
@@ -70221,7 +71180,7 @@ fn qbe_emit_stmt_inner(
                           TArray(elem) | TFixedArray(elem) | TImmArray(elem) => {
                             arr_local_name = lname
                             borrowed = true
-                            if qbe_is_prim_array_elem(elem) &&
+                            if (qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)) &&
                               g.hoisted_arr_len.contains(lname) &&
                               g.hoisted_arr_dp.contains(lname) {
                               ov = qval("0", loc.ty)
@@ -70427,7 +71386,8 @@ fn qbe_emit_stmt_inner(
               }
               if qbe_is_u8_array_elem(g, elem) ||
                 qbe_is_4b_array_elem(g, elem) ||
-                qbe_is_prim_array_elem(elem) {
+                qbe_is_prim_array_elem(elem) ||
+                qbe_is_packed_val_ty(g, elem) {
                 qbe_store_arr_elem(g, new_v, store_ep, elem)
               } else {
                 let vl = qbe_as_l(g, qval(new_v, elem))
@@ -71096,12 +72056,18 @@ fn qbe_emit_stmt_inner(
                                   pr
                                 }
                               }
-                              let fp = qbe_tmp(g)
-                              qbe_emit(
-                                g,
-                                fp + " =l add " + ptr_reg + ", " + (fi * 8).to_string(),
-                              )
-                              let fv = qbe_load_heap_slot(g, fp, fty)
+                              let fv = match qbe_packed_val_info(g, loc.ty) {
+                                Some(pinfo) =>
+                                  qbe_unpack_val_field(g, ptr_reg, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                                None => {
+                                  let fp = qbe_tmp(g)
+                                  qbe_emit(
+                                    g,
+                                    fp + " =l add " + ptr_reg + ", " + (fi * 8).to_string(),
+                                  )
+                                  qbe_load_heap_slot(g, fp, fty)
+                                }
+                              }
                               g.hoisted_fields.set(fkey, qval(fv, fty))
                               newly_hoisted_fields.push(fkey)
                               match fty {
@@ -71440,6 +72406,7 @@ fn qbe_emit_stmt_inner(
                     TArray(raw_elem) => {
                       let elem = subst_ty(raw_elem, g.cur_type_subst)
                       let ok_elem = qbe_is_prim_array_elem(elem) ||
+                        qbe_is_packed_val_ty(g, elem) ||
                         (qbe_flat_pod_stride(g, elem) > 0 && qbe_flat_struct_obj_mask(g, elem) == 0)
                       if ok_elem {
                         let arr_p = qbe_tmp(g)
@@ -73812,17 +74779,29 @@ fn qbe_emit_tco_return(
                               subst,
                             )
                             let obj_p = qbe_tmp(g)
-                            let fp = qbe_tmp(g)
                             qbe_emit(g, obj_p + " =l loadl " + loc.slot)
-                            qbe_emit(
-                              g,
-                              fp +
-                              " =l add " +
-                              obj_p +
-                              ", " +
-                              (found_immut * 8).to_string(),
-                            )
-                            let fv = qbe_load_heap_slot(g, fp, fty)
+                            let fv = match qbe_packed_val_info(g, loc.ty) {
+                              Some(pinfo) =>
+                                qbe_unpack_val_field(
+                                  g,
+                                  obj_p,
+                                  pinfo.field_offs[found_immut],
+                                  pinfo.field_sizes[found_immut],
+                                  fty,
+                                )
+                              None => {
+                                let fp = qbe_tmp(g)
+                                qbe_emit(
+                                  g,
+                                  fp +
+                                  " =l add " +
+                                  obj_p +
+                                  ", " +
+                                  (found_immut * 8).to_string(),
+                                )
+                                qbe_load_heap_slot(g, fp, fty)
+                              }
+                            }
                             sv = qval(fv, fty)
                             scrut_borrowed = true
                             scrut_tco_borrowed = str_arr_contains(
@@ -76034,7 +77013,7 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
       }
       let mut dst_buf = ""
       let mut box_res : Option[(Ty, Ty)] = None
-      match qbe_sret_tuple_elems(w.ret_ty) {
+      match qbe_sret_tuple_elems(g, w.ret_ty) {
         Some(elems) => dst_buf = qbe_alloc_sret_tuple_box(g, elems)
         None =>
           match qbe_sret_result_tys(g, w.ret_ty) {
@@ -79833,7 +80812,9 @@ fn qbe_emit_index_on(
             qbe_load_arr_elem(g, ep, elem)
           }
           if field != "" {
-            match subst_ty(elem, g.cur_type_subst) {
+            let resolved_elem = subst_ty(elem, g.cur_type_subst)
+            let pinfo_opt = qbe_packed_val_info(g, resolved_elem)
+            match resolved_elem {
               TStruct(sname, sargs) =>
                 match qbe_lookup_struct_info(g, sname) {
                   Some(sinfo) => {
@@ -79845,9 +80826,15 @@ fn qbe_emit_index_on(
                           subst_ty(sinfo.field_tys[fi], subst),
                           g.cur_type_subst,
                         )
-                        let fp = qbe_tmp(g)
-                        qbe_emit(g, fp + " =l add " + r + ", " + (fi * 8).to_string())
-                        let fv = qbe_load_heap_slot(g, fp, fty)
+                        let fv = match pinfo_opt {
+                          Some(pinfo) =>
+                            qbe_unpack_val_field(g, r, pinfo.field_offs[fi], pinfo.field_sizes[fi], fty)
+                          None => {
+                            let fp = qbe_tmp(g)
+                            qbe_emit(g, fp + " =l add " + r + ", " + (fi * 8).to_string())
+                            qbe_load_heap_slot(g, fp, fty)
+                          }
+                        }
                         if lend {
                           res_borrowed = true
                         } else {
@@ -79868,9 +80855,15 @@ fn qbe_emit_index_on(
                 let tidx = parse_tuple_index(field)
                 if tidx >= 0 && tidx < elems.length() {
                   let fty = subst_ty(elems[tidx], g.cur_type_subst)
-                  let fp = qbe_tmp(g)
-                  qbe_emit(g, fp + " =l add " + r + ", " + (tidx * 8).to_string())
-                  let fv = qbe_load_heap_slot(g, fp, fty)
+                  let fv = match pinfo_opt {
+                    Some(pinfo) =>
+                      qbe_unpack_val_field(g, r, pinfo.field_offs[tidx], pinfo.field_sizes[tidx], fty)
+                    None => {
+                      let fp = qbe_tmp(g)
+                      qbe_emit(g, fp + " =l add " + r + ", " + (tidx * 8).to_string())
+                      qbe_load_heap_slot(g, fp, fty)
+                    }
+                  }
                   if lend {
                     res_borrowed = true
                   } else {

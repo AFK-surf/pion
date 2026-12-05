@@ -108,8 +108,8 @@ def check_tuple(fns, label, release):
         if not re.search(r'=l alloc(?:4|8) \d+$', fn, re.M):
             fail(f'{label}: {name} has no private stack tuple slot/buffer\n{fn}')
     fn_esc = need(fns, label, 'escape')
-    if not any(c.startswith('$pion_alloc') for c in calls(fn_esc)):
-        fail(f'{label}: escape lost its heap tuple box\n{fn_esc}')
+    if any(c.startswith('$pion_alloc') for c in calls(fn_esc)):
+        fail(f'{label}: <=8B pure-scalar tuple escape unexpectedly calls pion_alloc\n{fn_esc}')
     fn_named = need(fns, label, 'use_named')
     cs_named = calls(fn_named)
     if any(c.startswith('$pion_alloc') or c == '$pion_fn_named' for c in cs_named):

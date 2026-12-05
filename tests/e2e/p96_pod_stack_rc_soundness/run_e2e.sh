@@ -196,8 +196,8 @@ pub struct PlainTwo {
 }
 
 pub val struct Two {
-  pub a : Int
-  pub b : Int
+  pub a : Int64
+  pub b : Int64
 }
 
 pub fn collect_one_push() -> Array[One] {
@@ -264,11 +264,11 @@ pub fn collect_two_flat() -> Int {
   let xs : Array[Two] = []
   let mut i = 0
   while i < 4 {
-    let p = Two::{ a: i, b: i * 10 }
+    let p = Two::{ a: i.to_int64(), b: (i * 10).to_int64() }
     xs.push(p)
     i += 1
   }
-  xs[0].a + xs[1].a + xs[2].b + xs[3].b
+  (xs[0].a + xs[1].a + xs[2].b + xs[3].b).to_int()
 }
 
 // Case 4: Top-level read-only `save(p)` shadowed by a local closure declared AFTER `let p = ...`.
@@ -277,17 +277,17 @@ struct PairHolder {
 }
 
 fn save(p : Two) -> Int {
-  p.a + p.b
+  (p.a + p.b).to_int()
 }
 
 pub fn shadow_save_into(h : PairHolder, k : Int) -> Unit {
-  let p = Two::{ a: k, b: k * 10 }
+  let p = Two::{ a: k.to_int64(), b: (k * 10).to_int64() }
   let save = fn(x : Two) -> Unit { h.item = Some(x) }
   save(p)
 }
 
 pub fn shadow_save_is_into(h : PairHolder, k : Int) -> Unit {
-  let p = Two::{ a: k + 1, b: k * 100 }
+  let p = Two::{ a: (k + 1).to_int64(), b: (k * 100).to_int64() }
   let cb : Option[(Two) -> Unit] = Some(fn(x : Two) -> Unit { h.item = Some(x) })
   if cb is Some(save) {
     save(p)
@@ -335,14 +335,14 @@ pub fn main(world : World) -> Int {
   shadow_save_is_into(h2, 8)
   let _ = clobber_stack(12345)
   let s1 = match h1.item {
-    Some(v) => v.a * 1000 + v.b
+    Some(v) => (v.a * 1000L + v.b).to_int()
     None => -1
   }
   let s2 = match h2.item {
-    Some(v) => v.a * 1000 + v.b
+    Some(v) => (v.a * 1000L + v.b).to_int()
     None => -1
   }
-  let _ = save(Two::{ a: 1, b: 2 })
+  let _ = save(Two::{ a: 1L, b: 2L })
   io_println(
     world,
     "p96=" +
