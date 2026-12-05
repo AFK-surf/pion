@@ -358,7 +358,7 @@ static PION_SIZE_SHARED uint32_t pion_med_cls_for(size_t total) {
 typedef struct PionSlabTLS {
     void *local_free[PION_SLAB_CLASSES];
     void *remote_head[PION_SLAB_CLASSES];
-    void *remote_tail[PION_SLAB_CLASSES];
+    void *pending_lists[PION_SLAB_CLASSES];
     uint32_t remote_count[PION_SLAB_CLASSES];
     void *med_free[PION_MED_CLASSES];
     uint8_t med_count[PION_MED_CLASSES];
@@ -462,7 +462,9 @@ static struct {
 #endif
 };
 
-/* Strict-aliasing-safe intrusive freelist link (lives at offset 0 of free slot) */
+/* Strict-aliasing-safe intrusive freelist links in free slots (>= 32 B):
+ * offset 0 chains slots inside a list; offset sizeof(void*) chains list heads
+ * in g_slab_remote / pending_lists so handoff is O(1) without finding tails. */
 static inline void *pion_slab_get_next(void *slot) {
     void *next;
     memcpy(&next, slot, sizeof(next));
@@ -471,6 +473,16 @@ static inline void *pion_slab_get_next(void *slot) {
 
 static inline void pion_slab_set_next(void *slot, void *next) {
     memcpy(slot, &next, sizeof(next));
+}
+
+static inline void *pion_slab_get_list_next(void *head) {
+    void *next;
+    memcpy(&next, (char *)head + sizeof(void *), sizeof(next));
+    return next;
+}
+
+static inline void pion_slab_set_list_next(void *head, void *next) {
+    memcpy((char *)head + sizeof(void *), &next, sizeof(next));
 }
 
 #ifdef PION_SLAB_VM
@@ -525,86 +537,44 @@ static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
 }
 
 /* Staging touches only slots exclusively owned by the calling free lists.
- * The lock serializes all access to these temporary page lists. */
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage(void *slot) {
-    while (slot) {
-        uintptr_t addr = (uintptr_t)slot;
-        PionSlabPage *page = (void *)(addr & ~(uintptr_t)(PION_SLAB_CHUNK_BYTES - 1u));
-        void *first = slot, *last;
-        uint16_t count = page->free_seen;
-        do {
-            last = slot;
-            slot = pion_slab_get_next(slot);
-            ++count;
-        } while (((uintptr_t)slot ^ addr) < PION_SLAB_CHUNK_BYTES);
-        pion_slab_set_next(last, page->head);
-        if (!page->head) page->tail = last;
-        page->head = first;
-        page->free_seen = count;
+ * The lock serializes all access to these temporary page lists.
+ * When chain != 0, slot is a list-of-lists linked via list_next (offset sizeof(void*)). */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage(void *lists, int chain) {
+    while (lists) {
+        void *next_list = chain ? pion_slab_get_list_next(lists) : NULL;
+        void *slot = lists;
+        while (slot) {
+            uintptr_t addr = (uintptr_t)slot;
+            PionSlabPage *page = (void *)(addr & ~(uintptr_t)(PION_SLAB_CHUNK_BYTES - 1u));
+            void *first = slot, *last;
+            uint16_t count = page->free_seen;
+            do {
+                last = slot;
+                slot = pion_slab_get_next(slot);
+                ++count;
+            } while (((uintptr_t)slot ^ addr) < PION_SLAB_CHUNK_BYTES);
+            pion_slab_set_next(last, page->head);
+            if (!page->head) page->tail = last;
+            page->head = first;
+            page->free_seen = count;
+        }
+        lists = next_list;
     }
 }
 
 #endif
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_trim(PionSlabTLS *s, int exiting) {
-#ifdef PION_SLAB_VM
-    slab_pages_lock();
-    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
-        pion_slab_stage(s->local_free[cls]);
-        s->local_free[cls] = NULL;
-        pion_slab_stage(s->remote_head[cls]);
-        s->remote_head[cls] = NULL;
-        s->remote_count[cls] = 0;
-        pion_slab_stage(atomic_exchange_explicit(&g_slab_remote[cls], NULL, memory_order_acquire));
-        /* Only the owner may retire a partial page. Once detached, its
-         * issued slots are all that any thread needs to account for. */
-        PionSlabPage *page = s->bump[cls];
-        if (page && (exiting || page->free_seen == page->issued)) {
-            page->capacity = page->issued;
-            s->bump[cls] = NULL;
-        }
-    }
-    /* Only pages whose slots are all staged can be released. Foreign partial
-     * pages still count their unissued slots toward capacity. */
-    for (PionSlabPage **link = &g_slab_vm.pages; *link;) {
-        PionSlabPage *page = *link;
-        if (page->free_seen == page->capacity) {
-            PionSlabPage *first = page, *next = page->next;
-            size_t bytes = PION_SLAB_CHUNK_BYTES;
-#ifdef _WIN32
-            int released = VirtualFree(first, 0, MEM_RELEASE);
-#else
-            while (next && (uintptr_t)next + PION_SLAB_CHUNK_BYTES == (uintptr_t)first &&
-                   next->free_seen == next->capacity) {
-                first = next;
-                next = next->next;
-                bytes += PION_SLAB_CHUNK_BYTES;
-            }
-            int released = munmap(first, bytes) == 0;
-#endif
-            if (released) {
-                *link = next;
-#ifdef PION_PROF
-                pion_prof_on_reserved_sub(bytes);
-#elif defined(_WIN32)
-                (void)bytes;
-#endif
-                continue;
-            }
-        }
-        if (page->head) {
-            void **head = &s->local_free[page->cls];
-            pion_slab_set_next(page->tail, *head);
-            *head = page->head;
-            page->head = NULL;
-            page->free_seen = 0;
-        }
-        link = &page->next;
-    }
-    slab_pages_unlock();
-#else
-    (void)exiting;
-#endif
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_push_remote_lists(
+    uint32_t cls, void *first, void *last) {
+    void *cur = atomic_load_explicit(&g_slab_remote[cls], memory_order_relaxed);
+    do {
+        pion_slab_set_list_next(last, cur);
+    } while (!atomic_compare_exchange_weak_explicit(
+        &g_slab_remote[cls], &cur, first,
+        memory_order_release, memory_order_relaxed));
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS *s) {
     for (uint32_t mcls = 0; mcls < PION_MED_CLASSES; mcls++) {
         void *mcur = s->med_free[mcls];
         s->med_free[mcls] = NULL;
@@ -620,35 +590,42 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_trim(PionSlabTLS *s, 
     }
 }
 
-static PION_COLD PION_MINSIZE void pion_slab_push_remote_list(uint32_t cls, void *head, void *tail) {
-    void *cur = atomic_load_explicit(&g_slab_remote[cls], memory_order_relaxed);
-    do {
-        pion_slab_set_next(tail, cur);
-    } while (!atomic_compare_exchange_weak_explicit(
-        &g_slab_remote[cls], &cur, head,
-        memory_order_release, memory_order_relaxed));
-}
-
-
-
 PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
     pion_tls_raw()->slab = NULL;
     PionSlabTLS *s = (PionSlabTLS *)arg;
     if (!s) return;
-    pion_slab_trim(s, 1);
-    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; cls++) {
-        void *head = s->local_free[cls];
-        if (head) {
-            void *tail = head, *nxt;
-            while ((nxt = pion_slab_get_next(tail)) != NULL) tail = nxt;
-            pion_slab_push_remote_list(cls, head, tail);
+#ifdef PION_SLAB_VM
+    /* Retire partial bump pages in O(classes) so a later pion_rt_trim() can
+     * release them without blocking thread exit on an O(slots) staging walk. */
+    slab_pages_lock();
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+        PionSlabPage *page = s->bump[cls];
+        if (page) {
+            page->capacity = page->issued;
+            s->bump[cls] = NULL;
         }
-#ifndef PION_SLAB_VM
-        if (s->remote_head[cls]) {
-            pion_slab_push_remote_list(cls, s->remote_head[cls], s->remote_tail[cls]);
-        }
-#endif
     }
+    slab_pages_unlock();
+#endif
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; cls++) {
+        void *first = s->pending_lists[cls];
+        void *last = first;
+        if (last) {
+            for (void *nxt; (nxt = pion_slab_get_list_next(last)) != NULL; ) last = nxt;
+        }
+        void *loc = s->local_free[cls];
+        void *rem = s->remote_head[cls];
+        for (int k = 0; k < 2; k++) {
+            void *h = k ? rem : loc;
+            if (h) {
+                pion_slab_set_list_next(h, first);
+                if (!last) last = h;
+                first = h;
+            }
+        }
+        if (first) pion_slab_push_remote_lists(cls, first, last);
+    }
+    pion_slab_clear_med(s);
     if (s != &g_main_slab) {
         PION_RT_FREE(s);
     } else {
@@ -700,14 +677,19 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
         return (PionHeader *)slot;
     }
 #endif
+    /* Non-VM callers only enter here once their current 64 KiB bump chunk is
+     * exhausted, so pending_lists drains at most one chunk later. */
+    void *remote = s->pending_lists[cls];
     if (__builtin_expect(
+            !remote &&
             atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0 &&
             atomic_load_explicit(&g_slab_remote[cls], memory_order_relaxed) != NULL, 0)) {
-        void *remote = atomic_exchange_explicit(&g_slab_remote[cls], NULL, memory_order_acquire);
-        if (remote) {
-            s->local_free[cls] = pion_slab_get_next(remote);
-            return (PionHeader *)remote;
-        }
+        remote = atomic_exchange_explicit(&g_slab_remote[cls], NULL, memory_order_acquire);
+    }
+    if (__builtin_expect(remote != NULL, 0)) {
+        s->pending_lists[cls] = pion_slab_get_list_next(remote);
+        s->local_free[cls] = pion_slab_get_next(remote);
+        return (PionHeader *)remote;
     }
 #ifdef PION_SLAB_VM
     PionSlabPage *page = s->bump[cls];
@@ -750,22 +732,15 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_free_remote(void *ptr, uint32_t cls) {
     PionSlabTLS *s = pion_slab_cur();
     if (__builtin_expect(s != NULL, 1)) {
-        void *head = s->remote_head[cls];
-        pion_slab_set_next(ptr, head);
+        pion_slab_set_next(ptr, s->remote_head[cls]);
         s->remote_head[cls] = ptr;
-        if (!head) {
-            s->remote_tail[cls] = ptr;
-        }
-        if (++s->remote_count[cls] >= PION_SLAB_REMOTE_BATCH) {
-            void *tail = s->remote_tail[cls];
-            s->remote_head[cls] = NULL;
-            s->remote_tail[cls] = NULL;
-            s->remote_count[cls] = 0;
-            pion_slab_push_remote_list(cls, ptr, tail);
-        }
-        return;
+        if (++s->remote_count[cls] < PION_SLAB_REMOTE_BATCH) return;
+        s->remote_head[cls] = NULL;
+        s->remote_count[cls] = 0;
+    } else {
+        pion_slab_set_next(ptr, NULL);
     }
-    pion_slab_push_remote_list(cls, ptr, ptr);
+    pion_slab_push_remote_lists(cls, ptr, ptr);
 }
 
 static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
@@ -811,9 +786,82 @@ static PionThreadTLS g_main_tls;
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
 #if PION_USE_SLAB
     PionSlabTLS *s = pion_slab_cur();
-    if (s) pion_slab_trim(s, 0);
+    if (!s) return;
+#ifdef PION_SLAB_VM
+    slab_pages_lock();
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+        pion_slab_stage(s->local_free[cls], 0);
+        s->local_free[cls] = NULL;
+        pion_slab_stage(s->remote_head[cls], 0);
+        s->remote_head[cls] = NULL;
+        s->remote_count[cls] = 0;
+        pion_slab_stage(s->pending_lists[cls], 1);
+        s->pending_lists[cls] = NULL;
+        pion_slab_stage(atomic_exchange_explicit(&g_slab_remote[cls], NULL, memory_order_acquire), 1);
+        /* Only the owner may retire a partial page. Once detached, its
+         * issued slots are all that any thread needs to account for. */
+        PionSlabPage *page = s->bump[cls];
+        if (page && page->free_seen == page->issued) {
+            page->capacity = page->issued;
+            s->bump[cls] = NULL;
+        }
+    }
+    /* Only pages whose slots are all staged can be released. Foreign partial
+     * pages still count their unissued slots toward capacity. */
+    for (PionSlabPage **link = &g_slab_vm.pages; *link;) {
+        PionSlabPage *page = *link;
+        if (page->free_seen == page->capacity) {
+            PionSlabPage *first = page, *next = page->next;
+            size_t bytes = PION_SLAB_CHUNK_BYTES;
+#ifdef _WIN32
+            int released = VirtualFree(first, 0, MEM_RELEASE);
+#else
+            while (next && (uintptr_t)next + PION_SLAB_CHUNK_BYTES == (uintptr_t)first &&
+                   next->free_seen == next->capacity) {
+                first = next;
+                next = next->next;
+                bytes += PION_SLAB_CHUNK_BYTES;
+            }
+            int released = munmap(first, bytes) == 0;
+#endif
+            if (released) {
+                *link = next;
+#ifdef PION_PROF
+                pion_prof_on_reserved_sub(bytes);
+#elif defined(_WIN32)
+                (void)bytes;
+#endif
+                continue;
+            }
+        }
+        if (page->head) {
+            void **head = &s->local_free[page->cls];
+            pion_slab_set_next(page->tail, *head);
+            *head = page->head;
+            page->head = NULL;
+            page->free_seen = 0;
+        }
+        link = &page->next;
+    }
+    slab_pages_unlock();
+#endif
+    pion_slab_clear_med(s);
 #endif
 }
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+size_t pion_test_slab_vm_page_count(void) {
+#if PION_USE_SLAB && defined(PION_SLAB_VM)
+    size_t n = 0;
+    slab_pages_lock();
+    for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) n++;
+    slab_pages_unlock();
+    return n;
+#else
+    return 0;
+#endif
+}
+#endif
 
 static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
 #if PION_USE_SLAB

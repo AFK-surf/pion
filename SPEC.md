@@ -386,7 +386,14 @@ Native embedders can call `void pion_rt_trim(void)` at a phase boundary, outside
 drop callbacks. It returns fully free native slab pages visible to the calling
 thread and empties its medium-block cache. Each thread issues slots on demand
 from its active 64 KiB page per size class. A partially issued page can be
-returned by its owner once all issued slots are free. Pages with live objects,
+returned by its owner once all issued slots are free. Exiting threads retire
+their active bump cursors and hand off free slab lists to the shared remote
+pool in O(classes + pending_lists) time (independent of freed slot count)
+without running a synchronous trim; therefore exiting worker threads retain
+their mapped slab pages in the reusable remote pool (avoiding thread-exit
+stalls) until reused by other threads or returned to the OS by an explicit
+`pion_rt_trim()` call. Surviving free slots on partially-occupied pages remain
+on the trimming thread's local freelist. Pages with live objects,
 slots held by other threads, or an active cursor on another thread can stay
 mapped until another trim. Custom allocator overrides retain their ordinary
 small-block caching policy. On Wasm32 (and
