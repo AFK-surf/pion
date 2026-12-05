@@ -716,7 +716,7 @@ echo "concurrent 5x cold fetch counts: init=$N_INIT fetch=$N_FETCH checkout=$N_C
 [ "$N_INIT" = 1 ] || fail "expected exactly 1 git init --bare under <repo>.flock, got $N_INIT"
 [ "$N_FETCH" = 1 ] || fail "expected exactly 1 git fetch under <repo>.flock, got $N_FETCH"
 [ "$N_CO" = 1 ] || fail "expected exactly 1 git checkout under <repo>.flock + <rev>.flock, got $N_CO"
-[ -f "$C_FLOCK/git/repos/"*.git.flock ] || fail "expected <repo>.flock file in git cache"
+[ -f "$C_FLOCK/git/repos-v2/"*.git.flock ] || fail "expected <repo>.flock file in git cache"
 [ -f "$C_FLOCK/git/checkouts/$FLOCK_REV.flock" ] || fail "expected checkouts/<rev>.flock file in git cache"
 [ -f "$C_FLOCK/git/checkouts/$FLOCK_REV.ro" ] || fail "expected checkouts/<rev>.ro seal file in git cache"
 
@@ -779,16 +779,22 @@ GROUP_PIDS="$GROUP_PIDS $!"
 (
 set -eu
 # Build a multi-commit monorepo with:
+# - root .gitattributes (`*.data eol=crlf`) to verify byte-identical line endings in sparse vs full
 # - root [workspace] declaring workspace.dependencies
-# - packages/a -> depends on workspace dep `base` (packages/base) + external [link] ../ccommon/add.c + -I../ccommon
-# - packages/base -> leaf package
-# - packages/b -> sibling package (must NOT be checked out when only packages/a is requested!)
-# - packages/unused -> huge/unrelated package (must NOT be checked out!)
-# - packages/sympkg -> package containing a symlink to ../base/src/lib.pion (must fall back safely to full checkout!)
-# - root pion.toml also usable as root package in rev3 to test sparse->full upgrade
+# - packages/a -> pure-Pion package depending on workspace dep `base` (packages/base)
+# - packages/base -> pure-Pion leaf package
+# - packages/b -> pure-Pion sibling (must NOT be checked out when only packages/a is requested!)
+# - packages/unused -> unrelated sibling (must NOT be checked out!)
+# - packages/cnative -> C-link package with header-transitive ../../ccommon/add.h (must fall back to checkouts/<rev>!)
+# - packages/cimport -> C-link package with #import "../../ccommon/add.h" (must fall back to checkouts/<rev>!)
+# - packages/sympkg -> symlink to ../../base/src/lib.pion (must fall back to checkouts/<rev>!)
 MREPO="$W/sparse_mono"
 mkdir -p "$MREPO/packages/a/src" "$MREPO/packages/base/src" "$MREPO/packages/b/src" \
-         "$MREPO/packages/unused/src" "$MREPO/packages/ccommon" "$MREPO/packages/sympkg/src"
+         "$MREPO/packages/unused/src" "$MREPO/packages/ccommon" \
+         "$MREPO/packages/cnative/src" "$MREPO/packages/cnative/native" \
+         "$MREPO/packages/cimport/src" "$MREPO/packages/cimport/native" \
+         "$MREPO/packages/sympkg/src"
+printf '*.data eol=crlf\n' > "$MREPO/.gitattributes"
 cat > "$MREPO/pion.toml" <<'TOML'
 [workspace]
 members = ["packages/*"]
@@ -804,15 +810,6 @@ TOML
 cat > "$MREPO/packages/base/src/lib.pion" <<'PION'
 pub fn base_val() -> Int { 10 }
 PION
-cat > "$MREPO/packages/ccommon/add.h" <<'H'
-#pragma once
-int64_t ccommon_add(int64_t x);
-H
-cat > "$MREPO/packages/ccommon/add.c" <<'C'
-#include <stdint.h>
-#include "add.h"
-int64_t ccommon_add(int64_t x) { return x + 7; }
-C
 cat > "$MREPO/packages/a/pion.toml" <<'TOML'
 [package]
 name = "a"
@@ -820,15 +817,11 @@ version = "0.1.0"
 
 [dependencies]
 base = { workspace = true }
-
-[link]
-c_sources = ["../ccommon/add.c"]
-cc_flags = ["-I../ccommon"]
 TOML
+printf 'line1\nline2\n' > "$MREPO/packages/a/sample.data"
 cat > "$MREPO/packages/a/src/lib.pion" <<'PION'
 import "base"
-extern "C" fn ccommon_add(x : Int) -> Int
-pub fn a_val() -> Int { ccommon_add(base::base_val()) }
+pub fn a_val() -> Int { base::base_val() + 7 }
 PION
 cat > "$MREPO/packages/b/pion.toml" <<'TOML'
 [package]
@@ -845,6 +838,47 @@ version = "0.1.0"
 TOML
 cat > "$MREPO/packages/unused/src/lib.pion" <<'PION'
 pub fn unused_val() -> Int { 999 }
+PION
+cat > "$MREPO/packages/ccommon/add.h" <<'H'
+#pragma once
+#include <stdint.h>
+static inline int64_t ccommon_add(int64_t x) { return x + 7; }
+H
+cat > "$MREPO/packages/cnative/pion.toml" <<'TOML'
+[package]
+name = "cnative"
+version = "0.1.0"
+
+[link]
+c_sources = ["native/c.c"]
+TOML
+cat > "$MREPO/packages/cnative/native/c.h" <<'H'
+#pragma once
+#include "../../ccommon/add.h"
+H
+cat > "$MREPO/packages/cnative/native/c.c" <<'C'
+#include "c.h"
+int64_t cnative_add(int64_t x) { return ccommon_add(x); }
+C
+cat > "$MREPO/packages/cnative/src/lib.pion" <<'PION'
+extern "C" fn cnative_add(x : Int) -> Int
+pub fn cnative_val() -> Int { cnative_add(11) }
+PION
+cat > "$MREPO/packages/cimport/pion.toml" <<'TOML'
+[package]
+name = "cimport"
+version = "0.1.0"
+
+[link]
+c_sources = ["native/d.c"]
+TOML
+cat > "$MREPO/packages/cimport/native/d.c" <<'C'
+#import "../../ccommon/add.h"
+int64_t cimport_add(int64_t x) { return ccommon_add(x); }
+C
+cat > "$MREPO/packages/cimport/src/lib.pion" <<'PION'
+extern "C" fn cimport_add(x : Int) -> Int
+pub fn cimport_val() -> Int { cimport_add(12) }
 PION
 cat > "$MREPO/packages/sympkg/pion.toml" <<'TOML'
 [package]
@@ -870,7 +904,7 @@ git -C "$MREPO" commit -q -m "rev2"
 REV2=$(git -C "$MREPO" rev-parse HEAD)
 git -C "$MREPO" tag b-v0.2.0
 
-# Commit 3: root-level package on a separate repo (tests sparse->full upgrade on same rev)
+# Separate repo for sparse + full checkout coexistence at the same rev
 UPREPO="$W/upgrade_mono"
 mkdir -p "$UPREPO/src" "$UPREPO/sub/src" "$UPREPO/other/src"
 cat > "$UPREPO/pion.toml" <<'TOML'
@@ -904,8 +938,8 @@ git -C "$UPREPO" add .
 git -C "$UPREPO" commit -q -m "up1"
 UPREV=$(git -C "$UPREPO" rev-parse HEAD)
 
-# 1. Workspace 1 depends only on packages/a @ REV1: verify sparse checkout excludes packages/b & packages/unused,
-#    includes workspace pion.toml + packages/base + packages/ccommon, and builds + runs cleanly!
+# 1. Pure-Pion packages/a @ REV1 lands in sparse/<rev> (leaving checkouts/<rev> untouched for old pionc!),
+#    excludes packages/b & packages/unused, includes workspace pion.toml + packages/base + .gitattributes (CRLF!).
 C_SP="$W/cache_sparse"
 mkdir -p "$W/sp_app1/src"
 cat > "$W/sp_app1/pion.toml" <<TOML
@@ -925,18 +959,28 @@ pub fn main(world : World) -> Int {
 PION
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_app1")
 [ "$OUT" = "17" ] || fail "sparse app1 expected 17, got: $OUT"
-CO1="$C_SP/git/checkouts/$REV1"
-[ -f "$CO1/packages/a/pion.toml" ] || fail "sparse checkout missing packages/a"
-[ -f "$CO1/packages/base/pion.toml" ] || fail "sparse checkout missing transitive workspace path dep packages/base"
-[ -f "$CO1/packages/ccommon/add.c" ] || fail "sparse checkout missing external [link] ../ccommon/add.c"
-[ -f "$CO1/pion.toml" ] || fail "sparse checkout missing ancestor workspace pion.toml"
-[ ! -e "$CO1/packages/b" ] || fail "sparse checkout leaked unrelated sibling packages/b"
-[ ! -e "$CO1/packages/unused" ] || fail "sparse checkout leaked unrelated sibling packages/unused"
-[ ! -e "$CO1/.git" ] || fail "sparse checkout left .git directory behind"
-grep -qx 'sub:packages/a' "$CO1.ro" || fail "expected sub:packages/a in $CO1.ro, got: $(cat "$CO1.ro")"
+SP1="$C_SP/git/sparse/$REV1"
+FULL1="$C_SP/git/checkouts/$REV1"
+[ ! -e "$FULL1" ] || fail "pure-Pion sparse checkout must not populate checkouts/<rev>"
+[ -f "$SP1/packages/a/pion.toml" ] || fail "sparse checkout missing packages/a"
+[ -f "$SP1/packages/base/pion.toml" ] || fail "sparse checkout missing transitive workspace path dep packages/base"
+[ -f "$SP1/pion.toml" ] || fail "sparse checkout missing ancestor workspace pion.toml"
+[ -f "$SP1/.gitattributes" ] || fail "sparse checkout missing ancestor .gitattributes"
+python3 -c 'import sys; b=open(sys.argv[1],"rb").read(); assert b==b"line1\r\nline2\r\n", repr(b)' "$SP1/packages/a/sample.data" \
+  || fail "sparse checkout ignored root .gitattributes eol=crlf"
+[ ! -e "$SP1/packages/b" ] || fail "sparse checkout leaked unrelated sibling packages/b"
+[ ! -e "$SP1/packages/unused" ] || fail "sparse checkout leaked unrelated sibling packages/unused"
+[ ! -e "$SP1/.git" ] || fail "sparse checkout left .git directory behind"
+grep -qx 'sub:packages/a' "$SP1.ro" || fail "expected sub:packages/a in $SP1.ro, got: $(cat "$SP1.ro")"
 
-# 2. Workspace 2 requests packages/b at the SAME REV1 under --locked --offline!
-#    Must incrementally add packages/b without disturbing packages/a or touching network, and keep packages/unused absent.
+# 2. Deleting sparse/<rev>.ro must NEVER promote sparse/<rev> to full "1": re-running a seals only sub:packages/a,
+#    and then packages/b at the SAME REV1 under --locked --offline merges cleanly!
+rm -f "$SP1.ro"
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app1")
+[ "$OUT" = "17" ] || fail "unsealed sparse recovery app1 expected 17, got: $OUT"
+! grep -qx '1' "$SP1.ro" || fail "unsealed sparse/<rev> was wrongly promoted to full '1'"
+grep -qx 'sub:packages/a' "$SP1.ro" || fail "unsealed sparse recovery missing sub:packages/a"
+
 mkdir -p "$W/sp_app2/src"
 cat > "$W/sp_app2/pion.toml" <<TOML
 [package]
@@ -965,13 +1009,57 @@ pub fn main(world : World) -> Int {
 PION
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app2")
 [ "$OUT" = "23" ] || fail "incremental offline sparse app2 expected 23, got: $OUT"
-[ -f "$CO1/packages/a/pion.toml" ] || fail "incremental merge disturbed packages/a"
-[ -f "$CO1/packages/b/pion.toml" ] || fail "incremental merge missing packages/b"
-[ ! -e "$CO1/packages/unused" ] || fail "incremental merge leaked packages/unused"
-grep -qx 'sub:packages/a' "$CO1.ro" || fail "incremental merge dropped sub:packages/a from $CO1.ro"
-grep -qx 'sub:packages/b' "$CO1.ro" || fail "incremental merge missing sub:packages/b in $CO1.ro"
+[ -f "$SP1/packages/a/pion.toml" ] || fail "incremental merge disturbed packages/a"
+[ -f "$SP1/packages/b/pion.toml" ] || fail "incremental merge missing packages/b"
+[ ! -e "$SP1/packages/unused" ] || fail "incremental merge leaked packages/unused"
+grep -qx 'sub:packages/a' "$SP1.ro" || fail "incremental merge dropped sub:packages/a from $SP1.ro"
+grep -qx 'sub:packages/b' "$SP1.ro" || fail "incremental merge missing sub:packages/b in $SP1.ro"
 
-# 3. Symlink inside packages/sympkg falls back safely to full checkout (sealing "1") so relative symlink target resolves!
+# 3. Native C-link packages (header-transitive ../ include & #import ../) conservatively fall back to full checkouts/<rev>!
+mkdir -p "$W/sp_cnative/src" "$W/sp_cimport/src"
+cat > "$W/sp_cnative/pion.toml" <<TOML
+[package]
+name = "sp_cnative"
+version = "0.1.0"
+
+[dependencies]
+cnative = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/cnative" }
+TOML
+cat > "$W/sp_cnative/src/main.pion" <<'PION'
+import "cnative"
+pub fn main(world : World) -> Int {
+  io_println(world, cnative::cnative_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_cnative")
+[ "$OUT" = "18" ] || fail "cnative fallback expected 18, got: $OUT"
+grep -qx '1' "$FULL1.ro" || fail "expected full checkouts/<rev>.ro '1' for c_sources package"
+[ -f "$FULL1/packages/unused/pion.toml" ] || fail "expected full checkouts/<rev> for c_sources package"
+cmp -s "$SP1/packages/a/sample.data" "$FULL1/packages/a/sample.data" \
+  || fail "sparse vs full checkout sample.data bytes differed under .gitattributes"
+
+cat > "$W/sp_cimport/pion.toml" <<TOML
+[package]
+name = "sp_cimport"
+version = "0.1.0"
+
+[dependencies]
+cimport = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/cimport" }
+TOML
+cat > "$W/sp_cimport/src/main.pion" <<'PION'
+import "cimport"
+pub fn main(world : World) -> Int {
+  io_println(world, cimport::cimport_val().to_string())
+  0
+}
+PION
+C_CIMP="$W/cache_cimport"
+OUT=$(PION_CACHE_DIR="$C_CIMP" "$PIONC" run "$W/sp_cimport")
+[ "$OUT" = "19" ] || fail "cimport fallback expected 19, got: $OUT"
+grep -qx '1' "$C_CIMP/git/checkouts/$REV1.ro" || fail "expected full checkouts/<rev>.ro '1' for #import c_sources package"
+
+# 4. Symlink inside packages/sympkg falls back safely to full checkouts/<rev> so relative symlink target resolves!
 mkdir -p "$W/sp_sym/src"
 cat > "$W/sp_sym/pion.toml" <<TOML
 [package]
@@ -988,12 +1076,13 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
-OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_sym")
+C_SYM="$W/cache_sym"
+OUT=$(PION_CACHE_DIR="$C_SYM" "$PIONC" run "$W/sp_sym")
 [ "$OUT" = "10" ] || fail "symlink fallback app expected 10, got: $OUT"
-grep -qx '1' "$CO1.ro" || fail "expected full seal '1' after symlink fallback, got: $(cat "$CO1.ro")"
-[ -f "$CO1/packages/unused/pion.toml" ] || fail "expected full checkout after symlink fallback"
+grep -qx '1' "$C_SYM/git/checkouts/$REV1.ro" || fail "expected full seal '1' after symlink fallback"
+[ -f "$C_SYM/git/checkouts/$REV1/packages/unused/pion.toml" ] || fail "expected full checkout after symlink fallback"
 
-# 4. Sparse -> full upgrade when a second workspace depends on repo root (subdir = "") at the same rev!
+# 5. Sparse -> full coexistence when a second workspace depends on repo root (subdir = "") at the same rev!
 mkdir -p "$W/up_sub_app/src" "$W/up_root_app/src"
 cat > "$W/up_sub_app/pion.toml" <<TOML
 [package]
@@ -1012,9 +1101,11 @@ pub fn main(world : World) -> Int {
 PION
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_sub_app")
 [ "$OUT" = "44" ] || fail "up_sub_app expected 44, got: $OUT"
-COUP="$C_SP/git/checkouts/$UPREV"
-[ ! -e "$COUP/other" ] || fail "up_sub_app sparse checkout leaked other/"
-grep -qx 'sub:sub' "$COUP.ro" || fail "expected sub:sub in $COUP.ro"
+SPUP="$C_SP/git/sparse/$UPREV"
+FULLUP="$C_SP/git/checkouts/$UPREV"
+[ ! -e "$FULLUP" ] || fail "up_sub_app should use sparse/<rev>, not checkouts/<rev>"
+[ ! -e "$SPUP/other" ] || fail "up_sub_app sparse checkout leaked other/"
+grep -qx 'sub:sub' "$SPUP.ro" || fail "expected sub:sub in $SPUP.ro"
 
 cat > "$W/up_root_app/pion.toml" <<TOML
 [package]
@@ -1033,11 +1124,11 @@ pub fn main(world : World) -> Int {
 PION
 OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_root_app")
 [ "$OUT" = "55" ] || fail "up_root_app expected 55, got: $OUT"
-[ -f "$COUP/other/pion.toml" ] || fail "sparse->full upgrade missing other/"
-[ -f "$COUP/sub/pion.toml" ] || fail "sparse->full upgrade disturbed sub/"
-grep -qx '1' "$COUP.ro" || fail "expected full seal '1' after upgrade, got: $(cat "$COUP.ro")"
+[ -f "$FULLUP/other/pion.toml" ] || fail "full checkout missing other/"
+[ -f "$FULLUP/sub/pion.toml" ] || fail "full checkout missing sub/"
+grep -qx '1' "$FULLUP.ro" || fail "expected full seal '1' in checkouts/<rev>.ro"
 
-# 5. Batched --depth=1 fetch for 2 locked commits (REV1 + REV2) from the same URL + fallback when remote rejects --depth=1!
+# 6. Batched --depth=1 fetch for 2 locked commits (REV1 + REV2) from the same URL + fallback when remote rejects --depth=1!
 mkdir -p "$W/batch_app/src"
 cat > "$W/batch_app/pion.toml" <<TOML
 [package]
@@ -1073,7 +1164,6 @@ pub fn main(world : World) -> Int {
   0
 }
 PION
-# Wrap git to count fetch invocations and verify both locked revs are fetched in 1 batched call.
 MBAR="$W/batch_bar"
 mkdir -p "$MBAR/bin"
 cat > "$MBAR/bin/git" <<WRAP
@@ -1092,9 +1182,10 @@ N_BFETCH=$(wc -l < "$MBAR/fetches.log" | tr -d ' ')
 grep -q -- "--depth=1" "$MBAR/fetches.log" || fail "batched fetch missing --depth=1: $(cat "$MBAR/fetches.log")"
 grep -q "$REV1" "$MBAR/fetches.log" || fail "batched fetch missing REV1"
 grep -q "$REV2" "$MBAR/fetches.log" || fail "batched fetch missing REV2"
-[ ! -e "$C_BATCH/git/checkouts/$REV1/packages/unused" ] || fail "batch_app REV1 leaked packages/unused"
-[ ! -e "$C_BATCH/git/checkouts/$REV2/packages/unused" ] || fail "batch_app REV2 leaked packages/unused"
-# Now simulate a legacy remote rejecting --depth=1 OID fetch: must fall back cleanly to full fetch!
+[ ! -e "$C_BATCH/git/checkouts/$REV1" ] || fail "batch_app REV1 should use sparse/<rev>"
+[ ! -e "$C_BATCH/git/sparse/$REV1/packages/unused" ] || fail "batch_app REV1 leaked packages/unused"
+[ ! -e "$C_BATCH/git/sparse/$REV2/packages/unused" ] || fail "batch_app REV2 leaked packages/unused"
+# Simulate a legacy remote rejecting --depth=1 OID fetch: must fall back cleanly to full fetch!
 FBAR2="$W/fallback_bar"
 mkdir -p "$FBAR2/bin"
 cat > "$FBAR2/bin/git" <<WRAP
@@ -1115,9 +1206,9 @@ OUT=$(PATH="$FBAR2/bin:$PATH" PION_CACHE_DIR="$C_FB" "$PIONC" run --locked "$W/b
 [ "$OUT" = "46" ] || fail "shallow-reject fallback expected 46, got: $OUT"
 grep -qx 'reject-shallow' "$FBAR2/fetches.log" || fail "fallback test never exercised --depth=1 rejection"
 grep -qx 'full-fetch' "$FBAR2/fetches.log" || fail "fallback test never fell back to full fetch"
-[ ! -e "$C_FB/git/checkouts/$REV1/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused"
-[ ! -e "$C_FB/git/checkouts/$REV2/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused in REV2"
-echo "sparse monorepo + batched shallow + incremental offline merge + upgrade + symlink/shallow fallback -> OK"
+[ ! -e "$C_FB/git/sparse/$REV1/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused"
+[ ! -e "$C_FB/git/sparse/$REV2/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused in REV2"
+echo "sparse monorepo + .gitattributes + unsealed recovery + native/symlink fallback + batched shallow -> OK"
 ) > "$W/group4.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 

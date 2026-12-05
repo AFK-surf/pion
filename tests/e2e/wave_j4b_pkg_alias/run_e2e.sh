@@ -2096,13 +2096,21 @@ if [ "$MISS_SIB_RC" -eq 0 ] || \
 fi
 echo "19. Virtual ws root add guard + inward/outward symlink member add + symlinked add --path + missing sibling guard -> OK"
 
-# 20. Legacy pre-upgrade writable git checkout is repaired once in-place (even under --locked --offline),
-#     and a symlinked checkout entry is rejected fail-closed without touching the target directory.
+# 20. Legacy pre-upgrade writable git checkout in checkouts/<rev> is repaired once in-place (even under --locked --offline),
+#     and symlinked checkout entries (both checkouts/<rev> and sparse/<rev>) are rejected fail-closed without touching target.
+SP_CO="$PION_CACHE_DIR/git/sparse/$REV_V1"
+SP_RO="$SP_CO.ro"
 LEG_CO="$PION_CACHE_DIR/git/checkouts/$REV_V1"
 LEG_RO="$LEG_CO.ro"
+if [ -f "$SP_RO" ] && [ -d "$SP_CO" ] && [ ! -e "$LEG_CO" ]; then
+  # Move the sparse checkout into checkouts/<rev> without .ro to simulate a pre-upgrade legacy full checkout.
+  mkdir -p "$PION_CACHE_DIR/git/checkouts"
+  mv "$SP_CO" "$LEG_CO"
+  rm -f "$SP_RO"
+fi
 LEG_FILE="$LEG_CO/packages/json/src/lib.pion"
-if [ ! -f "$LEG_RO" ] || [ ! -f "$LEG_FILE" ]; then
-  echo "FAIL: expected sealed checkout $LEG_CO and marker $LEG_RO" >&2
+if [ ! -f "$LEG_FILE" ]; then
+  echo "FAIL: expected checkout file $LEG_FILE" >&2
   exit 1
 fi
 rm -f "$LEG_RO"
@@ -2113,25 +2121,27 @@ if [ ! -f "$LEG_RO" ] || ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat
   ls -la "$LEG_CO" "$LEG_FILE" >&2 || true
   exit 1
 fi
-# Symlink guard: replacing checkouts/<rev> with a symlink must fail closed and leave target .git & files untouched.
-SYM_CAS="$TMP_DIR/cas_sym_co_guard"
-mkdir -p "$SYM_CAS/git/checkouts"
-SYM_TARGET="$TMP_DIR/sym_co_target"
-mkdir -p "$SYM_TARGET/.git"
-printf 'ref: refs/heads/main\n' > "$SYM_TARGET/.git/HEAD"
-printf 'keep\n' > "$SYM_TARGET/sentinel.txt"
-chmod 0644 "$SYM_TARGET/sentinel.txt"
-ln -s "$SYM_TARGET" "$SYM_CAS/git/checkouts/$REV_V1"
-set +e
-SYM_CO_OUT="$(PION_CACHE_DIR="$SYM_CAS" "$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" 2>&1)"
-SYM_CO_RC=$?
-set -e
-if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/git/checkouts/$REV_V1.ro" ] || \
-   ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o200) != 0 else 1)' "$SYM_TARGET/sentinel.txt"; then
-  echo "FAIL: symlinked checkout was not rejected fail-closed or modified symlink target! rc=$SYM_CO_RC out=$SYM_CO_OUT" >&2
-  exit 1
-fi
-echo "20. Legacy writable git checkout repair & symlink fail-closed guard under fetch --locked --offline -> OK"
+# Symlink guard: replacing checkouts/<rev> or sparse/<rev> with a symlink must fail closed and leave target .git & files untouched.
+for SYM_NS in checkouts sparse; do
+  SYM_CAS="$TMP_DIR/cas_sym_co_guard_$SYM_NS"
+  mkdir -p "$SYM_CAS/git/$SYM_NS"
+  SYM_TARGET="$TMP_DIR/sym_co_target_$SYM_NS"
+  mkdir -p "$SYM_TARGET/.git"
+  printf 'ref: refs/heads/main\n' > "$SYM_TARGET/.git/HEAD"
+  printf 'keep\n' > "$SYM_TARGET/sentinel.txt"
+  chmod 0644 "$SYM_TARGET/sentinel.txt"
+  ln -s "$SYM_TARGET" "$SYM_CAS/git/$SYM_NS/$REV_V1"
+  set +e
+  SYM_CO_OUT="$(PION_CACHE_DIR="$SYM_CAS" "$PIONC" fetch --locked --offline "$TMP_DIR/ws_out_sym" 2>&1)"
+  SYM_CO_RC=$?
+  set -e
+  if [ "$SYM_CO_RC" -eq 0 ] || [ ! -f "$SYM_TARGET/.git/HEAD" ] || [ -e "$SYM_CAS/git/$SYM_NS/$REV_V1.ro" ] || \
+     ! python3 -c 'import os, stat, sys; sys.exit(0 if (stat.S_IMODE(os.stat(sys.argv[1]).st_mode) & 0o200) != 0 else 1)' "$SYM_TARGET/sentinel.txt"; then
+    echo "FAIL: symlinked $SYM_NS checkout was not rejected fail-closed or modified symlink target! rc=$SYM_CO_RC out=$SYM_CO_OUT" >&2
+    exit 1
+  fi
+done
+echo "20. Legacy writable git checkout repair & symlink fail-closed guard (checkouts+sparse) under fetch --locked --offline -> OK"
 
 # 21. Monorepo diamond-dep root_pins convergence (workspace root + explicit member +
 #     cold symlinked PION_CACHE_DIR + aliased local dep isolation) and split-identity
