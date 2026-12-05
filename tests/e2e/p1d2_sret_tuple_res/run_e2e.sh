@@ -395,10 +395,13 @@ pub fn main(w : World) -> Int {
   must(sret_to_packed(7) == Ok(4), "sret->packed ok")
   must(sret_to_packed(-2) == Err(Mode::Fast), "sret->packed err")
 
-  // Escaping identity: two distinct calls must yield distinct heap boxes
-  let esc_t1 = Counter::make_pair_static(3, 4)
-  let esc_t2 = Counter::make_pair_static(3, 4)
-  must(esc_t1 == esc_t2 && !physical_equal(esc_t1, esc_t2), "escaping tuple identity")
+  // Escaping identity: <=8B pure-scalar tuple packs by value; >8B sret tuple & boxed Result yield distinct heap boxes
+  let esc_p1 = Counter::make_pair_static(3, 4)
+  let esc_p2 = Counter::make_pair_static(3, 4)
+  must(esc_p1 == esc_p2 && physical_equal(esc_p1, esc_p2), "packed <=8B tuple value identity")
+  let esc_t1 = poly1305_step(1UL, 2UL, 3UL, 4UL, 5UL)
+  let esc_t2 = poly1305_step(1UL, 2UL, 3UL, 4UL, 5UL)
+  must(esc_t1 == esc_t2 && !physical_equal(esc_t1, esc_t2), "escaping sret tuple identity")
   let esc_r1 = chain_try_into(2)
   let esc_r2 = chain_try_into(2)
   must(esc_r1 == esc_r2 && !physical_equal(esc_r1, esc_r2), "escaping res identity")

@@ -11628,8 +11628,9 @@ test "p96_pod_stack_escape_soundness_ssa" {
   let src =
     #|pub struct One { pub n : Int }
     #|pub struct PlainTwo { pub a : Int; pub b : Int }
-    #|pub val struct Two { pub a : Int; pub b : Int }
-    #|fn save(p : Two) -> Int { p.a + p.b }
+    #|pub val struct Two { pub a : Int64; pub b : Int64 }
+    #|pub val struct PackedTwo { pub a : Int; pub b : Int }
+    #|fn save(p : Two) -> Int64 { p.a + p.b }
     #|pub fn push_one(xs : Array[One], i : Int) -> Unit {
     #|  let p = One::{ n: i }
     #|  xs.push(p)
@@ -11650,17 +11651,21 @@ test "p96_pod_stack_escape_soundness_ssa" {
     #|  let p = PlainTwo::{ a: i, b: i + 1 }
     #|  f[0] = p
     #|}
-    #|pub fn push_two(xs : Array[Two], i : Int) -> Unit {
-    #|  let p = Two::{ a: i, b: i + 1 }
+    #|pub fn push_two(xs : Array[Two], i : Int64) -> Unit {
+    #|  let p = Two::{ a: i, b: i + 1L }
     #|  xs.push(p)
     #|}
-    #|pub fn shadow_save(holder : Array[Two], i : Int) -> Unit {
-    #|  let p = Two::{ a: i, b: i + 10 }
+    #|pub fn push_packed_two(xs : Array[PackedTwo], i : Int) -> Unit {
+    #|  let p = PackedTwo::{ a: i, b: i + 1 }
+    #|  xs.push(p)
+    #|}
+    #|pub fn shadow_save(holder : Array[Two], i : Int64) -> Unit {
+    #|  let p = Two::{ a: i, b: i + 10L }
     #|  let save = fn(x : Two) -> Unit { holder.push(x) }
     #|  save(p)
     #|}
-    #|pub fn shadow_save_is(opt : Option[(Two) -> Unit], i : Int) -> Unit {
-    #|  let p = Two::{ a: i, b: i + 20 }
+    #|pub fn shadow_save_is(opt : Option[(Two) -> Unit], i : Int64) -> Unit {
+    #|  let p = Two::{ a: i, b: i + 20L }
     #|  if opt is Some(save) {
     #|    save(p)
     #|  }
@@ -11678,6 +11683,7 @@ test "p96_pod_stack_escape_soundness_ssa" {
   let mut assign_plain_two_ssa = ""
   let mut assign_fixed_plain_two_ssa = ""
   let mut push_two_ssa = ""
+  let mut push_packed_two_ssa = ""
   let mut shadow_save_ssa = ""
   let mut shadow_save_is_ssa = ""
   let mut fi = 0
@@ -11694,6 +11700,8 @@ test "p96_pod_stack_escape_soundness_ssa" {
       assign_fixed_plain_two_ssa = funcs[fi]
     } else if funcs[fi].contains("$pion_fn_push_two(") {
       push_two_ssa = funcs[fi]
+    } else if funcs[fi].contains("$pion_fn_push_packed_two(") {
+      push_packed_two_ssa = funcs[fi]
     } else if funcs[fi].contains("$pion_fn_shadow_save(") {
       shadow_save_ssa = funcs[fi]
     } else if funcs[fi].contains("$pion_fn_shadow_save_is(") {
@@ -11701,7 +11709,7 @@ test "p96_pod_stack_escape_soundness_ssa" {
     }
     fi = fi + 1
   }
-  assert_true(push_one_ssa != "" && assign_one_ssa != "" && push_two_ssa != "", ssa)
+  assert_true(push_one_ssa != "" && assign_one_ssa != "" && push_two_ssa != "" && push_packed_two_ssa != "", ssa)
   assert_true(
     push_plain_two_ssa != "" && assign_plain_two_ssa != "" && assign_fixed_plain_two_ssa != "",
     ssa,
@@ -11719,10 +11727,13 @@ test "p96_pod_stack_escape_soundness_ssa" {
   assert_true(!assign_plain_two_ssa.contains("alloc8 40"), assign_plain_two_ssa)
   assert_true(assign_fixed_plain_two_ssa.contains("call $pion_alloc_uninit(w 16,"), assign_fixed_plain_two_ssa)
   assert_true(!assign_fixed_plain_two_ssa.contains("alloc8 40"), assign_fixed_plain_two_ssa)
-  // 2-field flat-POD val struct IS stored inline in Array[Two] -> stays stack-promoted with 24B immortal header (40B).
+  // 2-field flat-POD (>8B) val struct IS stored inline in Array[Two] -> stays stack-promoted with 24B immortal header (40B).
   assert_true(push_two_ssa.contains("alloc8 40"), push_two_ssa)
   assert_true(push_two_ssa.contains("storeh 11, "), push_two_ssa)
   assert_true(!push_two_ssa.contains("call $pion_alloc_uninit(w 16,"), push_two_ssa)
+  // <=8B pure-scalar val struct packs into a single register: zero heap alloc, zero stack box.
+  assert_true(!push_packed_two_ssa.contains("call $pion_alloc"), push_packed_two_ssa)
+  assert_true(!push_packed_two_ssa.contains("alloc8 40"), push_packed_two_ssa)
   // Subsequent local `save` (let / is-pattern) shadowing top-level `fn save` -> MUST heap-allocate (16B).
   assert_true(shadow_save_ssa.contains("call $pion_alloc_uninit(w 16,"), shadow_save_ssa)
   assert_true(!shadow_save_ssa.contains("alloc8 40"), shadow_save_ssa)
@@ -17044,9 +17055,13 @@ test "qbe_w1_nested_concat_order_last_use_and_alias_scan" {
 }
 
 ///|
-test "x1 immediate primitive pair uses private slots, escaping pair keeps its box" {
+test "x1 immediate primitive pair uses private slots, escaping >8B pair keeps its box, <=8B pair packs in register" {
   let src =
     #|pub fn mix(a : Int, b : Int) -> (Int, Int) {
+    #|  let x = a ^ b
+    #|  (a + x, b - x)
+    #|}
+    #|pub fn mix64(a : Int64, b : Int64) -> (Int64, Int64) {
     #|  let x = a ^ b
     #|  (a + x, b - x)
     #|}
@@ -17054,8 +17069,13 @@ test "x1 immediate primitive pair uses private slots, escaping pair keeps its bo
     #|  let (x, y) = mix(a, b)
     #|  x + y
     #|}
-    #|pub fn escape_box(a : Int, b : Int) -> Int {
+    #|pub fn escape_packed(a : Int, b : Int) -> Int {
     #|  let t = mix(a, b)
+    #|  let (x, y) = t
+    #|  x + y
+    #|}
+    #|pub fn escape_box(a : Int64, b : Int64) -> Int64 {
+    #|  let t = mix64(a, b)
     #|  let (x, y) = t
     #|  x + y
     #|}
@@ -17063,12 +17083,16 @@ test "x1 immediate primitive pair uses private slots, escaping pair keeps its bo
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let project = j2_extract_fn(ssa, "function w $pion_fn_project(")
-  let mix = j2_extract_fn(ssa, "function $pion_fn_mix(")
-  let esc = j2_extract_fn(ssa, "function w $pion_fn_escape_box(")
-  assert_true(project.length() > 0 && mix.length() > 0 && esc.length() > 0, ssa)
+  let mix = j2_extract_fn(ssa, "function l $pion_fn_mix(")
+  let mix64 = j2_extract_fn(ssa, "function $pion_fn_mix64(")
+  let esc_packed = j2_extract_fn(ssa, "function w $pion_fn_escape_packed(")
+  let esc = j2_extract_fn(ssa, "function l $pion_fn_escape_box(")
+  assert_true(project.length() > 0 && mix.length() > 0 && mix64.length() > 0 && esc_packed.length() > 0 && esc.length() > 0, ssa)
   assert_true(project.index_of("call $pion_alloc") < 0, project)
   assert_true(project.index_of("call $pion_fn_mix(") < 0, project)
   assert_true(mix.index_of("call $pion_alloc") < 0, mix)
+  assert_true(esc_packed.index_of("call $pion_alloc") < 0, esc_packed)
+  assert_true(mix64.index_of("call $pion_alloc") < 0, mix64)
   assert_true(esc.index_of("call $pion_alloc") >= 0, esc)
 }
 
@@ -23026,7 +23050,8 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
     #|pub struct Box { tag : Int }
     #|pub struct Entry[T] { a : Handle; b : Array[T]; c : Box; d : String }
     #|pub struct Pair { a : Int; b : Int }
-    #|pub val struct FlatPod { a : Int; b : Int }
+    #|pub val struct FlatPod { a : Int64; b : Int64 }
+    #|pub val struct PackedPod { a : Int; b : Int }
     #|pub val struct FlatRc { label : String; nums : ImmArray[Int] }
     #|pub fn mk_plain() -> Int {
     #|  let es : Array[Entry[Int]] = Array::new()
@@ -23037,8 +23062,9 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
     #|}
     #|pub fn mk_val() -> Int {
     #|  let pods : Array[FlatPod] = Array::new()
+    #|  let packed : Array[PackedPod] = Array::new()
     #|  let rcs : Array[FlatRc] = Array::new()
-    #|  pods.length() + rcs.length()
+    #|  pods.length() + packed.length() + rcs.length()
     #|}
   let cr = check_source_files_full("val_flat_gate", ["main.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
@@ -23049,6 +23075,7 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
   assert_true(!f_plain.contains(", w 32)"), f_plain)
   let f_val = j2_extract_fn(ssa, "export function w $pion_fn_mk_val(")
   assert_true(f_val.contains("call $pion_arr_new(l 0, w 16)"), f_val)
+  assert_true(f_val.contains("call $pion_arr_new(l 0, w 0)"), f_val)
   assert_true(f_val.contains("call $pion_arr_new(l 0, w 784)"), f_val)
 
   // 2. Runtime identity: plain generic RC struct Entry[Int] & pure-scalar Pair preserve physical_equal in Array/FixedArray/ImmArray
@@ -23099,11 +23126,12 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
   assert_true(physical_equal(ips[0], ipx), "ImmArray[Pair] ips[0] == x")
   assert_eq(phys_search_by_imm(ips, fn(it : PhysPair) -> Bool { physical_equal(it, ipx) }), 0)
 
-  // 3. Explicit val struct retains flat inline materialization semantics
+  // 3. Explicit <=8B pure-scalar val struct uses bitwise value identity; >8B flat val struct keeps materialization semantics
   let pods : Array[PhysFlatPod] = [PhysFlatPod::{ a: 1, b: 2 }]
   let pod0 = pods[0]
   assert_true(physical_equal(pod0, pod0), "Array[FlatPod] x == x")
-  assert_true(!physical_equal(pods[0], pods[0]), "Array[FlatPod] a[0] != a[0]")
+  assert_true(physical_equal(pods[0], pods[0]), "Array[FlatPod] <=8B packed value identity")
+  assert_true(physical_equal(pods[0], PhysFlatPod::{ a: 1, b: 2 }), "Array[FlatPod] <=8B bitwise equal")
 
   let rcs : Array[PhysFlatRc] = [PhysFlatRc::{ label: "ok", nums: [1, 2] }]
   let rc0 = rcs[0]
@@ -23115,22 +23143,22 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
 test "unit_mode_val_struct_toggle_invalidates_sigs_hash" {
   let def_plain =
     #|pub struct Record {
-    #|  a : Int
-    #|  b : Int
+    #|  a : Int64
+    #|  b : Int64
     #|}
     #|pub fn make_records() -> Array[Record] {
-    #|  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+    #|  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
     #|}
   let def_val =
     #|pub val struct Record {
-    #|  a : Int
-    #|  b : Int
+    #|  a : Int64
+    #|  b : Int64
     #|}
     #|pub fn make_records() -> Array[Record] {
-    #|  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+    #|  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
     #|}
   let use_src =
-    #|pub fn sum_first() -> Int {
+    #|pub fn sum_first() -> Int64 {
     #|  let rs = make_records()
     #|  rs[0].a + rs[1].b
     #|}
@@ -23198,20 +23226,20 @@ test "unit_mode_derive_eq_val_struct_and_generic_impl_sigs_hash" {
     #|  }
     #|}
     #|pub fn make_records() -> Array[Record] {
-    #|  [Record::{ a: 10, b: 20 }, Record::{ a: 30, b: 40 }]
+    #|  [Record::{ a: 10L, b: 20L }, Record::{ a: 30L, b: 40L }]
     #|}
   let def_plain =
-    "#derive(Eq)\npub struct Record {\n  a : Int\n  b : Int\n}\n" + shared_decls
+    "#derive(Eq)\npub struct Record {\n  a : Int64\n  b : Int64\n}\n" + shared_decls
   let def_val =
-    "#derive(Eq)\npub val struct Record {\n  a : Int\n  b : Int\n}\n" + shared_decls
+    "#derive(Eq)\npub val struct Record {\n  a : Int64\n  b : Int64\n}\n" + shared_decls
   let use_src =
-    #|pub fn check_all() -> Int {
+    #|pub fn check_all() -> Int64 {
     #|  let rs = make_records()
-    #|  let ok_r = rs[0] == Record::{ a: 10, b: 20 }
+    #|  let ok_r = rs[0] == Record::{ a: 10L, b: 20L }
     #|  let ok_k = Kind::B(1) == Kind::B(1)
     #|  let ok_w = Wrap::{ v: 7 } == Wrap::{ v: 7 }
     #|  let ok_t = Tag::{ id: 3 } == Tag::{ id: 3 }
-    #|  if ok_r && ok_k && ok_w && ok_t { rs[0].a + rs[1].b } else { -1 }
+    #|  if ok_r && ok_k && ok_w && ok_t { rs[0].a + rs[1].b } else { -1L }
     #|}
   let prep_plain = match cli_prepare_qbe_units("derive_toggle", ["def.pion", "use.pion"], [def_plain, use_src]) {
     Ok(p) => p
@@ -24328,8 +24356,8 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|  mut key_str : String
     #|}
     #|pub val struct ValPt {
-    #|  x : Int
-    #|  y : Int
+    #|  x : Int64
+    #|  y : Int64
     #|}
     #|pub struct RecNode {
     #|  num : Int
@@ -24351,7 +24379,7 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|  cur: SigNode::{ alive: true, flags: 2, name: "c0" },
     #|  key_str: "k0",
     #|}
-    #|let g_pts : Array[ValPt] = [ValPt::{ x: 1, y: 2 }]
+    #|let g_pts : Array[ValPt] = [ValPt::{ x: 1L, y: 2L }]
     #|let g_strs : Array[String] = ["s0"]
     #|pub fn has_live_active_sub() -> Bool {
     #|  g.active_sub >= 0 && g.nodes[g.active_sub].alive && (g.nodes[g.active_sub].flags & 4) == 0
@@ -24384,7 +24412,7 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|fn realloc_g_pts() -> Int {
     #|  let mut i = 0
     #|  while i < 64 {
-    #|    g_pts.push(ValPt::{ x: i, y: i })
+    #|    g_pts.push(ValPt::{ x: i.to_int64(), y: i.to_int64() })
     #|    i = i + 1
     #|  }
     #|  0
@@ -24408,10 +24436,10 @@ test "p139 global const borrow, heap index field projection, and compact self-re
     #|  g_strs[0] == mutate_g_strs()
     #|}
     #|pub fn inline_clo_global_flat_call() -> Int {
-    #|  apply_val2(fn(p : ValPt, k : Int) -> Int { p.x + k })
+    #|  apply_val2(fn(p : ValPt, k : Int) -> Int { p.x.to_int() + k })
     #|}
     #|pub fn inline_clo_global_flat_lit(out : Array[ValPt]) -> Unit {
-    #|  apply_val_lit(out, fn(p : ValPt, k : Int) -> ValPt { ValPt::{ x: p.x + k, y: p.y } })
+    #|  apply_val_lit(out, fn(p : ValPt, k : Int) -> ValPt { ValPt::{ x: p.x + k.to_int64(), y: p.y } })
     #|}
     #|pub fn rec_walk(n : Option[RecNode]) -> Int {
     #|  match n {
@@ -28165,4 +28193,63 @@ test "wasm_parallel_pipeline_adversarial_parity" {
     Ok(_) => assert_true(false, "expected bad # pion_wasm_extern $pion_rt_trim to error")
     Err(e) => assert_true(e.contains("pion_rt_trim"), "unexpected err: " + e)
   }
+}
+
+///|
+test "p1_packed_val_and_compact_arr_ssa" {
+  let src =
+    #|#derive(Eq)
+    #|pub val struct Flag { b : Bool }
+    #|#derive(Eq)
+    #|pub val struct PairB { a : Byte; b : Byte }
+    #|#derive(Eq)
+    #|pub val struct Rgb { r : Byte; g : Byte; b : Byte }
+    #|#derive(Eq)
+    #|pub val struct NodeId { id : Int }
+    #|#derive(Eq)
+    #|pub val struct Color { r : Byte; g : Byte; b : Byte; a : Byte }
+    #|#derive(Eq)
+    #|pub val struct Vec2f { x : Float; y : Float }
+    #|pub struct PlainNodeId { id : Int }
+    #|pub fn arr_strides() -> Int {
+    #|  let a1 : Array[Flag] = Array::new()
+    #|  let a2 : Array[PairB] = Array::new()
+    #|  let a3 : Array[Rgb] = Array::new()
+    #|  let a4 : Array[NodeId] = Array::new()
+    #|  let a5 : Array[Color] = Array::new()
+    #|  let a6 : Array[Vec2f] = Array::new()
+    #|  let a7 : Array[(Int, Int)] = Array::new()
+    #|  let ap : Array[PlainNodeId] = Array::new()
+    #|  a1.length() + a2.length() + a3.length() + a4.length() + a5.length() + a6.length() + a7.length() + ap.length()
+    #|}
+    #|pub fn pack_and_eq(a : Int, b : Int, fx : Float, fy : Float) -> Bool {
+    #|  let n1 = NodeId::{ id: a }
+    #|  let n2 = NodeId::{ id: b }
+    #|  let v1 = Vec2f::{ x: fx, y: fy }
+    #|  let v2 = Vec2f::{ x: fy, y: fx }
+    #|  let o1 : Option[NodeId] = Some(n1)
+    #|  let r1 : Result[NodeId, Color] = Ok(n2)
+    #|  let p1 = (a, b)
+    #|  let p2 = (b, a)
+    #|  n1 == n2 && v1 == v2 && o1 == Some(n2) && r1 == Ok(n1) && p1 == p2
+    #|}
+  let cr = check_source_files_full("p1_packed_ssa", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let f_arr = j2_extract_fn(ssa, "export function w $pion_fn_arr_strides(")
+  assert_true(f_arr.length() > 0, ssa)
+  // Flag -> w 2 (1B), PairB/Rgb/NodeId/Color -> w 4 (4B), Vec2f/(Int,Int) -> w 0 (8B non-obj), PlainNodeId -> w 1 (obj ptr)
+  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 2)"), f_arr)
+  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 4)"), f_arr)
+  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 0)"), f_arr)
+  assert_true(f_arr.contains("call $pion_arr_new(l 0, w 1)"), f_arr)
+  let f_eq = j2_extract_fn(ssa, "export function l $pion_fn_pack_and_eq(")
+  assert_true(f_eq.length() > 0, ssa)
+  // Zero heap allocation and zero RC traffic across packed val struct, Option[NodeId], Result[NodeId, Color], and (Int, Int)
+  assert_true(!f_eq.contains("$pion_alloc"), f_eq)
+  assert_true(!f_eq.contains("$pion_rc_inc") && !f_eq.contains("$pion_rc_dec"), f_eq)
+  // Float-bearing Vec2f eq helper must compare registers via ceqs with zero memory loads
+  let f_veq = j2_extract_fn(ssa, "function w $pion_eq_")
+  assert_true(f_veq.contains("ceqs"), f_veq)
+  assert_true(!f_veq.contains("loadl") && !f_veq.contains("loads"), f_veq)
 }

@@ -789,6 +789,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_l1b_eq_targets/run_e2e.sh" "$PION
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p1d1_packed_opt_res/run_e2e.sh" "$PIONC"
 # P1D-2: caller-stack sret for concrete small tuples (2..=8) & boxed Result[T, E] (Native dev/release, Wasm32, ASan/LSan, 0 allocs / 0 RC).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p1d2_sret_tuple_res/run_e2e.sh" "$PIONC"
+# P1-1: <= 8 B pure-scalar val struct & tuple register packing, compact 1B/4B/8B arrays, packed Option/Result & vmap, 4-mode Native/Wasm32 + xpkg + --profile=all 0-alloc gate.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p1_packed_val_unbox/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p76_value_key_map/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p77_views_and_lib_os/run_e2e.sh" "$PIONC"
 # P30-H: cross-pkg generic Mutex[Array[Ev]] / Channel[Cmd] deep-freeze under real OS threads (release + ASan + TSan).

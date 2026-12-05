@@ -6196,17 +6196,17 @@ pub fn main(world : World) -> Int {
   must(physical_equal(ips[0], ipx), "ImmArray[Pair] ips[0]==x")
   must(search_by_imm(ips, fn(it : Pair) -> Bool { physical_equal(it, ipx) }) == 0, "ImmArray[Pair] search_by")
 
-  // 3. Explicit val struct (pure scalar & Send RC) keeps flat inline materialization semantics
+  // 3. Explicit <=8B pure-scalar val struct uses bitwise value identity; >8B flat val struct keeps materialization semantics
   let pods : Array[FlatPod] = [FlatPod::{ a: 1, b: 2 }, FlatPod::{ a: 3, b: 4 }]
   let pod0 = pods[0]
   must(physical_equal(pod0, pod0), "Array[FlatPod] x==x true")
-  must(!physical_equal(pods[0], pods[0]), "Array[FlatPod] a[0]==a[0] false")
+  must(physical_equal(pods[0], pods[0]), "Array[FlatPod] <=8B packed value identity")
   let fpods : FixedArray[FlatPod] = FixedArray::from_array(pods)
   let fpod0 = fpods[0]
-  must(physical_equal(fpod0, fpod0) && !physical_equal(fpods[0], fpods[0]), "FixedArray[FlatPod] mat")
+  must(physical_equal(fpod0, fpod0) && physical_equal(fpods[0], fpods[0]), "FixedArray[FlatPod] packed")
   let ipods : ImmArray[FlatPod] = pods.to_imm()
   let ipod0 = ipods[0]
-  must(physical_equal(ipod0, ipod0) && !physical_equal(ipods[0], ipods[0]), "ImmArray[FlatPod] mat")
+  must(physical_equal(ipod0, ipod0) && physical_equal(ipods[0], ipods[0]), "ImmArray[FlatPod] packed")
 
   let rcs : Array[FlatRc] = [FlatRc::{ label: "al" + "pha", nums: [1, 2] }]
   let rc0 = rcs[0]
