@@ -332,6 +332,117 @@ fn int_arith_probe(a : Int, b : Int, c : Int64, d : Int64) -> Int64 {
   (q1 + r1 + s1).to_int64() + q2 + r2 + s2 + u1.to_int64() + u2.to_int64()
 }
 
+// 9. P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `#verify`, `debug_assert`, `panic`.
+fn mut_swap(mut a : Int, mut b : Int) -> Unit {
+  let t = a
+  a = b
+  b = t
+}
+
+fn mut_shift_pair(mut p : Pair32, dx : Int, dy : Int) -> Unit {
+  p = Pair32::{ x: p.x + dx, y: p.y + dy }
+}
+
+fn mut_clamp_early(mut v : Int, mut opt : Option[Int], lo : Int, hi : Int) -> Int {
+  if v < lo {
+    v = lo
+    opt = Some(lo)
+    return -1
+  }
+  if v > hi {
+    v = hi
+    opt = Some(hi)
+    return 1
+  }
+  opt = Some(v)
+  0
+}
+
+fn mut_probe(a : Int, b : Int) -> Int {
+  let mut x = a
+  let mut y = b
+  mut_swap(mut x, mut y)
+  let mut p = Pair32::{ x: x, y: y }
+  mut_shift_pair(mut p, 7, 3)
+  let mut v1 = -5
+  let mut v2 = 99
+  let mut o1 : Option[Int] = None
+  let mut o2 : Option[Int] = None
+  let f1 = mut_clamp_early(mut v1, mut o1, 0, 10)
+  let f2 = mut_clamp_early(mut v2, mut o2, 0, 10)
+  p.x * 1000 + p.y * 100 + v1 * 3 + v2 * 5 + o1.unwrap_or(-9) + o2.unwrap_or(-9) + f1 + f2
+}
+
+fn opt_div(a : Int, b : Int) -> Option[Int] {
+  if b == 0 { None } else { Some(a / b) }
+}
+
+fn opt_chain(a : Int, b : Int, c : Int) -> Option[Int] {
+  let q1 = opt_div(a, b)?
+  let q2 = opt_div(q1 + 5, c)?
+  Some(q2 * 2)
+}
+
+fn res_step(a : Int, b : Int) -> Result[Int, Dir] {
+  if b == 0 {
+    Err(North)
+  } else if a < 0 {
+    Err(South)
+  } else {
+    Ok(a / b)
+  }
+}
+
+fn res_chain(a : Int, b : Int, c : Int) -> Result[Int, Dir] {
+  let x = res_step(a, b)?
+  let y = res_step(x + 4, c)?
+  Ok(y * 3)
+}
+
+fn opt_res_probe() -> Int {
+  let o1 = opt_chain(21, 3, 2)
+  let o2 = opt_chain(21, 0, 2)
+  let o3 : Option[Dir] = Some(West)
+  let o4 : Option[Dir] = None
+  let f_nan = Float::from_bits(2143289344)
+  let of_nan1 : Option[Float] = Some(f_nan)
+  let of_nan2 : Option[Float] = Some(f_nan)
+  let of_z1 : Option[Float] = Some(0.0f)
+  let of_z2 : Option[Float] = Some(-0.0f)
+  let eq_bits =
+    (if o1 == Some(12) { 1 } else { 0 }) +
+    (if o2 == None { 2 } else { 0 }) +
+    (if o3 == Some(West) && o4 == None { 4 } else { 0 }) +
+    (if of_nan1 == of_nan2 { 8 } else { 0 }) +
+    (if of_z1 == of_z2 { 16 } else { 0 }) +
+    (if o1.is_some() && o2.is_none() { 32 } else { 0 })
+  let r1 = res_chain(18, 3, 2)
+  let r2 = res_chain(18, 0, 2)
+  let r3 = res_chain(-2, 3, 2)
+  let r_bits =
+    (if r1 == Ok(15) && r1.is_ok() { 1 } else { 0 }) +
+    (if r2 == Err(North) && r2.is_err() { 2 } else { 0 }) +
+    (if r3 == Err(South) { 4 } else { 0 })
+  let m = match r1 {
+    Ok(v) => v
+    Err(_) => -1
+  }
+  o1.unwrap_or(-1) + o2.unwrap_or(7) + r1.unwrap_or(-2) + r2.unwrap_or(9) + m + eq_bits * 10 + r_bits * 1000
+}
+
+#verify
+fn verify_kernel(a : Int, b : Int, sh : Int) -> Int {
+  debug_assert(b != 0, "b nonzero")
+  let q = a / b
+  let r = a % b
+  (q << sh) + r
+}
+
+fn release_debug_assert_noop(x : Int) -> Int {
+  debug_assert(x > 0, "positive")
+  x + 1
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -376,6 +487,9 @@ pub fn main(world : World) -> Int {
   io_println(world, "f64:" + double_probe(-3.75, 2.25).to_string() + "," + double_probe(0.0, -0.0).to_string())
   io_println(world, "loop:" + loop_probe(120).to_string())
   io_println(world, "arith:" + int_arith_probe(-12345, 7, -987654321L, 19L).to_string())
+  io_println(world, "mut:" + mut_probe(3, 8).to_string())
+  io_println(world, "optres:" + opt_res_probe().to_string())
+  io_println(world, "verify:" + verify_kernel(29, 6, 3).to_string() + "," + release_debug_assert_noop(5).to_string())
   0
 }
 PION
@@ -395,9 +509,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 15 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 23 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=15, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=23, got '$HITS'" >&2
         exit 1
       fi
     fi
@@ -432,4 +546,93 @@ if command -v node >/dev/null 2>&1; then
   fi
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 PIR=0/1 parity)"
+# Trap / panic / debug_assert / #verify checked-arith line-number parity (PIR=0 vs PIR=1).
+cat > "$TMP_DIR/pir_traps.pion" <<'PION'
+#verify
+fn v_div(a : Int, b : Int) -> Int {
+  a / b
+}
+
+#verify
+fn v_shl(a : Int, s : Int) -> Int {
+  a << s
+}
+
+fn do_panic(x : Int) -> Int {
+  if x < 0 {
+    panic("neg_val")
+  }
+  x
+}
+
+fn do_assert(x : Int) -> Int {
+  debug_assert(x > 0, "must_pos")
+  x + 1
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let mode = if args.length() > 1 { args[1] } else { "" }
+  if mode == "div0" {
+    io_println(world, v_div(10, 0).to_string())
+  } else if mode == "divovf" {
+    io_println(world, v_div(-2147483648, -1).to_string())
+  } else if mode == "shl" {
+    io_println(world, v_shl(1, 32).to_string())
+  } else if mode == "panic" {
+    io_println(world, do_panic(-1).to_string())
+  } else if mode == "assert" {
+    io_println(world, do_assert(0).to_string())
+  }
+  0
+}
+PION
+
+for PIR in 0 1; do
+  TSTATS="$TMP_DIR/trap_stats_${PIR}.err"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_trap_dev_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+    "$PIONC" build -o "$TMP_DIR/trap_dev_${PIR}" "$TMP_DIR/pir_traps.pion" 2> "$TSTATS"; then
+    cat "$TSTATS" >&2
+    echo "FAIL: p145_pir_diff traps dev build failed (PIR=$PIR)" >&2
+    exit 1
+  fi
+  if [ "$PIR" = "1" ]; then
+    THITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$TSTATS" | head -n 1)
+    if [ -z "$THITS" ] || [ "$THITS" -lt 4 ]; then
+      cat "$TSTATS" >&2
+      echo "FAIL: p145_pir_diff traps PIR=1 expected hits>=4, got '$THITS'" >&2
+      exit 1
+    fi
+  fi
+  PION_CACHE_DIR="$TMP_DIR/cas_trap_rel_${PIR}" PION_PIR="$PIR" \
+    "$PIONC" build --release -o "$TMP_DIR/trap_rel_${PIR}" "$TMP_DIR/pir_traps.pion"
+done
+
+for CASE in div0 divovf shl panic assert; do
+  set +e
+  "$TMP_DIR/trap_dev_0" "$CASE" > "$TMP_DIR/t_${CASE}_0.out" 2> "$TMP_DIR/t_${CASE}_0.err"
+  RC0=$?
+  "$TMP_DIR/trap_dev_1" "$CASE" > "$TMP_DIR/t_${CASE}_1.out" 2> "$TMP_DIR/t_${CASE}_1.err"
+  RC1=$?
+  set -e
+  if [ "$RC0" -eq 0 ] || [ "$RC1" -eq 0 ]; then
+    echo "FAIL: p145_pir_diff trap case $CASE unexpectedly exited 0 (rc0=$RC0 rc1=$RC1)" >&2
+    exit 1
+  fi
+  if ! cmp -s "$TMP_DIR/t_${CASE}_0.err" "$TMP_DIR/t_${CASE}_1.err"; then
+    diff -u "$TMP_DIR/t_${CASE}_0.err" "$TMP_DIR/t_${CASE}_1.err" >&2 || true
+    echo "FAIL: p145_pir_diff trap stderr mismatch on $CASE" >&2
+    exit 1
+  fi
+done
+
+# Under --release, debug_assert(0 > 0, "must_pos") must be a no-op (prints "1", exit 0).
+"$TMP_DIR/trap_rel_0" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_0.out"
+"$TMP_DIR/trap_rel_1" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_1.out"
+if ! cmp -s "$TMP_DIR/t_rel_assert_0.out" "$TMP_DIR/t_rel_assert_1.out" || \
+   [ "$(cat "$TMP_DIR/t_rel_assert_1.out")" != "1" ]; then
+  echo "FAIL: p145_pir_diff --release debug_assert mismatch" >&2
+  exit 1
+fi
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 5x trap/line-number PIR=0/1 parity)"
