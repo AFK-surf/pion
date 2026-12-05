@@ -1,0 +1,291 @@
+///| Wall-clock checkpoints belong to the driver. Workers return timings with
+///| their existing completion messages, never by mutating this shared state.
+struct DrvCompileDiag {
+  started : Int64
+  phases : Map[String, Int64]
+  units : Array[DrvCompileUnitDiag]
+  reasons : Map[String, Int]
+  mut hits : Int
+  mut misses : Int
+  mut cas_scope : String
+  mut racy_stat_reads : Int
+  prior_sources : Map[String, String]
+}
+
+///|
+struct DrvCompileUnitDiag {
+  name : String
+  emit : Int64
+  rc : Int64
+  qbe : Int64
+  completed : Int64
+}
+
+///|
+fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] {
+  if path == "" {
+    return None
+  }
+  Some(DrvCompileDiag::{
+    started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
+    hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
+  })
+}
+
+///|
+fn drv_diag_now(world : World, diag : Option[DrvCompileDiag]) -> Int64 {
+  if diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
+}
+
+///|
+fn drv_diag_elapsed(start : Int64, end : Int64) -> Int64 {
+  if end > start { end - start } else { 0L }
+}
+
+///|
+fn drv_diag_add(diag : DrvCompileDiag, phase : String, ms : Int64) -> Unit {
+  let prior = match diag.phases.get(phase) {
+    Some(v) => v
+    None => 0L
+  }
+  diag.phases.set(phase, prior + ms)
+}
+
+///|
+fn drv_diag_phase(world : World, diag : Option[DrvCompileDiag], phase : String, start : Int64) -> Unit {
+  match diag {
+    Some(d) => drv_diag_add(d, phase, drv_diag_elapsed(start, clock_monotonic_us() / 1000L))
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_frontend(world : World, diag : Option[DrvCompileDiag]) -> Option[(String) -> Unit] {
+  match diag {
+    None => None
+    Some(d) => {
+      let time = [clock_monotonic_us() / 1000L]
+      Some(fn(phase : String) -> Unit {
+        let now = clock_monotonic_us() / 1000L
+        drv_diag_add(d, phase, drv_diag_elapsed(time[0], now))
+        time[0] = now
+      })
+    }
+  }
+}
+
+///|
+fn drv_diag_wasm_stage(diag : DrvCompileDiag, label : String, duration : Int64) -> Unit {
+  let phase = if drv_starts_with(label, "wasm_outline(") {
+    "wasm_outline"
+  } else if drv_starts_with(label, "wasm_compile_func(") || drv_starts_with(label, "wasm_builtins(") {
+    "wasm_compile"
+  } else if drv_starts_with(label, "wasm_sections_and_bytes(") {
+    "link"
+  } else {
+    "wasm_prepare"
+  }
+  drv_diag_add(diag, phase, duration)
+}
+
+///|
+fn drv_diag_cas(d : DrvCompileDiag, cache_scope : String, hit : Bool, reason : String) -> Unit {
+  d.cas_scope = cache_scope
+  if hit {
+    d.hits = d.hits + 1
+  } else {
+    d.misses = d.misses + 1
+    let prior = match d.reasons.get(reason) {
+      Some(n) => n
+      None => 0
+    }
+    d.reasons.set(reason, prior + 1)
+  }
+}
+
+///|
+fn drv_diag_unit_ms(unit : DrvCompileUnitDiag) -> Int64 {
+  unit.emit + unit.rc + unit.qbe
+}
+
+///|
+fn drv_diag_rank_units(d : DrvCompileDiag) -> Array[DrvCompileUnitDiag] {
+  let top : Array[DrvCompileUnitDiag] = []
+  for u in d.units {
+    let mut i = 0
+    while i < top.length() && (drv_diag_unit_ms(top[i]) > drv_diag_unit_ms(u) ||
+      (drv_diag_unit_ms(top[i]) == drv_diag_unit_ms(u) && top[i].name <= u.name)) {
+      i = i + 1
+    }
+    if i < 5 {
+      top.push(u)
+      let mut pos = top.length() - 1
+      while pos > i {
+        top[pos] = top[pos - 1]
+        pos = pos - 1
+      }
+      top[i] = u
+      if top.length() > 5 { let _ = top.pop() }
+    }
+  }
+  top
+}
+
+///|
+fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, ok : Bool) -> String {
+  let wall = drv_diag_elapsed(d.started, clock_monotonic_us() / 1000L)
+  let top = drv_diag_rank_units(d)
+  let mut tail : Option[DrvCompileUnitDiag] = None
+  for unit in d.units {
+    match tail {
+      Some(prior) =>
+        if unit.completed > prior.completed ||
+          (unit.completed == prior.completed && unit.name < prior.name) { tail = Some(unit) }
+      None => tail = Some(unit)
+    }
+  }
+  let names : Array[String] = [
+    "parse", "typecheck", "sig", "emit", "inline_rc", "qbe",
+    "wasm_prepare", "wasm_outline", "wasm_compile", "workspace_objects", "serial_emit_and_rc", "link",
+  ]
+  let out = StringBuilder()
+  out.write_string("{\"ok\":" + (if ok { "true" } else { "false" }) +
+    ",\"target\":" + json_quote(target) + ",\"wall_ms\":" + wall.to_string() +
+    ",\n  \"critical_path\":{")
+  let mut i = 0
+  let mut covered = 0L
+  for phase in names {
+    if i > 0 { out.write_string(",") }
+    let value = match d.phases.get(phase) {
+      Some(t) => Some(t)
+      None =>
+        match tail {
+          Some(unit) =>
+            if phase == "emit" { Some(unit.emit) }
+            else if phase == "inline_rc" { Some(unit.rc) }
+            else if phase == "qbe" { Some(unit.qbe) }
+            else { None }
+          None => None
+        }
+    }
+    out.write_string("\n    " + json_quote(phase) + ":")
+    match value {
+      Some(ms) => {
+        covered = covered + ms
+        let pct = if wall > 0L { ms * 100L / wall } else { 0L }
+        out.write_string("{\"ms\":" + ms.to_string() + ",\"wall_pct\":" + pct.to_string() + "}")
+      }
+      None => out.write_string("null")
+    }
+    i = i + 1
+  }
+  if tail is Some(unit) {
+    out.write_string(",\n    \"tail_unit\":" + json_quote(unit.name))
+  }
+  out.write_string(",\n    \"unattributed_ms\":" + drv_diag_elapsed(covered, wall).to_string() +
+    ",\"model\":\"observed serial stages plus last completed measured unit; null is unobserved\"},\n  \"top_units\":[")
+  i = 0
+  for unit in top {
+    if i > 0 { out.write_string(",") }
+    out.write_string("\n    {\"unit\":" + json_quote(unit.name) + ",\"ms\":" + drv_diag_unit_ms(unit).to_string() +
+      ",\"emit_ms\":" + unit.emit.to_string() + ",\"inline_rc_ms\":" + unit.rc.to_string() +
+      ",\"qbe_ms\":" + unit.qbe.to_string() + "}")
+    i = i + 1
+  }
+  out.write_string("],\n  \"cas\":{\"scope\":" + json_quote(d.cas_scope) +
+    ",\"hit\":" + d.hits.to_string() + ",\"miss\":" + d.misses.to_string() +
+    ",\"racy_stat_reads\":" + d.racy_stat_reads.to_string() + ",\"miss_reasons\":{")
+  let reasons : Array[String] = ["cold", "src_changed", "dep_sig_changed", "cold_or_key_changed", "source_signature_absent", "unit_key_changed_or_evicted",
+    "artifact_missing_or_invalid", "cache_bypassed"]
+  i = 0
+  for reason in reasons {
+    match d.reasons.get(reason) {
+      Some(n) => {
+        if i > 0 { out.write_string(",") }
+        out.write_string(json_quote(reason) + ":" + n.to_string())
+        i = i + 1
+      }
+      None => ()
+    }
+  }
+  out.write_string("}}}")
+  out.to_string()
+}
+
+///|
+fn drv_diag_unit_wire(mi : Int, emit_ms : Int64, rc_ms : Int64, qbe_started : Int64) -> String {
+  let completed = drv_diag_clock(true)
+  let qbe_ms = drv_diag_elapsed(qbe_started, completed)
+  "diag\t" + mi.to_string() + "\t" + emit_ms.to_string() + "\t" + rc_ms.to_string() +
+    "\t" + qbe_ms.to_string() + "\t" + completed.to_string()
+}
+
+///|
+fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : Array[Int], paths : Array[String]) -> Unit {
+  if parts.length() != 6 {
+    return
+  }
+  match parts[1].to_int() {
+    Some(mi) =>
+      if mi >= 0 && mi < misses.length() {
+        d.units.push(DrvCompileUnitDiag::{
+          name: paths[misses[mi]], emit: drv_diag_number(parts[2]), rc: drv_diag_number(parts[3]),
+          qbe: drv_diag_number(parts[4]), completed: drv_diag_number(parts[5]),
+        })
+      }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_clock(enabled : Bool) -> Int64 {
+  if enabled { clock_monotonic_us() / 1000L } else { 0L }
+}
+
+
+///|
+fn drv_diag_number(text : String) -> Int64 {
+  match text.to_int64() {
+    Some(n) => n
+    None => 0L
+  }
+}
+
+
+///| Reconstruct an older unit action key only from verified source/signature
+///| sidecars for the same ordered path list, target and compiler fingerprint.
+fn drv_diag_prior_signature(
+  world : World,
+  d : DrvCompileDiag,
+  cache_dir : String,
+  compiler_fp : String,
+  pkg : String,
+  paths : Array[String],
+  entry_tag : String,
+) -> String {
+  if d.prior_sources.length() != paths.length() {
+    return ""
+  }
+  let prefix = drv_prefix16(compiler_fp)
+  let sig_hashes : Array[String] = []
+  for path in paths {
+    let old_source = match d.prior_sources.get(path) {
+      Some(hash) => hash
+      None => return ""
+    }
+    match drv_read_usig_sigh(world, cache_dir, prefix + "_" + old_source) {
+      Some(hash) => sig_hashes.push(hash)
+      None => return ""
+    }
+  }
+  let prior_key = drv_fsum_key(compiler_fp, pkg, sig_hashes)
+  match fs_read(world, drv_fsum_path(cache_dir, prior_key)) {
+    Ok(text) =>
+      match drv_fsum_decode(text) {
+        Some(prior) =>
+          if entry_tag == "" { prior.sigs_hash } else { sha256_hex(prior.sigs_hash + entry_tag) }
+        None => ""
+      }
+    Err(_) => ""
+  }
+}

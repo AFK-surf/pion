@@ -174,7 +174,7 @@ PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$CAS_S1" "$OUT_DIR/pionc0" build 
   --emit-ssa "$OUT_DIR/stage1.ssa" \
   -o "$OUT_DIR/pionc1" \
   "$COMPILER_DIR/src/core" \
-  "$COMPILER_DIR/src/cli/main.pion"
+  "$COMPILER_DIR/src/cli"
 T_S1_1=$(now_ms)
 S1_MS=$((T_S1_1 - T_S1_0))
 S1_SSA_LINES=$(wc -l < "$OUT_DIR/stage1.ssa" | tr -d ' ')
@@ -191,7 +191,7 @@ PION_RT_LIB="$PION_RT_CLI_LIB" PION_CACHE_DIR="$CAS_S2" "$OUT_DIR/pionc1" build 
   --emit-ssa "$OUT_DIR/stage2.ssa" \
   -o "$OUT_DIR/pionc2" \
   "$COMPILER_DIR/src/core" \
-  "$COMPILER_DIR/src/cli/main.pion"
+  "$COMPILER_DIR/src/cli"
 T_S2_1=$(now_ms)
 S2_MS=$((T_S2_1 - T_S2_0))
 S2_SSA_LINES=$(wc -l < "$OUT_DIR/stage2.ssa" | tr -d ' ')
@@ -216,7 +216,7 @@ else
     --emit-ssa "$OUT_DIR/stage3.ssa" \
     -o "$OUT_DIR/pionc3" \
     "$COMPILER_DIR/src/core" \
-    "$COMPILER_DIR/src/cli/main.pion"
+    "$COMPILER_DIR/src/cli"
   $SHA_CMD "$OUT_DIR/stage2.ssa" "$OUT_DIR/stage3.ssa"
   cmp "$OUT_DIR/stage2.ssa" "$OUT_DIR/stage3.ssa"
   echo "SSA fixed-point (Stage 2 == Stage 3): BIT-FOR-BIT IDENTICAL"
@@ -244,7 +244,7 @@ if [ "$SELF_CORE_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
   exit 1
 fi
 
-SELF_ALL_OUT=$("$PIONC2" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli/main.pion")
+SELF_ALL_OUT=$("$PIONC2" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
 printf 'pionc2 check core + cli        -> %s\n' "$SELF_ALL_OUT"
 if [ "$SELF_ALL_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: pionc2 check core + cli failed" >&2

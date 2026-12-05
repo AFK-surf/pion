@@ -322,7 +322,7 @@ T_S3_0="$(now_ms)"
 (cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
   --emit-ssa "$TMP_DIR/win_stage3.ssa" \
   compiler/src/core \
-  compiler/src/cli/main.pion)
+  compiler/src/cli)
 "$OUT_DIR/qbe.exe" --strict-jnz -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win_s3.o" "$TMP_DIR/win_stage3.ssa"
 "$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
   -o "$TMP_DIR/pionc_win_s3.exe"
@@ -364,7 +364,7 @@ T_S4_0="$(now_ms)"
   --emit-ssa "$TMP_DIR/win_stage4.ssa" \
   -o "$TMP_DIR/pionc_win_s4.exe" \
   compiler/src/core \
-  compiler/src/cli/main.pion)
+  compiler/src/cli)
 T_S4_1="$(now_ms)"
 S4_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s4.exe" | tr -d ' ')"
 echo "Windows ${WIN_ARCH} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
@@ -383,7 +383,7 @@ if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
     --emit-ssa "$TMP_DIR/win_stage5.ssa" \
     -o "$TMP_DIR/pionc_win_s5.exe" \
     compiler/src/core \
-    compiler/src/cli/main.pion)
+    compiler/src/cli)
   FP_A=4
   FP_B=5
 fi

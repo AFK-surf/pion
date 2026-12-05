@@ -3824,13 +3824,18 @@ fn drv_finish_and_stage_unit(
   prefix : String,
   allow_split : Bool,
   stage_dir~ : String = "",
+  rc_measure~ : Option[Array[Int64]] = None,
 ) -> Result[DrvUnitChunks, String] {
+  let rc_started = drv_diag_clock(rc_measure is Some(_))
   let text = if cleanup_par <= 0 {
     drv_finish_unit_ssa(raw, release, mask, no_inline_rc)
   } else if release && !no_inline_rc {
     drv_inline_rc_ssa(world, raw, mask, cleanup_par)
   } else {
     drv_cleanup_ssa(world, raw, mask, cleanup_par)
+  }
+  if rc_measure is Some(t) {
+    t[0] = drv_diag_elapsed(rc_started, drv_diag_clock(true))
   }
   if keep_path.length() > 0 && !drv_write_cas_text_atomic(world, keep_path, text) {
     return Err("failed to write CAS unit ssa: " + keep_path)
@@ -17816,6 +17821,7 @@ fn drv_build_workspace_objects_entry(
   pin : DrvCasPinSession,
   no_inline_rc : Bool,
   emit_syms : Bool,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -17843,6 +17849,7 @@ fn drv_build_workspace_objects_entry(
     pin,
     no_inline_rc,
     emit_syms,
+    diag=diag,
   )
 }
 
@@ -18447,6 +18454,7 @@ fn drv_build_nodes_objects_entry(
   pin : DrvCasPinSession,
   no_inline_rc : Bool,
   emit_syms : Bool,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -18477,6 +18485,7 @@ fn drv_build_nodes_objects_entry(
   }
 
   let cache_dir = drv_resolve_cache_dir(world)
+  let diag_cold = diag is Some(_) && !fs_is_dir(world, cache_dir + "/obj")
   let _ = fs_mkdir_p(world, cache_dir + "/sig")
   let _ = fs_mkdir_p(world, cache_dir + "/ssa")
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -18567,6 +18576,9 @@ fn drv_build_nodes_objects_entry(
     if is_entry && !include_entry {
       k = k + 1
       continue
+    }
+    if diag is Some(d) {
+      drv_diag_cas(d, "native_workspace_packages", !dag.pkg_was_miss[k], if diag_cold { "cold" } else { "cold_or_key_changed" })
     }
     drv_cas_pin_add(pin, dag.pkg_keys[k])
     if dag.pkg_was_miss[k] {
@@ -19106,6 +19118,7 @@ fn drv_build_wasm_targets_ex(
   prof_mask : Int,
   caller_pin : Option[DrvCasPinSession],
   inline_loaded : Option[DrvLoaded],
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[String, String] {
   let effective_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
   let effective_wasm_names = wasm_names || prof_mask != 0
@@ -19116,7 +19129,7 @@ fn drv_build_wasm_targets_ex(
   let trace_cas = drv_env_str(world, "PION_TRACE_CAS") == "1" ||
     drv_env_str(world, "PION_CAS_TRACE") == "1"
   let trace_time = drv_env_str(world, "PION_TRACE_WASM_TIME") == "1"
-  let t_wasm_start = if trace_time { clock_now_ms(world) } else { 0L }
+  let t_wasm_start = if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
   let no_wasm_opt = drv_env_str(world, "PION_NO_WASM_OPT") == "1"
   let wopt_bin = if release {
     match drv_resolve_wasm_opt(world) {
@@ -19211,6 +19224,7 @@ fn drv_build_wasm_targets_ex(
         let link_key_sb = StringBuilder()
         let mut k = 0
         while k < n {
+          if diag is Some(d) { drv_diag_cas(d, "wasm_package_ssa", !dag.pkg_was_miss[k], "cold_or_key_changed") }
           drv_cas_pin_add(pin, dag.pkg_keys[k])
           if dag.pkg_was_miss[k] {
             new_keys.push(dag.pkg_keys[k])
@@ -19299,7 +19313,7 @@ fn drv_build_wasm_targets_ex(
             "[cas-wasm-bin] MISS key=" + drv_prefix16(wasm_bin_key),
           )
         }
-        let t_pkgs_done = if trace_time { clock_now_ms(world) } else { 0L }
+        let t_pkgs_done = if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
         if trace_time {
           io_eprintln(
             world,
@@ -19335,7 +19349,7 @@ fn drv_build_wasm_targets_ex(
             pin,
           )
         }
-        let t_ns_done = if trace_time { clock_now_ms(world) } else { 0L }
+        let t_ns_done = if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
         if trace_time {
           io_eprintln(
             world,
@@ -19392,11 +19406,13 @@ fn drv_build_wasm_targets_ex(
           merged_wasm_syms = msb.to_string()
         }
         let par_hooks = drv_wasm_par_hooks(world, jobs)
-        let t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
-        let wasm_res = if trace_time {
+        let t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
+        let wasm_res = if trace_time || diag is Some(_) {
           emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
-            let now = clock_now_ms(world)
-            io_eprintln(world, "[wasm-time] " + label + "=" + (now - t_stage[0]).to_string() + "ms")
+            let now = clock_monotonic_us() / 1000L
+            let duration = drv_diag_elapsed(t_stage[0], now)
+            if trace_time { io_eprintln(world, "[wasm-time] " + label + "=" + duration.to_string() + "ms") }
+            if diag is Some(d) { drv_diag_wasm_stage(d, label, duration) }
             t_stage[0] = now
           }, par_hooks)
         } else {
@@ -19574,12 +19590,16 @@ fn drv_build_wasm_targets_ex(
       no_main,
       drv_j2_disable_mask(world),
       emit_syms=prof_mask != 0,
+      on_phase=drv_diag_frontend(world, diag),
     ) {
       Err(diag_json) => return Err(diag_json)
       Ok(c) => c
     }
     compiled_syms = compiled.syms_sidecar
+    let clean_started = drv_diag_now(world, diag)
     all_ssa = cleanup_wasm32_rc_ssa_opts(compiled.ssa, drv_j2_disable_mask(world))
+    drv_diag_phase(world, diag, "inline_rc", clean_started)
+    if diag is Some(d) { drv_diag_cas(d, "wasm_monolithic_codegen", false, "cache_bypassed") }
   }
 
   if emit_ssa_path != "" {
@@ -19590,11 +19610,13 @@ fn drv_build_wasm_targets_ex(
   }
 
   let sf_par_hooks = drv_wasm_par_hooks(world, jobs)
-  let sf_t_stage : Array[Int64] = [if trace_time { clock_now_ms(world) } else { 0L }]
-  let sf_wasm_res = if trace_time {
+  let sf_t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
+  let sf_wasm_res = if trace_time || diag is Some(_) {
     emit_wasm_from_ssa_units_prof_flags_checked_par([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
-      let now = clock_now_ms(world)
-      io_eprintln(world, "[wasm-time] " + label + "=" + (now - sf_t_stage[0]).to_string() + "ms")
+      let now = clock_monotonic_us() / 1000L
+      let duration = drv_diag_elapsed(sf_t_stage[0], now)
+      if trace_time { io_eprintln(world, "[wasm-time] " + label + "=" + duration.to_string() + "ms") }
+      if diag is Some(d) { drv_diag_wasm_stage(d, label, duration) }
       sf_t_stage[0] = now
     }, sf_par_hooks)
   } else {
@@ -19639,6 +19661,7 @@ fn drv_build_wasm_targets_ex(
   } else {
     drv_cas_pin_none()
   }
+  let publish_started = drv_diag_now(world, diag)
   let write_res : Result[String, String] = if out_bin_arg != "" {
     drv_ensure_parent_dir(world, out_bin_arg)
     drv_write_wasm_out(
@@ -19663,6 +19686,7 @@ fn drv_build_wasm_targets_ex(
       wkey,
     )
   }
+  drv_diag_phase(world, diag, "link", publish_started)
   match write_res {
     Ok(p) => {
       if prof_mask != 0 && compiled_syms.length() > 0 {
@@ -20036,6 +20060,7 @@ fn drv_prehash_stat_cached(
   paths : Array[String],
   sources : Array[String],
   pre_fps : Array[String],
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Array[String] {
   let n = paths.length()
   let fps : Array[String] = []
@@ -20070,6 +20095,7 @@ fn drv_prehash_stat_cached(
         let cols = lines[li].split("\t")
         if cols.length() == 3 && cols[2].length() == 64 && drv_is_lower_hex_slice(cols[2], 0, 64) {
           known.set(cols[0] + "\t" + cols[1], cols[2])
+          if diag is Some(d) { d.prior_sources.set(cols[0], cols[2]) }
         }
         li = li + 1
       }
@@ -20105,6 +20131,14 @@ fn drv_prehash_stat_cached(
   while mi < miss_idx.length() {
     let idx = miss_idx[mi]
     out[idx] = fresh[mi]
+    if diag is Some(d) {
+      if fps[idx] == "" {
+        match drv_cli_stat_fp(world, paths[idx]) {
+          Some(fp) => if drv_starts_with(fp, "r:") { d.racy_stat_reads = d.racy_stat_reads + 1 }
+          None => ()
+        }
+      }
+    }
     if fps[idx].length() > 2 && str_code_at(fps[idx], 0) == 115 {
       record = true
     }
@@ -20850,6 +20884,7 @@ fn drv_fork_unit_emitters(
   n : Int,
   usig_bases : Array[String],
   usig_todo : Array[Int],
+  measure : Bool,
 ) -> DrvEmitForks {
   let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
   let n_miss = order.length()
@@ -20903,7 +20938,7 @@ fn drv_fork_unit_emitters(
           world, prep, tasks_rd, events_wr, stage.dir, miss_indices, unit_keys,
           release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
           keep_unit_ssa, ssa_paths, prefixes, cache_dir, chunk_fp, allow_split,
-          heavy_mi, n, usig_bases, usig_todo,
+          heavy_mi, n, usig_bases, usig_todo, measure,
         )
         c_cli_exit_worker(rc)
       }
@@ -20956,6 +20991,7 @@ fn drv_unit_emit_worker(
   n : Int,
   usig_bases : Array[String],
   usig_todo : Array[Int],
+  measure : Bool,
 ) -> Int {
   let n_miss = miss_indices.length()
   while true {
@@ -20975,14 +21011,21 @@ fn drv_unit_emit_worker(
       continue
     }
     let idx = miss_indices[mi]
+    let emit_started = drv_diag_clock(measure)
     let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms)
+    let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure))
     if emit_syms && ures.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
     }
     let cleanup_par = if mi == heavy_mi { n } else { 0 }
     let keep = if keep_unit_ssa { ssa_paths[mi] } else { "" }
-    match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir) {
+    let rc_measure = if measure { Some([0L]) } else { None }
+    match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir, rc_measure=rc_measure) {
       Ok(st) => {
+        if rc_measure is Some(clock) {
+          let _ = fs_write(world, drv_unit_stage_path(stage_dir, mi) + ".diag",
+            emit_ms.to_string() + "\t" + clock[0].to_string())
+        }
         let wrote = match fs_write(world, drv_unit_stage_path(stage_dir, mi), drv_unit_stage_text(mi, st, cache_dir, stage_dir)) {
           Ok(_) => true
           Err(_) => false
@@ -21023,6 +21066,7 @@ fn drv_build_targets(
   locked : Bool,
   offline : Bool,
   prof_mask : Int,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[String, String] {
   drv_build_targets_with_pin(
     world,
@@ -21048,6 +21092,7 @@ fn drv_build_targets(
     prof_mask,
     None,
     None,
+    diag=diag,
   )
 }
 
@@ -21076,6 +21121,7 @@ fn drv_build_targets_with_pin(
   prof_mask : Int,
   caller_pin : Option[DrvCasPinSession],
   inline_loaded : Option[DrvLoaded],
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
     return drv_build_wasm_targets_ex(
@@ -21095,6 +21141,7 @@ fn drv_build_targets_with_pin(
       prof_mask,
       caller_pin,
       inline_loaded,
+      diag=diag,
     )
   }
   if prof_mask != 0 {
@@ -21126,6 +21173,7 @@ fn drv_build_targets_with_pin(
         let cache_dir = drv_resolve_cache_dir(world)
         let pin = drv_cas_pin_open(world, cache_dir)
         pin.handoff = caller_pin
+        let workspace_started = drv_diag_now(world, diag)
         let built = match drv_build_workspace_objects_entry(
           world,
           root_dir,
@@ -21143,6 +21191,7 @@ fn drv_build_targets_with_pin(
           pin,
           no_inline_rc,
           emit_syms,
+          diag=diag,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -21218,6 +21267,7 @@ fn drv_build_targets_with_pin(
           drv_cas_post_run_evict(world, cache_dir, pin, [])
           return res
         }
+        drv_diag_phase(world, diag, "workspace_objects", workspace_started)
         let root_pkg = built.root_pkg_name
         let apple_tools = drv_probe_apple_tools(world, qbe_target)
         let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
@@ -21234,6 +21284,7 @@ fn drv_build_targets_with_pin(
           }
           Ok(v) => v
         }
+        let ws_link_started = drv_diag_now(world, diag)
         let linked_res = drv_link_native_bin_cached(
           world,
           cache_dir,
@@ -21253,6 +21304,7 @@ fn drv_build_targets_with_pin(
           built.file_hash_memo,
           pin,
         )
+        drv_diag_phase(world, diag, "link", ws_link_started)
         match linked_res {
           Ok(bin_path) => {
             if prof_mask != 0 {
@@ -21288,11 +21340,12 @@ fn drv_build_targets_with_pin(
   let sources = loaded.sources
 
   let cache_dir = drv_resolve_cache_dir(world)
+  let diag_cold = diag is Some(_) && !fs_is_dir(world, cache_dir + "/obj")
   // Keep parsing and type checking on the single-thread RC path.
   // Only multi-file unit builds use `hstat/` (single-file and `-e`/stdin
   // builds hash directly without creating per-script `hstat/*.tsv` files).
   let src_hashes = if inline_loaded is None && paths.length() > 1 {
-    drv_prehash_stat_cached(world, cache_dir, paths, sources, pre_fps)
+    drv_prehash_stat_cached(world, cache_dir, paths, sources, pre_fps, diag=diag)
   } else {
     drv_parallel_prehash(world, sources, 1)
   }
@@ -21459,6 +21512,7 @@ fn drv_build_targets_with_pin(
     let usig_state : Array[Int] = []
 
     if n_usig_hits > 0 {
+      let parse_started = drv_diag_now(world, diag)
       let parse_diags : Array[Diagnostic] = []
       ui = 0
       while ui < n_units {
@@ -21481,6 +21535,8 @@ fn drv_build_targets_with_pin(
       if parse_diags.length() > 0 {
         return Err(check_result_to_json(parse_diags))
       }
+      drv_diag_phase(world, diag, "parse", parse_started)
+      let sig_started = drv_diag_now(world, diag)
       let summary = match drv_cached_file_sigs_summary(
         world,
         cache_dir,
@@ -21501,8 +21557,9 @@ fn drv_build_targets_with_pin(
         Ok(v) => v
         Err(e) => return Err(e)
       }
+      drv_diag_phase(world, diag, "sig", sig_started)
       if summary.const_has_cycle || summary.const_has_ambiguous_method {
-        let prep = match cli_prepare_qbe_units(pkg_name, paths, sources) {
+        let prep = match cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) {
           Err(diag_json) => return Err(diag_json)
           Ok(p) => p
         }
@@ -21520,7 +21577,7 @@ fn drv_build_targets_with_pin(
         unit_fn_effects = summary.unit_fn_effects
       }
     } else {
-      let prep = match cli_prepare_qbe_units(pkg_name, paths, sources) {
+      let prep = match cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) {
         Err(diag_json) => return Err(diag_json)
         Ok(p) => p
       }
@@ -21660,6 +21717,31 @@ fn drv_build_targets_with_pin(
         miss_indices.push(ui)
       }
       ui = ui + 1
+    }
+    match diag {
+      Some(d) => {
+        d.cas_scope = "native_units"
+        let previous_sig = if miss_indices.length() > 0 {
+          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag)
+        } else { "" }
+        let mut index = 0
+        while index < n_units {
+          let previous_source = match d.prior_sources.get(paths[index]) { Some(hash) => hash; None => "" }
+          let reason = if !is_miss[index] { "" }
+            else if drv_is_regular_file(drv_unit_manifest_path(cache_dir, unit_keys[index])) { "artifact_missing_or_invalid" }
+            else if diag_cold { "cold" }
+            else if previous_source != "" && previous_source != src_hashes[index] { "src_changed" }
+            else if previous_source == src_hashes[index] && previous_sig != "" && previous_sig != unit_sigs_hash &&
+              drv_is_regular_file(drv_unit_manifest_path(cache_dir, cas_compute_unit_key(
+                pkg_name, index, paths[index], src_hashes[index], previous_sig, qbe_target, release, compiler_fp,
+              ))) { "dep_sig_changed" }
+            else if !has_usig[index] { "source_signature_absent" }
+            else { "unit_key_changed_or_evicted" }
+          drv_diag_cas(d, "native_units", !is_miss[index], reason)
+          index = index + 1
+        }
+      }
+      None => ()
     }
     let pkg_key = sha256_hex(pkg_key_sb.to_string())
     let keep_unit_ssa = drv_keep_native_ssa(world)
@@ -21811,6 +21893,7 @@ fn drv_build_targets_with_pin(
       let prep = match prep_opt {
         Some(p) => p
         None => {
+          let selective_parse_started = drv_diag_now(world, diag)
           // Incremental selective frontend: parse full source only for missed/uncached units,
           // and lightweight `.stub` for cached unchanged units!
           let files : Array[SourceFile] = []
@@ -21867,6 +21950,8 @@ fn drv_build_targets_with_pin(
           if parse_diags.length() > 0 {
             return Err(check_result_to_json(parse_diags))
           }
+          drv_diag_phase(world, diag, "parse", selective_parse_started)
+          let check_started = drv_diag_now(world, diag)
           let sel = match cli_prepare_qbe_units_selective(
             pkg_name,
             files,
@@ -21879,6 +21964,7 @@ fn drv_build_targets_with_pin(
             Err(diag_json) => return Err(diag_json)
             Ok(p) => p
           }
+          drv_diag_phase(world, diag, "typecheck", check_started)
           has_main = sel.has_main
           // Save newly validated dirty units' .sig and .stub to CAS
           ui = 0
@@ -21915,6 +22001,7 @@ fn drv_build_targets_with_pin(
       if direct_obj && jobs > 1 && miss_indices.length() > 0 {
         prep_opt = Some(prep)
       } else {
+        let serial_emit_started = drv_diag_now(world, diag)
         let mut mi = 0
         while mi < miss_indices.length() {
           let idx = miss_indices[mi]
@@ -21926,6 +22013,7 @@ fn drv_build_targets_with_pin(
           }
           mi = mi + 1
         }
+        drv_diag_phase(world, diag, "serial_emit_and_rc", serial_emit_started)
       }
     }
 
@@ -22066,7 +22154,8 @@ fn drv_build_targets_with_pin(
       // compile them.
       let nw = if n_miss < jobs { n_miss } else { jobs }
       let err_ch : Channel[String] = Channel::new(n_miss)
-      let plan_ch : Channel[String] = Channel::new(n_miss + 1)
+      let measure_units = diag is Some(_)
+      let plan_ch : Channel[String] = Channel::new(if measure_units { 2 * n_miss + 1 } else { n_miss + 1 })
       let prep = match prep_opt {
         Some(p) => p
         None => return Err("missing prepared package for unit emission")
@@ -22129,17 +22218,25 @@ fn drv_build_targets_with_pin(
         // A lone unit: emit, finish, stage and compile on this thread, as
         // the file path did (no second heap growing beside the emitter's).
         let mi = order[0]
+        let emit_started = drv_diag_clock(measure_units)
+        let rc_measure = if measure_units { Some([0L]) } else { None }
+        let mut emit_ms = 0L
         let job = {
           let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
+          emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
           if emit_syms && ures.syms_sidecar.length() > 0 {
             let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
           }
-          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split)
+          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, rc_measure=rc_measure)
         }
         match job {
           Ok(st) => {
             let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
+            let qbe_started = drv_diag_clock(measure_units)
             let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots)
+            if rc_measure is Some(t) {
+              let _ = plan_ch.send(drv_diag_unit_wire(mi, emit_ms, t[0], qbe_started))
+            }
             if err != "" {
               let _ = err_ch.send(err)
             }
@@ -22159,7 +22256,7 @@ fn drv_build_targets_with_pin(
           world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
           no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
           prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, nw,
-          usig_bases_all, usig_todo,
+          usig_bases_all, usig_todo, measure_units,
         )
         let forked = forks.pids.length() > 0
         let fork_stage_dir = forks.stage.dir
@@ -22171,13 +22268,29 @@ fn drv_build_targets_with_pin(
             spawn(s, fn() -> Unit {
               while true {
                 let mut job = DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [] }
+                let mut unit = -1
+                let mut emit_ms = 0L
+                let mut rc_ms = 0L
                 match inbox.recv() {
-                  Some((mi, staged, payload)) =>
+                  Some((mi, staged, payload)) => {
+                    unit = mi
                     if staged {
                       match drv_parse_unit_stage_text(mi, payload, cache_dir, fork_stage_dir) {
                         Some(st) => {
                           let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
                           job = st
+                          if measure_units {
+                            match fs_read(world, drv_unit_stage_path(fork_stage_dir, mi) + ".diag") {
+                              Ok(line) => {
+                                let parts = line.split("\t")
+                                if parts.length() == 2 {
+                                  emit_ms = drv_diag_number(parts[0])
+                                  rc_ms = drv_diag_number(parts[1])
+                                }
+                              }
+                              Err(_) => unit = -1
+                            }
+                          }
                         }
                         None => {
                           let _ = err_ch.send("malformed staged unit report")
@@ -22185,12 +22298,24 @@ fn drv_build_targets_with_pin(
                         }
                       }
                     } else {
+                      let raw = if measure_units {
+                        let split = drv_find_substr(payload, "\n", 0)
+                        if split < 0 {
+                          unit = -1
+                          payload
+                        } else {
+                          emit_ms = drv_diag_number(slice_str(payload, 0, split))
+                          slice_str(payload, split + 1, payload.length())
+                        }
+                      } else { payload }
                       let cleanup_par = if mi == heavy_mi { nw } else { 0 }
                       let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
-                      match drv_finish_and_stage_unit(world, payload, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split) {
+                      let rc_measure = if measure_units { Some([0L]) } else { None }
+                      match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split, rc_measure=rc_measure) {
                         Ok(st) => {
                           let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
                           job = st
+                          if rc_measure is Some(t) { rc_ms = t[0] }
                         }
                         Err(e) => {
                           let _ = err_ch.send(e)
@@ -22198,10 +22323,15 @@ fn drv_build_targets_with_pin(
                         }
                       }
                     }
+                  }
                   None => break
                 }
                 // The unit's SSA texts are gone; only its staged chunk files remain.
+                let qbe_started = drv_diag_clock(measure_units)
                 let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, job.ssas, job.objs, job.sizes, par_cap, qbe_slots)
+                if measure_units && unit >= 0 {
+                  let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
+                }
                 if err != "" {
                   let _ = err_ch.send(err)
                 }
@@ -22242,11 +22372,14 @@ fn drv_build_targets_with_pin(
           while oi < n_miss {
             let mi = order[oi]
             if !reported[mi] {
+              let emit_started = drv_diag_clock(measure_units)
               let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
+              let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
               if emit_syms && ures.syms_sidecar.length() > 0 {
                 let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
               }
-              let _ = queue.send((mi, false, ures.ssa))
+              let payload = if measure_units { emit_ms.to_string() + "\n" + ures.ssa } else { ures.ssa }
+              let _ = queue.send((mi, false, payload))
             }
             oi = oi + 1
           }
@@ -22269,6 +22402,10 @@ fn drv_build_targets_with_pin(
         match plan_ch.recv() {
           Some(line) => {
             let parts = line.split("\t")
+            if parts[0] == "diag" {
+              if diag is Some(d) { drv_diag_read_unit_wire(d, parts, miss_indices, paths) }
+              continue
+            }
             match parts[0].to_int() {
               Some(mi2) => {
                 let keys : Array[String] = []
@@ -22351,7 +22488,9 @@ fn drv_build_targets_with_pin(
         all_mis.push(k)
         k = k + 1
       }
+      let serial_qbe_started = drv_diag_now(world, diag)
       let err = compile_from_files(all_mis)
+      drv_diag_phase(world, diag, "qbe", serial_qbe_started)
       if err != "" {
         cleanup_unit_ssas()
         return Err(err)
@@ -22455,6 +22594,7 @@ fn drv_build_targets_with_pin(
       }
       Ok(v) => v
     }
+    let unit_link_started = drv_diag_now(world, diag)
     let unit_linked = drv_link_native_bin_cached(
       world,
       cache_dir,
@@ -22474,6 +22614,7 @@ fn drv_build_targets_with_pin(
       single_file_hash_memo,
       pin,
     )
+    drv_diag_phase(world, diag, "link", unit_link_started)
     match unit_linked {
       Ok(bin_path) => {
         if prof_mask != 0 {
@@ -22534,6 +22675,7 @@ fn drv_build_targets_with_pin(
   if ssa_only &&
     drv_is_nonempty_regular_file(world, ssa_path) &&
     drv_cas_pin_and_verify(world, cache_dir, pin, [key], [ssa_path]) {
+    if diag is Some(d) { drv_diag_cas(d, "native_ssa", true, "") }
     drv_ensure_parent_dir(world, emit_ssa_path)
     match fs_read(world, ssa_path) {
       Err(msg) => {
@@ -22553,6 +22695,7 @@ fn drv_build_targets_with_pin(
   if asm_only &&
     drv_is_nonempty_regular_file(world, ssa_path) &&
     drv_cas_pin_and_verify(world, cache_dir, pin, [key], [ssa_path]) {
+    if diag is Some(d) { drv_diag_cas(d, "native_ssa", true, "") }
     if emit_ssa_path != "" {
       drv_ensure_parent_dir(world, emit_ssa_path)
       match fs_read(world, ssa_path) {
@@ -22582,6 +22725,7 @@ fn drv_build_targets_with_pin(
     return Ok(emit_asm_path)
   }
 
+  if diag is Some(d) { drv_diag_cas(d, "native_object", cache_hit, "cold_or_key_changed") }
   if cache_hit {
     if emit_ssa_path != "" {
       drv_ensure_parent_dir(world, emit_ssa_path)
@@ -22717,6 +22861,7 @@ fn drv_build_targets_with_pin(
         j2_mask,
         // Other single-package targets retain their portable lowering.
         native_target=if qbe_target == "amd64_sysv" { qbe_target } else { "" },
+        on_phase=drv_diag_frontend(world, diag),
       ) {
         Err(diag_json) => return Err(diag_json)
         Ok(c) => c
@@ -22725,11 +22870,13 @@ fn drv_build_targets_with_pin(
       compiled_ssa = compiled.ssa
       compiled_has_main = compiled.has_main
     }
+    let single_rc_started = drv_diag_now(world, diag)
     let final_ssa = if release && !no_inline_rc {
       inline_pion_native_rc_ssa_opts(compiled_ssa, j2_mask)
     } else {
       drv_cleanup_ssa(world, compiled_ssa, j2_mask, jobs)
     }
+    drv_diag_phase(world, diag, "inline_rc", single_rc_started)
     has_main = compiled_has_main
     if !drv_write_cas_text_atomic(world, sig_path, compiled_sig) {
       return Err("failed to write CAS sig: " + sig_path)
@@ -22797,6 +22944,7 @@ fn drv_build_targets_with_pin(
       return Ok(emit_asm_path)
     }
 
+    let single_qbe_started = drv_diag_now(world, diag)
     let obj_tmp = obj_path + ".tmp." + stamp
     let mut published_obj = false
     if direct_obj {
@@ -22874,6 +23022,7 @@ fn drv_build_targets_with_pin(
         obj_path,
       )
     }
+    drv_diag_phase(world, diag, "qbe", single_qbe_started)
     if keep_single_ssa {
       let _ = drv_cas_publish_file_pinned(world, cache_dir, pin, [key], ssa_tmp, ssa_path)
     } else {
@@ -22959,6 +23108,7 @@ fn drv_build_targets_with_pin(
     }
     Ok(v) => v
   }
+  let single_link_started = drv_diag_now(world, diag)
   let single_linked = drv_link_native_bin_cached(
     world,
     cache_dir,
@@ -22978,6 +23128,7 @@ fn drv_build_targets_with_pin(
     single_file_hash_memo,
     pin,
   )
+  drv_diag_phase(world, diag, "link", single_link_started)
   match single_linked {
     Ok(bin_path) => {
       if prof_mask != 0 {
@@ -36743,8 +36894,9 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
+  "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <fn>] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
@@ -38070,6 +38222,7 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
   } else if cmd == "build" {
+    let mut diag_path = drv_env_str(world, "PION_DIAG_COMPILE")
     let mut release = false
     let mut explicit_dev = false
     let mut prof_mask = 0
@@ -38103,7 +38256,12 @@ fn drv_main_dispatch(world : World) -> Int {
         i = i + nl
         continue
       }
-      if a == "--release" {
+      if drv_starts_with(a, "--diag-compile=") {
+        diag_path = slice_str(a, 15, a.length())
+        if diag_path == "" {
+          return drv_cmd_fail(world, false, "--diag-compile requires a JSON path")
+        }
+      } else if a == "--release" {
         release = true
       } else if a == "--dev" {
         explicit_dev = true
@@ -38314,7 +38472,21 @@ fn drv_main_dispatch(world : World) -> Int {
         }
       }
     }
-    match drv_build_targets(
+    if diag_path != "" {
+      let report_path = drv_canon_path_with_ancestor(world, diag_path)
+      for artifact in [out_bin, emit_ssa, emit_asm, emit_obj, emit_staticlib, emit_cdylib, web_rt_dst] {
+        if artifact != "" && drv_canon_path_with_ancestor(world, artifact) == report_path {
+          return drv_cmd_fail(world, false, "compile diagnostics path overlaps a build output")
+        }
+      }
+      for input in targets {
+        if drv_canon_path_with_ancestor(world, input) == report_path {
+          return drv_cmd_fail(world, false, "compile diagnostics path overlaps a build input")
+        }
+      }
+    }
+    let diag = drv_diag_compile_new(world, diag_path)
+    let built = drv_build_targets(
       world,
       targets,
       release,
@@ -38336,7 +38508,24 @@ fn drv_main_dispatch(world : World) -> Int {
       locked,
       offline,
       prof_mask,
-    ) {
+      diag=diag,
+    )
+    match diag {
+      Some(d) => {
+        let report = drv_diag_compile_report(world, d, build_resolve_target, built is Ok(_))
+        let overlaps = match built {
+          Ok(output) => drv_canon_path_with_ancestor(world, output) == drv_canon_path_with_ancestor(world, diag_path)
+          Err(_) => false
+        }
+        if overlaps {
+          io_eprintln(world, "warning: compile diagnostics path overlaps the built artifact")
+        } else if !drv_write_text_atomic(world, diag_path, report) {
+          io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+        }
+      }
+      None => ()
+    }
+    match built {
       Ok(_) => {
         if emit_web_rt {
           match drv_emit_web_rt_file(world, web_rt_dst) {
@@ -38656,6 +38845,8 @@ fn drv_main_dispatch(world : World) -> Int {
         return exec_rc
       }
     }
+  } else if cmd == "diag" {
+    return drv_run_diag_cmd(world, args)
   } else if cmd == "profile" {
     return drv_run_profile_cmd(world, args)
   } else if cmd == "bench" {

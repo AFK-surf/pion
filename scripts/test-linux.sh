@@ -461,13 +461,13 @@ if [ "$USE_DIRECT_OBJ" -eq 1 ]; then
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
-    compiler/src/cli/main.pion)
+    compiler/src/cli)
 else
   (cd "$ROOT_DIR" && PATH="$ORIG_PATH" PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_linux_s3" PION_TARGET="$LINUX_TARGET" "$PIONC" build \
     --emit-ssa "$TMP_DIR/linux_stage3.ssa" \
     -o "$TMP_DIR/pionc_linux_s3" \
     compiler/src/core \
-    compiler/src/cli/main.pion)
+    compiler/src/cli)
 fi
 T_S3_1="$(now_ms)"
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s3" | tr -d ' ')"
@@ -478,7 +478,7 @@ T_S4_0="$(now_ms)"
   --emit-ssa "$TMP_DIR/linux_stage4.ssa" \
   -o "$TMP_DIR/pionc_linux_s4" \
   compiler/src/core \
-  compiler/src/cli/main.pion)
+  compiler/src/cli)
 T_S4_1="$(now_ms)"
 S4_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s4" | tr -d ' ')"
 echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 4: build=$((T_S4_1 - T_S4_0))ms, binary=${S4_SIZE} bytes"
@@ -497,7 +497,7 @@ if ! cmp -s "$TMP_DIR/linux_stage3.ssa" "$TMP_DIR/linux_stage4.ssa"; then
     --emit-ssa "$TMP_DIR/linux_stage5.ssa" \
     -o "$TMP_DIR/pionc_linux_s5" \
     compiler/src/core \
-    compiler/src/cli/main.pion)
+    compiler/src/cli)
   T_S5_1="$(now_ms)"
   S5_SIZE="$(wc -c < "$TMP_DIR/pionc_linux_s5" | tr -d ' ')"
   echo "Linux ${LINUX_ARCH_LABEL} native self-host Stage 5: build=$((T_S5_1 - T_S5_0))ms, binary=${S5_SIZE} bytes"
@@ -757,6 +757,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p90_qbe_far_branch_rega/run_e2e.sh" "$
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC"
 # P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC"
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_wasm_size/run_e2e.sh" "$PIONC"
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"
 # pionc add / update against an offline git-index registry.
 sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC"

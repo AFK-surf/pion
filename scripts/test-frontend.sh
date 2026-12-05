@@ -23,7 +23,7 @@ if [ "$SELF_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
 fi
 
 echo "=== [2/5] Self-check: pionc check --json compiler/src/core + cli ==="
-SELF_ALL=$("$PIONC" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli/main.pion")
+SELF_ALL=$("$PIONC" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
 printf '%s\n' "$SELF_ALL"
 if [ "$SELF_ALL" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: self-check core + cli did not return clean ok JSON" >&2
