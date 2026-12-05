@@ -684,9 +684,22 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 #ifdef PION_SLAB_VM
     PionSlabPage *page = s->bump[cls];
     if (!page) page = pion_slab_grow(cls);
-    uint32_t index = page->issued++;
+    uint32_t size = pion_slab_sizes[cls];
+    char *slot = (char *)page + sizeof(*page) + cls * 64u + page->issued * size;
+    /* The aligned slab ends on a 4 KiB boundary, so fitting the current
+     * block also bounds the batch by capacity. Issue a straddler alone.
+     * The last slot's link is already zero in the fresh mapping. */
+    uint32_t batch = (4096u - ((uintptr_t)slot & 4095u)) / size;
+    if (!batch) batch = 1;
+    if (batch > 1) {
+        char *cur = slot + size;
+        s->local_free[cls] = cur;
+        for (uint32_t i = 2; i < batch; ++i, cur += size)
+            pion_slab_set_next(cur, cur + size);
+    }
+    page->issued += batch;
     s->bump[cls] = page->issued == page->capacity ? NULL : page;
-    return (PionHeader *)((char *)page + sizeof(*page) + cls * 64u + index * pion_slab_sizes[cls]);
+    return (PionHeader *)slot;
 #else
     uint32_t slot_sz = pion_slab_sizes[cls];
     if (__builtin_expect((uintptr_t)s->chunk_end - (uintptr_t)s->chunk_cur < slot_sz, 0)) {
