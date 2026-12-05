@@ -400,4 +400,61 @@ with tempfile.TemporaryDirectory() as temp:
         assert "overlaps" in rt_res.stderr, rt_res.stderr
         assert rt_copy.read_bytes() == rt_bytes, "overwrote PION_RT_LIB!"
 
+    # Absent reserved input / directory manifest paths MUST NOT be created as diag reports.
+    absent_toml = src / "pion.toml"
+    assert not absent_toml.exists()
+    toml_res = subprocess.run(
+        [pionc, "build", f"--diag-compile={absent_toml}", "-o", root / "toml_out", src],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert toml_res.returncode != 0
+    assert "overlaps" in toml_res.stderr, toml_res.stderr
+    assert not absent_toml.exists(), "created pion.toml inside plain source dir!"
+
+    missing_src = root / "missing_r6.pion"
+    assert not missing_src.exists()
+    miss_res = subprocess.run(
+        [pionc, "build", f"--diag-compile={missing_src}", "-o", root / "miss_out", missing_src],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert miss_res.returncode != 0
+    assert "overlaps" in miss_res.stderr, miss_res.stderr
+    assert not missing_src.exists(), "created missing explicit input file!"
+
+    # Long JSON-escaped directory path: emitted report MUST stay bounded (< 64 KiB)
+    # and succeed on two consecutive identical runs (in-place locked refresh).
+    if sys.platform != "win32":
+        long_seg = 'a"' * 100
+        long_dir = root
+        for d in range(6):
+            long_dir = long_dir / f"d{d}_{long_seg}"
+        long_dir.mkdir(parents=True)
+        (long_dir / "main.pion").write_text("pub fn main(w : World) -> Int { 0 }\n", encoding="utf-8")
+        for i in range(6):
+            (long_dir / f"u{i}.pion").write_text(f"pub fn u{i}() -> Int {{ {i} }}\n", encoding="utf-8")
+        long_rep = root / "long_path_rep.json"
+        long_cas = root / "cas_long"
+        for run_idx in range(2):
+            lr = subprocess.run(
+                [pionc, "build", f"--diag-compile={long_rep}", "-o", root / f"long_out_{run_idx}", long_dir],
+                env=dict(env, PION_CACHE_DIR=str(long_cas)),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert lr.returncode == 0, f"long-path run {run_idx} failed: {lr.stderr}"
+            rep_bytes = long_rep.read_bytes()
+            assert len(rep_bytes) <= 65536, f"report exceeded 64 KiB: {len(rep_bytes)}"
+            doc = json.loads(rep_bytes.decode("utf-8"))
+            assert doc["schema"] == "pionc.diag.compile.v1" and doc["ok"] is True
+
 print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, closed-world ownership guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")

@@ -52,18 +52,10 @@ fn drv_diag_record_output(world : World, diag : Option[DrvCompileDiag], p : Stri
 
 ///|
 /// Strict structural validator for a prior `pionc.diag.compile.v1` JSON report:
-/// requires a complete JSON object (<= 64 KiB, no trailing bytes) containing
-/// exclusively the 7 v1 top-level fields with matching JSON value types and
+/// requires a complete JSON object (no trailing bytes) containing exclusively
+/// the 7 v1 top-level fields with matching JSON value types and
 /// `"schema": "pionc.diag.compile.v1"`.
-fn drv_diag_is_own_report(world : World, p : String) -> Bool {
-  let sz = fs_size(world, p)
-  if sz <= 0L || sz > 65536L {
-    return false
-  }
-  let txt = match fs_read(world, p) {
-    Ok(t) => t
-    Err(_) => return false
-  }
+fn drv_diag_is_own_report_text(txt : String) -> Bool {
   match drv_json_parse(txt) {
     Ok(DjObj(keys, vals)) => {
       let mut has_schema = false
@@ -150,10 +142,31 @@ fn drv_diag_is_own_report(world : World, p : String) -> Bool {
 }
 
 ///|
-/// Closed-world publish gate for `--diag-compile`: creates a missing target
-/// path or updates an existing regular file strictly parsed as a prior
-/// `pionc.diag.compile.v1` report; refuses to overwrite any build output,
-/// symlink/reparse point, directory, other existing file, or inaccessible path.
+/// Bounds display labels inside `--diag-compile` JSON while preserving valid
+/// UTF-8 and the recognizable suffix (`...<tail>`), guaranteeing every emitted
+/// report stays strictly below the 64 KiB `drv_diag_publish_report` reader cap.
+fn drv_diag_cap_label(s : String, max_bytes : Int) -> String {
+  let n = s.length()
+  if n <= max_bytes || max_bytes < 4 {
+    return s
+  }
+  let mut start = n - (max_bytes - 3)
+  while start < n && (str_code_at(s, start) & 0xC0) == 0x80 {
+    start = start + 1
+  }
+  "..." + slice_str(s, start, n)
+}
+
+///|
+/// Closed-world, race-free publish gate for `--diag-compile`:
+/// 1. Atomically creates a missing file without replacing any existing entry
+///    (`pion_cli_create_file_excl`).
+/// 2. When an entry already exists, opens it with `O_NOFOLLOW` /
+///    `FILE_FLAG_OPEN_REPARSE_POINT`, acquires an exclusive lock on that open
+///    fd/handle, reads and strictly validates `pionc.diag.compile.v1` JSON from
+///    that exact fd/handle (<= 64 KiB), and overwrites that exact locked fd/handle
+///    in place (refusing non-report files, symlinks, directories, or outputs
+///    without modifying them).
 /// Returns `0` when published or downgraded to an IO warning, `1` on conflict.
 fn drv_diag_publish_report(
   world : World,
@@ -168,29 +181,65 @@ fn drv_diag_publish_report(
     io_eprintln(world, "error: compile diagnostics path overlaps a build output: " + diag_path)
     return 1
   }
-  let kind = c_fs_lstat_kind(drv_cpath(diag_path))
-  if kind == 0 {
-    // Confirmed absent on this filesystem: safe to create.
-  } else if kind == 1 {
-    if !drv_diag_is_own_report(world, diag_path) {
+  let mut attempt = 0
+  while attempt < 4 {
+    let p_str = diag_path
+    let r_str = report
+    let cr = c_cli_create_file_excl(drv_cpath(p_str), drv_cpath(r_str), r_str.length().to_int64())
+    if cr == 0 {
+      return 0
+    }
+    if cr < 0 {
+      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+      return 0
+    }
+    let h = c_cli_open_regular_rw_locked(drv_cpath(p_str))
+    if h == -2L || h == -4L {
+      attempt = attempt + 1
+      continue
+    }
+    if h == -3L {
+      io_eprintln(
+        world,
+        "error: compile diagnostics path overlaps an existing non-regular or read-only entry: " +
+        diag_path,
+      )
+      return 1
+    }
+    if h < 0L {
+      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+      return 0
+    }
+    let ptr = c_cli_read_fd_bounded(h, 65536L)
+    if ptr_is_null(ptr) {
+      c_cli_close_locked_fd(h)
       io_eprintln(
         world,
         "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
       )
       return 1
     }
-  } else {
-    io_eprintln(
-      world,
-      "error: compile diagnostics path overlaps an existing non-regular entry or inaccessible path: " +
-      diag_path,
-    )
-    return 1
+    let txt = cstr_to_str(ptr)
+    ptr_free(ptr)
+    if !drv_diag_is_own_report_text(txt) {
+      c_cli_close_locked_fd(h)
+      io_eprintln(
+        world,
+        "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+      )
+      return 1
+    }
+    let wr = c_cli_overwrite_fd_and_close(h, drv_cpath(r_str), r_str.length().to_int64())
+    if wr != 0 {
+      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+    }
+    return 0
   }
-  if !drv_write_text_atomic(world, diag_path, report) {
-    io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
-  }
-  0
+  io_eprintln(
+    world,
+    "error: compile diagnostics path overlaps a concurrently replaced entry: " + diag_path,
+  )
+  1
 }
 
 ///|
@@ -311,7 +360,7 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
   ]
   let out = StringBuilder()
   out.write_string("{\"schema\":\"pionc.diag.compile.v1\",\"ok\":" + (if ok { "true" } else { "false" }) +
-    ",\"target\":" + json_quote(target) + ",\"wall_ms\":" + wall.to_string() +
+    ",\"target\":" + json_quote(drv_diag_cap_label(target, 512)) + ",\"wall_ms\":" + wall.to_string() +
     ",\n  \"critical_path\":{")
   let mut i = 0
   let mut covered = 0L
@@ -341,14 +390,14 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     i = i + 1
   }
   if tail is Some(unit) {
-    out.write_string(",\n    \"tail_unit\":" + json_quote(unit.name))
+    out.write_string(",\n    \"tail_unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)))
   }
   out.write_string(",\n    \"unattributed_ms\":" + drv_diag_elapsed(covered, wall).to_string() +
     ",\"model\":\"observed serial stages plus last completed measured unit; null is unobserved\"},\n  \"top_units\":[")
   i = 0
   for unit in top {
     if i > 0 { out.write_string(",") }
-    out.write_string("\n    {\"unit\":" + json_quote(unit.name) + ",\"ms\":" + drv_diag_unit_ms(unit).to_string() +
+    out.write_string("\n    {\"unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)) + ",\"ms\":" + drv_diag_unit_ms(unit).to_string() +
       ",\"emit_ms\":" + unit.emit.to_string() + ",\"inline_rc_ms\":" + unit.rc.to_string() +
       ",\"qbe_ms\":" + unit.qbe.to_string() + "}")
     i = i + 1
