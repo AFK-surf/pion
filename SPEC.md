@@ -672,8 +672,8 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 **POSIX TCP & time (explicit `World` first argument; IPv4, `"localhost"` = `127.0.0.1`; `-1` on error with `errno` preserved):**
 - `int32_t pion_tcp_listen(void *w, void *host, int32_t port);` (`tcp_listen(w, host : String, port : Int) -> Int`; `""`/`"0.0.0.0"` = any, port 0 = ephemeral)
 - `int32_t pion_tcp_local_port(void *w, int32_t fd);` (`tcp_local_port(w, fd : Int) -> Int`)
-- `int32_t pion_tcp_accept(void *w, int32_t listen_fd);` (`tcp_accept(w, listen_fd : Int) -> Int`)
-- `int32_t pion_tcp_connect(void *w, void *host, int32_t port);` (`tcp_connect(w, host : String, port : Int) -> Int`)
+- `int32_t pion_tcp_accept(void *w, int32_t listen_fd);` (`tcp_accept(w, listen_fd : Int) -> Int`; sets `TCP_NODELAY` and `SO_NOSIGPIPE` where available)
+- `int32_t pion_tcp_connect(void *w, void *host, int32_t port);` (`tcp_connect(w, host : String, port : Int) -> Int`; sets `TCP_NODELAY` and `SO_NOSIGPIPE` where available)
 - `void*   pion_tcp_read(void *w, int32_t fd, int32_t max_bytes);` (`tcp_read(w, fd : Int, max_bytes : Int) -> String`; `""` at EOF or error)
 - `int32_t pion_tcp_write(void *w, int32_t fd, void *data);` (`tcp_write(w, fd : Int, data : String) -> Int`, bytes written; writes all or returns `-1`)
 - `int32_t pion_tcp_shutdown_write(void *w, int32_t fd);` (`tcp_shutdown_write(w, fd : Int) -> Int`; native-only: half-closes the write side with FIN — `SHUT_WR` on POSIX, `SD_SEND` on Windows — returning `0` on success or `-1` on error; returns `-1` on Wasm32 hosts)
@@ -683,7 +683,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 **Non-blocking sockets & readiness polling (explicit `World` first argument; kqueue on macOS, epoll on Linux; IO returns `>= 0` bytes/fd, `-2` for `EAGAIN`/`EWOULDBLOCK`, or `-1` on error; `Bool` returns are zero-extended from C `int32_t` 0/1 to 64-bit slots; poll event masks: `1` READ | `2` WRITE | `4` ERR/HUP/EOF; `poll_ctl` ops: `1` ADD, `2` MOD, `3` DEL):**
 - `int32_t pion_tcp_listen_reuse(void *w, void *host, int32_t port);` (`tcp_listen_reuse(w, host : String, port : Int) -> Int`; enables `SO_REUSEPORT` for multi-worker accept)
 - `int32_t pion_tcp_set_nonblock(void *w, int32_t fd, int32_t enable);` (`tcp_set_nonblock(w, fd : Int, enable : Bool) -> Bool`)
-- `int32_t pion_tcp_accept_nb(void *w, int32_t listen_fd);` (`tcp_accept_nb(w, listen_fd : Int) -> Int`; sets `O_NONBLOCK` + `TCP_NODELAY`)
+- `int32_t pion_tcp_accept_nb(void *w, int32_t listen_fd);` (`tcp_accept_nb(w, listen_fd : Int) -> Int`; sets `O_NONBLOCK`, `TCP_NODELAY`, and `SO_NOSIGPIPE` where available)
 - `int32_t pion_tcp_read_nb(void *w, int32_t fd, void *sb, int32_t max_bytes);` (`tcp_read_nb(w, fd : Int, sb : StringBuilder, max_bytes : Int) -> Int`; appends into `sb`)
 - `int32_t pion_tcp_write_nb(void *w, int32_t fd, void *data, int32_t offset);` (`tcp_write_nb(w, fd : Int, data : String, offset : Int) -> Int`)
 - `int32_t pion_poll_create(void *w);` (`poll_create(w) -> Int`)

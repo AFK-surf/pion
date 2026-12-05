@@ -5536,6 +5536,11 @@ PION_IO_FN static int pion_parse_ipv4_addr(void *host_str, int32_t port, int all
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
+static PION_NOINLINE PION_IO_FN void pion_win_set_nodelay(SOCKET s) {
+    int yes = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
+}
+
 static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32_t port, int mode) {
     /* mode: 0 = listen, 1 = listen_reuse, 2 = connect */
     pion_net_init();
@@ -5564,6 +5569,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
               : (werr == WSAEADDRINUSE || werr == WSAEACCES) ? EADDRINUSE : EIO;
         return -1;
     }
+    if (mode == 2) pion_win_set_nodelay(s);
     return (int32_t)s;
 }
 
@@ -5591,7 +5597,9 @@ PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
     (void)w_ptr;
     if (listen_fd < 0) return -1;
     SOCKET cfd = pion_win_accept_noinherit(pion_to_sock(listen_fd));
-    return cfd != INVALID_SOCKET ? (int32_t)cfd : -1;
+    if (cfd == INVALID_SOCKET) return -1;
+    pion_win_set_nodelay(cfd);
+    return (int32_t)cfd;
 }
 
 PION_IO_FN int32_t pion_tcp_connect(void *w_ptr, void *host_str, int32_t port) {
@@ -5668,8 +5676,7 @@ PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
         int e = WSAGetLastError();
         return (e == WSAEWOULDBLOCK || e == WSAECONNRESET) ? PION_IO_AGAIN : -1;
     }
-    int yes = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
+    pion_win_set_nodelay(cfd);
     if (!pion_fd_set_nonblock((int32_t)cfd, 1)) {
         closesocket(cfd);
         return -1;
@@ -5871,9 +5878,8 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
         closesocket(wfd);
         return -1;
     }
-    int yes = 1;
-    (void)setsockopt(rfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
-    (void)setsockopt(wfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, (int)sizeof(yes));
+    pion_win_set_nodelay(rfd);
+    pion_win_set_nodelay(wfd);
     if (!pion_fd_set_nonblock((int32_t)rfd, 1) || !pion_fd_set_nonblock((int32_t)wfd, 1)) {
         closesocket(rfd);
         closesocket(wfd);
@@ -5964,6 +5970,14 @@ static PION_IO_FN int pion_parse_ipv4_addr(void *host_str, int32_t port, int all
     return inet_pton(AF_INET, hs, &addr->sin_addr) == 1;
 }
 
+static PION_NOINLINE PION_IO_FN void pion_tcp_set_conn_opts(int fd) {
+    int yes = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
+#endif
+}
+
 static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32_t port, int mode) {
     /* mode: 0 = listen, 1 = listen_reuse, 2 = connect */
     pthread_once(&g_sigpipe_once, pion_ignore_sigpipe_init);
@@ -6000,6 +6014,7 @@ static PION_NOINLINE PION_IO_FN int32_t pion_tcp_open_impl(void *host_str, int32
         errno = saved;
         return -1;
     }
+    if (mode == 2) pion_tcp_set_conn_opts(fd);
     return (int32_t)fd;
 }
 
@@ -6034,10 +6049,12 @@ PION_IO_FN int32_t pion_tcp_accept(void *w_ptr, int32_t listen_fd) {
         cfd = accept(listen_fd, NULL, NULL);
 #endif
     } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) return -1;
 #if !(defined(__linux__) && defined(SOCK_CLOEXEC))
-    if (cfd >= 0) (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+    (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
 #endif
-    return cfd >= 0 ? (int32_t)cfd : -1;
+    pion_tcp_set_conn_opts(cfd);
+    return (int32_t)cfd;
 }
 
 PION_IO_FN int32_t pion_tcp_connect(void *w_ptr, void *host_str, int32_t port) {
@@ -6110,19 +6127,10 @@ PION_IO_FN int32_t pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable
     return fd >= 0 && pion_fd_set_nonblock(fd, enable != 0);
 }
 
-static PION_NOINLINE PION_IO_FN int pion_sock_setup_nb(int fd, int nodelay) {
-    int yes = 1;
-    if (nodelay) (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, (socklen_t)sizeof(yes));
-#ifdef SO_NOSIGPIPE
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
-#endif
-    return pion_fd_set_nonblock(fd, 1);
-}
-
 PION_IO_FN int32_t pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd) {
     int cfd = (int)pion_tcp_accept(w_ptr, listen_fd);
     if (cfd < 0) return listen_fd >= 0 && (pion_io_would_block() || errno == ECONNABORTED) ? PION_IO_AGAIN : -1;
-    if (!pion_sock_setup_nb(cfd, 1)) {
+    if (!pion_fd_set_nonblock(cfd, 1)) {
         close(cfd);
         return -1;
     }
@@ -6314,7 +6322,11 @@ PION_IO_FN int64_t pion_poll_wakeup_open(void *w_ptr) {
     PION_SPAWN_UNLOCK();
     if (rc < 0) return -1;
     for (int i = 0; i < 2; i++) {
-        if (!pion_sock_setup_nb(fds[i], 0)) {
+#ifdef SO_NOSIGPIPE
+        int yes = 1;
+        (void)setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &yes, (socklen_t)sizeof(yes));
+#endif
+        if (!pion_fd_set_nonblock(fds[i], 1)) {
             close(fds[0]);
             close(fds[1]);
             return -1;

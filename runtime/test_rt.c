@@ -3132,6 +3132,22 @@ static void tcp_echo_serve(void *w, int32_t cfd) {
     pion_rc_dec(resp);
 }
 
+static void assert_tcp_nodelay(int32_t fd) {
+    int nd = 0;
+#ifdef _WIN32
+    int ndl = (int)sizeof(nd);
+    assert(getsockopt((SOCKET)(uintptr_t)fd, IPPROTO_TCP, TCP_NODELAY, (char *)&nd, &ndl) == 0 && nd != 0);
+#else
+    socklen_t ndl = (socklen_t)sizeof(nd);
+    assert(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, &ndl) == 0 && nd != 0);
+#ifdef SO_NOSIGPIPE
+    int nsp = 0;
+    socklen_t nspl = (socklen_t)sizeof(nsp);
+    assert(getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nsp, &nspl) == 0 && nsp != 0);
+#endif
+#endif
+}
+
 static void tcp_server_worker(void *env_ptr) {
     TcpServerEnv *env = (TcpServerEnv *)env_ptr;
     if (env->listen_fd < 0) {
@@ -3142,6 +3158,7 @@ static void tcp_server_worker(void *env_ptr) {
     for (int32_t i = 0; i < env->n_clients; i++) {
         int32_t cfd = pion_tcp_accept(env->w, env->listen_fd);
         assert(cfd >= 0);
+        assert_tcp_nodelay(cfd);
         tcp_echo_serve(env->w, cfd);
         pion_atomic_fetch_add(env->handled_cnt, 1);
     }
@@ -3159,6 +3176,8 @@ static void tcp_client_worker(void *env_ptr) {
             fprintf(stderr, "tcp_client_worker %d: connect failed errno=%d (%s)\n",
                     (int)env->client_id, err, strerror(err));
         }
+        assert(fd >= 0);
+        assert_tcp_nodelay(fd);
     }
     assert(fd >= 0);
 
@@ -3502,16 +3521,15 @@ static void test_event_loop_nb(int argc, char **argv) {
         assert(pion_poll_ctl(w, pfd, 1, lfd, 1) == 1);
         int32_t cfd = pion_tcp_connect(w, lo, port);
         assert(cfd >= 0);
+        assert_tcp_nodelay(cfd);
         assert(poll_one(w, pfd, fds, evs, -1, lfd, &mask) == 1 && (mask & 1));
         int32_t afd = pion_tcp_accept_nb(w, lfd);
         assert(afd >= 0);
         assert(pion_tcp_accept_nb(w, lfd) == -2);
 #ifndef _WIN32
         assert((fcntl(afd, F_GETFL, 0) & O_NONBLOCK) != 0);
-        int nd = 0;
-        socklen_t ndl = (socklen_t)sizeof(nd);
-        assert(getsockopt(afd, IPPROTO_TCP, TCP_NODELAY, &nd, &ndl) == 0 && nd != 0);
 #endif
+        assert_tcp_nodelay(afd);
         assert(pion_poll_ctl(w, pfd, 1, afd, 1) == 1);
         void *ping = pion_str_from_cstr("ping", 4);
         assert(pion_tcp_write(w, cfd, ping) == 4);
