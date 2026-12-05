@@ -567,6 +567,9 @@ pub struct Env {
   /// True while checking a `#verify` function (or any closure inside it).
   mut in_verify : Bool
   mut verify_fn_name : String
+  /// True while checking a P2-1 PIR-eligible function so `expr_tys` /
+  /// `call_targets` / `call_arg_order` are populated without `#verify` checks.
+  mut record_pir_tys : Bool
   /// Names of the enclosing function's `mut` parameters.
   mut_params : Map[String, Bool]
   /// Outer moved bindings shadowed by each lexical scope (1:1 with `scopes`).
@@ -792,9 +795,12 @@ pub struct TypeChecker {
   /// unknown element type (consumed by the enclosing method call).
   infer_hit : Array[Ty]
   /// ResolvedInfo side tables, recorded for every expression / call inside a
-  /// `#verify` function (consumed by the Lean extractor):
+  /// `#verify` or PIR-eligible function (consumed by the Lean extractor & PIR):
   /// `span_key(expr_span(e))` -> the expression's final type.
   expr_tys : Map[String, Ty]
+  /// `span_key(fn.span)` -> true for functions whose bodies had PIR side tables
+  /// recorded during type-checking.
+  pir_checked_fns : Map[String, Bool]
   /// `span_key(call span)` -> canonical callee (`pkg::fn`, `pkg::Type::method`,
   /// `Trait::Type::method`, `builtin::...`, `closure::name`).
   call_targets : Map[String, String]
@@ -912,6 +918,7 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     no_io_fn_name: "",
     in_verify: false,
     verify_fn_name: "",
+    record_pir_tys: false,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     scope_pool: [],
@@ -938,6 +945,7 @@ fn env_for_default_arg(env : Env, is_expanded : Bool) -> Env {
   def_env.no_io_fn_name = env.no_io_fn_name
   def_env.in_verify = env.in_verify
   def_env.verify_fn_name = env.verify_fn_name
+  def_env.record_pir_tys = env.record_pir_tys
   def_env
 }
 
@@ -975,6 +983,7 @@ fn env_for_default_arg_callee(
   def_env.no_io_fn_name = env.no_io_fn_name
   def_env.in_verify = env.in_verify
   def_env.verify_fn_name = env.verify_fn_name
+  def_env.record_pir_tys = env.record_pir_tys
   def_env
 }
 
@@ -10176,7 +10185,7 @@ fn bind_pattern(
     PWild(_) => ()
     PIdent(name, psp) => {
       env_define_line(env, name, scrut_ty, false, psp.line)
-      if env.in_verify {
+      if env.in_verify || env.record_pir_tys {
         tc.expr_tys.set(span_key(psp), scrut_ty)
       }
       if tc.record_types {
@@ -13976,7 +13985,7 @@ fn check_stmt(
               TError
             }
           }
-          if env.in_verify || tc.record_analyze {
+          if env.in_verify || tc.record_analyze || env.record_pir_tys {
             tc.expr_tys.set(span_key(lsp), lty)
           }
           if tc.record_types {
@@ -14146,7 +14155,7 @@ fn check_stmt(
               TError
             }
           }
-          if env.in_verify || tc.record_analyze {
+          if env.in_verify || tc.record_analyze || env.record_pir_tys {
             tc.expr_tys.set(span_key(lsp), t)
           }
           if tc.record_types {
@@ -16483,12 +16492,80 @@ fn qt_record_builtin_call_sig(
 
 ///|
 fn tc_record_ty(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Unit {
-  if env.in_verify {
+  if env.in_verify || env.record_pir_tys {
     tc.expr_tys.set(span_key(expr_span(e)), ty)
   }
   if tc.record_types {
     qt_record_expr(tc, env, expr_span(e), expr_variant_tag(e), ty, false, TError)
   }
+}
+
+///|
+/// Fast signature filter for the P2-1 PIR pilot: enables `expr_tys` /
+/// `call_targets` / `call_arg_order` recording only for non-generic,
+/// non-`#verify`, no-`mut`-param functions whose signature uses zero-RC pilot
+/// types (primitives, `val` structs, tuples of pilot types, and unit enums).
+fn tc_record_pir_ty_ok(tc : TypeChecker, ty : Ty) -> Bool {
+  match ty {
+    TUnit
+    | TBool
+    | TByte
+    | TInt8
+    | TInt
+    | TUInt
+    | TInt64
+    | TUInt64
+    | TChar
+    | TFloat
+    | TDouble => true
+    TStruct(name, targs) => {
+      if targs.length() != 0 {
+        return false
+      }
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => si.decl.is_val
+        None => false
+      }
+    }
+    TTuple(elems) => {
+      if elems.length() == 0 || elems.length() > 8 {
+        return false
+      }
+      let mut i = 0
+      while i < elems.length() {
+        if !tc_record_pir_ty_ok(tc, elems[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    TEnum(_, _) => tc_is_unboxed_unit_enum(tc, ty)
+    _ => false
+  }
+}
+
+///|
+fn tc_record_pir_sig_ok(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Bool {
+  if !qbe_pir_is_enabled() ||
+    fd.is_verify ||
+    fd.span.line <= 0 ||
+    fd.type_params.length() != 0 ||
+    fd.type_bounds.length() != 0 ||
+    fd.params.length() != finfo.param_tys.length() {
+    return false
+  }
+  if !tc_record_pir_ty_ok(tc, finfo.ret_ty) {
+    return false
+  }
+  let mut i = 0
+  while i < fd.params.length() {
+    if fd.params[i].is_mut || !tc_record_pir_ty_ok(tc, finfo.param_tys[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 ///|
@@ -16953,7 +17030,7 @@ fn tc_record_arg_order(
   raw_args : Array[Expr],
   resolved : Array[Expr],
 ) -> Unit {
-  if !env.in_verify {
+  if !env.in_verify && !env.record_pir_tys {
     return
   }
   let order : Array[Int] = []
@@ -17043,11 +17120,11 @@ fn tc_record_call(
   tparams : Array[String],
   subst : Map[String, Ty],
 ) -> Unit {
-  if !env.in_verify && !tc.record_analyze {
+  if !env.in_verify && !tc.record_analyze && !env.record_pir_tys {
     return
   }
   tc.call_targets.set(span_key(sp), target)
-  if env.in_verify && tparams.length() > 0 {
+  if (env.in_verify || env.record_pir_tys) && tparams.length() > 0 {
     let targs : Array[Ty] = []
     let mut i = 0
     while i < tparams.length() {
@@ -17750,7 +17827,7 @@ fn tc_refine_relay(
   tc_check_type_bounds(tc, env, cf.decl, fresh, call_sp, cf.is_imported)
   tc_push_eq_uses(tc, env, cf.decl, cf.decl.name, fresh, call_sp)
   tc.let_infer.set(key, TTuple(targs))
-  if tc.record_analyze || env.in_verify {
+  if tc.record_analyze || env.in_verify || env.record_pir_tys {
     tc.call_type_args.set(span_key(call_sp), targs)
   }
   // Bind arguments to parameters exactly like the call did (named, optional
@@ -18366,6 +18443,7 @@ fn make_default_arg_env(
     no_io_fn_name: env.no_io_fn_name,
     in_verify: env.in_verify,
     verify_fn_name: env.verify_fn_name,
+    record_pir_tys: env.record_pir_tys,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
     scope_pool: [],
@@ -20725,10 +20803,10 @@ fn check_fn_call(
       check_mut_call_aliasing(tc, args, muts, finfo.decl.name)
     }
     tc_check_verify_callee(tc, env, finfo.decl, target, sp)
-    if env.in_verify || tc.record_analyze {
+    if env.in_verify || tc.record_analyze || env.record_pir_tys {
       tc.call_targets.set(span_key(sp), target)
     }
-    if env.in_verify {
+    if env.in_verify || env.record_pir_tys {
       tc_record_arg_order(tc, env, sp, args, args)
     }
     if fn_statically_diverges(finfo) {
@@ -23913,7 +23991,7 @@ fn check_method_call(
                       span_idx_intern_base(tc.span_idx, sp),
                       canon_trait_name(tc, bound_traits[bi]),
                     )
-                    if env.in_verify || tc.record_analyze {
+                    if env.in_verify || tc.record_analyze || env.record_pir_tys {
                       tc.call_targets.set(
                         span_key(sp),
                         bound_traits[bi] + "::" + tp_name + "::" + method_name,
@@ -24003,7 +24081,7 @@ fn check_method_call(
         tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
       }
       tc_check_verify_callee(tc, env, minfo.decl, itarget, sp)
-      if env.in_verify || tc.record_analyze {
+      if env.in_verify || tc.record_analyze || env.record_pir_tys {
         tc.call_targets.set(span_key(sp), itarget)
       }
       if tc.record_types {
@@ -24274,7 +24352,7 @@ fn check_binary_chain(
             let rty = check_expr(tc, env, rhs, Some(TBool))
             env_pop(env)
             cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
-            if env.in_verify || tc.record_analyze {
+            if env.in_verify || tc.record_analyze || env.record_pir_tys {
               tc.expr_tys.set(span_key(sp), cur_ty)
             }
             if tc.record_types {
@@ -24372,7 +24450,7 @@ fn check_binary_chain(
         }
       }
       cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
-      if env.in_verify || tc.record_analyze {
+      if env.in_verify || tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_key(sp), cur_ty)
       }
       if tc.record_types {
@@ -24390,7 +24468,7 @@ fn check_binary_chain(
       let lty = cur_ty
       let _ = frames.pop()
       cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
-      if env.in_verify || tc.record_analyze {
+      if env.in_verify || tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_key(sp), cur_ty)
       }
       if tc.record_types {
@@ -24616,6 +24694,8 @@ fn closure_build_cache_key(
   sb.write_string("|")
   sb.write_string(if env.in_verify { "1" } else { "0" })
   sb.write_string("|")
+  sb.write_string(if env.record_pir_tys { "1" } else { "0" })
+  sb.write_string("|")
   sb.write_string(if env.in_no_io { "1:" + env.no_io_fn_name } else { "0" })
   sb.write_string("|")
   sb.write_string(if tc.record_analyze { "1" } else { "0" })
@@ -24787,7 +24867,7 @@ fn check_expr(
   }
   let ty0 = check_expr_inner(tc, env, expr, expected)
   let ty = check_expr_dyn_coerce(tc, env, expr, expected, ty0)
-  if env.in_verify || tc.record_analyze {
+  if env.in_verify || tc.record_analyze || env.record_pir_tys {
     tc.expr_tys.set(span_key(expr_span(expr)), ty)
     tc_record_fallback_target(tc, env, expr)
   }
@@ -26162,7 +26242,7 @@ fn check_expr_inner(
             return TUnit
           }
           if name == "black_box" {
-            if env.in_verify || tc.record_analyze {
+            if env.in_verify || tc.record_analyze || env.record_pir_tys {
               tc.call_targets.set(span_key(sp), "builtin::black_box")
             }
             if args.length() != 1 {
@@ -26200,7 +26280,7 @@ fn check_expr_inner(
             return check_expr(tc, env, a0, expected)
           }
           if name == "physical_equal" {
-            if env.in_verify || tc.record_analyze {
+            if env.in_verify || tc.record_analyze || env.record_pir_tys {
               tc.call_targets.set(span_key(sp), "builtin::physical_equal")
             }
             if args.length() != 2 {
@@ -26616,7 +26696,7 @@ fn check_expr_inner(
               Some(einfo) => {
                 rm_set(tc.resolved_method_calls, sp, RM_TAG_CALL_PKG, name)
                 let etarget = tc_qualify_local_name(tc, name)
-                if tc.record_analyze {
+                if tc.record_analyze || env.record_pir_tys {
                   tc.call_targets.set(span_key(sp), etarget)
                 }
                 let eret = check_extern_fn_call(tc, env, einfo, args, sp)
@@ -27366,7 +27446,7 @@ fn check_expr_inner(
                     emit_private_err(tc, sp, "extern fn", ipkg.name, mem)
                   }
                   let etarget = ipkg.name + "::" + mem
-                  if tc.record_analyze {
+                  if tc.record_analyze || env.record_pir_tys {
                     tc.call_targets.set(span_key(sp), etarget)
                   }
                   let qei = qualify_extern_fn_info(ipkg, ei)
@@ -29971,6 +30051,7 @@ fn check_package_with_imports_mapped_plan_qt(
     allow_pending_ident_span: -1L,
     infer_hit: [],
     expr_tys: Map([]),
+    pir_checked_fns: Map([]),
     call_targets: Map([]),
     call_type_args: Map([]),
     call_arg_order: Map([]),
@@ -31626,6 +31707,10 @@ fn check_package_with_imports_mapped_plan_qt(
               }
               env.in_verify = fd.is_verify
               env.verify_fn_name = env.no_io_fn_name
+              if tc_record_pir_sig_ok(tc, fd, finfo) {
+                env.record_pir_tys = true
+                tc.pir_checked_fns.set(span_key(fd.span), true)
+              }
               if fd.type_params.length() > 0 {
                 env.fn_key = span_key(fd.span)
               }
@@ -31874,6 +31959,10 @@ fn check_package_with_imports_mapped_plan_qt(
                     }
                     env.in_verify = md.is_verify
                     env.verify_fn_name = id.trait_name + "::" + id.target_type + "::" + md.name
+                    if id.type_params.length() == 0 && tc_record_pir_sig_ok(tc, md, finfo) {
+                      env.record_pir_tys = true
+                      tc.pir_checked_fns.set(span_key(md.span), true)
+                    }
                     let mut pi = 0
                     while pi < md.params.length() && pi < finfo.param_tys.length() {
                       match md.params[pi].default_expr {
