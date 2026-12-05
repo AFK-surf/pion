@@ -43,7 +43,9 @@ if [ "${1:-}" = "--group" ]; then
     std_tests)
       for TPKG in examples/text_stats std/json std/http std/net std/regex std/proc std/tls; do
         if [ "$TPKG" = "examples/text_stats" ]; then
-          TEST_OUT=$("$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
+        elif [ "$TPKG" = "std/tls" ]; then
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
         else
           TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG")
         fi
@@ -77,8 +79,23 @@ if [ "${1:-}" = "--group" ]; then
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 9/9 ReDoS, init, doc): OK"
       ;;
     mbt_tests)
+      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
+      if ! printf '%s' "$STRICT_OUT" | grep -q '"ok":true'; then
+        echo "FAIL: PION_STRICT_STUB=1 multi-pkg check failed: $STRICT_OUT" >&2
+        exit 1
+      fi
+      for J in 1 2; do
+        FAIL_CAS="$(mktemp -d "${TMPDIR:-/tmp}/pion_strict_stub_fail.XXXXXX")"
+        FAIL_RC=0
+        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=mbt2pion "$PIONC2" check --jobs "$J" --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
+        rm -rf "$FAIL_CAS"
+        if [ "$FAIL_RC" -eq 0 ] || ! printf '%s' "$FAIL_OUT" | grep -q '"ok":false' || ! printf '%s' "$FAIL_OUT" | grep -q '"code":"E_INTERNAL_STUB"'; then
+          echo "FAIL: PION_STRICT_STUB=1 failure injection (--jobs $J) expected E_INTERNAL_STUB (rc=$FAIL_RC): $FAIL_OUT" >&2
+          exit 1
+        fi
+      done
       for TPKG in tools/mbt_compat tools/mbt2pion tools/mbt2pion_cli; do
-        TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG")
+        TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
         printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
         if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
           echo "FAIL: pionc2 test --json $TPKG failed" >&2
