@@ -492,6 +492,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert not uni_a.exists() and not uni_b.exists(), "created Unicode-equivalent input!"
 
     # macOS Unicode NFC/NFD normalization equivalence holds on BOTH case-insensitive AND case-sensitive APFS.
+    # Also test ACL directory denying `add_subdirectory` while allowing regular file creation:
+    # the uncertain probe MUST skip creating the missing report with a warning rather than clobbering.
     if sys.platform == "darwin":
         nfd_a = root / "État_NFD_R9.pion"
         nfd_b = root / "E\u0301tat_NFD_R9.pion"
@@ -506,6 +508,33 @@ with tempfile.TemporaryDirectory() as temp:
         assert nfd_res.returncode != 0
         assert "overlaps" in nfd_res.stderr, nfd_res.stderr
         assert not nfd_a.exists() and not nfd_b.exists(), "created NFD-equivalent input on macOS!"
+
+        acl_dir = root / "acl_no_subdir"
+        acl_dir.mkdir()
+        acl_user = os.environ.get("USER", "")
+        if acl_user:
+            acl_set = subprocess.run(
+                ["chmod", "+a", f"{acl_user} deny add_subdirectory", str(acl_dir)],
+                capture_output=True,
+                check=False,
+            )
+            if acl_set.returncode == 0:
+                try:
+                    acl_in = acl_dir / "État_ACL.pion"
+                    acl_rep = acl_dir / "E\u0301tat_ACL.pion"
+                    acl_res = subprocess.run(
+                        [pionc, "build", f"--diag-compile={acl_rep}", "-o", root / "acl_out", acl_in],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    assert acl_res.returncode != 0
+                    assert "warning: could not write compile diagnostics" in acl_res.stderr, acl_res.stderr
+                    assert not acl_in.exists() and not acl_rep.exists(), "created report when probe returned -1!"
+                finally:
+                    subprocess.run(["chmod", "-N", str(acl_dir)], capture_output=True, check=False)
 
     # POSIX sibling directory containing a literal backslash (`src\logs`) MUST NOT be treated as inside `src/`.
     if sys.platform != "win32":
@@ -616,6 +645,10 @@ with tempfile.TemporaryDirectory() as temp:
             ro_dir.mkdir()
             ro_rep = ro_dir / "existing_rep.json"
             _, _ = build("ro_seed", diag=ro_rep)
+            ro_uni_rep = ro_dir / "报告_r10.json"
+            _, _ = build("ro_uni_seed", diag=ro_uni_rep)
+            ro_uni_in = ro_dir / "源码_r10.pion"
+            ro_uni_in.write_text("pub fn main(w : World) -> Int { 0 }\n", encoding="utf-8")
             ro_other = ro_dir / "existing_other.txt"
             ro_other_bytes = b"not a diag report\n"
             ro_other.write_bytes(ro_other_bytes)
@@ -632,6 +665,17 @@ with tempfile.TemporaryDirectory() as temp:
                 assert ro_refresh.returncode != 0
                 assert "missing_fn_r5" in ro_refresh.stderr, ro_refresh.stderr
                 assert json.loads(ro_rep.read_text(encoding="utf-8"))["ok"] is False
+
+                ro_uni_refresh = subprocess.run(
+                    [pionc, "build", f"--diag-compile={ro_uni_rep}", "-o", root / "ro_uni_out", ro_uni_in],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                assert ro_uni_refresh.returncode == 0, f"existing Unicode report in 0555 dir failed refresh: {ro_uni_refresh.stderr!r}"
+                assert json.loads(ro_uni_rep.read_text(encoding="utf-8"))["ok"] is True
 
                 ro_conflict = subprocess.run(
                     [pionc, "build", f"--diag-compile={ro_other}", "-o", root / "ro_conf_out", single],

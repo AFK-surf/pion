@@ -1057,7 +1057,15 @@ int32_t pion_cli_same_absent_name(const char *dir, const char *name_a, const cha
             HANDLE fh = CreateFileW(wpa, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
             if (fh != INVALID_HANDLE_VALUE) {
                 CloseHandle(fh);
-                same = (GetFileAttributesW(wpb) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+                DWORD attr_b = GetFileAttributesW(wpb);
+                if (attr_b != INVALID_FILE_ATTRIBUTES) {
+                    same = 1;
+                } else {
+                    DWORD gerr = GetLastError();
+                    if (gerr == ERROR_FILE_NOT_FOUND || gerr == ERROR_PATH_NOT_FOUND) {
+                        same = 0;
+                    }
+                }
                 DeleteFileW(wpa);
             }
         }

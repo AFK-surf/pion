@@ -11,6 +11,7 @@ struct DrvCompileDiag {
   mut racy_stat_reads : Int
   prior_sources : Map[String, String]
   protected_outputs : Map[String, Bool]
+  mut uncertain_input_name : Bool
 }
 
 ///|
@@ -30,7 +31,7 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
   Some(DrvCompileDiag::{
     started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
     hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
-    protected_outputs: Map([]),
+    protected_outputs: Map([]), uncertain_input_name: false,
   })
 }
 
@@ -208,27 +209,28 @@ fn drv_diag_parent_and_base(world : World, p : String) -> (String, String) {
 }
 
 ///|
-/// Return true when `path_a` and `path_b` denote the same directory entry even
+/// Return `1` when `path_a` and `path_b` denote the same directory entry even
 /// if the file does not exist yet (using the real parent directory's case and
-/// normalization rules via `pion_cli_same_absent_name`).
+/// normalization rules via `pion_cli_same_absent_name`), `0` when confirmed
+/// distinct, or `-1` when the directory probe could not execute.
 fn drv_diag_same_target_path(
   world : World,
   path_a : String,
   canon_a : String,
   path_b : String,
-) -> Bool {
+) -> Int {
   if canon_a != "" && drv_cstub_canon_path(world, path_b) == canon_a {
-    return true
+    return 1
   }
   let (pa, ba) = drv_diag_parent_and_base(world, path_a)
   let (pb, bb) = drv_diag_parent_and_base(world, path_b)
   if pa == "" || pa != pb || ba == "" || bb == "" {
-    return false
+    return 0
   }
   if ba == bb {
-    return true
+    return 1
   }
-  c_cli_same_absent_name(drv_cpath(pa), drv_cpath(ba), drv_cpath(bb)) == 1
+  c_cli_same_absent_name(drv_cpath(pa), drv_cpath(ba), drv_cpath(bb))
 }
 
 ///|
@@ -257,13 +259,17 @@ fn drv_diag_dir_within(child_dir : String, root_dir : String) -> Bool {
 /// Pre-check reserving explicit input paths (even if absent) and build-discovered
 /// manifest/lock/source names (`pion.toml`, `pion.lock`, `*.pion`) inside any
 /// target directory tree so `--diag-compile` never alters a subsequent build.
+/// Returns `1` on confirmed overlap, `0` when confirmed clean, or `-1` when a
+/// non-ASCII absent-name probe could not execute (so publishing skips creating
+/// a missing file with a warning while still allowing verified existing reports
+/// to refresh in place).
 fn drv_diag_overlaps_reserved_inputs(
   world : World,
   diag_path : String,
   diag_canon : String,
   raw_targets : Array[String],
   targets : Array[String],
-) -> Bool {
+) -> Int {
   let all_inputs : Array[String] = []
   for raw_in in raw_targets {
     if raw_in != "" {
@@ -289,18 +295,23 @@ fn drv_diag_overlaps_reserved_inputs(
     diag_base == "pion.lock" ||
     (str_code_at(diag_base, 0) != 46 && drv_ends_with(diag_base, ".pion"))
   }
+  let mut uncertain = false
   for inp in all_inputs {
-    if drv_diag_same_target_path(world, diag_path, diag_canon, inp) {
-      return true
+    let eq = drv_diag_same_target_path(world, diag_path, diag_canon, inp)
+    if eq == 1 {
+      return 1
+    }
+    if eq < 0 {
+      uncertain = true
     }
     if fs_is_dir(world, inp) && is_reserved_in_dir {
       let inp_canon = drv_cstub_canon_path(world, inp)
       if drv_diag_dir_within(diag_parent, inp_canon) {
-        return true
+        return 1
       }
     }
   }
-  false
+  if uncertain { -1 } else { 0 }
 }
 
 ///|
@@ -384,6 +395,10 @@ fn drv_diag_publish_report(
       return 1
     }
     if h == -2L {
+      if d.uncertain_input_name {
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+        return 0
+      }
       let cr = c_cli_create_file_excl(drv_cpath(p_str), drv_cpath(r_str), r_str.length().to_int64())
       if cr == 0 {
         return 0
