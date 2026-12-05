@@ -1362,7 +1362,10 @@ PY
 [ -d "$C_LRU/git/sparse/$PR3" ] || fail "live peer-pinned PR3 MUST survive --git-max-mb 0"
 : > "$STOP_FIFO"
 wait "$PEER_PID"
-# After peer exits, stale pin is reaped and PR3 is evicted cleanly
+# After peer exits, stale pin is reaped and PR3 is evicted cleanly; also verify repos-v2 survives `git gc --prune=now` (P1-2)!
+for rdir in "$C_LRU/git/repos-v2/"*.git; do
+  git --git-dir "$rdir" gc --quiet --prune=now
+done
 DEAD_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
 python3 - "$DEAD_JSON" <<'PY'
 import json, sys
@@ -1372,9 +1375,41 @@ PY
 [ ! -e "$C_LRU/git/sparse/$PR3" ] || fail "unpinned PR3 should be evicted after peer exited"
 [ ! -e "$C_LRU/git/pins/peer_live.pin" ] || fail "stale peer_live.pin was not reaped"
 [ ! -e "$C_LRU/git/pins/peer_live.pin.lock" ] || fail "stale peer_live.pin.lock was not reaped"
-# Re-materialize PR3 offline straight from preserved repos-v2/
+# Re-materialize PR3 offline straight from GC'd repos-v2/ (proves refs/pion/keep/<rev> anchored OID!)
 OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
-[ "$OUT" = "30" ] || fail "offline re-materialize after prune expected 30, got: $OUT"
+[ "$OUT" = "30" ] || fail "offline re-materialize after gc+prune expected 30, got: $OUT"
+
+# 3b. Fail-closed under ENOSPC/unreadable live peer pin (live .pin.lock with missing .pin skips all evictions)
+FC_READY="$W/fc_ready.fifo"
+FC_STOP="$W/fc_stop.fifo"
+mkfifo "$FC_READY" "$FC_STOP"
+python3 - "$C_LRU/git/pins" "$FC_READY" "$FC_STOP" <<'PY' &
+import fcntl, os, sys
+pins_dir, ready_fifo, stop_fifo = sys.argv[1:4]
+os.makedirs(pins_dir, exist_ok=True)
+lp = os.path.join(pins_dir, "enospc_peer.pin.lock")
+dp = os.path.join(pins_dir, "enospc_peer.pin")
+if os.path.exists(dp):
+    os.unlink(dp)
+fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+with open(ready_fifo, "w") as rf:
+    rf.write("ready\n")
+with open(stop_fifo, "r") as sf:
+    sf.read()
+os.close(fd)
+PY
+FC_PID=$!
+read -r _ < "$FC_READY"
+FC_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
+python3 - "$FC_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["git_evicted"] == 0 and d["git_after_bytes"] > 0, d
+PY
+[ -d "$C_LRU/git/sparse/$PR3" ] || fail "fail-closed live lock without .pin must protect PR3"
+: > "$FC_STOP"
+wait "$FC_PID"
 
 # 4. Default 60s grace window protects freshly-created checkouts (incl. legacy pionc without pins)
 GRACE_JSON=$(PION_CACHE_DIR="$C_LRU" "$PIONC" cache prune --git-max-mb 0 --json)
@@ -1385,35 +1420,54 @@ assert d["ok"] is True and d["git_evicted"] == 0 and d["git_after_bytes"] > 0, d
 PY
 [ -d "$C_LRU/git/sparse/$PR3" ] || fail "fresh checkout should be protected by default 60s grace window"
 
-# 5. Stale git/trash/ (with read-only files) + leftover *.tmp.* sweep + symlink target untouched
+# 4b. Huge --git-max-mb must clamp cleanly without Int64 overflow (P2-1)
+BIG_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 9000000000000 --json)
+python3 - "$BIG_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["git_evicted"] == 0 and d["git_max_bytes"] > 0, d
+PY
+[ -d "$C_LRU/git/sparse/$PR3" ] || fail "huge --git-max-mb overflowed and evicted PR3"
+
+# 5. Stale git/trash/ (with read-only files) + leftover *.tmp.* / orphan .ro / .pin.tmp.* sweep + symlink target untouched
 MUST_KEEP="$W/must_survive.txt"
 printf 'keep-me\n' > "$MUST_KEEP"
-mkdir -p "$C_LRU/git/trash/.pion_ws.999999.1/ro_sub" "$C_LRU/git/sparse/${PR1}.tmp.999"
+mkdir -p "$C_LRU/git/trash/.pion_ws.999999.1/ro_sub" "$C_LRU/git/sparse/${PR1}.tmp.999" "$C_LRU/git/pins"
 : > "$C_LRU/git/trash/.pion_ws.999999.1/.lock"
 printf 'stale-trash\n' > "$C_LRU/git/trash/.pion_ws.999999.1/ro_sub/ro.txt"
 chmod 0444 "$C_LRU/git/trash/.pion_ws.999999.1/ro_sub/ro.txt"
 chmod 0555 "$C_LRU/git/trash/.pion_ws.999999.1/ro_sub"
 printf 'stale-tmp\n' > "$C_LRU/git/sparse/${PR1}.tmp.999/f.txt"
 printf 'idx\n' > "$C_LRU/git/sparse/${PR1}.tmp.999.idx"
+printf 'tmp-ro\n' > "$C_LRU/git/sparse/${PR1}.ro.tmp.1"
+printf 'tmp-used\n' > "$C_LRU/git/sparse/${PR1}.used.tmp.1"
+printf '1\n' > "$C_LRU/git/sparse/${PR1}.ro"
+printf 'stale-pin-tmp\n' > "$C_LRU/git/pins/99_1.pin.tmp.1"
 ln -s "$MUST_KEEP" "$C_LRU/git/sparse/not_a_rev_symlink"
 ORPH_JSON=$(PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json)
 python3 - "$ORPH_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["orphans_removed"] >= 3, d
+assert d["ok"] is True and d["orphans_removed"] >= 5, d
 PY
 [ ! -e "$C_LRU/git/trash/.pion_ws.999999.1" ] || fail "stale git/trash session was not reclaimed"
 [ ! -e "$C_LRU/git/sparse/${PR1}.tmp.999" ] || fail "stale .tmp.999 dir was not reclaimed"
 [ ! -e "$C_LRU/git/sparse/${PR1}.tmp.999.idx" ] || fail "stale .tmp.999.idx was not reclaimed"
+[ ! -e "$C_LRU/git/sparse/${PR1}.ro.tmp.1" ] || fail "stale .ro.tmp.1 was not reclaimed"
+[ ! -e "$C_LRU/git/sparse/${PR1}.used.tmp.1" ] || fail "stale .used.tmp.1 was not reclaimed"
+[ ! -e "$C_LRU/git/sparse/${PR1}.ro" ] || fail "orphan .ro without dir was not reclaimed"
+[ ! -e "$C_LRU/git/pins/99_1.pin.tmp.1" ] || fail "stale .pin.tmp.1 was not reclaimed"
 [ "$(cat "$MUST_KEEP")" = "keep-me" ] || fail "symlink target was damaged!"
 rm -f "$C_LRU/git/sparse/not_a_rev_symlink"
 
-# 6. Read-only --offline git cache mount must succeed cleanly (pin & .used gracefully no-op)
+# 6. Truly read-only --offline git cache mount (no pins/ & no pins.flock, git/ chmod 0555) exercises pin/touch no-op
 PION_CACHE_DIR="$C_LRU" "$PIONC" fetch --locked --offline --json "$W/pr_app3" >/dev/null
+rm -rf "$C_LRU/git/pins" "$C_LRU/git/pins.flock"
 chmod 0555 "$C_LRU/git/sparse" "$C_LRU/git"
 OUT=$(PION_CACHE_DIR="$C_LRU" PION_GIT_LRU_TOUCH_MS=0 "$PIONC" run --locked --offline "$W/pr_app3")
 chmod 0755 "$C_LRU/git" "$C_LRU/git/sparse"
 [ "$OUT" = "30" ] || fail "read-only offline git cache run expected 30, got: $OUT"
+[ ! -e "$C_LRU/git/pins.flock" ] || fail "read-only git cache should not have created pins.flock"
 
 # 7. Concurrent real builders + aggressive --git-max-mb 0 pruners (4 rounds, 0 failures)
 C_RACE="$W/cache_race"
@@ -1430,14 +1484,52 @@ for rk in 1 2 3 4; do
   [ "$(tail -n1 "$W/r${rk}_b2.out")" = "20" ] || fail "race iter $rk b2 bad output"
 done
 
-# 8. Invalid --git-max-mb CLI flags rejected cleanly
+# 8. Invalid --git-max-mb CLI flags & env values rejected cleanly with JSON ok:false
 for bad_cmd in "cache prune --git-max-mb -1 --json" "cache prune --git-max-mb abc --json" "cache stats --git-max-mb 1 --json"; do
   if PION_CACHE_DIR="$C_RACE" "$PIONC" $bad_cmd > "$W/bad_arg.out" 2>&1; then
     fail "expected failure for: pionc $bad_cmd"
   fi
   grep -q '"ok":false' "$W/bad_arg.out" || fail "expected ok:false for $bad_cmd: $(cat "$W/bad_arg.out")"
 done
-echo "git cache prune (LRU, .used refresh, superseded sparse, live peer-pin, trash/tmp sweep, RO offline, concurrent race) -> OK"
+if PION_CACHE_DIR="$C_RACE" PION_GIT_CACHE_MAX_KB=bogus "$PIONC" cache prune --json > "$W/bad_env.out" 2>&1; then
+  fail "expected failure for PION_GIT_CACHE_MAX_KB=bogus"
+fi
+grep -q '"ok":false' "$W/bad_env.out" || fail "expected ok:false for PION_GIT_CACHE_MAX_KB=bogus: $(cat "$W/bad_env.out")"
+# 9. PID-namespace collision test (two PID-1 containers sharing cache + concurrent host prune)
+if command -v unshare >/dev/null 2>&1 && unshare -Urpf --mount-proc true 2>/dev/null; then
+  C_NS="$W/cache_ns"
+  mk_pr_app pr_ns_slow v1 "$PR1" "packages/p" p p_val
+  cat > "$W/pr_ns_slow/src/main.pion" <<'PION'
+import "p"
+pub fn main(world : World) -> Int {
+  let v = p::p_val()
+  sleep_ms(world, 1500)
+  io_println(world, v.to_string())
+  0
+}
+PION
+  PION_CACHE_DIR="$C_NS" "$PIONC" fetch --locked --json "$W/pr_ns_slow" >/dev/null
+  PION_CACHE_DIR="$C_NS" "$PIONC" fetch --locked --json "$W/pr_app1" >/dev/null
+  rm -f "$C_NS/git/pins/"* "$C_NS/pins/"*
+  (PION_CACHE_DIR="$C_NS" timeout -k 2 15 unshare -Urpf --mount-proc "$PIONC" run --locked "$W/pr_ns_slow" > "$W/ns_a.out" 2>&1; echo $? > "$W/ns_a.rc") &
+  NS_A_PID=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    if ls "$C_NS/git/pins/1_"*.pin >/dev/null 2>&1; then break; fi
+    sleep 0.05
+  done
+  ls "$C_NS/git/pins/1_"*.pin >/dev/null 2>&1 || fail "PID-1 container A did not create 1_*.pin"
+  PION_CACHE_DIR="$C_NS" timeout -k 2 10 unshare -Urpf --mount-proc "$PIONC" run --locked "$W/pr_app1" > "$W/ns_b.out" 2>&1 || fail "PID-1 container B deadlocked or failed: $(cat "$W/ns_b.out")"
+  [ "$(tail -n1 "$W/ns_b.out")" = "10" ] || fail "PID-1 container B bad output: $(cat "$W/ns_b.out")"
+  NS_PR=$(PION_CACHE_DIR="$C_NS" PION_GIT_PRUNE_GRACE_MS=0 timeout -k 2 10 "$PIONC" cache prune --git-max-mb 0 --json) || fail "host prune blocked while PID-1 container live"
+  printf '%s' "$NS_PR" | grep -q '"git_evicted":0' || fail "host prune evicted live PID-1 container rev: $NS_PR"
+  [ -d "$C_NS/git/sparse/$PR1" ] || fail "PR1 sparse checkout vanished while PID-1 container A live"
+  wait "$NS_A_PID"
+  [ "$(cat "$W/ns_a.rc")" = "0" ] || fail "PID-1 container A failed: $(cat "$W/ns_a.out")"
+  [ "$(tail -n1 "$W/ns_a.out")" = "10" ] || fail "PID-1 container A bad output: $(cat "$W/ns_a.out")"
+  NS_PR2=$(PION_CACHE_DIR="$C_NS" PION_GIT_PRUNE_GRACE_MS=0 timeout -k 2 10 "$PIONC" cache prune --git-max-mb 0 --json)
+  printf '%s' "$NS_PR2" | grep -q '"git_evicted":1' || fail "post-exit prune did not evict PR1: $NS_PR2"
+fi
+echo "git cache prune (LRU, .used refresh, superseded sparse, live peer-pin, ENOSPC fail-closed, gc+offline, overflow clamp, trash/tmp sweep, RO offline, concurrent race, PID-ns) -> OK"
 ) > "$W/group5.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 

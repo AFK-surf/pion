@@ -5484,12 +5484,11 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
       priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
     }
   }
-  let id = c_cli_getpid().to_string() + "_" + c_cli_next_seq().to_string()
-  let lock_path = pins_dir + "/" + id + ".pin.lock"
-  let data_path = pins_dir + "/" + id + ".pin"
   // Briefly serialize creation+locking of `.pin.lock` with `index.tsv.lock` so
   // concurrent `drv_cas_collect_peer_pins` cannot delete a newly created lock
-  // file in the gap between `open(O_CREAT)` and `flock`.
+  // file in the gap between `open(O_CREAT)` and `flock`. Uses non-blocking
+  // `trylock` on fresh `<pid>_<ms>_<seq>` names so multiple containers sharing
+  // `$PION_CACHE_DIR` with identical PIDs never deadlock on `index.tsv.lock`.
   let idx_lk = drv_cas_index_lock(world, cache_dir)
   if idx_lk < 0L {
     return DrvCasPinSession::{
@@ -5507,8 +5506,27 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
       priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
     }
   }
-  let lp = lock_path
-  let lk = c_fs_lock(drv_cpath(lp))
+  let pid_s = c_cli_getpid().to_string()
+  let ts_s = clock_now_ms(world).to_string()
+  let mut lock_path = ""
+  let mut data_path = ""
+  let mut lk = -1L
+  let mut attempt = 0
+  while attempt < 256 && lk < 0L {
+    let id = pid_s + "_" + ts_s + "_" + c_cli_next_seq().to_string()
+    let cand_lp = pins_dir + "/" + id + ".pin.lock"
+    let cand_dp = pins_dir + "/" + id + ".pin"
+    if drv_lstat_kind(cand_lp) == 0 && drv_lstat_kind(cand_dp) == 0 {
+      let lp_c = cand_lp
+      let h = c_fs_trylock(drv_cpath(lp_c))
+      if h >= 0L {
+        lk = h
+        lock_path = cand_lp
+        data_path = cand_dp
+      }
+    }
+    attempt = attempt + 1
+  }
   c_fs_unlock(idx_lk)
   DrvCasPinSession::{
     cache_dir: cache_dir,
@@ -8511,19 +8529,25 @@ fn drv_git_pins_lock(world : World, git_root : String) -> Int64 {
 
 ///|
 /// Scans `<git_root>/pins/` while holding `pins.flock`: reaps stale `.pin`/`.pin.lock`
-/// files whose owning process exited or crashed (`trylock` succeeds) and inserts
-/// all hex commit OIDs pinned by live peer processes into `out_pinned`.
+/// files whose owning process exited or crashed (`trylock` succeeds), removes old
+/// `*.pin.tmp.*` crash leftovers, and inserts all hex commit OIDs pinned by live
+/// peer processes into `out_pinned`. Returns `false` (fail-closed) if any live peer
+/// lock has a missing, unreadable, non-regular, empty, or malformed `.pin` file
+/// (e.g. under ENOSPC), signaling callers to skip git checkout eviction this round.
 fn drv_git_collect_peer_pins(
   world : World,
   git_root : String,
   self_lock_path : String,
   out_pinned : Map[String, Bool],
-) -> Unit {
+  now_ms : Int64,
+  grace_ms : Int64,
+) -> Bool {
   let pins_dir = git_root + "/pins"
   if drv_lstat_kind(pins_dir) != 2 {
-    return
+    return true
   }
   let entries = fs_list_dir(world, pins_dir)
+  let mut all_readable = true
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
@@ -8541,33 +8565,58 @@ fn drv_git_collect_peer_pins(
           match fs_read(world, dp) {
             Ok(txt) => {
               let lines = drv_split_lines(txt)
+              let mut valid_count = 0
               let mut li = 0
               while li < lines.length() {
                 let mut k = lines[li]
                 if k.length() > 0 && str_code_at(k, k.length() - 1) == 13 {
                   k = slice_str(k, 0, k.length() - 1)
                 }
-                if lock_is_hex_oid(k) {
-                  out_pinned.set(k, true)
+                if k.length() > 0 {
+                  if lock_is_hex_oid(k) {
+                    out_pinned.set(k, true)
+                    valid_count = valid_count + 1
+                  } else {
+                    all_readable = false
+                  }
                 }
                 li = li + 1
               }
+              if valid_count == 0 {
+                all_readable = false
+              }
             }
-            Err(_) => ()
+            Err(_) => all_readable = false
           }
+        } else {
+          // Live `.pin.lock` without a regular `.pin` file (e.g. ENOSPC on write): fail closed.
+          all_readable = false
+        }
+      }
+    } else if drv_find_substr(name, ".pin.tmp.", 0) > 0 {
+      let tp = pins_dir + "/" + name
+      if drv_lstat_kind(tp) == 1 {
+        let tp_c = tp
+        let mt = c_cli_lpath_change_ms(drv_cpath(tp_c))
+        if grace_ms == 0L || (mt > 0L && now_ms - mt >= grace_ms) {
+          let _ = fs_remove_if_exists(world, tp)
         }
       }
     }
     i = i + 1
   }
+  all_readable
 }
 
 ///|
 /// Pin-Before-Check: records `rev` in this process's kernel-locked git pin file
 /// under `<git_root>/pins.flock` BEFORE inspecting or materializing `checkouts/<rev>`
-/// or `sparse/<rev>`. On first use in a process, also batch-pins every locked hex
-/// revision from `ctx.old_lock` so multi-dep builds take `pins.flock` once.
-/// Gracefully no-ops on read-only `--offline` cache mounts.
+/// or `sparse/<rev>`. Uses non-blocking `trylock` on fresh unique names so multiple
+/// containers sharing a cache volume with identical PIDs never collide or block
+/// while holding `pins.flock`. On first use in a process, also batch-pins every
+/// locked hex revision from `ctx.old_lock`. Gracefully no-ops on read-only mounts;
+/// on write failure (e.g. ENOSPC), removes any stale `.pin` while keeping `.pin.lock`
+/// held so concurrent pruners fail closed.
 fn drv_git_pin_rev(world : World, ctx : DrvGitCtx, rev : String) -> Unit {
   if !lock_is_hex_oid(rev) || ctx.pin_seen.contains(rev) {
     return
@@ -8582,16 +8631,27 @@ fn drv_git_pin_rev(world : World, ctx : DrvGitCtx, rev : String) -> Unit {
       let _ = fs_mkdir_p(world, pins_dir)
     }
     if drv_lstat_kind(pins_dir) == 2 {
-      let id = c_cli_getpid().to_string() + "_" + c_cli_next_seq().to_string()
-      let lp = pins_dir + "/" + id + ".pin.lock"
-      let dp = pins_dir + "/" + id + ".pin"
-      let lp_c = lp
-      let lk = c_fs_lock(drv_cpath(lp_c))
-      if lk >= 0L {
-        ctx.pin_fd = lk
-        ctx.pin_data_path = dp
-        let dummy : Map[String, Bool] = Map([])
-        drv_git_collect_peer_pins(world, ctx.git_root, lp, dummy)
+      let now_ms = clock_now_ms(world)
+      let dummy : Map[String, Bool] = Map([])
+      let _ = drv_git_collect_peer_pins(world, ctx.git_root, "", dummy, now_ms, 60000L)
+      let pid_s = c_cli_getpid().to_string()
+      let ts_s = now_ms.to_string()
+      let mut attempt = 0
+      while attempt < 256 && ctx.pin_fd < 0L {
+        let id = pid_s + "_" + ts_s + "_" + c_cli_next_seq().to_string()
+        let lp = pins_dir + "/" + id + ".pin.lock"
+        let dp = pins_dir + "/" + id + ".pin"
+        if drv_lstat_kind(lp) == 0 && drv_lstat_kind(dp) == 0 {
+          let lp_c = lp
+          let lk = c_fs_trylock(drv_cpath(lp_c))
+          if lk >= 0L {
+            ctx.pin_fd = lk
+            ctx.pin_data_path = dp
+          }
+        }
+        attempt = attempt + 1
+      }
+      if ctx.pin_fd >= 0L {
         let mut oi = 0
         while oi < ctx.old_lock.length() {
           let r = ctx.old_lock[oi].rev
@@ -8616,7 +8676,10 @@ fn drv_git_pin_rev(world : World, ctx : DrvGitCtx, rev : String) -> Unit {
       sb.write_string("\n")
       i = i + 1
     }
-    let _ = drv_write_cas_text_atomic(world, ctx.pin_data_path, sb.to_string())
+    if !drv_write_cas_text_atomic(world, ctx.pin_data_path, sb.to_string()) {
+      // Remove any stale `.pin` while keeping `.pin.lock` held so pruners fail closed.
+      let _ = fs_remove_if_exists(world, ctx.pin_data_path)
+    }
   }
   c_fs_unlock(pins_lk)
 }
@@ -8857,8 +8920,29 @@ fn drv_git_tmp_prefix_rev(name : String) -> String {
   if idx <= 0 {
     return ""
   }
-  let pref = slice_str(name, 0, idx)
+  let mut pref = slice_str(name, 0, idx)
+  if drv_ends_with(pref, ".ro") {
+    pref = slice_str(pref, 0, pref.length() - 3)
+  } else if drv_ends_with(pref, ".used") {
+    pref = slice_str(pref, 0, pref.length() - 5)
+  }
   if lock_is_hex_oid(pref) {
+    pref
+  } else {
+    ""
+  }
+}
+
+///|
+fn drv_git_orphan_marker_rev(parent_dir : String, name : String) -> String {
+  let pref = if drv_ends_with(name, ".ro") {
+    slice_str(name, 0, name.length() - 3)
+  } else if drv_ends_with(name, ".used") {
+    slice_str(name, 0, name.length() - 5)
+  } else {
+    ""
+  }
+  if pref.length() > 0 && lock_is_hex_oid(pref) && drv_lstat_kind(parent_dir + "/" + pref) == 0 {
     pref
   } else {
     ""
@@ -8901,8 +8985,14 @@ fn drv_git_scan_prune_bucket(
         superseded: sup,
       })
       total_bytes = total_bytes + st.bytes
-    } else if k == 2 || (k == 1 && drv_ends_with(name, ".idx")) {
-      let rev = drv_git_tmp_prefix_rev(name)
+    } else if k == 2 || k == 1 {
+      let rev_tmp = drv_git_tmp_prefix_rev(name)
+      let rev_orph = if k == 1 && rev_tmp.length() == 0 {
+        drv_git_orphan_marker_rev(parent_dir, name)
+      } else {
+        ""
+      }
+      let rev = if rev_tmp.length() > 0 { rev_tmp } else { rev_orph }
       if rev.length() > 0 {
         let p = path
         let mt = c_cli_lpath_change_ms(drv_cpath(p))
@@ -8987,7 +9077,7 @@ fn drv_git_prune_checkouts(
       let pins_lk = drv_git_pins_lock(world, git_root)
       if pins_lk >= 0L {
         let dummy : Map[String, Bool] = Map([])
-        drv_git_collect_peer_pins(world, git_root, "", dummy)
+        let _ = drv_git_collect_peer_pins(world, git_root, "", dummy, now_ms, grace_ms)
         c_fs_unlock(pins_lk)
       }
     }
@@ -9011,7 +9101,7 @@ fn drv_git_prune_checkouts(
     return Err("cannot lock git cache pins " + git_root + "/pins.flock")
   }
   let pinned : Map[String, Bool] = Map([])
-  drv_git_collect_peer_pins(world, git_root, "", pinned)
+  let all_pins_readable = drv_git_collect_peer_pins(world, git_root, "", pinned, now_ms, grace_ms)
   let moved_trash : Array[String] = []
   let mut orph_files = trash_orph.removed_files
   let mut orph_bytes = trash_orph.removed_bytes
@@ -9030,14 +9120,18 @@ fn drv_git_prune_checkouts(
           orph_bytes = orph_bytes + st.bytes
         }
       } else if !o.is_dir && drv_lstat_kind(o.path) == 1 {
-        let gr = git_root
-        let bk = o.kind
-        let nm = o.name
-        let fsz = c_cli_cas_file_size_nofollow(drv_cpath(gr), drv_cpath(bk), drv_cpath(nm))
-        if fs_remove(world, o.path) {
-          orph_files = orph_files + 1
-          if fsz > 0L {
-            orph_bytes = orph_bytes + fsz
+        let still_orphan = drv_find_substr(o.name, ".tmp.", 0) > 0 ||
+          drv_lstat_kind(o.parent_dir + "/" + o.rev) == 0
+        if still_orphan {
+          let gr = git_root
+          let bk = o.kind
+          let nm = o.name
+          let fsz = c_cli_cas_file_size_nofollow(drv_cpath(gr), drv_cpath(bk), drv_cpath(nm))
+          if fs_remove(world, o.path) {
+            orph_files = orph_files + 1
+            if fsz > 0L {
+              orph_bytes = orph_bytes + fsz
+            }
           }
         }
       }
@@ -9049,7 +9143,7 @@ fn drv_git_prune_checkouts(
   let mut evicted = 0
   let mut failed_evictions = 0
   let mut idx = 0
-  while idx < cands.length() {
+  while all_pins_readable && idx < cands.length() {
     let c = cands[idx]
     let is_sup = c.kind == "sparse" &&
       drv_lstat_kind(git_root + "/checkouts/" + c.rev) == 2 &&
@@ -9766,7 +9860,25 @@ fn drv_git_prepare_target_repo(
     }
     Ok(_) => ()
   }
+  let _ = drv_git(world, ["--git-dir", tmp, "config", "gc.auto", "0"])
+  let _ = drv_git(world, ["--git-dir", tmp, "config", "maintenance.auto", "false"])
   Ok((tmp, true))
+}
+
+///|
+/// Anchors an OID-fetched commit under `refs/pion/keep/<rev>` inside `repos-v2`
+/// so `git gc` / `git maintenance` never collects commits that may later be
+/// re-materialized offline after `pionc cache prune`.
+fn drv_git_keep_rev_ref(world : World, repo : String, rev : String) -> Unit {
+  if !lock_is_hex_oid(rev) {
+    return
+  }
+  if drv_lstat_kind(repo + "/refs/pion/keep/" + rev) == 1 {
+    return
+  }
+  if drv_git_has_commit(world, repo, rev) {
+    let _ = drv_git(world, ["--git-dir", repo, "update-ref", "refs/pion/keep/" + rev, rev])
+  }
 }
 
 ///|
@@ -9968,6 +10080,11 @@ fn drv_git_fetch_locked_revs(
       Ok(_) => ctx.fetched.set(repo, true)
     }
   }
+  let mut ki = 0
+  while ki < batch.length() {
+    drv_git_keep_rev_ref(world, target, batch[ki])
+    ki = ki + 1
+  }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
     Err(e) => Err(e)
     Ok(_) => Ok(())
@@ -10036,7 +10153,10 @@ fn drv_git_fetch_unlocked_dep(
       match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, dep.rev]) {
         Ok(_) =>
           match drv_git_resolve_rev(world, target, dep) {
-            Ok(_) => shallow_ok = true
+            Ok(_) => {
+              drv_git_keep_rev_ref(world, target, dep.rev)
+              shallow_ok = true
+            }
             Err(_) => ()
           }
         Err(_) => ()
@@ -10064,6 +10184,9 @@ fn drv_git_fetch_unlocked_dep(
   }
   if dep.tag.length() == 0 && dep.branch.length() == 0 && dep.rev.length() == 0 {
     let _ = drv_git_sync_remote_head(world, target, url, false)
+  }
+  if lock_is_hex_oid(dep.rev) {
+    drv_git_keep_rev_ref(world, target, dep.rev)
   }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
     Err(e) => return Err(e)
@@ -40790,29 +40913,42 @@ fn drv_cache_clear_impl(
 }
 
 ///|
+fn drv_clamp_mul_bytes(v : Int64, unit : Int64, max_v : Int64) -> Int64 {
+  if v >= max_v {
+    max_v * unit
+  } else {
+    v * unit
+  }
+}
+
+///|
 fn drv_resolve_git_cache_max_bytes(
   world : World,
   cas_max_bytes : Int64,
   cli_git_max_mb : Int64,
-) -> Int64 {
+) -> Result[Int64, String] {
+  let max_mb_cap : Int64 = 8000000000000L
+  let max_kb_cap : Int64 = 8000000000000000L
   if cli_git_max_mb >= 0L {
-    return cli_git_max_mb * 1024L * 1024L
+    return Ok(drv_clamp_mul_bytes(cli_git_max_mb, 1024L * 1024L, max_mb_cap))
   }
   let kb_s = drv_env_str(world, "PION_GIT_CACHE_MAX_KB")
   if kb_s.length() > 0 {
     let kb = drv_parse_nonneg_int64(kb_s, -1L)
-    if kb >= 0L {
-      return kb * 1024L
+    if kb < 0L {
+      return Err("invalid PION_GIT_CACHE_MAX_KB value `" + kb_s + "`")
     }
+    return Ok(drv_clamp_mul_bytes(kb, 1024L, max_kb_cap))
   }
   let mb_s = drv_env_str(world, "PION_GIT_CACHE_MAX_MB")
   if mb_s.length() > 0 {
     let mb = drv_parse_nonneg_int64(mb_s, -1L)
-    if mb >= 0L {
-      return mb * 1024L * 1024L
+    if mb < 0L {
+      return Err("invalid PION_GIT_CACHE_MAX_MB value `" + mb_s + "`")
     }
+    return Ok(drv_clamp_mul_bytes(mb, 1024L * 1024L, max_mb_cap))
   }
-  cas_max_bytes
+  Ok(cas_max_bytes)
 }
 
 ///|
@@ -41095,7 +41231,10 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
     drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
     let git_root = drv_git_cache_root(world)
-    let git_max_bytes = drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb)
+    let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+      Ok(v) => v
+    }
     let git_pr = match drv_git_prune_checkouts(world, git_root, git_max_bytes) {
       Err(e) => return drv_cmd_fail(world, as_json, e)
       Ok(s) => s
