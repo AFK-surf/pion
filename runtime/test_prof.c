@@ -87,6 +87,11 @@ typedef struct {
     int type_lines;
     int type_mismatch;
     int saw_custom_drop_type;
+    int site_lines;
+    uint32_t site_ids[32];
+    int site_ops[32]; /* 1=alloc, 2=rc_inc, 3=rc_dec */
+    uint64_t site_counts[32];
+    uint64_t site_bytes[32];
 } ParsedProf;
 
 static int parse_u64_kv(const char *line, const char *key, uint64_t *out) {
@@ -197,6 +202,21 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             if (out->cpu_pc_lines < 4096) out->cpu_pcs[out->cpu_pc_lines] = (uintptr_t)pc;
             out->cpu_pc_lines++;
             out->cpu_samples += (uint64_t)cnt;
+        } else if (strncmp(line, "SITE ", 5) == 0) {
+            unsigned sid = 0;
+            char op[16] = {0};
+            unsigned long long cnt = 0, bytes = 0;
+            assert(sscanf(line + 5, "%u %15s %llu %llu", &sid, op, &cnt, &bytes) == 4);
+            assert(sid > 0 && cnt > 0);
+            if (out->site_lines < 32) {
+                int idx = out->site_lines;
+                out->site_ids[idx] = (uint32_t)sid;
+                out->site_ops[idx] = (strcmp(op, "alloc") == 0) ? 1
+                                   : (strcmp(op, "rc_inc") == 0) ? 2 : 3;
+                out->site_counts[idx] = (uint64_t)cnt;
+                out->site_bytes[idx] = (uint64_t)bytes;
+            }
+            out->site_lines++;
         } else if (strncmp(line, "STACK ", 6) == 0) {
             char kind[32] = {0};
             unsigned tid = 0;
@@ -697,6 +717,40 @@ static int run_child(const char *self, const char *sub,
     return 0;
 }
 
+static int run_sub_sites(void) {
+    /* Before reset: should be cleared by pion_prof_reset() */
+    void *pre = pion_prof_alloc_site(24u, PION_TAG_STRUCT, NULL, 9001u);
+    pion_prof_rc_inc_site(pre, 9002u);
+    pion_prof_rc_dec_site(pre, 9003u);
+    pion_prof_rc_dec_site(pre, 9003u);
+    pion_prof_reset();
+
+    /* NULL early-return must not leak tls_prof_site_id to subsequent unattributed ops */
+    pion_prof_rc_inc_site(NULL, 9999u);
+    pion_prof_rc_dec_site(NULL, 9998u);
+    void *unattr = pion_alloc(16u, PION_TAG_STRUCT, NULL);
+    pion_rc_inc(unattr);
+    pion_rc_dec(unattr);
+    pion_rc_dec(unattr);
+
+    /* Site-attributed alloc + recursive drop (child drop must NOT inherit parent site_id) */
+    TreeNode *child = (TreeNode *)pion_prof_alloc_uninit_site(
+        (uint32_t)sizeof(TreeNode), PION_TAG_STRUCT, tree_node_drop, 1001u);
+    child->next = NULL;
+    child->id = 1;
+    TreeNode *parent = (TreeNode *)pion_prof_alloc_site(
+        (uint32_t)sizeof(TreeNode), PION_TAG_STRUCT, tree_node_drop, 1002u);
+    parent->next = child;
+    parent->id = 2;
+    pion_prof_rc_inc_site(parent, 2001u);
+    pion_prof_rc_inc_site(parent, 2001u);
+    pion_prof_rc_dec_site(parent, 3001u);
+    pion_prof_rc_dec_site(parent, 3001u);
+    /* Final dec triggers tree_node_drop(parent) -> pion_rc_dec(child): site 3001 must count 3, not 4! */
+    pion_prof_rc_dec_site(parent, 3001u);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (strcmp(argv[1], "--sub-conservation") == 0) return run_sub_conservation();
@@ -709,6 +763,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-window") == 0) return run_sub_window();
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
+        if (strcmp(argv[1], "--sub-sites") == 0) return run_sub_sites();
         return 2;
     }
 
@@ -864,9 +919,38 @@ int main(int argc, char **argv) {
     assert(p.peak_reserved_bytes == 32u * 65536u);
     assert(p.reserved_bytes == 30u * 65536u);
     unlink(path);
-    printf("[10/10] partial slab trim, live cursor reuse and remote free after owner exit\n");
+    printf("[10/11] partial slab trim, live cursor reuse and remote free after owner exit\n");
 
-    printf("ALL 10/10 test_prof CHECKS PASSED\n");
+    snprintf(path, sizeof(path), "/tmp/pion_prof_t11_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-sites", path, "7", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.site_lines == 4);
+    int seen_1001 = 0, seen_1002 = 0, seen_2001 = 0, seen_3001 = 0;
+    for (int i = 0; i < p.site_lines; i++) {
+        if (p.site_ids[i] == 1001u && p.site_ops[i] == 1) {
+            assert(p.site_counts[i] == 1 && p.site_bytes[i] > 0);
+            seen_1001 = 1;
+        } else if (p.site_ids[i] == 1002u && p.site_ops[i] == 1) {
+            assert(p.site_counts[i] == 1 && p.site_bytes[i] > 0);
+            seen_1002 = 1;
+        } else if (p.site_ids[i] == 2001u && p.site_ops[i] == 2) {
+            assert(p.site_counts[i] == 2);
+            seen_2001 = 1;
+        } else if (p.site_ids[i] == 3001u && p.site_ops[i] == 3) {
+            assert(p.site_counts[i] == 3);
+            seen_3001 = 1;
+        } else {
+            fprintf(stderr, "FAIL: unexpected SITE entry id=%u op=%d cnt=%" PRIu64 "\n",
+                    p.site_ids[i], p.site_ops[i], p.site_counts[i]);
+            exit(1);
+        }
+    }
+    assert(seen_1001 && seen_1002 && seen_2001 && seen_3001);
+    unlink(path);
+    printf("[11/11] per-site alloc/rc attribution, NULL safety, reset and drop isolation: PASS\n");
+
+    printf("ALL 11/11 test_prof CHECKS PASSED\n");
     return 0;
 }
 

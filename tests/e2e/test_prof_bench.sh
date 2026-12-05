@@ -69,7 +69,14 @@ assert m["inuse_count"] == 0, "expected inuse_count==0, got %s" % (m,)
 assert rc["inc"] > 0 and rc["dec"] > 0 and rc["destroy"] > 0, rc
 names = [f["name"] for f in d["top_functions"]]
 assert any("make_and_drop" in n for n in names), "make_and_drop missing from %s" % (names,)
-print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d" % (m["alloc_count"], m["alloc_bytes"], rc["inc"]))
+ar = {r["reason"]: r for r in d.get("alloc_reasons", [])}
+rr = {r["reason"]: r for r in d.get("rc_reasons", [])}
+assert "alloc:struct" in ar and ar["alloc:struct"]["count"] >= 200, ar
+assert len(rr) > 0 and sum(r["count"] for r in rr.values()) > 0, rr
+assert len(d.get("top_alloc_sites", [])) > 0, d.get("top_alloc_sites")
+assert len(d.get("top_rc_sites", [])) > 0, d.get("top_rc_sites")
+assert any(s["line"] > 0 for s in d["top_alloc_sites"]), d["top_alloc_sites"]
+print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_reasons=%s rc_reasons=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], list(ar.keys()), list(rr.keys())))
 '
 
 echo "=== [2/6] Native --profile=cpu --json ==="
@@ -101,6 +108,7 @@ import json, sys
 d = json.load(sys.stdin)
 assert d["schema_version"] == 1, d
 assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
+assert d.get("alloc_reasons", []) == [] and d.get("rc_reasons", []) == [], "cpu-only profile must not emit site attribution: %s" % (d,)
 total_samples = sum(f["self_cpu_samples"] for f in d["top_functions"])
 assert total_samples >= 1, "expected cpu_samples >= 1, got %d" % (total_samples,)
 # Frame-pointer stacks: every sampled function is on its own stacks, so its
@@ -509,6 +517,7 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["effective_cpu_interval_us"] == 2000, "PION_PROF_HZ=500 ignored: %s" % d["effective_cpu_interval_us"]
 assert d["cpu_stack_mode"] == "full", d["cpu_stack_mode"]
+assert d.get("alloc_reasons", []) == [] and d.get("rc_reasons", []) == [], "cpu-only profile must not emit site attribution: %s" % (d,)
 assert d["truncated_stacks"]["cpu"] == 0, d["truncated_stacks"]
 assert d["total_cpu_samples"] >= 1 and d["observed_cpu_interval_us"] >= 1, d
 mains = [f for f in d["top_functions"] if f["name"] == "main" and f["category"] == "user"]
