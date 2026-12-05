@@ -540,4 +540,30 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   qbe_set_pir_enabled(prev2)
   assert_eq(dag_hits, 19)
   assert_eq(dag_falls, 0)
+
+  // Verify 20-level mutually-recursive diamond SCC (`s0 -> s1^s1 -> ... -> s20 -> s0`)
+  // stays O(V+E) (both pure-PIR SCC and SCC with a small non-PIR leaf).
+  let scc_sb = StringBuilder::new()
+  let mut si = 0
+  while si < 20 {
+    let cur_n = si.to_string()
+    let nxt_n = (si + 1).to_string()
+    scc_sb.write_string("pub fn s" + cur_n + "(x : Int) -> Int { if x < 0 { 0 } else { s" + nxt_n + "(x - 1) ^ s" + nxt_n + "(x - 2) } }\n")
+    si = si + 1
+  }
+  scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
+  // Also test a cyclic SCC calling a small non-PIR helper (must fall back cleanly).
+  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let s = x.to_string(); s.length() }\n")
+  scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
+  scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
+  let prev3 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_scc = check_source_files_full("pir_scc", ["pir_scc.pion"], [scc_sb.to_string()])
+  assert_true(cr_scc.diagnostics.length() == 0, check_result_to_json(cr_scc.diagnostics))
+  qbe_pir_reset_stats()
+  let _ = emit_qbe_package_with_tc_target(cr_scc.pkg, cr_scc.tc, false, "")
+  let (scc_hits, scc_falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev3)
+  assert_eq(scc_hits, 21)
+  assert_eq(scc_falls, 3)
 }

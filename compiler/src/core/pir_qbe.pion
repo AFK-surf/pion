@@ -954,13 +954,19 @@ fn pir_is_small_non_pir_inline_callee(
         Some(cached) => return cached
         None => ()
       }
-      if lg.pir_small_non_pir_visiting.contains(key) ||
-        lg.pir_small_non_pir_visiting.length() >= 64 {
-        lg.pir_small_non_pir_cycle_gen = lg.pir_small_non_pir_cycle_gen + 1
+      if lg.pir_small_non_pir_visited.contains(cache_key) {
         return false
       }
-      let cycle_before = lg.pir_small_non_pir_cycle_gen
-      lg.pir_small_non_pir_visiting.set(key, true)
+      if lg.pir_small_non_pir_depth >= 256 {
+        lg.pir_small_non_pir_capped = true
+        return false
+      }
+      let is_root = lg.pir_small_non_pir_depth == 0
+      if is_root {
+        lg.pir_small_non_pir_capped = false
+      }
+      lg.pir_small_non_pir_depth = lg.pir_small_non_pir_depth + 1
+      lg.pir_small_non_pir_visited.set(cache_key, true)
       let cfd = cfi.decl
       let is_same_file = cpkg == g.tc.pkg_name
       let res = if cfd.type_params.length() != 0 ||
@@ -985,9 +991,20 @@ fn pir_is_small_non_pir_inline_callee(
           }
         }
       }
-      lg.pir_small_non_pir_visiting.remove(key)
-      if res || lg.pir_small_non_pir_cycle_gen == cycle_before {
-        lg.pir_small_non_pir_cache.set(cache_key, res)
+      lg.pir_small_non_pir_depth = lg.pir_small_non_pir_depth - 1
+      if res {
+        lg.pir_small_non_pir_cache.set(cache_key, true)
+      }
+      if is_root {
+        if !res && !lg.pir_small_non_pir_capped {
+          let vkeys = lg.pir_small_non_pir_visited.keys()
+          let mut vi = 0
+          while vi < vkeys.length() {
+            lg.pir_small_non_pir_cache.set(vkeys[vi], false)
+            vi = vi + 1
+          }
+        }
+        lg.pir_small_non_pir_visited = Map([])
       }
       res
     }
@@ -1484,11 +1501,8 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
         None
       } else {
         match pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key) {
-          Some(clfn) => {
-            ctx.lg.pir_small_non_pir_visiting.set(key, true)
-            let cand_elig = pir_body_eligible(ctx.g, ctx.lg, clfn)
-            ctx.lg.pir_small_non_pir_visiting.remove(key)
-            if !cand_elig ||
+          Some(clfn) =>
+            if !pir_body_eligible(ctx.g, ctx.lg, clfn) ||
               pir_block_has_loop(clfn.body) ||
               pir_block_calls_key(clfn.body, key) {
               None
@@ -1511,7 +1525,6 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
                 None => None
               }
             }
-          }
           None => None
         }
       }
@@ -4490,11 +4503,7 @@ fn pir_try_emit_fn_decl(
   // Preserve legacy self-recursive TCO/TRMA (e.g. `gcd`, `sum_trma_r`) in P2-1
   // until PIR has its own TCO/TRMA pass.
   let body_flags : Array[Bool] = [false, false]
-  lg.pir_small_non_pir_visiting.set(self_key, true)
-  let body_ok = !pir_block_calls_key(lfn.body, self_key) &&
-    pir_body_eligible_flags(g, lg, lfn, body_flags)
-  lg.pir_small_non_pir_visiting.remove(self_key)
-  if !body_ok {
+  if pir_block_calls_key(lfn.body, self_key) || !pir_body_eligible_flags(g, lg, lfn, body_flags) {
     let _ = QBE_PIR_FALLBACKS.fetch_add(1)
     return false
   }
