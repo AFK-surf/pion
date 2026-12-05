@@ -7069,7 +7069,7 @@ extern size_t pion_test_slab_vm_page_count(void);
 
 typedef struct {
     void *ch;
-    int mode; /* 0 = seed multi-batch remote, 1 = consume+handoff all lists, 2 = shuffled exit, 3 = verify reuse, 4 = partial-page reuse after MT trim */
+    int mode; /* 0 = seed multi-batch remote, 1 = consume+handoff all lists, 2 = shuffled exit, 3 = verify reuse */
 } SlabExitCtx;
 
 static SlabExitCtx g_slab_exit_ctx;
@@ -7148,7 +7148,7 @@ static void slab_exit_worker(void *env) {
         free(ptrs);
         pion_chan_send(ctx->ch, (int64_t)(uintptr_t)kept);
         pion_rc_dec(kept);
-    } else if (ctx->mode == 3) {
+    } else {
         /* Verify handed-off pending_lists / local_free / remote_head slots are intact & reusable. */
         void *objs[4 * 260];
         int n = 0;
@@ -7165,22 +7165,6 @@ static void slab_exit_worker(void *env) {
             assert(p[0] == (uint64_t)((c << 20) | idx));
             pion_rc_dec(p);
         }
-    } else {
-        /* Allocate & free 16000 64B-class objects: must reuse partial-page slots pushed
-         * back to g_slab_remote by main's MT pion_rt_trim() without mapping ~16 new pages. */
-        enum { M = 16000 };
-        void **ptrs = (void **)malloc((size_t)M * sizeof(void *));
-        assert(ptrs != NULL);
-        for (int i = 0; i < M; i++) {
-            uint64_t *p = (uint64_t *)pion_alloc(48u, PION_TAG_STRUCT, NULL);
-            p[0] = (uint64_t)i ^ 0x12345678ULL;
-            ptrs[i] = p;
-        }
-        for (int i = 0; i < M; i++) {
-            assert(((uint64_t *)ptrs[i])[0] == ((uint64_t)i ^ 0x12345678ULL));
-            pion_rc_dec(ptrs[i]);
-        }
-        free(ptrs);
     }
 }
 
@@ -7221,6 +7205,27 @@ static void test_mt_slab_exit_handoff(void) {
     assert(pages_after_p1 <= pages_base);
 #endif
 
+    /* Phase 1b: verify pion_rt_trim() stages the calling thread's own s->pending_lists.
+     * Worker 0 seeds multiple remote batches via main dropping the received array; main
+     * then allocates 1 object of payload 496u (cls 14, untouched by PionScope) to pull
+     * the multi-batch chain into main's s->pending_lists[14], drops it, and calls trim. */
+    g_slab_exit_ctx.mode = 0;
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+    assert(pion_chan_recv(ch, &v) == 1);
+    PionArray *arr_main = (PionArray *)(uintptr_t)v;
+    assert(pion_arr_len(arr_main) == 1600);
+    pion_rc_dec(arr_main);
+    void *pull_p = pion_alloc(496u, PION_TAG_STRUCT, NULL);
+    pion_rc_dec(pull_p);
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_after_p1b = pion_test_slab_vm_page_count();
+    assert(pages_after_p1b <= pages_base);
+#endif
+
     /* Phase 2: worker reuse integrity across handed-off lists. */
     g_slab_exit_ctx.mode = 3;
     sc = pion_scope_begin();
@@ -7228,28 +7233,12 @@ static void test_mt_slab_exit_handoff(void) {
     pion_scope_end(sc);
     pion_rt_trim();
 
-    /* Phase 3: shuffled exit leaving 1/256 live -> MT pion_rt_trim() must return partial-page
-     * free slots to g_slab_remote so mode 4 reuses them without mapping ~16 new pages; then
-     * dropping the 128 live objects + pion_rt_trim() must reclaim every page back to pages_base. */
+    /* Phase 3: shuffled exit leaving 1/256 live -> dropping the 128 live objects +
+     * pion_rt_trim() must reclaim every page back to pages_base. */
     g_slab_exit_ctx.mode = 2;
     sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
     pion_scope_end(sc);
-
-    pion_rt_trim();
-#ifdef PION_TEST_SCOPE_REAP_HOOK
-    size_t pages_partial = pion_test_slab_vm_page_count();
-#endif
-
-    g_slab_exit_ctx.mode = 4;
-    sc = pion_scope_begin();
-    pion_scope_spawn(sc, slab_exit_worker, NULL);
-    pion_scope_end(sc);
-
-#ifdef PION_TEST_SCOPE_REAP_HOOK
-    size_t pages_after_reuse = pion_test_slab_vm_page_count();
-    assert(pages_after_reuse <= pages_partial + 2u);
-#endif
 
     assert(pion_chan_recv(ch, &v) == 1);
     PionArray *kept = (PionArray *)(uintptr_t)v;
@@ -7265,7 +7254,7 @@ static void test_mt_slab_exit_handoff(void) {
     size_t pages_final = pion_test_slab_vm_page_count();
     assert(pages_final <= pages_base);
 #endif
-    printf("[PASS] mt_slab_exit_handoff (2-level remote list handoff + MT trim partial reuse + reclaim)\n");
+    printf("[PASS] mt_slab_exit_handoff (2-level remote list handoff + caller pending trim + reclaim)\n");
 }
 
 int main(int argc, char **argv) {

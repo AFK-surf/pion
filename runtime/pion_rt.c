@@ -574,33 +574,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_push_remote_lists(
         memory_order_release, memory_order_relaxed));
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_drain_tls(PionSlabTLS *s, int push_slabs) {
-    if (push_slabs) {
-        for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; cls++) {
-            void *first = s->pending_lists[cls];
-            s->pending_lists[cls] = NULL;
-            void *last = first;
-            if (last) {
-                for (void *nxt; (nxt = pion_slab_get_list_next(last)) != NULL; ) last = nxt;
-            }
-            void *loc = s->local_free[cls];
-            s->local_free[cls] = NULL;
-            if (loc) {
-                pion_slab_set_list_next(loc, first);
-                if (!last) last = loc;
-                first = loc;
-            }
-            void *rem = s->remote_head[cls];
-            s->remote_head[cls] = NULL;
-            s->remote_count[cls] = 0;
-            if (rem) {
-                pion_slab_set_list_next(rem, first);
-                if (!last) last = rem;
-                first = rem;
-            }
-            if (first) pion_slab_push_remote_lists(cls, first, last);
-        }
-    }
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS *s) {
     for (uint32_t mcls = 0; mcls < PION_MED_CLASSES; mcls++) {
         void *mcur = s->med_free[mcls];
         s->med_free[mcls] = NULL;
@@ -633,7 +607,25 @@ PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
     }
     slab_pages_unlock();
 #endif
-    pion_slab_drain_tls(s, 1);
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; cls++) {
+        void *first = s->pending_lists[cls];
+        void *last = first;
+        if (last) {
+            for (void *nxt; (nxt = pion_slab_get_list_next(last)) != NULL; ) last = nxt;
+        }
+        void *loc = s->local_free[cls];
+        void *rem = s->remote_head[cls];
+        for (int k = 0; k < 2; k++) {
+            void *h = k ? rem : loc;
+            if (h) {
+                pion_slab_set_list_next(h, first);
+                if (!last) last = h;
+                first = h;
+            }
+        }
+        if (first) pion_slab_push_remote_lists(cls, first, last);
+    }
+    pion_slab_clear_med(s);
     if (s != &g_main_slab) {
         PION_RT_FREE(s);
     } else {
@@ -853,9 +845,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
     }
     slab_pages_unlock();
 #endif
-    /* In MT mode, push surviving partial-page lists back to g_slab_remote so
-     * other worker threads can reuse them instead of trapping slots in s. */
-    pion_slab_drain_tls(s, atomic_load_explicit(&g_pion_mt, memory_order_relaxed));
+    pion_slab_clear_med(s);
 #endif
 }
 

@@ -392,9 +392,8 @@ pool in O(classes + pending_lists) time (independent of freed slot count)
 without running a synchronous trim; therefore exiting worker threads retain
 their mapped slab pages in the reusable remote pool (avoiding thread-exit
 stalls) until reused by other threads or returned to the OS by an explicit
-`pion_rt_trim()` call. In multithreaded mode, `pion_rt_trim()` also returns
-surviving partial-page free lists to the shared remote pool so worker threads
-can reuse them. Pages with live objects,
+`pion_rt_trim()` call. Surviving free slots on partially-occupied pages remain
+on the trimming thread's local freelist. Pages with live objects,
 slots held by other threads, or an active cursor on another thread can stay
 mapped until another trim. Custom allocator overrides retain their ordinary
 small-block caching policy. On Wasm32 (and
