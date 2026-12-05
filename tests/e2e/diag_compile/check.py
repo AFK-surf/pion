@@ -476,23 +476,52 @@ with tempfile.TemporaryDirectory() as temp:
         assert "overlaps" in miss_ci_res.stderr, miss_ci_res.stderr
         assert not miss_a.exists() and not miss_b.exists(), "created case-folded missing input!"
 
-        # Unicode case/normalization equivalence on case-insensitive volumes (`État` vs `état`; plus NFD on macOS).
+        # Unicode case equivalence on case-insensitive volumes (`État` vs `état`).
         uni_a = root / "État_R8.pion"
-        uni_targets = [root / "état_R8.pion"]
-        if sys.platform == "darwin":
-            uni_targets.append(root / "E\u0301tat_R8.pion")
-        for uni_diag in uni_targets:
-            uni_res = subprocess.run(
-                [pionc, "build", f"--diag-compile={uni_diag}", "-o", root / "uni_ci_out", uni_a],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
-            assert uni_res.returncode != 0
-            assert "overlaps" in uni_res.stderr, uni_res.stderr
-            assert not uni_a.exists() and not uni_diag.exists(), f"created Unicode-equivalent input {uni_diag}!"
+        uni_b = root / "état_R8.pion"
+        uni_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={uni_b}", "-o", root / "uni_ci_out", uni_a],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert uni_res.returncode != 0
+        assert "overlaps" in uni_res.stderr, uni_res.stderr
+        assert not uni_a.exists() and not uni_b.exists(), "created Unicode-equivalent input!"
+
+    # macOS Unicode NFC/NFD normalization equivalence holds on BOTH case-insensitive AND case-sensitive APFS.
+    if sys.platform == "darwin":
+        nfd_a = root / "État_NFD_R9.pion"
+        nfd_b = root / "E\u0301tat_NFD_R9.pion"
+        nfd_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={nfd_b}", "-o", root / "nfd_out", nfd_a],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert nfd_res.returncode != 0
+        assert "overlaps" in nfd_res.stderr, nfd_res.stderr
+        assert not nfd_a.exists() and not nfd_b.exists(), "created NFD-equivalent input on macOS!"
+
+    # POSIX sibling directory containing a literal backslash (`src\logs`) MUST NOT be treated as inside `src/`.
+    if sys.platform != "win32":
+        bs_sib = root / "src\\logs"
+        bs_sib.mkdir()
+        bs_rep = bs_sib / "labels.pion"
+        bs_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={bs_rep}", "-o", root / "bs_sib_out", src],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert bs_res.returncode == 0, f"sibling dir with literal backslash wrongly rejected: {bs_res.stderr!r}"
+        assert json.loads(bs_rep.read_text(encoding="utf-8"))["ok"] is True
 
     # POSIX symlink + `..`: out-of-tree `.pion` path reached via an in-tree symlink MUST
     # match the direct out-of-tree path (do not lexically collapse `..` before resolving links).
