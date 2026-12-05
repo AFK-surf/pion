@@ -681,3 +681,93 @@ test "profile: an ambiguous local left unqualified gets no unit's site" {
   assert_eq(q.line, 5)
   assert_eq(q.pkg, "app")
 }
+
+///|
+test "profile: SITE and #site reason attribution + JSON round-trip" {
+  let sidecar_txt =
+    "#unit\n" +
+    "pion_pkg_app_fn_hot\tapp::hot\tfn\tapp\tsrc/hot.pion\t10\n" +
+    "#site:1001\tpion_pkg_app_fn_hot\talloc:val_struct\tapp\tsrc/hot.pion\t14\n" +
+    "#site:1002\tpion_pkg_app_fn_hot\talloc:scalar_tuple\tapp\tsrc/hot.pion\t18\n" +
+    "#site:2001\tpion_pkg_app_fn_hot\trc:arr_elem\tapp\tsrc/hot.pion\t22\n" +
+    "#site:2002\tpion_pkg_app_fn_hot\trc:scope_drop\tapp\tsrc/hot.pion\t25\n"
+  let syms = prof_parse_sidecar_syms(sidecar_txt)
+  assert_eq(syms.contains("#site:1001"), false)
+  assert_eq(syms.contains("pion_pkg_app_fn_hot"), true)
+  let sites = prof_parse_sidecar_sites(sidecar_txt)
+  assert_eq(sites.length(), 4)
+
+  let raw_txt =
+    #|PIONPROF 1
+    #|META target=amd64_sysv modes=7 build_modes=7 cpu_stack_mode=full sample_rate=1 hz=997 retained=0 wall_us=1000 cpu_us=900 peak_rss_kb=2048 dropped_cpu=0 dropped_alloc=0 dropped_rc=0 dropped_sites=3 retained_truncated=0
+    #|META reserved_bytes=0 peak_reserved_bytes=0 backing_alloc_bytes=0 backing_alloc_count=0 backing_free_bytes=0 backing_inuse_bytes=0
+    #|TAG 4 200 8000 200 8000 0 0 300 100 50 50 0 0
+    #|SITE 1001 alloc 100 4800
+    #|SITE 1002 alloc 50 1600
+    #|SITE 2001 rc_inc 300 0
+    #|SITE 2002 rc_dec 100 0
+    #|
+  let raw = match prof_parse_raw(raw_txt) {
+    Ok(r) => r
+    Err(e) => {
+      abort(e)
+      return ()
+    }
+  }
+  assert_eq(raw.sites.length(), 4)
+  assert_eq(raw.dropped_sites, 3L)
+  let rep = prof_build_report(raw, None, syms, None, sites=sites)
+  assert_eq(rep.dropped_sites, 3L)
+  // User allocs: 4800+1600=6400 of 8000 (80%), residual alloc:runtime_internal = 1600 (20%, 50 allocs)
+  assert_eq(rep.alloc_attributed_pct, 80.0)
+  assert_eq(rep.alloc_reasons.length(), 3)
+  assert_eq(rep.alloc_reasons[0].reason, "alloc:val_struct")
+  assert_eq(rep.alloc_reasons[0].bytes, 4800L)
+  assert_eq(rep.alloc_reasons[0].count, 100L)
+  assert_eq(rep.alloc_reasons[1].reason, "alloc:runtime_internal")
+  assert_eq(rep.alloc_reasons[1].bytes, 1600L)
+  assert_eq(rep.alloc_reasons[1].count, 50L)
+  assert_eq(rep.alloc_reasons[2].reason, "alloc:scalar_tuple")
+  // Total RC includes atomic_inc(50) + atomic_dec(50) => denom = 500; user = 400 (80%), runtime_internal = 100 (20%)
+  assert_eq(rep.rc_attributed_pct, 80.0)
+  assert_eq(rep.rc_reasons.length(), 3)
+  assert_eq(rep.rc_reasons[0].reason, "rc:arr_elem")
+  assert_eq(rep.rc_reasons[0].count, 300L)
+  assert_eq(rep.rc_reasons[0].share_pct, 60.0)
+  assert_eq(rep.rc_reasons[1].reason, "rc:runtime_internal")
+  assert_eq(rep.rc_reasons[1].count, 100L)
+  assert_eq(rep.rc_reasons[1].share_pct, 20.0)
+  assert_eq(rep.rc_reasons[2].reason, "rc:scope_drop")
+  assert_eq(rep.rc_reasons[2].count, 100L)
+  assert_eq(rep.top_alloc_sites.length(), 2)
+  assert_eq(rep.top_alloc_sites[0].fn_name, "app::hot")
+  assert_eq(rep.top_alloc_sites[0].line, 14)
+  assert_eq(rep.top_rc_sites.length(), 2)
+  assert_eq(rep.top_rc_sites[0].line, 22)
+
+  let txt = prof_report_to_text(rep, 10, "self")
+  assert_eq(txt.contains("dropped_sites=3"), true)
+  assert_eq(txt.contains("Alloc Reasons (user sites: 80.0% of total):"), true)
+  assert_eq(txt.contains("alloc:val_struct"), true)
+  assert_eq(txt.contains("alloc:runtime_internal"), true)
+  assert_eq(txt.contains("RC Reasons (user sites: 80.0% of total):"), true)
+  assert_eq(txt.contains("rc:arr_elem"), true)
+  assert_eq(txt.contains("rc:runtime_internal"), true)
+
+  let json = prof_report_to_json(rep, 10, "self")
+  match prof_parse_report_json(json) {
+    Ok(rt) => {
+      assert_eq(rt.dropped_sites, 3L)
+      assert_eq(rt.alloc_attributed_pct, 80.0)
+      assert_eq(rt.rc_attributed_pct, 80.0)
+      assert_eq(rt.alloc_reasons.length(), 3)
+      assert_eq(rt.alloc_reasons[0].reason, "alloc:val_struct")
+      assert_eq(rt.alloc_reasons[0].bytes, 4800L)
+      assert_eq(rt.rc_reasons.length(), 3)
+      assert_eq(rt.rc_reasons[0].reason, "rc:arr_elem")
+      assert_eq(rt.top_alloc_sites.length(), 2)
+      assert_eq(rt.top_rc_sites.length(), 2)
+    }
+    Err(e) => abort("round-trip parse failed: " + e)
+  }
+}

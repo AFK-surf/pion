@@ -4573,7 +4573,8 @@ fn drv_finish_and_stage_unit(
   } else if release && !no_inline_rc {
     drv_inline_rc_ssa(world, raw, mask, cleanup_par)
   } else {
-    drv_cleanup_ssa(world, raw, mask, cleanup_par)
+    let cleaned = drv_cleanup_ssa(world, raw, mask, cleanup_par)
+    if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
   }
   if rc_measure is Some(t) {
     t[0] = drv_diag_elapsed(rc_started, drv_diag_clock(true))
@@ -19212,6 +19213,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       no_main,
       j2_mask,
       want_syms,
+      prof_sites=want_syms && no_inline_rc,
     )
     if want_syms && res.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
@@ -19220,7 +19222,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
     } else {
       // Worker always uses jobs = 1 to avoid N x 16 thread oversubscription.
-      drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+      let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
     }
   }
 
@@ -20744,6 +20747,7 @@ fn drv_ws_run_dag_ex(
         no_main,
         j2_mask,
         emit_syms,
+        prof_sites=emit_syms && no_inline_rc,
       )
       if emit_syms && res.syms_sidecar.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
@@ -20753,7 +20757,8 @@ fn drv_ws_run_dag_ex(
       } else {
         // Keep parent process in ST biased-RC mode (spawning threads here would
         // permanently flip the parent into atomic RC for all remaining packages).
-        drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+        let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+        if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
       }
     }
     dag_miss_pkgs = dag_miss_pkgs + 1
@@ -24742,7 +24747,8 @@ fn drv_finish_unit_ssa(raw : String, release : Bool, mask : Int, no_inline_rc : 
   if release && !no_inline_rc {
     inline_pion_native_rc_ssa_opts(raw, mask)
   } else {
-    cleanup_native_rc_ssa_opts(raw, mask)
+    let cleaned = cleanup_native_rc_ssa_opts(raw, mask)
+    if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
   }
 }
 
@@ -24770,6 +24776,7 @@ fn drv_emit_unit_file(
     no_main,
     mask,
     want_syms,
+    prof_sites=want_syms && no_inline_rc,
   )
   if want_syms && res.syms_sidecar.length() > 0 {
     let _ = drv_write_cas_text_atomic(world, syms_output, res.syms_sidecar)
@@ -25283,10 +25290,11 @@ fn drv_emit_isolated_unit(
   prep : PreparedPackage, idx : Int, release : Bool, target : String,
   entry_symbol : String, no_main : Bool, mask : Int,
   emit_syms : Bool,
+  prof_sites~ : Bool = false,
 ) -> QbeUnitEmitResult {
   let tc = TypeChecker::{ ..prep.tc, diagnostics: [], edit_keys: Map([]) }
   let local = PreparedPackage::{ ..prep, tc: tc }
-  emit_qbe_unit_entry_target_opts_syms(local, idx, release, target, entry_symbol, no_main, mask, emit_syms)
+  emit_qbe_unit_entry_target_opts_syms(local, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=prof_sites)
 }
 
 ///|
@@ -25784,7 +25792,7 @@ fn drv_unit_emit_worker(
     }
     let idx = miss_indices[mi]
     let emit_started = drv_diag_clock(measure)
-    let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms)
+    let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
     let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure))
     if emit_syms && ures.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
@@ -27045,7 +27053,7 @@ fn drv_build_targets_with_pin(
         let rc_measure = if measure_units { Some([0L]) } else { None }
         let mut emit_ms = 0L
         let job = {
-          let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
+          let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
           emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
           if emit_syms && ures.syms_sidecar.length() > 0 {
             let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
@@ -27219,7 +27227,7 @@ fn drv_build_targets_with_pin(
             let mi = order[oi]
             if !reported[mi] {
               let emit_started = drv_diag_clock(measure_units)
-              let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms)
+              let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
               let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
               if emit_syms && ures.syms_sidecar.length() > 0 {
                 let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
@@ -27780,6 +27788,7 @@ fn drv_build_targets_with_pin(
         no_main,
         j2_mask,
         true,
+        prof_sites=no_inline_rc,
       )
       compiled_ssa = res.ssa
       compiled_has_main = res.has_main
@@ -27811,7 +27820,8 @@ fn drv_build_targets_with_pin(
     let final_ssa = if release && !no_inline_rc {
       inline_pion_native_rc_ssa_opts(compiled_ssa, j2_mask)
     } else {
-      drv_cleanup_ssa(world, compiled_ssa, j2_mask, jobs)
+      let cleaned = drv_cleanup_ssa(world, compiled_ssa, j2_mask, jobs)
+      if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
     }
     drv_diag_phase(world, diag, "inline_rc", single_rc_started)
     has_main = compiled_has_main
@@ -46654,13 +46664,13 @@ fn drv_run_profiled_exec(
     j = j + 1
   }
 
-  let sidecar : Map[String, ProfSidecarSym] = if syms_path.length() > 0 && fs_exists(world, syms_path) {
+  let (sidecar, sidecar_sites) : (Map[String, ProfSidecarSym], Map[String, ProfSidecarSite]) = if syms_path.length() > 0 && fs_exists(world, syms_path) {
     match fs_read(world, syms_path) {
-      Ok(t) => prof_parse_sidecar_syms(t)
-      Err(_) => Map([])
+      Ok(t) => (prof_parse_sidecar_syms(t), prof_parse_sidecar_sites(t))
+      Err(_) => (Map([]), Map([]))
     }
   } else {
-    Map([])
+    (Map([]), Map([]))
   }
 
   let mut child_rc = 0
@@ -46742,7 +46752,7 @@ fn drv_run_profiled_exec(
   }
   drv_remove_dir_recursive(world, tmp_dir)
 
-  let rep = prof_build_report(raw, st, sidecar, v8_cpu)
+  let rep = prof_build_report(raw, st, sidecar, v8_cpu, sites=sidecar_sites)
   if stage_ref.length() > 0 && stage_ref[0].length() > 0 {
     let stg = stage_ref[0]
     stage_ref[0] = ""
@@ -46811,15 +46821,15 @@ fn drv_load_prof_report(
     } else {
       ""
     }
-    let sidecar : Map[String, ProfSidecarSym] = if sp.length() > 0 && fs_exists(world, sp) {
+    let (sidecar, sidecar_sites) : (Map[String, ProfSidecarSym], Map[String, ProfSidecarSite]) = if sp.length() > 0 && fs_exists(world, sp) {
       match fs_read(world, sp) {
-        Ok(t) => prof_parse_sidecar_syms(t)
-        Err(_) => Map([])
+        Ok(t) => (prof_parse_sidecar_syms(t), prof_parse_sidecar_sites(t))
+        Err(_) => (Map([]), Map([]))
       }
     } else {
-      Map([])
+      (Map([]), Map([]))
     }
-    return Ok(prof_build_report(raw, st, sidecar, None))
+    return Ok(prof_build_report(raw, st, sidecar, None, sites=sidecar_sites))
   }
   Err("unrecognized profile format in `" + path + "` (expected schema_version:1 JSON or PIONPROF 1 raw file)")
 }
@@ -47856,6 +47866,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             true,
             prof_mask != 0,
             prof_mask != 0,
+            prof_sites=no_inline_rc,
           )
         None => {
           drv_cas_pin_close(world, pin)
@@ -47884,13 +47895,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         true,
         prof_mask != 0,
         prof_mask != 0,
+        prof_sites=no_inline_rc,
       )
     }
 
     let base_final_ssa = if !no_inline_rc {
       inline_pion_native_rc_ssa_opts(bench_res.ssa, j2_mask)
     } else {
-      drv_cleanup_ssa(world, bench_res.ssa, j2_mask, jobs)
+      prof_rewrite_ssa_sites(drv_cleanup_ssa(world, bench_res.ssa, j2_mask, jobs))
     }
     let final_ssa = if prof_mask != 0 {
       let bm = if (prof_mask & 4) != 0 { 7 } else { 3 }

@@ -54,6 +54,45 @@ pub struct ProfStackRow {
 }
 
 ///|
+pub struct ProfRawSite {
+  site_id : String
+  op : String
+  count : Int64
+  bytes : Int64
+}
+
+///|
+pub struct ProfSidecarSite {
+  site_id : String
+  fn_sym : String
+  reason : String
+  pkg : String
+  file : String
+  line : Int
+}
+
+///|
+pub struct ProfReasonRow {
+  reason : String
+  count : Int64
+  bytes : Int64
+  share_pct : Double
+}
+
+///|
+pub struct ProfAttrSite {
+  site_id : String
+  fn_name : String
+  reason : String
+  pkg : String
+  file : String
+  line : Int
+  count : Int64
+  bytes : Int64
+  share_pct : Double
+}
+
+///|
 pub struct ProfRaw {
   version : Int
   target : String
@@ -70,6 +109,7 @@ pub struct ProfRaw {
   dropped_cpu : Int64
   dropped_alloc : Int64
   dropped_rc : Int64
+  dropped_sites : Int64
   truncated_cpu : Int64
   truncated_alloc : Int64
   truncated_rc : Int64
@@ -86,6 +126,7 @@ pub struct ProfRaw {
   types : Array[ProfTypeRow]
   cpu_pcs : Array[ProfCpuPc]
   stacks : Array[ProfStackRow]
+  sites : Array[ProfRawSite]
 }
 
 ///|
@@ -219,6 +260,13 @@ pub struct ProfReport {
   by_type : Array[ProfTypeRow]
   top_functions : Array[ProfFuncEntry]
   backing_top_sites : Array[ProfBackingSite]
+  dropped_sites : Int64
+  alloc_attributed_pct : Double
+  rc_attributed_pct : Double
+  alloc_reasons : Array[ProfReasonRow]
+  rc_reasons : Array[ProfReasonRow]
+  top_alloc_sites : Array[ProfAttrSite]
+  top_rc_sites : Array[ProfAttrSite]
   hints : Array[ProfHint]
 }
 
@@ -632,6 +680,55 @@ pub fn prof_parse_sidecar_syms(text : String) -> Map[String, ProfSidecarSym] {
 }
 
 ///|
+/// Parses `#site:<id>\t<fn_sym>\t<reason>\t<pkg>\t<file>\t<line>` lines from a
+/// `.syms` sidecar emitted in `--profile` (`no_inline_rc`) mode.
+pub fn prof_parse_sidecar_sites(text : String) -> Map[String, ProfSidecarSite] {
+  let out : Map[String, ProfSidecarSite] = Map([])
+  let lines = prof_split_lines(text)
+  let mut i = 0
+  while i < lines.length() {
+    let line = prof_trim_ws(lines[i])
+    if line.length() > 6 && starts_with_str(line, "#site:") {
+      let cols = prof_split_char(line, 9)
+      if cols.length() >= 3 {
+        let sid = slice_str(cols[0], 6, cols[0].length())
+        if sid.length() > 0 {
+          let fn_sym = cols[1]
+          let reason = cols[2]
+          let pkg = if cols.length() >= 4 { cols[3] } else { "" }
+          let file = if cols.length() >= 5 { cols[4] } else { "" }
+          let line_no = if cols.length() >= 6 {
+            match prof_parse_i64(cols[5]) {
+              Some(v) => v.to_int()
+              None => 0
+            }
+          } else {
+            0
+          }
+          match out.get(sid) {
+            Some(prev) =>
+              if prev.fn_sym != fn_sym || prev.reason != reason || prev.pkg != pkg || prev.file != file || prev.line != line_no {
+                out.set(sid, ProfSidecarSite::{
+                  site_id: sid,
+                  fn_sym: prev.fn_sym,
+                  reason: if prev.reason.contains("(collision)") { prev.reason } else { prev.reason + "(collision)" },
+                  pkg: prev.pkg,
+                  file: prev.file,
+                  line: prev.line,
+                })
+              }
+            None =>
+              out.set(sid, ProfSidecarSite::{ site_id: sid, fn_sym, reason, pkg, file, line: line_no })
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 /// Parses `PIONPROF 1` raw text format (RFC v2 §1.3D).
 pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let lines = prof_split_lines(raw)
@@ -650,6 +747,7 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let mut dropped_cpu = 0L
   let mut dropped_alloc = 0L
   let mut dropped_rc = 0L
+  let mut dropped_sites = 0L
   let mut truncated_cpu = 0L
   let mut truncated_alloc = 0L
   let mut truncated_rc = 0L
@@ -666,6 +764,7 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let types : Array[ProfTypeRow] = []
   let cpu_pcs : Array[ProfCpuPc] = []
   let stacks : Array[ProfStackRow] = []
+  let sites : Array[ProfRawSite] = []
 
   let mut li = 0
   while li < lines.length() {
@@ -722,6 +821,8 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
             match prof_parse_i64(v) { Some(x) => dropped_alloc = x; None => () }
           } else if k == "dropped_rc" {
             match prof_parse_i64(v) { Some(x) => dropped_rc = x; None => () }
+          } else if k == "dropped_sites" {
+            match prof_parse_i64(v) { Some(x) => dropped_sites = x; None => () }
           } else if k == "truncated_cpu" {
             match prof_parse_i64(v) { Some(x) => truncated_cpu = x; None => () }
           } else if k == "truncated_alloc" {
@@ -820,6 +921,13 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
       }
       let cnt = match prof_parse_i64(toks[2]) { Some(x) => x; None => return Err("invalid CPU_PC count") }
       cpu_pcs.push(ProfCpuPc::{ pc_token: toks[1], count: cnt })
+    } else if head == "SITE" {
+      if toks.length() < 5 {
+        return Err("malformed SITE line")
+      }
+      let cnt = match prof_parse_i64(toks[3]) { Some(x) => x; None => return Err("invalid SITE count") }
+      let bytes = match prof_parse_i64(toks[4]) { Some(x) => x; None => return Err("invalid SITE bytes") }
+      sites.push(ProfRawSite::{ site_id: toks[1], op: toks[2], count: cnt, bytes: bytes })
     } else if head == "STACK" {
       if toks.length() < 5 {
         return Err("malformed STACK line")
@@ -861,6 +969,7 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
     dropped_cpu: dropped_cpu,
     dropped_alloc: dropped_alloc,
     dropped_rc: dropped_rc,
+    dropped_sites: dropped_sites,
     truncated_cpu: truncated_cpu,
     truncated_alloc: truncated_alloc,
     truncated_rc: truncated_rc,
@@ -877,6 +986,7 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
     types: types,
     cpu_pcs: cpu_pcs,
     stacks: stacks,
+    sites: sites,
   })
 }
 
@@ -1742,6 +1852,58 @@ fn prof_sort_funcs(funcs : Array[ProfFuncEntry], sort_by : String) -> Array[Prof
 }
 
 ///|
+fn prof_sort_reason_rows(arr : Array[ProfReasonRow], by_bytes : Bool) -> Unit {
+  let n = arr.length()
+  let mut i = 1
+  while i < n {
+    let cur = arr[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let better = if by_bytes {
+        cur.bytes > arr[j].bytes ||
+        (cur.bytes == arr[j].bytes && (cur.count > arr[j].count || (cur.count == arr[j].count && cur.reason < arr[j].reason)))
+      } else {
+        cur.count > arr[j].count || (cur.count == arr[j].count && cur.reason < arr[j].reason)
+      }
+      if better {
+        arr[j + 1] = arr[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    arr[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
+fn prof_sort_attr_sites(arr : Array[ProfAttrSite], by_bytes : Bool) -> Unit {
+  let n = arr.length()
+  let mut i = 1
+  while i < n {
+    let cur = arr[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let better = if by_bytes {
+        cur.bytes > arr[j].bytes ||
+        (cur.bytes == arr[j].bytes && (cur.count > arr[j].count || (cur.count == arr[j].count && cur.site_id < arr[j].site_id)))
+      } else {
+        cur.count > arr[j].count || (cur.count == arr[j].count && cur.site_id < arr[j].site_id)
+      }
+      if better {
+        arr[j + 1] = arr[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    arr[j + 1] = cur
+    i = i + 1
+  }
+}
+
+///|
 /// Builds a unified `ProfReport` from raw profile data, optional native SymTab,
 /// optional compile-time sidecar map, and optional V8 `.cpuprofile` data.
 pub fn prof_build_report(
@@ -1749,6 +1911,7 @@ pub fn prof_build_report(
   st : Option[SymTab],
   sidecar : Map[String, ProfSidecarSym],
   v8_cpu : Option[ProfCpuData],
+  sites~ : Map[String, ProfSidecarSite] = Map([]),
 ) -> ProfReport {
   let mut slide = 0L
   let mut has_slide = false
@@ -2266,6 +2429,195 @@ pub fn prof_build_report(
     0L
   }
 
+  // Aggregate site-level RC & allocation reasons (P0-2)
+  let alloc_reason_cnt : Map[String, Int64] = Map([])
+  let alloc_reason_bytes : Map[String, Int64] = Map([])
+  let alloc_reason_keys : Array[String] = []
+  let rc_reason_cnt : Map[String, Int64] = Map([])
+  let rc_reason_keys : Array[String] = []
+  let alloc_site_cnt : Map[String, Int64] = Map([])
+  let alloc_site_bytes : Map[String, Int64] = Map([])
+  let alloc_site_keys : Array[String] = []
+  let rc_site_cnt : Map[String, Int64] = Map([])
+  let rc_site_keys : Array[String] = []
+  let mut attr_alloc_cnt_sum = 0L
+  let mut attr_alloc_bytes_sum = 0L
+  let mut attr_rc_cnt_sum = 0L
+  let mut sidx = 0
+  while sidx < raw.sites.length() {
+    let rs = raw.sites[sidx]
+    let reason = match sites.get(rs.site_id) {
+      Some(meta) => meta.reason
+      None => if rs.op == "alloc" { "alloc:unknown" } else { "rc:unknown" }
+    }
+    if rs.op == "alloc" {
+      attr_alloc_cnt_sum = attr_alloc_cnt_sum + rs.count
+      attr_alloc_bytes_sum = attr_alloc_bytes_sum + rs.bytes
+      if !alloc_reason_cnt.contains(reason) {
+        alloc_reason_keys.push(reason)
+      }
+      let prev_c = match alloc_reason_cnt.get(reason) { Some(v) => v; None => 0L }
+      let prev_b = match alloc_reason_bytes.get(reason) { Some(v) => v; None => 0L }
+      alloc_reason_cnt.set(reason, prev_c + rs.count)
+      alloc_reason_bytes.set(reason, prev_b + rs.bytes)
+      if !alloc_site_cnt.contains(rs.site_id) {
+        alloc_site_keys.push(rs.site_id)
+      }
+      let prev_sc = match alloc_site_cnt.get(rs.site_id) { Some(v) => v; None => 0L }
+      let prev_sb = match alloc_site_bytes.get(rs.site_id) { Some(v) => v; None => 0L }
+      alloc_site_cnt.set(rs.site_id, prev_sc + rs.count)
+      alloc_site_bytes.set(rs.site_id, prev_sb + rs.bytes)
+    } else if rs.op == "rc_inc" || rs.op == "rc_dec" {
+      attr_rc_cnt_sum = attr_rc_cnt_sum + rs.count
+      if !rc_reason_cnt.contains(reason) {
+        rc_reason_keys.push(reason)
+      }
+      let prev_c = match rc_reason_cnt.get(reason) { Some(v) => v; None => 0L }
+      rc_reason_cnt.set(reason, prev_c + rs.count)
+      if !rc_site_cnt.contains(rs.site_id) {
+        rc_site_keys.push(rs.site_id)
+      }
+      let prev_sc = match rc_site_cnt.get(rs.site_id) { Some(v) => v; None => 0L }
+      rc_site_cnt.set(rs.site_id, prev_sc + rs.count)
+    }
+    sidx = sidx + 1
+  }
+  let alloc_denom = if managed.alloc_bytes > 0L { managed.alloc_bytes } else { attr_alloc_bytes_sum }
+  let rc_total = rc.inc + rc.dec + rc.atomic_inc + rc.atomic_dec
+  let rc_denom = if rc_total > 0L { rc_total } else { attr_rc_cnt_sum }
+  let alloc_attributed_pct = if alloc_denom > 0L && raw.sites.length() > 0 {
+    (attr_alloc_bytes_sum.to_double() * 100.0) / alloc_denom.to_double()
+  } else {
+    0.0
+  }
+  let rc_attributed_pct = if rc_denom > 0L && raw.sites.length() > 0 {
+    (attr_rc_cnt_sum.to_double() * 100.0) / rc_denom.to_double()
+  } else {
+    0.0
+  }
+  let alloc_reasons : Array[ProfReasonRow] = []
+  let mut ri = 0
+  while ri < alloc_reason_keys.length() {
+    let rk = alloc_reason_keys[ri]
+    let c = match alloc_reason_cnt.get(rk) { Some(v) => v; None => 0L }
+    let b = match alloc_reason_bytes.get(rk) { Some(v) => v; None => 0L }
+    let pct = if alloc_denom > 0L { (b.to_double() * 100.0) / alloc_denom.to_double() } else { 0.0 }
+    alloc_reasons.push(ProfReasonRow::{ reason: rk, count: c, bytes: b, share_pct: pct })
+    ri = ri + 1
+  }
+  if raw.sites.length() > 0 && alloc_denom > 0L &&
+    (managed.alloc_bytes > attr_alloc_bytes_sum || managed.alloc_count > attr_alloc_cnt_sum) {
+    let rem_c = if managed.alloc_count > attr_alloc_cnt_sum { managed.alloc_count - attr_alloc_cnt_sum } else { 0L }
+    let rem_b = if managed.alloc_bytes > attr_alloc_bytes_sum { managed.alloc_bytes - attr_alloc_bytes_sum } else { 0L }
+    let rem_pct = (rem_b.to_double() * 100.0) / alloc_denom.to_double()
+    alloc_reasons.push(ProfReasonRow::{ reason: "alloc:runtime_internal", count: rem_c, bytes: rem_b, share_pct: rem_pct })
+  }
+  prof_sort_reason_rows(alloc_reasons, true)
+  let rc_reasons : Array[ProfReasonRow] = []
+  ri = 0
+  while ri < rc_reason_keys.length() {
+    let rk = rc_reason_keys[ri]
+    let c = match rc_reason_cnt.get(rk) { Some(v) => v; None => 0L }
+    let pct = if rc_denom > 0L { (c.to_double() * 100.0) / rc_denom.to_double() } else { 0.0 }
+    rc_reasons.push(ProfReasonRow::{ reason: rk, count: c, bytes: 0L, share_pct: pct })
+    ri = ri + 1
+  }
+  if raw.sites.length() > 0 && rc_denom > 0L && rc_total > attr_rc_cnt_sum {
+    let rem_c = rc_total - attr_rc_cnt_sum
+    let rem_pct = (rem_c.to_double() * 100.0) / rc_denom.to_double()
+    rc_reasons.push(ProfReasonRow::{ reason: "rc:runtime_internal", count: rem_c, bytes: 0L, share_pct: rem_pct })
+  }
+  prof_sort_reason_rows(rc_reasons, false)
+  let resolve_site_fn = fn(raw_sym : String) -> String {
+    match sidecar.get(raw_sym) {
+      Some(sc) => if sc.pretty.length() > 0 { sc.pretty } else { raw_sym }
+      None => demangle_symbol_with_sidecar(raw_sym, sidecar).pretty
+    }
+  }
+  let top_alloc_sites_all : Array[ProfAttrSite] = []
+  ri = 0
+  while ri < alloc_site_keys.length() {
+    let sid = alloc_site_keys[ri]
+    let c = match alloc_site_cnt.get(sid) { Some(v) => v; None => 0L }
+    let b = match alloc_site_bytes.get(sid) { Some(v) => v; None => 0L }
+    let pct = if alloc_denom > 0L { (b.to_double() * 100.0) / alloc_denom.to_double() } else { 0.0 }
+    match sites.get(sid) {
+      Some(meta) =>
+        top_alloc_sites_all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: resolve_site_fn(meta.fn_sym),
+          reason: meta.reason,
+          pkg: meta.pkg,
+          file: meta.file,
+          line: meta.line,
+          count: c,
+          bytes: b,
+          share_pct: pct,
+        })
+      None =>
+        top_alloc_sites_all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: "<site:" + sid + ">",
+          reason: "alloc:unknown",
+          pkg: "",
+          file: "",
+          line: 0,
+          count: c,
+          bytes: b,
+          share_pct: pct,
+        })
+    }
+    ri = ri + 1
+  }
+  prof_sort_attr_sites(top_alloc_sites_all, true)
+  let top_alloc_sites : Array[ProfAttrSite] = []
+  ri = 0
+  while ri < top_alloc_sites_all.length() && ri < 32 {
+    top_alloc_sites.push(top_alloc_sites_all[ri])
+    ri = ri + 1
+  }
+  let top_rc_sites_all : Array[ProfAttrSite] = []
+  ri = 0
+  while ri < rc_site_keys.length() {
+    let sid = rc_site_keys[ri]
+    let c = match rc_site_cnt.get(sid) { Some(v) => v; None => 0L }
+    let pct = if rc_denom > 0L { (c.to_double() * 100.0) / rc_denom.to_double() } else { 0.0 }
+    match sites.get(sid) {
+      Some(meta) =>
+        top_rc_sites_all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: resolve_site_fn(meta.fn_sym),
+          reason: meta.reason,
+          pkg: meta.pkg,
+          file: meta.file,
+          line: meta.line,
+          count: c,
+          bytes: 0L,
+          share_pct: pct,
+        })
+      None =>
+        top_rc_sites_all.push(ProfAttrSite::{
+          site_id: sid,
+          fn_name: "<site:" + sid + ">",
+          reason: "rc:unknown",
+          pkg: "",
+          file: "",
+          line: 0,
+          count: c,
+          bytes: 0L,
+          share_pct: pct,
+        })
+    }
+    ri = ri + 1
+  }
+  prof_sort_attr_sites(top_rc_sites_all, false)
+  let top_rc_sites : Array[ProfAttrSite] = []
+  ri = 0
+  while ri < top_rc_sites_all.length() && ri < 32 {
+    top_rc_sites.push(top_rc_sites_all[ri])
+    ri = ri + 1
+  }
+
   ProfReport::{
     schema_version: 1,
     target: raw.target,
@@ -2300,6 +2652,13 @@ pub fn prof_build_report(
     by_type,
     top_functions: sorted_fns,
     backing_top_sites,
+    dropped_sites: raw.dropped_sites,
+    alloc_attributed_pct,
+    rc_attributed_pct,
+    alloc_reasons,
+    rc_reasons,
+    top_alloc_sites,
+    top_rc_sites,
     hints,
   }
 }
@@ -2533,6 +2892,98 @@ pub fn prof_report_to_json(rep : ProfReport, top_n : Int, sort_by : String) -> S
     i = i + 1
   }
 
+  sb.write_string("],\"dropped_sites\":")
+  sb.write_string(rep.dropped_sites.to_string())
+  sb.write_string(",\"alloc_attributed_pct\":")
+  sb.write_string(rep.alloc_attributed_pct.to_string())
+  sb.write_string(",\"rc_attributed_pct\":")
+  sb.write_string(rep.rc_attributed_pct.to_string())
+  sb.write_string(",\"alloc_reasons\":[")
+  i = 0
+  while i < rep.alloc_reasons.length() {
+    if i > 0 { sb.write_char(',') }
+    let r = rep.alloc_reasons[i]
+    sb.write_string("{\"reason\":")
+    sb.write_string(json_quote(r.reason))
+    sb.write_string(",\"count\":")
+    sb.write_string(r.count.to_string())
+    sb.write_string(",\"bytes\":")
+    sb.write_string(r.bytes.to_string())
+    sb.write_string(",\"share_pct\":")
+    sb.write_string(r.share_pct.to_string())
+    sb.write_char('}')
+    i = i + 1
+  }
+
+  sb.write_string("],\"rc_reasons\":[")
+  i = 0
+  while i < rep.rc_reasons.length() {
+    if i > 0 { sb.write_char(',') }
+    let r = rep.rc_reasons[i]
+    sb.write_string("{\"reason\":")
+    sb.write_string(json_quote(r.reason))
+    sb.write_string(",\"count\":")
+    sb.write_string(r.count.to_string())
+    sb.write_string(",\"share_pct\":")
+    sb.write_string(r.share_pct.to_string())
+    sb.write_char('}')
+    i = i + 1
+  }
+
+  sb.write_string("],\"top_alloc_sites\":[")
+  let max_as = if top_n > 0 && top_n < rep.top_alloc_sites.length() { top_n } else { rep.top_alloc_sites.length() }
+  i = 0
+  while i < max_as {
+    if i > 0 { sb.write_char(',') }
+    let s = rep.top_alloc_sites[i]
+    sb.write_string("{\"site_id\":")
+    sb.write_string(json_quote(s.site_id))
+    sb.write_string(",\"fn\":")
+    sb.write_string(json_quote(s.fn_name))
+    sb.write_string(",\"reason\":")
+    sb.write_string(json_quote(s.reason))
+    sb.write_string(",\"pkg\":")
+    sb.write_string(json_quote(s.pkg))
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(s.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(s.line.to_string())
+    sb.write_string(",\"count\":")
+    sb.write_string(s.count.to_string())
+    sb.write_string(",\"bytes\":")
+    sb.write_string(s.bytes.to_string())
+    sb.write_string(",\"share_pct\":")
+    sb.write_string(s.share_pct.to_string())
+    sb.write_char('}')
+    i = i + 1
+  }
+
+  sb.write_string("],\"top_rc_sites\":[")
+  let max_rs = if top_n > 0 && top_n < rep.top_rc_sites.length() { top_n } else { rep.top_rc_sites.length() }
+  i = 0
+  while i < max_rs {
+    if i > 0 { sb.write_char(',') }
+    let s = rep.top_rc_sites[i]
+    sb.write_string("{\"site_id\":")
+    sb.write_string(json_quote(s.site_id))
+    sb.write_string(",\"fn\":")
+    sb.write_string(json_quote(s.fn_name))
+    sb.write_string(",\"reason\":")
+    sb.write_string(json_quote(s.reason))
+    sb.write_string(",\"pkg\":")
+    sb.write_string(json_quote(s.pkg))
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(s.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(s.line.to_string())
+    sb.write_string(",\"count\":")
+    sb.write_string(s.count.to_string())
+    sb.write_string(",\"share_pct\":")
+    sb.write_string(s.share_pct.to_string())
+    sb.write_char('}')
+    i = i + 1
+  }
+
   sb.write_string("],\"hints\":[")
   i = 0
   while i < rep.hints.length() {
@@ -2598,6 +3049,10 @@ pub fn prof_report_to_text(rep : ProfReport, top_n : Int, sort_by : String) -> S
     sb.write_string(rep.truncated_stacks.alloc.to_string())
     sb.write_string("/")
     sb.write_string(rep.truncated_stacks.rc.to_string())
+  }
+  if rep.dropped_sites > 0L {
+    sb.write_string("  dropped_sites=")
+    sb.write_string(rep.dropped_sites.to_string())
   }
   sb.write_string("\n")
   sb.write_string("  managed: alloc=")
@@ -2687,7 +3142,128 @@ pub fn prof_report_to_text(rep : ProfReport, top_n : Int, sort_by : String) -> S
       i = i + 1
     }
   }
+  if rep.alloc_reasons.length() > 0 {
+    sb.write_string("\nAlloc Reasons (user sites: ")
+    sb.write_string(prof_fmt_1dp(rep.alloc_attributed_pct))
+    sb.write_string("% of total):\n")
+    let mut i = 0
+    while i < rep.alloc_reasons.length() {
+      let r = rep.alloc_reasons[i]
+      sb.write_string("  ")
+      sb.write_string(r.reason)
+      sb.write_string("  bytes=")
+      sb.write_string(r.bytes.to_string())
+      sb.write_string(" (")
+      sb.write_string(r.share_pct.to_string())
+      sb.write_string("%)  count=")
+      sb.write_string(r.count.to_string())
+      sb.write_string("\n")
+      i = i + 1
+    }
+  }
+  if rep.rc_reasons.length() > 0 {
+    sb.write_string("\nRC Reasons (user sites: ")
+    sb.write_string(prof_fmt_1dp(rep.rc_attributed_pct))
+    sb.write_string("% of total):\n")
+    let mut i = 0
+    while i < rep.rc_reasons.length() {
+      let r = rep.rc_reasons[i]
+      sb.write_string("  ")
+      sb.write_string(r.reason)
+      sb.write_string("  ops=")
+      sb.write_string(r.count.to_string())
+      sb.write_string(" (")
+      sb.write_string(r.share_pct.to_string())
+      sb.write_string("%)\n")
+      i = i + 1
+    }
+  }
   sb.to_string()
+}
+
+///|
+fn prof_parse_reason_row_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfReasonRow] {
+  if !prof_json_expect_char(txt, pos, n, 123) { return None }
+  let mut reason = ""
+  let mut count = 0L
+  let mut bytes = 0L
+  let mut share_pct = 0.0
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
+    pos[0] = pos[0] + 1
+    return Some(ProfReasonRow::{ reason, count, bytes, share_pct })
+  }
+  while true {
+    cas_json_skip_ws(txt, pos, n)
+    let k = match prof_json_parse_string(txt, pos, n) { Some(s) => s; None => return None }
+    if !prof_json_expect_char(txt, pos, n, 58) { return None }
+    if k == "reason" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => reason = v; None => return None }
+    } else if k == "count" {
+      match prof_json_parse_i64(txt, pos, n) { Some(v) => count = v; None => return None }
+    } else if k == "bytes" {
+      match prof_json_parse_i64(txt, pos, n) { Some(v) => bytes = v; None => return None }
+    } else if k == "share_pct" {
+      match prof_json_parse_double(txt, pos, n) { Some(v) => share_pct = v; None => return None }
+    } else if !cas_json_skip_value(txt, pos, n, 0) {
+      return None
+    }
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] < n && str_code_at(txt, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+    else if pos[0] < n && str_code_at(txt, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
+    else { return None }
+  }
+  Some(ProfReasonRow::{ reason, count, bytes, share_pct })
+}
+
+///|
+fn prof_parse_attr_site_json(txt : String, pos : Array[Int], n : Int) -> Option[ProfAttrSite] {
+  if !prof_json_expect_char(txt, pos, n, 123) { return None }
+  let mut site_id = ""
+  let mut fn_name = ""
+  let mut reason = ""
+  let mut pkg = ""
+  let mut file = ""
+  let mut line = 0
+  let mut count = 0L
+  let mut bytes = 0L
+  let mut share_pct = 0.0
+  cas_json_skip_ws(txt, pos, n)
+  if pos[0] < n && str_code_at(txt, pos[0]) == 125 {
+    pos[0] = pos[0] + 1
+    return Some(ProfAttrSite::{ site_id, fn_name, reason, pkg, file, line, count, bytes, share_pct })
+  }
+  while true {
+    cas_json_skip_ws(txt, pos, n)
+    let k = match prof_json_parse_string(txt, pos, n) { Some(s) => s; None => return None }
+    if !prof_json_expect_char(txt, pos, n, 58) { return None }
+    if k == "site_id" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => site_id = v; None => return None }
+    } else if k == "fn" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => fn_name = v; None => return None }
+    } else if k == "reason" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => reason = v; None => return None }
+    } else if k == "pkg" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => pkg = v; None => return None }
+    } else if k == "file" {
+      match prof_json_parse_string(txt, pos, n) { Some(v) => file = v; None => return None }
+    } else if k == "line" {
+      match prof_json_parse_i64(txt, pos, n) { Some(v) => line = v.to_int(); None => return None }
+    } else if k == "count" {
+      match prof_json_parse_i64(txt, pos, n) { Some(v) => count = v; None => return None }
+    } else if k == "bytes" {
+      match prof_json_parse_i64(txt, pos, n) { Some(v) => bytes = v; None => return None }
+    } else if k == "share_pct" {
+      match prof_json_parse_double(txt, pos, n) { Some(v) => share_pct = v; None => return None }
+    } else if !cas_json_skip_value(txt, pos, n, 0) {
+      return None
+    }
+    cas_json_skip_ws(txt, pos, n)
+    if pos[0] < n && str_code_at(txt, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+    else if pos[0] < n && str_code_at(txt, pos[0]) == 125 { pos[0] = pos[0] + 1; break }
+    else { return None }
+  }
+  Some(ProfAttrSite::{ site_id, fn_name, reason, pkg, file, line, count, bytes, share_pct })
 }
 
 ///|
@@ -3145,6 +3721,13 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   let by_type : Array[ProfTypeRow] = []
   let top_functions : Array[ProfFuncEntry] = []
   let backing_top_sites : Array[ProfBackingSite] = []
+  let mut dropped_sites = 0L
+  let mut alloc_attributed_pct = 0.0
+  let mut rc_attributed_pct = 0.0
+  let alloc_reasons : Array[ProfReasonRow] = []
+  let rc_reasons : Array[ProfReasonRow] = []
+  let top_alloc_sites : Array[ProfAttrSite] = []
+  let top_rc_sites : Array[ProfAttrSite] = []
   let hints : Array[ProfHint] = []
 
   cas_json_skip_ws(json, pos, n)
@@ -3365,6 +3948,80 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
           else { return Err("invalid backing_top_sites end") }
         }
       }
+    } else if k == "dropped_sites" {
+      match prof_json_parse_i64(json, pos, n) { Some(v) => dropped_sites = v; None => return Err("invalid dropped_sites") }
+    } else if k == "alloc_attributed_pct" {
+      match prof_json_parse_double(json, pos, n) { Some(v) => alloc_attributed_pct = v; None => return Err("invalid alloc_attributed_pct") }
+    } else if k == "rc_attributed_pct" {
+      match prof_json_parse_double(json, pos, n) { Some(v) => rc_attributed_pct = v; None => return Err("invalid rc_attributed_pct") }
+    } else if k == "alloc_reasons" {
+      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid alloc_reasons") }
+      cas_json_skip_ws(json, pos, n)
+      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
+        pos[0] = pos[0] + 1
+      } else {
+        while true {
+          match prof_parse_reason_row_json(json, pos, n) {
+            Some(r) => alloc_reasons.push(r)
+            None => return Err("invalid alloc_reasons entry")
+          }
+          cas_json_skip_ws(json, pos, n)
+          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
+          else { return Err("invalid alloc_reasons end") }
+        }
+      }
+    } else if k == "rc_reasons" {
+      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid rc_reasons") }
+      cas_json_skip_ws(json, pos, n)
+      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
+        pos[0] = pos[0] + 1
+      } else {
+        while true {
+          match prof_parse_reason_row_json(json, pos, n) {
+            Some(r) => rc_reasons.push(r)
+            None => return Err("invalid rc_reasons entry")
+          }
+          cas_json_skip_ws(json, pos, n)
+          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
+          else { return Err("invalid rc_reasons end") }
+        }
+      }
+    } else if k == "top_alloc_sites" {
+      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid top_alloc_sites") }
+      cas_json_skip_ws(json, pos, n)
+      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
+        pos[0] = pos[0] + 1
+      } else {
+        while true {
+          match prof_parse_attr_site_json(json, pos, n) {
+            Some(r) => top_alloc_sites.push(r)
+            None => return Err("invalid top_alloc_sites entry")
+          }
+          cas_json_skip_ws(json, pos, n)
+          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
+          else { return Err("invalid top_alloc_sites end") }
+        }
+      }
+    } else if k == "top_rc_sites" {
+      if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid top_rc_sites") }
+      cas_json_skip_ws(json, pos, n)
+      if pos[0] < n && str_code_at(json, pos[0]) == 93 {
+        pos[0] = pos[0] + 1
+      } else {
+        while true {
+          match prof_parse_attr_site_json(json, pos, n) {
+            Some(r) => top_rc_sites.push(r)
+            None => return Err("invalid top_rc_sites entry")
+          }
+          cas_json_skip_ws(json, pos, n)
+          if pos[0] < n && str_code_at(json, pos[0]) == 44 { pos[0] = pos[0] + 1 }
+          else if pos[0] < n && str_code_at(json, pos[0]) == 93 { pos[0] = pos[0] + 1; break }
+          else { return Err("invalid top_rc_sites end") }
+        }
+      }
     } else if k == "hints" {
       if !prof_json_expect_char(json, pos, n, 91) { return Err("invalid hints") }
       cas_json_skip_ws(json, pos, n)
@@ -3446,6 +4103,13 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
     by_type: by_type,
     top_functions: top_functions,
     backing_top_sites: backing_top_sites,
+    dropped_sites: dropped_sites,
+    alloc_attributed_pct: alloc_attributed_pct,
+    rc_attributed_pct: rc_attributed_pct,
+    alloc_reasons: alloc_reasons,
+    rc_reasons: rc_reasons,
+    top_alloc_sites: top_alloc_sites,
+    top_rc_sites: top_rc_sites,
     hints: hints,
   })
 }

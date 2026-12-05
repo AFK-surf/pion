@@ -41,6 +41,11 @@ __attribute__((weak))
 #endif
 uint32_t pion_prof_build_modes = PION_PROF_ALL;
 
+extern void *pion_alloc(uint32_t payload_size, uint16_t type_tag, void (*drop_fn)(void *));
+extern void *pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, void (*drop_fn)(void *));
+extern void pion_rc_inc(void *obj);
+extern void pion_rc_dec(void *obj);
+
 #ifdef _WIN32
 /* Phase 1: native profiling on Windows is unsupported at CLI level;
  * provide clean -Werror-free stubs so cross-platform builds always succeed. */
@@ -78,6 +83,24 @@ void pion_prof_on_rc_destroy(uint16_t type_tag) { (void)type_tag; }
 void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
     (void)type_tag; (void)is_immortal;
 }
+void *pion_prof_alloc_site(uint32_t payload_size, uint16_t type_tag,
+                           void (*drop_fn)(void *), uint64_t site_id) {
+    (void)site_id;
+    return pion_alloc(payload_size, type_tag, drop_fn);
+}
+void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
+                                  void (*drop_fn)(void *), uint64_t site_id) {
+    (void)site_id;
+    return pion_alloc_uninit(payload_size, type_tag, drop_fn);
+}
+void pion_prof_rc_inc_site(void *obj, uint64_t site_id) {
+    (void)site_id;
+    pion_rc_inc(obj);
+}
+void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
+    (void)site_id;
+    pion_rc_dec(obj);
+}
 
 #else /* POSIX (Linux / macOS) */
 
@@ -110,6 +133,12 @@ void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
 #define PION_PROF_CPU_PROBE     32u
 #define PION_PROF_TYPE_SLOTS    4096u
 #define PION_PROF_TYPE_MASK     (PION_PROF_TYPE_SLOTS - 1u)
+#define PION_PROF_SITE_SLOTS    16384u
+#define PION_PROF_SITE_MASK     (PION_PROF_SITE_SLOTS - 1u)
+#define PION_PROF_SITE_PROBE    64u
+#define PION_PROF_SITE_ALLOC    1u
+#define PION_PROF_SITE_RC_INC   2u
+#define PION_PROF_SITE_RC_DEC   3u
 /* Deepest call stack kept per sample (frames[0] = sampled PC / innermost
  * caller). Deeper stacks keep their innermost frames and are counted in
  * `cpu_stack_truncated` / `stack_truncated`. Frames live in shared pools sized
@@ -151,6 +180,14 @@ typedef struct {
     _Atomic uint64_t free_count;
     _Atomic uint64_t free_bytes;
 } PionProfTypeSlot;
+
+typedef struct {
+    _Atomic uint32_t state; /* 0 = empty, 1 = claiming, 2 = ready */
+    uint8_t op_kind;        /* 1 = alloc, 2 = rc_inc, 3 = rc_dec */
+    uint64_t site_id;
+    _Atomic uint64_t count;
+    _Atomic uint64_t bytes;
+} PionProfSiteSlot;
 
 typedef struct {
     uint64_t hash;
@@ -230,6 +267,9 @@ static pthread_mutex_t g_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Exact per-tag and per-type counters */
 static PionProfTagStats g_tags[PION_PROF_MAX_TAGS];
 static PionProfTypeSlot g_types[PION_PROF_TYPE_SLOTS];
+static PionProfSiteSlot g_sites[PION_PROF_SITE_SLOTS];
+static _Atomic uint64_t g_site_dropped = 0;
+static _Thread_local uint64_t tls_prof_site_id = 0ULL;
 
 /* Exact backing & reserved counters */
 static _Atomic uint64_t g_backing_alloc_bytes = 0;
@@ -860,6 +900,74 @@ static PionProfTypeSlot *pion_prof_type_slot(uint16_t type_tag, uintptr_t drop_f
 }
 
 /* ============================================================================
+ * Per-(site_id, op_kind) Lock-Free Reason Attribution Table
+ * ============================================================================ */
+
+static PionProfSiteSlot *pion_prof_site_slot(uint64_t site_id, uint8_t op_kind) {
+    if (site_id == 0ULL) return NULL;
+    uint64_t h = pion_prof_mix64(site_id ^ ((uint64_t)op_kind * 0x9e3779b97f4a7c15ULL));
+    uint32_t idx = (uint32_t)h & PION_PROF_SITE_MASK;
+    for (uint32_t step = 0; step < PION_PROF_SITE_PROBE; step++) {
+        uint32_t s = (idx + step) & PION_PROF_SITE_MASK;
+        uint32_t st = atomic_load_explicit(&g_sites[s].state, memory_order_acquire);
+        if (st == 2u) {
+            if (g_sites[s].site_id == site_id && g_sites[s].op_kind == op_kind) {
+                return &g_sites[s];
+            }
+            continue;
+        }
+        if (st == 0u) {
+            uint32_t expected = 0u;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_sites[s].state, &expected, 1u,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                g_sites[s].site_id = site_id;
+                g_sites[s].op_kind = op_kind;
+                atomic_store_explicit(&g_sites[s].state, 2u, memory_order_release);
+                return &g_sites[s];
+            }
+        }
+        while (atomic_load_explicit(&g_sites[s].state, memory_order_acquire) == 1u) {
+            sched_yield();
+        }
+        if (atomic_load_explicit(&g_sites[s].state, memory_order_acquire) == 2u &&
+            g_sites[s].site_id == site_id && g_sites[s].op_kind == op_kind) {
+            return &g_sites[s];
+        }
+    }
+    atomic_fetch_add_explicit(&g_site_dropped, 1, memory_order_relaxed);
+    return NULL;
+}
+
+void *pion_prof_alloc_site(uint32_t payload_size, uint16_t type_tag,
+                           void (*drop_fn)(void *), uint64_t site_id) {
+    tls_prof_site_id = site_id;
+    void *r = pion_alloc(payload_size, type_tag, drop_fn);
+    tls_prof_site_id = 0ULL;
+    return r;
+}
+
+void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
+                                  void (*drop_fn)(void *), uint64_t site_id) {
+    tls_prof_site_id = site_id;
+    void *r = pion_alloc_uninit(payload_size, type_tag, drop_fn);
+    tls_prof_site_id = 0ULL;
+    return r;
+}
+
+void pion_prof_rc_inc_site(void *obj, uint64_t site_id) {
+    tls_prof_site_id = site_id;
+    pion_rc_inc(obj);
+    tls_prof_site_id = 0ULL;
+}
+
+void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
+    tls_prof_site_id = site_id;
+    pion_rc_dec(obj);
+    tls_prof_site_id = 0ULL;
+}
+
+/* ============================================================================
  * Stack Aggregation Table
  * ============================================================================ */
 
@@ -1119,6 +1227,8 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
                         uint16_t type_tag, void *drop_fn, int is_large) {
     (void)payload_size;
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire) || g_modes == 0 || tls_prof_in_hook) return;
+    uint64_t prof_sid = tls_prof_site_id;
+    tls_prof_site_id = 0ULL;
     tls_prof_in_hook = 1;
     if (is_large) {
         pion_prof_large_put(obj, alloc_bytes);
@@ -1134,6 +1244,13 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
         if (ts) {
             atomic_fetch_add_explicit(&ts->alloc_count, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&ts->alloc_bytes, (uint64_t)alloc_bytes, memory_order_relaxed);
+        }
+        if (prof_sid != 0ULL) {
+            PionProfSiteSlot *ss = pion_prof_site_slot(prof_sid, PION_PROF_SITE_ALLOC);
+            if (ss) {
+                atomic_fetch_add_explicit(&ss->count, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ss->bytes, (uint64_t)alloc_bytes, memory_order_relaxed);
+            }
         }
 
         uint32_t stack_id = 0;
@@ -1241,6 +1358,8 @@ void pion_prof_on_backing_realloc(int had_old, size_t old_bytes,
 }
 
 void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
+    uint64_t prof_sid = tls_prof_site_id;
+    tls_prof_site_id = 0ULL;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
     uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
     if (is_immortal) {
@@ -1251,6 +1370,12 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
         atomic_fetch_add_explicit(&g_tags[tid].rc_atomic_inc, 1, memory_order_relaxed);
     } else {
         atomic_fetch_add_explicit(&g_tags[tid].rc_inc, 1, memory_order_relaxed);
+    }
+    if (prof_sid != 0ULL) {
+        PionProfSiteSlot *ss = pion_prof_site_slot(prof_sid, PION_PROF_SITE_RC_INC);
+        if (ss) {
+            atomic_fetch_add_explicit(&ss->count, 1, memory_order_relaxed);
+        }
     }
     tls_prof_in_hook = 1;
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
@@ -1264,6 +1389,8 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
 }
 
 void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
+    uint64_t prof_sid = tls_prof_site_id;
+    tls_prof_site_id = 0ULL;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
     uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
     if (is_immortal) {
@@ -1274,6 +1401,12 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
         atomic_fetch_add_explicit(&g_tags[tid].rc_atomic_dec, 1, memory_order_relaxed);
     } else {
         atomic_fetch_add_explicit(&g_tags[tid].rc_dec, 1, memory_order_relaxed);
+    }
+    if (prof_sid != 0ULL) {
+        PionProfSiteSlot *ss = pion_prof_site_slot(prof_sid, PION_PROF_SITE_RC_DEC);
+        if (ss) {
+            atomic_fetch_add_explicit(&ss->count, 1, memory_order_relaxed);
+        }
     }
     tls_prof_in_hook = 1;
     uint64_t seq = atomic_fetch_add_explicit(&g_rc_seq, 1, memory_order_relaxed);
@@ -1454,6 +1587,12 @@ void pion_prof_reset(void) {
         atomic_store_explicit(&g_types[i].free_count, 0, memory_order_relaxed);
         atomic_store_explicit(&g_types[i].free_bytes, 0, memory_order_relaxed);
     }
+    for (uint32_t i = 0; i < PION_PROF_SITE_SLOTS; i++) {
+        atomic_store_explicit(&g_sites[i].count, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_sites[i].bytes, 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_site_dropped, 0, memory_order_relaxed);
+    tls_prof_site_id = 0ULL;
 
     atomic_store_explicit(&g_backing_alloc_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_backing_alloc_count, 0, memory_order_relaxed);
@@ -1572,6 +1711,7 @@ void pion_prof_flush(void) {
     uint64_t dropped_cpu = atomic_load_explicit(&g_cpu_dropped, memory_order_relaxed);
     uint64_t dropped_alloc = atomic_load_explicit(&g_dropped_alloc, memory_order_relaxed);
     uint64_t dropped_rc = atomic_load_explicit(&g_dropped_rc, memory_order_relaxed);
+    uint64_t dropped_sites = atomic_load_explicit(&g_site_dropped, memory_order_relaxed);
     /* Take matching snapshots of managed counters and retained sites even
      * if other threads retire live objects while the report is written. */
     if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
@@ -1591,6 +1731,7 @@ void pion_prof_flush(void) {
             " retained=%d wall_us=%" PRIu64 " cpu_us=%" PRIu64
             " peak_rss_kb=%" PRIu64 " dropped_cpu=%" PRIu64
             " dropped_alloc=%" PRIu64 " dropped_rc=%" PRIu64
+            " dropped_sites=%" PRIu64
             " retained_truncated=%d truncated_cpu=%" PRIu64
             " truncated_alloc=%" PRIu64 " truncated_rc=%" PRIu64 "\n",
             pion_prof_target_name(), g_modes, pion_prof_build_modes,
@@ -1598,7 +1739,7 @@ void pion_prof_flush(void) {
              atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
             g_sample_rate, g_hz, g_retained_enabled,
             wall_us, cpu_us, peak_rss_kb,
-            dropped_cpu, dropped_alloc, dropped_rc, ret_trunc,
+            dropped_cpu, dropped_alloc, dropped_rc, dropped_sites, ret_trunc,
             atomic_load_explicit(&g_cpu_stack_truncated, memory_order_relaxed),
             atomic_load_explicit(&g_alloc_stack_truncated, memory_order_relaxed),
             atomic_load_explicit(&g_rc_stack_truncated, memory_order_relaxed));
@@ -1669,6 +1810,17 @@ void pion_prof_flush(void) {
         if (pc != 0 && cnt > 0) {
             fprintf(f, "CPU_PC 0x%" PRIxPTR " %" PRIu64 "\n", pc, cnt);
         }
+    }
+    for (uint32_t i = 0; i < PION_PROF_SITE_SLOTS; i++) {
+        if (atomic_load_explicit(&g_sites[i].state, memory_order_acquire) != 2u) continue;
+        uint64_t sc = atomic_load_explicit(&g_sites[i].count, memory_order_relaxed);
+        if (sc == 0) continue;
+        uint64_t sb = atomic_load_explicit(&g_sites[i].bytes, memory_order_relaxed);
+        const char *op = (g_sites[i].op_kind == PION_PROF_SITE_ALLOC) ? "alloc"
+                       : (g_sites[i].op_kind == PION_PROF_SITE_RC_INC) ? "rc_inc"
+                       : "rc_dec";
+        fprintf(f, "SITE %" PRIu64 " %s %" PRIu64 " %" PRIu64 "\n",
+                g_sites[i].site_id, op, sc, sb);
     }
     for (uint32_t i = 0; i < PION_PROF_CPU_STACKS; i++) {
         const PionProfCpuStack *e = &g_cpu_stacks[i];
