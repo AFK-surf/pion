@@ -50,10 +50,55 @@ strip_cr() {
 TMP_DIR="$(mktemp -d)"
 ACTIVE_FIFO_RELEASE=""
 ACTIVE_BG_PID=""
+release_fifo_nonblock() {
+  _rf="$1"
+  [ -n "$_rf" ] && [ -p "$_rf" ] || return 0
+  python3 - "$_rf" <<'PYEOF' >/dev/null 2>&1 || true
+import errno, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+except OSError:
+    raise SystemExit(0)
+try:
+    os.write(fd, b"go\n")
+finally:
+    os.close(fd)
+PYEOF
+}
+p144_wait_fifo() {
+  python3 - "$1" "$2" <<'PYEOF'
+import errno, os, select, sys, time
+fifo, pid = sys.argv[1], int(sys.argv[2])
+rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+buf = b""
+deadline = time.monotonic() + 30.0
+try:
+    while b"\n" not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise SystemExit(f"timed out waiting on {fifo}")
+        r, _, _ = select.select([rfd], [], [], min(0.1, rem))
+        if r:
+            try:
+                chunk = os.read(rfd, 256)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            if chunk:
+                buf += chunk
+                continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            raise SystemExit(f"process {pid} exited before signaling {fifo}")
+finally:
+    os.close(rfd)
+sys.stdout.write(buf.decode("utf-8", errors="replace").splitlines()[0] + "\n")
+PYEOF
+}
 cleanup_tmp() {
-  if [ -n "$ACTIVE_FIFO_RELEASE" ] && [ -p "$ACTIVE_FIFO_RELEASE" ]; then
-    (printf 'go\n' > "$ACTIVE_FIFO_RELEASE") >/dev/null 2>&1 &
-  fi
+  release_fifo_nonblock "$ACTIVE_FIFO_RELEASE"
   if [ -n "$ACTIVE_BG_PID" ]; then
     kill "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
     wait "$ACTIVE_BG_PID" >/dev/null 2>&1 || true
@@ -762,7 +807,7 @@ PION
   ACTIVE_FIFO_RELEASE="$BAR_DIR/release.fifo"
   ACTIVE_BG_PID="$PIN_A_PID"
   # Wait until Build A finishes compiling big_a & big_b chunks and pauses before `app`.
-  read -r _PA_PID < "$BAR_DIR/ready.fifo"
+  _PA_PID="$(p144_wait_fifo "$BAR_DIR/ready.fifo" "$PIN_A_PID")" || fail "pinned build A failed before ready barrier"
   # Verify Build A already flushed its chunk keys to a live persistent pin file.
   python3 - "$PIN_CAS/pins" <<'PY'
 import os, sys
@@ -807,7 +852,7 @@ PY
   RO_A_PID="$!"
   ACTIVE_FIFO_RELEASE="$RO_BAR_DIR/release.fifo"
   ACTIVE_BG_PID="$RO_A_PID"
-  read -r _RO_PID < "$RO_BAR_DIR/ready.fifo"
+  _RO_PID="$(p144_wait_fifo "$RO_BAR_DIR/ready.fifo" "$RO_A_PID")" || fail "unpinnable build A failed before ready barrier"
   # While Build A is paused, verify NO unpinned `.o`/`.objs` were published to shared obj/
   # and NO private `.tmp.` files were left in shared obj/.
   python3 - "$RO_PIN_CAS" <<'PY'
@@ -864,7 +909,7 @@ PY
 if [ -n "\${UNIT_CC_BARRIER:-}" ] && [ ! -f "\$UNIT_CC_BARRIER/fired" ]; then
   for _a in "\$@"; do
     case "\$_a" in
-      *"$UNIT_PIN_CAS/obj/"*.o)
+      *"\${UNIT_CC_CAS:-$UNIT_PIN_CAS}/obj/"*.o)
         : > "\$UNIT_CC_BARRIER/fired"
         printf 'cc_ready\n' > "\$UNIT_CC_BARRIER/ready.fifo"
         cat "\$UNIT_CC_BARRIER/release.fifo" > /dev/null
@@ -881,7 +926,7 @@ CCWRAP
   UNIT_A_PID="$!"
   ACTIVE_FIFO_RELEASE="$UNIT_BAR/release.fifo"
   ACTIVE_BG_PID="$UNIT_A_PID"
-  read -r _UA < "$UNIT_BAR/ready.fifo"
+  _UA="$(p144_wait_fifo "$UNIT_BAR/ready.fifo" "$UNIT_A_PID")" || fail "multi-file unit nw>1 build A failed before ready barrier"
   PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$UNIT_PIN_CAS" \
     "$PIONC" build --jobs 2 -o "$TMP_DIR/unit_pin_ev" "$EVICT_DIR" >"$TMP_DIR/unit_pin_ev.out" 2>"$TMP_DIR/unit_pin_ev.err"
   PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$UNIT_PIN_CAS" \
@@ -971,7 +1016,7 @@ ARWRAP
   WRO_PID="$!"
   ACTIVE_FIFO_RELEASE="$AR_BAR/release.fifo"
   ACTIVE_BG_PID="$WRO_PID"
-  read -r _WRO < "$AR_BAR/ready.fifo"
+  _WRO="$(p144_wait_fifo "$AR_BAR/ready.fifo" "$WRO_PID")" || fail "warm unpinnable staticlib build failed before ar barrier"
   # Evict shared obj/ chunks while warm private build is paused right before `ar`!
   PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$WARM_RO_CAS" "$PIONC" cache prune > /dev/null
   printf 'go\n' > "$AR_BAR/release.fifo"
@@ -1006,7 +1051,7 @@ PY
   AB_PID="$!"
   ACTIVE_FIFO_RELEASE="$AR_BAR2/release.fifo"
   ACTIVE_BG_PID="$AB_PID"
-  read -r _AB_AR_PID < "$AR_BAR2/ready.fifo"
+  _AB_AR_PID="$(p144_wait_fifo "$AR_BAR2/ready.fifo" "$AB_PID")" || fail "aborted private-fallback build failed before ar barrier"
   kill -9 "$AB_PID" "$_AB_AR_PID" >/dev/null 2>&1 || true
   wait "$AB_PID" >/dev/null 2>&1 || true
   ACTIVE_FIFO_RELEASE=""
@@ -1030,11 +1075,98 @@ if os.path.isdir(pdir):
 PY
   echo "warm unpinnable staticlib + reproducible members + crash prune reclaim: PASS"
 
+  # 6j5b. System-temp fallback `priv_obj` stage (`pins` AND `priv_obj` both regular
+  #       files): aborted build falls back to `$TMPDIR/pion_priv_obj_<hash>`, and
+  #       `pionc cache prune --json` on the same `PION_CACHE_DIR` reclaims it.
+  FB_CAS="$TMP_DIR/cas_fb_priv"
+  FB_TMP="$TMP_DIR/fb_sys_tmp"
+  FB_BAR="$TMP_DIR/fb_bar"
+  mkdir -p "$FB_CAS" "$FB_TMP" "$FB_BAR"
+  printf 'not-a-dir' > "$FB_CAS/pins"
+  printf 'not-a-dir' > "$FB_CAS/priv_obj"
+  mkfifo "$FB_BAR/ready.fifo" "$FB_BAR/release.fifo"
+  TMPDIR="$FB_TMP" AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$FB_BAR" PION_CACHE_DIR="$FB_CAS" \
+    "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/fb_aborted.a" "$WS_DIR/big_a" >"$TMP_DIR/fb_ab.out" 2>"$TMP_DIR/fb_ab.err" &
+  FB_PID="$!"
+  ACTIVE_FIFO_RELEASE="$FB_BAR/release.fifo"
+  ACTIVE_BG_PID="$FB_PID"
+  _FB_AR_PID="$(p144_wait_fifo "$FB_BAR/ready.fifo" "$FB_PID")" || fail "fallback priv_obj build failed before ar barrier"
+  kill -9 "$FB_PID" "$_FB_AR_PID" >/dev/null 2>&1 || true
+  wait "$FB_PID" >/dev/null 2>&1 || true
+  ACTIVE_FIFO_RELEASE=""
+  ACTIVE_BG_PID=""
+  FB_PRUNE_JSON="$(TMPDIR="$FB_TMP" PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$FB_CAS" "$PIONC" cache prune --json)"
+  python3 - "$FB_TMP" "$FB_PRUNE_JSON" <<'PY'
+import json, os, sys
+fb_tmp, raw = sys.argv[1], sys.argv[2]
+j = json.loads(raw)
+assert j.get("ok") is True, f"fallback prune failed: {j}"
+assert j.get("orphans_removed", 0) >= 2, f"fallback prune did not reclaim crashed temp priv_obj: {j}"
+assert j.get("orphan_bytes_removed", 0) > 1024, f"fallback prune reported 0 bytes: {j}"
+for root, dirs, files in os.walk(fb_tmp):
+    for f in files:
+        assert not f.endswith(".o"), f"fallback prune left .o behind in {root}: {f}"
+PY
+  echo "system-temp fallback priv_obj crash prune reclaim: PASS"
+
+  # 6j5c. Small single-object workspace package: warm CAS object truncated to 128 B
+  #       (while `.cmeta` still records original size & SHA) + unpinnable `pins`
+  #       MUST reject the corrupt hit, recompile cleanly, and link+run a real C consumer.
+  SM_WS="$TMP_DIR/ws_small_cmeta"
+  SM_CAS="$TMP_DIR/cas_small_cmeta"
+  mkdir -p "$SM_WS/small/src" "$SM_CAS"
+  cat > "$SM_WS/pion.toml" <<'TOML'
+[workspace]
+members = ["small"]
+TOML
+  cat > "$SM_WS/small/pion.toml" <<'TOML'
+[package]
+name = "small"
+version = "0.1.0"
+TOML
+  cat > "$SM_WS/small/src/lib.pion" <<'PION'
+pub extern "C" fn get_answer() -> Int {
+  42
+}
+PION
+  cat > "$TMP_DIR/use_small.c" <<'C'
+#include <stdio.h>
+extern long long get_answer(void);
+int main(void) {
+  printf("%lld\n", get_answer());
+  return 0;
+}
+C
+  PION_CACHE_DIR="$SM_CAS" "$PIONC" build --emit-staticlib "$TMP_DIR/libsmall_ok.a" "$SM_WS/small"
+  "${CC:-cc}" "$TMP_DIR/use_small.c" "$TMP_DIR/libsmall_ok.a" -o "$TMP_DIR/use_small_ok"
+  [ "$("$TMP_DIR/use_small_ok" | strip_cr)" = "42" ] || fail "small single-obj C consumer baseline failed"
+  # Truncate the single cached .o to 128 B while keeping its .cmeta, and make pins unpinnable.
+  python3 - "$SM_CAS/obj" <<'PY'
+import os, sys
+d = sys.argv[1]
+objs = [f for f in os.listdir(d) if f.endswith(".o")]
+assert len(objs) == 1, f"expected 1 cached small .o, got {objs}"
+p = os.path.join(d, objs[0])
+assert os.path.getsize(p) > 128
+with open(p, "r+b") as f:
+    f.truncate(128)
+PY
+  rm -rf "$SM_CAS/pins"
+  printf 'not-a-dir' > "$SM_CAS/pins"
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$SM_CAS" "$PIONC" build --emit-staticlib "$TMP_DIR/libsmall_healed.a" "$SM_WS/small" 2>"$TMP_DIR/small_heal.err"
+  grep -q "pkg=small MISS" "$TMP_DIR/small_heal.err" || fail "truncated single-obj unpinnable build did not MISS & recompile"
+  "${CC:-cc}" "$TMP_DIR/use_small.c" "$TMP_DIR/libsmall_healed.a" -o "$TMP_DIR/use_small_healed"
+  [ "$("$TMP_DIR/use_small_healed" | strip_cr)" = "42" ] || fail "healed single-obj staticlib failed C consumer link/run"
+  echo "single-obj unpinnable truncated .o .cmeta self-heal + C link: PASS"
+
   # 6j6. Writable CAS: republishing an already-indexed bit-flipped chunk key
   #      concurrently with aggressive `PION_CACHE_MAX_MB=1 pionc cache prune`
-  #      must serialize under `index.tsv.lock` and never lose the republished chunk.
+  #      must serialize under `index.tsv.lock`, with every prune exiting 0 and
+  #      the rebuild producing the exact expected executable.
   RACE_CAS="$TMP_DIR/cas_repub_race"
-  mkdir -p "$RACE_CAS"
+  RACE_BAR="$TMP_DIR/race_bar"
+  mkdir -p "$RACE_CAS" "$RACE_BAR"
+  mkfifo "$RACE_BAR/ready.fifo" "$RACE_BAR/release.fifo"
   PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_ref" "$WS_DIR/app"
   # Flip 1 byte in one indexed chunk of big_a (its key stays in index.tsv).
   python3 - "$RACE_CAS/obj" "$TMP_DIR" <<'PY'
@@ -1051,22 +1183,38 @@ data[len(data) // 2] ^= 0xFF
 with open(p, "wb") as f:
     f.write(data)
 PY
-  (
-    _n=0
-    while [ "$_n" -lt 12 ]; do
-      PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$RACE_CAS" "$PIONC" cache prune >/dev/null 2>&1 || true
-      _n=$((_n + 1))
-    done
-  ) &
-  PRUNE_STORM_PID="$!"
-  if ! PION_CACHE_DIR="$RACE_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err"; then
-    wait "$PRUNE_STORM_PID" || true
+  PRUNE_RC_FILE="$TMP_DIR/race_prune_rc.txt"
+  : > "$PRUNE_RC_FILE"
+  rm -f "$RACE_CAS/bin"/*
+  # Pause rebuild right before linking (after big_a repairs & republishes its
+  # already-indexed bit-flipped chunk), run 6 deterministic low-quota prunes
+  # asserting every prune exits 0, then release link and verify output.
+  UNIT_CC_CAS="$RACE_CAS" \
+  UNIT_CC_BARRIER="$RACE_BAR" \
+  CC="$TMP_DIR/cc_barrier.sh" \
+  PION_CACHE_DIR="$RACE_CAS" \
+    "$PIONC" build --jobs 4 -o "$TMP_DIR/race_healed" "$WS_DIR/app" >"$TMP_DIR/race_healed.out" 2>"$TMP_DIR/race_healed.err" &
+  RACE_PID="$!"
+  ACTIVE_FIFO_RELEASE="$RACE_BAR/release.fifo"
+  ACTIVE_BG_PID="$RACE_PID"
+  _RACE_READY="$(p144_wait_fifo "$RACE_BAR/ready.fifo" "$RACE_PID")" || fail "republish race build failed before ready barrier"
+  _n=0
+  while [ "$_n" -lt 6 ]; do
+    PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$RACE_CAS" "$PIONC" cache prune >/dev/null
+    printf 'ok\n' >> "$PRUNE_RC_FILE"
+    _n=$((_n + 1))
+  done
+  printf 'go\n' > "$RACE_BAR/release.fifo"
+  ACTIVE_FIFO_RELEASE=""
+  if ! wait "$RACE_PID"; then
+    ACTIVE_BG_PID=""
     cat "$TMP_DIR/race_healed.err" >&2
-    fail "republishing indexed chunk under concurrent prune storm failed"
+    fail "republishing indexed chunk under concurrent prune failed"
   fi
-  wait "$PRUNE_STORM_PID" || true
+  ACTIVE_BG_PID=""
+  [ "$(wc -l < "$PRUNE_RC_FILE" | tr -d ' ')" -eq 6 ] || fail "expected 6 successful prunes during republish race"
   [ "$("$TMP_DIR/race_healed" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "race_healed output mismatch"
-  echo "writable CAS indexed-chunk republish vs prune storm: PASS"
+  echo "writable CAS indexed-chunk republish vs deterministic prune: PASS"
 fi
 
 # 6k. POSIX-only: embedded newline in `PION_CACHE_DIR` succeeds on `--jobs 4`.
