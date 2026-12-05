@@ -20,28 +20,28 @@ starts an entry; the lines up to the next heading are its body.
 ## syntax — Declarations and expressions
 
 ### fn | function,functions,params | §3.2 | Functions and parameters
-Every `fn`/method declares parameter and return types (no cross-function inference).
+All parameter and return types are explicit.
   pub fn area(w~ : Int, h~ : Int = 1, scale? : Int) -> Int { w * h }
-- `w~` labeled (`f(w=3)`, punned `f(w~)`), `p : T = d` default, `opt? : T` is `Option[T]` inside (`f(opt=v)`).
+- `w~` labeled (`f(w=3)`), `p : T = d` default, `opt? : T` is `Option[T]` inside.
 - Methods `fn Type::m(self : Type) -> R` called `v.m()`; statics `Type::new(...)`. `pub` exports (`alias::f`).
-- 
+
 ### let | let_mut,mut,assignment,const | §3.3 | Bindings and assignment
-`let x = 1`, `let mut n : Int = 0`, `n += 1` (all compound ops; `String +=`), `let (a, _, c) = t`, `t.0`. Writing an immutable binding is `E_TYPE_MISMATCH` (fix: `let mut`). Top-level `[pub] let NAME : T = e` constants; cycles `E_CONST_CYCLE`.
+`let x = 1`, `let mut n : Int = 0`, `n += 1`, `let (a, _) = t`, `t.0`; top-level `let` constants.
 
 ### literals | int,int64,string,char,byte,raw_string | §3.1 | Literals and strings
-`42` Int (32-bit), `42L` Int64, `42U` UInt, `42UL` UInt64, `3.14` Double, `1.5f` Float, `b'a'` Byte, `'a'` Char. Strings are UTF-8 (`length()` = bytes), escapes `\n \t \\ \" \xHH \u{H}`, interpolation `"x=\{e}"`; raw multi-line strings are lines starting with `#|`.
+`42` Int (32-bit), `42L` Int64, `42U` UInt, `3.14` Double, `1.5f` Float, `b'a'` Byte, `'a'` Char; UTF-8 strings with interpolation `"x=\{e}"`; raw lines start with `#|`.
 
 ### control_flow | if,while,for,loop,break,continue,guard | §3.3 | if / while / for / guard
 `if c { a } else { b }` is an expression; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`.
 
 ### match | pattern,patterns,is,exhaustive | §3.3 | match, patterns, `is`
-`match v { Some(s) if s.length() > 3 => 1, Some(_) => 2, None => 0 }`: nested tuple/variant/literal patterns with guards, exhaustive (`E_NON_EXHAUSTIVE`: add arms or `_ =>`). `if v is Some(x) { }` and `guard v is Pat else { }` test and bind.
+`match v { Some(s) if s != "" => 1, _ => 0 }` must be exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
 
 ### ? | try,question_mark,error_propagation | §3.3 | Postfix `?`
 `r?` on `Result[T, E]` in a function returning `Result[_, E2]` (single-hop `#into` converts `E`), or on `Option[T]` in one returning `Option[_]`. A discarded `Result` is `E_UNHANDLED_RESULT` (`let _ = r`).
 
 ### closures | closure,lambda,fn_value | §3.3 | Closures and function values
-`fn(x : Int) -> Int { x + 1 }`; parameter types may be omitted when the expected type is known. Function types: `(Int) -> Bool`. Closures capture immutable bindings by value; top-level `fn`s without `mut` params are values. No `=>` lambdas.
+`fn(x : Int) -> Int { x + 1 }`; type `(Int) -> Int`; captures immutable bindings by value.
 
 ### mut_params | mut,inout,mut_self | §3.4 | `mut` (in-out) parameters
   fn bump(mut c : Counter, by : Int) -> Unit { c.n = c.n + by }
@@ -49,16 +49,16 @@ Every `fn`/method declares parameter and return types (no cross-function inferen
 Written fields must be `mut`. Overlapping places in one call are `E_VERIFY_ALIASING`. `mut self` methods are called `recv.m()`.
 
 ### #into | into,conversion | §3.4 | `into` parameters and `#into` converters
-`#into pub fn Meters::from_int(v : Int) -> Meters` (or `Src::to_x(self : Src)`) lets `fn walk(into d : Meters)` accept `walk(5)`. Single hop, looked up in Target's and Src's packages (`E_AMBIGUOUS_INTO`, `E_INVALID_INTO`).
+`#into pub fn M::from_int(v : Int) -> M` lets `fn walk(into d : M)` accept `walk(5)`; single hop.
 
 ### .Variant | leading_dot,dot_variant | §3.3 | Leading-dot variants
 With a known expected enum/`Option`/`Result` type: `let c : Color = .Red`, `draw(mode=.Fill)`, patterns `.Red =>`.
 
 ### import | imports,package,pion.toml | §6 | Packages and imports
-`import "json"` then `json::parse(...)`; `import "x" as y`. Packages are `pion.toml` directories (`pionc add`, `pion.lock`). `*_test.pion` files may import `[dev-dependencies]` (`E_DEV_DEPENDENCY_IMPORT`). `E_UNKNOWN_PACKAGE`, `E_IMPORT_CYCLE`.
+`import "json"` then `json::parse(...)`; `import "x" as y`; deps in `pion.toml` (`pionc add`).
 
 ### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
-`test "adds" { debug_assert(add(1, 2) == 3, "add") }` runs under `pionc test` (0 bytes in builds). `bench "sum" { let xs = mk(); bench_loop { sum(xs) } }` runs under `pionc bench` (`E_BENCH_LOOP_*`).
+`test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`.
 
 ## types — Types, structs, enums, traits, Send
 
@@ -80,10 +80,10 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
 `E_TRAIT_NOT_IMPLEMENTED` (edit adds an `impl` skeleton), `E_TRAIT_METHOD_MISSING`, `E_TRAIT_METHOD_SIGNATURE`, `E_UNKNOWN_TRAIT`. `#derive(Eq)` gives structural `==`.
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
-Trait objects in params, fields, `Array[dyn T]`; convert implicitly or `x as dyn T`. Object-safe traits only; `!Send`, no `==`.
+Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
 
 ### Send | send,not_send | §1 | Send
-`Send`: scalars, `String`, `World`, `ImmArray`/`Channel` of `Send`, `Mutex[T]` (T `Send`, or an `Array`/`Map` of `Send`), `AtomicInt`, immutable structs/enums of `Send` fields. `!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`. Capturing `!Send` in `spawn` or sending it is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt`, immutability or `move`.
+`!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`; everything else immutable is `Send` (`Mutex[T]`, `Channel`, `AtomicInt` too). Capturing `!Send` in `spawn` is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt` or `move`.
 
 ## verify — `#verify` and Lean 4 extraction
 
@@ -111,13 +111,13 @@ Conversions are explicit (`to_int64()`, `to_double()`); `to_string(radix=16)`; `
 `to_int()` saturates (NaN -> 0); `Double::from_bits(Int64)` / `to_bits()` are `#verify`-safe.
 
 ### String | str | §4.2 | String (UTF-8, immutable)
-`length()` counts bytes; `index_of(s) -> Int` (-1 if absent); `split(sep) -> Array[String]`; `to_int() -> Option[Int]`; `view(s, e) -> StrView`. Concatenate with `+` or `StringBuilder`.
+`length()` counts bytes; `index_of(s)` is -1 if absent; `to_int() -> Option[Int]`.
 
 ### StringBuilder | sb,builder | §4.2 | StringBuilder
 `StringBuilder()`, `StringBuilder::with_capacity(n)`.
 
 ### Array | vec,list | §4.2 | Array[T]
-`[1, 2]`, `Array::new()`, `Array::with_capacity(n)`, `Array::make(n, v)`; `a[i]` bounds-checked; `pop() -> Option[T]`; `sort()` on `Int`/`Int64`/`String`.
+`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`.
 
 ### FixedArray | fixed_array | §3.3 | FixedArray[T]
 `FixedArray::make(n, v)`, `FixedArray::makei(n, f)`, `FixedArray::from_array(a)`.
@@ -126,7 +126,7 @@ Conversions are explicit (`to_int64()`, `to_double()`); `to_string(radix=16)`; `
 Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 
 ### Map | hashmap,dict | §3.3 | Map[K, V]
-`Map([("a", 1)])`, `Map::new()`; `get(k) -> Option[V]`; keys: `String`, scalars, unit enums, small scalar tuples (`E_MAP_KEY_TYPE`).
+`Map([("a", 1)])`, `Map::new()`; `get(k) -> Option[V]`.
 
 ### Bytes | StrView,BytesView | §4.2 | Bytes and views
 `Bytes::new(len)`; views are zero-copy slices.
@@ -193,29 +193,26 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 ### lint | - | §5.6 | pionc lint
 
 ### query | - | §5.2 | pionc query
-Definitions, signatures, call graph, package graph as JSON; use before refactoring.
 
 ### emit-sig | - | - | pionc emit-sig
 
 ### build | - | §6 | pionc build
-Native binary, `.o`, staticlib, cdylib or `.wasm` via the global CAS; `--release` strips `debug_assert`.
+`--release` strips `debug_assert`.
 
 ### run | - | §5.10 | pionc run
-Build and run; `-e '<code>'` / `-` run a script.
 
 ### diag | - | - | pionc diag
 
 ### profile | - | §5.9 | pionc profile
 
 ### bench | - | §5.8 | pionc bench
-Time `bench` blocks (`--save`/`--compare` baselines, ±3% noise band); `--profile` samples only `bench_loop`.
+`--save`/`--compare` baselines (±3% noise band).
 
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
 
 ### doc | - | §5.4 | pionc doc
-Public API of your packages; not this quick reference.
 
 ### docs | - | §5.11 | pionc docs
 
@@ -232,7 +229,7 @@ Public API of your packages; not this quick reference.
 ### update | - | §6 | pionc update
 
 ### search | - | §6 | pionc search
-Search the package registry; reuse packages before writing parsers or codecs.
+Reuse registry packages before writing parsers or codecs.
 
 ### doctor | - | - | pionc doctor
 

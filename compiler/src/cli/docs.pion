@@ -30,10 +30,14 @@ fn docs_fields(s : String, n : Int) -> Array[String] {
 }
 
 ///|
-/// `@T <topic> <count> <title>` lines become entries with an empty `topic`.
+/// `@T <topic> <count> <title>` lines (all first) become entries with an empty `topic`;
+/// `@E <key> <aliases> <spec> <title>` entries follow in topic order, `<count>` per topic.
 fn docs_load() -> Array[DocsEntry] {
   let out : Array[DocsEntry] = []
   let lines = drv_split_lines(docs_index_text())
+  let usage = drv_split_lines(drv_usage_text())
+  let mut ti = -1
+  let mut left = 0
   let mut i = 0
   while i < lines.length() {
     let line = lines[i]
@@ -41,14 +45,19 @@ fn docs_load() -> Array[DocsEntry] {
       let f = docs_fields(slice_str(line, 3, line.length()), 3)
       out.push(DocsEntry::{ topic: "", key: f[0], names: [f[0]], spec: f[1], title: f[2], body: [] })
     } else if drv_starts_with(line, "@E ") {
-      let f = docs_fields(slice_str(line, 3, line.length()), 5)
+      while left == 0 && ti + 1 < out.length() {
+        ti = ti + 1
+        left = out[ti].spec.to_int().unwrap_or(0)
+      }
+      left = left - 1
+      let f = [out[ti].key]
+      f.extend(docs_fields(slice_str(line, 3, line.length()), 4))
       let names = [f[1]]
       if f[2] != "-" {
         names.extend(drv_split_char(f[2], 44))
       }
       let body : Array[String] = []
       if f[0] == "cli" {
-        let usage = drv_split_lines(drv_usage_text())
         let mut u = 0
         while u < usage.length() {
           let w = docs_fields(drv_trim_ws(usage[u]), 3)
@@ -91,6 +100,20 @@ fn docs_lower_has(hay : String, words : Array[String]) -> Bool {
 }
 
 ///|
+/// Appends the space-separated words of `s`, skipping empty ones (leading, trailing
+/// or repeated spaces).
+fn docs_push_words(out : Array[String], s : String) -> Unit {
+  let parts = drv_split_char(s, 32)
+  let mut i = 0
+  while i < parts.length() {
+    if parts[i] != "" {
+      out.push(parts[i])
+    }
+    i = i + 1
+  }
+}
+
+///|
 fn docs_head(e : DocsEntry) -> String {
   drv_join_char(e.names, " ") + " " + e.title
 }
@@ -101,9 +124,9 @@ fn docs_head(e : DocsEntry) -> String {
 fn docs_find_symbol(idx : Array[DocsEntry], q : String, topic : String) -> Array[DocsEntry] {
   let out : Array[DocsEntry] = []
   let ql = drv_ascii_lower(q)
-  let sep = drv_find_substr(q, "::", 0)
-  let mline = if sep > 0 { "methods(" + slice_str(q, 0, sep) + "):" } else { "" }
-  let meth = if sep > 0 { slice_str(q, sep + 2, q.length()) } else { "" }
+  let sep = drv_find_substr(ql, "::", 0)
+  let mline = if sep > 0 { "methods(" + slice_str(ql, 0, sep) + "):" } else { "" }
+  let meth = if sep > 0 { slice_str(ql, sep + 2, ql.length()) } else { "" }
   let mut pass = 0
   while pass < 3 && out.length() == 0 {
     let mut i = 0
@@ -119,7 +142,10 @@ fn docs_find_symbol(idx : Array[DocsEntry], q : String, topic : String) -> Array
           }
         } else if sep > 0 {
           while j < e.body.length() && !hit {
-            hit = drv_starts_with(e.body[j], mline) && drv_split_char(e.body[j], 32).contains(meth)
+            let line = drv_ascii_lower(e.body[j])
+            if drv_starts_with(line, mline) {
+              hit = drv_split_char(slice_str(line, mline.length(), line.length()), 32).contains(meth)
+            }
             j = j + 1
           }
         }
@@ -135,8 +161,8 @@ fn docs_find_symbol(idx : Array[DocsEntry], q : String, topic : String) -> Array
 }
 
 ///|
-/// ASCII case-insensitive AND search (`whole` = also the body); entries whose key,
-/// aliases or title hold every word come first.
+/// ASCII case-insensitive AND search over topic, key, aliases, title and body;
+/// entries whose key, aliases or title hold every word come first.
 fn docs_search(idx : Array[DocsEntry], words : Array[String], topic : String) -> Array[DocsEntry] {
   let strong : Array[DocsEntry] = []
   let weak : Array[DocsEntry] = []
@@ -186,9 +212,10 @@ fn docs_print(
   }
   if found.length() == 0 {
     let sugg : Array[String] = []
-    let words = drv_split_char(query, 32)
+    let words : Array[String] = []
+    docs_push_words(words, query)
     let mut i = 0
-    while i < idx.length() && sugg.length() < 5 {
+    while i < idx.length() && sugg.length() < 5 && words.length() > 0 {
       let e = idx[i]
       let near = drv_find_substr(drv_ascii_lower(e.key), drv_ascii_lower(query), 0) >= 0
       if e.topic != "" && (near || docs_lower_has(docs_head(e), words)) {
@@ -272,8 +299,10 @@ fn docs_print(
 fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
   let as_json = args.contains("--json")
   let words : Array[String] = []
+  let search_words : Array[String] = []
   let mut topic = ""
-  let mut search = ""
+  let mut has_topic = false
+  let mut has_words = false
   let mut has_search = false
   let mut limit = 0
   let mut i = 2
@@ -286,8 +315,9 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
       let v = args[i + 1]
       if a == "--topic" {
         topic = v
+        has_topic = true
       } else if a == "--search" {
-        search = v
+        docs_push_words(search_words, v)
         has_search = true
       } else {
         limit = v.to_int().unwrap_or(0)
@@ -300,19 +330,22 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
       if a.length() > 1 && drv_starts_with(a, "-") {
         return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "unknown option `" + a + "`")
       }
-      words.extend(drv_split_char(a, 32))
+      docs_push_words(words, a)
+      has_words = true
     }
     i = i + 1
   }
   let idx = docs_load()
-  if topic != "" && !docs_is_topic(idx, topic) {
+  if has_topic && !docs_is_topic(idx, topic) {
     return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "unknown topic `" + topic + "` (see `pionc docs`)")
   }
-  if has_search || words.length() > 0 && words[0] == "search" {
-    if !has_search {
+  // `search <words...>` (the word `search` alone under `--topic` is the symbol `search`).
+  let lead = words.length() > 0 && words[0] == "search" && (has_search || words.length() > 1 || !has_topic)
+  if has_search || lead {
+    if lead {
       words[0] = ""
     }
-    words.extend(drv_split_char(search, 32))
+    words.extend(search_words)
     let q = drv_trim_ws(drv_join_char(words, " "))
     if q == "" {
       return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "search needs at least one word")
@@ -328,7 +361,11 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
       as_json,
     )
   }
-  if words.length() == 0 && topic == "" {
+  if has_words && words.length() == 0 {
+    // Only blank words were given: nothing to look up, and nothing to suggest.
+    return docs_print(world, idx, "symbol", "", topic, [], 0, as_json)
+  }
+  if words.length() == 0 && !has_topic {
     let tops : Array[DocsEntry] = []
     let mut k = 0
     while k < idx.length() && idx[k].topic == "" {
@@ -337,7 +374,7 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
     }
     return docs_print(world, idx, "list", "", "", tops, 0, as_json)
   }
-  if words.length() == 0 || topic == "" && docs_is_topic(idx, words[0]) {
+  if words.length() == 0 || !has_topic && docs_is_topic(idx, words[0]) {
     let t = if words.length() == 0 { topic } else { words[0] }
     let q = drv_join_char(words, " ")
     if words.length() > 0 {

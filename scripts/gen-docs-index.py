@@ -294,6 +294,8 @@ def build() -> tuple[str, dict]:
         for line in e.body:
             if line.startswith("@"):
                 raise DocsError(f"{e.origin}: body lines must not start with `@`")
+            if line.strip() in ("-", "*"):
+                raise DocsError(f"{e.origin}: empty bullet line")
         for ref in re.findall(r"§(\d+(?:\.\d+)*)", text):
             if ref not in specs:
                 raise DocsError(f"{e.origin}: `§{ref}` is not a SPEC.md section")
@@ -313,7 +315,7 @@ def build() -> tuple[str, dict]:
         out.append(f"@T {t} {counts[t]} {title}")
     for e in ordered:
         al = ",".join(e.aliases) if e.aliases else "-"
-        out.append(f"@E {e.topic} {e.key} {al} {e.ref} {e.title}")
+        out.append(f"@E {e.key} {al} {e.ref} {e.title}")  # topic = position vs. @T counts
         out.extend(e.body)
     blob = "\n".join(out)
     if "\r" in blob or "\t" in blob:
@@ -356,7 +358,8 @@ def main(argv: list[str]) -> int:
     summary = f"{stats['entries']} entries, {stats['bytes']} B index text ({stats['topics']})"
     if check:
         try:
-            cur = open(path, "r", encoding="utf-8").read()
+            with open(path, "r", encoding="utf-8") as f:
+                cur = f.read()
         except OSError:
             cur = ""
         if cur != text:
