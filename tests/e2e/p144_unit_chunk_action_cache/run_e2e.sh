@@ -1076,8 +1076,10 @@ PY
   echo "warm unpinnable staticlib + reproducible members + crash prune reclaim: PASS"
 
   # 6j5b. System-temp fallback `priv_obj` stage (`pins` AND `priv_obj` both regular
-  #       files): aborted build falls back to `$TMPDIR/pion_priv_obj_<hash>`, and
-  #       `pionc cache prune --json` on the same `PION_CACHE_DIR` reclaims it.
+  #       files): aborted build falls back to `$TEMP/pion_priv_obj_<hash>`, and
+  #       `pionc cache prune --json` on the same `PION_CACHE_DIR` reclaims it —
+  #       both when `index.tsv` is writable AND when `index.tsv.lock` is blocked
+  #       (read-only CAS).
   FB_CAS="$TMP_DIR/cas_fb_priv"
   FB_TMP="$TMP_DIR/fb_sys_tmp"
   FB_BAR="$TMP_DIR/fb_bar"
@@ -1085,7 +1087,7 @@ PY
   printf 'not-a-dir' > "$FB_CAS/pins"
   printf 'not-a-dir' > "$FB_CAS/priv_obj"
   mkfifo "$FB_BAR/ready.fifo" "$FB_BAR/release.fifo"
-  TMPDIR="$FB_TMP" AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$FB_BAR" PION_CACHE_DIR="$FB_CAS" \
+  TEMP="$FB_TMP" TMP="$FB_TMP" TMPDIR="$FB_TMP" AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$FB_BAR" PION_CACHE_DIR="$FB_CAS" \
     "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/fb_aborted.a" "$WS_DIR/big_a" >"$TMP_DIR/fb_ab.out" 2>"$TMP_DIR/fb_ab.err" &
   FB_PID="$!"
   ACTIVE_FIFO_RELEASE="$FB_BAR/release.fifo"
@@ -1095,7 +1097,12 @@ PY
   wait "$FB_PID" >/dev/null 2>&1 || true
   ACTIVE_FIFO_RELEASE=""
   ACTIVE_BG_PID=""
-  FB_PRUNE_JSON="$(TMPDIR="$FB_TMP" PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$FB_CAS" "$PIONC" cache prune --json)"
+  python3 - "$FB_TMP" <<'PY'
+import os, sys
+objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
+assert len(objs) >= 2, f"expected >= 2 crashed .o files in fallback TEMP dir before prune, got {objs}"
+PY
+  FB_PRUNE_JSON="$(TEMP="$FB_TMP" TMP="$FB_TMP" TMPDIR="$FB_TMP" PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$FB_CAS" "$PIONC" cache prune --json)"
   python3 - "$FB_TMP" "$FB_PRUNE_JSON" <<'PY'
 import json, os, sys
 fb_tmp, raw = sys.argv[1], sys.argv[2]
@@ -1103,11 +1110,40 @@ j = json.loads(raw)
 assert j.get("ok") is True, f"fallback prune failed: {j}"
 assert j.get("orphans_removed", 0) >= 2, f"fallback prune did not reclaim crashed temp priv_obj: {j}"
 assert j.get("orphan_bytes_removed", 0) > 1024, f"fallback prune reported 0 bytes: {j}"
-for root, dirs, files in os.walk(fb_tmp):
-    for f in files:
-        assert not f.endswith(".o"), f"fallback prune left .o behind in {root}: {f}"
+objs = [f for _, _, fs in os.walk(fb_tmp) for f in fs if f.endswith(".o")]
+assert objs == [], f"fallback prune left .o behind in {fb_tmp}: {objs}"
 PY
-  echo "system-temp fallback priv_obj crash prune reclaim: PASS"
+  # Same fallback reclaim when the shared CAS index lock itself is unavailable (read-only CAS).
+  FB_BAR2="$TMP_DIR/fb_bar2"
+  mkdir -p "$FB_BAR2"
+  rm -f "$FB_CAS/index.tsv.lock"
+  mkdir -p "$FB_CAS/index.tsv.lock"
+  mkfifo "$FB_BAR2/ready.fifo" "$FB_BAR2/release.fifo"
+  TEMP="$FB_TMP" TMP="$FB_TMP" TMPDIR="$FB_TMP" AR="$AR_WRAP_DIR/ar" AR_BARRIER_DIR="$FB_BAR2" PION_CACHE_DIR="$FB_CAS" \
+    "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/fb_aborted2.a" "$WS_DIR/big_a" >"$TMP_DIR/fb_ab2.out" 2>"$TMP_DIR/fb_ab2.err" &
+  FB_PID2="$!"
+  ACTIVE_FIFO_RELEASE="$FB_BAR2/release.fifo"
+  ACTIVE_BG_PID="$FB_PID2"
+  _FB_AR_PID2="$(p144_wait_fifo "$FB_BAR2/ready.fifo" "$FB_PID2")" || fail "ro-index fallback build failed before ar barrier"
+  kill -9 "$FB_PID2" "$_FB_AR_PID2" >/dev/null 2>&1 || true
+  wait "$FB_PID2" >/dev/null 2>&1 || true
+  ACTIVE_FIFO_RELEASE=""
+  ACTIVE_BG_PID=""
+  python3 - "$FB_TMP" <<'PY'
+import os, sys
+objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
+assert len(objs) >= 2, f"expected >= 2 crashed .o files in fallback TEMP dir before ro-index prune, got {objs}"
+PY
+  if TEMP="$FB_TMP" TMP="$FB_TMP" TMPDIR="$FB_TMP" PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$FB_CAS" \
+    "$PIONC" cache prune --json >"$TMP_DIR/fb_ro_prune.out" 2>"$TMP_DIR/fb_ro_prune.err"; then
+    fail "expected cache prune to exit non-zero when index.tsv.lock is blocked"
+  fi
+  python3 - "$FB_TMP" <<'PY'
+import os, sys
+objs = [f for _, _, fs in os.walk(sys.argv[1]) for f in fs if f.endswith(".o")]
+assert objs == [], f"ro-index prune failed to reclaim fallback TEMP priv_obj stages: {objs}"
+PY
+  echo "system-temp fallback priv_obj crash prune reclaim (writable + blocked index): PASS"
 
   # 6j5c. Small single-object workspace package: warm CAS object truncated to 128 B
   #       (while `.cmeta` still records original size & SHA) + unpinnable `pins`
@@ -1131,9 +1167,9 @@ pub extern "C" fn get_answer() -> Int {
 PION
   cat > "$TMP_DIR/use_small.c" <<'C'
 #include <stdio.h>
-extern long long get_answer(void);
+extern int get_answer(void);
 int main(void) {
-  printf("%lld\n", get_answer());
+  printf("%d\n", get_answer());
   return 0;
 }
 C
@@ -1159,10 +1195,112 @@ PY
   [ "$("$TMP_DIR/use_small_healed" | strip_cr)" = "42" ] || fail "healed single-obj staticlib failed C consumer link/run"
   echo "single-obj unpinnable truncated .o .cmeta self-heal + C link: PASS"
 
-  # 6j6. Writable CAS: republishing an already-indexed bit-flipped chunk key
-  #      concurrently with aggressive `PION_CACHE_MAX_MB=1 pionc cache prune`
-  #      must serialize under `index.tsv.lock`, with every prune exiting 0 and
-  #      the rebuild producing the exact expected executable.
+  # 6j6. Writable CAS: republishing an already-indexed truncated chunk key
+  #      (a) Directly proves `drv_publish_unit_objs_pinned` serializes on
+  #          `index.tsv.lock` (holding `index.tsv.lock` after QBE finishes keeps
+  #          the old 128 B chunk untouched until the lock is released, after which
+  #          the full chunk publishes cleanly and matches the cold staticlib).
+  #      (b) Pauses before linking and runs 6 asserted `PION_CACHE_MAX_MB=1`
+  #          `pionc cache prune` calls to verify pinned repair survival.
+  REAL_QBE="${PION_QBE:-}"
+  if [ -z "$REAL_QBE" ] && [ -x "$(dirname "$PIONC")/qbe" ]; then
+    REAL_QBE="$(dirname "$PIONC")/qbe"
+  fi
+  if [ -n "$REAL_QBE" ] && [ -x "$REAL_QBE" ]; then
+    PUB_CAS="$TMP_DIR/cas_pub_lock"
+    PUB_BAR="$TMP_DIR/pub_lock_bar"
+    mkdir -p "$PUB_CAS" "$PUB_BAR"
+    mkfifo "$PUB_BAR/ready.fifo" "$PUB_BAR/release.fifo"
+    cat > "$TMP_DIR/qbe_pub_barrier.sh" <<QBEWRAP
+#!/bin/sh
+"$REAL_QBE" "\$@"
+_rc=\$?
+if [ "\$_rc" -eq 0 ] && [ -n "\${QBE_PUB_BARRIER:-}" ] && [ ! -f "\$QBE_PUB_BARRIER/fired" ]; then
+  : > "\$QBE_PUB_BARRIER/fired"
+  printf '%s\n' "\$\$" > "\$QBE_PUB_BARRIER/ready.fifo"
+  cat "\$QBE_PUB_BARRIER/release.fifo" > /dev/null
+fi
+exit \$_rc
+QBEWRAP
+    chmod +x "$TMP_DIR/qbe_pub_barrier.sh"
+    PION_QBE="$TMP_DIR/qbe_pub_barrier.sh" PION_CACHE_DIR="$PUB_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/pub_ref.a" "$WS_DIR/big_a"
+    PUB_TARGET_CK="$(python3 - "$PUB_CAS/obj" "$TMP_DIR" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[2])
+from objs_helper import keys_of
+obj = sys.argv[1]
+mans = sorted(f for f in os.listdir(obj) if f.endswith(".objs"))
+assert mans
+ck = keys_of(os.path.join(obj, mans[0]))[0]
+p = os.path.join(obj, ck + ".o")
+assert os.path.getsize(p) > 128
+with open(p, "r+b") as f:
+    f.truncate(128)
+print(ck)
+PY
+)"
+    QBE_PUB_BARRIER="$PUB_BAR" PION_QBE="$TMP_DIR/qbe_pub_barrier.sh" PION_CACHE_DIR="$PUB_CAS" \
+      "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/pub_healed.a" "$WS_DIR/big_a" >"$TMP_DIR/pub_heal.out" 2>"$TMP_DIR/pub_heal.err" &
+    PUB_PID="$!"
+    ACTIVE_FIFO_RELEASE="$PUB_BAR/release.fifo"
+    ACTIVE_BG_PID="$PUB_PID"
+    _PUB_QBE_PID="$(p144_wait_fifo "$PUB_BAR/ready.fifo" "$PUB_PID")" || fail "publish-lock test build failed before QBE barrier"
+    # Hold index.tsv.lock, release QBE so pionc flushes its pin and blocks on
+    # index.tsv.lock inside drv_publish_unit_objs_pinned, then prove the 128 B
+    # chunk stays untouched until index.tsv.lock is released.
+    python3 - "$PUB_CAS" "$PUB_TARGET_CK" "$PUB_BAR/release.fifo" "$_PUB_QBE_PID" "$PUB_PID" <<'PY'
+import fcntl, os, select, sys, time
+cas, ck, rel_fifo, qbe_pid, pub_pid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+lock_p = os.path.join(cas, "index.tsv.lock")
+obj_p = os.path.join(cas, "obj", ck + ".o")
+pins_d = os.path.join(cas, "pins")
+fd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    with open(rel_fifo, "w") as rf:
+        rf.write("go\n")
+    deadline = time.monotonic() + 15.0
+    qbe_done = False
+    pin_seen = False
+    while time.monotonic() < deadline and not (qbe_done and pin_seen):
+        if not qbe_done:
+            try:
+                os.kill(qbe_pid, 0)
+            except ProcessLookupError:
+                qbe_done = True
+        if os.path.isdir(pins_d):
+            for fn in os.listdir(pins_d):
+                if fn.endswith(".pin"):
+                    try:
+                        if ck in open(os.path.join(pins_d, fn)).read():
+                            pin_seen = True
+                            break
+                    except OSError:
+                        pass
+        if not (qbe_done and pin_seen):
+            select.select([], [], [], 0.01)
+    assert qbe_done and pin_seen, f"timed out waiting for publisher pin flush (qbe_done={qbe_done}, pin_seen={pin_seen})"
+    # Let publisher hit flock(index.tsv.lock) and verify it stays blocked without renaming.
+    for _ in range(15):
+        select.select([], [], [], 0.01)
+    sz = os.path.getsize(obj_p)
+    assert sz == 128, f"publisher renamed chunk while index.tsv.lock was held (size={sz})"
+    os.kill(pub_pid, 0)
+finally:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+PY
+    ACTIVE_FIFO_RELEASE=""
+    if ! wait "$PUB_PID"; then
+      ACTIVE_BG_PID=""
+      cat "$TMP_DIR/pub_heal.err" >&2
+      fail "publish-lock serialized rebuild failed after releasing index.tsv.lock"
+    fi
+    ACTIVE_BG_PID=""
+    cmp "$TMP_DIR/pub_ref.a" "$TMP_DIR/pub_healed.a" || fail "publish-lock healed archive differed from cold ref"
+    echo "writable CAS publish-time index.tsv.lock serialization: PASS"
+  fi
   RACE_CAS="$TMP_DIR/cas_repub_race"
   RACE_BAR="$TMP_DIR/race_bar"
   mkdir -p "$RACE_CAS" "$RACE_BAR"
