@@ -680,16 +680,16 @@ mkfifo "$FBAR/ready" "$FBAR/go"
 cat > "$FBAR/bin/git" <<WRAP
 #!/bin/sh
 case " \$* " in
-  *" clone "*" --mirror "*)
-    echo mirror >> "$FBAR/counts.log"
+  *" init "*" --bare "*)
+    echo init >> "$FBAR/counts.log"
     if mkdir "$FBAR/held" 2>/dev/null; then
       echo ready > "$FBAR/ready"
       read _ < "$FBAR/go"
     fi ;;
-  *" clone "*" --shared "*)
-    echo shared >> "$FBAR/counts.log" ;;
   *" fetch "*)
     echo fetch >> "$FBAR/counts.log" ;;
+  *" checkout "*)
+    echo checkout >> "$FBAR/counts.log" ;;
 esac
 exec "$REAL_GIT" "\$@"
 WRAP
@@ -700,7 +700,7 @@ for k in 1 2 3 4 5; do
   (PATH="$FBAR/bin:$PATH" PION_CACHE_DIR="$C_FLOCK" "$PIONC" fetch --locked --json "$W/flockapp" > "$FBAR/logs/p$k.out" 2>&1; echo "$?" > "$FBAR/logs/p$k.rc") &
   FPIDS="$FPIDS $!"
 done
-bounded sh -c 'read r < "$1"' sh "$FBAR/ready" || fail "first concurrent fetch never entered git clone --mirror"
+bounded sh -c 'read r < "$1"' sh "$FBAR/ready" || fail "first concurrent fetch never entered git init --bare"
 echo go > "$FBAR/go"
 for fp in $FPIDS; do
   wait "$fp" || true
@@ -709,14 +709,16 @@ for k in 1 2 3 4 5; do
   rc=$(cat "$FBAR/logs/p$k.rc" 2>/dev/null || echo 1)
   [ "$rc" = 0 ] || fail "concurrent cold fetch #$k failed (rc=$rc): $(cat "$FBAR/logs/p$k.out")"
 done
-N_MIRROR=$(grep -c '^mirror$' "$FBAR/counts.log" || true)
-N_SHARED=$(grep -c '^shared$' "$FBAR/counts.log" || true)
+N_INIT=$(grep -c '^init$' "$FBAR/counts.log" || true)
 N_FETCH=$(grep -c '^fetch$' "$FBAR/counts.log" || true)
-echo "concurrent 5x cold fetch counts: mirror=$N_MIRROR shared=$N_SHARED fetch=$N_FETCH"
-[ "$N_MIRROR" = 1 ] || fail "expected exactly 1 git clone --mirror under <repo>.flock, got $N_MIRROR"
-[ "$N_SHARED" = 1 ] || fail "expected exactly 1 git clone --shared under <repo>.flock, got $N_SHARED"
-[ "$N_FETCH" = 0 ] || fail "expected 0 redundant git fetch calls, got $N_FETCH"
+N_CO=$(grep -c '^checkout$' "$FBAR/counts.log" || true)
+echo "concurrent 5x cold fetch counts: init=$N_INIT fetch=$N_FETCH checkout=$N_CO"
+[ "$N_INIT" = 1 ] || fail "expected exactly 1 git init --bare under <repo>.flock, got $N_INIT"
+[ "$N_FETCH" = 1 ] || fail "expected exactly 1 git fetch under <repo>.flock, got $N_FETCH"
+[ "$N_CO" = 1 ] || fail "expected exactly 1 git checkout under <repo>.flock + <rev>.flock, got $N_CO"
 [ -f "$C_FLOCK/git/repos/"*.git.flock ] || fail "expected <repo>.flock file in git cache"
+[ -f "$C_FLOCK/git/checkouts/$FLOCK_REV.flock" ] || fail "expected checkouts/<rev>.flock file in git cache"
+[ -f "$C_FLOCK/git/checkouts/$FLOCK_REV.ro" ] || fail "expected checkouts/<rev>.ro seal file in git cache"
 
 # --- extract-lean --pkg <member> [--locked] [--offline] loads only closure ----
 mkdir -p "$W/exws/pure_core/src" "$W/exws/heavy_ui/src"
@@ -771,6 +773,352 @@ expect "$OUT" 'does_not_exist_960mb.git' "negative control: selecting heavy_ui t
 OUT=$(PION_CACHE_DIR="$C_EX" run_fail "$PIONC" extract-lean --out "$W/ex_out4" --json "$W/exws")
 expect "$OUT" 'does_not_exist_960mb.git' "negative control: full workspace extract-lean visits heavy_ui"
 ) > "$W/group3.log" 2>&1 &
+GROUP_PIDS="$GROUP_PIDS $!"
+
+# === Group 4: Batched shallow fetch + sparse monorepo checkout & incremental sealing ===
+(
+set -eu
+# Build a multi-commit monorepo with:
+# - root [workspace] declaring workspace.dependencies
+# - packages/a -> depends on workspace dep `base` (packages/base) + external [link] ../ccommon/add.c + -I../ccommon
+# - packages/base -> leaf package
+# - packages/b -> sibling package (must NOT be checked out when only packages/a is requested!)
+# - packages/unused -> huge/unrelated package (must NOT be checked out!)
+# - packages/sympkg -> package containing a symlink to ../base/src/lib.pion (must fall back safely to full checkout!)
+# - root pion.toml also usable as root package in rev3 to test sparse->full upgrade
+MREPO="$W/sparse_mono"
+mkdir -p "$MREPO/packages/a/src" "$MREPO/packages/base/src" "$MREPO/packages/b/src" \
+         "$MREPO/packages/unused/src" "$MREPO/packages/ccommon" "$MREPO/packages/sympkg/src"
+cat > "$MREPO/pion.toml" <<'TOML'
+[workspace]
+members = ["packages/*"]
+
+[workspace.dependencies]
+base = { path = "packages/base" }
+TOML
+cat > "$MREPO/packages/base/pion.toml" <<'TOML'
+[package]
+name = "base"
+version = "0.1.0"
+TOML
+cat > "$MREPO/packages/base/src/lib.pion" <<'PION'
+pub fn base_val() -> Int { 10 }
+PION
+cat > "$MREPO/packages/ccommon/add.h" <<'H'
+#pragma once
+int64_t ccommon_add(int64_t x);
+H
+cat > "$MREPO/packages/ccommon/add.c" <<'C'
+#include <stdint.h>
+#include "add.h"
+int64_t ccommon_add(int64_t x) { return x + 7; }
+C
+cat > "$MREPO/packages/a/pion.toml" <<'TOML'
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+base = { workspace = true }
+
+[link]
+c_sources = ["../ccommon/add.c"]
+cc_flags = ["-I../ccommon"]
+TOML
+cat > "$MREPO/packages/a/src/lib.pion" <<'PION'
+import "base"
+extern "C" fn ccommon_add(x : Int) -> Int
+pub fn a_val() -> Int { ccommon_add(base::base_val()) }
+PION
+cat > "$MREPO/packages/b/pion.toml" <<'TOML'
+[package]
+name = "b"
+version = "0.1.0"
+TOML
+cat > "$MREPO/packages/b/src/lib.pion" <<'PION'
+pub fn b_val() -> Int { 23 }
+PION
+cat > "$MREPO/packages/unused/pion.toml" <<'TOML'
+[package]
+name = "unused"
+version = "0.1.0"
+TOML
+cat > "$MREPO/packages/unused/src/lib.pion" <<'PION'
+pub fn unused_val() -> Int { 999 }
+PION
+cat > "$MREPO/packages/sympkg/pion.toml" <<'TOML'
+[package]
+name = "sympkg"
+version = "0.1.0"
+TOML
+ln -s ../../base/src/lib.pion "$MREPO/packages/sympkg/src/lib.pion"
+
+git -C "$MREPO" init -q -b main
+git -C "$MREPO" config user.email "ci@example.com"
+git -C "$MREPO" config user.name "ci"
+git -C "$MREPO" add .
+git -C "$MREPO" commit -q -m "rev1"
+REV1=$(git -C "$MREPO" rev-parse HEAD)
+git -C "$MREPO" tag a-v0.1.0
+
+# Commit 2: bump packages/b to test batched multi-commit locked fetch (REV1 + REV2 in 1 fetch!)
+cat > "$MREPO/packages/b/src/lib.pion" <<'PION'
+pub fn b_val() -> Int { 29 }
+PION
+git -C "$MREPO" add packages/b/src/lib.pion
+git -C "$MREPO" commit -q -m "rev2"
+REV2=$(git -C "$MREPO" rev-parse HEAD)
+git -C "$MREPO" tag b-v0.2.0
+
+# Commit 3: root-level package on a separate repo (tests sparse->full upgrade on same rev)
+UPREPO="$W/upgrade_mono"
+mkdir -p "$UPREPO/src" "$UPREPO/sub/src" "$UPREPO/other/src"
+cat > "$UPREPO/pion.toml" <<'TOML'
+[package]
+name = "uproot"
+version = "0.1.0"
+TOML
+cat > "$UPREPO/src/lib.pion" <<'PION'
+pub fn uproot_val() -> Int { 55 }
+PION
+cat > "$UPREPO/sub/pion.toml" <<'TOML'
+[package]
+name = "upsub"
+version = "0.1.0"
+TOML
+cat > "$UPREPO/sub/src/lib.pion" <<'PION'
+pub fn upsub_val() -> Int { 44 }
+PION
+cat > "$UPREPO/other/pion.toml" <<'TOML'
+[package]
+name = "upother"
+version = "0.1.0"
+TOML
+cat > "$UPREPO/other/src/lib.pion" <<'PION'
+pub fn upother_val() -> Int { 66 }
+PION
+git -C "$UPREPO" init -q -b main
+git -C "$UPREPO" config user.email "ci@example.com"
+git -C "$UPREPO" config user.name "ci"
+git -C "$UPREPO" add .
+git -C "$UPREPO" commit -q -m "up1"
+UPREV=$(git -C "$UPREPO" rev-parse HEAD)
+
+# 1. Workspace 1 depends only on packages/a @ REV1: verify sparse checkout excludes packages/b & packages/unused,
+#    includes workspace pion.toml + packages/base + packages/ccommon, and builds + runs cleanly!
+C_SP="$W/cache_sparse"
+mkdir -p "$W/sp_app1/src"
+cat > "$W/sp_app1/pion.toml" <<TOML
+[package]
+name = "sp_app1"
+version = "0.1.0"
+
+[dependencies]
+a = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/a" }
+TOML
+cat > "$W/sp_app1/src/main.pion" <<'PION'
+import "a"
+pub fn main(world : World) -> Int {
+  io_println(world, a::a_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_app1")
+[ "$OUT" = "17" ] || fail "sparse app1 expected 17, got: $OUT"
+CO1="$C_SP/git/checkouts/$REV1"
+[ -f "$CO1/packages/a/pion.toml" ] || fail "sparse checkout missing packages/a"
+[ -f "$CO1/packages/base/pion.toml" ] || fail "sparse checkout missing transitive workspace path dep packages/base"
+[ -f "$CO1/packages/ccommon/add.c" ] || fail "sparse checkout missing external [link] ../ccommon/add.c"
+[ -f "$CO1/pion.toml" ] || fail "sparse checkout missing ancestor workspace pion.toml"
+[ ! -e "$CO1/packages/b" ] || fail "sparse checkout leaked unrelated sibling packages/b"
+[ ! -e "$CO1/packages/unused" ] || fail "sparse checkout leaked unrelated sibling packages/unused"
+[ ! -e "$CO1/.git" ] || fail "sparse checkout left .git directory behind"
+grep -qx 'sub:packages/a' "$CO1.ro" || fail "expected sub:packages/a in $CO1.ro, got: $(cat "$CO1.ro")"
+
+# 2. Workspace 2 requests packages/b at the SAME REV1 under --locked --offline!
+#    Must incrementally add packages/b without disturbing packages/a or touching network, and keep packages/unused absent.
+mkdir -p "$W/sp_app2/src"
+cat > "$W/sp_app2/pion.toml" <<TOML
+[package]
+name = "sp_app2"
+version = "0.1.0"
+
+[dependencies]
+b = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/b" }
+TOML
+cat > "$W/sp_app2/pion.lock" <<TOML
+version = 1
+
+[[package]]
+name = "b"
+git = "$MREPO"
+ref = "tag:a-v0.1.0"
+rev = "$REV1"
+subdir = "packages/b"
+TOML
+cat > "$W/sp_app2/src/main.pion" <<'PION'
+import "b"
+pub fn main(world : World) -> Int {
+  io_println(world, b::b_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/sp_app2")
+[ "$OUT" = "23" ] || fail "incremental offline sparse app2 expected 23, got: $OUT"
+[ -f "$CO1/packages/a/pion.toml" ] || fail "incremental merge disturbed packages/a"
+[ -f "$CO1/packages/b/pion.toml" ] || fail "incremental merge missing packages/b"
+[ ! -e "$CO1/packages/unused" ] || fail "incremental merge leaked packages/unused"
+grep -qx 'sub:packages/a' "$CO1.ro" || fail "incremental merge dropped sub:packages/a from $CO1.ro"
+grep -qx 'sub:packages/b' "$CO1.ro" || fail "incremental merge missing sub:packages/b in $CO1.ro"
+
+# 3. Symlink inside packages/sympkg falls back safely to full checkout (sealing "1") so relative symlink target resolves!
+mkdir -p "$W/sp_sym/src"
+cat > "$W/sp_sym/pion.toml" <<TOML
+[package]
+name = "sp_sym"
+version = "0.1.0"
+
+[dependencies]
+sympkg = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/sympkg" }
+TOML
+cat > "$W/sp_sym/src/main.pion" <<'PION'
+import "sympkg"
+pub fn main(world : World) -> Int {
+  io_println(world, sympkg::base_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/sp_sym")
+[ "$OUT" = "10" ] || fail "symlink fallback app expected 10, got: $OUT"
+grep -qx '1' "$CO1.ro" || fail "expected full seal '1' after symlink fallback, got: $(cat "$CO1.ro")"
+[ -f "$CO1/packages/unused/pion.toml" ] || fail "expected full checkout after symlink fallback"
+
+# 4. Sparse -> full upgrade when a second workspace depends on repo root (subdir = "") at the same rev!
+mkdir -p "$W/up_sub_app/src" "$W/up_root_app/src"
+cat > "$W/up_sub_app/pion.toml" <<TOML
+[package]
+name = "up_sub_app"
+version = "0.1.0"
+
+[dependencies]
+upsub = { git = "$UPREPO", branch = "main", subdir = "sub" }
+TOML
+cat > "$W/up_sub_app/src/main.pion" <<'PION'
+import "upsub"
+pub fn main(world : World) -> Int {
+  io_println(world, upsub::upsub_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_sub_app")
+[ "$OUT" = "44" ] || fail "up_sub_app expected 44, got: $OUT"
+COUP="$C_SP/git/checkouts/$UPREV"
+[ ! -e "$COUP/other" ] || fail "up_sub_app sparse checkout leaked other/"
+grep -qx 'sub:sub' "$COUP.ro" || fail "expected sub:sub in $COUP.ro"
+
+cat > "$W/up_root_app/pion.toml" <<TOML
+[package]
+name = "up_root_app"
+version = "0.1.0"
+
+[dependencies]
+uproot = { git = "$UPREPO", branch = "main" }
+TOML
+cat > "$W/up_root_app/src/main.pion" <<'PION'
+import "uproot"
+pub fn main(world : World) -> Int {
+  io_println(world, uproot::uproot_val().to_string())
+  0
+}
+PION
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_root_app")
+[ "$OUT" = "55" ] || fail "up_root_app expected 55, got: $OUT"
+[ -f "$COUP/other/pion.toml" ] || fail "sparse->full upgrade missing other/"
+[ -f "$COUP/sub/pion.toml" ] || fail "sparse->full upgrade disturbed sub/"
+grep -qx '1' "$COUP.ro" || fail "expected full seal '1' after upgrade, got: $(cat "$COUP.ro")"
+
+# 5. Batched --depth=1 fetch for 2 locked commits (REV1 + REV2) from the same URL + fallback when remote rejects --depth=1!
+mkdir -p "$W/batch_app/src"
+cat > "$W/batch_app/pion.toml" <<TOML
+[package]
+name = "batch_app"
+version = "0.1.0"
+
+[dependencies]
+a = { git = "$MREPO", tag = "a-v0.1.0", subdir = "packages/a" }
+b = { git = "$MREPO", tag = "b-v0.2.0", subdir = "packages/b" }
+TOML
+cat > "$W/batch_app/pion.lock" <<TOML
+version = 1
+
+[[package]]
+name = "a"
+git = "$MREPO"
+ref = "tag:a-v0.1.0"
+rev = "$REV1"
+subdir = "packages/a"
+
+[[package]]
+name = "b"
+git = "$MREPO"
+ref = "tag:b-v0.2.0"
+rev = "$REV2"
+subdir = "packages/b"
+TOML
+cat > "$W/batch_app/src/main.pion" <<'PION'
+import "a"
+import "b"
+pub fn main(world : World) -> Int {
+  io_println(world, (a::a_val() + b::b_val()).to_string())
+  0
+}
+PION
+# Wrap git to count fetch invocations and verify both locked revs are fetched in 1 batched call.
+MBAR="$W/batch_bar"
+mkdir -p "$MBAR/bin"
+cat > "$MBAR/bin/git" <<WRAP
+#!/bin/sh
+case " \$* " in
+  *" fetch "*) echo "\$*" >> "$MBAR/fetches.log" ;;
+esac
+exec "$REAL_GIT" "\$@"
+WRAP
+chmod +x "$MBAR/bin/git"
+C_BATCH="$W/cache_batch"
+OUT=$(PATH="$MBAR/bin:$PATH" PION_CACHE_DIR="$C_BATCH" "$PIONC" run --locked "$W/batch_app")
+[ "$OUT" = "46" ] || fail "batch_app expected 46, got: $OUT"
+N_BFETCH=$(wc -l < "$MBAR/fetches.log" | tr -d ' ')
+[ "$N_BFETCH" = "1" ] || fail "expected 1 batched shallow fetch for REV1+REV2, got $N_BFETCH: $(cat "$MBAR/fetches.log")"
+grep -q -- "--depth=1" "$MBAR/fetches.log" || fail "batched fetch missing --depth=1: $(cat "$MBAR/fetches.log")"
+grep -q "$REV1" "$MBAR/fetches.log" || fail "batched fetch missing REV1"
+grep -q "$REV2" "$MBAR/fetches.log" || fail "batched fetch missing REV2"
+[ ! -e "$C_BATCH/git/checkouts/$REV1/packages/unused" ] || fail "batch_app REV1 leaked packages/unused"
+[ ! -e "$C_BATCH/git/checkouts/$REV2/packages/unused" ] || fail "batch_app REV2 leaked packages/unused"
+# Now simulate a legacy remote rejecting --depth=1 OID fetch: must fall back cleanly to full fetch!
+FBAR2="$W/fallback_bar"
+mkdir -p "$FBAR2/bin"
+cat > "$FBAR2/bin/git" <<WRAP
+#!/bin/sh
+case " \$* " in
+  *" fetch "*" --depth=1 "*)
+    echo "reject-shallow" >> "$FBAR2/fetches.log"
+    echo "error: Server does not allow request for unadvertised object" >&2
+    exit 128 ;;
+  *" fetch "*)
+    echo "full-fetch" >> "$FBAR2/fetches.log" ;;
+esac
+exec "$REAL_GIT" "\$@"
+WRAP
+chmod +x "$FBAR2/bin/git"
+C_FB="$W/cache_fallback"
+OUT=$(PATH="$FBAR2/bin:$PATH" PION_CACHE_DIR="$C_FB" "$PIONC" run --locked "$W/batch_app")
+[ "$OUT" = "46" ] || fail "shallow-reject fallback expected 46, got: $OUT"
+grep -qx 'reject-shallow' "$FBAR2/fetches.log" || fail "fallback test never exercised --depth=1 rejection"
+grep -qx 'full-fetch' "$FBAR2/fetches.log" || fail "fallback test never fell back to full fetch"
+[ ! -e "$C_FB/git/checkouts/$REV1/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused"
+[ ! -e "$C_FB/git/checkouts/$REV2/packages/unused" ] || fail "fallback sparse checkout leaked packages/unused in REV2"
+echo "sparse monorepo + batched shallow + incremental offline merge + upgrade + symlink/shallow fallback -> OK"
+) > "$W/group4.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 
 GROUP_N=0
