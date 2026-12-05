@@ -27903,11 +27903,57 @@ test "irc release ranges: any cuts join to the one-pass module byte for byte" {
 }
 
 ///|
+fn wasm_test_wrap_counting_hooks(base : WasmParHooks, counts : Array[Int]) -> WasmParHooks {
+  // counts: [0]=p1, [1]=disb, [2]=dirty, [3]=r0, [4]=fp, [5]=outline, [6]=dcalls, [7]=layout, [8]=compile
+  WasmParHooks::{
+    parallel: base.parallel,
+    run_p1_index: fn(inp : WasmP1IndexInput) -> Array[WasmP1IndexChunk] {
+      counts[0] = counts[0] + 1
+      (base.run_p1_index)(inp)
+    },
+    run_disambig_b: fn(inp : WasmDisambigBInput) -> Array[Bool] {
+      counts[1] = counts[1] + 1
+      (base.run_disambig_b)(inp)
+    },
+    run_dedup_dirty: fn(inp : WasmDedupDirtyInput) -> Array[ImmArray[Int]] {
+      counts[2] = counts[2] + 1
+      (base.run_dedup_dirty)(inp)
+    },
+    run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
+      counts[3] = counts[3] + 1
+      (base.run_r0)(inp)
+    },
+    run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
+      counts[4] = counts[4] + 1
+      (base.run_fp)(inp)
+    },
+    run_outline: fn(inp : WasmOutlineInput) -> Array[WasmOutlineChunk] {
+      counts[5] = counts[5] + 1
+      (base.run_outline)(inp)
+    },
+    run_direct_calls: fn(inp : WasmDirectCallInput) -> Array[ImmArray[String]] {
+      counts[6] = counts[6] + 1
+      (base.run_direct_calls)(inp)
+    },
+    run_layout_scan: fn(inp : WasmLayoutScanInput) -> Array[WasmLayoutScanChunk] {
+      counts[7] = counts[7] + 1
+      (base.run_layout_scan)(inp)
+    },
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
+      counts[8] = counts[8] + 1
+      (base.run_compile)(inp)
+    },
+  }
+}
+
+///|
 test "wasm_parallel_pipeline_adversarial_parity" {
   let ser = wasm_par_hooks_serial()
-  let par4 = wasm_test_make_sim_par_hooks(4)
+  let par4_counts : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let ws4_counts : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let par4 = wasm_test_wrap_counting_hooks(wasm_test_make_sim_par_hooks(4), par4_counts)
   let par3 = wasm_test_make_sim_par_hooks(3)
-  let ws4 = wasm_test_make_worksteal_par_hooks(4)
+  let ws4 = wasm_test_wrap_counting_hooks(wasm_test_make_worksteal_par_hooks(4), ws4_counts)
   let noop = fn(_s : String) -> Unit { () }
 
   // 1. Multi-unit disambiguation: Phase A duplicate-local conflict, Phase B cross-unit ref conflict,
@@ -27970,54 +28016,81 @@ test "wasm_parallel_pipeline_adversarial_parity" {
   let pb_ws4 = emit_wasm_from_ssa_units_prof_flags_checked_par([u_pb0, u_pb1], true, 0, 0, noop, ws4)
   assert_true(pb_ser == pb_par4 && pb_ser == pb_ws4, "Phase B cross-unit ref conflict parity failed")
 
-  // 2. Multi-round dedup (`run_dedup_dirty` Bloom + 1x final `dedup_datas` rewrite) +
-  //    `run_outline` + `run_direct_calls` (aliased drop_slots + address-only drop_slots) +
-  //    `run_layout_scan` (`# pion_wasm_import`, pure-data filtering, interleaved outlined overrides).
+  // 2. Full-pipeline adversarial module exercising EVERY parallel hook above its threshold:
+  //    - >= 66 non-singleton pairs differing only in calling `$leaf_a` vs `$leaf_b` -> Round-1 `run_dedup_dirty` (>= 64) + `run_fp` + final 1x `dedup_datas` rewrite
+  //    - 10 distinct nested-loop functions (>= 8 -> `run_outline`), incl. `ol_0` with 2 outlineable depth-2 loops (`ecnt >= 2`),
+  //      pre-existing `$__pion_ol_0` (seq skip) & `$__pion_ol___tmp_0` (collision-free `tmp_prefix`)
+  //    - aliased `$pion_drop_slots_b` direct call + address-only `$pion_drop_slots_c` -> `run_direct_calls`
+  //    - `# pion_wasm_import`, pure-data `$g_str0` in normal/ext-call/ind-call args, interleaved outlined overrides -> `run_layout_scan` + `run_compile`
   let sb = StringBuilder()
   sb.write_string("# pion_wasm_import $ext_custom \"env\" \"ext_custom\" (l) -> l\n")
   sb.write_string("data $g_str0 = align 8 { l 1, l 2, l 3, l 4 }\n")
-  sb.write_string("data $g_tbl = align 8 { l $mid_b, l $leaf_b, l $pion_drop_slots_c, l $g_str0 }\n")
-  // Round-0 duplicates -> Round-1 duplicates (mid_a/mid_b call leaf_a/leaf_b)
-  sb.write_string("function l $leaf_a(l %x) {\n@start\n  %r =l add %x, 99\n  ret %r\n}\n")
-  sb.write_string("function l $leaf_b(l %x) {\n@start\n  %r =l add %x, 99\n  ret %r\n}\n")
-  sb.write_string("function l $mid_a(l %x) {\n@start\n  %a =l call $leaf_a(l %x)\n  %r =l add %a, 3\n  ret %r\n}\n")
-  sb.write_string("function l $mid_b(l %x) {\n@start\n  %a =l call $leaf_b(l %x)\n  %r =l add %a, 3\n  ret %r\n}\n")
-  // Drop-slot candidates: a & b dedup into a, and $caller calls $pion_drop_slots_b (alias!);
-  // c is only address-taken in $g_tbl -> folds into slot_drop_masks.
-  sb.write_string("function $pion_drop_slots_a(l %p) {\n@start\n  %v0 =l loadl %p\n  call $pion_rc_dec(l %v0)\n  ret\n}\n")
-  sb.write_string("function $pion_drop_slots_b(l %p) {\n@start\n  %v0 =l loadl %p\n  call $pion_rc_dec(l %v0)\n  ret\n}\n")
+  sb.write_string("data $g_tbl = align 8 { l $pair_0_b, l $leaf_b, l $pion_drop_slots_c, l $g_str0 }\n")
+  // Pre-existing reserved names to test `ol_seq` skip and collision-free `tmp_prefix`.
+  sb.write_string("export function l $__pion_ol_0(l %x) {\n@start\n  %r =l add %x, 5\n  ret %r\n}\n")
+  sb.write_string("export function l $__pion_ol___tmp_0(l %x) {\n@start\n  %r =l add %x, 6\n  ret %r\n}\n")
+  // Round-0 duplicates with distinct temp names so Pass 2b raw-dedup keeps both and
+  // `wasm_dedup_module` Round 0 dedups `$leaf_b -> $leaf_a`, driving Round-1 `run_dedup_dirty` (>= 64).
+  sb.write_string("function l $leaf_a(l %x) {\n@start\n  %ra =l add %x, 99\n  ret %ra\n}\n")
+  sb.write_string("function l $leaf_b(l %x) {\n@start\n  %rb =l add %x, 99\n  ret %rb\n}\n")
+  // Drop-slot candidates: a & b dedup in Round 0 (distinct temp names), `$w_call` calls `$pion_drop_slots_b` (alias);
+  // c is only address-taken in `$g_tbl` -> folds into `slot_drop_masks`.
+  sb.write_string("function $pion_drop_slots_a(l %p) {\n@start\n  %va =l loadl %p\n  call $pion_rc_dec(l %va)\n  ret\n}\n")
+  sb.write_string("function $pion_drop_slots_b(l %p) {\n@start\n  %vb =l loadl %p\n  call $pion_rc_dec(l %vb)\n  ret\n}\n")
   sb.write_string("function $pion_drop_slots_c(l %p) {\n@start\n  %q =l add %p, 8\n  %v1 =l loadl %q\n  call $pion_rc_dec(l %v1)\n  ret\n}\n")
-  let mut i = 0
-  while i < 72 {
-    if i == 15 || i == 45 {
-      // Interleaved nested-loop functions (outlined_overrides + extra_funcs)
-      sb.write_string(
-        "function l $ol_" + i.to_string() + "(l %n) {\n@start\n  %s =l alloc8 8\n  %c =l alloc8 8\n  %j =l alloc8 8\n  storel " + i.to_string() + ", %s\n  storel 0, %c\n  jmp @outer\n@outer\n  %oi =l loadl %c\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner_init, @done\n@inner_init\n  storel 0, %j\n  jmp @inner\n@inner\n  %a =l loadl %s\n  %jv =l loadl %j\n  %b =l mul %a, %n\n  %d =l add %b, %jv\n  %e =l add %d, 1\n  storel %e, %s\n  %jn =l add %jv, 1\n  storel %jn, %j\n  %ic =w csltl %jn, %n\n  jnz %ic, @inner, @outer_latch\n@outer_latch\n  %on =l add %oi, 1\n  storel %on, %c\n  jmp @outer\n@done\n  %res =l loadl %s\n  ret %res\n}\n",
-      )
-    } else if i == 30 {
-      // Direct call via aliased drop_slots_b + custom import + data ref
-      sb.write_string(
-        "function l $w_" + i.to_string() + "(l %x) {\n@start\n  call $pion_drop_slots_b(l %x)\n  %c =l call $ext_custom(l %x)\n  %g =l loadl $g_str0\n  %r =l add %c, %g\n  ret %r\n}\n",
-      )
-    } else {
-      sb.write_string(
-        "function l $w_" + i.to_string() + "(l %x) {\n@start\n  %m =l call $mid_b(l %x)\n  %g =l loadl $g_str0\n  %a =l add %m, " + i.to_string() + "\n  %r =l add %a, %g\n  ret %r\n}\n",
-      )
-    }
-    i = i + 1
+  // 10 distinct nested-loop functions (`ol_0` has TWO separate depth-2 loops -> `ecnt >= 2`)
+  sb.write_string(
+    "function l $ol_0(l %n) {\n@start\n  %s =l alloc8 8\n  %c =l alloc8 8\n  %j =l alloc8 8\n  storel 100, %s\n  storel 0, %c\n  jmp @outer1\n@outer1\n  %oi =l loadl %c\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner1_init, @mid\n@inner1_init\n  storel 0, %j\n  jmp @inner1\n@inner1\n  %a =l loadl %s\n  %jv =l loadl %j\n  %b =l mul %a, %n\n  %d =l add %b, %jv\n  %e =l add %d, 1\n  storel %e, %s\n  %jn =l add %jv, 1\n  storel %jn, %j\n  %ic =w csltl %jn, %n\n  jnz %ic, @inner1, @outer1_latch\n@outer1_latch\n  %on =l add %oi, 1\n  storel %on, %c\n  jmp @outer1\n@mid\n  storel 0, %c\n  jmp @outer2\n@outer2\n  %oi2 =l loadl %c\n  %oc2 =w csltl %oi2, %n\n  jnz %oc2, @inner2_init, @done\n@inner2_init\n  storel 0, %j\n  jmp @inner2\n@inner2\n  %a2 =l loadl %s\n  %jv2 =l loadl %j\n  %b2 =l mul %a2, %n\n  %d2 =l add %b2, %jv2\n  %e2 =l add %d2, 2\n  storel %e2, %s\n  %jn2 =l add %jv2, 1\n  storel %jn2, %j\n  %ic2 =w csltl %jn2, %n\n  jnz %ic2, @inner2, @outer2_latch\n@outer2_latch\n  %on2 =l add %oi2, 1\n  storel %on2, %c\n  jmp @outer2\n@done\n  %t0 =l call $__pion_ol___tmp_0(l %n)\n  %res0 =l loadl %s\n  %res =l add %res0, %t0\n  ret %res\n}\n",
+  )
+  let mut oi = 1
+  while oi < 10 {
+    sb.write_string(
+      "function l $ol_" + oi.to_string() + "(l %n) {\n@start\n  %s =l alloc8 8\n  %c =l alloc8 8\n  %j =l alloc8 8\n  storel " + (100 + oi).to_string() + ", %s\n  storel 0, %c\n  jmp @outer\n@outer\n  %oi =l loadl %c\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner_init, @done\n@inner_init\n  storel 0, %j\n  jmp @inner\n@inner\n  %a =l loadl %s\n  %jv =l loadl %j\n  %b =l mul %a, %n\n  %d =l add %b, %jv\n  %e =l add %d, " + oi.to_string() + "\n  storel %e, %s\n  %jn =l add %jv, 1\n  storel %jn, %j\n  %ic =w csltl %jn, %n\n  jnz %ic, @inner, @outer_latch\n@outer_latch\n  %on =l add %oi, 1\n  storel %on, %c\n  jmp @outer\n@done\n  %res =l loadl %s\n  ret %res\n}\n",
+    )
+    oi = oi + 1
   }
-  sb.write_string("export function w $main() {\n@start\n  %s0 =l loadl $g_tbl\n")
-  i = 0
-  while i < 72 {
-    let tgt = if i == 15 || i == 45 { "$ol_" + i.to_string() } else { "$w_" + i.to_string() }
-    sb.write_string("  %v" + i.to_string() + " =l call " + tgt + "(l 2)\n")
-    sb.write_string("  %s" + (i + 1).to_string() + " =l add %s" + i.to_string() + ", %v" + i.to_string() + "\n")
-    i = i + 1
+  // 66 identical-shape pairs differing only in calling `$leaf_a` vs `$leaf_b`
+  let mut pi = 0
+  while pi < 66 {
+    let k = (pi + 10).to_string()
+    sb.write_string(
+      "function l $pair_" + pi.to_string() + "_a(l %x) {\n@start\n  %m =l call $leaf_a(l %x)\n  %g =l loadl $g_str0\n  %a =l add %m, " + k + "\n  %r =l add %a, %g\n  ret %r\n}\n",
+    )
+    sb.write_string(
+      "function l $pair_" + pi.to_string() + "_b(l %x) {\n@start\n  %m =l call $leaf_b(l %x)\n  %g =l loadl $g_str0\n  %a =l add %m, " + k + "\n  %r =l add %a, %g\n  ret %r\n}\n",
+    )
+    pi = pi + 1
   }
-  sb.write_string("  %w =w copy %s72\n  ret %w\n}\n")
+  // Direct call via aliased `$pion_drop_slots_b`, external call + indirect call passing pure-data `$g_str0`
+  sb.write_string(
+    "function l $w_call(l %x, l %fp) {\n@start\n  call $pion_drop_slots_b(l %x)\n  %c =l call $ext_custom(l $g_str0)\n  %ic =l call %fp(l $g_str0)\n  %r =l add %c, %ic\n  ret %r\n}\n",
+  )
+  sb.write_string("export function w $main() {\n@start\n  %s0 =l loadl $g_tbl\n  %wc =l call $w_call(l %s0, l $__pion_ol_0)\n  %acc0 =l add %s0, %wc\n")
+  let mut acc_i = 0
+  oi = 0
+  while oi < 10 {
+    sb.write_string("  %vo" + oi.to_string() + " =l call $ol_" + oi.to_string() + "(l 2)\n")
+    sb.write_string("  %acc" + (acc_i + 1).to_string() + " =l add %acc" + acc_i.to_string() + ", %vo" + oi.to_string() + "\n")
+    acc_i = acc_i + 1
+    oi = oi + 1
+  }
+  pi = 0
+  while pi < 66 {
+    sb.write_string("  %va" + pi.to_string() + " =l call $pair_" + pi.to_string() + "_a(l 1)\n")
+    sb.write_string("  %vb" + pi.to_string() + " =l call $pair_" + pi.to_string() + "_b(l 2)\n")
+    sb.write_string("  %vp" + pi.to_string() + " =l add %va" + pi.to_string() + ", %vb" + pi.to_string() + "\n")
+    sb.write_string("  %acc" + (acc_i + 1).to_string() + " =l add %acc" + acc_i.to_string() + ", %vp" + pi.to_string() + "\n")
+    acc_i = acc_i + 1
+    pi = pi + 1
+  }
+  sb.write_string("  %w =w copy %acc" + acc_i.to_string() + "\n  ret %w\n}\n")
   let adv_ssa = sb.to_string()
 
   let adv_ser = emit_wasm_from_ssa_units_prof_flags_checked_par([adv_ssa], true, 0, 0, noop, ser)
+  match adv_ser {
+    Ok(bs) => assert_true(bs.length() > 64, "adv_ser wasm unexpectedly small")
+    Err(e) => assert_true(false, "adv_ser emit failed: " + e)
+  }
   let adv_par4 = emit_wasm_from_ssa_units_prof_flags_checked_par([adv_ssa], true, 0, 0, noop, par4)
   let adv_par3 = emit_wasm_from_ssa_units_prof_flags_checked_par([adv_ssa], true, 0, 0, noop, par3)
   let adv_ws4 = emit_wasm_from_ssa_units_prof_flags_checked_par([adv_ssa], true, 0, 0, noop, ws4)
@@ -28025,9 +28098,42 @@ test "wasm_parallel_pipeline_adversarial_parity" {
   assert_true(adv_ser == adv_par3, "adversarial par3 parity failed")
   assert_true(adv_ser == adv_ws4, "adversarial ws4 parity failed")
 
+  // Verify EVERY parallel hook actually fired (`>= 1`) on both `par4` and `ws4`!
+  let mut hi = 0
+  while hi < 9 {
+    assert_true(
+      par4_counts[hi] >= 1,
+      "par4 hook #" + hi.to_string() + " never fired (count=" + par4_counts[hi].to_string() + ")",
+    )
+    assert_true(
+      ws4_counts[hi] >= 1,
+      "ws4 hook #" + hi.to_string() + " never fired (count=" + ws4_counts[hi].to_string() + ")",
+    )
+    hi = hi + 1
+  }
+
+  // Partial-chunk missing-worker fallback for `run_outline` must still match serial byte-for-byte.
+  let partial_ol_hooks = WasmParHooks::{
+    parallel: true,
+    run_p1_index: par4.run_p1_index,
+    run_disambig_b: par4.run_disambig_b,
+    run_dedup_dirty: par4.run_dedup_dirty,
+    run_r0: par4.run_r0,
+    run_fp: par4.run_fp,
+    run_outline: fn(inp : WasmOutlineInput) -> Array[WasmOutlineChunk] {
+      // Drop worker 1's half of candidates to exercise main-thread fallback on missing `ci`.
+      [wasm_outline_stride(inp, 0, 2)]
+    },
+    run_direct_calls: par4.run_direct_calls,
+    run_layout_scan: par4.run_layout_scan,
+    run_compile: par4.run_compile,
+  }
+  let adv_partial_ol = emit_wasm_from_ssa_units_prof_flags_checked_par([adv_ssa], true, 0, 0, noop, partial_ol_hooks)
+  assert_true(adv_ser == adv_partial_ol, "partial-chunk run_outline fallback parity failed")
+
   // 3. Conflicting external ABI across chunks in `run_layout_scan` + bad `# pion_wasm_extern $pion_rt_trim`
   let csb = StringBuilder()
-  i = 0
+  let mut i = 0
   while i < 72 {
     if i == 10 {
       csb.write_string("export function l $cf_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $ext_abi_x(l %x)\n  ret %r\n}\n")
