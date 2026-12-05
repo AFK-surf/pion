@@ -9458,6 +9458,12 @@ fn wasm_build_fflush_body() -> Array[Int] {
 }
 
 ///|
+/// Pure-Wasm `pion_rt_trim() -> void`: no-op (Wasm32 has no native slab pages to release).
+fn wasm_build_rt_trim_body() -> Array[Int] {
+  [0x00, 0x0B]
+}
+
+///|
 /// Pure-Wasm `pion_ptr_alloc(bytes: i64) -> i64`: zero-filled raw heap allocation.
 fn wasm_build_ptr_alloc_body(raw_alloc_idx : Int) -> Array[Int] {
   // 2 i32 locals: 1=sz, 2=p
@@ -18456,6 +18462,7 @@ struct WasmBuiltinUses {
   mut rc_immortalize : Bool
   mut cur_tid : Bool
   mut fflush : Bool
+  mut rt_trim : Bool
   mut math_round : Bool
   mut math_roundf : Bool
   mut w2_raw_alloc : Bool
@@ -18698,6 +18705,33 @@ fn wasm_parse_custom_imports(units : Array[String], errs : Array[String]) -> Map
 }
 
 ///|
+fn wasm_has_bad_rt_trim_extern(units : Array[String]) -> Bool {
+  let mut ui = 0
+  while ui < units.length() {
+    let ssa = units[ui]
+    let n = ssa.length()
+    let mut pos = 0
+    while pos < n {
+      let mut eol = pos
+      while eol < n && ssa.code_unit_at(eol) != 10 {
+        eol = eol + 1
+      }
+      let next_pos = if eol < n { eol + 1 } else { n }
+      let la = wasm_skip_ws_range(ssa, pos, eol)
+      let lb = wasm_rtrim_ws_range(ssa, la, eol)
+      if wasm_starts_with_at(ssa, la, lb, "# pion_wasm_extern $pion_rt_trim ") {
+        if slice_str(ssa, la, lb) != "# pion_wasm_extern $pion_rt_trim () -> v" {
+          return true
+        }
+      }
+      pos = next_pos
+    }
+    ui = ui + 1
+  }
+  false
+}
+
+///|
 fn wasm_record_ext_call_sym(
   sym : String,
   arg_tys : Array[Int],
@@ -18817,6 +18851,14 @@ fn wasm_record_ext_call_sym(
     u.cur_tid = true
   } else if sym == "fflush" {
     u.fflush = true
+  } else if sym == "pion_rt_trim" {
+    if arg_tys.length() != 0 || dst_ty != WASM_TY_VOID {
+      if u.err.length() == 0 {
+        u.err = "invalid call signature for pion_rt_trim: expected () -> ()"
+      }
+    } else {
+      u.rt_trim = true
+    }
   } else if sym == "pion_str_eq" {
     u.str_eq = true
   } else if sym == "pion_int_to_str" {
@@ -19577,6 +19619,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     rc_immortalize: false,
     cur_tid: false,
     fflush: false,
+    rt_trim: false,
     math_round: false,
     math_roundf: false,
     w2_raw_alloc: false,
@@ -19738,6 +19781,8 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
                 u.math_roundf = true
               } else if sym == "fflush" {
                 u.fflush = true
+              } else if sym == "pion_rt_trim" {
+                u.rt_trim = true
               } else if sym == "pion_cur_tid" {
                 u.cur_tid = true
               } else if sym == "pion_rc_freeze" {
@@ -19985,6 +20030,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let uses_rc_immortalize = u.rc_immortalize
   let uses_cur_tid = u.cur_tid
   let uses_fflush = u.fflush
+  let uses_rt_trim = u.rt_trim
   let uses_math_round = u.math_round
   let uses_math_roundf = u.math_roundf
   let uses_w2_raw_alloc = u.w2_raw_alloc
@@ -19995,6 +20041,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let uses_trap_panic = u.trap_panic
   let mut uses_trap_panic_oob = u.trap_panic_oob
   let uses_trap_debug_assert = u.trap_debug_assert
+  if uses_rt_trim && u.err.length() == 0 && wasm_has_bad_rt_trim_extern(safe_units) {
+    u.err = "invalid extern signature for pion_rt_trim: expected () -> ()"
+  }
   if u.err.length() > 0 {
     return Err(u.err)
   }
@@ -20990,6 +21039,13 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64], WASM_TY_I32))
     def_func_names.push("fflush")
   }
+  if uses_rt_trim {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_rt_trim", idx)
+    ctx.internal_ret_tys.set("pion_rt_trim", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
+    def_func_names.push("pion_rt_trim")
+  }
   if uses_math_round {
     let idx = num_imports + internal_sig_idxs.length()
     ctx.internal_map.set("round", idx)
@@ -21797,6 +21853,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   }
   if uses_fflush {
     code_bodies.push(wasm_build_fflush_body())
+  }
+  if uses_rt_trim {
+    code_bodies.push(wasm_build_rt_trim_body())
   }
   if uses_math_round {
     code_bodies.push(wasm_build_round_body(false))

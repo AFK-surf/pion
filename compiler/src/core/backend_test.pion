@@ -26396,12 +26396,14 @@ test "wasm_plugin_p1_zero_imports_and_math" {
   #|let INIT_ARR : Array[Int] = [1, 2, 3, 4]
   #|
   #|extern "C" fn c_fflush(p : Ptr) -> Int = "fflush"
+  #|extern "C" fn c_rt_trim() -> Unit = "pion_rt_trim"
   #|extern "C" fn c_fabs(x : Double) -> Double = "fabs"
   #|
   #|pub extern "C" fn p1_run(x : Double, y : Float) -> Int = "p1_run" {
   #|  let m = math_abs(x) + math_floor(x) + math_ceil(x) + math_trunc(x) + math_sqrt(4.0) + math_round(x)
   #|  let mf = y.abs() + y.floor() + y.ceil() + y.trunc() + y.sqrt() + y.round()
   #|  let fp = c_fn_ptr(c_fabs)
+  #|  let tfp = c_fn_ptr(c_rt_trim)
   #|  let mut list : Node = Node::Nil
   #|  let mut i = 0
   #|  while i < 80 {
@@ -26414,7 +26416,8 @@ test "wasm_plugin_p1_zero_imports_and_math" {
   #|  let v = ptr_read_i64(p, 0L)
   #|  ptr_free(p)
   #|  let b = Boxed::{ a: v, b: big.length().to_int64() }
-  #|  let f = fn(k : Int) -> Int { k + b.a.to_int() + INIT_ARR.length() + (if fp != ptr_null() { 1 } else { 0 }) }
+  #|  let f = fn(k : Int) -> Int { k + b.a.to_int() + INIT_ARR.length() + (if fp != ptr_null() && tfp != ptr_null() { 1 } else { 0 }) }
+  #|  c_rt_trim()
   #|  let _ = c_fflush(ptr_null())
   #|  f(m.to_int() + mf.to_int())
   #|}
@@ -26452,11 +26455,13 @@ test "wasm_plugin_p1_zero_imports_and_math" {
   assert_true(has_alloc, "profiled wasm must still import pion_alloc/pion_alloc_uninit")
   assert_true(has_rc_dec, "profiled wasm must still import pion_rc_dec")
 
-  // User-defined extern "C" symbols named "fabs" / "round" must take precedence over native lowering.
+  // User-defined extern "C" symbols named "fabs" / "round" / "pion_rt_trim" must take precedence over native lowering.
   let shadow_src =
   #|pub extern "C" fn my_fabs(x : Double) -> Double = "fabs" { x + 100.0 }
   #|pub extern "C" fn my_round(x : Double) -> Double = "round" { x + 200.0 }
+  #|pub extern "C" fn my_rt_trim() -> Unit = "pion_rt_trim" { () }
   #|pub extern "C" fn call_shadows(x : Double) -> Double = "call_shadows" {
+  #|  my_rt_trim()
   #|  my_fabs(x) + my_round(x)
   #|}
   let sprep = match cli_prepare_qbe_units("p1sh", ["p1sh.pion"], [shadow_src]) {
@@ -26469,6 +26474,53 @@ test "wasm_plugin_p1_zero_imports_and_math" {
   let sssa = emit_qbe_unit_entry_target(sprep, 0, true, "wasm32", "main", false)
   let swbytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(sssa, 0))
   assert_eq(test_aa1_extract_import_names(swbytes).length(), 0)
+
+  // Explicit #wasm_import("env", "pion_rt_trim") must override the pure-Wasm no-op.
+  let imp_trim_src =
+  #|#wasm_import("env", "pion_rt_trim")
+  #|extern "C" fn host_trim() -> Unit = "pion_rt_trim"
+  #|pub extern "C" fn run_host_trim() -> Int = "run_host_trim" {
+  #|  host_trim()
+  #|  7
+  #|}
+  let iprep = match cli_prepare_qbe_units("p1it", ["p1it.pion"], [imp_trim_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return ()
+    }
+  }
+  let issa = emit_qbe_unit_entry_target(iprep, 0, true, "wasm32", "main", false)
+  let iwbytes = emit_wasm_from_ssa(cleanup_wasm32_rc_ssa_opts(issa, 0))
+  let it_imps = test_aa1_extract_import_names(iwbytes)
+  assert_eq(it_imps.length(), 1)
+  assert_eq(it_imps[0], "pion_rt_trim")
+
+  // Mismatched extern "C" signatures for pion_rt_trim must fail cleanly at Wasm emit time
+  // across direct call (wrong return type or wrong arg count) and address-taken-only (c_fn_ptr).
+  let bad_trim_cases : Array[String] = [
+    "extern \"C\" fn bad_trim(x : Int) -> Int = \"pion_rt_trim\"\npub extern \"C\" fn run_bad_trim() -> Int = \"run_bad_trim\" { bad_trim(1) }",
+    "extern \"C\" fn bad_trim_ret() -> Int = \"pion_rt_trim\"\npub extern \"C\" fn run_bad_trim_ret() -> Int = \"run_bad_trim_ret\" { bad_trim_ret() }",
+    "extern \"C\" fn bad_trim_arg(x : Int) -> Unit = \"pion_rt_trim\"\npub extern \"C\" fn run_bad_trim_arg() -> Int = \"run_bad_trim_arg\" { bad_trim_arg(1); 0 }",
+    "extern \"C\" fn bad_trim_fp(x : Int) -> Int = \"pion_rt_trim\"\npub extern \"C\" fn run_bad_trim_fp() -> Ptr = \"run_bad_trim_fp\" { c_fn_ptr(bad_trim_fp) }",
+    "extern \"C\" fn bad_trim_fp_ret() -> Int = \"pion_rt_trim\"\npub extern \"C\" fn run_bad_trim_fp_ret() -> Ptr = \"run_bad_trim_fp_ret\" { c_fn_ptr(bad_trim_fp_ret) }",
+  ]
+  let mut bci = 0
+  while bci < bad_trim_cases.length() {
+    let bprep = match cli_prepare_qbe_units("p1bt_" + bci.to_string(), ["p1bt.pion"], [bad_trim_cases[bci]]) {
+      Ok(p) => p
+      Err(e) => {
+        assert_true(false, e)
+        return ()
+      }
+    }
+    let bssa = emit_qbe_unit_entry_target(bprep, 0, true, "wasm32", "main", false)
+    match emit_wasm_from_ssa_units_prof_flags_checked([cleanup_wasm32_rc_ssa_opts(bssa, 0)], false, 0, 0, fn(_s : String) -> Unit { () }) {
+      Ok(_) => assert_true(false, "mismatched pion_rt_trim signature case " + bci.to_string() + " should fail wasm emit")
+      Err(msg) => assert_true(msg.contains("pion_rt_trim"), "case " + bci.to_string() + " unexpected err: " + msg)
+    }
+    bci = bci + 1
+  }
 }
 
 ///|
