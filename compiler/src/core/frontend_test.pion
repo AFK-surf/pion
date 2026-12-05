@@ -19212,3 +19212,53 @@ test "types: E_DUP_DEF rejects duplicate params, type params, fields, variants, 
   let r_ok = check_source_files_full("dup_wild_ok", ["t.pion"], [ok_src])
   assert_true(r_ok.diagnostics.length() == 0, check_result_to_json(r_ok.diagnostics))
 }
+
+///|
+test "p1_2: qualify_imported_ty, subst_ty, and subst_ty_mask_unbound track changed without Ty physical_equal" {
+  // 1. qualify_imported_ty_mut: unchanged vs changed across composites & array prefix copy-on-write
+  let t_already = TTuple([
+    TStruct("dep::Box", [TInt, TOption(TEnum("dep::Kind", []))]),
+    TFn([TArray(TDynTrait("dep::Show"))], TResult(TMap(TString, TChannel(TMutex(TInt))), TFixedArray(TImmArray(TByte)))),
+  ])
+  let mut c0 = false
+  let q0 = qualify_imported_ty_mut("dep", t_already, mut c0)
+  assert_true(!c0, "already qualified tree must report changed=false")
+  assert_eq(ty_to_string(q0), ty_to_string(t_already))
+
+  let t_unqual = TTuple([TInt, TStruct("Box", [TEnum("Kind", [TDynTrait("Show")])])])
+  let mut c1 = false
+  let q1 = qualify_imported_ty_mut("dep", t_unqual, mut c1)
+  assert_true(c1, "unqualified nested types must report changed=true")
+  assert_eq(ty_to_string(q1), "(Int, dep::Box[dep::Kind[dyn dep::Show]])")
+
+  // 2. subst_ty_mut: unchanged, identity T -> TParam("T"), and partial array replacement
+  let t_gen = TFn([TInt, TParam("T"), TTuple([TParam("U"), TString])], TResult(TArray(TParam("T")), TOption(TParam("V"))))
+  let m_miss : Map[String, Ty] = Map([("Z", TBool)])
+  let mut cs0 = false
+  let s0 = subst_ty_mut(t_gen, m_miss, mut cs0)
+  assert_true(!cs0, "non-matching subst must report changed=false")
+  assert_eq(ty_to_string(s0), ty_to_string(t_gen))
+
+  let m_id : Map[String, Ty] = Map([("T", TParam("T")), ("U", TParam("U"))])
+  let mut cs_id = false
+  let s_id = subst_ty_mut(t_gen, m_id, mut cs_id)
+  assert_true(!cs_id, "identity T->T subst must report changed=false")
+  assert_eq(ty_to_string(s_id), ty_to_string(t_gen))
+
+  let m_hit : Map[String, Ty] = Map([("T", TInt64), ("V", TFloat)])
+  let mut cs1 = false
+  let s1 = subst_ty_mut(t_gen, m_hit, mut cs1)
+  assert_true(cs1, "matching subst must report changed=true")
+  assert_eq(ty_to_string(s1), "(Int, Int64, (U, String)) -> Result[Array[Int64], Option[Float]]")
+
+  // 3. subst_ty_mask_unbound_mut: masks declared unbound params to TError, leaves outer params untouched
+  let mut cm0 = false
+  let m0 = subst_ty_mask_unbound_mut(t_gen, ["W"], m_miss, mut cm0)
+  assert_true(!cm0, "non-matching mask must report changed=false")
+  assert_eq(ty_to_string(m0), ty_to_string(t_gen))
+
+  let mut cm1 = false
+  let m1 = subst_ty_mask_unbound_mut(t_gen, ["T", "U"], Map([("T", TBool)]), mut cm1)
+  assert_true(cm1, "masking unbound U and substituting T must report changed=true")
+  assert_eq(ty_to_string(m1), "(Int, Bool, (<error>, String)) -> Result[Array[Bool], Option[V]]")
+}
