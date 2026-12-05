@@ -6995,6 +6995,92 @@ static void test_st_slab_parent_first_reuse(void) {
     printf("  [PASS] test_st_slab_parent_first_reuse\n");
 }
 
+static void lazy_bump_exit_worker(void *arg) {
+    void *ch = arg;
+    static const uint32_t cls_payloads[16] = {
+        8, 16, 24, 32, 40, 56, 72, 88, 104, 136, 168, 232, 296, 360, 488, 1000
+    };
+    void *arr = pion_arr_new(64, 1);
+    for (int i = 0; i < 64; i++) {
+        uint32_t p = cls_payloads[i & 15];
+        uint32_t *obj = (uint32_t *)pion_alloc_uninit(p, PION_TAG_STRUCT, NULL);
+        *obj = 0x51a80000u | (uint32_t)i;
+        pion_arr_push_owned(arr, (int64_t)(uintptr_t)obj);
+    }
+    pion_chan_send(ch, (int64_t)(uintptr_t)arr);
+    pion_rc_dec(arr);
+}
+
+static void test_slab_lazy_bump_trim(void) {
+    static const uint32_t cls_payloads[16] = {
+        8, 16, 24, 32, 40, 56, 72, 88, 104, 136, 168, 232, 296, 360, 488, 1000
+    };
+    /* 1. Sparse 1-slot alloc across all 16 classes + free + coalesced trim + re-alloc */
+    pion_rt_trim();
+    for (int round = 0; round < 4; round++) {
+        void *objs[16];
+        for (int c = 0; c < 16; c++) {
+            uint32_t *p = (uint32_t *)pion_alloc_uninit(cls_payloads[c], PION_TAG_STRUCT, NULL);
+            *p = (uint32_t)(0x1000 + round * 32 + c);
+            objs[c] = p;
+        }
+        for (int c = 0; c < 16; c++) {
+            assert(*(uint32_t *)objs[c] == (uint32_t)(0x1000 + round * 32 + c));
+            pion_rc_dec(objs[c]);
+        }
+        pion_rt_trim();
+    }
+
+    /* 2. Retained bump page with page->head == NULL: repeated pion_rt_trim() must
+     *    NEVER double-count bump_rem into page->free_seen or prematurely unmap live slots. */
+    void *pinned[16];
+    for (int c = 0; c < 16; c++) {
+        uint32_t *p = (uint32_t *)pion_alloc_uninit(cls_payloads[c], PION_TAG_STRUCT, NULL);
+        *p = (uint32_t)(0x2000 + c);
+        pinned[c] = p;
+    }
+    for (int t = 0; t < 8; t++) {
+        pion_rt_trim();
+        for (int c = 0; c < 16; c++) {
+            assert(*(uint32_t *)pinned[c] == (uint32_t)(0x2000 + c));
+        }
+    }
+    /* Allocate further slots from the retained bump tails, then release everything. */
+    void *extra[16];
+    for (int c = 0; c < 16; c++) {
+        uint32_t *p = (uint32_t *)pion_alloc_uninit(cls_payloads[c], PION_TAG_STRUCT, NULL);
+        *p = (uint32_t)(0x3000 + c);
+        extra[c] = p;
+    }
+    for (int c = 0; c < 16; c++) {
+        assert(*(uint32_t *)pinned[c] == (uint32_t)(0x2000 + c));
+        assert(*(uint32_t *)extra[c] == (uint32_t)(0x3000 + c));
+        pion_rc_dec(pinned[c]);
+        pion_rc_dec(extra[c]);
+    }
+    pion_rt_trim();
+
+    /* 3. Exiting workers leaving live objects pinned on fresh bump pages -> main frees + trims */
+    void *ch = pion_chan_new(1, 1);
+    for (int r = 0; r < 16; r++) {
+        void *sc = pion_scope_begin();
+        pion_scope_spawn(sc, lazy_bump_exit_worker, ch);
+        pion_scope_end(sc);
+        int64_t raw = 0;
+        assert(pion_chan_recv(ch, &raw) == 1);
+        void *arr = (void *)(uintptr_t)raw;
+        assert(pion_arr_len(arr) == 64);
+        for (int i = 0; i < 64; i++) {
+            uint32_t *obj = (uint32_t *)(uintptr_t)pion_arr_get(arr, i);
+            assert(*obj == (0x51a80000u | (uint32_t)i));
+        }
+        pion_rc_dec(arr);
+        pion_rt_trim();
+    }
+    pion_rc_dec(ch);
+    printf("[PASS] slab_lazy_bump_trim (sparse coalesced trim, repeated retained trim, worker exit tail handoff)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -7080,6 +7166,7 @@ int main(int argc, char **argv) {
     test_mt_deep_freeze_and_tls_hotpaths();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
+    test_slab_lazy_bump_trim();
 
     if (run_bench) {
         run_slab_bench();
