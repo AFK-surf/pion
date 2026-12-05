@@ -75,7 +75,19 @@ for pid in $PIDS; do
     wait "$pid"
 done
 
-"$CC" -O2 $OBJS -o "$OUT_BIN"
+QBE_LINK_FLAGS=""
+case "$OS" in
+    *MINGW*|*MSYS*|*CYGWIN*|*_NT-*)
+        # Windows defaults the main thread to a 1-2 MiB stack (Linux/macOS: 8 MiB);
+        # QBE's recursive CFG/SSA/GCM passes on large functions need 16 MiB.
+        case "$CC" in
+            *clang-cl*|*cl.exe|*cl) QBE_LINK_FLAGS="-Wl,/STACK:16777216" ;;
+            *)                      QBE_LINK_FLAGS="-Wl,--stack,16777216" ;;
+        esac
+        ;;
+esac
+
+"$CC" -O2 $OBJS $QBE_LINK_FLAGS -o "$OUT_BIN"
 
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
 SIZE="$(wc -c < "$OUT_BIN" | tr -d ' ')"

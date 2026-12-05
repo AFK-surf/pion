@@ -48,7 +48,7 @@ strip_cr() {
 }
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'chmod -R u+rwx "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 OBJ="$PION_CACHE_DIR/obj"
 
@@ -623,6 +623,100 @@ open(p, "wb").write(b)
 PY
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_flip" "$WS_DIR/app"
 [ "$("$TMP_DIR/ws_app4_flip" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after same-size bit-flipped chunk failed"
+# Verify the rewritten `objs-v2` manifest SHA matches the actual disk `.o` SHA
+# (no stale in-process sha_memo written back) AND the immediate next rebuild is
+# a 100% warm HIT (zero QBE invocations).
+python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+import hashlib, os, sys
+sys.path.insert(0, sys.argv[3])
+from objs_helper import parse_objs_v2
+obj, man = sys.argv[1], sys.argv[2]
+_, entries = parse_objs_v2(os.path.join(obj, man), expect_unit_key=man[:-5])
+for k, sz, sha in entries:
+    p = os.path.join(obj, k + ".o")
+    data = open(p, "rb").read()
+    assert len(data) == sz, f"manifest size mismatch for {k}: {len(data)} != {sz}"
+    got_sha = hashlib.sha256(data).hexdigest()
+    assert got_sha == sha, f"manifest sha mismatch for {k}: {got_sha} != {sha}"
+PY
+rm -f "$WS_CAS4/bin"/*
+WARM_AFTER_FLIP="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_flip_warm" "$WS_DIR/app" 2>&1)"
+echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT immediately after bit-flip heal, got: $WARM_AFTER_FLIP"
+echo "$WARM_AFTER_FLIP" | grep -q 'pkg=big_b HIT' || fail "expected big_b HIT immediately after bit-flip heal, got: $WARM_AFTER_FLIP"
+! echo "$WARM_AFTER_FLIP" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after bit-flip heal: $WARM_AFTER_FLIP"
+
+# 6h2. Coexisting missing chunk + same-size bit-flipped chunk under the SAME
+#      package key MUST both self-heal in a single rebuild (no `all_ok &&` short-circuit).
+python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[3])
+from objs_helper import keys_of
+obj, man = sys.argv[1], sys.argv[2]
+ks = keys_of(os.path.join(obj, man))
+assert len(ks) >= 2
+os.remove(os.path.join(obj, ks[0] + ".o"))
+p1 = os.path.join(obj, ks[1] + ".o")
+b = bytearray(open(p1, "rb").read())
+b[0] ^= 0xFF
+open(p1, "wb").write(b)
+PY
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist" "$WS_DIR/app"
+[ "$("$TMP_DIR/ws_app4_coexist" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "ws rebuild after coexisting missing+bit-flipped chunks failed"
+rm -f "$WS_CAS4/bin"/*
+WARM_AFTER_COEXIST="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_coexist_warm" "$WS_DIR/app" 2>&1)"
+echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=big_a HIT' || fail "expected big_a HIT after coexisting heal, got: $WARM_AFTER_COEXIST"
+! echo "$WARM_AFTER_COEXIST" | grep -q 'pkg=.*MISS' || fail "unexpected pkg MISS after coexisting heal: $WARM_AFTER_COEXIST"
+
+# 6h3. Cross-pkg-key incremental reuse with a 128-byte truncated unchanged chunk:
+#      truncating chunk 1 (>= 64 B) and then editing the LAST function of big_a
+#      changes pkg_key; `.cmeta` verification MUST reject the 128 B corrupt chunk
+#      and recompile it on the very first build instead of baking 128 into objs-v2.
+TRUNC_CHUNK="$(python3 - "$WS_CAS4/obj" "$EARLY_MAN" "$TMP_DIR" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[3])
+from objs_helper import keys_of
+obj, man = sys.argv[1], sys.argv[2]
+ks = keys_of(os.path.join(obj, man))
+target = ks[1] if len(ks) > 2 else ks[0]
+p = os.path.join(obj, target + ".o")
+orig_sz = os.path.getsize(p)
+assert orig_sz > 1024, f"expected large chunk, got {orig_sz}"
+with open(p, "r+b") as f:
+    f.truncate(128)
+print(target)
+PY
+)"
+PREV_MANS3="$(python3 - "$WS_CAS4/obj" <<'PY'
+import os, sys
+print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
+PY
+)"
+gen 54321 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_xpkg_trunc" "$WS_DIR/app"
+WS_OUT_XPKG="$("$TMP_DIR/ws_app4_xpkg_trunc" | strip_cr)"
+[ "$WS_OUT_XPKG" != "$WS_OUT_EARLY" ] || fail "cross-pkg-key edit did not change output"
+python3 - "$WS_CAS4/obj" "$PREV_MANS3" "$TRUNC_CHUNK" "$TMP_DIR" <<'PY'
+import hashlib, os, sys
+sys.path.insert(0, sys.argv[4])
+from objs_helper import parse_objs_v2
+obj, prev_s, trunc_k = sys.argv[1], sys.argv[2], sys.argv[3]
+prev = set(prev_s.split())
+added = sorted(f for f in os.listdir(obj) if f.endswith(".objs") and f not in prev)
+assert len(added) == 1, f"expected 1 new .objs after cross-pkg-key edit, got {added}"
+_, entries = parse_objs_v2(os.path.join(obj, added[0]), expect_unit_key=added[0][:-5])
+found = False
+for k, sz, sha in entries:
+    p = os.path.join(obj, k + ".o")
+    data = open(p, "rb").read()
+    assert len(data) == sz and hashlib.sha256(data).hexdigest() == sha
+    if k == trunc_k:
+        assert sz > 1024, f"128 B truncated chunk {k} was accepted into new manifest! sz={sz}"
+        found = True
+assert found, f"expected healed chunk {trunc_k} in new manifest {added[0]}"
+PY
+echo "ws cross-pkg-key 128B truncated chunk self-heal: PASS"
+# Restore big_a to (12345, 77) for the remaining sections expecting WS_OUT_EARLY.
+gen 12345 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 
 # 6i. `pionc test` and `pionc cache prune` work cleanly with split workspaces.
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
@@ -678,6 +772,101 @@ PY
   fi
   [ "$("$TMP_DIR/ws_pin_a" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "in-flight pinned build A output mismatch"
   echo "ws concurrent low-quota pin protection: PASS"
+
+  # 6j2. Read-only `pins/` (`chmod 555`, `obj/` still writable): Build A MUST NOT
+  #      publish unpinned shared chunks/manifests or lose link inputs to a
+  #      concurrent `PION_CACHE_MAX_MB=1` evictor B.
+  RO_PIN_CAS="$TMP_DIR/cas_ro_pins"
+  RO_BAR_DIR="$TMP_DIR/sf_barrier_ro"
+  mkdir -p "$RO_PIN_CAS/pins" "$RO_BAR_DIR"
+  chmod 555 "$RO_PIN_CAS/pins"
+  mkfifo "$RO_BAR_DIR/ready.fifo" "$RO_BAR_DIR/release.fifo"
+  PION_TEST_CAS_SF_BARRIER="$RO_BAR_DIR" \
+  PION_TEST_CAS_SF_BARRIER_PKG="app" \
+  PION_CACHE_DIR="$RO_PIN_CAS" \
+    "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ro_pin_a" "$WS_DIR/app" >"$TMP_DIR/ro_pin_a.out" 2>"$TMP_DIR/ro_pin_a.err" &
+  RO_A_PID="$!"
+  read -r _RO_PID < "$RO_BAR_DIR/ready.fifo"
+  # While Build A is paused, verify NO unpinned `.o`/`.objs` were published to shared obj/.
+  python3 - "$RO_PIN_CAS/obj" <<'PY'
+import os, sys
+d = sys.argv[1]
+if os.path.isdir(d):
+    shared = [f for f in os.listdir(d) if (f.endswith(".o") or f.endswith(".objs")) and ".tmp." not in f]
+    assert shared == [], f"read-only pins/ published unpinned shared objects: {shared}"
+PY
+  if ! PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$RO_PIN_CAS" \
+    "$PIONC" build --jobs 2 -o "$TMP_DIR/ws_ro_pin_ev" "$EVICT_DIR" >"$TMP_DIR/ro_pin_ev.out" 2>"$TMP_DIR/ro_pin_ev.err"; then
+    printf 'go\n' > "$RO_BAR_DIR/release.fifo" || true
+    wait "$RO_A_PID" || true
+    cat "$TMP_DIR/ro_pin_ev.err" >&2
+    cat "$TMP_DIR/ro_pin_a.err" >&2
+    fail "read-only pins/ evictor build B failed"
+  fi
+  if ! PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$RO_PIN_CAS" \
+    "$PIONC" cache prune >"$TMP_DIR/ro_prune.out" 2>"$TMP_DIR/ro_prune.err"; then
+    printf 'go\n' > "$RO_BAR_DIR/release.fifo" || true
+    wait "$RO_A_PID" || true
+    cat "$TMP_DIR/ro_prune.err" >&2
+    fail "read-only pins/ cache prune failed"
+  fi
+  printf 'go\n' > "$RO_BAR_DIR/release.fifo"
+  if ! wait "$RO_A_PID"; then
+    cat "$TMP_DIR/ro_pin_a.err" >&2
+    chmod 755 "$RO_PIN_CAS/pins"
+    fail "read-only pins/ build A failed after concurrent low-quota eviction"
+  fi
+  chmod 755 "$RO_PIN_CAS/pins"
+  [ "$("$TMP_DIR/ws_ro_pin_a" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "read-only pins/ build A output mismatch"
+  python3 - "$RO_PIN_CAS/obj" <<'PY'
+import os, sys
+d = sys.argv[1]
+if os.path.isdir(d):
+    left = [f for f in os.listdir(d) if ".tmp." in f]
+    assert left == [], f"read-only pins/ build A leaked private temp objects: {left}"
+PY
+  echo "ws read-only pins/ private fallback under low-quota eviction: PASS"
+
+  # 6j3. Multi-file unit (`nw > 1`, `--jobs 4`) concurrent low-quota FIFO test:
+  #      pause Build A right before linking via a `CC` wrapper while Build B
+  #      aggressively prunes the shared CAS at 1 MiB.
+  UNIT_PIN_CAS="$TMP_DIR/cas_unit_pin"
+  UNIT_BAR="$TMP_DIR/unit_bar"
+  mkdir -p "$UNIT_PIN_CAS" "$UNIT_BAR"
+  mkfifo "$UNIT_BAR/ready.fifo" "$UNIT_BAR/release.fifo"
+  REAL_CC="${CC:-cc}"
+  cat > "$TMP_DIR/cc_barrier.sh" <<CCWRAP
+#!/bin/sh
+if [ -n "\${UNIT_CC_BARRIER:-}" ] && [ ! -f "\$UNIT_CC_BARRIER/fired" ]; then
+  for _a in "\$@"; do
+    case "\$_a" in
+      *"$UNIT_PIN_CAS/obj/"*.o)
+        : > "\$UNIT_CC_BARRIER/fired"
+        printf 'cc_ready\n' > "\$UNIT_CC_BARRIER/ready.fifo"
+        cat "\$UNIT_CC_BARRIER/release.fifo" > /dev/null
+        break
+        ;;
+    esac
+  done
+fi
+exec "$REAL_CC" "\$@"
+CCWRAP
+  chmod +x "$TMP_DIR/cc_barrier.sh"
+  UNIT_CC_BARRIER="$UNIT_BAR" CC="$TMP_DIR/cc_barrier.sh" PION_CACHE_DIR="$UNIT_PIN_CAS" \
+    "$PIONC" build --jobs 4 -o "$TMP_DIR/unit_pin_a" "$TMP_DIR/app" >"$TMP_DIR/unit_pin_a.out" 2>"$TMP_DIR/unit_pin_a.err" &
+  UNIT_A_PID="$!"
+  read -r _UA < "$UNIT_BAR/ready.fifo"
+  PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$UNIT_PIN_CAS" \
+    "$PIONC" build --jobs 2 -o "$TMP_DIR/unit_pin_ev" "$EVICT_DIR" >"$TMP_DIR/unit_pin_ev.out" 2>"$TMP_DIR/unit_pin_ev.err"
+  PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$UNIT_PIN_CAS" \
+    "$PIONC" cache prune > /dev/null
+  printf 'go\n' > "$UNIT_BAR/release.fifo"
+  if ! wait "$UNIT_A_PID"; then
+    cat "$TMP_DIR/unit_pin_a.err" >&2
+    fail "multi-file unit nw>1 build A lost chunks under concurrent low-quota eviction"
+  fi
+  [ "$("$TMP_DIR/unit_pin_a" | strip_cr)" = "$OUT3" ] || fail "multi-file unit nw>1 pinned build A output mismatch"
+  echo "multi-file unit nw>1 concurrent low-quota pin protection: PASS"
 fi
 
 # 6k. POSIX-only: embedded newline in `PION_CACHE_DIR` succeeds on `--jobs 4`.

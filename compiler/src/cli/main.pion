@@ -2330,6 +2330,7 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
   out.push(("obj", ek + ".deps"))
   out.push(("obj", ek + ".objs"))
   out.push(("obj", ek + ".osha"))
+  out.push(("obj", ek + ".cmeta"))
   out.push(("rt", ek + ".a"))
   out.push(("bin", ek))
   out.push(("bin", "wasm_" + ek + ".wasm"))
@@ -3492,19 +3493,293 @@ fn drv_remove_files(world : World, paths : Array[String], start : Int) -> Unit {
 }
 
 ///|
-/// Publishes the finished unit objects `tmps[j]` as the CAS entries `objs[j]`
-/// (`drv_publish_tmp`, shared). On the first failure the remaining
-/// temporaries are removed and the error is returned; "" when all published.
-fn drv_publish_unit_objs(world : World, tmps : Array[String], objs : Array[String]) -> String {
+/// Extracts the 64-hex CAS key from a CAS object path `<...>/<64hex>.o`, or ""
+/// when the path does not end with a canonical 64-hex `.o` basename.
+fn drv_cas_obj_key_from_path(obj_path : String) -> String {
+  if !drv_ends_with(obj_path, ".o") {
+    return ""
+  }
+  let base = drv_path_basename(obj_path)
+  if base.length() != 66 {
+    return ""
+  }
+  let k = slice_str(base, 0, 64)
+  if drv_is_lower_hex_slice(k, 0, 64) {
+    k
+  } else {
+    ""
+  }
+}
+
+///|
+/// Path to a chunk object's MAC-bound integrity sidecar (`obj/<chunk_key>.cmeta`).
+fn drv_chunk_meta_path(cache_dir : String, chunk_key : String) -> String {
+  cache_dir + "/obj/" + chunk_key + ".cmeta"
+}
+
+///|
+/// Atomically writes `cmeta-v1\t<chunk_key>\t<bytes>\t<sha256>\t<mac>\n` at
+/// `cmeta_path`, binding the freshly compiled QBE `.o` size and SHA-256 to
+/// `chunk_key`.
+fn drv_write_chunk_meta_at(
+  world : World,
+  cmeta_path : String,
+  chunk_key : String,
+  size : Int64,
+  sha : String,
+) -> Bool {
+  if chunk_key.length() != 64 ||
+    !drv_is_lower_hex_slice(chunk_key, 0, 64) ||
+    size < 64L ||
+    sha.length() != 64 ||
+    !drv_is_lower_hex_slice(sha, 0, 64) {
+    return false
+  }
+  let mac = sha256_hex("cmeta-v1|" + chunk_key + "|" + size.to_string() + "|" + sha)
+  let line = "cmeta-v1\t" + chunk_key + "\t" + size.to_string() + "\t" + sha + "\t" + mac + "\n"
+  drv_write_cas_text_atomic(world, cmeta_path, line)
+}
+
+///|
+/// Reads and verifies `obj/<chunk_key>.cmeta` bound to `chunk_key`; returns
+/// `Some((size, sha256))` only when intact and MAC-valid.
+fn drv_read_chunk_meta(
+  world : World,
+  cache_dir : String,
+  chunk_key : String,
+) -> Option[(Int64, String)] {
+  let path = drv_chunk_meta_path(cache_dir, chunk_key)
+  if !drv_is_regular_file(path) {
+    return None
+  }
+  let txt = match fs_read(world, path) {
+    Ok(t) => t
+    Err(_) => return None
+  }
+  if txt.length() == 0 || txt.code_unit_at(txt.length() - 1) != 10 {
+    return None
+  }
+  let line = slice_str(txt, 0, txt.length() - 1)
+  if line.contains("\n") {
+    return None
+  }
+  let cols = drv_ws_split_tab(line)
+  if cols.length() != 5 || cols[0] != "cmeta-v1" || cols[1] != chunk_key {
+    return None
+  }
+  let sz = drv_parse_pos_int64(cols[2], 0L)
+  let sha = cols[3]
+  let mac = cols[4]
+  if sz < 64L ||
+    sha.length() != 64 ||
+    !drv_is_lower_hex_slice(sha, 0, 64) ||
+    mac.length() != 64 ||
+    !drv_is_lower_hex_slice(mac, 0, 64) {
+    return None
+  }
+  if sha256_hex("cmeta-v1|" + chunk_key + "|" + sz.to_string() + "|" + sha) != mac {
+    return None
+  }
+  Some((sz, sha))
+}
+
+///|
+/// Verifies an existing cached chunk object `obj/<chunk_key>.o` against its
+/// MAC-bound `obj/<chunk_key>.cmeta` sidecar (exact size + SHA-256, reusing
+/// `.osha` stat fingerprints when stable). Missing `.cmeta` or any mismatch
+/// evicts any stale in-process `sha_memo` entry and returns `false` so callers
+/// recompile the chunk instead of reusing a corrupt object across pkg-key edits.
+fn drv_verify_cached_chunk_obj(
+  world : World,
+  cache_dir : String,
+  chunk_key : String,
+  sha_memo : Map[String, String],
+  osha_updated_keys : Array[String],
+) -> Bool {
+  let obj = cache_dir + "/obj/" + chunk_key + ".o"
+  match drv_read_chunk_meta(world, cache_dir, chunk_key) {
+    None => {
+      sha_memo.remove(obj)
+      false
+    }
+    Some((exp_sz, exp_sha)) =>
+      match drv_lstat_regular_size(world, obj) {
+        Some(sz) =>
+          if sz == exp_sz {
+            match drv_cas_obj_sha256(world, cache_dir, obj, sha_memo, osha_updated_keys) {
+              Some(h) =>
+                if h == exp_sha {
+                  true
+                } else {
+                  sha_memo.remove(obj)
+                  false
+                }
+              None => {
+                sha_memo.remove(obj)
+                false
+              }
+            }
+          } else {
+            sha_memo.remove(obj)
+            false
+          }
+        None => {
+          sha_memo.remove(obj)
+          false
+        }
+      }
+  }
+}
+
+///|
+/// Publishes finished unit/chunk objects `tmps[j]` into CAS `objs[j]` (writing
+/// each 64-hex object's `.cmeta` sidecar and refreshing `sha_memo`) ONLY when
+/// `pin` (if provided) has flushed persistently. When `pin` is unavailable or
+/// fails to flush, moves/retains every `tmps[j]` as a build-private `.tmp.`
+/// file registered on `pin.temp_files` (recording `objs[j] -> priv_path` in
+/// `priv_objs_out`) and returns `Ok(false)` without publishing unpinned shared
+/// CAS entries. Returns `Ok(true)` when published into shared CAS.
+fn drv_publish_unit_objs_pinned(
+  world : World,
+  tmps : Array[String],
+  objs : Array[String],
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
+) -> Result[Bool, String] {
+  let n = tmps.length()
+  if n == 0 {
+    return Ok(true)
+  }
+  let mut can_publish = true
+  match pin {
+    Some(p) => {
+      let mut ki = 0
+      while ki < n {
+        let ck = drv_cas_obj_key_from_path(objs[ki])
+        if ck.length() > 0 {
+          drv_cas_pin_add(p, ck)
+        }
+        ki = ki + 1
+      }
+      can_publish = drv_cas_pin_flush(world, p)
+    }
+    None => ()
+  }
+  if !can_publish {
+    let p_opt = pin
+    let mut j = 0
+    while j < n {
+      let tmp = tmps[j]
+      let obj = objs[j]
+      match drv_lstat_regular_size(world, tmp) {
+        Some(sz) =>
+          if sz < 64L {
+            drv_remove_files(world, tmps, j)
+            return Err("truncated compiled object: " + tmp)
+          }
+        None => {
+          drv_remove_files(world, tmps, j)
+          return Err("missing compiled object: " + tmp)
+        }
+      }
+      let priv = if drv_starts_with(tmp, obj + ".tmp.") {
+        tmp
+      } else {
+        let dst_priv = obj + ".tmp." + drv_tmp_tag(world, obj + "|" + c_cli_next_seq().to_string())
+        if fs_rename(world, tmp, dst_priv) {
+          dst_priv
+        } else {
+          drv_remove_files(world, tmps, j)
+          return Err("failed to stage private object: " + dst_priv)
+        }
+      }
+      match p_opt {
+        Some(p) => p.temp_files.push(priv)
+        None => ()
+      }
+      match priv_objs_out {
+        Some(pm) => pm.set(obj, priv)
+        None => ()
+      }
+      j = j + 1
+    }
+    return Ok(false)
+  }
   let mut j = 0
-  while j < tmps.length() {
-    if !drv_publish_tmp(world, tmps[j], objs[j], true) {
+  while j < n {
+    let tmp = tmps[j]
+    let obj = objs[j]
+    let sz = match drv_lstat_regular_size(world, tmp) {
+      Some(v) =>
+        if v >= 64L {
+          v
+        } else {
+          drv_remove_files(world, tmps, j)
+          return Err("truncated compiled object: " + tmp)
+        }
+      None => {
+        drv_remove_files(world, tmps, j)
+        return Err("missing compiled object: " + tmp)
+      }
+    }
+    let sha = match drv_cas_sha256_file_uncached(tmp) {
+      Some(h) => h
+      None => {
+        drv_remove_files(world, tmps, j)
+        return Err("failed to hash compiled object: " + tmp)
+      }
+    }
+    let pub_ok = if fs_rename(world, tmp, obj) {
+      true
+    } else {
+      let _ = fs_remove(world, tmp)
+      match drv_lstat_regular_size(world, obj) {
+        Some(dsz) =>
+          dsz == sz &&
+          match drv_cas_sha256_file_uncached(obj) {
+            Some(dh) => dh == sha
+            None => false
+          }
+        None => false
+      }
+    }
+    if !pub_ok {
       drv_remove_files(world, tmps, j + 1)
-      return "failed to publish CAS object: " + objs[j]
+      return Err("failed to publish CAS object: " + obj)
+    }
+    let ck = drv_cas_obj_key_from_path(obj)
+    if ck.length() > 0 {
+      let cmeta_path = slice_str(obj, 0, obj.length() - 2) + ".cmeta"
+      if !drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha) {
+        drv_remove_files(world, tmps, j + 1)
+        return Err("failed to write CAS chunk metadata: " + cmeta_path)
+      }
+    }
+    match sha_memo {
+      Some(m) => m.set(obj, sha)
+      None => ()
     }
     j = j + 1
   }
-  ""
+  Ok(true)
+}
+
+///|
+/// Publishes the finished unit objects `tmps[j]` as the CAS entries `objs[j]`
+/// (writing `.cmeta` sidecars and refreshing optional `sha_memo`). On the first
+/// failure the remaining temporaries are removed and the error is returned;
+/// "" when all published.
+fn drv_publish_unit_objs(
+  world : World,
+  tmps : Array[String],
+  objs : Array[String],
+  sha_memo~ : Option[Map[String, String]] = None,
+) -> String {
+  match drv_publish_unit_objs_pinned(world, tmps, objs, sha_memo=sha_memo) {
+    Ok(_) => ""
+    Err(e) => e
+  }
 }
 
 ///|
@@ -3844,7 +4119,8 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
   // function chunk boundaries. Distribute both local (kind 4) and exported
   // (kind 5) functions across chunks using content-defined function-name
   // anchors in [1.5 MiB, 3.0 MiB] (`(fnv1a64(name) & 63) == 0`) so growing an
-  // early function does not cascade chunk boundaries into later chunks.
+  // early function limits boundary drift and resynchronizes at the next shared
+  // anchor once both versions reach the 1.5 MiB minimum chunk size.
   let min_cut = 1572864
   let max_cut = 3145728
   let mut cur = if size0 >= 65536 && fn_bytes >= drv_chunk_bytes() { 1 } else { 0 }
@@ -4136,6 +4412,7 @@ fn drv_verify_manifest_chunks(
       None => ()
     }
     if !chunk_ok {
+      sha_memo.remove(obj)
       bad_chunks.set(ck, true)
       all_ok = false
     }
@@ -4174,6 +4451,8 @@ fn drv_stage_unit_chunks(
   stage_dir~ : String = "",
   only_if_split~ : Bool = false,
   bad_chunks~ : Map[String, Bool] = Map::new(),
+  sha_memo~ : Map[String, String] = Map::new(),
+  osha_updated_keys~ : Array[String] = [],
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
@@ -4191,7 +4470,10 @@ fn drv_stage_unit_chunks(
     let key = drv_chunk_key(chunk_fp, text)
     out.keys.push(key)
     let obj = cache_dir + "/obj/" + key + ".o"
-    if all || bad_chunks.contains(key) || !drv_is_plausible_cached_obj(world, obj) {
+    let reusable = !all &&
+      !bad_chunks.contains(key) &&
+      drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_updated_keys)
+    if !reusable {
       let basename = key + ".o.ssa.tmp." + tag + "_" + c.to_string()
       let sp = if stage_dir.length() == 0 {
         cache_dir + "/ssa/" + basename
@@ -4238,6 +4520,8 @@ fn drv_finish_and_stage_unit(
   rc_measure~ : Option[Array[Int64]] = None,
   force_all~ : Bool = false,
   bad_chunks~ : Map[String, Bool] = Map::new(),
+  sha_memo~ : Map[String, String] = Map::new(),
+  osha_updated_keys~ : Array[String] = [],
 ) -> Result[DrvUnitChunks, String] {
   let rc_started = drv_diag_clock(rc_measure is Some(_))
   let text = if cleanup_par <= 0 {
@@ -4263,6 +4547,8 @@ fn drv_finish_and_stage_unit(
     force_all,
     stage_dir=stage_dir,
     bad_chunks=bad_chunks,
+    sha_memo=sha_memo,
+    osha_updated_keys=osha_updated_keys,
   )
 }
 
@@ -4413,27 +4699,24 @@ fn drv_qbe_slots(n : Int) -> Channel[Bool] {
 }
 
 ///|
-/// Compiles the staged chunk SSA files `ssas[i]` (`sizes[i]` bytes) into the
-/// CAS objects `objs[i]` with up to `par` concurrent `qbe --obj-batch`
-/// processes (largest-first onto the least loaded process; the outputs do not
-/// depend on the grouping), each holding one token of `slots` while it runs so
-/// concurrent callers share one QBE process budget. Returns "" or the first
-/// error; the staged files and temporaries are removed either way.
-fn drv_run_chunk_jobs(
+/// Compiles staged chunk SSA files `ssas[i]` (`sizes[i]` bytes) into private
+/// temporary objects `tmps[i]` (`ssas[i] + ".o"`) with up to `par` concurrent
+/// `qbe --obj-batch` processes sharing `slots`, without publishing into shared
+/// CAS `obj/`. Removes `ssas` unconditionally and removes `tmps` on error.
+fn drv_compile_chunk_jobs(
   world : World,
   qbe_bin : String,
   qbe_target : String,
   qbe_macos_ver : String,
   qbe_seh : Bool,
   ssas : Array[String],
-  objs : Array[String],
   sizes : Array[Int],
   par : Int,
   slots : Channel[Bool],
-) -> String {
+) -> Result[Array[String], String] {
   let n = ssas.length()
   if n == 0 {
-    return ""
+    return Ok([])
   }
   let tmps : Array[String] = []
   let mut i = 0
@@ -4545,11 +4828,40 @@ fn drv_run_chunk_jobs(
   match err_ch.recv() {
     Some(msg) => {
       drv_remove_files(world, tmps, 0)
-      return msg
+      Err(msg)
     }
-    None => ()
+    None => Ok(tmps)
   }
-  drv_publish_unit_objs(world, tmps, objs)
+}
+
+///|
+/// Compiles the staged chunk SSA files `ssas[i]` (`sizes[i]` bytes) into the
+/// CAS objects `objs[i]` with up to `par` concurrent `qbe --obj-batch`
+/// processes (`drv_compile_chunk_jobs`) and publishes them via
+/// `drv_publish_unit_objs_pinned`.
+fn drv_run_chunk_jobs(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  qbe_seh : Bool,
+  ssas : Array[String],
+  objs : Array[String],
+  sizes : Array[Int],
+  par : Int,
+  slots : Channel[Bool],
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
+) -> String {
+  match drv_compile_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots) {
+    Err(msg) => msg
+    Ok(tmps) =>
+      match drv_publish_unit_objs_pinned(world, tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+        Ok(_) => ""
+        Err(e) => e
+      }
+  }
 }
 
 ///|
@@ -5739,7 +6051,8 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
       drv_ends_with(name, ".res") ||
       drv_ends_with(name, ".deps") ||
       drv_ends_with(name, ".objs") ||
-      drv_ends_with(name, ".osha")
+      drv_ends_with(name, ".osha") ||
+      drv_ends_with(name, ".cmeta")
   }
   if bucket == "usig" {
     return drv_ends_with(name, ".sig") ||
@@ -14459,6 +14772,9 @@ fn drv_compile_ssa_to_obj(
   obj_path : String,
   stamp : String,
   quiet : Bool,
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   let obj_tmp = obj_path + ".tmp." + stamp
   let qbe_seh = drv_win_seh(world, qbe_target)
@@ -14474,10 +14790,10 @@ fn drv_compile_ssa_to_obj(
         "qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_path,
       )
     }
-    if !drv_publish_tmp(world, obj_tmp, obj_path, true) {
-      return Err("failed to publish CAS object: " + obj_path)
+    match drv_publish_unit_objs_pinned(world, [obj_tmp], [obj_path], pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
     }
-    Ok(())
   } else {
     let asm_path = obj_path + ".s." + stamp
     let qbe_arch = drv_target_qbe_arch(qbe_target)
@@ -14503,10 +14819,10 @@ fn drv_compile_ssa_to_obj(
       let _ = fs_remove(world, obj_tmp)
       return Err("as failed with exit code " + rc_as.to_string())
     }
-    if !drv_publish_tmp(world, obj_tmp, obj_path, true) {
-      return Err("failed to publish CAS object: " + obj_path)
+    match drv_publish_unit_objs_pinned(world, [obj_tmp], [obj_path], pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
     }
-    Ok(())
   }
 }
 
@@ -14570,6 +14886,134 @@ fn drv_ar_append_objs(argv : Array[String], obj_paths : Array[String]) -> Array[
 }
 
 ///|
+/// Estimates conservative command-line byte length for `obj_paths` (accounting
+/// for Windows quoting/escaping headroom).
+fn drv_obj_paths_argv_chars(obj_paths : Array[String]) -> Int {
+  let mut total = 0
+  let mut i = 0
+  while i < obj_paths.length() {
+    total = total + obj_paths[i].length() * 2 + 8
+    i = i + 1
+  }
+  total
+}
+
+///|
+/// Writes `obj_paths` into a GNU/LLVM/MSVC `@response` file (one quoted path
+/// per line; normalizes `\` -> `/` on Windows so GNU `ar`/`gcc`/`clang` and
+/// MSVC `clang-cl`/`link.exe` tokenize identically). Returns `false` if any
+/// path contains CR/LF or writing fails.
+fn drv_write_obj_rsp_file(
+  world : World,
+  rsp_path : String,
+  obj_paths : Array[String],
+) -> Bool {
+  let is_win = c_cli_is_windows() != 0
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < obj_paths.length() {
+    let p = obj_paths[i]
+    sb.write_char('"')
+    let mut k = 0
+    while k < p.length() {
+      let ch = str_code_at(p, k)
+      if ch == 10 || ch == 13 {
+        return false
+      }
+      if is_win && ch == 92 {
+        sb.write_char('/')
+      } else if ch == 34 {
+        sb.write_string("\\\"")
+      } else if !is_win && ch == 92 {
+        sb.write_string("\\\\")
+      } else {
+        sb.write_string(slice_str(p, k, k + 1))
+      }
+      k = k + 1
+    }
+    sb.write_string("\"\n")
+    i = i + 1
+  }
+  match fs_write(world, rsp_path, sb.to_string()) {
+    Ok(_) => true
+    Err(_) => {
+      let _ = fs_remove(world, rsp_path)
+      false
+    }
+  }
+}
+
+///|
+/// Appends `obj_paths` directly to `argv`, or writes an `@<rsp>` file next to
+/// `rsp_base` when the conservative argument length exceeds the host budget
+/// (16,000 chars on Windows to stay well under `CreateProcessA`'s 32,767 limit;
+/// 131,072 chars on POSIX). Returns the temporary `@rsp` path (or `""`) for
+/// caller cleanup after the tool exits.
+fn drv_append_objs_or_rsp(
+  world : World,
+  argv : Array[String],
+  obj_paths : Array[String],
+  rsp_base : String,
+) -> String {
+  let max_chars = if c_cli_is_windows() != 0 { 16000 } else { 131072 }
+  if obj_paths.length() > 1 && drv_obj_paths_argv_chars(obj_paths) > max_chars {
+    let rsp_path = rsp_base + ".objs.tmp." + drv_tmp_tag(world, rsp_base + "|" + c_cli_next_seq().to_string()) + ".rsp"
+    if drv_write_obj_rsp_file(world, rsp_path, obj_paths) {
+      argv.push("@" + rsp_path)
+      return rsp_path
+    }
+  }
+  let mut i = 0
+  while i < obj_paths.length() {
+    argv.push(obj_paths[i])
+    i = i + 1
+  }
+  ""
+}
+
+///|
+/// Runs `base_argv` followed by `obj_paths` in order-preserving batches capped
+/// at `max_chars` (for Apple `ar`, which does not support `@response` files).
+fn drv_ar_exec_batched(
+  world : World,
+  base_argv : Array[String],
+  obj_paths : Array[String],
+  max_chars : Int,
+  quiet : Bool,
+) -> Int {
+  let n = obj_paths.length()
+  if n == 0 {
+    return drv_exec_quiet(world, base_argv, quiet)
+  }
+  let mut i = 0
+  while i < n {
+    let argv : Array[String] = []
+    let mut bi = 0
+    while bi < base_argv.length() {
+      argv.push(base_argv[bi])
+      bi = bi + 1
+    }
+    let mut cur = 0
+    let mut cnt = 0
+    while i < n {
+      let add = obj_paths[i].length() * 2 + 8
+      if cnt > 0 && cur + add > max_chars {
+        break
+      }
+      argv.push(obj_paths[i])
+      cur = cur + add
+      cnt = cnt + 1
+      i = i + 1
+    }
+    let rc = drv_exec_quiet(world, argv, quiet)
+    if rc != 0 {
+      return rc
+    }
+  }
+  0
+}
+
+///|
 fn drv_archive_static_lib(
   world : World,
   qbe_target : String,
@@ -14588,30 +15032,37 @@ fn drv_archive_static_lib(
   let is_apple_cross_ar = !is_llvm_ar && drv_find_substr(ar_base, "darwin", 0) >= 0
   let rc = if is_darwin_host {
     if ar_base == "ar" || is_apple_cross_ar {
-      let argv = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
-      drv_exec_quiet(world, argv, quiet)
+      drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
     } else {
       // Non-standard archiver on macOS (llvm-ar, gar, cross-ar, or wrapper):
       // try GNU/LLVM deterministic `rcsD` first; if rejected (e.g. a wrapper
       // around Apple `ar`), fall back silently to `ZERO_AR_DATE=1 ... rcs`.
-      let argv_d = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcsD", out_path], obj_paths)
-      match proc_exec_capture_bytes(world, argv_d) {
+      let argv_d = ["env", "ZERO_AR_DATE=1", ar_bin, "rcsD", out_path]
+      let rsp_d = drv_append_objs_or_rsp(world, argv_d, obj_paths, out_path)
+      let res_d = proc_exec_capture_bytes(world, argv_d)
+      if rsp_d.length() > 0 {
+        let _ = fs_remove(world, rsp_d)
+      }
+      match res_d {
         Ok(_) => 0
         Err(_) => {
           if fs_exists(world, out_path) {
             let _ = fs_remove(world, out_path)
           }
-          let argv_rcs = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
-          drv_exec_quiet(world, argv_rcs, quiet)
+          drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
         }
       }
     }
   } else if is_apple_cross_ar {
-    let argv = drv_ar_append_objs(["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths)
-    drv_exec_quiet(world, argv, quiet)
+    drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
   } else {
-    let argv = drv_ar_append_objs([ar_bin, "rcsD", out_path], obj_paths)
-    drv_exec_quiet(world, argv, quiet)
+    let argv = [ar_bin, "rcsD", out_path]
+    let rsp = drv_append_objs_or_rsp(world, argv, obj_paths, out_path)
+    let rc_ar = drv_exec_quiet(world, argv, quiet)
+    if rsp.length() > 0 {
+      let _ = fs_remove(world, rsp)
+    }
+    rc_ar
   }
   if rc != 0 {
     Err(ar_bin + " failed with exit code " + rc.to_string())
@@ -14661,11 +15112,7 @@ fn drv_link_shared_lib(
       ld_argv.push("-Wl,-Bsymbolic")
     }
   }
-  let mut oi = 0
-  while oi < obj_paths.length() {
-    ld_argv.push(obj_paths[oi])
-    oi = oi + 1
-  }
+  let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, out_path)
   ld_argv.push(rt_lib)
   let mut exi = 0
   while exi < opts.objects.length() {
@@ -14726,6 +15173,9 @@ fn drv_link_shared_lib(
     ld_argv.push(out_path)
   }
   let rc_ld = proc_exec(world, ld_argv)
+  if ld_rsp.length() > 0 {
+    let _ = fs_remove(world, ld_rsp)
+  }
   if rc_ld != 0 {
     Err("shared linker failed with exit code " + rc_ld.to_string())
   } else {
@@ -14979,11 +15429,7 @@ fn drv_link_objects_to(
     if fast_ld_flag.length() > 0 && !drv_target_is_apple(qbe_target) {
       ld_argv.push(fast_ld_flag)
     }
-    let mut oi = 0
-    while oi < obj_paths.length() {
-      ld_argv.push(obj_paths[oi])
-      oi = oi + 1
-    }
+    let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, final_bin)
     ld_argv.push(rt_lib)
     let mut exi = 0
     while exi < opts.objects.length() {
@@ -15049,7 +15495,11 @@ fn drv_link_objects_to(
       ld_argv.push("-o")
       ld_argv.push(final_bin)
     }
-    drv_exec_quiet(world, ld_argv, quiet)
+    let rc_cc = drv_exec_quiet(world, ld_argv, quiet)
+    if ld_rsp.length() > 0 {
+      let _ = fs_remove(world, ld_rsp)
+    }
+    rc_cc
   }
   if rc_ld != 0 {
     Err("linker failed with exit code " + rc_ld.to_string())
@@ -16413,6 +16863,7 @@ struct DrvWsDagOut {
   pkg_keys : Array[String]
   pkg_was_miss : Array[Bool]
   pkg_obj_done : Array[Bool]
+  pkg_unpinned : Array[Bool]
   pkg_ssa_paths : Array[String]
   pkg_ssa_mem : Array[String]
   pkg_obj_paths : Array[String]
@@ -16793,6 +17244,7 @@ fn drv_ws_run_dag_ex(
   let pkg_keys : Array[String] = []
   let pkg_was_miss : Array[Bool] = []
   let pkg_obj_done : Array[Bool] = []
+  let pkg_unpinned : Array[Bool] = []
   let pkg_ssa_paths : Array[String] = []
   let pkg_ssa_mem : Array[String] = []
   let pkg_obj_paths : Array[String] = []
@@ -16817,6 +17269,7 @@ fn drv_ws_run_dag_ex(
     pkg_keys.push("")
     pkg_was_miss.push(false)
     pkg_obj_done.push(false)
+    pkg_unpinned.push(false)
     pkg_ssa_paths.push("")
     pkg_ssa_mem.push("")
     pkg_obj_paths.push("")
@@ -17108,8 +17561,10 @@ fn drv_ws_run_dag_ex(
     if pkg_qbe_rem[idx] > 0 {
       return ""
     }
-    let _ = drv_cas_pin_flush(world, pin)
-    if pkg_chunk_keys[idx].length() > 1 {
+    let pin_ok = !pkg_unpinned[idx] && drv_cas_pin_flush(world, pin)
+    if !pin_ok {
+      pkg_unpinned[idx] = true
+    } else if pkg_chunk_keys[idx].length() > 1 {
       match drv_write_unit_manifest(world, cache_dir, pkg_keys[idx], pkg_chunk_keys[idx], dag_sha_memo, dag_osha_updated) {
         Err(e) => return e
         Ok(_) => ()
@@ -17382,9 +17837,12 @@ fn drv_ws_run_dag_ex(
                 c_objs.push(co)
                 ci = ci + 1
               }
+              // Always verify every manifest chunk (never short-circuit behind `all_ok`)
+              // so coexisting missing + corrupt chunks are all marked in `dag_bad_chunks`.
+              let man_ok = drv_verify_manifest_chunks(world, cache_dir, man, dag_sha_memo, dag_osha_updated, dag_bad_chunks)
               if all_ok &&
-                drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_files) &&
-                drv_verify_manifest_chunks(world, cache_dir, man, dag_sha_memo, dag_osha_updated, dag_bad_chunks) {
+                man_ok &&
+                drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_files) {
                 match (fs_read(world, sig_path), fs_read(world, stub_path)) {
                   (Ok(sig_text), Ok(stub_text)) => {
                     sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
@@ -17679,9 +18137,11 @@ fn drv_ws_run_dag_ex(
         drv_chunk_prefix(node.name, 0),
         final_ssa,
         true,
-        false,
+        pin.lock_handle < 0L,
         stage_dir=ssa_stage_dir,
         bad_chunks=dag_bad_chunks,
+        sha_memo=dag_sha_memo,
+        osha_updated_keys=dag_osha_updated,
       )
       match staged_res {
         Err(e) => {
@@ -17712,7 +18172,8 @@ fn drv_ws_run_dag_ex(
               }
               ci = ci + 1
             }
-            if hit_keys.length() > 0 && !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+            if hit_keys.length() > 0 &&
+              (pin.lock_handle < 0L || !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)) {
               drv_remove_files(world, st.ssas, 0)
               match drv_stage_unit_chunks(
                 world,
@@ -17723,6 +18184,8 @@ fn drv_ws_run_dag_ex(
                 true,
                 true,
                 stage_dir=ssa_stage_dir,
+                sha_memo=dag_sha_memo,
+                osha_updated_keys=dag_osha_updated,
               ) {
                 Err(e) => {
                   release_pkg_sf_lock(idx)
@@ -17743,7 +18206,9 @@ fn drv_ws_run_dag_ex(
               c_objs.push(cache_dir + "/obj/" + st.keys[ci] + ".o")
               ci = ci + 1
             }
-            let _ = drv_cas_pin_flush(world, pin)
+            if !drv_cas_pin_flush(world, pin) {
+              pkg_unpinned[idx] = true
+            }
             pkg_chunk_keys[idx] = st.keys
             pkg_obj_lists[idx] = c_objs
             split_miss_ssas = st.ssas
@@ -17816,7 +18281,9 @@ fn drv_ws_run_dag_ex(
       }
     } else {
       drv_cas_pin_add(pin, key)
-      let _ = drv_cas_pin_flush(world, pin)
+      if !drv_cas_pin_flush(world, pin) {
+        pkg_unpinned[idx] = true
+      }
       pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
       pkg_chunk_keys[idx] = []
       pkg_qbe_rem[idx] = 1
@@ -17893,25 +18360,49 @@ fn drv_ws_run_dag_ex(
         }
         if res_ok {
           if min_fail_idx == n && qbe_err.length() == 0 {
-            let _ = drv_cas_pin_flush(world, pin)
-            let pub_err = drv_publish_unit_objs(world, qbe_batches_tmps[bid], qbe_batches_objs[bid])
-            if pub_err != "" {
-              qbe_err = pub_err
-            } else {
-              let b_idxs = qbe_batches_idxs[bid]
-              let b_ssas = qbe_batches_ssas[bid]
-              let b_chunks = qbe_batches_is_chunk[bid]
-              let mut ji = 0
-              while ji < b_idxs.length() {
-                if b_chunks[ji] {
-                  let _ = fs_remove(world, b_ssas[ji])
+            let batch_priv : Map[String, String] = Map::new()
+            match drv_publish_unit_objs_pinned(
+              world,
+              qbe_batches_tmps[bid],
+              qbe_batches_objs[bid],
+              pin=Some(pin),
+              sha_memo=Some(dag_sha_memo),
+              priv_objs_out=Some(batch_priv),
+            ) {
+              Err(pub_err) => qbe_err = pub_err
+              Ok(published) => {
+                let b_idxs = qbe_batches_idxs[bid]
+                let b_ssas = qbe_batches_ssas[bid]
+                let b_objs = qbe_batches_objs[bid]
+                let b_chunks = qbe_batches_is_chunk[bid]
+                let mut ji = 0
+                while ji < b_idxs.length() {
+                  if b_chunks[ji] {
+                    let _ = fs_remove(world, b_ssas[ji])
+                  }
+                  let bj = b_idxs[ji]
+                  if !published {
+                    pkg_unpinned[bj] = true
+                    match batch_priv.get(b_objs[ji]) {
+                      Some(priv_p) => {
+                        let olist = pkg_obj_lists[bj]
+                        let mut oi = 0
+                        while oi < olist.length() {
+                          if olist[oi] == b_objs[ji] {
+                            olist[oi] = priv_p
+                          }
+                          oi = oi + 1
+                        }
+                      }
+                      None => ()
+                    }
+                  }
+                  let ferr = finish_pkg_qbe_if_done(bj)
+                  if ferr != "" && qbe_err.length() == 0 {
+                    qbe_err = ferr
+                  }
+                  ji = ji + 1
                 }
-                let bj = b_idxs[ji]
-                let ferr = finish_pkg_qbe_if_done(bj)
-                if ferr != "" && qbe_err.length() == 0 {
-                  qbe_err = ferr
-                }
-                ji = ji + 1
               }
             }
           } else {
@@ -18029,11 +18520,13 @@ fn drv_ws_run_dag_ex(
                 w_lines[0] == "OK" &&
                 w_lines[w_lines.length() - 1] == "END"
               let mut saw_single = false
+              let mut single_ssa_sz = 0L
               let mut saw_split = false
               let mut saw_keys = false
               let mut expect_keys = 0
               let mut expect_miss = 0
               let seen_miss_idx : Map[Int, Bool] = Map::new()
+              let seen_bname : Map[String, Bool] = Map::new()
               let stage_base = if ssa_stage_dir.length() > 0 {
                 ssa_stage_dir + "/"
               } else {
@@ -18046,10 +18539,12 @@ fn drv_ws_run_dag_ex(
                   ()
                 } else if drv_starts_with(ln, "NATIVE_SINGLE\t") {
                   let cols = drv_ws_split_tab(ln)
-                  if cols.length() != 2 || saw_single || saw_split {
+                  let ssz = if cols.length() == 2 { drv_parse_pos_int64(cols[1], 0L) } else { 0L }
+                  if cols.length() != 2 || ssz <= 0L || saw_single || saw_split {
                     parse_ok = false
                   } else {
                     saw_single = true
+                    single_ssa_sz = ssz
                   }
                 } else if drv_starts_with(ln, "CHUNK_SPLIT\t") {
                   let cols = drv_ws_split_tab(ln)
@@ -18094,6 +18589,7 @@ fn drv_ws_run_dag_ex(
                     if cidx < 0 ||
                       cidx >= expect_keys ||
                       seen_miss_idx.contains(cidx) ||
+                      seen_bname.contains(bname) ||
                       bname.length() == 0 ||
                       bname == "." ||
                       bname == ".." ||
@@ -18103,11 +18599,21 @@ fn drv_ws_run_dag_ex(
                       csz <= 0L {
                       parse_ok = false
                     } else {
+                      let want_pref = w_chunk_keys[cidx] + ".o.ssa.tmp."
+                      let want_suf = "_" + cidx.to_string()
                       let sp = stage_base + bname
-                      if !drv_is_nonempty_regular_file(world, sp) {
+                      let size_ok = match drv_lstat_regular_size(world, sp) {
+                        Some(actual_sz) => actual_sz == csz
+                        None => false
+                      }
+                      if !drv_starts_with(bname, want_pref) ||
+                        !drv_ends_with(bname, want_suf) ||
+                        bname.length() <= want_pref.length() + want_suf.length() ||
+                        !size_ok {
                         parse_ok = false
                       } else {
                         seen_miss_idx.set(cidx, true)
+                        seen_bname.set(bname, true)
                         w_miss_ssas.push(sp)
                         w_miss_objs.push(cache_dir + "/obj/" + w_chunk_keys[cidx] + ".o")
                         w_miss_sizes.push(csz)
@@ -18121,9 +18627,13 @@ fn drv_ws_run_dag_ex(
               }
               if parse_ok {
                 if saw_single {
+                  let s_ok = match drv_lstat_regular_size(world, ssa_path) {
+                    Some(asz) => asz == single_ssa_sz
+                    None => false
+                  }
                   if w_chunk_keys.length() != 0 ||
                     w_miss_ssas.length() != 0 ||
-                    !drv_is_nonempty_regular_file(world, ssa_path) {
+                    !s_ok {
                     parse_ok = false
                   }
                 } else if saw_split {
@@ -18159,10 +18669,24 @@ fn drv_ws_run_dag_ex(
                     }
                     ci = ci + 1
                   }
-                  if hit_keys.length() > 0 && !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
-                    drv_remove_files(world, w_miss_ssas, 0)
-                    chunk_ok = false
-                    chunk_evicted = true
+                  if hit_keys.length() > 0 {
+                    let mut all_hits_ok = pin.lock_handle >= 0L &&
+                      drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)
+                    if all_hits_ok {
+                      let mut hi = 0
+                      while hi < hit_keys.length() {
+                        if !drv_verify_cached_chunk_obj(world, cache_dir, hit_keys[hi], dag_sha_memo, dag_osha_updated) {
+                          dag_bad_chunks.set(hit_keys[hi], true)
+                          all_hits_ok = false
+                        }
+                        hi = hi + 1
+                      }
+                    }
+                    if !all_hits_ok {
+                      drv_remove_files(world, w_miss_ssas, 0)
+                      chunk_ok = false
+                      chunk_evicted = true
+                    }
                   }
                 }
                 if chunk_ok {
@@ -18186,7 +18710,9 @@ fn drv_ws_run_dag_ex(
                       c_objs.push(cache_dir + "/obj/" + w_chunk_keys[ci] + ".o")
                       ci = ci + 1
                     }
-                    let _ = drv_cas_pin_flush(world, pin)
+                    if !drv_cas_pin_flush(world, pin) {
+                      pkg_unpinned[idx] = true
+                    }
                     pkg_chunk_keys[idx] = w_chunk_keys
                     pkg_obj_lists[idx] = c_objs
                     ci = 0
@@ -18209,7 +18735,9 @@ fn drv_ws_run_dag_ex(
                     }
                   } else {
                     drv_cas_pin_add(pin, key)
-                    let _ = drv_cas_pin_flush(world, pin)
+                    if !drv_cas_pin_flush(world, pin) {
+                      pkg_unpinned[idx] = true
+                    }
                     pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
                     pkg_chunk_keys[idx] = []
                     pkg_qbe_rem[idx] = 1
@@ -18897,6 +19425,7 @@ fn drv_ws_run_dag_ex(
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
     pkg_obj_done: pkg_obj_done,
+    pkg_unpinned: pkg_unpinned,
     pkg_ssa_paths: pkg_ssa_paths,
     pkg_ssa_mem: pkg_ssa_mem,
     pkg_obj_paths: pkg_obj_paths,
@@ -19152,6 +19681,9 @@ fn drv_compile_missed_asm_pool(
   miss_obj_paths : Array[String],
   eff_jobs : Int,
   quiet : Bool,
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   let n_miss = miss_obj_paths.length()
   if n_miss == 0 {
@@ -19317,9 +19849,9 @@ fn drv_compile_missed_asm_pool(
     }
     None => ()
   }
-  let pub_err = drv_publish_unit_objs(world, all_tmps, all_objs)
-  if pub_err != "" {
-    return Err(pub_err)
+  match drv_publish_unit_objs_pinned(world, all_tmps, all_objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+    Err(pub_err) => return Err(pub_err)
+    Ok(_) => ()
   }
   Ok(())
 }
@@ -19340,6 +19872,9 @@ fn drv_compile_missed(
   miss_obj_paths : Array[String],
   jobs : Int,
   quiet : Bool,
+  pin~ : Option[DrvCasPinSession] = None,
+  sha_memo~ : Option[Map[String, String]] = None,
+  priv_objs_out~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
   let n_miss = miss_obj_paths.length()
   let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
@@ -19360,6 +19895,9 @@ fn drv_compile_missed(
         miss_obj_paths[mi],
         stamp + "_" + mi.to_string(),
         quiet,
+        pin=pin,
+        sha_memo=sha_memo,
+        priv_objs_out=priv_objs_out,
       ) {
         Err(e) => return Err(e)
         Ok(_) => ()
@@ -19401,9 +19939,9 @@ fn drv_compile_missed(
         drv_remove_files(world, tmps, 0)
         return Err("qbe --obj-batch failed with exit code " + rc_qbe.to_string())
       }
-      let pub_err = drv_publish_unit_objs(world, tmps, objs)
-      if pub_err != "" {
-        return Err(pub_err)
+      match drv_publish_unit_objs_pinned(world, tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+        Err(pub_err) => return Err(pub_err)
+        Ok(_) => ()
       }
     } else {
       // LPT bin-packing by `.ssa` byte size so large packages near the end of
@@ -19514,9 +20052,9 @@ fn drv_compile_missed(
         }
         None => ()
       }
-      let pub_err = drv_publish_unit_objs(world, all_tmps, all_objs)
-      if pub_err != "" {
-        return Err(pub_err)
+      match drv_publish_unit_objs_pinned(world, all_tmps, all_objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+        Err(pub_err) => return Err(pub_err)
+        Ok(_) => ()
       }
     }
   } else if n_miss > 1 {
@@ -19531,6 +20069,9 @@ fn drv_compile_missed(
       miss_obj_paths,
       eff_jobs,
       quiet,
+      pin=pin,
+      sha_memo=sha_memo,
+      priv_objs_out=priv_objs_out,
     ) {
       Err(e) => return Err(e)
       Ok(_) => ()
@@ -19593,7 +20134,7 @@ fn drv_finalize_ws_native_dag(
   miss_pkg_idxs : Array[Int],
   pin : DrvCasPinSession,
 ) -> Result[Unit, String] {
-  let _ = drv_cas_pin_flush(world, pin)
+  let rem_priv_objs : Map[String, String] = Map::new()
   let compile_miss_res = drv_compile_missed(
     world,
     qbe_bin,
@@ -19607,6 +20148,9 @@ fn drv_finalize_ws_native_dag(
     dag.rem_qbe_objs,
     jobs,
     quiet,
+    pin=Some(pin),
+    sha_memo=Some(dag.sha_memo),
+    priv_objs_out=Some(rem_priv_objs),
   )
   let mut ri = 0
   while ri < dag.rem_qbe_ssas.length() {
@@ -19629,13 +20173,32 @@ fn drv_finalize_ws_native_dag(
       let mut mi = 0
       while mi < miss_pkg_idxs.length() {
         let mk = miss_pkg_idxs[mi]
+        if dag.pkg_obj_lists[mk].length() == 0 && dag.pkg_obj_paths[mk].length() > 0 {
+          dag.pkg_obj_lists[mk] = [dag.pkg_obj_paths[mk]]
+        }
+        let olist = dag.pkg_obj_lists[mk]
+        let mut oi = 0
+        while oi < olist.length() {
+          match rem_priv_objs.get(olist[oi]) {
+            Some(priv_p) => {
+              olist[oi] = priv_p
+              dag.pkg_unpinned[mk] = true
+            }
+            None => ()
+          }
+          oi = oi + 1
+        }
         if !dag.pkg_obj_done[mk] && dag.pkg_chunk_keys[mk].length() > 1 {
-          match drv_write_unit_manifest(world, cache_dir, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk], dag.sha_memo, dag.osha_updated_keys) {
-            Err(e) =>
-              if man_err == "" {
-                man_err = e
-              }
-            Ok(_) => ()
+          if !dag.pkg_unpinned[mk] && drv_cas_pin_flush(world, pin) {
+            match drv_write_unit_manifest(world, cache_dir, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk], dag.sha_memo, dag.osha_updated_keys) {
+              Err(e) =>
+                if man_err == "" {
+                  man_err = e
+                }
+              Ok(_) => ()
+            }
+          } else {
+            dag.pkg_unpinned[mk] = true
           }
         }
         mi = mi + 1
@@ -19646,30 +20209,32 @@ fn drv_finalize_ws_native_dag(
   if man_err != "" {
     return Err(man_err)
   }
-  if miss_pkg_idxs.length() > 0 || dag.osha_updated_keys.length() > 0 {
+  if (miss_pkg_idxs.length() > 0 || dag.osha_updated_keys.length() > 0) && pin.lock_handle >= 0L {
     let record_keys : Array[String] = []
     let record_sizes : Array[Int64] = []
     let seen_key : Map[String, Bool] = Map::new()
     let mut mi = 0
     while mi < miss_pkg_idxs.length() {
       let mk = miss_pkg_idxs[mi]
-      let pkey = dag.pkg_keys[mk]
-      let ckeys = dag.pkg_chunk_keys[mk]
-      if !seen_key.contains(pkey) {
-        seen_key.set(pkey, true)
-        record_keys.push(pkey)
-        record_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, pkey))
-      }
-      if ckeys.length() > 1 {
-        let mut ci = 0
-        while ci < ckeys.length() {
-          let ck = ckeys[ci]
-          if !seen_key.contains(ck) {
-            seen_key.set(ck, true)
-            record_keys.push(ck)
-            record_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ck))
+      if !dag.pkg_unpinned[mk] {
+        let pkey = dag.pkg_keys[mk]
+        let ckeys = dag.pkg_chunk_keys[mk]
+        if !seen_key.contains(pkey) {
+          seen_key.set(pkey, true)
+          record_keys.push(pkey)
+          record_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, pkey))
+        }
+        if ckeys.length() > 1 {
+          let mut ci = 0
+          while ci < ckeys.length() {
+            let ck = ckeys[ci]
+            if !seen_key.contains(ck) {
+              seen_key.set(ck, true)
+              record_keys.push(ck)
+              record_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ck))
+            }
+            ci = ci + 1
           }
-          ci = ci + 1
         }
       }
       mi = mi + 1
@@ -19854,16 +20419,6 @@ fn drv_build_nodes_objects_entry(
       }
       miss_pkg_idxs.push(k)
     }
-    let olist = dag.pkg_obj_lists[k]
-    if olist.length() > 0 {
-      let mut oi = 0
-      while oi < olist.length() {
-        obj_paths.push(olist[oi])
-        oi = oi + 1
-      }
-    } else {
-      obj_paths.push(dag.pkg_obj_paths[k])
-    }
     if !is_entry {
       dep_pkg_names.push(node.name)
     }
@@ -19892,6 +20447,25 @@ fn drv_build_nodes_objects_entry(
   ) {
     Err(e) => return Err(e)
     Ok(_) => ()
+  }
+  k = 0
+  while k < n {
+    let is_entry = k == n - 1
+    if is_entry && !include_entry {
+      k = k + 1
+      continue
+    }
+    let olist = dag.pkg_obj_lists[k]
+    if olist.length() > 0 {
+      let mut oi = 0
+      while oi < olist.length() {
+        obj_paths.push(olist[oi])
+        oi = oi + 1
+      }
+    } else {
+      obj_paths.push(dag.pkg_obj_paths[k])
+    }
+    k = k + 1
   }
 
   let root_pkg_name = nodes[topo.order[n - 1]].name
@@ -22930,6 +23504,10 @@ fn drv_build_targets_with_pin(
             cand_obj_paths.push(files)
             cand_objs.push(objs)
             cand_mans.push(man)
+          } else {
+            // Even when one chunk is missing, still verify the remaining chunks
+            // so coexisting missing + corrupt chunks are all marked bad.
+            let _ = drv_verify_manifest_chunks(world, cache_dir, man, unit_sha_memo, unit_osha_updated, unit_bad_chunks)
           }
         }
         None => ()
@@ -22964,9 +23542,10 @@ fn drv_build_targets_with_pin(
         }
         // A profiled build recompiles a unit cached without its `.syms` sidecar
         // (by a plain `--release` build of the same key) once.
+        let man_ok = drv_verify_manifest_chunks(world, cache_dir, cand_mans[ci], unit_sha_memo, unit_osha_updated, unit_bad_chunks)
         if ok_o &&
-          (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")) &&
-          drv_verify_manifest_chunks(world, cache_dir, cand_mans[ci], unit_sha_memo, unit_osha_updated, unit_bad_chunks) {
+          man_ok &&
+          (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")) {
           is_miss[uidx] = false
           unit_objs[uidx] = cand_objs[ci]
           unit_chunk_keys[uidx] = cand_mans[ci].keys
@@ -23299,6 +23878,7 @@ fn drv_build_targets_with_pin(
       mk = mk + 1
     }
     let new_chunk_keys : Array[String] = []
+    let unit_priv_objs : Map[String, String] = Map::new()
     // Plans units whose SSA files exist (`unit_ssa_paths`), pinning reused
     // chunks on this thread, then compiles the missing chunks.
     let compile_from_files = fn(mis : Array[Int]) -> String {
@@ -23316,7 +23896,7 @@ fn drv_build_targets_with_pin(
             return "failed to read CAS unit ssa " + unit_ssa_paths[idx] + ": " + e
           }
         }
-        let staged = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, false, stage_dir=unit_ssa_stage.dir, bad_chunks=unit_bad_chunks) {
+        let staged = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, pin.lock_handle < 0L, stage_dir=unit_ssa_stage.dir, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated) {
           Ok(st) => st
           Err(e) => {
             drv_remove_files(world, job_ssas, 0)
@@ -23342,9 +23922,10 @@ fn drv_build_targets_with_pin(
           }
           c = c + 1
         }
-        if hit_keys.length() > 0 && !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+        if hit_keys.length() > 0 &&
+          (pin.lock_handle < 0L || !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs)) {
           drv_remove_files(world, staged.ssas, 0)
-          let again = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, true, stage_dir=unit_ssa_stage.dir) {
+          let again = match drv_stage_unit_chunks(world, cache_dir, chunk_fp, drv_chunk_prefix(pkg_name, idx), text, allow_split, true, stage_dir=unit_ssa_stage.dir, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated) {
             Ok(st) => st
             Err(e) => {
               drv_remove_files(world, job_ssas, 0)
@@ -23376,9 +23957,8 @@ fn drv_build_targets_with_pin(
         miss_chunk_keys[mi] = staged.keys
         k = k + 1
       }
-      let _ = drv_cas_pin_flush(world, pin)
       if direct_obj {
-        drv_run_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, job_ssas, job_objs, job_sizes, jobs, drv_qbe_slots(jobs))
+        drv_run_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, job_ssas, job_objs, job_sizes, jobs, drv_qbe_slots(jobs), pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs))
       } else {
         // `as` targets: one chunk per unit (no split), compiled from its SSA.
         let res = drv_compile_missed_asm_pool(
@@ -23392,6 +23972,9 @@ fn drv_build_targets_with_pin(
           job_objs,
           jobs,
           false,
+          pin=Some(pin),
+          sha_memo=Some(unit_sha_memo),
+          priv_objs_out=Some(unit_priv_objs),
         )
         drv_remove_files(world, job_ssas, 0)
         match res {
@@ -23483,7 +24066,7 @@ fn drv_build_targets_with_pin(
           if emit_syms && ures.syms_sidecar.length() > 0 {
             let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
           }
-          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, bad_chunks=unit_bad_chunks)
+          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
         }
         match job {
           Ok(st) => {
@@ -23492,10 +24075,9 @@ fn drv_build_targets_with_pin(
               drv_cas_pin_add(pin, st.keys[c])
               c = c + 1
             }
-            let _ = drv_cas_pin_flush(world, pin)
             let _ = plan_ch.send(drv_unit_plan_line(mi, st.keys))
             let qbe_started = drv_diag_clock(measure_units)
-            let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots)
+            let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs))
             if rc_measure is Some(t) {
               let _ = plan_ch.send(drv_diag_unit_wire(mi, emit_ms, t[0], qbe_started))
             }
@@ -23511,10 +24093,11 @@ fn drv_build_targets_with_pin(
         // Copy-on-write emit workers (POSIX): forked here, while this process
         // still runs one thread, each child emits, finishes and stages the
         // units it takes from `tasks` and reports them on `events`; this
-        // thread hands each reported unit to the QBE workers. Units no child
-        // reported (a child failed, or fork is unavailable) are emitted here
-        // afterwards, exactly as without workers.
-        let forks = if unit_bad_chunks.length() > 0 {
+        // thread hands each reported unit to the QBE workers. Workers compile
+        // into private `.o` temporaries and hand `(objs, tmps)` back on
+        // `compiled_ch` so the parent thread pins & flushes EVERY chunk key
+        // BEFORE renaming any `.o` into shared `obj/`.
+        let forks = if unit_bad_chunks.length() > 0 || pin.lock_handle < 0L {
           DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
         } else {
           drv_fork_unit_emitters(
@@ -23527,7 +24110,8 @@ fn drv_build_targets_with_pin(
         let forked = forks.pids.length() > 0
         let fork_stage_dir = forks.stage.dir
         let unit_stage_dir_imm = unit_ssa_stage.dir
-        let unit_force_bad = unit_bad_chunks.length() > 0
+        let unit_force_bad = unit_bad_chunks.length() > 0 || pin.lock_handle < 0L
+        let compiled_ch : Channel[(ImmArray[String], ImmArray[String])] = Channel::new(n_miss + 1)
         let queue : Channel[(Int, Bool, String)] = Channel::new(1)
         scope(world, fn(s : Scope) -> Unit {
           let mut wi = 0
@@ -23594,14 +24178,24 @@ fn drv_build_targets_with_pin(
                   }
                   None => break
                 }
-                // The unit's SSA texts are gone; only its staged chunk files remain.
+                // The unit's SSA texts are gone; compile its staged chunks into
+                // private temporaries (parent pins before publishing).
                 let qbe_started = drv_diag_clock(measure_units)
-                let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, job.ssas, job.objs, job.sizes, par_cap, qbe_slots)
-                if measure_units && unit >= 0 {
-                  let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
-                }
-                if err != "" {
-                  let _ = err_ch.send(err)
+                match drv_compile_chunk_jobs(world, qb, qt, qmv, qseh, job.ssas, job.sizes, par_cap, qbe_slots) {
+                  Ok(tmps) => {
+                    if tmps.length() > 0 {
+                      let _ = compiled_ch.send((job.objs.to_imm(), tmps.to_imm()))
+                    }
+                    if measure_units && unit >= 0 {
+                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
+                    }
+                  }
+                  Err(err) => {
+                    if measure_units && unit >= 0 {
+                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
+                    }
+                    let _ = err_ch.send(err)
+                  }
                 }
               }
             })
@@ -23653,17 +24247,61 @@ fn drv_build_targets_with_pin(
           }
           queue.close()
         })
+        compiled_ch.close()
+        let par_objs : Array[String] = []
+        let par_tmps : Array[String] = []
+        while true {
+          match compiled_ch.recv() {
+            Some((o_imm, t_imm)) => {
+              let mut ci = 0
+              while ci < t_imm.length() {
+                par_objs.push(o_imm[ci])
+                par_tmps.push(t_imm[ci])
+                ci = ci + 1
+              }
+            }
+            None => break
+          }
+        }
+        err_ch.close()
+        match err_ch.recv() {
+          Some(err_msg) => {
+            drv_remove_files(world, par_tmps, 0)
+            if forked {
+              drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
+            }
+            cleanup_unit_ssas()
+            return Err(err_msg)
+          }
+          None => ()
+        }
+        // Pin & flush all newly compiled chunks on the parent thread BEFORE
+        // publishing any `.o` into shared CAS `obj/`.
+        if par_tmps.length() > 0 {
+          match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs)) {
+            Err(pub_err) => {
+              if forked {
+                drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
+              }
+              cleanup_unit_ssas()
+              return Err(pub_err)
+            }
+            Ok(_) => ()
+          }
+        }
         if forked {
           drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
         }
       }
-      err_ch.close()
-      match err_ch.recv() {
-        Some(err_msg) => {
-          cleanup_unit_ssas()
-          return Err(err_msg)
+      if nw == 1 {
+        err_ch.close()
+        match err_ch.recv() {
+          Some(err_msg) => {
+            cleanup_unit_ssas()
+            return Err(err_msg)
+          }
+          None => ()
         }
-        None => ()
       }
       plan_ch.close()
       while true {
@@ -23690,8 +24328,9 @@ fn drv_build_targets_with_pin(
           None => break
         }
       }
-      // Pin every chunk the workers used or produced in one batched check,
-      // falling back per-unit only if a concurrent process evicted a chunk.
+      // Pin every chunk the workers used or produced in one batched check
+      // (skipping chunks kept privately when persistent pinning was unavailable),
+      // falling back per-unit only if a concurrent process evicted a reused chunk.
       let flat_p_keys : Array[String] = []
       let flat_p_objs : Array[String] = []
       let mut k = 0
@@ -23699,13 +24338,16 @@ fn drv_build_targets_with_pin(
         let keys = miss_chunk_keys[k]
         let mut c = 0
         while c < keys.length() {
-          flat_p_keys.push(keys[c])
-          flat_p_objs.push(cache_dir + "/obj/" + keys[c] + ".o")
+          let co = cache_dir + "/obj/" + keys[c] + ".o"
+          if !unit_priv_objs.contains(co) {
+            flat_p_keys.push(keys[c])
+            flat_p_objs.push(co)
+          }
           c = c + 1
         }
         k = k + 1
       }
-      let all_miss_ok = flat_p_keys.length() > 0 &&
+      let all_miss_ok = flat_p_keys.length() == 0 ||
         drv_cas_pin_and_verify(world, cache_dir, pin, flat_p_keys, flat_p_objs)
       let redo : Array[Int] = []
       k = 0
@@ -23713,20 +24355,30 @@ fn drv_build_targets_with_pin(
         let keys = miss_chunk_keys[k]
         let mut ok_u = keys.length() > 0
         if ok_u && !all_miss_ok {
+          let p_keys_u : Array[String] = []
           let objs : Array[String] = []
           let mut c = 0
           while c < keys.length() {
-            objs.push(cache_dir + "/obj/" + keys[c] + ".o")
+            let co = cache_dir + "/obj/" + keys[c] + ".o"
+            if !unit_priv_objs.contains(co) {
+              p_keys_u.push(keys[c])
+              objs.push(co)
+            }
             c = c + 1
           }
-          ok_u = drv_cas_pin_and_verify(world, cache_dir, pin, keys, objs)
+          if p_keys_u.length() > 0 {
+            ok_u = drv_cas_pin_and_verify(world, cache_dir, pin, p_keys_u, objs)
+          }
         }
         if !ok_u {
           redo.push(k)
         } else {
           let mut c = 0
           while c < keys.length() {
-            new_chunk_keys.push(keys[c])
+            let co = cache_dir + "/obj/" + keys[c] + ".o"
+            if !unit_priv_objs.contains(co) {
+              new_chunk_keys.push(keys[c])
+            }
             c = c + 1
           }
         }
@@ -23781,56 +24433,70 @@ fn drv_build_targets_with_pin(
       let ukey = unit_keys[idx]
       let keys = miss_chunk_keys[rmi]
       let objs : Array[String] = []
+      let mut has_priv = false
       let mut c = 0
       while c < keys.length() {
-        objs.push(cache_dir + "/obj/" + keys[c] + ".o")
+        let co = cache_dir + "/obj/" + keys[c] + ".o"
+        match unit_priv_objs.get(co) {
+          Some(priv_p) => {
+            objs.push(priv_p)
+            has_priv = true
+          }
+          None => objs.push(co)
+        }
         c = c + 1
       }
       unit_objs[idx] = objs
       unit_chunk_keys[idx] = keys
-      let man = match drv_write_unit_manifest(world, cache_dir, ukey, keys, unit_sha_memo, unit_osha_updated) {
-        Err(e) => {
-          drv_cas_pin_close(world, pin)
-          return Err(e)
+      if !has_priv && drv_cas_pin_flush(world, pin) {
+        let man = match drv_write_unit_manifest(world, cache_dir, ukey, keys, unit_sha_memo, unit_osha_updated) {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return Err(e)
+          }
+          Ok(p) => p
         }
-        Ok(p) => p
+        let sz_m = fs_size(world, man)
+        let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
+        let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
+        unit_new_keys.push(ukey)
+        unit_new_sizes.push(
+          (if sz_m > 0L { sz_m } else { 0L }) +
+          (if sz_s > 0L { sz_s } else { 0L }) +
+          (if sz_y > 0L { sz_y } else { 0L }),
+        )
       }
-      let sz_m = fs_size(world, man)
-      let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
-      let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
-      unit_new_keys.push(ukey)
-      unit_new_sizes.push(
-        (if sz_m > 0L { sz_m } else { 0L }) +
-        (if sz_s > 0L { sz_s } else { 0L }) +
-        (if sz_y > 0L { sz_y } else { 0L }),
-      )
       rmi = rmi + 1
     }
     // Chunk objects (new or reused by this run) under their own keys.
     let seen_chunk : Map[String, Bool] = Map::new()
-    let mut nc = 0
-    while nc < new_chunk_keys.length() {
-      let ck = new_chunk_keys[nc]
-      if !seen_chunk.contains(ck) {
-        seen_chunk.set(ck, true)
-        let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
-        unit_new_keys.push(ck)
-        unit_new_sizes.push(if sz > 0L { sz } else { 0L })
+    if pin.lock_handle >= 0L {
+      let mut nc = 0
+      while nc < new_chunk_keys.length() {
+        let ck = new_chunk_keys[nc]
+        let co = cache_dir + "/obj/" + ck + ".o"
+        if !seen_chunk.contains(ck) && !unit_priv_objs.contains(co) {
+          seen_chunk.set(ck, true)
+          let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
+          unit_new_keys.push(ck)
+          unit_new_sizes.push(if sz > 0L { sz } else { 0L })
+        }
+        nc = nc + 1
       }
-      nc = nc + 1
-    }
-    let mut uoi = 0
-    while uoi < unit_osha_updated.length() {
-      let ck = unit_osha_updated[uoi]
-      if !seen_chunk.contains(ck) {
-        seen_chunk.set(ck, true)
-        let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
-        unit_new_keys.push(ck)
-        unit_new_sizes.push(if sz > 0L { sz } else { 0L })
+      let mut uoi = 0
+      while uoi < unit_osha_updated.length() {
+        let ck = unit_osha_updated[uoi]
+        let co = cache_dir + "/obj/" + ck + ".o"
+        if !seen_chunk.contains(ck) && !unit_priv_objs.contains(co) {
+          seen_chunk.set(ck, true)
+          let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
+          unit_new_keys.push(ck)
+          unit_new_sizes.push(if sz > 0L { sz } else { 0L })
+        }
+        uoi = uoi + 1
       }
-      uoi = uoi + 1
     }
-    if unit_new_keys.length() > 0 {
+    if unit_new_keys.length() > 0 && pin.lock_handle >= 0L {
       drv_cas_record_batch_and_evict_pinned(
         world,
         cache_dir,
@@ -27022,18 +27688,12 @@ fn drv_build_needed_objects(
   while k < n {
     if need[k] {
       let ckeys = dag.pkg_chunk_keys[k]
-      let olist = dag.pkg_obj_lists[k]
-      if ckeys.length() > 1 && olist.length() == ckeys.length() {
-        obj_keys[k] = ckeys
-        obj_paths[k] = olist
+      if ckeys.length() > 1 {
         let mut cki = 0
         while cki < ckeys.length() {
           drv_cas_pin_add(pin, ckeys[cki])
           cki = cki + 1
         }
-      } else {
-        obj_keys[k] = [dag.pkg_keys[k]]
-        obj_paths[k] = [dag.pkg_obj_paths[k]]
       }
       stub_paths[k] = dag.pkg_stub_paths[k]
       if dag.pkg_was_miss[k] {
@@ -27066,6 +27726,24 @@ fn drv_build_needed_objects(
   ) {
     Err(e) => return Err(e)
     Ok(_) => ()
+  }
+  k = 0
+  while k < n {
+    if need[k] {
+      let ckeys = dag.pkg_chunk_keys[k]
+      let olist = dag.pkg_obj_lists[k]
+      if ckeys.length() > 1 && olist.length() == ckeys.length() {
+        obj_keys[k] = ckeys
+        obj_paths[k] = olist
+      } else if olist.length() > 0 {
+        obj_keys[k] = [dag.pkg_keys[k]]
+        obj_paths[k] = olist
+      } else {
+        obj_keys[k] = [dag.pkg_keys[k]]
+        obj_paths[k] = [dag.pkg_obj_paths[k]]
+      }
+    }
+    k = k + 1
   }
   Ok(DrvNeededObjs::{
     obj_paths: obj_paths,
