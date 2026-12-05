@@ -342,6 +342,16 @@ printf '%s' "$CNT_WASM_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
   exit 1
 }
 
+CNT_WASM_BUILD_ERR="$("$PIONC" build --target wasm32 --profile=counters -o "$TMP/cnt_wasm.wasm" "$TMP/alloc_rc.pion" 2>&1 || true)"
+printf '%s' "$CNT_WASM_BUILD_ERR" | grep -q 'E_PROFILE_UNSUPPORTED_TARGET' || {
+  echo "FAIL: expected E_PROFILE_UNSUPPORTED_TARGET for build --target wasm32 --profile=counters, got: $CNT_WASM_BUILD_ERR" >&2
+  exit 1
+}
+if [ -e "$TMP/cnt_wasm.wasm" ]; then
+  echo "FAIL: build --target wasm32 --profile=counters wrote an output" >&2
+  exit 1
+fi
+
 RT_ERR="$(env -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB PION_RT_LIB="$TMP/fake.a" "$PIONC" build --profile -o "$TMP/rt_bin" "$TMP/alloc_rc.pion" 2>&1 || true)"
 printf '%s' "$RT_ERR" | grep -q 'E_PROFILE_RT_CONFLICT' || {
   echo "FAIL: expected E_PROFILE_RT_CONFLICT, got: $RT_ERR" >&2

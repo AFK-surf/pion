@@ -410,7 +410,11 @@ static int pion_prof_hw_open(uint64_t config, int group_fd) {
 
 static int pion_prof_hw_read_fd(int fd, uint64_t *out) {
     uint64_t v = 0;
-    if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return 0;
+    ssize_t r;
+    do {
+        r = read(fd, &v, sizeof(v));
+    } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof(v)) return 0;
     *out = v;
     return 1;
 }
@@ -466,11 +470,23 @@ static void pion_prof_hw_init(void) {
     errno = saved_errno;
 }
 
+/* A counter that stops reading mid-run makes the whole measurement unreliable:
+ * report it as unavailable rather than a partial or stale-window total. */
+static void pion_prof_hw_fail_locked(void) {
+    pion_prof_hw_close();
+    g_hw_counters_ok = 0;
+    g_hw_inst_accum = 0;
+    g_hw_cyc_accum = 0;
+}
+
 /* Adds the counts since the last (re)start to the accumulators. */
 static void pion_prof_hw_accum_locked(void) {
     if (!g_hw_counters_ok) return;
     uint64_t inst = 0, cyc = 0;
-    if (!pion_prof_hw_read(&inst, &cyc)) return;
+    if (!pion_prof_hw_read(&inst, &cyc)) {
+        pion_prof_hw_fail_locked();
+        return;
+    }
     if (inst >= g_hw_inst_start) g_hw_inst_accum += inst - g_hw_inst_start;
     if (cyc >= g_hw_cyc_start) g_hw_cyc_accum += cyc - g_hw_cyc_start;
     g_hw_inst_start = inst;
@@ -480,7 +496,10 @@ static void pion_prof_hw_accum_locked(void) {
 static void pion_prof_hw_restart_locked(void) {
     if (!g_hw_counters_ok) return;
     uint64_t inst = 0, cyc = 0;
-    if (!pion_prof_hw_read(&inst, &cyc)) return;
+    if (!pion_prof_hw_read(&inst, &cyc)) {
+        pion_prof_hw_fail_locked();
+        return;
+    }
     g_hw_inst_start = inst;
     g_hw_cyc_start = cyc;
 }
