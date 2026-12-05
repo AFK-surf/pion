@@ -544,6 +544,46 @@ static int run_sub_retained_window(void) {
     return 0;
 }
 
+static void *alloc_for_remote_free(void *arg) {
+    (void)arg;
+    unsigned *p = pion_alloc_uninit(8, PION_TAG_STRUCT, NULL);
+    *p = 42;
+    pion_rc_freeze(p);
+    return p;
+}
+
+static int run_sub_slab_trim(void) {
+    unsigned *first = pion_alloc_uninit(8, PION_TAG_STRUCT, NULL);
+    unsigned *live = pion_alloc_uninit(8, PION_TAG_STRUCT, NULL);
+    *live = 42;
+    uintptr_t first_addr = (uintptr_t)first;
+    pion_rc_dec(first);
+    pion_rt_trim();
+    assert(*live == 42);
+    void *recycled = pion_alloc_uninit(8, PION_TAG_STRUCT, NULL);
+    assert((uintptr_t)recycled == first_addr);
+    void *bumped = pion_alloc_uninit(8, PION_TAG_STRUCT, NULL);
+    assert((uintptr_t)bumped == (uintptr_t)live + sizeof(PionHeader) + 8);
+    pion_rc_dec(bumped);
+    pion_rc_dec(recycled);
+    pion_rc_dec(live);
+    pion_rt_trim();
+    pion_rt_trim();
+
+    /* The worker's live slot keeps its partial page mapped after TLS cleanup.
+     * The caller can reclaim the page once it receives the last remote free. */
+    pion_enter_mt();
+    pthread_t thread;
+    void *remote;
+    assert(pthread_create(&thread, NULL, alloc_for_remote_free, NULL) == 0);
+    assert(pthread_join(thread, &remote) == 0);
+    pion_rt_trim();
+    assert(*(unsigned *)remote == 42);
+    pion_rc_dec(remote);
+    pion_rt_trim();
+    return 0;
+}
+
 /* ============================================================================
  * Sub-test 4: Window control (pause / resume / reset)
  * ============================================================================ */
@@ -665,6 +705,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-foreign-cpu") == 0) return run_sub_foreign_cpu();
         if (strcmp(argv[1], "--sub-modes-off") == 0) return run_sub_modes_off();
         if (strcmp(argv[1], "--sub-retained-window") == 0) return run_sub_retained_window();
+        if (strcmp(argv[1], "--sub-slab-trim") == 0) return run_sub_slab_trim();
         if (strcmp(argv[1], "--sub-window") == 0) return run_sub_window();
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
@@ -705,7 +746,7 @@ int main(int argc, char **argv) {
     assert(p.stack_alloc_lines > 0 && p.stack_rc_lines > 0 && p.stack_backing_lines > 0);
     assert(p.stack_inuse_lines == 0);
     unlink(path);
-    printf("[1/9] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
+    printf("[1/10] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
 
     /* 2. Retained live-object test */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t2_%ld.raw", (long)getpid());
@@ -720,7 +761,7 @@ int main(int argc, char **argv) {
     assert(p.stack_inuse_count == 3);
     assert(p.stack_inuse_bytes == p.tag_inuse_bytes[PION_TAG_STRING]);
     unlink(path);
-    printf("[2/9] retained live-object tracking (inuse_count=3 exact): PASS\n");
+    printf("[2/10] retained live-object tracking (inuse_count=3 exact): PASS\n");
 
     /* 3. CPU SIGPROF stress inside qsort/memcpy */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t3_%ld.raw", (long)getpid());
@@ -741,7 +782,7 @@ int main(int argc, char **argv) {
     assert(p.stack_cpu_max_depth == 128);
     assert(p.truncated_cpu >= 1);
     unlink(path);
-    printf("[3/9] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
+    printf("[3/10] CPU SIGPROF stress in qsort/memcpy (samples=%" PRIu64 ", pcs=%" PRIu64
            ", stacks=%" PRIu64 ", max_depth=%" PRIu64 "): PASS\n",
            p.cpu_samples, p.cpu_pc_lines, p.stack_cpu_lines, p.stack_cpu_max_depth);
 
@@ -757,7 +798,7 @@ int main(int argc, char **argv) {
     /* ~120 ms of window CPU: ~30 samples at a 4 ms tick, ~120 at 1 ms. */
     assert(p.cpu_samples >= 10);
     unlink(path);
-    printf("[4/9] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
+    printf("[4/10] pause/resume/reset window isolation (exact count=3, short-window samples=%" PRIu64 "): PASS\n",
            p.cpu_samples);
 
     /* 5. Environment unsetenv isolation */
@@ -767,7 +808,7 @@ int main(int argc, char **argv) {
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     unlink(path);
-    printf("[5/9] child env unsetenv isolation: PASS\n");
+    printf("[5/10] child env unsetenv isolation: PASS\n");
 
     /* 6. pion_panic flush before abort() */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t6_%ld.raw", (long)getpid());
@@ -778,7 +819,7 @@ int main(int argc, char **argv) {
     assert(p.tag_alloc_cnt[PION_TAG_STRING] == 2);
     assert(p.tag_inuse_cnt[PION_TAG_STRING] == 2);
     unlink(path);
-    printf("[6/9] pion_panic pre-abort flush: PASS\n");
+    printf("[6/10] pion_panic pre-abort flush: PASS\n");
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t7_%ld.raw", (long)getpid());
     unlink(path);
@@ -788,7 +829,7 @@ int main(int argc, char **argv) {
     assert(p.cpu_samples >= FOREIGN_LANES * FOREIGN_ROUNDS);
     assert(p.stack_cpu_samples == p.cpu_samples && p.stack_cpu_max_depth == 1);
     unlink(path);
-    printf("[7/9] 4 kHz SIGPROF with short-lived foreign threads (%" PRIu64
+    printf("[7/10] 4 kHz SIGPROF with short-lived foreign threads (%" PRIu64
            " single-frame samples): PASS\n", p.cpu_samples);
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t8_%ld.raw", (long)getpid());
@@ -800,7 +841,7 @@ int main(int argc, char **argv) {
     assert(p.stack_alloc_lines == 0 && p.stack_rc_lines == 0 && p.stack_inuse_lines == 0);
     assert(p.reserved_bytes == 0 && p.peak_reserved_bytes == 0);
     unlink(path);
-    printf("[8/9] modes=0 (no SIGPROF handler, timer or samples): PASS\n");
+    printf("[8/10] modes=0 (no SIGPROF handler, timer or samples): PASS\n");
 
     snprintf(path, sizeof(path), "/tmp/pion_prof_t9_%ld.raw", (long)getpid());
     unlink(path);
@@ -810,9 +851,22 @@ int main(int argc, char **argv) {
     assert(p.stack_inuse_count == 1 && p.tag_inuse_cnt[PION_TAG_STRING] == 1);
     assert(p.stack_inuse_bytes > 0 && p.stack_inuse_bytes == p.tag_inuse_bytes[PION_TAG_STRING]);
     unlink(path);
-    printf("[9/9] retained and managed live bytes agree across pause/resume and reset: PASS\n");
+    printf("[9/10] retained and managed live bytes agree across pause/resume and reset: PASS\n");
 
-    printf("ALL 9/9 test_prof CHECKS PASSED\n");
+    snprintf(path, sizeof(path), "/tmp/pion_prof_slab_trim_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-slab-trim", path, "2", "997", "1", "1", 0);
+    parse_prof_file(path, &p);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == 5 && p.tag_free_cnt[PION_TAG_STRUCT] == 5);
+    assert(p.tag_inuse_cnt[PION_TAG_STRUCT] == 0 && p.stack_inuse_bytes == 0);
+    /* POSIX reserves 32 aligned pages at once. Trim released exactly the
+     * two pages that issued slots. The untouched VM reservation still counts. */
+    assert(p.peak_reserved_bytes == 32u * 65536u);
+    assert(p.reserved_bytes == 30u * 65536u);
+    unlink(path);
+    printf("[10/10] partial slab trim, live cursor reuse and remote free after owner exit\n");
+
+    printf("ALL 10/10 test_prof CHECKS PASSED\n");
     return 0;
 }
 

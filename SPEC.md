@@ -384,9 +384,12 @@ bench "bench name" {
 
 Native embedders can call `void pion_rt_trim(void)` at a phase boundary, outside
 drop callbacks. It returns fully free native slab pages visible to the calling
-thread and empties its medium-block cache. A page with live objects or slots
-held by other threads can stay mapped until another trim. Custom allocator
-overrides retain their ordinary small-block caching policy. On Wasm32 (and
+thread and empties its medium-block cache. Each thread issues slots on demand
+from its active 64 KiB page per size class. A partially issued page can be
+returned by its owner once all issued slots are free. Pages with live objects,
+slots held by other threads, or an active cursor on another thread can stay
+mapped until another trim. Custom allocator overrides retain their ordinary
+small-block caching policy. On Wasm32 (and
 native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
