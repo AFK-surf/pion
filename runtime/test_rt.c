@@ -7063,6 +7063,153 @@ static void test_st_slab_parent_first_reuse(void) {
     printf("  [PASS] test_st_slab_parent_first_reuse\n");
 }
 
+typedef struct {
+    void *ch;
+    int mode; /* 0 = seed multi-batch remote, 1 = consume+handoff all lists, 2 = shuffled exit, 3 = verify reuse */
+} SlabExitCtx;
+
+static SlabExitCtx g_slab_exit_ctx;
+
+static void slab_exit_worker(void *env) {
+    (void)env;
+    SlabExitCtx *ctx = &g_slab_exit_ctx;
+    static const uint32_t payloads[4] = {16u, 48u, 112u, 496u};
+    if (ctx->mode == 0) {
+        /* Allocate & freeze 200 objects per class (> 3 remote batches of 64) and send via channel. */
+        void *arr = pion_arr_new(800, 1);
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < 200; i++) {
+                uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+                p[0] = (uint64_t)((c << 16) | i);
+                pion_arr_push_owned(arr, (int64_t)(uintptr_t)p);
+            }
+        }
+        pion_chan_send(ctx->ch, (int64_t)(uintptr_t)arr);
+        pion_rc_dec(arr);
+        /* Also leave local_free + bump populated on exit. */
+        void *loc = pion_alloc(48u, PION_TAG_STRUCT, NULL);
+        pion_rc_dec(loc);
+    } else if (ctx->mode == 1) {
+        /* Receive & drop frozen array -> flushes >= 3 remote batches/class into g_slab_remote
+         * AND leaves partial remote_head (< 64) in TLS. Then pop 1 slot per class so
+         * pending_lists is populated, free 1 local slot so local_free is populated, and exit
+         * with local_free + remote_head + pending_lists + bump all simultaneously non-empty. */
+        int64_t v = 0;
+        assert(pion_chan_recv(ctx->ch, &v) == 1);
+        PionArray *arr = (PionArray *)(uintptr_t)v;
+        assert(pion_arr_len(arr) == 800);
+        for (int i = 0; i < 800; i++) {
+            uint64_t *p = (uint64_t *)(uintptr_t)arr->data[i];
+            int c = i / 200, idx = i % 200;
+            assert(p[0] == (uint64_t)((c << 16) | idx));
+        }
+        pion_rc_dec(arr);
+        /* Force one fresh bump allocation per class + one remote-list pop into pending_lists. */
+        void *held = pion_arr_new(4, 1);
+        for (int c = 0; c < 4; c++) {
+            uint64_t *a = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+            uint64_t *b = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+            a[0] = (uint64_t)(0xA000u + c);
+            b[0] = (uint64_t)(0xB000u + c);
+            pion_rc_dec(a);
+            pion_arr_push_owned(held, (int64_t)(uintptr_t)b);
+        }
+        pion_chan_send(ctx->ch, (int64_t)(uintptr_t)held);
+        pion_rc_dec(held);
+    } else if (ctx->mode == 2) {
+        /* Shuffled 32768-object alloc/free keeping 1/256 frozen across partial pages. */
+        enum { N = 32768 };
+        void **ptrs = (void **)malloc((size_t)N * sizeof(void *));
+        assert(ptrs != NULL);
+        for (int i = 0; i < N; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(48u, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)i ^ 0x55aa55aaULL;
+            ptrs[i] = p;
+        }
+        uint64_t x = 0x9e3779b97f4a7c15ULL;
+        for (int i = N - 1; i > 0; i--) {
+            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+            int j = (int)((x * 0x2545F4914F6CDD1DULL) % (uint64_t)(i + 1));
+            void *tmp = ptrs[i]; ptrs[i] = ptrs[j]; ptrs[j] = tmp;
+        }
+        void *kept = pion_arr_new(256, 1);
+        for (int i = 0; i < N; i++) {
+            if ((i & 255) == 0) {
+                pion_arr_push_owned(kept, (int64_t)(uintptr_t)ptrs[i]);
+            } else {
+                pion_rc_dec(ptrs[i]);
+            }
+        }
+        free(ptrs);
+        pion_chan_send(ctx->ch, (int64_t)(uintptr_t)kept);
+        pion_rc_dec(kept);
+    } else {
+        /* Verify handed-off pending_lists / local_free / remote_head slots are intact & reusable. */
+        void *objs[4 * 260];
+        int n = 0;
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < 260; i++) {
+                uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+                p[0] = (uint64_t)((c << 20) | i);
+                objs[n++] = p;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            uint64_t *p = (uint64_t *)objs[i];
+            int c = i / 260, idx = i % 260;
+            assert(p[0] == (uint64_t)((c << 20) | idx));
+            pion_rc_dec(p);
+        }
+    }
+}
+
+static void test_mt_slab_exit_handoff(void) {
+    void *ch = pion_chan_new(4, 1);
+    g_slab_exit_ctx.ch = ch;
+
+    g_slab_exit_ctx.mode = 0;
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+    g_slab_exit_ctx.mode = 1;
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+    int64_t v = 0;
+    assert(pion_chan_recv(ch, &v) == 1);
+    PionArray *held = (PionArray *)(uintptr_t)v;
+    assert(pion_arr_len(held) == 4);
+    for (int c = 0; c < 4; c++) {
+        uint64_t *b = (uint64_t *)(uintptr_t)held->data[c];
+        assert(b[0] == (uint64_t)(0xB000u + c));
+    }
+    pion_rc_dec(held);
+
+    g_slab_exit_ctx.mode = 3;
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+    g_slab_exit_ctx.mode = 2;
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+    assert(pion_chan_recv(ch, &v) == 1);
+    PionArray *kept = (PionArray *)(uintptr_t)v;
+    assert(pion_arr_len(kept) == 128);
+    for (int i = 0; i < 128; i++) {
+        uint64_t *p = (uint64_t *)(uintptr_t)kept->data[i];
+        assert((p[0] ^ 0x55aa55aaULL) < 32768u);
+    }
+    pion_rc_dec(kept);
+    pion_rc_dec(ch);
+    pion_rt_trim();
+    printf("[PASS] mt_slab_exit_handoff (O(1) 2-level remote list handoff + shuffled exit + trim)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -7148,6 +7295,7 @@ int main(int argc, char **argv) {
     test_mt_deep_freeze_and_tls_hotpaths();
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
+    test_mt_slab_exit_handoff();
 
     if (run_bench) {
         run_slab_bench();
