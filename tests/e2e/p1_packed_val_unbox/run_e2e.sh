@@ -170,6 +170,61 @@ fn wrap_opt_gen[T](x : T) -> Option[T] {
   Some(x)
 }
 
+struct Box2[T] {
+  v : (T, Int)
+}
+
+enum WrapE2[T] {
+  EA((T, Int))
+  EB
+}
+
+struct RecBox2[T] {
+  v : (T, Int)
+  next : Option[RecBox2[T]]
+}
+
+struct PackedHolder {
+  mut item : Option[Segment]
+}
+
+fn save_seg(s : Segment) -> Int {
+  s.a.id + s.b.id
+}
+
+fn shadow_save_packed(h : PackedHolder, k : Int) -> Unit {
+  let p = Segment::{ a: NodeId::{ id: k }, b: NodeId::{ id: k * 10 } }
+  let save_seg = fn(x : Segment) -> Unit { h.item = Some(x) }
+  save_seg(p)
+}
+
+fn box_mk[T](x : T) -> Box2[T] {
+  Box2::{ v: (x, 7) }
+}
+
+fn box_first[T](b : Box2[T]) -> T {
+  b.v.0
+}
+
+fn arr_mk[T](x : T) -> Array[(T, Int)] {
+  [(x, 1), (x, 2)]
+}
+
+fn we2_mk[T](x : T) -> WrapE2[T] {
+  WrapE2::EA((x, 9))
+}
+
+fn we2_first[T](e : WrapE2[T], def : T) -> T {
+  match e {
+    WrapE2::EA(p) => p.0
+    WrapE2::EB => def
+  }
+}
+
+fn rec_box_mk[T](x : T) -> RecBox2[T] {
+  RecBox2::{ v: (x, 11), next: None }
+}
+
 fn first_arr[T](xs : Array[T]) -> T {
   xs[0]
 }
@@ -497,6 +552,25 @@ fn check_maps_generics_and_match() -> Unit {
   must(first_arr([NodeId::{ id: 88 }]).id == 88, "first_arr[NodeId]")
   let mp_i = make_pair_gen(11, -22)
   must(first_pair_gen(mp_i) == 11 && mp_i.1 == -22, "make_pair_gen & first_pair_gen")
+  // P0-1 regression: generic structs/enums/recursive structs whose substituted fields become packed <=8B tuples
+  let bm_i = box_mk(3)
+  let bm_s = box_mk("hi" + "!")
+  must(bm_i.v.0 == 3 && bm_i.v.1 == 7 && box_first(Box2::{ v: (5, 6) }) == 5, "Box2[Int] mono packed tuple")
+  must(bm_s.v.0 == "hi!" && bm_s.v.1 == 7 && box_first(bm_s) == "hi!", "Box2[String] heap tuple")
+  let am_i = arr_mk(5)
+  must(am_i.length() == 2 && am_i[0].0 == 5 && am_i[1].1 == 2, "arr_mk[Int]")
+  let e2_i = we2_mk(13)
+  must(we2_first(e2_i, -1) == 13, "WrapE2[Int] mono packed tuple")
+  let rb_i = rec_box_mk(17)
+  must(rb_i.v.0 == 17 && rb_i.v.1 == 11 && rb_i.next.is_none(), "RecBox2[Int] recursive cycle")
+  // Shadowed closure storing 8B packed Segment into boxed Option[Segment]
+  let ph = PackedHolder::{ item: None }
+  shadow_save_packed(ph, 7)
+  let _ = save_seg(Segment::{ a: NodeId::{ id: 1 }, b: NodeId::{ id: 2 } })
+  match ph.item {
+    Some(sv) => must(sv.a.id == 7 && sv.b.id == 70, "shadow_save_packed Option[Segment]")
+    None => must(false, "shadow_save_packed None")
+  }
   let cap_v = add_vec(Vec2f::{ x: 1.0f, y: 2.0f }, Vec2f::{ x: 5.0f, y: 6.0f })
   let clo = fn(k : Float) -> Float { cap_v.x + cap_v.y + k }
   must(clo(2.0f) == 16.0f, "closure capture packed Vec2f")
@@ -596,6 +670,18 @@ pub fn maybe_node(i : Int) -> Option[NodeId] {
 pub fn first_val[T](xs : Array[T]) -> T {
   xs[0]
 }
+
+pub struct Box2[T] {
+  pub v : (T, Int)
+}
+
+pub fn box_mk[T](x : T) -> Box2[T] {
+  Box2::{ v: (x, 7) }
+}
+
+pub fn box_first[T](b : Box2[T]) -> T {
+  b.v.0
+}
 EOF
 cat > "$TMP_DIR/xpkg/app/pion.toml" << 'EOF'
 [package]
@@ -616,7 +702,9 @@ pub fn main(w : World) -> Int {
   let (a, b) = vlib::make_pair(-3, 9)
   let arr : Array[vlib::NodeId] = [n0, vlib::make_node(7)]
   let f0 = vlib::first_val(arr)
-  if n0.id != 0 || o0 != Some(n0) || on != None || v.x != 2.0f || v.y != 2.0f || a != -3 || b != 9 || f0.id != 0 {
+  let bx : vlib::Box2[Int] = vlib::Box2::{ v: (5, 6) }
+  let bm = vlib::box_mk(3)
+  if n0.id != 0 || o0 != Some(n0) || on != None || v.x != 2.0f || v.y != 2.0f || a != -3 || b != 9 || f0.id != 0 || vlib::box_first(bx) != 5 || bm.v.0 != 3 || bm.v.1 != 7 {
     panic("xpkg mismatch")
   }
   io_println(w, "XPKG_PACKED_OK")

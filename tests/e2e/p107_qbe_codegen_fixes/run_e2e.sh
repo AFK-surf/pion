@@ -43,6 +43,10 @@ mv = re.search(r"function [^\n]*\$[^\s(]*make_flat_val_pairs\([^\n]*\)\s*\{(.*?)
 assert mv, "make_flat_val_pairs not found in SSA"
 vbody = mv.group(1)
 assert "$pion_arr_new(l 0, w 16)" in vbody, f"val struct Array[ValIntPair] lost 16B flat stride:\n{vbody}"
+mvpk = re.search(r"function [^\n]*\$[^\s(]*make_packed_val_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
+assert mvpk, "make_packed_val_pairs not found in SSA"
+vpkbody = mvpk.group(1)
+assert "$pion_arr_new(l 0, w 0)" in vpkbody, f"val struct Array[ValPackedPair] lost 8B packed stride (w 0):\n{vpkbody}"
 mvn = re.search(r"function [^\n]*\$[^\s(]*make_flat_val_named_pairs\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert mvn, "make_flat_val_named_pairs not found in SSA"
 vnbody = mvn.group(1)
