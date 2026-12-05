@@ -965,6 +965,31 @@ static void test_sha256(void) {
         pion_rc_dec(h);
         pion_rc_dec(exp);
     }
+    /* Block-padding boundary lengths (55/56/63/64/65/119/120/128 bytes). */
+    static const struct {
+        int len;
+        const char *hex;
+    } bvecs[] = {
+        {55,  "595615dbe4f0f407ae397d08b4c2cb870cb9b0e11937416f950c5160acf9c005"},
+        {56,  "784f623b787495078e93ff28a25b581df0584055a7e71d8cd90c454716b92f51"},
+        {63,  "5ca3e1ef5207490eac01a795e5cc94d59582a5118bf9534665c8668d87aa647c"},
+        {64,  "2fcd5a0d60e4c941381fcc4e00a4bf8be422c3ddfafb93c809e8d1e2bfffae8e"},
+        {65,  "1b3cd1877ab2f2f19f7be001722554f336cb799df0329de0bb4c118dc6abc06d"},
+        {119, "faef67da856d6fd9c8d12f9ed0a4fefd3cf0ce085ab43e2907418d457e3c354b"},
+        {120, "c9512b08619c19fbb503c7da6b46ef20301e5f7a7a5f43989182398536f5c5c8"},
+        {128, "6c05be2c4268843ae47e68e611277ce62c02153f2f4d2e1e2a1a4b44f766cf74"}
+    };
+    char bbuf[128];
+    for (int i = 0; i < 128; i++) bbuf[i] = (char)('a' + (i % 26));
+    for (size_t i = 0; i < sizeof(bvecs) / sizeof(bvecs[0]); i++) {
+        void *s = pion_str_from_cstr(bbuf, bvecs[i].len);
+        void *h = pion_sha256_hex(s);
+        void *exp = pion_str_from_cstr(bvecs[i].hex, 64);
+        assert(pion_str_eq(h, exp) == 1);
+        pion_rc_dec(s);
+        pion_rc_dec(h);
+        pion_rc_dec(exp);
+    }
     printf("[PASS] sha256\n");
 }
 
@@ -2787,6 +2812,21 @@ static void test_arr_ergonomics_and_double_to_str(void) {
     assert((int32_t)pion_arr_get(ai4, 4) == 2147483647);
     pion_rc_dec(ai4);
 
+    /* pion_arr_sort_int on compact 1B uint8 array (unsigned order 0..255) */
+    void *ai1 = pion_arr_new(8, 2);
+    pion_arr_push(ai1, 255);
+    pion_arr_push(ai1, 128);
+    pion_arr_push(ai1, 0);
+    pion_arr_push(ai1, 127);
+    pion_arr_push(ai1, 1);
+    pion_arr_sort_int(ai1);
+    assert(pion_arr_get(ai1, 0) == 0);
+    assert(pion_arr_get(ai1, 1) == 1);
+    assert(pion_arr_get(ai1, 2) == 127);
+    assert(pion_arr_get(ai1, 3) == 128);
+    assert(pion_arr_get(ai1, 4) == 255);
+    pion_rc_dec(ai1);
+
     /* pion_arr_sort_str + pion_arr_join + pion_arr_reverse + pion_arr_clear (obj RC safety) */
     void *as = pion_arr_new(4, 1);
     void *s_c = pion_str_from_cstr("cherry", -1);
@@ -3825,6 +3865,34 @@ static void test_p22a_systems_io(int argc, char **argv) {
     pion_rc_dec(a1);
     pion_rc_dec(a2);
     pion_rc_dec(argv_arr);
+
+    /* 3b. Empty-argv & missing-binary contract across exec / capture / capture_bytes */
+    void *empty_argv = pion_arr_new(0, 1);
+    assert(pion_world_exec(w, empty_argv) == -1);
+    ec = 99;
+    void *emp_s = pion_world_exec_capture(w, empty_argv, &ec);
+    assert(ec == -1 && pion_str_len(emp_s) == 0);
+    pion_rc_dec(emp_s);
+    ec = 99;
+    void *emp_b = pion_world_exec_capture_bytes(w, empty_argv, &ec);
+    assert(ec == -1 && pion_bytes_len(emp_b) == 0);
+    pion_rc_dec(emp_b);
+    pion_rc_dec(empty_argv);
+
+    void *miss_argv = pion_arr_new(1, 1);
+    void *miss_bin = pion_str_from_cstr("__pion_nonexistent_exec_cmd_w5__", -1);
+    pion_arr_push(miss_argv, (int64_t)(uintptr_t)miss_bin);
+    assert(pion_world_exec(w, miss_argv) == 127);
+    ec = 0;
+    void *miss_s = pion_world_exec_capture(w, miss_argv, &ec);
+    assert(ec == 127 && pion_str_len(miss_s) == 0);
+    pion_rc_dec(miss_s);
+    ec = 0;
+    void *miss_b = pion_world_exec_capture_bytes(w, miss_argv, &ec);
+    assert(ec == 127 && pion_bytes_len(miss_b) == 0);
+    pion_rc_dec(miss_b);
+    pion_rc_dec(miss_bin);
+    pion_rc_dec(miss_argv);
 
     /* 4. pion_world_read_line via redirected stdin pipe (CRLF, empty line, long line, EOF) */
 #ifdef _WIN32
