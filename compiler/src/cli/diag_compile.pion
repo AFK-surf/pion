@@ -158,37 +158,59 @@ fn drv_diag_cap_label(s : String, max_bytes : Int) -> String {
 }
 
 ///|
-/// Split `p` into `(canonical_parent_dir, basename)`.
+/// Split raw host path `p` (without lexically collapsing `..` before symlinks)
+/// into `(canonical_parent_dir, basename)`, respecting host path separators
+/// (only `/` on POSIX; `/` and `\` on Windows).
 fn drv_diag_parent_and_base(world : World, p : String) -> (String, String) {
-  let norm = drv_normalize_path(p)
-  let n = norm.length()
+  let is_win = c_cli_is_windows() != 0
+  let is_sep = fn(ch : Int) -> Bool { ch == 47 || (is_win && ch == 92) }
+  let n = p.length()
   let mut end = n
-  while end > 1 && (str_code_at(norm, end - 1) == 47 || str_code_at(norm, end - 1) == 92) {
+  while end > 1 && is_sep(str_code_at(p, end - 1)) {
     end = end - 1
   }
   let mut sep = end - 1
   while sep >= 0 {
-    let ch = str_code_at(norm, sep)
-    if ch == 47 || ch == 92 {
+    if is_sep(str_code_at(p, sep)) {
       break
     }
     sep = sep - 1
   }
   if sep < 0 {
-    (drv_cstub_canon_path(world, "."), slice_str(norm, 0, end))
-  } else {
-    let parent = if sep == 0 {
-      slice_str(norm, 0, 1)
-    } else {
-      slice_str(norm, 0, sep)
+    if is_win && end >= 2 && str_code_at(p, 1) == 58 {
+      let drive = slice_str(p, 0, 2)
+      let base = slice_str(p, 2, end)
+      if base == "" || base == "." || base == ".." {
+        return (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+      }
+      return (drv_cstub_canon_path(world, drive), base)
     }
-    (drv_cstub_canon_path(world, parent), slice_str(norm, sep + 1, end))
+    let base = slice_str(p, 0, end)
+    if base == "" || base == "." || base == ".." {
+      (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+    } else {
+      (drv_cstub_canon_path(world, "."), base)
+    }
+  } else {
+    let base = slice_str(p, sep + 1, end)
+    if base == "" || base == "." || base == ".." {
+      return (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+    }
+    let parent = if sep == 0 {
+      slice_str(p, 0, 1)
+    } else if is_win && sep == 2 && str_code_at(p, 1) == 58 {
+      slice_str(p, 0, 3)
+    } else {
+      slice_str(p, 0, sep)
+    }
+    (drv_cstub_canon_path(world, parent), base)
   }
 }
 
 ///|
 /// Return true when `path_a` and `path_b` denote the same directory entry even
-/// if the file does not exist yet (accounting for case-insensitive filesystems).
+/// if the file does not exist yet (using the real parent directory's case and
+/// normalization rules via `pion_cli_same_absent_name`).
 fn drv_diag_same_target_path(
   world : World,
   path_a : String,
@@ -206,7 +228,7 @@ fn drv_diag_same_target_path(
   if ba == bb {
     return true
   }
-  c_cli_dir_is_case_insensitive(drv_cpath(pa)) != 0 && drv_ascii_lower(ba) == drv_ascii_lower(bb)
+  c_cli_same_absent_name(drv_cpath(pa), drv_cpath(ba), drv_cpath(bb)) != 0
 }
 
 ///|

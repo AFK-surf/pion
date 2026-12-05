@@ -476,6 +476,96 @@ with tempfile.TemporaryDirectory() as temp:
         assert "overlaps" in miss_ci_res.stderr, miss_ci_res.stderr
         assert not miss_a.exists() and not miss_b.exists(), "created case-folded missing input!"
 
+        # Unicode case/normalization equivalence on case-insensitive volumes (`État` vs `état`; plus NFD on macOS).
+        uni_a = root / "État_R8.pion"
+        uni_targets = [root / "état_R8.pion"]
+        if sys.platform == "darwin":
+            uni_targets.append(root / "E\u0301tat_R8.pion")
+        for uni_diag in uni_targets:
+            uni_res = subprocess.run(
+                [pionc, "build", f"--diag-compile={uni_diag}", "-o", root / "uni_ci_out", uni_a],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert uni_res.returncode != 0
+            assert "overlaps" in uni_res.stderr, uni_res.stderr
+            assert not uni_a.exists() and not uni_diag.exists(), f"created Unicode-equivalent input {uni_diag}!"
+
+    # POSIX symlink + `..`: out-of-tree `.pion` path reached via an in-tree symlink MUST
+    # match the direct out-of-tree path (do not lexically collapse `..` before resolving links).
+    if sys.platform != "win32":
+        sym_assets = root / "sym_assets"
+        (sym_assets / "tmp").mkdir(parents=True)
+        sym_link = src / "scratch_r8"
+        sym_link.symlink_to(sym_assets / "tmp")
+        out_tree_direct = sym_assets / "labels.pion"
+        out_tree_via_link = src / "scratch_r8" / ".." / "labels.pion"
+        try:
+            for idx, rep_target in enumerate((out_tree_direct, out_tree_via_link)):
+                sr = subprocess.run(
+                    [pionc, "build", f"--diag-compile={rep_target}", "-o", root / f"sym_dotdot_out_{idx}", src],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                assert sr.returncode == 0, f"out-of-tree symlink+.. run {idx} failed: {sr.stderr}"
+                assert json.loads(out_tree_direct.read_text(encoding="utf-8"))["ok"] is True
+        finally:
+            sym_link.unlink()
+
+    # POSIX RLIMIT_FSIZE with default SIGXFSZ disposition: writing a report exceeding RLIMIT_FSIZE
+    # MUST NOT kill the successful build with SIGXFSZ, MUST warn, MUST keep the prior report valid,
+    # and a subsequent build without the limit MUST succeed and refresh it.
+    if sys.platform != "win32":
+        import resource
+        fsize_ssa = root / "fsize_single.ssa"
+        fsize_rep = root / "fsize_rep.json"
+        fsize_cas = root / "cas_fsize"
+        fsize_env = dict(env, PION_CACHE_DIR=str(fsize_cas))
+        subprocess.run(
+            [pionc, "build", "--emit-ssa", str(fsize_ssa), f"--diag-compile={fsize_rep}", single],
+            env=fsize_env,
+            check=True,
+        )
+        prior_bytes = fsize_rep.read_bytes()
+        ssa_len = fsize_ssa.stat().st_size
+        rep_len = len(prior_bytes)
+        if rep_len > ssa_len + 20:
+            limit_bytes = (ssa_len + rep_len) // 2
+
+            _, fsize_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+            def set_fsize_limit():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (limit_bytes, fsize_hard))
+
+            lim_res = subprocess.run(
+                [pionc, "build", "--emit-ssa", str(fsize_ssa), f"--diag-compile={fsize_rep}", single],
+                env=fsize_env,
+                preexec_fn=set_fsize_limit,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert lim_res.returncode == 0, f"RLIMIT_FSIZE killed or failed build: rc={lim_res.returncode} stderr={lim_res.stderr!r}"
+            assert "warning: could not write compile diagnostics" in lim_res.stderr, lim_res.stderr
+            assert fsize_rep.read_bytes() == prior_bytes, "RLIMIT_FSIZE corrupted prior valid report!"
+            rec_res = subprocess.run(
+                [pionc, "build", "--emit-ssa", str(fsize_ssa), f"--diag-compile={fsize_rep}", single],
+                env=fsize_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert rec_res.returncode == 0, f"post-RLIMIT_FSIZE recovery failed: {rec_res.stderr!r}"
+            assert json.loads(fsize_rep.read_text(encoding="utf-8"))["ok"] is True
+
     # Read-only parent directory (0555) with writable existing report vs non-report file,
     # plus 250-byte filename creation & refresh.
     if sys.platform != "win32":
