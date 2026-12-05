@@ -63,6 +63,7 @@ with tempfile.TemporaryDirectory() as temp:
         result = diag.read_text(encoding="utf-8")
         assert len(result.splitlines()) <= 40
         document = json.loads(result)
+        assert document["schema"] == "pionc.diag.compile.v1", document
         assert document["ok"] and document["wall_ms"] >= 0
         assert sum(document["cas"]["miss_reasons"].values()) == document["cas"]["miss"]
         return dest, document
@@ -311,4 +312,92 @@ with tempfile.TemporaryDirectory() as temp:
         assert "overlaps" in fail_ext.stderr, fail_ext.stderr
         assert guard_file.read_bytes() == orig_bytes, f"overwrote {guard_file} on incomplete build!"
 
-print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, virtual-ws/ext-dep/c-stub guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")
+    # Unrelated JSON that merely contains ok/critical_path/cas (without exact schema) MUST NOT be overwritten,
+    # even on a successful build.
+    spoof_json = root / "spoof_other_tool.json"
+    spoof_bytes = b'{"ok":true,"critical_path":{},"cas":{}}\n'
+    spoof_json.write_bytes(spoof_bytes)
+    spoof_res = subprocess.run(
+        [pionc, "build", f"--diag-compile={spoof_json}", "-o", root / "spoof_out", single],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert spoof_res.returncode != 0
+    assert "overlaps" in spoof_res.stderr, spoof_res.stderr
+    assert spoof_json.read_bytes() == spoof_bytes, "overwrote unrelated JSON without schema!"
+
+    # Existing symlink (even pointing to a valid v1 report) MUST NOT be replaced on POSIX.
+    if sys.platform != "win32":
+        valid_rep = root / "valid_target_rep.json"
+        _, _ = build("valid_rep_seed", diag=valid_rep)
+        sym_rep = root / "sym_rep.json"
+        sym_rep.symlink_to(valid_rep)
+        sym_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={sym_rep}", "-o", root / "sym_out", single],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert sym_res.returncode != 0
+        assert "overlaps" in sym_res.stderr, sym_res.stderr
+        assert sym_rep.is_symlink(), "replaced symlink with regular file!"
+
+    # Failed build: refusing a non-report target MUST preserve BOTH the file AND the compile error!
+    bad_fn = root / "bad_fn.pion"
+    bad_fn.write_text("pub fn main(w : World) -> Int { missing_fn_r5() }\n", encoding="utf-8")
+    keep_txt = root / "keep_fail.txt"
+    keep_txt_bytes = b"do not clobber\n"
+    keep_txt.write_bytes(keep_txt_bytes)
+    bad_keep = subprocess.run(
+        [pionc, "build", f"--diag-compile={keep_txt}", "-o", root / "bad_keep_out", bad_fn],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert bad_keep.returncode != 0
+    assert keep_txt.read_bytes() == keep_txt_bytes, "overwrote keep_fail.txt on failed build!"
+    assert "missing_fn_r5" in bad_keep.stderr, f"compile error swallowed: {bad_keep.stderr!r}"
+    assert "overlaps" in bad_keep.stderr, f"missing overlap diag: {bad_keep.stderr!r}"
+
+    # Failed build reusing a genuine prior v1 report updates it in-place to ok=false and keeps compile error.
+    reuse_rep = root / "reuse_rep.json"
+    _, reuse_ok = build("reuse_seed", diag=reuse_rep)
+    assert reuse_ok["ok"] is True
+    bad_reuse = subprocess.run(
+        [pionc, "build", f"--diag-compile={reuse_rep}", "-o", root / "bad_reuse_out", bad_fn],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert bad_reuse.returncode != 0
+    assert "missing_fn_r5" in bad_reuse.stderr, bad_reuse.stderr
+    assert json.loads(reuse_rep.read_text(encoding="utf-8"))["ok"] is False
+
+    # Explicit PION_RT_LIB passed on a normal native build MUST NOT be overwritten.
+    rt_lib_env = os.environ.get("PION_RT_LIB", "")
+    if rt_lib_env and Path(rt_lib_env).is_file():
+        rt_copy = root / "rt_copy.a"
+        rt_bytes = Path(rt_lib_env).read_bytes()
+        rt_copy.write_bytes(rt_bytes)
+        rt_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={rt_copy}", "-o", root / "rt_out", single],
+            env=dict(env, PION_RT_LIB=str(rt_copy)),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert rt_res.returncode != 0
+        assert "overlaps" in rt_res.stderr, rt_res.stderr
+        assert rt_copy.read_bytes() == rt_bytes, "overwrote PION_RT_LIB!"
+
+print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, closed-world ownership guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")

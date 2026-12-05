@@ -10,11 +10,7 @@ struct DrvCompileDiag {
   mut cas_scope : String
   mut racy_stat_reads : Int
   prior_sources : Map[String, String]
-  protected_exact : Map[String, Bool]
-  protected_inodes : Map[String, Bool]
-  protected_folded : Map[String, Bool]
-  protected_pending : Map[String, Bool]
-  mut discovery_complete : Bool
+  protected_outputs : Map[String, Bool]
 }
 
 ///|
@@ -34,90 +30,20 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
   Some(DrvCompileDiag::{
     started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
     hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
-    protected_exact: Map([]), protected_inodes: Map([]), protected_folded: Map([]),
-    protected_pending: Map([]), discovery_complete: false,
+    protected_outputs: Map([]),
   })
 }
 
 ///|
-fn drv_diag_case_insensitive_host() -> Bool {
-  if c_cli_is_windows() != 0 {
-    return true
-  }
-  let ptr = c_cli_uname_sm()
-  if !ptr_is_null(ptr) {
-    let s = cstr_to_str(ptr)
-    ptr_free(ptr)
-    return drv_starts_with(s, "Darwin")
-  }
-  false
-}
-
-///|
-fn drv_diag_path_key(world : World, p : String) -> String {
-  if p == "" {
-    return ""
-  }
-  let canon = drv_cstub_canon_path(world, p)
-  if drv_diag_case_insensitive_host() {
-    drv_ascii_lower(canon)
-  } else {
-    canon
-  }
-}
-
-///|
-fn drv_diag_inode_key(p : String) -> String {
-  if p == "" || c_cli_is_windows() != 0 {
-    return ""
-  }
-  let ptr = c_cli_stat_fp(drv_cpath(p), 0L)
-  if ptr_is_null(ptr) {
-    return ""
-  }
-  let raw = cstr_to_str(ptr)
-  ptr_free(ptr)
-  let parts = raw.split(":")
-  if parts.length() >= 3 {
-    "ino:" + parts[1] + ":" + parts[2]
-  } else {
-    ""
-  }
-}
-
-///|
-fn drv_diag_same_path(world : World, a : String, b : String) -> Bool {
-  if a == "" || b == "" {
-    return false
-  }
-  let ia = drv_diag_inode_key(a)
-  let ib = drv_diag_inode_key(b)
-  if ia != "" && ib != "" {
-    return ia == ib
-  }
-  drv_diag_path_key(world, a) == drv_diag_path_key(world, b)
-}
-
-///|
-fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : String) -> Unit {
+fn drv_diag_record_output(world : World, diag : Option[DrvCompileDiag], p : String) -> Unit {
   if p == "" {
     return
   }
   match diag {
     Some(d) => {
       let canon = drv_cstub_canon_path(world, p)
-      let folded = drv_diag_path_key(world, p)
-      let ik = drv_diag_inode_key(p)
       if canon != "" {
-        d.protected_exact.set(canon, true)
-      }
-      if folded != "" {
-        d.protected_folded.set(folded, true)
-      }
-      if ik != "" {
-        d.protected_inodes.set(ik, true)
-      } else if folded != "" && !drv_is_regular_file(p) {
-        d.protected_pending.set(folded, true)
+        d.protected_outputs.set(canon, true)
       }
     }
     None => ()
@@ -125,51 +51,109 @@ fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : Strin
 }
 
 ///|
-fn drv_diag_protect_paths(world : World, diag : Option[DrvCompileDiag], paths : Array[String]) -> Unit {
-  match diag {
-    Some(_) => {
+/// Strict structural validator for a prior `pionc.diag.compile.v1` JSON report:
+/// requires a complete JSON object (<= 64 KiB, no trailing bytes) containing
+/// exclusively the 7 v1 top-level fields with matching JSON value types and
+/// `"schema": "pionc.diag.compile.v1"`.
+fn drv_diag_is_own_report(world : World, p : String) -> Bool {
+  let sz = fs_size(world, p)
+  if sz <= 0L || sz > 65536L {
+    return false
+  }
+  let txt = match fs_read(world, p) {
+    Ok(t) => t
+    Err(_) => return false
+  }
+  match drv_json_parse(txt) {
+    Ok(DjObj(keys, vals)) => {
+      let mut has_schema = false
+      let mut has_ok = false
+      let mut has_target = false
+      let mut has_wall = false
+      let mut has_crit = false
+      let mut has_top = false
+      let mut has_cas = false
       let mut i = 0
-      while i < paths.length() {
-        drv_diag_protect_path(world, diag, paths[i])
+      while i < keys.length() {
+        let k = keys[i]
+        let v = vals[i]
+        if k == "schema" {
+          if has_schema {
+            return false
+          }
+          match v {
+            DjStr(s, _) =>
+            if s == "pionc.diag.compile.v1" {
+              has_schema = true
+            } else {
+              return false
+            }
+            _ => return false
+          }
+        } else if k == "ok" {
+          if has_ok {
+            return false
+          }
+          match v {
+            DjBool(_) => has_ok = true
+            _ => return false
+          }
+        } else if k == "target" {
+          if has_target {
+            return false
+          }
+          match v {
+            DjStr(_, _) => has_target = true
+            _ => return false
+          }
+        } else if k == "wall_ms" {
+          if has_wall {
+            return false
+          }
+          match v {
+            DjNum(_) => has_wall = true
+            _ => return false
+          }
+        } else if k == "critical_path" {
+          if has_crit {
+            return false
+          }
+          match v {
+            DjObj(_, _) => has_crit = true
+            _ => return false
+          }
+        } else if k == "top_units" {
+          if has_top {
+            return false
+          }
+          match v {
+            DjArr(_) => has_top = true
+            _ => return false
+          }
+        } else if k == "cas" {
+          if has_cas {
+            return false
+          }
+          match v {
+            DjObj(_, _) => has_cas = true
+            _ => return false
+          }
+        } else {
+          return false
+        }
         i = i + 1
       }
+      has_schema && has_ok && has_target && has_wall && has_crit && has_top && has_cas
     }
-    None => ()
+    _ => false
   }
 }
 
 ///|
-fn drv_diag_is_protected(world : World, d : DrvCompileDiag, p : String) -> Bool {
-  let canon = drv_cstub_canon_path(world, p)
-  if canon != "" && d.protected_exact.contains(canon) {
-    return true
-  }
-  let folded = drv_diag_path_key(world, p)
-  let ik = drv_diag_inode_key(p)
-  if ik != "" {
-    if d.protected_inodes.contains(ik) {
-      return true
-    }
-    return folded != "" && d.protected_pending.contains(folded)
-  }
-  folded != "" && d.protected_folded.contains(folded)
-}
-
-///|
-fn drv_diag_looks_like_existing_report(world : World, p : String) -> Bool {
-  match fs_read(world, p) {
-    Ok(txt) =>
-    drv_starts_with(txt, "{\"ok\":") &&
-    drv_find_substr(txt, "\"critical_path\":", 0) >= 0 &&
-    drv_find_substr(txt, "\"cas\":", 0) >= 0
-    Err(_) => false
-  }
-}
-
-///|
-/// Single publish gate for `--diag-compile`: rejects any overlap with protected
-/// inputs/artifacts, and when input discovery did not complete (early failure),
-/// preserves unknown pre-existing regular files that are not prior diag reports.
+/// Closed-world publish gate for `--diag-compile`: creates a missing target
+/// path or updates an existing regular file strictly parsed as a prior
+/// `pionc.diag.compile.v1` report; refuses to overwrite any build output,
+/// symlink/reparse point, directory, other existing file, or inaccessible path.
 /// Returns `0` when published or downgraded to an IO warning, `1` on conflict.
 fn drv_diag_publish_report(
   world : World,
@@ -179,13 +163,28 @@ fn drv_diag_publish_report(
   final_ok : Bool,
 ) -> Int {
   let report = drv_diag_compile_report(world, d, target, final_ok)
-  if drv_diag_is_protected(world, d, diag_path) {
-    io_eprintln(world, "error: compile diagnostics path overlaps a build input or artifact")
+  let canon = drv_cstub_canon_path(world, diag_path)
+  if canon != "" && d.protected_outputs.contains(canon) {
+    io_eprintln(world, "error: compile diagnostics path overlaps a build output: " + diag_path)
     return 1
   }
-  if !d.discovery_complete && drv_is_regular_file(diag_path) &&
-  !drv_diag_looks_like_existing_report(world, diag_path) {
-    io_eprintln(world, "error: compile diagnostics path overlaps an existing file on an incomplete build")
+  let kind = c_fs_lstat_kind(drv_cpath(diag_path))
+  if kind == 0 {
+    // Confirmed absent on this filesystem: safe to create.
+  } else if kind == 1 {
+    if !drv_diag_is_own_report(world, diag_path) {
+      io_eprintln(
+        world,
+        "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+      )
+      return 1
+    }
+  } else {
+    io_eprintln(
+      world,
+      "error: compile diagnostics path overlaps an existing non-regular entry or inaccessible path: " +
+      diag_path,
+    )
     return 1
   }
   if !drv_write_text_atomic(world, diag_path, report) {
@@ -311,7 +310,7 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     "wasm_prepare", "wasm_outline", "wasm_compile", "workspace_objects", "serial_emit_and_rc", "link",
   ]
   let out = StringBuilder()
-  out.write_string("{\"ok\":" + (if ok { "true" } else { "false" }) +
+  out.write_string("{\"schema\":\"pionc.diag.compile.v1\",\"ok\":" + (if ok { "true" } else { "false" }) +
     ",\"target\":" + json_quote(target) + ",\"wall_ms\":" + wall.to_string() +
     ",\n  \"critical_path\":{")
   let mut i = 0
