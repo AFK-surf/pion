@@ -49,7 +49,6 @@ struct PirEmit {
   loop_breaks : Array[String]
   loop_conts : Array[String]
   fn_span : Span
-  sq_cache : Map[String, String]
   var_aliases : Map[String, String]
 }
 
@@ -817,57 +816,66 @@ fn pir_same_file_allowed(g : QbeGen, cpkg : String, item : String) -> Bool {
 }
 
 ///|
-fn pir_stmts_have_non_pir_rc_or_str(stmts : Array[Stmt]) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SLet(_, _, _, e, _) | SExpr(e, _) | SAssign(_, e, _) | SReturn(Some(e), _) =>
-        match e {
-          EMethodCall(_, m, _, _) =>
-            if m == "to_string" || m == "length" || m == "push" {
-              return true
-            }
-          EString(_, _) | EArrayLit(_, _) => return true
-          _ => ()
-        }
-      _ => ()
+///|
+/// Cached per-package PIR lowering helper so callees referenced from many
+/// callers are lowered at most once per `QbeGen`.
+fn pir_lower_fn_cached(
+  lg : LG,
+  tc : TypeChecker,
+  fd : FnDecl,
+  fi : FnInfo,
+  key : String,
+) -> Option[LFnDef] {
+  match lg.pir_fn_cache.get(key) {
+    Some(cached) => cached
+    None => {
+      let res = pir_lower_fn(lg, tc, fd, fi)
+      lg.pir_fn_cache.set(key, res)
+      res
     }
-    i = i + 1
   }
-  false
 }
 
 ///|
-/// Returns true if `key` resolves to a small non-PIR function (same-file when
-/// `unit_mode`) whose body legacy `qbe.pion` would inline (e.g. a tuple-returning
-/// helper that allocates temporary `String`s and drops them early).
+/// Returns true if `key` resolves to a small loop-free, closure-free non-PIR
+/// function (same-file when `unit_mode`) whose body legacy `qbe.pion` would
+/// inline (e.g. a tuple-returning helper that allocates temporary `String`s and
+/// drops them early).
 fn pir_is_small_non_pir_inline_callee(g : QbeGen, lg : LG, key : String) -> Bool {
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
+      if !pir_same_file_allowed(g, cpkg, item) {
+        return false
+      }
+      match lg.pir_small_non_pir_cache.get(key) {
+        Some(cached) => return cached
+        None => ()
+      }
       let cfd = cfi.decl
-      if cfd.is_verify ||
+      let res = if cfd.is_verify ||
         cfd.type_params.length() != 0 ||
         cfd.type_bounds.length() != 0 ||
         cfd.body.length() == 0 ||
         cfd.body.length() > 10 {
-        return false
-      }
-      if !pir_same_file_allowed(g, cpkg, item) {
-        return false
-      }
-      if !ctc.pir_checked_fns.contains(span_key(cfd.span)) {
-        return true
-      }
-      // Signature is PIR-eligible (e.g. `(Int) -> (Int, Int)`), check if body
-      // actually uses non-PIR types like `String` (early drop inlining).
-      if pir_stmts_have_non_pir_rc_or_str(cfd.body) {
-        match pir_lower_fn(lg, ctc, cfd, cfi) {
-          Some(clfn) => !pir_body_eligible(g, lg, clfn)
-          None => true
-        }
-      } else {
         false
+      } else {
+        // Match legacy `qbe.pion`'s loop-free, closure-free inline cost predicate
+        // so unrelated edits in loop/closure callees (e.g. `p144`) never flip a
+        // caller's PIR eligibility or cross-chunk cache stability.
+        let icost = qbe_stmts_inline_cost_in(cfd.body, cfd.name, false, 0)
+        if icost < 0 || icost > 48 {
+          false
+        } else if !ctc.pir_checked_fns.contains(span_key(cfd.span)) {
+          true
+        } else {
+          match pir_lower_fn_cached(lg, ctc, cfd, cfi, key) {
+            Some(clfn) => !pir_body_eligible(g, lg, clfn)
+            None => true
+          }
+        }
       }
+      lg.pir_small_non_pir_cache.set(key, res)
+      res
     }
     None => false
   }
@@ -1082,13 +1090,35 @@ fn pir_block_has_loop(blk : LBlock) -> Bool {
 }
 
 ///|
+/// Returns true iff every control-flow path through `blk` terminates in `LSReturn`.
+fn pir_block_always_returns(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSReturn(_) => return true
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_always_returns(tb) && pir_block_always_returns(eb) {
+          return true
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 /// Pure PIR-to-PIR early-return elimination for acyclic inlining candidates:
 /// turns `if c { return e1 }; rest` into `let __iret = if c { e1 } else { rest }; __iret`.
+/// Any branch that contains an `LSReturn` MUST return on all of its paths
+/// (`pir_block_always_returns`); partial-return branches return `None` cleanly
+/// so continuation code (`rest`) can never be dropped.
 fn pir_elim_early_returns_from(
   stmts : Array[LStmt],
   idx : Int,
   tail : Option[LExpr],
   ret_ty : Ty,
+  next_id : Array[Int],
 ) -> Option[LBlock] {
   let out : Array[LStmt] = []
   let mut i = idx
@@ -1106,12 +1136,16 @@ fn pir_elim_early_returns_from(
         if dest.length() != 0 {
           return None
         }
-        let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty) {
+        if (tb_has && !pir_block_always_returns(tb)) ||
+          (eb_has && !pir_block_always_returns(eb)) {
+          return None
+        }
+        let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty, next_id) {
           Some(rb) => rb
           None => return None
         }
         let tb2 = if tb_has {
-          match pir_elim_early_returns_from(tb.stmts, 0, tb.tail, ret_ty) {
+          match pir_elim_early_returns_from(tb.stmts, 0, tb.tail, ret_ty, next_id) {
             Some(b) => b
             None => return None
           }
@@ -1119,7 +1153,7 @@ fn pir_elim_early_returns_from(
           l_concat_block(tb.stmts, rest)
         }
         let eb2 = if eb_has {
-          match pir_elim_early_returns_from(eb.stmts, 0, eb.tail, ret_ty) {
+          match pir_elim_early_returns_from(eb.stmts, 0, eb.tail, ret_ty, next_id) {
             Some(b) => b
             None => return None
           }
@@ -1128,7 +1162,9 @@ fn pir_elim_early_returns_from(
         } else {
           l_concat_block(eb.stmts, rest)
         }
-        let rname = "__iret_" + i.to_string()
+        let rid = next_id[0]
+        next_id[0] = rid + 1
+        let rname = "__iret_" + rid.to_string()
         let _ = ity
         out.push(LSIf(c, tb2, eb2, rname, ret_ty))
         return Some(LBlock::{ stmts: out, tail: Some(LVar(rname, ret_ty)) })
@@ -1297,36 +1333,37 @@ struct PirInlineCtx {
   lg : LG
   mut next_id : Int
   mut budget_used : Int
-  cache : Map[String, Option[PirInlineCand]]
   stack : Array[String]
 }
 
 ///|
 fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand] {
-  match ctx.cache.get(key) {
-    Some(cached) => return cached
-    None => ()
-  }
-  let res : Option[PirInlineCand] = match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
+  match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
+      if !pir_same_file_allowed(ctx.g, cpkg, item) {
+        return None
+      }
+      match ctx.lg.pir_inline_cand_cache.get(key) {
+        Some(cached) => return cached
+        None => ()
+      }
       let cfd = cfi.decl
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
-      if cfd.is_verify ||
+      let res : Option[PirInlineCand] = if cfd.is_verify ||
         cfd.type_params.length() != 0 ||
         cfd.type_bounds.length() != 0 ||
-        !pir_same_file_allowed(ctx.g, cpkg, item) ||
         (is_xpkg && !cfd.is_pub) ||
         !ctc.pir_checked_fns.contains(span_key(cfd.span)) {
         None
       } else {
-        match pir_lower_fn(ctx.lg, ctc, cfd, cfi) {
+        match pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key) {
           Some(clfn) =>
             if !pir_body_eligible(ctx.g, ctx.lg, clfn) ||
               pir_block_has_loop(clfn.body) ||
               pir_block_calls_key(clfn.body, key) {
               None
             } else {
-              match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty) {
+              match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0]) {
                 Some(norm_body) => {
                   let cost = pir_block_cost(norm_body)
                   if cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(norm_body)) {
@@ -1347,11 +1384,11 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
           None => None
         }
       }
+      ctx.lg.pir_inline_cand_cache.set(key, res)
+      res
     }
     None => None
   }
-  ctx.cache.set(key, res)
-  res
 }
 
 ///|
@@ -2466,6 +2503,16 @@ fn pir_emit_pure_builtin(
       qbe_emit(g, r + " =l extuw " + w)
       return qval(r, TBool)
     }
+    if m == "abs" {
+      let ft = pir_as_temp(g, freg, "s")
+      let w = qbe_tmp(g)
+      let a = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit(g, w + " =w cast " + ft)
+      qbe_emit(g, a + " =w and " + w + ", 2147483647")
+      qbe_emit(g, r + " =s cast " + a)
+      return qval(r, TFloat)
+    }
     if m == "sqrt" {
       let r = qbe_tmp(g)
       qbe_emit(g, r + " =s sqrt " + freg)
@@ -2475,7 +2522,7 @@ fn pir_emit_pure_builtin(
     let d0 = qbe_tmp(g)
     qbe_emit(g, d0 + " =d exts " + ft)
     let d1 = qbe_tmp(g)
-    if m == "abs" || m == "floor" || m == "ceil" {
+    if m == "floor" || m == "ceil" {
       qbe_emit(g, d1 + " =d call $pion_math_" + m + "(d " + d0 + ")")
     } else {
       qbe_emit(g, d1 + " =d call $" + m + "(d " + d0 + ")")
@@ -2842,18 +2889,6 @@ fn pir_emit_expr(pe : PirEmit, e : LExpr) -> QbeVal {
         )
         return qval(res, TBool)
       }
-      if op == "*" {
-        match (l, r) {
-          (LVar(ln, TDouble), LVar(rn, TDouble)) =>
-            if ln == rn {
-              match pe.sq_cache.get(ln) {
-                Some(cached_sq) => return qval(cached_sq, TDouble)
-                None => ()
-              }
-            }
-          _ => ()
-        }
-      }
       let lv = pir_emit_expr(pe, l)
       let rv = pir_emit_expr(pe, r)
       pir_emit_binop_values(
@@ -3148,7 +3183,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             i = i + 1
           }
         }
-        None => ()
+        None => panic("pir internal error: LSLetTuple on non-packed value")
       }
     }
     LSAssign(name, e) => {
@@ -3163,15 +3198,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       let v = pir_emit_expr(pe, e)
       let slot = pir_get_slot(pe, name, ty)
       pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
-      if pe.sq_cache.contains(name) {
-        let _ = pe.sq_cache.remove(name)
-      }
     }
-    LSSetField(_, _, _, _, _) => ()
+    LSSetField(_, _, _, _, _) => panic("pir internal error: LSSetField outside pilot subset")
     LSCall(dest, ty, callee, args, _, _) => {
-      if pe.sq_cache.length() > 0 {
-        pe.sq_cache.clear()
-      }
       let res = match callee {
         CBuiltin(bname) => pir_emit_fallible_builtin(pe, bname, args, ty)
         CItem(key, targs, dicts) =>
@@ -3216,18 +3245,15 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 qval(r, spec.ret_ty)
               }
             }
-            None => qval(qbe_zero_reg(ty), ty)
+            None => panic("pir internal error: unresolved CItem " + key)
           }
-        _ => qval(qbe_zero_reg(ty), ty)
+        _ => panic("pir internal error: unsupported callee outside pilot subset")
       }
       if dest.length() > 0 {
         pir_bind_var(pe, dest, ty, qbe_coerce_val(g, res, ty))
       }
     }
     LSIf(cond, tb, eb, dest, ty) => {
-      if pe.sq_cache.length() > 0 {
-        pe.sq_cache.clear()
-      }
       if pir_try_emit_int_switch(pe, cond, tb, eb, dest, ty) {
         return
       }
@@ -3303,9 +3329,6 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
     }
     LSMatch(scrut, sty, arms, dest, ty) => {
-      if pe.sq_cache.length() > 0 {
-        pe.sq_cache.clear()
-      }
       if pir_try_emit_unit_enum_jtbl(pe, scrut, sty, arms, dest, ty) {
         return
       }
@@ -3351,9 +3374,6 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
     }
     LSLoop(body) => {
-      if pe.sq_cache.length() > 0 {
-        pe.sq_cache.clear()
-      }
       if pir_try_emit_bottom_tested_while(pe, body) {
         return
       }
@@ -4015,39 +4035,6 @@ fn pir_try_emit_unit_enum_jtbl(
 }
 
 ///|
-/// Collects `v * v` (`Double`) square sub-expressions in a pure loop condition
-/// so bottom-tested `while` loops can forward their SSA `phi` directly into the
-/// loop body without recomputing `v * v` (e.g. Mandelbrot `zr*zr`, `zi*zi`).
-fn pir_collect_cond_squares(
-  e : LExpr,
-  mut_vars : Map[String, Bool],
-  out : Array[String],
-) -> Unit {
-  match e {
-    LBin("*", LVar(ln, TDouble), LVar(rn, TDouble), TDouble) =>
-      if ln == rn && mut_vars.contains(ln) && !str_arr_contains(out, ln) {
-        out.push(ln)
-      }
-    LBin(_, l, r, _) => {
-      pir_collect_cond_squares(l, mut_vars, out)
-      pir_collect_cond_squares(r, mut_vars, out)
-    }
-    LUn(_, x, _) => pir_collect_cond_squares(x, mut_vars, out)
-    _ => ()
-  }
-}
-
-///|
-fn pir_expr_has_short_circuit(e : LExpr) -> Bool {
-  match e {
-    LBin(op, l, r, _) =>
-      op == "&&" || op == "||" || pir_expr_has_short_circuit(l) || pir_expr_has_short_circuit(r)
-    LUn(_, x, _) => pir_expr_has_short_circuit(x)
-    _ => false
-  }
-}
-
-///|
 /// Branch-mode condition emitter: lowers `&&` (`@and_r_`) and `||` directly into
 /// control-flow jumps to `t_lbl` / `f_lbl` without redundant bool `phi` temps.
 fn pir_emit_cond_branch(
@@ -4082,8 +4069,7 @@ fn pir_emit_cond_branch(
 ///|
 /// Bottom-tested `while` loop emitter: recognizes `LSLoop([LSIf(cond, wbody, [LSBreak])])`
 /// and emits a guarded pre-header + body (`@wh_b`) + bottom latch (`@wh_c`) + exit (`@wh_e`),
-/// eliminating one unconditional `jmp` per iteration and forwarding `Double` `v * v`
-/// loop-condition squares into `@wh_b` via pure SSA `phi` nodes.
+/// eliminating one unconditional `jmp` per iteration.
 fn pir_try_emit_bottom_tested_while(pe : PirEmit, body : LBlock) -> Bool {
   if body.stmts.length() != 1 || (match body.tail { None => false; Some(_) => true }) {
     return false
@@ -4104,157 +4090,18 @@ fn pir_try_emit_bottom_tested_while(pe : PirEmit, body : LBlock) -> Bool {
   let l_body = qbe_lbl(g, "wh_b")
   let l_cond = qbe_lbl(g, "wh_c")
   let l_exit = qbe_lbl(g, "wh_e")
-
-  // Check if `cond` is a flat `A && B` (or simple comparison) with reusable `v * v` squares.
-  let sq_vars : Array[String] = []
-  let mut flat_and : Option[(LExpr, LExpr)] = None
-  let mut use_sq_phi = false
-  match cond {
-    LBin("&&", l, r, _) =>
-      if !pir_expr_has_short_circuit(l) && !pir_expr_has_short_circuit(r) {
-        pir_collect_cond_squares(r, pe.mut_vars, sq_vars)
-        if sq_vars.length() > 0 {
-          flat_and = Some((l, r))
-          use_sq_phi = true
-        }
-      }
-    _ =>
-      if !pir_expr_has_short_circuit(cond) {
-        pir_collect_cond_squares(cond, pe.mut_vars, sq_vars)
-        if sq_vars.length() > 0 {
-          use_sq_phi = true
-        }
-      }
-  }
-
-  if !use_sq_phi {
-    pir_emit_cond_branch(pe, cond, l_body, l_exit)
-    qbe_emit_lbl(g, l_body)
-    pe.loop_conts.push(l_cond)
-    pe.loop_breaks.push(l_exit)
-    let _ = pir_emit_block(pe, wbody, "", TUnit)
-    let _ = pe.loop_conts.pop()
-    let _ = pe.loop_breaks.pop()
-    if !g.block_term {
-      qbe_emit_term(g, "jmp " + l_cond)
-    }
-    qbe_emit_lbl(g, l_cond)
-    pir_emit_cond_branch(pe, cond, l_body, l_exit)
-    qbe_emit_lbl(g, l_exit)
-    return true
-  }
-
-  // Pre-allocate latch predecessor label and square temps for SSA `phi` at `@wh_b`.
-  let bot_pred_lbl = match flat_and {
-    Some(_) => qbe_lbl(g, "and_r")
-    None => l_cond
-  }
-  let bot_sq_regs : Array[String] = []
-  let mut si = 0
-  while si < sq_vars.length() {
-    bot_sq_regs.push(qbe_tmp(g))
-    si = si + 1
-  }
-
-  // 1. Pre-header check: compute pre-header squares and jump to `@wh_b` or `@wh_e`.
-  let pre_sq_regs : Array[String] = []
-  let mut pre_pred_lbl = g.cur_lbl
-  match flat_and {
-    Some((lhs, rhs)) => {
-      let pre_and_lbl = qbe_lbl(g, "and_r")
-      pir_emit_cond_branch(pe, lhs, pre_and_lbl, l_exit)
-      qbe_emit_lbl(g, pre_and_lbl)
-      pre_pred_lbl = pre_and_lbl
-      si = 0
-      while si < sq_vars.length() {
-        let vn = sq_vars[si]
-        let vr = pir_emit_expr(pe, LVar(vn, TDouble)).reg
-        let sq = qbe_tmp(g)
-        qbe_emit(g, sq + " =d mul " + vr + ", " + vr)
-        pre_sq_regs.push(sq)
-        pe.sq_cache.set(vn, sq)
-        si = si + 1
-      }
-      pir_emit_cond_branch(pe, rhs, l_body, l_exit)
-      pe.sq_cache.clear()
-    }
-    None => {
-      si = 0
-      while si < sq_vars.length() {
-        let vn = sq_vars[si]
-        let vr = pir_emit_expr(pe, LVar(vn, TDouble)).reg
-        let sq = qbe_tmp(g)
-        qbe_emit(g, sq + " =d mul " + vr + ", " + vr)
-        pre_sq_regs.push(sq)
-        pe.sq_cache.set(vn, sq)
-        si = si + 1
-      }
-      pre_pred_lbl = g.cur_lbl
-      pir_emit_cond_branch(pe, cond, l_body, l_exit)
-      pe.sq_cache.clear()
-    }
-  }
-
-  // 2. Loop body `@wh_b`: merge pre-header & latch squares via `=d phi` into `pe.sq_cache`.
+  pir_emit_cond_branch(pe, cond, l_body, l_exit)
   qbe_emit_lbl(g, l_body)
-  si = 0
-  while si < sq_vars.length() {
-    let phi_r = qbe_tmp(g)
-    qbe_emit(
-      g,
-      phi_r +
-      " =d phi " +
-      pre_pred_lbl +
-      " " +
-      pre_sq_regs[si] +
-      ", " +
-      bot_pred_lbl +
-      " " +
-      bot_sq_regs[si],
-    )
-    pe.sq_cache.set(sq_vars[si], phi_r)
-    si = si + 1
-  }
   pe.loop_conts.push(l_cond)
   pe.loop_breaks.push(l_exit)
   let _ = pir_emit_block(pe, wbody, "", TUnit)
   let _ = pe.loop_conts.pop()
   let _ = pe.loop_breaks.pop()
-  pe.sq_cache.clear()
   if !g.block_term {
     qbe_emit_term(g, "jmp " + l_cond)
   }
-
-  // 3. Bottom latch `@wh_c`: recompute `v * v` into `bot_sq_regs` and branch back to `@wh_b`.
   qbe_emit_lbl(g, l_cond)
-  match flat_and {
-    Some((lhs, rhs)) => {
-      pir_emit_cond_branch(pe, lhs, bot_pred_lbl, l_exit)
-      qbe_emit_lbl(g, bot_pred_lbl)
-      si = 0
-      while si < sq_vars.length() {
-        let vn = sq_vars[si]
-        let vr = pir_emit_expr(pe, LVar(vn, TDouble)).reg
-        qbe_emit(g, bot_sq_regs[si] + " =d mul " + vr + ", " + vr)
-        pe.sq_cache.set(vn, bot_sq_regs[si])
-        si = si + 1
-      }
-      pir_emit_cond_branch(pe, rhs, l_body, l_exit)
-      pe.sq_cache.clear()
-    }
-    None => {
-      si = 0
-      while si < sq_vars.length() {
-        let vn = sq_vars[si]
-        let vr = pir_emit_expr(pe, LVar(vn, TDouble)).reg
-        qbe_emit(g, bot_sq_regs[si] + " =d mul " + vr + ", " + vr)
-        pe.sq_cache.set(vn, bot_sq_regs[si])
-        si = si + 1
-      }
-      pir_emit_cond_branch(pe, cond, l_body, l_exit)
-      pe.sq_cache.clear()
-    }
-  }
+  pir_emit_cond_branch(pe, cond, l_body, l_exit)
   qbe_emit_lbl(g, l_exit)
   true
 }
@@ -4281,7 +4128,13 @@ fn pir_try_emit_fn_decl(
       created
     }
   }
-  let lfn = match pir_lower_fn(lg, g.tc, fd, finfo) {
+  let self_item = if fd.receiver_type.length() > 0 {
+    fd.receiver_type + "::" + fd.name
+  } else {
+    fd.name
+  }
+  let self_key = "fn:" + l_gq(g.tc.pkg_name, self_item)
+  let lfn = match pir_lower_fn_cached(lg, g.tc, fd, finfo, self_key) {
     Some(f) => f
     None => {
       let _ = QBE_PIR_FALLBACKS.fetch_add(1)
@@ -4290,12 +4143,6 @@ fn pir_try_emit_fn_decl(
   }
   // Preserve legacy self-recursive TCO/TRMA (e.g. `gcd`, `sum_trma_r`) in P2-1
   // until PIR has its own TCO/TRMA pass.
-  let self_item = if fd.receiver_type.length() > 0 {
-    fd.receiver_type + "::" + fd.name
-  } else {
-    fd.name
-  }
-  let self_key = "fn:" + l_gq(g.tc.pkg_name, self_item)
   let body_flags : Array[Bool] = [false, false]
   if pir_block_calls_key(lfn.body, self_key) || !pir_body_eligible_flags(g, lg, lfn, body_flags) {
     let _ = QBE_PIR_FALLBACKS.fetch_add(1)
@@ -4326,7 +4173,6 @@ fn pir_try_emit_fn_decl(
       lg: lg,
       next_id: 0,
       budget_used: 0,
-      cache: Map([]),
       stack: [self_key],
     }
     pir_opt_inline_block(inl_ctx, lfn.body, 0)
@@ -4352,7 +4198,6 @@ fn pir_try_emit_fn_decl(
     loop_breaks: [],
     loop_conts: [],
     fn_span: fd.span,
-    sq_cache: Map([]),
     var_aliases: Map([]),
   }
 

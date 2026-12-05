@@ -105,7 +105,9 @@ def check_tuple(fns, label, release):
         fn = need(fns, label, name)
         if calls(fn):
             fail(f'{label}: {name} calls {sorted(set(calls(fn)))}\n{fn}')
-        if not re.search(r'=l alloc(?:4|8) \d+$', fn, re.M):
+        # Wide (> 8 B) tuples unbox into a private stack slot; <= 8 B packed
+        # tuples may stay entirely in SSA registers (zero `alloc*`, zero calls).
+        if name == 'use_wide' and not re.search(r'=l alloc(?:4|8) \d+$', fn, re.M):
             fail(f'{label}: {name} has no private stack tuple slot/buffer\n{fn}')
     fn_esc = need(fns, label, 'escape')
     if any(c.startswith('$pion_alloc') for c in calls(fn_esc)):
