@@ -19162,7 +19162,13 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = pkg_cwd
   let pionsig = emit_pionsig(cr.pkg)
-  let pionstub = emit_pion_stub_ex(cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd)
+  let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+    Ok(s) => s
+    Err(msg) => {
+      let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + msg)
+      return 2
+    }
+  }
   let want_scale = drv_scale_metrics_path(world).length() > 0
   let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
   let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
@@ -20683,7 +20689,17 @@ fn drv_ws_run_dag_ex(
     cr.tc.pkg_cwd = pkg_cwd
     let pionsig = emit_pionsig(cr.pkg)
     sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
-    let pionstub = emit_pion_stub_ex(cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd)
+    let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+      Ok(s) => s
+      Err(msg) => {
+        release_pkg_sf_lock(idx)
+        if idx < min_fail_idx {
+          min_fail_idx = idx
+        }
+        fail_diag[idx] = msg
+        return
+      }
+    }
     stub_hashes.set(node.name, drv_stub_hash(pionstub, node))
     if !stub_first || pionstub.length() == 0 {
       loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
@@ -22745,6 +22761,35 @@ fn drv_compile_missed(
     }
   }
   Ok(())
+}
+
+///|
+fn drv_emit_pion_stub(
+  world : World,
+  pkg : Package,
+  pkg_root : String,
+  pkg_cwd : String,
+) -> Result[String, String] {
+  if drv_env_str(world, "PION_STRICT_STUB") == "1" {
+    emit_pion_stub_checked(pkg, pkg_root, pkg_cwd)
+  } else {
+    Ok(emit_pion_stub_ex(pkg, pkg_root, pkg_cwd))
+  }
+}
+
+///|
+fn drv_stub_err_diag(pkg_name : String, msg : String) -> Diagnostic {
+  Diagnostic::{
+    file: pkg_name + ".pionstub",
+    line: 1,
+    col: 1,
+    code: "E_PARSE",
+    message: msg,
+    expected: "",
+    found: "",
+    fixit: "",
+    edits: [],
+  }
 }
 
 ///|
@@ -36929,17 +36974,24 @@ fn drv_ws_diagnostics_cached_ex(
       if !any_dep_err {
         let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
         let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
-        let pionstub = emit_pion_stub_ex(cr.pkg, p_root, p_cwd)
-        let sig_path = cache_dir + "/sig/" + key + ".pionsig"
-        let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-        let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
-        let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
-        if ok_sig && ok_stub {
-          stub_paths[cur] = stub_path
-          stub_bytes[cur] = pionstub.length().to_int64()
-          drv_cas_pin_add(pin, key)
-          new_keys.push(key)
-          new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
+        match drv_emit_pion_stub(world, cr.pkg, p_root, p_cwd) {
+          Err(msg) => {
+            pkg_diags[cur].push(drv_stub_err_diag(node.name, msg))
+            pkg_has_err[cur] = true
+          }
+          Ok(pionstub) => {
+            let sig_path = cache_dir + "/sig/" + key + ".pionsig"
+            let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+            let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
+            let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
+            if ok_sig && ok_stub {
+              stub_paths[cur] = stub_path
+              stub_bytes[cur] = pionstub.length().to_int64()
+              drv_cas_pin_add(pin, key)
+              new_keys.push(key)
+              new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
+            }
+          }
         }
       }
     }
@@ -37325,20 +37377,36 @@ fn drv_ws_diagnostics_cached_ex(
                   local_loaded[job.k] = Some(ImportedPkg::{ name: sname, tc: cr.tc })
                   local_from_stub[job.k] = false
                   let pionsig = emit_pionsig(cr.pkg)
-                  let pionstub = emit_pion_stub_ex(cr.pkg, job.pkg_root, job.pkg_cwd)
-                  let ok_sig = drv_write_cas_text_atomic(world, job.sig_path, pionsig)
-                  let ok_stub = drv_write_cas_text_atomic(world, job.stub_path, pionstub)
-                  let _ = res_ch.send(DrvCheckOut::{
-                    worker_id: my_wi,
-                    k: job.k,
-                    key: job.key,
-                    ok: true,
-                    pionsig: pionsig,
-                    stub_path: if ok_sig && ok_stub { job.stub_path } else { "" },
-                    stub_size: pionstub.length().to_int64(),
-                    entry_size: (pionsig.length() + pionstub.length()).to_int64(),
-                    diags: ImmArray::new(),
-                  })
+                  match drv_emit_pion_stub(world, cr.pkg, job.pkg_root, job.pkg_cwd) {
+                    Err(msg) => {
+                      let _ = res_ch.send(DrvCheckOut::{
+                        worker_id: my_wi,
+                        k: job.k,
+                        key: job.key,
+                        ok: false,
+                        pionsig: "",
+                        stub_path: "",
+                        stub_size: 0L,
+                        entry_size: 0L,
+                        diags: drv_diags_to_send([drv_stub_err_diag(sname, msg)]),
+                      })
+                    }
+                    Ok(pionstub) => {
+                      let ok_sig = drv_write_cas_text_atomic(world, job.sig_path, pionsig)
+                      let ok_stub = drv_write_cas_text_atomic(world, job.stub_path, pionstub)
+                      let _ = res_ch.send(DrvCheckOut::{
+                        worker_id: my_wi,
+                        k: job.k,
+                        key: job.key,
+                        ok: true,
+                        pionsig: pionsig,
+                        stub_path: if ok_sig && ok_stub { job.stub_path } else { "" },
+                        stub_size: pionstub.length().to_int64(),
+                        entry_size: (pionsig.length() + pionstub.length()).to_int64(),
+                        diags: ImmArray::new(),
+                      })
+                    }
+                  }
                 }
               }
             }
@@ -39801,15 +39869,22 @@ fn drv_lint_eval(
                 if !any_dep_err {
                   let p_root = drv_normalize_path(drv_abs_path(world, node.dir))
                   let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
-                  let pionstub = emit_pion_stub_ex(cr.pkg, p_root, p_cwd)
-                  let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
-                  let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
-                  if ok_sig || ok_stub {
-                    drv_cas_pin_add(lint_pin, key)
-                    let s1 = fs_size(world, sig_path)
-                    let s2 = fs_size(world, stub_path)
-                    lint_cas_keys.push(key)
-                    lint_cas_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
+                  match drv_emit_pion_stub(world, cr.pkg, p_root, p_cwd) {
+                    Err(msg) => {
+                      err_diags.push(drv_stub_err_diag(node.name, msg))
+                      pkg_has_err[k] = true
+                    }
+                    Ok(pionstub) => {
+                      let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
+                      let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
+                      if ok_sig || ok_stub {
+                        drv_cas_pin_add(lint_pin, key)
+                        let s1 = fs_size(world, sig_path)
+                        let s2 = fs_size(world, stub_path)
+                        lint_cas_keys.push(key)
+                        lint_cas_sizes.push((if s1 > 0L { s1 } else { 0L }) + (if s2 > 0L { s2 } else { 0L }))
+                      }
+                    }
                   }
                 }
               }
@@ -44865,13 +44940,20 @@ fn drv_ws_prepare_upstream(
         let pionsig = emit_pionsig(cr.pkg)
         sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
         if !any_dep_err {
-          let pionstub = emit_pion_stub_ex(cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd)
-          let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
-          let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
-          stub_paths[k] = stub_path
-          drv_cas_pin_add(pin, key)
-          new_keys.push(key)
-          new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
+          match drv_emit_pion_stub(world, cr.pkg, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+            Err(msg) => {
+              upstream_diags.push(drv_stub_err_diag(node.name, msg))
+              pkg_has_err[k] = true
+            }
+            Ok(pionstub) => {
+              let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
+              let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
+              stub_paths[k] = stub_path
+              drv_cas_pin_add(pin, key)
+              new_keys.push(key)
+              new_sizes.push((pionsig.length() + pionstub.length()).to_int64())
+            }
+          }
         }
       }
     }

@@ -2875,3 +2875,73 @@ test "sig: param mut-writes and container pushes propagate $param: targets (cons
     true,
   )
 }
+
+///|
+test "sig: emit_pion_stub_checked enforces non-empty round-trip on non-tiny packages" {
+  // 1. Non-tiny package (>= 4 non-generic fns) with pub generic fn:
+  //    must emit a non-empty stub that round-trips through parse_source with 0 diagnostics.
+  let non_tiny_src =
+    #|pub struct Box[T] { v : T }
+    #|pub fn id[T](x : T) -> T { x }
+    #|pub fn f1(a : Int) -> Int { a + 1 }
+    #|pub fn f2(a : Int) -> Int { a + 2 }
+    #|pub fn f3(a : Int) -> Int { a + 3 }
+    #|pub fn f4(a : Int) -> Int { a + 4 }
+  let pr1 = parse_source("non_tiny.pion", non_tiny_src)
+  assert_eq(pr1.diagnostics.length(), 0)
+  let pkg1 = Package::{ name: "non_tiny", files: [pr1.file] }
+  match emit_pion_stub_checked(pkg1, "/tmp/non_tiny", "/tmp") {
+    Ok(stub) => {
+      assert_true(stub.length() > 0, "non-tiny generic package must emit non-empty stub")
+      let rt = parse_source("non_tiny.pionstub", stub)
+      assert_eq(rt.diagnostics.length(), 0)
+      assert_eq(emit_pion_stub_ex(pkg1, "/tmp/non_tiny", "/tmp"), stub)
+    }
+    Err(e) => assert_true(false, "unexpected stub error: " + e)
+  }
+
+  // 2. Tiny generic-only package (< 4 non-generic fns): intentional Ok("").
+  let tiny_src =
+    #|pub fn id[T](x : T) -> T { x }
+    #|pub fn f1(a : Int) -> Int { a + 1 }
+  let pr2 = parse_source("tiny_gen.pion", tiny_src)
+  assert_eq(pr2.diagnostics.length(), 0)
+  let pkg2 = Package::{ name: "tiny_gen", files: [pr2.file] }
+  match emit_pion_stub_checked(pkg2, "/tmp/tiny_gen", "/tmp") {
+    Ok(stub) => assert_eq(stub, "")
+    Err(e) => assert_true(false, "tiny generic package should return Ok(\"\"): " + e)
+  }
+
+  // 3. Empty package (0 decls): legitimate Ok("").
+  let pr3 = parse_source("empty_pkg.pion", "")
+  assert_eq(pr3.diagnostics.length(), 0)
+  let pkg3 = Package::{ name: "empty_pkg", files: [pr3.file] }
+  match emit_pion_stub_checked(pkg3, "/tmp/empty_pkg", "/tmp") {
+    Ok(stub) => assert_eq(stub, "")
+    Err(e) => assert_true(false, "empty package should return Ok(\"\"): " + e)
+  }
+
+  // 4. Private-only non-tiny package (>= 4 private non-generic fns): must emit name-only stubs.
+  let priv_src =
+    #|fn p1(a : Int) -> Int { a + 1 }
+    #|fn p2(a : Int) -> Int { a + 2 }
+    #|fn p3(a : Int) -> Int { a + 3 }
+    #|fn p4(a : Int) -> Int { a + 4 }
+  let pr4 = parse_source("priv_only.pion", priv_src)
+  assert_eq(pr4.diagnostics.length(), 0)
+  let pkg4 = Package::{ name: "priv_only", files: [pr4.file] }
+  match emit_pion_stub_checked(pkg4, "/tmp/priv_only", "/tmp") {
+    Ok(stub) => assert_true(stub.length() > 0, "private-only >=4 fn pkg must emit non-empty stub")
+    Err(e) => assert_true(false, "unexpected stub error on priv_only: " + e)
+  }
+
+  // 5. Negative tests: malformed stub text & unexpected empty stub for >=4 non-generic fns must fail.
+  match stub_validate_roundtrip("bad_pkg", "pub fn broken( -> Int {", 4) {
+    Ok(_) => assert_true(false, "malformed stub text must fail round-trip validation")
+    Err(e) => assert_true(e.contains("pionstub round-trip parse failed"), "unexpected err: " + e)
+  }
+  match stub_validate_roundtrip("empty_big", "", 4) {
+    Ok(_) => assert_true(false, "unexpected empty stub for >=4 fns must fail validation")
+    Err(e) => assert_true(e.contains("pionstub unexpectedly empty"), "unexpected err: " + e)
+  }
+}

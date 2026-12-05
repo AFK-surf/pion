@@ -43,9 +43,9 @@ if [ "${1:-}" = "--group" ]; then
     std_tests)
       for TPKG in examples/text_stats std/json std/http std/net std/regex std/proc std/tls; do
         if [ "$TPKG" = "examples/text_stats" ]; then
-          TEST_OUT=$("$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
         else
-          TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
         fi
         printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
         if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
@@ -77,8 +77,9 @@ if [ "${1:-}" = "--group" ]; then
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 9/9 ReDoS, init, doc): OK"
       ;;
     mbt_tests)
+      PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback" | grep -q '"ok":true'
       for TPKG in tools/mbt_compat tools/mbt2pion tools/mbt2pion_cli; do
-        TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG")
+        TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
         printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
         if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
           echo "FAIL: pionc2 test --json $TPKG failed" >&2

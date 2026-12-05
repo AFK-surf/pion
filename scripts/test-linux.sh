@@ -19,8 +19,9 @@ if [ "${1:-}" = "--group" ]; then
   mkdir -p "$PION_CACHE_DIR"
   case "$GROUP" in
     mbt_tests)
+      PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback" | grep -q '"ok":true'
       for TPKG in tools/mbt_compat tools/mbt2pion; do
-        STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
+        STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
         printf '%s' "$STD_JSON" | grep -q '"ok":true'
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
@@ -37,7 +38,7 @@ if [ "${1:-}" = "--group" ]; then
       echo "pionc_linux test --deps --json examples/text_stats -> $TEST_JSON"
       printf '%s' "$TEST_JSON" | grep -q '"failed":0'
       for TPKG in std/json std/http std/net std/regex examples/http_event_server; do
-        STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
+        STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
         printf '%s' "$STD_JSON" | grep -q '"ok":true'
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
