@@ -3543,14 +3543,14 @@ fn drv_write_chunk_meta_at(
     !drv_is_lower_hex_slice(sha, 0, 64) {
     return false
   }
-  let mac = sha256_hex("cmeta-v1|" + chunk_key + "|" + size.to_string() + "|" + sha)
-  let line = "cmeta-v1\t" + chunk_key + "\t" + size.to_string() + "\t" + sha + "\t" + mac + "\n"
+  let csum = sha256_hex("cmeta-v1|" + chunk_key + "|" + size.to_string() + "|" + sha)
+  let line = "cmeta-v1\t" + chunk_key + "\t" + size.to_string() + "\t" + sha + "\t" + csum + "\n"
   drv_write_cas_text_atomic(world, cmeta_path, line)
 }
 
 ///|
 /// Reads and verifies `obj/<chunk_key>.cmeta` bound to `chunk_key`; returns
-/// `Some((size, sha256))` only when intact and MAC-valid.
+/// `Some((size, sha256))` only when intact and checksum-valid.
 fn drv_read_chunk_meta(
   world : World,
   cache_dir : String,
@@ -3577,15 +3577,15 @@ fn drv_read_chunk_meta(
   }
   let sz = drv_parse_pos_int64(cols[2], 0L)
   let sha = cols[3]
-  let mac = cols[4]
+  let csum = cols[4]
   if sz < 64L ||
     sha.length() != 64 ||
     !drv_is_lower_hex_slice(sha, 0, 64) ||
-    mac.length() != 64 ||
-    !drv_is_lower_hex_slice(mac, 0, 64) {
+    csum.length() != 64 ||
+    !drv_is_lower_hex_slice(csum, 0, 64) {
     return None
   }
-  if sha256_hex("cmeta-v1|" + chunk_key + "|" + sz.to_string() + "|" + sha) != mac {
+  if sha256_hex("cmeta-v1|" + chunk_key + "|" + sz.to_string() + "|" + sha) != csum {
     return None
   }
   Some((sz, sha))
@@ -3593,7 +3593,7 @@ fn drv_read_chunk_meta(
 
 ///|
 /// Verifies an existing cached chunk object `obj/<chunk_key>.o` against its
-/// MAC-bound `obj/<chunk_key>.cmeta` sidecar (exact size + SHA-256, reusing
+/// checksum-bound `obj/<chunk_key>.cmeta` sidecar (exact size + SHA-256, reusing
 /// `.osha` stat fingerprints when stable). Missing `.cmeta` or any mismatch
 /// evicts any stale in-process `sha_memo` entry and returns `false` so callers
 /// recompile the chunk instead of reusing a corrupt object across pkg-key edits.
@@ -3641,10 +3641,12 @@ fn drv_verify_cached_chunk_obj(
 
 ///|
 /// Publishes finished unit/chunk objects `tmps[j]` into CAS `objs[j]` (writing
-/// each 64-hex object's `.cmeta` sidecar and refreshing `sha_memo`) ONLY when
-/// `pin` (if provided) has flushed persistently. When `pin` is unavailable or
-/// fails to flush, moves/retains every `tmps[j]` as a build-private `.tmp.`
-/// file registered on `pin.temp_files` (recording `objs[j] -> priv_path` in
+/// each `obj/<64hex>.o`'s `.cmeta` sidecar and refreshing `sha_memo`) ONLY when
+/// `pin` (if provided) has flushed persistently and acquired `index.tsv.lock`
+/// (serializing shared publication against any in-progress eviction). Size and
+/// SHA-256 validation run outside the lock. When `pin` or `index.tsv.lock` is
+/// unavailable, moves every `tmps[j]` into `pin`'s kernel-locked private stage
+/// under its canonical `<key>.o` basename (recording `objs[j] -> priv_path` in
 /// `priv_objs_out`) and returns `Ok(false)` without publishing unpinned shared
 /// CAS entries. Returns `Ok(true)` when published into shared CAS.
 fn drv_publish_unit_objs_pinned(
@@ -3659,65 +3661,11 @@ fn drv_publish_unit_objs_pinned(
   if n == 0 {
     return Ok(true)
   }
-  let mut can_publish = true
-  match pin {
-    Some(p) => {
-      let mut ki = 0
-      while ki < n {
-        let ck = drv_cas_obj_key_from_path(objs[ki])
-        if ck.length() > 0 {
-          drv_cas_pin_add(p, ck)
-        }
-        ki = ki + 1
-      }
-      can_publish = drv_cas_pin_flush(world, p)
-    }
-    None => ()
-  }
-  if !can_publish {
-    let p_opt = pin
-    let mut j = 0
-    while j < n {
-      let tmp = tmps[j]
-      let obj = objs[j]
-      match drv_lstat_regular_size(world, tmp) {
-        Some(sz) =>
-          if sz < 64L {
-            drv_remove_files(world, tmps, j)
-            return Err("truncated compiled object: " + tmp)
-          }
-        None => {
-          drv_remove_files(world, tmps, j)
-          return Err("missing compiled object: " + tmp)
-        }
-      }
-      let priv = if drv_starts_with(tmp, obj + ".tmp.") {
-        tmp
-      } else {
-        let dst_priv = obj + ".tmp." + drv_tmp_tag(world, obj + "|" + c_cli_next_seq().to_string())
-        if fs_rename(world, tmp, dst_priv) {
-          dst_priv
-        } else {
-          drv_remove_files(world, tmps, j)
-          return Err("failed to stage private object: " + dst_priv)
-        }
-      }
-      match p_opt {
-        Some(p) => p.temp_files.push(priv)
-        None => ()
-      }
-      match priv_objs_out {
-        Some(pm) => pm.set(obj, priv)
-        None => ()
-      }
-      j = j + 1
-    }
-    return Ok(false)
-  }
+  let sizes : Array[Int64] = []
+  let shas : Array[String] = []
   let mut j = 0
   while j < n {
     let tmp = tmps[j]
-    let obj = objs[j]
     let sz = match drv_lstat_regular_size(world, tmp) {
       Some(v) =>
         if v >= 64L {
@@ -3738,6 +3686,80 @@ fn drv_publish_unit_objs_pinned(
         return Err("failed to hash compiled object: " + tmp)
       }
     }
+    sizes.push(sz)
+    shas.push(sha)
+    j = j + 1
+  }
+
+  let mut idx_lk = -1L
+  let mut can_publish = true
+  match pin {
+    Some(p) => {
+      if p.lock_handle < 0L {
+        can_publish = false
+      } else {
+        let mut ki = 0
+        while ki < n {
+          let ck = drv_cas_obj_key_from_path(objs[ki])
+          if ck.length() > 0 {
+            drv_cas_pin_add(p, ck)
+          }
+          ki = ki + 1
+        }
+        if !drv_cas_pin_flush(world, p) {
+          can_publish = false
+        } else {
+          idx_lk = drv_cas_index_lock(world, p.cache_dir)
+          if idx_lk < 0L {
+            can_publish = false
+          }
+        }
+      }
+    }
+    None => ()
+  }
+
+  if !can_publish {
+    let p = match pin {
+      Some(v) => v
+      None => {
+        drv_remove_files(world, tmps, 0)
+        return Err("cannot stage private objects without CAS pin session")
+      }
+    }
+    j = 0
+    while j < n {
+      let tmp = tmps[j]
+      let obj = objs[j]
+      let bname = drv_path_basename(obj)
+      match drv_stage_private_obj_move(world, p, tmp, bname) {
+        Err(e) => {
+          drv_remove_files(world, tmps, j)
+          return Err(e)
+        }
+        Ok(priv_p) => {
+          match priv_objs_out {
+            Some(pm) => pm.set(obj, priv_p)
+            None => ()
+          }
+          match sha_memo {
+            Some(m) => m.set(priv_p, shas[j])
+            None => ()
+          }
+        }
+      }
+      j = j + 1
+    }
+    return Ok(false)
+  }
+
+  let mut pub_err = ""
+  j = 0
+  while j < n {
+    let tmp = tmps[j]
+    let obj = objs[j]
+    let sz = sizes[j]
+    let sha = shas[j]
     let pub_ok = if fs_rename(world, tmp, obj) {
       true
     } else {
@@ -3754,14 +3776,16 @@ fn drv_publish_unit_objs_pinned(
     }
     if !pub_ok {
       drv_remove_files(world, tmps, j + 1)
-      return Err("failed to publish CAS object: " + obj)
+      pub_err = "failed to publish CAS object: " + obj
+      break
     }
     let ck = drv_cas_obj_key_from_path(obj)
     if ck.length() > 0 {
       let cmeta_path = slice_str(obj, 0, obj.length() - 2) + ".cmeta"
       if !drv_write_chunk_meta_at(world, cmeta_path, ck, sz, sha) {
         drv_remove_files(world, tmps, j + 1)
-        return Err("failed to write CAS chunk metadata: " + cmeta_path)
+        pub_err = "failed to write CAS chunk metadata: " + cmeta_path
+        break
       }
     }
     match sha_memo {
@@ -3770,24 +3794,13 @@ fn drv_publish_unit_objs_pinned(
     }
     j = j + 1
   }
-  Ok(true)
-}
-
-///|
-/// Publishes the finished unit objects `tmps[j]` as the CAS entries `objs[j]`
-/// (writing `.cmeta` sidecars and refreshing optional `sha_memo`). On the first
-/// failure the remaining temporaries are removed and the error is returned;
-/// "" when all published.
-fn drv_publish_unit_objs(
-  world : World,
-  tmps : Array[String],
-  objs : Array[String],
-  sha_memo~ : Option[Map[String, String]] = None,
-) -> String {
-  match drv_publish_unit_objs_pinned(world, tmps, objs, sha_memo=sha_memo) {
-    Ok(_) => ""
-    Err(e) => e
+  if idx_lk >= 0L {
+    c_fs_unlock(idx_lk)
   }
+  if pub_err != "" {
+    return Err(pub_err)
+  }
+  Ok(true)
 }
 
 ///|
@@ -4270,6 +4283,7 @@ fn drv_is_plausible_cached_obj(world : World, path : String) -> Bool {
 fn drv_write_unit_manifest(
   world : World,
   cache_dir : String,
+  pin : DrvCasPinSession,
   unit_key : String,
   keys : Array[String],
   sha_memo : Map[String, String],
@@ -4305,13 +4319,35 @@ fn drv_write_unit_manifest(
     c = c + 1
   }
   let body = body_sb.to_string()
-  let mac = sha256_hex("objs-v2|" + unit_key + "|" + body)
-  let full = "objs-v2\t" + unit_key + "\t" + mac + "\n" + body
+  let csum = sha256_hex("objs-v2|" + unit_key + "|" + body)
+  let full = "objs-v2\t" + unit_key + "\t" + csum + "\n" + body
   let man = drv_unit_manifest_path(cache_dir, unit_key)
-  if !drv_write_cas_text_atomic(world, man, full) {
-    return Err("failed to write CAS unit manifest: " + man)
+  let man_tmp = man + ".tmp." + drv_tmp_tag(world, man + "|" + c_cli_next_seq().to_string())
+  match fs_write(world, man_tmp, full) {
+    Err(_) => {
+      let _ = fs_remove(world, man_tmp)
+      return Err("failed to write CAS unit manifest: " + man)
+    }
+    Ok(_) => ()
   }
-  Ok(man)
+  let pub_st = drv_cas_publish_file_pinned_status(
+    world,
+    cache_dir,
+    pin,
+    [unit_key],
+    man_tmp,
+    man,
+  )
+  if pub_st == 1 {
+    Ok(man)
+  } else {
+    let _ = fs_remove(world, man_tmp)
+    if pub_st == 0 {
+      Ok("")
+    } else {
+      Err("failed to publish CAS unit manifest: " + man)
+    }
+  }
 }
 
 ///|
@@ -5403,6 +5439,8 @@ struct DrvCasPinSession {
   temp_dirs : Array[String]
   temp_files : Array[String]
   mut handoff : Option[DrvCasPinSession]
+  mut priv_obj_stage_root : String
+  mut priv_obj_stage : WsStageHandle
 }
 
 ///|
@@ -5418,6 +5456,8 @@ fn drv_cas_pin_none() -> DrvCasPinSession {
     temp_dirs: [],
     temp_files: [],
     handoff: None,
+    priv_obj_stage_root: "",
+    priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
   }
 }
 
@@ -5440,6 +5480,8 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
       temp_dirs: [],
       temp_files: [],
       handoff: None,
+      priv_obj_stage_root: "",
+      priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
     }
   }
   let id = c_cli_getpid().to_string() + "_" + c_cli_next_seq().to_string()
@@ -5461,6 +5503,8 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
       temp_dirs: [],
       temp_files: [],
       handoff: None,
+      priv_obj_stage_root: "",
+      priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
     }
   }
   let lp = lock_path
@@ -5477,7 +5521,158 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
     temp_dirs: [],
     temp_files: [],
     handoff: None,
+    priv_obj_stage_root: "",
+    priv_obj_stage: WsStageHandle::{ dir: "", lock_fd: -1L },
   }
+}
+
+///|
+/// Lazily opens a kernel-locked per-build private object staging directory
+/// (`<cache_dir>/priv_obj/.pion_ws.<pid>.<seq>`, falling back to
+/// `<tmp>/pion_priv_obj/` when `cache_dir` is read-only) so unpinned fallback
+/// objects keep deterministic `<key>.o` basenames, stay invisible to shared
+/// CAS eviction while this process lives, and are automatically reaped on exit
+/// or by `pionc cache prune` after crashes.
+fn drv_cas_pin_priv_obj_dir(
+  world : World,
+  pin : DrvCasPinSession,
+) -> Result[String, String] {
+  if pin.priv_obj_stage.dir.length() > 0 {
+    return Ok(pin.priv_obj_stage.dir)
+  }
+  if pin.cache_dir.length() > 0 {
+    let root = pin.cache_dir + "/priv_obj"
+    let _ = drv_cleanup_stale_ws_stages_stats(world, root)
+    match drv_make_ws_stage(world, root) {
+      Ok(sh) => {
+        pin.priv_obj_stage_root = root
+        pin.priv_obj_stage = sh
+        return Ok(sh.dir)
+      }
+      Err(_) => ()
+    }
+  }
+  let fb_root = drv_temp_dir(world) + "/pion_priv_obj"
+  let _ = drv_cleanup_stale_ws_stages_stats(world, fb_root)
+  match drv_make_ws_stage(world, fb_root) {
+    Ok(sh) => {
+      pin.priv_obj_stage_root = fb_root
+      pin.priv_obj_stage = sh
+      Ok(sh.dir)
+    }
+    Err(e) => Err("failed to open private object stage: " + e)
+  }
+}
+
+///|
+/// Moves `src_tmp` into `pin`'s private object stage under canonical `basename`
+/// (with cross-device copy+rename fallback), verifying the staged file is a
+/// regular file of at least 64 bytes.
+fn drv_stage_private_obj_move(
+  world : World,
+  pin : DrvCasPinSession,
+  src_tmp : String,
+  basename : String,
+) -> Result[String, String] {
+  let priv_dir = match drv_cas_pin_priv_obj_dir(world, pin) {
+    Err(e) => return Err(e)
+    Ok(d) => d
+  }
+  let dst = priv_dir + "/" + basename
+  if fs_rename(world, src_tmp, dst) {
+    return Ok(dst)
+  }
+  let part = dst + ".part." + c_cli_next_seq().to_string()
+  match drv_copy_file(world, src_tmp, part) {
+    Err(e) => {
+      let _ = fs_remove(world, part)
+      return Err("failed to stage private object " + dst + ": " + e)
+    }
+    Ok(_) => ()
+  }
+  let _ = fs_remove(world, dst)
+  if !fs_rename(world, part, dst) {
+    let _ = fs_remove(world, part)
+    return Err("failed to finalize private object " + dst)
+  }
+  let _ = fs_remove(world, src_tmp)
+  match drv_lstat_regular_size(world, dst) {
+    Some(sz) =>
+      if sz >= 64L {
+        Ok(dst)
+      } else {
+        Err("truncated private object: " + dst)
+      }
+    None => Err("missing private object after staging: " + dst)
+  }
+}
+
+///|
+/// Copies a warm shared CAS object `src_obj` into `pin`'s private object stage
+/// under canonical `basename`, verifying the private copy against `exp_sz` and
+/// `exp_sha` (when `exp_sz > 0`, or `>= 64 B` otherwise) so concurrent `prune`
+/// can neither corrupt nor delete an object after verification.
+fn drv_stage_private_obj_copy_verified(
+  world : World,
+  pin : DrvCasPinSession,
+  src_obj : String,
+  basename : String,
+  exp_sz : Int64,
+  exp_sha : String,
+) -> Option[String] {
+  let priv_dir = match drv_cas_pin_priv_obj_dir(world, pin) {
+    Err(_) => return None
+    Ok(d) => d
+  }
+  let dst = priv_dir + "/" + basename
+  match drv_lstat_regular_size(world, dst) {
+    Some(dsz) =>
+      if exp_sz > 0L {
+        if dsz == exp_sz {
+          match drv_cas_sha256_file_uncached(dst) {
+            Some(dh) =>
+              if dh == exp_sha {
+                return Some(dst)
+              }
+            None => ()
+          }
+        }
+      } else if dsz >= 64L {
+        return Some(dst)
+      }
+    None => ()
+  }
+  let part = dst + ".part." + c_cli_next_seq().to_string()
+  match drv_copy_file(world, src_obj, part) {
+    Err(_) => {
+      let _ = fs_remove(world, part)
+      return None
+    }
+    Ok(_) => ()
+  }
+  let ok = match drv_lstat_regular_size(world, part) {
+    Some(sz) =>
+      if exp_sz > 0L {
+        sz == exp_sz &&
+        match drv_cas_sha256_file_uncached(part) {
+          Some(h) => h == exp_sha
+          None => false
+        }
+      } else {
+        sz >= 64L
+      }
+    None => false
+  }
+  if !ok {
+    let _ = fs_remove(world, part)
+    return None
+  }
+  let _ = fs_remove(world, dst)
+  if !fs_rename(world, part, dst) {
+    let _ = fs_remove(world, part)
+    return None
+  }
+  Some(dst)
 }
 
 ///|
@@ -5777,6 +5972,11 @@ fn drv_cas_pin_clean_temp_dirs(world : World, pin : DrvCasPinSession) -> Option[
     i = i + 1
   }
   pin.temp_files.clear()
+  if pin.priv_obj_stage.dir.length() > 0 || pin.priv_obj_stage.lock_fd >= 0L {
+    drv_close_ws_stage_at(world, pin.priv_obj_stage_root, pin.priv_obj_stage)
+    pin.priv_obj_stage_root = ""
+    pin.priv_obj_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+  }
   first_err
 }
 
@@ -6671,6 +6871,7 @@ fn drv_cas_post_run_evict(
     if evicted_ok > 0 { 60000L } else { 600000L },
     600000L,
   )
+  drv_cleanup_stale_ws_stages(world, cache_dir + "/priv_obj")
 }
 
 ///|
@@ -14884,13 +15085,51 @@ fn drv_resolve_ar_tool(world : World, qbe_target : String) -> String {
 }
 
 ///|
-fn drv_ar_append_objs(argv : Array[String], obj_paths : Array[String]) -> Array[String] {
+/// Appends `obj_paths` directly to an Apple `ld` argv, or writes an unquoted
+/// one-path-per-line `-filelist` file next to `out_base` when the conservative
+/// argument length exceeds the POSIX budget (131,072 chars). Skips `-filelist`
+/// if any path contains CR/LF. Returns the temporary filelist path (or `""`)
+/// for caller cleanup after `ld` exits.
+fn drv_append_apple_ld_objs_or_filelist(
+  world : World,
+  argv : Array[String],
+  obj_paths : Array[String],
+  out_base : String,
+) -> String {
+  if obj_paths.length() > 1 && drv_obj_paths_argv_chars(obj_paths) > 131072 {
+    let sb = StringBuilder()
+    let mut can_fl = true
+    let mut i = 0
+    while i < obj_paths.length() {
+      let p = obj_paths[i]
+      if p.contains("\n") || p.contains("\r") {
+        can_fl = false
+        break
+      }
+      sb.write_string(p)
+      sb.write_char('\n')
+      i = i + 1
+    }
+    if can_fl {
+      let fl_path = out_base + ".objs.tmp." + drv_tmp_tag(world, out_base + "|" + c_cli_next_seq().to_string()) + ".filelist"
+      match fs_write(world, fl_path, sb.to_string()) {
+        Ok(_) => {
+          argv.push("-filelist")
+          argv.push(fl_path)
+          return fl_path
+        }
+        Err(_) => {
+          let _ = fs_remove(world, fl_path)
+        }
+      }
+    }
+  }
   let mut i = 0
   while i < obj_paths.length() {
     argv.push(obj_paths[i])
     i = i + 1
   }
-  argv
+  ""
 }
 
 ///|
@@ -15412,11 +15651,7 @@ fn drv_link_objects_to(
       "-o",
       final_bin,
     ]
-    let mut oi = 0
-    while oi < obj_paths.length() {
-      ld_argv.push(obj_paths[oi])
-      oi = oi + 1
-    }
+    let ld_fl = drv_append_apple_ld_objs_or_filelist(world, ld_argv, obj_paths, final_bin)
     ld_argv.push(rt_lib)
     let mut li = 0
     while li < opts.libs.length() {
@@ -15424,7 +15659,11 @@ fn drv_link_objects_to(
       li = li + 1
     }
     ld_argv.push("-lSystem")
-    drv_exec_quiet(world, ld_argv, quiet)
+    let rc_apple_ld = drv_exec_quiet(world, ld_argv, quiet)
+    if ld_fl.length() > 0 {
+      let _ = fs_remove(world, ld_fl)
+    }
+    rc_apple_ld
   } else {
     let driver = drv_resolve_cc_driver(world, qbe_target, opts.has_cxx)
     let ld_argv : Array[String] = [driver]
@@ -15957,19 +16196,50 @@ fn drv_make_ws_stage(world : World, stage_root : String) -> Result[WsStageHandle
 }
 
 ///|
+/// Counts regular artifact files (excluding `.lock` sentinels) and bytes under
+/// `dir` without following symlinks, for reporting reclaimed crashed stages.
+fn drv_count_tree_nofollow(world : World, dir : String) -> DrvCasSweepStats {
+  let mut files = 0
+  let mut bytes = 0L
+  let entries = fs_list_dir(world, dir)
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if name != "." && name != ".." && name != ".lock" {
+      let p = dir + "/" + name
+      let k = drv_lstat_kind(p)
+      if k == 1 {
+        files = files + 1
+        match drv_lstat_regular_size(world, p) {
+          Some(sz) => bytes = bytes + sz
+          None => ()
+        }
+      } else if k == 2 {
+        let sub = drv_count_tree_nofollow(world, p)
+        files = files + sub.removed_files
+        bytes = bytes + sub.removed_bytes
+      }
+    }
+    i = i + 1
+  }
+  DrvCasSweepStats::{ removed_files: files, removed_bytes: bytes }
+}
+
+///|
 /// Lazily removes orphaned `.pion_ws.<pid>.<seq>` stage directories (and
 /// abandoned `.reaping.*` leftovers > 60s old) using `<stage_root>/.gc.lock` +
 /// non-blocking `.lock` probing (safe across PID namespaces and containers):
 /// fail-closed if `.gc.lock` cannot be acquired; stale directories are
 /// atomically renamed to a private `.reaping.<pid>.<seq>` name under `.gc.lock`
-/// and deleted after the root lock is released.
-fn drv_cleanup_stale_ws_stages(world : World, stage_root : String) -> Unit {
+/// and deleted after the root lock is released. Returns reclaimed file/byte counts.
+fn drv_cleanup_stale_ws_stages_stats(world : World, stage_root : String) -> DrvCasSweepStats {
+  let zero = DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
   if !fs_is_dir(world, stage_root) {
-    return
+    return zero
   }
   let gc_lk = c_fs_lock(drv_cpath(stage_root + "/.gc.lock"))
   if gc_lk < 0L {
-    return
+    return zero
   }
   let now_ms = clock_now_ms(world)
   let entries = fs_list_dir(world, stage_root)
@@ -16011,11 +16281,22 @@ fn drv_cleanup_stale_ws_stages(world : World, stage_root : String) -> Unit {
     i = i + 1
   }
   c_fs_unlock(gc_lk)
+  let mut removed_files = 0
+  let mut removed_bytes = 0L
   let mut di = 0
   while di < to_delete.length() {
+    let st = drv_count_tree_nofollow(world, to_delete[di])
     let _ = drv_remove_tree_nofollow(world, to_delete[di])
+    removed_files = removed_files + st.removed_files
+    removed_bytes = removed_bytes + st.removed_bytes
     di = di + 1
   }
+  DrvCasSweepStats::{ removed_files, removed_bytes }
+}
+
+///|
+fn drv_cleanup_stale_ws_stages(world : World, stage_root : String) -> Unit {
+  let _ = drv_cleanup_stale_ws_stages_stats(world, stage_root)
 }
 
 ///|
@@ -17053,13 +17334,12 @@ fn drv_open_temp_ssa_stage(world : World, cache_dir : String) -> WsStageHandle {
 }
 
 ///|
-fn drv_close_temp_ssa_stage(
+fn drv_close_ws_stage_at(
   world : World,
-  cache_dir : String,
+  root : String,
   sh : WsStageHandle,
 ) -> Unit {
-  if sh.dir.length() > 0 {
-    let root = cache_dir + "/ssa_tmp"
+  if sh.dir.length() > 0 && root.length() > 0 {
     let gc_lk = c_fs_lock(drv_cpath(root + "/.gc.lock"))
     if gc_lk < 0L {
       if sh.lock_fd >= 0L {
@@ -17081,9 +17361,23 @@ fn drv_close_temp_ssa_stage(
         let _ = drv_remove_tree_nofollow(world, reap_path)
       }
     }
-  } else if sh.lock_fd >= 0L {
-    c_fs_unlock(sh.lock_fd)
+  } else {
+    if sh.lock_fd >= 0L {
+      c_fs_unlock(sh.lock_fd)
+    }
+    if sh.dir.length() > 0 {
+      let _ = drv_remove_tree_nofollow(world, sh.dir)
+    }
   }
+}
+
+///|
+fn drv_close_temp_ssa_stage(
+  world : World,
+  cache_dir : String,
+  sh : WsStageHandle,
+) -> Unit {
+  drv_close_ws_stage_at(world, cache_dir + "/ssa_tmp", sh)
 }
 
 ///|
@@ -17573,9 +17867,12 @@ fn drv_ws_run_dag_ex(
     if !pin_ok {
       pkg_unpinned[idx] = true
     } else if pkg_chunk_keys[idx].length() > 1 {
-      match drv_write_unit_manifest(world, cache_dir, pkg_keys[idx], pkg_chunk_keys[idx], dag_sha_memo, dag_osha_updated) {
+      match drv_write_unit_manifest(world, cache_dir, pin, pkg_keys[idx], pkg_chunk_keys[idx], dag_sha_memo, dag_osha_updated) {
         Err(e) => return e
-        Ok(_) => ()
+        Ok(mp) =>
+          if mp == "" {
+            pkg_unpinned[idx] = true
+          }
       }
     }
     pkg_obj_done[idx] = true
@@ -17673,7 +17970,7 @@ fn drv_ws_run_dag_ex(
   }
 
   let batch_pin_ready_wave = fn() -> Unit {
-    if ready_queue.length() < 2 {
+    if ready_queue.length() < 2 || (!is_wasm && pin.lock_handle < 0L) {
       return
     }
     // Once the head of `ready_queue` has been checked, defer batching any
@@ -17803,13 +18100,24 @@ fn drv_ws_run_dag_ex(
         if already_pinned_ok ||
           (cas_hit_files_present(key, primary_path, sig_path, stub_path) &&
             drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path])) {
+          let eff_primary = if !is_wasm && pin.lock_handle < 0L {
+            match drv_stage_private_obj_copy_verified(world, pin, primary_path, drv_path_basename(primary_path), 0L, "") {
+              Some(priv_p) => {
+                pkg_unpinned[idx] = true
+                priv_p
+              }
+              None => return false
+            }
+          } else {
+            primary_path
+          }
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
               sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
               stub_texts[idx] = Some(stub_text)
-              pkg_obj_lists[idx] = [primary_path]
+              pkg_obj_lists[idx] = [eff_primary]
               pkg_chunk_keys[idx] = []
               pkg_obj_done[idx] = true
               was_preexisting_hit[idx] = true
@@ -17848,22 +18156,53 @@ fn drv_ws_run_dag_ex(
               // Always verify every manifest chunk (never short-circuit behind `all_ok`)
               // so coexisting missing + corrupt chunks are all marked in `dag_bad_chunks`.
               let man_ok = drv_verify_manifest_chunks(world, cache_dir, man, dag_sha_memo, dag_osha_updated, dag_bad_chunks)
-              if all_ok &&
-                man_ok &&
-                drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_files) {
-                match (fs_read(world, sig_path), fs_read(world, stub_path)) {
-                  (Ok(sig_text), Ok(stub_text)) => {
-                    sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-                    stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
-                    stub_paths[idx] = stub_path
-                    stub_texts[idx] = Some(stub_text)
-                    pkg_obj_lists[idx] = c_objs
-                    pkg_chunk_keys[idx] = ckeys
-                    pkg_obj_done[idx] = true
-                    was_preexisting_hit[idx] = true
-                    return true
+              if all_ok && man_ok {
+                let mut eff_objs = c_objs
+                let mut hit_ready = false
+                if pin.lock_handle >= 0L {
+                  hit_ready = drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_files)
+                } else {
+                  let priv_objs : Array[String] = []
+                  let mut copy_ok = true
+                  let mut pi = 0
+                  while pi < ckeys.length() {
+                    match drv_stage_private_obj_copy_verified(
+                      world,
+                      pin,
+                      c_objs[pi],
+                      ckeys[pi] + ".o",
+                      man.sizes[pi],
+                      man.shas[pi],
+                    ) {
+                      Some(priv_p) => priv_objs.push(priv_p)
+                      None => {
+                        copy_ok = false
+                        break
+                      }
+                    }
+                    pi = pi + 1
                   }
-                  _ => return false
+                  if copy_ok {
+                    eff_objs = priv_objs
+                    pkg_unpinned[idx] = true
+                    hit_ready = true
+                  }
+                }
+                if hit_ready {
+                  match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+                    (Ok(sig_text), Ok(stub_text)) => {
+                      sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+                      stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                      stub_paths[idx] = stub_path
+                      stub_texts[idx] = Some(stub_text)
+                      pkg_obj_lists[idx] = eff_objs
+                      pkg_chunk_keys[idx] = ckeys
+                      pkg_obj_done[idx] = true
+                      was_preexisting_hit[idx] = true
+                      return true
+                    }
+                    _ => return false
+                  }
                 }
               }
             }
@@ -20198,12 +20537,15 @@ fn drv_finalize_ws_native_dag(
         }
         if !dag.pkg_obj_done[mk] && dag.pkg_chunk_keys[mk].length() > 1 {
           if !dag.pkg_unpinned[mk] && drv_cas_pin_flush(world, pin) {
-            match drv_write_unit_manifest(world, cache_dir, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk], dag.sha_memo, dag.osha_updated_keys) {
+            match drv_write_unit_manifest(world, cache_dir, pin, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk], dag.sha_memo, dag.osha_updated_keys) {
               Err(e) =>
                 if man_err == "" {
                   man_err = e
                 }
-              Ok(_) => ()
+              Ok(mp) =>
+                if mp == "" {
+                  dag.pkg_unpinned[mk] = true
+                }
             }
           } else {
             dag.pkg_unpinned[mk] = true
@@ -23460,6 +23802,7 @@ fn drv_build_targets_with_pin(
     let unit_sha_memo : Map[String, String] = Map::new()
     let unit_osha_updated : Array[String] = []
     let unit_bad_chunks : Map[String, Bool] = Map::new()
+    let unit_priv_objs : Map[String, String] = Map::new()
     let cand_obj_idxs : Array[Int] = []
     let cand_obj_keys : Array[Array[String]] = []
     let cand_obj_paths : Array[Array[String]] = []
@@ -23539,11 +23882,14 @@ fn drv_build_targets_with_pin(
         }
         fi = fi + 1
       }
-      let all_obj_ok = drv_cas_pin_and_verify(world, cache_dir, pin, flat_keys, flat_files)
+      let all_obj_ok = pin.lock_handle >= 0L &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, flat_keys, flat_files)
       let mut ci = 0
       while ci < cand_obj_idxs.length() {
         let uidx = cand_obj_idxs[ci]
-        let ok_o = if all_obj_ok {
+        let ok_o = if pin.lock_handle < 0L {
+          false
+        } else if all_obj_ok {
           true
         } else {
           drv_cas_pin_and_verify(world, cache_dir, pin, cand_obj_keys[ci], cand_obj_paths[ci])
@@ -23551,12 +23897,43 @@ fn drv_build_targets_with_pin(
         // A profiled build recompiles a unit cached without its `.syms` sidecar
         // (by a plain `--release` build of the same key) once.
         let man_ok = drv_verify_manifest_chunks(world, cache_dir, cand_mans[ci], unit_sha_memo, unit_osha_updated, unit_bad_chunks)
-        if ok_o &&
-          man_ok &&
-          (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")) {
+        let syms_ok = !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")
+        if ok_o && man_ok && syms_ok {
           is_miss[uidx] = false
           unit_objs[uidx] = cand_objs[ci]
           unit_chunk_keys[uidx] = cand_mans[ci].keys
+        } else if pin.lock_handle < 0L && man_ok && syms_ok {
+          let priv_objs : Array[String] = []
+          let mut copy_ok = true
+          let mut pi = 0
+          while pi < cand_mans[ci].keys.length() {
+            let ck = cand_mans[ci].keys[pi]
+            match drv_stage_private_obj_copy_verified(
+              world,
+              pin,
+              cand_objs[ci][pi],
+              ck + ".o",
+              cand_mans[ci].sizes[pi],
+              cand_mans[ci].shas[pi],
+            ) {
+              Some(priv_p) => priv_objs.push(priv_p)
+              None => {
+                copy_ok = false
+                break
+              }
+            }
+            pi = pi + 1
+          }
+          if copy_ok {
+            pi = 0
+            while pi < priv_objs.length() {
+              unit_priv_objs.set(cand_objs[ci][pi], priv_objs[pi])
+              pi = pi + 1
+            }
+            is_miss[uidx] = false
+            unit_objs[uidx] = priv_objs
+            unit_chunk_keys[uidx] = cand_mans[ci].keys
+          }
         }
         ci = ci + 1
       }
@@ -23886,7 +24263,6 @@ fn drv_build_targets_with_pin(
       mk = mk + 1
     }
     let new_chunk_keys : Array[String] = []
-    let unit_priv_objs : Map[String, String] = Map::new()
     // Plans units whose SSA files exist (`unit_ssa_paths`), pinning reused
     // chunks on this thread, then compiles the missing chunks.
     let compile_from_files = fn(mis : Array[Int]) -> String {
@@ -24457,22 +24833,24 @@ fn drv_build_targets_with_pin(
       unit_objs[idx] = objs
       unit_chunk_keys[idx] = keys
       if !has_priv && drv_cas_pin_flush(world, pin) {
-        let man = match drv_write_unit_manifest(world, cache_dir, ukey, keys, unit_sha_memo, unit_osha_updated) {
+        let man = match drv_write_unit_manifest(world, cache_dir, pin, ukey, keys, unit_sha_memo, unit_osha_updated) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
           Ok(p) => p
         }
-        let sz_m = fs_size(world, man)
-        let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
-        let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
-        unit_new_keys.push(ukey)
-        unit_new_sizes.push(
-          (if sz_m > 0L { sz_m } else { 0L }) +
-          (if sz_s > 0L { sz_s } else { 0L }) +
-          (if sz_y > 0L { sz_y } else { 0L }),
-        )
+        if man != "" {
+          let sz_m = fs_size(world, man)
+          let sz_s = if keep_unit_ssa { fs_size(world, unit_ssa_paths[idx]) } else { 0L }
+          let sz_y = if emit_syms { fs_size(world, cache_dir + "/ssa/" + ukey + ".syms") } else { 0L }
+          unit_new_keys.push(ukey)
+          unit_new_sizes.push(
+            (if sz_m > 0L { sz_m } else { 0L }) +
+            (if sz_s > 0L { sz_s } else { 0L }) +
+            (if sz_y > 0L { sz_y } else { 0L }),
+          )
+        }
       }
       rmi = rmi + 1
     }
@@ -24525,6 +24903,10 @@ fn drv_build_targets_with_pin(
     }
 
     if !has_main && out_bin_arg == "" {
+      if unit_priv_objs.length() > 0 || pin.lock_handle < 0L {
+        drv_cas_pin_close(world, pin)
+        return Err("cannot publish library object to CAS (pinning unavailable); pass -o, --emit-obj, or --emit-staticlib")
+      }
       let keep_lib : Array[String] = [unit_keys[0]]
       let mut kc = 0
       while kc < unit_chunk_keys[0].length() {
@@ -24532,7 +24914,10 @@ fn drv_build_targets_with_pin(
         kc = kc + 1
       }
       drv_cas_post_run_evict(world, cache_dir, pin, keep_lib)
-      return Ok(obj_paths[0])
+      match drv_lstat_regular_size(world, obj_paths[0]) {
+        Some(_) => return Ok(obj_paths[0])
+        None => return Err("library object missing after CAS post-run cleanup: " + obj_paths[0])
+      }
     }
 
     let unit_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, obj_paths) {
@@ -38300,7 +38685,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     c_fs_unlock(lk)
     drv_cas_sweep_stale_inflight(world, cache_dir, final_kept, protected, now, evicted_ok > 0)
-    let orph = drv_cas_sweep_orphans(
+    let orph_buckets = drv_cas_sweep_orphans(
       world,
       cache_dir,
       final_kept,
@@ -38309,6 +38694,12 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       0L,
       60000L,
     )
+    let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
+    drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
+    let orph = DrvCasSweepStats::{
+      removed_files: orph_buckets.removed_files + orph_priv.removed_files,
+      removed_bytes: orph_buckets.removed_bytes + orph_priv.removed_bytes,
+    }
     if as_json {
       let sb = StringBuilder()
       sb.write_string("{\"ok\":true,\"action\":\"prune\",\"cache_dir\":")

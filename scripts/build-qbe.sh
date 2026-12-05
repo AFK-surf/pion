@@ -75,19 +75,24 @@ for pid in $PIDS; do
     wait "$pid"
 done
 
+QBE_IS_CL=0
 QBE_LINK_FLAGS=""
 case "$OS" in
     *MINGW*|*MSYS*|*CYGWIN*|*_NT-*)
         # Windows defaults the main thread to a 1-2 MiB stack (Linux/macOS: 8 MiB);
         # QBE's recursive CFG/SSA/GCM passes on large functions need 16 MiB.
         case "$CC" in
-            *clang-cl*|*cl.exe|*cl) QBE_LINK_FLAGS="-Wl,/STACK:16777216" ;;
+            *clang-cl*|*cl.exe|*cl) QBE_IS_CL=1 ;;
             *)                      QBE_LINK_FLAGS="-Wl,--stack,16777216" ;;
         esac
         ;;
 esac
 
-"$CC" -O2 $OBJS $QBE_LINK_FLAGS -o "$OUT_BIN"
+if [ "$QBE_IS_CL" -eq 1 ]; then
+    "$CC" -O2 $OBJS "/Fe:$OUT_BIN" /link /STACK:16777216
+else
+    "$CC" -O2 $OBJS $QBE_LINK_FLAGS -o "$OUT_BIN"
+fi
 
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
 SIZE="$(wc -c < "$OUT_BIN" | tr -d ' ')"
