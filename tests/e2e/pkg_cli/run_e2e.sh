@@ -1378,6 +1378,26 @@ PY
 # Re-materialize PR3 offline straight from GC'd repos-v2/ (proves refs/pion/keep/<rev> anchored OID!)
 OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
 [ "$OUT" = "30" ] || fail "offline re-materialize after gc+prune expected 30, got: $OUT"
+# Simulate pre-PR #396 repos-v2 (no [gc] config, no refs/pion/keep/*) -> cache prune must auto-harden before eviction so subsequent git gc + --offline still works!
+for rdir in "$C_LRU/git/repos-v2/"*.git; do
+  rm -rf "$rdir/refs/pion"
+  python3 - "$rdir/config" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+cut = txt.find("[gc]")
+if cut >= 0:
+    txt = txt[:cut]
+open(p, "w").write(txt)
+PY
+done
+PION_CACHE_DIR="$C_LRU" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 0 --json >/dev/null
+for rdir in "$C_LRU/git/repos-v2/"*.git; do
+  [ "$(git --git-dir "$rdir" config --get gc.auto)" = "0" ] || fail "cache prune failed to backfill gc.auto=0 on pre-PR repos-v2"
+  git --git-dir "$rdir" gc --quiet --prune=now
+done
+OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
+[ "$OUT" = "30" ] || fail "offline re-materialize after pre-PR repos-v2 backfill + gc expected 30, got: $OUT"
 
 # 3b. Fail-closed under ENOSPC/unreadable live peer pin (live .pin.lock with missing .pin skips all evictions)
 FC_READY="$W/fc_ready.fifo"
@@ -1496,7 +1516,7 @@ if PION_CACHE_DIR="$C_RACE" PION_GIT_CACHE_MAX_KB=bogus "$PIONC" cache prune --j
 fi
 grep -q '"ok":false' "$W/bad_env.out" || fail "expected ok:false for PION_GIT_CACHE_MAX_KB=bogus: $(cat "$W/bad_env.out")"
 # 9. PID-namespace collision test (two PID-1 containers sharing cache + concurrent host prune)
-if command -v unshare >/dev/null 2>&1 && unshare -Urpf --mount-proc true 2>/dev/null; then
+if command -v unshare >/dev/null 2>&1 && unshare -Urpf --mount-proc --kill-child true 2>/dev/null; then
   C_NS="$W/cache_ns"
   mk_pr_app pr_ns_slow v1 "$PR1" "packages/p" p p_val
   cat > "$W/pr_ns_slow/src/main.pion" <<'PION'
@@ -1511,14 +1531,14 @@ PION
   PION_CACHE_DIR="$C_NS" "$PIONC" fetch --locked --json "$W/pr_ns_slow" >/dev/null
   PION_CACHE_DIR="$C_NS" "$PIONC" fetch --locked --json "$W/pr_app1" >/dev/null
   rm -f "$C_NS/git/pins/"* "$C_NS/pins/"*
-  (PION_CACHE_DIR="$C_NS" timeout -k 2 15 unshare -Urpf --mount-proc "$PIONC" run --locked "$W/pr_ns_slow" > "$W/ns_a.out" 2>&1; echo $? > "$W/ns_a.rc") &
+  (PION_CACHE_DIR="$C_NS" timeout -k 2 15 unshare -Urpf --mount-proc --kill-child "$PIONC" run --locked "$W/pr_ns_slow" > "$W/ns_a.out" 2>&1; echo $? > "$W/ns_a.rc") &
   NS_A_PID=$!
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
     if ls "$C_NS/git/pins/1_"*.pin >/dev/null 2>&1; then break; fi
     sleep 0.05
   done
   ls "$C_NS/git/pins/1_"*.pin >/dev/null 2>&1 || fail "PID-1 container A did not create 1_*.pin"
-  PION_CACHE_DIR="$C_NS" timeout -k 2 10 unshare -Urpf --mount-proc "$PIONC" run --locked "$W/pr_app1" > "$W/ns_b.out" 2>&1 || fail "PID-1 container B deadlocked or failed: $(cat "$W/ns_b.out")"
+  PION_CACHE_DIR="$C_NS" timeout -k 2 10 unshare -Urpf --mount-proc --kill-child "$PIONC" run --locked "$W/pr_app1" > "$W/ns_b.out" 2>&1 || fail "PID-1 container B deadlocked or failed: $(cat "$W/ns_b.out")"
   [ "$(tail -n1 "$W/ns_b.out")" = "10" ] || fail "PID-1 container B bad output: $(cat "$W/ns_b.out")"
   NS_PR=$(PION_CACHE_DIR="$C_NS" PION_GIT_PRUNE_GRACE_MS=0 timeout -k 2 10 "$PIONC" cache prune --git-max-mb 0 --json) || fail "host prune blocked while PID-1 container live"
   printf '%s' "$NS_PR" | grep -q '"git_evicted":0' || fail "host prune evicted live PID-1 container rev: $NS_PR"
@@ -1528,6 +1548,8 @@ PION
   [ "$(tail -n1 "$W/ns_a.out")" = "10" ] || fail "PID-1 container A bad output: $(cat "$W/ns_a.out")"
   NS_PR2=$(PION_CACHE_DIR="$C_NS" PION_GIT_PRUNE_GRACE_MS=0 timeout -k 2 10 "$PIONC" cache prune --git-max-mb 0 --json)
   printf '%s' "$NS_PR2" | grep -q '"git_evicted":1' || fail "post-exit prune did not evict PR1: $NS_PR2"
+else
+  echo "SKIP: unshare -Urpf --mount-proc --kill-child unavailable on this host"
 fi
 echo "git cache prune (LRU, .used refresh, superseded sparse, live peer-pin, ENOSPC fail-closed, gc+offline, overflow clamp, trash/tmp sweep, RO offline, concurrent race, PID-ns) -> OK"
 ) > "$W/group5.log" 2>&1 &

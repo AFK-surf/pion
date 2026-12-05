@@ -8869,9 +8869,16 @@ fn drv_git_sweep_trash(world : World, trash_root : String) -> DrvCasSweepStats {
         }
       }
       if stale {
-        let reap_path = trash_root + "/.reaping." + pid_s + "." + c_cli_next_seq().to_string()
-        if fs_rename(world, entry_path, reap_path) {
-          to_delete.push(reap_path)
+        let mut attempt = 0
+        while attempt < 16 {
+          let reap_path = trash_root + "/.reaping." + pid_s + "." + now_ms.to_string() + "." + c_cli_next_seq().to_string()
+          if drv_lstat_kind(reap_path) == 0 {
+            if fs_rename(world, entry_path, reap_path) {
+              to_delete.push(reap_path)
+            }
+            break
+          }
+          attempt = attempt + 1
         }
       }
     }
@@ -9039,6 +9046,7 @@ fn drv_git_prune_checkouts(
   }
   let trash_root = git_root + "/trash"
   let trash_orph = drv_git_sweep_trash(world, trash_root)
+  drv_git_harden_repos_v2_for_gc(world, git_root)
   let now_ms = clock_now_ms(world)
   let grace_ms = drv_parse_nonneg_int64(drv_env_str(world, "PION_GIT_PRUNE_GRACE_MS"), 60000L)
   let cands : Array[DrvGitPruneCand] = []
@@ -9860,9 +9868,30 @@ fn drv_git_prepare_target_repo(
     }
     Ok(_) => ()
   }
-  let _ = drv_git(world, ["--git-dir", tmp, "config", "gc.auto", "0"])
-  let _ = drv_git(world, ["--git-dir", tmp, "config", "maintenance.auto", "false"])
+  drv_git_harden_repo_config(world, tmp)
   Ok((tmp, true))
+}
+
+///|
+/// Ensures `gc.auto = 0` and `maintenance.auto = false` are present in a bare
+/// `repos-v2` repository's `config` file without spawning extra `git config`
+/// subprocesses.
+fn drv_git_harden_repo_config(world : World, repo : String) -> Unit {
+  let cfg_path = repo + "/config"
+  if drv_lstat_kind(cfg_path) != 1 {
+    return
+  }
+  match fs_read(world, cfg_path) {
+    Ok(cfg) =>
+      if drv_find_substr(cfg, "[gc]", 0) < 0 || drv_find_substr(cfg, "auto = 0", 0) < 0 {
+        let _ = drv_write_cas_text_atomic(
+          world,
+          cfg_path,
+          cfg + "\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+        )
+      }
+    Err(_) => ()
+  }
 }
 
 ///|
@@ -9878,6 +9907,77 @@ fn drv_git_keep_rev_ref(world : World, repo : String, rev : String) -> Unit {
   }
   if drv_git_has_commit(world, repo, rev) {
     let _ = drv_git(world, ["--git-dir", repo, "update-ref", "refs/pion/keep/" + rev, rev])
+  }
+}
+
+///|
+/// Idempotently hardens pre-existing `repos-v2/*.git` bare repos (e.g. caches
+/// populated before `refs/pion/keep/<rev>` and `gc.auto=0` existed): ensures
+/// `gc.auto = 0` / `maintenance.auto = false` in `config` and anchors any
+/// shallow OIDs listed in `<repo>/shallow` under `refs/pion/keep/<oid>`.
+/// Uses non-blocking `<repo>.flock` outside `pins.flock` (zero forks once done).
+fn drv_git_harden_repos_v2_for_gc(world : World, git_root : String) -> Unit {
+  let repos_dir = git_root + "/repos-v2"
+  if drv_lstat_kind(repos_dir) != 2 {
+    return
+  }
+  let entries = fs_list_dir(world, repos_dir)
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if drv_ends_with(name, ".git") {
+      let repo = repos_dir + "/" + name
+      if drv_lstat_kind(repo) == 2 {
+        let mut need_cfg = false
+        let cfg_path = repo + "/config"
+        if drv_lstat_kind(cfg_path) == 1 {
+          match fs_read(world, cfg_path) {
+            Ok(cfg) =>
+              if drv_find_substr(cfg, "[gc]", 0) < 0 || drv_find_substr(cfg, "auto = 0", 0) < 0 {
+                need_cfg = true
+              }
+            Err(_) => ()
+          }
+        }
+        let missing : Array[String] = []
+        let shallow_path = repo + "/shallow"
+        if drv_lstat_kind(shallow_path) == 1 {
+          match fs_read(world, shallow_path) {
+            Ok(txt) => {
+              let lines = drv_split_lines(txt)
+              let mut li = 0
+              while li < lines.length() {
+                let mut oid = lines[li]
+                if oid.length() > 0 && str_code_at(oid, oid.length() - 1) == 13 {
+                  oid = slice_str(oid, 0, oid.length() - 1)
+                }
+                if lock_is_hex_oid(oid) && drv_lstat_kind(repo + "/refs/pion/keep/" + oid) != 1 {
+                  missing.push(oid)
+                }
+                li = li + 1
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        if need_cfg || missing.length() > 0 {
+          let flk_path = repo + ".flock"
+          let rlk = c_fs_trylock(drv_cpath(flk_path))
+          if rlk >= 0L {
+            if need_cfg {
+              drv_git_harden_repo_config(world, repo)
+            }
+            let mut mi = 0
+            while mi < missing.length() {
+              drv_git_keep_rev_ref(world, repo, missing[mi])
+              mi = mi + 1
+            }
+            c_fs_unlock(rlk)
+          }
+        }
+      }
+    }
+    i = i + 1
   }
 }
 
@@ -10046,7 +10146,8 @@ fn drv_git_fetch_locked_revs(
   let argv : Array[String] = ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url]
   let mut bi = 0
   while bi < batch.length() {
-    argv.push(batch[bi])
+    let sha = batch[bi]
+    argv.push("+" + sha + ":refs/pion/keep/" + sha)
     bi = bi + 1
   }
   let mut ok = match drv_git(world, argv) {
@@ -10063,7 +10164,7 @@ fn drv_git_fetch_locked_revs(
       "--depth=1",
       "--",
       url,
-      want_rev,
+      "+" + want_rev + ":refs/pion/keep/" + want_rev,
     ]) {
       Ok(_) => drv_git_has_commit(world, target, want_rev)
       Err(_) => false
@@ -10077,13 +10178,15 @@ fn drv_git_fetch_locked_revs(
         }
         return Err(e)
       }
-      Ok(_) => ctx.fetched.set(repo, true)
+      Ok(_) => {
+        ctx.fetched.set(repo, true)
+        let mut ki = 0
+        while ki < batch.length() {
+          drv_git_keep_rev_ref(world, target, batch[ki])
+          ki = ki + 1
+        }
+      }
     }
-  }
-  let mut ki = 0
-  while ki < batch.length() {
-    drv_git_keep_rev_ref(world, target, batch[ki])
-    ki = ki + 1
   }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
     Err(e) => Err(e)
@@ -10150,13 +10253,11 @@ fn drv_git_fetch_unlocked_dep(
     }
   } else if dep.rev.length() > 0 {
     if lock_is_hex_oid(dep.rev) {
-      match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, dep.rev]) {
+      let refspec = "+" + dep.rev + ":refs/pion/keep/" + dep.rev
+      match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
         Ok(_) =>
           match drv_git_resolve_rev(world, target, dep) {
-            Ok(_) => {
-              drv_git_keep_rev_ref(world, target, dep.rev)
-              shallow_ok = true
-            }
+            Ok(_) => shallow_ok = true
             Err(_) => ()
           }
         Err(_) => ()
