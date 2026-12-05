@@ -388,8 +388,13 @@ thread and empties its medium-block cache. Each thread issues slots on demand
 from its active 64 KiB page per size class. A partially issued page can be
 returned by its owner once all issued slots are free. Exiting threads retire
 their active bump cursors and hand off free slab lists to the shared remote
-pool in O(1) without blocking on a full trim, so a subsequent `pion_rt_trim()`
-can release their pages. Pages with live objects,
+pool in O(classes + pending_lists) time (independent of freed slot count)
+without running a synchronous trim; therefore exiting worker threads retain
+their mapped slab pages in the reusable remote pool (avoiding thread-exit
+stalls) until reused by other threads or returned to the OS by an explicit
+`pion_rt_trim()` call. In multithreaded mode, `pion_rt_trim()` also returns
+surviving partial-page free lists to the shared remote pool so worker threads
+can reuse them. Pages with live objects,
 slots held by other threads, or an active cursor on another thread can stay
 mapped until another trim. Custom allocator overrides retain their ordinary
 small-block caching policy. On Wasm32 (and

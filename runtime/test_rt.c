@@ -7063,9 +7063,13 @@ static void test_st_slab_parent_first_reuse(void) {
     printf("  [PASS] test_st_slab_parent_first_reuse\n");
 }
 
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+extern size_t pion_test_slab_vm_page_count(void);
+#endif
+
 typedef struct {
     void *ch;
-    int mode; /* 0 = seed multi-batch remote, 1 = consume+handoff all lists, 2 = shuffled exit, 3 = verify reuse */
+    int mode; /* 0 = seed multi-batch remote, 1 = consume+handoff all lists, 2 = shuffled exit, 3 = verify reuse, 4 = partial-page reuse after MT trim */
 } SlabExitCtx;
 
 static SlabExitCtx g_slab_exit_ctx;
@@ -7075,10 +7079,11 @@ static void slab_exit_worker(void *env) {
     SlabExitCtx *ctx = &g_slab_exit_ctx;
     static const uint32_t payloads[4] = {16u, 48u, 112u, 496u};
     if (ctx->mode == 0) {
-        /* Allocate & freeze 200 objects per class (> 3 remote batches of 64) and send via channel. */
-        void *arr = pion_arr_new(800, 1);
+        /* Allocate 400 objects per class (> 12 remote batches of 32; spans multiple
+         * 64 KiB slab pages) and send via channel (channel send freezes the array). */
+        void *arr = pion_arr_new(1600, 1);
         for (int c = 0; c < 4; c++) {
-            for (int i = 0; i < 200; i++) {
+            for (int i = 0; i < 400; i++) {
                 uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
                 p[0] = (uint64_t)((c << 16) | i);
                 pion_arr_push_owned(arr, (int64_t)(uintptr_t)p);
@@ -7090,21 +7095,21 @@ static void slab_exit_worker(void *env) {
         void *loc = pion_alloc(48u, PION_TAG_STRUCT, NULL);
         pion_rc_dec(loc);
     } else if (ctx->mode == 1) {
-        /* Receive & drop frozen array -> flushes >= 3 remote batches/class into g_slab_remote
-         * AND leaves partial remote_head (< 64) in TLS. Then pop 1 slot per class so
-         * pending_lists is populated, free 1 local slot so local_free is populated, and exit
-         * with local_free + remote_head + pending_lists + bump all simultaneously non-empty. */
+        /* Receive & drop frozen array -> flushes >= 12 remote batches of 32 per class into
+         * g_slab_remote AND leaves partial remote_head (< 32) in TLS. Then pop 1 slot per
+         * class so pending_lists is populated, free 1 local slot so local_free is populated,
+         * and exit with local_free + remote_head + pending_lists + bump all non-empty. */
         int64_t v = 0;
         assert(pion_chan_recv(ctx->ch, &v) == 1);
         PionArray *arr = (PionArray *)(uintptr_t)v;
-        assert(pion_arr_len(arr) == 800);
-        for (int i = 0; i < 800; i++) {
+        assert(pion_arr_len(arr) == 1600);
+        for (int i = 0; i < 1600; i++) {
             uint64_t *p = (uint64_t *)(uintptr_t)arr->data[i];
-            int c = i / 200, idx = i % 200;
+            int c = i / 400, idx = i % 400;
             assert(p[0] == (uint64_t)((c << 16) | idx));
         }
         pion_rc_dec(arr);
-        /* Force one fresh bump allocation per class + one remote-list pop into pending_lists. */
+        /* Pop 1 slot per class (populating pending_lists) + leave 1 local_free + 1 held. */
         void *held = pion_arr_new(4, 1);
         for (int c = 0; c < 4; c++) {
             uint64_t *a = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
@@ -7117,7 +7122,7 @@ static void slab_exit_worker(void *env) {
         pion_chan_send(ctx->ch, (int64_t)(uintptr_t)held);
         pion_rc_dec(held);
     } else if (ctx->mode == 2) {
-        /* Shuffled 32768-object alloc/free keeping 1/256 frozen across partial pages. */
+        /* Shuffled 32768-object alloc/free keeping 1/256 (channel-frozen) across partial pages. */
         enum { N = 32768 };
         void **ptrs = (void **)malloc((size_t)N * sizeof(void *));
         assert(ptrs != NULL);
@@ -7143,7 +7148,7 @@ static void slab_exit_worker(void *env) {
         free(ptrs);
         pion_chan_send(ctx->ch, (int64_t)(uintptr_t)kept);
         pion_rc_dec(kept);
-    } else {
+    } else if (ctx->mode == 3) {
         /* Verify handed-off pending_lists / local_free / remote_head slots are intact & reusable. */
         void *objs[4 * 260];
         int n = 0;
@@ -7160,13 +7165,34 @@ static void slab_exit_worker(void *env) {
             assert(p[0] == (uint64_t)((c << 20) | idx));
             pion_rc_dec(p);
         }
+    } else {
+        /* Allocate & free 16000 64B-class objects: must reuse partial-page slots pushed
+         * back to g_slab_remote by main's MT pion_rt_trim() without mapping ~16 new pages. */
+        enum { M = 16000 };
+        void **ptrs = (void **)malloc((size_t)M * sizeof(void *));
+        assert(ptrs != NULL);
+        for (int i = 0; i < M; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(48u, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)i ^ 0x12345678ULL;
+            ptrs[i] = p;
+        }
+        for (int i = 0; i < M; i++) {
+            assert(((uint64_t *)ptrs[i])[0] == ((uint64_t)i ^ 0x12345678ULL));
+            pion_rc_dec(ptrs[i]);
+        }
+        free(ptrs);
     }
 }
 
 static void test_mt_slab_exit_handoff(void) {
     void *ch = pion_chan_new(4, 1);
     g_slab_exit_ctx.ch = ch;
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_base = pion_test_slab_vm_page_count();
+#endif
 
+    /* Phase 1: pending_lists + local_free + remote_head + bump exit handoff & full trim reclaim. */
     g_slab_exit_ctx.mode = 0;
     void *sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
@@ -7187,15 +7213,43 @@ static void test_mt_slab_exit_handoff(void) {
     }
     pion_rc_dec(held);
 
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    /* If pending_lists (or local_free/remote_head/bump) handoff were dropped, the multi-page
+     * 400x4 object batch would leak and pages_after_p1 would exceed pages_base. */
+    size_t pages_after_p1 = pion_test_slab_vm_page_count();
+    assert(pages_after_p1 <= pages_base);
+#endif
+
+    /* Phase 2: worker reuse integrity across handed-off lists. */
     g_slab_exit_ctx.mode = 3;
     sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
     pion_scope_end(sc);
+    pion_rt_trim();
 
+    /* Phase 3: shuffled exit leaving 1/256 live -> MT pion_rt_trim() must return partial-page
+     * free slots to g_slab_remote so mode 4 reuses them without mapping ~16 new pages; then
+     * dropping the 128 live objects + pion_rt_trim() must reclaim every page back to pages_base. */
     g_slab_exit_ctx.mode = 2;
     sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
     pion_scope_end(sc);
+
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_partial = pion_test_slab_vm_page_count();
+#endif
+
+    g_slab_exit_ctx.mode = 4;
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_exit_worker, NULL);
+    pion_scope_end(sc);
+
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_after_reuse = pion_test_slab_vm_page_count();
+    assert(pages_after_reuse <= pages_partial + 2u);
+#endif
 
     assert(pion_chan_recv(ch, &v) == 1);
     PionArray *kept = (PionArray *)(uintptr_t)v;
@@ -7207,7 +7261,11 @@ static void test_mt_slab_exit_handoff(void) {
     pion_rc_dec(kept);
     pion_rc_dec(ch);
     pion_rt_trim();
-    printf("[PASS] mt_slab_exit_handoff (O(1) 2-level remote list handoff + shuffled exit + trim)\n");
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_final = pion_test_slab_vm_page_count();
+    assert(pages_final <= pages_base);
+#endif
+    printf("[PASS] mt_slab_exit_handoff (2-level remote list handoff + MT trim partial reuse + reclaim)\n");
 }
 
 int main(int argc, char **argv) {
@@ -7222,6 +7280,7 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_scope_auto_reap();
+            test_mt_slab_exit_handoff();
             return 0;
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
