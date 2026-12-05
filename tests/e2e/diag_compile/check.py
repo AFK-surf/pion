@@ -400,7 +400,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert "overlaps" in rt_res.stderr, rt_res.stderr
         assert rt_copy.read_bytes() == rt_bytes, "overwrote PION_RT_LIB!"
 
-    # Absent reserved input / directory manifest paths MUST NOT be created as diag reports.
+    # Absent reserved input / directory manifest / source paths MUST NOT be created as diag reports.
     absent_toml = src / "pion.toml"
     assert not absent_toml.exists()
     toml_res = subprocess.run(
@@ -414,6 +414,20 @@ with tempfile.TemporaryDirectory() as temp:
     assert toml_res.returncode != 0
     assert "overlaps" in toml_res.stderr, toml_res.stderr
     assert not absent_toml.exists(), "created pion.toml inside plain source dir!"
+
+    absent_src_pion = src / "build-report.pion"
+    assert not absent_src_pion.exists()
+    src_pion_res = subprocess.run(
+        [pionc, "build", f"--diag-compile={absent_src_pion}", "-o", root / "src_pion_out", src],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert src_pion_res.returncode != 0
+    assert "overlaps" in src_pion_res.stderr, src_pion_res.stderr
+    assert not absent_src_pion.exists(), "created *.pion inside plain source dir!"
 
     missing_src = root / "missing_r6.pion"
     assert not missing_src.exists()
@@ -429,12 +443,98 @@ with tempfile.TemporaryDirectory() as temp:
     assert "overlaps" in miss_res.stderr, miss_res.stderr
     assert not missing_src.exists(), "created missing explicit input file!"
 
-    # Long JSON-escaped directory path: emitted report MUST stay bounded (< 64 KiB)
-    # and succeed on two consecutive identical runs (in-place locked refresh).
+    # Case-insensitive filesystem reserved-input protection (`PION.TOML`, `Missing_R7.pion` vs `MISSING_R7.PION`).
+    probe_lo = root / "case_probe_r7.tmp"
+    probe_lo.write_text("x", encoding="utf-8")
+    fs_case_insensitive = (root / "CASE_PROBE_R7.TMP").exists()
+    probe_lo.unlink()
+    if fs_case_insensitive:
+        absent_toml_ci = src / "PION.TOML"
+        toml_ci_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={absent_toml_ci}", "-o", root / "toml_ci_out", src],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert toml_ci_res.returncode != 0
+        assert "overlaps" in toml_ci_res.stderr, toml_ci_res.stderr
+        assert not absent_toml_ci.exists(), "created PION.TOML on case-insensitive volume!"
+
+        miss_a = root / "Missing_R7.pion"
+        miss_b = root / "MISSING_R7.PION"
+        miss_ci_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={miss_b}", "-o", root / "miss_ci_out", miss_a],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert miss_ci_res.returncode != 0
+        assert "overlaps" in miss_ci_res.stderr, miss_ci_res.stderr
+        assert not miss_a.exists() and not miss_b.exists(), "created case-folded missing input!"
+
+    # Read-only parent directory (0555) with writable existing report vs non-report file,
+    # plus 250-byte filename creation & refresh.
+    if sys.platform != "win32":
+        long_fname = root / ("a" * 245 + ".json")
+        for idx in range(2):
+            lf_res = subprocess.run(
+                [pionc, "build", f"--diag-compile={long_fname}", "-o", root / f"lf_out_{idx}", single],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert lf_res.returncode == 0, f"250-byte filename run {idx} failed: {lf_res.stderr}"
+            assert json.loads(long_fname.read_text(encoding="utf-8"))["ok"] is True
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_dir = root / "ro_parent"
+            ro_dir.mkdir()
+            ro_rep = ro_dir / "existing_rep.json"
+            _, _ = build("ro_seed", diag=ro_rep)
+            ro_other = ro_dir / "existing_other.txt"
+            ro_other_bytes = b"not a diag report\n"
+            ro_other.write_bytes(ro_other_bytes)
+            os.chmod(ro_dir, 0o555)
+            try:
+                ro_refresh = subprocess.run(
+                    [pionc, "build", f"--diag-compile={ro_rep}", "-o", root / "ro_fail_out", bad_fn],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                assert ro_refresh.returncode != 0
+                assert "missing_fn_r5" in ro_refresh.stderr, ro_refresh.stderr
+                assert json.loads(ro_rep.read_text(encoding="utf-8"))["ok"] is False
+
+                ro_conflict = subprocess.run(
+                    [pionc, "build", f"--diag-compile={ro_other}", "-o", root / "ro_conf_out", single],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                assert ro_conflict.returncode != 0
+                assert "overlaps" in ro_conflict.stderr, ro_conflict.stderr
+                assert ro_other.read_bytes() == ro_other_bytes
+            finally:
+                os.chmod(ro_dir, 0o755)
+
+    # Long JSON-escaped directory path (> 512 B, within host PATH_MAX): emitted report MUST
+    # cap label fields to <= 512 UTF-8 bytes, stay <= 64 KiB, and succeed on two consecutive runs.
     if sys.platform != "win32":
         long_seg = 'a"' * 100
+        long_depth = 3 if sys.platform == "darwin" else 6
         long_dir = root
-        for d in range(6):
+        for d in range(long_depth):
             long_dir = long_dir / f"d{d}_{long_seg}"
         long_dir.mkdir(parents=True)
         (long_dir / "main.pion").write_text("pub fn main(w : World) -> Int { 0 }\n", encoding="utf-8")
@@ -456,5 +556,11 @@ with tempfile.TemporaryDirectory() as temp:
             assert len(rep_bytes) <= 65536, f"report exceeded 64 KiB: {len(rep_bytes)}"
             doc = json.loads(rep_bytes.decode("utf-8"))
             assert doc["schema"] == "pionc.diag.compile.v1" and doc["ok"] is True
+            if run_idx == 0:
+                tail = doc["critical_path"]["tail_unit"]
+                assert tail and len(tail.encode("utf-8")) <= 512 and tail.startswith("...") and tail.endswith(".pion"), tail
+                assert len(doc["top_units"]) == 5, doc
+                for u in doc["top_units"]:
+                    assert len(u["unit"].encode("utf-8")) <= 512 and u["unit"].startswith("...") and u["unit"].endswith(".pion"), u
 
 print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, closed-world ownership guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")

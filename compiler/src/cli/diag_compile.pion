@@ -158,15 +158,138 @@ fn drv_diag_cap_label(s : String, max_bytes : Int) -> String {
 }
 
 ///|
+/// Split `p` into `(canonical_parent_dir, basename)`.
+fn drv_diag_parent_and_base(world : World, p : String) -> (String, String) {
+  let norm = drv_normalize_path(p)
+  let n = norm.length()
+  let mut end = n
+  while end > 1 && (str_code_at(norm, end - 1) == 47 || str_code_at(norm, end - 1) == 92) {
+    end = end - 1
+  }
+  let mut sep = end - 1
+  while sep >= 0 {
+    let ch = str_code_at(norm, sep)
+    if ch == 47 || ch == 92 {
+      break
+    }
+    sep = sep - 1
+  }
+  if sep < 0 {
+    (drv_cstub_canon_path(world, "."), slice_str(norm, 0, end))
+  } else {
+    let parent = if sep == 0 {
+      slice_str(norm, 0, 1)
+    } else {
+      slice_str(norm, 0, sep)
+    }
+    (drv_cstub_canon_path(world, parent), slice_str(norm, sep + 1, end))
+  }
+}
+
+///|
+/// Return true when `path_a` and `path_b` denote the same directory entry even
+/// if the file does not exist yet (accounting for case-insensitive filesystems).
+fn drv_diag_same_target_path(
+  world : World,
+  path_a : String,
+  canon_a : String,
+  path_b : String,
+) -> Bool {
+  if canon_a != "" && drv_cstub_canon_path(world, path_b) == canon_a {
+    return true
+  }
+  let (pa, ba) = drv_diag_parent_and_base(world, path_a)
+  let (pb, bb) = drv_diag_parent_and_base(world, path_b)
+  if pa == "" || pa != pb || ba == "" || bb == "" {
+    return false
+  }
+  if ba == bb {
+    return true
+  }
+  c_cli_dir_is_case_insensitive(drv_cpath(pa)) != 0 && drv_ascii_lower(ba) == drv_ascii_lower(bb)
+}
+
+///|
+/// Return true when `child_dir` is equal to `root_dir` or nested directly beneath it.
+fn drv_diag_dir_within(child_dir : String, root_dir : String) -> Bool {
+  if child_dir == "" || root_dir == "" {
+    return false
+  }
+  if child_dir == root_dir {
+    return true
+  }
+  let rn = root_dir.length()
+  if child_dir.length() <= rn {
+    return false
+  }
+  if !drv_starts_with(child_dir, root_dir) {
+    return false
+  }
+  let next = str_code_at(child_dir, rn)
+  next == 47 || next == 92 || str_code_at(root_dir, rn - 1) == 47 || str_code_at(root_dir, rn - 1) == 92
+}
+
+///|
+/// Pre-check reserving explicit input paths (even if absent) and build-discovered
+/// manifest/lock/source names (`pion.toml`, `pion.lock`, `*.pion`) inside any
+/// target directory tree so `--diag-compile` never alters a subsequent build.
+fn drv_diag_overlaps_reserved_inputs(
+  world : World,
+  diag_path : String,
+  diag_canon : String,
+  raw_targets : Array[String],
+  targets : Array[String],
+) -> Bool {
+  let all_inputs : Array[String] = []
+  for raw_in in raw_targets {
+    if raw_in != "" {
+      all_inputs.push(raw_in)
+    }
+  }
+  for res_in in targets {
+    if res_in != "" {
+      all_inputs.push(res_in)
+    }
+  }
+  let (diag_parent, diag_base) = drv_diag_parent_and_base(world, diag_path)
+  let diag_ci = diag_parent != "" && c_cli_dir_is_case_insensitive(drv_cpath(diag_parent)) != 0
+  let diag_base_l = drv_ascii_lower(diag_base)
+  let is_reserved_in_dir = if diag_base == "" {
+    false
+  } else if diag_ci {
+    diag_base_l == "pion.toml" ||
+    diag_base_l == "pion.lock" ||
+    (str_code_at(diag_base, 0) != 46 && drv_ends_with(diag_base_l, ".pion"))
+  } else {
+    diag_base == "pion.toml" ||
+    diag_base == "pion.lock" ||
+    (str_code_at(diag_base, 0) != 46 && drv_ends_with(diag_base, ".pion"))
+  }
+  for inp in all_inputs {
+    if drv_diag_same_target_path(world, diag_path, diag_canon, inp) {
+      return true
+    }
+    if fs_is_dir(world, inp) && is_reserved_in_dir {
+      let inp_canon = drv_cstub_canon_path(world, inp)
+      if drv_diag_dir_within(diag_parent, inp_canon) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
 /// Closed-world, race-free publish gate for `--diag-compile`:
-/// 1. Atomically creates a missing file without replacing any existing entry
-///    (`pion_cli_create_file_excl`).
-/// 2. When an entry already exists, opens it with `O_NOFOLLOW` /
-///    `FILE_FLAG_OPEN_REPARSE_POINT`, acquires an exclusive lock on that open
-///    fd/handle, reads and strictly validates `pionc.diag.compile.v1` JSON from
-///    that exact fd/handle (<= 64 KiB), and overwrites that exact locked fd/handle
-///    in place (refusing non-report files, symlinks, directories, or outputs
-///    without modifying them).
+/// 1. First tries opening an existing regular file with `O_NOFOLLOW` /
+///    `FILE_FLAG_OPEN_REPARSE_POINT`, acquiring an exclusive lock on that open
+///    fd/handle, reading and strictly validating `pionc.diag.compile.v1` JSON
+///    from that exact fd/handle (<= 64 KiB, distinguishing IO errors from
+///    non-report content), and overwriting that exact locked fd/handle in place
+///    (restoring the validated prior report if write/truncate fails). This works
+///    even inside a read-only parent directory and never relies on temp suffixes.
+/// 2. Only when the target is absent (`-2`), atomically creates a new file using
+///    a short sibling temp file + no-replace link/move (`pion_cli_create_file_excl`).
 /// Returns `0` when published or downgraded to an IO warning, `1` on conflict.
 fn drv_diag_publish_report(
   world : World,
@@ -185,16 +308,46 @@ fn drv_diag_publish_report(
   while attempt < 4 {
     let p_str = diag_path
     let r_str = report
-    let cr = c_cli_create_file_excl(drv_cpath(p_str), drv_cpath(r_str), r_str.length().to_int64())
-    if cr == 0 {
-      return 0
-    }
-    if cr < 0 {
-      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
-      return 0
-    }
     let h = c_cli_open_regular_rw_locked(drv_cpath(p_str))
-    if h == -2L || h == -4L {
+    if h >= 0L {
+      let ptr = c_cli_read_fd_bounded(h, 65536L)
+      if ptr_is_null(ptr) {
+        c_cli_close_locked_fd(h)
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+        return 0
+      }
+      let raw = cstr_to_str(ptr)
+      ptr_free(ptr)
+      if raw.length() == 0 || str_code_at(raw, 0) != 86 {
+        c_cli_close_locked_fd(h)
+        io_eprintln(
+          world,
+          "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+        )
+        return 1
+      }
+      let txt = slice_str(raw, 1, raw.length())
+      if !drv_diag_is_own_report_text(txt) {
+        c_cli_close_locked_fd(h)
+        io_eprintln(
+          world,
+          "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+        )
+        return 1
+      }
+      let wr = c_cli_overwrite_fd_and_close(
+        h,
+        drv_cpath(r_str),
+        r_str.length().to_int64(),
+        drv_cpath(txt),
+        txt.length().to_int64(),
+      )
+      if wr != 0 {
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+      }
+      return 0
+    }
+    if h == -4L {
       attempt = attempt + 1
       continue
     }
@@ -206,33 +359,19 @@ fn drv_diag_publish_report(
       )
       return 1
     }
-    if h < 0L {
+    if h == -2L {
+      let cr = c_cli_create_file_excl(drv_cpath(p_str), drv_cpath(r_str), r_str.length().to_int64())
+      if cr == 0 {
+        return 0
+      }
+      if cr == 1 {
+        attempt = attempt + 1
+        continue
+      }
       io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
       return 0
     }
-    let ptr = c_cli_read_fd_bounded(h, 65536L)
-    if ptr_is_null(ptr) {
-      c_cli_close_locked_fd(h)
-      io_eprintln(
-        world,
-        "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
-      )
-      return 1
-    }
-    let txt = cstr_to_str(ptr)
-    ptr_free(ptr)
-    if !drv_diag_is_own_report_text(txt) {
-      c_cli_close_locked_fd(h)
-      io_eprintln(
-        world,
-        "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
-      )
-      return 1
-    }
-    let wr = c_cli_overwrite_fd_and_close(h, drv_cpath(r_str), r_str.length().to_int64())
-    if wr != 0 {
-      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
-    }
+    io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
     return 0
   }
   io_eprintln(
