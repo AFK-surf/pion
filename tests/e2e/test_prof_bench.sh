@@ -71,12 +71,17 @@ names = [f["name"] for f in d["top_functions"]]
 assert any("make_and_drop" in n for n in names), "make_and_drop missing from %s" % (names,)
 ar = {r["reason"]: r for r in d.get("alloc_reasons", [])}
 rr = {r["reason"]: r for r in d.get("rc_reasons", [])}
-assert "alloc:struct" in ar and ar["alloc:struct"]["count"] >= 200, ar
-assert len(rr) > 0 and sum(r["count"] for r in rr.values()) > 0, rr
-assert len(d.get("top_alloc_sites", [])) > 0, d.get("top_alloc_sites")
-assert len(d.get("top_rc_sites", [])) > 0, d.get("top_rc_sites")
-assert any(s["line"] > 0 for s in d["top_alloc_sites"]), d["top_alloc_sites"]
-print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_reasons=%s rc_reasons=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], list(ar.keys()), list(rr.keys())))
+assert d.get("dropped_sites", 0) == 0, d
+assert "alloc:struct" in ar and ar["alloc:struct"]["count"] == 200, ar
+assert "alloc:runtime_internal" in ar and ar["alloc:runtime_internal"]["count"] == m["alloc_count"] - 200, ar
+assert "rc:scope_drop" in rr and rr["rc:scope_drop"]["count"] == 2, rr
+rc_total = rc["inc"] + rc["dec"] + rc["atomic_inc"] + rc["atomic_dec"]
+assert "rc:runtime_internal" in rr and rr["rc:runtime_internal"]["count"] == rc_total - 2, rr
+assert abs(sum(r["share_pct"] for r in rr.values()) - 100.0) < 0.01, rr
+assert len(d.get("top_alloc_sites", [])) == 1 and d["top_alloc_sites"][0]["line"] == 13, d["top_alloc_sites"]
+rc_lines = sorted(s["line"] for s in d.get("top_rc_sites", []))
+assert rc_lines == [7, 8], "expected distinct scope_drop sites at decl lines 7 and 8, got %s" % (d.get("top_rc_sites"),)
+print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_attr=%.1f%% rc_attr=%.2f%% rc_lines=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], d.get("alloc_attributed_pct", 0.0), d.get("rc_attributed_pct", 0.0), rc_lines))
 '
 
 echo "=== [2/6] Native --profile=cpu --json ==="
@@ -363,6 +368,32 @@ fi
 "$PIONC" build --profile=alloc -o "$TMP/alloc_only_bin" "$TMP/alloc_rc.pion"
 PION_PROF_OUT="$TMP/rc_partial.raw" PION_PROF_MODES=4 PION_PROF_SAMPLE_RATE=1 "$TMP/alloc_only_bin"
 RCP_JSON="$("$PIONC" profile summary "$TMP/rc_partial.raw" --json)"
+
+# Immortal RC elimination must NOT be disabled by #ps: site tags under --profile=rc
+cat > "$TMP/immortal_rc.pion" <<'EOF'
+fn pick(i : Int) -> String {
+  if i % 2 == 0 { "alpha_immortal" } else { "beta_immortal" }
+}
+
+pub fn main(_world : World) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < 1000 {
+    let s = pick(i)
+    let t = s
+    sum = sum + t.length()
+    i = i + 1
+  }
+  if sum > 0 { 0 } else { 1 }
+}
+EOF
+IMM_JSON="$("$PIONC" run --release --profile=rc --sample-rate 1 --json "$TMP/immortal_rc.pion")"
+python3 - "$IMM_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["rc"]["immortal"] == 0, f"#ps: site tags broke static immortal RC elision: rc={d['rc']}"
+print("OK immortal_rc: rc.immortal=0 (static immortal RC elimination preserved under --profile=rc)")
+PY
 python3 - "$RCP_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])

@@ -446,6 +446,8 @@ pub struct QbeGen {
   mut cur_prof_line : Int
   mut cur_prof_rc_reason : String
   prof_site_seen : Map[String, Bool]
+  mut prof_slot_file : Map[String, String]
+  mut prof_slot_line : Map[String, Int]
   /// Emitting a `#verify` function: `/`, `%`, `<<`, `>>` get runtime checks.
   mut in_verify : Bool
   mut verify_sp : Span
@@ -31035,6 +31037,8 @@ fn qbe_new_for_target_name(
     cur_prof_line: 0,
     cur_prof_rc_reason: "",
     prof_site_seen: Map([]),
+    prof_slot_file: Map([]),
+    prof_slot_line: Map([]),
     in_verify: false,
     verify_sp: span_new("", 0, 0),
     mut_wb_seq: 0,
@@ -31061,9 +31065,9 @@ fn qbe_emit(g : QbeGen, line : String) -> Unit {
     g.fn_body.write_string(" ")
     g.fn_body.write_string(line)
     if g.prof_sites &&
-      !line.contains(" #ps:") &&
       (starts_with_str(line, "call $pion_rc_inc(") ||
-        starts_with_str(line, "call $pion_rc_dec(")) {
+        starts_with_str(line, "call $pion_rc_dec(")) &&
+      !line.contains(" #ps:") {
       g.fn_body.write_string(qbe_prof_site_suffix(g, qbe_prof_rc_reason(g, "rc:other")))
     }
     g.fn_body.write_string("\n")
@@ -31331,6 +31335,8 @@ fn qbe_begin_fn_counters(g : QbeGen, fn_sym : String) -> Unit {
       fn_sym
     }
     g.cur_prof_rc_reason = ""
+    g.prof_slot_file = Map([])
+    g.prof_slot_line = Map([])
   }
 }
 
@@ -32427,7 +32433,7 @@ fn qbe_release_scope_locals(g : QbeGen, sc : QbeScope) -> Unit {
         let v = qbe_tmp(g)
         qbe_emit3(g, v, " =l loadl ", loc.slot)
         if g.prof_sites {
-          qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_site_suffix(g, "rc:scope_drop"))
+          qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_slot_site_suffix(g, loc.slot, "rc:scope_drop"))
         } else {
           qbe_emit3(g, "call $pion_rc_dec(l ", v, ")")
         }
@@ -32436,14 +32442,23 @@ fn qbe_release_scope_locals(g : QbeGen, sc : QbeScope) -> Unit {
           TParam(_) => {
             let v = qbe_tmp(g)
             qbe_emit3(g, v, " =l loadl ", loc.slot)
+            let pf = g.cur_prof_file
+            let pl = g.cur_prof_line
+            if g.prof_sites {
+              qbe_prof_apply_slot_loc(g, loc.slot)
+            }
             qbe_rc_dec(g, v, loc.ty)
+            if g.prof_sites {
+              g.cur_prof_file = pf
+              g.cur_prof_line = pl
+            }
           }
           _ =>
             if qbe_is_obj_ty(g, loc.ty) {
               let v = qbe_tmp(g)
               qbe_emit3(g, v, " =l loadl ", loc.slot)
               if g.prof_sites {
-                qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_site_suffix(g, "rc:scope_drop"))
+                qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_slot_site_suffix(g, loc.slot, "rc:scope_drop"))
               } else {
                 qbe_emit3(g, "call $pion_rc_dec(l ", v, ")")
               }
@@ -32663,7 +32678,7 @@ fn qbe_fn_cleanup_flush(g : QbeGen) -> Unit {
       let v = qbe_tmp(g)
       qbe_emit(g, v + " =l loadl " + node.slot)
       if g.prof_sites {
-        qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_site_suffix(g, "rc:scope_drop"))
+        qbe_emit(g, "call $pion_rc_dec(l " + v + ")" + qbe_prof_slot_site_suffix(g, node.slot, "rc:scope_drop"))
       } else {
         qbe_emit(g, "call $pion_rc_dec(l " + v + ")")
       }
@@ -32724,6 +32739,10 @@ fn qbe_define_local_ex(
   if is_mut {
     g.mut_local_slots.set(slot, true)
   }
+  if g.prof_sites && g.cur_prof_line > 0 {
+    g.prof_slot_file.set(slot, g.cur_prof_file)
+    g.prof_slot_line.set(slot, g.cur_prof_line)
+  }
   g.block_immut_fields = Map([])
   g.w_to_l_ext = Map([])
   g.local_w_to_l_ext.remove(name)
@@ -32761,6 +32780,10 @@ fn qbe_define_cell_local(
   let top = g.scopes[g.scopes.length() - 1]
   qbe_scope_push_local(top, loc)
   g.mut_local_slots.set(slot, true)
+  if g.prof_sites && g.cur_prof_line > 0 {
+    g.prof_slot_file.set(slot, g.cur_prof_file)
+    g.prof_slot_line.set(slot, g.cur_prof_line)
+  }
   g.block_immut_fields = Map([])
   g.w_to_l_ext = Map([])
   g.local_w_to_l_ext.remove(name)
@@ -42133,6 +42156,8 @@ fn qbe_emit_closure_obj(
   let saved_prof_file = g.cur_prof_file
   let saved_prof_line = g.cur_prof_line
   let saved_prof_rc_reason = g.cur_prof_rc_reason
+  let saved_prof_slot_file = g.prof_slot_file
+  let saved_prof_slot_line = g.prof_slot_line
   let saved_scopes = g.scopes
   let saved_breaks = g.loop_breaks
   let saved_conts = g.loop_conts
@@ -42408,6 +42433,8 @@ fn qbe_emit_closure_obj(
   g.cur_prof_file = saved_prof_file
   g.cur_prof_line = saved_prof_line
   g.cur_prof_rc_reason = saved_prof_rc_reason
+  g.prof_slot_file = saved_prof_slot_file
+  g.prof_slot_line = saved_prof_slot_line
   g.fn_inlined_cost = saved_fn_inlined_cost
   g.fn_cleanup_enabled = saved_fn_cleanup_enabled
   g.fn_ret_slot = saved_fn_ret_slot
@@ -48471,6 +48498,11 @@ fn qbe_release_scope_locals_range(
         qbe_writeback_ref_local(g, loc)
       }
     } else if loc.owned && !g.zeroed_slots.contains(loc.slot) && !g.moved_slots.contains(loc.slot) {
+      let pf = g.cur_prof_file
+      let pl = g.cur_prof_line
+      if g.prof_sites {
+        qbe_prof_apply_slot_loc(g, loc.slot)
+      }
       match loc.ty {
         TParam(_) => {
           let v = qbe_tmp(g)
@@ -48483,6 +48515,10 @@ fn qbe_release_scope_locals_range(
             qbe_emit(g, v + " =l loadl " + loc.slot)
             qbe_rc_dec(g, v, loc.ty)
           }
+      }
+      if g.prof_sites {
+        g.cur_prof_file = pf
+        g.cur_prof_line = pl
       }
     }
     i = i - 1
@@ -55009,6 +55045,11 @@ fn qbe_emit_expr_mode(
   let my_sret_ty = g.pending_sret_ty
   g.pending_sret_dst = ""
   g.pending_sret_ty = None
+  let prev_prof_file = g.cur_prof_file
+  let prev_prof_line = g.cur_prof_line
+  if g.prof_sites {
+    qbe_prof_set_span(g, expr_span(expr))
+  }
   let res = qbe_emit_expr_inner(g, expr, expected, destructure, my_sret_dst, my_sret_ty)
   if g.known_min_len_arrs.length() > 0 {
     match expr {
@@ -55020,9 +55061,13 @@ fn qbe_emit_expr_mode(
     }
   }
   if g.pending_sret_consumed && my_sret_dst != "" {
+    if g.prof_sites {
+      g.cur_prof_file = prev_prof_file
+      g.cur_prof_line = prev_prof_line
+    }
     return res
   }
-  match expected {
+  let out = match expected {
     Some(TDynTrait(tname)) =>
       match res.ty {
         TDynTrait(_) | TNever | TError => res
@@ -55064,6 +55109,11 @@ fn qbe_emit_expr_mode(
       }
     None => res
   }
+  if g.prof_sites {
+    g.cur_prof_file = prev_prof_file
+    g.cur_prof_line = prev_prof_line
+  }
+  out
 }
 
 ///|
@@ -55075,9 +55125,6 @@ fn qbe_emit_expr_inner(
   sret_dst : String,
   sret_ty : Option[Ty],
 ) -> QbeVal {
-  if g.prof_sites {
-    qbe_prof_set_span(g, expr_span(expr))
-  }
   match expr {
     EInt(raw, _) => {
       let v64 = qbe_parse_int64_lit(raw)
@@ -58391,7 +58438,11 @@ fn qbe_emit_expr_inner(
               ", l " +
               pf_drop.drop_val +
               ")" +
-              qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" }),
+              (if g.prof_sites {
+                qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" })
+              } else {
+                ""
+              }),
             )
           }
           let deferred_rc_slots : Array[Int] = []
@@ -58662,7 +58713,11 @@ fn qbe_emit_expr_inner(
                   ", l " +
                   drop_arg.drop_val +
                   ")" +
-                  qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" }),
+                  (if g.prof_sites {
+                    qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" })
+                  } else {
+                    ""
+                  }),
                 )
                 k = 0
                 while k < n_fields {
@@ -58720,7 +58775,11 @@ fn qbe_emit_expr_inner(
                 ", l " +
                 drop_arg.drop_val +
                 ")" +
-                qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" }),
+                (if g.prof_sites {
+                  qbe_prof_site_suffix(g, if qbe_struct_is_pure_val(g, sinfo, subst) { "alloc:val_struct" } else { "alloc:struct" })
+                } else {
+                  ""
+                }),
               )
             }
             let mut k = 0
@@ -67560,7 +67619,7 @@ fn qbe_fused_stmts_done(
       let dead = qbe_tmp(g)
       qbe_emit(g, dead + " =l loadl " + ed_slots[k])
       if g.prof_sites {
-        qbe_emit(g, "call $pion_rc_dec(l " + dead + ")" + qbe_prof_site_suffix(g, "rc:scope_drop"))
+        qbe_emit(g, "call $pion_rc_dec(l " + dead + ")" + qbe_prof_slot_site_suffix(g, ed_slots[k], "rc:scope_drop"))
       } else {
         qbe_emit(g, "call $pion_rc_dec(l " + dead + ")")
       }
@@ -68183,7 +68242,7 @@ fn qbe_emit_stmts(
               let dead = qbe_tmp(g)
               qbe_emit(g, dead + " =l loadl " + ed_slots[k])
               if g.prof_sites {
-                qbe_emit(g, "call $pion_rc_dec(l " + dead + ")" + qbe_prof_site_suffix(g, "rc:scope_drop"))
+                qbe_emit(g, "call $pion_rc_dec(l " + dead + ")" + qbe_prof_slot_site_suffix(g, ed_slots[k], "rc:scope_drop"))
               } else {
                 qbe_emit(g, "call $pion_rc_dec(l " + dead + ")")
               }
@@ -68569,6 +68628,23 @@ fn qbe_try_emit_byte_scan(g : QbeGen, cond : Expr, body : Array[Stmt]) -> Bool {
 }
 
 fn qbe_emit_stmt(
+  g : QbeGen,
+  stmt : Stmt,
+  expected : Option[Ty],
+  is_tail : Bool,
+) -> QbeVal {
+  let prev_prof_file = g.cur_prof_file
+  let prev_prof_line = g.cur_prof_line
+  let out = qbe_emit_stmt_inner(g, stmt, expected, is_tail)
+  if g.prof_sites {
+    g.cur_prof_file = prev_prof_file
+    g.cur_prof_line = prev_prof_line
+  }
+  out
+}
+
+///|
+fn qbe_emit_stmt_inner(
   g : QbeGen,
   stmt : Stmt,
   expected : Option[Ty],
@@ -75022,9 +75098,38 @@ fn qbe_prof_set_span(g : QbeGen, sp : Span) -> Unit {
 }
 
 ///|
-fn qbe_prof_site_hash31(s : String) -> Int {
-  let h = (qbe_fnv1a64(s) & 2147483647L).to_int()
-  if h <= 0 { 1 } else { h }
+fn qbe_prof_site_hash63(s : String) -> Int64 {
+  let h = qbe_fnv1a64(s) & 9223372036854775807L
+  if h <= 0L { 1L } else { h }
+}
+
+///|
+fn qbe_prof_apply_slot_loc(g : QbeGen, slot : String) -> Unit {
+  match g.prof_slot_line.get(slot) {
+    Some(ln) =>
+      if ln > 0 {
+        g.cur_prof_line = ln
+        match g.prof_slot_file.get(slot) {
+          Some(f) => g.cur_prof_file = f
+          None => ()
+        }
+      }
+    None => ()
+  }
+}
+
+///|
+fn qbe_prof_slot_site_suffix(g : QbeGen, slot : String, reason : String) -> String {
+  if !g.prof_sites {
+    return ""
+  }
+  let pf = g.cur_prof_file
+  let pl = g.cur_prof_line
+  qbe_prof_apply_slot_loc(g, slot)
+  let suf = qbe_prof_site_suffix(g, reason)
+  g.cur_prof_file = pf
+  g.cur_prof_line = pl
+  suf
 }
 
 ///|
@@ -75046,9 +75151,10 @@ fn qbe_prof_site_suffix(g : QbeGen, reason : String) -> String {
     return ""
   }
   let fn_s = if g.cur_prof_fn.length() > 0 { g.cur_prof_fn } else { "<unknown>" }
+  let pkg_s = if g.mono_pkg.length() > 0 { g.mono_pkg } else { g.tc.pkg_name }
   let line_s = g.cur_prof_line.to_string()
-  let key = g.tc.pkg_name + "\t" + fn_s + "\t" + reason + "\t" + g.cur_prof_file + "\t" + line_s
-  let sid_s = qbe_prof_site_hash31(key).to_string()
+  let key = pkg_s + "\t" + fn_s + "\t" + reason + "\t" + g.cur_prof_file + "\t" + line_s
+  let sid_s = qbe_prof_site_hash63(key).to_string()
   if !g.prof_site_seen.contains(sid_s) {
     g.prof_site_seen.set(sid_s, true)
     g.syms_sidecar.write_string("#site:")
@@ -75058,7 +75164,7 @@ fn qbe_prof_site_suffix(g : QbeGen, reason : String) -> String {
     g.syms_sidecar.write_string("\t")
     g.syms_sidecar.write_string(reason)
     g.syms_sidecar.write_string("\t")
-    g.syms_sidecar.write_string(g.tc.pkg_name)
+    g.syms_sidecar.write_string(pkg_s)
     g.syms_sidecar.write_string("\t")
     g.syms_sidecar.write_string(g.cur_prof_file)
     g.syms_sidecar.write_string("\t")

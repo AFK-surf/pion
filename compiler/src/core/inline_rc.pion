@@ -5617,6 +5617,58 @@ fn irc_range_contains_hash(s : String, lo : Int, hi : Int) -> Bool {
 }
 
 ///|
+/// Returns true iff any unquoted `#` in `s[lo..hi]` is solely a trailing
+/// profiler site suffix `#ps:<digits>` (so static immortal / NULL RC
+/// elimination stays identical to non-profiled builds while preserving
+/// ordinary `# ...` comments).
+fn irc_is_ps_only_comment_range(s : String, lo : Int, hi : Int) -> Bool {
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = lo
+  while i < hi {
+    let c = s.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      if i + 4 >= hi ||
+        s.code_unit_at(i + 1) != 112 ||
+        s.code_unit_at(i + 2) != 115 ||
+        s.code_unit_at(i + 3) != 58 {
+        return false
+      }
+      let mut j = i + 4
+      let mut digits = 0
+      while j < hi {
+        let d = s.code_unit_at(j)
+        if d >= 48 && d <= 57 {
+          digits = digits + 1
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      if digits == 0 {
+        return false
+      }
+      while j < hi && irc_is_ws(s.code_unit_at(j)) {
+        j = j + 1
+      }
+      return j == hi
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn irc_collect_immortal_dels_spans(
   ssa : String,
   raw_starts : Array[Int],
@@ -5630,7 +5682,9 @@ fn irc_collect_immortal_dels_spans(
   while i < code.length() {
     let ct = code[i]
     if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let t = if raw_has_hash && irc_range_contains_hash(ssa, raw_starts[i], raw_ends[i]) {
+      let t = if raw_has_hash &&
+        irc_range_contains_hash(ssa, raw_starts[i], raw_ends[i]) &&
+        !irc_is_ps_only_comment_range(ssa, raw_starts[i], raw_ends[i]) {
         irc_trim_slice(ssa, raw_starts[i], raw_ends[i])
       } else {
         ct
@@ -5892,7 +5946,13 @@ fn irc_collect_immortal_dels(
   while i < code.length() {
     let ct = code[i]
     if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let t = if raw_has_hash && lines[i].contains("#") { irc_trim(lines[i]) } else { ct }
+      let t = if raw_has_hash &&
+        lines[i].contains("#") &&
+        !irc_is_ps_only_comment_range(lines[i], 0, lines[i].length()) {
+        irc_trim(lines[i])
+      } else {
+        ct
+      }
       let kind = irc_match_rc_call(t)
       if kind != 0 {
         let arg = irc_extract_rc_arg(t)
@@ -7787,7 +7847,7 @@ fn prof_rewrite_one_site_line(
   sb.write_substring(ssa, ls, call_pos)
   sb.write_string(new_call)
   sb.write_substring(ssa, call_pos + old_len, code_end - 1)
-  sb.write_string(", w ")
+  sb.write_string(", l ")
   sb.write_substring(ssa, sid_start, sid_end)
   sb.write_char(')')
   true

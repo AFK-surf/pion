@@ -46,11 +46,11 @@ void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal);
 
 /* Profile-only site-attributed RC / allocation wrappers (linked only into libpionrt_prof.a) */
 void *pion_prof_alloc_site(uint32_t payload_size, uint16_t type_tag,
-                           void (*drop_fn)(void *), uint32_t site_id);
+                           void (*drop_fn)(void *), uint64_t site_id);
 void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
-                                  void (*drop_fn)(void *), uint32_t site_id);
-void pion_prof_rc_inc_site(void *obj, uint32_t site_id);
-void pion_prof_rc_dec_site(void *obj, uint32_t site_id);
+                                  void (*drop_fn)(void *), uint64_t site_id);
+void pion_prof_rc_inc_site(void *obj, uint64_t site_id);
+void pion_prof_rc_dec_site(void *obj, uint64_t site_id);
 
 #ifdef __cplusplus
 }
