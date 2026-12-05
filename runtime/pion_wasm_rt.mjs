@@ -3101,6 +3101,7 @@ export function createPionRuntime(options = {}) {
       __pion_rt_abi_v3: () => {},
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
+      pion_rt_trim: () => {},
       pion_panic, pion_panic_oob, pion_debug_assert,
 
       // Math & C libm functions emitted directly by qbe.pion
