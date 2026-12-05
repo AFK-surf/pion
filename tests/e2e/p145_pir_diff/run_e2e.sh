@@ -509,9 +509,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 23 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 31 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=23, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=31, got '$HITS'" >&2
         exit 1
       fi
     fi

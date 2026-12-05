@@ -954,6 +954,11 @@ fn pir_is_small_non_pir_inline_callee(
         Some(cached) => return cached
         None => ()
       }
+      if lg.pir_small_non_pir_visiting.contains(key) ||
+        lg.pir_small_non_pir_visiting.length() >= 16 {
+        return false
+      }
+      lg.pir_small_non_pir_visiting.set(key, true)
       let cfd = cfi.decl
       let is_same_file = cpkg == g.tc.pkg_name
       let res = if cfd.type_params.length() != 0 ||
@@ -978,7 +983,10 @@ fn pir_is_small_non_pir_inline_callee(
           }
         }
       }
-      lg.pir_small_non_pir_cache.set(cache_key, res)
+      lg.pir_small_non_pir_visiting.remove(key)
+      if res || lg.pir_small_non_pir_visiting.length() == 0 {
+        lg.pir_small_non_pir_cache.set(cache_key, res)
+      }
       res
     }
     None => false
@@ -1474,8 +1482,11 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
         None
       } else {
         match pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key) {
-          Some(clfn) =>
-            if !pir_body_eligible(ctx.g, ctx.lg, clfn) ||
+          Some(clfn) => {
+            ctx.lg.pir_small_non_pir_visiting.set(key, true)
+            let cand_elig = pir_body_eligible(ctx.g, ctx.lg, clfn)
+            ctx.lg.pir_small_non_pir_visiting.remove(key)
+            if !cand_elig ||
               pir_block_has_loop(clfn.body) ||
               pir_block_calls_key(clfn.body, key) {
               None
@@ -1498,6 +1509,7 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
                 None => None
               }
             }
+          }
           None => None
         }
       }
@@ -4476,7 +4488,11 @@ fn pir_try_emit_fn_decl(
   // Preserve legacy self-recursive TCO/TRMA (e.g. `gcd`, `sum_trma_r`) in P2-1
   // until PIR has its own TCO/TRMA pass.
   let body_flags : Array[Bool] = [false, false]
-  if pir_block_calls_key(lfn.body, self_key) || !pir_body_eligible_flags(g, lg, lfn, body_flags) {
+  lg.pir_small_non_pir_visiting.set(self_key, true)
+  let body_ok = !pir_block_calls_key(lfn.body, self_key) &&
+    pir_body_eligible_flags(g, lg, lfn, body_flags)
+  lg.pir_small_non_pir_visiting.remove(self_key)
+  if !body_ok {
     let _ = QBE_PIR_FALLBACKS.fetch_add(1)
     return false
   }
