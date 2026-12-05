@@ -372,7 +372,7 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
 
-# Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) & local `FakeAtom::make` stay fail-closed
+# Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) stays fail-closed
 F9S="$TMP_DIR/cold_fsum_shadow"
 CAS9S="$TMP_DIR/cas_cold_fsum_shadow"
 mkdir -p "$F9S" "$TMP_DIR/out9s1" "$TMP_DIR/out9s2"

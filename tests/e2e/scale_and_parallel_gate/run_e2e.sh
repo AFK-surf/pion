@@ -455,7 +455,7 @@ res_hot = run_pionc(
     g5_cas,
     extra_env={"PION_CAS_TRACE": "1", "PION_SIG_TRACE_DEMAND": "1"},
 )
-if " HIT " not in res_hot.stderr:
+if "[cas] bin=state HIT " not in res_hot.stderr:
     raise AssertionError(f"Gate 5 hot rebuild missed CAS bin cache:\n{res_hot.stderr}")
 if "[sig-demand-sigs] stage=1" not in res_hot.stderr and "[cas] fsum=state HIT" not in res_hot.stderr:
     raise AssertionError(f"Gate 5 hot rebuild regressed off Stage 1 / cached fsum fast path:\n{res_hot.stderr}")
