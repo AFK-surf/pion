@@ -361,3 +361,209 @@ test "p2_1: nested partial early-return inlining and Float::abs bit parity" {
   assert_eq(pir_t_float_abs_bits(2139095041), 2139095041)
   assert_eq(pir_t_float_abs_bits(-8388607), 2139095041)
 }
+
+///| P2-2A: `mut` params, `AMut`, packed `Option`/`Result`/`?`, `#verify`, `debug_assert`, `panic`.
+fn pir_t_swap_i32(mut x : Int, mut y : Int) -> Unit {
+  let tmp = x
+  x = y
+  y = tmp
+}
+
+///|
+fn pir_t_shift_pt(mut p : PirPt, dx : Int, dy : Int) -> Unit {
+  p = PirPt::{ x: p.x + dx, y: p.y + dy }
+}
+
+///|
+fn pir_t_bump_early(mut x : Int, mut o : Option[Int], limit : Int) -> Int {
+  x = x + 5
+  if x > limit {
+    x = limit
+    o = Some(limit)
+    return 1
+  }
+  x = x + 2
+  o = Some(x)
+  0
+}
+
+///|
+fn pir_t_mut_struct_ops(x : Int, y : Int) -> Int {
+  let mut a = x
+  let mut b = y
+  pir_t_swap_i32(mut a, mut b)
+  let mut p = PirPt::{ x: a, y: b }
+  pir_t_shift_pt(mut p, 10, 3)
+  let mut c = 10
+  let mut opt : Option[Int] = None
+  let flag = pir_t_bump_early(mut c, mut opt, 12)
+  p.x * 1000 + p.y * 100 + c * 10 + opt.unwrap_or(-1) + flag
+}
+
+///|
+fn pir_t_opt_div(a : Int, b : Int) -> Option[Int] {
+  if b == 0 {
+    None
+  } else {
+    Some(a / b)
+  }
+}
+
+///|
+fn pir_t_opt_chain(a : Int, b : Int, c : Int) -> Option[Int] {
+  let q1 = pir_t_opt_div(a, b)?
+  let q2 = pir_t_opt_div(q1 + 10, c)?
+  Some(q2 * 3)
+}
+
+///|
+fn pir_t_res_step(a : Int, b : Int) -> Result[Int, PirDir] {
+  if b == 0 {
+    Err(North)
+  } else if a < 0 {
+    Err(South)
+  } else {
+    Ok(a / b)
+  }
+}
+
+///|
+fn pir_t_res_chain(a : Int, b : Int, c : Int) -> Result[Int, PirDir] {
+  let x = pir_t_res_step(a, b)?
+  let y = pir_t_res_step(x + 6, c)?
+  Ok(y + 1)
+}
+
+///|
+#verify
+fn pir_t_verify_kernel(a : Int, b : Int, sh : Int) -> Int {
+  debug_assert(b != 0, "nonzero divisor")
+  let q = a / b
+  let r = a % b
+  (q << sh) + r
+}
+
+///|
+test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
+  // a=5, b=2 -> p=(15,5) -> c=12, opt=Some(12), flag=1 -> 15000+500+120+12+1 = 15633
+  assert_eq(pir_t_mut_struct_ops(2, 5), 15633)
+  assert_true(pir_t_opt_chain(20, 4, 3) == Some(15), "opt chain Some")
+  assert_true(pir_t_opt_chain(20, 0, 3) == None, "opt chain None first")
+  assert_true(pir_t_opt_chain(20, 4, 0).is_none(), "opt chain None second")
+  assert_eq(pir_t_opt_chain(20, 4, 3).unwrap_or(-1), 15)
+  assert_eq(pir_t_opt_chain(20, 0, 3).unwrap_or(-1), -1)
+  assert_true(pir_t_res_chain(12, 3, 2) == Ok(6), "res chain Ok")
+  assert_true(pir_t_res_chain(12, 0, 2) == Err(North), "res chain Err(North)")
+  assert_true(pir_t_res_chain(-1, 2, 2) == Err(South), "res chain Err(South)")
+  assert_eq(pir_t_res_chain(12, 3, 2).unwrap_or(-9), 6)
+  assert_eq(pir_t_res_chain(12, 0, 2).unwrap_or(-9), -9)
+  assert_eq(pir_t_verify_kernel(17, 5, 2), 14)
+
+  // Verify PIR actually compiles `mut` params, packed Option/Result/?, `#verify`, `debug_assert`, and `panic`.
+  let src =
+    #|#derive(Eq)
+    #|enum Tag { A; B; C }
+    #|#derive(Eq)
+    #|val struct Box2 { x : Int; y : Int }
+    #|pub fn swap2(mut a : Int, mut b : Int) -> Unit {
+    #|  let t = a; a = b; b = t
+    #|}
+    #|pub fn shift_box(mut b : Box2, dx : Int) -> Unit {
+    #|  b = Box2::{ x: b.x + dx, y: b.y }
+    #|}
+    #|pub fn use_mut(v : Int) -> Int {
+    #|  let mut x = v
+    #|  let mut y = v + 1
+    #|  swap2(mut x, mut y)
+    #|  let mut b = Box2::{ x: x, y: y }
+    #|  shift_box(mut b, 10)
+    #|  b.x + b.y
+    #|}
+    #|pub fn opt_res(a : Int, b : Int) -> Result[Int, Tag] {
+    #|  if b == 0 { return Err(A) }
+    #|  let o : Option[Int] = if a < 0 { None } else { Some(a / b) }
+    #|  match o { Some(v) => Ok(v); None => Err(B) }
+    #|}
+    #|#verify
+    #|pub fn v_div(a : Int, b : Int) -> Int {
+    #|  debug_assert(b != 0, "div0")
+    #|  if b == 0 { panic("zero") }
+    #|  a / b
+    #|}
+    #|#verify
+    #|pub fn mut_even(n : Int) -> Bool {
+    #|  if n == 0 { true } else { mut_odd(n - 1) }
+    #|}
+    #|#verify
+    #|pub fn mut_odd(n : Int) -> Bool {
+    #|  if n == 0 { false } else { mut_even(n - 1) }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_p22", ["pir_p22.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_rel = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits_rel, falls_rel) = qbe_pir_stats()
+  qbe_pir_reset_stats()
+  let res_dev = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "")
+  let (hits_dev, falls_dev) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits_rel, 7)
+  assert_eq(falls_rel, 0)
+  assert_eq(hits_dev, 7)
+  assert_eq(falls_dev, 0)
+  assert_true(res_rel.ssa.contains("$pion_panic("), "v_div must emit pion_panic via PIR")
+  assert_true(res_rel.ssa.contains("division by zero"), "v_div must emit #verify arith check via PIR")
+  assert_true(!res_rel.ssa.contains("$pion_debug_assert("), "release PIR must elide debug_assert")
+  assert_true(res_dev.ssa.contains("$pion_debug_assert("), "dev PIR must emit debug_assert")
+
+  // Verify reverse-declared 18-level diamond call DAG stays O(V+E) via
+  // `pir_small_non_pir_cache` (top-down `d18 -> d17..d0` would trigger 2^18
+  // repeated visits without cycle-gen caching).
+  let sb = StringBuilder::new()
+  let mut di = 18
+  while di >= 1 {
+    let prev_n = (di - 1).to_string()
+    let cur_n = di.to_string()
+    sb.write_string("pub fn d" + cur_n + "(x : Int) -> Int { d" + prev_n + "(x) + d" + prev_n + "(x + 1) }\n")
+    di = di - 1
+  }
+  sb.write_string("pub fn d0(x : Int) -> Int { x + 1 }\n")
+  let prev2 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_dag = check_source_files_full("pir_dag", ["pir_dag.pion"], [sb.to_string()])
+  assert_true(cr_dag.diagnostics.length() == 0, check_result_to_json(cr_dag.diagnostics))
+  qbe_pir_reset_stats()
+  let _ = emit_qbe_package_with_tc_target(cr_dag.pkg, cr_dag.tc, false, "")
+  let (dag_hits, dag_falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev2)
+  assert_eq(dag_hits, 19)
+  assert_eq(dag_falls, 0)
+
+  // Verify 20-level mutually-recursive diamond SCC (`s0 -> s1^s1 -> ... -> s20 -> s0`)
+  // stays O(V+E) (both pure-PIR SCC and SCC with a small non-PIR leaf).
+  let scc_sb = StringBuilder::new()
+  let mut si = 0
+  while si < 20 {
+    let cur_n = si.to_string()
+    let nxt_n = (si + 1).to_string()
+    scc_sb.write_string("pub fn s" + cur_n + "(x : Int) -> Int { if x < 0 { 0 } else { s" + nxt_n + "(x - 1) ^ s" + nxt_n + "(x - 2) } }\n")
+    si = si + 1
+  }
+  scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
+  // Also test a cyclic SCC calling a small non-PIR helper (must fall back cleanly).
+  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let s = x.to_string(); s.length() }\n")
+  scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
+  scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
+  let prev3 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_scc = check_source_files_full("pir_scc", ["pir_scc.pion"], [scc_sb.to_string()])
+  assert_true(cr_scc.diagnostics.length() == 0, check_result_to_json(cr_scc.diagnostics))
+  qbe_pir_reset_stats()
+  let _ = emit_qbe_package_with_tc_target(cr_scc.pkg, cr_scc.tc, false, "")
+  let (scc_hits, scc_falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev3)
+  assert_eq(scc_hits, 21)
+  assert_eq(scc_falls, 3)
+}

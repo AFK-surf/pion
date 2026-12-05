@@ -120,10 +120,10 @@ pub enum LStmt {
   /// along the path (`types[k]` is the struct holding `path[k]`), value.
   LSSetField(String, Ty, Array[String], Array[Ty], LExpr)
   /// A monadic call: destination (`""`: discarded), result type, callee,
-  /// arguments, and the variables receiving the final value of each `mut`
-  /// argument (in argument order); `assign` = the destination is an existing
-  /// variable.
-  LSCall(String, Ty, LCallee, Array[LArg], Array[String], Bool)
+  /// arguments, the variables receiving the final value of each `mut`
+  /// argument (in argument order), `assign` = the destination is an existing
+  /// variable, and source `Span` for diagnostics / `#verify` runtime checks.
+  LSCall(String, Ty, LCallee, Array[LArg], Array[String], Bool, Span)
   /// `if cond { then } else { else }`; destination (`""`: none) and its type.
   LSIf(LExpr, LBlock, LBlock, String, Ty)
   /// `match scrut { arms }` (patterns are plain constructor / tuple / binder
@@ -136,10 +136,10 @@ pub enum LStmt {
   /// `return e` (the function's declared return value; `mut` parameters are
   /// packed by the emitter).
   LSReturn(LExpr)
-  /// `debug_assert(cond, ...)`.
-  LSAssert(LExpr)
-  /// `panic(...)` / unreachable.
-  LSPanic
+  /// `debug_assert(cond, msg)` with literal message and source span.
+  LSAssert(LExpr, String, Span)
+  /// `panic(msg)` / `abort(msg)` / unreachable with literal message and source span.
+  LSPanic(String, Span)
 }
 
 ///|
@@ -309,8 +309,12 @@ struct LG {
   pkgs : Array[LlbcPkg]
   diags : Array[Diagnostic]
   pir_mode : Bool
+  pir_release : Bool
   pir_fn_cache : Map[String, Option[LFnDef]]
   pir_small_non_pir_cache : Map[String, Bool]
+  mut pir_small_non_pir_visited : Map[String, Bool]
+  mut pir_small_non_pir_depth : Int
+  mut pir_small_non_pir_capped : Bool
   pir_inline_cand_cache : Map[String, Option[PirInlineCand]]
 }
 
@@ -324,8 +328,12 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     pkgs: [],
     diags: [],
     pir_mode: false,
+    pir_release: false,
     pir_fn_cache: Map([]),
     pir_small_non_pir_cache: Map([]),
+    pir_small_non_pir_visited: Map([]),
+    pir_small_non_pir_depth: 0,
+    pir_small_non_pir_capped: false,
     pir_inline_cand_cache: Map([]),
   }
   let mut i = 0
@@ -844,9 +852,9 @@ fn lb_retarget(b : LB, n : String, dest : String, assign : Bool) -> Bool {
   }
   let last = cur[at]
   let repl : Option[LStmt] = match last {
-    LSCall(d, t, c, args, outs, was_assign) =>
+    LSCall(d, t, c, args, outs, was_assign, sp) =>
       if d == n && !was_assign {
-        Some(LSCall(dest, t, c, args, outs, assign))
+        Some(LSCall(dest, t, c, args, outs, assign, sp))
       } else {
         None
       }
@@ -1351,13 +1359,13 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
         }
       }
     }
-    EIndex(obj, idx, _) => {
+    EIndex(obj, idx, sp) => {
       let ov = lb_expr(b, obj)
       let ov2 = if l_expr_writes(b.tc, idx) { lb_snapshot(b, ov) } else { ov }
       let iv = lb_expr(b, idx)
       let ty = lb_expr_ty(b, e)
       let n = lb_temp(b, ty)
-      lb_emit(b, LSCall(n, ty, CBuiltin(l_container_ns(l_expr_ty(ov2)) + ".get"), [AVal(ov2), AVal(iv)], [], false))
+      lb_emit(b, LSCall(n, ty, CBuiltin(l_container_ns(l_expr_ty(ov2)) + ".get"), [AVal(ov2), AVal(iv)], [], false, sp))
       LVar(n, ty)
     }
     EArrayLit(es, _) => {
@@ -1496,7 +1504,7 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
             Some(LConstRef(key, ty))
           } else {
             let t = lb_temp(b, ty)
-            lb_emit(b, LSCall(t, ty, CConst(key), [], [], false))
+            lb_emit(b, LSCall(t, ty, CConst(key), [], [], false, EMPTY_SPAN))
             Some(LVar(t, ty))
           }
         }
@@ -1595,19 +1603,19 @@ fn lb_apply_binop(b : LB, op : String, lv : LExpr, rv : LExpr, rty : Ty, sp : Sp
   let t = l_expr_ty(lv)
   match t {
     TByte | TInt8 =>
-      // Native `#verify` has no range check for `Byte` shifts: refuse rather than model it.
+      // Lean extraction does not support `Byte`/`Int8` shifts; in PIR mode keep
+      // them as fallible builtins so `#verify` range checks match `qbe.pion`.
       if op == "<<" || op == ">>" {
-        if b.g.pir_mode {
-          return LBin(op, lv, rv, t)
+        if !b.g.pir_mode {
+          lb_err(b, sp, "`Byte` shifts are not extractable", "Byte " + op)
+          return lv
         }
-        lb_err(b, sp, "`Byte` shifts are not extractable", "Byte " + op)
-        return lv
       }
     _ => ()
   }
   if l_is_fallible_op(op) && l_is_int_ty(t) {
     let n = lb_temp(b, t)
-    lb_emit(b, LSCall(n, t, CBuiltin(l_fallible_fn(op, t, l_expr_ty(rv))), [AVal(lv), AVal(rv)], [], false))
+    lb_emit(b, LSCall(n, t, CBuiltin(l_fallible_fn(op, t, l_expr_ty(rv))), [AVal(lv), AVal(rv)], [], false, sp))
     return LVar(n, t)
   }
   match rty {
@@ -1844,7 +1852,7 @@ fn lb_place_read(b : LB, pl : LPlace) -> LExpr {
     } else {
       let c = cur
       let n = lb_temp(b, p.ty)
-      lb_emit(b, LSCall(n, p.ty, CBuiltin(l_container_ns(p.base_ty) + ".get"), [AVal(c), AVal(p.index)], [], false))
+      lb_emit(b, LSCall(n, p.ty, CBuiltin(l_container_ns(p.base_ty) + ".get"), [AVal(c), AVal(p.index)], [], false, EMPTY_SPAN))
       cur = LVar(n, p.ty)
     }
     i = i + 1
@@ -1890,7 +1898,7 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
   let mut elem = v
   if last_idx + 1 < pl.projs.length() {
     let cur = lb_temp(b, ip.ty)
-    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(l_container_ns(ip.base_ty) + ".get"), [AVal(cval), AVal(ip.index)], [], false))
+    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(l_container_ns(ip.base_ty) + ".get"), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
     let names : Array[String] = []
     let tys : Array[Ty] = []
     i = last_idx + 1
@@ -1903,7 +1911,7 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
     elem = LVar(cur, ip.ty)
   }
   let nc = lb_temp(b, ip.base_ty)
-  lb_emit(b, LSCall(nc, ip.base_ty, CBuiltin(l_container_ns(ip.base_ty) + ".set"), [AVal(cval), AVal(ip.index), AVal(elem)], [], false))
+  lb_emit(b, LSCall(nc, ip.base_ty, CBuiltin(l_container_ns(ip.base_ty) + ".set"), [AVal(cval), AVal(ip.index), AVal(elem)], [], false, EMPTY_SPAN))
   lb_place_write(b, cont, LVar(nc, ip.base_ty))
 }
 
@@ -2090,7 +2098,7 @@ fn lb_emit_call(
   }
   let has_val = l_wants_value(ret_ty)
   let dest = if has_val { lb_temp(b, ret_ty) } else { "" }
-  lb_emit(b, LSCall(dest, ret_ty, callee, args, outs, false))
+  lb_emit(b, LSCall(dest, ret_ty, callee, args, outs, false, EMPTY_SPAN))
   i = 0
   while i < places.length() {
     lb_place_write(b, places[i], LVar(outs[i], l_place_ty(places[i])))
@@ -2778,10 +2786,10 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                 b.var_tys.set(ii, TInt)
                 lb_emit(b, LSLet(ii, TInt, l_int_lit(0, TInt)))
                 let nn = lb_temp(b, TInt)
-                lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false))
+                lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false, EMPTY_SPAN))
                 let pv = lb_temp(b, et)
                 let step_stmts : Array[LStmt] = [
-                  LSCall(pv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false),
+                  LSCall(pv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN),
                   LSAssign(
                     mvar,
                     LPure("Pion.Map.set", [LVar(mvar, ty), LTupleGet(LVar(pv, et), 0, et), LTupleGet(LVar(pv, et), 1, et)], ty),
@@ -2808,15 +2816,55 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           return acc
         }
         if n == "debug_assert" {
+          if b.g.pir_mode {
+            if b.g.pir_release {
+              return l_unit()
+            }
+            if raw_args.length() == 0 {
+              return l_unit()
+            }
+            let c = lb_expr(b, raw_args[0])
+            let msg_s = if raw_args.length() >= 2 {
+              match raw_args[1] {
+                EString(s, _) => s
+                _ => {
+                  b.aborted = true
+                  return l_unit()
+                }
+              }
+            } else {
+              "assertion failed"
+            }
+            lb_emit(b, LSAssert(c, msg_s, sp))
+            return l_unit()
+          }
           let vs = lb_exprs(b, raw_args)
           if vs.length() > 0 {
-            lb_emit(b, LSAssert(vs[0]))
+            lb_emit(b, LSAssert(vs[0], "", sp))
           }
           return l_unit()
         }
         if n == "panic" || n == "abort" {
+          if b.g.pir_mode {
+            let msg_s = if raw_args.length() == 0 {
+              "panic"
+            } else if raw_args.length() == 1 {
+              match raw_args[0] {
+                EString(s, _) => s
+                _ => {
+                  b.aborted = true
+                  return l_unit()
+                }
+              }
+            } else {
+              b.aborted = true
+              return l_unit()
+            }
+            lb_emit(b, LSPanic(msg_s, sp))
+            return l_unit()
+          }
           let _ = lb_exprs(b, raw_args)
-          lb_emit(b, LSPanic)
+          lb_emit(b, LSPanic("panic", sp))
           return l_unit()
         }
         if n == "ignore" {
@@ -2992,7 +3040,7 @@ fn lb_builtin_method(
             args.push(AVal(vs[i]))
             i = i + 1
           }
-          lb_emit(b, LSCall(n, rt, CBuiltin(ns + ".swap"), args, [], false))
+          lb_emit(b, LSCall(n, rt, CBuiltin(ns + ".swap"), args, [], false, sp))
           lb_place_write(b, pl, LVar(n, rt))
           return l_unit()
         }
@@ -3030,7 +3078,7 @@ fn lb_builtin_method(
           args.push(AVal(all[i]))
           i = i + 1
         }
-        lb_emit(b, LSCall(n, ty, CBuiltin(ns + "." + m), args, [], false))
+        lb_emit(b, LSCall(n, ty, CBuiltin(ns + "." + m), args, [], false, sp))
         return LVar(n, ty)
       }
       if m == "copy" || m == "contains" {
@@ -3054,7 +3102,7 @@ fn lb_builtin_method(
       let ov = lb_expr(b, obj)
       if m == "length" {
         let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.length"), [AVal(ov)], [], false))
+        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.length"), [AVal(ov)], [], false, sp))
         return LVar(n, TInt)
       }
     }
@@ -3088,7 +3136,7 @@ fn lb_builtin_method(
       let ov = lb_expr(b, obj)
       if m == "length" {
         let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.StringBuilder.length"), [AVal(ov)], [], false))
+        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.StringBuilder.length"), [AVal(ov)], [], false, sp))
         return LVar(n, TInt)
       }
       if m == "to_string" {
@@ -3128,7 +3176,7 @@ fn lb_builtin_method(
       }
       if m == "length" {
         let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.Map.length"), [AVal(ov2)], [], false))
+        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.Map.length"), [AVal(ov2)], [], false, sp))
         return LVar(n, TInt)
       }
       if m == "get" || m == "contains" || m == "copy" {
@@ -4172,7 +4220,7 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
 /// previously peeled constructors never trigger Lean `Missing cases` errors.
 fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, dest : String, ty : Ty) -> Unit {
   if from >= arms.length() {
-    lb_emit(b, LSPanic)
+    lb_emit(b, LSPanic("non-exhaustive match", EMPTY_SPAN))
     return
   }
   let mut all_simple = from == 0
@@ -4525,7 +4573,7 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
 ///|
 fn l_stmt_diverges(s : LStmt) -> Bool {
   match s {
-    LSReturn(_) | LSBreak | LSContinue | LSPanic => true
+    LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) => true
     _ => false
   }
 }
@@ -4788,14 +4836,14 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       b.var_tys.set(ii, TInt)
       lb_emit(b, LSLet(ii, TInt, l_int_lit(0, TInt)))
       let nn = lb_temp(b, TInt)
-      lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false))
+      lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false, EMPTY_SPAN))
       lb_open(b)
       b.preludes.push(PIdx(ii))
       lb_push_scope(b)
       lb_open(b)
       lb_push_scope(b)
       let xv = lb_declare(b, var_name, et)
-      lb_emit(b, LSCall(xv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false))
+      lb_emit(b, LSCall(xv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN))
       if idx_name.length() > 0 {
         let kv = lb_declare(b, idx_name, TInt)
         lb_emit(b, LSLet(kv, TInt, LVar(ii, TInt)))
@@ -4826,9 +4874,24 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         lb_emit(b, LSContinue)
       }
     }
-    SDebugAssert(cond, _, _) => {
+    SDebugAssert(cond, msg, sp) => {
+      if b.g.pir_mode {
+        if b.g.pir_release {
+          return
+        }
+        let msg_s = match msg {
+          EString(s, _) => s
+          _ => {
+            b.aborted = true
+            return
+          }
+        }
+        let c = lb_expr(b, cond)
+        lb_emit(b, LSAssert(c, msg_s, sp))
+        return
+      }
       let c = lb_expr(b, cond)
-      lb_emit(b, LSAssert(c))
+      lb_emit(b, LSAssert(c, "", sp))
     }
     SExpr(e, _) => {
       let _ = lb_expr(b, e)
@@ -5021,7 +5084,7 @@ fn lg_collect_block_map_key_tparams(blk : LBlock, tps : Array[String], out : Arr
         }
         lg_collect_expr_map_key_tparams(v, tps, out)
       }
-      LSAssign(_, v) | LSReturn(v) | LSAssert(v) => lg_collect_expr_map_key_tparams(v, tps, out)
+      LSAssign(_, v) | LSReturn(v) | LSAssert(v, _, _) => lg_collect_expr_map_key_tparams(v, tps, out)
       LSSetField(_, t, _, tys, v) => {
         lg_collect_map_key_tparams(t, tps, out)
         let mut j = 0
@@ -5031,7 +5094,7 @@ fn lg_collect_block_map_key_tparams(blk : LBlock, tps : Array[String], out : Arr
         }
         lg_collect_expr_map_key_tparams(v, tps, out)
       }
-      LSCall(_, t, _, args, _, _) => {
+      LSCall(_, t, _, args, _, _, _) => {
         lg_collect_map_key_tparams(t, tps, out)
         let mut j = 0
         while j < args.length() {
@@ -5150,7 +5213,7 @@ fn lg_lower_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, fi : 
 ///|
 /// Builds a lightweight per-package lowering context for PIR codegen (reusing
 /// `llbc.pion` as the single source of truth shared with Lean 4 extraction).
-fn pir_lg_new(tc : TypeChecker) -> LG {
+fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
   let empty_pkg = Package::{ name: tc.pkg_name, files: [] }
   let inputs : Array[LlbcInput] = [
     LlbcInput::{ name: tc.pkg_name, pkg: empty_pkg, tc: tc, seed: false },
@@ -5186,8 +5249,12 @@ fn pir_lg_new(tc : TypeChecker) -> LG {
     pkgs: [],
     diags: [],
     pir_mode: true,
+    pir_release: pir_release,
     pir_fn_cache: Map([]),
     pir_small_non_pir_cache: Map([]),
+    pir_small_non_pir_visited: Map([]),
+    pir_small_non_pir_depth: 0,
+    pir_small_non_pir_capped: false,
     pir_inline_cand_cache: Map([]),
   }
 }
@@ -5600,7 +5667,7 @@ fn l_block_pkgs(blk : LBlock, out : Array[String]) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSCall(_, _, c, _, _, _) =>
+      LSCall(_, _, c, _, _, _, _) =>
         match c {
           CItem(k, targs, ds) => {
             l_push_unique(out, l_key_pkg(k))
@@ -5846,7 +5913,7 @@ fn lg_propagate_block_eq_tparams(
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSCall(_, _, CItem(gkey, targs, _), _, _, _) => {
+      LSCall(_, _, CItem(gkey, targs, _), _, _, _, _) => {
         let mut callee_tps : Array[String] = []
         let mut callee_eq : Array[String] = []
         match fn_map.get(gkey) {

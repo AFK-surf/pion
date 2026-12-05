@@ -16501,10 +16501,43 @@ fn tc_record_ty(tc : TypeChecker, env : Env, e : Expr, ty : Ty) -> Unit {
 }
 
 ///|
-/// Fast signature filter for the P2-1 PIR pilot: enables `expr_tys` /
-/// `call_targets` / `call_arg_order` recording only for non-generic,
-/// non-`#verify`, no-`mut`-param functions whose signature uses zero-RC pilot
-/// types (primitives, `val` structs, tuples of pilot types, and unit enums).
+/// Fast signature filter for P2 PIR codegen: enables `expr_tys` /
+/// `call_targets` / `call_arg_order` recording only for non-generic functions
+/// whose signature uses zero-RC PIR types (primitives, `val` structs, tuples of
+/// zero-RC types, unit enums, and packed `Option`/`Result`).
+/// Intentional lightweight pre-filter for `Option`/`Result` payloads; backend
+/// `qbe_is_packed_opt_inner` / `qbe_is_packed_result` enforces the exact <= 4 B bound.
+fn tc_record_pir_packed32_ok(tc : TypeChecker, ty : Ty) -> Bool {
+  match ty {
+    TUnit | TBool | TByte | TInt8 | TInt | TUInt | TChar | TFloat => true
+    TEnum(_, _) => tc_is_unboxed_unit_enum(tc, ty)
+    TStruct(name, targs) => {
+      if targs.length() != 0 {
+        return false
+      }
+      match tc_lookup_struct_info(tc, name) {
+        Some(si) => si.decl.is_val
+        None => false
+      }
+    }
+    TTuple(elems) => {
+      if elems.length() == 0 || elems.length() > 4 {
+        return false
+      }
+      let mut i = 0
+      while i < elems.length() {
+        if !tc_record_pir_packed32_ok(tc, elems[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
 fn tc_record_pir_ty_ok(tc : TypeChecker, ty : Ty) -> Bool {
   match ty {
     TUnit
@@ -16541,6 +16574,10 @@ fn tc_record_pir_ty_ok(tc : TypeChecker, ty : Ty) -> Bool {
       true
     }
     TEnum(_, _) => tc_is_unboxed_unit_enum(tc, ty)
+    TOption(inner) =>
+      tc_is_unboxed_unit_enum(tc, inner) || tc_record_pir_packed32_ok(tc, inner)
+    TResult(ok_ty, err_ty) =>
+      tc_record_pir_packed32_ok(tc, ok_ty) && tc_record_pir_packed32_ok(tc, err_ty)
     _ => false
   }
 }
@@ -16548,7 +16585,6 @@ fn tc_record_pir_ty_ok(tc : TypeChecker, ty : Ty) -> Bool {
 ///|
 fn tc_record_pir_sig_ok(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Bool {
   if !qbe_pir_is_enabled() ||
-    fd.is_verify ||
     fd.span.line <= 0 ||
     fd.type_params.length() != 0 ||
     fd.type_bounds.length() != 0 ||
@@ -16560,7 +16596,7 @@ fn tc_record_pir_sig_ok(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Bool {
   }
   let mut i = 0
   while i < fd.params.length() {
-    if fd.params[i].is_mut || !tc_record_pir_ty_ok(tc, finfo.param_tys[i]) {
+    if !tc_record_pir_ty_ok(tc, finfo.param_tys[i]) {
       return false
     }
     i = i + 1
