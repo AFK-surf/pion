@@ -1,11 +1,25 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 pionc = Path(sys.argv[1]).resolve()
+
+
+def normalize_native_bytes(data: bytes) -> bytes:
+    # Windows PE linkers (MinGW ld / lld) embed wall-clock COFF TimeDateStamp (and optional CheckSum).
+    if sys.platform != "win32" or len(data) < 0x40 or data[:2] != b"MZ":
+        return data
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 24 + 68 <= len(data) and data[pe:pe + 4] == b"PE\x00\x00":
+        buf = bytearray(data)
+        buf[pe + 8:pe + 12] = b"\x00\x00\x00\x00"
+        buf[pe + 24 + 64:pe + 24 + 68] = b"\x00\x00\x00\x00"
+        return bytes(buf)
+    return data
 
 
 with tempfile.TemporaryDirectory() as temp:
@@ -60,9 +74,9 @@ with tempfile.TemporaryDirectory() as temp:
     assert len(report["top_units"]) == 5, report
     assert report["critical_path"]["tail_unit"], report
 
-    # Independent clean CAS with diagnostics off: cold-on == cold-off on all OSes (incl. Darwin ad-hoc linker sig).
+    # Independent clean CAS with diagnostics off: cold-on == cold-off on all OSes (ignoring Windows PE timestamp).
     cold_off, _ = build("cold_off", cas_dir=root / "cas_cold_off")
-    assert cold_on.read_bytes() == cold_off.read_bytes(), "cold native output bytes changed under --diag-compile"
+    assert normalize_native_bytes(cold_on.read_bytes()) == normalize_native_bytes(cold_off.read_bytes()), "cold native output bytes changed under --diag-compile"
 
     # Warm CAS hits: warm-on == warm-off on all OSes (both copy the cached binary).
     warm_on, report = build("warm_on", diag=root / "warm.json", by_env=True)
@@ -70,7 +84,7 @@ with tempfile.TemporaryDirectory() as temp:
     warm_off, _ = build("warm_off")
     assert warm_on.read_bytes() == warm_off.read_bytes(), "warm native output bytes changed under --diag-compile"
     if sys.platform != "darwin":
-        assert cold_on.read_bytes() == warm_on.read_bytes(), "cold vs warm native output bytes changed"
+        assert normalize_native_bytes(cold_on.read_bytes()) == normalize_native_bytes(warm_on.read_bytes()), "cold vs warm native output bytes changed"
 
     # Explicit threaded unit path (`PION_NO_FORK_EMIT=1`): must still emit per-unit timings.
     _, thread_report = build("thread_cold", diag=root / "thread.json", no_fork=True, cas_dir=root / "cas_thread")
@@ -208,7 +222,7 @@ with tempfile.TemporaryDirectory() as temp:
     app_c.write_bytes(app_c_bytes)
     (vws / "app" / "pion.toml").write_text(
         '[package]\nname = "app"\nversion = "0.1.0"\n'
-        f'[dependencies]\next_dep = {{ path = "{ext_dep.as_posix()}" }}\n'
+        '[dependencies]\next_dep = { path = "../../ext_dep" }\n'
         '[link]\nc_sources = ["native_helper.c"]\n',
         encoding="utf-8",
     )
