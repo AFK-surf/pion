@@ -415,13 +415,52 @@ static PION_SIZE_SHARED PionSlabTLS *pion_slab_cur(void) {
     }
     return pion_slab_cur_mt();
 }
-#ifdef _WIN32
-static INIT_ONCE g_slab_fls_once = INIT_ONCE_STATIC_INIT;
-static DWORD g_slab_fls_idx = FLS_OUT_OF_INDEXES;
-#else
-static pthread_once_t g_slab_key_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_slab_key;
+#ifdef PION_SLAB_VM
+typedef struct PionSlabPage {
+    struct PionSlabPage *next;
+    void *head;
+    void *tail;
+    uint16_t capacity; /* Lowered to issued when a partial page is retired. */
+    uint16_t issued;   /* Accessed only by the owner while it has a cursor. */
+    uint16_t free_seen;
+    uint8_t cls;
+} PionSlabPage;
 #endif
+
+static struct {
+#ifdef _WIN32
+    INIT_ONCE fls_once;
+    DWORD fls_idx;
+#ifdef PION_SLAB_VM
+    PionSlabPage *pages;
+    SRWLOCK lock;
+#endif
+#else
+    pthread_once_t key_once;
+    pthread_key_t key;
+#ifdef PION_SLAB_VM
+    PionSlabPage *pages;
+    char *map_cur;
+    char *map_end;
+    pthread_mutex_t lock;
+#endif
+#endif
+} g_slab_vm = {
+#ifdef _WIN32
+    .fls_once = INIT_ONCE_STATIC_INIT,
+    .fls_idx = FLS_OUT_OF_INDEXES,
+#ifdef PION_SLAB_VM
+    .pages = NULL,
+    .lock = SRWLOCK_INIT,
+#endif
+#else
+    .key_once = PTHREAD_ONCE_INIT,
+#ifdef PION_SLAB_VM
+    .pages = NULL,
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+#endif
+#endif
+};
 
 /* Strict-aliasing-safe intrusive freelist link (lives at offset 0 of free slot) */
 static inline void *pion_slab_get_next(void *slot) {
@@ -435,32 +474,17 @@ static inline void pion_slab_set_next(void *slot, void *next) {
 }
 
 #ifdef PION_SLAB_VM
-typedef struct PionSlabPage {
-    struct PionSlabPage *next;
-    void *head;
-    void *tail;
-    uint16_t capacity; /* Lowered to issued when a partial page is retired. */
-    uint16_t issued;   /* Accessed only by the owner while it has a cursor. */
-    uint16_t free_seen;
-    uint8_t cls;
-} PionSlabPage;
-
-static PionSlabPage *g_slab_pages;
 #ifdef _WIN32
-static SRWLOCK g_slab_pages_lock = SRWLOCK_INIT;
-#define slab_pages_lock() AcquireSRWLockExclusive(&g_slab_pages_lock)
-#define slab_pages_unlock() ReleaseSRWLockExclusive(&g_slab_pages_lock)
+#define slab_pages_lock() AcquireSRWLockExclusive(&g_slab_vm.lock)
+#define slab_pages_unlock() ReleaseSRWLockExclusive(&g_slab_vm.lock)
 #else
 /* Reserve contiguous pages so a trim can unmap adjacent free pages at once. */
 #define PION_SLAB_MAP_BYTES (32u * PION_SLAB_CHUNK_BYTES)
-static char *g_slab_map_cur;
-static char *g_slab_map_end;
-static pthread_mutex_t g_slab_pages_lock = PTHREAD_MUTEX_INITIALIZER;
-#define slab_pages_lock() pthread_mutex_lock(&g_slab_pages_lock)
-#define slab_pages_unlock() pthread_mutex_unlock(&g_slab_pages_lock)
+#define slab_pages_lock() pthread_mutex_lock(&g_slab_vm.lock)
+#define slab_pages_unlock() pthread_mutex_unlock(&g_slab_vm.lock)
 #endif
 
-static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
+static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
     slab_pages_lock();
 #ifdef _WIN32
     PionSlabPage *page = VirtualAlloc(NULL, PION_SLAB_CHUNK_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -469,29 +493,34 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_
     pion_prof_on_reserved_add(PION_SLAB_CHUNK_BYTES);
 #endif
 #else
-    if (g_slab_map_cur == g_slab_map_end) {
+    if (g_slab_vm.map_cur == g_slab_vm.map_end) {
         char *base = mmap(NULL, PION_SLAB_MAP_BYTES + PION_SLAB_CHUNK_BYTES,
                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) pion_oom();
+        if (base == MAP_FAILED) goto oom;
         size_t prefix = (-(uintptr_t)base) & (PION_SLAB_CHUNK_BYTES - 1u);
-        if (prefix && munmap(base, prefix)) pion_oom();
-        g_slab_map_cur = base + prefix;
-        g_slab_map_end = g_slab_map_cur + PION_SLAB_MAP_BYTES;
-        if (munmap(g_slab_map_end, PION_SLAB_CHUNK_BYTES - prefix)) pion_oom();
+        char *aligned = base + prefix;
+        char *end = aligned + PION_SLAB_MAP_BYTES;
+        if ((prefix && munmap(base, prefix)) ||
+            munmap(end, PION_SLAB_CHUNK_BYTES - prefix)) {
+oom:
+            pion_oom();
+        }
+        g_slab_vm.map_cur = aligned;
+        g_slab_vm.map_end = end;
 #ifdef PION_PROF
         pion_prof_on_reserved_add(PION_SLAB_MAP_BYTES);
 #endif
     }
-    PionSlabPage *page = (void *)g_slab_map_cur;
-    g_slab_map_cur += PION_SLAB_CHUNK_BYTES;
+    PionSlabPage *page = (void *)g_slab_vm.map_cur;
+    g_slab_vm.map_cur += PION_SLAB_CHUNK_BYTES;
 #endif
     uint32_t size = pion_slab_sizes[cls];
     /* Spread the first slots of different classes over L1 cache sets. */
     size_t offset = sizeof(*page) + cls * 64u;
     page->cls = (uint8_t)cls;
     page->capacity = (PION_SLAB_CHUNK_BYTES - offset) / size;
-    page->next = g_slab_pages;
-    g_slab_pages = page;
+    page->next = g_slab_vm.pages;
+    g_slab_vm.pages = page;
     slab_pages_unlock();
     return page;
 }
@@ -538,7 +567,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_trim(PionSlabTLS *s, 
     }
     /* Only pages whose slots are all staged can be released. Foreign partial
      * pages still count their unissued slots toward capacity. */
-    for (PionSlabPage **link = &g_slab_pages; *link;) {
+    for (PionSlabPage **link = &g_slab_vm.pages; *link;) {
         PionSlabPage *page = *link;
         if (page->free_seen == page->capacity) {
             PionSlabPage *first = page, *next = page->next;
@@ -629,20 +658,20 @@ PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
 }
 
 #ifdef _WIN32
-static VOID WINAPI pion_slab_fls_cleanup(PVOID arg) {
+static PION_MINSIZE VOID WINAPI pion_slab_fls_cleanup(PVOID arg) {
     pion_slab_thread_cleanup(arg);
 }
 
-static BOOL CALLBACK pion_slab_fls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static PION_MINSIZE BOOL CALLBACK pion_slab_fls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once;
     (void)param;
     (void)ctx;
-    g_slab_fls_idx = FlsAlloc(pion_slab_fls_cleanup);
+    g_slab_vm.fls_idx = FlsAlloc(pion_slab_fls_cleanup);
     return TRUE;
 }
 #else
 static PION_COLD PION_MINSIZE void pion_slab_key_init(void) {
-    (void)pthread_key_create(&g_slab_key, pion_slab_thread_cleanup);
+    (void)pthread_key_create(&g_slab_vm.key, pion_slab_thread_cleanup);
 }
 #endif
 
@@ -653,13 +682,13 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
             pion_oom();
         }
 #ifdef _WIN32
-        InitOnceExecuteOnce(&g_slab_fls_once, pion_slab_fls_init, NULL, NULL);
-        if (g_slab_fls_idx != FLS_OUT_OF_INDEXES) {
-            (void)FlsSetValue(g_slab_fls_idx, s);
+        InitOnceExecuteOnce(&g_slab_vm.fls_once, pion_slab_fls_init, NULL, NULL);
+        if (g_slab_vm.fls_idx != FLS_OUT_OF_INDEXES) {
+            (void)FlsSetValue(g_slab_vm.fls_idx, s);
         }
 #else
-        pthread_once(&g_slab_key_once, pion_slab_key_init);
-        (void)pthread_setspecific(g_slab_key, s);
+        pthread_once(&g_slab_vm.key_once, pion_slab_key_init);
+        (void)pthread_setspecific(g_slab_vm.key, s);
 #endif
         pion_tls_mt()->slab = s;
     }
@@ -1526,7 +1555,7 @@ static PION_NOINLINE PION_MINSIZE void pion_map_foreach_obj(PionMap *m, int op) 
     }
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_slots_freeze(void *base, uint64_t mask) {
+static PION_MINSIZE void pion_slots_freeze(void *base, uint64_t mask) {
     void **slots = (void **)base;
     while (mask) {
         unsigned idx = (unsigned)__builtin_ctzll(mask);
@@ -2930,15 +2959,16 @@ static PION_MINSIZE int pion_cmp_i32_qsort(const void *pa, const void *pb) {
 PION_MINSIZE void pion_arr_sort_int(void *a_ptr) {
     PionArray *a = (PionArray *)a_ptr;
     if (!a || a->len <= 1) return;
+    size_t sz = sizeof(int64_t);
+    int (*cmp)(const void *, const void *) = pion_cmp_i64_qsort;
     if (a->elem_stride == 1) {
-        qsort(a->data, (size_t)a->len, 1, pion_cmp_u8_qsort);
-        return;
+        sz = 1;
+        cmp = pion_cmp_u8_qsort;
+    } else if (a->elem_stride == 4) {
+        sz = sizeof(int32_t);
+        cmp = pion_cmp_i32_qsort;
     }
-    if (a->elem_stride == 4) {
-        qsort(a->data, (size_t)a->len, sizeof(int32_t), pion_cmp_i32_qsort);
-        return;
-    }
-    qsort(a->data, (size_t)a->len, sizeof(int64_t), pion_cmp_i64_qsort);
+    qsort(a->data, (size_t)a->len, sz, cmp);
 }
 
 static PION_MINSIZE int pion_cmp_str_qsort(const void *pa, const void *pb) {
@@ -2957,8 +2987,9 @@ PION_MINSIZE void pion_arr_sort_str(void *a_ptr) {
  * 5. String-Keyed Hash Map (Open Addressing, 64-bit Block Hash)
  * ============================================================================ */
 
-static uint64_t g_pion_hash_seed = 0;
-static uint64_t g_pion_hash_seed2 = 0;
+static uint64_t g_pion_hash_seeds[2];
+#define g_pion_hash_seed  (g_pion_hash_seeds[0])
+#define g_pion_hash_seed2 (g_pion_hash_seeds[1])
 
 /* Core, not PION_GRP(map): the hash-seed constructor below runs in every program. */
 static PION_NOINLINE PION_MINSIZE uint64_t pion_splitmix64(uint64_t x) {
@@ -2989,25 +3020,21 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
         return;
     }
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__ANDROID__)
-    g_pion_hash_seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
-    g_pion_hash_seed2 = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
-    return;
-#else
-    uint64_t seeds[2] = {0, 0};
-#if defined(__linux__)
-    if (getrandom(seeds, sizeof(seeds), 0) != (ssize_t)sizeof(seeds)) {
-        seeds[0] = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&g_pion_hash_seed;
-        seeds[1] = pion_splitmix64(seeds[0] ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
+    arc4random_buf(g_pion_hash_seeds, sizeof(g_pion_hash_seeds));
+#elif defined(__linux__)
+    if (getrandom(g_pion_hash_seeds, sizeof(g_pion_hash_seeds), 0) != (ssize_t)sizeof(g_pion_hash_seeds)) {
+        uint64_t s0 = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
+        g_pion_hash_seed = s0;
+        g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
     }
 #elif defined(_WIN32)
-    seeds[0] = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)&g_pion_hash_seed;
-    seeds[1] = pion_splitmix64(seeds[0] ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
+    uint64_t s0 = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
+    g_pion_hash_seed = s0;
+    g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
 #else
-    seeds[0] = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)&g_pion_hash_seed;
-    seeds[1] = pion_splitmix64(seeds[0] ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
-#endif
-    g_pion_hash_seed = seeds[0];
-    g_pion_hash_seed2 = seeds[1];
+    uint64_t s0 = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
+    g_pion_hash_seed = s0;
+    g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
 #endif
 }
 #endif
@@ -3348,6 +3375,8 @@ typedef pthread_t pion_thread_t;
 typedef struct PionScopeNode {
     struct PionScopeNode *next;
     pion_thread_t th;
+    void (*fn)(void *env);
+    void *env;
     _Atomic int32_t done;
 } PionScopeNode;
 
@@ -3355,12 +3384,6 @@ typedef struct PionScope {
     pion_mu_t mu;
     PionScopeNode *head;
 } PionScope;
-
-typedef struct PionSpawnTask {
-    void (*fn)(void *env);
-    void *env;
-    PionScopeNode *node;
-} PionSpawnTask;
 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 pion_atomic_u32 pion_test_scope_done_total = 0;
@@ -3370,14 +3393,10 @@ pion_atomic_u32 pion_test_scope_reaped_total = 0;
 #ifdef _WIN32
 PION_GRP(conc) static PION_COLD PION_MINSIZE unsigned __stdcall pion_spawn_trampoline(void *arg) {
     (void)pion_tls_mt();
-    PionSpawnTask *task = (PionSpawnTask *)arg;
-    void (*fn)(void *) = task->fn;
-    void *env = task->env;
-    PionScopeNode *node = task->node;
-    PION_RT_FREE(task);
-    fn(env);
-    if (env) {
-        pion_rc_dec(env);
+    PionScopeNode *node = (PionScopeNode *)arg;
+    node->fn(node->env);
+    if (node->env) {
+        pion_rc_dec(node->env);
     }
     atomic_store_explicit(&node->done, 1, memory_order_release);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
@@ -3391,14 +3410,10 @@ PION_GRP(conc) static PION_COLD PION_MINSIZE void *pion_spawn_trampoline(void *a
     pion_prof_thread_init();
 #endif
     (void)pion_tls_mt();
-    PionSpawnTask *task = (PionSpawnTask *)arg;
-    void (*fn)(void *) = task->fn;
-    void *env = task->env;
-    PionScopeNode *node = task->node;
-    PION_RT_FREE(task);
-    fn(env);
-    if (env) {
-        pion_rc_dec(env);
+    PionScopeNode *node = (PionScopeNode *)arg;
+    node->fn(node->env);
+    if (node->env) {
+        pion_rc_dec(node->env);
     }
     atomic_store_explicit(&node->done, 1, memory_order_release);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
@@ -3471,18 +3486,16 @@ PION_GRP(conc) PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(vo
         pion_rc_inc(env);
     }
     PionScopeNode *node = (PionScopeNode *)PION_RT_MALLOC(sizeof(PionScopeNode));
-    PionSpawnTask *task = (PionSpawnTask *)PION_RT_MALLOC(sizeof(PionSpawnTask));
-    if (!node || !task) pion_oom();
+    if (!node) pion_oom();
     node->next = NULL;
+    node->fn = fn;
+    node->env = env;
     atomic_init(&node->done, 0);
-    task->fn = fn;
-    task->env = env;
-    task->node = node;
 
     pion_thread_t th;
 #ifdef _WIN32
     /* Reserve (not commit) 8 MiB, like the main thread. */
-    uintptr_t h = _beginthreadex(NULL, 8u * 1024u * 1024u, pion_spawn_trampoline, task,
+    uintptr_t h = _beginthreadex(NULL, 8u * 1024u * 1024u, pion_spawn_trampoline, node,
                                  STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (h == 0) PION_FAIL(spawn_failed);
     th = (HANDLE)h;
@@ -3496,7 +3509,7 @@ PION_GRP(conc) PION_MINSIZE void pion_scope_spawn(void *scope_ptr, void (*fn)(vo
     int rc = pthread_attr_init(&attr);
     if (rc == 0) {
         rc = pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
-        if (rc == 0) rc = pthread_create(&th, &attr, pion_spawn_trampoline, task);
+        if (rc == 0) rc = pthread_create(&th, &attr, pion_spawn_trampoline, node);
         pthread_attr_destroy(&attr);
     }
     if (rc != 0) PION_FAIL(spawn_failed);
@@ -3535,9 +3548,10 @@ typedef struct PionChannel {
 PION_GRP(conc) PION_MINSIZE static void pion_chan_drop(void *payload) {
     PionChannel *c = (PionChannel *)payload;
     if (c->elem_is_obj && c->buf) {
+        int64_t pos = c->head;
         for (int64_t i = 0; i < c->count; i++) {
-            int64_t pos = (c->head + i) % c->cap;
             pion_rc_dec((void *)(uintptr_t)c->buf[pos]);
+            if (++pos == c->cap) pos = 0;
         }
     }
     PION_RT_FREE(c->buf);
@@ -3587,8 +3601,10 @@ PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64
         int64_t ncap = c->cap * 2;
         int64_t *nb = (int64_t *)PION_RT_MALLOC((size_t)ncap * sizeof(int64_t));
         if (!nb) pion_oom();
+        int64_t pos = c->head;
         for (int64_t i = 0; i < c->count; i++) {
-            nb[i] = c->buf[(c->head + i) % c->cap];
+            nb[i] = c->buf[pos];
+            if (++pos == c->cap) pos = 0;
         }
         PION_RT_FREE(c->buf);
         c->buf = nb;
@@ -4131,14 +4147,12 @@ static PION_NOINLINE PION_IO_FN int32_t pion_write_file_raw(void *path_str, int 
                                                 const void *data, int64_t len) {
 #ifdef _WIN32
     wchar_t wb[PION_WBUF];
-    wchar_t wmode[4] = {append ? L'a' : L'w', L'b', L'N', L'\0'};
     wchar_t *wp = pion_wpath(path_str, wb);
-    FILE *f = wp ? _wfopen(wp, wmode) : NULL;
+    FILE *f = wp ? _wfopen(wp, append ? L"abN" : L"wbN") : NULL;
     pion_wfree(wp, wb);
 #else
-    char mode[4] = {append ? 'a' : 'w', 'b', 'e', '\0'};
     const char *cpath = pion_path_cstr(path_str);
-    FILE *f = cpath ? fopen(cpath, mode) : NULL;
+    FILE *f = cpath ? fopen(cpath, append ? "abe" : "wbe") : NULL;
 #endif
     if (!f) return 0;
     size_t written = len > 0 ? fwrite(data, 1, (size_t)len, f) : 0;
@@ -4650,8 +4664,8 @@ PION_IO_FN void *pion_world_fs_read_range_nofollow(void *w_ptr, void *path_str,
     PionBytes *out = NULL;
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
-    if (offset < 0 || length < 0 || expected_size < 0 ||
-        offset > expected_size || length > expected_size - offset) {
+    if (expected_size < 0 || (uint64_t)offset > (uint64_t)expected_size ||
+        (uint64_t)length > (uint64_t)(expected_size - offset)) {
         goto changed;
     }
     /* Open the link itself (never its target), then check the opened object:
@@ -4692,8 +4706,8 @@ changed:
     int fd = -1;
     struct stat st;
     const char *cpath = pion_path_cstr(path_str);
-    if (!cpath || offset < 0 || length < 0 || expected_size < 0 ||
-        offset > expected_size || length > expected_size - offset ||
+    if (!cpath || expected_size < 0 || (uint64_t)offset > (uint64_t)expected_size ||
+        (uint64_t)length > (uint64_t)(expected_size - offset) ||
         lstat(cpath, &st) != 0 || !pion_stat_is_reg_size(&st, expected_size)) {
         goto changed;
     }
@@ -4951,7 +4965,7 @@ static pthread_mutex_t g_pion_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 #define PION_SPAWN_UNLOCK() ((void)0)
 #endif
 #if !PION_NO_SPAWN && defined(__APPLE__)
-static PION_NOINLINE PION_MINSIZE PION_IO_FN int pion_darwin_spawnp(
+static PION_IO_FN int pion_darwin_spawnp(
     pid_t *pid, char *const argv[], int out_fd, int silence_stderr) {
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) != 0) return -1;
@@ -4989,37 +5003,13 @@ static PION_NOINLINE PION_MINSIZE PION_IO_FN int pion_darwin_spawnp(
 int pipe2(int fds[2], int flags);
 int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 #endif
-#if !PION_NO_SPAWN
-
-static PION_NOINLINE PION_IO_FN char **pion_posix_build_argv(PionArray *arr) {
-    if (!arr || arr->len <= 0) return NULL;
-    char **argv = (char **)PION_RT_MALLOC(((size_t)arr->len + 1) * sizeof(char *));
-    if (!argv) return NULL;
-    for (int64_t i = 0; i < arr->len; i++) {
-        PionString *s = (PionString *)(uintptr_t)arr->data[i];
-        argv[i] = s ? s->data : (char *)"";
-    }
-    argv[arr->len] = NULL;
-    return argv;
-}
-
-static PION_NOINLINE PION_IO_FN int32_t pion_posix_wait_pid(pid_t pid) {
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return -1;
-}
-#endif
 #endif
 
 #ifdef _WIN32
 /* Spawn a child process inheriting ONLY the explicit deduplicated inheritable
  * stdio handles via PROC_THREAD_ATTRIBUTE_HANDLE_LIST so unrelated inheritable
  * handles (such as Winsock sockets) are never leaked into child processes. */
-static PION_NOINLINE PION_IO_FN BOOL pion_win_spawn_process(
+static PION_IO_FN BOOL pion_win_spawn_process(
     char *cmdline, HANDLE h_in, HANDLE h_out, HANDLE h_err, int use_std, PROCESS_INFORMATION *pi) {
     memset(pi, 0, sizeof(*pi));
     STARTUPINFOEXA siex;
@@ -5081,197 +5071,196 @@ static PION_NOINLINE PION_IO_FN BOOL pion_win_spawn_process(
 }
 #endif
 
-PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
-    (void)w_ptr;
-#ifdef _WIN32
-    PionArray *arr = (PionArray *)argv_arr;
-    if (!arr || arr->len <= 0) return -1;
-    char *cmdline = pion_win_build_cmdline(arr);
-    if (!cmdline) return -1;
-    PROCESS_INFORMATION pi;
-    AcquireSRWLockExclusive(&g_pion_spawn_lock);
-    BOOL ok = pion_win_spawn_process(cmdline, NULL, NULL, NULL, 0, &pi);
-    ReleaseSRWLockExclusive(&g_pion_spawn_lock);
-    PION_RT_FREE(cmdline);
-    if (!ok) return 127;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    (void)GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return (int32_t)code;
-#elif PION_NO_SPAWN
-    (void)argv_arr;
-    errno = ENOSYS;
-    return -1;
-#else
-    char **argv = pion_posix_build_argv((PionArray *)argv_arr);
-    if (!argv) return -1;
-    pid_t pid = 0;
-#ifdef __APPLE__
-    int rc = pion_darwin_spawnp(&pid, argv, -1, 0);
-#else
-    PION_SPAWN_LOCK();
-    int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
-    PION_SPAWN_UNLOCK();
-#endif
-    PION_RT_FREE(argv);
-    if (rc != 0) return 127;
-    return pion_posix_wait_pid(pid);
-#endif
-}
-
-static PION_IO_FN char *pion_exec_capture_raw(void *argv_arr, int silence_stderr,
-                                                size_t *out_len, int32_t *exit_code_out) {
-    if (out_len) *out_len = 0;
+/* mode: 0 = exec (inherit stdio, returns NULL), 1 = capture String, 2 = capture Bytes (silence stderr). */
+static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, int32_t *exit_code_out) {
     if (exit_code_out) *exit_code_out = -1;
+    int as_bytes = (mode == 2);
 #ifdef _WIN32
     PionArray *arr = (PionArray *)argv_arr;
-    if (!arr || arr->len <= 0) return NULL;
+    if (!arr || arr->len <= 0) goto empty;
     char *cmdline = pion_win_build_cmdline(arr);
-    if (!cmdline) return NULL;
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = (DWORD)sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-    HANDLE rd = NULL, wr = NULL;
-    /* wr and nul_h are inheritable until closed below: no other spawn may run meanwhile. */
-    AcquireSRWLockExclusive(&g_pion_spawn_lock);
-    if (!CreatePipe(&rd, &wr, &sa, 0)) {
-        ReleaseSRWLockExclusive(&g_pion_spawn_lock);
-        PION_RT_FREE(cmdline);
-        return NULL;
-    }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul_h = INVALID_HANDLE_VALUE;
-    if (silence_stderr) {
-        nul_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    }
-    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
-    HANDLE h_err = (silence_stderr && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
+    if (!cmdline) goto empty;
+    HANDLE rd = NULL, wr = NULL, nul_h = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi;
-    BOOL ok = pion_win_spawn_process(cmdline, h_in, wr, h_err, 1, &pi);
-    CloseHandle(wr);
-    if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
+    BOOL ok = FALSE;
+    AcquireSRWLockExclusive(&g_pion_spawn_lock);
+    if (!mode) {
+        ok = pion_win_spawn_process(cmdline, NULL, NULL, NULL, 0, &pi);
+    } else {
+        SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
+        /* wr and nul_h are inheritable until closed below: no other spawn may run meanwhile. */
+        if (CreatePipe(&rd, &wr, &sa, 0)) {
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            if (as_bytes) {
+                nul_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
+            HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+            HANDLE h_err = (as_bytes && nul_h != INVALID_HANDLE_VALUE) ? nul_h : GetStdHandle(STD_ERROR_HANDLE);
+            ok = pion_win_spawn_process(cmdline, h_in, wr, h_err, 1, &pi);
+            CloseHandle(wr);
+            if (nul_h != INVALID_HANDLE_VALUE) CloseHandle(nul_h);
+        }
+    }
     ReleaseSRWLockExclusive(&g_pion_spawn_lock);
     PION_RT_FREE(cmdline);
     if (!ok) {
+        if (rd) {
+            CloseHandle(rd);
+            if (exit_code_out) *exit_code_out = 127;
+        } else if (!mode && exit_code_out) {
+            *exit_code_out = 127;
+        }
+        goto empty;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    if (mode) {
+        size_t cap = 4096;
+        buf = (char *)PION_RT_MALLOC(cap);
+        while (buf) {
+            if (len + 4096 > cap) {
+                cap *= 2;
+                char *nb = (char *)PION_RT_REALLOC(buf, cap);
+                if (!nb) { PION_RT_FREE(buf); buf = NULL; break; }
+                buf = nb;
+            }
+            DWORD n = 0;
+            if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &n, NULL) || n == 0) break;
+            len += (size_t)n;
+        }
         CloseHandle(rd);
-        if (exit_code_out) *exit_code_out = 127;
-        return NULL;
     }
-    size_t cap = 4096, len = 0;
-    char *buf = (char *)PION_RT_MALLOC(cap);
-    while (buf) {
-        if (len + 4096 > cap) {
-            cap *= 2;
-            char *nb = (char *)PION_RT_REALLOC(buf, cap);
-            if (!nb) { PION_RT_FREE(buf); buf = NULL; break; }
-            buf = nb;
-        }
-        DWORD n = 0;
-        if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &n, NULL) || n == 0) {
-            break;
-        }
-        len += (size_t)n;
-    }
-    CloseHandle(rd);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     (void)GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    if (!buf) return NULL;
+    if (!mode) {
+        if (exit_code_out) *exit_code_out = (int32_t)code;
+        return NULL;
+    }
+    if (!buf) goto empty;
     if (exit_code_out) *exit_code_out = (int32_t)code;
-    if (out_len) *out_len = len;
-    return buf;
-#elif PION_NO_SPAWN
-    (void)argv_arr;
-    (void)silence_stderr;
-    errno = ENOSYS;
-    return NULL;
-#else
-    char **argv = pion_posix_build_argv((PionArray *)argv_arr);
-    if (!argv) return NULL;
-
-    int pfd[2];
-    pid_t pid = 0;
-    int rc = -1;
-#ifdef __APPLE__
-    int prc = pipe(pfd);
-    if (prc == 0) {
-        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-        rc = pion_darwin_spawnp(&pid, argv, pfd[1], silence_stderr);
-    }
-#else
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        PION_RT_FREE(argv);
-        return NULL;
-    }
-
-    PION_SPAWN_LOCK();
-#ifdef __linux__
-    int prc = pipe2(pfd, O_CLOEXEC);
-#else
-    int prc = pipe(pfd);
-    if (prc == 0) {
-        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
-        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-    }
-#endif
-    if (prc == 0) {
-        (void)posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
-        if (silence_stderr) {
-            (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
-    }
-    PION_SPAWN_UNLOCK();
-    posix_spawn_file_actions_destroy(&actions);
-#endif
-    PION_RT_FREE(argv);
-    if (prc != 0) return NULL;
-    close(pfd[1]);
-
-    if (rc != 0) {
-        close(pfd[0]);
-        if (exit_code_out) *exit_code_out = 127;
-        return NULL;
-    }
-
-    int dummy_err = 0;
-    size_t len = 0;
-    char *buf = pion_read_fd_all(pfd[0], 4096u, &len, &dummy_err);
-    close(pfd[0]);
-    int32_t code = pion_posix_wait_pid(pid);
-    if (!buf) return NULL;
-    if (exit_code_out) *exit_code_out = code;
-    if (out_len) *out_len = len;
-    return buf;
-#endif
-}
-
-static PION_NOINLINE PION_IO_FN void *pion_exec_capture_obj(void *argv_arr, int as_bytes,
-                                                              int32_t *exit_code_out) {
-    size_t len = 0;
-    char *buf = pion_exec_capture_raw(argv_arr, as_bytes, &len, exit_code_out);
     void *out = as_bytes ? pion_bytes_from_ptr(buf, (int64_t)len)
-                         : (buf ? pion_str_from_cstr(buf, (int64_t)len) : pion_empty_str());
+                         : pion_str_from_cstr(buf, (int64_t)len);
     PION_RT_FREE(buf);
     return out;
+#elif PION_NO_SPAWN
+    (void)argv_arr;
+    errno = ENOSYS;
+    goto empty;
+#else
+    PionArray *arr = (PionArray *)argv_arr;
+    if (!arr || arr->len <= 0) goto empty;
+    char **argv = (char **)PION_RT_MALLOC(((size_t)arr->len + 1) * sizeof(char *));
+    if (!argv) goto empty;
+    for (int64_t i = 0; i < arr->len; i++) {
+        PionString *s = (PionString *)(uintptr_t)arr->data[i];
+        argv[i] = s ? s->data : (char *)"";
+    }
+    argv[arr->len] = NULL;
+
+    int pfd[2] = {-1, -1};
+    pid_t pid = 0;
+    int rc = -1;
+    int prc = 0;
+#ifdef __APPLE__
+    if (mode) {
+        prc = pipe(pfd);
+        if (prc == 0) {
+            (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        }
+    }
+    if (prc == 0) rc = pion_darwin_spawnp(&pid, argv, mode ? pfd[1] : -1, as_bytes);
+#else
+    if (!mode) {
+        PION_SPAWN_LOCK();
+        rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+        PION_SPAWN_UNLOCK();
+    } else {
+        posix_spawn_file_actions_t actions;
+        if (posix_spawn_file_actions_init(&actions) != 0) {
+            PION_RT_FREE(argv);
+            goto empty;
+        }
+        PION_SPAWN_LOCK();
+#ifdef __linux__
+        prc = pipe2(pfd, O_CLOEXEC);
+#else
+        prc = pipe(pfd);
+        if (prc == 0) {
+            (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        }
+#endif
+        if (prc == 0) {
+            (void)posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+            if (as_bytes) {
+                (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+            }
+            rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+        }
+        PION_SPAWN_UNLOCK();
+        posix_spawn_file_actions_destroy(&actions);
+    }
+#endif
+    PION_RT_FREE(argv);
+    if (prc != 0) goto empty;
+    if (mode) close(pfd[1]);
+    if (rc != 0) {
+        if (mode) close(pfd[0]);
+        if (exit_code_out) *exit_code_out = 127;
+        goto empty;
+    }
+
+    char *buf = NULL;
+    size_t len = 0;
+    if (mode) {
+        int dummy_err = 0;
+        buf = pion_read_fd_all(pfd[0], 4096u, &len, &dummy_err);
+        close(pfd[0]);
+    }
+    int status = 0;
+    int32_t code = -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) goto waited;
+    }
+    if (WIFEXITED(status)) code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+waited:
+    if (!mode) {
+        if (exit_code_out) *exit_code_out = code;
+        return NULL;
+    }
+    if (!buf) goto empty;
+    if (exit_code_out) *exit_code_out = code;
+    void *out = as_bytes ? pion_bytes_from_ptr(buf, (int64_t)len)
+                         : pion_str_from_cstr(buf, (int64_t)len);
+    PION_RT_FREE(buf);
+    return out;
+#endif
+empty:
+    if (!mode) return NULL;
+    return as_bytes ? pion_bytes_alloc_uninit(0) : pion_empty_str();
+}
+
+PION_IO_FN int32_t pion_world_exec(void *w_ptr, void *argv_arr) {
+    (void)w_ptr;
+    int32_t code = -1;
+    (void)pion_exec_impl(argv_arr, 0, &code);
+    return code;
 }
 
 PION_IO_FN void *pion_world_exec_capture(void *w_ptr, void *argv_arr, int32_t *exit_code_out) {
     (void)w_ptr;
-    return pion_exec_capture_obj(argv_arr, 0, exit_code_out);
+    return pion_exec_impl(argv_arr, 1, exit_code_out);
 }
 
 PION_IO_FN void *pion_world_exec_capture_bytes(void *w_ptr, void *argv_arr, int32_t *exit_code_out) {
     (void)w_ptr;
-    return pion_exec_capture_obj(argv_arr, 1, exit_code_out);
+    return pion_exec_impl(argv_arr, 2, exit_code_out);
 }
 
 /* Pure C SHA-256 (FIPS 180-4) */
@@ -5290,32 +5279,6 @@ static inline uint32_t rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
-PION_GRP(sha) static PION_NOINLINE PION_MINSIZE void sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
-    uint32_t w[16], v[8];
-    memcpy(v, st, sizeof(v));
-    for (int i = 0; i < 64; i++) {
-        uint32_t wi;
-        if (i < 16) {
-            wi = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
-                 ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
-        } else {
-            uint32_t a15 = w[(i - 15) & 15], a2 = w[(i - 2) & 15];
-            uint32_t s0 = rotr32(a15, 7) ^ rotr32(a15, 18) ^ (a15 >> 3);
-            uint32_t s1 = rotr32(a2, 17) ^ rotr32(a2, 19) ^ (a2 >> 10);
-            wi = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
-        }
-        w[i & 15] = wi;
-        uint32_t S1 = rotr32(v[4], 6) ^ rotr32(v[4], 11) ^ rotr32(v[4], 25);
-        uint32_t ch = (v[4] & v[5]) ^ ((~v[4]) & v[6]);
-        uint32_t t1 = v[7] + S1 + ch + sha256_k[i] + wi;
-        uint32_t S0 = rotr32(v[0], 2) ^ rotr32(v[0], 13) ^ rotr32(v[0], 22);
-        uint32_t maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1;
-        v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + S0 + maj;
-    }
-    for (int i = 0; i < 8; i++) st[i] += v[i];
-}
-
 PION_GRP(sha) PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
     static const uint32_t iv[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -5327,24 +5290,54 @@ PION_GRP(sha) PION_MINSIZE void *pion_sha256_hex(void *s_ptr) {
     uint32_t st[8];
     memcpy(st, iv, sizeof(st));
 
-    uint64_t off = 0;
-    while (off + 64 <= len) {
-        sha256_transform(st, data + off);
-        off += 64;
-    }
-
+    uint64_t full_len = len & ~63ULL;
+    uint64_t rem = len - full_len;
     uint8_t tail[128];
     memset(tail, 0, sizeof(tail));
-    uint64_t rem = len - off;
-    if (rem > 0) memcpy(tail, data + off, (size_t)rem);
+    if (rem > 0) memcpy(tail, data + full_len, (size_t)rem);
     tail[rem] = 0x80u;
-    size_t pad_bytes = (rem + 9 <= 64) ? 64u : 128u;
+    uint64_t pad_bytes = (rem + 9u <= 64u) ? 64u : 128u;
     uint64_t bit_len = len * 8u;
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t be_bits = __builtin_bswap64(bit_len);
+    memcpy(tail + pad_bytes - 8u, &be_bits, 8);
+#else
     for (int i = 0; i < 8; i++) {
-        tail[pad_bytes - 8 + (size_t)i] = (uint8_t)(bit_len >> (56 - i * 8));
+        tail[pad_bytes - 8u + (size_t)i] = (uint8_t)(bit_len >> (56 - i * 8));
     }
-    for (size_t b = 0; b < pad_bytes; b += 64) {
-        sha256_transform(st, tail + b);
+#endif
+
+    uint64_t total = full_len + pad_bytes;
+    for (uint64_t off = 0; off < total; off += 64u) {
+        const uint8_t *blk = off < full_len ? data + off : tail + (off - full_len);
+        uint32_t w[16], v[8];
+        memcpy(v, st, sizeof(v));
+        for (int i = 0; i < 64; i++) {
+            uint32_t wi;
+            if (i < 16) {
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                memcpy(&wi, blk + i * 4, 4);
+                wi = __builtin_bswap32(wi);
+#else
+                wi = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+                     ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+#endif
+            } else {
+                uint32_t a15 = w[(i - 15) & 15], a2 = w[(i - 2) & 15];
+                uint32_t s0 = rotr32(a15, 7) ^ rotr32(a15, 18) ^ (a15 >> 3);
+                uint32_t s1 = rotr32(a2, 17) ^ rotr32(a2, 19) ^ (a2 >> 10);
+                wi = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
+            }
+            w[i & 15] = wi;
+            uint32_t S1 = rotr32(v[4], 6) ^ rotr32(v[4], 11) ^ rotr32(v[4], 25);
+            uint32_t ch = (v[4] & v[5]) ^ ((~v[4]) & v[6]);
+            uint32_t t1 = v[7] + S1 + ch + sha256_k[i] + wi;
+            uint32_t S0 = rotr32(v[0], 2) ^ rotr32(v[0], 13) ^ rotr32(v[0], 22);
+            uint32_t maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1;
+            v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + S0 + maj;
+        }
+        for (int i = 0; i < 8; i++) st[i] += v[i];
     }
 
     PionString *out = pion_str_alloc_checked(64);
@@ -5899,7 +5892,7 @@ PION_IO_FN static void pion_ignore_sigpipe_init(void) {
     (void)signal(SIGPIPE, SIG_IGN);
 }
 
-static PION_NOINLINE PION_IO_FN int pion_parse_ipv4_addr(void *host_str, int32_t port, int allow_any,
+static PION_IO_FN int pion_parse_ipv4_addr(void *host_str, int32_t port, int allow_any,
                                          struct sockaddr_in *addr) {
     memset(addr, 0, sizeof(*addr));
 #ifdef __APPLE__
@@ -6378,16 +6371,17 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
 
 #undef PION_IO_FN
 
-/* Bounds-checked slice for the SIMD entry points. Deliberately not
- * PION_MINSIZE: it runs 2-4 times per call, and -Os here made short
+/* Bounds-checked slice for the SIMD entry points. kind = (elem_stride << 1) | is_bytes.
+ * Deliberately not PION_MINSIZE: it runs 2-4 times per call, and -Os here made short
  * simd_dot_f32 / simd_axpy_f32 calls (len 4) ~2x slower for +8 B on Linux
  * ARM64 (Wave J0 microbenchmark). */
 PION_GRP(simd) static PION_NOINLINE void *pion_simd_slice(
-    void *obj, int32_t is_bytes, int32_t elem_stride, int32_t off, int64_t need) {
+    void *obj, int32_t kind, int32_t off, int64_t need) {
+    int32_t elem_stride = kind >> 1;
     int64_t len;
     uint8_t *data;
     if (!obj) pion_panic_oob((int64_t)off + need, 0);
-    if (is_bytes) {
+    if (kind & 1) {
         PionBytes *b = (PionBytes *)obj;
         len = b->len;
         data = b->data;
@@ -6625,7 +6619,7 @@ PION_GRP(simd) static PION_NOINLINE void pion_matvec_i8_avx2(
 /* AVX2 usable: CPUID.7.0:EBX.AVX2 plus OS-enabled XMM/YMM state (OSXSAVE,
  * XCR0 bits 1-2). Not __builtin_cpu_supports: that pulls libgcc's cpuinfo
  * object and its 5 KB startup constructor into every executable. */
-PION_GRP(simd) static PION_NOINLINE int pion_x86_avx2_probe(void) {
+PION_GRP(simd) static PION_NOINLINE PION_MINSIZE int pion_x86_avx2_probe(void) {
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d) || (c & (bit_OSXSAVE | bit_AVX)) != (bit_OSXSAVE | bit_AVX)) return 0;
     unsigned xlo, xhi;
@@ -6679,8 +6673,8 @@ PION_GRP(simd) static void pion_matvec_i8_raw(
 
 PION_GRP(simd) PION_MINSIZE int32_t pion_simd_i8_dot(
     void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len) {
-    const int8_t *pa = (const int8_t *)pion_simd_slice(a, a_is_bytes, 1, a_off, (int64_t)len);
-    const int8_t *pb = (const int8_t *)pion_simd_slice(b, 0, 1, b_off, (int64_t)len);
+    const int8_t *pa = (const int8_t *)pion_simd_slice(a, 2 | (a_is_bytes != 0), a_off, (int64_t)len);
+    const int8_t *pb = (const int8_t *)pion_simd_slice(b, 2, b_off, (int64_t)len);
     return len > 0 ? pion_dot_i8_raw(pa, pb, len) : 0;
 }
 
@@ -6688,10 +6682,10 @@ PION_GRP(simd) PION_MINSIZE void pion_simd_i8_mv(
     void *out, int32_t out_off, void *w, int32_t w_is_bytes, int32_t w_off,
     void *x, int32_t x_off, void *sc, int32_t s_off,
     float x_scale, int32_t rows, int32_t cols) {
-    float *po = (float *)pion_simd_slice(out, 0, 4, out_off, (int64_t)rows);
-    const int8_t *px = (const int8_t *)pion_simd_slice(x, 0, 1, x_off, (int64_t)cols);
-    const int8_t *pw = (const int8_t *)pion_simd_slice(w, w_is_bytes, 1, w_off, (int64_t)rows * (int64_t)cols);
-    const float *ps = (const float *)pion_simd_slice(sc, 0, 4, s_off, (int64_t)rows);
+    float *po = (float *)pion_simd_slice(out, 8, out_off, (int64_t)rows);
+    const int8_t *px = (const int8_t *)pion_simd_slice(x, 2, x_off, (int64_t)cols);
+    const int8_t *pw = (const int8_t *)pion_simd_slice(w, 2 | (w_is_bytes != 0), w_off, (int64_t)rows * (int64_t)cols);
+    const float *ps = (const float *)pion_simd_slice(sc, 8, s_off, (int64_t)rows);
     if (rows == 0) return;
     if (cols == 0) {
         memset(po, 0, (size_t)rows * sizeof(float));
@@ -6725,10 +6719,6 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     float sum = 0.0f;
 #if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
     int32_t n4 = len & ~3;
-#if defined(__aarch64__)
-    int32_t n8 = len & ~7;
-    float32x4_t vs = vdupq_n_f32(s);
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
 #if defined(__clang__)
 #define PION_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #elif defined(__GNUC__) && __GNUC__ >= 8
@@ -6736,6 +6726,10 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #else
 #define PION_NO_UNROLL
 #endif
+#if defined(__aarch64__)
+    int32_t n8 = len & ~7;
+    float32x4_t vs = vdupq_n_f32(s);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
     if (op == 0) {
         PION_NO_UNROLL for (; i < n8; i += 8) {
             acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i));
@@ -6761,22 +6755,22 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
             acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
         }
     }
-#undef PION_NO_UNROLL
     sum = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
     __m128 vs = _mm_set1_ps(s);
     __m128 acc = _mm_setzero_ps();
-    if (op == 0) { for (; i < n4; i += 4) acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); }
-    else if (op == 1) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
-    else if (op == 2) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
-    else if (op == 3) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
-    else if (op == 4) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
-    else if (op == 5) { for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
-    else { for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    if (op == 0) { PION_NO_UNROLL for (; i < n4; i += 4) acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); }
+    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
+    else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 3) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 4) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
+    else if (op == 5) { PION_NO_UNROLL for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    else { PION_NO_UNROLL for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
     __m128 sh = _mm_movehl_ps(acc, acc);
     __m128 hs = _mm_add_ps(acc, sh);
     sum = _mm_cvtss_f32(_mm_add_ss(hs, _mm_shuffle_ps(hs, hs, 1)));
 #endif
+#undef PION_NO_UNROLL
 #endif
     if (i < len) sum += pion_simd_f32_tail(pd, pa, pb, i, len, s, op);
     return sum;
@@ -6785,10 +6779,10 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 PION_GRP(simd) PION_HOT float pion_simd_f32(
     int32_t op, void *dst, int32_t d_off, void *a, int32_t a_off,
     void *b, int32_t b_off, float alpha, int32_t len) {
-    float *pd = (float *)pion_simd_slice(dst, 0, 4, d_off, (int64_t)len);
-    const float *pa = (const float *)pion_simd_slice(a, 0, 4, a_off, (int64_t)len);
+    float *pd = (float *)pion_simd_slice(dst, 8, d_off, (int64_t)len);
+    const float *pa = (const float *)pion_simd_slice(a, 8, a_off, (int64_t)len);
     const float *pb = (op == 2 || op == 3 || op >= 5)
-        ? (const float *)pion_simd_slice(b, 0, 4, b_off, (int64_t)len)
+        ? (const float *)pion_simd_slice(b, 8, b_off, (int64_t)len)
         : NULL;
     return pion_simd_f32_kernel(pd, pa, pb, len, alpha, op);
 }
