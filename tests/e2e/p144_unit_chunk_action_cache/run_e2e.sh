@@ -202,4 +202,150 @@ for m in mans:
     assert len(keys) == 1, f"library unit {m} was split: {keys}"
 PY
 
+# 6. Multi-package Native workspace: large package (>= 4 MiB SSA, 50% private +
+#    50% pub functions) splits into chunk objects under `obj/<pkg_key>.objs`
+#    while small packages stay single `obj/<pkg_key>.o`; deterministic across
+#    `--jobs 1` vs `--jobs 4`; warm rebuilds reuse 100%; late & early edits
+#    reuse unchanged chunks; evicted chunk & corrupt manifest rebuild cleanly;
+#    `--emit-obj` stays single `.o` even sharing CAS; `pionc test` and
+#    `--emit-staticlib` link all chunks cleanly; `cache prune` accounts for all.
+WS_DIR="$TMP_DIR/ws"
+mkdir -p "$WS_DIR/big_dep/src" "$WS_DIR/app/src"
+cat > "$WS_DIR/pion.toml" <<'TOML'
+[workspace]
+members = ["big_dep", "app"]
+TOML
+cat > "$WS_DIR/big_dep/pion.toml" <<'TOML'
+[package]
+name = "big_dep"
+version = "0.1.0"
+TOML
+cat > "$WS_DIR/app/pion.toml" <<'TOML'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+big_dep = { path = "../big_dep" }
+TOML
+cat > "$WS_DIR/app/src/main.pion" <<'PION'
+import "big_dep"
+
+pub fn main(world : World) -> Int {
+  io_println(world, "ws_sum=" + big_dep::gen_all(world_args(world).length()).to_string())
+  0
+}
+
+test "links split workspace dep" {
+  if big_dep::gen_all(1) <= 0 {
+    panic("expected positive gen_all")
+  }
+}
+PION
+gen 11 > "$WS_DIR/big_dep/src/lib.pion"
+
+WS_CAS4="$TMP_DIR/cas_ws4"
+WS_CAS1="$TMP_DIR/cas_ws1"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4" "$WS_DIR/app"
+PION_CACHE_DIR="$WS_CAS1" "$PIONC" build --jobs 1 -o "$TMP_DIR/ws_app1" "$WS_DIR/app"
+WS_OUT4="$("$TMP_DIR/ws_app4")"
+WS_OUT1="$("$TMP_DIR/ws_app1")"
+[ "$WS_OUT4" = "$WS_OUT1" ] || fail "ws --jobs 4 ($WS_OUT4) != --jobs 1 ($WS_OUT1)"
+[ "$WS_OUT4" = "ws_$OUT1" ] || fail "ws output ($WS_OUT4) != reference (ws_$OUT1)"
+
+WS_CHUNKS="$(python3 - "$WS_CAS4/obj" "$WS_CAS1/obj" <<'PY'
+import os, sys
+o4, o1 = sys.argv[1], sys.argv[2]
+m4 = [f for f in os.listdir(o4) if f.endswith(".objs")]
+m1 = [f for f in os.listdir(o1) if f.endswith(".objs")]
+# Exactly 1 split package (`big_dep`); small `app` stays single `.o` without `.objs`.
+assert len(m4) == 1 and m4 == m1, f"expected 1 matching .objs manifest, got j4={m4} j1={m1}"
+k4 = open(os.path.join(o4, m4[0])).read().split()
+k1 = open(os.path.join(o1, m1[0])).read().split()
+assert len(k4) >= 2 and k4 == k1, f"chunk keys mismatch j4={k4} j1={k1}"
+for k in k4:
+    assert os.path.isfile(os.path.join(o4, k + ".o")), f"missing chunk {k}.o"
+o4_all = sorted(f for f in os.listdir(o4) if f.endswith(".o"))
+o1_all = sorted(f for f in os.listdir(o1) if f.endswith(".o"))
+assert o4_all == o1_all and len(o4_all) == len(k4) + 1, f"expected {len(k4)+1} .o files, got {o4_all}"
+print(len(k4))
+PY
+)"
+WS_N1="$(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true)"
+echo "ws cold: $WS_OUT4, $WS_N1 objects ($WS_CHUNKS chunks in big_dep + 1 in app)"
+
+# 6b. Warm workspace rebuild reuses every object.
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_warm" "$WS_DIR/app"
+[ "$("$TMP_DIR/ws_app4_warm")" = "$WS_OUT4" ] || fail "ws warm rebuild output changed"
+WS_N_WARM="$(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true)"
+[ "$WS_N_WARM" = "$WS_N1" ] || fail "ws warm rebuild created objects ($WS_N1 -> $WS_N_WARM)"
+
+# 6c. Late private/pub edit in `big_dep`: only changed chunk(s) recompile (+ app if sig changed).
+gen 12345 > "$WS_DIR/big_dep/src/lib.pion"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_edit" "$WS_DIR/app"
+WS_OUT_EDIT="$("$TMP_DIR/ws_app4_edit")"
+[ "$WS_OUT_EDIT" != "$WS_OUT4" ] || fail "ws late edit did not change output"
+WS_NEW_EDIT=$(( $(ls -1 "$WS_CAS4/obj" | grep -c '\.o$' || true) - WS_N1 ))
+echo "ws late edit: $WS_OUT_EDIT, $WS_NEW_EDIT new objects for big_dep of $WS_CHUNKS chunks"
+[ "$WS_NEW_EDIT" -ge 1 ] && [ "$WS_NEW_EDIT" -lt "$WS_CHUNKS" ] || fail "ws late edit recompiled $WS_NEW_EDIT objects, expected 1..$((WS_CHUNKS - 1))"
+
+# 6d. Early edit in `big_dep` (new string literal + closure): <= 2 chunks of `big_dep` recompile
+#     (note `app.o` also recompiles if `big_dep`'s `.pionstub` changed, so diff `big_dep`'s `.objs` directly).
+WS_PREV_KEYS="$(python3 - "$WS_CAS4/obj" <<'PY'
+import os, sys
+obj = sys.argv[1]
+mans = sorted((os.stat(os.path.join(obj, m)).st_mtime_ns, m) for m in os.listdir(obj) if m.endswith(".objs"))
+print(" ".join(open(os.path.join(obj, mans[-1][1])).read().split()))
+PY
+)"
+gen 12345 77 > "$WS_DIR/big_dep/src/lib.pion"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_early" "$WS_DIR/app"
+WS_OUT_EARLY="$("$TMP_DIR/ws_app4_early")"
+[ "$WS_OUT_EARLY" != "$WS_OUT_EDIT" ] || fail "ws early edit did not change output"
+WS_NEW_EARLY="$(python3 - "$WS_CAS4/obj" "$WS_PREV_KEYS" <<'PY'
+import os, sys
+obj = sys.argv[1]
+prev = set(sys.argv[2].split())
+mans = sorted((os.stat(os.path.join(obj, m)).st_mtime_ns, m) for m in os.listdir(obj) if m.endswith(".objs"))
+cur = open(os.path.join(obj, mans[-1][1])).read().split()
+changed = [k for k in cur if k not in prev]
+print(len(changed))
+PY
+)"
+echo "ws early edit: $WS_OUT_EARLY, $WS_NEW_EARLY new chunks in big_dep of $WS_CHUNKS chunks"
+[ "$WS_NEW_EARLY" -ge 1 ] && [ "$WS_NEW_EARLY" -le 2 ] || fail "ws early edit recompiled $WS_NEW_EARLY chunks, expected 1..2"
+
+# 6e. Evicted chunk `.o` behind `.objs` manifest is rebuilt cleanly.
+WS_VICTIM="$(python3 - "$WS_CAS4/obj" <<'PY'
+import os, sys
+obj = sys.argv[1]
+mans = sorted((os.stat(os.path.join(obj, m)).st_mtime_ns, m) for m in os.listdir(obj) if m.endswith(".objs"))
+keys = open(os.path.join(obj, mans[-1][1])).read().split()
+print(keys[-1])
+PY
+)"
+rm -f "$WS_CAS4/obj/$WS_VICTIM.o"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_evict" "$WS_DIR/app"
+[ "$("$TMP_DIR/ws_app4_evict")" = "$WS_OUT_EARLY" ] || fail "ws rebuild after evicted chunk changed output"
+[ -s "$WS_CAS4/obj/$WS_VICTIM.o" ] || fail "ws evicted chunk $WS_VICTIM.o was not rebuilt"
+
+# 6f. Corrupt `.objs` manifest is rejected and rewritten cleanly.
+for m in "$WS_CAS4/obj"/*.objs; do
+  printf 'not-a-valid-key\n' > "$m"
+done
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_corrupt" "$WS_DIR/app"
+[ "$("$TMP_DIR/ws_app4_corrupt")" = "$WS_OUT_EARLY" ] || fail "ws rebuild after corrupt manifest changed output"
+
+# 6g. `--emit-obj` on `big_dep` sharing the same CAS produces a single `.o`.
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --emit-obj "$TMP_DIR/big_dep_single.o" "$WS_DIR/big_dep"
+[ -s "$TMP_DIR/big_dep_single.o" ] || fail "--emit-obj on big_dep did not emit a single .o"
+
+# 6h. `--emit-staticlib` and `pionc test` both link all chunks of `big_dep` cleanly.
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --emit-staticlib "$TMP_DIR/libws_big.a" "$WS_DIR/app"
+[ -s "$TMP_DIR/libws_big.a" ] || fail "--emit-staticlib on split workspace failed"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" test --jobs 4 "$WS_DIR/app" > /dev/null
+
+# 6i. `pionc cache prune` works cleanly with workspace `.objs` + chunk `.o`s.
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" cache prune > /dev/null
+
 echo "[PASS] E2E p144_unit_chunk_action_cache"

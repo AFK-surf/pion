@@ -3541,16 +3541,72 @@ fn drv_ssa_ident_end(s : String, i : Int, end : Int) -> Int {
 }
 
 ///|
+/// Zero-alloc prefix check on `s[pos..end)`.
+fn drv_ssa_starts_with(s : String, pos : Int, end : Int, pat : String) -> Bool {
+  let pn = pat.length()
+  if end - pos < pn {
+    return false
+  }
+  let mut i = 0
+  while i < pn {
+    if s.code_unit_at(pos + i) != pat.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Zero-alloc substring check on `s[pos..end)`.
+fn drv_ssa_contains(s : String, pos : Int, end : Int, pat : String) -> Bool {
+  let pn = pat.length()
+  if pn == 0 {
+    return true
+  }
+  let limit = end - pn
+  if limit < pos {
+    return false
+  }
+  let first = pat.code_unit_at(0)
+  let mut i = pos
+  while i <= limit {
+    if s.code_unit_at(i) == first {
+      let mut j = 1
+      while j < pn && s.code_unit_at(i + j) == pat.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == pn {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 /// Writes `s[start..end)` with every `$name` in `locals` renamed to
-/// `$<prefix>name` (outside string literals).
+/// `$<prefix>name` (outside string literals and `#` comments). Uses an
+/// 8192-bit 3-probe Bloom filter + `[min_len, max_len]` gate so non-local
+/// `$sym` occurrences perform zero allocations and zero map lookups.
 fn drv_ssa_write_renamed(
   sb : StringBuilder,
   s : String,
   start : Int,
   end : Int,
   locals : Map[String, Bool],
+  bloom : Array[Int64],
+  min_len : Int,
+  max_len : Int,
   prefix : String,
 ) -> Unit {
+  if locals.length() == 0 {
+    if end > start {
+      sb.write_substring(s, start, end)
+    }
+    return
+  }
   let mut run = start
   let mut i = start
   let mut in_q = false
@@ -3565,24 +3621,49 @@ fn drv_ssa_write_renamed(
         in_q = false
       }
       i = i + 1
+    } else if c < 34 || c > 36 {
+      i = i + 1
+    } else if c == 36 {
+      let mut j = i + 1
+      let mut h : Int64 = -3750763034362895579L
+      while j < end {
+        let ch = s.code_unit_at(j)
+        if (ch >= 97 && ch <= 122) ||
+          (ch >= 65 && ch <= 90) ||
+          (ch >= 48 && ch <= 57) ||
+          ch == 95 ||
+          ch == 46 {
+          h = (h ^ ch.to_int64()) * 1099511628211L
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      let slen = j - (i + 1)
+      if slen >= min_len && slen <= max_len {
+        let b1 = h.to_int() & 8191
+        if (bloom[b1 >> 6] & (1L << (b1 & 63))) != 0L {
+          let b2 = (h >> 13).to_int() & 8191
+          if (bloom[b2 >> 6] & (1L << (b2 & 63))) != 0L {
+            let b3 = (h >> 26).to_int() & 8191
+            if (bloom[b3 >> 6] & (1L << (b3 & 63))) != 0L &&
+              locals.contains(s.slice(i + 1, j)) {
+              sb.write_substring(s, run, i + 1)
+              sb.write_string(prefix)
+              run = i + 1
+            }
+          }
+        }
+      }
+      i = j
     } else if c == 34 {
       in_q = true
       i = i + 1
-    } else if c == 35 {
-      // QBE comment: skip to newline so quotes or `$sym` inside comments are untouched.
+    } else {
+      // QBE comment (`#`): skip to newline so quotes or `$sym` inside comments are untouched.
       while i < end && s.code_unit_at(i) != 10 {
         i = i + 1
       }
-    } else if c == 36 {
-      let j = drv_ssa_ident_end(s, i + 1, end)
-      if j > i + 1 && locals.contains(s.slice(i + 1, j)) {
-        sb.write_substring(s, run, i + 1)
-        sb.write_string(prefix)
-        run = i + 1
-      }
-      i = j
-    } else {
-      i = i + 1
     }
   }
   if end > run {
@@ -3599,28 +3680,57 @@ struct DrvSsaChunkPlan {
   starts : Array[Int]
   ends : Array[Int]
   kinds : Array[Int]
-  chunk_of : Array[Int]
+  type_items : Array[Int]
+  chunk_items : Array[Array[Int]]
   n_chunks : Int
   locals : Map[String, Bool]
+  local_bloom : Array[Int64]
+  local_min_len : Int
+  local_max_len : Int
+}
+
+fn drv_ssa_empty_plan() -> DrvSsaChunkPlan {
+  DrvSsaChunkPlan::{
+    starts: [],
+    ends: [],
+    kinds: [],
+    type_items: [],
+    chunk_items: [],
+    n_chunks: 1,
+    locals: Map::new(),
+    local_bloom: [],
+    local_min_len: 1,
+    local_max_len: 0,
+  }
 }
 
 ///|
 /// Plans the cut of a unit SSA: below `drv_chunk_min_bytes` (or when every
-/// exported function fits the first chunk) it stays one chunk. Otherwise
-/// chunk 0 keeps every non-function line, every `data` item and every local
-/// function, in their original order, plus the first exported functions;
-/// each later chunk holds the next exported functions in emission order
-/// (closing at the first boundary past `drv_chunk_bytes`).
+/// function fits in one chunk) it stays one chunk. Otherwise chunk 0 keeps
+/// every non-function line and `data` item in original order; when `data` is
+/// non-trivial (`>= 64 KiB`) and functions reach `drv_chunk_bytes`, functions
+/// start in chunk 1 so data edits do not shift function chunks. Functions
+/// (both local and exported) are split using content-defined function-name
+/// anchors in `[1.5 MiB, 3.0 MiB]` (`(fnv1a(name) & 63) == 0`).
 fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
+  let n = ssa.length()
+  if n < drv_chunk_min_bytes() {
+    return drv_ssa_empty_plan()
+  }
   let starts : Array[Int] = []
   let ends : Array[Int] = []
   let kinds : Array[Int] = []
-  let chunk_of : Array[Int] = []
+  let fn_hashes : Array[Int] = []
+  let type_items : Array[Int] = []
   let locals : Map[String, Bool] = Map::new()
-  let n = ssa.length()
-  if n < drv_chunk_min_bytes() {
-    return DrvSsaChunkPlan::{ starts, ends, kinds, chunk_of, n_chunks: 1, locals }
+  let bloom : Array[Int64] = []
+  let mut bi = 0
+  while bi < 128 {
+    bloom.push(0L)
+    bi = bi + 1
   }
+  let mut local_min_len = 2147483647
+  let mut local_max_len = 0
   let mut pos = 0
   while pos < n {
     let mut le = pos
@@ -3633,9 +3743,11 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
     }
     let mut end = if le < n { le + 1 } else { n }
     let mut kind = 0
-    if ssa.code_unit_at(pos) == 35 {
+    let mut fhash = 0
+    let c0 = ssa.code_unit_at(pos)
+    if c0 == 35 {
       kind = 0
-    } else if ssa.code_unit_at(pos) == 116 && ssa.slice(pos, le).starts_with("type ") {
+    } else if c0 == 116 && drv_ssa_starts_with(ssa, pos, le, "type ") {
       kind = 1
     } else {
       let mut dollar = pos
@@ -3661,62 +3773,128 @@ fn drv_ssa_chunk_plan(ssa : String) -> DrvSsaChunkPlan {
         }
       }
       if dollar < le && ssa.code_unit_at(dollar) == 36 {
-        let head = ssa.slice(pos, dollar)
-        let exported = head.starts_with("export ") || head.contains(" export ")
-        if ssa.code_unit_at(le - 1) == 123 && head.contains("function") {
+        let exported = drv_ssa_starts_with(ssa, pos, dollar, "export ") ||
+          drv_ssa_contains(ssa, pos, dollar, " export ")
+        if ssa.code_unit_at(le - 1) == 123 && drv_ssa_contains(ssa, pos, dollar, "function") {
           // The body runs to the first line that is exactly `}`.
           let mut p = end
           while p < n {
-            let mut e2 = p
-            while e2 < n && ssa.code_unit_at(e2) != 10 {
-              e2 = e2 + 1
-            }
-            let closes = e2 == p + 1 && ssa.code_unit_at(p) == 125
-            p = if e2 < n { e2 + 1 } else { n }
-            if closes {
+            if ssa.code_unit_at(p) == 125 && (p + 1 == n || ssa.code_unit_at(p + 1) == 10) {
+              p = if p + 1 < n { p + 2 } else { n }
               break
+            }
+            while p < n && ssa.code_unit_at(p) != 10 {
+              p = p + 1
+            }
+            if p < n {
+              p = p + 1
             }
           }
           end = p
           kind = if exported { 5 } else { 4 }
-        } else if head.contains("data") {
+        } else if drv_ssa_contains(ssa, pos, dollar, "data") {
           kind = if exported { 3 } else { 2 }
         }
-        if kind == 2 || kind == 4 {
-          locals.set(ssa.slice(dollar + 1, drv_ssa_ident_end(ssa, dollar + 1, le)), true)
+        if kind >= 2 {
+          let mut id_end = dollar + 1
+          let mut h64 : Int64 = -3750763034362895579L
+          while id_end < le {
+            let ch = ssa.code_unit_at(id_end)
+            if (ch >= 97 && ch <= 122) ||
+              (ch >= 65 && ch <= 90) ||
+              (ch >= 48 && ch <= 57) ||
+              ch == 95 ||
+              ch == 46 {
+              h64 = (h64 ^ ch.to_int64()) * 1099511628211L
+              id_end = id_end + 1
+            } else {
+              break
+            }
+          }
+          if kind == 2 || kind == 4 {
+            let id_len = id_end - (dollar + 1)
+            locals.set(ssa.slice(dollar + 1, id_end), true)
+            if id_len < local_min_len {
+              local_min_len = id_len
+            }
+            if id_len > local_max_len {
+              local_max_len = id_len
+            }
+            let b1 = h64.to_int() & 8191
+            let b2 = (h64 >> 13).to_int() & 8191
+            let b3 = (h64 >> 26).to_int() & 8191
+            bloom[b1 >> 6] = bloom[b1 >> 6] | (1L << (b1 & 63))
+            bloom[b2 >> 6] = bloom[b2 >> 6] | (1L << (b2 & 63))
+            bloom[b3 >> 6] = bloom[b3 >> 6] | (1L << (b3 & 63))
+          }
+          if kind == 4 || kind == 5 {
+            fhash = h64.to_int()
+          }
         }
       }
+    }
+    if kind == 1 {
+      type_items.push(starts.length())
     }
     starts.push(pos)
     ends.push(end)
     kinds.push(kind)
+    fn_hashes.push(fhash)
     pos = end
   }
   let mut size0 = 0
+  let mut fn_bytes = 0
   let mut i = 0
   while i < kinds.length() {
-    if kinds[i] != 5 {
+    if kinds[i] < 4 {
       size0 = size0 + ends[i] - starts[i]
+    } else {
+      fn_bytes = fn_bytes + ends[i] - starts[i]
     }
     i = i + 1
   }
-  let mut cur = 0
-  let mut csize = size0
+  // Keep all non-function items (`type`, comments, `data`) in chunk 0.
+  // When data is non-trivial and function bytes reach the chunk target, place
+  // functions starting at chunk 1 so editing string/const data never shifts
+  // function chunk boundaries. Distribute both local (kind 4) and exported
+  // (kind 5) functions across chunks using content-defined function-name
+  // anchors in [1.5 MiB, 3.0 MiB] (`(fnv1a64(name) & 63) == 0`) so growing an
+  // early function does not cascade chunk boundaries into later chunks.
+  let min_cut = 1572864
+  let max_cut = 3145728
+  let mut cur = if size0 >= 65536 && fn_bytes >= drv_chunk_bytes() { 1 } else { 0 }
+  let mut csize = if cur == 0 { size0 } else { 0 }
+  let chunk_items : Array[Array[Int]] = [[]]
+  if cur == 1 {
+    chunk_items.push([])
+  }
   i = 0
   while i < kinds.length() {
-    if kinds[i] == 5 {
-      if csize >= drv_chunk_bytes() {
+    if kinds[i] == 4 || kinds[i] == 5 {
+      if csize >= max_cut || (csize >= min_cut && (fn_hashes[i] & 63) == 0) {
         cur = cur + 1
         csize = 0
+        chunk_items.push([])
       }
-      chunk_of.push(cur)
+      chunk_items[cur].push(i)
       csize = csize + ends[i] - starts[i]
     } else {
-      chunk_of.push(0)
+      chunk_items[0].push(i)
     }
     i = i + 1
   }
-  DrvSsaChunkPlan::{ starts, ends, kinds, chunk_of, n_chunks: cur + 1, locals }
+  DrvSsaChunkPlan::{
+    starts,
+    ends,
+    kinds,
+    type_items,
+    chunk_items,
+    n_chunks: cur + 1,
+    locals,
+    local_bloom: bloom,
+    local_min_len,
+    local_max_len,
+  }
 }
 
 ///|
@@ -3731,24 +3909,33 @@ fn drv_ssa_chunk_text(ssa : String, plan : DrvSsaChunkPlan, c : Int, prefix : St
     return ssa
   }
   let sb = StringBuilder()
-  let mut i = 0
   if c > 0 {
-    while i < plan.kinds.length() {
-      if plan.kinds[i] == 1 {
-        sb.write_substring(ssa, plan.starts[i], plan.ends[i])
-      }
-      i = i + 1
+    let mut ti = 0
+    while ti < plan.type_items.length() {
+      let idx = plan.type_items[ti]
+      sb.write_substring(ssa, plan.starts[idx], plan.ends[idx])
+      ti = ti + 1
     }
   }
-  i = 0
-  while i < plan.kinds.length() {
-    if plan.chunk_of[i] == c {
-      if plan.kinds[i] == 2 || plan.kinds[i] == 4 {
-        sb.write_string("export ")
-      }
-      drv_ssa_write_renamed(sb, ssa, plan.starts[i], plan.ends[i], plan.locals, prefix)
+  let items = plan.chunk_items[c]
+  let mut ii = 0
+  while ii < items.length() {
+    let idx = items[ii]
+    if plan.kinds[idx] == 2 || plan.kinds[idx] == 4 {
+      sb.write_string("export ")
     }
-    i = i + 1
+    drv_ssa_write_renamed(
+      sb,
+      ssa,
+      plan.starts[idx],
+      plan.ends[idx],
+      plan.locals,
+      plan.local_bloom,
+      plan.local_min_len,
+      plan.local_max_len,
+      prefix,
+    )
+    ii = ii + 1
   }
   sb.to_string()
 }
@@ -3769,6 +3956,46 @@ fn drv_chunk_prefix(pkg_name : String, unit_idx : Int) -> String {
 /// flags).
 fn drv_chunk_key(chunk_fp : String, text : String) -> String {
   sha256_hex("chunk-v1|" + chunk_fp + "|" + sha256_hex(text))
+}
+
+///|
+fn drv_make_chunk_fp(
+  compiler_fp : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  qbe_seh : Bool,
+  direct_obj : Bool,
+) -> String {
+  compiler_fp +
+    "|" +
+    qbe_target +
+    "|" +
+    qbe_macos_ver +
+    "|" +
+    (if qbe_seh { "seh" } else { "" }) +
+    "|" +
+    (if direct_obj { "obj" } else { "asm" })
+}
+
+///|
+fn drv_write_unit_manifest(
+  world : World,
+  cache_dir : String,
+  unit_key : String,
+  keys : Array[String],
+) -> Result[String, String] {
+  let man_sb = StringBuilder()
+  let mut c = 0
+  while c < keys.length() {
+    man_sb.write_string(keys[c])
+    man_sb.write_char('\n')
+    c = c + 1
+  }
+  let man = drv_unit_manifest_path(cache_dir, unit_key)
+  if !drv_write_cas_text_atomic(world, man, man_sb.to_string()) {
+    return Err("failed to write CAS unit manifest: " + man)
+  }
+  Ok(man)
 }
 
 ///|
@@ -3835,14 +4062,18 @@ fn drv_stage_unit_chunks(
   allow_split : Bool,
   all : Bool,
   stage_dir~ : String = "",
+  only_if_split~ : Bool = false,
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
   } else {
-    DrvSsaChunkPlan::{ starts: [], ends: [], kinds: [], chunk_of: [], n_chunks: 1, locals: Map::new() }
+    drv_ssa_empty_plan()
+  }
+  let out = DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [] }
+  if only_if_split && plan.n_chunks <= 1 {
+    return Ok(out)
   }
   let tag = drv_tmp_tag(world, prefix + "|" + c_cli_next_seq().to_string())
-  let out = DrvUnitChunks::{ keys: [], ssas: [], objs: [], sizes: [] }
   let mut c = 0
   while c < plan.n_chunks {
     let text = drv_ssa_chunk_text(ssa, plan, c, prefix)
@@ -3856,9 +4087,13 @@ fn drv_stage_unit_chunks(
       } else {
         stage_dir + "/" + basename
       }
-      if !drv_write_cas_text_atomic(world, sp, text) {
-        drv_remove_files(world, out.ssas, 0)
-        return Err("failed to write CAS chunk ssa: " + sp)
+      match fs_write(world, sp, text) {
+        Err(_) => {
+          let _ = fs_remove(world, sp)
+          drv_remove_files(world, out.ssas, 0)
+          return Err("failed to write CAS chunk ssa: " + sp)
+        }
+        Ok(_) => ()
       }
       out.ssas.push(sp)
       out.objs.push(obj)
@@ -15193,6 +15428,10 @@ fn drv_ws_write_pkg_spec(
   snap_paths : Array[Array[String]],
   snap_written : Array[Bool],
   pkg_topo_idx : Int,
+  chunk_cache_dir : String,
+  chunk_fp : String,
+  chunk_stage_dir : String,
+  keep_native_ssa : Bool,
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -15269,6 +15508,22 @@ fn drv_ws_write_pkg_spec(
   sb.write_string("SSA_PATH\t")
   sb.write_string(drv_ws_spec_escape(ssa_path))
   sb.write_char('\n')
+  if chunk_fp.length() > 0 {
+    sb.write_string("CHUNK_CACHE_DIR\t")
+    sb.write_string(drv_ws_spec_escape(chunk_cache_dir))
+    sb.write_char('\n')
+    sb.write_string("CHUNK_FP\t")
+    sb.write_string(drv_ws_spec_escape(chunk_fp))
+    sb.write_char('\n')
+    if chunk_stage_dir.length() > 0 {
+      sb.write_string("CHUNK_STAGE_DIR\t")
+      sb.write_string(drv_ws_spec_escape(chunk_stage_dir))
+      sb.write_char('\n')
+    }
+    if keep_native_ssa {
+      sb.write_string("KEEP_SSA\t1\n")
+    }
+  }
   let mut ti = 0
   while ti < topo_dep_names.length() {
     sb.write_string("TOPO_NAME\t")
@@ -15489,6 +15744,10 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut sig_path = ""
   let mut stub_path = ""
   let mut ssa_path = ""
+  let mut chunk_cache_dir = ""
+  let mut chunk_fp = ""
+  let mut chunk_stage_dir = ""
+  let mut keep_ssa = false
   let topo_dep_names : Array[String] = []
   let split_notes : Map[String, String] = Map([])
   let nodes : Array[PkgNodeInput] = []
@@ -15542,6 +15801,14 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         stub_path = drv_ws_spec_unescape(parts[1])
       } else if tag == "SSA_PATH" && parts.length() >= 2 {
         ssa_path = drv_ws_spec_unescape(parts[1])
+      } else if tag == "CHUNK_CACHE_DIR" && parts.length() >= 2 {
+        chunk_cache_dir = drv_ws_spec_unescape(parts[1])
+      } else if tag == "CHUNK_FP" && parts.length() >= 2 {
+        chunk_fp = drv_ws_spec_unescape(parts[1])
+      } else if tag == "CHUNK_STAGE_DIR" && parts.length() >= 2 {
+        chunk_stage_dir = drv_ws_spec_unescape(parts[1])
+      } else if tag == "KEEP_SSA" && parts.length() >= 2 {
+        keep_ssa = parts[1] == "1"
       } else if tag == "TOPO_NAME" && parts.length() >= 2 {
         topo_dep_names.push(drv_ws_spec_unescape(parts[1]))
       } else if tag == "SPLIT_NOTE" && parts.length() >= 3 {
@@ -15735,7 +16002,63 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 2
   }
-  if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+  let mut chunk_lines = ""
+  let mut staged_split = false
+  if !is_wasm && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
+    match drv_stage_unit_chunks(
+      world,
+      chunk_cache_dir,
+      chunk_fp,
+      drv_chunk_prefix(node.name, 0),
+      final_ssa,
+      true,
+      false,
+      stage_dir=chunk_stage_dir,
+      only_if_split=true,
+    ) {
+      Err(e) => {
+        let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
+        return 2
+      }
+      Ok(st) =>
+        if st.keys.length() > 1 {
+          staged_split = true
+          if keep_ssa && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+            drv_remove_files(world, st.ssas, 0)
+            let _ = drv_ws_write_worker_result(
+              world,
+              result_path,
+              "ERR\nfailed to write CAS ssa: " + ssa_path,
+            )
+            return 2
+          }
+          let csb = StringBuilder()
+          csb.write_string("CHUNK_KEYS")
+          let mut ci = 0
+          while ci < st.keys.length() {
+            csb.write_char('\t')
+            csb.write_string(st.keys[ci])
+            ci = ci + 1
+          }
+          csb.write_char('\n')
+          ci = 0
+          while ci < st.ssas.length() {
+            csb.write_string("CHUNK_MISS\t")
+            csb.write_string(drv_ws_spec_escape(st.ssas[ci]))
+            csb.write_char('\t')
+            csb.write_string(drv_ws_spec_escape(st.objs[ci]))
+            csb.write_char('\t')
+            csb.write_string(st.sizes[ci].to_string())
+            csb.write_char('\n')
+            ci = ci + 1
+          }
+          chunk_lines = csb.to_string()
+        } else {
+          drv_remove_files(world, st.ssas, 0)
+        }
+    }
+  }
+  if !staged_split && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
@@ -15743,7 +16066,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 2
   }
-  let ok_payload = if want_scale {
+  let ok_payload = (if want_scale {
     let xpkg_delta = drv_tc_xpkg_steps(cr.tc) - xpkg_before
     let (s_fns, s_max_blk, s_lines) = if is_wasm {
       (0, 0, 0)
@@ -15769,7 +16092,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     "\n"
   } else {
     "OK\n"
-  }
+  }) + chunk_lines
   if !drv_ws_write_worker_result(world, result_path, ok_payload) {
     return 2
   }
@@ -15875,6 +16198,8 @@ struct DrvWsQbeOverlap {
   qbe_macos_ver : String
   qbe_seh : Bool
   quiet : Bool
+  allow_split : Bool
+  chunk_fp : String
 }
 
 ///|
@@ -15885,6 +16210,11 @@ struct DrvWsDagOut {
   pkg_ssa_paths : Array[String]
   pkg_ssa_mem : Array[String]
   pkg_obj_paths : Array[String]
+  pkg_obj_lists : Array[Array[String]]
+  pkg_chunk_keys : Array[Array[String]]
+  rem_qbe_ssas : Array[String]
+  rem_qbe_objs : Array[String]
+  rem_qbe_is_chunk : Array[Bool]
   pkg_sig_paths : Array[String]
   pkg_stub_paths : Array[String]
   pkg_entry_sizes : Array[Int64]
@@ -16258,6 +16588,9 @@ fn drv_ws_run_dag_ex(
   let pkg_ssa_paths : Array[String] = []
   let pkg_ssa_mem : Array[String] = []
   let pkg_obj_paths : Array[String] = []
+  let pkg_obj_lists : Array[Array[String]] = []
+  let pkg_chunk_keys : Array[Array[String]] = []
+  let pkg_qbe_rem : Array[Int] = []
   let pkg_sig_paths : Array[String] = []
   let pkg_entry_sizes : Array[Int64] = []
   let fail_diag : Array[String] = []
@@ -16279,6 +16612,9 @@ fn drv_ws_run_dag_ex(
     pkg_ssa_paths.push("")
     pkg_ssa_mem.push("")
     pkg_obj_paths.push("")
+    pkg_obj_lists.push([])
+    pkg_chunk_keys.push([])
+    pkg_qbe_rem.push(0)
     pkg_sig_paths.push("")
     pkg_entry_sizes.push(0L)
     fail_diag.push("")
@@ -16413,6 +16749,15 @@ fn drv_ws_run_dag_ex(
     Some(_) => true
     None => false
   }
+  let (allow_split, chunk_fp) = match qbe_overlap_opt {
+    Some(qcfg) =>
+      if !is_wasm && qcfg.allow_split && qcfg.chunk_fp.length() > 0 {
+        (true, qcfg.chunk_fp)
+      } else {
+        (false, "")
+      }
+    None => (false, "")
+  }
   let sf_enabled = drv_env_str(world, "PION_CAS_SINGLEFLIGHT") != "0" &&
     (is_wasm || (can_spawn && has_qbe_overlap))
   let sf_dir = cache_dir + "/inflight"
@@ -16445,12 +16790,20 @@ fn drv_ws_run_dag_ex(
       si = si + 1
     }
   }
-  let qbe_pending : Array[Int] = []
+  let qbe_pend_idxs : Array[Int] = []
+  let qbe_pend_ssas : Array[String] = []
+  let qbe_pend_objs : Array[String] = []
+  let qbe_pend_sizes : Array[Int64] = []
+  let qbe_pend_is_chunk : Array[Bool] = []
   let qbe_batches_idxs : Array[Array[Int]] = []
+  let qbe_batches_ssas : Array[Array[String]] = []
   let qbe_batches_tmps : Array[Array[String]] = []
   let qbe_batches_objs : Array[Array[String]] = []
+  let qbe_batches_sizes : Array[Array[Int64]] = []
+  let qbe_batches_is_chunk : Array[Array[Bool]] = []
   let qbe_batches_res : Array[String] = []
   let qbe_all_tmps : Array[String] = []
+  let all_chunk_ssas : Array[String] = []
   let mut qbe_err = ""
   let qbe_overlap_env = drv_env_str(world, "PION_WS_QBE_OVERLAP_MIN_BYTES")
   let qbe_overlap_has_env = qbe_overlap_env.length() > 0
@@ -16491,14 +16844,68 @@ fn drv_ws_run_dag_ex(
     }
   }
 
-  let qbe_enqueue_pkg = fn(idx : Int) -> Unit {
-    match qbe_overlap_opt {
-      Some(_) =>
-        if !is_wasm && can_spawn && pkg_was_miss[idx] && qbe_err.length() == 0 && min_fail_idx == n {
-          qbe_pending.push(idx)
-        }
-      None => ()
+  let enqueue_qbe_item = fn(
+    idx : Int,
+    ssa_p : String,
+    obj_p : String,
+    sz : Int64,
+    is_chunk : Bool,
+  ) -> Unit {
+    if !is_wasm && qbe_err.length() == 0 && min_fail_idx == n {
+      qbe_pend_idxs.push(idx)
+      qbe_pend_ssas.push(ssa_p)
+      qbe_pend_objs.push(obj_p)
+      qbe_pend_sizes.push(if sz > 0L { sz } else { 1L })
+      qbe_pend_is_chunk.push(is_chunk)
     }
+  }
+
+  let remove_qbe_pend_at = fn(pos : Int) -> Unit {
+    let mut ri = pos + 1
+    while ri < qbe_pend_idxs.length() {
+      qbe_pend_idxs[ri - 1] = qbe_pend_idxs[ri]
+      qbe_pend_ssas[ri - 1] = qbe_pend_ssas[ri]
+      qbe_pend_objs[ri - 1] = qbe_pend_objs[ri]
+      qbe_pend_sizes[ri - 1] = qbe_pend_sizes[ri]
+      qbe_pend_is_chunk[ri - 1] = qbe_pend_is_chunk[ri]
+      ri = ri + 1
+    }
+    let _ = qbe_pend_idxs.pop()
+    let _ = qbe_pend_ssas.pop()
+    let _ = qbe_pend_objs.pop()
+    let _ = qbe_pend_sizes.pop()
+    let _ = qbe_pend_is_chunk.pop()
+  }
+
+  let requeue_qbe_batch = fn(bid : Int) -> Unit {
+    let b_idxs = qbe_batches_idxs[bid]
+    let b_ssas = qbe_batches_ssas[bid]
+    let b_objs = qbe_batches_objs[bid]
+    let b_sizes = qbe_batches_sizes[bid]
+    let b_chunks = qbe_batches_is_chunk[bid]
+    let mut bi = 0
+    while bi < b_idxs.length() {
+      enqueue_qbe_item(b_idxs[bi], b_ssas[bi], b_objs[bi], b_sizes[bi], b_chunks[bi])
+      bi = bi + 1
+    }
+  }
+
+  let finish_pkg_qbe_if_done = fn(idx : Int) -> String {
+    if pkg_qbe_rem[idx] > 0 {
+      pkg_qbe_rem[idx] = pkg_qbe_rem[idx] - 1
+    }
+    if pkg_qbe_rem[idx] > 0 {
+      return ""
+    }
+    if pkg_chunk_keys[idx].length() > 1 {
+      match drv_write_unit_manifest(world, cache_dir, pkg_keys[idx], pkg_chunk_keys[idx]) {
+        Err(e) => return e
+        Ok(_) => ()
+      }
+    }
+    pkg_obj_done[idx] = true
+    release_pkg_sf_lock(idx)
+    ""
   }
 
   let compute_pkg_key = fn(idx : Int) -> String {
@@ -16721,14 +17128,58 @@ fn drv_ws_run_dag_ex(
               stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
               stub_paths[idx] = stub_path
               stub_texts[idx] = Some(stub_text)
+              pkg_obj_lists[idx] = [primary_path]
+              pkg_chunk_keys[idx] = []
+              pkg_obj_done[idx] = true
               was_preexisting_hit[idx] = true
-              true
+              return true
             }
-            _ => false
+            _ => return false
           }
-        } else {
-          false
         }
+        if !is_wasm && allow_split &&
+          drv_is_regular_file(sig_path) &&
+          drv_is_regular_file(stub_path) &&
+          (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) {
+          match drv_read_unit_manifest(world, cache_dir, key) {
+            Some(ckeys) => {
+              let p_keys : Array[String] = [key]
+              let p_files : Array[String] = [drv_unit_manifest_path(cache_dir, key)]
+              let c_objs : Array[String] = []
+              let mut all_ok = true
+              let mut ci = 0
+              while ci < ckeys.length() {
+                let co = cache_dir + "/obj/" + ckeys[ci] + ".o"
+                if !drv_is_nonempty_regular_file(world, co) {
+                  all_ok = false
+                  break
+                }
+                p_keys.push(ckeys[ci])
+                p_files.push(co)
+                c_objs.push(co)
+                ci = ci + 1
+              }
+              if all_ok && drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_files) {
+                match (fs_read(world, sig_path), fs_read(world, stub_path)) {
+                  (Ok(sig_text), Ok(stub_text)) => {
+                    sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
+                    stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                    stub_paths[idx] = stub_path
+                    stub_texts[idx] = Some(stub_text)
+                    pkg_obj_lists[idx] = c_objs
+                    pkg_chunk_keys[idx] = ckeys
+                    pkg_obj_done[idx] = true
+                    was_preexisting_hit[idx] = true
+                    return true
+                  }
+                  _ => return false
+                }
+              }
+            }
+            None => ()
+          }
+        }
+        false
       }
       if probe_cas_hit() {
         cas_hit = true
@@ -16991,7 +17442,97 @@ fn drv_ws_run_dag_ex(
       fail_diag[idx] = "failed to write CAS stub: " + stub_path
       return
     }
-    if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+    let mut split_done = false
+    let mut split_miss_ssas : Array[String] = []
+    let mut split_miss_objs : Array[String] = []
+    let mut split_miss_sizes : Array[Int] = []
+    if !is_wasm && allow_split && final_ssa.length() >= drv_chunk_min_bytes() {
+      let staged_res = drv_stage_unit_chunks(
+        world,
+        cache_dir,
+        chunk_fp,
+        drv_chunk_prefix(node.name, 0),
+        final_ssa,
+        true,
+        false,
+        stage_dir=ssa_stage_dir,
+      )
+      match staged_res {
+        Err(e) => {
+          release_pkg_sf_lock(idx)
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = e
+          return
+        }
+        Ok(st0) =>
+          if st0.keys.length() > 1 {
+            let mut st = st0
+            let staged_objs : Map[String, Bool] = Map::new()
+            let mut ci = 0
+            while ci < st.objs.length() {
+              staged_objs.set(st.objs[ci], true)
+              ci = ci + 1
+            }
+            let hit_keys : Array[String] = []
+            let hit_objs : Array[String] = []
+            ci = 0
+            while ci < st.keys.length() {
+              let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
+              if !staged_objs.contains(co) {
+                hit_keys.push(st.keys[ci])
+                hit_objs.push(co)
+              }
+              ci = ci + 1
+            }
+            if hit_keys.length() > 0 && !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+              drv_remove_files(world, st.ssas, 0)
+              match drv_stage_unit_chunks(
+                world,
+                cache_dir,
+                chunk_fp,
+                drv_chunk_prefix(node.name, 0),
+                final_ssa,
+                true,
+                true,
+                stage_dir=ssa_stage_dir,
+              ) {
+                Err(e) => {
+                  release_pkg_sf_lock(idx)
+                  if idx < min_fail_idx {
+                    min_fail_idx = idx
+                  }
+                  fail_diag[idx] = e
+                  return
+                }
+                Ok(again) => st = again
+              }
+            }
+            let c_objs : Array[String] = []
+            ci = 0
+            while ci < st.keys.length() {
+              drv_cas_pin_add(pin, st.keys[ci])
+              c_objs.push(cache_dir + "/obj/" + st.keys[ci] + ".o")
+              ci = ci + 1
+            }
+            pkg_chunk_keys[idx] = st.keys
+            pkg_obj_lists[idx] = c_objs
+            split_miss_ssas = st.ssas
+            split_miss_objs = st.objs
+            split_miss_sizes = st.sizes
+            ci = 0
+            while ci < st.ssas.length() {
+              all_chunk_ssas.push(st.ssas[ci])
+              ci = ci + 1
+            }
+            split_done = true
+          } else {
+            drv_remove_files(world, st0.ssas, 0)
+          }
+      }
+    }
+    if (!split_done || keep_native_ssa) && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
@@ -17020,8 +17561,36 @@ fn drv_ws_run_dag_ex(
         (if ssa_sz > 0L { ssa_sz } else { 0L }) +
         (if syms_sz > 0L { syms_sz } else { 0L })
       release_pkg_sf_lock(idx)
+    } else if split_done {
+      if split_miss_ssas.length() == 0 {
+        let perr = finish_pkg_qbe_if_done(idx)
+        if perr != "" {
+          release_pkg_sf_lock(idx)
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = perr
+          return
+        }
+      } else {
+        pkg_qbe_rem[idx] = split_miss_ssas.length()
+        let mut ci = 0
+        while ci < split_miss_ssas.length() {
+          enqueue_qbe_item(
+            idx,
+            split_miss_ssas[ci],
+            split_miss_objs[ci],
+            split_miss_sizes[ci].to_int64(),
+            true,
+          )
+          ci = ci + 1
+        }
+      }
     } else {
-      qbe_enqueue_pkg(idx)
+      pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
+      pkg_chunk_keys[idx] = []
+      pkg_qbe_rem[idx] = 1
+      enqueue_qbe_item(idx, ssa_path, pkg_obj_paths[idx], final_ssa.length().to_int64(), false)
     }
     unlock_dependents(idx)
   }
@@ -17038,6 +17607,12 @@ fn drv_ws_run_dag_ex(
         let ridx = inflight_idxs[ri]
         if ridx >= 0 && ridx < n && ridx < min_fail_idx {
           drv_ws_insert_sorted(ready_miss, ridx)
+        } else if ridx < 0 {
+          let bid = -(ridx + 1)
+          if bid >= 0 && bid < qbe_batches_tmps.length() {
+            drv_remove_files(world, qbe_batches_tmps[bid], 0)
+            requeue_qbe_batch(bid)
+          }
         }
         ri = ri + 1
       }
@@ -17077,6 +17652,7 @@ fn drv_ws_run_dag_ex(
       if rc == 86 {
         can_spawn = false
         drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        requeue_qbe_batch(bid)
         return true
       }
       let res_path = qbe_batches_res[bid]
@@ -17092,11 +17668,18 @@ fn drv_ws_run_dag_ex(
               qbe_err = pub_err
             } else {
               let b_idxs = qbe_batches_idxs[bid]
+              let b_ssas = qbe_batches_ssas[bid]
+              let b_chunks = qbe_batches_is_chunk[bid]
               let mut ji = 0
               while ji < b_idxs.length() {
+                if b_chunks[ji] {
+                  let _ = fs_remove(world, b_ssas[ji])
+                }
                 let bj = b_idxs[ji]
-                pkg_obj_done[bj] = true
-                release_pkg_sf_lock(bj)
+                let ferr = finish_pkg_qbe_if_done(bj)
+                if ferr != "" && qbe_err.length() == 0 {
+                  qbe_err = ferr
+                }
                 ji = ji + 1
               }
             }
@@ -17112,6 +17695,7 @@ fn drv_ws_run_dag_ex(
         } else {
           can_spawn = false
           drv_remove_files(world, qbe_batches_tmps[bid], 0)
+          requeue_qbe_batch(bid)
         }
       } else {
         drv_remove_files(world, qbe_batches_tmps[bid], 0)
@@ -17125,8 +17709,9 @@ fn drv_ws_run_dag_ex(
               }
             Err(_) => {
               // Abnormal worker exit without ERR result: degrade gracefully so
-              // drv_compile_missed compiles these packages cleanly.
+              // drv_compile_missed compiles these items cleanly.
               can_spawn = false
+              requeue_qbe_batch(bid)
             }
           }
         }
@@ -17166,6 +17751,7 @@ fn drv_ws_run_dag_ex(
         Err(_) => false
       }
       let mut accepted = false
+      let mut chunk_evicted = false
       if res_ok {
         match (fs_read(world, sig_path), fs_read(world, stub_path)) {
           (Ok(sig_text), Ok(stub_text)) =>
@@ -17202,19 +17788,105 @@ fn drv_ws_run_dag_ex(
                 Err(_) => ()
               }
             } else {
-              sig_hashes.set(
-                node.name,
-                drv_effective_sig_hash(sig_text, node, sig_hashes),
-              )
-              stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
-              stub_paths[idx] = stub_path
-              stub_texts[idx] = None
-              was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
-              pkg_was_miss[idx] = true
-              dag_miss_pkgs = dag_miss_pkgs + 1
-              accepted = true
-              qbe_enqueue_pkg(idx)
-              unlock_dependents(idx)
+              let w_chunk_keys : Array[String] = []
+              let w_miss_ssas : Array[String] = []
+              let w_miss_objs : Array[String] = []
+              let w_miss_sizes : Array[Int64] = []
+              let w_lines = drv_split_lines(res_txt_ok)
+              let mut wli = 1
+              while wli < w_lines.length() {
+                if drv_starts_with(w_lines[wli], "CHUNK_KEYS\t") {
+                  let cols = drv_ws_split_tab(w_lines[wli])
+                  let mut ci = 1
+                  while ci < cols.length() {
+                    if cols[ci].length() > 0 {
+                      w_chunk_keys.push(cols[ci])
+                    }
+                    ci = ci + 1
+                  }
+                } else if drv_starts_with(w_lines[wli], "CHUNK_MISS\t") {
+                  let cols = drv_ws_split_tab(w_lines[wli])
+                  if cols.length() >= 4 {
+                    w_miss_ssas.push(drv_ws_spec_unescape(cols[1]))
+                    w_miss_objs.push(drv_ws_spec_unescape(cols[2]))
+                    w_miss_sizes.push(drv_parse_nonneg_int64(cols[3], 1L))
+                  }
+                }
+                wli = wli + 1
+              }
+              let mut chunk_ok = true
+              if w_chunk_keys.length() > 1 {
+                let staged_objs : Map[String, Bool] = Map::new()
+                let mut ci = 0
+                while ci < w_miss_objs.length() {
+                  staged_objs.set(w_miss_objs[ci], true)
+                  ci = ci + 1
+                }
+                let hit_keys : Array[String] = []
+                let hit_objs : Array[String] = []
+                ci = 0
+                while ci < w_chunk_keys.length() {
+                  let co = cache_dir + "/obj/" + w_chunk_keys[ci] + ".o"
+                  if !staged_objs.contains(co) {
+                    hit_keys.push(w_chunk_keys[ci])
+                    hit_objs.push(co)
+                  }
+                  ci = ci + 1
+                }
+                if hit_keys.length() > 0 && !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+                  drv_remove_files(world, w_miss_ssas, 0)
+                  chunk_ok = false
+                  chunk_evicted = true
+                }
+              }
+              if chunk_ok {
+                sig_hashes.set(
+                  node.name,
+                  drv_effective_sig_hash(sig_text, node, sig_hashes),
+                )
+                stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                stub_paths[idx] = stub_path
+                stub_texts[idx] = None
+                was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
+                pkg_was_miss[idx] = true
+                dag_miss_pkgs = dag_miss_pkgs + 1
+                accepted = true
+                if w_chunk_keys.length() > 1 {
+                  let c_objs : Array[String] = []
+                  let mut ci = 0
+                  while ci < w_chunk_keys.length() {
+                    drv_cas_pin_add(pin, w_chunk_keys[ci])
+                    c_objs.push(cache_dir + "/obj/" + w_chunk_keys[ci] + ".o")
+                    ci = ci + 1
+                  }
+                  pkg_chunk_keys[idx] = w_chunk_keys
+                  pkg_obj_lists[idx] = c_objs
+                  ci = 0
+                  while ci < w_miss_ssas.length() {
+                    all_chunk_ssas.push(w_miss_ssas[ci])
+                    ci = ci + 1
+                  }
+                  if w_miss_ssas.length() == 0 {
+                    let ferr = finish_pkg_qbe_if_done(idx)
+                    if ferr != "" && qbe_err.length() == 0 {
+                      qbe_err = ferr
+                    }
+                  } else {
+                    pkg_qbe_rem[idx] = w_miss_ssas.length()
+                    ci = 0
+                    while ci < w_miss_ssas.length() {
+                      enqueue_qbe_item(idx, w_miss_ssas[ci], w_miss_objs[ci], w_miss_sizes[ci], true)
+                      ci = ci + 1
+                    }
+                  }
+                } else {
+                  pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
+                  pkg_chunk_keys[idx] = []
+                  pkg_qbe_rem[idx] = 1
+                  enqueue_qbe_item(idx, ssa_path, pkg_obj_paths[idx], fs_size(world, ssa_path), false)
+                }
+                unlock_dependents(idx)
+              }
             }
           _ => ()
         }
@@ -17243,11 +17915,18 @@ fn drv_ws_run_dag_ex(
         }
       }
       if !accepted {
-        // Worker did not produce a valid OK + readable CAS artifacts: fall back deterministically.
-        can_spawn = false
-        note_worker_degrade("worker_unaccepted_result")
-        if idx < min_fail_idx {
-          drv_ws_insert_sorted(ready_miss, idx)
+        if chunk_evicted {
+          // Concurrent GC evicted a reused chunk before pinning: retry cleanly.
+          if idx < min_fail_idx {
+            drv_ws_insert_sorted(ready_miss, idx)
+          }
+        } else {
+          // Worker did not produce a valid OK + readable CAS artifacts: fall back deterministically.
+          can_spawn = false
+          note_worker_degrade("worker_unaccepted_result")
+          if idx < min_fail_idx {
+            drv_ws_insert_sorted(ready_miss, idx)
+          }
         }
       }
     } else {
@@ -17318,7 +17997,7 @@ fn drv_ws_run_dag_ex(
         while can_spawn &&
           min_fail_idx == n &&
           qbe_err.length() == 0 &&
-          qbe_pending.length() > 0 {
+          qbe_pend_idxs.length() > 0 {
           // If `reap_ready_qbe_workers()` reaped the last in-flight pkg worker,
           // keep at least one worker slot free for package compilation so QBE
           // overlap never fills all `max_workers` slots with `pkg_in_flight == 0`.
@@ -17340,13 +18019,9 @@ fn drv_ws_run_dag_ex(
           let mut total_pend_sz : Int64 = 0L
           let mut has_locked_pend = false
           let mut tpi = 0
-          while tpi < qbe_pending.length() {
-            let pidx = qbe_pending[tpi]
-            let sz = fs_size(world, pkg_ssa_paths[pidx])
-            if sz > 0L {
-              total_pend_sz = total_pend_sz + sz
-            }
-            if pkg_sf_locks[pidx] >= 0L {
+          while tpi < qbe_pend_idxs.length() {
+            total_pend_sz = total_pend_sz + qbe_pend_sizes[tpi]
+            if pkg_sf_locks[qbe_pend_idxs[tpi]] >= 0L {
               has_locked_pend = true
             }
             tpi = tpi + 1
@@ -17373,18 +18048,22 @@ fn drv_ws_run_dag_ex(
             break
           }
           let b_idxs : Array[Int] = []
+          let b_ssas : Array[String] = []
           let b_tmps : Array[String] = []
           let b_objs : Array[String] = []
+          let b_sizes : Array[Int64] = []
+          let b_chunks : Array[Bool] = []
           let mut b_bytes : Int64 = 0L
-          // Pick largest pending `.ssa` first so critical-path giants start QBE immediately.
-          // When packing a giant (>= 256 KB), piggyback any tiny locked pending packages
+          let bid = qbe_batches_res.length()
+          // Pick largest pending `.ssa` (or chunk) first so critical-path giants start QBE immediately.
+          // When packing a giant (>= 256 KB), piggyback any tiny locked pending items
           // (< 32 KB) onto the same batch so small ancestors are never starved behind giants.
-          while qbe_pending.length() > 0 && b_idxs.length() < 8 {
+          while qbe_pend_idxs.length() > 0 && b_idxs.length() < 8 {
             let mut best_pos = 0
-            let mut best_sz = fs_size(world, pkg_ssa_paths[qbe_pending[0]])
+            let mut best_sz = qbe_pend_sizes[0]
             let mut pi = 1
-            while pi < qbe_pending.length() {
-              let sz = fs_size(world, pkg_ssa_paths[qbe_pending[pi]])
+            while pi < qbe_pend_idxs.length() {
+              let sz = qbe_pend_sizes[pi]
               if sz > best_sz {
                 best_sz = sz
                 best_pos = pi
@@ -17394,26 +18073,37 @@ fn drv_ws_run_dag_ex(
             if b_idxs.length() > 0 && (b_bytes + best_sz) > 524288L {
               break
             }
-            let pidx = drv_ws_remove_at(qbe_pending, best_pos)
-            let u_obj = pkg_obj_paths[pidx]
-            let u_tmp = stage_dir + "/qbe_obj_" + pidx.to_string() + ".o"
+            let pidx = qbe_pend_idxs[best_pos]
+            let u_ssa = qbe_pend_ssas[best_pos]
+            let u_obj = qbe_pend_objs[best_pos]
+            let u_chunk = qbe_pend_is_chunk[best_pos]
+            remove_qbe_pend_at(best_pos)
+            let u_tmp = stage_dir + "/qbe_obj_" + bid.to_string() + "_" + b_idxs.length().to_string() + ".o"
             b_idxs.push(pidx)
+            b_ssas.push(u_ssa)
             b_tmps.push(u_tmp)
             b_objs.push(u_obj)
+            b_sizes.push(best_sz)
+            b_chunks.push(u_chunk)
             qbe_all_tmps.push(u_tmp)
-            b_bytes = b_bytes + (if best_sz > 0L { best_sz } else { 1L })
+            b_bytes = b_bytes + best_sz
             if best_sz >= 262144L {
               let mut li = 0
-              while li < qbe_pending.length() && b_idxs.length() < 8 {
-                let lpidx = qbe_pending[li]
-                let lsz = fs_size(world, pkg_ssa_paths[lpidx])
+              while li < qbe_pend_idxs.length() && b_idxs.length() < 8 {
+                let lpidx = qbe_pend_idxs[li]
+                let lsz = qbe_pend_sizes[li]
                 if pkg_sf_locks[lpidx] >= 0L && lsz < 32768L {
-                  let _ = drv_ws_remove_at(qbe_pending, li)
-                  let lu_obj = pkg_obj_paths[lpidx]
-                  let lu_tmp = stage_dir + "/qbe_obj_" + lpidx.to_string() + ".o"
+                  let lu_ssa = qbe_pend_ssas[li]
+                  let lu_obj = qbe_pend_objs[li]
+                  let lu_chunk = qbe_pend_is_chunk[li]
+                  remove_qbe_pend_at(li)
+                  let lu_tmp = stage_dir + "/qbe_obj_" + bid.to_string() + "_" + b_idxs.length().to_string() + ".o"
                   b_idxs.push(lpidx)
+                  b_ssas.push(lu_ssa)
                   b_tmps.push(lu_tmp)
                   b_objs.push(lu_obj)
+                  b_sizes.push(lsz)
+                  b_chunks.push(lu_chunk)
                   qbe_all_tmps.push(lu_tmp)
                 } else {
                   li = li + 1
@@ -17425,7 +18115,6 @@ fn drv_ws_run_dag_ex(
           if b_idxs.length() == 0 {
             break
           }
-          let bid = qbe_batches_res.length()
           let spec_path = stage_dir + "/qbe_spec_" + bid.to_string() + ".txt"
           let res_path = stage_dir + "/qbe_res_" + bid.to_string() + ".txt"
           let sb = StringBuilder()
@@ -17448,7 +18137,7 @@ fn drv_ws_run_dag_ex(
           let mut bi = 0
           while bi < b_idxs.length() {
             sb.write_string("PAIR\t")
-            sb.write_string(drv_ws_spec_escape(pkg_ssa_paths[b_idxs[bi]]))
+            sb.write_string(drv_ws_spec_escape(b_ssas[bi]))
             sb.write_char('\t')
             sb.write_string(drv_ws_spec_escape(b_tmps[bi]))
             sb.write_char('\n')
@@ -17456,17 +18145,30 @@ fn drv_ws_run_dag_ex(
           }
           if !drv_write_text_atomic(world, spec_path, sb.to_string()) {
             can_spawn = false
+            let mut rbi = 0
+            while rbi < b_idxs.length() {
+              enqueue_qbe_item(b_idxs[rbi], b_ssas[rbi], b_objs[rbi], b_sizes[rbi], b_chunks[rbi])
+              rbi = rbi + 1
+            }
             break
           }
           let h = drv_spawn_ws_worker(self_exe, spec_path, res_path, self_id, my_pid_str)
           if h <= 0L {
             can_spawn = false
             note_worker_degrade("qbe_worker_spawn_failed")
+            let mut rbi = 0
+            while rbi < b_idxs.length() {
+              enqueue_qbe_item(b_idxs[rbi], b_ssas[rbi], b_objs[rbi], b_sizes[rbi], b_chunks[rbi])
+              rbi = rbi + 1
+            }
             break
           }
           qbe_batches_idxs.push(b_idxs)
+          qbe_batches_ssas.push(b_ssas)
           qbe_batches_tmps.push(b_tmps)
           qbe_batches_objs.push(b_objs)
+          qbe_batches_sizes.push(b_sizes)
+          qbe_batches_is_chunk.push(b_chunks)
           qbe_batches_res.push(res_path)
           inflight_handles.push(h)
           inflight_idxs.push(-(bid + 1))
@@ -17538,6 +18240,9 @@ fn drv_ws_run_dag_ex(
       let _ = ready_miss.pop()
     }
     if pkg_in_flight == 0 && ready_miss.length() == 0 {
+      if qbe_in_flight > 0 && qbe_pend_idxs.length() > 0 {
+        maybe_spawn_qbe_workers(max_workers, false)
+      }
       break
     }
     if pkg_in_flight == 0 && (!can_spawn || ready_miss.length() < 2 || count_worth_ready() == 0) {
@@ -17546,7 +18251,7 @@ fn drv_ws_run_dag_ex(
       compile_in_proc(idx)
       continue
     }
-    if qbe_in_flight == 0 && qbe_pending.length() > 0 && max_workers > 1 {
+    if qbe_in_flight == 0 && qbe_pend_idxs.length() > 0 && max_workers > 1 {
       maybe_spawn_qbe_workers(max_workers - 1, true)
     }
     while can_spawn && (pkg_in_flight + qbe_in_flight) < max_workers && ready_miss.length() > 0 {
@@ -17622,6 +18327,10 @@ fn drv_ws_run_dag_ex(
         snap_paths,
         snap_written,
         idx,
+        cache_dir,
+        if allow_split { chunk_fp } else { "" },
+        ssa_stage_dir,
+        keep_native_ssa,
       ) {
         Err(_) => {
           can_spawn = false
@@ -17740,6 +18449,9 @@ fn drv_ws_run_dag_ex(
     }
   }
   let cleanup_temp_ssas = fn() -> Unit {
+    if all_chunk_ssas.length() > 0 {
+      drv_remove_files(world, all_chunk_ssas, 0)
+    }
     if !is_wasm && !keep_native_ssa {
       let mut ci = 0
       while ci < n {
@@ -17856,6 +18568,11 @@ fn drv_ws_run_dag_ex(
     pkg_ssa_paths: pkg_ssa_paths,
     pkg_ssa_mem: pkg_ssa_mem,
     pkg_obj_paths: pkg_obj_paths,
+    pkg_obj_lists: pkg_obj_lists,
+    pkg_chunk_keys: pkg_chunk_keys,
+    rem_qbe_ssas: qbe_pend_ssas,
+    rem_qbe_objs: qbe_pend_objs,
+    rem_qbe_is_chunk: qbe_pend_is_chunk,
     pkg_sig_paths: pkg_sig_paths,
     pkg_stub_paths: stub_paths,
     pkg_entry_sizes: pkg_entry_sizes,
@@ -17885,6 +18602,7 @@ fn drv_build_workspace_objects_entry(
   no_inline_rc : Bool,
   emit_syms : Bool,
   diag~ : Option[DrvCompileDiag] = None,
+  allow_split~ : Bool = true,
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -17913,6 +18631,7 @@ fn drv_build_workspace_objects_entry(
     no_inline_rc,
     emit_syms,
     diag=diag,
+    allow_split=allow_split,
   )
 }
 
@@ -18518,6 +19237,7 @@ fn drv_build_nodes_objects_entry(
   no_inline_rc : Bool,
   emit_syms : Bool,
   diag~ : Option[DrvCompileDiag] = None,
+  allow_split~ : Bool = true,
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -18583,12 +19303,16 @@ fn drv_build_nodes_objects_entry(
   } else {
     drv_open_temp_ssa_stage(world, cache_dir)
   }
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let chunk_fp = drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, qbe_seh, direct_obj)
   let qbe_overlap_opt : Option[DrvWsQbeOverlap] = if direct_obj {
     Some(DrvWsQbeOverlap::{
       qbe_bin: qbe_bin,
       qbe_macos_ver: qbe_macos_ver,
-      qbe_seh: drv_win_seh(world, qbe_target),
+      qbe_seh: qbe_seh,
       quiet: false,
+      allow_split: allow_split,
+      chunk_fp: chunk_fp,
     })
   } else {
     None
@@ -18623,11 +19347,8 @@ fn drv_build_nodes_objects_entry(
 
   let obj_paths : Array[String] = []
   let dep_pkg_names : Array[String] = []
-  let miss_ssa_paths : Array[String] = []
-  let miss_obj_paths : Array[String] = []
   let all_miss_ssa_paths : Array[String] = []
-  let all_miss_obj_paths : Array[String] = []
-  let miss_keys : Array[String] = []
+  let miss_pkg_idxs : Array[Int] = []
   let root_checked : Option[CheckedPackage] = dag.root_checked
   let link_key_sb = StringBuilder()
   link_key_sb.write_string(compiler_fp)
@@ -18644,16 +19365,28 @@ fn drv_build_nodes_objects_entry(
       drv_diag_cas(d, "native_workspace_packages", !dag.pkg_was_miss[k], if diag_cold { "cold" } else { "cold_or_key_changed" })
     }
     drv_cas_pin_add(pin, dag.pkg_keys[k])
-    if dag.pkg_was_miss[k] {
-      all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-      all_miss_obj_paths.push(dag.pkg_obj_paths[k])
-      miss_keys.push(dag.pkg_keys[k])
-      if !dag.pkg_obj_done[k] {
-        miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-        miss_obj_paths.push(dag.pkg_obj_paths[k])
-      }
+    let ckeys = dag.pkg_chunk_keys[k]
+    let mut cki = 0
+    while cki < ckeys.length() {
+      drv_cas_pin_add(pin, ckeys[cki])
+      cki = cki + 1
     }
-    obj_paths.push(dag.pkg_obj_paths[k])
+    if dag.pkg_was_miss[k] {
+      if ckeys.length() <= 1 {
+        all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
+      }
+      miss_pkg_idxs.push(k)
+    }
+    let olist = dag.pkg_obj_lists[k]
+    if olist.length() > 0 {
+      let mut oi = 0
+      while oi < olist.length() {
+        obj_paths.push(olist[oi])
+        oi = oi + 1
+      }
+    } else {
+      obj_paths.push(dag.pkg_obj_paths[k])
+    }
     if !is_entry {
       dep_pkg_names.push(node.name)
     }
@@ -18663,8 +19396,7 @@ fn drv_build_nodes_objects_entry(
   }
   let _ = drv_cas_pin_flush(world, pin)
 
-  // Compile all remaining CAS-missed packages not already compiled by overlapped QBE workers
-  let n_miss = miss_keys.length()
+  // Compile all remaining CAS-missed packages & chunks not already compiled by overlapped QBE workers
   let compile_miss_res = drv_compile_missed(
     world,
     qbe_bin,
@@ -18674,34 +19406,96 @@ fn drv_build_nodes_objects_entry(
     qbe_macos_ver,
     cc1as_triple,
     sysroot,
-    miss_ssa_paths,
-    miss_obj_paths,
+    dag.rem_qbe_ssas,
+    dag.rem_qbe_objs,
     jobs,
     false,
   )
-  drv_release_sf_locks(dag.sf_locks)
+  let mut ri = 0
+  while ri < dag.rem_qbe_ssas.length() {
+    if dag.rem_qbe_is_chunk[ri] {
+      let _ = fs_remove(world, dag.rem_qbe_ssas[ri])
+    }
+    ri = ri + 1
+  }
   if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
     drv_remove_files(world, all_miss_ssa_paths, 0)
   }
   drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
+  let mut man_err = ""
   match compile_miss_res {
-    Err(e) => return Err(e)
-    Ok(_) => ()
+    Err(e) => {
+      drv_release_sf_locks(dag.sf_locks)
+      return Err(e)
+    }
+    Ok(_) => {
+      let mut mi = 0
+      while mi < miss_pkg_idxs.length() {
+        let mk = miss_pkg_idxs[mi]
+        if !dag.pkg_obj_done[mk] && dag.pkg_chunk_keys[mk].length() > 1 {
+          match drv_write_unit_manifest(world, cache_dir, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk]) {
+            Err(e) =>
+              if man_err == "" {
+                man_err = e
+              }
+            Ok(_) => ()
+          }
+        }
+        mi = mi + 1
+      }
+      drv_release_sf_locks(dag.sf_locks)
+    }
+  }
+  if man_err != "" {
+    return Err(man_err)
   }
 
-  if n_miss > 0 {
-    let miss_sizes : Array[Int64] = []
+  if miss_pkg_idxs.length() > 0 {
+    let record_keys : Array[String] = []
+    let record_sizes : Array[Int64] = []
+    let seen_chunk : Map[String, Bool] = Map::new()
     let mut mi = 0
-    while mi < n_miss {
-      let sz = fs_size(world, all_miss_obj_paths[mi])
-      miss_sizes.push(if sz > 0L { sz } else { 0L })
+    while mi < miss_pkg_idxs.length() {
+      let mk = miss_pkg_idxs[mi]
+      let pkey = dag.pkg_keys[mk]
+      let ckeys = dag.pkg_chunk_keys[mk]
+      if ckeys.length() > 1 {
+        let sz_m = fs_size(world, drv_unit_manifest_path(cache_dir, pkey))
+        let sz_sig = fs_size(world, dag.pkg_sig_paths[mk])
+        let sz_stub = fs_size(world, dag.pkg_stub_paths[mk])
+        let sz_ssa = if keep_native_ssa { fs_size(world, dag.pkg_ssa_paths[mk]) } else { 0L }
+        let sz_syms = if emit_syms { fs_size(world, cache_dir + "/ssa/" + pkey + ".syms") } else { 0L }
+        record_keys.push(pkey)
+        record_sizes.push(
+          (if sz_m > 0L { sz_m } else { 0L }) +
+          (if sz_sig > 0L { sz_sig } else { 0L }) +
+          (if sz_stub > 0L { sz_stub } else { 0L }) +
+          (if sz_ssa > 0L { sz_ssa } else { 0L }) +
+          (if sz_syms > 0L { sz_syms } else { 0L }),
+        )
+        let mut ci = 0
+        while ci < ckeys.length() {
+          let ck = ckeys[ci]
+          if !seen_chunk.contains(ck) {
+            seen_chunk.set(ck, true)
+            let csz = fs_size(world, cache_dir + "/obj/" + ck + ".o")
+            record_keys.push(ck)
+            record_sizes.push(if csz > 0L { csz } else { 0L })
+          }
+          ci = ci + 1
+        }
+      } else {
+        let sz = fs_size(world, dag.pkg_obj_paths[mk])
+        record_keys.push(pkey)
+        record_sizes.push(if sz > 0L { sz } else { 0L })
+      }
       mi = mi + 1
     }
     drv_cas_record_batch_and_evict_pinned(
       world,
       cache_dir,
-      miss_keys,
-      miss_sizes,
+      record_keys,
+      record_sizes,
       pin,
     )
   }
@@ -21252,6 +22046,7 @@ fn drv_build_targets_with_pin(
           no_inline_rc,
           emit_syms,
           diag=diag,
+          allow_split=emit_obj_path == "",
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -23426,8 +24221,14 @@ fn drv_collect_test_job_deps(
   while u < td.length() {
     let tu = td[u]
     let dn = nodes[topo_order[tu]]
-    dep_objs.push(built.obj_paths[tu])
-    dep_obj_keys.push(built.obj_keys[tu])
+    let tu_objs = built.obj_paths[tu]
+    let tu_keys = built.obj_keys[tu]
+    let mut oi = 0
+    while oi < tu_objs.length() {
+      dep_objs.push(tu_objs[oi])
+      dep_obj_keys.push(if oi < tu_keys.length() { tu_keys[oi] } else { "" })
+      oi = oi + 1
+    }
     let dcstubs = pkg_cstub_objs[tu]
     let dcstub_keys = pkg_cstub_keys[tu]
     let mut ci = 0
@@ -25675,8 +26476,8 @@ fn drv_check_prod_without_dev(
 
 ///|
 struct DrvNeededObjs {
-  obj_paths : Array[String]
-  obj_keys : Array[String]
+  obj_paths : Array[Array[String]]
+  obj_keys : Array[Array[String]]
   stub_paths : Array[String]
   sig_hashes : Map[String, String]
   stub_hashes : Map[String, String]
@@ -25684,7 +26485,7 @@ struct DrvNeededObjs {
 
 ///|
 /// One CAS build over the whole workspace graph: every package with
-/// `need[topo_idx]` gets its object (hit or compiled, all misses compiled in
+/// `need[topo_idx]` gets its object(s) (hit or compiled, all misses compiled in
 /// one parallel batch) and its interface stub, shared by every tested package.
 fn drv_build_needed_objects(
   world : World,
@@ -25699,13 +26500,13 @@ fn drv_build_needed_objects(
   pin : DrvCasPinSession,
 ) -> Result[DrvNeededObjs, String] {
   let n = order.length()
-  let obj_paths : Array[String] = []
-  let obj_keys : Array[String] = []
+  let obj_paths : Array[Array[String]] = []
+  let obj_keys : Array[Array[String]] = []
   let stub_paths : Array[String] = []
   let mut k = 0
   while k < n {
-    obj_paths.push("")
-    obj_keys.push("")
+    obj_paths.push([])
+    obj_keys.push([])
     stub_paths.push("")
     k = k + 1
   }
@@ -25752,12 +26553,16 @@ fn drv_build_needed_objects(
   } else {
     drv_open_temp_ssa_stage(world, cache_dir)
   }
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let chunk_fp = drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, qbe_seh, direct_obj)
   let qbe_overlap_opt : Option[DrvWsQbeOverlap] = if direct_obj {
     Some(DrvWsQbeOverlap::{
       qbe_bin: qbe_bin,
       qbe_macos_ver: qbe_macos_ver,
-      qbe_seh: drv_win_seh(world, qbe_target),
+      qbe_seh: qbe_seh,
       quiet: quiet,
+      allow_split: true,
+      chunk_fp: chunk_fp,
     })
   } else {
     None
@@ -25792,29 +26597,36 @@ fn drv_build_needed_objects(
     }
     Ok(v) => v
   }
-  let miss_ssa_paths : Array[String] = []
-  let miss_obj_paths : Array[String] = []
   let all_miss_ssa_paths : Array[String] = []
-  let all_miss_obj_paths : Array[String] = []
-  let miss_keys : Array[String] = []
+  let miss_pkg_idxs : Array[Int] = []
   k = 0
   while k < n {
     if need[k] {
-      obj_keys[k] = dag.pkg_keys[k]
-      obj_paths[k] = dag.pkg_obj_paths[k]
+      let ckeys = dag.pkg_chunk_keys[k]
+      let olist = dag.pkg_obj_lists[k]
+      if ckeys.length() > 1 && olist.length() == ckeys.length() {
+        obj_keys[k] = ckeys
+        obj_paths[k] = olist
+        let mut cki = 0
+        while cki < ckeys.length() {
+          drv_cas_pin_add(pin, ckeys[cki])
+          cki = cki + 1
+        }
+      } else {
+        obj_keys[k] = [dag.pkg_keys[k]]
+        obj_paths[k] = [dag.pkg_obj_paths[k]]
+      }
       stub_paths[k] = dag.pkg_stub_paths[k]
       if dag.pkg_was_miss[k] {
-        all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-        all_miss_obj_paths.push(dag.pkg_obj_paths[k])
-        miss_keys.push(dag.pkg_keys[k])
-        if !dag.pkg_obj_done[k] {
-          miss_ssa_paths.push(dag.pkg_ssa_paths[k])
-          miss_obj_paths.push(dag.pkg_obj_paths[k])
+        if ckeys.length() <= 1 {
+          all_miss_ssa_paths.push(dag.pkg_ssa_paths[k])
         }
+        miss_pkg_idxs.push(k)
       }
     }
     k = k + 1
   }
+  let _ = drv_cas_pin_flush(world, pin)
   let compile_needed_res = drv_compile_missed(
     world,
     qbe_bin,
@@ -25824,34 +26636,93 @@ fn drv_build_needed_objects(
     qbe_macos_ver,
     cc1as_triple,
     "",
-    miss_ssa_paths,
-    miss_obj_paths,
+    dag.rem_qbe_ssas,
+    dag.rem_qbe_objs,
     jobs,
     quiet,
   )
-  drv_release_sf_locks(dag.sf_locks)
+  let mut ri = 0
+  while ri < dag.rem_qbe_ssas.length() {
+    if dag.rem_qbe_is_chunk[ri] {
+      let _ = fs_remove(world, dag.rem_qbe_ssas[ri])
+    }
+    ri = ri + 1
+  }
   if !keep_native_ssa && all_miss_ssa_paths.length() > 0 {
     drv_remove_files(world, all_miss_ssa_paths, 0)
   }
   drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
+  let mut man_err = ""
   match compile_needed_res {
-    Err(e) => return Err(e)
-    Ok(_) => ()
+    Err(e) => {
+      drv_release_sf_locks(dag.sf_locks)
+      return Err(e)
+    }
+    Ok(_) => {
+      let mut mi = 0
+      while mi < miss_pkg_idxs.length() {
+        let mk = miss_pkg_idxs[mi]
+        if !dag.pkg_obj_done[mk] && dag.pkg_chunk_keys[mk].length() > 1 {
+          match drv_write_unit_manifest(world, cache_dir, dag.pkg_keys[mk], dag.pkg_chunk_keys[mk]) {
+            Err(e) =>
+              if man_err == "" {
+                man_err = e
+              }
+            Ok(_) => ()
+          }
+        }
+        mi = mi + 1
+      }
+      drv_release_sf_locks(dag.sf_locks)
+    }
   }
-  let _ = drv_cas_pin_flush(world, pin)
-  if miss_keys.length() > 0 {
-    let miss_sizes : Array[Int64] = []
+  if man_err != "" {
+    return Err(man_err)
+  }
+  if miss_pkg_idxs.length() > 0 {
+    let record_keys : Array[String] = []
+    let record_sizes : Array[Int64] = []
+    let seen_chunk : Map[String, Bool] = Map::new()
     let mut mi = 0
-    while mi < miss_keys.length() {
-      let sz = fs_size(world, all_miss_obj_paths[mi])
-      miss_sizes.push(if sz > 0L { sz } else { 0L })
+    while mi < miss_pkg_idxs.length() {
+      let mk = miss_pkg_idxs[mi]
+      let pkey = dag.pkg_keys[mk]
+      let ckeys = dag.pkg_chunk_keys[mk]
+      if ckeys.length() > 1 {
+        let sz_m = fs_size(world, drv_unit_manifest_path(cache_dir, pkey))
+        let sz_sig = fs_size(world, dag.pkg_sig_paths[mk])
+        let sz_stub = fs_size(world, dag.pkg_stub_paths[mk])
+        let sz_ssa = if keep_native_ssa { fs_size(world, dag.pkg_ssa_paths[mk]) } else { 0L }
+        record_keys.push(pkey)
+        record_sizes.push(
+          (if sz_m > 0L { sz_m } else { 0L }) +
+          (if sz_sig > 0L { sz_sig } else { 0L }) +
+          (if sz_stub > 0L { sz_stub } else { 0L }) +
+          (if sz_ssa > 0L { sz_ssa } else { 0L }),
+        )
+        let mut ci = 0
+        while ci < ckeys.length() {
+          let ck = ckeys[ci]
+          if !seen_chunk.contains(ck) {
+            seen_chunk.set(ck, true)
+            let csz = fs_size(world, cache_dir + "/obj/" + ck + ".o")
+            record_keys.push(ck)
+            record_sizes.push(if csz > 0L { csz } else { 0L })
+          }
+          ci = ci + 1
+        }
+      } else {
+        let sz = fs_size(world, dag.pkg_obj_paths[mk])
+        record_keys.push(pkey)
+        record_sizes.push(if sz > 0L { sz } else { 0L })
+      }
       mi = mi + 1
     }
     drv_cas_record_batch_and_evict_pinned(
       world,
       cache_dir,
-      miss_keys,
-      miss_sizes,
+      record_keys,
+      record_sizes,
       pin,
     )
   }
