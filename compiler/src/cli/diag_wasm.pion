@@ -227,6 +227,7 @@ fn diag_wasm_instructions(
   calls : Array[Int],
   references : Array[Int],
   end_on_outer_block : Bool,
+  uses_data_idx~ : Option[Array[Bool]] = None,
 ) -> Unit {
   // Stack entries track block kind: 0 = non-if, 1 = if (else allowed), 2 = if after else.
   let block_kinds : Array[Int] = [0]
@@ -295,6 +296,9 @@ fn diag_wasm_instructions(
     } else if op == 252 {
       let sub = diag_wasm_u32(r)
       if sub == 8 {
+        if uses_data_idx is Some(flag) {
+          flag[0] = true
+        }
         let _ = diag_wasm_u32(r)
         diag_wasm_zero_byte(r, "invalid Wasm memory.init immediate")
       } else if sub == 10 {
@@ -306,6 +310,11 @@ fn diag_wasm_instructions(
         let _ = diag_wasm_u32(r)
         let _ = diag_wasm_u32(r)
       } else if sub == 9 || sub == 13 || (sub >= 15 && sub <= 17) {
+        if sub == 9 {
+          if uses_data_idx is Some(flag) {
+            flag[0] = true
+          }
+        }
         let _ = diag_wasm_u32(r)
       } else if sub < 0 || sub > 7 {
         diag_wasm_fail(r, "unsupported Wasm 0xfc instruction")
@@ -347,6 +356,8 @@ struct DiagWasm {
   fallback_names : Map[Int, String]
   import_keys : Map[Int, String]
   export_keys : Map[Int, String]
+  export_aliases : Map[Int, Array[String]]
+  mut uses_data_idx : Bool
   calls : Array[Array[Int]]
   entries : Array[Int]
   references : Array[Int]
@@ -466,11 +477,39 @@ fn diag_wasm_read_entries(r : DiagWasmReader, wasm : DiagWasm, id : Int) -> Unit
     let target = diag_wasm_u32(r)
     if kind == 0 {
       wasm.entries.push(target)
-      if !wasm.fallback_names.contains(target) {
-        wasm.fallback_names.set(target, name)
+      match wasm.export_aliases.get(target) {
+        Some(list) => {
+          let mut seen = false
+          let mut ai = 0
+          while ai < list.length() {
+            if list[ai] == name {
+              seen = true
+              break
+            }
+            ai = ai + 1
+          }
+          if !seen {
+            list.push(name)
+          }
+        }
+        None => wasm.export_aliases.set(target, [name])
       }
-      if !wasm.import_keys.contains(target) && !wasm.export_keys.contains(target) {
-        wasm.export_keys.set(target, "export:" + name)
+      if !wasm.import_keys.contains(target) {
+        match wasm.fallback_names.get(target) {
+          Some(prev) =>
+          if name < prev {
+            wasm.fallback_names.set(target, name)
+          }
+          None => wasm.fallback_names.set(target, name)
+        }
+        let ek = "export:" + name
+        match wasm.export_keys.get(target) {
+          Some(prev) =>
+          if ek < prev {
+            wasm.export_keys.set(target, ek)
+          }
+          None => wasm.export_keys.set(target, ek)
+        }
       }
     }
     i = i + 1
@@ -636,7 +675,11 @@ fn diag_wasm_read_code(r : DiagWasmReader, wasm : DiagWasm, expected : Int) -> U
       j = j + 1
     }
     let calls : Array[Int] = []
-    diag_wasm_instructions(br, calls, wasm.references, false)
+    let data_flag : Array[Bool] = [false]
+    diag_wasm_instructions(br, calls, wasm.references, false, uses_data_idx=Some(data_flag))
+    if data_flag[0] {
+      wasm.uses_data_idx = true
+    }
     if j != groups || br.error != "" {
       diag_wasm_fail(r, if br.error == "" { "truncated Wasm locals" } else { br.error })
       return
@@ -666,6 +709,7 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
   let wasm = DiagWasm::{
     total_bytes: bytes.length(), sections: Array::make(16, 0), sizes: [],
     names: Map([]), fallback_names: Map([]), import_keys: Map([]), export_keys: Map([]),
+    export_aliases: Map([]), uses_data_idx: false,
     calls: [], entries: [], references: [],
   }
   wasm.sections[15] = 8
@@ -777,6 +821,9 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
   }
   if expected > 0 && !code_seen {
     return Err("missing Wasm code section")
+  }
+  if wasm.uses_data_idx && !has_data_count {
+    return Err("missing Wasm datacount section")
   }
   if has_data_count && (!data_seen && expected_data != 0 || data_seen && actual_data != expected_data) {
     return Err("Wasm datacount and data section counts differ")
@@ -1194,7 +1241,29 @@ fn diag_wasm_report(wasm : DiagWasm, old : Option[DiagWasm], cut : String) -> Re
     if graph.retained[i] > 0 {
       diag_wasm_rank(top_retained, graph.retained, i, 15)
     }
-    if cut != "" && (if numeric_cut { cut == "#" + i.to_string() } else { cut == diag_wasm_label(wasm, i) }) {
+    let mut matches_cut = false
+    if cut != "" {
+      if numeric_cut {
+        matches_cut = cut == "#" + i.to_string()
+      } else if cut == diag_wasm_label(wasm, i) {
+        matches_cut = true
+      } else {
+        match wasm.export_aliases.get(i) {
+          Some(aliases) => {
+            let mut ai = 0
+            while ai < aliases.length() {
+              if aliases[ai] == cut {
+                matches_cut = true
+                break
+              }
+              ai = ai + 1
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    if matches_cut {
       ambiguous = chosen >= 0
       chosen = i
     }

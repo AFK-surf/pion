@@ -127,6 +127,27 @@ with tempfile.TemporaryDirectory() as tmp:
     imp_diff = run(file, "--diff", old)["diff"]
     assert imp_diff["added"] == 1 and imp_diff["removed"] == 1, imp_diff
 
+    # Dual exports of the same function in opposite orders must diff as 0 changes.
+    def dual_export_fixture(first, second):
+        body = b"\x00\x0b"
+        return (
+            b"\x00asm\x01\x00\x00\x00"
+            + section(1, b"\x01\x60\x00\x00")
+            + section(3, b"\x01\x00")
+            + section(7, vector([text(first) + b"\x00\x00", text(second) + b"\x00\x00"]))
+            + section(10, vector([leb(len(body)) + body]))
+        )
+
+    file.write_bytes(dual_export_fixture("a", "b"))
+    old.write_bytes(dual_export_fixture("b", "a"))
+    exp_diff = run(file, "--diff", old)["diff"]
+    assert exp_diff["added"] == 0 and exp_diff["removed"] == 0 and exp_diff["top_changes"] == [], exp_diff
+    # Both export aliases must resolve under `--what-if-cut` regardless of export order.
+    assert run(file, "--what-if-cut", "a")["what_if_cut"]["saved_code_bytes"] == 3
+    assert run(file, "--what-if-cut", "b")["what_if_cut"]["saved_code_bytes"] == 3
+    assert run(old, "--what-if-cut", "a")["what_if_cut"]["saved_code_bytes"] == 3
+    assert run(old, "--what-if-cut", "b")["what_if_cut"]["saved_code_bytes"] == 3
+
     # Strict Wasm 2.0 decoder rejections:
     # 1. Invalid signed LEB128 unused upper bits in 5-byte i32.const.
     bad_sleb_body = b"\x00\x41\x80\x80\x80\x80\x10\x1a\x0b"
@@ -225,5 +246,27 @@ with tempfile.TemporaryDirectory() as tmp:
         + section(10, vector([leb(len(bad_bt_body)) + bad_bt_body]))
     )
     assert not run(file, success=False)["ok"]
+
+    # 9. `data.drop 0` requires a datacount section (Wasm 2.0 binary module syntax).
+    data_drop_body = b"\x00\xfc\x09\x00\x0b"
+    data_drop_no_dc = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(data_drop_body)) + data_drop_body]))
+        + section(11, b"\x01\x01\x00")
+    )
+    file.write_bytes(data_drop_no_dc)
+    assert not run(file, success=False)["ok"]
+    data_drop_with_dc = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(12, b"\x01")
+        + section(10, vector([leb(len(data_drop_body)) + data_drop_body]))
+        + section(11, b"\x01\x01\x00")
+    )
+    file.write_bytes(data_drop_with_dc)
+    assert run(file)["ok"] is True
 
 print("diag wasm-size: sections, exact cut, cycles, multiple roots, diff, all 8 element forms, malformed input, strict Wasm 2.0 and 25 graph oracles PASS")

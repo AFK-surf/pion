@@ -159,10 +159,12 @@ with tempfile.TemporaryDirectory() as temp:
     assert broken_col.returncode != 0
     assert broken_main.read_bytes() == broken_text, "failed build overwrote member source file!"
 
-    # `--emit-web-rt` failure after Wasm emit must be reflected as `ok: false` in the report.
+    # `--emit-web-rt` failure after Wasm emit must be reflected as `ok: false` in the report,
+    # and pointing `--diag-compile` at the `PION_WASM_WEB_RT` source file must NEVER overwrite it.
     web_rt_fail_diag = root / "web_rt_fail.json"
     bad_web_rt = root / "bad_web_rt.mjs"
-    bad_web_rt.write_text("// invalid web rt abi\n")
+    bad_web_rt_bytes = b"// invalid web rt abi\n"
+    bad_web_rt.write_bytes(bad_web_rt_bytes)
     web_rt_env = dict(env, PION_WASM_WEB_RT=str(bad_web_rt))
     web_rt_fail = subprocess.run(
         [
@@ -184,6 +186,25 @@ with tempfile.TemporaryDirectory() as temp:
     web_rt_doc = json.loads(web_rt_fail_diag.read_text(encoding="utf-8"))
     assert web_rt_doc["ok"] is False, web_rt_doc
 
+    web_rt_src_col = subprocess.run(
+        [
+            pionc,
+            "build",
+            "--target",
+            "wasm32",
+            "--emit-web-rt",
+            str(root / "out_web_rt2.mjs"),
+            f"--diag-compile={bad_web_rt}",
+            "-o",
+            root / "web_rt_fail2.wasm",
+            src,
+        ],
+        env=web_rt_env,
+        check=False,
+    )
+    assert web_rt_src_col.returncode != 0
+    assert bad_web_rt.read_bytes() == bad_web_rt_bytes, "overwrote PION_WASM_WEB_RT source file!"
+
     # Case-sensitivity: distinct `Program` vs `program` must succeed on case-sensitive Linux.
     if sys.platform.startswith("linux"):
         case_dir = root / "case_dir"
@@ -200,7 +221,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert json.loads(case_diag.read_text(encoding="utf-8"))["ok"] is True
 
     # Virtual workspace member build: outer workspace pion.toml/pion.lock, external path dep,
-    # and native c_sources must all be protected (exit != 0, never overwritten).
+    # native c_sources, project C headers, and [link].objects must all be protected.
     vws = root / "vws"
     (vws / "app" / "src").mkdir(parents=True)
     ext_dep = root / "ext_dep"
@@ -217,44 +238,77 @@ with tempfile.TemporaryDirectory() as temp:
     ext_lib = ext_dep / "src" / "lib.pion"
     ext_lib_bytes = b"pub fn ext_val() -> Int { 7 }\n"
     ext_lib.write_bytes(ext_lib_bytes)
+    app_h = vws / "app" / "native_helper.h"
+    app_h_bytes = b"#define PION_DIAG_HELPER_VAL 7\n"
+    app_h.write_bytes(app_h_bytes)
     app_c = vws / "app" / "native_helper.c"
-    app_c_bytes = b"int pion_diag_c_stub(void) { return 7; }\n"
+    app_c_bytes = b'#include "native_helper.h"\nint pion_diag_c_stub(void) { return PION_DIAG_HELPER_VAL; }\n'
     app_c.write_bytes(app_c_bytes)
+    link_obj = vws / "app" / "extra_link.a"
+    link_obj_bytes = (root / "libws.a").read_bytes()
+    link_obj.write_bytes(link_obj_bytes)
     (vws / "app" / "pion.toml").write_text(
         '[package]\nname = "app"\nversion = "0.1.0"\n'
         '[dependencies]\next_dep = { path = "../../ext_dep" }\n'
-        '[link]\nc_sources = ["native_helper.c"]\n',
+        '[link]\nc_sources = ["native_helper.c"]\nobjects = ["extra_link.a"]\n',
         encoding="utf-8",
     )
     (vws / "app" / "src" / "main.pion").write_text(
-        "use ext_dep.{ext_val}\npub fn main(w : World) -> Int { ext_val() - 7 }\n",
+        'import "ext_dep"\npub fn main(w : World) -> Int { ext_dep::ext_val() - 7 }\n',
         encoding="utf-8",
     )
     ext_out = root / ("vws_out" + (".exe" if sys.platform == "win32" else ""))
+    vws_ok_diag = root / "vws_ok.json"
+    vws_ok = subprocess.run(
+        [pionc, "build", "--package", "app", f"--diag-compile={vws_ok_diag}", "-o", ext_out, vws],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert vws_ok.returncode == 0, vws_ok
+    assert json.loads(vws_ok_diag.read_text(encoding="utf-8"))["ok"] is True
+
     for protected_file, orig_bytes in [
         (vws_toml, vws_toml_bytes),
         (vws_lock, vws_lock_bytes),
         (ext_toml, ext_toml_bytes),
         (ext_lib, ext_lib_bytes),
         (app_c, app_c_bytes),
+        (app_h, app_h_bytes),
+        (link_obj, link_obj_bytes),
     ]:
         res = subprocess.run(
             [pionc, "build", "--package", "app", f"--diag-compile={protected_file}", "-o", ext_out, vws],
             env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
             check=False,
         )
         assert res.returncode != 0, f"expected conflict error for {protected_file}"
+        assert "overlaps" in res.stderr, f"expected overlap error for {protected_file}, got {res.stderr!r}"
         assert protected_file.read_bytes() == orig_bytes, f"overwrote {protected_file}!"
 
-    # External path dep failure (broken pion.toml): must still protect external pion.toml!
+    # External path dep failure (broken pion.toml): must still protect external pion.toml
+    # AND preserve any unknown pre-existing file on an incomplete build!
     broken_ext_bytes = b"[package\nbroken toml\n"
     ext_toml.write_bytes(broken_ext_bytes)
-    fail_ext = subprocess.run(
-        [pionc, "build", "--package", "app", f"--diag-compile={ext_toml}", "-o", ext_out, vws],
-        env=env,
-        check=False,
-    )
-    assert fail_ext.returncode != 0
-    assert ext_toml.read_bytes() == broken_ext_bytes, "overwrote broken external dep pion.toml!"
+    unknown_existing = root / "keep_me.txt"
+    unknown_bytes = b"important unrelated user data\n"
+    unknown_existing.write_bytes(unknown_bytes)
+    for guard_file, orig_bytes in [(ext_toml, broken_ext_bytes), (unknown_existing, unknown_bytes)]:
+        fail_ext = subprocess.run(
+            [pionc, "build", "--package", "app", f"--diag-compile={guard_file}", "-o", ext_out, vws],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert fail_ext.returncode != 0
+        assert "overlaps" in fail_ext.stderr, fail_ext.stderr
+        assert guard_file.read_bytes() == orig_bytes, f"overwrote {guard_file} on incomplete build!"
 
 print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, virtual-ws/ext-dep/c-stub guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")

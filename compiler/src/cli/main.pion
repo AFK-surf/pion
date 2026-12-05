@@ -6181,6 +6181,7 @@ fn drv_load_pkg_dir_sources_for(
   target_rules : Map[String, Array[String]],
   active_target : String,
   capture_snaps : Bool,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[DrvSrcPair, String] {
   let paths : Array[String] = []
   let sources : Array[String] = []
@@ -6196,6 +6197,7 @@ fn drv_load_pkg_dir_sources_for(
     if drv_is_source_file(name) &&
       manifest_target_file_active(target_rules, name, active_target) {
       let fpath = drv_join_path(pkg_dir, name)
+      drv_diag_protect_path(world, diag, fpath)
       match fs_read(world, fpath) {
         Err(msg) => return Err("failed to read " + fpath + ": " + msg)
         Ok(content) => {
@@ -6219,6 +6221,7 @@ fn drv_load_pkg_dir_sources_for(
       if drv_is_source_file(name) &&
         manifest_target_file_active(target_rules, "src/" + name, active_target) {
         let fpath = drv_join_path(src_dir, name)
+        drv_diag_protect_path(world, diag, fpath)
         match fs_read(world, fpath) {
           Err(msg) => return Err("failed to read " + fpath + ": " + msg)
           Ok(content) => {
@@ -6655,6 +6658,11 @@ fn drv_diag_protect_link_spec(
   i = 0
   while i < spec.rc_sources.length() {
     drv_diag_protect_path(world, diag, drv_resolve_pkg_path(pkg_dir, spec.rc_sources[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < spec.objects.length() {
+    drv_diag_protect_path(world, diag, drv_resolve_pkg_path(pkg_dir, spec.objects[i]))
     i = i + 1
   }
 }
@@ -8189,6 +8197,7 @@ fn drv_load_workspace_dfs(
     mf.target_rules,
     ctx.active_target,
     capture_snaps,
+    diag=ctx.diag,
   ) {
     Err(e) => return Err(e)
     Ok(v) => v
@@ -11012,12 +11021,14 @@ fn drv_cstub_try_hit(
   trace_cas : Bool,
   file_hash_memo : Map[String, String],
   absent_memo : Map[String, Bool],
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Option[String] {
   let dep_manifest_path = cache_dir + "/obj/cstub_dep_" + base_key + ".deps"
   let (hdrs, sys_dirs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
     Some(v) => v
     None => return None
   }
+  drv_diag_protect_paths(world, diag, hdrs)
   let mut sdi = 0
   while sdi < sys_dirs.length() {
     let sd = sys_dirs[sdi]
@@ -11105,6 +11116,7 @@ fn drv_cstub_parse_and_hash_deps(
   search_dirs : Array[String],
   hash_sys_hdrs : Bool,
   sys_drive : String,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[(Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
@@ -11193,6 +11205,7 @@ fn drv_cstub_parse_and_hash_deps(
   }
   // 1. Hash all tracked headers + skipped immutable SDK dirs uncached FIRST.
   drv_sort_strings(hdrs)
+  drv_diag_protect_paths(world, diag, hdrs)
   drv_sort_strings(sys_dirs)
   let hdrs_fp = match drv_cstub_hash_dep_headers_uncached(world, hdrs, sys_dirs) {
     Some(v) => v
@@ -11281,6 +11294,7 @@ fn drv_cstub_publish_one(
   out_new_keys : Array[String],
   out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[(String, String, Bool), String] {
   match drv_lstat_regular_size(world, obj_tmp) {
     Some(_) => ()
@@ -11320,6 +11334,7 @@ fn drv_cstub_publish_one(
       search_dirs,
       hash_sys_hdrs,
       sys_drive,
+      diag=diag,
     )
   {
     Ok(v) => v
@@ -11502,6 +11517,7 @@ fn drv_compile_ws_c_sources(
   out_new_keys : Array[String],
   out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
+  diag~ : Option[DrvCompileDiag] = None,
 ) -> Result[(Bool, Bool), String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
@@ -11665,7 +11681,7 @@ fn drv_compile_ws_c_sources(
         src_hash,
       )
       let mut hit_final_key = ""
-      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo) {
+      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, diag=diag) {
         Some(fk) => {
           let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
           if drv_cas_pin_and_verify(
@@ -11937,6 +11953,7 @@ fn drv_compile_ws_c_sources(
         out_new_keys,
         out_new_sizes,
         pin,
+        diag=diag,
       )
       {
         Err(e) => {
@@ -18779,6 +18796,7 @@ fn drv_build_nodes_objects_entry(
       cstub_new_keys,
       cstub_new_sizes,
       pin,
+      diag=diag,
     ) {
       Err(e) => return Err(e)
       Ok((has_cxx, kept_local_any)) => {
@@ -38699,6 +38717,9 @@ fn drv_main_dispatch(world : World) -> Int {
           }
         }
         if emit_web_rt {
+          if diag is Some(_) {
+            drv_diag_protect_path(world, diag, drv_resolve_wasm_web_rt(world))
+          }
           match drv_emit_web_rt_file(world, web_rt_dst) {
             Ok(_) => {
               if diag is Some(_) {
@@ -38711,6 +38732,9 @@ fn drv_main_dispatch(world : World) -> Int {
             }
           }
         }
+        if diag is Some(d) {
+          d.discovery_complete = true
+        }
       }
       Err(msg) => {
         final_ok = false
@@ -38718,15 +38742,10 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
     match diag {
-      Some(d) => {
-        let report = drv_diag_compile_report(world, d, build_resolve_target, final_ok)
-        if drv_diag_is_protected(world, d, diag_path) {
-          io_eprintln(world, "error: compile diagnostics path overlaps a build input or artifact")
+      Some(d) =>
+        if drv_diag_publish_report(world, d, diag_path, build_resolve_target, final_ok) != 0 {
           return 1
-        } else if !drv_write_text_atomic(world, diag_path, report) {
-          io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
         }
-      }
       None => ()
     }
     if final_ok {

@@ -10,7 +10,11 @@ struct DrvCompileDiag {
   mut cas_scope : String
   mut racy_stat_reads : Int
   prior_sources : Map[String, String]
-  protected_paths : Map[String, Bool]
+  protected_exact : Map[String, Bool]
+  protected_inodes : Map[String, Bool]
+  protected_folded : Map[String, Bool]
+  protected_pending : Map[String, Bool]
+  mut discovery_complete : Bool
 }
 
 ///|
@@ -30,7 +34,8 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
   Some(DrvCompileDiag::{
     started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
     hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
-    protected_paths: Map([]),
+    protected_exact: Map([]), protected_inodes: Map([]), protected_folded: Map([]),
+    protected_pending: Map([]), discovery_complete: false,
   })
 }
 
@@ -85,11 +90,12 @@ fn drv_diag_same_path(world : World, a : String, b : String) -> Bool {
   if a == "" || b == "" {
     return false
   }
-  if drv_diag_path_key(world, a) == drv_diag_path_key(world, b) {
-    return true
-  }
   let ia = drv_diag_inode_key(a)
-  ia != "" && ia == drv_diag_inode_key(b)
+  let ib = drv_diag_inode_key(b)
+  if ia != "" && ib != "" {
+    return ia == ib
+  }
+  drv_diag_path_key(world, a) == drv_diag_path_key(world, b)
 }
 
 ///|
@@ -99,13 +105,19 @@ fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : Strin
   }
   match diag {
     Some(d) => {
-      let k = drv_diag_path_key(world, p)
-      if k != "" {
-        d.protected_paths.set(k, true)
-      }
+      let canon = drv_cstub_canon_path(world, p)
+      let folded = drv_diag_path_key(world, p)
       let ik = drv_diag_inode_key(p)
+      if canon != "" {
+        d.protected_exact.set(canon, true)
+      }
+      if folded != "" {
+        d.protected_folded.set(folded, true)
+      }
       if ik != "" {
-        d.protected_paths.set(ik, true)
+        d.protected_inodes.set(ik, true)
+      } else if folded != "" && !drv_is_regular_file(p) {
+        d.protected_pending.set(folded, true)
       }
     }
     None => ()
@@ -128,12 +140,58 @@ fn drv_diag_protect_paths(world : World, diag : Option[DrvCompileDiag], paths : 
 
 ///|
 fn drv_diag_is_protected(world : World, d : DrvCompileDiag, p : String) -> Bool {
-  let k = drv_diag_path_key(world, p)
-  if k != "" && d.protected_paths.contains(k) {
+  let canon = drv_cstub_canon_path(world, p)
+  if canon != "" && d.protected_exact.contains(canon) {
     return true
   }
+  let folded = drv_diag_path_key(world, p)
   let ik = drv_diag_inode_key(p)
-  ik != "" && d.protected_paths.contains(ik)
+  if ik != "" {
+    if d.protected_inodes.contains(ik) {
+      return true
+    }
+    return folded != "" && d.protected_pending.contains(folded)
+  }
+  folded != "" && d.protected_folded.contains(folded)
+}
+
+///|
+fn drv_diag_looks_like_existing_report(world : World, p : String) -> Bool {
+  match fs_read(world, p) {
+    Ok(txt) =>
+    drv_starts_with(txt, "{\"ok\":") &&
+    drv_find_substr(txt, "\"critical_path\":", 0) >= 0 &&
+    drv_find_substr(txt, "\"cas\":", 0) >= 0
+    Err(_) => false
+  }
+}
+
+///|
+/// Single publish gate for `--diag-compile`: rejects any overlap with protected
+/// inputs/artifacts, and when input discovery did not complete (early failure),
+/// preserves unknown pre-existing regular files that are not prior diag reports.
+/// Returns `0` when published or downgraded to an IO warning, `1` on conflict.
+fn drv_diag_publish_report(
+  world : World,
+  d : DrvCompileDiag,
+  diag_path : String,
+  target : String,
+  final_ok : Bool,
+) -> Int {
+  let report = drv_diag_compile_report(world, d, target, final_ok)
+  if drv_diag_is_protected(world, d, diag_path) {
+    io_eprintln(world, "error: compile diagnostics path overlaps a build input or artifact")
+    return 1
+  }
+  if !d.discovery_complete && drv_is_regular_file(diag_path) &&
+  !drv_diag_looks_like_existing_report(world, diag_path) {
+    io_eprintln(world, "error: compile diagnostics path overlaps an existing file on an incomplete build")
+    return 1
+  }
+  if !drv_write_text_atomic(world, diag_path, report) {
+    io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+  }
+  0
 }
 
 ///|
