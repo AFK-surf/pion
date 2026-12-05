@@ -10,6 +10,7 @@ struct DrvCompileDiag {
   mut cas_scope : String
   mut racy_stat_reads : Int
   prior_sources : Map[String, String]
+  protected_paths : Map[String, Bool]
 }
 
 ///|
@@ -29,7 +30,58 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
   Some(DrvCompileDiag::{
     started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
     hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
+    protected_paths: Map([]),
   })
+}
+
+///|
+fn drv_diag_path_key(world : World, p : String) -> String {
+  if p == "" {
+    return ""
+  }
+  drv_ascii_lower(drv_canon_path_with_ancestor(world, p))
+}
+
+///|
+fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : String) -> Unit {
+  if p == "" {
+    return
+  }
+  match diag {
+    Some(d) => {
+      let k = drv_diag_path_key(world, p)
+      if k != "" {
+        d.protected_paths.set(k, true)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_protect_paths(world : World, diag : Option[DrvCompileDiag], paths : Array[String]) -> Unit {
+  match diag {
+    Some(d) => {
+      let mut i = 0
+      while i < paths.length() {
+        let p = paths[i]
+        if p != "" {
+          let k = drv_diag_path_key(world, p)
+          if k != "" {
+            d.protected_paths.set(k, true)
+          }
+        }
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_is_protected(world : World, d : DrvCompileDiag, p : String) -> Bool {
+  let k = drv_diag_path_key(world, p)
+  k != "" && d.protected_paths.contains(k)
 }
 
 ///|
@@ -139,8 +191,8 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
   for unit in d.units {
     match tail {
       Some(prior) =>
-        if unit.completed > prior.completed ||
-          (unit.completed == prior.completed && unit.name < prior.name) { tail = Some(unit) }
+      if unit.completed > prior.completed ||
+      (unit.completed == prior.completed && unit.name < prior.name) { tail = Some(unit) }
       None => tail = Some(unit)
     }
   }
@@ -159,14 +211,14 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     let value = match d.phases.get(phase) {
       Some(t) => Some(t)
       None =>
-        match tail {
-          Some(unit) =>
-            if phase == "emit" { Some(unit.emit) }
-            else if phase == "inline_rc" { Some(unit.rc) }
-            else if phase == "qbe" { Some(unit.qbe) }
-            else { None }
-          None => None
-        }
+      match tail {
+        Some(unit) =>
+        if phase == "emit" { Some(unit.emit) }
+        else if phase == "inline_rc" { Some(unit.rc) }
+        else if phase == "qbe" { Some(unit.qbe) }
+        else { None }
+        None => None
+      }
     }
     out.write_string("\n    " + json_quote(phase) + ":")
     match value {
@@ -214,10 +266,11 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
 
 ///|
 fn drv_diag_unit_wire(mi : Int, emit_ms : Int64, rc_ms : Int64, qbe_started : Int64) -> String {
-  let completed = drv_diag_clock(true)
-  let qbe_ms = drv_diag_elapsed(qbe_started, completed)
+  let completed_us = clock_monotonic_us()
+  let completed_ms = completed_us / 1000L
+  let qbe_ms = drv_diag_elapsed(qbe_started, completed_ms)
   "diag\t" + mi.to_string() + "\t" + emit_ms.to_string() + "\t" + rc_ms.to_string() +
-    "\t" + qbe_ms.to_string() + "\t" + completed.to_string()
+  "\t" + qbe_ms.to_string() + "\t" + completed_us.to_string()
 }
 
 ///|
@@ -227,12 +280,12 @@ fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : A
   }
   match parts[1].to_int() {
     Some(mi) =>
-      if mi >= 0 && mi < misses.length() {
-        d.units.push(DrvCompileUnitDiag::{
-          name: paths[misses[mi]], emit: drv_diag_number(parts[2]), rc: drv_diag_number(parts[3]),
-          qbe: drv_diag_number(parts[4]), completed: drv_diag_number(parts[5]),
-        })
-      }
+    if mi >= 0 && mi < misses.length() {
+      d.units.push(DrvCompileUnitDiag::{
+        name: paths[misses[mi]], emit: drv_diag_number(parts[2]), rc: drv_diag_number(parts[3]),
+        qbe: drv_diag_number(parts[4]), completed: drv_diag_number(parts[5]),
+      })
+    }
     None => ()
   }
 }
@@ -242,7 +295,6 @@ fn drv_diag_clock(enabled : Bool) -> Int64 {
   if enabled { clock_monotonic_us() / 1000L } else { 0L }
 }
 
-
 ///|
 fn drv_diag_number(text : String) -> Int64 {
   match text.to_int64() {
@@ -250,7 +302,6 @@ fn drv_diag_number(text : String) -> Int64 {
     None => 0L
   }
 }
-
 
 ///| Reconstruct an older unit action key only from verified source/signature
 ///| sidecars for the same ordered path list, target and compiler fingerprint.
@@ -281,11 +332,11 @@ fn drv_diag_prior_signature(
   let prior_key = drv_fsum_key(compiler_fp, pkg, sig_hashes)
   match fs_read(world, drv_fsum_path(cache_dir, prior_key)) {
     Ok(text) =>
-      match drv_fsum_decode(text) {
-        Some(prior) =>
-          if entry_tag == "" { prior.sigs_hash } else { sha256_hex(prior.sigs_hash + entry_tag) }
-        None => ""
-      }
+    match drv_fsum_decode(text) {
+      Some(prior) =>
+      if entry_tag == "" { prior.sigs_hash } else { sha256_hex(prior.sigs_hash + entry_tag) }
+      None => ""
+    }
     Err(_) => ""
   }
 }

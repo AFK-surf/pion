@@ -1365,6 +1365,8 @@ WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 
 python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$(cygpath -w "$PIONC")"
+python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$(cygpath -w "$PIONC")"
+python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$(cygpath -w "$PIONC")"
 
 verify_bench() {
   name="$1"

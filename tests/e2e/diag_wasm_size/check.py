@@ -110,4 +110,71 @@ with tempfile.TemporaryDirectory() as tmp:
 
     file.write_bytes(raw[:-1])
     assert not run(file, success=False)["ok"]
-print("diag wasm-size: sections, exact cut, cycles, multiple roots, diff, malformed input and 25 graph oracles PASS")
+
+    # Function named `#helper` must resolve by name, while `#0` resolves by index.
+    hash_named, hash_weights = fixture([[]], [0], names=["#helper"])
+    file.write_bytes(hash_named)
+    assert run(file, "--what-if-cut", "#helper")["what_if_cut"]["saved_code_bytes"] == hash_weights[0]
+    assert run(file, "--what-if-cut", "#0")["what_if_cut"]["saved_code_bytes"] == hash_weights[0]
+
+    # Distinct imports `(a.b, c)` vs `(a, b.c)` must not collide in `--diff`.
+    def import_fixture(mod, field):
+        imp = section(2, vector([text(mod) + text(field) + b"\x00\x00"]))
+        return b"\x00asm\x01\x00\x00\x00" + section(1, b"\x01\x60\x00\x00") + imp
+
+    file.write_bytes(import_fixture("a.b", "c"))
+    old.write_bytes(import_fixture("a", "b.c"))
+    imp_diff = run(file, "--diff", old)["diff"]
+    assert imp_diff["added"] == 1 and imp_diff["removed"] == 1, imp_diff
+
+    # Strict Wasm 2.0 decoder rejections:
+    # 1. Invalid signed LEB128 unused upper bits in 5-byte i32.const.
+    bad_sleb_body = b"\x00\x41\x80\x80\x80\x80\x10\x1a\x0b"
+    bad_sleb = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(bad_sleb_body)) + bad_sleb_body]))
+    )
+    file.write_bytes(bad_sleb)
+    assert not run(file, success=False)["ok"]
+
+    # 2. Stray `else` outside `if`.
+    bad_else_body = b"\x00\x05\x0b"
+    bad_else = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(bad_else_body)) + bad_else_body]))
+    )
+    file.write_bytes(bad_else)
+    assert not run(file, success=False)["ok"]
+
+    # 3. Non-zero reserved byte on 0xfc memory.fill (sub=11).
+    bad_fc_body = b"\x00\x41\x00\x41\x00\x41\x00\xfc\x0b\x01\x0b"
+    bad_fc = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(bad_fc_body)) + bad_fc_body]))
+    )
+    file.write_bytes(bad_fc)
+    assert not run(file, success=False)["ok"]
+
+    # 4. Reserved SIMD 0xfd opcode (sub=154).
+    bad_fd_body = b"\x00\xfd" + leb(154) + b"\x0b"
+    bad_fd = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(bad_fd_body)) + bad_fd_body]))
+    )
+    file.write_bytes(bad_fd)
+    assert not run(file, success=False)["ok"]
+
+    # 5. Out-of-order standard sections (function before type).
+    bad_order = b"\x00asm\x01\x00\x00\x00" + section(3, b"\x00") + section(1, b"\x00")
+    file.write_bytes(bad_order)
+    assert not run(file, success=False)["ok"]
+
+print("diag wasm-size: sections, exact cut, cycles, multiple roots, diff, malformed input, strict Wasm 2.0 and 25 graph oracles PASS")

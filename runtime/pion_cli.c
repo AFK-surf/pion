@@ -1952,13 +1952,17 @@ char *pion_cli_read_file_with_fp(const char *path, int64_t racy_ms) {
     int use_fp = ok1 && ok2 && fp1[0] == 's' &&
                  pion_cli_stat_same(&st1, &st2) &&
                  (uint64_t)st1.st_size == (uint64_t)total;
-    size_t fp_len = use_fp ? strlen(fp1) : 0u;
+    int is_racy = !use_fp && ok1 && ok2 && fp1[0] == 'r' &&
+                  pion_cli_stat_same(&st1, &st2) &&
+                  (uint64_t)st1.st_size == (uint64_t)total;
+    size_t fp_len = use_fp ? strlen(fp1) : (is_racy ? 2u : 0u);
     char *out = (char *)malloc(fp_len + 1u + total + 1u);
     if (!out) {
         free(body);
         return NULL;
     }
-    if (fp_len > 0) memcpy(out, fp1, fp_len);
+    if (use_fp) memcpy(out, fp1, fp_len);
+    else if (is_racy) memcpy(out, "r:", 2u);
     out[fp_len] = '\n';
     if (total > 0) memcpy(out + fp_len + 1u, body, total);
     out[fp_len + 1u + total] = '\0';
