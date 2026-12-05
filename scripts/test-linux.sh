@@ -19,7 +19,21 @@ if [ "${1:-}" = "--group" ]; then
   mkdir -p "$PION_CACHE_DIR"
   case "$GROUP" in
     mbt_tests)
-      PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback" | grep -q '"ok":true'
+      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
+      if ! printf '%s' "$STRICT_OUT" | grep -q '"ok":true'; then
+        echo "FAIL: PION_STRICT_STUB=1 multi-pkg check failed: $STRICT_OUT" >&2
+        exit 1
+      fi
+      for J in 1 2; do
+        FAIL_CAS="$(mktemp -d "${TMPDIR:-/tmp}/pion_strict_stub_fail.XXXXXX")"
+        FAIL_RC=0
+        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=mbt2pion "$PIONC" check --jobs "$J" --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
+        rm -rf "$FAIL_CAS"
+        if [ "$FAIL_RC" -eq 0 ] || ! printf '%s' "$FAIL_OUT" | grep -q '"ok":false' || ! printf '%s' "$FAIL_OUT" | grep -q '"code":"E_INTERNAL_STUB"'; then
+          echo "FAIL: PION_STRICT_STUB=1 failure injection (--jobs $J) expected E_INTERNAL_STUB (rc=$FAIL_RC): $FAIL_OUT" >&2
+          exit 1
+        fi
+      done
       for TPKG in tools/mbt_compat tools/mbt2pion; do
         STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
@@ -27,18 +41,22 @@ if [ "${1:-}" = "--group" ]; then
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
       done
       # tools/mbt2pion_cli compiles c_sources (csrc/atomic_fs.c), which needs real `as` via ORIG_PATH under GCC.
-      MBT2PION_CLI_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/tools/mbt2pion_cli")"
+      MBT2PION_CLI_JSON="$(PATH="$ORIG_PATH" PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/tools/mbt2pion_cli")"
       echo "pionc_linux test --json tools/mbt2pion_cli -> $MBT2PION_CLI_JSON"
       printf '%s' "$MBT2PION_CLI_JSON" | grep -q '"ok":true'
       printf '%s' "$MBT2PION_CLI_JSON" | grep -q '"failed":0'
       echo "[SUMMARY] mbt_tests (mbt_compat, mbt2pion, mbt2pion_cli): OK"
       ;;
     std_tests)
-      TEST_JSON="$("$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
+      TEST_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
       echo "pionc_linux test --deps --json examples/text_stats -> $TEST_JSON"
       printf '%s' "$TEST_JSON" | grep -q '"failed":0'
       for TPKG in std/json std/http std/net std/regex examples/http_event_server; do
-        STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
+        if [ "$TPKG" = "examples/http_event_server" ]; then
+          STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
+        else
+          STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
+        fi
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
         printf '%s' "$STD_JSON" | grep -q '"ok":true'
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
