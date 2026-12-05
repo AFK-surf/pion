@@ -169,7 +169,7 @@ fn diag_wasm_name(r : DiagWasmReader) -> String {
 ///|
 fn diag_wasm_limits(r : DiagWasmReader) -> Unit {
   let flags = diag_wasm_u32(r)
-  if flags < 0 || flags > 3 {
+  if flags != 0 && flags != 1 && flags != 3 {
     diag_wasm_fail(r, "unsupported Wasm limits")
     return
   }
@@ -180,9 +180,14 @@ fn diag_wasm_limits(r : DiagWasmReader) -> Unit {
 }
 
 ///|
+fn diag_wasm_is_valtype(b : Int) -> Bool {
+  b == 127 || b == 126 || b == 125 || b == 124 || b == 123 || b == 112 || b == 111
+}
+
+///|
 fn diag_wasm_valtype(r : DiagWasmReader) -> Unit {
   let b = diag_wasm_byte(r)
-  if b == 127 || b == 126 || b == 125 || b == 124 || b == 123 || b == 112 || b == 111 {
+  if diag_wasm_is_valtype(b) {
     return
   }
   if b == 99 || b == 100 {
@@ -190,6 +195,30 @@ fn diag_wasm_valtype(r : DiagWasmReader) -> Unit {
     return
   }
   diag_wasm_fail(r, "unsupported Wasm value type")
+}
+
+///|
+fn diag_wasm_blocktype(r : DiagWasmReader) -> Unit {
+  let b = diag_wasm_byte(r)
+  if b == 64 || diag_wasm_is_valtype(b) {
+    return
+  }
+  if b < 0 {
+    return
+  }
+  if (b & 128) == 0 && (b & 64) != 0 {
+    diag_wasm_fail(r, "invalid Wasm blocktype")
+    return
+  }
+  r.pos = r.pos - 1
+  let start = r.pos
+  diag_wasm_sleb(r, 33)
+  if r.error == "" && r.pos > start {
+    let last = r.bytes[r.pos - 1].to_int()
+    if (last & 64) != 0 {
+      diag_wasm_fail(r, "invalid Wasm blocktype")
+    }
+  }
 }
 
 ///|
@@ -204,7 +233,7 @@ fn diag_wasm_instructions(
   while r.pos < r.end && block_kinds.length() > 0 {
     let op = diag_wasm_byte(r)
     if op == 2 || op == 3 || op == 4 {
-      diag_wasm_sleb(r, 33)
+      diag_wasm_blocktype(r)
       block_kinds.push(if op == 4 { 1 } else { 0 })
     } else if op == 5 {
       let top = block_kinds.length() - 1
@@ -468,7 +497,19 @@ fn diag_wasm_read_elements(r : DiagWasmReader, wasm : DiagWasm) -> Unit {
       diag_wasm_instructions(r, [], wasm.references, true)
     }
     if (flags & 3) != 0 {
-      diag_wasm_valtype(r)
+      if (flags & 4) == 0 {
+        let kind = diag_wasm_byte(r)
+        if kind != 0 {
+          diag_wasm_fail(r, "unsupported Wasm element kind")
+          return
+        }
+      } else {
+        let rt = diag_wasm_byte(r)
+        if rt != 112 && rt != 111 {
+          diag_wasm_fail(r, "unsupported Wasm element reftype")
+          return
+        }
+      }
     }
     let n = diag_wasm_u32(r)
     let mut j = 0
@@ -488,6 +529,87 @@ fn diag_wasm_read_elements(r : DiagWasmReader, wasm : DiagWasm) -> Unit {
   if i != count || r.pos != r.end {
     diag_wasm_fail(r, "invalid Wasm element vector")
   }
+}
+
+///|
+fn diag_wasm_read_types(r : DiagWasmReader) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let form = diag_wasm_byte(r)
+    if form != 96 {
+      diag_wasm_fail(r, "unsupported Wasm type form")
+      return
+    }
+    let np = diag_wasm_u32(r)
+    let mut j = 0
+    while j < np && r.pos < r.end {
+      diag_wasm_valtype(r)
+      j = j + 1
+    }
+    if j != np {
+      diag_wasm_fail(r, "truncated Wasm type params")
+      return
+    }
+    let nr = diag_wasm_u32(r)
+    j = 0
+    while j < nr && r.pos < r.end {
+      diag_wasm_valtype(r)
+      j = j + 1
+    }
+    if j != nr {
+      diag_wasm_fail(r, "truncated Wasm type results")
+      return
+    }
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm type vector")
+  }
+}
+
+///|
+fn diag_wasm_read_memories(r : DiagWasmReader) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    diag_wasm_limits(r)
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm memory vector")
+  }
+}
+
+///|
+fn diag_wasm_read_data(r : DiagWasmReader, wasm : DiagWasm) -> Int {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let mode = diag_wasm_u32(r)
+    if mode == 0 {
+      diag_wasm_instructions(r, [], wasm.references, true)
+    } else if mode == 1 {
+      ()
+    } else if mode == 2 {
+      let _ = diag_wasm_u32(r)
+      diag_wasm_instructions(r, [], wasm.references, true)
+    } else {
+      diag_wasm_fail(r, "unsupported Wasm data segment")
+      return 0
+    }
+    let n = diag_wasm_u32(r)
+    if n < 0 || n > r.end - r.pos {
+      diag_wasm_fail(r, "truncated Wasm data segment")
+      return 0
+    }
+    r.pos = r.pos + n
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm data vector")
+  }
+  count
 }
 
 ///|
@@ -549,6 +671,10 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
   wasm.sections[15] = 8
   let mut expected = 0
   let mut code_seen = false
+  let mut has_data_count = false
+  let mut expected_data = 0
+  let mut data_seen = false
+  let mut actual_data = 0
   let mut seen = 0
   let mut last_rank = 0
   while r.pos < r.end {
@@ -578,6 +704,7 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
     wasm.sections[bucket] = wasm.sections[bucket] + sr.end - start
     match id {
       0 => diag_wasm_read_custom(sr, wasm)
+      1 => diag_wasm_read_types(sr)
       2 => diag_wasm_read_imports(sr, wasm)
       3 => {
         expected = diag_wasm_u32(sr)
@@ -610,6 +737,7 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
           diag_wasm_fail(sr, "invalid Wasm table vector")
         }
       }
+      5 => diag_wasm_read_memories(sr)
       6 => {
         let count = diag_wasm_u32(sr)
         let mut i = 0
@@ -629,6 +757,17 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
         code_seen = true
         diag_wasm_read_code(sr, wasm, expected)
       }
+      11 => {
+        data_seen = true
+        actual_data = diag_wasm_read_data(sr, wasm)
+      }
+      12 => {
+        has_data_count = true
+        expected_data = diag_wasm_u32(sr)
+        if sr.pos != sr.end {
+          diag_wasm_fail(sr, "invalid Wasm datacount section")
+        }
+      }
       _ => ()
     }
     if sr.error != "" {
@@ -638,6 +777,9 @@ fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
   }
   if expected > 0 && !code_seen {
     return Err("missing Wasm code section")
+  }
+  if has_data_count && (!data_seen && expected_data != 0 || data_seen && actual_data != expected_data) {
+    return Err("Wasm datacount and data section counts differ")
   }
   let n = wasm.sizes.length()
   for index in wasm.entries {

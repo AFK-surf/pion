@@ -64,7 +64,7 @@ def reachable(edges, roots, cut=-1):
 
 def run(path, *flags, success=True):
     result = subprocess.run([pionc, "diag", "wasm-size", path, *flags, "--json"],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, encoding="utf-8", check=False)
     assert (result.returncode == 0) == success, result
     assert len(result.stdout.splitlines()) <= 50
     return json.loads(result.stdout)
@@ -177,4 +177,53 @@ with tempfile.TemporaryDirectory() as tmp:
     file.write_bytes(bad_order)
     assert not run(file, success=False)["ok"]
 
-print("diag wasm-size: sections, exact cut, cycles, multiple roots, diff, malformed input, strict Wasm 2.0 and 25 graph oracles PASS")
+    # 6. All 8 valid Wasm 2.0 element segment encodings (flags 0..7) referencing function 0.
+    empty_body = b"\x00\x0b"
+    elem_base = (
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(4, b"\x01\x70\x00\x01")
+    )
+    elem_code = section(10, vector([leb(len(empty_body)) + empty_body]))
+    elem_payloads = [
+        b"\x00\x41\x00\x0b\x01\x00",                    # flags 0: active table 0, funcidx
+        b"\x01\x00\x01\x00",                            # flags 1: passive, elemkind=0x00, funcidx
+        b"\x02\x00\x41\x00\x0b\x00\x01\x00",            # flags 2: active explicit table, elemkind=0x00, funcidx
+        b"\x03\x00\x01\x00",                            # flags 3: declarative, elemkind=0x00, funcidx
+        b"\x04\x41\x00\x0b\x01\xd2\x00\x0b",            # flags 4: active table 0, expr
+        b"\x05\x70\x01\xd2\x00\x0b",                    # flags 5: passive, reftype=funcref, expr
+        b"\x06\x00\x41\x00\x0b\x70\x01\xd2\x00\x0b",    # flags 6: active explicit table, reftype=funcref, expr
+        b"\x07\x70\x01\xd2\x00\x0b",                    # flags 7: declarative, reftype=funcref, expr
+    ]
+    expected_code_weight = len(leb(len(empty_body)) + empty_body)
+    for flag_id, ep in enumerate(elem_payloads):
+        file.write_bytes(elem_base + section(9, b"\x01" + ep) + elem_code)
+        res = run(file)
+        rows = {row["index"]: row for row in res["top_retained"]}
+        assert 0 in rows and rows[0]["entry_kind"] == "address_taken", (flag_id, res)
+        assert rows[0]["retained_bytes"] == expected_code_weight, (flag_id, res)
+
+    # 7. Invalid elemkind (0x70 instead of 0x00) for flags 1, and invalid reftype (0x7f) for flags 5.
+    file.write_bytes(elem_base + section(9, b"\x01\x01\x70\x01\x00") + elem_code)
+    assert not run(file, success=False)["ok"]
+    file.write_bytes(elem_base + section(9, b"\x01\x05\x7f\x01\xd2\x00\x0b") + elem_code)
+    assert not run(file, success=False)["ok"]
+
+    # 8. Invalid type form, invalid memory limits, datacount/data mismatch, and invalid negative blocktype.
+    file.write_bytes(b"\x00asm\x01\x00\x00\x00" + section(1, b"\x01\x5f\x00\x00"))
+    assert not run(file, success=False)["ok"]
+    file.write_bytes(b"\x00asm\x01\x00\x00\x00" + section(5, b"\x01\x02\x01"))
+    assert not run(file, success=False)["ok"]
+    file.write_bytes(b"\x00asm\x01\x00\x00\x00" + section(12, b"\x02") + section(11, b"\x01\x01\x00"))
+    assert not run(file, success=False)["ok"]
+    bad_bt_body = b"\x00\x02\x7a\x0b\x0b"
+    file.write_bytes(
+        b"\x00asm\x01\x00\x00\x00"
+        + section(1, b"\x01\x60\x00\x00")
+        + section(3, b"\x01\x00")
+        + section(10, vector([leb(len(bad_bt_body)) + bad_bt_body]))
+    )
+    assert not run(file, success=False)["ok"]
+
+print("diag wasm-size: sections, exact cut, cycles, multiple roots, diff, all 8 element forms, malformed input, strict Wasm 2.0 and 25 graph oracles PASS")

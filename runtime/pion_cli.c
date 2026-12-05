@@ -927,6 +927,42 @@ char *pion_fs_readlink(const char *path) {
     return out;
 }
 
+typedef LPWSTR *(WINAPI *pion_cmd_to_argv_fn)(LPCWSTR, int *);
+static LPWSTR *g_pion_win_wargv = NULL;
+static int g_pion_win_wargc = -1;
+
+static void pion_cli_win_args_init(void) {
+    if (g_pion_win_wargc >= 0) return;
+    HMODULE sh = LoadLibraryA("shell32.dll");
+    if (!sh) return;
+    pion_cmd_to_argv_fn fn = (pion_cmd_to_argv_fn)(void *)GetProcAddress(sh, "CommandLineToArgvW");
+    if (!fn) return;
+    int argc = 0;
+    LPWSTR *wargv = fn(GetCommandLineW(), &argc);
+    if (!wargv || argc <= 0) return;
+    g_pion_win_wargv = wargv;
+    g_pion_win_wargc = argc;
+}
+
+int32_t pion_cli_win_argc(void) {
+    pion_cli_win_args_init();
+    return (int32_t)g_pion_win_wargc;
+}
+
+char *pion_cli_win_argv(int32_t idx) {
+    pion_cli_win_args_init();
+    if (!g_pion_win_wargv || idx < 0 || idx >= g_pion_win_wargc) return NULL;
+    const wchar_t *w = g_pion_win_wargv[idx];
+    if (!w || !w[0]) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t wlen = wcslen(w);
+    if (wlen > (size_t)INT_MAX) return NULL;
+    return pion_cli_wide_to_cstr(w, (DWORD)wlen);
+}
+
 #else /* POSIX */
 
 #ifdef __linux__
@@ -3023,6 +3059,15 @@ char *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir) 
     if (!out) return NULL;
     snprintf(out, 64, "%lld\t%lld", (long long)files, (long long)bytes);
     return out;
+}
+
+int32_t pion_cli_win_argc(void) {
+    return -1;
+}
+
+char *pion_cli_win_argv(int32_t idx) {
+    (void)idx;
+    return NULL;
 }
 
 #endif /* _WIN32 */

@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as temp:
             dest.write_bytes(output.read_bytes())
         if diag is None:
             return dest, None
-        result = diag.read_text()
+        result = diag.read_text(encoding="utf-8")
         assert len(result.splitlines()) <= 40
         document = json.loads(result)
         assert document["ok"] and document["wall_ms"] >= 0
@@ -167,7 +167,80 @@ with tempfile.TemporaryDirectory() as temp:
         check=False,
     )
     assert web_rt_fail.returncode != 0
-    web_rt_doc = json.loads(web_rt_fail_diag.read_text())
+    web_rt_doc = json.loads(web_rt_fail_diag.read_text(encoding="utf-8"))
     assert web_rt_doc["ok"] is False, web_rt_doc
 
-print("diag compile: cold/warm, threaded, ssa/ws scopes, source-collision guard, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")
+    # Case-sensitivity: distinct `Program` vs `program` must succeed on case-sensitive Linux.
+    if sys.platform.startswith("linux"):
+        case_dir = root / "case_dir"
+        case_dir.mkdir()
+        case_bin = case_dir / "Program"
+        case_diag = case_dir / "program"
+        case_res = subprocess.run(
+            [pionc, "build", f"--diag-compile={case_diag}", "-o", case_bin, single],
+            env=env,
+            check=False,
+        )
+        assert case_res.returncode == 0, case_res
+        assert case_bin.exists() and case_diag.exists()
+        assert json.loads(case_diag.read_text(encoding="utf-8"))["ok"] is True
+
+    # Virtual workspace member build: outer workspace pion.toml/pion.lock, external path dep,
+    # and native c_sources must all be protected (exit != 0, never overwritten).
+    vws = root / "vws"
+    (vws / "app" / "src").mkdir(parents=True)
+    ext_dep = root / "ext_dep"
+    (ext_dep / "src").mkdir(parents=True)
+    vws_toml = vws / "pion.toml"
+    vws_toml_bytes = b'[workspace]\nmembers = ["app"]\n'
+    vws_toml.write_bytes(vws_toml_bytes)
+    vws_lock = vws / "pion.lock"
+    vws_lock_bytes = b"version = 1\n"
+    vws_lock.write_bytes(vws_lock_bytes)
+    ext_toml = ext_dep / "pion.toml"
+    ext_toml_bytes = b'[package]\nname = "ext_dep"\nversion = "0.1.0"\n'
+    ext_toml.write_bytes(ext_toml_bytes)
+    ext_lib = ext_dep / "src" / "lib.pion"
+    ext_lib_bytes = b"pub fn ext_val() -> Int { 7 }\n"
+    ext_lib.write_bytes(ext_lib_bytes)
+    app_c = vws / "app" / "native_helper.c"
+    app_c_bytes = b"int pion_diag_c_stub(void) { return 7; }\n"
+    app_c.write_bytes(app_c_bytes)
+    (vws / "app" / "pion.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\n'
+        f'[dependencies]\next_dep = {{ path = "{ext_dep.as_posix()}" }}\n'
+        '[link]\nc_sources = ["native_helper.c"]\n',
+        encoding="utf-8",
+    )
+    (vws / "app" / "src" / "main.pion").write_text(
+        "use ext_dep.{ext_val}\npub fn main(w : World) -> Int { ext_val() - 7 }\n",
+        encoding="utf-8",
+    )
+    ext_out = root / ("vws_out" + (".exe" if sys.platform == "win32" else ""))
+    for protected_file, orig_bytes in [
+        (vws_toml, vws_toml_bytes),
+        (vws_lock, vws_lock_bytes),
+        (ext_toml, ext_toml_bytes),
+        (ext_lib, ext_lib_bytes),
+        (app_c, app_c_bytes),
+    ]:
+        res = subprocess.run(
+            [pionc, "build", "--package", "app", f"--diag-compile={protected_file}", "-o", ext_out, vws],
+            env=env,
+            check=False,
+        )
+        assert res.returncode != 0, f"expected conflict error for {protected_file}"
+        assert protected_file.read_bytes() == orig_bytes, f"overwrote {protected_file}!"
+
+    # External path dep failure (broken pion.toml): must still protect external pion.toml!
+    broken_ext_bytes = b"[package\nbroken toml\n"
+    ext_toml.write_bytes(broken_ext_bytes)
+    fail_ext = subprocess.run(
+        [pionc, "build", "--package", "app", f"--diag-compile={ext_toml}", "-o", ext_out, vws],
+        env=env,
+        check=False,
+    )
+    assert fail_ext.returncode != 0
+    assert ext_toml.read_bytes() == broken_ext_bytes, "overwrote broken external dep pion.toml!"
+
+print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, virtual-ws/ext-dep/c-stub guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")

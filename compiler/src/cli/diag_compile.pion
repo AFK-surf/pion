@@ -35,11 +35,61 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
 }
 
 ///|
+fn drv_diag_case_insensitive_host() -> Bool {
+  if c_cli_is_windows() != 0 {
+    return true
+  }
+  let ptr = c_cli_uname_sm()
+  if !ptr_is_null(ptr) {
+    let s = cstr_to_str(ptr)
+    ptr_free(ptr)
+    return drv_starts_with(s, "Darwin")
+  }
+  false
+}
+
+///|
 fn drv_diag_path_key(world : World, p : String) -> String {
   if p == "" {
     return ""
   }
-  drv_ascii_lower(drv_canon_path_with_ancestor(world, p))
+  let canon = drv_cstub_canon_path(world, p)
+  if drv_diag_case_insensitive_host() {
+    drv_ascii_lower(canon)
+  } else {
+    canon
+  }
+}
+
+///|
+fn drv_diag_inode_key(p : String) -> String {
+  if p == "" || c_cli_is_windows() != 0 {
+    return ""
+  }
+  let ptr = c_cli_stat_fp(drv_cpath(p), 0L)
+  if ptr_is_null(ptr) {
+    return ""
+  }
+  let raw = cstr_to_str(ptr)
+  ptr_free(ptr)
+  let parts = raw.split(":")
+  if parts.length() >= 3 {
+    "ino:" + parts[1] + ":" + parts[2]
+  } else {
+    ""
+  }
+}
+
+///|
+fn drv_diag_same_path(world : World, a : String, b : String) -> Bool {
+  if a == "" || b == "" {
+    return false
+  }
+  if drv_diag_path_key(world, a) == drv_diag_path_key(world, b) {
+    return true
+  }
+  let ia = drv_diag_inode_key(a)
+  ia != "" && ia == drv_diag_inode_key(b)
 }
 
 ///|
@@ -53,6 +103,10 @@ fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : Strin
       if k != "" {
         d.protected_paths.set(k, true)
       }
+      let ik = drv_diag_inode_key(p)
+      if ik != "" {
+        d.protected_paths.set(ik, true)
+      }
     }
     None => ()
   }
@@ -61,16 +115,10 @@ fn drv_diag_protect_path(world : World, diag : Option[DrvCompileDiag], p : Strin
 ///|
 fn drv_diag_protect_paths(world : World, diag : Option[DrvCompileDiag], paths : Array[String]) -> Unit {
   match diag {
-    Some(d) => {
+    Some(_) => {
       let mut i = 0
       while i < paths.length() {
-        let p = paths[i]
-        if p != "" {
-          let k = drv_diag_path_key(world, p)
-          if k != "" {
-            d.protected_paths.set(k, true)
-          }
-        }
+        drv_diag_protect_path(world, diag, paths[i])
         i = i + 1
       }
     }
@@ -81,7 +129,11 @@ fn drv_diag_protect_paths(world : World, diag : Option[DrvCompileDiag], paths : 
 ///|
 fn drv_diag_is_protected(world : World, d : DrvCompileDiag, p : String) -> Bool {
   let k = drv_diag_path_key(world, p)
-  k != "" && d.protected_paths.contains(k)
+  if k != "" && d.protected_paths.contains(k) {
+    return true
+  }
+  let ik = drv_diag_inode_key(p)
+  ik != "" && d.protected_paths.contains(ik)
 }
 
 ///|
