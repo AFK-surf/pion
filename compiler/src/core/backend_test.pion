@@ -13606,6 +13606,78 @@ test "p95_wasm_ol_slot_killed_on_entry" {
 }
 
 ///|
+test "wasm outline: deduplicated jtbl preds & lazy index on rejected short loop" {
+  // Duplicate jtbl targets pointing at loop header must deduplicate predecessor `bi`
+  // while preserving exact slot-killed-on-entry and outlining semantics.
+  let ssa =
+    #|export function w $r(w %c) {
+    #|@entry
+    #|    %s =l alloc8 8
+    #|    jmp @outer
+    #|@outer
+    #|    jnz %c, @pre, @ret
+    #|@pre
+    #|    storew 0, %s
+    #|    jtbl %c, @tail, @h, @h, @h, @h, @h, @h, @h, @h
+    #|@h
+    #|    %a =w loadw %s
+    #|    %b =w mul %a, %c
+    #|    storew %b, %s
+    #|    %v =w mul %b, %b
+    #|    %v2 =w add %v, 1
+    #|    %v3 =w add %v2, 1
+    #|    %v4 =w add %v3, 1
+    #|    jnz %c, @h, @tail
+    #|@tail
+    #|    jmp @outer
+    #|@ret
+    #|    ret %c
+    #|}
+    #|
+  let f = wasm_parse_ssa(ssa).funcs[0]
+  let bidx : Map[String, Int] = Map([])
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    bidx.set(f.blocks[bi].label, bi)
+    bi = bi + 1
+  }
+  let le = wasm_analyze_structured_cfg(f, bidx)
+  let hdr = match bidx.get("@h") { Some(i) => i; None => -1 }
+  assert_true(hdr >= 0 && le[hdr] == hdr, "hdr=" + hdr.to_string())
+  assert_true(wasm_ol_slot_killed_on_entry(f, le, hdr, le[hdr], "%s"), "killed on entry")
+  let extra : Array[WasmFunc] = []
+  let (_, outlined) = wasm_outline_one_func(f, Map([]), Map([]), [0], extra, None)
+  assert_true(outlined && extra.length() == 1, "outlined jtbl loop")
+
+  // Short loop rejected by admissibility must not outline (lazy index never runs).
+  let short_ssa =
+    #|export function w $r_short(w %c) {
+    #|@entry
+    #|    %s =l alloc8 8
+    #|    jmp @outer
+    #|@outer
+    #|    jnz %c, @pre, @ret
+    #|@pre
+    #|    storew 0, %s
+    #|    jtbl %c, @tail, @h
+    #|@h
+    #|    %a =w loadw %s
+    #|    %b =w mul %a, %c
+    #|    storew %b, %s
+    #|    jnz %c, @h, @tail
+    #|@tail
+    #|    jmp @outer
+    #|@ret
+    #|    ret %c
+    #|}
+    #|
+  let fs = wasm_parse_ssa(short_ssa).funcs[0]
+  let extra2 : Array[WasmFunc] = []
+  let (_, outlined2) = wasm_outline_one_func(fs, Map([]), Map([]), [0], extra2, None)
+  assert_true(!outlined2 && extra2.length() == 0, "short loop rejected")
+}
+
+///|
 fn j2_extract_fn(ssa : String, hdr : String) -> String {
   let i = ssa.index_of(hdr)
   if i < 0 {

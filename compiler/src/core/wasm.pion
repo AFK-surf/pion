@@ -15597,28 +15597,72 @@ fn wasm_block_has_small_const_jnz(blk : WasmBlock) -> Bool {
 }
 
 ///|
+/// True when `total[k] > inside[k]`, i.e., `k` occurs at least once outside the loop.
+fn wasm_ol_count_gt(total : Map[String, Int], inside : Map[String, Int], k : String) -> Bool {
+  let t = match total.get(k) {
+    Some(v) => v
+    None => 0
+  }
+  let i = match inside.get(k) {
+    Some(v) => v
+    None => 0
+  }
+  t > i
+}
+
+///|
+fn wasm_ol_push_pred(blk_preds : Array[Array[Int]], tgt : Int, bi : Int) -> Unit {
+  let ps = blk_preds[tgt]
+  let n = ps.length()
+  if n == 0 || ps[n - 1] != bi {
+    ps.push(bi)
+  }
+}
+
+///|
+fn wasm_ol_record_term_preds(
+  inst : WasmInst,
+  block_idx : Map[String, Int],
+  blk_preds : Array[Array[Int]],
+  bi : Int,
+) -> Bool {
+  let op = inst.op
+  if op == "jmp" || op == "jnz" || op == "jtbl" {
+    let mut ai = if op == "jmp" { 0 } else { 1 }
+    while ai < inst.args.length() {
+      match block_idx.get(inst.args[ai]) {
+        Some(tgt) => wasm_ol_push_pred(blk_preds, tgt, bi)
+        None => ()
+      }
+      ai = ai + 1
+    }
+    return true
+  }
+  op == "ret" || op == "hlt"
+}
+
+///|
 /// True when every reachable edge entering loop header `hdr` from outside `[hdr..end]`
 /// comes from a block that stores to promoted slot `slot`, i.e. the value the slot holds when
 /// the loop exits can never reach a later re-entry of the loop. Loads before that store in the
 /// same block are reads outside the loop and already make the slot live-out on their own.
-fn wasm_ol_slot_killed_on_entry(
+fn wasm_ol_slot_killed_on_entry_preds(
   f : WasmFunc,
-  loop_end : Array[Int],
+  blk_preds : Array[Array[Int]],
   hdr : Int,
   end : Int,
   slot : String,
 ) -> Bool {
-  let hdr_lbl = f.blocks[hdr].label
+  let preds = blk_preds[hdr]
   let mut n_pred = 0
-  let mut bi = 0
-  while bi < f.blocks.length() {
-    if (bi >= hdr && bi <= end) || loop_end[bi] == -2 {
-      bi = bi + 1
+  let mut pi = 0
+  while pi < preds.length() {
+    let bi = preds[pi]
+    if bi >= hdr && bi <= end {
+      pi = pi + 1
       continue
     }
     let insts = f.blocks[bi].insts
-    let mut enters = false
-    let mut terminated = false
     let mut stores = false
     let mut ii = 0
     while ii < insts.length() {
@@ -15627,33 +15671,57 @@ fn wasm_ol_slot_killed_on_entry(
       if (op == "storel" || op == "storew" || op == "stores" || op == "stored") &&
       inst.args.length() >= 2 && wasm_trim(inst.args[1]) == slot {
         stores = true
+        break
       }
-      if op == "jmp" || op == "jnz" || op == "jtbl" {
-        terminated = true
-        let mut ai = if op == "jmp" { 0 } else { 1 }
-        while ai < inst.args.length() {
-          if inst.args[ai] == hdr_lbl {
-            enters = true
-          }
-          ai = ai + 1
-        }
-      } else if op == "ret" || op == "hlt" {
+      ii = ii + 1
+    }
+    if !stores {
+      return false
+    }
+    n_pred = n_pred + 1
+    pi = pi + 1
+  }
+  n_pred > 0
+}
+
+///|
+fn wasm_ol_slot_killed_on_entry(
+  f : WasmFunc,
+  loop_end : Array[Int],
+  hdr : Int,
+  end : Int,
+  slot : String,
+) -> Bool {
+  let nb = f.blocks.length()
+  let block_idx : Map[String, Int] = Map([])
+  let blk_preds : Array[Array[Int]] = []
+  let mut bi = 0
+  while bi < nb {
+    block_idx.set(f.blocks[bi].label, bi)
+    blk_preds.push([])
+    bi = bi + 1
+  }
+  bi = 0
+  while bi < nb {
+    if loop_end[bi] == -2 {
+      bi = bi + 1
+      continue
+    }
+    let insts = f.blocks[bi].insts
+    let mut terminated = false
+    let mut ii = 0
+    while ii < insts.length() {
+      if wasm_ol_record_term_preds(insts[ii], block_idx, blk_preds, bi) {
         terminated = true
       }
       ii = ii + 1
     }
-    if !terminated && bi + 1 == hdr {
-      enters = true
-    }
-    if enters {
-      if !stores {
-        return false
-      }
-      n_pred = n_pred + 1
+    if !terminated && bi + 1 < nb {
+      wasm_ol_push_pred(blk_preds, bi + 1, bi)
     }
     bi = bi + 1
   }
-  n_pred > 0
+  wasm_ol_slot_killed_on_entry_preds(f, blk_preds, hdr, end, slot)
 }
 
 ///|
@@ -15932,6 +16000,14 @@ fn wasm_outline_one_func(
       ci = ci + 1
     }
 
+    // Lazily precompute whole-function reachable def/use/slot-read counts and
+    // deduplicated CFG predecessors once on the first admissible candidate loop.
+    let total_ssa_def_cnt : Map[String, Int] = Map([])
+    let total_ssa_use_cnt : Map[String, Int] = Map([])
+    let total_slot_read_cnt : Map[String, Int] = Map([])
+    let blk_preds : Array[Array[Int]] = []
+    let mut fn_index_ready = false
+
     // Evaluate each depth-2 candidate loop
     let ol_hdr_stub : Map[Int, WasmBlock] = Map([])
     let ol_skip_blk : Map[Int, Bool] = Map([])
@@ -16090,35 +16166,104 @@ fn wasm_outline_one_func(
         continue
       }
 
-      // Live-in / live-out analysis
-      let slot_read_in : Map[String, Bool] = Map([])
+      if !fn_index_ready {
+        bi = 0
+        while bi < nb {
+          blk_preds.push([])
+          bi = bi + 1
+        }
+        pi = 0
+        while pi < f.param_names.length() {
+          wasm_inc_sym_count(total_ssa_def_cnt, f.param_names[pi])
+          pi = pi + 1
+        }
+        bi = 0
+        while bi < nb {
+          if loop_end[bi] == -2 {
+            bi = bi + 1
+            continue
+          }
+          let insts = f.blocks[bi].insts
+          let mut terminated = false
+          ii = 0
+          while ii < insts.length() {
+            let inst = insts[ii]
+            let op = inst.op
+            if inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID &&
+            !promoted_alloc_ty.contains(inst.dst) && !non_promoted_allocs.contains(inst.dst) {
+              wasm_inc_sym_count(total_ssa_def_cnt, inst.dst)
+            }
+            if op == "storel" || op == "storew" || op == "stores" || op == "stored" {
+              if inst.args.length() >= 2 {
+                let v_op = wasm_trim(inst.args[0])
+                let a_op = wasm_trim(inst.args[1])
+                if !promoted_alloc_ty.contains(a_op) && a_op.length() > 0 && a_op.code_unit_at(0) == 37 && !non_promoted_allocs.contains(a_op) {
+                  wasm_inc_sym_count(total_ssa_use_cnt, a_op)
+                }
+                if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
+                  wasm_inc_sym_count(total_ssa_use_cnt, v_op)
+                }
+              }
+            } else if op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd" {
+              if inst.args.length() >= 1 {
+                let a_op = wasm_trim(inst.args[0])
+                if promoted_alloc_ty.contains(a_op) {
+                  wasm_inc_sym_count(total_slot_read_cnt, a_op)
+                } else if a_op.length() > 0 && a_op.code_unit_at(0) == 37 && !non_promoted_allocs.contains(a_op) {
+                  wasm_inc_sym_count(total_ssa_use_cnt, a_op)
+                }
+              }
+            } else if op == "phi" {
+              let mut k = 0
+              while k + 1 < inst.args.length() {
+                let v_op = wasm_trim(inst.args[k + 1])
+                if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
+                  wasm_inc_sym_count(total_ssa_use_cnt, v_op)
+                }
+                k = k + 2
+              }
+            } else {
+              if wasm_ol_record_term_preds(inst, block_idx, blk_preds, bi) {
+                terminated = true
+              }
+              let mut ai = 0
+              while ai < inst.args.length() {
+                let v_op = wasm_trim(inst.args[ai])
+                if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
+                  wasm_inc_sym_count(total_ssa_use_cnt, v_op)
+                }
+                ai = ai + 1
+              }
+            }
+            ii = ii + 1
+          }
+          if !terminated && bi + 1 < nb {
+            wasm_ol_push_pred(blk_preds, bi + 1, bi)
+          }
+          bi = bi + 1
+        }
+        fn_index_ready = true
+      }
+
+      // Live-in / live-out analysis (scan only `[hdr..end]` and subtract from whole-function totals)
+      let in_slot_read_cnt : Map[String, Int] = Map([])
       let slot_write_in : Map[String, Bool] = Map([])
-      let slot_read_out : Map[String, Bool] = Map([])
       let touched_slots : Array[String] = []
       let touched_slot_seen : Map[String, Bool] = Map([])
 
-      let ssa_def_in : Map[String, Bool] = Map([])
-      let ssa_use_in : Map[String, Bool] = Map([])
-      let ssa_def_out : Map[String, Bool] = Map([])
-      let ssa_use_out : Map[String, Bool] = Map([])
+      let in_ssa_def_cnt : Map[String, Int] = Map([])
+      let in_ssa_use_cnt : Map[String, Int] = Map([])
       let ssa_in_order : Array[String] = []
       let ssa_in_seen : Map[String, Bool] = Map([])
       let ssa_def_in_order : Array[String] = []
       let ssa_def_in_seen : Map[String, Bool] = Map([])
 
-      pi = 0
-      while pi < f.param_names.length() {
-        ssa_def_out.set(f.param_names[pi], true)
-        pi = pi + 1
-      }
-
-      bi = 0
-      while bi < nb {
+      bi = hdr
+      while bi <= end {
         if loop_end[bi] == -2 {
           bi = bi + 1
           continue
         }
-        let in_loop = bi >= hdr && bi <= end
         let insts = f.blocks[bi].insts
         ii = 0
         while ii < insts.length() {
@@ -16126,14 +16271,10 @@ fn wasm_outline_one_func(
           let op = inst.op
           if inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID &&
           !promoted_alloc_ty.contains(inst.dst) && !non_promoted_allocs.contains(inst.dst) {
-            if in_loop {
-              ssa_def_in.set(inst.dst, true)
-              if !ssa_def_in_seen.contains(inst.dst) {
-                ssa_def_in_seen.set(inst.dst, true)
-                ssa_def_in_order.push(inst.dst)
-              }
-            } else {
-              ssa_def_out.set(inst.dst, true)
+            wasm_inc_sym_count(in_ssa_def_cnt, inst.dst)
+            if !ssa_def_in_seen.contains(inst.dst) {
+              ssa_def_in_seen.set(inst.dst, true)
+              ssa_def_in_order.push(inst.dst)
             }
           }
           if op == "storel" || op == "storew" || op == "stores" || op == "stored" {
@@ -16141,50 +16282,32 @@ fn wasm_outline_one_func(
               let v_op = wasm_trim(inst.args[0])
               let a_op = wasm_trim(inst.args[1])
               if promoted_alloc_ty.contains(a_op) {
-                if in_loop {
-                  slot_write_in.set(a_op, true)
-                  if !touched_slot_seen.contains(a_op) {
-                    touched_slot_seen.set(a_op, true)
-                    touched_slots.push(a_op)
-                  }
+                slot_write_in.set(a_op, true)
+                if !touched_slot_seen.contains(a_op) {
+                  touched_slot_seen.set(a_op, true)
+                  touched_slots.push(a_op)
                 }
               } else if a_op.length() > 0 && a_op.code_unit_at(0) == 37 && !non_promoted_allocs.contains(a_op) {
-                if in_loop {
-                  ssa_use_in.set(a_op, true)
-                  if !ssa_in_seen.contains(a_op) { ssa_in_seen.set(a_op, true); ssa_in_order.push(a_op) }
-                } else {
-                  ssa_use_out.set(a_op, true)
-                }
+                wasm_inc_sym_count(in_ssa_use_cnt, a_op)
+                if !ssa_in_seen.contains(a_op) { ssa_in_seen.set(a_op, true); ssa_in_order.push(a_op) }
               }
               if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
-                if in_loop {
-                  ssa_use_in.set(v_op, true)
-                  if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
-                } else {
-                  ssa_use_out.set(v_op, true)
-                }
+                wasm_inc_sym_count(in_ssa_use_cnt, v_op)
+                if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
               }
             }
           } else if op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd" {
             if inst.args.length() >= 1 {
               let a_op = wasm_trim(inst.args[0])
               if promoted_alloc_ty.contains(a_op) {
-                if in_loop {
-                  slot_read_in.set(a_op, true)
-                  if !touched_slot_seen.contains(a_op) {
-                    touched_slot_seen.set(a_op, true)
-                    touched_slots.push(a_op)
-                  }
-                } else {
-                  slot_read_out.set(a_op, true)
+                wasm_inc_sym_count(in_slot_read_cnt, a_op)
+                if !touched_slot_seen.contains(a_op) {
+                  touched_slot_seen.set(a_op, true)
+                  touched_slots.push(a_op)
                 }
               } else if a_op.length() > 0 && a_op.code_unit_at(0) == 37 && !non_promoted_allocs.contains(a_op) {
-                if in_loop {
-                  ssa_use_in.set(a_op, true)
-                  if !ssa_in_seen.contains(a_op) { ssa_in_seen.set(a_op, true); ssa_in_order.push(a_op) }
-                } else {
-                  ssa_use_out.set(a_op, true)
-                }
+                wasm_inc_sym_count(in_ssa_use_cnt, a_op)
+                if !ssa_in_seen.contains(a_op) { ssa_in_seen.set(a_op, true); ssa_in_order.push(a_op) }
               }
             }
           } else if op == "phi" {
@@ -16192,27 +16315,18 @@ fn wasm_outline_one_func(
             while k + 1 < inst.args.length() {
               let v_op = wasm_trim(inst.args[k + 1])
               if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
-                if in_loop {
-                  ssa_use_in.set(v_op, true)
-                  if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
-                } else {
-                  ssa_use_out.set(v_op, true)
-                }
+                wasm_inc_sym_count(in_ssa_use_cnt, v_op)
+                if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
               }
               k = k + 2
             }
           } else {
-            let start_ai = if op == "call" { 0 } else { 0 }
-            let mut ai = start_ai
+            let mut ai = 0
             while ai < inst.args.length() {
               let v_op = wasm_trim(inst.args[ai])
               if v_op.length() > 0 && v_op.code_unit_at(0) == 37 && !promoted_alloc_ty.contains(v_op) && !non_promoted_allocs.contains(v_op) {
-                if in_loop {
-                  ssa_use_in.set(v_op, true)
-                  if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
-                } else {
-                  ssa_use_out.set(v_op, true)
-                }
+                wasm_inc_sym_count(in_ssa_use_cnt, v_op)
+                if !ssa_in_seen.contains(v_op) { ssa_in_seen.set(v_op, true); ssa_in_order.push(v_op) }
               }
               ai = ai + 1
             }
@@ -16232,9 +16346,9 @@ fn wasm_outline_one_func(
       let mut ti = 0
       while ti < touched_slots.length() {
         let s = touched_slots[ti]
-        let r_in = slot_read_in.contains(s)
+        let r_in = in_slot_read_cnt.contains(s)
         let w_in = slot_write_in.contains(s)
-        let r_out = slot_read_out.contains(s)
+        let r_out = wasm_ol_count_gt(total_slot_read_cnt, in_slot_read_cnt, s)
         if r_in || (w_in && r_out) {
           in_slots.push(s)
           in_slot_set.set(s, true)
@@ -16243,7 +16357,7 @@ fn wasm_outline_one_func(
         // carries state into the next outer iteration's re-entry, so it is live-out even when no
         // block outside [hdr..end] reads it (`let mut pos` only touched by the inner `while`),
         // unless every entry edge into `hdr` re-stores it first (inner counter `let mut i = 0`).
-        if w_in && (r_out || (r_in && !wasm_ol_slot_killed_on_entry(f, loop_end, hdr, end, s))) {
+        if w_in && (r_out || (r_in && !wasm_ol_slot_killed_on_entry_preds(f, blk_preds, hdr, end, s))) {
           let sty = match promoted_alloc_ty.get(s) { Some(t) => t; None => WASM_TY_I64 }
           out_names.push(s)
           out_is_slot.push(true)
@@ -16257,8 +16371,8 @@ fn wasm_outline_one_func(
       let mut si = 0
       while si < ssa_in_order.length() {
         let v = ssa_in_order[si]
-        if ssa_def_out.contains(v) {
-          if ssa_def_in.contains(v) || !local_ty.contains(v) {
+        if wasm_ol_count_gt(total_ssa_def_cnt, in_ssa_def_cnt, v) {
+          if in_ssa_def_cnt.contains(v) || !local_ty.contains(v) {
             ssa_ok = false
             break
           }
@@ -16272,8 +16386,8 @@ fn wasm_outline_one_func(
       si = 0
       while si < ssa_def_in_order.length() {
         let v = ssa_def_in_order[si]
-        if ssa_use_out.contains(v) {
-          if ssa_def_out.contains(v) || !local_ty.contains(v) {
+        if wasm_ol_count_gt(total_ssa_use_cnt, in_ssa_use_cnt, v) {
+          if wasm_ol_count_gt(total_ssa_def_cnt, in_ssa_def_cnt, v) || !local_ty.contains(v) {
             ssa_ok = false
             break
           }
