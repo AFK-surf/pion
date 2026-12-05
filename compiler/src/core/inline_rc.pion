@@ -5617,6 +5617,58 @@ fn irc_range_contains_hash(s : String, lo : Int, hi : Int) -> Bool {
 }
 
 ///|
+/// Returns true iff any unquoted `#` in `s[lo..hi]` is solely a trailing
+/// profiler site suffix `#ps:<digits>` (so static immortal / NULL RC
+/// elimination stays identical to non-profiled builds while preserving
+/// ordinary `# ...` comments).
+fn irc_is_ps_only_comment_range(s : String, lo : Int, hi : Int) -> Bool {
+  let mut in_quote = false
+  let mut escaped = false
+  let mut i = lo
+  while i < hi {
+    let c = s.code_unit_at(i)
+    if in_quote {
+      if escaped {
+        escaped = false
+      } else if c == 92 {
+        escaped = true
+      } else if c == 34 {
+        in_quote = false
+      }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      if i + 4 >= hi ||
+        s.code_unit_at(i + 1) != 112 ||
+        s.code_unit_at(i + 2) != 115 ||
+        s.code_unit_at(i + 3) != 58 {
+        return false
+      }
+      let mut j = i + 4
+      let mut digits = 0
+      while j < hi {
+        let d = s.code_unit_at(j)
+        if d >= 48 && d <= 57 {
+          digits = digits + 1
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      if digits == 0 {
+        return false
+      }
+      while j < hi && irc_is_ws(s.code_unit_at(j)) {
+        j = j + 1
+      }
+      return j == hi
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn irc_collect_immortal_dels_spans(
   ssa : String,
   raw_starts : Array[Int],
@@ -5630,7 +5682,9 @@ fn irc_collect_immortal_dels_spans(
   while i < code.length() {
     let ct = code[i]
     if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let t = if raw_has_hash && irc_range_contains_hash(ssa, raw_starts[i], raw_ends[i]) {
+      let t = if raw_has_hash &&
+        irc_range_contains_hash(ssa, raw_starts[i], raw_ends[i]) &&
+        !irc_is_ps_only_comment_range(ssa, raw_starts[i], raw_ends[i]) {
         irc_trim_slice(ssa, raw_starts[i], raw_ends[i])
       } else {
         ct
@@ -5892,7 +5946,13 @@ fn irc_collect_immortal_dels(
   while i < code.length() {
     let ct = code[i]
     if ct.length() >= 20 && ct.code_unit_at(0) == 99 {
-      let t = if raw_has_hash && lines[i].contains("#") { irc_trim(lines[i]) } else { ct }
+      let t = if raw_has_hash &&
+        lines[i].contains("#") &&
+        !irc_is_ps_only_comment_range(lines[i], 0, lines[i].length()) {
+        irc_trim(lines[i])
+      } else {
+        ct
+      }
       let kind = irc_match_rc_call(t)
       if kind != 0 {
         let arg = irc_extract_rc_arg(t)
@@ -7694,4 +7754,132 @@ pub fn scale_scan_ssa_stats(ssa : String) -> (Int, Int, Int) {
     max_fn_blocks = cur_blocks
   }
   (fn_count, max_fn_blocks, total_lines)
+}
+
+///|
+fn prof_find_sub_in_range(s : String, lo : Int, hi : Int, needle : String) -> Int {
+  let nlen = needle.length()
+  if nlen == 0 || hi - lo < nlen {
+    return -1
+  }
+  let c0 = needle.code_unit_at(0)
+  let limit = hi - nlen
+  let mut i = lo
+  while i <= limit {
+    if s.code_unit_at(i) == c0 {
+      let mut j = 1
+      while j < nlen && s.code_unit_at(i + j) == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == nlen {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn prof_rewrite_one_site_line(
+  sb : StringBuilder,
+  ssa : String,
+  ls : Int,
+  le : Int,
+) -> Bool {
+  let tag_pos = prof_find_sub_in_range(ssa, ls, le, " #ps:")
+  if tag_pos < 0 {
+    return false
+  }
+  let sid_start = tag_pos + 5
+  let mut sid_end = sid_start
+  while sid_end < le {
+    let c = ssa.code_unit_at(sid_end)
+    if c >= 48 && c <= 57 {
+      sid_end = sid_end + 1
+    } else {
+      break
+    }
+  }
+  if sid_end <= sid_start {
+    return false
+  }
+  let mut code_end = tag_pos
+  while code_end > ls && irc_is_ws(ssa.code_unit_at(code_end - 1)) {
+    code_end = code_end - 1
+  }
+  if code_end <= ls || ssa.code_unit_at(code_end - 1) != 41 {
+    return false
+  }
+  let mut call_pos = -1
+  let mut old_len = 0
+  let mut new_call = ""
+  let p1 = prof_find_sub_in_range(ssa, ls, code_end, "call $pion_rc_inc(")
+  if p1 >= 0 {
+    call_pos = p1
+    old_len = 18
+    new_call = "call $pion_prof_rc_inc_site("
+  } else {
+    let p2 = prof_find_sub_in_range(ssa, ls, code_end, "call $pion_rc_dec(")
+    if p2 >= 0 {
+      call_pos = p2
+      old_len = 18
+      new_call = "call $pion_prof_rc_dec_site("
+    } else {
+      let p3 = prof_find_sub_in_range(ssa, ls, code_end, "call $pion_alloc_uninit(")
+      if p3 >= 0 {
+        call_pos = p3
+        old_len = 24
+        new_call = "call $pion_prof_alloc_uninit_site("
+      } else {
+        let p4 = prof_find_sub_in_range(ssa, ls, code_end, "call $pion_alloc(")
+        if p4 >= 0 {
+          call_pos = p4
+          old_len = 17
+          new_call = "call $pion_prof_alloc_site("
+        }
+      }
+    }
+  }
+  if call_pos < 0 {
+    return false
+  }
+  sb.write_substring(ssa, ls, call_pos)
+  sb.write_string(new_call)
+  sb.write_substring(ssa, call_pos + old_len, code_end - 1)
+  sb.write_string(", l ")
+  sb.write_substring(ssa, sid_start, sid_end)
+  sb.write_char(')')
+  true
+}
+
+///|
+/// Profile-only post-pass (runs AFTER `cleanup_native_rc_ssa` when `no_inline_rc`
+/// + `emit_syms` are active): rewrites surviving `#ps:<id>`-annotated calls to
+/// `pion_prof_{rc_inc,rc_dec,alloc_uninit,alloc}_site` so eliminated RC pairs
+/// are never distorted and exact surviving site counts are attributed.
+pub fn prof_rewrite_ssa_sites(ssa : String) -> String {
+  if !ssa.contains(" #ps:") {
+    return ssa
+  }
+  let sb = StringBuilder()
+  let n = ssa.length()
+  let mut pos = 0
+  while pos < n {
+    let mut le = pos
+    while le < n && ssa.code_unit_at(le) != 10 {
+      le = le + 1
+    }
+    let line_end = if le > pos && ssa.code_unit_at(le - 1) == 13 { le - 1 } else { le }
+    if !prof_rewrite_one_site_line(sb, ssa, pos, line_end) {
+      sb.write_substring(ssa, pos, line_end)
+    }
+    if le < n {
+      sb.write_char('\n')
+      pos = le + 1
+    } else {
+      pos = n
+    }
+  }
+  sb.to_string()
 }
