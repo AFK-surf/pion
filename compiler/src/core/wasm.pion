@@ -1175,36 +1175,27 @@ fn wasm_scan_raw_sym_refs(
   data_to_icp : Array[Int],
   defer_icp_calls : Bool,
 ) -> Unit {
-  let mut in_str = false
-  let mut esc = false
-  let mut in_comment = false
   let mut i = from
   while i < to {
     let c = ssa.code_unit_at(i)
-    if in_comment {
-      if c == 10 {
-        in_comment = false
-      }
+    if c < 34 || c > 36 {
       i = i + 1
-    } else if in_str {
-      if esc {
-        esc = false
-      } else if c == 92 {
-        esc = true
-      } else if c == 34 {
-        in_str = false
-      }
-      i = i + 1
-    } else if c == 34 {
-      in_str = true
-      i = i + 1
-    } else if c == 35 {
-      in_comment = true
-      i = i + 1
-    } else if c == 36 {
+      continue
+    }
+    if c == 36 {
       let mut j = i + 1
-      while j < to && wasm_is_qbe_ident_char(ssa.code_unit_at(j)) {
-        j = j + 1
+      while j < to {
+        let ch = ssa.code_unit_at(j)
+        if (ch >= 97 && ch <= 122) ||
+          (ch >= 48 && ch <= 57) ||
+          ch == 95 ||
+          (ch >= 65 && ch <= 90) ||
+          ch == 46 ||
+          ch == 36 {
+          j = j + 1
+        } else {
+          break
+        }
       }
       if j > i + 1 {
         let sym = slice_str(ssa, i + 1, j)
@@ -1242,8 +1233,27 @@ fn wasm_scan_raw_sym_refs(
         }
       }
       i = j
+    } else if c == 34 {
+      i = i + 1
+      while i < to {
+        let sc = ssa.code_unit_at(i)
+        if sc == 92 {
+          i = i + 2
+        } else if sc == 34 {
+          i = i + 1
+          break
+        } else {
+          i = i + 1
+        }
+      }
     } else {
       i = i + 1
+      while i < to && ssa.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      if i < to {
+        i = i + 1
+      }
     }
   }
 }
@@ -1947,50 +1957,178 @@ fn wasm_count_blocks_span(ssa : String, ba : Int, bb : Int) -> Int {
 }
 
 ///|
-/// Scans raw SSA body `[ba..bb)` for `$sym` tokens and returns true if any token is in `targets`.
-fn wasm_span_refs_any_sym_bool(
+/// Zero-alloc 64-bit FNV-1a hash over `(ha..dollar, '|', lp..rp, '|', ba..bb)` for Pass 2b raw-text pre-dedup.
+fn wasm_raw_fn_hash(
+  ssa : String,
+  ha : Int,
+  dollar : Int,
+  lp : Int,
+  rp : Int,
+  ba : Int,
+  bb : Int,
+) -> Int64 {
+  let mut h : Int64 = SD_FNV_OFFSET
+  let mut i = ha
+  while i < dollar {
+    h = (h ^ ssa.code_unit_at(i).to_int64()) * SD_FNV_PRIME
+    i = i + 1
+  }
+  h = (h ^ 124L) * SD_FNV_PRIME
+  i = lp
+  while i < rp {
+    h = (h ^ ssa.code_unit_at(i).to_int64()) * SD_FNV_PRIME
+    i = i + 1
+  }
+  h = (h ^ 124L) * SD_FNV_PRIME
+  i = ba
+  while i < bb {
+    h = (h ^ ssa.code_unit_at(i).to_int64()) * SD_FNV_PRIME
+    i = i + 1
+  }
+  h
+}
+
+///|
+fn wasm_bloom_may_contain_imm(bloom : ImmArray[Int], h : Int64) -> Bool {
+  let b1 = h.to_int() & 4095
+  if (bloom[b1 >> 5] & (1 << (b1 & 31))) == 0 {
+    return false
+  }
+  let b2 = (h >> 12).to_int() & 4095
+  (bloom[b2 >> 5] & (1 << (b2 & 31))) != 0
+}
+
+///|
+/// Scans raw SSA body `[ba..bb)` for `$sym` tokens using a double-hash Bloom filter
+/// and length bounds before `slice_str` + Map lookup.
+fn wasm_span_refs_any_sym_bloom(
   ssa : String,
   ba : Int,
   bb : Int,
+  bloom : Array[Int],
+  min_len : Int,
+  max_len : Int,
   targets : Map[String, Bool],
 ) -> Bool {
-  let mut in_str = false
-  let mut esc = false
-  let mut in_comment = false
   let mut i = ba
   while i < bb {
     let c = ssa.code_unit_at(i)
-    if in_comment {
-      if c == 10 {
-        in_comment = false
-      }
+    if c < 34 || c > 36 {
       i = i + 1
-    } else if in_str {
-      if esc {
-        esc = false
-      } else if c == 92 {
-        esc = true
-      } else if c == 34 {
-        in_str = false
-      }
-      i = i + 1
-    } else if c == 34 {
-      in_str = true
-      i = i + 1
-    } else if c == 35 {
-      in_comment = true
-      i = i + 1
-    } else if c == 36 {
+      continue
+    }
+    if c == 36 {
       let mut j = i + 1
-      while j < bb && wasm_is_qbe_ident_char(ssa.code_unit_at(j)) {
-        j = j + 1
+      let mut h : Int64 = SD_FNV_OFFSET
+      while j < bb {
+        let ch = ssa.code_unit_at(j)
+        if (ch >= 97 && ch <= 122) ||
+          (ch >= 48 && ch <= 57) ||
+          ch == 95 ||
+          (ch >= 65 && ch <= 90) ||
+          ch == 46 ||
+          ch == 36 {
+          h = (h ^ ch.to_int64()) * SD_FNV_PRIME
+          j = j + 1
+        } else {
+          break
+        }
       }
-      if j > i + 1 && targets.contains(slice_str(ssa, i + 1, j)) {
-        return true
+      let slen = j - (i + 1)
+      if slen >= min_len && slen <= max_len && sd_bloom_may_contain(bloom, h) {
+        if targets.contains(slice_str(ssa, i + 1, j)) {
+          return true
+        }
       }
       i = j
+    } else if c == 34 {
+      i = i + 1
+      while i < bb {
+        let sc = ssa.code_unit_at(i)
+        if sc == 92 {
+          i = i + 2
+        } else if sc == 34 {
+          i = i + 1
+          break
+        } else {
+          i = i + 1
+        }
+      }
     } else {
       i = i + 1
+      while i < bb && ssa.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      if i < bb {
+        i = i + 1
+      }
+    }
+  }
+  false
+}
+
+///|
+fn wasm_span_refs_any_sym_bloom_fmap(
+  ssa : String,
+  ba : Int,
+  bb : Int,
+  bloom : ImmArray[Int],
+  min_len : Int,
+  max_len : Int,
+  targets : WasmFMapInt,
+) -> Bool {
+  let mut i = ba
+  while i < bb {
+    let c = ssa.code_unit_at(i)
+    if c < 34 || c > 36 {
+      i = i + 1
+      continue
+    }
+    if c == 36 {
+      let mut j = i + 1
+      let mut h : Int64 = SD_FNV_OFFSET
+      while j < bb {
+        let ch = ssa.code_unit_at(j)
+        if (ch >= 97 && ch <= 122) ||
+          (ch >= 48 && ch <= 57) ||
+          ch == 95 ||
+          (ch >= 65 && ch <= 90) ||
+          ch == 46 ||
+          ch == 36 {
+          h = (h ^ ch.to_int64()) * SD_FNV_PRIME
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      let slen = j - (i + 1)
+      if slen >= min_len && slen <= max_len && wasm_bloom_may_contain_imm(bloom, h) {
+        if wasm_fmap_int_contains(targets, slice_str(ssa, i + 1, j)) {
+          return true
+        }
+      }
+      i = j
+    } else if c == 34 {
+      i = i + 1
+      while i < bb {
+        let sc = ssa.code_unit_at(i)
+        if sc == 92 {
+          i = i + 2
+        } else if sc == 34 {
+          i = i + 1
+          break
+        } else {
+          i = i + 1
+        }
+      }
+    } else {
+      i = i + 1
+      while i < bb && ssa.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      if i < bb {
+        i = i + 1
+      }
     }
   }
   false
@@ -2056,8 +2194,10 @@ fn wasm_scan_direct_calls_span(
   ssa : String,
   ba : Int,
   bb : Int,
-  aliases : Map[String, String],
-  cand_drop_masks : Map[String, Int64],
+  bloom : Array[Int],
+  min_len : Int,
+  max_len : Int,
+  raw_to_canon : Map[String, String],
   direct_called : Map[String, Bool],
 ) -> Unit {
   let mut p = ba
@@ -2097,14 +2237,97 @@ fn wasm_scan_direct_calls_span(
           let lp = wasm_find_char_range(ssa, 40, sa, ce)
           if lp > sa && ssa.code_unit_at(sa) == 36 {
             let sb = wasm_rtrim_ws_range(ssa, sa, lp)
-            if sb > sa + 1 {
-              let raw_sym = slice_str(ssa, sa + 1, sb)
-              let eff_sym = match aliases.get(raw_sym) {
-                Some(v) => v
-                None => raw_sym
+            let slen = sb - (sa + 1)
+            if slen >= min_len && slen <= max_len {
+              let mut h : Int64 = SD_FNV_OFFSET
+              let mut k = sa + 1
+              while k < sb {
+                h = (h ^ ssa.code_unit_at(k).to_int64()) * SD_FNV_PRIME
+                k = k + 1
               }
-              if cand_drop_masks.contains(eff_sym) {
-                direct_called.set(eff_sym, true)
+              if sd_bloom_may_contain(bloom, h) {
+                let raw_sym = slice_str(ssa, sa + 1, sb)
+                match raw_to_canon.get(raw_sym) {
+                  Some(canon) => direct_called.set(canon, true)
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    p = if eol < bb { eol + 1 } else { bb }
+  }
+}
+
+///|
+fn wasm_scan_direct_calls_span_bloom_fmap(
+  ssa : String,
+  ba : Int,
+  bb : Int,
+  bloom : ImmArray[Int],
+  min_len : Int,
+  max_len : Int,
+  raw_to_canon : WasmFMapStr,
+  direct_called : Map[String, Bool],
+  out_list : Array[String],
+) -> Unit {
+  let mut p = ba
+  while p < bb {
+    let mut eol = p
+    let mut hash_pos = -1
+    let mut has_dollar = false
+    while eol < bb {
+      let c = ssa.code_unit_at(eol)
+      if c == 10 {
+        break
+      }
+      if c == 35 && hash_pos < 0 {
+        hash_pos = eol
+      } else if c == 36 && hash_pos < 0 {
+        has_dollar = true
+      }
+      eol = eol + 1
+    }
+    if has_dollar {
+      let ce = if hash_pos >= 0 { hash_pos } else { eol }
+      let la = wasm_skip_ws_range(ssa, p, ce)
+      if la < ce && ssa.code_unit_at(la) != 64 {
+        let mut ca = la
+        if ssa.code_unit_at(ca) == 37 {
+          let eq = wasm_find_char_range(ssa, 61, ca, ce)
+          if eq > ca {
+            let mut q = wasm_skip_ws_range(ssa, eq + 1, ce)
+            while q < ce && ssa.code_unit_at(q) != 32 && ssa.code_unit_at(q) != 9 {
+              q = q + 1
+            }
+            ca = wasm_skip_ws_range(ssa, q, ce)
+          }
+        }
+        if wasm_starts_with_at(ssa, ca, ce, "call ") {
+          let sa = wasm_skip_ws_range(ssa, ca + 5, ce)
+          let lp = wasm_find_char_range(ssa, 40, sa, ce)
+          if lp > sa && ssa.code_unit_at(sa) == 36 {
+            let sb = wasm_rtrim_ws_range(ssa, sa, lp)
+            let slen = sb - (sa + 1)
+            if slen >= min_len && slen <= max_len {
+              let mut h : Int64 = SD_FNV_OFFSET
+              let mut k = sa + 1
+              while k < sb {
+                h = (h ^ ssa.code_unit_at(k).to_int64()) * SD_FNV_PRIME
+                k = k + 1
+              }
+              if wasm_bloom_may_contain_imm(bloom, h) {
+                let raw_sym = slice_str(ssa, sa + 1, sb)
+                match wasm_fmap_str_get(raw_to_canon, raw_sym) {
+                  Some(canon) =>
+                    if !direct_called.contains(canon) {
+                      direct_called.set(canon, true)
+                      out_list.push(canon)
+                    }
+                  None => ()
+                }
               }
             }
           }
@@ -2257,6 +2480,207 @@ fn wasm_func_loop_meta(
 }
 
 ///|
+pub struct WasmP1UnitChunk {
+  ui : Int
+  d_name : ImmArray[String]
+  d_exp : ImmArray[Bool]
+  d_a : ImmArray[Int]
+  d_b : ImmArray[Int]
+  d_multi : ImmArray[Bool]
+  f_name : ImmArray[String]
+  f_exp : ImmArray[Bool]
+  f_has_sec : ImmArray[Bool]
+  f_ha : ImmArray[Int]
+  f_hb : ImmArray[Int]
+  f_ba : ImmArray[Int]
+  f_bb : ImmArray[Int]
+}
+
+///|
+fn wasm_p1_scan_unit_into(
+  ssa : String,
+  d_name : Array[String],
+  d_exp : Array[Bool],
+  d_a : Array[Int],
+  d_b : Array[Int],
+  d_multi : Array[Bool],
+  f_name : Array[String],
+  f_exp : Array[Bool],
+  f_has_sec : Array[Bool],
+  f_ha : Array[Int],
+  f_hb : Array[Int],
+  f_ba : Array[Int],
+  f_bb : Array[Int],
+) -> Unit {
+  let n = ssa.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    while eol < n && ssa.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let next_pos = if eol < n { eol + 1 } else { n }
+    let la0 = wasm_skip_ws_range(ssa, pos, eol)
+    if la0 >= eol || ssa.code_unit_at(la0) == 35 {
+      pos = next_pos
+      continue
+    }
+    let cend = wasm_strip_comment_end(ssa, la0, eol)
+    let la = la0
+    let lb = wasm_rtrim_ws_range(ssa, la, cend)
+    if la >= lb {
+      pos = next_pos
+      continue
+    }
+    let mut is_exp = false
+    let mut has_sec = false
+    let mut kw = la
+    while kw < lb {
+      if wasm_starts_with_at(ssa, kw, lb, "export ") {
+        is_exp = true
+        kw = wasm_skip_ws_range(ssa, kw + 7, lb)
+      } else if wasm_starts_with_at(ssa, kw, lb, "section ") {
+        has_sec = true
+        kw = wasm_skip_section_range(ssa, kw, lb)
+      } else {
+        break
+      }
+    }
+    if wasm_starts_with_at(ssa, kw, lb, "data ") {
+      let d_start = kw
+      let mut d_end = lb
+      let mut is_multi = false
+      let mut cur_la = la
+      let mut cur_lb = lb
+      let mut p = next_pos
+      while wasm_find_char_outside_str_range(ssa, 125, cur_la, cur_lb) < 0 && p < n {
+        is_multi = true
+        let mut e2 = p
+        while e2 < n && ssa.code_unit_at(e2) != 10 {
+          e2 = e2 + 1
+        }
+        let ce2 = wasm_strip_comment_end(ssa, p, e2)
+        cur_la = wasm_skip_ws_range(ssa, p, ce2)
+        cur_lb = wasm_rtrim_ws_range(ssa, cur_la, ce2)
+        d_end = e2
+        p = if e2 < n { e2 + 1 } else { n }
+      }
+      let eq_idx = wasm_find_char_range(ssa, 61, d_start, lb)
+      if eq_idx > d_start {
+        let dl = wasm_find_char_range(ssa, 36, d_start, eq_idx)
+        if dl >= 0 {
+          let na = dl + 1
+          let nb = wasm_rtrim_ws_range(ssa, na, eq_idx)
+          if nb > na {
+            d_name.push(slice_str(ssa, na, nb))
+            d_exp.push(is_exp)
+            d_a.push(d_start)
+            d_b.push(d_end)
+            d_multi.push(is_multi)
+          }
+        }
+      }
+      pos = p
+      continue
+    }
+    if wasm_starts_with_at(ssa, kw, lb, "function ") {
+      let hdr_a = wasm_skip_ws_range(ssa, kw + 9, lb)
+      let hdr_b = lb
+      let dollar = wasm_find_char_range(ssa, 36, hdr_a, hdr_b)
+      let lp = if dollar >= 0 { wasm_find_char_range(ssa, 40, dollar + 1, hdr_b) } else { -1 }
+      let rp = if lp >= 0 { wasm_find_char_range(ssa, 41, lp + 1, hdr_b) } else { -1 }
+      let body_start = next_pos
+      let mut body_end = next_pos
+      let mut p = next_pos
+      while p < n {
+        let c0 = ssa.code_unit_at(p)
+        if c0 == 125 {
+          let mut e2 = p + 1
+          while e2 < n && ssa.code_unit_at(e2) != 10 {
+            e2 = e2 + 1
+          }
+          let r = wasm_rtrim_ws_range(ssa, p + 1, e2)
+          if r == p + 1 || ssa.code_unit_at(wasm_skip_ws_range(ssa, p + 1, r)) == 35 {
+            body_end = p
+            p = if e2 < n { e2 + 1 } else { n }
+            break
+          }
+          p = if e2 < n { e2 + 1 } else { n }
+          body_end = p
+          continue
+        }
+        let mut e2 = p
+        while e2 < n && ssa.code_unit_at(e2) != 10 {
+          e2 = e2 + 1
+        }
+        if e2 - p <= 16 {
+          let ba = wasm_skip_ws_range(ssa, p, e2)
+          if ba < e2 && ssa.code_unit_at(ba) == 125 {
+            let bb = wasm_rtrim_ws_range(ssa, ba, e2)
+            if bb == ba + 1 {
+              body_end = p
+              p = if e2 < n { e2 + 1 } else { n }
+              break
+            }
+          }
+        }
+        p = if e2 < n { e2 + 1 } else { n }
+        body_end = p
+      }
+      if dollar >= 0 && lp >= 0 && rp >= 0 {
+        let fn_name_b = wasm_rtrim_ws_range(ssa, dollar + 1, lp)
+        if fn_name_b > dollar + 1 {
+          f_name.push(slice_str(ssa, dollar + 1, fn_name_b))
+          f_exp.push(is_exp)
+          f_has_sec.push(has_sec)
+          f_ha.push(hdr_a)
+          f_hb.push(hdr_b)
+          f_ba.push(body_start)
+          f_bb.push(body_end)
+        }
+      }
+      pos = p
+      continue
+    }
+    pos = next_pos
+  }
+}
+
+///|
+pub fn wasm_p1_index_unit(ssa : String, ui : Int) -> WasmP1UnitChunk {
+  let d_name : Array[String] = []
+  let d_exp : Array[Bool] = []
+  let d_a : Array[Int] = []
+  let d_b : Array[Int] = []
+  let d_multi : Array[Bool] = []
+  let f_name : Array[String] = []
+  let f_exp : Array[Bool] = []
+  let f_has_sec : Array[Bool] = []
+  let f_ha : Array[Int] = []
+  let f_hb : Array[Int] = []
+  let f_ba : Array[Int] = []
+  let f_bb : Array[Int] = []
+  wasm_p1_scan_unit_into(
+    ssa, d_name, d_exp, d_a, d_b, d_multi, f_name, f_exp, f_has_sec, f_ha, f_hb, f_ba, f_bb,
+  )
+  WasmP1UnitChunk::{
+    ui: ui,
+    d_name: ImmArray::from_array(d_name),
+    d_exp: ImmArray::from_array(d_exp),
+    d_a: ImmArray::from_array(d_a),
+    d_b: ImmArray::from_array(d_b),
+    d_multi: ImmArray::from_array(d_multi),
+    f_name: ImmArray::from_array(f_name),
+    f_exp: ImmArray::from_array(f_exp),
+    f_has_sec: ImmArray::from_array(f_has_sec),
+    f_ha: ImmArray::from_array(f_ha),
+    f_hb: ImmArray::from_array(f_hb),
+    f_ba: ImmArray::from_array(f_ba),
+    f_bb: ImmArray::from_array(f_bb),
+  }
+}
+
+///|
 fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> WasmIndexedLive {
   let raw_d_unit : Array[Int] = []
   let raw_d_name : Array[String] = []
@@ -2274,148 +2698,161 @@ fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> 
   let raw_f_bb : Array[Int] = []
   let func_by_name : Map[String, Int] = Map([])
 
-  // Pass 1: single linear byte scan across units to index all top-level data & function spans
   let mut ui = 0
   while ui < units.length() {
-    let ssa = units[ui]
-    let n = ssa.length()
-    let mut pos = 0
-    while pos < n {
-      let mut eol = pos
-      while eol < n && ssa.code_unit_at(eol) != 10 {
-        eol = eol + 1
-      }
-      let mut next_pos = if eol < n { eol + 1 } else { n }
-      let la0 = wasm_skip_ws_range(ssa, pos, eol)
-      if la0 >= eol || ssa.code_unit_at(la0) == 35 {
-        pos = next_pos
-        continue
-      }
-      let cend = wasm_strip_comment_end(ssa, la0, eol)
-      let la = la0
-      let lb = wasm_rtrim_ws_range(ssa, la, cend)
-      if la >= lb {
-        pos = next_pos
-        continue
-      }
-      let d_kw = wasm_skip_data_linkage_range(ssa, la, lb)
-      if wasm_starts_with_at(ssa, d_kw, lb, "data ") {
-        let d_start = d_kw
-        let mut d_end = lb
-        let mut is_multi = false
-        let mut cur_la = la
-        let mut cur_lb = lb
-        let mut p = next_pos
-        while wasm_find_char_outside_str_range(ssa, 125, cur_la, cur_lb) < 0 && p < n {
-          is_multi = true
-          let mut e2 = p
-          while e2 < n && ssa.code_unit_at(e2) != 10 {
-            e2 = e2 + 1
-          }
-          let ce2 = wasm_strip_comment_end(ssa, p, e2)
-          cur_la = wasm_skip_ws_range(ssa, p, ce2)
-          cur_lb = wasm_rtrim_ws_range(ssa, cur_la, ce2)
-          d_end = e2
-          p = if e2 < n { e2 + 1 } else { n }
+    let ud_name : Array[String] = []
+    let ud_exp : Array[Bool] = []
+    let ud_a : Array[Int] = []
+    let ud_b : Array[Int] = []
+    let ud_multi : Array[Bool] = []
+    let uf_name : Array[String] = []
+    let uf_exp : Array[Bool] = []
+    let uf_has_sec : Array[Bool] = []
+    let uf_ha : Array[Int] = []
+    let uf_hb : Array[Int] = []
+    let uf_ba : Array[Int] = []
+    let uf_bb : Array[Int] = []
+    wasm_p1_scan_unit_into(
+      units[ui], ud_name, ud_exp, ud_a, ud_b, ud_multi, uf_name, uf_exp, uf_has_sec, uf_ha, uf_hb,
+      uf_ba, uf_bb,
+    )
+    let mut k = 0
+    while k < ud_name.length() {
+      let dname = ud_name[k]
+      match data_by_name.get(dname) {
+        Some(_) => ()
+        None => {
+          let idx = raw_d_name.length()
+          data_by_name.set(dname, idx)
+          raw_d_unit.push(ui)
+          raw_d_name.push(dname)
+          raw_d_a.push(ud_a[k])
+          raw_d_b.push(ud_b[k])
+          raw_d_multi.push(ud_multi[k])
         }
-        let eq_idx = wasm_find_char_range(ssa, 61, d_start, lb)
-        if eq_idx > d_start {
-          let dl = wasm_find_char_range(ssa, 36, d_start, eq_idx)
-          if dl >= 0 {
-            let na = dl + 1
-            let nb = wasm_rtrim_ws_range(ssa, na, eq_idx)
-            if nb > na {
-              let dname = slice_str(ssa, na, nb)
-              match data_by_name.get(dname) {
-                Some(_) => ()
-                None => {
-                  let idx = raw_d_name.length()
-                  data_by_name.set(dname, idx)
-                  raw_d_unit.push(ui)
-                  raw_d_name.push(dname)
-                  raw_d_a.push(d_start)
-                  raw_d_b.push(d_end)
-                  raw_d_multi.push(is_multi)
-                }
-              }
-            }
+      }
+      k = k + 1
+    }
+    k = 0
+    while k < uf_name.length() {
+      if !uf_has_sec[k] {
+        let fn_name = uf_name[k]
+        match func_by_name.get(fn_name) {
+          Some(_) => ()
+          None => {
+            let idx = raw_f_name.length()
+            func_by_name.set(fn_name, idx)
+            raw_f_unit.push(ui)
+            raw_f_name.push(fn_name)
+            raw_f_exp.push(uf_exp[k])
+            raw_f_ha.push(uf_ha[k])
+            raw_f_hb.push(uf_hb[k])
+            raw_f_ba.push(uf_ba[k])
+            raw_f_bb.push(uf_bb[k])
           }
         }
-        pos = p
-        continue
       }
-      if wasm_starts_with_at(ssa, la, lb, "function ") || wasm_starts_with_at(ssa, la, lb, "export function ") {
-        let exported = wasm_starts_with_at(ssa, la, lb, "export ")
-        let kw_len = if exported { 16 } else { 9 }
-        let hdr_a = wasm_skip_ws_range(ssa, la + kw_len, lb)
-        let hdr_b = lb
-        let dollar = wasm_find_char_range(ssa, 36, hdr_a, hdr_b)
-        let lp = if dollar >= 0 { wasm_find_char_range(ssa, 40, dollar + 1, hdr_b) } else { -1 }
-        let rp = if lp >= 0 { wasm_find_char_range(ssa, 41, lp + 1, hdr_b) } else { -1 }
-        let body_start = next_pos
-        let mut body_end = next_pos
-        let mut p = next_pos
-        // Fast closing-brace scan: in QBE SSA, `}` is at col 0 (or on a short line)
-        while p < n {
-          let c0 = ssa.code_unit_at(p)
-          if c0 == 125 {
-            let mut e2 = p + 1
-            while e2 < n && ssa.code_unit_at(e2) != 10 {
-              e2 = e2 + 1
-            }
-            let r = wasm_rtrim_ws_range(ssa, p + 1, e2)
-            if r == p + 1 || ssa.code_unit_at(wasm_skip_ws_range(ssa, p + 1, r)) == 35 {
-              body_end = p
-              p = if e2 < n { e2 + 1 } else { n }
-              break
-            }
-            p = if e2 < n { e2 + 1 } else { n }
-            body_end = p
-            continue
-          }
-          let mut e2 = p
-          while e2 < n && ssa.code_unit_at(e2) != 10 {
-            e2 = e2 + 1
-          }
-          if e2 - p <= 16 {
-            let ba = wasm_skip_ws_range(ssa, p, e2)
-            if ba < e2 && ssa.code_unit_at(ba) == 125 {
-              let bb = wasm_rtrim_ws_range(ssa, ba, e2)
-              if bb == ba + 1 {
-                body_end = p
-                p = if e2 < n { e2 + 1 } else { n }
-                break
-              }
-            }
-          }
-          p = if e2 < n { e2 + 1 } else { n }
-          body_end = p
-        }
-        if dollar >= 0 && lp >= 0 && rp >= 0 {
-          let fn_name_b = wasm_rtrim_ws_range(ssa, dollar + 1, lp)
-          let fn_name = slice_str(ssa, dollar + 1, fn_name_b)
-          match func_by_name.get(fn_name) {
-            Some(_) => ()
-            None => {
-              let idx = raw_f_name.length()
-              func_by_name.set(fn_name, idx)
-              raw_f_unit.push(ui)
-              raw_f_name.push(fn_name)
-              raw_f_exp.push(exported)
-              raw_f_ha.push(hdr_a)
-              raw_f_hb.push(hdr_b)
-              raw_f_ba.push(body_start)
-              raw_f_bb.push(body_end)
-            }
-          }
-        }
-        pos = p
-        continue
-      }
-      pos = next_pos
+      k = k + 1
     }
     ui = ui + 1
   }
+  wasm_index_live_units_p23(
+    units, raw_d_unit, raw_d_name, raw_d_a, raw_d_b, raw_d_multi, data_by_name, raw_f_unit,
+    raw_f_name, raw_f_exp, raw_f_ha, raw_f_hb, raw_f_ba, raw_f_bb, func_by_name, on_stage,
+  )
+}
+
+///|
+fn wasm_index_live_units_from_p1(
+  units : Array[String],
+  p1_by_unit : Array[WasmP1UnitChunk],
+  on_stage : (String) -> Unit,
+) -> WasmIndexedLive {
+  let raw_d_unit : Array[Int] = []
+  let raw_d_name : Array[String] = []
+  let raw_d_a : Array[Int] = []
+  let raw_d_b : Array[Int] = []
+  let raw_d_multi : Array[Bool] = []
+  let data_by_name : Map[String, Int] = Map([])
+
+  let raw_f_unit : Array[Int] = []
+  let raw_f_name : Array[String] = []
+  let raw_f_exp : Array[Bool] = []
+  let raw_f_ha : Array[Int] = []
+  let raw_f_hb : Array[Int] = []
+  let raw_f_ba : Array[Int] = []
+  let raw_f_bb : Array[Int] = []
+  let func_by_name : Map[String, Int] = Map([])
+
+  // Merge per-unit Pass 1 results in deterministic unit order (first definition wins)
+  let mut ui = 0
+  while ui < p1_by_unit.length() {
+    let uc = p1_by_unit[ui]
+    let mut k = 0
+    while k < uc.d_name.length() {
+      let dname = uc.d_name[k]
+      match data_by_name.get(dname) {
+        Some(_) => ()
+        None => {
+          let idx = raw_d_name.length()
+          data_by_name.set(dname, idx)
+          raw_d_unit.push(ui)
+          raw_d_name.push(dname)
+          raw_d_a.push(uc.d_a[k])
+          raw_d_b.push(uc.d_b[k])
+          raw_d_multi.push(uc.d_multi[k])
+        }
+      }
+      k = k + 1
+    }
+    k = 0
+    while k < uc.f_name.length() {
+      if !uc.f_has_sec[k] {
+        let fn_name = uc.f_name[k]
+        match func_by_name.get(fn_name) {
+          Some(_) => ()
+          None => {
+            let idx = raw_f_name.length()
+            func_by_name.set(fn_name, idx)
+            raw_f_unit.push(ui)
+            raw_f_name.push(fn_name)
+            raw_f_exp.push(uc.f_exp[k])
+            raw_f_ha.push(uc.f_ha[k])
+            raw_f_hb.push(uc.f_hb[k])
+            raw_f_ba.push(uc.f_ba[k])
+            raw_f_bb.push(uc.f_bb[k])
+          }
+        }
+      }
+      k = k + 1
+    }
+    ui = ui + 1
+  }
+  wasm_index_live_units_p23(
+    units, raw_d_unit, raw_d_name, raw_d_a, raw_d_b, raw_d_multi, data_by_name, raw_f_unit,
+    raw_f_name, raw_f_exp, raw_f_ha, raw_f_hb, raw_f_ba, raw_f_bb, func_by_name, on_stage,
+  )
+}
+
+///|
+fn wasm_index_live_units_p23(
+  units : Array[String],
+  raw_d_unit : Array[Int],
+  raw_d_name : Array[String],
+  raw_d_a : Array[Int],
+  raw_d_b : Array[Int],
+  raw_d_multi : Array[Bool],
+  data_by_name : Map[String, Int],
+  raw_f_unit : Array[Int],
+  raw_f_name : Array[String],
+  raw_f_exp : Array[Bool],
+  raw_f_ha : Array[Int],
+  raw_f_hb : Array[Int],
+  raw_f_ba : Array[Int],
+  raw_f_bb : Array[Int],
+  func_by_name : Map[String, Int],
+  on_stage : (String) -> Unit,
+) -> WasmIndexedLive {
 
   // Pass 2: Raw-span reachability DCE BEFORE parsing instructions
   on_stage("parse_p1_index(raw_f=" + raw_f_name.length().to_string() + ",raw_d=" + raw_d_name.length().to_string() + ")")
@@ -2576,7 +3013,14 @@ fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> 
   }
   let raw_fn_aliases : Map[String, String] = Map([])
   let raw_fn_alias_keys : Array[String] = []
-  let raw_seen_fn : Map[String, String] = Map([])
+  // Pre-hash candidate bodies with zero-alloc 64-bit FNV-1a so only true hash collisions
+  // allocate `slice_str + "|" + slice_str` keys.
+  let raw_cand_fis : Array[Int] = []
+  let raw_cand_dollars : Array[Int] = []
+  let raw_cand_lps : Array[Int] = []
+  let raw_cand_rps : Array[Int] = []
+  let raw_cand_hashes : Array[Int64] = []
+  let raw_hash_cnt : Map[Int64, Int] = Map([])
   fi = 0
   while fi < nf {
     if live_funcs[fi] {
@@ -2595,27 +3039,58 @@ fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> 
           let ha = raw_f_ha[fi]
           let hb = raw_f_hb[fi]
           let dollar = wasm_find_char_range(ssa, 36, ha, hb)
-          let lp = wasm_find_char_range(ssa, 40, dollar + 1, hb)
-          let rp = wasm_find_char_range(ssa, 41, lp + 1, hb)
+          let lp = if dollar >= 0 { wasm_find_char_range(ssa, 40, dollar + 1, hb) } else { -1 }
+          let rp = if lp >= 0 { wasm_find_char_range(ssa, 41, lp + 1, hb) } else { -1 }
           if dollar >= 0 && lp >= 0 && rp >= 0 {
-            let rkey = slice_str(ssa, ha, dollar) + "|" + slice_str(ssa, lp, rp) + "|" + slice_str(ssa, raw_f_ba[fi], raw_f_bb[fi])
-            match raw_seen_fn.get(rkey) {
-              Some(canon) => {
-                if !raw_fn_aliases.contains(fname) {
-                  raw_fn_alias_keys.push(fname)
-                }
-                raw_fn_aliases.set(fname, canon)
-                live_funcs[fi] = false
-              }
-              None => raw_seen_fn.set(rkey, fname)
+            let h = wasm_raw_fn_hash(ssa, ha, dollar, lp, rp, raw_f_ba[fi], raw_f_bb[fi])
+            raw_cand_fis.push(fi)
+            raw_cand_dollars.push(dollar)
+            raw_cand_lps.push(lp)
+            raw_cand_rps.push(rp)
+            raw_cand_hashes.push(h)
+            let hc = match raw_hash_cnt.get(h) {
+              Some(c) => c
+              None => 0
             }
+            raw_hash_cnt.set(h, hc + 1)
           }
         }
       }
     }
     fi = fi + 1
   }
+  let raw_seen_fn : Map[String, String] = Map([])
+  let mut rci = 0
+  while rci < raw_cand_fis.length() {
+    let h = raw_cand_hashes[rci]
+    let hc = match raw_hash_cnt.get(h) {
+      Some(c) => c
+      None => 0
+    }
+    if hc > 1 {
+      let cfi = raw_cand_fis[rci]
+      let fname = raw_f_name[cfi]
+      let ssa = units[raw_f_unit[cfi]]
+      let rkey = slice_str(ssa, raw_f_ha[cfi], raw_cand_dollars[rci]) +
+        "|" +
+        slice_str(ssa, raw_cand_lps[rci], raw_cand_rps[rci]) +
+        "|" +
+        slice_str(ssa, raw_f_ba[cfi], raw_f_bb[cfi])
+      match raw_seen_fn.get(rkey) {
+        Some(canon) => {
+          if !raw_fn_aliases.contains(fname) {
+            raw_fn_alias_keys.push(fname)
+          }
+          raw_fn_aliases.set(fname, canon)
+          live_funcs[cfi] = false
+        }
+        None => raw_seen_fn.set(rkey, fname)
+      }
+    }
+    rci = rci + 1
+  }
   raw_seen_fn.clear()
+  raw_hash_cnt.clear()
   len_cnt.clear()
 
   // Pass 3: Parse ONLY live datas and unique live functions using zero-intermediate-slice span parser
@@ -15834,6 +16309,20 @@ fn wasm_outline_one_func(
   extra_funcs : Array[WasmFunc],
   cfg_cache : Option[Map[String, Array[Int]]],
 ) -> (WasmFunc, Bool) {
+  wasm_outline_one_func_ex(f, called_in_loop, existing_names, ol_seq_box, extra_funcs, cfg_cache, "__pion_ol_", [])
+}
+
+///|
+fn wasm_outline_one_func_ex(
+  f : WasmFunc,
+  called_in_loop : Map[String, Bool],
+  existing_names : Map[String, Bool],
+  ol_seq_box : Array[Int],
+  extra_funcs : Array[WasmFunc],
+  cfg_cache : Option[Map[String, Array[Int]]],
+  name_prefix : String,
+  pre_ple : Array[Int],
+) -> (WasmFunc, Bool) {
   let nb = f.blocks.length()
   if nb < 4 || called_in_loop.contains(f.name) {
     return (f, false)
@@ -15868,13 +16357,17 @@ fn wasm_outline_one_func(
     bi = bi + 1
   }
 
-  let loop_end = match cfg_cache {
-    Some(cc) =>
-      match cc.get(f.name) {
-        Some(le) => le
-        None => wasm_analyze_structured_cfg(f, block_idx)
-      }
-    None => wasm_analyze_structured_cfg(f, block_idx)
+  let loop_end = if pre_ple.length() == nb {
+    pre_ple
+  } else {
+    match cfg_cache {
+      Some(cc) =>
+        match cc.get(f.name) {
+          Some(le) => le
+          None => wasm_analyze_structured_cfg(f, block_idx)
+        }
+      None => wasm_analyze_structured_cfg(f, block_idx)
+    }
   }
   if loop_end.length() != nb {
     return (f, false)
@@ -16414,11 +16907,11 @@ fn wasm_outline_one_func(
         continue
       }
 
-      // Build outlined WasmFunc $__pion_ol_<ol_seq> (guaranteed fresh against existing names & cfg_cache)
-      while existing_names.contains("__pion_ol_" + ol_seq_box[0].to_string()) {
+      // Build outlined WasmFunc $<name_prefix><ol_seq> (guaranteed fresh against existing names & cfg_cache)
+      while existing_names.contains(name_prefix + ol_seq_box[0].to_string()) {
         ol_seq_box[0] = ol_seq_box[0] + 1
       }
-      let ol_name = "__pion_ol_" + ol_seq_box[0].to_string()
+      let ol_name = name_prefix + ol_seq_box[0].to_string()
       let ol_id_str = ol_seq_box[0].to_string()
       existing_names.set(ol_name, true)
       match cfg_cache {
@@ -17071,6 +17564,9 @@ struct WasmStreamReady {
   extra_funcs : Array[WasmFunc]
   cfg_cache : Map[String, Array[Int]]
   has_explicit_roots : Bool
+  units_imm : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases_fmap : WasmFMapStr
 }
 
 ///|
@@ -17171,10 +17667,110 @@ pub struct WasmCompileChunk {
 }
 
 ///|
+pub struct WasmP1IndexInput {
+  units : ImmArray[String]
+}
+
+///|
+pub struct WasmP1IndexChunk {
+  units : ImmArray[WasmP1UnitChunk]
+}
+
+///|
+pub struct WasmDisambigBInput {
+  units : ImmArray[String]
+  local_owner : WasmFMapInt
+  loc_bloom : ImmArray[Int]
+  min_loc_len : Int
+  max_loc_len : Int
+}
+
+///|
+pub struct WasmDedupDirtyInput {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  cand_lis : ImmArray[Int]
+  cand_bkeys : ImmArray[Int]
+  bloom : ImmArray[Int]
+  min_len : Int
+  max_len : Int
+  targets : WasmFMapInt
+}
+
+///|
+pub struct WasmOutlineInput {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases : WasmFMapStr
+  cand_lis : ImmArray[Int]
+  cand_can_ol : ImmArray[Bool]
+  cand_is_drop : ImmArray[Bool]
+  cfg_offs : ImmArray[Int]
+  cfg_lens : ImmArray[Int]
+  cfg_flat : ImmArray[Int]
+}
+
+///|
+pub struct WasmOutlineChunk {
+  cis : ImmArray[Int]
+  did_ol : ImmArray[Bool]
+  drop_masks : ImmArray[Int64]
+  extra_counts : ImmArray[Int]
+  packed_blob : String
+  packed_offs : ImmArray[Int]
+}
+
+///|
+pub struct WasmDirectCallInput {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  scan_lis : ImmArray[Int]
+  bloom : ImmArray[Int]
+  min_len : Int
+  max_len : Int
+  raw_to_canon : WasmFMapStr
+}
+
+///|
+pub struct WasmLayoutScanInput {
+  units : ImmArray[String]
+  fidx : WasmLiveFuncIdx
+  aliases : WasmFMapStr
+  internal_defs : WasmFMapInt
+  data_addrs : WasmFMapInt
+  custom_imp_names : WasmFMapInt
+  slot_is_init_consts : ImmArray[Bool]
+  slot_ref : ImmArray[Int]
+  slot_skip : ImmArray[Bool]
+}
+
+///|
+pub struct WasmLayoutScanChunk {
+  ext_fis : ImmArray[Int]
+  ext_syms : ImmArray[String]
+  ext_dst_tys : ImmArray[Int]
+  ext_arg_lens : ImmArray[Int]
+  ext_arg_tys_flat : ImmArray[Int]
+  ind_fis : ImmArray[Int]
+  ind_dst_tys : ImmArray[Int]
+  ind_arg_lens : ImmArray[Int]
+  ind_arg_tys_flat : ImmArray[Int]
+  addr_fis : ImmArray[Int]
+  addr_syms : ImmArray[String]
+}
+
+///|
 pub struct WasmParHooks {
   parallel : Bool
+  run_p1_index : (WasmP1IndexInput) -> Array[WasmP1IndexChunk]
+  run_disambig_b : (WasmDisambigBInput) -> Array[Bool]
+  run_dedup_dirty : (WasmDedupDirtyInput) -> Array[ImmArray[Int]]
   run_r0 : (WasmDedupR0Input) -> Array[WasmDedupR0Chunk]
   run_fp : (WasmDedupFpInput) -> Array[ImmArray[String]]
+  run_outline : (WasmOutlineInput) -> Array[WasmOutlineChunk]
+  run_direct_calls : (WasmDirectCallInput) -> Array[ImmArray[String]]
+  // Must partition `[0, slot_ref.length())` into contiguous non-overlapping ascending ranges `[lo, hi)`.
+  run_layout_scan : (WasmLayoutScanInput) -> Array[WasmLayoutScanChunk]
   run_compile : (WasmCompileInput) -> Array[WasmCompileChunk]
 }
 
@@ -17438,7 +18034,7 @@ fn wasm_sort_order_desc(order : Array[Int], weights : Array[Int]) -> Unit {
 }
 
 ///|
-fn wasm_snapshot_ctx(ctx : WasmModCtx) -> WasmModCtxSend {
+fn wasm_snapshot_ctx_with_data(ctx : WasmModCtx, pre_data_addrs : WasmFMapInt) -> WasmModCtxSend {
   let sig_param_flat : Array[Int] = []
   let sig_param_lens : Array[Int] = []
   let sig_ret_tys : Array[Int] = []
@@ -17454,6 +18050,11 @@ fn wasm_snapshot_ctx(ctx : WasmModCtx) -> WasmModCtxSend {
     }
     si = si + 1
   }
+  let data_fmap = if pre_data_addrs.mask >= 0 || ctx.data_addrs.length() == 0 {
+    pre_data_addrs
+  } else {
+    wasm_fmap_int_from_int_map(ctx.data_addrs)
+  }
   WasmModCtxSend::{
     sig_param_flat: ImmArray::from_array(sig_param_flat),
     sig_param_lens: ImmArray::from_array(sig_param_lens),
@@ -17463,7 +18064,7 @@ fn wasm_snapshot_ctx(ctx : WasmModCtx) -> WasmModCtxSend {
     import_map: wasm_fmap_int_from_int_map(ctx.import_map),
     internal_map: wasm_fmap_int_from_int_map(ctx.internal_map),
     native_math: wasm_fmap_int_from_bool_map(ctx.native_math_wrappers),
-    data_addrs: wasm_fmap_int_from_int_map(ctx.data_addrs),
+    data_addrs: data_fmap,
     fn_table_idx: wasm_fmap_int_from_int_map(ctx.fn_table_idx),
     slot_drop_masks: wasm_fmap_i64_from_map(ctx.slot_drop_masks),
     func_sig_idxs: ImmArray::from_array(ctx.func_sig_idxs),
@@ -17746,14 +18347,635 @@ pub fn wasm_compile_worksteal(
 }
 
 ///|
+pub fn wasm_p1_index_stride(inp : WasmP1IndexInput, worker : Int, stride : Int) -> WasmP1IndexChunk {
+  let out : Array[WasmP1UnitChunk] = []
+  let nu = inp.units.length()
+  let mut ui = worker
+  while ui < nu {
+    out.push(wasm_p1_index_unit(inp.units[ui], ui))
+    ui = ui + stride
+  }
+  WasmP1IndexChunk::{ units: ImmArray::from_array(out) }
+}
+
+///|
+pub fn wasm_p1_index_worksteal(inp : WasmP1IndexInput, cursor : AtomicInt) -> WasmP1IndexChunk {
+  let out : Array[WasmP1UnitChunk] = []
+  let nu = inp.units.length()
+  while true {
+    let ui = cursor.fetch_add(1)
+    if ui >= nu {
+      break
+    }
+    out.push(wasm_p1_index_unit(inp.units[ui], ui))
+  }
+  WasmP1IndexChunk::{ units: ImmArray::from_array(out) }
+}
+
+///|
+fn wasm_disambig_b_check_unit(
+  ssa : String,
+  ui : Int,
+  local_owner : WasmFMapInt,
+  loc_bloom : ImmArray[Int],
+  min_loc_len : Int,
+  max_loc_len : Int,
+) -> Bool {
+  let n = ssa.length()
+  let mut i = 0
+  while i < n {
+    let c = ssa.code_unit_at(i)
+    if c < 34 || c > 36 {
+      i = i + 1
+      continue
+    }
+    if c == 36 {
+      let mut j = i + 1
+      let mut h : Int64 = SD_FNV_OFFSET
+      while j < n {
+        let ch = ssa.code_unit_at(j)
+        if (ch >= 97 && ch <= 122) ||
+          (ch >= 48 && ch <= 57) ||
+          ch == 95 ||
+          (ch >= 65 && ch <= 90) ||
+          ch == 46 ||
+          ch == 36 {
+          h = (h ^ ch.to_int64()) * SD_FNV_PRIME
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      let slen = j - (i + 1)
+      if slen >= min_loc_len && slen <= max_loc_len && wasm_bloom_may_contain_imm(loc_bloom, h) {
+        let sym = slice_str(ssa, i + 1, j)
+        match wasm_fmap_int_get(local_owner, sym) {
+          Some(owner) =>
+            if owner != ui {
+              return true
+            }
+          None => ()
+        }
+      }
+      i = j
+    } else if c == 34 {
+      i = i + 1
+      while i < n {
+        let sc = ssa.code_unit_at(i)
+        if sc == 92 {
+          i = i + 2
+        } else if sc == 34 {
+          i = i + 1
+          break
+        } else {
+          i = i + 1
+        }
+      }
+    } else {
+      i = i + 1
+      while i < n && ssa.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      if i < n {
+        i = i + 1
+      }
+    }
+  }
+  false
+}
+
+///|
+pub fn wasm_disambig_b_stride(inp : WasmDisambigBInput, worker : Int, stride : Int) -> Bool {
+  let nu = inp.units.length()
+  let mut ui = worker
+  while ui < nu {
+    if wasm_disambig_b_check_unit(
+      inp.units[ui],
+      ui,
+      inp.local_owner,
+      inp.loc_bloom,
+      inp.min_loc_len,
+      inp.max_loc_len,
+    ) {
+      return true
+    }
+    ui = ui + stride
+  }
+  false
+}
+
+///|
+pub fn wasm_disambig_b_worksteal(inp : WasmDisambigBInput, cursor : AtomicInt) -> Bool {
+  let nu = inp.units.length()
+  while true {
+    let ui = cursor.fetch_add(1)
+    if ui >= nu {
+      break
+    }
+    if wasm_disambig_b_check_unit(
+      inp.units[ui],
+      ui,
+      inp.local_owner,
+      inp.loc_bloom,
+      inp.min_loc_len,
+      inp.max_loc_len,
+    ) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn wasm_dedup_dirty_stride(inp : WasmDedupDirtyInput, worker : Int, stride : Int) -> ImmArray[Int] {
+  let dirty : Array[Int] = []
+  let seen : Map[Int, Bool] = Map([])
+  let n = inp.cand_lis.length()
+  let mut k = worker
+  while k < n {
+    let bk = inp.cand_bkeys[k]
+    if !seen.contains(bk) {
+      let li = inp.cand_lis[k]
+      if wasm_span_refs_any_sym_bloom_fmap(
+        inp.units[inp.fidx.f_unit[li]],
+        inp.fidx.f_ba[li],
+        inp.fidx.f_bb[li],
+        inp.bloom,
+        inp.min_len,
+        inp.max_len,
+        inp.targets,
+      ) {
+        seen.set(bk, true)
+        dirty.push(bk)
+      }
+    }
+    k = k + stride
+  }
+  ImmArray::from_array(dirty)
+}
+
+///|
+fn wasm_outline_one_cand(
+  inp : WasmOutlineInput,
+  ci : Int,
+  empty_tys : Array[Int],
+  empty_called : Map[String, Bool],
+  cis : Array[Int],
+  did_ol_arr : Array[Bool],
+  drop_masks : Array[Int64],
+  extra_counts : Array[Int],
+  packed_funcs : Array[WasmFunc],
+) -> Unit {
+  let li = inp.cand_lis[ci]
+  let f0 = wasm_materialize_live_func_idx(inp.units, inp.fidx, li, inp.aliases, empty_tys)
+  let mut did_ol = false
+  let local_extras : Array[WasmFunc] = []
+  let f = if inp.cand_can_ol[ci] {
+    let clen = inp.cfg_lens[ci]
+    let pre_ple : Array[Int] = []
+    if clen > 0 {
+      let coff = inp.cfg_offs[ci]
+      let mut j = 0
+      while j < clen {
+        pre_ple.push(inp.cfg_flat[coff + j])
+        j = j + 1
+      }
+    }
+    let local_existing : Map[String, Bool] = Map([])
+    let local_seq : Array[Int] = [0]
+    let (nf, ol) = wasm_outline_one_func_ex(
+      f0,
+      empty_called,
+      local_existing,
+      local_seq,
+      local_extras,
+      None,
+      "__pion_ol___tmp_",
+      pre_ple,
+    )
+    did_ol = ol
+    nf
+  } else {
+    f0
+  }
+  let dm = if inp.cand_is_drop[ci] { wasm_try_extract_slot_drop_mask(f) } else { 0L }
+  if did_ol || dm != 0L {
+    cis.push(ci)
+    did_ol_arr.push(did_ol)
+    drop_masks.push(dm)
+    if did_ol {
+      extra_counts.push(local_extras.length())
+      packed_funcs.push(f)
+      let mut ei = 0
+      while ei < local_extras.length() {
+        packed_funcs.push(local_extras[ei])
+        ei = ei + 1
+      }
+    } else {
+      extra_counts.push(0)
+    }
+  }
+}
+
+///|
+pub fn wasm_outline_stride(inp : WasmOutlineInput, worker : Int, stride : Int) -> WasmOutlineChunk {
+  let empty_tys : Array[Int] = []
+  let empty_called : Map[String, Bool] = Map([])
+  let cis : Array[Int] = []
+  let did_ol_arr : Array[Bool] = []
+  let drop_masks : Array[Int64] = []
+  let extra_counts : Array[Int] = []
+  let packed_funcs : Array[WasmFunc] = []
+  let n = inp.cand_lis.length()
+  let mut ci = worker
+  while ci < n {
+    wasm_outline_one_cand(inp, ci, empty_tys, empty_called, cis, did_ol_arr, drop_masks, extra_counts, packed_funcs)
+    ci = ci + stride
+  }
+  let (blob, offs, _) = if packed_funcs.length() > 0 { wasm_pack_direct_funcs(packed_funcs) } else { ("", [], []) }
+  WasmOutlineChunk::{
+    cis: ImmArray::from_array(cis),
+    did_ol: ImmArray::from_array(did_ol_arr),
+    drop_masks: ImmArray::from_array(drop_masks),
+    extra_counts: ImmArray::from_array(extra_counts),
+    packed_blob: blob,
+    packed_offs: ImmArray::from_array(offs),
+  }
+}
+
+///|
+pub fn wasm_outline_worksteal(inp : WasmOutlineInput, cursor : AtomicInt) -> WasmOutlineChunk {
+  let empty_tys : Array[Int] = []
+  let empty_called : Map[String, Bool] = Map([])
+  let cis : Array[Int] = []
+  let did_ol_arr : Array[Bool] = []
+  let drop_masks : Array[Int64] = []
+  let extra_counts : Array[Int] = []
+  let packed_funcs : Array[WasmFunc] = []
+  let n = inp.cand_lis.length()
+  while true {
+    let ci = cursor.fetch_add(1)
+    if ci >= n {
+      break
+    }
+    wasm_outline_one_cand(inp, ci, empty_tys, empty_called, cis, did_ol_arr, drop_masks, extra_counts, packed_funcs)
+  }
+  let (blob, offs, _) = if packed_funcs.length() > 0 { wasm_pack_direct_funcs(packed_funcs) } else { ("", [], []) }
+  WasmOutlineChunk::{
+    cis: ImmArray::from_array(cis),
+    did_ol: ImmArray::from_array(did_ol_arr),
+    drop_masks: ImmArray::from_array(drop_masks),
+    extra_counts: ImmArray::from_array(extra_counts),
+    packed_blob: blob,
+    packed_offs: ImmArray::from_array(offs),
+  }
+}
+
+///|
+pub fn wasm_direct_calls_stride(inp : WasmDirectCallInput, worker : Int, stride : Int) -> ImmArray[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let n = inp.scan_lis.length()
+  let mut k = worker
+  while k < n {
+    let li = inp.scan_lis[k]
+    wasm_scan_direct_calls_span_bloom_fmap(
+      inp.units[inp.fidx.f_unit[li]],
+      inp.fidx.f_ba[li],
+      inp.fidx.f_bb[li],
+      inp.bloom,
+      inp.min_len,
+      inp.max_len,
+      inp.raw_to_canon,
+      seen,
+      out,
+    )
+    k = k + stride
+  }
+  ImmArray::from_array(out)
+}
+
+///|
+fn wasm_sig_dedup_key(prefix : String, dst_ty : Int, arg_tys : Array[Int]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_char('|')
+  sb.write_string(dst_ty.to_string())
+  sb.write_char('|')
+  let mut i = 0
+  while i < arg_tys.length() {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(arg_tys[i].to_string())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn wasm_is_special_addr_sym(sym : String) -> Bool {
+  if sym.starts_with("pion_") || sym.starts_with("__pion_rtw2_") || sym == "memset" || sym == "fflush" {
+    return true
+  }
+  let (mop, _) = wasm_native_float_math_op(sym)
+  mop != 0
+}
+
+///|
+fn wasm_should_skip_data_addr_fmap(
+  asym : String,
+  data_addrs : WasmFMapInt,
+  internal_defs : WasmFMapInt,
+  custom_imp_names : WasmFMapInt,
+) -> Bool {
+  data_addrs.mask >= 0 &&
+    wasm_fmap_int_contains(data_addrs, asym) &&
+    !wasm_fmap_int_contains(internal_defs, asym) &&
+    !wasm_fmap_int_contains(custom_imp_names, asym) &&
+    !wasm_is_special_addr_sym(asym)
+}
+
+///|
+fn wasm_scan_addr_tokens_range_fmap(
+  ssa : String,
+  start : Int,
+  end : Int,
+  aliases : WasmFMapStr,
+  data_addrs : WasmFMapInt,
+  internal_defs : WasmFMapInt,
+  custom_imp_names : WasmFMapInt,
+  fi : Int,
+  addr_fis : Array[Int],
+  addr_syms : Array[String],
+  addr_seen : Map[String, Bool],
+) -> Unit {
+  let has_al = aliases.mask >= 0
+  let mut i = start
+  while i < end {
+    if ssa.code_unit_at(i) == 36 {
+      let prev = if i > start { ssa.code_unit_at(i - 1) } else { 32 }
+      if prev == 32 || prev == 9 || prev == 44 {
+        let mut j = i + 1
+        while j < end {
+          let cj = ssa.code_unit_at(j)
+          if cj == 32 || cj == 9 || cj == 44 {
+            break
+          }
+          j = j + 1
+        }
+        if j > i + 1 {
+          let raw_tok = slice_str(ssa, i, j)
+          let tok = if has_al { wasm_rewrite_sym_ref_fmap(raw_tok, aliases) } else { raw_tok }
+          let asym = slice_str(tok, 1, tok.length())
+          if !addr_seen.contains(asym) &&
+            !wasm_should_skip_data_addr_fmap(asym, data_addrs, internal_defs, custom_imp_names) {
+            addr_seen.set(asym, true)
+            addr_fis.push(fi)
+            addr_syms.push(asym)
+          }
+        }
+        i = j
+        continue
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+pub fn wasm_layout_scan_range(inp : WasmLayoutScanInput, lo : Int, hi : Int) -> WasmLayoutScanChunk {
+  let ext_fis : Array[Int] = []
+  let ext_syms : Array[String] = []
+  let ext_dst_tys : Array[Int] = []
+  let ext_arg_lens : Array[Int] = []
+  let ext_arg_tys_flat : Array[Int] = []
+  let ext_seen : Map[String, Bool] = Map([])
+  let ind_fis : Array[Int] = []
+  let ind_dst_tys : Array[Int] = []
+  let ind_arg_lens : Array[Int] = []
+  let ind_arg_tys_flat : Array[Int] = []
+  let ind_seen : Map[String, Bool] = Map([])
+  let addr_fis : Array[Int] = []
+  let addr_syms : Array[String] = []
+  let addr_seen : Map[String, Bool] = Map([])
+  let has_al = inp.aliases.mask >= 0
+  let has_dead_icp = inp.fidx.dead_icp.mask >= 0
+  let mut fi = lo
+  while fi < hi {
+    if !inp.slot_skip[fi] {
+      let r = inp.slot_ref[fi]
+      let ssa = inp.units[inp.fidx.f_unit[r]]
+      let ba = inp.fidx.f_ba[r]
+      let bb = inp.fidx.f_bb[r]
+      let check_dead_icp = has_dead_icp && inp.slot_is_init_consts[fi]
+      let mut p = ba
+      while p < bb {
+        let mut eol = p
+        let mut hash_pos = -1
+        let mut has_dollar = false
+        let mut has_lparen = false
+        while eol < bb {
+          let c = ssa.code_unit_at(eol)
+          if c == 10 {
+            break
+          }
+          if hash_pos < 0 {
+            if c == 35 {
+              hash_pos = eol
+            } else if c == 36 {
+              has_dollar = true
+            } else if c == 40 {
+              has_lparen = true
+            }
+          }
+          eol = eol + 1
+        }
+        if has_dollar || has_lparen {
+          let ce = if hash_pos >= 0 { hash_pos } else { eol }
+          let la = wasm_skip_ws_range(ssa, p, ce)
+          let lb = wasm_rtrim_ws_range(ssa, la, ce)
+          if la < lb && ssa.code_unit_at(la) != 64 {
+            let mut is_call = false
+            let mut call_dst_ty = WASM_TY_VOID
+            let mut call_ac_a = la
+            if has_lparen {
+              if ssa.code_unit_at(la) == 37 {
+                let eq = wasm_find_char_range(ssa, 61, la, lb)
+                if eq >= 0 {
+                  let ty_a = wasm_skip_ws_range(ssa, eq + 1, lb)
+                  let sp1 = wasm_find_char_range(ssa, 32, ty_a, lb)
+                  if sp1 >= 0 {
+                    let op_a = wasm_skip_ws_range(ssa, sp1 + 1, lb)
+                    if wasm_starts_with_at(ssa, op_a, lb, "call ") {
+                      is_call = true
+                      call_dst_ty = wasm_parse_qbe_ty_span(ssa, ty_a, sp1)
+                      call_ac_a = wasm_skip_ws_range(ssa, op_a + 5, lb)
+                    }
+                  }
+                }
+              } else if wasm_starts_with_at(ssa, la, lb, "call ") {
+                is_call = true
+                call_dst_ty = WASM_TY_VOID
+                call_ac_a = wasm_skip_ws_range(ssa, la + 5, lb)
+              }
+            }
+            if is_call {
+              let lp = wasm_find_char_range(ssa, 40, call_ac_a, lb)
+              let rp = if lp >= 0 { wasm_find_char_range(ssa, 41, lp + 1, lb) } else { -1 }
+              if lp >= 0 && rp >= 0 {
+                let callee_b = wasm_rtrim_ws_range(ssa, call_ac_a, lp)
+                let raw_callee = slice_str(ssa, call_ac_a, callee_b)
+                let mut drop_dead = false
+                if check_dead_icp && raw_callee.length() > 1 && raw_callee.code_unit_at(0) == 36 {
+                  if wasm_skip_ws_range(ssa, lp + 1, rp) == rp {
+                    let raw_csym = slice_str(raw_callee, 1, raw_callee.length())
+                    if raw_csym.starts_with("pion_icp_") && wasm_fmap_int_contains(inp.fidx.dead_icp, raw_csym) {
+                      drop_dead = true
+                    }
+                  }
+                }
+                if !drop_dead && raw_callee.length() > 0 {
+                  if raw_callee.code_unit_at(0) == 36 {
+                    let callee = if has_al { wasm_rewrite_sym_ref_fmap(raw_callee, inp.aliases) } else { raw_callee }
+                    let sym = slice_str(callee, 1, callee.length())
+                    if wasm_fmap_int_contains(inp.internal_defs, sym) {
+                      if has_dollar {
+                        wasm_scan_addr_tokens_range_fmap(
+                          ssa, lp + 1, rp, inp.aliases, inp.data_addrs, inp.internal_defs,
+                          inp.custom_imp_names, fi, addr_fis, addr_syms, addr_seen,
+                        )
+                      }
+                    } else {
+                      let cargs : Array[String] = [callee]
+                      let arg_tys : Array[Int] = []
+                      wasm_parse_call_args_span(ssa, lp + 1, rp, cargs, arg_tys)
+                      let ekey = wasm_sig_dedup_key(sym, call_dst_ty, arg_tys)
+                      if !ext_seen.contains(ekey) {
+                        ext_seen.set(ekey, true)
+                        ext_fis.push(fi)
+                        ext_syms.push(sym)
+                        ext_dst_tys.push(call_dst_ty)
+                        ext_arg_lens.push(arg_tys.length())
+                        let mut ti = 0
+                        while ti < arg_tys.length() {
+                          ext_arg_tys_flat.push(arg_tys[ti])
+                          ti = ti + 1
+                        }
+                      }
+                      if has_dollar {
+                        let mut ai_op = 1
+                        while ai_op < cargs.length() {
+                          let op_raw = cargs[ai_op]
+                          if op_raw.length() > 1 && op_raw.code_unit_at(0) == 36 {
+                            let op_a = if has_al { wasm_rewrite_sym_ref_fmap(op_raw, inp.aliases) } else { op_raw }
+                            let asym = slice_str(op_a, 1, op_a.length())
+                            if !addr_seen.contains(asym) &&
+                              !wasm_should_skip_data_addr_fmap(
+                                asym, inp.data_addrs, inp.internal_defs, inp.custom_imp_names,
+                              ) {
+                              addr_seen.set(asym, true)
+                              addr_fis.push(fi)
+                              addr_syms.push(asym)
+                            }
+                          }
+                          ai_op = ai_op + 1
+                        }
+                      }
+                    }
+                  } else {
+                    let cargs : Array[String] = [raw_callee]
+                    let arg_tys : Array[Int] = []
+                    wasm_parse_call_args_span(ssa, lp + 1, rp, cargs, arg_tys)
+                    let ikey = wasm_sig_dedup_key("", call_dst_ty, arg_tys)
+                    if !ind_seen.contains(ikey) {
+                      ind_seen.set(ikey, true)
+                      ind_fis.push(fi)
+                      ind_dst_tys.push(call_dst_ty)
+                      ind_arg_lens.push(arg_tys.length())
+                      let mut ti = 0
+                      while ti < arg_tys.length() {
+                        ind_arg_tys_flat.push(arg_tys[ti])
+                        ti = ti + 1
+                      }
+                    }
+                    if has_dollar {
+                      let mut ai_op = 1
+                      while ai_op < cargs.length() {
+                        let op_raw = cargs[ai_op]
+                        if op_raw.length() > 1 && op_raw.code_unit_at(0) == 36 {
+                          let op_a = if has_al { wasm_rewrite_sym_ref_fmap(op_raw, inp.aliases) } else { op_raw }
+                          let asym = slice_str(op_a, 1, op_a.length())
+                          if !addr_seen.contains(asym) &&
+                            !wasm_should_skip_data_addr_fmap(
+                              asym, inp.data_addrs, inp.internal_defs, inp.custom_imp_names,
+                            ) {
+                            addr_seen.set(asym, true)
+                            addr_fis.push(fi)
+                            addr_syms.push(asym)
+                          }
+                        }
+                        ai_op = ai_op + 1
+                      }
+                    }
+                  }
+                }
+              }
+            } else if has_dollar {
+              wasm_scan_addr_tokens_range_fmap(
+                ssa, la, lb, inp.aliases, inp.data_addrs, inp.internal_defs, inp.custom_imp_names,
+                fi, addr_fis, addr_syms, addr_seen,
+              )
+            }
+          }
+        }
+        p = if eol < bb { eol + 1 } else { bb }
+      }
+    }
+    fi = fi + 1
+  }
+  WasmLayoutScanChunk::{
+    ext_fis: ImmArray::from_array(ext_fis),
+    ext_syms: ImmArray::from_array(ext_syms),
+    ext_dst_tys: ImmArray::from_array(ext_dst_tys),
+    ext_arg_lens: ImmArray::from_array(ext_arg_lens),
+    ext_arg_tys_flat: ImmArray::from_array(ext_arg_tys_flat),
+    ind_fis: ImmArray::from_array(ind_fis),
+    ind_dst_tys: ImmArray::from_array(ind_dst_tys),
+    ind_arg_lens: ImmArray::from_array(ind_arg_lens),
+    ind_arg_tys_flat: ImmArray::from_array(ind_arg_tys_flat),
+    addr_fis: ImmArray::from_array(addr_fis),
+    addr_syms: ImmArray::from_array(addr_syms),
+  }
+}
+
+///|
 pub fn wasm_par_hooks_serial() -> WasmParHooks {
   WasmParHooks::{
     parallel: false,
+    run_p1_index: fn(inp : WasmP1IndexInput) -> Array[WasmP1IndexChunk] {
+      [wasm_p1_index_stride(inp, 0, 1)]
+    },
+    run_disambig_b: fn(inp : WasmDisambigBInput) -> Array[Bool] {
+      [wasm_disambig_b_stride(inp, 0, 1)]
+    },
+    run_dedup_dirty: fn(inp : WasmDedupDirtyInput) -> Array[ImmArray[Int]] {
+      [wasm_dedup_dirty_stride(inp, 0, 1)]
+    },
     run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
       [wasm_dedup_r0_stride(inp, 0, 1)]
     },
     run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
       [wasm_dedup_fp_stride(inp, 0, 1)]
+    },
+    run_outline: fn(inp : WasmOutlineInput) -> Array[WasmOutlineChunk] {
+      [wasm_outline_stride(inp, 0, 1)]
+    },
+    run_direct_calls: fn(inp : WasmDirectCallInput) -> Array[ImmArray[String]] {
+      [wasm_direct_calls_stride(inp, 0, 1)]
+    },
+    run_layout_scan: fn(inp : WasmLayoutScanInput) -> Array[WasmLayoutScanChunk] {
+      [wasm_layout_scan_range(inp, 0, inp.slot_ref.length())]
     },
     run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
       [wasm_compile_stride(inp, 0, 1)]
@@ -17913,6 +19135,9 @@ fn wasm_stream_dedup_and_prepare(
   let cfg_cache : Map[String, Array[Int]] = Map([])
   let mut prev_bucket_cnt : Map[Int, Int] = Map([])
   let mut changed_raw_syms : Map[String, Bool] = Map([])
+  let mut changed_raw_sym_keys : Array[String] = []
+  let all_fn_aliases : Map[String, String] = Map([])
+  let all_fn_alias_keys : Array[String] = []
   let mut r0_aliases_fmap = wasm_fmap_str_empty()
   let mut round = 0
   while round < 6 {
@@ -18034,6 +19259,24 @@ fn wasm_stream_dedup_and_prepare(
         }
       }
     } else {
+      let dirty_bloom = sd_bloom_new()
+      let mut min_dlen = 2147483647
+      let mut max_dlen = 0
+      let mut dki = 0
+      while dki < changed_raw_sym_keys.length() {
+        let dk = changed_raw_sym_keys[dki]
+        let dl = dk.length()
+        if dl < min_dlen {
+          min_dlen = dl
+        }
+        if dl > max_dlen {
+          max_dlen = dl
+        }
+        sd_bloom_add(dirty_bloom, dk)
+        dki = dki + 1
+      }
+      let dirty_cand_lis : Array[Int] = []
+      let dirty_cand_bkeys : Array[Int] = []
       let mut ai = 0
       while ai < active.length() {
         let li = active[ai]
@@ -18053,18 +19296,57 @@ fn wasm_stream_dedup_and_prepare(
               None => 0
             }
             bucket_cnt.set(bk, prev + 1)
-            if !bucket_dirty.contains(bk) &&
-              wasm_span_refs_any_sym_bool(
-                units[idx_live.f_unit[li]],
-                idx_live.f_ba[li],
-                idx_live.f_bb[li],
-                changed_raw_syms,
-              ) {
-              bucket_dirty.set(bk, true)
+            if changed_raw_sym_keys.length() > 0 {
+              dirty_cand_lis.push(li)
+              dirty_cand_bkeys.push(bk)
             }
           }
         }
         ai = ai + 1
+      }
+      if use_par_dedup && dirty_cand_lis.length() >= 64 {
+        let d_chunks = (par_hooks.run_dedup_dirty)(
+          WasmDedupDirtyInput::{
+            units: units_imm,
+            fidx: fidx,
+            cand_lis: ImmArray::from_array(dirty_cand_lis),
+            cand_bkeys: ImmArray::from_array(dirty_cand_bkeys),
+            bloom: ImmArray::from_array(dirty_bloom),
+            min_len: min_dlen,
+            max_len: max_dlen,
+            targets: wasm_fmap_int_from_bool_map(changed_raw_syms),
+          },
+        )
+        let mut dci = 0
+        while dci < d_chunks.length() {
+          let ch = d_chunks[dci]
+          let mut j = 0
+          while j < ch.length() {
+            bucket_dirty.set(ch[j], true)
+            j = j + 1
+          }
+          dci = dci + 1
+        }
+      } else {
+        let mut dci = 0
+        while dci < dirty_cand_lis.length() {
+          let bk = dirty_cand_bkeys[dci]
+          if !bucket_dirty.contains(bk) {
+            let li = dirty_cand_lis[dci]
+            if wasm_span_refs_any_sym_bloom(
+              units[idx_live.f_unit[li]],
+              idx_live.f_ba[li],
+              idx_live.f_bb[li],
+              dirty_bloom,
+              min_dlen,
+              max_dlen,
+              changed_raw_syms,
+            ) {
+              bucket_dirty.set(bk, true)
+            }
+          }
+          dci = dci + 1
+        }
       }
     }
     prev_bucket_cnt = bucket_cnt
@@ -18154,8 +19436,9 @@ fn wasm_stream_dedup_and_prepare(
       break
     }
 
-    // Compress transitive alias chains into `aliases` and record every raw symbol whose target changed
+    // Compress transitive alias chains into `aliases` (and `all_fn_aliases` for 1x final data rewrite)
     let next_changed : Map[String, Bool] = Map([])
+    let next_changed_keys : Array[String] = []
     let mut ki = 0
     while ki < alias_keys.length() {
       let k = alias_keys[ki]
@@ -18164,8 +19447,24 @@ fn wasm_stream_dedup_and_prepare(
           match fn_aliases.get(v) {
             Some(v2) => {
               aliases.set(k, v2)
-              next_changed.set(k, true)
+              if !next_changed.contains(k) {
+                next_changed.set(k, true)
+                next_changed_keys.push(k)
+              }
             }
+            None => ()
+          }
+        None => ()
+      }
+      ki = ki + 1
+    }
+    ki = 0
+    while ki < all_fn_alias_keys.length() {
+      let k = all_fn_alias_keys[ki]
+      match all_fn_aliases.get(k) {
+        Some(v) =>
+          match fn_aliases.get(v) {
+            Some(v2) => all_fn_aliases.set(k, v2)
             None => ()
           }
         None => ()
@@ -18181,12 +19480,24 @@ fn wasm_stream_dedup_and_prepare(
             alias_keys.push(fk)
           }
           aliases.set(fk, fv)
-          next_changed.set(fk, true)
+          if !all_fn_aliases.contains(fk) {
+            all_fn_alias_keys.push(fk)
+          }
+          all_fn_aliases.set(fk, fv)
+          if !next_changed.contains(fk) {
+            next_changed.set(fk, true)
+            next_changed_keys.push(fk)
+          }
         }
         None => ()
       }
       ki = ki + 1
     }
+    changed_raw_syms = next_changed
+    changed_raw_sym_keys = next_changed_keys
+    round = round + 1
+  }
+  if all_fn_aliases.length() > 0 {
     di = 0
     while di < dedup_datas.length() {
       let items = dedup_datas[di].items
@@ -18194,7 +19505,7 @@ fn wasm_stream_dedup_and_prepare(
       while ii < items.length() {
         let r = items[ii].raw
         if r.length() > 1 && r.code_unit_at(0) == 36 {
-          let nr = wasm_rewrite_sym_ref(r, fn_aliases)
+          let nr = wasm_rewrite_sym_ref(r, all_fn_aliases)
           if nr != r {
             items[ii] = WasmDataItem::{ kind: items[ii].kind, raw: nr }
           }
@@ -18203,8 +19514,15 @@ fn wasm_stream_dedup_and_prepare(
       }
       di = di + 1
     }
-    changed_raw_syms = next_changed
-    round = round + 1
+  }
+  let final_aliases_fmap = if use_par_dedup {
+    if round == 0 {
+      r0_aliases_fmap
+    } else {
+      wasm_fmap_str_from_map(aliases)
+    }
+  } else {
+    wasm_fmap_str_empty()
   }
   on_stage("wasm_dedup_module(funcs=" + active.length().to_string() + ",datas=" + dedup_datas.length().to_string() + ")")
 
@@ -18242,6 +19560,9 @@ fn wasm_stream_dedup_and_prepare(
   let ol_seq_box : Array[Int] = [0]
   let cand_drop_masks : Map[String, Int64] = Map([])
   let cand_drop_names : Array[String] = []
+  let ol_cand_lis : Array[Int] = []
+  let ol_cand_can : Array[Bool] = []
+  let ol_cand_drop : Array[Bool] = []
   ai = 0
   while ai < active.length() {
     let li = active[ai]
@@ -18250,6 +19571,145 @@ fn wasm_stream_dedup_and_prepare(
     let can_ol = !called_in_loop.contains(fname) && live_has_nested_loop[li]
     let is_drop = !fexp && wasm_is_slot_drop_prefix(fname)
     if can_ol || is_drop {
+      ol_cand_lis.push(li)
+      ol_cand_can.push(can_ol)
+      ol_cand_drop.push(is_drop)
+    }
+    ai = ai + 1
+  }
+  if use_par_dedup && ol_cand_lis.length() >= 8 {
+    let cfg_offs : Array[Int] = []
+    let cfg_lens : Array[Int] = []
+    let cfg_flat : Array[Int] = []
+    let mut oci = 0
+    while oci < ol_cand_lis.length() {
+      let li = ol_cand_lis[oci]
+      if ol_cand_can[oci] {
+        match cfg_cache.get(idx_live.f_name[li]) {
+          Some(ple) => {
+            cfg_offs.push(cfg_flat.length())
+            cfg_lens.push(ple.length())
+            let mut j = 0
+            while j < ple.length() {
+              cfg_flat.push(ple[j])
+              j = j + 1
+            }
+          }
+          None => {
+            cfg_offs.push(0)
+            cfg_lens.push(0)
+          }
+        }
+      } else {
+        cfg_offs.push(0)
+        cfg_lens.push(0)
+      }
+      oci = oci + 1
+    }
+    let ol_chunks = (par_hooks.run_outline)(
+      WasmOutlineInput::{
+        units: units_imm,
+        fidx: fidx,
+        aliases: final_aliases_fmap,
+        cand_lis: ImmArray::from_array(ol_cand_lis),
+        cand_can_ol: ImmArray::from_array(ol_cand_can),
+        cand_is_drop: ImmArray::from_array(ol_cand_drop),
+        cfg_offs: ImmArray::from_array(cfg_offs),
+        cfg_lens: ImmArray::from_array(cfg_lens),
+        cfg_flat: ImmArray::from_array(cfg_flat),
+      },
+    )
+    // Index sparse chunk outputs by `ci` so main thread assigns `__pion_ol_<seq>` in exact `ai` order.
+    let res_chunk : Map[Int, Int] = Map([])
+    let res_idx : Map[Int, Int] = Map([])
+    let res_pack_idx : Map[Int, Int] = Map([])
+    let mut chi = 0
+    while chi < ol_chunks.length() {
+      let ch = ol_chunks[chi]
+      let mut p_idx = 0
+      let mut k = 0
+      while k < ch.cis.length() {
+        let ci = ch.cis[k]
+        res_chunk.set(ci, chi)
+        res_idx.set(ci, k)
+        res_pack_idx.set(ci, p_idx)
+        if ch.did_ol[k] {
+          p_idx = p_idx + 1 + ch.extra_counts[k]
+        }
+        k = k + 1
+      }
+      chi = chi + 1
+    }
+    oci = 0
+    while oci < ol_cand_lis.length() {
+      match res_chunk.get(oci) {
+        Some(c_id) => {
+          let ch = ol_chunks[c_id]
+          let k = match res_idx.get(oci) { Some(v) => v; None => 0 }
+          let p_idx = match res_pack_idx.get(oci) { Some(v) => v; None => 0 }
+          let li = ol_cand_lis[oci]
+          let fname = idx_live.f_name[li]
+          if ch.did_ol[k] {
+            let nf = wasm_unpack_direct_func(ch.packed_blob, ch.packed_offs[p_idx])
+            let ecnt = ch.extra_counts[k]
+            let tmp_to_real : Map[String, String] = Map([])
+            let mut ej = 0
+            while ej < ecnt {
+              let ef = wasm_unpack_direct_func(ch.packed_blob, ch.packed_offs[p_idx + 1 + ej])
+              while existing_names.contains("__pion_ol_" + ol_seq_box[0].to_string()) {
+                ol_seq_box[0] = ol_seq_box[0] + 1
+              }
+              let real_name = "__pion_ol_" + ol_seq_box[0].to_string()
+              existing_names.set(real_name, true)
+              cfg_cache.remove(real_name)
+              ol_seq_box[0] = ol_seq_box[0] + 1
+              tmp_to_real.set("$" + ef.name, "$" + real_name)
+              extra_funcs.push(WasmFunc::{
+                name: real_name,
+                exported: ef.exported,
+                ret_ty: ef.ret_ty,
+                param_names: ef.param_names,
+                param_tys: ef.param_tys,
+                blocks: ef.blocks,
+              })
+              ej = ej + 1
+            }
+            let mut bi = 0
+            while bi < nf.blocks.length() {
+              let insts = nf.blocks[bi].insts
+              let mut ii = 0
+              while ii < insts.length() {
+                let inst = insts[ii]
+                if inst.op == "call" && inst.args.length() > 0 {
+                  match tmp_to_real.get(inst.args[0]) {
+                    Some(rn) => inst.args[0] = rn
+                    None => ()
+                  }
+                }
+                ii = ii + 1
+              }
+              bi = bi + 1
+            }
+            outlined_overrides.set(li, nf)
+            cfg_cache.remove(fname)
+          }
+          let dm = ch.drop_masks[k]
+          if dm != 0L {
+            cand_drop_masks.set(fname, dm)
+            cand_drop_names.push(fname)
+          }
+        }
+        None => ()
+      }
+      oci = oci + 1
+    }
+  } else {
+    let mut oci = 0
+    while oci < ol_cand_lis.length() {
+      let li = ol_cand_lis[oci]
+      let fname = idx_live.f_name[li]
+      let can_ol = ol_cand_can[oci]
+      let is_drop = ol_cand_drop[oci]
       let f0 = wasm_materialize_live_func(units, idx_live, li, aliases, empty_tys)
       let f = if can_ol {
         let (nf, did_ol) = wasm_outline_one_func(
@@ -18275,11 +19735,12 @@ fn wasm_stream_dedup_and_prepare(
           cand_drop_names.push(f.name)
         }
       }
+      oci = oci + 1
     }
-    ai = ai + 1
   }
   let direct_called : Map[String, Bool] = Map([])
   if cand_drop_names.length() > 0 {
+    let scan_lis : Array[Int] = []
     ai = 0
     while ai < active.length() {
       let li = active[ai]
@@ -18302,17 +19763,80 @@ fn wasm_stream_dedup_and_prepare(
             dbi = dbi + 1
           }
         }
-        None =>
+        None => scan_lis.push(li)
+      }
+      ai = ai + 1
+    }
+    if scan_lis.length() > 0 {
+      let raw_to_canon : Map[String, String] = Map([])
+      let dc_bloom = sd_bloom_new()
+      let mut min_clen = 2147483647
+      let mut max_clen = 0
+      let mut ci = 0
+      while ci < cand_drop_names.length() {
+        let dn = cand_drop_names[ci]
+        raw_to_canon.set(dn, dn)
+        sd_bloom_add(dc_bloom, dn)
+        let dl = dn.length()
+        if dl < min_clen { min_clen = dl }
+        if dl > max_clen { max_clen = dl }
+        ci = ci + 1
+      }
+      let mut aki2 = 0
+      while aki2 < alias_keys.length() {
+        let ak = alias_keys[aki2]
+        match aliases.get(ak) {
+          Some(av) =>
+            if cand_drop_masks.contains(av) {
+              raw_to_canon.set(ak, av)
+              sd_bloom_add(dc_bloom, ak)
+              let al = ak.length()
+              if al < min_clen { min_clen = al }
+              if al > max_clen { max_clen = al }
+            }
+          None => ()
+        }
+        aki2 = aki2 + 1
+      }
+      if use_par_dedup && scan_lis.length() >= 64 {
+        let dc_chunks = (par_hooks.run_direct_calls)(
+          WasmDirectCallInput::{
+            units: units_imm,
+            fidx: fidx,
+            scan_lis: ImmArray::from_array(scan_lis),
+            bloom: ImmArray::from_array(dc_bloom),
+            min_len: min_clen,
+            max_len: max_clen,
+            raw_to_canon: wasm_fmap_str_from_map(raw_to_canon),
+          },
+        )
+        let mut dci = 0
+        while dci < dc_chunks.length() {
+          let ch = dc_chunks[dci]
+          let mut j = 0
+          while j < ch.length() {
+            direct_called.set(ch[j], true)
+            j = j + 1
+          }
+          dci = dci + 1
+        }
+      } else {
+        let mut si = 0
+        while si < scan_lis.length() {
+          let li = scan_lis[si]
           wasm_scan_direct_calls_span(
             units[idx_live.f_unit[li]],
             idx_live.f_ba[li],
             idx_live.f_bb[li],
-            aliases,
-            cand_drop_masks,
+            dc_bloom,
+            min_clen,
+            max_clen,
+            raw_to_canon,
             direct_called,
           )
+          si = si + 1
+        }
       }
-      ai = ai + 1
     }
     let mut ei = 0
     while ei < extra_funcs.length() {
@@ -18399,6 +19923,9 @@ fn wasm_stream_dedup_and_prepare(
     extra_funcs: extra_funcs,
     cfg_cache: cfg_cache,
     has_explicit_roots: has_explicit_roots,
+    units_imm: units_imm,
+    fidx: fidx,
+    aliases_fmap: final_aliases_fmap,
   }
 }
 
@@ -18613,6 +20140,10 @@ fn wasm_parse_custom_imports(units : Array[String], errs : Array[String]) -> Map
   let mut ui = 0
   while ui < units.length() {
     let ssa = units[ui]
+    if !ssa.contains("# pion_wasm_import $") {
+      ui = ui + 1
+      continue
+    }
     let n = ssa.length()
     let mut pos = 0
     while pos < n {
@@ -18709,6 +20240,10 @@ fn wasm_has_bad_rt_trim_extern(units : Array[String]) -> Bool {
   let mut ui = 0
   while ui < units.length() {
     let ssa = units[ui]
+    if !ssa.contains("# pion_wasm_extern $pion_rt_trim ") {
+      ui = ui + 1
+      continue
+    }
     let n = ssa.length()
     let mut pos = 0
     while pos < n {
@@ -19049,6 +20584,9 @@ fn wasm_scan_addr_tokens_range(
   a : Int,
   b : Int,
   aliases : Map[String, String],
+  data_addrs : Map[String, Int],
+  internal_def_set : Map[String, Int],
+  custom_imports : Map[String, WasmCustomImport],
   addr_taken_syms : Array[String],
   addr_taken_seen : Map[String, Bool],
 ) -> Unit {
@@ -19069,7 +20607,11 @@ fn wasm_scan_addr_tokens_range(
           let raw_tok = slice_str(ssa, i, j)
           let tok = if aliases.length() > 0 { wasm_rewrite_sym_ref(raw_tok, aliases) } else { raw_tok }
           let asym = slice_str(tok, 1, tok.length())
-          if !addr_taken_seen.contains(asym) {
+          if !addr_taken_seen.contains(asym) &&
+            !(data_addrs.contains(asym) &&
+              !internal_def_set.contains(asym) &&
+              !custom_imports.contains(asym) &&
+              !wasm_is_special_addr_sym(asym)) {
             addr_taken_seen.set(asym, true)
             addr_taken_syms.push(asym)
           }
@@ -19164,6 +20706,7 @@ fn wasm_scan_span_imports_and_addrs(
   aliases : Map[String, String],
   dead_icp_names : Map[String, Bool],
   internal_def_set : Map[String, Int],
+  data_addrs : Map[String, Int],
   prof_rc : Bool,
   prof_alloc : Bool,
   trap_panic : Bool,
@@ -19252,7 +20795,10 @@ fn wasm_scan_span_imports_and_addrs(
                 match internal_def_set.get(sym) {
                   Some(_) => {
                     if has_dollar {
-                      wasm_scan_addr_tokens_range(ssa, lp + 1, rp, aliases, addr_taken_syms, addr_taken_seen)
+                      wasm_scan_addr_tokens_range(
+                        ssa, lp + 1, rp, aliases, data_addrs, internal_def_set, custom_imports,
+                        addr_taken_syms, addr_taken_seen,
+                      )
                     }
                   }
                   None => {
@@ -19315,7 +20861,10 @@ fn wasm_scan_span_imports_and_addrs(
             }
           }
         } else if has_dollar {
-          wasm_scan_addr_tokens_range(ssa, la, lb, aliases, addr_taken_syms, addr_taken_seen)
+          wasm_scan_addr_tokens_range(
+            ssa, la, lb, aliases, data_addrs, internal_def_set, custom_imports, addr_taken_syms,
+            addr_taken_seen,
+          )
         }
       }
     }
@@ -19379,14 +20928,171 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let prof_rc = (prof_mask & WASM_PROF_RC) != 0
   let trap_panic = (wasm_flags & WASM_FLAG_TRAP_PANIC) != 0
   let plugin_abi = (wasm_flags & WASM_FLAG_PLUGIN_ABI) != 0
-  let mut safe_units = wasm_disambiguate_unit_locals(units)
+  let nu = units.length()
+  let mut p1_by_unit : Array[WasmP1UnitChunk] = []
+  let mut safe_units = units
+  let use_par_p1 = par_hooks.parallel && nu >= 2
+  if use_par_p1 {
+    let units_imm_p1 = ImmArray::from_array(units)
+    let p1_chunks = (par_hooks.run_p1_index)(WasmP1IndexInput::{ units: units_imm_p1 })
+    let p1_map : Map[Int, WasmP1UnitChunk] = Map([])
+    let mut ci = 0
+    while ci < p1_chunks.length() {
+      let ch = p1_chunks[ci]
+      let mut k = 0
+      while k < ch.units.length() {
+        let uc = ch.units[k]
+        p1_map.set(uc.ui, uc)
+        k = k + 1
+      }
+      ci = ci + 1
+    }
+    let mut ui = 0
+    while ui < nu {
+      match p1_map.get(ui) {
+        Some(uc) => p1_by_unit.push(uc)
+        None => p1_by_unit.push(wasm_p1_index_unit(units[ui], ui))
+      }
+      ui = ui + 1
+    }
+    // Phase A (reusing Pass 1 per-unit index — zero second scan!)
+    let local_owner : Map[String, Int] = Map([])
+    let exports : Map[String, Bool] = Map([])
+    let loc_bloom = sd_bloom_new()
+    let mut min_loc_len = 2147483647
+    let mut max_loc_len = 0
+    let mut has_any_local = false
+    let mut fast_conflict = false
+    ui = 0
+    while ui < nu && !fast_conflict {
+      let uc = p1_by_unit[ui]
+      let mut k = 0
+      while k < uc.d_name.length() {
+        let def_sym = uc.d_name[k]
+        if uc.d_exp[k] {
+          exports.set(def_sym, true)
+          if local_owner.contains(def_sym) {
+            fast_conflict = true
+            break
+          }
+        } else {
+          has_any_local = true
+          if exports.contains(def_sym) {
+            fast_conflict = true
+            break
+          }
+          match local_owner.get(def_sym) {
+            Some(prev_ui) =>
+              if prev_ui != ui {
+                fast_conflict = true
+                break
+              }
+            None => {
+              local_owner.set(def_sym, ui)
+              let dl_len = def_sym.length()
+              if dl_len < min_loc_len { min_loc_len = dl_len }
+              if dl_len > max_loc_len { max_loc_len = dl_len }
+              sd_bloom_add(loc_bloom, def_sym)
+            }
+          }
+        }
+        k = k + 1
+      }
+      k = 0
+      while k < uc.f_name.length() && !fast_conflict {
+        let def_sym = uc.f_name[k]
+        if uc.f_exp[k] {
+          exports.set(def_sym, true)
+          if local_owner.contains(def_sym) {
+            fast_conflict = true
+            break
+          }
+        } else {
+          has_any_local = true
+          if exports.contains(def_sym) {
+            fast_conflict = true
+            break
+          }
+          match local_owner.get(def_sym) {
+            Some(prev_ui) =>
+              if prev_ui != ui {
+                fast_conflict = true
+                break
+              }
+            None => {
+              local_owner.set(def_sym, ui)
+              let dl_len = def_sym.length()
+              if dl_len < min_loc_len { min_loc_len = dl_len }
+              if dl_len > max_loc_len { max_loc_len = dl_len }
+              sd_bloom_add(loc_bloom, def_sym)
+            }
+          }
+        }
+        k = k + 1
+      }
+      ui = ui + 1
+    }
+    // Phase B: parallel Bloom-gated cross-unit local reference check
+    if !fast_conflict && has_any_local {
+      let b_inp = WasmDisambigBInput::{
+        units: units_imm_p1,
+        local_owner: wasm_fmap_int_from_int_map(local_owner),
+        loc_bloom: ImmArray::from_array(loc_bloom),
+        min_loc_len: min_loc_len,
+        max_loc_len: max_loc_len,
+      }
+      let b_res = (par_hooks.run_disambig_b)(b_inp)
+      let mut bi = 0
+      while bi < b_res.length() {
+        if b_res[bi] {
+          fast_conflict = true
+          break
+        }
+        bi = bi + 1
+      }
+    }
+    if fast_conflict {
+      safe_units = wasm_disambiguate_unit_locals(units)
+      p1_by_unit = []
+      let p1_chunks2 = (par_hooks.run_p1_index)(
+        WasmP1IndexInput::{ units: ImmArray::from_array(safe_units) },
+      )
+      let p1_map2 : Map[Int, WasmP1UnitChunk] = Map([])
+      let mut ci2 = 0
+      while ci2 < p1_chunks2.length() {
+        let ch = p1_chunks2[ci2]
+        let mut k = 0
+        while k < ch.units.length() {
+          let uc = ch.units[k]
+          p1_map2.set(uc.ui, uc)
+          k = k + 1
+        }
+        ci2 = ci2 + 1
+      }
+      let mut ui2 = 0
+      while ui2 < nu {
+        match p1_map2.get(ui2) {
+          Some(uc) => p1_by_unit.push(uc)
+          None => p1_by_unit.push(wasm_p1_index_unit(safe_units[ui2], ui2))
+        }
+        ui2 = ui2 + 1
+      }
+    }
+  } else {
+    safe_units = wasm_disambiguate_unit_locals(units)
+  }
   let custom_imp_errs : Array[String] = []
   let custom_imports = wasm_parse_custom_imports(safe_units, custom_imp_errs)
   if custom_imp_errs.length() > 0 {
     return Err(custom_imp_errs[0])
   }
   on_stage("disambiguate(units=" + safe_units.length().to_string() + ")")
-  let mut idx_live = wasm_index_live_units(safe_units, on_stage)
+  let mut idx_live = if use_par_p1 {
+    wasm_index_live_units_from_p1(safe_units, p1_by_unit, on_stage)
+  } else {
+    wasm_index_live_units(safe_units, on_stage)
+  }
+  p1_by_unit = []
   let mut stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage, par_hooks)
   let slot_drop_masks = stream.slot_drop_masks
   let mut n_funcs = stream.f_names.length()
@@ -19636,73 +21342,255 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let ind_call_dst_tys : Array[Int] = []
   let addr_taken_syms : Array[String] = []
   let addr_taken_seen : Map[String, Bool] = Map([])
-  fi = 0
-  while fi < n_funcs {
-    let r = stream.slot_ref[fi]
-    if stream.slot_is_extra[fi] {
-      wasm_scan_func_imports_and_addrs(
-        stream.extra_funcs[r],
-        internal_def_set,
-        prof_rc,
-        prof_alloc,
-        trap_panic,
-        plugin_abi,
-        custom_imports,
-        imp_order,
-        imp_param_tys,
-        imp_ret_ty,
-        ind_call_arg_tys,
-        ind_call_dst_tys,
-        addr_taken_syms,
-        addr_taken_seen,
-        u,
-      )
-    } else {
-      match stream.outlined_overrides.get(r) {
-        Some(ofn) =>
-          wasm_scan_func_imports_and_addrs(
-            ofn,
-            internal_def_set,
-            prof_rc,
-            prof_alloc,
-            trap_panic,
-            plugin_abi,
-            custom_imports,
-            imp_order,
-            imp_param_tys,
-            imp_ret_ty,
-            ind_call_arg_tys,
-            ind_call_dst_tys,
-            addr_taken_syms,
-            addr_taken_seen,
-            u,
-          )
-        None =>
-          wasm_scan_span_imports_and_addrs(
-            safe_units[idx_live.f_unit[r]],
-            idx_live.f_ba[r],
-            idx_live.f_bb[r],
-            stream.f_names[fi],
-            stream.aliases,
-            idx_live.dead_icp_names,
-            internal_def_set,
-            prof_rc,
-            prof_alloc,
-            trap_panic,
-            plugin_abi,
-            custom_imports,
-            imp_order,
-            imp_param_tys,
-            imp_ret_ty,
-            ind_call_arg_tys,
-            ind_call_dst_tys,
-            addr_taken_syms,
-            addr_taken_seen,
-            u,
-          )
-      }
+  let mut pre_data_addrs = wasm_fmap_int_empty()
+  if par_hooks.parallel && n_funcs >= 64 && stream.units_imm.length() > 0 {
+    pre_data_addrs = wasm_fmap_int_from_int_map(ctx.data_addrs)
+    let custom_imp_b : Map[String, Bool] = Map([])
+    let cks = custom_imports.keys()
+    let mut cki = 0
+    while cki < cks.length() {
+      custom_imp_b.set(cks[cki], true)
+      cki = cki + 1
     }
-    fi = fi + 1
+    let slot_skip : Array[Bool] = []
+    let slot_is_init_consts : Array[Bool] = []
+    fi = 0
+    while fi < n_funcs {
+      let skip = stream.slot_is_extra[fi] || stream.outlined_overrides.contains(stream.slot_ref[fi])
+      slot_skip.push(skip)
+      slot_is_init_consts.push(!skip && stream.f_names[fi].ends_with("init_consts"))
+      fi = fi + 1
+    }
+    let l_chunks = (par_hooks.run_layout_scan)(
+      WasmLayoutScanInput::{
+        units: stream.units_imm,
+        fidx: stream.fidx,
+        aliases: stream.aliases_fmap,
+        internal_defs: wasm_fmap_int_from_int_map(internal_def_set),
+        data_addrs: pre_data_addrs,
+        custom_imp_names: wasm_fmap_int_from_bool_map(custom_imp_b),
+        slot_is_init_consts: ImmArray::from_array(slot_is_init_consts),
+        slot_ref: ImmArray::from_array(stream.slot_ref),
+        slot_skip: ImmArray::from_array(slot_skip),
+      },
+    )
+    // Contiguous chunk cursors replay every deduplicated event at its exact `fi`
+    // alongside interleaved `extra_funcs` / `outlined_overrides` -> 100% identical order.
+    let n_ch = l_chunks.length()
+    let ch_ext_i : Array[Int] = []
+    let ch_ext_off : Array[Int] = []
+    let ch_ind_i : Array[Int] = []
+    let ch_ind_off : Array[Int] = []
+    let ch_addr_i : Array[Int] = []
+    let mut ci = 0
+    while ci < n_ch {
+      ch_ext_i.push(0)
+      ch_ext_off.push(0)
+      ch_ind_i.push(0)
+      ch_ind_off.push(0)
+      ch_addr_i.push(0)
+      ci = ci + 1
+    }
+    let mut cur_ch = 0
+    fi = 0
+    while fi < n_funcs {
+      if slot_skip[fi] {
+        let r = stream.slot_ref[fi]
+        if stream.slot_is_extra[fi] {
+          wasm_scan_func_imports_and_addrs(
+            stream.extra_funcs[r],
+            internal_def_set,
+            prof_rc,
+            prof_alloc,
+            trap_panic,
+            plugin_abi,
+            custom_imports,
+            imp_order,
+            imp_param_tys,
+            imp_ret_ty,
+            ind_call_arg_tys,
+            ind_call_dst_tys,
+            addr_taken_syms,
+            addr_taken_seen,
+            u,
+          )
+        } else {
+          match stream.outlined_overrides.get(r) {
+            Some(ofn) =>
+              wasm_scan_func_imports_and_addrs(
+                ofn,
+                internal_def_set,
+                prof_rc,
+                prof_alloc,
+                trap_panic,
+                plugin_abi,
+                custom_imports,
+                imp_order,
+                imp_param_tys,
+                imp_ret_ty,
+                ind_call_arg_tys,
+                ind_call_dst_tys,
+                addr_taken_syms,
+                addr_taken_seen,
+                u,
+              )
+            None => ()
+          }
+        }
+      } else {
+        while cur_ch < n_ch {
+          let ch = l_chunks[cur_ch]
+          let ei = ch_ext_i[cur_ch]
+          let ii = ch_ind_i[cur_ch]
+          let ai = ch_addr_i[cur_ch]
+          let has_e = ei < ch.ext_fis.length() && ch.ext_fis[ei] == fi
+          let has_i = ii < ch.ind_fis.length() && ch.ind_fis[ii] == fi
+          let has_a = ai < ch.addr_fis.length() && ch.addr_fis[ai] == fi
+          if has_e || has_i || has_a {
+            while ch_ext_i[cur_ch] < ch.ext_fis.length() && ch.ext_fis[ch_ext_i[cur_ch]] == fi {
+              let k = ch_ext_i[cur_ch]
+              let alen = ch.ext_arg_lens[k]
+              let aoff = ch_ext_off[cur_ch]
+              let arg_tys : Array[Int] = []
+              let mut j = 0
+              while j < alen {
+                arg_tys.push(ch.ext_arg_tys_flat[aoff + j])
+                j = j + 1
+              }
+              ch_ext_off[cur_ch] = aoff + alen
+              ch_ext_i[cur_ch] = k + 1
+              wasm_record_ext_call_sym(
+                ch.ext_syms[k],
+                arg_tys,
+                ch.ext_dst_tys[k],
+                prof_rc,
+                prof_alloc,
+                trap_panic,
+                plugin_abi,
+                custom_imports,
+                imp_order,
+                imp_param_tys,
+                imp_ret_ty,
+                u,
+              )
+            }
+            while ch_ind_i[cur_ch] < ch.ind_fis.length() && ch.ind_fis[ch_ind_i[cur_ch]] == fi {
+              let k = ch_ind_i[cur_ch]
+              let alen = ch.ind_arg_lens[k]
+              let aoff = ch_ind_off[cur_ch]
+              let arg_tys : Array[Int] = []
+              let mut j = 0
+              while j < alen {
+                arg_tys.push(ch.ind_arg_tys_flat[aoff + j])
+                j = j + 1
+              }
+              ch_ind_off[cur_ch] = aoff + alen
+              ch_ind_i[cur_ch] = k + 1
+              ind_call_arg_tys.push(arg_tys)
+              ind_call_dst_tys.push(ch.ind_dst_tys[k])
+            }
+            while ch_addr_i[cur_ch] < ch.addr_fis.length() && ch.addr_fis[ch_addr_i[cur_ch]] == fi {
+              let k = ch_addr_i[cur_ch]
+              let asym = ch.addr_syms[k]
+              ch_addr_i[cur_ch] = k + 1
+              if !addr_taken_seen.contains(asym) {
+                addr_taken_seen.set(asym, true)
+                addr_taken_syms.push(asym)
+              }
+            }
+            break
+          }
+          let done_e = ei >= ch.ext_fis.length()
+          let done_i = ii >= ch.ind_fis.length()
+          let done_a = ai >= ch.addr_fis.length()
+          if done_e && done_i && done_a {
+            cur_ch = cur_ch + 1
+          } else {
+            let next_e = if !done_e { ch.ext_fis[ei] } else { n_funcs }
+            let next_i = if !done_i { ch.ind_fis[ii] } else { n_funcs }
+            let next_a = if !done_a { ch.addr_fis[ai] } else { n_funcs }
+            let mut min_next = next_e
+            if next_i < min_next { min_next = next_i }
+            if next_a < min_next { min_next = next_a }
+            if min_next > fi {
+              break
+            }
+            cur_ch = cur_ch + 1
+          }
+        }
+      }
+      fi = fi + 1
+    }
+  } else {
+    fi = 0
+    while fi < n_funcs {
+      let r = stream.slot_ref[fi]
+      if stream.slot_is_extra[fi] {
+        wasm_scan_func_imports_and_addrs(
+          stream.extra_funcs[r],
+          internal_def_set,
+          prof_rc,
+          prof_alloc,
+          trap_panic,
+          plugin_abi,
+          custom_imports,
+          imp_order,
+          imp_param_tys,
+          imp_ret_ty,
+          ind_call_arg_tys,
+          ind_call_dst_tys,
+          addr_taken_syms,
+          addr_taken_seen,
+          u,
+        )
+      } else {
+        match stream.outlined_overrides.get(r) {
+          Some(ofn) =>
+            wasm_scan_func_imports_and_addrs(
+              ofn,
+              internal_def_set,
+              prof_rc,
+              prof_alloc,
+              trap_panic,
+              plugin_abi,
+              custom_imports,
+              imp_order,
+              imp_param_tys,
+              imp_ret_ty,
+              ind_call_arg_tys,
+              ind_call_dst_tys,
+              addr_taken_syms,
+              addr_taken_seen,
+              u,
+            )
+          None =>
+            wasm_scan_span_imports_and_addrs(
+              safe_units[idx_live.f_unit[r]],
+              idx_live.f_ba[r],
+              idx_live.f_bb[r],
+              stream.f_names[fi],
+              stream.aliases,
+              idx_live.dead_icp_names,
+              internal_def_set,
+              ctx.data_addrs,
+              prof_rc,
+              prof_alloc,
+              trap_panic,
+              plugin_abi,
+              custom_imports,
+              imp_order,
+              imp_param_tys,
+              imp_ret_ty,
+              ind_call_arg_tys,
+              ind_call_dst_tys,
+              addr_taken_syms,
+              addr_taken_seen,
+              u,
+            )
+        }
+      }
+      fi = fi + 1
+    }
   }
   // Also gather data-section `$sym` references into `addr_taken_syms` before finalizing
   // internal helpers, so address-taken pure-Wasm helpers / native math wrappers get emitted.
@@ -19723,7 +21611,11 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         } else {
           slice_str(s, 1, s.length())
         }
-        if !addr_taken_seen.contains(sym) {
+        if !addr_taken_seen.contains(sym) &&
+          !(ctx.data_addrs.contains(sym) &&
+            !internal_def_set.contains(sym) &&
+            !custom_imports.contains(sym) &&
+            !wasm_is_special_addr_sym(sym)) {
           addr_taken_seen.set(sym, true)
           addr_taken_syms.push(sym)
         }
@@ -21275,21 +23167,35 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       oi = oi + 1
     }
     let compile_inp_opt : Option[WasmCompileInput] = if n_par > 0 {
-      let compile_fidx = WasmLiveFuncIdx::{
-        f_unit: ImmArray::from_array(idx_live.f_unit),
-        f_name: ImmArray::from_array(idx_live.f_name),
-        f_exp: ImmArray::from_array(idx_live.f_exp),
-        f_ha: ImmArray::from_array(idx_live.f_ha),
-        f_hb: ImmArray::from_array(idx_live.f_hb),
-        f_ba: ImmArray::from_array(idx_live.f_ba),
-        f_bb: ImmArray::from_array(idx_live.f_bb),
-        dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+      let compile_units = if stream.units_imm.length() > 0 {
+        stream.units_imm
+      } else {
+        ImmArray::from_array(safe_units)
+      }
+      let compile_fidx = if stream.units_imm.length() > 0 {
+        stream.fidx
+      } else {
+        WasmLiveFuncIdx::{
+          f_unit: ImmArray::from_array(idx_live.f_unit),
+          f_name: ImmArray::from_array(idx_live.f_name),
+          f_exp: ImmArray::from_array(idx_live.f_exp),
+          f_ha: ImmArray::from_array(idx_live.f_ha),
+          f_hb: ImmArray::from_array(idx_live.f_hb),
+          f_ba: ImmArray::from_array(idx_live.f_ba),
+          f_bb: ImmArray::from_array(idx_live.f_bb),
+          dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+        }
+      }
+      let compile_aliases = if stream.units_imm.length() > 0 {
+        stream.aliases_fmap
+      } else {
+        wasm_fmap_str_from_map(stream.aliases)
       }
       Some(WasmCompileInput::{
-        ctx_send: wasm_snapshot_ctx(ctx),
-        units: ImmArray::from_array(safe_units),
+        ctx_send: wasm_snapshot_ctx_with_data(ctx, pre_data_addrs),
+        units: compile_units,
         fidx: compile_fidx,
-        aliases: wasm_fmap_str_from_map(stream.aliases),
+        aliases: compile_aliases,
         direct_blob: direct_blob,
         direct_offs: ImmArray::from_array(direct_offs_arr),
         par_fis: ImmArray::from_array(par_fis),
@@ -21407,6 +23313,18 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     extra_funcs: [],
     cfg_cache: Map([]),
     has_explicit_roots: false,
+    units_imm: ImmArray::new(),
+    fidx: WasmLiveFuncIdx::{
+      f_unit: ImmArray::new(),
+      f_name: ImmArray::new(),
+      f_exp: ImmArray::new(),
+      f_ha: ImmArray::new(),
+      f_hb: ImmArray::new(),
+      f_ba: ImmArray::new(),
+      f_bb: ImmArray::new(),
+      dead_icp: wasm_fmap_int_empty(),
+    },
+    aliases_fmap: wasm_fmap_str_empty(),
   }
   safe_units = []
   idx_live = WasmIndexedLive::{
