@@ -1,0 +1,678 @@
+///| Wall-clock checkpoints belong to the driver. Workers return timings with
+///| their existing completion messages, never by mutating this shared state.
+struct DrvCompileDiag {
+  started : Int64
+  phases : Map[String, Int64]
+  units : Array[DrvCompileUnitDiag]
+  reasons : Map[String, Int]
+  mut hits : Int
+  mut misses : Int
+  mut cas_scope : String
+  mut racy_stat_reads : Int
+  prior_sources : Map[String, String]
+  protected_outputs : Map[String, Bool]
+  mut uncertain_input_name : Bool
+}
+
+///|
+struct DrvCompileUnitDiag {
+  name : String
+  emit : Int64
+  rc : Int64
+  qbe : Int64
+  completed : Int64
+}
+
+///|
+fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] {
+  if path == "" {
+    return None
+  }
+  Some(DrvCompileDiag::{
+    started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
+    hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
+    protected_outputs: Map([]), uncertain_input_name: false,
+  })
+}
+
+///|
+fn drv_diag_record_output(world : World, diag : Option[DrvCompileDiag], p : String) -> Unit {
+  if p == "" {
+    return
+  }
+  match diag {
+    Some(d) => {
+      let canon = drv_cstub_canon_path(world, p)
+      if canon != "" {
+        d.protected_outputs.set(canon, true)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Strict structural validator for a prior `pionc.diag.compile.v1` JSON report:
+/// requires a complete JSON object (no trailing bytes) containing exclusively
+/// the 7 v1 top-level fields with matching JSON value types and
+/// `"schema": "pionc.diag.compile.v1"`.
+fn drv_diag_is_own_report_text(txt : String) -> Bool {
+  match drv_json_parse(txt) {
+    Ok(DjObj(keys, vals)) => {
+      let mut has_schema = false
+      let mut has_ok = false
+      let mut has_target = false
+      let mut has_wall = false
+      let mut has_crit = false
+      let mut has_top = false
+      let mut has_cas = false
+      let mut i = 0
+      while i < keys.length() {
+        let k = keys[i]
+        let v = vals[i]
+        if k == "schema" {
+          if has_schema {
+            return false
+          }
+          match v {
+            DjStr(s, _) =>
+            if s == "pionc.diag.compile.v1" {
+              has_schema = true
+            } else {
+              return false
+            }
+            _ => return false
+          }
+        } else if k == "ok" {
+          if has_ok {
+            return false
+          }
+          match v {
+            DjBool(_) => has_ok = true
+            _ => return false
+          }
+        } else if k == "target" {
+          if has_target {
+            return false
+          }
+          match v {
+            DjStr(_, _) => has_target = true
+            _ => return false
+          }
+        } else if k == "wall_ms" {
+          if has_wall {
+            return false
+          }
+          match v {
+            DjNum(_) => has_wall = true
+            _ => return false
+          }
+        } else if k == "critical_path" {
+          if has_crit {
+            return false
+          }
+          match v {
+            DjObj(_, _) => has_crit = true
+            _ => return false
+          }
+        } else if k == "top_units" {
+          if has_top {
+            return false
+          }
+          match v {
+            DjArr(_) => has_top = true
+            _ => return false
+          }
+        } else if k == "cas" {
+          if has_cas {
+            return false
+          }
+          match v {
+            DjObj(_, _) => has_cas = true
+            _ => return false
+          }
+        } else {
+          return false
+        }
+        i = i + 1
+      }
+      has_schema && has_ok && has_target && has_wall && has_crit && has_top && has_cas
+    }
+    _ => false
+  }
+}
+
+///|
+/// Bounds display labels inside `--diag-compile` JSON while preserving valid
+/// UTF-8 and the recognizable suffix (`...<tail>`), guaranteeing every emitted
+/// report stays strictly below the 64 KiB `drv_diag_publish_report` reader cap.
+fn drv_diag_cap_label(s : String, max_bytes : Int) -> String {
+  let n = s.length()
+  if n <= max_bytes || max_bytes < 4 {
+    return s
+  }
+  let mut start = n - (max_bytes - 3)
+  while start < n && (str_code_at(s, start) & 0xC0) == 0x80 {
+    start = start + 1
+  }
+  "..." + slice_str(s, start, n)
+}
+
+///|
+/// Split raw host path `p` (without lexically collapsing `..` before symlinks)
+/// into `(canonical_parent_dir, basename)`, respecting host path separators
+/// (only `/` on POSIX; `/` and `\` on Windows).
+fn drv_diag_parent_and_base(world : World, p : String) -> (String, String) {
+  let is_win = c_cli_is_windows() != 0
+  let is_sep = fn(ch : Int) -> Bool { ch == 47 || (is_win && ch == 92) }
+  let n = p.length()
+  let mut end = n
+  while end > 1 && is_sep(str_code_at(p, end - 1)) {
+    end = end - 1
+  }
+  let mut sep = end - 1
+  while sep >= 0 {
+    if is_sep(str_code_at(p, sep)) {
+      break
+    }
+    sep = sep - 1
+  }
+  if sep < 0 {
+    if is_win && end >= 2 && str_code_at(p, 1) == 58 {
+      let drive = slice_str(p, 0, 2)
+      let base = slice_str(p, 2, end)
+      if base == "" || base == "." || base == ".." {
+        return (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+      }
+      return (drv_cstub_canon_path(world, drive), base)
+    }
+    let base = slice_str(p, 0, end)
+    if base == "" || base == "." || base == ".." {
+      (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+    } else {
+      (drv_cstub_canon_path(world, "."), base)
+    }
+  } else {
+    let base = slice_str(p, sep + 1, end)
+    if base == "" || base == "." || base == ".." {
+      return (drv_cstub_canon_path(world, slice_str(p, 0, end)), "")
+    }
+    let parent = if sep == 0 {
+      slice_str(p, 0, 1)
+    } else if is_win && sep == 2 && str_code_at(p, 1) == 58 {
+      slice_str(p, 0, 3)
+    } else {
+      slice_str(p, 0, sep)
+    }
+    (drv_cstub_canon_path(world, parent), base)
+  }
+}
+
+///|
+/// Return `1` when `path_a` and `path_b` denote the same directory entry even
+/// if the file does not exist yet (using the real parent directory's case and
+/// normalization rules via `pion_cli_same_absent_name`), `0` when confirmed
+/// distinct, or `-1` when the directory probe could not execute.
+fn drv_diag_same_target_path(
+  world : World,
+  path_a : String,
+  canon_a : String,
+  path_b : String,
+) -> Int {
+  if canon_a != "" && drv_cstub_canon_path(world, path_b) == canon_a {
+    return 1
+  }
+  let (pa, ba) = drv_diag_parent_and_base(world, path_a)
+  let (pb, bb) = drv_diag_parent_and_base(world, path_b)
+  if pa == "" || pa != pb || ba == "" || bb == "" {
+    return 0
+  }
+  if ba == bb {
+    return 1
+  }
+  c_cli_same_absent_name(drv_cpath(pa), drv_cpath(ba), drv_cpath(bb))
+}
+
+///|
+/// Return true when `child_dir` is equal to `root_dir` or nested directly beneath it,
+/// using host path separator rules (only `/` on POSIX; `/` and `\` on Windows).
+fn drv_diag_dir_within(child_dir : String, root_dir : String) -> Bool {
+  if child_dir == "" || root_dir == "" {
+    return false
+  }
+  if child_dir == root_dir {
+    return true
+  }
+  let rn = root_dir.length()
+  if child_dir.length() <= rn {
+    return false
+  }
+  if !drv_starts_with(child_dir, root_dir) {
+    return false
+  }
+  let is_win = c_cli_is_windows() != 0
+  let is_sep = fn(ch : Int) -> Bool { ch == 47 || (is_win && ch == 92) }
+  is_sep(str_code_at(child_dir, rn)) || is_sep(str_code_at(root_dir, rn - 1))
+}
+
+///|
+/// Pre-check reserving explicit input paths (even if absent) and build-discovered
+/// manifest/lock/source names (`pion.toml`, `pion.lock`, `*.pion`) inside any
+/// target directory tree so `--diag-compile` never alters a subsequent build.
+/// Returns `1` on confirmed overlap, `0` when confirmed clean, or `-1` when a
+/// non-ASCII absent-name probe could not execute (so publishing skips creating
+/// a missing file with a warning while still allowing verified existing reports
+/// to refresh in place).
+fn drv_diag_overlaps_reserved_inputs(
+  world : World,
+  diag_path : String,
+  diag_canon : String,
+  raw_targets : Array[String],
+  targets : Array[String],
+) -> Int {
+  let all_inputs : Array[String] = []
+  for raw_in in raw_targets {
+    if raw_in != "" {
+      all_inputs.push(raw_in)
+    }
+  }
+  for res_in in targets {
+    if res_in != "" {
+      all_inputs.push(res_in)
+    }
+  }
+  let (diag_parent, diag_base) = drv_diag_parent_and_base(world, diag_path)
+  let diag_ci = diag_parent != "" && c_cli_dir_is_case_insensitive(drv_cpath(diag_parent)) != 0
+  let diag_base_l = drv_ascii_lower(diag_base)
+  let is_reserved_in_dir = if diag_base == "" {
+    false
+  } else if diag_ci {
+    diag_base_l == "pion.toml" ||
+    diag_base_l == "pion.lock" ||
+    (str_code_at(diag_base, 0) != 46 && drv_ends_with(diag_base_l, ".pion"))
+  } else {
+    diag_base == "pion.toml" ||
+    diag_base == "pion.lock" ||
+    (str_code_at(diag_base, 0) != 46 && drv_ends_with(diag_base, ".pion"))
+  }
+  let mut uncertain = false
+  for inp in all_inputs {
+    let eq = drv_diag_same_target_path(world, diag_path, diag_canon, inp)
+    if eq == 1 {
+      return 1
+    }
+    if eq < 0 {
+      uncertain = true
+    }
+    if fs_is_dir(world, inp) && is_reserved_in_dir {
+      let inp_canon = drv_cstub_canon_path(world, inp)
+      if drv_diag_dir_within(diag_parent, inp_canon) {
+        return 1
+      }
+    }
+  }
+  if uncertain { -1 } else { 0 }
+}
+
+///|
+/// Closed-world, race-free publish gate for `--diag-compile`:
+/// 1. First tries opening an existing regular file with `O_NOFOLLOW` /
+///    `FILE_FLAG_OPEN_REPARSE_POINT`, acquiring an exclusive lock on that open
+///    fd/handle, reading and strictly validating `pionc.diag.compile.v1` JSON
+///    from that exact fd/handle (<= 64 KiB, distinguishing IO errors from
+///    non-report content), and overwriting that exact locked fd/handle in place
+///    (restoring the validated prior report if write/truncate fails). This works
+///    even inside a read-only parent directory and never relies on temp suffixes.
+/// 2. Only when the target is absent (`-2`), atomically creates a new file using
+///    a short sibling temp file + no-replace link/move (`pion_cli_create_file_excl`).
+/// Returns `0` when published or downgraded to an IO warning, `1` on conflict.
+fn drv_diag_publish_report(
+  world : World,
+  d : DrvCompileDiag,
+  diag_path : String,
+  target : String,
+  final_ok : Bool,
+) -> Int {
+  let report = drv_diag_compile_report(world, d, target, final_ok)
+  let canon = drv_cstub_canon_path(world, diag_path)
+  if canon != "" && d.protected_outputs.contains(canon) {
+    io_eprintln(world, "error: compile diagnostics path overlaps a build output: " + diag_path)
+    return 1
+  }
+  let mut attempt = 0
+  while attempt < 4 {
+    let p_str = diag_path
+    let r_str = report
+    let h = c_cli_open_regular_rw_locked(drv_cpath(p_str))
+    if h >= 0L {
+      let ptr = c_cli_read_fd_bounded(h, 65536L)
+      if ptr_is_null(ptr) {
+        c_cli_close_locked_fd(h)
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+        return 0
+      }
+      let raw = cstr_to_str(ptr)
+      ptr_free(ptr)
+      if raw.length() == 0 || str_code_at(raw, 0) != 86 {
+        c_cli_close_locked_fd(h)
+        io_eprintln(
+          world,
+          "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+        )
+        return 1
+      }
+      let txt = slice_str(raw, 1, raw.length())
+      if !drv_diag_is_own_report_text(txt) {
+        c_cli_close_locked_fd(h)
+        io_eprintln(
+          world,
+          "error: compile diagnostics path overlaps an existing non-report file: " + diag_path,
+        )
+        return 1
+      }
+      let wr = c_cli_overwrite_fd_and_close(
+        h,
+        drv_cpath(r_str),
+        r_str.length().to_int64(),
+        drv_cpath(txt),
+        txt.length().to_int64(),
+      )
+      if wr != 0 {
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+      }
+      return 0
+    }
+    if h == -4L {
+      attempt = attempt + 1
+      continue
+    }
+    if h == -3L {
+      io_eprintln(
+        world,
+        "error: compile diagnostics path overlaps an existing non-regular or read-only entry: " +
+        diag_path,
+      )
+      return 1
+    }
+    if h == -2L {
+      if d.uncertain_input_name {
+        io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+        return 0
+      }
+      let cr = c_cli_create_file_excl(drv_cpath(p_str), drv_cpath(r_str), r_str.length().to_int64())
+      if cr == 0 {
+        return 0
+      }
+      if cr == 1 {
+        attempt = attempt + 1
+        continue
+      }
+      io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+      return 0
+    }
+    io_eprintln(world, "warning: could not write compile diagnostics to " + diag_path)
+    return 0
+  }
+  io_eprintln(
+    world,
+    "error: compile diagnostics path overlaps a concurrently replaced entry: " + diag_path,
+  )
+  1
+}
+
+///|
+fn drv_diag_now(world : World, diag : Option[DrvCompileDiag]) -> Int64 {
+  if diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
+}
+
+///|
+fn drv_diag_elapsed(start : Int64, end : Int64) -> Int64 {
+  if end > start { end - start } else { 0L }
+}
+
+///|
+fn drv_diag_add(diag : DrvCompileDiag, phase : String, ms : Int64) -> Unit {
+  let prior = match diag.phases.get(phase) {
+    Some(v) => v
+    None => 0L
+  }
+  diag.phases.set(phase, prior + ms)
+}
+
+///|
+fn drv_diag_phase(world : World, diag : Option[DrvCompileDiag], phase : String, start : Int64) -> Unit {
+  match diag {
+    Some(d) => drv_diag_add(d, phase, drv_diag_elapsed(start, clock_monotonic_us() / 1000L))
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_frontend(world : World, diag : Option[DrvCompileDiag]) -> Option[(String) -> Unit] {
+  match diag {
+    None => None
+    Some(d) => {
+      let time = [clock_monotonic_us() / 1000L]
+      Some(fn(phase : String) -> Unit {
+        let now = clock_monotonic_us() / 1000L
+        drv_diag_add(d, phase, drv_diag_elapsed(time[0], now))
+        time[0] = now
+      })
+    }
+  }
+}
+
+///|
+fn drv_diag_wasm_stage(diag : DrvCompileDiag, label : String, duration : Int64) -> Unit {
+  let phase = if drv_starts_with(label, "wasm_outline(") {
+    "wasm_outline"
+  } else if drv_starts_with(label, "wasm_compile_func(") || drv_starts_with(label, "wasm_builtins(") {
+    "wasm_compile"
+  } else if drv_starts_with(label, "wasm_sections_and_bytes(") {
+    "link"
+  } else {
+    "wasm_prepare"
+  }
+  drv_diag_add(diag, phase, duration)
+}
+
+///|
+fn drv_diag_cas(d : DrvCompileDiag, cache_scope : String, hit : Bool, reason : String) -> Unit {
+  d.cas_scope = cache_scope
+  if hit {
+    d.hits = d.hits + 1
+  } else {
+    d.misses = d.misses + 1
+    let prior = match d.reasons.get(reason) {
+      Some(n) => n
+      None => 0
+    }
+    d.reasons.set(reason, prior + 1)
+  }
+}
+
+///|
+fn drv_diag_unit_ms(unit : DrvCompileUnitDiag) -> Int64 {
+  unit.emit + unit.rc + unit.qbe
+}
+
+///|
+fn drv_diag_rank_units(d : DrvCompileDiag) -> Array[DrvCompileUnitDiag] {
+  let top : Array[DrvCompileUnitDiag] = []
+  for u in d.units {
+    let mut i = 0
+    while i < top.length() && (drv_diag_unit_ms(top[i]) > drv_diag_unit_ms(u) ||
+      (drv_diag_unit_ms(top[i]) == drv_diag_unit_ms(u) && top[i].name <= u.name)) {
+      i = i + 1
+    }
+    if i < 5 {
+      top.push(u)
+      let mut pos = top.length() - 1
+      while pos > i {
+        top[pos] = top[pos - 1]
+        pos = pos - 1
+      }
+      top[i] = u
+      if top.length() > 5 { let _ = top.pop() }
+    }
+  }
+  top
+}
+
+///|
+fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, ok : Bool) -> String {
+  let wall = drv_diag_elapsed(d.started, clock_monotonic_us() / 1000L)
+  let top = drv_diag_rank_units(d)
+  let mut tail : Option[DrvCompileUnitDiag] = None
+  for unit in d.units {
+    match tail {
+      Some(prior) =>
+      if unit.completed > prior.completed ||
+      (unit.completed == prior.completed && unit.name < prior.name) { tail = Some(unit) }
+      None => tail = Some(unit)
+    }
+  }
+  let names : Array[String] = [
+    "parse", "typecheck", "sig", "emit", "inline_rc", "qbe",
+    "wasm_prepare", "wasm_outline", "wasm_compile", "workspace_objects", "serial_emit_and_rc", "link",
+  ]
+  let out = StringBuilder()
+  out.write_string("{\"schema\":\"pionc.diag.compile.v1\",\"ok\":" + (if ok { "true" } else { "false" }) +
+    ",\"target\":" + json_quote(drv_diag_cap_label(target, 512)) + ",\"wall_ms\":" + wall.to_string() +
+    ",\n  \"critical_path\":{")
+  let mut i = 0
+  let mut covered = 0L
+  for phase in names {
+    if i > 0 { out.write_string(",") }
+    let value = match d.phases.get(phase) {
+      Some(t) => Some(t)
+      None =>
+      match tail {
+        Some(unit) =>
+        if phase == "emit" { Some(unit.emit) }
+        else if phase == "inline_rc" { Some(unit.rc) }
+        else if phase == "qbe" { Some(unit.qbe) }
+        else { None }
+        None => None
+      }
+    }
+    out.write_string("\n    " + json_quote(phase) + ":")
+    match value {
+      Some(ms) => {
+        covered = covered + ms
+        let pct = if wall > 0L { ms * 100L / wall } else { 0L }
+        out.write_string("{\"ms\":" + ms.to_string() + ",\"wall_pct\":" + pct.to_string() + "}")
+      }
+      None => out.write_string("null")
+    }
+    i = i + 1
+  }
+  if tail is Some(unit) {
+    out.write_string(",\n    \"tail_unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)))
+  }
+  out.write_string(",\n    \"unattributed_ms\":" + drv_diag_elapsed(covered, wall).to_string() +
+    ",\"model\":\"observed serial stages plus last completed measured unit; null is unobserved\"},\n  \"top_units\":[")
+  i = 0
+  for unit in top {
+    if i > 0 { out.write_string(",") }
+    out.write_string("\n    {\"unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)) + ",\"ms\":" + drv_diag_unit_ms(unit).to_string() +
+      ",\"emit_ms\":" + unit.emit.to_string() + ",\"inline_rc_ms\":" + unit.rc.to_string() +
+      ",\"qbe_ms\":" + unit.qbe.to_string() + "}")
+    i = i + 1
+  }
+  out.write_string("],\n  \"cas\":{\"scope\":" + json_quote(d.cas_scope) +
+    ",\"hit\":" + d.hits.to_string() + ",\"miss\":" + d.misses.to_string() +
+    ",\"racy_stat_reads\":" + d.racy_stat_reads.to_string() + ",\"miss_reasons\":{")
+  let reasons : Array[String] = ["cold", "src_changed", "dep_sig_changed", "cold_or_key_changed", "source_signature_absent", "unit_key_changed_or_evicted",
+    "artifact_missing_or_invalid", "cache_bypassed"]
+  i = 0
+  for reason in reasons {
+    match d.reasons.get(reason) {
+      Some(n) => {
+        if i > 0 { out.write_string(",") }
+        out.write_string(json_quote(reason) + ":" + n.to_string())
+        i = i + 1
+      }
+      None => ()
+    }
+  }
+  out.write_string("}}}")
+  out.to_string()
+}
+
+///|
+fn drv_diag_unit_wire(mi : Int, emit_ms : Int64, rc_ms : Int64, qbe_started : Int64) -> String {
+  let completed_us = clock_monotonic_us()
+  let completed_ms = completed_us / 1000L
+  let qbe_ms = drv_diag_elapsed(qbe_started, completed_ms)
+  "diag\t" + mi.to_string() + "\t" + emit_ms.to_string() + "\t" + rc_ms.to_string() +
+  "\t" + qbe_ms.to_string() + "\t" + completed_us.to_string()
+}
+
+///|
+fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : Array[Int], paths : Array[String]) -> Unit {
+  if parts.length() != 6 {
+    return
+  }
+  match parts[1].to_int() {
+    Some(mi) =>
+    if mi >= 0 && mi < misses.length() {
+      d.units.push(DrvCompileUnitDiag::{
+        name: paths[misses[mi]], emit: drv_diag_number(parts[2]), rc: drv_diag_number(parts[3]),
+        qbe: drv_diag_number(parts[4]), completed: drv_diag_number(parts[5]),
+      })
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_clock(enabled : Bool) -> Int64 {
+  if enabled { clock_monotonic_us() / 1000L } else { 0L }
+}
+
+///|
+fn drv_diag_number(text : String) -> Int64 {
+  match text.to_int64() {
+    Some(n) => n
+    None => 0L
+  }
+}
+
+///| Reconstruct an older unit action key only from verified source/signature
+///| sidecars for the same ordered path list, target and compiler fingerprint.
+fn drv_diag_prior_signature(
+  world : World,
+  d : DrvCompileDiag,
+  cache_dir : String,
+  compiler_fp : String,
+  pkg : String,
+  paths : Array[String],
+  entry_tag : String,
+) -> String {
+  if d.prior_sources.length() != paths.length() {
+    return ""
+  }
+  let prefix = drv_prefix16(compiler_fp)
+  let sig_hashes : Array[String] = []
+  for path in paths {
+    let old_source = match d.prior_sources.get(path) {
+      Some(hash) => hash
+      None => return ""
+    }
+    match drv_read_usig_sigh(world, cache_dir, prefix + "_" + old_source) {
+      Some(hash) => sig_hashes.push(hash)
+      None => return ""
+    }
+  }
+  let prior_key = drv_fsum_key(compiler_fp, pkg, sig_hashes)
+  match fs_read(world, drv_fsum_path(cache_dir, prior_key)) {
+    Ok(text) =>
+    match drv_fsum_decode(text) {
+      Some(prior) =>
+      if entry_tag == "" { prior.sigs_hash } else { sha256_hex(prior.sigs_hash + entry_tag) }
+      None => ""
+    }
+    Err(_) => ""
+  }
+}

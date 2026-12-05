@@ -927,6 +927,371 @@ char *pion_fs_readlink(const char *path) {
     return out;
 }
 
+typedef LPWSTR *(WINAPI *pion_cmd_to_argv_fn)(LPCWSTR, int *);
+static LPWSTR *g_pion_win_wargv = NULL;
+static int g_pion_win_wargc = -1;
+
+static void pion_cli_win_args_init(void) {
+    if (g_pion_win_wargc >= 0) return;
+    HMODULE sh = LoadLibraryA("shell32.dll");
+    if (!sh) return;
+    pion_cmd_to_argv_fn fn = (pion_cmd_to_argv_fn)(void *)GetProcAddress(sh, "CommandLineToArgvW");
+    if (!fn) return;
+    int argc = 0;
+    LPWSTR *wargv = fn(GetCommandLineW(), &argc);
+    if (!wargv || argc <= 0) return;
+    g_pion_win_wargv = wargv;
+    g_pion_win_wargc = argc;
+}
+
+int32_t pion_cli_win_argc(void) {
+    pion_cli_win_args_init();
+    return (int32_t)g_pion_win_wargc;
+}
+
+char *pion_cli_win_argv(int32_t idx) {
+    pion_cli_win_args_init();
+    if (!g_pion_win_wargv || idx < 0 || idx >= g_pion_win_wargc) return NULL;
+    const wchar_t *w = g_pion_win_wargv[idx];
+    if (!w || !w[0]) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t wlen = wcslen(w);
+    if (wlen > (size_t)INT_MAX) return NULL;
+    return pion_cli_wide_to_cstr(w, (DWORD)wlen);
+}
+
+/* Atomically create a new file at `path` without ever replacing an existing
+ * entry (file, symlink/reparse point, directory). Returns 0 on success,
+ * 1 if `path` already exists, -1 on IO error. */
+typedef struct {
+    ULONG Flags;
+} PionCliFileCaseSensitiveInfo;
+
+int32_t pion_cli_dir_is_case_insensitive(const char *dir) {
+    if (!dir || !*dir) return 1;
+    wchar_t *wdir = pion_cli_utf8_to_wide(dir, strlen(dir));
+    if (!wdir) return 1;
+    HANDLE h = CreateFileW(
+        wdir,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL
+    );
+    free(wdir);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    PionCliFileCaseSensitiveInfo info;
+    info.Flags = 0;
+    /* FileCaseSensitiveInfo = 23, FILE_CS_FLAG_CASE_SENSITIVE_DIR = 0x1 */
+    BOOL ok = GetFileInformationByHandleEx(h, (FILE_INFO_BY_HANDLE_CLASS)23, &info, sizeof(info));
+    CloseHandle(h);
+    if (ok && (info.Flags & 1UL) != 0) return 0;
+    return 1;
+}
+
+static int pion_cli_is_all_ascii(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 0x80) return 0;
+    }
+    return 1;
+}
+
+static int pion_cli_ascii_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* Return 1 when absent basenames `name_a` and `name_b` resolve to the same
+ * entry under `dir`'s actual filesystem case/normalization rules, 0 when
+ * confirmed distinct, or -1 if the directory probe could not execute. */
+int32_t pion_cli_same_absent_name(const char *dir, const char *name_a, const char *name_b) {
+    if (!dir || !*dir || !name_a || !*name_a || !name_b || !*name_b) return -1;
+    if (strcmp(name_a, name_b) == 0) return 1;
+    if (pion_cli_is_all_ascii(name_a) && pion_cli_is_all_ascii(name_b)) {
+        if (!pion_cli_ascii_eq_ci(name_a, name_b)) return 0;
+        return pion_cli_dir_is_case_insensitive(dir) ? 1 : 0;
+    }
+    if (!pion_cli_dir_is_case_insensitive(dir)) return 0;
+    /* Non-ASCII names in a case-insensitive directory: probe kernel semantics
+     * inside an isolated temporary subdirectory without touching real targets. */
+    char sub_suffix[96];
+    snprintf(sub_suffix, sizeof(sub_suffix), ".pion-eq.%lu.%lld",
+             (unsigned long)GetCurrentProcessId(), (long long)pion_cli_next_seq());
+    size_t dlen = strlen(dir);
+    size_t slen = strlen(sub_suffix);
+    int need_sep = (dlen > 0 && dir[dlen - 1] != '\\' && dir[dlen - 1] != '/');
+    char *sub = (char *)malloc(dlen + (size_t)need_sep + slen + 1);
+    if (!sub) return -1;
+    memcpy(sub, dir, dlen);
+    if (need_sep) sub[dlen] = '\\';
+    memcpy(sub + dlen + need_sep, sub_suffix, slen + 1);
+    wchar_t *wsub = pion_cli_utf8_to_wide(sub, strlen(sub));
+    if (!wsub) { free(sub); return -1; }
+    if (!CreateDirectoryW(wsub, NULL)) {
+        free(wsub); free(sub);
+        return -1;
+    }
+    size_t sublen = strlen(sub);
+    size_t alen = strlen(name_a);
+    size_t blen = strlen(name_b);
+    char *pa = (char *)malloc(sublen + 1 + alen + 1);
+    char *pb = (char *)malloc(sublen + 1 + blen + 1);
+    int32_t same = -1;
+    if (pa && pb) {
+        memcpy(pa, sub, sublen); pa[sublen] = '\\'; memcpy(pa + sublen + 1, name_a, alen + 1);
+        memcpy(pb, sub, sublen); pb[sublen] = '\\'; memcpy(pb + sublen + 1, name_b, blen + 1);
+        wchar_t *wpa = pion_cli_utf8_to_wide(pa, strlen(pa));
+        wchar_t *wpb = pion_cli_utf8_to_wide(pb, strlen(pb));
+        if (wpa && wpb) {
+            HANDLE fh = CreateFileW(wpa, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (fh != INVALID_HANDLE_VALUE) {
+                CloseHandle(fh);
+                DWORD attr_b = GetFileAttributesW(wpb);
+                if (attr_b != INVALID_FILE_ATTRIBUTES) {
+                    same = 1;
+                } else {
+                    DWORD gerr = GetLastError();
+                    if (gerr == ERROR_FILE_NOT_FOUND || gerr == ERROR_PATH_NOT_FOUND) {
+                        same = 0;
+                    }
+                }
+                DeleteFileW(wpa);
+            }
+        }
+        free(wpa); free(wpb);
+    }
+    free(pa); free(pb);
+    RemoveDirectoryW(wsub);
+    free(wsub); free(sub);
+    return same;
+}
+
+static char *pion_cli_make_sibling_tmp_path(const char *path, const char *suffix) {
+    size_t plen = strlen(path);
+    size_t dir_len = 0;
+    for (size_t i = plen; i > 0; i--) {
+        if (path[i - 1] == '/' || path[i - 1] == '\\') {
+            dir_len = i;
+            break;
+        }
+    }
+    if (dir_len == 0 && plen >= 2 && path[1] == ':') {
+        dir_len = 2;
+    }
+    size_t slen = strlen(suffix);
+    char *tmp = (char *)malloc(dir_len + slen + 1);
+    if (!tmp) return NULL;
+    if (dir_len > 0) memcpy(tmp, path, dir_len);
+    memcpy(tmp + dir_len, suffix, slen + 1);
+    return tmp;
+}
+
+/* Atomically create a new file at `path` without replacing any existing entry.
+ * Uses a short sibling temp file + MoveFileExW(tmp, path, 0) (no replace).
+ * Returns 0 created, 1 already exists, -1 IO error. */
+int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t len) {
+    if (!path || !*path || (!data && len > 0) || len < 0) return -1;
+    wchar_t *wpath = pion_cli_utf8_to_wide(path, strlen(path));
+    if (!wpath) return -1;
+    char tmp_buf[128];
+    snprintf(tmp_buf, sizeof(tmp_buf), ".pion-diag.%lu.%lld.tmp",
+             (unsigned long)GetCurrentProcessId(), (long long)pion_cli_next_seq());
+    char *tmp_path = pion_cli_make_sibling_tmp_path(path, tmp_buf);
+    if (!tmp_path) { free(wpath); return -1; }
+    wchar_t *wtmp = pion_cli_utf8_to_wide(tmp_path, strlen(tmp_path));
+    free(tmp_path);
+    if (!wtmp) { free(wpath); return -1; }
+    HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(wtmp); free(wpath);
+        return -1;
+    }
+    int ok = 1;
+    int64_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off) > (int64_t)0x40000000 ? (DWORD)0x40000000 : (DWORD)(len - off);
+        DWORD wr = 0;
+        if (!WriteFile(h, data + off, chunk, &wr, NULL) || wr == 0) { ok = 0; break; }
+        off += (int64_t)wr;
+    }
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(wtmp);
+        free(wtmp); free(wpath);
+        return -1;
+    }
+    if (MoveFileExW(wtmp, wpath, 0)) {
+        free(wtmp); free(wpath);
+        return 0;
+    }
+    DWORD err = GetLastError();
+    DeleteFileW(wtmp);
+    free(wtmp); free(wpath);
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return 1;
+    return -1;
+}
+
+/* Open an existing regular file at `path` (without following reparse points)
+ * for read/write and acquire an exclusive lock on the handle.
+ * Returns handle >= 0 on success, -2 if missing, -3 if symlink/dir/readonly/
+ * non-regular conflict, -1 on IO error. */
+int64_t pion_cli_open_regular_rw_locked(const char *path) {
+    if (!path || !*path) return -1;
+    wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
+    if (!wp) return -1;
+    DWORD attr = GetFileAttributesW(wp);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        free(wp);
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? -2 : -1;
+    }
+    if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) {
+        free(wp);
+        return -3;
+    }
+    HANDLE h = CreateFileW(
+        wp,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return -2;
+        if (err == ERROR_ACCESS_DENIED) return -3;
+        return -1;
+    }
+    BY_HANDLE_FILE_INFORMATION bi;
+    if (!GetFileInformationByHandle(h, &bi) ||
+        (bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(h);
+        return -3;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        return -1;
+    }
+    return (int64_t)(uintptr_t)h;
+}
+
+static char *pion_cli_non_report_tag(void) {
+    char *s = (char *)malloc(2);
+    if (!s) return NULL;
+    s[0] = 'N';
+    s[1] = '\0';
+    return s;
+}
+
+static int pion_cli_win_write_all(HANDLE h, const char *data, int64_t len) {
+    int64_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off) > (int64_t)0x40000000 ? (DWORD)0x40000000 : (DWORD)(len - off);
+        DWORD wr = 0;
+        if (!WriteFile(h, data + off, chunk, &wr, NULL) || wr == 0) return -1;
+        off += (int64_t)wr;
+    }
+    return 0;
+}
+
+/* Read locked open handle up to `max_bytes`.
+ * Returns NULL on IO error, "N" on definite non-report content (empty, >max_bytes,
+ * extra bytes, NUL), or "V<content>" on clean read. */
+char *pion_cli_read_fd_bounded(int64_t handle, int64_t max_bytes) {
+    if (handle <= 0 || max_bytes <= 0) return NULL;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz)) return NULL;
+    if (sz.QuadPart <= 0 || sz.QuadPart > max_bytes) return pion_cli_non_report_tag();
+    LARGE_INTEGER zero;
+    zero.QuadPart = 0;
+    if (!SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) return NULL;
+    size_t n = (size_t)sz.QuadPart;
+    char *buf = (char *)malloc(n + 2);
+    if (!buf) return NULL;
+    buf[0] = 'V';
+    size_t got = 0;
+    while (got < n) {
+        DWORD rd = 0;
+        if (!ReadFile(h, buf + 1 + got, (DWORD)(n - got), &rd, NULL) || rd == 0) {
+            free(buf);
+            return NULL;
+        }
+        got += (size_t)rd;
+    }
+    char extra = 0;
+    DWORD erd = 0;
+    if (!ReadFile(h, &extra, 1, &erd, NULL)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_HANDLE_EOF) {
+            free(buf);
+            return NULL;
+        }
+    } else if (erd > 0) {
+        free(buf);
+        return pion_cli_non_report_tag();
+    }
+    if (memchr(buf + 1, '\0', n) != NULL) {
+        free(buf);
+        return pion_cli_non_report_tag();
+    }
+    buf[n + 1] = '\0';
+    return buf;
+}
+
+int32_t pion_cli_overwrite_fd_and_close(
+    int64_t handle,
+    const char *data,
+    int64_t len,
+    const char *old_data,
+    int64_t old_len
+) {
+    if (handle <= 0) return -1;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    int32_t rc = -1;
+    LARGE_INTEGER zero;
+    zero.QuadPart = 0;
+    if (len >= 0 && (data || len == 0) && SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) {
+        if (pion_cli_win_write_all(h, data, len) == 0 && SetEndOfFile(h)) {
+            rc = 0;
+        } else if (old_data && old_len > 0 && SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) {
+            if (pion_cli_win_write_all(h, old_data, old_len) == 0) {
+                (void)SetEndOfFile(h);
+            }
+        }
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+    return rc;
+}
+
+void pion_cli_close_locked_fd(int64_t handle) {
+    if (handle <= 0) return;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+}
+
 #else /* POSIX */
 
 #ifdef __linux__
@@ -952,6 +1317,7 @@ char *pion_fs_readlink(const char *path) {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -960,7 +1326,12 @@ extern char **environ;
 #ifdef __linux__
 #include <elf.h>
 #include <link.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#ifndef FS_CASEFOLD_FL
+#define FS_CASEFOLD_FL 0x40000000
+#endif
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -1952,13 +2323,17 @@ char *pion_cli_read_file_with_fp(const char *path, int64_t racy_ms) {
     int use_fp = ok1 && ok2 && fp1[0] == 's' &&
                  pion_cli_stat_same(&st1, &st2) &&
                  (uint64_t)st1.st_size == (uint64_t)total;
-    size_t fp_len = use_fp ? strlen(fp1) : 0u;
+    int is_racy = !use_fp && ok1 && ok2 && fp1[0] == 'r' &&
+                  pion_cli_stat_same(&st1, &st2) &&
+                  (uint64_t)st1.st_size == (uint64_t)total;
+    size_t fp_len = use_fp ? strlen(fp1) : (is_racy ? 2u : 0u);
     char *out = (char *)malloc(fp_len + 1u + total + 1u);
     if (!out) {
         free(body);
         return NULL;
     }
-    if (fp_len > 0) memcpy(out, fp1, fp_len);
+    if (use_fp) memcpy(out, fp1, fp_len);
+    else if (is_racy) memcpy(out, "r:", 2u);
     out[fp_len] = '\n';
     if (total > 0) memcpy(out + fp_len + 1u, body, total);
     out[fp_len + 1u + total] = '\0';
@@ -3019,6 +3394,377 @@ char *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir) 
     if (!out) return NULL;
     snprintf(out, 64, "%lld\t%lld", (long long)files, (long long)bytes);
     return out;
+}
+
+int32_t pion_cli_win_argc(void) {
+    return -1;
+}
+
+char *pion_cli_win_argv(int32_t idx) {
+    (void)idx;
+    return NULL;
+}
+
+int32_t pion_cli_dir_is_case_insensitive(const char *dir) {
+    if (!dir || !*dir) return 0;
+#if defined(__APPLE__) && defined(_PC_CASE_SENSITIVE)
+    long v = pathconf(dir, _PC_CASE_SENSITIVE);
+    if (v == 0) return 1;
+    if (v > 0) return 0;
+#elif defined(__linux__) && defined(FS_IOC_GETFLAGS)
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        int flags = 0;
+        int ok = (ioctl(dfd, FS_IOC_GETFLAGS, &flags) == 0);
+        close(dfd);
+        if (ok && (flags & FS_CASEFOLD_FL) != 0) return 1;
+    }
+#endif
+    return 0;
+}
+
+static int pion_cli_is_all_ascii(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 0x80) return 0;
+    }
+    return 1;
+}
+
+static int pion_cli_ascii_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* Return 1 when absent basenames `name_a` and `name_b` resolve to the same
+ * entry under `dir`'s actual filesystem case/normalization rules, 0 when
+ * confirmed distinct, or -1 if the directory probe could not execute.
+ * Pure-ASCII distinct names return 0 in memory without syscalls; on macOS,
+ * non-ASCII names always probe kernel semantics because even case-sensitive
+ * APFS/HFS+ volumes apply Unicode normalization equivalence. */
+int32_t pion_cli_same_absent_name(const char *dir, const char *name_a, const char *name_b) {
+    if (!dir || !*dir || !name_a || !*name_a || !name_b || !*name_b) return -1;
+    if (strcmp(name_a, name_b) == 0) return 1;
+    if (pion_cli_is_all_ascii(name_a) && pion_cli_is_all_ascii(name_b)) {
+        if (!pion_cli_ascii_eq_ci(name_a, name_b)) return 0;
+        return pion_cli_dir_is_case_insensitive(dir) ? 1 : 0;
+    }
+#ifndef __APPLE__
+    if (!pion_cli_dir_is_case_insensitive(dir)) return 0;
+#endif
+    /* Non-ASCII names on macOS (NFC/NFD normalization even on case-sensitive
+     * APFS) or in a case-insensitive/casefolded directory: probe kernel
+     * semantics inside an isolated 0700 subdir without touching real targets. */
+    char sub_suffix[96];
+    snprintf(sub_suffix, sizeof(sub_suffix), ".pion-eq.%lld.%lld",
+             (long long)getpid(), (long long)pion_cli_next_seq());
+    size_t dlen = strlen(dir);
+    size_t slen = strlen(sub_suffix);
+    int need_sep = (dlen > 0 && dir[dlen - 1] != '/');
+    char *sub = (char *)malloc(dlen + (size_t)need_sep + slen + 1);
+    if (!sub) return -1;
+    memcpy(sub, dir, dlen);
+    if (need_sep) sub[dlen] = '/';
+    memcpy(sub + dlen + need_sep, sub_suffix, slen + 1);
+    if (mkdir(sub, 0700) != 0) {
+        free(sub);
+        return -1;
+    }
+    size_t sublen = strlen(sub);
+    size_t alen = strlen(name_a);
+    size_t blen = strlen(name_b);
+    char *pa = (char *)malloc(sublen + 1 + alen + 1);
+    char *pb = (char *)malloc(sublen + 1 + blen + 1);
+    int32_t same = -1;
+    if (pa && pb) {
+        memcpy(pa, sub, sublen); pa[sublen] = '/'; memcpy(pa + sublen + 1, name_a, alen + 1);
+        memcpy(pb, sub, sublen); pb[sublen] = '/'; memcpy(pb + sublen + 1, name_b, blen + 1);
+        int fd = open(pa, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            close(fd);
+            struct stat st;
+            if (lstat(pb, &st) == 0) {
+                same = 1;
+            } else if (errno == ENOENT) {
+                same = 0;
+            }
+            (void)unlink(pa);
+        }
+    }
+    free(pa); free(pb);
+    (void)rmdir(sub);
+    free(sub);
+    return same;
+}
+
+static int pion_cli_exceeds_fsize_limit(int64_t len) {
+    if (len <= 0) return 0;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_FSIZE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        if ((uint64_t)len > (uint64_t)rl.rlim_cur) return 1;
+    }
+    return 0;
+}
+
+#ifdef SIGXFSZ
+static pthread_mutex_t g_pion_cli_sigxfsz_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_pion_cli_sigxfsz_depth = 0;
+static struct sigaction g_pion_cli_sigxfsz_saved;
+#endif
+
+static int pion_cli_suppress_sigxfsz(void) {
+#ifdef SIGXFSZ
+    pthread_mutex_lock(&g_pion_cli_sigxfsz_mu);
+    int ok = 1;
+    if (g_pion_cli_sigxfsz_depth == 0) {
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        if (sigaction(SIGXFSZ, &ign, &g_pion_cli_sigxfsz_saved) != 0) {
+            ok = 0;
+        }
+    }
+    if (ok) g_pion_cli_sigxfsz_depth++;
+    pthread_mutex_unlock(&g_pion_cli_sigxfsz_mu);
+    return ok;
+#else
+    return 0;
+#endif
+}
+
+static void pion_cli_restore_sigxfsz(int saved) {
+#ifdef SIGXFSZ
+    if (!saved) return;
+    pthread_mutex_lock(&g_pion_cli_sigxfsz_mu);
+    if (g_pion_cli_sigxfsz_depth > 0) {
+        g_pion_cli_sigxfsz_depth--;
+        if (g_pion_cli_sigxfsz_depth == 0) {
+            (void)sigaction(SIGXFSZ, &g_pion_cli_sigxfsz_saved, NULL);
+        }
+    }
+    pthread_mutex_unlock(&g_pion_cli_sigxfsz_mu);
+#else
+    (void)saved;
+#endif
+}
+
+static char *pion_cli_make_sibling_tmp_path(const char *path, const char *suffix) {
+    size_t plen = strlen(path);
+    size_t dir_len = 0;
+    for (size_t i = plen; i > 0; i--) {
+        if (path[i - 1] == '/') {
+            dir_len = i;
+            break;
+        }
+    }
+    size_t slen = strlen(suffix);
+    char *tmp = (char *)malloc(dir_len + slen + 1);
+    if (!tmp) return NULL;
+    if (dir_len > 0) memcpy(tmp, path, dir_len);
+    memcpy(tmp + dir_len, suffix, slen + 1);
+    return tmp;
+}
+
+static char *pion_cli_non_report_tag(void) {
+    char *s = (char *)malloc(2);
+    if (!s) return NULL;
+    s[0] = 'N';
+    s[1] = '\0';
+    return s;
+}
+
+static int pion_cli_write_all_fd(int fd, const char *data, int64_t len) {
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t wr = write(fd, data + off, (size_t)(len - off));
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (wr == 0) return -1;
+        off += (int64_t)wr;
+    }
+    return 0;
+}
+
+/* Atomically create a new file at `path` without ever replacing an existing
+ * directory entry (file, symlink, directory). Uses a short sibling temp file +
+ * POSIX link(2) (which never overwrites `path`). Returns 0 created,
+ * 1 already exists, -1 IO error (including filesystems without hardlinks,
+ * letting the driver degrade cleanly to an IO warning without exposing a
+ * partial file at `path`). */
+int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t len) {
+    if (!path || !*path || (!data && len > 0) || len < 0) return -1;
+    if (pion_cli_exceeds_fsize_limit(len)) return -1;
+    char suffix[96];
+    snprintf(suffix, sizeof(suffix), ".pion-diag.%lld.%lld.tmp",
+             (long long)getpid(), (long long)pion_cli_next_seq());
+    char *tmp = pion_cli_make_sibling_tmp_path(path, suffix);
+    if (!tmp) return -1;
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (tfd < 0) {
+        free(tmp);
+        return -1;
+    }
+    int saved_sig = pion_cli_suppress_sigxfsz();
+    int wr_ok = (pion_cli_write_all_fd(tfd, data, len) == 0);
+    if (close(tfd) != 0) wr_ok = 0;
+    pion_cli_restore_sigxfsz(saved_sig);
+    if (!wr_ok) {
+        (void)unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+    if (link(tmp, path) == 0) {
+        (void)unlink(tmp);
+        free(tmp);
+        return 0;
+    }
+    int lerr = errno;
+    (void)unlink(tmp);
+    free(tmp);
+    if (lerr == EEXIST) return 1;
+    return -1;
+}
+
+/* Open an existing regular file at `path` (without following symlinks) for
+ * read/write, acquire exclusive flock(2), and verify the open fd still matches
+ * lstat(path). Returns fd >= 0 on success, -2 missing, -3 non-regular/symlink/
+ * readonly conflict, -4 replaced concurrently (retry), -1 IO error. */
+int64_t pion_cli_open_regular_rw_locked(const char *path) {
+    if (!path || !*path) return -1;
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        if (err == ENOENT) return -2;
+        if (err == ELOOP || err == EISDIR || err == ENXIO || err == EOPNOTSUPP ||
+            err == EACCES || err == EROFS) {
+            struct stat lst;
+            if (lstat(path, &lst) == 0) return -3;
+            if (errno == ENOENT) return -2;
+            return -1;
+        }
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -3;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    struct stat lst;
+    if (lstat(path, &lst) != 0) {
+        int err = errno;
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return err == ENOENT ? -2 : -1;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return -3;
+    }
+    if (fstat(fd, &st) != 0 || st.st_dev != lst.st_dev || st.st_ino != lst.st_ino) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return -4;
+    }
+    return (int64_t)fd;
+}
+
+/* Read locked open fd up to `max_bytes`.
+ * Returns NULL on IO error, "N" on definite non-report content (non-regular,
+ * empty, >max_bytes, extra bytes, NUL), or "V<content>" on clean read. */
+char *pion_cli_read_fd_bounded(int64_t handle, int64_t max_bytes) {
+    if (handle < 0 || max_bytes <= 0) return NULL;
+    int fd = (int)handle;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return NULL;
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > max_bytes) {
+        return pion_cli_non_report_tag();
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) return NULL;
+    size_t n = (size_t)st.st_size;
+    char *buf = (char *)malloc(n + 2);
+    if (!buf) return NULL;
+    buf[0] = 'V';
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + 1 + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return NULL;
+        }
+        if (r == 0) { free(buf); return NULL; }
+        got += (size_t)r;
+    }
+    /* Ensure no extra bytes appeared beyond expected size. */
+    char extra;
+    ssize_t er;
+    do {
+        er = read(fd, &extra, 1);
+    } while (er < 0 && errno == EINTR);
+    if (er < 0) {
+        free(buf);
+        return NULL;
+    }
+    if (er > 0) {
+        free(buf);
+        return pion_cli_non_report_tag();
+    }
+    if (memchr(buf + 1, '\0', n) != NULL) {
+        free(buf);
+        return pion_cli_non_report_tag();
+    }
+    buf[n + 1] = '\0';
+    return buf;
+}
+
+int32_t pion_cli_overwrite_fd_and_close(
+    int64_t handle,
+    const char *data,
+    int64_t len,
+    const char *old_data,
+    int64_t old_len
+) {
+    if (handle < 0) return -1;
+    int fd = (int)handle;
+    int32_t rc = -1;
+    if (len >= 0 && (data || len == 0) && !pion_cli_exceeds_fsize_limit(len) &&
+        lseek(fd, 0, SEEK_SET) == 0) {
+        int saved_sig = pion_cli_suppress_sigxfsz();
+        if (pion_cli_write_all_fd(fd, data, len) == 0 && ftruncate(fd, (off_t)len) == 0) {
+            rc = 0;
+        } else if (old_data && old_len > 0 && lseek(fd, 0, SEEK_SET) == 0) {
+            int rb_ok = (pion_cli_write_all_fd(fd, old_data, old_len) == 0);
+            if (rb_ok && ftruncate(fd, (off_t)old_len) != 0) {
+                rb_ok = 0;
+            }
+            (void)rb_ok;
+        }
+        pion_cli_restore_sigxfsz(saved_sig);
+    }
+    (void)flock(fd, LOCK_UN);
+    if (close(fd) != 0) rc = -1;
+    return rc;
+}
+
+void pion_cli_close_locked_fd(int64_t handle) {
+    if (handle < 0) return;
+    int fd = (int)handle;
+    (void)flock(fd, LOCK_UN);
+    close(fd);
 }
 
 #endif /* _WIN32 */

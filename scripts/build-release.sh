@@ -113,15 +113,15 @@ if [ "$STAGE1_SPLIT_LINK" -eq 1 ]; then
   # The seed's driver predates amd64_win linking (no -lws2_32 / --stack): stop at
   # the object and link it here, exactly like scripts/test-windows.sh Stage 3.
   PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
-    --emit-obj "$TMP_DIR/pionc_s1.o" compiler/src/core compiler/src/cli/main.pion
+    --emit-obj "$TMP_DIR/pionc_s1.o" compiler/src/core compiler/src/cli
   # shellcheck disable=SC2086
   "$CC" "$TMP_DIR/pionc_s1.o" "$RT_CLI_LIB" $LINK_LIBS -o "$S1_BIN"
 elif [ -n "$STAGE1_TARGET" ]; then
   PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
-    -o "$S1_BIN" compiler/src/core compiler/src/cli/main.pion
+    -o "$S1_BIN" compiler/src/core compiler/src/cli
 else
   PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
-    -o "$S1_BIN" compiler/src/core compiler/src/cli/main.pion
+    -o "$S1_BIN" compiler/src/core compiler/src/cli
 fi
 echo "stage 1: $(( $(now_ms) - T0 )) ms, $(wc -c < "$S1_BIN" | tr -d ' ') bytes"
 "$S1_BIN" --version
@@ -129,12 +129,12 @@ echo "stage 1: $(( $(now_ms) - T0 )) ms, $(wc -c < "$S1_BIN" | tr -d ' ') bytes"
 echo "=== [5/5] Stage 2: pionc_s1 --release -> out/pionc_release$EXE, then --release self-rebuild fixed point ==="
 T0=$(now_ms)
 PION_CACHE_DIR="$TMP_DIR/cas_rel" "$S1_BIN" build --release \
-  --emit-ssa "$TMP_DIR/release_a.ssa" -o "$RELEASE_BIN" compiler/src/core compiler/src/cli/main.pion
+  --emit-ssa "$TMP_DIR/release_a.ssa" -o "$RELEASE_BIN" compiler/src/core compiler/src/cli
 echo "pionc_release: $(( $(now_ms) - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
 "$RELEASE_BIN" --version
 T0=$(now_ms)
 PION_CACHE_DIR="$TMP_DIR/cas_rel2" "$RELEASE_BIN" build --release \
-  --emit-ssa "$TMP_DIR/release_b.ssa" -o "$TMP_DIR/pionc_release_b$EXE" compiler/src/core compiler/src/cli/main.pion
+  --emit-ssa "$TMP_DIR/release_b.ssa" -o "$TMP_DIR/pionc_release_b$EXE" compiler/src/core compiler/src/cli
 echo "pionc_release self-rebuild: $(( $(now_ms) - T0 )) ms"
 if ! cmp "$TMP_DIR/release_a.ssa" "$TMP_DIR/release_b.ssa"; then
   echo "FAIL: the --release pionc emits different SSA for compiler/src than the dev stage 1" >&2

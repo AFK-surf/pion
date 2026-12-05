@@ -1,0 +1,1382 @@
+///| Binary offsets and lengths are bounded by the containing section or body.
+struct DiagWasmReader {
+  bytes : Bytes
+  mut pos : Int
+  mut end : Int
+  mut error : String
+}
+
+///|
+fn diag_wasm_fail(r : DiagWasmReader, reason : String) -> Unit {
+  if r.error == "" {
+    r.error = reason + " at byte " + r.pos.to_string()
+  }
+  r.pos = r.end
+}
+
+///|
+fn diag_wasm_byte(r : DiagWasmReader) -> Int {
+  if r.pos >= r.end {
+    diag_wasm_fail(r, "unexpected end of Wasm")
+    return 0
+  }
+  let b = r.bytes[r.pos].to_int() & 255
+  r.pos = r.pos + 1
+  b
+}
+
+///|
+fn diag_wasm_skip(r : DiagWasmReader, n : Int) -> Unit {
+  if n < 0 || n > r.end - r.pos {
+    diag_wasm_fail(r, "Wasm field exceeds its container")
+  } else {
+    r.pos = r.pos + n
+  }
+}
+
+///|
+fn diag_wasm_u32(r : DiagWasmReader) -> Int {
+  let mut value = 0
+  let mut shift = 0
+  while shift <= 28 {
+    let b = diag_wasm_byte(r)
+    if shift == 28 && b >= 16 {
+      break
+    }
+    value = value | ((b & 127) << shift)
+    if b < 128 {
+      return value
+    }
+    shift = shift + 7
+  }
+  diag_wasm_fail(r, "invalid Wasm unsigned LEB128")
+  0
+}
+
+///| Signed LEB128 for bit widths `32`, `33` (blocktype), or `64`: validates
+///| termination and sign-extension of unused upper bits in the final byte
+///| while permitting valid non-minimal encodings up to `ceil(bits / 7)` bytes.
+fn diag_wasm_sleb(r : DiagWasmReader, bits : Int) -> Unit {
+  let max_bytes = (bits + 6) / 7
+  let mut i = 0
+  while i < max_bytes {
+    let b = diag_wasm_byte(r)
+    if b < 128 {
+      if i == max_bytes - 1 {
+        let used = bits - i * 7
+        let sign_bit = 1 << (used - 1)
+        let unused_mask = 127 ^ ((1 << used) - 1)
+        let sign_set = (b & sign_bit) != 0
+        let unused = b & unused_mask
+        if (sign_set && unused != unused_mask) || (!sign_set && unused != 0) {
+          diag_wasm_fail(r, "invalid Wasm signed LEB128")
+        }
+      }
+      return
+    }
+    i = i + 1
+  }
+  diag_wasm_fail(r, "unterminated Wasm signed LEB128")
+}
+
+///|
+fn diag_wasm_is_uint(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn diag_wasm_zero_byte(r : DiagWasmReader, reason : String) -> Unit {
+  if diag_wasm_byte(r) != 0 {
+    diag_wasm_fail(r, reason)
+  }
+}
+
+///|
+fn diag_wasm_is_valid_simd_noimm(sub : Int) -> Bool {
+  (sub >= 14 && sub <= 20) ||
+  (sub >= 35 && sub <= 83) ||
+  (sub >= 94 && sub <= 153) ||
+  (sub >= 155 && sub <= 161) ||
+  (sub >= 163 && sub <= 164) ||
+  (sub >= 167 && sub <= 174) ||
+  sub == 177 ||
+  (sub >= 181 && sub <= 186) ||
+  (sub >= 188 && sub <= 193) ||
+  (sub >= 195 && sub <= 196) ||
+  (sub >= 199 && sub <= 206) ||
+  sub == 209 ||
+  (sub >= 213 && sub <= 225) ||
+  (sub >= 227 && sub <= 237) ||
+  (sub >= 239 && sub <= 255)
+}
+
+///|
+fn diag_wasm_section_order_rank(id : Int) -> Int {
+  match id {
+    1 => 1
+    2 => 2
+    3 => 3
+    4 => 4
+    5 => 5
+    13 => 6
+    6 => 7
+    7 => 8
+    8 => 9
+    9 => 10
+    12 => 11
+    10 => 12
+    11 => 13
+    _ => -1
+  }
+}
+
+///|
+fn diag_wasm_name(r : DiagWasmReader) -> String {
+  let n = diag_wasm_u32(r)
+  let start = r.pos
+  diag_wasm_skip(r, n)
+  let out = StringBuilder()
+  let mut i = start
+  while r.error == "" && i < r.pos {
+    out.write_byte(r.bytes[i])
+    i = i + 1
+  }
+  let name = out.to_string()
+  i = 0
+  while r.error == "" && i < name.length() {
+    let width = drv_utf8_seq_len(name, i)
+    if width == 0 {
+      diag_wasm_fail(r, "invalid UTF-8 in Wasm name")
+    } else {
+      i = i + width
+    }
+  }
+  name
+}
+
+///|
+fn diag_wasm_limits(r : DiagWasmReader) -> Unit {
+  let flags = diag_wasm_u32(r)
+  if flags != 0 && flags != 1 && flags != 3 {
+    diag_wasm_fail(r, "unsupported Wasm limits")
+    return
+  }
+  let _ = diag_wasm_u32(r)
+  if (flags & 1) != 0 {
+    let _ = diag_wasm_u32(r)
+  }
+}
+
+///|
+fn diag_wasm_is_valtype(b : Int) -> Bool {
+  b == 127 || b == 126 || b == 125 || b == 124 || b == 123 || b == 112 || b == 111
+}
+
+///|
+fn diag_wasm_valtype(r : DiagWasmReader) -> Unit {
+  let b = diag_wasm_byte(r)
+  if diag_wasm_is_valtype(b) {
+    return
+  }
+  if b == 99 || b == 100 {
+    diag_wasm_sleb(r, 33)
+    return
+  }
+  diag_wasm_fail(r, "unsupported Wasm value type")
+}
+
+///|
+fn diag_wasm_blocktype(r : DiagWasmReader) -> Unit {
+  let b = diag_wasm_byte(r)
+  if b == 64 || diag_wasm_is_valtype(b) {
+    return
+  }
+  if b < 0 {
+    return
+  }
+  if (b & 128) == 0 && (b & 64) != 0 {
+    diag_wasm_fail(r, "invalid Wasm blocktype")
+    return
+  }
+  r.pos = r.pos - 1
+  let start = r.pos
+  diag_wasm_sleb(r, 33)
+  if r.error == "" && r.pos > start {
+    let last = r.bytes[r.pos - 1].to_int()
+    if (last & 64) != 0 {
+      diag_wasm_fail(r, "invalid Wasm blocktype")
+    }
+  }
+}
+
+///|
+fn diag_wasm_instructions(
+  r : DiagWasmReader,
+  calls : Array[Int],
+  references : Array[Int],
+  end_on_outer_block : Bool,
+  uses_data_idx~ : Option[Array[Bool]] = None,
+) -> Unit {
+  // Stack entries track block kind: 0 = non-if, 1 = if (else allowed), 2 = if after else.
+  let block_kinds : Array[Int] = [0]
+  while r.pos < r.end && block_kinds.length() > 0 {
+    let op = diag_wasm_byte(r)
+    if op == 2 || op == 3 || op == 4 {
+      diag_wasm_blocktype(r)
+      block_kinds.push(if op == 4 { 1 } else { 0 })
+    } else if op == 5 {
+      let top = block_kinds.length() - 1
+      if block_kinds[top] != 1 {
+        diag_wasm_fail(r, "unexpected Wasm else outside if")
+      } else {
+        block_kinds[top] = 2
+      }
+    } else if op == 11 {
+      let _ = block_kinds.pop()
+    } else if op == 16 || op == 18 {
+      calls.push(diag_wasm_u32(r))
+    } else if op == 210 {
+      references.push(diag_wasm_u32(r))
+    } else if op == 17 || op == 19 {
+      let _ = diag_wasm_u32(r)
+      let _ = diag_wasm_u32(r)
+    } else if op == 12 || op == 13 || op == 20 || op == 21 ||
+    (op >= 32 && op <= 38) || op == 213 || op == 214 {
+      let _ = diag_wasm_u32(r)
+    } else if op == 63 || op == 64 {
+      diag_wasm_zero_byte(r, "invalid Wasm memory immediate")
+    } else if op == 14 {
+      let len = diag_wasm_u32(r)
+      let mut i = 0
+      while i <= len && r.pos < r.end {
+        let _ = diag_wasm_u32(r)
+        i = i + 1
+      }
+      if len < 0 || i <= len {
+        diag_wasm_fail(r, "truncated Wasm branch table")
+      }
+    } else if op == 28 {
+      let len = diag_wasm_u32(r)
+      let mut i = 0
+      while i < len && r.pos < r.end {
+        diag_wasm_valtype(r)
+        i = i + 1
+      }
+      if len < 0 || i < len {
+        diag_wasm_fail(r, "truncated Wasm typed select")
+      }
+    } else if op >= 40 && op <= 62 {
+      let align = diag_wasm_u32(r)
+      if align < 0 || align >= 64 {
+        diag_wasm_fail(r, "unsupported Wasm memory immediate")
+      }
+      let _ = diag_wasm_u32(r)
+    } else if op == 65 {
+      diag_wasm_sleb(r, 32)
+    } else if op == 208 {
+      diag_wasm_sleb(r, 33)
+    } else if op == 66 {
+      diag_wasm_sleb(r, 64)
+    } else if op == 67 {
+      diag_wasm_skip(r, 4)
+    } else if op == 68 {
+      diag_wasm_skip(r, 8)
+    } else if op == 252 {
+      let sub = diag_wasm_u32(r)
+      if sub == 8 {
+        if uses_data_idx is Some(flag) {
+          flag[0] = true
+        }
+        let _ = diag_wasm_u32(r)
+        diag_wasm_zero_byte(r, "invalid Wasm memory.init immediate")
+      } else if sub == 10 {
+        diag_wasm_zero_byte(r, "invalid Wasm memory.copy dst immediate")
+        diag_wasm_zero_byte(r, "invalid Wasm memory.copy src immediate")
+      } else if sub == 11 {
+        diag_wasm_zero_byte(r, "invalid Wasm memory.fill immediate")
+      } else if sub == 12 || sub == 14 {
+        let _ = diag_wasm_u32(r)
+        let _ = diag_wasm_u32(r)
+      } else if sub == 9 || sub == 13 || (sub >= 15 && sub <= 17) {
+        if sub == 9 {
+          if uses_data_idx is Some(flag) {
+            flag[0] = true
+          }
+        }
+        let _ = diag_wasm_u32(r)
+      } else if sub < 0 || sub > 7 {
+        diag_wasm_fail(r, "unsupported Wasm 0xfc instruction")
+      }
+    } else if op == 253 {
+      let sub = diag_wasm_u32(r)
+      if (sub >= 0 && sub <= 11) || (sub >= 84 && sub <= 93) {
+        let align = diag_wasm_u32(r)
+        if align < 0 || align >= 64 {
+          diag_wasm_fail(r, "unsupported Wasm SIMD memory immediate")
+        }
+        let _ = diag_wasm_u32(r)
+        if sub >= 84 && sub <= 91 {
+          diag_wasm_skip(r, 1)
+        }
+      } else if sub == 12 || sub == 13 {
+        diag_wasm_skip(r, 16)
+      } else if sub >= 21 && sub <= 34 {
+        diag_wasm_skip(r, 1)
+      } else if !diag_wasm_is_valid_simd_noimm(sub) {
+        diag_wasm_fail(r, "unsupported Wasm SIMD instruction")
+      }
+    } else if !(op == 0 || op == 1 || op == 15 || op == 26 || op == 27 ||
+      (op >= 69 && op <= 196) || op == 209 || op == 211 || op == 212) {
+      diag_wasm_fail(r, "unsupported Wasm opcode " + op.to_string())
+    }
+  }
+  if block_kinds.length() != 0 || (!end_on_outer_block && r.pos != r.end) {
+    diag_wasm_fail(r, "invalid Wasm expression terminator")
+  }
+}
+
+///|
+struct DiagWasm {
+  total_bytes : Int
+  sections : Array[Int]
+  sizes : Array[Int]
+  names : Map[Int, String]
+  fallback_names : Map[Int, String]
+  import_keys : Map[Int, String]
+  export_keys : Map[Int, String]
+  export_aliases : Map[Int, Array[String]]
+  mut uses_data_idx : Bool
+  calls : Array[Array[Int]]
+  entries : Array[Int]
+  references : Array[Int]
+}
+
+///|
+fn diag_wasm_section_name(id : Int) -> String {
+  match id {
+    0 => "custom"
+    1 => "type"
+    2 => "import"
+    3 => "function"
+    4 => "table"
+    5 => "memory"
+    6 => "global"
+    7 => "export"
+    8 => "start"
+    9 => "element"
+    10 => "code"
+    11 => "data"
+    12 => "data_count"
+    13 => "tag"
+    14 => "other"
+    _ => "header"
+  }
+}
+
+///|
+fn diag_wasm_read_custom(r : DiagWasmReader, wasm : DiagWasm) -> Unit {
+  if diag_wasm_name(r) != "name" {
+    return
+  }
+  while r.pos < r.end {
+    let id = diag_wasm_byte(r)
+    let len = diag_wasm_u32(r)
+    if len < 0 || len > r.end - r.pos {
+      diag_wasm_fail(r, "invalid Wasm name subsection length")
+      return
+    }
+    let end = r.pos + len
+    if id == 1 {
+      let sr = DiagWasmReader::{ bytes: r.bytes, pos: r.pos, end: end, error: "" }
+      let count = diag_wasm_u32(sr)
+      let mut i = 0
+      while i < count && sr.pos < sr.end {
+        let index = diag_wasm_u32(sr)
+        let name = diag_wasm_name(sr)
+        if name != "" {
+          wasm.names.set(index, name)
+        }
+        i = i + 1
+      }
+      if sr.error != "" || i != count || sr.pos != end {
+        diag_wasm_fail(r, "invalid Wasm function names")
+        return
+      }
+    }
+    r.pos = end
+  }
+}
+
+///|
+fn diag_wasm_read_imports(r : DiagWasmReader, wasm : DiagWasm) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let module_name = diag_wasm_name(r)
+    let name = diag_wasm_name(r)
+    match diag_wasm_byte(r) {
+      0 => {
+        let _ = diag_wasm_u32(r)
+        let fidx = wasm.sizes.length()
+        wasm.fallback_names.set(fidx, module_name + "." + name)
+        wasm.import_keys.set(
+          fidx,
+          "import:" + module_name.length().to_string() + ":" + module_name + ":" + name,
+        )
+        wasm.sizes.push(0)
+        wasm.calls.push([])
+      }
+      1 => {
+        diag_wasm_valtype(r)
+        diag_wasm_limits(r)
+      }
+      2 => diag_wasm_limits(r)
+      3 => {
+        diag_wasm_valtype(r)
+        let _ = diag_wasm_byte(r)
+      }
+      4 => {
+        let _ = diag_wasm_byte(r)
+        let _ = diag_wasm_u32(r)
+      }
+      _ => diag_wasm_fail(r, "unsupported Wasm import")
+    }
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm import vector")
+  }
+}
+
+///|
+fn diag_wasm_read_entries(r : DiagWasmReader, wasm : DiagWasm, id : Int) -> Unit {
+  if id == 8 {
+    wasm.entries.push(diag_wasm_u32(r))
+    if r.pos != r.end {
+      diag_wasm_fail(r, "invalid Wasm start section")
+    }
+    return
+  }
+  let count = diag_wasm_u32(r)
+  let seen_export_aliases : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let name = diag_wasm_name(r)
+    let kind = diag_wasm_byte(r)
+    let target = diag_wasm_u32(r)
+    if kind == 0 {
+      wasm.entries.push(target)
+      let alias_key = target.to_string() + ":" + name
+      if !seen_export_aliases.contains(alias_key) {
+        seen_export_aliases.set(alias_key, true)
+        match wasm.export_aliases.get(target) {
+          Some(list) => list.push(name)
+          None => wasm.export_aliases.set(target, [name])
+        }
+      }
+      if !wasm.import_keys.contains(target) {
+        match wasm.fallback_names.get(target) {
+          Some(prev) =>
+          if name < prev {
+            wasm.fallback_names.set(target, name)
+          }
+          None => wasm.fallback_names.set(target, name)
+        }
+        let ek = "export:" + name
+        match wasm.export_keys.get(target) {
+          Some(prev) =>
+          if ek < prev {
+            wasm.export_keys.set(target, ek)
+          }
+          None => wasm.export_keys.set(target, ek)
+        }
+      }
+    }
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm export vector")
+  }
+}
+
+///|
+fn diag_wasm_read_elements(r : DiagWasmReader, wasm : DiagWasm) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let flags = diag_wasm_u32(r)
+    if flags < 0 || flags > 7 {
+      diag_wasm_fail(r, "unsupported Wasm element segment")
+      return
+    }
+    if (flags & 1) == 0 {
+      if (flags & 2) != 0 {
+        let _ = diag_wasm_u32(r)
+      }
+      diag_wasm_instructions(r, [], wasm.references, true)
+    }
+    if (flags & 3) != 0 {
+      if (flags & 4) == 0 {
+        let kind = diag_wasm_byte(r)
+        if kind != 0 {
+          diag_wasm_fail(r, "unsupported Wasm element kind")
+          return
+        }
+      } else {
+        let rt = diag_wasm_byte(r)
+        if rt != 112 && rt != 111 {
+          diag_wasm_fail(r, "unsupported Wasm element reftype")
+          return
+        }
+      }
+    }
+    let n = diag_wasm_u32(r)
+    let mut j = 0
+    while j < n && r.pos < r.end {
+      if (flags & 4) != 0 {
+        diag_wasm_instructions(r, [], wasm.references, true)
+      } else {
+        wasm.references.push(diag_wasm_u32(r))
+      }
+      j = j + 1
+    }
+    if j != n {
+      diag_wasm_fail(r, "truncated Wasm element vector")
+    }
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm element vector")
+  }
+}
+
+///|
+fn diag_wasm_read_types(r : DiagWasmReader) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let form = diag_wasm_byte(r)
+    if form != 96 {
+      diag_wasm_fail(r, "unsupported Wasm type form")
+      return
+    }
+    let np = diag_wasm_u32(r)
+    let mut j = 0
+    while j < np && r.pos < r.end {
+      diag_wasm_valtype(r)
+      j = j + 1
+    }
+    if j != np {
+      diag_wasm_fail(r, "truncated Wasm type params")
+      return
+    }
+    let nr = diag_wasm_u32(r)
+    j = 0
+    while j < nr && r.pos < r.end {
+      diag_wasm_valtype(r)
+      j = j + 1
+    }
+    if j != nr {
+      diag_wasm_fail(r, "truncated Wasm type results")
+      return
+    }
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm type vector")
+  }
+}
+
+///|
+fn diag_wasm_read_memories(r : DiagWasmReader) -> Unit {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    diag_wasm_limits(r)
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm memory vector")
+  }
+}
+
+///|
+fn diag_wasm_read_data(r : DiagWasmReader, wasm : DiagWasm) -> Int {
+  let count = diag_wasm_u32(r)
+  let mut i = 0
+  while i < count && r.pos < r.end {
+    let mode = diag_wasm_u32(r)
+    if mode == 0 {
+      diag_wasm_instructions(r, [], wasm.references, true)
+    } else if mode == 1 {
+      ()
+    } else if mode == 2 {
+      let _ = diag_wasm_u32(r)
+      diag_wasm_instructions(r, [], wasm.references, true)
+    } else {
+      diag_wasm_fail(r, "unsupported Wasm data segment")
+      return 0
+    }
+    let n = diag_wasm_u32(r)
+    if n < 0 || n > r.end - r.pos {
+      diag_wasm_fail(r, "truncated Wasm data segment")
+      return 0
+    }
+    r.pos = r.pos + n
+    i = i + 1
+  }
+  if i != count || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm data vector")
+  }
+  count
+}
+
+///|
+fn diag_wasm_read_code(r : DiagWasmReader, wasm : DiagWasm, expected : Int) -> Unit {
+  let n = diag_wasm_u32(r)
+  if n != expected {
+    diag_wasm_fail(r, "Wasm function and code counts differ")
+    return
+  }
+  let mut i = 0
+  while i < n && r.pos < r.end {
+    let start = r.pos
+    let len = diag_wasm_u32(r)
+    if len <= 0 || len > r.end - r.pos {
+      diag_wasm_fail(r, "invalid Wasm function body length")
+      return
+    }
+    let br = DiagWasmReader::{ bytes: r.bytes, pos: r.pos, end: r.pos + len, error: "" }
+    let groups = diag_wasm_u32(br)
+    let mut j = 0
+    while j < groups && br.pos < br.end {
+      let _ = diag_wasm_u32(br)
+      diag_wasm_valtype(br)
+      j = j + 1
+    }
+    let calls : Array[Int] = []
+    let data_flag : Array[Bool] = [false]
+    diag_wasm_instructions(br, calls, wasm.references, false, uses_data_idx=Some(data_flag))
+    if data_flag[0] {
+      wasm.uses_data_idx = true
+    }
+    if j != groups || br.error != "" {
+      diag_wasm_fail(r, if br.error == "" { "truncated Wasm locals" } else { br.error })
+      return
+    }
+    wasm.sizes.push(br.end - start)
+    wasm.calls.push(calls)
+    r.pos = br.end
+    i = i + 1
+  }
+  if i != n || r.pos != r.end {
+    diag_wasm_fail(r, "invalid Wasm code vector")
+  }
+}
+
+///|
+fn diag_wasm_decode(bytes : Bytes) -> Result[DiagWasm, String] {
+  let r = DiagWasmReader::{ bytes: bytes, pos: 0, end: bytes.length(), error: "" }
+  let magic : Array[Int] = [0, 97, 115, 109, 1, 0, 0, 0]
+  for b in magic {
+    if diag_wasm_byte(r) != b {
+      return Err("expected a version 1 WebAssembly module")
+    }
+  }
+  if r.error != "" {
+    return Err(r.error)
+  }
+  let wasm = DiagWasm::{
+    total_bytes: bytes.length(), sections: Array::make(16, 0), sizes: [],
+    names: Map([]), fallback_names: Map([]), import_keys: Map([]), export_keys: Map([]),
+    export_aliases: Map([]), uses_data_idx: false,
+    calls: [], entries: [], references: [],
+  }
+  wasm.sections[15] = 8
+  let mut expected = 0
+  let mut code_seen = false
+  let mut has_data_count = false
+  let mut expected_data = 0
+  let mut data_seen = false
+  let mut actual_data = 0
+  let mut seen = 0
+  let mut last_rank = 0
+  while r.pos < r.end {
+    let start = r.pos
+    let id = diag_wasm_byte(r)
+    let len = diag_wasm_u32(r)
+    if r.error != "" || len < 0 || len > r.end - r.pos {
+      return Err("invalid Wasm section length at byte " + start.to_string())
+    }
+    if id > 0 {
+      if id > 13 {
+        return Err("unsupported Wasm section id " + id.to_string())
+      }
+      let mask = 1 << id
+      if (seen & mask) != 0 {
+        return Err("duplicate Wasm " + diag_wasm_section_name(id) + " section")
+      }
+      let rank = diag_wasm_section_order_rank(id)
+      if rank <= last_rank {
+        return Err("out-of-order Wasm " + diag_wasm_section_name(id) + " section")
+      }
+      last_rank = rank
+      seen = seen | mask
+    }
+    let sr = DiagWasmReader::{ bytes: bytes, pos: r.pos, end: r.pos + len, error: "" }
+    let bucket = if id <= 13 { id } else { 14 }
+    wasm.sections[bucket] = wasm.sections[bucket] + sr.end - start
+    match id {
+      0 => diag_wasm_read_custom(sr, wasm)
+      1 => diag_wasm_read_types(sr)
+      2 => diag_wasm_read_imports(sr, wasm)
+      3 => {
+        expected = diag_wasm_u32(sr)
+        let mut i = 0
+        while i < expected && sr.pos < sr.end {
+          let _ = diag_wasm_u32(sr)
+          i = i + 1
+        }
+        if i != expected || sr.pos != sr.end {
+          diag_wasm_fail(sr, "invalid Wasm function vector")
+        }
+      }
+      4 => {
+        let count = diag_wasm_u32(sr)
+        let mut i = 0
+        while i < count && sr.pos < sr.end {
+          let initialized = sr.bytes[sr.pos].to_int() == 64
+          if initialized {
+            let _ = diag_wasm_byte(sr)
+            if diag_wasm_byte(sr) != 0 {
+              diag_wasm_fail(sr, "invalid Wasm table initializer")
+            }
+          }
+          diag_wasm_valtype(sr)
+          diag_wasm_limits(sr)
+          if initialized { diag_wasm_instructions(sr, [], wasm.references, true) }
+          i = i + 1
+        }
+        if i != count || sr.pos != sr.end {
+          diag_wasm_fail(sr, "invalid Wasm table vector")
+        }
+      }
+      5 => diag_wasm_read_memories(sr)
+      6 => {
+        let count = diag_wasm_u32(sr)
+        let mut i = 0
+        while i < count && sr.pos < sr.end {
+          diag_wasm_valtype(sr)
+          let _ = diag_wasm_byte(sr)
+          diag_wasm_instructions(sr, [], wasm.references, true)
+          i = i + 1
+        }
+        if i != count || sr.pos != sr.end {
+          diag_wasm_fail(sr, "invalid Wasm global vector")
+        }
+      }
+      7 | 8 => diag_wasm_read_entries(sr, wasm, id)
+      9 => diag_wasm_read_elements(sr, wasm)
+      10 => {
+        code_seen = true
+        diag_wasm_read_code(sr, wasm, expected)
+      }
+      11 => {
+        data_seen = true
+        actual_data = diag_wasm_read_data(sr, wasm)
+      }
+      12 => {
+        has_data_count = true
+        expected_data = diag_wasm_u32(sr)
+        if sr.pos != sr.end {
+          diag_wasm_fail(sr, "invalid Wasm datacount section")
+        }
+      }
+      _ => ()
+    }
+    if sr.error != "" {
+      return Err(sr.error)
+    }
+    r.pos = sr.end
+  }
+  if expected > 0 && !code_seen {
+    return Err("missing Wasm code section")
+  }
+  if wasm.uses_data_idx && !has_data_count {
+    return Err("missing Wasm datacount section")
+  }
+  if has_data_count && (!data_seen && expected_data != 0 || data_seen && actual_data != expected_data) {
+    return Err("Wasm datacount and data section counts differ")
+  }
+  let n = wasm.sizes.length()
+  for index in wasm.entries {
+    if index < 0 || index >= n {
+      return Err("invalid Wasm entry function index " + index.to_string())
+    }
+  }
+  for index in wasm.references {
+    if index < 0 || index >= n {
+      return Err("invalid Wasm function reference " + index.to_string())
+    }
+  }
+  for calls in wasm.calls {
+    for index in calls {
+      if index < 0 || index >= n {
+        return Err("invalid Wasm call target index " + index.to_string())
+      }
+    }
+  }
+  Ok(wasm)
+}
+
+///|
+struct DiagWasmGraph {
+  root : Int
+  outgoing : Array[Array[Int]]
+  incoming : Array[Array[Int]]
+  bfs_parent : Array[Int]
+  entry_parent : Array[Int]
+  idom : Array[Int]
+  retained : Array[Int]
+  dominated : Array[Int]
+}
+
+///|
+fn diag_wasm_graph(wasm : DiagWasm) -> DiagWasmGraph {
+  let root = wasm.calls.length()
+  let outgoing : Array[Array[Int]] = []
+  let incoming : Array[Array[Int]] = []
+  for edges in wasm.calls {
+    outgoing.push(edges)
+    incoming.push([])
+  }
+  let roots : Array[Int] = []
+  let entry_seen = Array::make(root, false)
+  for entries in [wasm.entries, wasm.references] {
+    for index in entries {
+      if !entry_seen[index] {
+        entry_seen[index] = true
+        roots.push(index)
+      }
+    }
+  }
+  outgoing.push(roots)
+  incoming.push([])
+  let mut u = 0
+  while u <= root {
+    for v in outgoing[u] {
+      incoming[v].push(u)
+    }
+    u = u + 1
+  }
+  let bfs_parent = diag_wasm_bfs(outgoing, root, roots)
+  let entry_parent = diag_wasm_bfs(outgoing, root, wasm.entries)
+  DiagWasmGraph::{
+    root: root, outgoing: outgoing, incoming: incoming, bfs_parent: bfs_parent, entry_parent: entry_parent,
+    idom: Array::make(root + 1, -1), retained: Array::make(root + 1, 0),
+    dominated: Array::make(root + 1, 0),
+  }
+}
+
+///|
+fn diag_wasm_bfs(outgoing : Array[Array[Int]], root : Int, roots : Array[Int]) -> Array[Int] {
+  let parent = Array::make(root + 1, -1)
+  parent[root] = root
+  let queue : Array[Int] = []
+  for entry in roots {
+    if parent[entry] < 0 {
+      parent[entry] = root
+      queue.push(entry)
+    }
+  }
+  let mut i = 0
+  while i < queue.length() {
+    let from = queue[i]
+    for to in outgoing[from] {
+      if parent[to] < 0 {
+        parent[to] = from
+        queue.push(to)
+      }
+    }
+    i = i + 1
+  }
+  parent
+}
+
+///| Lengauer–Tarjan eval using an explicit stack, including for deep graphs.
+fn diag_wasm_eval(
+  node : Int,
+  ancestor : Array[Int],
+  label : Array[Int],
+  semi : Array[Int],
+  path : Array[Int],
+) -> Int {
+  let mut v = node
+  while ancestor[v] >= 0 && ancestor[ancestor[v]] >= 0 {
+    path.push(v)
+    v = ancestor[v]
+  }
+  while path.length() > 0 {
+    let x = path[path.length() - 1]
+    let _ = path.pop()
+    let a = ancestor[x]
+    if semi[label[a]] < semi[label[x]] {
+      label[x] = label[a]
+    }
+    ancestor[x] = ancestor[a]
+  }
+  label[node]
+}
+
+///|
+fn diag_wasm_dominators(wasm : DiagWasm, graph : DiagWasmGraph) -> Unit {
+  let n = graph.outgoing.length()
+  let root = graph.root
+  let semi = Array::make(n, -1)
+  let ancestor = Array::make(n, -1)
+  let parent = Array::make(n, -1)
+  let label : Array[Int] = []
+  let buckets : Array[Array[Int]] = []
+  let mut ni = 0
+  while ni < n {
+    label.push(ni)
+    buckets.push([])
+    ni = ni + 1
+  }
+  let order = [root]
+  semi[root] = 0
+  let stack = [root]
+  let edges = [0]
+  while stack.length() > 0 {
+    let depth = stack.length() - 1
+    let u = stack[depth]
+    let at = edges[depth]
+    if at == graph.outgoing[u].length() {
+      let _ = stack.pop()
+      let _ = edges.pop()
+    } else {
+      edges[depth] = at + 1
+      let v = graph.outgoing[u][at]
+      if semi[v] < 0 {
+        semi[v] = order.length()
+        parent[v] = u
+        order.push(v)
+        stack.push(v)
+        edges.push(0)
+      }
+    }
+  }
+  let path : Array[Int] = []
+  let mut i = order.length() - 1
+  while i > 0 {
+    let w = order[i]
+    for v in graph.incoming[w] {
+      if semi[v] >= 0 {
+        let u = diag_wasm_eval(v, ancestor, label, semi, path)
+        if semi[u] < semi[w] {
+          semi[w] = semi[u]
+        }
+      }
+    }
+    buckets[order[semi[w]]].push(w)
+    let p = parent[w]
+    ancestor[w] = p
+    for v in buckets[p] {
+      let u = diag_wasm_eval(v, ancestor, label, semi, path)
+      graph.idom[v] = if semi[u] < semi[v] { u } else { p }
+    }
+    buckets[p] = []
+    i = i - 1
+  }
+  i = 1
+  while i < order.length() {
+    let w = order[i]
+    if graph.idom[w] != order[semi[w]] {
+      graph.idom[w] = graph.idom[graph.idom[w]]
+    }
+    graph.retained[w] = wasm.sizes[w]
+    i = i + 1
+  }
+  i = order.length() - 1
+  while i > 0 {
+    let w = order[i]
+    let p = graph.idom[w]
+    graph.retained[p] = graph.retained[p] + graph.retained[w]
+    graph.dominated[p] = graph.dominated[p] + graph.dominated[w] + 1
+    i = i - 1
+  }
+}
+
+///|
+fn diag_wasm_label(wasm : DiagWasm, idx : Int) -> String {
+  match wasm.names.get(idx) {
+    Some(name) => name
+    None =>
+    match wasm.fallback_names.get(idx) {
+      Some(name) => name
+      None => "func[" + idx.to_string() + "]"
+    }
+  }
+}
+
+///|
+fn diag_wasm_path(wasm : DiagWasm, graph : DiagWasmGraph, idx : Int) -> String {
+  let reverse : Array[Int] = []
+  let parent = if graph.entry_parent[idx] >= 0 { graph.entry_parent } else { graph.bfs_parent }
+  let mut at = idx
+  while at >= 0 && at != graph.root {
+    reverse.push(at)
+    at = parent[at]
+  }
+  let out = StringBuilder()
+  out.write_string("[")
+  let mut i = reverse.length() - 1
+  while i >= 0 {
+    if i != reverse.length() - 1 {
+      out.write_string(",")
+    }
+    let node = reverse[i]
+    out.write_string("{\"index\":" + node.to_string() + ",\"name\":" + json_quote(diag_wasm_label(wasm, node)) + "}")
+    i = i - 1
+  }
+  out.write_string("]")
+  out.to_string()
+}
+
+///|
+fn diag_wasm_rank(top : Array[Int], weights : Array[Int], idx : Int, limit : Int) -> Unit {
+  let mut i = 0
+  while i < top.length() && weights[top[i]] >= weights[idx] {
+    i = i + 1
+  }
+  if i < limit {
+    top.push(idx)
+    let mut j = top.length() - 1
+    while j > i {
+      top[j] = top[j - 1]
+      j = j - 1
+    }
+    top[i] = idx
+    if top.length() > limit {
+      let _ = top.pop()
+    }
+  }
+}
+
+///|
+fn diag_wasm_sections_json(sections : Array[Int]) -> String {
+  let out = StringBuilder()
+  out.write_string("{")
+  let mut i = 0
+  while i < sections.length() {
+    if i > 0 {
+      out.write_string(",")
+    }
+    out.write_string(json_quote(diag_wasm_section_name(i)) + ":" + sections[i].to_string())
+    i = i + 1
+  }
+  out.write_string("}")
+  out.to_string()
+}
+
+///|
+fn diag_wasm_match_keys(wasm : DiagWasm) -> Array[String] {
+  let keys : Array[String] = []
+  let occurrences : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < wasm.sizes.length() {
+    let key = match wasm.names.get(i) {
+      Some(name) => "name:" + name
+      None =>
+      match wasm.import_keys.get(i) {
+        Some(ik) => ik
+        None =>
+        match wasm.export_keys.get(i) {
+          Some(ek) => ek
+          None => "index:" + i.to_string()
+        }
+      }
+    }
+    let ordinal = match occurrences.get(key) {
+      Some(n) => n
+      None => 0
+    }
+    occurrences.set(key, ordinal + 1)
+    keys.push(ordinal.to_string() + ":" + key)
+    i = i + 1
+  }
+  keys
+}
+
+///|
+struct DiagWasmChange {
+  name : String
+  old_index : Int
+  new_index : Int
+  old_bytes : Int
+  new_bytes : Int
+}
+
+///|
+fn diag_wasm_change_json(change : DiagWasmChange) -> String {
+  let status = if change.old_index < 0 { "added" } else if change.new_index < 0 { "removed" } else { "resized" }
+  "{\"name\":" + json_quote(change.name) + ",\"status\":" + json_quote(status) +
+  ",\"old_index\":" + change.old_index.to_string() + ",\"new_index\":" + change.new_index.to_string() +
+  ",\"old_bytes\":" + change.old_bytes.to_string() + ",\"new_bytes\":" + change.new_bytes.to_string() +
+  ",\"delta_bytes\":" + (change.new_bytes - change.old_bytes).to_string() + "}"
+}
+
+///|
+fn diag_wasm_diff_json(wasm : DiagWasm, old : DiagWasm) -> String {
+  let old_keys = diag_wasm_match_keys(old)
+  let new_keys = diag_wasm_match_keys(wasm)
+  let old_index : Map[String, Int] = Map([])
+  let found = Array::make(old_keys.length(), false)
+  let changes : Array[DiagWasmChange] = []
+  let weights : Array[Int] = []
+  let top : Array[Int] = []
+  let mut added = 0
+  let mut removed = 0
+  let mut resized = 0
+  let mut i = 0
+  while i < old_keys.length() {
+    old_index.set(old_keys[i], i)
+    i = i + 1
+  }
+  i = 0
+  while i < new_keys.length() {
+    let j = match old_index.get(new_keys[i]) {
+      Some(index) => index
+      None => -1
+    }
+    if j >= 0 {
+      found[j] = true
+    }
+    let before = if j >= 0 { old.sizes[j] } else { 0 }
+    let after = wasm.sizes[i]
+    if j < 0 || before != after {
+      if j < 0 { added = added + 1 } else { resized = resized + 1 }
+      changes.push(DiagWasmChange::{
+        name: diag_wasm_label(wasm, i), old_index: j, new_index: i, old_bytes: before, new_bytes: after,
+      })
+      weights.push(if before > after { before - after } else { after - before })
+      diag_wasm_rank(top, weights, changes.length() - 1, 10)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < found.length() {
+    if !found[i] {
+      removed = removed + 1
+      changes.push(DiagWasmChange::{
+        name: diag_wasm_label(old, i), old_index: i, new_index: -1, old_bytes: old.sizes[i], new_bytes: 0,
+      })
+      weights.push(old.sizes[i])
+      diag_wasm_rank(top, weights, changes.length() - 1, 10)
+    }
+    i = i + 1
+  }
+  let sections : Array[Int] = []
+  i = 0
+  while i < wasm.sections.length() {
+    sections.push(wasm.sections[i] - old.sections[i])
+    i = i + 1
+  }
+  let out = StringBuilder()
+  out.write_string("{\"total_delta_bytes\":" + (wasm.total_bytes - old.total_bytes).to_string() +
+    ",\"sections\":" + diag_wasm_sections_json(sections) +
+    ",\"identity\":\"name-or-export/import plus occurrence; unnamed by index\"" +
+    ",\"added\":" + added.to_string() + ",\"removed\":" + removed.to_string() +
+    ",\"resized\":" + resized.to_string() + ",\"top_changes\":[")
+  i = 0
+  while i < top.length() {
+    if i > 0 { out.write_string(",") }
+    out.write_string("\n    " + diag_wasm_change_json(changes[top[i]]))
+    i = i + 1
+  }
+  out.write_string("]}")
+  out.to_string()
+}
+
+///|
+fn diag_wasm_fn_json(wasm : DiagWasm, index : Int) -> String {
+  "{\"index\":" + index.to_string() + ",\"name\":" + json_quote(diag_wasm_label(wasm, index)) +
+  ",\"self_bytes\":" + wasm.sizes[index].to_string()
+}
+
+///|
+fn diag_wasm_report(wasm : DiagWasm, old : Option[DiagWasm], cut : String) -> Result[String, String] {
+  let graph = diag_wasm_graph(wasm)
+  diag_wasm_dominators(wasm, graph)
+  let top_self : Array[Int] = []
+  let top_retained : Array[Int] = []
+  let mut chosen = -1
+  let mut ambiguous = false
+  let numeric_cut = drv_starts_with(cut, "#") && diag_wasm_is_uint(slice_str(cut, 1, cut.length()))
+  let mut i = 0
+  while i < wasm.sizes.length() {
+    if wasm.sizes[i] > 0 {
+      diag_wasm_rank(top_self, wasm.sizes, i, 15)
+    }
+    if graph.retained[i] > 0 {
+      diag_wasm_rank(top_retained, graph.retained, i, 15)
+    }
+    let mut matches_cut = false
+    if cut != "" {
+      if numeric_cut {
+        matches_cut = cut == "#" + i.to_string()
+      } else if cut == diag_wasm_label(wasm, i) {
+        matches_cut = true
+      } else {
+        match wasm.export_aliases.get(i) {
+          Some(aliases) => {
+            let mut ai = 0
+            while ai < aliases.length() {
+              if aliases[ai] == cut {
+                matches_cut = true
+                break
+              }
+              ai = ai + 1
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    if matches_cut {
+      ambiguous = chosen >= 0
+      chosen = i
+    }
+    i = i + 1
+  }
+  if ambiguous {
+    return Err("ambiguous function name; use --what-if-cut '#<function-index>'")
+  }
+  if cut != "" && chosen < 0 {
+    return Err("function not found: " + cut)
+  }
+  let out = StringBuilder()
+  out.write_string("{\"ok\":true,\"total_bytes\":" + wasm.total_bytes.to_string() +
+    ",\"sections\":" + diag_wasm_sections_json(wasm.sections))
+  out.write_string(",\n  \"model\":\"code-body wire bytes; direct calls; export/start and conservative address-taken roots\"")
+  out.write_string(",\n  \"top_self\":[")
+  i = 0
+  while i < top_self.length() {
+    if i > 0 { out.write_string(",") }
+    out.write_string("\n    " + diag_wasm_fn_json(wasm, top_self[i]) + "}")
+    i = i + 1
+  }
+  out.write_string("],\n  \"top_retained\":[")
+  i = 0
+  while i < top_retained.length() {
+    if i > 0 { out.write_string(",") }
+    let index = top_retained[i]
+    out.write_string("\n    " + diag_wasm_fn_json(wasm, index) +
+      ",\"retained_bytes\":" + graph.retained[index].to_string() +
+      ",\"dominated_count\":" + graph.dominated[index].to_string() +
+      ",\"entry_kind\":" + json_quote(if graph.entry_parent[index] >= 0 { "export_or_start" } else { "address_taken" }) +
+      ",\"chain\":" + diag_wasm_path(wasm, graph, index) + "}")
+    i = i + 1
+  }
+  out.write_string("]")
+  if chosen >= 0 {
+    out.write_string(",\n  \"what_if_cut\":" + diag_wasm_fn_json(wasm, chosen) +
+      ",\"reachable\":" + (if graph.bfs_parent[chosen] >= 0 { "true" } else { "false" }) +
+      ",\"saved_code_bytes\":" + graph.retained[chosen].to_string() +
+      ",\"dominated_count\":" + graph.dominated[chosen].to_string() + "}")
+  }
+  match old {
+    Some(previous) => out.write_string(",\n  \"diff\":" + diag_wasm_diff_json(wasm, previous))
+    None => ()
+  }
+  out.write_string("}")
+  Ok(out.to_string())
+}
+
+///|
+fn diag_wasm_read(world : World, path : String) -> Result[DiagWasm, String] {
+  match fs_read_bytes(world, path) {
+    Ok(bytes) =>
+    match diag_wasm_decode(bytes) {
+      Ok(wasm) => Ok(wasm)
+      Err(msg) => Err(path + ": " + msg)
+    }
+    Err(msg) => Err(path + ": " + msg)
+  }
+}
+
+///|
+fn drv_run_diag_cmd(world : World, args : Array[String]) -> Int {
+  let usage = "usage: pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <fn|#index>] [--json]"
+  if args.length() < 3 || args[2] == "--help" || args[2] == "-h" {
+    io_println(world, usage)
+    return 0
+  }
+  if args[2] != "wasm-size" {
+    return drv_cmd_fail(world, true, usage)
+  }
+  let mut file = ""
+  let mut compare = ""
+  let mut cut = ""
+  let mut i = 3
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--help" || arg == "-h" {
+      io_println(world, usage)
+      return 0
+    }
+    if arg == "--diff" || arg == "--what-if-cut" {
+      if i + 1 >= args.length() || drv_starts_with(args[i + 1], "--") || args[i + 1] == "" {
+        return drv_cmd_fail(world, true, "missing value for " + arg)
+      }
+      i = i + 1
+      if arg == "--diff" && compare == "" {
+        compare = args[i]
+      } else if arg == "--what-if-cut" && cut == "" {
+        cut = args[i]
+      } else {
+        return drv_cmd_fail(world, true, "duplicate option " + arg)
+      }
+    } else if arg != "--json" {
+      if file != "" || drv_starts_with(arg, "-") {
+        return drv_cmd_fail(world, true, "unexpected argument " + arg)
+      }
+      file = arg
+    }
+    i = i + 1
+  }
+  if file == "" {
+    return drv_cmd_fail(world, true, usage)
+  }
+  let wasm = match diag_wasm_read(world, file) {
+    Ok(w) => w
+    Err(msg) => return drv_cmd_fail(world, true, msg)
+  }
+  let old = if compare == "" {
+    None
+  } else {
+    match diag_wasm_read(world, compare) {
+      Ok(w) => Some(w)
+      Err(msg) => return drv_cmd_fail(world, true, msg)
+    }
+  }
+  match diag_wasm_report(wasm, old, cut) {
+    Ok(text) => {
+      io_println(world, text)
+      0
+    }
+    Err(msg) => drv_cmd_fail(world, true, msg)
+  }
+}
