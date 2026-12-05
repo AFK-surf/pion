@@ -17144,18 +17144,20 @@ pub struct WasmCompileInput {
   units : ImmArray[String]
   fidx : WasmLiveFuncIdx
   aliases : WasmFMapStr
+  direct_blob : String
+  direct_offs : ImmArray[Int]
   par_fis : ImmArray[Int]
   par_refs : ImmArray[Int]
   par_cfg_offs : ImmArray[Int]
   par_cfg_lens : ImmArray[Int]
   par_cfg_flat : ImmArray[Int]
-  has_direct : Bool
 }
 
 ///|
 pub struct WasmCompileChunk {
   worker : Int
   stride : Int
+  pis : ImmArray[Int]
   raw_bytes : ImmArray[Byte]
   body_lens : ImmArray[Int]
   err_fi : Int
@@ -17167,7 +17169,266 @@ pub struct WasmParHooks {
   parallel : Bool
   run_r0 : (WasmDedupR0Input) -> Array[WasmDedupR0Chunk]
   run_fp : (WasmDedupFpInput) -> Array[ImmArray[String]]
-  run_compile : (WasmCompileInput, () -> Unit) -> Array[WasmCompileChunk]
+  run_compile : (WasmCompileInput) -> Array[WasmCompileChunk]
+}
+
+///|
+fn wasm_blob_put_int(sb : StringBuilder, v : Int) -> Unit {
+  sb.write_string(v.to_string())
+  sb.write_char(' ')
+}
+
+///|
+fn wasm_blob_put_str(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s.length().to_string())
+  sb.write_char(':')
+  sb.write_string(s)
+}
+
+///|
+fn wasm_blob_get_int(blob : String, pos_box : Array[Int]) -> Int {
+  let mut p = pos_box[0]
+  let n = blob.length()
+  let mut neg = false
+  if p < n && blob.code_unit_at(p) == 45 {
+    neg = true
+    p = p + 1
+  }
+  let mut acc = 0
+  while p < n {
+    let c = blob.code_unit_at(p)
+    if c >= 48 && c <= 57 {
+      acc = acc * 10 + (c - 48)
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  if p < n && blob.code_unit_at(p) == 32 {
+    p = p + 1
+  }
+  pos_box[0] = p
+  if neg { -acc } else { acc }
+}
+
+///|
+fn wasm_blob_get_str(blob : String, pos_box : Array[Int]) -> String {
+  let mut p = pos_box[0]
+  let n = blob.length()
+  let mut slen = 0
+  while p < n {
+    let c = blob.code_unit_at(p)
+    if c >= 48 && c <= 57 {
+      slen = slen * 10 + (c - 48)
+      p = p + 1
+    } else {
+      break
+    }
+  }
+  if p < n && blob.code_unit_at(p) == 58 {
+    p = p + 1
+  }
+  let end = if p + slen <= n { p + slen } else { n }
+  pos_box[0] = end
+  if end == p { "" } else { slice_str(blob, p, end) }
+}
+
+///|
+/// Serializes outlined/extra `WasmFunc`s into a single flat UTF-8 blob so
+/// freezing touches 1 String object (zero per-string atomic `shared_rc`
+/// contention on workers) and workers unpack thread-local strings on demand.
+fn wasm_pack_direct_funcs(funcs : Array[WasmFunc]) -> (String, Array[Int], Array[Int]) {
+  let sb = StringBuilder()
+  let offs : Array[Int] = []
+  let inst_counts : Array[Int] = []
+  let mut fi = 0
+  while fi < funcs.length() {
+    offs.push(sb.length())
+    let f = funcs[fi]
+    wasm_blob_put_str(sb, f.name)
+    wasm_blob_put_int(sb, if f.exported { 1 } else { 0 })
+    wasm_blob_put_int(sb, f.ret_ty)
+    wasm_blob_put_int(sb, f.param_names.length())
+    let mut pi = 0
+    while pi < f.param_names.length() {
+      wasm_blob_put_str(sb, f.param_names[pi])
+      wasm_blob_put_int(sb, f.param_tys[pi])
+      pi = pi + 1
+    }
+    wasm_blob_put_int(sb, f.blocks.length())
+    let mut f_icnt = 0
+    let mut bi = 0
+    while bi < f.blocks.length() {
+      let blk = f.blocks[bi]
+      wasm_blob_put_str(sb, blk.label)
+      wasm_blob_put_int(sb, blk.insts.length())
+      f_icnt = f_icnt + blk.insts.length()
+      let mut ii = 0
+      while ii < blk.insts.length() {
+        let inst = blk.insts[ii]
+        wasm_blob_put_str(sb, inst.dst)
+        wasm_blob_put_int(sb, inst.dst_ty)
+        wasm_blob_put_str(sb, inst.op)
+        wasm_blob_put_int(sb, inst.args.length())
+        let mut ai = 0
+        while ai < inst.args.length() {
+          wasm_blob_put_str(sb, inst.args[ai])
+          ai = ai + 1
+        }
+        wasm_blob_put_int(sb, inst.arg_tys.length())
+        let mut ti = 0
+        while ti < inst.arg_tys.length() {
+          wasm_blob_put_int(sb, inst.arg_tys[ti])
+          ti = ti + 1
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    inst_counts.push(f_icnt)
+    fi = fi + 1
+  }
+  (sb.to_string(), offs, inst_counts)
+}
+
+///|
+fn wasm_unpack_direct_func(blob : String, off : Int) -> WasmFunc {
+  let pos = [off]
+  let name = wasm_blob_get_str(blob, pos)
+  let exported = wasm_blob_get_int(blob, pos) != 0
+  let ret_ty = wasm_blob_get_int(blob, pos)
+  let p_len = wasm_blob_get_int(blob, pos)
+  let pnames : Array[String] = []
+  let ptys : Array[Int] = []
+  let mut pi = 0
+  while pi < p_len {
+    pnames.push(wasm_blob_get_str(blob, pos))
+    ptys.push(wasm_blob_get_int(blob, pos))
+    pi = pi + 1
+  }
+  let b_len = wasm_blob_get_int(blob, pos)
+  let blocks : Array[WasmBlock] = []
+  let mut bi = 0
+  while bi < b_len {
+    let label = wasm_blob_get_str(blob, pos)
+    let i_len = wasm_blob_get_int(blob, pos)
+    let insts : Array[WasmInst] = []
+    let mut ii = 0
+    while ii < i_len {
+      let dst = wasm_blob_get_str(blob, pos)
+      let dst_ty = wasm_blob_get_int(blob, pos)
+      let op = wasm_blob_get_str(blob, pos)
+      let a_len = wasm_blob_get_int(blob, pos)
+      let iargs : Array[String] = []
+      let mut ai = 0
+      while ai < a_len {
+        iargs.push(wasm_blob_get_str(blob, pos))
+        ai = ai + 1
+      }
+      let t_len = wasm_blob_get_int(blob, pos)
+      let iatys : Array[Int] = []
+      let mut ti = 0
+      while ti < t_len {
+        iatys.push(wasm_blob_get_int(blob, pos))
+        ti = ti + 1
+      }
+      insts.push(WasmInst::{
+        dst: dst,
+        dst_ty: dst_ty,
+        op: op,
+        args: iargs,
+        arg_tys: iatys,
+      })
+      ii = ii + 1
+    }
+    blocks.push(WasmBlock::{ label: label, insts: insts })
+    bi = bi + 1
+  }
+  WasmFunc::{
+    name: name,
+    exported: exported,
+    ret_ty: ret_ty,
+    param_names: pnames,
+    param_tys: ptys,
+    blocks: blocks,
+  }
+}
+
+///|
+/// Iterative O(N log N) heapsort of `order` in descending order of `weights[idx]`,
+/// tie-breaking by ascending `idx` for deterministic LPT scheduling.
+fn wasm_sort_order_desc(order : Array[Int], weights : Array[Int]) -> Unit {
+  let n = order.length()
+  if n <= 1 {
+    return ()
+  }
+  let mut start = n / 2 - 1
+  while start >= 0 {
+    let mut root = start
+    while true {
+      let left = root * 2 + 1
+      if left >= n {
+        break
+      }
+      let mut low = root
+      let rl = order[left]
+      let rlow = order[low]
+      if weights[rl] < weights[rlow] || (weights[rl] == weights[rlow] && rl > rlow) {
+        low = left
+      }
+      let right = left + 1
+      if right < n {
+        let rr = order[right]
+        let rlow2 = order[low]
+        if weights[rr] < weights[rlow2] || (weights[rr] == weights[rlow2] && rr > rlow2) {
+          low = right
+        }
+      }
+      if low == root {
+        break
+      }
+      let tmp = order[root]
+      order[root] = order[low]
+      order[low] = tmp
+      root = low
+    }
+    start = start - 1
+  }
+  let mut end = n - 1
+  while end > 0 {
+    let tmp = order[0]
+    order[0] = order[end]
+    order[end] = tmp
+    let mut root = 0
+    while true {
+      let left = root * 2 + 1
+      if left >= end {
+        break
+      }
+      let mut low = root
+      let rl = order[left]
+      let rlow = order[low]
+      if weights[rl] < weights[rlow] || (weights[rl] == weights[rlow] && rl > rlow) {
+        low = left
+      }
+      let right = left + 1
+      if right < end {
+        let rr = order[right]
+        let rlow2 = order[low]
+        if weights[rr] < weights[rlow2] || (weights[rr] == weights[rlow2] && rr > rlow2) {
+          low = right
+        }
+      }
+      if low == root {
+        break
+      }
+      let t2 = order[root]
+      order[root] = order[low]
+      order[low] = t2
+      root = low
+    }
+    end = end - 1
+  }
 }
 
 ///|
@@ -17364,6 +17625,35 @@ pub fn wasm_dedup_fp_stride(
 }
 
 ///|
+fn wasm_compile_one_par_item(
+  inp : WasmCompileInput,
+  ctx : WasmModCtx,
+  pi : Int,
+  empty_tys : Array[Int],
+) -> (Array[Int], String) {
+  let r = inp.par_refs[pi]
+  let f = if r < 0 {
+    wasm_unpack_direct_func(inp.direct_blob, inp.direct_offs[-1 - r])
+  } else {
+    wasm_materialize_live_func_idx(inp.units, inp.fidx, r, inp.aliases, empty_tys)
+  }
+  let clen = inp.par_cfg_lens[pi]
+  let cached_ple : Option[Array[Int]] = if clen > 0 {
+    let coff = inp.par_cfg_offs[pi]
+    let ple : Array[Int] = []
+    let mut cj = 0
+    while cj < clen {
+      ple.push(inp.par_cfg_flat[coff + cj])
+      cj = cj + 1
+    }
+    Some(ple)
+  } else {
+    None
+  }
+  wasm_compile_func_checked(ctx, f, cached_ple)
+}
+
+///|
 pub fn wasm_compile_stride(
   inp : WasmCompileInput,
   worker : Int,
@@ -17372,6 +17662,7 @@ pub fn wasm_compile_stride(
   let ctx = wasm_rebuild_ctx(inp.ctx_send)
   let n_par = inp.par_fis.length()
   let empty_tys : Array[Int] = []
+  let pis : Array[Int] = []
   let raw_bytes : Array[Byte] = []
   let body_lens : Array[Int] = []
   let mut err_fi = -1
@@ -17379,26 +17670,12 @@ pub fn wasm_compile_stride(
   let mut pi = worker
   while pi < n_par {
     let fi = inp.par_fis[pi]
-    let r = inp.par_refs[pi]
-    let f = wasm_materialize_live_func_idx(inp.units, inp.fidx, r, inp.aliases, empty_tys)
-    let clen = inp.par_cfg_lens[pi]
-    let cached_ple : Option[Array[Int]] = if clen > 0 {
-      let coff = inp.par_cfg_offs[pi]
-      let ple : Array[Int] = []
-      let mut cj = 0
-      while cj < clen {
-        ple.push(inp.par_cfg_flat[coff + cj])
-        cj = cj + 1
-      }
-      Some(ple)
-    } else {
-      None
-    }
-    let (raw_body, fn_err) = wasm_compile_func_checked(ctx, f, cached_ple)
-    if fn_err.length() > 0 && err.length() == 0 {
+    let (raw_body, fn_err) = wasm_compile_one_par_item(inp, ctx, pi, empty_tys)
+    if fn_err.length() > 0 && (err_fi < 0 || fi < err_fi) {
       err_fi = fi
       err = fn_err
     }
+    pis.push(pi)
     body_lens.push(raw_body.length())
     let mut bi = 0
     while bi < raw_body.length() {
@@ -17410,6 +17687,51 @@ pub fn wasm_compile_stride(
   WasmCompileChunk::{
     worker: worker,
     stride: stride,
+    pis: ImmArray::from_array(pis),
+    raw_bytes: ImmArray::from_array(raw_bytes),
+    body_lens: ImmArray::from_array(body_lens),
+    err_fi: err_fi,
+    err: err,
+  }
+}
+
+///|
+pub fn wasm_compile_worksteal(
+  inp : WasmCompileInput,
+  worker : Int,
+  cursor : AtomicInt,
+) -> WasmCompileChunk {
+  let ctx = wasm_rebuild_ctx(inp.ctx_send)
+  let n_par = inp.par_fis.length()
+  let empty_tys : Array[Int] = []
+  let pis : Array[Int] = []
+  let raw_bytes : Array[Byte] = []
+  let body_lens : Array[Int] = []
+  let mut err_fi = -1
+  let mut err = ""
+  while true {
+    let pi = cursor.fetch_add(1)
+    if pi >= n_par {
+      break
+    }
+    let fi = inp.par_fis[pi]
+    let (raw_body, fn_err) = wasm_compile_one_par_item(inp, ctx, pi, empty_tys)
+    if fn_err.length() > 0 && (err_fi < 0 || fi < err_fi) {
+      err_fi = fi
+      err = fn_err
+    }
+    pis.push(pi)
+    body_lens.push(raw_body.length())
+    let mut bi = 0
+    while bi < raw_body.length() {
+      raw_bytes.push((raw_body[bi] & 0xFF).to_byte())
+      bi = bi + 1
+    }
+  }
+  WasmCompileChunk::{
+    worker: worker,
+    stride: 1,
+    pis: ImmArray::from_array(pis),
     raw_bytes: ImmArray::from_array(raw_bytes),
     body_lens: ImmArray::from_array(body_lens),
     err_fi: err_fi,
@@ -17427,8 +17749,7 @@ pub fn wasm_par_hooks_serial() -> WasmParHooks {
     run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
       [wasm_dedup_fp_stride(inp, 0, 1)]
     },
-    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
-      on_main()
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
       [wasm_compile_stride(inp, 0, 1)]
     },
   }
@@ -20823,62 +21144,81 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let mut best_err_fi = -1
   let mut best_err = ""
   if par_hooks.parallel && n_funcs >= 64 {
-    let direct_bodies : Map[Int, Bytes] = Map([])
-    let direct_fis : Array[Int] = []
-    let par_fis : Array[Int] = []
-    let par_refs : Array[Int] = []
-    let par_cfg_offs : Array[Int] = []
-    let par_cfg_lens : Array[Int] = []
+    let bb_bodies : Map[Int, Bytes] = Map([])
+    let raw_fis : Array[Int] = []
+    let raw_refs : Array[Int] = []
+    let raw_cfg_offs : Array[Int] = []
+    let raw_cfg_lens : Array[Int] = []
     let par_cfg_flat : Array[Int] = []
+    let direct_list : Array[WasmFunc] = []
     fi = 0
     while fi < n_funcs {
       let fname = stream.f_names[fi]
       let bb_ty = wasm_black_box_ty(fname)
       if bb_ty != WASM_TY_VOID && stream.f_param_tys[fi].length() == 1 && stream.f_ret_tys[fi] == bb_ty {
-        direct_bodies.set(fi, wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
+        bb_bodies.set(fi, wasm_int_array_to_bytes(wasm_build_black_box_body(bb_ty)))
       } else {
         let r = stream.slot_ref[fi]
         let is_direct = stream.slot_is_extra[fi] || stream.outlined_overrides.contains(r)
+        raw_fis.push(fi)
         if is_direct {
-          direct_fis.push(fi)
+          let di = direct_list.length()
+          direct_list.push(wasm_stream_get_func(safe_units, idx_live, stream, fi, empty_tys))
+          raw_refs.push(-1 - di)
         } else {
-          par_fis.push(fi)
-          par_refs.push(r)
-          match stream.cfg_cache.get(fname) {
-            Some(ple) => {
-              par_cfg_offs.push(par_cfg_flat.length())
-              par_cfg_lens.push(ple.length())
-              let mut cj = 0
-              while cj < ple.length() {
-                par_cfg_flat.push(ple[cj])
-                cj = cj + 1
-              }
+          raw_refs.push(r)
+        }
+        match stream.cfg_cache.get(fname) {
+          Some(ple) => {
+            raw_cfg_offs.push(par_cfg_flat.length())
+            raw_cfg_lens.push(ple.length())
+            let mut cj = 0
+            while cj < ple.length() {
+              par_cfg_flat.push(ple[cj])
+              cj = cj + 1
             }
-            None => {
-              par_cfg_offs.push(0)
-              par_cfg_lens.push(0)
-            }
+          }
+          None => {
+            raw_cfg_offs.push(0)
+            raw_cfg_lens.push(0)
           }
         }
       }
       fi = fi + 1
     }
-    let compile_direct = fn() -> Unit {
-      let mut di = 0
-      while di < direct_fis.length() {
-        let dfi = direct_fis[di]
-        let fname = stream.f_names[dfi]
-        let f = wasm_stream_get_func(safe_units, idx_live, stream, dfi, empty_tys)
-        let (raw_body, fn_err) = wasm_compile_func_checked(ctx, f, stream.cfg_cache.get(fname))
-        if fn_err.length() > 0 && best_err.length() == 0 {
-          best_err_fi = dfi
-          best_err = fn_err
-        }
-        direct_bodies.set(dfi, wasm_int_array_to_bytes(raw_body))
-        di = di + 1
+    let (direct_blob, direct_offs_arr, direct_icnts) = wasm_pack_direct_funcs(direct_list)
+    direct_list.clear()
+    stream.outlined_overrides.clear()
+    stream.extra_funcs.clear()
+    let n_par = raw_fis.length()
+    let order : Array[Int] = []
+    let raw_weights : Array[Int] = []
+    let mut oi = 0
+    while oi < n_par {
+      order.push(oi)
+      let rr = raw_refs[oi]
+      if rr < 0 {
+        raw_weights.push(direct_icnts[-1 - rr] * 48)
+      } else {
+        raw_weights.push(idx_live.f_bb[rr] - idx_live.f_ba[rr])
       }
+      oi = oi + 1
     }
-    let mut c_chunks = if par_fis.length() > 0 {
+    wasm_sort_order_desc(order, raw_weights)
+    let par_fis : Array[Int] = []
+    let par_refs : Array[Int] = []
+    let par_cfg_offs : Array[Int] = []
+    let par_cfg_lens : Array[Int] = []
+    oi = 0
+    while oi < n_par {
+      let src = order[oi]
+      par_fis.push(raw_fis[src])
+      par_refs.push(raw_refs[src])
+      par_cfg_offs.push(raw_cfg_offs[src])
+      par_cfg_lens.push(raw_cfg_lens[src])
+      oi = oi + 1
+    }
+    let compile_inp_opt : Option[WasmCompileInput] = if n_par > 0 {
       let compile_fidx = WasmLiveFuncIdx::{
         f_unit: ImmArray::from_array(idx_live.f_unit),
         f_name: ImmArray::from_array(idx_live.f_name),
@@ -20889,24 +21229,25 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         f_bb: ImmArray::from_array(idx_live.f_bb),
         dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
       }
-      (par_hooks.run_compile)(
-        WasmCompileInput::{
-          ctx_send: wasm_snapshot_ctx(ctx),
-          units: ImmArray::from_array(safe_units),
-          fidx: compile_fidx,
-          aliases: wasm_fmap_str_from_map(stream.aliases),
-          par_fis: ImmArray::from_array(par_fis),
-          par_refs: ImmArray::from_array(par_refs),
-          par_cfg_offs: ImmArray::from_array(par_cfg_offs),
-          par_cfg_lens: ImmArray::from_array(par_cfg_lens),
-          par_cfg_flat: ImmArray::from_array(par_cfg_flat),
-          has_direct: direct_fis.length() >= 32,
-        },
-        compile_direct,
-      )
+      Some(WasmCompileInput::{
+        ctx_send: wasm_snapshot_ctx(ctx),
+        units: ImmArray::from_array(safe_units),
+        fidx: compile_fidx,
+        aliases: wasm_fmap_str_from_map(stream.aliases),
+        direct_blob: direct_blob,
+        direct_offs: ImmArray::from_array(direct_offs_arr),
+        par_fis: ImmArray::from_array(par_fis),
+        par_refs: ImmArray::from_array(par_refs),
+        par_cfg_offs: ImmArray::from_array(par_cfg_offs),
+        par_cfg_lens: ImmArray::from_array(par_cfg_lens),
+        par_cfg_flat: ImmArray::from_array(par_cfg_flat),
+      })
     } else {
-      compile_direct()
-      []
+      None
+    }
+    let mut c_chunks = match compile_inp_opt {
+      Some(cinp) => (par_hooks.run_compile)(cinp)
+      None => []
     }
     let mut cci = 0
     while cci < c_chunks.length() {
@@ -20920,34 +21261,60 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     if best_err.length() > 0 {
       return Err(best_err)
     }
-    let c_nw = c_chunks.length()
-    let chunk_offs : Array[Int] = []
-    let chunk_idx : Array[Int] = []
-    cci = 0
-    while cci < c_nw {
-      chunk_offs.push(0)
-      chunk_idx.push(0)
-      cci = cci + 1
-    }
-    let mut par_ci = 0
+    let filled : Array[Bool] = []
     fi = 0
     while fi < n_funcs {
-      match direct_bodies.get(fi) {
-        Some(b) => user_code_bodies.push(b)
+      match bb_bodies.get(fi) {
+        Some(b) => {
+          user_code_bodies.push(b)
+          filled.push(true)
+        }
         None => {
-          let w = par_ci % c_nw
-          let k = chunk_idx[w]
-          let off = chunk_offs[w]
-          let blen = c_chunks[w].body_lens[k]
-          user_code_bodies.push(wasm_imm_bytes_slice_to_bytes(c_chunks[w].raw_bytes, off, blen))
-          chunk_offs[w] = off + blen
-          chunk_idx[w] = k + 1
-          par_ci = par_ci + 1
+          user_code_bodies.push(Bytes::new(0))
+          filled.push(false)
         }
       }
       fi = fi + 1
     }
+    cci = 0
+    while cci < c_chunks.length() {
+      let ch = c_chunks[cci]
+      let mut off = 0
+      let mut k = 0
+      while k < ch.pis.length() {
+        let pi = ch.pis[k]
+        let fi_slot = par_fis[pi]
+        let blen = ch.body_lens[k]
+        user_code_bodies[fi_slot] = wasm_imm_bytes_slice_to_bytes(ch.raw_bytes, off, blen)
+        filled[fi_slot] = true
+        off = off + blen
+        k = k + 1
+      }
+      cci = cci + 1
+    }
     c_chunks = []
+    match compile_inp_opt {
+      Some(cinp) => {
+        let mut pi = 0
+        while pi < n_par {
+          let fi_slot = par_fis[pi]
+          if !filled[fi_slot] {
+            let (raw_body, fn_err) = wasm_compile_one_par_item(cinp, ctx, pi, empty_tys)
+            if fn_err.length() > 0 && (best_err_fi < 0 || fi_slot < best_err_fi) {
+              best_err_fi = fi_slot
+              best_err = fn_err
+            }
+            user_code_bodies[fi_slot] = wasm_int_array_to_bytes(raw_body)
+            filled[fi_slot] = true
+          }
+          pi = pi + 1
+        }
+      }
+      None => ()
+    }
+    if best_err.length() > 0 {
+      return Err(best_err)
+    }
   } else {
     fi = 0
     while fi < n_funcs {

@@ -27212,8 +27212,7 @@ fn wasm_test_make_sim_par_hooks(stride : Int) -> WasmParHooks {
       }
       out
     },
-    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
-      on_main()
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
       let out : Array[WasmCompileChunk] = []
       let mut w = 0
       while w < stride {
@@ -27221,6 +27220,35 @@ fn wasm_test_make_sim_par_hooks(stride : Int) -> WasmParHooks {
         w = w + 1
       }
       out
+    },
+  }
+}
+
+///|
+fn wasm_test_make_worksteal_par_hooks(stride : Int) -> WasmParHooks {
+  WasmParHooks::{
+    parallel: true,
+    run_r0: fn(inp : WasmDedupR0Input) -> Array[WasmDedupR0Chunk] {
+      let out : Array[WasmDedupR0Chunk] = []
+      let mut w = 0
+      while w < stride {
+        out.push(wasm_dedup_r0_stride(inp, w, stride))
+        w = w + 1
+      }
+      out
+    },
+    run_fp: fn(inp : WasmDedupFpInput) -> Array[ImmArray[String]] {
+      let out : Array[ImmArray[String]] = []
+      let mut w = 0
+      while w < stride {
+        out.push(wasm_dedup_fp_stride(inp, w, stride))
+        w = w + 1
+      }
+      out
+    },
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
+      let cursor = AtomicInt::new(0)
+      [wasm_compile_worksteal(inp, 0, cursor)]
     },
   }
 }
@@ -27245,10 +27273,9 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
         "\n  %b =l call $dup_" + dup_idx.to_string() + "(l %a)\n  %r =l add %b, %g\n  ret %r\n}\n",
       )
     } else {
-      // 20 nested-loop functions exercising loop outlining & cfg_cache
+      // 20 nested-loop functions whose inner loops outline into `outlined_overrides` + `extra_funcs`
       sb.write_string(
-        "function l $loop_" + i.to_string() + "(l %n) {\n@start\n  %acc0 =l copy " + i.to_string() +
-        "\n  %i0 =l copy 0\n@outer\n  %acc =l phi @start %acc0, @outer_latch %acc2\n  %oi =l phi @start %i0, @outer_latch %oi2\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner_init, @done\n@inner_init\n  %j0 =l copy 0\n@inner\n  %acc1 =l phi @inner_init %acc, @inner %acc1_next\n  %ji =l phi @inner_init %j0, @inner %ji2\n  %ic =w csltl %ji, %n\n  jnz %ic, @inner_body, @outer_latch\n@inner_body\n  %acc1_next =l add %acc1, %ji\n  %ji2 =l add %ji, 1\n  jmp @inner\n@outer_latch\n  %acc2 =l add %acc1, %oi\n  %oi2 =l add %oi, 1\n  jmp @outer\n@done\n  ret %acc\n}\n",
+        "function l $loop_" + i.to_string() + "(l %n) {\n@start\n  %s =l alloc8 8\n  %c =l alloc8 8\n  %j =l alloc8 8\n  storel " + i.to_string() + ", %s\n  storel 0, %c\n  jmp @outer\n@outer\n  %oi =l loadl %c\n  %oc =w csltl %oi, %n\n  jnz %oc, @inner_init, @done\n@inner_init\n  storel 0, %j\n  jmp @inner\n@inner\n  %a =l loadl %s\n  %jv =l loadl %j\n  %b =l mul %a, %n\n  %d =l add %b, %jv\n  %e =l add %d, 1\n  %f =l add %e, 2\n  storel %f, %s\n  %jn =l add %jv, 1\n  storel %jn, %j\n  %ic =w csltl %jn, %n\n  jnz %ic, @inner, @outer_latch\n@outer_latch\n  %on =l add %oi, 1\n  storel %on, %c\n  jmp @outer\n@done\n  %res =l loadl %s\n  ret %res\n}\n",
       )
     }
     i = i + 1
@@ -27267,6 +27294,7 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
   let ser = wasm_par_hooks_serial()
   let par4 = wasm_test_make_sim_par_hooks(4)
   let par3 = wasm_test_make_sim_par_hooks(3)
+  let ws4 = wasm_test_make_worksteal_par_hooks(4)
   let noop = fn(_s : String) -> Unit { () }
 
   let b_ser = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], false, 0, 0, noop, ser) {
@@ -27290,8 +27318,16 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
       Bytes::new(0)
     }
   }
+  let b_ws4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], false, 0, 0, noop, ws4) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "ws4 emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
   assert_true(b_ser == b_par4, "par4 bytes must match serial byte-for-byte")
   assert_true(b_ser == b_par3, "par3 bytes must match serial byte-for-byte")
+  assert_true(b_ser == b_ws4, "ws4 bytes must match serial byte-for-byte")
 
   let bn_ser = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], true, 0, 0, noop, ser) {
     Ok(b) => b
@@ -27308,6 +27344,35 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
     }
   }
   assert_true(bn_ser == bn_par4, "par4 --wasm-names bytes must match serial byte-for-byte")
+  let bn_ws4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([ssa], true, 0, 0, noop, ws4) {
+    Ok(b) => b
+    Err(e) => {
+      assert_true(false, "ws4 names emit failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  assert_true(bn_ser == bn_ws4, "ws4 --wasm-names bytes must match serial byte-for-byte")
+  // Verify outlining actually fired (direct_funcs + extra_funcs exercised in parallel path)
+  let needle = "__pion_ol_"
+  let mut found_ol = false
+  let mut bi = 0
+  while bi + needle.length() <= bn_ser.length() {
+    let mut k = 0
+    let mut ok = true
+    while k < needle.length() {
+      if bn_ser[bi + k].to_int() != needle.code_unit_at(k) {
+        ok = false
+        break
+      }
+      k = k + 1
+    }
+    if ok {
+      found_ol = true
+      break
+    }
+    bi = bi + 1
+  }
+  assert_true(found_ol, "expected outlined __pion_ol_ functions in name section")
 
   // 2. Deterministic first-error parity on multiple conflicting Wasm ABI calls across workers
   let esb = StringBuilder()
@@ -27322,7 +27387,14 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
     } else if i == 26 {
       esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $target_b(w 1, w 2)\n  ret %r\n}\n")
     } else if i == 40 {
-      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l call $target_c(w 1, w 2)\n  ret %r\n}\n")
+      // Larger body so LPT schedules $ef_40 (pi=0) BEFORE $ef_11; min-fi arbitration must still pick $ef_11 (target_a).
+      esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n")
+      let mut p = 0
+      while p < 12 {
+        esb.write_string("  %pad_" + p.to_string() + " =l add %x, " + p.to_string() + "\n")
+        p = p + 1
+      }
+      esb.write_string("  %r =l call $target_c(w 1, w 2)\n  ret %r\n}\n")
     } else {
       esb.write_string("export function l $ef_" + i.to_string() + "(l %x) {\n@start\n  %r =l add %x, " + i.to_string() + "\n  ret %r\n}\n")
     }
@@ -27337,8 +27409,13 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
     Ok(_) => ""
     Err(e) => e
   }
+  let e_ws4 = match emit_wasm_from_ssa_units_prof_flags_checked_par([err_ssa], false, 0, 0, noop, ws4) {
+    Ok(_) => ""
+    Err(e) => e
+  }
   assert_true(e_ser.length() > 0 && e_ser.contains("target_a"), "expected target_a error, got: " + e_ser)
   assert_true(e_ser == e_par4, "parallel error must match serial earliest error: ser=" + e_ser + " par4=" + e_par4)
+  assert_true(e_ser == e_ws4, "worksteal error must match serial earliest error: ser=" + e_ser + " ws4=" + e_ws4)
 
   // 3. Deterministic earliest-ai strict-jnz check across 4 strided R0 workers
   let jsb = StringBuilder()

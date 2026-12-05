@@ -19045,61 +19045,43 @@ fn drv_wasm_par_hooks(world : World, jobs : Int) -> WasmParHooks {
       }
       out
     },
-    run_compile: fn(inp : WasmCompileInput, on_main : () -> Unit) -> Array[WasmCompileChunk] {
+    run_compile: fn(inp : WasmCompileInput) -> Array[WasmCompileChunk] {
       let n = inp.par_fis.length()
       if n < 64 {
-        on_main()
         return [wasm_compile_stride(inp, 0, 1)]
       }
       let eff = if n / 16 < nw { n / 16 } else { nw }
       if eff <= 1 {
-        on_main()
         return [wasm_compile_stride(inp, 0, 1)]
       }
+      let cursor = AtomicInt::new(0)
       let chans : Array[Channel[WasmCompileChunk]] = []
       let mut c0_opt : Option[WasmCompileChunk] = None
-      let has_direct = inp.has_direct
       scope(world, fn(s : Scope) -> Unit {
-        let mut w = if has_direct { 0 } else { 1 }
+        let mut w = 1
         while w < eff {
           let ch : Channel[WasmCompileChunk] = Channel::new(1)
           chans.push(ch)
           let wid = w
           spawn(s, fn() -> Unit {
-            let _ = ch.send(wasm_compile_stride(inp, wid, eff))
+            let _ = ch.send(wasm_compile_worksteal(inp, wid, cursor))
           })
           w = w + 1
         }
-        if has_direct {
-          on_main()
-        } else {
-          on_main()
-          c0_opt = Some(wasm_compile_stride(inp, 0, eff))
-        }
+        c0_opt = Some(wasm_compile_worksteal(inp, 0, cursor))
       })
       let out : Array[WasmCompileChunk] = []
-      if has_direct {
-        let mut w = 0
-        while w < eff {
-          match chans[w].recv() {
-            Some(c) => out.push(c)
-            None => out.push(wasm_compile_stride(inp, w, eff))
-          }
-          w = w + 1
+      match c0_opt {
+        Some(c0) => out.push(c0)
+        None => ()
+      }
+      let mut w = 1
+      while w < eff {
+        match chans[w - 1].recv() {
+          Some(c) => out.push(c)
+          None => ()
         }
-      } else {
-        match c0_opt {
-          Some(c0) => out.push(c0)
-          None => out.push(wasm_compile_stride(inp, 0, eff))
-        }
-        let mut w = 1
-        while w < eff {
-          match chans[w - 1].recv() {
-            Some(c) => out.push(c)
-            None => out.push(wasm_compile_stride(inp, w, eff))
-          }
-          w = w + 1
-        }
+        w = w + 1
       }
       out
     },
