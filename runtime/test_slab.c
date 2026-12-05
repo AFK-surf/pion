@@ -1,7 +1,10 @@
 /* Native slab stress probe. Link with libpionrt.a for timing or compile
  * pion_rt.c and pion_prof.c with -DPION_PROF for reserved-byte measurements.
- * Modes: memory, scattered, threads, hot, batch. Run each in a fresh process.
+ * Modes: memory, scattered, threads, hot, batch, mount, sparse.
+ * Run each in a fresh process.
  * Define PION_TEST_BASELINE to link against a runtime predating pion_rt_trim. */
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "pion_rt.h"
 
@@ -12,7 +15,9 @@
 #include <time.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
-#elif defined(__linux__)
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -65,6 +70,61 @@ static size_t resident_bytes(void) {
     return 0;
 #endif
 }
+
+static void mount_batch(void) {
+    enum { count = 42000 };
+    void **nodes = malloc(count * sizeof(*nodes));
+    assert(nodes);
+    size_t before = resident_bytes();
+    double start = wall_seconds();
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned bytes = payload_size(i);
+        void *p = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
+        memset(p, (int)i, bytes);
+        nodes[i] = p;
+    }
+    double alloc_ms = (wall_seconds() - start) * 1e3;
+    size_t after = resident_bytes();
+    unsigned checksum = 0;
+    for (unsigned i = count; i--;) {
+        checksum += *(unsigned char *)nodes[i];
+        pion_rc_dec(nodes[i]);
+    }
+    free(nodes);
+    printf("alloc_ms=%.3f rss_start_bytes=%zu rss_after_bytes=%zu checksum=%u\n",
+           alloc_ms, before, after, checksum);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static void sparse(void) {
+    enum { slab_bytes = 65536 };
+    void *objects[16];
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    size_t before = resident_bytes();
+    size_t slab_rss = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned bytes = payload_size(i);
+        void *p = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
+        memset(p, (int)i, bytes);
+        objects[i] = p;
+    }
+    size_t after = resident_bytes();
+    for (unsigned i = 0; i < 16; ++i) {
+        char *base = (void *)((uintptr_t)objects[i] & ~(uintptr_t)(slab_bytes - 1));
+        char residency[slab_bytes / 4096];
+#ifdef __APPLE__
+        if (mincore(base, slab_bytes, residency) != 0) abort();
+#else
+        if (mincore(base, slab_bytes, (unsigned char *)residency) != 0) abort();
+#endif
+        for (size_t j = 0; j < slab_bytes / page_size; ++j)
+            if (residency[j] & 1) slab_rss += page_size;
+        pion_rc_dec(objects[i]);
+    }
+    trim();
+    printf("rss_start_bytes=%zu rss_after_bytes=%zu slab_rss_bytes=%zu\n", before, after, slab_rss);
+}
+#endif
 
 static void memory(int scattered) {
     enum { cycles = 20, count = 471040 };
@@ -227,6 +287,10 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "threads") == 0) threads();
     else if (strcmp(argv[1], "hot") == 0) bench(1, 9);
     else if (strcmp(argv[1], "batch") == 0) bench(2048, 9);
+    else if (strcmp(argv[1], "mount") == 0) mount_batch();
+#if defined(__APPLE__) || defined(__linux__)
+    else if (strcmp(argv[1], "sparse") == 0) sparse();
+#endif
     else return 2;
     return 0;
 }
