@@ -457,8 +457,8 @@ res_hot = run_pionc(
 )
 if " HIT " not in res_hot.stderr:
     raise AssertionError(f"Gate 5 hot rebuild missed CAS bin cache:\n{res_hot.stderr}")
-if "[sig-demand-sigs] stage=1" not in res_hot.stderr:
-    raise AssertionError(f"Gate 5 hot rebuild regressed off Stage 1 fast path:\n{res_hot.stderr}")
+if "[sig-demand-sigs] stage=1" not in res_hot.stderr and "[cas] fsum=state HIT" not in res_hot.stderr:
+    raise AssertionError(f"Gate 5 hot rebuild regressed off Stage 1 / cached fsum fast path:\n{res_hot.stderr}")
 # 1-file incremental edit must rebuild updated result while staying on Stage 1 fast path,
 # or skip the planner entirely: a body-only edit keeps every unit signature, so
 # the cached package summary (`[cas] fsum=<pkg> HIT`) replaces the replay.

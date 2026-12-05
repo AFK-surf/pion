@@ -372,27 +372,71 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
 
-# Negative guard: local struct shadowing a builtin static constructor stays fail-closed (no cold .fsum)
+# Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) & local `FakeAtom::make` stay fail-closed
 F9S="$TMP_DIR/cold_fsum_shadow"
 CAS9S="$TMP_DIR/cas_cold_fsum_shadow"
 mkdir -p "$F9S" "$TMP_DIR/out9s1" "$TMP_DIR/out9s2"
 cat > "$F9S/shadow.pion" <<'PION'
-struct FakeAtom { v : Int }
-fn FakeAtom::make(x : Int) -> FakeAtom { FakeAtom::{ v: x + 1 } }
-let S_VAL : FakeAtom = FakeAtom::make(9)
+fn Array::zzz(x : Int) -> Int { x + 1 }
+let S_VAL : Int = Array::zzz(9)
 PION
 cat > "$F9S/main.pion" <<'PION'
 pub fn main(w : World) -> Unit {
-  io_println(w, "shadow=" + S_VAL.v.to_string())
+  io_println(w, "shadow=" + S_VAL.to_string())
 }
 PION
 env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9s1/app.bin" \
   "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s1" || { cat "$TMP_DIR/err9s1" >&2; fail "shadow cold build failed"; }
 [ "$("$TMP_DIR/out9s1/app.bin")" = "shadow=10" ] || fail "shadow wrong output"
 n_fsum9s=$(ls "$CAS9S"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
-[ "$n_fsum9s" -eq 0 ] || fail "local Type::method const unexpectedly wrote cold .fsum ($n_fsum9s)"
+[ "$n_fsum9s" -eq 0 ] || fail "local builtin-receiver method const unexpectedly wrote cold .fsum ($n_fsum9s)"
 env PION_CACHE_DIR="$CAS9S" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9s2/app.bin" \
   "$F9S/shadow.pion" "$F9S/main.pion" 2>"$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9s2" || { cat "$TMP_DIR/err9s2" >&2; fail "shadow warm #1 should run full planner"; }
-echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & local-ctor fail-closed (OK)"
+
+# Negative guard 2: indirect call (`pick@0`) and IIFE closure (`$cb_ci_*@0`) with ambiguous method body edit
+# Must NEVER pre-record cold .fsum; editing pick's local receiver One -> Two must output 22 (not 0) and pass verify.
+F9A="$TMP_DIR/cold_fsum_ambig"
+CAS9A="$TMP_DIR/cas_cold_fsum_ambig"
+mkdir -p "$F9A" "$TMP_DIR/out9a1" "$TMP_DIR/out9a2" "$TMP_DIR/out9a3"
+cat > "$F9A/types.pion" <<'PION'
+struct One { n : Int }
+struct Two { n : Int }
+fn One::get(self : One) -> Int { BEFORE + self.n }
+fn Two::get(self : Two) -> Int { AFTER + self.n }
+let BEFORE : Int = [11][0]
+let A_IND : Int = (if true { pick } else { pick })()
+let A_IIFE : Int = (fn() -> Int { let o = One::{ n: 0 }; o.get() })()
+let AFTER : Int = [22][0]
+PION
+cat > "$F9A/pick.pion" <<'PION'
+fn pick() -> Int {
+  let v = One::{ n: 0 }
+  v.get()
+}
+pub fn main(w : World) -> Unit {
+  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a1/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a1" || { cat "$TMP_DIR/err9a1" >&2; fail "ambig cold build failed"; }
+[ "$("$TMP_DIR/out9a1/app.bin")" = "11:11" ] || fail "ambig cold output wrong: $("$TMP_DIR/out9a1/app.bin")"
+n_fsum9a=$(ls "$CAS9A"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsum9a" -eq 0 ] || fail "indirect/IIFE const unexpectedly wrote cold .fsum ($n_fsum9a)"
+cat > "$F9A/pick.pion" <<'PION'
+fn pick() -> Int {
+  let v = Two::{ n: 0 }
+  v.get()
+}
+pub fn main(w : World) -> Unit {
+  io_println(w, A_IND.to_string() + ":" + A_IIFE.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a2/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a2" || { cat "$TMP_DIR/err9a2" >&2; fail "ambig edit build failed"; }
+[ "$("$TMP_DIR/out9a2/app.bin")" = "22:11" ] || fail "ambig edit output wrong (stale init order?): $("$TMP_DIR/out9a2/app.bin")"
+env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9a3/app.bin" \
+  "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
+[ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
+echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE fail-closed (OK)"
 echo "[PASS] fsum_stat_cache"

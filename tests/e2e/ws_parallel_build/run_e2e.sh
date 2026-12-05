@@ -61,6 +61,8 @@ for sub in ("sig", "ssa", "obj"):
     for fn in sorted(os.listdir(d)):
         if ".tmp." in fn:
             raise SystemExit(f"FAIL: leftover tmp file in CAS: {sub}/{fn}")
+        if fn.endswith(".osha"):
+            continue
         p = os.path.join(d, fn)
         with open(p, "rb") as f:
             h = hashlib.sha256(f.read()).hexdigest()

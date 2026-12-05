@@ -20545,12 +20545,53 @@ fn drv_write_unit_usig(
 }
 
 ///|
+/// True when `s` is a non-empty plain ASCII identifier (`[A-Za-z0-9_]+`).
+fn drv_is_plain_ident(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c == 95
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// True when `s` is a non-empty ASCII decimal integer (`[0-9]+`).
+fn drv_is_ascii_digits(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 /// True when `prep`'s resolved constant-initialization summary is guaranteed
 /// to match `summarize_file_sigs` on the per-unit `.sig` texts without running
 /// the full `.sig` planner: either the package has no top-level constants, or
-/// every `#cdep` row in `prep.const_units` has no `#cfalias`/`#cfspread` rows
-/// and calls only external/built-in static constructors (no local functions,
-/// methods, traits, types, enum variants, or ambiguous query descriptors).
+/// every `#cdep` row in `prep.const_units` has no `#cfalias`/`#cfspread` rows,
+/// plain identifier name/reads, and strictly allowlisted calls (empty or
+/// unshadowed `ctor?:<builtin>::<ident>`, `<builtin>::<ident>@<digits>`, or
+/// `ctor?:Some|Ok|Err`).
 fn drv_cold_fsum_is_sig_safe(
   world : World,
   cache_dir : String,
@@ -20576,89 +20617,107 @@ fn drv_cold_fsum_is_sig_safe(
     let mut li = 0
     while li < lines.length() {
       let line = lines[li]
-      if drv_starts_with(line, "#cfalias ") || drv_starts_with(line, "#cfspread ") {
+      if drv_starts_with(line, "#cfalias ") ||
+        drv_starts_with(line, "#cfspread ") {
         return false
+      }
+      if drv_starts_with(line, "#cfdef ") {
+        let bar = drv_find_substr(line, "|", 7)
+        if bar < 0 {
+          return false
+        }
+        let rhs = slice_str(line, bar + 1, line.length())
+        if rhs.length() > 0 && rhs != "?" {
+          return false
+        }
       }
       if drv_starts_with(line, "#cdep ") {
         let rest = slice_str(line, 6, line.length())
         let parts = rest.split("|")
-        if parts.length() != 3 {
+        if parts.length() != 3 || !drv_is_plain_ident(parts[0]) {
           return false
         }
+        let reads_s = parts[1]
         let calls_s = parts[2]
+        if reads_s.length() > 0 {
+          let reads = reads_s.split(",")
+          let mut ri = 0
+          while ri < reads.length() {
+            let r = reads[ri]
+            if !drv_is_plain_ident(r) {
+              return false
+            }
+            if calls_s.length() > 0 &&
+              (tc.fns.contains(r) || tc.extern_fns.contains(r)) {
+              return false
+            }
+            ri = ri + 1
+          }
+        }
         if calls_s.length() > 0 {
           let calls = calls_s.split(",")
           let mut ki = 0
           while ki < calls.length() {
             let c = calls[ki]
-            if c.length() > 0 {
-              if drv_starts_with(c, "ctor?:") {
-                let ckey = slice_str(c, 6, c.length())
-                let csep = drv_find_substr(ckey, "::", 0)
-                if csep > 0 && csep + 2 < ckey.length() {
-                  let qual = slice_str(ckey, 0, csep)
-                  let is_builtin = qual == "AtomicInt" ||
-                    qual == "Mutex" ||
-                    qual == "FixedArray" ||
-                    qual == "Array" ||
-                    qual == "ImmArray" ||
-                    qual == "Map" ||
-                    qual == "Bytes" ||
-                    qual == "String" ||
-                    qual == "StringBuilder" ||
-                    qual == "Channel" ||
-                    qual == "Option" ||
-                    qual == "Result"
-                  if !is_builtin ||
-                    tc.enums.contains(qual) ||
-                    tc.structs.contains(qual) ||
-                    tc.traits.contains(qual) ||
-                    tc.fns.contains(ckey) ||
-                    tc.methods.contains(ckey) ||
-                    tc.extern_fns.contains(ckey) {
-                    return false
-                  }
-                } else if ckey == "Some" || ckey == "Ok" || ckey == "Err" {
-                  if tc.consts.contains(ckey) ||
-                    tc.fns.contains(ckey) ||
-                    tc.extern_fns.contains(ckey) {
-                    return false
-                  }
-                } else {
-                  return false
-                }
+            let has_ctor_pre = drv_starts_with(c, "ctor?:")
+            let raw = if has_ctor_pre {
+              slice_str(c, 6, c.length())
+            } else {
+              c
+            }
+            let csep = drv_find_substr(raw, "::", 0)
+            if csep > 0 && csep + 2 < raw.length() {
+              let qual = slice_str(raw, 0, csep)
+              let tail = slice_str(raw, csep + 2, raw.length())
+              let mem = if has_ctor_pre {
+                tail
               } else {
-                if drv_starts_with(c, "pat?:") ||
-                  drv_starts_with(c, "mth?:") ||
-                  drv_starts_with(c, "call?:") ||
-                  drv_starts_with(c, ".") ||
-                  c.contains("<") ||
-                  c.contains(">") ||
-                  c.contains("(") ||
-                  c.contains("[") ||
-                  c.contains(" ") {
+                let at = drv_find_substr(tail, "@", 0)
+                if at <= 0 || at + 1 >= tail.length() {
                   return false
                 }
-                if tc.fns.contains(c) ||
-                  tc.methods.contains(c) ||
-                  tc.extern_fns.contains(c) ||
-                  tc.consts.contains(c) {
+                let arity = slice_str(tail, at + 1, tail.length())
+                if !drv_is_ascii_digits(arity) {
                   return false
                 }
-                let sep = drv_find_substr(c, "::", 0)
-                if sep >= 0 {
-                  let ty = slice_str(c, 0, sep)
-                  if tc.structs.contains(ty) ||
-                    tc.enums.contains(ty) ||
-                    tc.traits.contains(ty) {
-                    return false
-                  }
-                } else if tc.structs.contains(c) ||
-                  tc.enums.contains(c) ||
-                  tc.variant_to_enum.contains(c) {
-                  return false
-                }
+                slice_str(tail, 0, at)
               }
+              let ckey = qual + "::" + mem
+              let is_builtin = qual == "AtomicInt" ||
+                qual == "Mutex" ||
+                qual == "FixedArray" ||
+                qual == "Array" ||
+                qual == "ImmArray" ||
+                qual == "Map" ||
+                qual == "Bytes" ||
+                qual == "String" ||
+                qual == "StringBuilder" ||
+                qual == "Channel" ||
+                qual == "Option" ||
+                qual == "Result"
+              if !is_builtin ||
+                !drv_is_plain_ident(mem) ||
+                tc.enums.contains(qual) ||
+                tc.structs.contains(qual) ||
+                tc.traits.contains(qual) ||
+                tc.import_aliases.contains(qual) ||
+                tc.dep_map.contains(qual) ||
+                tc.impls_by_target.contains(qual) ||
+                tc.fns.contains(ckey) ||
+                tc.methods.contains(ckey) ||
+                tc.extern_fns.contains(ckey) {
+                return false
+              }
+            } else if has_ctor_pre &&
+              (raw == "Some" || raw == "Ok" || raw == "Err") {
+              if tc.consts.contains(raw) ||
+                tc.fns.contains(raw) ||
+                tc.extern_fns.contains(raw) ||
+                tc.variant_to_enum.contains(raw) {
+                return false
+              }
+            } else {
+              return false
             }
             ki = ki + 1
           }
