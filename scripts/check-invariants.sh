@@ -132,6 +132,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 f"(expected one of pionc, pionc2, pionc_linux, pionc_stage4)"
             )
 
+    # 5. `pionc docs` index (SPEC.md §5.11) in sync with its sources, within its size cap.
+    gen = os.path.join(repo_root, "scripts", "gen-docs-index.py")
+    if os.path.isfile(gen):
+        import subprocess
+        r = subprocess.run([sys.executable, gen, "--check"], capture_output=True, text=True)
+        if r.returncode != 0:
+            errors.append("[docs-index] " + (r.stderr.strip() or r.stdout.strip()))
+
     return errors
 
 

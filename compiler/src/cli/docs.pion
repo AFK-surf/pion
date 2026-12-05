@@ -1,0 +1,407 @@
+///|
+/// `pionc docs`: the built-in agent quick reference (SPEC.md §5.11). The data is the
+/// generated `docs_index_text()` (compiler/src/cli/docs_index.pion); `cli` entries take
+/// their usage lines from `drv_usage_text()` at run time. Only `pionc` links this code:
+/// `libpionrt.a` and user programs gain 0 bytes.
+struct DocsEntry {
+  topic : String
+  key : String
+  names : Array[String] // key followed by its aliases
+  spec : String
+  title : String
+  body : Array[String]
+}
+
+///|
+/// Splits `s` at single spaces into at most `n` fields (the last keeps the rest).
+fn docs_fields(s : String, n : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < s.length() && out.length() < n - 1 {
+    if str_code_at(s, i) == 32 {
+      out.push(slice_str(s, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out.push(slice_str(s, start, s.length()))
+  out
+}
+
+///|
+/// `@T <topic> <count> <title>` lines (all first) become entries with an empty `topic`;
+/// `@E <key> <aliases> <spec> <title>` entries follow in topic order, `<count>` per topic.
+fn docs_load() -> Array[DocsEntry] {
+  let out : Array[DocsEntry] = []
+  let lines = drv_split_lines(docs_index_text())
+  let usage = drv_split_lines(drv_usage_text())
+  let mut ti = -1
+  let mut left = 0
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if drv_starts_with(line, "@T ") {
+      let f = docs_fields(slice_str(line, 3, line.length()), 3)
+      out.push(DocsEntry::{ topic: "", key: f[0], names: [f[0]], spec: f[1], title: f[2], body: [] })
+    } else if drv_starts_with(line, "@E ") {
+      while left == 0 && ti + 1 < out.length() {
+        ti = ti + 1
+        left = out[ti].spec.to_int().unwrap_or(0)
+      }
+      left = left - 1
+      let f = [out[ti].key]
+      f.extend(docs_fields(slice_str(line, 3, line.length()), 4))
+      let names = [f[1]]
+      if f[2] != "-" {
+        names.extend(drv_split_char(f[2], 44))
+      }
+      let body : Array[String] = []
+      if f[0] == "cli" {
+        let mut u = 0
+        while u < usage.length() {
+          let w = docs_fields(drv_trim_ws(usage[u]), 3)
+          if w.length() >= 2 && w[0] == "pionc" {
+            let alts = drv_split_char(w[1], 124)
+            if alts.contains(f[1]) || alts.contains("--" + f[1]) {
+              body.push("usage: " + drv_trim_ws(usage[u]))
+            }
+          }
+          u = u + 1
+        }
+      }
+      out.push(DocsEntry::{
+        topic: f[0],
+        key: f[1],
+        names,
+        spec: if f[3] == "-" { "" } else { f[3] },
+        title: f[4],
+        body,
+      })
+    } else if out.length() > 0 {
+      out[out.length() - 1].body.push(line)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn docs_lower_has(hay : String, words : Array[String]) -> Bool {
+  let h = drv_ascii_lower(hay)
+  let mut i = 0
+  while i < words.length() {
+    if words[i].length() > 0 && drv_find_substr(h, drv_ascii_lower(words[i]), 0) < 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Appends the space-separated words of `s`, skipping empty ones (leading, trailing
+/// or repeated spaces).
+fn docs_push_words(out : Array[String], s : String) -> Unit {
+  let parts = drv_split_char(s, 32)
+  let mut i = 0
+  while i < parts.length() {
+    if parts[i] != "" {
+      out.push(parts[i])
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn docs_head(e : DocsEntry) -> String {
+  drv_join_char(e.names, " ") + " " + e.title
+}
+
+///|
+/// Exact key/alias (pass 0), ASCII case-insensitive (pass 1), then `Type::method`
+/// against the generated `methods(Type): ...` lines (pass 2).
+fn docs_find_symbol(idx : Array[DocsEntry], q : String, topic : String) -> Array[DocsEntry] {
+  let out : Array[DocsEntry] = []
+  let ql = drv_ascii_lower(q)
+  let sep = drv_find_substr(ql, "::", 0)
+  let mline = if sep > 0 { "methods(" + slice_str(ql, 0, sep) + "):" } else { "" }
+  let meth = if sep > 0 { slice_str(ql, sep + 2, ql.length()) } else { "" }
+  let mut pass = 0
+  while pass < 3 && out.length() == 0 {
+    let mut i = 0
+    while i < idx.length() {
+      let e = idx[i]
+      if e.topic != "" && (topic == "" || e.topic == topic) {
+        let mut hit = false
+        let mut j = 0
+        if pass < 2 {
+          while j < e.names.length() && !hit {
+            hit = e.names[j] == q || pass == 1 && drv_ascii_lower(e.names[j]) == ql
+            j = j + 1
+          }
+        } else if sep > 0 {
+          while j < e.body.length() && !hit {
+            let line = drv_ascii_lower(e.body[j])
+            if drv_starts_with(line, mline) {
+              hit = drv_split_char(slice_str(line, mline.length(), line.length()), 32).contains(meth)
+            }
+            j = j + 1
+          }
+        }
+        if hit {
+          out.push(e)
+        }
+      }
+      i = i + 1
+    }
+    pass = pass + 1
+  }
+  out
+}
+
+///|
+/// ASCII case-insensitive AND search over topic, key, aliases, title and body;
+/// entries whose key, aliases or title hold every word come first.
+fn docs_search(idx : Array[DocsEntry], words : Array[String], topic : String) -> Array[DocsEntry] {
+  let strong : Array[DocsEntry] = []
+  let weak : Array[DocsEntry] = []
+  let mut i = 0
+  while i < idx.length() {
+    let e = idx[i]
+    if e.topic != "" && (topic == "" || e.topic == topic) {
+      if docs_lower_has(docs_head(e), words) {
+        strong.push(e)
+      } else if docs_lower_has(e.topic + " " + docs_head(e) + "\n" + drv_join_char(e.body, "\n"), words) {
+        weak.push(e)
+      }
+    }
+    i = i + 1
+  }
+  strong.extend(weak)
+  strong
+}
+
+///|
+fn docs_jstrs(xs : Array[String], from : Int) -> String {
+  let parts : Array[String] = []
+  let mut i = from
+  while i < xs.length() {
+    parts.push(drv_json_q(xs[i]))
+    i = i + 1
+  }
+  "[" + drv_join_char(parts, ",") + "]"
+}
+
+///|
+fn docs_print(
+  world : World,
+  idx : Array[DocsEntry],
+  mode : String,
+  query : String,
+  topic : String,
+  found : Array[DocsEntry],
+  limit : Int,
+  as_json : Bool,
+) -> Int {
+  let topics : Array[String] = []
+  let mut k = 0
+  while k < idx.length() && idx[k].topic == "" {
+    topics.push(idx[k].key)
+    k = k + 1
+  }
+  if found.length() == 0 {
+    let sugg : Array[String] = []
+    let words : Array[String] = []
+    docs_push_words(words, query)
+    let mut i = 0
+    while i < idx.length() && sugg.length() < 5 && words.length() > 0 {
+      let e = idx[i]
+      let near = drv_find_substr(drv_ascii_lower(e.key), drv_ascii_lower(query), 0) >= 0
+      if e.topic != "" && (near || docs_lower_has(docs_head(e), words)) {
+        sugg.push(e.topic + "/" + e.key)
+      }
+      i = i + 1
+    }
+    let code = "E_DOCS_NOT_FOUND"
+    let msg = "no docs entry matches `" + query + "`"
+    if as_json {
+      io_println(
+        world,
+        "{\"ok\":false,\"code\":" + drv_json_q(code) + ",\"error\":" + drv_json_q(msg) + ",\"query\":" +
+        drv_json_q(query) + ",\"suggestions\":" + docs_jstrs(sugg, 0) + ",\"topics\":" + docs_jstrs(topics, 0) + "}",
+      )
+    } else {
+      io_eprintln(
+        world,
+        "error[" + code + "]: " + drv_term_safe(msg) +
+        (if sugg.length() > 0 { "\ndid you mean: " + drv_join_char(sugg, ", ") } else { "" }) +
+        "\ntopics: " + drv_join_char(topics, ", ") + " (or `pionc docs search <words>`)",
+      )
+    }
+    return 1
+  }
+  let n = if limit > 0 && found.length() > limit { limit } else { found.length() }
+  let items : Array[String] = []
+  let mut i = 0
+  while i < n {
+    let e = found[i]
+    let body = drv_join_char(e.body, "\n")
+    if mode == "list" {
+      items.push(
+        if as_json {
+          "{\"name\":" + drv_json_q(e.key) + ",\"title\":" + drv_json_q(e.title) + ",\"entries\":" + e.spec + "}"
+        } else {
+          "  " + e.key + ": " + e.title + " (" + e.spec + ")"
+        },
+      )
+    } else if as_json {
+      items.push(
+        "{\"topic\":" + drv_json_q(e.topic) + ",\"key\":" + drv_json_q(e.key) + ",\"aliases\":" +
+        docs_jstrs(e.names, 1) + ",\"spec\":" + drv_json_q(e.spec) + ",\"title\":" +
+        drv_json_q(e.title) + ",\"body\":" + drv_json_q(body) + "}",
+      )
+    } else {
+      let spec = if e.spec == "" { "" } else { " (SPEC.md " + e.spec + ")" }
+      items.push("== " + e.topic + "/" + e.key + " - " + e.title + spec + (if body == "" { "" } else { "\n" + body }))
+    }
+    i = i + 1
+  }
+  let examples = ["pionc docs verify", "pionc docs Array::push", "pionc docs search verify float"]
+  if as_json {
+    let head = if mode == "list" {
+      "{\"ok\":true,\"mode\":\"list\",\"bytes\":" + docs_index_text().length().to_string() + ",\"entries\":" +
+      (idx.length() - topics.length()).to_string() + ",\"examples\":" + docs_jstrs(examples, 0) + ",\"topics\":["
+    } else {
+      "{\"ok\":true,\"mode\":" + drv_json_q(mode) + ",\"query\":" + drv_json_q(query) + ",\"topic\":" +
+      drv_json_q(topic) + ",\"total\":" + found.length().to_string() + ",\"count\":" + n.to_string() +
+      ",\"truncated\":" + (if n < found.length() { "true" } else { "false" }) + ",\"entries\":["
+    }
+    io_println(world, head + drv_join_char(items, ",") + "]}")
+  } else if mode == "list" {
+    io_println(
+      world,
+      "pionc docs: built-in Pion quick reference (SPEC.md is the full spec)\ntopics:\n" +
+      drv_join_char(items, "\n") + "\nexamples:\n  " + drv_join_char(examples, "\n  "),
+    )
+  } else {
+    let more = if n < found.length() {
+      "\n(" + (found.length() - n).to_string() + " more: raise --limit or narrow the query)"
+    } else {
+      ""
+    }
+    io_println(world, drv_join_char(items, "\n\n") + more)
+  }
+  0
+}
+
+///|
+fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
+  let as_json = args.contains("--json")
+  let words : Array[String] = []
+  let search_words : Array[String] = []
+  let mut topic = ""
+  let mut has_topic = false
+  let mut has_words = false
+  let mut has_search = false
+  let mut limit = 0
+  let mut i = 2
+  while i < args.length() {
+    let a = args[i]
+    if a == "--topic" || a == "--search" || a == "--limit" {
+      if i + 1 >= args.length() {
+        return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "missing value for `" + a + "`")
+      }
+      let v = args[i + 1]
+      if a == "--topic" {
+        topic = v
+        has_topic = true
+      } else if a == "--search" {
+        docs_push_words(search_words, v)
+        has_search = true
+      } else {
+        limit = v.to_int().unwrap_or(0)
+        if limit <= 0 {
+          return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "`--limit` must be a positive integer")
+        }
+      }
+      i = i + 1
+    } else if a != "--json" {
+      if a.length() > 1 && drv_starts_with(a, "-") {
+        return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "unknown option `" + a + "`")
+      }
+      docs_push_words(words, a)
+      has_words = true
+    }
+    i = i + 1
+  }
+  let idx = docs_load()
+  if has_topic && !docs_is_topic(idx, topic) {
+    return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "unknown topic `" + topic + "` (see `pionc docs`)")
+  }
+  // `search <words...>` (the word `search` alone under `--topic` is the symbol `search`).
+  let lead = words.length() > 0 && words[0] == "search" && (has_search || words.length() > 1 || !has_topic)
+  if has_search || lead {
+    if lead {
+      words[0] = ""
+    }
+    words.extend(search_words)
+    let q = drv_trim_ws(drv_join_char(words, " "))
+    if q == "" {
+      return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "search needs at least one word")
+    }
+    return docs_print(
+      world,
+      idx,
+      "search",
+      q,
+      topic,
+      docs_search(idx, words, topic),
+      if limit > 0 { limit } else { 30 },
+      as_json,
+    )
+  }
+  if has_words && words.length() == 0 {
+    // Only blank words were given: nothing to look up, and nothing to suggest.
+    return docs_print(world, idx, "symbol", "", topic, [], 0, as_json)
+  }
+  if words.length() == 0 && !has_topic {
+    let tops : Array[DocsEntry] = []
+    let mut k = 0
+    while k < idx.length() && idx[k].topic == "" {
+      tops.push(idx[k])
+      k = k + 1
+    }
+    return docs_print(world, idx, "list", "", "", tops, 0, as_json)
+  }
+  if words.length() == 0 || !has_topic && docs_is_topic(idx, words[0]) {
+    let t = if words.length() == 0 { topic } else { words[0] }
+    let q = drv_join_char(words, " ")
+    if words.length() > 0 {
+      words[0] = ""
+    }
+    let found : Array[DocsEntry] = []
+    let mut k = 0
+    while k < idx.length() {
+      if idx[k].topic == t && docs_lower_has(docs_head(idx[k]), words) {
+        found.push(idx[k])
+      }
+      k = k + 1
+    }
+    return docs_print(world, idx, "topic", q, t, found, limit, as_json)
+  }
+  let q = drv_join_char(words, " ")
+  docs_print(world, idx, "symbol", q, topic, docs_find_symbol(idx, q, topic), limit, as_json)
+}
+
+///|
+fn docs_is_topic(idx : Array[DocsEntry], t : String) -> Bool {
+  let mut k = 0
+  while k < idx.length() && idx[k].topic == "" {
+    if idx[k].key == t {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
