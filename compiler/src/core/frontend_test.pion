@@ -19212,3 +19212,110 @@ test "types: E_DUP_DEF rejects duplicate params, type params, fields, variants, 
   let r_ok = check_source_files_full("dup_wild_ok", ["t.pion"], [ok_src])
   assert_true(r_ok.diagnostics.length() == 0, check_result_to_json(r_ok.diagnostics))
 }
+
+///|
+test "p1_2: qualify_imported_ty, subst_ty, and subst_ty_mask_unbound CoW sharing without Ty physical_equal" {
+  // 1. qualify_imported_ty_mut: unchanged vs changed across composites & array prefix CoW sharing
+  let t_already = TTuple([
+    TStruct("dep::Box", [TInt, TOption(TEnum("dep::Kind", []))]),
+    TFn(
+      [TArray(TDynTrait("dep::Show"))],
+      TResult(
+        TMap(TString, TChannel(TMutex(TInt))),
+        TFixedArray(TImmArray(TByte)),
+      ),
+    ),
+  ])
+  let mut c0 = false
+  let q0 = qualify_imported_ty_mut("dep", t_already, mut c0)
+  assert_true(!c0, "already qualified tree must report changed=false")
+  assert_true(physical_equal(q0, t_already), "unchanged qualify must share root")
+  assert_eq(ty_to_string(q0), ty_to_string(t_already))
+
+  let q_shared = TStruct("dep::Keep", [TInt])
+  let t_unqual = TTuple([q_shared, TStruct("Box", [TEnum("Kind", [TDynTrait("Show")])])])
+  let mut c1 = false
+  let q1 = qualify_imported_ty_mut("dep", t_unqual, mut c1)
+  assert_true(c1, "unqualified nested types must report changed=true")
+  assert_true(!physical_equal(q1, t_unqual), "changed qualify must allocate new root")
+  match q1 {
+    TTuple(elems) =>
+      assert_true(
+        physical_equal(elems[0], q_shared),
+        "partial qualify must share unchanged prefix subtree",
+      )
+    _ => assert_true(false, "expected TTuple")
+  }
+  assert_eq(
+    ty_to_string(q1),
+    "(dep::Keep[Int], dep::Box[dep::Kind[dyn dep::Show]])",
+  )
+
+  // 2. subst_ty_mut: unchanged, identity T -> TParam("T"), and partial array/subtree CoW sharing
+  let s_shared_param = TTuple([TParam("U"), TString])
+  let s_shared_err = TOption(TParam("V"))
+  let t_gen = TFn(
+    [TInt, TParam("T"), s_shared_param],
+    TResult(TArray(TParam("T")), s_shared_err),
+  )
+  let m_miss : Map[String, Ty] = Map([("Z", TBool)])
+  let mut cs0 = false
+  let s0 = subst_ty_mut(t_gen, m_miss, mut cs0)
+  assert_true(!cs0, "non-matching subst must report changed=false")
+  assert_true(physical_equal(s0, t_gen), "non-matching subst must share root")
+  assert_eq(ty_to_string(s0), ty_to_string(t_gen))
+
+  let m_id : Map[String, Ty] = Map([("T", TParam("T")), ("U", TParam("U"))])
+  let mut cs_id = false
+  let s_id = subst_ty_mut(t_gen, m_id, mut cs_id)
+  assert_true(!cs_id, "identity T->T subst must report changed=false")
+  assert_true(physical_equal(s_id, t_gen), "identity subst must share root")
+  assert_eq(ty_to_string(s_id), ty_to_string(t_gen))
+
+  let m_hit : Map[String, Ty] = Map([("T", TInt64), ("V", TFloat)])
+  let mut cs1 = false
+  let s1 = subst_ty_mut(t_gen, m_hit, mut cs1)
+  assert_true(cs1, "matching subst must report changed=true")
+  assert_true(!physical_equal(s1, t_gen), "matching subst must allocate new root")
+  match s1 {
+    TFn(ps, _) =>
+      assert_true(
+        physical_equal(ps[2], s_shared_param),
+        "partial subst must share unchanged param subtree",
+      )
+    _ => assert_true(false, "expected TFn")
+  }
+  assert_eq(
+    ty_to_string(s1),
+    "(Int, Int64, (U, String)) -> Result[Array[Int64], Option[Float]]",
+  )
+
+  // 3. subst_ty_mask_unbound_mut: masks declared unbound params, shares untouched subtrees
+  let mut cm0 = false
+  let m0 = subst_ty_mask_unbound_mut(t_gen, ["W"], m_miss, mut cm0)
+  assert_true(!cm0, "non-matching mask must report changed=false")
+  assert_true(physical_equal(m0, t_gen), "non-matching mask must share root")
+  assert_eq(ty_to_string(m0), ty_to_string(t_gen))
+
+  let mut cm1 = false
+  let m1 = subst_ty_mask_unbound_mut(
+    t_gen,
+    ["T", "U"],
+    Map([("T", TBool)]),
+    mut cm1,
+  )
+  assert_true(cm1, "masking unbound U and substituting T must report changed=true")
+  assert_true(!physical_equal(m1, t_gen), "matching mask must allocate new root")
+  match m1 {
+    TFn(_, TResult(_, err_ty)) =>
+      assert_true(
+        physical_equal(err_ty, s_shared_err),
+        "partial mask must share unchanged outer-param subtree",
+      )
+    _ => assert_true(false, "expected TFn returning TResult")
+  }
+  assert_eq(
+    ty_to_string(m1),
+    "(Int, Bool, (<error>, String)) -> Result[Array[Bool], Option[V]]",
+  )
+}
