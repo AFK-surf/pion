@@ -3882,6 +3882,11 @@ static void test_p22a_systems_io(int argc, char **argv) {
     void *miss_argv = pion_arr_new(1, 1);
     void *miss_bin = pion_str_from_cstr("__pion_nonexistent_exec_cmd_w5__", -1);
     pion_arr_push(miss_argv, (int64_t)(uintptr_t)miss_bin);
+    assert(pion_world_exec(w, miss_argv) == 127);
+    ec = 0;
+    void *miss_s = pion_world_exec_capture(w, miss_argv, &ec);
+    assert(ec == 127 && pion_str_len(miss_s) == 0);
+    pion_rc_dec(miss_s);
     ec = 0;
     void *miss_b = pion_world_exec_capture_bytes(w, miss_argv, &ec);
     assert(ec == 127 && pion_bytes_len(miss_b) == 0);

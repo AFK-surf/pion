@@ -496,13 +496,12 @@ static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
     if (g_slab_vm.map_cur == g_slab_vm.map_end) {
         char *base = mmap(NULL, PION_SLAB_MAP_BYTES + PION_SLAB_CHUNK_BYTES,
                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) goto oom;
+        if (base == MAP_FAILED) pion_oom();
         size_t prefix = (-(uintptr_t)base) & (PION_SLAB_CHUNK_BYTES - 1u);
         char *aligned = base + prefix;
         char *end = aligned + PION_SLAB_MAP_BYTES;
         if ((prefix && munmap(base, prefix)) ||
             munmap(end, PION_SLAB_CHUNK_BYTES - prefix)) {
-oom:
             pion_oom();
         }
         g_slab_vm.map_cur = aligned;
@@ -2988,8 +2987,6 @@ PION_MINSIZE void pion_arr_sort_str(void *a_ptr) {
  * ============================================================================ */
 
 static uint64_t g_pion_hash_seeds[2];
-#define g_pion_hash_seed  (g_pion_hash_seeds[0])
-#define g_pion_hash_seed2 (g_pion_hash_seeds[1])
 
 /* Core, not PION_GRP(map): the hash-seed constructor below runs in every program. */
 static PION_NOINLINE PION_MINSIZE uint64_t pion_splitmix64(uint64_t x) {
@@ -3015,8 +3012,8 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
     const char *env = getenv("PION_HASH_SEED");
     if (env && env[0] != '\0') {
         uint64_t s1 = (uint64_t)strtoull(env, NULL, 0);
-        g_pion_hash_seed = s1;
-        g_pion_hash_seed2 = pion_splitmix64(s1 ^ 0x9e3779b97f4a7c15ULL);
+        g_pion_hash_seeds[0] = s1;
+        g_pion_hash_seeds[1] = pion_splitmix64(s1 ^ 0x9e3779b97f4a7c15ULL);
         return;
     }
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__ANDROID__)
@@ -3024,17 +3021,17 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
 #elif defined(__linux__)
     if (getrandom(g_pion_hash_seeds, sizeof(g_pion_hash_seeds), 0) != (ssize_t)sizeof(g_pion_hash_seeds)) {
         uint64_t s0 = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
-        g_pion_hash_seed = s0;
-        g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
+        g_pion_hash_seeds[0] = s0;
+        g_pion_hash_seeds[1] = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seeds[1]);
     }
 #elif defined(_WIN32)
     uint64_t s0 = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
-    g_pion_hash_seed = s0;
-    g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
+    g_pion_hash_seeds[0] = s0;
+    g_pion_hash_seeds[1] = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seeds[1]);
 #else
     uint64_t s0 = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)g_pion_hash_seeds;
-    g_pion_hash_seed = s0;
-    g_pion_hash_seed2 = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seed2);
+    g_pion_hash_seeds[0] = s0;
+    g_pion_hash_seeds[1] = pion_splitmix64(s0 ^ (uint64_t)(uintptr_t)&g_pion_hash_seeds[1]);
 #endif
 }
 #endif
@@ -3042,8 +3039,8 @@ static PION_MINSIZE __attribute__((constructor)) void pion_rt_init_hash_seed(voi
 /* Single caller (pion_map_find_key): always inlined there. */
 static inline uint64_t pion_hash_bytes(const unsigned char *p, size_t len) {
     size_t orig_len = len;
-    uint64_t s1 = g_pion_hash_seed ^ 0x517cc1b727220a95ULL;
-    uint64_t s2 = g_pion_hash_seed2 ^ 0x9e3779b97f4a7c15ULL;
+    uint64_t s1 = g_pion_hash_seeds[0] ^ 0x517cc1b727220a95ULL;
+    uint64_t s2 = g_pion_hash_seeds[1] ^ 0x9e3779b97f4a7c15ULL;
     uint64_t h = s1 ^ ((uint64_t)orig_len * 0x9e3779b97f4a7c15ULL);
     while (__builtin_expect(len > 8, 0)) {
         uint64_t w;
@@ -3080,8 +3077,8 @@ PION_GRP(map) static PION_NOINLINE PION_HOT PionMapEntry *pion_map_find_key(
     uint64_t h;
     if (m->key_is_int) {
         uint64_t x = (uint64_t)(uintptr_t)k;
-        uint64_t s1 = g_pion_hash_seed ^ 0x517cc1b727220a95ULL;
-        uint64_t s2 = g_pion_hash_seed2 ^ 0x9e3779b97f4a7c15ULL;
+        uint64_t s1 = g_pion_hash_seeds[0] ^ 0x517cc1b727220a95ULL;
+        uint64_t s2 = g_pion_hash_seeds[1] ^ 0x9e3779b97f4a7c15ULL;
         h = pion_wymix(x ^ s1, s2);
         if (!h) h = 1;
     } else {
@@ -5082,14 +5079,14 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
     if (!cmdline) goto empty;
     HANDLE rd = NULL, wr = NULL, nul_h = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi;
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, piped = FALSE;
     AcquireSRWLockExclusive(&g_pion_spawn_lock);
     if (!mode) {
         ok = pion_win_spawn_process(cmdline, NULL, NULL, NULL, 0, &pi);
     } else {
         SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
         /* wr and nul_h are inheritable until closed below: no other spawn may run meanwhile. */
-        if (CreatePipe(&rd, &wr, &sa, 0)) {
+        if ((piped = CreatePipe(&rd, &wr, &sa, 0))) {
             SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
             if (as_bytes) {
                 nul_h = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -5105,7 +5102,7 @@ static PION_NOINLINE PION_IO_FN void *pion_exec_impl(void *argv_arr, int mode, i
     ReleaseSRWLockExclusive(&g_pion_spawn_lock);
     PION_RT_FREE(cmdline);
     if (!ok) {
-        if (rd) {
+        if (piped) {
             CloseHandle(rd);
             if (exit_code_out) *exit_code_out = 127;
         } else if (!mode && exit_code_out) {
@@ -6719,6 +6716,10 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     float sum = 0.0f;
 #if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
     int32_t n4 = len & ~3;
+#if defined(__aarch64__)
+    int32_t n8 = len & ~7;
+    float32x4_t vs = vdupq_n_f32(s);
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
 #if defined(__clang__)
 #define PION_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #elif defined(__GNUC__) && __GNUC__ >= 8
@@ -6726,10 +6727,6 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #else
 #define PION_NO_UNROLL
 #endif
-#if defined(__aarch64__)
-    int32_t n8 = len & ~7;
-    float32x4_t vs = vdupq_n_f32(s);
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
     if (op == 0) {
         PION_NO_UNROLL for (; i < n8; i += 8) {
             acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i));
@@ -6755,22 +6752,22 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
             acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
         }
     }
+#undef PION_NO_UNROLL
     sum = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
     __m128 vs = _mm_set1_ps(s);
     __m128 acc = _mm_setzero_ps();
-    if (op == 0) { PION_NO_UNROLL for (; i < n4; i += 4) acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); }
-    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
-    else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
-    else if (op == 3) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
-    else if (op == 4) { PION_NO_UNROLL for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
-    else if (op == 5) { PION_NO_UNROLL for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
-    else { PION_NO_UNROLL for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    if (op == 0) { for (; i < n4; i += 4) acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); }
+    else if (op == 1) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
+    else if (op == 2) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 3) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 4) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
+    else if (op == 5) { for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    else { for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
     __m128 sh = _mm_movehl_ps(acc, acc);
     __m128 hs = _mm_add_ps(acc, sh);
     sum = _mm_cvtss_f32(_mm_add_ss(hs, _mm_shuffle_ps(hs, hs, 1)));
 #endif
-#undef PION_NO_UNROLL
 #endif
     if (i < len) sum += pion_simd_f32_tail(pd, pa, pb, i, len, s, op);
     return sum;
