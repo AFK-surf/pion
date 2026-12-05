@@ -61,6 +61,7 @@ CORE_PID=""
 TLS_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
+P144_PID=""
 DEADLINE_PID=""
 dump_active_bg_logs() {
   for _pair in \
@@ -70,7 +71,8 @@ dump_active_bg_logs() {
     "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
     "tls:$TLS_PID:$TMP_DIR/tls.log" \
     "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
-    "p124:$P124_PID:$TMP_DIR/p124.log"; do
+    "p124:$P124_PID:$TMP_DIR/p124.log" \
+    "p144:$P144_PID:$TMP_DIR/p144.log"; do
     _name="${_pair%%:*}"
     _rest="${_pair#*:}"
     _pid="${_rest%%:*}"
@@ -91,7 +93,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID" "$P124_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -509,6 +511,7 @@ for label, fname in (
     ("tls", "tls.log"),
     ("msvc_cstub", "msvc_cstub.log"),
     ("msvc_build1_trace", "win_msvc_cstub_1.trace"),
+    ("p144", "p144.log"),
 ):
     p = os.path.join(tmp_dir, fname)
     if os.path.isfile(p) and os.path.getsize(p) > 0:
@@ -1394,6 +1397,10 @@ bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/
 LINK_TEST_PID=""
 bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
 MSVC_CSTUB_PID="$BG_PID"
+if command -v python3 >/dev/null 2>&1; then
+  bg_start "$TMP_DIR/p144.log" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  P144_PID="$BG_PID"
+fi
 if [ -n "$FP_ASM_PID" ]; then
   bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
   FP_ASM_PID=""
@@ -1406,6 +1413,10 @@ P120_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then
   bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
   MSVC_CSTUB_PID=""
+fi
+if [ -n "$P144_PID" ]; then
+  bg_finish "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$P144_PID" "$TMP_DIR/p144.log"
+  P144_PID=""
 fi
 
 verify_bench nbody "-0.169075164 -0.169083134"
