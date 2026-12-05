@@ -119,6 +119,9 @@ pub struct ProfRaw {
   backing_alloc_count : Int64
   backing_free_bytes : Int64
   backing_inuse_bytes : Int64
+  hw_counters_ok : Bool
+  hw_instructions : Int64
+  hw_cycles : Int64
   anchor_addr : Int64
   anchor_sym : String
   bin_path : String
@@ -250,6 +253,9 @@ pub struct ProfReport {
   observed_cpu_interval_us : Int64
   wall_ms : Double
   cpu_ms : Double
+  hw_counters_ok : Bool
+  hw_instructions : Int64
+  hw_cycles : Int64
   peak_rss_kb : Int64
   total_cpu_samples : Int64
   managed : ProfMemDomain
@@ -301,6 +307,8 @@ pub struct ProfDiff {
   schema_version : Int
   target : String
   wall_ms : ProfMetricDelta
+  hw_instructions : Option[ProfMetricDelta]
+  hw_cycles : Option[ProfMetricDelta]
   peak_rss_kb : ProfMetricDelta
   managed_alloc_bytes : ProfMetricDelta
   managed_alloc_count : ProfMetricDelta
@@ -757,6 +765,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
   let mut backing_alloc_count = 0L
   let mut backing_free_bytes = 0L
   let mut backing_inuse_bytes = 0L
+  let mut hw_counters_ok = false
+  let mut hw_instructions = 0L
+  let mut hw_cycles = 0L
   let mut anchor_addr = 0L
   let mut anchor_sym = ""
   let mut bin_path = ""
@@ -841,6 +852,12 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
             match prof_parse_i64(v) { Some(x) => backing_free_bytes = x; None => () }
           } else if k == "backing_inuse_bytes" {
             match prof_parse_i64(v) { Some(x) => backing_inuse_bytes = x; None => () }
+          } else if k == "hw_counters_ok" {
+            hw_counters_ok = v == "1" || v == "true"
+          } else if k == "hw_instructions" {
+            match prof_parse_i64(v) { Some(x) => hw_instructions = x; None => () }
+          } else if k == "hw_cycles" {
+            match prof_parse_i64(v) { Some(x) => hw_cycles = x; None => () }
           }
         }
         ti = ti + 1
@@ -979,6 +996,9 @@ pub fn prof_parse_raw(raw : String) -> Result[ProfRaw, String] {
     backing_alloc_count: backing_alloc_count,
     backing_free_bytes: backing_free_bytes,
     backing_inuse_bytes: backing_inuse_bytes,
+    hw_counters_ok: hw_counters_ok,
+    hw_instructions: if hw_counters_ok { hw_instructions } else { 0L },
+    hw_cycles: if hw_counters_ok { hw_cycles } else { 0L },
     anchor_addr: anchor_addr,
     anchor_sym: anchor_sym,
     bin_path: bin_path,
@@ -1069,6 +1089,20 @@ fn prof_json_parse_opt_double(txt : String, pos : Array[Int], n : Int) -> Option
     return Some(None)
   }
   match prof_json_parse_double(txt, pos, n) {
+    Some(v) => Some(Some(v))
+    None => None
+  }
+}
+
+///|
+fn prof_json_parse_opt_i64(txt : String, pos : Array[Int], n : Int) -> Option[Option[Int64]] {
+  cas_json_skip_ws(txt, pos, n)
+  let p = pos[0]
+  if p + 4 <= n && slice_str(txt, p, p + 4) == "null" {
+    pos[0] = p + 4
+    return Some(None)
+  }
+  match prof_json_parse_i64(txt, pos, n) {
     Some(v) => Some(Some(v))
     None => None
   }
@@ -2642,6 +2676,9 @@ pub fn prof_build_report(
     observed_cpu_interval_us: observed_interval_us,
     wall_ms: raw.wall_us.to_double() / 1000.0,
     cpu_ms: raw.cpu_us.to_double() / 1000.0,
+    hw_counters_ok: raw.hw_counters_ok,
+    hw_instructions: raw.hw_instructions,
+    hw_cycles: raw.hw_cycles,
     peak_rss_kb: raw.peak_rss_kb,
     total_cpu_samples,
     managed,
@@ -2710,6 +2747,11 @@ pub fn prof_report_to_json(rep : ProfReport, top_n : Int, sort_by : String) -> S
   sb.write_string(rep.wall_ms.to_string())
   sb.write_string(",\"cpu_ms\":")
   sb.write_string(rep.cpu_ms.to_string())
+  // `null` (never a fake 0) when the hardware counters were unavailable.
+  sb.write_string(",\"hw_instructions\":")
+  sb.write_string(if rep.hw_counters_ok { rep.hw_instructions.to_string() } else { "null" })
+  sb.write_string(",\"hw_cycles\":")
+  sb.write_string(if rep.hw_counters_ok { rep.hw_cycles.to_string() } else { "null" })
   sb.write_string(",\"peak_rss_kb\":")
   sb.write_string(rep.peak_rss_kb.to_string())
   sb.write_string(",\"total_cpu_samples\":")
@@ -3031,6 +3073,14 @@ pub fn prof_report_to_text(rep : ProfReport, top_n : Int, sort_by : String) -> S
   sb.write_string(rep.wall_ms.to_string())
   sb.write_string("  cpu_ms=")
   sb.write_string(rep.cpu_ms.to_string())
+  if rep.hw_counters_ok {
+    sb.write_string("  hw_instructions=")
+    sb.write_string(rep.hw_instructions.to_string())
+    sb.write_string("  hw_cycles=")
+    sb.write_string(rep.hw_cycles.to_string())
+  } else {
+    sb.write_string("  hw_counters=n/a")
+  }
   sb.write_string("  peak_rss_kb=")
   sb.write_string(rep.peak_rss_kb.to_string())
   sb.write_string("  cpu_samples=")
@@ -3697,6 +3747,8 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   let mut observed_cpu_interval_us = 0L
   let mut wall_ms = 0.0
   let mut cpu_ms = 0.0
+  let mut hw_inst : Option[Int64] = None
+  let mut hw_cyc : Option[Int64] = None
   let mut peak_rss_kb = 0L
   let mut total_cpu_samples = 0L
   let mut m_ab = 0L
@@ -3767,6 +3819,10 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
       match prof_json_parse_double(json, pos, n) { Some(v) => wall_ms = v; None => return Err("invalid wall_ms") }
     } else if k == "cpu_ms" {
       match prof_json_parse_double(json, pos, n) { Some(v) => cpu_ms = v; None => return Err("invalid cpu_ms") }
+    } else if k == "hw_instructions" {
+      match prof_json_parse_opt_i64(json, pos, n) { Some(v) => hw_inst = v; None => return Err("invalid hw_instructions") }
+    } else if k == "hw_cycles" {
+      match prof_json_parse_opt_i64(json, pos, n) { Some(v) => hw_cyc = v; None => return Err("invalid hw_cycles") }
     } else if k == "peak_rss_kb" {
       match prof_json_parse_i64(json, pos, n) { Some(v) => peak_rss_kb = v; None => return Err("invalid peak_rss_kb") }
     } else if k == "total_cpu_samples" {
@@ -4055,6 +4111,11 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
   if schema_version != 1 {
     return Err("unsupported profile report schema_version: " + schema_version.to_string())
   }
+  // Reports written before the hardware counters (no fields) read as unavailable.
+  let (hw_counters_ok, hw_instructions, hw_cycles) = match (hw_inst, hw_cyc) {
+    (Some(hi), Some(hc)) => (true, hi, hc)
+    _ => (false, 0L, 0L)
+  }
   Ok(ProfReport::{
     schema_version: schema_version,
     target: target,
@@ -4071,6 +4132,9 @@ pub fn prof_parse_report_json(json : String) -> Result[ProfReport, String] {
     observed_cpu_interval_us: observed_cpu_interval_us,
     wall_ms: wall_ms,
     cpu_ms: cpu_ms,
+    hw_counters_ok: hw_counters_ok,
+    hw_instructions: hw_instructions,
+    hw_cycles: hw_cycles,
     peak_rss_kb: peak_rss_kb,
     total_cpu_samples: total_cpu_samples,
     managed: ProfMemDomain::{
@@ -4305,10 +4369,22 @@ pub fn prof_diff_reports(
     i = i + 1
   }
 
+  // Counter deltas only when both sides measured them (`null` / `n/a` otherwise).
+  let both_hw = base.hw_counters_ok && patched.hw_counters_ok
   ProfDiff::{
     schema_version: 1,
     target: patched.target,
     wall_ms: prof_make_delta(base.wall_ms, patched.wall_ms),
+    hw_instructions: if both_hw {
+      Some(prof_make_delta(base.hw_instructions.to_double(), patched.hw_instructions.to_double()))
+    } else {
+      None
+    },
+    hw_cycles: if both_hw {
+      Some(prof_make_delta(base.hw_cycles.to_double(), patched.hw_cycles.to_double()))
+    } else {
+      None
+    },
     peak_rss_kb: prof_make_delta(base.peak_rss_kb.to_double(), patched.peak_rss_kb.to_double()),
     managed_alloc_bytes: prof_make_delta(base.managed.alloc_bytes.to_double(), patched.managed.alloc_bytes.to_double()),
     managed_alloc_count: prof_make_delta(base.managed.alloc_count.to_double(), patched.managed.alloc_count.to_double()),
@@ -4334,6 +4410,32 @@ fn prof_write_metric_delta_json(sb : StringBuilder, m : ProfMetricDelta) -> Unit
   sb.write_string(",\"delta_pct\":")
   sb.write_string(m.delta_pct.to_string())
   sb.write_char('}')
+}
+
+///|
+fn prof_write_opt_metric_delta_json(sb : StringBuilder, m : Option[ProfMetricDelta]) -> Unit {
+  match m {
+    Some(v) => prof_write_metric_delta_json(sb, v)
+    None => sb.write_string("null")
+  }
+}
+
+///|
+fn prof_write_opt_metric_delta_text(sb : StringBuilder, label : String, m : Option[ProfMetricDelta]) -> Unit {
+  sb.write_string("  ")
+  sb.write_string(label)
+  match m {
+    Some(v) => {
+      sb.write_string(": ")
+      sb.write_string(v.base.to_string())
+      sb.write_string(" -> ")
+      sb.write_string(v.patched.to_string())
+      sb.write_string(" (")
+      sb.write_string(v.delta_pct.to_string())
+      sb.write_string("%)\n")
+    }
+    None => sb.write_string(": n/a\n")
+  }
 }
 
 ///|
@@ -4389,6 +4491,10 @@ pub fn prof_diff_to_json(d : ProfDiff) -> String {
   sb.write_string(json_quote(d.target))
   sb.write_string(",\"summary\":{\"wall_ms\":")
   prof_write_metric_delta_json(sb, d.wall_ms)
+  sb.write_string(",\"hw_instructions\":")
+  prof_write_opt_metric_delta_json(sb, d.hw_instructions)
+  sb.write_string(",\"hw_cycles\":")
+  prof_write_opt_metric_delta_json(sb, d.hw_cycles)
   sb.write_string(",\"peak_rss_kb\":")
   prof_write_metric_delta_json(sb, d.peak_rss_kb)
   sb.write_string(",\"managed_alloc_bytes\":")
@@ -4429,6 +4535,8 @@ pub fn prof_diff_to_text(d : ProfDiff) -> String {
   sb.write_string(" (")
   sb.write_string(d.wall_ms.delta_pct.to_string())
   sb.write_string("%)\n")
+  prof_write_opt_metric_delta_text(sb, "hw_instructions", d.hw_instructions)
+  prof_write_opt_metric_delta_text(sb, "hw_cycles", d.hw_cycles)
   sb.write_string("  managed_alloc_bytes: ")
   sb.write_string(d.managed_alloc_bytes.base.to_string())
   sb.write_string(" -> ")
