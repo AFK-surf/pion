@@ -794,4 +794,159 @@ else
   echo "NOTE: node unavailable; skipping p31c wasm32 check"
 fi
 
+# 5. PIR regression: nested JSX with implicit parent + optional `children?` + `attr=>{...}`
+#    Previously `tc_record_arg_order` matched `children` closure back to raw_args[0] (`parent`)
+#    because both shared `start_span`, causing SIGSEGV when calling `children(v)` under PION_PIR=1.
+cat > "$TMP_DIR/p31c_pir_nested_jsx.pion" <<'EOF'
+struct Node {
+  tag : String
+  kids : Array[Node]
+  mut label : String
+}
+
+fn mk_node(tag : String) -> Node {
+  Node::{ tag: tag, kids: [], label: "" }
+}
+
+fn Leaf(parent : Node, text~ : String = "", text_by? : () -> String, loc~ : String = "") -> Node {
+  let n = mk_node("Leaf")
+  n.label = match text_by {
+    Some(f) => f()
+    None => text
+  }
+  let _ = loc
+  parent.kids.push(n)
+  n
+}
+
+fn Row(
+  parent : Node,
+  rigid~ : Bool = false,
+  gap? : Double,
+  pad_x? : Double,
+  pad_y? : Double,
+  on_press? : () -> Unit,
+  children? : (Node) -> Unit,
+  loc~ : String = "",
+) -> Node {
+  let n = mk_node("Row")
+  let g = match gap {
+    Some(v) => v.to_int()
+    None => 0
+  }
+  let px = match pad_x {
+    Some(v) => v.to_int()
+    None => 0
+  }
+  let py = match pad_y {
+    Some(v) => v.to_int()
+    None => 0
+  }
+  n.label = (if rigid { "R:" } else { "F:" }) + g.to_string() + "," + px.to_string() + "," + py.to_string() + loc
+  match on_press {
+    Some(f) => f()
+    None => ()
+  }
+  match children {
+    Some(build) => build(n)
+    None => ()
+  }
+  parent.kids.push(n)
+  n
+}
+
+fn Col(
+  parent : Node,
+  fill~ : Bool = false,
+  gap? : Double,
+  children? : (Node) -> Unit,
+  loc~ : String = "",
+) -> Node {
+  let n = mk_node("Col")
+  let g = match gap {
+    Some(v) => v.to_int()
+    None => 0
+  }
+  n.label = (if fill { "C1:" } else { "C0:" }) + g.to_string() + loc
+  match children {
+    Some(build) => build(n)
+    None => ()
+  }
+  parent.kids.push(n)
+  n
+}
+
+fn dump_tree(n : Node) -> String {
+  let mut out = n.tag + "(" + n.label + ")"
+  if n.kids.length() > 0 {
+    out = out + "["
+    let mut i = 0
+    while i < n.kids.length() {
+      if i > 0 {
+        out = out + ";"
+      }
+      out = out + dump_tree(n.kids[i])
+      i = i + 1
+    }
+    out = out + "]"
+  }
+  out
+}
+
+fn build_sidebar(root : Node, title : String) -> String {
+  let _ = <Col in={root} fill gap={2.0}>
+    <Row gap={8.0} pad_x={10.0} pad_y={8.0} rigid>
+      <Leaf text="A" />
+      <Leaf text_by=>{title + "!"} />
+      <Row gap={4.0}>
+        <Leaf text="deep" />
+      </Row>
+    </Row>
+  </Col>
+  dump_tree(root)
+}
+
+pub fn main(w : World) -> Int {
+  let root = mk_node("Root")
+  io_println(w, build_sidebar(root, "Tern"))
+  0
+}
+EOF
+
+WANT_NESTED="Root()[Col(C1:2)[Row(R:8,10,8)[Leaf(A);Leaf(Tern!);Row(F:4,0,0)[Leaf(deep)]]]]"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    NBIN="$TMP_DIR/p31c_nested_${PIR}_${MODE}"
+    NSTATS="$TMP_DIR/p31c_nested_${PIR}_${MODE}.err"
+    PION_CACHE_DIR="$CAS_DIR/nested_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$NBIN" "$TMP_DIR/p31c_pir_nested_jsx.pion" 2> "$NSTATS"
+    if [ "$PIR" = "1" ]; then
+      NHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$NSTATS" | head -n 1)"
+      NFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$NSTATS" | head -n 1)"
+      if [ -z "$NHITS" ] || [ "$NHITS" -lt 5 ] || [ "$NFALLS" != "0" ]; then
+        cat "$NSTATS" >&2
+        echo "FAIL: p31c_pir_nested_jsx $MODE PIR=1 expected hits>=5 fallbacks=0, got hits='$NHITS' fallbacks='$NFALLS'" >&2
+        exit 1
+      fi
+    fi
+    NGOT="$("$NBIN")"
+    if [ "$NGOT" != "$WANT_NESTED" ]; then
+      echo "FAIL: p31c_pir_nested_jsx $MODE PIR=$PIR got '$NGOT', want '$WANT_NESTED'" >&2
+      exit 1
+    fi
+  done
+done
+if command -v node >/dev/null 2>&1; then
+  NWASM="$TMP_DIR/p31c_nested.wasm"
+  PION_CACHE_DIR="$CAS_DIR/nested_wasm" PION_PIR=1 "$PIONC" build --target wasm32 -o "$NWASM" "$TMP_DIR/p31c_pir_nested_jsx.pion"
+  NWGOT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$NWASM")"
+  if [ "$NWGOT" != "$WANT_NESTED" ]; then
+    echo "FAIL: p31c_pir_nested_jsx wasm32 got '$NWGOT', want '$WANT_NESTED'" >&2
+    exit 1
+  fi
+fi
+echo "p31c_jsx_dot PIR nested implicit-parent children parity: OK"
+
 echo "PASS: p31c_jsx_dot"
