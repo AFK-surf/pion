@@ -881,6 +881,13 @@ for MODE in dev release; do
         echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=47, got '$HITS'" >&2
         exit 1
       fi
+    else
+      HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
+      if [ "$HITS" != "0" ]; then
+        cat "$STATS" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=0 expected hits=0, got '$HITS'" >&2
+        exit 1
+      fi
     fi
     "$BIN" | tr -d '\r' > "$TMP_DIR/out_${MODE}_${PIR}.txt"
   done
@@ -890,6 +897,28 @@ for MODE in dev release; do
     exit 1
   fi
 done
+
+# Verify unset PION_PIR defaults to PIR enabled (P2-4) with identical output.
+DEF_BIN="$TMP_DIR/pir_diff_default"
+DEF_STATS="$TMP_DIR/stats_default.err"
+if ! (unset PION_PIR; PION_CACHE_DIR="$TMP_DIR/cas_default" PION_PIR_STATS=1 \
+  "$PIONC" build --release -o "$DEF_BIN" "$TMP_DIR/pir_diff.pion" 2> "$DEF_STATS"); then
+  cat "$DEF_STATS" >&2
+  echo "FAIL: p145_pir_diff default (unset PION_PIR) build failed" >&2
+  exit 1
+fi
+DEF_HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DEF_STATS" | head -n 1)
+if [ -z "$DEF_HITS" ] || [ "$DEF_HITS" -lt 47 ]; then
+  cat "$DEF_STATS" >&2
+  echo "FAIL: p145_pir_diff default (unset PION_PIR) expected hits>=47, got '$DEF_HITS'" >&2
+  exit 1
+fi
+"$DEF_BIN" | tr -d '\r' > "$TMP_DIR/out_default.txt"
+if ! cmp -s "$TMP_DIR/out_release_1.txt" "$TMP_DIR/out_default.txt"; then
+  diff -u "$TMP_DIR/out_release_1.txt" "$TMP_DIR/out_default.txt" >&2 || true
+  echo "FAIL: p145_pir_diff default (unset PION_PIR) vs PIR=1 mismatch" >&2
+  exit 1
+fi
 
 if ! cmp -s "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt"; then
   diff -u "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt" >&2 || true
