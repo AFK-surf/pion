@@ -2788,4 +2788,291 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency parity)"
+# P5-3A: 100% self-host PIR coverage features (mutable-cell closures incl. RC + mut params +
+# loop-scoped cells + nested closures + adopt-if-frozen across scope/spawn, TString relops,
+# Array.sort/join/contains w/ custom Eq mutating array, String[idx], Double/Float/Char/radix
+# to_string, >8-elem tuples with RC slots, untyped Result/Option/Tuple branch refinement).
+cat > "$TMP_DIR/p53a_all.pion" <<'PION'
+struct BoxKey {
+  id : Int
+  tag : String
+}
+
+struct MutBox {
+  mut n : Int
+}
+
+struct ValCell {
+  n : Int
+}
+
+struct CellHolder {
+  mut item : ValCell
+}
+
+fn ValCell::replace(mut self : ValCell, run : () -> Unit) -> Unit {
+  run()
+  self = ValCell::{ n: 7 }
+}
+
+fn add_mut_int(mut x : Int, delta : Int) -> Unit {
+  x = x + delta
+}
+
+fn run_then_set_mut(mut n : Int, f : () -> Unit) -> Unit {
+  f()
+  n = 7
+}
+
+impl Eq for BoxKey {
+  fn equal(self : BoxKey, other : BoxKey) -> Bool {
+    self.id == other.id
+  }
+}
+
+fn check_str_arr_fmt() -> String {
+  let rel =
+    (if "abc" < "abd" { 1 } else { 0 }) +
+    (if "abc" <= "abc" { 2 } else { 0 }) +
+    (if "abd" > "abc" { 4 } else { 0 }) +
+    (if "abc" >= "abc" { 8 } else { 0 }) +
+    (if "abd" < "abc" { 16 } else { 0 })
+  let cu = "hello"[1]
+  let nums : Array[Int] = [9, 2, 7, 1, 5, 2]
+  nums.sort()
+  let strs : Array[String] = ["pear", "apple", "banana"]
+  strs.sort()
+  let has_s = if strs.contains("banana") && !strs.contains("fig") { 1 } else { 0 }
+  let fa = FixedArray::from_array(strs)
+  let has_fi = if fa.contains("apple") && !fa.contains("fig") { 1 } else { 0 }
+  let joined = strs.join("/") + "|" + has_fi.to_string()
+  let ks : Array[BoxKey] = [BoxKey::{ id: 1, tag: "a" }, BoxKey::{ id: 2, tag: "b" }]
+  let has_k = if ks.contains(BoxKey::{ id: 2, tag: "x" }) && !ks.contains(BoxKey::{ id: 3, tag: "y" }) { 1 } else { 0 }
+  let fmts = (255).to_string(radix=16) + "," + (-31L).to_string(radix=16) + "," + (42U).to_string(radix=2) + "," + (1.5).to_string() + "," + (2.5f).to_string() + "," + 'Q'.to_string()
+  rel.to_string() + ":" + cu.to_string() + ":" + nums[0].to_string() + "-" + nums[5].to_string() + ":" + has_s.to_string() + ":" + joined + ":" + has_k.to_string() + ":" + fmts
+}
+
+fn mk_t9(n : Int, s : String) -> (Int, String, Int, String, Int, String, Int, String, Int) {
+  (n, s + "0", n + 1, s + "1", n + 2, s + "2", n + 3, s + "3", n + 4)
+}
+
+fn pass_str_and_run(s : String, f : () -> Unit) -> String {
+  f()
+  s
+}
+
+fn bump_mut_args(mut x : Int, mut s : String, d : Int) -> Int {
+  x = x + d
+  s = s + "_m" + d.to_string()
+  x
+}
+
+fn check_mut_closures(w : World) -> String {
+  // 1. Nested closures + RC string cell read across mutating call (UAF regression check).
+  let mut s = "seed"
+  let mut n = 10
+  let outer = fn(k : Int) -> Int {
+    let inner = fn() -> Unit {
+      n = n + k
+      s = s + "_" + k.to_string()
+    }
+    inner()
+    n
+  }
+  let r1 = outer(5)
+  let snap = pass_str_and_run(s, fn() -> Unit { s = "clobbered_by_cb" })
+  // 2. Loop-scoped mutable-cell closures: distinct cell per iteration.
+  let fns : Array[() -> Int] = []
+  let mut i = 0
+  while i < 3 {
+    let mut cell = i * 100
+    let mut lbl = "i" + i.to_string()
+    fns.push(fn() -> Int {
+      cell = cell + 1
+      lbl = lbl + "!"
+      cell + lbl.length()
+    })
+    i = i + 1
+  }
+  let l0 = (fns[0])()
+  let l1 = (fns[1])()
+  let l2 = (fns[2])()
+  let l0b = (fns[0])()
+  // 3. Boxed mut cell passed by `mut` (AMut) both outside and inside a closure + LSCall assign.
+  let mut mx = 1
+  let mut ms = "p1"
+  let bump_in = fn(d : Int) -> Int {
+    mx = bump_mut_args(mut mx, mut ms, d)
+    mx
+  }
+  let mr1 = bump_in(3)
+  let mr2 = bump_mut_args(mut mx, mut ms, 4)
+  // 4. Cross-thread sharing via Mutex + AtomicInt inside scope/spawn.
+  let shared : Mutex[String] = Mutex::new("init")
+  let scnt = AtomicInt::new(0)
+  let worker = fn() -> Unit {
+    let cur = scnt.fetch_add(7)
+    let _ = shared.lock()
+    shared.set("from_thread_" + cur.to_string())
+    shared.unlock()
+  }
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, worker)
+  })
+  let shared_final = shared.with_lock(fn(v : String) -> String { v })
+  // 5. Untyped Option/Result/Tuple branch refinement + >8-elem tuple.
+  let (t0, t1, _, _, _, _, _, t7, t8) = mk_t9(10, "k")
+  let opt_res : Result[(Int, Option[String]), String] = if r1 > 0 {
+    Ok((t0 + t8, None))
+  } else {
+    Err("nope")
+  }
+  let refined = match opt_res {
+    Ok((v, None)) => v.to_string() + ":" + t1 + ":" + t7
+    _ => "bad"
+  }
+  r1.to_string() + "," + snap + "," + s + "|" +
+    l0.to_string() + "," + l1.to_string() + "," + l2.to_string() + "," + l0b.to_string() + "|" +
+    mr1.to_string() + ":" + mr2.to_string() + ":" + mx.to_string() + ":" + ms + "|" +
+    shared_final + ":" + scnt.load().to_string() + "|" + refined
+}
+
+fn add2_eval(a : Int, b : Int) -> Int {
+  a + b
+}
+
+fn check_p53a_eval_and_bce() -> String {
+  // 1. Left-to-right eval order when an earlier arg reads a `let mut` local mutated
+  //    by a closure invoked in a later arg (must snapshot `x` before calling closure).
+  let mut x = 10
+  let set_x = fn() -> Int {
+    x = 20
+    3
+  }
+  let lr = add2_eval(x, set_x())
+  // 2. BCE loop upper bound captured by a closure (`boxed_mut_vars` must not be read as raw slot).
+  let mut lim = 4
+  let touch_lim = fn() -> Int {
+    lim = lim + 0
+    lim
+  }
+  let fa = FixedArray::from_array([10, 20, 30, 40])
+  let mut i = 0
+  let mut sum = 0
+  while i < lim {
+    sum = sum + fa[i]
+    i = i + 1
+  }
+  let _ = touch_lim()
+  // 3. LHS receiver evaluated before RHS/index when a closure rebinds the root variable.
+  let aa : Array[Int] = [1]
+  let ab : Array[Int] = [2]
+  let mut atarget = aa
+  let achange = fn() -> Int { atarget = ab; 7 }
+  atarget[0] = achange()
+  let ba = MutBox::{ n: 1 }
+  let bb = MutBox::{ n: 2 }
+  let mut btarget = ba
+  let bchange = fn() -> Int { btarget = bb; 7 }
+  btarget.n = bchange()
+  let ca : Array[Int] = [10]
+  let cb : Array[Int] = [20]
+  let mut ctarget = ca
+  let cchange = fn() -> Int { ctarget = cb; 5 }
+  ctarget[0] += cchange()
+  let da = MutBox::{ n: 10 }
+  let db = MutBox::{ n: 20 }
+  let mut dtarget = da
+  let dchange = fn() -> Int { dtarget = db; 5 }
+  dtarget.n += dchange()
+  let ea : Array[Int] = [3]
+  let eb : Array[Int] = [4]
+  let mut etarget = ea
+  let eidx = fn() -> Int { etarget = eb; 0 }
+  etarget[eidx()] = 9
+  // 4. `mut` call-arg / `mut self` write-back pins target container/object at argument eval time.
+  let ma : Array[Int] = [1]
+  let mb : Array[Int] = [2]
+  let mut mtarget = ma
+  let mchange = fn() -> Int { mtarget = mb; 6 }
+  add_mut_int(mut mtarget[0], mchange())
+  let fa2 = MutBox::{ n: 1 }
+  let fb2 = MutBox::{ n: 2 }
+  let mut ftarget = fa2
+  let fchange = fn() -> Unit { ftarget = fb2 }
+  run_then_set_mut(mut ftarget.n, fchange)
+  let ha = CellHolder::{ item: ValCell::{ n: 1 } }
+  let hb = CellHolder::{ item: ValCell::{ n: 2 } }
+  let mut htarget = ha
+  let hchange = fn() -> Unit { htarget = hb }
+  htarget.item.replace(hchange)
+  lr.to_string() + ":" + x.to_string() + ":" + sum.to_string() + ":" +
+    (aa[0] * 10 + ab[0]).to_string() + ":" +
+    (ba.n * 10 + bb.n).to_string() + ":" +
+    (ca[0] * 100 + cb[0]).to_string() + ":" +
+    (da.n * 100 + db.n).to_string() + ":" +
+    (ea[0] * 10 + eb[0]).to_string() + ":" +
+    (ma[0] * 10 + mb[0]).to_string() + ":" +
+    (fa2.n * 10 + fb2.n).to_string() + ":" +
+    (ha.item.n * 10 + hb.item.n).to_string()
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce())
+  0
+}
+PION
+
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    P3BIN="$TMP_DIR/p53a_${PIR}_${MODE}"
+    P3STATS="$TMP_DIR/p53a_${PIR}_${MODE}.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p53a_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$P3BIN" "$TMP_DIR/p53a_all.pion" 2> "$P3STATS"; then
+      cat "$P3STATS" >&2
+      echo "FAIL: p53a_all build failed ($MODE PIR=$PIR)" >&2
+      exit 1
+    fi
+    if [ "$PIR" = "1" ]; then
+      P3HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3STATS" | head -n 1)"
+      P3FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3STATS" | head -n 1)"
+      if [ -z "$P3HITS" ] || [ "$P3HITS" -lt 8 ] || [ "$P3FALLS" != "0" ]; then
+        cat "$P3STATS" >&2
+        echo "FAIL: p53a_all native $MODE PIR=1 expected hits>=8 fallbacks=0, got hits='$P3HITS' fallbacks='$P3FALLS'" >&2
+        exit 1
+      fi
+    fi
+    GOT_P3="$("$P3BIN")"
+    if [ "$GOT_P3" != "$WANT_P53A" ]; then
+      echo "FAIL: p53a_all native $MODE PIR=$PIR got '$GOT_P3', want '$WANT_P53A'" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    P3WASM="$TMP_DIR/p53a_1_${MODE}.wasm"
+    P3WSTATS="$TMP_DIR/p53a_1_${MODE}.wasm.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p53aw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$P3WASM" "$TMP_DIR/p53a_all.pion" 2> "$P3WSTATS"; then
+      cat "$P3WSTATS" >&2
+      echo "FAIL: p53a_all wasm32 build failed ($MODE)" >&2
+      exit 1
+    fi
+    P3WHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3WSTATS" | head -n 1)"
+    P3WFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3WSTATS" | head -n 1)"
+    if [ -z "$P3WHITS" ] || [ "$P3WHITS" -lt 8 ] || [ "$P3WFALLS" != "0" ]; then
+      cat "$P3WSTATS" >&2
+      echo "FAIL: p53a_all wasm32 $MODE PIR=1 expected hits>=8 fallbacks=0, got hits='$P3WHITS' fallbacks='$P3WFALLS'" >&2
+      exit 1
+    fi
+    GOT_WP3="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$P3WASM")"
+    if [ "$GOT_WP3" != "$WANT_P53A" ]; then
+      echo "FAIL: p53a_all wasm32 $MODE got '$GOT_WP3', want '$WANT_P53A'" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% parity)"

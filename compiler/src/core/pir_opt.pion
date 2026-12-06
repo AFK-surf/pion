@@ -1121,7 +1121,7 @@ fn pir_get_inline_cand_in(
                     )
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
-                    pir_collect_mut_vars_block(norm_body0, nmv, niw)
+                    pir_collect_mut_vars_block(norm_body0, nmv, niw, Map([]))
                     norm_active.set(key, true)
                     let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, norm_active)
                     norm_active.remove(key)
@@ -1321,7 +1321,7 @@ fn pir_opt_inline_block_in(
                   pir_collect_all_names_block(cand.body, ctx.used_names)
                   let cand_mut_vars : Map[String, Bool] = Map([])
                   let cand_if_writes : Map[String, Int] = Map([])
-                  pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes)
+                  pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes, Map([]))
                   ctx.stack.push(key)
                   let sub = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_active)
                   let _ = ctx.stack.pop()
@@ -1502,31 +1502,102 @@ fn pir_opt_inline_block_in(
 ///|
 /// Counts writes per variable so single-def `LSIf` destinations can emit pure
 /// QBE `phi` instructions instead of stack slots.
+fn pir_collect_clo_caps_expr(
+  e : LExpr,
+  mut_vars : Map[String, Bool],
+  if_dest_writes : Map[String, Int],
+  clo_caps : Map[String, Bool],
+) -> Unit {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+      pir_collect_clo_caps_expr(x, mut_vars, if_dest_writes, clo_caps)
+    LBin(_, l, r, _) => {
+      pir_collect_clo_caps_expr(l, mut_vars, if_dest_writes, clo_caps)
+      pir_collect_clo_caps_expr(r, mut_vars, if_dest_writes, clo_caps)
+    }
+    LIte(c, t, el, _) => {
+      pir_collect_clo_caps_expr(c, mut_vars, if_dest_writes, clo_caps)
+      pir_collect_clo_caps_expr(t, mut_vars, if_dest_writes, clo_caps)
+      pir_collect_clo_caps_expr(el, mut_vars, if_dest_writes, clo_caps)
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        pir_collect_clo_caps_expr(es[i], mut_vars, if_dest_writes, clo_caps)
+        i = i + 1
+      }
+    }
+    LClosure(_, _, caps, cbody, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        clo_caps.set(caps[i].0, true)
+        i = i + 1
+      }
+      pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps)
+    }
+  }
+}
+
+///|
 fn pir_collect_mut_vars_block(
   blk : LBlock,
   mut_vars : Map[String, Bool],
   if_dest_writes : Map[String, Int],
+  clo_caps : Map[String, Bool],
 ) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSAssign(name, _) => mut_vars.set(name, true)
-      LSSetField(_, _, _, _, _) => ()
-      LSCall(dest, _, callee, args, _, is_assign, _) => {
+      LSLet(_, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      LSLetTuple(_, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      LSAssign(name, e) => {
+        mut_vars.set(name, true)
+        pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      }
+      LSSetField(_, _, _, _, e) => pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
+      LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
         if is_assign && dest.length() > 0 {
           mut_vars.set(dest, true)
         }
+        let mut mi = 0
+        while mi < mut_outs.length() {
+          if mut_outs[mi].length() > 0 {
+            mut_vars.set(mut_outs[mi], true)
+          }
+          mi = mi + 1
+        }
+        match callee {
+          CClosure(ce) => pir_collect_clo_caps_expr(ce, mut_vars, if_dest_writes, clo_caps)
+          _ => ()
+        }
+        let mut inlined_scope = false
         match callee {
           CBuiltin("Pion.Scope") if args.length() == 2 =>
             match args[1] {
-              AVal(LClosure(_, _, _, cbody, _, _)) =>
-                pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes)
+              AVal(LClosure(_, _, _, cbody, _, _)) => {
+                inlined_scope = true
+                match args[0] {
+                  AVal(ae) | AMut(ae) => pir_collect_clo_caps_expr(ae, mut_vars, if_dest_writes, clo_caps)
+                }
+                pir_collect_mut_vars_block(cbody, mut_vars, if_dest_writes, clo_caps)
+              }
               _ => ()
             }
           _ => ()
         }
+        if !inlined_scope {
+          let mut ai = 0
+          while ai < args.length() {
+            match args[ai] {
+              AVal(ae) | AMut(ae) => pir_collect_clo_caps_expr(ae, mut_vars, if_dest_writes, clo_caps)
+            }
+            ai = ai + 1
+          }
+        }
       }
-      LSIf(_, tb, eb, dest, _) => {
+      LSIf(c, tb, eb, dest, _) => {
+        pir_collect_clo_caps_expr(c, mut_vars, if_dest_writes, clo_caps)
         if dest.length() > 0 {
           let prev = if_dest_writes.get(dest).unwrap_or(0)
           if_dest_writes.set(dest, prev + 1)
@@ -1534,16 +1605,17 @@ fn pir_collect_mut_vars_block(
             mut_vars.set(dest, true)
           }
         }
-        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes)
-        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes)
+        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes, clo_caps)
+        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes, clo_caps)
       }
-      LSMatch(_, _, arms, dest, _) => {
+      LSMatch(sc, _, arms, dest, _) => {
+        pir_collect_clo_caps_expr(sc, mut_vars, if_dest_writes, clo_caps)
         if dest.length() > 0 {
           mut_vars.set(dest, true)
         }
         let mut j = 0
         while j < arms.length() {
-          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes)
+          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes, clo_caps)
           j = j + 1
         }
       }
@@ -1551,11 +1623,17 @@ fn pir_collect_mut_vars_block(
         // An `LSIf` inside a loop may execute multiple times, so force slot if
         // its dest is ever read outside, or conservatively let loop-interior
         // `if` still use `phi` (each iteration dominates its own uses).
-        pir_collect_mut_vars_block(body, mut_vars, if_dest_writes)
+        pir_collect_mut_vars_block(body, mut_vars, if_dest_writes, clo_caps)
       }
+      LSReturn(e) | LSAssert(e, _, _) =>
+        pir_collect_clo_caps_expr(e, mut_vars, if_dest_writes, clo_caps)
       _ => ()
     }
     i = i + 1
+  }
+  match blk.tail {
+    Some(te) => pir_collect_clo_caps_expr(te, mut_vars, if_dest_writes, clo_caps)
+    None => ()
   }
 }
 

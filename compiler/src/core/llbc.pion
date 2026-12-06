@@ -697,6 +697,34 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       LPure(f, args, want)
     LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
       LCtor(ek, c, args, want)
+    LCtor(ek, c, args, vt) if ek == "Option" && c == "Some" && args.length() == 1 && ty_has_unresolved(vt) =>
+      match want {
+        TOption(inner) => LCtor(ek, c, [lb_refine_empty_init(args[0], inner)], want)
+        _ => v
+      }
+    LCtor(ek, c, args, vt) if ek == "Result" && (c == "Ok" || c == "Err") && args.length() == 1 && ty_has_unresolved(vt) =>
+      match want {
+        TResult(ok_t, err_t) => {
+          let at = if c == "Ok" { ok_t } else { err_t }
+          LCtor(ek, c, [lb_refine_empty_init(args[0], at)], want)
+        }
+        _ => v
+      }
+    LTuple(es, vt) if ty_has_unresolved(vt) =>
+      match want {
+        TTuple(ws) if ws.length() == es.length() => {
+          let out : Array[LExpr] = []
+          let mut i = 0
+          while i < es.length() {
+            out.push(lb_refine_empty_init(es[i], ws[i]))
+            i = i + 1
+          }
+          LTuple(out, want)
+        }
+        _ => v
+      }
+    LIte(c, t, el, vt) if ty_has_unresolved(vt) =>
+      LIte(c, lb_refine_empty_init(t, want), lb_refine_empty_init(el, want), want)
     _ => v
   }
 }
@@ -1270,13 +1298,14 @@ fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
 }
 
 ///|
-/// Whether deferred emission of `v` reads mutable heap state (`mut` struct
-/// fields or mutable-container `LPure` queries) that a later heap-mutating call
-/// could overwrite in place. Local variables (`LVar`) and literals (`LLit`)
-/// cannot be reassigned by a non-`mut`-arg call and return `false` in O(1).
+/// Whether deferred emission of `v` reads mutable state (`mut` locals that may
+/// be captured and mutated by a closure, `mut` struct fields, or
+/// mutable-container `LPure` queries) that a later heap-mutating call could
+/// overwrite in place. Immutable locals and literals return `false` in O(1).
 fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
   match v {
-    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) | LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => false
+    LVar(name, _) => b.mut_locals.contains(name)
+    LLit(_, _, _) | LConstRef(_, _) | LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => false
     LField(obj, fname, sty, _) => {
       let is_mut_field = match sty {
         TStruct(gname, _) =>
@@ -1816,6 +1845,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   collect_stmts_captures(body, param_locals, raw_caps)
   let captures : Array[(String, Ty)] = []
   let cap_src_names : Array[String] = []
+  let mut_caps : Array[String] = []
   let seen : Map[String, Bool] = Map([])
   let mut ci = 0
   while ci < raw_caps.length() {
@@ -1823,14 +1853,13 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     if !seen.contains(cname) {
       match lb_lookup(b, cname) {
         Some(lname) => {
-          if b.mut_locals.contains(lname) {
-            b.aborted = true
-            return l_unit()
-          }
           let cty = lb_var_ty(b, lname)
           if ty_has_unresolved(cty) {
             b.aborted = true
             return l_unit()
+          }
+          if b.mut_locals.contains(lname) {
+            mut_caps.push(lname)
           }
           seen.set(cname, true)
           captures.push((lname, cty))
@@ -1866,6 +1895,11 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   ci = 0
   while ci < captures.length() {
     sub.scopes[0].set(cap_src_names[ci], captures[ci].0)
+    ci = ci + 1
+  }
+  ci = 0
+  while ci < mut_caps.length() {
+    sub.mut_locals.set(mut_caps[ci], true)
     ci = ci + 1
   }
   lb_push_scope(sub)
@@ -2299,7 +2333,8 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
       }
     EIndex(obj, idx, _) =>
       match lb_place(b, obj) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_for(b, pl0, idx, true)
           let bt = l_place_ty(pl)
           let iv = lb_snapshot(b, lb_expr(b, idx))
           let ety0 = lb_expr_ty(b, e)
@@ -2315,6 +2350,38 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
     EMove(x, _) => lb_place(b, x)
     _ => None
   }
+}
+
+///|
+/// Snapshots the in-place receiver base (PIR only; Lean keeps functional write-back
+/// to `pl.root`). Skips immutable direct roots so BCE keeps loop-invariant arrays.
+fn lb_snap_place_base(b : LB, pl : LPlace, whole : Bool) -> LPlace {
+  if !b.g.pir_mode {
+    return pl
+  }
+  let n = pl.projs.length()
+  if !whole && n == 0 {
+    return pl
+  }
+  let target = if whole { pl } else { l_sub_place(pl, n - 1) }
+  if target.projs.length() == 0 && !b.mut_locals.contains(target.root) {
+    return pl
+  }
+  match lb_snapshot(b, lb_place_read(b, target)) {
+    LVar(rn, rty) =>
+      LPlace::{ root: rn, root_ty: rty, projs: if whole { [] } else { [pl.projs[n - 1]] } }
+    _ => pl
+  }
+}
+
+///|
+/// Snapshots the in-place receiver before `later` when `later` may rebind locals
+/// or mutate heap state.
+fn lb_snap_place_for(b : LB, pl : LPlace, later : Expr, whole : Bool) -> LPlace {
+  if !l_expr_writes(b.tc, later) && !l_expr_writes_heap(b.tc, later) {
+    return pl
+  }
+  lb_snap_place_base(b, pl, whole)
 }
 
 ///|
@@ -2567,7 +2634,8 @@ fn lb_call_args(
     }
     if slot_mut[i] {
       match lb_place(b, inner) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           args.push(AMut(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v)) { lb_snapshot(b, v) } else { v }))
           places.push(pl)
@@ -2965,7 +3033,8 @@ fn lb_call_user(
     Some(r) => {
       if recv_mut {
         match lb_place(b, r) {
-          Some(pl) => {
+          Some(pl0) => {
+            let pl = lb_snap_place_base(b, pl0, false)
             let v = lb_place_read(b, pl)
             recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
             recv_place = Some(pl)
@@ -3001,7 +3070,8 @@ fn lb_call_user(
     let is_mut = sk >= 0 && sk < slot_mut.length() && slot_mut[sk]
     if is_mut {
       match lb_place(b, inner) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           raw_vals.push(lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap))
           raw_places.push(Some(pl))
@@ -3886,7 +3956,16 @@ fn lb_builtin_method(
       }
       let ov = lb_expr(b, obj)
       let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
-      let vs = lb_exprs(b, raw_args)
+      let unwrapped : Array[Expr] = []
+      let mut ui = 0
+      while ui < raw_args.length() {
+        match raw_args[ui] {
+          ENamedArg(_, _, inner, _) => unwrapped.push(inner)
+          other => unwrapped.push(other)
+        }
+        ui = ui + 1
+      }
+      let vs = lb_exprs(b, unwrapped)
       let all : Array[LArg] = [AVal(ov2)]
       let mut i = 0
       while i < vs.length() {
@@ -5912,7 +5991,8 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           }
         _ =>
           match lb_place(b, lhs) {
-            Some(pl) => {
+            Some(pl0) => {
+              let pl = lb_snap_place_for(b, pl0, rhs, false)
               let v = lb_refine_empty_init(lb_expr(b, rhs), l_place_ty(pl))
               lb_place_write(b, pl, v)
             }
@@ -5921,7 +6001,8 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       }
     SCompoundAssign(op, lhs, rhs, sp) =>
       match lb_place(b, lhs) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_for(b, pl0, rhs, false)
           let cur0 = lb_place_read(b, pl)
           let cur = lb_snap_for_expr(b, b.tc, cur0, rhs)
           let rv = lb_expr(b, rhs)
