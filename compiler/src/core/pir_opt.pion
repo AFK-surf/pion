@@ -1401,7 +1401,7 @@ fn pir_collect_field_uses_block(
 ///|
 fn pir_is_stable_arr_path(e : LExpr) -> Bool {
   match e {
-    LVar(_, _) => true
+    LVar(_, _) | LConstRef(_, _) => true
     LField(obj, _, _, _) => pir_is_stable_arr_path(obj)
     _ => false
   }
@@ -1409,18 +1409,28 @@ fn pir_is_stable_arr_path(e : LExpr) -> Bool {
 
 ///|
 /// Returns true iff `e` only reads `v` in borrowed mode (never embedding `v`
-/// into a newly constructed RC aggregate like `LStruct`/`LTuple`/`LCtor`/`LArrayLit`).
-fn pir_expr_only_borrows_var(e : LExpr, v : String) -> Bool {
+/// into a newly constructed RC aggregate like `LStruct`/`LTuple`/`LCtor`/`LArrayLit`,
+/// except a null-niche `Option::Some(inner)` operand of `==`/`!=` which borrows
+/// `inner` directly without allocating or retaining).
+fn pir_expr_only_borrows_var_in(
+  g : QbeGen,
+  e : LExpr,
+  v : String,
+  allow_niche_some : Bool,
+) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => true
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
-      pir_expr_only_borrows_var(x, v)
-    LBin(_, l, r, _) =>
-      pir_expr_only_borrows_var(l, v) && pir_expr_only_borrows_var(r, v)
+      pir_expr_only_borrows_var_in(g, x, v, false)
+    LBin(op, l, r, _) => {
+      let allow_s = op == "==" || op == "!="
+      pir_expr_only_borrows_var_in(g, l, v, allow_s) &&
+      pir_expr_only_borrows_var_in(g, r, v, allow_s)
+    }
     LIte(c, t, el, _) =>
-      pir_expr_only_borrows_var(c, v) &&
-      pir_expr_only_borrows_var(t, v) &&
-      pir_expr_only_borrows_var(el, v)
+      pir_expr_only_borrows_var_in(g, c, v, false) &&
+      pir_expr_only_borrows_var_in(g, t, v, false) &&
+      pir_expr_only_borrows_var_in(g, el, v, false)
     LPure(pname, args, _) => {
       if pname == "Pion.Option.unwrap_or" ||
         pname == "Pion.Res.unwrap_or" ||
@@ -1438,14 +1448,34 @@ fn pir_expr_only_borrows_var(e : LExpr, v : String) -> Bool {
       }
       let mut i = 0
       while i < args.length() {
-        if !pir_expr_only_borrows_var(args[i], v) {
+        if !pir_expr_only_borrows_var_in(g, args[i], v, false) {
           return false
         }
         i = i + 1
       }
       true
     }
-    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+    LCtor(ek, vn, es, cty) =>
+      if allow_niche_some &&
+        ek == "Option" &&
+        vn == "Some" &&
+        es.length() == 1 &&
+        (match cty {
+          TOption(inner) => qbe_is_niche_opt_inner(g, inner)
+          _ => false
+        }) {
+        pir_expr_only_borrows_var_in(g, es[0], v, false)
+      } else {
+        let mut i = 0
+        while i < es.length() {
+          if l_expr_mentions(es[i], v) {
+            return false
+          }
+          i = i + 1
+        }
+        true
+      }
+    LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
       let mut i = 0
       while i < es.length() {
         if l_expr_mentions(es[i], v) {
@@ -1459,6 +1489,39 @@ fn pir_expr_only_borrows_var(e : LExpr, v : String) -> Bool {
 }
 
 ///|
+fn pir_expr_only_borrows_var(g : QbeGen, e : LExpr, v : String) -> Bool {
+  pir_expr_only_borrows_var_in(g, e, v, false)
+}
+
+///|
+/// Returns true iff `blk` contains only pure non-mutating reads (no calls,
+/// assignments, or RC-retaining lets) and only borrows `tmp`.
+fn pir_block_only_borrows_pure(g : QbeGen, blk : LBlock, tmp : String) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, dt, ce) =>
+        if pir_needs_rc(g, dt) || !pir_expr_only_borrows_var(g, ce, tmp) {
+          return false
+        }
+      LSIf(c, tb, eb, _, rty) =>
+        if pir_needs_rc(g, rty) ||
+          !pir_expr_only_borrows_var(g, c, tmp) ||
+          !pir_block_only_borrows_pure(g, tb, tmp) ||
+          !pir_block_only_borrows_pure(g, eb, tmp) {
+          return false
+        }
+      _ => return false
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(te) => !pir_needs_rc(g, l_expr_ty(te)) && pir_expr_only_borrows_var(g, te, tmp)
+    None => true
+  }
+}
+
+///|
 fn pir_can_borrow_next_arr_get(
   g : QbeGen,
   ret_ty : Ty,
@@ -1467,16 +1530,19 @@ fn pir_can_borrow_next_arr_get(
   next_s : LStmt,
 ) -> Bool {
   match next_s {
-    LSIf(cond, tb, eb, _, _) =>
-      pir_expr_only_borrows_var(cond, tmp) &&
-      !pir_block_mentions_from(tb.stmts, 0, tb.tail, tmp) &&
-      !pir_block_mentions_from(eb.stmts, 0, eb.tail, tmp)
+    LSIf(cond, tb, eb, _, rty) =>
+      pir_expr_only_borrows_var(g, cond, tmp) &&
+      ((!pir_block_mentions_from(tb.stmts, 0, tb.tail, tmp) &&
+        !pir_block_mentions_from(eb.stmts, 0, eb.tail, tmp)) ||
+        (!pir_needs_rc(g, rty) &&
+          pir_block_only_borrows_pure(g, tb, tmp) &&
+          pir_block_only_borrows_pure(g, eb, tmp)))
     LSLet(_, dst_ty, ce) =>
-      !pir_needs_rc(g, dst_ty) && pir_expr_only_borrows_var(ce, tmp)
+      !pir_needs_rc(g, dst_ty) && pir_expr_only_borrows_var(g, ce, tmp)
     LSAssign(_, ce) =>
-      !pir_needs_rc(g, l_expr_ty(ce)) && pir_expr_only_borrows_var(ce, tmp)
+      !pir_needs_rc(g, l_expr_ty(ce)) && pir_expr_only_borrows_var(g, ce, tmp)
     LSReturn(ce) =>
-      !pir_needs_rc(g, ret_ty) && pir_expr_only_borrows_var(ce, tmp)
+      !pir_needs_rc(g, ret_ty) && pir_expr_only_borrows_var(g, ce, tmp)
     LSCall(_, _, CBuiltin(b2), args2, _, _, _) => {
       if args2.length() == 0 {
         return false
@@ -1504,7 +1570,7 @@ fn pir_can_borrow_next_arr_get(
         let mut ai = 0
         while ai < args2.length() {
           match args2[ai] {
-            AVal(ae) => if !pir_expr_only_borrows_var(ae, tmp) { return false }
+            AVal(ae) => if !pir_expr_only_borrows_var(g, ae, tmp) { return false }
             AMut(ae) => if l_expr_mentions(ae, tmp) { return false }
           }
           ai = ai + 1
