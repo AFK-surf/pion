@@ -450,9 +450,14 @@ for BAD_RT in pion_enter_mt pion_mt_flag; do
 done
 
 # Consistency check: every global defined pion_*/__pion_* symbol in actual $RT_LIB must be rejected
-python3 - "$PIONC" "$RT_LIB" "$TMP_DIR/t5_entry/app.pion" "$TMP_DIR/t6_init/rt_chk" <<'PY'
+# by CLI validation (verified against a valid positive control using the exact same --emit-staticlib command).
+python3 - "$PIONC" "$RT_LIB" "$TMP_DIR/t5_entry/app.pion" "$TMP_DIR/t6_init/rt_chk.a" "$TMP_DIR/t6_init/cas_rtchk" <<'PY'
 import os, subprocess, sys
-pionc, rt_lib, src, out_p = sys.argv[1:5]
+pionc, rt_lib, src, out_a, cas_dir = sys.argv[1:6]
+env = dict(os.environ, PION_CACHE_DIR=cas_dir)
+ctrl = subprocess.run([pionc, "build", "--no-main", "--init-symbol", "valid_rt_ctrl_init", "--emit-staticlib", out_a, src],
+                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+assert ctrl.returncode == 0, f"positive control failed: {ctrl.stderr}"
 nm_out = subprocess.check_output(["nm", "-g", rt_lib], text=True, stderr=subprocess.DEVNULL)
 syms = set()
 for ln in nm_out.splitlines():
@@ -465,13 +470,17 @@ for ln in nm_out.splitlines():
             syms.add(sym)
 assert len(syms) >= 100, f"expected >=100 runtime symbols from {rt_lib}, got {len(syms)}"
 leaked = []
+bad_diag = []
 for sym in sorted(syms):
-    r = subprocess.run([pionc, "build", "--no-main", "--init-symbol", sym, src, "-o", out_p],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    r = subprocess.run([pionc, "build", "--no-main", "--init-symbol", sym, "--emit-staticlib", out_a, src],
+                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if r.returncode == 0:
         leaked.append(sym)
+    elif sym not in r.stderr or ("reserved Pion runtime symbol" not in r.stderr and "reserved compiler-internal prefix" not in r.stderr):
+        bad_diag.append((sym, r.stderr.strip()))
 assert not leaked, f"runtime symbols accepted by --init-symbol: {leaked}"
-print(f"#6 --init-symbol runtime symbol consistency ok ({len(syms)}/{len(syms)} rejected)")
+assert not bad_diag, f"unexpected rejection diagnostic (must reject at CLI validation): {bad_diag[:5]}"
+print(f"#6 --init-symbol runtime symbol consistency ok ({len(syms)}/{len(syms)} rejected + control ok)")
 PY
 
 for BAD_WASM in memory __heap_base __indirect_function_table; do
