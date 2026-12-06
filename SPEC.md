@@ -516,6 +516,14 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `simd_scale_f32(dst : Array[Float], d_off : Int, x : Array[Float], x_off : Int, scale : Float, len : Int) -> Unit` (`pion_simd_f32(op=4, ...)`)
 - `simd_mul_dot_f32(dst : Array[Float], d_off : Int, a : Array[Float], a_off : Int, b : Array[Float], b_off : Int, len : Int) -> Float` (`pion_simd_f32(op=5, ...)`; fused `v = dst[i]*a[i]; dst[i] = v; sum += v*b[i]`)
 - `simd_axpy_dot_f32(dst : Array[Float], d_off : Int, a : Array[Float], a_off : Int, alpha : Float, b : Array[Float], b_off : Int, len : Int) -> Float` (`pion_simd_f32(op=6, ...)`; fused `v = dst[i]+alpha*a[i]; dst[i] = v; sum += v*b[i]`)
+
+**RGBA8 Batch Rasterization Primitives (W1-B; on-demand zero-`libpionrt.a`-bloat dual-backend lowering: file-local scalar QBE SSA on Native, fixed-width `+simd128` `v128` on Wasm32; packed `rgba : UInt = R | (G << 8) | (B << 16) | (A << 24)`):**
+- `simd_fill_rgba8(dst : FixedArray[Byte], d_off : Int, n : Int, rgba : UInt) -> Unit`
+- `simd_over_solid_rgba8(dst : FixedArray[Byte], d_off : Int, n : Int, rgba : UInt) -> Unit`
+- `simd_over_rgba8(dst : FixedArray[Byte], d_off : Int, src : FixedArray[Byte], s_off : Int, n : Int) -> Unit`
+- `simd_over_solid_mask_rgba8(dst : FixedArray[Byte], d_off : Int, mask : FixedArray[Byte], m_off : Int, n : Int, rgba : UInt) -> Unit`
+- `simd_over_mask_rgba8(dst : FixedArray[Byte], d_off : Int, src : FixedArray[Byte], s_off : Int, mask : FixedArray[Byte], m_off : Int, n : Int) -> Unit`
+- Exact channel arithmetic (`D(v) = (((v mod 65536) + 255) mod 65536) >> 8`): unmasked `(s + D(d * (255 - a))) mod 256`; masked `k = 255 - D(a * m)`, `D(d * k + s * m)` (including `m == 255`). All bounds, overflow-free `n <= (len - off) / stride`, `src`/`dst` partial-overlap, and `mask`/`dst` any-overlap checks execute via `pion_panic_oob` before any write (`dst` unmodified on panic); exact `src`/`dst` same-interval in-place and `src`/`mask` read-only overlap are permitted.
 - Inline zero-runtime-byte readers: `b.read_i8(off : Int) -> Int8` (bounds-checked `loadsb`) and `b.read_f32_le(off : Int) -> Float` (overflow-safe `len >= 4 && off <=u len - 4` bounds-checked little-endian IEEE-754 `loads`)
 - `void*   pion_bytes_to_str(void *b);` (`b.to_string() -> String`)
 
