@@ -44,10 +44,20 @@ mkdir -p "$PION_CACHE_DIR"
 PION_KEEP_NATIVE_SSA=1 "$PIONC" build -o "$TMP_DIR/app_cold" "$P/app"
 "$TMP_DIR/app_cold" > "$TMP_DIR/pir.txt"
 check_out "native pir" "$TMP_DIR/pir.txt"
+# Same executable. On Darwin `ld` gives every link a new LC_UUID and a CAS hit
+# re-signs the binary, so there the check is the program output instead.
+same_bin() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    "$TMP_DIR/$2" > "$TMP_DIR/$2.txt"
+    cmp -s "$TMP_DIR/pir.txt" "$TMP_DIR/$2.txt"
+  else
+    cmp -s "$TMP_DIR/$1" "$TMP_DIR/$2"
+  fi
+}
 "$PIONC" build -o "$TMP_DIR/app_hot" "$P/app"
-cmp "$TMP_DIR/app_cold" "$TMP_DIR/app_hot" || { echo "FAIL: p_pub_use cold/hot CAS binaries differ" >&2; exit 1; }
+same_bin app_cold app_hot || { echo "FAIL: p_pub_use cold/hot CAS binaries differ" >&2; exit 1; }
 PION_STRICT_STUB=1 "$PIONC" build -o "$TMP_DIR/app_stub" "$P/app"
-cmp "$TMP_DIR/app_cold" "$TMP_DIR/app_stub" || { echo "FAIL: p_pub_use strict-stub binary differs" >&2; exit 1; }
+same_bin app_cold app_stub || { echo "FAIL: p_pub_use strict-stub binary differs" >&2; exit 1; }
 STRICT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$P/app")"
 printf '%s' "$STRICT" | grep -q '"ok":true' || { echo "FAIL: p_pub_use strict-stub check: $STRICT" >&2; exit 1; }
 echo "p_pub_use cold/hot/strict-stub ok"
