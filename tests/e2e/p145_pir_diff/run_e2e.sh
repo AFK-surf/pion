@@ -1792,6 +1792,15 @@ pub fn main(world : World) -> Int {
 }
 PION
 
+cat > "$TMP_DIR/p33_expected.txt" <<'EOF'
+7:hi:lbl:hi_mut:13:42
+11|none|L:99
+22|ab_m|R:ab_r
+11|ab_m|B:6:ab_b
+0|25|5|go_id|10,0|975,125|75,25|go_2,go_1|3,2|-1,fb|14,24|0,9
+15|325|35|go_id|13,3|975,125|75,25|go_2,go_1|3,2|10,go_o|56,54|3,9
+EOF
+
 for MODE in dev release; do
   FLAG=""
   if [ "$MODE" = "release" ]; then
@@ -1815,7 +1824,13 @@ for MODE in dev release; do
         exit 1
       fi
     fi
-    "$BIN" | tr -d '\r' > "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"
+    "$BIN" > "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt" > "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-3 ($MODE PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
   done
   if ! cmp -s "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt"; then
     diff -u "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt" >&2 || true
@@ -1833,7 +1848,13 @@ if command -v node >/dev/null 2>&1; then
     WASM="$TMP_DIR/p33_wasm_${PIR}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p33_wasm_${PIR}" PION_PIR="$PIR" \
       "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p33_ws/pkg_b"
-    node "$WASM_RT" "$WASM" | tr -d '\r' > "$TMP_DIR/p33_out_wasm_${PIR}.txt"
+    node "$WASM_RT" "$WASM" > "$TMP_DIR/p33_raw_wasm_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p33_raw_wasm_${PIR}.txt" > "$TMP_DIR/p33_out_wasm_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-3 Wasm32 (PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
   done
   if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_wasm_1.txt" || \
      ! cmp -s "$TMP_DIR/p33_out_wasm_0.txt" "$TMP_DIR/p33_out_wasm_1.txt"; then

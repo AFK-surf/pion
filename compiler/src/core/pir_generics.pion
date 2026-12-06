@@ -70,6 +70,41 @@ fn pir_lookup_struct_info_inst(
 }
 
 ///|
+/// Instantiates only the single target field `fname` of concrete
+/// `TStruct(name, targs)`, returning `(field_index, field_ty)` in O(1) extra
+/// allocations (avoiding O(W) full-struct substitution on `LSSetField` writes
+/// to wide generic structs).
+fn pir_lookup_struct_field_inst(
+  g : QbeGen,
+  name : String,
+  targs : Array[Ty],
+  fname : String,
+) -> Option[(Int, Ty)] {
+  match pir_lookup_struct_info(g, name) {
+    Some(si) => {
+      let fidx = l_field_index(si, fname)
+      if fidx < 0 || fidx >= si.field_tys.length() {
+        return None
+      }
+      if targs.length() == 0 {
+        return Some((fidx, si.field_tys[fidx]))
+      }
+      if si.decl.type_params.length() != targs.length() {
+        return None
+      }
+      let utargs = pir_unqual_targs(g, targs)
+      let subst = make_subst(si.decl.type_params, utargs)
+      let fty = subst_ty(si.field_tys[fidx], subst)
+      if qbe_ty_has_param(fty) {
+        return None
+      }
+      Some((fidx, fty))
+    }
+    None => None
+  }
+}
+
+///|
 /// Instantiates enum variant field types for concrete `TEnum(ename, eargs)`.
 /// Fast-paths `eargs.length() == 0` with zero allocation.
 fn pir_lookup_enum_variant_inst(
@@ -174,7 +209,8 @@ fn pir_enum_ty_ok(
 ///|
 /// Resolves a direct or generic `CItem(key, targs, dicts)` callee.
 /// When `emit_mono == false` (pre-check phase in `pir_stmt_ok`), this function
-/// is strictly pure and never enqueues monomorphizations into `g.mono_queue`.
+/// never enqueues monomorphizations into `g.mono_queue` (note: `qbe_call_needs_mono`
+/// may still lazily populate read-only analysis caches on `QbeGen`).
 fn pir_resolve_citem(
   g : QbeGen,
   lg : LG,
