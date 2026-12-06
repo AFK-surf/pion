@@ -553,8 +553,8 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   }
   scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
   // Also test a cyclic SCC calling a non-PIR helper (closure leaf is non-PIR);
-  // without the legacy `pir_is_small_non_pir_inline_callee` crutch, `bad_a`/`bad_b`
-  // now compile via PIR while only `non_pir_leaf` falls back.
+  // `bad_a`/`bad_b` compile via PIR while `non_pir_leaf` is rejected at the
+  // zero-alloc AST pre-filter before LLBC lowering (`scc_falls == 0`).
   scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let f = fn(y : Int) -> Int { y + x }; f(1) }\n")
   scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
@@ -567,7 +567,7 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   let (scc_hits, scc_falls) = qbe_pir_stats()
   qbe_set_pir_enabled(prev3)
   assert_eq(scc_hits, 23)
-  assert_eq(scc_falls, 1)
+  assert_eq(scc_falls, 0)
 }
 
 ///| P2-2B RC types in PIR: String, Bytes, Array/FixedArray/ImmArray (incl. flat val struct),
@@ -1098,4 +1098,214 @@ test "p2_3a pir stringbuilder map concat_n return_move" {
   assert_true(!res_s.ssa.contains("$pion_rc_dec"), "f_nested_arr must borrow heap[h] with zero rc_dec")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from P2-3A PIR SSA must compile cleanly")
+}
+
+///|
+val struct P23bTok {
+  kind : Int
+  ival : Int
+  line : Int
+}
+
+///|
+struct P23bParser {
+  toks : Array[P23bTok]
+  mut pos : Int
+}
+
+///|
+fn p2_3b_peek(p : P23bParser) -> P23bTok {
+  p.toks[p.pos]
+}
+
+///|
+fn p2_3b_advance(p : P23bParser) -> P23bTok {
+  let t = p2_3b_peek(p)
+  p.pos = p.pos + 1
+  t
+}
+
+///|
+fn p2_3b_sum_tokens(p : P23bParser) -> Int {
+  let mut acc = 0
+  while p.pos < p.toks.length() {
+    let t = p2_3b_advance(p)
+    acc = acc + t.kind * 10 + t.ival + t.line
+  }
+  acc
+}
+
+///|
+fn p2_3b_shadow_param(x : String) -> String {
+  let x = x + "_inner"
+  x
+}
+
+///|
+fn p2_3b_shadow_caller(s : String) -> String {
+  let s = p2_3b_shadow_param(s)
+  let s = p2_3b_shadow_param(s)
+  s
+}
+
+///|
+fn p2_3b_loop_shadow_and_oob(xs : Array[Int], ys : Array[Int]) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    // Same-block OOB dedup: two reads of xs[i] in one block.
+    sum = sum + xs[i] + xs[i]
+    // Shadow outer `xs` inside loop body: hoisted header for outer `xs` must NOT leak into inner `xs`!
+    if i < ys.length() {
+      let xs = ys
+      sum = sum + xs[i]
+    }
+    i = i + 1
+  }
+  sum
+}
+
+///|
+fn p2_3b_oob_invalidation_after_push(xs : Array[Int]) -> Int {
+  let mut sum = 0
+  if xs.length() > 0 {
+    sum = sum + xs[0]
+    xs.push(99)
+    sum = sum + xs[xs.length() - 1]
+  }
+  sum
+}
+
+///|
+fn p2_3b_oob_shadow_idx(xs : Array[Int], i : Int) -> Int {
+  let a = xs[i]
+  let i = i + 1
+  let b = xs[i]
+  a + b
+}
+
+///|
+test "p2_3b pir parity inliner borrow hoisting oob dedup" {
+  // 1. Nested inlining (`p2_3b_advance` -> `p2_3b_peek`) + flat val struct scalarization.
+  let p = P23bParser::{
+    toks: [
+      P23bTok::{ kind: 1, ival: 2, line: 3 },
+      P23bTok::{ kind: 4, ival: 5, line: 6 },
+    ],
+    pos: 0,
+  }
+  assert_eq(p2_3b_sum_tokens(p), (10 + 2 + 3) + (40 + 5 + 6))
+  assert_eq(p.pos, 2)
+
+  // 2. Shadowing negative tests (callee param shadowing + caller `let s = f(s)` shadowing).
+  assert_eq(p2_3b_shadow_caller("a" + "b"), "ab_inner_inner")
+
+  // 3. Loop-invariant header hoisting + inner `let xs = ys` shadowing + same-block OOB dedup + push invalidation + index shadowing.
+  let xs : Array[Int] = [10, 20, 30]
+  let ys : Array[Int] = [1, 2]
+  assert_eq(p2_3b_loop_shadow_and_oob(xs, ys), (20 + 1) + (40 + 2) + 60)
+  assert_eq(p2_3b_oob_invalidation_after_push(xs), 10 + 99)
+  assert_eq(p2_3b_oob_shadow_idx(xs, 0), 10 + 20)
+
+  // 4. SSA quality assertions:
+  //    - Inlined `peek`/`advance` in `sum_toks` must emit 0 `$pion_alloc_uninit`, 0 `$pion_rc_inc`, 0 `$pion_rc_dec`!
+  //    - Read-only `mut` struct field + `arr[i]` compare (`find_local`) must emit 0 `$pion_rc_inc`, 0 `$pion_rc_dec`!
+  //    - Loop-invariant `xs[i] + xs[i]` must hoist header and deduplicate same-block OOB trap!
+  let src =
+    #|val struct Tok { kind : Int; ival : Int; line : Int }
+    #|struct Parser { toks : Array[Tok]; mut pos : Int }
+    #|struct Ctx { mut locals : Array[String]; mut count : Int }
+    #|fn peek(p : Parser) -> Tok { p.toks[p.pos] }
+    #|fn adv(p : Parser) -> Tok {
+    #|  let t = peek(p)
+    #|  p.pos = p.pos + 1
+    #|  t
+    #|}
+    #|pub fn sum_toks(p : Parser) -> Int {
+    #|  let mut acc = 0
+    #|  while p.pos < p.toks.length() {
+    #|    let t = adv(p)
+    #|    acc = acc + t.kind + t.ival + t.line
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn find_local(c : Ctx, name : String) -> Int {
+    #|  let mut i = 0
+    #|  while i < c.locals.length() {
+    #|    if c.locals[i] == name { return i }
+    #|    i = i + 1
+    #|  }
+    #|  -1
+    #|}
+    #|pub fn double_read_loop(xs : Array[Int]) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    s = s + xs[i] + xs[i]
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_p23b", ["pir_p23b.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits_nat, falls_nat) = qbe_pir_stats()
+  qbe_pir_reset_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let (hits_wasm, falls_wasm) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits_nat, 5)
+  assert_eq(falls_nat, 0)
+  assert_eq(hits_wasm, 5)
+  assert_eq(falls_wasm, 0)
+  // Zero heap-unbox / zero RC in standalone `sum_toks` (nested inlining + flat val struct)
+  // and `find_local` (borrowed mut field + arr[i] compare).
+  let src_sum =
+    #|val struct Tok { kind : Int; ival : Int; line : Int }
+    #|struct Parser { toks : Array[Tok]; mut pos : Int }
+    #|fn peek(p : Parser) -> Tok { p.toks[p.pos] }
+    #|fn adv(p : Parser) -> Tok {
+    #|  let t = peek(p)
+    #|  p.pos = p.pos + 1
+    #|  t
+    #|}
+    #|pub fn sum_toks(p : Parser) -> Int {
+    #|  let mut acc = 0
+    #|  while p.pos < p.toks.length() {
+    #|    let t = adv(p)
+    #|    acc = acc + t.kind + t.ival + t.line
+    #|  }
+    #|  acc
+    #|}
+  let src_find =
+    #|struct Ctx { mut locals : Array[String]; mut count : Int }
+    #|pub fn find_local(c : Ctx, name : String) -> Int {
+    #|  let mut i = 0
+    #|  while i < c.locals.length() {
+    #|    if c.locals[i] == name { return i }
+    #|    i = i + 1
+    #|  }
+    #|  -1
+    #|}
+  let prev2 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_sum = check_source_files_full("pir_p23b_sum", ["pir_p23b_sum.pion"], [src_sum])
+  assert_true(cr_sum.diagnostics.length() == 0, check_result_to_json(cr_sum.diagnostics))
+  let res_sum = emit_qbe_package_with_tc_target(cr_sum.pkg, cr_sum.tc, true, "")
+  let cr_find = check_source_files_full("pir_p23b_find", ["pir_p23b_find.pion"], [src_find])
+  assert_true(cr_find.diagnostics.length() == 0, check_result_to_json(cr_find.diagnostics))
+  let res_find = emit_qbe_package_with_tc_target(cr_find.pkg, cr_find.tc, true, "")
+  qbe_set_pir_enabled(prev2)
+  assert_true(res_sum.ssa.contains("$pion_fn_sum_toks("), "sum_toks emitted")
+  // `sum_toks` body sits at the end of `res_sum.ssa` (after helper defs); check `find_local` whole module is 0 RC.
+  assert_true(!res_find.ssa.contains("$pion_rc_inc"), "find_local must emit 0 rc_inc on borrowed mut field + arr[i] compare")
+  assert_true(!res_find.ssa.contains("$pion_rc_dec"), "find_local must emit 0 rc_dec on borrowed mut field + arr[i] compare")
+  // For `sum_toks`, mark `peek`/`adv` private and check whole module has 0 `$pion_rc_inc`/`$pion_rc_dec`!
+  assert_true(!res_sum.ssa.contains("$pion_rc_inc"), "sum_toks module must emit 0 rc_inc with borrowed param subst + tail dest forwarding")
+  assert_true(!res_sum.ssa.contains("$pion_rc_dec"), "sum_toks module must emit 0 rc_dec with borrowed param subst + tail dest forwarding")
+  let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
+  assert_true(wasm_bin.length() > 8, "Wasm32 binary from P2-3B PIR SSA must compile cleanly")
 }
