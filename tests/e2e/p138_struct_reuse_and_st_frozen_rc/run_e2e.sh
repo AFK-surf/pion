@@ -421,8 +421,10 @@ echo "p138_struct_reuse_and_st_frozen_rc -> dev=$DEV_OUT release=$REL_OUT"
 [ "$DEV_OUT" = "p138_ok:247" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
-# 1b. Verify PION_J2_DISABLE=struct_reuse CLI toggle disables @su_reuse_ and matches output.
-PION_PIR=0 PION_J2_DISABLE=struct_reuse "$PIONC" build --release --emit-ssa "$TMP_DIR/p138_noreuse.ssa" -o "$TMP_DIR/p138_noreuse" "$TMP_DIR/p138.pion"
+# 1b. Verify PION_J2_DISABLE=struct_reuse CLI toggle on default PIR matches output,
+#     and disables legacy @su_reuse_ on PION_PIR=0 SSA.
+PION_J2_DISABLE=struct_reuse "$PIONC" build --release -o "$TMP_DIR/p138_noreuse" "$TMP_DIR/p138.pion"
+PION_PIR=0 PION_J2_DISABLE=struct_reuse "$PIONC" build --release --emit-ssa "$TMP_DIR/p138_noreuse.ssa" "$TMP_DIR/p138.pion"
 if grep -q "@su_reuse_" "$TMP_DIR/p138_noreuse.ssa"; then
   echo "FAIL: PION_J2_DISABLE=struct_reuse still emitted @su_reuse_" >&2
   exit 1

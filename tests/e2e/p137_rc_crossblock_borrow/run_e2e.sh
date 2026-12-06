@@ -480,8 +480,8 @@ case "$DEV_OUT" in
 esac
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
-# 1b. Verify PION_J2_DISABLE=xblock_rc CLI toggle builds and matches output.
-PION_PIR=0 PION_J2_DISABLE=xblock_rc "$PIONC" build --release -o "$TMP_DIR/p137_noxblk" "$TMP_DIR/p137.pion"
+# 1b. Verify PION_J2_DISABLE=xblock_rc CLI toggle on default PIR matches default output.
+PION_J2_DISABLE=xblock_rc "$PIONC" build --release -o "$TMP_DIR/p137_noxblk" "$TMP_DIR/p137.pion"
 NOXBLK_OUT="$("$TMP_DIR/p137_noxblk")"
 [ "$NOXBLK_OUT" = "$REL_OUT" ] || { echo "FAIL: PION_J2_DISABLE=xblock_rc output mismatch ($NOXBLK_OUT vs $REL_OUT)" >&2; exit 1; }
 

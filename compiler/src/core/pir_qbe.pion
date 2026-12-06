@@ -3878,6 +3878,10 @@ fn pir_emit_enum_ctor_moving(
 
 ///|
 fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> QbeVal {
+  match pir_try_emit_const_array_lit(pe, elems, ty) {
+    Some(qv) => return qv
+    None => ()
+  }
   let g = pe.g
   let elem_ty = match ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
@@ -6879,77 +6883,79 @@ fn pir_emit_stmts_seq(
                   _ => ()
                 }
               }
-              if !did_flat_peep && i + 1 < limit {
-                let next_ok = (match stmts[i + 1] {
-                    LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
-                      pir_expr_only_field_reads(ce, tmp)
-                    _ => false
-                  }) &&
-                  !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache)
-                if next_ok {
-                  let e0 = match args[0] {
-                    AVal(x) | AMut(x) => x
-                  }
-                  let e1 = match args[1] {
-                    AVal(x) | AMut(x) => x
-                  }
-                  let arr_temps : Array[(String, Ty)] = []
-                  let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
-                  let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-                  let ep = if g.target_wasm {
-                    qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
-                  } else {
-                    let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
-                    qbe_emit_arr_elem_addr(g, dp, il, stride)
-                  }
-                  let is_next_ret = match stmts[i + 1] {
-                    LSReturn(_) => true
-                    _ => false
-                  }
-                  if is_next_ret && arr_temps.length() > 0 && pe.rc_scopes.length() > 0 {
-                    let mut ti = 0
-                    while ti < arr_temps.length() {
-                      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-                        name: "__ftmp",
-                        ty: arr_temps[ti].1,
-                        is_slot: false,
-                        reg_or_slot: arr_temps[ti].0,
-                      })
-                      ti = ti + 1
+              if !did_flat_peep {
+                if i + 1 < limit {
+                  let next_ok = (match stmts[i + 1] {
+                      LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
+                        pir_expr_only_field_reads(ce, tmp)
+                      _ => false
+                    }) &&
+                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache)
+                  if next_ok {
+                    let e0 = match args[0] {
+                      AVal(x) | AMut(x) => x
                     }
-                  }
-                  pe.flat_elem_ptrs.set(tmp, ep)
-                  pir_emit_stmt(pe, stmts[i + 1])
-                  pe.flat_elem_ptrs.remove(tmp)
-                  if !is_next_ret && !g.block_term {
-                    pir_drop_temps(pe, arr_temps)
-                  }
-                  did_flat_peep = true
-                  i = i + 2
-                }
-              } else if limit == stmts.length() {
-                match tail {
-                  Some(te) =>
-                    if pir_expr_only_field_reads(te, tmp) {
-                      let e0 = match args[0] {
-                        AVal(x) | AMut(x) => x
-                      }
-                      let e1 = match args[1] {
-                        AVal(x) | AMut(x) => x
-                      }
-                      let arr_temps : Array[(String, Ty)] = []
-                      let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
-                      let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-                      let ep = if g.target_wasm {
-                        qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
-                      } else {
-                        let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
-                        qbe_emit_arr_elem_addr(g, dp, il, stride)
-                      }
-                      pe.flat_elem_ptrs.set(tmp, ep)
-                      return Some((tmp, arr_temps))
+                    let e1 = match args[1] {
+                      AVal(x) | AMut(x) => x
                     }
-                  None => ()
+                    let arr_temps : Array[(String, Ty)] = []
+                    let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
+                    let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
+                    let ep = if g.target_wasm {
+                      qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
+                    } else {
+                      let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
+                      qbe_emit_arr_elem_addr(g, dp, il, stride)
+                    }
+                    let is_next_ret = match stmts[i + 1] {
+                      LSReturn(_) => true
+                      _ => false
+                    }
+                    if is_next_ret && arr_temps.length() > 0 && pe.rc_scopes.length() > 0 {
+                      let mut ti = 0
+                      while ti < arr_temps.length() {
+                        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
+                          name: "__ftmp",
+                          ty: arr_temps[ti].1,
+                          is_slot: false,
+                          reg_or_slot: arr_temps[ti].0,
+                        })
+                        ti = ti + 1
+                      }
+                    }
+                    pe.flat_elem_ptrs.set(tmp, ep)
+                    pir_emit_stmt(pe, stmts[i + 1])
+                    pe.flat_elem_ptrs.remove(tmp)
+                    if !is_next_ret && !g.block_term {
+                      pir_drop_temps(pe, arr_temps)
+                    }
+                    did_flat_peep = true
+                    i = i + 2
+                  }
+                } else if limit == stmts.length() {
+                  match tail {
+                    Some(te) =>
+                      if pir_expr_only_field_reads(te, tmp) {
+                        let e0 = match args[0] {
+                          AVal(x) | AMut(x) => x
+                        }
+                        let e1 = match args[1] {
+                          AVal(x) | AMut(x) => x
+                        }
+                        let arr_temps : Array[(String, Ty)] = []
+                        let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
+                        let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
+                        let ep = if g.target_wasm {
+                          qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
+                        } else {
+                          let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
+                          qbe_emit_arr_elem_addr(g, dp, il, stride)
+                        }
+                        pe.flat_elem_ptrs.set(tmp, ep)
+                        return Some((tmp, arr_temps))
+                      }
+                    None => ()
+                  }
                 }
               }
               // Multi-statement scalar replacement: if `tmp` is only ever field-projected
@@ -9621,6 +9627,11 @@ fn pir_emit_loop_stmt(
   let g = pe.g
   pir_clear_oob_cache(pe)
   let hoisted = pir_hoist_loop_arr_hdrs(pe, body)
+  if pir_try_emit_byte_scan_loop(pe, body) {
+    pir_unhoist_loop_arr_hdrs(pe, hoisted)
+    pir_clear_oob_cache(pe)
+    return
+  }
   if pir_try_emit_bottom_tested_while(pe, body, outer_stmts, outer_idx) {
     pir_unhoist_loop_arr_hdrs(pe, hoisted)
     pir_clear_oob_cache(pe)
