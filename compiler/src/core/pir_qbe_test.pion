@@ -785,6 +785,25 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
   // Loop + partial pattern match + break/continue RC cleanup.
   assert_true(pir_rc_partial_match_loop(10) > 0, "partial match loop positive")
 
+  // P1 regression: `for x in xs` reassigning `xs` (both shorter and longer arrays) must iterate snapshot.
+  let mut fxs = ["p" + "1", "p2"]
+  let mut facc = ""
+  for x in fxs {
+    fxs = [x + "r"]
+    facc = facc + x
+  }
+  assert_eq(facc, "p1p2")
+  assert_eq(fxs.length(), 1)
+  assert_eq(fxs[0], "p2r")
+  let mut fxs2 = ["a" + "0", "b0"]
+  let mut facc2 = ""
+  for x in fxs2 {
+    fxs2 = ["x", "y", "z"]
+    facc2 = facc2 + x
+  }
+  assert_eq(facc2, "a0b0")
+  assert_eq(fxs2.length(), 3)
+
   // Verify PIR actually compiles ALL RC functions cleanly (0 fallbacks) on Native AND Wasm32.
   let src =
     #|val struct BigV { a : Int64; b : Int64 }
@@ -818,6 +837,17 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
     #|  let o : Option[Int64] = if flag { Some(99L) } else { None }
     #|  if o.is_none() { o.unwrap_or(-7L) } else { o.unwrap_or(0L) }
     #|}
+    #|pub fn f_flat_push(xs : Array[BigV], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push(BigV::{ a: i.to_int64(), b: (i * 2).to_int64() })
+    #|    i = i + 1
+    #|  }
+    #|  if xs.length() > 0 {
+    #|    xs[0] = BigV::{ a: 7L, b: 8L }
+    #|  }
+    #|  xs.length()
+    #|}
   let prev = qbe_pir_is_enabled()
   qbe_set_pir_enabled(true)
   let cr = check_source_files_full("pir_p22b", ["pir_p22b.pion"], [src])
@@ -829,15 +859,37 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   let (hits_wasm, falls_wasm) = qbe_pir_stats()
   qbe_set_pir_enabled(prev)
-  assert_eq(hits_nat, 8)
+  assert_eq(hits_nat, 9)
   assert_eq(falls_nat, 0)
-  assert_eq(hits_wasm, 8)
+  assert_eq(hits_wasm, 9)
   assert_eq(falls_wasm, 0)
   // Verify boxed Option[Int64] None uses canonical `$pion_none_hdr` ABI.
   assert_true(res_nat.ssa.contains("$pion_none_hdr"), "boxed Option[Int64] None must use $pion_none_hdr")
-  // Verify zero-`flat_unbox` peephole eliminated `$pion_alloc_uninit` in `f_arr`.
+  // Verify zero-`flat_unbox` peephole eliminated `$pion_alloc_uninit` in `f_arr`,
+  // and `f_flat_push` emits zero temporary struct boxes for `xs.push(BigV::{...})` / `xs[0] = BigV::{...}` (SPEC §4.1 #4).
   assert_true(res_nat.ssa.contains("$pion_fn_f_arr("), "f_arr emitted")
   assert_true(!res_nat.ssa.contains("alloc:flat_unbox"), "f_arr must not materialize flat val struct")
+  let src_push =
+    #|val struct BigV { a : Int64; b : Int64 }
+    #|pub fn f_flat_push(xs : Array[BigV], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push(BigV::{ a: i.to_int64(), b: (i * 2).to_int64() })
+    #|    i = i + 1
+    #|  }
+    #|  if xs.length() > 0 {
+    #|    xs[0] = BigV::{ a: 7L, b: 8L }
+    #|  }
+    #|  xs.length()
+    #|}
+  let prev_p = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_push = check_source_files_full("pir_p22b_fp", ["pir_p22b_fp.pion"], [src_push])
+  assert_true(cr_push.diagnostics.length() == 0, check_result_to_json(cr_push.diagnostics))
+  let res_push = emit_qbe_package_with_tc_target(cr_push.pkg, cr_push.tc, true, "")
+  qbe_set_pir_enabled(prev_p)
+  assert_true(res_push.ssa.contains("$pion_fn_f_flat_push("), "f_flat_push emitted")
+  assert_true(!res_push.ssa.contains("$pion_alloc_uninit"), "f_flat_push must not heap-box BigV literal")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from RC PIR SSA must compile cleanly")
 }

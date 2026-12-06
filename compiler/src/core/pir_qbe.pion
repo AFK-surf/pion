@@ -238,7 +238,6 @@ fn pir_is_supported_pure_builtin(name : String, nargs : Int) -> Bool {
       name == "Pion.Option.is_none" ||
       name == "Pion.Res.is_ok" ||
       name == "Pion.Res.is_err" ||
-      name == "Pion.String.is_empty" ||
       name == "Pion.Bytes.new" ||
       name == "Pion.Bytes.copy" ||
       name == "Pion.Array.with_capacity" ||
@@ -2940,8 +2939,7 @@ fn pir_emit_pure_builtin(
     pir_drop_temps(pe, temps)
     return qval(r, TBytes)
   }
-  if name == "Pion.String.is_empty" ||
-    name == "Pion.Array.is_empty" ||
+  if name == "Pion.Array.is_empty" ||
     name == "Pion.ImmArray.is_empty" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
@@ -4662,6 +4660,88 @@ fn pir_emit_pat_test(
 }
 
 ///|
+fn pir_emit_flat_struct_fields_eval(
+  pe : PirEmit,
+  fields : Array[LExpr],
+  ftys : Array[Ty],
+  adopt_arr : String,
+  temps : Array[(String, Ty)],
+) -> Array[String] {
+  let g = pe.g
+  let fregs : Array[String] = []
+  let mut fi = 0
+  while fi < fields.length() {
+    let fty = ftys[fi]
+    let fr = if pir_needs_rc(g, fty) {
+      let fv = pir_emit_expr_owned(pe, fields[fi])
+      let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty))
+      if adopt_arr != "" {
+        qbe_emit_adopt_if_frozen(g, adopt_arr, r, fty, false)
+      }
+      r
+    } else {
+      let fv = pir_emit_expr_borrowed(pe, fields[fi], temps)
+      qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty))
+    }
+    fregs.push(fr)
+    fi = fi + 1
+  }
+  fregs
+}
+
+///|
+fn pir_emit_flat_store_fields(
+  g : QbeGen,
+  dst_ep : String,
+  fregs : Array[String],
+  ftys : Array[Ty],
+  dec_old : Bool,
+) -> Unit {
+  let old_vals : Array[String] = []
+  let mut fi = 0
+  if dec_old {
+    while fi < ftys.length() {
+      if qbe_is_obj_ty(g, ftys[fi]) {
+        let dp = if fi == 0 {
+          dst_ep
+        } else {
+          let t = qbe_tmp(g)
+          qbe_emit(g, t + " =l add " + dst_ep + ", " + (fi * 8).to_string())
+          t
+        }
+        let ov = qbe_tmp(g)
+        qbe_emit(g, ov + " =l loadl " + dp)
+        old_vals.push(ov)
+      } else {
+        old_vals.push("")
+      }
+      fi = fi + 1
+    }
+  }
+  fi = 0
+  while fi < ftys.length() {
+    let dp = if fi == 0 {
+      dst_ep
+    } else {
+      let t = qbe_tmp(g)
+      qbe_emit(g, t + " =l add " + dst_ep + ", " + (fi * 8).to_string())
+      t
+    }
+    qbe_emit(g, "storel " + fregs[fi] + ", " + dp)
+    fi = fi + 1
+  }
+  if dec_old {
+    fi = 0
+    while fi < ftys.length() {
+      if old_vals[fi] != "" {
+        qbe_rc_dec(g, old_vals[fi], ftys[fi])
+      }
+      fi = fi + 1
+    }
+  }
+}
+
+///|
 fn pir_emit_oob_check(g : QbeGen, il : String, len_reg : String) -> Unit {
   let oob = qbe_tmp(g)
   let l_oob = qbe_lbl(g, "pir_oob")
@@ -4852,12 +4932,10 @@ fn pir_emit_fallible_builtin(
       _ => l_expr_ty(e2)
     }
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let vv = pir_emit_expr_borrowed(pe, e2, temps)
-    let vc = qbe_coerce_val(g, vv, elem)
-    let vl = qbe_as_l(g, qval(vc, elem))
     match qbe_flat_pod_struct_info(g, elem) {
       Some(sinfo) => {
         let stride = sinfo.field_names.length() * 8
+        let ftys = qbe_flat_struct_field_tys(g, sinfo, elem)
         let ep = if g.target_wasm {
           qbe_emit_wasm_arr_ep(g, av.reg, il, elem, stride)
         } else {
@@ -4870,9 +4948,27 @@ fn pir_emit_fallible_builtin(
           qbe_emit(g, dp + " =l loadl " + dpp)
           qbe_emit_arr_elem_addr(g, dp, il, stride)
         }
-        qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, true, av.reg)
+        match e2 {
+          LStruct(_, fields, _) =>
+            if fields.length() == ftys.length() {
+              let fregs = pir_emit_flat_struct_fields_eval(pe, fields, ftys, av.reg, temps)
+              pir_emit_flat_store_fields(g, ep, fregs, ftys, true)
+            } else {
+              let vv = pir_emit_expr_borrowed(pe, e2, temps)
+              let vl = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
+              qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, true, av.reg)
+            }
+          _ => {
+            let vv = pir_emit_expr_borrowed(pe, e2, temps)
+            let vl = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
+            qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, true, av.reg)
+          }
+        }
       }
-      None =>
+      None => {
+        let vv = pir_emit_expr_borrowed(pe, e2, temps)
+        let vc = qbe_coerce_val(g, vv, elem)
+        let vl = qbe_as_l(g, qval(vc, elem))
         if pir_needs_rc(g, elem) {
           qbe_emit_adopt_if_frozen(g, av.reg, vl, elem, true)
           qbe_emit(g, "call $pion_arr_set(l " + av.reg + ", l " + il + ", l " + vl + ")")
@@ -4891,6 +4987,7 @@ fn pir_emit_fallible_builtin(
           }
           qbe_store_arr_elem(g, vc, ep, elem)
         }
+      }
     }
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
@@ -4908,8 +5005,23 @@ fn pir_emit_fallible_builtin(
     match qbe_flat_pod_struct_info(g, elem) {
       Some(sinfo) => {
         let stride = sinfo.field_names.length() * 8
-        let vv = pir_emit_expr_borrowed(pe, e1, temps)
-        let vl = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
+        let ftys = qbe_flat_struct_field_tys(g, sinfo, elem)
+        let direct_fields : Option[Array[String]] = match e1 {
+          LStruct(_, fields, _) =>
+            if fields.length() == ftys.length() {
+              Some(pir_emit_flat_struct_fields_eval(pe, fields, ftys, av.reg, temps))
+            } else {
+              None
+            }
+          _ => None
+        }
+        let vl = match direct_fields {
+          Some(_) => ""
+          None => {
+            let vv = pir_emit_expr_borrowed(pe, e1, temps)
+            qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
+          }
+        }
         let alen = qbe_tmp(g)
         let cap_p = qbe_tmp(g)
         let acap = qbe_tmp(g)
@@ -4928,7 +5040,10 @@ fn pir_emit_fallible_builtin(
         qbe_emit(g, dpp + " =l add " + av.reg + ", 24")
         qbe_emit(g, dp + " =l loadl " + dpp)
         let ep = qbe_emit_arr_elem_addr(g, dp, alen, stride)
-        qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, false, av.reg)
+        match direct_fields {
+          Some(fregs) => pir_emit_flat_store_fields(g, ep, fregs, ftys, false)
+          None => qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, false, av.reg)
+        }
         let nlen = qbe_tmp(g)
         qbe_emit(g, nlen + " =l add " + alen + ", 1")
         qbe_emit(g, "storel " + nlen + ", " + av.reg)
@@ -4936,7 +5051,10 @@ fn pir_emit_fallible_builtin(
         qbe_emit_lbl(g, l_slow)
         let ep_s = qbe_tmp(g)
         qbe_emit(g, ep_s + " =l call $pion_arr_push_flat_grow(l " + av.reg + ")")
-        qbe_emit_flat_copy_slots_rc(g, ep_s, vl, sinfo, elem, true, false, av.reg)
+        match direct_fields {
+          Some(fregs) => pir_emit_flat_store_fields(g, ep_s, fregs, ftys, false)
+          None => qbe_emit_flat_copy_slots_rc(g, ep_s, vl, sinfo, elem, true, false, av.reg)
+        }
         let nlen_s = qbe_tmp(g)
         qbe_emit(g, nlen_s + " =l add " + alen + ", 1")
         qbe_emit(g, "storel " + nlen_s + ", " + av.reg)
@@ -4948,7 +5066,7 @@ fn pir_emit_fallible_builtin(
         let vl = if is_rc_elem {
           let vv = pir_emit_expr_owned(pe, e1)
           let r = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
-          qbe_emit_adopt_if_frozen(g, av.reg, r, elem, true)
+          qbe_emit_adopt_if_frozen(g, av.reg, r, elem, false)
           r
         } else {
           let vv = pir_emit_expr_borrowed(pe, e1, temps)
@@ -5369,12 +5487,7 @@ fn pir_expr_only_field_reads(e : LExpr, v : String) -> Bool {
   match e {
     LVar(n, _) => n != v
     LLit(_, _, _) | LConstRef(_, _) => true
-    LField(LVar(n, _), _, _, _) =>
-      if n == v {
-        true
-      } else {
-        true
-      }
+    LField(LVar(_, _), _, _, _) => true
     LField(obj, _, _, _) => pir_expr_only_field_reads(obj, v)
     LUn(_, x, _) | LTupleGet(x, _, _) => pir_expr_only_field_reads(x, v)
     LBin(_, l, r, _) =>

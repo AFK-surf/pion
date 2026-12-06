@@ -616,6 +616,22 @@ fn rc_arr_containers(base : String) -> String {
   fa[2] + "|" + ia[0] + "|" + nlen.to_string() + "|" + ms + "|" + mxs[0] + "|" + al + "|" + mb.count.to_string()
 }
 
+fn rc_for_in_reassign(seed : String) -> String {
+  let mut xs = [seed + "1", seed + "2"]
+  let mut acc1 = ""
+  for x in xs {
+    xs = [x + "r"]
+    acc1 = acc1 + x
+  }
+  let mut ys = [seed + "a", seed + "b"]
+  let mut acc2 = ""
+  for y in ys {
+    ys = [seed + "x", seed + "y", seed + "z"]
+    acc2 = acc2 + y
+  }
+  acc1 + "," + xs[0] + "," + acc2 + "," + ys.length().to_string()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -669,6 +685,7 @@ pub fn main(world : World) -> Int {
   io_println(world, "rc_oe:" + rc_opt_enum_ops("v", 3) + ";" + rc_opt_enum_ops("v", 0))
   io_println(world, "rc_loop:" + rc_partial_match_loop(12).to_string())
   io_println(world, "rc_arr:" + rc_arr_containers("p"))
+  io_println(world, "rc_forin:" + rc_for_in_reassign("p"))
   0
 }
 PION
@@ -688,9 +705,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 40 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 41 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=40, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=41, got '$HITS'" >&2
         exit 1
       fi
     fi
