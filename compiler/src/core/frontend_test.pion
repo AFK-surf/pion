@@ -4092,6 +4092,89 @@ test "p35a: ResolvedInfo side tables" {
 }
 
 ///|
+test "p35a: call_arg_order preserves raw_idx when two args share a span" {
+  let src =
+    #|struct Box { n : Int }
+    #|#verify_opaque
+    #|fn take3(a : Int, b? : Int, c? : Int) -> Int {
+    #|  a
+    #|}
+    #|#verify_opaque
+    #|fn Box::take3(self : Box, a : Int, b? : Int, c? : Int) -> Int {
+    #|  self.n + a
+    #|}
+    #|#verify
+    #|fn caller(bx : Box, x : Int, y : Int) -> Int {
+    #|  0
+    #|}
+  let pr = parse_source("dup.pion", src)
+  debug_assert(pr.diagnostics.length() == 0, "parse dup.pion")
+  let fn_call_sp = span_new("dup.pion", 20, 3)
+  let fn_shared_sp = span_new("dup.pion", 20, 9)
+  let m_call_sp = span_new("dup.pion", 21, 3)
+  let m_shared_sp = span_new("dup.pion", 21, 12)
+  let fn_call = ECall(
+    EIdent("take3", fn_call_sp),
+    [
+      EIdent("x", fn_shared_sp),
+      ENamedArg("b", false, EIdent("y", fn_shared_sp), fn_shared_sp),
+    ],
+    fn_call_sp,
+  )
+  let m_call = EMethodCall(
+    EIdent("bx", span_new("dup.pion", 21, 1)),
+    "take3",
+    [
+      EIdent("x", m_shared_sp),
+      ENamedArg("b", false, EIdent("y", m_shared_sp), m_shared_sp),
+    ],
+    m_call_sp,
+  )
+  let new_decls : Array[Decl] = []
+  let mut i = 0
+  while i < pr.file.decls.length() {
+    match pr.file.decls[i] {
+      DFn(fd) if fd.name == "caller" =>
+        new_decls.push(
+          DFn(FnDecl::{
+            ..fd,
+            body: [
+              SLet("r1", false, TyMissing(fn_call_sp), fn_call, fn_call_sp),
+              SExpr(EBinary("+", EIdent("r1", m_call_sp), m_call, m_call_sp), m_call_sp),
+            ],
+          }),
+        )
+      d => new_decls.push(d)
+    }
+    i = i + 1
+  }
+  let sf = SourceFile::{
+    path: pr.file.path,
+    imports: pr.file.imports,
+    decls: new_decls,
+    stub_locs: pr.file.stub_locs,
+  }
+  let cr = check_package_full(Package::{ name: "p35_dup", files: [sf] })
+  debug_assert(cr.diagnostics.length() == 0, "check dup span: " + check_result_to_json(cr.diagnostics))
+  match tc_call_arg_order_get(cr.tc, fn_call_sp) {
+    Some(o) =>
+      debug_assert(
+        o.length() == 3 && o[0] == 0 && o[1] == 1 && o[2] == -1,
+        "fn shared-span call_arg_order must be [0, 1, -1]",
+      )
+    None => abort("missing fn call_arg_order")
+  }
+  match tc_call_arg_order_get(cr.tc, m_call_sp) {
+    Some(o) =>
+      debug_assert(
+        o.length() == 3 && o[0] == 0 && o[1] == 1 && o[2] == -1,
+        "method shared-span call_arg_order must be [0, 1, -1]",
+      )
+    None => abort("missing method call_arg_order")
+  }
+}
+
+///|
 test "p35a: [verify] enabled = true and #![verify]" {
   let toml = "[package]\nname = \"v\"\n\n[verify]\nenabled = true\n"
   match parse_pion_toml(toml) {
