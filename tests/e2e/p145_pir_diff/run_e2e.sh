@@ -3017,13 +3017,75 @@ fn check_p53a_eval_and_bce() -> String {
     (ha.item.n * 10 + hb.item.n).to_string()
 }
 
+fn check_for_range_closures() -> String {
+  // 1. Exact Invar nested-closure `for i in 0..<n` repro
+  let out1 : Array[() -> Int] = []
+  let build1 = fn() -> Unit {
+    for i in 0..<3 {
+      let run_a = fn(cb : () -> Unit) -> Unit { cb() }
+      run_a(fn() -> Unit {
+        out1.push(fn() -> Int { i })
+      })
+    }
+  }
+  build1()
+  let r1 = out1[0]().to_string() + "," + out1[1]().to_string() + "," + out1[2]().to_string()
+
+  // 2. Inclusive `0..=3` inside nested closure
+  let out2 : Array[() -> Int] = []
+  let build2 = fn() -> Unit {
+    for i in 0..=3 {
+      let run_b = fn(cb : () -> Unit) -> Unit { cb() }
+      run_b(fn() -> Unit {
+        out2.push(fn() -> Int { i })
+      })
+    }
+  }
+  build2()
+  let r2 = out2[0]().to_string() + "," + out2[1]().to_string() + "," + out2[2]().to_string() + "," + out2[3]().to_string()
+
+  // 3. `for i in 0..<4` with `continue` + per-iteration `let mut`
+  let out3 : Array[() -> Int] = []
+  let build3 = fn() -> Unit {
+    for i in 0..<4 {
+      if i == 1 {
+        continue
+      }
+      let mut x = i
+      out3.push(fn() -> Int {
+        x = x + 10
+        x
+      })
+    }
+  }
+  build3()
+  let r3 = out3[0]().to_string() + "," + out3[1]().to_string() + "," + out3[2]().to_string()
+
+  // 4. `for k, v in xs` inside closure + direct top-level `for i in 0..<3`
+  let out4 : Array[() -> String] = []
+  let xs = ["a", "b", "c"]
+  let build4 = fn() -> Unit {
+    for k, v in xs {
+      out4.push(fn() -> String { k.to_string() + ":" + v })
+    }
+  }
+  build4()
+  let out5 : Array[() -> Int] = []
+  for i in 0..<3 {
+    out5.push(fn() -> Int { i })
+  }
+  let r4 = out4[0]() + "," + out4[1]() + "," + out4[2]()
+  let r5 = out5[0]().to_string() + "," + out5[1]().to_string() + "," + out5[2]().to_string()
+  r1 + ";" + r2 + ";" + r3 + ";" + r4 + ";" + r5
+}
+
 pub fn main(w : World) -> Int {
-  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce())
+  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce() + "||" + check_for_range_closures())
   0
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72||0,1,2;0,1,2,3;10,12,13;0:a,1:b,2:c;0,1,2"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
