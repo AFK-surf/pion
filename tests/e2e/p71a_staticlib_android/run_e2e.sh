@@ -435,17 +435,44 @@ if "$PIONC" build --target wasm32 --wasm-plugin --init-symbol pion_plugin_alloc 
 fi
 grep -q "reserved Wasm32 export" "$TMP_DIR/t6_init/err_wplug"
 
-for BAD_PFX in pion_const_boot pion_eq_boot pion_freeze_boot; do
+for BAD_PFX in pion_const_boot pion_eq_boot pion_freeze_boot pion_consts_inited pion_init_consts_body; do
   if "$PIONC" build --no-main --init-symbol "$BAD_PFX" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_$BAD_PFX" 2>"$TMP_DIR/t6_init/err_$BAD_PFX"; then
     echo "FAIL: --init-symbol $BAD_PFX should fail" >&2; exit 1
   fi
   grep -q "reserved compiler-internal prefix" "$TMP_DIR/t6_init/err_$BAD_PFX"
 done
 
-if "$PIONC" build --no-main --init-symbol pion_enter_mt "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_rt" 2>"$TMP_DIR/t6_init/err_rt"; then
-  echo "FAIL: --init-symbol pion_enter_mt should fail" >&2; exit 1
-fi
-grep -q "reserved Pion runtime symbol" "$TMP_DIR/t6_init/err_rt"
+for BAD_RT in pion_enter_mt pion_mt_flag; do
+  if "$PIONC" build --no-main --init-symbol "$BAD_RT" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_rt_$BAD_RT" 2>"$TMP_DIR/t6_init/err_rt_$BAD_RT"; then
+    echo "FAIL: --init-symbol $BAD_RT should fail" >&2; exit 1
+  fi
+  grep -q "reserved Pion runtime symbol" "$TMP_DIR/t6_init/err_rt_$BAD_RT"
+done
+
+# Consistency check: every global defined pion_*/__pion_* symbol in actual $RT_LIB must be rejected
+python3 - "$PIONC" "$RT_LIB" "$TMP_DIR/t5_entry/app.pion" "$TMP_DIR/t6_init/rt_chk" <<'PY'
+import os, subprocess, sys
+pionc, rt_lib, src, out_p = sys.argv[1:5]
+nm_out = subprocess.check_output(["nm", "-g", rt_lib], text=True, stderr=subprocess.DEVNULL)
+syms = set()
+for ln in nm_out.splitlines():
+    parts = ln.split()
+    if len(parts) >= 3 and len(parts[1]) == 1 and parts[1].isupper() and parts[1] != "U":
+        sym = parts[2]
+        if sym.startswith("_pion_") or sym.startswith("___pion_"):
+            sym = sym[1:]
+        if sym.startswith("pion_") or sym.startswith("__pion_"):
+            syms.add(sym)
+assert len(syms) >= 100, f"expected >=100 runtime symbols from {rt_lib}, got {len(syms)}"
+leaked = []
+for sym in sorted(syms):
+    r = subprocess.run([pionc, "build", "--no-main", "--init-symbol", sym, src, "-o", out_p],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if r.returncode == 0:
+        leaked.append(sym)
+assert not leaked, f"runtime symbols accepted by --init-symbol: {leaked}"
+print(f"#6 --init-symbol runtime symbol consistency ok ({len(syms)}/{len(syms)} rejected)")
+PY
 
 for BAD_WASM in memory __heap_base __indirect_function_table; do
   if "$PIONC" build --target wasm32 --no-main --init-symbol "$BAD_WASM" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_$BAD_WASM.wasm" 2>"$TMP_DIR/t6_init/err_$BAD_WASM"; then
@@ -691,7 +718,26 @@ OUT_CDY="$("$TMP_DIR/t6_init/run_cdy" "$TMP_DIR/t6_init/libnc_cdy.$CDY_EXT")"
 echo "#6 --init-symbol cdylib -> $OUT_CDY"
 [ "$OUT_CDY" = "nc=12" ]
 
-# (f) Wasm32 --no-main --init-symbol exports custom init symbol cleanly and rejects extern/import collisions
+# (d4) Single-file profiling path (`--profile=alloc`) must also enforce C ABI collision check
+cat > "$TMP_DIR/t6_init/prof_col.pion" <<'EOF'
+extern "C" fn hook() -> Unit = "host_hook"
+pub extern "C" fn run_hook() -> Int { hook(); 1 }
+EOF
+set +e
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol host_hook \
+  --emit-staticlib "$TMP_DIR/t6_init/libprofcol1.a" "$TMP_DIR/t6_init/prof_col.pion" 2>"$TMP_DIR/t6_init/err_pcol1.txt"
+RC_PCOL1=$?
+PION_CACHE_DIR="$T6_CAS" PION_RT_PROF_LIB="$RT_LIB" "$PIONC" build --release --profile=alloc --no-main --init-symbol host_hook \
+  --emit-staticlib "$TMP_DIR/t6_init/libprofcol2.a" "$TMP_DIR/t6_init/prof_col.pion" 2>"$TMP_DIR/t6_init/err_pcol2.txt"
+RC_PCOL2=$?
+set -e
+[ "$RC_PCOL1" -ne 0 ] && [ "$RC_PCOL2" -ne 0 ]
+grep -q "collides with" "$TMP_DIR/t6_init/err_pcol1.txt"
+grep -q "collides with" "$TMP_DIR/t6_init/err_pcol2.txt"
+echo "#6 --init-symbol profiled single-file extern \"C\" collision rejected cleanly"
+
+# (f) Wasm32 --no-main --init-symbol exports custom init symbol cleanly, rejects extern/import collisions,
+# and preserves existing Wasm programs without --init-symbol where #wasm_import shares a C symbol with an export.
 cat > "$TMP_DIR/t6_init/wasm_col.pion" <<'EOF'
 #wasm_import("host", "host_hook")
 extern "C" fn host_hook() -> Int
@@ -722,6 +768,26 @@ if command -v node >/dev/null 2>&1; then
     if (exps.includes("main")) { console.error("unexpected main export:", exps); process.exit(1); }
     console.log("#6 --init-symbol wasm32 exports ok:", exps.filter(x => x === "wasm_custom_init" || x === "extra_api").join(","));
   ' "$TMP_DIR/t6_init/app_init.wasm"
+
+  # Existing Wasm compatibility without --init-symbol (Astra R2 P2 regression)
+  cat > "$TMP_DIR/t6_init/wasm_compat.pion" <<'EOF'
+#wasm_import("host", "via_host")
+extern "C" fn via_host() -> Int = "stable"
+
+pub extern "C" fn stable() -> Int { 41 }
+pub extern "C" fn answer() -> Int { via_host() + 1 }
+EOF
+  PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
+    "$TMP_DIR/t6_init/wasm_compat.pion" -o "$TMP_DIR/t6_init/wasm_compat.wasm"
+  node -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    const inst = new WebAssembly.Instance(mod, { host: { via_host: () => 41 }, pion_rt: { __pion_rt_abi_v3: () => {} } });
+    const s = inst.exports.stable();
+    const a = inst.exports.answer();
+    if (s !== 41 || a !== 42) { console.error("unexpected compat result:", s, a); process.exit(1); }
+    console.log("#6 wasm32 compat without --init-symbol ok:", s, a);
+  ' "$TMP_DIR/t6_init/wasm_compat.wasm"
 fi
 
 echo "PASS: p71a_staticlib_android"
