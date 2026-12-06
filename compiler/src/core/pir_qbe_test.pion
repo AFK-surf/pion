@@ -2899,3 +2899,112 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
     "base-case closure function must TCO with 0 self-calls:\n" + ch_ssa,
   )
 }
+
+///|
+struct P52aBox {
+  v : Int
+}
+
+///|
+fn p52a_helper_fn(x : Int) -> Int {
+  x + 1
+}
+
+///|
+test "pir_p5_2a_world_ptr_extern_math_ops" {
+  // 1. Direct runtime verification of P5-2A ops in default PIR mode.
+  let np = ptr_null()
+  assert_true(ptr_is_null(np), "ptr_null must be null")
+  assert_eq(ptr_addr(np), 0L)
+  let buf = ptr_alloc(24L)
+  assert_true(!ptr_is_null(buf), "ptr_alloc must return non-null")
+  ptr_write_i32(buf, 0L, 12345)
+  assert_eq(ptr_read_i32(buf, 0L), 12345)
+  ptr_write_f64(buf, 8L, 3.25)
+  assert_true(ptr_read_f64(buf, 8L) == 3.25, "ptr_read_f64")
+  ptr_write_f32(buf, 16L, 1.5)
+  assert_true(ptr_read_f32(buf, 16L) == 1.5, "ptr_read_f32")
+  ptr_free(buf)
+  let s = "abc"
+  assert_true(!ptr_is_null(str_data_ptr(s)), "str_data_ptr")
+  let bs = Bytes::new(4)
+  assert_true(!ptr_is_null(bytes_data_ptr(bs)), "bytes_data_ptr")
+  let xs : Array[Int] = [1, 2]
+  assert_true(!ptr_is_null(array_data_ptr(xs)), "array_data_ptr")
+  assert_true(math_sqrt(9.0) == 3.0, "math_sqrt")
+  assert_true(math_abs(-4.5) == 4.5, "math_abs")
+  assert_true(math_pow(2.0, 5.0) == 32.0, "math_pow")
+  assert_true(math_round(2.6) == 3.0, "math_round")
+  assert_eq(
+    sha256_hex("abc"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  )
+  let b1 = P52aBox::{ v: 7 }
+  let b2 = P52aBox::{ v: 7 }
+  assert_true(physical_equal(b1, b1), "physical_equal same obj")
+  assert_true(!physical_equal(b1, b2), "physical_equal distinct objs")
+  let f1 : (Int) -> Int = p52a_helper_fn
+  let f2 : (Int) -> Int = p52a_helper_fn
+  assert_true(physical_equal(f1, f2), "physical_equal named fn")
+  assert_eq(black_box(42), 42)
+  assert_eq(black_box("ok"), "ok")
+
+  // 2. PIR coverage verification (0 fallbacks across World, Ptr, RtPrim, extern C,
+  //    c_fn_ptr, Math, sha256_hex, physical_equal, black_box, dynamic panic/debug_assert,
+  //    and user-shadowed builtin precedence).
+  let src =
+    #|extern "C" fn c_abs(x : Int) -> Int = "abs"
+    #|pub fn use_world(w : World, s : String) -> Int {
+    #|  io_println(w, s)
+    #|  let _ = clock_monotonic_us()
+    #|  let _ = env_get(w, "PION_NONEXISTENT_KEY_P52A")
+    #|  let _ = fs_mmap_ro("/nonexistent_p52a")
+    #|  let _ = fs_write_atomic_bytes("/nonexistent_p52a_dir/f", Bytes::new(0))
+    #|  0
+    #|}
+    #|pub fn use_ptr_ffi(xs : Array[Int], s : String, b : Bytes) -> Int64 {
+    #|  let fp = c_fn_ptr(c_abs)
+    #|  let a = c_abs(-9)
+    #|  let p = ptr_alloc(16L)
+    #|  ptr_write_f64(p, 0L, math_pow(math_sqrt(4.0), 3.0) + math_atan2(0.0, 1.0))
+    #|  ptr_write_f32(p, 8L, math_round(1.5))
+    #|  let v = ptr_read_f64(p, 0L) + ptr_read_f32(p, 8L)
+    #|  ptr_free(p)
+    #|  let _ = str_data_ptr(s)
+    #|  let _ = bytes_data_ptr(b)
+    #|  let _ = array_data_ptr(xs)
+    #|  let _ = sha256_hex(s)
+    #|  let _ = black_box(v)
+    #|  if ptr_is_null(fp) || ptr_is_null(ptr_null()) { ptr_addr(fp) + a.to_int64() } else { 0L }
+    #|}
+    #|pub fn use_dyn_panic(flag : Bool, msg : String) -> Int {
+    #|  debug_assert(flag, "dyn:" + msg)
+    #|  if !flag {
+    #|    panic("boom:" + msg)
+    #|  }
+    #|  1
+    #|}
+    #|fn math_sqrt(x : Double) -> Double { x + 100.0 }
+    #|pub fn use_shadowed_builtin(x : Double) -> Double {
+    #|  math_sqrt(x)
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p52a_ops", ["p52a_ops.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  let (hits, falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits, 5)
+  assert_eq(falls, 0)
+  assert_true(ssa.contains("call $pion_world_println("), "World builtin emitted via PIR")
+  assert_true(ssa.contains("call $abs("), "extern C emitted via PIR")
+  assert_true(ssa.contains("copy $abs"), "c_fn_ptr emitted via PIR")
+  assert_true(ssa.contains("call $pion_debug_assert("), "dynamic debug_assert emitted via PIR")
+  assert_true(ssa.contains("call $pion_panic("), "dynamic panic emitted via PIR")
+  assert_true(
+    !ssa.contains("=d sqrt "),
+    "user-shadowed math_sqrt must NOT emit hardware sqrt:\n" + ssa,
+  )
+}

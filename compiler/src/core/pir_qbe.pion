@@ -510,7 +510,10 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
     | TDouble
     | TString
     | TStringBuilder
-    | TBytes => true
+    | TBytes
+    | TWorld
+    | TPtr
+    | TNever => true
     TArray(elem) | TFixedArray(elem) | TImmArray(elem) =>
       pir_ty_ok_depth(g, elem, depth + 1)
     TMap(k, v) =>
@@ -588,6 +591,9 @@ fn pir_fn_sig_eligible(g : QbeGen, fd : FnDecl, finfo : FnInfo) -> Bool {
 
 ///|
 fn pir_is_supported_pure_builtin(name : String, nargs : Int) -> Bool {
+  if pir_is_runtime_op_pure(name, nargs) {
+    return true
+  }
   if nargs == 0 {
     return name == "Pion.Array.new" ||
       name == "Pion.ImmArray.new" ||
@@ -727,6 +733,9 @@ fn pir_is_supported_pure_builtin(name : String, nargs : Int) -> Bool {
 
 ///|
 fn pir_is_supported_fallible_builtin(name : String, nargs : Int) -> Bool {
+  if pir_is_runtime_op_builtin(name, nargs) {
+    return true
+  }
   if nargs == 1 {
     return name == "Pion.String.length" ||
       name == "Pion.Bytes.length" ||
@@ -1325,6 +1334,9 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
               return false
             }
           }
+          if pir_is_runtime_op_builtin(bname, args.length()) {
+            flags[0] = true
+          }
           if bname == "Pion.U32.shl" ||
             bname == "Pion.U32.shr" ||
             bname == "Pion.U32.shl_i32" ||
@@ -1338,26 +1350,34 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
           true
         }
         CItem(key, targs, dicts) =>
-          match pir_resolve_citem(g, lg, key, targs, dicts) {
-            Some(spec) => {
-              if spec.param_tys.length() != args.length() {
-                return false
-              }
-              let mut ai = 0
-              while ai < args.length() {
-                let is_amut = match args[ai] {
-                  AMut(_) => true
-                  AVal(_) => false
-                }
-                if is_amut != spec.param_is_mut[ai] {
+          if starts_with_str(key, "ext:") && targs.length() == 0 && dicts.length() == 0 {
+            if !pir_extern_call_ok(g, key, args, mut_outs) {
+              return false
+            }
+            flags[0] = true
+            true
+          } else {
+            match pir_resolve_citem(g, lg, key, targs, dicts) {
+              Some(spec) => {
+                if spec.param_tys.length() != args.length() {
                   return false
                 }
-                ai = ai + 1
+                let mut ai = 0
+                while ai < args.length() {
+                  let is_amut = match args[ai] {
+                    AMut(_) => true
+                    AVal(_) => false
+                  }
+                  if is_amut != spec.param_is_mut[ai] {
+                    return false
+                  }
+                  ai = ai + 1
+                }
+                flags[0] = true
+                true
               }
-              flags[0] = true
-              true
+              None => false
             }
-            None => false
           }
         CClosure(ce) => {
           flags[0] = true
@@ -2637,6 +2657,9 @@ fn pir_emit_pure_builtin(
   ty : Ty,
 ) -> QbeVal {
   let g = pe.g
+  if pir_is_runtime_op_pure(name, args.length()) {
+    return pir_emit_runtime_op_pure(pe, name, args)
+  }
   if name == "Pion.Cast" {
     let temps : Array[(String, Ty)] = []
     let iv = pir_emit_expr_borrowed(pe, args[0], temps)
@@ -3801,6 +3824,53 @@ fn pir_emit_enum_ctor_moving(
     qbe_emit4(g, obj, " =l add ", sym, ", 24")
     g.immortal_regs.set(obj, true)
     return qval(obj, ty)
+  }
+  if args.length() == 1 && vi.field_tys.length() == 1 {
+    match vi.field_tys[0] {
+      TBool =>
+        match args[0] {
+          LLit("bool", bstr, _) => {
+            let sym = qbe_register_enum_bool_const(
+              g,
+              resolved_enum,
+              vname,
+              tag,
+              if bstr == "true" { 1 } else { 0 },
+              layout.is_niche,
+            )
+            let obj = qbe_tmp(g)
+            qbe_emit4(g, obj, " =l add ", sym, ", 24")
+            g.immortal_regs.set(obj, true)
+            return qval(obj, ty)
+          }
+          _ => {
+            let bv = pir_emit_expr_moving(pe, args[0], min_depth, moved)
+            let sym_t = qbe_register_enum_bool_const(g, resolved_enum, vname, tag, 1, layout.is_niche)
+            let sym_f = qbe_register_enum_bool_const(g, resolved_enum, vname, tag, 0, layout.is_niche)
+            let res_slot = qbe_alloc_slot(g)
+            let l_t = qbe_lbl(g, "eb_t")
+            let l_f = qbe_lbl(g, "eb_f")
+            let l_e = qbe_lbl(g, "eb_e")
+            qbe_emit_jnz_l(g, qbe_coerce_val(g, bv, TBool), l_t, l_f)
+            qbe_emit_lbl(g, l_t)
+            let ot = qbe_tmp(g)
+            qbe_emit4(g, ot, " =l add ", sym_t, ", 24")
+            qbe_emit4(g, "storel ", ot, ", ", res_slot)
+            qbe_emit_term2(g, "jmp ", l_e)
+            qbe_emit_lbl(g, l_f)
+            let of = qbe_tmp(g)
+            qbe_emit4(g, of, " =l add ", sym_f, ", 24")
+            qbe_emit4(g, "storel ", of, ", ", res_slot)
+            qbe_emit_term2(g, "jmp ", l_e)
+            qbe_emit_lbl(g, l_e)
+            let obj = qbe_tmp(g)
+            qbe_emit3(g, obj, " =l loadl ", res_slot)
+            g.immortal_regs.set(obj, true)
+            return qval(obj, ty)
+          }
+        }
+      _ => ()
+    }
   }
   let vals : Array[String] = []
   let obj_slots : Array[Int] = []
@@ -5025,6 +5095,9 @@ fn pir_emit_fallible_builtin(
   sp : Span,
 ) -> QbeVal {
   let g = pe.g
+  if pir_is_runtime_op_builtin(bname, args.length()) {
+    return pir_emit_runtime_op_builtin(pe, bname, args, sp)
+  }
   let e0 = match args[0] {
     AVal(x) | AMut(x) => x
   }
@@ -5490,6 +5563,21 @@ fn pir_emit_fallible_builtin(
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
     let vw = pir_emit_storeb_rhs(pe, e2, temps)
+    let cap_p = qbe_tmp(g)
+    let cap_v = qbe_tmp(g)
+    let is_ro = qbe_tmp(g)
+    let l_ro = qbe_lbl(g, "bytes_ro")
+    let l_rw = qbe_lbl(g, "bytes_rw")
+    qbe_emit4(g, cap_p, " =l add ", bv.reg, ", 8")
+    qbe_emit3(g, cap_v, " =l loadl ", cap_p)
+    qbe_emit4(g, is_ro, " =w csltl ", cap_v, ", 0")
+    qbe_emit_term_jnz(g, is_ro, l_ro, l_rw)
+    qbe_emit_lbl(g, l_ro)
+    let ro_mid = qbe_intern_cstring(g, "cannot mutate read-only mmap Bytes")
+    let ro_fid = qbe_intern_cstring(g, "bytes")
+    qbe_emit5(g, "call $pion_panic(l $pion_cstr_", ro_mid.to_string(), ", l $pion_cstr_", ro_fid.to_string(), ", w 0)")
+    qbe_emit_term(g, "hlt")
+    qbe_emit_lbl(g, l_rw)
     let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", dp, ", ", il)
@@ -6997,6 +7085,16 @@ fn pir_emit_stmts_seq(
     // is a `mut` local so `pe.var_aliases` didn't alias `aname -> src`).
     if i + 1 < limit {
       match (stmts[i], stmts[i + 1]) {
+        (LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, sp), LSReturn(LVar(tn, _))) if pe.is_sret &&
+          tn == dest &&
+          dest.length() > 0 &&
+          mut_outs.length() == 0 &&
+          !pe.mut_vars.contains(dest) &&
+          !starts_with_str(key, "ext:") =>
+          if pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp) {
+            i = i + 2
+            continue
+          }
         (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
@@ -7376,7 +7474,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           r
         }
         CItem(key, targs, dicts) =>
-          match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
+          if starts_with_str(key, "ext:") && targs.length() == 0 && dicts.length() == 0 {
+            pir_emit_extern_call(pe, key, args)
+          } else {
+            match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
             Some(spec) => {
               let call_temps : Array[(String, Ty)] = []
               let arg_abis : Array[String] = []
@@ -7554,11 +7655,15 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             }
             None => panic("pir internal error: unresolved CItem " + key)
           }
+          }
         CClosure(ce) => {
           pir_clear_oob_cache(pe)
           pir_emit_closure_call(pe, ce, args, ty)
         }
         _ => panic("pir internal error: unsupported callee outside pilot subset")
+      }
+      if g.block_term {
+        return
       }
       pir_writeback_call_mut_outs_abi(pe, mut_slots, mut_slot_tys, mut_slot_abi_tys, mut_outs)
       if dest.length() > 0 {

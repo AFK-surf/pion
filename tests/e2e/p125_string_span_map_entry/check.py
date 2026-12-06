@@ -8,15 +8,17 @@ import sys
 
 root = Path(sys.argv[1])
 mode = sys.argv[2]
+check_ssa = '--no-ssa' not in sys.argv[3:]
 files = root / 'files'
+bin_dir = Path(sys.argv[3]) if len(sys.argv) > 3 and not sys.argv[3].startswith('--') else (root / mode)
 
 
 def run(name, *args):
-    return subprocess.run([str(root / mode / name), *args], capture_output=True)
+    return subprocess.run([str(bin_dir / name), *args], capture_output=True)
 
 
 def ssa(name):
-    return (root / mode / (name + '.ssa')).read_text()
+    return (bin_dir / (name + '.ssa')).read_text()
 
 
 def fail(msg):
@@ -63,14 +65,17 @@ if (r.returncode, r.stdout, r.stderr) != (0, want, b''):
     fail('fileread: rc=%d\nstdout=%r\nwant  =%r\nstderr=%r' % (r.returncode, r.stdout, want, r.stderr))
 
 # 4. SSA shape: the native primitives fire where expected and not on fallbacks.
-for name, primitive in (('semantics', 'str_concat_spans'), ('semantics', 'map_scalar_entry'),
-                        ('semantics', 'str_slice_data'), ('scanner', 'map_scalar_entry'),
-                        ('scanner', 'strbuf_push_slice'), ('owners', 'str_concat_spans'),
-                        ('order', 'str_concat_spans'), ('fileread', 'str_concat_spans'),
-                        ('fileread', 'map_scalar_entry')):
-    if 'call $pion_' + primitive + '(' not in ssa(name):
-        fail('%s.ssa lacks call $pion_%s' % (name, primitive))
-fb = ssa('fallback')
-if 'call $pion_map_scalar_entry(' in fb or 'call $pion_map_set(' not in fb:
-    fail('fallback.ssa must keep the ordinary map lookup')
-print('p125 [%s]: 6 programs, exit status / stdout / stderr / SSA OK' % mode)
+if check_ssa:
+    for name, primitive in (('semantics', 'str_concat_spans'), ('semantics', 'map_scalar_entry'),
+                            ('semantics', 'str_slice_data'), ('scanner', 'map_scalar_entry'),
+                            ('scanner', 'strbuf_push_slice'), ('owners', 'str_concat_spans'),
+                            ('order', 'str_concat_spans'), ('fileread', 'str_concat_spans'),
+                            ('fileread', 'map_scalar_entry')):
+        if 'call $pion_' + primitive + '(' not in ssa(name):
+            fail('%s.ssa lacks call $pion_%s' % (name, primitive))
+    fb = ssa('fallback')
+    if 'call $pion_map_scalar_entry(' in fb or 'call $pion_map_set(' not in fb:
+        fail('fallback.ssa must keep the ordinary map lookup')
+    print('p125 [%s]: 6 programs, exit status / stdout / stderr / SSA OK' % mode)
+else:
+    print('p125 [%s default PIR]: 6 programs, exit status / stdout / stderr OK' % mode)

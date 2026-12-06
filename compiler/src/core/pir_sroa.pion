@@ -218,11 +218,152 @@ fn pir_tail_match_prefer_jtbl(pe : PirEmit, scrut : LExpr, sty : Ty, arms : Arra
 ///
 /// Precondition: caller has pushed the RC scope for `blk`; on return
 /// `g.block_term` is `true` and every path has already dropped scopes `top..0`.
+fn pir_try_emit_sret_tail_call(
+  pe : PirEmit,
+  key : String,
+  targs : Array[Ty],
+  dicts : Array[LDict],
+  args : Array[LArg],
+  sp : Span,
+) -> Bool {
+  if !pe.is_sret || starts_with_str(key, "ext:") {
+    return false
+  }
+  let g = pe.g
+  let spec = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
+    Some(s) =>
+      if s.is_sret &&
+        ty_compat_eq(pir_unqual_local_ty(g, s.ret_ty), pir_unqual_local_ty(g, pe.lfn.ret_ty)) {
+        match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
+          Some(s2) => s2
+          None => return false
+        }
+      } else {
+        return false
+      }
+    None => return false
+  }
+  if g.prof_sites {
+    qbe_prof_set_span(g, sp)
+  }
+  let call_temps : Array[(String, Ty)] = []
+  let arg_abis : Array[String] = ["l"]
+  let arg_regs : Array[String] = ["%__sret"]
+  let noesc_mask = if targs.length() == 0 && dicts.length() == 0 {
+    pir_get_noescape_mask(g, pe.lg, key)
+  } else {
+    0L
+  }
+  let saved_pin = pe.pin_mut_fields
+  pe.pin_mut_fields = true
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      AVal(ae) => {
+        let arg_noesc = i < 62 && ((noesc_mask >> i.to_int64()) & 1L) != 0L
+        let av = match ae {
+          LClosure(ps, rt, caps, body, csp, fty) if arg_noesc =>
+            pir_emit_closure_val(pe, ps, rt, caps, body, csp, fty, true)
+          _ =>
+            if targs.length() == 0 &&
+              dicts.length() == 0 &&
+              i < 62 &&
+              pir_can_stack_alloc_agg(g, ae) &&
+              ((pir_get_agg_noescape_mask(g, pe.lg, key) >> i.to_int64()) & 1L) != 0L {
+              pir_emit_stack_agg_val(pe, ae, true, call_temps)
+            } else {
+              pir_emit_expr_borrowed(pe, ae, call_temps)
+            }
+        }
+        let p_abi = spec.param_abi_tys[i]
+        arg_abis.push(qbe_abi_ty(p_abi))
+        arg_regs.push(qbe_coerce_val(g, av, p_abi))
+      }
+      AMut(_) => {
+        pe.pin_mut_fields = saved_pin
+        return false
+      }
+    }
+    i = i + 1
+  }
+  let mut tpi = 0
+  while tpi < spec.poly_tp_flags.length() {
+    arg_abis.push("l")
+    arg_regs.push(spec.poly_tp_flags[tpi])
+    tpi = tpi + 1
+  }
+  pe.pin_mut_fields = saved_pin
+  pir_clear_oob_cache(pe)
+  let sb = StringBuilder()
+  sb.write_string("call ")
+  sb.write_string(spec.sym)
+  sb.write_char('(')
+  i = 0
+  while i < arg_regs.length() {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(arg_abis[i])
+    sb.write_char(' ')
+    sb.write_string(arg_regs[i])
+    i = i + 1
+  }
+  sb.write_char(')')
+  qbe_emit(g, sb.to_string())
+  pir_drop_temps(pe, call_temps)
+  pir_emit_mut_param_writebacks(pe)
+  if pe.rc_scopes.length() >= 1 &&
+    pe.rc_scopes[0].length() >= 4 &&
+    (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
+    if pe.rc_scopes.length() >= 2 {
+      pir_emit_rc_drops_down_to(pe, 1, false)
+    }
+    qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi(pe))
+    return true
+  }
+  pir_emit_rc_drops_down_to(pe, 0, false)
+  qbe_emit_term(g, "ret")
+  true
+}
+
+///|
 fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
   let g = pe.g
   let n = blk.stmts.length()
   if n > 0 {
     match (blk.stmts[n - 1], blk.tail) {
+      (LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, sp), Some(LVar(tn, _))) if pe.is_sret &&
+        tn == dest &&
+        dest.length() > 0 &&
+        mut_outs.length() == 0 &&
+        !pe.mut_vars.contains(dest) &&
+        !starts_with_str(key, "ext:") &&
+        !pir_stmts_mention_upto(blk.stmts, n - 1, dest) => {
+        let can_fwd = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
+          Some(s) =>
+            s.is_sret &&
+            ty_compat_eq(pir_unqual_local_ty(g, s.ret_ty), pir_unqual_local_ty(g, pe.lfn.ret_ty))
+          None => false
+        }
+        if can_fwd {
+          let flat_cleanup : Array[String] = []
+          let eph_cleanup : Array[String] = []
+          let _ = pir_emit_stmts_seq(
+            pe,
+            blk.stmts,
+            blk.tail,
+            flat_cleanup,
+            eph_cleanup,
+            emit_limit=n - 1,
+          )
+          if !g.block_term {
+            let _ = pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp)
+          }
+          pir_clear_flat_field_vals(pe, flat_cleanup)
+          pir_clear_ephemeral_borrows(pe, eph_cleanup)
+          return
+        }
+      }
       (LSIf(cond, tb, eb, dest, ity), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&

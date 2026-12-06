@@ -39,6 +39,13 @@ BANNED_RT_CLI_RE = re.compile(
 
 MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
+MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
+MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
+MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
+MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
+MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
+MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across pir_*.pion
+PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
 
 
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
@@ -140,6 +147,77 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
         if r.returncode != 0:
             errors.append("[docs-index] " + (r.stderr.strip() or r.stdout.strip()))
 
+    # 6. P5 bounded-retirement PIR budget guardrails (prevent PIR from growing into a second qbe.pion).
+    core_dir = os.path.join(repo_root, "compiler", "src", "core")
+    if os.path.isdir(core_dir):
+        pir_total_loc = 0
+        pir_tree_fns = 0
+        for fname in sorted(os.listdir(core_dir)):
+            if fname.startswith("pir_") and fname.endswith(".pion") and not fname.endswith("_test.pion"):
+                p = os.path.join(core_dir, fname)
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    pir_lines = f.readlines()
+                n_loc = len(pir_lines)
+                pir_total_loc += n_loc
+                li = 0
+                while li < n_loc:
+                    if FN_DECL_RE.match(pir_lines[li]):
+                        sig = pir_lines[li]
+                        lj = li + 1
+                        while lj < n_loc and "{" not in sig:
+                            sig += pir_lines[lj]
+                            lj += 1
+                        if PIR_TREE_SIG_RE.search(sig):
+                            pir_tree_fns += 1
+                    li += 1
+                if fname == "pir_qbe.pion" and n_loc >= MAX_PIR_QBE_LOC:
+                    errors.append(
+                        f"[pir-budget] compiler/src/core/pir_qbe.pion is {n_loc} LOC (limit < {MAX_PIR_QBE_LOC})"
+                    )
+        if pir_total_loc > MAX_PIR_TOTAL_LOC:
+            errors.append(
+                f"[pir-budget] total non-test pir_*.pion LOC is {pir_total_loc} (limit <= {MAX_PIR_TOTAL_LOC})"
+            )
+        if pir_tree_fns > MAX_PIR_TREE_FNS:
+            errors.append(
+                f"[pir-budget] LBlock/LStmt/LExpr fns in pir_*.pion is {pir_tree_fns} (limit <= {MAX_PIR_TREE_FNS})"
+            )
+        pir_qbe_p = os.path.join(core_dir, "pir_qbe.pion")
+        if os.path.isfile(pir_qbe_p):
+            in_pe = False
+            pe_fields = 0
+            with open(pir_qbe_p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not in_pe:
+                        if line.startswith("struct PirEmit {"):
+                            in_pe = True
+                    else:
+                        if line.startswith("}"):
+                            break
+                        if ":" in line and not line.lstrip().startswith("//"):
+                            pe_fields += 1
+            if pe_fields > MAX_PIREMIT_FIELDS:
+                errors.append(
+                    f"[pir-budget] struct PirEmit has {pe_fields} fields (limit <= {MAX_PIREMIT_FIELDS})"
+                )
+        llbc_p = os.path.join(core_dir, "llbc.pion")
+        if os.path.isfile(llbc_p):
+            llbc_loc = 0
+            pir_mode_cnt = 0
+            with open(llbc_p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    llbc_loc += 1
+                    if "pir_mode" in line:
+                        pir_mode_cnt += 1
+            if llbc_loc > MAX_LLBC_LOC:
+                errors.append(
+                    f"[pir-budget] compiler/src/core/llbc.pion is {llbc_loc} LOC (limit <= {MAX_LLBC_LOC})"
+                )
+            if pir_mode_cnt > MAX_LLBC_PIR_MODE:
+                errors.append(
+                    f"[pir-budget] compiler/src/core/llbc.pion has {pir_mode_cnt} pir_mode refs (limit <= {MAX_LLBC_PIR_MODE})"
+                )
+
     return errors
 
 
@@ -218,7 +296,23 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch missing compiler binary", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 6 violation gates)")
+        # Case 7: LBlock/LStmt/LExpr fn count boundary in pir_*.pion (165 pass, 166 fail).
+        pir_test_f = os.path.join(tmp, "compiler", "src", "core", "pir_synth.pion")
+        with open(pir_test_f, "w") as f:
+            for k in range(MAX_PIR_TREE_FNS):
+                f.write(f"fn pir_s_{k}(b : LBlock) -> LBlock {{ b }}\n")
+        errs = check_repo(tmp)
+        if any("LBlock/LStmt/LExpr fns" in e for e in errs):
+            print("FAIL self-test: rejected exact 165 LBlock fns", file=sys.stderr)
+            return 1
+        with open(pir_test_f, "a") as f:
+            f.write("fn pir_s_overflow(b : LBlock) -> LBlock { b }\n")
+        errs = check_repo(tmp)
+        if not any("LBlock/LStmt/LExpr fns" in e for e in errs):
+            print("FAIL self-test: failed to catch 166 LBlock fns", file=sys.stderr)
+            return 1
+
+    print("[PASS] check-invariants.sh --self-test (clean + 7 violation gates)")
     return 0
 
 

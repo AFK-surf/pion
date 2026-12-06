@@ -57,25 +57,32 @@ EDGES="$TMP_DIR/edges.pion"
 FN_X=pion_fn_exchange
 FN_C=pion_fn_constrained
 
-# 1. Structure of the QBE text.
-"$PIONC" build --release --target amd64_sysv --emit-ssa "$TMP_DIR/sysv.ssa" "$EDGES"
+# 1. Structure of the QBE text (tests legacy `qbe.pion` `qbe_emit_guarded_exchange`).
+PION_PIR=0 "$PIONC" build --release --target amd64_sysv --emit-ssa "$TMP_DIR/sysv.ssa" "$EDGES"
 check ssa "amd64_sysv --release" "$TMP_DIR/sysv.ssa" "$FN_X" hit
 check ssa "amd64_sysv --release" "$TMP_DIR/sysv.ssa" "$FN_C" miss
-"$PIONC" build --target amd64_sysv --emit-ssa "$TMP_DIR/sysv_dev.ssa" "$EDGES"
+PION_PIR=0 "$PIONC" build --target amd64_sysv --emit-ssa "$TMP_DIR/sysv_dev.ssa" "$EDGES"
 check ssa "amd64_sysv dev" "$TMP_DIR/sysv_dev.ssa" "$FN_X" miss
 for T in arm64 arm64_apple rv64 amd64_win amd64_apple; do
-  "$PIONC" build --release --target "$T" --emit-ssa "$TMP_DIR/$T.ssa" "$EDGES"
+  PION_PIR=0 "$PIONC" build --release --target "$T" --emit-ssa "$TMP_DIR/$T.ssa" "$EDGES"
   check ssa "$T --release" "$TMP_DIR/$T.ssa" "$FN_X" miss
 done
 "$QBE" -t amd64_sysv -o "$TMP_DIR/sysv.s" "$TMP_DIR/sysv.ssa"
 check asm "amd64_sysv --release" "$TMP_DIR/sysv.s" "$FN_X" 1
 check asm "amd64_sysv --release" "$TMP_DIR/sysv.s" "$FN_C" 0
 
-# 2. Execution against the reference.
+# 2. Execution against the reference (default PIR=1 AND legacy PIR=0 guarded exchange).
 for MODE in release dev; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/edges_$MODE.ssa" -o "$TMP_DIR/edges_$MODE" "$EDGES"
+  "$PIONC" build $FLAG -o "$TMP_DIR/edges_pir_$MODE" "$EDGES"
+  "$TMP_DIR/edges_pir_$MODE" > "$TMP_DIR/edges_pir_$MODE.out"
+  if ! cmp -s "$TMP_DIR/edges.expected" "$TMP_DIR/edges_pir_$MODE.out"; then
+    diff -u "$TMP_DIR/edges.expected" "$TMP_DIR/edges_pir_$MODE.out" | head -40 >&2
+    echo "FAIL: p123 edge cases (default $MODE) differ from the reference" >&2
+    exit 1
+  fi
+  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/edges_$MODE.ssa" -o "$TMP_DIR/edges_$MODE" "$EDGES"
   "$TMP_DIR/edges_$MODE" > "$TMP_DIR/edges_$MODE.out"
   if ! cmp -s "$TMP_DIR/edges.expected" "$TMP_DIR/edges_$MODE.out"; then
     diff -u "$TMP_DIR/edges.expected" "$TMP_DIR/edges_$MODE.out" | head -40 >&2
@@ -92,32 +99,40 @@ else
   echo "NOTE: p123 host $HOST runs the indexed loop; the transformed code runs on Linux x86-64"
 fi
 
-# 3. Out-of-range starts abort on the checked loop with the exact index.
-N_TRAP=0
-while read -r NAME IDX; do
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/trap_$NAME.ssa" -o "$TMP_DIR/trap_$NAME" "$TMP_DIR/trap_$NAME.pion"
-  if [ "$NATIVE_SYSV" = 1 ]; then
-    check ssa "trap $NAME" "$TMP_DIR/trap_$NAME.ssa" "$FN_X" hit
-  fi
+# 3. Out-of-range starts abort on the checked loop with the exact index (default PIR=1 AND legacy PIR=0).
+run_trap_check() {
+  LABEL="$1"
+  BIN="$2"
+  IDX="$3"
   set +e
-  "$TMP_DIR/trap_$NAME" > "$TMP_DIR/trap_$NAME.out" 2> "$TMP_DIR/trap_$NAME.err"
+  "$BIN" > "$BIN.out" 2> "$BIN.err"
   RC=$?
   set -e
   if [ "$RC" -ne 134 ]; then
-    cat "$TMP_DIR/trap_$NAME.err" >&2
-    echo "FAIL: p123 trap $NAME exited $RC, want 134 (SIGABRT)" >&2
+    cat "$BIN.err" >&2
+    echo "FAIL: p123 trap $LABEL exited $RC, want 134 (SIGABRT)" >&2
     exit 1
   fi
-  if ! grep -qx "pion panic: index $IDX out of bounds (len 5)" "$TMP_DIR/trap_$NAME.err"; then
-    cat "$TMP_DIR/trap_$NAME.err" >&2
-    echo "FAIL: p123 trap $NAME does not report index $IDX" >&2
+  if ! grep -qx "pion panic: index $IDX out of bounds (len 5)" "$BIN.err"; then
+    cat "$BIN.err" >&2
+    echo "FAIL: p123 trap $LABEL does not report index $IDX" >&2
     exit 1
   fi
-  if [ -s "$TMP_DIR/trap_$NAME.out" ]; then
-    echo "FAIL: p123 trap $NAME printed to stdout" >&2
+  if [ -s "$BIN.out" ]; then
+    echo "FAIL: p123 trap $LABEL printed to stdout" >&2
     exit 1
   fi
-  echo "p123 trap $NAME: exit 134, index $IDX"
+}
+N_TRAP=0
+while read -r NAME IDX; do
+  "$PIONC" build --release -o "$TMP_DIR/trap_pir_$NAME" "$TMP_DIR/trap_$NAME.pion"
+  run_trap_check "$NAME (default PIR)" "$TMP_DIR/trap_pir_$NAME" "$IDX"
+  PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/trap_$NAME.ssa" -o "$TMP_DIR/trap_$NAME" "$TMP_DIR/trap_$NAME.pion"
+  if [ "$NATIVE_SYSV" = 1 ]; then
+    check ssa "trap $NAME" "$TMP_DIR/trap_$NAME.ssa" "$FN_X" hit
+  fi
+  run_trap_check "$NAME (legacy PIR=0)" "$TMP_DIR/trap_$NAME" "$IDX"
+  echo "p123 trap $NAME: exit 134, index $IDX (default + legacy)"
   N_TRAP=$((N_TRAP + 1))
 done < "$TMP_DIR/traps.txt"
 [ "$N_TRAP" -eq 4 ]
@@ -130,7 +145,14 @@ if [ "$(cat "$TMP_DIR/fk_c.out")" != "73196 38" ]; then
   echo "FAIL: p123 C fannkuchredux printed '$(cat "$TMP_DIR/fk_c.out")'" >&2
   exit 1
 fi
-"$PIONC" build --release --emit-ssa "$TMP_DIR/fk.ssa" -o "$TMP_DIR/fk" "$FK"
+"$PIONC" build --release -o "$TMP_DIR/fk_pir" "$FK"
+"$TMP_DIR/fk_pir" > "$TMP_DIR/fk_pir.out"
+if ! cmp -s "$TMP_DIR/fk_c.out" "$TMP_DIR/fk_pir.out"; then
+  diff -u "$TMP_DIR/fk_c.out" "$TMP_DIR/fk_pir.out" >&2 || true
+  echo "FAIL: p123 fannkuchredux --release (default PIR) differs from C" >&2
+  exit 1
+fi
+PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/fk.ssa" -o "$TMP_DIR/fk" "$FK"
 "$TMP_DIR/fk" > "$TMP_DIR/fk.out"
 if ! cmp -s "$TMP_DIR/fk_c.out" "$TMP_DIR/fk.out"; then
   diff -u "$TMP_DIR/fk_c.out" "$TMP_DIR/fk.out" >&2 || true

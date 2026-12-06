@@ -25,7 +25,7 @@ DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
-mkdir -p "$PION_CACHE_DIR" "$TMP_DIR/files" "$TMP_DIR/release" "$TMP_DIR/dev"
+mkdir -p "$PION_CACHE_DIR" "$TMP_DIR/files" "$TMP_DIR/legacy/release" "$TMP_DIR/legacy/dev" "$TMP_DIR/default/release" "$TMP_DIR/default/dev"
 
 python3 -E - "$TMP_DIR/files" <<'PY'
 import sys
@@ -40,9 +40,15 @@ PY
 for MODE in release dev; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
+  # 1. Verify legacy `qbe.pion` span-concat / map-scalar-entry SSA + execution.
   for NAME in semantics order fallback owners scanner fileread; do
-    "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE/$NAME.ssa" -o "$TMP_DIR/$MODE/$NAME" "$DIR/$NAME.pion"
+    PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/legacy/$MODE/$NAME.ssa" -o "$TMP_DIR/legacy/$MODE/$NAME" "$DIR/$NAME.pion"
   done
-  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE"
+  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/legacy/$MODE"
+  # 2. Verify default PIR=1 execution / trap-order / fileread parity in a separate dir (no legacy SSA).
+  for NAME in semantics order fallback owners scanner fileread; do
+    "$PIONC" build $FLAG -o "$TMP_DIR/default/$MODE/$NAME" "$DIR/$NAME.pion"
+  done
+  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/default/$MODE" --no-ssa
 done
 echo "PASS: p125_string_span_map_entry"

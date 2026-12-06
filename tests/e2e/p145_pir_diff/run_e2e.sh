@@ -2312,4 +2312,226 @@ for PIR in 0 1; do
   done
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA PIR=0/1 parity)"
+# P5-2A parity: World, RtPrim, Ptr, Math, sha256_hex, physical_equal, black_box,
+# user-shadowed builtin, and dynamic panic across Native+Wasm32 x dev/rel x PIR=0/1.
+cat > "$TMP_DIR/p52a_runtime_ops_parity.pion" <<'PION'
+struct Box {
+  v : Int
+}
+
+fn id_fn(x : Int) -> Int {
+  x + 1
+}
+
+fn math_abs(x : Double) -> Double {
+  x + 100.0
+}
+
+fn shadow_local_closure(x : Double) -> Double {
+  let math_sqrt = fn(v : Double) -> Double { v + 200.0 }
+  math_sqrt(x)
+}
+
+pub fn check_ops(w : World) -> String {
+  let np = ptr_null()
+  let n_ok = if ptr_is_null(np) && ptr_addr(np) == 0L { 1 } else { 0 }
+  let buf = ptr_alloc(24L)
+  ptr_write_i32(buf, 0L, 42)
+  ptr_write_f64(buf, 8L, 2.5)
+  ptr_write_f32(buf, 16L, 1.25)
+  let vi = ptr_read_i32(buf, 0L)
+  let vf64 = ptr_read_f64(buf, 8L)
+  let vf32 = ptr_read_f32(buf, 16L)
+  ptr_free(buf)
+  let m1 = math_sqrt(16.0)
+  let m2 = math_pow(2.0, 4.0)
+  let m3 = math_round(3.6)
+  let sh = math_abs(5.0)
+  let sh_clo = shadow_local_closure(3.0)
+  let mut da_tag = "ok"
+  debug_assert(true, "dyn_" + da_tag)
+  let s = "abc"
+  let h = sha256_hex(s)
+  let h_ok = if h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { 1 } else { 0 }
+  let bs = Bytes::new(4)
+  let xs : Array[Int] = [1, 2]
+  let p_ok = if !ptr_is_null(str_data_ptr(s)) && !ptr_is_null(bytes_data_ptr(bs)) && !ptr_is_null(array_data_ptr(xs)) { 1 } else { 0 }
+  let b1 = Box::{ v: 1 }
+  let b2 = Box::{ v: 1 }
+  let f1 : (Int) -> Int = id_fn
+  let f2 : (Int) -> Int = id_fn
+  let peq = (if physical_equal(b1, b1) { 1 } else { 0 }) +
+    (if !physical_equal(b1, b2) { 1 } else { 0 }) +
+    (if physical_equal(f1, f2) { 1 } else { 0 })
+  let bb = black_box(vi + (vf64 + vf32).to_int() + m1.to_int() + m2.to_int() + m3.to_int() + sh.to_int() + sh_clo.to_int())
+  let _ = clock_monotonic_us()
+  let _ = env_get(w, "PION_NO_SUCH_VAR_P52A")
+  n_ok.to_string() + ":" + h_ok.to_string() + ":" + p_ok.to_string() + ":" + peq.to_string() + ":" + bb.to_string()
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, check_ops(w))
+  0
+}
+PION
+
+for PIR in 0 1; do
+  for MODE in dev rel; do
+    FLAG=""
+    [ "$MODE" = "rel" ] && FLAG="--release"
+    PBIN="$TMP_DIR/p52a_ops_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_p52a_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p52a_runtime_ops_parity.pion"
+    POUT="$("$PBIN")"
+    if [ "$POUT" != "1:1:1:3:377" ]; then
+      echo "FAIL: p52a_runtime_ops_parity native PIR=$PIR $MODE got '$POUT', want '1:1:1:3:377'" >&2
+      exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+      PWASM="$TMP_DIR/p52a_ops_${PIR}_${MODE}.wasm"
+      PION_CACHE_DIR="$TMP_DIR/cas_p52aw_${PIR}_${MODE}" PION_PIR="$PIR" \
+        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p52a_runtime_ops_parity.pion"
+      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+      if [ "$WOUT" != "1:1:1:3:377" ]; then
+        echo "FAIL: p52a_runtime_ops_parity wasm32 PIR=$PIR $MODE got '$WOUT', want '1:1:1:3:377'" >&2
+        exit 1
+      fi
+    fi
+  done
+done
+
+# Dynamic panic message parity (PIR=0 vs PIR=1)
+cat > "$TMP_DIR/p52a_dyn_panic.pion" <<'PION'
+pub fn boom(tag : String) -> Int {
+  panic("dyn_" + tag)
+}
+
+pub fn main(w : World) -> Int {
+  let _ = w
+  boom("p52a")
+}
+PION
+
+for PIR in 0 1; do
+  PBIN="$TMP_DIR/p52a_dp_${PIR}"
+  PION_CACHE_DIR="$TMP_DIR/cas_p52a_dp_${PIR}" PION_PIR="$PIR" \
+    "$PIONC" build --release -o "$PBIN" "$TMP_DIR/p52a_dyn_panic.pion"
+  set +e
+  "$PBIN" >/dev/null 2>"$TMP_DIR/p52a_dp_${PIR}.err"
+  RC=$?
+  set -e
+  if [ "$RC" -eq 0 ]; then
+    echo "FAIL: p52a_dyn_panic PIR=$PIR exited 0 instead of panicking" >&2
+    exit 1
+  fi
+  if ! grep -Fq "dyn_p52a" "$TMP_DIR/p52a_dp_${PIR}.err"; then
+    echo "FAIL: p52a_dyn_panic PIR=$PIR missing 'dyn_p52a' in stderr:" >&2
+    cat "$TMP_DIR/p52a_dp_${PIR}.err" >&2
+    exit 1
+  fi
+done
+
+# P5-2A R2 regression parity (PIR=0 vs PIR=1):
+#   1. Dynamic debug_assert left-to-right eval order (cond snapshot before msg mutates heap)
+#   2. Implicit World inside closure that captured World
+#   3. Nonlocal call resolution when a local binding (TParam or Int) shadows a package fn
+cat > "$TMP_DIR/p52a_r2_parity.pion" <<'PION'
+struct Flag { mut ok : Bool }
+fn mut_msg(f : Flag) -> String {
+  f.ok = false
+  "changed"
+}
+fn Flag::length(self : Flag) -> String {
+  self.ok = false
+  "changed_method"
+}
+fn check_da(f : Flag) -> Int {
+  debug_assert(f.ok, mut_msg(f))
+  if f.ok { 1 } else { 0 }
+}
+fn check_da_method(f : Flag) -> Int {
+  debug_assert(f.ok, f.length())
+  if f.ok { 1 } else { 0 }
+}
+struct CounterR2 { mut n : Int }
+fn CounterR2::length(self : CounterR2) -> Int {
+  self.n = 2
+  1
+}
+fn check_peq_method(c : CounterR2) -> Int {
+  if physical_equal(c.n, c.length()) { 1 } else { 0 }
+}
+fn count_world(w : World) -> () -> Int {
+  fn() -> Int {
+    let a = world_argc(w)
+    let b = world_argc()
+    a * 10 + b
+  }
+}
+fn READ() -> Int { 42 }
+fn bad() -> Int { 99 }
+trait Tag { fn tag(self) -> Int }
+impl Tag for Int { fn tag(self) -> Int { self } }
+fn r14_let[U : Tag, T](u : U, x : T) -> Int {
+  let _ = u.tag()
+  let READ : T = x
+  let _ = READ
+  READ()
+}
+fn r16[F](x : F) -> Int {
+  let READ = x
+  let _ = READ
+  READ()
+}
+fn r17[F](x : F, y : Int = { let READ = x; let _ = READ; READ() }) -> Int {
+  let _ = x
+  y
+}
+fn r18() -> Int {
+  let READ = 0
+  let _ = READ
+  READ()
+}
+fn r19() -> Int {
+  let c = fn(READ : Int) -> Int { let _ = READ; READ() }
+  c(0)
+}
+pub fn main(w : World) -> Int {
+  let da = check_da(Flag::{ ok: true })
+  let dam = check_da_method(Flag::{ ok: true })
+  let peq = check_peq_method(CounterR2::{ n: 1 })
+  let f = count_world(w)
+  let wc = f()
+  let ns = r14_let(1, bad).to_string() + ":" +
+    r16(bad).to_string() + ":" +
+    r17(bad).to_string() + ":" +
+    r18().to_string() + ":" +
+    r19().to_string()
+  io_println(w, da.to_string() + ":" + dam.to_string() + ":" + peq.to_string() + "|" + wc.to_string() + "|" + ns)
+  0
+}
+PION
+
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    RBIN="$TMP_DIR/p52a_r2_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_p52a_r2_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$RBIN" "$TMP_DIR/p52a_r2_parity.pion"
+    "$RBIN" a b > "$TMP_DIR/p52a_r2_${PIR}_${MODE}.out"
+  done
+  if ! cmp -s "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out"; then
+    echo "FAIL: p52a_r2_parity $MODE PIR=0 vs PIR=1 mismatch:" >&2
+    diff -u "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out" >&2 || true
+    exit 1
+  fi
+  WANT_R2="$(if [ "$MODE" = "dev" ]; then echo "0:0:1|33|42:42:42:42:42"; else echo "1:1:1|33|42:42:42:42:42"; fi)"
+  GOT_R2="$(cat "$TMP_DIR/p52a_r2_1_${MODE}.out")"
+  if [ "$GOT_R2" != "$WANT_R2" ]; then
+    echo "FAIL: p52a_r2_parity $MODE got '$GOT_R2', want '$WANT_R2'" >&2
+    exit 1
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops PIR=0/1 parity)"

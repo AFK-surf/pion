@@ -425,9 +425,14 @@ EOF
     "$PIONC" build --release -o "$TMP_DIR/inc_p2" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
   P2_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/inc_p2")"
   P2_OBJS="$(count_glob "$INC_CAS/obj" "*.o")"
-  echo "inc_cas_reg phase2 (PR#182 field-write invalidation) -> $P2_OUT (obj=$P2_OBJS)"
+  P2_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
+  echo "inc_cas_reg phase2 (PR#182 field-write invalidation) -> $P2_OUT (obj=$P2_OBJS units=$P2_MANS)"
   [ "$P2_OUT" = "inc_ok f=8 a=11 h=replaced_301 n=1" ] || { echo "FAIL: phase2 mismatch ($P2_OUT)" >&2; exit 1; }
-  [ "$P2_OBJS" = "5" ] || { echo "FAIL: phase2 expected obj=5 (a.o+b.o invalidated), got $P2_OBJS" >&2; exit 1; }
+  # Both a.pion and b.pion unit manifests MUST be invalidated and re-emitted (3 -> 5).
+  # Under PIR, a.pion's borrows are already conservative so its SSA can be byte-identical
+  # to phase 1 (SSA-level early cutoff reusing a.o: 4 objs, or 5 objs when legacy qbe re-emits).
+  [ "$P2_MANS" = "5" ] || { echo "FAIL: phase2 expected units=5 (a+b invalidated), got $P2_MANS" >&2; exit 1; }
+  [ "$P2_OBJS" = "4" ] || [ "$P2_OBJS" = "5" ] || { echo "FAIL: phase2 expected obj=4 or 5, got $P2_OBJS" >&2; exit 1; }
 
   # Phase 3 (P1 regression): Modify ONLY b.pion to overwrite xs[0] and push (realloc + drop old elem).
   # Same INC_CAS MUST re-emit a.pion via #feff -> sigs_hash (unit manifests 5 -> 7).
@@ -456,9 +461,10 @@ EOF
   [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
   # Both units are re-emitted (manifests 5 -> 7); a.pion's SSA comes out
   # byte-identical to phase 2 (its borrows were already conservative), so
-  # only b.pion's object is new (SSA-level early cutoff): objects 5 -> 6.
+  # only b.pion's object is new (SSA-level early cutoff): P2_OBJS + 1.
+  WANT_P3_OBJS=$((P2_OBJS + 1))
   [ "$P3_MANS" = "7" ] || { echo "FAIL: phase3 expected units=7 (a+b re-emitted), got $P3_MANS" >&2; exit 1; }
-  [ "$P3_OBJS" = "6" ] || { echo "FAIL: phase3 expected obj=6 (b.o new, identical a.o reused), got $P3_OBJS" >&2; exit 1; }
+  [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (b.o new, identical a.o reused), got $P3_OBJS" >&2; exit 1; }
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1
