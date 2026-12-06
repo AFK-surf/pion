@@ -64,6 +64,7 @@ struct PirEmit {
   noescape_local_clos : Map[String, Bool]
   noescape_local_aggs : Map[String, Bool]
   mut_vars : Map[String, Bool]
+  borrowed_mut_vars : Map[String, Bool]
   mut ssa_vals : Map[String, String]
   slots : Map[String, String]
   slot_tys : Map[String, Ty]
@@ -1611,7 +1612,11 @@ fn pir_get_slot(pe : PirEmit, name : String, ty : Ty) -> String {
   match pe.slots.get(name) {
     Some(s) => s
     None => {
-      let s = pir_alloc_rc_slot(pe, ty)
+      let s = if pe.borrowed_mut_vars.contains(name) {
+        pir_alloc_slot(pe.g, ty)
+      } else {
+        pir_alloc_rc_slot(pe, ty)
+      }
       pe.slots.set(name, s)
       pe.slot_tys.set(name, ty)
       s
@@ -6283,154 +6288,6 @@ fn pir_arms_all_tuple_or_wild(arms : Array[LArm], arity : Int) -> Bool {
 }
 
 ///|
-/// Zero-alloc `LSMatch` emitter when the scrutinee is a literal tuple
-/// `(e0, e1, ...)` and every arm is `LPWild` or `LPTuple(...)`, eliminating
-/// heap tuple boxing & RC churn on multi-value `match (a, b, ...)` dispatch.
-fn pir_emit_tuple_match_elems(
-  pe : PirEmit,
-  elems : Array[LExpr],
-  etys : Array[Ty],
-  arms : Array[LArm],
-  dest : String,
-  ty : Ty,
-) -> Unit {
-  let g = pe.g
-  pir_clear_oob_cache(pe)
-  if dest.length() > 0 {
-    let _ = pir_get_slot(pe, dest, ty)
-  }
-  pir_push_rc_scope(pe)
-  let scrut_temps : Array[(String, Ty)] = []
-  let elem_regs : Array[String] = []
-  let saved_pin = pe.pin_mut_fields
-  pe.pin_mut_fields = true
-  let mut k = 0
-  while k < elems.length() {
-    let ev = pir_emit_expr_borrowed(pe, elems[k], scrut_temps)
-    elem_regs.push(qbe_coerce_val(g, ev, etys[k]))
-    k = k + 1
-  }
-  pe.pin_mut_fields = saved_pin
-  let mut st_i = 0
-  while st_i < scrut_temps.length() {
-    pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-      name: "__mscrut",
-      ty: scrut_temps[st_i].1,
-      is_slot: false,
-      reg_or_slot: scrut_temps[st_i].0,
-    })
-    st_i = st_i + 1
-  }
-  let l_end = qbe_lbl(g, "pir_mend")
-  let mut any_fell = false
-  let mut i = 0
-  while i < arms.length() {
-    let is_last = i == arms.length() - 1
-    let is_uncond = match arms[i].pat {
-      LPWild => true
-      _ => false
-    }
-    let next_lbl = if is_last && is_uncond {
-      ""
-    } else if is_last {
-      qbe_lbl(g, "pir_munreach")
-    } else {
-      qbe_lbl(g, "pir_marm")
-    }
-    let arm_binds : Array[(String, Ty, String)] = []
-    match arms[i].pat {
-      LPWild => ()
-      LPTuple(subs) => {
-        let mut sj = 0
-        while sj < subs.length() {
-          pir_emit_pat_test(pe, subs[sj], elem_regs[sj], etys[sj], next_lbl, arm_binds)
-          sj = sj + 1
-        }
-      }
-      _ => ()
-    }
-    pir_push_rc_scope(pe)
-    let mut bi = 0
-    while bi < arm_binds.length() {
-      let (bname, bty, breg) = arm_binds[bi]
-      if pir_needs_rc(g, bty) {
-        qbe_rc_inc(g, breg, bty)
-      }
-      pir_bind_var(pe, bname, bty, breg)
-      pir_register_rc_local(pe, bname, bty, breg)
-      bi = bi + 1
-    }
-    let arm_flat_cleanup : Array[String] = []
-    let arm_eph_cleanup : Array[String] = []
-    let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup, arm_eph_cleanup)
-    if !g.block_term {
-      let arm_depth = pe.rc_scopes.length() - 1
-      let arm_moved : Array[(Int, Int)] = []
-      let arm_res : Option[QbeVal] = match arms[i].body.tail {
-        Some(te) =>
-          if dest.length() > 0 {
-            Some(pir_emit_expr_moving(pe, te, arm_depth, arm_moved))
-          } else {
-            let t : Array[(String, Ty)] = []
-            let _ = pir_emit_expr_borrowed(pe, te, t)
-            pir_drop_temps(pe, t)
-            None
-          }
-        None => None
-      }
-      match tail_flat_opt {
-        Some((tname, arr_temps)) => {
-          pe.flat_elem_ptrs.remove(tname)
-          pir_drop_temps(pe, arr_temps)
-        }
-        None => ()
-      }
-      pir_clear_flat_field_vals(pe, arm_flat_cleanup)
-      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
-      pir_pop_rc_scope_skip(pe, arm_moved)
-      if dest.length() > 0 {
-        match arm_res {
-          Some(v) => {
-            let slot = pir_get_slot(pe, dest, ty)
-            pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
-          }
-          None => ()
-        }
-      }
-      any_fell = true
-      qbe_emit_term2(g, "jmp ", l_end)
-    } else {
-      match tail_flat_opt {
-        Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
-        None => ()
-      }
-      pir_clear_flat_field_vals(pe, arm_flat_cleanup)
-      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
-      pir_pop_rc_scope(pe)
-    }
-    if next_lbl.length() > 0 {
-      qbe_emit_lbl(g, next_lbl)
-      if is_last {
-        qbe_emit_non_exhaustive_trap(g, pe.fn_span)
-      }
-    }
-    i = i + 1
-  }
-  if any_fell {
-    qbe_emit_lbl(g, l_end)
-    pir_pop_rc_scope(pe)
-    if dest.length() > 0 {
-      pir_register_rc_local(pe, dest, ty, "")
-    }
-  } else {
-    g.block_term = true
-    pir_pop_rc_scope(pe)
-  }
-  pir_clear_oob_cache(pe)
-}
-
-///|
-///|
 fn pir_emit_expr_into_tuple_slots(
   pe : PirEmit,
   e : LExpr,
@@ -6725,7 +6582,9 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
     LConstRef(_, _) => Some("__const")
     LLit("string", _, _) => Some("__const")
     LVar(v, _) =>
-      if !pe.mut_vars.contains(v) &&
+      if pe.borrowed_mut_vars.contains(v) {
+        Some("__const")
+      } else if !pe.mut_vars.contains(v) &&
         !pe.mut_param_set.contains(v) &&
         !pe.flat_elem_ptrs.contains(v) &&
         !pe.ephemeral_borrows.contains(v) &&
@@ -7404,16 +7263,25 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             None => l_expr_ty(e)
           }
       }
-      let v = pir_emit_expr_owned(pe, e)
-      let reg = qbe_coerce_val(g, v, ty)
-      let slot = pir_get_slot(pe, name, ty)
-      if pir_needs_rc(g, ty) {
-        let old = pir_load_slot(g, slot, ty)
+      if pe.borrowed_mut_vars.contains(name) {
+        let btemps : Array[(String, Ty)] = []
+        let v = pir_emit_expr_borrowed(pe, e, btemps)
+        let reg = qbe_coerce_val(g, v, ty)
+        let slot = pir_get_slot(pe, name, ty)
         pir_store_slot(g, slot, ty, reg)
-        qbe_rc_dec(g, old, ty)
-        pir_register_rc_local(pe, name, ty, reg)
+        pir_drop_temps(pe, btemps)
       } else {
-        pir_store_slot(g, slot, ty, reg)
+        let v = pir_emit_expr_owned(pe, e)
+        let reg = qbe_coerce_val(g, v, ty)
+        let slot = pir_get_slot(pe, name, ty)
+        if pir_needs_rc(g, ty) {
+          let old = pir_load_slot(g, slot, ty)
+          pir_store_slot(g, slot, ty, reg)
+          qbe_rc_dec(g, old, ty)
+          pir_register_rc_local(pe, name, ty, reg)
+        } else {
+          pir_store_slot(g, slot, ty, reg)
+        }
       }
       pir_clear_oob_cache(pe)
       if pe.bce_lin_env.length() > 0 {
@@ -9765,10 +9633,8 @@ fn pir_try_emit_fn_decl(
       return false
     }
   }
-  // Preserve legacy self-recursive TCO/TRMA (e.g. `gcd`, `sum_trma_r`) in P2
-  // until PIR has its own TCO/TRMA pass.
   let body_flags : Array[Bool] = [false, false]
-  if pir_block_calls_key(lfn.body, self_key) || !pir_body_eligible_flags(g, lg, lfn, body_flags) {
+  if !pir_body_eligible_flags(g, lg, lfn, body_flags) {
     let _ = QBE_PIR_FALLBACKS.fetch_add(1)
     return false
   }
@@ -9834,10 +9700,21 @@ fn pir_try_emit_fn_decl(
   } else {
     pre_mut_vars
   }
-  let opt_body = if !fd.is_verify && (body_flags[1] || did_inline_any) {
+  let rot_body = if !fd.is_verify && (body_flags[1] || did_inline_any) {
     pir_opt_rotate_block(inlined_body, mut_vars)
   } else {
     inlined_body
+  }
+  let borrowed_mut_vars : Map[String, Bool] = Map([])
+  let opt_body = if !fd.is_verify &&
+    mut_param_names.length() == 0 &&
+    pir_block_calls_key(rot_body, self_key) {
+    match pir_opt_tco_block(g, lfn, self_key, rot_body, mut_vars, borrowed_mut_vars) {
+      Some(tb) => tb
+      None => rot_body
+    }
+  } else {
+    rot_body
   }
   let noesc_locals = pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars)
   let noesc_aggs = pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars)
@@ -9850,6 +9727,7 @@ fn pir_try_emit_fn_decl(
     noescape_local_clos: noesc_locals,
     noescape_local_aggs: noesc_aggs,
     mut_vars: mut_vars,
+    borrowed_mut_vars: borrowed_mut_vars,
     ssa_vals: Map([]),
     slots: Map([]),
     slot_tys: Map([]),

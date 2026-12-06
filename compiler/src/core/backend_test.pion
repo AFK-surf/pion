@@ -8923,9 +8923,9 @@ test "p58c_tco_and_trma" {
     "fn sum_dbl(n : Int) -> Double {\n" +
     "  if n <= 0 { 0.0 } else { 1.5 + sum_dbl(n - 1) }\n" +
     "}\n" +
-    "fn side_fn(n : Int) -> Int { n + 1 }\n" +
-    "fn sum_side(n : Int) -> Int {\n" +
-    "  if n <= 0 { 0 } else { sum_side(n - 1) + side_fn(n) }\n" +
+    "fn side_fn(log : Array[Int], n : Int) -> Int { log.push(n); n + 1 }\n" +
+    "fn sum_side(log : Array[Int], n : Int) -> Int {\n" +
+    "  if n <= 0 { 0 } else { sum_side(log, n - 1) + side_fn(log, n) }\n" +
     "}\n" +
     "fn owned_rc(node : Node, d : Int) -> Int {\n" +
     "  if d <= 0 { 1 } else {\n" +
@@ -9227,23 +9227,41 @@ test "p135_qbe_stmt_scanners_cover_every_stmt" {
   assert_true(!qbe_stmts_has_trma_forbidden(p135_fn_body(pr, "range_trma_pure")), "pure for-range trma")
   // SLetTuple + SGuard + SFor + SForRange + SForIn + SDebugAssert: 6 pushes of `a`.
   assert_eq(qbe_count_arr_push_stmts(p135_fn_body(pr, "pushes"), "a"), 6)
-  // 2. Backend SSA: TCO / TRMA must back off (self call kept) exactly where the
-  //    scanners now see the hidden heap write / early return / shadowing.
+  // 2. Backend SSA: under legacy `PION_PIR=0`, TCO / TRMA must back off (self call kept)
+  //    where the legacy AST scanners see hidden heap writes / early returns / shadowing.
+  //    Under default PIR (`PION_PIR=1`), PIR handles invariant RC params, inner-loop
+  //    returns in TRMA, and lexically-resolved shadowed loop vars soundly via TCO/TRMA.
   let cr = check_source_files_with_imports("p135", ["p135.pion"], [src], [], true)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let is_pir = qbe_pir_is_enabled()
   for release in [false, true] {
     let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, release, false, []).ssa
     let heap = p135_fn_ssa(ssa, "range_heap")
-    assert_true(heap.contains("call $pion_pkg_p135_fn_range_heap("), heap)
+    if is_pir {
+      assert_true(
+        heap != "" && !heap.contains("call $pion_pkg_p135_fn_range_heap(") && heap.contains("$pion_rc_dec"),
+        heap,
+      )
+    } else {
+      assert_true(heap.contains("call $pion_pkg_p135_fn_range_heap("), heap)
+    }
     let pure = p135_fn_ssa(ssa, "range_pure")
     assert_true(pure != "" && !pure.contains("call $pion_pkg_p135_fn_range_pure("), pure)
     let guard_s = p135_fn_ssa(ssa, "range_guard")
-    assert_true(guard_s.contains("call $pion_pkg_p135_fn_range_guard("), guard_s)
+    if is_pir {
+      assert_true(guard_s != "" && !guard_s.contains("call $pion_pkg_p135_fn_range_guard("), guard_s)
+    } else {
+      assert_true(guard_s.contains("call $pion_pkg_p135_fn_range_guard("), guard_s)
+    }
     let trma = p135_fn_ssa(ssa, "range_trma_pure")
     assert_true(trma != "" && !trma.contains("call $pion_pkg_p135_fn_range_trma_pure("), trma)
     for nm in ["shadow_name", "forin_shadow_name", "cfor_shadow_name"] {
       let sh = p135_fn_ssa(ssa, nm)
-      assert_true(sh.contains("call $pion_pkg_p135_fn_" + nm + "("), sh)
+      if is_pir {
+        assert_true(sh != "" && !sh.contains("call $pion_pkg_p135_fn_" + nm + "("), sh)
+      } else {
+        assert_true(sh.contains("call $pion_pkg_p135_fn_" + nm + "("), sh)
+      }
     }
   }
   // 3. Runtime results.

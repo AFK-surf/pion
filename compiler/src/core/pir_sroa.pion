@@ -2446,3 +2446,198 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
   pir_drop_temps(pe, stop_temps)
   true
 }
+
+///|
+/// Zero-alloc `LSMatch` emitter when the scrutinee is a literal tuple
+/// `(e0, e1, ...)` and every arm is `LPWild` or `LPTuple(...)`, eliminating
+/// heap tuple boxing & RC churn on multi-value `match (a, b, ...)` dispatch
+/// while borrowing immutable element projections (0 `$pion_rc_inc`/`$pion_rc_dec`
+/// when pinned by an immutable anchor or `__mscrut` temp).
+fn pir_emit_tuple_match_elems(
+  pe : PirEmit,
+  elems : Array[LExpr],
+  etys : Array[Ty],
+  arms : Array[LArm],
+  dest : String,
+  ty : Ty,
+) -> Unit {
+  let g = pe.g
+  pir_clear_oob_cache(pe)
+  if dest.length() > 0 {
+    let _ = pir_get_slot(pe, dest, ty)
+  }
+  pir_push_rc_scope(pe)
+  let scrut_temps : Array[(String, Ty)] = []
+  let elem_regs : Array[String] = []
+  let elem_anchors : Array[String] = []
+  let pinned_added : Array[String] = []
+  let saved_pin = pe.pin_mut_fields
+  pe.pin_mut_fields = true
+  let mut k = 0
+  while k < elems.length() {
+    let prev_temps = scrut_temps.length()
+    let ev = pir_emit_expr_borrowed(pe, elems[k], scrut_temps)
+    let mut ev_in_temps = false
+    let mut ti = prev_temps
+    while ti < scrut_temps.length() {
+      if scrut_temps[ti].0 == ev.reg {
+        ev_in_temps = true
+      }
+      ti = ti + 1
+    }
+    let anc = match pir_borrowable_let_anchor(pe, elems[k]) {
+      Some(a) => a
+      None => if ev_in_temps { "__mscrut" } else { "" }
+    }
+    elem_regs.push(qbe_coerce_val(g, ev, etys[k]))
+    elem_anchors.push(anc)
+    if anc.length() > 0 && anc != "__const" && anc != "__mscrut" &&
+      !pe.pinned_borrow_anchors.contains(anc) {
+      pe.pinned_borrow_anchors.set(anc, true)
+      pinned_added.push(anc)
+    }
+    k = k + 1
+  }
+  pe.pin_mut_fields = saved_pin
+  let mut st_i = 0
+  while st_i < scrut_temps.length() {
+    pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
+      name: "__mscrut",
+      ty: scrut_temps[st_i].1,
+      is_slot: false,
+      reg_or_slot: scrut_temps[st_i].0,
+    })
+    st_i = st_i + 1
+  }
+  let l_end = qbe_lbl(g, "pir_mend")
+  let mut any_fell = false
+  let mut i = 0
+  while i < arms.length() {
+    let is_last = i == arms.length() - 1
+    let is_uncond = match arms[i].pat {
+      LPWild => true
+      _ => false
+    }
+    let next_lbl = if is_last && is_uncond {
+      ""
+    } else if is_last {
+      qbe_lbl(g, "pir_munreach")
+    } else {
+      qbe_lbl(g, "pir_marm")
+    }
+    let arm_binds : Array[(String, Ty, String)] = []
+    let arm_bind_anchors : Array[String] = []
+    match arms[i].pat {
+      LPWild => ()
+      LPTuple(subs) => {
+        let mut sj = 0
+        while sj < subs.length() {
+          let before_len = arm_binds.length()
+          pir_emit_pat_test(pe, subs[sj], elem_regs[sj], etys[sj], next_lbl, arm_binds)
+          let mut ab_i = before_len
+          while ab_i < arm_binds.length() {
+            arm_bind_anchors.push(elem_anchors[sj])
+            ab_i = ab_i + 1
+          }
+          sj = sj + 1
+        }
+      }
+      _ => ()
+    }
+    pir_push_rc_scope(pe)
+    let borrowed_names : Array[String] = []
+    let mut bi = 0
+    while bi < arm_binds.length() {
+      let (bname, bty, breg) = arm_binds[bi]
+      let banc = arm_bind_anchors[bi]
+      if banc.length() > 0 && !pe.mut_vars.contains(bname) && pir_needs_rc(g, bty) {
+        pir_bind_var(pe, bname, bty, breg)
+        pe.borrow_anchors.set(bname, banc)
+        borrowed_names.push(bname)
+      } else {
+        if pir_needs_rc(g, bty) {
+          qbe_rc_inc(g, breg, bty)
+        }
+        pir_bind_var(pe, bname, bty, breg)
+        pir_register_rc_local(pe, bname, bty, breg)
+      }
+      bi = bi + 1
+    }
+    let arm_flat_cleanup : Array[String] = []
+    let arm_eph_cleanup : Array[String] = []
+    let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup, arm_eph_cleanup)
+    if !g.block_term {
+      let arm_depth = pe.rc_scopes.length() - 1
+      let arm_moved : Array[(Int, Int)] = []
+      let arm_res : Option[QbeVal] = match arms[i].body.tail {
+        Some(te) =>
+          if dest.length() > 0 {
+            Some(pir_emit_expr_moving(pe, te, arm_depth, arm_moved))
+          } else {
+            let t : Array[(String, Ty)] = []
+            let _ = pir_emit_expr_borrowed(pe, te, t)
+            pir_drop_temps(pe, t)
+            None
+          }
+        None => None
+      }
+      match tail_flat_opt {
+        Some((tname, arr_temps)) => {
+          pe.flat_elem_ptrs.remove(tname)
+          pir_drop_temps(pe, arr_temps)
+        }
+        None => ()
+      }
+      pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
+      pir_pop_rc_scope_skip(pe, arm_moved)
+      if dest.length() > 0 {
+        match arm_res {
+          Some(v) => {
+            let slot = pir_get_slot(pe, dest, ty)
+            pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
+          }
+          None => ()
+        }
+      }
+      any_fell = true
+      qbe_emit_term2(g, "jmp ", l_end)
+    } else {
+      match tail_flat_opt {
+        Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
+        None => ()
+      }
+      pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
+      pir_pop_rc_scope(pe)
+    }
+    let mut rbi = 0
+    while rbi < borrowed_names.length() {
+      pe.borrow_anchors.remove(borrowed_names[rbi])
+      rbi = rbi + 1
+    }
+    if next_lbl.length() > 0 {
+      qbe_emit_lbl(g, next_lbl)
+      if is_last {
+        qbe_emit_non_exhaustive_trap(g, pe.fn_span)
+      }
+    }
+    i = i + 1
+  }
+  let mut pi = 0
+  while pi < pinned_added.length() {
+    pe.pinned_borrow_anchors.remove(pinned_added[pi])
+    pi = pi + 1
+  }
+  if any_fell {
+    qbe_emit_lbl(g, l_end)
+    pir_pop_rc_scope(pe)
+    if dest.length() > 0 {
+      pir_register_rc_local(pe, dest, ty, "")
+    }
+  } else {
+    g.block_term = true
+    pir_pop_rc_scope(pe)
+  }
+  pir_clear_oob_cache(pe)
+}
