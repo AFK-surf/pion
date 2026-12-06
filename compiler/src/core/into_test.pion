@@ -312,3 +312,324 @@ test "into: bracketed #[into] allowed without E_HABIT_RUST_ATTR while #[inline] 
   let cr_bad = check_source_files_full("main", ["main.pion"], [bad_src])
   assert_eq(into_has_code(cr_bad.diagnostics, "E_HABIT_RUST_ATTR"), true)
 }
+
+///|
+fn into_assert_clean(diags : Array[Diagnostic]) -> Unit {
+  if diags.length() > 0 {
+    abort("unexpected diagnostic " + diags[0].code + ": " + diags[0].message)
+  }
+}
+
+///|
+fn into_generic_prelude() -> String {
+  "pub struct ReadSignal[T] { pub v : T }\n" +
+  "pub fn ReadSignal::get[T](self : ReadSignal[T]) -> T { self.v }\n" +
+  "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+  "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+  "#into\npub fn Live::of_signal[T](s : ReadSignal[T]) -> Live[T] { Live::By(fn() -> T { s.get() }) }\n" +
+  "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n"
+}
+
+///|
+test "into: generic target binds the callee's own type parameter (fn + method, Tier 1 over Tier 2)" {
+  let src = into_generic_prelude() +
+    "struct View { id : Int }\n" +
+    "fn View::measured[K : Eq](self : View, into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn keyed[K : Eq](into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn use_it(v : View, s : ReadSignal[String]) -> Bool {\n" +
+    "  v.measured(\"abc\", \"abc\") && v.measured(s, \"x\") && keyed(42, 42) && keyed(s, \"x\")\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  // `s : ReadSignal[String]` picks Tier 1 `of_signal` (K = String), not Tier 2 `of_value`
+  // (which would give K = ReadSignal[String] and fail `probe : K = "x"`).
+  let mut n_sig = 0
+  let mut n_val = 0
+  let mut concrete = true
+  let ks = cr.tc.call_into_convs.keys()
+  let mut i = 0
+  while i < ks.length() {
+    match cr.tc.call_into_convs.get(ks[i]) {
+      Some(conv) => {
+        if conv.name == "of_signal" {
+          n_sig = n_sig + 1
+        }
+        if conv.name == "of_value" {
+          n_val = n_val + 1
+        }
+        if ty_has_tparam(conv.target_ty) {
+          concrete = false
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  assert_eq(n_sig, 2)
+  assert_eq(n_val, 2)
+  // Codegen sees the concrete target (`Live[String]` / `Live[Int]`), never `Live[K]`.
+  assert_eq(concrete, true)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+}
+
+///|
+test "into: generic target keeps direct passes, rejects bound failures, ambiguity and bare K" {
+  // A source that already fits `Live[K]` is passed as is (K = Int), never re-wrapped.
+  let direct =
+    into_generic_prelude() +
+    "fn keyed[K : Eq](into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn use_it(l : Live[Int]) -> Bool { keyed(l, 1) }\n"
+  let cr_d = check_source_files_full("main", ["main.pion"], [direct])
+  into_assert_clean(cr_d.diagnostics)
+  assert_eq(cr_d.tc.call_into_convs.length(), 0)
+
+  // The callee's `K : Eq` excludes the only converter: a type mismatch, not a silent pass.
+  let bound_bad =
+    into_generic_prelude() +
+    "struct NoEq { v : Int }\n" +
+    "fn keyed[K : Eq](into key : Live[K]) -> Int { let _ = key; 1 }\n" +
+    "fn use_it() -> Int { keyed(NoEq::{ v: 1 }) }\n"
+  let r_b = check_source_files("main", ["main.pion"], [bound_bad])
+  assert_eq(into_has_code(r_b.diagnostics, "E_TYPE_MISMATCH"), true)
+
+  // Two Tier 1 converters from `String` with different results stay ambiguous.
+  let amb =
+    "pub enum Live[T] { Is(T) }\n" +
+    "#into\nfn Live::of_str(s : String) -> Live[String] { Live::Is(s) }\n" +
+    "#into\nfn Live::of_len(s : String) -> Live[Int] { Live::Is(s.length()) }\n" +
+    "fn keyed[K](into key : Live[K]) -> Int { let _ = key; 1 }\n" +
+    "fn use_it() -> Int { keyed(\"abc\") }\n"
+  let r_a = check_source_files("main", ["main.pion"], [amb])
+  assert_eq(into_has_code(r_a.diagnostics, "E_AMBIGUOUS_INTO"), true)
+  assert_eq(into_has_msg(r_a.diagnostics, "Live::of_str"), true)
+  assert_eq(into_has_msg(r_a.diagnostics, "Live::of_len"), true)
+
+  // A bare `into x : K` is never a conversion target: `K` binds to the argument.
+  let bare =
+    into_generic_prelude() +
+    "fn any[K](into x : K) -> K { x }\n" +
+    "fn use_it() -> String { any(\"abc\") }\n"
+  let cr_bare = check_source_files_full("main", ["main.pion"], [bare])
+  into_assert_clean(cr_bare.diagnostics)
+  assert_eq(cr_bare.tc.call_into_convs.length(), 0)
+
+  // Still one hop: `A -> B` then `B -> Live[B]` is never chained into `Live[K]`.
+  let hop =
+    "pub enum Live[T] { Is(T) }\n" +
+    "struct A { v : Int }\n" +
+    "struct B { v : Int }\n" +
+    "#into\nfn B::from_a(a : A) -> B { B::{ v: a.v } }\n" +
+    "#into\nfn Live::of_b(b : B) -> Live[B] { Live::Is(b) }\n" +
+    "fn keyed[K](into key : Live[K]) -> Int { let _ = key; 1 }\n" +
+    "fn use_it(a : A) -> Int { keyed(a) }\n"
+  let r_h = check_source_files("main", ["main.pion"], [hop])
+  assert_eq(into_has_code(r_h.diagnostics, "E_TYPE_MISMATCH"), true)
+}
+
+///|
+test "into: generic target through optional named `into k? : Live[K]`" {
+  let src = into_generic_prelude() +
+    "fn opt_key[K : Eq](into k? : Live[K], probe~ : K) -> Bool {\n" +
+    "  match k { .Some(l) => l.read() == probe; .None => false }\n" +
+    "}\n" +
+    "fn use_it(s : ReadSignal[Int]) -> Bool {\n" +
+    "  opt_key(k=\"a\", probe=\"a\") && opt_key(k=s, probe=3) && !opt_key(probe=1)\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  let ks = cr.tc.call_into_convs.keys()
+  let mut i = 0
+  while i < ks.length() {
+    match cr.tc.call_into_convs.get(ks[i]) {
+      Some(conv) => assert_eq(ty_has_tparam(conv.target_ty), false)
+      None => ()
+    }
+    i = i + 1
+  }
+  assert_eq(cr.tc.call_into_convs.length(), 2)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+}
+
+///|
+fn into_dot_prelude() -> String {
+  "pub enum Align { Start; Center; End }\n" +
+  "pub enum Len { Px(Double); Auto }\n" +
+  "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+  "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+  "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n"
+}
+
+///|
+test "into: leading-dot variant reaches through a single #into hop (method, fn, payload, Option)" {
+  let src = into_dot_prelude() +
+    "struct View { id : Int }\n" +
+    "fn View::align(self : View, into a : Live[Align]) -> Int {\n" +
+    "  match a.read() { .Start => 0; .Center => 1; .End => 2 }\n" +
+    "}\n" +
+    "fn width(into l : Live[Len]) -> Double { match l.read() { .Px(x) => x; .Auto => -1.0 } }\n" +
+    "fn opt(into l : Live[Option[Align]]) -> Int { match l.read() { Some(_) => 1; None => 0 } }\n" +
+    "fn use_it(v : View) -> Double {\n" +
+    "  let n = v.align(.Center) + v.align(.Is(.End)) + v.align(.By(fn() { .Start }))\n" +
+    "  let o = opt(.Some(.Center)) + opt(.None)\n" +
+    "  width(.Px(12.0)) + width(.Auto) + (n + o).to_double()\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  // `.Center`, `.Px(..)`, `.Auto`, `.Some(..)`, `.None` convert; `.Is` / `.By` stay `Live` variants.
+  assert_eq(cr.tc.call_into_convs.length(), 5)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+}
+
+///|
+test "into: leading-dot through #into never guesses (ambiguous sources, two hops) and works on structs" {
+  // Two converters whose sources both have `.Center`: no guess, `.Center` is checked against `Live`.
+  let amb =
+    into_dot_prelude() +
+    "pub enum HAlign { Left; Center }\n" +
+    "#into\nfn Live::of_align(a : Align) -> Live[Align] { Live::Is(a) }\n" +
+    "pub enum Pick { A(Align); H(HAlign) }\n" +
+    "#into\nfn Pick::of_a(a : Align) -> Pick { Pick::A(a) }\n" +
+    "#into\nfn Pick::of_h(h : HAlign) -> Pick { Pick::H(h) }\n" +
+    "fn take(into p : Pick) -> Int { let _ = p; 1 }\n" +
+    "fn use_it() -> Int { take(.Center) }\n"
+  let r_amb = check_source_files("main", ["main.pion"], [amb])
+  assert_eq(into_has_msg(r_amb.diagnostics, "enum `Pick` has no variant `Center`"), true)
+
+  // Same source type reached by two converters is one candidate; Tier 1 then wins.
+  let dedup =
+    into_dot_prelude() +
+    "#into\nfn Live::of_align(a : Align) -> Live[Align] { Live::Is(a) }\n" +
+    "fn take(into a : Live[Align]) -> Int { let _ = a; 1 }\n" +
+    "fn use_it() -> Int { take(.End) }\n"
+  let cr_dd = check_source_files_full("main", ["main.pion"], [dedup])
+  into_assert_clean(cr_dd.diagnostics)
+  let ks = cr_dd.tc.call_into_convs.keys()
+  assert_eq(ks.length(), 1)
+  match cr_dd.tc.call_into_convs.get(ks[0]) {
+    Some(conv) => assert_eq(conv.name, "of_align")
+    None => abort("missing conv")
+  }
+
+  // `Live[Option[Align]]` with a bare `.Center` would need `Align -> Option -> Live`: rejected.
+  let two_hop =
+    into_dot_prelude() +
+    "fn opt(into l : Live[Option[Align]]) -> Int { let _ = l; 1 }\n" +
+    "fn use_it() -> Int { opt(.Center) }\n"
+  let r_two = check_source_files("main", ["main.pion"], [two_hop])
+  assert_eq(into_has_msg(r_two.diagnostics, "enum `Live` has no variant `Center`"), true)
+
+  // A struct target with a static converter from an enum.
+  let st =
+    into_dot_prelude() +
+    "struct Size { px : Double }\n" +
+    "#into\nfn Size::from_len(l : Len) -> Size { match l { .Px(x) => Size::{ px: x }; .Auto => Size::{ px: 0.0 } } }\n" +
+    "fn size(into s : Size) -> Double { s.px }\n" +
+    "fn use_it() -> Double { size(.Px(3.0)) + size(.Auto) }\n"
+  let cr_st = check_source_files_full("main", ["main.pion"], [st])
+  into_assert_clean(cr_st.diagnostics)
+
+  // Without `into`, nothing changes: `.Center` against `Live[Align]` stays an error.
+  let strict =
+    into_dot_prelude() +
+    "fn take(a : Live[Align]) -> Int { let _ = a; 1 }\n" +
+    "fn use_it() -> Int { take(.Center) }\n"
+  let r_s = check_source_files("main", ["main.pion"], [strict])
+  assert_eq(into_has_msg(r_s.diagnostics, "enum `Live` has no variant `Center`"), true)
+}
+
+///|
+test "into: generic target and leading-dot across packages (.pionsig imports)" {
+  let pkg_a_src =
+    "pub struct ReadSignal[T] { pub v : T }\n" +
+    "pub fn ReadSignal::get[T](self : ReadSignal[T]) -> T { self.v }\n" +
+    "pub enum Align { Start; Center; End }\n" +
+    "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+    "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+    "#into\npub fn Live::of_signal[T](s : ReadSignal[T]) -> Live[T] { Live::By(fn() -> T { s.get() }) }\n" +
+    "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n"
+  let cr_a = check_source_files_with_imports("pkg_a", ["a.pion"], [pkg_a_src], [], true)
+  into_assert_clean(cr_a.diagnostics)
+  let pkg_b_src =
+    "import \"pkg_a\" as a\n" +
+    "pub struct View { pub id : Int }\n" +
+    "pub fn View::measured[K : Eq](self : View, into key : a::Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "pub fn View::align(self : View, into al : a::Live[a::Align]) -> Int {\n" +
+    "  match al.read() { .Start => 0; .Center => 1; .End => 2 }\n" +
+    "}\n"
+  let cr_b = check_source_files_with_imports(
+    "pkg_b",
+    ["b.pion"],
+    [pkg_b_src],
+    [imported_pkg_new("pkg_a", cr_a.tc)],
+    true,
+  )
+  into_assert_clean(cr_b.diagnostics)
+  let pkg_c_src =
+    "import \"pkg_a\" as a\n" +
+    "import \"pkg_b\" as b\n" +
+    "pub fn render(v : b::View, s : a::ReadSignal[String]) -> Int {\n" +
+    "  let ok = v.measured(\"k\", \"k\") && v.measured(s, \"k\") && v.measured(7, 7)\n" +
+    "  if ok { v.align(.Center) } else { v.align(.End) }\n" +
+    "}\n"
+  let cr_c = check_source_files_with_imports(
+    "pkg_c",
+    ["c.pion"],
+    [pkg_c_src],
+    [imported_pkg_new("pkg_a", cr_a.tc), imported_pkg_new("pkg_b", cr_b.tc)],
+    true,
+  )
+  into_assert_clean(cr_c.diagnostics)
+  if cr_c.tc.call_into_convs.length() != 5 {
+    abort("expected 5 conversions, got " + cr_c.tc.call_into_convs.length().to_string())
+  }
+
+  // Cross-package bound failure on the callee's `K : Eq`.
+  let pkg_bad_src =
+    "import \"pkg_a\" as a\n" +
+    "import \"pkg_b\" as b\n" +
+    "struct NoEq { v : Int }\n" +
+    "pub fn bad(v : b::View) -> Bool { v.measured(NoEq::{ v: 1 }, NoEq::{ v: 1 }) }\n"
+  let cr_bad = check_source_files_with_imports(
+    "pkg_bad",
+    ["bad.pion"],
+    [pkg_bad_src],
+    [imported_pkg_new("pkg_a", cr_a.tc), imported_pkg_new("pkg_b", cr_b.tc)],
+    true,
+  )
+  assert_eq(cr_bad.diagnostics.length() > 0, true)
+}
+
+///|
+test "into: generic target with closures (annotated, deferred unannotated, sole argument)" {
+  let src =
+    "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+    "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+    "#into\npub fn Live::of_fn[T](f : () -> T) -> Live[T] { Live::By(f) }\n" +
+    "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n" +
+    "fn keyed[K : Eq](into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn solo[K](into key : Live[K]) -> K { key.read() }\n" +
+    "fn use_it() -> Bool {\n" +
+    "  keyed(fn() -> String { \"t\" }, \"t\") && keyed(fn() { 5 }, 5) && solo(fn() { \"a\" }) == \"a\"\n" +
+    "}\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  // Tier 1 `of_fn` (K = String / Int), never Tier 2 `of_value` (K = () -> String).
+  let ks = cr.tc.call_into_convs.keys()
+  let mut i = 0
+  while i < ks.length() {
+    match cr.tc.call_into_convs.get(ks[i]) {
+      Some(conv) => {
+        assert_eq(conv.name, "of_fn")
+        assert_eq(ty_has_tparam(conv.target_ty), false)
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  assert_eq(ks.length(), 3)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+}

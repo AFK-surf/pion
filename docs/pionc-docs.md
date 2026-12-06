@@ -50,6 +50,8 @@ Written fields must be `mut`. Overlapping places in one call are `E_VERIFY_ALIAS
 
 ### #into | into,conversion | §3.4 | `into` parameters and `#into` converters
 `#into pub fn M::from_int(v : Int) -> M` lets `fn walk(into d : M)` accept `walk(5)`; single hop.
+Generic targets bind from the converter's result: `fn f[K : Eq](into k : Live[K])` takes `f("a")` (`K = String`).
+A leading-dot argument not a variant of the target reaches the one converter source that has it: `into a : Live[Align]` takes `.Center`.
 
 ### .Variant | leading_dot,dot_variant | §3.3 | Leading-dot variants
 With a known expected enum/`Option`/`Result` type: `let c : Color = .Red`, `draw(mode=.Fill)`, patterns `.Red =>`.
