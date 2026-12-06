@@ -263,6 +263,7 @@ pub struct QbeGen {
   i32_literal_tables : Array[String]
   i32_literal_used_syms : Map[String, Bool]
   mut entry_symbol : String
+  mut init_symbol : String
   mut extern_c_syms : Option[Map[String, Bool]]
   /// Lazily built set of every `mname` for which `qbe_any_method_has_ret_default`
   /// holds (see `qbe_ret_default_methods`).
@@ -31658,6 +31659,7 @@ fn qbe_new_for_target_name(
     i32_literal_tables: [],
     i32_literal_used_syms: Map([]),
     entry_symbol: "",
+    init_symbol: "",
     extern_c_syms: None,
     ret_default_methods: None,
     dyn_vtables: [],
@@ -55158,9 +55160,12 @@ fn qbe_extern_c_syms(g : QbeGen) -> Map[String, Bool] {
       m.set(csym, true)
     }
   }
-  // `--entry-symbol` renames the exported entry point.
+  // `--entry-symbol` / `--init-symbol` export user-chosen C symbols.
   if g.entry_symbol.length() > 0 {
     m.set(g.entry_symbol, true)
+  }
+  if g.init_symbol.length() > 0 {
+    m.set(g.init_symbol, true)
   }
   g.extern_c_syms = Some(m)
   m
@@ -77589,13 +77594,17 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   j2_disable_mask : Int,
   emit_syms_sidecar : Bool,
   prof_sites~ : Bool = false,
+  init_symbol~ : String = "",
 ) -> QbeEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_wasm, target_name)
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !target_wasm
-  // Only the entry package exports the entry point (and keys it in the CAS).
+  // Only the entry package exports the entry/init points (and keys them in the CAS).
   if is_entry && !no_main {
     g.entry_symbol = entry_symbol
+  }
+  if is_entry && init_symbol.length() > 0 {
+    g.init_symbol = init_symbol
   }
   g.j2_disable_mask = j2_disable_mask
   let export_internals = tc.exports_internals
@@ -77628,6 +77637,9 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let init_sym = "$pion_" + g.pkg_prefix + "init_consts"
   let init_guard_sym = "$pion_" + g.pkg_prefix + "consts_inited"
   let has_init = const_decls.length() > 0 || tc.multi_pkg
+  let init_sym_matches_custom = is_entry &&
+    init_symbol.length() > 0 &&
+    "$" + init_symbol == init_sym
   let (init_consts_code, const_static_rhs) = if has_init {
     qbe_emit_init_consts_block(
       g,
@@ -77636,7 +77648,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       dep_pkg_names,
       init_sym,
       init_guard_sym,
-      tc.multi_pkg,
+      tc.multi_pkg || init_sym_matches_custom,
     )
   } else {
     ("", Map([]))
@@ -77775,6 +77787,20 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
 
   out.write_string(init_consts_code)
   out.write_builder(fns_buf)
+
+  if is_entry && init_symbol.length() > 0 {
+    if !has_init {
+      out.write_string("export function $")
+      out.write_string(init_symbol)
+      out.write_string("() {\n@start\n    ret\n}\n\n")
+    } else if !init_sym_matches_custom {
+      out.write_string("export function $")
+      out.write_string(init_symbol)
+      out.write_string("() {\n@start\n    call ")
+      out.write_string(init_sym)
+      out.write_string("()\n    ret\n}\n\n")
+    }
+  }
 
   let mut has_main = false
   if is_entry && !no_main {
@@ -78964,6 +78990,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   j2_disable_mask : Int,
   emit_syms_sidecar : Bool,
   prof_sites~ : Bool = false,
+  init_symbol~ : String = "",
 ) -> QbeUnitEmitResult {
   let tc = prep.tc
   let g = qbe_new_for_target_name(tc, release, true, target_name == "wasm32", target_name)
@@ -79003,10 +79030,13 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     }
     di = di + 1
   }
-  // Only the unit defining `main` exports the entry point; set before any
-  // function (and so any word table) is emitted.
+  // Only the unit defining `main` exports the entry point; only unit 0 exports
+  // `--init-symbol`. Set before any function (and so any word table) is emitted.
   if unit_has_main && !no_main {
     g.entry_symbol = entry_symbol
+  }
+  if unit_idx == 0 && init_symbol.length() > 0 {
+    g.init_symbol = init_symbol
   }
 
   let mut init_consts_code = ""
@@ -79232,6 +79262,20 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   }
   out.write_builder(fns_buf)
 
+  if unit_idx == 0 && init_symbol.length() > 0 {
+    if prep.const_units.length() == 0 {
+      out.write_string("export function $")
+      out.write_string(init_symbol)
+      out.write_string("() {\n@start\n    ret\n}\n\n")
+    } else if "$" + init_symbol != pkg_unit_init_all_sym {
+      out.write_string("export function $")
+      out.write_string(init_symbol)
+      out.write_string("() {\n@start\n    call ")
+      out.write_string(pkg_unit_init_all_sym)
+      out.write_string("()\n    ret\n}\n\n")
+    }
+  }
+
   if unit_has_main && !no_main {
     match tc.fns.get("main") {
       Some(minfo) => {
@@ -79333,6 +79377,7 @@ pub fn cli_compile_qbe_entry_opts(
   emit_syms~ : Bool = false,
   prof_sites~ : Bool = false,
   on_phase~ : Option[(String) -> Unit] = None,
+  init_symbol~ : String = "",
 ) -> Result[CompileQbeOut, String] {
   let checked = check_source_files_with_imports_mapped_plan(
     pkg_name, paths, sources, [], [], [], false, false, None, on_phase=on_phase,
@@ -79358,6 +79403,7 @@ pub fn cli_compile_qbe_entry_opts(
     j2_disable_mask,
     emit_syms,
     prof_sites=prof_sites,
+    init_symbol=init_symbol,
   )
   match on_phase {
     Some(observe) => observe("emit")
