@@ -1991,6 +1991,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let mut live_rc_inc = 0
   let mut stack_noesc_alloc = 0
   let mut stack_noesc_hdr3 = 0
+  let mut stack_noesc_hdr11 = 0
   let mut esc_alloc = 0
   let mut mut_alloc = 0
   let mut decode_jtbl = 0
@@ -2021,6 +2022,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
       if cur_fn.contains("stack_aggs_noescape(") {
         if ln.contains("$pion_alloc_uninit") { stack_noesc_alloc = stack_noesc_alloc + 1 }
         if ln.contains("storeh 3,") { stack_noesc_hdr3 = stack_noesc_hdr3 + 1 }
+        if ln.contains("storeh 11,") { stack_noesc_hdr11 = stack_noesc_hdr11 + 1 }
       }
       if cur_fn.contains("stack_agg_escaping(") && ln.contains("$pion_alloc_uninit") {
         esc_alloc = esc_alloc + 1
@@ -2042,7 +2044,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   assert_true(spring_drv_rc == 0, "spring_drv_rc=" + spring_drv_rc.to_string())
   assert_true(live_rc_inc == 1, "live_rc_inc=" + live_rc_inc.to_string())
   assert_true(stack_noesc_alloc == 0, "stack_noesc_alloc=" + stack_noesc_alloc.to_string())
-  assert_true(stack_noesc_hdr3 >= 5, "stack_noesc_hdr3=" + stack_noesc_hdr3.to_string())
+  assert_true(stack_noesc_hdr3 >= 2 && stack_noesc_hdr11 >= 3, "stack_noesc_hdr3=" + stack_noesc_hdr3.to_string() + " hdr11=" + stack_noesc_hdr11.to_string())
   assert_true(esc_alloc >= 1, "esc_alloc=" + esc_alloc.to_string())
   assert_true(mut_alloc >= 1, "mut_alloc=" + mut_alloc.to_string())
   assert_true(decode_jtbl >= 1, "decode_6way_lite must preserve jtbl, got " + decode_jtbl.to_string())
@@ -2077,7 +2079,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
     let mut k = 0
     while k < ls.length() {
       let l = ls[k]
-      if l.contains(hdr) {
+      if (starts_with_str(l, "function ") || starts_with_str(l, "export function ")) && l.contains(hdr) {
         on = true
       }
       if on {
@@ -2341,7 +2343,7 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
     let mut k = 0
     while k < ls.length() {
       let l = ls[k]
-      if l.contains(hdr) {
+      if (starts_with_str(l, "function ") || starts_with_str(l, "export function ")) && l.contains(hdr) {
         on = true
       }
       if on {
@@ -2436,5 +2438,141 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
     }
     mode = mode + 1
   }
+  qbe_set_pir_enabled(prev)
+}
+
+///|
+test "p4_pir_default_regressions" {
+  let prev = QBE_PIR_ENABLED.load() != 0
+  qbe_set_pir_enabled(true)
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let ls = split_lines(ssa)
+    let sb = StringBuilder()
+    let mut on = false
+    let mut k = 0
+    while k < ls.length() {
+      let l = ls[k]
+      if (starts_with_str(l, "function ") || starts_with_str(l, "export function ")) && l.contains(hdr) {
+        on = true
+      }
+      if on {
+        sb.write_string(l)
+        sb.write_char('\n')
+        if l == "}" {
+          break
+        }
+      }
+      k = k + 1
+    }
+    sb.to_string()
+  }
+
+  // 1. Default PIR regressions: tail Int match jtbl, flat val struct stack
+  //    promotion (`flags = 11`, 0 heap allocs on Array.push / Array.get),
+  //    and vmap.get(k).unwrap_or(def) -> `$pion_vmap_get_or_`.
+  let src =
+    #|val struct Edge {
+    #|  a : Int
+    #|  b : Int
+    #|  c : Int
+    #|}
+    #|pub fn tail_int_jtbl(k : Int) -> Int {
+    #|  match k {
+    #|    0 => 100
+    #|    1 => 101
+    #|    2 => 102
+    #|    3 => 103
+    #|    4 => 104
+    #|    5 => 105
+    #|    _ => 999
+    #|  }
+    #|}
+    #|pub fn flat_stack_copy(xs : Array[Edge], dst : Array[Edge]) -> Int {
+    #|  let p = Edge::{ a: 1, b: 2, c: 3 }
+    #|  dst.push(p)
+    #|  let e = xs[0]
+    #|  dst.push(e)
+    #|  dst[1] = dst[0]
+    #|  e.a + e.b + e.c
+    #|}
+    #|pub fn vmap_get_or_hot(m : Map[Int, Int], k : Int) -> Int {
+    #|  m.get(k).unwrap_or(42)
+    #|}
+    #|pub fn flat_copy_then_push(rows : Array[Edge]) -> Int {
+    #|  rows[1] = rows[0]
+    #|  rows.push(Edge::{ a: 8, b: 9, c: 10 })
+    #|  7
+    #|}
+    #|pub fn big_const_ints() -> Array[Int] {
+    #|  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    #|}
+    #|pub fn scan_space(s : String, start : Int, bound : Int) -> Int {
+    #|  let mut p = start
+    #|  while p < bound && s.code_unit_at(p) != 32 {
+    #|    p = p + 1
+    #|  }
+    #|  p
+    #|}
+  let cr = check_source_files_full("p4_reg", ["p4_reg.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let s_jtbl = extract_fn(res.ssa, "fn_tail_int_jtbl(")
+  assert_true(s_jtbl.contains("jtbl "), "tail_int_jtbl must emit O(1) jtbl:\n" + s_jtbl)
+  let s_flat = extract_fn(res.ssa, "fn_flat_stack_copy(")
+  assert_true(!s_flat.contains("pion_alloc_uninit"), "flat_stack_copy must have 0 heap allocs:\n" + s_flat)
+  assert_true(s_flat.contains("storeh 11, "), "flat_stack_copy must stamp POD stack flags=11:\n" + s_flat)
+  let s_vmap = extract_fn(res.ssa, "fn_vmap_get_or_hot(")
+  assert_true(s_vmap.contains("call $pion_vmap_get_or_"), "vmap_get_or_hot must call $pion_vmap_get_or_:\n" + s_vmap)
+  let s_push = extract_fn(res.ssa, "fn_flat_copy_then_push(")
+  assert_true(s_push.contains("pion_arr_push_flat_grow"), "flat_copy_then_push must NOT drop rows.push after rows[1] = rows[0]:\n" + s_push)
+  let s_big = extract_fn(res.ssa, "fn_big_const_ints(")
+  assert_true(s_big.contains("call $pion_arr_copy(") && res.ssa.contains("i32_literal_"), "big_const_ints must reuse static word table + $pion_arr_copy:\n" + s_big)
+  let s_scan = extract_fn(res.ssa, "fn_scan_space(")
+  assert_true(s_scan.contains("@scan_fast") && s_scan.contains("call $memchr("), "scan_space must emit @scan_fast + call $memchr:\n" + s_scan)
+
+  // 2. Cross-package generic IntMap[String] (P0 leak fix: `qualify_fn_info` in
+  //    `pir_resolve_citem` must preserve qualified `dep::IntMap` so `Map::new()`
+  //    monomorphizes `vm_Int_String` instead of `vm_Int_<error>`).
+  let dep_src =
+    #|pub struct IntMap[V] {
+    #|  inner : Map[Int, V]
+    #|}
+    #|pub fn IntMap::new[V]() -> IntMap[V] {
+    #|  IntMap::{ inner: Map::new() }
+    #|}
+    #|pub fn IntMap::set[V](self : IntMap[V], k : Int, v : V) -> Unit {
+    #|  self.inner.set(k, v)
+    #|}
+  let dep_cr = check_source_files_full("dep_im", ["dep_im.pion"], [dep_src])
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_imp = imported_pkg_new("dep_im", dep_cr.tc)
+  let app_src =
+    #|import "dep_im"
+    #|pub fn make_str_map() -> Int {
+    #|  let m : dep_im::IntMap[String] = dep_im::IntMap::new()
+    #|  m.set(1, "hello")
+    #|  1
+    #|}
+  let app_cr = check_source_files_with_imports("app_im", ["app_im.pion"], [app_src], [dep_imp], false)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let app_ssa = emit_qbe_package_with_tc_target(app_cr.pkg, app_cr.tc, true, "").ssa
+  assert_true(!app_ssa.contains("x3cerror_x3e"), "IntMap[String] mono must never emit <error> vmap:\n" + app_ssa)
+  assert_true(app_ssa.contains("pion_vmap_new_") && app_ssa.contains("_String"), "IntMap[String] mono must instantiate String vmap:\n" + app_ssa)
+
+  // 3. Deep left-nested `&&` chain (> 200 terms) must not stack-overflow `tc_pir_ast_expr_ok_d`.
+  let deep_sb = StringBuilder()
+  deep_sb.write_string("pub fn deep_and(x : Int) -> Bool {\n  x > 0")
+  let mut di = 1
+  while di < 300 {
+    deep_sb.write_string(" && x > ")
+    deep_sb.write_string(di.to_string())
+    di = di + 1
+  }
+  deep_sb.write_string("\n}\n")
+  let deep_cr = check_source_files_full("p4_deep", ["p4_deep.pion"], [deep_sb.to_string()])
+  assert_true(deep_cr.diagnostics.length() == 0, check_result_to_json(deep_cr.diagnostics))
+  let deep_ssa = emit_qbe_package_with_tc_target(deep_cr.pkg, deep_cr.tc, true, "").ssa
+  assert_true(deep_ssa.contains("fn_deep_and("), "deep_and must compile cleanly")
+
   qbe_set_pir_enabled(prev)
 }

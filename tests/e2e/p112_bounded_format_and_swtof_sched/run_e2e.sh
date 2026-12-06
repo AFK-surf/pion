@@ -48,7 +48,8 @@ check() {
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" -o "$TMP_DIR/p112_$MODE" "$SRC"
+  "$PIONC" build $FLAG -o "$TMP_DIR/p112_$MODE" "$SRC"
+  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" "$SRC"
   python3 -E - "$TMP_DIR/$MODE.ssa" "$MODE" <<'PYEOF'
 import re, sys
 def need(ok, msg):

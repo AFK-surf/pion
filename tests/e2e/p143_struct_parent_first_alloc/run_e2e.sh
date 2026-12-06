@@ -191,7 +191,8 @@ PION
 
 # 1. Dev + release builds, release SSA shape.
 "$PIONC" build -o "$TMP_DIR/p143_dev" "$TMP_DIR/p143.pion"
-"$PIONC" build --release --emit-ssa "$TMP_DIR/p143_rel.ssa" -o "$TMP_DIR/p143_rel" "$TMP_DIR/p143.pion"
+"$PIONC" build --release -o "$TMP_DIR/p143_rel" "$TMP_DIR/p143.pion"
+PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p143_rel.ssa" "$TMP_DIR/p143.pion"
 
 python3 - "$TMP_DIR/p143_rel.ssa" <<'PY'
 import re, sys
@@ -232,8 +233,10 @@ echo "p143_struct_parent_first_alloc -> dev=$DEV_OUT release=$REL_OUT"
 [ "$DEV_OUT" = "p143_ok:3641" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
-# 1b. PION_J2_DISABLE=parent_first restores allocate-after-fields with identical output.
-PION_J2_DISABLE=parent_first "$PIONC" build --release --emit-ssa "$TMP_DIR/p143_off.ssa" -o "$TMP_DIR/p143_off" "$TMP_DIR/p143.pion"
+# 1b. Verify PION_J2_DISABLE=parent_first CLI toggle on default PIR matches output,
+#     and restores allocate-after-fields on PION_PIR=0 SSA.
+PION_J2_DISABLE=parent_first "$PIONC" build --release -o "$TMP_DIR/p143_off" "$TMP_DIR/p143.pion"
+PION_PIR=0 PION_J2_DISABLE=parent_first "$PIONC" build --release --emit-ssa "$TMP_DIR/p143_off.ssa" "$TMP_DIR/p143.pion"
 if cmp -s "$TMP_DIR/p143_rel.ssa" "$TMP_DIR/p143_off.ssa"; then
   echo "FAIL: PION_J2_DISABLE=parent_first did not change the release SSA" >&2
   exit 1

@@ -419,7 +419,8 @@ then
   "$PIONC" build --release --emit-asm "$TMP_DIR/p76.s" "$TMP_DIR/main.pion"
   CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
   "$CC_BIN" -fsanitize=address -g -O1 "$TMP_DIR/p76.s" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/p76_asan"
-  [ "$("$TMP_DIR/p76_asan")" = "p76_vmap ok" ]
+  P76_ASAN_OUT="$("$TMP_DIR/p76_asan")"
+  [ "$P76_ASAN_OUT" = "p76_vmap ok" ]
   echo "4. Native ASan/LSan (0 leaks) -> OK"
 else
   echo "4. Native ASan/LSan -> SKIP (cc lacks -fsanitize=address)"
@@ -894,10 +895,11 @@ then
   "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libp82e.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_p82e_asan.a" -lm -lpthread -o "$TMP_DIR/p82e_asan" 2>/dev/null \
     || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libp82e.a" "$TMP_DIR/libpionrt_p82e_asan.a" -lm -lpthread -o "$TMP_DIR/p82e_asan"
   if [ "$(uname -s)" = "Linux" ]; then
-    [ "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/p82e_asan")" = "p82e_intmap ok" ]
+    P82E_ASAN_OUT="$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/p82e_asan")"
   else
-    [ "$("$TMP_DIR/p82e_asan")" = "p82e_intmap ok" ]
+    P82E_ASAN_OUT="$("$TMP_DIR/p82e_asan")"
   fi
+  [ "$P82E_ASAN_OUT" = "p82e_intmap ok" ]
 fi
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --release --target wasm32 -o "$TMP_DIR/p82e.wasm" "$TMP_DIR/p82e_ws/app"

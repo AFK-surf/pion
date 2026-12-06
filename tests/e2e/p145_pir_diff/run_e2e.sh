@@ -2130,4 +2130,54 @@ for TSPEC in \
   done
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops PIR=0/1 parity)"
+# P4 Astra R1 P0 regression: flat-array copy `rows[1] = rows[0]` followed by
+# `rows.push(...)` and a constant tail must execute `rows.push` on both Native
+# and Wasm32 across dev/release and PIR=0/1.
+cat > "$TMP_DIR/p4_flat_copy_push.pion" <<'PION'
+val struct Row {
+  x : Int
+  y : Int
+  z : Int
+}
+
+pub fn change(rows : Array[Row]) -> Int {
+  rows[1] = rows[0]
+  rows.push(Row::{ x: 8, y: 9, z: 10 })
+  7
+}
+
+pub fn main(world : World) -> Int {
+  let rows : Array[Row] = [Row::{ x: 1, y: 2, z: 3 }, Row::{ x: 4, y: 5, z: 6 }]
+  let fs : Array[(Array[Row]) -> Int] = [change]
+  let r = fs[0](rows)
+  io_println(world, r.to_string() + ":" + rows.length().to_string() + ":" + rows[1].x.to_string() + ":" + rows[2].z.to_string())
+  0
+}
+PION
+
+for PIR in 0 1; do
+  for MODE in dev rel; do
+    FLAG=""
+    [ "$MODE" = "rel" ] && FLAG="--release"
+    PBIN="$TMP_DIR/p4_fcp_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_fcp_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p4_flat_copy_push.pion"
+    POUT="$("$PBIN")"
+    if [ "$POUT" != "7:3:1:10" ]; then
+      echo "FAIL: p4_flat_copy_push native PIR=$PIR $MODE got '$POUT', want '7:3:1:10'" >&2
+      exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+      PWASM="$TMP_DIR/p4_fcp_${PIR}_${MODE}.wasm"
+      PION_CACHE_DIR="$TMP_DIR/cas_fcpw_${PIR}_${MODE}" PION_PIR="$PIR" \
+        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p4_flat_copy_push.pion"
+      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+      if [ "$WOUT" != "7:3:1:10" ]; then
+        echo "FAIL: p4_flat_copy_push wasm32 PIR=$PIR $MODE got '$WOUT', want '7:3:1:10'" >&2
+        exit 1
+      fi
+    fi
+  done
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push PIR=0/1 parity)"

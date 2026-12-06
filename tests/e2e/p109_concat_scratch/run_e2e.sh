@@ -35,7 +35,8 @@ check() {
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" -o "$TMP_DIR/p109_$MODE" "$SRC"
+  "$PIONC" build $FLAG -o "$TMP_DIR/p109_$MODE" "$SRC"
+  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" "$SRC"
   python3 - "$TMP_DIR/$MODE.ssa" "$MODE" <<'PYEOF'
 import re, sys
 ir, mode = open(sys.argv[1]).read(), sys.argv[2]

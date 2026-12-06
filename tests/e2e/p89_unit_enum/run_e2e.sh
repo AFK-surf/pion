@@ -1120,6 +1120,10 @@ pub struct Pair {
   b : String
 }
 
+pub fn mk_pair(a : String, b : String) -> Pair {
+  Pair::{ a: a, b: b }
+}
+
 pub struct Flat {
   x : Int
   y : Int
@@ -1207,6 +1211,10 @@ import "aa3lib"
 pub struct Pair {
   a : String
   b : String
+}
+
+pub fn mk_pair(a : String, b : String) -> Pair {
+  Pair::{ a: a, b: b }
 }
 
 pub enum Shape {

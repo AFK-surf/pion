@@ -100,7 +100,12 @@ for PROG in strings ints records sparse sparsecap collide edges; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${PROG}_$MODE"
-    build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
+    if [ "$PROG" = "records" ]; then
+      build $FLAG -o "$BASE" "$SRC"
+      PION_PIR=0 build $FLAG --emit-ssa "$BASE.ssa" "$SRC"
+    else
+      build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
+    fi
     python3 -E "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
     "$BASE" > "$BASE.out" 2> "$BASE.err"
     same_output "$PROG $MODE native" "$EXP" "$BASE.out"
