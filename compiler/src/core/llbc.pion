@@ -1081,51 +1081,26 @@ fn l_is_mutating_builtin(m : String) -> Bool {
 }
 
 ///|
-/// Whether `callee` is a pure enum variant constructor (cannot mutate heap state).
-fn l_is_pure_ctor_callee(tc : TypeChecker, callee : Expr) -> Bool {
-  match callee {
-    EIdent(n, _) =>
-      n == "Some" ||
-      n == "Ok" ||
-      n == "Err" ||
-      (!tc.fns.contains(n) &&
-        !tc.extern_fns.contains(n) &&
-        tc.variant_to_enum.contains(n))
-    EPath(q, m, _) =>
-      (q == "Option" && m == "Some") ||
-      (q == "Result" && (m == "Ok" || m == "Err")) ||
-      tc.enums.contains(q)
-    _ => false
-  }
-}
-
-///|
-/// Whether evaluating `e` may write a variable or (in `pir_mode`) mutate heap
-/// state (struct `mut` fields, arrays, maps, globals) via a call.
-fn l_expr_writes_in(pir_mode : Bool, tc : TypeChecker, e : Expr) -> Bool {
+/// Whether evaluating `e` may write a variable (a `mut` argument, a `mut self`
+/// call, a mutating builtin, or an assignment inside a nested block).
+fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
   match e {
     EMutArg(_, _) => true
     EMethodCall(obj, m, args, sp) =>
-      (pir_mode && m != "length" && m != "is_empty") ||
       tc_mut_recv_contains(tc, sp) ||
       l_is_mutating_builtin(m) ||
-      l_expr_writes_in(pir_mode, tc, obj) ||
-      l_exprs_write_in(pir_mode, tc, args)
-    ECall(callee, args, _) =>
-      (pir_mode && !l_is_pure_ctor_callee(tc, callee)) ||
-      l_expr_writes_in(pir_mode, tc, callee) ||
-      l_exprs_write_in(pir_mode, tc, args)
-    EUnary(_, x, _) => l_expr_writes_in(pir_mode, tc, x)
-    EBinary(_, x, y, _) =>
-      l_expr_writes_in(pir_mode, tc, x) || l_expr_writes_in(pir_mode, tc, y)
-    EField(x, _, _) => l_expr_writes_in(pir_mode, tc, x)
-    EIndex(x, y, _) =>
-      l_expr_writes_in(pir_mode, tc, x) || l_expr_writes_in(pir_mode, tc, y)
-    EArrayLit(es, _) => l_exprs_write_in(pir_mode, tc, es)
-    ETuple(es, _) => l_exprs_write_in(pir_mode, tc, es)
+      l_expr_writes(tc, obj) ||
+      l_exprs_write(tc, args)
+    ECall(callee, args, _) => l_expr_writes(tc, callee) || l_exprs_write(tc, args)
+    EUnary(_, x, _) => l_expr_writes(tc, x)
+    EBinary(_, x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
+    EField(x, _, _) => l_expr_writes(tc, x)
+    EIndex(x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
+    EArrayLit(es, _) => l_exprs_write(tc, es)
+    ETuple(es, _) => l_exprs_write(tc, es)
     EStructLit(_, base, fs, _) => {
       let bw = match base {
-        Some(x) => l_expr_writes_in(pir_mode, tc, x)
+        Some(x) => l_expr_writes(tc, x)
         None => false
       }
       if bw {
@@ -1133,28 +1108,28 @@ fn l_expr_writes_in(pir_mode : Bool, tc : TypeChecker, e : Expr) -> Bool {
       }
       let mut i = 0
       while i < fs.length() {
-        if l_expr_writes_in(pir_mode, tc, fs[i].value) {
+        if l_expr_writes(tc, fs[i].value) {
           return true
         }
         i = i + 1
       }
       false
     }
-    EDotVariant(_, es, _) => l_exprs_write_in(pir_mode, tc, es)
+    EDotVariant(_, es, _) => l_exprs_write(tc, es)
     EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
-    EIs(x, _, _) => l_expr_writes_in(pir_mode, tc, x)
-    ETry(x, _) => l_expr_writes_in(pir_mode, tc, x)
-    EMove(x, _) => l_expr_writes_in(pir_mode, tc, x)
-    ENamedArg(_, _, x, _) => l_expr_writes_in(pir_mode, tc, x)
+    EIs(x, _, _) => l_expr_writes(tc, x)
+    ETry(x, _) => l_expr_writes(tc, x)
+    EMove(x, _) => l_expr_writes(tc, x)
+    ENamedArg(_, _, x, _) => l_expr_writes(tc, x)
     _ => false
   }
 }
 
 ///|
-fn l_exprs_write_in(pir_mode : Bool, tc : TypeChecker, es : Array[Expr]) -> Bool {
+fn l_exprs_write(tc : TypeChecker, es : Array[Expr]) -> Bool {
   let mut i = 0
   while i < es.length() {
-    if l_expr_writes_in(pir_mode, tc, es[i]) {
+    if l_expr_writes(tc, es[i]) {
       return true
     }
     i = i + 1
@@ -1163,13 +1138,168 @@ fn l_exprs_write_in(pir_mode : Bool, tc : TypeChecker, es : Array[Expr]) -> Bool
 }
 
 ///|
-fn l_expr_writes(b : LB, tc : TypeChecker, e : Expr) -> Bool {
-  l_expr_writes_in(b.g.pir_mode, tc, e)
+/// Whether `ECall` at `call_sp` was resolved by the typechecker to a pure enum
+/// variant constructor (never a user function, extern function, closure, or
+/// `fn Enum::method(...)` static method).
+fn l_is_pure_ctor_callee(tc : TypeChecker, call_sp : Span) -> Bool {
+  rm_contains(tc.resolved_method_calls, call_sp, RM_TAG_CTOR)
 }
 
 ///|
-fn l_exprs_write(b : LB, tc : TypeChecker, es : Array[Expr]) -> Bool {
-  l_exprs_write_in(b.g.pir_mode, tc, es)
+/// Whether evaluating `e` may mutate heap state (struct `mut` fields, arrays,
+/// maps, etc.) via a non-constructor call (used in `pir_mode` only to snapshot
+/// earlier operands that actually read mutable heap memory).
+fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
+  match e {
+    EMethodCall(obj, m, args, _) =>
+      (m != "length" && m != "is_empty") ||
+      l_expr_writes_heap(tc, obj) ||
+      l_exprs_write_heap(tc, args)
+    ECall(callee, args, sp) =>
+      !l_is_pure_ctor_callee(tc, sp) ||
+      l_expr_writes_heap(tc, callee) ||
+      l_exprs_write_heap(tc, args)
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) | ENamedArg(_, _, x, _) =>
+      l_expr_writes_heap(tc, x)
+    EBinary(_, x, y, _) | EIndex(x, y, _) =>
+      l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
+    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) =>
+      l_exprs_write_heap(tc, es)
+    EStructLit(_, base, fs, _) => {
+      let bw = match base {
+        Some(x) => l_expr_writes_heap(tc, x)
+        None => false
+      }
+      if bw {
+        return true
+      }
+      let mut i = 0
+      while i < fs.length() {
+        if l_expr_writes_heap(tc, fs[i].value) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
+  let mut i = 0
+  while i < es.length() {
+    if l_expr_writes_heap(tc, es[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Whether deferred emission of `v` reads mutable heap state (`mut` struct
+/// fields or mutable-container `LPure` queries) that a later heap-mutating call
+/// could overwrite in place. Local variables (`LVar`) and literals (`LLit`)
+/// cannot be reassigned by a non-`mut`-arg call and return `false` in O(1).
+fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
+  match v {
+    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) => false
+    LField(obj, fname, sty, _) => {
+      let is_mut_field = match sty {
+        TStruct(gname, _) =>
+          match lg_struct(b.g, gname) {
+            Some(si) => {
+              let mut found_mut = false
+              let mut i = 0
+              while i < si.field_names.length() {
+                if si.field_names[i] == fname {
+                  found_mut = i < si.field_muts.length() && si.field_muts[i]
+                  break
+                }
+                i = i + 1
+              }
+              found_mut
+            }
+            None => true
+          }
+        _ => false
+      }
+      is_mut_field || l_lexpr_reads_mut_heap(b, obj)
+    }
+    LUn(_, x, _) | LTupleGet(x, _, _) => l_lexpr_reads_mut_heap(b, x)
+    LBin(_, l, r, _) =>
+      l_lexpr_reads_mut_heap(b, l) || l_lexpr_reads_mut_heap(b, r)
+    LIte(c, t, el, _) =>
+      l_lexpr_reads_mut_heap(b, c) ||
+      l_lexpr_reads_mut_heap(b, t) ||
+      l_lexpr_reads_mut_heap(b, el)
+    LPure(pname, args, _) => {
+      if pname.starts_with("Pion.Array.") ||
+        pname.starts_with("Pion.FixedArray.") ||
+        pname.starts_with("Pion.Map.") ||
+        pname.starts_with("Pion.Bytes.") ||
+        pname.starts_with("Pion.StringBuilder.") {
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if l_lexpr_reads_mut_heap(b, args[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if l_lexpr_reads_mut_heap(b, es[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Snapshots `v` if `later` may write locals, or (in `pir_mode`) if `v` reads
+/// mutable heap memory and `later` may call heap-mutating code.
+fn lb_snap_for_expr(b : LB, tc : TypeChecker, v : LExpr, later : Expr) -> LExpr {
+  if l_expr_writes(tc, later) {
+    return lb_snapshot(b, v)
+  }
+  if b.g.pir_mode && l_lexpr_reads_mut_heap(b, v) && l_expr_writes_heap(tc, later) {
+    return lb_snapshot(b, v)
+  }
+  v
+}
+
+///|
+/// Snapshots `v` if any `es[start..]` may write locals, or (in `pir_mode`) if
+/// `v` reads mutable heap memory and any `es[start..]` may call heap-mutating code.
+fn lb_snap_for_exprs(b : LB, tc : TypeChecker, v : LExpr, es : Array[Expr], start : Int) -> LExpr {
+  let mut j = start
+  while j < es.length() {
+    if l_expr_writes(tc, es[j]) {
+      return lb_snapshot(b, v)
+    }
+    j = j + 1
+  }
+  if b.g.pir_mode && l_lexpr_reads_mut_heap(b, v) {
+    j = start
+    while j < es.length() {
+      if l_expr_writes_heap(tc, es[j]) {
+        return lb_snapshot(b, v)
+      }
+      j = j + 1
+    }
+  }
+  v
 }
 
 ///|
@@ -1189,22 +1319,13 @@ fn lb_snapshot(b : LB, v : LExpr) -> LExpr {
 
 ///|
 /// Lowers `es` left to right; an operand is snapshotted when a later operand
-/// may write variables.
+/// may write variables (or mutable heap memory read by the operand in `pir_mode`).
 fn lb_exprs(b : LB, es : Array[Expr]) -> Array[LExpr] {
   let out : Array[LExpr] = []
   let mut i = 0
   while i < es.length() {
     let v = lb_expr(b, es[i])
-    let mut later_writes = false
-    let mut j = i + 1
-    while j < es.length() {
-      if l_expr_writes(b, b.tc, es[j]) {
-        later_writes = true
-        break
-      }
-      j = j + 1
-    }
-    out.push(if later_writes { lb_snapshot(b, v) } else { v })
+    out.push(lb_snap_for_exprs(b, b.tc, v, es, i + 1))
     i = i + 1
   }
   out
@@ -1392,7 +1513,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     }
     EIndex(obj, idx, sp) => {
       let ov = lb_expr(b, obj)
-      let ov2 = if l_expr_writes(b, b.tc, idx) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = lb_snap_for_expr(b, b.tc, ov, idx)
       let iv = lb_expr(b, idx)
       let ty = lb_expr_ty(b, e)
       let n = lb_temp(b, ty)
@@ -1683,7 +1804,7 @@ fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LE
     return LVar(n, TBool)
   }
   let lv0 = lb_expr(b, l)
-  let lv = if l_expr_writes(b, b.tc, r) { lb_snapshot(b, lv0) } else { lv0 }
+  let lv = lb_snap_for_expr(b, b.tc, lv0, r)
   let rv = lb_expr(b, r)
   lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
 }
@@ -1717,16 +1838,21 @@ fn lb_struct_lit(
     fexprs.push(fields[i].value)
     i = i + 1
   }
-  let writes = l_exprs_write(b, b.tc, fexprs)
   let mut base_v : Option[LExpr] = None
   let snap_mut : Map[String, LExpr] = Map::new()
   let qp = split_qual_name(gname)
   match base {
     Some(bx) => {
+      let local_w = l_exprs_write(b.tc, fexprs)
+      let heap_w = b.g.pir_mode && !local_w && l_exprs_write_heap(b.tc, fexprs)
       let v = lb_expr(b, bx)
-      let bv = if writes { lb_snapshot(b, v) } else { lb_atom(b, v) }
+      let bv = if local_w || (heap_w && l_lexpr_reads_mut_heap(b, v)) {
+        lb_snapshot(b, v)
+      } else {
+        lb_atom(b, v)
+      }
       base_v = Some(bv)
-      if b.g.pir_mode && writes {
+      if b.g.pir_mode && (local_w || heap_w) {
         let mut mi = 0
         while mi < si.field_names.length() {
           if mi < si.field_muts.length() && si.field_muts[mi] {
@@ -2105,14 +2231,37 @@ fn lb_call_args(
         b.tc
       }
       let w = match slots[j] {
-        EMutArg(p, _) => l_expr_writes(b, w_tc, p)
-        x => l_expr_writes(b, w_tc, x)
+        EMutArg(p, _) => l_expr_writes(w_tc, p)
+        x => l_expr_writes(w_tc, x)
       }
       if w {
         later_writes = true
         break
       }
       j = j + 1
+    }
+    let mut later_heap = false
+    if !later_writes && b.g.pir_mode {
+      let mut hj = i + 1
+      while hj < slots.length() {
+        let w_tc = if hj < from_default.length() && from_default[hj] && def_pkg.length() > 0 && def_pkg != b.pkg {
+          match lg_tc(b.g, def_pkg) {
+            Some(ftc) => ftc
+            None => b.tc
+          }
+        } else {
+          b.tc
+        }
+        let hw = match slots[hj] {
+          EMutArg(p, _) => l_expr_writes_heap(w_tc, p)
+          x => l_expr_writes_heap(w_tc, x)
+        }
+        if hw {
+          later_heap = true
+          break
+        }
+        hj = hj + 1
+      }
     }
     let inner = match a {
       EMutArg(p, _) => p
@@ -2122,7 +2271,7 @@ fn lb_call_args(
       match lb_place(b, inner) {
         Some(pl) => {
           let v = lb_place_read(b, pl)
-          args.push(AMut(if later_writes { lb_snapshot(b, v) } else { v }))
+          args.push(AMut(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v)) { lb_snapshot(b, v) } else { v }))
           places.push(pl)
         }
         None => {
@@ -2172,7 +2321,7 @@ fn lb_call_args(
       } else {
         v0
       }
-      args.push(AVal(if later_writes { lb_snapshot(b, v1) } else { v1 }))
+      args.push(AVal(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v1)) { lb_snapshot(b, v1) } else { v1 }))
     }
     i = i + 1
   }
@@ -2369,16 +2518,7 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
       Some(conv) => lb_apply_into_conv(b, v0, conv, sp)
       None => v0
     }
-    let mut later_writes = false
-    let mut j = i + 1
-    while j < es.length() {
-      if l_expr_writes(b, b.tc, es[j]) {
-        later_writes = true
-        break
-      }
-      j = j + 1
-    }
-    out.push(if later_writes { lb_snapshot(b, v) } else { v })
+    out.push(lb_snap_for_exprs(b, b.tc, v, es, i + 1))
     i = i + 1
   }
   out
@@ -2386,15 +2526,62 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
 
 ///|
 /// Whether an argument expression (unwrapping `ENamedArg` / `EMutArg`) writes variables.
-fn l_arg_writes(b : LB, tc : TypeChecker, a : Expr) -> Bool {
+fn l_arg_writes(tc : TypeChecker, a : Expr) -> Bool {
   let inner = match a {
     ENamedArg(_, _, x, _) => x
     x => x
   }
   match inner {
-    EMutArg(p, _) => l_expr_writes(b, tc, p)
-    x => l_expr_writes(b, tc, x)
+    EMutArg(p, _) => l_expr_writes(tc, p)
+    x => l_expr_writes(tc, x)
   }
+}
+
+///|
+fn l_arg_writes_heap(tc : TypeChecker, a : Expr) -> Bool {
+  let inner = match a {
+    ENamedArg(_, _, x, _) => x
+    x => x
+  }
+  match inner {
+    EMutArg(p, _) => l_expr_writes_heap(tc, p)
+    x => l_expr_writes_heap(tc, x)
+  }
+}
+
+///|
+fn lb_snap_for_args(
+  b : LB,
+  tc : TypeChecker,
+  v : LExpr,
+  args : Array[Expr],
+  start : Int,
+  def_local : Bool,
+  def_heap : Bool,
+) -> LExpr {
+  if def_local {
+    return lb_snapshot(b, v)
+  }
+  let mut j = start
+  while j < args.length() {
+    if l_arg_writes(tc, args[j]) {
+      return lb_snapshot(b, v)
+    }
+    j = j + 1
+  }
+  if b.g.pir_mode && l_lexpr_reads_mut_heap(b, v) {
+    if def_heap {
+      return lb_snapshot(b, v)
+    }
+    j = start
+    while j < args.length() {
+      if l_arg_writes_heap(tc, args[j]) {
+        return lb_snapshot(b, v)
+      }
+      j = j + 1
+    }
+  }
+  v
 }
 
 ///|
@@ -2474,6 +2661,7 @@ fn lb_call_user(
     None => b.tc
   }
   let mut has_default_writes = false
+  let mut has_default_heap = false
   k = 0
   while k < n {
     let idx = if k < order.length() { order[k] } else { -1 }
@@ -2481,7 +2669,13 @@ fn lb_call_user(
       raw_to_slot[idx] = k
     } else {
       match params[offset + k].default_expr {
-        Some(d) => if l_expr_writes(b, def_tc, d) { has_default_writes = true }
+        Some(d) => {
+          if l_expr_writes(def_tc, d) {
+            has_default_writes = true
+          } else if b.g.pir_mode && !has_default_heap && l_expr_writes_heap(def_tc, d) {
+            has_default_heap = true
+          }
+        }
         None => ()
       }
     }
@@ -2492,20 +2686,11 @@ fn lb_call_user(
   let mut recv_place : Option[LPlace] = None
   match recv {
     Some(r) => {
-      let mut recv_later_writes = has_default_writes
-      let mut rj = 0
-      while rj < raw_args.length() {
-        if l_arg_writes(b, b.tc, raw_args[rj]) {
-          recv_later_writes = true
-          break
-        }
-        rj = rj + 1
-      }
       if recv_mut {
         match lb_place(b, r) {
           Some(pl) => {
             let v = lb_place_read(b, pl)
-            recv_val = Some(if recv_later_writes { lb_snapshot(b, v) } else { v })
+            recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
             recv_place = Some(pl)
           }
           None => {
@@ -2515,7 +2700,7 @@ fn lb_call_user(
         }
       } else {
         let v = lb_expr(b, r)
-        recv_val = Some(if recv_later_writes { lb_snapshot(b, v) } else { v })
+        recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
       }
     }
     None => ()
@@ -2526,15 +2711,6 @@ fn lb_call_user(
   let raw_places : Array[Option[LPlace]] = []
   ri = 0
   while ri < raw_args.length() {
-    let mut later_writes = has_default_writes
-    let mut rj = ri + 1
-    while rj < raw_args.length() {
-      if l_arg_writes(b, b.tc, raw_args[rj]) {
-        later_writes = true
-        break
-      }
-      rj = rj + 1
-    }
     let a = raw_args[ri]
     let (inner0, is_named, fwd) = match a {
       ENamedArg(_, f, x, _) => (x, true, f)
@@ -2550,7 +2726,7 @@ fn lb_call_user(
       match lb_place(b, inner) {
         Some(pl) => {
           let v = lb_place_read(b, pl)
-          raw_vals.push(if later_writes { lb_snapshot(b, v) } else { v })
+          raw_vals.push(lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap))
           raw_places.push(Some(pl))
         }
         None => {
@@ -2571,7 +2747,7 @@ fn lb_call_user(
       } else {
         v1
       }
-      raw_vals.push(if later_writes { lb_snapshot(b, v2) } else { v2 })
+      raw_vals.push(lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap))
       raw_places.push(None)
     }
     ri = ri + 1
@@ -2663,15 +2839,18 @@ fn lb_call_user(
       match params[offset + k].default_expr {
         Some(d) => {
           let mut def_later_writes = false
+          let mut def_later_heap = false
           let mut k2 = k + 1
           while k2 < n {
             let idx2 = if k2 < order.length() { order[k2] } else { -1 }
             if idx2 < 0 {
               match params[offset + k2].default_expr {
                 Some(d2) =>
-                  if l_expr_writes(b, def_tc, d2) {
+                  if l_expr_writes(def_tc, d2) {
                     def_later_writes = true
                     break
+                  } else if b.g.pir_mode && !def_later_heap && l_expr_writes_heap(def_tc, d2) {
+                    def_later_heap = true
                   }
                 None => ()
               }
@@ -2702,7 +2881,11 @@ fn lb_call_user(
           b.pkg = saved_pkg
           b.tc = saved_tc
           b.type_subst = saved_subst
-          let dv = if def_later_writes { lb_snapshot(b, dv0) } else { dv0 }
+          let dv = if def_later_writes || (def_later_heap && l_lexpr_reads_mut_heap(b, dv0)) {
+            lb_snapshot(b, dv0)
+          } else {
+            dv0
+          }
           let dv_use = if has_any_default {
             match dv {
               LVar(vn, _) => {
@@ -2847,11 +3030,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     match elems[ei] {
                       ETuple(ps, _) if ps.length() == 2 => {
                         let kv0 = lb_expr(b, ps[0])
-                        let kv = if l_expr_writes(b, b.tc, ps[1]) {
-                          lb_snapshot(b, kv0)
-                        } else {
-                          kv0
-                        }
+                        let kv = lb_snap_for_expr(b, b.tc, kv0, ps[1])
                         let vv = lb_expr(b, ps[1])
                         lb_emit(
                           b,
@@ -2884,7 +3063,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     let mut later_w = false
                     let mut ej = ei + 1
                     while ej < elems.length() {
-                      if l_expr_writes(b, b.tc, elems[ej]) {
+                      if l_expr_writes(b.tc, elems[ej]) {
                         later_w = true
                         break
                       }
@@ -2893,7 +3072,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     match elems[ei] {
                       ETuple(ps, _) if ps.length() == 2 => {
                         let kv0 = lb_expr(b, ps[0])
-                        let kv = if l_expr_writes(b, b.tc, ps[1]) || later_w {
+                        let kv = if l_expr_writes(b.tc, ps[1]) || later_w {
                           lb_snapshot(b, kv0)
                         } else {
                           kv0
@@ -3185,7 +3364,7 @@ fn lb_builtin_method(
       if mutating {
         if b.g.pir_mode {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3211,7 +3390,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         if m == "swap" {
           let n = lb_temp(b, rt)
@@ -3243,7 +3422,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -3288,14 +3467,14 @@ fn lb_builtin_method(
       }
       if b.g.pir_mode {
         if m == "code_unit_at" && raw_args.length() == 1 {
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let n = lb_temp(b, TInt)
           lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.code_unit_at"), [AVal(ov2), AVal(vs[0])], [], false, sp))
           return LVar(n, TInt)
         }
         if m == "slice" && raw_args.length() == 2 {
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let n = lb_temp(b, TString)
           lb_emit(b, LSCall(n, TString, CBuiltin("Pion.String.slice"), [AVal(ov2), AVal(vs[0]), AVal(vs[1])], [], false, sp))
@@ -3314,7 +3493,7 @@ fn lb_builtin_method(
           m == "clear" ||
           m == "reset" {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3358,7 +3537,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [cur]
         let mut i = 0
@@ -3389,7 +3568,7 @@ fn lb_builtin_method(
       if mutating {
         if b.g.pir_mode {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3408,7 +3587,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [cur]
         let mut i = 0
@@ -3420,7 +3599,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -3459,7 +3638,7 @@ fn lb_builtin_method(
       }
       if m == "compare" && raw_args.length() == 1 {
         let ov = lb_expr(b, obj)
-        let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+        let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
         let vs = lb_exprs(b, raw_args)
         return LPure("Pion.Double.compare", [ov2, vs[0]], ty)
       }
@@ -3503,7 +3682,7 @@ fn lb_builtin_method(
       }
       if m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err" || m == "unwrap_or" {
         let ov = lb_expr(b, obj)
-        let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+        let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [ov2]
         let mut i = 0
@@ -3547,7 +3726,7 @@ fn lb_builtin_method(
         }
         if is_rot_ty {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           return LPure(l_scalar_ns(rt) + "." + m, [ov2, vs[0]], ty)
         }
@@ -4993,7 +5172,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       match lb_place(b, lhs) {
         Some(pl) => {
           let cur0 = lb_place_read(b, pl)
-          let cur = if l_expr_writes(b, b.tc, rhs) { lb_snapshot(b, cur0) } else { cur0 }
+          let cur = lb_snap_for_expr(b, b.tc, cur0, rhs)
           let rv = lb_expr(b, rhs)
           let bop = if slice_str(op, op.length() - 1, op.length()) == "=" {
             slice_str(op, 0, op.length() - 1)
@@ -5040,7 +5219,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         t => t
       }
       let sv0 = lb_expr(b, start)
-      let sv = if l_expr_writes(b, b.tc, end) { lb_snapshot(b, sv0) } else { sv0 }
+      let sv = lb_snap_for_expr(b, b.tc, sv0, end)
       let ev = lb_snapshot(b, lb_expr(b, end))
       lb_push_scope(b)
       let iv = lb_declare(b, var, ty)

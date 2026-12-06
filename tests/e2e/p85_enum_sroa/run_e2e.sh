@@ -317,9 +317,7 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-# Legacy qbe.pion SSA audit (enum SROA); runtime binaries below stay on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p85.ssa" "$TMP_DIR/p85.pion"
-"$PIONC" build --release -o "$TMP_DIR/p85_rel" "$TMP_DIR/p85.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/p85.ssa" -o "$TMP_DIR/p85_rel" "$TMP_DIR/p85.pion"
 "$PIONC" build -o "$TMP_DIR/p85_dev" "$TMP_DIR/p85.pion"
 
 REL_OUT="$("$TMP_DIR/p85_rel")"
@@ -490,11 +488,8 @@ done
 exec "$CC_BIN" "\$@" "$TMP_DIR/guard_helper.o"
 WRAP
 chmod +x "$TMP_DIR/cc-guard"
-# Legacy qbe.pion SSA audit (@cpe_hit_ guard-page copy); runtime binary stays on default PION_PIR=1.
-PION_PIR=0 CC="$TMP_DIR/cc-guard" PION_CACHE_DIR="$TMP_DIR/cas_guard" \
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/p85_guard.ssa" "$TMP_DIR/p85_guard.pion"
 CC="$TMP_DIR/cc-guard" PION_CACHE_DIR="$TMP_DIR/cas_guard" \
-  "$PIONC" build --release -o "$TMP_DIR/p85_guard" "$TMP_DIR/p85_guard.pion"
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/p85_guard.ssa" -o "$TMP_DIR/p85_guard" "$TMP_DIR/p85_guard.pion"
 GUARD_OUT="$("$TMP_DIR/p85_guard")"
 echo "p85 guard-page -> $GUARD_OUT"
 if [ "$GUARD_OUT" != "p85 guard ok r1=42 r2=9" ]; then

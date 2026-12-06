@@ -444,10 +444,9 @@ pub fn main(world : World) -> Int {
 open(sys.argv[1], "w").write("\n".join(lines))
 PY
 
-# 1. Build dev + release native binaries (default PION_PIR=1) and verify legacy qbe.pion release SSA invariants.
+# 1. Build dev + release native binaries and verify release SSA invariants.
 "$PIONC" build -o "$TMP_DIR/p137_dev" "$TMP_DIR/p137.pion"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p137_rel.ssa" "$TMP_DIR/p137.pion"
-"$PIONC" build --release -o "$TMP_DIR/p137_rel" "$TMP_DIR/p137.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/p137_rel.ssa" -o "$TMP_DIR/p137_rel" "$TMP_DIR/p137.pion"
 
 python3 - "$TMP_DIR/p137_rel.ssa" <<'PY'
 import re, sys

@@ -282,10 +282,8 @@ build_xpkg_scale_ws(ws3_n, 40)
 build_xpkg_scale_ws(ws3_4n, 160)
 m3_n = os.path.join(TMP, "m3_n.jsonl")
 m3_4n = os.path.join(TMP, "m3_4n.jsonl")
-# Legacy qbe.pion xpkg_scan_steps scaling gate (Gates 1, 2, 4, 5 stay on default PION_PIR=1).
-g3_env = {"PION_PIR": "0"}
-run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_n.bin"), "."], ws3_n, os.path.join(TMP, "cas3_n"), m3_n, extra_env=g3_env)
-run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_4n.bin"), "."], ws3_4n, os.path.join(TMP, "cas3_4n"), m3_4n, extra_env=g3_env)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_n.bin"), "."], ws3_n, os.path.join(TMP, "cas3_n"), m3_n)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_4n.bin"), "."], ws3_4n, os.path.join(TMP, "cas3_4n"), m3_4n)
 r3_n = read_metrics(m3_n)
 r3_4n = read_metrics(m3_4n)
 check_linear_ratio("xpkg_priv_methods_and_inl", sum_metric(r3_n, "xpkg_scan_steps"), sum_metric(r3_4n, "xpkg_scan_steps"), 6.0)
@@ -293,7 +291,7 @@ check_linear_ratio("xpkg_priv_methods_and_inl", sum_metric(r3_n, "xpkg_scan_step
 ws3_rep = os.path.join(TMP, "g3_rep")
 build_xpkg_repeat_ws(ws3_rep, 300)
 m3_rep = os.path.join(TMP, "m3_rep.jsonl")
-run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_rep.bin"), "."], ws3_rep, os.path.join(TMP, "cas3_rep"), m3_rep, extra_env=g3_env)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_rep.bin"), "."], ws3_rep, os.path.join(TMP, "cas3_rep"), m3_rep)
 rep_steps = sum_metric(read_metrics(m3_rep), "xpkg_scan_steps")
 print(f"  [xpkg_repeat_cache] 300 calls to 8-stmt helper -> xpkg_scan_steps={rep_steps} (limit<=1200)")
 if rep_steps <= 0 or rep_steps > 1200:
@@ -304,7 +302,7 @@ if rep_steps <= 0 or rep_steps > 1200:
 ws3_priv_rep = os.path.join(TMP, "g3_priv_rep")
 build_xpkg_priv_repeat_ws(ws3_priv_rep, 200)
 m3_priv_rep = os.path.join(TMP, "m3_priv_rep.jsonl")
-run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_priv_rep.bin"), "."], ws3_priv_rep, os.path.join(TMP, "cas3_priv_rep"), m3_priv_rep, extra_env=g3_env)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g3_priv_rep.bin"), "."], ws3_priv_rep, os.path.join(TMP, "cas3_priv_rep"), m3_priv_rep)
 priv_rep_steps = sum_metric(read_metrics(m3_priv_rep), "xpkg_scan_steps")
 print(f"  [xpkg_priv_repeat_cache] 200 calls to 8-stmt priv leaf -> xpkg_scan_steps={priv_rep_steps} (limit<=1600)")
 if priv_rep_steps <= 0 or priv_rep_steps > 1600:

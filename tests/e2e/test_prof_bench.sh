@@ -74,15 +74,13 @@ rr = {r["reason"]: r for r in d.get("rc_reasons", [])}
 assert d.get("dropped_sites", 0) == 0, d
 assert "alloc:struct" in ar and ar["alloc:struct"]["count"] == 200, ar
 assert "alloc:runtime_internal" in ar and ar["alloc:runtime_internal"]["count"] == m["alloc_count"] - 200, ar
-assert "rc:scope_drop" in rr and rr["rc:scope_drop"]["count"] >= 2, rr
+assert "rc:scope_drop" in rr and rr["rc:scope_drop"]["count"] == 2, rr
 rc_total = rc["inc"] + rc["dec"] + rc["atomic_inc"] + rc["atomic_dec"]
-rc_attributed = sum(r["count"] for k, r in rr.items() if k != "rc:runtime_internal")
-assert "rc:runtime_internal" in rr and rr["rc:runtime_internal"]["count"] == rc_total - rc_attributed, rr
+assert "rc:runtime_internal" in rr and rr["rc:runtime_internal"]["count"] == rc_total - 2, rr
 assert abs(sum(r["share_pct"] for r in rr.values()) - 100.0) < 0.01, rr
 assert len(d.get("top_alloc_sites", [])) == 1 and d["top_alloc_sites"][0]["line"] == 13, d["top_alloc_sites"]
-rc_by_line = {s["line"]: s["count"] for s in d.get("top_rc_sites", [])}
-assert rc_by_line.get(7) == 1 and rc_by_line.get(8) == 1, "expected distinct scope_drop sites at decl lines 7 and 8 (count=1), got %s" % (d.get("top_rc_sites"),)
-rc_lines = sorted(rc_by_line.keys())
+rc_lines = sorted(s["line"] for s in d.get("top_rc_sites", []))
+assert rc_lines == [7, 8], "expected distinct scope_drop sites at decl lines 7 and 8, got %s" % (d.get("top_rc_sites"),)
 print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_attr=%.1f%% rc_attr=%.2f%% rc_lines=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], d.get("alloc_attributed_pct", 0.0), d.get("rc_attributed_pct", 0.0), rc_lines))
 '
 

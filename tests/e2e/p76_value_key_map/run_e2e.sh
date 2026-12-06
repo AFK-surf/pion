@@ -377,8 +377,7 @@ pub fn main() -> Int {
   hot_vmap(m, 10)
 }
 EOF
-# Legacy qbe.pion SSA audit ($pion_vmap_get_or_); runtime suites stay on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/audit.ssa" "$TMP_DIR/audit.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/audit.ssa" "$TMP_DIR/audit.pion"
 HOT_BODY="$(awk '/\$pion_fn_hot_vmap/,/^}/' "$TMP_DIR/audit.ssa")"
 if printf '%s' "$HOT_BODY" | grep -q 'pion_alloc_uninit'; then
   echo "FAIL: hot_vmap SSA still allocates inside loop!" >&2
@@ -642,8 +641,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-# Legacy qbe.pion SSA audit ($pion_vmap_get_or_ 64-bit key_cmp); runtime binary below stays on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/bench_pair_i64.ssa" "$TMP_DIR/bench_pair_i64.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/bench_pair_i64.ssa" "$TMP_DIR/bench_pair_i64.pion"
 PAIR_GET_OR="$(awk '/function .* \$pion_vmap_get_or_/,/^}/' "$TMP_DIR/bench_pair_i64.ssa")"
 if ! printf '%s' "$PAIR_GET_OR" | grep -Eq '%(sk_go|kf_go_0) =l loadl %sp'; then
   echo "FAIL: Map[(Int, Int), Int64] get_or did not emit single 64-bit loadl key_cmp" >&2

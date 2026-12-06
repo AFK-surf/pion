@@ -7,10 +7,6 @@
 ///| same QBE module with identical calling convention and symbol names.
 
 ///|
-/// Core library PIR toggle. CLI (`compiler/src/cli/main.pion`) enables PIR by
-/// default (`PION_PIR != "0"`) for all codegen commands; keeping the core
-/// static default at `0` lets legacy `qbe.pion` SSA unit tests in
-/// `backend_test.pion` keep covering the `PION_PIR=0` fallback path until P5.
 let QBE_PIR_ENABLED : AtomicInt = AtomicInt::new(0)
 
 ///|
@@ -6057,7 +6053,8 @@ fn pir_emit_tuple_match_elems(
       bi = bi + 1
     }
     let arm_flat_cleanup : Array[String] = []
-    let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup)
+    let arm_eph_cleanup : Array[String] = []
+    let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup, arm_eph_cleanup)
     if !g.block_term {
       let arm_depth = pe.rc_scopes.length() - 1
       let arm_moved : Array[(Int, Int)] = []
@@ -6081,6 +6078,7 @@ fn pir_emit_tuple_match_elems(
         None => ()
       }
       pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
       pir_pop_rc_scope_skip(pe, arm_moved)
       if dest.length() > 0 {
         match arm_res {
@@ -6099,6 +6097,7 @@ fn pir_emit_tuple_match_elems(
         None => ()
       }
       pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+      pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
       pir_pop_rc_scope(pe)
     }
     if next_lbl.length() > 0 {
@@ -6227,11 +6226,13 @@ fn pir_emit_block_into_tuple_slots(
         }
         if !pir_block_mentions_from(pre_stmts, 0, None, inner_tmp) {
           let flat_cleanup : Array[String] = []
-          let _ = pir_emit_stmts_seq(pe, pre_stmts, None, flat_cleanup)
+          let eph_cleanup : Array[String] = []
+          let _ = pir_emit_stmts_seq(pe, pre_stmts, None, flat_cleanup, eph_cleanup)
           if !g.block_term {
             pir_emit_if_into_tuple_slots(pe, c2, tb2, eb2, etys, elem_slots)
           }
           pir_clear_flat_field_vals(pe, flat_cleanup)
+          pir_clear_ephemeral_borrows(pe, eph_cleanup)
           pir_clear_oob_cache(pe)
           pir_pop_rc_scope(pe)
           return
@@ -6241,13 +6242,15 @@ fn pir_emit_block_into_tuple_slots(
     }
   }
   let flat_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup)
+  let eph_cleanup : Array[String] = []
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
   if g.block_term {
     match tail_flat_opt {
       Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
       None => ()
     }
     pir_clear_flat_field_vals(pe, flat_cleanup)
+    pir_clear_ephemeral_borrows(pe, eph_cleanup)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope(pe)
     return
@@ -6280,6 +6283,7 @@ fn pir_emit_block_into_tuple_slots(
     None => ()
   }
   pir_clear_flat_field_vals(pe, flat_cleanup)
+  pir_clear_ephemeral_borrows(pe, eph_cleanup)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
 }
@@ -6500,12 +6504,16 @@ fn pir_emit_borrowed_arr_get(
 fn pir_clear_flat_field_vals(pe : PirEmit, keys : Array[String]) -> Unit {
   let mut i = 0
   while i < keys.length() {
-    let k = keys[i]
-    if k.contains(".") {
-      pe.flat_field_vals.remove(k)
-    } else {
-      pe.ephemeral_borrows.remove(k)
-    }
+    pe.flat_field_vals.remove(keys[i])
+    i = i + 1
+  }
+}
+
+///|
+fn pir_clear_ephemeral_borrows(pe : PirEmit, names : Array[String]) -> Unit {
+  let mut i = 0
+  while i < names.length() {
+    pe.ephemeral_borrows.remove(names[i])
     i = i + 1
   }
 }
@@ -6518,6 +6526,7 @@ fn pir_emit_stmts_seq(
   stmts : Array[LStmt],
   tail : Option[LExpr],
   flat_cleanup : Array[String],
+  eph_cleanup : Array[String],
 ) -> Option[(String, Array[(String, Ty)])] {
   let g = pe.g
   let mut i = 0
@@ -6728,7 +6737,7 @@ fn pir_emit_stmts_seq(
                         if !pir_needs_rc(g, l_expr_ty(te)) &&
                           pir_expr_only_borrows_var(g, te, tmp) {
                           pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                          flat_cleanup.push(tmp)
+                          eph_cleanup.push(tmp)
                           did_f3 = true
                           did_flat_peep = true
                           i = i + 1
@@ -6776,8 +6785,8 @@ fn pir_emit_stmts_seq(
                             did_flat_peep = true
                             i = i + 3
                           } else {
-                            flat_cleanup.push(tmp)
-                            flat_cleanup.push(tmp2)
+                            eph_cleanup.push(tmp)
+                            eph_cleanup.push(tmp2)
                             did_flat_peep = true
                             i = i + 2
                           }
@@ -6830,13 +6839,15 @@ fn pir_emit_block(
   pir_clear_oob_cache(pe)
   pir_push_rc_scope(pe)
   let flat_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup)
+  let eph_cleanup : Array[String] = []
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
   if g.block_term {
     match tail_flat_opt {
       Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
       None => ()
     }
     pir_clear_flat_field_vals(pe, flat_cleanup)
+    pir_clear_ephemeral_borrows(pe, eph_cleanup)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope(pe)
     return None
@@ -6863,6 +6874,7 @@ fn pir_emit_block(
     None => ()
   }
   pir_clear_flat_field_vals(pe, flat_cleanup)
+  pir_clear_ephemeral_borrows(pe, eph_cleanup)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
   match res_opt {
@@ -7459,7 +7471,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           bi = bi + 1
         }
         let arm_flat_cleanup : Array[String] = []
-        let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup)
+        let arm_eph_cleanup : Array[String] = []
+        let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup, arm_eph_cleanup)
         if !g.block_term {
           let arm_depth = pe.rc_scopes.length() - 1
           let arm_moved : Array[(Int, Int)] = []
@@ -7483,6 +7496,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             None => ()
           }
           pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+          pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
           pir_pop_rc_scope_skip(pe, arm_moved)
           if dest.length() > 0 {
             match arm_res {
@@ -7501,6 +7515,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             None => ()
           }
           pir_clear_flat_field_vals(pe, arm_flat_cleanup)
+          pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
           pir_pop_rc_scope(pe)
         }
         if next_lbl.length() > 0 {
@@ -8744,9 +8759,10 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
     eb_m1
   }
   // Ensure `max_iv_l + const_step <= INT32_MAX` so the final increment cannot wrap.
-  // When `const_step == 1`, `max_iv_l == eff_bnd_l - 1`, so `max_iv_l + 1 == eff_bnd_l`
-  // (already guaranteed `<= INT32_MAX` when `eff_bnd_l` is `extsw` of an `Int32` bound).
-  if !(const_step == 1L && !cond_is_le && bound_hoisted_len_l.length() == 0) {
+  // When `const_step == 1 && !cond_is_le`, `max_iv_l + 1 == eff_bnd_l` which is
+  // already guaranteed `<= INT32_MAX` (either `extsw` of an `Int32`, or checked
+  // by `c_i32` above for hoisted `Array.length()`).
+  if !(const_step == 1L && !cond_is_le) {
     let max_after = if const_step == 1L {
       eff_bnd_l
     } else {
@@ -9277,7 +9293,8 @@ fn pir_try_emit_fn_decl(
 
   pir_push_rc_scope(pe)
   let fn_flat_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, opt_body.stmts, opt_body.tail, fn_flat_cleanup)
+  let fn_eph_cleanup : Array[String] = []
+  let tail_flat_opt = pir_emit_stmts_seq(pe, opt_body.stmts, opt_body.tail, fn_flat_cleanup, fn_eph_cleanup)
   if !g.block_term {
     match tail_flat_opt {
       Some((tname, arr_temps)) => {
@@ -9303,6 +9320,7 @@ fn pir_try_emit_fn_decl(
     }
   }
   pir_clear_flat_field_vals(pe, fn_flat_cleanup)
+  pir_clear_ephemeral_borrows(pe, fn_eph_cleanup)
   let _ = pe.rc_scopes.pop()
   g.in_verify = false
   g.cur_fn_void = false

@@ -143,8 +143,7 @@ fn main(world : World) -> Unit {
 }
 EOF
 
-# Legacy qbe.pion SSA audit (flat-POD 0 allocs); runtime binary below stays on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/m5_check.ssa" "$TMP_DIR/m5_check.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/m5_check.ssa" "$TMP_DIR/m5_check.pion"
 "$PIONC" build --release -o "$TMP_DIR/m5_check" "$TMP_DIR/m5_check.pion"
 M5_OUT=$("$TMP_DIR/m5_check")
 echo "p72a m5_check -> $M5_OUT"
@@ -312,8 +311,7 @@ fn main(world : World) -> Unit {
 }
 EOF
 
-# Legacy qbe.pion SSA audit (Result[Dur, ErrInfo] 0 Dur allocs); runtime binary below stays on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/res_pod_check.ssa" "$TMP_DIR/res_pod_check.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/res_pod_check.ssa" "$TMP_DIR/res_pod_check.pion"
 "$PIONC" build --release -o "$TMP_DIR/res_pod_check" "$TMP_DIR/res_pod_check.pion"
 RES_OUT=$("$TMP_DIR/res_pod_check")
 echo "p72a res_pod_check -> $RES_OUT"

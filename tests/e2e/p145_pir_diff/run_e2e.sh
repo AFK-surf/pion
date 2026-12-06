@@ -791,6 +791,65 @@ fn p23d_bce_slow_rc_call(xs : FixedArray[Int], n : Int) -> Int {
   acc
 }
 
+struct P24MutBox {
+  mut v : Int
+  mut s : String
+  u : String
+}
+
+enum P24Kind {
+  KA
+  KB
+}
+
+fn P24Kind::name(b : P24MutBox) -> String {
+  b.v = b.v + 100
+  "nm"
+}
+
+fn P24Kind::bump(b : P24MutBox) -> Int {
+  b.v = b.v + 10
+  1
+}
+
+fn P24Kind::swap_s(b : P24MutBox) -> String {
+  b.s = "new_" + b.v.to_string()
+  "mid"
+}
+
+fn P24MutBox::set_v(self : P24MutBox, nv : Int) -> Unit {
+  self.v = nv
+}
+
+fn p24_mutate_box(b : P24MutBox) -> String {
+  b.s = "mutated_" + b.v.to_string()
+  "t_ok"
+}
+
+fn p24_eval_order_suite(seed : Int) -> String {
+  // 1. Struct literal operand read before mutating function call (p136)
+  let h = P24MutBox::{ v: seed, s: "orig_" + seed.to_string(), u: "tail" }
+  let c1 = P24MutBox::{ v: h.v, s: h.s, u: p24_mutate_box(h) }
+  // 2. Spread update with mut field modified by block & aliased setter (p138)
+  let m1 = P24MutBox::{ v: seed, s: "s1", u: "u1" }
+  let m2 = P24MutBox::{ ..m1, s: { m1.v = 99; "ov1" } }
+  let m3 = P24MutBox::{ v: seed, s: "s3", u: "u3" }
+  let alias = m3
+  let m4 = P24MutBox::{ ..m3, s: { alias.set_v(88); "ov3" } }
+  // 3. Enum static methods mutating heap state (Opus #412 P0)
+  let e1 = P24MutBox::{ v: seed, s: "base", u: "u" }
+  let e2 = P24MutBox::{ ..e1, s: P24Kind::name(e1) }
+  let bx1 = P24MutBox::{ v: seed, s: "x", u: "u" }
+  let xs1 = [bx1.v, P24Kind::bump(bx1), bx1.v]
+  let bx2 = P24MutBox::{ v: seed, s: "old_" + seed.to_string(), u: "u" }
+  let xs2 = [bx2.s, P24Kind::swap_s(bx2)]
+  c1.s + "|" + c1.u + "|" + h.s + "|" +
+    m2.v.to_string() + "," + m4.v.to_string() + "," + alias.v.to_string() + "|" +
+    e2.v.to_string() + "|" +
+    (xs1[0] * 10000 + xs1[1] * 100 + xs1[2]).to_string() + "|" +
+    xs2[0] + "/" + xs2[1]
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -857,6 +916,7 @@ pub fn main(world : World) -> Int {
   let nxs : Array[Int] = [10, 20, 30]
   io_println(world, "p23c_nbce:" + p23c_nested_bce(nd, nxs, 2).to_string() + "," + p23c_nested_bce(nd, [9, 8], 3).to_string())
   io_println(world, "p23d_rc:" + p23d_bce_slow_rc_match(nd, 5).to_string() + "," + p23d_bce_slow_rc_call(nd, 5).to_string())
+  io_println(world, "p24_eval:" + p24_eval_order_suite(5))
   0
 }
 PION
@@ -876,16 +936,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 47 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 52 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=47, got '$HITS'" >&2
-        exit 1
-      fi
-    else
-      HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ "$HITS" != "0" ]; then
-        cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=0 expected hits=0, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=52, got '$HITS'" >&2
         exit 1
       fi
     fi
@@ -897,28 +950,6 @@ for MODE in dev release; do
     exit 1
   fi
 done
-
-# Verify unset PION_PIR defaults to PIR enabled (P2-4) with identical output.
-DEF_BIN="$TMP_DIR/pir_diff_default"
-DEF_STATS="$TMP_DIR/stats_default.err"
-if ! (unset PION_PIR; PION_CACHE_DIR="$TMP_DIR/cas_default" PION_PIR_STATS=1 \
-  "$PIONC" build --release -o "$DEF_BIN" "$TMP_DIR/pir_diff.pion" 2> "$DEF_STATS"); then
-  cat "$DEF_STATS" >&2
-  echo "FAIL: p145_pir_diff default (unset PION_PIR) build failed" >&2
-  exit 1
-fi
-DEF_HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DEF_STATS" | head -n 1)
-if [ -z "$DEF_HITS" ] || [ "$DEF_HITS" -lt 47 ]; then
-  cat "$DEF_STATS" >&2
-  echo "FAIL: p145_pir_diff default (unset PION_PIR) expected hits>=47, got '$DEF_HITS'" >&2
-  exit 1
-fi
-"$DEF_BIN" | tr -d '\r' > "$TMP_DIR/out_default.txt"
-if ! cmp -s "$TMP_DIR/out_release_1.txt" "$TMP_DIR/out_default.txt"; then
-  diff -u "$TMP_DIR/out_release_1.txt" "$TMP_DIR/out_default.txt" >&2 || true
-  echo "FAIL: p145_pir_diff default (unset PION_PIR) vs PIR=1 mismatch" >&2
-  exit 1
-fi
 
 if ! cmp -s "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt"; then
   diff -u "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt" >&2 || true
@@ -1019,6 +1050,65 @@ fn do_pair_oob(ops : Array[Int], args : Array[Int], start : Int) -> Int {
     }
   }
   acc
+}
+
+struct P24MutBox {
+  mut v : Int
+  mut s : String
+  u : String
+}
+
+enum P24Kind {
+  KA
+  KB
+}
+
+fn P24Kind::name(b : P24MutBox) -> String {
+  b.v = b.v + 100
+  "nm"
+}
+
+fn P24Kind::bump(b : P24MutBox) -> Int {
+  b.v = b.v + 10
+  1
+}
+
+fn P24Kind::swap_s(b : P24MutBox) -> String {
+  b.s = "new_" + b.v.to_string()
+  "mid"
+}
+
+fn P24MutBox::set_v(self : P24MutBox, nv : Int) -> Unit {
+  self.v = nv
+}
+
+fn p24_mutate_box(b : P24MutBox) -> String {
+  b.s = "mutated_" + b.v.to_string()
+  "t_ok"
+}
+
+fn p24_eval_order_suite(seed : Int) -> String {
+  // 1. Struct literal operand read before mutating function call (p136)
+  let h = P24MutBox::{ v: seed, s: "orig_" + seed.to_string(), u: "tail" }
+  let c1 = P24MutBox::{ v: h.v, s: h.s, u: p24_mutate_box(h) }
+  // 2. Spread update with mut field modified by block & aliased setter (p138)
+  let m1 = P24MutBox::{ v: seed, s: "s1", u: "u1" }
+  let m2 = P24MutBox::{ ..m1, s: { m1.v = 99; "ov1" } }
+  let m3 = P24MutBox::{ v: seed, s: "s3", u: "u3" }
+  let alias = m3
+  let m4 = P24MutBox::{ ..m3, s: { alias.set_v(88); "ov3" } }
+  // 3. Enum static methods mutating heap state (Opus #412 P0)
+  let e1 = P24MutBox::{ v: seed, s: "base", u: "u" }
+  let e2 = P24MutBox::{ ..e1, s: P24Kind::name(e1) }
+  let bx1 = P24MutBox::{ v: seed, s: "x", u: "u" }
+  let xs1 = [bx1.v, P24Kind::bump(bx1), bx1.v]
+  let bx2 = P24MutBox::{ v: seed, s: "old_" + seed.to_string(), u: "u" }
+  let xs2 = [bx2.s, P24Kind::swap_s(bx2)]
+  c1.s + "|" + c1.u + "|" + h.s + "|" +
+    m2.v.to_string() + "," + m4.v.to_string() + "," + alias.v.to_string() + "|" +
+    e2.v.to_string() + "|" +
+    (xs1[0] * 10000 + xs1[1] * 100 + xs1[2]).to_string() + "|" +
+    xs2[0] + "/" + xs2[1]
 }
 
 pub fn main(world : World) -> Int {

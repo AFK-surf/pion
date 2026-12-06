@@ -370,8 +370,7 @@ WANT="p96=3000,6300,51,7070,9800"
 #    - `collect_one_push` / `collect_one_assign`: heap-allocated `$pion_alloc_uninit(w 8, ...)`, NEVER `alloc8 32`.
 #    - `collect_two_flat`: stack-promoted `alloc8 40` + immortal header, 0 `$pion_alloc_uninit(w 16, ...)`.
 #    - `shadow_save_into` / `shadow_save_is_into`: heap-allocated `$pion_alloc_uninit(w 16, ...)`, NEVER `alloc8 40`.
-# Legacy qbe.pion SSA audit (immortal stack POD promotion); runtime/ASan/TSan/Wasm32 checks below stay on default PION_PIR=1.
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p96.ssa" "$TMP_DIR/p96_repro.pion"
+"$PIONC" build --release --emit-ssa "$TMP_DIR/p96.ssa" "$TMP_DIR/p96_repro.pion"
 python3 - "$TMP_DIR/p96.ssa" <<'PYEOF'
 import sys, re
 
@@ -1175,15 +1174,12 @@ pub fn main(w : World) -> Int {
 }
 P7
 CAS_C7="$TMP_DIR/cas_c7"
-CAS_C7_LEGACY="$TMP_DIR/cas_c7_legacy"
-mkdir -p "$CAS_C7" "$CAS_C7_LEGACY"
-PION_CACHE_DIR="$CAS_C7" "$PIONC" build --release -o "$TMP_DIR/c7_rel" "$TMP_DIR/c7/app"
+mkdir -p "$CAS_C7"
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C7" "$PIONC" build --release -o "$TMP_DIR/c7_rel" "$TMP_DIR/c7/app"
 OUT_C7=$("$TMP_DIR/c7_rel")
 echo "p96 Case 7 native rel -> $OUT_C7"
 test "$OUT_C7" = "c7=enum-var-ok:330:enum-var-ok:440:enum-var-ok:550:enum-var-ok:660:770:23"
-# Legacy qbe.pion SSA audit (enum payload & LocalEv::peek_p stack promotion); runtime native & Wasm32 above/below stay on default PION_PIR=1.
-PION_PIR=0 PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_C7_LEGACY" "$PIONC" build --release -o "$TMP_DIR/c7_rel_legacy" "$TMP_DIR/c7/app"
-C7_SSA=$(grep -l "fn_make_local_v(" "$CAS_C7_LEGACY"/ssa/*.ssa | head -n 1)
+C7_SSA=$(grep -l "fn_make_local_v(" "$CAS_C7"/ssa/*.ssa | head -n 1)
 python3 - "$C7_SSA" <<'PY7'
 import sys, re
 ssa = open(sys.argv[1]).read()

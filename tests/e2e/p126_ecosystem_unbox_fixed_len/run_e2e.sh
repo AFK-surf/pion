@@ -49,9 +49,7 @@ for PROG in variant tuple fixed; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${PROG}_$MODE"
-    # Legacy qbe.pion SSA audit (unbox/fixed-len); native & Wasm32 runtime binaries stay on default PION_PIR=1.
-    PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$BASE.ssa" "$@"
-    "$PIONC" build $FLAG -o "$BASE" "$@"
+    "$PIONC" build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$@"
     python3 -E "$DIR/check.py" "$PROG" "$MODE" "$BASE.ssa"
     set +e
     # Compare the program's own streams only: the shell's "Aborted" notice

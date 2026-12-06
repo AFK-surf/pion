@@ -641,9 +641,7 @@ if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asa
     echo "FAIL: ASan dev output mismatch (expected '$EXPECTED')" >&2
     exit 1
   fi
-  # Legacy qbe.pion SSA audit (@scm_ok/@scnm_ok); ASan release object stays on default PION_PIR=1.
-  PION_PIR=0 PION_CACHE_DIR="$CAS_DIR/asan_rel" "$PIONC" build --release --emit-ssa "$TMP_DIR/p91_rel.ssa" "$PKG_DIR/src/main.pion"
-  PION_CACHE_DIR="$CAS_DIR/asan_rel" "$PIONC" build --release --emit-obj "$TMP_DIR/p91_rel.o" "$PKG_DIR/src/main.pion"
+  PION_CACHE_DIR="$CAS_DIR/asan_rel" "$PIONC" build --release --emit-ssa "$TMP_DIR/p91_rel.ssa" --emit-obj "$TMP_DIR/p91_rel.o" "$PKG_DIR/src/main.pion"
   "$CC_BIN" -fsanitize=address "$TMP_DIR/p91_rel.o" "$TMP_DIR/helper_asan.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/p91_asan_rel"
   ASAN_REL_OUT=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/p91_asan_rel")
   echo "p91_data_ptr_safety ASan release ($UNAME_S) -> $ASAN_REL_OUT"
