@@ -2908,13 +2908,43 @@ fn check_mut_closures(w : World) -> String {
     shared + ":" + scnt.to_string() + "|" + refined
 }
 
+fn add2_eval(a : Int, b : Int) -> Int {
+  a + b
+}
+
+fn check_p53a_eval_and_bce() -> String {
+  // 1. Left-to-right eval order when an earlier arg reads a `let mut` local mutated
+  //    by a closure invoked in a later arg (must snapshot `x` before calling closure).
+  let mut x = 10
+  let set_x = fn() -> Int {
+    x = 20
+    3
+  }
+  let lr = add2_eval(x, set_x())
+  // 2. BCE loop upper bound captured by a closure (`boxed_mut_vars` must not be read as raw slot).
+  let mut lim = 4
+  let touch_lim = fn() -> Int {
+    lim = lim + 0
+    lim
+  }
+  let fa = FixedArray::from_array([10, 20, 30, 40])
+  let mut i = 0
+  let mut sum = 0
+  while i < lim {
+    sum = sum + fa[i]
+    i = i + 1
+  }
+  let _ = touch_lim()
+  lr.to_string() + ":" + x.to_string() + ":" + sum.to_string()
+}
+
 pub fn main(w : World) -> Int {
-  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w))
+  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce())
   0
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
