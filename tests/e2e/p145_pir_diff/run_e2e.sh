@@ -750,6 +750,47 @@ fn p23c_nested_bce(data : FixedArray[Int], xs : Array[Int], n : Int) -> Int {
   s + acc.length()
 }
 
+fn p23d_mk_str(x : Int) -> String {
+  "v_" + x.to_string() + "_payload"
+}
+
+fn p23d_bce_slow_rc_match(xs : FixedArray[Int], n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if i >= xs.length() {
+      break
+    }
+    let v = xs[i]
+    let d = if v % 2 == 0 { Dir::North } else { Dir::South }
+    let s = match d {
+      North => p23d_mk_str(v)
+      _ => p23d_mk_str(v + 1)
+    }
+    acc = acc + s.length()
+    i += 1
+  }
+  acc
+}
+
+fn p23d_bce_slow_rc_call(xs : FixedArray[Int], n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if i >= xs.length() {
+      break
+    }
+    let v = xs[i]
+    let mut t = p23d_mk_str(v)
+    if v > 2 {
+      t = p23d_mk_str(v + 3)
+    }
+    acc = acc + t.length()
+    i += 1
+  }
+  acc
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -815,6 +856,7 @@ pub fn main(world : World) -> Int {
   nd[3] = 4
   let nxs : Array[Int] = [10, 20, 30]
   io_println(world, "p23c_nbce:" + p23c_nested_bce(nd, nxs, 2).to_string() + "," + p23c_nested_bce(nd, [9, 8], 3).to_string())
+  io_println(world, "p23d_rc:" + p23d_bce_slow_rc_match(nd, 5).to_string() + "," + p23d_bce_slow_rc_call(nd, 5).to_string())
   0
 }
 PION
@@ -934,6 +976,22 @@ fn do_bce_nested_oob(data : FixedArray[Int], xs : Array[Int], n : Int) -> Int {
   s + acc.length()
 }
 
+fn do_pair_oob(ops : Array[Int], args : Array[Int], start : Int) -> Int {
+  let mut pc = start
+  let mut acc = 0
+  while true {
+    let op = ops[pc]
+    let arg = args[pc]
+    pc = pc + 1
+    if op == 1 {
+      acc = acc + arg
+    } else {
+      break
+    }
+  }
+  acc
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   let mode = if args.length() > 1 { args[1] } else { "" }
@@ -957,6 +1015,12 @@ pub fn main(world : World) -> Int {
     let d = FixedArray::make(2, 1)
     let xs : Array[Int] = [0, 1, 2]
     io_println(world, do_bce_nested_oob(d, xs, 2).to_string())
+  } else if mode == "pair_neg" {
+    io_println(world, do_pair_oob([1, 0], [5, 0], -1).to_string())
+  } else if mode == "pair_a0_oob" {
+    io_println(world, do_pair_oob([1, 1], [5, 6, 7], 0).to_string())
+  } else if mode == "pair_a1_shorter" {
+    io_println(world, do_pair_oob([1, 1, 1], [5, 6], 0).to_string())
   }
   0
 }
@@ -982,7 +1046,7 @@ for PIR in 0 1; do
     "$PIONC" build --release -o "$TMP_DIR/trap_rel_${PIR}" "$TMP_DIR/pir_traps.pion"
 done
 
-for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob; do
+for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
   set +e
   "$TMP_DIR/trap_dev_0" "$CASE" > "$TMP_DIR/t_${CASE}_0.out" 2> "$TMP_DIR/t_${CASE}_0.err"
   RC0=$?
@@ -1000,7 +1064,7 @@ for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob
   fi
 done
 
-for CASE in bce_misalign bce_neg_iv0 bce_nested_oob; do
+for CASE in bce_misalign bce_neg_iv0 bce_nested_oob pair_neg pair_a0_oob pair_a1_shorter; do
   set +e
   "$TMP_DIR/trap_rel_0" "$CASE" > "$TMP_DIR/tr_${CASE}_0.out" 2> "$TMP_DIR/tr_${CASE}_0.err"
   RC0=$?
@@ -1027,4 +1091,4 @@ if ! cmp -s "$TMP_DIR/t_rel_assert_0.out" "$TMP_DIR/t_rel_assert_1.out" || \
   exit 1
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 8x trap/BCE-OOB PIR=0/1 parity)"
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 11x trap/BCE/pair-OOB PIR=0/1 parity)"
