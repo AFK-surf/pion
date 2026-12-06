@@ -525,6 +525,16 @@ int main(void) {
     fprintf(stderr, "FAIL: initial dst check failed\n");
     return 1;
   }
+  const int64_t want_idx[15] = {
+    20, -1, -2147483648LL, -1, 17,
+    -1, 17, 4294967296LL, 8589934588LL, 0,
+    4, 0, 0, 1, 4
+  };
+  const int64_t want_len[15] = {
+    16, 16, 16, 16, 16,
+    16, 16, 16, 16, 2,
+    2, 1, 1, 2, 2
+  };
   for (int mode = 1; mode <= 15; mode++) {
     g_caught = 0;
     g_idx = -999999;
@@ -540,24 +550,10 @@ int main(void) {
       fprintf(stderr, "FAIL: native trap mode %d mutated dst before panic\n", mode);
       return 1;
     }
-    if (mode == 1 && (g_idx != 20 || g_len != 16)) {
-      fprintf(stderr, "FAIL: mode 1 expected (20, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
-      return 1;
-    }
-    if (mode == 2 && (g_idx != -1 || g_len != 16)) {
-      fprintf(stderr, "FAIL: mode 2 expected (-1, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
-      return 1;
-    }
-    if (mode == 4 && (g_idx != -1 || g_len != 16)) {
-      fprintf(stderr, "FAIL: mode 4 expected (-1, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
-      return 1;
-    }
-    if (mode == 8 && (g_idx != 4294967296LL || g_len != 16)) {
-      fprintf(stderr, "FAIL: mode 8 expected (4294967296, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
-      return 1;
-    }
-    if (mode == 15 && (g_idx != 4 || g_len != 2)) {
-      fprintf(stderr, "FAIL: mode 15 expected (4, 2), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+    if (g_idx != want_idx[mode - 1] || g_len != want_len[mode - 1]) {
+      fprintf(stderr, "FAIL: mode %d expected (%lld, %lld), got (%lld, %lld)\n",
+              mode, (long long)want_idx[mode - 1], (long long)want_len[mode - 1],
+              (long long)g_idx, (long long)g_len);
       return 1;
     }
   }
@@ -703,8 +699,10 @@ WASM_OPT_BIN="${PION_WASM_OPT:-}"
 if [ -z "$WASM_OPT_BIN" ]; then
   if command -v wasm-opt >/dev/null 2>&1; then
     WASM_OPT_BIN="$(command -v wasm-opt)"
-  elif [ -x /home/monoid/.moon/bin/moon-wasm-opt ]; then
-    WASM_OPT_BIN="/home/monoid/.moon/bin/moon-wasm-opt"
+  elif command -v moon-wasm-opt >/dev/null 2>&1; then
+    WASM_OPT_BIN="$(command -v moon-wasm-opt)"
+  elif [ -n "${HOME:-}" ] && [ -x "$HOME/.moon/bin/moon-wasm-opt" ]; then
+    WASM_OPT_BIN="$HOME/.moon/bin/moon-wasm-opt"
   fi
 fi
 if [ -n "$WASM_OPT_BIN" ]; then
@@ -852,9 +850,9 @@ if (hello.imports.length !== 0 || hello.v128Locals !== 0 || hello.fdOps.length !
 }
 console.log('PASS: hello.wasm (with i32.const 125) has 0 imports, 0 v128, 0 0xFD');
 
-// 3. Combined 5-kernel 0-import probe
+// 3. Combined 5-kernel 0-import probe (note: wasm-opt may stackify v128 locals, so gate on fdOps)
 const probe = inspectWasm(fs.readFileSync(path.join(tmpDir, 'probe_0imp.wasm')));
-if (probe.imports.length !== 0 || probe.v128Locals === 0 || probe.fdOps.length === 0 || probe.relaxedOps.length !== 0) {
+if (probe.imports.length !== 0 || probe.fdOps.length === 0 || probe.relaxedOps.length !== 0) {
   throw new Error('probe_0imp failed invariant: ' + JSON.stringify(probe));
 }
 console.log(`PASS: probe_0imp.wasm imports=0, v128Locals=${probe.v128Locals}, fdOps=${probe.fdOps.length}, relaxedOps=0`);
@@ -871,7 +869,7 @@ for (const [fname, want] of kernels) {
   const bytes = fs.readFileSync(path.join(tmpDir, fname));
   const info = inspectWasm(bytes);
   if (info.imports.length !== 0) throw new Error(`${fname}: expected 0 imports, got ${JSON.stringify(info.imports)}`);
-  if (info.v128Locals === 0 || info.fdOps.length === 0) throw new Error(`${fname}: missing fixed-width SIMD!`);
+  if (info.fdOps.length === 0) throw new Error(`${fname}: missing fixed-width SIMD!`);
   if (info.relaxedOps.length !== 0) throw new Error(`${fname}: relaxed-simd detected: ${JSON.stringify(info.relaxedOps)}`);
   const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
   const got = inst.exports.run_k();
