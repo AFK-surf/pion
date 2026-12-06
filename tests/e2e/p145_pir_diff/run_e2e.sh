@@ -2534,4 +2534,103 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops PIR=0/1 parity)"
+# Boxed Option[T] Array.pop() None ABI parity (PIR=0 vs PIR=1, Native dev/rel + Wasm32):
+# Regression for Invar ui_effect SIGSEGV where Array[() -> Unit].pop() on an empty array
+# returned literal 0 instead of $pion_none_hdr + 24.
+cat > "$TMP_DIR/p_array_pop_boxed_none.pion" <<'PION'
+enum NicheOptPop {
+  NPNone
+  NPSome(String)
+}
+
+fn run_pop(xs : Array[() -> Unit], done : () -> Unit) -> Unit {
+  match xs.pop() {
+    None => done()
+    Some(f) => { f(); run_pop(xs, done) }
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let mut c = 0
+  let fs_empty : Array[() -> Unit] = []
+  run_pop(fs_empty, fn() -> Unit { c = c + 1 })
+  let fs_two : Array[() -> Unit] = [fn() -> Unit { c = c + 10 }, fn() -> Unit { c = c + 100 }]
+  run_pop(fs_two, fn() -> Unit { c = c + 1000 })
+
+  let a64 : Array[Int64] = [42L]
+  let p64_1 = a64.pop().unwrap_or(-1L)
+  let p64_2 = a64.pop().unwrap_or(-2L)
+
+  let au64 : Array[UInt64] = [7UL]
+  let pu_1 = match au64.pop() { Some(v) => v.to_int(); None => -1 }
+  let pu_2 = match au64.pop() { Some(v) => v.to_int(); None => -2 }
+
+  let ad : Array[Double] = [3.5]
+  let pd_1 = ad.pop().unwrap_or(-1.0)
+  let pd_2 = ad.pop().unwrap_or(-2.0)
+
+  let ao : Array[Option[Int]] = [Some(9), None]
+  let po_1 = match ao.pop() { Some(None) => 1; _ => 0 }
+  let po_2 = match ao.pop() { Some(Some(v)) => v; _ => 0 }
+  let po_3 = match ao.pop() { None => 1; _ => 0 }
+
+  let ar : Array[Result[Int, String]] = [Ok(5)]
+  let pr_1 = match ar.pop() { Some(Ok(v)) => v; _ => 0 }
+  let pr_2 = match ar.pop() { None => 1; _ => 0 }
+
+  let an : Array[NicheOptPop] = [NPSome("hi"), NPNone]
+  let pn_1 = match an.pop() { Some(NPNone) => 1; _ => 0 }
+  let pn_2 = match an.pop() { Some(NPSome(s)) => s.length(); _ => 0 }
+  let pn_3 = match an.pop() { None => 1; _ => 0 }
+
+  let astr : Array[String] = ["ab"]
+  let ps_1 = astr.pop().unwrap_or("x")
+  let ps_2 = astr.pop().unwrap_or("z")
+
+  let ai : Array[Int] = [8]
+  let pi_1 = ai.pop().unwrap_or(-1)
+  let pi_2 = ai.pop().unwrap_or(-2)
+
+  io_println(
+    w,
+    c.to_string() + "|" +
+    p64_1.to_string() + ":" + p64_2.to_string() + "|" +
+    pu_1.to_string() + ":" + pu_2.to_string() + "|" +
+    pd_1.to_int().to_string() + ":" + pd_2.to_int().to_string() + "|" +
+    po_1.to_string() + ":" + po_2.to_string() + ":" + po_3.to_string() + "|" +
+    pr_1.to_string() + ":" + pr_2.to_string() + "|" +
+    pn_1.to_string() + ":" + pn_2.to_string() + ":" + pn_3.to_string() + "|" +
+    ps_1 + ":" + ps_2 + "|" +
+    pi_1.to_string() + ":" + pi_2.to_string(),
+  )
+  0
+}
+PION
+
+WANT_POP="1111|42:-2|7:-2|3:-2|1:9:1|5:1|1:2:1|ab:z|8:-2"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    PBIN="$TMP_DIR/p_pop_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_pop_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
+    GOT_POP="$("$PBIN")"
+    if [ "$GOT_POP" != "$WANT_POP" ]; then
+      echo "FAIL: p_array_pop_boxed_none native $MODE PIR=$PIR got '$GOT_POP', want '$WANT_POP'" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    PWASM="$TMP_DIR/p_pop_1_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_popw_${MODE}" PION_PIR=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p_array_pop_boxed_none.pion"
+    GOT_WPOP="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+    if [ "$GOT_WPOP" != "$WANT_POP" ]; then
+      echo "FAIL: p_array_pop_boxed_none wasm32 $MODE got '$GOT_WPOP', want '$WANT_POP'" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None parity)"
