@@ -378,7 +378,33 @@ pub fn lib_extra(x : Int) -> Int {
 PION
 }
 
+expected_ws_out() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+last, early = int(sys.argv[1]), int(sys.argv[2])
+def gen_all(l, e, mode, x=1):
+    t = 0
+    for k in range(2400):
+        s_len = len(f"{mode}_gen_{k}_{x}")
+        c = l if k == 2399 else k * 7 + 3
+        acc = x + c
+        if k == 0 and e != 0:
+            acc += len(f"early_edit_str_{e}") + e
+        pad_len = len(f"pad_{k}")
+        for i in range(6):
+            acc = (acc * 31 + s_len + i) % 1000003
+            if acc % 7 == 3:
+                acc += pad_len
+        t = (t + acc) % 1000000007
+    return t
+a = gen_all(last, early, "caller", 1)
+b = gen_all(19, 0, "provider", 1)
+print(f"ws_a={a} ws_b={b} dollar=60")
+PY
+}
+
 WS_OUT_EARLY=""
+WS_EXPECTED_EARLY=""
 
 if shard_has 0; then
 # A plain multi-file directory takes the unit path (one unit per file).
@@ -764,7 +790,9 @@ PY
 gen 12345 77 "$DOLLAR_LOCAL_SYM" "caller" > "$WS_DIR/big_a/src/lib.pion"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4_early" "$WS_DIR/app"
 WS_OUT_EARLY="$("$TMP_DIR/ws_app4_early" | strip_cr)"
+WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
 [ "$WS_OUT_EARLY" != "$WS_OUT_EDIT" ] || fail "ws early edit did not change output"
+[ "$WS_OUT_EARLY" = "$WS_EXPECTED_EARLY" ] || fail "ws early edit ($WS_OUT_EARLY) != expected ($WS_EXPECTED_EARLY)"
 EARLY_MAN="$(python3 - "$WS_CAS4/obj" "$PREV_MANS2" <<'PY'
 import os, sys
 obj = sys.argv[1]
@@ -924,6 +952,7 @@ if shard_has 2; then
 #     evict chunks published by an in-flight build paused before linking.
 if [ "$IS_WIN" -eq 0 ]; then
   setup_ws 12345 77
+  [ -n "$WS_EXPECTED_EARLY" ] || WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
 fi
 if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   setup_evictor_pkg
@@ -967,16 +996,12 @@ PY
   ACTIVE_BG_PID=""
   WS_PIN_A_OUT="$("$TMP_DIR/ws_pin_a" | strip_cr)"
   WS_PIN_B_OUT="$("$TMP_DIR/ws_pin_b" | strip_cr)"
+  [ "$WS_PIN_A_OUT" = "$WS_EXPECTED_EARLY" ] || fail "in-flight pinned build A ($WS_PIN_A_OUT) != expected ($WS_EXPECTED_EARLY)"
+  [ "$WS_PIN_B_OUT" = "$WS_EXPECTED_EARLY" ] || fail "concurrent build B ($WS_PIN_B_OUT) != expected ($WS_EXPECTED_EARLY)"
+  [ "$WS_PIN_A_OUT" = "$WS_PIN_B_OUT" ] || fail "in-flight pinned build A ($WS_PIN_A_OUT) != build B ($WS_PIN_B_OUT)"
   if [ -n "$WS_OUT_EARLY" ]; then
     [ "$WS_PIN_A_OUT" = "$WS_OUT_EARLY" ] || fail "in-flight pinned build A output mismatch"
-  else
-    WS_OUT_EARLY="$WS_PIN_B_OUT"
   fi
-  [ "$WS_PIN_A_OUT" = "$WS_PIN_B_OUT" ] || fail "in-flight pinned build A ($WS_PIN_A_OUT) != build B ($WS_PIN_B_OUT)"
-  case "$WS_PIN_A_OUT" in
-    *"ws_a="*" ws_b="*" dollar=60"*) ;;
-    *) fail "in-flight pinned build A dollar C ABI mismatch: $WS_PIN_A_OUT" ;;
-  esac
   echo "ws concurrent low-quota pin protection: PASS"
 
   # 6j2. Unpinnable `pins` (regular file, root-safe even with CAP_DAC_OVERRIDE;
@@ -1024,7 +1049,11 @@ PY
     fail "unpinnable pins build A failed after concurrent low-quota eviction"
   fi
   ACTIVE_BG_PID=""
-  [ "$("$TMP_DIR/ws_ro_pin_a" | strip_cr)" = "$WS_OUT_EARLY" ] || fail "unpinnable pins build A output mismatch"
+  WS_RO_PIN_A_OUT="$("$TMP_DIR/ws_ro_pin_a" | strip_cr)"
+  [ "$WS_RO_PIN_A_OUT" = "$WS_EXPECTED_EARLY" ] || fail "unpinnable pins build A ($WS_RO_PIN_A_OUT) != expected ($WS_EXPECTED_EARLY)"
+  if [ -n "$WS_OUT_EARLY" ]; then
+    [ "$WS_RO_PIN_A_OUT" = "$WS_OUT_EARLY" ] || fail "unpinnable pins build A output mismatch"
+  fi
   python3 - "$RO_PIN_CAS" <<'PY'
 import os, sys
 cas = sys.argv[1]
@@ -1052,6 +1081,7 @@ if [ "$IS_WIN" -eq 0 ] && [ -n "${PION_QBE:-}" ] && [ -f "$PION_QBE" ]; then
   PION_QBE="$NOEXEC_QBE" PION_CACHE_DIR="$NOEXEC_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_ne2" "$WS_DIR/app"
   WS_NE1_OUT="$("$TMP_DIR/ws_ne1" | strip_cr)"
   WS_NE2_OUT="$("$TMP_DIR/ws_ne2" | strip_cr)"
+  [ "$WS_NE1_OUT" = "$WS_EXPECTED_EARLY" ] || fail "warm zero-QBE cold seed ($WS_NE1_OUT) != expected ($WS_EXPECTED_EARLY)"
   [ "$WS_NE2_OUT" = "$WS_NE1_OUT" ] || fail "warm zero-QBE rebuild output changed"
   if [ -n "$WS_OUT_EARLY" ]; then
     [ "$WS_NE2_OUT" = "$WS_OUT_EARLY" ] || fail "warm zero-QBE rebuild output mismatch"
@@ -1114,6 +1144,7 @@ fi # shard_has 2
 if shard_has 3; then
 if [ "$IS_WIN" -eq 0 ] && command -v mkfifo >/dev/null 2>&1; then
   setup_ws 12345 77
+  [ -n "$WS_EXPECTED_EARLY" ] || WS_EXPECTED_EARLY="$(expected_ws_out 12345 77)"
   setup_cc_barrier
 
   # 6j5. Warm CAS -> unpinnable `pins`:
@@ -1489,14 +1520,12 @@ PY
   [ "$(wc -l < "$PRUNE_RC_FILE" | tr -d ' ')" -eq 6 ] || fail "expected 6 successful prunes during republish race"
   RACE_REF_OUT="$("$TMP_DIR/race_ref" | strip_cr)"
   RACE_HEALED_OUT="$("$TMP_DIR/race_healed" | strip_cr)"
+  [ "$RACE_REF_OUT" = "$WS_EXPECTED_EARLY" ] || fail "race_ref ($RACE_REF_OUT) != expected ($WS_EXPECTED_EARLY)"
+  [ "$RACE_HEALED_OUT" = "$WS_EXPECTED_EARLY" ] || fail "race_healed ($RACE_HEALED_OUT) != expected ($WS_EXPECTED_EARLY)"
   [ "$RACE_HEALED_OUT" = "$RACE_REF_OUT" ] || fail "race_healed ($RACE_HEALED_OUT) != race_ref ($RACE_REF_OUT)"
   if [ -n "$WS_OUT_EARLY" ]; then
     [ "$RACE_HEALED_OUT" = "$WS_OUT_EARLY" ] || fail "race_healed output mismatch"
   fi
-  case "$RACE_HEALED_OUT" in
-    *"ws_a="*" ws_b="*" dollar=60"*) ;;
-    *) fail "race_healed dollar C ABI mismatch: $RACE_HEALED_OUT" ;;
-  esac
   echo "writable CAS indexed-chunk republish vs deterministic prune: PASS"
 fi
 fi # shard_has 3

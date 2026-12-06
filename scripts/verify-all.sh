@@ -474,7 +474,7 @@ sh "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_e2e.sh" "$PIONC2"
 # Note: run-e2e-parallel.sh assigns shards by line position (idx % 4); inserting/reordering lines
 # shifts every subsequent test's shard, so verify all 4 macOS shard wall times after any change.
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"
-# P144 unit/workspace chunk action cache (4 shards = 1 per 4-way macOS shard; 4 % 4 == 0 preserves downstream alignment).
+# P144 unit/workspace chunk action cache (4 shards = 1 per 4-way macOS shard; hoisted to avoid tail straggler).
 PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
