@@ -171,6 +171,8 @@ pub struct LFnDef {
   ret_ty : Ty
   body : LBlock
   var_tys : Map[String, Ty]
+  /// Source declaration spans for user `let` bindings (populated in `pir_mode`).
+  var_spans : Map[String, Span]
   /// Item keys this function calls (user functions, constants).
   callees : Array[String]
 }
@@ -557,6 +559,7 @@ struct LB {
   mut scopes : Array[Map[String, String]]
   used : Map[String, Bool]
   var_tys : Map[String, Ty]
+  var_spans : Map[String, Span]
   temps : Map[String, Bool]
   blocks : Array[Array[LStmt]]
   preludes : Array[LPrelude]
@@ -586,6 +589,7 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     scopes: scopes,
     used: Map([]),
     var_tys: Map([]),
+    var_spans: Map([]),
     temps: Map([]),
     blocks: blocks,
     preludes: [],
@@ -1077,26 +1081,51 @@ fn l_is_mutating_builtin(m : String) -> Bool {
 }
 
 ///|
-/// Whether evaluating `e` may write a variable (a `mut` argument, a `mut self`
-/// call, a mutating builtin, or an assignment inside a nested block).
-fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
+/// Whether `callee` is a pure enum variant constructor (cannot mutate heap state).
+fn l_is_pure_ctor_callee(tc : TypeChecker, callee : Expr) -> Bool {
+  match callee {
+    EIdent(n, _) =>
+      n == "Some" ||
+      n == "Ok" ||
+      n == "Err" ||
+      (!tc.fns.contains(n) &&
+        !tc.extern_fns.contains(n) &&
+        tc.variant_to_enum.contains(n))
+    EPath(q, m, _) =>
+      (q == "Option" && m == "Some") ||
+      (q == "Result" && (m == "Ok" || m == "Err")) ||
+      tc.enums.contains(q)
+    _ => false
+  }
+}
+
+///|
+/// Whether evaluating `e` may write a variable or (in `pir_mode`) mutate heap
+/// state (struct `mut` fields, arrays, maps, globals) via a call.
+fn l_expr_writes_in(pir_mode : Bool, tc : TypeChecker, e : Expr) -> Bool {
   match e {
     EMutArg(_, _) => true
     EMethodCall(obj, m, args, sp) =>
+      (pir_mode && m != "length" && m != "is_empty") ||
       tc_mut_recv_contains(tc, sp) ||
       l_is_mutating_builtin(m) ||
-      l_expr_writes(tc, obj) ||
-      l_exprs_write(tc, args)
-    ECall(callee, args, _) => l_expr_writes(tc, callee) || l_exprs_write(tc, args)
-    EUnary(_, x, _) => l_expr_writes(tc, x)
-    EBinary(_, x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
-    EField(x, _, _) => l_expr_writes(tc, x)
-    EIndex(x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
-    EArrayLit(es, _) => l_exprs_write(tc, es)
-    ETuple(es, _) => l_exprs_write(tc, es)
+      l_expr_writes_in(pir_mode, tc, obj) ||
+      l_exprs_write_in(pir_mode, tc, args)
+    ECall(callee, args, _) =>
+      (pir_mode && !l_is_pure_ctor_callee(tc, callee)) ||
+      l_expr_writes_in(pir_mode, tc, callee) ||
+      l_exprs_write_in(pir_mode, tc, args)
+    EUnary(_, x, _) => l_expr_writes_in(pir_mode, tc, x)
+    EBinary(_, x, y, _) =>
+      l_expr_writes_in(pir_mode, tc, x) || l_expr_writes_in(pir_mode, tc, y)
+    EField(x, _, _) => l_expr_writes_in(pir_mode, tc, x)
+    EIndex(x, y, _) =>
+      l_expr_writes_in(pir_mode, tc, x) || l_expr_writes_in(pir_mode, tc, y)
+    EArrayLit(es, _) => l_exprs_write_in(pir_mode, tc, es)
+    ETuple(es, _) => l_exprs_write_in(pir_mode, tc, es)
     EStructLit(_, base, fs, _) => {
       let bw = match base {
-        Some(x) => l_expr_writes(tc, x)
+        Some(x) => l_expr_writes_in(pir_mode, tc, x)
         None => false
       }
       if bw {
@@ -1104,33 +1133,43 @@ fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
       }
       let mut i = 0
       while i < fs.length() {
-        if l_expr_writes(tc, fs[i].value) {
+        if l_expr_writes_in(pir_mode, tc, fs[i].value) {
           return true
         }
         i = i + 1
       }
       false
     }
-    EDotVariant(_, es, _) => l_exprs_write(tc, es)
+    EDotVariant(_, es, _) => l_exprs_write_in(pir_mode, tc, es)
     EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
-    EIs(x, _, _) => l_expr_writes(tc, x)
-    ETry(x, _) => l_expr_writes(tc, x)
-    EMove(x, _) => l_expr_writes(tc, x)
-    ENamedArg(_, _, x, _) => l_expr_writes(tc, x)
+    EIs(x, _, _) => l_expr_writes_in(pir_mode, tc, x)
+    ETry(x, _) => l_expr_writes_in(pir_mode, tc, x)
+    EMove(x, _) => l_expr_writes_in(pir_mode, tc, x)
+    ENamedArg(_, _, x, _) => l_expr_writes_in(pir_mode, tc, x)
     _ => false
   }
 }
 
 ///|
-fn l_exprs_write(tc : TypeChecker, es : Array[Expr]) -> Bool {
+fn l_exprs_write_in(pir_mode : Bool, tc : TypeChecker, es : Array[Expr]) -> Bool {
   let mut i = 0
   while i < es.length() {
-    if l_expr_writes(tc, es[i]) {
+    if l_expr_writes_in(pir_mode, tc, es[i]) {
       return true
     }
     i = i + 1
   }
   false
+}
+
+///|
+fn l_expr_writes(b : LB, tc : TypeChecker, e : Expr) -> Bool {
+  l_expr_writes_in(b.g.pir_mode, tc, e)
+}
+
+///|
+fn l_exprs_write(b : LB, tc : TypeChecker, es : Array[Expr]) -> Bool {
+  l_exprs_write_in(b.g.pir_mode, tc, es)
 }
 
 ///|
@@ -1159,7 +1198,7 @@ fn lb_exprs(b : LB, es : Array[Expr]) -> Array[LExpr] {
     let mut later_writes = false
     let mut j = i + 1
     while j < es.length() {
-      if l_expr_writes(b.tc, es[j]) {
+      if l_expr_writes(b, b.tc, es[j]) {
         later_writes = true
         break
       }
@@ -1353,7 +1392,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     }
     EIndex(obj, idx, sp) => {
       let ov = lb_expr(b, obj)
-      let ov2 = if l_expr_writes(b.tc, idx) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = if l_expr_writes(b, b.tc, idx) { lb_snapshot(b, ov) } else { ov }
       let iv = lb_expr(b, idx)
       let ty = lb_expr_ty(b, e)
       let n = lb_temp(b, ty)
@@ -1644,7 +1683,7 @@ fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LE
     return LVar(n, TBool)
   }
   let lv0 = lb_expr(b, l)
-  let lv = if l_expr_writes(b.tc, r) { lb_snapshot(b, lv0) } else { lv0 }
+  let lv = if l_expr_writes(b, b.tc, r) { lb_snapshot(b, lv0) } else { lv0 }
   let rv = lb_expr(b, r)
   lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
 }
@@ -1678,17 +1717,42 @@ fn lb_struct_lit(
     fexprs.push(fields[i].value)
     i = i + 1
   }
+  let writes = l_exprs_write(b, b.tc, fexprs)
   let mut base_v : Option[LExpr] = None
+  let snap_mut : Map[String, LExpr] = Map::new()
+  let qp = split_qual_name(gname)
   match base {
     Some(bx) => {
       let v = lb_expr(b, bx)
-      base_v = Some(if l_exprs_write(b.tc, fexprs) { lb_snapshot(b, v) } else { lb_atom(b, v) })
+      let bv = if writes { lb_snapshot(b, v) } else { lb_atom(b, v) }
+      base_v = Some(bv)
+      if b.g.pir_mode && writes {
+        let mut mi = 0
+        while mi < si.field_names.length() {
+          if mi < si.field_muts.length() && si.field_muts[mi] {
+            let fname = si.field_names[mi]
+            let mut overridden = false
+            let mut mj = 0
+            while mj < fields.length() {
+              if fields[mj].name == fname {
+                overridden = true
+                break
+              }
+              mj = mj + 1
+            }
+            if !overridden {
+              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[mi]))
+              snap_mut.set(fname, lb_snapshot(b, LField(bv, fname, ty, fty)))
+            }
+          }
+          mi = mi + 1
+        }
+      }
     }
     None => ()
   }
   let fvals = lb_exprs(b, fexprs)
   let out : Array[LExpr] = []
-  let qp = split_qual_name(gname)
   i = 0
   while i < si.field_names.length() {
     let fname = si.field_names[i]
@@ -1703,15 +1767,19 @@ fn lb_struct_lit(
     if found >= 0 {
       out.push(fvals[found])
     } else {
-      match base_v {
-        Some(bv) => {
-          let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[i]))
-          out.push(LField(bv, fname, ty, fty))
-        }
-        None => {
-          lb_err(b, sp, "missing field `" + fname + "`", fname)
-          out.push(l_unit())
-        }
+      match snap_mut.get(fname) {
+        Some(sv) => out.push(sv)
+        None =>
+          match base_v {
+            Some(bv) => {
+              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[i]))
+              out.push(LField(bv, fname, ty, fty))
+            }
+            None => {
+              lb_err(b, sp, "missing field `" + fname + "`", fname)
+              out.push(l_unit())
+            }
+          }
       }
     }
     i = i + 1
@@ -2037,8 +2105,8 @@ fn lb_call_args(
         b.tc
       }
       let w = match slots[j] {
-        EMutArg(p, _) => l_expr_writes(w_tc, p)
-        x => l_expr_writes(w_tc, x)
+        EMutArg(p, _) => l_expr_writes(b, w_tc, p)
+        x => l_expr_writes(b, w_tc, x)
       }
       if w {
         later_writes = true
@@ -2304,7 +2372,7 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
     let mut later_writes = false
     let mut j = i + 1
     while j < es.length() {
-      if l_expr_writes(b.tc, es[j]) {
+      if l_expr_writes(b, b.tc, es[j]) {
         later_writes = true
         break
       }
@@ -2318,14 +2386,14 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
 
 ///|
 /// Whether an argument expression (unwrapping `ENamedArg` / `EMutArg`) writes variables.
-fn l_arg_writes(tc : TypeChecker, a : Expr) -> Bool {
+fn l_arg_writes(b : LB, tc : TypeChecker, a : Expr) -> Bool {
   let inner = match a {
     ENamedArg(_, _, x, _) => x
     x => x
   }
   match inner {
-    EMutArg(p, _) => l_expr_writes(tc, p)
-    x => l_expr_writes(tc, x)
+    EMutArg(p, _) => l_expr_writes(b, tc, p)
+    x => l_expr_writes(b, tc, x)
   }
 }
 
@@ -2413,7 +2481,7 @@ fn lb_call_user(
       raw_to_slot[idx] = k
     } else {
       match params[offset + k].default_expr {
-        Some(d) => if l_expr_writes(def_tc, d) { has_default_writes = true }
+        Some(d) => if l_expr_writes(b, def_tc, d) { has_default_writes = true }
         None => ()
       }
     }
@@ -2427,7 +2495,7 @@ fn lb_call_user(
       let mut recv_later_writes = has_default_writes
       let mut rj = 0
       while rj < raw_args.length() {
-        if l_arg_writes(b.tc, raw_args[rj]) {
+        if l_arg_writes(b, b.tc, raw_args[rj]) {
           recv_later_writes = true
           break
         }
@@ -2461,7 +2529,7 @@ fn lb_call_user(
     let mut later_writes = has_default_writes
     let mut rj = ri + 1
     while rj < raw_args.length() {
-      if l_arg_writes(b.tc, raw_args[rj]) {
+      if l_arg_writes(b, b.tc, raw_args[rj]) {
         later_writes = true
         break
       }
@@ -2601,7 +2669,7 @@ fn lb_call_user(
             if idx2 < 0 {
               match params[offset + k2].default_expr {
                 Some(d2) =>
-                  if l_expr_writes(def_tc, d2) {
+                  if l_expr_writes(b, def_tc, d2) {
                     def_later_writes = true
                     break
                   }
@@ -2779,7 +2847,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     match elems[ei] {
                       ETuple(ps, _) if ps.length() == 2 => {
                         let kv0 = lb_expr(b, ps[0])
-                        let kv = if l_expr_writes(b.tc, ps[1]) {
+                        let kv = if l_expr_writes(b, b.tc, ps[1]) {
                           lb_snapshot(b, kv0)
                         } else {
                           kv0
@@ -2816,7 +2884,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     let mut later_w = false
                     let mut ej = ei + 1
                     while ej < elems.length() {
-                      if l_expr_writes(b.tc, elems[ej]) {
+                      if l_expr_writes(b, b.tc, elems[ej]) {
                         later_w = true
                         break
                       }
@@ -2825,7 +2893,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                     match elems[ei] {
                       ETuple(ps, _) if ps.length() == 2 => {
                         let kv0 = lb_expr(b, ps[0])
-                        let kv = if l_expr_writes(b.tc, ps[1]) || later_w {
+                        let kv = if l_expr_writes(b, b.tc, ps[1]) || later_w {
                           lb_snapshot(b, kv0)
                         } else {
                           kv0
@@ -3117,7 +3185,7 @@ fn lb_builtin_method(
       if mutating {
         if b.g.pir_mode {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3143,7 +3211,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         if m == "swap" {
           let n = lb_temp(b, rt)
@@ -3175,7 +3243,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -3220,14 +3288,14 @@ fn lb_builtin_method(
       }
       if b.g.pir_mode {
         if m == "code_unit_at" && raw_args.length() == 1 {
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           let n = lb_temp(b, TInt)
           lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.code_unit_at"), [AVal(ov2), AVal(vs[0])], [], false, sp))
           return LVar(n, TInt)
         }
         if m == "slice" && raw_args.length() == 2 {
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           let n = lb_temp(b, TString)
           lb_emit(b, LSCall(n, TString, CBuiltin("Pion.String.slice"), [AVal(ov2), AVal(vs[0]), AVal(vs[1])], [], false, sp))
@@ -3246,7 +3314,7 @@ fn lb_builtin_method(
           m == "clear" ||
           m == "reset" {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3290,7 +3358,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [cur]
         let mut i = 0
@@ -3321,7 +3389,7 @@ fn lb_builtin_method(
       if mutating {
         if b.g.pir_mode {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -3340,7 +3408,7 @@ fn lb_builtin_method(
           }
         }
         let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
+        let cur = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [cur]
         let mut i = 0
@@ -3352,7 +3420,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+      let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -3391,7 +3459,7 @@ fn lb_builtin_method(
       }
       if m == "compare" && raw_args.length() == 1 {
         let ov = lb_expr(b, obj)
-        let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+        let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
         let vs = lb_exprs(b, raw_args)
         return LPure("Pion.Double.compare", [ov2, vs[0]], ty)
       }
@@ -3435,7 +3503,7 @@ fn lb_builtin_method(
       }
       if m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err" || m == "unwrap_or" {
         let ov = lb_expr(b, obj)
-        let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+        let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [ov2]
         let mut i = 0
@@ -3479,7 +3547,7 @@ fn lb_builtin_method(
         }
         if is_rot_ty {
           let ov = lb_expr(b, obj)
-          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let ov2 = if l_exprs_write(b, b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
           let vs = lb_exprs(b, raw_args)
           return LPure(l_scalar_ns(rt) + "." + m, [ov2, vs[0]], ty)
         }
@@ -4855,6 +4923,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
       let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
+      if b.g.pir_mode && sp.line > 0 {
+        b.var_spans.set(n, sp)
+      }
       lb_bind(b, n, ty, v)
     }
     SLetTuple(names, _, init, sp) => {
@@ -4922,7 +4993,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       match lb_place(b, lhs) {
         Some(pl) => {
           let cur0 = lb_place_read(b, pl)
-          let cur = if l_expr_writes(b.tc, rhs) { lb_snapshot(b, cur0) } else { cur0 }
+          let cur = if l_expr_writes(b, b.tc, rhs) { lb_snapshot(b, cur0) } else { cur0 }
           let rv = lb_expr(b, rhs)
           let bop = if slice_str(op, op.length() - 1, op.length()) == "=" {
             slice_str(op, 0, op.length() - 1)
@@ -4969,7 +5040,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         t => t
       }
       let sv0 = lb_expr(b, start)
-      let sv = if l_expr_writes(b.tc, end) { lb_snapshot(b, sv0) } else { sv0 }
+      let sv = if l_expr_writes(b, b.tc, end) { lb_snapshot(b, sv0) } else { sv0 }
       let ev = lb_snapshot(b, lb_expr(b, end))
       lb_push_scope(b)
       let iv = lb_declare(b, var, ty)
@@ -5398,6 +5469,7 @@ fn lg_lower_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, fi : 
     ret_ty: ret,
     body: body,
     var_tys: b.var_tys,
+    var_spans: b.var_spans,
     callees: b.callees,
   }
 }
@@ -5493,6 +5565,7 @@ fn pir_lower_fn(
       ret_ty: ret,
       body: body,
       var_tys: b.var_tys,
+      var_spans: b.var_spans,
       callees: b.callees,
     },
   )

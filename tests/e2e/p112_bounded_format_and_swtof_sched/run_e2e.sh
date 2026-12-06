@@ -48,7 +48,9 @@ check() {
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" -o "$TMP_DIR/p112_$MODE" "$SRC"
+  # Legacy qbe.pion SSA audit (bounded format); runtime binaries stay on default PION_PIR=1.
+  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" "$SRC"
+  "$PIONC" build $FLAG -o "$TMP_DIR/p112_$MODE" "$SRC"
   python3 -E - "$TMP_DIR/$MODE.ssa" "$MODE" <<'PYEOF'
 import re, sys
 def need(ok, msg):

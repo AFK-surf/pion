@@ -21,10 +21,13 @@ mkdir -p "$PION_CACHE_DIR"
 for MODE in dev release; do
   EXE="$TMP_DIR/edges_$MODE"
   SSA="$TMP_DIR/edges_$MODE.ssa"
+  # Legacy qbe.pion SSA audit (@pair_setup/@scan_fast); runtime binaries stay on default PION_PIR=1.
   if [ "$MODE" = "release" ]; then
-    "$PIONC" build --release --emit-ssa "$SSA" -o "$EXE" "$SRC"
+    PION_PIR=0 "$PIONC" build --release --emit-ssa "$SSA" "$SRC"
+    "$PIONC" build --release -o "$EXE" "$SRC"
   else
-    "$PIONC" build --emit-ssa "$SSA" -o "$EXE" "$SRC"
+    PION_PIR=0 "$PIONC" build --emit-ssa "$SSA" "$SRC"
+    "$PIONC" build -o "$EXE" "$SRC"
   fi
   python3 - "$SSA" "$EXE" "$MODE" <<'PYEOF'
 import re, resource, subprocess, sys

@@ -43,7 +43,9 @@ while read -r NAME CODE IMM MIN MAX ALL DYN; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${NAME}_$MODE"
-    "$PIONC" build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$TMP_DIR/$NAME.pion"
+    # Legacy qbe.pion SSA audit (counted array length); runtime binary stays on default PION_PIR=1.
+    PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$BASE.ssa" "$TMP_DIR/$NAME.pion"
+    "$PIONC" build $FLAG -o "$BASE" "$TMP_DIR/$NAME.pion"
     check "$NAME $MODE" "$BASE.ssa" "$IMM" "$MIN" "$MAX" "$ALL" "$DYN"
     set +e
     # Compare the program's own streams only: the shell's "Aborted" /

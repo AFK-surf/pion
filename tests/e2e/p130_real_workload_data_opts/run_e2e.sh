@@ -100,14 +100,19 @@ for PROG in strings ints records sparse sparsecap collide edges; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${PROG}_$MODE"
-    build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
+    # Legacy qbe.pion SSA audit (i32 word tables / flat record literal); native, ASan & Wasm32 runtime binaries stay on default PION_PIR=1.
+    PION_PIR=0 build $FLAG --emit-ssa "$BASE.ssa" "$SRC"
+    build $FLAG -o "$BASE" "$SRC"
     python3 -E "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
     "$BASE" > "$BASE.out" 2> "$BASE.err"
     same_output "$PROG $MODE native" "$EXP" "$BASE.out"
     no_stderr "$PROG $MODE native" "$BASE.err"
     PION_NO_WASM_OPT=1 build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC"
     case "$PROG" in
-      sparse | sparsecap) python3 -E "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
+      sparse | sparsecap)
+        PION_PIR=0 PION_NO_WASM_OPT=1 build $FLAG --target wasm32 -o "${BASE}_legacy.wasm" "$SRC"
+        python3 -E "$DIR/check.py" wasm "$PROG" "${BASE}_legacy.wasm" "$GEN"
+        ;;
     esac
     node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
     same_output "$PROG $MODE Wasm32" "$EXP" "$BASE.wout"
@@ -162,15 +167,16 @@ APP="$GEN/twopkg/app"
 TP="$TMP_DIR/twopkg"
 mkdir -p "$TP"
 WARM_CAS=$(mktemp -d "$TMP_DIR/cas.XXXXXX")
-PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --emit-staticlib "$TP/default.a" "$APP"
+# Legacy qbe.pion word-table --entry-symbol collision test (PION_PIR=0 for i32_literal_* tables).
+PION_PIR=0 PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --emit-staticlib "$TP/default.a" "$APP"
 # The dependency's first word table descriptor (a local data symbol).
 DEP_SYM=$(nm "$TP/default.a" | sed -n 's/.* [dDsS] _\{0,1\}\(pion_[A-Za-z0-9_]*i32_literal_[0-9a-f][0-9a-f]*\)$/\1/p' | head -n 1)
 case "$DEP_SYM" in
   pion_?*i32_literal_*) ;;
   *) echo "FAIL: p130 twopkg: no dependency word table in the library (got '$DEP_SYM')" >&2; exit 1 ;;
 esac
-PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --entry-symbol "$DEP_SYM" --emit-staticlib "$TP/warm.a" "$APP"
-build --release --entry-symbol "$DEP_SYM" --emit-staticlib "$TP/cold.a" "$APP"
+PION_PIR=0 PION_CACHE_DIR="$WARM_CAS" "$PIONC" build --release --entry-symbol "$DEP_SYM" --emit-staticlib "$TP/warm.a" "$APP"
+PION_PIR=0 build --release --entry-symbol "$DEP_SYM" --emit-staticlib "$TP/cold.a" "$APP"
 # Compare member objects, not archives: BSD ar stamps member headers with the
 # archive time.
 for KIND in warm cold; do

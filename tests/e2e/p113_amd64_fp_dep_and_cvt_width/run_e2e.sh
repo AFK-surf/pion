@@ -187,7 +187,8 @@ cmp "$TMP_DIR/win.s" "$TMP_DIR/hwin.s"
 "$HQBE" -t amd64_sysv --obj -o "$TMP_DIR/hdirect.o" "$DIR/fixture.ssa"
 cmp "$TMP_DIR/direct.o" "$TMP_DIR/hdirect.o"
 for B in nbody spectralnorm mandelbrot_mt; do
-  "$PIONC" build --release --emit-ssa "$TMP_DIR/$B.ssa" -o "$TMP_DIR/$B.bin" "$ROOT_DIR/benchmarks/pion/$B.pion"
+  # Legacy qbe.pion SSA input for QBE amd64 cvtsi2sdl/xorps regression check; p113 native/wasm/asan runtime above stays on default PION_PIR=1.
+  PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/$B.ssa" -o "$TMP_DIR/$B.bin" "$ROOT_DIR/benchmarks/pion/$B.pion"
   "$QBE" -t amd64_sysv -o "$TMP_DIR/$B.s" "$TMP_DIR/$B.ssa"
   "$HQBE" -t amd64_sysv -o "$TMP_DIR/$B.h.s" "$TMP_DIR/$B.ssa"
   cmp "$TMP_DIR/$B.s" "$TMP_DIR/$B.h.s"
