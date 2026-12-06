@@ -717,3 +717,29 @@ test "into: caller type parameters bound into the callee are never re-opened" {
   let r3 = check_source_files("main", ["main.pion"], [unbounded])
   assert_eq(r3.diagnostics.length() > 0, true)
 }
+
+///|
+test "into: a caller's rigid type parameter next to an open one is never instantiated" {
+  let pre =
+    "struct Pair[A, B] {\n  a : A\n  b : B\n}\n" +
+    "#into\nfn Pair::from_int(n : Int) -> Pair[String, Int] { Pair::{ a: \"s\", b: n } }\n" +
+    "fn callee[A : Eq, K](x : A, into y : Pair[A, K]) -> Bool { x == y.a }\n" +
+    "fn callee_opt[A : Eq, K](x : A, into y? : Pair[A, K]) -> Bool {\n" +
+    "  match y { .Some(p) => x == p.a; .None => false }\n" +
+    "}\n"
+  // `A = T` (the caller's): `Pair[String, Int]` from `Pair::from_int` cannot be `Pair[T, K]`.
+  let bad_conv = pre + "fn caller[T : Eq](v : T) -> Bool { callee(v, 7) }\n"
+  let r1 = check_source_files("main", ["main.pion"], [bad_conv])
+  assert_eq(into_has_code(r1.diagnostics, "E_TYPE_MISMATCH"), true)
+  let bad_opt = pre + "fn caller[T : Eq](v : T) -> Bool { callee_opt(v, y=Pair::{ a: \"str\", b: 7 }) }\n"
+  let r2 = check_source_files("main", ["main.pion"], [bad_opt])
+  assert_eq(into_has_code(r2.diagnostics, "E_TYPE_MISMATCH"), true)
+  // With a concrete `A = String` both forms are fine.
+  let ok =
+    pre +
+    "fn use_it() -> Bool { callee(\"s\", 7) && callee_opt(\"str\", y=Pair::{ a: \"str\", b: 7 }) }\n" +
+    "fn caller[T : Eq](v : T, p : Pair[T, Int]) -> Bool { callee_opt(v, y=p) }\n"
+  let cr = check_source_files_full("main", ["main.pion"], [ok])
+  into_assert_clean(cr.diagnostics)
+  assert_eq(cr.tc.call_into_convs.length(), 1)
+}
