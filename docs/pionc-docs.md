@@ -59,6 +59,9 @@ With a known expected enum/`Option`/`Result` type: `let c : Color = .Red`, `draw
 ### import | imports,package,pion.toml | §6 | Packages and imports
 `import "json"` then `json::parse(...)`; `import "x" as y`; deps in `pion.toml` (`pionc add`).
 
+### pub_use | use,reexport,re-export,facade | §3.2 | `pub use` re-exports
+`import "a"` then `pub use a::Foo` / `pub use a::Foo as Bar`: downstream `b::Bar` is `a::Foo` (same type, no wrapper, no `import "a"` needed). One explicit `pub` symbol per line; no `*`, no bare `use`.
+
 ### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
 `test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`.
 

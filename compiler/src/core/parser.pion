@@ -4002,6 +4002,111 @@ fn p_parse_import_decl(p : Parser, start_span : Span) -> ImportDecl {
 }
 
 ///|
+/// Contextual `use` keyword at the top level: `use <ident> ::` (or `use *`), so
+/// `use` stays a valid identifier everywhere else.
+fn p_peek_is_use_decl(p : Parser) -> Bool {
+  match p_peek_kind(p) {
+    TIdent => ()
+    _ => return false
+  }
+  if p_peek_val(p) != "use" {
+    return false
+  }
+  match p_peek_kind_at(p, 1) {
+    TIdent => true
+    TStar => true
+    _ => false
+  }
+}
+
+///|
+/// `pub use <alias>::<Symbol> [as <ExportName>]` (`pub` already consumed).
+fn p_parse_use_decl(p : Parser, start_span : Span, uses : Array[UseDecl]) -> Unit {
+  p_skip(p) // consume contextual 'use'
+  let glob_fix = "re-export each symbol explicitly: `pub use pkg::Symbol [as Alias]` (glob `*` re-exports are not supported)"
+  let alias_name = match p_peek_kind(p) {
+    TIdent => {
+      let s = p_peek_val(p)
+      p_skip(p)
+      s
+    }
+    _ => {
+      let tok = p_peek(p)
+      p_err(p, tok.span, "expected package alias after `pub use`, found `" + tok.raw + "`", "package alias", tok.raw, glob_fix)
+      p_sync_top(p)
+      return
+    }
+  }
+  match p_peek_kind(p) {
+    TColonColon => p_skip(p)
+    _ => {
+      let tok = p_peek(p)
+      p_err(
+        p,
+        tok.span,
+        "expected `::` after `pub use " + alias_name + "`, found `" + tok.raw + "`",
+        "`::`",
+        tok.raw,
+        "write `pub use " + alias_name + "::Symbol`",
+      )
+      p_sync_top(p)
+      return
+    }
+  }
+  let sym = match p_peek_kind(p) {
+    TIdent => {
+      let s = p_peek_val(p)
+      p_skip(p)
+      s
+    }
+    TStar => {
+      let tok = p_peek(p)
+      p_err(
+        p,
+        tok.span,
+        "glob re-export `pub use " + alias_name + "::*` is not supported",
+        "`pub use " + alias_name + "::Symbol`",
+        "`*`",
+        glob_fix,
+      )
+      p_skip(p)
+      p_sync_top(p)
+      return
+    }
+    _ => {
+      let tok = p_peek(p)
+      p_err(p, tok.span, "expected symbol name after `pub use " + alias_name + "::`, found `" + tok.raw + "`", "symbol name", tok.raw, glob_fix)
+      p_sync_top(p)
+      return
+    }
+  }
+  match p_peek_kind(p) {
+    TColonColon => {
+      let tok = p_peek(p)
+      p_err(
+        p,
+        tok.span,
+        "`pub use` re-exports a top-level symbol of a directly imported package: `pub use pkg::Symbol`",
+        "end of `pub use` declaration",
+        "`::`",
+        "re-export the top-level symbol `" + alias_name + "::" + sym + "` itself; its methods and variants come with it",
+      )
+      p_sync_top(p)
+      return
+    }
+    _ => ()
+  }
+  let export_name = match p_peek_kind(p) {
+    TKwAs => {
+      p_skip(p)
+      p_expect_ident(p, "re-export name")
+    }
+    _ => sym
+  }
+  uses.push(UseDecl::{ alias_name: alias_name, sym: sym, export_name: export_name, span: start_span })
+}
+
+///|
 fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
   p_skip(p) // consume contextual 'test' or 'bench'
   let kw = if is_bench { "bench" } else { "test" }
@@ -4480,6 +4585,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
   let lex_res = lex_raw(path, source)
   let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics)
   let imports : Array[ImportDecl] = []
+  let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []
   let mut file_verify = false
   let mut file_no_io = false
@@ -4535,6 +4641,23 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
         p_skip(p)
       }
       _ => ()
+    }
+    if p_peek_is_use_decl(p) {
+      if is_pub {
+        p_parse_use_decl(p, start_span, uses)
+      } else {
+        p_err(
+          p,
+          start_span,
+          "`use` is only supported as an explicit re-export: `pub use pkg::Symbol [as Alias]`",
+          "`pub use pkg::Symbol`",
+          "`use`",
+          "write `pub use pkg::Symbol` to re-export, or reference the symbol as `pkg::Symbol` directly",
+        )
+        p_skip(p)
+        p_sync_top(p)
+      }
+      continue
     }
     let mut is_val = false
     match p_peek_kind(p) {
@@ -4689,8 +4812,10 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     file: SourceFile::{
       path: path,
       imports: imports,
+      uses: uses,
       decls: decls,
       stub_locs: lex_res.stub_locs,
+      src_decls: [],
     },
     diagnostics: p.diagnostics,
   }
