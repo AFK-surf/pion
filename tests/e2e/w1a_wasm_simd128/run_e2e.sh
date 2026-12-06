@@ -35,8 +35,14 @@ fn abs_f(x : Float) -> Float {
 }
 
 fn assert_near(got : Float, want : Float, tol : Float, msg : String) -> Unit {
-  if abs_f(got - want) > tol {
+  if got != got || want != want || abs_f(got - want) > tol {
     panic(msg + ": got=" + got.to_string() + " want=" + want.to_string())
+  }
+}
+
+fn assert_f32_bits(got : Float, want : Float, msg : String) -> Unit {
+  if got.to_bits() != want.to_bits() {
+    panic(msg + ": got_bits=" + got.to_bits().to_string() + " want_bits=" + want.to_bits().to_string())
   }
 }
 
@@ -200,7 +206,7 @@ fn test_f32_and_edges() -> Unit {
     li += 1
   }
 
-  // NaN and +/-0.0f propagation
+  // NaN and +/-0.0f propagation (strict bit-pattern check)
   let nan_v = 0.0f / 0.0f
   let na : Array[Float] = [1.0f, nan_v, 3.0f, 4.0f, 5.0f]
   let nb : Array[Float] = [1.0f, 1.0f, 1.0f, 1.0f, 1.0f]
@@ -208,7 +214,59 @@ fn test_f32_and_edges() -> Unit {
   if ndot == ndot { panic("NaN must propagate in simd_dot_f32") }
   let z1 : Array[Float] = [-0.0f, -0.0f, -0.0f, -0.0f, -0.0f]
   let z2 : Array[Float] = [0.0f, 0.0f, 0.0f, 0.0f, 0.0f]
-  assert_near(simd_dot_f32(z1, 0, z2, 0, 5), 0.0f, 0.0f, "signed zero dot")
+  assert_f32_bits(simd_dot_f32(z1, 0, z2, 0, 5), 0.0f, "signed zero dot")
+
+  // cols == 0 matvec must preserve NaN and -0.0f sign bit (0.0f * (scale * x_scale))
+  let mv_out : Array[Float] = [99.0f, 99.0f, 99.0f]
+  let mv_w : Array[Int8] = []
+  let mv_x : Array[Int8] = []
+  let mv_sc : Array[Float] = [nan_v, -1.0f, 1.0f]
+  simd_matvec_i8_f32(mv_out, 0, mv_w, 0, mv_x, 0, mv_sc, 0, 1.0f, 3, 0)
+  if mv_out[0] == mv_out[0] { panic("cols==0 matvec must preserve NaN scale") }
+  assert_f32_bits(mv_out[1], -0.0f, "cols==0 matvec must preserve -0.0f")
+  assert_f32_bits(mv_out[2], 0.0f, "cols==0 matvec must preserve +0.0f")
+
+  // Forward-overlap regressions for all 6 write f32 ops (must match element-by-element forward scalar)
+  // 1) axpy: a=[1,2,3,4,5], dst=a[1..5], src=a[0..4], alpha=1.0 -> [1,3,6,10,15]
+  let ov_axpy : Array[Float] = [1.0f, 2.0f, 3.0f, 4.0f, 5.0f]
+  simd_axpy_f32(ov_axpy, 1, ov_axpy, 0, 1.0f, 4)
+  assert_f32_bits(ov_axpy[0], 1.0f, "ov_axpy[0]")
+  assert_f32_bits(ov_axpy[1], 3.0f, "ov_axpy[1]")
+  assert_f32_bits(ov_axpy[2], 6.0f, "ov_axpy[2]")
+  assert_f32_bits(ov_axpy[3], 10.0f, "ov_axpy[3]")
+  assert_f32_bits(ov_axpy[4], 15.0f, "ov_axpy[4]")
+
+  // 2) mul: a=[2,3,4,5,6], b=[2,2,2,2,2], dst=a[1..5] = a[0..4] * b[0..4] -> [2,4,8,16,32]
+  let ov_mul : Array[Float] = [2.0f, 3.0f, 4.0f, 5.0f, 6.0f]
+  let ov_b : Array[Float] = [2.0f, 2.0f, 2.0f, 2.0f, 2.0f]
+  simd_mul_f32(ov_mul, 1, ov_mul, 0, ov_b, 0, 4)
+  assert_f32_bits(ov_mul[1], 4.0f, "ov_mul[1]")
+  assert_f32_bits(ov_mul[4], 32.0f, "ov_mul[4]")
+
+  // 3) add: dst=a[1..5] = ov_b[0..4] + a[0..4] (overlap with b) -> [1,3,5,7,9]
+  let ov_add : Array[Float] = [1.0f, 0.0f, 0.0f, 0.0f, 0.0f]
+  simd_add_f32(ov_add, 1, ov_b, 0, ov_add, 0, 4)
+  assert_f32_bits(ov_add[1], 3.0f, "ov_add[1]")
+  assert_f32_bits(ov_add[4], 9.0f, "ov_add[4]")
+
+  // 4) scale: dst=a[1..5] = a[0..4] * 2.0 -> [1,2,4,8,16]
+  let ov_sc : Array[Float] = [1.0f, 9.0f, 9.0f, 9.0f, 9.0f]
+  simd_scale_f32(ov_sc, 1, ov_sc, 0, 2.0f, 4)
+  assert_f32_bits(ov_sc[1], 2.0f, "ov_sc[1]")
+  assert_f32_bits(ov_sc[4], 16.0f, "ov_sc[4]")
+
+  // 5) mul_dot: dst=a[1..5] *= a[0..4], sum += dst * 1.0 -> a=[2,2,2,2,2] -> [2,4,8,16,32], sum=60
+  let ov_md : Array[Float] = [2.0f, 2.0f, 2.0f, 2.0f, 2.0f]
+  let ones : Array[Float] = [1.0f, 1.0f, 1.0f, 1.0f, 1.0f]
+  let md_s = simd_mul_dot_f32(ov_md, 1, ov_md, 0, ones, 0, 4)
+  assert_f32_bits(ov_md[4], 32.0f, "ov_md[4]")
+  assert_f32_bits(md_s, 60.0f, "ov_md_sum")
+
+  // 6) axpy_dot: dst=a[1..5] += 1.0 * a[0..4], sum += dst * 1.0 -> [1,3,6,10,15], sum=34
+  let ov_ad : Array[Float] = [1.0f, 2.0f, 3.0f, 4.0f, 5.0f]
+  let ad_s = simd_axpy_dot_f32(ov_ad, 1, ov_ad, 0, 1.0f, ones, 0, 4)
+  assert_f32_bits(ov_ad[4], 15.0f, "ov_ad[4]")
+  assert_f32_bits(ad_s, 34.0f, "ov_ad_sum")
 }
 
 pub fn main(world : World) -> Int {

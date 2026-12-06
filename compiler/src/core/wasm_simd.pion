@@ -533,18 +533,6 @@ fn wasm_build_simd_i8_mv_body(slice_idx : Int) -> Array[Int] {
   b.push(0x04); b.push(0x40)
   b.push(0x0F) // return
   b.push(0x0B)
-  // if cols == 0 { memory.fill(po, 0, rows << 2); return }
-  wsimd_local_get(b, 11)
-  b.push(0x45)
-  b.push(0x04); b.push(0x40)
-  wsimd_local_get(b, 12)
-  wsimd_i32_const(b, 0)
-  wsimd_local_get(b, 10)
-  wsimd_i32_const(b, 2)
-  b.push(0x74) // i32.shl
-  b.push(0xFC); wasm_push_u32(b, 11); b.push(0x00) // memory.fill 0
-  b.push(0x0F)
-  b.push(0x0B)
 
   // c16 = cols & -16; r = 0; w0 = pw
   wsimd_local_get(b, 11); wsimd_i32_const(b, -16); b.push(0x71); wsimd_local_set(b, 18)
@@ -674,6 +662,26 @@ fn wasm_build_simd_i8_mv_body(slice_idx : Int) -> Array[Int] {
 }
 
 ///|
+/// Push `i32` 1 if `[p1, p1 + nb)` and `[p2, p2 + nb)` partially overlap (`p1 != p2` and `|p1 - p2| <u nb`).
+fn wsimd_emit_partial_overlap_i32(b : Array[Int], p1_loc : Int, p2_loc : Int, nb_loc : Int) -> Unit {
+  wsimd_local_get(b, p1_loc)
+  wsimd_local_get(b, p2_loc)
+  b.push(0x47) // i32.ne
+  wsimd_local_get(b, p1_loc)
+  wsimd_local_get(b, p2_loc)
+  b.push(0x6B) // i32.sub
+  wsimd_local_get(b, nb_loc)
+  b.push(0x49) // i32.lt_u
+  wsimd_local_get(b, p2_loc)
+  wsimd_local_get(b, p1_loc)
+  b.push(0x6B) // i32.sub
+  wsimd_local_get(b, nb_loc)
+  b.push(0x49) // i32.lt_u
+  b.push(0x72) // i32.or
+  b.push(0x71) // i32.and
+}
+
+///|
 /// Vectorized Wasm32 `+simd128` body for
 /// `pion_simd_f32(op, dst, d_off, a, a_off, b, b_off, alpha, len) -> f32`.
 /// Dispatches `op` (0..6) outside the loop into 4-lane `f32x4` main loops + scalar tails.
@@ -707,6 +715,23 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   // n4b = (len & -4) << 2; nb = len << 2
   wsimd_local_get(b, 8); wsimd_i32_const(b, -4); b.push(0x71); wsimd_i32_const(b, 2); b.push(0x74); wsimd_local_set(b, 13)
   wsimd_local_get(b, 8); wsimd_i32_const(b, 2); b.push(0x74); wsimd_local_set(b, 14)
+
+  // For write ops (op != 0), if dst partially overlaps a (or b when pb != 0),
+  // set n4b = 0 so the forward scalar tail preserves exact element-by-element semantics.
+  wsimd_local_get(b, 0)
+  b.push(0x04); b.push(0x40)
+  wsimd_emit_partial_overlap_i32(b, 9, 10, 14)
+  b.push(0x04); b.push(0x40)
+  wsimd_i32_const(b, 0); wsimd_local_set(b, 13)
+  b.push(0x0B)
+  wsimd_local_get(b, 11)
+  b.push(0x04); b.push(0x40)
+  wsimd_emit_partial_overlap_i32(b, 9, 11, 14)
+  b.push(0x04); b.push(0x40)
+  wsimd_i32_const(b, 0); wsimd_local_set(b, 13)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x0B)
 
   // ── op == 0: dot(dst, a) -> f32 ────────────────────────────────────────
   wsimd_local_get(b, 0); b.push(0x45) // op == 0
