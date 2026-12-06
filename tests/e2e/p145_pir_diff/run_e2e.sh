@@ -3017,13 +3017,117 @@ fn check_p53a_eval_and_bce() -> String {
     (ha.item.n * 10 + hb.item.n).to_string()
 }
 
+fn p53a_remember(x : Int, cb : () -> Int = fn() -> Int { x }) -> () -> Int {
+  cb
+}
+
+fn p53a_remember_chain(x : Int, y : Int = x, cb : () -> Int = fn() -> Int { y }) -> () -> Int {
+  cb
+}
+
+struct P53aRec {
+  v : Int
+}
+
+fn P53aRec::remember_self(self : P53aRec, cb : () -> Int = fn() -> Int { self.v }) -> () -> Int {
+  cb
+}
+
+fn check_for_range_closures() -> String {
+  // 1. Exact Invar nested-closure `for i in 0..<n` repro
+  let out1 : Array[() -> Int] = []
+  let build1 = fn() -> Unit {
+    for i in 0..<3 {
+      let run_a = fn(cb : () -> Unit) -> Unit { cb() }
+      run_a(fn() -> Unit {
+        out1.push(fn() -> Int { i })
+      })
+    }
+  }
+  build1()
+  let r1 = out1[0]().to_string() + "," + out1[1]().to_string() + "," + out1[2]().to_string()
+
+  // 2. Inclusive `0..=3` inside nested closure
+  let out2 : Array[() -> Int] = []
+  let build2 = fn() -> Unit {
+    for i in 0..=3 {
+      let run_b = fn(cb : () -> Unit) -> Unit { cb() }
+      run_b(fn() -> Unit {
+        out2.push(fn() -> Int { i })
+      })
+    }
+  }
+  build2()
+  let r2 = out2[0]().to_string() + "," + out2[1]().to_string() + "," + out2[2]().to_string() + "," + out2[3]().to_string()
+
+  // 3. `for i in 0..<4` with `continue` + per-iteration `let mut`
+  let out3 : Array[() -> Int] = []
+  let build3 = fn() -> Unit {
+    for i in 0..<4 {
+      if i == 1 {
+        continue
+      }
+      let mut x = i
+      out3.push(fn() -> Int {
+        x = x + 10
+        x
+      })
+    }
+  }
+  build3()
+  let r3 = out3[0]().to_string() + "," + out3[1]().to_string() + "," + out3[2]().to_string()
+
+  // 4. `for k, v in xs` inside closure + direct top-level `for i in 0..<3`
+  let out4 : Array[() -> String] = []
+  let xs = ["a", "b", "c"]
+  let build4 = fn() -> Unit {
+    for k, v in xs {
+      out4.push(fn() -> String { k.to_string() + ":" + v })
+    }
+  }
+  build4()
+  let out5 : Array[() -> Int] = []
+  for i in 0..<3 {
+    out5.push(fn() -> Int { i })
+  }
+
+  // 5. Default-argument closures expanded inside `for i in 0..<n` (no syntactic closure in loop body),
+  //    chained default arg, by-value receiver default closure, and mutable local `while`.
+  let out6 : Array[() -> Int] = []
+  let out7 : Array[() -> Int] = []
+  let out8 : Array[() -> Int] = []
+  let out9 : Array[() -> Int] = []
+  let build5 = fn() -> Unit {
+    for i in 0..<3 {
+      out6.push(p53a_remember(i))
+      out7.push(p53a_remember_chain(i))
+    }
+    let mut rec = P53aRec::{ v: 10 }
+    let mut m = 0
+    while m < 3 {
+      out8.push(rec.remember_self())
+      out9.push(p53a_remember(m))
+      rec = P53aRec::{ v: rec.v + 1 }
+      m = m + 1
+    }
+  }
+  build5()
+  let r4 = out4[0]() + "," + out4[1]() + "," + out4[2]()
+  let r5 = out5[0]().to_string() + "," + out5[1]().to_string() + "," + out5[2]().to_string()
+  let r6 = out6[0]().to_string() + "," + out6[1]().to_string() + "," + out6[2]().to_string()
+  let r7 = out7[0]().to_string() + "," + out7[1]().to_string() + "," + out7[2]().to_string()
+  let r8 = out8[0]().to_string() + "," + out8[1]().to_string() + "," + out8[2]().to_string()
+  let r9 = out9[0]().to_string() + "," + out9[1]().to_string() + "," + out9[2]().to_string()
+  r1 + ";" + r2 + ";" + r3 + ";" + r4 + ";" + r5 + ";" + r6 + ";" + r7 + ";" + r8 + ";" + r9
+}
+
 pub fn main(w : World) -> Int {
-  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce())
+  io_println(w, check_str_arr_fmt() + "||" + check_mut_closures(w) + "||" + check_p53a_eval_and_bce() + "||" + check_for_range_closures())
   0
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72||0,1,2;0,1,2,3;10,12,13;0:a,1:b,2:c;0,1,2;0,1,2;0,1,2;10,11,12;0,1,2"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
@@ -3075,4 +3179,103 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% parity)"
+# Regression: closure-free `for i in 0..<n` must not pay an extra LSLet statement cost
+# that pushes borderline loops over the PIR 4x-unroll (`tap6v0`) or BCE (`tap36v4`) budget.
+cat > "$TMP_DIR/range_bce.pion" <<'PION'
+pub fn tap6v0(a : Array[Int], count : Int) -> Int {
+  let mut sum = 0
+  for i in 0..<count {
+    sum = sum + a[i]
+    sum = sum + a[i + 1] * 2
+    sum = sum + a[i + 2] * 3
+    sum = sum + a[i + 3] * 4
+    sum = sum + a[i + 4] * 5
+    sum = sum + a[i + 5] * 6
+  }
+  sum
+}
+
+pub fn tap36v4(a : Array[Int], count : Int) -> Int {
+  let mut sum = 0
+  for i in 0..<count {
+    sum = sum + a[i]
+    sum = sum + a[i + 1] * 2
+    sum = sum + a[i + 2] * 3
+    sum = sum + a[i + 3] * 4
+    sum = sum + a[i + 4] * 5
+    sum = sum + a[i + 5] * 6
+    sum = sum + a[i + 6] * 7
+    sum = sum + a[i + 7] * 8
+    sum = sum + a[i + 8] * 9
+    sum = sum + a[i + 9] * 10
+    sum = sum + a[i + 10] * 11
+    sum = sum + a[i + 11] * 12
+    sum = sum + a[i + 12] * 13
+    sum = sum + a[i + 13] * 14
+    sum = sum + a[i + 14] * 15
+    sum = sum + a[i + 15] * 16
+    sum = sum + a[i + 16] * 17
+    sum = sum + a[i + 17] * 18
+    sum = sum + a[i + 18] * 19
+    sum = sum + a[i + 19] * 20
+    sum = sum + a[i + 20] * 21
+    sum = sum + a[i + 21] * 22
+    sum = sum + a[i + 22] * 23
+    sum = sum + a[i + 23] * 24
+    sum = sum + a[i + 24] * 25
+    sum = sum + a[i + 25] * 26
+    sum = sum + a[i + 26] * 27
+    sum = sum + a[i + 27] * 28
+    sum = sum + a[i + 28] * 29
+    sum = sum + a[i + 29] * 30
+    sum = sum + a[i + 30] * 31
+    sum = sum + a[i + 31] * 32
+    sum = sum + a[i + 32] * 33
+    sum = sum + a[i + 33] * 34
+    sum = sum + a[i + 34] * 35
+    sum = sum + a[i + 35] * 36 + 1 + 1 + 1 + 1
+  }
+  sum
+}
+
+pub fn main(w : World) -> Int {
+  let a : Array[Int] = []
+  for i in 0..<64 { a.push(i + 1) }
+  io_println(w, tap6v0(a, 20).to_string() + "," + tap36v4(a, 20).to_string())
+  0
+}
+PION
+
+RBCE_BIN="$TMP_DIR/range_bce_rel"
+RBCE_SSA="$TMP_DIR/range_bce_rel.ssa"
+RBCE_ERR="$TMP_DIR/range_bce_rel.err"
+PION_CACHE_DIR="$TMP_DIR/cas_rbce" PION_PIR=1 PION_PIR_STATS=1 \
+  "$PIONC" build --release --emit-ssa "$RBCE_SSA" -o "$RBCE_BIN" "$TMP_DIR/range_bce.pion" 2> "$RBCE_ERR"
+RBCE_OUT="$("$RBCE_BIN")"
+if [ "$RBCE_OUT" != "5810,450740" ]; then
+  echo "FAIL: range_bce output got '$RBCE_OUT', want '5810,450740'" >&2
+  exit 1
+fi
+RBCE_HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$RBCE_ERR" | head -n 1)"
+RBCE_FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$RBCE_ERR" | head -n 1)"
+if [ "$RBCE_HITS" != "3" ] || [ "$RBCE_FALLS" != "0" ]; then
+  cat "$RBCE_ERR" >&2
+  echo "FAIL: range_bce expected hits=3 fallbacks=0, got hits='$RBCE_HITS' fallbacks='$RBCE_FALLS'" >&2
+  exit 1
+fi
+awk '
+  /^export function .* \$pion_fn_tap6v0\(/ { in6=1; next }
+  /^export function .* \$pion_fn_tap36v4\(/ { in36=1; next }
+  /^}/ { in6=0; in36=0; next }
+  in6 && /@wh_fast/ { f6=1 }
+  in6 && /@wh_u4/ { u6=1 }
+  in36 && /@wh_fast/ { f36=1 }
+  END {
+    if (!f6 || !u6 || !f36) {
+      printf("FAIL: range_bce missing fast/unroll labels: tap6_fast=%d tap6_u4=%d tap36_fast=%d\n", f6, u6, f36) > "/dev/stderr"
+      exit 1
+    }
+  }
+' "$RBCE_SSA"
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE parity)"
