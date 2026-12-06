@@ -2353,10 +2353,10 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
 }
 
 ///|
-/// Snapshots the in-place receiver before `later` when `later` may rebind locals
-/// or mutate heap state (PIR only; Lean keeps functional write-back to `pl.root`).
-fn lb_snap_place_for(b : LB, pl : LPlace, later : Expr, whole : Bool) -> LPlace {
-  if !b.g.pir_mode || (!l_expr_writes(b.tc, later) && !l_expr_writes_heap(b.tc, later)) {
+/// Snapshots the in-place receiver base (PIR only; Lean keeps functional write-back
+/// to `pl.root`). Skips immutable direct roots so BCE keeps loop-invariant arrays.
+fn lb_snap_place_base(b : LB, pl : LPlace, whole : Bool) -> LPlace {
+  if !b.g.pir_mode {
     return pl
   }
   let n = pl.projs.length()
@@ -2372,6 +2372,16 @@ fn lb_snap_place_for(b : LB, pl : LPlace, later : Expr, whole : Bool) -> LPlace 
       LPlace::{ root: rn, root_ty: rty, projs: if whole { [] } else { [pl.projs[n - 1]] } }
     _ => pl
   }
+}
+
+///|
+/// Snapshots the in-place receiver before `later` when `later` may rebind locals
+/// or mutate heap state.
+fn lb_snap_place_for(b : LB, pl : LPlace, later : Expr, whole : Bool) -> LPlace {
+  if !l_expr_writes(b.tc, later) && !l_expr_writes_heap(b.tc, later) {
+    return pl
+  }
+  lb_snap_place_base(b, pl, whole)
 }
 
 ///|
@@ -2624,7 +2634,8 @@ fn lb_call_args(
     }
     if slot_mut[i] {
       match lb_place(b, inner) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           args.push(AMut(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v)) { lb_snapshot(b, v) } else { v }))
           places.push(pl)
@@ -3022,7 +3033,8 @@ fn lb_call_user(
     Some(r) => {
       if recv_mut {
         match lb_place(b, r) {
-          Some(pl) => {
+          Some(pl0) => {
+            let pl = lb_snap_place_base(b, pl0, false)
             let v = lb_place_read(b, pl)
             recv_val = Some(lb_snap_for_args(b, b.tc, v, raw_args, 0, has_default_writes, has_default_heap))
             recv_place = Some(pl)
@@ -3058,7 +3070,8 @@ fn lb_call_user(
     let is_mut = sk >= 0 && sk < slot_mut.length() && slot_mut[sk]
     if is_mut {
       match lb_place(b, inner) {
-        Some(pl) => {
+        Some(pl0) => {
+          let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
           raw_vals.push(lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap))
           raw_places.push(Some(pl))

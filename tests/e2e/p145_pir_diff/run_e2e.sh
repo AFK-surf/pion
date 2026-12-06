@@ -2802,6 +2802,28 @@ struct MutBox {
   mut n : Int
 }
 
+struct ValCell {
+  n : Int
+}
+
+struct CellHolder {
+  mut item : ValCell
+}
+
+fn ValCell::replace(mut self : ValCell, run : () -> Unit) -> Unit {
+  run()
+  self = ValCell::{ n: 7 }
+}
+
+fn add_mut_int(mut x : Int, delta : Int) -> Unit {
+  x = x + delta
+}
+
+fn run_then_set_mut(mut n : Int, f : () -> Unit) -> Unit {
+  f()
+  n = 7
+}
+
 impl Eq for BoxKey {
   fn equal(self : BoxKey, other : BoxKey) -> Bool {
     self.id == other.id
@@ -2968,12 +2990,31 @@ fn check_p53a_eval_and_bce() -> String {
   let mut etarget = ea
   let eidx = fn() -> Int { etarget = eb; 0 }
   etarget[eidx()] = 9
+  // 4. `mut` call-arg / `mut self` write-back pins target container/object at argument eval time.
+  let ma : Array[Int] = [1]
+  let mb : Array[Int] = [2]
+  let mut mtarget = ma
+  let mchange = fn() -> Int { mtarget = mb; 6 }
+  add_mut_int(mut mtarget[0], mchange())
+  let fa2 = MutBox::{ n: 1 }
+  let fb2 = MutBox::{ n: 2 }
+  let mut ftarget = fa2
+  let fchange = fn() -> Unit { ftarget = fb2 }
+  run_then_set_mut(mut ftarget.n, fchange)
+  let ha = CellHolder::{ item: ValCell::{ n: 1 } }
+  let hb = CellHolder::{ item: ValCell::{ n: 2 } }
+  let mut htarget = ha
+  let hchange = fn() -> Unit { htarget = hb }
+  htarget.item.replace(hchange)
   lr.to_string() + ":" + x.to_string() + ":" + sum.to_string() + ":" +
     (aa[0] * 10 + ab[0]).to_string() + ":" +
     (ba.n * 10 + bb.n).to_string() + ":" +
     (ca[0] * 100 + cb[0]).to_string() + ":" +
     (da.n * 100 + db.n).to_string() + ":" +
-    (ea[0] * 10 + eb[0]).to_string()
+    (ea[0] * 10 + eb[0]).to_string() + ":" +
+    (ma[0] * 10 + mb[0]).to_string() + ":" +
+    (fa2.n * 10 + fb2.n).to_string() + ":" +
+    (ha.item.n * 10 + hb.item.n).to_string()
 }
 
 pub fn main(w : World) -> Int {
@@ -2982,7 +3023,7 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
