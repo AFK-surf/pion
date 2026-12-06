@@ -19145,6 +19145,185 @@ fn resolve_into_conversion(
   target_ty : Ty,
   sp : Span,
 ) -> IntoResolveResult {
+  resolve_into_conversion_impl(tc, env, src_ty, target_ty, target_ty, [], [], false, sp)
+}
+
+///|
+/// Renames a callee's still-unbound type parameter inside an `into` target
+/// (`Live[K]` -> `Live[%into:K]`) so it never collides with the converter's own
+/// type parameter names; `%` cannot appear in a source-level type parameter.
+fn into_open_tp_name(tp : String) -> String {
+  "%into:" + tp
+}
+
+///|
+/// Substitutes only the fresh open parameters (`%into:K`) of `t` from `sub`.
+/// `unify_tparams` also binds every other `TParam` it meets (a caller's rigid `T`
+/// inside `Pair[T, %into:K]`), and those must stay as they are.
+fn into_subst_open_only(t : Ty, sub : Map[String, Ty], open_tps : Array[String]) -> Ty {
+  let fsub : Map[String, Ty] = Map([])
+  let mut i = 0
+  while i < open_tps.length() {
+    let fresh = into_open_tp_name(open_tps[i])
+    match sub.get(fresh) {
+      Some(b) => fsub.set(fresh, b)
+      None => ()
+    }
+    i = i + 1
+  }
+  subst_ty(t, fsub)
+}
+
+///|
+/// Binds the renamed open type parameters of `open_target` against the converter's
+/// concrete result `cand_target`. Succeeds only if every open parameter gets bound,
+/// no binding mentions an open parameter, the instantiated target is exactly
+/// `cand_target`, and the callee's own bounds on those parameters hold.
+fn into_bind_open_target(
+  tc : TypeChecker,
+  env : Env,
+  open_target : Ty,
+  cand_target : Ty,
+  open_tps : Array[String],
+  open_bounds : Array[TypeBound],
+  open_imported : Bool,
+) -> Bool {
+  let osub : Map[String, Ty] = Map([])
+  unify_tparams(open_target, cand_target, osub)
+  let bsub : Map[String, Ty] = Map([])
+  let mut i = 0
+  while i < open_tps.length() {
+    let fresh = into_open_tp_name(open_tps[i])
+    if ty_mentions_tparam(cand_target, fresh) {
+      return false
+    }
+    match osub.get(fresh) {
+      Some(bound_ty) => {
+        if ty_has_unresolved(bound_ty) {
+          return false
+        }
+        bsub.set(open_tps[i], bound_ty)
+      }
+      None => return false
+    }
+    i = i + 1
+  }
+  let inst = into_subst_open_only(open_target, osub, open_tps)
+  if !ty_compat(inst, cand_target) || !ty_compat(cand_target, inst) {
+    return false
+  }
+  let own_bounds : Array[TypeBound] = []
+  let mut bi = 0
+  while bi < open_bounds.length() {
+    if str_arr_contains(open_tps, open_bounds[bi].param) {
+      own_bounds.push(open_bounds[bi])
+    }
+    bi = bi + 1
+  }
+  into_check_type_bounds(tc, env, own_bounds, bsub, open_imported)
+}
+
+///|
+/// Instantiates a callee parameter type `raw_ty` (as declared, before any
+/// substitution) for `into` resolution in one simultaneous substitution: type
+/// parameters already bound in `subst` take their binding (which may be the
+/// caller's own type parameters), and the callee's still-unbound ones that `raw_ty`
+/// mentions become fresh `%into:K` parameters, returned in `open_tps`. Scanning the
+/// declared type (never an already-substituted one) keeps a caller's `B` bound into
+/// `A` from being mistaken for the callee's own unbound `B`.
+fn into_open_target(
+  raw_ty : Ty,
+  decl : FnDecl,
+  subst : Map[String, Ty],
+  open_tps : Array[String],
+) -> Ty {
+  let osub : Map[String, Ty] = Map([])
+  let ks = subst.keys()
+  let mut ki = 0
+  while ki < ks.length() {
+    match subst.get(ks[ki]) {
+      Some(t) => osub.set(ks[ki], t)
+      None => ()
+    }
+    ki = ki + 1
+  }
+  let mut i = 0
+  while i < decl.type_params.length() {
+    let tp = decl.type_params[i]
+    if !subst.contains(tp) && ty_mentions_tparam(raw_ty, tp) {
+      open_tps.push(tp)
+      osub.set(tp, TParam(into_open_tp_name(tp)))
+    }
+    i = i + 1
+  }
+  subst_ty(raw_ty, osub)
+}
+
+///|
+/// `into` resolution for a parameter whose declared type `raw_pty` may still mention
+/// the callee's own unbound type parameters (`fn f[K : Eq](into key : Live[K])`).
+/// With none open this is `resolve_into_conversion` on the instantiated type.
+/// Otherwise, only for a concrete source and a nominal target (`TStruct`/`TEnum`,
+/// never a bare `K`), each single-hop converter is instantiated from the source alone
+/// and its concrete result must instantiate the target, binding `K` (checked against
+/// the callee's bounds on `K`). A source that already fits the target directly is
+/// never converted. The recorded `IntoConv` carries the concrete target; callers
+/// unify the parameter type with it.
+fn resolve_into_conversion_open(
+  tc : TypeChecker,
+  env : Env,
+  src_ty : Ty,
+  raw_pty : Ty,
+  decl : FnDecl,
+  subst : Map[String, Ty],
+  is_imported : Bool,
+  sp : Span,
+) -> IntoResolveResult {
+  let open_tps : Array[String] = []
+  let open_target = into_open_target(raw_pty, decl, subst, open_tps)
+  let pre_pty = subst_ty(raw_pty, subst)
+  if open_tps.length() == 0 {
+    return resolve_into_conversion(tc, env, src_ty, pre_pty, sp)
+  }
+  let none = IntoResolveResult::{ conv: None, errored: false, available_hint: "" }
+  match open_target {
+    TStruct(_, _) | TEnum(_, _) => ()
+    _ => return none
+  }
+  if ty_has_unresolved(src_ty) {
+    return none
+  }
+  let direct : Map[String, Ty] = Map([])
+  unify_tparams(open_target, src_ty, direct)
+  if ty_compat(into_subst_open_only(open_target, direct, open_tps), src_ty) {
+    return none
+  }
+  resolve_into_conversion_impl(
+    tc,
+    env,
+    src_ty,
+    open_target,
+    pre_pty,
+    open_tps,
+    decl.type_bounds,
+    is_imported,
+    sp,
+  )
+}
+
+///|
+fn resolve_into_conversion_impl(
+  tc : TypeChecker,
+  env : Env,
+  src_ty : Ty,
+  target_ty : Ty,
+  disp_target : Ty,
+  open_tps : Array[String],
+  open_bounds : Array[TypeBound],
+  open_imported : Bool,
+  sp : Span,
+) -> IntoResolveResult {
+  let is_open = open_tps.length() > 0
   let tier1 : Array[IntoCandidate] = []
   let tier2 : Array[IntoCandidate] = []
   let seen : Map[String, Bool] = Map([])
@@ -19173,8 +19352,15 @@ fn resolve_into_conversion(
                     avail_names.push(mk)
                   }
                   let subst : Map[String, Ty] = Map([])
-                  unify_tparams(fi.ret_ty, target_ty, subst)
-                  unify_tparams(fi.param_tys[0], src_ty, subst)
+                  if is_open {
+                    // Instantiate the converter from the source alone: its result
+                    // must then fix the callee's open parameters, never the reverse.
+                    unify_tparams(fi.param_tys[0], src_ty, subst)
+                    unify_tparams(fi.ret_ty, target_ty, subst)
+                  } else {
+                    unify_tparams(fi.ret_ty, target_ty, subst)
+                    unify_tparams(fi.param_tys[0], src_ty, subst)
+                  }
                   let mut all_bound = true
                   let mut tpi = 0
                   while tpi < fi.decl.type_params.length() {
@@ -19184,8 +19370,13 @@ fn resolve_into_conversion(
                     }
                     tpi = tpi + 1
                   }
+                  let cand_target = if is_open { subst_ty(fi.ret_ty, subst) } else { target_ty }
                   if all_bound &&
-                    ty_compat(target_ty, subst_ty(fi.ret_ty, subst)) &&
+                    (if is_open {
+                      into_bind_open_target(tc, env, target_ty, cand_target, open_tps, open_bounds, open_imported)
+                    } else {
+                      ty_compat(target_ty, subst_ty(fi.ret_ty, subst))
+                    }) &&
                     ty_compat(subst_ty(fi.param_tys[0], subst), src_ty) &&
                     into_check_type_bounds(tc, env, fi.decl.type_bounds, subst, fi.is_imported) {
                     if !seen.contains(mk) {
@@ -19199,7 +19390,7 @@ fn resolve_into_conversion(
                           kind: 1,
                           qual: target_base,
                           name: mname,
-                          target_ty: target_ty,
+                          target_ty: cand_target,
                         },
                         display_name: mk,
                         finfo: Some(fi),
@@ -19253,9 +19444,14 @@ fn resolve_into_conversion(
                     }
                     tpi = tpi + 1
                   }
+                  let cand_target = if is_open { subst_ty(fi.ret_ty, subst) } else { target_ty }
                   if all_bound &&
                     ty_compat(subst_ty(fi.param_tys[0], subst), src_ty) &&
-                    ty_compat(target_ty, subst_ty(fi.ret_ty, subst)) &&
+                    (if is_open {
+                      into_bind_open_target(tc, env, target_ty, cand_target, open_tps, open_bounds, open_imported)
+                    } else {
+                      ty_compat(target_ty, subst_ty(fi.ret_ty, subst))
+                    }) &&
                     into_check_type_bounds(tc, env, fi.decl.type_bounds, subst, fi.is_imported) {
                     if !seen.contains(mk) {
                       seen.set(mk, true)
@@ -19264,7 +19460,7 @@ fn resolve_into_conversion(
                           kind: 2,
                           qual: "",
                           name: mname,
-                          target_ty: target_ty,
+                          target_ty: cand_target,
                         },
                         display_name: mk,
                         finfo: Some(fi),
@@ -19347,7 +19543,7 @@ fn resolve_into_conversion(
       "ambiguous `#into` conversion from `" +
       ty_to_string(src_ty) +
       "` to `" +
-      ty_to_string(target_ty) +
+      ty_to_string(disp_target) +
       "`: conflicting candidates " +
       cands_str,
       "single `#into` converter",
@@ -19377,8 +19573,76 @@ fn resolve_into_conversion(
 }
 
 ///|
+/// Checks the payload of an `into p? : Option[T]` argument written as `Some(x)`
+/// (`inner_aty` is `x`'s type, `raw_opt_ty` the declared parameter type) and records
+/// any `#into` conversion under `conv_key`. Returns the payload type the parameter
+/// must be unified with, or `None` once a diagnostic has been reported.
+fn into_check_opt_inner(
+  tc : TypeChecker,
+  env : Env,
+  inner_arg : Expr,
+  inner_aty : Ty,
+  raw_opt_ty : Ty,
+  decl : FnDecl,
+  subst : Map[String, Ty],
+  is_imported : Bool,
+  conv_key : String,
+  mismatch_msg : String,
+) -> Option[Ty] {
+  let raw_inner = match raw_opt_ty {
+    TOption(x) => x
+    other => other
+  }
+  let open_tps : Array[String] = []
+  let open_target = into_open_target(raw_inner, decl, subst, open_tps)
+  let inner_full = subst_ty(raw_inner, subst)
+  let is_open = open_tps.length() > 0
+  if is_open {
+    // Passed directly: the payload must instantiate the declared payload type as a
+    // whole (`Pair[K, K]` rejects `Pair[String, Int]`), never a masked `<error>` form.
+    let direct : Map[String, Ty] = Map([])
+    unify_tparams(open_target, inner_aty, direct)
+    if ty_compat(into_subst_open_only(open_target, direct, open_tps), inner_aty) {
+      return Some(inner_aty)
+    }
+  } else if ty_compat(inner_full, inner_aty) {
+    return Some(inner_full)
+  }
+  let ir = resolve_into_conversion_open(
+    tc,
+    env,
+    inner_aty,
+    raw_inner,
+    decl,
+    subst,
+    is_imported,
+    expr_span(inner_arg),
+  )
+  match ir.conv {
+    Some(conv) => {
+      tc.call_into_convs.set(conv_key, conv)
+      return Some(conv.target_ty)
+    }
+    None => ()
+  }
+  if !ir.errored {
+    tc_err(
+      tc,
+      expr_span(inner_arg),
+      "E_TYPE_MISMATCH",
+      mismatch_msg,
+      ty_to_string(inner_full),
+      ty_to_string(inner_aty),
+      "pass a value of type `" + ty_to_string(inner_full) + "`" + ir.available_hint,
+    )
+  }
+  None
+}
+
+///|
 fn into_adjust_arg_expected(
   tc : TypeChecker,
+  env : Env,
   arg : Expr,
   exp_p : Option[Ty],
   is_into : Bool,
@@ -19397,8 +19661,134 @@ fn into_adjust_arg_expected(
           }
         None => None
       }
+    EDotVariant(vname, _, _) =>
+      match exp_p {
+        Some(target_ty) =>
+          if into_ty_has_variant(tc, target_ty, vname) {
+            exp_p
+          } else {
+            match into_dot_variant_source_ty(tc, env, target_ty, vname) {
+              Some(src_ty) => Some(src_ty)
+              None => exp_p
+            }
+          }
+        None => None
+      }
     _ => exp_p
   }
+}
+
+///|
+/// Whether a leading-dot `.vname` can be built directly at type `t`
+/// (a known enum with that variant, `Option`'s `Some`/`None`, `Result`'s `Ok`/`Err`).
+fn into_ty_has_variant(tc : TypeChecker, t : Ty, vname : String) -> Bool {
+  match t {
+    TOption(_) => vname == "Some" || vname == "None"
+    TResult(_, _) => vname == "Ok" || vname == "Err"
+    TEnum(ename, _) => {
+      let einfo_opt : Option[EnumInfo] = match tc.enums.get(ename) {
+        Some(ei) => Some(ei)
+        None =>
+          if has_qual_sep(ename) {
+            let qpe = split_qual_name(ename)
+            match lookup_imported_pkg_transitive(tc, qpe.prefix) {
+              Some(ipkg) => ipkg.tc.enums.get(qpe.name)
+              None => None
+            }
+          } else {
+            None
+          }
+      }
+      match einfo_opt {
+        Some(einfo) => {
+          let mut vi = 0
+          while vi < einfo.variants.length() {
+            if einfo.variants[vi].name == vname {
+              return true
+            }
+            vi = vi + 1
+          }
+          false
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// A leading-dot `.vname` passed to an `into` parameter of type `target_ty` that has
+/// no such variant itself: among `target_ty`'s own static single-hop `#into`
+/// converters (instantiated from `target_ty`), find the distinct source types that do
+/// have `.vname`. Exactly one gives the expected type for the argument (`.Center` for
+/// `into a : Live[Align]` is checked as `Align`); none or several give `None`, so the
+/// argument is checked against `target_ty` as before. No second hop is ever tried.
+fn into_dot_variant_source_ty(
+  tc : TypeChecker,
+  env : Env,
+  target_ty : Ty,
+  vname : String,
+) -> Option[Ty] {
+  let target_base = match target_ty {
+    TStruct(name, _) | TEnum(name, _) => name
+    _ => return None
+  }
+  if ty_has_unresolved(target_ty) {
+    return None
+  }
+  let is_xpkg = has_qual_sep(target_base)
+  let pfx = target_base + "::"
+  let mut found : Option[Ty] = None
+  let mut found_key = ""
+  let mut i = 0
+  while i < tc.method_names.length() {
+    let mk = tc.method_names[i]
+    if starts_with_str(mk, pfx) {
+      let mname = slice_str(mk, pfx.length(), mk.length())
+      if !has_qual_sep(mname) {
+        match tc.methods.get(mk) {
+          Some(fi) =>
+            if fi.decl.is_into &&
+              (!is_xpkg || fi.decl.is_pub) &&
+              fi.decl.params.length() == 1 &&
+              fi.decl.params[0].name != "self" &&
+              !fi.decl.params[0].is_mut &&
+              fi.param_tys.length() == 1 {
+              let subst : Map[String, Ty] = Map([])
+              unify_tparams(fi.ret_ty, target_ty, subst)
+              let mut all_bound = true
+              let mut tpi = 0
+              while tpi < fi.decl.type_params.length() {
+                if !subst.contains(fi.decl.type_params[tpi]) {
+                  all_bound = false
+                  break
+                }
+                tpi = tpi + 1
+              }
+              if all_bound && ty_compat(target_ty, subst_ty(fi.ret_ty, subst)) {
+                let cand = subst_ty(fi.param_tys[0], subst)
+                if !ty_has_unresolved(cand) &&
+                  into_ty_has_variant(tc, cand, vname) &&
+                  into_check_type_bounds(tc, env, fi.decl.type_bounds, subst, fi.is_imported) {
+                  let ck = ty_to_string(cand)
+                  match found {
+                    None => {
+                      found = Some(cand)
+                      found_key = ck
+                    }
+                    Some(_) => if ck != found_key { return None }
+                  }
+                }
+              }
+            }
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+  found
 }
 
 ///|
@@ -21050,7 +21440,7 @@ fn check_fn_call(
       let p_is_into = param_is_into_at(finfo.decl.params, i)
       let has_p = i < finfo.param_tys.length()
       let exp_p : Option[Ty] = if has_p { Some(finfo.param_tys[i]) } else { None }
-      let arg_exp = into_adjust_arg_expected(tc, args[i], exp_p, p_is_into)
+      let arg_exp = into_adjust_arg_expected(tc, env, args[i], exp_p, p_is_into)
       let aty = check_call_arg(
         tc,
         env,
@@ -21269,29 +21659,39 @@ fn check_fn_call(
               Some(TOption(inner_target)) => {
                 handled_opt_into = true
                 let inner_arg = some_args[0]
-                let inner_exp = into_adjust_arg_expected(tc, inner_arg, Some(inner_target), true)
+                let inner_exp = into_adjust_arg_expected(tc, env, inner_arg, Some(inner_target), true)
                 let inner_aty = check_expr(tc, arg_env, inner_arg, inner_exp)
-                if !ty_compat(inner_target, inner_aty) {
-                  let ir = resolve_into_conversion(tc, arg_env, inner_aty, inner_target, expr_span(inner_arg))
-                  match ir.conv {
-                    Some(conv) =>
-                      tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-                    None =>
-                      if !ir.errored {
+                if i < finfo.param_tys.length() {
+                  let inner_eff = into_check_opt_inner(
+                    tc,
+                    arg_env,
+                    inner_arg,
+                    inner_aty,
+                    finfo.param_tys[i],
+                    finfo.decl,
+                    subst,
+                    finfo.is_imported,
+                    span_key(sp) + "#" + raw_i.to_string(),
+                    "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
+                  )
+                  match inner_eff {
+                    Some(eff) => {
+                      unify_tparams(finfo.param_tys[i], TOption(eff), subst)
+                      let opt_pty = subst_ty(finfo.param_tys[i], subst)
+                      if !ty_compat(opt_pty, TOption(eff)) {
                         tc_err(
                           tc,
                           expr_span(inner_arg),
                           "E_TYPE_MISMATCH",
                           "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
-                          ty_to_string(inner_target),
-                          ty_to_string(inner_aty),
-                          "pass a value of type `" + ty_to_string(inner_target) + "`" + ir.available_hint,
+                          ty_to_string(opt_pty),
+                          ty_to_string(TOption(eff)),
+                          "pass a value of type `" + ty_to_string(opt_pty) + "`",
                         )
                       }
+                    }
+                    None => ()
                   }
-                }
-                if i < finfo.param_tys.length() {
-                  unify_tparams(finfo.param_tys[i], TOption(inner_target), subst)
                 }
               }
               _ => ()
@@ -21331,7 +21731,7 @@ fn check_fn_call(
       let arg_exp = if is_def && i < finfo.param_tys.length() {
         Some(finfo.param_tys[i])
       } else {
-        into_adjust_arg_expected(tc, resolved_args[i], exp_p, p_is_into)
+        into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
       }
       let saved_tc_def = tc.in_default_arg_expansion
       let saved_tc_imp_def = tc.in_imported_default_arg
@@ -21364,11 +21764,20 @@ fn check_fn_call(
         let mut into_errored = false
         let mut into_hint = ""
         if p_is_into && raw_i >= 0 && !ty_compat(pre_pty, aty) && !ty_has_unresolved(pre_pty) {
-          let ir = resolve_into_conversion(tc, env, aty, pre_pty, expr_span(resolved_args[i]))
+          let ir = resolve_into_conversion_open(
+            tc,
+            env,
+            aty,
+            finfo.param_tys[i],
+            finfo.decl,
+            subst,
+            finfo.is_imported,
+            expr_span(resolved_args[i]),
+          )
           match ir.conv {
             Some(conv) => {
               tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-              eff_aty = pre_pty
+              eff_aty = conv.target_ty
             }
             None => {
               into_errored = ir.errored
@@ -21404,10 +21813,13 @@ fn check_fn_call(
           while tc.op_keys.length() > op_key_mark {
             let _ = tc.op_keys.pop()
           }
+          if raw_i >= 0 {
+            tc.call_into_convs.remove(span_key(sp) + "#" + raw_i.to_string())
+          }
           let exp_p2 : Option[Ty] = Some(
             subst_ty_mask_unbound(finfo.param_tys[i], finfo.decl.type_params, subst),
           )
-          let arg_exp2 = into_adjust_arg_expected(tc, resolved_args[i], exp_p2, p_is_into)
+          let arg_exp2 = into_adjust_arg_expected(tc, env, resolved_args[i], exp_p2, p_is_into)
           aty = check_call_arg(
             tc,
             arg_env,
@@ -21422,11 +21834,20 @@ fn check_fn_call(
           into_hint = ""
           let pre_pty2 = subst_ty(finfo.param_tys[i], subst)
           if p_is_into && raw_i >= 0 && !ty_compat(pre_pty2, aty) && !ty_has_unresolved(pre_pty2) {
-            let ir = resolve_into_conversion(tc, env, aty, pre_pty2, expr_span(resolved_args[i]))
+            let ir = resolve_into_conversion_open(
+              tc,
+              env,
+              aty,
+              finfo.param_tys[i],
+              finfo.decl,
+              subst,
+              finfo.is_imported,
+              expr_span(resolved_args[i]),
+            )
             match ir.conv {
               Some(conv) => {
                 tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-                eff_aty = pre_pty2
+                eff_aty = conv.target_ty
               }
               None => {
                 into_errored = ir.errored
@@ -23768,29 +24189,39 @@ fn check_method_call(
                       Some(TOption(inner_target)) => {
                         handled_opt_into = true
                         let inner_arg = some_args[0]
-                        let inner_exp = into_adjust_arg_expected(tc, inner_arg, Some(inner_target), true)
+                        let inner_exp = into_adjust_arg_expected(tc, env, inner_arg, Some(inner_target), true)
                         let inner_aty = check_expr(tc, arg_env, inner_arg, inner_exp)
-                        if !ty_compat(inner_target, inner_aty) {
-                          let ir = resolve_into_conversion(tc, arg_env, inner_aty, inner_target, expr_span(inner_arg))
-                          match ir.conv {
-                            Some(conv) =>
-                              tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-                            None =>
-                              if !ir.errored {
+                        if p_idx < minfo.param_tys.length() {
+                          let inner_eff = into_check_opt_inner(
+                            tc,
+                            arg_env,
+                            inner_arg,
+                            inner_aty,
+                            minfo.param_tys[p_idx],
+                            minfo.decl,
+                            subst,
+                            minfo.is_imported,
+                            span_key(sp) + "#" + raw_i.to_string(),
+                            "argument type mismatch in method `" + key + "`",
+                          )
+                          match inner_eff {
+                            Some(eff) => {
+                              unify_tparams(minfo.param_tys[p_idx], TOption(eff), subst)
+                              let opt_pty = subst_ty(minfo.param_tys[p_idx], subst)
+                              if !ty_compat(opt_pty, TOption(eff)) {
                                 tc_err(
                                   tc,
                                   expr_span(inner_arg),
                                   "E_TYPE_MISMATCH",
                                   "argument type mismatch in method `" + key + "`",
-                                  ty_to_string(inner_target),
-                                  ty_to_string(inner_aty),
-                                  "pass a value of type `" + ty_to_string(inner_target) + "`" + ir.available_hint,
+                                  ty_to_string(opt_pty),
+                                  ty_to_string(TOption(eff)),
+                                  "pass a value of type `" + ty_to_string(opt_pty) + "`",
                                 )
                               }
+                            }
+                            None => ()
                           }
-                        }
-                        if p_idx < minfo.param_tys.length() {
-                          unify_tparams(minfo.param_tys[p_idx], TOption(inner_target), subst)
                         }
                       }
                       _ => ()
@@ -23830,7 +24261,7 @@ fn check_method_call(
               let arg_exp = if is_def && p_idx < minfo.param_tys.length() {
                 Some(minfo.param_tys[p_idx])
               } else {
-                into_adjust_arg_expected(tc, resolved_args[i], exp_p, p_is_into)
+                into_adjust_arg_expected(tc, env, resolved_args[i], exp_p, p_is_into)
               }
               let saved_tc_def = tc.in_default_arg_expansion
               let saved_tc_imp_def = tc.in_imported_default_arg
@@ -23863,11 +24294,20 @@ fn check_method_call(
                 let mut into_errored = false
                 let mut into_hint = ""
                 if p_is_into && raw_i >= 0 && !ty_compat(pre_pty, aty) && !ty_has_unresolved(pre_pty) {
-                  let ir = resolve_into_conversion(tc, env, aty, pre_pty, expr_span(resolved_args[i]))
+                  let ir = resolve_into_conversion_open(
+                    tc,
+                    env,
+                    aty,
+                    minfo.param_tys[p_idx],
+                    minfo.decl,
+                    subst,
+                    minfo.is_imported,
+                    expr_span(resolved_args[i]),
+                  )
                   match ir.conv {
                     Some(conv) => {
                       tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-                      eff_aty = pre_pty
+                      eff_aty = conv.target_ty
                     }
                     None => {
                       into_errored = ir.errored
@@ -23903,10 +24343,13 @@ fn check_method_call(
                   while tc.op_keys.length() > op_key_mark {
                     let _ = tc.op_keys.pop()
                   }
+                  if raw_i >= 0 {
+                    tc.call_into_convs.remove(span_key(sp) + "#" + raw_i.to_string())
+                  }
                   let exp_p2 : Option[Ty] = Some(
                     subst_ty_mask_unbound(minfo.param_tys[p_idx], minfo.decl.type_params, subst),
                   )
-                  let arg_exp2 = into_adjust_arg_expected(tc, resolved_args[i], exp_p2, p_is_into)
+                  let arg_exp2 = into_adjust_arg_expected(tc, env, resolved_args[i], exp_p2, p_is_into)
                   aty = check_call_arg(
                     tc,
                     arg_env,
@@ -23921,11 +24364,20 @@ fn check_method_call(
                   into_hint = ""
                   let pre_pty2 = subst_ty(minfo.param_tys[p_idx], subst)
                   if p_is_into && raw_i >= 0 && !ty_compat(pre_pty2, aty) && !ty_has_unresolved(pre_pty2) {
-                    let ir = resolve_into_conversion(tc, env, aty, pre_pty2, expr_span(resolved_args[i]))
+                    let ir = resolve_into_conversion_open(
+                      tc,
+                      env,
+                      aty,
+                      minfo.param_tys[p_idx],
+                      minfo.decl,
+                      subst,
+                      minfo.is_imported,
+                      expr_span(resolved_args[i]),
+                    )
                     match ir.conv {
                       Some(conv) => {
                         tc.call_into_convs.set(span_key(sp) + "#" + raw_i.to_string(), conv)
-                        eff_aty = pre_pty2
+                        eff_aty = conv.target_ty
                       }
                       None => {
                         into_errored = ir.errored
