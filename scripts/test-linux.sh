@@ -18,8 +18,8 @@ if [ "${1:-}" = "--group" ]; then
   export PION_CACHE_DIR="$G_TMP/cas"
   mkdir -p "$PION_CACHE_DIR"
   case "$GROUP" in
-    mbt_tests)
-      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
+    strict_stub)
+      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
       if ! printf '%s' "$STRICT_OUT" | grep -q '"ok":true'; then
         echo "FAIL: PION_STRICT_STUB=1 multi-pkg check failed: $STRICT_OUT" >&2
         exit 1
@@ -27,25 +27,14 @@ if [ "${1:-}" = "--group" ]; then
       for J in 1 2; do
         FAIL_CAS="$(mktemp -d "${TMPDIR:-/tmp}/pion_strict_stub_fail.XXXXXX")"
         FAIL_RC=0
-        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=mbt2pion "$PIONC" check --jobs "$J" --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
+        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=router "$PIONC" check --jobs "$J" --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
         rm -rf "$FAIL_CAS"
         if [ "$FAIL_RC" -eq 0 ] || ! printf '%s' "$FAIL_OUT" | grep -q '"ok":false' || ! printf '%s' "$FAIL_OUT" | grep -q '"code":"E_INTERNAL_STUB"'; then
           echo "FAIL: PION_STRICT_STUB=1 failure injection (--jobs $J) expected E_INTERNAL_STUB (rc=$FAIL_RC): $FAIL_OUT" >&2
           exit 1
         fi
       done
-      for TPKG in tools/mbt_compat tools/mbt2pion; do
-        STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
-        echo "pionc_linux test --json $TPKG -> $STD_JSON"
-        printf '%s' "$STD_JSON" | grep -q '"ok":true'
-        printf '%s' "$STD_JSON" | grep -q '"failed":0'
-      done
-      # tools/mbt2pion_cli compiles c_sources (csrc/atomic_fs.c), which needs real `as` via ORIG_PATH under GCC.
-      MBT2PION_CLI_JSON="$(PATH="$ORIG_PATH" PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/tools/mbt2pion_cli")"
-      echo "pionc_linux test --json tools/mbt2pion_cli -> $MBT2PION_CLI_JSON"
-      printf '%s' "$MBT2PION_CLI_JSON" | grep -q '"ok":true'
-      printf '%s' "$MBT2PION_CLI_JSON" | grep -q '"failed":0'
-      echo "[SUMMARY] mbt_tests (mbt_compat, mbt2pion, mbt2pion_cli): OK"
+      echo "[SUMMARY] strict_stub (PION_STRICT_STUB=1 multi-package check + --jobs 1/2 E_INTERNAL_STUB injection): OK"
       ;;
     std_tests)
       TEST_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
@@ -612,8 +601,7 @@ fi
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std/json" "$ROOT_DIR/std/http" \
   "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/tls" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
-  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station" \
-  "$ROOT_DIR/tools/mbt_compat" "$ROOT_DIR/tools/mbt2pion" "$ROOT_DIR/tools/mbt2pion_cli")"
+  "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"
 if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
   echo "FAIL: fmt --check failed on Linux: $FMT_JSON" >&2
@@ -741,14 +729,10 @@ if [ "${PION_SKIP_WASM_PLUGIN_JS_E2E:-0}" != "1" ]; then
   printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/examples/wasm_plugin/run_e2e.sh" --js-only "$PIONC"' >> "$E2E_CMDS"
 fi
 cat >> "$E2E_CMDS" <<'E2E'
-sh "$ROOT_DIR/scripts/test-linux.sh" --group mbt_tests
+sh "$ROOT_DIR/scripts/test-linux.sh" --group strict_stub
 sh "$ROOT_DIR/scripts/test-linux.sh" --group std_tests
 sh "$ROOT_DIR/scripts/test-linux.sh" --group standalone_e2e
 # Slowest suites first so the pool packs well (sharded giant suites spread across workers/shards).
-PION_SHARD=0/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC"
-PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC"
-PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC"
-PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC"
 PION_SHARD=0/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"
 PION_SHARD=1/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"
 PION_SHARD=2/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"
