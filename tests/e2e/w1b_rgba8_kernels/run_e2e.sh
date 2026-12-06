@@ -277,8 +277,8 @@ fn main(w : World) -> Unit {
   ref_over_mask(d_ex_ref, 0, s_ex, 0, m_ex, 0, n_ex)
   check_eq(d_ex_got, d_ex_ref, "exhaustive 65536 (a,m) over_mask")
 
-  // 4. All lengths & unaligned offsets for all 5 kernels
-  let ns = [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1024]
+  // 4. All lengths & unaligned offsets for all 5 kernels (includes n=9 per contract)
+  let ns = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1024]
   let offs = [0, 1, 2, 3, 5, 7]
   let mut ni = 0
   while ni < ns.length() {
@@ -386,7 +386,7 @@ OUT="$( "$TMP_DIR/parity_pir0_rel" )"
 [ "$OUT" = "W1B_PARITY_OK" ] || { echo "FAIL pir0_rel: $OUT" >&2; exit 1; }
 echo "PASS: Native PION_PIR=1 & PION_PIR=0 (dev & release) exact parity"
 
-# ── 3. Native OOB / overflow / overlap trap checks ───────────────────────────
+# ── 3. Native OOB / overflow / overlap trap checks (exact diagnostic + setjmp hook) ─
 cat > "$TMP_DIR/traps.pion" <<'EOF'
 fn main(w : World) -> Unit {
   let args = world_args(w)
@@ -394,7 +394,9 @@ fn main(w : World) -> Unit {
   let d = FixedArray::make(16, (0x5A).to_byte())
   let s = FixedArray::make(16, (0x33).to_byte())
   let m = FixedArray::make(16, (0x77).to_byte())
-  if mode == "neg_n" {
+  if mode == "oob_end_20" {
+    simd_fill_rgba8(d, 0, 5, 0xFFFFFFFFU)
+  } else if mode == "neg_n" {
     simd_fill_rgba8(d, 0, -1, 0xFFFFFFFFU)
   } else if mode == "min_n" {
     simd_fill_rgba8(d, 0, -2147483648, 0xFFFFFFFFU)
@@ -426,15 +428,152 @@ fn main(w : World) -> Unit {
 }
 EOF
 "$PIONC" build -o "$TMP_DIR/traps_bin" "$TMP_DIR/traps.pion"
-for mode in neg_n min_n neg_off off_gt_len_n0 src_off_neg_n0 mask_off_gt_n0 ovf_4n ovf_max partial_ov_1 partial_ov_2 mask_ov_same mask_ov_inside mask_ov_cross; do
-  if "$TMP_DIR/traps_bin" "$mode" >/dev/null 2>&1; then
-    echo "FAIL: native trap mode '$mode' did NOT panic!" >&2
-    exit 1
-  fi
-done
-echo "PASS: Native OOB/overflow/overlap traps (13/13)"
+OOB_ERR="$("$TMP_DIR/traps_bin" oob_end_20 2>&1 || true)"
+case "$OOB_ERR" in
+  *"index 20 out of bounds (len 16)"*) ;;
+  *) echo "FAIL: expected 'index 20 out of bounds (len 16)' on stderr, got: $OOB_ERR" >&2; exit 1 ;;
+esac
+echo "PASS: Native OOB diagnostic exact byte-end ('index 20 out of bounds (len 16)')"
 
-# ── 4. Wasm32 (+simd128) parity + binary invariants + dst-untouched trap checks
+# Native setjmp/longjmp C harness: proves pion_panic_oob is entered with exact (idx, len)
+# AND dst bytes remain 100% untouched before panic across all 15 trap modes.
+cat > "$TMP_DIR/native_trap_probe.pion" <<'EOF'
+pub extern "C" fn make_buf(len : Int, fill : Int) -> FixedArray[Byte] {
+  FixedArray::make(len, fill.to_byte())
+}
+
+pub extern "C" fn check_dst_intact(d : FixedArray[Byte]) -> Int {
+  let mut i = 0
+  while i < 16 {
+    if d[i].to_int() != 0x5A {
+      return 0
+    }
+    i = i + 1
+  }
+  1
+}
+
+pub extern "C" fn run_trap(
+  mode : Int,
+  d : FixedArray[Byte],
+  s : FixedArray[Byte],
+  m : FixedArray[Byte],
+  m_short : FixedArray[Byte],
+) -> Unit {
+  if mode == 1 {
+    simd_fill_rgba8(d, 0, 5, 0xFFFFFFFFU)
+  } else if mode == 2 {
+    simd_fill_rgba8(d, 0, -1, 0xFFFFFFFFU)
+  } else if mode == 3 {
+    simd_fill_rgba8(d, 0, -2147483648, 0xFFFFFFFFU)
+  } else if mode == 4 {
+    simd_over_solid_rgba8(d, -1, 1, 0xFFFFFFFFU)
+  } else if mode == 5 {
+    simd_fill_rgba8(d, 17, 0, 0xFFFFFFFFU)
+  } else if mode == 6 {
+    simd_over_rgba8(d, 0, s, -1, 0)
+  } else if mode == 7 {
+    simd_over_mask_rgba8(d, 0, s, 0, m, 17, 0)
+  } else if mode == 8 {
+    simd_fill_rgba8(d, 0, 1073741824, 0xFFFFFFFFU)
+  } else if mode == 9 {
+    simd_over_rgba8(d, 0, s, 0, 2147483647)
+  } else if mode == 10 {
+    simd_over_rgba8(d, 0, d, 4, 2)
+  } else if mode == 11 {
+    simd_over_rgba8(d, 4, d, 0, 2)
+  } else if mode == 12 {
+    simd_over_solid_mask_rgba8(d, 0, d, 0, 1, 0xFFFFFFFFU)
+  } else if mode == 13 {
+    simd_over_solid_mask_rgba8(d, 0, d, 3, 1, 0xFFFFFFFFU)
+  } else if mode == 14 {
+    simd_over_mask_rgba8(d, 1, s, 0, d, 0, 2)
+  } else if mode == 15 {
+    // Last argument (mask) too short (len=2, n=4) -> dst must remain untouched!
+    simd_over_mask_rgba8(d, 0, s, 0, m_short, 0, 4)
+  }
+}
+EOF
+cat > "$TMP_DIR/native_trap_harness.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <setjmp.h>
+
+extern void *make_buf(int32_t len, int32_t fill);
+extern int32_t check_dst_intact(void *d);
+extern void run_trap(int32_t mode, void *d, void *s, void *m, void *m_short);
+
+static jmp_buf g_jb;
+static int g_caught = 0;
+static int64_t g_idx = 0;
+static int64_t g_len = 0;
+
+void test_catch_oob(int64_t idx, int64_t len) {
+  g_caught = 1;
+  g_idx = idx;
+  g_len = len;
+  longjmp(g_jb, 1);
+}
+
+int main(void) {
+  void *d = make_buf(16, 0x5A);
+  void *s = make_buf(16, 0x33);
+  void *m = make_buf(16, 0x77);
+  void *m_short = make_buf(2, 0x77);
+  if (check_dst_intact(d) != 1) {
+    fprintf(stderr, "FAIL: initial dst check failed\n");
+    return 1;
+  }
+  for (int mode = 1; mode <= 15; mode++) {
+    g_caught = 0;
+    g_idx = -999999;
+    g_len = -999999;
+    if (setjmp(g_jb) == 0) {
+      run_trap(mode, d, s, m, m_short);
+    }
+    if (!g_caught) {
+      fprintf(stderr, "FAIL: native trap mode %d did not call pion_panic_oob\n", mode);
+      return 1;
+    }
+    if (check_dst_intact(d) != 1) {
+      fprintf(stderr, "FAIL: native trap mode %d mutated dst before panic\n", mode);
+      return 1;
+    }
+    if (mode == 1 && (g_idx != 20 || g_len != 16)) {
+      fprintf(stderr, "FAIL: mode 1 expected (20, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+      return 1;
+    }
+    if (mode == 2 && (g_idx != -1 || g_len != 16)) {
+      fprintf(stderr, "FAIL: mode 2 expected (-1, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+      return 1;
+    }
+    if (mode == 4 && (g_idx != -1 || g_len != 16)) {
+      fprintf(stderr, "FAIL: mode 4 expected (-1, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+      return 1;
+    }
+    if (mode == 8 && (g_idx != 4294967296LL || g_len != 16)) {
+      fprintf(stderr, "FAIL: mode 8 expected (4294967296, 16), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+      return 1;
+    }
+    if (mode == 15 && (g_idx != 4 || g_len != 2)) {
+      fprintf(stderr, "FAIL: mode 15 expected (4, 2), got (%lld, %lld)\n", (long long)g_idx, (long long)g_len);
+      return 1;
+    }
+  }
+  printf("PASS: Native setjmp/longjmp traps (15/15) entered pion_panic_oob with exact (idx,len) & dst untouched\n");
+  return 0;
+}
+EOF
+QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
+RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
+"$PIONC" build --no-main "$TMP_DIR/native_trap_probe.pion" --emit-ssa "$TMP_DIR/native_trap_probe.ssa" >/dev/null
+sed 's/call \$pion_panic_oob/call \$test_catch_oob/g' "$TMP_DIR/native_trap_probe.ssa" > "$TMP_DIR/native_trap_probe_hook.ssa"
+"$QBE_BIN" -o "$TMP_DIR/native_trap_probe_hook.s" "$TMP_DIR/native_trap_probe_hook.ssa"
+cc -O2 "$TMP_DIR/native_trap_harness.c" "$TMP_DIR/native_trap_probe_hook.s" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/native_trap_harness"
+"$TMP_DIR/native_trap_harness"
+
+# ── 4. Wasm32 (+simd128) parity + per-kernel bytecode decoder + dst-untouched traps
 "$PIONC" build --target wasm32 --release -o "$TMP_DIR/parity.wasm" "$TMP_DIR/parity.pion"
 
 # Standalone 0-import probe calling all 5 kernels
@@ -458,19 +597,68 @@ pub extern "C" fn probe_all() -> Int {
 EOF
 "$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/probe_0imp.wasm" "$TMP_DIR/probe_0imp.pion"
 
-# Non-SIMD probe (0 bytes of v128/0xFD)
+# Per-kernel standalone 0-import probes (proves EACH of the 5 kernels independently emits +simd128)
+cat > "$TMP_DIR/probe_k1_fill.pion" <<'EOF'
+pub extern "C" fn run_k() -> Int {
+  let d = FixedArray::make(20, (0).to_byte())
+  simd_fill_rgba8(d, 0, 5, 0x05030303U)
+  d[0].to_int() + d[16].to_int()
+}
+EOF
+cat > "$TMP_DIR/probe_k2_over_solid.pion" <<'EOF'
+pub extern "C" fn run_k() -> Int {
+  let d = FixedArray::make(20, (213).to_byte())
+  simd_over_solid_rgba8(d, 0, 5, 0x05030303U)
+  d[0].to_int() + d[16].to_int()
+}
+EOF
+cat > "$TMP_DIR/probe_k3_over.pion" <<'EOF'
+pub extern "C" fn run_k() -> Int {
+  let d = FixedArray::make(20, (213).to_byte())
+  let s = FixedArray::make(20, (3).to_byte())
+  let mut i = 0
+  while i < 5 { s[i * 4 + 3] = (5).to_byte(); i = i + 1 }
+  simd_over_rgba8(d, 0, s, 0, 5)
+  d[0].to_int() + d[16].to_int()
+}
+EOF
+cat > "$TMP_DIR/probe_k4_over_solid_mask.pion" <<'EOF'
+pub extern "C" fn run_k() -> Int {
+  let d = FixedArray::make(20, (213).to_byte())
+  let m = FixedArray::make(5, (255).to_byte())
+  simd_over_solid_mask_rgba8(d, 0, m, 0, 5, 0x05030303U)
+  d[0].to_int() + d[16].to_int()
+}
+EOF
+cat > "$TMP_DIR/probe_k5_over_mask.pion" <<'EOF'
+pub extern "C" fn run_k() -> Int {
+  let d = FixedArray::make(20, (213).to_byte())
+  let s = FixedArray::make(20, (3).to_byte())
+  let m = FixedArray::make(5, (255).to_byte())
+  let mut i = 0
+  while i < 5 { s[i * 4 + 3] = (5).to_byte(); i = i + 1 }
+  simd_over_mask_rgba8(d, 0, s, 0, m, 0, 5)
+  d[0].to_int() + d[16].to_int()
+}
+EOF
+for k in k1_fill k2_over_solid k3_over k4_over_solid_mask k5_over_mask; do
+  "$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/probe_${k}.wasm" "$TMP_DIR/probe_${k}.pion"
+done
+
+# Non-SIMD probe containing i32.const 125 (SLEB128 encodes as 0x41 0xFD 0x00!) to test zero false positives
 cat > "$TMP_DIR/hello.pion" <<'EOF'
-pub extern "C" fn add1(x : Int) -> Int {
-  x + 1
+pub extern "C" fn add125(x : Int) -> Int {
+  x + 125
 }
 EOF
 "$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/hello.wasm" "$TMP_DIR/hello.pion"
 
-# Wasm32 dst-untouched trap probe (exports helpers to inspect dst bytes after caught trap)
+# Wasm32 dst-untouched trap probe (both trap-panic AND host-import diagnostic check)
 cat > "$TMP_DIR/wasm_trap_probe.pion" <<'EOF'
 let g_d : FixedArray[Byte] = FixedArray::make(16, (0x5A).to_byte())
 let g_s : FixedArray[Byte] = FixedArray::make(16, (0x33).to_byte())
 let g_m : FixedArray[Byte] = FixedArray::make(16, (0x77).to_byte())
+let g_m_short : FixedArray[Byte] = FixedArray::make(2, (0x77).to_byte())
 
 pub extern "C" fn check_dst_intact() -> Int {
   let mut i = 0
@@ -485,25 +673,44 @@ pub extern "C" fn check_dst_intact() -> Int {
 
 pub extern "C" fn run_trap(mode : Int) -> Unit {
   if mode == 1 {
-    simd_fill_rgba8(g_d, 0, -1, 0xFFFFFFFFU)
+    simd_fill_rgba8(g_d, 0, 5, 0xFFFFFFFFU)
   } else if mode == 2 {
-    simd_fill_rgba8(g_d, 0, 1073741824, 0xFFFFFFFFU)
+    simd_fill_rgba8(g_d, 0, -1, 0xFFFFFFFFU)
   } else if mode == 3 {
-    simd_over_rgba8(g_d, 0, g_d, 4, 2)
+    simd_fill_rgba8(g_d, 0, 1073741824, 0xFFFFFFFFU)
   } else if mode == 4 {
-    simd_over_rgba8(g_d, 4, g_d, 0, 2)
+    simd_over_rgba8(g_d, 0, g_d, 4, 2)
   } else if mode == 5 {
-    simd_over_solid_mask_rgba8(g_d, 0, g_d, 0, 1, 0xFFFFFFFFU)
+    simd_over_rgba8(g_d, 4, g_d, 0, 2)
   } else if mode == 6 {
-    simd_over_solid_mask_rgba8(g_d, 0, g_d, 3, 1, 0xFFFFFFFFU)
+    simd_over_solid_mask_rgba8(g_d, 0, g_d, 0, 1, 0xFFFFFFFFU)
   } else if mode == 7 {
-    simd_over_mask_rgba8(g_d, 1, g_s, 0, g_d, 0, 2)
+    simd_over_solid_mask_rgba8(g_d, 0, g_d, 3, 1, 0xFFFFFFFFU)
   } else if mode == 8 {
+    simd_over_mask_rgba8(g_d, 1, g_s, 0, g_d, 0, 2)
+  } else if mode == 9 {
     simd_over_mask_rgba8(g_d, 0, g_s, 0, g_m, 17, 0)
+  } else if mode == 10 {
+    simd_over_mask_rgba8(g_d, 0, g_s, 0, g_m_short, 0, 4)
   }
 }
 EOF
 "$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/wasm_trap_probe.wasm" "$TMP_DIR/wasm_trap_probe.pion"
+"$PIONC" build --target wasm32 --no-main --release -o "$TMP_DIR/wasm_trap_diag.wasm" "$TMP_DIR/wasm_trap_probe.pion"
+
+# Optional wasm-opt --enable-bulk-memory --enable-simd --disable-relaxed-simd check
+WASM_OPT_BIN="${PION_WASM_OPT:-}"
+if [ -z "$WASM_OPT_BIN" ]; then
+  if command -v wasm-opt >/dev/null 2>&1; then
+    WASM_OPT_BIN="$(command -v wasm-opt)"
+  elif [ -x /home/monoid/.moon/bin/moon-wasm-opt ]; then
+    WASM_OPT_BIN="/home/monoid/.moon/bin/moon-wasm-opt"
+  fi
+fi
+if [ -n "$WASM_OPT_BIN" ]; then
+  "$WASM_OPT_BIN" -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --disable-relaxed-simd "$TMP_DIR/probe_0imp.wasm" -o "$TMP_DIR/probe_0imp_opt.wasm"
+  echo "PASS: wasm-opt --enable-bulk-memory --enable-simd --disable-relaxed-simd -Oz"
+fi
 
 if command -v node >/dev/null 2>&1; then
   echo "=== 4a. Wasm32 Node execution ==="
@@ -511,95 +718,200 @@ if command -v node >/dev/null 2>&1; then
   [ "$WASM_OUT" = "W1B_PARITY_OK" ] || { echo "FAIL wasm parity: $WASM_OUT" >&2; exit 1; }
   echo "PASS: Wasm32 (+simd128) full parity"
 
-  echo "=== 4b. Wasm32 binary invariants & dst-untouched trap checks ==="
-  node - "$TMP_DIR/probe_0imp.wasm" "$TMP_DIR/hello.wasm" "$TMP_DIR/wasm_trap_probe.wasm" <<'NODE_EOF'
+  echo "=== 4b. Wasm32 instruction-boundary decoder, per-kernel SIMD & dst-untouched traps ==="
+  node - "$TMP_DIR" <<'NODE_EOF'
 const fs = require('fs');
-const [probePath, helloPath, trapPath] = process.argv.slice(2);
+const path = require('path');
+const tmpDir = process.argv[2];
+
+function readU32(buf, st) {
+  let res = 0, shift = 0;
+  while (true) {
+    const b = buf[st.pos++];
+    res |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return res >>> 0;
+    shift += 7;
+  }
+}
+
+function skipSleb(buf, st) {
+  while ((buf[st.pos++] & 0x80) !== 0) {}
+}
+
+// Strict Wasm instruction-boundary decoder for a single function body [pos..bodyEnd).
+function decodeBody(buf, startPos, bodyEnd) {
+  const st = { pos: startPos };
+  const fdOps = [];
+  const relaxedOps = [];
+  while (st.pos < bodyEnd) {
+    const op = buf[st.pos++];
+    if (op === 0x02 || op === 0x03 || op === 0x04) {
+      // block / loop / if: blocktype (0x40, valtype, or s33 typeidx)
+      const bt = buf[st.pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b) {
+        st.pos++;
+      } else {
+        skipSleb(buf, st);
+      }
+    } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
+      readU32(buf, st);
+    } else if (op === 0x0e) {
+      const n = readU32(buf, st);
+      for (let i = 0; i <= n; i++) readU32(buf, st);
+    } else if (op === 0x11) {
+      readU32(buf, st); readU32(buf, st);
+    } else if (op >= 0x28 && op <= 0x3e) {
+      readU32(buf, st); readU32(buf, st); // memarg (align, offset)
+    } else if (op === 0x3f || op === 0x40) {
+      readU32(buf, st); // memory.size / memory.grow
+    } else if (op === 0x41 || op === 0x42) {
+      skipSleb(buf, st); // i32.const / i64.const
+    } else if (op === 0x43) {
+      st.pos += 4; // f32.const
+    } else if (op === 0x44) {
+      st.pos += 8; // f64.const
+    } else if (op === 0xfc) {
+      const sub = readU32(buf, st);
+      if (sub === 8) { readU32(buf, st); readU32(buf, st); } // memory.init
+      else if (sub === 9 || sub === 11) { readU32(buf, st); } // data.drop / memory.fill
+      else if (sub === 10) { readU32(buf, st); readU32(buf, st); } // memory.copy
+      else if (sub === 12 || sub === 14) { readU32(buf, st); readU32(buf, st); } // table.init/copy
+      else if (sub >= 13 && sub <= 17) { readU32(buf, st); }
+    } else if (op === 0xfd) {
+      const sub = readU32(buf, st);
+      fdOps.push(sub);
+      if (sub >= 256) {
+        relaxedOps.push(sub);
+      } else if ((sub >= 0 && sub <= 11) || sub === 0x5c || sub === 0x5d) {
+        readU32(buf, st); readU32(buf, st); // v128 load/store memarg
+      } else if (sub >= 0x54 && sub <= 0x5b) {
+        readU32(buf, st); readU32(buf, st); st.pos += 1; // v128 load/store_lane
+      } else if (sub === 0x0c || sub === 0x0d) {
+        st.pos += 16; // v128.const / i8x16.shuffle
+      } else if (sub >= 0x15 && sub <= 0x22) {
+        st.pos += 1; // extract_lane / replace_lane
+      }
+    }
+    // All other single-byte opcodes (0x00, 0x01, 0x05, 0x0b, 0x0f, 0x1a, 0x1b, 0x45..0xc4) have no immediates
+  }
+  return { fdOps, relaxedOps };
+}
 
 function inspectWasm(buf) {
   const mod = new WebAssembly.Module(buf);
   const imports = WebAssembly.Module.imports(mod);
-  // Parse code section for 0x7B (v128 local) and 0xFD prefix
-  let pos = 8;
-  let hasV128Local = false;
-  let hasFd = false;
-  let hasRelaxed = false;
-  function readU32() {
-    let res = 0, shift = 0;
-    while (true) {
-      const b = buf[pos++];
-      res |= (b & 0x7f) << shift;
-      if ((b & 0x80) === 0) return res >>> 0;
-      shift += 7;
-    }
-  }
-  while (pos < buf.length) {
-    const secId = buf[pos++];
-    const secLen = readU32();
-    const secEnd = pos + secLen;
+  const st = { pos: 8 };
+  let v128Locals = 0;
+  const allFdOps = [];
+  const allRelaxedOps = [];
+  while (st.pos < buf.length) {
+    const secId = buf[st.pos++];
+    const secLen = readU32(buf, st);
+    const secEnd = st.pos + secLen;
     if (secId === 10) {
-      const nFuncs = readU32();
+      const nFuncs = readU32(buf, st);
       for (let f = 0; f < nFuncs; f++) {
-        const bodyLen = readU32();
-        const bodyEnd = pos + bodyLen;
-        const nLocGroups = readU32();
+        const bodyLen = readU32(buf, st);
+        const bodyEnd = st.pos + bodyLen;
+        const nLocGroups = readU32(buf, st);
         for (let g = 0; g < nLocGroups; g++) {
-          readU32();
-          const vt = buf[pos++];
-          if (vt === 0x7b) hasV128Local = true;
+          const cnt = readU32(buf, st);
+          const vt = buf[st.pos++];
+          if (vt === 0x7b) v128Locals += cnt;
         }
-        // Scan raw bytes in code body for 0xFD prefix
-        // (conservatively verify via WebAssembly.Module validation + byte scan)
-        for (let i = pos; i < bodyEnd; i++) {
-          if (buf[i] === 0xfd) hasFd = true;
-        }
-        pos = bodyEnd;
+        const dec = decodeBody(buf, st.pos, bodyEnd);
+        for (const op of dec.fdOps) allFdOps.push(op);
+        for (const op of dec.relaxedOps) allRelaxedOps.push(op);
+        st.pos = bodyEnd;
       }
     }
-    pos = secEnd;
+    st.pos = secEnd;
   }
-  return { imports, hasV128Local, hasFd, hasRelaxed };
+  return { imports, v128Locals, fdOps: allFdOps, relaxedOps: allRelaxedOps };
 }
 
-const probe = inspectWasm(fs.readFileSync(probePath));
-if (probe.imports.length !== 0) {
-  throw new Error('probe_0imp expected 0 imports, got ' + JSON.stringify(probe.imports));
+// 1. Decoder self-test negative cases:
+//    (a) i32.const 125 (0x41 0xFD 0x00) must NOT be misclassified as 0xFD SIMD!
+const negConstBody = Uint8Array.from([0x41, 0xfd, 0x00, 0x0b]);
+const negConstDec = decodeBody(negConstBody, 0, negConstBody.length);
+if (negConstDec.fdOps.length !== 0) {
+  throw new Error('Decoder false positive on i32.const 125: ' + JSON.stringify(negConstDec));
 }
-if (!probe.hasV128Local || !probe.hasFd) {
-  throw new Error('probe_0imp missing v128/0xFD: ' + JSON.stringify(probe));
+//    (b) Synthetic relaxed-simd i8x16.relaxed_swizzle (0xFD 0x80 0x02 = sub_op 256) MUST be caught!
+const negRelaxedBody = Uint8Array.from([0xfd, 0x80, 0x02, 0x0b]);
+const negRelaxedDec = decodeBody(negRelaxedBody, 0, negRelaxedBody.length);
+if (negRelaxedDec.relaxedOps.length !== 1 || negRelaxedDec.relaxedOps[0] !== 256) {
+  throw new Error('Decoder missed relaxed-simd 0xFD 0x100: ' + JSON.stringify(negRelaxedDec));
 }
-console.log('PASS: probe_0imp.wasm has 0 imports, v128 locals, and 0xFD fixed-width SIMD');
+console.log('PASS: Decoder self-test (i32.const 125 zero false positive; 0xFD 0x100 relaxed-simd caught)');
 
-const hello = inspectWasm(fs.readFileSync(helloPath));
-if (hello.imports.length !== 0 || hello.hasV128Local || hello.hasFd) {
+// 2. Non-SIMD hello.wasm (contains i32.const 125!) must have 0 imports, 0 v128, 0 0xFD
+const hello = inspectWasm(fs.readFileSync(path.join(tmpDir, 'hello.wasm')));
+if (hello.imports.length !== 0 || hello.v128Locals !== 0 || hello.fdOps.length !== 0) {
   throw new Error('hello.wasm must have 0 imports and 0 SIMD, got ' + JSON.stringify(hello));
 }
-console.log('PASS: hello.wasm has 0 imports and 0 SIMD (0-byte invariant)');
+console.log('PASS: hello.wasm (with i32.const 125) has 0 imports, 0 v128, 0 0xFD');
 
-// Verify dst-untouched on all 8 Wasm32 trap modes
-const trapMod = new WebAssembly.Module(fs.readFileSync(trapPath));
+// 3. Combined 5-kernel 0-import probe
+const probe = inspectWasm(fs.readFileSync(path.join(tmpDir, 'probe_0imp.wasm')));
+if (probe.imports.length !== 0 || probe.v128Locals === 0 || probe.fdOps.length === 0 || probe.relaxedOps.length !== 0) {
+  throw new Error('probe_0imp failed invariant: ' + JSON.stringify(probe));
+}
+console.log(`PASS: probe_0imp.wasm imports=0, v128Locals=${probe.v128Locals}, fdOps=${probe.fdOps.length}, relaxedOps=0`);
+
+// 4. Per-kernel independent verification (each of the 5 kernels must emit fixed-width +simd128!)
+const kernels = [
+  ['probe_k1_fill.wasm', 6],
+  ['probe_k2_over_solid.wasm', 424],
+  ['probe_k3_over.wasm', 424],
+  ['probe_k4_over_solid_mask.wasm', 422],
+  ['probe_k5_over_mask.wasm', 422],
+];
+for (const [fname, want] of kernels) {
+  const bytes = fs.readFileSync(path.join(tmpDir, fname));
+  const info = inspectWasm(bytes);
+  if (info.imports.length !== 0) throw new Error(`${fname}: expected 0 imports, got ${JSON.stringify(info.imports)}`);
+  if (info.v128Locals === 0 || info.fdOps.length === 0) throw new Error(`${fname}: missing fixed-width SIMD!`);
+  if (info.relaxedOps.length !== 0) throw new Error(`${fname}: relaxed-simd detected: ${JSON.stringify(info.relaxedOps)}`);
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const got = inst.exports.run_k();
+  if (got !== want) throw new Error(`${fname}: run_k()=${got}, want ${want}`);
+  console.log(`PASS: ${fname} imports=0, v128Locals=${info.v128Locals}, fdOps=${info.fdOps.length}, relaxed=0, run_k()=${got}`);
+}
+
+// 5. Wasm32 traps (10/10) with trap-panic: trap AND leave dst 100% untouched
+const trapMod = new WebAssembly.Module(fs.readFileSync(path.join(tmpDir, 'wasm_trap_probe.wasm')));
 const trapInst = new WebAssembly.Instance(trapMod, {});
-if (typeof trapInst.exports.pion_init === 'function') {
-  trapInst.exports.pion_init();
-}
-if (trapInst.exports.check_dst_intact() !== 1) {
-  throw new Error('Wasm32 trap probe initial dst check failed!');
-}
-for (let m = 1; m <= 8; m++) {
+if (typeof trapInst.exports.pion_init === 'function') trapInst.exports.pion_init();
+if (trapInst.exports.check_dst_intact() !== 1) throw new Error('Wasm32 initial dst check failed!');
+for (let m = 1; m <= 10; m++) {
   let trapped = false;
-  try {
-    trapInst.exports.run_trap(m);
-  } catch (e) {
-    trapped = true;
-  }
-  if (!trapped) {
-    throw new Error('Wasm32 trap mode ' + m + ' did not trap!');
-  }
-  if (trapInst.exports.check_dst_intact() !== 1) {
-    throw new Error('Wasm32 trap mode ' + m + ' mutated dst before trapping!');
-  }
+  try { trapInst.exports.run_trap(m); } catch (e) { trapped = true; }
+  if (!trapped) throw new Error('Wasm32 trap mode ' + m + ' did not trap!');
+  if (trapInst.exports.check_dst_intact() !== 1) throw new Error('Wasm32 trap mode ' + m + ' mutated dst!');
 }
-console.log('PASS: Wasm32 traps (8/8) trap and leave dst 100% untouched');
+console.log('PASS: Wasm32 traps (10/10) trap and leave dst 100% untouched');
+
+// 6. Wasm32 exact OOB diagnostic parameters (mode 1: off=0, n=5, len=16 -> idx=20n, len=16n)
+let diagGot = null;
+const diagMod = new WebAssembly.Module(fs.readFileSync(path.join(tmpDir, 'wasm_trap_diag.wasm')));
+const diagImps = {
+  pion_rt: {
+    __pion_rt_abi_v3() {},
+    pion_panic_oob(idx, len) {
+      diagGot = { idx, len };
+      throw new Error('OOB_CAUGHT');
+    },
+  },
+};
+const diagInst = new WebAssembly.Instance(diagMod, diagImps);
+if (typeof diagInst.exports.pion_init === 'function') diagInst.exports.pion_init();
+try { diagInst.exports.run_trap(1); } catch (e) {}
+if (!diagGot || diagGot.idx !== 20n || diagGot.len !== 16n) {
+  throw new Error('Wasm32 mode 1 expected pion_panic_oob(20n, 16n), got ' + JSON.stringify(diagGot, (_, v) => typeof v === 'bigint' ? v.toString() + 'n' : v));
+}
+if (diagInst.exports.check_dst_intact() !== 1) throw new Error('Wasm32 diag mode 1 mutated dst!');
+console.log('PASS: Wasm32 OOB diagnostic exact byte-end pion_panic_oob(20n, 16n) & dst untouched');
 NODE_EOF
 else
   echo "SKIP: node not found; skipped Wasm32 runtime checks"

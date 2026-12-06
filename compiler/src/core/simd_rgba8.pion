@@ -101,7 +101,9 @@ fn qbe_rgba8_slice_ssa() -> String {
   #|    %n_hi =w csgtl %n64, %max_n
   #|    jnz %n_hi, @oob_rng, @ok
   #|@oob_rng
-  #|    %bad =l add %off64, %n64
+  #|    %eb64 =l extuw %eb
+  #|    %n_bytes =l mul %n64, %eb64
+  #|    %bad =l add %off64, %n_bytes
   #|    call $pion_panic_oob(l %bad, l %len)
   #|    hlt
   #|@ok
@@ -589,7 +591,7 @@ fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
   wsimd_local_set(b, 9)
   b.push(0x0B)
 
-  // if n64 > max_n { pion_panic_oob(off64 + n64, len); unreachable }
+  // if n64 > max_n { pion_panic_oob(off64 + n64 * u64(eb), len); unreachable }
   wsimd_local_get(b, 7)
   wsimd_local_get(b, 9)
   b.push(0x55) // i64.gt_s
@@ -597,6 +599,9 @@ fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
   b.push(0x40)
   wsimd_local_get(b, 6)
   wsimd_local_get(b, 7)
+  wsimd_local_get(b, 3)
+  b.push(0xAD) // i64.extend_i32_u
+  b.push(0x7E) // i64.mul
   b.push(0x7C) // i64.add
   wsimd_local_get(b, 5)
   wsimd_call(b, panic_oob_idx)
@@ -618,6 +623,8 @@ fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
 ///|
 /// Emit overlap check for `src` vs `dst` on Wasm32:
 /// exact same interval `pd == ps` is allowed; partial overlap calls `panic_oob_idx`.
+/// Uses zero-extended `i64` arithmetic (matching `wsimd_emit_check_mask_dst_overlap`)
+/// so `pd + 4*n` and `ps + 4*n` can never wrap 32-bit.
 fn wsimd_emit_check_src_dst_overlap(
   b : Array[Int],
   pd_loc : Int,
@@ -627,8 +634,9 @@ fn wsimd_emit_check_src_dst_overlap(
   panic_oob_idx : Int,
 ) -> Unit {
   // if pd != ps {
-  //   d_bytes = n << 2 (unsigned i32, safe because 4*n <= len <= 2^31)
-  //   if ((ps - pd) <u d_bytes) || ((pd - ps) <u d_bytes) { panic_oob; unreachable }
+  //   if (u64(ps) <u u64(pd) + (u64(n) << 2)) && (u64(pd) <u u64(ps) + (u64(n) << 2)) {
+  //     panic_oob(d_off, n); unreachable
+  //   }
   // }
   wsimd_local_get(b, pd_loc)
   wsimd_local_get(b, ps_loc)
@@ -636,20 +644,28 @@ fn wsimd_emit_check_src_dst_overlap(
   b.push(0x04)
   b.push(0x40)
   wsimd_local_get(b, ps_loc)
+  b.push(0xAD) // i64.extend_i32_u
   wsimd_local_get(b, pd_loc)
-  b.push(0x6B) // i32.sub
+  b.push(0xAD)
   wsimd_local_get(b, n_loc)
-  wsimd_i32_const(b, 2)
-  b.push(0x74) // i32.shl
-  b.push(0x49) // i32.lt_u
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x86) // i64.shl
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
   wsimd_local_get(b, pd_loc)
+  b.push(0xAD)
   wsimd_local_get(b, ps_loc)
-  b.push(0x6B) // i32.sub
+  b.push(0xAD)
   wsimd_local_get(b, n_loc)
-  wsimd_i32_const(b, 2)
-  b.push(0x74) // i32.shl
-  b.push(0x49) // i32.lt_u
-  b.push(0x72) // i32.or
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x86) // i64.shl
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
+  b.push(0x71) // i32.and
   b.push(0x04)
   b.push(0x40)
   wsimd_local_get(b, d_off_loc)
