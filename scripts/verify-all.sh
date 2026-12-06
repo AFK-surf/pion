@@ -78,8 +78,8 @@ if [ "${1:-}" = "--group" ]; then
       done
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 9/9 ReDoS, init, doc): OK"
       ;;
-    mbt_tests)
-      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
+    strict_stub)
+      STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
       if ! printf '%s' "$STRICT_OUT" | grep -q '"ok":true'; then
         echo "FAIL: PION_STRICT_STUB=1 multi-pkg check failed: $STRICT_OUT" >&2
         exit 1
@@ -87,22 +87,14 @@ if [ "${1:-}" = "--group" ]; then
       for J in 1 2; do
         FAIL_CAS="$(mktemp -d "${TMPDIR:-/tmp}/pion_strict_stub_fail.XXXXXX")"
         FAIL_RC=0
-        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=mbt2pion "$PIONC2" check --jobs "$J" --json "$ROOT_DIR/tools/mbt2pion_cli" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
+        FAIL_OUT="$(PION_CACHE_DIR="$FAIL_CAS" PION_STRICT_STUB=1 PION_TEST_FORCE_STUB_FAIL=router "$PIONC2" check --jobs "$J" --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service")" || FAIL_RC=$?
         rm -rf "$FAIL_CAS"
         if [ "$FAIL_RC" -eq 0 ] || ! printf '%s' "$FAIL_OUT" | grep -q '"ok":false' || ! printf '%s' "$FAIL_OUT" | grep -q '"code":"E_INTERNAL_STUB"'; then
           echo "FAIL: PION_STRICT_STUB=1 failure injection (--jobs $J) expected E_INTERNAL_STUB (rc=$FAIL_RC): $FAIL_OUT" >&2
           exit 1
         fi
       done
-      for TPKG in tools/mbt_compat tools/mbt2pion tools/mbt2pion_cli; do
-        TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
-        printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
-        if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
-          echo "FAIL: pionc2 test --json $TPKG failed" >&2
-          exit 1
-        fi
-      done
-      echo "[SUMMARY] mbt_tests (mbt_compat, mbt2pion, mbt2pion_cli): OK"
+      echo "[SUMMARY] strict_stub (PION_STRICT_STUB=1 multi-package check + --jobs 1/2 E_INTERNAL_STUB injection): OK"
       ;;
     dogfood_apps)
       for TPKG in examples/http_kv_service examples/http_event_server examples/sqlite_indexer; do
@@ -382,8 +374,7 @@ FMT_OUT=$("$PIONC2" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DI
   "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" "$ROOT_DIR/examples/https_server" \
   "$ROOT_DIR/tests/e2e/dyn_trait.pion" "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" \
   "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" \
-  "$ROOT_DIR/examples/pion_station" \
-  "$ROOT_DIR/tools/mbt_compat" "$ROOT_DIR/tools/mbt2pion" "$ROOT_DIR/tools/mbt2pion_cli")
+  "$ROOT_DIR/examples/pion_station")
 printf 'pionc2 fmt --check --json -> %s\n' "$FMT_OUT"
 if ! printf '%s' "$FMT_OUT" | grep -q '"ok":true'; then
   echo "FAIL: pionc2 fmt --check --json reported unformatted files" >&2
@@ -465,10 +456,6 @@ cat >> "$E2E_CMDS" <<'E2E'
 # Slowest suites first so the pool packs well.
 # Wave K1-A: Windows COFF per-symbol section GC, same-section jump tables, Mach-O .subsections_via_symbols & c_sources sections.
 sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC2"
-PION_SHARD=0/4 sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC2"
-PION_SHARD=1/4 sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC2"
-PION_SHARD=2/4 sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC2"
-PION_SHARD=3/4 sh "$ROOT_DIR/tools/mbt2pion_cli/tests/run_e2e.sh" "$PIONC2"
 PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
@@ -510,9 +497,9 @@ sh "$ROOT_DIR/examples/wasm_plugin/run_e2e.sh" --js-only "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC2"
 # Wave J4b: Cargo-style package aliases, canonical package IDs, lockfile compat & C-export collision guard.
 sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC2"
-# Folded [4/6] std/* + text_stats + regex 9/9 ReDoS + init + doc, mbt*, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.
+# Folded [4/6] std/* + text_stats + regex 9/9 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.
 sh "$ROOT_DIR/scripts/verify-all.sh" --group std_tests
-sh "$ROOT_DIR/scripts/verify-all.sh" --group mbt_tests
+sh "$ROOT_DIR/scripts/verify-all.sh" --group strict_stub
 sh "$ROOT_DIR/scripts/verify-all.sh" --group dogfood_apps
 sh "$ROOT_DIR/scripts/verify-all.sh" --group standalone_e2e
 sh "$ROOT_DIR/scripts/verify-all.sh" --group flagship_https_station
