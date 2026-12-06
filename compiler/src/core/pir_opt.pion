@@ -81,6 +81,7 @@ fn pir_expr_cost(e : LExpr) -> Int {
       c
     }
     LClosure(_, _, caps, body, _, _) => 4 + caps.length() + pir_block_cost(body)
+    LFnRef(_, _, _) => 1
   }
 }
 
@@ -88,7 +89,7 @@ fn pir_expr_cost(e : LExpr) -> Int {
 fn pir_expr_has_const_ref(e : LExpr) -> Bool {
   match e {
     LConstRef(_, _) => true
-    LVar(_, _) | LLit(_, _, _) => false
+    LVar(_, _) | LLit(_, _, _) | LFnRef(_, _, _) => false
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(x)
     LBin(_, l, r, _) => pir_expr_has_const_ref(l) || pir_expr_has_const_ref(r)
     LIte(c, t, el, _) =>
@@ -369,7 +370,7 @@ fn pir_rename_name(n : String, pfx : String, subst : Map[String, String]) -> Str
 fn pir_rename_expr(e : LExpr, pfx : String, subst : Map[String, String]) -> LExpr {
   match e {
     LVar(n, t) => LVar(pir_rename_name(n, pfx, subst), t)
-    LLit(_, _, _) | LConstRef(_, _) => e
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => e
     LUn(op, x, t) => LUn(op, pir_rename_expr(x, pfx, subst), t)
     LBin(op, l, r, t) => LBin(op, pir_rename_expr(l, pfx, subst), pir_rename_expr(r, pfx, subst), t)
     LField(x, f, st, ft) => LField(pir_rename_expr(x, pfx, subst), f, st, ft)
@@ -880,23 +881,11 @@ fn pir_opt_inline_block(
           !str_arr_contains(ctx.stack, key) {
           match pir_get_inline_cand(ctx, key) {
             Some(cand) => {
-              let mut has_lit_clo_arg = false
-              let mut ai = 0
-              while ai < args.length() {
-                match args[ai] {
-                  AVal(LClosure(_, _, _, _, _, _)) => {
-                    has_lit_clo_arg = true
-                    break
-                  }
-                  _ => ()
-                }
-                ai = ai + 1
-              }
-              let hof_ok = has_lit_clo_arg &&
-                ctx.g.release &&
+              let hof_ok = ctx.g.release &&
                 ctx.stack.length() <= 2 &&
                 cand.cost <= (if cand.is_xpkg { 28 } else { 40 }) &&
-                ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 })
+                ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 }) &&
+                pir_can_hof_beta_reduce_cand(cand.body, cand.lfn.params, args)
               if cand.lfn.params.length() == args.length() &&
                 (hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)) {
                 ctx.budget_used = ctx.budget_used + cand.cost
@@ -932,18 +921,11 @@ fn pir_opt_inline_block(
                             subst_targets.set(aname, true)
                             substituted = true
                           }
-                        LClosure(_, crty, _, cbody, _, _) => {
-                          let ncalls = pir_count_direct_clo_calls_block(body_opt, p.name)
-                          if ncalls >= 1 &&
-                            (ncalls == 1 || pir_block_cost(cbody) <= 20) &&
-                            (match pir_elim_early_returns_from(cbody.stmts, 0, cbody.tail, crty, [0]) {
-                              Some(_) => true
-                              None => false
-                            }) {
+                        LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) =>
+                          if pir_clo_subst_eligible(body_opt, p.name, ae) {
                             clo_subst.set(pfx + p.name, ae)
                             substituted = true
                           }
-                        }
                         _ => ()
                       }
                       if !substituted {
@@ -1017,6 +999,12 @@ fn pir_opt_inline_block(
           out.push(blk.stmts[i])
         }
       }
+      LSCall(dest, ty, CClosure(LFnRef(fkey, _, _)), args, mut_outs, is_assign, sp) =>
+        if mut_outs.length() == 0 {
+          out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
+        } else {
+          out.push(blk.stmts[i])
+        }
       LSCall(dest, ty, CClosure(LClosure(cparams, crty, ccaps, cbody, csp, cfty)), args, mut_outs, is_assign, _) =>
         if mut_outs.length() != 0 ||
           !pir_try_beta_reduce_call(
@@ -1416,7 +1404,7 @@ fn pir_block_mentions_from(
 fn pir_expr_only_field_reads(e : LExpr, v : String) -> Bool {
   match e {
     LVar(n, _) => n != v
-    LLit(_, _, _) | LConstRef(_, _) => true
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
     LField(LVar(_, _), _, _, _) => true
     LField(obj, _, _, _) => pir_expr_only_field_reads(obj, v)
     LUn(_, x, _) | LTupleGet(x, _, _) => pir_expr_only_field_reads(x, v)
@@ -1465,7 +1453,7 @@ fn pir_collect_field_uses_expr(
   budget[0] = budget[0] - 1
   match e {
     LVar(n, _) => n != v
-    LLit(_, _, _) | LConstRef(_, _) => true
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
     LField(LVar(n, _), fname, _, _) => {
       if n == v {
         used.set(fname, true)
@@ -1626,7 +1614,7 @@ fn pir_expr_only_borrows_var_in(
   allow_niche_some : Bool,
 ) -> Bool {
   match e {
-    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => true
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
       pir_expr_only_borrows_var_in(g, x, v, false)
     LBin(op, l, r, _) => {

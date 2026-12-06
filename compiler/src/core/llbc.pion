@@ -53,6 +53,10 @@ pub enum LExpr {
   /// First-class closure emitted in `pir_mode` only:
   /// `(params, ret_ty, captures, body, span, fn_ty)`.
   LClosure(Array[(String, Ty)], Ty, Array[(String, Ty)], LBlock, Span, Ty)
+  /// Canonical named function reference (`f` or `pkg::f`) emitted in `pir_mode`
+  /// only: `(fn_key, span, fn_ty)`. Reuses legacy `$__pion_clo_env_fn_*` headers
+  /// (`PION_FLAG_NAMED_FN`) so `physical_equal` matches SPEC and `PIR=0`.
+  LFnRef(String, Span, Ty)
 }
 
 ///|
@@ -789,7 +793,7 @@ fn lb_cur(b : LB) -> Array[LStmt] {
 /// Binds `v` to a fresh variable unless it is already a variable or literal.
 fn lb_atom(b : LB, v : LExpr) -> LExpr {
   match v {
-    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => v
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => v
     _ => {
       let t = l_expr_ty(v)
       let n = lb_temp(b, t)
@@ -832,6 +836,7 @@ pub fn l_expr_ty(e : LExpr) -> Ty {
     LIte(_, _, _, t) => t
     LConstRef(_, t) => t
     LClosure(_, _, _, _, _, t) => t
+    LFnRef(_, _, t) => t
   }
 }
 
@@ -1232,7 +1237,7 @@ fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
 /// cannot be reassigned by a non-`mut`-arg call and return `false` in O(1).
 fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
   match v {
-    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) | LClosure(_, _, _, _, _, _) => false
+    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) | LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => false
     LField(obj, fname, sty, _) => {
       let is_mut_field = match sty {
         TStruct(gname, _) =>
@@ -1334,7 +1339,7 @@ fn lb_snap_for_exprs(b : LB, tc : TypeChecker, v : LExpr, es : Array[Expr], star
 /// may write the variables `v` reads).
 fn lb_snapshot(b : LB, v : LExpr) -> LExpr {
   match v {
-    LLit(_, _, _) | LConstRef(_, _) => v
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => v
     _ => {
       let t = l_expr_ty(v)
       let n = lb_temp(b, t)
@@ -1685,11 +1690,11 @@ fn lb_ident(b : LB, n : String, e : Expr, sp : Span) -> LExpr {
 }
 
 ///|
-/// Lowers a top-level function value (`f` or `pkg::f`) into a 0-capture
-/// trampoline `LClosure` in `pir_mode`.
+/// Lowers a top-level function value (`f` or `pkg::f`) into a canonical
+/// `LFnRef` in `pir_mode` (preserving `PION_FLAG_NAMED_FN` / `physical_equal`).
 fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> Option[LExpr] {
-  let (ptys, rty) = match ty {
-    TFn(ps, r) => (ps, r)
+  let ptys = match ty {
+    TFn(ps, _) => ps
     _ => return None
   }
   let (pkg, fi_opt) = if q.length() == 0 {
@@ -1718,30 +1723,7 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
       let key = "fn:" + l_gq(pkg, n)
       lg_enqueue(b.g, key)
       l_push_unique(b.callees, key)
-      let lparams : Array[(String, Ty)] = []
-      let args : Array[LArg] = []
-      i = 0
-      while i < ptys.length() {
-        let pn = lb_fresh(b, "__fp")
-        b.var_tys.set(pn, ptys[i])
-        lparams.push((pn, ptys[i]))
-        args.push(AVal(LVar(pn, ptys[i])))
-        i = i + 1
-      }
-      let cbody = if l_wants_value(rty) {
-        let rv = lb_fresh(b, "__fr")
-        b.var_tys.set(rv, rty)
-        LBlock::{
-          stmts: [LSCall(rv, rty, CItem(key, [], []), args, [], false, sp)],
-          tail: Some(LVar(rv, rty)),
-        }
-      } else {
-        LBlock::{
-          stmts: [LSCall("", rty, CItem(key, [], []), args, [], false, sp)],
-          tail: None,
-        }
-      }
-      Some(LClosure(lparams, rty, [], cbody, sp, ty))
+      Some(LFnRef(key, sp, ty))
     }
     None => None
   }

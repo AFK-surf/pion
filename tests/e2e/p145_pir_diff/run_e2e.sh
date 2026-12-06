@@ -1018,6 +1018,34 @@ fn p3_add7(x : Int) -> Int {
   x + 7
 }
 
+fn p3_add8(x : Int) -> Int {
+  x + 8
+}
+
+fn p3_get_add7_a() -> (Int) -> Int {
+  p3_add7
+}
+
+fn p3_get_add7_b() -> (Int) -> Int {
+  p3_add7
+}
+
+fn p3_get_add8() -> (Int) -> Int {
+  p3_add8
+}
+
+fn p3_fnref_peq_suite() -> String {
+  let a = p3_get_add7_a()
+  let b = p3_get_add7_b()
+  let c : (Int) -> Int = p3_add7
+  let d = p3_get_add8()
+  physical_equal(a, b).to_string() + "," +
+    physical_equal(a, c).to_string() + "," +
+    physical_equal(b, c).to_string() + "," +
+    physical_equal(a, d).to_string() + "," +
+    a(10).to_string()
+}
+
 fn p3_make_escaping(prefix : String, k : Int) -> () -> String {
   let b = P3Box::{ v: k, tag: prefix + "#" + k.to_string() }
   fn() -> String {
@@ -1158,6 +1186,7 @@ pub fn main(world : World) -> Int {
   io_println(world, "p24b_or:" + p24b_or_and_epi(0, "x") + ";" + p24b_or_and_epi(1, "y") + ";" + p24b_or_and_epi(2, "z") + ";" + p24b_or_and_epi(3, "w"))
   io_println(world, "p24b_u4:" + p24b_even_div_and_unroll4(0))
   io_println(world, "p31_clo:" + p3_closures_suite(25))
+  io_println(world, "p31_fnref:" + p3_fnref_peq_suite())
   0
 }
 PION

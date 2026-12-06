@@ -13,6 +13,76 @@
 // ---------------------------------------------------------------------------
 
 ///|
+fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
+  if !pir_ty_ok(g, fty) {
+    return false
+  }
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((_, _, _, fi)) =>
+      if fi.decl.type_params.length() != 0 || fi.decl.type_bounds.length() != 0 {
+        false
+      } else {
+        match pir_resolve_citem(g, lg, key, [], []) {
+          Some(spec) => {
+            let mut i = 0
+            while i < spec.param_is_mut.length() {
+              if spec.param_is_mut[i] {
+                return false
+              }
+              i = i + 1
+            }
+            true
+          }
+          None => false
+        }
+      }
+    None => false
+  }
+}
+
+///|
+/// Emits a canonical named function reference (`LFnRef`) using legacy
+/// `qbe_register_fn_wrapper` + `qbe_alloc_fn_value`, producing the exact
+/// deduplicated `$__pion_clo_env_fn_<wrap>_hdr` (`flags = 32771 = PION_FLAG_NAMED_FN |
+/// PION_FLAG_IMMORTAL | PION_FLAG_FROZEN`) and canonical target symbol at `+8`
+/// so `physical_equal` matches SPEC and `PIR=0` within and across packages.
+fn pir_emit_fn_ref(pe : PirEmit, key : String, _sp : Span, fn_ty : Ty) -> QbeVal {
+  let g = pe.g
+  let (cpkg, _, _, fi) = match pir_lookup_citem_fn(g, pe.lg, key) {
+    Some(r) => r
+    None => panic("ICE: pir_emit_fn_ref unresolved key " + key)
+  }
+  let spec = match pir_resolve_citem(g, pe.lg, key, [], []) {
+    Some(s) => s
+    None => panic("ICE: pir_emit_fn_ref unresolved spec " + key)
+  }
+  let fd = fi.decl
+  let wrap_pre = "$pion_" + g.pkg_prefix + "wrap_"
+  let (wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
+    if cpkg == g.tc.pkg_name {
+      ("lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    } else {
+      ("em", qbe_mangle_qual_sym(cpkg + "::" + fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    }
+  } else if cpkg == g.tc.pkg_name {
+    ("lf", qbe_mangle_pkg_sym(fd.name))
+  } else {
+    ("ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
+  }
+  let wrap = qbe_register_fn_wrapper(
+    g,
+    wrap_pre + wrap_kind + "_" + wrap_name,
+    spec.sym,
+    spec.param_tys,
+    spec.ret_ty,
+    [],
+    false,
+    spec.is_sret,
+  )
+  qbe_alloc_fn_value(g, wrap, spec.sym, [], fn_ty)
+}
+
+///|
 fn pir_closure_ok(
   g : QbeGen,
   lg : LG,
@@ -257,11 +327,11 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
     return
   }
   // Greatest fixed point: monotonically clear any bit whose parameter can
-  // escape. Any cycle stops changing in <= 4 rounds; remaining unchecked
-  // iterations fall back to `0L` (sound conservative).
-  let mut iter = 0
+  // escape. Each round that sets `changed = true` clears at least one bit, so
+  // convergence is guaranteed in <= sum(initial_bits) + 1 iterations with no
+  // fixed-round cliff on deep forwarding chains.
   let mut changed = true
-  while changed && iter < 4 {
+  while changed {
     changed = false
     let mut i = 0
     while i < fn_keys.length() {
@@ -287,18 +357,15 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
       }
       i = i + 1
     }
-    iter = iter + 1
   }
-  if !changed {
-    let mut i = 0
-    while i < fn_keys.length() {
-      let k = fn_keys[i]
-      let m = masks.get(k).unwrap_or(0L)
-      if m != 0L {
-        lg.pir_noescape_cache.set(k, m)
-      }
-      i = i + 1
+  let mut i = 0
+  while i < fn_keys.length() {
+    let k = fn_keys[i]
+    let m = masks.get(k).unwrap_or(0L)
+    if m != 0L {
+      lg.pir_noescape_cache.set(k, m)
     }
+    i = i + 1
   }
 }
 
@@ -372,8 +439,9 @@ fn pir_collect_noescape_local_clos(
 ///|
 /// Counts how many times `LVar(v, _)` appears as a direct `CClosure` callee
 /// inside `blk`, returning `-1` if `v` appears anywhere outside a direct
-/// `CClosure(LVar(v, _))` callee position.
-fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
+/// `CClosure(LVar(v, _))` callee position, is shadowed/mutated, or has a call
+/// with `mut_outs`, `AMut` args, or mismatched arity (when `expected_arity >= 0`).
+fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : Int) -> Int {
   let mut cnt = 0
   let mut i = 0
   while i < blk.stmts.length() {
@@ -403,15 +471,24 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
         if dest == v || str_arr_contains(mut_outs, v) {
           return -1
         }
+        let mut is_target_call = false
         match callee {
-          CClosure(LVar(cn, _)) if cn == v => cnt = cnt + 1
+          CClosure(LVar(cn, _)) if cn == v => {
+            if mut_outs.length() != 0 ||
+              (expected_arity >= 0 && args.length() != expected_arity) {
+              return -1
+            }
+            is_target_call = true
+            cnt = cnt + 1
+          }
           CClosure(ce) => if !pir_expr_free_of(ce, v) { return -1 }
           _ => ()
         }
         let mut ai = 0
         while ai < args.length() {
           match args[ai] {
-            AVal(ae) | AMut(ae) => if !pir_expr_free_of(ae, v) { return -1 }
+            AVal(ae) => if !pir_expr_free_of(ae, v) { return -1 }
+            AMut(ae) => if is_target_call || !pir_expr_free_of(ae, v) { return -1 }
           }
           ai = ai + 1
         }
@@ -420,11 +497,11 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
         if dest == v || !pir_expr_free_of(c, v) {
           return -1
         }
-        let ct = pir_count_direct_clo_calls_block(tb, v)
+        let ct = pir_count_direct_clo_calls_block(tb, v, expected_arity)
         if ct < 0 {
           return -1
         }
-        let ce = pir_count_direct_clo_calls_block(eb, v)
+        let ce = pir_count_direct_clo_calls_block(eb, v, expected_arity)
         if ce < 0 {
           return -1
         }
@@ -437,7 +514,7 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
         let mut j = 0
         while j < arms.length() {
           if !pir_pat_binds_var(arms[j].pat, v) {
-            let ca = pir_count_direct_clo_calls_block(arms[j].body, v)
+            let ca = pir_count_direct_clo_calls_block(arms[j].body, v, expected_arity)
             if ca < 0 {
               return -1
             }
@@ -447,7 +524,7 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
         }
       }
       LSLoop(body) => {
-        let cl = pir_count_direct_clo_calls_block(body, v)
+        let cl = pir_count_direct_clo_calls_block(body, v, expected_arity)
         if cl < 0 {
           return -1
         }
@@ -462,6 +539,66 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String) -> Int {
     None => ()
   }
   cnt
+}
+
+///|
+/// Exact shared eligibility gate for HOF `clo_subst` beta-reduction of `ae`
+/// (either an `LClosure` literal or a canonical `LFnRef`) bound to parameter
+/// `pname` in `body`. Guarantees every substituted call will reduce cleanly.
+fn pir_clo_subst_eligible(body : LBlock, pname : String, ae : LExpr) -> Bool {
+  match ae {
+    LFnRef(_, _, TFn(ps, _)) => pir_count_direct_clo_calls_block(body, pname, ps.length()) >= 1
+    LClosure(cparams, crty, ccaps, cbody, _, _) => {
+      let ncalls = pir_count_direct_clo_calls_block(body, pname, cparams.length())
+      if ncalls < 1 || (ncalls > 1 && pir_block_cost(cbody) > 20) {
+        return false
+      }
+      match pir_elim_early_returns_from(cbody.stmts, 0, cbody.tail, crty, [0]) {
+        Some(norm_body) => {
+          let mut ci = 0
+          while ci < ccaps.length() {
+            if pir_count_var_defs_block(norm_body, ccaps[ci].0) != 0 {
+              return false
+            }
+            ci = ci + 1
+          }
+          true
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Returns true iff inlining `cand` at this call site will actually beta-reduce
+/// at least one closure or named-fn argument (prevents cold-path HOF bloat when
+/// `clo_subst` would not fire).
+fn pir_can_hof_beta_reduce_cand(
+  cand_body : LBlock,
+  params : Array[LParam],
+  args : Array[LArg],
+) -> Bool {
+  if params.length() != args.length() {
+    return false
+  }
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      AVal(ae) =>
+        match ae {
+          LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) =>
+            if pir_clo_subst_eligible(cand_body, params[i].name, ae) {
+              return true
+            }
+          _ => ()
+        }
+      AMut(_) => ()
+    }
+    i = i + 1
+  }
+  false
 }
 
 ///|
@@ -550,16 +687,21 @@ fn pir_beta_reduce_block(
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSCall(dest, ty, CClosure(ce), args, mut_outs, is_assign, _) =>
+      LSCall(dest, ty, CClosure(ce), args, mut_outs, is_assign, sp) =>
         if mut_outs.length() == 0 {
-          let resolved_clo : Option[LExpr] = match ce {
-            LClosure(_, _, _, _, _, _) => Some(ce)
-            LVar(cn, _) => clo_subst.get(cn)
-            _ => None
+          let (from_subst, resolved_clo) : (Bool, Option[LExpr]) = match ce {
+            LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => (false, Some(ce))
+            LVar(cn, _) => (true, clo_subst.get(cn))
+            _ => (false, None)
           }
           match resolved_clo {
+            Some(LFnRef(fkey, _, _)) =>
+              out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
             Some(clo) =>
               if !pir_try_beta_reduce_call(ctx, dest, ty, clo, args, is_assign, out) {
+                if from_subst {
+                  panic("ICE: PIR HOF beta-reduction failed after clo_subst")
+                }
                 out.push(blk.stmts[i])
               }
             None => out.push(blk.stmts[i])
