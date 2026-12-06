@@ -1864,4 +1864,270 @@ if command -v node >/dev/null 2>&1; then
   fi
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 11x trap/BCE/pair-OOB + P3-3 cross-pkg generics PIR=0/1 parity)"
+# --- P3-4: Hot-loop storeb peeling, Float/Float32 ctors, borrowed while-cond & LSSetField,
+#           static single-copy BCE (including adversarial stale-len trap), and direct short-circuit
+#           LSIf/LIte branching (including adversarial short-circuit OOB trap parity) ---
+cat > "$TMP_DIR/p34_hot.pion" <<'PION'
+struct P34Edge { first_y : Int; mut next : Int; mut tag : String }
+
+fn p34_byte_blend(seed : Int) -> Int {
+  let dst = FixedArray::make(8, 0.to_byte())
+  let bs = Bytes::new(8)
+  let mut i = 0
+  while i < 8 {
+    let w = (seed * 31 + i * 73) & 0xFFFF
+    dst[i] = (w & 0xFF).to_byte()
+    bs[i] = ((w ^ 0x5A5A) & 0xFFFF & 0xFF).to_byte()
+    i = i + 1
+  }
+  dst[7] = Float::from_double(-12.5) as Byte
+  dst[6] = Float::from_double(999.0) as Byte
+  let mut acc = 0
+  i = 0
+  while i < 8 {
+    acc = acc * 131 + dst[i].to_int() * 3 + bs[i].to_int()
+    i = i + 1
+  }
+  acc
+}
+
+fn p34_float_ctors(k : Int) -> Int {
+  let a = Float::from_int(k)
+  let b = Float::from_double(k.to_double() * 0.25 + 1.5)
+  let c = Float32::from_int(k - 3)
+  let d = Float32::from_double(2.25)
+  let e = Float32::from_bits(0x3F800000) // 1.0f
+  ((a + b + c + d + e) * 100.0).to_int()
+}
+
+fn p34_walk_edges(limit_y : Int) -> Int {
+  let edges = [
+    P34Edge::{ first_y: 1, next: 1, tag: "e0" },
+    P34Edge::{ first_y: 3, next: 2, tag: "e1" },
+    P34Edge::{ first_y: 5, next: 3, tag: "e2" },
+    P34Edge::{ first_y: 99, next: 3, tag: "e3" },
+  ]
+  let mut cur = 0
+  let mut prev = 0
+  let mut steps = 0
+  while edges[cur].first_y <= limit_y {
+    let nxt = edges[cur].next
+    edges[prev].next = nxt
+    edges[prev].tag = "v" + steps.to_string()
+    prev = cur
+    cur = nxt
+    steps = steps + 1
+  }
+  steps * 100 + cur * 10 + edges[0].tag.length() + edges[1].next
+}
+
+fn p34_parse_int(s : String) -> Int {
+  let mut i = 0
+  let mut v = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { break }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+fn p34_short_circuit_range(b0 : Int, flag : Bool, xs : Array[Int], idx : Int) -> Int {
+  let want = if b0 >= 194 && b0 <= 223 {
+    2
+  } else if b0 >= 224 && b0 <= 239 {
+    3
+  } else if b0 >= 240 && b0 <= 244 {
+    4
+  } else {
+    0
+  }
+  if !(want == 0) && (flag || xs[idx] > 0) {
+    want * 10 + xs[idx]
+  } else {
+    want
+  }
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, p34_byte_blend(17).to_string())
+  io_println(world, p34_float_ctors(9).to_string())
+  io_println(world, p34_walk_edges(5).to_string())
+  io_println(world, p34_parse_int("42019xyz").to_string() + ":" + p34_parse_int("").to_string())
+  let xs = [5, -2, 11]
+  let r1 = p34_short_circuit_range(200, false, xs, 0)
+  let r2 = p34_short_circuit_range(230, true, xs, 1)
+  let r3 = p34_short_circuit_range(242, false, xs, 1)
+  let r4 = p34_short_circuit_range(65, false, xs, 99) // short-circuits before xs[99]!
+  io_println(world, r1.to_string() + "," + r2.to_string() + "," + r3.to_string() + "," + r4.to_string())
+  0
+}
+PION
+
+cat > "$TMP_DIR/p34_expected.txt" <<'EOF'
+-543663004
+2200
+335
+42019:0
+25,28,4,0
+EOF
+
+for MODE in dev release; do
+  FLAG=""
+  if [ "$MODE" = "release" ]; then
+    FLAG="--release"
+  fi
+  for PIR in 0 1; do
+    BIN="$TMP_DIR/p34_${MODE}_${PIR}"
+    STATS="$TMP_DIR/p34_stats_${MODE}_${PIR}.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p34_${MODE}_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p34_hot.pion" 2> "$STATS"; then
+      cat "$STATS" >&2
+      echo "FAIL: p145_pir_diff P3-4 ($MODE PIR=$PIR) build failed" >&2
+      exit 1
+    fi
+    if [ "$PIR" = "1" ]; then
+      P34_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
+      if [ "$P34_HITS" -lt 5 ]; then
+        cat "$STATS" >&2
+        echo "FAIL: p145_pir_diff P3-4 ($MODE) expected hits>=5, got $P34_HITS" >&2
+        exit 1
+      fi
+    fi
+    "$BIN" > "$TMP_DIR/p34_raw_${MODE}_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p34_raw_${MODE}_${PIR}.txt" > "$TMP_DIR/p34_out_${MODE}_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_${MODE}_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-4 ($MODE PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
+  done
+done
+if command -v node >/dev/null 2>&1; then
+  for PIR in 0 1; do
+    WASM="$TMP_DIR/p34_wasm_${PIR}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p34_wasm_${PIR}" PION_PIR="$PIR" \
+      "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p34_hot.pion"
+    node "$WASM_RT" "$WASM" > "$TMP_DIR/p34_raw_wasm_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p34_raw_wasm_${PIR}.txt" > "$TMP_DIR/p34_out_wasm_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p34_expected.txt" "$TMP_DIR/p34_out_wasm_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-4 Wasm32 (PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
+  done
+fi
+
+# Adversarial P3-4 trap parity:
+# 1) Stale cached length after `xs.clear()` must STILL trap OOB (must NOT use static_proven BCE).
+# 2) Short-circuited `flag || xs[99] > 0` must STILL trap on `xs[99]` inside the `then` branch (no OOB cache leak).
+cat > "$TMP_DIR/p34_trap_stale.pion" <<'PION'
+fn stale_oob(xs : Array[Int]) -> Int {
+  let n = xs.length()
+  xs.clear()
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + xs[i]
+    i = i + 1
+  }
+  s
+}
+pub fn main(world : World) -> Int {
+  io_println(world, stale_oob([1, 2, 3]).to_string())
+  0
+}
+PION
+
+cat > "$TMP_DIR/p34_trap_sc_oob.pion" <<'PION'
+fn sc_oob(flag : Bool, xs : Array[Int], idx : Int) -> Int {
+  if flag || xs[idx] > 0 {
+    xs[idx]
+  } else {
+    0
+  }
+}
+pub fn main(world : World) -> Int {
+  io_println(world, sc_oob(true, [1, 2], 99).to_string())
+  0
+}
+PION
+
+cat > "$TMP_DIR/p34_trap_alias_inl.pion" <<'PION'
+fn clear_small(b : Array[Int]) -> Unit { b.clear() }
+fn alias_oob_inl(a : Array[Int], b : Array[Int]) -> Int {
+  let n = a.length()
+  clear_small(b)
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + a[i]
+    i = i + 1
+  }
+  s
+}
+pub fn main(world : World) -> Int {
+  let xs = [1, 2, 3]
+  io_println(world, alias_oob_inl(xs, xs).to_string())
+  0
+}
+PION
+
+cat > "$TMP_DIR/p34_trap_alias_call.pion" <<'PION'
+fn clear_big(b : Array[Int], k : Int) -> Int {
+  let mut acc = k
+  let mut j = 0
+  while j < 4 {
+    acc = acc * 31 + j
+    j = j + 1
+  }
+  b.clear()
+  acc
+}
+fn alias_oob_call(a : Array[Int], b : Array[Int]) -> Int {
+  let n = a.length()
+  let _ = clear_big(b, 5)
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + a[i]
+    i = i + 1
+  }
+  s
+}
+pub fn main(world : World) -> Int {
+  let xs = [1, 2, 3]
+  io_println(world, alias_oob_call(xs, xs).to_string())
+  0
+}
+PION
+
+for TSPEC in \
+  "p34_trap_stale|pion panic: index 0 out of bounds (len 0)" \
+  "p34_trap_sc_oob|pion panic: index 99 out of bounds (len 2)" \
+  "p34_trap_alias_inl|pion panic: index 0 out of bounds (len 0)" \
+  "p34_trap_alias_call|pion panic: index 0 out of bounds (len 0)"; do
+  TNAME="${TSPEC%%|*}"
+  TEXPECT="${TSPEC#*|}"
+  for PIR in 0 1; do
+    TBIN="$TMP_DIR/${TNAME}_${PIR}"
+    PION_CACHE_DIR="$TMP_DIR/cas_${TNAME}_${PIR}" PION_PIR="$PIR" \
+      "$PIONC" build --release -o "$TBIN" "$TMP_DIR/${TNAME}.pion"
+    set +e
+    "$TBIN" >/dev/null 2>"$TMP_DIR/${TNAME}_${PIR}.err"
+    RC=$?
+    set -e
+    if [ "$RC" -eq 0 ]; then
+      echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) exited 0 instead of trapping OOB" >&2
+      exit 1
+    fi
+    if ! grep -Fq "$TEXPECT" "$TMP_DIR/${TNAME}_${PIR}.err"; then
+      echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) stderr mismatch: expected '$TEXPECT', got:" >&2
+      cat "$TMP_DIR/${TNAME}_${PIR}.err" >&2
+      exit 1
+    fi
+  done
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops PIR=0/1 parity)"

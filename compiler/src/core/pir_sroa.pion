@@ -31,6 +31,7 @@ fn pir_try_emit_let_tuple_forward_fused(
   stmts : Array[LStmt],
   next_idx : Int,
   tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
 ) -> Bool {
   match (s0, s1) {
     (LSLet(tmp, TTuple(es), rhs), LSLetTuple(names, tys, LVar(vn, _))) if tmp.length() > 0 &&
@@ -43,7 +44,7 @@ fn pir_try_emit_let_tuple_forward_fused(
         LTuple(_, _) | LIte(_, _, _, TTuple(_)) => true
         _ => false
       }) &&
-      !pir_block_mentions_from(stmts, next_idx, tail, tmp) => {
+      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
       pir_emit_stmt(pe, LSLetTuple(names, tys, rhs))
       true
     }
@@ -1351,4 +1352,329 @@ fn pir_emit_stack_agg_val(
       }
     _ => pir_emit_expr_owned(pe, e)
   }
+}
+
+///|
+/// Emits a `w` value ready for `storeb` (`Bytes[i] = ...`, `Array[Byte][i] = ...`,
+/// `FixedArray[Byte][i] = ...`). Peels integer `.to_byte()` / `Pion.Cast(..., TByte)`
+/// and redundant low-byte-preserving bitmasks (`& mask` where `(mask & 255) == 255`,
+/// e.g. `& 0xFF` and `w16`'s `& 0xFFFF`), avoiding unnecessary `extsw` + `and 255`
+/// instructions on every pixel/byte store (matching `qbe_emit_storeb_rhs`).
+fn pir_emit_storeb_rhs(
+  pe : PirEmit,
+  rhs : LExpr,
+  temps : Array[(String, Ty)],
+) -> String {
+  let g = pe.g
+  let mut cur = rhs
+  let mut peeled = false
+  match cur {
+    LPure(name, args, TByte) if args.length() == 1 &&
+      (
+        name == "Pion.Cast" ||
+        name == "Pion.I32.to_byte" ||
+        name == "Pion.U32.to_byte" ||
+        name == "Pion.I64.to_byte" ||
+        name == "Pion.U64.to_byte"
+      ) =>
+      match l_expr_ty(args[0]) {
+        TInt | TUInt | TInt64 | TUInt64 | TByte | TInt8 => {
+          cur = args[0]
+          peeled = true
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+  if peeled {
+    let mut progress = true
+    while progress {
+      progress = false
+      match cur {
+        LBin("&", a, LLit("int", raw, _), _) =>
+          if (qbe_parse_int64_lit(raw) & 255L) == 255L {
+            cur = a
+            progress = true
+          }
+        LBin("&", LLit("int", raw, _), b, _) =>
+          if (qbe_parse_int64_lit(raw) & 255L) == 255L {
+            cur = b
+            progress = true
+          }
+        _ => ()
+      }
+    }
+  }
+  let vv = pir_emit_expr_borrowed(pe, cur, temps)
+  if qbe_abi_ty(vv.ty) == "w" {
+    vv.reg
+  } else {
+    let vw = qbe_tmp(g)
+    qbe_emit3(g, vw, " =w copy ", vv.reg)
+    vw
+  }
+}
+
+///|
+/// Records the highest statement index `idx` at which every variable mentioned
+/// inside `e` appears (exact dual of `l_expr_mentions`).
+fn pir_collect_expr_mentions(e : LExpr, idx : Int, out : Map[String, Int]) -> Unit {
+  match e {
+    LVar(v, _) => out.set(v, idx)
+    LBin(_, a, c, _) => {
+      pir_collect_expr_mentions(a, idx, out)
+      pir_collect_expr_mentions(c, idx, out)
+    }
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) =>
+      pir_collect_expr_mentions(a, idx, out)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        pir_collect_expr_mentions(es[i], idx, out)
+        i = i + 1
+      }
+    }
+    LIte(c, a, d, _) => {
+      pir_collect_expr_mentions(c, idx, out)
+      pir_collect_expr_mentions(a, idx, out)
+      pir_collect_expr_mentions(d, idx, out)
+    }
+    LClosure(_, _, caps, _, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        out.set(caps[i].0, idx)
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn pir_collect_block_mentions(b : LBlock, idx : Int, out : Map[String, Int]) -> Unit {
+  let mut i = 0
+  while i < b.stmts.length() {
+    pir_collect_stmt_mentions(b.stmts[i], idx, out)
+    i = i + 1
+  }
+  match b.tail {
+    Some(e) => pir_collect_expr_mentions(e, idx, out)
+    None => ()
+  }
+}
+
+///|
+/// Records the highest statement index `idx` at which every variable mentioned
+/// inside `s` appears (exact dual of `pir_stmt_mentions_var`).
+fn pir_collect_stmt_mentions(s : LStmt, idx : Int, out : Map[String, Int]) -> Unit {
+  match s {
+    LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      pir_collect_expr_mentions(e, idx, out)
+    LSSetField(root, _, _, _, e) => {
+      out.set(root, idx)
+      pir_collect_expr_mentions(e, idx, out)
+    }
+    LSCall(_, _, callee, args, _, _, _) => {
+      match callee {
+        CClosure(fe) => pir_collect_expr_mentions(fe, idx, out)
+        _ => ()
+      }
+      let mut i = 0
+      while i < args.length() {
+        match args[i] {
+          AVal(e) | AMut(e) => pir_collect_expr_mentions(e, idx, out)
+        }
+        i = i + 1
+      }
+    }
+    LSIf(c, tb, eb, _, _) => {
+      pir_collect_expr_mentions(c, idx, out)
+      pir_collect_block_mentions(tb, idx, out)
+      pir_collect_block_mentions(eb, idx, out)
+    }
+    LSMatch(sc, _, arms, _, _) => {
+      pir_collect_expr_mentions(sc, idx, out)
+      let mut i = 0
+      while i < arms.length() {
+        pir_collect_block_mentions(arms[i].body, idx, out)
+        i = i + 1
+      }
+    }
+    LSLoop(body) => pir_collect_block_mentions(body, idx, out)
+    LSBreak | LSContinue | LSPanic(_, _) => ()
+  }
+}
+
+///|
+/// Lazily cached O(1) last-mention query for `pir_emit_stmts_seq`.
+/// Small blocks (`<= 16` statements) scan directly with zero allocation; larger
+/// blocks build a per-variable last-mention map once on first query so repeated
+/// fusion checks avoid quadratic tail scans.
+fn pir_block_mentions_from_cached(
+  stmts : Array[LStmt],
+  start_idx : Int,
+  tail : Option[LExpr],
+  v : String,
+  cache : Array[Map[String, Int]],
+) -> Bool {
+  if start_idx >= stmts.length() {
+    return match tail {
+      Some(e) => l_expr_mentions(e, v)
+      None => false
+    }
+  }
+  if stmts.length() <= 16 {
+    return pir_block_mentions_from(stmts, start_idx, tail, v)
+  }
+  if cache.length() == 0 {
+    let m : Map[String, Int] = Map([])
+    let mut k = 0
+    while k < stmts.length() {
+      pir_collect_stmt_mentions(stmts[k], k, m)
+      k = k + 1
+    }
+    match tail {
+      Some(e) => pir_collect_expr_mentions(e, stmts.length(), m)
+      None => ()
+    }
+    cache.push(m)
+  }
+  match cache[0].get(v) {
+    Some(last_idx) => last_idx >= start_idx
+    None => false
+  }
+}
+
+///|
+/// Flat check whether straight-line statement `st` directly writes or takes
+/// `mut` of `target` (never recurses into nested control flow; linear in the
+/// statement's own target/argument/mut-out list).
+fn pir_flat_stmt_writes_var(st : LStmt, target : String) -> Bool {
+  match st {
+    LSLet(n, _, _) | LSAssign(n, _) => n == target
+    LSLetTuple(ns, _, _) => {
+      let mut j = 0
+      while j < ns.length() {
+        if ns[j] == target {
+          return true
+        }
+        j = j + 1
+      }
+      false
+    }
+    LSCall(dest, _, _, args, mut_outs, _, _) => {
+      if dest == target {
+        return true
+      }
+      let mut j = 0
+      while j < mut_outs.length() {
+        if mut_outs[j] == target {
+          return true
+        }
+        j = j + 1
+      }
+      j = 0
+      while j < args.length() {
+        match args[j] {
+          AMut(LVar(an, _)) if an == target => return true
+          _ => ()
+        }
+        j = j + 1
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+///|
+/// Returns `true` when `iv` is definitely initialized to a non-negative 32-bit
+/// integer literal (`0..=2147483647`) within a bounded straight-line window
+/// (`<= 16` statements, stopping at any control-flow statement) before
+/// `loop_idx`, with no intervening modification of `iv` (scans at most 16
+/// statements linearly in their flat operand lists).
+fn pir_iv_is_nonneg_before(stmts : Array[LStmt], loop_idx : Int, iv : String) -> Bool {
+  let mut k = loop_idx - 1
+  let mut steps = 0
+  while k >= 0 && steps < 16 {
+    match stmts[k] {
+      LSLet(n, TInt, LLit("int", raw, _)) if n == iv => {
+        let v = qbe_parse_int64_lit(raw)
+        return v >= 0L && v <= 2147483647L
+      }
+      LSAssign(n, LLit("int", raw, _)) if n == iv => {
+        let v = qbe_parse_int64_lit(raw)
+        return v >= 0L && v <= 2147483647L
+      }
+      LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return false
+      st =>
+        if pir_flat_stmt_writes_var(st, iv) {
+          return false
+        }
+    }
+    k = k - 1
+    steps = steps + 1
+  }
+  false
+}
+
+///|
+/// If `bn` was bound to `container.length()` within a bounded straight-line
+/// window (`<= 16` statements, stopping at any control-flow statement) before
+/// `loop_idx` and `container`'s length cannot have changed between that binding
+/// and `loop_idx`, returns `container`'s name; else `""` (scans at most 16
+/// statements linearly in their flat operand lists).
+fn pir_bound_container_before(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  loop_idx : Int,
+  bn : String,
+) -> String {
+  if pe.mut_vars.contains(bn) {
+    return ""
+  }
+  let mut had_call_after = false
+  let mut k = loop_idx - 1
+  let mut steps = 0
+  while k >= 0 && steps < 16 {
+    match stmts[k] {
+      LSCall(dest, TInt, CBuiltin(bname), args, _, false, _) if dest == bn &&
+        args.length() == 1 &&
+        (
+          bname == "Pion.String.length" ||
+          bname == "Pion.FixedArray.length" ||
+          bname == "Pion.ImmArray.length" ||
+          bname == "Pion.Array.length" ||
+          bname == "Pion.Bytes.length"
+        ) =>
+        match args[0] {
+          AVal(LVar(cname, _)) => {
+            if pe.mut_vars.contains(cname) {
+              return ""
+            }
+            let immut_len = bname == "Pion.String.length" ||
+              bname == "Pion.FixedArray.length" ||
+              bname == "Pion.ImmArray.length"
+            if immut_len || !had_call_after {
+              return cname
+            }
+            return ""
+          }
+          _ => return ""
+        }
+      LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return ""
+      st => {
+        if pir_flat_stmt_writes_var(st, bn) {
+          return ""
+        }
+        match st {
+          LSLet(_, _, _) | LSAssign(_, _) | LSLetTuple(_, _, _) => ()
+          _ => had_call_after = true
+        }
+      }
+    }
+    k = k - 1
+    steps = steps + 1
+  }
+  ""
 }

@@ -336,6 +336,7 @@ pub struct QbeGen {
   mut block_immut_fields : Map[String, QbeVal]
   mut len_aliases : Map[String, String]
   mut len_alias_keys : Array[String]
+  mut mut_len_alias_keys : Array[String]
   mut nonneg_vars : Map[String, Bool]
   mut u8_range_vars : Map[String, Int64]
   mut known_min_len_arrs : Map[String, Int]
@@ -14841,9 +14842,45 @@ fn qbe_invalidate_escaping_unfrozen_arrs(
 }
 
 ///|
+/// Invalidates cached `g.len_aliases` entries for mutable-length containers
+/// (`Array`, `Bytes`, or unknown) across any call/inline boundary or mutating
+/// method that could resize an aliased container, while keeping immutable
+/// `String` / `FixedArray` / `ImmArray` length aliases intact.
+/// Uses `g.mut_len_alias_keys` so functions with only immutable-length aliases
+/// return in O(1) and repeated calls drain in amortized O(1).
+fn qbe_invalidate_mutable_len_aliases(g : QbeGen) -> Unit {
+  if g.mut_len_alias_keys.length() == 0 {
+    return
+  }
+  let mut i = 0
+  while i < g.mut_len_alias_keys.length() {
+    let k = g.mut_len_alias_keys[i]
+    match g.len_aliases.get(k) {
+      Some(aname) => {
+        let immut_len = match qbe_lookup_local(g, aname) {
+          Some(loc) =>
+            match loc.ty {
+              TString | TFixedArray(_) | TImmArray(_) => true
+              _ => false
+            }
+          None => false
+        }
+        if !immut_len {
+          g.len_aliases.remove(k)
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  g.mut_len_alias_keys.clear()
+}
+
+///|
 /// P74-C: Invalidate `known_min_len_arrs` for all potentially-aliased dynamic `TArray` locals
-/// across any non-pure call/method (which may `.pop()`/`.clear()` via an alias).
+/// and mutable-length `len_aliases` across any non-pure call/method (which may `.pop()`/`.clear()` via an alias).
 fn qbe_invalidate_aliased_min_lens(g : QbeGen) -> Unit {
+  qbe_invalidate_mutable_len_aliases(g)
   if g.known_min_len_arrs.length() == 0 {
     return
   }
@@ -23883,6 +23920,7 @@ fn qbe_try_inline_hof_call(
       let inl_bfields = g.block_immut_fields
       let inl_lalias = g.len_aliases
       let inl_lkeys = g.len_alias_keys
+      let inl_mut_lkeys = g.mut_len_alias_keys
       let inl_nonneg = g.nonneg_vars
       let inl_u8r = g.u8_range_vars
       let inl_kml = g.known_min_len_arrs
@@ -23935,6 +23973,7 @@ fn qbe_try_inline_hof_call(
       g.block_immut_fields = Map([])
       g.len_aliases = Map([])
       g.len_alias_keys = []
+      g.mut_len_alias_keys = []
       g.nonneg_vars = Map([])
       g.u8_range_vars = Map([])
       g.known_min_len_arrs = Map([])
@@ -23995,6 +24034,8 @@ fn qbe_try_inline_hof_call(
       g.block_immut_fields = Map([])
       g.len_aliases = inl_lalias
       g.len_alias_keys = inl_lkeys
+      g.mut_len_alias_keys = inl_mut_lkeys
+      qbe_invalidate_mutable_len_aliases(g)
       g.nonneg_vars = inl_nonneg
       g.u8_range_vars = inl_u8r
       g.known_min_len_arrs = inl_kml
@@ -24122,6 +24163,7 @@ fn qbe_emit_inline_closure_call(
   let saved_bfields = g.block_immut_fields
   let saved_lalias = g.len_aliases
   let saved_lkeys = g.len_alias_keys
+  let saved_mut_lkeys = g.mut_len_alias_keys
   let saved_nonneg = g.nonneg_vars
   let saved_u8r = g.u8_range_vars
   let saved_kml = g.known_min_len_arrs
@@ -24186,6 +24228,7 @@ fn qbe_emit_inline_closure_call(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -24287,6 +24330,8 @@ fn qbe_emit_inline_closure_call(
   g.block_immut_fields = Map([])
   g.len_aliases = saved_lalias
   g.len_alias_keys = saved_lkeys
+  g.mut_len_alias_keys = saved_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8r
   g.known_min_len_arrs = saved_kml
@@ -24407,6 +24452,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   let saved_bfields = g.block_immut_fields
   let saved_lalias = g.len_aliases
   let saved_lkeys = g.len_alias_keys
+  let saved_mut_lkeys = g.mut_len_alias_keys
   let saved_nonneg = g.nonneg_vars
   let saved_u8r = g.u8_range_vars
   let saved_kml = g.known_min_len_arrs
@@ -24474,6 +24520,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -24536,6 +24583,8 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   g.block_immut_fields = Map([])
   g.len_aliases = saved_lalias
   g.len_alias_keys = saved_lkeys
+  g.mut_len_alias_keys = saved_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8r
   g.known_min_len_arrs = saved_kml
@@ -24782,6 +24831,7 @@ fn qbe_try_inline_fn_call(
         let inl_bfields = g.block_immut_fields
         let inl_lalias = g.len_aliases
         let inl_lkeys = g.len_alias_keys
+        let inl_mut_lkeys = g.mut_len_alias_keys
         let inl_nonneg = g.nonneg_vars
         let inl_u8r = g.u8_range_vars
         let inl_kml = g.known_min_len_arrs
@@ -24829,6 +24879,7 @@ fn qbe_try_inline_fn_call(
         g.block_immut_fields = Map([])
         g.len_aliases = Map([])
         g.len_alias_keys = []
+        g.mut_len_alias_keys = []
         g.nonneg_vars = Map([])
         g.u8_range_vars = Map([])
         g.known_min_len_arrs = Map([])
@@ -24951,6 +25002,8 @@ fn qbe_try_inline_fn_call(
         g.block_immut_fields = Map([])
         g.len_aliases = inl_lalias
         g.len_alias_keys = inl_lkeys
+        g.mut_len_alias_keys = inl_mut_lkeys
+        qbe_invalidate_mutable_len_aliases(g)
         g.nonneg_vars = inl_nonneg
         g.u8_range_vars = inl_u8r
         g.known_min_len_arrs = inl_kml
@@ -25074,6 +25127,7 @@ fn qbe_try_inline_xpkg_fn_call(
   let inl_bfields = g.block_immut_fields
   let inl_lalias = g.len_aliases
   let inl_lkeys = g.len_alias_keys
+  let inl_mut_lkeys = g.mut_len_alias_keys
   let inl_nonneg = g.nonneg_vars
   let inl_u8r = g.u8_range_vars
   let inl_kml = g.known_min_len_arrs
@@ -25121,6 +25175,7 @@ fn qbe_try_inline_xpkg_fn_call(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -25233,6 +25288,8 @@ fn qbe_try_inline_xpkg_fn_call(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  g.mut_len_alias_keys = inl_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -25940,6 +25997,7 @@ fn qbe_inline_body_into_pod_buf(
   let inl_bfields = g.block_immut_fields
   let inl_lalias = g.len_aliases
   let inl_lkeys = g.len_alias_keys
+  let inl_mut_lkeys = g.mut_len_alias_keys
   let inl_nonneg = g.nonneg_vars
   let inl_u8r = g.u8_range_vars
   let inl_kml = g.known_min_len_arrs
@@ -25987,6 +26045,7 @@ fn qbe_inline_body_into_pod_buf(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -26084,6 +26143,8 @@ fn qbe_inline_body_into_pod_buf(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  g.mut_len_alias_keys = inl_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -28479,6 +28540,7 @@ fn qbe_inline_body_into_opt_res_slots(
   let inl_bfields = g.block_immut_fields
   let inl_lalias = g.len_aliases
   let inl_lkeys = g.len_alias_keys
+  let inl_mut_lkeys = g.mut_len_alias_keys
   let inl_nonneg = g.nonneg_vars
   let inl_u8r = g.u8_range_vars
   let inl_kml = g.known_min_len_arrs
@@ -28526,6 +28588,7 @@ fn qbe_inline_body_into_opt_res_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -28642,6 +28705,8 @@ fn qbe_inline_body_into_opt_res_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  g.mut_len_alias_keys = inl_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -29854,6 +29919,7 @@ fn qbe_inline_body_into_tuple_slots(
   let inl_bfields = g.block_immut_fields
   let inl_lalias = g.len_aliases
   let inl_lkeys = g.len_alias_keys
+  let inl_mut_lkeys = g.mut_len_alias_keys
   let inl_nonneg = g.nonneg_vars
   let inl_u8r = g.u8_range_vars
   let inl_kml = g.known_min_len_arrs
@@ -29901,6 +29967,7 @@ fn qbe_inline_body_into_tuple_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -30001,6 +30068,8 @@ fn qbe_inline_body_into_tuple_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  g.mut_len_alias_keys = inl_mut_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -31730,6 +31799,7 @@ fn qbe_new_for_target_name(
     block_immut_fields: Map([]),
     len_aliases: Map([]),
     len_alias_keys: [],
+    mut_len_alias_keys: [],
     nonneg_vars: Map([]),
     u8_range_vars: Map([]),
     known_min_len_arrs: Map([]),
@@ -32005,6 +32075,7 @@ fn qbe_reset_fn_state_maps(g : QbeGen) -> Unit {
   if g.block_immut_fields.length() > 0 { g.block_immut_fields.clear() }
   if g.len_aliases.length() > 0 { g.len_aliases.clear() }
   if g.len_alias_keys.length() > 0 { g.len_alias_keys.clear() }
+  if g.mut_len_alias_keys.length() > 0 { g.mut_len_alias_keys.clear() }
   if g.nonneg_vars.length() > 0 { g.nonneg_vars.clear() }
   if g.u8_range_vars.length() > 0 { g.u8_range_vars.clear() }
   if g.known_min_len_arrs.length() > 0 { g.known_min_len_arrs.clear() }
@@ -34507,6 +34578,7 @@ fn qbe_emit_default_call_arg(
   let saved_known_writable = g.known_writable_bytes
   let saved_len_aliases = g.len_aliases
   let saved_len_alias_keys = g.len_alias_keys
+  let saved_mut_len_alias_keys = g.mut_len_alias_keys
   let saved_nonneg = g.nonneg_vars
   let saved_u8 = g.u8_range_vars
   let saved_bce_idx = g.bce_safe_indices
@@ -34552,6 +34624,7 @@ fn qbe_emit_default_call_arg(
   g.known_writable_bytes = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.bce_safe_indices = Map([])
@@ -34616,6 +34689,8 @@ fn qbe_emit_default_call_arg(
   g.known_writable_bytes = saved_known_writable
   g.len_aliases = saved_len_aliases
   g.len_alias_keys = saved_len_alias_keys
+  g.mut_len_alias_keys = saved_mut_len_alias_keys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8
   g.bce_safe_indices = saved_bce_idx
@@ -43145,6 +43220,7 @@ fn qbe_emit_closure_obj(
   let saved_bfields = g.block_immut_fields
   let saved_lalias = g.len_aliases
   let saved_lkeys = g.len_alias_keys
+  let saved_mut_lkeys = g.mut_len_alias_keys
   let saved_nonneg = g.nonneg_vars
   let saved_u8r = g.u8_range_vars
   let saved_kml = g.known_min_len_arrs
@@ -43232,6 +43308,7 @@ fn qbe_emit_closure_obj(
   g.block_immut_fields = Map([])
   g.len_aliases = Map([])
   g.len_alias_keys = []
+  g.mut_len_alias_keys = []
   g.nonneg_vars = Map([])
   g.u8_range_vars = Map([])
   g.known_min_len_arrs = Map([])
@@ -43429,6 +43506,7 @@ fn qbe_emit_closure_obj(
   g.block_immut_fields = saved_bfields
   g.len_aliases = saved_lalias
   g.len_alias_keys = saved_lkeys
+  g.mut_len_alias_keys = saved_mut_lkeys
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8r
   g.known_min_len_arrs = saved_kml
@@ -44209,12 +44287,21 @@ fn qbe_emit_method_call_sret(
       _ => ()
     }
   }
-  // Invalidate length aliases if array is mutated via push/pop
-  if method_name == "push" || method_name == "pop" {
-    match obj_expr {
-      EIdent(lname, _) => qbe_invalidate_len_aliases_for(g, lname)
-      _ => ()
-    }
+  // Invalidate mutable-length aliases whenever a length-mutating method runs
+  // (also covers aliased Array/Bytes bindings).
+  if method_name == "push" ||
+    method_name == "pop" ||
+    method_name == "clear" ||
+    method_name == "truncate" ||
+    method_name == "remove" ||
+    method_name == "swap_remove" ||
+    method_name == "resize" ||
+    method_name == "insert" ||
+    method_name == "extend" ||
+    method_name == "retain" ||
+    method_name == "drain" ||
+    method_name == "append" {
+    qbe_invalidate_mutable_len_aliases(g)
   }
   if method_name == "to_string" && args.length() == 0 {
     match obj_expr {
@@ -56083,7 +56170,7 @@ fn qbe_emit_expr_mode(
     qbe_prof_set_span(g, expr_span(expr))
   }
   let res = qbe_emit_expr_inner(g, expr, expected, destructure, my_sret_dst, my_sret_ty)
-  if g.known_min_len_arrs.length() > 0 {
+  if g.known_min_len_arrs.length() > 0 || g.mut_len_alias_keys.length() > 0 {
     match expr {
       ECall(_, _, _) | EMethodCall(_, _, _, _) =>
         if !qbe_loop_has_no_calls_expr(g, expr) {
@@ -61540,6 +61627,7 @@ fn qbe_emit_expr_inner(
           if g.bce_safe_push_arrs.length() > 0 { g.bce_safe_push_arrs = Map([]) }
           if g.len_aliases.length() > 0 { g.len_aliases = Map([]) }
           if g.len_alias_keys.length() > 0 { g.len_alias_keys = [] }
+          if g.mut_len_alias_keys.length() > 0 { g.mut_len_alias_keys = [] }
           if g.unfrozen_local_arrs.length() > 0 { g.unfrozen_local_arrs = Map([]) }
         }
         _ => {
@@ -69943,6 +70031,7 @@ fn qbe_emit_stmt_inner(
         } else {
           None
         }
+        let mut pre_len_alias_immut = false
         let pre_len_alias : String = if !is_mut {
           match init {
             EMethodCall(recv_e, mname, margs, msp) =>
@@ -69953,7 +70042,11 @@ fn qbe_emit_stmt_inner(
                       match qbe_lookup_local(g, aname) {
                         Some(aloc) =>
                           match aloc.ty {
-                            TArray(_) | TFixedArray(_) | TImmArray(_) | TString | TBytes | TStrView | TBytesView => aname
+                            TString | TFixedArray(_) | TImmArray(_) => {
+                              pre_len_alias_immut = true
+                              aname
+                            }
+                            TArray(_) | TBytes | TStrView | TBytesView => aname
                             _ => ""
                           }
                         None => ""
@@ -70008,6 +70101,9 @@ fn qbe_emit_stmt_inner(
           g.len_aliases.set(name, pre_len_alias)
           if !str_arr_contains(g.len_alias_keys, name) {
             g.len_alias_keys.push(name)
+          }
+          if !pre_len_alias_immut {
+            g.mut_len_alias_keys.push(name)
           }
         }
         // Track provably non-negative `Int` locals for conservative BCE
@@ -72968,6 +73064,10 @@ fn qbe_emit_stmt_inner(
       g.nonneg_vars.set(idx_name, true)
       g.len_aliases.set(len_name, arr_name)
       g.len_alias_keys.push(len_name)
+      match av.ty {
+        TString | TFixedArray(_) | TImmArray(_) => ()
+        _ => g.mut_len_alias_keys.push(len_name)
+      }
       let cond_e = EBinary("<", EIdent(idx_name, sp), EIdent(len_name, sp), sp)
       let step_s = SAssign(
         EIdent(idx_name, sp),
@@ -73541,6 +73641,7 @@ fn qbe_tco_clear_caches(g : QbeGen) -> Unit {
   qbe_clear_block_caches(g)
   if g.len_aliases.length() > 0 { g.len_aliases.clear() }
   if g.len_alias_keys.length() > 0 { g.len_alias_keys.clear() }
+  if g.mut_len_alias_keys.length() > 0 { g.mut_len_alias_keys.clear() }
 }
 
 ///|
