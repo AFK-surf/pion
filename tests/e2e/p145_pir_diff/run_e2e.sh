@@ -2441,9 +2441,25 @@ fn mut_msg(f : Flag) -> String {
   f.ok = false
   "changed"
 }
+fn Flag::length(self : Flag) -> String {
+  self.ok = false
+  "changed_method"
+}
 fn check_da(f : Flag) -> Int {
   debug_assert(f.ok, mut_msg(f))
   if f.ok { 1 } else { 0 }
+}
+fn check_da_method(f : Flag) -> Int {
+  debug_assert(f.ok, f.length())
+  if f.ok { 1 } else { 0 }
+}
+struct CounterR2 { mut n : Int }
+fn CounterR2::length(self : CounterR2) -> Int {
+  self.n = 2
+  1
+}
+fn check_peq_method(c : CounterR2) -> Int {
+  if physical_equal(c.n, c.length()) { 1 } else { 0 }
 }
 fn count_world(w : World) -> () -> Int {
   fn() -> Int {
@@ -2482,6 +2498,8 @@ fn r19() -> Int {
 }
 pub fn main(w : World) -> Int {
   let da = check_da(Flag::{ ok: true })
+  let dam = check_da_method(Flag::{ ok: true })
+  let peq = check_peq_method(CounterR2::{ n: 1 })
   let f = count_world(w)
   let wc = f()
   let ns = r14_let(1, bad).to_string() + ":" +
@@ -2489,7 +2507,7 @@ pub fn main(w : World) -> Int {
     r17(bad).to_string() + ":" +
     r18().to_string() + ":" +
     r19().to_string()
-  io_println(w, da.to_string() + "|" + wc.to_string() + "|" + ns)
+  io_println(w, da.to_string() + ":" + dam.to_string() + ":" + peq.to_string() + "|" + wc.to_string() + "|" + ns)
   0
 }
 PION
@@ -2508,7 +2526,7 @@ for MODE in dev rel; do
     diff -u "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out" >&2 || true
     exit 1
   fi
-  WANT_R2="$(if [ "$MODE" = "dev" ]; then echo "0|33|42:42:42:42:42"; else echo "1|33|42:42:42:42:42"; fi)"
+  WANT_R2="$(if [ "$MODE" = "dev" ]; then echo "0:0:1|33|42:42:42:42:42"; else echo "1:1:1|33|42:42:42:42:42"; fi)"
   GOT_R2="$(cat "$TMP_DIR/p52a_r2_1_${MODE}.out")"
   if [ "$GOT_R2" != "$WANT_R2" ]; then
     echo "FAIL: p52a_r2_parity $MODE got '$GOT_R2', want '$WANT_R2'" >&2

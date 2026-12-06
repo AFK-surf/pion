@@ -99,32 +99,40 @@ else
   echo "NOTE: p123 host $HOST runs the indexed loop; the transformed code runs on Linux x86-64"
 fi
 
-# 3. Out-of-range starts abort on the checked loop with the exact index.
+# 3. Out-of-range starts abort on the checked loop with the exact index (default PIR=1 AND legacy PIR=0).
+run_trap_check() {
+  LABEL="$1"
+  BIN="$2"
+  IDX="$3"
+  set +e
+  "$BIN" > "$BIN.out" 2> "$BIN.err"
+  RC=$?
+  set -e
+  if [ "$RC" -ne 134 ]; then
+    cat "$BIN.err" >&2
+    echo "FAIL: p123 trap $LABEL exited $RC, want 134 (SIGABRT)" >&2
+    exit 1
+  fi
+  if ! grep -qx "pion panic: index $IDX out of bounds (len 5)" "$BIN.err"; then
+    cat "$BIN.err" >&2
+    echo "FAIL: p123 trap $LABEL does not report index $IDX" >&2
+    exit 1
+  fi
+  if [ -s "$BIN.out" ]; then
+    echo "FAIL: p123 trap $LABEL printed to stdout" >&2
+    exit 1
+  fi
+}
 N_TRAP=0
 while read -r NAME IDX; do
+  "$PIONC" build --release -o "$TMP_DIR/trap_pir_$NAME" "$TMP_DIR/trap_$NAME.pion"
+  run_trap_check "$NAME (default PIR)" "$TMP_DIR/trap_pir_$NAME" "$IDX"
   PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/trap_$NAME.ssa" -o "$TMP_DIR/trap_$NAME" "$TMP_DIR/trap_$NAME.pion"
   if [ "$NATIVE_SYSV" = 1 ]; then
     check ssa "trap $NAME" "$TMP_DIR/trap_$NAME.ssa" "$FN_X" hit
   fi
-  set +e
-  "$TMP_DIR/trap_$NAME" > "$TMP_DIR/trap_$NAME.out" 2> "$TMP_DIR/trap_$NAME.err"
-  RC=$?
-  set -e
-  if [ "$RC" -ne 134 ]; then
-    cat "$TMP_DIR/trap_$NAME.err" >&2
-    echo "FAIL: p123 trap $NAME exited $RC, want 134 (SIGABRT)" >&2
-    exit 1
-  fi
-  if ! grep -qx "pion panic: index $IDX out of bounds (len 5)" "$TMP_DIR/trap_$NAME.err"; then
-    cat "$TMP_DIR/trap_$NAME.err" >&2
-    echo "FAIL: p123 trap $NAME does not report index $IDX" >&2
-    exit 1
-  fi
-  if [ -s "$TMP_DIR/trap_$NAME.out" ]; then
-    echo "FAIL: p123 trap $NAME printed to stdout" >&2
-    exit 1
-  fi
-  echo "p123 trap $NAME: exit 134, index $IDX"
+  run_trap_check "$NAME (legacy PIR=0)" "$TMP_DIR/trap_$NAME" "$IDX"
+  echo "p123 trap $NAME: exit 134, index $IDX (default + legacy)"
   N_TRAP=$((N_TRAP + 1))
 done < "$TMP_DIR/traps.txt"
 [ "$N_TRAP" -eq 4 ]
