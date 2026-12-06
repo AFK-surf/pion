@@ -479,9 +479,31 @@ pub fn format_use_sig(u : UseDecl) -> String {
 fn sig_push_use_entries(f : SourceFile, entries : Array[SigEntry]) -> Unit {
   let mut i = 0
   while i < f.uses.length() {
-    entries.push(SigEntry::{ kind: "use", name: f.uses[i].export_name, signature: format_use_sig(f.uses[i]) })
+    let u = f.uses[i]
+    // Record the imported package path, not the file-local alias, so retargeting
+    // `import "x" as dep` changes the signature (and downstream CAS keys).
+    let path = use_import_path(f, u.alias_name)
+    entries.push(SigEntry::{
+      kind: "use",
+      name: u.export_name,
+      signature: "use " + path + "::" + u.sym + " as " + u.export_name,
+    })
     i = i + 1
   }
+}
+
+///|
+/// Package path the file imports under `alias_name` (the alias itself when the
+/// file does not import it; the checker rejects that case).
+fn use_import_path(f : SourceFile, alias_name : String) -> String {
+  let mut i = 0
+  while i < f.imports.length() {
+    if f.imports[i].alias_name == alias_name {
+      return f.imports[i].path
+    }
+    i = i + 1
+  }
+  alias_name
 }
 
 ///|
@@ -11875,18 +11897,39 @@ pub fn emit_pion_stub_checked(
     }
     fi = fi + 1
   }
+  // `pub use` lines go through one dedicated alias per imported package path:
+  // files of one package may bind the same alias to different packages, and the
+  // stub is a single file.
+  let rx_alias : Map[String, String] = Map([])
+  let rx_lines = StringBuilder()
+  let mut rx_n = 0
   fi = 0
   while fi < pkg.files.length() {
-    let uses = pkg.files[fi].uses
+    let f = pkg.files[fi]
     let mut ui = 0
-    while ui < uses.length() {
-      sb.write_string("pub ")
-      sb.write_string(format_use_sig(uses[ui]))
-      sb.write_string("\n")
+    while ui < f.uses.length() {
+      let u = f.uses[ui]
+      let path = use_import_path(f, u.alias_name)
+      let al = match rx_alias.get(path) {
+        Some(a) => a
+        None => {
+          let a = "__pion_rx_" + rx_n.to_string()
+          rx_n = rx_n + 1
+          rx_alias.set(path, a)
+          sb.write_string("import ")
+          sb.write_string(json_quote(path))
+          sb.write_string(" as ")
+          sb.write_string(a)
+          sb.write_string("\n")
+          a
+        }
+      }
+      rx_lines.write_string("pub use " + al + "::" + u.sym + " as " + u.export_name + "\n")
       ui = ui + 1
     }
     fi = fi + 1
   }
+  sb.write_string(rx_lines.to_string())
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
   let loc = StubLocCtx::{

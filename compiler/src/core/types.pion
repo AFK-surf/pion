@@ -2920,7 +2920,12 @@ fn tc_add_edit(tc : TypeChecker, edit : TextEdit) -> Unit {
 }
 
 ///|
-fn tc_add_edit_at(tc : TypeChecker, idx : Int, edit : TextEdit) -> Unit {
+fn tc_add_edit_at(tc : TypeChecker, idx : Int, edit0 : TextEdit) -> Unit {
+  let edit = if edit0.replacement.contains("@canon:") {
+    TextEdit::{ ..edit0, replacement: tc_display_diag_str(tc, edit0.replacement) }
+  } else {
+    edit0
+  }
   if idx < 0 || idx >= tc.diagnostics.length() || edit.line <= 0 || edit.col <= 0 {
     return
   }
@@ -6825,7 +6830,37 @@ fn tc_replace_canon_qual(s : String, cid : String, disp : String) -> String {
 }
 
 ///|
-fn tc_display_diag_str(tc : TypeChecker, s : String) -> String {
+/// Removes every reserved `@canon:` marker from user-facing text.
+pub fn strip_canon_prefix(s : String) -> String {
+  if !s.contains("@canon:") {
+    return s
+  }
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut last = 0
+  let mut i = 0
+  while i + 7 <= n {
+    if str_code_at(s, i) == 64 && slice_str(s, i, i + 7) == "@canon:" {
+      if i > last {
+        sb.write_string(slice_str(s, last, i))
+      }
+      i = i + 7
+      last = i
+    } else {
+      i = i + 1
+    }
+  }
+  if last < n {
+    sb.write_string(slice_str(s, last, n))
+  }
+  sb.to_string()
+}
+
+///|
+fn tc_display_diag_str(tc : TypeChecker, s0 : String) -> String {
+  // The reserved `@canon:` prefix (default-arg qualification, `pub use`
+  // redirection) is internal: diagnostics show the package-qualified name.
+  let s = strip_canon_prefix(s0)
   if tc.canon_display_keys.length() == 0 || !s.contains("::") {
     return s
   }
@@ -29012,7 +29047,9 @@ fn check_expr_inner(
             emit_private_err(tc, sp, "struct", qp_p.prefix, qp_p.name)
           }
           rm_set(tc.resolved_method_calls, sp, RM_TAG_ST, resolved_name)
-          if has_qual_sep(resolved_name) && !env.in_default_arg && !is_canon_struct {
+          // `@canon:` struct literals outside a default argument come from `pub use`
+          // redirection and keep the defining package's field privacy.
+          if has_qual_sep(resolved_name) && !env.in_default_arg {
             let mut has_priv = false
             let mut pi = 0
             while pi < sinfo.field_privs.length() {

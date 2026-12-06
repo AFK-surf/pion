@@ -62,7 +62,7 @@ STRICT="$(PION_STRICT_STUB=1 "$PIONC" check --json "$P/app")"
 printf '%s' "$STRICT" | grep -q '"ok":true' || { echo "FAIL: p_pub_use strict-stub check: $STRICT" >&2; exit 1; }
 echo "p_pub_use cold/hot/strict-stub ok"
 
-STUB="$(grep -l '^pub use shapes::Shape as Figure$' "$PION_CACHE_DIR"/sig/*.pionstub || true)"
+STUB="$(grep -l '^pub use __pion_rx_[0-9]*::Shape as Figure$' "$PION_CACHE_DIR"/sig/*.pionstub || true)"
 [ -n "$STUB" ] || { echo "FAIL: p_pub_use facade .pionstub lacks its pub use lines" >&2; exit 1; }
 SIG="$(grep -l '^use facade::Figure as Shape2$' "$PION_CACHE_DIR"/sig/*.pionsig || true)"
 [ -n "$SIG" ] || { echo "FAIL: p_pub_use app_lib .pionsig lacks its use entries" >&2; exit 1; }
@@ -121,7 +121,55 @@ if printf '%s' "$LINT" | grep -q 'L_UNUSED_IMPORT'; then
 fi
 DEFS="$("$PIONC" query defs --json "$P/facade")"
 printf '%s' "$DEFS" | grep -q '"name":"Figure","kind":"use","pub":true' || { echo "FAIL: p_pub_use query defs: $DEFS" >&2; exit 1; }
+AN="$("$PIONC" query analyze --json "$P/app_lib")"
+printf '%s' "$AN" | grep -q '"name":"facade::Area::Sq::area"' || { echo "FAIL: p_pub_use query analyze impl name: $AN" >&2; exit 1; }
+if printf '%s' "$AN" | grep -q '@canon'; then
+  echo "FAIL: p_pub_use query analyze leaks @canon: $AN" >&2
+  exit 1
+fi
 echo "p_pub_use fmt/lint/query ok"
+
+# 4b. Two files of one package bind the same alias to different packages: the
+#     re-exports keep their targets from source, hot CAS and strict stubs.
+mk_pkg() {
+  mkdir -p "$P/$1/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n%b' "$1" "$2" > "$P/$1/pion.toml"
+}
+mk_pkg pa ""
+printf '///|\npub fn shared() -> Int {\n  111\n}\n\n///|\npub fn compute(x : Int) -> Int {\n  x + 1\n}\n' > "$P/pa/src/lib.pion"
+mk_pkg pb ""
+printf '///|\npub fn shared() -> Int {\n  222\n}\n\n///|\npub fn compute(x : Int) -> String {\n  x.to_string()\n}\n' > "$P/pb/src/lib.pion"
+DEPS='\n[dependencies]\npa = { path = "../pa" }\npb = { path = "../pb" }\n'
+mk_pkg multi "$DEPS"
+printf 'import "pa" as dep\n\npub use dep::shared as from_a\n\n///|\npub fn m1() -> Int {\n  1\n}\n\n///|\npub fn m2() -> Int {\n  2\n}\n' > "$P/multi/src/a.pion"
+printf 'import "pb" as dep\n\npub use dep::shared as from_b\n\n///|\npub fn m3() -> Int {\n  3\n}\n\n///|\npub fn m4() -> Int {\n  4\n}\n' > "$P/multi/src/b.pion"
+mk_pkg multi_app '\n[dependencies]\nmulti = { path = "../multi" }\n'
+printf 'import "multi"\n\n///|\npub fn main(world : World) -> Int {\n  io_println(world, multi::from_a().to_string() + " " + multi::from_b().to_string())\n  0\n}\n' > "$P/multi_app/src/main.pion"
+for MODE in cold hot strict; do
+  if [ "$MODE" = strict ]; then
+    PION_STRICT_STUB=1 "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
+  else
+    "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
+  fi
+  GOT="$("$TMP_DIR/multi_$MODE")"
+  [ "$GOT" = "111 222" ] || { echo "FAIL: p_pub_use same-alias multi-file $MODE printed '$GOT'" >&2; exit 1; }
+done
+echo "p_pub_use same-alias multi-file cold/hot/strict ok"
+
+# 4c. Retargeting `import "pa" as dep` to `pb` changes the facade's signature:
+#     a hot `pionc check` of the consumer must see the new (incompatible) type.
+mk_pkg retarget "$DEPS"
+printf 'import "pa" as dep\n\npub use dep::compute\n' > "$P/retarget/src/lib.pion"
+mk_pkg retarget_app '\n[dependencies]\nretarget = { path = "../retarget" }\n'
+printf 'import "retarget"\n\n///|\npub fn f() -> Int {\n  retarget::compute(1) + 1\n}\n' > "$P/retarget_app/src/lib.pion"
+OUT="$("$PIONC" check --json "$P/retarget_app")"
+printf '%s' "$OUT" | grep -q '"ok":true' || { echo "FAIL: p_pub_use retarget before: $OUT" >&2; exit 1; }
+printf 'import "pb" as dep\n\npub use dep::compute\n' > "$P/retarget/src/lib.pion"
+set +e
+OUT="$("$PIONC" check --json "$P/retarget_app" 2>&1)"
+set -e
+printf '%s' "$OUT" | grep -q '"code":"E_TYPE_MISMATCH"' || { echo "FAIL: p_pub_use hot check missed the retargeted re-export: $OUT" >&2; exit 1; }
+echo "p_pub_use retarget hot check ok"
 
 # 5. Negative checks.
 neg() {
@@ -157,6 +205,16 @@ pub use shapes::Point as Pt
 pub fn g() -> Pt {
   shapes::Point::new(1, 1)
 }'
+neg privfield E_PRIVATE_FIELD "private field" 'import "facade"
+
+///|
+pub fn g() -> Int {
+  facade::Secret::{ v: 1, w: 2 }.w
+}'
+neg attr E_PARSE "attributes are not allowed" 'import "shapes"
+
+#no_io
+pub use shapes::Point'
 neg identity E_TYPE_MISMATCH "shapes::Point" 'import "facade"
 
 ///|

@@ -34,6 +34,11 @@ fn rx_t_shapes_src() -> String {
   #|pub fn point_len(into p : Point) -> Int { p.sum() }
   #|#no_io
   #|pub fn pure_add(a : Int, b : Int) -> Int { a + b }
+  #|pub struct Secret {
+  #|  priv v : Int
+  #|  w : Int
+  #|}
+  #|pub fn Secret::new(v : Int) -> Secret { Secret::{ v: v, w: 1 } }
   #|fn secret() -> Int { 7 }
   #|pub fn use_secret(use : Int) -> Int { secret() + use }
 }
@@ -52,6 +57,7 @@ fn rx_t_facade_src() -> String {
   #|pub use shapes::total
   #|pub use shapes::point_len
   #|pub use shapes::pure_add
+  #|pub use shapes::Secret
   #|pub fn origin() -> shapes::Point { shapes::Point::new(0, 0) }
   #|pub fn f1() -> Int { 1 }
   #|pub fn f2() -> Int { 2 }
@@ -238,7 +244,7 @@ test "pub use: lint import use, fmt idempotence, .pionsig and .pionstub round-tr
         }
         i = i + 1
       }
-      assert_true(n == 11, "11 use entries, got " + n.to_string())
+      assert_true(n == 12, "12 use entries, got " + n.to_string())
     }
     Err(e) => assert_true(false, e)
   }
@@ -248,14 +254,96 @@ test "pub use: lint import use, fmt idempotence, .pionsig and .pionstub round-tr
   }
 
   let stub = emit_pion_stub(facade.pkg)
-  assert_true(stub.contains("\npub use shapes::Shape as Figure\n"), stub)
+  assert_true(stub.contains("\nimport \"shapes\" as __pion_rx_0\n"), stub)
+  assert_true(stub.contains("\npub use __pion_rx_0::Shape as Figure\n"), stub)
   let stub_cr = check_source_files_with_imports("facade", ["facade.pionstub"], [stub], imp, true)
   assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
-  assert_true(stub_cr.tc.reexport_names.length() == 11, "stub replays every re-export")
+  assert_true(stub_cr.tc.reexport_names.length() == 12, "stub replays every re-export")
   let from_stub = rx_t_check("app", rx_t_app_src(), [imported_pkg_new("facade", stub_cr.tc)])
   assert_true(from_stub.diagnostics.length() == 0, check_result_to_json(from_stub.diagnostics))
   let from_src = rx_t_check("app", rx_t_app_src(), [imported_pkg_new("facade", facade.tc)])
   let ssa_stub = emit_qbe_package_multi(from_stub.pkg, from_stub.tc, false, false, ["facade", "shapes"]).ssa
   let ssa_src = emit_qbe_package_multi(from_src.pkg, from_src.tc, false, false, ["facade", "shapes"]).ssa
   assert_true(ssa_stub == ssa_src, "stub-loaded and source-loaded re-exports codegen identically")
+}
+
+///|
+test "pub use: priv fields, constant patterns, attribute rejection, no @canon in diagnostics" {
+  let shapes = rx_t_check("shapes", rx_t_shapes_src(), [])
+  let facade = rx_t_check("facade", rx_t_facade_src(), [imported_pkg_new("shapes", shapes.tc)])
+  let imp = [imported_pkg_new("facade", facade.tc)]
+  // P0: a re-exported struct keeps its private fields (literal and `..base`).
+  let lit = rx_t_check("a", "import \"facade\"\npub fn f() -> Int { facade::Secret::{ v: 1, w: 2 }.w }\n", imp)
+  let lj = check_result_to_json(lit.diagnostics)
+  assert_true(str_contains(lj, "E_PRIVATE_FIELD") && !str_contains(lj, "@canon"), lj)
+  let spread = rx_t_check(
+    "a",
+    "import \"facade\"\npub fn f() -> Int { let b = facade::Secret::new(3)\n  facade::Secret::{ ..b, w: 5 }.w }\n",
+    imp,
+  )
+  assert_true(str_contains(check_result_to_json(spread.diagnostics), "E_PRIVATE_FIELD"), check_result_to_json(spread.diagnostics))
+  let ctor = rx_t_check("a", "import \"facade\"\npub fn f() -> Int { facade::Secret::new(3).w }\n", imp)
+  assert_true(ctor.diagnostics.length() == 0, check_result_to_json(ctor.diagnostics))
+
+  // Constant patterns through a re-export (`match` and `is`).
+  let pats_src =
+    #|import "facade"
+    #|pub fn f(n : Int) -> Int {
+    #|  let a = match n {
+    #|    facade::MAX_LEN => 1
+    #|    _ => 0
+    #|  }
+    #|  let b = if n is facade::MAX_LEN { 10 } else { 0 }
+    #|  a + b
+    #|}
+  let pats = rx_t_check("a", pats_src, imp)
+  assert_true(pats.diagnostics.length() == 0, check_result_to_json(pats.diagnostics))
+  let pssa = emit_qbe_package_multi(pats.pkg, pats.tc, false, false, ["facade", "shapes"]).ssa
+  assert_true(!pssa.contains("@canon"), pssa)
+
+  // Diagnostics about a redirected trait show no internal marker.
+  let impl_bad = rx_t_check(
+    "a",
+    "import \"facade\"\nstruct Sq { s : Int }\nimpl facade::Area for Sq {\n  fn nope(self : Sq) -> Int { 1 }\n}\n",
+    imp,
+  )
+  let ij = check_result_to_json(impl_bad.diagnostics)
+  assert_true(impl_bad.diagnostics.length() > 0 && !str_contains(ij, "@canon"), ij)
+
+  // Attributes on `pub use` are rejected, not dropped.
+  let attr = parse_source("t.pion", "import \"shapes\"\n#no_io\npub use shapes::Point\n")
+  let aj = check_result_to_json(attr.diagnostics)
+  assert_true(str_contains(aj, "E_PARSE") && str_contains(aj, "attributes are not allowed"), aj)
+  let inner = parse_source("t.pion", "#![no_io]\nimport \"shapes\"\npub use shapes::Point\n")
+  assert_true(inner.diagnostics.length() == 0, check_result_to_json(inner.diagnostics))
+}
+
+///|
+test "pub use: .pionsig records the imported package path; stub aliases never collide" {
+  let pa = rx_t_check("pkg_a", "pub fn shared() -> Int { 111 }\n", [])
+  let pb = rx_t_check("pkg_b", "pub fn shared() -> Int { 222 }\n", [])
+  let imp = [imported_pkg_new("pkg_a", pa.tc), imported_pkg_new("pkg_b", pb.tc)]
+  let srcs = [
+    "import \"pkg_a\" as dep\npub use dep::shared as from_a\npub fn g1() -> Int { 1 }\npub fn g2() -> Int { 2 }\n",
+    "import \"pkg_b\" as dep\npub use dep::shared as from_b\npub fn g3() -> Int { 3 }\npub fn g4() -> Int { 4 }\n",
+  ]
+  let multi = check_source_files_with_imports("multi", ["a.pion", "b.pion"], srcs, imp, true)
+  assert_true(multi.diagnostics.length() == 0, check_result_to_json(multi.diagnostics))
+  let sig = emit_pionsig(multi.pkg)
+  assert_true(sig.contains("\nuse pkg_a::shared as from_a\n") && sig.contains("\nuse pkg_b::shared as from_b\n"), sig)
+  let stub = emit_pion_stub(multi.pkg)
+  let st = check_source_files_with_imports("multi", ["multi.pionstub"], [stub], imp, true)
+  assert_true(st.diagnostics.length() == 0, check_result_to_json(st.diagnostics) + stub)
+  match st.tc.reexports.get("from_a") {
+    Some(t) => assert_true(t.pkg == "pkg_a", "from_a -> " + t.pkg + "\n" + stub)
+    None => assert_true(false, stub)
+  }
+  match st.tc.reexports.get("from_b") {
+    Some(t) => assert_true(t.pkg == "pkg_b", "from_b -> " + t.pkg + "\n" + stub)
+    None => assert_true(false, stub)
+  }
+  // Retargeting the alias changes the signature.
+  let one = rx_t_check("f", "import \"pkg_a\" as dep\npub use dep::shared\n", imp)
+  let two = rx_t_check("f", "import \"pkg_b\" as dep\npub use dep::shared\n", imp)
+  assert_true(emit_pionsig(one.pkg) != emit_pionsig(two.pkg), "alias retarget changes .pionsig")
 }
