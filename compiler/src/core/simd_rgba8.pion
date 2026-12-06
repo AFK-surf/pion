@@ -1,0 +1,1835 @@
+///| Track W1-B: Five RGBA8 batch rasterization kernels (`simd_fill_rgba8`,
+///| `simd_over_solid_rgba8`, `simd_over_rgba8`, `simd_over_solid_mask_rgba8`,
+///| `simd_over_mask_rgba8`).
+///|
+///| Dual-backend on-demand emission with zero C runtime library (`libpionrt.a`) changes:
+///| - Native targets: on-demand file-local scalar QBE SSA helpers appended via `g.extra_fns`.
+///| - Wasm32 target: on-demand fixed-width `+simd128` (`v128` / `0xFD`, Safari 17+ safe)
+///|   internal Wasm functions with exact scalar tail.
+///|
+///| Numerical contract (byte-for-byte identical across Native and Wasm32):
+///| - `D(v) = (((v mod 65536) + 255) mod 65536) >> 8` (logical unsigned right shift).
+///| - Unmasked: `out = (s + D(d * (255 - a))) mod 256`.
+///| - Masked: `k = 255 - D(a * m)`, `out = D(d * k + s * m)` (including `m == 255`).
+
+///|
+/// Emit on-demand Native scalar QBE SSA helper(s) for `sym` into `g.extra_fns`
+/// when compiling for Native targets (`!g.target_wasm`). No-op for unrelated symbols.
+fn qbe_ensure_rgba8_native_helper(g : QbeGen, sym : String) -> Unit {
+  if g.target_wasm {
+    return
+  }
+  if sym != "pion_simd_fill_rgba8" &&
+  sym != "pion_simd_over_solid_rgba8" &&
+  sym != "pion_simd_over_rgba8" &&
+  sym != "pion_simd_over_solid_mask_rgba8" &&
+  sym != "pion_simd_over_mask_rgba8" {
+    return
+  }
+  if !g.rgba8_emitted.contains("__pion_rgba8_slice") {
+    g.rgba8_emitted.set("__pion_rgba8_slice", true)
+    g.extra_fns.push(qbe_rgba8_slice_ssa())
+  }
+  if g.rgba8_emitted.contains(sym) {
+    return
+  }
+  g.rgba8_emitted.set(sym, true)
+  if sym == "pion_simd_fill_rgba8" {
+    g.extra_fns.push(qbe_simd_fill_rgba8_ssa())
+  } else if sym == "pion_simd_over_solid_rgba8" {
+    g.extra_fns.push(qbe_simd_over_solid_rgba8_ssa())
+  } else if sym == "pion_simd_over_rgba8" {
+    g.extra_fns.push(qbe_simd_over_rgba8_ssa())
+  } else if sym == "pion_simd_over_solid_mask_rgba8" {
+    g.extra_fns.push(qbe_simd_over_solid_mask_rgba8_ssa())
+  } else if sym == "pion_simd_over_mask_rgba8" {
+    g.extra_fns.push(qbe_simd_over_mask_rgba8_ssa())
+  }
+}
+
+///|
+/// Shared Native QBE SSA slice validator for `FixedArray[Byte]`.
+/// Validates `obj != 0`, `elem_stride == 1`, `n >= 0`, `0 <= off <= len`,
+/// and overflow-free `n <= (len - off) / elem_bytes` (`elem_bytes` in `{1, 4}`).
+/// Returns `data + off` (never dereferenced when `n == 0`).
+fn qbe_rgba8_slice_ssa() -> String {
+  #|function l $__pion_rgba8_slice(l %obj, w %off, w %n, w %eb) {
+  #|@start
+  #|    %off64 =l extsw %off
+  #|    %n64 =l extsw %n
+  #|    %z =w ceql %obj, 0
+  #|    jnz %z, @oob_null, @chk_st
+  #|@oob_null
+  #|    call $pion_panic_oob(l %off64, l 0)
+  #|    hlt
+  #|@chk_st
+  #|    %len =l loadl %obj
+  #|    %sp =l add %obj, 20
+  #|    %st =w loadw %sp
+  #|    %st_ok =w ceqw %st, 1
+  #|    jnz %st_ok, @chk_n, @oob_st
+  #|@oob_st
+  #|    call $pion_panic_oob(l -1, l %len)
+  #|    hlt
+  #|@chk_n
+  #|    %n_neg =w csltw %n, 0
+  #|    jnz %n_neg, @oob_n, @chk_off_lo
+  #|@oob_n
+  #|    call $pion_panic_oob(l %n64, l %len)
+  #|    hlt
+  #|@chk_off_lo
+  #|    %off_neg =w csltw %off, 0
+  #|    jnz %off_neg, @oob_off, @chk_off_hi
+  #|@chk_off_hi
+  #|    %off_hi =w csgtl %off64, %len
+  #|    jnz %off_hi, @oob_off, @chk_rem
+  #|@oob_off
+  #|    call $pion_panic_oob(l %off64, l %len)
+  #|    hlt
+  #|@chk_rem
+  #|    %rem =l sub %len, %off64
+  #|    %is4 =w ceqw %eb, 4
+  #|    jnz %is4, @div4, @div1
+  #|@div4
+  #|    %max4 =l shr %rem, 2
+  #|    jmp @cmp_n
+  #|@div1
+  #|    %max1 =l copy %rem
+  #|    jmp @cmp_n
+  #|@cmp_n
+  #|    %max_n =l phi @div4 %max4, @div1 %max1
+  #|    %n_hi =w csgtl %n64, %max_n
+  #|    jnz %n_hi, @oob_rng, @ok
+  #|@oob_rng
+  #|    %eb64 =l extuw %eb
+  #|    %n_bytes =l mul %n64, %eb64
+  #|    %bad =l add %off64, %n_bytes
+  #|    call $pion_panic_oob(l %bad, l %len)
+  #|    hlt
+  #|@ok
+  #|    %dp_p =l add %obj, 24
+  #|    %dp =l loadl %dp_p
+  #|    %res =l add %dp, %off64
+  #|    ret %res
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_fill_rgba8_ssa() -> String {
+  #|function $pion_simd_fill_rgba8(l %dst, w %d_off, w %n, w %rgba) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @loop_init
+  #|@loop_init
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %end =l add %pd, %bytes
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %cont =w cultl %p, %end
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    storew %rgba, %p
+  #|    %p_next =l add %p, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_over_solid_rgba8_ssa() -> String {
+  #|function $pion_simd_over_solid_rgba8(l %dst, w %d_off, w %n, w %rgba) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @loop_init
+  #|@loop_init
+  #|    %sr =w and %rgba, 255
+  #|    %sg0 =w shr %rgba, 8
+  #|    %sg =w and %sg0, 255
+  #|    %sb0 =w shr %rgba, 16
+  #|    %sb =w and %sb0, 255
+  #|    %sa0 =w shr %rgba, 24
+  #|    %sa =w and %sa0, 255
+  #|    %inv_a =w sub 255, %sa
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %end =l add %pd, %bytes
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %cont =w cultl %p, %end
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    %dr =w loadub %p
+  #|    %p1 =l add %p, 1
+  #|    %dg =w loadub %p1
+  #|    %p2 =l add %p, 2
+  #|    %db =w loadub %p2
+  #|    %p3 =l add %p, 3
+  #|    %da =w loadub %p3
+  #|    %mr =w mul %dr, %inv_a
+  #|    %mr1 =w add %mr, 255
+  #|    %mr2 =w shr %mr1, 8
+  #|    %or =w add %sr, %mr2
+  #|    storeb %or, %p
+  #|    %mg =w mul %dg, %inv_a
+  #|    %mg1 =w add %mg, 255
+  #|    %mg2 =w shr %mg1, 8
+  #|    %og =w add %sg, %mg2
+  #|    storeb %og, %p1
+  #|    %mb =w mul %db, %inv_a
+  #|    %mb1 =w add %mb, 255
+  #|    %mb2 =w shr %mb1, 8
+  #|    %ob =w add %sb, %mb2
+  #|    storeb %ob, %p2
+  #|    %ma =w mul %da, %inv_a
+  #|    %ma1 =w add %ma, 255
+  #|    %ma2 =w shr %ma1, 8
+  #|    %oa =w add %sa, %ma2
+  #|    storeb %oa, %p3
+  #|    %p_next =l add %p, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_over_rgba8_ssa() -> String {
+  #|function $pion_simd_over_rgba8(l %dst, w %d_off, l %src, w %s_off, w %n) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %ps =l call $__pion_rgba8_slice(l %src, w %s_off, w %n, w 4)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @chk_ov
+  #|@chk_ov
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %same =w ceql %pd, %ps
+  #|    jnz %same, @loop_init, @chk_ov2
+  #|@chk_ov2
+  #|    %d1 =l sub %ps, %pd
+  #|    %ov1 =w cultl %d1, %bytes
+  #|    jnz %ov1, @oob_ov, @chk_ov3
+  #|@chk_ov3
+  #|    %d2 =l sub %pd, %ps
+  #|    %ov2 =w cultl %d2, %bytes
+  #|    jnz %ov2, @oob_ov, @loop_init
+  #|@oob_ov
+  #|    %do64 =l extsw %d_off
+  #|    call $pion_panic_oob(l %do64, l %n64)
+  #|    hlt
+  #|@loop_init
+  #|    %end =l add %pd, %bytes
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %q =l phi @loop_init %ps, @body %q_next
+  #|    %cont =w cultl %p, %end
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    %sr =w loadub %q
+  #|    %q1 =l add %q, 1
+  #|    %sg =w loadub %q1
+  #|    %q2 =l add %q, 2
+  #|    %sb =w loadub %q2
+  #|    %q3 =l add %q, 3
+  #|    %sa =w loadub %q3
+  #|    %dr =w loadub %p
+  #|    %p1 =l add %p, 1
+  #|    %dg =w loadub %p1
+  #|    %p2 =l add %p, 2
+  #|    %db =w loadub %p2
+  #|    %p3 =l add %p, 3
+  #|    %da =w loadub %p3
+  #|    %inv_a =w sub 255, %sa
+  #|    %mr =w mul %dr, %inv_a
+  #|    %mr1 =w add %mr, 255
+  #|    %mr2 =w shr %mr1, 8
+  #|    %or =w add %sr, %mr2
+  #|    storeb %or, %p
+  #|    %mg =w mul %dg, %inv_a
+  #|    %mg1 =w add %mg, 255
+  #|    %mg2 =w shr %mg1, 8
+  #|    %og =w add %sg, %mg2
+  #|    storeb %og, %p1
+  #|    %mb =w mul %db, %inv_a
+  #|    %mb1 =w add %mb, 255
+  #|    %mb2 =w shr %mb1, 8
+  #|    %ob =w add %sb, %mb2
+  #|    storeb %ob, %p2
+  #|    %ma =w mul %da, %inv_a
+  #|    %ma1 =w add %ma, 255
+  #|    %ma2 =w shr %ma1, 8
+  #|    %oa =w add %sa, %ma2
+  #|    storeb %oa, %p3
+  #|    %p_next =l add %p, 4
+  #|    %q_next =l add %q, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_over_solid_mask_rgba8_ssa() -> String {
+  #|function $pion_simd_over_solid_mask_rgba8(l %dst, w %d_off, l %mask, w %m_off, w %n, w %rgba) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %pm =l call $__pion_rgba8_slice(l %mask, w %m_off, w %n, w 1)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @chk_ov
+  #|@chk_ov
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %dend =l add %pd, %bytes
+  #|    %mend =l add %pm, %n64
+  #|    %c1 =w cultl %pm, %dend
+  #|    jnz %c1, @chk_ov2, @loop_init
+  #|@chk_ov2
+  #|    %c2 =w cultl %pd, %mend
+  #|    jnz %c2, @oob_ov, @loop_init
+  #|@oob_ov
+  #|    %do64 =l extsw %d_off
+  #|    call $pion_panic_oob(l %do64, l %n64)
+  #|    hlt
+  #|@loop_init
+  #|    %sr =w and %rgba, 255
+  #|    %sg0 =w shr %rgba, 8
+  #|    %sg =w and %sg0, 255
+  #|    %sb0 =w shr %rgba, 16
+  #|    %sb =w and %sb0, 255
+  #|    %sa0 =w shr %rgba, 24
+  #|    %sa =w and %sa0, 255
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %m =l phi @loop_init %pm, @body %m_next
+  #|    %cont =w cultl %p, %dend
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    %mv =w loadub %m
+  #|    %dr =w loadub %p
+  #|    %p1 =l add %p, 1
+  #|    %dg =w loadub %p1
+  #|    %p2 =l add %p, 2
+  #|    %db =w loadub %p2
+  #|    %p3 =l add %p, 3
+  #|    %da =w loadub %p3
+  #|    %am0 =w mul %sa, %mv
+  #|    %am1 =w add %am0, 255
+  #|    %am =w shr %am1, 8
+  #|    %k =w sub 255, %am
+  #|    %dk_r =w mul %dr, %k
+  #|    %sm_r =w mul %sr, %mv
+  #|    %v_r0 =w add %dk_r, %sm_r
+  #|    %v_r1 =w and %v_r0, 65535
+  #|    %v_r2 =w add %v_r1, 255
+  #|    %v_r3 =w and %v_r2, 65535
+  #|    %or =w shr %v_r3, 8
+  #|    storeb %or, %p
+  #|    %dk_g =w mul %dg, %k
+  #|    %sm_g =w mul %sg, %mv
+  #|    %v_g0 =w add %dk_g, %sm_g
+  #|    %v_g1 =w and %v_g0, 65535
+  #|    %v_g2 =w add %v_g1, 255
+  #|    %v_g3 =w and %v_g2, 65535
+  #|    %og =w shr %v_g3, 8
+  #|    storeb %og, %p1
+  #|    %dk_b =w mul %db, %k
+  #|    %sm_b =w mul %sb, %mv
+  #|    %v_b0 =w add %dk_b, %sm_b
+  #|    %v_b1 =w and %v_b0, 65535
+  #|    %v_b2 =w add %v_b1, 255
+  #|    %v_b3 =w and %v_b2, 65535
+  #|    %ob =w shr %v_b3, 8
+  #|    storeb %ob, %p2
+  #|    %dk_a =w mul %da, %k
+  #|    %sm_a =w mul %sa, %mv
+  #|    %v_a0 =w add %dk_a, %sm_a
+  #|    %v_a1 =w and %v_a0, 65535
+  #|    %v_a2 =w add %v_a1, 255
+  #|    %v_a3 =w and %v_a2, 65535
+  #|    %oa =w shr %v_a3, 8
+  #|    storeb %oa, %p3
+  #|    %p_next =l add %p, 4
+  #|    %m_next =l add %m, 1
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_over_mask_rgba8_ssa() -> String {
+  #|function $pion_simd_over_mask_rgba8(l %dst, w %d_off, l %src, w %s_off, l %mask, w %m_off, w %n) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %ps =l call $__pion_rgba8_slice(l %src, w %s_off, w %n, w 4)
+  #|    %pm =l call $__pion_rgba8_slice(l %mask, w %m_off, w %n, w 1)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @chk_ov_sd
+  #|@chk_ov_sd
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %same =w ceql %pd, %ps
+  #|    jnz %same, @chk_ov_md, @chk_ov_sd2
+  #|@chk_ov_sd2
+  #|    %d1 =l sub %ps, %pd
+  #|    %ov1 =w cultl %d1, %bytes
+  #|    jnz %ov1, @oob_ov, @chk_ov_sd3
+  #|@chk_ov_sd3
+  #|    %d2 =l sub %pd, %ps
+  #|    %ov2 =w cultl %d2, %bytes
+  #|    jnz %ov2, @oob_ov, @chk_ov_md
+  #|@chk_ov_md
+  #|    %dend =l add %pd, %bytes
+  #|    %mend =l add %pm, %n64
+  #|    %c1 =w cultl %pm, %dend
+  #|    jnz %c1, @chk_ov_md2, @loop_init
+  #|@chk_ov_md2
+  #|    %c2 =w cultl %pd, %mend
+  #|    jnz %c2, @oob_ov, @loop_init
+  #|@oob_ov
+  #|    %do64 =l extsw %d_off
+  #|    call $pion_panic_oob(l %do64, l %n64)
+  #|    hlt
+  #|@loop_init
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %q =l phi @loop_init %ps, @body %q_next
+  #|    %m =l phi @loop_init %pm, @body %m_next
+  #|    %cont =w cultl %p, %dend
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    %mv =w loadub %m
+  #|    %sr =w loadub %q
+  #|    %q1 =l add %q, 1
+  #|    %sg =w loadub %q1
+  #|    %q2 =l add %q, 2
+  #|    %sb =w loadub %q2
+  #|    %q3 =l add %q, 3
+  #|    %sa =w loadub %q3
+  #|    %dr =w loadub %p
+  #|    %p1 =l add %p, 1
+  #|    %dg =w loadub %p1
+  #|    %p2 =l add %p, 2
+  #|    %db =w loadub %p2
+  #|    %p3 =l add %p, 3
+  #|    %da =w loadub %p3
+  #|    %am0 =w mul %sa, %mv
+  #|    %am1 =w add %am0, 255
+  #|    %am =w shr %am1, 8
+  #|    %k =w sub 255, %am
+  #|    %dk_r =w mul %dr, %k
+  #|    %sm_r =w mul %sr, %mv
+  #|    %v_r0 =w add %dk_r, %sm_r
+  #|    %v_r1 =w and %v_r0, 65535
+  #|    %v_r2 =w add %v_r1, 255
+  #|    %v_r3 =w and %v_r2, 65535
+  #|    %or =w shr %v_r3, 8
+  #|    storeb %or, %p
+  #|    %dk_g =w mul %dg, %k
+  #|    %sm_g =w mul %sg, %mv
+  #|    %v_g0 =w add %dk_g, %sm_g
+  #|    %v_g1 =w and %v_g0, 65535
+  #|    %v_g2 =w add %v_g1, 255
+  #|    %v_g3 =w and %v_g2, 65535
+  #|    %og =w shr %v_g3, 8
+  #|    storeb %og, %p1
+  #|    %dk_b =w mul %db, %k
+  #|    %sm_b =w mul %sb, %mv
+  #|    %v_b0 =w add %dk_b, %sm_b
+  #|    %v_b1 =w and %v_b0, 65535
+  #|    %v_b2 =w add %v_b1, 255
+  #|    %v_b3 =w and %v_b2, 65535
+  #|    %ob =w shr %v_b3, 8
+  #|    storeb %ob, %p2
+  #|    %dk_a =w mul %da, %k
+  #|    %sm_a =w mul %sa, %mv
+  #|    %v_a0 =w add %dk_a, %sm_a
+  #|    %v_a1 =w and %v_a0, 65535
+  #|    %v_a2 =w add %v_a1, 255
+  #|    %v_a3 =w and %v_a2, 65535
+  #|    %oa =w shr %v_a3, 8
+  #|    storeb %oa, %p3
+  #|    %p_next =l add %p, 4
+  #|    %q_next =l add %q, 4
+  #|    %m_next =l add %m, 1
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+// ── Wasm32 `+simd128` Pure-Wasm Bytecode Builders ─────────────────────────
+
+///|
+/// Shared Wasm32 slice validator:
+/// `__pion_rgba8_slice(obj: i64, off: i32, n: i32, eb: i32) -> i32`.
+/// Checks `obj != 0`, `elem_stride == 1`, `n >= 0`, `0 <= off <= len`,
+/// and overflow-free `n <= (len - off) / eb`. Returns `i32` byte address `data + off`.
+fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=obj(i64), 1=off(i32), 2=n(i32), 3=eb(i32)
+  // Locals: 4=p32(i32), 5=len(i64), 6=off64(i64), 7=n64(i64), 8=rem(i64), 9=max_n(i64)
+  b.push(2) // 2 local groups
+  b.push(1)
+  b.push(0x7F)
+  b.push(5)
+  b.push(0x7E)
+
+  // off64 = i64.extend_i32_s(off); n64 = i64.extend_i32_s(n)
+  wsimd_local_get(b, 1)
+  b.push(0xAC) // i64.extend_i32_s
+  wsimd_local_set(b, 6)
+  wsimd_local_get(b, 2)
+  b.push(0xAC) // i64.extend_i32_s
+  wsimd_local_set(b, 7)
+
+  // if obj == 0 { pion_panic_oob(off64, 0); unreachable }
+  wsimd_local_get(b, 0)
+  b.push(0x50) // i64.eqz
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  b.push(0x42)
+  wasm_push_s64(b, 0L)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00) // unreachable
+  b.push(0x0B)
+
+  // p32 = i32.wrap_i64(obj); len = i64.load(p32, 0)
+  wsimd_local_get(b, 0)
+  b.push(0xA7) // i32.wrap_i64
+  wsimd_local_tee(b, 4)
+  b.push(0x29) // i64.load
+  b.push(0x03)
+  b.push(0x00)
+  wsimd_local_set(b, 5)
+
+  // if i32.load(p32, 20) != 1 { pion_panic_oob(-1, len); unreachable }
+  wsimd_local_get(b, 4)
+  b.push(0x28) // i32.load
+  b.push(0x02)
+  wasm_push_u32(b, 20)
+  wsimd_i32_const(b, 1)
+  b.push(0x47) // i32.ne
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x42)
+  wasm_push_s64(b, -1L)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // if n < 0 { pion_panic_oob(n64, len); unreachable }
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 0)
+  b.push(0x48) // i32.lt_s
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // if off < 0 || off64 > len { pion_panic_oob(off64, len); unreachable }
+  wsimd_local_get(b, 1)
+  wsimd_i32_const(b, 0)
+  b.push(0x48) // i32.lt_s
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  b.push(0x55) // i64.gt_s
+  b.push(0x72) // i32.or
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // rem = len - off64
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  b.push(0x7D) // i64.sub
+  wsimd_local_set(b, 8)
+
+  // max_n = if eb == 4 { rem >>u 2 } else { rem }
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 4)
+  b.push(0x46) // i32.eq
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 8)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x88) // i64.shr_u
+  wsimd_local_set(b, 9)
+  b.push(0x05) // else
+  wsimd_local_get(b, 8)
+  wsimd_local_set(b, 9)
+  b.push(0x0B)
+
+  // if n64 > max_n { pion_panic_oob(off64 + n64 * u64(eb), len); unreachable }
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 9)
+  b.push(0x55) // i64.gt_s
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 3)
+  b.push(0xAD) // i64.extend_i32_u
+  b.push(0x7E) // i64.mul
+  b.push(0x7C) // i64.add
+  wsimd_local_get(b, 5)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+
+  // return i32.wrap_i64(i64.load(p32, 24)) + off
+  wsimd_local_get(b, 4)
+  b.push(0x29) // i64.load
+  b.push(0x03)
+  wasm_push_u32(b, 24)
+  b.push(0xA7) // i32.wrap_i64
+  wsimd_local_get(b, 1)
+  b.push(0x6A) // i32.add
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Emit overlap check for `src` vs `dst` on Wasm32:
+/// exact same interval `pd == ps` is allowed; partial overlap calls `panic_oob_idx`.
+/// Uses zero-extended `i64` arithmetic (matching `wsimd_emit_check_mask_dst_overlap`)
+/// so `pd + 4*n` and `ps + 4*n` can never wrap 32-bit.
+fn wsimd_emit_check_src_dst_overlap(
+  b : Array[Int],
+  pd_loc : Int,
+  ps_loc : Int,
+  n_loc : Int,
+  d_off_loc : Int,
+  panic_oob_idx : Int,
+) -> Unit {
+  // if pd != ps {
+  //   if (u64(ps) <u u64(pd) + (u64(n) << 2)) && (u64(pd) <u u64(ps) + (u64(n) << 2)) {
+  //     panic_oob(d_off, n); unreachable
+  //   }
+  // }
+  wsimd_local_get(b, pd_loc)
+  wsimd_local_get(b, ps_loc)
+  b.push(0x47) // i32.ne
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, ps_loc)
+  b.push(0xAD) // i64.extend_i32_u
+  wsimd_local_get(b, pd_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x86) // i64.shl
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
+  wsimd_local_get(b, pd_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, ps_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x86) // i64.shl
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
+  b.push(0x71) // i32.and
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, d_off_loc)
+  b.push(0xAC) // i64.extend_i32_s
+  wsimd_local_get(b, n_loc)
+  b.push(0xAC) // i64.extend_i32_s
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+  b.push(0x0B)
+}
+
+///|
+/// Emit overlap check for `mask` (`[pm, pm + n)`) vs `dst` (`[pd, pd + 4*n)`) on Wasm32:
+/// ANY overlap (including `pm == pd`) calls `panic_oob_idx`.
+/// Uses zero-extended `i64` arithmetic so `pd + 4*n` and `pm + n` can never wrap 32-bit.
+fn wsimd_emit_check_mask_dst_overlap(
+  b : Array[Int],
+  pd_loc : Int,
+  pm_loc : Int,
+  n_loc : Int,
+  d_off_loc : Int,
+  panic_oob_idx : Int,
+) -> Unit {
+  // if (u64(pm) <u u64(pd) + (u64(n) << 2)) && (u64(pd) <u u64(pm) + u64(n))
+  wsimd_local_get(b, pm_loc)
+  b.push(0xAD) // i64.extend_i32_u
+  wsimd_local_get(b, pd_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 2L)
+  b.push(0x86) // i64.shl
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
+  wsimd_local_get(b, pd_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, pm_loc)
+  b.push(0xAD)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAD)
+  b.push(0x7C) // i64.add
+  b.push(0x54) // i64.lt_u
+  b.push(0x71) // i32.and
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, d_off_loc)
+  b.push(0xAC)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAC)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+}
+
+///|
+/// Emit scalar unmasked channel store:
+/// `dst[p + off] = (s + ((d * inv_a + 255) >>u 8)) & 255` (store8 truncates mod 256).
+fn wsimd_emit_scalar_over_ch(
+  b : Array[Int],
+  p_loc : Int,
+  off : Int,
+  s_loc : Int,
+  d_loc : Int,
+  inv_a_loc : Int,
+) -> Unit {
+  wsimd_local_get(b, p_loc)
+  wsimd_local_get(b, s_loc)
+  wsimd_local_get(b, d_loc)
+  wsimd_local_get(b, inv_a_loc)
+  b.push(0x6C) // i32.mul
+  wsimd_i32_const(b, 255)
+  b.push(0x6A) // i32.add
+  wsimd_i32_const(b, 8)
+  b.push(0x76) // i32.shr_u
+  b.push(0x6A) // i32.add
+  b.push(0x3A) // i32.store8
+  b.push(0x00)
+  wasm_push_u32(b, off)
+}
+
+///|
+/// Emit scalar masked channel store:
+/// `dst[p + off] = D(d * k + s * m) = ((((d * k + s * m) & 65535) + 255) & 65535) >>u 8`.
+fn wsimd_emit_scalar_over_mask_ch(
+  b : Array[Int],
+  p_loc : Int,
+  off : Int,
+  s_loc : Int,
+  d_loc : Int,
+  k_loc : Int,
+  m_loc : Int,
+) -> Unit {
+  wsimd_local_get(b, p_loc)
+  wsimd_local_get(b, d_loc)
+  wsimd_local_get(b, k_loc)
+  b.push(0x6C) // i32.mul
+  wsimd_local_get(b, s_loc)
+  wsimd_local_get(b, m_loc)
+  b.push(0x6C) // i32.mul
+  b.push(0x6A) // i32.add
+  wsimd_i32_const(b, 65535)
+  b.push(0x71) // i32.and
+  wsimd_i32_const(b, 255)
+  b.push(0x6A) // i32.add
+  wsimd_i32_const(b, 65535)
+  b.push(0x71) // i32.and
+  wsimd_i32_const(b, 8)
+  b.push(0x76) // i32.shr_u
+  b.push(0x3A) // i32.store8
+  b.push(0x00)
+  wasm_push_u32(b, off)
+}
+
+///|
+/// Kernel 1: `pion_simd_fill_rgba8(dst: i64, d_off: i32, n: i32, rgba: i32) -> ()`.
+fn wasm_build_simd_fill_rgba8_body(slice_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst(i64), 1=d_off(i32), 2=n(i32), 3=rgba(i32)
+  // Locals: 4=pd(i32), 5=i(i32), 6=vec_end(i32), 7=vrgba(v128)
+  b.push(2)
+  b.push(3)
+  b.push(0x7F)
+  b.push(1)
+  b.push(WASM_VALTYPE_V128)
+
+  // pd = __pion_rgba8_slice(dst, d_off, n, 4)
+  wsimd_local_get(b, 0)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 4)
+
+  // if n == 0 { return }
+  wsimd_local_get(b, 2)
+  b.push(0x45) // i32.eqz
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F) // return
+  b.push(0x0B)
+
+  // vrgba = i32x4.splat(rgba)
+  wsimd_local_get(b, 3)
+  wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT)
+  wsimd_local_set(b, 7)
+
+  // i = 0; vec_end = n & ~3
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 5)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, -4)
+  b.push(0x71) // i32.and
+  wsimd_local_set(b, 6)
+
+  // Vector loop: 4 pixels (16B) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x0D)
+  b.push(1)
+  // v128.store align=0 (pd + (i << 2), vrgba)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 2)
+  b.push(0x74) // i32.shl
+  b.push(0x6A) // i32.add
+  wsimd_local_get(b, 7)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  // i += 4
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 5)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Scalar tail: 1 pixel (4B) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 2)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x0D)
+  b.push(1)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_get(b, 3)
+  b.push(0x36) // i32.store align=0 off=0
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, 5)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Kernel 2: `pion_simd_over_solid_rgba8(dst: i64, d_off: i32, n: i32, rgba: i32) -> ()`.
+fn wasm_build_simd_over_solid_rgba8_body(slice_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst(i64), 1=d_off(i32), 2=n(i32), 3=rgba(i32)
+  // i32 locals (4..16): 4=pd, 5=i, 6=vec_end, 7=p, 8=sr, 9=sg, 10=sb, 11=sa, 12=inv_a,
+  //                     13=dr, 14=dg, 15=db, 16=da
+  // v128 locals (17..20): 17=vsrc16, 18=vinv_a8, 19=v255_16, 20=vd
+  b.push(2)
+  b.push(13)
+  b.push(0x7F)
+  b.push(4)
+  b.push(WASM_VALTYPE_V128)
+
+  // pd = __pion_rgba8_slice(dst, d_off, n, 4)
+  wsimd_local_get(b, 0)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 4)
+
+  // if n == 0 { return }
+  wsimd_local_get(b, 2)
+  b.push(0x45)
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F)
+  b.push(0x0B)
+
+  // Unpack solid channels: sr, sg, sb, sa, inv_a = 255 - sa
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 8)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 8)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 9)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 16)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 10)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 24)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_tee(b, 11)
+  // inv_a = 255 - sa
+  wsimd_i32_const(b, 255)
+  wsimd_local_get(b, 11)
+  b.push(0x6B)
+  wsimd_local_set(b, 12)
+  b.push(0x1A) // drop sa from local.tee
+
+  // vsrc16 = i16x8.extend_low_i8x16_u(i32x4.splat(rgba))
+  wsimd_local_get(b, 3)
+  wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_LOW_I8X16_U)
+  wsimd_local_set(b, 17)
+  // vinv_a8 = i8x16.splat(inv_a)
+  wsimd_local_get(b, 12)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 18)
+  // v255_16 = i16x8.splat(255)
+  wsimd_i32_const(b, 255)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SPLAT)
+  wsimd_local_set(b, 19)
+
+  // i = 0; vec_end = n & ~3
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 5)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, -4)
+  b.push(0x71)
+  wsimd_local_set(b, 6)
+
+  // Vector loop: 4 pixels (16B) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  // p = pd + (i << 2); vd = v128.load(p)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_tee(b, 7)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 20)
+  // store address p
+  wsimd_local_get(b, 7)
+  // out_lo = (vsrc16 + ((extmul_low_u(vd, vinv_a8) + v255) >>u 8)) & v255
+  wsimd_local_get(b, 17)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 18)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wsimd_local_get(b, 19)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 19)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  // out_hi = (vsrc16 + ((extmul_high_u(vd, vinv_a8) + v255) >>u 8)) & v255
+  wsimd_local_get(b, 17)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 18)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wsimd_local_get(b, 19)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 19)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  // narrow & store
+  wasm_simd_op(b, WASM_SIMD_I8X16_NARROW_I16X8_U)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  // i += 4
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 5)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Scalar tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 2)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 7)
+  // Load dr, dg, db, da
+  wsimd_local_get(b, 7)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 13)
+  wsimd_local_get(b, 7)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 14)
+  wsimd_local_get(b, 7)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 15)
+  wsimd_local_get(b, 7)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 16)
+  // Store 4 channels
+  wsimd_emit_scalar_over_ch(b, 7, 0, 8, 13, 12)
+  wsimd_emit_scalar_over_ch(b, 7, 1, 9, 14, 12)
+  wsimd_emit_scalar_over_ch(b, 7, 2, 10, 15, 12)
+  wsimd_emit_scalar_over_ch(b, 7, 3, 11, 16, 12)
+  // i += 1
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, 5)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Kernel 3: `pion_simd_over_rgba8(dst: i64, d_off: i32, src: i64, s_off: i32, n: i32) -> ()`.
+fn wasm_build_simd_over_rgba8_body(
+  slice_idx : Int,
+  panic_oob_idx : Int,
+) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst(i64), 1=d_off(i32), 2=src(i64), 3=s_off(i32), 4=n(i32)
+  // i32 locals (5..19): 5=pd, 6=ps, 7=i, 8=vec_end, 9=p, 10=q,
+  //                     11=sr, 12=sg, 13=sb, 14=sa, 15=inv_a, 16=dr, 17=dg, 18=db, 19=da
+  // v128 locals (20..24): 20=v255_8, 21=v255_16, 22=vs, 23=vd, 24=vinv_a8
+  b.push(2)
+  b.push(15)
+  b.push(0x7F)
+  b.push(5)
+  b.push(WASM_VALTYPE_V128)
+
+  // Validate dst and src before any write
+  wsimd_local_get(b, 0)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 5)
+
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 6)
+
+  // if n == 0 { return }
+  wsimd_local_get(b, 4)
+  b.push(0x45)
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F)
+  b.push(0x0B)
+
+  // Overlap check: src vs dst (identical interval allowed, partial overlap panics)
+  wsimd_emit_check_src_dst_overlap(b, 5, 6, 4, 1, panic_oob_idx)
+
+  // v255_8 = i8x16.splat(255); v255_16 = i16x8.splat(255)
+  wsimd_i32_const(b, 255)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 20)
+  wsimd_i32_const(b, 255)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SPLAT)
+  wsimd_local_set(b, 21)
+
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 7)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, -4)
+  b.push(0x71)
+  wsimd_local_set(b, 8)
+
+  let alpha_lanes = [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15]
+
+  // Vector loop: 4 pixels (16B) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 8)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  // p = pd + (i << 2); q = ps + (i << 2)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 9)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 10)
+  // vs = v128.load(q); vd = v128.load(p)
+  wsimd_local_get(b, 10)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 22)
+  wsimd_local_get(b, 9)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 23)
+  // vinv_a8 = i8x16.sub(v255_8, shuffle(vs, vs, alpha_lanes))
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 22)
+  wsimd_local_get(b, 22)
+  wasm_simd_shuffle(b, alpha_lanes)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SUB)
+  wsimd_local_set(b, 24)
+  // store address p
+  wsimd_local_get(b, 9)
+  // out_lo = (extend_low_u(vs) + ((extmul_low_u(vd, vinv_a8) + v255_16) >>u 8)) & v255_16
+  wsimd_local_get(b, 22)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_LOW_I8X16_U)
+  wsimd_local_get(b, 23)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wsimd_local_get(b, 21)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 21)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  // out_hi
+  wsimd_local_get(b, 22)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_HIGH_I8X16_U)
+  wsimd_local_get(b, 23)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wsimd_local_get(b, 21)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 21)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  wasm_simd_op(b, WASM_SIMD_I8X16_NARROW_I16X8_U)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  // i += 4
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 7)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Scalar tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 4)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 9)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 10)
+  // Load sr, sg, sb, sa BEFORE any store (handles in-place src == dst)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 11)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 12)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 13)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 14)
+  // inv_a = 255 - sa
+  wsimd_i32_const(b, 255)
+  wsimd_local_get(b, 14)
+  b.push(0x6B)
+  wsimd_local_set(b, 15)
+  // Load dr, dg, db, da
+  wsimd_local_get(b, 9)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 16)
+  wsimd_local_get(b, 9)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 17)
+  wsimd_local_get(b, 9)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 18)
+  wsimd_local_get(b, 9)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 19)
+  // Store 4 channels
+  wsimd_emit_scalar_over_ch(b, 9, 0, 11, 16, 15)
+  wsimd_emit_scalar_over_ch(b, 9, 1, 12, 17, 15)
+  wsimd_emit_scalar_over_ch(b, 9, 2, 13, 18, 15)
+  wsimd_emit_scalar_over_ch(b, 9, 3, 14, 19, 15)
+  // i += 1
+  wsimd_local_get(b, 7)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, 7)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Kernel 4: `pion_simd_over_solid_mask_rgba8(dst: i64, d_off: i32, mask: i64, m_off: i32, n: i32, rgba: i32) -> ()`.
+fn wasm_build_simd_over_solid_mask_rgba8_body(
+  slice_idx : Int,
+  panic_oob_idx : Int,
+) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst(i64), 1=d_off(i32), 2=mask(i64), 3=m_off(i32), 4=n(i32), 5=rgba(i32)
+  // i32 locals (6..20): 6=pd, 7=pm, 8=i, 9=vec_end, 10=p, 11=sr, 12=sg, 13=sb, 14=sa,
+  //                     15=mv, 16=k, 17=dr, 18=dg, 19=db, 20=da
+  // v128 locals (21..26): 21=vsrc8, 22=vsa8, 23=v255_16, 24=vd, 25=vm8, 26=vk
+  b.push(2)
+  b.push(15)
+  b.push(0x7F)
+  b.push(6)
+  b.push(WASM_VALTYPE_V128)
+
+  // Validate dst and mask before any write
+  wsimd_local_get(b, 0)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 6)
+
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, 1)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 7)
+
+  // if n == 0 { return }
+  wsimd_local_get(b, 4)
+  b.push(0x45)
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F)
+  b.push(0x0B)
+
+  // Overlap check: mask vs dst (ANY overlap panics)
+  wsimd_emit_check_mask_dst_overlap(b, 6, 7, 4, 1, panic_oob_idx)
+
+  // Unpack solid channels: sr, sg, sb, sa
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 11)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 8)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 12)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 16)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 13)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 24)
+  b.push(0x76)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_set(b, 14)
+
+  // vsrc8 = i32x4.splat(rgba); vsa8 = i8x16.splat(sa); v255_16 = i16x8.splat(255)
+  wsimd_local_get(b, 5)
+  wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT)
+  wsimd_local_set(b, 21)
+  wsimd_local_get(b, 14)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 22)
+  wsimd_i32_const(b, 255)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SPLAT)
+  wsimd_local_set(b, 23)
+
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 8)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, -4)
+  b.push(0x71)
+  wsimd_local_set(b, 9)
+
+  let mask_lanes = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+
+  // Vector loop: 4 pixels (16B dst, 4B mask) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 9)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  // p = pd + (i << 2); vd = v128.load(p)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 8)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_tee(b, 10)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 24)
+  // vm8 = shuffle(load32_zero(pm + i), zero, mask_lanes)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 8)
+  b.push(0x6A)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD32_ZERO, 0, 0)
+  wsimd_local_tee(b, 25)
+  wsimd_local_get(b, 25)
+  wasm_simd_shuffle(b, mask_lanes)
+  wsimd_local_set(b, 25)
+
+  // store address p
+  wsimd_local_get(b, 10)
+  // k_lo = v255_16 - D(extmul_low_u(vsa8, vm8))
+  wsimd_local_get(b, 23)
+  wsimd_local_get(b, 22)
+  wsimd_local_get(b, 25)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wsimd_local_get(b, 23)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SUB)
+  wsimd_local_set(b, 26)
+  // out_lo = D(i16x8.mul(extend_low_u(vd), k_lo) + extmul_low_u(vsrc8, vm8))
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_LOW_I8X16_U)
+  wsimd_local_get(b, 26)
+  wasm_simd_op(b, WASM_SIMD_I16X8_MUL)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 25)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 23)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+
+  // k_hi = v255_16 - D(extmul_high_u(vsa8, vm8))
+  wsimd_local_get(b, 23)
+  wsimd_local_get(b, 22)
+  wsimd_local_get(b, 25)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wsimd_local_get(b, 23)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SUB)
+  wsimd_local_set(b, 26)
+  // out_hi = D(i16x8.mul(extend_high_u(vd), k_hi) + extmul_high_u(vsrc8, vm8))
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_HIGH_I8X16_U)
+  wsimd_local_get(b, 26)
+  wasm_simd_op(b, WASM_SIMD_I16X8_MUL)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 25)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 23)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+
+  wasm_simd_op(b, WASM_SIMD_I8X16_NARROW_I16X8_U)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  // i += 4
+  wsimd_local_get(b, 8)
+  wsimd_i32_const(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 8)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Scalar tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 4)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  // p = pd + (i << 2); mv = load8_u(pm + i)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 8)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 10)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 8)
+  b.push(0x6A)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 15)
+  // k = 255 - ((sa * mv + 255) >>u 8)
+  wsimd_i32_const(b, 255)
+  wsimd_local_get(b, 14)
+  wsimd_local_get(b, 15)
+  b.push(0x6C)
+  wsimd_i32_const(b, 255)
+  b.push(0x6A)
+  wsimd_i32_const(b, 8)
+  b.push(0x76)
+  b.push(0x6B)
+  wsimd_local_set(b, 16)
+  // Load dr, dg, db, da
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 17)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 18)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 19)
+  wsimd_local_get(b, 10)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 20)
+  // Store 4 channels
+  wsimd_emit_scalar_over_mask_ch(b, 10, 0, 11, 17, 16, 15)
+  wsimd_emit_scalar_over_mask_ch(b, 10, 1, 12, 18, 16, 15)
+  wsimd_emit_scalar_over_mask_ch(b, 10, 2, 13, 19, 16, 15)
+  wsimd_emit_scalar_over_mask_ch(b, 10, 3, 14, 20, 16, 15)
+  // i += 1
+  wsimd_local_get(b, 8)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, 8)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Kernel 5: `pion_simd_over_mask_rgba8(dst: i64, d_off: i32, src: i64, s_off: i32, mask: i64, m_off: i32, n: i32) -> ()`.
+fn wasm_build_simd_over_mask_rgba8_body(
+  slice_idx : Int,
+  panic_oob_idx : Int,
+) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst(i64), 1=d_off(i32), 2=src(i64), 3=s_off(i32), 4=mask(i64), 5=m_off(i32), 6=n(i32)
+  // i32 locals (7..23): 7=pd, 8=ps, 9=pm, 10=i, 11=vec_end, 12=p, 13=q,
+  //                     14=sr, 15=sg, 16=sb, 17=sa, 18=mv, 19=k, 20=dr, 21=dg, 22=db, 23=da
+  // v128 locals (24..29): 24=v255_16, 25=vs, 26=vd, 27=vm8, 28=vsa8, 29=vk
+  b.push(2)
+  b.push(17)
+  b.push(0x7F)
+  b.push(6)
+  b.push(WASM_VALTYPE_V128)
+
+  // Validate dst, src, mask before any write
+  wsimd_local_get(b, 0)
+  wsimd_local_get(b, 1)
+  wsimd_local_get(b, 6)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 7)
+
+  wsimd_local_get(b, 2)
+  wsimd_local_get(b, 3)
+  wsimd_local_get(b, 6)
+  wsimd_i32_const(b, 4)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 8)
+
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  wsimd_i32_const(b, 1)
+  wsimd_call(b, slice_idx)
+  wsimd_local_set(b, 9)
+
+  // if n == 0 { return }
+  wsimd_local_get(b, 6)
+  b.push(0x45)
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F)
+  b.push(0x0B)
+
+  // Overlap checks: src vs dst (identical allowed, partial panics) AND mask vs dst (ANY overlap panics)
+  wsimd_emit_check_src_dst_overlap(b, 7, 8, 6, 1, panic_oob_idx)
+  wsimd_emit_check_mask_dst_overlap(b, 7, 9, 6, 1, panic_oob_idx)
+
+  // v255_16 = i16x8.splat(255)
+  wsimd_i32_const(b, 255)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SPLAT)
+  wsimd_local_set(b, 24)
+
+  wsimd_i32_const(b, 0)
+  wsimd_local_set(b, 10)
+  wsimd_local_get(b, 6)
+  wsimd_i32_const(b, -4)
+  b.push(0x71)
+  wsimd_local_set(b, 11)
+
+  let alpha_lanes = [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15]
+  let mask_lanes = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+
+  // Vector loop: 4 pixels (16B dst/src, 4B mask) per iteration
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 10)
+  wsimd_local_get(b, 11)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  // p = pd + (i << 2); q = ps + (i << 2)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 12)
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 13)
+  // vs = v128.load(q); vd = v128.load(p)
+  wsimd_local_get(b, 13)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 25)
+  wsimd_local_get(b, 12)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_set(b, 26)
+  // vm8 = shuffle(load32_zero(pm + i), same, mask_lanes)
+  wsimd_local_get(b, 9)
+  wsimd_local_get(b, 10)
+  b.push(0x6A)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD32_ZERO, 0, 0)
+  wsimd_local_tee(b, 27)
+  wsimd_local_get(b, 27)
+  wasm_simd_shuffle(b, mask_lanes)
+  wsimd_local_set(b, 27)
+  // vsa8 = shuffle(vs, vs, alpha_lanes)
+  wsimd_local_get(b, 25)
+  wsimd_local_get(b, 25)
+  wasm_simd_shuffle(b, alpha_lanes)
+  wsimd_local_set(b, 28)
+
+  // store address p
+  wsimd_local_get(b, 12)
+  // k_lo = v255_16 - D(extmul_low_u(vsa8, vm8))
+  wsimd_local_get(b, 24)
+  wsimd_local_get(b, 28)
+  wsimd_local_get(b, 27)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SUB)
+  wsimd_local_set(b, 29)
+  // out_lo = D(i16x8.mul(extend_low_u(vd), k_lo) + extmul_low_u(vs, vm8))
+  wsimd_local_get(b, 26)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_LOW_I8X16_U)
+  wsimd_local_get(b, 29)
+  wasm_simd_op(b, WASM_SIMD_I16X8_MUL)
+  wsimd_local_get(b, 25)
+  wsimd_local_get(b, 27)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_LOW_I8X16_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+
+  // k_hi = v255_16 - D(extmul_high_u(vsa8, vm8))
+  wsimd_local_get(b, 24)
+  wsimd_local_get(b, 28)
+  wsimd_local_get(b, 27)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SUB)
+  wsimd_local_set(b, 29)
+  // out_hi = D(i16x8.mul(extend_high_u(vd), k_hi) + extmul_high_u(vs, vm8))
+  wsimd_local_get(b, 26)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTEND_HIGH_I8X16_U)
+  wsimd_local_get(b, 29)
+  wasm_simd_op(b, WASM_SIMD_I16X8_MUL)
+  wsimd_local_get(b, 25)
+  wsimd_local_get(b, 27)
+  wasm_simd_op(b, WASM_SIMD_I16X8_EXTMUL_HIGH_I8X16_U)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_local_get(b, 24)
+  wasm_simd_op(b, WASM_SIMD_I16X8_ADD)
+  wsimd_i32_const(b, 8)
+  wasm_simd_op(b, WASM_SIMD_I16X8_SHR_U)
+
+  wasm_simd_op(b, WASM_SIMD_I8X16_NARROW_I16X8_U)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 0, 0)
+  // i += 4
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 4)
+  b.push(0x6A)
+  wsimd_local_set(b, 10)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  // Scalar tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 10)
+  wsimd_local_get(b, 6)
+  b.push(0x4E)
+  b.push(0x0D)
+  b.push(1)
+  wsimd_local_get(b, 7)
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 12)
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  b.push(0x6A)
+  wsimd_local_set(b, 13)
+  wsimd_local_get(b, 9)
+  wsimd_local_get(b, 10)
+  b.push(0x6A)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 18)
+  // Load sr, sg, sb, sa BEFORE any store (handles in-place src == dst)
+  wsimd_local_get(b, 13)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 14)
+  wsimd_local_get(b, 13)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 15)
+  wsimd_local_get(b, 13)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 16)
+  wsimd_local_get(b, 13)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 17)
+  // k = 255 - ((sa * mv + 255) >>u 8)
+  wsimd_i32_const(b, 255)
+  wsimd_local_get(b, 17)
+  wsimd_local_get(b, 18)
+  b.push(0x6C)
+  wsimd_i32_const(b, 255)
+  b.push(0x6A)
+  wsimd_i32_const(b, 8)
+  b.push(0x76)
+  b.push(0x6B)
+  wsimd_local_set(b, 19)
+  // Load dr, dg, db, da
+  wsimd_local_get(b, 12)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x00)
+  wsimd_local_set(b, 20)
+  wsimd_local_get(b, 12)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x01)
+  wsimd_local_set(b, 21)
+  wsimd_local_get(b, 12)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x02)
+  wsimd_local_set(b, 22)
+  wsimd_local_get(b, 12)
+  b.push(0x2D)
+  b.push(0x00)
+  b.push(0x03)
+  wsimd_local_set(b, 23)
+  // Store 4 channels
+  wsimd_emit_scalar_over_mask_ch(b, 12, 0, 14, 20, 19, 18)
+  wsimd_emit_scalar_over_mask_ch(b, 12, 1, 15, 21, 19, 18)
+  wsimd_emit_scalar_over_mask_ch(b, 12, 2, 16, 22, 19, 18)
+  wsimd_emit_scalar_over_mask_ch(b, 12, 3, 17, 23, 19, 18)
+  // i += 1
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 1)
+  b.push(0x6A)
+  wsimd_local_set(b, 10)
+  b.push(0x0C)
+  b.push(0)
+  b.push(0x0B)
+  b.push(0x0B)
+
+  b.push(0x0B)
+  b
+}
