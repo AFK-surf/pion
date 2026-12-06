@@ -362,7 +362,7 @@ fn pir_packed_val_info(g : QbeGen, ty : Ty) -> Option[QbePackedValInfo] {
         }
         qbe_packed_val_info(g, pir_unqual_shallow_local_ty(g, ty))
       } else {
-        qbe_packed_val_info(g, ty)
+        qbe_packed_val_info(g, pir_unqual_local_ty(g, ty))
       }
     TTuple(_) => qbe_packed_val_info(g, pir_unqual_local_ty(g, ty))
     _ => None
@@ -388,7 +388,7 @@ fn pir_flat_pod_struct_info(g : QbeGen, ty : Ty) -> Option[StructInfo] {
         }
         qbe_flat_pod_struct_info(g, pir_unqual_shallow_local_ty(g, ty))
       } else {
-        qbe_flat_pod_struct_info(g, ty)
+        qbe_flat_pod_struct_info(g, pir_unqual_local_ty(g, ty))
       }
     _ => None
   }
@@ -431,9 +431,14 @@ fn pir_needs_rc(g : QbeGen, ty : Ty) -> Bool {
           None => qbe_is_obj_ty(g, ty)
         }
       } else {
-        qbe_is_obj_ty(g, ty)
+        qbe_is_obj_ty(g, pir_unqual_local_ty(g, ty))
       }
-    TEnum(_, _) => qbe_is_obj_ty(g, pir_unqual_shallow_local_ty(g, ty))
+    TEnum(_, targs) =>
+      if targs.length() == 0 {
+        qbe_is_obj_ty(g, pir_unqual_shallow_local_ty(g, ty))
+      } else {
+        qbe_is_obj_ty(g, pir_unqual_local_ty(g, ty))
+      }
     _ => qbe_is_obj_ty(g, pir_unqual_local_ty(g, ty))
   }
 }
@@ -515,18 +520,8 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
         TString => true
         _ => false
       }))
-    TStruct(name, targs) =>
-      if targs.length() != 0 {
-        false
-      } else {
-        pir_struct_exists(g, name)
-      }
-    TEnum(name, targs) =>
-      if targs.length() != 0 {
-        false
-      } else {
-        pir_enum_exists(g, name)
-      }
+    TStruct(name, targs) => pir_struct_ty_ok(g, name, targs, depth)
+    TEnum(name, targs) => pir_enum_ty_ok(g, name, targs, depth)
     TTuple(elems) => {
       if elems.length() == 0 || elems.length() > 8 {
         return false
@@ -852,148 +847,6 @@ fn pir_struct_field_idx(g : QbeGen, sname : String, fname : String) -> Int {
 }
 
 ///|
-struct PirCalleeSpec {
-  sym : String
-  param_tys : Array[Ty]
-  param_is_mut : Array[Bool]
-  ret_ty : Ty
-  is_extern_void : Bool
-  is_sret : Bool
-}
-
-///|
-fn pir_resolve_citem(
-  g : QbeGen,
-  lg : LG,
-  key : String,
-  targs : Array[Ty],
-  dicts : Array[LDict],
-) -> Option[PirCalleeSpec] {
-  if targs.length() != 0 || dicts.length() != 0 {
-    return None
-  }
-  if starts_with_str(key, "fn:") {
-    let rest = slice_str(key, 3, key.length())
-    let qp = split_qual_name(rest)
-    let mut cpkg = qp.prefix
-    let mut item = qp.name
-    if cpkg.length() > 0 && !lg.pkg_idx.contains(cpkg) {
-      // Unnamed single-file package method `Type::method`: `qp.prefix` is the
-      // receiver type, not a package name.
-      if g.tc.pkg_name.length() == 0 {
-        cpkg = ""
-        item = rest
-      } else {
-        return None
-      }
-    }
-    match lg_find_fn(lg, cpkg, item) {
-      Some(fi) => {
-        let fd = fi.decl
-        if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 {
-          return None
-        }
-        if fd.params.length() != fi.param_tys.length() {
-          return None
-        }
-        if cpkg != g.tc.pkg_name && !fd.is_pub && !qbe_pkg_exports_internals(g, cpkg) {
-          return None
-        }
-        let ptys : Array[Ty] = []
-        let pmuts : Array[Bool] = []
-        let mut i = 0
-        while i < fi.param_tys.length() {
-          let pt = l_gq_ty(cpkg, fi.param_tys[i])
-          if !pir_ty_ok(g, pt) {
-            return None
-          }
-          ptys.push(pt)
-          pmuts.push(fd.params[i].is_mut)
-          i = i + 1
-        }
-        let rt = l_gq_ty(cpkg, fi.ret_ty)
-        if !pir_ty_ok(g, rt) {
-          return None
-        }
-        let is_sret = qbe_fn_uses_sret_ret(g, fi)
-        let sym = if fd.receiver_type.length() > 0 {
-          if cpkg == g.tc.pkg_name {
-            qbe_local_method_sym(g, fd.receiver_type, fd.name)
-          } else {
-            qbe_ext_method_sym(cpkg, fd.receiver_type, fd.name)
-          }
-        } else if cpkg == g.tc.pkg_name {
-          qbe_local_fn_sym(g, fd.name)
-        } else {
-          qbe_ext_fn_sym(cpkg, fd.name)
-        }
-        return Some(
-          PirCalleeSpec::{
-            sym: sym,
-            param_tys: ptys,
-            param_is_mut: pmuts,
-            ret_ty: rt,
-            is_extern_void: false,
-            is_sret: is_sret,
-          },
-        )
-      }
-      None => return None
-    }
-  }
-  if starts_with_str(key, "ext:") {
-    let rest = slice_str(key, 4, key.length())
-    let qp = split_qual_name(rest)
-    match lg_tc(lg, qp.prefix) {
-      Some(etc) =>
-        match etc.extern_fns.get(qp.name) {
-          Some(ei) => {
-            if ei.decl.params.length() != ei.param_tys.length() {
-              return None
-            }
-            let ptys : Array[Ty] = []
-            let pmuts : Array[Bool] = []
-            let mut i = 0
-            while i < ei.param_tys.length() {
-              if ei.decl.params[i].is_mut {
-                return None
-              }
-              let pt = l_gq_ty(qp.prefix, ei.param_tys[i])
-              if !pir_ty_ok(g, pt) || pir_needs_rc(g, pt) || qbe_c_abi_ty(pt) != qbe_abi_ty(pt) {
-                return None
-              }
-              ptys.push(pt)
-              pmuts.push(false)
-              i = i + 1
-            }
-            let rt = l_gq_ty(qp.prefix, ei.ret_ty)
-            let is_void = match rt {
-              TUnit => true
-              _ => false
-            }
-            if !pir_ty_ok(g, rt) || pir_needs_rc(g, rt) || (!is_void && qbe_c_abi_ty(rt) != qbe_abi_ty(rt)) {
-              return None
-            }
-            return Some(
-              PirCalleeSpec::{
-                sym: "$" + ei.decl.c_symbol,
-                param_tys: ptys,
-                param_is_mut: pmuts,
-                ret_ty: rt,
-                is_extern_void: is_void,
-                is_sret: false,
-              },
-            )
-          }
-          None => return None
-        }
-      None => return None
-    }
-  }
-  None
-}
-
-///|
 fn pir_const_sym(g : QbeGen, key : String) -> Option[(String, String, String)] {
   if !starts_with_str(key, "const:") {
     return None
@@ -1058,7 +911,7 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
       pir_ty_ok(g, fty) &&
       pir_expr_ok(g, lg, obj) &&
       (match sty {
-        TStruct(sn, targs) => targs.length() == 0 && pir_struct_field_idx(g, sn, fname) >= 0
+        TStruct(sn, _) => pir_struct_field_idx(g, sn, fname) >= 0
         _ => false
       })
     LTupleGet(obj, idx, tty) =>
@@ -1094,11 +947,8 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
         }
       } else {
         match ty {
-          TEnum(_, eargs) => {
-            if eargs.length() != 0 {
-              return false
-            }
-            match pir_lookup_enum_variant(g, ek, vname) {
+          TEnum(_, eargs) =>
+            match pir_lookup_enum_variant_inst(g, ek, eargs, vname) {
               Some((_, _, vi)) => {
                 if vi.field_tys.length() != args.length() {
                   return false
@@ -1114,7 +964,6 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
               }
               None => false
             }
-          }
           _ => false
         }
       }
@@ -1124,11 +973,8 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
         return false
       }
       match ty {
-        TStruct(sn, targs) => {
-          if targs.length() != 0 {
-            return false
-          }
-          match pir_lookup_struct_info(g, sn) {
+        TStruct(sn, targs) =>
+          match pir_lookup_struct_info_inst(g, sn, targs) {
             Some(si) => {
               if si.field_tys.length() != fields.length() {
                 return false
@@ -1144,7 +990,6 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
             }
             None => false
           }
-        }
         _ => false
       }
     }
@@ -1298,11 +1143,8 @@ fn pir_pat_ok(g : QbeGen, pat : LPat, scrut_ty : Ty) -> Bool {
         }
       } else {
         match scrut_ty {
-          TEnum(_, eargs) => {
-            if eargs.length() != 0 {
-              return false
-            }
-            match pir_lookup_enum_variant(g, ek, vname) {
+          TEnum(_, eargs) =>
+            match pir_lookup_enum_variant_inst(g, ek, eargs, vname) {
               Some((_, _, vi)) => {
                 if subs.length() != vi.field_tys.length() {
                   return false
@@ -1318,7 +1160,6 @@ fn pir_pat_ok(g : QbeGen, pat : LPat, scrut_ty : Ty) -> Bool {
               }
               None => false
             }
-          }
           _ => false
         }
       }
@@ -1394,11 +1235,8 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
           return false
         }
         match stys[i] {
-          TStruct(sn, targs) => {
-            if targs.length() != 0 {
-              return false
-            }
-            match pir_lookup_struct_info(g, sn) {
+          TStruct(sn, targs) =>
+            match pir_lookup_struct_info_inst(g, sn, targs) {
               Some(si) => {
                 let fidx = l_field_index(si, path[i])
                 if fidx < 0 || !pir_ty_ok(g, si.field_tys[fidx]) {
@@ -1407,7 +1245,6 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
               }
               None => return false
             }
-          }
           _ => return false
         }
         i = i + 1
@@ -3929,14 +3766,14 @@ fn pir_emit_enum_ctor_moving(
   moved : Array[(Int, Int)],
 ) -> QbeVal {
   let g = pe.g
-  let ename = match ty {
-    TEnum(en, _) => en
-    _ => ek
+  let (ename, eargs) = match ty {
+    TEnum(en, ea) => (en, ea)
+    _ => (ek, [])
   }
-  let (einfo, tag, vi) = match pir_lookup_enum_variant(g, ek, vname) {
+  let (einfo, tag, vi) = match pir_lookup_enum_variant_inst(g, ek, eargs, vname) {
     Some(x) => x
     None =>
-      match pir_lookup_enum_variant(g, ename, vname) {
+      match pir_lookup_enum_variant_inst(g, ename, eargs, vname) {
         Some(x) => x
         None => panic("pir internal error: unknown enum variant " + ek + "::" + vname)
       }
@@ -3971,7 +3808,7 @@ fn pir_emit_enum_ctor_moving(
   let payload_sz = layout.payload_offset + args.length() * 8
   let drop_arg = if !g.target_wasm {
     qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, [], [])
-  } else if layout.is_niche {
+  } else if layout.is_niche || einfo.decl.type_params.length() > 0 {
     QbeWideDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, obj_slots), tail_words: [] }
   } else if qbe_tagged_enum_has_obj(g, einfo) {
     if has_qual_sep(resolved_enum) && !str_arr_contains(g.enum_order, resolved_enum) {
@@ -4428,7 +4265,7 @@ fn pir_emit_expr_borrowed(
     }
     LTupleGet(obj, idx, tty) => {
       let ov = pir_emit_expr_borrowed(pe, obj, temps)
-      match qbe_packed_val_info(g, tty) {
+      match pir_packed_val_info(g, tty) {
         Some(info) => {
           let fty = info.field_tys[idx]
           qval(
@@ -4596,8 +4433,8 @@ fn pir_emit_expr_moving(
         }
         None =>
           match ty {
-            TStruct(sn, _) =>
-              match pir_lookup_struct_info(g, sn) {
+            TStruct(sn, targs) =>
+              match pir_lookup_struct_info_inst(g, sn, targs) {
                 Some(si) => pir_emit_heap_struct_moving(pe, si, fields, ty, min_depth, moved)
                 None => qval("0", ty)
               }
@@ -4605,7 +4442,7 @@ fn pir_emit_expr_moving(
           }
       }
     LTuple(elems, ty) =>
-      match qbe_packed_val_info(g, ty) {
+      match pir_packed_val_info(g, ty) {
         Some(info) => {
           let vals : Array[String] = []
           let mut i = 0
@@ -4760,14 +4597,14 @@ fn pir_emit_pat_test(
           }
         }
       } else {
-        let ename = match scrut_ty {
-          TEnum(en, _) => en
-          _ => ek
+        let (ename, eargs) = match scrut_ty {
+          TEnum(en, ea) => (en, ea)
+          _ => (ek, [])
         }
-        let (einfo, tag, vi) = match pir_lookup_enum_variant(g, ek, vname) {
+        let (einfo, tag, vi) = match pir_lookup_enum_variant_inst(g, ek, eargs, vname) {
           Some(x) => x
           None =>
-            match pir_lookup_enum_variant(g, ename, vname) {
+            match pir_lookup_enum_variant_inst(g, ename, eargs, vname) {
               Some(x) => x
               None => panic("pir internal error: unknown enum pat " + ek + "::" + vname)
             }
@@ -4830,7 +4667,7 @@ fn pir_emit_pat_test(
         }
       }
     LPTuple(subs) =>
-      match qbe_packed_val_info(g, scrut_ty) {
+      match pir_packed_val_info(g, scrut_ty) {
         Some(info) => {
           let mut i = 0
           while i < subs.length() {
@@ -6374,10 +6211,11 @@ fn pir_try_emit_sret_tuple_let_fused(
 }
 
 ///|
-fn pir_writeback_call_mut_outs(
+fn pir_writeback_call_mut_outs_abi(
   pe : PirEmit,
   mut_slots : Array[String],
   mut_slot_tys : Array[Ty],
+  mut_slot_abi_tys : Array[Ty],
   mut_outs : Array[String],
 ) -> Unit {
   let g = pe.g
@@ -6385,7 +6223,9 @@ fn pir_writeback_call_mut_outs(
   while mi < mut_slots.length() && mi < mut_outs.length() {
     let mname = mut_outs[mi]
     let mty = mut_slot_tys[mi]
-    let loaded = qbe_load_heap_slot(g, mut_slots[mi], mty)
+    let abi_ty = mut_slot_abi_tys[mi]
+    let raw = qbe_load_heap_slot(g, mut_slots[mi], abi_ty)
+    let loaded = qbe_coerce_val(g, qval(raw, abi_ty), mty)
     if pe.mut_vars.contains(mname) && pir_needs_rc(g, mty) {
       let slot = pir_get_slot(pe, mname, mty)
       let old = pir_load_slot(g, slot, mty)
@@ -6398,6 +6238,16 @@ fn pir_writeback_call_mut_outs(
     }
     mi = mi + 1
   }
+}
+
+///|
+fn pir_writeback_call_mut_outs(
+  pe : PirEmit,
+  mut_slots : Array[String],
+  mut_slot_tys : Array[Ty],
+  mut_outs : Array[String],
+) -> Unit {
+  pir_writeback_call_mut_outs_abi(pe, mut_slots, mut_slot_tys, mut_slot_tys, mut_outs)
 }
 
 ///|
@@ -7467,7 +7317,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
       let temps : Array[(String, Ty)] = []
       let v = pir_emit_expr_borrowed(pe, e, temps)
-      match qbe_packed_val_info(g, v.ty) {
+      match pir_packed_val_info(g, v.ty) {
         Some(info) => {
           let mut i = 0
           while i < names.length() && i < info.field_tys.length() {
@@ -7566,11 +7416,11 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         i = i + 1
       }
       let last_idx = path.length() - 1
-      let last_sn = match stys[last_idx] {
-        TStruct(n, _) => n
-        _ => ""
+      let (last_sn, last_targs) = match stys[last_idx] {
+        TStruct(n, ta) => (n, ta)
+        _ => ("", [])
       }
-      let sinfo = match pir_lookup_struct_info(g, last_sn) {
+      let sinfo = match pir_lookup_struct_info_inst(g, last_sn, last_targs) {
         Some(si) => si
         None => panic("pir internal error: LSSetField unknown struct " + last_sn)
       }
@@ -7601,6 +7451,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
       let mut_slots : Array[String] = []
       let mut_slot_tys : Array[Ty] = []
+      let mut_slot_abi_tys : Array[Ty] = []
       let res = match callee {
         CBuiltin(bname) => {
           let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp)
@@ -7610,7 +7461,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           r
         }
         CItem(key, targs, dicts) =>
-          match pir_resolve_citem(g, pe.lg, key, targs, dicts) {
+          match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=true) {
             Some(spec) => {
               let call_temps : Array[(String, Ty)] = []
               let arg_abis : Array[String] = []
@@ -7666,21 +7517,30 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                           pir_emit_expr_borrowed(pe, ae, call_temps)
                         }
                     }
-                    arg_abis.push(qbe_abi_ty(spec.param_tys[i]))
-                    arg_regs.push(qbe_coerce_val(g, av, spec.param_tys[i]))
+                    let p_abi = spec.param_abi_tys[i]
+                    arg_abis.push(qbe_abi_ty(p_abi))
+                    arg_regs.push(qbe_coerce_val(g, av, p_abi))
                   }
                   AMut(ae) => {
                     let av = pir_emit_expr_owned(pe, ae)
-                    let reg = qbe_coerce_val(g, av, spec.param_tys[i])
+                    let p_abi = spec.param_abi_tys[i]
+                    let reg = qbe_coerce_val(g, av, p_abi)
                     let slot = qbe_alloc_slot(g)
-                    qbe_store_heap_slot(g, reg, slot, spec.param_tys[i])
+                    qbe_store_heap_slot(g, reg, slot, p_abi)
                     arg_abis.push("l")
                     arg_regs.push(slot)
                     mut_slots.push(slot)
                     mut_slot_tys.push(spec.param_tys[i])
+                    mut_slot_abi_tys.push(p_abi)
                   }
                 }
                 i = i + 1
+              }
+              let mut tpi = 0
+              while tpi < spec.poly_tp_flags.length() {
+                arg_abis.push("l")
+                arg_regs.push(spec.poly_tp_flags[tpi])
+                tpi = tpi + 1
               }
               pe.pin_mut_fields = saved_pin
               pir_clear_oob_cache(pe)
@@ -7690,7 +7550,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               if !is_void_call {
                 sb.write_string(r)
                 sb.write_string(" =")
-                sb.write_string(qbe_abi_ty(spec.ret_ty))
+                sb.write_string(qbe_abi_ty(spec.ret_abi_ty))
                 sb.write_char(' ')
               }
               sb.write_string("call ")
@@ -7771,6 +7631,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 }
               } else if spec.is_extern_void {
                 qval("0", TUnit)
+              } else if spec.is_poly_ret {
+                qval(qbe_coerce_val(g, qval(r, spec.ret_abi_ty), spec.ret_ty), spec.ret_ty)
               } else {
                 qval(r, spec.ret_ty)
               }
@@ -7783,7 +7645,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         }
         _ => panic("pir internal error: unsupported callee outside pilot subset")
       }
-      pir_writeback_call_mut_outs(pe, mut_slots, mut_slot_tys, mut_outs)
+      pir_writeback_call_mut_outs_abi(pe, mut_slots, mut_slot_tys, mut_slot_abi_tys, mut_outs)
       if dest.length() > 0 {
         if is_assign || pe.mut_vars.contains(dest) {
           pir_clear_oob_cache(pe)

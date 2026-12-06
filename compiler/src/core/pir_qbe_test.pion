@@ -2157,3 +2157,93 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   // Verify leaf_step WAS inlined inside the cycle (proving pure-leaf pre-inlining still works in cyclic groups)
   assert_true(!s0_a.contains("leaf_step"), "leaf_step should still pre-inline inside cyclic s0:\n" + s0_a)
 }
+
+///|
+test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
+  let src =
+    #|struct GBox[T] { item : T; tag : String }
+    #|struct GCell[T] { mut cur : T; id : Int }
+    #|val struct GSmall { a : Int; b : Int }
+    #|struct GPair[A, B] { first : A; second : B }
+    #|enum GPhantom[T] { PEmpty; PTag }
+    #|enum GMaybe[T] { MNone; MSome(T) }
+    #|enum GEither[L, R] { GLeft(L); GRight(R); GBoth(L, R) }
+    #|trait GScore { fn gscore(self : Self) -> Int }
+    #|struct GItem { w : Int }
+    #|impl GScore for GItem { fn gscore(self : GItem) -> Int { self.w * 3 } }
+    #|fn g_id[T](x : T) -> T { x }
+    #|fn g_swap[T](mut a : T, mut b : T) -> Unit { let t = a; a = b; b = t }
+    #|fn g_eq_count[T](xs : Array[T], target : T) -> Int {
+    #|  let mut c = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    if xs[i] == target { c = c + 1 }
+    #|    i = i + 1
+    #|  }
+    #|  c
+    #|}
+    #|fn g_score_sum[T : GScore](a : T, b : T) -> Int { a.gscore() + b.gscore() }
+    #|fn g_read_box(b : GBox[String]) -> Int { b.item.length() + b.tag.length() }
+    #|pub fn use_generic_structs(s : String, k : Int) -> Int {
+    #|  let b : GBox[Int] = GBox::{ item: k, tag: s }
+    #|  let c : GCell[String] = GCell::{ cur: s, id: k }
+    #|  c.cur = s + "!"
+    #|  let vp : GSmall = GSmall::{ a: k, b: k + 2 }
+    #|  let gp : GPair[GSmall, String] = GPair::{ first: vp, second: s }
+    #|  let nested : GBox[GSmall] = GBox::{ item: gp.first, tag: gp.second }
+    #|  let noesc = g_read_box(GBox::{ item: s, tag: "stk" })
+    #|  b.item + c.cur.length() + nested.item.a + nested.item.b + noesc
+    #|}
+    #|pub fn use_generic_enums(s : String, k : Int) -> Int {
+    #|  let p : GPhantom[Int] = if k > 0 { PEmpty } else { PTag }
+    #|  let pv = match p { PEmpty => 1; PTag => 2 }
+    #|  let m : GMaybe[String] = if k > 0 { MSome(s + "!") } else { MNone }
+    #|  let mv = match m { MNone => 0; MSome(x) => x.length() }
+    #|  let e : GEither[Int, String] = if k == 0 { GLeft(7) } else if k == 1 { GRight(s) } else { GBoth(k, s + "?") }
+    #|  let ev = match e { GLeft(n) => n; GRight(t) => t.length(); GBoth(n, t) => n + t.length() }
+    #|  pv + mv + ev
+    #|}
+    #|pub fn use_erased_poly_calls(s : String, x : Double, f : Float, k : Int) -> Double {
+    #|  let ri = g_id(k)
+    #|  let rd = g_id(x)
+    #|  let rf = g_id(f)
+    #|  let rs = g_id(s + "!")
+    #|  let _ = g_id(s + "drop")
+    #|  let mut a = k
+    #|  let mut b = k + 5
+    #|  g_swap(mut a, mut b)
+    #|  let mut da = x
+    #|  let mut db = x + 2.5
+    #|  g_swap(mut da, mut db)
+    #|  let mut sa = s
+    #|  let mut sb = s + "_b"
+    #|  g_swap(mut sa, mut sb)
+    #|  ri.to_double() + rd + rf.to_double() + rs.length().to_double() + a.to_double() + da + sa.length().to_double()
+    #|}
+    #|pub fn use_mono_calls(s : String, k : Int) -> Int {
+    #|  let c1 = g_eq_count([1, k, 1, k], k)
+    #|  let c2 = g_eq_count([s, "x", s], s)
+    #|  let sc = g_score_sum(GItem::{ w: k }, GItem::{ w: k + 1 })
+    #|  c1 + c2 + sc
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p33_gen", ["p33_gen.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits, falls) = qbe_pir_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  // All 5 concrete functions (g_read_box + 4 pub callers) must hit PIR; only the 4 generic bodies + 1 impl method fall back.
+  assert_true(hits >= 5, "expected hits>=5 for P3-3 concrete generic callers, got hits=" + hits.to_string() + " falls=" + falls.to_string())
+  // Verify non-escaping GBox[String] inside use_generic_structs uses 24B immortal stack header (`storeh 3,`).
+  assert_true(res_nat.ssa.contains("storeh 3,"), "non-escaping concrete generic struct must get 24B stack header")
+  // Verify monomorphized symbols were requested by PIR (emit_mono=true).
+  assert_true(res_nat.ssa.contains("g_score_sum__mono"), "trait-bounded generic call must request monomorphization")
+  assert_true(res_nat.ssa.contains("g_eq_count__mono"), "eq generic call must request monomorphization")
+  // Verify Wasm32 lowering compiles generic structs, generic enums (slot drop), mono & erased-poly calls cleanly.
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-3 generics must compile")
+  // Verify PR #415 Nit: PIR_INLINE_CAND_EVALS stays 0 during normal compilation when not explicitly armed.
+  assert_eq(PIR_INLINE_CAND_EVALS.load(), 0)
+}
