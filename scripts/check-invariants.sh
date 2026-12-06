@@ -39,6 +39,11 @@ BANNED_RT_CLI_RE = re.compile(
 
 MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
+MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
+MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
+MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
+MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
+MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
 
 
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
@@ -139,6 +144,60 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
         r = subprocess.run([sys.executable, gen, "--check"], capture_output=True, text=True)
         if r.returncode != 0:
             errors.append("[docs-index] " + (r.stderr.strip() or r.stdout.strip()))
+
+    # 6. P5 bounded-retirement PIR budget guardrails (prevent PIR from growing into a second qbe.pion).
+    core_dir = os.path.join(repo_root, "compiler", "src", "core")
+    if os.path.isdir(core_dir):
+        pir_total_loc = 0
+        for fname in sorted(os.listdir(core_dir)):
+            if fname.startswith("pir_") and fname.endswith(".pion") and not fname.endswith("_test.pion"):
+                p = os.path.join(core_dir, fname)
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    n_loc = sum(1 for _ in f)
+                pir_total_loc += n_loc
+                if fname == "pir_qbe.pion" and n_loc >= MAX_PIR_QBE_LOC:
+                    errors.append(
+                        f"[pir-budget] compiler/src/core/pir_qbe.pion is {n_loc} LOC (limit < {MAX_PIR_QBE_LOC})"
+                    )
+        if pir_total_loc > MAX_PIR_TOTAL_LOC:
+            errors.append(
+                f"[pir-budget] total non-test pir_*.pion LOC is {pir_total_loc} (limit <= {MAX_PIR_TOTAL_LOC})"
+            )
+        pir_qbe_p = os.path.join(core_dir, "pir_qbe.pion")
+        if os.path.isfile(pir_qbe_p):
+            in_pe = False
+            pe_fields = 0
+            with open(pir_qbe_p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not in_pe:
+                        if line.startswith("struct PirEmit {"):
+                            in_pe = True
+                    else:
+                        if line.startswith("}"):
+                            break
+                        if ":" in line and not line.lstrip().startswith("//"):
+                            pe_fields += 1
+            if pe_fields > MAX_PIREMIT_FIELDS:
+                errors.append(
+                    f"[pir-budget] struct PirEmit has {pe_fields} fields (limit <= {MAX_PIREMIT_FIELDS})"
+                )
+        llbc_p = os.path.join(core_dir, "llbc.pion")
+        if os.path.isfile(llbc_p):
+            llbc_loc = 0
+            pir_mode_cnt = 0
+            with open(llbc_p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    llbc_loc += 1
+                    if "pir_mode" in line:
+                        pir_mode_cnt += 1
+            if llbc_loc > MAX_LLBC_LOC:
+                errors.append(
+                    f"[pir-budget] compiler/src/core/llbc.pion is {llbc_loc} LOC (limit <= {MAX_LLBC_LOC})"
+                )
+            if pir_mode_cnt > MAX_LLBC_PIR_MODE:
+                errors.append(
+                    f"[pir-budget] compiler/src/core/llbc.pion has {pir_mode_cnt} pir_mode refs (limit <= {MAX_LLBC_PIR_MODE})"
+                )
 
     return errors
 

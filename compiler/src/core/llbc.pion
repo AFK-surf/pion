@@ -3201,6 +3201,22 @@ fn lb_collect_call_dicts(
 }
 
 ///|
+fn lb_has_user_callee(b : LB, n : String, target : String) -> Bool {
+  if target.length() > 0 && !drv_l_starts_with(target, "builtin::") {
+    return true
+  }
+  match b.var_tys.get(n) {
+    Some(TFn(_, _)) => return true
+    _ => ()
+  }
+  match b.tc.consts.get(n) {
+    Some(TFn(_, _)) => return true
+    _ => ()
+  }
+  b.tc.fns.contains(n) || b.tc.extern_fns.contains(n)
+}
+
+///|
 fn lb_call(b : LB, e : Expr) -> LExpr {
   let (callee, raw_args, sp) = match e {
     ECall(c, a, s) => (c, a, s)
@@ -3393,7 +3409,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return acc
         }
-        if n == "debug_assert" {
+        let pir_user_callee = b.g.pir_mode && lb_has_user_callee(b, n, target)
+        if n == "debug_assert" && !pir_user_callee {
           if b.g.pir_mode {
             if b.g.pir_release {
               return l_unit()
@@ -3402,18 +3419,23 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
               return l_unit()
             }
             let c = lb_expr(b, raw_args[0])
-            let msg_s = if raw_args.length() >= 2 {
+            if raw_args.length() >= 2 {
               match raw_args[1] {
-                EString(s, _) => s
-                _ => {
-                  b.aborted = true
+                EString(s, _) => {
+                  lb_emit(b, LSAssert(c, s, sp))
+                  return l_unit()
+                }
+                me => {
+                  let mv = lb_expr(b, me)
+                  lb_emit(
+                    b,
+                    LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(c), AVal(mv)], [], false, sp),
+                  )
                   return l_unit()
                 }
               }
-            } else {
-              "assertion failed"
             }
-            lb_emit(b, LSAssert(c, msg_s, sp))
+            lb_emit(b, LSAssert(c, "assertion failed", sp))
             return l_unit()
           }
           let vs = lb_exprs(b, raw_args)
@@ -3422,32 +3444,124 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return l_unit()
         }
-        if n == "panic" || n == "abort" {
+        if (n == "panic" || n == "abort") && !pir_user_callee {
           if b.g.pir_mode {
-            let msg_s = if raw_args.length() == 0 {
-              "panic"
-            } else if raw_args.length() == 1 {
+            if raw_args.length() == 0 {
+              lb_emit(b, LSPanic("panic", sp))
+              return l_unit()
+            }
+            if raw_args.length() == 1 {
               match raw_args[0] {
-                EString(s, _) => s
-                _ => {
-                  b.aborted = true
+                EString(s, _) => {
+                  lb_emit(b, LSPanic(s, sp))
+                  return l_unit()
+                }
+                me => {
+                  let mv = lb_expr(b, me)
+                  lb_emit(
+                    b,
+                    LSCall("", TNever, CBuiltin("Pion.Panic"), [AVal(mv)], [], false, sp),
+                  )
                   return l_unit()
                 }
               }
-            } else {
-              b.aborted = true
-              return l_unit()
             }
-            lb_emit(b, LSPanic(msg_s, sp))
+            b.aborted = true
             return l_unit()
           }
           let _ = lb_exprs(b, raw_args)
           lb_emit(b, LSPanic("panic", sp))
           return l_unit()
         }
-        if n == "ignore" {
+        if n == "ignore" && !pir_user_callee {
           let _ = lb_exprs(b, raw_args)
           return l_unit()
+        }
+        if b.g.pir_mode && !pir_user_callee {
+          if n == "c_fn_ptr" && raw_args.length() >= 1 {
+            let c_sym = match raw_args[0] {
+              EIdent(tname, _) =>
+                match b.tc.extern_fns.get(tname) {
+                  Some(ei) => ei.decl.c_symbol
+                  None => tname
+                }
+              EPath(alias_name, mem, _) =>
+                match resolve_alias_pkg(b.tc, alias_name) {
+                  Some(ipkg) =>
+                    match ipkg.tc.extern_fns.get(mem) {
+                      Some(ei) => ei.decl.c_symbol
+                      None => mem
+                    }
+                  None => mem
+                }
+              _ => ""
+            }
+            if c_sym != "" {
+              return LPure("Pion.CFnPtr." + c_sym, [], TPtr)
+            }
+          }
+          if n == "ptr_null" && raw_args.length() == 0 {
+            return LPure("Pion.Ptr.null", [], TPtr)
+          }
+          if n == "ptr_is_null" && raw_args.length() == 1 {
+            return LPure("Pion.Ptr.is_null", lb_exprs(b, raw_args), TBool)
+          }
+          if n == "ptr_addr" && raw_args.length() == 1 {
+            return LPure("Pion.Ptr.addr", lb_exprs(b, raw_args), TInt64)
+          }
+          let rt_bname = if n == "sha256_hex" {
+            "Pion.Sha256Hex"
+          } else if n == "fs_mmap_ro" {
+            "Pion.FsMmapRo"
+          } else if n == "fs_write_atomic_bytes" {
+            "Pion.FsWriteAtomicBytes"
+          } else if n == "black_box" {
+            "Pion.BlackBox"
+          } else if n == "physical_equal" {
+            "Pion.PhysicalEqual"
+          } else if n == "str_data_ptr" ||
+            n == "bytes_data_ptr" ||
+            n == "array_data_ptr" ||
+            n == "fixed_array_data_ptr" {
+            "Pion.Ptr." + n
+          } else if n == "ptr_read_f64" {
+            "Pion.Ptr.read_f64"
+          } else if n == "ptr_write_f64" {
+            "Pion.Ptr.write_f64"
+          } else if n == "ptr_read_f32" {
+            "Pion.Ptr.read_f32"
+          } else if n == "ptr_write_f32" {
+            "Pion.Ptr.write_f32"
+          } else if pir_is_math_unary_builtin(n) || n == "math_pow" || n == "math_atan2" {
+            "Pion.Math." + n
+          } else {
+            match rt_prim_info(n) {
+              Some(_) => "Pion.RtPrim." + n
+              None =>
+                if is_world_builtin(n) {
+                  "Pion.World." + n
+                } else {
+                  ""
+                }
+            }
+          }
+          if rt_bname != "" {
+            let vs = lb_exprs(b, raw_args)
+            let args : Array[LArg] = []
+            let mut ai = 0
+            while ai < vs.length() {
+              args.push(AVal(vs[ai]))
+              ai = ai + 1
+            }
+            if !l_wants_value(ty) {
+              lb_emit(b, LSCall("", ty, CBuiltin(rt_bname), args, [], false, sp))
+              return l_unit()
+            }
+            let tmp = lb_fresh(b, "__t")
+            b.var_tys.set(tmp, ty)
+            lb_emit(b, LSCall(tmp, ty, CBuiltin(rt_bname), args, [], false, sp))
+            return LVar(tmp, ty)
+          }
         }
         if n == "physical_equal" {
           lb_err(b, sp, "`physical_equal` is not supported in `#verify` / Lean extraction", "physical_equal")
@@ -3465,7 +3579,27 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     EIdent(n, _) =>
       match b.tc.extern_fns.get(n) {
         Some(ei) => Some((b.pkg, ei))
-        None => None
+        None =>
+          if b.g.pir_mode &&
+            target.length() > 0 &&
+            !drv_l_starts_with(target, "builtin::") &&
+            !drv_l_starts_with(target, "closure::") {
+            let qp = split_qual_name(target)
+            if qp.prefix.length() > 0 {
+              match lookup_imported_pkg_transitive(b.tc, qp.prefix) {
+                Some(ip) =>
+                  match ip.tc.extern_fns.get(qp.name) {
+                    Some(ei) => Some((ip.name, ei))
+                    None => None
+                  }
+                None => None
+              }
+            } else {
+              None
+            }
+          } else {
+            None
+          }
       }
     EPath(q, m, _) =>
       match resolve_alias_pkg(b.tc, q) {
@@ -5475,6 +5609,7 @@ fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
 fn l_stmt_diverges(s : LStmt) -> Bool {
   match s {
     LSReturn(_) | LSBreak | LSContinue | LSPanic(_, _) => true
+    LSCall(_, _, CBuiltin("Pion.Panic"), _, _, _, _) => true
     _ => false
   }
 }
@@ -5786,15 +5921,17 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         if b.g.pir_release {
           return
         }
-        let msg_s = match msg {
-          EString(s, _) => s
+        let c = lb_expr(b, cond)
+        match msg {
+          EString(s, _) => lb_emit(b, LSAssert(c, s, sp))
           _ => {
-            b.aborted = true
-            return
+            let mv = lb_expr(b, msg)
+            lb_emit(
+              b,
+              LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(c), AVal(mv)], [], false, sp),
+            )
           }
         }
-        let c = lb_expr(b, cond)
-        lb_emit(b, LSAssert(c, msg_s, sp))
         return
       }
       let c = lb_expr(b, cond)
