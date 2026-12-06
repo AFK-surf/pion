@@ -3017,6 +3017,22 @@ fn check_p53a_eval_and_bce() -> String {
     (ha.item.n * 10 + hb.item.n).to_string()
 }
 
+fn p53a_remember(x : Int, cb : () -> Int = fn() -> Int { x }) -> () -> Int {
+  cb
+}
+
+fn p53a_remember_chain(x : Int, y : Int = x, cb : () -> Int = fn() -> Int { y }) -> () -> Int {
+  cb
+}
+
+struct P53aRec {
+  v : Int
+}
+
+fn P53aRec::remember_self(self : P53aRec, cb : () -> Int = fn() -> Int { self.v }) -> () -> Int {
+  cb
+}
+
 fn check_for_range_closures() -> String {
   // 1. Exact Invar nested-closure `for i in 0..<n` repro
   let out1 : Array[() -> Int] = []
@@ -3074,9 +3090,35 @@ fn check_for_range_closures() -> String {
   for i in 0..<3 {
     out5.push(fn() -> Int { i })
   }
+
+  // 5. Default-argument closures expanded inside `for i in 0..<n` (no syntactic closure in loop body),
+  //    chained default arg, by-value receiver default closure, and mutable local `while`.
+  let out6 : Array[() -> Int] = []
+  let out7 : Array[() -> Int] = []
+  let out8 : Array[() -> Int] = []
+  let out9 : Array[() -> Int] = []
+  let build5 = fn() -> Unit {
+    for i in 0..<3 {
+      out6.push(p53a_remember(i))
+      out7.push(p53a_remember_chain(i))
+    }
+    let mut rec = P53aRec::{ v: 10 }
+    let mut m = 0
+    while m < 3 {
+      out8.push(rec.remember_self())
+      out9.push(p53a_remember(m))
+      rec = P53aRec::{ v: rec.v + 1 }
+      m = m + 1
+    }
+  }
+  build5()
   let r4 = out4[0]() + "," + out4[1]() + "," + out4[2]()
   let r5 = out5[0]().to_string() + "," + out5[1]().to_string() + "," + out5[2]().to_string()
-  r1 + ";" + r2 + ";" + r3 + ";" + r4 + ";" + r5
+  let r6 = out6[0]().to_string() + "," + out6[1]().to_string() + "," + out6[2]().to_string()
+  let r7 = out7[0]().to_string() + "," + out7[1]().to_string() + "," + out7[2]().to_string()
+  let r8 = out8[0]().to_string() + "," + out8[1]().to_string() + "," + out8[2]().to_string()
+  let r9 = out9[0]().to_string() + "," + out9[1]().to_string() + "," + out9[2]().to_string()
+  r1 + ";" + r2 + ";" + r3 + ";" + r4 + ";" + r5 + ";" + r6 + ";" + r7 + ";" + r8 + ";" + r9
 }
 
 pub fn main(w : World) -> Int {
@@ -3085,7 +3127,7 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72||0,1,2;0,1,2,3;10,12,13;0:a,1:b,2:c;0,1,2"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94:72:72:72||0,1,2;0,1,2,3;10,12,13;0:a,1:b,2:c;0,1,2;0,1,2;0,1,2;10,11,12;0,1,2"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
