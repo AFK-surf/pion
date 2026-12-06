@@ -2180,4 +2180,136 @@ for PIR in 0 1; do
   done
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push PIR=0/1 parity)"
+# P5-1 Astra R1/R2 regressions: mutable-field TRMA, structural/Array Eq TRMA,
+# __tco_a_0 name collision, inner-loop return / TCO, base-case closure TCO,
+# and fresh heap tuple borrowed-root guard across Native+Wasm32 x dev/rel x PIR=0/1.
+cat > "$TMP_DIR/p51_tco_trma_parity.pion" <<'PION'
+struct Counter {
+  mut v : Int
+}
+
+#derive(Eq)
+struct Cell {
+  mut v : Int
+}
+
+fn point(ok : Bool) -> Int {
+  if ok { 1 } else { 0 }
+}
+
+pub fn read_after(c : Counter, n : Int) -> Int {
+  if n <= 0 {
+    c.v = 7
+    0
+  } else {
+    read_after(c, n - 1) + c.v
+  }
+}
+
+pub fn collide(__tco_a_0 : Int, n : Int, x : Int) -> Int {
+  if n <= 0 {
+    __tco_a_0 + x
+  } else {
+    collide(__tco_a_0, n - 1, x + __tco_a_0)
+  }
+}
+
+pub fn inner(n : Int) -> Int {
+  for i in 0..<4 {
+    if n > 0 {
+      return inner(n - 1) + i + 6
+    }
+  }
+  0
+}
+
+pub fn loop_tail(n : Int) -> Int {
+  for i in 0..<2 {
+    if n > 0 {
+      return loop_tail(n - 1)
+    }
+    if i == 1 {
+      return 2
+    }
+  }
+  4
+}
+
+pub fn choose(n : Int) -> (Int) -> Int {
+  if n <= 0 {
+    fn(x : Int) { x + n }
+  } else {
+    choose(n - 1)
+  }
+}
+
+pub fn fresh_tuple_param(p : (String, Int, String), n : Int) -> Int {
+  if n <= 0 {
+    p.1
+  } else {
+    fresh_tuple_param((p.0, p.1 + 1, p.2), n - 1)
+  }
+}
+
+pub fn score(a : Cell, b : Cell, n : Int) -> Int {
+  if n <= 0 {
+    a.v = 7
+    0
+  } else {
+    score(a, b, n - 1) + point(a == b)
+  }
+}
+
+pub fn array_score(a : Array[Int], b : Array[Int], n : Int) -> Int {
+  if n <= 0 {
+    a[0] = 7
+    0
+  } else {
+    array_score(a, b, n - 1) + point(!(a != b))
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let c = Counter::{ v: 1 }
+  let r1 = read_after(c, 3)
+  let r2 = collide(11, 3, 0)
+  let r3 = inner(3)
+  let r4 = loop_tail(200)
+  let r5 = choose(200)(7)
+  let r6 = fresh_tuple_param(("ab" + "cd", 96, "ef" + "gh"), 3)
+  let r7 = score(Cell::{ v: 1 }, Cell::{ v: 7 }, 3)
+  let r8 = array_score([1], [7], 3)
+  io_println(
+    world,
+    r1.to_string() + ":" + r2.to_string() + ":" + r3.to_string() + ":" + r4.to_string() + ":" + r5.to_string() + ":" + r6.to_string() + ":" + r7.to_string() + ":" + r8.to_string(),
+  )
+  0
+}
+PION
+
+for PIR in 0 1; do
+  for MODE in dev rel; do
+    FLAG=""
+    [ "$MODE" = "rel" ] && FLAG="--release"
+    PBIN="$TMP_DIR/p51_tco_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_p51_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p51_tco_trma_parity.pion"
+    POUT="$("$PBIN")"
+    if [ "$POUT" != "21:44:18:2:7:99:3:3" ]; then
+      echo "FAIL: p51_tco_trma_parity native PIR=$PIR $MODE got '$POUT', want '21:44:18:2:7:99:3:3'" >&2
+      exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+      PWASM="$TMP_DIR/p51_tco_${PIR}_${MODE}.wasm"
+      PION_CACHE_DIR="$TMP_DIR/cas_p51w_${PIR}_${MODE}" PION_PIR="$PIR" \
+        "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p51_tco_trma_parity.pion"
+      WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PWASM")"
+      if [ "$WOUT" != "21:44:18:2:7:99:3:3" ]; then
+        echo "FAIL: p51_tco_trma_parity wasm32 PIR=$PIR $MODE got '$WOUT', want '21:44:18:2:7:99:3:3'" >&2
+        exit 1
+      fi
+    fi
+  done
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA PIR=0/1 parity)"

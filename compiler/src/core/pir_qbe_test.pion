@@ -2620,9 +2620,50 @@ fn p51_fib(n : Int) -> Int {
 }
 
 ///|
+#derive(Eq)
+struct P51MutCell {
+  mut v : Int
+}
+
+///|
+fn p51_point(ok : Bool) -> Int {
+  if ok { 1 } else { 0 }
+}
+
+///|
+fn p51_collide_exec(__tco_a_0 : Int, n : Int, x : Int) -> Int {
+  if n <= 0 {
+    __tco_a_0 + x
+  } else {
+    p51_collide_exec(__tco_a_0, n - 1, x + __tco_a_0)
+  }
+}
+
+///|
+fn p51_score_exec(a : P51MutCell, b : P51MutCell, n : Int) -> Int {
+  if n <= 0 {
+    a.v = 7
+    0
+  } else {
+    p51_score_exec(a, b, n - 1) + p51_point(a == b)
+  }
+}
+
+///|
+fn p51_array_score_exec(a : Array[Int], b : Array[Int], n : Int) -> Int {
+  if n <= 0 {
+    a[0] = 7
+    0
+  } else {
+    p51_array_score_exec(a, b, n - 1) + p51_point(!(a != b))
+  }
+}
+
+///|
 test "pir_p5_1_self_recursion_and_tco_trma" {
   // 1. Runtime verification: mutable-field unlink must NOT UAF, 2-param RC swap,
-  //    and non-tail self-recursion (`fib`).
+  //    non-tail self-recursion (`fib`), `__tco_a_0` name collision, and
+  //    structural/Array Eq TRMA ordering.
   let n3 = P51MutNode::{ next: None, v: 30 }
   let n2 = P51MutNode::{ next: Some(n3), v: 20 }
   let n1 = P51MutNode::{ next: Some(n2), v: 10 }
@@ -2631,6 +2672,9 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   let rb = P51ImmNode::{ left: None, right: None, v: 7 }
   assert_eq(p51_swap_roots(ra, rb, 10000, 0), 50003)
   assert_eq(p51_fib(10), 55)
+  assert_eq(p51_collide_exec(11, 3, 0), 44)
+  assert_eq(p51_score_exec(P51MutCell::{ v: 1 }, P51MutCell::{ v: 7 }, 3), 3)
+  assert_eq(p51_array_score_exec([1], [7], 3), 3)
 
   // 2. SSA & PIR coverage verification: all 5 functions hit PIR with 0 fallbacks;
   //    mutable-field `mut_unlink` keeps recursive call (no borrowed-root TCO UAF);
@@ -2782,6 +2826,15 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
     #|pub fn choose(n : Int) -> (Int) -> Int {
     #|  if n <= 0 { fn(x : Int) { x + n } } else { choose(n - 1) }
     #|}
+    #|#derive(Eq)
+    #|struct Cell { mut v : Int }
+    #|fn point(ok : Bool) -> Int { if ok { 1 } else { 0 } }
+    #|pub fn score(a : Cell, b : Cell, n : Int) -> Int {
+    #|  if n <= 0 { a.v = 7; 0 } else { score(a, b, n - 1) + point(a == b) }
+    #|}
+    #|pub fn array_score(a : Array[Int], b : Array[Int], n : Int) -> Int {
+    #|  if n <= 0 { a[0] = 7; 0 } else { array_score(a, b, n - 1) + point(!(a != b)) }
+    #|}
   let prev2 = qbe_pir_is_enabled()
   qbe_set_pir_enabled(true)
   let r2_cr = check_source_files_full("p51_r2", ["p51_r2.pion"], [r2_src])
@@ -2790,7 +2843,7 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   let r2_ssa = emit_qbe_package_with_tc_target(r2_cr.pkg, r2_cr.tc, true, "").ssa
   let (r2_hits, r2_falls) = qbe_pir_stats()
   qbe_set_pir_enabled(prev2)
-  assert_eq(r2_hits, 5)
+  assert_eq(r2_hits, 8)
   assert_eq(r2_falls, 0)
   let extract_r2 = fn(sym : String) -> String {
     let lines = r2_ssa.split("\n")
@@ -2824,6 +2877,16 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   assert_true(
     ra_ssa.contains("call $pion_fn_read_after("),
     "TRMA must NOT hoist mutable field read across recursive call:\n" + ra_ssa,
+  )
+  let sc_ssa = extract_r2("$pion_fn_score(")
+  assert_true(
+    sc_ssa.contains("call $pion_fn_score("),
+    "TRMA must NOT hoist structural Eq comparison across recursive call:\n" + sc_ssa,
+  )
+  let asc_ssa = extract_r2("$pion_fn_array_score(")
+  assert_true(
+    asc_ssa.contains("call $pion_fn_array_score("),
+    "TRMA must NOT hoist Array Eq comparison across recursive call:\n" + asc_ssa,
   )
   let lt_ssa = extract_r2("$pion_fn_loop_tail(")
   assert_true(
