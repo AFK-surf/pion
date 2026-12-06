@@ -1621,4 +1621,86 @@ test "p2_3d pir pair-read loop fusion and zero-alloc ssa emit" {
   assert_true(res_nat.ssa.contains("@pmin_j_"), "native pair-read loop must precompute min_len")
   assert_true(!res_wasm.ssa.contains("@pair_oob_"), "wasm32 must skip native pair-read fusion")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 pair-read loop compiles")
+
+  // Regression for PR #411 P1: `@wh_slow` must emit the exact same `$pion_rc_dec`
+  // count as `@wh_fast` for inner `let s = match ...` and `let mut t = mk(); t = ...`
+  // RC locals inside a versioned BCE loop (no slow-path RC leak).
+  let src_bce_rc =
+    #|enum K { A; B }
+    #|fn mk_s(x : Int) -> String { "v_" + x.to_string() }
+    #|pub fn bce_match_rc(xs : FixedArray[Int], n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    if i >= xs.length() { break }
+    #|    let v = xs[i]
+    #|    let k = if v % 2 == 0 { K::A } else { K::B }
+    #|    let s = match k {
+    #|      A => mk_s(v)
+    #|      B => mk_s(v + 1)
+    #|    }
+    #|    acc = acc + s.length()
+    #|    i += 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bce_mut_call_rc(xs : FixedArray[Int], n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    if i >= xs.length() { break }
+    #|    let v = xs[i]
+    #|    let mut t = mk_s(v)
+    #|    if v > 5 { t = mk_s(v + 2) }
+    #|    acc = acc + t.length()
+    #|    i += 1
+    #|  }
+    #|  acc
+    #|}
+  let prev_rc = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_rc = check_source_files_full("p23d_bce_rc", ["p23d_bce_rc.pion"], [src_bce_rc])
+  assert_true(cr_rc.diagnostics.length() == 0, check_result_to_json(cr_rc.diagnostics))
+  let res_rc = emit_qbe_package_with_tc_target(cr_rc.pkg, cr_rc.tc, true, "")
+  qbe_set_pir_enabled(prev_rc)
+  // Verify each of the two functions has equal `$pion_rc_dec` counts in `@wh_fast_` vs `@wh_slow_`.
+  let lines = res_rc.ssa.split("\n")
+  let mut cur_fn = ""
+  let mut in_fast = false
+  let mut in_slow = false
+  let mut m_fast_dec = 0
+  let mut m_slow_dec = 0
+  let mut c_fast_dec = 0
+  let mut c_slow_dec = 0
+  let mut li = 0
+  while li < lines.length() {
+    let ln = lines[li]
+    if starts_with_str(ln, "export function ") || starts_with_str(ln, "function ") {
+      cur_fn = ln
+      in_fast = false
+      in_slow = false
+    } else if starts_with_str(ln, "@wh_fast_") {
+      in_fast = true
+      in_slow = false
+    } else if starts_with_str(ln, "@wh_slow_") {
+      in_fast = false
+      in_slow = true
+    } else if starts_with_str(ln, "@wh_e_") {
+      in_fast = false
+      in_slow = false
+    } else if ln.contains("$pion_rc_dec") {
+      if cur_fn.contains("bce_match_rc") {
+        if in_fast { m_fast_dec = m_fast_dec + 1 }
+        if in_slow { m_slow_dec = m_slow_dec + 1 }
+      } else if cur_fn.contains("bce_mut_call_rc") {
+        if in_fast { c_fast_dec = c_fast_dec + 1 }
+        if in_slow { c_slow_dec = c_slow_dec + 1 }
+      }
+    }
+    li = li + 1
+  }
+  assert_true(m_fast_dec >= 1, "bce_match_rc @wh_fast must emit rc_dec")
+  assert_eq(m_slow_dec, m_fast_dec)
+  assert_true(c_fast_dec >= 1, "bce_mut_call_rc @wh_fast must emit rc_dec")
+  assert_eq(c_slow_dec, c_fast_dec)
 }

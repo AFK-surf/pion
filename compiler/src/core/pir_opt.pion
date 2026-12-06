@@ -1994,49 +1994,69 @@ fn pir_collect_pat_vars(pat : LPat, out : Array[String]) -> Unit {
 }
 
 ///|
-/// Collects all local variable names newly defined inside `blk` (strictly
-/// excluding assignments/retargets to outer `mut` variables) in `O(|blk|)` so
-/// versioned BCE loops can roll back block-local `PirEmit` entries between
-/// `@wh_fast` and `@wh_slow` without cloning whole-function maps.
-fn pir_collect_body_local_defs_block(
+fn pir_add_unique_str(
+  n : String,
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit {
+  if n.length() > 0 && !seen.contains(n) {
+    seen.set(n, true)
+    out.push(n)
+  }
+}
+
+///|
+/// Collects all unique variable names defined or written anywhere inside `blk`
+/// (including `LSLet`, `LSLetTuple`, `LSAssign`, `LSCall` `dest`/`mut_outs`,
+/// `LSIf`/`LSMatch` `dest`, and `LPat` bindings) in `O(|blk|)` so versioned
+/// BCE loops can snapshot and restore only those touched keys in `PirEmit`
+/// between `@wh_fast` and `@wh_slow` without cloning whole-function maps or
+/// guessing whether a stack-slot variable (`mut_vars`) is inner or outer.
+fn pir_collect_body_defs_all_block(
   blk : LBlock,
-  mut_vars : Map[String, Bool],
+  seen : Map[String, Bool],
   out : Array[String],
 ) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _, _) => out.push(n)
+      LSLet(n, _, _) | LSAssign(n, _) => pir_add_unique_str(n, seen, out)
       LSLetTuple(ns, _, _) => {
         let mut j = 0
         while j < ns.length() {
-          out.push(ns[j])
+          pir_add_unique_str(ns[j], seen, out)
           j = j + 1
         }
       }
-      LSCall(dest, _, _, _, _, is_assign, _) =>
-        if !is_assign && dest.length() > 0 && !mut_vars.contains(dest) {
-          out.push(dest)
+      LSCall(dest, _, _, _, mut_outs, _, _) => {
+        pir_add_unique_str(dest, seen, out)
+        let mut j = 0
+        while j < mut_outs.length() {
+          pir_add_unique_str(mut_outs[j], seen, out)
+          j = j + 1
         }
+      }
       LSIf(_, tb, eb, dest, _) => {
-        if dest.length() > 0 && !mut_vars.contains(dest) {
-          out.push(dest)
-        }
-        pir_collect_body_local_defs_block(tb, mut_vars, out)
-        pir_collect_body_local_defs_block(eb, mut_vars, out)
+        pir_add_unique_str(dest, seen, out)
+        pir_collect_body_defs_all_block(tb, seen, out)
+        pir_collect_body_defs_all_block(eb, seen, out)
       }
       LSMatch(_, _, arms, dest, _) => {
-        if dest.length() > 0 && !mut_vars.contains(dest) {
-          out.push(dest)
-        }
+        pir_add_unique_str(dest, seen, out)
+        let pvars : Array[String] = []
         let mut j = 0
         while j < arms.length() {
-          pir_collect_pat_vars(arms[j].pat, out)
-          pir_collect_body_local_defs_block(arms[j].body, mut_vars, out)
+          pir_collect_pat_vars(arms[j].pat, pvars)
+          pir_collect_body_defs_all_block(arms[j].body, seen, out)
+          j = j + 1
+        }
+        j = 0
+        while j < pvars.length() {
+          pir_add_unique_str(pvars[j], seen, out)
           j = j + 1
         }
       }
-      LSLoop(inner) => pir_collect_body_local_defs_block(inner, mut_vars, out)
+      LSLoop(inner) => pir_collect_body_defs_all_block(inner, seen, out)
       _ => ()
     }
     i = i + 1

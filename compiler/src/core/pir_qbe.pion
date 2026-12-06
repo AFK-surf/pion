@@ -8255,14 +8255,62 @@ let PIR_BCE_MAX_BODY_COST : Int = 160
 let PIR_BCE_FN_BUDGET : Int = 240
 
 ///|
-fn pir_clear_body_local_emit_state(pe : PirEmit, defs : Array[String]) -> Unit {
+struct PirBceKeySnap {
+  key : String
+  ssa_val : Option[String]
+  rc_reg : Option[Bool]
+  borrow_anchor : Option[String]
+  var_alias : Option[String]
+}
+
+///|
+/// Snapshots only the `O(|wbody|)` keys touched inside a versioned BCE loop
+/// across `ssa_vals`, `rc_slot_registered`, `borrow_anchors`, and `var_aliases`.
+/// Note: `flat_elem_ptrs`, `flat_field_vals`, and `ephemeral_borrows` require
+/// no snapshot here because `pir_emit_stmts_seq` / `pir_emit_block` strictly
+/// pair every `set` with a matching `remove` / `flat_cleanup` before block exit.
+fn pir_snapshot_bce_emit_keys(
+  pe : PirEmit,
+  keys : Array[String],
+) -> Array[PirBceKeySnap] {
+  let snaps : Array[PirBceKeySnap] = []
   let mut i = 0
-  while i < defs.length() {
-    let k = defs[i]
-    pe.ssa_vals.remove(k)
-    pe.rc_slot_registered.remove(k)
-    pe.borrow_anchors.remove(k)
-    pe.var_aliases.remove(k)
+  while i < keys.length() {
+    let k = keys[i]
+    snaps.push(PirBceKeySnap::{
+      key: k,
+      ssa_val: pe.ssa_vals.get(k),
+      rc_reg: pe.rc_slot_registered.get(k),
+      borrow_anchor: pe.borrow_anchors.get(k),
+      var_alias: pe.var_aliases.get(k),
+    })
+    i = i + 1
+  }
+  snaps
+}
+
+///|
+fn pir_restore_bce_emit_keys(pe : PirEmit, snaps : Array[PirBceKeySnap]) -> Unit {
+  let mut i = 0
+  while i < snaps.length() {
+    let s = snaps[i]
+    let k = s.key
+    match s.ssa_val {
+      Some(v) => pe.ssa_vals.set(k, v)
+      None => pe.ssa_vals.remove(k)
+    }
+    match s.rc_reg {
+      Some(v) => pe.rc_slot_registered.set(k, v)
+      None => pe.rc_slot_registered.remove(k)
+    }
+    match s.borrow_anchor {
+      Some(v) => pe.borrow_anchors.set(k, v)
+      None => pe.borrow_anchors.remove(k)
+    }
+    match s.var_alias {
+      Some(v) => pe.var_aliases.set(k, v)
+      None => pe.var_aliases.remove(k)
+    }
     i = i + 1
   }
 }
@@ -8549,22 +8597,26 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   }
   let saved_lin = pe.bce_lin_env
   pe.bce_lin_env = Map([])
-  // Collect all local variable names defined inside `wm.wbody` + `wm.prefix`
-  // in `O(|wbody|)` so we can clear their entries between `@wh_fast` and
-  // `@wh_slow` (and after `@wh_slow`) with zero whole-function map cloning.
+  // Snapshot only the `O(|wbody|)` keys defined/written inside `wm.wbody` +
+  // `wm.prefix` (preserving exact pre-loop presence/value for both inner and
+  // outer variables) and restore them between `@wh_fast` and `@wh_slow` (and
+  // after `@wh_slow`) with zero whole-function map cloning.
   let body_defs : Array[String] = []
+  let body_seen : Map[String, Bool] = Map([])
   let mut pdi = 0
   while pdi < wm.prefix.length() {
     match wm.prefix[pdi] {
       LSCall(pdest, _, _, _, _, _, _) =>
-        if pdest.length() > 0 {
+        if pdest.length() > 0 && !body_seen.contains(pdest) {
+          body_seen.set(pdest, true)
           body_defs.push(pdest)
         }
       _ => ()
     }
     pdi = pdi + 1
   }
-  pir_collect_body_local_defs_block(wm.wbody, pe.mut_vars, body_defs)
+  pir_collect_body_defs_all_block(wm.wbody, body_seen, body_defs)
+  let key_snaps = pir_snapshot_bce_emit_keys(pe, body_defs)
   let pre_pinned_keys = if pe.pinned_borrow_anchors.length() > 0 {
     pe.pinned_borrow_anchors.keys()
   } else {
@@ -8597,7 +8649,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
     gi = gi + 1
   }
   pe.bce_lin_env = saved_lin
-  pir_clear_body_local_emit_state(pe, body_defs)
+  pir_restore_bce_emit_keys(pe, key_snaps)
   pir_restore_pinned_anchors(pe, pre_pinned_keys)
   pir_clear_oob_cache(pe)
 
@@ -8623,7 +8675,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   qbe_emit_lbl(g, l_scond)
   pir_emit_while_cond_prefix(pe, wm.prefix)
   pir_emit_cond_branch(pe, wm.cond, l_slow, l_end)
-  pir_clear_body_local_emit_state(pe, body_defs)
+  pir_restore_bce_emit_keys(pe, key_snaps)
   pir_restore_pinned_anchors(pe, pre_pinned_keys)
   pe.in_bce_versioned = false
   pir_clear_oob_cache(pe)

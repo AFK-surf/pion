@@ -750,6 +750,47 @@ fn p23c_nested_bce(data : FixedArray[Int], xs : Array[Int], n : Int) -> Int {
   s + acc.length()
 }
 
+fn p23d_mk_str(x : Int) -> String {
+  "v_" + x.to_string() + "_payload"
+}
+
+fn p23d_bce_slow_rc_match(xs : FixedArray[Int], n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if i >= xs.length() {
+      break
+    }
+    let v = xs[i]
+    let d = if v % 2 == 0 { Dir::North } else { Dir::South }
+    let s = match d {
+      North => p23d_mk_str(v)
+      _ => p23d_mk_str(v + 1)
+    }
+    acc = acc + s.length()
+    i += 1
+  }
+  acc
+}
+
+fn p23d_bce_slow_rc_call(xs : FixedArray[Int], n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if i >= xs.length() {
+      break
+    }
+    let v = xs[i]
+    let mut t = p23d_mk_str(v)
+    if v > 2 {
+      t = p23d_mk_str(v + 3)
+    }
+    acc = acc + t.length()
+    i += 1
+  }
+  acc
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -815,6 +856,7 @@ pub fn main(world : World) -> Int {
   nd[3] = 4
   let nxs : Array[Int] = [10, 20, 30]
   io_println(world, "p23c_nbce:" + p23c_nested_bce(nd, nxs, 2).to_string() + "," + p23c_nested_bce(nd, [9, 8], 3).to_string())
+  io_println(world, "p23d_rc:" + p23d_bce_slow_rc_match(nd, 5).to_string() + "," + p23d_bce_slow_rc_call(nd, 5).to_string())
   0
 }
 PION
