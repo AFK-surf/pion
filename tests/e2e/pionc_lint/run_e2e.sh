@@ -1038,9 +1038,12 @@ if [ "$CORE_LINT_RC" -ne 0 ] && [ "$CORE_LINT_RC" -ne 1 ]; then
   echo "FAIL: unexpected exit code $CORE_LINT_RC from core dogfood lint" >&2
   exit 1
 fi
-python3 - "$CORE_LINT_OUT" "$ROOT_DIR/compiler/src/core" "$CORE_LINT_RC" <<'PYEOF'
+# Pass the dogfood JSON through a file: it can exceed the per-argument limit (128 KiB on Linux).
+printf '%s' "$CORE_LINT_OUT" > "$TMP_DIR/core_lint.json"
+python3 - "$TMP_DIR/core_lint.json" "$ROOT_DIR/compiler/src/core" "$CORE_LINT_RC" <<'PYEOF'
 import glob, json, os, sys
-d = json.loads(sys.argv[1])
+with open(sys.argv[1]) as f:
+    d = json.load(f)
 rc = int(sys.argv[3])
 assert "error" not in d, f"unexpected error field in core dogfood JSON: {d}"
 assert isinstance(d.get("ok"), bool), f"missing/non-bool ok in core dogfood JSON: {d}"

@@ -1,6 +1,6 @@
 ///|
 /// Built-in independent linter module for `pionc lint`.
-/// Enforces 8 mandatory, zero-configuration rules (`L_*`) strictly read-only
+/// Enforces 9 mandatory, zero-configuration rules (`L_*`) strictly read-only
 /// on top of `CheckedPackage` (`pkg`, `tc`) and original on-disk source texts.
 
 ///|
@@ -1467,6 +1467,8 @@ fn lint_check_imports(
 // =============================================================================
 // Rules 3, 4, 5, 6, 8: L_UNUSED_LOCAL, L_UNUSED_MUT, L_UNREACHABLE_CODE,
 //                      L_SELF_ASSIGN, L_RC_CLOSURE_CYCLE
+// (the same walk also collects Rule 9 L_REDUNDANT_DISCARD candidates; see the
+// Rule 9 section below)
 // =============================================================================
 
 ///|
@@ -1500,6 +1502,9 @@ struct LintDeclCtx {
   /// Single-pass active closure capture accumulators and enclosing-local ID ceilings.
   closure_cap_stack : Array[Array[Int]]
   closure_min_local_id : Array[Int]
+  /// Rule 9 candidates (`L_REDUNDANT_DISCARD`), turned into diagnostics with
+  /// source-checked edits by `lint_finalize_decl_locals`.
+  discards : Array[LintDiscard]
   out : Array[Diagnostic]
 }
 
@@ -1889,7 +1894,7 @@ fn lint_bind_local(
   is_slet : Bool,
   sp : Span,
 ) -> Unit {
-  let _ = lint_bind_local_id(ctx, name, is_mut, is_slet, sp)
+  lint_bind_local_id(ctx, name, is_mut, is_slet, sp)
 }
 
 ///|
@@ -2799,6 +2804,16 @@ fn lint_bind_cond_is_shadows(ctx : LintDeclCtx, e : Expr) -> Unit {
 
 ///|
 fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Array[Int] {
+  lint_walk_block_ex(ctx, stmts, false)
+}
+
+///|
+/// `tail_discarded` is true only for blocks the checker checks with no
+/// expected type and a dropped tail (loop, `bench_loop` and `test` bodies),
+/// where Rule 9 may also rewrite the tail statement. `-> Unit` fn bodies are
+/// excluded: their tail is checked against `Unit`, which can re-bind a generic
+/// call's return type (`let _ = id(42)` -> `id(42)` would not type-check).
+fn lint_walk_block_ex(ctx : LintDeclCtx, stmts : Array[Stmt], tail_discarded : Bool) -> Array[Int] {
   lint_push_scope(ctx)
   let mut diverged = false
   let mut reported_unreachable = false
@@ -2818,6 +2833,9 @@ fn lint_walk_block(ctx : LintDeclCtx, stmts : Array[Stmt]) -> Array[Int] {
           "remove the unreachable code or fix the preceding control flow",
         ),
       )
+    }
+    if i + 1 < stmts.length() || tail_discarded {
+      lint_note_redundant_discard(ctx, s)
     }
     let scaps = lint_walk_stmt(ctx, s)
     if i + 1 == stmts.length() {
@@ -2971,7 +2989,7 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
           lint_check_rc_cycle_write(ctx, name, rhs_caps, true, sp)
         }
         None => {
-          let _ = lint_walk_expr(ctx, lhs)
+          lint_walk_expr(ctx, lhs)
           if rhs_caps.length() > 0 {
             match lint_rc_write_target_root(ctx, lhs) {
               Some(root_name) =>
@@ -2984,7 +3002,7 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
       LINT_NO_CAPS
     }
     SCompoundAssign(_, lhs, rhs, _) => {
-      let _ = lint_walk_expr(ctx, rhs)
+      lint_walk_expr(ctx, rhs)
       match lint_expr_ident_name(lhs) {
         Some(name) => {
           lint_mark_mut_needed(ctx, name)
@@ -2997,49 +3015,49 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
       LINT_NO_CAPS
     }
     SGuard(cond, else_b, _) => {
-      let _ = lint_walk_expr(ctx, cond)
-      let _ = lint_walk_block(ctx, else_b)
+      lint_walk_expr(ctx, cond)
+      lint_walk_block(ctx, else_b)
       if lint_expr_has_is(cond) {
         lint_bind_cond_is_shadows(ctx, cond)
       }
       LINT_NO_CAPS
     }
     SWhile(cond, body, _) => {
-      let _ = lint_walk_expr(ctx, cond)
+      lint_walk_expr(ctx, cond)
       if lint_expr_has_is(cond) {
         lint_push_scope(ctx)
         lint_bind_cond_is_shadows(ctx, cond)
-        let _ = lint_walk_block(ctx, body)
+        lint_walk_block_ex(ctx, body, true)
         lint_pop_scope(ctx)
       } else {
-        let _ = lint_walk_block(ctx, body)
+        let _ = lint_walk_block_ex(ctx, body, true)
       }
       LINT_NO_CAPS
     }
     SBenchLoop(body, _) => {
-      let _ = lint_walk_block(ctx, body)
+      lint_walk_block_ex(ctx, body, true)
       LINT_NO_CAPS
     }
     SFor(init_s, cond, step_s, body, _) => {
       lint_push_scope(ctx)
-      let _ = lint_walk_stmt(ctx, init_s)
-      let _ = lint_walk_expr(ctx, cond)
-      let _ = lint_walk_block(ctx, body)
-      let _ = lint_walk_stmt(ctx, step_s)
+      lint_walk_stmt(ctx, init_s)
+      lint_walk_expr(ctx, cond)
+      lint_walk_block_ex(ctx, body, true)
+      lint_walk_stmt(ctx, step_s)
       lint_pop_scope(ctx)
       LINT_NO_CAPS
     }
     SForRange(vname, start_e, end_e, _, body, sp) => {
-      let _ = lint_walk_expr(ctx, start_e)
-      let _ = lint_walk_expr(ctx, end_e)
+      lint_walk_expr(ctx, start_e)
+      lint_walk_expr(ctx, end_e)
       lint_push_scope(ctx)
       lint_bind_local(ctx, vname, false, false, sp)
-      let _ = lint_walk_block(ctx, body)
+      lint_walk_block_ex(ctx, body, true)
       lint_pop_scope(ctx)
       LINT_NO_CAPS
     }
     SForIn(kname, vname, iter_e, body, sp) => {
-      let _ = lint_walk_expr(ctx, iter_e)
+      lint_walk_expr(ctx, iter_e)
       lint_push_scope(ctx)
       if kname.length() > 0 {
         lint_bind_local(ctx, kname, false, false, sp)
@@ -3047,7 +3065,7 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
       if vname.length() > 0 {
         lint_bind_local(ctx, vname, false, false, sp)
       }
-      let _ = lint_walk_block(ctx, body)
+      lint_walk_block_ex(ctx, body, true)
       lint_pop_scope(ctx)
       LINT_NO_CAPS
     }
@@ -3063,8 +3081,8 @@ fn lint_walk_stmt(ctx : LintDeclCtx, s : Stmt) -> Array[Int] {
     SBreak(_) => LINT_NO_CAPS
     SContinue(_) => LINT_NO_CAPS
     SDebugAssert(cond, msg, _) => {
-      let _ = lint_walk_expr(ctx, cond)
-      let _ = lint_walk_expr(ctx, msg)
+      lint_walk_expr(ctx, cond)
+      lint_walk_expr(ctx, msg)
       LINT_NO_CAPS
     }
     SExpr(e, _) => lint_walk_expr(ctx, e)
@@ -3087,7 +3105,7 @@ fn lint_walk_exprs_union(ctx : LintDeclCtx, es : Array[Expr]) -> Array[Int] {
 fn lint_walk_exprs(ctx : LintDeclCtx, es : Array[Expr]) -> Unit {
   let mut i = 0
   while i < es.length() {
-    let _ = lint_walk_expr(ctx, es[i])
+    lint_walk_expr(ctx, es[i])
     i = i + 1
   }
 }
@@ -3121,15 +3139,15 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     EPath(_, _, _) => LINT_NO_CAPS
     EDotVariant(_, args, _) => lint_walk_exprs_union(ctx, args)
     EUnary(_, inner, _) => {
-      let _ = lint_walk_expr(ctx, inner)
+      lint_walk_expr(ctx, inner)
       LINT_NO_CAPS
     }
     EBinary(op, lhs, rhs, _) => {
-      let _ = lint_walk_expr(ctx, lhs)
+      lint_walk_expr(ctx, lhs)
       if op == "&&" && lint_expr_has_is(lhs) {
         lint_push_scope(ctx)
         lint_bind_cond_is_shadows(ctx, lhs)
-        let _ = lint_walk_expr(ctx, rhs)
+        lint_walk_expr(ctx, rhs)
         lint_pop_scope(ctx)
       } else {
         let _ = lint_walk_expr(ctx, rhs)
@@ -3137,7 +3155,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       LINT_NO_CAPS
     }
     ECall(callee, args, _) => {
-      let _ = lint_walk_expr(ctx, callee)
+      lint_walk_expr(ctx, callee)
       if lint_is_enum_variant_ctor(ctx, callee) {
         lint_walk_exprs_union(ctx, args)
       } else {
@@ -3146,11 +3164,11 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       }
     }
     EField(obj, _, _) => {
-      let _ = lint_walk_expr(ctx, obj)
+      lint_walk_expr(ctx, obj)
       LINT_NO_CAPS
     }
     EMethodCall(obj, mname, args, sp) => {
-      let _ = lint_walk_expr(ctx, obj)
+      lint_walk_expr(ctx, obj)
       let mut arg0_caps = LINT_NO_CAPS
       let mut arg1_caps = LINT_NO_CAPS
       let mut ai = 0
@@ -3187,8 +3205,8 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       LINT_NO_CAPS
     }
     EIndex(obj, idx, _) => {
-      let _ = lint_walk_expr(ctx, obj)
-      let _ = lint_walk_expr(ctx, idx)
+      lint_walk_expr(ctx, obj)
+      lint_walk_expr(ctx, idx)
       LINT_NO_CAPS
     }
     EArrayLit(es, _) => lint_walk_exprs_union(ctx, es)
@@ -3208,7 +3226,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     ETuple(es, _) => lint_walk_exprs_union(ctx, es)
     EBlock(stmts, _) => lint_walk_block(ctx, stmts)
     EIf(cond, then_s, else_opt, _) => {
-      let _ = lint_walk_expr(ctx, cond)
+      lint_walk_expr(ctx, cond)
       let pre_had = ctx.retained_caps.length() > 0
       let pre_map = if pre_had {
         lint_clone_caps_map(ctx.retained_caps)
@@ -3246,7 +3264,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       }
     }
     EMatch(scrut, arms, _) => {
-      let _ = lint_walk_expr(ctx, scrut)
+      lint_walk_expr(ctx, scrut)
       let pre_had = ctx.retained_caps.length() > 0
       let pre_map = if pre_had {
         lint_clone_caps_map(ctx.retained_caps)
@@ -3266,7 +3284,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
         lint_bind_match_pat(ctx, arms[i].pat)
         match arms[i].guard_expr {
           Some(ge) => {
-            let _ = lint_walk_expr(ctx, ge)
+            lint_walk_expr(ctx, ge)
             if lint_expr_has_is(ge) {
               lint_bind_cond_is_shadows(ctx, ge)
             }
@@ -3295,7 +3313,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       acc
     }
     EIs(scrut, pat, _) => {
-      let _ = lint_walk_expr(ctx, scrut)
+      lint_walk_expr(ctx, scrut)
       lint_bind_is_pat(ctx, pat)
       LINT_NO_CAPS
     }
@@ -3322,25 +3340,25 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
         lint_bind_exempt(ctx, params[i].name)
         i = i + 1
       }
-      let _ = lint_walk_block(ctx, body)
+      lint_walk_block(ctx, body)
       lint_pop_scope(ctx)
       if pre_had {
         ctx.retained_caps = pre_map
       } else if ctx.retained_caps.length() > 0 {
         ctx.retained_caps = Map([])
       }
-      let _ = ctx.closure_min_local_id.pop()
-      let _ = ctx.closure_cap_stack.pop()
+      ctx.closure_min_local_id.pop()
+      ctx.closure_cap_stack.pop()
       lint_expand_retained_from_ids(ctx, cap_acc, true)
     }
     EScope(w, f, _) => {
-      let _ = lint_walk_expr(ctx, w)
-      let _ = lint_walk_expr(ctx, f)
+      lint_walk_expr(ctx, w)
+      lint_walk_expr(ctx, f)
       LINT_NO_CAPS
     }
     ESpawn(s, f, _) => {
-      let _ = lint_walk_expr(ctx, s)
-      let _ = lint_walk_expr(ctx, f)
+      lint_walk_expr(ctx, s)
+      lint_walk_expr(ctx, f)
       LINT_NO_CAPS
     }
     EMove(inner, _) => lint_walk_expr(ctx, inner)
@@ -3352,7 +3370,7 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     }
     ENamedArg(_, _, arg_e, _) => lint_walk_expr(ctx, arg_e)
     EMutArg(place, _) => {
-      let _ = lint_walk_expr(ctx, place)
+      lint_walk_expr(ctx, place)
       match lint_place_root_ident(place) {
         Some(root_name) => lint_mark_mut_needed(ctx, root_name)
         None => lint_mark_all_active_mut_needed(ctx)
@@ -3443,6 +3461,272 @@ fn lint_make_remove_mut_edit(
 }
 
 ///|
+// =============================================================================
+// Rule 9: L_REDUNDANT_DISCARD
+// =============================================================================
+
+///|
+/// A Rule 9 candidate: `kind == 0` is `let _ = <call>` at the `let` span,
+/// `kind == 1` is a statement `<expr> |> ignore` at the `|>` span.
+struct LintDiscard {
+  kind : Int
+  sp : Span
+  ty : Ty
+}
+
+///|
+/// Static type of a discarded value when dropping the discard is provably a
+/// no-op: known (recorded by the checker), not `Result` (`E_UNHANDLED_RESULT`),
+/// not `Never`, and fully resolved. Anything else fails open (`None`).
+fn lint_discard_ty(tc : TypeChecker, e : Expr) -> Option[Ty] {
+  match tc_expr_ty_get(tc, expr_span(e)) {
+    Some(ty) =>
+      match ty {
+        TResult(_, _) | TError | TNever => None
+        _ => if ty_has_unresolved(ty) { None } else { Some(ty) }
+      }
+    None => None
+  }
+}
+
+///|
+/// True when `ignore` resolves to the builtin (no local, const, fn or extern
+/// fn named `ignore` shadows it).
+fn lint_ignore_is_builtin(ctx : LintDeclCtx) -> Bool {
+  // Any binding named `ignore` in scope (including `-1` exempt params and `-2`
+  // `is`-pattern shadows, which `lint_lookup_scope` skips) is a user call.
+  let mut i = 0
+  while i < ctx.scopes.length() {
+    if ctx.scopes[i].contains("ignore") {
+      return false
+    }
+    i = i + 1
+  }
+  !ctx.is_bindings.contains("ignore") &&
+  !ctx.tc.fns.contains("ignore") &&
+  !ctx.tc.extern_fns.contains("ignore") &&
+  !ctx.tc.consts.contains("ignore")
+}
+
+///|
+/// Records `let _ = <call>` (no annotation) and `<expr> |> ignore` statements
+/// whose discard is redundant: Pion already drops the value of any non-`Result`
+/// expression statement. `let _ = <ident>` / `<ident> |> ignore`, annotated
+/// `let _ : T = ...` (static type assertions) and `Result` values are kept.
+fn lint_note_redundant_discard(ctx : LintDeclCtx, s : Stmt) -> Unit {
+  match s {
+    SLet(name, is_mut, TyMissing(_), init, sp) =>
+      if name == "_" && !is_mut {
+        match init {
+          ECall(_, _, _) | EMethodCall(_, _, _, _) =>
+            match lint_discard_ty(ctx.tc, init) {
+              Some(ty) => ctx.discards.push(LintDiscard::{ kind: 0, sp: sp, ty: ty })
+              None => ()
+            }
+          _ => ()
+        }
+      }
+    SExpr(ECall(EIdent(callee, _), args, csp), _) =>
+      if callee == "ignore" && args.length() == 1 && lint_ignore_is_builtin(ctx) {
+        match args[0] {
+          EIdent(_, _)
+          | EBlock(_, _)
+          | EIf(_, _, _, _)
+          | EMatch(_, _, _)
+          | EScope(_, _, _)
+          | ESpawn(_, _, _)
+          | EClosure(_, _, _, _) => ()
+          arg =>
+            match lint_discard_ty(ctx.tc, arg) {
+              Some(ty) => ctx.discards.push(LintDiscard::{ kind: 1, sp: csp, ty: ty })
+              None => ()
+            }
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+fn lint_is_ident_start(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+///|
+fn lint_skip_ws(src : String, start : Int) -> Int {
+  let mut i = start
+  while i < src.length() {
+    let c = str_code_at(src, i)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+/// Keywords that would change how a statement starting with them parses.
+fn lint_is_stmt_keyword_at(src : String, pos : Int) -> Bool {
+  let kws = [
+    "if", "match", "fn", "scope", "spawn", "move", "guard", "while", "for", "let",
+    "return", "break", "continue", "bench", "bench_loop", "debug_assert", "loop",
+  ]
+  let mut i = 0
+  while i < kws.length() {
+    if lint_match_keyword_at(src, pos, kws[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// `"machine"` edit deleting `let _ = ` (whitespace only between tokens) when
+/// the initializer then starts the statement with a plain identifier/path.
+fn lint_make_drop_let_discard_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 0 || !lint_match_keyword_at(src, off0, "let") {
+    return None
+  }
+  let p = lint_skip_ws(src, off0 + 3)
+  if !lint_match_keyword_at(src, p, "_") {
+    return None
+  }
+  let q = lint_skip_ws(src, p + 1)
+  if q >= src.length() || str_code_at(src, q) != 61 {
+    return None
+  }
+  if q + 1 < src.length() && str_code_at(src, q + 1) == 61 {
+    return None
+  }
+  let init_off = lint_skip_ws(src, q + 1)
+  if init_off >= src.length() ||
+    !lint_is_ident_start(str_code_at(src, init_off)) ||
+    lint_is_stmt_keyword_at(src, init_off) {
+    return None
+  }
+  let pos = lint_offset_to_line_col(starts, off0)
+  let end_pos = lint_offset_to_line_col(starts, init_off)
+  Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+}
+
+///|
+/// `"machine"` edit deleting a statement's trailing `|> ignore`:
+/// - `|>` after code on its line: delete the horizontal whitespace before
+///   `|>` through `ignore` (`f() |> ignore; g()` -> `f(); g()`);
+/// - `|>` first on its line: delete that whole line, only when nothing but
+///   whitespace follows `ignore` on it (never crosses into the previous line,
+///   which may end in a `//` comment, and never strands `; g()` or `}`).
+/// Anything else gets no edit (and therefore no diagnostic).
+fn lint_make_drop_pipe_ignore_edit(
+  src : String,
+  starts : Array[Int],
+  sp : Span,
+) -> Option[TextEdit] {
+  let off0 = lint_line_col_to_offset(src, starts, sp.line, sp.col)
+  if off0 < 1 ||
+    off0 + 1 >= src.length() ||
+    str_code_at(src, off0) != 124 ||
+    str_code_at(src, off0 + 1) != 62 {
+    return None
+  }
+  let mut p = off0 + 2
+  while p < src.length() && (str_code_at(src, p) == 32 || str_code_at(src, p) == 9) {
+    p = p + 1
+  }
+  if !lint_match_keyword_at(src, p, "ignore") {
+    return None
+  }
+  let end_ig = p + 6
+  let mut b = off0
+  while b > 0 && (str_code_at(src, b - 1) == 32 || str_code_at(src, b - 1) == 9) {
+    b = b - 1
+  }
+  if b == 0 {
+    return None
+  }
+  let prev = str_code_at(src, b - 1)
+  if prev != 10 && prev != 13 {
+    let pos = lint_offset_to_line_col(starts, b)
+    let end_pos = lint_offset_to_line_col(starts, end_ig)
+    return Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+  }
+  // `|>` starts its line: the rest of the line after `ignore` must be blank.
+  let mut q = end_ig
+  while q < src.length() && (str_code_at(src, q) == 32 || str_code_at(src, q) == 9 || str_code_at(src, q) == 13) {
+    q = q + 1
+  }
+  if q < src.length() && str_code_at(src, q) != 10 {
+    return None
+  }
+  let line_end = if q < src.length() { q + 1 } else { q }
+  let pos = lint_offset_to_line_col(starts, b)
+  let end_pos = lint_offset_to_line_col(starts, line_end)
+  Some(text_edit_replace(sp.file, pos.line, pos.col, end_pos.line, end_pos.col, "", "machine"))
+}
+
+///|
+/// Emits `L_REDUNDANT_DISCARD` only where the source-checked `"machine"` edit
+/// exists, so every diagnostic is fixable by `pionc lint --fix`.
+fn lint_finalize_discards(
+  ctx : LintDeclCtx,
+  raw_sources : Map[String, String],
+  idx_cache : Map[String, LintFileIndex],
+) -> Unit {
+  let mut i = 0
+  while i < ctx.discards.length() {
+    let d = ctx.discards[i]
+    match lint_get_file_index(raw_sources, idx_cache, d.sp.file) {
+      Some(fidx) => {
+        let tys = ty_to_string(d.ty)
+        if d.kind == 0 {
+          match lint_make_drop_let_discard_edit(fidx.src, fidx.starts, d.sp) {
+            Some(e) =>
+              ctx.out.push(
+                lint_diag_with_edit(
+                  d.sp,
+                  "L_REDUNDANT_DISCARD",
+                  "redundant `let _ =`: a `" + tys + "` expression statement already drops its value",
+                  "bare expression statement",
+                  "let _ = <" + tys + ">",
+                  "remove `let _ = ` and keep the call as a statement",
+                  Some(e),
+                ),
+              )
+            None => ()
+          }
+        } else {
+          match lint_make_drop_pipe_ignore_edit(fidx.src, fidx.starts, d.sp) {
+            Some(e) =>
+              ctx.out.push(
+                lint_diag_with_edit(
+                  d.sp,
+                  "L_REDUNDANT_DISCARD",
+                  "redundant `|> ignore`: a `" + tys + "` expression statement already drops its value",
+                  "bare expression statement",
+                  "<" + tys + "> |> ignore",
+                  "remove `|> ignore` and keep the expression as a statement",
+                  Some(e),
+                ),
+              )
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
 fn lint_finalize_decl_locals(
   ctx : LintDeclCtx,
   raw_sources : Map[String, String],
@@ -3511,6 +3795,7 @@ fn lint_finalize_decl_locals(
     }
     i = i + 1
   }
+  lint_finalize_discards(ctx, raw_sources, idx_cache)
 }
 
 ///|
@@ -3545,6 +3830,7 @@ fn lint_check_fn_decl(
     alias_of: Map([]),
     closure_cap_stack: [],
     closure_min_local_id: [],
+    discards: [],
     out: out,
   }
   lint_push_scope(ctx)
@@ -3556,10 +3842,10 @@ fn lint_check_fn_decl(
       }
       None => ()
     }
-    let _ = lint_bind_local_id_ex(ctx, fd.params[i].name, fd.params[i].is_mut, false, true, fd.params[i].span)
+    lint_bind_local_id_ex(ctx, fd.params[i].name, fd.params[i].is_mut, false, true, fd.params[i].span)
     i = i + 1
   }
-  let _ = lint_walk_block(ctx, fd.body)
+  lint_walk_block(ctx, fd.body)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -3592,6 +3878,7 @@ fn lint_check_extern_fn_decl(
     alias_of: Map([]),
     closure_cap_stack: [],
     closure_min_local_id: [],
+    discards: [],
     out: out,
   }
   lint_push_scope(ctx)
@@ -3603,10 +3890,10 @@ fn lint_check_extern_fn_decl(
       }
       None => ()
     }
-    let _ = lint_bind_local_id_ex(ctx, ef.params[i].name, ef.params[i].is_mut, false, true, ef.params[i].span)
+    lint_bind_local_id_ex(ctx, ef.params[i].name, ef.params[i].is_mut, false, true, ef.params[i].span)
     i = i + 1
   }
-  let _ = lint_walk_block(ctx, ef.body)
+  lint_walk_block(ctx, ef.body)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -3635,10 +3922,11 @@ fn lint_check_const_decl(
     alias_of: Map([]),
     closure_cap_stack: [],
     closure_min_local_id: [],
+    discards: [],
     out: out,
   }
   lint_push_scope(ctx)
-  let _ = lint_walk_expr(ctx, cd.value)
+  lint_walk_expr(ctx, cd.value)
   lint_pop_scope(ctx)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
@@ -3665,9 +3953,10 @@ fn lint_check_test_decl(
     alias_of: Map([]),
     closure_cap_stack: [],
     closure_min_local_id: [],
+    discards: [],
     out: out,
   }
-  let _ = lint_walk_block(ctx, td.body)
+  lint_walk_block_ex(ctx, td.body, true)
   lint_finalize_decl_locals(ctx, raw_sources, idx_cache)
 }
 
@@ -3719,7 +4008,7 @@ fn lint_check_file_lengths_list(
 // =============================================================================
 
 ///|
-/// Runs all 8 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
+/// Runs all 9 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
 /// `raw_sources` maps each file path to its original on-disk source (without any
 /// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
 /// for any additional `.pion` files in the same package (e.g. inactive `[targets]`

@@ -567,7 +567,7 @@ test "lint: L_UNREACHABLE_CODE positives, fn panic shadow, while true tail, and 
   let shadow_panic =
     "fn panic(msg : String) -> Int { msg.length() }\n" +
     "pub fn f() -> Int {\n" +
-    "  let _ = panic(\"not diverging\")\n" +
+    "  panic(\"not diverging\")\n" +
     "  42\n" +
     "}\n"
   let dsp = lt_lint_one(shadow_panic)
@@ -709,20 +709,20 @@ fn lt_try_read(path : String) -> String {
   if fp == ptr_null() {
     return ""
   }
-  let _ = lt_c_fseek(fp, 0L, 2)
+  lt_c_fseek(fp, 0L, 2)
   let sz = lt_c_ftell(fp)
-  let _ = lt_c_fseek(fp, 0L, 0)
+  lt_c_fseek(fp, 0L, 0)
   if sz <= 0L {
-    let _ = lt_c_fclose(fp)
+    lt_c_fclose(fp)
     return ""
   }
   let buf = lt_c_calloc(sz + 1L, 1L)
   if buf == ptr_null() {
-    let _ = lt_c_fclose(fp)
+    lt_c_fclose(fp)
     return ""
   }
-  let _ = lt_c_fread(buf, 1L, sz, fp)
-  let _ = lt_c_fclose(fp)
+  lt_c_fread(buf, 1L, sz, fp)
+  lt_c_fclose(fp)
   let out = cstr_to_str(buf)
   lt_c_free(buf)
   out
@@ -1177,4 +1177,249 @@ test "lint: L_RC_CLOSURE_CYCLE zero false positives (shadowing, if-is, &&-is, us
     "expected 0 L_UNUSED_LOCAL (if-is shadow must not alter L_UNUSED_LOCAL), got: " +
     check_result_to_json(diags),
   )
+}
+
+///|
+fn lt_codes_only(diags : Array[Diagnostic], code : String) -> Bool {
+  let mut i = 0
+  while i < diags.length() {
+    if diags[i].code != code {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+test "lint: L_REDUNDANT_DISCARD positives, nested blocks, machine fix idempotence" {
+  let prelude =
+    "struct V { n : Int }\n" +
+    "fn make_view() -> V { V::{ n: 1 } }\n" +
+    "fn V::pad(self : V, d : Double) -> V { V::{ n: self.n + d.to_int() } }\n" +
+    "fn f() -> Int { 3 }\n" +
+    "fn g(x : Int) -> Int { x + 1 }\n" +
+    "fn u() -> Unit { () }\n"
+  let body =
+    "pub fn run(xs : Array[Int], o : Option[Int], c : Bool) -> Int {\n" +
+    "  let _ = make_view().pad(8.0)\n" +
+    "  let _ = f()\n" +
+    "  make_view() |> ignore\n" +
+    "  let _ =\n" +
+    "    g(1)\n" +
+    "  f()\n" +
+    "    |> g\n" +
+    "    |> ignore\n" +
+    "  let _ = u()\n" +
+    "  if c {\n" +
+    "    let _ = f()\n" +
+    "    ()\n" +
+    "  }\n" +
+    "  while c {\n" +
+    "    let _ = g(2)\n" +
+    "  }\n" +
+    "  for i = 0; i < 2; i = i + 1 {\n" +
+    "    let _ = g(i)\n" +
+    "  }\n" +
+    "  for x in xs {\n" +
+    "    g(x) |> ignore\n" +
+    "  }\n" +
+    "  for i in 0..<2 {\n" +
+    "    let _ = g(i)\n" +
+    "  }\n" +
+    "  let k = fn(n : Int) -> Int {\n" +
+    "    let _ = g(n)\n" +
+    "    n\n" +
+    "  }\n" +
+    "  match o {\n" +
+    "    Some(v) => {\n" +
+    "      let _ = g(v)\n" +
+    "      v\n" +
+    "    }\n" +
+    "    None => k(0)\n" +
+    "  }\n" +
+    "}\n" +
+    "pub fn same_line(c : Bool) -> Int {\n" +
+    "  f() |> ignore; g(1)\n" +
+    "  f() // why\n" +
+    "    |> ignore\n" +
+    "  g(2)\n" +
+    "}\n"
+  let src = prelude + body
+  let d = lt_lint_one(src)
+  lt_assert(lt_codes_only(d, "L_REDUNDANT_DISCARD"), check_result_to_json(d))
+  lt_assert(lt_count_code(d, "L_REDUNDANT_DISCARD") == 15, check_result_to_json(d))
+  let mut i = 0
+  while i < d.length() {
+    lt_assert(d[i].edits.length() == 1, "machine edit: " + check_result_to_json(d))
+    lt_assert(d[i].edits[0].applicability == "machine", "machine applicability")
+    i = i + 1
+  }
+  let fixed = lt_apply_machine_edits(src, "main.pion", d)
+  let expect_body =
+    "pub fn run(xs : Array[Int], o : Option[Int], c : Bool) -> Int {\n" +
+    "  make_view().pad(8.0)\n" +
+    "  f()\n" +
+    "  make_view()\n" +
+    "  g(1)\n" +
+    "  f()\n" +
+    "    |> g\n" +
+    "  u()\n" +
+    "  if c {\n" +
+    "    f()\n" +
+    "    ()\n" +
+    "  }\n" +
+    "  while c {\n" +
+    "    g(2)\n" +
+    "  }\n" +
+    "  for i = 0; i < 2; i = i + 1 {\n" +
+    "    g(i)\n" +
+    "  }\n" +
+    "  for x in xs {\n" +
+    "    g(x)\n" +
+    "  }\n" +
+    "  for i in 0..<2 {\n" +
+    "    g(i)\n" +
+    "  }\n" +
+    "  let k = fn(n : Int) -> Int {\n" +
+    "    g(n)\n" +
+    "    n\n" +
+    "  }\n" +
+    "  match o {\n" +
+    "    Some(v) => {\n" +
+    "      g(v)\n" +
+    "      v\n" +
+    "    }\n" +
+    "    None => k(0)\n" +
+    "  }\n" +
+    "}\n" +
+    "pub fn same_line(c : Bool) -> Int {\n" +
+    "  f(); g(1)\n" +
+    "  f() // why\n" +
+    "  g(2)\n" +
+    "}\n"
+  assert_eq(fixed, prelude + expect_body)
+  // The fixed source type-checks and lints clean (fix is idempotent).
+  let d2 = lt_lint_one(fixed)
+  lt_assert(d2.length() == 0, "fixed source clean: " + check_result_to_json(d2))
+}
+
+///|
+test "lint: L_REDUNDANT_DISCARD zero false positives (idents, Result, annotations, tails, shadowed ignore)" {
+  let src =
+    "fn f() -> Int { 3 }\n" +
+    "fn r() -> Result[Int, String] { Ok(1) }\n" +
+    "pub fn keep(unused_param : Int, x : Int, c : Bool) -> Int {\n" +
+    "  let _ = unused_param\n" +
+    "  let _ = x\n" +
+    "  x |> ignore\n" +
+    "  let _ = r()\n" +
+    "  r() |> ignore\n" +
+    "  let _ : Int = f()\n" +
+    "  let _ = (f())\n" +
+    "  let _ = 5\n" +
+    "  let _ = if c { f() } else { 0 }\n" +
+    "  let _ = match c {\n" +
+    "    true => f()\n" +
+    "    false => 0\n" +
+    "  }\n" +
+    "  let _ = [f()]\n" +
+    "  let _ = /* keep */ f()\n" +
+    "  let v = if c {\n" +
+    "    let _ = f()\n" +
+    "  }\n" +
+    "  let w = {\n" +
+    "    let _ = f()\n" +
+    "  }\n" +
+    "  v\n" +
+    "  w\n" +
+    "  x\n" +
+    "}\n" +
+    "pub fn tail_val() -> Int {\n" +
+    "  let k = fn() {\n" +
+    "    let _ = f()\n" +
+    "  }\n" +
+    "  k()\n" +
+    "  f()\n" +
+    "}\n"
+  let d = lt_lint_one(src)
+  lt_assert(!lt_has_code(d, "L_REDUNDANT_DISCARD"), check_result_to_json(d))
+  // Tails of `-> Unit` fn bodies (and methods) are checked against `Unit`, which
+  // re-binds a generic call's return type: removing the discard would not check.
+  let tails =
+    "fn id[T](x : T) -> T { x }\n" +
+    "struct S { n : Int }\n" +
+    "fn S::get[T](self : S, x : T) -> T { x }\n" +
+    "fn tail_generic() -> Unit {\n" +
+    "  let _ = id(42)\n" +
+    "}\n" +
+    "fn tail_generic_pipe() -> Unit {\n" +
+    "  id(42) |> ignore\n" +
+    "}\n" +
+    "fn S::tail_method(self : S) -> Unit {\n" +
+    "  let _ = self.get(1)\n" +
+    "}\n" +
+    "fn tail_plain() -> Unit {\n" +
+    "  let _ = id(1)\n" +
+    "}\n" +
+    "pub fn run() -> Int {\n" +
+    "  tail_generic()\n" +
+    "  tail_generic_pipe()\n" +
+    "  S::{ n: 1 }.tail_method()\n" +
+    "  tail_plain()\n" +
+    "  1\n" +
+    "}\n"
+  let dt = lt_lint_one(tails)
+  lt_assert(!lt_has_code(dt, "L_REDUNDANT_DISCARD"), check_result_to_json(dt))
+  // The rewritten tails really do fail to check (the reason for the exemption).
+  let dtb = lt_lint_one(
+    "fn id[T](x : T) -> T { x }\nfn tail_generic() -> Unit {\n  id(42)\n}\n",
+  )
+  lt_assert(lt_has_code(dtb, "E_TYPE_MISMATCH"), check_result_to_json(dtb))
+  // `is`-pattern bindings named `ignore` (if / while / guard) are user calls.
+  let is_bound =
+    "fn f() -> Int { 3 }\n" +
+    "pub fn run(o : Option[(Int) -> Unit]) -> Int {\n" +
+    "  if o is Some(ignore) {\n" +
+    "    f() |> ignore\n" +
+    "    ()\n" +
+    "  }\n" +
+    "  while o is Some(ignore) {\n" +
+    "    f() |> ignore\n" +
+    "    break\n" +
+    "  }\n" +
+    "  guard o is Some(ignore) else {\n" +
+    "    return 0\n" +
+    "  }\n" +
+    "  f() |> ignore\n" +
+    "  1\n" +
+    "}\n"
+  let dib = lt_lint_one(is_bound)
+  lt_assert(!lt_has_code(dib, "L_REDUNDANT_DISCARD"), check_result_to_json(dib))
+  // A continuation-line `|> ignore` followed by more code on its line, after a
+  // line ending in a `//` comment, gets no edit and therefore no diagnostic
+  // (deleting the newline would pull that code into the comment).
+  let cont =
+    "fn f() -> Int { 3 }\n" +
+    "fn side_effect() -> Unit { () }\n" +
+    "pub fn run(c : Bool) -> Int {\n" +
+    "  f() // why\n" +
+    "    |> ignore; side_effect()\n" +
+    "  while c {\n" +
+    "    f() // why\n" +
+    "      |> ignore }\n" +
+    "  1\n" +
+    "}\n"
+  let dc = lt_lint_one(cont)
+  lt_assert(!lt_has_code(dc, "L_REDUNDANT_DISCARD"), check_result_to_json(dc))
+  // A user-defined `ignore` is a real call, never a redundant discard.
+  let shadow =
+    "fn ignore(x : Int) -> Unit { () }\n" +
+    "fn f() -> Int { 3 }\n" +
+    "pub fn run() -> Int {\n" +
+    "  f() |> ignore\n" +
+    "  1\n" +
+    "}\n"
+  let ds = lt_lint_one(shadow)
+  lt_assert(!lt_has_code(ds, "L_REDUNDANT_DISCARD"), check_result_to_json(ds))
 }
