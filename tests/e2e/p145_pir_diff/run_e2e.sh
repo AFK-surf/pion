@@ -3137,4 +3137,103 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% parity)"
+# Regression: closure-free `for i in 0..<n` must not pay an extra LSLet statement cost
+# that pushes borderline loops over the PIR 4x-unroll (`tap6v0`) or BCE (`tap36v4`) budget.
+cat > "$TMP_DIR/range_bce.pion" <<'PION'
+pub fn tap6v0(a : Array[Int], count : Int) -> Int {
+  let mut sum = 0
+  for i in 0..<count {
+    sum = sum + a[i]
+    sum = sum + a[i + 1] * 2
+    sum = sum + a[i + 2] * 3
+    sum = sum + a[i + 3] * 4
+    sum = sum + a[i + 4] * 5
+    sum = sum + a[i + 5] * 6
+  }
+  sum
+}
+
+pub fn tap36v4(a : Array[Int], count : Int) -> Int {
+  let mut sum = 0
+  for i in 0..<count {
+    sum = sum + a[i]
+    sum = sum + a[i + 1] * 2
+    sum = sum + a[i + 2] * 3
+    sum = sum + a[i + 3] * 4
+    sum = sum + a[i + 4] * 5
+    sum = sum + a[i + 5] * 6
+    sum = sum + a[i + 6] * 7
+    sum = sum + a[i + 7] * 8
+    sum = sum + a[i + 8] * 9
+    sum = sum + a[i + 9] * 10
+    sum = sum + a[i + 10] * 11
+    sum = sum + a[i + 11] * 12
+    sum = sum + a[i + 12] * 13
+    sum = sum + a[i + 13] * 14
+    sum = sum + a[i + 14] * 15
+    sum = sum + a[i + 15] * 16
+    sum = sum + a[i + 16] * 17
+    sum = sum + a[i + 17] * 18
+    sum = sum + a[i + 18] * 19
+    sum = sum + a[i + 19] * 20
+    sum = sum + a[i + 20] * 21
+    sum = sum + a[i + 21] * 22
+    sum = sum + a[i + 22] * 23
+    sum = sum + a[i + 23] * 24
+    sum = sum + a[i + 24] * 25
+    sum = sum + a[i + 25] * 26
+    sum = sum + a[i + 26] * 27
+    sum = sum + a[i + 27] * 28
+    sum = sum + a[i + 28] * 29
+    sum = sum + a[i + 29] * 30
+    sum = sum + a[i + 30] * 31
+    sum = sum + a[i + 31] * 32
+    sum = sum + a[i + 32] * 33
+    sum = sum + a[i + 33] * 34
+    sum = sum + a[i + 34] * 35
+    sum = sum + a[i + 35] * 36 + 1 + 1 + 1 + 1
+  }
+  sum
+}
+
+pub fn main(w : World) -> Int {
+  let a : Array[Int] = []
+  for i in 0..<64 { a.push(i + 1) }
+  io_println(w, tap6v0(a, 20).to_string() + "," + tap36v4(a, 20).to_string())
+  0
+}
+PION
+
+RBCE_BIN="$TMP_DIR/range_bce_rel"
+RBCE_SSA="$TMP_DIR/range_bce_rel.ssa"
+RBCE_ERR="$TMP_DIR/range_bce_rel.err"
+PION_CACHE_DIR="$TMP_DIR/cas_rbce" PION_PIR=1 PION_PIR_STATS=1 \
+  "$PIONC" build --release --emit-ssa "$RBCE_SSA" -o "$RBCE_BIN" "$TMP_DIR/range_bce.pion" 2> "$RBCE_ERR"
+RBCE_OUT="$("$RBCE_BIN")"
+if [ "$RBCE_OUT" != "5810,450740" ]; then
+  echo "FAIL: range_bce output got '$RBCE_OUT', want '5810,450740'" >&2
+  exit 1
+fi
+RBCE_HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$RBCE_ERR" | head -n 1)"
+RBCE_FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$RBCE_ERR" | head -n 1)"
+if [ "$RBCE_HITS" != "3" ] || [ "$RBCE_FALLS" != "0" ]; then
+  cat "$RBCE_ERR" >&2
+  echo "FAIL: range_bce expected hits=3 fallbacks=0, got hits='$RBCE_HITS' fallbacks='$RBCE_FALLS'" >&2
+  exit 1
+fi
+awk '
+  /^export function .* \$pion_fn_tap6v0\(/ { in6=1; next }
+  /^export function .* \$pion_fn_tap36v4\(/ { in36=1; next }
+  /^}/ { in6=0; in36=0; next }
+  in6 && /@wh_fast/ { f6=1 }
+  in6 && /@wh_u4/ { u6=1 }
+  in36 && /@wh_fast/ { f36=1 }
+  END {
+    if (!f6 || !u6 || !f36) {
+      printf("FAIL: range_bce missing fast/unroll labels: tap6_fast=%d tap6_u4=%d tap36_fast=%d\n", f6, u6, f36) > "/dev/stderr"
+      exit 1
+    }
+  }
+' "$RBCE_SSA"
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE parity)"
