@@ -2254,3 +2254,121 @@ test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
   // Verify PR #415 Nit: PIR_INLINE_CAND_EVALS stays 0 during normal compilation when not explicitly armed.
   assert_eq(PIR_INLINE_CAND_EVALS.load(), 0)
 }
+
+///|
+test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and short-circuit cond-branch" {
+  let src =
+    #|struct Edge { first_y : Int; mut next : Int }
+    #|pub fn byte_store_peel(dst : FixedArray[Byte], bs : Bytes, v : Int, n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    dst[i] = ((v + i) & 0xFFFF & 0xFF).to_byte()
+    #|    bs[i] = ((v ^ i) & 0xFF).to_byte()
+    #|    i = i + 1
+    #|  }
+    #|}
+    #|pub fn float_to_byte_sat(dst : FixedArray[Byte], f : Float) -> Unit {
+    #|  dst[0] = f as Byte
+    #|}
+    #|pub fn float_ctors(x : Int, d : Double, bits : Int) -> Float {
+    #|  Float::from_int(x) + Float::from_double(d) + Float32::from_int(x + 1) + Float32::from_double(d * 0.5) + Float32::from_bits(bits)
+    #|}
+    #|pub fn walk_edges_like(edges : Array[Edge], cur_y : Int, mut cur : Int, prev : Int, nxt : Int) -> Int {
+    #|  let mut steps = 0
+    #|  while edges[cur].first_y <= cur_y {
+    #|    edges[prev].next = nxt
+    #|    cur = edges[cur].next
+    #|    steps = steps + 1
+    #|    if steps > 8 { break }
+    #|  }
+    #|  steps
+    #|}
+    #|pub fn static_bce_str(s : String) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < s.length() {
+    #|    let b = s.code_unit_at(i)
+    #|    if b < 48 || b > 57 { break }
+    #|    acc = acc * 10 + (b - 48)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn stale_len_must_keep_slow(xs : Array[Int]) -> Int {
+    #|  let n = xs.length()
+    #|  xs.clear()
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < n {
+    #|    sum = sum + xs[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn range_cond_branch(b0 : Int, flag : Bool, xs : Array[Int], idx : Int) -> Int {
+    #|  let want = if b0 >= 194 && b0 <= 223 {
+    #|    2
+    #|  } else if b0 >= 224 && b0 <= 239 {
+    #|    3
+    #|  } else if b0 >= 240 && b0 <= 244 {
+    #|    4
+    #|  } else {
+    #|    0
+    #|  }
+    #|  if !flag || xs[idx] > 0 {
+    #|    want + xs[idx]
+    #|  } else {
+    #|    want
+    #|  }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p34_hot", ["p34_hot.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits, falls) = qbe_pir_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  assert_true(hits == 7 && falls == 0, "expected all 7 P3-4 functions to hit PIR, got hits=" + hits.to_string() + " falls=" + falls.to_string())
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let ls = ssa.split("\n")
+    let sb = StringBuilder()
+    let mut on = false
+    let mut k = 0
+    while k < ls.length() {
+      let l = ls[k]
+      if l.contains(hdr) {
+        on = true
+      }
+      if on {
+        sb.write_string(l)
+        sb.write_char('\n')
+        if l == "}" {
+          break
+        }
+      }
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  let s_peel = extract_fn(res_nat.ssa, "fn_byte_store_peel(")
+  assert_true(s_peel.length() > 20, "s_peel empty")
+  assert_true(!s_peel.contains(", 255\n"), "byte_store_peel must peel redundant & 0xFF before storeb:\n" + s_peel)
+  assert_true(!s_peel.contains(", 65535\n"), "byte_store_peel must peel redundant & 0xFFFF before storeb:\n" + s_peel)
+  let s_fsat = extract_fn(res_nat.ssa, "fn_float_to_byte_sat(")
+  assert_true(s_fsat.length() > 20 && s_fsat.contains("stosi"), "float_to_byte_sat must preserve saturating float->byte cast:\n" + s_fsat)
+  let s_walk = extract_fn(res_nat.ssa, "fn_walk_edges_like(")
+  assert_true(s_walk.length() > 20, "s_walk empty")
+  assert_true(!s_walk.contains("pion_rc_inc") && !s_walk.contains("pion_rc_dec"), "walk_edges_like must borrow while-cond & LSSetField array gets with 0 RC:\n" + s_walk)
+  let s_sbce = extract_fn(res_nat.ssa, "fn_static_bce_str(")
+  assert_true(s_sbce.length() > 20, "s_sbce empty")
+  assert_true(!s_sbce.contains("@wh_slow") && !s_sbce.contains("@wh_vchk") && !s_sbce.contains("pion_panic_oob"), "static_bce_str must emit single-copy proven BCE with 0 @wh_slow/oob:\n" + s_sbce)
+  let s_stale = extract_fn(res_nat.ssa, "fn_stale_len_must_keep_slow(")
+  assert_true(s_stale.length() > 20, "s_stale empty")
+  assert_true(s_stale.contains("@wh_slow") && s_stale.contains("pion_panic_oob"), "stale_len_must_keep_slow must retain @wh_slow OOB trap after xs.clear():\n" + s_stale)
+  let s_cond = extract_fn(res_nat.ssa, "fn_range_cond_branch(")
+  assert_true(s_cond.length() > 20, "s_cond empty")
+  assert_true(!s_cond.contains("@pir_sc_rhs"), "range_cond_branch must branch directly on &&/||/! without materialized @pir_sc_rhs:\n" + s_cond)
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-4 hotloops must compile")
+}

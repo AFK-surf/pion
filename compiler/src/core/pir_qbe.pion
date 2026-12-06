@@ -4463,26 +4463,24 @@ fn pir_emit_expr_moving(
         Some(v) => return v
         None => ()
       }
-      let ctemps : Array[(String, Ty)] = []
-      let cv = pir_emit_expr_borrowed(pe, c, ctemps)
-      let cw = qbe_tmp(g)
-      qbe_emit3(g, cw, " =w copy ", cv.reg)
-      pir_drop_temps(pe, ctemps)
       let l_then = qbe_lbl(g, "pir_ite_t")
       let l_else = qbe_lbl(g, "pir_ite_e")
       let l_end = qbe_lbl(g, "pir_ite_end")
-      qbe_emit_term_jnz(g, cw, l_then, l_else)
+      pir_emit_cond_branch(pe, c, l_then, l_else)
       qbe_emit_lbl(g, l_then)
+      pir_clear_oob_cache(pe)
       let tv = pir_emit_expr_owned(pe, t)
       let treg = qbe_coerce_val(g, tv, ty)
       let t_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_else)
+      pir_clear_oob_cache(pe)
       let ev = pir_emit_expr_owned(pe, el)
       let ereg = qbe_coerce_val(g, ev, ty)
       let e_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_end)
+      pir_clear_oob_cache(pe)
       let res = qbe_tmp(g)
       pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
       qval(res, ty)
@@ -5476,12 +5474,10 @@ fn pir_emit_fallible_builtin(
     let temps : Array[(String, Ty)] = []
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let vv = pir_emit_expr_borrowed(pe, e2, temps)
+    let vw = pir_emit_storeb_rhs(pe, e2, temps)
     let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
-    let vw = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", dp, ", ", il)
-    qbe_emit3(g, vw, " =w copy ", vv.reg)
     qbe_emit4(g, "storeb ", vw, ", ", ep)
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
@@ -5568,14 +5564,25 @@ fn pir_emit_fallible_builtin(
           }
         }
       }
-      None => {
-        let vv = pir_emit_expr_borrowed(pe, e2, temps)
-        let vc = qbe_coerce_val(g, vv, elem)
-        let vl = qbe_as_l(g, qval(vc, elem))
+      None =>
         if pir_needs_rc(g, elem) {
+          let vv = pir_emit_expr_borrowed(pe, e2, temps)
+          let vc = qbe_coerce_val(g, vv, elem)
+          let vl = qbe_as_l(g, qval(vc, elem))
           qbe_emit_adopt_if_frozen(g, av.reg, vl, elem, true)
           pir_emit7(g, "call $pion_arr_set(l ", av.reg, ", l ", il, ", l ", vl, ")")
+        } else if (match elem { TByte => true; _ => false }) {
+          let vw = pir_emit_storeb_rhs(pe, e2, temps)
+          let ep = if g.target_wasm {
+            qbe_emit_wasm_arr_ep(g, av.reg, il, elem, 0)
+          } else {
+            let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
+            qbe_emit_arr_ep_ty(g, dp, il, elem)
+          }
+          qbe_emit4(g, "storeb ", vw, ", ", ep)
         } else {
+          let vv = pir_emit_expr_borrowed(pe, e2, temps)
+          let vc = qbe_coerce_val(g, vv, elem)
           let ep = if g.target_wasm {
             qbe_emit_wasm_arr_ep(g, av.reg, il, elem, 0)
           } else {
@@ -5584,7 +5591,6 @@ fn pir_emit_fallible_builtin(
           }
           qbe_store_arr_elem(g, vc, ep, elem)
         }
-      }
     }
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
@@ -6438,22 +6444,19 @@ fn pir_emit_expr_into_tuple_slots(
     }
     LIte(cond, tv, ev, TTuple(es)) if es.length() == etys.length() => {
       pir_clear_oob_cache(pe)
-      let ctemps : Array[(String, Ty)] = []
-      let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-      let cw = qbe_tmp(g)
-      qbe_emit3(g, cw, " =w copy ", cv.reg)
-      pir_drop_temps(pe, ctemps)
       let l_then = qbe_lbl(g, "pir_then")
       let l_else = qbe_lbl(g, "pir_else")
       let l_end = qbe_lbl(g, "pir_endif")
-      qbe_emit_term_jnz(g, cw, l_then, l_else)
+      pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
+      pir_clear_oob_cache(pe)
       pir_emit_expr_into_tuple_slots(pe, tv, etys, elem_slots)
       let then_fell = !g.block_term
       if then_fell {
         qbe_emit_term2(g, "jmp ", l_end)
       }
       qbe_emit_lbl(g, l_else)
+      pir_clear_oob_cache(pe)
       pir_emit_expr_into_tuple_slots(pe, ev, etys, elem_slots)
       let else_fell = !g.block_term
       if else_fell {
@@ -6590,15 +6593,10 @@ fn pir_emit_if_into_tuple_slots(
 ) -> Unit {
   let g = pe.g
   pir_clear_oob_cache(pe)
-  let ctemps : Array[(String, Ty)] = []
-  let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-  let cw = qbe_tmp(g)
-  qbe_emit3(g, cw, " =w copy ", cv.reg)
-  pir_drop_temps(pe, ctemps)
   let l_then = qbe_lbl(g, "pir_then")
   let l_else = qbe_lbl(g, "pir_else")
   let l_end = qbe_lbl(g, "pir_endif")
-  qbe_emit_term_jnz(g, cw, l_then, l_else)
+  pir_emit_cond_branch(pe, cond, l_then, l_else)
   qbe_emit_lbl(g, l_then)
   pir_emit_block_into_tuple_slots(pe, tb, etys, elem_slots)
   let then_fell = !g.block_term
@@ -7117,7 +7115,10 @@ fn pir_emit_stmts_seq(
         _ => ()
       }
     }
-    pir_emit_stmt(pe, stmts[i])
+    match stmts[i] {
+      LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i)
+      _ => pir_emit_stmt(pe, stmts[i])
+    }
     i = i + 1
   }
   None
@@ -7671,15 +7672,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       if dest.length() > 0 && !use_phi {
         let _ = pir_get_slot(pe, dest, ty)
       }
-      let ctemps : Array[(String, Ty)] = []
-      let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-      let cw = qbe_tmp(g)
-      qbe_emit3(g, cw, " =w copy ", cv.reg)
-      pir_drop_temps(pe, ctemps)
       let l_then = qbe_lbl(g, "pir_then")
       let l_else = qbe_lbl(g, "pir_else")
       let l_end = qbe_lbl(g, "pir_endif")
-      qbe_emit_term_jnz(g, cw, l_then, l_else)
+      pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
       let tv_opt = pir_emit_block(pe, tb, if use_phi { "" } else { dest }, ty, dest.length() > 0)
       let then_fell = !g.block_term
@@ -7918,44 +7914,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         pir_pop_rc_scope(pe)
       }
     }
-    LSLoop(body) => {
-      pir_clear_oob_cache(pe)
-      let hoisted = pir_hoist_loop_arr_hdrs(pe, body)
-      if pir_try_emit_bottom_tested_while(pe, body) {
-        pir_unhoist_loop_arr_hdrs(pe, hoisted)
-        pir_clear_oob_cache(pe)
-        return
-      }
-      if pir_try_emit_pair_read_loop(pe, body) {
-        pir_unhoist_loop_arr_hdrs(pe, hoisted)
-        pir_clear_oob_cache(pe)
-        return
-      }
-      let l_head = qbe_lbl(g, "wh_b")
-      let l_exit = qbe_lbl(g, "pir_lbrk")
-      qbe_emit_term2(g, "jmp ", l_head)
-      qbe_emit_lbl(g, l_head)
-      let is_hot = pir_is_hot_inner_loop(body)
-      if is_hot {
-        pe.hot_loop_depth = pe.hot_loop_depth + 1
-      }
-      pe.loop_scope_depths.push(pe.rc_scopes.length())
-      pe.loop_conts.push(l_head)
-      pe.loop_breaks.push(l_exit)
-      let _ = pir_emit_block(pe, body, "", TUnit, false)
-      let _ = pe.loop_scope_depths.pop()
-      let _ = pe.loop_conts.pop()
-      let _ = pe.loop_breaks.pop()
-      if is_hot {
-        pe.hot_loop_depth = pe.hot_loop_depth - 1
-      }
-      if !g.block_term {
-        qbe_emit_term2(g, "jmp ", l_head)
-      }
-      qbe_emit_lbl(g, l_exit)
-      pir_unhoist_loop_arr_hdrs(pe, hoisted)
-      pir_clear_oob_cache(pe)
-    }
+    LSLoop(body) => pir_emit_loop_stmt(pe, body, [], 0)
     LSBreak =>
       if pe.loop_breaks.length() > 0 {
         if pe.loop_scope_depths.length() > 0 {
@@ -8760,13 +8719,16 @@ fn pir_emit_cond_branch(
       pir_emit_cond_branch(pe, l, l_rhs, f_lbl)
       qbe_emit_lbl(g, l_rhs)
       pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
+      pir_clear_oob_cache(pe)
     }
     LBin("||", l, r, _) => {
       let l_rhs = qbe_lbl(g, "or_r")
       pir_emit_cond_branch(pe, l, t_lbl, l_rhs)
       qbe_emit_lbl(g, l_rhs)
       pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
+      pir_clear_oob_cache(pe)
     }
+    LUn("!", inner, _) => pir_emit_cond_branch(pe, inner, f_lbl, t_lbl)
     _ => {
       let ctemps : Array[(String, Ty)] = []
       let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
@@ -8988,7 +8950,12 @@ fn pir_restore_pinned_anchors(pe : PirEmit, prev_keys : Array[String]) -> Unit {
 /// loop (`@wh_fast`) or the exact checked slow loop (`@wh_slow`).
 /// Native-only (skipped on `wasm32`), non-nested (never re-versioned inside an
 /// already-versioned loop), and capped by `PIR_BCE_FN_BUDGET` per function.
-fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
+fn pir_try_emit_while_bce(
+  pe : PirEmit,
+  wm : PirWhileMatch,
+  outer_stmts : Array[LStmt],
+  outer_idx : Int,
+) -> Bool {
   let g = pe.g
   if g.target_wasm || pe.in_bce_versioned || pe.hoisted_arr_hdrs.length() == 0 {
     return false
@@ -8997,9 +8964,6 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
     return false
   }
   let body_cost = pir_block_cost(wm.wbody)
-  if body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET {
-    return false
-  }
   let (lt_cond, extra_cond) = match wm.cond {
     LBin("&&", l, r, _) =>
       if wm.prefix.length() == 0 {
@@ -9045,6 +9009,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   let mut bound_is_lit = false
   let mut bound_lit = 0L
   let mut bound_hoisted_len_l = ""
+  let mut bound_arr = ""
   let mut bound_ssa_w = ""
   let mut bound_slot = ""
   match rhs_e {
@@ -9068,13 +9033,25 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
       let mut pi = 0
       while pi < wm.prefix.length() {
         match wm.prefix[pi] {
-          LSCall(pdest, TInt, CBuiltin(_), pargs, _, false, _) if pdest == bn => {
+          LSCall(pdest, TInt, CBuiltin(pbname), pargs, _, false, _) if pdest == bn => {
             matched_prefix_dest = true
-            if pargs.length() == 1 {
+            if pargs.length() == 1 &&
+              (
+                pbname == "Pion.String.length" ||
+                pbname == "Pion.Array.length" ||
+                pbname == "Pion.FixedArray.length" ||
+                pbname == "Pion.ImmArray.length" ||
+                pbname == "Pion.Bytes.length"
+              ) {
               match pargs[0] {
                 AVal(LVar(aname, _)) =>
                   match pe.hoisted_arr_hdrs.get(aname) {
-                    Some((hlen, _)) => bound_hoisted_len_l = hlen
+                    Some((hlen, _)) => {
+                      bound_hoisted_len_l = hlen
+                      if wm.prefix.length() == 1 {
+                        bound_arr = aname
+                      }
+                    }
                     None => ()
                   }
                 _ => ()
@@ -9101,6 +9078,12 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
               _ => return false
             }
         }
+        if wm.prefix.length() == 0 {
+          let bc = pir_bound_container_before(pe, outer_stmts, outer_idx, bn)
+          if bc.length() > 0 && pe.hoisted_arr_hdrs.contains(bc) {
+            bound_arr = bc
+          }
+        }
       }
     }
     _ => return false
@@ -9112,133 +9095,25 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   if guards.length() == 0 {
     return false
   }
-  pe.bce_fn_cost = pe.bce_fn_cost + body_cost
-  pe.in_bce_versioned = true
-
-  let l_vchk = qbe_lbl(g, "wh_vchk")
-  let l_fentry = qbe_lbl(g, "wh_fe")
-  let l_fast = qbe_lbl(g, "wh_fast")
-  let l_fcond = qbe_lbl(g, "wh_fc")
-  let l_sentry = qbe_lbl(g, "wh_se")
-  let l_slow = qbe_lbl(g, "wh_slow")
-  let l_scond = qbe_lbl(g, "wh_sc")
-  let l_end = qbe_lbl(g, "wh_e")
-
-  // Entry check: exact 32-bit source condition (0 iterations -> skip directly to `@wh_e`).
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, lt_cond, l_vchk, l_end)
-
-  // Single-branch 64-bit pre-loop range + overflow guard.
-  qbe_emit_lbl(g, l_vchk)
-  let iv0_w = qbe_tmp(g)
-  let iv0_l = qbe_tmp(g)
-  qbe_emit3(g, iv0_w, " =w loadsw ", iv_slot)
-  qbe_emit3(g, iv0_l, " =l extsw ", iv0_w)
-  let bnd_l = if bound_hoisted_len_l.length() > 0 {
-    bound_hoisted_len_l
-  } else if bound_is_lit {
-    let bl = qbe_tmp(g)
-    qbe_emit3(g, bl, " =l copy ", bound_lit.to_string())
-    bl
-  } else if bound_ssa_w.length() > 0 {
-    let bl = qbe_tmp(g)
-    qbe_emit3(g, bl, " =l extsw ", bound_ssa_w)
-    bl
-  } else {
-    let bw = qbe_tmp(g)
-    let bl = qbe_tmp(g)
-    qbe_emit3(g, bw, " =w loadsw ", bound_slot)
-    qbe_emit3(g, bl, " =l extsw ", bw)
-    bl
-  }
-  let eff_bnd_l = if cond_is_le {
-    let eb = qbe_tmp(g)
-    qbe_emit4(g, eb, " =l add ", bnd_l, ", 1")
-    eb
-  } else {
-    bnd_l
-  }
-  let mut all_ok = qbe_tmp(g)
-  let c_lt = qbe_tmp(g)
-  let c_0 = qbe_tmp(g)
-  qbe_emit4(g, c_0, " =w csgel ", iv0_l, ", 0")
-  qbe_emit5(g, c_lt, " =w csltl ", iv0_l, ", ", eff_bnd_l)
-  qbe_emit5(g, all_ok, " =w and ", c_0, ", ", c_lt)
-  if bound_hoisted_len_l.length() > 0 {
-    let c_i32 = qbe_tmp(g)
-    let nxt = qbe_tmp(g)
-    qbe_emit4(g, c_i32, " =w cslel ", bnd_l, ", 2147483647")
-    qbe_emit5(g, nxt, " =w and ", all_ok, ", ", c_i32)
-    all_ok = nxt
-  }
-  // Exact maximum `iv` value visited (`max_iv_l`), taking power-of-2 step
-  // alignment into account so e.g. `while o < end_o { data[o+3]=...; o += 4 }`
-  // hits the fast path even on the final row where `end_o == data.length()`.
-  let eb_m1 = qbe_tmp(g)
-  qbe_emit4(g, eb_m1, " =l sub ", eff_bnd_l, ", 1")
-  let max_iv_l = if const_step > 1L && (const_step & (const_step - 1L)) == 0L {
-    let dm1 = qbe_tmp(g)
-    let rem = qbe_tmp(g)
-    let mi = qbe_tmp(g)
-    qbe_emit5(g, dm1, " =l sub ", eb_m1, ", ", iv0_l)
-    qbe_emit5(g, rem, " =l and ", dm1, ", ", (const_step - 1L).to_string())
-    qbe_emit5(g, mi, " =l sub ", eb_m1, ", ", rem)
-    mi
-  } else {
-    eb_m1
-  }
-  // Ensure `max_iv_l + const_step <= INT32_MAX` so the final increment cannot wrap.
-  // When `const_step == 1 && !cond_is_le`, `max_iv_l + 1 == eff_bnd_l` which is
-  // already guaranteed `<= INT32_MAX` (either `extsw` of an `Int32`, or checked
-  // by `c_i32` above for hoisted `Array.length()`).
-  if !(const_step == 1L && !cond_is_le) {
-    let max_after = if const_step == 1L {
-      eff_bnd_l
-    } else {
-      let ma = qbe_tmp(g)
-      qbe_emit5(g, ma, " =l add ", max_iv_l, ", ", const_step.to_string())
-      ma
+  // Single-copy statically proven BCE: when `0 <= iv0 <= INT32_MAX`, `step == 1`,
+  // strict `iv < arr.length()`, and every guard accesses `arr[iv]` (scale 1,
+  // offset 0), the entry `iv < (int32_t)arr.len` already proves `0 <= iv <
+  // (int32_t)arr.len <= arr.len` and `iv + 1 <= INT32_MAX` — skip `@wh_vchk`
+  // and `@wh_slow` completely (zero code duplication, zero budget cost).
+  let mut static_proven = const_step == 1L &&
+    !cond_is_le &&
+    bound_arr.length() > 0 &&
+    pir_iv_is_nonneg_before(outer_stmts, outer_idx, iv)
+  if static_proven {
+    let mut sgi = 0
+    while sgi < guards.length() {
+      let gd = guards[sgi]
+      if gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L {
+        static_proven = false
+        break
+      }
+      sgi = sgi + 1
     }
-    let c_noov = qbe_tmp(g)
-    let nxt_ov = qbe_tmp(g)
-    qbe_emit4(g, c_noov, " =w cslel ", max_after, ", 2147483647")
-    qbe_emit5(g, nxt_ov, " =w and ", all_ok, ", ", c_noov)
-    all_ok = nxt_ov
-  }
-  let mut gi = 0
-  while gi < guards.length() {
-    let gd = guards[gi]
-    let alen = match pe.hoisted_arr_hdrs.get(gd.arr) {
-      Some((hl, _)) => hl
-      None => "0"
-    }
-    let scaled = if gd.scale == 1L {
-      max_iv_l
-    } else {
-      let sc = qbe_tmp(g)
-      qbe_emit5(g, sc, " =l mul ", max_iv_l, ", ", gd.scale.to_string())
-      sc
-    }
-    let max_idx = if gd.offset == 0L {
-      scaled
-    } else {
-      let mi = qbe_tmp(g)
-      qbe_emit5(g, mi, " =l add ", scaled, ", ", gd.offset.to_string())
-      mi
-    }
-    if gd.scale > 1L || gd.offset > 0L {
-      let c_ov = qbe_tmp(g)
-      let nxt1 = qbe_tmp(g)
-      qbe_emit4(g, c_ov, " =w cslel ", max_idx, ", 2147483647")
-      qbe_emit5(g, nxt1, " =w and ", all_ok, ", ", c_ov)
-      all_ok = nxt1
-    }
-    let c_len = qbe_tmp(g)
-    let nxt2 = qbe_tmp(g)
-    qbe_emit5(g, c_len, " =w csltl ", max_idx, ", ", alen)
-    qbe_emit5(g, nxt2, " =w and ", all_ok, ", ", c_len)
-    all_ok = nxt2
-    gi = gi + 1
   }
   let do_unroll4 = const_step == 1L &&
     !cond_is_le &&
@@ -9248,16 +9123,157 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
       Some(_) => false
     }) &&
     pir_block_can_unroll4(g, wm.wbody)
+  if !static_proven || do_unroll4 {
+    if body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET {
+      return false
+    }
+    pe.bce_fn_cost = pe.bce_fn_cost + body_cost
+  }
+  pe.in_bce_versioned = true
+
+  let l_fentry = qbe_lbl(g, "wh_fe")
+  let l_fast = qbe_lbl(g, "wh_fast")
+  let l_fcond = qbe_lbl(g, "wh_fc")
+  let l_end = qbe_lbl(g, "wh_e")
   let l_u4_chk = if do_unroll4 { qbe_lbl(g, "wh_u4c") } else { "" }
   let l_u4 = if do_unroll4 { qbe_lbl(g, "wh_u4") } else { "" }
-  match extra_cond {
-    Some(_) => qbe_emit_term_jnz(g, all_ok, l_fentry, l_sentry)
-    None => qbe_emit_term_jnz(g, all_ok, if do_unroll4 { l_u4_chk } else { l_fast }, l_slow)
+  let l_sentry = if static_proven { "" } else { qbe_lbl(g, "wh_se") }
+  let l_slow = if static_proven { "" } else { qbe_lbl(g, "wh_slow") }
+  let l_scond = if static_proven { "" } else { qbe_lbl(g, "wh_sc") }
+
+  // Entry check: exact 32-bit source condition (0 iterations -> skip directly to `@wh_e`).
+  pir_emit_while_cond_prefix(pe, wm.prefix)
+  let mut eff_bnd_l = ""
+  if static_proven {
+    match extra_cond {
+      Some(_) => pir_emit_cond_branch(pe, lt_cond, l_fentry, l_end)
+      None => pir_emit_cond_branch(pe, lt_cond, if do_unroll4 { l_u4_chk } else { l_fast }, l_end)
+    }
+  } else {
+    let l_vchk = qbe_lbl(g, "wh_vchk")
+    pir_emit_cond_branch(pe, lt_cond, l_vchk, l_end)
+
+    // Single-branch 64-bit pre-loop range + overflow guard.
+    qbe_emit_lbl(g, l_vchk)
+    let iv0_w = qbe_tmp(g)
+    let iv0_l = qbe_tmp(g)
+    qbe_emit3(g, iv0_w, " =w loadsw ", iv_slot)
+    qbe_emit3(g, iv0_l, " =l extsw ", iv0_w)
+    let bnd_l = if bound_hoisted_len_l.length() > 0 {
+      bound_hoisted_len_l
+    } else if bound_is_lit {
+      let bl = qbe_tmp(g)
+      qbe_emit3(g, bl, " =l copy ", bound_lit.to_string())
+      bl
+    } else if bound_ssa_w.length() > 0 {
+      let bl = qbe_tmp(g)
+      qbe_emit3(g, bl, " =l extsw ", bound_ssa_w)
+      bl
+    } else {
+      let bw = qbe_tmp(g)
+      let bl = qbe_tmp(g)
+      qbe_emit3(g, bw, " =w loadsw ", bound_slot)
+      qbe_emit3(g, bl, " =l extsw ", bw)
+      bl
+    }
+    eff_bnd_l = if cond_is_le {
+      let eb = qbe_tmp(g)
+      qbe_emit4(g, eb, " =l add ", bnd_l, ", 1")
+      eb
+    } else {
+      bnd_l
+    }
+    let mut all_ok = qbe_tmp(g)
+    let c_lt = qbe_tmp(g)
+    let c_0 = qbe_tmp(g)
+    qbe_emit4(g, c_0, " =w csgel ", iv0_l, ", 0")
+    qbe_emit5(g, c_lt, " =w csltl ", iv0_l, ", ", eff_bnd_l)
+    qbe_emit5(g, all_ok, " =w and ", c_0, ", ", c_lt)
+    if bound_hoisted_len_l.length() > 0 {
+      let c_i32 = qbe_tmp(g)
+      let nxt = qbe_tmp(g)
+      qbe_emit4(g, c_i32, " =w cslel ", bnd_l, ", 2147483647")
+      qbe_emit5(g, nxt, " =w and ", all_ok, ", ", c_i32)
+      all_ok = nxt
+    }
+    // Exact maximum `iv` value visited (`max_iv_l`), taking power-of-2 step
+    // alignment into account so e.g. `while o < end_o { data[o+3]=...; o += 4 }`
+    // hits the fast path even on the final row where `end_o == data.length()`.
+    let eb_m1 = qbe_tmp(g)
+    qbe_emit4(g, eb_m1, " =l sub ", eff_bnd_l, ", 1")
+    let max_iv_l = if const_step > 1L && (const_step & (const_step - 1L)) == 0L {
+      let dm1 = qbe_tmp(g)
+      let rem = qbe_tmp(g)
+      let mi = qbe_tmp(g)
+      qbe_emit5(g, dm1, " =l sub ", eb_m1, ", ", iv0_l)
+      qbe_emit5(g, rem, " =l and ", dm1, ", ", (const_step - 1L).to_string())
+      qbe_emit5(g, mi, " =l sub ", eb_m1, ", ", rem)
+      mi
+    } else {
+      eb_m1
+    }
+    // Ensure `max_iv_l + const_step <= INT32_MAX` so the final increment cannot wrap.
+    // When `const_step == 1 && !cond_is_le`, `max_iv_l + 1 == eff_bnd_l` which is
+    // already guaranteed `<= INT32_MAX` (either `extsw` of an `Int32`, or checked
+    // by `c_i32` above for hoisted `Array.length()`).
+    if !(const_step == 1L && !cond_is_le) {
+      let max_after = if const_step == 1L {
+        eff_bnd_l
+      } else {
+        let ma = qbe_tmp(g)
+        qbe_emit5(g, ma, " =l add ", max_iv_l, ", ", const_step.to_string())
+        ma
+      }
+      let c_noov = qbe_tmp(g)
+      let nxt_ov = qbe_tmp(g)
+      qbe_emit4(g, c_noov, " =w cslel ", max_after, ", 2147483647")
+      qbe_emit5(g, nxt_ov, " =w and ", all_ok, ", ", c_noov)
+      all_ok = nxt_ov
+    }
+    let mut gi = 0
+    while gi < guards.length() {
+      let gd = guards[gi]
+      let alen = match pe.hoisted_arr_hdrs.get(gd.arr) {
+        Some((hl, _)) => hl
+        None => "0"
+      }
+      let scaled = if gd.scale == 1L {
+        max_iv_l
+      } else {
+        let sc = qbe_tmp(g)
+        qbe_emit5(g, sc, " =l mul ", max_iv_l, ", ", gd.scale.to_string())
+        sc
+      }
+      let max_idx = if gd.offset == 0L {
+        scaled
+      } else {
+        let mi = qbe_tmp(g)
+        qbe_emit5(g, mi, " =l add ", scaled, ", ", gd.offset.to_string())
+        mi
+      }
+      if gd.scale > 1L || gd.offset > 0L {
+        let c_ov = qbe_tmp(g)
+        let nxt1 = qbe_tmp(g)
+        qbe_emit4(g, c_ov, " =w cslel ", max_idx, ", 2147483647")
+        qbe_emit5(g, nxt1, " =w and ", all_ok, ", ", c_ov)
+        all_ok = nxt1
+      }
+      let c_len = qbe_tmp(g)
+      let nxt2 = qbe_tmp(g)
+      qbe_emit5(g, c_len, " =w csltl ", max_idx, ", ", alen)
+      qbe_emit5(g, nxt2, " =w and ", all_ok, ", ", c_len)
+      all_ok = nxt2
+      gi = gi + 1
+    }
+    match extra_cond {
+      Some(_) => qbe_emit_term_jnz(g, all_ok, l_fentry, l_sentry)
+      None => qbe_emit_term_jnz(g, all_ok, if do_unroll4 { l_u4_chk } else { l_fast }, l_slow)
+    }
   }
 
   // Fast loop: zero OOB checks for proven `(arr, iv * scale + offset)` guards.
   let added_keys : Array[String] = []
-  gi = 0
+  let mut gi = 0
   while gi < guards.length() {
     let k = guards[gi].key
     if !pe.bce_proven.contains(k) {
@@ -9299,11 +9315,24 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   }
   if do_unroll4 {
     qbe_emit_lbl(g, l_u4_chk)
+    let u4_bnd_l = if eff_bnd_l.length() > 0 {
+      eff_bnd_l
+    } else if bound_ssa_w.length() > 0 {
+      let bl = qbe_tmp(g)
+      qbe_emit3(g, bl, " =l extsw ", bound_ssa_w)
+      bl
+    } else {
+      let bw = qbe_tmp(g)
+      let bl = qbe_tmp(g)
+      qbe_emit3(g, bw, " =w loadsw ", bound_slot)
+      qbe_emit3(g, bl, " =l extsw ", bw)
+      bl
+    }
     let u4_lim = qbe_tmp(g)
     let u_iv_w = qbe_tmp(g)
     let u_iv_l = qbe_tmp(g)
     let u_ok = qbe_tmp(g)
-    qbe_emit4(g, u4_lim, " =l sub ", eff_bnd_l, ", 3")
+    qbe_emit4(g, u4_lim, " =l sub ", u4_bnd_l, ", 3")
     qbe_emit3(g, u_iv_w, " =w loadsw ", iv_slot)
     qbe_emit3(g, u_iv_l, " =l extsw ", u_iv_w)
     qbe_emit5(g, u_ok, " =w csltl ", u_iv_l, ", ", u4_lim)
@@ -9356,35 +9385,37 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   pir_restore_pinned_anchors(pe, pre_pinned_keys)
   pir_clear_oob_cache(pe)
 
-  // Slow loop: exact checked fallback preserving identical trap behavior.
-  match extra_cond {
-    Some(ec) => {
-      qbe_emit_lbl(g, l_sentry)
-      pir_emit_cond_branch(pe, ec, l_slow, l_end)
+  if !static_proven {
+    // Slow loop: exact checked fallback preserving identical trap behavior.
+    match extra_cond {
+      Some(ec) => {
+        qbe_emit_lbl(g, l_sentry)
+        pir_emit_cond_branch(pe, ec, l_slow, l_end)
+      }
+      None => ()
     }
-    None => ()
+    qbe_emit_lbl(g, l_slow)
+    pe.loop_scope_depths.push(pe.rc_scopes.length())
+    pe.loop_conts.push(l_scond)
+    pe.loop_breaks.push(l_end)
+    let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
+    let _ = pe.loop_scope_depths.pop()
+    let _ = pe.loop_conts.pop()
+    let _ = pe.loop_breaks.pop()
+    if !g.block_term {
+      qbe_emit_term2(g, "jmp ", l_scond)
+    }
+    qbe_emit_lbl(g, l_scond)
+    pir_emit_while_cond_prefix(pe, wm.prefix)
+    pir_emit_cond_branch(pe, wm.cond, l_slow, l_end)
+    pir_restore_bce_emit_keys(pe, key_snaps)
+    pir_restore_pinned_anchors(pe, pre_pinned_keys)
+    pir_clear_oob_cache(pe)
   }
-  qbe_emit_lbl(g, l_slow)
-  pe.loop_scope_depths.push(pe.rc_scopes.length())
-  pe.loop_conts.push(l_scond)
-  pe.loop_breaks.push(l_end)
-  let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
-  let _ = pe.loop_scope_depths.pop()
-  let _ = pe.loop_conts.pop()
-  let _ = pe.loop_breaks.pop()
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth - 1
   }
-  if !g.block_term {
-    qbe_emit_term2(g, "jmp ", l_scond)
-  }
-  qbe_emit_lbl(g, l_scond)
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_slow, l_end)
-  pir_restore_bce_emit_keys(pe, key_snaps)
-  pir_restore_pinned_anchors(pe, pre_pinned_keys)
   pe.in_bce_versioned = false
-  pir_clear_oob_cache(pe)
 
   qbe_emit_lbl(g, l_end)
   true
@@ -9546,11 +9577,61 @@ fn pir_try_emit_pair_read_loop(pe : PirEmit, body : LBlock) -> Bool {
   true
 }
 
+fn pir_emit_loop_stmt(
+  pe : PirEmit,
+  body : LBlock,
+  outer_stmts : Array[LStmt],
+  outer_idx : Int,
+) -> Unit {
+  let g = pe.g
+  pir_clear_oob_cache(pe)
+  let hoisted = pir_hoist_loop_arr_hdrs(pe, body)
+  if pir_try_emit_bottom_tested_while(pe, body, outer_stmts, outer_idx) {
+    pir_unhoist_loop_arr_hdrs(pe, hoisted)
+    pir_clear_oob_cache(pe)
+    return
+  }
+  if pir_try_emit_pair_read_loop(pe, body) {
+    pir_unhoist_loop_arr_hdrs(pe, hoisted)
+    pir_clear_oob_cache(pe)
+    return
+  }
+  let l_head = qbe_lbl(g, "wh_b")
+  let l_exit = qbe_lbl(g, "pir_lbrk")
+  qbe_emit_term2(g, "jmp ", l_head)
+  qbe_emit_lbl(g, l_head)
+  let is_hot = pir_is_hot_inner_loop(body)
+  if is_hot {
+    pe.hot_loop_depth = pe.hot_loop_depth + 1
+  }
+  pe.loop_scope_depths.push(pe.rc_scopes.length())
+  pe.loop_conts.push(l_head)
+  pe.loop_breaks.push(l_exit)
+  let _ = pir_emit_block(pe, body, "", TUnit, false)
+  let _ = pe.loop_scope_depths.pop()
+  let _ = pe.loop_conts.pop()
+  let _ = pe.loop_breaks.pop()
+  if is_hot {
+    pe.hot_loop_depth = pe.hot_loop_depth - 1
+  }
+  if !g.block_term {
+    qbe_emit_term2(g, "jmp ", l_head)
+  }
+  qbe_emit_lbl(g, l_exit)
+  pir_unhoist_loop_arr_hdrs(pe, hoisted)
+  pir_clear_oob_cache(pe)
+}
+
 ///|
 /// Bottom-tested `while` loop emitter: recognizes `LSLoop([prefix..., LSIf(cond, wbody, [LSBreak])])`,
 /// tries versioned BCE first on Native, and otherwise emits a guarded pre-header +
 /// body (`@wh_b`) + bottom latch (`@wh_c`) + exit (`@wh_e`).
-fn pir_try_emit_bottom_tested_while(pe : PirEmit, body : LBlock) -> Bool {
+fn pir_try_emit_bottom_tested_while(
+  pe : PirEmit,
+  body : LBlock,
+  outer_stmts : Array[LStmt],
+  outer_idx : Int,
+) -> Bool {
   let wm = match pir_match_while_loop(body) {
     Some(m) => m
     None => return false
@@ -9564,15 +9645,14 @@ fn pir_try_emit_bottom_tested_while(pe : PirEmit, body : LBlock) -> Bool {
       _ => ()
     }
   }
-  if pir_try_emit_while_bce(pe, wm) {
+  if pir_try_emit_while_bce(pe, wm, outer_stmts, outer_idx) {
     return true
   }
   let g = pe.g
   let l_body = qbe_lbl(g, "wh_b")
   let l_cond = qbe_lbl(g, "wh_c")
   let l_exit = qbe_lbl(g, "wh_e")
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_body, l_exit)
+  pir_emit_while_cond_branch_with_prefix(pe, wm, l_body, l_exit)
   qbe_emit_lbl(g, l_body)
   let is_hot = pir_is_hot_inner_loop(wm.wbody)
   if is_hot {
@@ -9592,8 +9672,7 @@ fn pir_try_emit_bottom_tested_while(pe : PirEmit, body : LBlock) -> Bool {
     qbe_emit_term2(g, "jmp ", l_cond)
   }
   qbe_emit_lbl(g, l_cond)
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_body, l_exit)
+  pir_emit_while_cond_branch_with_prefix(pe, wm, l_body, l_exit)
   qbe_emit_lbl(g, l_exit)
   true
 }

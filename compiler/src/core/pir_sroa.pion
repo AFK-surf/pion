@@ -1352,3 +1352,186 @@ fn pir_emit_stack_agg_val(
     _ => pir_emit_expr_owned(pe, e)
   }
 }
+
+///|
+/// Emits a `w` value ready for `storeb` (`Bytes[i] = ...`, `Array[Byte][i] = ...`,
+/// `FixedArray[Byte][i] = ...`). Peels integer `.to_byte()` / `Pion.Cast(..., TByte)`
+/// and redundant low-byte-preserving bitmasks (`& mask` where `(mask & 255) == 255`,
+/// e.g. `& 0xFF` and `w16`'s `& 0xFFFF`), avoiding unnecessary `extsw` + `and 255`
+/// instructions on every pixel/byte store (matching `qbe_emit_storeb_rhs`).
+fn pir_emit_storeb_rhs(
+  pe : PirEmit,
+  rhs : LExpr,
+  temps : Array[(String, Ty)],
+) -> String {
+  let g = pe.g
+  let mut cur = rhs
+  let mut peeled = false
+  match cur {
+    LPure(name, args, TByte) if args.length() == 1 &&
+      (
+        name == "Pion.Cast" ||
+        name == "Pion.I32.to_byte" ||
+        name == "Pion.U32.to_byte" ||
+        name == "Pion.I64.to_byte" ||
+        name == "Pion.U64.to_byte"
+      ) =>
+      match l_expr_ty(args[0]) {
+        TInt | TUInt | TInt64 | TUInt64 | TByte | TInt8 => {
+          cur = args[0]
+          peeled = true
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+  if peeled {
+    let mut progress = true
+    while progress {
+      progress = false
+      match cur {
+        LBin("&", a, LLit("int", raw, _), _) =>
+          if (qbe_parse_int64_lit(raw) & 255L) == 255L {
+            cur = a
+            progress = true
+          }
+        LBin("&", LLit("int", raw, _), b, _) =>
+          if (qbe_parse_int64_lit(raw) & 255L) == 255L {
+            cur = b
+            progress = true
+          }
+        _ => ()
+      }
+    }
+  }
+  let vv = pir_emit_expr_borrowed(pe, cur, temps)
+  if qbe_abi_ty(vv.ty) == "w" {
+    vv.reg
+  } else {
+    let vw = qbe_tmp(g)
+    qbe_emit3(g, vw, " =w copy ", vv.reg)
+    vw
+  }
+}
+
+///|
+/// Emits `wm.prefix` + `wm.cond` branching to `l_true`/`l_false`, borrowing a
+/// single `Pion.{Array,FixedArray,ImmArray}.get` prefix temp when it is only
+/// borrowed by `wm.cond` and never used in `wm.wbody` (e.g.
+/// `while edges[curr_idx].first_y <= curr_y`), eliminating per-iteration RC
+/// retain/release traffic.
+fn pir_emit_while_cond_branch_with_prefix(
+  pe : PirEmit,
+  wm : PirWhileMatch,
+  l_true : String,
+  l_false : String,
+) -> Unit {
+  let g = pe.g
+  if wm.prefix.length() == 1 {
+    match wm.prefix[0] {
+      LSCall(tmp, flat_ty, CBuiltin(bname), args, _, false, _) if (
+        bname == "Pion.Array.get" ||
+        bname == "Pion.FixedArray.get" ||
+        bname == "Pion.ImmArray.get"
+      ) &&
+        args.length() == 2 &&
+        tmp.length() > 0 &&
+        !pe.mut_vars.contains(tmp) &&
+        pir_needs_rc(g, flat_ty) &&
+        (match pir_flat_pod_struct_info(g, flat_ty) { None => true; Some(_) => false }) &&
+        (match args[0] { AVal(ae) => pir_is_stable_arr_path(ae); _ => false }) &&
+        pir_expr_only_borrows_var(g, wm.cond, tmp) &&
+        !pir_block_mentions_from(wm.wbody.stmts, 0, wm.wbody.tail, tmp) => {
+        pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+        pir_emit_cond_branch(pe, wm.cond, l_true, l_false)
+        pe.ephemeral_borrows.remove(tmp)
+        return
+      }
+      _ => ()
+    }
+  }
+  pir_emit_while_cond_prefix(pe, wm.prefix)
+  pir_emit_cond_branch(pe, wm.cond, l_true, l_false)
+}
+
+///|
+/// Returns `true` when `iv` is definitely initialized to a non-negative 32-bit
+/// integer literal (`0..=2147483647`) earlier in the same straight-line `stmts`
+/// slice before `loop_idx`, with no intervening modification of `iv`.
+fn pir_iv_is_nonneg_before(stmts : Array[LStmt], loop_idx : Int, iv : String) -> Bool {
+  let mut k = loop_idx - 1
+  while k >= 0 {
+    match stmts[k] {
+      LSLet(n, TInt, LLit("int", raw, _)) if n == iv => {
+        let v = qbe_parse_int64_lit(raw)
+        return v >= 0L && v <= 2147483647L
+      }
+      LSAssign(n, LLit("int", raw, _)) if n == iv => {
+        let v = qbe_parse_int64_lit(raw)
+        return v >= 0L && v <= 2147483647L
+      }
+      st =>
+        if pir_count_var_defs_block(LBlock::{ stmts: [st], tail: None }, iv) != 0 {
+          return false
+        }
+    }
+    k = k - 1
+  }
+  false
+}
+
+///|
+/// If `bn` was bound to `container.length()` earlier in the same straight-line
+/// `stmts` slice before `loop_idx` and `container`'s length cannot have changed
+/// between that binding and `loop_idx`, returns `container`'s name; else `""`.
+fn pir_bound_container_before(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  loop_idx : Int,
+  bn : String,
+) -> String {
+  if pe.mut_vars.contains(bn) {
+    return ""
+  }
+  let mut had_call_after = false
+  let mut k = loop_idx - 1
+  while k >= 0 {
+    match stmts[k] {
+      LSCall(dest, TInt, CBuiltin(bname), args, _, false, _) if dest == bn &&
+        args.length() == 1 &&
+        (
+          bname == "Pion.String.length" ||
+          bname == "Pion.FixedArray.length" ||
+          bname == "Pion.ImmArray.length" ||
+          bname == "Pion.Array.length" ||
+          bname == "Pion.Bytes.length"
+        ) =>
+        match args[0] {
+          AVal(LVar(cname, _)) => {
+            if pe.mut_vars.contains(cname) {
+              return ""
+            }
+            let immut_len = bname == "Pion.String.length" ||
+              bname == "Pion.FixedArray.length" ||
+              bname == "Pion.ImmArray.length"
+            if immut_len || !had_call_after {
+              return cname
+            }
+            return ""
+          }
+          _ => return ""
+        }
+      st => {
+        if pir_count_var_defs_block(LBlock::{ stmts: [st], tail: None }, bn) != 0 {
+          return ""
+        }
+        match st {
+          LSLet(_, _, _) | LSAssign(_, _) | LSLetTuple(_, _, _) => ()
+          _ => had_call_after = true
+        }
+      }
+    }
+    k = k - 1
+  }
+  ""
+}
