@@ -2646,4 +2646,146 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None parity)"
+# P5-2B: Views (StrView/BytesView), String/Bytes extra methods (incl. slice.to_string fusion),
+# and Concurrency (AtomicInt/Mutex/Channel/scope/spawn, inline scope early return, nested scope,
+# spawn early return, indirect scope, deep-freeze RC captures across threads).
+cat > "$TMP_DIR/p52b_vc.pion" <<'PION'
+struct Msg {
+  label : String
+  nums : ImmArray[Int]
+}
+
+fn check_views_str_bytes() -> String {
+  let sv = "  alpha,beta  ".as_view().trim()
+  let eq_ok = if sv == "alpha,beta".as_view() && sv != "gamma".as_view() && sv.eq_str("alpha,beta") { 1 } else { 0 }
+  let sw_ew = if sv.starts_with("alpha") && sv.ends_with("beta") { 1 } else { 0 }
+  let comma = sv.index_of_byte(b',')
+  let sub = sv.subview(0, comma).to_string()
+  let b = Bytes::new(8)
+  b.copy_from_string(0, "01234567", 0, 8)
+  let s_fused = b.slice(2, 6).to_string() + ":" + b.slice(-3, 2).to_string() + ":" + b.slice(6, 3).to_string()
+  let bv = b.view(1, 5)
+  let bv_eq = if bv == "1234".to_bytes().as_view() && !bv.is_empty() { 1 } else { 0 }
+  let r16 = bv.read_u16_le(0) + b.read_u16_be(0)
+  let d = Bytes::new(4)
+  bv.blit_to(d, 0, 0, 4)
+  let d2 = Bytes::new(4)
+  b.blit_to(d2, 4, 0, 4)
+  let cat = d.concat(d2).to_string()
+  let parsed = "42".to_int().unwrap_or(0) + "-10".to_int64().unwrap_or(0L).to_int() + "3.0".to_double().unwrap_or(0.0).to_int()
+  let rep = "a,b,a".replace("a", "x")
+  let sp_n = "p:q:r".split(":").length()
+  let idx_s = "abcdef".index_of("cd")
+  eq_ok.to_string() + "," + sw_ew.to_string() + "," + comma.to_string() + "," + sub + "|" +
+    s_fused + "|" + bv_eq.to_string() + "," + r16.to_string() + "," + cat + "|" +
+    parsed.to_string() + "," + rep + "," + sp_n.to_string() + "," + idx_s.to_string()
+}
+
+fn run_scope_early(w : World, early : Bool) -> Int {
+  let acc = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let tag = "local_" + early.to_string()
+    spawn(s, fn() -> Unit {
+      if early {
+        let _ = acc.fetch_add(tag.length())
+        return
+      }
+      let _ = acc.fetch_add(tag.length() + 10)
+    })
+    if early {
+      return
+    }
+    let _ = acc.fetch_add(100)
+  })
+  acc.load()
+}
+
+fn check_concurrency(w : World) -> String {
+  let e1 = run_scope_early(w, true)
+  let e2 = run_scope_early(w, false)
+  let acc = AtomicInt::new(0)
+  let m : Mutex[String] = Mutex::new("seed")
+  let ch : Channel[Msg] = Channel::new(4)
+  let payload = Msg::{ label: "hello_mt", nums: ImmArray::from_array([1, 2, 3, 4]) }
+  scope(w, fn(s1 : Scope) -> Unit {
+    scope(w, fn(s2 : Scope) -> Unit {
+      spawn(s2, fn() -> Unit {
+        let _ = ch.send(payload)
+        let _ = acc.fetch_add(payload.nums.length())
+      })
+      return
+    })
+    let cur = m.with_lock(fn(v : String) -> Int { v.length() })
+    let _ = acc.fetch_add(cur)
+    let _ = m.lock()
+    m.set("updated")
+    m.unlock()
+  })
+  let ind : (Scope) -> Unit = fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { let _ = acc.fetch_add(50) })
+  }
+  scope(w, ind)
+  let got_msg = match ch.recv_timeout(100L) {
+    Ok(Some(v)) => v.label + ":" + v.nums.length().to_string()
+    _ => "bad"
+  }
+  let empty_rc = match ch.try_recv() {
+    Err(_) => 1
+    _ => 0
+  }
+  ch.close()
+  let closed_rc = match ch.recv() {
+    None => 1
+    Some(_) => 0
+  }
+  let m_final = m.with_lock(fn(v : String) -> String { v })
+  e1.to_string() + "," + e2.to_string() + "," + acc.load().to_string() + "|" +
+    got_msg + "," + empty_rc.to_string() + "," + closed_rc.to_string() + "," + m_final
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, check_views_str_bytes() + "||" + check_concurrency(w))
+  0
+}
+PION
+
+WANT_P52B="1,1,5,alpha|2345:01:|1,25186,12344567|35,x,b,x,3,2||10,121,58|hello_mt:4,1,1,updated"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    VBIN="$TMP_DIR/p52b_${PIR}_${MODE}"
+    VSTATS="$TMP_DIR/p52b_${PIR}_${MODE}.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p52b_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$VBIN" "$TMP_DIR/p52b_vc.pion" 2> "$VSTATS"; then
+      cat "$VSTATS" >&2
+      echo "FAIL: p52b_vc build failed ($MODE PIR=$PIR)" >&2
+      exit 1
+    fi
+    if [ "$PIR" = "1" ]; then
+      VFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$VSTATS" | head -n 1)"
+      if [ "$VFALLS" != "0" ]; then
+        cat "$VSTATS" >&2
+        echo "FAIL: p52b_vc $MODE PIR=1 expected fallbacks=0, got '$VFALLS'" >&2
+        exit 1
+      fi
+    fi
+    GOT_V="$("$VBIN")"
+    if [ "$GOT_V" != "$WANT_P52B" ]; then
+      echo "FAIL: p52b_vc native $MODE PIR=$PIR got '$GOT_V', want '$WANT_P52B'" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    VWASM="$TMP_DIR/p52b_1_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p52bw_${MODE}" PION_PIR=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$VWASM" "$TMP_DIR/p52b_vc.pion"
+    GOT_WV="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$VWASM")"
+    if [ "$GOT_WV" != "$WANT_P52B" ]; then
+      echo "FAIL: p52b_vc wasm32 $MODE got '$GOT_WV', want '$WANT_P52B'" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency parity)"

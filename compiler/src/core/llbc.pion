@@ -1171,6 +1171,7 @@ fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
     }
     EDotVariant(_, es, _) => l_exprs_write(tc, es)
     EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
+    EScope(x, y, _) | ESpawn(x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
     EIs(x, _, _) => l_expr_writes(tc, x)
     ETry(x, _) => l_expr_writes(tc, x)
     EMove(x, _) => l_expr_writes(tc, x)
@@ -1251,7 +1252,7 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
       }
       false
     }
-    EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
+    EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) | EScope(_, _, _) | ESpawn(_, _, _) => true
     _ => false
   }
 }
@@ -1665,10 +1666,19 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
         lb_err(b, sp, "closures are not extractable", "fn(...) { ... }")
         l_unit()
       }
-    EScope(_, _, sp) | ESpawn(_, _, sp) => {
-      lb_err(b, sp, "concurrency is not extractable", "scope / spawn")
-      l_unit()
-    }
+    EScope(a, f, sp) | ESpawn(a, f, sp) =>
+      if b.g.pir_mode {
+        let bn = match e {
+          EScope(_, _, _) => "Pion.Scope"
+          _ => "Pion.Spawn"
+        }
+        let vs = lb_exprs(b, [a, f])
+        lb_emit(b, LSCall("", TUnit, CBuiltin(bn), [AVal(vs[0]), AVal(vs[1])], [], false, sp))
+        l_unit()
+      } else {
+        lb_err(b, sp, "concurrency is not extractable", "scope / spawn")
+        l_unit()
+      }
     ENamedArg(_, _, _, sp) | EMutArg(_, sp) => {
       lb_err(b, sp, "unexpected argument form", "argument")
       l_unit()
@@ -3328,7 +3338,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         q == "StringBuilder" ||
         q == "Map" ||
         q == "Double" ||
-        (b.g.pir_mode && (q == "Float" || q == "Float32")) {
+        (b.g.pir_mode &&
+          (q == "Float" || q == "Float32" || q == "Channel" || q == "Mutex" || q == "AtomicInt")) {
         return lb_builtin_static(b, q, m, raw_args, ty, sp)
       }
     EIdent(n, _) =>
@@ -3737,8 +3748,40 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   } else {
     "Pion.Bytes"
   }
-  if b.g.pir_mode && q == "Array" && m == "with_capacity" && vs.length() == 1 {
-    return LPure("Pion.Array.with_capacity", vs, ty)
+  if b.g.pir_mode {
+    if q == "Array" && m == "with_capacity" && vs.length() == 1 {
+      return LPure("Pion.Array.with_capacity", vs, ty)
+    }
+    if q == "StringBuilder" && m == "with_capacity" && vs.length() == 1 {
+      return LPure("Pion.StringBuilder.with_capacity", vs, TStringBuilder)
+    }
+    if q == "Map" && m == "with_capacity" && vs.length() == 1 {
+      return LPure("Pion.Map.with_capacity", vs, ty)
+    }
+    if (q == "Float" || q == "Float32") && m == "from_bits" && vs.length() == 1 {
+      return LPure("Pion.Float.from_bits", vs, TFloat)
+    }
+    if (q == "Float" || q == "Float32") &&
+      (m == "from_int" || m == "from_double") &&
+      vs.length() == 1 {
+      return LPure("Pion.Cast", vs, TFloat)
+    }
+    if q == "Channel" && m == "new" && vs.length() <= 1 {
+      let cap_v = if vs.length() == 1 { vs[0] } else { l_int_lit(0, TInt) }
+      let n = lb_temp(b, ty)
+      lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Channel.new"), [AVal(cap_v)], [], false, sp))
+      return LVar(n, ty)
+    }
+    if q == "Mutex" && m == "new" && vs.length() == 1 {
+      let n = lb_temp(b, ty)
+      lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Mutex.new"), [AVal(vs[0])], [], false, sp))
+      return LVar(n, ty)
+    }
+    if q == "AtomicInt" && m == "new" && vs.length() == 1 {
+      let n = lb_temp(b, TAtomicInt)
+      lb_emit(b, LSCall(n, TAtomicInt, CBuiltin("Pion.AtomicInt.new"), [AVal(vs[0])], [], false, sp))
+      return LVar(n, TAtomicInt)
+    }
   }
   if q == "Array" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.Array.new", [], ty)
@@ -3746,29 +3789,14 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   if q == "ImmArray" && m == "new" {
     return LPure("Pion.ImmArray.new", [], ty)
   }
-  if b.g.pir_mode && q == "StringBuilder" && m == "with_capacity" && vs.length() == 1 {
-    return LPure("Pion.StringBuilder.with_capacity", vs, TStringBuilder)
-  }
   if q == "StringBuilder" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.StringBuilder.new", [], TStringBuilder)
-  }
-  if b.g.pir_mode && q == "Map" && m == "with_capacity" && vs.length() == 1 {
-    return LPure("Pion.Map.with_capacity", vs, ty)
   }
   if q == "Map" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.Map.new", [], ty)
   }
   if q == "Double" && m == "from_bits" && vs.length() == 1 {
     return LPure("Pion.Double.from_bits", vs, TDouble)
-  }
-  if b.g.pir_mode && (q == "Float" || q == "Float32") && m == "from_bits" && vs.length() == 1 {
-    return LPure("Pion.Float.from_bits", vs, TFloat)
-  }
-  if b.g.pir_mode &&
-    (q == "Float" || q == "Float32") &&
-    (m == "from_int" || m == "from_double") &&
-    vs.length() == 1 {
-    return LPure("Pion.Cast", vs, TFloat)
   }
   if (q == "Array" || q == "FixedArray" || q == "ImmArray") && m == "make" && vs.length() == 2 {
     return LPure(ns + ".make", vs, ty)
@@ -3823,6 +3851,56 @@ fn lb_builtin_method(
   let res_ty = match ty {
     TError => if m == "copy" { rt } else { TError }
     _ => ty
+  }
+  if b.g.pir_mode {
+    let vc_bname = lb_pir_view_conc_bname(rt, m, raw_args.length())
+    if vc_bname.length() > 0 {
+      if vc_bname == "Pion.Bytes.to_string" {
+        match obj {
+          EMethodCall(inner, "slice", slice_args, slice_sp) if slice_args.length() == 2 => {
+            let is_bytes_inner = match lb_expr_ty(b, inner) {
+              TBytes => true
+              _ => false
+            }
+            let trait_sk = if b.tc.resolved_trait_methods.length() == 0 {
+              -1L
+            } else {
+              span_idx_lookup_base(b.tc.span_idx, slice_sp)
+            }
+            if is_bytes_inner && (trait_sk < 0L || !b.tc.resolved_trait_methods.contains(trait_sk)) {
+              let iv = lb_expr(b, inner)
+              let iv2 = lb_snap_for_exprs(b, b.tc, iv, slice_args, 0)
+              let svs = lb_exprs(b, slice_args)
+              let all : Array[LArg] = [AVal(iv2), AVal(svs[0]), AVal(svs[1])]
+              if l_wants_value(ty) {
+                let n = lb_temp(b, ty)
+                lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Bytes.slice_to_string"), all, [], false, sp))
+                return LVar(n, ty)
+              }
+              lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Bytes.slice_to_string"), all, [], false, sp))
+              return l_unit()
+            }
+          }
+          _ => ()
+        }
+      }
+      let ov = lb_expr(b, obj)
+      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      let vs = lb_exprs(b, raw_args)
+      let all : Array[LArg] = [AVal(ov2)]
+      let mut i = 0
+      while i < vs.length() {
+        all.push(AVal(vs[i]))
+        i = i + 1
+      }
+      if l_wants_value(ty) {
+        let n = lb_temp(b, ty)
+        lb_emit(b, LSCall(n, ty, CBuiltin(vc_bname), all, [], false, sp))
+        return LVar(n, ty)
+      }
+      lb_emit(b, LSCall("", TUnit, CBuiltin(vc_bname), all, [], false, sp))
+      return l_unit()
+    }
   }
   match rt {
     TArray(_) | TFixedArray(_) | TImmArray(_) | TBytes => {
