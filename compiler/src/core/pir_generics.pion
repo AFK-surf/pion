@@ -1,0 +1,451 @@
+///| P3-3 PIR concrete generic `struct`/`enum` instantiation and generic call
+///| resolution (both monomorphized `qbe_request_mono` and erased polymorphic
+///| callees), kept separate from `pir_qbe.pion` to preserve `< 10,000` LOC.
+
+///|
+struct PirCalleeSpec {
+  sym : String
+  param_tys : Array[Ty]
+  param_abi_tys : Array[Ty]
+  param_is_mut : Array[Bool]
+  ret_ty : Ty
+  ret_abi_ty : Ty
+  poly_tp_flags : Array[String]
+  is_extern_void : Bool
+  is_sret : Bool
+  is_poly_ret : Bool
+}
+
+///|
+/// Unqualifies every `targs` element against the current package so `subst_ty`
+/// and `qbe_*` helpers see the exact canonical type representation of `qbe.pion`.
+fn pir_unqual_targs(g : QbeGen, targs : Array[Ty]) -> Array[Ty] {
+  let out : Array[Ty] = []
+  let mut i = 0
+  while i < targs.length() {
+    out.push(pir_unqual_local_ty(g, targs[i]))
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Instantiates `StructInfo` field types for concrete `TStruct(name, targs)`.
+/// Fast-paths `targs.length() == 0` with zero allocation.
+fn pir_lookup_struct_info_inst(
+  g : QbeGen,
+  name : String,
+  targs : Array[Ty],
+) -> Option[StructInfo] {
+  if targs.length() == 0 {
+    return pir_lookup_struct_info(g, name)
+  }
+  match pir_lookup_struct_info(g, name) {
+    Some(si) => {
+      if si.decl.type_params.length() != targs.length() {
+        return None
+      }
+      let utargs = pir_unqual_targs(g, targs)
+      let subst = make_subst(si.decl.type_params, utargs)
+      let ftys : Array[Ty] = []
+      let mut i = 0
+      while i < si.field_tys.length() {
+        let fty = subst_ty(si.field_tys[i], subst)
+        if qbe_ty_has_param(fty) {
+          return None
+        }
+        ftys.push(fty)
+        i = i + 1
+      }
+      Some(StructInfo::{
+        decl: si.decl,
+        field_names: si.field_names,
+        field_tys: ftys,
+        field_muts: si.field_muts,
+        field_privs: si.field_privs,
+      })
+    }
+    None => None
+  }
+}
+
+///|
+/// Instantiates only the single target field `fname` of concrete
+/// `TStruct(name, targs)`, returning `(field_index, field_ty)` in O(1) extra
+/// allocations (avoiding O(W) full-struct substitution on `LSSetField` writes
+/// to wide generic structs).
+fn pir_lookup_struct_field_inst(
+  g : QbeGen,
+  name : String,
+  targs : Array[Ty],
+  fname : String,
+) -> Option[(Int, Ty)] {
+  match pir_lookup_struct_info(g, name) {
+    Some(si) => {
+      let fidx = l_field_index(si, fname)
+      if fidx < 0 || fidx >= si.field_tys.length() {
+        return None
+      }
+      if targs.length() == 0 {
+        return Some((fidx, si.field_tys[fidx]))
+      }
+      if si.decl.type_params.length() != targs.length() {
+        return None
+      }
+      let utargs = pir_unqual_targs(g, targs)
+      let subst = make_subst(si.decl.type_params, utargs)
+      let fty = subst_ty(si.field_tys[fidx], subst)
+      if qbe_ty_has_param(fty) {
+        return None
+      }
+      Some((fidx, fty))
+    }
+    None => None
+  }
+}
+
+///|
+/// Instantiates enum variant field types for concrete `TEnum(ename, eargs)`.
+/// Fast-paths `eargs.length() == 0` with zero allocation.
+fn pir_lookup_enum_variant_inst(
+  g : QbeGen,
+  ek : String,
+  eargs : Array[Ty],
+  vname : String,
+) -> Option[(EnumInfo, Int, VariantInfo)] {
+  if eargs.length() == 0 {
+    return pir_lookup_enum_variant(g, ek, vname)
+  }
+  match pir_lookup_enum_variant(g, ek, vname) {
+    Some((einfo, tag, vi)) => {
+      if einfo.decl.type_params.length() != eargs.length() {
+        return None
+      }
+      let ueargs = pir_unqual_targs(g, eargs)
+      let subst = make_subst(einfo.decl.type_params, ueargs)
+      let ftys : Array[Ty] = []
+      let mut i = 0
+      while i < vi.field_tys.length() {
+        let fty = subst_ty(vi.field_tys[i], subst)
+        if qbe_ty_has_param(fty) {
+          return None
+        }
+        ftys.push(fty)
+        i = i + 1
+      }
+      Some((
+        einfo,
+        tag,
+        VariantInfo::{
+          name: vi.name,
+          field_tys: ftys,
+        },
+      ))
+    }
+    None => None
+  }
+}
+
+///|
+/// Checks that a concrete `TStruct(name, targs)` exists and all `targs` are
+/// valid concrete PIR types matching `decl.type_params.length()`.
+fn pir_struct_ty_ok(
+  g : QbeGen,
+  name : String,
+  targs : Array[Ty],
+  depth : Int,
+) -> Bool {
+  if targs.length() == 0 {
+    return pir_struct_exists(g, name)
+  }
+  match pir_lookup_struct_layout(g, name) {
+    Some(si) => {
+      if si.decl.type_params.length() != targs.length() {
+        return false
+      }
+      let mut i = 0
+      while i < targs.length() {
+        if qbe_ty_has_param(targs[i]) || !pir_ty_ok_depth(g, targs[i], depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Checks that a concrete `TEnum(name, targs)` exists and all `targs` are
+/// valid concrete PIR types matching `decl.type_params.length()`.
+fn pir_enum_ty_ok(
+  g : QbeGen,
+  name : String,
+  targs : Array[Ty],
+  depth : Int,
+) -> Bool {
+  if targs.length() == 0 {
+    return pir_enum_exists(g, name)
+  }
+  match pir_lookup_enum_layout(g, name) {
+    Some(ei) => {
+      if ei.decl.type_params.length() != targs.length() {
+        return false
+      }
+      let mut i = 0
+      while i < targs.length() {
+        if qbe_ty_has_param(targs[i]) || !pir_ty_ok_depth(g, targs[i], depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Resolves a direct or generic `CItem(key, targs, dicts)` callee.
+/// When `emit_mono == false` (pre-check phase in `pir_stmt_ok`), this function
+/// never enqueues monomorphizations into `g.mono_queue` (note: `qbe_call_needs_mono`
+/// may still lazily populate read-only analysis caches on `QbeGen`).
+fn pir_resolve_citem(
+  g : QbeGen,
+  lg : LG,
+  key : String,
+  targs : Array[Ty],
+  dicts : Array[LDict],
+  emit_mono~ : Bool = false,
+) -> Option[PirCalleeSpec] {
+  if starts_with_str(key, "fn:") {
+    let rest = slice_str(key, 3, key.length())
+    let qp = split_qual_name(rest)
+    let mut cpkg = qp.prefix
+    let mut item = qp.name
+    if cpkg.length() > 0 && !lg.pkg_idx.contains(cpkg) {
+      // Unnamed single-file package method `Type::method`: `qp.prefix` is the
+      // receiver type, not a package name.
+      if g.tc.pkg_name.length() == 0 {
+        cpkg = ""
+        item = rest
+      } else {
+        return None
+      }
+    }
+    match lg_find_fn(lg, cpkg, item) {
+      Some(fi) => {
+        let fd = fi.decl
+        if fd.params.length() != fi.param_tys.length() {
+          return None
+        }
+        let base_sym = if fd.receiver_type.length() > 0 {
+          if cpkg == g.tc.pkg_name {
+            qbe_local_method_sym(g, fd.receiver_type, fd.name)
+          } else {
+            qbe_ext_method_sym(cpkg, fd.receiver_type, fd.name)
+          }
+        } else if cpkg == g.tc.pkg_name {
+          qbe_local_fn_sym(g, fd.name)
+        } else {
+          qbe_ext_fn_sym(cpkg, fd.name)
+        }
+        if targs.length() == 0 {
+          if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 || dicts.length() != 0 {
+            return None
+          }
+          if cpkg != g.tc.pkg_name && !fd.is_pub && !qbe_pkg_exports_internals(g, cpkg) {
+            return None
+          }
+          let ptys : Array[Ty] = []
+          let pmuts : Array[Bool] = []
+          let mut i = 0
+          while i < fi.param_tys.length() {
+            let pt = l_gq_ty(cpkg, fi.param_tys[i])
+            if !pir_ty_ok(g, pt) {
+              return None
+            }
+            ptys.push(pt)
+            pmuts.push(fd.params[i].is_mut)
+            i = i + 1
+          }
+          let rt = l_gq_ty(cpkg, fi.ret_ty)
+          if !pir_ty_ok(g, rt) {
+            return None
+          }
+          let is_sret = qbe_fn_uses_sret_ret(g, fi)
+          return Some(
+            PirCalleeSpec::{
+              sym: base_sym,
+              param_tys: ptys,
+              param_abi_tys: ptys,
+              param_is_mut: pmuts,
+              ret_ty: rt,
+              ret_abi_ty: rt,
+              poly_tp_flags: [],
+              is_extern_void: false,
+              is_sret: is_sret,
+              is_poly_ret: false,
+            },
+          )
+        }
+        // Generic call: concrete `targs` matching `fd.type_params`.
+        if fd.type_params.length() != targs.length() {
+          return None
+        }
+        let utargs : Array[Ty] = []
+        let mut ti = 0
+        while ti < targs.length() {
+          if qbe_ty_has_param(targs[ti]) || !pir_ty_ok(g, targs[ti]) {
+            return None
+          }
+          utargs.push(pir_unqual_local_ty(g, targs[ti]))
+          ti = ti + 1
+        }
+        let subst = make_subst(fd.type_params, utargs)
+        let decl_pkg = if cpkg == g.tc.pkg_name { "" } else { cpkg }
+        let mono_subst = if decl_pkg == "" {
+          subst
+        } else {
+          let ms : Map[String, Ty] = Map([])
+          let mut k = 0
+          while k < fd.type_params.length() {
+            ms.set(fd.type_params[k], qbe_qualify_nominal_ty(g, utargs[k]))
+            k = k + 1
+          }
+          ms
+        }
+        let needs_mono = qbe_call_needs_mono(g, fi, mono_subst, decl_pkg) ||
+          (decl_pkg != "" && !fd.is_pub && !qbe_pkg_exports_internals(g, decl_pkg))
+        let ptys : Array[Ty] = []
+        let p_abi_tys : Array[Ty] = []
+        let pmuts : Array[Bool] = []
+        let mut i = 0
+        while i < fi.param_tys.length() {
+          let gq_p = l_gq_ty(cpkg, fi.param_tys[i])
+          let pt = subst_ty(gq_p, subst)
+          if qbe_ty_has_param(pt) || !pir_ty_ok(g, pt) {
+            return None
+          }
+          ptys.push(pt)
+          p_abi_tys.push(if needs_mono { pt } else { pir_unqual_local_ty(g, gq_p) })
+          pmuts.push(fd.params[i].is_mut)
+          i = i + 1
+        }
+        let gq_r = l_gq_ty(cpkg, fi.ret_ty)
+        let rt = subst_ty(gq_r, subst)
+        if qbe_ty_has_param(rt) || !pir_ty_ok(g, rt) {
+          return None
+        }
+        if needs_mono {
+          // Cross-package stripped `.pionstub` bodies cannot be monomorphized.
+          if decl_pkg != "" && qbe_fn_is_stub_body(fd.body) {
+            return None
+          }
+          let sym = if emit_mono {
+            qbe_request_mono(g, base_sym, fi, mono_subst, decl_pkg).sym
+          } else {
+            base_sym
+          }
+          return Some(
+            PirCalleeSpec::{
+              sym: sym,
+              param_tys: ptys,
+              param_abi_tys: p_abi_tys,
+              param_is_mut: pmuts,
+              ret_ty: rt,
+              ret_abi_ty: rt,
+              poly_tp_flags: [],
+              is_extern_void: false,
+              is_sret: false,
+              is_poly_ret: false,
+            },
+          )
+        }
+        // Erased polymorphic direct call (matching `qbe_emit_finfo_direct_call_core`).
+        if qbe_fn_uses_sret_ret(g, fi) {
+          return None
+        }
+        let tp_flags : Array[String] = []
+        ti = 0
+        while ti < utargs.length() {
+          tp_flags.push(qbe_is_obj_flag(g, utargs[ti]))
+          ti = ti + 1
+        }
+        return Some(
+          PirCalleeSpec::{
+            sym: base_sym,
+            param_tys: ptys,
+            param_abi_tys: p_abi_tys,
+            param_is_mut: pmuts,
+            ret_ty: rt,
+            ret_abi_ty: pir_unqual_local_ty(g, gq_r),
+            poly_tp_flags: tp_flags,
+            is_extern_void: false,
+            is_sret: false,
+            is_poly_ret: true,
+          },
+        )
+      }
+      None => return None
+    }
+  }
+  if targs.length() != 0 || dicts.length() != 0 {
+    return None
+  }
+  if starts_with_str(key, "ext:") {
+    let rest = slice_str(key, 4, key.length())
+    let qp = split_qual_name(rest)
+    match lg_tc(lg, qp.prefix) {
+      Some(etc) =>
+        match etc.extern_fns.get(qp.name) {
+          Some(ei) => {
+            if ei.decl.params.length() != ei.param_tys.length() {
+              return None
+            }
+            let ptys : Array[Ty] = []
+            let pmuts : Array[Bool] = []
+            let mut i = 0
+            while i < ei.param_tys.length() {
+              if ei.decl.params[i].is_mut {
+                return None
+              }
+              let pt = l_gq_ty(qp.prefix, ei.param_tys[i])
+              if !pir_ty_ok(g, pt) || pir_needs_rc(g, pt) || qbe_c_abi_ty(pt) != qbe_abi_ty(pt) {
+                return None
+              }
+              ptys.push(pt)
+              pmuts.push(false)
+              i = i + 1
+            }
+            let rt = l_gq_ty(qp.prefix, ei.ret_ty)
+            let is_void = match rt {
+              TUnit => true
+              _ => false
+            }
+            if !pir_ty_ok(g, rt) || pir_needs_rc(g, rt) || (!is_void && qbe_c_abi_ty(rt) != qbe_abi_ty(rt)) {
+              return None
+            }
+            return Some(
+              PirCalleeSpec::{
+                sym: "$" + ei.decl.c_symbol,
+                param_tys: ptys,
+                param_abi_tys: ptys,
+                param_is_mut: pmuts,
+                ret_ty: rt,
+                ret_abi_ty: rt,
+                poly_tp_flags: [],
+                is_extern_void: is_void,
+                is_sret: false,
+                is_poly_ret: false,
+              },
+            )
+          }
+          None => return None
+        }
+      None => return None
+    }
+  }
+  None
+}

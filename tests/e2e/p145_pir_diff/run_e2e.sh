@@ -1636,4 +1636,232 @@ if ! cmp -s "$TMP_DIR/t_rel_assert_0.out" "$TMP_DIR/t_rel_assert_1.out" || \
   exit 1
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 11x trap/BCE/pair-OOB PIR=0/1 parity)"
+# P3-3: Concrete generic structs, generic enums (phantom/niche/tagged), erased-polymorphic
+# calls (incl. mut T, Double/Float/String/Unit, discarded RC returns), monomorphized calls
+# (eq/Option/val-struct/trait-bound), and cross-package generic calls with same-named struct
+# collision (4x native dev/release + Wasm32 parity).
+mkdir -p "$TMP_DIR/p33_ws/pkg_a/src" "$TMP_DIR/p33_ws/pkg_b/src"
+cat > "$TMP_DIR/p33_ws/pion.toml" <<'TOML'
+[workspace]
+members = ["pkg_a", "pkg_b"]
+TOML
+cat > "$TMP_DIR/p33_ws/pkg_a/pion.toml" <<'TOML'
+[package]
+name = "pkg_a"
+version = "0.1.0"
+TOML
+cat > "$TMP_DIR/p33_ws/pkg_a/src/lib.pion" <<'PION'
+pub struct Collide { a : Int; tag : String }
+pub struct ABox[T] { item : T; label : String }
+pub struct ACell[T] { mut cur : T; id : Int }
+pub val struct ASmall { x : Int; y : Int }
+pub enum APhantom[T] { AP0; AP1 }
+pub enum AMaybe[T] { AMNone; AMSome(T) }
+pub enum AEither[L, R] { ALeft(L); ARight(R); ABoth(L, R) }
+pub trait AWeight { fn aweight(self : Self) -> Int }
+impl AWeight for Collide { fn aweight(self : Collide) -> Int { self.a * 10 + self.tag.length() } }
+
+pub fn a_id[T](x : T) -> T { x }
+pub fn a_swap[T](mut a : T, mut b : T) -> Unit {
+  let tmp = a
+  a = b
+  b = tmp
+}
+pub fn a_wrap[T](x : T, lbl : String) -> ABox[T] {
+  ABox::{ item: x, label: lbl }
+}
+pub fn a_eq_count[T](xs : Array[T], target : T) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < xs.length() {
+    if xs[i] == target { c = c + 1 }
+    i = i + 1
+  }
+  c
+}
+pub fn a_weight_pair[T : AWeight](x : T, y : T) -> Int {
+  x.aweight() + y.aweight()
+}
+pub fn a_opt_or[T](o : Option[T], fallback : T) -> T {
+  match o {
+    Some(v) => v
+    None => fallback
+  }
+}
+pub fn a_small_sum(p : ASmall) -> Int { p.x + p.y }
+PION
+cat > "$TMP_DIR/p33_ws/pkg_b/pion.toml" <<'TOML'
+[package]
+name = "pkg_b"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { path = "../pkg_a" }
+TOML
+cat > "$TMP_DIR/p33_ws/pkg_b/src/main.pion" <<'PION'
+import "pkg_a"
+
+// Local `Collide` deliberately shares the name of `pkg_a::Collide` (with a DIFFERENT layout:
+// packed val struct vs heap RC struct) to test cross-package mono_subst qualification!
+val struct Collide { k : Int; m : Int }
+impl pkg_a::AWeight for Collide { fn aweight(self : Collide) -> Int { self.k * 7 + self.m } }
+
+struct LocalBox[T] { item : T; extra : String }
+
+fn read_noesc_box(b : LocalBox[String]) -> Int {
+  b.item.length() * 13 + b.extra.length()
+}
+
+fn run_p33_structs(s : String, k : Int) -> String {
+  let ab = pkg_a::a_wrap(k + 3, s + ":lbl")
+  let cell : pkg_a::ACell[String] = pkg_a::ACell::{ cur: s, id: k }
+  cell.cur = s + "_mut"
+  let vp : pkg_a::ASmall = pkg_a::ASmall::{ x: k, y: k * 2 + 1 }
+  let nest : LocalBox[pkg_a::ASmall] = LocalBox::{ item: vp, extra: "ok" }
+  let stk = read_noesc_box(LocalBox::{ item: s + "!", extra: "stk" })
+  ab.item.to_string() + ":" + ab.label + ":" + cell.cur + ":" +
+    pkg_a::a_small_sum(nest.item).to_string() + ":" + stk.to_string()
+}
+
+fn run_p33_enums(s : String, k : Int) -> String {
+  let p0 : pkg_a::APhantom[Int] = if k % 2 == 0 { pkg_a::AP0 } else { pkg_a::AP1 }
+  let pv = match p0 { pkg_a::AP0 => 11; pkg_a::AP1 => 22 }
+  let m0 : pkg_a::AMaybe[String] = if k > 0 { pkg_a::AMSome(s + "_m") } else { pkg_a::AMNone }
+  let mv = match m0 { pkg_a::AMNone => "none"; pkg_a::AMSome(v) => v }
+  let e0 : pkg_a::AEither[Int, String] =
+    if k == 0 { pkg_a::ALeft(99) }
+    else if k == 1 { pkg_a::ARight(s + "_r") }
+    else { pkg_a::ABoth(k * 3, s + "_b") }
+  let ev = match e0 {
+    pkg_a::ALeft(n) => "L:" + n.to_string()
+    pkg_a::ARight(t) => "R:" + t
+    pkg_a::ABoth(n, t) => "B:" + n.to_string() + ":" + t
+  }
+  pv.to_string() + "|" + mv + "|" + ev
+}
+
+fn run_p33_poly_and_mono(s : String, k : Int) -> String {
+  let ri = pkg_a::a_id(k * 5)
+  let rd = pkg_a::a_id(k.to_double() + 0.25)
+  let rf = pkg_a::a_id(k.to_float() + 0.5)
+  let rs = pkg_a::a_id(s + "_id")
+  let ru : Unit = pkg_a::a_id(())
+  let _ = ru
+  // Discarded RC return from erased polymorphic call must release cleanly.
+  let _ = pkg_a::a_id(s + "_discard_me")
+  // Erased polymorphic `mut T` swap across Int, Double, Float, and RC String.
+  let mut ia = k
+  let mut ib = k + 10
+  pkg_a::a_swap(mut ia, mut ib)
+  let mut da = 1.25
+  let mut db = 9.75
+  pkg_a::a_swap(mut da, mut db)
+  let mut fa : Float = 2.5
+  let mut fb : Float = 7.5
+  pkg_a::a_swap(mut fa, mut fb)
+  let mut sa = s + "_1"
+  let mut sb = s + "_2"
+  pkg_a::a_swap(mut sa, mut sb)
+  // Monomorphized calls: eq, Option, trait-bound on BOTH local `Collide` (val) and `pkg_a::Collide` (heap RC)!
+  let eq_i = pkg_a::a_eq_count([1, k, 2, k, k], k)
+  let eq_s = pkg_a::a_eq_count([s, "z", s], s)
+  let opt_i = pkg_a::a_opt_or(if k > 0 { Some(k + 7) } else { None }, -1)
+  let opt_s = pkg_a::a_opt_or(if k > 0 { Some(s + "_o") } else { None }, "fb")
+  let w_local = pkg_a::a_weight_pair(Collide::{ k: k, m: 3 }, Collide::{ k: k + 1, m: 4 })
+  let w_ext = pkg_a::a_weight_pair(pkg_a::Collide::{ a: k, tag: s }, pkg_a::Collide::{ a: 2, tag: "xy" })
+  let c_id = pkg_a::a_id(Collide::{ k: k, m: 9 })
+  ri.to_string() + "|" + (rd * 100.0).to_int().to_string() + "|" + (rf * 10.0).to_int().to_string() +
+    "|" + rs + "|" + ia.to_string() + "," + ib.to_string() +
+    "|" + (da * 100.0).to_int().to_string() + "," + (db * 100.0).to_int().to_string() +
+    "|" + (fa * 10.0).to_int().to_string() + "," + (fb * 10.0).to_int().to_string() +
+    "|" + sa + "," + sb +
+    "|" + eq_i.to_string() + "," + eq_s.to_string() +
+    "|" + opt_i.to_string() + "," + opt_s +
+    "|" + w_local.to_string() + "," + w_ext.to_string() +
+    "|" + c_id.k.to_string() + "," + c_id.m.to_string()
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, run_p33_structs("hi", 4))
+  io_println(world, run_p33_enums("ab", 0))
+  io_println(world, run_p33_enums("ab", 1))
+  io_println(world, run_p33_enums("ab", 2))
+  io_println(world, run_p33_poly_and_mono("go", 0))
+  io_println(world, run_p33_poly_and_mono("go", 3))
+  0
+}
+PION
+
+cat > "$TMP_DIR/p33_expected.txt" <<'EOF'
+7:hi:lbl:hi_mut:13:42
+11|none|L:99
+22|ab_m|R:ab_r
+11|ab_m|B:6:ab_b
+0|25|5|go_id|10,0|975,125|75,25|go_2,go_1|3,2|-1,fb|14,24|0,9
+15|325|35|go_id|13,3|975,125|75,25|go_2,go_1|3,2|10,go_o|56,54|3,9
+EOF
+
+for MODE in dev release; do
+  FLAG=""
+  if [ "$MODE" = "release" ]; then
+    FLAG="--release"
+  fi
+  for PIR in 0 1; do
+    BIN="$TMP_DIR/p33_${MODE}_${PIR}"
+    STATS="$TMP_DIR/p33_stats_${MODE}_${PIR}.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p33_${MODE}_${PIR}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$BIN" "$TMP_DIR/p33_ws/pkg_b" 2> "$STATS"; then
+      cat "$STATS" >&2
+      echo "FAIL: p145_pir_diff P3-3 ($MODE PIR=$PIR) build failed" >&2
+      exit 1
+    fi
+    if [ "$PIR" = "1" ]; then
+      # pkg_b has 5 non-generic functions (read_noesc_box, 3x run_p33_*, main) -> all must hit PIR!
+      P33_HITS=$(awk '/^\[pir\] hits=/ { split($2,a,"="); h+=a[2] } END { print h+0 }' "$STATS")
+      if [ "$P33_HITS" -lt 5 ]; then
+        cat "$STATS" >&2
+        echo "FAIL: p145_pir_diff P3-3 ($MODE) expected hits>=5, got $P33_HITS" >&2
+        exit 1
+      fi
+    fi
+    "$BIN" > "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p33_raw_${MODE}_${PIR}.txt" > "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_${MODE}_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-3 ($MODE PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
+  done
+  if ! cmp -s "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt"; then
+    diff -u "$TMP_DIR/p33_out_${MODE}_0.txt" "$TMP_DIR/p33_out_${MODE}_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-3 ($MODE) PIR=0 vs PIR=1 mismatch" >&2
+    exit 1
+  fi
+done
+if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_release_1.txt"; then
+  diff -u "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_release_1.txt" >&2 || true
+  echo "FAIL: p145_pir_diff P3-3 dev vs release mismatch" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  for PIR in 0 1; do
+    WASM="$TMP_DIR/p33_wasm_${PIR}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p33_wasm_${PIR}" PION_PIR="$PIR" \
+      "$PIONC" build --release --target wasm32 -o "$WASM" "$TMP_DIR/p33_ws/pkg_b"
+    node "$WASM_RT" "$WASM" > "$TMP_DIR/p33_raw_wasm_${PIR}.txt"
+    tr -d '\r' < "$TMP_DIR/p33_raw_wasm_${PIR}.txt" > "$TMP_DIR/p33_out_wasm_${PIR}.txt"
+    if ! cmp -s "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt"; then
+      diff -u "$TMP_DIR/p33_expected.txt" "$TMP_DIR/p33_out_wasm_${PIR}.txt" >&2 || true
+      echo "FAIL: p145_pir_diff P3-3 Wasm32 (PIR=$PIR) output mismatch vs expected" >&2
+      exit 1
+    fi
+  done
+  if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_wasm_1.txt" || \
+     ! cmp -s "$TMP_DIR/p33_out_wasm_0.txt" "$TMP_DIR/p33_out_wasm_1.txt"; then
+    diff -u "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_wasm_1.txt" >&2 || true
+    echo "FAIL: p145_pir_diff P3-3 Wasm32 PIR=0/1 vs native mismatch" >&2
+    exit 1
+  fi
+fi
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 11x trap/BCE/pair-OOB + P3-3 cross-pkg generics PIR=0/1 parity)"
