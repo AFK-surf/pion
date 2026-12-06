@@ -247,7 +247,7 @@ Reuse registry packages before writing parsers or codecs.
 IO needs an explicit `World`: `pub fn main(world : World) -> Int { io_println(world, "hi"); 0 }`. Without one in scope: `E_CAPABILITY_MISSING` (edit adds `world : World`). Keep domain logic `World`-free. `fs_read(world, p) -> Result[String, String]`, `env_get(world, k) -> Option[String]`.
 
 ### #no_io | no_io,render_thread | §1 | `#no_io` / `#render_thread`
-No `World`, IO or `scope` inside (`E_NO_IO_VIOLATION`); move IO to a worker behind a `Channel`.
+No `World`, IO or `scope` inside (`E_NO_IO_VIOLATION`); move IO to a worker behind a `Channel`. Whole file: `#![no_io]` / `#![render_thread]`; whole package: `[no_io] enabled = true` (alias `[render_thread]`) in `pion.toml` (production sources only, not `*_test.pion`).
 
 ### scope | spawn,threads,concurrency | §3.3 | `scope` / `spawn`
 `scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = ch.send(1) }) })` runs OS threads and joins them. Captures must be `Send`; synchronize with `Channel`/`Mutex`/`AtomicInt`, never `sleep_ms`.

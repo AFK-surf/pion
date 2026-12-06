@@ -18818,6 +18818,32 @@ fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> B
 }
 
 ///|
+/// `#no_io` boundary: `World` itself or any type that carries one (a struct /
+/// enum field, tuple, container element or callback signature), so wrapping
+/// the capability (`struct Ctx { w : World }`) cannot smuggle it in.
+fn tc_no_io_carries_world(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TWorld => true
+    TInt | TBool | TString | TUnit | TError => false
+    _ => ty_contains_world_rec(tc, t, [])
+  }
+}
+
+///|
+/// Reports `E_NO_IO_VIOLATION` for a `#no_io` parameter whose type carries `World`.
+fn tc_no_io_param_err(tc : TypeChecker, sp : Span, fn_name : String, t : Ty) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_NO_IO_VIOLATION",
+    "`#no_io` / `#render_thread` function `" + fn_name + "` cannot accept a `World` capability (blocking IO is forbidden on the render thread)",
+    "no World parameter",
+    ty_to_string(t),
+    "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
+  )
+}
+
+///|
 fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit {
   if !fd.is_into {
     return
@@ -25396,22 +25422,17 @@ fn check_expr_inner(
     EIdent(name, sp) => {
       match env_lookup(env, name) {
         Some(b) => {
-          if env.in_no_io {
-            match b.ty {
-              TWorld => {
-                tc_err(
-                  tc,
-                  sp,
-                  "E_NO_IO_VIOLATION",
-                  "`#no_io` / `#render_thread` function `" + env.no_io_fn_name + "` cannot reference a `World` capability (blocking IO is forbidden on the render thread)",
-                  "no World value",
-                  "World",
-                  "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
-                )
-                return TError
-              }
-              _ => ()
-            }
+          if env.in_no_io && tc_no_io_carries_world(tc, b.ty) {
+            tc_err(
+              tc,
+              sp,
+              "E_NO_IO_VIOLATION",
+              "`#no_io` / `#render_thread` function `" + env.no_io_fn_name + "` cannot reference a `World` capability (blocking IO is forbidden on the render thread)",
+              "no World value",
+              ty_to_string(b.ty),
+              "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
+            )
+            return TError
           }
           if tc_is_infer_pending(tc, b.decl_span) {
             match expected {
@@ -29042,22 +29063,9 @@ fn check_expr_inner(
       let mut j = 0
       while j < params.length() {
         let mut pty_def = ptys[j]
-        if env.in_no_io {
-          match ptys[j] {
-            TWorld => {
-              tc_err(
-                tc,
-                params[j].span,
-                "E_NO_IO_VIOLATION",
-                "`#no_io` / `#render_thread` function `" + env.no_io_fn_name + "` cannot accept a `World` capability (blocking IO is forbidden on the render thread)",
-                "no World parameter",
-                "World",
-                "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
-              )
-              pty_def = TError
-            }
-            _ => ()
-          }
+        if env.in_no_io && tc_no_io_carries_world(tc, ptys[j]) {
+          tc_no_io_param_err(tc, params[j].span, env.no_io_fn_name, ptys[j])
+          pty_def = TError
         }
         let track_refine = params[j].name != "_" &&
           params[j].span.line > 0 &&
@@ -32029,22 +32037,9 @@ fn check_package_with_imports_mapped_plan_qt(
                   None => ()
                 }
                 let mut pty_def = finfo.param_tys[pi]
-                if fd.no_io {
-                  match finfo.param_tys[pi] {
-                    TWorld => {
-                      tc_err(
-                        tc,
-                        fd.params[pi].span,
-                        "E_NO_IO_VIOLATION",
-                        "`#no_io` / `#render_thread` function `" + env.no_io_fn_name + "` cannot accept a `World` capability (blocking IO is forbidden on the render thread)",
-                        "no World parameter",
-                        "World",
-                        "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
-                      )
-                      pty_def = TError
-                    }
-                    _ => ()
-                  }
+                if fd.no_io && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
+                  tc_no_io_param_err(tc, fd.params[pi].span, env.no_io_fn_name, finfo.param_tys[pi])
+                  pty_def = TError
                 }
                 env_define_param(env, fd.params[pi].name, pty_def, fd.params[pi].is_mut, fd.params[pi].span.line)
                 if tc.record_types && fd.params[pi].name != "_" {
@@ -32138,16 +32133,24 @@ fn check_package_with_imports_mapped_plan_qt(
         DExternFn(ed) =>
           if ed.has_body &&
             !(dep_stub_fast &&
+              !ed.no_io &&
               tc_params_allow_stub_skip(ed.params) &&
               tc_is_stub_panic_body(ed.body)) {
             match tc.extern_fns.get(ed.name) {
               Some(einfo) => {
                 let env = env_new(einfo.ret_ty, [])
+                env.in_no_io = ed.no_io
+                env.no_io_fn_name = ed.name
                 let mut pi = 0
                 while pi < ed.params.length() && pi < einfo.param_tys.length() {
-                  env_define_param(env, ed.params[pi].name, einfo.param_tys[pi], false, ed.params[pi].span.line)
+                  let mut epty = einfo.param_tys[pi]
+                  if ed.no_io && tc_no_io_carries_world(tc, epty) {
+                    tc_no_io_param_err(tc, ed.params[pi].span, ed.name, epty)
+                    epty = TError
+                  }
+                  env_define_param(env, ed.params[pi].name, epty, false, ed.params[pi].span.line)
                   if tc.record_types && ed.params[pi].name != "_" {
-                    qt_record_binding(tc, env, ed.params[pi].span, "param", pi, ed.params[pi].name, einfo.param_tys[pi])
+                    qt_record_binding(tc, env, ed.params[pi].span, "param", pi, ed.params[pi].name, epty)
                   }
                   pi = pi + 1
                 }
@@ -32264,22 +32267,9 @@ fn check_package_with_imports_mapped_plan_qt(
                         None => ()
                       }
                       let mut pty_def = finfo.param_tys[pi]
-                      if md.no_io {
-                        match finfo.param_tys[pi] {
-                          TWorld => {
-                            tc_err(
-                              tc,
-                              md.params[pi].span,
-                              "E_NO_IO_VIOLATION",
-                              "`#no_io` / `#render_thread` function `" + env.no_io_fn_name + "` cannot accept a `World` capability (blocking IO is forbidden on the render thread)",
-                              "no World parameter",
-                              "World",
-                              "move blocking IO/compute into a background worker thread (`spawn` + `Channel` + `wake_now`) and pass only a command sender into the render function",
-                            )
-                            pty_def = TError
-                          }
-                          _ => ()
-                        }
+                      if md.no_io && tc_no_io_carries_world(tc, finfo.param_tys[pi]) {
+                        tc_no_io_param_err(tc, md.params[pi].span, env.no_io_fn_name, finfo.param_tys[pi])
+                        pty_def = TError
                       }
                       env_define_param(env, md.params[pi].name, pty_def, md.params[pi].is_mut, md.params[pi].span.line)
                       if tc.record_types && md.params[pi].name != "_" {
@@ -32341,7 +32331,7 @@ fn check_package_with_imports_mapped_plan_qt(
           }
         }
         DConst(cd) => {
-          if dep_stub_fast && tc_is_stub_panic_expr(cd.value) {
+          if dep_stub_fast && !cd.no_io && tc_is_stub_panic_expr(cd.value) {
             di = di + 1
             continue
           }
@@ -32350,6 +32340,8 @@ fn check_package_with_imports_mapped_plan_qt(
             None => TError
           }
           let env = env_new(TUnit, [])
+          env.in_no_io = cd.no_io
+          env.no_io_fn_name = cd.name
           if tc.record_types {
             qt_record_binding(tc, env, cd.span, "const", 0, cd.name, cty)
           }

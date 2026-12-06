@@ -1615,6 +1615,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
     has_body: has_body,
     body: body,
     span: start_span,
+    no_io: attrs.no_io,
   })
 }
 
@@ -1743,6 +1744,16 @@ fn p_parse_impl_decl(
       }
       _ => {
         let m_attrs = p_parse_decl_attrs(p)
+        if m_attrs.file_no_io || m_attrs.file_verify {
+          p_err(
+            p,
+            m_attrs.file_attr_span,
+            "file-level inner attribute `#![...]` is not allowed inside an `impl` block",
+            "`#no_io` / `#render_thread` / `#verify` on the method, or `#![...]` at the top level of the file",
+            "`#![...]` inside `impl`",
+            "mark the method with `#no_io` / `#render_thread` / `#verify` (or `#verify impl`), or move `#![...]` to the top level of the file",
+          )
+        }
         let mspan = p_peek_span(p)
         match p_peek_kind(p) {
           TKwPub => {
@@ -1839,6 +1850,7 @@ fn p_parse_const_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
     ty: cty,
     value: val_expr,
     span: start_span,
+    no_io: false,
   })
 }
 
@@ -4138,6 +4150,10 @@ pub struct DeclAttrs {
   verify_opaque : Bool
   /// File-level inner attribute `#![verify]`.
   file_verify : Bool
+  /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
+  file_no_io : Bool
+  /// Span of the last file-level inner attribute (`#![verify]` / `#![no_io]`).
+  file_attr_span : Span
   has_wasm_import : Bool
   wasm_import_mod : String
   wasm_import_name : String
@@ -4152,6 +4168,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut verify = false
   let mut verify_opaque = false
   let mut file_verify = false
+  let mut file_no_io = false
+  let mut file_attr_span = EMPTY_SPAN
   let mut has_wasm_import = false
   let mut wasm_import_mod = ""
   let mut wasm_import_name = ""
@@ -4337,12 +4355,18 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             }
           }
         } else if attr_name == "no_io" || attr_name == "render_thread" {
-          no_io = true
+          if is_inner {
+            file_no_io = true
+            file_attr_span = hash_sp
+          } else {
+            no_io = true
+          }
         } else if attr_name == "into" {
           into_attr = true
         } else if attr_name == "verify" {
           if is_inner {
             file_verify = true
+            file_attr_span = hash_sp
           } else {
             verify = true
           }
@@ -4357,7 +4381,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`",
+              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -4391,6 +4415,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     verify: verify,
     verify_opaque: verify_opaque,
     file_verify: file_verify,
+    file_no_io: file_no_io,
+    file_attr_span: file_attr_span,
     has_wasm_import: has_wasm_import,
     wasm_import_mod: wasm_import_mod,
     wasm_import_name: wasm_import_name,
@@ -4424,12 +4450,38 @@ fn p_apply_file_verify(decls : Array[Decl]) -> Unit {
 }
 
 ///|
+/// `#![no_io]` / `#![render_thread]` (the lowering of `[no_io] enabled = true`):
+/// every top-level `fn`, method, `impl` method, bodied `extern "C" fn` and
+/// top-level `let` initializer of the file is `#no_io`, so the zero-`World`
+/// rules (`E_NO_IO_VIOLATION`) also cover their nested closures.
+fn p_apply_file_no_io(decls : Array[Decl]) -> Unit {
+  let mut i = 0
+  while i < decls.length() {
+    match decls[i] {
+      DFn(fd) => fd.no_io = true
+      DExternFn(ed) => if ed.has_body { ed.no_io = true }
+      DConst(cd) => cd.no_io = true
+      DImpl(id) => {
+        let mut j = 0
+        while j < id.methods.length() {
+          id.methods[j].no_io = true
+          j = j + 1
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
 pub fn parse_source(path : String, source : String) -> ParseResult {
   let lex_res = lex_raw(path, source)
   let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics)
   let imports : Array[ImportDecl] = []
   let decls : Array[Decl] = []
   let mut file_verify = false
+  let mut file_no_io = false
 
   while !p_is_eof(p) {
     p_skip_semis(p)
@@ -4440,6 +4492,9 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     let derive_eq = attrs.derive_eq
     if attrs.file_verify {
       file_verify = true
+    }
+    if attrs.file_no_io {
+      file_no_io = true
     }
     if p_is_eof(p) {
       if attrs.has_wasm_import {
@@ -4625,6 +4680,9 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
 
   if file_verify {
     p_apply_file_verify(decls)
+  }
+  if file_no_io {
+    p_apply_file_no_io(decls)
   }
   ParseResult::{
     file: SourceFile::{
