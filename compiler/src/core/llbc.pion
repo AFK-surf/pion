@@ -697,6 +697,34 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
       LPure(f, args, want)
     LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
       LCtor(ek, c, args, want)
+    LCtor(ek, c, args, vt) if ek == "Option" && c == "Some" && args.length() == 1 && ty_has_unresolved(vt) =>
+      match want {
+        TOption(inner) => LCtor(ek, c, [lb_refine_empty_init(args[0], inner)], want)
+        _ => v
+      }
+    LCtor(ek, c, args, vt) if ek == "Result" && (c == "Ok" || c == "Err") && args.length() == 1 && ty_has_unresolved(vt) =>
+      match want {
+        TResult(ok_t, err_t) => {
+          let at = if c == "Ok" { ok_t } else { err_t }
+          LCtor(ek, c, [lb_refine_empty_init(args[0], at)], want)
+        }
+        _ => v
+      }
+    LTuple(es, vt) if ty_has_unresolved(vt) =>
+      match want {
+        TTuple(ws) if ws.length() == es.length() => {
+          let out : Array[LExpr] = []
+          let mut i = 0
+          while i < es.length() {
+            out.push(lb_refine_empty_init(es[i], ws[i]))
+            i = i + 1
+          }
+          LTuple(out, want)
+        }
+        _ => v
+      }
+    LIte(c, t, el, vt) if ty_has_unresolved(vt) =>
+      LIte(c, lb_refine_empty_init(t, want), lb_refine_empty_init(el, want), want)
     _ => v
   }
 }
@@ -1816,6 +1844,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   collect_stmts_captures(body, param_locals, raw_caps)
   let captures : Array[(String, Ty)] = []
   let cap_src_names : Array[String] = []
+  let mut_caps : Array[String] = []
   let seen : Map[String, Bool] = Map([])
   let mut ci = 0
   while ci < raw_caps.length() {
@@ -1823,14 +1852,13 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     if !seen.contains(cname) {
       match lb_lookup(b, cname) {
         Some(lname) => {
-          if b.mut_locals.contains(lname) {
-            b.aborted = true
-            return l_unit()
-          }
           let cty = lb_var_ty(b, lname)
           if ty_has_unresolved(cty) {
             b.aborted = true
             return l_unit()
+          }
+          if b.mut_locals.contains(lname) {
+            mut_caps.push(lname)
           }
           seen.set(cname, true)
           captures.push((lname, cty))
@@ -1866,6 +1894,11 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   ci = 0
   while ci < captures.length() {
     sub.scopes[0].set(cap_src_names[ci], captures[ci].0)
+    ci = ci + 1
+  }
+  ci = 0
+  while ci < mut_caps.length() {
+    sub.mut_locals.set(mut_caps[ci], true)
     ci = ci + 1
   }
   lb_push_scope(sub)
@@ -3886,7 +3919,16 @@ fn lb_builtin_method(
       }
       let ov = lb_expr(b, obj)
       let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
-      let vs = lb_exprs(b, raw_args)
+      let unwrapped : Array[Expr] = []
+      let mut ui = 0
+      while ui < raw_args.length() {
+        match raw_args[ui] {
+          ENamedArg(_, _, inner, _) => unwrapped.push(inner)
+          other => unwrapped.push(other)
+        }
+        ui = ui + 1
+      }
+      let vs = lb_exprs(b, unwrapped)
       let all : Array[LArg] = [AVal(ov2)]
       let mut i = 0
       while i < vs.length() {

@@ -539,7 +539,7 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
     TStruct(name, targs) => pir_struct_ty_ok(g, name, targs, depth)
     TEnum(name, targs) => pir_enum_ty_ok(g, name, targs, depth)
     TTuple(elems) => {
-      if elems.length() == 0 || elems.length() > 8 {
+      if elems.length() == 0 {
         return false
       }
       let mut i = 0
@@ -780,6 +780,7 @@ fn pir_is_supported_fallible_builtin(name : String, nargs : Int) -> Bool {
     return false
   }
   if name == "Pion.String.code_unit_at" ||
+    name == "Pion.String.get" ||
     name == "Pion.Bytes.get" ||
     name == "Pion.StringBuilder.write_string" ||
     name == "Pion.StringBuilder.write_char" ||
@@ -916,7 +917,7 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
           TBool => true
           _ => false
         }
-      } else if op == "+" {
+      } else if op == "+" || op == "<" || op == "<=" || op == ">" || op == ">=" {
         match t {
           TInt | TUInt | TInt64 | TUInt64 | TByte | TInt8 | TChar | TFloat | TDouble | TString => true
           _ => false
@@ -1021,7 +1022,7 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
       }
       match ty {
         TTuple(es) => {
-          if es.length() != elems.length() || es.length() == 0 || es.length() > 8 {
+          if es.length() != elems.length() || es.length() == 0 {
             return false
           }
           let mut i = 0
@@ -1597,7 +1598,9 @@ fn pir_load_slot(g : QbeGen, slot : String, ty : Ty) -> String {
 
 ///|
 fn pir_bind_var(pe : PirEmit, name : String, ty : Ty, reg : String) -> Unit {
-  if pe.mut_vars.contains(name) {
+  if pe.g.boxed_mut_vars.contains(name) {
+    pir_bind_boxed_cell(pe, name, ty, reg)
+  } else if pe.mut_vars.contains(name) {
     let slot = pir_get_slot(pe, name, ty)
     pir_store_slot(pe.g, slot, ty, reg)
   } else {
@@ -1716,6 +1719,7 @@ fn pir_try_move_rc_var(
   if min_depth < 0 ||
     !pir_needs_rc(pe.g, ty) ||
     pe.mut_param_set.contains(name) ||
+    pe.g.boxed_mut_vars.contains(name) ||
     pe.pinned_borrow_anchors.contains(name) {
     return None
   }
@@ -1853,7 +1857,10 @@ fn pir_register_rc_local(
   reg : String,
 ) -> Unit {
   let g = pe.g
-  if !pir_needs_rc(g, ty) || pe.rc_scopes.length() == 0 || pe.mut_param_set.contains(name) {
+  if !pir_needs_rc(g, ty) ||
+    pe.rc_scopes.length() == 0 ||
+    pe.mut_param_set.contains(name) ||
+    g.boxed_mut_vars.contains(name) {
     return
   }
   let top = pe.rc_scopes[pe.rc_scopes.length() - 1]
@@ -2229,6 +2236,9 @@ fn pir_emit_binop_values(
         let r = qbe_tmp(g)
         pir_emit6(g, r, " =l call $pion_str_concat(l ", lreg, ", l ", rreg, ")")
         return qval(r, TString)
+      }
+      if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return pir_emit_str_relop(g, op, lreg, rreg)
       }
       let eq = qbe_tmp(g)
       pir_emit6(g, eq, " =w call $pion_str_eq(l ", lreg, ", l ", rreg, ")")
@@ -4074,11 +4084,20 @@ fn pir_emit_expr_borrowed(
   let g = pe.g
   match e {
     LVar(name, ty) =>
-      match pe.ssa_vals.get(name) {
-        Some(reg) => qval(reg, ty)
-        None => {
-          let slot = pir_get_slot(pe, name, ty)
-          qval(pir_load_slot(g, slot, ty), ty)
+      if g.boxed_mut_vars.contains(name) {
+        let v = pir_load_boxed_cell(pe, name, ty)
+        if pir_needs_rc(g, ty) {
+          qbe_rc_inc(g, v, ty)
+          temps.push((v, ty))
+        }
+        qval(v, ty)
+      } else {
+        match pe.ssa_vals.get(name) {
+          Some(reg) => qval(reg, ty)
+          None => {
+            let slot = pir_get_slot(pe, name, ty)
+            qval(pir_load_slot(g, slot, ty), ty)
+          }
         }
       }
     LLit(kind, text, ty) =>
@@ -4336,6 +4355,13 @@ fn pir_emit_expr_moving(
   let g = pe.g
   match e {
     LVar(name, ty) => {
+      if g.boxed_mut_vars.contains(name) {
+        let v = pir_load_boxed_cell(pe, name, ty)
+        if pir_needs_rc(g, ty) {
+          qbe_rc_inc(g, v, ty)
+        }
+        return qval(v, ty)
+      }
       match pir_try_move_rc_var(pe, name, ty, min_depth, moved) {
         Some(reg) => return qval(reg, ty)
         None => ()
@@ -4900,6 +4926,9 @@ fn pir_clear_oob_cache(pe : PirEmit) -> Unit {
 
 ///|
 fn pir_oob_var_key(pe : PirEmit, v : String) -> String {
+  if pe.g.boxed_mut_vars.contains(v) {
+    return ""
+  }
   match pe.ssa_vals.get(v) {
     Some(r) => r
     None =>
@@ -5429,7 +5458,7 @@ fn pir_emit_fallible_builtin(
     pir_drop_temps(pe, temps)
     return qval(qbe_from_l(g, r, vty_u), ty)
   }
-  if bname == "Pion.String.code_unit_at" {
+  if bname == "Pion.String.code_unit_at" || bname == "Pion.String.get" {
     let e1 = match args[1] {
       AVal(x) | AMut(x) => x
     }
@@ -5979,8 +6008,16 @@ fn pir_emit_mut_param_writebacks(pe : PirEmit) -> Unit {
   while i < pe.mut_param_names.length() {
     let mname = pe.mut_param_names[i]
     let mty = pe.mut_param_tys[i]
-    let slot = pir_get_slot(pe, mname, mty)
-    let cur_reg = pir_load_slot(g, slot, mty)
+    let cur_reg = if g.boxed_mut_vars.contains(mname) {
+      let cv = pir_load_boxed_cell(pe, mname, mty)
+      if pir_needs_rc(g, mty) {
+        qbe_rc_inc(g, cv, mty)
+      }
+      cv
+    } else {
+      let slot = pir_get_slot(pe, mname, mty)
+      pir_load_slot(g, slot, mty)
+    }
     let reg = qbe_coerce_val(g, qval(cur_reg, mty), mty)
     if pir_needs_rc(g, mty) {
       let old = qbe_load_heap_slot(g, pe.mut_param_pregs[i], mty)
@@ -6261,7 +6298,9 @@ fn pir_writeback_call_mut_outs_abi(
     let abi_ty = mut_slot_abi_tys[mi]
     let raw = qbe_load_heap_slot(g, mut_slots[mi], abi_ty)
     let loaded = qbe_coerce_val(g, qval(raw, abi_ty), mty)
-    if pe.mut_vars.contains(mname) && pir_needs_rc(g, mty) {
+    if g.boxed_mut_vars.contains(mname) {
+      pir_store_boxed_cell(pe, mname, mty, loaded)
+    } else if pe.mut_vars.contains(mname) && pir_needs_rc(g, mty) {
       let slot = pir_get_slot(pe, mname, mty)
       let old = pir_load_slot(g, slot, mty)
       pir_store_slot(g, slot, mty, loaded)
@@ -7097,8 +7136,12 @@ fn pir_emit_block(
   match res_opt {
     Some(v) => {
       if dest_name.length() > 0 {
-        let slot = pir_get_slot(pe, dest_name, dest_ty)
-        pir_store_slot(g, slot, dest_ty, qbe_coerce_val(g, v, dest_ty))
+        if g.boxed_mut_vars.contains(dest_name) {
+          pir_store_boxed_cell(pe, dest_name, dest_ty, qbe_coerce_val(g, v, dest_ty))
+        } else {
+          let slot = pir_get_slot(pe, dest_name, dest_ty)
+          pir_store_slot(g, slot, dest_ty, qbe_coerce_val(g, v, dest_ty))
+        }
       }
       Some(v)
     }
@@ -7289,7 +7332,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             None => l_expr_ty(e)
           }
       }
-      if pe.borrowed_mut_vars.contains(name) {
+      if g.boxed_mut_vars.contains(name) {
+        let v = pir_emit_expr_owned(pe, e)
+        pir_store_boxed_cell(pe, name, ty, qbe_coerce_val(g, v, ty))
+      } else if pe.borrowed_mut_vars.contains(name) {
         let btemps : Array[(String, Ty)] = []
         let v = pir_emit_expr_borrowed(pe, e, btemps)
         let reg = qbe_coerce_val(g, v, ty)
@@ -7600,7 +7646,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           pir_clear_oob_cache(pe)
         }
         let reg = qbe_coerce_val(g, res, ty)
-        if is_assign && pe.mut_vars.contains(dest) && pir_needs_rc(g, ty) {
+        if g.boxed_mut_vars.contains(dest) {
+          if is_assign {
+            pir_store_boxed_cell(pe, dest, ty, reg)
+          } else {
+            pir_bind_boxed_cell(pe, dest, ty, reg)
+          }
+        } else if is_assign && pe.mut_vars.contains(dest) && pir_needs_rc(g, ty) {
           let slot = pir_get_slot(pe, dest, ty)
           let old = pir_load_slot(g, slot, ty)
           pir_store_slot(g, slot, ty, reg)
@@ -7622,7 +7674,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
       let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest)
       if dest.length() > 0 && !use_phi {
-        let _ = pir_get_slot(pe, dest, ty)
+        pir_ensure_dest_slot(pe, dest, ty)
       }
       let l_then = qbe_lbl(g, "pir_then")
       let l_else = qbe_lbl(g, "pir_else")
@@ -7696,7 +7748,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         return
       }
       if dest.length() > 0 {
-        let _ = pir_get_slot(pe, dest, ty)
+        pir_ensure_dest_slot(pe, dest, ty)
       }
       // Synthetic wrapper scope holds any temporary RC scrutinee so early
       // `return`/`break`/`continue` inside any arm drops it automatically.
@@ -7819,10 +7871,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           pir_pop_rc_scope_skip(pe, arm_moved)
           if dest.length() > 0 {
             match arm_res {
-              Some(v) => {
-                let slot = pir_get_slot(pe, dest, ty)
-                pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
-              }
+              Some(v) =>
+                if g.boxed_mut_vars.contains(dest) {
+                  pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
+                } else {
+                  let slot = pir_get_slot(pe, dest, ty)
+                  pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
+                }
               None => ()
             }
           }
@@ -8240,8 +8295,13 @@ fn pir_try_emit_int_switch_with_alias(
     }
   }
   let slot_override = if dest.length() > 0 {
-    let s = pir_get_slot(pe, dest, ty)
-    if pe.mut_vars.contains(dest) { "" } else { s }
+    if g.boxed_mut_vars.contains(dest) {
+      pir_ensure_boxed_cell(pe, dest, ty)
+      ""
+    } else {
+      let s = pir_get_slot(pe, dest, ty)
+      if pe.mut_vars.contains(dest) { "" } else { s }
+    }
   } else {
     ""
   }
@@ -8582,7 +8642,7 @@ fn pir_try_emit_unit_enum_jtbl(
     return false
   }
   if dest.length() > 0 {
-    let _ = pir_get_slot(pe, dest, ty)
+    pir_ensure_dest_slot(pe, dest, ty)
   }
   let stemps : Array[(String, Ty)] = []
   let sv = pir_emit_expr_borrowed(pe, scrut, stemps)
@@ -8939,7 +8999,7 @@ fn pir_try_emit_while_bce(
       (op == "<=", iv_n, r)
     _ => return false
   }
-  if !pe.mut_vars.contains(iv) || pe.mut_param_set.contains(iv) {
+  if !pe.mut_vars.contains(iv) || pe.mut_param_set.contains(iv) || g.boxed_mut_vars.contains(iv) {
     return false
   }
   match pe.slot_tys.get(iv) {
@@ -9714,7 +9774,8 @@ fn pir_try_emit_fn_decl(
 
   let pre_mut_vars : Map[String, Bool] = Map([])
   let pre_if_writes : Map[String, Int] = Map([])
-  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes)
+  let pre_clo_caps : Map[String, Bool] = Map([])
+  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps)
   let mut_param_names : Array[String] = []
   let mut_param_pregs : Array[String] = []
   let mut_param_tys : Array[Ty] = []
@@ -9739,10 +9800,11 @@ fn pir_try_emit_fn_decl(
   } else {
     lfn.body
   }
+  let clo_caps : Map[String, Bool] = Map([])
   let mut_vars = if did_inline_any {
     let mv : Map[String, Bool] = Map([])
     let iw : Map[String, Int] = Map([])
-    pir_collect_mut_vars_block(inlined_body, mv, iw)
+    pir_collect_mut_vars_block(inlined_body, mv, iw, clo_caps)
     let mut k = 0
     while k < mut_param_names.length() {
       mv.set(mut_param_names[k], true)
@@ -9750,8 +9812,15 @@ fn pir_try_emit_fn_decl(
     }
     mv
   } else {
+    let cks = pre_clo_caps.keys()
+    let mut k = 0
+    while k < cks.length() {
+      clo_caps.set(cks[k], true)
+      k = k + 1
+    }
     pre_mut_vars
   }
+  g.boxed_mut_vars = pir_build_boxed_mut_vars(Map([]), mut_vars, clo_caps)
   let rot_body = if !fd.is_verify && (body_flags[1] || did_inline_any) {
     pir_opt_rotate_block(inlined_body, mut_vars)
   } else {
@@ -9760,6 +9829,7 @@ fn pir_try_emit_fn_decl(
   let borrowed_mut_vars : Map[String, Bool] = Map([])
   let opt_body = if !fd.is_verify &&
     mut_param_names.length() == 0 &&
+    g.boxed_mut_vars.length() == 0 &&
     pir_block_calls_key(rot_body, self_key) {
     match pir_opt_tco_block(g, lfn, self_key, rot_body, mut_vars, borrowed_mut_vars) {
       Some(tb) => tb
@@ -9813,6 +9883,7 @@ fn pir_try_emit_fn_decl(
     mut_param_tys: mut_param_tys,
   }
 
+  pir_push_rc_scope(pe)
   // Bind incoming QBE parameters `%p0`, `%p1`, ... directly (or load & retain
   // `mut` parameter slots on entry and transfer ownership back on every return).
   pi = 0
@@ -9846,6 +9917,7 @@ fn pir_try_emit_fn_decl(
     repi_i = repi_i + 1
   }
   let _ = pe.rc_scopes.pop()
+  g.boxed_mut_vars = Map([])
   g.in_verify = false
   g.cur_fn_void = false
   g.cur_sret_ptr = ""
