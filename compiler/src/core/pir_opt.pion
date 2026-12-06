@@ -1,0 +1,2005 @@
+///| Pure PIR-to-PIR analysis and optimization passes (`pir_opt.pion`).
+///|
+///| Operates on the typed ANF `LFnDef` / `LBlock` / `LStmt` / `LExpr` produced
+///| by `llbc.pion` before QBE SSA emission in `pir_qbe.pion`.
+///|
+///| LLBC naming invariant (`llbc.pion` `lb_fresh`): every local variable binding
+///| inside a lowered `LFnDef` receives a function-unique identifier (source-level
+///| shadowing such as `let s = f(s)` lowers to distinct names `s`, `s_1`, ...),
+///| and `LSSetField` / `AMut(LField(...))` perform in-place field mutations on
+///| heap objects without rebinding the root variable name. Passes below rely on
+///| this invariant when counting definitions, substituting immutable arguments,
+///| or scanning loops; alpha-renaming during inlining preserves uniqueness by
+///| prefixing every callee-local binding with a fresh `__inl<id>_` prefix.
+
+///|
+/// Upper AST statement bound for caching lowered `LFnDef`s in `LG.pir_fn_cache`
+/// so small functions referenced as inline candidates are lowered at most once.
+let PIR_LOWER_CACHE_MAX_AST_STMTS : Int = 16
+
+///|
+let PIR_INLINE_MAX_AST_STMTS_REL : Int = 16
+
+///|
+let PIR_INLINE_MAX_AST_STMTS_DEV : Int = 5
+
+///|
+let PIR_INLINE_MAX_AST_COST_REL : Int = 64
+
+///|
+let PIR_INLINE_MAX_AST_COST_DEV : Int = 16
+
+///|
+/// Recursive AST/PIR node-visit budget for multi-statement flat-struct field
+/// scalarization (`pir_collect_field_uses_block`), bounding worst-case analysis
+/// cost across nested `if`/`match`/`loop` trees to O(1) per site.
+let PIR_FIELD_USE_VISIT_BUDGET : Int = 256
+
+///|
+fn pir_block_calls_key(blk : LBlock, key : String) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSCall(_, _, CItem(k, _, _), _, _, _, _) => if k == key { return true }
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_calls_key(tb, key) || pir_block_calls_key(eb, key) {
+          return true
+        }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_calls_key(arms[j].body, key) {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      LSLoop(body) => if pir_block_calls_key(body, key) { return true }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Pure PIR-to-PIR expression/statement cost estimator for the PIR inliner.
+fn pir_expr_cost(e : LExpr) -> Int {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => 0
+    LUn(_, x, _) => 1 + pir_expr_cost(x)
+    LBin(_, l, r, _) => 1 + pir_expr_cost(l) + pir_expr_cost(r)
+    LField(x, _, _, _) | LTupleGet(x, _, _) => 1 + pir_expr_cost(x)
+    LIte(c, t, el, _) => 4 + pir_expr_cost(c) + pir_expr_cost(t) + pir_expr_cost(el)
+    LCtor(_, _, args, _) | LStruct(_, args, _) | LTuple(args, _) | LArrayLit(args, _) | LPure(_, args, _) => {
+      let mut c = 1
+      let mut i = 0
+      while i < args.length() {
+        c = c + pir_expr_cost(args[i])
+        i = i + 1
+      }
+      c
+    }
+  }
+}
+
+///|
+fn pir_expr_has_const_ref(e : LExpr) -> Bool {
+  match e {
+    LConstRef(_, _) => true
+    LVar(_, _) | LLit(_, _, _) => false
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(x)
+    LBin(_, l, r, _) => pir_expr_has_const_ref(l) || pir_expr_has_const_ref(r)
+    LIte(c, t, el, _) =>
+      pir_expr_has_const_ref(c) || pir_expr_has_const_ref(t) || pir_expr_has_const_ref(el)
+    LCtor(_, _, args, _) | LStruct(_, args, _) | LTuple(args, _) | LArrayLit(args, _) | LPure(_, args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        if pir_expr_has_const_ref(args[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+fn pir_block_has_const_ref(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        if pir_expr_has_const_ref(e) {
+          return true
+        }
+      LSCall(_, _, _, args, _, _, _) => {
+        let mut j = 0
+        while j < args.length() {
+          match args[j] {
+            AVal(e) | AMut(e) => if pir_expr_has_const_ref(e) { return true }
+          }
+          j = j + 1
+        }
+      }
+      LSIf(c, tb, eb, _, _) =>
+        if pir_expr_has_const_ref(c) || pir_block_has_const_ref(tb) || pir_block_has_const_ref(eb) {
+          return true
+        }
+      LSMatch(sc, _, arms, _, _) => {
+        if pir_expr_has_const_ref(sc) {
+          return true
+        }
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_has_const_ref(arms[j].body) {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      LSLoop(body) => if pir_block_has_const_ref(body) { return true }
+      _ => ()
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(e) => pir_expr_has_const_ref(e)
+    None => false
+  }
+}
+
+///|
+fn pir_block_cost(blk : LBlock) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        c = c + 1 + pir_expr_cost(e)
+      LSLetTuple(_, _, e) => c = c + 1 + pir_expr_cost(e)
+      LSCall(_, _, _, args, _, _, _) => {
+        c = c + 2
+        let mut j = 0
+        while j < args.length() {
+          match args[j] {
+            AVal(e) => c = c + pir_expr_cost(e)
+            AMut(_) => c = c + 1
+          }
+          j = j + 1
+        }
+      }
+      LSIf(cond, tb, eb, _, _) =>
+        c = c + 2 + pir_expr_cost(cond) + pir_block_cost(tb) + pir_block_cost(eb)
+      LSMatch(scrut, _, arms, _, _) => {
+        c = c + 2 + pir_expr_cost(scrut)
+        let mut j = 0
+        while j < arms.length() {
+          c = c + 1 + pir_block_cost(arms[j].body)
+          j = j + 1
+        }
+      }
+      LSLoop(body) => c = c + 20 + pir_block_cost(body)
+      _ => c = c + 1
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(e) => c + pir_expr_cost(e)
+    None => c
+  }
+}
+
+///|
+fn pir_block_has_return(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSReturn(_) => return true
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_has_return(tb) || pir_block_has_return(eb) {
+          return true
+        }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_has_return(arms[j].body) {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      LSLoop(body) => if pir_block_has_return(body) { return true }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn pir_block_has_loop(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLoop(_) => return true
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_has_loop(tb) || pir_block_has_loop(eb) {
+          return true
+        }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_has_loop(arms[j].body) {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Returns true iff every control-flow path through `blk` terminates in `LSReturn`.
+fn pir_block_always_returns(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSReturn(_) => return true
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_always_returns(tb) && pir_block_always_returns(eb) {
+          return true
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Pure PIR-to-PIR early-return elimination for acyclic inlining candidates:
+/// turns `if c { return e1 }; rest` into `let __iret = if c { e1 } else { rest }; __iret`.
+/// Any branch that contains an `LSReturn` MUST return on all of its paths
+/// (`pir_block_always_returns`); partial-return branches return `None` cleanly
+/// so continuation code (`rest`) can never be dropped.
+fn pir_elim_early_returns_from(
+  stmts : Array[LStmt],
+  idx : Int,
+  tail : Option[LExpr],
+  ret_ty : Ty,
+  next_id : Array[Int],
+) -> Option[LBlock] {
+  let out : Array[LStmt] = []
+  let mut i = idx
+  while i < stmts.length() {
+    match stmts[i] {
+      LSReturn(e) => return Some(LBlock::{ stmts: out, tail: Some(e) })
+      LSIf(c, tb, eb, dest, ity) => {
+        let tb_has = pir_block_has_return(tb)
+        let eb_has = pir_block_has_return(eb)
+        if !tb_has && !eb_has {
+          out.push(stmts[i])
+          i = i + 1
+          continue
+        }
+        if dest.length() != 0 {
+          return None
+        }
+        if (tb_has && !pir_block_always_returns(tb)) ||
+          (eb_has && !pir_block_always_returns(eb)) {
+          return None
+        }
+        let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty, next_id) {
+          Some(rb) => rb
+          None => return None
+        }
+        let tb2 = if tb_has {
+          match pir_elim_early_returns_from(tb.stmts, 0, tb.tail, ret_ty, next_id) {
+            Some(b) => b
+            None => return None
+          }
+        } else {
+          l_concat_block(tb.stmts, rest)
+        }
+        let eb2 = if eb_has {
+          match pir_elim_early_returns_from(eb.stmts, 0, eb.tail, ret_ty, next_id) {
+            Some(b) => b
+            None => return None
+          }
+        } else if eb.stmts.length() == 0 && (match eb.tail { None => true; Some(_) => false }) {
+          rest
+        } else {
+          l_concat_block(eb.stmts, rest)
+        }
+        let rid = next_id[0]
+        next_id[0] = rid + 1
+        let rname = "__iret_" + rid.to_string()
+        let _ = ity
+        out.push(LSIf(c, tb2, eb2, rname, ret_ty))
+        return Some(LBlock::{ stmts: out, tail: Some(LVar(rname, ret_ty)) })
+      }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_has_return(arms[j].body) {
+            return None
+          }
+          j = j + 1
+        }
+        out.push(stmts[i])
+      }
+      LSLoop(body) => {
+        if pir_block_has_return(body) {
+          return None
+        }
+        out.push(stmts[i])
+      }
+      other => out.push(other)
+    }
+    i = i + 1
+  }
+  Some(LBlock::{ stmts: out, tail: tail })
+}
+
+///|
+fn pir_rename_name(n : String, pfx : String, subst : Map[String, String]) -> String {
+  match subst.get(n) {
+    Some(rep) => rep
+    None => pfx + n
+  }
+}
+
+///|
+fn pir_rename_expr(e : LExpr, pfx : String, subst : Map[String, String]) -> LExpr {
+  match e {
+    LVar(n, t) => LVar(pir_rename_name(n, pfx, subst), t)
+    LLit(_, _, _) | LConstRef(_, _) => e
+    LUn(op, x, t) => LUn(op, pir_rename_expr(x, pfx, subst), t)
+    LBin(op, l, r, t) => LBin(op, pir_rename_expr(l, pfx, subst), pir_rename_expr(r, pfx, subst), t)
+    LField(x, f, st, ft) => LField(pir_rename_expr(x, pfx, subst), f, st, ft)
+    LTupleGet(x, idx, t) => LTupleGet(pir_rename_expr(x, pfx, subst), idx, t)
+    LCtor(ek, vn, args, t) => LCtor(ek, vn, pir_rename_exprs(args, pfx, subst), t)
+    LStruct(sk, fields, t) => LStruct(sk, pir_rename_exprs(fields, pfx, subst), t)
+    LTuple(es, t) => LTuple(pir_rename_exprs(es, pfx, subst), t)
+    LArrayLit(es, t) => LArrayLit(pir_rename_exprs(es, pfx, subst), t)
+    LPure(name, args, t) => LPure(name, pir_rename_exprs(args, pfx, subst), t)
+    LIte(c, tb, eb, t) =>
+      LIte(
+        pir_rename_expr(c, pfx, subst),
+        pir_rename_expr(tb, pfx, subst),
+        pir_rename_expr(eb, pfx, subst),
+        t,
+      )
+  }
+}
+
+///|
+fn pir_rename_exprs(es : Array[LExpr], pfx : String, subst : Map[String, String]) -> Array[LExpr] {
+  let out : Array[LExpr] = []
+  let mut i = 0
+  while i < es.length() {
+    out.push(pir_rename_expr(es[i], pfx, subst))
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn pir_rename_pat(p : LPat, pfx : String) -> LPat {
+  match p {
+    LPWild | LPBool(_) => p
+    LPVar(n, t) => LPVar(pfx + n, t)
+    LPCtor(ek, vn, subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(pir_rename_pat(subs[i], pfx))
+        i = i + 1
+      }
+      LPCtor(ek, vn, out)
+    }
+    LPTuple(subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(pir_rename_pat(subs[i], pfx))
+        i = i + 1
+      }
+      LPTuple(out)
+    }
+  }
+}
+
+///|
+fn pir_rename_block(blk : LBlock, pfx : String, subst : Map[String, String]) -> LBlock {
+  let out : Array[LStmt] = []
+  let mut i = 0
+  while i < blk.stmts.length() {
+    let s = match blk.stmts[i] {
+      LSLet(n, t, e) => LSLet(pir_rename_name(n, pfx, subst), t, pir_rename_expr(e, pfx, subst))
+      LSLetTuple(ns, ts, e) => {
+        let rns : Array[String] = []
+        let mut j = 0
+        while j < ns.length() {
+          rns.push(pfx + ns[j])
+          j = j + 1
+        }
+        LSLetTuple(rns, ts, pir_rename_expr(e, pfx, subst))
+      }
+      LSAssign(n, e) => LSAssign(pfx + n, pir_rename_expr(e, pfx, subst))
+      LSSetField(n, rty, path, stys, e) =>
+        LSSetField(pir_rename_name(n, pfx, subst), rty, path, stys, pir_rename_expr(e, pfx, subst))
+      LSCall(dest, ty, callee, args, mut_outs, is_assign, sp) => {
+        let rargs : Array[LArg] = []
+        let mut j = 0
+        while j < args.length() {
+          match args[j] {
+            AVal(e) => rargs.push(AVal(pir_rename_expr(e, pfx, subst)))
+            AMut(e) => rargs.push(AMut(pir_rename_expr(e, pfx, subst)))
+          }
+          j = j + 1
+        }
+        let routs : Array[String] = []
+        j = 0
+        while j < mut_outs.length() {
+          routs.push(pfx + mut_outs[j])
+          j = j + 1
+        }
+        let rdest = if dest.length() > 0 { pir_rename_name(dest, pfx, subst) } else { "" }
+        LSCall(rdest, ty, callee, rargs, routs, is_assign, sp)
+      }
+      LSIf(c, tb, eb, dest, ty) =>
+        LSIf(
+          pir_rename_expr(c, pfx, subst),
+          pir_rename_block(tb, pfx, subst),
+          pir_rename_block(eb, pfx, subst),
+          if dest.length() > 0 { pir_rename_name(dest, pfx, subst) } else { "" },
+          ty,
+        )
+      LSMatch(sc, st, arms, dest, ty) => {
+        let rarms : Array[LArm] = []
+        let mut j = 0
+        while j < arms.length() {
+          rarms.push(LArm::{
+            pat: pir_rename_pat(arms[j].pat, pfx),
+            body: pir_rename_block(arms[j].body, pfx, subst),
+          })
+          j = j + 1
+        }
+        LSMatch(
+          pir_rename_expr(sc, pfx, subst),
+          st,
+          rarms,
+          if dest.length() > 0 { pir_rename_name(dest, pfx, subst) } else { "" },
+          ty,
+        )
+      }
+      LSLoop(body) => LSLoop(pir_rename_block(body, pfx, subst))
+      LSReturn(e) => LSReturn(pir_rename_expr(e, pfx, subst))
+      LSAssert(c, msg, sp) => LSAssert(pir_rename_expr(c, pfx, subst), msg, sp)
+      other => other
+    }
+    out.push(s)
+    i = i + 1
+  }
+  let rtail = match blk.tail {
+    Some(e) => Some(pir_rename_expr(e, pfx, subst))
+    None => None
+  }
+  LBlock::{ stmts: out, tail: rtail }
+}
+
+///|
+fn pir_count_pat_binds(p : LPat, target : String) -> Int {
+  match p {
+    LPWild | LPBool(_) => 0
+    LPVar(n, _) => if n == target { 1 } else { 0 }
+    LPCtor(_, _, subs) | LPTuple(subs) => {
+      let mut c = 0
+      let mut i = 0
+      while i < subs.length() {
+        c = c + pir_count_pat_binds(subs[i], target)
+        i = i + 1
+      }
+      c
+    }
+  }
+}
+
+///|
+/// Counts all bindings, reassignments, `mut_outs`, and `AMut(LVar)` passes of
+/// `target` anywhere in `blk` (including nested blocks).
+///
+/// In-place heap field mutations (`LSSetField(target, ...)` and
+/// `AMut(LField(LVar(target, ...), ...))`) mutate the pointee struct field in
+/// place without rebinding `target`'s pointer value, so they intentionally do
+/// NOT increment the binding count — allowing borrowed-parameter substitution
+/// for methods like `advance(p)` that mutate `p.pos`.
+///
+/// Relies on the LLBC `lb_fresh` unique-local-name invariant:
+///   - count == 0 => safe to substitute an immutable caller variable for a callee param
+///   - count == 1 (plus top-level immutable def) => safe to forward caller `dest` directly
+fn pir_count_var_defs_block(blk : LBlock, target : String) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(n, _, _) => if n == target { c = c + 1 }
+      LSLetTuple(ns, _, _) => {
+        let mut j = 0
+        while j < ns.length() {
+          if ns[j] == target {
+            c = c + 1
+          }
+          j = j + 1
+        }
+      }
+      LSAssign(n, _) => if n == target { c = c + 1 }
+      LSCall(dest, _, _, args, mut_outs, _, _) => {
+        if dest == target {
+          c = c + 1
+        }
+        let mut j = 0
+        while j < mut_outs.length() {
+          if mut_outs[j] == target {
+            c = c + 1
+          }
+          j = j + 1
+        }
+        j = 0
+        while j < args.length() {
+          match args[j] {
+            AMut(LVar(an, _)) => if an == target { c = c + 1 }
+            _ => ()
+          }
+          j = j + 1
+        }
+      }
+      LSIf(_, tb, eb, dest, _) => {
+        if dest == target {
+          c = c + 1
+        }
+        c = c + pir_count_var_defs_block(tb, target) + pir_count_var_defs_block(eb, target)
+      }
+      LSMatch(_, _, arms, dest, _) => {
+        if dest == target {
+          c = c + 1
+        }
+        let mut j = 0
+        while j < arms.length() {
+          c = c + pir_count_pat_binds(arms[j].pat, target) + pir_count_var_defs_block(arms[j].body, target)
+          j = j + 1
+        }
+      }
+      LSLoop(body) => c = c + pir_count_var_defs_block(body, target)
+      _ => ()
+    }
+    i = i + 1
+  }
+  c
+}
+
+///|
+fn pir_has_top_level_immut_def(blk : LBlock, target : String, expected_ty : Ty) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(n, t, _) =>
+        if n == target {
+          return ty_compat_eq(t, expected_ty)
+        }
+      LSCall(dest, t, _, _, _, is_assign, _) =>
+        if dest == target {
+          return !is_assign && ty_compat_eq(t, expected_ty)
+        }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+struct PirInlineCand {
+  lfn : LFnDef
+  body : LBlock
+  cost : Int
+  is_xpkg : Bool
+  is_pub : Bool
+}
+
+///|
+struct PirInlineCtx {
+  g : QbeGen
+  lg : LG
+  mut next_id : Int
+  mut budget_used : Int
+  stack : Array[String]
+}
+
+///|
+fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand] {
+  match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
+    Some((cpkg, item, ctc, cfi)) => {
+      if !pir_same_file_allowed(ctx.g, cpkg, item) {
+        return None
+      }
+      let cfd = cfi.decl
+      if cfd.is_verify != ctx.g.in_verify {
+        return None
+      }
+      match ctx.lg.pir_inline_cand_cache.get(key) {
+        Some(cached) => return cached
+        None => ()
+      }
+      let is_xpkg = cpkg != ctx.g.tc.pkg_name
+      let ast_max_stmts = if ctx.g.release { PIR_INLINE_MAX_AST_STMTS_REL } else { PIR_INLINE_MAX_AST_STMTS_DEV }
+      let ast_max_cost = if ctx.g.release { PIR_INLINE_MAX_AST_COST_REL } else { PIR_INLINE_MAX_AST_COST_DEV }
+      let ast_ok = if cfd.body.length() <= ast_max_stmts {
+        let ic = qbe_stmts_inline_cost_in(cfd.body, cfd.name, false, 0)
+        ic >= 0 && ic <= ast_max_cost
+      } else {
+        false
+      }
+      let res : Option[PirInlineCand] = if !ast_ok ||
+        cfd.type_params.length() != 0 ||
+        cfd.type_bounds.length() != 0 ||
+        params_have_mut(cfd.params) ||
+        (is_xpkg && !cfd.is_pub) ||
+        !tc_pir_checked_fn_contains(ctc, cfd.span) {
+        None
+      } else {
+        match pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key) {
+          Some(clfn) =>
+            if !pir_body_eligible(ctx.g, ctx.lg, clfn) ||
+              pir_block_has_loop(clfn.body) ||
+              pir_block_calls_key(clfn.body, key) {
+              None
+            } else {
+              match pir_elim_early_returns_from(clfn.body.stmts, 0, clfn.body.tail, clfn.ret_ty, [0]) {
+                Some(norm_body) => {
+                  let cost = pir_block_cost(norm_body)
+                  if cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(norm_body)) {
+                    Some(PirInlineCand::{
+                      lfn: clfn,
+                      body: norm_body,
+                      cost: cost,
+                      is_xpkg: is_xpkg,
+                      is_pub: cfd.is_pub,
+                    })
+                  } else {
+                    None
+                  }
+                }
+                None => None
+              }
+            }
+          None => None
+        }
+      }
+      ctx.lg.pir_inline_cand_cache.set(key, res)
+      res
+    }
+    None => None
+  }
+}
+
+///|
+fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth : Int) -> Bool {
+  // Always inline tiny helpers (e.g. `x + 1`, `x + bias`) even in dev or after
+  // Wasm32 caller cap.
+  if cand.cost <= 5 {
+    return true
+  }
+  if !ctx.g.release {
+    return false
+  }
+  // Wasm32 caller growth cap (prevents V8 Liftoff blowup on big callers while
+  // still allowing tiny helpers above).
+  if ctx.g.target_wasm && ctx.budget_used >= 200 {
+    return false
+  }
+  if loop_depth > 0 {
+    let cap = if cand.is_xpkg { 24 } else { 32 }
+    cand.cost <= cap
+  } else if cand.is_xpkg {
+    cand.cost <= 8
+  } else if cand.is_pub {
+    cand.cost <= 8
+  } else {
+    cand.cost <= 14
+  }
+}
+
+///|
+/// Pure PIR-to-PIR inliner pass: alpha-renames eligible small PIR callees and
+/// splices them directly into the caller block so downstream PIR optimizations
+/// and direct SSA emission see the full inlined body with zero stack slots.
+///
+/// Relies on the LLBC `lb_fresh` unique-local-name invariant:
+///   - Immutable `LVar` arguments whose callee param is never shadowed/mutated
+///     are substituted directly (zero `LSLet` + zero `rc_inc`/`rc_dec`).
+///   - Single-def top-level `LSLet`/`LSCall` return locals forward directly
+///     into caller `dest` (safe because `dest` is unique in caller and not a
+///     substituted argument).
+fn pir_opt_inline_block(
+  ctx : PirInlineCtx,
+  blk : LBlock,
+  cur_mut_vars : Map[String, Bool],
+  loop_depth : Int,
+) -> LBlock {
+  let out : Array[LStmt] = []
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSCall(dest, ty, CItem(key, targs, dicts), args, mut_outs, is_assign, _) => {
+        let mut did_inline = false
+        if targs.length() == 0 &&
+          dicts.length() == 0 &&
+          mut_outs.length() == 0 &&
+          !str_arr_contains(ctx.stack, key) {
+          match pir_get_inline_cand(ctx, key) {
+            Some(cand) =>
+              if cand.lfn.params.length() == args.length() &&
+                pir_should_inline_cand(ctx, cand, loop_depth) {
+                ctx.budget_used = ctx.budget_used + cand.cost
+                let id = ctx.next_id
+                ctx.next_id = id + 1
+                let pfx = "__inl" + id.to_string() + "_"
+                // Recursively inline inside the callee body (bounded by stack),
+                // using the callee's own mut-var set.
+                let cand_mut_vars : Map[String, Bool] = Map([])
+                let cand_if_writes : Map[String, Int] = Map([])
+                pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes)
+                ctx.stack.push(key)
+                let body_opt = pir_opt_inline_block(ctx, cand.body, cand_mut_vars, loop_depth)
+                let _ = ctx.stack.pop()
+                // Bind arguments: substitute immutable caller `LVar` directly
+                // when the callee param is never shadowed/reassigned; otherwise
+                // bind into an alpha-renamed callee parameter local.
+                let subst : Map[String, String] = Map([])
+                let subst_targets : Map[String, Bool] = Map([])
+                let mut pi = 0
+                while pi < cand.lfn.params.length() {
+                  let p = cand.lfn.params[pi]
+                  match args[pi] {
+                    AVal(ae) => {
+                      let mut substituted = false
+                      match ae {
+                        LVar(aname, aty) =>
+                          if !cur_mut_vars.contains(aname) &&
+                            ty_compat_eq(p.ty, aty) &&
+                            pir_count_var_defs_block(body_opt, p.name) == 0 {
+                            subst.set(p.name, aname)
+                            subst_targets.set(aname, true)
+                            substituted = true
+                          }
+                        _ => ()
+                      }
+                      if !substituted {
+                        out.push(LSLet(pfx + p.name, p.ty, ae))
+                      }
+                    }
+                    AMut(_) => ()
+                  }
+                  pi = pi + 1
+                }
+                // Forward caller `dest` directly into a single-def top-level
+                // return local so `let tok = advance(p)` avoids a redundant
+                // `LSLet(dest, ty, LVar(__inl_t))` RC retain/release pair.
+                let mut forwarded_dest = false
+                if dest.length() > 0 &&
+                  !is_assign &&
+                  !cur_mut_vars.contains(dest) &&
+                  !subst_targets.contains(dest) {
+                  match body_opt.tail {
+                    Some(LVar(orig_rv, rty)) => {
+                      let mut is_param = false
+                      let mut pj = 0
+                      while pj < cand.lfn.params.length() {
+                        if cand.lfn.params[pj].name == orig_rv {
+                          is_param = true
+                          break
+                        }
+                        pj = pj + 1
+                      }
+                      if !is_param &&
+                        ty_compat_eq(ty, rty) &&
+                        !subst.contains(orig_rv) &&
+                        pir_count_var_defs_block(body_opt, orig_rv) == 1 &&
+                        pir_has_top_level_immut_def(body_opt, orig_rv, ty) {
+                        subst.set(orig_rv, dest)
+                        forwarded_dest = true
+                      }
+                    }
+                    _ => ()
+                  }
+                }
+                let ren = pir_rename_block(body_opt, pfx, subst)
+                let mut si = 0
+                while si < ren.stmts.length() {
+                  out.push(ren.stmts[si])
+                  si = si + 1
+                }
+                if dest.length() > 0 && !forwarded_dest {
+                  let res_e = match ren.tail {
+                    Some(te) => te
+                    None => LLit("unit", "()", TUnit)
+                  }
+                  if is_assign {
+                    out.push(LSAssign(dest, res_e))
+                  } else {
+                    out.push(LSLet(dest, ty, res_e))
+                  }
+                }
+                did_inline = true
+              }
+            None => ()
+          }
+        }
+        if !did_inline {
+          out.push(blk.stmts[i])
+        }
+      }
+      LSIf(c, tb, eb, dest, ty) =>
+        out.push(
+          LSIf(
+            c,
+            pir_opt_inline_block(ctx, tb, cur_mut_vars, loop_depth),
+            pir_opt_inline_block(ctx, eb, cur_mut_vars, loop_depth),
+            dest,
+            ty,
+          ),
+        )
+      LSMatch(sc, st, arms, dest, ty) => {
+        let narms : Array[LArm] = []
+        let mut j = 0
+        while j < arms.length() {
+          narms.push(LArm::{
+            pat: arms[j].pat,
+            body: pir_opt_inline_block(ctx, arms[j].body, cur_mut_vars, loop_depth),
+          })
+          j = j + 1
+        }
+        out.push(LSMatch(sc, st, narms, dest, ty))
+      }
+      LSLoop(body) => out.push(LSLoop(pir_opt_inline_block(ctx, body, cur_mut_vars, loop_depth + 1)))
+      other => out.push(other)
+    }
+    i = i + 1
+  }
+  LBlock::{ stmts: out, tail: blk.tail }
+}
+
+///|
+/// Counts writes per variable so single-def `LSIf` destinations can emit pure
+/// QBE `phi` instructions instead of stack slots.
+fn pir_collect_mut_vars_block(
+  blk : LBlock,
+  mut_vars : Map[String, Bool],
+  if_dest_writes : Map[String, Int],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSAssign(name, _) => mut_vars.set(name, true)
+      LSSetField(_, _, _, _, _) => ()
+      LSCall(dest, _, _, _, _, is_assign, _) =>
+        if is_assign && dest.length() > 0 {
+          mut_vars.set(dest, true)
+        }
+      LSIf(_, tb, eb, dest, _) => {
+        if dest.length() > 0 {
+          let prev = if_dest_writes.get(dest).unwrap_or(0)
+          if_dest_writes.set(dest, prev + 1)
+          if prev >= 1 {
+            mut_vars.set(dest, true)
+          }
+        }
+        pir_collect_mut_vars_block(tb, mut_vars, if_dest_writes)
+        pir_collect_mut_vars_block(eb, mut_vars, if_dest_writes)
+      }
+      LSMatch(_, _, arms, dest, _) => {
+        if dest.length() > 0 {
+          mut_vars.set(dest, true)
+        }
+        let mut j = 0
+        while j < arms.length() {
+          pir_collect_mut_vars_block(arms[j].body, mut_vars, if_dest_writes)
+          j = j + 1
+        }
+      }
+      LSLoop(body) => {
+        // An `LSIf` inside a loop may execute multiple times, so force slot if
+        // its dest is ever read outside, or conservatively let loop-interior
+        // `if` still use `phi` (each iteration dominates its own uses).
+        pir_collect_mut_vars_block(body, mut_vars, if_dest_writes)
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+struct PirShiftInfo {
+  is_shl : Bool
+  var_name : String
+  var_ty : Ty
+  count : LExpr
+  bits : Int
+  ns : String
+}
+
+///|
+fn pir_parse_shift_call(s : LStmt, mut_vars : Map[String, Bool]) -> Option[(String, PirShiftInfo)] {
+  match s {
+    LSCall(dest, ty, CBuiltin(bname), args, _, is_assign, _) => {
+      if is_assign || dest.length() == 0 || mut_vars.contains(dest) || args.length() != 2 {
+        return None
+      }
+      let (bits, ns, is_shl) = if bname == "Pion.U32.shl" || bname == "Pion.U32.shl_i32" {
+        (32, "Pion.U32", true)
+      } else if bname == "Pion.U32.shr" || bname == "Pion.U32.shr_i32" {
+        (32, "Pion.U32", false)
+      } else if bname == "Pion.U64.shl" || bname == "Pion.U64.shl_i32" {
+        (64, "Pion.U64", true)
+      } else if bname == "Pion.U64.shr" || bname == "Pion.U64.shr_i32" {
+        (64, "Pion.U64", false)
+      } else {
+        return None
+      }
+      let xexpr = match args[0] {
+        AVal(e) | AMut(e) => e
+      }
+      let cexpr = match args[1] {
+        AVal(e) | AMut(e) => e
+      }
+      match xexpr {
+        LVar(xname, _) =>
+          if mut_vars.contains(xname) {
+            None
+          } else {
+            Some(
+              (
+                dest,
+                PirShiftInfo::{
+                  is_shl: is_shl,
+                  var_name: xname,
+                  var_ty: ty,
+                  count: cexpr,
+                  bits: bits,
+                  ns: ns,
+                },
+              ),
+            )
+          }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn pir_try_fuse_rotate_expr(
+  e : LExpr,
+  d0 : String,
+  s0 : PirShiftInfo,
+  d1 : String,
+  s1 : PirShiftInfo,
+  mut_vars : Map[String, Bool],
+) -> Option[LExpr] {
+  if s0.var_name != s1.var_name || s0.bits != s1.bits || s0.is_shl == s1.is_shl {
+    return None
+  }
+  match e {
+    LBin(op, LVar(a, _), LVar(b, _), _) => {
+      let matches_pair = (a == d0 && b == d1) || (a == d1 && b == d0)
+      if !matches_pair {
+        return None
+      }
+      let shl_s = if s0.is_shl { s0 } else { s1 }
+      let shr_s = if s0.is_shl { s1 } else { s0 }
+      let w = s0.bits.to_int64()
+      // Case 1: constant complement counts with `|`, `^`, or `+`.
+      if op == "|" || op == "^" || op == "+" {
+        match (pir_const_i64_of(shl_s.count), pir_const_i64_of(shr_s.count)) {
+          (Some(kl), Some(kr)) =>
+            if kl > 0L && kl < w && kr > 0L && kr < w && kl + kr == w {
+              return Some(
+                LPure(
+                  s0.ns + ".rotate_right",
+                  [LVar(s0.var_name, s0.var_ty), LLit("int", kr.to_string(), TInt)],
+                  s0.var_ty,
+                ),
+              )
+            }
+          _ => ()
+        }
+      }
+      // Case 2: variable count with `|` only (`(x >> k) | (x << (W - k))` or reversed).
+      if op == "|" {
+        match (shr_s.count, shl_s.count) {
+          (LVar(kv, _), LBin("-", wc, LVar(kv2, _), _)) => {
+            let is_w = match pir_const_i64_of(wc) {
+              Some(wv) => wv == w
+              None => false
+            }
+            if kv == kv2 && !mut_vars.contains(kv) && is_w {
+              return Some(
+                LPure(
+                  s0.ns + ".rotate_right",
+                  [LVar(s0.var_name, s0.var_ty), shr_s.count],
+                  s0.var_ty,
+                ),
+              )
+            }
+          }
+          (LBin("-", wc, LVar(kv2, _), _), LVar(kv, _)) => {
+            let is_w = match pir_const_i64_of(wc) {
+              Some(wv) => wv == w
+              None => false
+            }
+            if kv == kv2 && !mut_vars.contains(kv) && is_w {
+              return Some(
+                LPure(
+                  s0.ns + ".rotate_left",
+                  [LVar(s0.var_name, s0.var_ty), shl_s.count],
+                  s0.var_ty,
+                ),
+              )
+            }
+          }
+          _ => ()
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+/// Pure PIR-to-PIR pass: fuses unsigned complementary shift pairs into
+/// `Pion.{U32,U64}.rotate_{left,right}` before QBE emission.
+fn pir_opt_rotate_block(blk : LBlock, mut_vars : Map[String, Bool]) -> LBlock {
+  let out_stmts : Array[LStmt] = []
+  let n = blk.stmts.length()
+  let mut i = 0
+  let mut new_tail = blk.tail
+  while i < n {
+    // Check adjacent shift pair followed immediately by a fusing consumer.
+    if i + 1 < n {
+      match (pir_parse_shift_call(blk.stmts[i], mut_vars), pir_parse_shift_call(blk.stmts[i + 1], mut_vars)) {
+        (Some((d0, s0)), Some((d1, s1))) => {
+          if i + 2 == n {
+            match new_tail {
+              Some(te) =>
+                match pir_try_fuse_rotate_expr(te, d0, s0, d1, s1, mut_vars) {
+                  Some(fused) => {
+                    new_tail = Some(fused)
+                    i = i + 2
+                    continue
+                  }
+                  None => ()
+                }
+              None => ()
+            }
+          } else {
+            let nxt = blk.stmts[i + 2]
+            let fused_stmt : Option[LStmt] = match nxt {
+              LSLet(v, vt, ve) =>
+                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) {
+                  Some(fe) => Some(LSLet(v, vt, fe))
+                  None => None
+                }
+              LSAssign(v, ve) =>
+                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) {
+                  Some(fe) => Some(LSAssign(v, fe))
+                  None => None
+                }
+              LSReturn(ve) =>
+                match pir_try_fuse_rotate_expr(ve, d0, s0, d1, s1, mut_vars) {
+                  Some(fe) => Some(LSReturn(fe))
+                  None => None
+                }
+              _ => None
+            }
+            match fused_stmt {
+              Some(fs) => {
+                out_stmts.push(fs)
+                i = i + 3
+                continue
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    let st = match blk.stmts[i] {
+      LSIf(c, tb, eb, dest, ty) =>
+        LSIf(c, pir_opt_rotate_block(tb, mut_vars), pir_opt_rotate_block(eb, mut_vars), dest, ty)
+      LSMatch(sc, st, arms, dest, ty) => {
+        let new_arms : Array[LArm] = []
+        let mut j = 0
+        while j < arms.length() {
+          new_arms.push(LArm::{ pat: arms[j].pat, body: pir_opt_rotate_block(arms[j].body, mut_vars) })
+          j = j + 1
+        }
+        LSMatch(sc, st, new_arms, dest, ty)
+      }
+      LSLoop(body) => LSLoop(pir_opt_rotate_block(body, mut_vars))
+      other => other
+    }
+    out_stmts.push(st)
+    i = i + 1
+  }
+  LBlock::{ stmts: out_stmts, tail: new_tail }
+}
+
+///|
+/// Explicit allowlist of `Pion.Array.*` builtins guaranteed never to change an
+/// existing array's `len` or `data_ptr`. Any other `Pion.Array.*` builtin is
+/// conservatively treated as resizing (invalidating OOB caches and loop hoisting).
+fn pir_is_non_resizing_array_builtin(bname : String) -> Bool {
+  bname == "Pion.Array.get" ||
+  bname == "Pion.Array.set" ||
+  bname == "Pion.Array.length" ||
+  bname == "Pion.Array.is_empty" ||
+  bname == "Pion.Array.new" ||
+  bname == "Pion.Array.with_capacity" ||
+  bname == "Pion.Array.make" ||
+  bname == "Pion.Array.copy" ||
+  bname == "Pion.Array.slice" ||
+  bname == "Pion.Array.swap" ||
+  bname == "Pion.Array.reverse" ||
+  bname == "Pion.Array.contains" ||
+  bname == "Pion.Array.index_of" ||
+  bname == "Pion.Array.first" ||
+  bname == "Pion.Array.last"
+}
+
+///|
+fn pir_stmt_mentions_var(s : LStmt, v : String) -> Bool {
+  match s {
+    LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      l_expr_mentions(e, v)
+    LSSetField(root, _, _, _, e) => root == v || l_expr_mentions(e, v)
+    LSCall(_, _, _, args, _, _, _) => {
+      let mut i = 0
+      while i < args.length() {
+        match args[i] {
+          AVal(e) | AMut(e) => if l_expr_mentions(e, v) { return true }
+        }
+        i = i + 1
+      }
+      false
+    }
+    LSIf(c, tb, eb, _, _) =>
+      l_expr_mentions(c, v) ||
+      pir_block_mentions_from(tb.stmts, 0, tb.tail, v) ||
+      pir_block_mentions_from(eb.stmts, 0, eb.tail, v)
+    LSMatch(sc, _, arms, _, _) => {
+      if l_expr_mentions(sc, v) {
+        return true
+      }
+      let mut i = 0
+      while i < arms.length() {
+        if pir_block_mentions_from(arms[i].body.stmts, 0, arms[i].body.tail, v) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LSLoop(body) => pir_block_mentions_from(body.stmts, 0, body.tail, v)
+    LSBreak | LSContinue | LSPanic(_, _) => false
+  }
+}
+
+///|
+fn pir_block_mentions_from(
+  stmts : Array[LStmt],
+  start_idx : Int,
+  tail : Option[LExpr],
+  v : String,
+) -> Bool {
+  let mut i = start_idx
+  while i < stmts.length() {
+    if pir_stmt_mentions_var(stmts[i], v) {
+      return true
+    }
+    i = i + 1
+  }
+  match tail {
+    Some(e) => l_expr_mentions(e, v)
+    None => false
+  }
+}
+
+///|
+/// Returns true iff every occurrence of `v` inside `e` is the direct receiver
+/// of a field projection `LField(LVar(v, _), _, _, _)` (allowing zero-`flat_unbox`
+/// borrowed field loads directly from flat array element pointers).
+fn pir_expr_only_field_reads(e : LExpr, v : String) -> Bool {
+  match e {
+    LVar(n, _) => n != v
+    LLit(_, _, _) | LConstRef(_, _) => true
+    LField(LVar(_, _), _, _, _) => true
+    LField(obj, _, _, _) => pir_expr_only_field_reads(obj, v)
+    LUn(_, x, _) | LTupleGet(x, _, _) => pir_expr_only_field_reads(x, v)
+    LBin(_, l, r, _) =>
+      pir_expr_only_field_reads(l, v) && pir_expr_only_field_reads(r, v)
+    LIte(c, t, el, _) =>
+      pir_expr_only_field_reads(c, v) &&
+      pir_expr_only_field_reads(t, v) &&
+      pir_expr_only_field_reads(el, v)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if !pir_expr_only_field_reads(es[i], v) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+///|
+/// Collects every field `fname` projected from `v` (`LField(LVar(v, _), fname, _, _)`)
+/// inside `e`, returning `false` if `v` appears anywhere outside such a direct
+/// field projection or if `budget[0]` is exhausted.
+fn pir_collect_field_uses_expr(
+  e : LExpr,
+  v : String,
+  used : Map[String, Bool],
+  budget : Array[Int],
+) -> Bool {
+  if budget[0] <= 0 {
+    return false
+  }
+  budget[0] = budget[0] - 1
+  match e {
+    LVar(n, _) => n != v
+    LLit(_, _, _) | LConstRef(_, _) => true
+    LField(LVar(n, _), fname, _, _) => {
+      if n == v {
+        used.set(fname, true)
+      }
+      true
+    }
+    LField(obj, _, _, _) => pir_collect_field_uses_expr(obj, v, used, budget)
+    LUn(_, x, _) | LTupleGet(x, _, _) => pir_collect_field_uses_expr(x, v, used, budget)
+    LBin(_, l, r, _) =>
+      pir_collect_field_uses_expr(l, v, used, budget) &&
+      pir_collect_field_uses_expr(r, v, used, budget)
+    LIte(c, t, el, _) =>
+      pir_collect_field_uses_expr(c, v, used, budget) &&
+      pir_collect_field_uses_expr(t, v, used, budget) &&
+      pir_collect_field_uses_expr(el, v, used, budget)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if !pir_collect_field_uses_expr(es[i], v, used, budget) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+///|
+fn pir_pat_binds_var(p : LPat, v : String) -> Bool {
+  match p {
+    LPWild | LPBool(_) => false
+    LPVar(n, _) => n == v
+    LPCtor(_, _, subs) | LPTuple(subs) => {
+      let mut i = 0
+      while i < subs.length() {
+        if pir_pat_binds_var(subs[i], v) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+fn pir_collect_field_uses_stmt(
+  s : LStmt,
+  v : String,
+  used : Map[String, Bool],
+  budget : Array[Int],
+) -> Bool {
+  if budget[0] <= 0 {
+    return false
+  }
+  budget[0] = budget[0] - 1
+  match s {
+    LSLet(n, _, e) => n != v && pir_collect_field_uses_expr(e, v, used, budget)
+    LSLetTuple(ns, _, e) =>
+      !str_arr_contains(ns, v) && pir_collect_field_uses_expr(e, v, used, budget)
+    LSAssign(n, e) => n != v && pir_collect_field_uses_expr(e, v, used, budget)
+    LSReturn(e) | LSAssert(e, _, _) => pir_collect_field_uses_expr(e, v, used, budget)
+    LSSetField(root, _, _, _, e) =>
+      root != v && pir_collect_field_uses_expr(e, v, used, budget)
+    LSCall(dest, _, _, args, mut_outs, _, _) => {
+      if dest == v || str_arr_contains(mut_outs, v) {
+        return false
+      }
+      let mut i = 0
+      while i < args.length() {
+        match args[i] {
+          AVal(e) => if !pir_collect_field_uses_expr(e, v, used, budget) { return false }
+          AMut(e) => if l_expr_mentions(e, v) { return false }
+        }
+        i = i + 1
+      }
+      true
+    }
+    LSIf(c, tb, eb, dest, _) =>
+      dest != v &&
+      pir_collect_field_uses_expr(c, v, used, budget) &&
+      pir_collect_field_uses_block(tb.stmts, 0, tb.tail, v, used, budget) &&
+      pir_collect_field_uses_block(eb.stmts, 0, eb.tail, v, used, budget)
+    LSMatch(sc, _, arms, dest, _) => {
+      if dest == v || !pir_collect_field_uses_expr(sc, v, used, budget) {
+        return false
+      }
+      let mut i = 0
+      while i < arms.length() {
+        if pir_pat_binds_var(arms[i].pat, v) ||
+          !pir_collect_field_uses_block(arms[i].body.stmts, 0, arms[i].body.tail, v, used, budget) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    LSLoop(body) => pir_collect_field_uses_block(body.stmts, 0, body.tail, v, used, budget)
+    LSBreak | LSContinue | LSPanic(_, _) => true
+  }
+}
+
+///|
+fn pir_collect_field_uses_block(
+  stmts : Array[LStmt],
+  start_idx : Int,
+  tail : Option[LExpr],
+  v : String,
+  used : Map[String, Bool],
+  budget : Array[Int],
+) -> Bool {
+  let mut i = start_idx
+  while i < stmts.length() {
+    if !pir_collect_field_uses_stmt(stmts[i], v, used, budget) {
+      return false
+    }
+    i = i + 1
+  }
+  match tail {
+    Some(e) => pir_collect_field_uses_expr(e, v, used, budget)
+    None => true
+  }
+}
+
+///|
+fn pir_is_stable_arr_path(e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) => true
+    LField(obj, _, _, _) => pir_is_stable_arr_path(obj)
+    _ => false
+  }
+}
+
+///|
+/// Returns true iff `e` only reads `v` in borrowed mode (never embedding `v`
+/// into a newly constructed RC aggregate like `LStruct`/`LTuple`/`LCtor`/`LArrayLit`).
+fn pir_expr_only_borrows_var(e : LExpr, v : String) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => true
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+      pir_expr_only_borrows_var(x, v)
+    LBin(_, l, r, _) =>
+      pir_expr_only_borrows_var(l, v) && pir_expr_only_borrows_var(r, v)
+    LIte(c, t, el, _) =>
+      pir_expr_only_borrows_var(c, v) &&
+      pir_expr_only_borrows_var(t, v) &&
+      pir_expr_only_borrows_var(el, v)
+    LPure(pname, args, _) => {
+      if pname == "Pion.Option.unwrap_or" ||
+        pname == "Pion.Res.unwrap_or" ||
+        pname == "Pion.Array.make" ||
+        pname == "Pion.FixedArray.make" ||
+        pname == "Pion.ImmArray.make" {
+        let mut i = 0
+        while i < args.length() {
+          if l_expr_mentions(args[i], v) {
+            return false
+          }
+          i = i + 1
+        }
+        return true
+      }
+      let mut i = 0
+      while i < args.length() {
+        if !pir_expr_only_borrows_var(args[i], v) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if l_expr_mentions(es[i], v) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+///|
+fn pir_can_borrow_next_arr_get(
+  g : QbeGen,
+  ret_ty : Ty,
+  tmp : String,
+  ty : Ty,
+  next_s : LStmt,
+) -> Bool {
+  match next_s {
+    LSIf(cond, tb, eb, _, _) =>
+      pir_expr_only_borrows_var(cond, tmp) &&
+      !pir_block_mentions_from(tb.stmts, 0, tb.tail, tmp) &&
+      !pir_block_mentions_from(eb.stmts, 0, eb.tail, tmp)
+    LSLet(_, dst_ty, ce) =>
+      !pir_needs_rc(g, dst_ty) && pir_expr_only_borrows_var(ce, tmp)
+    LSAssign(_, ce) =>
+      !pir_needs_rc(g, l_expr_ty(ce)) && pir_expr_only_borrows_var(ce, tmp)
+    LSReturn(ce) =>
+      !pir_needs_rc(g, ret_ty) && pir_expr_only_borrows_var(ce, tmp)
+    LSCall(_, _, CBuiltin(b2), args2, _, _, _) => {
+      if args2.length() == 0 {
+        return false
+      }
+      let is_ro_or_sb = b2 == "Pion.Array.get" ||
+        b2 == "Pion.Array.length" ||
+        b2 == "Pion.FixedArray.get" ||
+        b2 == "Pion.FixedArray.length" ||
+        b2 == "Pion.ImmArray.get" ||
+        b2 == "Pion.ImmArray.length" ||
+        b2 == "Pion.String.length" ||
+        b2 == "Pion.String.code_unit_at" ||
+        b2 == "Pion.String.slice" ||
+        b2 == "Pion.Bytes.get" ||
+        b2 == "Pion.Bytes.length" ||
+        b2 == "Pion.Bytes.set" ||
+        b2 == "Pion.Map.length" ||
+        b2 == "Pion.Map.index_get" ||
+        b2 == "Pion.StringBuilder.length" ||
+        b2 == "Pion.StringBuilder.write_string" ||
+        b2 == "Pion.StringBuilder.write_substring" ||
+        b2 == "Pion.StringBuilder.write_bytes" ||
+        b2 == "Pion.StringBuilder.write_builder"
+      if is_ro_or_sb {
+        let mut ai = 0
+        while ai < args2.length() {
+          match args2[ai] {
+            AVal(ae) => if !pir_expr_only_borrows_var(ae, tmp) { return false }
+            AMut(ae) => if l_expr_mentions(ae, tmp) { return false }
+          }
+          ai = ai + 1
+        }
+        return true
+      }
+      if b2 == "Pion.Array.set" || b2 == "Pion.FixedArray.set" {
+        let recv_ok = match args2[0] {
+          AVal(LVar(rn, _)) => rn == tmp
+          _ => false
+        }
+        if !recv_ok {
+          return false
+        }
+        let elem_non_rc = match ty {
+          TArray(et) | TFixedArray(et) => !pir_needs_rc(g, et)
+          _ => false
+        }
+        if !elem_non_rc {
+          return false
+        }
+        let mut ai = 1
+        while ai < args2.length() {
+          match args2[ai] {
+            AVal(ae) | AMut(ae) => if l_expr_mentions(ae, tmp) { return false }
+          }
+          ai = ai + 1
+        }
+        return true
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn pir_loop_scan_pat_binds(
+  p : LPat,
+  shadowed : Map[String, Bool],
+  loop_fresh : Map[String, Bool],
+) -> Unit {
+  match p {
+    LPWild | LPBool(_) => ()
+    LPVar(n, _) => {
+      shadowed.set(n, true)
+      loop_fresh.remove(n)
+    }
+    LPCtor(_, _, subs) | LPTuple(subs) => {
+      let mut i = 0
+      while i < subs.length() {
+        pir_loop_scan_pat_binds(subs[i], shadowed, loop_fresh)
+        i = i + 1
+      }
+    }
+  }
+}
+
+///|
+/// Scans a loop body to classify container variables eligible for loop-invariant
+/// `(len, data_ptr)` header hoisting (`Array`, `FixedArray`, `ImmArray`, `Bytes`,
+/// `String`).
+///
+/// Relies on the LLBC `lb_fresh` unique-local-name invariant: any variable
+/// bound inside the loop is added to `disq_arrs`, and a freshly allocated
+/// non-escaping loop-local array (`loop_fresh`) cannot alias an outer array,
+/// whereas any non-fresh resizing `Pion.Array.*` call invalidates all outer
+/// mutable `Array`s of the same normalized element type (`resized_etys`).
+/// Any opaque call, `mut_outs`, or `LSSetField` sets `opaque_flag[0] = true`
+/// (blocking mutable `TArray` hoisting) while continuing the scan so
+/// immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`)
+/// can still be safely hoisted whenever their binding is not shadowed/reassigned.
+fn pir_loop_scan_block(
+  pe : PirEmit,
+  blk : LBlock,
+  used_arrs : Array[String],
+  used_counts : Map[String, Int],
+  disq_arrs : Map[String, Bool],
+  loop_fresh : Map[String, Bool],
+  resized_etys : Map[String, Bool],
+  opaque_flag : Array[Bool],
+  weight : Int,
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(n, _, init) => {
+        disq_arrs.set(n, true)
+        let is_new_fresh = if !pe.mut_vars.contains(n) && !pe.ssa_vals.contains(n) {
+          match init {
+            LArrayLit(_, _) => true
+            LPure(pn, _, _) =>
+              pn == "Pion.Array.new" ||
+              pn == "Pion.Array.with_capacity" ||
+              pn == "Pion.Array.make"
+            _ => false
+          }
+        } else {
+          false
+        }
+        if is_new_fresh {
+          loop_fresh.set(n, true)
+        } else {
+          loop_fresh.remove(n)
+        }
+      }
+      LSLetTuple(ns, _, _) => {
+        let mut j = 0
+        while j < ns.length() {
+          disq_arrs.set(ns[j], true)
+          loop_fresh.remove(ns[j])
+          j = j + 1
+        }
+      }
+      LSAssign(n, _) => {
+        disq_arrs.set(n, true)
+        loop_fresh.remove(n)
+      }
+      LSSetField(_, _, _, _, _) => opaque_flag[0] = true
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if dest.length() > 0 {
+          disq_arrs.set(dest, true)
+          loop_fresh.remove(dest)
+        }
+        if mut_outs.length() > 0 {
+          opaque_flag[0] = true
+          let mut mi = 0
+          while mi < mut_outs.length() {
+            disq_arrs.set(mut_outs[mi], true)
+            loop_fresh.remove(mut_outs[mi])
+            mi = mi + 1
+          }
+        }
+        match callee {
+          CItem(_, _, _) => opaque_flag[0] = true
+          CBuiltin(bname) => {
+            let is_hdr_use = bname == "Pion.Array.get" ||
+              bname == "Pion.Array.set" ||
+              bname == "Pion.Array.length" ||
+              bname == "Pion.FixedArray.get" ||
+              bname == "Pion.FixedArray.set" ||
+              bname == "Pion.FixedArray.length" ||
+              bname == "Pion.ImmArray.get" ||
+              bname == "Pion.ImmArray.length" ||
+              bname == "Pion.Bytes.get" ||
+              bname == "Pion.Bytes.set" ||
+              bname == "Pion.Bytes.length" ||
+              bname == "Pion.String.code_unit_at" ||
+              bname == "Pion.String.length"
+            let is_arr_resize = starts_with_str(bname, "Pion.Array.") &&
+              !pir_is_non_resizing_array_builtin(bname)
+            if is_hdr_use && args.length() > 0 {
+              match args[0] {
+                AVal(LVar(aname, _)) => {
+                  let prev = used_counts.get(aname).unwrap_or(0)
+                  if prev == 0 {
+                    used_arrs.push(aname)
+                  }
+                  used_counts.set(aname, prev + weight)
+                }
+                _ => ()
+              }
+            } else if is_arr_resize && args.length() > 0 {
+              let aexpr = match args[0] {
+                AVal(x) | AMut(x) => x
+              }
+              let is_fresh = match aexpr {
+                LVar(aname, _) => {
+                  disq_arrs.set(aname, true)
+                  loop_fresh.contains(aname)
+                }
+                _ => false
+              }
+              if !is_fresh {
+                match l_expr_ty(aexpr) {
+                  TArray(et) | TFixedArray(et) | TImmArray(et) =>
+                    resized_etys.set(ty_to_string(pir_unqual_local_ty(pe.g, et)), true)
+                  _ => opaque_flag[0] = true
+                }
+              }
+            }
+          }
+          _ => opaque_flag[0] = true
+        }
+      }
+      LSIf(_, tb, eb, dest, _) => {
+        if dest.length() > 0 {
+          disq_arrs.set(dest, true)
+          loop_fresh.remove(dest)
+        }
+        let is_while_guard = dest.length() == 0 &&
+          eb.stmts.length() == 1 &&
+          (match eb.tail { None => true; Some(_) => false }) &&
+          (match eb.stmts[0] { LSBreak => true; _ => false })
+        let tb_w = if is_while_guard { weight } else { 1 }
+        pir_loop_scan_block(pe, tb, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w)
+        pir_loop_scan_block(pe, eb, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
+      }
+      LSMatch(_, _, arms, dest, _) => {
+        if dest.length() > 0 {
+          disq_arrs.set(dest, true)
+          loop_fresh.remove(dest)
+        }
+        let mut ai = 0
+        while ai < arms.length() {
+          pir_loop_scan_pat_binds(arms[ai].pat, disq_arrs, loop_fresh)
+          pir_loop_scan_block(pe, arms[ai].body, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
+          ai = ai + 1
+        }
+      }
+      LSLoop(inner) =>
+        pir_loop_scan_block(pe, inner, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4)
+      LSBreak | LSContinue | LSReturn(_) | LSAssert(_, _, _) | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Matched bottom-tested `while` loop structure: optional pure condition-prefix
+/// statements (e.g. `let __len = xs.length()`) followed by `LSIf(cond, wbody, [LSBreak])`.
+struct PirWhileMatch {
+  prefix : Array[LStmt]
+  cond : LExpr
+  wbody : LBlock
+}
+
+///|
+fn pir_is_pure_while_cond_prefix_stmt(s : LStmt) -> Bool {
+  match s {
+    LSCall(dest, TInt, CBuiltin(bname), args, mut_outs, false, _) =>
+      dest.length() > 0 &&
+      mut_outs.length() == 0 &&
+      args.length() == 1 &&
+      (bname == "Pion.Array.length" ||
+        bname == "Pion.FixedArray.length" ||
+        bname == "Pion.ImmArray.length" ||
+        bname == "Pion.Bytes.length" ||
+        bname == "Pion.String.length") &&
+      (match args[0] {
+        AVal(LVar(_, _)) => true
+        _ => false
+      })
+    _ => false
+  }
+}
+
+///|
+/// Recognizes `LSLoop([prefix..., LSIf(cond, wbody, [LSBreak])])` where
+/// `prefix` contains at most 4 pure container-length loads feeding `cond` and
+/// never referenced inside `wbody`.
+fn pir_match_while_loop(body : LBlock) -> Option[PirWhileMatch] {
+  match body.tail {
+    Some(_) => return None
+    None => ()
+  }
+  let n = body.stmts.length()
+  if n == 0 || n > 5 {
+    return None
+  }
+  let (cond, wbody) = match body.stmts[n - 1] {
+    LSIf(c, tb, eb, dest, _) =>
+      if dest.length() == 0 &&
+        eb.stmts.length() == 1 &&
+        (match eb.tail { None => true; Some(_) => false }) &&
+        (match eb.stmts[0] { LSBreak => true; _ => false }) {
+        (c, tb)
+      } else {
+        return None
+      }
+    _ => return None
+  }
+  let prefix : Array[LStmt] = []
+  let mut i = 0
+  while i < n - 1 {
+    let st = body.stmts[i]
+    if !pir_is_pure_while_cond_prefix_stmt(st) {
+      return None
+    }
+    match st {
+      LSCall(dest, _, _, _, _, _, _) =>
+        if pir_block_mentions_from(wbody.stmts, 0, wbody.tail, dest) {
+          return None
+        }
+      _ => return None
+    }
+    prefix.push(st)
+    i = i + 1
+  }
+  Some(PirWhileMatch::{ prefix: prefix, cond: cond, wbody: wbody })
+}
+
+///|
+struct PirBceGuard {
+  arr : String
+  scale : Int64
+  offset : Int64
+  key : String
+}
+
+///|
+/// Resolves `e` to a linear index `(iv, scale, offset)` over `lin_env`, where
+/// `1 <= scale <= 16` and `0 <= offset <= 2147483647`.
+fn pir_resolve_lin_idx(
+  e : LExpr,
+  lin_env : Map[String, (String, Int64, Int64)],
+) -> Option[(String, Int64, Int64)] {
+  match e {
+    LVar(v, TInt) =>
+      match lin_env.get(v) {
+        Some(t) => Some(t)
+        None => Some((v, 1L, 0L))
+      }
+    LBin("+", l, r, _) =>
+      match pir_const_i64_of(r) {
+        Some(k) =>
+          if k >= 0L && k <= 2147483647L {
+            match pir_resolve_lin_idx(l, lin_env) {
+              Some((iv, sc, off)) =>
+                if off + k <= 2147483647L {
+                  Some((iv, sc, off + k))
+                } else {
+                  None
+                }
+              None => None
+            }
+          } else {
+            None
+          }
+        None =>
+          match pir_const_i64_of(l) {
+            Some(k) =>
+              if k >= 0L && k <= 2147483647L {
+                match pir_resolve_lin_idx(r, lin_env) {
+                  Some((iv, sc, off)) =>
+                    if off + k <= 2147483647L {
+                      Some((iv, sc, off + k))
+                    } else {
+                      None
+                    }
+                  None => None
+                }
+              } else {
+                None
+              }
+            None => None
+          }
+      }
+    LBin("*", l, r, _) =>
+      match pir_const_i64_of(r) {
+        Some(sc) =>
+          if sc >= 1L && sc <= 16L {
+            match pir_resolve_lin_idx(l, lin_env) {
+              Some((iv, sc0, off0)) =>
+                if sc0 == 1L && off0 == 0L {
+                  Some((iv, sc, 0L))
+                } else {
+                  None
+                }
+              None => None
+            }
+          } else {
+            None
+          }
+        None =>
+          match pir_const_i64_of(l) {
+            Some(sc) =>
+              if sc >= 1L && sc <= 16L {
+                match pir_resolve_lin_idx(r, lin_env) {
+                  Some((iv, sc0, off0)) =>
+                    if sc0 == 1L && off0 == 0L {
+                      Some((iv, sc, 0L))
+                    } else {
+                      None
+                    }
+                  None => None
+                }
+              } else {
+                None
+              }
+            None => None
+          }
+      }
+    _ => None
+  }
+}
+
+///|
+fn pir_bce_guard_key(arr : String, iv : String, scale : Int64, offset : Int64) -> String {
+  arr + ":" + iv + ":" + scale.to_string() + ":" + offset.to_string()
+}
+
+///|
+fn pir_is_bce_index_builtin(bname : String) -> Bool {
+  bname == "Pion.Array.get" ||
+  bname == "Pion.Array.set" ||
+  bname == "Pion.FixedArray.get" ||
+  bname == "Pion.FixedArray.set" ||
+  bname == "Pion.ImmArray.get" ||
+  bname == "Pion.Bytes.get" ||
+  bname == "Pion.Bytes.set" ||
+  bname == "Pion.String.code_unit_at"
+}
+
+///|
+/// Collects all BCE-eligible linear index accesses `(arr, iv * scale + offset)`
+/// across `blk` for hoisted containers in `hoisted_arr_hdrs`.
+fn pir_collect_bce_guards_block(
+  blk : LBlock,
+  iv : String,
+  hoisted_arr_hdrs : Map[String, (String, String)],
+  mut_vars : Map[String, Bool],
+  lin_env : Map[String, (String, Int64, Int64)],
+  guards : Array[PirBceGuard],
+  seen : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(n, TInt, e) =>
+        if !mut_vars.contains(n) {
+          match pir_resolve_lin_idx(e, lin_env) {
+            Some((riv, sc, off)) =>
+              if riv == iv {
+                lin_env.set(n, (riv, sc, off))
+              }
+            None => ()
+          }
+        }
+      LSCall(_, _, CBuiltin(bname), args, _, _, _) =>
+        if pir_is_bce_index_builtin(bname) && args.length() >= 2 {
+          match (args[0], args[1]) {
+            (AVal(LVar(aname, _)), AVal(idx_e)) =>
+              if hoisted_arr_hdrs.contains(aname) {
+                match pir_resolve_lin_idx(idx_e, lin_env) {
+                  Some((riv, sc, off)) =>
+                    if riv == iv {
+                      let k = pir_bce_guard_key(aname, iv, sc, off)
+                      if !seen.contains(k) {
+                        seen.set(k, true)
+                        guards.push(PirBceGuard::{
+                          arr: aname,
+                          scale: sc,
+                          offset: off,
+                          key: k,
+                        })
+                      }
+                    }
+                  None => ()
+                }
+              }
+            _ => ()
+          }
+        }
+      LSIf(_, tb, eb, _, _) => {
+        pir_collect_bce_guards_block(tb, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)
+        pir_collect_bce_guards_block(eb, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)
+      }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          pir_collect_bce_guards_block(arms[j].body, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)
+          j = j + 1
+        }
+      }
+      LSLoop(inner) =>
+        pir_collect_bce_guards_block(inner, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn pir_stmt_is_iv_const_step(s : LStmt, iv : String) -> Int64 {
+  match s {
+    LSAssign(lhs, LBin("+", a, b, _)) =>
+      if lhs != iv {
+        0L
+      } else {
+        match (a, b) {
+          (LVar(vn, _), r) if vn == iv =>
+            match pir_const_i64_of(r) {
+              Some(v) => if v >= 1L && v <= 2147483647L { v } else { 0L }
+              None => 0L
+            }
+          (l, LVar(vn, _)) if vn == iv =>
+            match pir_const_i64_of(l) {
+              Some(v) => if v >= 1L && v <= 2147483647L { v } else { 0L }
+              None => 0L
+            }
+          _ => 0L
+        }
+      }
+    _ => 0L
+  }
+}
+
