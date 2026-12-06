@@ -733,6 +733,23 @@ fn p23a_flat_shadow(flag : Bool) -> Int64 {
   s1 + base + inner + grid[1][0].to_int64()
 }
 
+fn p23c_nested_bce(data : FixedArray[Int], xs : Array[Int], n : Int) -> Int {
+  let acc : Array[Int] = []
+  let mut s = 0
+  let mut i = 0
+  while i < n {
+    s = s + data[i]
+    let mut j = 0
+    while j < xs.length() {
+      s = s + data[j]
+      acc.push(j)
+      j += 1
+    }
+    i += 1
+  }
+  s + acc.length()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -791,6 +808,13 @@ pub fn main(world : World) -> Int {
   io_println(world, "p23a_map:" + p23a_map_all("k"))
   io_println(world, "p23a_move:" + p23a_move_driver("m"))
   io_println(world, "p23a_fsh:" + p23a_flat_shadow(true).to_string() + "," + p23a_flat_shadow(false).to_string())
+  let nd : FixedArray[Int] = FixedArray::make(4, 0)
+  nd[0] = 1
+  nd[1] = 2
+  nd[2] = 3
+  nd[3] = 4
+  let nxs : Array[Int] = [10, 20, 30]
+  io_println(world, "p23c_nbce:" + p23c_nested_bce(nd, nxs, 2).to_string() + "," + p23c_nested_bce(nd, [9, 8], 3).to_string())
   0
 }
 PION
@@ -871,6 +895,45 @@ fn do_assert(x : Int) -> Int {
   x + 1
 }
 
+fn do_bce_misalign(data : FixedArray[Byte], end_o : Int) -> Int {
+  let mut o = 0
+  while o < end_o {
+    data[o] = 1.to_byte()
+    data[o + 1] = 2.to_byte()
+    data[o + 2] = 3.to_byte()
+    data[o + 3] = 4.to_byte()
+    o += 4
+  }
+  data[0].to_int()
+}
+
+fn do_bce_neg_iv0(xs : Array[Int], start : Int, n : Int) -> Int {
+  let mut i = start
+  let mut s = 0
+  while i < n {
+    s = s + xs[i]
+    i += 1
+  }
+  s
+}
+
+fn do_bce_nested_oob(data : FixedArray[Int], xs : Array[Int], n : Int) -> Int {
+  let acc : Array[Int] = []
+  let mut s = 0
+  let mut i = 0
+  while i < n {
+    s = s + data[i]
+    let mut j = 0
+    while j < xs.length() {
+      s = s + data[j]
+      acc.push(j)
+      j += 1
+    }
+    i += 1
+  }
+  s + acc.length()
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   let mode = if args.length() > 1 { args[1] } else { "" }
@@ -884,6 +947,16 @@ pub fn main(world : World) -> Int {
     io_println(world, do_panic(-1).to_string())
   } else if mode == "assert" {
     io_println(world, do_assert(0).to_string())
+  } else if mode == "bce_misalign" {
+    let buf = FixedArray::make(14, 0.to_byte())
+    io_println(world, do_bce_misalign(buf, 14).to_string())
+  } else if mode == "bce_neg_iv0" {
+    let xs : Array[Int] = [1, 2, 3, 4]
+    io_println(world, do_bce_neg_iv0(xs, -1, 4).to_string())
+  } else if mode == "bce_nested_oob" {
+    let d = FixedArray::make(2, 1)
+    let xs : Array[Int] = [0, 1, 2]
+    io_println(world, do_bce_nested_oob(d, xs, 2).to_string())
   }
   0
 }
@@ -909,7 +982,7 @@ for PIR in 0 1; do
     "$PIONC" build --release -o "$TMP_DIR/trap_rel_${PIR}" "$TMP_DIR/pir_traps.pion"
 done
 
-for CASE in div0 divovf shl panic assert; do
+for CASE in div0 divovf shl panic assert bce_misalign bce_neg_iv0 bce_nested_oob; do
   set +e
   "$TMP_DIR/trap_dev_0" "$CASE" > "$TMP_DIR/t_${CASE}_0.out" 2> "$TMP_DIR/t_${CASE}_0.err"
   RC0=$?
@@ -927,6 +1000,24 @@ for CASE in div0 divovf shl panic assert; do
   fi
 done
 
+for CASE in bce_misalign bce_neg_iv0 bce_nested_oob; do
+  set +e
+  "$TMP_DIR/trap_rel_0" "$CASE" > "$TMP_DIR/tr_${CASE}_0.out" 2> "$TMP_DIR/tr_${CASE}_0.err"
+  RC0=$?
+  "$TMP_DIR/trap_rel_1" "$CASE" > "$TMP_DIR/tr_${CASE}_1.out" 2> "$TMP_DIR/tr_${CASE}_1.err"
+  RC1=$?
+  set -e
+  if [ "$RC0" -eq 0 ] || [ "$RC1" -eq 0 ]; then
+    echo "FAIL: p145_pir_diff --release trap case $CASE unexpectedly exited 0 (rc0=$RC0 rc1=$RC1)" >&2
+    exit 1
+  fi
+  if ! cmp -s "$TMP_DIR/tr_${CASE}_0.err" "$TMP_DIR/tr_${CASE}_1.err"; then
+    diff -u "$TMP_DIR/tr_${CASE}_0.err" "$TMP_DIR/tr_${CASE}_1.err" >&2 || true
+    echo "FAIL: p145_pir_diff --release trap stderr mismatch on $CASE" >&2
+    exit 1
+  fi
+done
+
 # Under --release, debug_assert(0 > 0, "must_pos") must be a no-op (prints "1", exit 0).
 "$TMP_DIR/trap_rel_0" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_0.out"
 "$TMP_DIR/trap_rel_1" assert | tr -d '\r' > "$TMP_DIR/t_rel_assert_1.out"
@@ -936,4 +1027,4 @@ if ! cmp -s "$TMP_DIR/t_rel_assert_0.out" "$TMP_DIR/t_rel_assert_1.out" || \
   exit 1
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 5x trap/line-number PIR=0/1 parity)"
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 8x trap/BCE-OOB PIR=0/1 parity)"

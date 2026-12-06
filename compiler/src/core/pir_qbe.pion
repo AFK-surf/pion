@@ -53,29 +53,31 @@ struct PirEmit {
   lfn : LFnDef
   is_sret : Bool
   mut_vars : Map[String, Bool]
-  ssa_vals : Map[String, String]
+  mut ssa_vals : Map[String, String]
   slots : Map[String, String]
   slot_tys : Map[String, Ty]
   rc_slot_zeros : StringBuilder
   rc_scopes : Array[Array[PirRcVar]]
   loop_scope_depths : Array[Int]
-  rc_slot_registered : Map[String, Bool]
+  mut rc_slot_registered : Map[String, Bool]
   mut_param_set : Map[String, Bool]
-  flat_elem_ptrs : Map[String, String]
-  flat_field_vals : Map[String, String]
+  mut flat_elem_ptrs : Map[String, String]
+  mut flat_field_vals : Map[String, String]
   mut pin_mut_fields : Bool
   hoisted_arr_hdrs : Map[String, (String, String)]
   mut checked_arr_oob : Map[String, Bool]
   mut oob_lin_vars : Map[String, String]
-  borrow_anchors : Map[String, String]
-  pinned_borrow_anchors : Map[String, Bool]
-  ephemeral_borrows : Map[String, Bool]
+  mut borrow_anchors : Map[String, String]
+  mut pinned_borrow_anchors : Map[String, Bool]
+  mut ephemeral_borrows : Map[String, Bool]
   bce_proven : Map[String, Bool]
   mut bce_lin_env : Map[String, (String, Int64, Int64)]
+  mut in_bce_versioned : Bool
+  mut bce_fn_cost : Int
   loop_breaks : Array[String]
   loop_conts : Array[String]
   fn_span : Span
-  var_aliases : Map[String, String]
+  mut var_aliases : Map[String, String]
   mut_param_names : Array[String]
   mut_param_pregs : Array[String]
   mut_param_tys : Array[Ty]
@@ -4647,6 +4649,10 @@ fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr) -> Bool {
 /// the current straight-line block, and reusing hoisted `(len, dp)` registers.
 /// `dp_off` is `24` for Array/FixedArray/ImmArray, `16` for Bytes, and `-8`
 /// for inline String payload (`cont_reg + 8` without an indirect load).
+///|
+/// Unified container bounds-check & data-pointer loader shared by
+/// `Array`/`FixedArray`/`ImmArray` (`dp_off=24, dp_inline=false`), `Bytes`
+/// (`dp_off=16, dp_inline=false`), and `String` (`dp_off=8, dp_inline=true`).
 fn pir_emit_container_checked_dp(
   pe : PirEmit,
   e0 : LExpr,
@@ -4654,6 +4660,7 @@ fn pir_emit_container_checked_dp(
   e1 : LExpr,
   il : String,
   dp_off : Int,
+  dp_inline : Bool,
 ) -> String {
   let g = pe.g
   let hoisted = match e0 {
@@ -4684,9 +4691,9 @@ fn pir_emit_container_checked_dp(
   match hoisted {
     Some((_, hdp)) => hdp
     None =>
-      if dp_off < 0 {
+      if dp_inline {
         let base = qbe_tmp(g)
-        qbe_emit(g, base + " =l add " + cont_reg + ", " + (0 - dp_off).to_string())
+        qbe_emit(g, base + " =l add " + cont_reg + ", " + dp_off.to_string())
         base
       } else {
         let dpp = qbe_tmp(g)
@@ -4707,7 +4714,7 @@ fn pir_emit_arr_checked_dp(
   e1 : LExpr,
   il : String,
 ) -> String {
-  pir_emit_container_checked_dp(pe, e0, arr_reg, e1, il, 24)
+  pir_emit_container_checked_dp(pe, e0, arr_reg, e1, il, 24, false)
 }
 
 ///|
@@ -5135,7 +5142,7 @@ fn pir_emit_fallible_builtin(
     let sv = pir_emit_expr_borrowed(pe, e0, temps)
     let iv = pir_emit_expr_borrowed(pe, e1, temps)
     let il = qbe_as_l(g, iv)
-    let base = pir_emit_container_checked_dp(pe, e0, sv.reg, e1, il, -8)
+    let base = pir_emit_container_checked_dp(pe, e0, sv.reg, e1, il, 8, true)
     let ep = qbe_tmp(g)
     let bw = qbe_tmp(g)
     qbe_emit(g, ep + " =l add " + base + ", " + il)
@@ -5166,7 +5173,7 @@ fn pir_emit_fallible_builtin(
     let temps : Array[(String, Ty)] = []
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16)
+    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
     let bw = qbe_tmp(g)
     let bl = qbe_tmp(g)
@@ -5187,7 +5194,7 @@ fn pir_emit_fallible_builtin(
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
     let vv = pir_emit_expr_borrowed(pe, e2, temps)
-    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16)
+    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
     let vw = qbe_tmp(g)
     qbe_emit(g, ep + " =l add " + dp + ", " + il)
@@ -8204,17 +8211,64 @@ fn pir_emit_while_cond_prefix(pe : PirEmit, prefix : Array[LStmt]) -> Unit {
 }
 
 ///|
+/// Maximum `pir_block_cost` of a single counted `while` loop body eligible for
+/// Native-only versioned PIR loop BCE (`@wh_fast` / `@wh_slow`), and the
+/// per-function cumulative duplicated-body budget to bound `.text` growth.
+let PIR_BCE_MAX_BODY_COST : Int = 160
+
+///|
+let PIR_BCE_FN_BUDGET : Int = 240
+
+///|
+fn pir_clone_str_map(m : Map[String, String]) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match m.get(k) {
+      Some(v) => out.set(k, v)
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn pir_clone_bool_map(m : Map[String, Bool]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let ks = m.keys()
+  let mut i = 0
+  while i < ks.length() {
+    let k = ks[i]
+    match m.get(k) {
+      Some(v) => out.set(k, v)
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 /// PIR versioned loop BCE emitter: for counted `while iv < bnd` / `iv <= bnd`
 /// loops with positive constant step (`iv = iv + step`) and linear accesses
 /// (`iv`, `iv + k`, `iv * scale + k`) into hoisted containers, emits a single
 /// 64-bit pre-loop range + no-overflow guard dispatching to a zero-OOB fast
 /// loop (`@wh_fast`) or the exact checked slow loop (`@wh_slow`).
+/// Native-only (skipped on `wasm32`), non-nested (never re-versioned inside an
+/// already-versioned loop), and capped by `PIR_BCE_FN_BUDGET` per function.
 fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   let g = pe.g
-  if g.target_wasm || pe.hoisted_arr_hdrs.length() == 0 {
+  if g.target_wasm || pe.in_bce_versioned || pe.hoisted_arr_hdrs.length() == 0 {
     return false
   }
-  if wm.wbody.stmts.length() < 2 || pir_block_cost(wm.wbody) > PIR_BCE_MAX_BODY_COST {
+  if wm.wbody.stmts.length() < 2 {
+    return false
+  }
+  let body_cost = pir_block_cost(wm.wbody)
+  if body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET {
     return false
   }
   let (lt_cond, extra_cond) = match wm.cond {
@@ -8278,28 +8332,35 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
       if bn == iv {
         return false
       }
-      // Check if `bn` is produced by a prefix `Pion.*.length` call on a hoisted container.
-      let mut found_prefix_len = false
+      // Check if `bn` is produced by a prefix `Pion.*.length` call. If `bn` is
+      // a prefix destination whose container was NOT hoisted, bail out right
+      // away instead of falling through to `pe.ssa_vals` / `pe.slots`.
+      let mut matched_prefix_dest = false
       let mut pi = 0
       while pi < wm.prefix.length() {
         match wm.prefix[pi] {
-          LSCall(pdest, TInt, CBuiltin(_), pargs, _, false, _) if pdest == bn && pargs.length() == 1 =>
-            match pargs[0] {
-              AVal(LVar(aname, _)) =>
-                match pe.hoisted_arr_hdrs.get(aname) {
-                  Some((hlen, _)) => {
-                    bound_hoisted_len_l = hlen
-                    found_prefix_len = true
+          LSCall(pdest, TInt, CBuiltin(_), pargs, _, false, _) if pdest == bn => {
+            matched_prefix_dest = true
+            if pargs.length() == 1 {
+              match pargs[0] {
+                AVal(LVar(aname, _)) =>
+                  match pe.hoisted_arr_hdrs.get(aname) {
+                    Some((hlen, _)) => bound_hoisted_len_l = hlen
+                    None => ()
                   }
-                  None => ()
-                }
-              _ => ()
+                _ => ()
+              }
             }
+          }
           _ => ()
         }
         pi = pi + 1
       }
-      if !found_prefix_len {
+      if matched_prefix_dest {
+        if bound_hoisted_len_l.length() == 0 {
+          return false
+        }
+      } else {
         if pir_count_var_defs_block(wm.wbody, bn) != 0 || pe.mut_param_set.contains(bn) {
           return false
         }
@@ -8322,6 +8383,8 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   if guards.length() == 0 {
     return false
   }
+  pe.bce_fn_cost = pe.bce_fn_cost + body_cost
+  pe.in_bce_versioned = true
 
   let l_vchk = qbe_lbl(g, "wh_vchk")
   let l_fentry = qbe_lbl(g, "wh_fe")
@@ -8456,15 +8519,18 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   }
   let saved_lin = pe.bce_lin_env
   pe.bce_lin_env = Map([])
-  // Snapshot `rc_slot_registered` before emitting `@wh_fast` so any `mut` RC
-  // local declared inside `wm.wbody` is also registered on `@wh_slow`.
-  let pre_rc_reg : Map[String, Bool] = Map([])
-  let pre_rc_keys = pe.rc_slot_registered.keys()
-  let mut rki = 0
-  while rki < pre_rc_keys.length() {
-    pre_rc_reg.set(pre_rc_keys[rki], true)
-    rki = rki + 1
-  }
+  // Snapshot all block-local/SSA-dominated emit maps before emitting `@wh_fast`
+  // and restore them before `@wh_slow` (and after `@wh_slow`) so neither copy
+  // can ever observe SSA temps, aliases, borrow anchors, or RC registrations
+  // defined inside the other copy.
+  let snap_ssa = pir_clone_str_map(pe.ssa_vals)
+  let snap_rc_reg = pir_clone_bool_map(pe.rc_slot_registered)
+  let snap_flat_ptr = pir_clone_str_map(pe.flat_elem_ptrs)
+  let snap_flat_fld = pir_clone_str_map(pe.flat_field_vals)
+  let snap_borrow = pir_clone_str_map(pe.borrow_anchors)
+  let snap_pinned = pir_clone_bool_map(pe.pinned_borrow_anchors)
+  let snap_ephem = pir_clone_bool_map(pe.ephemeral_borrows)
+  let snap_aliases = pir_clone_str_map(pe.var_aliases)
   match extra_cond {
     Some(ec) => {
       qbe_emit_lbl(g, l_fentry)
@@ -8492,14 +8558,15 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
     gi = gi + 1
   }
   pe.bce_lin_env = saved_lin
-  let post_rc_keys = pe.rc_slot_registered.keys()
-  rki = 0
-  while rki < post_rc_keys.length() {
-    if !pre_rc_reg.contains(post_rc_keys[rki]) {
-      pe.rc_slot_registered.remove(post_rc_keys[rki])
-    }
-    rki = rki + 1
-  }
+  pe.ssa_vals = pir_clone_str_map(snap_ssa)
+  pe.rc_slot_registered = pir_clone_bool_map(snap_rc_reg)
+  pe.flat_elem_ptrs = pir_clone_str_map(snap_flat_ptr)
+  pe.flat_field_vals = pir_clone_str_map(snap_flat_fld)
+  pe.borrow_anchors = pir_clone_str_map(snap_borrow)
+  pe.pinned_borrow_anchors = pir_clone_bool_map(snap_pinned)
+  pe.ephemeral_borrows = pir_clone_bool_map(snap_ephem)
+  pe.var_aliases = pir_clone_str_map(snap_aliases)
+  pir_clear_oob_cache(pe)
 
   // Slow loop: exact checked fallback preserving identical trap behavior.
   match extra_cond {
@@ -8523,6 +8590,16 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
   qbe_emit_lbl(g, l_scond)
   pir_emit_while_cond_prefix(pe, wm.prefix)
   pir_emit_cond_branch(pe, wm.cond, l_slow, l_end)
+  pe.ssa_vals = snap_ssa
+  pe.rc_slot_registered = snap_rc_reg
+  pe.flat_elem_ptrs = snap_flat_ptr
+  pe.flat_field_vals = snap_flat_fld
+  pe.borrow_anchors = snap_borrow
+  pe.pinned_borrow_anchors = snap_pinned
+  pe.ephemeral_borrows = snap_ephem
+  pe.var_aliases = snap_aliases
+  pe.in_bce_versioned = false
+  pir_clear_oob_cache(pe)
 
   qbe_emit_lbl(g, l_end)
   true
@@ -8709,6 +8786,8 @@ fn pir_try_emit_fn_decl(
     ephemeral_borrows: Map([]),
     bce_proven: Map([]),
     bce_lin_env: Map([]),
+    in_bce_versioned: false,
+    bce_fn_cost: 0,
     loop_breaks: [],
     loop_conts: [],
     fn_span: fd.span,
