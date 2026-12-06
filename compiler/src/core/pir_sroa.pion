@@ -1415,52 +1415,55 @@ fn pir_emit_storeb_rhs(
 }
 
 ///|
-/// Emits `wm.prefix` + `wm.cond` branching to `l_true`/`l_false`, borrowing a
-/// single `Pion.{Array,FixedArray,ImmArray}.get` prefix temp when it is only
-/// borrowed by `wm.cond` and never used in `wm.wbody` (e.g.
-/// `while edges[curr_idx].first_y <= curr_y`), eliminating per-iteration RC
-/// retain/release traffic.
-fn pir_emit_while_cond_branch_with_prefix(
-  pe : PirEmit,
-  wm : PirWhileMatch,
-  l_true : String,
-  l_false : String,
-) -> Unit {
-  let g = pe.g
-  if wm.prefix.length() == 1 {
-    match wm.prefix[0] {
-      LSCall(tmp, flat_ty, CBuiltin(bname), args, _, false, _) if (
-        bname == "Pion.Array.get" ||
-        bname == "Pion.FixedArray.get" ||
-        bname == "Pion.ImmArray.get"
-      ) &&
-        args.length() == 2 &&
-        tmp.length() > 0 &&
-        !pe.mut_vars.contains(tmp) &&
-        pir_needs_rc(g, flat_ty) &&
-        (match pir_flat_pod_struct_info(g, flat_ty) { None => true; Some(_) => false }) &&
-        (match args[0] { AVal(ae) => pir_is_stable_arr_path(ae); _ => false }) &&
-        pir_expr_only_borrows_var(g, wm.cond, tmp) &&
-        !pir_block_mentions_from(wm.wbody.stmts, 0, wm.wbody.tail, tmp) => {
-        pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-        pir_emit_cond_branch(pe, wm.cond, l_true, l_false)
-        pe.ephemeral_borrows.remove(tmp)
-        return
+/// Flat O(1) check whether straight-line statement `st` directly writes or
+/// takes `mut` of `target` (never recurses into nested control flow).
+fn pir_flat_stmt_writes_var(st : LStmt, target : String) -> Bool {
+  match st {
+    LSLet(n, _, _) | LSAssign(n, _) => n == target
+    LSLetTuple(ns, _, _) => {
+      let mut j = 0
+      while j < ns.length() {
+        if ns[j] == target {
+          return true
+        }
+        j = j + 1
       }
-      _ => ()
+      false
     }
+    LSCall(dest, _, _, args, mut_outs, _, _) => {
+      if dest == target {
+        return true
+      }
+      let mut j = 0
+      while j < mut_outs.length() {
+        if mut_outs[j] == target {
+          return true
+        }
+        j = j + 1
+      }
+      j = 0
+      while j < args.length() {
+        match args[j] {
+          AMut(LVar(an, _)) if an == target => return true
+          _ => ()
+        }
+        j = j + 1
+      }
+      false
+    }
+    _ => true
   }
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_true, l_false)
 }
 
 ///|
 /// Returns `true` when `iv` is definitely initialized to a non-negative 32-bit
-/// integer literal (`0..=2147483647`) earlier in the same straight-line `stmts`
-/// slice before `loop_idx`, with no intervening modification of `iv`.
+/// integer literal (`0..=2147483647`) within a bounded straight-line window
+/// (`<= 16` statements, stopping at any control-flow statement) before
+/// `loop_idx`, with no intervening modification of `iv`. Strictly O(1).
 fn pir_iv_is_nonneg_before(stmts : Array[LStmt], loop_idx : Int, iv : String) -> Bool {
   let mut k = loop_idx - 1
-  while k >= 0 {
+  let mut steps = 0
+  while k >= 0 && steps < 16 {
     match stmts[k] {
       LSLet(n, TInt, LLit("int", raw, _)) if n == iv => {
         let v = qbe_parse_int64_lit(raw)
@@ -1470,20 +1473,23 @@ fn pir_iv_is_nonneg_before(stmts : Array[LStmt], loop_idx : Int, iv : String) ->
         let v = qbe_parse_int64_lit(raw)
         return v >= 0L && v <= 2147483647L
       }
+      LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return false
       st =>
-        if pir_count_var_defs_block(LBlock::{ stmts: [st], tail: None }, iv) != 0 {
+        if pir_flat_stmt_writes_var(st, iv) {
           return false
         }
     }
     k = k - 1
+    steps = steps + 1
   }
   false
 }
 
 ///|
-/// If `bn` was bound to `container.length()` earlier in the same straight-line
-/// `stmts` slice before `loop_idx` and `container`'s length cannot have changed
-/// between that binding and `loop_idx`, returns `container`'s name; else `""`.
+/// If `bn` was bound to `container.length()` within a bounded straight-line
+/// window (`<= 16` statements, stopping at any control-flow statement) before
+/// `loop_idx` and `container`'s length cannot have changed between that binding
+/// and `loop_idx`, returns `container`'s name; else `""`. Strictly O(1).
 fn pir_bound_container_before(
   pe : PirEmit,
   stmts : Array[LStmt],
@@ -1495,7 +1501,8 @@ fn pir_bound_container_before(
   }
   let mut had_call_after = false
   let mut k = loop_idx - 1
-  while k >= 0 {
+  let mut steps = 0
+  while k >= 0 && steps < 16 {
     match stmts[k] {
       LSCall(dest, TInt, CBuiltin(bname), args, _, false, _) if dest == bn &&
         args.length() == 1 &&
@@ -1521,8 +1528,9 @@ fn pir_bound_container_before(
           }
           _ => return ""
         }
+      LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return ""
       st => {
-        if pir_count_var_defs_block(LBlock::{ stmts: [st], tail: None }, bn) != 0 {
+        if pir_flat_stmt_writes_var(st, bn) {
           return ""
         }
         match st {
@@ -1532,6 +1540,7 @@ fn pir_bound_container_before(
       }
     }
     k = k - 1
+    steps = steps + 1
   }
   ""
 }

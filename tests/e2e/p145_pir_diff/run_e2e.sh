@@ -2054,7 +2054,62 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-for TNAME in p34_trap_stale p34_trap_sc_oob; do
+cat > "$TMP_DIR/p34_trap_alias_inl.pion" <<'PION'
+fn clear_small(b : Array[Int]) -> Unit { b.clear() }
+fn alias_oob_inl(a : Array[Int], b : Array[Int]) -> Int {
+  let n = a.length()
+  clear_small(b)
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + a[i]
+    i = i + 1
+  }
+  s
+}
+pub fn main(world : World) -> Int {
+  let xs = [1, 2, 3]
+  io_println(world, alias_oob_inl(xs, xs).to_string())
+  0
+}
+PION
+
+cat > "$TMP_DIR/p34_trap_alias_call.pion" <<'PION'
+fn clear_big(b : Array[Int], k : Int) -> Int {
+  let mut acc = k
+  let mut j = 0
+  while j < 4 {
+    acc = acc * 31 + j
+    j = j + 1
+  }
+  b.clear()
+  acc
+}
+fn alias_oob_call(a : Array[Int], b : Array[Int]) -> Int {
+  let n = a.length()
+  let _ = clear_big(b, 5)
+  let mut i = 0
+  let mut s = 0
+  while i < n {
+    s = s + a[i]
+    i = i + 1
+  }
+  s
+}
+pub fn main(world : World) -> Int {
+  let xs = [1, 2, 3]
+  io_println(world, alias_oob_call(xs, xs).to_string())
+  0
+}
+PION
+
+for TSPEC in \
+  "p34_trap_stale|pion panic: index 0 out of bounds (len 0)" \
+  "p34_trap_sc_oob|pion panic: index 99 out of bounds (len 2)" \
+  "p34_trap_alias_inl|pion panic: index 0 out of bounds (len 0)" \
+  "p34_trap_alias_call|pion panic: index 0 out of bounds (len 0)"; do
+  TNAME="${TSPEC%%|*}"
+  TEXPECT="${TSPEC#*|}"
   for PIR in 0 1; do
     TBIN="$TMP_DIR/${TNAME}_${PIR}"
     PION_CACHE_DIR="$TMP_DIR/cas_${TNAME}_${PIR}" PION_PIR="$PIR" \
@@ -2067,7 +2122,12 @@ for TNAME in p34_trap_stale p34_trap_sc_oob; do
       echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) exited 0 instead of trapping OOB" >&2
       exit 1
     fi
+    if ! grep -Fq "$TEXPECT" "$TMP_DIR/${TNAME}_${PIR}.err"; then
+      echo "FAIL: p145_pir_diff $TNAME (PIR=$PIR) stderr mismatch: expected '$TEXPECT', got:" >&2
+      cat "$TMP_DIR/${TNAME}_${PIR}.err" >&2
+      exit 1
+    fi
   done
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 13x trap/BCE/pair-OOB/short-circuit + P3-3 generics + P3-4 hotloops PIR=0/1 parity)"
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops PIR=0/1 parity)"

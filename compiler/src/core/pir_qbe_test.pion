@@ -2283,6 +2283,9 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
     #|  }
     #|  steps
     #|}
+    #|pub fn set_field_borrow_only(edges : Array[Edge], prev : Int, nxt : Int) -> Unit {
+    #|  edges[prev].next = nxt
+    #|}
     #|pub fn static_bce_str(s : String) -> Int {
     #|  let mut i = 0
     #|  let mut acc = 0
@@ -2330,7 +2333,7 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
   let (hits, falls) = qbe_pir_stats()
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   qbe_set_pir_enabled(prev)
-  assert_true(hits == 7 && falls == 0, "expected all 7 P3-4 functions to hit PIR, got hits=" + hits.to_string() + " falls=" + falls.to_string())
+  assert_true(hits == 8 && falls == 0, "expected all 8 P3-4 functions to hit PIR, got hits=" + hits.to_string() + " falls=" + falls.to_string())
   let extract_fn = fn(ssa : String, hdr : String) -> String {
     let ls = ssa.split("\n")
     let sb = StringBuilder()
@@ -2360,7 +2363,10 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
   assert_true(s_fsat.length() > 20 && s_fsat.contains("stosi"), "float_to_byte_sat must preserve saturating float->byte cast:\n" + s_fsat)
   let s_walk = extract_fn(res_nat.ssa, "fn_walk_edges_like(")
   assert_true(s_walk.length() > 20, "s_walk empty")
-  assert_true(!s_walk.contains("pion_rc_inc") && !s_walk.contains("pion_rc_dec"), "walk_edges_like must borrow while-cond & LSSetField array gets with 0 RC:\n" + s_walk)
+  assert_true(!s_walk.contains("pion_rc_inc") && !s_walk.contains("pion_rc_dec"), "walk_edges_like must borrow array gets with 0 RC:\n" + s_walk)
+  let s_sf = extract_fn(res_nat.ssa, "fn_set_field_borrow_only(")
+  assert_true(s_sf.length() > 20, "s_sf empty")
+  assert_true(!s_sf.contains("pion_rc_inc") && !s_sf.contains("pion_rc_dec"), "set_field_borrow_only must borrow LSSetField array get with 0 RC:\n" + s_sf)
   let s_sbce = extract_fn(res_nat.ssa, "fn_static_bce_str(")
   assert_true(s_sbce.length() > 20, "s_sbce empty")
   assert_true(!s_sbce.contains("@wh_slow") && !s_sbce.contains("@wh_vchk") && !s_sbce.contains("pion_panic_oob"), "static_bce_str must emit single-copy proven BCE with 0 @wh_slow/oob:\n" + s_sbce)
@@ -2371,4 +2377,54 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
   assert_true(s_cond.length() > 20, "s_cond empty")
   assert_true(!s_cond.contains("@pir_sc_rhs"), "range_cond_branch must branch directly on &&/||/! without materialized @pir_sc_rhs:\n" + s_cond)
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-4 hotloops must compile")
+
+  // P0 regression (Astra R1): aliased two-parameter Array length invalidation across
+  // BOTH inlined and non-inlined helper calls in BOTH legacy PIR=0 and PIR=1.
+  let alias_src =
+    #|fn clear_small(b : Array[Int]) -> Unit { b.clear() }
+    #|fn clear_big(b : Array[Int], k : Int) -> Int {
+    #|  let mut acc = k
+    #|  let mut j = 0
+    #|  while j < 4 {
+    #|    acc = acc * 31 + j
+    #|    j = j + 1
+    #|  }
+    #|  b.clear()
+    #|  acc
+    #|}
+    #|pub fn aliased_inlined(a : Array[Int], b : Array[Int]) -> Int {
+    #|  let n = a.length()
+    #|  clear_small(b)
+    #|  let mut i = 0
+    #|  let mut s = 0
+    #|  while i < n {
+    #|    s = s + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn aliased_noninlined(a : Array[Int], b : Array[Int]) -> Int {
+    #|  let n = a.length()
+    #|  let _ = clear_big(b, 7)
+    #|  let mut i = 0
+    #|  let mut s = 0
+    #|  while i < n {
+    #|    s = s + a[i]
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+  let cr_al = check_source_files_full("p34_alias", ["p34_alias.pion"], [alias_src])
+  assert_true(cr_al.diagnostics.length() == 0, check_result_to_json(cr_al.diagnostics))
+  let mut mode = 0
+  while mode < 2 {
+    qbe_set_pir_enabled(mode == 1)
+    let al_ssa = emit_qbe_package_with_tc_target(cr_al.pkg, cr_al.tc, true, "").ssa
+    let s_inl = extract_fn(al_ssa, "fn_aliased_inlined(")
+    let s_non = extract_fn(al_ssa, "fn_aliased_noninlined(")
+    assert_true(s_inl.contains("pion_panic_oob"), "aliased_inlined must keep OOB check (pir=" + mode.to_string() + "):\n" + s_inl)
+    assert_true(s_non.contains("pion_panic_oob"), "aliased_noninlined must keep OOB check (pir=" + mode.to_string() + "):\n" + s_non)
+    mode = mode + 1
+  }
+  qbe_set_pir_enabled(prev)
 }

@@ -14841,9 +14841,42 @@ fn qbe_invalidate_escaping_unfrozen_arrs(
 }
 
 ///|
+/// Invalidates cached `g.len_aliases` entries for mutable-length containers
+/// (`Array`, `Bytes`, or unknown) across any call/inline boundary or mutating
+/// method that could resize an aliased container, while keeping immutable
+/// `String` / `FixedArray` / `ImmArray` length aliases intact.
+fn qbe_invalidate_mutable_len_aliases(g : QbeGen) -> Unit {
+  if g.len_aliases.length() == 0 {
+    return
+  }
+  let mut i = 0
+  while i < g.len_alias_keys.length() {
+    let k = g.len_alias_keys[i]
+    match g.len_aliases.get(k) {
+      Some(aname) => {
+        let immut_len = match qbe_lookup_local(g, aname) {
+          Some(loc) =>
+            match loc.ty {
+              TString | TFixedArray(_) | TImmArray(_) => true
+              _ => false
+            }
+          None => false
+        }
+        if !immut_len {
+          g.len_aliases.remove(k)
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
 /// P74-C: Invalidate `known_min_len_arrs` for all potentially-aliased dynamic `TArray` locals
-/// across any non-pure call/method (which may `.pop()`/`.clear()` via an alias).
+/// and mutable-length `len_aliases` across any non-pure call/method (which may `.pop()`/`.clear()` via an alias).
 fn qbe_invalidate_aliased_min_lens(g : QbeGen) -> Unit {
+  qbe_invalidate_mutable_len_aliases(g)
   if g.known_min_len_arrs.length() == 0 {
     return
   }
@@ -23995,6 +24028,7 @@ fn qbe_try_inline_hof_call(
       g.block_immut_fields = Map([])
       g.len_aliases = inl_lalias
       g.len_alias_keys = inl_lkeys
+      qbe_invalidate_mutable_len_aliases(g)
       g.nonneg_vars = inl_nonneg
       g.u8_range_vars = inl_u8r
       g.known_min_len_arrs = inl_kml
@@ -24287,6 +24321,7 @@ fn qbe_emit_inline_closure_call(
   g.block_immut_fields = Map([])
   g.len_aliases = saved_lalias
   g.len_alias_keys = saved_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8r
   g.known_min_len_arrs = saved_kml
@@ -24536,6 +24571,7 @@ fn qbe_emit_inline_closure_flat_struct_lit(
   g.block_immut_fields = Map([])
   g.len_aliases = saved_lalias
   g.len_alias_keys = saved_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8r
   g.known_min_len_arrs = saved_kml
@@ -24951,6 +24987,7 @@ fn qbe_try_inline_fn_call(
         g.block_immut_fields = Map([])
         g.len_aliases = inl_lalias
         g.len_alias_keys = inl_lkeys
+        qbe_invalidate_mutable_len_aliases(g)
         g.nonneg_vars = inl_nonneg
         g.u8_range_vars = inl_u8r
         g.known_min_len_arrs = inl_kml
@@ -25233,6 +25270,7 @@ fn qbe_try_inline_xpkg_fn_call(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -26084,6 +26122,7 @@ fn qbe_inline_body_into_pod_buf(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -28642,6 +28681,7 @@ fn qbe_inline_body_into_opt_res_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -30001,6 +30041,7 @@ fn qbe_inline_body_into_tuple_slots(
   g.block_immut_fields = Map([])
   g.len_aliases = inl_lalias
   g.len_alias_keys = inl_lkeys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = inl_nonneg
   g.u8_range_vars = inl_u8r
   g.known_min_len_arrs = inl_kml
@@ -34616,6 +34657,7 @@ fn qbe_emit_default_call_arg(
   g.known_writable_bytes = saved_known_writable
   g.len_aliases = saved_len_aliases
   g.len_alias_keys = saved_len_alias_keys
+  qbe_invalidate_mutable_len_aliases(g)
   g.nonneg_vars = saved_nonneg
   g.u8_range_vars = saved_u8
   g.bce_safe_indices = saved_bce_idx
@@ -44209,8 +44251,8 @@ fn qbe_emit_method_call_sret(
       _ => ()
     }
   }
-  // Invalidate length aliases whenever a length-mutating method runs
-  // (clear all aliases to stay sound across aliased Array/Bytes bindings).
+  // Invalidate mutable-length aliases whenever a length-mutating method runs
+  // (also covers aliased Array/Bytes bindings).
   if method_name == "push" ||
     method_name == "pop" ||
     method_name == "clear" ||
@@ -44223,10 +44265,7 @@ fn qbe_emit_method_call_sret(
     method_name == "retain" ||
     method_name == "drain" ||
     method_name == "append" {
-    if g.len_aliases.length() > 0 {
-      g.len_aliases.clear()
-      g.len_alias_keys.clear()
-    }
+    qbe_invalidate_mutable_len_aliases(g)
   }
   if method_name == "to_string" && args.length() == 0 {
     match obj_expr {
@@ -56095,7 +56134,7 @@ fn qbe_emit_expr_mode(
     qbe_prof_set_span(g, expr_span(expr))
   }
   let res = qbe_emit_expr_inner(g, expr, expected, destructure, my_sret_dst, my_sret_ty)
-  if g.known_min_len_arrs.length() > 0 {
+  if g.known_min_len_arrs.length() > 0 || g.len_aliases.length() > 0 {
     match expr {
       ECall(_, _, _) | EMethodCall(_, _, _, _) =>
         if !qbe_loop_has_no_calls_expr(g, expr) {
