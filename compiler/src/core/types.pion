@@ -7968,6 +7968,24 @@ fn ty_prefer_concrete(a : Ty, b : Ty) -> Ty {
 }
 
 ///|
+fn ty_has_dyn(t : Ty) -> Bool {
+  match t {
+    TDynTrait(_) => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) => ty_has_dyn(e)
+    TResult(a, b) | TMap(a, b) => ty_has_dyn(a) || ty_has_dyn(b)
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      let mut i = 0
+      while i < es.length() {
+        if ty_has_dyn(es[i]) { return true }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 /// Fills `TError` holes in `cur` from matching non-`TNever` positions of `exp`
 /// without overwriting any already-concrete parts of `cur`.
 fn ty_fill_unresolved(cur : Ty, exp : Ty) -> Ty {
@@ -16644,6 +16662,8 @@ fn tc_record_pir_ty_ok_depth(tc : TypeChecker, ty : Ty, depth : Int) -> Bool {
     | TScope
     | TAtomicInt
     | TPtr
+    | TDynTrait(_)
+    | TParam(_)
     | TNever => true
     TArray(elem) | TFixedArray(elem) | TImmArray(elem) | TChannel(elem) | TMutex(elem) => tc_record_pir_ty_ok_depth(tc, elem, depth + 1)
     TMap(k, v) => tc_record_pir_ty_ok_depth(tc, k, depth + 1) && tc_record_pir_ty_ok_depth(tc, v, depth + 1)
@@ -16833,7 +16853,7 @@ fn tc_pir_ast_stmt_ok_d(s : Stmt, self_name : String, is_method : Bool, depth : 
     SGuard(c, eb, _) | SWhile(c, eb, _) =>
       tc_pir_ast_expr_ok_d(c, self_name, is_method, depth + 1) &&
       tc_pir_ast_stmts_ok_d(eb, self_name, is_method, depth + 1)
-    SBenchLoop(_, _) => false
+    SBenchLoop(body, _) => tc_pir_ast_stmts_ok_d(body, self_name, is_method, depth + 1)
     SFor(init, cond, step, body, _) =>
       tc_pir_ast_stmt_ok_d(init, self_name, is_method, depth + 1) &&
       tc_pir_ast_expr_ok_d(cond, self_name, is_method, depth + 1) &&
@@ -16879,8 +16899,6 @@ fn tc_pir_ast_stmts_ok(stmts : Array[Stmt], self_name : String, is_method : Bool
 fn tc_record_pir_sig_ok(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Bool {
   if !qbe_pir_is_enabled() ||
     fd.span.line <= 0 ||
-    fd.type_params.length() != 0 ||
-    fd.type_bounds.length() != 0 ||
     fd.params.length() != finfo.param_tys.length() {
     return false
   }
@@ -25668,7 +25686,8 @@ fn check_expr(
   let ty0 = check_expr_inner(tc, env, expr, expected)
   let ty = check_expr_dyn_coerce(tc, env, expr, expected, ty0)
   if env.in_verify || tc.record_analyze || env.record_pir_tys {
-    tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), ty)
+    let rec_ty = if tc.record_analyze { ty } else { ty0 }
+    tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), rec_ty)
     tc_record_fallback_target(tc, env, expr)
   }
   if tc.record_types {
@@ -32649,6 +32668,10 @@ fn check_package_with_imports_mapped_plan_qt(
                 let env = env_new(einfo.ret_ty, [])
                 env.in_no_io = ed.no_io
                 env.no_io_fn_name = ed.name
+                if qbe_pir_is_enabled() && ed.span.line > 0 {
+                  env.record_pir_tys = true
+                  tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, ed.span), true)
+                }
                 let mut pi = 0
                 while pi < ed.params.length() && pi < einfo.param_tys.length() {
                   let mut epty = einfo.param_tys[pi]
@@ -32742,7 +32765,7 @@ fn check_package_with_imports_mapped_plan_qt(
                     }
                     env.in_verify = md.is_verify
                     env.verify_fn_name = id.trait_name + "::" + id.target_type + "::" + md.name
-                    if id.type_params.length() == 0 && tc_record_pir_sig_ok(tc, md, finfo) {
+                    if tc_record_pir_sig_ok(tc, md, finfo) {
                       env.record_pir_tys = true
                       tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, md.span), true)
                     }
@@ -32850,6 +32873,10 @@ fn check_package_with_imports_mapped_plan_qt(
           let env = env_new(TUnit, [])
           env.in_no_io = cd.no_io
           env.no_io_fn_name = cd.name
+          if qbe_pir_is_enabled() && cd.span.line > 0 {
+            env.record_pir_tys = true
+            tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, cd.span), true)
+          }
           if tc.record_types {
             qt_record_binding(tc, env, cd.span, "const", 0, cd.name, cty)
           }
@@ -32874,6 +32901,10 @@ fn check_package_with_imports_mapped_plan_qt(
           let env = env_new(TUnit, [])
           if td.is_bench {
             env.in_bench_top = true
+          }
+          if qbe_pir_is_enabled() && td.span.line > 0 {
+            env.record_pir_tys = true
+            tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, td.span), true)
           }
           let _ = check_stmts_ex(tc, env, td.body, None, false)
           if stmts_has_move(td.body) {

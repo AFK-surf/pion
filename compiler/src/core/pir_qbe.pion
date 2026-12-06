@@ -173,6 +173,9 @@ fn pir_emit_phi(
 
 ///|
 fn pir_strip_local_pkg_name(g : QbeGen, name : String) -> String {
+  if g.mono_pkg != "" {
+    return name
+  }
   let pkg = g.tc.pkg_name
   let plen = pkg.length()
   if plen == 0 || name.length() <= plen + 2 {
@@ -525,6 +528,7 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
     | TScope
     | TWorld
     | TPtr
+    | TDynTrait(_)
     | TNever => true
     TArray(elem) | TFixedArray(elem) | TImmArray(elem) | TChannel(elem) | TMutex(elem) =>
       pir_ty_ok_depth(g, elem, depth + 1)
@@ -6140,19 +6144,45 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
     qbe_emit_term(g, "ret")
     return
   }
+  if !pe.is_sret && g.cur_fn_void {
+    match ret_e {
+      Some(e) => {
+        let rv = pir_emit_expr_owned(pe, e)
+        if pir_needs_rc(g, rv.ty) {
+          qbe_rc_dec(g, rv.reg, rv.ty)
+        }
+      }
+      None => ()
+    }
+    pir_emit_mut_param_writebacks(pe)
+    if pe.rc_scopes.length() >= 1 &&
+      pe.rc_scopes[0].length() >= 4 &&
+      !pir_moved_has_scope0(moved) &&
+      (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
+      if pe.rc_scopes.length() >= 2 {
+        pir_emit_rc_drops_down_to_skip(pe, 1, false, moved)
+      }
+      qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi(pe))
+      return
+    }
+    pir_emit_rc_drops_down_to_skip(pe, 0, false, moved)
+    qbe_emit_term(g, "ret")
+    return
+  }
+  let coerce_ret_ty = g.cur_ret_abi_ty
   let ret_reg0 = match ret_e {
     Some(e) => {
       let rv = pir_emit_expr_moving(pe, e, 0, moved)
-      qbe_coerce_val(g, rv, ret_ty)
+      qbe_coerce_val(g, rv, coerce_ret_ty)
     }
-    None => qbe_zero_reg(ret_ty)
+    None => qbe_zero_reg(coerce_ret_ty)
   }
   let ret_reg = if pe.is_clo_ret {
-    qbe_as_l(g, qval(ret_reg0, ret_ty))
+    qbe_as_l(g, qval(ret_reg0, coerce_ret_ty))
   } else {
     ret_reg0
   }
-  let slot_ret_ty = if pe.is_clo_ret { TInt64 } else { ret_ty }
+  let slot_ret_ty = if pe.is_clo_ret { TInt64 } else { coerce_ret_ty }
   pir_emit_mut_param_writebacks(pe)
   if pe.rc_scopes.length() >= 1 &&
     pe.rc_scopes[0].length() >= 4 &&
@@ -7459,6 +7489,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               let arg_regs : Array[String] = []
               let mut sret_target = ""
               let mut sret_is_result = false
+              let mut sret_res_stack = false
               let mut sret_discard_tuple = false
               if spec.is_sret {
                 match qbe_sret_tuple_elems(g, spec.ret_ty) {
@@ -7470,8 +7501,19 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                       sret_discard_tuple = true
                     }
                   None => {
-                    sret_target = qbe_alloc_raw_stack_buf(g, 16)
                     sret_is_result = true
+                    if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) {
+                      match qbe_sret_result_tys(g, spec.ret_ty) {
+                        Some((ok_ty, err_ty)) if !pir_needs_rc(g, ok_ty) && !pir_needs_rc(g, err_ty) => {
+                          sret_target = pir_alloc_stack_immortal_obj(g, 16, 5, 11)
+                          g.immortal_regs.set(sret_target, true)
+                          sret_res_stack = true
+                        }
+                        _ => sret_target = qbe_alloc_raw_stack_buf(g, 16)
+                      }
+                    } else {
+                      sret_target = qbe_alloc_raw_stack_buf(g, 16)
+                    }
                   }
                 }
                 arg_abis.push("l")
@@ -7562,37 +7604,41 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               pir_drop_temps(pe, call_temps)
               if spec.is_sret {
                 if sret_is_result {
-                  match qbe_sret_result_tys(g, spec.ret_ty) {
-                    Some((ok_ty, err_ty)) =>
-                      if dest.length() > 0 {
-                        qval(qbe_box_sret_result(g, sret_target, ok_ty, err_ty), spec.ret_ty)
-                      } else {
-                        let ok_obj = pir_needs_rc(g, ok_ty)
-                        let err_obj = pir_needs_rc(g, err_ty)
-                        if ok_obj || err_obj {
-                          let tag = qbe_tmp(g)
-                          let p1 = qbe_tmp(g)
-                          let pay = qbe_tmp(g)
-                          qbe_emit3(g, tag, " =l loadl ", sret_target)
-                          qbe_emit4(g, p1, " =l add ", sret_target, ", 8")
-                          qbe_emit3(g, pay, " =l loadl ", p1)
-                          if ok_obj && err_obj {
-                            qbe_emit(g, "call $pion_rc_dec(l " + pay + ")")
-                          } else {
-                            let cmp = qbe_tmp(g)
-                            let l_dec = qbe_lbl(g, "pir_sret_d")
-                            let l_sk = qbe_lbl(g, "pir_sret_s")
-                            qbe_emit5(g, cmp, " =w ceql ", tag, ", ", (if ok_obj { "0" } else { "1" }))
-                            qbe_emit_term_jnz(g, cmp, l_dec, l_sk)
-                            qbe_emit_lbl(g, l_dec)
-                            qbe_emit(g, "call $pion_rc_dec(l " + pay + ")")
-                            qbe_emit_term2(g, "jmp ", l_sk)
-                            qbe_emit_lbl(g, l_sk)
+                  if sret_res_stack {
+                    qval(sret_target, spec.ret_ty)
+                  } else {
+                    match qbe_sret_result_tys(g, spec.ret_ty) {
+                      Some((ok_ty, err_ty)) =>
+                        if dest.length() > 0 {
+                          qval(qbe_box_sret_result(g, sret_target, ok_ty, err_ty), spec.ret_ty)
+                        } else {
+                          let ok_obj = pir_needs_rc(g, ok_ty)
+                          let err_obj = pir_needs_rc(g, err_ty)
+                          if ok_obj || err_obj {
+                            let tag = qbe_tmp(g)
+                            let p1 = qbe_tmp(g)
+                            let pay = qbe_tmp(g)
+                            qbe_emit3(g, tag, " =l loadl ", sret_target)
+                            qbe_emit4(g, p1, " =l add ", sret_target, ", 8")
+                            qbe_emit3(g, pay, " =l loadl ", p1)
+                            if ok_obj && err_obj {
+                              qbe_emit(g, "call $pion_rc_dec(l " + pay + ")")
+                            } else {
+                              let cmp = qbe_tmp(g)
+                              let l_dec = qbe_lbl(g, "pir_sret_d")
+                              let l_sk = qbe_lbl(g, "pir_sret_s")
+                              qbe_emit5(g, cmp, " =w ceql ", tag, ", ", (if ok_obj { "0" } else { "1" }))
+                              qbe_emit_term_jnz(g, cmp, l_dec, l_sk)
+                              qbe_emit_lbl(g, l_dec)
+                              qbe_emit(g, "call $pion_rc_dec(l " + pay + ")")
+                              qbe_emit_term2(g, "jmp ", l_sk)
+                              qbe_emit_lbl(g, l_sk)
+                            }
                           }
+                          qval("0", TUnit)
                         }
-                        qval("0", TUnit)
-                      }
-                    None => qval("0", TUnit)
+                      None => qval("0", TUnit)
+                    }
                   }
                 } else if sret_discard_tuple {
                   match qbe_sret_tuple_elems(g, spec.ret_ty) {
@@ -9704,263 +9750,5 @@ fn pir_try_emit_bottom_tested_while(
   pir_emit_while_cond_prefix(pe, wm.prefix)
   pir_emit_cond_branch(pe, wm.cond, l_body, l_exit)
   qbe_emit_lbl(g, l_exit)
-  true
-}
-
-///|
-/// Function-granularity Strangler-Fig PIR entrypoint called from `qbe_emit_fn_decl`.
-/// Returns `true` if `fd` was emitted through PIR -> QBE, or `false` (leaving
-/// all `QbeGen` emission buffers untouched) to fall back to legacy `qbe.pion`.
-fn pir_try_emit_fn_decl(
-  g : QbeGen,
-  fd : FnDecl,
-  finfo : FnInfo,
-  sym : String,
-  out : StringBuilder,
-) -> Bool {
-  if !pir_fn_sig_eligible(g, fd, finfo) {
-    return false
-  }
-  let lg = match g.pir_lg {
-    Some(existing) => existing
-    None => {
-      let created = pir_lg_new(g.tc, g.release)
-      g.pir_lg = Some(created)
-      created
-    }
-  }
-  let self_item = if fd.receiver_type.length() > 0 {
-    fd.receiver_type + "::" + fd.name
-  } else {
-    fd.name
-  }
-  let self_key = "fn:" + l_gq(g.tc.pkg_name, self_item)
-  let lfn_opt = if fd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
-    pir_lower_fn_cached(lg, g.tc, fd, finfo, self_key)
-  } else {
-    pir_lower_fn(lg, g.tc, fd, finfo)
-  }
-  let lfn = match lfn_opt {
-    Some(f) => f
-    None => {
-      let _ = QBE_PIR_FALLBACKS.fetch_add(1)
-      return false
-    }
-  }
-  let body_flags : Array[Bool] = [false, false]
-  if !pir_body_eligible_flags(g, lg, lfn, body_flags) {
-    let _ = QBE_PIR_FALLBACKS.fetch_add(1)
-    return false
-  }
-
-  let is_sret = qbe_fn_uses_sret_ret(g, finfo)
-  g.fn_allocs.reset()
-  g.fn_body.reset()
-  qbe_begin_fn_counters(g, sym)
-  qbe_reset_fn_state_maps(g)
-  g.cur_tparams = []
-  g.live_tparams = []
-  if g.cur_type_subst.length() > 0 {
-    g.cur_type_subst = Map([])
-  }
-  if g.lexical_type_subst.length() > 0 {
-    g.lexical_type_subst = Map([])
-  }
-  g.cur_ret_ty = finfo.ret_ty
-  g.cur_ret_abi_ty = finfo.ret_ty
-  g.cur_fn_void = is_sret
-  g.cur_sret_ptr = if is_sret { "%__sret" } else { "" }
-  g.in_verify = fd.is_verify
-  g.block_term = false
-  g.cur_lbl = "@start"
-
-  let pre_mut_vars : Map[String, Bool] = Map([])
-  let pre_if_writes : Map[String, Int] = Map([])
-  let pre_clo_caps : Map[String, Bool] = Map([])
-  pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps)
-  let mut_param_names : Array[String] = []
-  let mut_param_pregs : Array[String] = []
-  let mut_param_tys : Array[Ty] = []
-  let mut_param_set : Map[String, Bool] = Map([])
-  let mut pi = 0
-  while pi < lfn.params.length() {
-    if lfn.params[pi].is_mut {
-      pre_mut_vars.set(lfn.params[pi].name, true)
-      mut_param_set.set(lfn.params[pi].name, true)
-      mut_param_names.push(lfn.params[pi].name)
-      mut_param_pregs.push("%p" + pi.to_string())
-      mut_param_tys.push(lfn.params[pi].ty)
-    }
-    pi = pi + 1
-  }
-  let mut did_inline_any = false
-  let inlined_body = if body_flags[0] {
-    let inl_ctx = pir_new_inline_ctx_for_fn(g, lg, lfn, self_key)
-    let res = pir_opt_inline_block(inl_ctx, lfn.body, pre_mut_vars, 0)
-    did_inline_any = inl_ctx.next_id > 0
-    res
-  } else {
-    lfn.body
-  }
-  let clo_caps : Map[String, Bool] = Map([])
-  let mut_vars = if did_inline_any {
-    let mv : Map[String, Bool] = Map([])
-    let iw : Map[String, Int] = Map([])
-    pir_collect_mut_vars_block(inlined_body, mv, iw, clo_caps)
-    let mut k = 0
-    while k < mut_param_names.length() {
-      mv.set(mut_param_names[k], true)
-      k = k + 1
-    }
-    mv
-  } else {
-    let cks = pre_clo_caps.keys()
-    let mut k = 0
-    while k < cks.length() {
-      clo_caps.set(cks[k], true)
-      k = k + 1
-    }
-    pre_mut_vars
-  }
-  g.boxed_mut_vars = pir_build_boxed_mut_vars(Map([]), mut_vars, clo_caps)
-  let rot_body = if !fd.is_verify && (body_flags[1] || did_inline_any) {
-    pir_opt_rotate_block(inlined_body, mut_vars)
-  } else {
-    inlined_body
-  }
-  let borrowed_mut_vars : Map[String, Bool] = Map([])
-  let opt_body = if !fd.is_verify &&
-    mut_param_names.length() == 0 &&
-    g.boxed_mut_vars.length() == 0 &&
-    pir_block_calls_key(rot_body, self_key) {
-    match pir_opt_tco_block(g, lfn, self_key, rot_body, mut_vars, borrowed_mut_vars) {
-      Some(tb) => tb
-      None => rot_body
-    }
-  } else {
-    rot_body
-  }
-  let noesc_locals = pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars)
-  let noesc_aggs = pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars)
-  let pe = PirEmit::{
-    g: g,
-    lg: lg,
-    lfn: lfn,
-    is_sret: is_sret,
-    is_clo_ret: false,
-    noescape_local_clos: noesc_locals,
-    noescape_local_aggs: noesc_aggs,
-    mut_vars: mut_vars,
-    borrowed_mut_vars: borrowed_mut_vars,
-    ssa_vals: Map([]),
-    slots: Map([]),
-    slot_tys: Map([]),
-    rc_slot_zeros: StringBuilder(),
-    rc_scopes: [],
-    loop_scope_depths: [],
-    rc_slot_registered: Map([]),
-    mut_param_set: mut_param_set,
-    flat_elem_ptrs: Map([]),
-    flat_field_vals: Map([]),
-    pin_mut_fields: false,
-    hoisted_arr_hdrs: Map([]),
-    checked_arr_oob: Map([]),
-    oob_lin_vars: Map([]),
-    borrow_anchors: Map([]),
-    pinned_borrow_anchors: Map([]),
-    ephemeral_borrows: Map([]),
-    bce_proven: Map([]),
-    bce_lin_env: Map([]),
-    in_bce_versioned: false,
-    bce_fn_cost: 0,
-    loop_breaks: [],
-    loop_conts: [],
-    hot_loop_depth: 0,
-    ret_slot: "",
-    ret_epis: [],
-    fn_span: fd.span,
-    var_aliases: Map([]),
-    mut_param_names: mut_param_names,
-    mut_param_pregs: mut_param_pregs,
-    mut_param_tys: mut_param_tys,
-  }
-
-  pir_push_rc_scope(pe)
-  // Bind incoming QBE parameters `%p0`, `%p1`, ... directly (or load & retain
-  // `mut` parameter slots on entry and transfer ownership back on every return).
-  pi = 0
-  while pi < lfn.params.length() {
-    let p = lfn.params[pi]
-    let preg = "%p" + pi.to_string()
-    if p.is_mut {
-      let init_v = qbe_load_heap_slot(g, preg, p.ty)
-      if pir_needs_rc(g, p.ty) {
-        qbe_rc_inc(g, init_v, p.ty)
-      }
-      pir_bind_var(pe, p.name, p.ty, init_v)
-    } else {
-      pir_bind_var(pe, p.name, p.ty, preg)
-    }
-    pi = pi + 1
-  }
-
-  pir_emit_fn_body_tail_return(pe, opt_body)
-  let mut repi_i = 0
-  while repi_i < pe.ret_epis.length() {
-    let ep = pe.ret_epis[repi_i]
-    qbe_emit_lbl(g, ep.lbl)
-    pir_emit_rc_drop_scope(pe, ep.vars, false)
-    if is_sret {
-      qbe_emit_term(g, "ret")
-    } else {
-      let rv = pir_load_slot(g, pe.ret_slot, finfo.ret_ty)
-      qbe_emit_term2(g, "ret ", rv)
-    }
-    repi_i = repi_i + 1
-  }
-  let _ = pe.rc_scopes.pop()
-  g.boxed_mut_vars = Map([])
-  g.in_verify = false
-  g.cur_fn_void = false
-  g.cur_sret_ptr = ""
-
-  qbe_record_sym(
-    g,
-    sym,
-    if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name },
-    if fd.receiver_type != "" { "method" } else { "fn" },
-    fd.span.file,
-    fd.span.line,
-  )
-  if fd.is_pub || g.unit_mode || g.export_internals {
-    out.write_string("export ")
-  }
-  out.write_string("function ")
-  if !is_sret {
-    out.write_string(qbe_abi_ty(finfo.ret_ty))
-    out.write_string(" ")
-  }
-  out.write_string(sym)
-  out.write_string("(")
-  if is_sret {
-    out.write_string("l %__sret")
-  }
-  pi = 0
-  while pi < fd.params.length() {
-    if is_sret || pi > 0 {
-      out.write_string(", ")
-    }
-    out.write_string(qbe_param_abi(fd.params, finfo.param_tys, pi))
-    out.write_string(" %p")
-    out.write_string(pi.to_string())
-    pi = pi + 1
-  }
-  out.write_string(") {\n@start\n")
-  out.write_builder(g.fn_allocs)
-  out.write_builder(pe.rc_slot_zeros)
-  out.write_builder(g.fn_body)
-  out.write_string("}\n\n")
-
-  let _ = QBE_PIR_HITS.fetch_add(1)
   true
 }

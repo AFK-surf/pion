@@ -2243,9 +2243,9 @@ test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
   let (hits, falls) = qbe_pir_stats()
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   qbe_set_pir_enabled(prev)
-  // All 7 concrete functions (g_read_box, g_read_into + 5 pub callers including #into T:Eq) must hit PIR with 0 fallbacks.
-  assert_true(hits == 7, "expected hits==7 for P3-3 concrete generic callers (incl. #into T:Eq), got hits=" + hits.to_string() + " falls=" + falls.to_string())
-  assert_true(falls == 0, "expected falls==0 for P3-3 concrete generic callers, got falls=" + falls.to_string())
+  // All 7 concrete functions + DImpl (GItem::gscore) + monomorphized generic instantiations must hit PIR with 0 fallbacks.
+  assert_true(hits >= 12, "expected hits>=12 for P3-3 concrete + DImpl + mono generic callers, got hits=" + hits.to_string() + " falls=" + falls.to_string())
+  assert_true(falls == 0, "expected falls==0 for P3-3 concrete + DImpl + mono generic callers, got falls=" + falls.to_string())
   // Verify non-escaping GBox[String] inside use_generic_structs uses 24B immortal stack header (`storeh 3,`).
   assert_true(res_nat.ssa.contains("storeh 3,"), "non-escaping concrete generic struct must get 24B stack header")
   // Verify monomorphized symbols were requested by PIR (emit_mono=true).
@@ -3271,4 +3271,83 @@ test "pir_p53a_selfhost_100pct_features_zero_fallbacks" {
   assert_eq(falls, 0)
   assert_true(ssa.contains("$pion_str_cmp"), "TString relop lowers to $pion_str_cmp")
   assert_true(emit_wasm_from_ssa(ssa_w).length() > 8, "Wasm32 P5-3A compiles")
+}
+
+///|
+test "pir_p53b_remaining_emitters_and_dyn_trait" {
+  // Verify all 6 P5-3B emitters (DImpl, QbeMonoReq, DExternFn, DConst, DTest, DBench)
+  // and TDynTrait boxing/dispatch compile through PIR with 0 fallbacks on Native & Wasm32.
+  let src =
+    #|pub trait Score {
+    #|  fn score(self : Self, bonus : Int) -> Int
+    #|  fn label(self : Self) -> String
+    #|}
+    #|pub struct Item { tag : String; w : Int }
+    #|impl Score for Item {
+    #|  fn score(self : Item, bonus : Int) -> Int { self.w * 2 + bonus }
+    #|  fn label(self : Item) -> String { "item:" + self.tag }
+    #|}
+    #|impl Score for Int {
+    #|  fn score(self : Int, bonus : Int) -> Int { self + bonus }
+    #|  fn label(self : Int) -> String { "int:" + self.to_string() }
+    #|}
+    #|let BASE_ITEMS : Array[Int] = [10, 20, 30]
+    #|fn sum_scores[T : Score](a : T, b : T) -> Int { a.score(1) + b.score(2) }
+    #|fn eval_dyn(x : dyn Score) -> String { x.label() + "=" + x.score(5).to_string() }
+    #|extern "C" fn c_score_cb(a : Int, flag : Bool) -> Int = "pion_p53b_cb" {
+    #|  let base = BASE_ITEMS[0] + BASE_ITEMS[1]
+    #|  if flag { a + base } else { a }
+    #|}
+    #|extern "C" fn c_void_cb(x : Byte, y : Int8) -> Unit = "pion_p53b_void" {
+    #|  let _ = x.to_int() + y.to_int()
+    #|}
+    #|pub fn run_all(k : Int) -> String {
+    #|  let d1 : dyn Score = Item::{ tag: "a", w: k }
+    #|  let k1 = k + 1
+    #|  let d2 = k1 as dyn Score
+    #|  let xs : Array[dyn Score] = [Item::{ tag: "b", w: 2 }, 7]
+    #|  xs.push(Item::{ tag: "c", w: 3 })
+    #|  let opt : Option[dyn Score] = Some(Item::{ tag: "o", w: 4 })
+    #|  let ov = match opt { Some(v) => eval_dyn(v); None => "" }
+    #|  let clo = fn(s : dyn Score) -> Int { s.score(3) }
+    #|  let m = sum_scores(Item::{ tag: "m", w: k }, Item::{ tag: "n", w: k + 1 })
+    #|  eval_dyn(d1) + "|" + eval_dyn(d2) + "|" + eval_dyn(Item::{ tag: "arg", w: 1 }) + "|" +
+    #|    xs[2].label() + "|" + ov + "|" + clo(Item::{ tag: "cl", w: 5 }).to_string() + "|" +
+    #|    m.to_string() + "|" + c_score_cb(k, true).to_string()
+    #|}
+    #|test "p53b_unit" {
+    #|  let _ = run_all(3)
+    #|  c_void_cb((1).to_byte(), (2).to_int8())
+    #|}
+    #|bench "p53b_bench" {
+    #|  let it = Item::{ tag: "bench", w: 4 }
+    #|  bench_loop {
+    #|    it.score(1)
+    #|  }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p53b_all", ["p53b_all.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits_pkg, falls_pkg) = qbe_pir_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_pir_reset_stats()
+  let res_test = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 0)
+  let (hits_test, falls_test) = qbe_pir_stats()
+  qbe_pir_reset_stats()
+  let res_bench = emit_qbe_benches_target(cr.pkg, cr.tc, [], "", true, true, true)
+  let (hits_bench, falls_bench) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  // Package: 4 DImpl + 1 DConst + 2 DExternFn + 2 DFn + 1 QbeMonoReq = 10 PIR hits, 0 fallbacks.
+  assert_true(hits_pkg >= 10 && falls_pkg == 0, "P5-3B pkg expected hits>=10 falls==0, got hits=" + hits_pkg.to_string() + " falls=" + falls_pkg.to_string())
+  assert_true(hits_test >= 11 && falls_test == 0, "P5-3B test expected hits>=11 falls==0, got hits=" + hits_test.to_string() + " falls=" + falls_test.to_string())
+  assert_true(hits_bench >= 11 && falls_bench == 0, "P5-3B bench expected hits>=11 falls==0, got hits=" + hits_bench.to_string() + " falls=" + falls_bench.to_string())
+  assert_true(res_nat.ssa.contains("export function w $pion_p53b_cb("), "extern fn C ABI signature")
+  assert_true(res_nat.ssa.contains("export function $pion_p53b_void("), "extern void fn C ABI signature")
+  assert_true(res_nat.ssa.contains("$pion_vtable_Score__Item"), "dyn Trait boxing vtable")
+  assert_true(res_test.ssa.contains("function $pion_test_fn_0()"), "DTest PIR function")
+  assert_true(res_bench.ssa.contains("function w $__pion_bench_run_0(l %iters, w %prof_win)"), "DBench PIR function")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P5-3B compiles")
 }

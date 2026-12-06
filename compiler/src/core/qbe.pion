@@ -40519,6 +40519,73 @@ fn qbe_ensure_dyn_vtable(
 }
 
 ///|
+fn qbe_emit_dyn_method_call_vals(
+  g : QbeGen,
+  obj_val : String,
+  tname : String,
+  method_name : String,
+  arg_vals : Array[String],
+  arg_tys : Array[Ty],
+) -> QbeVal {
+  match lookup_trait_canonical(g.tc, tname) {
+    Some(tinfo) => {
+      let mut mi = 0
+      while mi < tinfo.methods.length() {
+        let tm = tinfo.methods[mi]
+        if tm.name == method_name {
+          let data_r = qbe_tmp(g)
+          let vp_r = qbe_tmp(g)
+          let vt_r = qbe_tmp(g)
+          let fpa_r = qbe_tmp(g)
+          let fp_r = qbe_tmp(g)
+          let slot_off = (2 + mi) * 8
+          qbe_emit(g, data_r + " =l loadl " + obj_val)
+          qbe_emit(g, vp_r + " =l add " + obj_val + ", 8")
+          qbe_emit(g, vt_r + " =l loadl " + vp_r)
+          qbe_emit(g, fpa_r + " =l add " + vt_r + ", " + slot_off.to_string())
+          qbe_emit(g, fp_r + " =l loadl " + fpa_r)
+          let ret_abi = qbe_abi_ty(tm.ret_ty)
+          let res = qbe_tmp(g)
+          let sb = StringBuilder()
+          sb.write_string(res)
+          sb.write_string(" =")
+          sb.write_string(ret_abi)
+          sb.write_string(" call ")
+          sb.write_string(fp_r)
+          sb.write_string("(l ")
+          sb.write_string(data_r)
+          let mut j = 0
+          while j < arg_vals.length() {
+            let p_idx = j + 1
+            let decl_pty = if p_idx < tm.param_tys.length() {
+              tm.param_tys[p_idx]
+            } else {
+              arg_tys[j]
+            }
+            let coerced = qbe_coerce_val(
+              g,
+              qval(arg_vals[j], arg_tys[j]),
+              decl_pty,
+            )
+            sb.write_string(", ")
+            sb.write_string(qbe_abi_ty(decl_pty))
+            sb.write_string(" ")
+            sb.write_string(coerced)
+            j = j + 1
+          }
+          sb.write_string(")")
+          qbe_emit(g, sb.to_string())
+          return qval(res, tm.ret_ty)
+        }
+        mi = mi + 1
+      }
+    }
+    None => ()
+  }
+  qval("0", TUnit)
+}
+
+///|
 fn qbe_box_dyn(g : QbeGen, v : QbeVal, trait_name : String) -> QbeVal {
   let c_trait = qbe_local_unqual_target(
     g,
@@ -75427,6 +75494,19 @@ fn qbe_emit_extern_fn_decl(
   match g.tc.extern_fns.get(ed.name) {
     None => ()
     Some(einfo) => {
+      if g.pir_enabled &&
+        pir_try_emit_extern_fn_decl(
+          g,
+          ed,
+          einfo,
+          extern_init_sym,
+          extern_init_guard_sym,
+          extern_init_unit_syms,
+          extern_init_unit_guard,
+          out,
+        ) {
+        return
+      }
       let is_unit = match einfo.ret_ty {
         TUnit => true
         _ => false
@@ -75616,6 +75696,9 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
             iinfo.target_type,
             md.name,
           )
+          if g.pir_enabled && pir_try_emit_impl_method(g, id, iinfo, md, finfo, sym, c_target, out) {
+            return
+          }
           g.fn_allocs.reset()
           g.fn_body.reset()
           qbe_begin_fn_counters(g, sym)
@@ -75701,6 +75784,9 @@ fn qbe_emit_impl_method(g : QbeGen, id : ImplDecl, md : FnDecl, out : StringBuil
 
 ///|
 fn qbe_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Unit {
+  if g.pir_enabled && pir_try_emit_mono_fn(g, req, out) {
+    return
+  }
   let fd = req.finfo.decl
   let saved_mono_pkg = g.mono_pkg
   g.mono_pkg = qbe_norm_mono_pkg(g, req.pkg)
@@ -78671,6 +78757,9 @@ fn qbe_emit_one_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl) -> Unit
     Some(t) => t
     None => TError
   }
+  if g.pir_enabled && pir_try_emit_const_init(g, tc, cd, cty, qbe_local_const_sym(g, cd.name)) {
+    return
+  }
   let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
   let cv_reg = qbe_coerce_val(g, cv, cty)
   if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
@@ -79339,12 +79428,14 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
         Some(t) => t
         None => TError
       }
-      let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
-      let cv_reg = qbe_coerce_val(g, cv, cty)
-      if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
-        qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
+      if !(g.pir_enabled && pir_try_emit_const_init(g, tc, cd, cty, "$pion_const_" + cd.name)) {
+        let cv = qbe_emit_expr(g, qbe_fn_expr(g, cd.value), Some(cty))
+        let cv_reg = qbe_coerce_val(g, cv, cty)
+        if qbe_is_obj_ty(g, cty) && cv_reg != "0" && !g.immortal_regs.contains(cv_reg) {
+          qbe_emit(g, "call $pion_rc_immortalize(l " + cv_reg + ")")
+        }
+        qbe_store_heap_slot(g, cv_reg, "$pion_const_" + cd.name, cty)
       }
-      qbe_store_heap_slot(g, cv_reg, "$pion_const_" + cd.name, cty)
       qbe_scope_pop(g)
       qbe_emit_term(g, "ret")
       csb.write_string("export function $pion_init_const_")
@@ -79826,6 +79917,10 @@ pub fn emit_qbe_test_package_target_release_opts(
   let mut ti = 0
   while ti < test_decls.length() {
     let td = test_decls[ti]
+    if g.pir_enabled && pir_try_emit_test_fn(g, td, ti, tests_buf) {
+      ti = ti + 1
+      continue
+    }
     g.fn_allocs.reset()
     g.fn_body.reset()
     qbe_begin_fn_counters(g, "$pion_test_fn:" + td.name)
@@ -80248,6 +80343,10 @@ pub fn emit_qbe_benches_target(
     let td = bench_decls[bi]
     let bsym = "$__pion_bench_run_" + bi.to_string()
     qbe_record_sym(g, bsym, "bench " + td.name, "bench", td.span.file, td.span.line)
+    if g.pir_enabled && pir_try_emit_bench_fn(g, td, bsym, prof_enabled, benches_buf) {
+      bi = bi + 1
+      continue
+    }
     g.fn_allocs.reset()
     g.fn_body.reset()
     qbe_begin_fn_counters(g, bsym)

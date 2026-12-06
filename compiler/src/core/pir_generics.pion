@@ -399,6 +399,102 @@ fn pir_resolve_citem(
       None => return None
     }
   }
+  if starts_with_str(key, "implfn:") {
+    let rest = slice_str(key, 7, key.length())
+    let parts : Array[String] = []
+    let mut start = 0
+    let mut ci = 0
+    while ci <= rest.length() {
+      if ci == rest.length() || rest.code_unit_at(ci) == 124 {
+        parts.push(slice_str(rest, start, ci))
+        start = ci + 1
+      }
+      ci = ci + 1
+    }
+    if parts.length() != 4 {
+      return None
+    }
+    let ipkg = parts[0]
+    let gtrait = parts[1]
+    let gtarget = parts[2]
+    let mname = parts[3]
+    let itc = match lg_tc(lg, ipkg) {
+      Some(t) => t
+      None => return None
+    }
+    let u_trait = qbe_local_unqual_target(g, gtrait)
+    let u_target = qbe_local_unqual_target(g, gtarget)
+    let c_trait = canon_trait_name(itc, u_trait)
+    let c_target = canon_target_type_name(itc, u_target)
+    let ii_opt = match itc.impls.get(c_trait + "::" + c_target) {
+      Some(ii) => Some(ii)
+      None => {
+        let iks = itc.impls.keys()
+        let mut ki = 0
+        let mut found : Option[ImplInfo] = None
+        while ki < iks.length() {
+          match itc.impls.get(iks[ki]) {
+            Some(cand) =>
+              if l_gq(ipkg, cand.trait_name) == gtrait && l_gq(ipkg, cand.target_type) == gtarget {
+                found = Some(cand)
+                break
+              }
+            None => ()
+          }
+          ki = ki + 1
+        }
+        found
+      }
+    }
+    match ii_opt {
+      Some(ii) =>
+        if ii.decl.type_params.length() == 0 {
+          match ii.methods.get(mname) {
+            Some(fi) => {
+              let fd = fi.decl
+              if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 || fd.params.length() != fi.param_tys.length() {
+                return None
+              }
+              let sym = qbe_impl_method_sym(g, ii.pkg_name, ii.trait_name, ii.target_type, mname)
+              let ptys : Array[Ty] = []
+              let pmuts : Array[Bool] = []
+              let mut i = 0
+              while i < fi.param_tys.length() {
+                let pt = l_gq_ty(ipkg, fi.param_tys[i])
+                if !pir_ty_ok(g, pt) {
+                  return None
+                }
+                ptys.push(pt)
+                pmuts.push(fd.params[i].is_mut)
+                i = i + 1
+              }
+              let rt = l_gq_ty(ipkg, fi.ret_ty)
+              if !pir_ty_ok(g, rt) {
+                return None
+              }
+              return Some(
+                PirCalleeSpec::{
+                  sym: sym,
+                  param_tys: ptys,
+                  param_abi_tys: ptys,
+                  param_is_mut: pmuts,
+                  ret_ty: rt,
+                  ret_abi_ty: rt,
+                  poly_tp_flags: [],
+                  is_extern_void: false,
+                  is_sret: false,
+                  is_poly_ret: false,
+                },
+              )
+            }
+            None => return None
+          }
+        } else {
+          return None
+        }
+      None => return None
+    }
+  }
   if targs.length() != 0 || dicts.length() != 0 {
     return None
   }
@@ -456,4 +552,82 @@ fn pir_resolve_citem(
     }
   }
   None
+}
+
+///|
+fn pir_find_impl_in_tc(
+  tc : TypeChecker,
+  tname : String,
+  m : String,
+  bound_tk : String,
+) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
+  let qp = split_qual_name(tname)
+  let local_tname = if qp.prefix == tc.pkg_name { qp.name } else { tname }
+  let cands = match tc.impls_by_target.get(local_tname) {
+    Some(ks) => Some(ks)
+    None => if local_tname != tname { tc.impls_by_target.get(tname) } else { None }
+  }
+  match cands {
+    Some(keys) => {
+      let mut i = 0
+      while i < keys.length() {
+        match tc.impls.get(keys[i]) {
+          Some(ii) =>
+            if ii.target_type == local_tname || ii.target_type == tname {
+              if bound_tk.length() == 0 || l_gq(tc.pkg_name, ii.trait_name) == bound_tk || l_gq(ii.pkg_name, ii.trait_name) == bound_tk {
+                match ii.methods.get(m) {
+                  Some(fi) => return Some((tc, ii, fi))
+                  None => ()
+                }
+              }
+            }
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+fn pir_find_impl_for_method(
+  b : LB,
+  raw_rt : Ty,
+  m : String,
+  bound_tk : String,
+) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
+  let tname = ty_base_name(raw_rt)
+  match pir_find_impl_in_tc(b.tc, tname, m, bound_tk) {
+    Some(hit) => return Some(hit)
+    None => ()
+  }
+  if b.g.inputs.length() > 0 && b.g.inputs[0].tc.pkg_name != b.tc.pkg_name {
+    match pir_find_impl_in_tc(b.g.inputs[0].tc, tname, m, bound_tk) {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  let qp = split_qual_name(tname)
+  if qp.prefix.length() > 0 && qp.prefix != b.tc.pkg_name {
+    match lg_tc(b.g, qp.prefix) {
+      Some(otc) => return pir_find_impl_in_tc(otc, tname, m, bound_tk)
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn pir_resolve_ann_ty(b : LB, ty_ann : TypeExpr) -> Ty {
+  if !b.g.pir_mode { return TError }
+  match ty_ann {
+    TyMissing(_) => TError
+    _ => {
+      let tps = if b.type_subst.length() > 0 { b.type_subst.keys() } else { b.type_params }
+      let rt = resolve_type_expr(b.tc, ty_ann, tps)
+      if !ty_has_error(rt) { lb_ty_of(b, rt) } else { TError }
+    }
+  }
 }
