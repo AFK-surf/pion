@@ -552,9 +552,9 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
     si = si + 1
   }
   scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
-  // Also test a cyclic SCC calling a non-PIR helper (self-recursive leaf is non-PIR);
-  // `bad_a`/`bad_b` compile via PIR while `non_pir_leaf` is rejected at the
-  // zero-alloc AST pre-filter before LLBC lowering (`scc_falls == 0`).
+  // Also test a cyclic SCC calling a self-recursive helper; all 24 functions
+  // (including `non_pir_leaf`, now compiled via PIR self-recursion/TCO) hit PIR
+  // with 0 fallbacks.
   scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { if x <= 0 { 1 } else { non_pir_leaf(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
@@ -566,7 +566,7 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   let _ = emit_qbe_package_with_tc_target(cr_scc.pkg, cr_scc.tc, false, "")
   let (scc_hits, scc_falls) = qbe_pir_stats()
   qbe_set_pir_enabled(prev3)
-  assert_eq(scc_hits, 23)
+  assert_eq(scc_hits, 24)
   assert_eq(scc_falls, 0)
 }
 
@@ -2575,4 +2575,327 @@ test "p4_pir_default_regressions" {
   assert_true(deep_ssa.contains("fn_deep_and("), "deep_and must compile cleanly")
 
   qbe_set_pir_enabled(prev)
+}
+
+///|
+struct P51MutNode {
+  mut next : Option[P51MutNode]
+  v : Int
+}
+
+///|
+struct P51ImmNode {
+  left : Option[P51ImmNode]
+  right : Option[P51ImmNode]
+  v : Int
+}
+
+///|
+fn p51_mut_unlink_walk(node : P51MutNode, acc : Int) -> Int {
+  match node.next {
+    Some(nxt) => {
+      node.next = None
+      p51_mut_unlink_walk(nxt, acc + node.v)
+    }
+    None => acc + node.v
+  }
+}
+
+///|
+fn p51_swap_roots(a : P51ImmNode, b : P51ImmNode, n : Int, acc : Int) -> Int {
+  if n <= 0 {
+    acc + a.v
+  } else {
+    p51_swap_roots(b, a, n - 1, acc + a.v)
+  }
+}
+
+///|
+fn p51_fib(n : Int) -> Int {
+  if n <= 1 {
+    n
+  } else {
+    p51_fib(n - 1) + p51_fib(n - 2)
+  }
+}
+
+///|
+#derive(Eq)
+struct P51MutCell {
+  mut v : Int
+}
+
+///|
+fn p51_point(ok : Bool) -> Int {
+  if ok { 1 } else { 0 }
+}
+
+///|
+fn p51_collide_exec(__tco_a_0 : Int, n : Int, x : Int) -> Int {
+  if n <= 0 {
+    __tco_a_0 + x
+  } else {
+    p51_collide_exec(__tco_a_0, n - 1, x + __tco_a_0)
+  }
+}
+
+///|
+fn p51_score_exec(a : P51MutCell, b : P51MutCell, n : Int) -> Int {
+  if n <= 0 {
+    a.v = 7
+    0
+  } else {
+    p51_score_exec(a, b, n - 1) + p51_point(a == b)
+  }
+}
+
+///|
+fn p51_array_score_exec(a : Array[Int], b : Array[Int], n : Int) -> Int {
+  if n <= 0 {
+    a[0] = 7
+    0
+  } else {
+    p51_array_score_exec(a, b, n - 1) + p51_point(!(a != b))
+  }
+}
+
+///|
+test "pir_p5_1_self_recursion_and_tco_trma" {
+  // 1. Runtime verification: mutable-field unlink must NOT UAF, 2-param RC swap,
+  //    non-tail self-recursion (`fib`), `__tco_a_0` name collision, and
+  //    structural/Array Eq TRMA ordering.
+  let n3 = P51MutNode::{ next: None, v: 30 }
+  let n2 = P51MutNode::{ next: Some(n3), v: 20 }
+  let n1 = P51MutNode::{ next: Some(n2), v: 10 }
+  assert_eq(p51_mut_unlink_walk(n1, 0), 60)
+  let ra = P51ImmNode::{ left: None, right: None, v: 3 }
+  let rb = P51ImmNode::{ left: None, right: None, v: 7 }
+  assert_eq(p51_swap_roots(ra, rb, 10000, 0), 50003)
+  assert_eq(p51_fib(10), 55)
+  assert_eq(p51_collide_exec(11, 3, 0), 44)
+  assert_eq(p51_score_exec(P51MutCell::{ v: 1 }, P51MutCell::{ v: 7 }, 3), 3)
+  assert_eq(p51_array_score_exec([1], [7], 3), 3)
+
+  // 2. SSA & PIR coverage verification: all 5 functions hit PIR with 0 fallbacks;
+  //    mutable-field `mut_unlink` keeps recursive call (no borrowed-root TCO UAF);
+  //    `swap_roots` & `pair_trma` TCO/TRMA with 0 `$pion_rc_inc`/`$pion_rc_dec`.
+  let src =
+    #|struct MutNode {
+    #|  mut next : Option[MutNode]
+    #|  v : Int
+    #|}
+    #|struct ImmNode {
+    #|  left : Option[ImmNode]
+    #|  right : Option[ImmNode]
+    #|  v : Int
+    #|}
+    #|pub fn fib(n : Int) -> Int {
+    #|  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+    #|}
+    #|pub fn mut_unlink(node : MutNode, acc : Int) -> Int {
+    #|  match node.next {
+    #|    Some(nxt) => {
+    #|      node.next = None
+    #|      mut_unlink(nxt, acc + node.v)
+    #|    }
+    #|    None => acc + node.v
+    #|  }
+    #|}
+    #|pub fn swap_roots(a : ImmNode, b : ImmNode, n : Int, acc : Int) -> Int {
+    #|  if n <= 0 { acc + a.v } else { swap_roots(b, a, n - 1, acc + a.v) }
+    #|}
+    #|pub fn pair_trma(node : ImmNode) -> Int {
+    #|  match (node.left, node.right) {
+    #|    (Some(l), Some(r)) => 1 + pair_trma(l) + pair_trma(r)
+    #|    (Some(l), None) => 1 + pair_trma(l)
+    #|    (None, Some(r)) => 1 + pair_trma(r)
+    #|    _ => 1
+    #|  }
+    #|}
+    #|pub fn gcd_swap(a : Int, b : Int) -> Int {
+    #|  if b == 0 { a } else { gcd_swap(b, a % b) }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p51_tco", ["p51_tco.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let (hits, falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits, 5)
+  assert_eq(falls, 0)
+  let extract_fn = fn(sym : String) -> String {
+    let lines = ssa.split("\n")
+    let hdr = "function "
+    let sb = StringBuilder()
+    let mut active = false
+    let mut i = 0
+    while i < lines.length() {
+      let ln = lines[i]
+      if !active {
+        if (ln.starts_with(hdr) || ln.starts_with("export " + hdr)) && ln.contains(sym) {
+          active = true
+          sb.write_string(ln + "\n")
+        }
+      } else {
+        sb.write_string(ln + "\n")
+        if ln == "}" {
+          break
+        }
+      }
+      i = i + 1
+    }
+    sb.to_string()
+  }
+  let mut_ssa = extract_fn("$pion_fn_mut_unlink(")
+  assert_true(
+    mut_ssa.contains("call $pion_fn_mut_unlink("),
+    "mutable-field projection must NOT trigger borrowed-root TCO:\n" + mut_ssa,
+  )
+  let swap_ssa = extract_fn("$pion_fn_swap_roots(")
+  assert_true(
+    swap_ssa != "" &&
+    !swap_ssa.contains("call $pion_fn_swap_roots(") &&
+    !swap_ssa.contains("$pion_rc_inc") &&
+    !swap_ssa.contains("$pion_rc_dec"),
+    "2-param borrowed-root RC swap must TCO with 0 RC:\n" + swap_ssa,
+  )
+  let pair_ssa = extract_fn("$pion_fn_pair_trma(")
+  assert_true(
+    pair_ssa != "" &&
+    !pair_ssa.contains("$pion_rc_inc") &&
+    !pair_ssa.contains("$pion_rc_dec") &&
+    p58_count_substr(pair_ssa, "call $pion_fn_pair_trma(") == 1,
+    "tuple-match pair_trma must TRMA with 1 self-call and 0 RC:\n" + pair_ssa,
+  )
+  let gcd_ssa = extract_fn("$pion_fn_gcd_swap(")
+  assert_true(
+    gcd_ssa != "" && !gcd_ssa.contains("call $pion_fn_gcd_swap("),
+    "gcd_swap must TCO with 0 self-calls:\n" + gcd_ssa,
+  )
+
+  // 3. R2 adversarial soundness & parity regressions:
+  //    - Freshly allocated heap tuple `(node.left, node.right)` passed as an RC
+  //      parameter MUST NOT trigger borrowed-root TCO (prevents cross-edge UAF).
+  //    - TRMA MUST NOT hoist a `mut` field read (`c.v`) across a recursive call (`21`, not `3`).
+  //    - Parallel-arg swap temp names MUST NOT collide with user param `__tco_a_0` (`44`, not `14`).
+  //    - Inner-loop `return loop_tail(n - 1)` and base-case closure `choose(n)` MUST TCO (0 self-calls).
+  let r2_src =
+    #|struct Counter { mut v : Int }
+    #|struct Node {
+    #|  left : Option[Node]
+    #|  right : Option[Node]
+    #|  v : Int
+    #|}
+    #|pub fn fresh_tuple_param(p : (Option[Node], Option[Node]), n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    match p.0 {
+    #|      Some(x) => x.v
+    #|      None => 0
+    #|    }
+    #|  } else {
+    #|    match p.0 {
+    #|      Some(x) => fresh_tuple_param((x.left, x.right), n - 1)
+    #|      None => 0
+    #|    }
+    #|  }
+    #|}
+    #|pub fn read_after(c : Counter, n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    c.v = 7
+    #|    0
+    #|  } else {
+    #|    read_after(c, n - 1) + c.v
+    #|  }
+    #|}
+    #|pub fn collide(__tco_a_0 : Int, n : Int, x : Int) -> Int {
+    #|  if n <= 0 {
+    #|    __tco_a_0 + x
+    #|  } else {
+    #|    collide(__tco_a_0, n - 1, x + __tco_a_0)
+    #|  }
+    #|}
+    #|pub fn loop_tail(n : Int) -> Int {
+    #|  for i in 0..<2 {
+    #|    if n > 0 { return loop_tail(n - 1) }
+    #|    if i == 1 { return 2 }
+    #|  }
+    #|  4
+    #|}
+    #|pub fn choose(n : Int) -> (Int) -> Int {
+    #|  if n <= 0 { fn(x : Int) { x + n } } else { choose(n - 1) }
+    #|}
+    #|#derive(Eq)
+    #|struct Cell { mut v : Int }
+    #|fn point(ok : Bool) -> Int { if ok { 1 } else { 0 } }
+    #|pub fn score(a : Cell, b : Cell, n : Int) -> Int {
+    #|  if n <= 0 { a.v = 7; 0 } else { score(a, b, n - 1) + point(a == b) }
+    #|}
+    #|pub fn array_score(a : Array[Int], b : Array[Int], n : Int) -> Int {
+    #|  if n <= 0 { a[0] = 7; 0 } else { array_score(a, b, n - 1) + point(!(a != b)) }
+    #|}
+  let prev2 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let r2_cr = check_source_files_full("p51_r2", ["p51_r2.pion"], [r2_src])
+  assert_true(r2_cr.diagnostics.length() == 0, check_result_to_json(r2_cr.diagnostics))
+  qbe_pir_reset_stats()
+  let r2_ssa = emit_qbe_package_with_tc_target(r2_cr.pkg, r2_cr.tc, true, "").ssa
+  let (r2_hits, r2_falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev2)
+  assert_eq(r2_hits, 8)
+  assert_eq(r2_falls, 0)
+  let extract_r2 = fn(sym : String) -> String {
+    let lines = r2_ssa.split("\n")
+    let hdr = "function "
+    let sb = StringBuilder()
+    let mut active = false
+    let mut i = 0
+    while i < lines.length() {
+      let ln = lines[i]
+      if !active {
+        if (ln.starts_with(hdr) || ln.starts_with("export " + hdr)) && ln.contains(sym) {
+          active = true
+          sb.write_string(ln + "\n")
+        }
+      } else {
+        sb.write_string(ln + "\n")
+        if ln == "}" {
+          break
+        }
+      }
+      i = i + 1
+    }
+    sb.to_string()
+  }
+  let tup_ssa = extract_r2("$pion_fn_fresh_tuple_param(")
+  assert_true(
+    tup_ssa.contains("call $pion_fn_fresh_tuple_param("),
+    "fresh heap tuple arg must NOT trigger borrowed-root TCO:\n" + tup_ssa,
+  )
+  let ra_ssa = extract_r2("$pion_fn_read_after(")
+  assert_true(
+    ra_ssa.contains("call $pion_fn_read_after("),
+    "TRMA must NOT hoist mutable field read across recursive call:\n" + ra_ssa,
+  )
+  let sc_ssa = extract_r2("$pion_fn_score(")
+  assert_true(
+    sc_ssa.contains("call $pion_fn_score("),
+    "TRMA must NOT hoist structural Eq comparison across recursive call:\n" + sc_ssa,
+  )
+  let asc_ssa = extract_r2("$pion_fn_array_score(")
+  assert_true(
+    asc_ssa.contains("call $pion_fn_array_score("),
+    "TRMA must NOT hoist Array Eq comparison across recursive call:\n" + asc_ssa,
+  )
+  let lt_ssa = extract_r2("$pion_fn_loop_tail(")
+  assert_true(
+    lt_ssa != "" && !lt_ssa.contains("call $pion_fn_loop_tail("),
+    "inner-loop tail return must TCO with 0 self-calls:\n" + lt_ssa,
+  )
+  let ch_ssa = extract_r2("$pion_fn_choose(")
+  assert_true(
+    ch_ssa != "" && !ch_ssa.contains("call $pion_fn_choose("),
+    "base-case closure function must TCO with 0 self-calls:\n" + ch_ssa,
+  )
 }

@@ -1,0 +1,1348 @@
+// Copyright 2026 AFK-surf
+// SPDX-License-Identifier: Apache-2.0
+//
+// PIR-level Tail-Call Optimization (TCO) and Tail-Recursion Modulo Addition
+// (TRMA). Linear O(N) two-pass IR-to-IR rewrite converting eligible
+// self-recursive `LFnDef` bodies into an `LSLoop` with `LSContinue` /
+// `__pir_tco_continue` back-edges and `LSReturn` exits while preserving Pion's
+// borrowed-root RC soundness (zero `$pion_rc_inc`/`$pion_rc_dec` on immutable
+// projections such as `check_tree` / `check_pair`, never borrowing newly
+// allocated heap tuples or mutable-field projections, and never reordering
+// mutable heap reads across recursive calls).
+
+///|
+struct PirTcoMatch {
+  call_idx : Int
+  k_end : Int
+  args : Array[LArg]
+  delta_opt : Option[LExpr]
+}
+
+///|
+struct PirTcoStats {
+  mut has_direct : Bool
+  mut has_trma : Bool
+  changed_params : Array[Bool]
+}
+
+///|
+struct PirTcoRootUndo {
+  key : String
+  had_prev : Bool
+}
+
+///|
+fn pir_tco_is_trma_ty(ty : Ty) -> Bool {
+  match ty {
+    TInt | TInt64 | TUInt | TUInt64 => true
+    _ => false
+  }
+}
+
+///|
+fn pir_tco_zero_lit(ty : Ty) -> LExpr {
+  match ty {
+    TInt64 => LLit("int64", "0", TInt64)
+    TUInt => LLit("uint", "0", TUInt)
+    TUInt64 => LLit("uint64", "0", TUInt64)
+    _ => LLit("int", "0", TInt)
+  }
+}
+
+///|
+fn pir_tco_expr_is_zero_int(e : LExpr) -> Bool {
+  match e {
+    LLit(k, txt, _) =>
+      txt == "0" && (k == "int" || k == "int64" || k == "uint" || k == "uint64")
+    _ => false
+  }
+}
+
+///|
+fn pir_tco_fresh_name(
+  used_names : Map[String, Bool],
+  prefix : String,
+  counter : Array[Int],
+) -> String {
+  while true {
+    let id = counter[0]
+    counter[0] = id + 1
+    let cand = prefix + id.to_string()
+    if !used_names.contains(cand) {
+      used_names.set(cand, true)
+      return cand
+    }
+  }
+  prefix
+}
+
+///|
+fn pir_tco_expr_uses_var(e : LExpr, target : String) -> Bool {
+  match e {
+    LVar(v, _) => v == target
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+      pir_tco_expr_uses_var(x, target)
+    LBin(_, l, r, _) =>
+      pir_tco_expr_uses_var(l, target) || pir_tco_expr_uses_var(r, target)
+    LIte(c, t, el, _) =>
+      pir_tco_expr_uses_var(c, target) ||
+      pir_tco_expr_uses_var(t, target) ||
+      pir_tco_expr_uses_var(el, target)
+    LCtor(_, _, xs, _)
+    | LStruct(_, xs, _)
+    | LTuple(xs, _)
+    | LArrayLit(xs, _)
+    | LPure(_, xs, _) => {
+      let mut i = 0
+      while i < xs.length() {
+        if pir_tco_expr_uses_var(xs[i], target) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LClosure(_, _, caps, _, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        if caps[i].0 == target {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+/// True iff `LPure(name, ...)` depends solely on its value arguments and
+/// cannot observe mutable heap state mutated by a recursive call.
+fn pir_tco_is_value_pure_builtin(name : String) -> Bool {
+  name == "Pion.Cast" ||
+  starts_with_str(name, "Pion.I32.") ||
+  starts_with_str(name, "Pion.I64.") ||
+  starts_with_str(name, "Pion.U32.") ||
+  starts_with_str(name, "Pion.U64.") ||
+  starts_with_str(name, "Pion.F32.") ||
+  starts_with_str(name, "Pion.F64.") ||
+  starts_with_str(name, "Pion.Double.") ||
+  starts_with_str(name, "Pion.Float.") ||
+  starts_with_str(name, "Pion.Char.") ||
+  starts_with_str(name, "Pion.Bool.") ||
+  starts_with_str(name, "Pion.Option.") ||
+  starts_with_str(name, "Pion.Res.")
+}
+
+///|
+/// True iff `e` may trap or read mutable heap state (e.g. a `mut` struct field
+/// or mutable container) whose value could be changed by the recursive call,
+/// forbidding TRMA from hoisting `e` across the self-call.
+fn pir_tco_expr_cannot_reorder(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
+    LUn(_, x, _) | LTupleGet(x, _, _) => pir_tco_expr_cannot_reorder(g, x)
+    LField(obj, fname, sty, _) => {
+      let mut is_immut = false
+      match sty {
+        TStruct(sn, _) =>
+          match pir_lookup_struct_layout(g, sn) {
+            Some(si) => {
+              let fidx = l_field_index(si, fname)
+              if fidx >= 0 && !si.field_muts[fidx] {
+                is_immut = true
+              }
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      !is_immut || pir_tco_expr_cannot_reorder(g, obj)
+    }
+    LBin(op, l, r, t) => {
+      let is_int_div = (op == "/" || op == "%") &&
+        (match t {
+          TInt | TInt64 | TUInt | TUInt64 | TByte | TInt8 => true
+          _ => false
+        })
+      let is_heap_cmp = (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") &&
+        (match l_expr_ty(l) {
+          TUnit
+          | TBool
+          | TByte
+          | TInt8
+          | TInt
+          | TUInt
+          | TInt64
+          | TUInt64
+          | TChar
+          | TFloat
+          | TDouble
+          | TString => false
+          _ => true
+        })
+      is_int_div ||
+      is_heap_cmp ||
+      pir_tco_expr_cannot_reorder(g, l) ||
+      pir_tco_expr_cannot_reorder(g, r)
+    }
+    LIte(c, t, el, _) =>
+      pir_tco_expr_cannot_reorder(g, c) ||
+      pir_tco_expr_cannot_reorder(g, t) ||
+      pir_tco_expr_cannot_reorder(g, el)
+    LPure(name, xs, _) => {
+      if !pir_tco_is_value_pure_builtin(name) {
+        return true
+      }
+      let mut i = 0
+      while i < xs.length() {
+        if pir_tco_expr_cannot_reorder(g, xs[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LCtor(_, _, xs, _)
+    | LStruct(_, xs, _)
+    | LTuple(xs, _)
+    | LArrayLit(xs, _) => {
+      let mut i = 0
+      while i < xs.length() {
+        if pir_tco_expr_cannot_reorder(g, xs[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LClosure(_, _, _, _, _, _) => true
+  }
+}
+
+///|
+fn pir_tco_root_set(
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  key : String,
+  is_r : Bool,
+) -> Unit {
+  let prev = roots.contains(key)
+  if prev != is_r {
+    undo.push(PirTcoRootUndo::{ key: key, had_prev: prev })
+    if is_r {
+      roots.set(key, true)
+    } else {
+      roots.remove(key)
+    }
+  }
+}
+
+///|
+fn pir_tco_root_restore(
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  mark : Int,
+) -> Unit {
+  while undo.length() > mark {
+    match undo.pop() {
+      Some(u) =>
+        if u.had_prev {
+          roots.set(u.key, true)
+        } else {
+          roots.remove(u.key)
+        }
+      None => ()
+    }
+  }
+}
+
+///|
+/// True iff `e` evaluates directly to a borrowed pointer strictly reachable
+/// from a caller-owned RC parameter via immutable struct fields / tuple slots.
+/// Newly allocated expressions (including `LTuple(...)`) are NEVER borrowed roots.
+fn pir_tco_is_borrowed_root_expr(
+  g : QbeGen,
+  e : LExpr,
+  roots : Map[String, Bool],
+  pre_mut_vars : Map[String, Bool],
+) -> Bool {
+  match e {
+    LVar(v, _) => roots.contains(v) && !pre_mut_vars.contains(v)
+    LField(obj, fname, sty, _) => {
+      if pir_is_packed_val_ty(g, sty) {
+        return false
+      }
+      match sty {
+        TStruct(sn, _) =>
+          match pir_lookup_struct_layout(g, sn) {
+            Some(si) => {
+              let fidx = l_field_index(si, fname)
+              fidx >= 0 &&
+              !si.field_muts[fidx] &&
+              pir_tco_is_borrowed_root_expr(g, obj, roots, pre_mut_vars)
+            }
+            None => false
+          }
+        _ => false
+      }
+    }
+    LTupleGet(obj, _, tty) =>
+      !pir_is_packed_val_ty(g, tty) &&
+      pir_tco_is_borrowed_root_expr(g, obj, roots, pre_mut_vars)
+    _ => false
+  }
+}
+
+///|
+fn pir_tco_apply_pat_roots(
+  pat : LPat,
+  is_root : Bool,
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  pre_mut_vars : Map[String, Bool],
+) -> Unit {
+  match pat {
+    LPVar(v, _) =>
+      pir_tco_root_set(roots, undo, v, is_root && !pre_mut_vars.contains(v))
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
+      let mut i = 0
+      while i < subs.length() {
+        pir_tco_apply_pat_roots(subs[i], is_root, roots, undo, pre_mut_vars)
+        i = i + 1
+      }
+    }
+    LPWild | LPBool(_) => ()
+  }
+}
+
+///|
+fn pir_tco_tuple_match_elem_roots(
+  g : QbeGen,
+  scrut : LExpr,
+  tuple_elem_roots : Map[String, Array[Bool]],
+  roots : Map[String, Bool],
+  pre_mut_vars : Map[String, Bool],
+) -> Option[Array[Bool]] {
+  match scrut {
+    LTuple(elems, tty) if !pir_is_packed_val_ty(g, tty) => {
+      let out : Array[Bool] = []
+      let mut i = 0
+      while i < elems.length() {
+        out.push(pir_tco_is_borrowed_root_expr(g, elems[i], roots, pre_mut_vars))
+        i = i + 1
+      }
+      Some(out)
+    }
+    LVar(v, _) => tuple_elem_roots.get(v)
+    _ => None
+  }
+}
+
+///|
+fn pir_tco_apply_match_arm_roots(
+  pat : LPat,
+  scrut_is_root : Bool,
+  elem_roots_opt : Option[Array[Bool]],
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  pre_mut_vars : Map[String, Bool],
+) -> Unit {
+  match (elem_roots_opt, pat) {
+    (Some(er), LPTuple(subs)) if subs.length() == er.length() => {
+      let mut sj = 0
+      while sj < subs.length() {
+        pir_tco_apply_pat_roots(subs[sj], er[sj], roots, undo, pre_mut_vars)
+        sj = sj + 1
+      }
+    }
+    _ => pir_tco_apply_pat_roots(pat, scrut_is_root, roots, undo, pre_mut_vars)
+  }
+}
+
+///|
+fn pir_tco_call_args_ok(
+  g : QbeGen,
+  lfn : LFnDef,
+  args : Array[LArg],
+  roots : Map[String, Bool],
+  pre_mut_vars : Map[String, Bool],
+) -> Bool {
+  if args.length() != lfn.params.length() {
+    return false
+  }
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      AVal(ae) =>
+        if pir_needs_rc(g, lfn.params[i].ty) {
+          let is_same_param = match ae {
+            LVar(v, _) => v == lfn.params[i].name
+            _ => false
+          }
+          if !is_same_param &&
+            !pir_tco_is_borrowed_root_expr(g, ae, roots, pre_mut_vars) {
+            return false
+          }
+        }
+      AMut(_) => return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn pir_tco_step_roots(
+  g : QbeGen,
+  stmt : LStmt,
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  tuple_elem_roots : Map[String, Array[Bool]],
+  pre_mut_vars : Map[String, Bool],
+) -> Unit {
+  match stmt {
+    LSLet(name, _, rhs) => {
+      match rhs {
+        LTuple(elems, tty) if !pre_mut_vars.contains(name) && !pir_is_packed_val_ty(g, tty) => {
+          let er : Array[Bool] = []
+          let mut k = 0
+          while k < elems.length() {
+            er.push(pir_tco_is_borrowed_root_expr(g, elems[k], roots, pre_mut_vars))
+            k = k + 1
+          }
+          tuple_elem_roots.set(name, er)
+        }
+        _ => ()
+      }
+      let is_r = !pre_mut_vars.contains(name) &&
+        pir_tco_is_borrowed_root_expr(g, rhs, roots, pre_mut_vars)
+      pir_tco_root_set(roots, undo, name, is_r)
+    }
+    LSLetTuple(names, _, rhs) => {
+      let er_opt = pir_tco_tuple_match_elem_roots(
+        g,
+        rhs,
+        tuple_elem_roots,
+        roots,
+        pre_mut_vars,
+      )
+      let whole_root = pir_tco_is_borrowed_root_expr(g, rhs, roots, pre_mut_vars)
+      let mut i = 0
+      while i < names.length() {
+        let elem_r = match er_opt {
+          Some(er) if i < er.length() => er[i]
+          _ => whole_root
+        }
+        pir_tco_root_set(
+          roots,
+          undo,
+          names[i],
+          elem_r && !pre_mut_vars.contains(names[i]),
+        )
+        i = i + 1
+      }
+    }
+    LSCall(dest, _, _, _, _, _, _) =>
+      if dest.length() > 0 {
+        pir_tco_root_set(roots, undo, dest, false)
+      }
+    LSAssign(name, _) => pir_tco_root_set(roots, undo, name, false)
+    LSIf(_, _, _, dest, _) | LSMatch(_, _, _, dest, _) =>
+      if dest.length() > 0 {
+        pir_tco_root_set(roots, undo, dest, false)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn pir_tco_try_trma_operand(
+  g : QbeGen,
+  lfn : LFnDef,
+  self_key : String,
+  stmts : Array[LStmt],
+  k_add : Int,
+  cand_var : String,
+  delta_e : LExpr,
+  roots : Map[String, Bool],
+  pre_mut_vars : Map[String, Bool],
+) -> Option[PirTcoMatch] {
+  if pir_tco_expr_uses_var(delta_e, cand_var) ||
+    pir_tco_expr_cannot_reorder(g, delta_e) {
+    return None
+  }
+  let mut j = k_add - 1
+  while j >= 0 {
+    match stmts[j] {
+      LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, _) if dest == cand_var &&
+        key == self_key &&
+        targs.length() == 0 &&
+        dicts.length() == 0 &&
+        mut_outs.length() == 0 =>
+        if pir_tco_call_args_ok(g, lfn, args, roots, pre_mut_vars) {
+          return Some(PirTcoMatch::{
+            call_idx: j,
+            k_end: k_add,
+            args: args,
+            delta_opt: Some(delta_e),
+          })
+        } else {
+          return None
+        }
+      LSLet(ln, _, le) =>
+        if ln == cand_var ||
+          pir_tco_expr_uses_var(le, cand_var) ||
+          pir_tco_expr_cannot_reorder(g, le) {
+          return None
+        }
+      _ => return None
+    }
+    j = j - 1
+  }
+  None
+}
+
+///|
+fn pir_tco_match_tail_site(
+  g : QbeGen,
+  lfn : LFnDef,
+  self_key : String,
+  stmts : Array[LStmt],
+  end : Int,
+  ret_e : Option[LExpr],
+  roots : Map[String, Bool],
+  pre_mut_vars : Map[String, Bool],
+) -> Option[PirTcoMatch] {
+  // 1. Direct tail self-call at `end - 1`.
+  if end > 0 {
+    match stmts[end - 1] {
+      LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, _) if key == self_key &&
+        targs.length() == 0 &&
+        dicts.length() == 0 &&
+        mut_outs.length() == 0 => {
+        let ret_matches = match ret_e {
+          Some(LVar(v, _)) => v == dest && dest.length() > 0
+          Some(LLit("unit", _, _)) | None =>
+            match lfn.ret_ty {
+              TUnit => true
+              _ => false
+            }
+          _ => false
+        }
+        if ret_matches &&
+          pir_tco_call_args_ok(g, lfn, args, roots, pre_mut_vars) {
+          return Some(PirTcoMatch::{
+            call_idx: end - 1,
+            k_end: end,
+            args: args,
+            delta_opt: None,
+          })
+        }
+      }
+      _ => ()
+    }
+  }
+  // 2. Integer additive TRMA: `delta + self(...)` or `self(...) + delta`.
+  if !pir_tco_is_trma_ty(lfn.ret_ty) {
+    return None
+  }
+  let mut k_add = end
+  let mut add_expr : Option[LExpr] = ret_e
+  match ret_e {
+    Some(LVar(rv, _)) if end > 0 =>
+      match stmts[end - 1] {
+        LSLet(ln, _, le) if ln == rv => {
+          k_add = end - 1
+          add_expr = Some(le)
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+  match add_expr {
+    Some(LBin("+", lhs, rhs, _)) => {
+      match rhs {
+        LVar(rv, _) =>
+          match pir_tco_try_trma_operand(
+            g,
+            lfn,
+            self_key,
+            stmts,
+            k_add,
+            rv,
+            lhs,
+            roots,
+            pre_mut_vars,
+          ) {
+            Some(m) => return Some(m)
+            None => ()
+          }
+        _ => ()
+      }
+      match lhs {
+        LVar(lv, _) =>
+          pir_tco_try_trma_operand(
+            g,
+            lfn,
+            self_key,
+            stmts,
+            k_add,
+            lv,
+            rhs,
+            roots,
+            pre_mut_vars,
+          )
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn pir_tco_record_match(lfn : LFnDef, m : PirTcoMatch, stats : PirTcoStats) -> Unit {
+  match m.delta_opt {
+    Some(_) => stats.has_trma = true
+    None => stats.has_direct = true
+  }
+  let mut i = 0
+  while i < m.args.length() && i < lfn.params.length() {
+    let same = match m.args[i] {
+      AVal(LVar(v, _)) => v == lfn.params[i].name
+      _ => false
+    }
+    if !same {
+      stats.changed_params[i] = true
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn pir_tco_stmt_ret_dest_matches(
+  stmts : Array[LStmt],
+  stmt_idx : Int,
+  dest : String,
+  ret_e : Option[LExpr],
+  ret_ty : Ty,
+) -> Bool {
+  if dest.length() > 0 && pir_stmts_mention_upto(stmts, stmt_idx, dest) {
+    return false
+  }
+  match ret_e {
+    Some(LVar(v, _)) => dest.length() > 0 && v == dest
+    Some(LLit("unit", _, _)) | None =>
+      dest.length() == 0 &&
+      (match ret_ty {
+        TUnit => true
+        _ => false
+      })
+    _ => false
+  }
+}
+
+///|
+fn pir_tco_analyze_block(
+  g : QbeGen,
+  lfn : LFnDef,
+  self_key : String,
+  blk : LBlock,
+  is_tail : Bool,
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  tuple_elem_roots : Map[String, Array[Bool]],
+  pre_mut_vars : Map[String, Bool],
+  stats : PirTcoStats,
+) -> Unit {
+  let mark = undo.length()
+  let n = blk.stmts.length()
+  let mut i = 0
+  while i < n {
+    match blk.stmts[i] {
+      LSReturn(re) =>
+        match pir_tco_match_tail_site(
+          g,
+          lfn,
+          self_key,
+          blk.stmts,
+          i,
+          Some(re),
+          roots,
+          pre_mut_vars,
+        ) {
+          Some(m) => pir_tco_record_match(lfn, m, stats)
+          None => ()
+        }
+      LSIf(_, tb, eb, dest, _) => {
+        let is_ret_if = i + 1 < n &&
+          (match blk.stmts[i + 1] {
+            LSReturn(re) =>
+              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
+            _ => false
+          })
+        let is_tail_if = is_tail &&
+          i == n - 1 &&
+          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
+        let child_tail = is_ret_if || is_tail_if
+        pir_tco_analyze_block(
+          g,
+          lfn,
+          self_key,
+          tb,
+          child_tail,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          stats,
+        )
+        pir_tco_analyze_block(
+          g,
+          lfn,
+          self_key,
+          eb,
+          child_tail,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          stats,
+        )
+      }
+      LSMatch(scrut, _, arms, dest, _) => {
+        let is_ret_m = i + 1 < n &&
+          (match blk.stmts[i + 1] {
+            LSReturn(re) =>
+              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
+            _ => false
+          })
+        let is_tail_m = is_tail &&
+          i == n - 1 &&
+          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
+        let child_tail = is_ret_m || is_tail_m
+        let scrut_is_root = pir_tco_is_borrowed_root_expr(
+          g,
+          scrut,
+          roots,
+          pre_mut_vars,
+        )
+        let elem_roots_opt = pir_tco_tuple_match_elem_roots(
+          g,
+          scrut,
+          tuple_elem_roots,
+          roots,
+          pre_mut_vars,
+        )
+        let mut j = 0
+        while j < arms.length() {
+          let amark = undo.length()
+          pir_tco_apply_match_arm_roots(
+            arms[j].pat,
+            scrut_is_root,
+            elem_roots_opt,
+            roots,
+            undo,
+            pre_mut_vars,
+          )
+          pir_tco_analyze_block(
+            g,
+            lfn,
+            self_key,
+            arms[j].body,
+            child_tail,
+            roots,
+            undo,
+            tuple_elem_roots,
+            pre_mut_vars,
+            stats,
+          )
+          pir_tco_root_restore(roots, undo, amark)
+          j = j + 1
+        }
+      }
+      LSLoop(body) =>
+        // Explicit `LSReturn(self_call(...))` inside an inner loop is still
+        // eligible for TCO/TRMA via `__pir_tco_continue`.
+        pir_tco_analyze_block(
+          g,
+          lfn,
+          self_key,
+          body,
+          false,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          stats,
+        )
+      _ => ()
+    }
+    pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+    i = i + 1
+  }
+  if is_tail {
+    match pir_tco_match_tail_site(
+      g,
+      lfn,
+      self_key,
+      blk.stmts,
+      n,
+      blk.tail,
+      roots,
+      pre_mut_vars,
+    ) {
+      Some(m) => pir_tco_record_match(lfn, m, stats)
+      None => ()
+    }
+  }
+  pir_tco_root_restore(roots, undo, mark)
+}
+
+///|
+fn pir_tco_wrap_return(
+  mode : Int,
+  acc_name : String,
+  ret_ty : Ty,
+  val_opt : Option[LExpr],
+) -> LStmt {
+  let ve = match val_opt {
+    Some(e) => e
+    None => LLit("unit", "()", TUnit)
+  }
+  if mode == 2 {
+    if pir_tco_expr_is_zero_int(ve) {
+      LSReturn(LVar(acc_name, ret_ty))
+    } else {
+      LSReturn(LBin("+", LVar(acc_name, ret_ty), ve, ret_ty))
+    }
+  } else {
+    LSReturn(ve)
+  }
+}
+
+///|
+fn pir_tco_emit_jump_stmts(
+  lfn : LFnDef,
+  m : PirTcoMatch,
+  mode : Int,
+  in_inner_loop : Bool,
+  acc_name : String,
+  changed_params : Array[Bool],
+  used_names : Map[String, Bool],
+  tmp_counter : Array[Int],
+  out : Array[LStmt],
+) -> Unit {
+  if mode == 2 {
+    match m.delta_opt {
+      Some(de) =>
+        if !pir_tco_expr_is_zero_int(de) {
+          out.push(
+            LSAssign(
+              acc_name,
+              LBin("+", LVar(acc_name, lfn.ret_ty), de, lfn.ret_ty),
+            ),
+          )
+        }
+      None => ()
+    }
+  }
+  let mut n_changed = 0
+  let mut pi = 0
+  while pi < lfn.params.length() {
+    if changed_params[pi] {
+      let same = match m.args[pi] {
+        AVal(LVar(v, _)) => v == lfn.params[pi].name
+        _ => false
+      }
+      if !same {
+        n_changed = n_changed + 1
+      }
+    }
+    pi = pi + 1
+  }
+  if n_changed <= 1 {
+    pi = 0
+    while pi < lfn.params.length() {
+      if changed_params[pi] {
+        match m.args[pi] {
+          AVal(ae) => {
+            let same = match ae {
+              LVar(v, _) => v == lfn.params[pi].name
+              _ => false
+            }
+            if !same {
+              out.push(LSAssign(lfn.params[pi].name, ae))
+            }
+          }
+          AMut(_) => ()
+        }
+      }
+      pi = pi + 1
+    }
+  } else {
+    let tmp_names : Array[String] = []
+    let tmp_idxs : Array[Int] = []
+    pi = 0
+    while pi < lfn.params.length() {
+      if changed_params[pi] {
+        match m.args[pi] {
+          AVal(ae) => {
+            let same = match ae {
+              LVar(v, _) => v == lfn.params[pi].name
+              _ => false
+            }
+            if !same {
+              let tname = pir_tco_fresh_name(used_names, "__tco_a_", tmp_counter)
+              let pty = lfn.params[pi].ty
+              lfn.var_tys.set(tname, pty)
+              out.push(LSLet(tname, pty, ae))
+              tmp_names.push(tname)
+              tmp_idxs.push(pi)
+            }
+          }
+          AMut(_) => ()
+        }
+      }
+      pi = pi + 1
+    }
+    let mut ti = 0
+    while ti < tmp_names.length() {
+      let idx = tmp_idxs[ti]
+      out.push(LSAssign(lfn.params[idx].name, LVar(tmp_names[ti], lfn.params[idx].ty)))
+      ti = ti + 1
+    }
+  }
+  if in_inner_loop {
+    out.push(
+      LSCall(
+        "",
+        TUnit,
+        CBuiltin("__pir_tco_continue"),
+        [],
+        [],
+        false,
+        span_new("", 0, 0),
+      ),
+    )
+  } else {
+    out.push(LSContinue)
+  }
+}
+
+///|
+fn pir_tco_apply_match_to_out(
+  lfn : LFnDef,
+  m : PirTcoMatch,
+  mode : Int,
+  in_inner_loop : Bool,
+  acc_name : String,
+  changed_params : Array[Bool],
+  used_names : Map[String, Bool],
+  tmp_counter : Array[Int],
+  out : Array[LStmt],
+) -> Unit {
+  let hoisted : Array[LStmt] = []
+  let mut hj = m.call_idx + 1
+  while hj < m.k_end {
+    hoisted.push(out[hj])
+    hj = hj + 1
+  }
+  while out.length() > m.call_idx {
+    let _ = out.pop()
+  }
+  let mut hi = 0
+  while hi < hoisted.length() {
+    out.push(hoisted[hi])
+    hi = hi + 1
+  }
+  pir_tco_emit_jump_stmts(
+    lfn,
+    m,
+    mode,
+    in_inner_loop,
+    acc_name,
+    changed_params,
+    used_names,
+    tmp_counter,
+    out,
+  )
+}
+
+///|
+fn pir_tco_rewrite_block(
+  g : QbeGen,
+  lfn : LFnDef,
+  self_key : String,
+  blk : LBlock,
+  is_tail : Bool,
+  in_inner_loop : Bool,
+  mode : Int,
+  acc_name : String,
+  changed_params : Array[Bool],
+  roots : Map[String, Bool],
+  undo : Array[PirTcoRootUndo],
+  tuple_elem_roots : Map[String, Array[Bool]],
+  pre_mut_vars : Map[String, Bool],
+  used_names : Map[String, Bool],
+  tmp_counter : Array[Int],
+) -> LBlock {
+  let mark = undo.length()
+  let n = blk.stmts.length()
+  let out : Array[LStmt] = []
+  let mut i = 0
+  while i < n {
+    match blk.stmts[i] {
+      LSReturn(re) => {
+        match pir_tco_match_tail_site(
+          g,
+          lfn,
+          self_key,
+          out,
+          out.length(),
+          Some(re),
+          roots,
+          pre_mut_vars,
+        ) {
+          Some(rm) =>
+            pir_tco_apply_match_to_out(
+              lfn,
+              rm,
+              mode,
+              in_inner_loop,
+              acc_name,
+              changed_params,
+              used_names,
+              tmp_counter,
+              out,
+            )
+          None => out.push(pir_tco_wrap_return(mode, acc_name, lfn.ret_ty, Some(re)))
+        }
+        i = i + 1
+      }
+      LSIf(cond, tb, eb, dest, ity) => {
+        let is_ret_if = i + 1 < n &&
+          (match blk.stmts[i + 1] {
+            LSReturn(re) =>
+              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
+            _ => false
+          })
+        let is_tail_if = is_tail &&
+          i == n - 1 &&
+          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
+        let child_tail = is_ret_if || is_tail_if
+        let ntb = pir_tco_rewrite_block(
+          g,
+          lfn,
+          self_key,
+          tb,
+          child_tail,
+          in_inner_loop,
+          mode,
+          acc_name,
+          changed_params,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          used_names,
+          tmp_counter,
+        )
+        let neb = pir_tco_rewrite_block(
+          g,
+          lfn,
+          self_key,
+          eb,
+          child_tail,
+          in_inner_loop,
+          mode,
+          acc_name,
+          changed_params,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          used_names,
+          tmp_counter,
+        )
+        if child_tail {
+          out.push(LSIf(cond, ntb, neb, "", TUnit))
+          if is_ret_if {
+            i = i + 2
+          } else {
+            pir_tco_root_restore(roots, undo, mark)
+            return LBlock::{ stmts: out, tail: None }
+          }
+        } else {
+          out.push(LSIf(cond, ntb, neb, dest, ity))
+          pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+          i = i + 1
+        }
+      }
+      LSMatch(scrut, sty, arms, dest, mty) => {
+        let is_ret_m = i + 1 < n &&
+          (match blk.stmts[i + 1] {
+            LSReturn(re) =>
+              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
+            _ => false
+          })
+        let is_tail_m = is_tail &&
+          i == n - 1 &&
+          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
+        let child_tail = is_ret_m || is_tail_m
+        let scrut_is_root = pir_tco_is_borrowed_root_expr(
+          g,
+          scrut,
+          roots,
+          pre_mut_vars,
+        )
+        let elem_roots_opt = pir_tco_tuple_match_elem_roots(
+          g,
+          scrut,
+          tuple_elem_roots,
+          roots,
+          pre_mut_vars,
+        )
+        let narms : Array[LArm] = []
+        let mut j = 0
+        while j < arms.length() {
+          let amark = undo.length()
+          pir_tco_apply_match_arm_roots(
+            arms[j].pat,
+            scrut_is_root,
+            elem_roots_opt,
+            roots,
+            undo,
+            pre_mut_vars,
+          )
+          narms.push(LArm::{
+            pat: arms[j].pat,
+            body: pir_tco_rewrite_block(
+              g,
+              lfn,
+              self_key,
+              arms[j].body,
+              child_tail,
+              in_inner_loop,
+              mode,
+              acc_name,
+              changed_params,
+              roots,
+              undo,
+              tuple_elem_roots,
+              pre_mut_vars,
+              used_names,
+              tmp_counter,
+            ),
+          })
+          pir_tco_root_restore(roots, undo, amark)
+          j = j + 1
+        }
+        if child_tail {
+          out.push(LSMatch(scrut, sty, narms, "", TUnit))
+          if is_ret_m {
+            i = i + 2
+          } else {
+            pir_tco_root_restore(roots, undo, mark)
+            return LBlock::{ stmts: out, tail: None }
+          }
+        } else {
+          out.push(LSMatch(scrut, sty, narms, dest, mty))
+          pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+          i = i + 1
+        }
+      }
+      LSLoop(body) => {
+        let nb = pir_tco_rewrite_block(
+          g,
+          lfn,
+          self_key,
+          body,
+          false,
+          true,
+          mode,
+          acc_name,
+          changed_params,
+          roots,
+          undo,
+          tuple_elem_roots,
+          pre_mut_vars,
+          used_names,
+          tmp_counter,
+        )
+        out.push(LSLoop(nb))
+        i = i + 1
+      }
+      other => {
+        out.push(other)
+        pir_tco_step_roots(g, other, roots, undo, tuple_elem_roots, pre_mut_vars)
+        i = i + 1
+      }
+    }
+  }
+
+  let res = if is_tail {
+    match pir_tco_match_tail_site(
+      g,
+      lfn,
+      self_key,
+      out,
+      out.length(),
+      blk.tail,
+      roots,
+      pre_mut_vars,
+    ) {
+      Some(tm) => {
+        pir_tco_apply_match_to_out(
+          lfn,
+          tm,
+          mode,
+          in_inner_loop,
+          acc_name,
+          changed_params,
+          used_names,
+          tmp_counter,
+          out,
+        )
+        LBlock::{ stmts: out, tail: None }
+      }
+      None => {
+        out.push(pir_tco_wrap_return(mode, acc_name, lfn.ret_ty, blk.tail))
+        LBlock::{ stmts: out, tail: None }
+      }
+    }
+  } else {
+    LBlock::{ stmts: out, tail: blk.tail }
+  }
+  pir_tco_root_restore(roots, undo, mark)
+  res
+}
+
+///|
+fn pir_tco_clone_map(src : Map[String, Bool]) -> Map[String, Bool] {
+  let dst : Map[String, Bool] = Map([])
+  let ks = src.keys()
+  let mut i = 0
+  while i < ks.length() {
+    dst.set(ks[i], true)
+    i = i + 1
+  }
+  dst
+}
+
+///|
+/// Entry point: attempts to rewrite a self-recursive PIR function body into a
+/// tail-call / TRMA `LSLoop` in linear O(N) time. On success, marks TCO-updated
+/// parameters (and `__tco_acc` for TRMA) in `mut_vars`, marks borrowed-root RC
+/// parameters in `borrowed_mut_vars`, and returns `Some(new_body)`.
+fn pir_opt_tco_block(
+  g : QbeGen,
+  lfn : LFnDef,
+  self_key : String,
+  body : LBlock,
+  mut_vars : Map[String, Bool],
+  borrowed_mut_vars : Map[String, Bool],
+) -> Option[LBlock] {
+  let roots : Map[String, Bool] = Map([])
+  let changed_params : Array[Bool] = []
+  let mut pi = 0
+  while pi < lfn.params.length() {
+    if lfn.params[pi].is_mut {
+      return None
+    }
+    if pir_needs_rc(g, lfn.params[pi].ty) && !mut_vars.contains(lfn.params[pi].name) {
+      roots.set(lfn.params[pi].name, true)
+    }
+    changed_params.push(false)
+    pi = pi + 1
+  }
+  let stats = PirTcoStats::{
+    has_direct: false,
+    has_trma: false,
+    changed_params: changed_params,
+  }
+  let undo : Array[PirTcoRootUndo] = []
+  let tuple_elem_roots : Map[String, Array[Bool]] = Map([])
+  pir_tco_analyze_block(
+    g,
+    lfn,
+    self_key,
+    body,
+    true,
+    roots,
+    undo,
+    tuple_elem_roots,
+    mut_vars,
+    stats,
+  )
+  if !stats.has_direct && !stats.has_trma {
+    return None
+  }
+  let mode = if stats.has_trma { 2 } else { 1 }
+  let used_names : Map[String, Bool] = Map([])
+  pi = 0
+  while pi < lfn.params.length() {
+    used_names.set(lfn.params[pi].name, true)
+    pi = pi + 1
+  }
+  let vt_keys = lfn.var_tys.keys()
+  let mut vi = 0
+  while vi < vt_keys.length() {
+    used_names.set(vt_keys[vi], true)
+    vi = vi + 1
+  }
+  let mv_keys = mut_vars.keys()
+  let mut mi = 0
+  while mi < mv_keys.length() {
+    used_names.set(mv_keys[mi], true)
+    mi = mi + 1
+  }
+  pir_collect_all_names_block(body, used_names)
+
+  let tmp_counter : Array[Int] = [0]
+  let acc_name = if mode == 2 {
+    pir_tco_fresh_name(used_names, "__tco_acc_", tmp_counter)
+  } else {
+    ""
+  }
+  let pre_mut_vars = pir_tco_clone_map(mut_vars)
+  pi = 0
+  while pi < lfn.params.length() {
+    if stats.changed_params[pi] {
+      mut_vars.set(lfn.params[pi].name, true)
+      if pir_needs_rc(g, lfn.params[pi].ty) {
+        borrowed_mut_vars.set(lfn.params[pi].name, true)
+      }
+    }
+    pi = pi + 1
+  }
+  if mode == 2 {
+    mut_vars.set(acc_name, true)
+    lfn.var_tys.set(acc_name, lfn.ret_ty)
+  }
+  let rw_tuple_elem_roots : Map[String, Array[Bool]] = Map([])
+  let loop_body = pir_tco_rewrite_block(
+    g,
+    lfn,
+    self_key,
+    body,
+    true,
+    false,
+    mode,
+    acc_name,
+    stats.changed_params,
+    roots,
+    undo,
+    rw_tuple_elem_roots,
+    pre_mut_vars,
+    used_names,
+    tmp_counter,
+  )
+  let top_stmts : Array[LStmt] = []
+  if mode == 2 {
+    top_stmts.push(LSLet(acc_name, lfn.ret_ty, pir_tco_zero_lit(lfn.ret_ty)))
+  }
+  top_stmts.push(LSLoop(loop_body))
+  Some(LBlock::{ stmts: top_stmts, tail: None })
+}
