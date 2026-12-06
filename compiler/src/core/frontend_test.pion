@@ -20335,4 +20335,121 @@ test "unify_tparams_rigid_tparam_soundness" {
     "expected exactly 2 leaf diagnostics (wrap + wrong) for (wrap, \"wrong\"), got: " +
     check_result_to_json(r_nested_two.diagnostics),
   )
+
+  // 16. Invariant tuple/Option containment & independent enum sibling errors (Astra R8 P1+P2):
+  let r_tuple_five = check_source_files(
+    "unify_tuple_five_inv",
+    ["unify_tuple_five_inv.pion"],
+    [
+      "fn wide(x : Int) -> Int { x }\n" +
+      "fn id[T](x : T) -> T { x }\n" +
+      "struct Record[U] { p : ((Never) -> Int, (U) -> U), x : U }\n" +
+      "enum Choice[U] { Mk(((Never) -> Int, (U) -> U), U) }\n" +
+      "fn take_choice[U](c : Choice[U]) -> Unit { () }\n" +
+      "fn take[U](p : ((Never) -> Int, (U) -> U), x : U) -> Unit { () }\n" +
+      "fn take_opt[U](o : Option[(Never) -> Int], x : U) -> Unit { () }\n" +
+      "struct R { n : Int }\n" +
+      "fn R::take[U](self : R, p : ((Never) -> Int, (U) -> U), x : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  take((wide, id), 1)\n" +
+      "  R::{ n: 0 }.take((wide, id), 1)\n" +
+      "  let _ = Record::{ p: (wide, id), x: 1 }\n" +
+      "  let _ = Choice::Mk((wide, id), 1)\n" +
+      "  take_choice(.Mk((wide, id), 1))\n" +
+      "  take_opt(Some(wide), 1)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_tuple_five.diagnostics.length() == 6 &&
+    r_tuple_five.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_tuple_five.diagnostics[1].code == "E_TYPE_MISMATCH" &&
+    r_tuple_five.diagnostics[2].code == "E_TYPE_MISMATCH" &&
+    r_tuple_five.diagnostics[3].code == "E_TYPE_MISMATCH" &&
+    r_tuple_five.diagnostics[4].code == "E_TYPE_MISMATCH" &&
+    r_tuple_five.diagnostics[5].code == "E_TYPE_MISMATCH",
+    "invariant tuple/Option elements must reject contravariant fn widening across all 5 entries + Option: " +
+    check_result_to_json(r_tuple_five.diagnostics),
+  )
+
+  let r_tuple_exact = check_source_files(
+    "unify_tuple_exact_ok",
+    ["unify_tuple_exact_ok.pion"],
+    [
+      "fn exact_fn(x : Never) -> Int { 0 }\n" +
+      "fn id[T](x : T) -> T { x }\n" +
+      "struct Record[U] { p : ((Never) -> Int, (U) -> U), x : U }\n" +
+      "enum Choice[U] { Mk(((Never) -> Int, (U) -> U), U) }\n" +
+      "fn take_choice[U](c : Choice[U]) -> Unit { () }\n" +
+      "fn take[U](p : ((Never) -> Int, (U) -> U), x : U) -> Unit { () }\n" +
+      "struct R { n : Int }\n" +
+      "fn R::take[U](self : R, p : ((Never) -> Int, (U) -> U), x : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  take((exact_fn, id), 1)\n" +
+      "  R::{ n: 0 }.take((exact_fn, id), 1)\n" +
+      "  let _ = Record::{ p: (exact_fn, id), x: 1 }\n" +
+      "  let _ = Choice::Mk((exact_fn, id), 1)\n" +
+      "  take_choice(.Mk((exact_fn, id), 1))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_tuple_exact.diagnostics.length() == 0,
+    "exact tuple fn element must pass across all 5 entries: " +
+    check_result_to_json(r_tuple_exact.diagnostics),
+  )
+
+  let r_enum_sib = check_source_files(
+    "unify_enum_sibling",
+    ["unify_enum_sibling.pion"],
+    [
+      "enum Tag[T] { Mk(T) }\n" +
+      "fn string_tag() -> Tag[String] { Tag::Mk(\"value\") }\n" +
+      "fn wrap[T](value : T) -> Array[T] { [value] }\n" +
+      "fn take[U](p : ((U) -> Bool, Tag[Int]), witness : U) -> Unit { () }\n" +
+      "struct Pair2[F, T] { cb : F, tag : Tag[T] }\n" +
+      "fn take_pair2[U](p : Pair2[(U) -> Bool, Int], witness : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  take((wrap, string_tag()), 1)\n" +
+      "  take((wrap, Tag::Mk(\"value\")), 1)\n" +
+      "  take_pair2(Pair2::{ cb: wrap, tag: string_tag() }, 1)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_enum_sib.diagnostics.length() == 6 &&
+    r_enum_sib.diagnostics[0].expected == "(Int) -> Bool" &&
+    r_enum_sib.diagnostics[0].found == "(Int) -> Array[Int]" &&
+    r_enum_sib.diagnostics[1].expected == "Tag[Int]" &&
+    r_enum_sib.diagnostics[1].found == "Tag[String]" &&
+    r_enum_sib.diagnostics[2].expected == "Int" &&
+    r_enum_sib.diagnostics[2].found == "String" &&
+    r_enum_sib.diagnostics[3].expected == "(Int) -> Bool" &&
+    r_enum_sib.diagnostics[3].found == "(Int) -> Array[Int]" &&
+    r_enum_sib.diagnostics[4].expected == "Tag[Int]" &&
+    r_enum_sib.diagnostics[4].found == "Tag[String]" &&
+    r_enum_sib.diagnostics[5].expected == "(Int) -> Bool" &&
+    r_enum_sib.diagnostics[5].found == "(Int) -> Array[Int]",
+    "callback refine error must not mask independent enum/struct sibling mismatch: " +
+    check_result_to_json(r_enum_sib.diagnostics),
+  )
+
+  let r_enum_sib_ctrl = check_source_files(
+    "unify_enum_sibling_ctrl",
+    ["unify_enum_sibling_ctrl.pion"],
+    [
+      "enum Tag[T] { Mk(T) }\n" +
+      "fn string_tag() -> Tag[String] { Tag::Mk(\"value\") }\n" +
+      "fn wrap[T](value : T) -> Bool { true }\n" +
+      "fn take[U](p : ((U) -> Bool, Tag[Int]), witness : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit { take((wrap, string_tag()), 1) }\n",
+    ],
+  )
+  assert_true(
+    r_enum_sib_ctrl.diagnostics.length() == 1 &&
+    r_enum_sib_ctrl.diagnostics[0].expected == "Tag[Int]" &&
+    r_enum_sib_ctrl.diagnostics[0].found == "Tag[String]",
+    "control with valid callback must still report Tag[Int] vs Tag[String]: " +
+    check_result_to_json(r_enum_sib_ctrl.diagnostics),
+  )
 }

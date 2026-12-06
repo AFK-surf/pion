@@ -8096,18 +8096,154 @@ fn tc_has_diag_at_span_since(tc : TypeChecker, mark : Int, sp : Span) -> Bool {
 }
 
 ///|
+fn tc_expr_has_diag_since(tc : TypeChecker, mark : Int, e : Expr) -> Bool {
+  if mark >= tc.diagnostics.length() {
+    return false
+  }
+  if tc_has_diag_at_span_since(tc, mark, expr_span(e)) {
+    return true
+  }
+  match e {
+    ETuple(es, _)
+    | EArrayLit(es, _)
+    | EDotVariant(_, es, _)
+    | ECall(_, es, _)
+    | EMethodCall(_, _, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if tc_expr_has_diag_since(tc, mark, es[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(b) => if tc_expr_has_diag_since(tc, mark, b) { return true }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        if tc_expr_has_diag_since(tc, mark, fields[i].value) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EBlock(stmts, _) | EClosure(_, _, stmts, _) =>
+      if stmts.length() > 0 {
+        match stmts[stmts.length() - 1] {
+          SExpr(inner, _) => tc_expr_has_diag_since(tc, mark, inner)
+          _ => false
+        }
+      } else {
+        false
+      }
+    EIf(_, then_stmts, else_opt, _) => {
+      if then_stmts.length() > 0 {
+        match then_stmts[then_stmts.length() - 1] {
+          SExpr(inner, _) => if tc_expr_has_diag_since(tc, mark, inner) { return true }
+          _ => ()
+        }
+      }
+      match else_opt {
+        Some(el) => tc_expr_has_diag_since(tc, mark, el)
+        None => false
+      }
+    }
+    EMatch(_, arms, _) => {
+      let mut i = 0
+      while i < arms.length() {
+        if tc_expr_has_diag_since(tc, mark, arms[i].body) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    ENamedArg(_, _, inner, _) => tc_expr_has_diag_since(tc, mark, inner)
+    _ => false
+  }
+}
+
+///|
+fn ty_mismatch_only_unresolved(expected : Ty, found : Ty, exact : Bool) -> Bool {
+  let ok = if exact { ty_compat_eq(expected, found) } else { ty_compat(expected, found) }
+  if ok {
+    return true
+  }
+  match (expected, found) {
+    (TFn(_, _), TFn(_, _)) => ty_has_unresolved(found)
+    (TArray(fe), TArray(ce))
+    | (TFixedArray(fe), TFixedArray(ce))
+    | (TOption(fe), TOption(ce))
+    | (TChannel(fe), TChannel(ce))
+    | (TMutex(fe), TMutex(ce)) => ty_mismatch_only_unresolved(fe, ce, true)
+    (TImmArray(fe), TImmArray(ce)) => ty_mismatch_only_unresolved(fe, ce, exact)
+    (TResult(fo, fe), TResult(co, ce)) =>
+      ty_mismatch_only_unresolved(fo, co, true) && ty_mismatch_only_unresolved(fe, ce, true)
+    (TMap(fk, fv), TMap(ck, cv)) =>
+      ty_mismatch_only_unresolved(fk, ck, true) && ty_mismatch_only_unresolved(fv, cv, true)
+    (TTuple(fs), TTuple(cs)) => {
+      if fs.length() != cs.length() {
+        return false
+      }
+      let mut i = 0
+      while i < fs.length() {
+        if !ty_mismatch_only_unresolved(fs[i], cs[i], true) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    (TStruct(n1, fs), TStruct(n2, cs)) => {
+      if n1 != n2 || fs.length() != cs.length() {
+        return false
+      }
+      let mut i = 0
+      while i < fs.length() {
+        if !ty_mismatch_only_unresolved(fs[i], cs[i], true) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    (TEnum(n1, fs), TEnum(n2, cs)) => {
+      if n1 != n2 || fs.length() != cs.length() {
+        return false
+      }
+      let mut i = 0
+      while i < fs.length() {
+        if !ty_mismatch_only_unresolved(fs[i], cs[i], true) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
 fn tc_check_final_arg_compat(
   tc : TypeChecker,
   e : Expr,
   final_ty : Ty,
   checked_ty : Ty,
   err_mark : Int,
-  refine_emitted : Bool,
+  refine_mark : Int,
   fallback_sp : Span,
   msg : String,
   hint_verb : String,
+  exact : Bool,
 ) -> Unit {
-  if ty_compat(final_ty, checked_ty) {
+  let ok = if exact { ty_compat_eq(final_ty, checked_ty) } else { ty_compat(final_ty, checked_ty) }
+  if ok {
     return
   }
   let esp = expr_span(e)
@@ -8126,10 +8262,11 @@ fn tc_check_final_arg_compat(
             fts[i],
             cts[i],
             err_mark,
-            refine_emitted,
+            refine_mark,
             expr_span(es[i]),
             msg,
             hint_verb,
+            true,
           )
           i = i + 1
         }
@@ -8149,10 +8286,11 @@ fn tc_check_final_arg_compat(
             ft,
             ct,
             err_mark,
-            refine_emitted,
+            refine_mark,
             expr_span(args[0]),
             msg,
             hint_verb,
+            true,
           )
           return
         }
@@ -8164,51 +8302,42 @@ fn tc_check_final_arg_compat(
           EPath(_, m, _) => m
           _ => ""
         }
-        if cname == "Ok" {
+        if cname == "Ok" && ty_compat_eq(ferr, cerr) {
           tc_check_final_arg_compat(
             tc,
             args[0],
             fok,
             cok,
             err_mark,
-            refine_emitted,
+            refine_mark,
             expr_span(args[0]),
             msg,
             hint_verb,
+            true,
           )
           return
         }
-        if cname == "Err" {
+        if cname == "Err" && ty_compat_eq(fok, cok) {
           tc_check_final_arg_compat(
             tc,
             args[0],
             ferr,
             cerr,
             err_mark,
-            refine_emitted,
+            refine_mark,
             expr_span(args[0]),
             msg,
             hint_verb,
+            true,
           )
           return
         }
       }
-    (EArrayLit(_, _), TArray(_), TArray(_))
-    | (EArrayLit(_, _), TFixedArray(_), TFixedArray(_))
-    | (EArrayLit(_, _), TImmArray(_), TImmArray(_)) =>
-      if refine_emitted {
-        return
-      }
-    (EStructLit(_, _, _, _), TStruct(fn1, _), TStruct(cn1, _)) =>
-      if refine_emitted && fn1 == cn1 {
-        return
-      }
-    (EDotVariant(_, _, _), TEnum(fn1, _), TEnum(cn1, _))
-    | (ECall(_, _, _), TEnum(fn1, _), TEnum(cn1, _)) =>
-      if refine_emitted && fn1 == cn1 {
-        return
-      }
     _ => ()
+  }
+  if tc_expr_has_diag_since(tc, refine_mark, e) &&
+    ty_mismatch_only_unresolved(final_ty, checked_ty, exact) {
+    return
   }
   tc_err(
     tc,
@@ -15459,17 +15588,20 @@ fn check_variant_ctor(
                   }
                 }
                 let final_f = subst_ty(v.field_tys[rfi], subst)
-                tc_check_final_arg_compat(
-                  tc,
-                  args[rfi],
-                  final_f,
-                  checked_atys[rfi],
-                  field_err_mark,
-                  tc.diagnostics.length() > refine_mark,
-                  asp,
-                  "variant `" + vname + "` argument type mismatch",
-                  "pass",
-                )
+                if !(ty_has_unresolved(final_f) && tc_expr_has_generic_fn_value(tc, env, args[rfi])) {
+                  tc_check_final_arg_compat(
+                    tc,
+                    args[rfi],
+                    final_f,
+                    checked_atys[rfi],
+                    field_err_mark,
+                    refine_mark,
+                    asp,
+                    "variant `" + vname + "` argument type mismatch",
+                    "pass",
+                    false,
+                  )
+                }
               }
               rfi = rfi + 1
             }
@@ -18387,6 +18519,18 @@ fn tc_refine_fn_values(
   exp : Ty,
   label : String,
 ) -> Unit {
+  tc_refine_fn_values_ex(tc, env, e, exp, label, false)
+}
+
+///|
+fn tc_refine_fn_values_ex(
+  tc : TypeChecker,
+  env : Env,
+  e : Expr,
+  exp : Ty,
+  label : String,
+  exact : Bool,
+) -> Unit {
   let fnref = match tc_let_infer_get(tc, expr_span(e), LI_TAG_FNREF) {
     Some(_) => tc_generic_fn_ref(tc, env, e)
     None => None
@@ -18398,15 +18542,16 @@ fn tc_refine_fn_values(
           if eps.length() == fi.param_tys.length() {
             let sp = expr_span(e)
             let fn_ty = TFn(fi.param_tys, fi.ret_ty)
+            let umode = if exact { 0 } else { -1 }
             // Params the earlier instantiation already bound were checked;
             // a param `exp` leaves open keeps that earlier binding.
             let already : Array[String] = []
             let merged : Map[String, Ty] = Map([])
-            unify_tparams_m(fn_ty, exp, merged, Map([]), -1)
+            unify_tparams_m(fn_ty, exp, merged, Map([]), umode)
             match tc_let_infer_get(tc, sp, LI_TAG_FNVAL) {
               Some(prev) => {
                 let ps : Map[String, Ty] = Map([])
-                unify_tparams_m(fn_ty, prev, ps, Map([]), -1)
+                unify_tparams_m(fn_ty, prev, ps, Map([]), umode)
                 let mut k = 0
                 while k < fi.decl.type_params.length() {
                   let tp = fi.decl.type_params[k]
@@ -18440,7 +18585,8 @@ fn tc_refine_fn_values(
               sp,
               already,
             )
-            if !ty_compat(exp, r.ty) && !tc_has_diag_at_span_since(tc, 0, sp) {
+            let ok = if exact { ty_compat_eq(exp, r.ty) } else { ty_compat(exp, r.ty) }
+            if !ok && !tc_has_diag_at_span_since(tc, 0, sp) {
               tc_err(
                 tc,
                 sp,
@@ -18464,7 +18610,7 @@ fn tc_refine_fn_values(
         TTuple(ts) => {
           let mut i = 0
           while i < es.length() && i < ts.length() {
-            tc_refine_fn_values(tc, env, es[i], ts[i], label)
+            tc_refine_fn_values_ex(tc, env, es[i], ts[i], label, true)
             i = i + 1
           }
         }
@@ -18472,13 +18618,23 @@ fn tc_refine_fn_values(
       }
     EArrayLit(es, asp) =>
       match exp {
-        TArray(et) | TFixedArray(et) | TImmArray(et) => {
+        TArray(et) | TFixedArray(et) => {
           if !ty_has_unresolved(et) && !ty_contains_never(et) {
             tc_let_infer_set(tc, asp, LI_TAG_ARR_ELEM, et)
           }
           let mut i = 0
           while i < es.length() {
-            tc_refine_fn_values(tc, env, es[i], et, label)
+            tc_refine_fn_values_ex(tc, env, es[i], et, label, true)
+            i = i + 1
+          }
+        }
+        TImmArray(et) => {
+          if !ty_has_unresolved(et) && !ty_contains_never(et) {
+            tc_let_infer_set(tc, asp, LI_TAG_ARR_ELEM, et)
+          }
+          let mut i = 0
+          while i < es.length() {
+            tc_refine_fn_values_ex(tc, env, es[i], et, label, exact)
             i = i + 1
           }
         }
@@ -18488,7 +18644,7 @@ fn tc_refine_fn_values(
       match exp {
         TStruct(sn, targs) => {
           match spread {
-            Some(b) => tc_refine_fn_values(tc, env, b, exp, label)
+            Some(b) => tc_refine_fn_values_ex(tc, env, b, exp, label, exact)
             None => ()
           }
           match tc_lookup_struct_info(tc, sn) {
@@ -18499,7 +18655,7 @@ fn tc_refine_fn_values(
                 let mut fi = 0
                 while fi < si.field_names.length() {
                   if si.field_names[fi] == fields[i].name {
-                    tc_refine_fn_values(tc, env, fields[i].value, subst_ty(si.field_tys[fi], fs), label)
+                    tc_refine_fn_values_ex(tc, env, fields[i].value, subst_ty(si.field_tys[fi], fs), label, false)
                     break
                   }
                   fi = fi + 1
@@ -18522,17 +18678,17 @@ fn tc_refine_fn_values(
       match exp {
         TOption(inner) =>
           if cname == "Some" && args.length() == 1 {
-            tc_refine_fn_values(tc, env, args[0], inner, label)
+            tc_refine_fn_values_ex(tc, env, args[0], inner, label, true)
             return
           }
         TResult(ok, err) =>
           if args.length() == 1 {
             if cname == "Ok" {
-              tc_refine_fn_values(tc, env, args[0], ok, label)
+              tc_refine_fn_values_ex(tc, env, args[0], ok, label, true)
               return
             }
             if cname == "Err" {
-              tc_refine_fn_values(tc, env, args[0], err, label)
+              tc_refine_fn_values_ex(tc, env, args[0], err, label, true)
               return
             }
           }
@@ -18573,15 +18729,15 @@ fn tc_refine_fn_values(
           }
         _ => ()
       }
-    EBlock(stmts, _) => tc_refine_stmts_tail(tc, env, stmts, exp, label)
+    EBlock(stmts, _) => tc_refine_stmts_tail_ex(tc, env, stmts, exp, label, exact)
     EIf(_, then_stmts, else_opt, isp) => {
-      tc_refine_stmts_tail(tc, env, then_stmts, exp, label)
+      tc_refine_stmts_tail_ex(tc, env, then_stmts, exp, label, exact)
       match else_opt {
         Some(el) => {
           if !ty_has_unresolved(exp) && !ty_contains_never(exp) {
             tc_let_infer_set(tc, isp, LI_TAG_IF_TY, exp)
           }
-          tc_refine_fn_values(tc, env, el, exp, label)
+          tc_refine_fn_values_ex(tc, env, el, exp, label, exact)
         }
         None => ()
       }
@@ -18592,11 +18748,11 @@ fn tc_refine_fn_values(
       }
       let mut i = 0
       while i < arms.length() {
-        tc_refine_fn_values(tc, env, arms[i].body, exp, label)
+        tc_refine_fn_values_ex(tc, env, arms[i].body, exp, label, exact)
         i = i + 1
       }
     }
-    ENamedArg(_, _, inner, _) => tc_refine_fn_values(tc, env, inner, exp, label)
+    ENamedArg(_, _, inner, _) => tc_refine_fn_values_ex(tc, env, inner, exp, label, exact)
     EClosure(params, TyMissing(_), body, csp) =>
       match exp {
         TFn(_, er) =>
@@ -18742,9 +18898,21 @@ fn tc_refine_stmts_tail(
   exp : Ty,
   label : String,
 ) -> Unit {
+  tc_refine_stmts_tail_ex(tc, env, stmts, exp, label, false)
+}
+
+///|
+fn tc_refine_stmts_tail_ex(
+  tc : TypeChecker,
+  env : Env,
+  stmts : Array[Stmt],
+  exp : Ty,
+  label : String,
+  exact : Bool,
+) -> Unit {
   if stmts.length() > 0 {
     match stmts[stmts.length() - 1] {
-      SExpr(e, _) => tc_refine_fn_values(tc, env, e, exp, label)
+      SExpr(e, _) => tc_refine_fn_values_ex(tc, env, e, exp, label, exact)
       _ => ()
     }
   }
@@ -22543,10 +22711,11 @@ fn check_fn_call(
               final_pty,
               eff_ty,
               recheck_mark,
-              tc.diagnostics.length() > recheck_mark,
+              recheck_mark,
               asp,
               msg,
               "pass",
+              false,
             )
           } else if param_is_mut_at(finfo.decl.params, rci) && !ty_compat(eff_ty, final_pty) {
             tc_err(
@@ -25135,10 +25304,11 @@ fn check_method_call(
                       final_pty,
                       eff_ty,
                       recheck_mark,
-                      tc.diagnostics.length() > recheck_mark,
+                      recheck_mark,
                       asp,
                       msg,
                       "pass",
+                      false,
                     )
                   } else if param_is_mut_at(minfo.decl.params, rci + 1) && !ty_compat(eff_ty, final_pty) {
                     tc_err(
@@ -27053,17 +27223,20 @@ fn check_expr_inner(
                       }
                     }
                     let final_f = subst_ty(v.field_tys[rfi], subst)
-                    tc_check_final_arg_compat(
-                      tc,
-                      args[rfi],
-                      final_f,
-                      checked_atys[rfi],
-                      field_err_mark,
-                      tc.diagnostics.length() > refine_mark,
-                      asp,
-                      "variant `" + vname + "` argument type mismatch",
-                      "pass",
-                    )
+                    if !(ty_has_unresolved(final_f) && tc_expr_has_generic_fn_value(tc, env, args[rfi])) {
+                      tc_check_final_arg_compat(
+                        tc,
+                        args[rfi],
+                        final_f,
+                        checked_atys[rfi],
+                        field_err_mark,
+                        refine_mark,
+                        asp,
+                        "variant `" + vname + "` argument type mismatch",
+                        "pass",
+                        false,
+                      )
+                    }
                   }
                   rfi = rfi + 1
                 }
@@ -30116,17 +30289,20 @@ fn check_expr_inner(
                   }
                 }
                 let final_f = subst_ty(sinfo.field_tys[fidx], subst)
-                tc_check_final_arg_compat(
-                  tc,
-                  checked_fexprs[rfi],
-                  final_f,
-                  checked_vtys[rfi],
-                  field_err_mark,
-                  tc.diagnostics.length() > refine_mark,
-                  fsp,
-                  "field `" + checked_fnames[rfi] + "` type mismatch in `" + resolved_name + "`",
-                  "provide",
-                )
+                if !(ty_has_unresolved(final_f) && tc_expr_has_generic_fn_value(tc, env, checked_fexprs[rfi])) {
+                  tc_check_final_arg_compat(
+                    tc,
+                    checked_fexprs[rfi],
+                    final_f,
+                    checked_vtys[rfi],
+                    field_err_mark,
+                    refine_mark,
+                    fsp,
+                    "field `" + checked_fnames[rfi] + "` type mismatch in `" + resolved_name + "`",
+                    "provide",
+                    false,
+                  )
+                }
               }
               rfi = rfi + 1
             }
