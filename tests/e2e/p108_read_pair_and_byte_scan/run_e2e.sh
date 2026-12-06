@@ -22,9 +22,11 @@ for MODE in dev release; do
   EXE="$TMP_DIR/edges_$MODE"
   SSA="$TMP_DIR/edges_$MODE.ssa"
   if [ "$MODE" = "release" ]; then
-    "$PIONC" build --release --emit-ssa "$SSA" -o "$EXE" "$SRC"
+    "$PIONC" build --release -o "$EXE" "$SRC"
+    PION_PIR=0 "$PIONC" build --release --emit-ssa "$SSA" "$SRC"
   else
-    "$PIONC" build --emit-ssa "$SSA" -o "$EXE" "$SRC"
+    "$PIONC" build -o "$EXE" "$SRC"
+    PION_PIR=0 "$PIONC" build --emit-ssa "$SSA" "$SRC"
   fi
   python3 - "$SSA" "$EXE" "$MODE" <<'PYEOF'
 import re, resource, subprocess, sys

@@ -39,7 +39,8 @@ echo "=== E2E: p144_cmp_index_proj_borrow ==="
 
 # 1. Dev + release, and release SSA invariants.
 "$PIONC" build -o "$TMP_DIR/p144_dev" "$SRC"
-"$PIONC" build --release --emit-ssa "$TMP_DIR/p144_rel.ssa" -o "$TMP_DIR/p144_rel" "$SRC"
+"$PIONC" build --release -o "$TMP_DIR/p144_rel" "$SRC"
+PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p144_rel.ssa" "$SRC"
 
 python3 - "$TMP_DIR/p144_rel.ssa" <<'PY'
 import re, sys

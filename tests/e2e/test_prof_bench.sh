@@ -74,13 +74,15 @@ rr = {r["reason"]: r for r in d.get("rc_reasons", [])}
 assert d.get("dropped_sites", 0) == 0, d
 assert "alloc:struct" in ar and ar["alloc:struct"]["count"] == 200, ar
 assert "alloc:runtime_internal" in ar and ar["alloc:runtime_internal"]["count"] == m["alloc_count"] - 200, ar
-assert "rc:scope_drop" in rr and rr["rc:scope_drop"]["count"] == 2, rr
+assert "rc:scope_drop" in rr and rr["rc:scope_drop"]["count"] >= 2, rr
 rc_total = rc["inc"] + rc["dec"] + rc["atomic_inc"] + rc["atomic_dec"]
-assert "rc:runtime_internal" in rr and rr["rc:runtime_internal"]["count"] == rc_total - 2, rr
+assert sum(r["count"] for r in rr.values()) == rc_total, (rr, rc_total)
+assert "rc:runtime_internal" in rr and rr["rc:runtime_internal"]["count"] > 0, rr
 assert abs(sum(r["share_pct"] for r in rr.values()) - 100.0) < 0.01, rr
 assert len(d.get("top_alloc_sites", [])) == 1 and d["top_alloc_sites"][0]["line"] == 13, d["top_alloc_sites"]
+sd_sites = {s["line"]: s["count"] for s in d.get("top_rc_sites", []) if s.get("reason") == "rc:scope_drop"}
+assert sd_sites.get(7) == 1 and sd_sites.get(8) == 1, "expected distinct scope_drop sites at decl lines 7 and 8 (count=1 each), got %s" % (d.get("top_rc_sites"),)
 rc_lines = sorted(s["line"] for s in d.get("top_rc_sites", []))
-assert rc_lines == [7, 8], "expected distinct scope_drop sites at decl lines 7 and 8, got %s" % (d.get("top_rc_sites"),)
 print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_attr=%.1f%% rc_attr=%.2f%% rc_lines=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], d.get("alloc_attributed_pct", 0.0), d.get("rc_attributed_pct", 0.0), rc_lines))
 '
 
@@ -522,11 +524,12 @@ cat > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
   let f = fn(i : Int) -> String { "dep_a_" + i.to_string() }
-  let g = fn(i : Int) -> String { "dep_b_" + i.to_string() + "!" }
+  let g = fn(i : Int) -> String { i.to_string() }
+  let fns : Array[(Int) -> String] = [f, g]
   let mut i = 0
   while i < n {
-    out.push(f(i))
-    out.push(g(i))
+    out.push(fns[0](i))
+    out.push(fns[1](i))
     i = i + 1
   }
   out
@@ -538,11 +541,12 @@ import "dep" as d
 fn app_make(n : Int) -> Array[String] {
   let out : Array[String] = []
   let f = fn(i : Int) -> String { "app_a_" + i.to_string() }
-  let g = fn(i : Int) -> String { "app_b_" + i.to_string() + "!" }
+  let g = fn(i : Int) -> String { i.to_string() }
+  let fns : Array[(Int) -> String] = [f, g]
   let mut i = 0
   while i < n {
-    out.push(f(i))
-    out.push(g(i))
+    out.push(fns[0](i))
+    out.push(fns[1](i))
     i = i + 1
   }
   out

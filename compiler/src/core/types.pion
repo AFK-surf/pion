@@ -16631,10 +16631,13 @@ fn tc_record_pir_ty_ok(tc : TypeChecker, ty : Ty) -> Bool {
 }
 
 ///|
-fn tc_pir_ast_exprs_ok(es : Array[Expr], self_name : String, is_method : Bool) -> Bool {
+fn tc_pir_ast_exprs_ok(es : Array[Expr], self_name : String, is_method : Bool, depth : Int) -> Bool {
+  if depth > 128 {
+    return false
+  }
   let mut i = 0
   while i < es.length() {
-    if !tc_pir_ast_expr_ok(es[i], self_name, is_method) {
+    if !tc_pir_ast_expr_ok_d(es[i], self_name, is_method, depth + 1) {
       return false
     }
     i = i + 1
@@ -16644,6 +16647,14 @@ fn tc_pir_ast_exprs_ok(es : Array[Expr], self_name : String, is_method : Bool) -
 
 ///|
 fn tc_pir_ast_expr_ok(e : Expr, self_name : String, is_method : Bool) -> Bool {
+  tc_pir_ast_expr_ok_d(e, self_name, is_method, 0)
+}
+
+///|
+fn tc_pir_ast_expr_ok_d(e : Expr, self_name : String, is_method : Bool, depth : Int) -> Bool {
+  if depth > 128 {
+    return false
+  }
   match e {
     EInt(_, _)
     | EInt64(_, _)
@@ -16658,7 +16669,7 @@ fn tc_pir_ast_expr_ok(e : Expr, self_name : String, is_method : Bool) -> Bool {
     | EIdent(_, _)
     | EPath(_, _, _)
     | EUnit(_) => true
-    EClosure(_, _, body, _) => tc_pir_ast_stmts_ok(body, self_name, is_method)
+    EClosure(_, _, body, _) => tc_pir_ast_stmts_ok_d(body, self_name, is_method, depth + 1)
     EScope(_, _, _) | ESpawn(_, _, _) => false
     EUnary(_, x, _)
     | EField(x, _, _)
@@ -16667,60 +16678,81 @@ fn tc_pir_ast_expr_ok(e : Expr, self_name : String, is_method : Bool) -> Bool {
     | EAs(x, _, _)
     | ETry(x, _)
     | ENamedArg(_, _, x, _)
-    | EMutArg(x, _) => tc_pir_ast_expr_ok(x, self_name, is_method)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      tc_pir_ast_expr_ok(l, self_name, is_method) && tc_pir_ast_expr_ok(r, self_name, is_method)
+    | EMutArg(x, _) => tc_pir_ast_expr_ok_d(x, self_name, is_method, depth + 1)
+    EBinary(_, _, _, _) => {
+      let mut cur = e
+      let mut chain = 0
+      while true {
+        match cur {
+          EBinary(_, l, r, _) => {
+            chain = chain + 1
+            if depth + chain > 128 {
+              return false
+            }
+            if !tc_pir_ast_expr_ok_d(r, self_name, is_method, depth + chain) {
+              return false
+            }
+            cur = l
+          }
+          _ => return tc_pir_ast_expr_ok_d(cur, self_name, is_method, depth + chain)
+        }
+      }
+      true
+    }
+    EIndex(l, r, _) =>
+      tc_pir_ast_expr_ok_d(l, self_name, is_method, depth + 1) &&
+      tc_pir_ast_expr_ok_d(r, self_name, is_method, depth + 1)
     EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) =>
-      tc_pir_ast_exprs_ok(args, self_name, is_method)
+      tc_pir_ast_exprs_ok(args, self_name, is_method, depth + 1)
     ECall(callee, args, _) => {
       match callee {
         EIdent(n, _) if !is_method && n == self_name => return false
         EPath(_, m, _) if is_method && m == self_name => return false
         _ => ()
       }
-      tc_pir_ast_expr_ok(callee, self_name, is_method) &&
-      tc_pir_ast_exprs_ok(args, self_name, is_method)
+      tc_pir_ast_expr_ok_d(callee, self_name, is_method, depth + 1) &&
+      tc_pir_ast_exprs_ok(args, self_name, is_method, depth + 1)
     }
     EMethodCall(obj, m, args, _) => {
       if is_method && m == self_name {
         return false
       }
-      tc_pir_ast_expr_ok(obj, self_name, is_method) &&
-      tc_pir_ast_exprs_ok(args, self_name, is_method)
+      tc_pir_ast_expr_ok_d(obj, self_name, is_method, depth + 1) &&
+      tc_pir_ast_exprs_ok(args, self_name, is_method, depth + 1)
     }
     EStructLit(_, base_opt, fields, _) => {
       match base_opt {
-        Some(b) => if !tc_pir_ast_expr_ok(b, self_name, is_method) { return false }
+        Some(b) => if !tc_pir_ast_expr_ok_d(b, self_name, is_method, depth + 1) { return false }
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        if !tc_pir_ast_expr_ok(fields[i].value, self_name, is_method) {
+        if !tc_pir_ast_expr_ok_d(fields[i].value, self_name, is_method, depth + 1) {
           return false
         }
         i = i + 1
       }
       true
     }
-    EBlock(stmts, _) => tc_pir_ast_stmts_ok(stmts, self_name, is_method)
+    EBlock(stmts, _) => tc_pir_ast_stmts_ok_d(stmts, self_name, is_method, depth + 1)
     EIf(c, tb, eb_opt, _) =>
-      tc_pir_ast_expr_ok(c, self_name, is_method) &&
-      tc_pir_ast_stmts_ok(tb, self_name, is_method) &&
+      tc_pir_ast_expr_ok_d(c, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmts_ok_d(tb, self_name, is_method, depth + 1) &&
       (match eb_opt {
-        Some(eb) => tc_pir_ast_expr_ok(eb, self_name, is_method)
+        Some(eb) => tc_pir_ast_expr_ok_d(eb, self_name, is_method, depth + 1)
         None => true
       })
     EMatch(sc, arms, _) => {
-      if !tc_pir_ast_expr_ok(sc, self_name, is_method) {
+      if !tc_pir_ast_expr_ok_d(sc, self_name, is_method, depth + 1) {
         return false
       }
       let mut i = 0
       while i < arms.length() {
         match arms[i].guard_expr {
-          Some(ge) => if !tc_pir_ast_expr_ok(ge, self_name, is_method) { return false }
+          Some(ge) => if !tc_pir_ast_expr_ok_d(ge, self_name, is_method, depth + 1) { return false }
           None => ()
         }
-        if !tc_pir_ast_expr_ok(arms[i].body, self_name, is_method) {
+        if !tc_pir_ast_expr_ok_d(arms[i].body, self_name, is_method, depth + 1) {
           return false
         }
         i = i + 1
@@ -16731,30 +16763,35 @@ fn tc_pir_ast_expr_ok(e : Expr, self_name : String, is_method : Bool) -> Bool {
 }
 
 ///|
-fn tc_pir_ast_stmt_ok(s : Stmt, self_name : String, is_method : Bool) -> Bool {
+fn tc_pir_ast_stmt_ok_d(s : Stmt, self_name : String, is_method : Bool, depth : Int) -> Bool {
+  if depth > 128 {
+    return false
+  }
   match s {
     SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SExpr(e, _) =>
-      tc_pir_ast_expr_ok(e, self_name, is_method)
+      tc_pir_ast_expr_ok_d(e, self_name, is_method, depth + 1)
     SAssign(l, r, _) | SCompoundAssign(_, l, r, _) | SDebugAssert(l, r, _) =>
-      tc_pir_ast_expr_ok(l, self_name, is_method) && tc_pir_ast_expr_ok(r, self_name, is_method)
+      tc_pir_ast_expr_ok_d(l, self_name, is_method, depth + 1) &&
+      tc_pir_ast_expr_ok_d(r, self_name, is_method, depth + 1)
     SGuard(c, eb, _) | SWhile(c, eb, _) =>
-      tc_pir_ast_expr_ok(c, self_name, is_method) && tc_pir_ast_stmts_ok(eb, self_name, is_method)
+      tc_pir_ast_expr_ok_d(c, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmts_ok_d(eb, self_name, is_method, depth + 1)
     SBenchLoop(_, _) => false
     SFor(init, cond, step, body, _) =>
-      tc_pir_ast_stmt_ok(init, self_name, is_method) &&
-      tc_pir_ast_expr_ok(cond, self_name, is_method) &&
-      tc_pir_ast_stmt_ok(step, self_name, is_method) &&
-      tc_pir_ast_stmts_ok(body, self_name, is_method)
+      tc_pir_ast_stmt_ok_d(init, self_name, is_method, depth + 1) &&
+      tc_pir_ast_expr_ok_d(cond, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmt_ok_d(step, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmts_ok_d(body, self_name, is_method, depth + 1)
     SForRange(_, lo, hi, _, body, _) =>
-      tc_pir_ast_expr_ok(lo, self_name, is_method) &&
-      tc_pir_ast_expr_ok(hi, self_name, is_method) &&
-      tc_pir_ast_stmts_ok(body, self_name, is_method)
+      tc_pir_ast_expr_ok_d(lo, self_name, is_method, depth + 1) &&
+      tc_pir_ast_expr_ok_d(hi, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmts_ok_d(body, self_name, is_method, depth + 1)
     SForIn(_, _, col, body, _) =>
-      tc_pir_ast_expr_ok(col, self_name, is_method) &&
-      tc_pir_ast_stmts_ok(body, self_name, is_method)
+      tc_pir_ast_expr_ok_d(col, self_name, is_method, depth + 1) &&
+      tc_pir_ast_stmts_ok_d(body, self_name, is_method, depth + 1)
     SReturn(e_opt, _) =>
       match e_opt {
-        Some(e) => tc_pir_ast_expr_ok(e, self_name, is_method)
+        Some(e) => tc_pir_ast_expr_ok_d(e, self_name, is_method, depth + 1)
         None => true
       }
     SBreak(_) | SContinue(_) => true
@@ -16762,15 +16799,23 @@ fn tc_pir_ast_stmt_ok(s : Stmt, self_name : String, is_method : Bool) -> Bool {
 }
 
 ///|
-fn tc_pir_ast_stmts_ok(stmts : Array[Stmt], self_name : String, is_method : Bool) -> Bool {
+fn tc_pir_ast_stmts_ok_d(stmts : Array[Stmt], self_name : String, is_method : Bool, depth : Int) -> Bool {
+  if depth > 128 {
+    return false
+  }
   let mut i = 0
   while i < stmts.length() {
-    if !tc_pir_ast_stmt_ok(stmts[i], self_name, is_method) {
+    if !tc_pir_ast_stmt_ok_d(stmts[i], self_name, is_method, depth) {
       return false
     }
     i = i + 1
   }
   true
+}
+
+///|
+fn tc_pir_ast_stmts_ok(stmts : Array[Stmt], self_name : String, is_method : Bool) -> Bool {
+  tc_pir_ast_stmts_ok_d(stmts, self_name, is_method, 0)
 }
 
 ///|

@@ -7,7 +7,7 @@
 ///| same QBE module with identical calling convention and symbol names.
 
 ///|
-let QBE_PIR_ENABLED : AtomicInt = AtomicInt::new(0)
+let QBE_PIR_ENABLED : AtomicInt = AtomicInt::new(1)
 
 ///|
 let QBE_PIR_HITS : AtomicInt = AtomicInt::new(0)
@@ -3087,9 +3087,15 @@ fn pir_emit_pure_builtin(
     return qval(r, TBool)
   }
   if name == "Pion.Option.unwrap_or" || name == "Pion.Res.unwrap_or" {
+    let is_opt = name == "Pion.Option.unwrap_or"
+    if is_opt {
+      match pir_try_emit_vmap_get_or(pe, args[0], args[1]) {
+        Some(v) => return v
+        None => ()
+      }
+    }
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let is_opt = name == "Pion.Option.unwrap_or"
     let res_packed = if is_opt {
       false
     } else {
@@ -6854,6 +6860,26 @@ fn pir_emit_stmts_seq(
             Some(sinfo) => {
               let stride = sinfo.field_names.length() * 8
               if i + 1 < limit {
+                match stmts[i + 1] {
+                  LSCall(_, _, CBuiltin(sb2), sargs2, _, false, _) if (
+                    sb2 == "Pion.Array.set" || sb2 == "Pion.FixedArray.set"
+                  ) &&
+                    sargs2.length() == 3 &&
+                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache) =>
+                    match (sargs2[0], sargs2[1], sargs2[2]) {
+                      (AVal(darr), AVal(didx), AVal(LVar(vn, _))) if vn == tmp &&
+                        !l_expr_mentions(darr, tmp) &&
+                        !l_expr_mentions(didx, tmp) => {
+                        pir_emit_flat_arr_copy(pe, args, darr, didx, flat_ty, sinfo)
+                        did_flat_peep = true
+                        i = i + 2
+                      }
+                      _ => ()
+                    }
+                  _ => ()
+                }
+              }
+              if !did_flat_peep && i + 1 < limit {
                 let next_ok = (match stmts[i + 1] {
                     LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
                       pir_expr_only_field_reads(ce, tmp)
@@ -7448,6 +7474,12 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
     LSCall(dest, ty, callee, args, mut_outs, is_assign, sp) => {
       if g.prof_sites {
         qbe_prof_set_span(g, sp)
+      }
+      if !is_assign &&
+        dest.length() > 0 &&
+        pe.noescape_local_aggs.contains(dest) &&
+        pir_try_emit_flat_get_stack_agg(pe, callee, args, dest, ty) {
+        return
       }
       let mut_slots : Array[String] = []
       let mut_slot_tys : Array[Ty] = []

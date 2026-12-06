@@ -474,7 +474,10 @@ assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not 
 for name in ("shadow_save_into", "shadow_save_is_into"):
     b = fn_body(name)
     assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate Two when local `save` shadows top-level fn"
-    assert "alloc8 40" not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
+    # PIR may legitimately stack-promote the non-escaping `Option::Some(closure)` wrapper
+    # (`storeh 5,`, `alloc8 40`) in `shadow_save_is_into`, so check that no struct (`storeh 4,`)
+    # is stack-promoted.
+    assert "storeh 4, " not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
 
 print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=flat-stack, shadow_save=heap)")
 PYEOF
