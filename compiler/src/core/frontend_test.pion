@@ -4350,6 +4350,144 @@ test "pnio_b: #![no_io] / #![render_thread] guard every fn, method and closure" 
 }
 
 ///|
+test "pnio_c: #![no_io] covers let / bodied extern, wrapped World, impl-block misuse" {
+  // Top-level `let` closures and bodied `extern "C" fn`s cannot bypass the file switch.
+  let sneak_body =
+  #|pub let SNEAK : (World) -> Unit = fn(w : World) -> Unit {
+  #|  io_println(w, "x")
+  #|}
+  #|pub extern "C" fn sneak(world : World) -> Unit {
+  #|  io_println(world, "x")
+  #|}
+  #|extern "C" fn host_tick(n : Int) -> Unit
+  let sneak_src = sneak_body + "\n#![no_io]\n"
+  let (ok1, json1, d1) = check_one(sneak_src)
+  assert_true(!ok1 && d1.length() >= 2, json1)
+  pnio_all_no_io(d1, json1)
+  let mut on_let = false
+  let mut on_extern = false
+  let mut i = 0
+  while i < d1.length() {
+    if d1[i].line == 1 || d1[i].line == 2 {
+      on_let = true
+    }
+    if d1[i].line == 4 || d1[i].line == 5 {
+      on_extern = true
+    }
+    i = i + 1
+  }
+  assert_true(on_let && on_extern, json1)
+  // Without the switch the same file only has ordinary (non no-IO) results.
+  let (_, json1b, _) = check_one(sneak_body)
+  debug_assert(p35_count(json1b, "E_NO_IO_VIOLATION") == 0, json1b)
+  // `#no_io` on a bodied extern is honoured too; a body-less import stays allowed.
+  let (ok1c, json1c, d1c) = check_one("#no_io\npub extern \"C\" fn cb(world : World) -> Unit {\n  io_println(world, \"x\")\n}\n")
+  assert_true(!ok1c && d1c.length() >= 1, json1c)
+  pnio_all_no_io(d1c, json1c)
+
+  // A struct / tuple / Option wrapping `World` is rejected like `World` itself
+  // (fn, inherent and impl params, closure params).
+  let wrap_src =
+  #|pub struct Ctx {
+  #|  w : World
+  #|}
+  #|trait Paint {
+  #|  paint(self : Self, c : Ctx) -> Int
+  #|}
+  #|pub struct Btn {
+  #|  id : Int
+  #|}
+  #|pub fn f1(c : Ctx) -> Int {
+  #|  0
+  #|}
+  #|pub fn f2(t : (Int, World)) -> Int {
+  #|  0
+  #|}
+  #|fn Btn::f3(self : Btn, o : Option[Ctx]) -> Int {
+  #|  self.id
+  #|}
+  #|impl Paint for Btn {
+  #|  fn paint(self : Btn, c : Ctx) -> Int {
+  #|    self.id
+  #|  }
+  #|}
+  #|pub fn f4() -> Int {
+  #|  let cb = fn(c : Ctx) -> Int { 0 }
+  #|  1
+  #|}
+  #|
+  #|#![no_io]
+  let (ok2, json2, d2) = check_one(wrap_src)
+  assert_true(!ok2, json2)
+  pnio_all_no_io(d2, json2)
+  let lines = [10, 13, 16, 20, 25]
+  let mut li = 0
+  while li < lines.length() {
+    let mut found = false
+    let mut di = 0
+    while di < d2.length() {
+      if d2[di].line == lines[li] {
+        found = true
+      }
+      di = di + 1
+    }
+    assert_true(found, "wrapped World expected on line " + lines[li].to_string() + ": " + json2)
+    li = li + 1
+  }
+  // Plain data structs, Channel / Mutex / AtomicInt payloads stay allowed.
+  let ok_src =
+  #|pub struct Model {
+  #|  n : Int
+  #|  name : String
+  #|}
+  #|pub fn view(m : Model, ch : Channel[Model], mu : Mutex[Int], a : AtomicInt) -> Int {
+  #|  let _ = ch.send(m)
+  #|  let k = fn(x : Model) -> Int { x.n }
+  #|  k(m) + a.load()
+  #|}
+  #|
+  #|#![render_thread]
+  let (ok3, json3, _) = check_one(ok_src)
+  assert_true(ok3, json3)
+
+  // `#![no_io]` / `#![verify]` inside an `impl` block is a parse error, not a no-op.
+  let impl_srcs = [
+    "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![no_io]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
+    "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![render_thread]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
+    "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #![verify]\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n",
+  ]
+  let mut ii = 0
+  while ii < impl_srcs.length() {
+    let pr = parse_source("i.pion", impl_srcs[ii])
+    assert_true(pr.diagnostics.length() == 1 && pr.diagnostics[0].line == 8 && pr.diagnostics[0].col == 3, check_result_to_json(pr.diagnostics))
+    assert_true(str_contains(pr.diagnostics[0].message, "not allowed inside an `impl` block"), pr.diagnostics[0].message)
+    ii = ii + 1
+  }
+  // The method-level forms inside `impl` keep working.
+  let pr_ok = parse_source("i2.pion", "struct S {\n  v : Int\n}\ntrait G {\n  g(self : Self) -> Int\n}\nimpl G for S {\n  #no_io\n  fn g(self : S) -> Int {\n    self.v\n  }\n}\n")
+  debug_assert(pr_ok.diagnostics.length() == 0, "method-level #no_io in impl")
+
+  // Manifest: `[no_io]` + `[render_thread]` together, or twice, is a conflict;
+  // a virtual workspace root cannot carry the switch.
+  match parse_pion_toml("[package]\nname = \"ui\"\n[no_io]\nenabled = true\n[render_thread]\nenabled = false\n") {
+    Ok(_) => abort("[no_io] + [render_thread] must conflict")
+    Err(e) => debug_assert(str_contains(e, "line 5") && str_contains(e, "duplicate `[render_thread]`") && str_contains(e, "line 3"), e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[no_io]\nenabled = true\n[no_io]\nenabled = true\n") {
+    Ok(_) => abort("duplicate [no_io] must fail")
+    Err(e) => debug_assert(str_contains(e, "line 5") && str_contains(e, "duplicate `[no_io]`"), e)
+  }
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n\n[no_io]\nenabled = true\n") {
+    Ok(_) => abort("[no_io] in a virtual workspace root must fail")
+    Err(e) => debug_assert(str_contains(e, "line 4") && str_contains(e, "virtual workspace root"), e)
+  }
+  match parse_pion_toml("[package]\nname = \"root\"\n[workspace]\nmembers = [\"a\"]\n[render_thread]\nenabled = true\n") {
+    Ok(m) => debug_assert(m.no_io_enabled && m.is_workspace, "hybrid root keeps its own switch")
+    Err(e) => abort("hybrid root: " + e)
+  }
+}
+
+///|
 test "p68a: #verify StringBuilder, Map and Double bit-pattern rules" {
   let ok_src =
     #|#verify

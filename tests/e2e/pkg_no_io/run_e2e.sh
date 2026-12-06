@@ -6,6 +6,8 @@ set -eu
 #      at the exact on-disk line when a production source does IO;
 #   2. the fixed package passes `check`, `fmt --check`, `lint` and `test` (its
 #      `*_test.pion` files are not subject to the switch and may use `World`);
+#      `lint --fix` never writes the injected suffix to disk; `check --server`
+#      `files` overlays get the switch too;
 #   3. a dependent app without the switch builds and runs against it;
 #   4. the `[render_thread]` alias gates the same way; `false` turns it off.
 
@@ -126,6 +128,59 @@ if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" 
   exit 1
 fi
 echo "pkg_no_io fmt/lint/test -> ok"
+
+# 2b. `lint --fix` rewrites the on-disk file without the injected `#![no_io]`.
+cat > "$UI/src/fixme.pion" <<'PION'
+///|
+pub fn scaled(x : Int) -> Int {
+  let mut y = x * 3
+  y
+}
+PION
+FIX_OUT=$("$PIONC" lint --fix --json "$UI")
+printf '%s' "$FIX_OUT" | grep -q '"fixed":1' || { echo "FAIL: pkg_no_io lint --fix expected fixed:1: $FIX_OUT" >&2; exit 1; }
+grep -q '  let y = x \* 3' "$UI/src/fixme.pion" || { echo "FAIL: pkg_no_io lint --fix did not rewrite fixme.pion: $(cat "$UI/src/fixme.pion")" >&2; exit 1; }
+if grep -q '#!\[' "$UI/src/fixme.pion" "$UI/src/view.pion"; then
+  echo "FAIL: pkg_no_io lint --fix wrote the injected #![no_io] to disk" >&2
+  exit 1
+fi
+[ "$(tail -c 2 "$UI/src/fixme.pion" | od -An -c | tr -d ' ')" = "}\n" ] || { echo "FAIL: pkg_no_io lint --fix changed the file tail" >&2; exit 1; }
+cmp -s "$TMP_DIR/view.good" "$UI/src/view.pion" || { echo "FAIL: pkg_no_io lint --fix modified view.pion" >&2; exit 1; }
+rm "$UI/src/fixme.pion"
+echo "pkg_no_io lint --fix -> fixed 1, no injected suffix on disk"
+
+# 2c. `check --server`: a `files` overlay of a production file gets the switch
+#     (a violating overlay fails, the fixed one passes; tests stay exempt).
+python3 - "$PIONC" "$UI" "$TMP_DIR/view.good" <<'PY'
+import json, subprocess, sys
+pionc, ui, good_path = sys.argv[1], sys.argv[2], sys.argv[3]
+good = open(good_path).read()
+bad = good.replace("let cell = fn(i : Int) -> Int { i * 2 }", 'let cell = fn(i : Int) -> Int { io_println("tick"); i * 2 }')
+assert bad != good
+p = subprocess.Popen([pionc, "check", "--server", ui], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def rpc(req):
+    p.stdin.write(json.dumps(req) + "\n")
+    p.stdin.flush()
+    line = p.stdout.readline()
+    assert line, "server exited: " + p.stderr.read()
+    return json.loads(line)
+def codes(r):
+    return [d["code"] for d in r.get("diagnostics", [])]
+r0 = rpc({"id": 1})
+assert r0["ok"] is True, r0
+r1 = rpc({"id": 2, "files": {"src/view.pion": bad}})
+assert r1["ok"] is False and "E_NO_IO_VIOLATION" in codes(r1), r1
+assert any(d["code"] == "E_NO_IO_VIOLATION" and d["line"] == 8 for d in r1["diagnostics"]), r1
+r2 = rpc({"id": 3, "files": {"src/view.pion": good}})
+assert r2["ok"] is True, r2
+r3 = rpc({"id": 4, "full_replace": True, "files": {"src/view.pion": bad}})
+assert r3["ok"] is False and "E_NO_IO_VIOLATION" in codes(r3), r3
+r4 = rpc({"id": 5, "full_replace": True, "files": {"src/view.pion": good}})
+assert r4["ok"] is True, r4
+p.stdin.close()
+p.wait(timeout=30)
+print("pkg_no_io check --server -> overlay violation rejected, fixed overlay ok (incl. full_replace)")
+PY
 
 # 3. A dependent app without the switch builds and runs.
 RUN_OUT=$("$PIONC" run "$APP")
