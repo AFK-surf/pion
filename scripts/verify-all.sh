@@ -474,6 +474,11 @@ sh "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_e2e.sh" "$PIONC2"
 # Note: run-e2e-parallel.sh assigns shards by line position (idx % 4); inserting/reordering lines
 # shifts every subsequent test's shard, so verify all 4 macOS shard wall times after any change.
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"
+# P144 unit/workspace chunk action cache (4 shards = 1 per 4-way macOS shard; 4 % 4 == 0 preserves downstream alignment).
+PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
+PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
+PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
+PION_SHARD=3/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"
 # Skip 41s arm64_win seed compile on macOS (seed --seh check runs in scripts/test-linux.sh on Linux x86_64/ARM64;
 # Windows ARM64 covers the compiler via native self-hosting). Keep all 6 BSD awk mutants + fixture/pionc checks.
@@ -555,7 +560,6 @@ sh "$ROOT_DIR/tests/e2e/p32c_abi_fp_stack/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC2"
 # P142: link-level early cutoff (byte-identical objects reuse the executable; shifted panic lines relink).
 sh "$ROOT_DIR/tests/e2e/p142_link_content_cutoff/run_e2e.sh" "$PIONC2"
-sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 # P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
 sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC2"
 # Package-level `[no_io]` / `[render_thread] enabled = true` zero-`World` gate (check/fmt/lint/test/run).
