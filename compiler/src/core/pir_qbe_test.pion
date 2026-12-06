@@ -552,10 +552,10 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
     si = si + 1
   }
   scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
-  // Also test a cyclic SCC calling a non-PIR helper (closure leaf is non-PIR);
+  // Also test a cyclic SCC calling a non-PIR helper (self-recursive leaf is non-PIR);
   // `bad_a`/`bad_b` compile via PIR while `non_pir_leaf` is rejected at the
   // zero-alloc AST pre-filter before LLBC lowering (`scc_falls == 0`).
-  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let f = fn(y : Int) -> Int { y + x }; f(1) }\n")
+  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { if x <= 0 { 1 } else { non_pir_leaf(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
   let prev3 = qbe_pir_is_enabled()
@@ -1703,4 +1703,143 @@ test "p2_3d pir pair-read loop fusion and zero-alloc ssa emit" {
   assert_eq(m_slow_dec, m_fast_dec)
   assert_true(c_fast_dec >= 1, "bce_mut_call_rc @wh_fast must emit rc_dec")
   assert_eq(c_slow_dec, c_fast_dec)
+}
+
+///|
+test "p3_1 pir closures stack-alloc beta-reduction and escaping rc" {
+  let src =
+    #|struct CBox {
+    #|  mut v : Int
+    #|  tag : String
+    #|}
+    #|fn large_owning(b : CBox, k : Int, f : () -> Int) -> Int {
+    #|  let prev = b.v
+    #|  let mut acc = 0
+    #|  if k > 0 { acc = acc + k * 3 } else { acc = acc - k }
+    #|  b.v = prev + 1
+    #|  let r1 = f()
+    #|  let mut bonus = 0
+    #|  if r1 > 0 { bonus = r1 & 7 } else { bonus = 1 }
+    #|  let r2 = if (k & 1) == 0 { f() } else { r1 }
+    #|  let extra = (prev ^ k) + (bonus * 2)
+    #|  b.v = prev
+    #|  let mut tail = 0
+    #|  if extra > 100 { tail = 1 } else if extra > 50 { tail = 2 } else if extra > 10 { tail = 3 } else { tail = 4 }
+    #|  r1 + r2 + acc + bonus + tail
+    #|}
+    #|pub fn wrap_owning(b : CBox, k : Int, make : (CBox) -> Int) -> Int {
+    #|  large_owning(b, k, fn() -> Int { make(b) + k })
+    #|}
+    #|fn small_batch(b : CBox, f : () -> Int) -> Int {
+    #|  let old = b.v
+    #|  b.v = old + 1
+    #|  let out = f()
+    #|  b.v = old
+    #|  out
+    #|}
+    #|pub fn hot_owning_driver(n : Int) -> Int {
+    #|  let b = CBox::{ v: 10, tag: "view" }
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let cur = i
+    #|    let r1 = wrap_owning(b, cur, fn(x : CBox) -> Int { x.v + cur * 2 + 1 })
+    #|    let r2 = small_batch(b, fn() -> Int { b.v + cur })
+    #|    let lf = fn(z : Int) -> Int { z + cur }
+    #|    sum = sum + r1 + r2 + lf(3)
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|fn add_one(x : Int) -> Int { x + 1 }
+    #|pub fn zero_cap_and_fnref(x : Int) -> Int {
+    #|  let f0 = fn(a : Int) -> Int { a * 3 }
+    #|  let f1 : (Int) -> Int = add_one
+    #|  f0(x) + f1(x)
+    #|}
+    #|pub fn escaping_rc_closure(prefix : String, k : Int) -> () -> String {
+    #|  let b = CBox::{ v: k, tag: prefix + "!" }
+    #|  fn() -> String { b.tag + ":" + b.v.to_string() + ":" + prefix }
+    #|}
+    #|pub fn shadow_beta_guard(x : Int) -> Int {
+    #|  let k = x + 10
+    #|  let f = fn(a : Int) -> Int {
+    #|    let k = a * 2
+    #|    k + 1
+    #|  }
+    #|  f(x) + k
+    #|}
+    #|pub fn unit_and_fp_closures(x : Float, y : Double) -> Double {
+    #|  let b = CBox::{ v: 1, tag: "u" }
+    #|  let bump = fn() -> Unit { b.v = b.v + 5 }
+    #|  bump()
+    #|  let fp = fn(a : Float, c : Double) -> Double { a.to_double() + c + b.v.to_double() }
+    #|  fp(x, y)
+    #|}
+    #|// Regression for PR #414 P2-1: 7-deep escaping chain must NOT clobber
+    #|// unrelated non-escaping HOF `use_run` via a fixed-round GFP cliff.
+    #|fn w7(arr : Array[() -> Int], f : () -> Int) -> Int { arr.push(f); arr.length() }
+    #|fn w6(arr : Array[() -> Int], f : () -> Int) -> Int { w7(arr, f) }
+    #|fn w5(arr : Array[() -> Int], f : () -> Int) -> Int { w6(arr, f) }
+    #|fn w4(arr : Array[() -> Int], f : () -> Int) -> Int { w5(arr, f) }
+    #|fn w3(arr : Array[() -> Int], f : () -> Int) -> Int { w4(arr, f) }
+    #|fn w2(arr : Array[() -> Int], f : () -> Int) -> Int { w3(arr, f) }
+    #|pub fn w1(arr : Array[() -> Int], k : Int) -> Int { w2(arr, fn() -> Int { k + 1 }) }
+    #|pub fn use_run(b : CBox, k : Int) -> Int {
+    #|  large_owning(b, k, fn() -> Int { b.v + k })
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p31_clo", ["p31_clo.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits, falls) = qbe_pir_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  assert_eq(falls, 0)
+  assert_true(hits >= 15, "all P3-1 closure functions must hit PIR")
+  // Verify 24 B immortal stack closures (`storeh 3,`) emitted for non-escaping HOF & local closures.
+  assert_true(res_nat.ssa.contains("storeh 3,"), "non-escaping closures must use 24B immortal stack header")
+  // Verify 0-cap `.rodata` static header AND canonical PION_FLAG_NAMED_FN (`h 32771`) fn-ref header emitted.
+  assert_true(res_nat.ssa.contains("$__pion_clo_env_"), "0-capture closures must emit static .rodata header")
+  assert_true(res_nat.ssa.contains("$__pion_clo_env_fn_"), "named fn refs must emit canonical $__pion_clo_env_fn_ header")
+  assert_true(res_nat.ssa.contains("h 32771"), "named fn refs must carry PION_FLAG_NAMED_FN (32771)")
+  // Verify `wrap_owning` & `use_run` have 0 `$pion_alloc_uninit` calls even with 7-deep `w1..w7` chain,
+  // while `w1` (escaping via 7-deep chain) and `escaping_rc_closure` heap-allocate.
+  let mut in_wrap = false
+  let mut wrap_allocs = 0
+  let mut in_use_run = false
+  let mut use_run_allocs = 0
+  let mut use_run_stack_hdr = 0
+  let mut in_w1 = false
+  let mut w1_allocs = 0
+  let mut in_esc = false
+  let mut esc_allocs = 0
+  let lines = res_nat.ssa.split("\n")
+  let mut li = 0
+  while li < lines.length() {
+    let ln = lines[li]
+    if starts_with_str(ln, "export function ") || starts_with_str(ln, "function ") {
+      in_wrap = ln.contains("wrap_owning(")
+      in_use_run = ln.contains("use_run(")
+      in_w1 = ln.contains("w1(")
+      in_esc = ln.contains("escaping_rc_closure(")
+    } else if ln.contains("$pion_alloc_uninit") {
+      if in_wrap { wrap_allocs = wrap_allocs + 1 }
+      if in_use_run { use_run_allocs = use_run_allocs + 1 }
+      if in_w1 { w1_allocs = w1_allocs + 1 }
+      if in_esc { esc_allocs = esc_allocs + 1 }
+    } else if ln.contains("storeh 3,") {
+      if in_use_run { use_run_stack_hdr = use_run_stack_hdr + 1 }
+    }
+    li = li + 1
+  }
+  assert_eq(wrap_allocs, 0)
+  assert_eq(use_run_allocs, 0)
+  assert_true(use_run_stack_hdr >= 1, "use_run must keep stack closure despite 7-deep escaping chain")
+  assert_true(w1_allocs >= 1, "w1 escaping through 7-deep chain must heap-allocate")
+  assert_true(esc_allocs >= 2, "escaping_rc_closure must heap-allocate CBox + closure env")
+  // Verify Wasm32 lowering produces valid bytecode for stack + escaping + 0-cap + named fn-ref closures.
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-1 closures must compile")
 }

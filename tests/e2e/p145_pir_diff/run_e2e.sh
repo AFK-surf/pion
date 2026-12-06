@@ -977,6 +977,144 @@ fn p24b_even_div_and_unroll4(seed : Int) -> String {
   h.to_string() + "|" + ((u4_sum * 1000000.0) as Int64).to_string()
 }
 
+// 13. P3-1: First-class closures, 24B immortal stack closures, HOF beta-reduction,
+// escaping RC closures, 0-cap .rodata + fn-ref closures, Unit/Float/Double/Tuple/TFn returns.
+struct P3Box {
+  mut v : Int
+  tag : String
+}
+
+fn p3_large_owning(b : P3Box, k : Int, f : () -> Int) -> Int {
+  let prev = b.v
+  let mut acc = 0
+  if k > 0 { acc = acc + k * 3 } else { acc = acc - k }
+  b.v = prev + 1
+  let r1 = f()
+  let mut bonus = 0
+  if r1 > 0 { bonus = r1 & 7 } else { bonus = 1 }
+  let r2 = if (k & 1) == 0 { f() } else { r1 }
+  let extra = (prev ^ k) + (bonus * 2)
+  b.v = prev
+  let mut tail = 0
+  if extra > 100 { tail = 1 } else if extra > 50 { tail = 2 } else if extra > 10 { tail = 3 } else { tail = 4 }
+  r1 + r2 + acc + bonus + tail
+}
+
+fn p3_make_box(b : P3Box, k : Int, make : (P3Box) -> Int) -> Int {
+  p3_large_owning(b, k, fn() -> Int {
+    make(b) + k
+  })
+}
+
+fn p3_with_batch(b : P3Box, f : () -> Int) -> Int {
+  let old = b.v
+  b.v = old + 1
+  let out = f()
+  b.v = old
+  out
+}
+
+fn p3_add7(x : Int) -> Int {
+  x + 7
+}
+
+fn p3_add8(x : Int) -> Int {
+  x + 8
+}
+
+fn p3_get_add7_a() -> (Int) -> Int {
+  p3_add7
+}
+
+fn p3_get_add7_b() -> (Int) -> Int {
+  p3_add7
+}
+
+fn p3_get_add8() -> (Int) -> Int {
+  p3_add8
+}
+
+fn p3_fnref_peq_suite() -> String {
+  let a = p3_get_add7_a()
+  let b = p3_get_add7_b()
+  let c : (Int) -> Int = p3_add7
+  let d = p3_get_add8()
+  physical_equal(a, b).to_string() + "," +
+    physical_equal(a, c).to_string() + "," +
+    physical_equal(b, c).to_string() + "," +
+    physical_equal(a, d).to_string() + "," +
+    a(10).to_string()
+}
+
+fn p3_make_escaping(prefix : String, k : Int) -> () -> String {
+  let b = P3Box::{ v: k, tag: prefix + "#" + k.to_string() }
+  fn() -> String {
+    b.v = b.v + 1
+    b.tag + "/" + b.v.to_string() + "/" + prefix
+  }
+}
+
+fn p3_make_ho(base : Int) -> (Int) -> (Int) -> Int {
+  fn(a : Int) -> (Int) -> Int {
+    let s = base + a
+    fn(c : Int) -> Int { s * 10 + c }
+  }
+}
+
+fn p3_ret_tuple_clo(s : String, k : Int) -> () -> (Int, String) {
+  fn() -> (Int, String) { (k + s.length(), s + "_t") }
+}
+
+fn p3_apply_pair(f : (Int) -> Int, g : (Int) -> Int, x : Int) -> Int {
+  f(g(x))
+}
+
+fn p3_closures_suite(n : Int) -> String {
+  let b = P3Box::{ v: 10, tag: "v" }
+  let mut sum = 0
+  let mut i = 0
+  while i < n {
+    let cur = i
+    let r1 = p3_make_box(b, cur, fn(x : P3Box) -> Int { x.v + cur * 2 + 1 })
+    let r2 = p3_with_batch(b, fn() -> Int { b.v + cur })
+    let lf = fn(z : Int) -> Int { z * 3 + cur }
+    let iife = (fn(z : Int) -> Int { z + cur * 5 })(4)
+    sum = sum + r1 + r2 + lf(2) + iife
+    i = i + 1
+  }
+  // Shadowing guard in beta-reduction + local non-escaping closure
+  let k = 100
+  let sh = fn(a : Int) -> Int {
+    let k = a * 2
+    k + 1
+  }
+  let sh_res = sh(7) + k
+  // 0-capture .rodata + top-level fn ref as closure
+  let fn_ref_res = p3_apply_pair(p3_add7, fn(z : Int) -> Int { z * 2 }, 9)
+  // Escaping RC-capturing closures stored in Array + invoked multiple times
+  let fns : Array[() -> String] = []
+  let mut j = 0
+  while j < 4 {
+    fns.push(p3_make_escaping("p" + j.to_string(), j * 10))
+    j = j + 1
+  }
+  let esc_out = (fns[0])() + ";" + (fns[0])() + ";" + (fns[3])()
+  // Higher-order closure returning closure + Tuple-returning closure
+  let ho = p3_make_ho(5)
+  let ho1 = ho(3)
+  let ho_res = ho1(2)
+  let tclo = p3_ret_tuple_clo("abc", 40)
+  let (ti, ts) = tclo()
+  // Unit + Float + Double closure ABI
+  let ub = P3Box::{ v: 2, tag: "u" }
+  let bump = fn() -> Unit { ub.v = ub.v + 9 }
+  bump()
+  let fpc = fn(a : Float, d : Double) -> Double { a.to_double() * 2.0 + d + ub.v.to_double() }
+  let fp_res = (fpc(1.5.to_float(), 0.25) * 100.0) as Int
+  sum.to_string() + "|" + sh_res.to_string() + "|" + fn_ref_res.to_string() + "|" +
+    esc_out + "|" + ho_res.to_string() + "|" + ti.to_string() + ":" + ts + "|" + fp_res.to_string()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -1047,6 +1185,8 @@ pub fn main(world : World) -> Int {
   io_println(world, "p24b_cast:" + p24b_cast_suite(8))
   io_println(world, "p24b_or:" + p24b_or_and_epi(0, "x") + ";" + p24b_or_and_epi(1, "y") + ";" + p24b_or_and_epi(2, "z") + ";" + p24b_or_and_epi(3, "w"))
   io_println(world, "p24b_u4:" + p24b_even_div_and_unroll4(0))
+  io_println(world, "p31_clo:" + p3_closures_suite(25))
+  io_println(world, "p31_fnref:" + p3_fnref_peq_suite())
   0
 }
 PION
@@ -1066,9 +1206,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 52 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 60 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=52, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=60, got '$HITS'" >&2
         exit 1
       fi
     fi
