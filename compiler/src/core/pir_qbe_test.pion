@@ -552,8 +552,10 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
     si = si + 1
   }
   scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
-  // Also test a cyclic SCC calling a small non-PIR helper (StringBuilder is still non-PIR).
-  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let sb = StringBuilder(); sb.write_string(\"a\"); sb.length() + x }\n")
+  // Also test a cyclic SCC calling a non-PIR helper (closure leaf is non-PIR);
+  // without the legacy `pir_is_small_non_pir_inline_callee` crutch, `bad_a`/`bad_b`
+  // now compile via PIR while only `non_pir_leaf` falls back.
+  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let f = fn(y : Int) -> Int { y + x }; f(1) }\n")
   scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
   let prev3 = qbe_pir_is_enabled()
@@ -564,8 +566,8 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   let _ = emit_qbe_package_with_tc_target(cr_scc.pkg, cr_scc.tc, false, "")
   let (scc_hits, scc_falls) = qbe_pir_stats()
   qbe_set_pir_enabled(prev3)
-  assert_eq(scc_hits, 21)
-  assert_eq(scc_falls, 3)
+  assert_eq(scc_hits, 23)
+  assert_eq(scc_falls, 1)
 }
 
 ///| P2-2B RC types in PIR: String, Bytes, Array/FixedArray/ImmArray (incl. flat val struct),
@@ -892,4 +894,208 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
   assert_true(!res_push.ssa.contains("$pion_alloc_uninit"), "f_flat_push must not heap-box BigV literal")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from RC PIR SSA must compile cleanly")
+}
+
+///|
+fn p2_3a_sb_ops(n : Int) -> String {
+  let sb = StringBuilder::with_capacity(16)
+  sb.write_string("h")
+  sb.write_string("i:")
+  sb.write_string(n.to_string())
+  sb.write_char(':')
+  sb.write_byte((65).to_byte())
+  sb.write_substring("abcdef", 1, 4)
+  let sb2 = StringBuilder()
+  sb2.write_string("_tail")
+  sb.write_builder(sb2)
+  let b = Bytes::new(2)
+  b[0] = (45).to_byte()
+  b[1] = (49).to_byte()
+  sb.write_bytes(b)
+  let s = sb.to_string()
+  let l0 = sb.length()
+  let tb = sb.to_bytes()
+  let tk = sb.take_bytes()
+  sb.reset()
+  s + ":" + l0.to_string() + ":" + tb.length().to_string() + ":" + tk.length().to_string() + ":" + sb.length().to_string()
+}
+
+///|
+fn p2_3a_map_ops(tag : String) -> String {
+  let ms : Map[String, Int] = Map([("a", 1), ("b", 2)])
+  ms.set("c", 3)
+  ms["a"] = 10
+  ms["a"] += 5
+  let va = ms["a"]
+  let vb = ms.get("b").unwrap_or(-1)
+  let vm = ms.get("missing").unwrap_or(-7)
+  let has_c = ms.contains("c")
+  ms.remove("b")
+  let cp = ms.copy()
+  let ks = cp.keys()
+  cp.clear()
+
+  let mi : Map[Int, String] = Map::with_capacity(8)
+  mi.set(1, tag + "_1")
+  mi[2] = tag + "_2"
+  let v1 = mi.get(1).unwrap_or("none")
+  let v2 = mi[2]
+
+  let mt : Map[(Int, Int), Int] = Map([])
+  mt.set((1, 2), 99)
+  mt[(1, 2)] += 1
+  let vt = mt.get((1, 2)).unwrap_or(0)
+
+  va.to_string() +
+  ":" +
+  vb.to_string() +
+  ":" +
+  vm.to_string() +
+  ":" +
+  has_c.to_string() +
+  ":" +
+  ms.length().to_string() +
+  ":" +
+  ks.length().to_string() +
+  ":" +
+  cp.length().to_string() +
+  ":" +
+  v1 +
+  ":" +
+  v2 +
+  ":" +
+  vt.to_string()
+}
+
+///|
+fn p2_3a_move_pair(a : String) -> (String, String) {
+  let s = a + "_x" + "_y"
+  (s, s)
+}
+
+///|
+fn p2_3a_move_arm(opt : Option[String], flag : Bool) -> String {
+  let base = match opt {
+    Some(x) => x
+    None => {
+      let mut t = "f" + "all" + "back"
+      if flag {
+        t = t + "!"
+      }
+      t
+    }
+  }
+  base
+}
+
+///|
+test "p2_3a pir stringbuilder map concat_n return_move" {
+  assert_eq(p2_3a_sb_ops(42), "hi:42:Abcd_tail-1:17:17:17:0")
+  assert_eq(p2_3a_map_ops("k"), "15:2:-7:true:2:2:0:k_1:k_2:100")
+  let (pa, pb) = p2_3a_move_pair("z")
+  assert_eq(pa, "z_x_y")
+  assert_eq(pb, "z_x_y")
+  assert_eq(p2_3a_move_arm(Some("ok"), false), "ok")
+  assert_eq(p2_3a_move_arm(None, true), "fallback!")
+
+  // Verify SSA quality: StringBuilder/Map hit PIR (0 fallbacks) on Native & Wasm32,
+  // N-way String `+` folds literals and emits `$pion_str_concat_n` (0 `$pion_str_concat`),
+  // `sb.write_string(n.to_string())` emits `$pion_strbuf_push_int`,
+  // and `return local_str` elides both `$pion_rc_inc` and `$pion_rc_dec`.
+  let src =
+    #|pub fn f_concat(a : String, b : String, c : String) -> String {
+    #|  "pre_" + "fix:" + a + ":" + "" + b + ":" + c
+    #|}
+    #|pub fn f_sb_int(n : Int) -> String {
+    #|  let sb = StringBuilder::with_capacity(32)
+    #|  sb.write_string(n.to_string())
+    #|  sb.write_string("!")
+    #|  sb.to_string()
+    #|}
+    #|pub fn f_ret_move(a : String, b : String) -> String {
+    #|  let s = a + b
+    #|  s
+    #|}
+    #|pub fn f_map_all(k : String, n : Int) -> Int {
+    #|  let m : Map[String, Int] = Map([(k, n)])
+    #|  let v = m.get(k).unwrap_or(0)
+    #|  let mi : Map[Int, Int] = Map::with_capacity(4)
+    #|  mi[n] = v + 1
+    #|  mi[n] + m.keys().length()
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_p23a", ["pir_p23a.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits_nat, falls_nat) = qbe_pir_stats()
+  qbe_pir_reset_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let (hits_wasm, falls_wasm) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits_nat, 4)
+  assert_eq(falls_nat, 0)
+  assert_eq(hits_wasm, 4)
+  assert_eq(falls_wasm, 0)
+  assert_true(res_nat.ssa.contains("call $pion_str_concat_n(l 6,"), "N-way string + must fold pre_+fix: and strip empty literal into 6 parts")
+  assert_true(res_nat.ssa.contains("$pion_strbuf_push_int("), "sb.write_string(n.to_string()) must use push_int")
+  // Standalone N-way string `+` check: zero binary `$pion_str_concat(` calls.
+  let src_cat =
+    #|pub fn f_concat(a : String, b : String, c : String) -> String {
+    #|  "pre_" + "fix:" + a + ":" + "" + b + ":" + c
+    #|}
+  let prev_c = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_cat = check_source_files_full("pir_p23a_cat", ["pir_p23a_cat.pion"], [src_cat])
+  assert_true(cr_cat.diagnostics.length() == 0, check_result_to_json(cr_cat.diagnostics))
+  let res_cat = emit_qbe_package_with_tc_target(cr_cat.pkg, cr_cat.tc, true, "")
+  qbe_set_pir_enabled(prev_c)
+  assert_true(res_cat.ssa.contains("call $pion_str_concat_n(l 6,"), "standalone f_concat must emit 6-part concat_n")
+  assert_true(!res_cat.ssa.contains("$pion_str_concat("), "standalone f_concat must not emit binary $pion_str_concat")
+  // Standalone return-move check: `f_ret_move` must emit 0 `$pion_rc_inc` and 0 `$pion_rc_dec`.
+  let src_mv =
+    #|pub fn f_ret_move(a : String, b : String) -> String {
+    #|  let s = a + b
+    #|  s
+    #|}
+  let prev_m = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_mv = check_source_files_full("pir_p23a_mv", ["pir_p23a_mv.pion"], [src_mv])
+  assert_true(cr_mv.diagnostics.length() == 0, check_result_to_json(cr_mv.diagnostics))
+  let res_mv = emit_qbe_package_with_tc_target(cr_mv.pkg, cr_mv.tc, true, "")
+  qbe_set_pir_enabled(prev_m)
+  assert_true(!res_mv.ssa.contains("$pion_rc_inc"), "f_ret_move must elide rc_inc on moved local return")
+  assert_true(!res_mv.ssa.contains("$pion_rc_dec"), "f_ret_move must elide rc_dec on moved local return")
+  // Verify multi-statement flat-struct scalarization (zero `$pion_alloc_uninit` even across array mutation)
+  // and single-use borrowed nested array indexing (`heap[h][idx]` / `heap[h][idx] = v`, zero RC).
+  let src_scalar =
+    #|val struct Fm { a : Int; b : Int; c : Int }
+    #|pub fn f_multi_flat(fs : Array[Fm], i : Int) -> Int {
+    #|  let fm = fs[i]
+    #|  fs.push(Fm::{ a: 99, b: 99, c: 99 })
+    #|  let mut acc = fm.a
+    #|  let mut k = 0
+    #|  while k < fm.b {
+    #|    acc = acc + fm.c
+    #|    k = k + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn f_nested_arr(heap : Array[Array[Int]], h : Int, idx : Int, v : Int) -> Int {
+    #|  let old = heap[h][idx]
+    #|  heap[h][idx] = v
+    #|  old + heap[h][idx]
+    #|}
+  let prev_s = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_s = check_source_files_full("pir_p23a_sc", ["pir_p23a_sc.pion"], [src_scalar])
+  assert_true(cr_s.diagnostics.length() == 0, check_result_to_json(cr_s.diagnostics))
+  let res_s = emit_qbe_package_with_tc_target(cr_s.pkg, cr_s.tc, true, "")
+  qbe_set_pir_enabled(prev_s)
+  assert_true(!res_s.ssa.contains("$pion_alloc_uninit"), "f_multi_flat must scalarize flat struct with zero heap box")
+  assert_true(!res_s.ssa.contains("$pion_rc_inc"), "f_nested_arr must borrow heap[h] with zero rc_inc")
+  assert_true(!res_s.ssa.contains("$pion_rc_dec"), "f_nested_arr must borrow heap[h] with zero rc_dec")
+  let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
+  assert_true(wasm_bin.length() > 8, "Wasm32 binary from P2-3A PIR SSA must compile cleanly")
 }

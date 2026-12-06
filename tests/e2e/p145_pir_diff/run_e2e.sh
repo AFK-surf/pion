@@ -632,6 +632,107 @@ fn rc_for_in_reassign(seed : String) -> String {
   acc1 + "," + xs[0] + "," + acc2 + "," + ys.length().to_string()
 }
 
+fn p23a_sb_and_concat(tag : String, n : Int) -> String {
+  let sb = StringBuilder::with_capacity(16)
+  sb.write_string("a")
+  sb.write_string(tag)
+  sb.write_string(n.to_string())
+  sb.write_char('!')
+  sb.write_byte((43).to_byte())
+  sb.write_substring("xyz123", 1, 4)
+  let sb2 = StringBuilder()
+  sb2.write_string("_end")
+  sb.write_builder(sb2)
+  let bs = Bytes::new(2)
+  bs[0] = (91).to_byte()
+  bs[1] = (93).to_byte()
+  sb.write_bytes(bs)
+  let s = sb.to_string()
+  let l0 = sb.length()
+  let b1 = sb.to_bytes()
+  let b2 = sb.take_bytes()
+  sb.reset()
+  "pre_" + "fix:" + s + ":" + "" + l0.to_string() + ":" + b1.length().to_string() + ":" + b2.length().to_string() + ":" + sb.length().to_string()
+}
+
+fn p23a_map_all(prefix : String) -> String {
+  let ms : Map[String, Int] = Map([("x", 1), ("y", 2)])
+  ms.set("z", 3)
+  ms["x"] = 10
+  ms["x"] += 4
+  let got_y = ms.get("y").unwrap_or(-1)
+  let got_none = ms.get("nope").unwrap_or(-9)
+  let has_z = ms.contains("z")
+  ms.remove("y")
+  let cp = ms.copy()
+  let klen = cp.keys().length()
+  cp.clear()
+
+  let mi : Map[Int, String] = Map::with_capacity(8)
+  mi[1] = prefix + "1"
+  mi.set(2, prefix + "2")
+  let m1 = mi.get(1).unwrap_or("?")
+  let m2 = mi[2]
+
+  let mt : Map[(Int, Int), Int] = Map([])
+  mt.set((2, 3), 40)
+  mt[(2, 3)] += 2
+  let mv = mt.get((2, 3)).unwrap_or(0)
+
+  ms["x"].to_string() + ":" + got_y.to_string() + ":" + got_none.to_string() + ":" + has_z.to_string() + ":" + ms.length().to_string() + ":" + klen.to_string() + ":" + cp.length().to_string() + ":" + m1 + ":" + m2 + ":" + mv.to_string()
+}
+
+fn p23a_move_pair(s : String) -> (String, String) {
+  let t = s + "_" + "dup"
+  (t, t)
+}
+
+fn p23a_move_mut(flag : Bool, s : String) -> String {
+  let mut out = s + "_a"
+  if flag {
+    out = out + "_b"
+  }
+  out
+}
+
+fn p23a_move_driver(s : String) -> String {
+  let (a, b) = p23a_move_pair(s)
+  let c = p23a_move_mut(true, s)
+  let d = match Some(s + "_opt") {
+    Some(v) => v
+    None => "none"
+  }
+  a + "|" + b + "|" + c + "|" + d
+}
+
+fn p23a_flat_shadow(flag : Bool) -> Int64 {
+  let xs : Array[BigVal2B] = [
+    BigVal2B::{ a: 10L, b: 20L, tag: 1 },
+    BigVal2B::{ a: 30L, b: 40L, tag: 2 },
+  ]
+  // Sibling if/else binding same local `r` (must clear flat_field_vals on block exit).
+  let s1 = if flag {
+    let r = xs[0]
+    xs.push(BigVal2B::{ a: 50L, b: 60L, tag: 3 })
+    r.a + r.b + r.tag.to_int64()
+  } else {
+    let r = BigVal2B::{ a: 7L, b: 8L, tag: 9 }
+    r.a + r.b + r.tag.to_int64()
+  }
+  // Inner-block shadowing of `r` (must not hijack shadowed `r.a`).
+  let r = xs[1]
+  let base = r.a
+  let inner = if flag {
+    let r = BigVal2B::{ a: 100L, b: 200L, tag: 5 }
+    r.a + r.b
+  } else {
+    r.b
+  }
+  let grid : Array[Array[Int]] = [[1, 2], [3, 4]]
+  grid[1][0] = grid[0][1] + 10
+  s1 + base + inner + grid[1][0].to_int64()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -686,6 +787,10 @@ pub fn main(world : World) -> Int {
   io_println(world, "rc_loop:" + rc_partial_match_loop(12).to_string())
   io_println(world, "rc_arr:" + rc_arr_containers("p"))
   io_println(world, "rc_forin:" + rc_for_in_reassign("p"))
+  io_println(world, "p23a_sb:" + p23a_sb_and_concat("p", 7))
+  io_println(world, "p23a_map:" + p23a_map_all("k"))
+  io_println(world, "p23a_move:" + p23a_move_driver("m"))
+  io_println(world, "p23a_fsh:" + p23a_flat_shadow(true).to_string() + "," + p23a_flat_shadow(false).to_string())
   0
 }
 PION
@@ -705,9 +810,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 41 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 47 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=41, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=47, got '$HITS'" >&2
         exit 1
       fi
     fi

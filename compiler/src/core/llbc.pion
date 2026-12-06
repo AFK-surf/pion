@@ -311,10 +311,6 @@ struct LG {
   pir_mode : Bool
   pir_release : Bool
   pir_fn_cache : Map[String, Option[LFnDef]]
-  pir_small_non_pir_cache : Map[String, Bool]
-  mut pir_small_non_pir_visited : Map[String, Bool]
-  mut pir_small_non_pir_depth : Int
-  mut pir_small_non_pir_capped : Bool
   pir_inline_cand_cache : Map[String, Option[PirInlineCand]]
 }
 
@@ -330,10 +326,6 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     pir_mode: false,
     pir_release: false,
     pir_fn_cache: Map([]),
-    pir_small_non_pir_cache: Map([]),
-    pir_small_non_pir_visited: Map([]),
-    pir_small_non_pir_depth: 0,
-    pir_small_non_pir_capped: false,
     pir_inline_cand_cache: Map([]),
   }
   let mut i = 0
@@ -677,7 +669,7 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
   match v {
     LArrayLit(es, vt) if es.length() == 0 && ty_has_unresolved(vt) =>
       LArrayLit(es, want)
-    LPure(f, args, vt) if f == "Pion.Map.new" && args.length() == 0 && ty_has_unresolved(vt) =>
+    LPure(f, args, vt) if (f == "Pion.Map.new" || f == "Pion.Map.with_capacity") && ty_has_unresolved(vt) =>
       LPure(f, args, want)
     LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
       LCtor(ek, c, args, want)
@@ -1365,7 +1357,11 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       let iv = lb_expr(b, idx)
       let ty = lb_expr_ty(b, e)
       let n = lb_temp(b, ty)
-      lb_emit(b, LSCall(n, ty, CBuiltin(l_container_ns(l_expr_ty(ov2)) + ".get"), [AVal(ov2), AVal(iv)], [], false, sp))
+      let get_fn = match l_expr_ty(ov2) {
+        TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
+        ot => l_container_ns(ot) + ".get"
+      }
+      lb_emit(b, LSCall(n, ty, CBuiltin(get_fn), [AVal(ov2), AVal(iv)], [], false, sp))
       LVar(n, ty)
     }
     EArrayLit(es, _) => {
@@ -1852,7 +1848,11 @@ fn lb_place_read(b : LB, pl : LPlace) -> LExpr {
     } else {
       let c = cur
       let n = lb_temp(b, p.ty)
-      lb_emit(b, LSCall(n, p.ty, CBuiltin(l_container_ns(p.base_ty) + ".get"), [AVal(c), AVal(p.index)], [], false, EMPTY_SPAN))
+      let get_fn = match p.base_ty {
+        TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
+        bt => l_container_ns(bt) + ".get"
+      }
+      lb_emit(b, LSCall(n, p.ty, CBuiltin(get_fn), [AVal(c), AVal(p.index)], [], false, EMPTY_SPAN))
       cur = LVar(n, p.ty)
     }
     i = i + 1
@@ -1896,12 +1896,20 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
     let ip = pl.projs[last_idx]
     let cont = l_sub_place(pl, last_idx)
     let cval = lb_place_read(b, cont)
+    let set_fn = match ip.base_ty {
+      TMap(_, _) => "Pion.Map.set"
+      bt => l_container_ns(bt) + ".set"
+    }
+    let get_fn = match ip.base_ty {
+      TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
+      bt => l_container_ns(bt) + ".get"
+    }
     if last_idx + 1 == pl.projs.length() {
-      lb_emit(b, LSCall("", TUnit, CBuiltin(l_container_ns(ip.base_ty) + ".set"), [AVal(cval), AVal(ip.index), AVal(v)], [], false, EMPTY_SPAN))
+      lb_emit(b, LSCall("", TUnit, CBuiltin(set_fn), [AVal(cval), AVal(ip.index), AVal(v)], [], false, EMPTY_SPAN))
       return
     }
     let cur = lb_temp(b, ip.ty)
-    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(l_container_ns(ip.base_ty) + ".get"), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
+    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(get_fn), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
     let names : Array[String] = []
     let tys : Array[Ty] = []
     i = last_idx + 1
@@ -2761,40 +2769,81 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           let mut acc : LExpr = LPure("Pion.Map.new", [], ty)
           if raw_args.length() == 1 {
             match raw_args[0] {
-              EArrayLit(elems, _) => {
-                let mut ei = 0
-                while ei < elems.length() {
-                  let mut later_w = false
-                  let mut ej = ei + 1
-                  while ej < elems.length() {
-                    if l_expr_writes(b.tc, elems[ej]) {
-                      later_w = true
-                      break
-                    }
-                    ej = ej + 1
-                  }
-                  match elems[ei] {
-                    ETuple(ps, _) if ps.length() == 2 => {
-                      let kv0 = lb_expr(b, ps[0])
-                      let kv = if l_expr_writes(b.tc, ps[1]) || later_w {
-                        lb_snapshot(b, kv0)
-                      } else {
-                        kv0
+              EArrayLit(elems, _) =>
+                if b.g.pir_mode && elems.length() > 0 {
+                  let mvar = lb_fresh(b, "__map")
+                  b.var_tys.set(mvar, ty)
+                  lb_emit(b, LSLet(mvar, ty, acc))
+                  let mut ei = 0
+                  while ei < elems.length() {
+                    match elems[ei] {
+                      ETuple(ps, _) if ps.length() == 2 => {
+                        let kv0 = lb_expr(b, ps[0])
+                        let kv = if l_expr_writes(b.tc, ps[1]) {
+                          lb_snapshot(b, kv0)
+                        } else {
+                          kv0
+                        }
+                        let vv = lb_expr(b, ps[1])
+                        lb_emit(
+                          b,
+                          LSCall("", TUnit, CBuiltin("Pion.Map.set"), [AVal(LVar(mvar, ty)), AVal(kv), AVal(vv)], [], false, sp),
+                        )
                       }
-                      let vv0 = lb_expr(b, ps[1])
-                      let vv = if later_w { lb_snapshot(b, vv0) } else { vv0 }
-                      acc = LPure("Pion.Map.set", [acc, kv, vv], ty)
+                      elem => {
+                        let pv = lb_atom(b, lb_expr(b, elem))
+                        let pt = l_expr_ty(pv)
+                        lb_emit(
+                          b,
+                          LSCall(
+                            "",
+                            TUnit,
+                            CBuiltin("Pion.Map.set"),
+                            [AVal(LVar(mvar, ty)), AVal(LTupleGet(pv, 0, pt)), AVal(LTupleGet(pv, 1, pt))],
+                            [],
+                            false,
+                            sp,
+                          ),
+                        )
+                      }
                     }
-                    elem => {
-                      let pv0 = lb_atom(b, lb_expr(b, elem))
-                      let pv = if later_w { lb_snapshot(b, pv0) } else { pv0 }
-                      let pt = l_expr_ty(pv)
-                      acc = LPure("Pion.Map.set", [acc, LTupleGet(pv, 0, pt), LTupleGet(pv, 1, pt)], ty)
-                    }
+                    ei = ei + 1
                   }
-                  ei = ei + 1
+                  return LVar(mvar, ty)
+                } else {
+                  let mut ei = 0
+                  while ei < elems.length() {
+                    let mut later_w = false
+                    let mut ej = ei + 1
+                    while ej < elems.length() {
+                      if l_expr_writes(b.tc, elems[ej]) {
+                        later_w = true
+                        break
+                      }
+                      ej = ej + 1
+                    }
+                    match elems[ei] {
+                      ETuple(ps, _) if ps.length() == 2 => {
+                        let kv0 = lb_expr(b, ps[0])
+                        let kv = if l_expr_writes(b.tc, ps[1]) || later_w {
+                          lb_snapshot(b, kv0)
+                        } else {
+                          kv0
+                        }
+                        let vv0 = lb_expr(b, ps[1])
+                        let vv = if later_w { lb_snapshot(b, vv0) } else { vv0 }
+                        acc = LPure("Pion.Map.set", [acc, kv, vv], ty)
+                      }
+                      elem => {
+                        let pv0 = lb_atom(b, lb_expr(b, elem))
+                        let pv = if later_w { lb_snapshot(b, pv0) } else { pv0 }
+                        let pt = l_expr_ty(pv)
+                        acc = LPure("Pion.Map.set", [acc, LTupleGet(pv, 0, pt), LTupleGet(pv, 1, pt)], ty)
+                      }
+                    }
+                    ei = ei + 1
+                  }
                 }
-              }
               pairs_expr => {
                 let av = lb_atom(b, lb_expr(b, pairs_expr))
                 let at = l_expr_ty(av)
@@ -2809,12 +2858,25 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                 let nn = lb_temp(b, TInt)
                 lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false, EMPTY_SPAN))
                 let pv = lb_temp(b, et)
-                let step_stmts : Array[LStmt] = [
-                  LSCall(pv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN),
+                let set_stmt = if b.g.pir_mode {
+                  LSCall(
+                    "",
+                    TUnit,
+                    CBuiltin("Pion.Map.set"),
+                    [AVal(LVar(mvar, ty)), AVal(LTupleGet(LVar(pv, et), 0, et)), AVal(LTupleGet(LVar(pv, et), 1, et))],
+                    [],
+                    false,
+                    sp,
+                  )
+                } else {
                   LSAssign(
                     mvar,
                     LPure("Pion.Map.set", [LVar(mvar, ty), LTupleGet(LVar(pv, et), 0, et), LTupleGet(LVar(pv, et), 1, et)], ty),
-                  ),
+                  )
+                }
+                let step_stmts : Array[LStmt] = [
+                  LSCall(pv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN),
+                  set_stmt,
                   LSAssign(ii, LBin("+", LVar(ii, TInt), l_int_lit(1, TInt), TInt)),
                 ]
                 let lbody = LBlock::{
@@ -2976,8 +3038,14 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   if q == "ImmArray" && m == "new" {
     return LPure("Pion.ImmArray.new", [], ty)
   }
+  if b.g.pir_mode && q == "StringBuilder" && m == "with_capacity" && vs.length() == 1 {
+    return LPure("Pion.StringBuilder.with_capacity", vs, TStringBuilder)
+  }
   if q == "StringBuilder" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.StringBuilder.new", [], TStringBuilder)
+  }
+  if b.g.pir_mode && q == "Map" && m == "with_capacity" && vs.length() == 1 {
+    return LPure("Pion.Map.with_capacity", vs, ty)
   }
   if q == "Map" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.Map.new", [], ty)
@@ -3010,6 +3078,7 @@ fn l_elem_ty(t : Ty) -> Ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
     TBytes | TBytesView => TByte
     TString | TStrView => TInt
+    TMap(_, v) => v
     _ => TError
   }
 }
@@ -3167,6 +3236,50 @@ fn lb_builtin_method(
       }
     }
     TStringBuilder => {
+      if b.g.pir_mode {
+        if m == "write_string" ||
+          m == "write_substring" ||
+          m == "write_char" ||
+          m == "write_byte" ||
+          m == "write_bytes" ||
+          m == "write_builder" ||
+          m == "clear" ||
+          m == "reset" {
+          let ov = lb_expr(b, obj)
+          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let vs = lb_exprs(b, raw_args)
+          let args : Array[LArg] = [AVal(ov2)]
+          let mut i = 0
+          while i < vs.length() {
+            args.push(AVal(vs[i]))
+            i = i + 1
+          }
+          let fn_name = if m == "reset" {
+            "Pion.StringBuilder.clear"
+          } else {
+            "Pion.StringBuilder." + m
+          }
+          lb_emit(b, LSCall("", TUnit, CBuiltin(fn_name), args, [], false, sp))
+          return l_unit()
+        }
+        let ov = lb_expr(b, obj)
+        if m == "length" {
+          let n = lb_temp(b, TInt)
+          lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.StringBuilder.length"), [AVal(ov)], [], false, sp))
+          return LVar(n, TInt)
+        }
+        if m == "to_string" {
+          return LPure("Pion.StringBuilder.to_string", [ov], TString)
+        }
+        if m == "to_bytes" {
+          return LPure("Pion.StringBuilder.to_bytes", [ov], TBytes)
+        }
+        if m == "take_bytes" {
+          let n = lb_temp(b, TBytes)
+          lb_emit(b, LSCall(n, TBytes, CBuiltin("Pion.StringBuilder.take_bytes"), [AVal(ov)], [], false, sp))
+          return LVar(n, TBytes)
+        }
+      }
       let mutating = l_is_sb_lowerable_mutating(m)
       if mutating {
         let pl = match lb_place(b, obj) {
@@ -3206,6 +3319,19 @@ fn lb_builtin_method(
     TMap(_, _) => {
       let mutating = l_is_map_mutating(m)
       if mutating {
+        if b.g.pir_mode {
+          let ov = lb_expr(b, obj)
+          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let vs = lb_exprs(b, raw_args)
+          let args : Array[LArg] = [AVal(ov2)]
+          let mut i = 0
+          while i < vs.length() {
+            args.push(AVal(vs[i]))
+            i = i + 1
+          }
+          lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Map." + m), args, [], false, sp))
+          return l_unit()
+        }
         let pl = match lb_place(b, obj) {
           Some(p) => p
           None => {
@@ -3239,8 +3365,8 @@ fn lb_builtin_method(
         lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.Map.length"), [AVal(ov2)], [], false, sp))
         return LVar(n, TInt)
       }
-      if m == "get" || m == "contains" || m == "copy" {
-        return LPure("Pion.Map." + m, all, ty)
+      if m == "get" || m == "contains" || m == "copy" || (b.g.pir_mode && m == "keys") {
+        return LPure("Pion.Map." + m, all, res_ty)
       }
     }
     TDouble => {
@@ -5317,10 +5443,6 @@ fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
     pir_mode: true,
     pir_release: pir_release,
     pir_fn_cache: Map([]),
-    pir_small_non_pir_cache: Map([]),
-    pir_small_non_pir_visited: Map([]),
-    pir_small_non_pir_depth: 0,
-    pir_small_non_pir_capped: false,
     pir_inline_cand_cache: Map([]),
   }
 }
