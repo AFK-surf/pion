@@ -6113,6 +6113,7 @@ fn pir_try_emit_sret_tuple_let_fused(
   stmts : Array[LStmt],
   next_idx : Int,
   tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
 ) -> Bool {
   let g = pe.g
   let (tmp, etys, key, targs, dicts, args, mut_outs) = match s0 {
@@ -6133,7 +6134,7 @@ fn pir_try_emit_sret_tuple_let_fused(
       }
     _ => return false
   }
-  if pir_block_mentions_from(stmts, next_idx, tail, tmp) {
+  if pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) {
     return false
   }
   let spec = match pir_resolve_citem(g, pe.lg, key, targs, dicts) {
@@ -6626,6 +6627,7 @@ fn pir_try_emit_tuple_pair_fused(
   stmts : Array[LStmt],
   next_idx : Int,
   tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
 ) -> Bool {
   let g = pe.g
   // Pattern 1: `LSLet(tmp, TTuple(es), LTuple(elems, _))` + `LSMatch(LVar(tmp, _), ...)`
@@ -6636,7 +6638,7 @@ fn pir_try_emit_tuple_pair_fused(
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
       pir_arms_all_tuple_or_wild(arms, elems.length()) &&
-      !pir_block_mentions_from(stmts, next_idx, tail, tmp) => {
+      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
       pir_emit_tuple_match_elems(pe, elems, es, arms, dest, ty)
       return true
     }
@@ -6651,7 +6653,7 @@ fn pir_try_emit_tuple_pair_fused(
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
-      !pir_block_mentions_from(stmts, next_idx, tail, tmp) => {
+      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
       let vals : Array[String] = []
       let mut k = 0
       while k < elems.length() {
@@ -6677,7 +6679,7 @@ fn pir_try_emit_tuple_pair_fused(
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
-      !pir_block_mentions_from(stmts, next_idx, tail, tmp) => {
+      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
       let elem_slots : Array[String] = []
       let mut k = 0
       while k < es.length() {
@@ -6824,6 +6826,7 @@ fn pir_emit_stmts_seq(
   } else {
     stmts.length()
   }
+  let mention_cache : Array[Map[String, Int]] = []
   let mut i = 0
   while i < limit {
     if g.block_term {
@@ -6832,9 +6835,9 @@ fn pir_emit_stmts_seq(
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
     if i + 1 < limit {
-      if pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) ||
-        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) ||
-        pir_try_emit_let_tuple_forward_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) {
+      if pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) ||
+        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) ||
+        pir_try_emit_let_tuple_forward_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
         i = i + 2
         continue
       }
@@ -6856,7 +6859,7 @@ fn pir_emit_stmts_seq(
                       pir_expr_only_field_reads(ce, tmp)
                     _ => false
                   }) &&
-                  !pir_block_mentions_from(stmts, i + 2, tail, tmp)
+                  !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache)
                 if next_ok {
                   let e0 = match args[0] {
                     AVal(x) | AMut(x) => x
@@ -7018,7 +7021,7 @@ fn pir_emit_stmts_seq(
                   if !next_is_flat_get &&
                     i + 1 < limit &&
                     pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 1]) &&
-                    !pir_block_mentions_from(stmts, i + 2, tail, tmp) {
+                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache) {
                     pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
                     pir_emit_stmt(pe, stmts[i + 1])
                     pe.ephemeral_borrows.remove(tmp)
@@ -7059,8 +7062,8 @@ fn pir_emit_stmts_seq(
                         let pair_next = i + 2 < limit &&
                           pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 2]) &&
                           pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp2, flat_ty2, stmts[i + 2]) &&
-                          !pir_block_mentions_from(stmts, i + 3, tail, tmp) &&
-                          !pir_block_mentions_from(stmts, i + 3, tail, tmp2)
+                          !pir_block_mentions_from_cached(stmts, i + 3, tail, tmp, mention_cache) &&
+                          !pir_block_mentions_from_cached(stmts, i + 3, tail, tmp2, mention_cache)
                         let pair_tail = !pair_next &&
                           i + 2 == stmts.length() &&
                           (match tail {
@@ -7106,7 +7109,7 @@ fn pir_emit_stmts_seq(
         (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
-          !pir_block_mentions_from(stmts, i + 2, tail, aname) &&
+          !pir_block_mentions_from_cached(stmts, i + 2, tail, aname, mention_cache) &&
           !pir_block_mentions_from(tb.stmts, 0, tb.tail, aname) =>
           if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ity, aname, src) {
             i = i + 2
