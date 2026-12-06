@@ -2431,4 +2431,89 @@ for PIR in 0 1; do
   fi
 done
 
+# P5-2A R2 regression parity (PIR=0 vs PIR=1):
+#   1. Dynamic debug_assert left-to-right eval order (cond snapshot before msg mutates heap)
+#   2. Implicit World inside closure that captured World
+#   3. Nonlocal call resolution when a local binding (TParam or Int) shadows a package fn
+cat > "$TMP_DIR/p52a_r2_parity.pion" <<'PION'
+struct Flag { mut ok : Bool }
+fn mut_msg(f : Flag) -> String {
+  f.ok = false
+  "changed"
+}
+fn check_da(f : Flag) -> Int {
+  debug_assert(f.ok, mut_msg(f))
+  if f.ok { 1 } else { 0 }
+}
+fn count_world(w : World) -> () -> Int {
+  fn() -> Int {
+    let a = world_argc(w)
+    let b = world_argc()
+    a * 10 + b
+  }
+}
+fn READ() -> Int { 42 }
+fn bad() -> Int { 99 }
+trait Tag { fn tag(self) -> Int }
+impl Tag for Int { fn tag(self) -> Int { self } }
+fn r14_let[U : Tag, T](u : U, x : T) -> Int {
+  let _ = u.tag()
+  let READ : T = x
+  let _ = READ
+  READ()
+}
+fn r16[F](x : F) -> Int {
+  let READ = x
+  let _ = READ
+  READ()
+}
+fn r17[F](x : F, y : Int = { let READ = x; let _ = READ; READ() }) -> Int {
+  let _ = x
+  y
+}
+fn r18() -> Int {
+  let READ = 0
+  let _ = READ
+  READ()
+}
+fn r19() -> Int {
+  let c = fn(READ : Int) -> Int { let _ = READ; READ() }
+  c(0)
+}
+pub fn main(w : World) -> Int {
+  let da = check_da(Flag::{ ok: true })
+  let f = count_world(w)
+  let wc = f()
+  let ns = r14_let(1, bad).to_string() + ":" +
+    r16(bad).to_string() + ":" +
+    r17(bad).to_string() + ":" +
+    r18().to_string() + ":" +
+    r19().to_string()
+  io_println(w, da.to_string() + "|" + wc.to_string() + "|" + ns)
+  0
+}
+PION
+
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    RBIN="$TMP_DIR/p52a_r2_${PIR}_${MODE}"
+    PION_CACHE_DIR="$TMP_DIR/cas_p52a_r2_${PIR}_${MODE}" PION_PIR="$PIR" \
+      "$PIONC" build $FLAG -o "$RBIN" "$TMP_DIR/p52a_r2_parity.pion"
+    "$RBIN" a b > "$TMP_DIR/p52a_r2_${PIR}_${MODE}.out"
+  done
+  if ! cmp -s "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out"; then
+    echo "FAIL: p52a_r2_parity $MODE PIR=0 vs PIR=1 mismatch:" >&2
+    diff -u "$TMP_DIR/p52a_r2_0_${MODE}.out" "$TMP_DIR/p52a_r2_1_${MODE}.out" >&2 || true
+    exit 1
+  fi
+  WANT_R2="$(if [ "$MODE" = "dev" ]; then echo "0|33|42:42:42:42:42"; else echo "1|33|42:42:42:42:42"; fi)"
+  GOT_R2="$(cat "$TMP_DIR/p52a_r2_1_${MODE}.out")"
+  if [ "$GOT_R2" != "$WANT_R2" ]; then
+    echo "FAIL: p52a_r2_parity $MODE got '$GOT_R2', want '$WANT_R2'" >&2
+    exit 1
+  fi
+done
+
 echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops PIR=0/1 parity)"

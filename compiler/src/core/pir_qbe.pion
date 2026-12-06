@@ -3825,6 +3825,53 @@ fn pir_emit_enum_ctor_moving(
     g.immortal_regs.set(obj, true)
     return qval(obj, ty)
   }
+  if args.length() == 1 && vi.field_tys.length() == 1 {
+    match vi.field_tys[0] {
+      TBool =>
+        match args[0] {
+          LLit("bool", bstr, _) => {
+            let sym = qbe_register_enum_bool_const(
+              g,
+              resolved_enum,
+              vname,
+              tag,
+              if bstr == "true" { 1 } else { 0 },
+              layout.is_niche,
+            )
+            let obj = qbe_tmp(g)
+            qbe_emit4(g, obj, " =l add ", sym, ", 24")
+            g.immortal_regs.set(obj, true)
+            return qval(obj, ty)
+          }
+          _ => {
+            let bv = pir_emit_expr_moving(pe, args[0], min_depth, moved)
+            let sym_t = qbe_register_enum_bool_const(g, resolved_enum, vname, tag, 1, layout.is_niche)
+            let sym_f = qbe_register_enum_bool_const(g, resolved_enum, vname, tag, 0, layout.is_niche)
+            let res_slot = qbe_alloc_slot(g)
+            let l_t = qbe_lbl(g, "eb_t")
+            let l_f = qbe_lbl(g, "eb_f")
+            let l_e = qbe_lbl(g, "eb_e")
+            qbe_emit_jnz_l(g, qbe_coerce_val(g, bv, TBool), l_t, l_f)
+            qbe_emit_lbl(g, l_t)
+            let ot = qbe_tmp(g)
+            qbe_emit4(g, ot, " =l add ", sym_t, ", 24")
+            qbe_emit4(g, "storel ", ot, ", ", res_slot)
+            qbe_emit_term2(g, "jmp ", l_e)
+            qbe_emit_lbl(g, l_f)
+            let of = qbe_tmp(g)
+            qbe_emit4(g, of, " =l add ", sym_f, ", 24")
+            qbe_emit4(g, "storel ", of, ", ", res_slot)
+            qbe_emit_term2(g, "jmp ", l_e)
+            qbe_emit_lbl(g, l_e)
+            let obj = qbe_tmp(g)
+            qbe_emit3(g, obj, " =l loadl ", res_slot)
+            g.immortal_regs.set(obj, true)
+            return qval(obj, ty)
+          }
+        }
+      _ => ()
+    }
+  }
   let vals : Array[String] = []
   let obj_slots : Array[Int] = []
   let mut i = 0
@@ -5516,6 +5563,21 @@ fn pir_emit_fallible_builtin(
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
     let vw = pir_emit_storeb_rhs(pe, e2, temps)
+    let cap_p = qbe_tmp(g)
+    let cap_v = qbe_tmp(g)
+    let is_ro = qbe_tmp(g)
+    let l_ro = qbe_lbl(g, "bytes_ro")
+    let l_rw = qbe_lbl(g, "bytes_rw")
+    qbe_emit4(g, cap_p, " =l add ", bv.reg, ", 8")
+    qbe_emit3(g, cap_v, " =l loadl ", cap_p)
+    qbe_emit4(g, is_ro, " =w csltl ", cap_v, ", 0")
+    qbe_emit_term_jnz(g, is_ro, l_ro, l_rw)
+    qbe_emit_lbl(g, l_ro)
+    let ro_mid = qbe_intern_cstring(g, "cannot mutate read-only mmap Bytes")
+    let ro_fid = qbe_intern_cstring(g, "bytes")
+    qbe_emit5(g, "call $pion_panic(l $pion_cstr_", ro_mid.to_string(), ", l $pion_cstr_", ro_fid.to_string(), ", w 0)")
+    qbe_emit_term(g, "hlt")
+    qbe_emit_lbl(g, l_rw)
     let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", dp, ", ", il)
@@ -7023,6 +7085,16 @@ fn pir_emit_stmts_seq(
     // is a `mut` local so `pe.var_aliases` didn't alias `aname -> src`).
     if i + 1 < limit {
       match (stmts[i], stmts[i + 1]) {
+        (LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, sp), LSReturn(LVar(tn, _))) if pe.is_sret &&
+          tn == dest &&
+          dest.length() > 0 &&
+          mut_outs.length() == 0 &&
+          !pe.mut_vars.contains(dest) &&
+          !starts_with_str(key, "ext:") =>
+          if pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp) {
+            i = i + 2
+            continue
+          }
         (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&

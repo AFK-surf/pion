@@ -40,8 +40,14 @@ PY
 for MODE in release dev; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
+  # Verify legacy qbe.pion span-concat / map-scalar-entry SSA + execution,
+  # plus default PIR=1 execution parity on every program.
   for NAME in semantics order fallback owners scanner fileread; do
-    "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE/$NAME.ssa" -o "$TMP_DIR/$MODE/$NAME" "$DIR/$NAME.pion"
+    PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE/$NAME.ssa" -o "$TMP_DIR/$MODE/$NAME" "$DIR/$NAME.pion"
+  done
+  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE"
+  for NAME in semantics order fallback owners scanner fileread; do
+    "$PIONC" build $FLAG -o "$TMP_DIR/$MODE/$NAME" "$DIR/$NAME.pion"
   done
   python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE"
 done

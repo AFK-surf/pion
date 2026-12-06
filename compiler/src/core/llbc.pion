@@ -750,6 +750,28 @@ fn lb_lookup(b : LB, pion_name : String) -> Option[String] {
 }
 
 ///|
+fn lb_find_world_local(b : LB) -> Option[String] {
+  let mut i = b.scopes.length() - 1
+  while i >= b.scope_floor {
+    let ks = b.scopes[i].keys()
+    let mut ki = ks.length() - 1
+    while ki >= 0 {
+      match b.scopes[i].get(ks[ki]) {
+        Some(ln) =>
+          match lb_var_ty(b, ln) {
+            TWorld => return Some(ln)
+            _ => ()
+          }
+        None => ()
+      }
+      ki = ki - 1
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
 fn lb_var_ty(b : LB, n : String) -> Ty {
   match b.var_tys.get(n) {
     Some(t) => t
@@ -3201,13 +3223,19 @@ fn lb_collect_call_dicts(
 }
 
 ///|
-fn lb_has_user_callee(b : LB, n : String, target : String) -> Bool {
+fn lb_has_user_callee(b : LB, n : String, target : String, is_nonlocal_call : Bool) -> Bool {
   if target.length() > 0 && !drv_l_starts_with(target, "builtin::") {
     return true
   }
-  match b.var_tys.get(n) {
-    Some(TFn(_, _)) => return true
-    _ => ()
+  if !is_nonlocal_call {
+    match lb_lookup(b, n) {
+      Some(ln) =>
+        match lb_var_ty(b, ln) {
+          TFn(_, _) => return true
+          _ => ()
+        }
+      None => ()
+    }
   }
   match b.tc.consts.get(n) {
     Some(TFn(_, _)) => return true
@@ -3233,13 +3261,27 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     EPath(_, m, _) => m
     _ => ""
   }
-  let is_local = match callee {
-    EIdent(n, _) =>
-      match lb_lookup(b, n) {
-        Some(_) => true
-        None => false
-      }
-    _ => false
+  let is_nonlocal_call = (target.length() > 0 && !drv_l_starts_with(target, "closure::")) ||
+    rm_contains(b.tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL)
+  let is_local = if is_nonlocal_call {
+    false
+  } else {
+    match callee {
+      EIdent(n, _) =>
+        match lb_lookup(b, n) {
+          Some(ln) =>
+            if b.g.pir_mode {
+              match lb_var_ty(b, ln) {
+                TFn(_, _) => true
+                _ => false
+              }
+            } else {
+              true
+            }
+          None => false
+        }
+      _ => false
+    }
   }
   if !is_local && vname.length() > 0 {
     match lb_ctor_of(b, ty, vname) {
@@ -3409,7 +3451,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           }
           return acc
         }
-        let pir_user_callee = b.g.pir_mode && lb_has_user_callee(b, n, target)
+        let pir_user_callee = b.g.pir_mode && lb_has_user_callee(b, n, target, is_nonlocal_call)
         if n == "debug_assert" && !pir_user_callee {
           if b.g.pir_mode {
             if b.g.pir_release {
@@ -3418,23 +3460,24 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
             if raw_args.length() == 0 {
               return l_unit()
             }
-            let c = lb_expr(b, raw_args[0])
             if raw_args.length() >= 2 {
               match raw_args[1] {
                 EString(s, _) => {
+                  let c = lb_expr(b, raw_args[0])
                   lb_emit(b, LSAssert(c, s, sp))
                   return l_unit()
                 }
                 me => {
-                  let mv = lb_expr(b, me)
+                  let vs = lb_exprs(b, [raw_args[0], me])
                   lb_emit(
                     b,
-                    LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(c), AVal(mv)], [], false, sp),
+                    LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(vs[0]), AVal(vs[1])], [], false, sp),
                   )
                   return l_unit()
                 }
               }
             }
+            let c = lb_expr(b, raw_args[0])
             lb_emit(b, LSAssert(c, "assertion failed", sp))
             return l_unit()
           }
@@ -3548,6 +3591,22 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           if rt_bname != "" {
             let vs = lb_exprs(b, raw_args)
             let args : Array[LArg] = []
+            if drv_l_starts_with(rt_bname, "Pion.World.") {
+              let has_w = if vs.length() > 0 {
+                match l_expr_ty(vs[0]) {
+                  TWorld => true
+                  _ => false
+                }
+              } else {
+                false
+              }
+              if !has_w {
+                match lb_find_world_local(b) {
+                  Some(wln) => args.push(AVal(LVar(wln, TWorld)))
+                  None => ()
+                }
+              }
+            }
             let mut ai = 0
             while ai < vs.length() {
               args.push(AVal(vs[ai]))
@@ -5921,14 +5980,16 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         if b.g.pir_release {
           return
         }
-        let c = lb_expr(b, cond)
         match msg {
-          EString(s, _) => lb_emit(b, LSAssert(c, s, sp))
+          EString(s, _) => {
+            let c = lb_expr(b, cond)
+            lb_emit(b, LSAssert(c, s, sp))
+          }
           _ => {
-            let mv = lb_expr(b, msg)
+            let vs = lb_exprs(b, [cond, msg])
             lb_emit(
               b,
-              LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(c), AVal(mv)], [], false, sp),
+              LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(vs[0]), AVal(vs[1])], [], false, sp),
             )
           }
         }
