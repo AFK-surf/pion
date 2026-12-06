@@ -12,7 +12,9 @@ fn pir_is_runtime_op_pure(name : String, nargs : Int) -> Bool {
       (starts_with_str(name, "Pion.CFnPtr.") && name.length() > 12)
   }
   if nargs == 1 {
-    return name == "Pion.Ptr.is_null" || name == "Pion.Ptr.addr"
+    return name == "Pion.Ptr.is_null" ||
+      name == "Pion.Ptr.addr" ||
+      (starts_with_str(name, "Pion.Dyn.box:") && name.length() > 13)
   }
   false
 }
@@ -32,6 +34,12 @@ fn pir_emit_runtime_op_pure(
     let r = qbe_tmp(g)
     qbe_emit3(g, r, " =l copy $", c_sym)
     return qval(r, TPtr)
+  }
+  if starts_with_str(name, "Pion.Dyn.box:") {
+    let raw_tname = slice_str(name, 13, name.length())
+    let tname = qbe_local_unqual_target(g, raw_tname)
+    let v = pir_emit_expr_owned(pe, args[0])
+    return qbe_box_dyn(g, v, tname)
   }
   let temps : Array[(String, Ty)] = []
   let pv = pir_emit_expr_borrowed(pe, args[0], temps)
@@ -110,6 +118,15 @@ fn pir_is_runtime_op_builtin(name : String, nargs : Int) -> Bool {
   }
   if name == "Pion.Ptr.write_f64" || name == "Pion.Ptr.write_f32" {
     return nargs == 3
+  }
+  if starts_with_str(name, "Pion.Dyn.call:") {
+    return nargs >= 1
+  }
+  if name == "Pion.Bench.begin" {
+    return nargs == 1
+  }
+  if name == "Pion.Bench.end" {
+    return nargs == 2
   }
   false
 }
@@ -496,6 +513,65 @@ fn pir_emit_runtime_op_builtin(
       qbe_emit(g, r + " =d call $" + c_fn + "(d " + xd + ")")
       qval(r, TDouble)
     }
+  } else if starts_with_str(bname, "Pion.Dyn.call:") {
+    let rest = slice_str(bname, 14, bname.length())
+    let mut bar = -1
+    let mut bi = 0
+    while bi < rest.length() {
+      if rest.code_unit_at(bi) == 124 {
+        bar = bi
+        break
+      }
+      bi = bi + 1
+    }
+    let raw_tname = if bar >= 0 { slice_str(rest, 0, bar) } else { rest }
+    let mname = if bar >= 0 { slice_str(rest, bar + 1, rest.length()) } else { "" }
+    let tname = qbe_local_unqual_target(g, raw_tname)
+    let m_vals : Array[String] = []
+    let m_tys : Array[Ty] = []
+    let mut mi = 1
+    while mi < arg_vals.length() {
+      m_vals.push(arg_vals[mi])
+      m_tys.push(arg_tys[mi])
+      mi = mi + 1
+    }
+    qbe_emit_dyn_method_call_vals(g, arg_vals[0], tname, mname, m_vals, m_tys)
+  } else if bname == "Pion.Bench.begin" {
+    if g.bench_loop_mode > 0 {
+      let b_t0 = qbe_tmp(g)
+      qbe_emit(g, b_t0 + " =l call $pion_clock_monotonic_us()")
+      if g.bench_loop_mode == 2 {
+        let l_pon = qbe_lbl(g, "bp_on")
+        let l_pskip = qbe_lbl(g, "bp_ons")
+        qbe_emit_term(g, "jnz " + arg_vals[0] + ", " + l_pon + ", " + l_pskip)
+        qbe_emit_lbl(g, l_pon)
+        qbe_emit(g, "call $pion_prof_reset()")
+        qbe_emit(g, "call $pion_prof_resume()")
+        qbe_emit_term(g, "jmp " + l_pskip)
+        qbe_emit_lbl(g, l_pskip)
+      }
+      qval(b_t0, TInt64)
+    } else {
+      qval("0", TInt64)
+    }
+  } else if bname == "Pion.Bench.end" {
+    if g.bench_loop_mode > 0 {
+      if g.bench_loop_mode == 2 {
+        let l_poff = qbe_lbl(g, "bp_off")
+        let l_poffs = qbe_lbl(g, "bp_offs")
+        qbe_emit_term(g, "jnz " + arg_vals[1] + ", " + l_poff + ", " + l_poffs)
+        qbe_emit_lbl(g, l_poff)
+        qbe_emit(g, "call $pion_prof_pause()")
+        qbe_emit_term(g, "jmp " + l_poffs)
+        qbe_emit_lbl(g, l_poffs)
+      }
+      let b_t1 = qbe_tmp(g)
+      let b_dt = qbe_tmp(g)
+      qbe_emit(g, b_t1 + " =l call $pion_clock_monotonic_us()")
+      qbe_emit(g, b_dt + " =l sub " + b_t1 + ", " + arg_vals[0])
+      qbe_emit(g, "storel " + b_dt + ", $__pion_bench_elapsed_us")
+    }
+    qval("0", TUnit)
   } else {
     panic("pir internal error: unknown runtime op builtin " + bname)
   }

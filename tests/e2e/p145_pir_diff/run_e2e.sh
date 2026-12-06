@@ -3278,4 +3278,245 @@ awk '
   }
 ' "$RBCE_SSA"
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE parity)"
+# P5-3B regression: all 6 remaining emitters (DImpl, QbeMonoReq, DExternFn, DConst, DTest, DBench)
+# + full TDynTrait boxing/dispatch in PIR with 0 fallbacks across Native (dev/rel) & Wasm32.
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  DYN_BIN="$TMP_DIR/dyn_p53b_${MODE}"
+  DYN_ERR="$TMP_DIR/dyn_p53b_${MODE}.err"
+  PION_CACHE_DIR="$TMP_DIR/cas_dyn_p53b_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$DYN_BIN" "$ROOT_DIR/tests/e2e/dyn_trait.pion" 2> "$DYN_ERR"
+  DYN_HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DYN_ERR" | head -n 1)"
+  DYN_FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$DYN_ERR" | head -n 1)"
+  if [ "$DYN_HITS" != "9" ] || [ "$DYN_FALLS" != "0" ]; then
+    cat "$DYN_ERR" >&2
+    echo "FAIL: dyn_trait native $MODE expected hits=9 fallbacks=0, got hits='$DYN_HITS' fallbacks='$DYN_FALLS'" >&2
+    exit 1
+  fi
+  DYN_OUT="$("$DYN_BIN")"
+  if [ "$DYN_OUT" != "dyn_trait ok" ]; then
+    echo "FAIL: dyn_trait native $MODE got '$DYN_OUT'" >&2
+    exit 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    DYN_WASM="$TMP_DIR/dyn_p53b_${MODE}.wasm"
+    DYN_WERR="$TMP_DIR/dyn_p53b_${MODE}.wasm.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_dyn_p53bw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$DYN_WASM" "$ROOT_DIR/tests/e2e/dyn_trait.pion" 2> "$DYN_WERR"
+    DYN_WHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$DYN_WERR" | head -n 1)"
+    DYN_WFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$DYN_WERR" | head -n 1)"
+    if [ "$DYN_WHITS" != "9" ] || [ "$DYN_WFALLS" != "0" ]; then
+      cat "$DYN_WERR" >&2
+      echo "FAIL: dyn_trait wasm32 $MODE expected hits=9 fallbacks=0, got hits='$DYN_WHITS' fallbacks='$DYN_WFALLS'" >&2
+      exit 1
+    fi
+    DYN_WOUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$DYN_WASM")"
+    if [ "$DYN_WOUT" != "dyn_trait ok" ]; then
+      echo "FAIL: dyn_trait wasm32 $MODE got '$DYN_WOUT'" >&2
+      exit 1
+    fi
+  fi
+done
+
+cat > "$TMP_DIR/p53b_emitters.pion" <<'PION'
+pub trait Metric {
+  fn measure(self : Self) -> Int
+  fn combine(self : Self, other : dyn Metric) -> Int
+}
+
+struct BoxM {
+  tag : String
+  n : Int
+}
+
+impl Metric for BoxM {
+  fn measure(self : BoxM) -> Int {
+    self.n + self.tag.length()
+  }
+  fn combine(self : BoxM, other : dyn Metric) -> Int {
+    self.measure() + other.measure()
+  }
+}
+
+impl Metric for Int {
+  fn measure(self : Int) -> Int {
+    self * 2
+  }
+  fn combine(self : Int, other : dyn Metric) -> Int {
+    self.measure() + other.measure()
+  }
+}
+
+fn BoxM::measure(self : BoxM) -> Int {
+  self.n + 100
+}
+
+enum HolderM {
+  Wrap(dyn Metric)
+  Empty
+}
+
+let P53B_CONST : Array[Int] = [3, 4, 5]
+
+fn sum_two[T : Metric](a : T, b : T) -> Int {
+  a.measure() + b.measure()
+}
+
+extern "C" fn ext_add(a : Int, b : Byte, c : Int8, flag : Bool) -> Int = "pion_p53b_ext_add" {
+  let base = P53B_CONST[0] + P53B_CONST[1] + P53B_CONST[2]
+  if flag { a + b.to_int() + c.to_int() + base } else { a }
+}
+
+extern "C" fn ext_noop(flag : Bool) -> Unit = "pion_p53b_ext_noop" {
+  let _ = if flag { 1 } else { 0 }
+}
+
+fn call_metric(x : dyn Metric, y : dyn Metric) -> Int {
+  x.combine(y)
+}
+
+pub fn run_p53b() -> String {
+  let b1 = BoxM::{ tag: "ab", n: 10 }
+  let inh = b1.measure()
+  let m1 = sum_two(b1, BoxM::{ tag: "cde", n: 20 })
+  let clo = fn(d : dyn Metric) -> Int { d.measure() }
+  let mk_dyn = fn(x : Int) -> dyn Metric { x }
+  let opt_none : Option[dyn Metric] = None
+  let uo = opt_none.unwrap_or(8).measure()
+  let t : (dyn Metric, Int) = (BoxM::{ tag: "t", n: 5 }, 9)
+  let h = HolderM::Wrap(BoxM::{ tag: "hh", n: 7 })
+  let hv = match h {
+    Wrap(x) => x.measure()
+    Empty => 0
+  }
+  let res : Result[dyn Metric, String] = Ok(6)
+  let rv = match res {
+    Ok(x) => x.measure()
+    Err(_) => -1
+  }
+  let mp : Map[String, dyn Metric] = Map([("a", BoxM::{ tag: "m1", n: 5 })])
+  mp.set("k", BoxM::{ tag: "mp", n: 8 })
+  let mv1 = match mp.get("a") {
+    Some(x) => x.measure()
+    None => -1
+  }
+  let mv2 = match mp.get("k") {
+    Some(x) => x.measure()
+    None => -1
+  }
+  let pairs_dyn : Array[(String, dyn Metric)] = [("p", BoxM::{ tag: "pr", n: 6 })]
+  let mp2 : Map[String, dyn Metric] = Map(pairs_dyn)
+  let mv3 = match mp2.get("p") {
+    Some(x) => x.measure()
+    None => -1
+  }
+  let pvar : (String, dyn Metric) = ("v", BoxM::{ tag: "pv", n: 3 })
+  let mp3 : Map[String, dyn Metric] = Map([pvar])
+  let mv4 = match mp3.get("v") {
+    Some(x) => x.measure()
+    None => -1
+  }
+  let a_mk : Array[dyn Metric] = Array::make(2, BoxM::{ tag: "am", n: 3 })
+  let fa_mk : FixedArray[dyn Metric] = FixedArray::make(2, 4)
+  fa_mk[0] = BoxM::{ tag: "fl", n: 9 }
+  let ia_mk : ImmArray[dyn Metric] = ImmArray::make(2, BoxM::{ tag: "im", n: 2 })
+  let fa_fr : FixedArray[dyn Metric] = FixedArray::from_array([BoxM::{ tag: "ff", n: 1 }, 5])
+  let ia_fr : ImmArray[dyn Metric] = ImmArray::from_array([6, BoxM::{ tag: "if", n: 2 }])
+  let csum = a_mk[1].measure() + fa_mk[0].measure() + fa_mk[1].measure() + ia_mk[1].measure() +
+    fa_fr[0].measure() + fa_fr[1].measure() + ia_fr[0].measure() + ia_fr[1].measure()
+  let comb = call_metric(BoxM::{ tag: "x", n: 4 }, 3)
+  let ec = ext_add(10, (2).to_byte(), (-1).to_int8(), true)
+  ext_noop(true)
+  inh.to_string() + "," + m1.to_string() + "," + clo(BoxM::{ tag: "cl", n: 1 }).to_string() + "," +
+    mk_dyn(7).measure().to_string() + "," + uo.to_string() + "," +
+    t.0.measure().to_string() + "," + hv.to_string() + "," + rv.to_string() + "," +
+    (mv1 + mv2 + mv3 + mv4).to_string() + "," + csum.to_string() + "," +
+    comb.to_string() + "," + ec.to_string()
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, run_p53b())
+  0
+}
+
+test "p53b_e2e_test" {
+  if run_p53b() != "110,35,3,14,16,6,9,12,30,57,110,23" {
+    panic("bad p53b_e2e_test: " + run_p53b())
+  }
+}
+
+bench "p53b_e2e_bench" {
+  let __pion_iters : Int64 = 0L
+  let __pion_prof_win = 0
+  let mut total = 0
+  let it = BoxM::{ tag: "bm", n: 7 }
+  bench_loop {
+    total = total + 1
+    it.measure()
+  }
+  if total == 0 {
+    panic("bench loop skipped")
+  }
+  black_box(__pion_iters)
+  black_box(__pion_prof_win)
+}
+PION
+
+WANT_P53B="110,35,3,14,16,6,9,12,30,57,110,23"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    B_BIN="$TMP_DIR/p53b_${PIR}_${MODE}"
+    B_ERR="$TMP_DIR/p53b_${PIR}_${MODE}.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_p53b_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$B_BIN" "$TMP_DIR/p53b_emitters.pion" 2> "$B_ERR"
+    if [ "$PIR" = "1" ]; then
+      BH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$B_ERR" | head -n 1)"
+      BF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$B_ERR" | head -n 1)"
+      if [ -z "$BH" ] || [ "$BH" -lt 10 ] || [ "$BF" != "0" ]; then
+        cat "$B_ERR" >&2
+        echo "FAIL: p53b_emitters native $MODE expected hits>=10 fallbacks=0, got hits='$BH' fallbacks='$BF'" >&2
+        exit 1
+      fi
+    fi
+    GOT_B="$("$B_BIN")"
+    if [ "$GOT_B" != "$WANT_P53B" ]; then
+      echo "FAIL: p53b_emitters native $MODE PIR=$PIR got '$GOT_B', want '$WANT_P53B'" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    B_WASM="$TMP_DIR/p53b_${MODE}.wasm"
+    B_WERR="$TMP_DIR/p53b_${MODE}.wasm.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_p53bw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$B_WASM" "$TMP_DIR/p53b_emitters.pion" 2> "$B_WERR"
+    BWH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$B_WERR" | head -n 1)"
+    BWF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$B_WERR" | head -n 1)"
+    if [ -z "$BWH" ] || [ "$BWH" -lt 10 ] || [ "$BWF" != "0" ]; then
+      cat "$B_WERR" >&2
+      echo "FAIL: p53b_emitters wasm32 $MODE expected hits>=10 fallbacks=0, got hits='$BWH' fallbacks='$BWF'" >&2
+      exit 1
+    fi
+    GOT_BW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$B_WASM")"
+    if [ "$GOT_BW" != "$WANT_P53B" ]; then
+      echo "FAIL: p53b_emitters wasm32 $MODE got '$GOT_BW', want '$WANT_P53B'" >&2
+      exit 1
+    fi
+  fi
+done
+PION_CACHE_DIR="$TMP_DIR/cas_p53b_t" PION_PIR=1 PION_PIR_STATS=1 \
+  "$PIONC" test "$TMP_DIR/p53b_emitters.pion" 2> "$TMP_DIR/p53b_t.err"
+PION_CACHE_DIR="$TMP_DIR/cas_p53b_b" PION_PIR=1 PION_PIR_STATS=1 \
+  "$PIONC" bench --iters 1 --samples 1 "$TMP_DIR/p53b_emitters.pion" > /dev/null 2> "$TMP_DIR/p53b_b.err"
+for SE in "$TMP_DIR/p53b_t.err" "$TMP_DIR/p53b_b.err"; do
+  SF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$SE" | head -n 1)"
+  if [ "$SF" != "0" ]; then
+    cat "$SE" >&2
+    echo "FAIL: p53b_emitters test/bench expected fallbacks=0 in $SE, got '$SF'" >&2
+    exit 1
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn parity)"

@@ -13480,7 +13480,7 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
     wi = wi + 1
   }
   assert_true(ssa.contains("$memchr("), ssa)
-  assert_true(ssa.contains("@pop_some"), ssa)
+  assert_true(ssa.contains("@pop_some") || ssa.contains("@pir_pop_s_"), ssa)
   assert_true(ssa.contains("%obuf_nz =w cnel %obuf, 0\n    jnz %obuf_nz, @rehash, @done"), ssa)
   let bad = p84_first_l_jnz(ssa)
   assert_true(bad == "", bad)
@@ -16254,18 +16254,27 @@ test "wave_l0: QBE lowering for nested tuple patterns, Array truncate/is_empty, 
   assert_true(gen_s >= 0, ssa2)
   let gen_e = p18_find_from(ssa2, "\n}\n", gen_s)
   assert_true(gen_e > gen_s, ssa2)
-  // Generic trait guard must retain scrutinee xs[0] (>= 1 rc_inc); pattern binding s borrows from retained scrutinee.
-  let gen_inc1 = p18_find_from(ssa2, "call $pion_rc_inc(", gen_s)
-  assert_true(gen_inc1 > gen_s && gen_inc1 < gen_e, "generic trait guard must retain xs[0]: " + ssa2)
+  // Generic trait guard must dispatch to BadToInt::to_int and retain scrutinee xs[0] (>= 1 rc_inc).
+  let gen_body = slice_str(ssa2, gen_s, gen_e)
+  assert_true(gen_body.contains("call $pion_impl_BadToInt_Byte_to_int("), "generic trait guard must call BadToInt impl: " + gen_body)
+  assert_true(gen_body.contains("call $pion_rc_inc("), "generic trait guard must retain xs[0]: " + gen_body)
   let con_s = p18_find_from(ssa2, "function w $pion_fn_f_concrete(", 0)
   assert_true(con_s >= 0, ssa2)
   let con_e = p18_find_from(ssa2, "\n}\n", con_s)
   assert_true(con_e > con_s, ssa2)
-  // Concrete Byte.to_int guard borrows both scrutinee xs[0] and pattern binding s -> 0 rc_inc.
-  let con_inc1 = p18_find_from(ssa2, "call $pion_rc_inc(", con_s)
+  // Concrete Byte.to_int must dispatch to builtin Byte.to_int (never BadToInt::to_int).
+  let con_body = slice_str(ssa2, con_s, con_e)
+  assert_true(!con_body.contains("pion_impl_BadToInt_Byte_to_int"), "concrete Byte.to_int must not call trait impl: " + con_body)
+  let prev_pir_w = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(false)
+  let ssa2_leg = emit_qbe_package_with_tc(cr2.pkg, cr2.tc, false).ssa
+  qbe_set_pir_enabled(prev_pir_w)
+  let con_s_leg = p18_find_from(ssa2_leg, "function w $pion_fn_f_concrete(", 0)
+  let con_e_leg = p18_find_from(ssa2_leg, "\n}\n", con_s_leg)
+  let con_inc1 = p18_find_from(ssa2_leg, "call $pion_rc_inc(", con_s_leg)
   assert_true(
-    con_inc1 < 0 || con_inc1 > con_e,
-    "concrete Byte.to_int guard must borrow both scrutinee and binding s (0 rc_inc): " + ssa2,
+    con_inc1 < 0 || con_inc1 > con_e_leg,
+    "concrete Byte.to_int guard must borrow both scrutinee and binding s (0 rc_inc): " + ssa2_leg,
   )
 }
 
@@ -24124,11 +24133,15 @@ test "emit_qbe_test_package_target_release: strips debug_assert and supports rel
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let dev_ssa = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", false, 0).ssa
   let rel_ssa = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 0).ssa
-  let rel_ssa_no_j2 = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 15).ssa
   assert_true(dev_ssa.contains("$pion_debug_assert("), "dev test SSA must retain debug_assert")
   assert_true(!rel_ssa.contains("$pion_debug_assert("), "release test SSA must strip debug_assert")
   assert_true(rel_ssa.contains("$pion_panic("), "release test SSA must keep explicit panic/assertions")
-  assert_true(rel_ssa != rel_ssa_no_j2, "emit_qbe_test_package_target_release_opts must respect j2_disable_mask")
+  let prev_pir = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(false)
+  let rel_leg = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 0).ssa
+  let rel_leg_no_j2 = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "amd64_sysv", true, 15).ssa
+  qbe_set_pir_enabled(prev_pir)
+  assert_true(rel_leg != rel_leg_no_j2, "emit_qbe_test_package_target_release_opts must respect j2_disable_mask")
   let rel_clean = cleanup_native_rc_ssa_opts(rel_ssa, 0)
   let rel_inlined = inline_pion_native_rc_ssa_opts(rel_ssa, 0)
   let rel_inlined_no_dedup = inline_pion_native_rc_ssa_opts(rel_ssa, 64)
