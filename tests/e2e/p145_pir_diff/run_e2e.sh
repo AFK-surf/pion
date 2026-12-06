@@ -2550,12 +2550,17 @@ fn run_pop(xs : Array[() -> Unit], done : () -> Unit) -> Unit {
   }
 }
 
-pub fn main(w : World) -> Int {
+fn closure_case() -> Int {
   let mut c = 0
   let fs_empty : Array[() -> Unit] = []
   run_pop(fs_empty, fn() -> Unit { c = c + 1 })
   let fs_two : Array[() -> Unit] = [fn() -> Unit { c = c + 10 }, fn() -> Unit { c = c + 100 }]
   run_pop(fs_two, fn() -> Unit { c = c + 1000 })
+  c
+}
+
+pub fn main(w : World) -> Int {
+  let c = closure_case()
 
   let a64 : Array[Int64] = [42L]
   let p64_1 = a64.pop().unwrap_or(-1L)
@@ -2613,8 +2618,16 @@ for MODE in dev rel; do
   [ "$MODE" = "rel" ] && FLAG="--release"
   for PIR in 0 1; do
     PBIN="$TMP_DIR/p_pop_${PIR}_${MODE}"
+    PSSA="$TMP_DIR/p_pop_${PIR}_${MODE}.ssa"
     PION_CACHE_DIR="$TMP_DIR/cas_pop_${PIR}_${MODE}" PION_PIR="$PIR" \
-      "$PIONC" build $FLAG -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
+      "$PIONC" build $FLAG --emit-ssa "$PSSA" -o "$PBIN" "$TMP_DIR/p_array_pop_boxed_none.pion"
+    if [ "$PIR" = "1" ]; then
+      PIR_POPS="$(grep -c '^@pir_pop_n_' "$PSSA" || true)"
+      if [ "$PIR_POPS" -lt 19 ]; then
+        echo "FAIL: p_array_pop_boxed_none $MODE expected >=19 PIR @pir_pop_n_ sites (run_pop + 18 in main), got $PIR_POPS" >&2
+        exit 1
+      fi
+    fi
     GOT_POP="$("$PBIN")"
     if [ "$GOT_POP" != "$WANT_POP" ]; then
       echo "FAIL: p_array_pop_boxed_none native $MODE PIR=$PIR got '$GOT_POP', want '$WANT_POP'" >&2
