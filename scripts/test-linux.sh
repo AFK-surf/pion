@@ -840,6 +840,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p75a_compact_i8_f32/run_e2e.sh" "$PION
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave2f_bytes_be_blit/run_e2e.sh" "$PIONC"
 # P75-B: Portable SIMD vector primitives + 4-row tiled INT8 matvec (native + ASan + Wasm32 + OOB + speedup).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p75b_simd_primitives/run_e2e.sh" "$PIONC"
+# W1-A: Wasm32 fixed-width +simd128 (0xFD / v128) infrastructure & vectorized pion_simd_*.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/w1a_wasm_simd128/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p72a_flat_pod_opt/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p106_flat_array_field_proj/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"
