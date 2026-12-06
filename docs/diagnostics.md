@@ -641,7 +641,7 @@ pub fn main() -> Int {
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 8 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 9 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -837,5 +837,33 @@ fn run_step(n : Int) -> Int {
 
 pub fn run_steps() -> Int {
   run_step(3)
+}
+```
+
+### L_REDUNDANT_DISCARD
+
+A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only `Result` values must be discarded explicitly (`E_UNHANDLED_RESULT`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), `Result` values, values whose type is unknown or diverging, initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+
+```pion before
+fn tick(n : Int) -> Int {
+  n + 1
+}
+
+pub fn run(n : Int) -> Int {
+  let _ = tick(n)
+  tick(n + 1) |> ignore
+  n
+}
+```
+
+```pion after
+fn tick(n : Int) -> Int {
+  n + 1
+}
+
+pub fn run(n : Int) -> Int {
+  tick(n)
+  tick(n + 1)
+  n
 }
 ```
