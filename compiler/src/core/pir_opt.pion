@@ -413,6 +413,15 @@ fn pir_rename_pat(p : LPat, pfx : String) -> LPat {
       }
       LPTuple(out)
     }
+    LPOr(subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(pir_rename_pat(subs[i], pfx))
+        i = i + 1
+      }
+      LPOr(out)
+    }
   }
 }
 
@@ -500,7 +509,7 @@ fn pir_count_pat_binds(p : LPat, target : String) -> Int {
   match p {
     LPWild | LPBool(_) => 0
     LPVar(n, _) => if n == target { 1 } else { 0 }
-    LPCtor(_, _, subs) | LPTuple(subs) => {
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
       let mut c = 0
       let mut i = 0
       while i < subs.length() {
@@ -606,10 +615,57 @@ fn pir_has_top_level_immut_def(blk : LBlock, target : String, expected_ty : Ty) 
 }
 
 ///|
+/// Whether `blk` contains a real function/runtime call (as opposed to inline
+/// scalar/container element loads like `Array.get` or `String.code_unit_at`).
+fn pir_block_has_real_call(blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSCall(_, _, CItem(_, _, _), _, _, _, _) => return true
+      LSCall(_, _, CBuiltin(bn), _, _, _, _) =>
+        if bn != "Pion.Array.get" &&
+          bn != "Pion.FixedArray.get" &&
+          bn != "Pion.ImmArray.get" &&
+          bn != "Pion.Array.length" &&
+          bn != "Pion.FixedArray.length" &&
+          bn != "Pion.ImmArray.length" &&
+          bn != "Pion.String.length" &&
+          bn != "Pion.String.code_unit_at" &&
+          bn != "Pion.Bytes.length" &&
+          bn != "Pion.Bytes.get" &&
+          bn != "Pion.StrView.length" &&
+          bn != "Pion.StrView.code_unit_at" &&
+          bn != "Pion.BytesView.length" &&
+          bn != "Pion.BytesView.get" {
+          return true
+        }
+      LSIf(_, tb, eb, _, _) =>
+        if pir_block_has_real_call(tb) || pir_block_has_real_call(eb) {
+          return true
+        }
+      LSMatch(_, _, arms, _, _) => {
+        let mut j = 0
+        while j < arms.length() {
+          if pir_block_has_real_call(arms[j].body) {
+            return true
+          }
+          j = j + 1
+        }
+      }
+      LSLoop(body) => if pir_block_has_real_call(body) { return true }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 struct PirInlineCand {
   lfn : LFnDef
   body : LBlock
   cost : Int
+  has_call : Bool
   is_xpkg : Bool
   is_pub : Bool
 }
@@ -618,6 +674,7 @@ struct PirInlineCand {
 struct PirInlineCtx {
   g : QbeGen
   lg : LG
+  caller_cost : Int
   mut next_id : Int
   mut budget_used : Int
   stack : Array[String]
@@ -670,6 +727,7 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
                       lfn: clfn,
                       body: norm_body,
                       cost: cost,
+                      has_call: pir_block_has_real_call(norm_body),
                       is_xpkg: is_xpkg,
                       is_pub: cfd.is_pub,
                     })
@@ -692,25 +750,40 @@ fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand
 
 ///|
 fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth : Int) -> Bool {
-  // Always inline tiny helpers (e.g. `x + 1`, `x + bias`) even in dev or after
-  // Wasm32 caller cap.
-  if cand.cost <= 5 {
+  // Cap recursive inlining depth (`stack` starts with `[self_key]`, so >2 = depth >2).
+  if ctx.stack.length() > 2 {
+    return false
+  }
+  // Truly tiny leaf helpers (e.g. `x + 1`, `x + bias`, single-field getters):
+  // replacing a call with <= 4 leaf ops shrinks or stays code-size neutral.
+  if !cand.has_call && cand.cost <= 4 {
     return true
   }
   if !ctx.g.release {
     return false
   }
-  // Wasm32 caller growth cap (prevents V8 Liftoff blowup on big callers while
-  // still allowing tiny helpers above).
-  if ctx.g.target_wasm && ctx.budget_used >= 200 {
+  // Caller growth and total size caps on both Native and Wasm32 (matching
+  // `qbe_caller_over_inline_budget` so giant dispatch hubs do not explode
+  // 2-4x in `.text` and QBE regalloc time).
+  let total_cost = ctx.caller_cost + ctx.budget_used
+  if loop_depth > 0 {
+    let max_budget = if ctx.g.target_wasm { 200 } else { 480 }
+    let max_total = if ctx.g.target_wasm { 600 } else { 1400 }
+    if ctx.budget_used + cand.cost > max_budget || total_cost + cand.cost > max_total {
+      return false
+    }
+    let cap = if cand.is_xpkg { 24 } else { 32 }
+    return cand.cost <= cap
+  }
+  let cold_budget = if ctx.g.target_wasm { 160 } else { 180 }
+  let cold_total = if ctx.g.target_wasm { 320 } else { 420 }
+  if ctx.budget_used + cand.cost > cold_budget || total_cost + cand.cost > cold_total {
     return false
   }
-  if loop_depth > 0 {
-    let cap = if cand.is_xpkg { 24 } else { 32 }
-    cand.cost <= cap
-  } else if cand.is_xpkg {
-    cand.cost <= 8
-  } else if cand.is_pub {
+  if cand.has_call {
+    return !cand.is_xpkg && !cand.is_pub && cand.cost <= 6
+  }
+  if cand.is_xpkg || cand.is_pub {
     cand.cost <= 8
   } else {
     cand.cost <= 14
@@ -1306,7 +1379,7 @@ fn pir_pat_binds_var(p : LPat, v : String) -> Bool {
   match p {
     LPWild | LPBool(_) => false
     LPVar(n, _) => n == v
-    LPCtor(_, _, subs) | LPTuple(subs) => {
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
       let mut i = 0
       while i < subs.length() {
         if pir_pat_binds_var(subs[i], v) {
@@ -1619,7 +1692,7 @@ fn pir_loop_scan_pat_binds(
       shadowed.set(n, true)
       loop_fresh.remove(n)
     }
-    LPCtor(_, _, subs) | LPTuple(subs) => {
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
       let mut i = 0
       while i < subs.length() {
         pir_loop_scan_pat_binds(subs[i], shadowed, loop_fresh)
@@ -2048,7 +2121,7 @@ fn pir_collect_bce_guards_block(
 fn pir_collect_pat_vars(pat : LPat, out : Array[String]) -> Unit {
   match pat {
     LPVar(n, _) => out.push(n)
-    LPCtor(_, _, subs) | LPTuple(subs) => {
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
       let mut i = 0
       while i < subs.length() {
         pir_collect_pat_vars(subs[i], out)
@@ -2126,6 +2199,183 @@ fn pir_collect_body_defs_all_block(
       _ => ()
     }
     i = i + 1
+  }
+}
+
+///|
+/// Whether an innermost `LSLoop` body is small enough to count as a hot inner
+/// loop (gates inline `Array.push` fast-path expansion so giant compiler loops
+/// do not emit hundreds of cold fast/slow push diamonds).
+fn pir_is_hot_inner_loop(blk : LBlock) -> Bool {
+  !pir_block_has_loop(blk) && pir_block_cost(blk) <= 64
+}
+
+///|
+fn pir_expr_unroll4_safe(e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => true
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_unroll4_safe(x)
+    LBin(_, l, r, _) => pir_expr_unroll4_safe(l) && pir_expr_unroll4_safe(r)
+    LPure(pn, args, _) => {
+      if pn != "Pion.Cast" &&
+        !starts_with_str(pn, "Pion.Double.") &&
+        !starts_with_str(pn, "Pion.Float.") &&
+        !starts_with_str(pn, "Pion.I32.") &&
+        !starts_with_str(pn, "Pion.I64.") &&
+        !starts_with_str(pn, "Pion.U32.") &&
+        !starts_with_str(pn, "Pion.U64.") &&
+        !starts_with_str(pn, "Pion.U8.") &&
+        !starts_with_str(pn, "Pion.I8.") {
+        return false
+      }
+      let mut i = 0
+      while i < args.length() {
+        if !pir_expr_unroll4_safe(args[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a straight-line scalar BCE inner loop body is profitable and safe
+/// to 4x-unroll in `--release` (hiding floating-point `div`/load latency while
+/// keeping exact sequential IEEE-754 accumulation order).
+fn pir_block_can_unroll4(g : QbeGen, blk : LBlock) -> Bool {
+  if !g.release || g.target_wasm {
+    return false
+  }
+  if blk.stmts.length() < 2 || blk.stmts.length() > 28 || pir_block_cost(blk) > 36 {
+    return false
+  }
+  let mut has_fp_or_arr = false
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, ty, e) => {
+        if pir_needs_rc(g, ty) || !pir_expr_unroll4_safe(e) {
+          return false
+        }
+        match ty {
+          TDouble | TFloat => has_fp_or_arr = true
+          _ => ()
+        }
+      }
+      LSAssign(_, e) => {
+        if !pir_expr_unroll4_safe(e) {
+          return false
+        }
+        match l_expr_ty(e) {
+          TDouble | TFloat => has_fp_or_arr = true
+          _ => ()
+        }
+      }
+      LSCall(_, ty, CBuiltin(bn), args, mut_outs, _, _) => {
+        if mut_outs.length() != 0 || pir_needs_rc(g, ty) {
+          return false
+        }
+        let is_safe_div = (bn == "Pion.I32.div" ||
+            bn == "Pion.I32.rem" ||
+            bn == "Pion.I64.div" ||
+            bn == "Pion.I64.rem") &&
+          args.length() == 2 &&
+          (match args[1] {
+            AVal(dv) =>
+              match pir_const_i64_of(dv) {
+                Some(v) => v != 0L && v != -1L
+                None => false
+              }
+            AMut(_) => false
+          })
+        if !is_safe_div &&
+          bn != "Pion.Array.get" &&
+          bn != "Pion.Array.set" &&
+          bn != "Pion.FixedArray.get" &&
+          bn != "Pion.FixedArray.set" &&
+          bn != "Pion.ImmArray.get" &&
+          bn != "Pion.Bytes.get" &&
+          bn != "Pion.Bytes.set" {
+          return false
+        }
+        let mut j = 0
+        while j < args.length() {
+          match args[j] {
+            AVal(ae) => if !pir_expr_unroll4_safe(ae) { return false }
+            AMut(_) => return false
+          }
+          j = j + 1
+        }
+        if !is_safe_div {
+          has_fp_or_arr = true
+        }
+      }
+      _ => return false
+    }
+    i = i + 1
+  }
+  has_fp_or_arr
+}
+
+///|
+fn pir_expr_is_var_plus_odd(e : LExpr, vn : String) -> Bool {
+  match e {
+    LBin(op, LVar(x, TInt), r, TInt) if (op == "+" || op == "-") && x == vn =>
+      match pir_const_i64_of(r) {
+        Some(c) => (c & 1L) != 0L
+        None => false
+      }
+    LBin("+", l, LVar(x, TInt), TInt) if x == vn =>
+      match pir_const_i64_of(l) {
+        Some(c) => (c & 1L) != 0L
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Whether `e` is guaranteed even for all 32-bit signed integers (including
+/// 2's-complement wraparound), so `e / 2 == e >> 1` (`sar 1`) holds exactly.
+fn pir_expr_is_even_int(e : LExpr) -> Bool {
+  match e {
+    LBin("*", a, b, TInt) => {
+      match pir_const_i64_of(a) {
+        Some(c) if (c & 1L) == 0L => return true
+        _ => ()
+      }
+      match pir_const_i64_of(b) {
+        Some(c) if (c & 1L) == 0L => return true
+        _ => ()
+      }
+      match a {
+        LVar(va, TInt) if pir_expr_is_var_plus_odd(b, va) => return true
+        _ => ()
+      }
+      match b {
+        LVar(vb, TInt) if pir_expr_is_var_plus_odd(a, vb) => return true
+        _ => ()
+      }
+      false
+    }
+    LBin("<<", _, sh, TInt) =>
+      match pir_const_i64_of(sh) {
+        Some(c) => c >= 1L && c <= 31L
+        None => false
+      }
+    LBin("&", a, b, TInt) =>
+      match pir_const_i64_of(a) {
+        Some(c) if (c & 1L) == 0L => true
+        _ =>
+          match pir_const_i64_of(b) {
+            Some(c) if (c & 1L) == 0L => true
+            _ => false
+          }
+      }
+    _ => false
   }
 }
 

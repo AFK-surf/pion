@@ -93,6 +93,9 @@ pub enum LPat {
   /// Constructor pattern: enum key (`pkg::E`, `Option`, `Result`), variant, payload.
   LPCtor(String, String, Array[LPat])
   LPTuple(Array[LPat])
+  /// Or-pattern emitted in `pir_mode` only when consecutive `MatchArm`s share
+  /// the same source arm span (`p1 | p2 | ... => body`).
+  LPOr(Array[LPat])
 }
 
 ///|
@@ -1120,6 +1123,7 @@ fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
     EIs(x, _, _) => l_expr_writes(tc, x)
     ETry(x, _) => l_expr_writes(tc, x)
     EMove(x, _) => l_expr_writes(tc, x)
+    EAs(x, _, _) => l_expr_writes(tc, x)
     ENamedArg(_, _, x, _) => l_expr_writes(tc, x)
     _ => false
   }
@@ -1159,7 +1163,7 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
       !l_is_pure_ctor_callee(tc, sp) ||
       l_expr_writes_heap(tc, callee) ||
       l_exprs_write_heap(tc, args)
-    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) | ENamedArg(_, _, x, _) =>
+    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) =>
       l_expr_writes_heap(tc, x)
     EBinary(_, x, y, _) | EIndex(x, y, _) =>
       l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
@@ -1241,6 +1245,7 @@ fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
         pname.starts_with("Pion.FixedArray.") ||
         pname.starts_with("Pion.Map.") ||
         pname.starts_with("Pion.Bytes.") ||
+        pname.starts_with("Pion.BytesView.") ||
         pname.starts_with("Pion.StringBuilder.") {
         return true
       }
@@ -1564,10 +1569,21 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       lb_err(b, sp, "string interpolation is not extractable", "\"...\\{...}\"")
       l_unit()
     }
-    EAs(_, _, sp) => {
-      lb_err(b, sp, "`as` conversions are not extractable", "as")
-      l_unit()
-    }
+    EAs(inner, _, sp) =>
+      if b.g.pir_mode {
+        let rty = lb_expr_ty(b, e)
+        let iv = lb_expr(b, inner)
+        let ity = l_expr_ty(iv)
+        if ty_is_cast_scalar(ity) && ty_is_cast_scalar(rty) {
+          LPure("Pion.Cast", [iv], rty)
+        } else {
+          lb_err(b, sp, "`as` conversions are not extractable", "as")
+          l_unit()
+        }
+      } else {
+        lb_err(b, sp, "`as` conversions are not extractable", "as")
+        l_unit()
+      }
     EClosure(_, _, _, sp) => {
       lb_err(b, sp, "closures are not extractable", "fn(...) { ... }")
       l_unit()
@@ -3994,8 +4010,8 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
       let st = l_expr_ty(sv)
       let dest = if want { lb_temp(b, ty) } else { "" }
       let arms : Array[LMArm] = [
-        LMArm::{ pat: pat, guard_e: None, code: then_c },
-        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: else_c },
+        LMArm::{ pat: pat, guard_e: None, code: then_c, span: EMPTY_SPAN },
+        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: else_c, span: EMPTY_SPAN },
       ]
       lb_match_arms(b, sv, st, arms, 0, dest, ty)
       return if want { LVar(dest, ty) } else { l_unit() }
@@ -4045,6 +4061,7 @@ struct LMArm {
   pat : Pattern
   guard_e : Option[Expr]
   code : LCode
+  span : Span
 }
 
 ///|
@@ -4652,6 +4669,129 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
 }
 
 ///|
+fn l_pat_rename_vars(p : LPat, ren : Map[String, String]) -> LPat {
+  match p {
+    LPWild | LPBool(_) => p
+    LPVar(n, t) =>
+      match ren.get(n) {
+        Some(rep) => LPVar(rep, t)
+        None => p
+      }
+    LPCtor(ek, vn, subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(l_pat_rename_vars(subs[i], ren))
+        i = i + 1
+      }
+      LPCtor(ek, vn, out)
+    }
+    LPTuple(subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(l_pat_rename_vars(subs[i], ren))
+        i = i + 1
+      }
+      LPTuple(out)
+    }
+    LPOr(subs) => {
+      let out : Array[LPat] = []
+      let mut i = 0
+      while i < subs.length() {
+        out.push(l_pat_rename_vars(subs[i], ren))
+        i = i + 1
+      }
+      LPOr(out)
+    }
+  }
+}
+
+///|
+/// Groups consecutive `LMArm`s coming from the same source or-pattern
+/// (`p1 | p2 | ... => body`, sharing an identical non-empty `span` and `None`
+/// guard with simple patterns) into a single `LPOr(...)` in `pir_mode`, so the
+/// arm body is lowered and emitted once instead of `K` times.
+/// Expects the caller to have already pushed the arm's scope onto `b.scopes`.
+fn lb_try_lower_or_group(
+  b : LB,
+  arms : Array[LMArm],
+  from : Int,
+  st : Ty,
+) -> Option[(Array[LPat], Int)] {
+  if !b.g.pir_mode {
+    return None
+  }
+  let sp0 = arms[from].span
+  if sp0.line <= 0 || !l_pat_simple(b, arms[from].pat) {
+    return None
+  }
+  match arms[from].guard_e {
+    Some(_) => return None
+    None => ()
+  }
+  let mut end = from + 1
+  while end < arms.length() {
+    let spj = arms[end].span
+    let no_guard = match arms[end].guard_e {
+      Some(_) => false
+      None => true
+    }
+    if spj.line == sp0.line && spj.col == sp0.col && spj.file == sp0.file && no_guard && l_pat_simple(b, arms[end].pat) {
+      end = end + 1
+    } else {
+      break
+    }
+  }
+  if end <= from + 1 {
+    return None
+  }
+  let (lp0, checks0) = lb_pat(b, arms[from].pat, st)
+  if checks0.length() != 0 {
+    return None
+  }
+  let base_scope = b.scopes[b.scopes.length() - 1]
+  let lps : Array[LPat] = [lp0]
+  let mut j = from + 1
+  while j < end {
+    lb_push_scope(b)
+    let (lpj, checksj) = lb_pat(b, arms[j].pat, st)
+    let scj = b.scopes[b.scopes.length() - 1]
+    let mut ok = checksj.length() == 0 && scj.length() == base_scope.length()
+    let ren : Map[String, String] = Map([])
+    if ok && scj.length() > 0 {
+      let ks = scj.keys()
+      let mut ki = 0
+      while ki < ks.length() {
+        let sk = ks[ki]
+        match (base_scope.get(sk), scj.get(sk)) {
+          (Some(ln0), Some(lnj)) =>
+            if ty_compat_eq(lb_var_ty(b, ln0), lb_var_ty(b, lnj)) {
+              ren.set(lnj, ln0)
+            } else {
+              ok = false
+              break
+            }
+          _ => {
+            ok = false
+            break
+          }
+        }
+        ki = ki + 1
+      }
+    }
+    lb_pop_scope(b)
+    if !ok {
+      end = j
+      break
+    }
+    lps.push(if ren.length() > 0 { l_pat_rename_vars(lpj, ren) } else { lpj })
+    j = j + 1
+  }
+  Some((lps, end))
+}
+
+///|
 /// Emits the match of `sv` against `arms[from..]`, delivering the value into
 /// `dest`. When `from == 0` and no arm has guards or literal/const sub-patterns,
 /// emits one native `match`; otherwise peels one arm at a time into
@@ -4698,6 +4838,42 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
     while k < arms.length() {
       lb_open(b)
       lb_push_scope(b)
+      match lb_try_lower_or_group(b, arms, k, st) {
+        Some((lps, next_k)) => {
+          let kept : Array[LPat] = []
+          let mut covers = false
+          let mut li = 0
+          while li < lps.length() {
+            let lpi = lps[li]
+            if l_matrix_useful(b, [st], seen_rows, [lpi]) {
+              kept.push(lpi)
+              seen_rows.push([lpi])
+              if l_lpat_covers_all(b, lpi) {
+                covers = true
+                break
+              }
+            }
+            li = li + 1
+          }
+          if kept.length() == 0 {
+            lb_pop_scope(b)
+            let _ = lb_close(b, None)
+            k = next_k
+            continue
+          }
+          let lp_comb = if kept.length() == 1 { kept[0] } else { LPOr(kept) }
+          let body = lb_code_block(b, arms[k].code, ty)
+          lb_pop_scope(b)
+          let pre = lb_close(b, None)
+          larms.push(LArm::{ pat: lp_comb, body: l_concat_block(pre.stmts, body) })
+          if covers {
+            break
+          }
+          k = next_k
+          continue
+        }
+        None => ()
+      }
       let (lp, _) = lb_pat(b, arms[k].pat, st)
       if !l_matrix_useful(b, [st], seen_rows, [lp]) {
         lb_pop_scope(b)
@@ -4720,6 +4896,48 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
   }
   let arm = arms[from]
   let want = l_wants_value(ty)
+  // In `pir_mode`, also coalesce consecutive guardless simple or-pattern arms
+  // inside non-`all_simple` matches so giant match hubs do not duplicate bodies.
+  if b.g.pir_mode {
+    lb_push_scope(b)
+    lb_open(b)
+    match lb_try_lower_or_group(b, arms, from, st) {
+      Some((lps, next_from)) if lps.length() >= 2 => {
+        let mut any_irref = false
+        let mut any_covers = false
+        let mut li = 0
+        while li < lps.length() {
+          if l_lpat_irrefutable(lps[li]) {
+            any_irref = true
+          }
+          if l_lpat_covers_all(b, lps[li]) {
+            any_covers = true
+          }
+          li = li + 1
+        }
+        if !any_irref {
+          let body = lb_code_block(b, arm.code, ty)
+          let arm_block0 = lb_close(b, None)
+          lb_pop_scope(b)
+          let arm_block = l_concat_block(arm_block0.stmts, body)
+          let lp_comb = LPOr(lps)
+          if any_covers {
+            lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp_comb, body: arm_block }], dest, ty))
+          } else {
+            lb_open(b)
+            let rest_dest = if want { lb_temp(b, ty) } else { "" }
+            lb_match_arms(b, sv, st, arms, next_from, rest_dest, ty)
+            let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
+            lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp_comb, body: arm_block }, LArm::{ pat: LPWild, body: rest }], dest, ty))
+          }
+          return
+        }
+      }
+      _ => ()
+    }
+    let _ = lb_close(b, None)
+    lb_pop_scope(b)
+  }
   // Lower the current arm first; only lower `arms[from + 1..]` if execution
   // can actually fall through (so unreachable arms after an unconditional
   // catch-all never run extraction or emit diagnostics).
@@ -4952,7 +5170,7 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
   let marms : Array[LMArm] = []
   let mut i = 0
   while i < arms.length() {
-    marms.push(LMArm::{ pat: arms[i].pat, guard_e: arms[i].guard_expr, code: LCExpr(arms[i].body) })
+    marms.push(LMArm::{ pat: arms[i].pat, guard_e: arms[i].guard_expr, code: LCExpr(arms[i].body), span: arms[i].span })
     i = i + 1
   }
   let want = l_wants_value(ty)

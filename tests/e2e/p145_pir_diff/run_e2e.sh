@@ -850,6 +850,133 @@ fn p24_eval_order_suite(seed : Int) -> String {
     xs2[0] + "/" + xs2[1]
 }
 
+fn p24b_eval_a(i : Int, j : Int) -> Double {
+  let ij = i + j
+  1.0 / ((ij * (ij + 1) / 2 + i + 1) as Double)
+}
+
+fn p24b_cast_suite(n : Int) -> String {
+  // All 10 scalar cast types + saturating float->int + eval-order inside `as`
+  let mut acc_d = 0.0
+  let mut i = 0
+  while i < n {
+    let mut j = 0
+    while j < n {
+      acc_d = acc_d + p24b_eval_a(i, j)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let a_i : Int = -42
+  let a_u : UInt = a_i as UInt
+  let a_l : Int64 = a_i as Int64
+  let a_ul : UInt64 = a_u as UInt64
+  let a_f : Float = a_i as Float
+  let a_d : Double = a_f as Double
+  let a_b : Byte = 300 as Byte
+  let a_i8 : Int8 = 200 as Int8
+  let a_c : Char = 65 as Char
+  let a_bo : Bool = (0 as Bool)
+  let a_bt : Bool = (a_d as Bool)
+  let big_d : Double = 1.0e20
+  let sat_i : Int = big_d as Int
+  let sat_u : UInt = (-5.5) as UInt
+  let nan_d : Double = 0.0 / 0.0
+  let nan_i : Int = nan_d as Int
+  let f_b : Byte = 259.7 as Byte
+  let f_i8 : Int8 = (-129.2) as Int8
+  let c_neg : Char = (-1) as Char
+  let c_surr : Char = 55296 as Char
+  let c_nan : Char = nan_d as Char
+  let mut side = 7
+  let eo = (side as Double) + ({ side = 13; side } as Double)
+  let bx = P24MutBox::{ v: 4, s: "s", u: "u" }
+  let eo_h = bx.v + (P24Kind::bump(bx) as Int) + bx.v
+  ((acc_d * 1000000.0) as Int64).to_string() + "|" +
+    a_l.to_string() + "," + a_ul.to_string() + "," +
+    a_b.to_int().to_string() + "," + a_i8.to_int().to_string() + "," +
+    a_c.to_int().to_string() + "," + a_bo.to_string() + "," + a_bt.to_string() + "|" +
+    sat_i.to_string() + "," + sat_u.to_string() + "," + nan_i.to_string() + "," +
+    f_b.to_int().to_string() + "," + f_i8.to_int().to_string() + "|" +
+    c_neg.to_int().to_string() + "," + c_surr.to_int().to_string() + "," + c_nan.to_int().to_string() + "|" +
+    (eo as Int).to_string() + "," + eo_h.to_string()
+}
+
+enum P24bOrEnum {
+  OE1(String)
+  OE2(Int, String)
+  OE3(String, Int)
+  OENone
+}
+
+fn p24b_make_or(k : Int, tag : String) -> P24bOrEnum {
+  if k == 0 {
+    P24bOrEnum::OE1("a_" + tag)
+  } else if k == 1 {
+    P24bOrEnum::OE2(7, "b_" + tag)
+  } else if k == 2 {
+    P24bOrEnum::OE3("c_" + tag, 9)
+  } else {
+    P24bOrEnum::OENone
+  }
+}
+
+fn p24b_or_and_epi(k : Int, tag : String) -> String {
+  // 6 scope-0 RC locals + multiple early returns exercises shared scope-0 epilogue,
+  // LPOr with RC payload bindings, and borrowed LSMatch (local + temp scrutinee).
+  let s0 = "s0_" + tag
+  let s1 = "s1_" + tag
+  let s2 = "s2_" + tag
+  let s3 = "s3_" + tag
+  let s4 = "s4_" + tag
+  let xs : Array[String] = [s0, s1, s2, s3, s4]
+  let local_e = p24b_make_or(k, tag)
+  let r1 = match local_e {
+    P24bOrEnum::OE1(s) | P24bOrEnum::OE2(_, s) | P24bOrEnum::OE3(s, _) => {
+      if k == 1 {
+        return "early1:" + s + ":" + xs.length().to_string()
+      }
+      s + "!"
+    }
+    P24bOrEnum::OENone => return "early_none:" + s4
+  }
+  let r2 = match p24b_make_or((k + 1) % 4, tag) {
+    P24bOrEnum::OE1(s) | P24bOrEnum::OE2(_, s) | P24bOrEnum::OE3(s, _) => s
+    P24bOrEnum::OENone => "none"
+  }
+  if k == 2 {
+    return "early2:" + r1 + "/" + r2
+  }
+  r1 + "+" + r2 + "+" + xs[0]
+}
+
+fn p24b_even_div_and_unroll4(seed : Int) -> String {
+  let vals : Array[Int] = [-5, -1, 0, 1, 2, 7, 46341, -2147483648]
+  let mut h = 0
+  let mut i = 0
+  while i < vals.length() {
+    let a = vals[i] + seed
+    let q = (a * (a + 1)) / 2
+    h = h * 31 + q
+    i = i + 1
+  }
+  // Test 4x unroll remainder boundaries n = 0..9
+  let mut u4_sum = 0.0
+  let mut n = 0
+  while n <= 9 {
+    let u = FixedArray::make(n, 1.5)
+    let mut v = 0.0
+    let mut j = 0
+    while j < n {
+      v = v + p24b_eval_a(n, j) * u[j]
+      j = j + 1
+    }
+    u4_sum = u4_sum + v
+    n = n + 1
+  }
+  h.to_string() + "|" + ((u4_sum * 1000000.0) as Int64).to_string()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -917,6 +1044,9 @@ pub fn main(world : World) -> Int {
   io_println(world, "p23c_nbce:" + p23c_nested_bce(nd, nxs, 2).to_string() + "," + p23c_nested_bce(nd, [9, 8], 3).to_string())
   io_println(world, "p23d_rc:" + p23d_bce_slow_rc_match(nd, 5).to_string() + "," + p23d_bce_slow_rc_call(nd, 5).to_string())
   io_println(world, "p24_eval:" + p24_eval_order_suite(5))
+  io_println(world, "p24b_cast:" + p24b_cast_suite(8))
+  io_println(world, "p24b_or:" + p24b_or_and_epi(0, "x") + ";" + p24b_or_and_epi(1, "y") + ";" + p24b_or_and_epi(2, "z") + ";" + p24b_or_and_epi(3, "w"))
+  io_println(world, "p24b_u4:" + p24b_even_div_and_unroll4(0))
   0
 }
 PION
@@ -947,6 +1077,12 @@ for MODE in dev release; do
   if ! cmp -s "$TMP_DIR/out_${MODE}_0.txt" "$TMP_DIR/out_${MODE}_1.txt"; then
     diff -u "$TMP_DIR/out_${MODE}_0.txt" "$TMP_DIR/out_${MODE}_1.txt" >&2 || true
     echo "FAIL: p145_pir_diff native $MODE PIR=0 vs PIR=1 mismatch" >&2
+    exit 1
+  fi
+  EXPECTED_P24_EVAL="p24_eval:orig_5|t_ok|mutated_5|5,5,88|5|50115|old_5/mid"
+  ACTUAL_P24_EVAL=$(grep '^p24_eval:' "$TMP_DIR/out_${MODE}_1.txt" || true)
+  if [ "$ACTUAL_P24_EVAL" != "$EXPECTED_P24_EVAL" ]; then
+    echo "FAIL: p145_pir_diff $MODE p24_eval expected '$EXPECTED_P24_EVAL', got '$ACTUAL_P24_EVAL'" >&2
     exit 1
   fi
 done
@@ -1050,65 +1186,6 @@ fn do_pair_oob(ops : Array[Int], args : Array[Int], start : Int) -> Int {
     }
   }
   acc
-}
-
-struct P24MutBox {
-  mut v : Int
-  mut s : String
-  u : String
-}
-
-enum P24Kind {
-  KA
-  KB
-}
-
-fn P24Kind::name(b : P24MutBox) -> String {
-  b.v = b.v + 100
-  "nm"
-}
-
-fn P24Kind::bump(b : P24MutBox) -> Int {
-  b.v = b.v + 10
-  1
-}
-
-fn P24Kind::swap_s(b : P24MutBox) -> String {
-  b.s = "new_" + b.v.to_string()
-  "mid"
-}
-
-fn P24MutBox::set_v(self : P24MutBox, nv : Int) -> Unit {
-  self.v = nv
-}
-
-fn p24_mutate_box(b : P24MutBox) -> String {
-  b.s = "mutated_" + b.v.to_string()
-  "t_ok"
-}
-
-fn p24_eval_order_suite(seed : Int) -> String {
-  // 1. Struct literal operand read before mutating function call (p136)
-  let h = P24MutBox::{ v: seed, s: "orig_" + seed.to_string(), u: "tail" }
-  let c1 = P24MutBox::{ v: h.v, s: h.s, u: p24_mutate_box(h) }
-  // 2. Spread update with mut field modified by block & aliased setter (p138)
-  let m1 = P24MutBox::{ v: seed, s: "s1", u: "u1" }
-  let m2 = P24MutBox::{ ..m1, s: { m1.v = 99; "ov1" } }
-  let m3 = P24MutBox::{ v: seed, s: "s3", u: "u3" }
-  let alias = m3
-  let m4 = P24MutBox::{ ..m3, s: { alias.set_v(88); "ov3" } }
-  // 3. Enum static methods mutating heap state (Opus #412 P0)
-  let e1 = P24MutBox::{ v: seed, s: "base", u: "u" }
-  let e2 = P24MutBox::{ ..e1, s: P24Kind::name(e1) }
-  let bx1 = P24MutBox::{ v: seed, s: "x", u: "u" }
-  let xs1 = [bx1.v, P24Kind::bump(bx1), bx1.v]
-  let bx2 = P24MutBox::{ v: seed, s: "old_" + seed.to_string(), u: "u" }
-  let xs2 = [bx2.s, P24Kind::swap_s(bx2)]
-  c1.s + "|" + c1.u + "|" + h.s + "|" +
-    m2.v.to_string() + "," + m4.v.to_string() + "," + alias.v.to_string() + "|" +
-    e2.v.to_string() + "|" +
-    (xs1[0] * 10000 + xs1[1] * 100 + xs1[2]).to_string() + "|" +
-    xs2[0] + "/" + xs2[1]
 }
 
 pub fn main(world : World) -> Int {
