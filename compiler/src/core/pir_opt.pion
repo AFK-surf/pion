@@ -1025,20 +1025,25 @@ fn pir_local_clo_captures_safe(
 }
 
 ///|
-fn pir_get_inline_cand(ctx : PirInlineCtx, key : String) -> Option[PirInlineCand] {
-  let hit_cycle : Array[Bool] = [false]
-  pir_get_inline_cand_in(ctx, key, [], hit_cycle)
+let PIR_INLINE_CAND_EVALS : AtomicInt = AtomicInt::new(0)
+
+///|
+fn pir_inline_cand_evals_reset() -> Unit {
+  PIR_INLINE_CAND_EVALS.store(0)
+}
+
+///|
+fn pir_inline_cand_evals_get() -> Int {
+  PIR_INLINE_CAND_EVALS.load()
 }
 
 ///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx,
   key : String,
-  norm_stack : Array[String],
-  hit_cycle : Array[Bool],
+  norm_active : Map[String, Bool],
 ) -> Option[PirInlineCand] {
-  if str_arr_contains(norm_stack, key) {
-    hit_cycle[0] = true
+  if norm_active.contains(key) {
     return None
   }
   match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
@@ -1054,6 +1059,7 @@ fn pir_get_inline_cand_in(
         Some(cached) => return cached
         None => ()
       }
+      let _ = PIR_INLINE_CAND_EVALS.fetch_add(1)
       let is_xpkg = cpkg != ctx.g.tc.pkg_name
       let ast_max_stmts = if ctx.g.release { PIR_INLINE_MAX_AST_STMTS_REL } else { PIR_INLINE_MAX_AST_STMTS_DEV }
       let ast_max_cost = if ctx.g.release { PIR_INLINE_MAX_AST_COST_REL } else { PIR_INLINE_MAX_AST_COST_DEV }
@@ -1063,7 +1069,6 @@ fn pir_get_inline_cand_in(
       } else {
         false
       }
-      let local_cycle : Array[Bool] = [false]
       let res : Option[PirInlineCand] = if !ast_ok ||
         cfd.type_params.length() != 0 ||
         cfd.type_bounds.length() != 0 ||
@@ -1084,19 +1089,15 @@ fn pir_get_inline_cand_in(
                   let cost0 = pir_block_cost(norm_body0)
                   // Pre-inline tiny same-pkg leaf helpers (e.g. `div255` -> `w16`,
                   // `lerp16` -> `mul16`/`inv255`/`div255`) using a caller-independent
-                  // bottom-up normalization (`norm_ctx.stack = [key]`) so cached
-                  // candidates are 100% independent of declaration/query order.
+                  // bottom-up normalization (`norm_ctx.stack = [key]`). Because
+                  // normalization only inlines call-free (`!has_call`) pure leaves,
+                  // any cycle member always retains `has_call == true` regardless of
+                  // DFS entry order, so caching every finished candidate is both
+                  // 100% order-independent and strictly O(1) analyses per function.
                   let norm_body = if ctx.g.release &&
                     !is_xpkg &&
                     cost0 <= 16 &&
                     pir_block_has_real_call(norm_body0) {
-                    let next_norm : Array[String] = []
-                    let mut ni = 0
-                    while ni < norm_stack.length() {
-                      next_norm.push(norm_stack[ni])
-                      ni = ni + 1
-                    }
-                    next_norm.push(key)
                     let norm_params : Array[String] = []
                     let mut npi = 0
                     while npi < clfn.params.length() {
@@ -1113,10 +1114,9 @@ fn pir_get_inline_cand_in(
                     let nmv : Map[String, Bool] = Map([])
                     let niw : Map[String, Int] = Map([])
                     pir_collect_mut_vars_block(norm_body0, nmv, niw)
-                    let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, next_norm, local_cycle)
-                    if local_cycle[0] {
-                      hit_cycle[0] = true
-                    }
+                    norm_active.set(key, true)
+                    let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, norm_active)
+                    norm_active.remove(key)
                     if pir_block_cost(opt_nb) <= 24 {
                       opt_nb
                     } else {
@@ -1145,9 +1145,7 @@ fn pir_get_inline_cand_in(
           None => None
         }
       }
-      if !local_cycle[0] {
-        ctx.lg.pir_inline_cand_cache.set(key, res)
-      }
+      ctx.lg.pir_inline_cand_cache.set(key, res)
       res
     }
     None => None
@@ -1226,7 +1224,7 @@ fn pir_opt_inline_block(
   cur_mut_vars : Map[String, Bool],
   loop_depth : Int,
 ) -> LBlock {
-  pir_opt_inline_block_in(ctx, blk, cur_mut_vars, loop_depth, [], [false])
+  pir_opt_inline_block_in(ctx, blk, cur_mut_vars, loop_depth, Map([]))
 }
 
 ///|
@@ -1235,8 +1233,7 @@ fn pir_opt_inline_block_in(
   blk : LBlock,
   cur_mut_vars : Map[String, Bool],
   loop_depth : Int,
-  norm_stack : Array[String],
-  hit_cycle : Array[Bool],
+  norm_active : Map[String, Bool],
 ) -> LBlock {
   let out : Array[LStmt] = []
   let mut i = 0
@@ -1266,8 +1263,7 @@ fn pir_opt_inline_block_in(
             reduced_rest,
             cur_mut_vars,
             loop_depth,
-            norm_stack,
-            hit_cycle,
+            norm_active,
           )
           let mut oi = 0
           while oi < opt_rest.stmts.length() {
@@ -1284,9 +1280,9 @@ fn pir_opt_inline_block_in(
           dicts.length() == 0 &&
           mut_outs.length() == 0 &&
           !str_arr_contains(ctx.stack, key) {
-          match pir_get_inline_cand_in(ctx, key, norm_stack, hit_cycle) {
+          match pir_get_inline_cand_in(ctx, key, norm_active) {
             Some(cand) => {
-              let in_norm = norm_stack.length() > 0
+              let in_norm = norm_active.length() > 0
               let should_inl = if in_norm {
                 !cand.is_xpkg && !cand.has_call && cand.cost <= 14 && ctx.budget_used + cand.cost <= 24
               } else {
@@ -1319,7 +1315,7 @@ fn pir_opt_inline_block_in(
                   let cand_if_writes : Map[String, Int] = Map([])
                   pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes)
                   ctx.stack.push(key)
-                  let sub = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_stack, hit_cycle)
+                  let sub = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_active)
                   let _ = ctx.stack.pop()
                   sub
                 }
@@ -1469,8 +1465,8 @@ fn pir_opt_inline_block_in(
         out.push(
           LSIf(
             c,
-            pir_opt_inline_block_in(ctx, tb, cur_mut_vars, loop_depth, norm_stack, hit_cycle),
-            pir_opt_inline_block_in(ctx, eb, cur_mut_vars, loop_depth, norm_stack, hit_cycle),
+            pir_opt_inline_block_in(ctx, tb, cur_mut_vars, loop_depth, norm_active),
+            pir_opt_inline_block_in(ctx, eb, cur_mut_vars, loop_depth, norm_active),
             dest,
             ty,
           ),
@@ -1481,13 +1477,13 @@ fn pir_opt_inline_block_in(
         while j < arms.length() {
           narms.push(LArm::{
             pat: arms[j].pat,
-            body: pir_opt_inline_block_in(ctx, arms[j].body, cur_mut_vars, loop_depth, norm_stack, hit_cycle),
+            body: pir_opt_inline_block_in(ctx, arms[j].body, cur_mut_vars, loop_depth, norm_active),
           })
           j = j + 1
         }
         out.push(LSMatch(sc, st, narms, dest, ty))
       }
-      LSLoop(body) => out.push(LSLoop(pir_opt_inline_block_in(ctx, body, cur_mut_vars, loop_depth + 1, norm_stack, hit_cycle)))
+      LSLoop(body) => out.push(LSLoop(pir_opt_inline_block_in(ctx, body, cur_mut_vars, loop_depth + 1, norm_active)))
       other => out.push(other)
     }
     i = i + 1

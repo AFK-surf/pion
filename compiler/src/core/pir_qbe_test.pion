@@ -2116,4 +2116,44 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let hot5_b = extract_fn(ssa5_b, "fn_hot(")
   assert_true(hot5_a.length() > 20, "hot5_a empty")
   assert_true(hot5_a == hot5_b, "5-deep inline cache must be declaration-order independent:\n--- A ---\n" + hot5_a + "\n--- B ---\n" + hot5_b)
+
+  // Mutually recursive 64-state cycle (Astra R3 repro):
+  // Every state function must be analyzed at most once (<= 64 + leaf evals, NOT O(N^2)),
+  // and forward vs reversed declaration order must emit identical SSA for `s0`.
+  let mk_fsm = fn(rev : Bool) -> String {
+    let sb = StringBuilder()
+    sb.write_string("fn leaf_step(x : Int) -> Int { x + 1 }\n")
+    let mut k = 0
+    while k < 64 {
+      let idx = if rev { 63 - k } else { k }
+      let nxt = (idx + 1) % 64
+      sb.write_string("pub fn s")
+      sb.write_string(idx.to_string())
+      sb.write_string("(n : Int, a : Int) -> Int { if n <= 0 { a } else { s")
+      sb.write_string(nxt.to_string())
+      sb.write_string("(n - 1, leaf_step(a)) } }\n")
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  let prev4 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  pir_inline_cand_evals_reset()
+  let cr_fsm_a = check_source_files_full("p32_fsm", ["fsm.pion"], [mk_fsm(false)])
+  let ssa_fsm_a = emit_qbe_package_with_tc_target(cr_fsm_a.pkg, cr_fsm_a.tc, true, "").ssa
+  let evals_a = pir_inline_cand_evals_get()
+  pir_inline_cand_evals_reset()
+  let cr_fsm_b = check_source_files_full("p32_fsm", ["fsm.pion"], [mk_fsm(true)])
+  let ssa_fsm_b = emit_qbe_package_with_tc_target(cr_fsm_b.pkg, cr_fsm_b.tc, true, "").ssa
+  let evals_b = pir_inline_cand_evals_get()
+  qbe_set_pir_enabled(prev4)
+  // 64 state functions + 1 leaf_step = at most 65 candidate evaluations (O(N), not 64*64=4096)
+  assert_true(evals_a <= 65, "64-state mutual recursion must cache candidates in O(N), got evals_a=" + evals_a.to_string())
+  assert_true(evals_b <= 65, "64-state mutual recursion (rev) must cache candidates in O(N), got evals_b=" + evals_b.to_string())
+  let s0_a = extract_fn(ssa_fsm_a, "export function w $pion_fn_s0(")
+  let s0_b = extract_fn(ssa_fsm_b, "export function w $pion_fn_s0(")
+  assert_true(s0_a.length() > 20, "s0_a empty")
+  assert_true(s0_a == s0_b, "64-state cycle SSA for s0 must be declaration-order independent:\n--- A ---\n" + s0_a + "\n--- B ---\n" + s0_b)
+  // Verify leaf_step WAS inlined inside the cycle (proving pure-leaf pre-inlining still works in cyclic groups)
+  assert_true(!s0_a.contains("leaf_step"), "leaf_step should still pre-inline inside cyclic s0:\n" + s0_a)
 }
