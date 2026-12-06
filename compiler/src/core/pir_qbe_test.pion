@@ -3008,3 +3008,150 @@ test "pir_p5_2a_world_ptr_extern_math_ops" {
     "user-shadowed math_sqrt must NOT emit hardware sqrt:\n" + ssa,
   )
 }
+
+///|
+test "pir_p5_2b_views_str_bytes_concurrency" {
+  // 1. Direct runtime verification in default PIR mode.
+  let sv = "  hello,world  ".as_view().trim()
+  assert_eq(sv.length(), 11)
+  assert_true(!sv.is_empty(), "sv non-empty")
+  assert_true(sv.starts_with("hello"), "sv starts_with")
+  assert_true(sv.ends_with("world"), "sv ends_with")
+  assert_true(sv.eq_str("hello,world"), "sv eq_str")
+  assert_eq(sv.index_of_byte(b','), 5)
+  assert_eq(sv.subview(0, 5).to_string(), "hello")
+  assert_true(sv.subview(0, 5) == "hello".as_view(), "sv ==")
+  assert_true(sv.subview(0, 5) != "world".as_view(), "sv !=")
+  assert_eq("  ab  ".trim(), "ab")
+  assert_eq("42".to_int().unwrap_or(0), 42)
+  assert_eq("-99".to_int64().unwrap_or(0L), -99L)
+  assert_true("2.5".to_double().unwrap_or(0.0) == 2.5, "str to_double")
+  assert_true("hello".starts_with("he") && "hello".ends_with("lo") && "hello".contains("ell"), "str predicates")
+  assert_eq("hello".index_of("ll"), 2)
+  assert_eq("a,b,c".split(",").length(), 3)
+  assert_eq("a-b-a".replace("a", "x"), "x-b-x")
+  assert_eq("hi".to_string(), "hi")
+  assert_true(!ptr_is_null("hi".as_cstr()), "as_cstr")
+
+  let b = Bytes::new(8)
+  b.copy_from_string(0, "ABCDEFGH", 0, 8)
+  assert_eq(b.slice(2, 6).to_string(), "CDEF")
+  assert_eq(b.slice(-5, 99).to_string(), "ABCDEFGH")
+  assert_eq(b.slice(5, 2).to_string(), "")
+  let bv = b.view(1, 5)
+  assert_eq(bv.length(), 4)
+  assert_eq(bv.to_string(), "BCDE")
+  assert_eq(bv.subview(1, 3).to_bytes().to_string(), "CD")
+  assert_true(bv == "BCDE".to_bytes().as_view(), "bv ==")
+  assert_eq(b.read_u16_le(0), 0x4241)
+  assert_eq(b.read_u16_be(0), 0x4142)
+  assert_eq(bv.read_u16_le(0), 0x4342)
+  let dst = Bytes::new(4)
+  bv.blit_to(dst, 0, 0, 4)
+  assert_eq(dst.to_string(), "BCDE")
+  let dst2 = Bytes::new(4)
+  b.blit_to(dst2, 4, 0, 4)
+  assert_eq(dst2.to_string(), "EFGH")
+  assert_eq(dst.concat(dst2).to_string(), "BCDEEFGH")
+
+  let ai = AtomicInt::new(10)
+  assert_eq(ai.fetch_add(5), 10)
+  assert_eq(ai.load(), 15)
+  ai.store(20)
+  assert_eq(ai.load(), 20)
+
+  let m : Mutex[String] = Mutex::new("init")
+  let ml = m.with_lock(fn(cur : String) -> Int { cur.length() })
+  assert_eq(ml, 4)
+  let _ = m.lock()
+  m.set("next")
+  m.unlock()
+  assert_eq(m.with_lock(fn(cur : String) -> String { cur }), "next")
+
+  let ch : Channel[Int64] = Channel::new(2)
+  assert_true(ch.send(77L), "chan send")
+  let got1 = match ch.try_recv() {
+    Ok(Some(v)) => v
+    _ => -1L
+  }
+  assert_eq(got1, 77L)
+  let empty1 = match ch.try_recv() {
+    Err(_) => 1
+    _ => 0
+  }
+  assert_eq(empty1, 1)
+  ch.close()
+  let closed1 = match ch.recv() {
+    None => 1
+    Some(_) => 0
+  }
+  assert_eq(closed1, 1)
+
+  // 2. PIR coverage (falls == 0) + SSA + Wasm32 lowering verification.
+  let src =
+    #|pub fn test_views(s : String, b : Bytes) -> Int {
+    #|  let sv = s.as_view().trim()
+    #|  let sv2 = s.view(0, s.length()).subview(0, sv.length())
+    #|  let eq1 = if sv == sv2 && sv.starts_with("a") && sv.ends_with("z") && sv.eq_str("az") { 1 } else { 0 }
+    #|  let idx = sv.index_of_byte(b'a') + sv.code_unit_at(0)
+    #|  let bv = b.as_view().subview(0, 4)
+    #|  let r = bv.read_u16_le(0) + b.read_u16_be(0) + bv[0].to_int()
+    #|  let s2 = b.slice(0, 4).to_string()
+    #|  let dst = Bytes::new(4)
+    #|  bv.blit_to(dst, 0, 0, 4)
+    #|  dst.copy_from_string(0, s2, 0, 4)
+    #|  eq1 + idx + r + sv.to_string().length() + bv.to_string().length() + bv.to_bytes().length()
+    #|}
+    #|pub fn test_str_bytes(s : String, b : Bytes) -> Int {
+    #|  let _ = s.as_cstr()
+    #|  let t = s.trim().replace("a", "b")
+    #|  let n = t.to_int().unwrap_or(0) + t.to_int64().unwrap_or(0L).to_int() + t.to_double().unwrap_or(0.0).to_int()
+    #|  let p = if t.starts_with("b") || t.ends_with("b") || t.contains("b") { t.index_of("b") } else { 0 }
+    #|  let sp = t.split(",")
+    #|  let b2 = t.to_bytes().concat(b.slice(0, 1))
+    #|  n + p + sp.length() + b2.to_string().length()
+    #|}
+    #|pub fn test_conc(w : World, early : Bool) -> Int {
+    #|  let ai = AtomicInt::new(0)
+    #|  let m : Mutex[String] = Mutex::new("ok")
+    #|  let ch : Channel[String] = Channel::new(2)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    let tag = "t_" + m.with_lock(fn(v : String) -> String { v })
+    #|    spawn(s, fn() -> Unit {
+    #|      if early {
+    #|        let _ = ai.fetch_add(1)
+    #|        return
+    #|      }
+    #|      let _ = ch.send(tag)
+    #|    })
+    #|    if early {
+    #|      return
+    #|    }
+    #|    let _ = ai.fetch_add(10)
+    #|  })
+    #|  let f : (Scope) -> Unit = fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { ai.store(ai.load() + 1) })
+    #|  }
+    #|  scope(w, f)
+    #|  ch.close()
+    #|  let _ = ch.try_recv()
+    #|  let _ = ch.recv_timeout(0L)
+    #|  let _ = ch.recv()
+    #|  ai.load()
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p52b_vc", ["p52b_vc.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  let (hits, falls) = qbe_pir_stats()
+  let ssa_w = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits, 3)
+  assert_eq(falls, 0)
+  assert_true(ssa.contains("@scope_end_"), "inlined scope emits @scope_end label")
+  assert_true(ssa.contains("call $pion_scope_end("), "inlined scope emits pion_scope_end")
+  assert_true(ssa.contains("$pion_str_from_cstr"), "Bytes.slice.to_string fuses to pion_str_from_cstr")
+  assert_true(emit_wasm_from_ssa(ssa_w).length() > 8, "Wasm32 P5-2B views+conc compiles")
+}

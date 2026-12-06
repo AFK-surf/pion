@@ -421,6 +421,12 @@ fn pir_needs_rc(g : QbeGen, ty : Ty) -> Bool {
     TString
     | TStringBuilder
     | TBytes
+    | TStrView
+    | TBytesView
+    | TAtomicInt
+    | TScope
+    | TChannel(_)
+    | TMutex(_)
     | TArray(_)
     | TFixedArray(_)
     | TImmArray(_)
@@ -482,6 +488,8 @@ fn pir_unqual_local_ty(g : QbeGen, ty : Ty) -> Ty {
     TArray(elem) => TArray(pir_unqual_local_ty(g, elem))
     TFixedArray(elem) => TFixedArray(pir_unqual_local_ty(g, elem))
     TImmArray(elem) => TImmArray(pir_unqual_local_ty(g, elem))
+    TChannel(elem) => TChannel(pir_unqual_local_ty(g, elem))
+    TMutex(elem) => TMutex(pir_unqual_local_ty(g, elem))
     TMap(k, v) => TMap(pir_unqual_local_ty(g, k), pir_unqual_local_ty(g, v))
     _ => ty
   }
@@ -511,10 +519,14 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
     | TString
     | TStringBuilder
     | TBytes
+    | TStrView
+    | TBytesView
+    | TAtomicInt
+    | TScope
     | TWorld
     | TPtr
     | TNever => true
-    TArray(elem) | TFixedArray(elem) | TImmArray(elem) =>
+    TArray(elem) | TFixedArray(elem) | TImmArray(elem) | TChannel(elem) | TMutex(elem) =>
       pir_ty_ok_depth(g, elem, depth + 1)
     TMap(k, v) =>
       pir_ty_ok_depth(g, k, depth + 1) &&
@@ -5096,7 +5108,7 @@ fn pir_emit_fallible_builtin(
 ) -> QbeVal {
   let g = pe.g
   if pir_is_runtime_op_builtin(bname, args.length()) {
-    return pir_emit_runtime_op_builtin(pe, bname, args, sp)
+    return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp)
   }
   let e0 = match args[0] {
     AVal(x) | AMut(x) => x
@@ -7087,6 +7099,7 @@ fn pir_emit_stmts_seq(
     if i + 1 < limit {
       match (stmts[i], stmts[i + 1]) {
         (LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, sp), LSReturn(LVar(tn, _))) if pe.is_sret &&
+          g.inline_ret_lbl.length() == 0 &&
           tn == dest &&
           dest.length() > 0 &&
           mut_outs.length() == 0 &&
@@ -7955,7 +7968,16 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         }
         qbe_emit_term2(g, "jmp ", pe.loop_conts[pe.loop_conts.length() - 1])
       }
-    LSReturn(e) => pir_emit_tail_return_expr_opt(pe, Some(e))
+    LSReturn(e) =>
+      if g.inline_ret_lbl.length() > 0 {
+        let rtemps : Array[(String, Ty)] = []
+        let _ = pir_emit_expr_borrowed(pe, e, rtemps)
+        pir_drop_temps(pe, rtemps)
+        pir_emit_rc_drops_down_to(pe, g.inline_ret_scope_depth, true)
+        qbe_emit_term2(g, "jmp ", g.inline_ret_lbl)
+      } else {
+        pir_emit_tail_return_expr_opt(pe, Some(e))
+      }
     LSAssert(cond, msg, sp) =>
       if !g.release {
         let ctemps : Array[(String, Ty)] = []
